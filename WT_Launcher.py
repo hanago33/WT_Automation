@@ -2287,6 +2287,13 @@ class StepTimelineBar(tk.Frame):
         self.active_step_id = None
         self.step_start_time = None
         self._timer_id = None
+        # 运行态：idle / running / finished / aborted / remote_running / remote_finished。
+        # 之前只用 steps 是否为空推断看板文案，导致“进程在跑但没有步骤信息”时看板
+        # 一直显示“待启动/暂无步骤”，与日志页不同步。
+        self.run_state = "idle"
+        self.run_started_at = None
+        self.run_note = ""
+        self.run_exit_code = None
 
         # 顶部微型摘要行
         summary_row = tk.Frame(self, bg=bg_col)
@@ -2340,6 +2347,52 @@ class StepTimelineBar(tk.Frame):
         self._update_summary()
         self._render()
 
+    def begin_run(self, note=""):
+        """标记一次本地运行开始：即使暂时没有步骤信息也要进入运行态并计时。"""
+        self.run_state = "running"
+        self.run_started_at = time.time()
+        self.run_note = str(note or "")
+        self.active_step_id = None
+        self.step_start_time = None
+        self._start_tick()
+        self._update_summary()
+        self._render()
+
+    def abort_run(self, reason=""):
+        """运行在启动进程前就被拦下（配置有误/文件缺失）：看板必须显式说明。"""
+        self.run_state = "aborted"
+        self.run_note = str(reason or "")
+        self.active_step_id = None
+        self.step_start_time = None
+        self._stop_tick()
+        self.timer_var.set("")
+        self._update_summary()
+        self._render()
+
+    def begin_remote(self, count=0):
+        """远程任务（服务器执行）：本机没有步骤输出，用任务数表达进度。
+
+        清空上一轮本地运行的步骤：否则看板会拿旧步骤冒充远程任务的进度。
+        """
+        self.steps = []
+        self.active_step_id = None
+        self.step_start_time = None
+        self.run_state = "remote_running"
+        self.run_started_at = time.time()
+        self.run_note = int(count or 0)
+        self.run_exit_code = None
+        self._start_tick()
+        self._update_summary()
+        self._render()
+
+    def finish_remote(self, ok=0, failed=0, note=""):
+        self.run_state = "remote_finished"
+        self.run_note = str(note or "成功 {} / 失败 {}".format(int(ok), int(failed)))
+        self._stop_tick()
+        self.timer_var.set("")
+        self._update_summary()
+        self._render()
+
     def set_running(self, step_id):
         """将某一步置为正在执行态。"""
         step_id = str(step_id).strip()
@@ -2388,6 +2441,8 @@ class StepTimelineBar(tk.Frame):
                 s["status"] = "success" if return_code == 0 else "failed"
         self.active_step_id = None
         self.step_start_time = None
+        self.run_state = "finished"
+        self.run_exit_code = int(return_code) if return_code is not None else None
         self._update_summary()
         self._render()
 
@@ -2434,16 +2489,48 @@ class StepTimelineBar(tk.Frame):
             elapsed = time.time() - self.step_start_time
             self.timer_var.set(f"当前步耗时: {elapsed:.1f}s")
             self._timer_id = self.after(500, self._tick)
-        else:
-            self.timer_var.set("")
+            return
+        state = getattr(self, "run_state", "idle")
+        started_at = getattr(self, "run_started_at", None)
+        if state in ("running", "remote_running") and started_at:
+            # 还没有具体步骤在跑（如无步骤信息/远程任务）：显示整轮已运行时长，
+            # 避免看板“冻住”而日志页在持续输出。
+            self.timer_var.set(f"已运行: {time.time() - started_at:.1f}s")
+            self._timer_id = self.after(500, self._tick)
+            return
+        self.timer_var.set("")
 
     def _update_summary(self):
+        state = getattr(self, "run_state", "idle")
+        run_note = getattr(self, "run_note", "")
         if not self.steps:
-            self.summary_var.set("暂无执行流程步骤")
+            if state == "running":
+                self.summary_var.set("执行中 · 已启动，等待步骤信息（详见运行日志）")
+            elif state == "remote_running":
+                self.summary_var.set(
+                    "远程任务执行中（服务器侧，共 {} 个）".format(run_note or "-")
+                )
+            elif state == "remote_finished":
+                self.summary_var.set("远程任务已结束：{}".format(run_note or "-"))
+            elif state == "aborted":
+                self.summary_var.set("未启动" + ("：" + run_note if run_note else ""))
+            elif state == "finished":
+                exit_code = getattr(self, "run_exit_code", None)
+                if exit_code not in (0, None):
+                    self.summary_var.set(
+                        "运行失败（本次未执行任何步骤，退出码 {}）".format(exit_code)
+                    )
+                else:
+                    self.summary_var.set("运行结束（本次未执行任何步骤）")
+            else:
+                self.summary_var.set("暂无执行流程步骤")
             return
         total = len(self.steps)
         done = sum(1 for s in self.steps if s["status"] in ("success", "failed", "skipped"))
         running = sum(1 for s in self.steps if s["status"] == "running")
+        if state == "running" and done == 0 and running == 0:
+            self.summary_var.set(f"已启动 · 共 {total} 步，等待第一步执行")
+            return
         pct = int((done / total) * 100) if total > 0 else 0
         if running:
             self.summary_var.set(f"执行中: {done}/{total} 步 ({pct}%) · 正在执行第 {done + 1} 步")
@@ -5647,6 +5734,8 @@ class LauncherApp:
             self._simple_remote_outcomes = {}
             # 总数在提交时固定，供轮询显示"已完成 X / 共 Y"
             self._simple_remote_total = len(task_ids)
+        # 远程运行态：时间线与报告页统一切到“服务器执行”，避免与本地报告混读
+        self._mark_remote_run_state("running", len(task_ids))
         if failed:
             self._append_log(
                 "远程提交：成功 {} 个，失败 {} 个".format(submitted, failed), tag="warning"
@@ -5875,6 +5964,19 @@ class LauncherApp:
         self.btn_simple_run.config(state=tk.NORMAL)
         self.btn_simple_submit_remote.config(state=tk.NORMAL)
         self.btn_simple_stop.config(state=tk.DISABLED)
+        # 时间线收尾：远程任务结束也要落到明确状态，不能停在“执行中”
+        ok_count = sum(1 for v in outcomes.values() if v.get("status") == "success")
+        fail_count = len(outcomes) - ok_count
+        if outcomes:
+            self._mark_remote_run_state(
+                "finished",
+                len(outcomes),
+                ok_count,
+                fail_count,
+                "成功 {} / 失败 {}".format(ok_count, fail_count),
+            )
+        else:
+            self._mark_remote_run_state("finished", 0, 0, 0, note or "无任务")
         if note:
             self._simple_set_status(note, "idle")
             return
@@ -7550,6 +7652,22 @@ class LauncherApp:
             self.log_text, dark=True, font_family="Consolas", font_size=10
         )
 
+        # 运行来源提示条：远程任务不产生本机报告，必须显式说明，
+        # 否则本页看起来“有报告”，实际是上一次本地运行的结果。
+        self.run_report_note_var = tk.StringVar(value="")
+        self.run_report_note_lbl = tk.Label(
+            report_tab,
+            textvariable=self.run_report_note_var,
+            justify=tk.LEFT,
+            anchor="w",
+            wraplength=760,
+            bg=self.theme["warning_soft"],
+            fg=self.theme["warning_text"],
+            padx=10,
+            pady=6,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+
         summary_frame = tk.LabelFrame(
             report_tab,
             text="  最近一次运行摘要  ",
@@ -7562,6 +7680,7 @@ class LauncherApp:
             font=("Microsoft YaHei UI", 9, "bold"),
             highlightthickness=0,
         )
+        self.run_report_summary_frame = summary_frame
         summary_frame.pack(fill=tk.X, pady=(0, 10))
         tk.Label(
             summary_frame,
@@ -7598,6 +7717,8 @@ class LauncherApp:
             font=("Microsoft YaHei UI", 9, "bold"),
             highlightthickness=0,
         )
+        # 本次运行没有新报告时，标题改成“上一次运行”，避免与日志页互相打架
+        self.run_report_steps_frame = report_list_frame
         report_detail_frame = tk.LabelFrame(
             report_split,
             text="  步骤详情  ",
@@ -8017,16 +8138,146 @@ class LauncherApp:
             return None, error or "运行报告格式不正确"
         return payload, None
 
-    def _refresh_run_report_view(self):
+    # ── 运行会话：日志 / 报告 / 步骤耗时三块共用同一事实来源 ────────────────
+    def _report_mtime(self):
+        try:
+            return float(os.path.getmtime(LAST_RUN_REPORT_FILE))
+        except OSError:
+            return 0.0
+
+    def _set_report_steps_frame_label(self, text):
+        frame = getattr(self, "run_report_steps_frame", None)
+        if frame is None:
+            return
+        try:
+            frame.config(text=text)
+        except Exception:
+            pass
+
+    def _set_run_report_note(self, text):
+        """运行来源提示条（远程任务 / 本次未生成报告）。"""
+        var = getattr(self, "run_report_note_var", None)
+        lbl = getattr(self, "run_report_note_lbl", None)
+        if var is None or lbl is None:
+            return
+        text = str(text or "").strip()
+        var.set(text)
+        try:
+            if text:
+                if not lbl.winfo_manager():
+                    anchor = getattr(self, "run_report_summary_frame", None)
+                    if anchor is not None:
+                        lbl.pack(fill=tk.X, pady=(0, 8), before=anchor)
+                    else:
+                        lbl.pack(fill=tk.X, pady=(0, 8))
+            elif lbl.winfo_manager():
+                lbl.pack_forget()
+        except Exception:
+            pass
+
+    def _begin_run_session(self):
+        """一次本地运行真正开始：记录起点与该时刻的报告 mtime，供退出时判定新鲜度。"""
+        self._run_session = {
+            "state": "running",
+            "started_at": time.time(),
+            "report_mtime": self._report_mtime(),
+            "return_code": None,
+            "abort_reason": "",
+        }
+        # 运行中报告页仍是上一次结果：用提示条说明，而不是靠用户自己猜
+        self._set_run_report_note(
+            "本次运行进行中：下方步骤结果与耗时来自上一次运行，流程结束后自动刷新。"
+        )
+        self._set_report_steps_frame_label("  步骤结果（上一次运行）  ")
+        if getattr(self, "step_timeline", None):
+            self.step_timeline.begin_run()
+
+    def _abort_run_session(self, reason):
+        """启动前被拦下（配置/文件校验失败）：三块面板一起标注“本次未启动”。
+
+        原先这些分支只弹窗 + 写日志，报告页仍显示上一次运行结果、看板停在“待启动”，
+        看起来像“报告和日志对不上”。
+        """
+        reason = str(reason or "").strip()
+        self._run_session = {
+            "state": "aborted",
+            "started_at": time.time(),
+            "report_mtime": self._report_mtime(),
+            "return_code": None,
+            "abort_reason": reason,
+        }
+        if getattr(self, "step_timeline", None):
+            self.step_timeline.abort_run(reason)
+        self._refresh_run_report_view(
+            report_is_fresh=False,
+            note=("本次未启动：" + reason) if reason else "本次未启动",
+        )
+
+    def _session_report_is_fresh(self):
+        """本次运行是否真的落盘了新报告（进程崩溃/未 finalize 时为 False）。"""
+        session = getattr(self, "_run_session", None) or {}
+        started_mtime = float(session.get("report_mtime") or 0.0)
+        return self._report_mtime() > started_mtime + 1e-6
+
+    def _mark_remote_run_state(self, state, count=0, ok=0, failed=0, note=""):
+        """远程任务运行态：让日志/时间线/报告页对同一轮运行给出一致说法。
+
+        远程任务在服务器执行、报告也落在服务器；本机这三块面板不参与本次结果，
+        必须显式标注，避免把本机历史报告误读为远程任务结果。
+        """
+        session = getattr(self, "_run_session", None) or {}
+        session["state"] = "remote_{}".format(state)
+        session["remote_count"] = int(count or 0)
+        session.setdefault("started_at", time.time())
+        self._run_session = session
+        timeline = getattr(self, "step_timeline", None)
+        if timeline is not None:
+            try:
+                if state == "running":
+                    timeline.begin_remote(count)
+                else:
+                    timeline.finish_remote(ok, failed, note)
+            except Exception:
+                pass
+        if state == "running":
+            self._set_run_report_note(
+                "本次为远程任务：{} 个任务提交到服务器执行，本机不产生运行日志/运行报告；"
+                "远程日志与报告请在「任务与服务器监控」窗口查看，下方为本机历史报告。".format(
+                    int(count or 0)
+                )
+            )
+        else:
+            self._set_run_report_note(
+                "本次为远程任务（服务器执行）：{}。下方为本机历史报告，"
+                "远程报告见「任务与服务器监控」。".format(note or "已结束")
+            )
+
+    def _refresh_run_report_view(self, report_is_fresh=None, return_code=None, note=""):
+        """刷新运行报告页。
+
+        report_is_fresh=False 表示“本次运行没有产生新报告”（启动被拦、进程崩溃、
+        未 finalize）：此时仍展示上一次报告便于对比，但必须显式标注为“上一次运行”，
+        不能让用户误以为是本次结果。
+        """
         report, error = self._load_last_run_report()
         self.current_run_report = report if isinstance(report, dict) else None
         self.run_report_step_items = []
         if hasattr(self, "run_report_tree"):
             self.run_report_tree.delete(*self.run_report_tree.get_children())
+        stale = report_is_fresh is False
         if not report:
-            self.run_report_summary_var.set("运行报告：尚未生成")
-            self.run_report_meta_var.set(f"未找到最近一次运行报告：{LAST_RUN_REPORT_FILE}" if error else "最近一次流程执行后，会在这里展示结构化运行结果。")
+            if stale:
+                self.run_report_summary_var.set(note or "运行状态：本次未生成运行报告")
+                self.run_report_meta_var.set(
+                    "本机暂无可用运行报告：{}".format(LAST_RUN_REPORT_FILE)
+                )
+                self._set_run_report_note(note or "本次运行没有产生新的运行报告。")
+            else:
+                self.run_report_summary_var.set("运行报告：尚未生成")
+                self.run_report_meta_var.set(f"未找到最近一次运行报告：{LAST_RUN_REPORT_FILE}" if error else "最近一次流程执行后，会在这里展示结构化运行结果。")
+                self._set_run_report_note("")
             self._set_run_report_detail_text("当前还没有可展示的结构化运行报告。")
+            self._set_report_steps_frame_label("  步骤结果  ")
             return
 
         summary = report.get("summary", {}) if isinstance(report.get("summary"), dict) else {}
@@ -8054,12 +8305,11 @@ class LauncherApp:
                 base_summary += " | 数据落盘：{}".format("、".join(parts))
             else:
                 base_summary += " | 数据落盘：未检测到新增文件"
-        self.run_report_summary_var.set(base_summary)
         _mast_name = ""
         _report_rc = report.get("runtimeConfig")
         if isinstance(_report_rc, dict):
             _mast_name = str(_report_rc.get("mastName", "") or "").strip()
-        self.run_report_meta_var.set(
+        base_meta = (
             "开始：{started} | 结束：{ended} | 总耗时：{elapsed:.3f} 秒 | 报告：{path}".format(
                 started=report.get("startedAt", "") or "-",
                 ended=report.get("endedAt", "") or "-",
@@ -8068,6 +8318,25 @@ class LauncherApp:
             )
             + (f" | 测风塔：{_mast_name}" if _mast_name else "")
         )
+        if stale:
+            status_text = note or "运行状态：本次未生成运行报告{}".format(
+                "（退出码 {}）".format(return_code) if return_code is not None else ""
+            )
+            self.run_report_summary_var.set(status_text)
+            self.run_report_meta_var.set(
+                "下方是上一次运行（{}）的结果，仅供对比；本次详情见「运行日志」。".format(
+                    report.get("startedAt", "") or "-"
+                )
+            )
+            self._set_report_steps_frame_label("  步骤结果（上一次运行）  ")
+            self._set_run_report_note(
+                "本次运行没有产生新的运行报告：下方步骤与耗时来自上一次运行。"
+            )
+        else:
+            self.run_report_summary_var.set(base_summary)
+            self.run_report_meta_var.set(base_meta)
+            self._set_report_steps_frame_label("  步骤结果  ")
+            self._set_run_report_note("")
 
         step_results = report.get("stepResults", []) if isinstance(report.get("stepResults"), list) else []
         for index, item in enumerate(step_results, start=1):
@@ -9170,6 +9439,7 @@ class LauncherApp:
 
         if not os.path.exists(AUTOMATION_SCRIPT):
             messagebox.showerror("启动失败", f"未找到自动化脚本：\n{AUTOMATION_SCRIPT}")
+            self._abort_run_session("未找到自动化脚本")
             return
 
         _payload, flow_definition_path, _source_definition_path, validation_errors = validate_effective_flow_payload(
@@ -9177,6 +9447,7 @@ class LauncherApp:
         )
         if not os.path.exists(flow_definition_path):
             messagebox.showerror("启动失败", f"未找到流程链路文件：\n{flow_definition_path}")
+            self._abort_run_session("未找到流程链路文件")
             return
         if validation_errors:
             preview_errors = "\n".join(f"- {item}" for item in validation_errors[:8])
@@ -9190,6 +9461,9 @@ class LauncherApp:
                 f"{preview_errors}",
             )
             self.status_var.set("状态：流程链路配置有误，未启动")
+            self._abort_run_session(
+                "流程链路配置有误（{} 项）".format(len(validation_errors))
+            )
             return
 
         values = self._get_model_config_values()
@@ -9199,12 +9473,16 @@ class LauncherApp:
                 "当前 API Key、模型名称或 BaseURL 未填写完整。\n是否仍然继续启动自动化流程？",
             )
             if not should_continue:
+                self._abort_run_session("模型配置不完整，已取消启动")
                 return
 
         try:
             self._save_launcher_state()
         except Exception as exc:
             self._append_log(f"保存上次使用配置失败：{exc}", tag="warning")
+
+        # 从这里开始才算“本次运行”：记录报告基准 mtime，供退出时判断是否真的产生了新报告
+        self._begin_run_session()
 
         try:
             if os.path.exists(LOG_FILE):
@@ -9394,18 +9672,27 @@ class LauncherApp:
         if not self.pre_raise_var.get():
             command.append("--no-pre-raise")
         command.extend(extra_args or [])
-        self.process = subprocess.Popen(
-            command,
-            cwd=BASE_DIR,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            bufsize=1,
-            creationflags=creationflags,
-            env=process_env,
-        )
+        try:
+            self.process = subprocess.Popen(
+                command,
+                cwd=BASE_DIR,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                bufsize=1,
+                creationflags=creationflags,
+                env=process_env,
+            )
+        except Exception as exc:
+            # 启动失败必须把三块面板一起收尾，否则时间线会一直停在“执行中”
+            self._append_log(f"启动自动化进程失败：{exc}", tag="error")
+            self.status_var.set("状态：流程启动失败")
+            self.process_var.set("流程进程：启动失败")
+            self._set_running_state(False)
+            self._abort_run_session("自动化进程启动失败：{}".format(exc))
+            return
 
         threading.Thread(target=self._read_process_output, daemon=True).start()
         threading.Thread(target=self._wait_for_process_exit, daemon=True).start()
@@ -9489,9 +9776,23 @@ class LauncherApp:
             self.root.bell()
         if getattr(self, "step_timeline", None):
             self.step_timeline.finish_all(return_code=return_code)
-        self._refresh_run_report_view()
-        if getattr(self, "step_timeline", None) and getattr(self, "current_run_report", None):
+        # 本次是否真的落盘了新报告：进程崩溃/未 finalize 时不能把上一次报告当成本次结果
+        fresh = self._session_report_is_fresh()
+        session = getattr(self, "_run_session", None) or {}
+        session["state"] = "finished" if return_code == 0 else "failed"
+        session["return_code"] = return_code
+        self._run_session = session
+        self._refresh_run_report_view(
+            report_is_fresh=fresh, return_code=return_code
+        )
+        if fresh and getattr(self, "step_timeline", None) and getattr(self, "current_run_report", None):
             self.step_timeline.sync_with_report(self.current_run_report)
+        if not fresh:
+            self._append_log(
+                "本次运行未生成新的运行报告（日志已记录完整输出）；"
+                "运行报告页展示的是上一次运行结果，仅供对比。",
+                tag="warning",
+            )
         self.process = None
 
     def stop_automation(self):
