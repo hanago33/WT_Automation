@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<WindTurbineGenerator FormatVersion="1.01" Description="WT6250D220 (6250 kW)" ManufacturerName="CRRC" RotorDiameter="220">
+  <PerformanceTable AirDensity="1.225">
+    <StartStopStrategy HighSpeedCutOut="25.0"/>
+    <DataTable>
+      <DataPoint WindSpeed="3.0" PowerOutput="0.0" ThrustCoEfficient="0.82"/>
+      <DataPoint WindSpeed="3.5" PowerOutput="42.0" ThrustCoEfficient="0.81"/>
+      <DataPoint WindSpeed="4.0" PowerOutput="115.0" ThrustCoEfficient="0.8"/>
+      <DataPoint WindSpeed="4.5" PowerOutput="235.0" ThrustCoEfficient="0.79"/>
+      <DataPoint WindSpeed="5.0" PowerOutput="410.0" ThrustCoEfficient="0.78"/>
+      <DataPoint WindSpeed="5.5" PowerOutput="645.0" ThrustCoEfficient="0.77"/>
+      <DataPoint WindSpeed="6.0" PowerOutput="950.0" ThrustCoEfficient="0.76"/>
+      <DataPoint WindSpeed="6.5" PowerOutput="1330.0" ThrustCoEfficient="0.75"/>
+      <DataPoint WindSpeed="7.0" PowerOutput="1800.0" ThrustCoEfficient="0.74"/>
+      <DataPoint WindSpeed="7.5" PowerOutput="2370.0" ThrustCoEfficient="0.73"/>
+      <DataPoint WindSpeed="8.0" PowerOutput="3050.0" ThrustCoEfficient="0.72"/>
+      <DataPoint WindSpeed="8.5" PowerOutput="3830.0" ThrustCoEfficient="0.71"/>
+      <DataPoint WindSpeed="9.0" PowerOutput="4700.0" ThrustCoEfficient="0.7"/>
+      <DataPoint WindSpeed="9.5" PowerOutput="5600.0" ThrustCoEfficient="0.69"/>
+      <DataPoint WindSpeed="10.0" PowerOutput="6250.0" ThrustCoEfficient="0.68"/>
+      <DataPoint WindSpeed="10.5" PowerOutput="6250.0" ThrustCoEfficient="0.67"/>
+      <DataPoint WindSpeed="11.0" PowerOutput="6250.0" ThrustCoEfficient="0.66"/>
+      <DataPoint WindSpeed="11.5" PowerOutput="6250.0" ThrustCoEfficient="0.65"/>
+      <DataPoint WindSpeed="12.0" PowerOutput="6250.0" ThrustCoEfficient="0.64"/>
+      <DataPoint WindSpeed="12.5" PowerOutput="6250.0" ThrustCoEfficient="0.63"/>
+      <DataPoint WindSpeed="13.0" PowerOutput="6250.0" ThrustCoEfficient="0.62"/>
+      <DataPoint WindSpeed="13.5" PowerOutput="6250.0" ThrustCoEfficient="0.61"/>
+      <DataPoint WindSpeed="14.0" PowerOutput="6250.0" ThrustCoEfficient="0.6"/>
+      <DataPoint WindSpeed="14.5" PowerOutput="6250.0" ThrustCoEfficient="0.59"/>
+      <DataPoint WindSpeed="15.0" PowerOutput="6250.0" ThrustCoEfficient="0.58"/>
+      <DataPoint WindSpeed="15.5" PowerOutput="6250.0" ThrustCoEfficient="0.57"/>
+      <DataPoint WindSpeed="16.0" PowerOutput="6250.0" ThrustCoEfficient="0.56"/>
+      <DataPoint WindSpeed="16.5" PowerOutput="6250.0" ThrustCoEfficient="0.55"/>
+      <DataPoint WindSpeed="17.0" PowerOutput="6250.0" ThrustCoEfficient="0.54"/>
+      <DataPoint WindSpeed="17.5" PowerOutput="6250.0" ThrustCoEfficient="0.53"/>
+      <DataPoint WindSpeed="18.0" PowerOutput="6250.0" ThrustCoEfficient="0.52"/>
+      <DataPoint WindSpeed="18.5" PowerOutput="6250.0" ThrustCoEfficient="0.51"/>
+      <DataPoint WindSpeed="19.0" PowerOutput="6250.0" ThrustCoEfficient="0.5"/>
+      <DataPoint WindSpeed="19.5" PowerOutput="6250.0" ThrustCoEfficient="0.49"/>
+      <DataPoint WindSpeed="20.0" PowerOutput="6250.0" ThrustCoEfficient="0.48"/>
+    </DataTable>
+  </PerformanceTable>
+</WindTurbineGenerator>

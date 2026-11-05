@@ -1,0 +1,468 @@
+# encoding: utf-8
+"""mup_excel_build（Excel 驱动建站薄编排层）契约测试。
+
+全程 mock：接口调用走注入的 runner，探针读通道走注入的 query_rows——
+**不连库、不起子进程、不触 GUI/HASP**。
+覆盖：schema 校验 / sheet 缺省 / 枚举违例 / 依赖拦截 / 编排顺序 / 生产库拒绝 /
+白名单 / dry-run 不写库（argv 无 --apply）/ dry-run 前置缺对象预期化 / 停链语义 /
+N 前缀通道修复 / reserved 列拒收。
+"""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import mup_excel_build as eb
+
+HEADERS = {sheet: list(cols.keys()) for sheet, cols in eb.SHEET_COLUMNS.items()}
+
+
+def _write_book(sheets: dict) -> Path:
+    """sheets: {sheet: [row, ...]}；sheet 未给 = 该 sheet 不出现在 workbook。"""
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    book.remove(book.active)
+    for sheet, rows in sheets.items():
+        ws = book.create_sheet(title=sheet)
+        ws.append(HEADERS[sheet])
+        for row in rows:
+            ws.append(row)
+    handle = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+    book.save(handle.name)
+    return Path(handle.name)
+
+
+def _fake_rows(count=1):
+    calls = []
+
+    def _query_rows(db, sql):
+        calls.append(sql)
+        return [[str(count)]]
+    _query_rows.calls = calls
+    return _query_rows
+
+
+def _ok_runner(calls: list):
+    """记录 (script, argv) 的假接口：永远成功（exit 0 + JSON ok）。"""
+
+    def _runner(script, command, work_dir):
+        calls.append((script, list(command)))
+        return {"exit_code": 0, "ok": True, "message": "dry-run/写入成功（假）",
+                "code": "ok", "issues": [], "data": {}}
+    return _runner
+
+
+def _fail_runner_once(fail_sheet: str, calls: list, message="站点不存在：X"):
+    """指定 sheet 的接口返回 PRECONDITION 失败，其余成功。"""
+
+    def _runner(script, command, work_dir):
+        calls.append((script, list(command)))
+        if fail_sheet in script:
+            return {"exit_code": 7, "ok": False, "message": message,
+                    "code": "precondition", "issues": [], "data": {}}
+        return {"exit_code": 0, "ok": True, "message": "ok（假）",
+                "code": "ok", "issues": [], "data": {}}
+    return _runner
+
+
+SAMPLE_SITE = ["样例站", "描述", "WT", "private", 1.0, 2.0, 3.0, "", None]
+SAMPLE_TERRAIN = ["样例站", "NASADEM30m", None, None, None, None, None, None, None,
+                  None, None, None, None, None, None]
+SAMPLE_WEATHER = ["M1", None, "testMESO", None, None, None, 80.0, 39.9, 116.4, 50.0,
+                  "private", None, None]
+SAMPLE_ELEMENT_MAST = ["mast", "M1", 1.0, 2.0, 80.0, "样例站", None, None, None, None,
+                       None, None, None]
+SAMPLE_MAPPING = ["样例站", 1.0, 2.0, 3.0, 4.0, None, None, None, None, 125.0, 100.0,
+                  "Map1", None, None, None, None]
+
+
+def _make_wtg(directory: Path) -> str:
+    """测试用最小 .wtg（真实存在性是校验的硬约束，fixture 必须落一个真文件）。"""
+    path = directory / "fixture.wtg"
+    path.write_text('<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<WindTurbineGenerator FormatVersion="1.01" Description="WT (6250 kW)" '
+                    'ManufacturerName="CRRC" RotorDiameter="220">\n'
+                    '  <PerformanceTable AirDensity="1.225">\n'
+                    '    <DataTable>\n'
+                    '      <DataPoint WindSpeed="3.0" PowerOutput="0.0" '
+                    'ThrustCoEfficient="0.82"/>\n'
+                    '    </DataTable>\n'
+                    '  </PerformanceTable>\n'
+                    '</WindTurbineGenerator>\n', encoding="utf-8")
+    return str(path)
+
+
+def _turbine_row(directory: Path):
+    return [_make_wtg(directory), "WT1", "Cp0.429"] + [None] * 17
+
+
+class TestSchemaValidation(unittest.TestCase):
+    def test_missing_required_column_value(self):
+        path = _write_book({"site": [["", "描述"]]})
+        tables, warnings, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("必填列「name」为空" in e for e in errors), errors)
+
+    def test_bad_int_and_float(self):
+        path = _write_book({"weather": [["M1", None, None, None, None, None,
+                                         "abc", 39.9, 116.4, 50.0, "private", None, None]]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("不是数值" in e for e in errors), errors)
+
+    def test_missing_sheet_treated_as_empty(self):
+        """只有 site sheet 的 workbook：其余板块缺省为空 → 校验零错误。"""
+        path = _write_book({"site": [SAMPLE_SITE]})
+        tables, warnings, _ = eb.parse_workbook(path)
+        for sheet in eb.SHEET_ORDER:
+            self.assertIn(sheet, tables)
+        self.assertEqual(tables["weather"], [])
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertEqual(errors, [])
+
+    def test_unknown_sheet_and_column_warn(self):
+        import openpyxl
+
+        book = openpyxl.Workbook()
+        book.remove(book.active)
+        ws = book.create_sheet(title="totally_unknown")
+        ws.append(["x"])
+        ws2 = book.create_sheet(title="site")
+        ws2.append(["name", "acces-level"])  # 拼写笔误列
+        ws2.append(["站点", "public"])
+        handle = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+        book.save(handle.name)
+        tables, warnings, _ = eb.parse_workbook(Path(handle.name))
+        self.assertEqual(tables["site"][0]["name"], "站点")
+        self.assertTrue(any("未知 sheet" in w for w in warnings), warnings)
+        self.assertTrue(any("未知列" in w for w in warnings), warnings)
+
+    def test_reserved_column_rejected(self):
+        import openpyxl
+
+        book = openpyxl.Workbook()
+        book.remove(book.active)
+        ws = book.create_sheet(title="site")
+        ws.append(["name", "db", "apply"])
+        ws.append(["站点", "MUPLocalDb", "true"])
+        handle = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+        book.save(handle.name)
+        _, warnings, _ = eb.parse_workbook(Path(handle.name))
+        self.assertTrue(any("由命令行控制" in w for w in warnings), warnings)
+        self.assertNotIn("db", eb.parse_workbook(Path(handle.name))[0]["site"][0])
+
+    def test_empty_workbook_is_error(self):
+        path = _write_book({"site": []})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("没有任何数据行" in e for e in errors), errors)
+
+
+class TestEnumAndRules(unittest.TestCase):
+    def test_site_access_level_enum(self):
+        row = list(SAMPLE_SITE)
+        row[3] = "banana"
+        path = _write_book({"site": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("不在允许集合" in e for e in errors), errors)
+
+    def test_element_kind_enum(self):
+        row = list(SAMPLE_ELEMENT_MAST)
+        row[0] = "windmill"
+        path = _write_book({"site": [SAMPLE_SITE], "element": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("kind" in e for e in errors), errors)
+
+    def test_result_point_requires_explicit_flag(self):
+        row = list(SAMPLE_ELEMENT_MAST)
+        row[0] = "result"
+        path = _write_book({"site": [SAMPLE_SITE], "element": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("allow-unverified-result-point=true" in e for e in errors), errors)
+
+    def test_compute_iec_choices(self):
+        base = ["样例站", None, None, None, True, None, None, None, None, None, None,
+                None, None, None, None, None, None, 2, None, "testMESO", None, None,
+                None, None, None]
+        path = _write_book({"site": [SAMPLE_SITE], "synthesis": [base]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("compute-iec" in e for e in errors), errors)
+
+    def test_terrain_stream_xor_tif(self):
+        empty = list(SAMPLE_TERRAIN)
+        empty[1] = None
+        path = _write_book({"site": [SAMPLE_SITE], "terrain": [empty]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("二选一" in e for e in errors), errors)
+
+    def test_mapping_requires_complete_set(self):
+        row = list(SAMPLE_MAPPING)
+        row[3] = None  # se-y 缺
+        path = _write_book({"site": [SAMPLE_SITE], "mapping": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("给全一组" in e for e in errors), errors)
+
+    def test_duplicate_names_blocked(self):
+        path = _write_book({"site": [SAMPLE_SITE, SAMPLE_SITE]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("重复" in e for e in errors), errors)
+
+    def test_weather_needs_source(self):
+        row = list(SAMPLE_WEATHER)
+        row[2] = None  # tim-from 清掉，tim/ti/tisd 全空
+        path = _write_book({"weather": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("至少提供" in e for e in errors), errors)
+
+    def test_synthesis_seed_requires_reference(self):
+        row = ["样例站", None, None, None, True, None] + [None] * 19
+        path = _write_book({"site": [SAMPLE_SITE], "synthesis": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
+        self.assertTrue(any("reference-climatology" in e for e in errors), errors)
+
+
+class TestDependencyBlocking(unittest.TestCase):
+    def test_site_reference_missing_and_probe_missing(self):
+        """site 列引用名不在 site sheet 且探针 missing → 依赖拦截。"""
+        row = list(SAMPLE_ELEMENT_MAST)
+        row[5] = "不存在的站"
+        path = _write_book({"site": [SAMPLE_SITE], "element": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, warnings = eb.validate_tables(tables, [path.parent],
+                                              query_rows=_fake_rows(0), db="X_verify")
+        self.assertTrue(any("依赖拦截" in e for e in errors), errors)
+
+    def test_site_reference_preexisting_in_db_passes(self):
+        row = list(SAMPLE_ELEMENT_MAST)
+        row[5] = "库内已有站"
+        path = _write_book({"element": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, warnings = eb.validate_tables(tables, [path.parent],
+                                              query_rows=_fake_rows(3), db="X_verify")
+        self.assertEqual([e for e in errors if "依赖拦截" in e], [])
+
+    def test_site_reference_unknown_probe_warns_only(self):
+        def _raise(db, sql):
+            raise RuntimeError("sqlcmd not found")
+        row = list(SAMPLE_ELEMENT_MAST)
+        row[5] = "某站"
+        path = _write_book({"element": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, warnings = eb.validate_tables(tables, [path.parent],
+                                              query_rows=_raise, db="X_verify")
+        self.assertEqual(errors, [])
+        self.assertTrue(any("无法判定" in w for w in warnings), warnings)
+
+
+class TestOrchestration(unittest.TestCase):
+    def test_chain_order_and_argv(self):
+        """六板块全有数据：调用序 site→terrain→weather→turbine→element→mapping，
+        且每条 argv 带 --db 与 --json、无 --apply。"""
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            turbine = _turbine_row(Path(tmp))
+            path = _write_book({"site": [SAMPLE_SITE], "terrain": [SAMPLE_TERRAIN],
+                                "weather": [SAMPLE_WEATHER], "turbine": [turbine],
+                                "element": [SAMPLE_ELEMENT_MAST],
+                                "mapping": [SAMPLE_MAPPING]})
+            report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                                  out_dir=Path(tempfile.mkdtemp()),
+                                  query_rows=_fake_rows(1), runner=_ok_runner(calls))
+        self.assertTrue(report["ok"], report)
+        order = [script for script, _ in calls]
+        self.assertEqual(order, ["mup_site_import.py", "mup_terrain_import.py",
+                                 "mup_weather_import.py", "mup_turbine_import.py",
+                                 "mup_element_import.py", "mup_mapping_import.py"])
+        for script, argv in calls:
+            self.assertIn("--db", argv)
+            self.assertNotIn("--apply", argv)
+            self.assertIn("--json", argv)
+            self.assertNotIn("--danger-write-prod", argv)
+        status = {s["sheet"]: s["status"] for s in report["steps"]}
+        self.assertEqual(status["cfd"], "skipped")
+        self.assertEqual(status["synthesis"], "skipped")
+
+    def test_apply_failure_stops_chain(self):
+        """apply 模式下 weather 失败 → element/mapping 不被调用，报告 stopped。"""
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            turbine = _turbine_row(Path(tmp))
+            path = _write_book({"site": [SAMPLE_SITE], "terrain": [SAMPLE_TERRAIN],
+                                "weather": [SAMPLE_WEATHER], "turbine": [turbine]})
+            report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                                  out_dir=Path(tempfile.mkdtemp()),
+                                  query_rows=_fake_rows(1),
+                                  runner=_fail_runner_once("weather", calls))
+        order = [script for script, _ in calls]
+        self.assertIn("mup_weather_import.py", order)
+        self.assertNotIn("mup_turbine_import.py", order)
+        self.assertFalse(report["ok"])
+        self.assertIn("weather", report["stopped"])
+
+    def test_dry_run_dependency_failure_is_expected(self):
+        """dry-run：terrain 解析不到 site（apply 时由 site sheet 创建）→
+        expected-dry-run，整体仍 ok，且后续步骤继续跑完。"""
+        calls = []
+        path = _write_book({"site": [SAMPLE_SITE], "terrain": [SAMPLE_TERRAIN],
+                            "weather": [SAMPLE_WEATHER], "element": [SAMPLE_ELEMENT_MAST]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1),
+                              runner=_fail_runner_once("terrain", calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        status = {s["sheet"]: s["status"] for s in report["steps"]}
+        self.assertEqual(status["terrain"], "expected-dry-run")
+        self.assertEqual(status["weather"], "ok")
+        self.assertEqual(status["element"], "ok")
+
+    def test_dry_run_genuine_failure_reported(self):
+        """dry-run：失败与前置缺对象无关（退出码 3）→ 真失败，整体不 ok。"""
+        def _runner(script, command, work_dir):
+            return {"exit_code": 3, "ok": False, "message": "C# 宿主执行失败",
+                    "code": "compute_failed", "issues": [], "data": {}}
+        path = _write_book({"site": [SAMPLE_SITE], "weather": [SAMPLE_WEATHER]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=_runner)
+        self.assertFalse(report["ok"])
+        status = {s["sheet"]: s["status"] for s in report["steps"]}
+        self.assertEqual(status["weather"], "failed")
+
+    def test_element_grouping_by_call_params(self):
+        """同参数的 mast/turbine 合并一次调用；result（带旗标）另起一次。"""
+        calls = []
+        mast = list(SAMPLE_ELEMENT_MAST)
+        turbine = list(SAMPLE_ELEMENT_MAST)
+        turbine[0], turbine[1] = "turbine", "T01"
+        result = list(SAMPLE_ELEMENT_MAST)
+        result[0], result[1], result[12] = "result", "R01", True
+        path = _write_book({"site": [SAMPLE_SITE], "element": [mast, turbine, result]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=_ok_runner(calls))
+        self.assertTrue(report["ok"])
+        element_calls = [argv for script, argv in calls
+                         if script == "mup_element_import.py"]
+        self.assertEqual(len(element_calls), 2)
+        self.assertEqual(element_calls[0].count("--mast"), 1)
+        self.assertEqual(element_calls[0].count("--turbine"), 1)
+        self.assertEqual(element_calls[1].count("--result"), 1)
+        self.assertIn("--allow-unverified-result-point", element_calls[1])
+        self.assertNotIn("--allow-unverified-result-point", element_calls[0])
+
+    def test_weather_tim_from_defaults_source_db_to_target(self):
+        """--tim-from 未给 source-db 时缺省=目标副本库（不读生产库）。"""
+        calls = []
+        path = _write_book({"weather": [SAMPLE_WEATHER]})
+        eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                     out_dir=Path(tempfile.mkdtemp()),
+                     query_rows=_fake_rows(1), runner=_ok_runner(calls))
+        argv = calls[0][1]
+        self.assertIn("--tim-from", argv)
+        self.assertIn("MUPLocalDb_x_verify", argv[argv.index("--source-db") + 1])
+
+    def test_cfd_set_column_splits_pairs(self):
+        calls = []
+        row = dict(zip(HEADERS["cfd"],
+                       ["样例站", None, "0,22.5", None, 2] + [None] * 11 +
+                       ["kl_nfirst=10;kl_ratiomax=100"] + [None] * 8))
+        row["_row"] = 2
+        self.assertEqual(row["set"], "kl_nfirst=10;kl_ratiomax=100")
+        path = _write_book({"site": [SAMPLE_SITE], "cfd": [list(row.values())[:-1]]})
+        eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                     out_dir=Path(tempfile.mkdtemp()),
+                     query_rows=_fake_rows(1), runner=_ok_runner(calls))
+        argv = [argv for script, argv in calls if script == "mup_cfd_import.py"][0]
+        self.assertEqual(argv.count("--set"), 2)
+        self.assertIn("kl_nfirst=10", argv)
+        self.assertIn("kl_ratiomax=100", argv)
+
+
+class TestGuards(unittest.TestCase):
+    def test_prod_db_hard_rejected_even_dry_run(self):
+        for apply in (False, True):
+            calls = []
+            report = eb.run_chain.__globals__  # noqa: F841 - 占位防误删
+            exit_code = eb.main(["--excel", "whatever.xlsx",
+                                 "--db", "MUPLocalDb", "--apply"] if apply else
+                                ["--excel", "whatever.xlsx", "--db", "muplocaldb"])
+            self.assertEqual(exit_code, eb.EXIT_INPUT, apply)
+
+    def test_apply_whitelist_suffix_required(self):
+        exit_code = eb.main(["--excel", "whatever.xlsx",
+                             "--db", "MUPLocalDb_notwhitelisted", "--apply"])
+        self.assertEqual(exit_code, eb.EXIT_INPUT)
+
+    def test_missing_excel(self):
+        exit_code = eb.main(["--excel", "Z:/no/such/file.xlsx",
+                             "--db", "MUPLocalDb_x_verify"])
+        self.assertEqual(exit_code, eb.EXIT_INPUT)
+
+    def test_argv_builder_never_emits_danger_flag(self):
+        """全部 argv 组装器对任何行组合都不可能产出 --danger-write-prod。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            rows_by_sheet = {
+                "site": [dict(zip(HEADERS["site"], SAMPLE_SITE))],
+                "terrain": [dict(zip(HEADERS["terrain"], SAMPLE_TERRAIN))],
+                "weather": [dict(zip(HEADERS["weather"], SAMPLE_WEATHER))],
+                "turbine": [dict(zip(HEADERS["turbine"], _turbine_row(Path(tmp))))],
+                "element": [dict(zip(HEADERS["element"], SAMPLE_ELEMENT_MAST))],
+                "mapping": [dict(zip(HEADERS["mapping"], SAMPLE_MAPPING))],
+            }
+            for sheet, rows in rows_by_sheet.items():
+                for row in rows:
+                    row["_row"] = 2
+                argv_sets = eb.build_argv(sheet, rows, "MUPLocalDb_x_verify", True,
+                                          "样例站", [Path(".")], None, None)
+                for argv in argv_sets:
+                    self.assertNotIn("--danger-write-prod", argv)
+                    self.assertNotIn("--db", argv)  # --db 由 run_chain 统一追加
+                    self.assertNotIn("--apply", argv)
+
+
+class TestNLiteralChannel(unittest.TestCase):
+    def test_non_ascii_literal_gets_n_prefix(self):
+        sql = "SELECT Id FROM dbo.Sites WHERE Name='样例站';"
+        self.assertEqual(eb._n_prefix_literals(sql),
+                         "SELECT Id FROM dbo.Sites WHERE Name=N'样例站';")
+
+    def test_ascii_literal_untouched(self):
+        sql = "SELECT Id FROM dbo.Sites WHERE Name='DEMO';"
+        self.assertEqual(eb._n_prefix_literals(sql), sql)
+
+    def test_existing_n_prefix_not_doubled(self):
+        sql = "WHERE Name=N'样例站';"
+        self.assertEqual(eb._n_prefix_literals(sql), sql)
+
+    def test_probe_regression_real_channel_shape(self):
+        """探针 owner 产出的中文站点名 SQL 缺 N 前缀；编排器通道修复后补上（回归）。"""
+        seen_sql = []
+
+        def _raw_owner_channel(db, sql):
+            seen_sql.append(sql)
+            return [["1"]]
+
+        # owner 通道原样（复现缺 N 前缀的现场）：
+        eb.sr.run_probe(_raw_owner_channel, "db", "site_case_rows", "样例站")
+        self.assertIn("Name='样例站'", seen_sql[0])
+        self.assertNotIn("Name=N'", seen_sql[0])
+        # 编排器读通道（_n_prefix_literals 包装后）：
+        fixed = eb._n_prefix_literals(seen_sql[0])
+        self.assertIn("Name=N'样例站'", fixed)
+
+
+if __name__ == "__main__":
+    unittest.main()
