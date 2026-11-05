@@ -7,6 +7,7 @@
 import json
 import os
 import unittest
+import importlib.util
 from unittest.mock import MagicMock, patch
 
 import mup_section_readiness as sr
@@ -160,11 +161,13 @@ class TestPreflightQueueSemantics(unittest.TestCase):
         self.assertEqual(sections, {"cfd", "comprehensive"})
 
     def test_dependency_queued_earlier_is_trusted_not_blocked(self):
-        """terrain/element 与 cfd 同队列且在前：它们的数据层产物不在库里也不拦（既有门负责）。
+        """terrain/project/element 与 cfd 同队列且在前：它们的产物不在库里也不拦（既有门负责）。
 
-        「本队列更早的板块会产它」这条信任只对**数据层真有写者**的项成立。地形挂载（断点 D2）
-        在数据链里根本没有写者——把它按更早生产者降级成提示就是假承诺，门照样会跑到 cfd
-        才炸。所以同一份库里：元素点缺 → 只提示；地形挂载缺 → 照样拦。
+        2026-11-06 语义变更：地形挂载（断点 D2）曾经靠 `gui_only` 硬拦——那时数据层确实没写者。
+        `mup_terrain_import --mount-stream/--mount-site` 落地后三行形可数据层复刻，继续硬拦就是
+        拦一个已经能自动化的板块，所以它和元素点走同一条「更早生产者」信任降级。
+        「无写者不许降级」这条机制本身由
+        `test_gui_only_probe_still_refuses_the_earlier_producer_trust` 用注入探针守住。
         """
         rows = _rows_by_marker({"dbo.GeoData": 0, "dbo.Elements": 0,
                                "MTDSiteOrographyData": 0})
@@ -175,26 +178,59 @@ class TestPreflightQueueSemantics(unittest.TestCase):
         self.assertNotIn("element_point_rows", blocked, "element 在本队列更早跑，不该重复拦")
         self.assertIn("element_point_rows", advised)
         self.assertIn("更早的板块", advised["element_point_rows"])
-        # D2：GUI-only 项不吃「更早生产者」这条降级
-        self.assertIn("terrain_mounted", blocked)
-        self.assertIn("数据层无写者", blocked["terrain_mounted"])
-        self.assertIn("拒绝起跑", blocked["terrain_mounted"])
+        # D2 撤标后：地形挂载缺块同样只提示，不再硬拦
+        self.assertNotIn("terrain_mounted", blocked, "地形挂载已可数据层复刻，不该再硬拦")
+        self.assertIn("terrain_mounted", advised)
+        self.assertIn("更早的板块", advised["terrain_mounted"])
+        self.assertEqual(blocking, [], "这条队列里没有真缺块")
 
     def test_ready_probe_gap_outside_queue_blocks_with_boundary(self):
-        """D2 边界：库里没有地形挂载且本队列不会产它 → 拦，并把「数据层无写者」说清。"""
+        """库里没有地形挂载且本队列不会产它 → 照样拦，并把「该跑哪个写者」说清。
+
+        撤掉 `gui_only` 不等于放行：单跑 cfd 时没有任何更早板块会产这条挂载行，
+        fail-closed 不变，只是报文从「只有 GUI 会产」换成可执行的补救指引。
+        """
         rows = _rows_by_marker({"MTDSiteOrographyData": 0})
         blocking, _adv = self._preflight(["cfd"], rows)
         hit = [item for item in blocking if item["probe"] == "terrain_mounted"]
         self.assertEqual(len(hit), 1)
-        self.assertIn("数据层无写者", hit[0]["message"])
-        self.assertIn("创建一个新建模", hit[0]["message"])
+        self.assertIn("拒绝起跑", hit[0]["message"])
+        self.assertIn("mup_terrain_import --mount-stream", hit[0]["message"])
+        self.assertNotIn("数据层无写者", hit[0]["message"])
 
     def test_missing_synthesis_seed_reports_d1_boundary(self):
+        """D1 现在的拦法理由：写者存在，但首张综合卡没有 ComputationId 键源。"""
         rows = _rows_by_marker({"dbo.WRAAnalysis": 0})
         blocking, _adv = self._preflight(["comprehensive"], rows)
         hit = [item for item in blocking if item["probe"] == "synthesis_seed_rows"]
         self.assertEqual(len(hit), 1)
         self.assertIn("断点 D1", hit[0]["message"])
+        self.assertIn("mup_synthesis_import --seed", hit[0]["message"])
+        self.assertIn("ComputationId", hit[0]["message"])
+        self.assertNotIn("数据层无写者", hit[0]["message"])
+
+    def test_gui_only_probe_still_refuses_the_earlier_producer_trust(self):
+        """机制守线：真·无写者的缺块不吃「本队列更早的板块会产它」这条降级。
+
+        注册表里现在已没有 `gui_only` 探针（D1/D2 三条随三写者落地撤了标记），所以这条用
+        注入的临时探针测机制，不绑任何台账文案——文案会随写者更新，机制不会。
+        """
+        fake = sr._atomic("临时：只有 GUI 会产的对象", "project",
+                         "SELECT COUNT(*) FROM dbo.Cases WHERE Parent_Id=({site_sub});",
+                         scope="site", gui_only=True)
+        manifest = {"sections": {
+            "project": {"title": "新建工程项目"},
+            "cfd": {"title": "发送 CFD 计算", "readyProbe": "_test_gui_only"},
+        }}
+        titles = {"project": "新建工程项目", "cfd": "发送 CFD 计算"}
+        with patch.dict(sr.PROBES, {"_test_gui_only": fake}):
+            blocking, adv = sr.preflight_sections(
+                manifest, ["project", "cfd"], "MUPLocalDb", "DEMO",
+                _rows_by_marker({"dbo.Cases": 0}), titles=titles)
+        self.assertEqual([item["probe"] for item in blocking], ["_test_gui_only"])
+        self.assertIn("拒绝起跑", blocking[0]["message"])
+        self.assertIn("数据层无写者", blocking[0]["message"])
+        self.assertEqual(adv, [])
 
     def test_soft_linkage_gap_is_advisory_only(self):
         """D4 气象↔塔名纽带：判到 0 只提示，不拦（不代表气象缺失）。"""
@@ -235,6 +271,64 @@ class TestPreflightQueueSemantics(unittest.TestCase):
                                              _fake_rows(0))
         self.assertEqual(blocking, [])
         self.assertEqual(adv, [])
+
+
+class TestProbeLedgerIsStillTrue(unittest.TestCase):
+    """探针台账与代码同步：三件套落地后不许再写「数据层无写者」。
+
+    这一类漂移是 2026-11-06 三项待修小项的根因：写者已进仓，探针还停在「只有 GUI 会产」，
+    于是预检硬拦一个已经能自动化的板块。文案 + `gui_only` 标记都由这三条钉住。
+    """
+
+    #: 已落地的数据层写者 → 该写者负责的探针名。
+    WRITERS = {
+        "terrain_mounted": ("mup_terrain_import", "--mount-stream"),
+        "roughness_mounted": ("mup_roughness_import", None),
+        "synthesis_seed_rows": ("mup_synthesis_import", "--seed"),
+    }
+
+    def test_landed_writers_are_named_and_no_longer_marked_gui_only(self):
+        for probe, (module, flag) in sorted(self.WRITERS.items()):
+            spec = sr.PROBES[probe]
+            self.assertFalse(spec["gui_only"],
+                             "{} 的写者 {} 已落地，gui_only 标记必须撤".format(probe, module))
+            self.assertIn(module, spec["boundary"],
+                          "{} 的边界文案要点名写者 {}".format(probe, module))
+            if flag:
+                self.assertIn(flag, spec["boundary"])
+            self.assertIsNotNone(
+                importlib.util.find_spec(module),
+                "{} 的边界点了 {}, 但仓库里没有这个模块（文案跑在代码前面）".format(probe, module))
+
+    def test_no_probe_boundary_claims_an_absent_writer(self):
+        """任何探针都不许再写「数据层无写者 / 8 个接口无一有写库能力」这类过期判词。"""
+        stale = ("数据层无写者", "无一有", "无 mup_", "不假装可自动化。")
+        for name, spec in sorted(sr.PROBES.items()):
+            for token in stale:
+                self.assertNotIn(
+                    token, spec["boundary"],
+                    "{} 的边界文案含过期判词 {!r}：写者落地后要同步撤标记并改文案".format(name, token))
+
+    def test_roughness_mount_gap_follows_the_normal_trust_rule(self):
+        """粗糙度挂载（原「链上真空白」）不再是 GUI-only：缺块按真缺块报，不写死「只有 GUI 能产」。
+
+        今天没有板块把它声明成 readyProbe，所以这条只是把「撤标后若被声明」的语义钉住：
+        更早板块会产它 → 提示；不会产 → 拦，但报文指向 mup_roughness_import。
+        """
+        manifest = {"sections": {
+            "project": {"title": "新建工程项目"},
+            "cfd": {"title": "发送 CFD 计算", "readyProbe": "roughness_mounted"},
+        }}
+        titles = {"project": "新建工程项目", "cfd": "发送 CFD 计算"}
+        rows = _rows_by_marker({"MTDSiteRoughnessDataWithDatabase": 0})
+        blocking, adv = sr.preflight_sections(
+            manifest, ["project", "cfd"], "MUPLocalDb", "DEMO", rows, titles=titles)
+        self.assertEqual(blocking, [])
+        self.assertEqual([item["probe"] for item in adv], ["roughness_mounted"])
+        blocking, _adv = sr.preflight_sections(
+            manifest, ["cfd"], "MUPLocalDb", "DEMO", rows, titles=titles)
+        self.assertEqual([item["probe"] for item in blocking], ["roughness_mounted"])
+        self.assertIn("mup_roughness_import", blocking[0]["message"])
 
 
 class TestLauncherPreflightWiring(unittest.TestCase):

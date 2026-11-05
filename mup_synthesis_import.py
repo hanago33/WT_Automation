@@ -67,6 +67,12 @@
     读回时逐列带回 DATALENGTH 并在解码前断言 len(hex)==2×DATALENGTH。过去默认 -W 通道
     把变长列按 256 个显示字符裁掉（-W 与 -y 互斥），实测 145 字符的 Description 只回读
     64 字符照样落库并报 [OK]；现在不符即 fail-closed（db_guard，明确「未写库」）。
+   · 文本落库与代码页（2026-11-06 minor-fixes ③，两条路径统一）：所有写库文本列与按名
+     查重的读侧比对都走 `_sql_text()`（非 ASCII ⇒ `CONVERT(nvarchar(max), 0x<UTF-16LE hex>)`），
+     克隆源读回来的 t/s 列走 `_sql_text_or_null()`。原因是 mw._run_sql 按 UTF-8 字节喂 stdin，
+     而 sqlcmd 按**控制台代码页**解释：GBK(936) 下 `N'综合6'` 落库成 `缁煎悎6`，
+     而旧的克隆路径写值与写后校验用同一种乱码 ⇒ 两头一致、校验照样 [OK]（静默错）。
+     不变式：plan.sql / rollback.sql 必须纯 ASCII（tests/test_synthesis_import.py 钉住）。
 
 红线
 ----
@@ -382,8 +388,15 @@ def _sql_text(value: Optional[str]) -> str:
 
     为什么必须绕开：sqlcmd 从 stdin 读脚本时按**控制台代码页**解释字节（中文 Windows =
     GBK），直接塞 UTF-8 的 N'综合6' 会被落库成乱码（实测 UNICODE()=37734 而非 22330，
-    DATALENGTH 也变长）。hex 形式是纯 ASCII，与代码页无关；读回侧不受影响
-    （输出按 -f 65001 正常解码）。克隆路径的历史写法不动，--seed 的所有文本列走这里。
+    DATALENGTH 也变长；2026-11-05 seed 报告 §5.1 本机复现：控制台 CP=936 时 `N'综合6'`
+    落库成 `缁煎悎6`（UNICODE=32513、DATALENGTH=8），CP=65001 时才正确）。
+    hex 形式是纯 ASCII，与代码页无关；读回侧不受影响（输出按 -f 65001 正常解码）。
+
+    覆盖面（2026-11-06 补齐，见 minor-fixes 报告）：**两条路径的所有文本落库都走这里**——
+    --seed 一开始就用它，克隆路径当时留着没动，于是在同样环境下写 `综合{N}` 与
+    克隆源的「场区 1」会静默乱码落库（更糟的是查重/写后校验都用同一种乱码字面量，
+    两头错得一致，校验照样通过）。读侧比对（同名查重、写后校验的 Name）也用它，
+    否则查重要么查不到、要么与写值一起错。
     """
     if value is None:
         return "NULL"
@@ -391,6 +404,17 @@ def _sql_text(value: Optional[str]) -> str:
     if all(ord(ch) < 128 for ch in text):
         return _lit(text)
     return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+
+def _sql_text_or_null(value: Optional[str]) -> str:
+    """sqlcmd 文本协议还原 + 代码页无关落库：None 或渲染文本 'NULL' → NULL，其余走 _sql_text。
+
+    与 `_lit_or_null` 同一条判据（那个给 ASCII 场景用），差别只在非 ASCII 时改吐 hex CONVERT：
+    `_clone_literals` 的 t/s 列就是从 sqlcmd 输出还原回来的文本，再写回去必须与代码页无关。
+    """
+    if value is None or (isinstance(value, str) and value.strip().upper() == "NULL"):
+        return "NULL"
+    return _sql_text(value)
 
 
 def _num(value: Any) -> str:
@@ -755,9 +779,11 @@ def _clone_literals(db: str, table: str, schema: dict[str, str], where: str,
         if name in overrides:
             out[name] = overrides[name]
         elif kind == "t":
-            out[name] = _lit_or_null(_hex_text(token))
+            # 代码页无关落库（2026-11-06）：t 列是 hex 通道解码回来的真文本，克隆源里的
+            # 「场区 1」这类非 ASCII 值若按 N'…' 原样写回，GBK 控制台下会静默乱码。
+            out[name] = _sql_text_or_null(_hex_text(token))
         elif kind == "s":
-            out[name] = _lit_or_null(token)
+            out[name] = _sql_text_or_null(token)
         else:
             if token.strip().upper() == "NULL":
                 out[name] = "NULL"
@@ -879,7 +905,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         "SELECT COUNT(*) FROM dbo.WRAAnalysis a "
         "JOIN dbo.ComputationObject c ON c.Id=a.ComputationObject_Id "
         "WHERE c.Parent_Id=" + _lit(case_id) +
-        " AND (a.Name=" + _lit(new_name) + " OR a.SynthesisNumber=" + _num(new_number) + ");")
+        " AND (a.Name=" + _sql_text(new_name) + " OR a.SynthesisNumber=" + _num(new_number) + ");")
     if int(dup[0][0]) > 0:
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                f"同名/同序号综合已存在: {new_name}#{new_number}（fail-closed）")
@@ -1003,8 +1029,11 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         ewr_point_id = ref["ExtremeWindReferencePointId"]
     wra_lit = {
         "Id": _lit(analysis_id),
-        "Description": _lit(spec.description),
-        "Name": _lit(new_name),
+        # 名称/描述是本次代码页修复的正主：默认名 `综合{N}` 与用户给的中文描述在 GBK
+        # 控制台下按 N'…' 直写会落库成乱码，写后校验又用同一种字面量比对（错得一致，
+        # 照样 [OK]）。与 --seed 同口径走 _sql_text。
+        "Description": _sql_text(spec.description),
+        "Name": _sql_text(new_name),
         "SynthesisNumber": _num(new_number),
         "ExtremeWindReferencePointId": ewr_point_id,
         "ExtremeWindReference_Id": ewr_ref_id,
@@ -1393,7 +1422,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         "SELECT COUNT(*) FROM dbo.WRAAnalysis a "
         "JOIN dbo.ComputationObject c ON c.Id=a.ComputationObject_Id "
         "WHERE c.Parent_Id=" + _lit(case_id) +
-        " AND (a.Name=" + _lit(new_name) + " OR a.SynthesisNumber=" + _num(new_number) + ");")
+        " AND (a.Name=" + _sql_text(new_name) + " OR a.SynthesisNumber=" + _num(new_number) + ");")
     if int(dup[0][0]) > 0:
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                f"同名/同序号综合已存在: {new_name}#{new_number}（fail-closed）")
@@ -1626,7 +1655,7 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             "SELECT "
             f"(SELECT COUNT(*) FROM dbo.ComputationObject WHERE Id={_lit(plan.computation_object_id)}"
             f" AND Discriminator={_lit(DISC_WRA_OBJECT)} AND Parent_Id={_lit(plan.case_id)}),"
-            f"(SELECT COUNT(*) FROM dbo.WRAAnalysis WHERE Id={a} AND Name={_lit(plan.name)}"
+            f"(SELECT COUNT(*) FROM dbo.WRAAnalysis WHERE Id={a} AND Name={_sql_text(plan.name)}"
             f" AND SynthesisNumber={plan.synthesis_number}"
             f" AND ReferenceClimatology_Id={_lit(plan.climato_config_id)}"
             f" AND ComputationObject_Id={_lit(plan.computation_object_id)}),"
