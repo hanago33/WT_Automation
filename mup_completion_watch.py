@@ -176,7 +176,19 @@ from mup_vault_names import (  # noqa: E402  (导入位置跟随既有分区，�
     synthesis_vault_mandatory_products,   # 生产必出 2 件套（.wri + .wrp）
     synthesis_optional_products,
     synthesis_map_product,
+    CFD_ATTR_CASE_GUID,
+    CFD_ATTR_CFD_COUNTER,
+    CFD_ATTR_OTHER,
+    CFD_RESULT_FAMILY_COUNT,
+    cfd_result_attribution,
 )
+
+# 结果登记（七态门条件 3）的两条观测通道。文件面前缀是**猜测**（真实命名前缀是
+# Cases.Id，不是进程内数字计数器），DB 面 `CFDResultFiles × Files.Discriminator`
+# 的 9 族齐套是**登记事实**；两条都允许满足条件 3，但谁满足了必须可归因（见 resultChannel）。
+RESULT_CHANNEL_FILE = "file_prefix"
+RESULT_CHANNEL_DB = "db_family_fingerprint"
+RESULT_CHANNEL_NONE = "none"
 
 
 # ---------------------------------------------------------------------------
@@ -336,10 +348,24 @@ class MupCompletionWatcher(_WatcherBase):
 
     def __init__(self, vault_root, cfd_ids=(), expected_ids=None, expected_gaps=(),
                  cfg=None, clock=None, scan=None, sleep=None,
-                 sent_wall=None, not_ready_reason=None):
+                 sent_wall=None, not_ready_reason=None,
+                 case_prefix=None, result_probe=None):
         _WatcherBase.__init__(self, vault_root, cfg, clock, scan, sleep,
                               sent_wall=sent_wall,
                               not_ready_reason=not_ready_reason)
+        # 结果登记面（条件 3）的两条通道，都是**可选注入**，缺省行为与改动前逐字一致：
+        #   · case_prefix：真实 Vault 的 `RESULT_FILES` 前缀是 `Cases.Id`（Case GUID），
+        #     不是 `{cfdId}_` 数字计数器（监控探查 §7-①）。给了就按 GUID 前缀收窄，
+        #     注意归因粒度随之降到「本 Case」——同 Case 的多个 CFD 共用一个前缀，
+        #     per-CFD 归因在这一面拿不到，必须由 result_probe 补。
+        #   · result_probe：只读 callable(cfd_id) → True/False/None，回答「这个 CFD 的
+        #     CFDResultFiles 是否 9 族齐套」。None = 判不了（不连库/DB 不可达），
+        #     此时回落到文件面，与改动前一致。判定环自己**永不连库**（红线不变），
+        #     连不连由调用方决定，所以这里是注入而不是 import。
+        self.case_prefix = str(case_prefix).strip() if case_prefix else ""
+        self.result_probe = result_probe if callable(result_probe) else None
+        self._db_ready = {}          # cid key -> True/False（探针明确答案才记，None 不记）
+        self._probe_errors = []      # 探针自身失败原因（只进 diagnostics，不改判据）
         self.cfd_ids = tuple(cfd_ids or ())
         # expected_ids: {cfdId: set(期望结果名家族前缀)}；None/空 = 增量发现模式。
         self.expected_ids = dict(expected_ids or {})
@@ -361,6 +387,86 @@ class MupCompletionWatcher(_WatcherBase):
         # not_started / 缺口归因
         self._any_signal = False
         self._gaps_hit = set()
+
+    # -- 结果登记面（条件 3）：文件面前缀 × DB 侧 9 族指纹，两条通道可归因 -------
+    def _matches_result(self, name, cid):
+        """一个结果件是否归到本次关注的 CFD 名下。
+
+        `case_prefix` 给了就走真实命名族 `{CaseGUID}_*`；否则维持既有 `{cfdId}_` 前缀，
+        不改变未接线调用方的行为。
+        """
+        if self.case_prefix:
+            return is_new_result_for(name, case_prefix=self.case_prefix)
+        return is_new_result_for(name, cid)
+
+    def _db_result_ready(self, cid):
+        """问一次 DB 指纹：True/False 记下来复用，None（判不了）不记、不改判据。
+
+        探针自己炸了不折算成 False —— 「连不上」和「没登记齐」是两件事，前者只进
+        diagnostics.probeErrors，让调度去看库，而不是把一轮好端端的计算判死。
+        """
+        if self.result_probe is None or cid is None:
+            return None
+        key = _id_key(cid)
+        if key in self._db_ready:
+            return self._db_ready[key]
+        try:
+            verdict = self.result_probe(cid)
+        except Exception as exc:  # noqa: BLE001 - 观测面失败不得污染判据
+            reason = "{}: {}".format(cid, exc)
+            if reason not in self._probe_errors:
+                self._probe_errors.append(reason)
+            return None
+        if verdict is None:
+            return None
+        ready = bool(verdict)
+        if ready:
+            # 结果登记是单调的（齐套的 CFD 不会自己退回缺件），齐了就不再每轮重问 sqlcmd。
+            # 未齐时不缓存 False：下一轮可能就齐了，缓存 False 会把门永远锁死。
+            self._db_ready[key] = True
+        return ready
+
+    def _result_channel(self, cid, file_hits):
+        """条件 3 到底是被哪条通道满足的（completed 的 reason 要能复盘）。"""
+        if file_hits:
+            return RESULT_CHANNEL_FILE
+        if self._db_result_ready(cid) is True:
+            return RESULT_CHANNEL_DB
+        return RESULT_CHANNEL_NONE
+
+    def _result_attribution(self):
+        """文件面这一帧是按哪套 id 空间收窄的（只报事实，不作判据）。
+
+        词汇表归 leaf（`mup_vault_names.CFD_ATTR_*`）：真实 Case GUID 前缀 vs legacy 进程内
+        数字计数器。同 Case 的多个 CFD 共用一个 GUID 前缀 ⇒ 文件面的归因粒度会降到「本
+        Case」，per-CFD 断言只能靠 DB 指纹补，这一事实必须随帧报出去。
+        """
+        targets = list(self.expected_ids) or list(self.cfd_ids or ())
+        if self.case_prefix:
+            return cfd_result_attribution(case_prefix=self.case_prefix)
+        if not targets:
+            return CFD_ATTR_OTHER
+        return cfd_result_attribution(cfd_id=targets[0])
+
+    def _channel_summary(self, per_cid):
+        """把「条件 3 靠哪条通道满足」写成一句可复盘的话（completed 的 reason 里必须带）。
+
+        只报 completed 不报通道，就等于把「数字前缀命中」与「DB 9 族齐套」两种成因压成
+        同一个词 —— 后者在真实命名下本不可能由文件面给出，事后无法分辨是门判对了还是
+        走的是另一面。
+        """
+        channels = {}
+        for key, frame in (per_cid or {}).items():
+            channel = (frame or {}).get("resultChannel") or RESULT_CHANNEL_NONE
+            channels.setdefault(channel, []).append(key)
+        parts = []
+        if channels.get(RESULT_CHANNEL_FILE):
+            parts.append("文件面前缀命中 cfdId={}".format(
+                ",".join(sorted(channels[RESULT_CHANNEL_FILE]))))
+        if channels.get(RESULT_CHANNEL_DB):
+            parts.append("DB 侧 {} 族登记齐套 cfdId={}（文件面前缀未命中，走交叉校验通道）".format(
+                CFD_RESULT_FAMILY_COUNT, ",".join(sorted(channels[RESULT_CHANNEL_DB]))))
+        return "；".join(parts) or ("归因 {}".format(self._result_attribution()))
 
     # -- 新鲜性（C1/C8：基线增量 + mtime 时间下界） -----------------------
     def _is_fresh(self, name, current, baseline_entries):
@@ -443,7 +549,7 @@ class MupCompletionWatcher(_WatcherBase):
 
         # 条件 3：RESULT_FILES 基线增量 × 目标 id 前缀收窄（C4 per-id 归因）
         for name in sorted(set(res_now) - set(base_res)):
-            if any(is_new_result_for(name, cid) for cid in targets):
+            if any(self._matches_result(name, cid) for cid in targets):
                 if name not in self._new_results:
                     self._new_results.add(name)
                     changed = True
@@ -451,14 +557,14 @@ class MupCompletionWatcher(_WatcherBase):
         # 目标前缀签名稳定（C4：只对属于本 watcher 目标的前缀文件做签名）
         target_names = set()
         for name in res_now:
-            if any(is_new_result_for(name, cid) for cid in targets):
+            if any(self._matches_result(name, cid) for cid in targets):
                 target_names.add(name)
         ids = list(dict.fromkeys(
             int(c) for c in targets if isinstance(c, int) or str(c).isdigit()))
         for cid in ids:
             subset = tuple(sorted(
                 (n, res_now[n][0], round(res_now[n][1], 3))
-                for n in target_names if is_new_result_for(n, cid)))
+                for n in target_names if self._matches_result(n, cid)))
             prev = self._res_sig.get(cid)
             if prev is None:
                 self._res_sig[cid] = subset
@@ -467,6 +573,21 @@ class MupCompletionWatcher(_WatcherBase):
             else:
                 self._res_sig[cid] = subset
                 self._res_stable_polls[cid] = 1
+                changed = True
+        # 给了 Case GUID 前缀时，per-id 数字分桶不适用（同 Case 共用一个前缀）：
+        # 用 "case" 键单独做一份签名稳定，供「文件面走 GUID 通道」时判稳定。
+        if self.case_prefix:
+            subset = tuple(sorted(
+                (n, res_now[n][0], round(res_now[n][1], 3))
+                for n in target_names if self._matches_result(n, None)))
+            prev = self._res_sig.get("case")
+            if prev is None:
+                self._res_sig["case"] = subset
+            elif subset == prev:
+                self._res_stable_polls["case"] = self._res_stable_polls.get("case", 0) + 1
+            else:
+                self._res_sig["case"] = subset
+                self._res_stable_polls["case"] = 1
                 changed = True
 
         if self._seen or self._new_results or self._cancel_markers or self._error_markers:
@@ -504,12 +625,18 @@ class MupCompletionWatcher(_WatcherBase):
                     stable.append(name)
                 else:
                     growing.append(name)
-            matched = sorted(r for r in self._new_results if is_new_result_for(r, cid))
+            matched = sorted(r for r in self._new_results if self._matches_result(r, cid))
+            # 条件 3 的两条通道：文件面前缀命中（主通道）；DB 侧 9 族登记指纹（交叉印证）。
+            # DB 指纹**不能单独**放行：logout 新鲜+稳定（条件 1/2）仍是硬合取项。
+            db_ready = self._db_result_ready(cid)
+            file_hits = len(matched) >= self.cfg.min_new_results
             per_cid[key] = {"appeared": appeared, "stable": stable,
-                            "growing": growing, "newResults": matched}
+                            "growing": growing, "newResults": matched,
+                            "dbFingerprintReady": db_ready,
+                            "resultChannel": self._result_channel(cid, file_hits)}
             # named 期望模式：required id 必须出现 + 稳定 + 结果达 min_new_results。
             if _id_key(cid) in required_keys:
-                id_ok = bool(stable) and len(matched) >= self.cfg.min_new_results
+                id_ok = bool(stable) and (file_hits or db_ready is True)
                 if not id_ok:
                     all_expected_ok = False
                     missing_expected.append(str(cid))
@@ -520,10 +647,19 @@ class MupCompletionWatcher(_WatcherBase):
             for cid in required_ids:
                 key = str(cid)
                 matched = per_cid.get(key, {}).get("newResults", [])
-                stab = self._res_stable_polls.get(_id_key(cid), 0)
-                if len(matched) >= self.cfg.min_new_results \
-                        and stab >= self.cfg.results_stable_polls:
-                    continue
+                if self.case_prefix:
+                    # GUID 前缀通道的归因粒度是本 Case：签名按 case 桶稳定即可，
+                    # 不再要求 per-cfdId 命中（那一面拿不到 per-CFD 归因）。
+                    if matched and self._res_stable_polls.get(
+                            "case", 0) >= self.cfg.results_stable_polls:
+                        continue
+                else:
+                    stab = self._res_stable_polls.get(_id_key(cid), 0)
+                    if len(matched) >= self.cfg.min_new_results \
+                            and stab >= self.cfg.results_stable_polls:
+                        continue
+                if self._db_result_ready(cid) is True:
+                    continue     # DB 登记指纹齐套：文件面前缀假设落空时不再永远 timeout
                 res_ok = False
 
         delta_done = all_expected_ok and res_ok
@@ -551,6 +687,16 @@ class MupCompletionWatcher(_WatcherBase):
             "staleLogoutFiles": list(self._stale_logout),
             "gapsApplied": list(gaps_applied),
             "solverProcesses": "unknown",  # 红线：进程面不进判定环
+            # 条件 3 走的是哪条通道必须可复盘：真实命名下数字前缀零命中是老 bug 的现场
+            # （监控探查 §7-①），只报 completed 不报「靠什么满足的」就没法定责。
+            "resultChannels": {key: value.get("resultChannel")
+                               for key, value in per_cid.items()},
+            "resultAttribution": self._result_attribution(),
+            "dbFingerprint": {"expectedFamilies": CFD_RESULT_FAMILY_COUNT,
+                              "ready": dict(self._db_ready),
+                              "queried": self.result_probe is not None},
+            "probeErrors": list(self._probe_errors),
+            "casePrefix": self.case_prefix or None,
         }
         result = self._result_frame(now_mono, sub, diagnostics)
         result["perCfd"] = per_cid
@@ -575,16 +721,18 @@ class MupCompletionWatcher(_WatcherBase):
                                        gaps_applied))
             else:
                 result["status"] = "completed"
+                channel_note = self._channel_summary(per_cid)
                 if self._error_markers:
                     # §5.2-3：completed_with_errors 折叠进 completed，不抢占完成；
                     # 错误面只进 diagnostics.errorMarkers，三态恒为 success。
-                    result["reason"] = ("三条件满足：logout 新鲜+稳定 + 目标前缀结果增量齐套"
-                                        "（期望 cfdId=%s）；Error.log 有新增/增长，"
+                    result["reason"] = ("三条件满足：logout 新鲜+稳定 + 结果登记齐套"
+                                        "（期望 cfdId=%s；%s）；Error.log 有新增/增长，"
                                         "已折叠进 diagnostics.errorMarkers（不抢占完成，需人工复核）"
-                                        % sorted(self.expected_ids))
+                                        % (sorted(self.expected_ids), channel_note))
                 else:
-                    result["reason"] = ("三条件满足：logout 新鲜+稳定 + 目标前缀结果增量齐套"
-                                        "（期望 cfdId=%s）" % sorted(self.expected_ids))
+                    result["reason"] = ("三条件满足：logout 新鲜+稳定 + 结果登记齐套"
+                                        "（期望 cfdId=%s；%s）"
+                                        % (sorted(self.expected_ids), channel_note))
             result["threeState"] = three_state_of(result["status"])
             return result
 
@@ -609,9 +757,17 @@ class MupCompletionWatcher(_WatcherBase):
                 result["reason"] = ("到点未完成且 Error.log 有增长（产物缺 + 错误面 → 失败）")
             else:
                 result["status"] = "timeout"
-                result["reason"] = ("超时未完成（%s）" % (
-                    "全程未见到任何信号，可能根本没起算" if not_started
-                    else "见过信号但期望集合未满"))
+                # 到点未完成必须说清「两条通道各看到什么」：只看文件面的人会把
+                # 「前缀猜错」误读成「没算完」（§7-① 的老误诊形状）。
+                detail = ("全程未见到任何信号，可能根本没起算" if not_started
+                          else "见过信号但期望集合未满")
+                if self.result_probe is not None or self.case_prefix:
+                    detail += ("；结果登记通道={}，归因={}，DB 齐套={}，探针失败={}".format(
+                        self._channel_summary(per_cid) or RESULT_CHANNEL_NONE,
+                        self._result_attribution(),
+                        sorted(self._db_ready) or "未齐/未问",
+                        len(self._probe_errors)))
+                result["reason"] = ("超时未完成（%s）" % detail)
             result["threeState"] = three_state_of(result["status"])
             return result
 
@@ -923,17 +1079,22 @@ def _not_ready_payload(what):
 
 
 def wait_for_calculation_completion(cfd_ids=(), expected_ids=None, vault_root=None,
-                                    cfg=None, on_progress=None):
+                                    cfg=None, on_progress=None,
+                                    case_prefix=None, result_probe=None):
     """阻塞等待一批 CFD 计算完成。vault 定位失败 → not_started(notReady=True)。
 
     C13：vault_root 显式传入优先；否则走 mup_paths.vault_root()（WT_Automation
     路径唯一 owner），与接线层同源。
+
+    `case_prefix` / `result_probe` 是结果登记面（条件 3）的两条可选通道，透传给
+    `MupCompletionWatcher`；都不给时行为与既有调用方逐字一致。
     """
     root = vault_root or mup_paths.vault_root()
     if not root:
         return _not_ready_payload("CFD 完成监听")
     watcher = MupCompletionWatcher(root, cfd_ids=cfd_ids or (),
-                                   expected_ids=expected_ids or {}, cfg=cfg or DEFAULT_CONFIG)
+                                   expected_ids=expected_ids or {}, cfg=cfg or DEFAULT_CONFIG,
+                                   case_prefix=case_prefix, result_probe=result_probe)
     watcher.sent_wall = watcher.clock.wall()
     watcher.capture_baseline()
     result = watcher.wait(on_progress=on_progress)

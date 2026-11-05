@@ -42,6 +42,7 @@ import wt_task_queue_window
 import wt_queue_selfcheck
 import wt_project_workdir_parser
 import mup_input_contract
+import mup_section_readiness
 import wt_simple_options
 import wt_mast_config_xml
 import wt_ui_state
@@ -3568,6 +3569,13 @@ class LauncherApp:
                     btn_row2, text="⚡ 数据层录入", command=self._simple_terrain_data_layer,
                     tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
                 ).pack(side=tk.LEFT, padx=(8, 0))
+            if key == "project":
+                # 数据层录入：新建建模站点（Sites+Cases+Configurations 三表落库）；默认拒绝生产库。
+                # 地形挂载/粗糙度挂载不在本接口范围（见方法确认框与预检的 D2/粗糙度边界）。
+                wt_theme.create_flat_button(
+                    btn_row2, text="⚡ 数据层录入", command=self._simple_site_data_layer,
+                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
+                ).pack(side=tk.LEFT, padx=(8, 0))
             if key == "element":
                 # 数据层录入：测风点/风机/结果点元素走 mup_element_import。
                 # 绘图（Mapping）是元素模块里的一个元素类别，不是独立 tab，故同在本板块；
@@ -6285,6 +6293,63 @@ class LauncherApp:
             return
         self._start_simple_queue([section_key])
 
+    def _chain_preflight_site_name(self):
+        """预检用站点名：与数据层按钮同口径（工程目录基名），不另起一套解析。"""
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        return os.path.basename(work_dir.rstrip("\\/")).strip()
+
+    def _chain_preflight_block(self, keys):
+        """起跑前「输入就绪」预检：按 chain_manifest 的 dependsOn/readyProbe 只读探针。
+
+        为什么要它（链审计断点 D6）：`_simple_wait_for_next` 只认「子进程退出码 0 +
+        报告无 failed 步」，前一个板块流程跑绿但库没写对时，要跑到 cfd 才由接口闸门
+        抛 exit 7，且一次只炸一个。本预检把「谁缺谁的哪个 DB 对象」一次报清。
+
+        边界（诚实声明）：
+          · 只读：探针全是 SELECT COUNT，绝不写库；读的是既有只读上下文库
+            （mup_context_db.DEFAULT_DB_NAME），与 `_simple_query_synthesis_numbers` 同口径；
+          · 不放宽既有闸门：判 ready 也照样跑退出码门、报告 failed 步门与 `_GATE_SECTIONS`
+            运行时门（那些集合的语义本轮一个字没改）；预检只会「提前拦」；
+          · fail-closed 只用于「查到且对象为 0」：DB 连不上/站点解析不出来 → unknown →
+            只写警告不拦。否则 sqlcmd 不在 PATH 的机器就再也起不了队列，那才是新 regress。
+        """
+        manifest = getattr(self, "chain_manifest", None)
+        if not manifest:
+            return False  # 清单不可用已由 _chain_block_if_invalid 致命拦截，这里不重复表态
+        site = self._chain_preflight_site_name()
+        titles = {str(key): str((spec or {}).get("title") or key)
+                  for key, spec in ((manifest.get("sections") or {}).items())}
+        try:
+            blocking, advisories = mup_section_readiness.run_preflight(
+                manifest, keys, site_name=site, titles=titles)
+        except Exception as exc:  # noqa: BLE001 - 预检自身失败不得变成第二套硬门
+            self._append_log("输入就绪预检未能执行（不阻断，交由各接口闸门）：{}".format(exc),
+                             tag="warning")
+            return False
+        for item in advisories:
+            self._append_log("预检提示·{}".format(item["message"]), tag="warning")
+        if not blocking:
+            if advisories:
+                self._simple_set_status("预检：{} 项提示（不阻断）".format(len(advisories)),
+                                        "warning")
+            return False
+        lines = []
+        for item in blocking[:12]:
+            lines.append("· [{}] {}".format(item["kind"], item["message"]))
+        if len(blocking) > 12:
+            lines.append("… 另有 {} 项".format(len(blocking) - 12))
+        self._append_log("输入就绪预检未通过（{} 项）：{}".format(
+            len(blocking), "；".join(item["message"] for item in blocking[:6])), tag="error")
+        self._simple_set_status("预检未通过：{} 项缺块".format(len(blocking)), "warning")
+        messagebox.showerror(
+            "输入就绪预检未通过",
+            "以下板块的前置 DB 对象缺失，已拒绝起跑（一次报全，不跑到 CFD 才 exit 7）：\n\n"
+            + "\n".join(lines)
+            + "\n\n站点名按工程目录基名解析：{}。预检只读库，不写任何数据；"
+              "补齐后可重新起跑。".format(site or "（未选择项目目录）"),
+        )
+        return True
+
     def _start_simple_queue(self, keys):
         if getattr(self, "_simple_run_queue", None):
             messagebox.showinfo("提示", "Simple 队列正在运行中，请先停止或等待完成。")
@@ -6293,6 +6358,8 @@ class LauncherApp:
             messagebox.showinfo("提示", "已有自动化流程正在运行，请先等待其完成或停止。")
             return False
         if self._chain_block_if_invalid():
+            return False
+        if self._chain_preflight_block(keys):
             return False
         self.btn_simple_run.config(state=tk.DISABLED)
         self.btn_simple_stop.config(state=tk.NORMAL)
@@ -6727,6 +6794,89 @@ class LauncherApp:
             time.sleep(2.0)
         return []
 
+    # CFD 结果登记交叉校验的读节流：探针在「未齐」时每轮都问一次 sqlcmd 太贵（一次几百 ms），
+    # 60s 一次足够——文件面才是主通道，DB 面只是补 §7-① 那个前缀假设落空的缺口。
+    _GATE_RESULT_PROBE_MIN_INTERVAL_SECONDS = 60.0
+
+    def _simple_gate_cfd_result_channels(self, ctx):
+        """给 CFD 完成门准备两条结果登记通道：Case GUID 前缀 + 9 族只读指纹探针。
+
+        为什么必须接线（监控探查 §7-①）：真实 `RESULT_FILES` 前缀是 `Cases.Id`，
+        门里第三条判据过去只认 `{cfdId}_`（进程内计数器）⇒ named 模式零命中、永不
+        completed、只会 timeout。这里同时补两个口子：
+          · `case_prefix`：文件面按真实命名族 `{CaseGUID}_*` 收窄；
+          · `result_probe`：DB 面 `CFDResultFiles × Files.Discriminator` 的 9 族齐套指纹，
+            按「发送后新增的齐套 CFD 数」判断，所以它不依赖文件名、也不依赖 id 空间对齐。
+
+        两个通道都是**可选**的：站点/Case 身份解析不出、或库读不到 → 返回空前缀 + None 探针，
+        门退化成改动前的文件面行为（不放宽、也不新增拦阻）。
+        返回 `(case_prefix, result_probe)`。
+        """
+        case_prefix = str(ctx.get("case_prefix") or "")
+        site = str(ctx.get("site") or "")
+        if not case_prefix and site:
+            try:
+                identity = self._simple_resolve_case_identity(site)
+                case_prefix = str(identity.case_prefix or "")
+                ctx["case_prefix"] = case_prefix
+                ctx["case_source"] = identity.source
+            except Exception as exc:  # noqa: BLE001 - 身份解析失败只降级，不改判据
+                self._simple_gate_log(
+                    "CFD 完成门：站点 {} 的 Case 身份解析失败（{}），结果登记退回文件面旧前缀"
+                    "假设".format(site, exc), "warning")
+                return "", None
+        if not case_prefix or not self._simple_is_case_guid(case_prefix):
+            # 非 GUID 前缀（mock/未解析）：不注入探针，也别把可疑串当 Case GUID 去查库
+            return "", None
+        try:
+            import mup_cfd_import
+            import mup_context_db
+        except Exception as exc:  # noqa: BLE001
+            self._simple_gate_log("CFD 完成门：结果登记探针不可用（{}）".format(exc), "warning")
+            return case_prefix, None
+
+        def _complete_count():
+            """只读问一次「本 Case 名下 9 族齐套的 CFD 数」；判不了返回 None。"""
+            try:
+                res = mup_cfd_import.probe_case_result_families(
+                    mup_context_db.DEFAULT_DB_NAME, case_prefix)
+            except Exception as exc:  # noqa: BLE001 - 探针炸了 = unknown，不是 0
+                self._simple_gate_log(
+                    "CFD 完成门：结果登记探针失败（{}）→ 本轮不表态".format(exc), "warning")
+                return None
+            if not res.ok:
+                self._simple_gate_log(
+                    "CFD 完成门：结果登记探针无法判定（{}）→ 本轮不表态".format(
+                        res.message), "warning")
+                return None
+            return int(res.data.get("complete_count") or 0)
+
+        baseline = _complete_count()
+        if baseline is None:
+            return case_prefix, None
+        self._simple_gate_log(
+            "CFD 完成门：结果登记基线 = {} 个 CFD 已 9 族齐套（Case {}）".format(
+                baseline, case_prefix))
+        state = {"at": 0.0, "count": baseline}
+
+        def _probe(_cfd_id):
+            """齐套 CFD 数比发送前基线多 → True；没多 → False；读不到 → None（不表态）。
+
+            归因粒度如实是「本 Case 本轮有没有新齐套的 CFD」，不是 per-cfdId：
+            数字计数器与 CFD GUID 之间没有映射（三套 id 空间互不相通），这里不假装能对齐。
+            """
+            now = time.time()
+            if now - state["at"] < self._GATE_RESULT_PROBE_MIN_INTERVAL_SECONDS:
+                return None
+            state["at"] = now
+            count = _complete_count()
+            if count is None:
+                return None
+            state["count"] = count
+            return count > baseline
+
+        return case_prefix, _probe
+
     def _simple_gate_wait_section(self, key, ctx):
         """后台线程：跑段间完成门，返回 (ok, 诊断)。不碰 Tk 控件。"""
         if key not in self._GATE_SECTIONS:
@@ -6746,12 +6896,18 @@ class LauncherApp:
         self._simple_gate_last_hint = self._simple_gate_wait_started
         send_wall = float(ctx.get("launch_wall") or time.time())
         if key == "cfd":
+            case_prefix, result_probe = self._simple_gate_cfd_result_channels(ctx)
             gate = completion.CompletionGate(
                 root, timeout_seconds=self._GATE_CFD_TIMEOUT_SECONDS,
-                sleep=self._simple_gate_sleep)
+                sleep=self._simple_gate_sleep,
+                case_prefix=case_prefix or None, result_probe=result_probe)
             self._simple_gate_log(
                 "CFD 完成门：基线 logout {} 个，等待发送后新 cfdId（窗口 {:.0f}s）".format(
                     len(ctx.get("bin_baseline") or ()), self._GATE_ID_DISCOVERY_SECONDS))
+            if case_prefix or result_probe is not None:
+                self._simple_gate_log(
+                    "CFD 完成门：结果登记走双通道（文件面前缀={}；DB 9 族探针={}）".format(
+                        case_prefix or "未解析", "已接" if result_probe else "未接"))
             ids = self._simple_wait_new_cfd_ids(
                 root, ctx.get("bin_baseline") or {}, send_wall, 1)
             if not ids:
@@ -6759,7 +6915,8 @@ class LauncherApp:
                                "（发送未发生或落盘失败，cfdId 无从确认）")
             failures = []
             for cfd_id in ids:
-                self._simple_gate_log("CFD 完成门：等待 cfdId={}（logout 新鲜 + 结果增量齐）".format(cfd_id))
+                self._simple_gate_log(
+                    "CFD 完成门：等待 cfdId={}（logout 新鲜 + 结果登记齐套）".format(cfd_id))
                 frame = gate.wait_cfd(cfd_id, send_wall=send_wall)
                 self._simple_gate_log("CFD 完成门 cfdId={} → {}｜{}".format(
                     cfd_id, frame.get("status"), frame.get("reason")))
@@ -7396,6 +7553,98 @@ class LauncherApp:
         else:
             self._datalayer_dlg("showerror", label, "{}失败\n\n{}".format(label, text))
 
+    def _simple_site_data_layer(self):
+        """数据层新建建模站点（模式 B）：mup_site_import → Sites+Cases+Configurations → 副本库。
+
+        与「新建工程项目」GUI 流程（创建一个新建模 24 步）并列，不改动原流程文件：
+          · 覆盖 GUI 的建站（0-6）/投影（7-10）/域参数（21-23）三段，中心与半径的
+            Sites↔Cases 双写联动由接口保证；
+          · 投影固定用官方 EPSG:4531 WKT（接口内嵌常量 + 同目录 wkt_4531_official.txt 双保险）；
+          · 地形挂载（GUI 11-14 步）与粗糙度挂载（15-20 步）**不在本接口范围**：8 个数据层
+            接口都没有这两步的写者，确认框里直说，不承诺接口没有的能力；
+          · 只写库、不写 vault（站点三表是纯库操作），所以不弹「副本 vault 根」；
+          · 写入仍只允许 *_verify/_test/_sandbox 副本库，与其余按钮同口径（不加新后缀）。
+        """
+        label = "站点数据层录入"
+        try:
+            import mup_site_import
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", label, "mup_site_import 不可用：{}".format(exc))
+            return
+        if self._datalayer_busy("_site_import_running", label):
+            return
+        work_dir = self._datalayer_work_dir(label)
+        if not work_dir:
+            return
+        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_site_verify")
+        if not db:
+            return
+        site = self._datalayer_ask_site(label, work_dir)
+        if not site:
+            return
+        description = simpledialog.askstring(
+            label, "项目说明（dbo.Sites.Description，可留空）：",
+            initialvalue="", parent=getattr(self, "root", None))
+        if description is None:
+            return
+        defaults = self._datalayer_site_domain_defaults(work_dir)
+        center_x = self._datalayer_ask_number_required(
+            label, "计算域中心 X（EPSG:4531 东坐标，dbo.Sites.CenterX）",
+            defaults["center_x"])
+        if center_x is None:
+            return
+        center_y = self._datalayer_ask_number_required(
+            label, "计算域中心 Y（EPSG:4531 北坐标，dbo.Sites.CenterY）",
+            defaults["center_y"])
+        if center_y is None:
+            return
+        radius = self._datalayer_ask_number_required(
+            label, "计算域半径 R（米，必须大于 0；Sites/Cases 双写）", defaults["radius"])
+        if radius is None:
+            return
+        try:
+            projection_wkt = mup_site_import.load_official_wkt(
+                mup_site_import.DEFAULT_WKT_PATH)
+        except Exception as exc:  # noqa: BLE001 - WKT 资产缺失是硬前置，不能带着空投影写库
+            self._datalayer_dlg("showerror", label,
+                                "官方 EPSG:4531 WKT 不可用：{}".format(exc))
+            return
+        spec = mup_site_import.SiteSpec(
+            name=site,
+            description=str(description),
+            projection_wkt=projection_wkt,
+            center_x=center_x,
+            center_y=center_y,
+            radius=radius,
+            access_level=2,                                # Private，与 terrain/turbine 同口径
+            case_name=mup_site_import.DEFAULT_CASE_NAME,   # "WT"，与 element/cfd 默认同链
+        )
+        issues = spec.validate()
+        if issues:
+            self._datalayer_dlg(
+                "showerror", label,
+                "输入不合法（exit=2，不会写库）：\n" + "\n".join(
+                    "{}：{}".format(issue.code, issue.message) for issue in issues))
+            return
+        if not self._datalayer_dlg(
+                "askyesno", label,
+                "目标副本库：{}\n站点名：{}\n项目说明：{}\n投影：EPSG:4531（{} 字符官方 WKT）\n"
+                "域中心：{}, {}\n域半径：{}\n访问级别：2（私有分组）\n工况名：{}（默认值，勿改，"
+                "改了会断 element/cfd 的默认链）\n\n"
+                "本接口只写库不写 vault；地形挂载、粗糙度挂载需另行操作"
+                "（8 个数据层接口都没有这两步的写者）。\n继续？".format(
+                    db, spec.name, spec.description or "（空）",
+                    len(spec.projection_wkt), spec.center_x, spec.center_y,
+                    spec.radius, spec.case_name)):
+            return
+
+        def _call(out_dir):
+            return mup_site_import.run(spec, db, apply=True, out_dir=out_dir)
+
+        self._datalayer_start("_site_import_running", label, work_dir,
+                              os.path.join("site_import", site, self._datalayer_stamp()),
+                              _call)
+
     def _simple_element_data_layer(self):
         """数据层录入站点元素（测风点/风机/结果点）→ 副本 LocalDB。
 
@@ -7690,6 +7939,51 @@ class LauncherApp:
         except ValueError:
             self._datalayer_dlg("showerror", label, "{} 不是数值。".format(prompt))
             return None
+
+    def _datalayer_ask_number_required(self, label, prompt, default):
+        """`_datalayer_ask_number` 的「没有默认值」补位：default 为 None 时必须让用户填。
+
+        `_datalayer_ask_number` 留空走 `float(default)`，default=None 会直接 TypeError；
+        站点域参数正是这种场景（工程目录解析不到 utm/半径时没有可靠默认值可给）。
+        取消与非法都返回 None，调用方一律 return —— 与既有数值输入同语义。
+        """
+        if default is not None:
+            return self._datalayer_ask_number(label, prompt, default)
+        value = simpledialog.askstring(
+            label, prompt + "（解析不到默认值，必须填写数值）：",
+            initialvalue="", parent=getattr(self, "root", None))
+        if value is None:
+            return None
+        text = str(value).strip()
+        try:
+            return float(text)
+        except ValueError:
+            self._datalayer_dlg("showerror", label,
+                                "{} 需要数值：{}".format(prompt, text or "（空）"))
+            return None
+
+    def _datalayer_site_domain_defaults(self, work_dir):
+        """站点域参数默认值：与绘图按钮同一数据源（工程目录已解析的计算域）。
+
+        center_x/center_y ← summary["utm_x"]/["utm_y"]，radius ← summary["domain_radius_r"]；
+        任一项解析不到就是 None（交给 `_datalayer_ask_number_required` 弹空框），绝不填 0 ——
+        EPSG:4531 下中心 (0,0) 与 radius<=0 都是 `SiteSpec.validate` 的硬门（exit 2）。
+        """
+        out = {"center_x": None, "center_y": None, "radius": None}
+        try:
+            summary = wt_project_workdir_parser.summarize_project_work_dir(
+                work_dir, getattr(self, "project_params", {}) or {})
+        except Exception:  # noqa: BLE001 - 默认值解析失败不该阻断，交给用户填
+            return out
+        if not summary:
+            return out
+        for key, name in (("center_x", "utm_x"), ("center_y", "utm_y"),
+                          ("radius", "domain_radius_r")):
+            try:
+                out[key] = float(str(summary.get(name) or "").strip())
+            except (TypeError, ValueError):
+                continue
+        return out
 
     def _datalayer_ask_int(self, label, prompt, minimum=1):
         """整数输入收口（把关 P1-2）：返回 (是否中止, 值)。

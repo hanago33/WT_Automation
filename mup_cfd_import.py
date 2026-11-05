@@ -63,8 +63,11 @@ from pathlib import Path
 from typing import Optional
 
 import mup_weather_import as mw
+import mup_vault_names
 
-__all__ = ["CfdSpec", "CfdPlan", "build_plan", "apply_plan", "run", "main"]
+__all__ = ["CfdSpec", "CfdPlan", "build_plan", "apply_plan", "run", "main",
+           "CFD_RESULT_FAMILIES", "CFD_RESULT_FAMILY_COUNT",
+           "probe_cfd_result_families", "probe_case_result_families"]
 
 DISC_COMPUTATION = "DASCFDObject"
 DISC_CFD_CONTAINER = "DASCFDObjectDataContainer"
@@ -992,6 +995,117 @@ def build_plan(spec: CfdSpec, db: str,
     else:
         result.data["work_dir_cleanup"] = {"removed": False, "reason": "计划失败，保留现场供排查"}
     return result
+
+
+# ── CFD 结果登记的 DB 侧指纹（只读探针，2026-11-05 监控探查 §3-#1/§7-①/§8-1）──────────
+#
+# 为什么需要：真实 `RESULT_FILES` 的命名前缀是 `Cases.Id`（Case GUID），而完成门的第三条
+# 判据原先假设 `{cfdId}_`（进程内数字计数器）—— 真实命名下零命中，named 模式只能 timeout。
+# `CFDResultFiles × Files.Discriminator` 是**不依赖文件名猜测**的另一个面：本机只读实扫
+# 16 个 CFD，每个恰好 9 行、9 个具名族齐备（min=max=9），且天然按 CFD 行 GUID 归因。
+#
+# 语义边界（诚实标注，不在本轮收口）：「算完才写 9 行」还是「边写边登记」需要开真算红线才能
+# 验，所以本探针只做**交叉校验项**，不当唯一门；判定环仍由 mup_completion_watch 的
+# logout 新鲜+稳定（条件 1/2）持权，本探针只补第三条判据的归因。全程只读 SELECT，
+# 绝不 INSERT/UPDATE/DELETE，绝不启动求解、绝不写 CFDOutputs/CFDResultFiles。
+
+CFD_RESULT_FAMILIES = tuple(mup_vault_names.CFD_RESULT_DISCRIMINATORS)
+CFD_RESULT_FAMILY_COUNT = int(mup_vault_names.CFD_RESULT_FAMILY_COUNT)
+
+# 单 CFD：具名族数 + 行数 + 族名清单（一次查询取全，避免多轮往返）。
+_RESULT_FAMILY_SQL = (
+    "SELECT COUNT(DISTINCT f.Discriminator), COUNT(*) FROM dbo.CFDResultFiles crf "
+    "JOIN dbo.Files f ON f.Id=crf.FileId WHERE crf.CFDId=%s;"
+)
+_RESULT_FAMILY_NAMES_SQL = (
+    "SELECT DISTINCT f.Discriminator FROM dbo.CFDResultFiles crf "
+    "JOIN dbo.Files f ON f.Id=crf.FileId WHERE crf.CFDId=%s "
+    "ORDER BY f.Discriminator;"
+)
+# 按 Case 聚合：ComputationObject.Parent_Id→Cases.Id、CFD_Id→CFD.Id、CFDResultFiles.CFDId→CFD.Id
+# （三段链接都在金样库里实测通过；Case GUID 与 CFD GUID 是不同 id 空间，必须经此链接）。
+_RESULT_FAMILY_BY_CASE_SQL = (
+    "SELECT crf.CFDId, COUNT(DISTINCT f.Discriminator), COUNT(*) FROM dbo.CFDResultFiles crf "
+    "JOIN dbo.Files f ON f.Id=crf.FileId WHERE crf.CFDId IN ("
+    "SELECT c.Id FROM dbo.CFD c JOIN dbo.ComputationObject co ON co.CFD_Id=c.Id "
+    "WHERE co.Parent_Id=%s AND co.Discriminator=%s) "
+    "GROUP BY crf.CFDId;"
+)
+
+
+def _family_count_row(rows: list[list[str]]) -> Optional[tuple[int, int]]:
+    """探针返回值收口：拿到 (族数, 行数)；拿不到返回 None（= unknown，不是 0）。"""
+    if not rows or not rows[0]:
+        return None
+    try:
+        return int(str(rows[0][0]).strip()), int(str(rows[0][1] or "0").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def probe_cfd_result_families(db: str, cfd_id: str) -> mw.ImportResult:
+    """只读：某个 CFD 的结果登记指纹（具名族数 / 行数 / 族名清单）。
+
+    `complete` = 具名族数覆盖 `CFD_RESULT_FAMILIES` 的全部 9 族。查询失败与「确实 0 族」
+    严格分开：前者 ImportResult(False, DB_GUARD)，后者 ImportResult(True, ..., families=0)。
+    """
+    if not str(cfd_id or "").strip():
+        return mw.ImportResult(False, mw.ImportCode.INPUT, "CFD Id 为空，无法做结果登记探针")
+    lit = mw._sql_literal(cfd_id)
+    try:
+        counts = mw._query_rows(db, _RESULT_FAMILY_SQL % lit)
+        names = mw._query_rows(db, _RESULT_FAMILY_NAMES_SQL % lit)
+    except Exception as exc:  # noqa: BLE001 - 读通道失败必须报 unknown，不能折算成「没结果」
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "只读探针查询失败: " + str(exc))
+    row = _family_count_row(counts)
+    if row is None:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "只读探针返回值不是计数（SQL 形状或读通道异常）")
+    families, rows = row
+    discriminators = sorted({str(r[0]) for r in names if r and r[0]})
+    unknown = [d for d in discriminators if d not in CFD_RESULT_FAMILIES]
+    return mw.ImportResult(True, mw.ImportCode.OK,
+                           "CFD 结果登记：{} 族 / {} 行".format(families, rows),
+                           data={"cfd_id": str(cfd_id), "families": families, "rows": rows,
+                                 "expected_families": CFD_RESULT_FAMILY_COUNT,
+                                 "discriminators": discriminators,
+                                 "unknown_discriminators": unknown,
+                                 "complete": families >= CFD_RESULT_FAMILY_COUNT})
+
+
+def probe_case_result_families(db: str, case_id: str) -> mw.ImportResult:
+    """只读：某 Case 名下每个 CFD 的结果登记指纹 + 「齐套 CFD 数」。
+
+    这是判定环能实际用的那条通道：发送侧只知道进程内计数器 id，DB 侧只知道 CFD GUID，
+    两者之间没有映射（金样实证：三套 id 空间互不相通）。所以「本轮是否真有结果登记齐套」
+    在这里按 **齐套 CFD 的计数增量** 交叉印证，而不是冒充 per-CFD 归因。
+    """
+    if not str(case_id or "").strip():
+        return mw.ImportResult(False, mw.ImportCode.INPUT, "Case Id 为空，无法做结果登记探针")
+    try:
+        rows = mw._query_rows(db, _RESULT_FAMILY_BY_CASE_SQL % (
+            mw._sql_literal(case_id), mw._sql_literal(DISC_COMPUTATION)))
+    except Exception as exc:  # noqa: BLE001
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "只读探针查询失败: " + str(exc))
+    per_cfd = {}
+    for row in rows or []:
+        if not row or len(row) < 3:
+            continue                      # 形状不对 = 不认，不猜成「0 族」
+        try:
+            families = int(str(row[1]).strip())
+            file_rows = int(str(row[2] or "0").strip())
+        except (TypeError, ValueError):
+            continue
+        per_cfd[str(row[0])] = {"families": families, "rows": file_rows,
+                                "complete": families >= CFD_RESULT_FAMILY_COUNT}
+    complete_ids = sorted(cid for cid, info in per_cfd.items() if info["complete"])
+    return mw.ImportResult(True, mw.ImportCode.OK,
+                           "Case 结果登记：{} 个 CFD，其中 {} 个 9 族齐套".format(
+                               len(per_cfd), len(complete_ids)),
+                           data={"case_id": str(case_id), "cfd_total": len(per_cfd),
+                                 "complete_count": len(complete_ids),
+                                 "expected_families": CFD_RESULT_FAMILY_COUNT,
+                                 "per_cfd": per_cfd, "complete_ids": complete_ids})
 
 
 def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # noqa: C901 - 计划装配为单一线性流程

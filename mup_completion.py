@@ -169,7 +169,8 @@ class CompletionGate(object):
                  clock_grace=DEFAULT_CLOCK_GRACE,
                  stable_polls=DEFAULT_STABLE_POLLS,
                  clock=None, scan=None, list_procs=None, sleep=None,
-                 logout_reader=None, bin_baseline=None):
+                 logout_reader=None, bin_baseline=None,
+                 case_prefix=None, result_probe=None):
         self.vault_root = vault_root or ""
         self.silence_seconds = float(silence_seconds)
         self.poll_interval = float(poll_interval)
@@ -185,6 +186,12 @@ class CompletionGate(object):
         self.logout_reader = (logout_reader if logout_reader is not None
                               else _parse_logout_file)
         self.bin_baseline = dict(bin_baseline) if bin_baseline is not None else None
+        # 结果登记面（watcher 条件 3）的两条可选通道，都由调用方注入，缺省不改老行为：
+        #   · case_prefix：真实 Vault 的 `RESULT_FILES` 前缀（`Cases.Id`，不是数字计数器）；
+        #   · result_probe：只读 callable(cfd_id) → True/False/None 的 `CFDResultFiles`
+        #     9 族指纹（实现见 mup_cfd_import.probe_cfd_result_families）。门层自己不连库。
+        self.case_prefix = str(case_prefix or "").strip()
+        self.result_probe = result_probe if callable(result_probe) else None
         # legacy 构造参数 → watcher 阈值包（silence_seconds 即"条件满足后的静默下界"）。
         self._cfg = _WATCH_CONFIG._replace(
             poll_interval=self.poll_interval,
@@ -253,6 +260,10 @@ class CompletionGate(object):
         判据（§5.2-1）：logout 精确名新鲜（基线增量 + `mtime >= send-grace`）+
         `(size,mtime)` 稳定 N 轮/静默 M 秒 + `{cfdId}_*` 结果达期望 + 无 cancel 标记；
         **不含**进程面、**不含** `status` 词表（二者只进 diagnostics）。
+
+        结果登记这一判据有两条通道（见构造参数）：给了 `case_prefix` 就按真实命名族
+        `{CaseGUID}_*` 收窄；`result_probe` 报齐套则即使文件面前缀假设落空也算满足。
+        两条都只影响第三条判据，logout 新鲜+稳定（第一/二条）仍是硬合取项。
         """
         cfd_id = int(cfd_id)
         sent = self._wall() if send_wall is None else float(send_wall)
@@ -266,7 +277,8 @@ class CompletionGate(object):
             self.vault_root, cfd_ids=(cfd_id,), expected_ids={cfd_id: None},
             cfg=cfg, clock=self.clock,
             scan=self._scan_dirs((BIN_DIR, RESULT_DIR, INFO_DIR)),
-            sleep=self.sleep, sent_wall=sent)
+            sleep=self.sleep, sent_wall=sent,
+            case_prefix=self.case_prefix or None, result_probe=self.result_probe)
         watcher.capture_baseline()
         # 调用方发送前快照（Launcher 的 bin_baseline）优先：比 wait 起点快照更接近"发送前"。
         baseline_bin = bin_baseline if bin_baseline is not None else self.bin_baseline
@@ -316,6 +328,13 @@ class CompletionGate(object):
                 "errorMarkers": list(diagnostics.get("errorMarkers") or ()),
                 "cancelMarkers": list(diagnostics.get("cancelMarkers") or ()),
                 "staleLogoutFiles": list(diagnostics.get("staleLogoutFiles") or ()),
+                # 结果登记面（第三条判据）的成因必须透传到门帧：调度实际读的是这一层，
+                # 只传 completed 而不传「靠哪条通道满足」，§7-① 那种「前缀猜错」就无从复盘。
+                "resultChannels": dict(diagnostics.get("resultChannels") or {}),
+                "resultAttribution": diagnostics.get("resultAttribution"),
+                "dbFingerprint": dict(diagnostics.get("dbFingerprint") or {}),
+                "probeErrors": list(diagnostics.get("probeErrors") or ()),
+                "casePrefix": diagnostics.get("casePrefix"),
             })
 
     # -- 综合 ----------------------------------------------------------

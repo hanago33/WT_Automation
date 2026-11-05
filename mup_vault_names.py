@@ -53,6 +53,42 @@ VAULT_DIAGNOSTIC_EXTENSIONS = (".wrt", ".wrtd", ".dat", ".wrm", ".pdr")
 SOLVER_IMAGE_PREFIX = "dassolver_"
 SOLVER_IMAGE_SUFFIX = ".exe"
 
+# CFD 结果登记族（`Files.Discriminator` → 文件名中段 kind 词 → 扩展名）。
+# 取证口径：本机 `(localdb)\Meteodyn\MUPLocalDb` 只读实扫（2026-11-05）—— 16 个 CFD 每个
+# 恰好 9 行、9 个具名族齐备（`CFDResultFiles JOIN Files`），`Files.DisplayName` 形状是
+# `{Cases.Id:CaseGUID}_{kind}_{directionCode}{ext}`，directionCode 形如 `3152`
+# （风向 315 + 热稳定度 2）。唯一例外是 Surf：中段不是 kind 词，而是**绘图元素 GUID**
+# （`{CaseGUID}_{MappingElementGUID}_3152.surf`），所以它的 kind 记 None、只按扩展名认。
+# 这张表是「文件面 ↔ DB 面」的对照表，两侧各归各位：DB 按 CFD 行 GUID 归因，磁盘按
+# Case GUID 归因，logout 按进程内数字计数器归因 —— 三套 id 空间互不相通。
+CFD_RESULT_FAMILIES = (
+    ("MTDFileCFDResultConvergence", "convergence", ".cvg"),
+    ("MTDFileCFDResultField", "field", ".bin"),
+    ("MTDFileCFDResultInputField", "inputfield", ".bin"),
+    ("MTDFileCFDResultDAT", "result", ".dat"),
+    ("MTDFileCFDResultMesomean", "mesomean", ".dat"),
+    ("MTDFileCFDResultShear", "shear", ".dat"),
+    ("MTDFileCFDResultMigal", "migal", ".txt"),
+    ("MTDFileCFDResultSurf", None, ".surf"),
+    ("MTDFileCFDResultDR", "dr", ".xml"),
+)
+CFD_RESULT_DISCRIMINATORS = tuple(row[0] for row in CFD_RESULT_FAMILIES)
+CFD_RESULT_FAMILY_COUNT = len(CFD_RESULT_FAMILIES)   # 金样实测：每 CFD 恰 9 行 = 9 族
+CFD_RESULT_KINDS = tuple(row[1] for row in CFD_RESULT_FAMILIES if row[1])
+
+# 结果件归因通道：真实命名是 Case GUID 前缀，数字计数器前缀是 legacy 假设。
+CFD_ATTR_CASE_GUID = "case_guid"
+CFD_ATTR_CFD_COUNTER = "cfd_counter"
+CFD_ATTR_OTHER = "other"
+
+_GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
+
+
+def is_guid(value):
+    """是否像一个 GUID（大小写不敏感）。用于区分「Case GUID 前缀」与「数字计数器」。"""
+    return bool(_GUID_RE.match(str(value or "").strip()))
+
+
 DEFAULT_CLOCK_GRACE = 2.0          # mtime/墙钟容差（秒）
 DEFAULT_STABLE_POLLS = 2           # 产物签名稳定轮数
 DEFAULT_SILENCE_SECONDS = 60.0     # 默认静默秒数
@@ -107,19 +143,91 @@ def is_logout_for(name, cfd_id=None):
     return parsed == int(wanted)
 
 
-def is_result_for(name, cfd_id=None):
-    """RESULT_FILES 增量项判定：`{cfdId}_*` 前缀收敛。
+def is_result_for(name, cfd_id=None, case_prefix=None):
+    """RESULT_FILES 增量项判定：结果件归属。
 
-    大小写不敏感。
-    - cfd_id is None: 任意非空文件名返回 True。
-    - cfd_id is not None: 要求文件名以 `<cfd_id>_` 前缀开头。
+    命名事实（本机只读实扫 2026-11-05，见 `CFD_RESULT_FAMILIES` 取证注释）：真实
+    `RESULT_FILES` 与 `CFDResultFiles.DisplayName` 的前缀是 **`Cases.Id`（Case GUID）**，
+    形如 `{CaseGUID}_convergence_3152.cvg`；`<数字 cfdId>_` 只是 `BIN\\CALCUL_log_out_<n>.xml`
+    那个**进程内计数器**的假设，在真实命名下零命中 —— 老实现把它当默认前缀，named 模式
+    永远凑不满 `min_new_results`，只能 timeout（监控探查 §7-①）。本函数因此不再"默认数字前缀"：
+
+      - `case_prefix` 给了：只认真实命名族 `{case_prefix}_*`（大小写不敏感），`cfd_id` 忽略；
+      - `cfd_id` 是 GUID：同样按 GUID 前缀判（调用方只知道自己那一面的 GUID 时用这条）；
+      - `cfd_id` 是纯数字：按 legacy 数字计数器前缀判（旧 vault / 旧测试的形状）；
+      - `cfd_id` 是其它字符串：仍按该前缀判（不把"不认识"伪装成"不匹配"）；
+      - `cfd_id` 与 `case_prefix` 都为 None：任意非空文件名返回 True（增量发现模式）。
     """
     base = os.path.basename(str(name or "")).lower()
     if not base:
         return False
+    if case_prefix is not None:
+        prefix = str(case_prefix).strip().lower()
+        return bool(prefix) and base.startswith(prefix + "_")
     if cfd_id is None:
         return True
-    return base.startswith("%s_" % str(cfd_id).lower())
+    token = str(cfd_id).strip().lower()
+    if not token:
+        return False
+    return base.startswith(token + "_")
+
+
+def cfd_result_attribution(case_prefix=None, cfd_id=None):
+    """调用方正用哪套 id 空间给结果件归因（只为把「按什么认出来的」如实带进 diagnostics）。
+
+    回答的是**匹配口径**，不是文件名事实：一个件到底归谁由 `is_result_for` 判，这里只把
+    「我这次是按 Case GUID、按数字计数器，还是按不认识的前缀在筛」这个前提报出去（§7-①
+    的老 bug 正是这个前提没被说出来）。返回 "case_guid" / "cfd_counter" / "other"；
+    判不出归属的前缀不返回 None 猜测，调用方自己决定按命中与否处理。
+    """
+    if case_prefix is not None:
+        # 口径给了但是空串：`is_result_for` 会 fail-closed 匹配不到任何东西，这里也不许
+        # 冒充「按 Case GUID 归因」，如实报 "other"（空前缀是调用方错误，不是无过滤）。
+        if str(case_prefix).strip():
+            return CFD_ATTR_CASE_GUID
+    token = str(cfd_id if cfd_id is not None else "").strip()
+    if is_guid(token):
+        return CFD_ATTR_CASE_GUID
+    if token.isdigit():
+        return CFD_ATTR_CFD_COUNTER
+    return CFD_ATTR_OTHER
+
+
+def cfd_result_family(name):
+    """把一个 CFD 结果件按命名族归类 → (kind, directionCode) 或 None。
+
+    只按「中段 kind 词 + 扩展名」认，不要求调用方先给前缀：前缀到底是 Case GUID 还是
+    计数器 id 属归因问题（`cfd_result_attribution`），族识别属命名问题，两问分开才不会
+    又把某一套 id 空间写死进 leaf。Surf 的中段是绘图元素 GUID，按扩展名认成 "surf"。
+    """
+    base = os.path.basename(str(name or ""))
+    if not base:
+        return None
+    stem, ext = os.path.splitext(base)
+    ext = ext.lower()
+    parts = stem.split("_")
+    if len(parts) < 3:
+        return None
+    if ext == ".surf":
+        return ("surf", parts[-1])
+    kind = parts[-2].lower()
+    if kind not in CFD_RESULT_KINDS:
+        return None
+    return (kind, parts[-1])
+
+
+def cfd_result_family_tokens(names):
+    """一批结果件里识别出的具名族集合（去重、排序）。
+
+    文件面的"齐套"计数：与 DB 面的 `CFD_RESULT_DISCRIMINATORS` 互证时只比"族数/族名"，
+    不把文件名的 kind 词硬映射成 Discriminator（两侧词表不同源，映射需真算金样收口）。
+    """
+    found = set()
+    for name in (names or ()):
+        parsed = cfd_result_family(name)
+        if parsed:
+            found.add(parsed[0])
+    return tuple(sorted(found))
 
 
 # 别名，保持与 watcher 侧同义调用兼容

@@ -1,0 +1,368 @@
+# encoding: utf-8
+"""队列「输入就绪」预检：解析 chain_manifest 的 dependsOn / readyProbe，跑只读探针。
+
+为什么存在（链审计 codebuddy §7.3 扩展点 1/2、§8 D1-D7）
+------------------------------------------------------
+`_simple_wait_for_next` 只认「子进程退出码 0 + 报告无 failed 步」，不校验 DB 前置（D6）：
+前一个板块「流程跑绿但库没写对」时，要跑到 cfd 才由接口闸门抛 exit 7，报错语义混杂。
+本模块把「谁缺谁的哪个 DB 对象」提前一次报清，**不改变任何既有闸门**。
+
+红线
+----
+  · 只读：探针一律 `SELECT COUNT(*)`，绝不 INSERT/UPDATE/DELETE，绝不 apply；
+  · 读的就是既有只读上下文库（mup_context_db.DEFAULT_DB_NAME），与
+    `WT_Launcher._simple_query_synthesis_numbers` 同一口径；写库白名单仍归各接口与 GUI 守卫；
+  · 不放宽：预检只能「提前报」，判 ready 也不放行任何后续闸门；
+  · fail-closed：探针明确查到「对象为 0」→ blocking；DB 不可达 / 站点未解析 → unknown
+    （只告警）。unknown 不拦是因为真执行时接口自己的 db_guard/precondition 闸门仍会硬断，
+    预检没有权限替它放行，也没有权限替它把「连不上」断成「没有」。
+
+chain_manifest 新增字段（都是可选，缺省行为与改动前一致）
+------------------------------------------------------
+  · `dependsOn`   本板块消费哪些板块的产物；前置不在本队列更早位置且其 DB 对象不在 → blocking。
+                  链根（project 建站的 Sites/Cases/Configurations）声明为空：域参数来自工程目录
+                  里的地形文件（文件面），不是 `dbo.GeoData` 行，预检不许凭空新造一道门。
+  · `readyProbe`  本板块自己的 DB 前置（可以是复合探针名，复合项逐条报，不是首个即停）。
+  · `outputProbe` 本板块应当在库里留下的对象；供「后续板块依赖我」时反查。
+  之所以需要第三个字段：依赖检查问的是「他产的东西在不在」，readyProbe 问的是「我要的东西
+  在不在」，对 cfd 这类板块两者不同（它依赖 project 的 Sites/Cases，但它自己的门是地形挂载）。
+"""
+from __future__ import annotations
+
+__all__ = [
+    "STATUS_READY", "STATUS_MISSING", "STATUS_UNKNOWN",
+    "PROBES", "COMPOSITE_PROBES", "probe_spec", "resolve_site_id", "run_probe",
+    "preflight_sections", "default_query_rows", "run_preflight",
+]
+
+STATUS_READY = "ready"
+STATUS_MISSING = "missing"
+STATUS_UNKNOWN = "unknown"
+
+# 站点作用域探针统一内联这个名字子查询：不传 Sites.Id 是为了让「同名多站」退化成
+# 「计数>0 但归属不确定」，比拿第一个 Id 当权威更诚实（上层仍报 ready，边界见报告）。
+_SITE_ID_SUBQUERY = "SELECT Id FROM dbo.Sites WHERE Name={site}"
+
+# 判别值与既有接口常量同口径（唯一 owner 是各 mup_*_import；这里只读比对，不改写它们）。
+_DISC_MAST = "MTDElementMast"
+_DISC_TURBINE = "MTDElementWindTurbine"
+_DISC_MAPPING = "MTDElementMapping"
+_DISC_OROGRAPHY = "MTDSiteOrographyData"
+_DISC_ROUGHNESS = "MTDSiteRoughnessDataWithDatabase"
+_DISC_CLIMATOLOGY = "MTDClimatologyMast"
+_DISC_CFD_OBJECT = "DASCFDObject"
+_DISC_WRA_OBJECT = "MTDWRAAnalysisObject"
+
+
+def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft=False):
+    """探针定义。`soft=True`：查到 0 只告警不拦（判据本身不是接口自己的硬闸门）。"""
+    return {"label": label, "owner": owner, "sql": sql, "scope": scope,
+            "boundary": boundary, "gui_only": gui_only, "soft": soft}
+
+
+# scope："global" 不依赖站点；"site" 需要 {site} 字面量；"none" 恒 ready。
+PROBES = {
+    "none": _atomic("无需 DB 前置", None, None, scope="none"),
+
+    "site_case_rows": _atomic(
+        "站点与工况（Sites+Cases）", "project",
+        "SELECT COUNT(*) FROM dbo.Cases WHERE Parent_Id=({site_sub});",
+        scope="site"),
+
+    "configuration_rows": _atomic(
+        "默认配置（Configurations，CaseElementConfiguration）", "project",
+        "SELECT COUNT(*) FROM dbo.Configurations cf JOIN dbo.Cases c ON c.Id=cf.Case_Id "
+        "WHERE c.Parent_Id=({site_sub});",
+        scope="site"),
+
+    "terrain_geodata_rows": _atomic(
+        "地形库（dbo.GeoData 行）", "terrain",
+        "SELECT COUNT(*) FROM dbo.GeoData;"),
+
+    "weather_climatology_rows": _atomic(
+        "气象对象（dbo.Climatologies 行，全局表）", "weather",
+        # Climatologies 没有站点/工况外键（链审计 §3），所以「weather 产了对象」只能按全局行判；
+        # 「与本塔名对得上」是另一问，交给 weather_sector_linkage_rows。
+        "SELECT COUNT(*) FROM dbo.Climatologies cl WHERE cl.Discriminator='"
+        + _DISC_CLIMATOLOGY + "';"),
+
+    "weather_sector_linkage_rows": _atomic(
+        "气象↔测风塔同名纽带（Climatologies.Name = Elements.Label）", "weather",
+        "SELECT COUNT(*) FROM dbo.Climatologies cl WHERE cl.Discriminator='"
+        + _DISC_CLIMATOLOGY + "' AND cl.Name IN (SELECT Label FROM dbo.Elements WHERE "
+        "Parent_Id=({site_sub}) AND Discriminator='" + _DISC_MAST + "');",
+        scope="site", soft=True,
+        boundary="链审计断点 D4：CFD 的自动风向靠 mast Label == Climatologies.Name 关联"
+                 "（mup_cfd_import:649-661），对不上时自动扇区为空。本机实扫：DEMO 站 "
+                 "mast=Mast1/M1，库内 Climatologies=C1831/testMESO，两集合不相交 ⇒ 本项为 0 "
+                 "不代表「没有气象」，只代表自动取扇区这条路要走手动风向或改名。故只告警不拦。"),
+
+    "turbine_type_rows": _atomic(
+        "风机类型（dbo.WTType 行，全局库）", "turbine",
+        "SELECT COUNT(*) FROM dbo.WTType;"),
+
+    "element_point_rows": _atomic(
+        "测风点/风机元素（Elements mast/turbine）", "element",
+        "SELECT COUNT(*) FROM dbo.Elements WHERE Parent_Id=({site_sub}) AND "
+        "Discriminator IN ('" + _DISC_MAST + "','" + _DISC_TURBINE + "');",
+        scope="site"),
+
+    "mapping_element_rows": _atomic(
+        "绘图元素（Elements MTDElementMapping）", "element",
+        "SELECT COUNT(*) FROM dbo.Elements WHERE Parent_Id=({site_sub}) AND "
+        "Discriminator='" + _DISC_MAPPING + "';",
+        scope="site"),
+
+    "configuration_elements_rows": _atomic(
+        "配置挂元素（Configuration_Element>0）", "element",
+        "SELECT COUNT(*) FROM dbo.Configuration_Element ce WHERE ce.ConfigurationId IN "
+        "(SELECT Id FROM dbo.Configurations WHERE Case_Id IN (SELECT Id FROM dbo.Cases "
+        "WHERE Parent_Id=({site_sub})));",
+        scope="site"),
+
+    "terrain_mounted": _atomic(
+        "站点地形挂载（Case_EnvironmentDatas→MTDSiteOrographyData）", "project",
+        "SELECT COUNT(*) FROM dbo.Case_EnvironmentDatas ce "
+        "JOIN dbo.EnvironmentData e ON e.Id=ce.EnvironmentDataId "
+        "JOIN dbo.Cases c ON c.Id=ce.CaseId WHERE c.Parent_Id=({site_sub}) AND "
+        "e.Discriminator='" + _DISC_OROGRAPHY + "';",
+        scope="site", gui_only=True,
+        boundary="数据层无写者（断点 D2）：只有 GUI「创建一个新建模」11-14 步会产这条挂载行；"
+                 "mup_terrain_import --site 要求 EnvironmentData 已存在，不建它。"),
+
+    "roughness_mounted": _atomic(
+        "站点粗糙度挂载（EnvironmentData→MTDSiteRoughnessDataWithDatabase）", "project",
+        # EnvironmentData.Parent_Id 直接指向 Sites.Id（mup_terrain_import:741 同口径），
+        # 不是 Cases.Id：站点级对象，Case_EnvironmentDatas 才做 Case 侧关联。
+        "SELECT COUNT(*) FROM dbo.EnvironmentData e WHERE e.Parent_Id=({site_sub}) AND "
+        "e.Discriminator='"
+        + _DISC_ROUGHNESS + "';",
+        scope="site", gui_only=True,
+        boundary="链上真空白：8 个数据层接口无一有粗糙度写库能力（无 mup_roughness_import），"
+                 "只有 GUI「创建一个新建模」15-20 步能产。"),
+
+    "cfd_object_rows": _atomic(
+        "CFD 计算对象（ComputationObject DASCFDObject）", "cfd",
+        "SELECT COUNT(*) FROM dbo.ComputationObject co JOIN dbo.Cases c ON c.Id=co.Parent_Id "
+        "WHERE c.Parent_Id=({site_sub}) AND co.Discriminator='"
+        + _DISC_CFD_OBJECT + "';",
+        scope="site"),
+
+    "synthesis_seed_rows": _atomic(
+        "同 Case 既有综合卡（WRAAnalysis≥1，克隆源/编号基线）", "comprehensive",
+        "SELECT COUNT(*) FROM dbo.WRAAnalysis w "
+        "JOIN dbo.ComputationObject co ON co.Id=w.ComputationObject_Id "
+        "JOIN dbo.Cases c ON c.Id=co.Parent_Id WHERE c.Parent_Id=({site_sub}) AND "
+        "co.Discriminator='" + _DISC_WRA_OBJECT + "';",
+        scope="site", gui_only=True,
+        boundary="缺成型综合模板（断点 D1）：数据层无写者，需 GUI「发送综合计算」的复制步或"
+                 "种子库提供；GUI 链同样需要 seed，本轮不假装可自动化。"),
+}
+
+# 复合探针：每一项都跑并逐条上报（一次报清「缺哪个板块的哪个 DB 对象」，不是首个即停）。
+COMPOSITE_PROBES = {
+    "cfd_preconditions": ["terrain_mounted", "mapping_element_rows",
+                          "element_point_rows", "weather_sector_linkage_rows"],
+    "synthesis_preconditions": ["configuration_elements_rows",
+                                "synthesis_seed_rows", "cfd_object_rows"],
+}
+
+
+def probe_spec(name):
+    """探针名 → 定义 dict；未知名字返回 None（调用方按 unknown 处理，不猜）。"""
+    return PROBES.get(str(name or "none"))
+
+
+def _literal(value):
+    """SQL 字面量收口（与 mw._sql_literal / mup_context_db._quote 同口径）。"""
+    return "'" + str(value if value is not None else "").replace("'", "''") + "'"
+
+
+def resolve_site_id(query_rows, db, site_name):
+    """站点名 → Sites.Id；查不到返回 None（调用方给 unknown，不当成「对象不存在」）。"""
+    if not str(site_name or "").strip():
+        return None
+    sql = "SELECT TOP 1 Id FROM dbo.Sites WHERE Name={site};".format(
+        site=_literal(site_name))
+    rows = query_rows(db, sql)
+    if rows and rows[0] and str(rows[0][0] or "").strip():
+        return str(rows[0][0]).strip()
+    return None
+
+
+def _render_sql(spec, site_name):
+    """把探针 SQL 的两个占位符展开成只读 SQL。
+
+    `{site_sub}` → 站点 Id 子查询，`{site}` → 转义后的站点名字面量。占位符在这里统一展开，
+    不在表定义里展开：`"a" + X + "b".format(...)` 的 `.format` 只绑到最后一段字面量，
+    表定义里写 `.format` 会静默漏掉前半段的占位符（本机实扫踩到，SQL 原样带着 `{site_sub}`
+    发给 sqlcmd）。表定义保持纯字符串拼接 + 本函数展开，才不会再被优先级咬到。
+    """
+    sql = spec.get("sql")
+    if sql is None:
+        return None
+    sql = sql.replace("{site_sub}", _SITE_ID_SUBQUERY)
+    return sql.replace("{site}", _literal(site_name))
+
+
+def _result(probe, spec, status, count=None, boundary="", sql=None):
+    return {"probe": probe, "label": (spec or {}).get("label", probe),
+            "owner": (spec or {}).get("owner"), "gui_only": bool((spec or {}).get("gui_only")),
+            "soft": bool((spec or {}).get("soft")),
+            "status": status, "count": count, "boundary": boundary, "sql": sql}
+
+
+def run_probe(query_rows, db, name, site_name=None):
+    """跑一条探针（复合探针则逐项全跑）→ [result dict, ...]。
+
+    status 语义：ready=对象在；missing=查到了且计数为 0（可断言的缺块）；
+    unknown=判不了（DB 不可达、站点未解析、探针名不认识、返回值不是计数）。
+    """
+    wanted = str(name or "none")
+    members = COMPOSITE_PROBES.get(wanted) or [wanted]
+    out = []
+    for member in members:
+        spec = probe_spec(member)
+        if spec is None:
+            out.append(_result(member, None, STATUS_UNKNOWN,
+                               boundary="manifest 声明了未知探针名 {}".format(member)))
+            continue
+        if spec["scope"] == "none":
+            out.append(_result(member, spec, STATUS_READY))
+            continue
+        if spec["scope"] == "site" and not str(site_name or "").strip():
+            out.append(_result(member, spec, STATUS_UNKNOWN,
+                               boundary="未解析站点名，预检无法判定"))
+            continue
+        sql = _render_sql(spec, site_name)
+        try:
+            rows = query_rows(db, sql)
+        except Exception as exc:  # noqa: BLE001 - 只读探针失败不得伪装成「缺对象」
+            out.append(_result(member, spec, STATUS_UNKNOWN,
+                               boundary="只读探针失败：{}".format(exc), sql=sql))
+            continue
+        count = None
+        if rows and rows[0]:
+            try:
+                count = int(str(rows[0][0]).strip())
+            except (TypeError, ValueError):
+                count = None
+        if count is None:
+            out.append(_result(member, spec, STATUS_UNKNOWN,
+                               boundary="探针返回值不是计数（SQL 形状或读通道异常）", sql=sql))
+            continue
+        status = STATUS_READY if count > 0 else STATUS_MISSING
+        out.append(_result(member, spec, status, count=count,
+                           boundary=spec.get("boundary") or "", sql=sql))
+    return out
+
+
+def _section_spec(manifest, key):
+    spec = ((manifest or {}).get("sections") or {}).get(str(key or ""))
+    return spec if isinstance(spec, dict) else {}
+
+
+def _title(titles, key):
+    return (titles or {}).get(key) or key
+
+
+def _message(res, prefix):
+    text = "{}：{}（探针 {}）".format(prefix, res["label"], res["probe"])
+    if res["status"] == STATUS_MISSING:
+        text += " 在库中查不到"
+    elif res["status"] == STATUS_UNKNOWN:
+        return text + " 无法判定（{}）".format(res["boundary"] or "只读探针返回 unknown")
+    if res.get("boundary"):
+        text += "。已知边界：{}".format(res["boundary"])
+    return text
+
+
+def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None):
+    """按 manifest 逐板块预检，一次性汇总所有缺块（不是首个即停）。
+
+    返回 (blocking, advisories)，两项都是 `[{section, kind, probe, message}]`：
+      · blocking  → 调用方必须拒绝起跑（fail-closed）；
+      · advisories→ 只提示：unknown（判不了）、soft 判据、或生产者会在本队列更早跑。
+
+    `db` 可为 None：交由 query_rows 自己决定（生产通道 = mup_context_db.DEFAULT_DB_NAME）。
+    降级规则有边界，不能被「更早跑」一条通吃：
+      · `soft`（断点 D4 那类同名纽带）缺了不拦——它不是接口自己的硬闸门；
+      · `gui_only`（断点 D1 综合 seed、D2 地形/粗糙度挂载）**永不**按「本队列更早的板块
+        应当产它」降级：数据层根本没有这些写者，那样说是假承诺，只能报清边界后 fail-closed；
+      · 其余缺块若生产者在队列更早位置 → 只提示（既有退出码/报告闸门还会再兜一次）。
+    """
+    keys = [str(key) for key in (keys or [])]
+    order = {}
+    for index, key in enumerate(keys):
+        order.setdefault(key, index)
+    sections = (manifest or {}).get("sections") or {}
+    blocking, advisories = [], []
+
+    for index, key in enumerate(keys):
+        spec = _section_spec(manifest, key)
+        title = _title(titles, key)
+
+        for dep in [str(item) for item in (spec.get("dependsOn") or [])]:
+            if dep not in sections:
+                blocking.append({"section": key, "kind": "dependsOn", "probe": None,
+                                 "message": "板块「{}」声明未知前置板块「{}」："
+                                            "chain_manifest 需修正".format(title, dep)})
+                continue
+            if order.get(dep, len(keys) + 1) < index:
+                continue  # 本队列会更早跑它：既有退出码/报告闸门负责，预检不重复拦
+            dep_output = str(_section_spec(manifest, dep).get("outputProbe") or "none")
+            prefix = "板块「{}」依赖板块「{}」的库对象".format(title, _title(titles, dep))
+            for res in run_probe(query_rows, db, dep_output, site_name):
+                if res["status"] == STATUS_READY:
+                    continue
+                hard = res["status"] == STATUS_MISSING and not res["soft"]
+                bucket = blocking if hard else advisories
+                bucket.append({"section": key, "kind": "dependsOn",
+                               "probe": res["probe"], "message": _message(res, prefix)})
+
+        own_ready = str(spec.get("readyProbe") or "none")
+        for res in run_probe(query_rows, db, own_ready, site_name):
+            if res["status"] == STATUS_READY:
+                continue
+            prefix = "板块「{}」的输入前置".format(title)
+            if res["status"] != STATUS_MISSING:
+                advisories.append({"section": key, "kind": "readyProbe",
+                                   "probe": res["probe"], "message": _message(res, prefix)})
+                continue
+            message = _message(res, prefix)
+            if res["soft"]:
+                advisories.append({"section": key, "kind": "readyProbe",
+                                   "probe": res["probe"],
+                                   "message": message + "（软判据：不拦，仅提示）"})
+                continue
+            owner = res.get("owner")
+            if owner is not None and not res["gui_only"] \
+                    and order.get(owner, len(keys) + 1) < index:
+                advisories.append({"section": key, "kind": "readyProbe",
+                                   "probe": res["probe"],
+                                   "message": message
+                                   + "（本队列更早的板块「{}」应当产它）".format(_title(titles, owner))})
+                continue
+            if res["gui_only"]:
+                message = message + (
+                    "" if res.get("boundary") else "。已知边界：该项数据层无写者，只有 GUI 流程会产")
+            blocking.append({"section": key, "kind": "readyProbe",
+                             "probe": res["probe"],
+                             "message": message + "（fail-closed：拒绝起跑，不假装可自动化）"})
+    return blocking, advisories
+
+
+def default_query_rows(db, sql):
+    """生产读通道：mup_context_db 的只读 sqlcmd 封装（与离线导出同一口径）。
+
+    失败一律抛出，不返回空表 —— 空表在预检里是「查到了，但没有」，语义完全不同。
+    """
+    import mup_context_db
+
+    return mup_context_db._query(sql, database=db or mup_context_db.DEFAULT_DB_NAME)
+
+
+def run_preflight(manifest, keys, db=None, site_name=None, query_rows=None, titles=None):
+    """WT_Launcher 用的薄封装：逐板块预检（站点解析失败自然落到 unknown 分支）。"""
+    rows = query_rows or default_query_rows
+    return preflight_sections(manifest, keys, db, site_name, rows, titles=titles)

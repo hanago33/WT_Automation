@@ -31,6 +31,7 @@ FORM_METHODS = (
     ("_simple_mapping_data_layer", "_mapping_import_running"),
     ("_simple_cfd_data_layer", "_cfd_import_running"),
     ("_simple_comprehensive_data_layer", "_synthesis_import_running"),
+    ("_simple_site_data_layer", "_site_import_running"),
 )
 
 
@@ -83,6 +84,8 @@ BUTTON_COMMANDS = (
     ("weather", ["_simple_weather_data_layer"]),
     ("turbine", ["_simple_turbine_data_layer"]),
     ("terrain", ["_simple_terrain_data_layer"]),
+    # project 板块的 ⚡ 按钮：数据层新建建模站点（D3 缺口的「接线」本身就是交付物）
+    ("project", ["_simple_site_data_layer"]),
 )
 
 _KEY_BLOCK_RE = re.compile(r'^(\s*)if key == "(\w+)":\s*$')
@@ -229,12 +232,14 @@ class LauncherFormHarness(unittest.TestCase):
         import mup_cfd_import
         import mup_element_import
         import mup_mapping_import
+        import mup_site_import
         import mup_synthesis_import
         with contextlib.ExitStack() as stack:
             mocks = {}
             for name, module in (("element", mup_element_import),
                                  ("mapping", mup_mapping_import),
                                  ("cfd", mup_cfd_import),
+                                 ("site", mup_site_import),
                                  ("synthesis", mup_synthesis_import)):
                 mocks[name] = stack.enter_context(patch.object(module, "run"))
             yield mocks
@@ -872,6 +877,190 @@ class TestLauncherWiring(unittest.TestCase):
         # 查下划线变量名恒真，换别名（force / allow_prod）的旁路它抓不到。真正拦住生产库
         # 的是行为级的 test_production_db_always_rejected（四方法逐一断言 run() 未被调用）。
         self.assertNotIn("danger_write_prod", self.src)
+
+
+class TestSiteDataLayer(LauncherFormHarness):
+    """project 板块的 ⚡ 数据层录入：SiteSpec 装配 + 4531 投影注入 + exit 提示流。
+
+    全程 mock `mup_site_import.run`：不连库、不写 vault、不起 GUI。
+    """
+
+    ANSWERS = [
+        ("目标数据库", "MUPLocalDb_site_verify"),
+        ("站点名", "DEMO"),
+        ("项目说明", "工单验收站点"),
+        ("中心 X", "43555698"),
+        ("中心 Y", "5145316"),
+        ("半径", "3000"),
+    ]
+
+    def _run_patch(self, result=None):
+        import mup_site_import
+        return patch.object(mup_site_import, "run",
+                            return_value=result or _ok_result())
+
+    def test_success_builds_spec_and_runs(self):
+        import mup_site_import
+        app = self._make_app()
+        self._dialogs(self.ANSWERS)
+        with self._run_patch() as run_mock:
+            app._simple_site_data_layer()
+        args, kwargs = run_mock.call_args
+        spec = args[0]
+        self.assertIsInstance(spec, mup_site_import.SiteSpec)
+        self.assertEqual(args[1], "MUPLocalDb_site_verify")
+        self.assertTrue(kwargs["apply"])
+        self.assertIsInstance(kwargs["out_dir"], Path)
+        self.assertTrue(str(kwargs["out_dir"]).startswith(
+            os.path.join(self.work_dir, "04-WT输出", "site_import", "DEMO")))
+        self.assertEqual(spec.name, "DEMO")
+        self.assertEqual(spec.description, "工单验收站点")
+        self.assertEqual((spec.center_x, spec.center_y, spec.radius),
+                         (43555698.0, 5145316.0, 3000.0))
+        self.assertEqual(spec.access_level, 2)          # Private，与其他按钮同口径
+        self.assertEqual(spec.case_name, mup_site_import.DEFAULT_CASE_NAME)  # "WT"：别让用户改断链
+
+    def test_projection_wkt_is_the_official_4531_asset(self):
+        """投影不是手抄字符串：必须由接口的 load_official_wkt 注入（内嵌常量+同目录文件双保险）。"""
+        import mup_site_import
+        app = self._make_app()
+        self._dialogs(self.ANSWERS)
+        with self._run_patch() as run_mock:
+            app._simple_site_data_layer()
+        wkt = run_mock.call_args[0][0].projection_wkt
+        self.assertEqual(wkt, mup_site_import.OFFICIAL_WKT_4531)
+        self.assertEqual(len(wkt), 725)
+        self.assertIn("PROJCS[", wkt)
+        self.assertIn("4531", wkt)
+
+    def test_confirm_states_db_only_and_names_the_residuals(self):
+        """诚实声明残余：只写库不写 vault，地形/粗糙度挂载需另行操作。"""
+        app = self._make_app()
+        recorder = self._dialogs(self.ANSWERS)
+        with self._run_patch():
+            app._simple_site_data_layer()
+        text = recorder["askyesno"][0][1]
+        self.assertIn("只写库不写 vault", text)
+        self.assertIn("地形挂载", text)
+        self.assertIn("粗糙度挂载", text)
+        for field in ("MUPLocalDb_site_verify", "DEMO", "工单验收站点", "EPSG:4531"):
+            self.assertIn(field, text)
+
+    def test_declining_confirm_does_not_run(self):
+        app = self._make_app()
+        self._dialogs(self.ANSWERS, confirm=False)
+        with self._run_patch() as run_mock:
+            app._simple_site_data_layer()
+        run_mock.assert_not_called()
+        self.assertFalse(getattr(app, "_site_import_running", False))
+
+    def test_non_positive_radius_blocked_at_gui_before_run(self):
+        """radius<=0 是 SiteSpec.validate 的硬门：GUI 就弹回，不拿它去撞接口 exit 2。"""
+        answers = list(self.ANSWERS)
+        answers[5] = ("半径", "0")
+        app = self._make_app()
+        recorder = self._dialogs(answers)
+        import mup_site_import
+        with patch.object(mup_site_import, "run") as run_mock:
+            app._simple_site_data_layer()
+        run_mock.assert_not_called()
+        self.assertTrue(recorder["showerror"])
+        self.assertIn("exit=2", recorder["showerror"][0][1])
+        self.assertIn("半径", recorder["showerror"][0][1])
+
+    def test_zero_center_with_4531_wkt_is_rejected(self):
+        """EPSG:4531 下中心 (0,0) 必拒：默认值解析不到时不能悄悄给 0。"""
+        answers = list(self.ANSWERS)
+        answers[3] = ("中心 X", "0")
+        answers[4] = ("中心 Y", "0")
+        app = self._make_app()
+        recorder = self._dialogs(answers)
+        import mup_site_import
+        with patch.object(mup_site_import, "run") as run_mock:
+            app._simple_site_data_layer()
+        run_mock.assert_not_called()
+        self.assertIn("(0, 0)", recorder["showerror"][0][1])
+
+    def test_db_guard_exit_four_hint_reaches_the_user(self):
+        """exit 4 走共用 hints：报「核对副本库名与连接」，不是只甩一句原始消息。"""
+        import mup_site_import
+        import mup_weather_import as mw
+        app = self._make_app()
+        recorder = self._dialogs(self.ANSWERS)
+        failure = mw.ImportResult(False, mw.ImportCode.DB_GUARD, "目标库不在允许列表")
+        with patch.object(mup_site_import, "run", return_value=failure):
+            app._simple_site_data_layer()
+        text = recorder["showerror"][0][1]
+        self.assertIn("exit=4", text)
+        self.assertIn("核对副本库名与连接", text)
+
+    def test_precondition_exit_seven_hint_reaches_the_user(self):
+        import mup_site_import
+        import mup_weather_import as mw
+        app = self._make_app()
+        recorder = self._dialogs(self.ANSWERS)
+        failure = mw.ImportResult(False, mw.ImportCode.PRECONDITION, "缺前置")
+        with patch.object(mup_site_import, "run", return_value=failure):
+            app._simple_site_data_layer()
+        self.assertIn("exit=7", recorder["showerror"][0][1])
+
+    def test_domain_defaults_come_from_project_workdir_summary(self):
+        """默认中心/半径与绘图按钮同源：summarize_project_work_dir 的 utm_x/utm_y/r。"""
+        answers = list(self.ANSWERS)
+        for index, (needle, _value) in enumerate(answers):
+            if needle in ("中心 X", "中心 Y", "半径"):
+                answers[index] = (needle, "")        # 留空 = 用解析出的默认值
+        app = self._make_app()
+        self._dialogs(answers)
+        import mup_site_import
+        with patch("WT_Launcher.wt_project_workdir_parser.summarize_project_work_dir",
+                   return_value={"utm_x": "43555698", "utm_y": "5145316",
+                                 "domain_radius_r": "2500"}), \
+                patch.object(mup_site_import, "run", return_value=_ok_result()) as run_mock:
+            app._simple_site_data_layer()
+        spec = run_mock.call_args[0][0]
+        self.assertEqual((spec.center_x, spec.center_y, spec.radius),
+                         (43555698.0, 5145316.0, 2500.0))
+
+    def test_unparseable_domain_asks_instead_of_defaulting_to_zero(self):
+        """解析不到就弹空框要数，绝不预置 0（0 会被 validate 硬拒，白撞一次墙）。"""
+        answers = list(self.ANSWERS)
+        for index, (needle, _value) in enumerate(answers):
+            if needle in ("中心 X", "中心 Y", "半径"):
+                answers[index] = (needle, "")
+        app = self._make_app()
+        recorder = self._dialogs(answers)
+        import mup_site_import
+        with patch("WT_Launcher.wt_project_workdir_parser.summarize_project_work_dir",
+                   side_effect=RuntimeError("没有可解析的工程文件")), \
+                patch.object(mup_site_import, "run", return_value=_ok_result()) as run_mock:
+            self.assertEqual(app._datalayer_site_domain_defaults(self.work_dir),
+                             {"center_x": None, "center_y": None, "radius": None})
+            app._simple_site_data_layer()
+        run_mock.assert_not_called()
+        # 必填框留空 → 立刻弹回「需要数值」，且不带 0 去装配 SiteSpec
+        self.assertTrue(recorder["showerror"], "留空又被要求必填时必须给出可操作的错误")
+        self.assertIn("需要数值", recorder["showerror"][0][1])
+
+    def test_missing_wkt_asset_fails_before_run(self):
+        import mup_site_import
+        app = self._make_app()
+        recorder = self._dialogs(self.ANSWERS)
+        with patch.object(mup_site_import, "load_official_wkt",
+                          side_effect=RuntimeError("官方 WKT 文件不存在")), \
+                patch.object(mup_site_import, "run") as run_mock:
+            app._simple_site_data_layer()
+        run_mock.assert_not_called()
+        self.assertIn("WKT", recorder["showerror"][0][1])
+
+    def test_site_import_unavailable_is_reported(self):
+        app = self._make_app()
+        recorder = self._dialogs(self.ANSWERS)
+        with patch.dict("sys.modules", {"mup_site_import": None}):
+            app._simple_site_data_layer()
+        self.assertTrue(recorder["showerror"])
+        self.assertIn("mup_site_import 不可用", recorder["showerror"][0][1])
+        self.assertFalse(getattr(app, "_site_import_running", False))
 
 
 class TestSignatureWiring(LauncherFormHarness):

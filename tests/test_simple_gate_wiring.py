@@ -44,15 +44,23 @@ class FakeRoot(object):
 
 
 class StubGate(object):
-    """脚本化完成门：返回预置帧并记录构造/入参（判据本身由 test_mup_completion 覆盖）。"""
+    """脚本化完成门：返回预置帧并记录构造/入参（判据本身由 test_mup_completion 覆盖）。
+
+    构造签名必须与真实 `mup_completion.CompletionGate` 同步：2026-11-05 §7-① 给它加了
+    结果登记双通道（`case_prefix` / `result_probe`），替身漏收参数会让门在接线层抛
+    TypeError、被「段间判定异常」吞掉，测试只会看到「门静默没跑」。
+    """
 
     frames = {}
     instances = []
 
-    def __init__(self, vault_root, timeout_seconds=None, sleep=None):
+    def __init__(self, vault_root, timeout_seconds=None, sleep=None,
+                 case_prefix=None, result_probe=None):
         self.vault_root = vault_root
         self.timeout_seconds = timeout_seconds
         self.sleep = sleep
+        self.gate_case_prefix = case_prefix
+        self.gate_result_probe = result_probe
         self.cfd_ids = []
         self.site = None
         self.expected_ns = None
@@ -140,6 +148,9 @@ def test_cfd_gate_incomplete_does_not_advance(monkeypatch, tmp_path):
 
     assert len(StubGate.instances) == 1
     assert StubGate.instances[0].cfd_ids == [7], "应以发送后新发现的 cfdId 过门"
+    gate = StubGate.instances[0]
+    assert gate.gate_case_prefix is None, "站点/Case 身份未解析时不得凭空造结果前缀"
+    assert gate.gate_result_probe is None, "没有 Case GUID 就不连库（探针缺席，不是返回 False）"
     assert app.aborted and "CFD" in app.aborted[0]
     assert app.aborted[0].startswith("测试板块 未完成")
     assert app.root.calls == [], "门未通过时不得推进下一板块"
@@ -222,6 +233,153 @@ def test_gate_fail_closed_aborts_with_diagnostic(monkeypatch, tmp_path):
     assert "进程枚举失败" in logs
     assert app.aborted and "fail-closed" in app.aborted[0]
     assert app.root.calls == []
+
+
+# ── §7-① CFD 结果登记双通道接线（文件面 Case 前缀 + DB 面 9 族指纹）───────────────
+#
+# 真实 `RESULT_FILES` 前缀是 `Cases.Id`，门里第三条判据过去只认 `{cfdId}_` 数字前缀
+# ⇒ named 模式零命中、永不 completed。这里钉死接线层的三种落点：解析得出 → 双通道都给门；
+# 库读不到 → 只留文件面（unknown ≠ 拦阻）；身份解析不出 → 两通道都不给（退回旧行为）。
+# 探针 SQL 形状与判据本身由 tests/test_cfd_result_families.py 覆盖，这里不连库。
+
+CASE_GUID = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+
+
+def _probe_result(ok, complete_count=0, message=""):
+    """只读探针的返回形状（mup_weather_import.ImportResult）。"""
+    import mup_weather_import as mw
+    return mw.ImportResult(
+        ok, mw.ImportCode.OK if ok else mw.ImportCode.DB_GUARD, message,
+        data={"case_id": CASE_GUID, "complete_count": complete_count})
+
+
+def _stub_probe(monkeypatch, results):
+    """替身 mup_cfd_import.probe_case_result_families：按脚本依次返回并记账（不连库）。"""
+    import mup_cfd_import
+    calls = []
+
+    def _fake(db, case_id):
+        calls.append((db, case_id))
+        index = min(len(calls) - 1, len(results) - 1)
+        return results[index]
+
+    monkeypatch.setattr(mup_cfd_import, "probe_case_result_families", _fake)
+    return calls
+
+
+def _cfd_ctx(**extra):
+    import time as _time
+    ctx = {"section": "cfd", "site": "", "expected_ns": [], "bin_baseline": {},
+           "launch_wall": _time.time() - 30.0, "build_error": ""}
+    ctx.update(extra)
+    return ctx
+
+
+def test_cfd_gate_gets_case_prefix_and_throttled_probe(monkeypatch, tmp_path):
+    """Case GUID 已知 → 门拿到真实前缀 + 探针；探针按「齐套 CFD 数比基线多」判 True，读盘节流。"""
+    vault = _fresh_vault(str(tmp_path), logout_ids=(7,))
+    monkeypatch.setattr(mup_paths, "vault_root", lambda *_a, **_k: vault)
+    monkeypatch.setattr(WT_Launcher, "LAST_RUN_REPORT_FILE",
+                        str(tmp_path / "no_such_report.json"))
+    calls = _stub_probe(monkeypatch, [
+        _probe_result(True, 0),      # 发送后基线：0 个 CFD 齐套
+        _probe_result(True, 1),      # 轮询：出现 1 个齐套 → True
+    ])
+    StubGate.instances = []
+    StubGate.frames = {"cfd": {"ok": True, "status": "completed", "reason": "stub 通过"}}
+    monkeypatch.setattr(WT_Launcher, "_completion_gate_module",
+                        lambda: _stub_completion(), raising=False)
+
+    ctx = _cfd_ctx(case_prefix=CASE_GUID)
+    app = _make_app("cfd", ctx)
+    _run_wait(app, ctx)
+
+    gate = StubGate.instances[0]
+    assert gate.gate_case_prefix == CASE_GUID, "结果登记文件面必须按 Cases.Id 前缀收窄"
+    assert callable(gate.gate_result_probe), "DB 面 9 族指纹探针必须接进门"
+    assert calls and calls[0][1] == CASE_GUID, "基线必须在发送前落账（探针按 Case 归因）"
+    assert gate.gate_result_probe(7) is True, "齐套数超过基线 → 结果登记成立"
+    assert gate.gate_result_probe(7) is None, "60s 读节流内不得再问库（返回 None = 本轮不表态）"
+    logs = "\n".join(_captured_logs(app))
+    assert "结果登记基线" in logs and "双通道" in logs
+
+
+def test_cfd_probe_unknown_is_not_false(monkeypatch):
+    """探针读失败 = unknown（None），绝不折算成 False（否则把「读不到」报成「没算完」）。"""
+    calls = _stub_probe(monkeypatch, [
+        _probe_result(True, 0),
+        _probe_result(False, 0, message="sqlcmd 不可用"),
+    ])
+    app = object.__new__(WT_Launcher.LauncherApp)
+    app.output_queue = queue.Queue()
+    ctx = _cfd_ctx(case_prefix=CASE_GUID)
+    case_prefix, probe = app._simple_gate_cfd_result_channels(ctx)
+    assert case_prefix == CASE_GUID and callable(probe)
+    assert probe(7) is None, "本轮读不到指纹 → 不表态，交给文件面"
+    assert len(calls) == 2, "基线 + 一次轮询，不得多余往返"
+    logs = "\n".join(_captured_logs(app))
+    assert "sqlcmd 不可用" in logs, "探针失败原因必须原样可见（不得静默）"
+
+
+def test_cfd_probe_baseline_unreadable_keeps_file_channel_only(monkeypatch):
+    """基线就问不出来 → 不注入探针（不新增拦阻），但保留文件面 Case 前缀。"""
+    _stub_probe(monkeypatch, [_probe_result(False, 0, message="库不可达")])
+    app = object.__new__(WT_Launcher.LauncherApp)
+    app.output_queue = queue.Queue()
+    case_prefix, probe = app._simple_gate_cfd_result_channels(_cfd_ctx(case_prefix=CASE_GUID))
+    assert case_prefix == CASE_GUID
+    assert probe is None, "判不了基线就不要装探针；文件面通道不受影响"
+    assert "库不可达" in "\n".join(_captured_logs(app))
+
+
+def test_cfd_result_channels_degrade_without_identity(monkeypatch):
+    """身份解析不出 / 前缀不是 GUID → 两通道都退回，且绝不为此敲库。"""
+    calls = _stub_probe(monkeypatch, [_probe_result(True, 9)])
+    app = object.__new__(WT_Launcher.LauncherApp)
+    app.output_queue = queue.Queue()
+
+    # 站点为空：连解析都不该发生
+    assert app._simple_gate_cfd_result_channels(_cfd_ctx()) == ("", None)
+
+    # 非 GUID 前缀（例如 vault 启发落到人类站点名）：可疑串不得当 Case 去查库
+    plain = app._simple_gate_cfd_result_channels(
+        _cfd_ctx(case_prefix="YunNanSite", site="YunNanSite"))
+    assert plain == ("", None)
+
+    # 身份解析抛异常：只降级 + 留痕，不改判据
+    def _boom(_self, _site):
+        raise RuntimeError("LocalDB 不可用")
+
+    monkeypatch.setattr(WT_Launcher.LauncherApp, "_simple_resolve_case_identity", _boom)
+    app2 = object.__new__(WT_Launcher.LauncherApp)
+    app2.output_queue = queue.Queue()
+    got = app2._simple_gate_cfd_result_channels(_cfd_ctx(site="YunNanSite"))
+    assert got == ("", None)
+    assert "LocalDB 不可用" in "\n".join(_captured_logs(app2))
+    assert calls == [], "降级路径一律不得触发只读探针"
+
+
+def test_cfd_gate_channel_wiring_never_relaxes_the_gate(monkeypatch, tmp_path):
+    """双通道只是补归因：门判不过（ok=False）时依旧 abort，不因为探针存在而放行。"""
+    vault = _fresh_vault(str(tmp_path), logout_ids=(7,))
+    monkeypatch.setattr(mup_paths, "vault_root", lambda *_a, **_k: vault)
+    monkeypatch.setattr(WT_Launcher, "LAST_RUN_REPORT_FILE",
+                        str(tmp_path / "no_such_report.json"))
+    _stub_probe(monkeypatch, [_probe_result(True, 3)])
+    StubGate.instances = []
+    StubGate.frames = {"cfd": {"ok": False, "status": "timeout",
+                               "reason": "结果登记未齐套（9 族指纹未到）"}}
+    monkeypatch.setattr(WT_Launcher, "_completion_gate_module",
+                        lambda: _stub_completion(), raising=False)
+
+    ctx = _cfd_ctx(case_prefix=CASE_GUID)
+    app = _make_app("cfd", ctx)
+    _run_wait(app, ctx)
+
+    assert len(StubGate.instances) == 1
+    assert app.root.calls == [], "双通道不得放宽闸门"
+    assert app.aborted and "结果登记未齐套" in app.aborted[0]
+    assert "结果登记未齐套" in "\n".join(_captured_logs(app))
 
 
 def test_section_exit_code_failure_aborts_queue(monkeypatch, tmp_path):
