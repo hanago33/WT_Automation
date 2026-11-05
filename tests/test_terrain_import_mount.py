@@ -1,0 +1,702 @@
+# encoding: utf-8
+"""mup_terrain_import 的站点地形挂载测试（--mount-stream / --mount-site）。
+
+纯函数 + 假库：不连库、不写库、不触 GUI/计算/HASP。
+
+挂载行形态与列值口径取自 2026-11-05 生产库只读取证
+（99_synthesis/2026-11-05-formfill-d1d2-remodel-zcode.md §1.3 + 本轮 FOR JSON 全列转储）：
+金样 = DEMO 站 323235aa / 工况 WT ea368c7f / EnvironmentData 378c4759
+（Unit=10000=米、Tags_SerializedValue=空串、Density/ValueInformation/
+CorrespondenceFile_Id/ParentName/AttributName=NULL、X/Y/ZOffset=0、UseRasterization=0）
+/ DataSource f3cc611e（MTDSiteEnvironmentOgcStreamDataSource -> OgcStream e57b962b
+= NASADEM30m = oro:NASADEM）。
+"""
+import importlib.util
+import inspect
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import mup_terrain_import as t        # noqa: E402
+import mup_weather_import as mw       # noqa: E402
+
+SITE_DEMO = "323235aa-bc89-45cd-9c3a-6757e3a1f469"
+CASE_DEMO = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+ENV_GOLDEN = "378c4759-85d6-40fb-8540-513938ce9772"
+DS_GOLDEN = "f3cc611e-7502-436f-bf78-fd824617e43a"
+STREAM_NASADEM = "e57b962b-92c0-49ca-b008-604a3c9f352a"
+STREAM_SRTM30 = "36ff4451-7f1b-449c-83d4-cf8409753e91"
+STREAM_SRTM90 = "18912e2f-f0db-4d96-bdb8-cc239149bd72"
+ROUGH_STREAM = "6f4e5bf9-2fd9-40e3-8542-b143e0398397"
+
+DB = "MUPLocalDb_terrain_mount_qoder_verify"
+NULL = t.NULL_SENTINEL
+ZERO = "0.000000000000000e+000"          # sqlcmd 对 float 0 的渲染
+
+# 金样地形流目录（生产实测 3 条 orography）
+ORO_STREAMS = [
+    [STREAM_NASADEM, "oro:NASADEM", "NASADEM30m"],
+    [STREAM_SRTM30, "oro:SRTM_1arcSec", "SRTM30m"],
+    [STREAM_SRTM90, "oro:SRTM_3arcSec", "SRTM90m_Meteodyn"],
+]
+ROUGH_STREAMS = [[ROUGH_STREAM, "rough:WC10_2021", "ESA10m_2021"]]
+
+# _verify_stream 读回的骨架行（列序必须与该函数的 SELECT 列序一致）
+GOLD_ENV_ROW = ["10000", t.DISC_ENV_OROGRAPHY, SITE_DEMO, "0",
+                "NULL", "NULL", "NULL", "NULL", "NULL", ZERO, ZERO, ZERO, "0", "0"]
+
+# 假库路由标记（取各函数 SQL 里的唯一片段，_verify_stream 的在前）
+M_ENV_ROW = "SELECT Unit, Discriminator, Parent_Id, FileOrderIndex"
+M_DS_ROW = "SELECT Discriminator, ISNULL(File_Id,'NULL'), TopographyStream_Id"
+M_ORPHAN = "SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE d.Id"
+M_PEER = "GROUP BY Discriminator"
+M_SNAP = "ISNULL(CAST([Id] AS nvarchar(max))"
+M_EXIST = "SELECT Id FROM dbo.EnvironmentData WHERE Parent_Id"
+M_RET_DS = "FROM dbo.DataSource WHERE EnvironmentData_Id"
+M_CED = "FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId"
+M_SITES = "FROM dbo.Sites WHERE Name"
+M_CASES = "FROM dbo.Cases WHERE Parent_Id"
+M_ORO = "FROM dbo.OgcStream WHERE Discriminator=" + t._lit(t.DISC_OGC_OROGRAPHY)
+M_ROUGH = "FROM dbo.OgcStream WHERE Discriminator=" + t._lit(t.DISC_OGC_ROUGHNESS)
+
+
+def fake_db(rows_by_marker):
+    """按 SQL 片段路由的假 _query_rows；命中不了就报错（不静默回空列表）。"""
+    def _fake(db, sql, timeout=120, var_width=None):
+        for marker, out in rows_by_marker.items():
+            if marker in sql:
+                return out(sql) if callable(out) else out
+        raise AssertionError("假库没有为这段 SQL 准备数据:\n" + sql)
+    return _fake
+
+
+def cases_rows(all_rows):
+    """假 dbo.Cases：带 --case 的查询含 'AND (Id='，据此按选择器过滤行。"""
+    def _select(sql):
+        if "AND (Id=" not in sql:
+            return all_rows
+        return [r for r in all_rows if ("'" + r[1] + "'") in sql or ("'" + r[0] + "'") in sql]
+    return _select
+
+
+BASE_ROWS = {
+    M_ENV_ROW: [GOLD_ENV_ROW],
+    M_DS_ROW: [[t.DISC_DS_OGC, "NULL", STREAM_NASADEM, "new-env"]],
+    M_ORPHAN: [["0", "0", "0", "0"]],
+    M_PEER: [[t.DISC_ENV_OROGRAPHY, "1"], [t.DISC_ENV_ROUGHNESS_DB, "1"]],
+    M_SITES: [[SITE_DEMO, "DEMO"]],
+    M_CASES: [[CASE_DEMO, "WT"]],
+    M_ORO: ORO_STREAMS,
+    M_ROUGH: ROUGH_STREAMS,
+    M_EXIST: [],                                    # 默认：站点还没有地形挂载
+    M_RET_DS: [],
+    M_CED: [[CASE_DEMO]],
+}
+
+
+def sspec(**kw):
+    base = dict(site="DEMO", stream="NASADEM30m")
+    base.update(kw)
+    return t.StreamMountSpec(**base)
+
+
+def gold_plan(**kw):
+    spec = kw.pop("spec", None) or sspec()
+    return t.StreamMountPlan(
+        spec=spec, env_id="new-env", ds_id="new-ds", site_id=SITE_DEMO, site_name="DEMO",
+        case_id=CASE_DEMO, case_name="WT", ogc_stream_id=STREAM_NASADEM,
+        ogc_idogc="oro:NASADEM", ogc_display_name="NASADEM30m", **kw)
+
+
+class TestStreamMountPlan(unittest.TestCase):
+    def test_three_row_plan_matches_golden_shape(self):
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            out = t.build_stream_mount_plan(sspec(), DB)
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan"]
+        self.assertEqual(plan["site_id"], SITE_DEMO)
+        self.assertEqual(plan["case_id"], CASE_DEMO)
+        self.assertEqual(plan["ogc_stream_id"], STREAM_NASADEM)
+        self.assertEqual(plan["ogc_idogc"], "oro:NASADEM")
+        self.assertEqual(plan["ogc_display_name"], "NASADEM30m")
+        # 表单口径：单位=米（10000，唯一观测值）、FileOrderIndex=0、UseRasterization=0
+        self.assertEqual(plan["form_values"],
+                         {"Unit": 10000, "FileOrderIndex": 0, "UseRasterization": 0})
+        sql = out.data["plan_obj"].sql
+        self.assertEqual(sql.count("INSERT INTO"), 3)
+        self.assertEqual(sql.count("DELETE FROM"), 0)
+        self.assertNotIn("UPDATE dbo.Sites", sql)        # 流挂载不联动投影（最小 3 行）
+        self.assertNotIn("UPDATE dbo.Cases", sql)
+        self.assertIn("N'MTDSiteOrographyData'", sql)
+        self.assertIn("N'MTDSiteEnvironmentOgcStreamDataSource'", sql)
+        # 骨架行逐列：Unit=10000 / ParentName=NULL / Tags=N'' / 其余 NULL / 偏移 0
+        self.assertIn(",10000,NULL,N'',0,NULL,NULL,NULL,N'MTDSiteOrographyData',NULL,", sql)
+        self.assertIn(",0,0,0,0);", sql)
+        self.assertIn(",NULL," + t._lit(STREAM_NASADEM) + ",", sql)     # DS: File_Id=NULL
+        self.assertIn("BEGIN TRANSACTION", sql)
+        self.assertIn("SET XACT_ABORT ON", sql)
+        self.assertIn("COMMIT", sql)
+
+    def test_fk_order_children_after_parents_then_reverse_in_rollback(self):
+        """写入序 父->子（ENV -> DS -> CED），回滚序 子->父（CED -> DS -> ENV）。"""
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            sql = t.build_stream_mount_plan(sspec(), DB).data["plan_obj"].sql
+            rb = t.build_stream_mount_plan(sspec(), DB).data["plan_obj"].rollback_sql
+        self.assertLess(sql.index("INSERT INTO dbo.EnvironmentData"),
+                        sql.index("INSERT INTO dbo.DataSource"))
+        self.assertLess(sql.index("INSERT INTO dbo.DataSource"),
+                        sql.index("INSERT INTO dbo.Case_EnvironmentDatas"))
+        self.assertLess(rb.index("DELETE FROM dbo.Case_EnvironmentDatas"),
+                        rb.index("DELETE FROM dbo.DataSource"))
+        self.assertLess(rb.index("DELETE FROM dbo.DataSource"),
+                        rb.index("DELETE FROM dbo.EnvironmentData"))
+        # Parent_Id 是 CASCADE 外键：绝不许出现删站点行的语句
+        self.assertNotIn("DELETE FROM dbo.Sites", rb)
+        self.assertNotIn("DELETE FROM dbo.Cases", rb)
+        self.assertEqual(rb.count("DELETE FROM dbo.EnvironmentData"), 1)
+
+    def test_stream_accepts_three_spellings(self):
+        for text, want_id in (("NASADEM30m", STREAM_NASADEM),
+                              ("oro:NASADEM", STREAM_NASADEM),
+                              ("NASADEM", STREAM_NASADEM),
+                              ("SRTM30m", STREAM_SRTM30),
+                              ("oro:SRTM_3arcSec", STREAM_SRTM90)):
+            with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+                out = t.build_stream_mount_plan(sspec(stream=text), DB)
+            self.assertTrue(out.ok, "%s -> %s" % (text, out.message))
+            self.assertEqual(out.data["plan"]["ogc_stream_id"], want_id)
+
+    def test_roughness_stream_is_refused_fail_closed(self):
+        """粗糙度流（8 条 rough:*）不属本入口：INPUT 拒绝并指路 mup_roughness_import。"""
+        for text in ("ESA10m_2021", "rough:WC10_2021"):
+            with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+                out = t.build_stream_mount_plan(sspec(stream=text), DB)
+            self.assertEqual(out.code, t.ImportCode.INPUT, text)
+            self.assertEqual(out.exit_code(), 2)
+            self.assertIn("mup_roughness_import", out.message)
+            self.assertIn(t.DISC_OGC_ROUGHNESS, out.message)
+        # 裸名（无 oro: 前缀的粗糙度源名）在地形目录里查不到：PRECONDITION，绝不悄悄挂错域
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            out = t.build_stream_mount_plan(sspec(stream="WC10_2021"), DB)
+        self.assertEqual(out.code, t.ImportCode.PRECONDITION)
+        self.assertIn("oro:NASADEM", out.message)
+
+    def test_unknown_stream_lists_available_orography_streams(self):
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            out = t.build_stream_mount_plan(sspec(stream="oro:NOPE"), DB)
+        self.assertEqual(out.code, t.ImportCode.PRECONDITION)
+        self.assertEqual(out.exit_code(), 7)
+        self.assertIn("oro:NASADEM", out.message)
+
+    def test_no_orography_streams_is_precondition(self):
+        rows = dict(BASE_ROWS)
+        rows[M_ORO] = []
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(), DB)
+        self.assertEqual(out.code, t.ImportCode.PRECONDITION)
+
+    def test_unit_constant_is_meter_only(self):
+        """本轮 Unit 固定 10000（米）：别的值 fail-closed 拒（金样只有这一个观测值）。"""
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            out = t.build_stream_mount_plan(sspec(unit=3048), DB)
+        self.assertEqual(out.code, t.ImportCode.INPUT)
+        self.assertIn("10000", out.issues[0].message)
+        self.assertEqual(len(out.issues), 1)
+
+    def test_spec_validate_rejects_blank_inputs(self):
+        self.assertEqual(sspec().validate(), [])
+        bad = t.StreamMountSpec(site="", stream="", unit=1, use_rasterization=7)
+        self.assertEqual(len(bad.validate()), 4)
+        self.assertEqual({i.code for i in bad.validate()}, {t.ImportCode.INPUT})
+
+    def test_missing_site_is_precondition_not_conflict(self):
+        rows = dict(BASE_ROWS)
+        rows[M_SITES] = []
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(), DB)
+        self.assertEqual(out.code, t.ImportCode.PRECONDITION)
+        self.assertEqual(out.exit_code(), 7)
+
+    def test_ambiguous_site_name_asked_for_id(self):
+        rows = dict(BASE_ROWS)
+        rows[M_SITES] = [[SITE_DEMO, "DEMO"], ["other-site", "DEMO"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(), DB)
+        self.assertEqual(out.code, t.ImportCode.INPUT)
+
+    def test_site_without_case_is_precondition(self):
+        rows = dict(BASE_ROWS)
+        rows[M_CASES] = []
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(), DB)
+        self.assertEqual(out.code, t.ImportCode.PRECONDITION)
+        self.assertIn("Case_EnvironmentDatas", out.message)
+
+    def test_multiple_cases_require_explicit_case_selector(self):
+        rows = dict(BASE_ROWS)
+        rows[M_CASES] = cases_rows([[CASE_DEMO, "WT"], ["other-case", "WT2"]])
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            blocked = t.build_stream_mount_plan(sspec(), DB)
+            self.assertEqual(blocked.code, t.ImportCode.INPUT)
+            by_name = t.build_stream_mount_plan(sspec(case="WT2"), DB)
+            by_id = t.build_stream_mount_plan(sspec(case="other-case"), DB)
+        self.assertTrue(by_name.ok, by_name.message)
+        self.assertEqual(by_name.data["plan"]["case_name"], "WT2")
+        self.assertEqual(by_id.data["plan"]["case_id"], "other-case")
+
+    def test_unknown_case_selector_is_precondition(self):
+        rows = dict(BASE_ROWS)
+        rows[M_CASES] = cases_rows([[CASE_DEMO, "WT"]])
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(case="NOPE"), DB)
+        self.assertEqual(out.code, t.ImportCode.PRECONDITION)
+        self.assertIn("NOPE", out.message)
+
+    def test_existing_mount_is_conflict_and_replace_is_opt_in(self):
+        rows = dict(BASE_ROWS)
+        rows[M_EXIST] = [[ENV_GOLDEN]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(), DB)
+        self.assertEqual(out.code, t.ImportCode.CONFLICT)
+        self.assertEqual(out.exit_code(), 6)
+        self.assertIn("--replace", out.message)
+        self.assertIn(ENV_GOLDEN, out.message)
+
+    def test_replace_retires_old_three_rows_and_restores_them_on_rollback(self):
+        rows = dict(BASE_ROWS)
+        rows[M_EXIST] = [[ENV_GOLDEN]]
+        rows[M_SNAP] = [[ENV_GOLDEN, "10000", NULL, "", "0", NULL, NULL, NULL,
+                         t.DISC_ENV_OROGRAPHY, NULL, SITE_DEMO, "0", "0", "0", "0", "0"]]
+        rows[M_RET_DS] = [[DS_GOLDEN, t.DISC_DS_OGC, "", STREAM_NASADEM]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(replace=True), DB)
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan_obj"]
+        self.assertEqual(plan.sql.count("DELETE FROM"), 3)     # 旧三行先摘
+        self.assertEqual(plan.sql.count("INSERT INTO"), 3)     # 新三行后写
+        self.assertLess(plan.sql.index("DELETE FROM dbo.EnvironmentData"),
+                        plan.sql.index("INSERT INTO dbo.EnvironmentData"))
+        rb = plan.rollback_sql
+        self.assertEqual(rb.count("INSERT INTO"), 3)
+        self.assertIn(ENV_GOLDEN, rb)
+        self.assertIn(DS_GOLDEN, rb)
+        # 还原序即依赖序：ENV -> DS -> CED；NULL 列必须还原成 NULL 关键字而不是 N'NULL'
+        self.assertLess(rb.index("INSERT INTO dbo.EnvironmentData"),
+                        rb.index("INSERT INTO dbo.DataSource"))
+        self.assertLess(rb.index("INSERT INTO dbo.DataSource"),
+                        rb.index("INSERT INTO dbo.Case_EnvironmentDatas"))
+        self.assertNotIn("N'NULL'", rb)
+        self.assertIn("N'',", rb)                              # Tags_SerializedValue 空串
+        self.assertEqual(out.data["plan"]["replaced"][0]["environment_data_id"], ENV_GOLDEN)
+
+    def test_replace_refused_when_retired_row_has_unknown_columns(self):
+        """旧行带 MesoMicro/稳定性等非地形列 -> 回滚还原不了 -> fail-closed 拒绝让位。"""
+        rows = dict(BASE_ROWS)
+        rows[M_EXIST] = [[ENV_GOLDEN]]
+        rows[M_SNAP] = [[ENV_GOLDEN, "10000", NULL, "", "0", NULL, NULL, NULL,
+                         t.DISC_ENV_OROGRAPHY, NULL, SITE_DEMO, "0", "0", "0", "0", "3"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(replace=True), DB)
+        self.assertEqual(out.code, t.ImportCode.INPUT)
+        self.assertIn("无法安全让位还原", out.message)
+
+    def test_snapshot_column_count_must_match(self):
+        rows = dict(BASE_ROWS)
+        rows[M_SNAP] = [[ENV_GOLDEN, "10000"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            snap, err = t._snapshot_env_row(DB, ENV_GOLDEN)
+        self.assertEqual(snap, {})
+        self.assertEqual(err.code, t.ImportCode.DB_GUARD)
+
+    def test_db_read_failure_is_db_guard_not_empty_plan(self):
+        def boom(db, sql, timeout=120, var_width=None):
+            if M_SITES in sql:
+                raise RuntimeError("sqlcmd: login failed")
+            return fake_db(BASE_ROWS)(db, sql)
+        with mock.patch.object(mw, "_query_rows", side_effect=boom):
+            out = t.build_stream_mount_plan(sspec(), DB)
+        self.assertEqual(out.code, t.ImportCode.DB_GUARD)
+        self.assertEqual(out.exit_code(), 4)
+
+
+class TestStreamMountVerify(unittest.TestCase):
+    def _rows(self):
+        return dict(BASE_ROWS)
+
+    def test_verify_passes_on_golden_shape(self):
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(self._rows())):
+            out = t._verify_stream(DB, gold_plan())
+        self.assertTrue(out.ok, out.data)
+        self.assertEqual(out.data["warnings"], [])
+
+    def test_verify_catches_wrong_unit(self):
+        rows = self._rows()
+        env = list(GOLD_ENV_ROW)
+        env[0] = "3048"                          # Unit 被写错（英尺）
+        rows[M_ENV_ROW] = [env]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t._verify_stream(DB, gold_plan())
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, t.ImportCode.VERIFY)
+        self.assertIn("EnvironmentData.Unit", str(out.data["checks"]))
+
+    def test_verify_catches_correspondence_file_leak(self):
+        """地形骨架行的 CorrespondenceFile_Id 必须 NULL（那是粗糙度表单专用列）。"""
+        rows = self._rows()
+        env = list(GOLD_ENV_ROW)
+        env[4] = "some-file-id"
+        rows[M_ENV_ROW] = [env]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t._verify_stream(DB, gold_plan())
+        self.assertFalse(out.ok)
+        self.assertIn("CorrespondenceFile_Id", str(out.data["checks"]))
+
+    def test_verify_catches_null_tags_serialized_value(self):
+        """金样 Tags_SerializedValue 是空串 N''；NULL（DATALENGTH=-1）必须判失败。"""
+        rows = self._rows()
+        env = list(GOLD_ENV_ROW)
+        env[13] = "-1"
+        rows[M_ENV_ROW] = [env]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t._verify_stream(DB, gold_plan())
+        self.assertFalse(out.ok)
+        self.assertIn("TagsLen", str(out.data["checks"]))
+
+    def test_verify_catches_missing_ced_row(self):
+        rows = self._rows()
+        rows[M_CED] = []
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t._verify_stream(DB, gold_plan())
+        self.assertFalse(out.ok)
+        self.assertIn("Case_EnvironmentDatas", str(out.data["checks"]))
+
+    def test_verify_catches_fk_orphan(self):
+        rows = self._rows()
+        rows[M_ORPHAN] = [["1", "0", "0", "0"]]     # DataSource -> OgcStream 孤儿
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t._verify_stream(DB, gold_plan())
+        self.assertFalse(out.ok)
+        self.assertIn("FK_orphans", str(out.data["checks"]))
+
+    def test_verify_catches_second_orography_row_on_same_site(self):
+        rows = self._rows()
+        rows[M_PEER] = [[t.DISC_ENV_OROGRAPHY, "2"], [t.DISC_ENV_ROUGHNESS_DB, "1"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t._verify_stream(DB, gold_plan())
+        self.assertFalse(out.ok)
+        self.assertIn("peer_with_roughness", str(out.data["checks"]))
+
+    def test_missing_roughness_peer_warns_unless_required(self):
+        """与粗糙度并列：默认只告警（首挂站点不该被兄弟类目卡住），--require-peer 才致命。"""
+        rows = self._rows()
+        rows[M_PEER] = [[t.DISC_ENV_OROGRAPHY, "1"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            loose = t._verify_stream(DB, gold_plan())
+            strict = t._verify_stream(DB, gold_plan(spec=sspec(require_peer=True)))
+        self.assertTrue(loose.ok, loose.data)
+        self.assertTrue(any("粗糙度" in w for w in loose.data["warnings"]), loose.data)
+        self.assertFalse(strict.ok)
+        self.assertEqual(strict.code, t.ImportCode.VERIFY)
+
+
+class TestStreamMountApplyAndGuards(unittest.TestCase):
+    def test_run_refuses_prod_db_without_flag(self):
+        out = t.run_stream_mount(sspec(), "MUPLocalDb", apply=True)
+        self.assertEqual(out.code, t.ImportCode.DB_GUARD)
+        self.assertEqual(out.exit_code(), 4)
+
+    def test_run_refuses_lowercase_prod_db(self):
+        """SQL Server 库名不分大小写：muplocaldb 也必须拦（回归 P1 旁路）。"""
+        out = t.run_stream_mount(sspec(), "muplocaldb", apply=True)
+        self.assertEqual(out.code, t.ImportCode.DB_GUARD)
+        self.assertEqual(t.apply_stream_plan("muplocaldb", gold_plan()).code,
+                         t.ImportCode.DB_GUARD)
+
+    def test_run_refuses_non_whitelisted_db(self):
+        for name in ("MUPLocalDb_terrain_poc", "randomdb", "MUPLocalDb_backup"):
+            self.assertEqual(t.run_stream_mount(sspec(), name, apply=True).code,
+                             t.ImportCode.DB_GUARD, name)
+            self.assertEqual(t.apply_stream_plan(name, gold_plan()).code,
+                             t.ImportCode.DB_GUARD, name)
+
+    def test_dry_run_writes_artifacts_and_never_touches_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)), \
+                    mock.patch.object(mw, "_run_sql", side_effect=AssertionError("不该写库")):
+                out = t.run_stream_mount(sspec(), DB, apply=False, out_dir=Path(tmp) / "out")
+            self.assertTrue(out.ok, out.message)
+            work = Path(out.data["out_dir"])
+            for name in ("plan.json", "apply.sql", "rollback.sql"):
+                self.assertTrue((work / name).is_file(), name)
+            payload = json.loads((work / "plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["plan"]["ogc_display_name"], "NASADEM30m")
+            self.assertIn("零 Vault", payload["note"])
+            self.assertEqual(len(payload["spec"]), 8)     # StreamMountSpec 字段全集
+
+    def test_apply_writes_single_transaction_then_verifies(self):
+        calls = []
+
+        def fake_run_sql(db, sql, timeout=120, var_width=None):
+            calls.append(sql)
+            return True, "", ""
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)), \
+                mock.patch.object(mw, "_run_sql", side_effect=fake_run_sql), \
+                mock.patch("uuid.uuid4", new=lambda: "new-env"):
+            out = t.run_stream_mount(sspec(), DB, apply=True,
+                                     out_dir=Path(tempfile.mkdtemp()))
+        self.assertTrue(out.ok, out.data)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("BEGIN TRANSACTION", calls[0])
+        self.assertIn("SET XACT_ABORT ON", calls[0])
+        self.assertEqual(calls[0].count("INSERT INTO"), 3)
+        self.assertEqual(out.data["verify"]["checks"][0]["target"], "EnvironmentData")
+
+    def test_apply_auto_rolls_back_when_verify_fails(self):
+        calls = []
+
+        def fake_run_sql(db, sql, timeout=120, var_width=None):
+            calls.append(sql)
+            return True, "", ""
+        rows = dict(BASE_ROWS)
+        rows[M_ORPHAN] = [["0", "1", "0", "0"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)), \
+                mock.patch.object(mw, "_run_sql", side_effect=fake_run_sql):
+            out = t.run_stream_mount(sspec(), DB, apply=True,
+                                     out_dir=Path(tempfile.mkdtemp()))
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, t.ImportCode.VERIFY)
+        self.assertEqual(len(calls), 2)                    # 写 + 自动回滚
+        self.assertIn("DELETE FROM dbo.Case_EnvironmentDatas", calls[1])
+        self.assertTrue(out.data["auto_rollback"]["ok"])
+
+    def test_write_failure_reports_rollback_hint(self):
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)), \
+                mock.patch.object(mw, "_run_sql", return_value=(False, "", "boom")):
+            out = t.apply_stream_plan(DB, gold_plan())
+        self.assertEqual(out.code, t.ImportCode.DB_WRITE)
+        self.assertIn("rollback.sql", str(out.data["rollback_hint"]))
+
+    def test_stream_mount_path_writes_no_files_and_no_vault(self):
+        """红线：流挂载零 Vault / 零文件写入（地形数据在 Geoserver 侧）。"""
+        src = "".join(inspect.getsource(fn) for fn in (
+            t.build_stream_mount_plan, t.apply_stream_plan, t.run_stream_mount))
+        for forbidden in ("shutil", "vault_root", "copyfile", "md5", "GeoTiff", "write_bytes"):
+            self.assertNotIn(forbidden, src, forbidden)
+        self.assertIn("零 Vault", src)
+        self.assertIn("零 Vault", src)
+
+
+def _load_tif_helper():
+    """复用 tests/test_terrain_import.py 的合成 GeoTIFF 生成器（不重复发明）。"""
+    path = Path(__file__).with_name("test_terrain_import.py")
+    spec = importlib.util.spec_from_file_location("terrain_tif_factory", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod._write_tif
+
+
+def site_fake(env_rows, cases=None, mount_skeleton_rows=None):
+    """--tif + --site 路径的假库：站点有/无地形骨架行两种形态。"""
+    rows = {
+        "FROM DBO.GEODATA WHERE TITLE": [],
+        "FROM DBO.FILES WHERE PATH": [],
+        "MUPUSEROBJECT": [["owner-1"]],
+        "FROM DBO.SITES WHERE": [["site-1", "DEMO", 38560818.0, 3164215.0, 8000.0, "NULL"]],
+        "FROM DBO.ENVIRONMENTDATA WHERE PARENT_ID": env_rows,
+        "MTDSITEENVIRONMENTFILEDATASOURCE": [],
+        "MTDSITEENVIRONMENTOGCSTREAMDATASOURCE": [],
+        "FROM DBO.CASES WHERE PARENT_ID": cases if cases is not None
+        else [["case-1", "WT", 38560818.0, 3164215.0]],
+    }
+    rows.update(mount_skeleton_rows or {})
+
+    def _query(db, sql):
+        s = sql.upper()
+        for marker, out in rows.items():
+            if marker in s:
+                return out
+        raise AssertionError("未预期的查询: " + sql)
+    return _query
+
+
+class TestMountSiteSkeleton(unittest.TestCase):
+    """--mount-site：站点缺地形骨架行时同事务自建，再走原文件挂载。"""
+
+    def _meta(self, tmp):
+        write_tif = _load_tif_helper()
+        p = write_tif(Path(tmp) / "s.tif", width=4, height=4, tie=(43550906.0, 5144221.0))
+        return t.parse_geotiff(p).data["meta_obj"]
+
+    def test_missing_skeleton_without_flag_still_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            with mock.patch.object(t.mw, "_query_rows", side_effect=site_fake([])):
+                out = t.build_plan(t.TerrainSpec(terrain_name="S"), meta, DB, site="DEMO")
+            self.assertEqual(out.code, t.ImportCode.INPUT)
+            self.assertIn("--mount-site", out.message)      # 给出可操作的出路
+
+    def test_mount_site_creates_skeleton_in_same_transaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            with mock.patch.object(t.mw, "_query_rows", side_effect=site_fake([])):
+                out = t.build_plan(t.TerrainSpec(terrain_name="S"), meta, DB, site="DEMO",
+                                   mount_site=True)
+            self.assertTrue(out.ok, out.message)
+            plan = out.data["plan_obj"]
+            self.assertTrue(plan.site.created_env)
+            self.assertEqual(plan.site.env_unit, t.UNIT_METER)
+            self.assertEqual(plan.site.mount_case_id, "case-1")
+            sql = plan.sql
+            # 文件两行 + 骨架 ENV + 文件 DS + CED = 5 条 INSERT，且 FK 序合法
+            self.assertEqual(sql.count("INSERT INTO"), 5)
+            self.assertIn("INSERT INTO dbo.EnvironmentData", sql)
+            self.assertIn(",10000,NULL,N'',0,NULL,NULL,NULL,N'MTDSiteOrographyData',NULL,", sql)
+            self.assertLess(sql.index("INSERT INTO dbo.EnvironmentData"),
+                            sql.index("INSERT INTO dbo.DataSource (Id,Discriminator"))
+            self.assertLess(sql.index("INSERT INTO dbo.DataSource (Id,Discriminator"),
+                            sql.index("INSERT INTO dbo.Case_EnvironmentDatas"))
+            rb = plan.rollback_sql
+            self.assertIn("DELETE FROM dbo.Case_EnvironmentDatas", rb)
+            self.assertIn("DELETE FROM dbo.EnvironmentData", rb)
+            self.assertLess(rb.index("DELETE FROM dbo.Case_EnvironmentDatas"),
+                            rb.index("DELETE FROM dbo.DataSource"))
+            self.assertLess(rb.index("DELETE FROM dbo.DataSource"),
+                            rb.index("DELETE FROM dbo.EnvironmentData"))
+            # 地形两行删除仍排在站点行之后（DataSource.File_Id -> Files 的 FK）
+            self.assertLess(rb.index("DELETE FROM dbo.EnvironmentData"),
+                            rb.index("DELETE FROM dbo.GeoData"))
+            self.assertNotIn("DELETE FROM dbo.Sites", rb)
+
+    def test_skeleton_row_present_behaves_exactly_as_before(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            with mock.patch.object(t.mw, "_query_rows", side_effect=site_fake([["env-1"]])):
+                out = t.build_plan(t.TerrainSpec(terrain_name="S"), meta, DB, site="DEMO",
+                                   mount_site=True)
+            self.assertTrue(out.ok, out.message)
+            plan = out.data["plan_obj"]
+            self.assertFalse(plan.site.created_env)
+            self.assertEqual(plan.site.env_id, "env-1")
+            sql = plan.sql
+            self.assertEqual(sql.count("INSERT INTO dbo.EnvironmentData"), 0)
+            self.assertEqual(sql.count("INSERT INTO dbo.Case_EnvironmentDatas"), 0)
+            self.assertEqual(sql.count("INSERT INTO"), 3)     # Files + GeoData + DataSource
+
+    def test_mount_site_multiple_cases_requires_case(self):
+        rows = {"FROM DBO.CASES WHERE PARENT_ID": [["case-1", "WT", 1.0, 2.0],
+                                                   ["case-2", "WT2", 3.0, 4.0]]}
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            fake = site_fake([], mount_skeleton_rows=rows)
+            with mock.patch.object(t.mw, "_query_rows", side_effect=fake):
+                blocked = t.build_plan(t.TerrainSpec(terrain_name="S"), meta, DB,
+                                       site="DEMO", mount_site=True)
+            self.assertEqual(blocked.code, t.ImportCode.INPUT)
+            self.assertIn("--case", blocked.message)
+
+    def test_verify_checks_created_skeleton_rows(self):
+        """首挂自建骨架后，写后校验必须数到新 ENV 骨架行与新 Case_EnvironmentDatas 行。"""
+        vault = Path(tempfile.mkdtemp())
+        (vault / "p").write_bytes(b"x")            # vault_rel_path="p"
+        digest = hashlib.md5(b"x").digest()
+        mount = t.SiteMount(site_selector="DEMO", site_id="site-1", site_name="DEMO",
+                            env_id="env-new", ds_id="ds-new", projection_wkt="PROJCS[X]",
+                            projection_old=None, center_x=1.0, center_y=2.0,
+                            cases=[{"id": "case-1", "name": "WT", "x": 1.0, "y": 2.0}],
+                            created_env=True, mount_case_id="case-1")
+        meta = mock.MagicMock()
+        meta.md5, meta.size_bytes = digest, 1
+        plan = t.WritePlan(spec=t.TerrainSpec(terrain_name="S"), meta=meta,
+                           file_id="f-1", geodata_id="g-1", display_name="s.tif",
+                           vault_rel_path="p", footprint="{}", epsg=4531, owner_id="o",
+                           site=mount)
+        files_row = [["p", "0", "1", "s.tif", "NULL", "NULL", "NULL", "NULL",
+                      t.DISC_FILE_OROGRAPHY] + ["NULL"] * 11]
+        geodata_row = [["S", "s.tif", str(t.FILE_EXTENSION_TIF), str(t.NATURE_OROGRAPHY),
+                        "0.0", "0.0", "4531", t.DISC_GEODATA_FILE, "f-1", "NULL", "", "2",
+                        "{}", "o", "o"]]
+        routes = [
+            ("DATALENGTH(Hash)", [[1, 1, 1, 16, 1, 1, 1]]),      # 行数/Hash 校验行
+            ("SELECT Path, RemoteStatus", files_row),
+            ("SELECT Title, FileName", geodata_row),
+            ("SELECT CenterX, CenterY, Projection", [["1", "2", "PROJCS[X]"]]),
+            ("AND File_Id=", [["1"]]),                            # 文件 DS 已挂
+            ("MTDSiteEnvironmentOgcStreamDataSource", [["0"]]),   # 无让位残留
+            ("SELECT COUNT(*) FROM dbo.Cases", [["1"]]),
+            ("SELECT Unit, Discriminator, Parent_Id, ISNULL(CorrespondenceFile_Id",
+             [["10000", t.DISC_ENV_OROGRAPHY, "site-1", "NULL", "NULL"]]),
+            ("SELECT CaseId FROM dbo.Case_EnvironmentDatas", [["case-1"]]),
+        ]
+        with mock.patch.object(t.mw, "_query_rows", side_effect=fake_db(dict(routes))):
+            out = t._verify(DB, plan, vault)
+        self.assertTrue(out.ok, out.data)
+        self.assertTrue(out.data["site"]["env_skeleton_created"])
+        self.assertTrue(out.data["site"]["ced_mount_created"])
+
+
+class TestCliDispatch(unittest.TestCase):
+    def test_new_flags_present(self):
+        opts = {a.dest for a in t._build_parser()._actions}
+        self.assertLessEqual({"mount_stream", "mount_site", "case", "replace", "require_peer"},
+                             opts)
+        self.assertNotIn("--tif", [a.option_strings for a in t._build_parser()._actions
+                                   if a.dest == "tif"])           # 不再 required
+        self.assertFalse([a for a in t._build_parser()._actions if a.dest == "tif"][0].required)
+
+    def test_neither_entry_point_is_input_error(self):
+        out = self._capture(["--db", DB])
+        self.assertEqual(out["code"], t.ImportCode.INPUT)
+        self.assertIn("--mount-stream", out["message"])
+
+    def test_mount_stream_rejects_file_import_flags(self):
+        out = self._capture(["--mount-stream", "NASADEM30m", "--site", "DEMO",
+                             "--tif", "a.tif", "--db", DB])
+        self.assertEqual(out["code"], t.ImportCode.INPUT)
+        self.assertIn("--tif", out["message"])
+
+    def test_mount_stream_requires_site(self):
+        out = self._capture(["--mount-stream", "NASADEM30m", "--db", DB])
+        self.assertEqual(out["code"], t.ImportCode.INPUT)
+        self.assertIn("--site", out["message"])
+
+    def test_mount_site_requires_site_with_tif(self):
+        out = self._capture(["--tif", "a.tif", "--mount-site", "--db", DB])
+        self.assertEqual(out["code"], t.ImportCode.INPUT)
+
+    def test_mount_stream_dry_run_through_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+                rc, payload = self._capture(["--mount-stream", "NASADEM30m", "--site", "DEMO",
+                                             "--case", "WT", "--db", DB, "--json",
+                                             "--out-dir", str(Path(tmp) / "o")], raw=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["data"]["plan"]["ogc_display_name"], "NASADEM30m")
+        self.assertIn("dry-run", payload["message"])
+
+    def _capture(self, argv, raw=False):
+        """跑 main()，返回解析后的 JSON（--json 强制）。"""
+        import io
+        import contextlib
+        buf = io.StringIO()
+        if not raw:
+            argv = argv + ["--json"]
+        with contextlib.redirect_stdout(buf):
+            rc = t.main(argv)
+        text = buf.getvalue()
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            payload = {"message": text, "code": "not_json"}
+        return (rc, payload) if raw else payload
+
+
+if __name__ == "__main__":
+    unittest.main()

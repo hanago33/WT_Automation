@@ -11,6 +11,14 @@ GeoTIFF 元数据解析 + WGS84 footprint + GeoData 全局库两行落库（可�
       -> vault 原样字节复制 DATAFILES\\OROGRAPHY\\<源文件名>
   可选 --site：站点挂载扩展（接口预留）—— DataSource(MTDSiteEnvironmentFileDataSource)
       + Sites.Projection（官方 725 字符 WKT）+ Cases.CenterX/CenterY 联动，快照回滚。
+  --mount-stream（2026-11-05 「创建新的地形数据」表单取证）：选内置 OGC 流目录
+      （NASADEM30m / SRTM30m / SRTM90m_Meteodyn）→ 恰好 3 行落库：
+      EnvironmentData(MTDSiteOrographyData, Unit=10000=米) +
+      DataSource(MTDSiteEnvironmentOgcStreamDataSource → OgcStream) +
+      Case_EnvironmentDatas。无 tif、无 vault、无投影联动（与粗糙度写者同构）。
+  --mount-site：既有 --site 的「首挂解锁」——站点没有地形 EnvironmentData 骨架行时，
+      在同一事务里先自建骨架（EnvironmentData + Case_EnvironmentDatas），再写文件
+      DataSource + 投影/中心；骨架行已存在时行为与今天逐字一致（不改语义）。
 
 证据锚点（99_synthesis/2026-11-04-terrain-*.md 四轮验证 + 本轮独立复算，均为观测）
 ----
@@ -40,6 +48,7 @@ GeoTIFF 元数据解析 + WGS84 footprint + GeoData 全局库两行落库（可�
 ----
   · 默认 dry-run；写库必须 --apply 且 --db 显式；默认拒绝 MUPLocalDb（--danger-write-prod 才放行）。
   · 副本库写库必须配对副本 vault：--vault-root 显式且不得指向生产 vault（文件只进副本/沙盒 vault）。
+  · 流挂载（--mount-stream）路径零 Vault、零文件写入：产物只落 --out-dir（默认系统临时目录）。
   · 单事务 + 回滚脚本（站点挂载部分为快照回滚）+ 写后校验（行数 + Hash 二进制等值
     + vault 文件 MD5 + 与金样模板逐字段比对）。
   · 同名拒绝（Files.Path / GeoData.Title / vault 目标文件已存在）；不启动 MUP、不触 HASP/GUI。
@@ -52,6 +61,7 @@ import json
 import math
 import shutil
 import struct
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,6 +93,12 @@ __all__ = [
     "apply_plan",
     "apply_ok",
     "run",
+    "StreamMountSpec",
+    "StreamMountPlan",
+    "resolve_ogc_stream",
+    "build_stream_mount_plan",
+    "apply_stream_plan",
+    "run_stream_mount",
     "main",
 ]
 
@@ -99,6 +115,28 @@ DISC_GEODATA_FILE = "MTDGeoDataFile"
 DISC_DS_FILE = "MTDSiteEnvironmentFileDataSource"
 DISC_DS_OGC = "MTDSiteEnvironmentOgcStreamDataSource"
 DISC_ENV_OROGRAPHY = "MTDSiteOrographyData"
+DISC_ENV_ROUGHNESS_DB = "MTDSiteRoughnessDataWithDatabase"   # 并列检查用（不属本入口）
+DISC_OGC_OROGRAPHY = "MTDOGCStreamOrography"     # 地形流目录（生产 3 条）
+DISC_OGC_ROUGHNESS = "MTDOGCStreamRoughness"     # 粗糙度流目录（8 条）——只用于拒绝
+UNIT_METER = 10000            # MeteodynUtils.Tools.LengthUnit.Meter（金样唯一观测值=米）
+STREAM_SOURCE_PREFIX = "oro:"  # OgcStream.IdOgcData 前缀（oro:NASADEM / oro:SRTM_1arcSec …）
+# 快照哨兵：sqlcmd 把 SQL NULL 打成文本 'NULL'，与 mup_roughness_import 同口径
+NULL_SENTINEL = "~NULL~"
+# 挂载行列清单（金样 DEMO 378c4759 / test 43b59b0d 实测，与粗糙度写者同一张表同一列集）
+ENV_MOUNT_COLS = ("Id", "Unit", "ParentName", "Tags_SerializedValue", "FileOrderIndex",
+                  "AttributName", "Density", "ValueInformation", "Discriminator",
+                  "CorrespondenceFile_Id", "Parent_Id", "XOffset", "YOffset", "ZOffset",
+                  "UseRasterization")
+ENV_MOUNT_INT = {"Unit", "FileOrderIndex", "Density", "ValueInformation", "UseRasterization"}
+ENV_MOUNT_FLOAT = {"XOffset", "YOffset", "ZOffset"}
+# 本接口不认识的可空列：旧行若带非 NULL 值 ⇒ 让位回滚还原不了，必须 fail-closed 拒绝
+ENV_MOUNT_REST = (
+    "MesoMicro_StartDate", "MesoMicro_EndDate", "MesoMicro_Description",
+    "MesoMicro_NorthWestLatitude", "MesoMicro_NorthWestLongitude",
+    "MesoMicro_SouthEastLatitude", "MesoMicro_SouthEastLongitude",
+    "MesoMicro_TemporalResolution", "MesoMicro_NbLatitude", "MesoMicro_NbLongitude",
+    "MesoMicro_HorizontalResInMeter", "MesoMicro_Origin",
+    "StabilityClassesCollection_SerializedValue", "MesoMicro_IsTemporalResRegular")
 FILE_EXTENSION_TIF = 5   # MTD.File.Model.ExtensionType.TIF（金样观测）
 NATURE_OROGRAPHY = 1     # MTD.File.Model.NatureType.Orography（金样观测）
 EPSG_USER_DEFINED = 32767
@@ -635,6 +673,11 @@ class SiteMount:
     cases: list[dict[str, Any]] = field(default_factory=list)   # [{id, name, x, y}]
     retired_ogc: list[dict[str, Any]] = field(default_factory=list)  # 让位的 OGC 流 DataSource
     projection_overwrite_allowed: bool = False
+    # --mount-site 首挂解锁：站点没有地形骨架行时自建（created_env=True 才写这两行）
+    created_env: bool = False
+    env_unit: int = UNIT_METER       # 自建骨架行的 Unit（金样唯一观测值 10000=米）
+    mount_case_id: str = ""          # Case_EnvironmentDatas 的工况
+    mount_case_name: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -645,6 +688,8 @@ class SiteMount:
             "center": [self.center_x, self.center_y],
             "center_old": [self.center_old_x, self.center_old_y],
             "cases": list(self.cases), "retired_ogc_rows": len(self.retired_ogc),
+            "created_env": self.created_env, "env_unit": int(self.env_unit),
+            "mount_case_id": self.mount_case_id, "mount_case_name": self.mount_case_name,
             "verification_status": "db_verified_gui_pending",
         }
 
@@ -721,11 +766,126 @@ def _same_name_conflicts(db: str, spec: TerrainSpec, display_name: str) -> list[
     return issues
 
 
+# --- 挂载行公用件（流挂载与文件首挂共用，口径同 mup_roughness_import）------
+def _rows(db: str, sql: str) -> list[list[str]]:
+    # mw._query_rows 自带 SET NOCOUNT ON，这里不再重复前缀
+    return mw._query_rows(db, sql)
+
+
+def _num(text: str) -> str:
+    """把 sqlcmd 的数值渲染统一成可比字符串（0.000000000000000e+000 -> 0）。"""
+    s = str(text or "").strip()
+    try:
+        f = float(s)
+    except ValueError:
+        return s
+    return str(int(f)) if f == int(f) else repr(f)
+
+
+def _pick_case(db: str, site_id: str, selector: Optional[str],
+               site_label: str = "") -> tuple[Optional[list[str]], Optional[mw.ImportResult]]:
+    """在站点下选工况：无 --case 且站点多个工况时不猜，直接让用户点名。"""
+    label = site_label or site_id
+    try:
+        if selector:
+            rows = _rows(db, "SELECT Id, Name FROM dbo.Cases WHERE Parent_Id=" + _lit(site_id) +
+                         " AND (Id=" + _lit(selector) + " OR Name=" + _lit(selector) + ");")
+            if not rows:
+                return None, mw.ImportResult(False, mw.ImportCode.PRECONDITION,
+                                             f"站点 {label} 下找不到工况 {selector}")
+            return rows[0], None
+        rows = _rows(db, "SELECT Id, Name FROM dbo.Cases WHERE Parent_Id=" + _lit(site_id) +
+                     " ORDER BY Name;")
+    except Exception as exc:
+        return None, mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取 dbo.Cases: {exc}")
+    if not rows:
+        return None, mw.ImportResult(False, mw.ImportCode.PRECONDITION,
+                                     f"站点 {label} 没有工况，无法写 Case_EnvironmentDatas"
+                                     "（请先建站点/工况）")
+    if len(rows) > 1:
+        return None, mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"站点 {label} 下有 {len(rows)} 个工况，必须用 --case 指定："
+            + ", ".join(r[1] if len(r) > 1 else r[0] for r in rows))
+    return rows[0], None
+
+
+def _snapshot_env_row(db: str, env_id: str) -> tuple[dict[str, Any], Optional[mw.ImportResult]]:
+    """读出将被 --replace 摘掉的旧地形挂载行，拼成可回滚的字面量。
+
+    fail-closed：该行若还带 MesoMicro / 稳定性集合等本接口不认识的非 NULL 列，直接拒绝
+    ——回滚脚本还原不了它，静默让位等于丢数据。
+    """
+    sel = ", ".join("ISNULL(CAST([{}] AS nvarchar(max)), @nul)".format(c) for c in ENV_MOUNT_COLS)
+    extra = " + ".join("CASE WHEN [{}] IS NULL THEN 0 ELSE 1 END".format(c)
+                       for c in ENV_MOUNT_REST)
+    sql = ("SET NOCOUNT ON; DECLARE @nul nvarchar(8) = N'" + NULL_SENTINEL + "';\n"
+           "SELECT " + sel + ", " + extra + " FROM dbo.EnvironmentData WHERE Id="
+           + _lit(env_id) + ";")
+    try:
+        rows = _rows(db, sql)
+    except Exception as exc:
+        return {}, mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   "无法快照旧挂载行 %s: %s" % (env_id, exc))
+    if not rows:
+        return {}, mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   "快照旧挂载行失败（查无此行）: " + env_id)
+    row = rows[0]
+    if len(row) < len(ENV_MOUNT_COLS) + 1:
+        return {}, mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   "快照列数不足（%d < %d）" % (len(row), len(ENV_MOUNT_COLS) + 1))
+    if _num(row[len(ENV_MOUNT_COLS)]) != "0":
+        return {}, mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "旧地形挂载行 %s 含 MesoMicro/稳定性等非地形列数据，本接口无法安全让位还原，"
+            "请人工处理（或去掉 --replace）" % env_id)
+    literals: list[str] = []
+    for idx, col in enumerate(ENV_MOUNT_COLS):
+        raw = row[idx].strip()
+        if raw == NULL_SENTINEL:
+            literals.append("NULL")
+        elif col in ENV_MOUNT_INT:
+            literals.append(str(int(float(raw))))
+        elif col in ENV_MOUNT_FLOAT:
+            literals.append(repr(float(raw)))
+        else:
+            literals.append(_lit(raw))
+    return {"columns": list(ENV_MOUNT_COLS), "literals": literals}, None
+
+
+def _env_skeleton_insert(env_id: str, site_id: str, unit: int = UNIT_METER,
+                         file_order_index: int = 0, use_rasterization: int = 0) -> str:
+    """地形挂载骨架行（站点级 EnvironmentData / MTDSiteOrographyData）的 INSERT。
+
+    列值逐列抄生产金样（DEMO 378c4759-85d6-40fb-8540-513938ce9772 /
+    test 43b59b0d-…，2026-11-05 只读取证 FOR JSON 全列转储）：
+      · `Unit=10000` = MeteodynUtils.Tools.LengthUnit.Meter，即表单「单位=米」；
+        金样两行都只有这一个观测值，故不额外开旗（出现第二观测值再参数化）。
+      · `Tags_SerializedValue=N''`——空串而不是 NULL（粗糙度金样同口径，NULL 会让 GUI 反序列化炸）。
+      · `Density` / `ValueInformation` / `CorrespondenceFile_Id` / `ParentName` / `AttributName`
+        = NULL（这三项是粗糙度表单专用，地形行不填）。
+      · `FileOrderIndex=0`、`XOffset=YOffset=ZOffset=0`、`UseRasterization=0`。
+      · `Parent_Id` 指向 **Sites.Id**（站点级，不是 Case 级；该 FK 是 CASCADE）。
+    """
+    return ("INSERT INTO dbo.EnvironmentData (Id,Unit,ParentName,Tags_SerializedValue,"
+            "FileOrderIndex,AttributName,Density,ValueInformation,Discriminator,"
+            "CorrespondenceFile_Id,Parent_Id,XOffset,YOffset,ZOffset,UseRasterization) VALUES ("
+            f"{_lit(env_id)},{int(unit)},NULL,{_lit('')},{int(file_order_index)},NULL,NULL,NULL,"
+            f"{_lit(DISC_ENV_OROGRAPHY)},NULL,{_lit(site_id)},0,0,0,{int(use_rasterization)});")
+
+
 def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
                      wkt_file: Optional[Path], center_x: Optional[float],
                      center_y: Optional[float],
-                     allow_overwrite: bool) -> mw.ImportResult:
-    """解析既有站点并产出挂载参数（不写库）。"""
+                     allow_overwrite: bool,
+                     mount_skeleton: bool = False,
+                     case_selector: Optional[str] = None) -> mw.ImportResult:
+    """解析既有站点并产出挂载参数（不写库）。
+
+    mount_skeleton=True（CLI --mount-site）时解锁「首挂」：站点还没有地形 EnvironmentData
+    骨架行 ⇒ 在同事务里自建骨架（ENV + Case_EnvironmentDatas）；骨架行已存在时行为与本函数
+    改动前逐字一致（仅多一个 created_env=False 的标记位）。
+    """
     try:
         rows = mw._query_rows(
             db, "SELECT Id, Name, CenterX, CenterY, Radius, Projection FROM dbo.Sites "
@@ -745,13 +905,27 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
             f" AND Discriminator={_lit(DISC_ENV_OROGRAPHY)};")
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取 EnvironmentData: {exc}")
+    created_env = False
+    mount_case_id = ""
+    mount_case_name = ""
     if not env_rows:
-        return mw.ImportResult(False, mw.ImportCode.INPUT,
-                               f"站点 {site_name} 没有地形 EnvironmentData({DISC_ENV_OROGRAPHY}) 行")
-    if len(env_rows) > 1:
+        if not mount_skeleton:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"站点 {site_name} 没有地形 EnvironmentData({DISC_ENV_OROGRAPHY}) 行"
+                "；首挂请加 --mount-site（同事务自建骨架行）")
+        case_row, cerr = _pick_case(db, site_id, case_selector, site_label=site_name)
+        if cerr:
+            return cerr
+        created_env = True
+        mount_case_id = case_row[0]
+        mount_case_name = case_row[1] if len(case_row) > 1 else ""
+        env_id = str(uuid.uuid4())
+    elif len(env_rows) > 1:
         return mw.ImportResult(False, mw.ImportCode.INPUT,
                                f"站点 {site_name} 有 {len(env_rows)} 行地形 EnvironmentData，拒绝挂载")
-    env_id = env_rows[0][0]
+    else:
+        env_id = env_rows[0][0]
 
     try:
         ds_rows = mw._query_rows(
@@ -807,7 +981,9 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
         cases=[{"id": r[0], "name": r[1], "x": float(r[2]), "y": float(r[3])} for r in case_rows],
         retired_ogc=[{"id": r[0], "disc": r[1], "file_id": r[2], "stream_id": r[3],
                       "env_id": r[4]} for r in ogc_rows],
-        projection_overwrite_allowed=allow_overwrite)
+        projection_overwrite_allowed=allow_overwrite,
+        created_env=created_env, env_unit=UNIT_METER,
+        mount_case_id=mount_case_id, mount_case_name=mount_case_name)
     warnings: list[mw.ImportIssue] = []
     if not case_rows:
         warnings.append(mw.ImportIssue(mw.ImportCode.INPUT,
@@ -838,7 +1014,9 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
                target_epsg: int = DEFAULT_TARGET_EPSG, footprint_override: Optional[str] = None,
                site: Optional[str] = None, wkt_file: Optional[Path] = None,
                center_x: Optional[float] = None, center_y: Optional[float] = None,
-               allow_projection_overwrite: bool = False) -> mw.ImportResult:
+               allow_projection_overwrite: bool = False,
+               mount_site: bool = False,
+               case_selector: Optional[str] = None) -> mw.ImportResult:
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
@@ -885,7 +1063,9 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
     mount_result = None
     if site:
         mount_result = _plan_site_mount(db, site, meta, epsg, wkt_file, center_x,
-                                        center_y, allow_projection_overwrite)
+                                        center_y, allow_projection_overwrite,
+                                        mount_skeleton=mount_site,
+                                        case_selector=case_selector)
         if not mount_result.ok:
             return mount_result
 
@@ -912,6 +1092,11 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
     if mount_result is not None:
         mount: SiteMount = mount_result.data["mount"]
         mount.ds_id = str(uuid.uuid4())
+        if mount.created_env:
+            # 首挂（--mount-site）：同事务先自建站点级地形骨架行
+            stmts.append(_env_skeleton_insert(mount.env_id, mount.site_id,
+                                              int(mount.env_unit),
+                                              use_rasterization=0))
         for r in mount.retired_ogc:
             stmts.append(
                 f"DELETE FROM dbo.DataSource WHERE Id={_lit(r['id'])};")
@@ -919,6 +1104,10 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
             "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
             "EnvironmentData_Id) VALUES ("
             f"{_lit(mount.ds_id)},{_lit(DISC_DS_FILE)},{_lit(file_id)},NULL,{_lit(mount.env_id)});")
+        if mount.created_env:
+            stmts.append(
+                "INSERT INTO dbo.Case_EnvironmentDatas (CaseId,EnvironmentDataId) VALUES ("
+                f"{_lit(mount.mount_case_id)},{_lit(mount.env_id)});")
         stmts.append(
             "UPDATE dbo.Sites SET Projection=" + _lit(mount.projection_wkt) +
             f", CenterX={_sql_float(mount.center_x)}, CenterY={_sql_float(mount.center_y)} "
@@ -927,22 +1116,32 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
             stmts.append(
                 f"UPDATE dbo.Cases SET CenterX={_sql_float(mount.center_x)}, "
                 f"CenterY={_sql_float(mount.center_y)} WHERE Id={_lit(case['id'])};")
-        # 快照回滚：新 DataSource 删除 -> 让位行还原 -> Sites/Cases 还原 -> 地形两行删除
-        rollback.insert(0, f"DELETE FROM dbo.DataSource WHERE Id={_lit(mount.ds_id)};")
-        for r in reversed(mount.retired_ogc):
-            rollback.insert(1,
+        # 快照回滚：连接行 -> 新 DataSource -> 自建骨架行 -> 让位行还原 -> Sites/Cases 还原
+        # -> 地形两行删除（删除一律子→父：Case_EnvironmentDatas → DataSource → EnvironmentData；
+        #   EnvironmentData.Parent_Id→Sites 是 CASCADE，绝不能反过来，更不能误删站点行）
+        rb_mount: list[str] = []
+        if mount.created_env:
+            rb_mount.append(
+                "DELETE FROM dbo.Case_EnvironmentDatas WHERE CaseId=" + _lit(mount.mount_case_id) +
+                f" AND EnvironmentDataId={_lit(mount.env_id)};")
+        rb_mount.append(f"DELETE FROM dbo.DataSource WHERE Id={_lit(mount.ds_id)};")
+        for r in mount.retired_ogc:
+            rb_mount.append(
                 "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
                 "EnvironmentData_Id) VALUES ("
                 f"{_lit_or_null(r['id'])},{_lit(r['disc'])},{_lit_or_null(r['file_id'])},"
                 f"{_lit_or_null(r['stream_id'])},{_lit(r['env_id'])});")
-        rollback.insert(1 + len(mount.retired_ogc),
+        if mount.created_env:
+            rb_mount.append(f"DELETE FROM dbo.EnvironmentData WHERE Id={_lit(mount.env_id)};")
+        rb_mount.append(
             "UPDATE dbo.Sites SET Projection=" + _lit_or_null(mount.projection_old) +
             f", CenterX={_sql_float(mount.center_old_x)}, "
             f"CenterY={_sql_float(mount.center_old_y)} WHERE Id={_lit(mount.site_id)};")
-        for case in reversed(mount.cases):
-            rollback.insert(2 + len(mount.retired_ogc),
+        for case in mount.cases:
+            rb_mount.append(
                 f"UPDATE dbo.Cases SET CenterX={_sql_float(case['x'])}, "
                 f"CenterY={_sql_float(case['y'])} WHERE Id={_lit(case['id'])};")
+        rollback = rb_mount + rollback
         mount_obj = mount
 
     sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n" + "\n".join(stmts)
@@ -957,6 +1156,446 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
     if mount_result is not None and mount_result.issues:
         result_data["warnings"] = [i.to_dict() for i in mount_result.issues]
     return mw.ImportResult(True, mw.ImportCode.OK, "写入计划已生成", data=result_data)
+
+
+# --- 流挂载（--mount-stream）：「创建新的地形数据」表单直复刻 ----------------
+@dataclass
+class StreamMountSpec:
+    """站点地形挂载的表单值（选内置 OGC 流目录，不是文件导入）。
+
+    与 TerrainSpec 是两条独立入口：TerrainSpec+--tif 写全局库两行（Files/GeoData）并
+    可选挂到站点；StreamMountSpec 只写站点挂载三行，无 tif、无 vault、无投影联动。
+    """
+    site: str                        # 站点 Name 或 Sites.Id
+    stream: str                      # OgcStream.DisplayName（NASADEM30m）或 IdOgcData（oro:NASADEM）
+    case: Optional[str] = None       # 工况 Name 或 Cases.Id（站点多工况时必填）
+    unit: int = UNIT_METER           # 金样唯一观测值=10000（LengthUnit.Meter=米），不开 CLI 旗
+    file_order_index: int = 0
+    use_rasterization: int = 0
+    replace: bool = False            # 站点已有地形挂载时让位（快照回滚可还原）
+    require_peer: bool = False       # 要求站点同时有粗糙度挂载（默认只告警）
+
+    def validate(self) -> list[mw.ImportIssue]:
+        issues: list[mw.ImportIssue] = []
+        if not str(self.site or "").strip():
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--site 不能为空"))
+        if not str(self.stream or "").strip():
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--mount-stream 不能为空"))
+        if int(self.unit) != UNIT_METER:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"地形挂载 Unit 本轮只支持 {UNIT_METER}（米，金样唯一观测值），收到 {self.unit}"))
+        if int(self.use_rasterization) not in (0, 1):
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "UseRasterization 只能是 0/1"))
+        return issues
+
+
+@dataclass
+class StreamMountPlan:
+    spec: StreamMountSpec
+    env_id: str
+    ds_id: str
+    site_id: str
+    site_name: str
+    case_id: str
+    case_name: str
+    ogc_stream_id: str
+    ogc_idogc: str
+    ogc_display_name: str
+    retired: list[dict[str, Any]] = field(default_factory=list)   # --replace 让位的旧三行快照
+    sql: str = ""
+    rollback_sql: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "environment_data_id": self.env_id,
+            "data_source_id": self.ds_id,
+            "site_id": self.site_id, "site_name": self.site_name,
+            "case_id": self.case_id, "case_name": self.case_name,
+            "ogc_stream_id": self.ogc_stream_id,
+            "ogc_idogc": self.ogc_idogc, "ogc_display_name": self.ogc_display_name,
+            "form_values": {
+                "Unit": int(self.spec.unit),                 # 10000 = 米
+                "FileOrderIndex": int(self.spec.file_order_index),
+                "UseRasterization": int(self.spec.use_rasterization),
+            },
+            "replaced": list(self.retired),
+            "verification_status": "db_verified_gui_pending",
+        }
+
+
+def resolve_ogc_stream(db: str, text: str) -> mw.ImportResult:
+    """把 --mount-stream 的名字解析到 dbo.OgcStream 的**地形**（orography）流行。
+
+    三种写法都吃：`NASADEM30m`（GUI 显示名）、`oro:NASADEM`（库内 IdOgcData）、`NASADEM`。
+    fail-closed：命中粗糙度流（`MTDOGCStreamRoughness`，8 条）不属本入口——那是
+    mup_roughness_import 的地盘，挂错类目会让站点出现两条同名不同域的挂载，故直接拒。
+    """
+    want = str(text or "").strip()
+    if not want:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, "流名不能为空")
+    try:
+        streams = _rows(db, "SELECT Id, ISNULL(IdOgcData,''), ISNULL(DisplayName,'') "
+                            "FROM dbo.OgcStream WHERE Discriminator="
+                            + _lit(DISC_OGC_OROGRAPHY) + " ORDER BY DisplayName;")
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"无法读取 {db}.dbo.OgcStream: {exc}")
+    if not streams:
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            f"{db} 里没有 {DISC_OGC_OROGRAPHY} 流行（官方 Geoserver 地形目录未初始化）")
+
+    def _match(rows: list[list[str]]) -> list[list[str]]:
+        """IdOgcData 三种写法（带前缀/不带前缀/原样）+ DisplayName 全等，大小写无关。
+
+        顺带让别的类目后缀（如 rough:WC10_2021）也能命中对应目录行，这样「名字存在但属
+        粗糙度域」能被识别并明确指路，而不是含糊地报「库内没有此流」。
+        """
+        low = want.lower()
+        keys = {low, STREAM_SOURCE_PREFIX + low}
+        if low.startswith(STREAM_SOURCE_PREFIX):
+            keys.add(low[len(STREAM_SOURCE_PREFIX):])
+        hit = [x for x in rows if len(x) >= 2 and x[1].strip().lower() in keys]
+        if not hit:
+            hit = [x for x in rows if len(x) >= 3 and x[2].strip().lower() == low]
+        return hit
+
+    exact = _match(streams)
+    if len(exact) > 1:
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               f"流名 {want} 在地形目录里命中多行，请写全：{[r[1] for r in exact]}")
+    if not exact:
+        try:
+            rough = _rows(db, "SELECT Id, ISNULL(IdOgcData,''), ISNULL(DisplayName,'') "
+                               "FROM dbo.OgcStream WHERE Discriminator="
+                               + _lit(DISC_OGC_ROUGHNESS) + " ORDER BY DisplayName;")
+        except Exception as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   f"无法读取 {db}.dbo.OgcStream(粗糙度): {exc}")
+        if _match(rough):
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"流 {want} 属于粗糙度域（{DISC_OGC_ROUGHNESS}），不属地形挂载入口；"
+                f"请改用 mup_roughness_import.py --source {want}；地形可用："
+                + ", ".join(sorted(r[2] if len(r) > 2 else r[0] for r in streams)))
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            f"库内没有地形流 {want}；可用：" + ", ".join(sorted(r[1] for r in streams if len(r) >= 2)))
+    row = exact[0]
+    return mw.ImportResult(True, mw.ImportCode.OK, "地形流目录已解析", data={
+        "ogc_stream_id": row[0], "idogc": row[1],
+        "display_name": row[2] if len(row) > 2 else ""})
+
+
+def build_stream_mount_plan(spec: StreamMountSpec, db: str) -> mw.ImportResult:
+    """出 SQL 前的全部取证与闸门（不写库）。"""
+    issues = spec.validate()
+    if issues:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
+
+    try:
+        sites = _rows(db, "SELECT Id, Name FROM dbo.Sites WHERE Name=" + _lit(spec.site) +
+                      " OR Id=" + _lit(spec.site) + ";")
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取 {db}.dbo.Sites: {exc}")
+    if not sites:
+        return mw.ImportResult(False, mw.ImportCode.PRECONDITION,
+                               f"站点不存在：{spec.site}")
+    if len(sites) > 1:
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               f"站点名 {spec.site} 命中 {len(sites)} 行，请改用站点 Id")
+    site_id, site_name = sites[0][0], sites[0][1] if len(sites[0]) > 1 else ""
+
+    case_row, cerr = _pick_case(db, site_id, spec.case, site_label=site_name)
+    if cerr:
+        return cerr
+    case_id, case_name = case_row[0], case_row[1] if len(case_row) > 1 else ""
+
+    resolved = resolve_ogc_stream(db, spec.stream)
+    if not resolved.ok:
+        return resolved
+    ogc = resolved.data
+
+    # 冲突闸门：站点已有地形挂载行 → 拒（对齐 mup_roughness_import 的口径）；--replace 才让位
+    try:
+        existing = _rows(db, "SELECT Id FROM dbo.EnvironmentData WHERE Parent_Id=" + _lit(site_id) +
+                         " AND Discriminator=" + _lit(DISC_ENV_OROGRAPHY) + ";")
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取 dbo.EnvironmentData: {exc}")
+    retired: list[dict[str, Any]] = []
+    if existing and not spec.replace:
+        return mw.ImportResult(
+            False, mw.ImportCode.CONFLICT,
+            f"站点 {site_name} 已有 {len(existing)} 行地形挂载"
+            f"（EnvironmentData={existing[0][0]}）；换源请加 --replace",
+            data={"existing": [r[0] for r in existing]})
+    if existing:
+        for row in existing:
+            snap, serr = _snapshot_env_row(db, row[0])
+            if serr:
+                return serr
+            try:
+                ds = _rows(db, "SELECT Id, Discriminator, ISNULL(File_Id,''), "
+                                "ISNULL(TopographyStream_Id,'') "
+                                "FROM dbo.DataSource WHERE EnvironmentData_Id=" + _lit(row[0]) + ";")
+                mounts = _rows(db, "SELECT CaseId FROM dbo.Case_EnvironmentDatas "
+                                    "WHERE EnvironmentDataId=" + _lit(row[0]) + ";")
+            except Exception as exc:
+                return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                        f"无法快照旧挂载子行: {exc}")
+            retired.append({
+                "environment_data_id": row[0],
+                "data_source_id": ds[0][0] if ds else "",
+                "data_source_discriminator": ds[0][1] if ds and len(ds[0]) > 1 else "",
+                "data_source_file_id": ds[0][2] if ds and len(ds[0]) > 2 else "",
+                "ogc_stream_id": ds[0][3] if ds and len(ds[0]) > 3 else "",
+                "cases": [m[0] for m in mounts],
+                "env_columns": snap["columns"],
+                "env_literals": snap["literals"],
+            })
+
+    env_id, ds_id = str(uuid.uuid4()), str(uuid.uuid4())
+    stmts: list[str] = []
+    roll: list[str] = []
+
+    for old in retired:                      # --replace：先摘旧三行（子→父）
+        for cid in old["cases"]:
+            stmts.append("DELETE FROM dbo.Case_EnvironmentDatas WHERE CaseId=" + _lit(cid) +
+                         " AND EnvironmentDataId=" + _lit(old["environment_data_id"]) + ";")
+        if old["data_source_id"]:
+            stmts.append("DELETE FROM dbo.DataSource WHERE Id=" + _lit(old["data_source_id"]) + ";")
+        stmts.append("DELETE FROM dbo.EnvironmentData WHERE Id="
+                     + _lit(old["environment_data_id"]) + ";")
+
+    stmts.append(_env_skeleton_insert(env_id, site_id, int(spec.unit),
+                                      int(spec.file_order_index), int(spec.use_rasterization)))
+    stmts.append(
+        "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
+        "EnvironmentData_Id) VALUES ("
+        f"{_lit(ds_id)},{_lit(DISC_DS_OGC)},NULL,{_lit(ogc['ogc_stream_id'])},{_lit(env_id)});")
+    stmts.append(
+        "INSERT INTO dbo.Case_EnvironmentDatas (CaseId,EnvironmentDataId) VALUES ("
+        f"{_lit(case_id)},{_lit(env_id)});")
+
+    # 回滚逆序：连接行 -> DataSource -> EnvironmentData，再把让位行按依赖序还原
+    roll.append("DELETE FROM dbo.Case_EnvironmentDatas WHERE CaseId=" + _lit(case_id) +
+                " AND EnvironmentDataId=" + _lit(env_id) + ";")
+    roll.append("DELETE FROM dbo.DataSource WHERE Id=" + _lit(ds_id) + ";")
+    roll.append("DELETE FROM dbo.EnvironmentData WHERE Id=" + _lit(env_id) + ";")
+    for old in retired:
+        if old.get("env_columns") and old.get("env_literals"):
+            roll.append("INSERT INTO dbo.EnvironmentData (" + ",".join(old["env_columns"]) +
+                        ") VALUES (" + ",".join(old["env_literals"]) + ");")
+        if old["data_source_id"]:
+            roll.append(
+                "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
+                "EnvironmentData_Id) VALUES (" + _lit(old["data_source_id"]) + "," +
+                _lit(old["data_source_discriminator"] or DISC_DS_OGC) + "," +
+                (_lit(old["data_source_file_id"]) if old["data_source_file_id"] else "NULL") +
+                "," + (_lit(old["ogc_stream_id"]) if old["ogc_stream_id"] else "NULL") +
+                "," + _lit(old["environment_data_id"]) + ");")
+        for cid in old["cases"]:
+            roll.append("INSERT INTO dbo.Case_EnvironmentDatas (CaseId,EnvironmentDataId) VALUES ("
+                        + _lit(cid) + "," + _lit(old["environment_data_id"]) + ");")
+
+    plan_sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                + "\n".join(stmts) + "\nCOMMIT;\n")
+    rollback_sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                    + "\n".join(roll) + "\nCOMMIT;\n")
+    plan = StreamMountPlan(
+        spec=spec, env_id=env_id, ds_id=ds_id, site_id=site_id, site_name=site_name,
+        case_id=case_id, case_name=case_name, ogc_stream_id=ogc["ogc_stream_id"],
+        ogc_idogc=ogc["idogc"], ogc_display_name=ogc["display_name"], retired=retired,
+        sql=plan_sql, rollback_sql=rollback_sql)
+    return mw.ImportResult(True, mw.ImportCode.OK, "地形流挂载计划已生成（3 行）",
+                           data={"plan": plan.to_dict(), "plan_obj": plan})
+
+
+def _verify_stream(db: str, plan: StreamMountPlan) -> mw.ImportResult:
+    """写后逐列校验：三行都在且列值与金样口径一致、FK 无孤儿、与粗糙度挂载并列可数。"""
+    checks: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    try:
+        env = _rows(db, "SELECT Unit, Discriminator, Parent_Id, FileOrderIndex, "
+                        "ISNULL(CorrespondenceFile_Id,'NULL'), "
+                        "ISNULL(CAST(Density AS varchar(10)),'NULL'), "
+                        "ISNULL(CAST(ValueInformation AS varchar(10)),'NULL'), "
+                        "ISNULL(CAST(ParentName AS varchar(50)),'NULL'), "
+                        "ISNULL(CAST(AttributName AS varchar(50)),'NULL'), "
+                        "XOffset, YOffset, ZOffset, UseRasterization, "
+                        "ISNULL(DATALENGTH(Tags_SerializedValue),-1) "
+                        "FROM dbo.EnvironmentData WHERE Id=" + _lit(plan.env_id) + ";")
+        ds = _rows(db, "SELECT Discriminator, ISNULL(File_Id,'NULL'), TopographyStream_Id, "
+                       "EnvironmentData_Id FROM dbo.DataSource WHERE Id="
+                       + _lit(plan.ds_id) + ";")
+        ceds = _rows(db, "SELECT CaseId FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId=" +
+                     _lit(plan.env_id) + ";")
+        orphans = _rows(db, "SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE d.Id="
+                            + _lit(plan.ds_id)
+                            + " AND d.TopographyStream_Id IS NOT NULL AND NOT EXISTS "
+                            "(SELECT 1 FROM dbo.OgcStream o WHERE o.Id=d.TopographyStream_Id)), "
+                            "(SELECT COUNT(*) FROM dbo.DataSource d WHERE d.Id=" + _lit(plan.ds_id) +
+                            " AND NOT EXISTS (SELECT 1 FROM dbo.EnvironmentData e WHERE "
+                            "e.Id=d.EnvironmentData_Id)), "
+                            "(SELECT COUNT(*) FROM dbo.EnvironmentData e WHERE e.Id="
+                            + _lit(plan.env_id) +
+                            " AND NOT EXISTS (SELECT 1 FROM dbo.Sites s WHERE s.Id=e.Parent_Id)), "
+                            "(SELECT COUNT(*) FROM dbo.Case_EnvironmentDatas c WHERE "
+                            "c.EnvironmentDataId=" + _lit(plan.env_id) +
+                            " AND NOT EXISTS (SELECT 1 FROM dbo.Cases k WHERE k.Id=c.CaseId));")
+        peer = _rows(db, "SELECT Discriminator, COUNT(*) FROM dbo.EnvironmentData WHERE Parent_Id="
+                         + _lit(plan.site_id) + " AND Discriminator IN ("
+                         + _lit(DISC_ENV_OROGRAPHY) + "," + _lit(DISC_ENV_ROUGHNESS_DB) +
+                         ") GROUP BY Discriminator;")
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验读库失败: %s" % exc)
+
+    ok = True
+
+    def _mismatch(name: str, want: str, got: str) -> None:
+        nonlocal ok
+        if _num(got).lower() != _num(want).lower():
+            ok = False
+            checks.append({"mismatch": name, "want": want, "got": got})
+
+    want_env = [
+        ("Unit", str(int(plan.spec.unit))),
+        ("Discriminator", DISC_ENV_OROGRAPHY),
+        ("Parent_Id", plan.site_id),                 # 站点级（FK→Sites，CASCADE）
+        ("FileOrderIndex", str(int(plan.spec.file_order_index))),
+        ("CorrespondenceFile_Id", "NULL"),           # 地形行不填索引文件（粗糙度才用）
+        ("Density", "NULL"),
+        ("ValueInformation", "NULL"),
+        ("ParentName", "NULL"),
+        ("AttributName", "NULL"),
+        ("XOffset", "0"), ("YOffset", "0"), ("ZOffset", "0"),
+        ("UseRasterization", str(int(plan.spec.use_rasterization))),
+        ("TagsLen", "0"),                            # 金样是空串 N''，不是 NULL（NULL 读成 -1）
+    ]
+    got_env = env[0] if env else []
+    checks.append({"target": "EnvironmentData", "present": bool(env), "got": got_env,
+                   "want": [w for _, w in want_env]})
+    if not env or len(got_env) < len(want_env):
+        ok = False
+        checks.append({"mismatch": "EnvironmentData", "reason": "行缺失或列数不足",
+                       "want_len": len(want_env), "got_len": len(got_env)})
+    else:
+        for idx, (name, want) in enumerate(want_env):
+            _mismatch("EnvironmentData." + name, want, got_env[idx])
+
+    want_ds = [DISC_DS_OGC, "NULL", plan.ogc_stream_id, plan.env_id]
+    ds_names = ("Discriminator", "File_Id", "TopographyStream_Id", "EnvironmentData_Id")
+    checks.append({"target": "DataSource", "got": ds[0] if ds else None, "want": want_ds})
+    if not ds or len(ds[0]) < len(want_ds):
+        ok = False
+        checks.append({"mismatch": "DataSource", "reason": "行缺失或列数不足"})
+    else:
+        for idx, want in enumerate(want_ds):
+            _mismatch("DataSource." + ds_names[idx], want, ds[0][idx])
+
+    case_list = [c[0] for c in ceds]
+    checks.append({"target": "Case_EnvironmentDatas", "got": case_list, "want_case": plan.case_id})
+    if plan.case_id not in case_list:
+        ok = False
+        checks.append({"mismatch": "Case_EnvironmentDatas", "want": plan.case_id, "got": case_list})
+
+    got_orph = [v.strip() for v in (orphans[0][:4] if orphans else [])]
+    checks.append({"target": "FK_orphans", "got": got_orph, "want": ["0", "0", "0", "0"]})
+    if got_orph != ["0", "0", "0", "0"]:
+        ok = False
+        checks.append({"mismatch": "FK_orphans", "want": ["0", "0", "0", "0"], "got": got_orph})
+
+    # 与粗糙度挂载并列（同站点两类兄弟行并存，互不覆盖）
+    got_peer = {x[0]: x[1] for x in peer}
+    checks.append({"target": "peer_with_roughness", "got": got_peer})
+    if got_peer.get(DISC_ENV_OROGRAPHY) != "1":
+        ok = False
+        checks.append({"mismatch": "peer_with_roughness",
+                       "want": {DISC_ENV_OROGRAPHY: "1"}, "got": got_peer})
+    if got_peer.get(DISC_ENV_ROUGHNESS_DB) != "1":
+        msg = ("站点 %s 没有粗糙度挂载行（%s=%s）：地形行本身合法，但「地形/粗糙度」并列不成立"
+               % (plan.site_name, DISC_ENV_ROUGHNESS_DB, got_peer.get(DISC_ENV_ROUGHNESS_DB, "0")))
+        if plan.spec.require_peer:
+            ok = False
+            checks.append({"mismatch": "peer_with_roughness", "want": "1", "got": got_peer,
+                           "reason": "--require-peer"})
+        else:
+            warnings.append(msg + "（只告警；要 fail-closed 请加 --require-peer）")
+
+    return mw.ImportResult(ok, mw.ImportCode.OK if ok else mw.ImportCode.VERIFY,
+                           "地形挂载行落库校验通过" if ok else "地形挂载行落库校验未通过",
+                           data={"checks": checks, "warnings": warnings})
+
+
+def apply_stream_plan(db: str, plan: StreamMountPlan,
+                      allow_prod: bool = False) -> mw.ImportResult:
+    if allow_prod is None:      # 防御：不允许悄悄写生产
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "内部错误：allow_prod 未显式给出")
+    if mw.is_prod_db(db):
+        if not allow_prod:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    elif not apply_ok(db):
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    ok, out, err = mw._run_sql(db, plan.sql, timeout=180)
+    if not ok:
+        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, "写入失败: " + (err or out),
+                               data={"rollback_hint": "执行 rollback.sql"})
+    verified = _verify_stream(db, plan)
+    if not verified.ok:
+        rb_ok, rb_out, rb_err = mw._run_sql(db, plan.rollback_sql, timeout=180)
+        return mw.ImportResult(False, verified.code, verified.message, data={
+            "checks": verified.data.get("checks"),
+            "auto_rollback": {"ok": rb_ok, "stdout": rb_out, "stderr": rb_err},
+        })
+    return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
+        "verify": verified.data, "sql_output": out})
+
+
+def run_stream_mount(spec: StreamMountSpec, db: str, apply: bool = False,
+                     allow_prod: bool = False,
+                     out_dir: Optional[Path] = None) -> mw.ImportResult:
+    """流挂载编排：闸门 → 计划 → 产物（plan/apply/rollback）→（可选）写库 + 逐列校验。
+
+    零 Vault、零文件写入：地形数据来自 Meteodyn Geoserver 的 OGC 流，本地不落数据文件。
+    """
+    if apply and mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if apply and not mw.is_prod_db(db) and not apply_ok(db):
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+
+    planned = build_stream_mount_plan(spec, db)
+    if not planned.ok:
+        return planned
+    plan: StreamMountPlan = planned.data["plan_obj"]
+
+    work = Path(out_dir) if out_dir else Path(tempfile.gettempdir()) / "terrain_mount_out"
+    work.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "spec": dict(spec.__dict__),
+        "db": db,
+        "plan": plan.to_dict(),
+        "note": "零 Vault/零文件写入：地形数据来自 Geoserver OGC 流（create-terrain 表单直复刻）",
+    }
+    (work / "plan.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2,
+                                              default=str), encoding="utf-8")
+    (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
+    (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
+
+    if not apply:
+        return mw.ImportResult(True, mw.ImportCode.OK, "dry-run 完成（未写库）", data={
+            "plan": plan.to_dict(), "out_dir": str(work)})
+
+    applied = apply_stream_plan(db, plan, allow_prod=allow_prod)
+    data = {"plan": plan.to_dict(), "out_dir": str(work), "rollback": str(work / "rollback.sql")}
+    if not applied.ok:
+        data.update(applied.data)
+        return mw.ImportResult(False, applied.code, applied.message, data=data)
+    data.update(applied.data)
+    data["warnings"] = (applied.data.get("verify") or {}).get("warnings") or []
+    return mw.ImportResult(True, mw.ImportCode.OK, applied.message, data=data)
 
 
 # --- 写后校验（行数 + Hash 二进制等值 + 金样模板逐字段 + vault 文件 MD5）--------
@@ -1055,6 +1694,16 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
             crows = mw._query_rows(
                 db, "SELECT COUNT(*) FROM dbo.Cases WHERE Parent_Id=" + lit(m.site_id) +
                 f" AND CenterX={_sql_float(m.center_x)} AND CenterY={_sql_float(m.center_y)};")
+            erows = crows2 = []
+            if m.created_env:      # 首挂自建骨架：额外校验骨架行 + 工况连接行
+                erows = mw._query_rows(
+                    db, "SELECT Unit, Discriminator, Parent_Id, "
+                        "ISNULL(CorrespondenceFile_Id,'NULL'), "
+                        "ISNULL(CAST(ParentName AS varchar(50)),'NULL') "
+                        "FROM dbo.EnvironmentData WHERE Id=" + lit(m.env_id) + ";")
+                crows2 = mw._query_rows(
+                    db, "SELECT CaseId FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId=" +
+                    lit(m.env_id) + ";")
         except Exception as exc:
             return mw.ImportResult(False, mw.ImportCode.VERIFY, f"站点挂载校验失败: {exc}")
         site_checks = {
@@ -1065,6 +1714,14 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
             "ogc_retired": orows and int(orows[0][0]) == 0,
             "cases_synced": crows and int(crows[0][0]) == len(m.cases),
         }
+        if m.created_env:
+            site_checks["env_skeleton_created"] = (
+                len(erows) == 1
+                and _num(erows[0][0]) == str(int(m.env_unit))
+                and erows[0][1] == DISC_ENV_OROGRAPHY
+                and erows[0][2] == m.site_id
+                and erows[0][3] == "NULL" and erows[0][4] == "NULL")
+            site_checks["ced_mount_created"] = m.mount_case_id in [r[0] for r in crows2]
         bad = [k for k, v in site_checks.items() if not v]
         if bad:
             return mw.ImportResult(False, mw.ImportCode.VERIFY, "站点挂载校验不一致",
@@ -1076,9 +1733,11 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
 
 def apply_plan(db: str, plan: WritePlan, vault_root: Path,
                allow_prod: bool = False) -> mw.ImportResult:
-    if db in mw.PROD_DB_NAMES and not allow_prod:
+    if mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if not mw.is_prod_db(db) and not apply_ok(db):
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     target = vault_root / plan.vault_rel_path
     if target.exists():
         return mw.ImportResult(False, mw.ImportCode.CONFLICT, f"vault 目标文件已存在: {target}")
@@ -1112,8 +1771,12 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         center_x: Optional[float] = None, center_y: Optional[float] = None,
         footprint_override: Optional[str] = None, wkt_file: Optional[Path] = None,
         allow_projection_overwrite: bool = False,
-        target_epsg: int = DEFAULT_TARGET_EPSG) -> mw.ImportResult:
-    if apply and db in mw.PROD_DB_NAMES and not allow_prod:
+        target_epsg: int = DEFAULT_TARGET_EPSG,
+        mount_site: bool = False,
+        case_selector: Optional[str] = None) -> mw.ImportResult:
+    # 生产库判定一律走 mw.is_prod_db（大小写归一）：SQL Server 库名不分大小写，
+    # 直接 `db in PROD_DB_NAMES` 会让 muplocaldb 这类变体旁路门禁（P1，与粗糙度写者同口径）。
+    if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if apply and not apply_ok(db):
@@ -1135,7 +1798,8 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         spec, meta, db, owner_id=spec.owner_id, target_epsg=target_epsg,
         footprint_override=footprint_override, site=site, wkt_file=wkt_file,
         center_x=center_x, center_y=center_y,
-        allow_projection_overwrite=allow_projection_overwrite)
+        allow_projection_overwrite=allow_projection_overwrite,
+        mount_site=mount_site, case_selector=case_selector)
     if not planned.ok:
         return planned
     plan: WritePlan = planned.data["plan_obj"]
@@ -1163,7 +1827,7 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                "无法定位 vault：请显式 --vault-root",
                                data={"vault": vault_note})
-    if db not in mw.PROD_DB_NAMES and prod_root and \
+    if not mw.is_prod_db(db) and prod_root and \
             write_root.resolve() == prod_root.resolve():
         return mw.ImportResult(
             False, mw.ImportCode.DB_GUARD,
@@ -1184,8 +1848,9 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
 # --- CLI --------------------------------------------------------------------
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="地形图导入（模式 B）：GeoTIFF 元数据 + footprint + GeoData 两行落库")
-    p.add_argument("--tif", required=True, help="GeoTIFF 路径（原样字节复制进 vault）")
+        description="地形图导入（模式 B）：GeoTIFF 元数据 + footprint + GeoData 两行落库；"
+                    "--mount-stream 走站点地形挂载三行（create-terrain 表单直复刻）")
+    p.add_argument("--tif", help="GeoTIFF 路径（原样字节复制进 vault）；与 --mount-stream 二选一")
     p.add_argument("--terrain-name", help="GeoData.Title（默认取 tif 主名）")
     p.add_argument("--target-epsg", type=int, default=DEFAULT_TARGET_EPSG,
                    help=f"目标投影（默认 {DEFAULT_TARGET_EPSG}；必须与 tif GeoKeys 一致）")
@@ -1196,6 +1861,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--footprint-json",
                    help="四角 GeoJSON 文件或字面量（内置投影表覆盖不到的 EPSG 用）")
     p.add_argument("--site", help="站点挂载扩展：既有站点 Name 或 Id（接口预留）")
+    p.add_argument("--mount-stream", dest="mount_stream",
+                   help="站点地形挂载（「创建新的地形数据」表单直复刻）：内置 OGC 地形流目录名"
+                        "（NASADEM30m / oro:NASADEM / SRTM30m / SRTM90m_Meteodyn）；"
+                        "只写 3 行，无 tif、无 vault、无投影联动")
+    p.add_argument("--mount-site", dest="mount_site", action="store_true",
+                   help="与 --tif + --site 连用：站点缺地形 EnvironmentData 骨架行时同事务自建"
+                        "（首挂解锁）；骨架行已存在时行为不变")
+    p.add_argument("--case", help="工况 Name 或 Id（写 Case_EnvironmentDatas；站点多工况时必填）")
+    p.add_argument("--replace", action="store_true",
+                   help="--mount-stream：站点已有地形挂载时让位（旧三行快照，rollback.sql 可还原）")
+    p.add_argument("--require-peer", dest="require_peer", action="store_true",
+                   help="--mount-stream：站点必须同时有粗糙度挂载，否则写后校验失败（默认只告警）")
     p.add_argument("--wkt-file",
                    help=f"站点挂载用官方 WKT（缺省优先脚本同目录 {DEFAULT_WKT_PATH.name}，"
                         "无文件时用内置 4531 常量）")
@@ -1214,39 +1891,82 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    result = dispatch(args)
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
+    else:
+        print(("[OK] " if result.ok else "[FAIL] ") + result.message)
+        plan = result.data.get("plan")
+        if plan:
+            if "environment_data_id" in plan:      # 流挂载计划（3 行）
+                for k in ("site_name", "case_name", "ogc_display_name", "ogc_idogc",
+                          "environment_data_id", "data_source_id"):
+                    print(f"  {k}={plan.get(k, '')}")
+            else:                                   # 文件导入计划（2 行 + 可选站点挂载）
+                print("  geodata_id=" + plan.get("geodata_id", ""))
+                print("  file_id=" + plan.get("file_id", ""))
+                print("  vault_rel=" + plan.get("vault_rel_path", ""))
+                print("  epsg=" + str(plan.get("epsg", "")))
+                if plan.get("site_mount"):
+                    print("  site_mount=" + json.dumps(plan["site_mount"], ensure_ascii=False))
+        if result.data.get("vault_file"):
+            print("  vault_file=" + str(result.data["vault_file"]))
+        for w in result.data.get("warnings") or []:
+            print("  warn: " + (w.get("message", "") if isinstance(w, dict) else str(w)))
+        for issue in result.issues:
+            print("  issue: " + issue.code + " " + issue.message)
+    return result.exit_code()
+
+
+def dispatch(args: argparse.Namespace) -> mw.ImportResult:
+    """CLI 参数 → 两条入口之一（纯三行流挂载 / GeoTIFF 文件导入）。"""
+    out_dir = Path(args.out_dir) if args.out_dir else None
+    if getattr(args, "mount_stream", None):
+        file_only = [name for name, val in (
+            ("--tif", args.tif), ("--vault-root", args.vault_root),
+            ("--footprint-json", args.footprint_json), ("--wkt-file", args.wkt_file),
+            ("--center-x", args.center_x), ("--center-y", args.center_y),
+            ("--terrain-name", args.terrain_name), ("--target-epsg",
+                                                    args.target_epsg if args.target_epsg
+                                                    != DEFAULT_TARGET_EPSG else None),
+            ("--mount-site", args.mount_site)) if val]
+        if file_only:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                "--mount-stream 是纯三行流挂载（无 tif/无 vault/无投影联动），"
+                "不能与文件导入参数同用: " + ", ".join(file_only))
+        if not args.site:
+            return mw.ImportResult(False, mw.ImportCode.INPUT,
+                                   "--mount-stream 需要 --site <站点 Name 或 Id>")
+        spec = StreamMountSpec(
+            site=args.site, stream=args.mount_stream, case=args.case,
+            replace=bool(args.replace), require_peer=bool(args.require_peer))
+        return run_stream_mount(spec, args.db, apply=args.apply,
+                                allow_prod=args.danger_write_prod, out_dir=out_dir)
+
+    if not args.tif:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "必须给 --tif <GeoTIFF>（文件导入 + 可选站点挂载）"
+            "或 --mount-stream <地形流名>（站点地形挂载三行）之一")
+    if args.mount_site and not args.site:
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               "--mount-site 是站点首挂自建骨架，必须与 --tif + --site 同用")
     tif_path = Path(args.tif)
     spec = TerrainSpec(
         terrain_name=(args.terrain_name or tif_path.stem).strip(),
         access_level=args.access_level, owner_id=args.owner_id,
         description=args.description)
-    result = run(
+    return run(
         spec, tif_path, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
-        out_dir=Path(args.out_dir) if args.out_dir else None,
+        out_dir=out_dir,
         vault_root=Path(args.vault_root) if args.vault_root else None,
         site=args.site, center_x=args.center_x, center_y=args.center_y,
         footprint_override=args.footprint_json,
         wkt_file=Path(args.wkt_file) if args.wkt_file else None,
         allow_projection_overwrite=args.allow_projection_overwrite,
-        target_epsg=args.target_epsg)
-    if args.json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
-    else:
-        print(("[OK] " if result.ok else "[FAIL] ") + result.message)
-        if result.data.get("plan"):
-            plan = result.data["plan"]
-            print("  geodata_id=" + plan.get("geodata_id", ""))
-            print("  file_id=" + plan.get("file_id", ""))
-            print("  vault_rel=" + plan.get("vault_rel_path", ""))
-            print("  epsg=" + str(plan.get("epsg", "")))
-            if plan.get("site_mount"):
-                print("  site_mount=" + json.dumps(plan["site_mount"], ensure_ascii=False))
-        if result.data.get("vault_file"):
-            print("  vault_file=" + str(result.data["vault_file"]))
-        for w in result.data.get("warnings") or []:
-            print("  warn: " + w.get("message", ""))
-        for issue in result.issues:
-            print("  issue: " + issue.code + " " + issue.message)
-    return result.exit_code()
+        target_epsg=args.target_epsg,
+        mount_site=bool(args.mount_site), case_selector=args.case)
 
 
 if __name__ == "__main__":
