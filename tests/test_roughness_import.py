@@ -1,0 +1,397 @@
+# encoding: utf-8
+"""mup_roughness_import 纯函数 + 假库测试（不连库、不写库、不起 GUI）。
+
+挂载行形态与列值口径全部取自 2026-11-05 生产库只读取证（两站点各一组）；
+枚举数值取自 MUP 自身程序集反射（LengthUnit / ForestDensity / TypeValue）。
+"""
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import mup_roughness_import as r  # noqa: E402
+import mup_weather_import as mw  # noqa: E402
+
+SITE_DEMO = "323235aa-bc89-45cd-9c3a-6757e3a1f469"
+CASE_DEMO = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+FILE_ESA2021 = "c7d985e3-edb7-433e-b816-a8f9d706622b"
+STREAM_WC10_2021 = "6f4e5bf9-2fd9-40e3-8542-b143e0398397"
+ENV_EXISTING = "5cb0e921-fe3a-4db9-a278-eea5cfc90bd9"
+DS_EXISTING = "1b1d5dd8-ea81-4d2b-8382-654686ea6189"
+
+
+def fake_db(rows_by_marker):
+    """按 SQL 片段路由的假 _query_rows；命中不了就报错（不静默回空列表）。"""
+    def _fake(db, sql, timeout=120, var_width=None):
+        for marker, out in rows_by_marker.items():
+            if marker in sql:
+                return out(sql) if callable(out) else out
+        raise AssertionError("假库没有为这段 SQL 准备数据:\n" + sql)
+    return _fake
+
+
+def cases_rows(all_rows):
+    """假 dbo.Cases：带 --case 的查询里有 'AND (Id='，据此按选择器过滤行。"""
+    def _select(sql):
+        if "AND (Id=" not in sql:
+            return all_rows
+        return [row for row in all_rows if f"'{row[1]}'" in sql or f"'{row[0]}'" in sql]
+    return _select
+
+
+BASE_ROWS = {
+    "FROM dbo.Sites": [[SITE_DEMO, "DEMO"]],
+    "FROM dbo.Cases WHERE Parent_Id": [[CASE_DEMO, "WT"]],
+    "FROM dbo.OgcStream WHERE Discriminator": [
+        [STREAM_WC10_2021, "rough:WC10_2021", "ESA10m_2021"],
+        ["16dc64d8-b2cd-429d-84c5-c6e736447402", "rough:WC10_2020", "ESA10m_2020"],
+    ],
+    "FROM dbo.Files WHERE DisplayName": [[FILE_ESA2021,
+                                         r.DISC_FILE_INDEX, "ESA2021.txt",
+                                         r"DATA\TOPOGRAPHY_CORRESPONDENCE\ESA2021.txt", "98"]],
+    "FROM dbo.EnvironmentData WHERE Parent_Id": [],   # 默认：站点还没有粗糙度挂载
+}
+
+
+def spec(**kw):
+    base = dict(site="DEMO", source="rough:WC10_2021")
+    base.update(kw)
+    return r.RoughnessSpec(**base)
+
+
+class TestPureFunctions(unittest.TestCase):
+    def test_apply_ok_delegates_to_shared_whitelist(self):
+        self.assertTrue(r.apply_ok("MUPLocalDb_roughness_qoder_verify"))
+        self.assertTrue(r.apply_ok("x_test"))
+        self.assertFalse(r.apply_ok("MUPLocalDb"))
+        self.assertFalse(r.apply_ok("muplocaldb"))
+
+    def test_enum_alias_tables_match_mup_assemblies(self):
+        # 数值来自 MUP 程序集反射：LengthUnit / ForestDensity / MTDSiteRoughnessData+TypeValue
+        self.assertEqual(r.LENGTH_UNITS["meter"], 10000)
+        self.assertEqual(r.LENGTH_UNITS["米"], 10000)
+        self.assertEqual(r.LENGTH_UNITS["feet"], 3048)
+        self.assertEqual(r.FOREST_DENSITIES["normal"], 2)
+        self.assertEqual(r.FOREST_DENSITIES["中"], 2)
+        self.assertEqual(r.FOREST_DENSITIES["high"], 3)
+        self.assertEqual(r.VALUE_INFORMATION["index"], 3)
+        self.assertEqual(r.VALUE_INFORMATION["rgb"], 4)
+        self.assertEqual(r.INFO_TO_FILE_FAMILY[3], r.DISC_FILE_INDEX)
+
+    def test_alias_int_accepts_names_and_numbers(self):
+        self.assertEqual(r._alias_int("meter", r.LENGTH_UNITS, "单位"), 10000)
+        self.assertEqual(r._alias_int("2", r.FOREST_DENSITIES, "森林密度"), 2)
+        with self.assertRaises(SystemExit):
+            r._alias_int("furlong", r.LENGTH_UNITS, "单位")
+
+    def test_spec_validate_rejects_bad_enums(self):
+        self.assertEqual(spec().validate(), [])
+        bad = r.RoughnessSpec(site="", source="", unit=7, density=9, info_type=42)
+        codes = {i.code for i in bad.validate()}
+        self.assertEqual(codes, {r.ImportCode.INPUT})
+        self.assertGreaterEqual(len(bad.validate()), 5)
+
+    def test_num_normalises_sqlcmd_float_rendering(self):
+        self.assertEqual(r._num("0.000000000000000e+000"), "0")
+        self.assertEqual(r._num("10000"), "10000")
+        self.assertEqual(r._num(" 2 "), "2")
+        self.assertEqual(r._num("MTDSiteRoughnessDataWithDatabase"),
+                         "MTDSiteRoughnessDataWithDatabase")
+
+    def test_official_pairs_keeps_duplicate_section_values(self):
+        """官方 Config_5 并列两组：共享模块会丢 WC10_2020，本模块必须两条都在。"""
+        pairs, notes = r.official_pairs()
+        if not pairs:
+            self.skipTest("本机未安装 MUP，官方源↔索引文件配对无法取证")
+        self.assertEqual(notes, [])
+        got = {s.lower(): f for s, f in pairs}
+        self.assertEqual(got.get("rough:wc10_2020"), "ESA2020.txt")
+        self.assertEqual(got.get("rough:wc10_2021"), "ESA2021.txt")
+        self.assertEqual(got.get("rough:glc100_2019"), "Copernicus2019.txt")
+        self.assertEqual(got.get("rough:globalcover"), "ESA2010_Rough.txt")
+        self.assertEqual(len(pairs), 8, "官方 8 组配对必须一条不丢")
+
+    def test_official_pairs_missing_install_dir_degrades_not_crashes(self):
+        pairs, notes = r.official_pairs(install_dir=r"Z:\\no\\such\\dir")
+        self.assertEqual(pairs, [])
+        self.assertTrue(notes)
+
+
+class TestBuildPlan(unittest.TestCase):
+    def test_three_row_plan_matches_golden_shape(self):
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            out = r.build_plan(spec(), "MUPLocalDb_roughness_qoder_verify")
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan"]
+        self.assertEqual(plan["site_id"], SITE_DEMO)
+        self.assertEqual(plan["case_id"], CASE_DEMO)
+        self.assertEqual(plan["ogc_stream_id"], STREAM_WC10_2021)
+        self.assertEqual(plan["correspondence_file_id"], FILE_ESA2021)
+        self.assertEqual(plan["form_values"],
+                         {"Unit": 10000, "Density": 2, "ValueInformation": 3,
+                          "FileOrderIndex": 0, "UseRasterization": 0})
+        sql = out.data["plan_obj"].sql
+        # 三行、顺序 ENV -> DS -> CED（FK 依赖顺序）
+        self.assertEqual(sql.count("INSERT INTO"), 3)
+        self.assertLess(sql.index("INSERT INTO dbo.EnvironmentData"),
+                        sql.index("INSERT INTO dbo.DataSource"))
+        self.assertLess(sql.index("INSERT INTO dbo.DataSource"),
+                        sql.index("INSERT INTO dbo.Case_EnvironmentDatas"))
+        self.assertIn("N'MTDSiteRoughnessDataWithDatabase'", sql)
+        self.assertIn("N'MTDSiteEnvironmentOgcStreamDataSource'", sql)
+        self.assertIn("10000,NULL,N'',0,NULL,2,3", sql)      # Unit/ParentName/Tags/…/Density/Info
+        self.assertIn("BEGIN TRANSACTION", sql)
+        self.assertIn("COMMIT", sql)
+        # 回滚逆序，且不残留任何站点级 UPDATE
+        rb = out.data["plan_obj"].rollback_sql
+        self.assertEqual(rb.count("DELETE FROM dbo.Case_EnvironmentDatas"), 1)
+        self.assertEqual(rb.count("DELETE FROM dbo.DataSource"), 1)
+        self.assertEqual(rb.count("DELETE FROM dbo.EnvironmentData"), 1)
+        self.assertNotIn("UPDATE dbo.Sites", rb)
+        self.assertNotIn("UPDATE dbo.Cases", rb)
+
+    def test_source_accepts_three_spellings(self):
+        for text in ("rough:WC10_2021", "WC10_2021", "ESA10m_2021"):
+            with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+                out = r.build_plan(spec(source=text), "MUPLocalDb_roughness_qoder_verify")
+            self.assertTrue(out.ok, "%s -> %s" % (text, out.message))
+            self.assertEqual(out.data["plan"]["ogc_stream_id"], STREAM_WC10_2021)
+
+    def test_missing_site_is_precondition_not_conflict(self):
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.Sites"] = []
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.build_plan(spec(), "MUPLocalDb_roughness_qoder_verify")
+        self.assertEqual(out.code, r.ImportCode.PRECONDITION)
+        self.assertEqual(out.exit_code(), 7)
+
+    def test_unknown_source_lists_available_sources(self):
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            out = r.build_plan(spec(source="rough:NOPE"), "MUPLocalDb_roughness_qoder_verify")
+        self.assertEqual(out.code, r.ImportCode.PRECONDITION)
+        self.assertIn("rough:WC10_2021", out.message)
+
+    def test_site_without_case_is_precondition(self):
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.Cases WHERE Parent_Id"] = []
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.build_plan(spec(), "MUPLocalDb_roughness_qoder_verify")
+        self.assertEqual(out.code, r.ImportCode.PRECONDITION)
+        self.assertIn("Case", out.message)
+
+    def test_multiple_cases_require_explicit_case_selector(self):
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.Cases WHERE Parent_Id"] = cases_rows(
+            [[CASE_DEMO, "WT"], ["other-case-id", "WT2"]])
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            blocked = r.build_plan(spec(), "MUPLocalDb_roughness_qoder_verify")
+            self.assertEqual(blocked.code, r.ImportCode.INPUT)
+            picked = r.build_plan(spec(case="WT2"), "MUPLocalDb_roughness_qoder_verify")
+        self.assertTrue(picked.ok, picked.message)
+        self.assertEqual(picked.data["plan"]["case_name"], "WT2")
+
+    def test_case_selector_accepts_case_id(self):
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.Cases WHERE Parent_Id"] = cases_rows(
+            [[CASE_DEMO, "WT"], ["other-case-id", "WT2"]])
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            picked = r.build_plan(spec(case="other-case-id"),
+                                  "MUPLocalDb_roughness_qoder_verify")
+        self.assertTrue(picked.ok, picked.message)
+        self.assertEqual(picked.data["plan"]["case_id"], "other-case-id")
+
+    def test_unknown_case_selector_is_precondition(self):
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.Cases WHERE Parent_Id"] = cases_rows([[CASE_DEMO, "WT"]])
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.build_plan(spec(case="NOPE"), "MUPLocalDb_roughness_qoder_verify")
+        self.assertEqual(out.code, r.ImportCode.PRECONDITION)
+        self.assertEqual(out.exit_code(), 7)
+        self.assertIn("NOPE", out.message)
+
+    def test_existing_mount_is_conflict_and_replace_is_opt_in(self):
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.EnvironmentData WHERE Parent_Id"] = [[ENV_EXISTING, FILE_ESA2021,
+                                                            r.DISC_ENV_ROUGHNESS_DB]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.build_plan(spec(), "MUPLocalDb_roughness_qoder_verify")
+        self.assertEqual(out.code, r.ImportCode.CONFLICT)
+        self.assertEqual(out.exit_code(), 6)
+        self.assertIn("--replace", out.message)
+
+    def test_replace_snapshots_retired_row_and_restores_it_on_rollback(self):
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.EnvironmentData WHERE Parent_Id"] = [[ENV_EXISTING, FILE_ESA2021,
+                                                            r.DISC_ENV_ROUGHNESS_DB]]
+        snap = [ENV_EXISTING, "10000", r.NULL_SENTINEL, "", "0", r.NULL_SENTINEL, "2", "3",
+                r.DISC_ENV_ROUGHNESS_DB, FILE_ESA2021, SITE_DEMO, "0", "0", "0", "0", "0"]
+        rows["ISNULL(CAST([Id] AS nvarchar(max))"] = [snap]
+        rows["FROM dbo.DataSource WHERE EnvironmentData_Id"] = [
+            [DS_EXISTING, r.DISC_DS_OGC, "", STREAM_WC10_2021]]
+        rows["FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId"] = [[CASE_DEMO]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.build_plan(spec(replace=True), "MUPLocalDb_roughness_qoder_verify")
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan_obj"]
+        # apply 先摘旧三行，再写新三行
+        self.assertEqual(plan.sql.count("DELETE FROM"), 3)
+        self.assertEqual(plan.sql.count("INSERT INTO"), 3)
+        # rollback 还原旧行：字面量逐列来自快照
+        self.assertIn("INSERT INTO dbo.EnvironmentData", plan.rollback_sql)
+        self.assertIn(ENV_EXISTING, plan.rollback_sql)
+        self.assertIn(FILE_ESA2021, plan.rollback_sql)
+        self.assertIn(DS_EXISTING, plan.rollback_sql)
+        self.assertEqual(plan.rollback_sql.count("INSERT INTO"), 3)
+        # 还原顺序即依赖顺序：ENV -> DS -> CED
+        self.assertLess(plan.rollback_sql.index("INSERT INTO dbo.EnvironmentData"),
+                        plan.rollback_sql.index("INSERT INTO dbo.DataSource"))
+        self.assertLess(plan.rollback_sql.index("INSERT INTO dbo.DataSource"),
+                        plan.rollback_sql.index("INSERT INTO dbo.Case_EnvironmentDatas"))
+        self.assertNotIn("N'NULL'", plan.rollback_sql)  # File_Id 的 NULL 不能写成字符串
+
+    def test_replace_refused_when_retired_row_has_unknown_columns(self):
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.EnvironmentData WHERE Parent_Id"] = [[ENV_EXISTING, FILE_ESA2021,
+                                                            r.DISC_ENV_ROUGHNESS_DB]]
+        snap = [ENV_EXISTING, "10000", r.NULL_SENTINEL, "", "0", r.NULL_SENTINEL, "2", "3",
+                r.DISC_ENV_ROUGHNESS_DB, FILE_ESA2021, SITE_DEMO, "0", "0", "0", "0", "3"]
+        rows["ISNULL(CAST([Id] AS nvarchar(max))"] = [snap]   # 末列 = 额外非 NULL 列计数
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.build_plan(spec(replace=True), "MUPLocalDb_roughness_qoder_verify")
+        self.assertEqual(out.code, r.ImportCode.INPUT)
+        self.assertIn("无法安全让位还原", out.message)
+
+    def test_missing_index_file_row_is_precondition(self):
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.Files WHERE DisplayName"] = []
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.build_plan(spec(), "MUPLocalDb_roughness_qoder_verify")
+        self.assertEqual(out.code, r.ImportCode.PRECONDITION)
+
+    def test_info_type_and_file_family_must_match(self):
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            strict = r.build_plan(spec(info_type=4), "MUPLocalDb_roughness_qoder_verify")
+        self.assertEqual(strict.code, r.ImportCode.INPUT)
+        self.assertIn("MTDFileRoughnessCorrespondenceRGB", strict.message)
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            loose = r.build_plan(spec(info_type=4, allow_info_mismatch=True),
+                                 "MUPLocalDb_roughness_qoder_verify")
+        self.assertTrue(loose.ok, loose.message)
+
+    def test_db_read_failure_is_db_guard_not_empty_plan(self):
+        def boom(db, sql, timeout=120, var_width=None):
+            if "FROM dbo.Sites" in sql:
+                raise RuntimeError("sqlcmd: login failed")
+            return fake_db(BASE_ROWS)(db, sql)
+        with mock.patch.object(mw, "_query_rows", side_effect=boom):
+            out = r.build_plan(spec(), "MUPLocalDb_roughness_qoder_verify")
+        self.assertEqual(out.code, r.ImportCode.DB_GUARD)
+        self.assertEqual(out.exit_code(), 4)
+
+
+class TestGuards(unittest.TestCase):
+    def test_run_refuses_prod_db_without_flag(self):
+        out = r.run(spec(), "MUPLocalDb", apply=True)
+        self.assertEqual(out.code, r.ImportCode.DB_GUARD)
+        self.assertEqual(out.exit_code(), 4)
+
+    def test_run_refuses_lowercase_prod_db(self):
+        # SQL Server 库名不区分大小写：小写 muplocaldb 也必须被拦
+        out = r.run(spec(), "muplocaldb", apply=True)
+        self.assertEqual(out.code, r.ImportCode.DB_GUARD)
+
+    def test_run_refuses_non_whitelisted_db(self):
+        out = r.run(spec(), "MUPLocalDb_sandbox_but_wrong", apply=True)
+        self.assertEqual(out.code, r.ImportCode.DB_GUARD)
+
+    def test_apply_plan_refuses_prod_and_non_whitelist(self):
+        plan = r.WritePlan(spec=spec(), env_id="e", ds_id="d", site_id=SITE_DEMO,
+                           site_name="DEMO", case_id=CASE_DEMO, case_name="WT",
+                           ogc_stream_id=STREAM_WC10_2021, ogc_id_data="rough:WC10_2021",
+                           ogc_display_name="ESA10m_2021", file_id=FILE_ESA2021,
+                           file_display_name="ESA2021.txt",
+                           file_discriminator=r.DISC_FILE_INDEX)
+        self.assertEqual(r.apply_plan("MUPLocalDb", plan).code, r.ImportCode.DB_GUARD)
+        self.assertEqual(r.apply_plan("randomdb", plan).code, r.ImportCode.DB_GUARD)
+
+    def test_no_vault_or_file_writes_in_apply_path(self):
+        """红线：本接口零 Vault 写入。apply 只允许调 SQL 通道，不碰文件 API。"""
+        src = Path(r.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("shutil.copy", src)
+        self.assertNotIn("DATAFILES", src.split('"""')[2])   # 文档串之后不含 vault 目录
+        self.assertIn("零 Vault", src)
+
+
+class TestVerify(unittest.TestCase):
+    def _plan(self):
+        return r.WritePlan(spec=spec(), env_id="new-env", ds_id="new-ds", site_id=SITE_DEMO,
+                           site_name="DEMO", case_id=CASE_DEMO, case_name="WT",
+                           ogc_stream_id=STREAM_WC10_2021, ogc_id_data="rough:WC10_2021",
+                           ogc_display_name="ESA10m_2021", file_id=FILE_ESA2021,
+                           file_display_name="ESA2021.txt",
+                           file_discriminator=r.DISC_FILE_INDEX)
+
+    def _good_rows(self):
+        return {
+            "FROM dbo.EnvironmentData WHERE Id": [[
+                "10000", "2", "3", r.DISC_ENV_ROUGHNESS_DB, SITE_DEMO, FILE_ESA2021,
+                "0", "0.000000000000000e+000", "0.000000000000000e+000",
+                "0.000000000000000e+000", "0", "0", "NULL", "NULL"]],
+            "FROM dbo.DataSource WHERE Id": [[r.DISC_DS_OGC, "NULL", STREAM_WC10_2021, "new-env"]],
+            "FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId": [[CASE_DEMO]],
+            "ORPHAN": [["0", "0", "0"]],
+            "GROUP BY Discriminator": [[r.DISC_ENV_ROUGHNESS_DB, "1"],
+                                       [r.DISC_ENV_OROGRAPHY, "1"]],
+        }
+
+    def test_verify_passes_on_golden_shape(self):
+        rows = self._good_rows()
+        # 把 ORPHAN 占位换成真实 SQL 片段标记
+        rows["NOT EXISTS (SELECT 1 FROM dbo.OgcStream o"] = [["0"]]
+        rows["NOT EXISTS (SELECT 1 FROM dbo.Files f"] = [["0"]]
+        rows["NOT EXISTS (SELECT 1 FROM dbo.Cases k"] = [["0"]]
+        # 单条 SELECT 里三个子查询：整行返回 "0|0|0"
+        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0"]]
+        for k in ("NOT EXISTS (SELECT 1 FROM dbo.OgcStream o",
+                  "NOT EXISTS (SELECT 1 FROM dbo.Files f",
+                  "NOT EXISTS (SELECT 1 FROM dbo.Cases k"):
+            rows.pop(k, None)
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r._verify("MUPLocalDb_roughness_qoder_verify", self._plan())
+        self.assertTrue(out.ok, out.data)
+
+    def test_verify_catches_wrong_density(self):
+        rows = self._good_rows()
+        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0"]]
+        env = list(rows["FROM dbo.EnvironmentData WHERE Id"][0])
+        env[1] = "3"      # Density 被写错
+        rows["FROM dbo.EnvironmentData WHERE Id"] = [env]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r._verify("MUPLocalDb_roughness_qoder_verify", self._plan())
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, r.ImportCode.VERIFY)
+        self.assertIn("Density", str(out.data["checks"]))
+
+    def test_verify_catches_missing_case_mount(self):
+        rows = self._good_rows()
+        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0"]]
+        rows["FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId"] = []
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r._verify("MUPLocalDb_roughness_qoder_verify", self._plan())
+        self.assertFalse(out.ok)
+        self.assertIn("Case_EnvironmentDatas", str(out.data["checks"]))
+
+    def test_verify_catches_orphan_data_source(self):
+        rows = self._good_rows()
+        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["1", "0", "0"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r._verify("MUPLocalDb_roughness_qoder_verify", self._plan())
+        self.assertFalse(out.ok)
+        self.assertIn("FK_orphans", str(out.data["checks"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
