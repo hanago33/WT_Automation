@@ -55,7 +55,12 @@ _DISC_WRA_OBJECT = "MTDWRAAnalysisObject"
 
 
 def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft=False):
-    """探针定义。`soft=True`：查到 0 只告警不拦（判据本身不是接口自己的硬闸门）。"""
+    """探针定义。`soft=True`：查到 0 只告警不拦（判据本身不是接口自己的硬闸门）。
+
+    `gui_only=True` 只有一条判据：**数据层到底有没有写者**。写了它 = 缺块永不按「更早板块会产它」
+    降级，所以写者落地后必须同时撤标记 + 改 boundary 文案，否则探针会拦着已经能自动化的板块
+    （2026-11-06 三件套落地清的就是这笔账：D2/D1 三条探针的台账当时已全部过期）。
+    """
     return {"label": label, "owner": owner, "sql": sql, "scope": scope,
             "boundary": boundary, "gui_only": gui_only, "soft": soft}
 
@@ -126,9 +131,13 @@ PROBES = {
         "JOIN dbo.EnvironmentData e ON e.Id=ce.EnvironmentDataId "
         "JOIN dbo.Cases c ON c.Id=ce.CaseId WHERE c.Parent_Id=({site_sub}) AND "
         "e.Discriminator='" + _DISC_OROGRAPHY + "';",
-        scope="site", gui_only=True,
-        boundary="数据层无写者（断点 D2）：只有 GUI「创建一个新建模」11-14 步会产这条挂载行；"
-                 "mup_terrain_import --site 要求 EnvironmentData 已存在，不建它。"),
+        scope="site",
+        # 断点 D2 已解：三行形（EnvironmentData + DataSource + Case_EnvironmentDatas）可由
+        # 数据层复刻，不再假装「只有 GUI 会产」。owner 仍归 project——队列里那个板块跑的
+        # GUI「创建一个新建模」11-14 步确实是产出者，地形队列步（导入地形图）只产 GeoData 行。
+        boundary="3 行形可数据层复刻（2026-11-05 formfill 报告 §1.3）；写者= "
+                 "mup_terrain_import --mount-stream/--mount-site，队列里更早的板块"
+                 "「新建工程项目」（GUI 创建一个新建模 11-14 步）也会产它。"),
 
     "roughness_mounted": _atomic(
         "站点粗糙度挂载（EnvironmentData→MTDSiteRoughnessDataWithDatabase）", "project",
@@ -137,9 +146,11 @@ PROBES = {
         "SELECT COUNT(*) FROM dbo.EnvironmentData e WHERE e.Parent_Id=({site_sub}) AND "
         "e.Discriminator='"
         + _DISC_ROUGHNESS + "';",
-        scope="site", gui_only=True,
-        boundary="链上真空白：8 个数据层接口无一有粗糙度写库能力（无 mup_roughness_import），"
-                 "只有 GUI「创建一个新建模」15-20 步能产。"),
+        scope="site",
+        # 链上真空白已填：mup_roughness_import（2026-11-05 落地）按表单直复刻粗糙度挂载行。
+        boundary="已有写者 mup_roughness_import（2026-11-05 落地，站点粗糙度挂载 EnvironmentData"
+                 "+DataSource 行按表单直复刻）；队列里更早的板块「新建工程项目」"
+                 "（GUI 创建一个新建模 15-20 步）是既有产出者。"),
 
     "cfd_object_rows": _atomic(
         "CFD 计算对象（ComputationObject DASCFDObject）", "cfd",
@@ -154,9 +165,14 @@ PROBES = {
         "JOIN dbo.ComputationObject co ON co.Id=w.ComputationObject_Id "
         "JOIN dbo.Cases c ON c.Id=co.Parent_Id WHERE c.Parent_Id=({site_sub}) AND "
         "co.Discriminator='" + _DISC_WRA_OBJECT + "';",
-        scope="site", gui_only=True,
-        boundary="缺成型综合模板（断点 D1）：数据层无写者，需 GUI「发送综合计算」的复制步或"
-                 "种子库提供；GUI 链同样需要 seed，本轮不假装可自动化。"),
+        scope="site",
+        # 断点 D1 半解：写者存在（--seed 表单直建），但它自己同样要吃本 case 既有综合的
+        # ComputationId 键映射 ⇒ 零综合 case 依旧起不来，本项继续 fail-closed 的理由变了，
+        # 不再是「数据层没有写者」而是「首张卡没有键源」。
+        boundary="断点 D1 半解：写者= mup_synthesis_import --seed（表单直建首张综合卡，"
+                 "2026-11-05 seed 报告），但 --seed 自身也要本 case 既有 ≥1 张综合供 "
+                 "ComputationId 键映射（零综合 → PRECONDITION），故全新 case 的首张卡仍是"
+                 "硬前置；克隆路径同理要吃 --clone-from 源。"),
 }
 
 # 复合探针：每一项都跑并逐条上报（一次报清「缺哪个板块的哪个 DB 对象」，不是首个即停）。
@@ -287,8 +303,13 @@ def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None):
     `db` 可为 None：交由 query_rows 自己决定（生产通道 = mup_context_db.DEFAULT_DB_NAME）。
     降级规则有边界，不能被「更早跑」一条通吃：
       · `soft`（断点 D4 那类同名纽带）缺了不拦——它不是接口自己的硬闸门；
-      · `gui_only`（断点 D1 综合 seed、D2 地形/粗糙度挂载）**永不**按「本队列更早的板块
-        应当产它」降级：数据层根本没有这些写者，那样说是假承诺，只能报清边界后 fail-closed；
+      · `gui_only`（数据层真没有写者的缺口）**永不**按「本队列更早的板块应当产它」降级：
+        那是假承诺，只能报清边界后 fail-closed。断点 D1/D2 的三个探针（terrain_mounted、
+        roughness_mounted、synthesis_seed_rows）曾挂这个标记，三写者落地后已撤
+        （mup_terrain_import --mount-stream/--mount-site、mup_roughness_import、
+        mup_synthesis_import --seed）：写者存在，缺块就按正常的「更早生产者」信任降级。
+        synthesis_seed_rows 撤标记后仍落 blocking，但理由换成「首张综合卡没有键源」，
+        不再是「数据层没有写者」（owner=comprehensive 不可能排在自身更早，见 boundary）。
       · 其余缺块若生产者在队列更早位置 → 只提示（既有退出码/报告闸门还会再兜一次）。
     """
     keys = [str(key) for key in (keys or [])]

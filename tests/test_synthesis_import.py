@@ -8,6 +8,10 @@
 用带查询匹配的假读通道驱动完整计划/校验管道（不触库）。
 P1-A 之后有两条读通道：定宽读 `_rows`、变长读 `_var_width`+`_sized_rows`，
 测试统一由 ReadChannels 接管（见该类的期望行构造 `_sized_row`）。
+2026-11-06 minor-fixes ③：克隆路径的文本落库与同名查重统一走 `_sql_text`
+（`CONVERT(nvarchar(max), 0x<UTF-16LE hex>)`），中文综合名/「场区 1」在 GBK 控制台下
+不再静默乱码落库。代码页安全性的现场证据（真库 GBK e2e）见
+99_synthesis/2026-11-06-minor-fixes-*.md，本文件守的是「脚本纯 ASCII」这条不变式。
 """
 import json
 import os
@@ -57,6 +61,43 @@ def _hex_of(text: str) -> str:
     return text.encode("utf-16-le").hex().upper()
 
 
+def _hex_lit(text: str) -> str:
+    """`_sql_text` 对非 ASCII 文本的落库形状（与 `_sql_text` 同式，但这里是测试自己写的）。"""
+    return "CONVERT(nvarchar(max), 0x%s)" % _hex_of(text)
+
+
+def _hex_payload(literal: str) -> str:
+    """取回 `CONVERT(nvarchar(max), 0x..)` 里的文本（测试自己解，不借被测代码）。"""
+    head = "CONVERT(nvarchar(max), 0x"
+    assert literal.startswith(head), literal
+    return bytes.fromhex(literal[len(head):].rstrip(")")).decode("utf-16-le")
+
+
+def _split_top(text):
+    """按顶层 ', ' 切列——`CONVERT(nvarchar(max), 0x..)` 里的逗号不能当分隔符。
+
+    与 tests/test_synthesis_import_seed.py 的同名 helper 一致（两份测试各自独立可读，
+    不跨模块 import 测试私有函数）。
+    """
+    parts, depth, buf = [], 0, ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0 and text[i + 1:i + 2] == " ":
+            parts.append(buf)
+            buf = ""
+            i += 2
+            continue
+        buf += ch
+        i += 1
+    parts.append(buf)
+    return parts
+
+
 def _sized_row(schema, values):
     """按 `_clone_literals` 的列序造一行：每个 t 列后面紧跟它的 DATALENGTH。
 
@@ -85,8 +126,10 @@ class ReadChannels:
         self.probes: list[str] = []
         self.widths: list[int] = []
         self.sized_sqls: list[str] = []
+        self.reads: list[str] = []      # 定宽通道看过的 SQL（代码页安全性要断言查重语句）
 
     def _rows(self, db, sql, timeout=600):
+        self.reads.append(sql)
         return self.fake(db, sql)
 
     def _sized(self, db, sql, width, timeout=600):
@@ -248,7 +291,18 @@ class TestCloneLiterals(unittest.TestCase):
             out = si._clone_literals(DB_OK, "WRAAnalysisLargeParkConfiguration",
                                      self.LP_SCHEMA, f"Id=N'{SRC_LP}'", {})
         self.assertEqual(out["Id"], f"N'{SRC_LP}'")
-        self.assertEqual(out["LargeParkParameters_Name"], "N'场区 1'")
+        # ③：解码回来的真文本再写回，必须与控制台代码页无关（非 ASCII ⇒ hex CONVERT）
+        self.assertEqual(out["LargeParkParameters_Name"], _hex_lit("场区 1"))
+        self.assertTrue(out["LargeParkParameters_Name"].isascii(),
+                        "非 ASCII 文本还按 N'…' 直写，GBK 控制台会落库成乱码")
+
+    def test_ascii_text_column_stays_plain_literal(self):
+        """③不改 ASCII 形状：纯 ASCII 仍写 N'…'，避免给既有对账制造噪音。"""
+        rows = [_sized_row(self.LP_SCHEMA,
+                           {"Id": SRC_LP, "LargeParkParameters_Name": "Park 1"})]
+        with self.channel(rows):
+            out = si._clone_literals(DB_OK, "T", self.LP_SCHEMA, f"Id=N'{SRC_LP}'", {})
+        self.assertEqual(out["LargeParkParameters_Name"], "N'Park 1'")
 
     def test_text_columns_null_via_hex_channel(self):
         rows = [_sized_row(self.TN_SCHEMA, {"Name": None, "Id": SRC_LP})]
@@ -273,8 +327,11 @@ class TestCloneLiterals(unittest.TestCase):
         self.assertGreater(len(row[0]), 256, "用例本身要能触发旧通道的裁剪长度")
         with self.channel([row]) as _ctx:
             out = si._clone_literals(DB_OK, "T", schema, f"Id=N'{SRC_LP}'", {})
-        self.assertEqual(out["Name"], "N'" + long_text + "'")
-        self.assertEqual(len(out["Name"]) - 3, 145)
+        # ③之后写回形状是 hex：值仍然必须一字不差（读全 + 写回都与代码页无关）
+        self.assertEqual(out["Name"], _hex_lit(long_text))
+        self.assertTrue(out["Name"].isascii())
+        self.assertEqual(_hex_payload(out["Name"]), long_text)
+        self.assertEqual(len(_hex_payload(out["Name"])), 145)
 
     def test_width_probe_is_asked_before_reading_variable_columns(self):
         """P1-A：读变长列前必须先探宽度（否则默认 -W 通道按 256 字符裁）。"""
@@ -412,20 +469,29 @@ class TestBuildPlan(unittest.TestCase):
         ]
         return exp
 
-    def _build_plan(self, clear_ewr=False):
+    def _build_plan(self, clear_ewr=False, **spec_kwargs):
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1",
-                                clear_extreme_wind_reference=clear_ewr)
+                                clear_extreme_wind_reference=clear_ewr, **spec_kwargs)
         with ReadChannels(self._expectations()):
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
         return result.data["plan_obj"]
 
+    def _plan_and_channels(self, **spec_kwargs):
+        """跑完整克隆计划并留下读通道，供代码页断言查重/校验语句形状。"""
+        spec = si.SynthesisSpec(site="DEMO", clone_from="综合1", **spec_kwargs)
+        channels = ReadChannels(self._expectations())
+        with channels:
+            result = si.build_plan(spec, DB_OK)
+        self.assertTrue(result.ok, result.message)
+        return result.data["plan_obj"], channels
+
     @staticmethod
     def _wra_insert_mapping(sql: str) -> dict:
         stmt = [ln for ln in sql.splitlines()
                 if ln.startswith("INSERT INTO dbo.WRAAnalysis ")][0]
-        names = stmt[stmt.index("(") + 1:stmt.index(") VALUES")].split(", ")
-        vals = stmt[stmt.index("VALUES (") + len("VALUES ("):stmt.rindex(");")].split(", ")
+        names = _split_top(stmt[stmt.index("(") + 1:stmt.index(") VALUES")])
+        vals = _split_top(stmt[stmt.index("VALUES (") + len("VALUES ("):stmt.rindex(");")])
         return dict(zip(names, vals))
 
     def test_build_plan_clones_extreme_wind_reference_by_default(self):
@@ -434,12 +500,13 @@ class TestBuildPlan(unittest.TestCase):
         mapping = self._wra_insert_mapping(plan.sql)
         self.assertEqual(mapping["ExtremeWindReference_Id"], f"N'{EWR_GUID}'")
         self.assertEqual(mapping["ExtremeWindReferencePointId"], "1157")
-        self.assertEqual(mapping["Name"], "N'综合2'")
+        self.assertEqual(mapping["Name"], _hex_lit("综合2"))
         self.assertFalse(plan.clear_extreme_wind_reference)
         # hex 通道：大型风电场配置名称解码回中文
         lp_stmt = [ln for ln in plan.sql.splitlines()
                    if ln.startswith("INSERT INTO dbo.WRAAnalysisLargeParkConfiguration")][0]
-        self.assertIn("N'场区 1'", lp_stmt)
+        self.assertIn(_hex_lit("场区 1"), lp_stmt)
+        self.assertNotIn("N'场区 1'", lp_stmt)
 
     def test_build_plan_clear_extreme_wind_reference_switch(self):
         """P3-F：清空开关必须成对 (_Id=NULL, PointId=0)。
@@ -547,6 +614,44 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(result.exit_code(), 4)
         self.assertNotIn("plan_obj", result.data)
 
+    # --- ③ sqlcmd stdin 代码页：克隆路径与 --seed 同口径（2026-11-06）-----------------
+
+    def test_clone_script_is_pure_ascii_for_chinese_name_and_description(self):
+        """默认名 `综合{N}` / 中文描述 / 克隆源「场区 1」⇒ 整条写脚本必须纯 ASCII。
+
+        失效边界（2026-11-05 seed 报告 §5.1，本机 CP=936 实测）：`mw._run_sql` 按 UTF-8
+        字节喂 stdin，sqlcmd 却按**控制台代码页**解释，`N'综合6'` 落库成 `缁煎悎6`
+        （UNICODE 32513 / DATALENGTH 8）。hex CONVERT 形式是纯 ASCII，与代码页无关，
+        所以「脚本能按 ASCII 编码」就是这一类乱码的充分防线。
+        """
+        plan = self._build_plan(name="综合场景 6", description="尾流 试点·中文描述")
+        self.assertTrue(plan.sql.isascii(), "写脚本里仍有非 ASCII 字节")
+        plan.sql.encode("ascii")           # 抛错即回归
+        self.assertTrue(plan.rollback_sql.isascii())
+        mapping = self._wra_insert_mapping(plan.sql)
+        self.assertEqual(mapping["Name"], _hex_lit("综合场景 6"))
+        self.assertEqual(mapping["Description"], _hex_lit("尾流 试点·中文描述"))
+        self.assertEqual(_hex_payload(mapping["Name"]), "综合场景 6")
+        self.assertEqual(_hex_payload(mapping["Description"]), "尾流 试点·中文描述")
+        # 克隆源的场区名同样不能再以 N'…' 出现在脚本里
+        self.assertNotIn("N'场区 1'", plan.sql)
+        self.assertNotIn("N'综合场景 6'", plan.sql)
+
+    def test_clone_default_generated_name_is_ascii_safe_too(self):
+        """不给 --name 时默认 `综合2` 也是非 ASCII：这条才是 GUI 复跑最常走的路径。"""
+        plan = self._build_plan()
+        mapping = self._wra_insert_mapping(plan.sql)
+        self.assertEqual(_hex_payload(mapping["Name"]), "综合2")
+        self.assertTrue(plan.sql.isascii())
+
+    def test_clone_dup_check_and_insert_use_the_same_literal(self):
+        """同名查重必须与写值同一种编码：按 N'…' 查会在 GBK 下查不到真行（放过重名）。"""
+        _plan, channels = self._plan_and_channels(name="综合场景 6")
+        joined = "\n".join(channels.reads)
+        self.assertIn(" AND (a.Name=" + _hex_lit("综合场景 6"), joined)
+        self.assertNotIn(" AND (a.Name=N'综合场景 6'", joined)
+        self.assertIn("OR a.SynthesisNumber=", joined)
+
 
 class TestVerify(unittest.TestCase):
     def _verify_expectations(self, ew_new=None, ew_src=None):
@@ -617,6 +722,30 @@ class TestVerify(unittest.TestCase):
             result = si._verify(DB_OK, plan)
         self.assertFalse(result.ok)
         self.assertIn("extreme_wind_reference", result.data["failed"])
+
+    def test_verify_compares_name_with_the_codepage_safe_literal(self):
+        """③：写后校验查 Name 也要用 hex 字面量。
+
+        两头都用 `N'综合2'` 时，GBK 环境里写进去的是乱码、查的也是同一种乱码，
+        「错得一致」照样报 [OK]——这正是克隆路径此前静默落乱码却没人抓到的原因
+        （--seed 因为写值走 hex、校验走 hex，第一版才当场暴露）。
+        """
+        plan = TestBuildPlan()._build_plan(name="综合场景 6")
+        fake = _fake_rows(self._verify_expectations())
+        seen: list[str] = []
+
+        def spy(db, sql, timeout=600):
+            seen.append(sql)
+            return fake(db, sql)
+
+        with mock.patch.object(si, "_rows", side_effect=spy):
+            si._verify(DB_OK, plan)
+        joined = "\n".join(seen)
+        self.assertIn("Name=" + _hex_lit("综合场景 6"), joined)
+        self.assertNotIn("Name=N'综合场景 6'", joined)
+        # 校验通道整体也是 ASCII 安全的：读侧乱码 = 与写值同错 = 校验形同虚设
+        self.assertTrue(all(s.isascii() for s in seen),
+                        "写后校验语句里仍有非 ASCII 字节：%s" % [s for s in seen if not s.isascii()][:1])
 
 
 class TestRunAndApplyGuards(unittest.TestCase):

@@ -420,6 +420,26 @@ class TestSeedPlan(unittest.TestCase):
         self.assertEqual(wra["ExtremeWindReference_Id"], "N'EL-M1'")
         self.assertEqual(wra["ExtremeWindReferencePointId"], MAST_KEY)
 
+    def test_seed_plan_script_is_pure_ascii(self):
+        """③口径核对：--seed 的写脚本本来就纯 ASCII（与克隆路径修复后同形）。"""
+        plan = build()[0].data["plan_obj"]
+        self.assertTrue(plan.sql.isascii(), "seed 写脚本里混进了非 ASCII 字节")
+        self.assertTrue(plan.rollback_sql.isascii())
+
+    def test_seed_dup_check_query_is_codepage_safe(self):
+        """同名查重也要走 hex：按 `N'综合6'` 查在 GBK 控制台下查不到真行，会放过重名。
+
+        2026-11-06 minor-fixes ③把克隆路径的写值/查重/写后校验统一到 `_sql_text`，
+        seed 侧的读侧比对一起收口（写值早就用它，两头编码曾经不一致）。
+        """
+        result, fake = build()
+        self.assertTrue(result.ok, result.message)
+        hex_name = "CONVERT(nvarchar(max), 0x%s)" % "综合6".encode("utf-16-le").hex().upper()
+        dups = [sql for sql in fake.calls if "OR a.SynthesisNumber=" in sql]
+        self.assertEqual(len(dups), 1, dups)
+        self.assertIn(" AND (a.Name=" + hex_name, dups[0])
+        self.assertNotIn(" AND (a.Name=N'综合6'", dups[0])
+
 
 class TestSeedFailClosed(unittest.TestCase):
     def test_zero_analysis_case_is_precondition_with_probes(self):

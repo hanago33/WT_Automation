@@ -4,6 +4,8 @@
 覆盖：
 - P2-1  label 矩形预索引：同窗口下多候选不再重复全子树扫描（O(N·T) 消除）
 - P2-3  roughness_pairs 按配置段配对：某段缺键不再导致后续整体错位
+- 2026-11-06 minor-fixes ②：同段并列多值不再被「后出现者覆盖」吃掉一组
+  （roughness_pairs() 必须回 8 组，GUI 默认源 rough:WC10_2020↔ESA2020.txt 不能丢）
 """
 import os
 import sys
@@ -161,6 +163,119 @@ class RoughnessPairsSectionTests(unittest.TestCase):
         with patch.object(mup_prod_config, "_merged_lines", return_value=lines):
             pairs = mup_prod_config.roughness_pairs()
         self.assertEqual(pairs, [("rough:WC10_2020", "ESA2020.txt")])
+
+
+class RoughnessPairsDuplicateKeyTests(unittest.TestCase):
+    """②：同段并列多值按出现顺序位置配对，一组都不许丢。
+
+    官方 PROD_default_parameters.ini 的 MTDSiteGeoServerConfig_5（:36-39）一段里并列给了
+    rough:WC10_2020↔ESA2020.txt 与 rough:WC10_2021↔ESA2021.txt。旧实现用 get_parameter()
+    取值（同键后出现者覆盖），这段就只剩第二组，全表只回 7 组，而
+    roughness_source_to_correspondance("rough:WC10_2020") 直接查不到——
+    粗糙度写者对 GUI 默认源的官方口径对照因此永远沉默。
+    """
+
+    #: 官方 PROD 的粗糙度段实形（去掉无关键，顺序与文件一致）。
+    OFFICIAL_LINES = [
+        ("MTDSiteGeoServer_RoughnessSourceName", "rough:globalCover"),
+        ("MTDSiteGeoServer_CorrespondanceFileName", "ESA2010_Rough.txt"),
+        ("MTDSiteGeoServerConfig_0_RoughnessSourceName", "rough:globalCover"),
+        ("MTDSiteGeoServerConfig_0_CorrespondanceFileName", "ESA2010_Rough.txt"),
+        ("MTDSiteGeoServerConfig_1_RoughnessSourceName", "rough:CLC2006"),
+        ("MTDSiteGeoServerConfig_1_CorrespondanceFileName", "CLC2006.txt"),
+        ("MTDSiteGeoServerConfig_2_RoughnessSourceName", "rough:NLCD2006"),
+        ("MTDSiteGeoServerConfig_2_CorrespondanceFileName", "NLCD2006.txt"),
+        ("MTDSiteGeoServerConfig_3_RoughnessSourceName", "rough:NLCD2011"),
+        ("MTDSiteGeoServerConfig_3_CorrespondanceFileName", "NLCD2011.txt"),
+        ("MTDSiteGeoServerConfig_4_RoughnessSourceName", "rough:GLC100_2019"),
+        ("MTDSiteGeoServerConfig_4_CorrespondanceFileName", "Copernicus2019.txt"),
+        ("MTDSiteGeoServerConfig_5_RoughnessSourceName", "rough:WC10_2020"),
+        ("MTDSiteGeoServerConfig_5_CorrespondanceFileName", "ESA2020.txt"),
+        ("MTDSiteGeoServerConfig_5_RoughnessSourceName", "rough:WC10_2021"),
+        ("MTDSiteGeoServerConfig_5_CorrespondanceFileName", "ESA2021.txt"),
+    ]
+    #: 8 组全量：默认段 + Config_0~4 各一组 + Config_5 两组。
+    EXPECTED = [
+        ("rough:globalCover", "ESA2010_Rough.txt"),
+        ("rough:globalCover", "ESA2010_Rough.txt"),
+        ("rough:CLC2006", "CLC2006.txt"),
+        ("rough:NLCD2006", "NLCD2006.txt"),
+        ("rough:NLCD2011", "NLCD2011.txt"),
+        ("rough:GLC100_2019", "Copernicus2019.txt"),
+        ("rough:WC10_2020", "ESA2020.txt"),
+        ("rough:WC10_2021", "ESA2021.txt"),
+    ]
+
+    def test_official_shape_returns_all_eight_pairs(self):
+        with patch.object(mup_prod_config, "_merged_lines", return_value=self.OFFICIAL_LINES):
+            self.assertEqual(mup_prod_config.roughness_pairs(), self.EXPECTED)
+            self.assertEqual(mup_prod_config.roughness_pair_notes(), [])
+
+    def test_gui_default_source_round_trips_both_ways(self):
+        """丢的那一组正是 GUI 默认源：正查、反查都必须命中（旧实现两边都是 None）。"""
+        with patch.object(mup_prod_config, "_merged_lines", return_value=self.OFFICIAL_LINES):
+            self.assertEqual(
+                mup_prod_config.roughness_source_to_correspondance("rough:WC10_2020"),
+                "ESA2020.txt")
+            self.assertEqual(
+                mup_prod_config.roughness_source_to_correspondance("WC10_2020"),
+                "ESA2020.txt")          # 允许不带 rough: 前缀
+            self.assertEqual(
+                mup_prod_config.correspondance_to_roughness_source("esa2020.txt"),
+                "rough:WC10_2020")      # 反查大小写不敏感
+
+    def test_empty_value_lines_do_not_break_positional_pairing(self):
+        """空值不入桶：并列组里写空的那条不能被当成「一个位置」，否则后面全体错位。"""
+        lines = [
+            ("Config_0_RoughnessSourceName", "rough:WC10_2020"),
+            ("Config_0_CorrespondanceFileName", ""),
+            ("Config_0_RoughnessSourceName", "rough:WC10_2021"),
+            ("Config_0_CorrespondanceFileName", "ESA2021.txt"),
+        ]
+        with patch.object(mup_prod_config, "_merged_lines", return_value=lines):
+            pairs = mup_prod_config.roughness_pairs()
+            notes = mup_prod_config.roughness_pair_notes()
+        self.assertEqual(pairs, [])
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("Config_0", notes[0])
+        self.assertIn("数量不等", notes[0])
+
+    def test_status_exposes_pair_count_and_notes(self):
+        """status() 是诊断入口：配对数与降级说明都要能看到，不能只报一个静默的少一组。"""
+        with patch.object(mup_prod_config, "_merged_lines", return_value=self.OFFICIAL_LINES), \
+                patch.object(mup_prod_config, "install_dir", return_value=""), \
+                patch.object(mup_prod_config, "_prod_lines", return_value=[]), \
+                patch.object(mup_prod_config, "roughness_default",
+                             return_value={"source": "", "correspondance_file": ""}), \
+                patch.object(mup_prod_config, "rough_layers", return_value=[]):
+            st = mup_prod_config.status()
+        self.assertEqual(st["roughness_pairs"], 8)
+        self.assertEqual(st["roughness_pair_notes"], [])
+
+    def test_get_parameter_contract_unchanged(self):
+        """get_parameter 仍是「后出现者覆盖」：修的是配对，不是全局取值约定。"""
+        with patch.object(mup_prod_config, "_merged_lines", return_value=self.OFFICIAL_LINES):
+            self.assertEqual(
+                mup_prod_config.get_parameter(
+                    "MTDSiteGeoServerConfig_5_RoughnessSourceName"), "rough:WC10_2021")
+
+    @unittest.skipUnless(
+        mup_prod_config._prod_path() and os.path.exists(mup_prod_config._prod_path()),
+        "本机没有 MUP 安装目录的 PROD_default_parameters.ini")
+    def test_real_install_dir_gives_eight_groups_and_matches_writer(self):
+        """真机口径：共享模块与 mup_roughness_import.official_pairs() 必须逐组一致。
+
+        写者自带一份解析器是 2026-11-05 的绕行（当时不改共享模块）；本轮修完共享模块，
+        两边再不一致就是回归——顺带锁住「8 组」这个实测值与 Config_5 并列两组不丢。
+        """
+        import mup_roughness_import as roughness
+        pairs = mup_prod_config.roughness_pairs()
+        self.assertEqual(len(pairs), 8, pairs)
+        self.assertIn(("rough:WC10_2020", "ESA2020.txt"), pairs)
+        self.assertIn(("rough:WC10_2021", "ESA2021.txt"), pairs)
+        writer_pairs, writer_notes = roughness.official_pairs()
+        self.assertEqual(pairs, writer_pairs)
+        self.assertEqual(mup_prod_config.roughness_pair_notes(), writer_notes)
 
 
 if __name__ == "__main__":
