@@ -130,10 +130,13 @@ class TestSynthesisImportUnit(unittest.TestCase):
                                sector_step=-1, height=-1)
         self.assertEqual(len(bad.validate()), 6)  # site + 5 个负值
 
-    def test_form_defaults_match_synthesis6(self):
-        """综合6 表单口径：密度1.255/海拔0/分离区22.5、全不勾。"""
+    def test_form_defaults_match_parameters_table(self):
+        """表单默认：密度 1.225（dbo.Parameters 默认键 + 综合1/5 金样）/海拔0/分离区22.5、全不勾。
+
+        2026-11-05 formfill D1 §2.3 修正：旧值 1.255 是综合6 表单截图口径，与本库默认键不符。
+        """
         s = si.SynthesisSpec(site="DEMO")
-        self.assertEqual((s.density, s.altitude, s.sector_step), (1.255, 0.0, 22.5))
+        self.assertEqual((s.density, s.altitude, s.sector_step), (1.225, 0.0, 22.5))
         self.assertFalse(s.use_turbulence)
         self.assertFalse(s.compute_profiles)
         self.assertFalse(s.compute_wake)
@@ -208,7 +211,7 @@ class TestSynthesisImportUnit(unittest.TestCase):
         p = si._build_parser()
         args = p.parse_args(["--site", "DEMO", "--db", "MUPLocalDb_site_verify"])
         self.assertEqual(args.configuration, "CaseElementConfiguration")
-        self.assertEqual(args.density, 1.255)
+        self.assertEqual(args.density, 1.225)
         self.assertEqual(args.sector_step, 22.5)
         self.assertFalse(args.use_turbulence)
         self.assertFalse(args.compute_temporal)
@@ -561,7 +564,7 @@ class TestVerify(unittest.TestCase):
             ("WHERE Id=N'", [["0", "80.0", "CLIM-1", "EL-1", "5"]]),
             ("WHERE Id=(SELECT", [["0", "80.0", "CLIM-1", "EL-1", "5"]]),
             ("SELECT Climatology_ReferenceAirDensity",
-             [["1.255", "0.0", "22.5", "0", "0", "0", "0", "0.075", "3", "1"]]),
+             [["1.225", "0.0", "22.5", "0", "0", "0", "0", "0.075", "3", "1"]]),
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", ew_new),
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", ew_src),
             ("AND a.Id<>", [["0"]]),

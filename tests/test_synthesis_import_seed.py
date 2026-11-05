@@ -1,0 +1,549 @@
+# encoding: utf-8
+"""mup_synthesis_import --seed（综合首种子表单直建）纯函数测试（不写库）。
+
+覆盖：
+  · 金样不变式：PARAM_DEFAULTS_KEY 的 56 列映射 == dbo.Parameters 快照（冻结在本文件）；
+    56 映射 + 15 pin + Id/WRAAnalysis_Id == WRAAnalysisParameters 全部 69 列。
+  · --seed 计划形状：元素快照来自配置、CPM 只借 (Element_Id → ComputationId) 键、
+    机型快照自建（含认证/设计/曲线子树深拷贝）、表面区自建全零行、LP 名称/ Z0。
+  · 三态：dry-run 不写库 / apply 走事务 / 校验失败自动回滚。
+  · fail-closed：无既有综合（零综合 case）、无键、--computation-id-from 不存在、
+    SelectedHeight 越界、机型子对象 dangling。
+
+真实副本库 e2e 见 99_synthesis/2026-11-05-synthesis-seed-b.md（本文件不触库）。
+"""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import mup_weather_import as mw
+import mup_synthesis_import as si
+
+DB_OK = "MUPLocalDb_seed_verify"
+SITE_ID = "11111111-1111-1111-1111-111111111111"
+CASE_ID = "22222222-2222-2222-2222-222222222222"
+CFG_ID = "33333333-3333-3333-3333-333333333333"
+SRC_A = "aaaaaaaa-0000-0000-0000-000000000001"
+SRC_CO = "aaaaaaaa-0000-0000-0000-000000000002"
+CLIM_ID = "cccccccc-0000-0000-0000-000000000001"
+WT_ID = "dddddddd-0000-0000-0000-000000000001"
+CERT_ID = "eeeeeeee-0000-0000-0000-000000000001"
+DESIGN_ID = "eeeeeeee-0000-0000-0000-000000000002"
+POWER_ID = "eeeeeeee-0000-0000-0000-000000000003"
+THRUST_ID = "eeeeeeee-0000-0000-0000-000000000004"
+
+# 冻结快照：2026-11-05 从生产 MUPLocalDb 只读读出（Discriminator='MTDDefaultParameter'
+# AND MTDUserObject_Id IS NULL 的 WRAAnalysis* 键，取其中映射到列名的 56 个）。
+# 断言它 == 代码里的映射，才能证明「默认值来自 dbo.Parameters」而不是从金样反抄。
+DEFAULTS_SNAPSHOT = {
+    "WRAAnalysisClimatologyParameters_ElementWeightingNbNearestPoint": "5",
+    "WRAAnalysisClimatologyParameters_ElementWeightingRadiusNbNearestPoint": "1",
+    "WRAAnalysisClimatologyParameters_ElementWeightingRadiusSize": "4000",
+    "WRAAnalysisClimatologyParameters_ReferenceAirDensity": "1.225",
+    "WRAAnalysisClimatologyParameters_ReferenceAirDensityAltitude": "0",
+    "WRAAnalysisClimatologyParameters_SurfaceWeightingNbNearestPoint": "3",
+    "WRAAnalysisClimatologyParameters_SurfaceWeightingRadiusNbNearestPoint": "1",
+    "WRAAnalysisClimatologyParameters_SurfaceWeightingRadiusSize": "4000",
+    "WRAAnalysisClimatologyParameters_WeightingDistanceExponent": "2",
+    "WRAAnalysisExtremeWind_Reference": "1",
+    "WRAAnalysisExtremeWind_ReferenceSpeed": "-1",
+    "WRAAnalysisExtremeWind_Type": "0",
+    "WRAAnalysisGlobalParameters_ComputeExtremeWind": "False",
+    "WRAAnalysisGlobalParameters_ComputeIec": "True",
+    "WRAAnalysisGlobalParameters_ComputeTemporalSynthesis": "False",
+    "WRAAnalysisGlobalParameters_ComputeWake": "False",
+    "WRAAnalysisGlobalParameters_ComputeWindSpeedProfiles": "False",
+    "WRAAnalysisGlobalParameters_ParallelCore": "1",
+    "WRAAnalysisGlobalParameters_RewsRotorSegments": "10",
+    "WRAAnalysisGlobalParameters_SectorStep": "22.5",
+    "WRAAnalysisGlobalParameters_StrongWindThreshold": "10",
+    "WRAAnalysisIECParameters_DefaultAlphaSigma": "0.2",
+    "WRAAnalysisIECParameters_TurbulenceCoefficientUnderCurtailment": "0",
+    "WRAAnalysisMatrixDimensionsParameters_DirectionMaxValue": "360",
+    "WRAAnalysisMatrixDimensionsParameters_DirectionStep": "1",
+    "WRAAnalysisMatrixDimensionsParameters_SpeedMaxValue": "60",
+    "WRAAnalysisMatrixDimensionsParameters_SpeedMinValue": "0.1",
+    "WRAAnalysisMatrixDimensionsParameters_SpeedStep": "0.1",
+    "WRAAnalysisSpeedReductionModelEVM_Resolution": "0.5",
+    "WRAAnalysisSpeedReductionModelPark_DecayConstants": "0.5",
+    "WRAAnalysisSpeedReductionModelPark_Kmax": "0.095",
+    "WRAAnalysisSpeedReductionModelPark_Kmin": "0.055",
+    "WRAAnalysisTurbulenceModelQuarton_BladesNumber": "3",
+    "WRAAnalysisTurbulenceModelQuarton_Reference": "0",
+    "WRAAnalysisTurbulenceModelQuarton_SpeedRatio": "5",
+    "WRAAnalysisTurbulenceParameters_MaxTurbulenceThresholdCoefficient": "5",
+    "WRAAnalysisTurbulenceParameters_MinTurbulenceThresholdCoefficient": "0.2",
+    "WRAAnalysisTurbulenceParameters_TurbulenceThresholdForPowerDensity": "1.5",
+    "WRAAnalysisWakeParameters_AddedTurbulenceSuperpositionType": "Maximum",
+    "WRAAnalysisWakeParameters_AlphaMax": "45",
+    "WRAAnalysisWakeParameters_DiameterDistanceMax": "20",
+    "WRAAnalysisWakeParameters_DirectionalResolution": "5",
+    "WRAAnalysisWakeParameters_IsSiteOffShore": "False",
+    "WRAAnalysisWakeParameters_LargeParkComputation": "False",
+    "WRAAnalysisWakeParameters_MappingComputation": "False",
+    "WRAAnalysisWakeParameters_MappingFollowNorm": "True",
+    "WRAAnalysisWakeParameters_PAlignement": "3",
+    "WRAAnalysisWakeParameters_PointsComputation": "True",
+    "WRAAnalysisWakeParameters_ScMax": "15",
+    "WRAAnalysisWakeParameters_SdMax": "15",
+    "WRAAnalysisWakeParameters_SpeedReductionSuperpositionType": "Maximum",
+    "WRAAnalysisWakeParameters_SpeedResolution": "0.5",
+    "WRAAnalysisWakeParameters_SweepDirection": "10",
+    "WRAAnalysisWakeParameters_UseWakePropagation": "False",
+    "WRAAnalysisWeibullParameters_MethodMapping": "2",
+    "WRAAnalysisWeibullParameters_MethodPoints": "3",
+}
+
+TURBINE_KEYS = [str(100 + i) for i in range(11)]
+TURBINE2_KEYS = [str(200 + i) for i in range(11)]
+MAST_KEY = "1157"
+
+
+def _schema_rows(schema):
+    return [[col, "nvarchar"] for col in schema]
+
+
+def _config_elements():
+    return [
+        ["EL-M1", "M1", "MTDElementMast"],
+        ["EL-MAP", "Mapping(1)", "MTDElementMapping"],
+        ["EL-W1", "W1", "MTDElementWindTurbine"],
+        ["EL-W2", "W2", "MTDElementWindTurbine"],
+    ]
+
+
+def _key_rows():
+    rows = []
+    for el, keys in (("EL-W1", TURBINE_KEYS), ("EL-W2", TURBINE2_KEYS),
+                     ("EL-M1", [MAST_KEY]), ("EL-MAP", [None])):
+        for k in keys:
+            rows.append([el, "NULL" if k is None else k])
+    return rows
+
+
+class FakeSeedDb:
+    """按 SQL 片段分派的假读通道；overrides 优先（负例用）。"""
+
+    def __init__(self, overrides=None):
+        self.overrides = dict(overrides or {})
+        self.calls = []
+
+    def _rules(self):
+        rules = []
+        for table, schema in (("ComputationObject", si.T_COMPUTATION_OBJECT),
+                              ("WRAAnalysis", si.T_WRA_ANALYSIS),
+                              ("WRAAnalysisClimatologyConfiguration", si.T_CLIMATO_CONFIG),
+                              ("WRAAnalysis_ClimatologyConfiguration", si.T_LINK_CLIMATO),
+                              ("WRAAnalysis_TemporalClimatology", si.T_LINK_TEMPORAL),
+                              ("WRAAnalysis_CFDs", si.T_LINK_CFD),
+                              ("WRAAnalysisElements", si.T_ELEMENTS),
+                              ("WRAAnalysisComputationPointConfidenceMethod", si.T_CPM),
+                              ("WRAAnalysisLargeParkConfiguration", si.T_LARGE_PARK),
+                              ("WRAAnalysisParameters", si.T_PARAMETERS),
+                              ("WRAWTType", si.T_WRAWTYPE),
+                              ("WTTypeCertification", si.T_WTTYPE_CERT),
+                              ("WTTypeDesign", si.T_WTTYPE_DESIGN),
+                              ("WTTypeCurveCollection", si.T_WTTYPE_CURVECOLL),
+                              ("WTTypeCurve", si.T_WTTYPE_CURVE)):
+            rules.append(("WHERE t.name=N'%s'" % table, _schema_rows(schema)))
+        rules += [
+            ("FROM dbo.Sites WHERE Id=", [[SITE_ID, "DEMO"]]),
+            ("FROM dbo.Cases WHERE Parent_Id=", [[CASE_ID, "WT"]]),
+            ("FROM dbo.Configurations WHERE Case_Id=", [[CFG_ID, "CaseElementConfiguration"]]),
+            ("FROM dbo.Configuration_Element WHERE ConfigurationId=", [["4"]]),
+            ("ORDER BY a.SynthesisNumber", [[SRC_A, "综合1", "1", SRC_CO, "4"]]),
+            ("FROM dbo.Configuration_Element ce JOIN dbo.Elements", _config_elements()),
+            ("JOIN dbo.CFD cfd ON", [["CFO-1", "22", "2"], ["CFO-2", "45", "2"]]),
+            ("ORDER BY COUNT(DISTINCT e.Element_Id) DESC", [[SRC_A, "1", "综合1", "4"]]),
+            ("CONVERT(varchar(20), c.ComputationId)", _key_rows()),
+            ("FROM dbo.Climatologies WHERE Name=", [[CLIM_ID, "testMESO"]]),
+            ("SELECT Meter FROM dbo.ClimatologyHeights", [["80.0"]]),
+            ("SELECT Id, Name FROM dbo.WTType ORDER BY Name", [[WT_ID, "WT-test"]]),
+            ("SELECT COUNT(*) FROM dbo.WTType WHERE Id=", [["1"]]),
+            ("ISNULL(Certification_Id,'NULL')", [[CERT_ID, DESIGN_ID, POWER_ID, THRUST_ID]]),
+            ("SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=", [["1"]]),
+            ("SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=", [["1"]]),
+            ("SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id=", [["1"]]),
+            ("SELECT TOP 1 Name FROM dbo.WTTypeVersion", [["Cp0.429"]]),
+            ("OR a.SynthesisNumber=", [["0"]]),
+            ("WRAAnalysisLargeParkParameters_DMean",
+             [["WRAAnalysisLargeParkParameters_HMean", "100"],
+              ["WRAAnalysisLargeParkParameters_DMean", "100"],
+              ["WRAAnalysisLargeParkParameters_HStart", "0"],
+              ["WRAAnalysisLargeParkParameters_Ibl1", "0.05"],
+              ["WRAAnalysisLargeParkParameters_Ibl2", "0.3"]]),
+            ("SELECT [Key], CONVERT(nvarchar(max), [Value]) FROM dbo.Parameters",
+             [[k, v] for k, v in DEFAULTS_SNAPSHOT.items()]),
+        ]
+        return rules
+
+    def __call__(self, db, sql, timeout=600):
+        s = " ".join(sql.split())
+        self.calls.append(s)
+        for needle, rows in self.overrides.items():
+            if needle in s:
+                return rows
+        for needle, rows in self._rules():
+            if needle in s:
+                return rows
+        raise AssertionError("未预期的查询: " + s[:240])
+
+    def __enter__(self):
+        self._patch = mock.patch.object(si, "_rows", side_effect=self)
+        self._patch.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._patch.stop()
+        return False
+
+
+def seed_spec(**kw):
+    base = dict(site="DEMO", case="WT", name="综合6", seed=True,
+                reference_climatology="testMESO", height=80.0)
+    base.update(kw)
+    return si.SynthesisSpec(**base)
+
+
+def build(spec=None, rules=None):
+    fake = FakeSeedDb(rules)
+    with fake:
+        result = si.build_plan(spec or seed_spec(), DB_OK)
+    return result, fake
+
+
+def _split_top(text):
+    """按顶层 ', ' 切列——CONVERT(nvarchar(max), 0x..) 里的逗号不能当分隔符。"""
+    parts, depth, buf = [], 0, ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0 and text[i + 1:i + 2] == " ":
+            parts.append(buf)
+            buf = ""
+            i += 2
+            continue
+        buf += ch
+        i += 1
+    parts.append(buf)
+    return parts
+
+
+def insert_of(sql, table):
+    lines = [ln for ln in sql.splitlines() if ln.startswith("INSERT INTO dbo." + table + " ")]
+    assert lines, "no insert for " + table
+    out = []
+    for stmt in lines:
+        names = _split_top(stmt[stmt.index("(") + 1:stmt.index(") VALUES")])
+        vals = _split_top(stmt[stmt.index("VALUES (") + len("VALUES ("):stmt.rindex(");")])
+        out.append(dict(zip(names, vals)))
+    return out
+
+
+class TestSeedParameterDefaults(unittest.TestCase):
+    def test_mapping_has_56_columns_and_covers_whole_table(self):
+        """56 映射 + 15 pin + Id/WRAAnalysis_Id 必须覆盖 WRAAnalysisParameters 全部列。"""
+        self.assertEqual(len(si.PARAM_DEFAULTS_KEY), 56)
+        self.assertEqual(len(si.PARAM_PINS), 15)
+        covered = (set(si.PARAM_DEFAULTS_KEY) | set(si.PARAM_PINS)) | {"Id", "WRAAnalysis_Id"}
+        self.assertEqual(covered, set(si.T_PARAMETERS))
+        # pin 里只有 4 列同时出现在映射中（2 个 SuperpositionType 默认键存枚举名、2 个
+        # NbNearestPoint 是表单联动值），其余 11 列无默认键
+        overlap = set(si.PARAM_DEFAULTS_KEY) & set(si.PARAM_PINS)
+        self.assertEqual(overlap, {
+            "Wake_SpeedReductionSuperpositionType", "Wake_AddedTurbulenceSuperpositionType",
+            "Climatology_ElementWeightingNbNearestPoint",
+            "Climatology_SurfaceWeightingNbNearestPoint"})
+
+    def test_frozen_snapshot_matches_mapping(self):
+        """映射指向的 dbo.Parameters 键在冻结快照里都存在，且值就是快照值。"""
+        self.assertEqual(set(si.PARAM_DEFAULTS_KEY.values()), set(DEFAULTS_SNAPSHOT))
+        for col, key in si.PARAM_DEFAULTS_KEY.items():
+            if col in si.PARAM_PINS:
+                continue
+            literal = si._param_literal(DEFAULTS_SNAPSHOT[key])
+            self.assertTrue(si._token_matches(literal, si._param_literal(
+                DEFAULTS_SNAPSHOT[key])), col)
+        # 布尔→bit 的换算
+        self.assertEqual(si._param_literal("True"), "1")
+        self.assertEqual(si._param_literal("False"), "0")
+        self.assertEqual(si._param_literal("9.4999999E-2"), "9.4999999E-2")
+        with self.assertRaises(ValueError):
+            si._param_literal("Maximum")   # 枚举名不猜 int 映射
+
+    def test_seed_reads_defaults_from_parameters_table(self):
+        """整条计划：参数列的值等于 dbo.Parameters 快照（除 pin/表单旗）。"""
+        result, fake = build()
+        self.assertTrue(result.ok, result.message)
+        row = insert_of(result.data["plan_obj"].sql, "WRAAnalysisParameters")[0]
+        self.assertEqual(row["Climatology_ReferenceAirDensity"], "1.225")
+        self.assertEqual(row["Global_StrongWindThreshold"], "10")
+        self.assertEqual(row["Wake_AlphaMax"], "45")
+        self.assertEqual(row["SpeedReductionModelEvm_Resolution"], "0.5")
+        self.assertEqual(row["ExtremeWind_ReferenceSpeed"], "-1")
+        # pin：默认键存 'Maximum' 的两列落 int 0
+        self.assertEqual(row["Wake_SpeedReductionSuperpositionType"], "0")
+        self.assertEqual(row["Wake_AddedTurbulenceSuperpositionType"], "0")
+        self.assertEqual(row["Climatology_ElementWeightingNbNearestPoint"], "1")
+        self.assertEqual(row["ExtremeWind_ReferenceSpeed100Years"], "NULL")
+        # 表单默认：全不勾 + 密度 1.225
+        self.assertEqual(row["Global_ComputeWake"], "0")
+        self.assertEqual(row["Global_ComputeTemporalSynthesis"], "0")
+        self.assertEqual(row["Global_ComputeIec"], "1")
+        self.assertEqual(row["Global_ComputeExtremeWind"], "0")
+        self.assertTrue(any("dbo.Parameters" in c for c in fake.calls))
+
+
+class TestSeedPlan(unittest.TestCase):
+    def test_plan_shape(self):
+        result, _ = build()
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertEqual(plan.mode, "seed")
+        self.assertEqual(plan.synthesis_number, 2)   # 夹具里只有 1 个既有综合
+        self.assertEqual(plan.element_count, 4)
+        self.assertEqual(plan.surface_count, 1)
+        self.assertEqual(plan.cpm_count, 24)          # 11+11+1 点 + 1 表面区行
+        self.assertEqual(plan.cfd_count, 2)
+        self.assertEqual(plan.key_source_name, "综合1")
+        self.assertEqual(plan.reference_element_label, "M1")
+        self.assertIn("BEGIN TRANSACTION", plan.sql)
+        self.assertIn("COMMIT", plan.sql)
+        self.assertIn("WRAAnalysisLargeParkConfiguration", plan.rollback_sql)
+
+    def test_elements_come_from_configuration_with_mapped_discriminators(self):
+        result, _ = build()
+        rows = insert_of(result.data["plan_obj"].sql, "WRAAnalysisElements")
+        by_el = {r["Element_Id"].strip("N'"): r for r in rows}
+        self.assertEqual(by_el["EL-W1"]["Discriminator"], "N'MTDWRAAnalysisWTConfiguration'")
+        self.assertEqual(by_el["EL-M1"]["Discriminator"], "N'MTDWRAAnalysisElementConfiguration'")
+        self.assertEqual(by_el["EL-MAP"]["Discriminator"], "N'MTDWRAAnalysisMappingConfiguration'")
+        self.assertEqual(by_el["EL-M1"]["WindTurbineType_Id"], "NULL")
+        self.assertNotEqual(by_el["EL-W1"]["WindTurbineType_Id"], "NULL")
+        # 绘图元素指向自建表面区行
+        self.assertNotEqual(by_el["EL-MAP"]["SurfaceZone_Id"], "NULL")
+        self.assertEqual(by_el["EL-W1"]["SurfaceZone_Id"], "NULL")
+
+    def test_cpm_rows_borrow_keys_from_source_analysis(self):
+        result, _ = build()
+        plan = result.data["plan_obj"]
+        rows = insert_of(plan.sql, "WRAAnalysisComputationPointConfidenceMethod")
+        ids = [r["ComputationId"] for r in rows]
+        self.assertEqual(len(rows), 24)
+        for k in TURBINE_KEYS + TURBINE2_KEYS + [MAST_KEY]:
+            self.assertIn(k, ids)
+        surface = [r for r in rows if r["WRAAnalysisElement_Id"] == "NULL"]
+        self.assertEqual(len(surface), 1)
+        self.assertEqual(surface[0]["ComputationId"], "0")
+        self.assertEqual(surface[0]["IsNearest"], "0")
+        self.assertEqual(surface[0]["IsRadius"], "0")
+        for r in rows:
+            if r["WRAAnalysisElement_Id"] != "NULL":
+                self.assertEqual((r["IsNearest"], r["IsRadius"], r["Zone_Id"]), ("0", "0", "NULL"))
+
+    def test_builds_own_wind_turbine_snapshot_with_private_subtree(self):
+        result, _ = build()
+        sql = result.data["plan_obj"].sql
+        rows = insert_of(sql, "WRAWTType")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Name"], "N'WT-test'")
+        self.assertEqual(rows[0]["Version"], "N'Cp0.429'")
+        self.assertEqual(rows[0]["WindTurbineTypeId"], "N'%s'" % WT_ID)
+        self.assertEqual(rows[0]["IsRews"], "0")
+        self.assertEqual(rows[0]["TurbulenceIntensity"], "-100.0")
+        # 认证/设计/曲线集与曲线都落自己的 Id（服务端 SELECT 深拷贝）
+        self.assertIn("INSERT INTO dbo.WTTypeCertification", sql)
+        self.assertIn("INSERT INTO dbo.WTTypeDesign", sql)
+        self.assertIn("INSERT INTO dbo.WTTypeCurveCollection", sql)
+        self.assertIn("SELECT NEWID(), PersistedValues", sql)
+        cert_ids = [r["Certification_Id"] for r in rows]
+        self.assertNotIn("N'%s'" % CERT_ID, cert_ids)   # 不是直接引用库行
+
+    def test_large_park_defaults_and_climatology_config(self):
+        result, _ = build()
+        plan = result.data["plan_obj"]
+        lp = insert_of(plan.sql, "WRAAnalysisLargeParkConfiguration")[0]
+        self.assertEqual(lp["LargeParkParameters_Z0"], "0.05")
+        self.assertEqual(lp["LargeParkParameters_HMean"], "100")
+        self.assertEqual(lp["LargeParkParameters_Ibl1"], "0.05")
+        self.assertEqual(lp["LargeParkThrustCurve_Id"], "NULL")
+        # 非 ASCII 文本必须走 ASCII 安全的 hex 字面量（sqlcmd stdin 代码页问题）
+        self.assertNotIn("N'场区 1'", plan.sql)
+        self.assertIn("0X3A573A5320003100", lp["LargeParkParameters_Name"].upper())
+        cc = insert_of(plan.sql, "WRAAnalysisClimatologyConfiguration")[0]
+        self.assertEqual(cc["ComputationId"], MAST_KEY)
+        self.assertEqual(cc["SelectedHeight"], "80.0")
+        self.assertEqual(cc["UseTurbulence"], "0")
+        self.assertEqual(cc["AlphaSigmaCoefficient"], "NULL")
+
+    def test_temporal_flag_adds_link_row(self):
+        result, _ = build(seed_spec(compute_temporal=True))
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertTrue(plan.temporal)
+        self.assertIn("INSERT INTO dbo.WRAAnalysis_TemporalClimatology", plan.sql)
+        self.assertEqual(insert_of(plan.sql, "WRAAnalysisParameters")[0]
+                         ["Global_ComputeTemporalSynthesis"], "1")
+
+    def test_seed_never_reads_source_analysis_content(self):
+        """只借键：不读源参数行、不读源元素快照内容、不读源气象配置行。"""
+        result, fake = build()
+        self.assertTrue(result.ok, result.message)
+        src = SRC_A
+        forbidden = [
+            "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id=N'%s'" % src,
+            "FROM dbo.WRAAnalysis WHERE Id=N'%s'" % src,
+            "FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id=N'%s'" % src,
+            "FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id=",
+        ]
+        for sql in fake.calls:
+            for needle in forbidden:
+                self.assertNotIn(needle, sql, sql[:200])
+
+    def test_extreme_wind_reference_pair(self):
+        default = build()[0].data["plan_obj"]
+        wra = insert_of(default.sql, "WRAAnalysis")[0]
+        self.assertEqual(wra["ExtremeWindReference_Id"], "NULL")
+        self.assertEqual(wra["ExtremeWindReferencePointId"], "0")
+        on = build(seed_spec(extreme_wind_reference="M1"))[0]
+        self.assertTrue(on.ok, on.message)
+        wra = insert_of(on.data["plan_obj"].sql, "WRAAnalysis")[0]
+        self.assertEqual(wra["ExtremeWindReference_Id"], "N'EL-M1'")
+        self.assertEqual(wra["ExtremeWindReferencePointId"], MAST_KEY)
+
+
+class TestSeedFailClosed(unittest.TestCase):
+    def test_zero_analysis_case_is_precondition_with_probes(self):
+        res, _ = build(rules={"ORDER BY a.SynthesisNumber": []})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertEqual(res.exit_code(), 7)
+        self.assertIn("没有任何既有综合", res.message)
+        self.assertIn("SetElement", res.message)      # 两条 probe 之一
+        self.assertIn("GUI", res.message)
+
+    def test_missing_key_for_element_is_precondition(self):
+        rows = [r for r in _key_rows() if r[0] != "EL-W2"]
+        res, _ = build(rules={"CONVERT(varchar(20), c.ComputationId)": rows})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("W2", res.message)
+
+    def test_unknown_computation_id_from_is_input(self):
+        res, _ = build(seed_spec(computation_id_from="综合99"))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        self.assertIn("--computation-id-from 综合99", res.message)
+        self.assertIn("综合1", res.message)
+
+    def test_selected_height_outside_climatology_heights_is_input(self):
+        res, _ = build(seed_spec(height=100.0))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        self.assertIn("100.0", res.message)
+        self.assertIn("80.0", res.message)
+
+    def test_height_defaults_to_single_climatology_height(self):
+        res, _ = build(seed_spec(height=None))
+        self.assertTrue(res.ok, res.message)
+        cc = insert_of(res.data["plan_obj"].sql, "WRAAnalysisClimatologyConfiguration")[0]
+        self.assertEqual(cc["SelectedHeight"], "80.0")
+
+    def test_dangling_turbine_subobject_is_precondition(self):
+        res, _ = build(rules={
+            "SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id=": [["0"]]})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("dangling", res.message)
+
+    def test_unknown_config_element_discriminator_is_input(self):
+        res, _ = build(rules={
+            "FROM dbo.Configuration_Element WHERE ConfigurationId=": [["1"]],
+            "FROM dbo.Configuration_Element ce JOIN dbo.Elements":
+                [["EL-X", "X", "MTDElementUnknown"]]})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        self.assertIn("不在综合快照映射内", res.message)
+
+    def test_seed_requires_reference_climatology(self):
+        issues = si.SynthesisSpec(site="DEMO", seed=True).validate()
+        self.assertTrue(any("--reference-climatology" in i.message for i in issues))
+        self.assertEqual(si.SynthesisSpec(site="DEMO", seed=True,
+                                          reference_climatology="x").validate(), [])
+
+    def test_seed_and_clone_from_are_exclusive(self):
+        issues = seed_spec(clone_from="综合1").validate()
+        self.assertTrue(any("互斥" in i.message for i in issues))
+
+    def test_seed_only_flags_rejected_on_clone_path(self):
+        issues = si.SynthesisSpec(site="DEMO", computation_id_from="综合1").validate()
+        self.assertTrue(any("只在 --seed 下有效" in i.message for i in issues))
+
+
+class TestSeedCliAndRun(unittest.TestCase):
+    def test_parser_defaults(self):
+        p = si._build_parser()
+        args = p.parse_args(["--site", "DEMO", "--db", DB_OK])
+        self.assertFalse(args.seed)
+        self.assertEqual(args.density, 1.225)
+        self.assertEqual(args.large_park_z0, 0.05)
+        self.assertIsNone(args.reference_climatology)
+        self.assertIsNone(args.computation_id_from)
+
+    def test_parser_seed_flags(self):
+        p = si._build_parser()
+        args = p.parse_args(["--site", "DEMO", "--db", DB_OK, "--seed",
+                             "--reference-climatology", "testMESO", "--height", "80",
+                             "--computation-id-from", "综合1", "--large-park-z0", "0.1",
+                             "--compute-wake", "--compute-temporal"])
+        spec = si.SynthesisSpec(
+            site=args.site, seed=args.seed, reference_climatology=args.reference_climatology,
+            height=args.height, computation_id_from=args.computation_id_from,
+            large_park_z0=args.large_park_z0, compute_wake=args.compute_wake,
+            compute_temporal=args.compute_temporal)
+        self.assertEqual(spec.validate(), [])
+        self.assertEqual(spec.large_park_z0, 0.1)
+
+    def test_dry_run_does_not_touch_database(self):
+        fake = FakeSeedDb()
+        with fake, mock.patch.object(mw, "_run_sql") as run_sql:
+            result = si.run(seed_spec(), DB_OK, apply=False,
+                            out_dir=Path(tempfile.gettempdir()) / "mup_seed_test")
+        self.assertTrue(result.ok, result.message)
+        run_sql.assert_not_called()
+        self.assertTrue((Path(result.data["out_dir"]) / "apply.sql").exists())
+        self.assertTrue((Path(result.data["out_dir"]) / "rollback.sql").exists())
+
+    def test_apply_refuses_prod_db(self):
+        with mock.patch.object(mw, "_run_sql") as run_sql:
+            result = si.run(seed_spec(), "MUPLocalDb", apply=True)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.DB_GUARD)
+        run_sql.assert_not_called()
+
+    def test_apply_rolls_back_when_seed_verify_fails(self):
+        result, _ = build()
+        plan = result.data["plan_obj"]
+        failed = mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致",
+                                 data={"failed": ["cpm_keys_match_source"]})
+        with mock.patch.object(mw, "_run_sql",
+                               side_effect=[(True, "applied", None), (True, "rb", None)]) as rs, \
+                mock.patch.object(si, "_verify", return_value=failed):
+            out = si.apply_plan(DB_OK, plan)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, mw.ImportCode.VERIFY)
+        self.assertIn("已自动回滚", out.message)
+        rs.assert_any_call(DB_OK, plan.rollback_sql)
+
+
+if __name__ == "__main__":
+    unittest.main()
