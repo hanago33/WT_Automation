@@ -264,8 +264,12 @@ class TestGateConvergenceTwoChannels(unittest.TestCase):
         self.assertEqual(out["diagnostics"]["resultAttribution"], "case_guid", out)
         self.assertIn("文件面前缀命中", out["reason"])
 
-    def test_db_fingerprint_channel_unblocks_named_mode_without_file_hits(self):
-        """文件面一个都没命中（id 空间对不上），但 DB 侧 9 族齐套 → 完成并写明走了哪条面。"""
+    def test_db_fingerprint_alone_never_unblocks_without_file_hits(self):
+        """2026-11-05 把关裁决：文件面零命中时，DB 侧 9 族齐套**不得**把门抬过 → timeout。
+
+        （A 版曾因 `file_hits or db_ready is True` 放行，被审计判为缺陷；此处改为断言
+        完成门仍卡死，DB 指纹只作交叉校验、绝不成为放行通道。）
+        """
         clock = mw.FakeClock(1000.0)
         scan = mw.make_scan(result_files={})
         asked = []
@@ -275,11 +279,10 @@ class TestGateConvergenceTwoChannels(unittest.TestCase):
             return True
         w = self._watcher(scan, clock, result_probe=_probe)
         out = run_to_terminal(w)
-        self.assertEqual(out["status"], "completed", out)
+        self.assertNotEqual(out["status"], "completed", out)
         self.assertEqual(asked[0], 7)
-        self.assertEqual(out["diagnostics"]["resultChannels"]["7"],
-                         "db_family_fingerprint", out)
-        self.assertIn("DB 侧 9 族登记齐套", out["reason"])
+        self.assertEqual(out["diagnostics"]["resultChannels"]["7"], "none", out)
+        self.assertNotIn("文件面前缀命中", out["reason"])
         self.assertEqual(out["diagnostics"]["dbFingerprint"]["expectedFamilies"], 9)
         self.assertTrue(out["diagnostics"]["dbFingerprint"]["queried"])
 
@@ -414,24 +417,44 @@ class TestGateWiringPassThrough(unittest.TestCase):
         self.assertTrue(frame["exportAllowed"], frame)
         self.assertEqual(frame["diagnostics"]["resultAttribution"], "case_guid", frame)
 
-    def test_gate_wait_cfd_completes_through_db_channel(self):
-        """端到端：真实命名 + 无前缀命中 + DB 指纹齐套 ⇒ wait_cfd 判 completed。"""
+    def test_gate_wait_cfd_never_completes_through_db_fingerprint_alone(self):
+        """2026-11-05 把关裁决：无文件面命中时，DB 指纹齐套不得让 wait_cfd 判 completed。"""
         import mup_completion
 
         asked = []
         gate, scan, clock = self._gate(result_probe=lambda cid: asked.append(cid) or True)
-        # 只放真实命名的结果件（数字前缀一个都没有）：老实现这里必然 timeout
+        # 只放真实命名的结果件（数字前缀一个都没有）：文件面前缀零命中，
+        # 老 bug（A 版 `or db_ready` ）会凭 DB 齐套放行；审核纠正后必须仍 timeout。
         for index, name in enumerate(GOLDEN_RESULT_NAMES):
             scan.state[RES][name] = (40 + index, 500.0)   # 基线内旧件，不算新增
         frame = gate.wait_cfd(7, send_wall=900.0, timeout_seconds=40.0,
                               result_sig_stable=0)
-        self.assertTrue(asked, "result_probe 没有透传到判定环")
-        self.assertEqual(frame["status"], "completed", frame)
-        self.assertTrue(frame["exportAllowed"], frame)
-        self.assertIn("DB 侧 9 族登记齐套", frame["reason"])
+        self.assertTrue(asked, "result_probe 仍应透传（只读交叉校验）到判定环")
+        self.assertEqual(frame["status"], "timeout", frame)
+        self.assertFalse(frame["ok"], frame)
+        self.assertFalse(frame["exportAllowed"], frame)
         self.assertEqual(frame["newResults"], [], frame)
         self.assertEqual(gate.case_prefix, "")
         self.assertIsNone(frame["diagnostics"]["casePrefix"])
+
+    def test_gate_wait_cfd_attaches_db_crosscheck_on_case_prefix_completion(self):
+        """端到端：真实命名 + Case GUID 前缀命中 ⇒ completed，且 DB 指纹附上交叉校验标签。
+
+        2026-11-05 把关裁决：文件面完成时，DB 指纹**应**作为只读交叉校验打入帧，
+        带 gateUse="cross-check-only" 与 pendingRealCompute=True，但绝不夺门。
+        """
+        gate, _scan, _clock = self._gate(
+            fresh_names=GOLDEN_RESULT_NAMES, case_prefix=CASE_GUID,
+            result_probe=lambda cid: True)
+        frame = gate.wait_cfd(7, send_wall=900.0, timeout_seconds=60.0,
+                              result_sig_stable=0)
+        self.assertEqual(frame["status"], "completed", frame)
+        self.assertTrue(frame["exportAllowed"], frame)
+        self.assertEqual(frame["diagnostics"]["resultAttribution"], "case_guid", frame)
+        cross = frame["diagnostics"].get("dbCrossCheck") or {}
+        self.assertEqual(cross.get("gateUse"), "cross-check-only", frame)
+        self.assertTrue(cross.get("pendingRealCompute"), frame)
+        self.assertTrue(cross.get("available"), frame)
 
     def test_module_level_helper_exposes_the_new_channels(self):
         import inspect

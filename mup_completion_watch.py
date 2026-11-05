@@ -183,9 +183,13 @@ from mup_vault_names import (  # noqa: E402  (导入位置跟随既有分区，�
     cfd_result_attribution,
 )
 
-# 结果登记（七态门条件 3）的两条观测通道。文件面前缀是**猜测**（真实命名前缀是
-# Cases.Id，不是进程内数字计数器），DB 面 `CFDResultFiles × Files.Discriminator`
-# 的 9 族齐套是**登记事实**；两条都允许满足条件 3，但谁满足了必须可归因（见 resultChannel）。
+# 结果登记（七态门条件 3）的观测通道。2026-11-05 把关裁决后，**只有文件面**是完成通道：
+# · 文件面前缀是**猜测**（真实命名前缀是 Cases.Id，不是进程内数字计数器）；命中即满足
+#   条件 3，须可归因（case_guid / cfd_counter，见 resultChannel/resultAttribution）。
+# · DB 面 `CFDResultFiles × Files.Discriminator` 的 9 族齐套是**登记事实**，但「9 行=算完」
+#   尚未真算证实，故**只做只读交叉校验**（见 dbCrossCheck / _run_db_crosscheck），
+#   **绝不**参与 completed_conditions、**绝不**放行/夺取文件面判定。
+# RESULT_CHANNEL_DB 常量仅作历史说明性保留（不再有代码产出该通道值）。
 RESULT_CHANNEL_FILE = "file_prefix"
 RESULT_CHANNEL_DB = "db_family_fingerprint"
 RESULT_CHANNEL_NONE = "none"
@@ -363,9 +367,15 @@ class MupCompletionWatcher(_WatcherBase):
         #     此时回落到文件面，与改动前一致。判定环自己**永不连库**（红线不变），
         #     连不连由调用方决定，所以这里是注入而不是 import。
         self.case_prefix = str(case_prefix).strip() if case_prefix else ""
+        # result_probe（可选的 DB 侧 9 族指纹）—— 2026-11-05 把关纠正后**只做交叉校验**：
+        #   · 它只回答「这个 CFD 的 CFDResultFiles 是否 9 族齐套」（True/False/None）；
+        #   · **永不**参与 completed_conditions 的布尔运算、**永不**放行/夺取文件面判定；
+        #   · 只在文件面已判 completed 后由 `_run_db_crosscheck()` 问一次，进 `dbCrossCheck`
+        #     诊断帧。None = 判不了（不连库/DB 不可达），此时不记、不改判据。
         self.result_probe = result_probe if callable(result_probe) else None
         self._db_ready = {}          # cid key -> True/False（探针明确答案才记，None 不记）
         self._probe_errors = []      # 探针自身失败原因（只进 diagnostics，不改判据）
+        self._db_cross = None        # 只读指纹交叉校验（终态前算一次；None = 未算/不可算）
         self.cfd_ids = tuple(cfd_ids or ())
         # expected_ids: {cfdId: set(期望结果名家族前缀)}；None/空 = 增量发现模式。
         self.expected_ids = dict(expected_ids or {})
@@ -402,6 +412,9 @@ class MupCompletionWatcher(_WatcherBase):
     def _db_result_ready(self, cid):
         """问一次 DB 指纹：True/False 记下来复用，None（判不了）不记、不改判据。
 
+        2026-11-05 把关纠正后，本方法**只供交叉校验诊断**使用（见 `_run_db_crosscheck`），
+        返回值不再参与 `id_ok`/`res_ok`/`completed_conditions` 的任何布尔运算：
+        文件面已判完成时它负责「交叉印证」；文件面没判完成时它既不能抬门也不能落门。
         探针自己炸了不折算成 False —— 「连不上」和「没登记齐」是两件事，前者只进
         diagnostics.probeErrors，让调度去看库，而不是把一轮好端端的计算判死。
         """
@@ -427,12 +440,72 @@ class MupCompletionWatcher(_WatcherBase):
         return ready
 
     def _result_channel(self, cid, file_hits):
-        """条件 3 到底是被哪条通道满足的（completed 的 reason 要能复盘）。"""
+        """条件 3 到底是被哪条通道满足的（completed 的 reason 要能复盘）。
+
+        2026-11-05 把关纠正后**只有文件面**是完成通道：DB 指纹不再作为放行通道，
+        所以这里恒为 file_prefix（文件面命中）或 none（未命中）。删除后的 DB 通道
+        常量分支保留注释，避免把「DB 齐套」误当完成通道。
+        """
         if file_hits:
             return RESULT_CHANNEL_FILE
-        if self._db_result_ready(cid) is True:
-            return RESULT_CHANNEL_DB
         return RESULT_CHANNEL_NONE
+
+    def _run_db_crosscheck(self, per_cid):
+        """只读 DB 指纹**交叉校验**（每 CFD 9 具名族）—— 只进诊断帧，永不参与门。
+
+        2026-11-05 把关裁决（A×B 合并）：DB 指纹在 A 版曾被写成 `file_hits or db_ready`
+        的并列放行通道，被审计判为缺陷。「9 行 = 算完」是否成立尚未真算证实，因此：
+          · 只在文件面已完成（completed_conditions）后问一次，避免每轮查库；
+          · 它不参与 completed_conditions 的布尔运算，也不改 ok/status；
+          · out 强制带 `gateUse="cross-check-only"` 与 `pendingRealCompute=True`，
+            标签不随注入实现漂移（对照 B 版 `_run_db_crosscheck` 写法 §3）。
+        result_probe 由接线层注入（查 SQL 的东西不许进本模块，静态红线：判定环零外部依赖）。
+        """
+        try:
+            data = self._db_crosscheck_verdict(per_cid)
+        except Exception as exc:  # noqa: BLE001 - 观测面失败只降级
+            return {"available": False, "reason": "交叉校验失败：%s" % exc}
+        if data is None:
+            return {"available": False, "reason": "无只读指纹探针（未接线）"}
+        if not isinstance(data, dict):
+            return {"available": False, "reason": "交叉校验返回值不可解释"}
+        out = dict(data)
+        out.setdefault("available", False)
+        # 诚实标注不随注入实现漂移：交叉校验永远不是门，且「9 行=算完」永远待真算。
+        out["gateUse"] = "cross-check-only"
+        out["pendingRealCompute"] = True
+        out.setdefault("source", "db:CFDResultFiles")
+        return out
+
+    def _db_crosscheck_verdict(self, per_cid):
+        """把 per-CFD 的只读 9 族指纹收敛成一个交叉校验判词（不改变任何门判定）。
+
+        以 `case_prefix`（Case GUID）为归因聚合：logout 数字 id ↔ CFD.Id 映射 Unknown，
+        所以这里不做 per-cfdId 对齐，只报本 Case 名下 9 族齐套的 CFD 计数与 agrees 语义。
+        探针失败 / 未接线 → None（= unknown，不折算成 False）。
+        """
+        if self.result_probe is None or not self.case_prefix:
+            return None
+        prefix = str(self.case_prefix).strip()
+        total = 0
+        complete = 0
+        asked = []
+        for cid in list(self.expected_ids or ()) or list(self.cfd_ids or ()):
+            verdict = self._db_result_ready(cid)
+            asked.append(str(cid))
+            if verdict is True:
+                complete += 1
+            if verdict is not None:
+                total += 1
+        return {
+            "available": True,
+            "casePrefix": prefix,
+            "asked": asked,
+            "perCidReadyCount": total,
+            "completeCfdCount": complete,
+            "totalCfdCount": len(asked),
+            "agrees": bool(complete) if total else None,
+        }
 
     def _result_attribution(self):
         """文件面这一帧是按哪套 id 空间收窄的（只报事实，不作判据）。
@@ -451,9 +524,9 @@ class MupCompletionWatcher(_WatcherBase):
     def _channel_summary(self, per_cid):
         """把「条件 3 靠哪条通道满足」写成一句可复盘的话（completed 的 reason 里必须带）。
 
-        只报 completed 不报通道，就等于把「数字前缀命中」与「DB 9 族齐套」两种成因压成
-        同一个词 —— 后者在真实命名下本不可能由文件面给出，事后无法分辨是门判对了还是
-        走的是另一面。
+        2026-11-05 把关裁决后条件 3 **只以文件面为完成通道**：数字前缀命中或 Case GUID
+        前缀命中，都归于文件面（RESULT_CHANNEL_FILE）。DB 9 族指纹已降为只读交叉校验，
+        不再是被判完成的通道（RESULT_CHANNEL_DB 常量仅作说明性保留，不再产出）。
         """
         channels = {}
         for key, frame in (per_cid or {}).items():
@@ -463,9 +536,6 @@ class MupCompletionWatcher(_WatcherBase):
         if channels.get(RESULT_CHANNEL_FILE):
             parts.append("文件面前缀命中 cfdId={}".format(
                 ",".join(sorted(channels[RESULT_CHANNEL_FILE]))))
-        if channels.get(RESULT_CHANNEL_DB):
-            parts.append("DB 侧 {} 族登记齐套 cfdId={}（文件面前缀未命中，走交叉校验通道）".format(
-                CFD_RESULT_FAMILY_COUNT, ",".join(sorted(channels[RESULT_CHANNEL_DB]))))
         return "；".join(parts) or ("归因 {}".format(self._result_attribution()))
 
     # -- 新鲜性（C1/C8：基线增量 + mtime 时间下界） -----------------------
@@ -626,22 +696,25 @@ class MupCompletionWatcher(_WatcherBase):
                 else:
                     growing.append(name)
             matched = sorted(r for r in self._new_results if self._matches_result(r, cid))
-            # 条件 3 的两条通道：文件面前缀命中（主通道）；DB 侧 9 族登记指纹（交叉印证）。
-            # DB 指纹**不能单独**放行：logout 新鲜+稳定（条件 1/2）仍是硬合取项。
-            db_ready = self._db_result_ready(cid)
+            # 条件 3 的判定：**只以文件面前缀命中为准**（2026-11-05 把关裁决，去掉 A 版
+            # 的 `or db_ready is True` 旁路）。DB 侧 9 族指纹不再参与完成判定——
+            # 探针失败/不齐套不阻断"文件面已判完成"，探针成功也不能在缺文件时把门抬过；
+            # 它只由 `_run_db_crosscheck()` 在 completed 后做只读交叉校验（见 dbCrossCheck）。
             file_hits = len(matched) >= self.cfg.min_new_results
             per_cid[key] = {"appeared": appeared, "stable": stable,
                             "growing": growing, "newResults": matched,
-                            "dbFingerprintReady": db_ready,
+                            "dbFingerprintReady": self._db_result_ready(cid),
                             "resultChannel": self._result_channel(cid, file_hits)}
-            # named 期望模式：required id 必须出现 + 稳定 + 结果达 min_new_results。
+            # named 期望模式：required id 必须出现 + 稳定 + 文件面结果达 min_new_results。
             if _id_key(cid) in required_keys:
-                id_ok = bool(stable) and (file_hits or db_ready is True)
+                id_ok = bool(stable) and file_hits
                 if not id_ok:
                     all_expected_ok = False
                     missing_expected.append(str(cid))
 
         # 结果签名稳定：每个 required id 的目标前缀签名都要稳定（C4 per-id）。
+        # 2026-11-05：删除 `if self._db_result_ready(cid) is True: continue` 旁路——
+        # DB 指纹不得在文件面前缀假设落空时放行完成，超时归因由回溯日志解释。
         res_ok = True
         if required_ids:
             for cid in required_ids:
@@ -658,14 +731,17 @@ class MupCompletionWatcher(_WatcherBase):
                     if len(matched) >= self.cfg.min_new_results \
                             and stab >= self.cfg.results_stable_polls:
                         continue
-                if self._db_result_ready(cid) is True:
-                    continue     # DB 登记指纹齐套：文件面前缀假设落空时不再永远 timeout
                 res_ok = False
 
         delta_done = all_expected_ok and res_ok
         # C2/C3：增量模式（无期望集合）永不判完成 —— 只做发现，无"完成"权。
         has_expected = bool(self.expected_ids)
         completed_conditions = (has_expected and all_expected_ok and res_ok)
+        # 只读 DB 指纹交叉校验：**只在文件面已判完成时**算一次（对照 B 版 §3 写法），
+        # 避免每轮查库。它不参与 completed_conditions，也不改 ok/status
+        # （⛔「9 族=算完」待真算证实，见 `_db_crosscheck_verdict` / `dbCrossCheck`）。
+        if completed_conditions and self.result_probe is not None and self._db_cross is None:
+            self._db_cross = self._run_db_crosscheck(per_cid)
         stalled = (self._any_signal
                    and (now_mono - self.last_activity) >= self.cfg.stall_seconds)
 
@@ -692,9 +768,12 @@ class MupCompletionWatcher(_WatcherBase):
             "resultChannels": {key: value.get("resultChannel")
                                for key, value in per_cid.items()},
             "resultAttribution": self._result_attribution(),
+            # 只读 DB 指纹交叉校验面（2026-11-05）—— 只进诊断，绝不参与 completed_conditions。
+            # 仅 completed 后由 `_run_db_crosscheck()` 填一次；缺省 None（未接线/未完成）。
             "dbFingerprint": {"expectedFamilies": CFD_RESULT_FAMILY_COUNT,
                               "ready": dict(self._db_ready),
-                              "queried": self.result_probe is not None},
+                              "queried": self.result_probe is not None,
+                              "crossCheck": self._db_cross or None},
             "probeErrors": list(self._probe_errors),
             "casePrefix": self.case_prefix or None,
         }
@@ -762,10 +841,10 @@ class MupCompletionWatcher(_WatcherBase):
                 detail = ("全程未见到任何信号，可能根本没起算" if not_started
                           else "见过信号但期望集合未满")
                 if self.result_probe is not None or self.case_prefix:
-                    detail += ("；结果登记通道={}，归因={}，DB 齐套={}，探针失败={}".format(
+                    detail += ("；结果登记通道={}，归因={}，DB 交叉{}/探针失败={}".format(
                         self._channel_summary(per_cid) or RESULT_CHANNEL_NONE,
                         self._result_attribution(),
-                        sorted(self._db_ready) or "未齐/未问",
+                        "齐" if dict(self._db_ready) else "未齐/未问",
                         len(self._probe_errors)))
                 result["reason"] = ("超时未完成（%s）" % detail)
             result["threeState"] = three_state_of(result["status"])
@@ -820,6 +899,9 @@ class MupCompletionWatcher(_WatcherBase):
             ],
             "newResults": sorted(self._new_results),
             "newResultsCount": len(self._new_results),
+            # 只读 DB 指纹交叉校验（2026-11-05 把关裁决）：仅在文件面 completed 后算一次，
+            # 带 gateUse="cross-check-only" / pendingRealCompute=True 标签，绝不参与门。
+            "dbCrossCheck": self._db_cross or {},
             "elapsedSeconds": round(elapsed, 3),
             "pollCount": self.polls,
             "vaultRoot": self.vault_root,

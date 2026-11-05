@@ -335,6 +335,10 @@ class CompletionGate(object):
                 "dbFingerprint": dict(diagnostics.get("dbFingerprint") or {}),
                 "probeErrors": list(diagnostics.get("probeErrors") or ()),
                 "casePrefix": diagnostics.get("casePrefix"),
+                # 只读 DB 指纹交叉校验（2026-11-05 把关裁决：cross-check-only）。
+                # 绝不参与 ok/status 判定，仅文件面 declared completed 后算一次；
+                # 含 gateUse="cross-check-only" 与 pendingRealCompute=True 标签。
+                "dbCrossCheck": dict(frame.get("dbCrossCheck") or {}),
             })
 
     # -- 综合 ----------------------------------------------------------

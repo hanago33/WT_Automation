@@ -1082,6 +1082,13 @@ def probe_case_result_families(db: str, case_id: str) -> mw.ImportResult:
     """
     if not str(case_id or "").strip():
         return mw.ImportResult(False, mw.ImportCode.INPUT, "Case Id 为空，无法做结果登记探针")
+    # GUID 白名单（对照 B 版 mup_cfd_fingerprint.build_sql 的 CASE_GUID_RE）：case_id 即
+    # 完成门的 `case_prefix`，来自 DB/命令行名单，必须按标准 GUID 白名单校验后才拼 SQL。
+    # `mw._sql_literal` 只做引号转义，不构成完整白名单；这里在边界上收紧到同等的防注入严格度。
+    # （确实非 GUID 时是「非法输入」，不按查询失败处理，也不让可疑串进 WHERE。）
+    if not mup_vault_names.is_guid(case_id):
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               "Case Id 不是标准 GUID，拒绝做结果登记探针")
     try:
         rows = mw._query_rows(db, _RESULT_FAMILY_BY_CASE_SQL % (
             mw._sql_literal(case_id), mw._sql_literal(DISC_COMPUTATION)))
