@@ -19,8 +19,9 @@ Sites/Cases/Configurations **没有任何指向 Projects 的外键**，Sites 也
 件事互相独立。生产金样 2 Sites + 2 Cases + 0 Projects 全链可跑即是直证。因此：
 
   · 本接口只写 dbo.Projects 一行，不建 Sites/Cases/Configurations
-    （那是 mup_site_import 的写面，chain_manifest.project 的 outputProbe
-    site_case_rows 由它负责）；
+    （那是 mup_site_import 的写面；P3-3 板块归属裁定后 chain_manifest 的
+    project 板块 outputProbe=复合探针 project_output_rows，project_rows 成员由
+    本接口负责，site_case_rows 成员仍归 mup_site_import）；
   · 反向亦然：mup_site_import 不写 Projects（其文档字符串已声明）。
 
 设计
@@ -50,6 +51,24 @@ __all__ = ["ProjectSpec", "ProjectPlan", "build_plan", "apply_plan", "run", "mai
 DEFAULT_ACCESS = 0  # dbo.Projects.Access 列默认约束 DF__Projects__Access = ((0))
 # Projects 的两个下游子表：外键 ON DELETE NO_ACTION，--replace 时必须先确认无从属行。
 _CHILD_TABLES = ("ProjectDocuments", "ProjectLinkItem")
+
+
+def _sql_text(value: Optional[str]) -> str:
+    """文本字面量（代码页无关）：ASCII 走 mw._sql_literal（N'...'），非 ASCII 走
+    UTF-16LE hex + CONVERT（synthesis 同款，2026-11-06 P3 收口引入）。
+
+    为什么绕开 N'...' 直写：mw._run_sql 把脚本按 UTF-8 字节喂 sqlcmd stdin，sqlcmd
+    按控制台代码页（中文 Windows=GBK）解释——非 ASCII 的 N'中文' 会静默乱码落库
+    （mup_synthesis_import._sql_text 记录的实测：CP=936 时 N'综合6' 落库成乱码）。
+    hex 形式是纯 ASCII，与代码页无关；读回侧 -f 65001 正常解码，不受影响。
+    工程名是用户可输中文的列，落库与查重两侧都必须走这里。
+    """
+    if value is None:
+        return "NULL"
+    text = str(value)
+    if all(ord(ch) < 128 for ch in text):
+        return mw._sql_literal(text)
+    return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
 
 
 @dataclass
@@ -91,7 +110,7 @@ class ProjectPlan:
         }
 
 
-def _child_row_counts(db: str, project_id: str) -> dict[str, int]:
+def _child_row_counts(db: str, project_id: str) -> Optional[dict[str, int]]:
     # 只统计直接挡在 DELETE 前面的两个子表（NO_ACTION 外键）。
     lit = mw._sql_literal
     sql = ";".join(
@@ -99,11 +118,14 @@ def _child_row_counts(db: str, project_id: str) -> dict[str, int]:
         for table in _CHILD_TABLES) + ";"
     rows = mw._query_rows(db, sql)
     if len(rows) < len(_CHILD_TABLES):
-        return {}
+        # 短读（P3-1）：读通道少回了行（如某子表查询被中间层吞掉）——判不了从属。
+        # 返 None 走 fail-closed；旧行为返 {} 会被当成「无从属」放行 --replace 删库。
+        return None
     try:
         return {table: int(row[0]) for table, row in zip(_CHILD_TABLES, rows)}
     except (ValueError, IndexError):
-        return {}
+        # 计数不可解（非计数形状/行错位）：同样 fail-closed，不得当成「无从属」。
+        return None
 
 
 def _child_blockers(db: str, project_id: str) -> mw.ImportResult:
@@ -111,6 +133,12 @@ def _child_blockers(db: str, project_id: str) -> mw.ImportResult:
         counts = _child_row_counts(db, project_id)
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法检查工程从属数据: {exc}")
+    if counts is None:
+        return mw.ImportResult(
+            False, mw.ImportCode.DB_GUARD,
+            "--replace 拒绝执行：从属行计数短读/不可解（ProjectDocuments/ProjectLinkItem "
+            "返回行数不足或不是计数），无法证明无从属数据——fail-closed；"
+            "请人工核对该工程从属表后重试")
     blockers = {k: v for k, v in counts.items() if v}
     if blockers:
         return mw.ImportResult(
@@ -129,7 +157,7 @@ def build_plan(spec: ProjectSpec, db: str, owner_id: Optional[str] = None,
 
     try:
         existing = mw._query_rows(
-            db, f"SELECT Id FROM dbo.Projects WHERE Name={mw._sql_literal(spec.name)};")
+            db, f"SELECT Id FROM dbo.Projects WHERE Name={_sql_text(spec.name)};")
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
     if existing and not replace:
@@ -148,13 +176,21 @@ def build_plan(spec: ProjectSpec, db: str, owner_id: Optional[str] = None,
         allowed = _child_blockers(db, old_project)
         if not allowed.ok:
             return allowed
+        # P3-2 TOCTOU：build_plan 测得的「0 从属」只代表计划时刻，apply 用的是另一条
+        # 连接。每条子表 DELETE 前在**同一事务内**二次断言：从属行若在两次连接之间出现
+        # （TOCTOU 窗口），THROW 终止批，XACT_ABORT + 未 COMMIT 的连接关闭把事务整体
+        # 回滚——不会先删掉「计划时还不存在」的从属数据，也不会留下半删状态。
         for table in _CHILD_TABLES:
+            stmts.append(
+                f"IF EXISTS (SELECT 1 FROM dbo.{table} WHERE Project_Id={lit(old_project)}) "
+                f"BEGIN; THROW 51000, 'replace 事务内复核失败: dbo.{table} 从属数据在计划后出现"
+                f"（NO_ACTION 外键），整体回滚', 1; END;")
             stmts.append(f"DELETE FROM dbo.{table} WHERE Project_Id={lit(old_project)};")
         stmts.append(f"DELETE FROM dbo.Projects WHERE Id={lit(old_project)};")
     stmts.append(
         "INSERT INTO dbo.Projects (Id,Name,Latitude,Longitude,CreationDate,ModificationDate,"
         "CreatorId,OwnerId,Access) VALUES ("
-        f"{lit(project_id)},{lit(spec.name)},{float(spec.latitude)},{float(spec.longitude)},"
+        f"{lit(project_id)},{_sql_text(spec.name)},{float(spec.latitude)},{float(spec.longitude)},"
         f"SYSDATETIME(),SYSDATETIME(),{lit(resolved_owner)},{lit(resolved_owner)},"
         f"{int(spec.access_level)});"
     )

@@ -3,7 +3,7 @@
 
 定位（2026-11-05 config-form survey §3.2①②③⑤ + zcode 蓝图 §3.2/§3.3）
 --------------------------------------------------------------
-用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有 8 接口 CLI** →
+用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有 9 接口 CLI** →
 每步用 chain_manifest 的 readyProbe/outputProbe 做就绪闸 → 汇总 manifest。
 
 三条铁律（编排器自身的红线，先于各接口闸门）：
@@ -24,6 +24,8 @@
   manifest 逆序执行；编排器不假装原子，也不替接口回滚。
 
 sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）：
+  project   → mup_project_import    （project 板块：dbo.Projects 单行工程容器；
+                                     P3-3 板块归属裁定，串最前）
   site      → mup_site_import       （project 板块：Sites+Cases+Configurations）
   terrain   → mup_terrain_import    （--mount-stream 站点挂载 或 --tif 全局库）
   weather   → mup_weather_import    （tim/tim-from/TI/TISD）
@@ -55,6 +57,9 @@ MANIFEST_PATH = BASE_DIR / "chain_manifest.json"
 # 探针名直接取 PROBES 键（owner 仍是 mup_section_readiness，不新增抽象）。
 CHAIN: list[tuple[str, Optional[str], str]] = [
     # (sheet, manifest 板块键(或 None), 该步写后 outputProbe 探针名)
+    # P3-3 板块归属裁定：Projects 行（工程容器）与 Sites/Cases 行是同一 GUI「创建一个
+    # 新建模」会话里的两件独立库事——project 步串最前先建容器，site 步照旧建站点。
+    ("project", "project", "project_rows"),
     ("site", "project", "site_case_rows"),
     ("terrain", "terrain", "terrain_geodata_rows"),
     ("weather", "weather", "weather_climatology_rows"),
@@ -82,6 +87,15 @@ def _col(ctype: str, required: bool = False, choices: Optional[tuple] = None,
          note: str = "") -> dict:
     return {"type": ctype, "required": required, "choices": choices, "note": note}
 
+
+PROJECT_COLUMNS = {
+    "name": _col("str", required=True,
+                 note="工程名（dbo.Projects.Name，无唯一约束；同名默认拒，replace 仅限副本库）"),
+    "access-level": _col("enum", choices=("public", "group", "private"),
+                         note="0/1/2 枚举语义未经 GUI 验证（见 mup_project_import 文档）"),
+    "latitude": _col("float"), "longitude": _col("float"),
+    "replace": _col("bool", note="副本库内删除同名工程后重建"),
+}
 
 SITE_COLUMNS = {
     "name": _col("str", required=True, note="站点名（site/terrain/element/... 各 sheet 的 site 列都按它引用）"),
@@ -192,9 +206,9 @@ SYNTHESIS_COLUMNS = {
 }
 
 SHEET_COLUMNS: dict[str, dict[str, dict]] = {
-    "site": SITE_COLUMNS, "terrain": TERRAIN_COLUMNS, "weather": WEATHER_COLUMNS,
-    "turbine": TURBINE_COLUMNS, "element": ELEMENT_COLUMNS, "mapping": MAPPING_COLUMNS,
-    "cfd": CFD_COLUMNS, "synthesis": SYNTHESIS_COLUMNS,
+    "project": PROJECT_COLUMNS, "site": SITE_COLUMNS, "terrain": TERRAIN_COLUMNS,
+    "weather": WEATHER_COLUMNS, "turbine": TURBINE_COLUMNS, "element": ELEMENT_COLUMNS,
+    "mapping": MAPPING_COLUMNS, "cfd": CFD_COLUMNS, "synthesis": SYNTHESIS_COLUMNS,
 }
 
 BOOL_TRUE = {"true", "1", "yes", "y", "是"}
@@ -282,7 +296,7 @@ def _resolve_path(raw: str, base_dirs: list[Path]) -> Path:
 def parse_workbook(excel_path: Path) -> tuple[dict[str, list[dict]], list[str], list[Path]]:
     """读 workbook → (tables, warnings, base_dirs)。
 
-    只认 8 个已知 sheet 名；表头行归一后与 SHEET_COLUMNS 对齐，数据行转成
+    只认 9 个已知 sheet 名；表头行归一后与 SHEET_COLUMNS 对齐，数据行转成
     {列名: 值, _row: 行号}。相对路径列后续按 base_dirs（Excel 目录 → 仓库根）还原。
     """
     try:
@@ -375,6 +389,13 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         return results[0]["status"] if results else "unknown"
 
     # --- 逐 sheet 行内校验 ---
+    for row in tables.get("project", []):
+        where = "project 第 {} 行".format(row["_row"])
+        if row.get("latitude") is not None and not -90 <= row["latitude"] <= 90:
+            errors.append("{} latitude 超出 [-90,90]（接口同款硬约束）".format(where))
+        if row.get("longitude") is not None and not -180 <= row["longitude"] <= 180:
+            errors.append("{} longitude 超出 [-180,180]（接口同款硬约束）".format(where))
+
     for row in tables.get("site", []):
         where = "site 第 {} 行".format(row["_row"])
         if row.get("wkt-file"):
@@ -473,7 +494,8 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                             .format(where, row["wind-turbine-type"]))
 
     # --- 命名唯一性 ---
-    for sheet, key in (("site", "name"), ("weather", "name"), ("turbine", "name")):
+    for sheet, key in (("project", "name"), ("site", "name"), ("weather", "name"),
+                       ("turbine", "name")):
         seen: dict[str, int] = {}
         for row in tables.get(sheet, []):
             name = row.get(key)
@@ -520,7 +542,7 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                         .format(len(site_names)))
 
     if not any(rows for rows in tables.values()):
-        errors.append("workbook 没有任何数据行（8 个板块 sheet 全空）")
+        errors.append("workbook 没有任何数据行（{} 个板块 sheet 全空）".format(len(SHEET_ORDER)))
 
     return errors, warnings
 
@@ -551,7 +573,20 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
         raw = row.get(column)
         return str(_resolve_path(str(raw), base_dirs)) if raw else None
 
-    if sheet == "site":
+    if sheet == "project":
+        # P3-3 裁定：工程容器行（dbo.Projects 单行）由 mup_project_import 落地；
+        # 每行一条调用，--latitude/--longitude 缺省 0.0（接口同款默认）。
+        for row in rows:
+            argv = ["--name", str(row["name"])]
+            _flag(argv, "access-level", row.get("access-level"))
+            if row.get("latitude") is not None:
+                _flag(argv, "latitude", _fmt_num(row["latitude"]))
+            if row.get("longitude") is not None:
+                _flag(argv, "longitude", _fmt_num(row["longitude"]))
+            _flag_bool(argv, "replace", row.get("replace"))
+            calls.append(argv)
+
+    elif sheet == "site":
         for row in rows:
             argv = ["--name", str(row["name"])]
             _flag(argv, "description", row.get("description"))
@@ -750,6 +785,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
 # --- 编排 --------------------------------------------------------------------
 
 INTERFACE_SCRIPTS = {
+    "project": "mup_project_import.py",
     "site": "mup_site_import.py",
     "terrain": "mup_terrain_import.py",
     "weather": "mup_weather_import.py",
@@ -848,9 +884,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
 
     # 全链预检：keys 一次给全 → dependsOn 的「生产者在本队列更早位置」降级语义
     # 由 owner（mup_section_readiness）实现，编排器不重新解释依赖。
+    # P3-3 后 project/site 两步同属 manifest 板块「project」——去重，避免同一板块
+    # 被预检两遍出双份 blocking/advisory。
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     titles = {key: spec.get("title", key) for key, spec in manifest["sections"].items()}
-    chain_keys = [section for sheet, section, _ in CHAIN if section and tables[sheet]]
+    chain_keys = list(dict.fromkeys(
+        section for sheet, section, _ in CHAIN if section and tables[sheet]))
     blocking, advisories = sr.preflight_sections(manifest, chain_keys, db,
                                                  default_site, reader, titles=titles)
     for item in blocking:
@@ -877,12 +916,16 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                                 "status": "pending", "calls": [], "probes": {}}
         if apply and section:
             # 步前实时预检（apply 才有意义：dry-run 库态不变，全链预检已报过）。
-            # 探针站点取本步行内 site 的收敛值（全步同名才用该名，否则退回缺省站点——
-            # 多站点交叉引用时 readyProbe 的站点作用域语义本就一问一名，此处报边界）。
-            row_sites = {(row.get("site") or default_site) for row in rows} - {None}
-            probe_site = row_sites.pop() if len(row_sites) == 1 else default_site
-            ready_blocking, ready_advisories = sr.preflight_sections(
-                manifest, [section], db, probe_site, reader, titles=titles)
+            # 站点作用域探针一问一名（P2-1）：多站点交叉引用时不再把站点坍缩成 None——
+            # 那会让全 site 探针 unknown→advisory→cfd 被真放行；改为逐站点各预检一遍，
+            # 每条 argv 自己的 site 必须各自过闸，任一站点 blocking 即拦。
+            row_sites = sorted({(row.get("site") or default_site) for row in rows} - {None})
+            ready_blocking, ready_advisories = [], []
+            for probe_site in (row_sites or [default_site]):
+                blocking_i, advisories_i = sr.preflight_sections(
+                    manifest, [section], db, probe_site, reader, titles=titles)
+                ready_blocking.extend(blocking_i)
+                ready_advisories.extend(advisories_i)
             step["probes"]["ready"] = [item["message"] for item in
                                        (ready_blocking + ready_advisories)]
             if ready_blocking:
@@ -969,7 +1012,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Excel 驱动建站薄编排层：解析多 sheet Excel → 按序调既有 8 接口 CLI。"
+        description="Excel 驱动建站薄编排层：解析多 sheet Excel → 按序调既有 9 接口 CLI。"
                     "默认 dry-run；--apply 才落库且只接受 *_verify/_test/_sandbox 副本库。")
     parser.add_argument("--excel", required=True, help="多 sheet 工作簿路径")
     parser.add_argument("--db", required=True, help="目标副本库（生产库 MUPLocalDb 硬拒）")
