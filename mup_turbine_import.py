@@ -28,6 +28,15 @@
   · 单事务 + 回滚脚本 + 写后校验（行数 + blob 逐字节比对）；同名类型默认拒绝（fail-closed）。
   · .wtg 原文不留存（与 GUI 一致：Vault WTTYPEDOCUMENTS 为空）；轮毂高度/海拔无库级落点，
     仅记录进 plan.json（GUI 建型后 WTTypeHubCollection 也为空）。
+
+P1（2026-11-06，item6 审查后追加）
+----
+  · --curtailment-json 分支写综合作用域的限功率规则：
+      Conditions（TPH，Discriminator=MTDConditionFloat）
+      + CurtailmentOperationModes
+      + CurtailmentConstraints（Discriminator=MTDCurtailmentConstraint，WRAAnalysis_Id）
+      + WRAAnalysisElementsWT_CurtailmentConstraints（规则 × 风机元素）
+    既有 --wtg 导入路径与 12 行计划形状零变化。
 """
 from __future__ import annotations
 
@@ -38,6 +47,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -897,6 +907,376 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
     })
 
 
+# --- P1：限功率规则写入（WRA 分析作用域）------------------------------------
+# 独立核对（item6 报告 §1.4.2 / §3.1 P1）：
+#   · LocalDB 没有 WTTypeCurtailmentRule / WTType*Curtailment 子表；100 表清单里只有
+#     CurtailmentConstraints、CurtailmentOperationModes、Conditions 和关联表
+#     WRAAnalysisElementsWT_CurtailmentConstraints。
+#   · MUPDBMigrations.dll 的迁移序列（AddCurtailmentObjectsInWRAAndInWTT ->
+#     MoveCurtailmentObjectsFromWRAToWTT -> MoveCurtailmentRulesToMainWRAObject）
+#     表明规则最终挂在综合对象（CurtailmentConstraints.WRAAnalysis_Id）上，并按元素
+#     （WRAAnalysisElementsWT_CurtailmentConstraints）生效；不是风机类型子表。
+#   · 本实现因此写在综合作用域：mup_turbine_import 里追加 --curtailment-json 分支，
+#     既有 --wtg 导入路径与 12 行计划形状零变化。
+DISC_WT_ELEMENT = "MTDWRAAnalysisWTConfiguration"
+DISC_CURTAILMENT_CONSTRAINT = "MTDCurtailmentConstraint"
+DISC_CONDITION_FLOAT = "MTDConditionFloat"
+
+# MeteodynUtils.Constantes.DataEnums+DataSense（Reflection 读出的显式值）
+DATASENSE_VALUES = {
+    "wind_speed": 44, "windspeed": 44,
+    "ambient_ti": 36, "ambientti": 36, "turbulence_intensity_ambient": 36,
+    "temperature": 103, "pressure": 97, "shear": 32, "veer": 118,
+    "inflow_angle": 28, "precipitations": 131, "direction": 92,
+}
+COMPARISON_VALUES = {
+    "lessthan": 0, "lessthanorequal": 1, "equal": 2, "notequal": 3,
+    "greaterthan": 4, "greaterthanorequal": 5, "between": 6, "notbetween": 7,
+}
+CURTAILMENT_TYPE_VALUES = {
+    "wind": 0, "grid": 1, "noise": 2, "environmental": 3, "other": 4,
+}
+CURTAILMENT_MODE_VALUES = {
+    "shutdown": 0, "powerlimit": 1, "powerfactor": 2, "newcurve": 3,
+}
+
+
+def _enum_value(raw: Any, table: dict[str, int], label: str) -> int:
+    if isinstance(raw, int):
+        if raw in set(table.values()):
+            return int(raw)
+        raise ValueError("%s 数值越界: %s" % (label, raw))
+    key = str(raw or "").strip().lower().replace(" ", "").replace("-", "").replace("_", "")
+    if key in table:
+        return table[key]
+    raise ValueError("%s 取值不认识: %s" % (label, raw))
+
+
+@dataclass
+class CurtailmentCondition:
+    datasense: int                 # DataSense 枚举（44=WindSpeed，36=AmbientTI 等）
+    operator: int                  # MTDComparisonType（4=GreaterThan，6=Between）
+    value_min: float
+    value_max: Optional[float] = None
+    hysteresis: bool = False
+    hysteresis_enter: float = 0.0
+    hysteresis_exit: float = 0.0
+
+
+@dataclass
+class CurtailmentRule:
+    name: str
+    condition: CurtailmentCondition
+    mode: int = 0                  # MTDCurtailmentMode（0=ShutDown / 1=PowerLimit ...）
+    rule_type: int = 0             # MTDCurtailmentType（0=WindConstraints ...）
+    priority: int = 0
+    description: str = ""
+    power_value: float = 0.0       # PowerLimit(kW) / PowerFactor
+    new_curve_mode: Optional[str] = None
+    rule_id: str = ""
+    condition_id: str = ""
+    operation_mode_id: str = ""
+
+    def validate(self) -> list[ImportIssue]:
+        issues: list[ImportIssue] = []
+        if not str(self.name or "").strip():
+            issues.append(ImportIssue(ImportCode.INPUT, "规则名称不能为空"))
+        if self.mode not in (0, 1, 2, 3):
+            issues.append(ImportIssue(ImportCode.INPUT, "操作模式只能是 0..3"))
+        if self.rule_type not in (0, 1, 2, 3, 4):
+            issues.append(ImportIssue(ImportCode.INPUT, "限功率类型只能是 0..4"))
+        if self.condition.operator not in (0, 1, 2, 3, 4, 5, 6, 7):
+            issues.append(ImportIssue(ImportCode.INPUT, "比较运算符只能是 0..7"))
+        if self.condition.datasense <= 0:
+            issues.append(ImportIssue(ImportCode.INPUT, "触发参数 DataSense 必须 > 0"))
+        if self.condition.operator in (6, 7) and self.condition.value_max is None:
+            issues.append(ImportIssue(ImportCode.INPUT, "Between/NotBetween 必须给 value_max"))
+        if self.mode == 3 and not str(self.new_curve_mode or "").strip():
+            issues.append(ImportIssue(ImportCode.INPUT, "NewCurve 模式必须给 new_curve_mode"))
+        return issues
+
+
+@dataclass
+class CurtailmentPlan:
+    analysis_id: str
+    element_ids: list[str]
+    rules: list[CurtailmentRule]
+    sql: str
+    rollback_sql: str
+    owner_id: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "analysis_id": self.analysis_id,
+            "element_count": len(self.element_ids),
+            "rule_count": len(self.rules),
+            "join_count": len(self.element_ids) * len(self.rules),
+            "rules": [
+                {"rule_id": r.rule_id, "name": r.name, "type": r.rule_type,
+                 "mode": r.mode, "datasense": r.condition.datasense,
+                 "operator": r.condition.operator,
+                 "value_min": r.condition.value_min,
+                 "value_max": r.condition.value_max}
+                for r in self.rules
+            ],
+        }
+
+
+def _parse_condition(raw: dict[str, Any]) -> CurtailmentCondition:
+    return CurtailmentCondition(
+        datasense=_enum_value(raw.get("datasense", "wind_speed"), DATASENSE_VALUES, "datasense"),
+        operator=_enum_value(raw.get("operator", "greater_than"), COMPARISON_VALUES, "operator"),
+        value_min=float(raw.get("value_min", 0.0)),
+        value_max=(None if raw.get("value_max") is None else float(raw["value_max"])),
+        hysteresis=bool(raw.get("hysteresis", False)),
+        hysteresis_enter=float(raw.get("hysteresis_enter", 0.0) or 0.0),
+        hysteresis_exit=float(raw.get("hysteresis_exit", 0.0) or 0.0),
+    )
+
+
+def parse_curtailment_payload(payload: dict[str, Any]) -> tuple[str, str, list[CurtailmentRule]]:
+    analysis = str(payload.get("analysis") or "").strip()
+    bind = str(payload.get("bind_elements") or "all").strip()
+    rules: list[CurtailmentRule] = []
+    for idx, raw in enumerate(payload.get("rules") or []):
+        if not isinstance(raw, dict):
+            raise ValueError("第 %d 条规则不是对象" % (idx + 1))
+        rules.append(CurtailmentRule(
+            name=str(raw.get("name") or "").strip(),
+            description=str(raw.get("description") or ""),
+            priority=int(raw.get("priority", 0) or 0),
+            rule_type=_enum_value(raw.get("type", "wind"), CURTAILMENT_TYPE_VALUES, "type"),
+            mode=_enum_value(raw.get("mode", "shutdown"), CURTAILMENT_MODE_VALUES, "mode"),
+            power_value=float(raw.get("power_value", 0.0) or 0.0),
+            new_curve_mode=raw.get("new_curve_mode"),
+            condition=_parse_condition(raw.get("condition") or {}),
+        ))
+    return analysis, bind, rules
+
+
+def _resolve_elements(db: str, analysis_id: str, bind: str) -> list[str]:
+    where = ("e.WRAAnalysis_Id=%s AND e.Discriminator=%s"
+             % (_sql_literal(analysis_id), _sql_literal(DISC_WT_ELEMENT)))
+    join = ""
+    if bind and bind.lower() != "all":
+        join = "JOIN dbo.WRAWTType w ON w.Id=e.WindTurbineType_Id "
+        where += " AND w.Name=%s" % mw._sql_text(bind)
+    rows = _query_rows(
+        db, "SELECT e.Id FROM dbo.WRAAnalysisElements e %sWHERE %s ORDER BY e.Id;"
+        % (join, where))
+    return [r[0] for r in rows if r and r[0]]
+
+
+def _resolve_analysis(db: str, selector: str) -> tuple[Optional[str], str]:
+    """按 Id 或名称解析 WRAAnalysis（名称走 _sql_text，避免 GBK 改写）。"""
+    rows = _query_rows(
+        db, "SELECT TOP 1 Id FROM dbo.WRAAnalysis WHERE Id=%s OR Name=%s;"
+        % (_sql_literal(selector), mw._sql_text(selector)))
+    if rows and rows[0]:
+        return rows[0][0], ""
+    return None, "综合不存在（按 Id 与名称均未命中）: " + selector
+
+
+def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
+                           bind: str = "all", owner_id: Optional[str] = None
+                           ) -> ImportResult:
+    if not str(analysis or "").strip():
+        return ImportResult(False, ImportCode.INPUT, "缺少 analysis（综合名或 Id）")
+    if not rules:
+        return ImportResult(False, ImportCode.INPUT, "规则列表为空")
+    issues: list[ImportIssue] = []
+    for r in rules:
+        issues.extend(r.validate())
+    names = [r.name for r in rules]
+    if len(set(names)) != len(names):
+        issues.append(ImportIssue(ImportCode.INPUT, "规则名称在同一批次内重复"))
+    if issues:
+        return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
+
+    analysis_id, err = _resolve_analysis(db, analysis)
+    if not analysis_id:
+        return ImportResult(False, ImportCode.DB_GUARD, err)
+    elements = _resolve_elements(db, analysis_id, bind)
+    if not elements:
+        return ImportResult(False, ImportCode.DB_GUARD,
+                            "综合下没有可绑定的风机元素（bind=%s）" % bind)
+
+    existing = _query_rows(
+        db, "SELECT TOP 1 Name FROM dbo.CurtailmentConstraints WHERE WRAAnalysis_Id=%s "
+            "AND Name IN (%s);"
+        % (_sql_literal(analysis_id),
+           ",".join(mw._sql_text(r.name) for r in rules)))
+    if existing:
+        return ImportResult(False, ImportCode.CONFLICT,
+                            "同名限功率规则已存在: " + str(existing[0][0]))
+
+    resolved_owner, owner_err = _pick_owner(db, owner_id)
+    if not resolved_owner:
+        return ImportResult(False, ImportCode.DB_GUARD,
+                            "无法确定 OwnerId: " + (owner_err or "unknown"))
+
+    stmts: list[str] = []
+    for rule in rules:
+        rule.rule_id = str(uuid.uuid4())
+        rule.condition_id = str(uuid.uuid4())
+        rule.operation_mode_id = str(uuid.uuid4())
+        c = rule.condition
+        stmts.append(
+            "INSERT INTO dbo.Conditions (Id,ValueType,ConditionType,Datasense,"
+            "ConditionOperator1,ValueMin1,ValueMax1,Hysteresis,HysteresisValueEnter,"
+            "HysteresisValueExit,Discriminator) VALUES ("
+            f"{_sql_literal(rule.condition_id)},0,0,{int(c.datasense)},"
+            f"{int(c.operator)},{_sql_float(c.value_min)},"
+            f"{'NULL' if c.value_max is None else _sql_float(c.value_max)},"
+            f"{1 if c.hysteresis else 0},{_sql_float(c.hysteresis_enter)},"
+            f"{_sql_float(c.hysteresis_exit)},{_sql_literal(DISC_CONDITION_FLOAT)});")
+        stmts.append(
+            "INSERT INTO dbo.CurtailmentOperationModes (Id,Name,ModeId,CurtailmentMode,"
+            "PowerFactorOrLimit,NewCurveMode) VALUES ("
+            f"{_sql_literal(rule.operation_mode_id)},{mw._sql_text(rule.name)},"
+            f"{int(rule.mode)},{int(rule.mode)},{_sql_float(rule.power_value)},"
+            f"{mw._sql_text(rule.new_curve_mode)});")
+        stmts.append(
+            "INSERT INTO dbo.CurtailmentConstraints (Id,Name,Priority,Description,"
+            "CurtailmentType,Condition_Id,OperationMode_Id,Discriminator,WRAAnalysis_Id,"
+            "CreatorId,CreationDate,OwnerId,AccessLevel) VALUES ("
+            f"{_sql_literal(rule.rule_id)},{mw._sql_text(rule.name)},{int(rule.priority)},"
+            f"{mw._sql_text(rule.description)},{int(rule.rule_type)},"
+            f"{_sql_literal(rule.condition_id)},{_sql_literal(rule.operation_mode_id)},"
+            f"{_sql_literal(DISC_CURTAILMENT_CONSTRAINT)},{_sql_literal(analysis_id)},"
+            f"{_sql_literal(resolved_owner)},SYSDATETIME(),{_sql_literal(resolved_owner)},2);")
+        for element_id in elements:
+            stmts.append(
+                "INSERT INTO dbo.WRAAnalysisElementsWT_CurtailmentConstraints "
+                "(WRAAnalysisElements_Id,CurtailmentConstraints_Id) VALUES ("
+                f"{_sql_literal(element_id)},{_sql_literal(rule.rule_id)});")
+
+    sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+           + "\n".join(stmts) + "\nCOMMIT;\n")
+    deletes: list[str] = []
+    for rule in rules:
+        deletes.append(
+            "DELETE FROM dbo.WRAAnalysisElementsWT_CurtailmentConstraints "
+            "WHERE CurtailmentConstraints_Id=%s;" % _sql_literal(rule.rule_id))
+    for rule in rules:
+        deletes.append("DELETE FROM dbo.CurtailmentConstraints WHERE Id=%s;"
+                       % _sql_literal(rule.rule_id))
+    for rule in rules:
+        deletes.append("DELETE FROM dbo.CurtailmentOperationModes WHERE Id=%s;"
+                       % _sql_literal(rule.operation_mode_id))
+        deletes.append("DELETE FROM dbo.Conditions WHERE Id=%s;"
+                       % _sql_literal(rule.condition_id))
+    rollback = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                + "\n".join(deletes) + "\nCOMMIT;\n")
+
+    plan = CurtailmentPlan(analysis_id=analysis_id, element_ids=elements, rules=rules,
+                           sql=sql, rollback_sql=rollback, owner_id=resolved_owner)
+    return ImportResult(True, ImportCode.OK, "限功率规则写入计划已生成",
+                        data={"plan": plan.to_dict(), "plan_obj": plan})
+
+
+def _verify_curtailment(db: str, plan: CurtailmentPlan) -> ImportResult:
+    rule_count = len(plan.rules)
+    checks: list[str] = []
+    for rule in plan.rules:
+        c = rule.condition
+        max_check = ("d.ValueMax1 IS NULL" if c.value_max is None
+                     else "d.ValueMax1=%s" % _sql_float(c.value_max))
+        checks.append(
+            "(SELECT COUNT(*) FROM dbo.CurtailmentConstraints c "
+            "JOIN dbo.CurtailmentOperationModes o ON o.Id=c.OperationMode_Id "
+            "JOIN dbo.Conditions d ON d.Id=c.Condition_Id WHERE c.Id=%s "
+            "AND c.CurtailmentType=%d AND c.Priority=%d AND o.CurtailmentMode=%d "
+            "AND d.Datasense=%d AND d.ConditionOperator1=%d AND d.ValueMin1=%s AND %s)"
+            % (_sql_literal(rule.rule_id), rule.rule_type, rule.priority, rule.mode,
+               c.datasense, c.operator, _sql_float(c.value_min), max_check))
+        checks.append("(SELECT %s FROM dbo.CurtailmentConstraints WHERE Id=%s)"
+                      % (mw._sql_text_eq("Name", rule.name), _sql_literal(rule.rule_id)))
+        checks.append("(SELECT %s FROM dbo.CurtailmentOperationModes WHERE Id=%s)"
+                      % (mw._sql_text_eq("Name", rule.name),
+                         _sql_literal(rule.operation_mode_id)))
+    select = (
+        "(SELECT COUNT(*) FROM dbo.CurtailmentConstraints WHERE WRAAnalysis_Id=%s),"
+        "(SELECT COUNT(*) FROM dbo.Conditions WHERE Id IN (%s)),"
+        "(SELECT COUNT(*) FROM dbo.CurtailmentOperationModes WHERE Id IN (%s)),"
+        "(SELECT COUNT(*) FROM dbo.WRAAnalysisElementsWT_CurtailmentConstraints "
+        "WHERE CurtailmentConstraints_Id IN (%s))"
+    ) % (_sql_literal(plan.analysis_id),
+         ",".join(_sql_literal(r.condition_id) for r in plan.rules),
+         ",".join(_sql_literal(r.operation_mode_id) for r in plan.rules),
+         ",".join(_sql_literal(r.rule_id) for r in plan.rules))
+    select += "," + ",".join(checks)
+    try:
+        rows = _query_rows(db, "SELECT " + select + ";")
+        if not rows:
+            return ImportResult(False, ImportCode.VERIFY, "写后校验无返回")
+        got = [int(v) for v in rows[0]]
+    except Exception as exc:
+        return ImportResult(False, ImportCode.VERIFY, f"写后校验查询失败: {exc}")
+
+    expected = [rule_count, rule_count, rule_count,
+                len(plan.element_ids) * rule_count] + [1] * len(checks)
+    if got != expected:
+        return ImportResult(False, ImportCode.VERIFY,
+                            f"写后校验不一致: got={got[:6]} expected={expected[:6]}")
+    return ImportResult(True, ImportCode.OK, "写后校验通过",
+                        data={"counts": expected[:4], "check_count": len(checks)})
+
+
+def apply_curtailment_plan(db: str, plan: CurtailmentPlan, allow_prod: bool = False
+                           ) -> ImportResult:
+    if db in PROD_DB_NAMES and not allow_prod:
+        return ImportResult(False, ImportCode.DB_GUARD,
+                            f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if not apply_ok(db):
+        return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    ok, out, err = _run_sql(db, plan.sql)
+    if not ok:
+        return ImportResult(False, ImportCode.DB_WRITE, f"写库失败: {err or out}")
+    return _verify_curtailment(db, plan)
+
+
+def run_curtailment(payload: dict[str, Any], db: str, apply: bool,
+                    allow_prod: bool = False, out_dir: Optional[Path] = None
+                    ) -> ImportResult:
+    if apply and db in PROD_DB_NAMES and not allow_prod:
+        return ImportResult(False, ImportCode.DB_GUARD,
+                            f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if apply and not apply_ok(db):
+        return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    try:
+        analysis, bind, rules = parse_curtailment_payload(payload)
+    except ValueError as exc:
+        return ImportResult(False, ImportCode.INPUT, str(exc))
+
+    planned = build_curtailment_plan(db, analysis, rules, bind=bind,
+                                     owner_id=payload.get("owner_id"))
+    if not planned.ok:
+        return planned
+    plan: CurtailmentPlan = planned.data["plan_obj"]
+
+    work = Path(out_dir or (Path.cwd() / "curtailment_import_out"))
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "plan.json").write_text(json.dumps(
+        {"payload": payload, "plan": plan.to_dict()},
+        ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
+    (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
+
+    if not apply:
+        return ImportResult(True, ImportCode.OK, "dry-run 完成（未写库）",
+                            data={"plan": plan.to_dict(), "out_dir": str(work)})
+    applied = apply_curtailment_plan(db, plan, allow_prod=allow_prod)
+    if not applied.ok:
+        return ImportResult(False, applied.code, applied.message,
+                            data={"plan": plan.to_dict(),
+                                  "rollback": str(work / "rollback.sql"),
+                                  "out_dir": str(work), "verify": applied.data})
+    return ImportResult(True, ImportCode.OK, "写入并校验通过",
+                        data={"plan": plan.to_dict(), "verify": applied.data,
+                              "out_dir": str(work)})
+
+
 # --- CLI --------------------------------------------------------------------
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="风机类型导入（模式 B）：.wtg 解析 + blob 重建 + 12 行落库")
@@ -943,8 +1323,54 @@ def description_prefix(description: str) -> str:
     return text
 
 
+def _build_curtailment_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="风机限功率规则写入（P1，综合作用域：CurtailmentConstraints + Conditions）")
+    p.add_argument("--curtailment-json", required=True,
+                   help="规则 JSON（analysis / bind_elements / rules）")
+    p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
+    p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
+    p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb")
+    p.add_argument("--out-dir")
+    p.add_argument("--json", action="store_true")
+    return p
+
+
+def main_curtailment(argv: Optional[list[str]] = None) -> int:
+    args = _build_curtailment_parser().parse_args(argv)
+    path = Path(args.curtailment_json)
+    if not path.is_file():
+        print("[FAIL] 规则 JSON 不存在: " + str(path))
+        return 2
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print("[FAIL] 规则 JSON 读取失败: " + str(exc))
+        return 2
+    result = run_curtailment(payload, args.db, apply=args.apply,
+                             allow_prod=args.danger_write_prod,
+                             out_dir=Path(args.out_dir) if args.out_dir else None)
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
+    else:
+        print(("[OK] " if result.ok else "[FAIL] ") + result.message)
+        if result.data.get("plan"):
+            plan = result.data["plan"]
+            print("  rules=" + str(plan.get("rule_count")) +
+                  " elements=" + str(plan.get("element_count")) +
+                  " joins=" + str(plan.get("join_count")))
+        if result.data.get("verify"):
+            print("  verify=" + json.dumps(result.data["verify"], ensure_ascii=False))
+        for issue in result.issues:
+            print("  issue: " + issue.code + " " + issue.message)
+    return result.exit_code()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    args = _build_parser().parse_args(argv)
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if "--curtailment-json" in args_list:
+        return main_curtailment(args_list)
+    args = _build_parser().parse_args(args_list)
     if not args.model:
         parsed = parse_wtg(Path(args.wtg))
         args.model = description_prefix(parsed.data["wtg_meta"]["description"]) if parsed.ok else ""
