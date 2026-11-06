@@ -1544,17 +1544,20 @@ def _rollback_entry(manifest_path: Path, apply: bool, db: Optional[str],
 
     segments, gaps = rollback_sequence(report)
     if not segments:
+        # 无段落但仍有 gap = 有写库动作却没有撤销面：这不是「无事可做」的成功。
+        # --json 的 stdout 必须只有 JSON（脚本按退出码 + 负载判读，2026-11-06 复核修正）。
         if as_json:
             print(json.dumps({"ok": not gaps, "mode": "rollback", "dry_run": not apply,
                               "db": target_db, "manifest": str(manifest_path),
                               "segments": [], "gaps": gaps,
                               "stopped": None if not gaps else "存在无撤销面的写库段落"},
                              ensure_ascii=False, indent=2))
-        print("[INFO] manifest {} 里没有 apply 段落可回滚（全是 dry-run/skipped）".format(
-            manifest_path))
-        for gap in gaps:
-            print("[WARN] " + gap)
-        return EXIT_OK
+        else:
+            print("[INFO] manifest {} 里没有 apply 段落可回滚（全是 dry-run/skipped）".format(
+                manifest_path))
+            for gap in gaps:
+                print("[WARN] " + gap)
+        return EXIT_CHAIN if gaps else EXIT_OK
     if not apply:
         # 默认（dry-run 口径）：只把逆序序列如实交出去，一条 SQL 都不执行。
         if as_json:

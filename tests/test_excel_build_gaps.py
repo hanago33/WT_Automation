@@ -543,6 +543,23 @@ class TestG3CascadeRollback(unittest.TestCase):
         finally:
             eb.default_sql_runner = original
 
+    def test_cli_json_with_gaps_but_no_segments_is_pure_json_and_nonzero(self):
+        """回归：无 apply 段落但有 rollback_gaps 时，--json 的 stdout 仍只能是 JSON，
+        且退出码必须非 0（不能一边报 ok=false 一边返回成功）。"""
+        report = self._plan_report(["project"], {"project": "DELETE -- PROJ"})
+        report["rollback_plan"] = []
+        report["rollback_gaps"] = ["第 1 段（sheet=project）写了库却没有 rollback.sql 路径"]
+        manifest = self._write_manifest(report)
+        buffer = StringIO()
+        with redirect_stdout(buffer):
+            code = eb.main(["--rollback-manifest", str(manifest),
+                            "--db", "MUPLocalDb_x_verify", "--json"])
+        self.assertNotEqual(code, eb.EXIT_OK)
+        payload = json.loads(buffer.getvalue())  # 有非 JSON 行会在这里炸
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["segments"], [])
+        self.assertEqual(payload["gaps"], report["rollback_gaps"])
+
     def test_cli_rejects_prod_db_from_manifest(self):
         report = self._plan_report(["project"], {"project": "DELETE -- PROJ"})
         report["db"] = "MUPLocalDb"
