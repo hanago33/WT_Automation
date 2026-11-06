@@ -59,8 +59,40 @@ class TestProbeRegistry(unittest.TestCase):
     def test_site_name_literal_is_escaped(self):
         """站点名里的单引号必须翻倍：预检的 SQL 由用户可控的目录名拼出来。"""
         sql = sr._render_sql(sr.PROBES["site_case_rows"], "O'Brien")
-        self.assertIn("Name='O''Brien'", sql)
-        self.assertNotIn("Name='O'Brien'", sql)
+        self.assertIn("Name=N'O''Brien'", sql)
+        self.assertNotIn("Name=N'O'Brien'", sql)
+
+    def test_literal_is_n_prefixed(self):
+        """字面量一律带 N 前缀（复核 P3-1 上游修法）：形状从 `'X'` 变成 `N'X'`。"""
+        self.assertEqual(sr._literal("DEMO"), "N'DEMO'")
+        self.assertEqual(sr._literal("O'Brien"), "N'O''Brien'")
+        self.assertEqual(sr._literal(None), "N''")
+        self.assertEqual(sr._literal("样例站"), "N'样例站'")
+
+    def test_resolve_site_id_queries_with_n_prefix(self):
+        """站点解析也走同一个字面量收口：非 ASCII 名不再因代码页丢码而解析成 None。"""
+        seen = []
+
+        def _rows(db, sql):
+            seen.append(sql)
+            return [["276b9616-0000-0000-0000-000000000000"]]
+        self.assertEqual(
+            sr.resolve_site_id(_rows, "MUPLocalDb", "样例站"),
+            "276b9616-0000-0000-0000-000000000000")
+        self.assertIn("SELECT TOP 1 Id FROM dbo.Sites WHERE Name=N'样例站';", seen[0])
+
+    def test_non_ascii_site_name_literal_survives_code_page(self):
+        """非 ASCII 站点名必须走 nvarchar 字面量：无 N 前缀时它会被按库排序规则代码页转码。
+
+        本机 MUPLocalDb 排序规则 SQL_Latin1_General_CP1_CI_AS（代码页 1252）放不下中文，
+        varchar 字面量塌成 '?' ⇒ 探针恒 0。这里断言的是「不再产生会被转码的裸字面量」，
+        与 CP=936/65001 控制台无关（SQL 文本自身是 str，代码页只在 sqlcmd 边界上生效）。
+        """
+        sql = sr._render_sql(sr.PROBES["site_case_rows"], "样例站")
+        self.assertIn("WHERE Name=N'样例站'", sql)
+        self.assertNotRegex(sql, r"(?<![NnA-Za-z0-9_])'[^'\n]*[^\x00-\x7f][^'\n]*'")
+        # 渲染后的站点子查询同样带 N（{site_sub} 内联的也是 _literal 的产物）。
+        self.assertIn("(SELECT Id FROM dbo.Sites WHERE Name=N'样例站')", sql)
 
     def test_cfd_mount_probe_shape(self):
         """cfd 的地形挂载探针就是任务点名的那条 JOIN（Case_EnvironmentDatas×EnvironmentData）。"""
@@ -68,7 +100,7 @@ class TestProbeRegistry(unittest.TestCase):
         self.assertIn("dbo.Case_EnvironmentDatas", sql)
         self.assertIn("dbo.EnvironmentData", sql)
         self.assertIn("MTDSiteOrographyData", sql)
-        self.assertIn("SELECT Id FROM dbo.Sites WHERE Name='DEMO'", sql)
+        self.assertIn("SELECT Id FROM dbo.Sites WHERE Name=N'DEMO'", sql)
 
     def test_environment_data_roughness_is_site_scoped_not_case_scoped(self):
         """EnvironmentData.Parent_Id 指向 Sites.Id（mup_terrain_import 同口径），别错接 Cases。"""

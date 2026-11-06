@@ -205,8 +205,21 @@ def probe_spec(name):
 
 
 def _literal(value):
-    """SQL 字面量收口（与 mw._sql_literal / mup_context_db._quote 同口径）。"""
-    return "'" + str(value if value is not None else "").replace("'", "''") + "'"
+    """SQL 字符串字面量收口：**一律产出 `N'…'`**（NVARCHAR 字面量）。
+
+    为什么必须带 N 前缀（2026-11-06 复核 P3-1 的上游修法）：读通道是 sqlcmd，批处理到服务端
+    已是 UTF-16，**无 N 前缀的字面量在编译期就被定成 varchar**、按数据库排序规则的代码页
+    （本机 MUPLocalDb = SQL_Latin1_General_CP1_CI_AS ⇒ 1252）转码，非 ASCII 站点名
+    （中文/带重音字母）直接塌成 `?` ⇒ `WHERE Name='中文站'` 恒不命中，探针计数恒 0，
+    预检把「有对象」报成「缺对象」。带 N 前缀后字面量是 nvarchar，与 dbo.Sites.Name
+    （nvarchar）同型比较，转码这一步不再存在。
+    纯 ASCII 名（DEMO/test）加 N 前后同为 `'DEMO'`/`N'DEMO'` 命中同一行，行为不变；
+    对 varchar 列比较也只是隐式转换，不改变语义。
+    excel 编排层曾以 `mup_excel_build._n_prefix_literals()` 做通道级正则兜底（owner 侧修法的
+    临时替身）；该兜底对「引号 + 非 ASCII」组合会产出坏 SQL，且对本函数的输出已是幂等
+    （`N'…'` 前缀在它的负向后视里被排除），本轮修好后它可以退役，但归口不在本模块。
+    """
+    return "N'" + str(value if value is not None else "").replace("'", "''") + "'"
 
 
 def resolve_site_id(query_rows, db, site_name):

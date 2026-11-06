@@ -609,20 +609,25 @@ class TestNLiteralChannel(unittest.TestCase):
         self.assertEqual(eb._n_prefix_literals(sql), sql)
 
     def test_probe_regression_real_channel_shape(self):
-        """探针 owner 产出的中文站点名 SQL 缺 N 前缀；编排器通道修复后补上（回归）。"""
+        """探针 owner 已直接产 `N'…'`（上游修法）；编排器通道补丁对它幂等、可退役。
+
+        历史：owner（mup_section_readiness._literal）曾产无 N 前缀字面量，非 ASCII 站点名
+        被按库排序规则代码页转码成 '?' ⇒ 探针恒 0，编排层用 `_n_prefix_literals` 正则兜底。
+        2026-11-06 上游修好后，owner 通道本身就该带 N；通道补丁留着只当双重保险，
+        不得再「补出」第二个 N（那会产出坏 SQL）。
+        """
         seen_sql = []
 
         def _raw_owner_channel(db, sql):
             seen_sql.append(sql)
             return [["1"]]
 
-        # owner 通道原样（复现缺 N 前缀的现场）：
+        # owner 通道原样：修好后不再需要任何通道补丁。
         eb.sr.run_probe(_raw_owner_channel, "db", "site_case_rows", "样例站")
-        self.assertIn("Name='样例站'", seen_sql[0])
-        self.assertNotIn("Name=N'", seen_sql[0])
-        # 编排器读通道（_n_prefix_literals 包装后）：
-        fixed = eb._n_prefix_literals(seen_sql[0])
-        self.assertIn("Name=N'样例站'", fixed)
+        self.assertIn("Name=N'样例站'", seen_sql[0])
+        self.assertNotIn("Name=N=N'", seen_sql[0])
+        # 编排器读通道（_n_prefix_literals 包装后）：幂等，不重复加前缀。
+        self.assertEqual(eb._n_prefix_literals(seen_sql[0]), seen_sql[0])
 
 
 if __name__ == "__main__":
