@@ -108,6 +108,17 @@ class TestLUPlan(unittest.TestCase):
         self.assertIn("N'Synthesis1'", q.call_args_list[0].args[1])
         self.assertNotIn(self._hex_of("Synthesis1"), plan.sql)
 
+    def test_non_ascii_selector_has_no_plain_n_literal_in_batch(self):
+        """回归：非 ASCII 综合名不能带 `Id=N'中文'` 分支（GBK stdin 会改写/吞引号，
+        实测 Msg 105）。读侧选择器统一走 mw._sql_name_or_id：Name 恒 hex、Id 仅 ASCII。"""
+        with mock.patch.object(lu, "_query_rows", return_value=[["analysis-1"]]) as q:
+            self.assertEqual(lu._resolve_analysis("MUPLocalDb_x_verify", "综合甲"),
+                             ("analysis-1", ""))
+        sql = q.call_args.args[1]
+        self.assertIn("Name=" + self._hex_of("综合甲"), sql)
+        self.assertNotIn("N'综合甲'", sql)
+        self.assertNotIn(" OR Id=", sql)
+
     def test_template_plan_has_null_analysis(self):
         with mock.patch.object(lu, "_query_rows", return_value=[]) as q:
             res = lu.build_plan(lu.LUSpec(template_name="中国陆上默认模板"), "MUPLocalDb_x_verify")
@@ -117,6 +128,25 @@ class TestLUPlan(unittest.TestCase):
         self.assertIn(self._hex_of("中国陆上默认模板"), plan.sql)
         self.assertNotIn("N'中国陆上默认模板'", plan.sql)
         self.assertIn(",1,", plan.sql)  # IsTemplate=1
+
+    def test_verify_checks_each_item_value_not_just_text(self):
+        """回归：写后校验要逐项检查 LUValue.Value（42 项核心载荷）。只比行数/文本时，
+        「百分比整列写成 0」这类错会静默通过。"""
+        spec = lu.LUSpec(analysis="综合1", gross_production=100000.0,
+                         production_with_wake=95000.0,
+                         production_with_curtailment=99000.0)
+        with mock.patch.object(lu, "_query_rows", side_effect=[["analysis-1"], []]):
+            res = lu.build_plan(spec, "MUPLocalDb_x_verify")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        base = ["1", str(len(plan.items)), "2", "6", "1"]
+        counts = base + ["1"] * (len(plan.items) * 2)
+        with mock.patch.object(lu, "_query_rows", return_value=[counts]) as q:
+            verified = lu._verify("MUPLocalDb_x_verify", plan)
+        self.assertTrue(verified.ok, verified.message)
+        sql = q.call_args.args[1]
+        self.assertIn("CASE WHEN Value=", sql)
+        self.assertEqual(verified.data["item_checks"], len(plan.items) * 2)
 
     def test_conflict_when_lu_exists(self):
         with mock.patch.object(lu, "_query_rows", side_effect=[["analysis-1"], ["lu-1"]]):

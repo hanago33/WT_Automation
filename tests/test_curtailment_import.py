@@ -104,6 +104,61 @@ class TestCurtailmentPlan(unittest.TestCase):
                       % "综合1".encode("utf-16-le").hex().upper(),
                       q.call_args_list[0].args[1])
 
+    def test_non_ascii_selector_has_no_plain_n_literal_in_batch(self):
+        """回归：非 ASCII 综合名不能带 `Id=N'中文'` 分支（GBK stdin 会改写/吞引号，
+        实测 Msg 105）。读侧选择器统一走 mw._sql_name_or_id：Name 恒 hex、Id 仅 ASCII。"""
+        with mock.patch.object(t, "_query_rows", return_value=[["analysis-1"]]) as q:
+            self.assertEqual(t._resolve_analysis("MUPLocalDb_x_verify", "综合甲"),
+                             ("analysis-1", ""))
+        sql = q.call_args.args[1]
+        self.assertIn("Name=CONVERT(nvarchar(max), 0x", sql)
+        self.assertNotIn("N'综合甲'", sql)
+        self.assertNotIn(" OR Id=", sql)
+
+    def test_verify_scopes_constraint_count_to_written_rules(self):
+        """回归：写后校验只数本次写入的规则 Id，不数「该综合下已有多少条规则」——
+        否则目标综合本来就有别的规则时，写对了也报 verify failed。"""
+        analysis, bind, rules = t.parse_curtailment_payload(_payload())
+        with mock.patch.object(t, "_query_rows",
+                               side_effect=[["analysis-1"], [["e1"]], []]):
+            res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules,
+                                           bind=bind, owner_id="owner-1")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        rule_count = len(plan.rules)
+        counts = [str(rule_count)] * 3 + [str(len(plan.element_ids) * rule_count)]
+        counts += ["1"] * (len(plan.rules) * 3)
+        with mock.patch.object(t, "_query_rows", return_value=[counts]) as q:
+            verified = t._verify_curtailment("MUPLocalDb_x_verify", plan)
+        self.assertTrue(verified.ok, verified.message)
+        sql = q.call_args.args[1]
+        self.assertNotIn("WRAAnalysis_Id=", sql)
+        self.assertIn("dbo.CurtailmentConstraints WHERE Id IN (", sql)
+
+    def test_verify_tolerates_real_column_rounding(self):
+        """回归：Conditions.ValueMin1/ValueMax1 是 real(float4)，`real = 12.34` 的
+        双精度提升会让写对了的值判不等（12.34000015258789 vs 12.34）。写后校验
+        必须按容差比较，不能拿字面量直接等。"""
+        payload = _payload(rules=[
+            {"name": "阈值", "type": "wind", "mode": "shutdown",
+             "condition": {"datasense": "wind_speed", "operator": "greater_than",
+                           "value_min": 12.34}},
+        ])
+        analysis, bind, rules = t.parse_curtailment_payload(payload)
+        with mock.patch.object(t, "_query_rows",
+                               side_effect=[["analysis-1"], [["e1"]], []]):
+            res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules,
+                                           bind=bind, owner_id="owner-1")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        with mock.patch.object(t, "_query_rows",
+                               return_value=[["1", "1", "1", "1", "1", "1", "1"]]) as q:
+            verified = t._verify_curtailment("MUPLocalDb_x_verify", plan)
+        self.assertTrue(verified.ok, verified.message)
+        sql = q.call_args.args[1]
+        self.assertIn("ABS(CAST(d.ValueMin1 AS float)", sql)
+        self.assertNotIn("d.ValueMin1=", sql)
+
     def test_bind_by_wtt_name(self):
         payload = _payload()
         payload["bind_elements"] = "testWTT"
