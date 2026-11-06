@@ -205,21 +205,31 @@ def probe_spec(name):
 
 
 def _literal(value):
-    """SQL 字符串字面量收口：**一律产出 `N'…'`**（NVARCHAR 字面量）。
+    """SQL 字符串字面量收口：纯 ASCII 产出 `N'…'`（NVARCHAR 字面量）；**非 ASCII 走
+    `CONVERT(nvarchar(max), 0x<UTF-16LE hex>)`**（mup_site_import._sql_text 同款收口）。
 
-    为什么必须带 N 前缀（2026-11-06 复核 P3-1 的上游修法）：读通道是 sqlcmd，批处理到服务端
-    已是 UTF-16，**无 N 前缀的字面量在编译期就被定成 varchar**、按数据库排序规则的代码页
-    （本机 MUPLocalDb = SQL_Latin1_General_CP1_CI_AS ⇒ 1252）转码，非 ASCII 站点名
-    （中文/带重音字母）直接塌成 `?` ⇒ `WHERE Name='中文站'` 恒不命中，探针计数恒 0，
-    预检把「有对象」报成「缺对象」。带 N 前缀后字面量是 nvarchar，与 dbo.Sites.Name
-    （nvarchar）同型比较，转码这一步不再存在。
-    纯 ASCII 名（DEMO/test）加 N 前后同为 `'DEMO'`/`N'DEMO'` 命中同一行，行为不变；
-    对 varchar 列比较也只是隐式转换，不改变语义。
-    excel 编排层曾以 `mup_excel_build._n_prefix_literals()` 做通道级正则兜底（owner 侧修法的
-    临时替身）；该兜底对「引号 + 非 ASCII」组合会产出坏 SQL，且对本函数的输出已是幂等
-    （`N'…'` 前缀在它的负向后视里被排除），本轮修好后它可以退役，但归口不在本模块。
+    ASCII 为什么带 N 前缀（2026-11-06 复核 P3-1 的上游修法）：读通道是 sqlcmd，批处理到
+    服务端已是 UTF-16，**无 N 前缀的字面量在编译期就被定成 varchar**、按数据库排序规则的
+    代码页（本机 MUPLocalDb = SQL_Latin1_General_CP1_CI_AS ⇒ 1252）转码，非 ASCII 字符
+    直接塌成 `?`。带 N 前缀后字面量是 nvarchar，与 dbo.Sites.Name（nvarchar）同型比较，
+    转码这一步不再存在。纯 ASCII 名（DEMO/test）加 N 前后命中同一行，行为不变——形状
+    零变化，既有探针测试不回归。
+
+    非 ASCII 为什么还得绕开 N'…' 直写（2026-11-06 批次A R1）：N 前缀只保住「服务端编译期
+    不转码」，保不住「sqlcmd 进程侧的批次解码」——脚本按 UTF-8 字节喂 sqlcmd stdin，sqlcmd
+    在这个通道上按**控制台代码页**（中文 Windows = CP936/GBK）解释批次文本（`-f 65001`
+    只保住输出侧，见 mup_site_import._sql_text 的实测记录）。于是 `N'中文站'` 还没到服务端
+    就被按 GBK 重解码成别的字（某些字甚至把收尾 `'` 吞成双字节尾字节，直接 Unclosed
+    quotation mark），中文名探针计数恒 0，预检把「对象在」报成「缺对象」。hex 形式是
+    纯 ASCII，与代码页无关；服务端把二进制按字节拷进 nvarchar，不经过任何转码。
+    `_literal` 是所有探针 SQL（含 _SITE_ID_SUBQUERY 内联的 {site}）的收口，改这里即
+    全局覆盖。excel 编排层的 `mup_excel_build._n_prefix_literals()` 通道级正则兜底对本
+    函数输出从此是纯 no-op（探针 SQL 不再含非 ASCII 引号文本），退役与否归口仍不在本模块。
     """
-    return "N'" + str(value if value is not None else "").replace("'", "''") + "'"
+    text = str(value if value is not None else "")
+    if all(ord(ch) < 128 for ch in text):
+        return "N'" + text.replace("'", "''") + "'"
+    return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
 
 
 def resolve_site_id(query_rows, db, site_name):

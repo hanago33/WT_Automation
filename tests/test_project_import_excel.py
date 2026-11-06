@@ -427,6 +427,127 @@ class TestStepPreflightFailClosed(unittest.TestCase):
         self.assertIn("mup_cfd_import.py", [script for script, _ in calls])
 
 
+class TestOutputProbePerSite(unittest.TestCase):
+    """G1（2026-11-06 批次A）：写后探针逐站点核验——多站点不再坍缩 None→unknown→静默 ok。
+
+    读通道按 SQL 文本路由：假库只在探针 SQL 携带**正确编码**（hex）的站点字面量时才回行，
+    与 readiness/element 测试同款防倒退法——若实现退回「传 None/乱码名」，要么全 unknown
+    要么查询落空，测试即红。全程 mock：runner 注入、query_rows 注入，不连库。
+    """
+
+    def _routed_rows(self, routes):
+        def _query_rows(db, sql):
+            for needle, rows in routes:
+                if needle in sql:
+                    return rows
+            return [["1"]]
+        return _query_rows
+
+    def _hex_needle(self, site: str) -> str:
+        # 以收尾 `)` 锚定完整 hex 串：「样例站B」的 hex 含「样例站」的 hex 作前缀，
+        # 不锚定会把 B 站的探针 SQL 误路由到 A 站的计数。
+        return "0x" + site.encode("utf-16-le").hex().upper() + ")"
+
+    def _two_site_book(self) -> Path:
+        site_b = list(SAMPLE_SITE)
+        site_b[0] = "样例站B"
+        return _write_book({"site": [SAMPLE_SITE, site_b]})
+
+    def test_multi_site_post_write_probe_runs_each_site(self):
+        """双站点：写后探针对两个 site 各核验一遍（probes.output 带 site 归属），齐备→ok。"""
+        calls = []
+        path = self._two_site_book()
+        rows_fn = self._routed_rows([
+            ("FROM dbo.Projects", [["1"]]),
+            (self._hex_needle("样例站"), [["1"]]),
+            (self._hex_needle("样例站B"), [["1"]]),
+        ])
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=rows_fn, runner=_ok_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        site_step = next(s for s in report["steps"] if s["sheet"] == "site")
+        self.assertEqual(site_step["status"], "ok")
+        outputs = site_step["probes"]["output"]
+        self.assertEqual(sorted(o["site"] for o in outputs), ["样例站", "样例站B"])
+        self.assertTrue(all(o["status"] == "ready" and o["count"] == 1
+                            for o in outputs), outputs)
+
+    def test_multi_site_post_write_probe_missing_fails_step(self):
+        """双站点：B 站探针 missing → site 步 failed（不再被 unknown→ok 吞掉），停链。"""
+        calls = []
+        path = self._two_site_book()
+        rows_fn = self._routed_rows([
+            ("FROM dbo.Projects", [["1"]]),
+            (self._hex_needle("样例站"), [["1"]]),
+            (self._hex_needle("样例站B"), [["0"]]),
+        ])
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=rows_fn, runner=_ok_runner(calls))
+        self.assertFalse(report["ok"])
+        self.assertIn("site", report["stopped"])
+        site_step = next(s for s in report["steps"] if s["sheet"] == "site")
+        self.assertEqual(site_step["status"], "failed")
+        self.assertIn("写后探针 missing", site_step["reason"])
+        self.assertIn("[样例站B]", site_step["reason"])
+
+    def test_multi_site_post_write_unknown_recorded_in_reason(self):
+        """双站点：B 站探针读通道异常（unknown）→ 不硬拦但 reason 如实记录，不静默 ok。"""
+        calls = []
+        path = self._two_site_book()
+        rows_fn = self._routed_rows([
+            ("FROM dbo.Projects", [["1"]]),
+            (self._hex_needle("样例站"), [["1"]]),
+            (self._hex_needle("样例站B"), [["not-a-number"]]),
+        ])
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=rows_fn, runner=_ok_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        site_step = next(s for s in report["steps"] if s["sheet"] == "site")
+        self.assertEqual(site_step["status"], "ok")
+        self.assertIn("写后探针 unknown", site_step["reason"])
+        self.assertIn("[样例站B]", site_step["reason"])
+
+    def test_single_site_post_write_probe_uses_default_site(self):
+        """单站点不回归：写后探针仍按 default_site 跑一次，齐备→ok 且 probes 带 site。"""
+        calls = []
+        path = _write_book({"site": [SAMPLE_SITE]})
+        rows_fn = self._routed_rows([
+            ("FROM dbo.Projects", [["1"]]),
+            (self._hex_needle("样例站"), [["1"]]),
+        ])
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=rows_fn, runner=_ok_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        site_step = next(s for s in report["steps"] if s["sheet"] == "site")
+        self.assertEqual(site_step["status"], "ok")
+        outputs = site_step["probes"]["output"]
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0]["site"], "样例站")
+        self.assertEqual(outputs[0]["status"], "ready")
+
+    def test_global_probe_runs_once_not_per_site(self):
+        """global 作用域探针（project_rows）与站点无关：写后仍只跑一次，不逐站点重复。"""
+        calls = []
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        seen = []
+
+        def _rows(db, sql):
+            seen.append(sql)
+            return [["1"]]
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows, runner=_ok_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        projects_sql = [s for s in seen if "FROM dbo.Projects" in s]
+        self.assertEqual(len(projects_sql), 1)  # project 板块 readyProbe=none：只有写后探针查它
+        project_step = next(s for s in report["steps"] if s["sheet"] == "project")
+        self.assertEqual(project_step["status"], "ok")
+
+
 class TestOrchestration(unittest.TestCase):
     def test_chain_order_and_argv(self):
         """六板块全有数据：调用序 site→terrain→weather→turbine→element→mapping，
@@ -609,12 +730,12 @@ class TestNLiteralChannel(unittest.TestCase):
         self.assertEqual(eb._n_prefix_literals(sql), sql)
 
     def test_probe_regression_real_channel_shape(self):
-        """探针 owner 已直接产 `N'…'`（上游修法）；编排器通道补丁对它幂等、可退役。
+        """探针 owner 对非 ASCII 已产 hex 字面量（批次A R1）、ASCII 产 N'…'；
+        编排器通道补丁对两种形状都幂等、可退役。
 
-        历史：owner（mup_section_readiness._literal）曾产无 N 前缀字面量，非 ASCII 站点名
-        被按库排序规则代码页转码成 '?' ⇒ 探针恒 0，编排层用 `_n_prefix_literals` 正则兜底。
-        2026-11-06 上游修好后，owner 通道本身就该带 N；通道补丁留着只当双重保险，
-        不得再「补出」第二个 N（那会产出坏 SQL）。
+        历史：owner 曾产无 N 前缀字面量 → 编排层 `_n_prefix_literals` 正则兜底；
+        P3-1 上游修成 N'…' 后兜底退为双重保险；批次A R1 后非 ASCII 走 hex
+        （纯 ASCII SQL，CP936 通道不可改写），兜底对探针 SQL 成为纯 no-op。
         """
         seen_sql = []
 
@@ -622,11 +743,16 @@ class TestNLiteralChannel(unittest.TestCase):
             seen_sql.append(sql)
             return [["1"]]
 
-        # owner 通道原样：修好后不再需要任何通道补丁。
+        # owner 通道原样：非 ASCII 走 hex，不再产生任何非 ASCII 引号文本。
         eb.sr.run_probe(_raw_owner_channel, "db", "site_case_rows", "样例站")
-        self.assertIn("Name=N'样例站'", seen_sql[0])
-        self.assertNotIn("Name=N=N'", seen_sql[0])
-        # 编排器读通道（_n_prefix_literals 包装后）：幂等，不重复加前缀。
+        self.assertIn("Name=CONVERT(nvarchar(max), 0x37688B4FD97A)", seen_sql[0])
+        self.assertTrue(all(ord(ch) < 128 for ch in seen_sql[0]))
+        # 编排器读通道（_n_prefix_literals 包装后）：对 hex 形状是 no-op。
+        self.assertEqual(eb._n_prefix_literals(seen_sql[0]), seen_sql[0])
+        # ASCII 名保持 N'…' 形状，兜底不重复加前缀。
+        seen_sql.clear()
+        eb.sr.run_probe(_raw_owner_channel, "db", "site_case_rows", "DEMO")
+        self.assertIn("Name=N'DEMO'", seen_sql[0])
         self.assertEqual(eb._n_prefix_literals(seen_sql[0]), seen_sql[0])
 
 

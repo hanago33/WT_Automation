@@ -858,6 +858,36 @@ def _looks_dependency_shaped(result: dict) -> bool:
     return ("不存在" in message) or ("找不到" in message)
 
 
+def _probe_needs_site(output_probe: str) -> bool:
+    """探针是否含 site 作用域成员（复合探针展开后任一成员 scope=site 即算）。
+
+    global/none 作用域探针与站点无关，逐站点重复跑同一 SQL 只会制造重复计数；
+    只有 site 作用域探针才需要按站点遍历（G1）。
+    """
+    members = sr.COMPOSITE_PROBES.get(str(output_probe)) or [str(output_probe)]
+    return any((sr.probe_spec(m) or {}).get("scope") == "site" for m in members)
+
+
+def _probe_sites(output_probe: str, sheet: str, rows: list[dict],
+                 default_site: Optional[str]) -> list[Optional[str]]:
+    """写后探针应跑的站点清单（G1：多站点不再坍缩 None）。
+
+    · 探针不含 site 作用域成员 → [default_site]，跑一次；
+    · site sheet 的行本身就是站点：站点名在 name 列（该 sheet 没有 site 列，
+      步前预检的 row_sites 口径在这里拿不到站点，写后核验必须另按 name 取）；
+    · 其余 sheet 按各行 site 列解析、缺省走 default_site（与步前预检同构）；
+    · 一行站点都解析不出 → [default_site]：单站点=现状（default_site 单一）；
+      多站点下 default_site=None 时 scope=site 探针按 unknown 如实上报（不再静默 ok）。
+    """
+    if not _probe_needs_site(output_probe):
+        return [default_site]
+    if sheet == "site":
+        sites = list(dict.fromkeys(str(row["name"]) for row in rows if row.get("name")))
+        return sites or [default_site]
+    sites = sorted({(row.get("site") or default_site) for row in rows} - {None})
+    return sites or [default_site]
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -969,22 +999,34 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 break
 
         if step_ok and apply:
-            probe_results = sr.run_probe(reader, db, output_probe, default_site)
+            # G1 写后探针逐站点（2026-11-06 批次A）：site 作用域探针按本 sheet 各行站点
+            # 各跑一遍 output_probe——多站点工作簿曾把站点坍缩成 None（default_site=None），
+            # scope=site 探针全 unknown，再被 elif any(unknown) 当 ok 放行，写后核验形同
+            # 虚设；单站点保持 default_site 单一（行为不回归）。任一站点 missing 且非 soft
+            # → failed；unknown 仍不硬拦（接口自身 verify 已过），但必须如实记入 reason，
+            # 不再静默 ok。
+            probe_hits: list[tuple[Optional[str], dict]] = []
+            for probe_site in _probe_sites(output_probe, sheet, rows, default_site):
+                for result_row in sr.run_probe(reader, db, output_probe, probe_site):
+                    probe_hits.append((probe_site, result_row))
             step["probes"]["output"] = [
-                {"probe": r["probe"], "status": r["status"], "count": r["count"]}
-                for r in probe_results]
-            hard_missing = [r for r in probe_results if r["status"] == "missing"
-                            and not r["soft"]]
+                {"site": site, "probe": r["probe"], "status": r["status"], "count": r["count"]}
+                for site, r in probe_hits]
+            hard_missing = [(site, r) for site, r in probe_hits
+                            if r["status"] == "missing" and not r["soft"]]
             if hard_missing:
                 step["status"] = "failed"
-                step["reason"] = "写后探针 missing：{}".format(
-                    "; ".join(r["label"] for r in hard_missing))
+                step["reason"] = "写后探针 missing：{}".format("; ".join(
+                    "[{}] {}".format(site, r["label"]) for site, r in hard_missing))
                 step_ok = False
-            elif any(r["status"] == "unknown" for r in probe_results):
-                step["status"] = "ok"
-                step["reason"] = "写后探针 unknown（接口自身 verify 已过；不拦，见 probes）"
             else:
+                unknowns = [(site, r) for site, r in probe_hits
+                            if r["status"] == "unknown"]
                 step["status"] = "ok"
+                if unknowns:
+                    step["reason"] = "写后探针 unknown（接口自身 verify 已过；不拦，见 probes）：{}".format(
+                        "; ".join("[{}] {}".format(site, r["probe"])
+                                  for site, r in unknowns))
         elif step_ok:
             step["status"] = "ok"
         steps.append(step)

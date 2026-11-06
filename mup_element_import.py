@@ -68,6 +68,29 @@ DEFAULT_CONFIG_NAME = "CaseElementConfiguration"
 _KIND_LABEL = {"mast": "测风点", "turbine": "风机", "result": "结果点"}
 
 
+def _sql_text(value: Optional[str]) -> str:
+    """文本字面量（代码页无关）：ASCII 走 mw._sql_literal（N'...'），非 ASCII 走
+    UTF-16LE hex + CONVERT（mup_site_import / mup_synthesis_import / mup_project_import
+    同款实现；2026-11-06 批次A R2 收口引入）。
+
+    为什么按名解析侧也得走 hex：site 修复（13514c6）已把站点/工况名**写侧**改成 hex 落库
+    正确，但本模块按名解析还是 `mw._sql_literal` 产 `N'...'`——批次文本按 UTF-8 喂 sqlcmd
+    stdin，sqlcmd 在这个通道上按控制台代码页（中文 Windows = CP936/GBK）解释，`-f 65001`
+    只保住输出侧。于是 `WHERE Name=N'中文站'` 的比较字面量在进程侧就被 GBK 重解码成别的
+    字，对上库内 hex 写对的真名 → 按名解析恒不命中，element 步误报「站点/案例/配置/机型
+    不存在」。hex 形式是纯 ASCII，与代码页无关。
+
+    覆盖面：按名解析 WHERE 里的用户可输中文文本（站点名/案例名/配置名/机型名）。
+    GUID / Discriminator / 常量名是 ASCII，维持 mw._sql_literal（计划形状不变）。
+    """
+    if value is None:
+        return "NULL"
+    text = str(value)
+    if all(ord(ch) < 128 for ch in text):
+        return mw._sql_literal(text)
+    return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+
 # --- 输入模型 ---------------------------------------------------------------
 @dataclass
 class ElementSpec:
@@ -135,7 +158,9 @@ def _resolve_site_and_case(db: str, site: Optional[str], case: str
     lit = mw._sql_literal
     if site:
         try:
-            rows = mw._query_rows(db, f"SELECT Id, Name FROM dbo.Sites WHERE Name={lit(site)};")
+            # R2：站点名/案例名是用户可输中文的文本列，比较字面量走 _sql_text（hex）；
+            # site_id/case_id 是库内 GUID，维持 lit。
+            rows = mw._query_rows(db, f"SELECT Id, Name FROM dbo.Sites WHERE Name={_sql_text(site)};")
         except Exception as exc:
             return None, None, None, f"无法读取目标库: {exc}"
         if not rows:
@@ -145,7 +170,7 @@ def _resolve_site_and_case(db: str, site: Optional[str], case: str
         site_id, site_name = rows[0][0], rows[0][1]
         try:
             crows = mw._query_rows(db, f"SELECT Id FROM dbo.Cases WHERE Parent_Id={lit(site_id)} "
-                                       f"AND Name={lit(case)};")
+                                       f"AND Name={_sql_text(case)};")
             if not crows:
                 names = mw._query_rows(db, f"SELECT Name FROM dbo.Cases WHERE Parent_Id={lit(site_id)};")
                 avail = "、".join(str(r[0]) for r in names) or "(无)"
@@ -155,7 +180,7 @@ def _resolve_site_and_case(db: str, site: Optional[str], case: str
         return site_id, site_name, crows[0][0], None
     try:
         rows = mw._query_rows(db, "SELECT c.Id, c.Parent_Id, s.Name FROM dbo.Cases c "
-                                  f"JOIN dbo.Sites s ON c.Parent_Id=s.Id WHERE c.Name={lit(case)};")
+                                  f"JOIN dbo.Sites s ON c.Parent_Id=s.Id WHERE c.Name={_sql_text(case)};")
     except Exception as exc:
         return None, None, None, f"无法读取目标库: {exc}"
     if not rows:
@@ -170,8 +195,9 @@ def _resolve_config(db: str, case_id: str, config_name: str
                     ) -> tuple[Optional[str], Optional[str]]:
     lit = mw._sql_literal
     try:
+        # R2：配置名是用户可输中文的文本列走 _sql_text；case_id 是 GUID 维持 lit。
         rows = mw._query_rows(db, f"SELECT Id FROM dbo.Configurations WHERE Case_Id={lit(case_id)} "
-                                  f"AND Name={lit(config_name)};")
+                                  f"AND Name={_sql_text(config_name)};")
         if not rows:
             names = mw._query_rows(db, f"SELECT Name FROM dbo.Configurations WHERE Case_Id={lit(case_id)};")
             avail = "、".join(str(r[0]) for r in names) or "(无)"
@@ -183,12 +209,12 @@ def _resolve_config(db: str, case_id: str, config_name: str
 
 def _check_wtg(db: str, wtg: str) -> tuple[Optional[dict], Optional[str]]:
     """元素不携带机型引用；此处仅校验目标库存在该机型。"""
-    lit = mw._sql_literal
     try:
-        rows = mw._query_rows(db, f"SELECT Id FROM dbo.WTType WHERE TurbineModel={lit(wtg)};")
+        # R2：机型名（TurbineModel / WTTypeVersion.Name）同为用户可输文本，走 _sql_text。
+        rows = mw._query_rows(db, f"SELECT Id FROM dbo.WTType WHERE TurbineModel={_sql_text(wtg)};")
         if rows:
             return {"matched_table": "WTType", "matched_id": rows[0][0], "query": wtg}, None
-        rows = mw._query_rows(db, f"SELECT Id FROM dbo.WTTypeVersion WHERE Name={lit(wtg)};")
+        rows = mw._query_rows(db, f"SELECT Id FROM dbo.WTTypeVersion WHERE Name={_sql_text(wtg)};")
         if rows:
             return {"matched_table": "WTTypeVersion", "matched_id": rows[0][0], "query": wtg}, None
     except Exception as exc:
