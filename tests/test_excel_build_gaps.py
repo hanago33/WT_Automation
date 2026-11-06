@@ -1,0 +1,763 @@
+# encoding: utf-8
+"""excel 编排器剩余缺口收口（G2/G3/G4/G5 数据层）契约测试。
+
+全程 mock：接口调用走注入的 runner，探针读通道走注入的 query_rows，
+回滚执行通道走注入的 sql_runner——**不连库、不起子进程、不触 GUI/HASP、不实跑计算**。
+
+四组缺口（2026-11-06 侧审 antigravity §3.2-§3.5，本轮收口）：
+  G2 核心容器 sheet 空 + 下游有行 → 静态校验期 fail-closed，不得 skipped 放行；
+  G3 每一次接口调用的 rollback.sql 路径全记进 manifest，`--rollback-manifest`
+     逆序级联执行；缺文件/执行失败如实报错，不静默；
+  G4 mapping 板块在 chain_manifest 里有契约（放 excelOnlySections，理由见该键说明），
+     CHAIN 的 section 指过去，既有七步链的预检/降级语义不回归；
+  G5 样例工作簿补齐 cfd/synthesis 行：九步全跑、两步写后探针 ready。
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import mup_excel_build as eb  # noqa: E402
+import mup_input_contract as nic  # noqa: E402
+
+HEADERS = {sheet: list(cols.keys()) for sheet, cols in eb.SHEET_COLUMNS.items()}
+SAMPLE_SITE = ["样例站", "描述", "WT", "private", 1.0, 2.0, 3.0, "", None]
+SAMPLE_PROJECT = ["PROJ_P3", "private", 39.9042, 116.4074, False]
+SAMPLE_TERRAIN = ["样例站", "NASADEM30m", None, None, None, None, None, None, None,
+                  None, None, None, None, None, None]
+SAMPLE_ELEMENT_MAST = ["mast", "M1", 1.0, 2.0, 80.0, "样例站", None, None, None, None,
+                       None, None, None]
+SAMPLE_WEATHER = ["M1", None, "testMESO", None, None, None, 80.0, 39.9, 116.4, 50.0,
+                  "private", None, None]
+
+
+def _write_book(sheets: dict) -> Path:
+    """sheets: {sheet: [row, ...]}；给 [] = 该 sheet 存在但只有表头（G2 的主场景）。"""
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    book.remove(book.active)
+    for sheet, rows in sheets.items():
+        ws = book.create_sheet(title=sheet)
+        ws.append(HEADERS[sheet])
+        for row in rows:
+            ws.append(row)
+    handle = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+    book.save(handle.name)
+    return Path(handle.name)
+
+
+def _fake_rows(count=1):
+    def _query_rows(db, sql):
+        return [[str(count)]]
+    return _query_rows
+
+
+def _rows_by_marker(mapping, default=1):
+    def _query_rows(db, sql):
+        for needle, value in mapping.items():
+            if needle in sql:
+                return [[str(value)]]
+        return [[str(default)]]
+    return _query_rows
+
+
+def _rollback_runner(calls: list, fail_sheet: str = "", written_sheets=()):
+    """假接口：成功，并按真接口的习惯把 rollback.sql 落进 work_dir。
+
+    written_sheets 里的 sheet 才「真写了库」（其余是 dry-run 面），rollback.sql 正文
+    带 sheet 名，方便回滚侧按内容辨认执行序。fail_sheet 命中的接口返回失败（停链）。
+    """
+    def _runner(script, command, work_dir):
+        calls.append((script, list(command), Path(work_dir)))
+        sheet = next((name for name in eb.SHEET_ORDER if name in script), "")
+        if fail_sheet and fail_sheet in script:
+            return {"exit_code": 3, "ok": False, "message": "接口内部失败（桩）",
+                    "code": "verify", "issues": [], "data": {}}
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if not written_sheets or sheet in written_sheets:
+            (work_dir / "rollback.sql").write_text(
+                "SET NOCOUNT ON; BEGIN TRANSACTION;\n-- rollback of %s\nDELETE x;\nCOMMIT;\n"
+                % sheet, encoding="utf-8")
+        return {"exit_code": 0, "ok": True, "message": "写入并校验通过（桩）",
+                "code": "ok", "issues": [], "data": {}}
+    return _runner
+
+
+def _dump_manifest(report: dict, name: str = "excel_build_manifest.json") -> Path:
+    """把 run_chain 负载落成磁盘上的 excel_build_manifest.json（--rollback-manifest 的输入）。"""
+    out = Path(tempfile.mkdtemp())
+    path = out / name
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+class TestG2CoreContainerFailClosed(unittest.TestCase):
+    """G2：核心容器空位必须在静态校验期拦住，不许 skipped 放行到接口里崩。"""
+
+    def test_empty_project_sheet_with_element_rows_blocks(self):
+        path = _write_book({"project": [], "element": [SAMPLE_ELEMENT_MAST]})
+        tables, _, base_dirs = eb.parse_workbook(path)
+        self.assertIn("project", tables.empty_sheets)
+        errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+        hits = [e for e in errors if "核心容器" in e and "project" in e]
+        self.assertEqual(len(hits), 1, errors)
+        self.assertIn("skipped", hits[0], "报文要把「为什么会放行」说清")
+
+    def test_empty_site_sheet_with_terrain_rows_blocks(self):
+        path = _write_book({"site": [], "terrain": [SAMPLE_TERRAIN]})
+        tables, _, base_dirs = eb.parse_workbook(path)
+        self.assertIn("site", tables.empty_sheets)
+        errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+        self.assertTrue([e for e in errors if "核心容器" in e and "site" in e], errors)
+
+    def test_chain_stops_before_any_interface_call(self):
+        """fail-closed 的位置：校验期。任何接口子进程都不该被起来（探针也不参与判定）。"""
+        calls = []
+        path = _write_book({"project": [], "site": [SAMPLE_SITE],
+                            "element": [SAMPLE_ELEMENT_MAST]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(9), runner=_rollback_runner(calls))
+        self.assertFalse(report["ok"])
+        self.assertIn("校验失败", report["stopped"])
+        self.assertEqual(calls, [], "校验失败却已经调了接口")
+        self.assertTrue([e for e in report["errors"] if "核心容器" in e], report["errors"])
+        self.assertEqual(report["rollback_plan"], [])
+
+    def test_site_container_error_names_the_real_crash_point(self):
+        """站点容器空 + element 有行：报文要说真崩溃点（接口解析不到 Sites/Cases）。"""
+        path = _write_book({"site": [], "element": [SAMPLE_ELEMENT_MAST]})
+        tables, _, base_dirs = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+        hits = [e for e in errors if "核心容器" in e]
+        self.assertEqual(len(hits), 1, errors)
+        self.assertIn("Sites/Cases", hits[0])
+        self.assertIn("skipped", hits[0])
+
+    def test_empty_project_sheet_does_not_blame_rows_that_need_nothing(self):
+        """空 project sheet 只该出一条「半声明意图」，不该冒充下游崩溃点。
+
+        链上没有接口读 dbo.Projects（mup_site_import.py:10 记「Projects 在本机金样里
+        为 0 行，建站不需要」），weather/turbine 也不挂任何容器。把它们写成「要写
+        project 板块、不到接口里不崩」就是凭空造出来的假依赖。
+        """
+        path = _write_book({"project": [], "site": [], "weather": [SAMPLE_WEATHER]})
+        tables, _, base_dirs = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+        hits = [e for e in errors if "核心容器" in e]
+        self.assertEqual(len(hits), 1, errors)
+        self.assertIn("不会产出工程容器", hits[0])
+        self.assertIn("本次有行的板块：weather", hits[0])
+
+    def test_absent_container_sheet_still_targets_library_objects(self):
+        """sheet 整张缺失 ≠ 空 sheet：只补写库里既有站点的某一步是合法用法。
+
+        侧审 §3.2 的修法不能顺手把既有「单板块补写」用法也拦掉：cfd-only 工作簿
+        显式引用库内 DEMO 站（探针 ready）时，链照跑。
+        """
+        calls = []
+        cfd_row = dict(zip(HEADERS["cfd"], ["DEMO"] + [None] * 25))
+        cfd_row["directions"] = "10"
+        path = _write_book({"cfd": [list(cfd_row.values())]})
+        tables, _, base_dirs = eb.parse_workbook(path)
+        self.assertEqual(tables.empty_sheets, set())
+        errors, _ = eb.validate_tables(tables, base_dirs, query_rows=_fake_rows(2),
+                                      db="X_verify")
+        self.assertEqual([e for e in errors if "核心容器" in e], [], errors)
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(2), runner=_rollback_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertIn("mup_cfd_import.py", [script for script, _, _ in calls])
+
+    def test_tif_global_terrain_does_not_need_site_container(self):
+        """纯 --tif 全局地形不挂站点：空 site sheet 不该拦它（拦了就是凭空造门）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tif = Path(tmp) / "dem.tif"
+            tif.write_bytes(b"II*\x00")
+            row = [None, None, str(tif), "地形A", None, None, None, None, None,
+                   None, None, None, None, None, None]
+            path = _write_book({"site": [], "terrain": [row]})
+            tables, _, base_dirs = eb.parse_workbook(path)
+            errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+            self.assertEqual([e for e in errors if "核心容器" in e], [], errors)
+
+    def test_all_empty_workbook_adds_no_container_error(self):
+        """全空（全部 skipped）：G2 一项都不加。
+
+        既有契约「workbook 没有任何数据行」是独立的一条输入错误（零副作用的簿子
+        不该起跑），由 tests/test_project_import_excel.py 钉住；本轮不放宽它，
+        G2 也不在上面叠加重复报错。
+        """
+        path = _write_book({sheet: [] for sheet in eb.SHEET_ORDER})
+        tables, _, base_dirs = eb.parse_workbook(path)
+        self.assertEqual(tables.empty_sheets, set(eb.SHEET_ORDER))
+        errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+        self.assertEqual([e for e in errors if "核心容器" in e], [], errors)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("没有任何数据行", errors[0])
+
+    def test_only_container_rows_run_fine(self):
+        """容器自己跑（下游全空）是正常空跑：project+site 两步 ok，其余 skipped。"""
+        calls = []
+        path = _write_book({"project": [SAMPLE_PROJECT], "site": [SAMPLE_SITE]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1),
+                              runner=_rollback_runner(calls, written_sheets=("project",
+                                                                            "site")))
+        self.assertTrue(report["ok"], report["stopped"])
+        status = {s["sheet"]: s["status"] for s in report["steps"]}
+        self.assertEqual(status["terrain"], "skipped")
+        self.assertEqual(status["element"], "skipped")
+
+
+class TestG3RollbackPlan(unittest.TestCase):
+    """G3①：manifest 必须把每一次写库调用的 rollback.sql 路径记全（含 project/site）。"""
+
+    def _three_step_manifest(self, fail_sheet="weather"):
+        calls = []
+        path = _write_book({"project": [SAMPLE_PROJECT], "site": [SAMPLE_SITE],
+                            "terrain": [SAMPLE_TERRAIN], "weather": [SAMPLE_WEATHER]})
+        out_dir = Path(tempfile.mkdtemp())
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+                              query_rows=_fake_rows(1),
+                              runner=_rollback_runner(calls, fail_sheet=fail_sheet))
+        return report, out_dir, calls
+
+    def test_every_completed_call_records_rollback_path(self):
+        """前三步成功、第四步失败：三段 rollback.sql 路径按执行顺序在 rollback_plan 里。
+
+        project/site 两个接口的成功负载只报 out_dir、不报 rollback——G3 之前
+        manifest 里就是缺的；现在按 out_dir/--out-dir 兜底推导补上。
+        """
+        report, _out_dir, calls = self._three_step_manifest()
+        self.assertFalse(report["ok"])
+        self.assertIn("weather", report["stopped"])
+        self.assertIn("--rollback-manifest", report["stopped"], "停链报文要指到清理入口")
+        plan = report["rollback_plan"]
+        # manifest 面：每次调用都留痕（含失败那次，路径如实为 None）
+        self.assertEqual([item["sheet"] for item in plan],
+                         ["project", "site", "terrain", "weather"], plan)
+        for item in plan:
+            self.assertEqual(item["mode"], "apply")
+            self.assertEqual(item["db"], "MUPLocalDb_x_verify")
+            if item["interface_ok"]:
+                self.assertTrue(item["sql_path"], item)
+                self.assertTrue(Path(item["sql_path"]).is_file(), item)
+        self.assertEqual([item["order"] for item in plan], [1, 2, 3, 4], plan)
+        self.assertEqual(report["rollback_gaps"], [])
+        # 执行面：失败的调用没写库 → 不进逆序序列（否则清理会卡在空路径上）
+        segments, gaps = eb.rollback_sequence(report)
+        self.assertEqual([item["sheet"] for item in segments],
+                         ["project", "site", "terrain"], segments)
+        self.assertEqual(gaps, [])
+        # 逆序跑三段（第 4 次调用失败，没有可撤的东西）
+        seen = []
+        result = eb.run_rollback(_dump_manifest(report), sql_runner=lambda db, sql: (
+            seen.append(sql), {"ok": True, "exit_code": 0, "message": ""})[1])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([item["sheet"] for item in result["segments"]],
+                         ["terrain", "site", "project"], result["segments"])
+        # steps[].calls 里同步可见（人工读 manifest 的入口不变）
+        for step in report["steps"]:
+            for call in step.get("calls") or []:
+                self.assertIn("rollback", call)
+
+    def test_missing_rollback_artifact_is_recorded_not_silent(self):
+        """接口什么都没留下（真出问题时就这样）：如实记 gap，不静默当成可回滚。"""
+        calls = []
+
+        def _bare_runner(script, command, work_dir):
+            calls.append((script, list(command), Path(work_dir)))
+            return {"exit_code": 0, "ok": True, "message": "ok", "code": "ok",
+                    "issues": [], "data": {}}
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=_bare_runner)
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertEqual(report["rollback_plan"][0]["sql_path"], None)
+        self.assertEqual(len(report["rollback_gaps"]), 1, report["rollback_gaps"])
+        self.assertIn("--rollback-manifest", report["rollback_gaps"][0])
+
+    def test_dry_run_calls_record_no_gap(self):
+        """dry-run 不写库：没有 rollback.sql 不算缺口（缺口清单只在 apply 模式有意义）。"""
+        def _bare_runner(script, command, work_dir):
+            return {"exit_code": 0, "ok": True, "message": "dry-run", "code": "ok",
+                    "issues": [], "data": {}}
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=_bare_runner)
+        self.assertEqual(report["rollback_gaps"], [])
+        self.assertEqual(report["rollback_plan"][0]["mode"], "dry-run")
+
+
+class TestG3CascadeRollback(unittest.TestCase):
+    """G3②：--rollback-manifest 逆序级联执行；缺文件/失败如实报错。"""
+
+    def _write_manifest(self, report, name="excel_build_manifest.json"):
+        out = Path(tempfile.mkdtemp())
+        path = out / name
+        path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+
+    def _plan_report(self, sheets, sqls):
+        """构造一份「已按序写库」的 manifest 负载，rollback.sql 内容按 sheet 可辨。"""
+        out = Path(tempfile.mkdtemp())
+        plan = []
+        for order, sheet in enumerate(sheets, start=1):
+            work = out / "apply" / "{}-{}".format(sheet, order)
+            work.mkdir(parents=True, exist_ok=True)
+            sql_path = work / "rollback.sql"
+            sql_path.write_text(sqls[sheet], encoding="utf-8")
+            plan.append({"order": order, "sheet": sheet, "section": sheet,
+                         "mode": "apply", "db": "MUPLocalDb_x_verify",
+                         "sql_path": str(sql_path), "exists": True,
+                         "interface_ok": True, "auto_rollback": None})
+        return {"ok": False, "mode": "apply", "db": "MUPLocalDb_x_verify",
+                "excel": "x.xlsx", "errors": [], "warnings": [],
+                "steps": [], "stopped": "步骤 {} 失败".format(sheets[-1]),
+                "rollback_plan": plan, "rollback_gaps": []}
+
+    def test_rollback_runs_segments_in_reverse_order(self):
+        report = self._plan_report(
+            ["project", "site", "terrain"],
+            {"project": "DELETE FROM dbo.Projects; -- PROJ",
+             "site": "DELETE FROM dbo.Cases; -- SITE",
+             "terrain": "DELETE FROM dbo.EnvironmentData; -- TERRAIN"})
+        seen = []
+
+        def _sql_runner(db, sql):
+            seen.append((db, sql))
+            return {"ok": True, "exit_code": 0, "message": "(2 rows affected)"}
+        result = eb.run_rollback(self._write_manifest(report), sql_runner=_sql_runner)
+        self.assertTrue(result["ok"], result)
+        marks = [next(mark for mark in ("PROJ", "SITE", "TERRAIN") if mark in sql)
+                 for _, sql in seen]
+        self.assertEqual(marks, ["TERRAIN", "SITE", "PROJ"],
+                         "级联回滚必须逆序（后建的先撤）")
+        self.assertEqual([db for db, _ in seen], ["MUPLocalDb_x_verify"] * 3)
+        self.assertEqual([item["status"] for item in result["segments"]], ["ok"] * 3)
+        self.assertEqual([item["order"] for item in result["segments"]], [3, 2, 1])
+
+    def test_missing_sql_path_reported_honestly(self):
+        """写了库却没有 rollback.sql 记录：不进序列（免得卡住后面的段），转成如实 gaps。"""
+        report = self._plan_report(["project", "site"],
+                                   {"project": "DELETE FROM dbo.Projects; -- PROJ",
+                                    "site": "DELETE FROM dbo.Cases; -- SITE"})
+        report["rollback_plan"][1]["sql_path"] = None
+        report["rollback_plan"][1]["exists"] = False
+        seen = []
+        result = eb.run_rollback(
+            self._write_manifest(report),
+            sql_runner=lambda db, sql: seen.append(sql) or
+            {"ok": True, "exit_code": 0, "message": ""})
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(result["gaps"]), 1, result["gaps"])
+        self.assertTrue(any("rollback.sql" in gap for gap in result["gaps"]), result["gaps"])
+        self.assertEqual([item["order"] for item in result["segments"]], [1],
+                         "缺路径的那段不进序列，能撤的那段照样按逆序撤掉")
+        self.assertEqual(len(seen), 1)
+        self.assertIn("PROJ", seen[0])
+
+    def test_execution_failure_stops_chain_and_marks_not_run(self):
+        """首段执行失败：如实 failed，剩下的段落标 not-run，绝不报「已清理干净」。"""
+        report = self._plan_report(
+            ["project", "site", "terrain"],
+            {"project": "DELETE FROM dbo.Projects; -- PROJ",
+             "site": "DELETE FROM dbo.Cases; -- SITE",
+             "terrain": "DELETE FROM dbo.EnvironmentData; -- TERRAIN"})
+
+        def _sql_runner(db, sql):
+            if "TERRAIN" in sql:
+                return {"ok": False, "exit_code": 1,
+                        "message": "Msg 547: FOREIGN KEY constraint refused"}
+            return {"ok": True, "exit_code": 0, "message": ""}
+        result = eb.run_rollback(self._write_manifest(report), sql_runner=_sql_runner)
+        self.assertFalse(result["ok"])
+        statuses = [item["status"] for item in result["segments"]]
+        self.assertEqual(statuses[0], "failed")
+        self.assertEqual(statuses[1:], ["not-run", "not-run"], result["segments"])
+        self.assertIn("FOREIGN KEY", result["segments"][0]["message"])
+        self.assertTrue(result["errors"])
+
+    def test_empty_sql_file_counted_as_no_action_not_failure(self):
+        report = self._plan_report(["project"], {"project": "   \n"})
+        seen = []
+        result = eb.run_rollback(
+            self._write_manifest(report),
+            sql_runner=lambda db, sql: seen.append(sql) or
+            {"ok": True, "exit_code": 0, "message": ""})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["segments"][0]["status"], "empty")
+        self.assertEqual(seen, [])
+
+    def test_dry_run_segments_are_not_rolled_back(self):
+        """dry-run 段落不进回滚序列：跑它的 DELETE 会把库里既有对象删掉，那是新事故。"""
+        report = self._plan_report(["project"], {"project": "DELETE -- PROJ"})
+        for item in report["rollback_plan"]:
+            item["mode"] = "dry-run"
+        seen = []
+        result = eb.run_rollback(
+            self._write_manifest(report),
+            sql_runner=lambda db, sql: seen.append(sql) or
+            {"ok": True, "exit_code": 0, "message": ""})
+        self.assertEqual(result["segments"], [])
+        self.assertEqual(seen, [])
+        self.assertTrue(result["ok"])
+
+    def test_legacy_manifest_falls_back_to_step_calls(self):
+        """G3 之前的老 manifest（没有 rollback_plan）：退回 steps[].calls[].rollback。"""
+        out = Path(tempfile.mkdtemp())
+        sql_a = out / "a" / "rollback.sql"
+        sql_b = out / "b" / "rollback.sql"
+        sql_a.parent.mkdir(parents=True, exist_ok=True)
+        sql_b.parent.mkdir(parents=True, exist_ok=True)
+        sql_a.write_text("DELETE -- SITE", encoding="utf-8")
+        sql_b.write_text("DELETE -- TERRAIN", encoding="utf-8")
+        legacy = {"ok": False, "mode": "apply", "db": "MUPLocalDb_x_verify",
+                  "steps": [{"sheet": "site", "calls": [{"rollback": str(sql_a)}]},
+                            {"sheet": "terrain", "calls": [{"rollback": str(sql_b)}]}]}
+        seen = []
+        result = eb.run_rollback(
+            self._write_manifest(legacy),
+            sql_runner=lambda db, sql: seen.append(sql) or
+            {"ok": True, "exit_code": 0, "message": ""})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(seen, ["DELETE -- TERRAIN", "DELETE -- SITE"])
+
+    def test_legacy_dry_run_manifest_rolls_back_nothing(self):
+        """老 manifest 没有 per-call mode：顶层 mode=dry-run 时一段都不许撤。
+
+        dry-run 也会落 rollback.sql（接口自产的撤销面），但库里什么都没写。
+        把它当 apply 段落逆序执行，等于凭空删掉目标库的既有对象——那是比 G3
+        要修的问题更糟的新事故，所以这条口径必须被测试钉住。
+        """
+        out = Path(tempfile.mkdtemp())
+        sql = out / "rollback.sql"
+        sql.write_text("DELETE -- PROJECT", encoding="utf-8")
+        legacy = {"ok": True, "mode": "dry-run", "db": "MUPLocalDb_x_verify",
+                  "steps": [{"sheet": "project",
+                             "calls": [{"rollback": str(sql), "ok": True}]}]}
+        seen = []
+        result = eb.run_rollback(
+            self._write_manifest(legacy),
+            sql_runner=lambda db, sql: seen.append(sql) or
+            {"ok": True, "exit_code": 0, "message": ""})
+        self.assertEqual(seen, [], "dry-run 负载不该执行任何 SQL")
+        self.assertEqual(result["segments"], [])
+        self.assertTrue(result["ok"], result)
+
+    def test_guards_reject_prod_and_off_whitelist(self):
+        """回滚也是写：生产库硬拒 + 白名单两道守卫照吃，且不起任何 SQL。"""
+        seen = []
+        runner = lambda db, sql: seen.append(sql) or {"ok": True, "exit_code": 0,
+                                                      "message": ""}  # noqa: E731
+        for db in ("MUPLocalDb", "muplocaldb"):
+            report = self._plan_report(["project"], {"project": "DELETE -- PROJ"})
+            report["db"] = db
+            result = eb.run_rollback(self._write_manifest(report), sql_runner=runner)
+            self.assertFalse(result["ok"], db)
+            self.assertIn("生产库", result["errors"][0])
+        report = self._plan_report(["project"], {"project": "DELETE -- PROJ"})
+        report["db"] = "MUPLocalDb_copycat"
+        result = eb.run_rollback(self._write_manifest(report), sql_runner=runner)
+        self.assertFalse(result["ok"])
+        self.assertIn("白名单", result["errors"][0])
+        self.assertEqual(seen, [], "守卫不通过却执行了 SQL")
+
+    def test_cli_default_lists_plan_without_writing(self):
+        """CLI 面：--rollback-manifest 默认只列序列，加 --apply 才执行（与主链同口径）。"""
+        report = self._plan_report(["project", "site"],
+                                   {"project": "DELETE -- PROJ", "site": "DELETE -- SITE"})
+        manifest = self._write_manifest(report)
+        seen = []
+        original = eb.default_sql_runner
+        eb.default_sql_runner = (lambda db, sql: seen.append(sql) or
+                                 {"ok": True, "exit_code": 0, "message": ""})
+        try:
+            self.assertEqual(eb.main(["--rollback-manifest", str(manifest),
+                                      "--db", "MUPLocalDb_x_verify"]), eb.EXIT_OK)
+            self.assertEqual(seen, [], "默认不该执行回滚")
+            self.assertEqual(eb.main(["--rollback-manifest", str(manifest),
+                                      "--db", "MUPLocalDb_x_verify", "--apply"]),
+                             eb.EXIT_OK)
+            self.assertEqual(len(seen), 2, seen)
+            self.assertIn("SITE", seen[0])  # 逆序：先撤 site
+            self.assertIn("PROJ", seen[1])
+        finally:
+            eb.default_sql_runner = original
+
+    def test_cli_json_payload_is_parseable_and_reverse_ordered(self):
+        """`--rollback-manifest --json` 与主链同口径：stdout 只有一个 JSON 负载。
+
+        脚本化清理（副本库实测驱动、CI 里的回归步骤）吃这个负载判断逆序执行序，
+        所以序列必须能从 JSON 读到，而不是只活在人读的 [INFO] 文本行里。
+        """
+        report = self._plan_report(["project", "site", "terrain"],
+                                   {"project": "DELETE -- PROJ",
+                                    "site": "DELETE -- SITE",
+                                    "terrain": "DELETE -- TERRAIN"})
+        manifest = self._write_manifest(report)
+        seen = []
+        original = eb.default_sql_runner
+        eb.default_sql_runner = (lambda db, sql: seen.append(sql) or
+                                 {"ok": True, "exit_code": 0, "message": ""})
+        try:
+            buffer = StringIO()
+            with redirect_stdout(buffer):
+                code = eb.main(["--rollback-manifest", str(manifest),
+                                "--db", "MUPLocalDb_x_verify", "--json"])
+            self.assertEqual(code, eb.EXIT_OK)
+            plan = json.loads(buffer.getvalue())
+            self.assertEqual(plan["mode"], "rollback")
+            self.assertTrue(plan["dry_run"], "默认口径不执行回滚")
+            self.assertEqual([s["sheet"] for s in plan["segments"]],
+                             ["terrain", "site", "project"])
+            self.assertEqual([s["order"] for s in plan["segments"]], [3, 2, 1])
+            self.assertEqual(seen, [], "--json 只列序列时不该执行 SQL")
+
+            buffer = StringIO()
+            with redirect_stdout(buffer):
+                code = eb.main(["--rollback-manifest", str(manifest),
+                                "--db", "MUPLocalDb_x_verify", "--apply", "--json"])
+            self.assertEqual(code, eb.EXIT_OK)
+            ran = json.loads(buffer.getvalue())
+            self.assertTrue(ran["ok"], ran)
+            self.assertFalse(ran.get("dry_run"))
+            self.assertEqual([s["sheet"] for s in ran["segments"]],
+                             ["terrain", "site", "project"])
+            self.assertEqual([s["status"] for s in ran["segments"]], ["ok"] * 3)
+            self.assertTrue(Path(ran["report_path"]).is_file(),
+                            "报告落盘路径要在负载里可寻")
+            self.assertEqual(len(seen), 3, seen)
+        finally:
+            eb.default_sql_runner = original
+
+    def test_cli_rejects_prod_db_from_manifest(self):
+        report = self._plan_report(["project"], {"project": "DELETE -- PROJ"})
+        report["db"] = "MUPLocalDb"
+        manifest = self._write_manifest(report)
+        self.assertEqual(eb.main(["--rollback-manifest", str(manifest), "--apply"]),
+                         eb.EXIT_INPUT)
+
+    def test_cli_needs_excel_and_db_for_chain_runs(self):
+        """--excel/--db 从 required=True 降级成「跑链时必填」：漏了必须报错，不能默默跑空。"""
+        with self.assertRaises(SystemExit) as caught:
+            eb.main([])
+        self.assertNotEqual(caught.exception.code, 0)
+
+
+class TestG4MappingSectionContract(unittest.TestCase):
+    """G4：mapping 板块在 chain_manifest 里有契约，CHAIN 的 section 指过去。"""
+
+    def test_manifest_declares_mapping_contract(self):
+        manifest = eb._load_manifest()
+        spec = manifest["sections"]["mapping"]
+        self.assertEqual(spec["dependsOn"], ["project", "element"])
+        self.assertEqual(spec["outputProbe"], "mapping_element_rows")
+        for probe in (spec["readyProbe"], spec["outputProbe"]):
+            self.assertTrue(probe in eb.sr.PROBES or probe in eb.sr.COMPOSITE_PROBES,
+                            probe)
+        for dep in spec["dependsOn"]:
+            self.assertIn(dep, manifest["sections"], dep)
+
+    def test_chain_wires_mapping_sheet_to_section(self):
+        entry = next(item for item in eb.CHAIN if item[0] == "mapping")
+        self.assertEqual(entry[1], "mapping")
+        self.assertEqual(entry[2], "mapping_element_rows")
+        self.assertTrue(all(item[1] for item in eb.CHAIN),
+                        "九个 sheet 现在都该有板块归属（悬空就是 G4 的成因）")
+
+    def test_mapping_participates_in_step_preflight(self):
+        """mapping 步入场要过自己的预检：库里没有默认配置 → 拦，且不调接口。"""
+        calls = []
+        site_row = list(SAMPLE_SITE)
+        mapping_row = dict(zip(HEADERS["mapping"],
+                               ["样例站", 1.0, 2.0, 3.0, 4.0, None, None, None, None,
+                                125.0, 100.0, "Map1", None, None, None, None]))
+        path = _write_book({"site": [site_row], "mapping": [list(mapping_row.values())]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows_by_marker({"dbo.Configurations": 0}),
+                              runner=_rollback_runner(calls, written_sheets=("site",)))
+        self.assertFalse(report["ok"])
+        mapping_step = next(s for s in report["steps"] if s["sheet"] == "mapping")
+        self.assertEqual(mapping_step["section"], "mapping")
+        self.assertEqual(mapping_step["status"], "failed")
+        self.assertIn("configuration_rows", mapping_step["reason"])
+        self.assertNotIn("mup_mapping_import.py", [script for script, _, _ in calls])
+
+    def test_full_chain_semantics_unchanged(self):
+        """既有七步链行为不变：元素/地形缺块在生产者更早的队列里仍只提示，不拦。"""
+        calls = []
+        mapping_row = dict(zip(HEADERS["mapping"],
+                               ["样例站", 1.0, 2.0, 3.0, 4.0, None, None, None, None,
+                                125.0, 100.0, "Map1", None, None, None, None]))
+        element_row = list(SAMPLE_ELEMENT_MAST)
+        path = _write_book({"project": [SAMPLE_PROJECT], "site": [SAMPLE_SITE],
+                            "terrain": [SAMPLE_TERRAIN], "weather": [SAMPLE_WEATHER],
+                            "element": [element_row],
+                            "mapping": [list(mapping_row.values())]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows_by_marker({"dbo.Configurations": 0}),
+                              runner=_rollback_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        warnings = " ".join(report["warnings"])
+        self.assertIn("[预检-提示]", warnings)
+        self.assertIn("configuration_rows", warnings)
+        self.assertIn("更早的板块", warnings, "mapping 的前者在队列里会更早跑：只提示，不拦")
+        self.assertNotIn("blocking", warnings)
+        order = [script for script, _, _ in calls]
+        self.assertEqual(order, ["mup_project_import.py", "mup_site_import.py",
+                                 "mup_terrain_import.py", "mup_weather_import.py",
+                                 "mup_element_import.py", "mup_mapping_import.py"],
+                         "G4 之后链序不变：mapping 有板块了，但不该多调或少调任何接口")
+
+    def test_gui_binding_contract_not_polluted(self):
+        """磁盘上的 manifest 形状不能让 GUI 绑定契约报致命「未知板块」（G4 的落点选择）。"""
+        raw = json.loads(eb.MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertNotIn("mapping", raw["sections"],
+                         "mapping 进 sections 会让 WT_Launcher._chain_problem_is_fatal "
+                         "把它判成致命未知板块 → 弹窗阻止运行")
+        self.assertIn("mapping", raw["excelOnlySections"])
+        gui_keys = ["terrain", "project", "weather", "turbine", "element", "cfd",
+                    "comprehensive", "export_result"]
+        problems = nic.validate_chain_manifest(raw, str(eb.BASE_DIR), section_keys=gui_keys)
+        self.assertEqual(problems, [], problems)
+
+
+class TestG5SampleCarriesCfdAndSynthesisRows(unittest.TestCase):
+    """G5（数据层部分）：样例工作簿补齐 cfd/synthesis 行，九步全跑、写后探针 ready。"""
+
+    SAMPLE = Path(eb.BASE_DIR) / "samples" / "excel_build_sample.xlsx"
+
+    def _sample_tables(self):
+        return eb.parse_workbook(self.SAMPLE)
+
+    def test_sample_has_cfd_and_synthesis_rows(self):
+        tables, _, base_dirs = self._sample_tables()
+        self.assertEqual(tables.empty_sheets, set(),
+                         "样例里再没有空 sheet（G5 前 cfd/synthesis 只有表头）")
+        self.assertEqual(len(tables["cfd"]), 1)
+        self.assertEqual(len(tables["synthesis"]), 1)
+        errors, warnings = eb.validate_tables(tables, base_dirs, query_rows=_fake_rows(5),
+                                              db="MUPLocalDb_x_verify")
+        self.assertEqual(errors, [], errors)
+
+    def test_cfd_row_parameters_are_the_ones_the_interface_accepts(self):
+        tables, _, _ = self._sample_tables()
+        row = tables["cfd"][0]
+        self.assertTrue(row["site"], "cfd 行必须自己说清挂在哪个站点")
+        self.assertTrue(row["directions"], "风向必须显式：零风向扇区的自动解析要风频矩阵")
+        self.assertTrue(all(0 <= float(part) <= 360 for part in
+                            str(row["directions"]).replace("，", ",").split(",")
+                            if part.strip()), row["directions"])
+
+    def test_synthesis_row_uses_a_channel_the_interface_can_actually_run(self):
+        """样例综合行走克隆通道：零综合的新 case 拿不到 ComputationId 键映射（D1），
+        --seed 在那种库态下必失败，所以样例必须指向既有综合——这是数据层闭环的真实边界。"""
+        tables, _, _ = self._sample_tables()
+        row = tables["synthesis"][0]
+        self.assertFalse(row["seed"])
+        self.assertTrue(row["clone-from"])
+        self.assertTrue(row["configuration"])
+
+    def test_nine_step_chain_calls_cfd_and_synthesis_with_ready_probes(self):
+        calls = []
+        tables, _, _ = self._sample_tables()
+        out_dir = Path(tempfile.mkdtemp())
+        written = ("project", "site", "terrain", "weather", "turbine", "element",
+                   "mapping", "cfd", "synthesis")
+        report = eb.run_chain(self.SAMPLE, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=out_dir, query_rows=_fake_rows(1),
+                              runner=_rollback_runner(calls, written_sheets=written))
+        self.assertTrue(report["ok"], report["stopped"])
+        scripts = [script for script, _, _ in calls]
+        self.assertIn("mup_cfd_import.py", scripts)
+        self.assertIn("mup_synthesis_import.py", scripts)
+        status = {s["sheet"]: s for s in report["steps"]}
+        for sheet, probe in (("cfd", "cfd_object_rows"),
+                             ("synthesis", "synthesis_seed_rows")):
+            step = status[sheet]
+            self.assertEqual(step["status"], "ok", step)
+            outputs = step["probes"]["output"]
+            self.assertTrue(outputs, sheet)
+            self.assertEqual({o["probe"] for o in outputs}, {probe})
+            self.assertTrue(all(o["status"] == "ready" for o in outputs), outputs)
+        # 九步都在链上（skipped 只允许没有行的 sheet；样例现在九个 sheet 全有行）
+        self.assertEqual([s["status"] for s in report["steps"]], ["ok"] * 9)
+        # G3：九步的 rollback.sql 路径也全记下了（清理入口拿得到完整序列）
+        self.assertEqual(len(report["rollback_plan"]), len(calls))
+        self.assertTrue(all(item["sql_path"] for item in report["rollback_plan"]))
+        self.assertEqual(report["rollback_gaps"], [])
+        self.assertNotIn("--danger-write-prod", str([argv for _, argv, _ in calls]))
+
+
+class TestG5PreflightSiteRetarget(unittest.TestCase):
+    """G5 附带修正：链级预检不能拿「本队列要造的站点」去问库内既有站点的前置。
+
+    样例工作簿同时做两件事：造一个新站（site sheet），又把综合行落在库里已有综合的
+    DEMO 工况上（D1：零综合的新 case 起不了首张卡）。链级预检只按 default_site 问一次，
+    于是 synthesis_seed_rows 按新站查=0 → 整条链被拦在起跑线。这不是「缺前置」，
+    是问错了对象。
+    """
+
+    def _book(self, synthesis_site: str):
+        synthesis_row = {
+            "site": synthesis_site, "case": "WT", "clone-from": "综合5",
+            "configuration": "不带绘图"}
+        values = [None] * len(HEADERS["synthesis"])
+        headers = HEADERS["synthesis"]
+        for key, value in synthesis_row.items():
+            values[headers.index(key)] = value
+        return _write_book({"site": [SAMPLE_SITE], "synthesis": [values]})
+
+    def _rows(self):
+        """读通道按站点字面量路由：DEMO 有既有综合（ready），要造的新站没有（0）。"""
+        new_hex = "0x" + "样例站".encode("utf-16-le").hex().upper()
+
+        def _query_rows(db, sql):
+            if "dbo.WRAAnalysis" in sql:
+                if "N'DEMO'" in sql:
+                    return [["3"]]
+                if new_hex in sql:
+                    return [["0"]]
+            return [["1"]]
+        return _query_rows
+
+    def test_library_site_reference_is_reasked_and_released(self):
+        calls = []
+        path = self._book("DEMO")
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=self._rows(), runner=_rollback_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        warnings = " ".join(report["warnings"])
+        self.assertIn("重问已 ready", warnings, report["warnings"])
+        self.assertIn("mup_synthesis_import.py", [script for script, _, _ in calls])
+
+    def test_site_the_chain_itself_creates_stays_fail_closed(self):
+        """反面对照：综合行落在本队列要造的新站上 → D1 硬前置照拦，不许被洗白。"""
+        calls = []
+        path = self._book("样例站")
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=self._rows(), runner=_rollback_runner(calls))
+        self.assertFalse(report["ok"])
+        self.assertIn("全链预检 blocking", report["stopped"])
+        self.assertEqual(calls, [], "被拦住了却还起了接口")
+
+
+if __name__ == "__main__":
+    unittest.main()

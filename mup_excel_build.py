@@ -7,21 +7,34 @@
 每步用 chain_manifest 的 readyProbe/outputProbe 做就绪闸 → 汇总 manifest。
 
 三条铁律（编排器自身的红线，先于各接口闸门）：
-  · **零自写 SQL**：编排器对库的全部访问只有 `mup_section_readiness` 的只读探针
-    （SELECT COUNT(*)，探针 owner 语义不变）；其余一切读写都发生在被调接口内部。
-    本模块不 import sqlcmd 封装、不拼任何业务 SQL。
+  · **零自写 SQL**：编排器对库的读只有 `mup_section_readiness` 的只读探针
+    （SELECT COUNT(*)，探针 owner 语义不变）；业务 SQL 一律由被调接口自己产生。
+    唯一写通道例外是 `--rollback-manifest`（G3 级联回滚）：它把**接口自己落盘的
+    rollback.sql 原文**喂给接口同款执行通道（mup_weather_import._run_sql）逆序执行，
+    编排器逐字转发、不拼一条业务 SQL、不改一个字节。
   · **生产库硬拒**：`--db` 命中生产库 MUPLocalDb（大小写不敏感）一律拒绝，连
     dry-run 也拒（规划用途请对副本库做）；`--apply` 还要求库名落在
     *_verify/_test/_sandbox 白名单。守卫函数复用 mup_weather_import 的
     is_prod_db / apply_ok（mup_site_import 同款引用），不改语义、不放宽。
+    `--rollback-manifest` 同样吃这两道守卫（回滚是写操作，不因「只是清理」而放宽）。
   · **不触发计算**：argv 组装面只覆盖各接口「建对象/挂载」参数；`--danger-write-prod`
     与任何发送计算面不存在于本模块。synthesis 固定走 --seed（表单直建首种子，
-    建对象不发送；同 case 无既有综合时按接口自身的 D1 边界 fail-closed）。
+    建对象不发送；同 case 无既有综合时按接口自身的 D1 边界 fail-closed）或
+    --clone-from（克隆本 case 既有综合）——两条通道都只建对象，发送计算面在
+    本模块不存在。样例工作簿的 synthesis 行走克隆通道，原因见 D1：零综合的新
+    case 拿不到元素级 ComputationId 键映射，接口自己拒。
 
-失败语义（survey §3.3：不做跨接口总事务）：
-  任一步预检/接口退出码/写后探针失败 → 立即停链，manifest 落盘（含每步
-  rollback.sql 路径与探针结果）。回滚 = 各接口自己的分段 rollback.sql 由人工按
-  manifest 逆序执行；编排器不假装原子，也不替接口回滚。
+失败语义（survey §3.3：不做跨接口总事务，但 G3 起提供「一键逆序清理」）：
+  · 静态校验期 fail-closed（G2）：核心容器 sheet（project/site）在 workbook 里
+    有表头却无数据行 → 直接报错停链，**不得**把该步标成 skipped 让下游靠
+    「队列更早位置有生产者」假放行。站点容器（site）空是下游真崩点；工程容器
+    （project）空没有行级消费者，拦的是「sheet 在场却没数据行」这种半声明意图。
+  · 任一步预检/接口退出码/写后探针失败 → 立即停链，manifest 落盘；每一步的
+    rollback.sql 路径按执行顺序完整记进 `rollback_plan`（接口没报路径时按
+    `--out-dir` 兜底推导，仍找不到就把这一步如实记进 `rollback_gaps`，不静默）。
+  · 级联回滚 = `--rollback-manifest <manifest.json> --apply`：按 `rollback_plan`
+    **逆序**逐段执行接口自产的 rollback.sql。编排器仍不假装原子：首个失败即停，
+    未跑完的段落如实记 `not-run` 交给人工。
 
 sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）：
   project   → mup_project_import    （project 板块：dbo.Projects 单行工程容器；
@@ -31,7 +44,17 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
   weather   → mup_weather_import    （tim/tim-from/TI/TISD）
   turbine   → mup_turbine_import    （.wtg → blob → 12 行）
   element   → mup_element_import    （mast/turbine/result，按调用参数分组合并）
-  mapping   → mup_mapping_import    （Quad_* 绘图；manifest 无独立板块，探针直用）
+  mapping   → mup_mapping_import    （Quad_* 绘图。G4 起在 chain_manifest 的
+                                     excelOnlySections.mapping 有板块契约：
+                                     dependsOn=[project,element] + readyProbe +
+                                     outputProbe=mapping_element_rows。为什么放
+                                     在 sections 之外：mup_input_contract 的 GUI 绑定
+                                     契约把「sections 里出现 SIMPLE_SECTIONS 之外的
+                                     板块」判成**致命**问题（WT_Launcher._chain_problem_
+                                     is_fatal → 弹窗阻止运行），而 mapping 只是数据层
+                                     板块、GUI 没有对应板块键。编排器装载 manifest 时
+                                     把 excelOnlySections 并回 sections 的内存副本再
+                                     交给预检 owner，owner 侧的依赖/降级语义零改动。）
   cfd       → mup_cfd_import        （CFD 对象+参数快照；绝不发送计算）
   synthesis → mup_synthesis_import  （--seed 首种子表单直建）
 """
@@ -48,13 +71,18 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import mup_section_readiness as sr
+import mup_weather_import as mw  # G3 回滚执行通道：接口自己也用 mw._run_sql 跑 rollback.sql
 from mup_weather_import import apply_ok, is_prod_db  # 生产库/白名单守卫的唯一口径
 
 BASE_DIR = Path(__file__).resolve().parent
 MANIFEST_PATH = BASE_DIR / "chain_manifest.json"
 
-# 编排序 = survey §3.3 v1+v2 顺序；None = manifest 无独立板块（mapping），
-# 探针名直接取 PROBES 键（owner 仍是 mup_section_readiness，不新增抽象）。
+# 编排序 = survey §3.3 v1+v2 顺序。section=manifest 板块键：
+#   · 九个 sheet 现在全部有板块归属（G4 收口 mapping 悬空）；GUI 绑定契约里的
+#     八个板块在 chain_manifest 的 `sections`，数据层独有的 `mapping` 在
+#     `excelOnlySections`，装载时并回内存副本（见 _load_manifest）。
+#   · 仍允许 None：表示「manifest 里没有这个板块」，此时不做板块预检、探针名直接
+#     取 PROBES 键（owner 仍是 mup_section_readiness，不新增抽象）。今天没有这种步。
 CHAIN: list[tuple[str, Optional[str], str]] = [
     # (sheet, manifest 板块键(或 None), 该步写后 outputProbe 探针名)
     # P3-3 板块归属裁定：Projects 行（工程容器）与 Sites/Cases 行是同一 GUI「创建一个
@@ -65,12 +93,41 @@ CHAIN: list[tuple[str, Optional[str], str]] = [
     ("weather", "weather", "weather_climatology_rows"),
     ("turbine", "turbine", "turbine_type_rows"),
     ("element", "element", "element_point_rows"),
-    ("mapping", None, "mapping_element_rows"),
+    ("mapping", "mapping", "mapping_element_rows"),
     ("cfd", "cfd", "cfd_object_rows"),
     ("synthesis", "comprehensive", "synthesis_seed_rows"),
 ]
 
 SHEET_ORDER = [item[0] for item in CHAIN]
+
+# --- G2：核心容器 sheet 的静态归属（不看库，编排器侧判据） --------------------
+# 两张容器 sheet 拦的是**两种不同的病**，判据必须分开，否则会把不存在的问题说成会崩：
+#   · site = Sites/Cases/Configurations 站点容器（mup_site_import 写）。下游接口
+#     真的按站点名解析它（mup_element/mapping/cfd/synthesis/terrain 都查 dbo.Sites/
+#     dbo.Cases），空容器 ⇒ 该步 skipped ⇒ 下游到接口里才崩 ⇒ **按行拦**。
+#   · project = dbo.Projects 工程容器（mup_project_import 写）。链上没有任何下游消费
+#     者读它（mup_site_import.py:10 记「Projects 在本机金样里为 0 行，建站不需要」），
+#     所以空 project sheet 不是崩溃点。但它照样必须拦，拦的是**半声明的意图**：
+#     sheet 在场=你声明了这一步，零数据行=它什么都不会产；Excel 里清空单元格比删掉
+#     sheet 页容易得多，静默 skipped 会让人以为工程容器已经建出来了。
+# 注意别照抄 chain_manifest 的 dependsOn：那里的板块键「project」同时盖住 project
+# 与 site 两张 sheet（GUI 一个「新建工程项目」流程），它说的是板块依赖，不是 sheet
+# 之间的消费关系。
+CORE_CONTAINER_SHEETS = ("project", "site")
+
+# sheet → 它这一行真需要的站点容器（缺失即报错，不看库）。weather 气候与 turbine
+# 机型都是库内独立对象（不挂站点也不挂工程），site 自己也不依赖工程容器。
+# terrain 的 site 需求是**条件**的，见 _row_containers（纯 --tif 全局地形不挂站点）。
+CONTAINER_CONSUMERS: dict[str, tuple[str, ...]] = {
+    "site": (),
+    "terrain": ("site",),
+    "weather": (),
+    "turbine": (),
+    "element": ("site",),
+    "mapping": ("site",),
+    "cfd": ("site",),
+    "synthesis": ("site",),
+}
 
 # Excel 里不允许出现的列名：这些面只归命令行/编排器控制。
 RESERVED_COLUMNS = {"db", "apply", "json", "out-dir", "dry-run",
@@ -293,8 +350,27 @@ def _resolve_path(raw: str, base_dirs: list[Path]) -> Path:
     return (base_dirs[-1] / candidate).resolve()
 
 
+class _WorkbookTables(dict):
+    """parse_workbook 的表集合：普通 dict（sheet → 数据行）+ 一个附加事实。
+
+    `empty_sheets` = workbook 里**出现了**（有表头/有 sheet 页）但一行数据都没有的
+    已知 sheet 名。G2 的 fail-closed 判据要用它区分两件完全不同的事：
+      · sheet 缺失 = 用户有意只对库里既有对象补写某一步（既有 cfd-only / element-only
+        用例就属这类）→ 交给既有探针闸与接口自身闸门；
+      · sheet 在而空 = 队列声明了这一步却产不出容器 → 静态拦（站点容器空=下游真崩，
+        工程容器空=半声明意图，两套话术见 core_container_gaps）。
+    属性挂在 dict 子类上而不是给返回值扩一位：既有 `tables, warnings, base_dirs =
+    parse_workbook(...)` 的调用面（含测试）零变化。传普通 dict 进来时按「无空 sheet
+    信息」处理（validate_tables 用 getattr 兜底），不会凭空新增拦截。
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.empty_sheets: set[str] = set()
+
+
 def parse_workbook(excel_path: Path) -> tuple[dict[str, list[dict]], list[str], list[Path]]:
-    """读 workbook → (tables, warnings, base_dirs)。
+    """读 workbook → (tables, warnings, base_dirs)。tables 见 _WorkbookTables。
 
     只认 9 个已知 sheet 名；表头行归一后与 SHEET_COLUMNS 对齐，数据行转成
     {列名: 值, _row: 行号}。相对路径列后续按 base_dirs（Excel 目录 → 仓库根）还原。
@@ -309,7 +385,7 @@ def parse_workbook(excel_path: Path) -> tuple[dict[str, list[dict]], list[str], 
         raise BuildError("无法读取 Excel {}: {}".format(excel_path, exc))
 
     base_dirs = [excel_path.resolve().parent, BASE_DIR]
-    tables: dict[str, list[dict]] = {name: [] for name in SHEET_ORDER}
+    tables: _WorkbookTables = _WorkbookTables((name, []) for name in SHEET_ORDER)
     warnings: list[str] = []
     for sheet_name in book.sheetnames:
         target = _norm_header(sheet_name)
@@ -321,6 +397,13 @@ def parse_workbook(excel_path: Path) -> tuple[dict[str, list[dict]], list[str], 
                     if r is not None and any(v is not None and str(v).strip() != ""
                                              for v in r)]
         if not raw_rows:
+            # sheet 在 workbook 里但连表头都没有一行非空文本：记进 empty_sheets，
+            # 让 G2 静态校验看得见「这一步被声明了却产不出东西」。
+            tables.empty_sheets.add(target)
+            continue
+        if len(raw_rows) < 2:
+            # 只有表头行 = 「有表头、零数据行」，同样计入空容器（G2 的主场景）。
+            tables.empty_sheets.add(target)
             continue
         headers = [_norm_header(v) for v in raw_rows[0]]
         for column in [h for h in headers if h in RESERVED_COLUMNS]:
@@ -363,13 +446,77 @@ def _resolve_check_path(column: str, raw: Any, row: dict, base_dirs: list[Path],
                       .format(where, column, path))
 
 
+def _row_containers(sheet: str, row: dict) -> tuple[str, ...]:
+    """这一行落地需要哪些核心容器 sheet 先有数据行（G2 的按行判据①）。
+
+    terrain 是唯一要分模式的：--tif 全局库模式只要不给 site/mount-site，产物不挂站点，
+    缺 site 容器不算它的事；mount-stream 模式（必带 site）与 tif+site/tif+mount-site
+    都要站点容器在场。其余 sheet 按 CONTAINER_CONSUMERS 直取。今天取值只会是
+    「site」或空：dbo.Projects 没有行级消费者，它的空位走判据②（见 core_container_gaps）。
+    """
+    containers = tuple(CONTAINER_CONSUMERS.get(sheet, ()))
+    if sheet == "terrain" and "site" in containers \
+            and not row.get("mount-stream") \
+            and not row.get("site") and not row.get("mount-site"):
+        containers = tuple(item for item in containers if item != "site")
+    return containers
+
+
+def core_container_gaps(tables: dict[str, list[dict]],
+                        empty_sheets: Any = None) -> list[str]:
+    """G2：核心容器 sheet 有表头无数据行 → 静态 fail-closed 的报错清单。
+
+    只认「sheet 在 workbook 里、却没有数据行」（parse_workbook 的 empty_sheets）。
+    sheet 整张缺失**不在这里管**：那是「只对库里既有对象补写某一步」的合法用法
+    （既有 cfd-only / element-only 工作簿即此类），交给 site 引用探针 + 接口自身闸门。
+
+    两套判据两套话术（理由见 CONTAINER_CONSUMERS 上方注释）：
+      ① 站点容器空 + 有行要挂它 → 逐行报，说的是真崩溃点（接口解析不到 Sites/Cases）；
+      ② 工程容器空 + 本簿另有别的行要跑 → 汇总一条，报的是半声明的意图，不冒充崩溃点。
+    """
+    empties = set(empty_sheets if empty_sheets is not None
+                  else getattr(tables, "empty_sheets", ()) or ())
+    empties &= set(CORE_CONTAINER_SHEETS)
+    if not empties:
+        return []
+    gaps: list[str] = []
+    for sheet in SHEET_ORDER:
+        for row in tables.get(sheet) or []:
+            for container in _row_containers(sheet, row):
+                if container not in empties or tables.get(container):
+                    continue
+                gaps.append("sheet「{}」第 {} 行要挂进站点容器，但核心容器 sheet「site」"
+                            "在本工作簿里只有表头、没有数据行：site 步会被标 skipped，"
+                            "下游到接口里才崩（按站点名解析不到 Sites/Cases）。请给"
+                            "「site」补行，或整张删掉它（表示复用目标库已有站点）。"
+                            .format(sheet, row["_row"]))
+    if "project" in empties and not tables.get("project"):
+        consumers = [name for name in SHEET_ORDER
+                     if name != "project" and (tables.get(name) or [])]
+        if consumers:
+            gaps.append("核心容器 sheet「project」只有表头、没有数据行：project 步会被标 "
+                        "skipped，本工作簿不会产出工程容器（dbo.Projects）。这不是下游"
+                        "崩溃点（链上没有接口读 Projects，建站也不需要），但 sheet 在场就"
+                        "是声明了这一步，空着跑完你会以为容器已经建好——补行，或整张删掉"
+                        "「project」sheet 表示「这次不建工程容器」（本次有行的板块：{}）"
+                        .format("、".join(consumers)))
+    return gaps
+
+
 def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                     query_rows: Optional[Callable] = None,
                     db: Optional[str] = None) -> tuple[list[dict], list[str]]:
     """静态校验 + 跨 sheet 依赖检查（chain_manifest dependsOn 语义的 Excel 侧）。
 
     返回 (errors, warnings)。依赖规则：site 列引用的名字不在 site sheet →
-    谑 site_case_rows 只读探针；探针 missing → 拦截，unknown → 告警。
+    查 site_case_rows 只读探针；探针 missing → 拦截，unknown → 告警。
+
+    G2（2026-11-06 缺口收口）：另加一条**不看库**的静态判据
+    （core_container_gaps）——核心容器 sheet（project/site）在本工作簿里有表头却
+    没有数据行、而下游 sheet 有行要消费它 → 直接报错停链。这一条不许靠 manifest
+    dependsOn 的「队列更早位置有生产者」降级放行：那个降级的前提是生产者真会跑，
+    容器 sheet 空时它是 skipped，前提是假的。两张容器的判据不同（站点容器按行拦、
+    工程容器按「半声明意图」汇总拦），见 CONTAINER_CONSUMERS 上方注释。
     """
     errors: list[str] = []
     warnings: list[str] = []
@@ -378,6 +525,8 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         for row in sheet_rows:
             for message in row.get("_errors") or ():
                 errors.append(message)
+    # G2：核心容器空位（静态，先于一切库探针——库里有什么都不该让它放行）。
+    errors.extend(core_container_gaps(tables))
     site_names = [row.get("name") for row in tables.get("site", []) if row.get("name")]
     default_site = site_names[0] if len(site_names) == 1 else None
 
@@ -888,6 +1037,122 @@ def _probe_sites(output_probe: str, sheet: str, rows: list[dict],
     return sites or [default_site]
 
 
+def _load_manifest() -> dict:
+    """装载 chain_manifest，并把 `excelOnlySections` 并回 sections 的内存副本。
+
+    G4（mapping 板块契约收口）：mapping 只有数据层写者、GUI 没有对应板块键，
+    所以契约写在 manifest 的 `excelOnlySections` 里而不是 `sections`——那里被
+    mup_input_contract.validate_chain_manifest 用 SIMPLE_SECTIONS 当白名单，
+    多出来的板块键会被判**致命**「未知板块」，WT_Launcher 直接弹窗阻止运行。
+    并回内存副本后，owner（mup_section_readiness.preflight_sections）看到的就是
+    一个正常板块：dependsOn/readyProbe/outputProbe 全走既有语义，owner 侧零改动、
+    零新抽象。落盘的 manifest 文件形状不动（只增一个顶层键）。
+    """
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    sections = manifest.setdefault("sections", {})
+    for key, spec in (manifest.get("excelOnlySections") or {}).items():
+        if key in sections or not isinstance(spec, dict):
+            continue  # GUI 板块同名时以 sections 为准（不让 excel 面覆盖绑定契约）
+        sections[key] = spec
+    return manifest
+
+
+def _reask_blocking_at_real_sites(manifest: dict, chain_keys: list[str], db: str,
+                                  tables: dict, blocking: list[dict],
+                                  advisories: list[dict], reader: Callable,
+                                  titles: dict,
+                                  default_site: Optional[str]) -> tuple[list[dict], list[dict]]:
+    """把「按 default_site 问错了对象」的 blocking 项按行上的真实站点重问一遍。
+
+    只在**该板块每一行的站点都是库内既有站点**（不是本工作簿要造的站点）时才重问：
+      · 要造的站点本来就还不存在，问它 missing 是正常语义（owner 的「更早生产者会产它」
+        降级已经处理过这种情形），重问只会把真缺块洗白；
+      · 库里既有站点的产物是静态可查的，按它问才是问对了问题。
+    重问用同一份 chain_keys（依赖顺序不变 ⇒ 降级口径一字不变），只取该板块的结果：
+      · 重问后不再 blocking → 撤销这一项，换成一条如实的提示（写清按哪个站点重问的）；
+      · 重问后仍 blocking → 照拦（问题问对了，结论可信）。
+    """
+    if not blocking:
+        return blocking, advisories
+    created = {str(row.get("name") or "").strip()
+               for row in tables.get("site") or [] if row.get("name")}
+    # created/default_site 一律用调用方已经算好的口径（site_names[0]），这里只补一个
+    # 「本工作簿会造的站点集合」判据，不重新推导缺省站点——两处推导不一致就是新坑。
+    # 板块 → 它每一行解析出的站点（缺省走 default_site）；全是外部站点才允许重问。
+    per_section: dict[str, list[str]] = {}
+    external_only: dict[str, bool] = {}
+    for sheet, section, _probe in CHAIN:
+        if not section:
+            continue
+        for row in tables.get(sheet) or []:
+            site = str(row.get("site") or "").strip() or (default_site or "")
+            bucket = per_section.setdefault(section, [])
+            if site and site not in bucket:
+                bucket.append(site)
+    for section, sites in per_section.items():
+        external_only[section] = bool(sites) and all(
+            site not in created for site in sites)
+
+    cache: dict[str, tuple[list[dict], list[dict]]] = {}
+    kept: list[dict] = []
+    extra: list[dict] = list(advisories)
+    for item in blocking:
+        section = str(item.get("section") or "")
+        if not external_only.get(section):
+            kept.append(item)
+            continue
+        still_missing = False
+        asked: list[str] = []
+        for site in per_section[section]:
+            if site not in cache:
+                cache[site] = sr.preflight_sections(manifest, chain_keys, db, site,
+                                                    reader, titles=titles)
+            asked.append(site)
+            if any(str(hit.get("section") or "") == section
+                   for hit in cache[site][0]):
+                still_missing = True
+        if still_missing:
+            kept.append(item)
+            continue
+        extra.append({"section": section, "kind": "retargeted", "probe": item.get("probe"),
+                      "message": "板块「{}」的缺块判据是按队列站点问的（问错了对象）："
+                                 "按行上引用的库内站点 {} 重问已 ready，放行（{}）".format(
+                                     titles.get(section, section), "、".join(asked),
+                                     item["message"][:120])})
+    return kept, extra
+
+
+def _rollback_artifact(result: dict, work_dir: Path) -> tuple[Optional[str], Optional[dict]]:
+    """一次接口调用留下了什么回滚产物（G3：manifest 必须把每步路径记全）。
+
+    接口负载里 `data.rollback` 的形状本来就不统一，这里一次收口：
+      · 字符串路径（terrain/weather/element/mapping/cfd/synthesis 成功态）→ 直接用；
+      · dict（写后校验失败、接口自己已经执行过 rollback）→ 记 auto_rollback，
+        路径另从 out_dir/rollback.sql 取；
+      · 缺失（project/site 两个接口的成功负载只报 out_dir）→ 按接口约定
+        「rollback.sql 就落在 --out-dir 里」兜底推导，再退一步用编排器自己给的
+        work_dir。两处都不存在 → 返回 None，调用方把这一步如实记进 rollback_gaps，不静默。
+    """
+    data = result.get("data") or {}
+    auto: Optional[dict] = None
+    raw = data.get("rollback")
+    candidates: list[Path] = []
+    if isinstance(raw, dict):
+        auto = raw
+    elif isinstance(raw, str) and raw.strip():
+        candidates.append(Path(raw.strip()))
+    if data.get("out_dir"):
+        candidates.append(Path(str(data["out_dir"])) / "rollback.sql")
+    candidates.append(Path(work_dir) / "rollback.sql")
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate), auto
+        except OSError:  # pragma: no cover - 路径非法/网络盘抖动，如实当成没找到
+            continue
+    return None, auto
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -906,7 +1171,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     if errors:
         return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                 "errors": errors, "warnings": parse_warnings + warnings,
-                "steps": [], "stopped": "校验失败（fail-closed，未调任何接口）"}
+                "steps": [], "stopped": "校验失败（fail-closed，未调任何接口）",
+                "rollback_plan": [], "rollback_gaps": []}
 
     warnings = parse_warnings + warnings
     site_names = [row["name"] for row in tables["site"] if row.get("name")]
@@ -916,12 +1182,22 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     # 由 owner（mup_section_readiness）实现，编排器不重新解释依赖。
     # P3-3 后 project/site 两步同属 manifest 板块「project」——去重，避免同一板块
     # 被预检两遍出双份 blocking/advisory。
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    manifest = _load_manifest()
     titles = {key: spec.get("title", key) for key, spec in manifest["sections"].items()}
     chain_keys = list(dict.fromkeys(
         section for sheet, section, _ in CHAIN if section and tables[sheet]))
     blocking, advisories = sr.preflight_sections(manifest, chain_keys, db,
                                                  default_site, reader, titles=titles)
+    # 链级预检只按 default_site 问了一次。当同一个工作簿既建「本队列要造的站点」、
+    # 又引用「库里已经存在的站点」（样例工作簿：新建站 + 综合行克隆 DEMO 的综合5）时，
+    # 后者的判据会被问错对象——按新站查既有综合，必然 missing，于是整条链被拦在起跑线。
+    # 修法（G5）：把 blocking 项按「该板块的行真正引用的库内站点」重问一遍（keys 仍是
+    # 全链，dependsOn 的「更早生产者」降级语义一字不改），重问到 ready 就撤销该项、
+    # 留下如实提示；重问仍 missing 就照拦。库内站点是否存在由 site_case_rows 自己判，
+    # 不在这件事上加新抽象。
+    blocking, advisories = _reask_blocking_at_real_sites(
+        manifest, chain_keys, db, tables, blocking, advisories, reader, titles,
+        default_site)
     for item in blocking:
         warnings.append("[预检-blocking] " + item["message"])
     for item in advisories:
@@ -929,11 +1205,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     if blocking:
         return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                 "errors": [], "warnings": warnings, "steps": [],
-                "stopped": "全链预检 blocking（{} 项）——见 warnings 逐条边界".format(len(blocking))}
+                "stopped": "全链预检 blocking（{} 项）——见 warnings 逐条边界".format(len(blocking)),
+                "rollback_plan": [], "rollback_gaps": []}
 
     steps: list[dict] = []
     stopped: Optional[str] = None
     call_index = 0
+    # G3：按执行顺序记录每一次调用留下的 rollback.sql（级联回滚吃这个序列，逆序跑）。
+    rollback_plan: list[dict] = []
+    rollback_gaps: list[str] = []
     # dry-run 专用：依赖「本 workbook 更早 sheet 将创建的对象」的步骤在 dry-run 里
     # 必然解析失败（库态不变），这不是编排错误——单列 expected-dry-run，不告失败。
     produced_earlier: set[str] = set()
@@ -981,8 +1261,24 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                      "code": result["code"]}
             if result.get("issues"):
                 entry["issues"] = result["issues"]
-            if result.get("data", {}).get("rollback"):
-                entry["rollback"] = str(result["data"]["rollback"])
+            sql_path, auto_rollback = _rollback_artifact(result, work_dir)
+            entry["rollback"] = sql_path  # None 也照样写出来：缺了要看得见，不静默
+            if auto_rollback is not None:
+                entry["auto_rollback"] = auto_rollback
+            rollback_plan.append({"order": call_index, "sheet": sheet,
+                                  "section": section, "mode": mode, "db": db,
+                                  "sql_path": sql_path,
+                                  "exists": bool(sql_path),
+                                  "interface_ok": bool(result["ok"]),
+                                  "auto_rollback": auto_rollback})
+            # 缺口只记「这次调用真写了库、却找不到撤销面」。失败的调用没提交（或接口
+            # 已经自己按 rollback.sql 撤过），把它算成缺口会在回滚时把整条序列卡死。
+            if sql_path is None and apply and result["ok"]:
+                rollback_gaps.append(
+                    "第 {} 次调用（sheet={}）没有可定位的 rollback.sql：接口负载没报路径，"
+                    "编排器给的 --out-dir 与接口自报 out_dir 里也没有该文件；"
+                    "本步已写库的产物不能经 --rollback-manifest 自动清理，请手工处理"
+                    .format(call_index, sheet))
             step["calls"].append(entry)
             if not result["ok"]:
                 if not apply and _looks_dependency_shaped(result) and produced_earlier:
@@ -1034,7 +1330,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             produced_earlier.add(sheet)
             continue
         if apply:
-            stopped = "步骤 {} 失败——停链（后续步骤未执行；各步 rollback.sql 见 calls）".format(sheet)
+            stopped = ("步骤 {} 失败——停链（后续步骤未执行；每一步的 rollback.sql 见 "
+                       "steps[].calls 与 rollback_plan，清理半途中断的副本库用 "
+                       "`--rollback-manifest <manifest> --apply`）".format(sheet))
             break
         # dry-run：继续把后续步骤的静态图景跑完（各自独立 dry-run，互不写库）
     if not apply:
@@ -1047,26 +1345,283 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     ok = stopped is None
     return {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
             "errors": [], "warnings": warnings, "steps": steps,
-            "stopped": stopped}
+            "stopped": stopped,
+            # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
+            "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps}
+
+
+# --- G3：级联回滚（把半途中断的副本库清干净） ------------------------------
+
+def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
+    """从 excel_build_manifest.json 负载里取出「按执行顺序的回滚段落」。
+
+    返回 (segments, gaps)。segments 每项 {order, sheet, mode, db, sql_path}，
+    gaps 是「该步有写库动作但找不到 rollback.sql」的如实清单（不静默）。
+
+    两条来源，新旧兼容：
+      · `rollback_plan`（G3 起每次运行都写）；
+      · 老 manifest 没这个键 → 退回 `steps[].calls[].rollback`，那是 G3 之前
+        唯一被记下来的路径（project/site 两步当年根本没记）。
+        老负载没有 per-call mode，用顶层 `mode` 当整次运行的口径：dry-run 的老
+        manifest 一段都不撤（它没写库，照 rollback.sql 跑 DELETE 只会删掉既有对象）。
+    筛选口径有两条，都为「清理」这件事本身可信：
+      · 只保留 apply 段落——dry-run 不写库，回滚它没有意义（真去跑 dry-run 产物里的
+        DELETE 反而会把库里既有对象删掉）；
+      · apply 段落里没有 rollback.sql 路径的**不进序列**：那要么根本没写库（失败
+        的调用），要么是无撤销面的写库。前者撤不到东西是正常的，后者转成 gaps 如实
+        报。把它们当段落执行只会让整条逆序清理卡在一个空路径上，反而盖住真该撤的段。
+    """
+    gaps = list(manifest_report.get("rollback_gaps") or [])
+    segments: list[dict] = []
+
+    def _take(order: Any, sheet: Any, section: Any, mode: Any, db: Any,
+              path: Any, wrote: bool) -> None:
+        if str(mode or "apply") != "apply":
+            return
+        if path:
+            segments.append({"order": order, "sheet": sheet, "section": section,
+                             "mode": mode, "db": db, "sql_path": str(path)})
+        elif wrote:
+            gaps.append("第 {} 段（sheet={}）写了库却没有 rollback.sql 路径："
+                        "这一段本工具撤不掉，请手工核对".format(order, sheet))
+
+    plan = manifest_report.get("rollback_plan")
+    if isinstance(plan, list) and plan:
+        for item in plan:
+            _take(item.get("order"), item.get("sheet"), item.get("section"),
+                  item.get("mode", "apply"), item.get("db"), item.get("sql_path"),
+                  bool(item.get("interface_ok", True)))
+        return segments, gaps
+
+    legacy_mode = str(manifest_report.get("mode") or "apply")
+    for step in manifest_report.get("steps") or []:
+        # 老 manifest 没有 per-call mode，也没有 per-call db：退回整次运行的口径。
+        # 顶层 mode=dry-run 时必须一段都不撤——dry-run 也产 rollback.sql，但库里
+        # 什么都没写，照文件跑 DELETE 反而会把库里既有对象删掉。
+        for call in step.get("calls") or []:
+            _take(len(segments) + 1, step.get("sheet"), step.get("section"),
+                  call.get("mode") or legacy_mode,
+                  call.get("db") or manifest_report.get("db"), call.get("rollback"),
+                  bool(call.get("ok", True)))
+    return segments, gaps
+
+
+def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
+                 db: Optional[str] = None) -> dict:
+    """按 excel_build_manifest.json **逆序**执行各步 rollback.sql（G3 一键清理）。
+
+    语义与红线：
+      · 目标库取 manifest 里的 `db`（可 --db 覆盖），必须过生产库硬拒 + 白名单两道
+        守卫——回滚是写操作，不因「只是清理」放宽；
+      · 段落 = rollback_sequence()，按 order **倒着**跑（FK 逆序：后建的先撤）；
+      · 编排器逐字转发接口自产的 rollback.sql，不拼一条业务 SQL、不改一个字节；
+      · 不假装原子：首个失败/缺文件即停，剩下的段落如实标 `not-run` 交人工；
+      · 缺文件、空文件、执行失败都进 errors 上抛给调用方，退出码非 0。
+    返回负载 {ok, mode:'rollback', db, manifest, segments(逆序执行序), stopped,
+    gaps}，调用方（main）负责落盘 rollback_report.json。
+    """
+    try:
+        report = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "mode": "rollback", "db": db or "",
+                "manifest": str(manifest_path), "segments": [],
+                "errors": ["manifest 读取失败: {}".format(exc)], "stopped": "manifest 不可用"}
+    if not isinstance(report, dict):
+        return {"ok": False, "mode": "rollback", "db": db or "",
+                "manifest": str(manifest_path), "segments": [],
+                "errors": ["manifest 根节点必须是对象"], "stopped": "manifest 形状不对"}
+
+    target_db = str(db or report.get("db") or "").strip()
+    if not target_db:
+        return {"ok": False, "mode": "rollback", "db": "", "manifest": str(manifest_path),
+                "segments": [], "errors": ["manifest 里没有目标库名，且没给 --db"],
+                "stopped": "目标库未知——拒绝回滚"}
+    if is_prod_db(target_db):
+        return {"ok": False, "mode": "rollback", "db": target_db,
+                "manifest": str(manifest_path), "segments": [],
+                "errors": ["生产库 {} 硬拒：回滚是写操作，只允许白名单副本库".format(target_db)],
+                "stopped": "生产库拒绝"}
+    if not apply_ok(target_db):
+        return {"ok": False, "mode": "rollback", "db": target_db,
+                "manifest": str(manifest_path), "segments": [],
+                "errors": ["目标库 {} 不在白名单（须以 _verify/_test/_sandbox 结尾）".format(target_db)],
+                "stopped": "白名单拒绝"}
+
+    segments, gaps = rollback_sequence(report)
+    runner = sql_runner or default_sql_runner
+    executed: list[dict] = []
+    stopped: Optional[str] = None
+    for segment in reversed(segments):
+        item = {"order": segment.get("order"), "sheet": segment.get("sheet"),
+                "section": segment.get("section"), "db": target_db,
+                "sql_path": segment.get("sql_path"), "status": "pending"}
+        executed.append(item)
+        path = segment.get("sql_path")
+        if not path:
+            item["status"] = "missing"
+            item["message"] = "该步没有 rollback.sql 记录（见 manifest gaps），无法自动回滚"
+            stopped = "第 {} 段（sheet={}）缺 rollback.sql 记录——停在这里".format(
+                item["order"], item["sheet"])
+            break
+        try:
+            sql = Path(path).read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            item["status"] = "missing"
+            item["message"] = "rollback.sql 读不到: {}（{}）".format(path, exc)
+            stopped = "第 {} 段 rollback.sql 不可读——停在这里".format(item["order"])
+            break
+        if not sql.strip():
+            # 空文件 = 该步本来就没有撤销面（例如零删除的计划）：如实记录，不算失败。
+            item["status"] = "empty"
+            item["message"] = "rollback.sql 是空文件，无需执行"
+            continue
+        result = runner(target_db, sql) or {}
+        item["exit_code"] = result.get("exit_code")
+        item["message"] = str(result.get("message") or "")[-500:]
+        if result.get("ok"):
+            item["status"] = "ok"
+            continue
+        item["status"] = "failed"
+        stopped = "第 {} 段（sheet={}）rollback.sql 执行失败——停在这里，后续未跑".format(
+            item["order"], item["sheet"])
+        break
+    if stopped:
+        done = {e["order"] for e in executed}
+        # 剩下的段落按同一逆序口径列出来（越靠后建的越该先撤），状态如实记 not-run。
+        for segment in [s for s in reversed(segments) if s.get("order") not in done]:
+            executed.append({"order": segment.get("order"), "sheet": segment.get("sheet"),
+                             "section": segment.get("section"), "db": target_db,
+                             "sql_path": segment.get("sql_path"), "status": "not-run",
+                             "message": "前一段失败/缺文件，本段未执行（人工决定）"})
+    errors = ["[{}] {}".format(e["order"], e.get("message") or e["status"])
+              for e in executed if e["status"] in ("missing", "failed", "not-run")]
+    errors.extend("[gap] " + text for text in gaps)
+    return {"ok": stopped is None and not gaps, "mode": "rollback", "db": target_db,
+            "manifest": str(manifest_path), "segments": executed,
+            "errors": errors, "gaps": gaps, "stopped": stopped}
+
+
+def default_sql_runner(db: str, sql: str) -> dict:
+    """生产回滚执行通道：接口自己用的那条 sqlcmd 通道（mw._run_sql），原样转发。"""
+    ok, out, err = mw._run_sql(db, sql, timeout=600)
+    return {"ok": bool(ok), "exit_code": 0 if ok else 1,
+            "message": (out or err or ("ok" if ok else "sqlcmd 失败"))[-500:]}
 
 
 # --- CLI ---------------------------------------------------------------------
+
+# --- 回滚 CLI（G3）：从 main() 分出去，主链入口的面不变 --------------------
+
+def _rollback_entry(manifest_path: Path, apply: bool, db: Optional[str],
+                    as_json: bool = False) -> int:
+    """`--rollback-manifest`：默认只列逆序序列（不写库），加 --apply 才真执行。
+
+    与主链同口径：默认干跑、--apply 才动库。这里「动库」= 按逆序执行接口自产的
+    rollback.sql（DELETE 段），所以同样吃生产库硬拒 + 白名单两道守卫。
+    `--json` 同样与主链同口径：成功路径的 stdout 只有一个 JSON 负载（脚本化调用用）。
+    """
+    if not manifest_path.is_file():
+        print("[FAIL] manifest 不存在: {}".format(manifest_path))
+        return EXIT_INPUT
+    try:
+        report = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print("[FAIL] manifest 读取失败: {}".format(exc))
+        return EXIT_INPUT
+    if not isinstance(report, dict):
+        print("[FAIL] manifest 根节点必须是对象")
+        return EXIT_INPUT
+    target_db = str(db or report.get("db") or "").strip()
+    if not target_db:
+        print("[FAIL] manifest 里没有目标库名，且没给 --db：拒绝回滚（不知道要清哪个库）")
+        return EXIT_INPUT
+    if is_prod_db(target_db):
+        print("[FAIL] 生产库 {} 硬拒：回滚是写操作，只允许白名单副本库".format(target_db))
+        return EXIT_INPUT
+    if not apply_ok(target_db):
+        print("[FAIL] 目标库 {} 不在白名单（须以 _verify/_test/_sandbox 结尾）".format(target_db))
+        return EXIT_INPUT
+
+    segments, gaps = rollback_sequence(report)
+    if not segments:
+        if as_json:
+            print(json.dumps({"ok": not gaps, "mode": "rollback", "dry_run": not apply,
+                              "db": target_db, "manifest": str(manifest_path),
+                              "segments": [], "gaps": gaps,
+                              "stopped": None if not gaps else "存在无撤销面的写库段落"},
+                             ensure_ascii=False, indent=2))
+        print("[INFO] manifest {} 里没有 apply 段落可回滚（全是 dry-run/skipped）".format(
+            manifest_path))
+        for gap in gaps:
+            print("[WARN] " + gap)
+        return EXIT_OK
+    if not apply:
+        # 默认（dry-run 口径）：只把逆序序列如实交出去，一条 SQL 都不执行。
+        if as_json:
+            print(json.dumps({"ok": True, "mode": "rollback", "dry_run": True,
+                              "db": target_db, "manifest": str(manifest_path),
+                              "segments": list(reversed(segments)), "gaps": gaps,
+                              "stopped": None}, ensure_ascii=False, indent=2))
+        else:
+            print("[INFO] 逆序回滚序列（db={}，共 {} 段）：".format(target_db, len(segments)))
+            for segment in reversed(segments):
+                print("         {} <- {}  {}".format(
+                    segment.get("order"), segment.get("sheet"),
+                    segment.get("sql_path") or "（无 rollback.sql）"))
+            for gap in gaps:
+                print("[WARN] " + gap)
+            print("[INFO] 未执行：加 --apply 才真按上面的序列跑 rollback.sql（写操作）")
+        return EXIT_OK
+
+    result = run_rollback(manifest_path, db=target_db)
+    out_file = manifest_path.parent / "rollback_report.json"
+    result["report_path"] = str(out_file)  # 落盘负载与 stdout JSON 同形状
+    out_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return EXIT_OK if result["ok"] else EXIT_CHAIN
+    for item in result["segments"]:
+        print("         [{}] {} {} {}".format(
+            item["status"], item.get("order"), item.get("sheet"),
+            item.get("message") or ""))
+    if result["ok"]:
+        print("[OK] 级联回滚完成（{} 段）；报告: {}".format(len(result["segments"]), out_file))
+        return EXIT_OK
+    print("[FAIL] {}；报告: {}".format(result["stopped"] or "回滚未全部成功", out_file))
+    for error in result["errors"]:
+        print("[ERR] " + error)
+    return EXIT_CHAIN
+
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Excel 驱动建站薄编排层：解析多 sheet Excel → 按序调既有 9 接口 CLI。"
                     "默认 dry-run；--apply 才落库且只接受 *_verify/_test/_sandbox 副本库。")
-    parser.add_argument("--excel", required=True, help="多 sheet 工作簿路径")
-    parser.add_argument("--db", required=True, help="目标副本库（生产库 MUPLocalDb 硬拒）")
+    parser.add_argument("--excel", help="多 sheet 工作簿路径（跑链时必填）")
+    parser.add_argument("--db", help="目标副本库（生产库 MUPLocalDb 硬拒；跑链时必填）")
     parser.add_argument("--apply", action="store_true",
                         help="真正按序写库（默认 dry-run：各接口只产 plan/rollback）")
+    parser.add_argument("--rollback-manifest", metavar="MANIFEST.json",
+                        help="G3 级联回滚：按 excel_build_manifest.json 的 rollback_plan "
+                             "逆序执行各步 rollback.sql（默认只列序列，加 --apply 才执行）。"
+                             "同样吃生产库硬拒 + 白名单守卫")
     parser.add_argument("--vault-root", help="副本 vault 根（weather/terrain-tif 需要，"
                                              "不得指向生产 vault）")
     parser.add_argument("--mup-dir", help="MUP 安装目录（weather 的 C# 宿主定位）")
     parser.add_argument("--out-dir", help="manifest 与各步 plan/rollback 产物目录")
-    parser.add_argument("--json", action="store_true", help="stdout 输出完整 manifest JSON")
+    parser.add_argument("--json", action="store_true",
+                        help="stdout 只输出完整 JSON 负载（跑链=excel_build_manifest；"
+                             "--rollback-manifest=回滚序列/回滚报告）")
     args = parser.parse_args(argv)
 
+    if args.rollback_manifest:
+        return _rollback_entry(Path(args.rollback_manifest), apply=args.apply,
+                               db=str(args.db).strip() if args.db else None,
+                               as_json=args.json)
+
+    if not args.excel or not args.db:
+        parser.error("跑全链必须给 --excel 与 --db；只想清理半途中断的副本库请用 "
+                     "--rollback-manifest <excel_build_manifest.json>")
     db = str(args.db).strip()
     if is_prod_db(db):
         print("[FAIL] 生产库 {} 硬拒（含 dry-run）：请先复制副本库，编排器只对副本操作".format(db))
