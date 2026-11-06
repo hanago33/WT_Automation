@@ -13,6 +13,8 @@ MUP「主面板 → 新建建模」最终落三张表：
 ----
   · 默认 dry-run；写库只允许副本库（*_verify / *_test / *_sandbox）。
   · 单事务 + 回滚脚本 + 写后校验（投影长度、Cases 中心联动、默认配置存在）。
+  · 用户可输中文的文本列（站点名/描述/工况名/投影）一律走 `_sql_text()`：
+    非 ASCII ⇒ UTF-16LE hex，与 sqlcmd stdin 的代码页无关（见该函数注释）。
   · 投影：官方 EPSG:4531 WKT 725 字符（内嵌常量 OFFICIAL_WKT_4531；脚本同目录
     wkt_4531_official.txt 存在时优先读文件），不依赖任何外部审查目录。
 """
@@ -42,6 +44,45 @@ OFFICIAL_WKT_4531 = 'PROJCS["CGCS2000 / 3-degree Gauss-Kruger zone 43", GEOGCS["
 DEFAULT_WKT_PATH = Path(__file__).with_name("wkt_4531_official.txt")
 
 ACCESS_LEVELS = {"public": 0, "group": 1, "private": 2}
+
+# _verify 的 SELECT 列数（顺序见该函数）；读回行必须严格等于它才可信。
+_VERIFY_COLUMNS = 9
+
+
+def _sql_text(value: Optional[str]) -> str:
+    """文本字面量（代码页无关）：ASCII 走 mw._sql_literal（N'...'），非 ASCII 走
+    UTF-16LE hex + CONVERT（mup_synthesis_import / mup_project_import 同款实现）。
+
+    为什么 site 面也必须绕开 N'...' 直写（2026-11-06 端到端首验暴露，副本库实测）：
+    mw._run_sql 把脚本按 UTF-8 字节喂 sqlcmd stdin，sqlcmd 在这个通道上按**控制台
+    代码页**（中文 Windows = CP936/GBK）解释批次文本——`-f 65001` 只保住输出侧。
+    于是 `N'复现站甲'` 落库成 6 个乱码字（实测 DATALENGTH 12/LEN 6/UNICODE 28598，
+    真值应为 8/4/22797）；更糟的是**查重复读用的还是同一条被改写批次**，两头错得一致，
+    等值比较照样返回 1，旧版 _verify 因此对坏行报「写后校验通过」。某些字（首验用的
+    `ExcelP0样例站`）的 GBK 重解释会把收尾的 `'` 吞成双字节字的尾字节，直接
+    `Unclosed quotation mark` 报错，site 步整段失败。
+    hex 形式是纯 ASCII，与代码页无关；读回侧走 0/1 比较列，不过控制台文本通道。
+
+    覆盖面：站点名（写侧 + 同名查重 WHERE 同口径）、描述、投影 WKT、工况名。
+    GUID / Discriminator / 常量名是 ASCII，维持 mw._sql_literal（计划形状不变）。
+    """
+    if value is None:
+        return "NULL"
+    text = str(value)
+    if all(ord(ch) < 128 for ch in text):
+        return mw._sql_literal(text)
+    return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+
+def _sql_text_eq(column: str, value: Optional[str]) -> str:
+    """写后校验用的 0/1 比较列：`column` 与 `_sql_text(value)` 在**库内**判等。
+
+    只回 0/1（纯 ASCII），所以不经过 sqlcmd 的文本输出通道——那条通道在 CP936 下会把
+    乱码值再翻一次，读回来看着像对的（本次实测正是这样骗过人的）。NULL 走双向 IS NULL。
+    """
+    lit = _sql_text(value)
+    return (f"CASE WHEN {column} = {lit} "
+            f"OR ({column} IS NULL AND {lit} IS NULL) THEN 1 ELSE 0 END")
 
 
 @dataclass
@@ -162,7 +203,7 @@ def build_plan(spec: SiteSpec, db: str, owner_id: Optional[str] = None,
 
     try:
         existing = mw._query_rows(
-            db, f"SELECT Id FROM dbo.Sites WHERE Name={mw._sql_literal(spec.name)};")
+            db, f"SELECT Id FROM dbo.Sites WHERE Name={_sql_text(spec.name)};")
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
     if existing and not replace:
@@ -191,14 +232,16 @@ def build_plan(spec: SiteSpec, db: str, owner_id: Optional[str] = None,
         "Projection,OfflineTimeStampStr,TimeStampStr,CreationDate,ModificationDate,"
         "Discriminator,CreatorId,OwnerId,AccessLevel) VALUES ("
         # 空描述统一写 SQL NULL（与生产金样 DEMO 站点同构；test 站点为「测试」）。
-        f"{lit(site_id)},{lit(spec.name)},{lit(spec.description or None)},NULL,NULL,"
+        f"{lit(site_id)},{_sql_text(spec.name)},{_sql_text(spec.description or None)},"
+        "NULL,NULL,"
         f"{float(spec.center_x)},{float(spec.center_y)},{float(spec.radius)},"
-        f"{lit(spec.projection_wkt or None)},NULL,NULL,SYSDATETIME(),SYSDATETIME(),"
+        f"{_sql_text(spec.projection_wkt or None)},NULL,NULL,SYSDATETIME(),SYSDATETIME(),"
         f"{lit(DISC_SITE)},{lit(resolved_owner)},{lit(resolved_owner)},{int(spec.access_level)});"
     )
     stmts.append(
         "INSERT INTO dbo.Cases (Id,Name,Radius,CenterX,CenterY,Parent_Id,Discriminator) VALUES ("
-        f"{lit(case_id)},{lit(spec.case_name or DEFAULT_CASE_NAME)},{float(spec.radius)},"
+        f"{lit(case_id)},{_sql_text(spec.case_name or DEFAULT_CASE_NAME)},"
+        f"{float(spec.radius)},"
         f"{float(spec.center_x)},{float(spec.center_y)},{lit(site_id)},{lit(DISC_CASE)});"
     )
     stmts.append(
@@ -225,7 +268,11 @@ def _verify(db: str, plan: SitePlan) -> mw.ImportResult:
             "SELECT "
             f"ISNULL(LEN(Projection),0), CenterX, CenterY, Radius, Name, "
             f"(SELECT COUNT(*) FROM dbo.Cases WHERE Parent_Id={lit(plan.site_id)}), "
-            f"(SELECT COUNT(*) FROM dbo.Configurations WHERE Case_Id={lit(plan.case_id)}) "
+            f"(SELECT COUNT(*) FROM dbo.Configurations WHERE Case_Id={lit(plan.case_id)}), "
+            # 文本列只在库内判等后回 0/1：读回的文本本身要走 sqlcmd 输出通道，
+            # CP936 下坏值可能被二次改写而「看着是对的」，不足以当证据。
+            f"{_sql_text_eq('Name', plan.spec.name)}, "
+            f"{_sql_text_eq('Description', plan.spec.description or None)} "
             f"FROM dbo.Sites WHERE Id={lit(plan.site_id)};"
         )
     except Exception as exc:
@@ -233,6 +280,12 @@ def _verify(db: str, plan: SitePlan) -> mw.ImportResult:
     if not rows:
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "站点行不存在")
     r = rows[0]
+    if len(r) != _VERIFY_COLUMNS:
+        # 列数对不上=读通道被裁或值里含竖线把行拆错位，此时任何一项校验都不可信
+        # （fail-closed，别按错位索引继续判）。
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               f"写后校验读回的列数不是 {_VERIFY_COLUMNS}（实得 {len(r)}）",
+                               data={"row": r})
     want_proj = len(plan.spec.projection_wkt or "")
     checks = {
         "projection_len": int(r[0]) == want_proj,
@@ -241,6 +294,9 @@ def _verify(db: str, plan: SitePlan) -> mw.ImportResult:
         "radius": abs(float(r[3]) - float(plan.spec.radius)) < 1e-6,
         "case_count": int(r[5]) == 1,
         "config_count": int(r[6]) == 1,
+        # 站名/描述必须与写值逐字相等（非 ASCII 走 hex 才可能成立）
+        "name_match": int(r[7]) == 1,
+        "description_match": int(r[8]) == 1,
     }
     if not all(checks.values()):
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致",

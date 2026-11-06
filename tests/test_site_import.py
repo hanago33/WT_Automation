@@ -3,7 +3,7 @@
 
 覆盖：725 字符官方 WKT 写入、查重、同名 + --replace 从属数据 fail-closed、
 Cases 中心联动、回滚脚本（只删本批次、无裸 DELETE）、生产库大小写门禁、
-缺省输出目录落到系统临时目录。
+缺省输出目录落到系统临时目录、非 ASCII 站名的代码页无关落库（hex 字面量）。
 """
 import os
 import sys
@@ -147,6 +147,116 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(plan.sql.count("BEGIN TRANSACTION"), 1)
         self.assertEqual(plan.sql.count("COMMIT"), 1)
         self.assertIn("SET XACT_ABORT ON", plan.sql)
+
+
+def hex_text(value):
+    """`_sql_text` 对非 ASCII 文本的落库形状（测试自己算一遍，不复用实现）。"""
+    return "CONVERT(nvarchar(max), 0x%s)" % value.encode("utf-16-le").hex().upper()
+
+
+class TestSqlTextHelper(unittest.TestCase):
+    """非 ASCII 字面量必须走 UTF-16LE hex：sqlcmd 的 stdin 按控制台代码页（CP936）
+    解释批次文本，`N'中文'` 会静默乱码落库；当某个字的 UTF-8 字节让收尾的 `'` 被
+    当成双字节字的尾字节时，直接 `Unclosed quotation mark`
+    （2026-11-06 端到端首验 + 副本库实测）。
+    """
+
+    def test_none_is_sql_null(self):
+        self.assertEqual(s._sql_text(None), "NULL")
+        self.assertEqual(s._sql_text(""), "N''")
+
+    def test_ascii_keeps_n_literal_with_quote_doubling(self):
+        self.assertEqual(s._sql_text("SITE_UNIT_A"), "N'SITE_UNIT_A'")
+        self.assertEqual(s._sql_text("it's"), "N'it''s'")
+
+    def test_non_ascii_becomes_utf16le_hex(self):
+        self.assertEqual(s._sql_text("站点甲"), hex_text("站点甲"))
+        # 非 ASCII 里带单引号也不再需要引号转义：hex 串是纯 ASCII，吞引号无从发生
+        lit = s._sql_text("站'")
+        self.assertEqual(lit, hex_text("站'"))
+        self.assertNotIn("N'", lit)
+
+    def test_wkt_stays_n_literal_because_ascii(self):
+        self.assertEqual(s._sql_text(WKT), mw._sql_literal(WKT))
+
+
+class TestNonAsciiPlan(unittest.TestCase):
+    NAME_CN = "中文站点甲"
+    DESC_CN = "中文描述"
+    CASE_CN = "工况一"
+
+    def _spec(self):
+        return make_spec(name=self.NAME_CN, description=self.DESC_CN, case_name=self.CASE_CN)
+
+    def test_write_side_uses_hex_for_every_user_text_column(self):
+        res = build(spec=self._spec())
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertIn(hex_text(self.NAME_CN), plan.sql)
+        self.assertIn(hex_text(self.DESC_CN), plan.sql)
+        self.assertIn(hex_text(self.CASE_CN), plan.sql)
+        for raw in (self.NAME_CN, self.DESC_CN, self.CASE_CN):
+            self.assertNotIn("N'%s'" % raw, plan.sql)
+        # ASCII 面不受影响：GUID / Discriminator 仍是 N'...'
+        self.assertIn(mw._sql_literal(s.DISC_SITE), plan.sql)
+        self.assertIn(mw._sql_literal(plan.site_id), plan.sql)
+
+    def test_dedupe_where_uses_the_same_hex_literal(self):
+        """查重读侧与写值同口径：否则中文站名要么查不到（重复建站），要么与坏值一起错。"""
+        spec = self._spec()
+        with unittest.mock.patch.object(mw, "_query_rows",
+                                        side_effect=[[["existing-site-id"]]]) as query, \
+                unittest.mock.patch.object(mw, "_pick_owner", return_value=("owner-id", "")):
+            res = s.build_plan(spec, "MUPLocalDb_site_verify")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.CONFLICT)
+        self.assertIn(hex_text(self.NAME_CN), query.call_args[0][1])
+
+    def test_ascii_plan_shape_unchanged(self):
+        """ASCII 站名维持 N'...'（既有计划形状零变化，不引入 hex 开销）。"""
+        plan = build().data["plan_obj"]
+        self.assertIn(mw._sql_literal(make_spec().name), plan.sql)
+        self.assertNotIn("CONVERT(nvarchar", plan.sql)
+
+
+class TestVerifyTextColumns(unittest.TestCase):
+    """写后校验：文本列只在库内判等后回 0/1，读回文本本身不算证据。"""
+
+    ROW = ["725", str(CENTER_X), str(CENTER_Y), str(RADIUS), "SITE_UNIT_A", "1", "1"]
+    CASE_ROW = [str(CENTER_X), str(CENTER_Y), str(RADIUS)]
+
+    def _verify(self, plan, name_flag="1", desc_flag="1"):
+        # 每次 _query_rows 调用返回「行列表」：第一次 1 行 9 列，第二次 Cases 中心 1 行
+        rows = [[self.ROW + [name_flag, desc_flag]], [self.CASE_ROW]]
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=rows) as query:
+            res = s._verify("MUPLocalDb_site_verify", plan)
+        return res, query
+
+    def test_matching_name_and_description_pass(self):
+        res, _ = self._verify(build().data["plan_obj"])
+        self.assertTrue(res.ok, res.message)
+        self.assertTrue(res.data["checks"]["name_match"])
+        self.assertTrue(res.data["checks"]["description_match"])
+
+    def test_mojibake_row_is_caught(self):
+        """库里落的是乱码（name 判等 0）→ 校验必须失败，不再报「写后校验通过」。"""
+        res, _ = self._verify(build().data["plan_obj"], name_flag="0")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.VERIFY)
+        self.assertFalse(res.data["checks"]["name_match"])
+
+    def test_verify_sql_compares_against_hex_for_non_ascii(self):
+        plan = build(spec=make_spec(name="中文站点乙")).data["plan_obj"]
+        _, query = self._verify(plan)
+        self.assertIn(hex_text("中文站点乙"), query.call_args_list[0][0][1])
+
+    def test_short_row_is_fail_closed(self):
+        """旧 7 列形状（少两列）不得按错位索引继续判。"""
+        with unittest.mock.patch.object(mw, "_query_rows", return_value=[self.ROW]):
+            res = s._verify("MUPLocalDb_site_verify", build().data["plan_obj"])
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.VERIFY)
+        self.assertIn("列数", res.message)
 
 
 class TestGuards(unittest.TestCase):
