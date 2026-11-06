@@ -253,9 +253,10 @@ class TestWriteGuards(unittest.TestCase):
     def test_verify_catches_wrong_nbstep(self):
         _, res = build()
         plan = res.data["plan_obj"]
+        # 末列 "1" = Label 库内判等 0/1（批次B：_verify 第 18 列，_sql_text_eq）。
         row = [plan.label, mp.DISC_MAPPING, plan.site_id, "0", "1",
                "43538274.0", "5130516.0", "125.0",
-               "1", "0", "999", "100.0", "0", "1", "296", "100.0", "1"]
+               "1", "0", "999", "100.0", "0", "1", "296", "100.0", "1", "1"]
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
             got = mp._verify("MUPLocalDb_mapcfd_verify", plan)
         self.assertFalse(got.ok)
@@ -267,7 +268,7 @@ class TestWriteGuards(unittest.TestCase):
         plan = res.data["plan_obj"]
         row = [plan.label, mp.DISC_MAPPING, plan.site_id, "0", "1",
                "43538274.0", "5130516.0", "125.0",
-               "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1"]
+               "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1", "1"]
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
             got = mp._verify("MUPLocalDb_mapcfd_verify", plan)
         self.assertTrue(got.ok, got.message)
@@ -300,7 +301,7 @@ class TestDryRunArtifacts(unittest.TestCase):
         plan = res.data["plan_obj"]
         row = [plan.label, mp.DISC_MAPPING, plan.site_id, "0", "1",
                "43538274.0", "5130516.0", "125.0",
-               "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1"]
+               "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1", "1"]
         with unittest.mock.patch.object(mw, "_run_sql", return_value=(True, "", "")), \
                 unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
             got = mp.apply_plan("MUPLocalDb_mapcfd_verify", plan)
@@ -390,12 +391,13 @@ class TestApplyAutoRollback(unittest.TestCase):
     """G-2：写后校验失败必须自动执行 rollback.sql（对齐 element 的 E-P2-2）。"""
 
     # 库里 NbStep=999 与计划 317 不一致 ⇒ 校验失败（G-1 时代的取整残留形状）。
+    # 两行末列 "1" = Label 库内判等 0/1（批次B：_verify 第 18 列，_sql_text_eq）。
     BAD_ROW = ["Mapping(2)", mp.DISC_MAPPING, SITE_ID, "0", "1",
                "43538274.0", "5130516.0", "125.0",
-               "1", "0", "999", "100.0", "0", "1", "296", "100.0", "1"]
+               "1", "0", "999", "100.0", "0", "1", "296", "100.0", "1", "1"]
     GOOD_ROW = ["Mapping(2)", mp.DISC_MAPPING, SITE_ID, "0", "1",
                 "43538274.0", "5130516.0", "125.0",
-                "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1"]
+                "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1", "1"]
 
     def _rows(self, readback):
         """计划期查询走语义 mock，写后回读查询返回指定行。"""
@@ -539,6 +541,98 @@ class TestApplyAutoRollback(unittest.TestCase):
         self.assertFalse(got.ok)
         self.assertEqual(got.code, mw.ImportCode.VERIFY)
         self.assertIn("无法解析", got.message)
+
+
+class TestSqlTextMappingBatchB(unittest.TestCase):
+    """批次B：mapping 面中文名 hex 形状钉死——读侧（站点按名解析、配置名、Label 查重）
+    + 写侧 Elements.Label，ASCII 维持 N'...'（计划形状零变化）；写后校验的 Label
+    判等改为库内 0/1（不过 sqlcmd 文本通道）。"""
+
+    @staticmethod
+    def _hex_of(text):
+        return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+    def test_chinese_site_name_resolves_with_hex_name_branch(self):
+        captured: list[str] = []
+
+        def fake(db, sql):
+            captured.append(sql)
+            return rows_for(sql)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = mp.build_plan(make_spec(site="样例站"), "MUPLocalDb_zh_verify")
+        self.assertTrue(res.ok, res.message)
+        sites_sql = next(s for s in captured if "FROM dbo.Sites" in s)
+        self.assertIn("WHERE Name=" + self._hex_of("样例站"), sites_sql)
+        # 非 ASCII 选择器不带 Id 分支：N'中文' 会被 GBK stdin 通道改写甚至吞引号
+        # 炸批次（实测 Msg 105），见 mw._sql_name_or_id
+        self.assertNotIn(" OR Id=", sites_sql)
+
+    def test_guid_site_selector_keeps_plain_n_literal_shape(self):
+        captured: list[str] = []
+
+        def fake(db, sql):
+            captured.append(sql)
+            return rows_for(sql)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = mp.build_plan(make_spec(site=SITE_ID), "MUPLocalDb_zh_verify")
+        self.assertTrue(res.ok, res.message)
+        sites_sql = next(s for s in captured if "FROM dbo.Sites" in s)
+        # ASCII（GUID）选择器：计划形状与批次B 之前逐字节一致
+        self.assertIn("WHERE Name=N'%s' OR Id=N'%s'" % (SITE_ID, SITE_ID), sites_sql)
+        self.assertNotIn("CONVERT(nvarchar", sites_sql)
+
+    def test_chinese_label_written_and_deduped_with_hex(self):
+        captured: list[str] = []
+
+        def fake(db, sql):
+            captured.append(sql)
+            if "AND Label=" in sql and self._hex_of("绘图1") in sql:
+                return []          # 库里没有同名绘图（hex 字面量精确路由）
+            return rows_for(sql)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = mp.build_plan(make_spec(label="绘图1"), "MUPLocalDb_zh_verify")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertIn("," + self._hex_of("绘图1") + ",", plan.sql)   # INSERT Elements.Label
+        dup_sql = next(s for s in captured if "AND Label=" in s)
+        self.assertIn("AND Label=" + self._hex_of("绘图1"), dup_sql)
+        # 自动编号（ASCII Mapping(1)）与配置名维持 N'...'
+        res2_sql: list[str] = []
+
+        def fake2(db, sql):
+            res2_sql.append(sql)
+            return rows_for(sql)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake2):
+            res2 = mp.build_plan(make_spec(), "MUPLocalDb_zh_verify")
+        self.assertTrue(res2.ok, res2.message)
+        # 自动编号是 ASCII：库内已有 Mapping(1)（rows_for 路由）→ 自动取 Mapping(2)，
+        # 形状维持 N'...'（ASCII 计划形状零变化）
+        self.assertIn(",N'Mapping(2)',", res2.data["plan_obj"].sql)
+        conf_sql = next(s for s in res2_sql if "dbo.Configurations" in s)
+        self.assertIn("cf.Name=N'CaseElementConfiguration'", conf_sql)
+
+    def test_verify_label_equality_is_in_library_01(self):
+        _, res = build()
+        plan = res.data["plan_obj"]
+        # 第 18 列=Label 库内判等结果：读回文本列 r[0] 是乱码也不影响判等（不进文本通道）。
+        row = ["<mojibake>", mp.DISC_MAPPING, plan.site_id, "0", "1",
+               "43538274.0", "5130516.0", "125.0",
+               "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1", "1"]
+        with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
+            got = mp._verify("MUPLocalDb_zh_verify", plan)
+        self.assertTrue(got.ok, got.message)
+        self.assertTrue(got.data["checks"]["label"])
+        # 判等列为 0 → label 失配（写后校验抓漂移的能力不丢）
+        bad = list(row)
+        bad[17] = "0"
+        with unittest.mock.patch.object(mw, "_query_rows", return_value=[bad]):
+            got = mp._verify("MUPLocalDb_zh_verify", plan)
+        self.assertFalse(got.ok)
+        self.assertFalse(got.data["checks"]["label"])
 
 
 if __name__ == "__main__":

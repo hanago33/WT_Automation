@@ -116,6 +116,29 @@ def gold_plan(**kw):
 
 
 class TestStreamMountPlan(unittest.TestCase):
+    def test_chinese_site_name_resolves_with_hex_name_branch(self):
+        """批次B：流挂载按名解析的站点名是用户可输中文文本，Name 分支走 _sql_text
+        （hex）——这是 excel 链 terrain 步退出码 7「站点不存在：ExcelP0样例站」的根因
+        修复点；Id 分支维持 _lit（GUID 通道）。"""
+        captured: list[str] = []
+
+        def fake(db, sql, timeout=120, var_width=None):
+            captured.append(sql)
+            for marker, out in BASE_ROWS.items():
+                if marker in sql:
+                    return out
+            raise AssertionError("假库没有为这段 SQL 准备数据:\n" + sql)
+
+        with mock.patch.object(mw, "_query_rows", side_effect=fake):
+            out = t.build_stream_mount_plan(sspec(site="样例站"), DB)
+        self.assertTrue(out.ok, out.message)
+        sites_sql = next(s for s in captured if "FROM dbo.Sites WHERE Name" in s)
+        self.assertIn("WHERE Name=CONVERT(nvarchar(max), 0x%s)"
+                      % "样例站".encode("utf-16-le").hex().upper(), sites_sql)
+        # 非 ASCII 选择器不带 Id 分支（N'中文' 在 GBK stdin 通道会改写甚至吞引号
+        # 炸批次，实测 Msg 105；这是 excel 链 terrain 步退出码 7 的根因修复点）
+        self.assertNotIn(" OR Id=", sites_sql)
+
     def test_three_row_plan_matches_golden_shape(self):
         with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
             out = t.build_stream_mount_plan(sspec(), DB)
@@ -624,7 +647,9 @@ class TestMountSiteSkeleton(unittest.TestCase):
                         "0.0", "0.0", "4531", t.DISC_GEODATA_FILE, "f-1", "NULL", "", "2",
                         "{}", "o", "o"]]
         routes = [
-            ("DATALENGTH(Hash)", [[1, 1, 1, 16, 1, 1, 1]]),      # 行数/Hash 校验行
+            # 行数/Hash 校验行 + 4 个文本列库内判等 0/1（批次B：Path/DisplayName/
+            # Title/FileName 走 _sql_text_eq，第 8-11 列）。
+            ("DATALENGTH(Hash)", [[1, 1, 1, 16, 1, 1, 1, 1, 1, 1, 1]]),
             ("SELECT Path, RemoteStatus", files_row),
             ("SELECT Title, FileName", geodata_row),
             ("SELECT CenterX, CenterY, Projection", [["1", "2", "PROJCS[X]"]]),

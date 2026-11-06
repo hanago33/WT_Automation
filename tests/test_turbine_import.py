@@ -207,5 +207,62 @@ class TestTurbineImportUnit(unittest.TestCase):
         self.assertIn("mup_turbine_import", src)
 
 
+class TestSqlTextTurbineBatchB(unittest.TestCase):
+    """批次B：turbine 面中文名 hex 形状钉死（写侧 WTType/WTTypeVersion/曲线 Version
+    + 读侧同名查重），ASCII 维持 N'...'（计划形状零变化）。"""
+
+    def _plan(self, tmp, spec):
+        with mock.patch.object(t, "_query_rows", return_value=[]) as m:
+            parsed = t.parse_wtg(_write_wtg(Path(tmp) / "a.wtg", points=GOLDEN_POINTS))
+            wtg = t.WindTurbineFile(
+                path=Path(tmp) / "a.wtg",
+                description=parsed.data["wtg_meta"]["description"],
+                manufacturer=parsed.data["wtg_meta"]["manufacturer"],
+                rotor_diameter=parsed.data["wtg_meta"]["rotor_diameter"],
+                suggested_heights=parsed.data["wtg_meta"]["suggested_heights"],
+                air_density=parsed.data["wtg_meta"]["air_density"],
+                points=[t.CurvePoint(**p) for p in parsed.data["points"]])
+            planned = t.build_plan(spec, wtg, t.derive_design(wtg.points),
+                                   b"\x01power", b"\x02thrust", "MUPLocalDb_zh_verify",
+                                   owner_id="owner-1")
+            self.assertTrue(planned.ok, planned.message)
+            return planned.data["plan_obj"], m
+
+    @staticmethod
+    def _hex_of(text):
+        return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+    def test_chinese_user_text_columns_use_hex(self):
+        spec = t.TurbineSpec(name="样例机型", version_name="样例版本",
+                             turbine_model="样例型号", country="中国",
+                             description="Excel 样例机型", currency="人民币",
+                             owner_id="owner-1")
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, query = self._plan(tmp, spec)
+        # 读侧同名查重 WHERE
+        dedupe_sql = query.call_args_list[0].args[1]
+        self.assertIn("WHERE Name=" + self._hex_of("样例机型"), dedupe_sql)
+        # 写侧：WTType.Name/TurbineModel/Country/Description/Currency、
+        # 两条曲线的 Version、WTTypeVersion.Name 全部 hex
+        for text in ("样例机型", "样例型号", "中国", "Excel 样例机型",
+                     "人民币", "样例版本"):
+            self.assertIn(self._hex_of(text), plan.sql, text)
+        # GUID/Discriminator 维持 N'...'（抽一份金样判别值）
+        self.assertIn("N'MUPWindTurbineTypeAirDensityTurbulenceIntensityCurve'", plan.sql)
+
+    def test_ascii_user_text_columns_keep_n_literal(self):
+        spec = t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429",
+                             turbine_model="WT6250D220", country="CN",
+                             description="sample", currency="EUR",
+                             owner_id="owner-1")
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, query = self._plan(tmp, spec)
+        dedupe_sql = query.call_args_list[0].args[1]
+        self.assertIn("WHERE Name=N'WT6250D220-Test'", dedupe_sql)
+        self.assertNotIn("CONVERT(nvarchar", plan.sql)
+        self.assertIn("N'Cp0.429'", plan.sql)
+        self.assertIn("N'EUR'", plan.sql)
+
+
 if __name__ == "__main__":
     unittest.main()

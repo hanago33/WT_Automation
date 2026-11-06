@@ -378,8 +378,10 @@ def _resolve_index_file(db: str, source_idogc: str, explicit: Optional[str]
                 data={"official_pairs": pairs, "official_notes": notes}), notes
         name, origin = uniq[0], "official_ini"
     try:
+        # 索引文件名（显式 --index-file 或官方 ini）是用户/配置文本，走 _sql_text
+        # （批次B；ASCII 计划形状零变化，非 ASCII 与代码页无关）。
         found = _rows(db, "SELECT Id, Discriminator, ISNULL(DisplayName,''), ISNULL(Path,''), "
-                          "CAST(Size AS varchar) FROM dbo.Files WHERE DisplayName=" + _lit(name) +
+                          "CAST(Size AS varchar) FROM dbo.Files WHERE DisplayName=" + mw._sql_text(name) +
                        " AND Discriminator IN (" +
                        ",".join(_lit(d) for d in CORR_FAMILIES) + ");")
     except Exception as exc:
@@ -403,8 +405,12 @@ def _pick_case(db: str, site_id: str, selector: Optional[str],
     label = site_label or site_id
     try:
         if selector:
+            # Case 名是用户可输中文文本 → Name 分支走 _sql_text；Id 分支只对 ASCII
+            # 选择器保留（GUID/ASCII 形状零变化；非 ASCII 的 N'...' 会炸批次）。
+            id_pred = ("Id=" + _lit(selector) + " OR "
+                       if all(ord(ch) < 128 for ch in str(selector)) else "")
             rows = _rows(db, "SELECT Id, Name FROM dbo.Cases WHERE Parent_Id=" + _lit(site_id) +
-                         " AND (Id=" + _lit(selector) + " OR Name=" + _lit(selector) + ");")
+                         " AND (" + id_pred + "Name=" + mw._sql_text(selector) + ");")
             if not rows:
                 return None, ImportResult(False, ImportCode.PRECONDITION,
                                           f"站点 {label} 下找不到 Case {selector}")
@@ -431,12 +437,15 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
         return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
 
     try:
-        sites = _rows(db, "SELECT Id, Name FROM dbo.Sites WHERE Name=" + _lit(spec.site) +
-                      " OR Id=" + _lit(spec.site) + ";")
+        # 站点名是用户可输中文文本 → Name 分支走 _sql_text；Id 分支只对 ASCII 选择器
+        # 保留（GUID/ASCII 形状零变化；非 ASCII 的 N'...' 会被 GBK stdin 通道改写
+        # 甚至吞引号炸批次，见 mw._sql_name_or_id）。
+        sites = _rows(db, "SELECT Id, Name FROM dbo.Sites WHERE " +
+                      mw._sql_name_or_id("Name", "Id", spec.site) + ";")
     except Exception as exc:
         return ImportResult(False, ImportCode.DB_GUARD, f"无法读取 {db}.dbo.Sites: {exc}")
     if not sites:
-        return ImportResult(False, ImportCode.PRECONDITION, f"站点不存在：{_lit(spec.site)}")
+        return ImportResult(False, ImportCode.PRECONDITION, f"站点不存在：{spec.site}")
     if len(sites) > 1:
         return ImportResult(False, ImportCode.INPUT,
                             f"站点名 {spec.site} 命中 {len(sites)} 行，请改用站点 Id")
@@ -636,7 +645,9 @@ def _snapshot_env_row(db: str, env_id: str) -> tuple[dict[str, Any], Optional[Im
         elif col in ENV_SNAP_FLOAT:
             literals.append(repr(float(raw)))
         else:
-            literals.append(_lit(raw))
+            # 快照回读的文本列再写回去：走 _sql_text（ASCII 同 _lit，非 ASCII 与代码页
+            # 无关——读回的是真值文本，N'...' 会在 GBK stdin 通道再次改写）。
+            literals.append(mw._sql_text(raw))
     return {"columns": list(ENV_SNAP_COLS), "literals": literals}, None
 
 

@@ -54,21 +54,11 @@ _CHILD_TABLES = ("ProjectDocuments", "ProjectLinkItem")
 
 
 def _sql_text(value: Optional[str]) -> str:
-    """文本字面量（代码页无关）：ASCII 走 mw._sql_literal（N'...'），非 ASCII 走
-    UTF-16LE hex + CONVERT（synthesis 同款，2026-11-06 P3 收口引入）。
-
-    为什么绕开 N'...' 直写：mw._run_sql 把脚本按 UTF-8 字节喂 sqlcmd stdin，sqlcmd
-    按控制台代码页（中文 Windows=GBK）解释——非 ASCII 的 N'中文' 会静默乱码落库
-    （mup_synthesis_import._sql_text 记录的实测：CP=936 时 N'综合6' 落库成乱码）。
-    hex 形式是纯 ASCII，与代码页无关；读回侧 -f 65001 正常解码，不受影响。
+    """文本字面量（代码页无关）——批次B（2026-11-06）已上收为 `mw._sql_text` 公共
+    实现，本模块只留薄委托（GBK stdin 通道实测记录见 mw._sql_text）。
     工程名是用户可输中文的列，落库与查重两侧都必须走这里。
     """
-    if value is None:
-        return "NULL"
-    text = str(value)
-    if all(ord(ch) < 128 for ch in text):
-        return mw._sql_literal(text)
-    return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+    return mw._sql_text(value)
 
 
 @dataclass

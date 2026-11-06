@@ -243,10 +243,13 @@ class MappingPlan:
 
 def _resolve_site(db: str, key: str) -> tuple[Optional[dict], mw.ImportResult]:
     lit = mw._sql_literal
+    # 站点名是用户可输中文文本 → Name 分支走 _sql_text；Id 分支只对 ASCII 选择器
+    # 保留（GUID/ASCII 形状零变化；非 ASCII 的 N'...' 会被 GBK stdin 通道改写甚至
+    # 吞引号炸批次，见 mw._sql_name_or_id）。
     rows = mw._query_rows(
         db,
         "SELECT Id, Name, CenterX, CenterY, ISNULL(Radius,0), LEN(ISNULL(Projection,'')) "
-        "FROM dbo.Sites WHERE Name=" + lit(key) + " OR Id=" + lit(key) + ";")
+        "FROM dbo.Sites WHERE " + mw._sql_name_or_id("Name", "Id", key) + ";")
     if not rows:
         return None, mw.ImportResult(False, mw.ImportCode.DB_GUARD, "站点不存在: " + str(key))
     r = rows[0]
@@ -294,7 +297,7 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True) -> m
         conf_rows = mw._query_rows(
             db, "SELECT cf.Id FROM dbo.Configurations cf WHERE cf.Case_Id IN ("
                 "SELECT Id FROM dbo.Cases WHERE Parent_Id=" + mw._sql_literal(site["id"]) + ")"
-                " AND cf.Name=" + mw._sql_literal(spec.config_name) + ";")
+                " AND cf.Name=" + mw._sql_text(spec.config_name) + ";")
         ref_rows = mw._query_rows(
             db, "SELECT COUNT(*) FROM dbo.Elements WHERE Parent_Id=" + mw._sql_literal(site["id"])
                 + " AND Discriminator IN ('MTDElementMast','MTDElementWindTurbine')"
@@ -303,7 +306,7 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True) -> m
         dup = mw._query_rows(
             db, "SELECT Id FROM dbo.Elements WHERE Parent_Id=" + mw._sql_literal(site["id"])
                 + " AND Discriminator=" + mw._sql_literal(DISC_MAPPING)
-                + " AND Label=" + mw._sql_literal(spec.label) + ";") if spec.label else []
+                + " AND Label=" + mw._sql_text(spec.label) + ";") if spec.label else []
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "读取站点从属数据失败: " + str(exc))
 
@@ -351,7 +354,9 @@ def _insert_sql(plan: MappingPlan) -> str:
         "Quad_HZCoordType,Quad_Origin_X,Quad_Origin_Y,Quad_Origin_Z,"
         "Quad_Edge1_X,Quad_Edge1_Y,Quad_Edge1_Z,Quad_Edge1_NbStep,Quad_Edge1_StepLength,"
         "Quad_Edge2_X,Quad_Edge2_Y,Quad_Edge2_Z,Quad_Edge2_NbStep,Quad_Edge2_StepLength) VALUES ("
-        + lit(plan.element_id) + "," + lit(plan.label) + "," + lit(DISC_MAPPING) + ","
+        # Label 是用户可输中文文本（Excel label 列），走 _sql_text；自动编号
+        # Mapping(N) 是 ASCII，同形 N'...'（批次B 收口）。
+        + lit(plan.element_id) + "," + mw._sql_text(plan.label) + "," + lit(DISC_MAPPING) + ","
         + lit(plan.site_id) + ",0,0,"
         + str(int(plan.spec.hz_coord_type)) + ","
         + _sql_float(plan.origin_x) + "," + _sql_float(plan.origin_y) + ","
@@ -378,6 +383,9 @@ def _rollback_sql(plan: MappingPlan) -> str:
 def _verify(db: str, plan: MappingPlan) -> mw.ImportResult:
     lit = mw._sql_literal
     try:
+        # 末列是 Label 的库内 0/1 判等（_sql_text_eq，site 面 _verify 同口径）：
+        # 读回的 Label 文本要走 sqlcmd 输出通道，CP936 下可能被二次改写，不足以当证据；
+        # 中文 Label 经文本通道读回必然失配，会误报 verify 失败（进而误回滚）。
         rows = mw._query_rows(
             db,
             "SELECT Label, Discriminator, Parent_Id, State, Quad_HZCoordType,"
@@ -385,7 +393,9 @@ def _verify(db: str, plan: MappingPlan) -> mw.ImportResult:
             "Quad_Edge1_X, Quad_Edge1_Y, Quad_Edge1_NbStep, Quad_Edge1_StepLength,"
             "Quad_Edge2_X, Quad_Edge2_Y, Quad_Edge2_NbStep, Quad_Edge2_StepLength,"
             "(SELECT COUNT(*) FROM dbo.Configuration_Element WHERE ElementId="
-            + lit(plan.element_id) + ") FROM dbo.Elements WHERE Id=" + lit(plan.element_id) + ";")
+            + lit(plan.element_id) + "),"
+            + mw._sql_text_eq("Label", plan.label)
+            + " FROM dbo.Elements WHERE Id=" + lit(plan.element_id) + ";")
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验失败: " + str(exc))
     if not rows:
@@ -393,9 +403,9 @@ def _verify(db: str, plan: MappingPlan) -> mw.ImportResult:
     r = rows[0]
     # 回读形状本身也要断言：列数不足/值不可解析必须是 verify_failed（进而自动回滚），
     # 不能变成 IndexError 冒到调用方 —— 那会让库里留下没有回滚的残留行（P1-A 同族）。
-    if len(r) < 17:
+    if len(r) < 18:
         return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                               "写后校验回读列数不足：期望 17，实得 %d（%r）" % (len(r), r))
+                               "写后校验回读列数不足：期望 18，实得 %d（%r）" % (len(r), r))
     try:
         return _check_row(plan, r)
     except (ValueError, TypeError, IndexError) as exc:
@@ -404,7 +414,8 @@ def _verify(db: str, plan: MappingPlan) -> mw.ImportResult:
 
 
 def _check_row(plan: MappingPlan, r: list) -> mw.ImportResult:
-    """逐列比对 + 角点反算。调用方保证 r 有 17 列；解析异常由 _verify 转成 verify_failed。"""
+    """逐列比对 + 角点反算。调用方保证 r 有 18 列（末列=Label 库内判等 0/1）；
+    解析异常由 _verify 转成 verify_failed。"""
     spec = plan.spec
 
     def num(idx: int) -> float:
@@ -414,7 +425,8 @@ def _check_row(plan: MappingPlan, r: list) -> mw.ImportResult:
         return int(r[idx])
 
     checks = {
-        "label": r[0] == plan.label,
+        # Label 用库内 0/1 判等结果（第 18 列），不过 sqlcmd 文本通道。
+        "label": integer(17) == 1,
         "discriminator": r[1] == DISC_MAPPING,
         "parent_is_site": r[2] == plan.site_id,
         "state": integer(3) == 0,

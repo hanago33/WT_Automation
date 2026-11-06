@@ -235,6 +235,66 @@ def _sql_literal(value: Optional[str]) -> str:
     return "N'" + str(value).replace("'", "''") + "'"
 
 
+def _sql_text(value: Optional[str]) -> str:
+    """用户可输中文的文本字面量（代码页无关），全体接口公共实现（2026-11-06 批次B
+    自 site/project/synthesis/element 四份本地实现原样上收，各模块改为薄委托）。
+
+    语义：None → NULL 关键字；纯 ASCII → `_sql_literal`（N'...' 形状不变，ASCII
+    计划形状因此零变化）；非 ASCII → `CONVERT(nvarchar(max), 0x<UTF-16LE hex>)`。
+
+    为什么必须绕开 N'...' 直写（site/synthesis 两处实测复盘，2026-11-05/06）：
+    `_run_sql` 把脚本按 UTF-8 字节喂 sqlcmd stdin，sqlcmd 在这个通道上按**控制台
+    代码页**（中文 Windows = CP936/GBK）解释批次文本——`-f 65001` 只保住输出侧。
+    于是 `N'复现站甲'` 落库成 6 个乱码字（实测 DATALENGTH 12/LEN 6/UNICODE 28598，
+    真值应为 8/4/22797）；更糟的是查重复读用的还是同一条被改写批次，两头错得一致，
+    等值比较照样返回 1，旧版写后校验因此对坏行报「校验通过」。某些字（如
+    `ExcelP0样例站`）的 GBK 重解释会把收尾的 `'` 吞成双字节字的尾字节，直接
+    `Unclosed quotation mark` 报错，整步失败；按名解析侧同理，`WHERE Name=N'中文'`
+    的比较字面量在进程侧就被改写，永远对不上库内 hex 写对的真名（批次B执行级
+    复现：terrain 退出码 7「站点不存在：ExcelP0样例站」）。hex 形式是纯 ASCII，
+    与代码页无关；读回侧 -f 65001 正常解码，不受影响。
+
+    判定原则（五面收口同一条）：值直接来自用户/Excel 的文本列（名称/描述/标题/
+    标签/路径/国别等）一律走这里（写侧落库 + 读侧按名解析 WHERE 同口径）；
+    GUID / Discriminator / 常量名是 ASCII，维持 `_sql_literal`（计划形状不变）。
+    写后 verify 对文本列的判等用 `_sql_text_eq`（库内 0/1），避免读通道二次改写。
+    """
+    if value is None:
+        return "NULL"
+    text = str(value)
+    if all(ord(ch) < 128 for ch in text):
+        return _sql_literal(text)
+    return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+
+def _sql_text_eq(column: str, value: Optional[str]) -> str:
+    """写后校验用的 0/1 比较列：`column` 与 `_sql_text(value)` 在**库内**判等
+    （site 面 _sql_text_eq 原样上收）。只回 0/1（纯 ASCII），所以不经过 sqlcmd 的
+    文本输出通道——那条通道在 CP936 下会把乱码值再翻一次，读回来看着像对的。
+    NULL 走双向 IS NULL。
+    """
+    lit = _sql_text(value)
+    return (f"CASE WHEN {column} = {lit} "
+            f"OR ({column} IS NULL AND {lit} IS NULL) THEN 1 ELSE 0 END")
+
+
+def _sql_name_or_id(name_column: str, id_column: str, selector: Optional[str]) -> str:
+    """「按名或按 Id」选择器的 WHERE 片段（批次B）：
+    `{name_column}={_sql_text(...)}[ OR {id_column}={_sql_literal(...)}]`。
+
+    Name 分支永远走 `_sql_text`（用户可输中文）。Id 分支**只对纯 ASCII 选择器保留**
+    ——此时与旧实现 `OR Id=N'...'` 逐字节一致（GUID/ASCII 计划形状零变化）；非 ASCII
+    文本对 GUID 列的比较本来就不可能命中，而 `N'中文'` 在 GBK stdin 通道会被改写甚至
+    吞掉收尾引号（实测 Msg 105 `Unclosed quotation mark`），把整条批次炸掉——所以
+    非 ASCII 选择器直接不带 Id 分支，批次里不再出现任何非 ASCII 字节。
+    """
+    text = str(selector or "")
+    where = f"{name_column}={_sql_text(text)}"
+    if all(ord(ch) < 128 for ch in text):
+        where += f" OR {id_column}={_sql_literal(text)}"
+    return where
+
+
 def _sql_datetime(value: datetime) -> str:
     return "CONVERT(datetime2, '" + value.strftime("%Y-%m-%dT%H:%M:%S.%f0") + "', 126)"
 
@@ -630,7 +690,7 @@ def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,
         return ImportResult(False, ImportCode.COMPUTE, "没有任何矩阵可写")
 
     try:
-        exists = _query_rows(db, f"SELECT TOP 1 Id FROM dbo.Climatologies WHERE Name={_sql_literal(spec.name)};")
+        exists = _query_rows(db, f"SELECT TOP 1 Id FROM dbo.Climatologies WHERE Name={_sql_text(spec.name)};")
     except Exception as exc:
         return ImportResult(False, ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
     if exists:
@@ -666,7 +726,7 @@ def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,
         "INSERT INTO dbo.Climatologies (Id,Name,Summary_Description,Summary_Latitude,Summary_Longitude,"
         "Summary_MeasurementPeriodBeginning,Summary_MeasurementPeriodEnd,GroundElevation,Discriminator,"
         "CreationDate,ModificationDate,CreatorId,OwnerId,AccessLevel) VALUES ("
-        f"{_sql_literal(cid)},{_sql_literal(spec.name)},{_sql_literal(spec.description or "")},"
+        f"{_sql_literal(cid)},{_sql_text(spec.name)},{_sql_text(spec.description or "")},"
         f"{float(spec.latitude)},{float(spec.longitude)},{_sql_datetime(begin)},{_sql_datetime(end)},"
         f"{float(spec.elevation)},{_sql_literal(DISC_CLIMATOLOGY)},SYSDATETIME(),SYSDATETIME(),"
         f"{_sql_literal(resolved_owner)},{_sql_literal(resolved_owner)},{int(spec.access_level)});"
@@ -710,7 +770,7 @@ def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,
             "ClimatologyTimeSeries_Id) VALUES ("
             f"{_sql_literal(fileid)},{_sql_literal(rel)},0,{_sql_hex(_md5_bytes(tim_bytes))},"
             f"{len(tim_bytes)},NULL,NULL,NULL,NULL,{_sql_literal(DISC_TIMESERIES_FILE)},NULL,NULL,"
-            f"{_sql_literal(Path(files.tim).name)},{_sql_literal(tsid)});"
+            f"{_sql_text(Path(files.tim).name)},{_sql_literal(tsid)});"
         )
 
     sql = "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n" + "\n".join(stmts) + "\nCOMMIT;\n"
@@ -1011,7 +1071,7 @@ def resolve_internal_tim(db: str, climatology_name: str, vault_root: Path) -> Op
         "JOIN dbo.ClimatologyHeights h ON h.Climatology_Id=c.Id "
         "JOIN dbo.ClimatologyTimeSeries ts ON ts.ClimatologyHeight_TimeSeries_Id=h.Id "
         "JOIN dbo.Files f ON f.ClimatologyTimeSeries_Id=ts.Id "
-        f"WHERE c.Name={_sql_literal(climatology_name)};"
+        f"WHERE c.Name={_sql_text(climatology_name)};"
     )
     if not rows or not rows[0]:
         return None

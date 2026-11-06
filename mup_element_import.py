@@ -69,26 +69,12 @@ _KIND_LABEL = {"mast": "测风点", "turbine": "风机", "result": "结果点"}
 
 
 def _sql_text(value: Optional[str]) -> str:
-    """文本字面量（代码页无关）：ASCII 走 mw._sql_literal（N'...'），非 ASCII 走
-    UTF-16LE hex + CONVERT（mup_site_import / mup_synthesis_import / mup_project_import
-    同款实现；2026-11-06 批次A R2 收口引入）。
-
-    为什么按名解析侧也得走 hex：site 修复（13514c6）已把站点/工况名**写侧**改成 hex 落库
-    正确，但本模块按名解析还是 `mw._sql_literal` 产 `N'...'`——批次文本按 UTF-8 喂 sqlcmd
-    stdin，sqlcmd 在这个通道上按控制台代码页（中文 Windows = CP936/GBK）解释，`-f 65001`
-    只保住输出侧。于是 `WHERE Name=N'中文站'` 的比较字面量在进程侧就被 GBK 重解码成别的
-    字，对上库内 hex 写对的真名 → 按名解析恒不命中，element 步误报「站点/案例/配置/机型
-    不存在」。hex 形式是纯 ASCII，与代码页无关。
-
+    """文本字面量（代码页无关）——批次B（2026-11-06）已上收为 `mw._sql_text` 公共
+    实现，本模块只留薄委托（按名解析侧也必须走 hex 的原因见 mw._sql_text：
+    `WHERE Name=N'中文'` 的比较字面量在 GBK stdin 通道上被改写，恒不命中）。
     覆盖面：按名解析 WHERE 里的用户可输中文文本（站点名/案例名/配置名/机型名）。
-    GUID / Discriminator / 常量名是 ASCII，维持 mw._sql_literal（计划形状不变）。
     """
-    if value is None:
-        return "NULL"
-    text = str(value)
-    if all(ord(ch) < 128 for ch in text):
-        return mw._sql_literal(text)
-    return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+    return mw._sql_text(value)
 
 
 # --- 输入模型 ---------------------------------------------------------------

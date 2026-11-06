@@ -384,26 +384,12 @@ def _lit_or_null(value: Optional[str]) -> str:
 
 
 def _sql_text(value: Optional[str]) -> str:
-    """文本字面量（ASCII 安全）：非 ASCII 走 UTF-16LE hex + CONVERT。
-
-    为什么必须绕开：sqlcmd 从 stdin 读脚本时按**控制台代码页**解释字节（中文 Windows =
-    GBK），直接塞 UTF-8 的 N'综合6' 会被落库成乱码（实测 UNICODE()=37734 而非 22330，
-    DATALENGTH 也变长；2026-11-05 seed 报告 §5.1 本机复现：控制台 CP=936 时 `N'综合6'`
-    落库成 `缁煎悎6`（UNICODE=32513、DATALENGTH=8），CP=65001 时才正确）。
-    hex 形式是纯 ASCII，与代码页无关；读回侧不受影响（输出按 -f 65001 正常解码）。
-
-    覆盖面（2026-11-06 补齐，见 minor-fixes 报告）：**两条路径的所有文本落库都走这里**——
-    --seed 一开始就用它，克隆路径当时留着没动，于是在同样环境下写 `综合{N}` 与
-    克隆源的「场区 1」会静默乱码落库（更糟的是查重/写后校验都用同一种乱码字面量，
-    两头错得一致，校验照样通过）。读侧比对（同名查重、写后校验的 Name）也用它，
-    否则查重要么查不到、要么与写值一起错。
+    """文本字面量（ASCII 安全）——批次B（2026-11-06）已上收为 `mw._sql_text` 公共
+    实现，本模块只留薄委托（CP=936 时 `N'综合6'` 落库成 `缁煎悎6` 的实测记录、
+    克隆路径补齐的来龙去脉见 mw._sql_text）。两条路径（--seed/克隆）的所有文本
+    落库与读侧比对都经它。
     """
-    if value is None:
-        return "NULL"
-    text = str(value)
-    if all(ord(ch) < 128 for ch in text):
-        return _lit(text)
-    return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+    return mw._sql_text(value)
 
 
 def _sql_text_or_null(value: Optional[str]) -> str:

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -348,6 +349,85 @@ class TestTerrainImportUnit(unittest.TestCase):
         src = inspect.getsource(WT_Launcher)
         self.assertIn("mup_terrain_import", src)
         self.assertIn('key == "terrain"', src)
+
+
+class TestSqlTextTerrainBatchB(unittest.TestCase):
+    """批次B：terrain 面中文名 hex 形状钉死——读侧（同名冲突 Files.Path/GeoData.Title、
+    流挂载站点按名解析）+ 写侧（Files.Path/DisplayName、GeoData.Title/Description/
+    FileName、Sites.Projection），ASCII 维持 N'...'（计划形状零变化）。"""
+
+    @staticmethod
+    def _hex_of(text):
+        return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+    def test_same_name_conflicts_use_hex_for_user_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "样例地形.tif")
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            spec = t.TerrainSpec(terrain_name="样例地形")
+            with mock.patch.object(t.mw, "_query_rows", return_value=[]) as query:
+                issues = t._same_name_conflicts("MUPLocalDb_zh_verify", spec, meta.path.name)
+            self.assertEqual(issues, [])
+            sqls = [c.args[1] for c in query.call_args_list]
+            self.assertTrue(any("WHERE Path=" + self._hex_of(
+                t.OROGRAPHY_REL + "\\" + "样例地形.tif") in s for s in sqls), sqls)
+            self.assertTrue(any("WHERE Title=" + self._hex_of("样例地形") in s for s in sqls))
+        # ASCII：维持 N'...' 形状
+        spec = t.TerrainSpec(terrain_name="ASCII_NAME")
+        with mock.patch.object(t.mw, "_query_rows", return_value=[]) as query:
+            t._same_name_conflicts("MUPLocalDb_zh_verify", spec, "ascii.tif")
+        sqls = [c.args[1] for c in query.call_args_list]
+        self.assertTrue(any("WHERE Path=N'" in s and "CONVERT" not in s for s in sqls), sqls)
+        self.assertTrue(any("WHERE Title=N'ASCII_NAME'" in s for s in sqls))
+
+    def test_tif_write_plan_user_text_uses_hex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "样例地形.tif")
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            spec = t.TerrainSpec(terrain_name="样例地形", description="中文描述")
+            with mock.patch.object(t.mw, "_query_rows", return_value=[]) as query, \
+                    mock.patch.object(t.mw, "_pick_owner", return_value=("owner-1", "")):
+                res = t.build_plan(spec, meta, "MUPLocalDb_zh_verify", owner_id="owner-1")
+            self.assertTrue(res.ok, res.message)
+            plan = res.data["plan_obj"]
+            for text in ("样例地形", "中文描述", "样例地形.tif",
+                         t.OROGRAPHY_REL + "\\" + "样例地形.tif"):
+                self.assertIn(self._hex_of(text), plan.sql, text)
+            # GUID/Discriminator/生成的 ASCII FootprintJSON 维持 N'...'
+            self.assertIn("N'MTDGeoDataFile'", plan.sql)
+            self.assertIn("N'" + t.DISC_FILE_OROGRAPHY + "'", plan.sql)
+        # ASCII 计划形状零变化：全 N'...'，无 CONVERT
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "ascii.tif")
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            spec = t.TerrainSpec(terrain_name="ASCII_NAME", description="desc")
+            with mock.patch.object(t.mw, "_query_rows", return_value=[]), \
+                    mock.patch.object(t.mw, "_pick_owner", return_value=("owner-1", "")):
+                res = t.build_plan(spec, meta, "MUPLocalDb_zh_verify", owner_id="owner-1")
+            self.assertTrue(res.ok, res.message)
+            self.assertNotIn("CONVERT(nvarchar", res.data["plan_obj"].sql)
+            self.assertIn("N'ASCII_NAME'", res.data["plan_obj"].sql)
+
+    def test_verify_text_columns_are_in_library_equality(self):
+        """写后校验的文本列（Path/DisplayName/Title/FileName）走库内 0/1 判等：
+        读回文本通道的乱码值不再参与判等（site 面 _verify 同口径）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "a.tif", width=4, height=4)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            with mock.patch.object(t.mw, "_query_rows", return_value=[]), \
+                    mock.patch.object(t.mw, "_pick_owner", return_value=("owner-1", "")):
+                res = t.build_plan(t.TerrainSpec(terrain_name="S"), meta,
+                                   "MUPLocalDb_zh_verify", owner_id="owner-1")
+            plan = res.data["plan_obj"]
+            # 直接检查 verify SQL：4 个 _sql_text_eq 子查询在第一条查询里（0/1 列）；
+            # mock 行全 1 → 计数块通过，后面的金样块在假行上失败也无妨，本测试只钉 SQL 形状。
+            with mock.patch.object(t.mw, "_query_rows",
+                                   return_value=[[1, 1, 1, 16, 1, 1, 1, 1, 1, 1, 1]]) as query:
+                t._verify("MUPLocalDb_zh_verify", plan, Path(tmp))
+            first_sql = query.call_args_list[0].args[1]
+            for column in ("Path", "DisplayName", "Title", "FileName"):
+                self.assertIn("CASE WHEN %s = " % column, first_sql, column)
+            self.assertIn("THEN 1 ELSE 0 END", first_sql)
 
 
 if __name__ == "__main__":

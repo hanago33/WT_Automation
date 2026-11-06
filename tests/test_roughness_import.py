@@ -393,5 +393,84 @@ class TestVerify(unittest.TestCase):
         self.assertIn("FK_orphans", str(out.data["checks"]))
 
 
+class TestSqlTextRoughnessBatchB(unittest.TestCase):
+    """批次B：roughness 面中文名 hex 形状钉死——读侧（站点按名解析、Case 选择器、
+    索引文件 DisplayName），ASCII 维持 N'...'（计划形状零变化）。"""
+
+    @staticmethod
+    def _hex_of(text):
+        return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+    def test_chinese_site_name_uses_hex_name_branch(self):
+        captured: list[str] = []
+
+        def fake(db, sql, timeout=120, var_width=None):
+            captured.append(sql)
+            for marker, out in BASE_ROWS.items():
+                if marker in sql:
+                    return out
+            raise AssertionError("假库没有为这段 SQL 准备数据:\n" + sql)
+
+        with mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = r.build_plan(spec(site="样例站"), "MUPLocalDb_zh_verify")
+        self.assertTrue(res.ok, res.message)
+        sites_sql = next(s for s in captured if "FROM dbo.Sites" in s)
+        self.assertIn("WHERE Name=" + self._hex_of("样例站"), sites_sql)
+        # 非 ASCII 选择器不带 Id 分支（N'中文' 在 GBK stdin 通道会炸批次）
+        self.assertNotIn(" OR Id=", sites_sql)
+
+    def test_ascii_site_name_keeps_plain_n_literal_shape(self):
+        captured: list[str] = []
+
+        def fake(db, sql, timeout=120, var_width=None):
+            captured.append(sql)
+            for marker, out in BASE_ROWS.items():
+                if marker in sql:
+                    return out
+            raise AssertionError("假库没有为这段 SQL 准备数据:\n" + sql)
+
+        with mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = r.build_plan(spec(), "MUPLocalDb_zh_verify")
+        self.assertTrue(res.ok, res.message)
+        sites_sql = next(s for s in captured if "FROM dbo.Sites" in s)
+        self.assertIn("WHERE Name=N'DEMO' OR Id=N'DEMO'", sites_sql)
+        self.assertNotIn("CONVERT(nvarchar", sites_sql)
+
+    def test_chinese_case_selector_uses_hex_name_branch(self):
+        captured: list[str] = []
+
+        def fake(db, sql, timeout=120, var_width=None):
+            captured.append(sql)
+            for marker, out in BASE_ROWS.items():
+                if marker in sql:
+                    return out(sql) if callable(out) else out
+            raise AssertionError("假库没有为这段 SQL 准备数据:\n" + sql)
+
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.Cases WHERE Parent_Id"] = cases_rows([[CASE_DEMO, "工况甲"]])
+        with mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = r.build_plan(spec(case="工况甲"), "MUPLocalDb_zh_verify")
+        self.assertTrue(res.ok, res.message)
+        cases_sql = next(s for s in captured if "AND (Name=" in s)
+        self.assertIn("AND (Name=" + self._hex_of("工况甲"), cases_sql)
+        self.assertNotIn(" AND (Id=", cases_sql)   # 非 ASCII 选择器不带 Id 分支
+
+    def test_chinese_index_file_uses_hex_display_name_lookup(self):
+        captured: list[str] = []
+
+        def fake(db, sql, timeout=120, var_width=None):
+            captured.append(sql)
+            return [[FILE_ESA2021, r.DISC_FILE_INDEX, "索引文件.txt",
+                     r"DATA\TOPOGRAPHY_CORRESPONDENCE\索引文件.txt", "98"]]
+
+        with mock.patch.object(mw, "_query_rows", side_effect=fake):
+            found, err, notes = r._resolve_index_file("MUPLocalDb_zh_verify",
+                                                      "rough:WC10_2021", "索引文件.txt")
+        self.assertIsNone(err)
+        self.assertEqual(found["id"], FILE_ESA2021)
+        self.assertTrue(any("WHERE DisplayName=" + self._hex_of("索引文件.txt") in s
+                            for s in captured), captured)
+
+
 if __name__ == "__main__":
     unittest.main()
