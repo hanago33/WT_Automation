@@ -2,10 +2,12 @@
 """mup_project_import 单元测试（不连库、不写 Vault、不触发 GUI/HASP）。
 
 覆盖：Projects 单行写面、查重、同名 + --replace 从属数据 fail-closed
-（ProjectDocuments/ProjectLinkItem 为 NO_ACTION 外键）、写后校验三态、
-回滚脚本（只删本批次、无裸 DELETE）、生产库大小写门禁、缺省输出目录
-落到系统临时目录。边界断言：计划里不出现 Sites/Cases/Configurations 写面
-（那是 mup_site_import 的 owner，两表无外键关联，取证结论见模块文档）。
+（ProjectDocuments/ProjectLinkItem 为 NO_ACTION 外键）、从属计数短读/不可解
+fail-closed（P3-1）、--replace 计划内事务二次断言（P3-2 TOCTOU）、非 ASCII 工程名
+UTF-16LE hex 落库/查重两侧同口径、写后校验三态、回滚脚本（只删本批次、无裸 DELETE）、
+生产库大小写门禁、缺省输出目录落到系统临时目录。边界断言：计划里不出现
+Sites/Cases/Configurations 写面（那是 mup_site_import 的 owner，两表无外键关联，
+取证结论见模块文档）。
 """
 import os
 import sys
@@ -81,6 +83,77 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(res.code, mw.ImportCode.CONFLICT)
         self.assertIn("ProjectDocuments=3", res.message)
         self.assertNotIn("plan_obj", res.data)  # 阻断时不产出任何可执行计划
+
+    def test_short_read_child_counts_fail_closed(self):
+        """P3-1：从属计数只回了 1 行（短读）→ fail-closed，不得当成「无从属」放行删库。"""
+        res = build(responses=[[["old-project-id"]], [["0"]]], replace=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
+        self.assertIn("短读", res.message)
+        self.assertNotIn("plan_obj", res.data)
+
+    def test_empty_read_child_counts_fail_closed(self):
+        """P3-1：第二次查询整表置空（桩让 len(rows)<2）→ 同样 fail-closed。"""
+        res = build(responses=[[["old-project-id"]], []], replace=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
+        self.assertNotIn("plan_obj", res.data)
+
+    def test_non_count_child_read_fail_closed(self):
+        """P3-1：计数不可解（非计数形状）→ fail-closed（旧行为返 {} 是 fail-open）。"""
+        res = build(responses=[[["old-project-id"]], [["not-a-number"], ["0"]]],
+                    replace=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
+        self.assertNotIn("plan_obj", res.data)
+
+    def test_replace_plan_reasserts_child_counts_in_transaction(self):
+        """P3-2 TOCTOU：build_plan 测得的 0 从属在 apply 的另一条连接里可能已失效——
+        子表 DELETE 前必须有一条**同一事务内**的二次断言（IF EXISTS→THROW），命中即
+        终止批并随 XACT_ABORT 整体回滚。"""
+        res = build(responses=[[["old-project-id"]], [["0"], ["0"]]], replace=True)
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        for table in ("ProjectDocuments", "ProjectLinkItem"):
+            guard = ("IF EXISTS (SELECT 1 FROM dbo.{} WHERE Project_Id=N'old-project-id')"
+                     .format(table))
+            delete = f"DELETE FROM dbo.{table} WHERE Project_Id=N'old-project-id';"
+            self.assertIn(guard, plan.sql, table)
+            self.assertIn(delete, plan.sql, table)
+            self.assertLess(plan.sql.index(guard), plan.sql.index(delete),
+                            "复核断言必须排在对应 DELETE 之前：" + table)
+        self.assertEqual(plan.sql.count("THROW 51000"), len(p._CHILD_TABLES))
+        # 父行 DELETE 之前两个子表的断言都已就位
+        parent_delete = plan.sql.index("DELETE FROM dbo.Projects WHERE Id=N'old-project-id';")
+        self.assertLess(plan.sql.rindex("THROW 51000"), parent_delete)
+        # 断言与 DELETE 同处一个事务（BEGIN...COMMIT 各一次，复核逃不出去）
+        self.assertEqual(plan.sql.count("BEGIN TRANSACTION"), 1)
+        self.assertEqual(plan.sql.count("COMMIT"), 1)
+
+    def test_non_ascii_name_writes_utf16_hex_literal(self):
+        """中文工程名落库/查重两侧都走 _sql_text（UTF-16LE hex + CONVERT），与控制台
+        代码页无关；N'中文' 直写会被 sqlcmd stdin 按 GBK 静默乱码（synthesis 实测）。"""
+        spec = make_spec(name="中文工程P3")
+        res = build(spec=spec)
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        expected = "CONVERT(nvarchar(max), 0x%s)" % "中文工程P3".encode("utf-16-le").hex().upper()
+        self.assertIn(expected, plan.sql)
+        self.assertNotIn("N'中文工程P3'", plan.sql)
+        # 查重读侧同口径（同名库查不到 = 查重失效）
+        with unittest.mock.patch.object(mw, "_query_rows",
+                                        side_effect=[[["existing"]]]) as query, \
+                unittest.mock.patch.object(mw, "_pick_owner",
+                                           return_value=("owner-id", "")):
+            res2 = p.build_plan(spec, "MUPLocalDb_project_verify")
+        self.assertFalse(res2.ok)  # 命中同名（查重字面量与写值同口径）
+        self.assertIn(expected, query.call_args[0][1])
+
+    def test_ascii_name_keeps_n_literal(self):
+        """ASCII 名维持 N'...' 字面量（与既有计划形状兼容，无 hex 开销）。"""
+        plan = build().data["plan_obj"]
+        self.assertIn(mw._sql_literal(make_spec().name), plan.sql)
+        self.assertNotIn("CONVERT(nvarchar", plan.sql)
 
     def test_dependency_query_failure_is_closed(self):
         with unittest.mock.patch.object(mw, "_query_rows",

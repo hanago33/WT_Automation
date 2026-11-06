@@ -5,8 +5,11 @@
 **不连库、不起子进程、不触 GUI/HASP**。
 覆盖：schema 校验 / sheet 缺省 / 枚举违例 / 依赖拦截 / 编排顺序 / 生产库拒绝 /
 白名单 / dry-run 不写库（argv 无 --apply）/ dry-run 前置缺对象预期化 / 停链语义 /
-N 前缀通道修复 / reserved 列拒收。
+N 前缀通道修复 / reserved 列拒收 / project 步（P3-3 板块归属裁定：链头建 Projects 行）/
+manifest 复合探针 project_output_rows 接线 / 多站点逐步预检拦截（P2-1）/ 跨线拦截
+回归（terrain_mounted=0 时 cfd 步前预检真拦，§7 裁定钉死）。
 """
+import json
 import os
 import sys
 import tempfile
@@ -69,6 +72,17 @@ def _fail_runner_once(fail_sheet: str, calls: list, message="站点不存在：X
     return _runner
 
 
+def _rows_by_marker(mapping, default=1):
+    """按 SQL 里的表名/判别值给不同计数（与 readiness 契约测试同款），构造「只缺某块」。"""
+    def _query_rows(db, sql):
+        for needle, value in mapping.items():
+            if needle in sql:
+                return [[str(value)]]
+        return [[str(default)]]
+    return _query_rows
+
+
+SAMPLE_PROJECT = ["PROJ_P3", "private", 39.9042, 116.4074, False]
 SAMPLE_SITE = ["样例站", "描述", "WT", "private", 1.0, 2.0, 3.0, "", None]
 SAMPLE_TERRAIN = ["样例站", "NASADEM30m", None, None, None, None, None, None, None,
                   None, None, None, None, None, None]
@@ -267,6 +281,152 @@ class TestDependencyBlocking(unittest.TestCase):
         self.assertTrue(any("无法判定" in w for w in warnings), warnings)
 
 
+class TestProjectSectionP3R3(unittest.TestCase):
+    """P3-3 板块归属裁定：project 步串最前（建 dbo.Projects 行），manifest 复合探针接线。"""
+
+    def test_project_step_is_chain_head_with_import_argv(self):
+        calls = []
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=_ok_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertEqual([script for script, _ in calls], ["mup_project_import.py"])
+        script, argv = calls[0]
+        self.assertIn("--name", argv)
+        self.assertEqual(argv[argv.index("--name") + 1], "PROJ_P3")
+        self.assertEqual(argv[argv.index("--access-level") + 1], "private")
+        self.assertEqual(argv[argv.index("--latitude") + 1], "39.9042")
+        self.assertEqual(argv[argv.index("--longitude") + 1], "116.4074")
+        self.assertNotIn("--apply", argv)
+        self.assertNotIn("--danger-write-prod", argv)
+        self.assertEqual(report["steps"][0]["sheet"], "project")
+
+    def test_project_precedes_site_step(self):
+        calls = []
+        path = _write_book({"project": [SAMPLE_PROJECT], "site": [SAMPLE_SITE]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=_ok_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertEqual([script for script, _ in calls],
+                         ["mup_project_import.py", "mup_site_import.py"])
+
+    def test_project_lat_lon_out_of_range_is_input_error(self):
+        row = list(SAMPLE_PROJECT)
+        row[2] = 95.0
+        path = _write_book({"project": [row]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent])
+        self.assertTrue(any("latitude 超出" in e for e in errors), errors)
+
+    def test_project_duplicate_name_blocked(self):
+        path = _write_book({"project": [SAMPLE_PROJECT, SAMPLE_PROJECT]})
+        tables, _, _ = eb.parse_workbook(path)
+        errors, _ = eb.validate_tables(tables, [path.parent])
+        self.assertTrue(any("重复" in e for e in errors), errors)
+
+    def test_manifest_output_probe_is_composite_of_two_writers(self):
+        """裁定落地形状：project.outputProbe=project_output_rows（复合），成员
+        project_rows（owner=project，mup_project_import）+ site_case_rows
+        （owner=project，mup_site_import）各归其主。"""
+        manifest = json.loads(eb.MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["sections"]["project"]["outputProbe"],
+                         "project_output_rows")
+        members = eb.sr.COMPOSITE_PROBES["project_output_rows"]
+        self.assertEqual(members, ["project_rows", "site_case_rows"])
+        spec = eb.sr.PROBES["project_rows"]
+        self.assertEqual(spec["owner"], "project")
+        self.assertEqual(spec["scope"], "global")
+        self.assertFalse(spec["gui_only"])
+        self.assertTrue(spec["soft"], "缺行非阻断：生产金样 0 Projects 全链可跑 → advisory")
+        self.assertIn("dbo.Projects", spec["sql"])
+        self.assertIn("mup_project_import", spec["boundary"])
+
+    def test_missing_project_rows_is_advisory_not_blocking(self):
+        """裁定核心语义：全新库无 Projects 行不误拦依赖 project 板块的后续板块
+        （生产金样 2 Sites + 2 Cases + 0 Projects 全链可跑）。"""
+        manifest = json.loads(eb.MANIFEST_PATH.read_text(encoding="utf-8"))
+        titles = {key: spec.get("title", key) for key, spec in manifest["sections"].items()}
+        blocking, advisories = eb.sr.preflight_sections(
+            manifest, ["weather"], "MUPLocalDb_x_verify", "样例站",
+            _rows_by_marker({"dbo.Projects": 0}), titles=titles)
+        self.assertEqual(blocking, [], "Projects 缺行是 soft 判据，不许拦 weather")
+        self.assertIn("project_rows", {item["probe"] for item in advisories})
+
+    def test_sample_workbook_carries_project_sheet(self):
+        """样例 Excel 的 project sheet（一行 ASCII 工程名）是裁定落地的交付物。"""
+        import openpyxl
+        sample = Path(eb.BASE_DIR) / "samples" / "excel_build_sample.xlsx"
+        book = openpyxl.load_workbook(sample, read_only=True, data_only=True)
+        try:
+            self.assertEqual(book.sheetnames[0], "project")
+            rows = [list(r) for r in book["project"].iter_rows(values_only=True)
+                    if r is not None and any(v is not None for v in r)]
+        finally:
+            book.close()
+        self.assertEqual(rows[0][:5],
+                         ["name", "access-level", "latitude", "longitude", "replace"])
+        self.assertEqual(rows[1][0], "PROJ_P3")
+
+
+class TestStepPreflightFailClosed(unittest.TestCase):
+    """apply 步前预检的 fail-closed 面：多站点 unknown 真放行（P2-1）与跨线拦截回归。"""
+
+    def test_multi_site_cfd_with_ambiguous_sites_blocked(self):
+        """P2-1：双站工作簿、cfd 行 site 不唯一 → 逐站点预检（旧实现坍缩成 None，
+        全 site 探针 unknown→advisory→cfd 被真放行）。元素缺块 → 每个站点都拦。"""
+        calls = []
+        site_a = list(SAMPLE_SITE)
+        site_b = list(SAMPLE_SITE)
+        site_b[0] = "样例站B"
+        cfd_a = dict(zip(HEADERS["cfd"], ["样例站"] + [None] * 25))
+        cfd_b = dict(zip(HEADERS["cfd"], ["样例站B"] + [None] * 25))
+        path = _write_book({"site": [site_a, site_b],
+                            "cfd": [list(cfd_a.values()), list(cfd_b.values())]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows_by_marker({"dbo.Elements": 0}),
+                              runner=_ok_runner(calls))
+        self.assertFalse(report["ok"])
+        self.assertIn("cfd", report["stopped"])
+        self.assertNotIn("mup_cfd_import.py", [script for script, _ in calls])
+        cfd_step = next(s for s in report["steps"] if s["sheet"] == "cfd")
+        self.assertEqual(cfd_step["status"], "failed")
+        self.assertIn("readyProbe blocking", cfd_step["reason"])
+
+    def test_cfd_blocked_when_terrain_mount_missing_real_manifest(self):
+        """跨线拦截回归（钉死 §7 裁定：步级单键预检拦 owner 降级）：真 chain_manifest
+        + terrain_mounted=0（三行形缺）+ apply → cfd 步前预检 blocking，
+        mup_cfd_import.py 不被调用。"""
+        calls = []
+        cfd_row = dict(zip(HEADERS["cfd"], ["DEMO"] + [None] * 25))
+        path = _write_book({"cfd": [list(cfd_row.values())]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows_by_marker({"MTDSiteOrographyData": 0}),
+                              runner=_ok_runner(calls))
+        self.assertFalse(report["ok"])
+        self.assertIn("cfd", report["stopped"])
+        self.assertNotIn("mup_cfd_import.py", [script for script, _ in calls])
+        cfd_step = next(s for s in report["steps"] if s["sheet"] == "cfd")
+        self.assertIn("terrain_mounted", cfd_step["reason"])
+        self.assertIn("拒绝起跑", cfd_step["reason"])
+        self.assertIn("mup_terrain_import --mount-stream", cfd_step["reason"])
+
+    def test_cfd_allowed_when_terrain_mount_ready(self):
+        """正向对照：三行形在库（terrain_mounted ready）→ cfd 步不被预检误拦。"""
+        calls = []
+        cfd_row = dict(zip(HEADERS["cfd"], ["DEMO"] + [None] * 25))
+        path = _write_book({"cfd": [list(cfd_row.values())]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows_by_marker({}),  # 全 ready
+                              runner=_ok_runner(calls))
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertIn("mup_cfd_import.py", [script for script, _ in calls])
+
+
 class TestOrchestration(unittest.TestCase):
     def test_chain_order_and_argv(self):
         """六板块全有数据：调用序 site→terrain→weather→turbine→element→mapping，
@@ -415,6 +575,7 @@ class TestGuards(unittest.TestCase):
         """全部 argv 组装器对任何行组合都不可能产出 --danger-write-prod。"""
         with tempfile.TemporaryDirectory() as tmp:
             rows_by_sheet = {
+                "project": [dict(zip(HEADERS["project"], SAMPLE_PROJECT))],
                 "site": [dict(zip(HEADERS["site"], SAMPLE_SITE))],
                 "terrain": [dict(zip(HEADERS["terrain"], SAMPLE_TERRAIN))],
                 "weather": [dict(zip(HEADERS["weather"], SAMPLE_WEATHER))],

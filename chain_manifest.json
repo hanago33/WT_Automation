@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "全链输入板块绑定契约（P0-A1）。每个板块 key 固定：流程文件、期望 flowPackages.id、期望 ${runtime.*} 键。启动与运行前校验，绑错即 fail-closed，不再依赖人手在界面上逐个选文件。 2026-11-05 增三件套「输入就绪」预检字段（只增字段，既有键语义不动）：dependsOn=本板块消费哪些板块的产物；readyProbe=本板块自己的 DB 前置探针名；outputProbe=本板块应当在库里留下的对象探针名。探针实现与只读 SQL 的唯一 owner 是 mup_section_readiness.py；探针名对该模块以外不透明，取值不新增抽象。",
+  "description": "全链输入板块绑定契约（P0-A1）。每个板块 key 固定：流程文件、期望 flowPackages.id、期望 ${runtime.*} 键。启动与运行前校验，绑错即 fail-closed，不再依赖人手在界面上逐个选文件。 2026-11-05 增三件套「输入就绪」预检字段（只增字段，既有键语义不动）：dependsOn=本板块消费哪些板块的产物；readyProbe=本板块自己的 DB 前置探针名；outputProbe=本板块应当在库里留下的对象探针名（复合探针名合法，展开见 mup_section_readiness.COMPOSITE_PROBES）。探针实现与只读 SQL 的唯一 owner 是 mup_section_readiness.py；探针名对该模块以外不透明，取值不新增抽象。 2026-11-06 P3-3 板块归属裁定：project.outputProbe 由 site_case_rows 改为复合探针 project_output_rows（project_rows + site_case_rows）——「创建一个新建模」会话里 Projects 行（mup_project_import）与 Sites/Cases 行（mup_site_import）是两件独立库事，分开探。",
   "sections": {
     "terrain": {
       "title": "新建地形信息数据",
@@ -20,7 +20,7 @@
       "requireRoughness": true,
       "dependsOn": [],
       "readyProbe": "none",
-      "outputProbe": "site_case_rows"
+      "outputProbe": "project_output_rows"
     },
     "weather": {
       "title": "新建气象数据",

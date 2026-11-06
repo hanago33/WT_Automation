@@ -69,6 +69,18 @@ def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft
 PROBES = {
     "none": _atomic("无需 DB 前置", None, None, scope="none"),
 
+    "project_rows": _atomic(
+        "工程容器（dbo.Projects 行，全局容器）", "project",
+        "SELECT COUNT(*) FROM dbo.Projects;",
+        scope="global", soft=True,
+        # P3-3 板块归属裁定（2026-11-06）：GUI「创建一个新建模」会话里的两件独立库事
+        # 拆开——Projects 行归 mup_project_import，Sites/Cases 归 mup_site_import。
+        # soft 判据：两表无外键关联（sys.foreign_keys 全扫取证，见 mup_project_import
+        # 文档），生产金样 2 Sites + 2 Cases + 0 Projects 全链可跑——缺行不阻断链上
+        # 任何后续板块，只提示工程容器缺位。
+        boundary="写者= mup_project_import（2026-11-06 落地）数据层单行写者"
+                 "（--name/--access-level/--latitude/--longitude）。"),
+
     "site_case_rows": _atomic(
         "站点与工况（Sites+Cases）", "project",
         "SELECT COUNT(*) FROM dbo.Cases WHERE Parent_Id=({site_sub});",
@@ -177,6 +189,9 @@ PROBES = {
 
 # 复合探针：每一项都跑并逐条上报（一次报清「缺哪个板块的哪个 DB 对象」，不是首个即停）。
 COMPOSITE_PROBES = {
+    # project 板块的 outputProbe（P3-3 裁定）：工程容器行 + 站点/工况行同属「创建一个
+    # 新建模」板块留在库里的对象；二者分别由 mup_project_import / mup_site_import 产出。
+    "project_output_rows": ["project_rows", "site_case_rows"],
     "cfd_preconditions": ["terrain_mounted", "mapping_element_rows",
                           "element_point_rows", "weather_sector_linkage_rows"],
     "synthesis_preconditions": ["configuration_elements_rows",
