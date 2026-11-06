@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import mup_weather_import as mw  # 共享读通道解码（_decode_console，UTF-8 优先、GB18030 回退）
+
 __all__ = ["ContextDBError", "ContextBuild", "build_context", "inverse_transverse_mercator"]
 
 DEFAULT_SQLCMD = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
@@ -83,9 +85,14 @@ def _query(sql: str, database: str = DEFAULT_DB_NAME) -> list[list[str]]:
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ContextDBError(f"sqlcmd failed: {exc}") from exc
     if completed.returncode != 0:
-        stderr = completed.stderr.decode("gb18030", errors="replace").strip()
+        stderr = mw._decode_console(completed.stderr).strip()
         raise ContextDBError(f"sqlcmd returned {completed.returncode}: {stderr}")
-    text = completed.stdout.decode("gb18030", errors="replace")
+    # sqlcmd 的控制台输出码页随**共享控制台 CP** 变化：有写者以 `-f 65001` 调用过
+    # sqlcmd 后，控制台 CP 会被翻成 65001，之后不带 -f 的调用按 UTF-8 输出；在 CP936
+    # 下则按 GBK 输出。只用 GB18030 解码会在前者情形把「版本 (1)」读成「鐗堟湰 (1)」
+    # （2026-11-06 实测：跑过 turbine 写者测试后 context 两例必挂）。解码语义与
+    # mw._run_sql 同一归属边界：UTF-8 优先、GB18030 回退。
+    text = mw._decode_console(completed.stdout)
     rows: list[list[str]] = []
     for line in text.splitlines():
         if not line.strip():

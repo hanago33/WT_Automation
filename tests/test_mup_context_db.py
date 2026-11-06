@@ -102,3 +102,41 @@ def test_db_context_reaches_full_gold(tmp_path: Path):
         "mismatched": 0,
         "missing": 0,
     }
+
+
+class _FakeCompleted:
+    def __init__(self, stdout: bytes, stderr: bytes = b"", returncode: int = 0) -> None:
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+
+
+def _no_sqlcmd(monkeypatch, completed: _FakeCompleted) -> None:
+    monkeypatch.setattr(context_db, "_sqlcmd", lambda: "sqlcmd")
+    monkeypatch.setattr(
+        context_db.subprocess, "run", lambda *args, **kwargs: completed
+    )
+
+
+def test_query_decodes_utf8_console_output(monkeypatch):
+    """有写者以 `-f 65001` 调过 sqlcmd 后共享控制台 CP 变为 65001，sqlcmd 输出
+    UTF-8 字节；读通道必须与写者同一解码口径，否则「版本 (1)」被解成「鐗堟湰 (1)」
+    （2026-11-06 实测：先跑 turbine 写者测试、再跑 context 测试必挂）。"""
+    _no_sqlcmd(monkeypatch, _FakeCompleted("版本 (1)".encode("utf-8") + b"\r\n"))
+    assert context_db._query("SELECT 1") == [["版本 (1)"]]
+
+
+def test_query_decodes_gbk_console_output(monkeypatch):
+    """控制台 CP 仍是 936 时 sqlcmd 输出 GBK 字节，同一读通道要能回退解码。"""
+    _no_sqlcmd(monkeypatch, _FakeCompleted("版本 (1)".encode("gb18030") + b"\r\n"))
+    assert context_db._query("SELECT 1") == [["版本 (1)"]]
+
+
+def test_query_decodes_utf8_stderr(monkeypatch):
+    _no_sqlcmd(
+        monkeypatch,
+        _FakeCompleted(b"", "对象名无效".encode("utf-8"), returncode=1),
+    )
+    with pytest.raises(context_db.ContextDBError) as excinfo:
+        context_db._query("SELECT 1")
+    assert "对象名无效" in str(excinfo.value)
