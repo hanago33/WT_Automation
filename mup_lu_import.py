@@ -33,9 +33,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import shutil
-import subprocess
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,9 +54,6 @@ __all__ = [
     "run",
     "main",
 ]
-
-SQLCMD_DEFAULT = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
-PROD_DB_NAMES = {"MUPLocalDb"}
 
 LOSS_METHOD_ADDITIVE = 0
 LOSS_METHOD_MULTIPLICATIVE = 1
@@ -283,54 +277,19 @@ def default_items(wake_percent: float = 0.0, curtail_percent: float = 0.0) -> li
     return items
 
 
-# --- SQL 工具 ----------------------------------------------------------------
-def _sqlcmd() -> str:
-    configured = os.environ.get("MUP_SQLCMD")
-    if configured and Path(configured).is_file():
-        return configured
-    found = shutil.which("sqlcmd")
-    if found:
-        return found
-    if Path(SQLCMD_DEFAULT).is_file():
-        return SQLCMD_DEFAULT
-    raise RuntimeError("sqlcmd not found; set MUP_SQLCMD")
-
-
-def _sql_literal(value: Optional[str]) -> str:
-    if value is None:
-        return "NULL"
-    return "N'" + str(value).replace("'", "''") + "'"
+# --- SQL 工具（薄委托 mup_weather_import 公共实现，不再维护第二套解码/执行通道）--
+# 2026-11-06 复核：本模块落地时自带了 _sqlcmd/_sql_literal/_decode_console/_run_sql/
+# _query_rows 五份副本；而 context_db 的乱码事故正是「第二套解码通道」漂移造成的
+# （445ee63）。写库/读通道一律走 mw 的实现，后续码页修复只改一处。
+_sqlcmd = mw._sqlcmd
+_sql_literal = mw._sql_literal
+_decode_console = mw._decode_console
+_run_sql = mw._run_sql
+_query_rows = mw._query_rows
 
 
 def _sql_float(value: float) -> str:
     return repr(float(value))
-
-
-def _decode_console(data: bytes) -> str:
-    for enc in ("utf-8", "gb18030"):
-        try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("utf-8", errors="replace")
-
-
-def _run_sql(db: str, sql: str, timeout: int = 120) -> tuple[bool, str, str]:
-    command = [_sqlcmd(), "-S", os.environ.get("MUP_LOCALDB_SERVER", r"(localdb)\Meteodyn"),
-               "-d", db, "-b", "-r1", "-h", "-1", "-W", "-s", "|", "-f", "65001"]
-    try:
-        proc = subprocess.run(command, input=sql.encode("utf-8"), capture_output=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, "", str(exc)
-    return (proc.returncode == 0, _decode_console(proc.stdout).strip(),
-            _decode_console(proc.stderr).strip())
-
-
-def _query_rows(db: str, sql: str) -> list[list[str]]:
-    ok, out, err = _run_sql(db, "SET NOCOUNT ON;\n" + sql)
-    if not ok:
-        raise RuntimeError(err or out or "sqlcmd failed")
-    return [[p.strip() for p in line.split("|")] for line in out.splitlines() if line.strip()]
 
 
 def _apply_allowed(db: str) -> bool:
@@ -375,8 +334,10 @@ class WritePlan:
 
 def _resolve_analysis(db: str, selector: str) -> tuple[Optional[str], str]:
     """按 Id 或名称解析 WRAAnalysis（名称走 _sql_text，避免 GBK 改写）。"""
-    sql = ("SELECT TOP 1 Id FROM dbo.WRAAnalysis WHERE Id=%s OR Name=%s;"
-           % (_sql_literal(selector), mw._sql_text(selector)))
+    # 非 ASCII 选择器只能走 Name 分支的 hex：`Id=N'中文'` 在 GBK stdin 通道会被
+    # 改写甚至吞掉收尾引号（实测 Msg 105），mw._sql_name_or_id 就是这件事的 owner。
+    sql = ("SELECT TOP 1 Id FROM dbo.WRAAnalysis WHERE %s;"
+           % mw._sql_name_or_id("Name", "Id", selector))
     rows = _query_rows(db, sql)
     if rows and rows[0]:
         return rows[0][0], ""
@@ -460,15 +421,20 @@ def build_plan(spec: LUSpec, db: str) -> ImportResult:
 
 
 def _verify(db: str, plan: WritePlan) -> ImportResult:
-    """写后校验：行数 + 产量数值 + 全部文本列库内判等（绕开 sqlcmd 读通道）。"""
+    """写后校验：行数 + 产量数值 + 逐项文本/数值库内判等（绕开 sqlcmd 读通道）。"""
     expected_items = len(plan.items)
-    text_checks: list[str] = []
+    item_checks: list[str] = []
     for item in plan.items:
         expr = ("CASE WHEN %s=1 AND %s=1 THEN 1 ELSE 0 END"
                 % (mw._sql_text_eq("GroupName", item.group_name),
                    mw._sql_text_eq("ValueName", item.value_name)))
-        text_checks.append("(SELECT %s FROM dbo.LUValue WHERE Id=%s)"
+        item_checks.append("(SELECT %s FROM dbo.LUValue WHERE Id=%s)"
                            % (expr, _sql_literal(item.item_id)))
+        # 逐项数值也要判：LUValue.Value 是 float(float8)，Python repr 写入后按位可复现，
+        # 直接等值即可。只比行数/文本会让「值整列写成 0」这种错静默通过。
+        item_checks.append(
+            "(SELECT CASE WHEN Value=%s THEN 1 ELSE 0 END FROM dbo.LUValue WHERE Id=%s)"
+            % (_sql_float(item.value), _sql_literal(item.item_id)))
     select = (
         "(SELECT COUNT(*) FROM dbo.LUParameters WHERE Id=%s),"
         "(SELECT COUNT(*) FROM dbo.LUValue WHERE LUParameters_id=%s),"
@@ -486,8 +452,8 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
          _sql_float(plan.spec.production_with_curtailment),
          _sql_float(plan.spec.production_with_wake_and_curtailment),
          _sql_literal(plan.parameters_id))
-    # 文本判等逐项并入同一行（0/1），SUM == 检查数即全对
-    for expr in text_checks:
+    # 逐项判等并入同一行（0/1），SUM == 检查数即全对
+    for expr in item_checks:
         select += ",(%s)" % expr
     try:
         rows = _query_rows(db, "SELECT " + select + ";")
@@ -500,17 +466,17 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
     base_expected = [1, expected_items,
                      sum(1 for i in plan.items
                          if i.is_computed and i.value_type == VALUE_TYPE_PRODUCTION),
-                     sum(1 for i in plan.items if i.value_name is None), 1]
+                     sum(1 for i in plan.items if i.is_name_editable), 1]
     if got[:5] != base_expected:
         return ImportResult(False, ImportCode.VERIFY,
                             f"写后校验不一致: got={got[:5]} expected={base_expected}")
-    if sum(got[5:]) != len(text_checks):
+    if sum(got[5:]) != len(item_checks):
         bad = [i for i, v in enumerate(got[5:]) if v != 1]
         return ImportResult(False, ImportCode.VERIFY,
-                            f"文本列库内判等失败（{len(bad)}/{len(text_checks)}）",
+                            f"逐项库内判等失败（{len(bad)}/{len(item_checks)}）",
                             detail={"first_bad_checks": bad[:10]})
     return ImportResult(True, ImportCode.OK, "写后校验通过",
-                        data={"counts": base_expected, "text_checks": len(text_checks)})
+                        data={"counts": base_expected, "item_checks": len(item_checks)})
 
 
 def apply_plan(db: str, plan: WritePlan, allow_prod: bool = False) -> ImportResult:

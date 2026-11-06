@@ -1068,10 +1068,15 @@ def _resolve_elements(db: str, analysis_id: str, bind: str) -> list[str]:
 
 
 def _resolve_analysis(db: str, selector: str) -> tuple[Optional[str], str]:
-    """按 Id 或名称解析 WRAAnalysis（名称走 _sql_text，避免 GBK 改写）。"""
+    """按 Id 或名称解析 WRAAnalysis（名称走 _sql_text，避免 GBK 改写）。
+
+    非 ASCII 选择器不能带 `Id=N'中文'` 分支：批次按控制台代码页解释时会被改写、
+    甚至吞掉收尾引号炸掉整条批次（实测 Msg 105）。选择器口径统一交给
+    mw._sql_name_or_id（Name 恒 hex、Id 仅限纯 ASCII）。
+    """
     rows = _query_rows(
-        db, "SELECT TOP 1 Id FROM dbo.WRAAnalysis WHERE Id=%s OR Name=%s;"
-        % (_sql_literal(selector), mw._sql_text(selector)))
+        db, "SELECT TOP 1 Id FROM dbo.WRAAnalysis WHERE %s;"
+        % mw._sql_name_or_id("Name", "Id", selector))
     if rows and rows[0]:
         return rows[0][0], ""
     return None, "综合不存在（按 Id 与名称均未命中）: " + selector
@@ -1175,33 +1180,48 @@ def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
                         data={"plan": plan.to_dict(), "plan_obj": plan})
 
 
+def _sql_real_eq(column: str, value: float) -> str:
+    """real(float4) 列与 Python float 的写后判等。
+
+    Conditions.ValueMin1/ValueMax1 在库里是 real（单精度），而计划里的字面量是
+    Python 双精度 repr（如 12.34）。`real = 12.34` 会把两侧提到 double 再比：
+    12.34000015258789 vs 12.339999999999999，写对了也判不等。改为列侧转 float8
+    后按相对容差比较（0.01% + 绝对 1e-4），既容忍 float4 舍入又不放宽到会漏当真错。
+    """
+    lit = _sql_float(float(value))
+    return ("ABS(CAST({} AS float)-{}) <= 0.0001*(1+ABS({}))"
+            .format(column, lit, lit))
+
+
 def _verify_curtailment(db: str, plan: CurtailmentPlan) -> ImportResult:
     rule_count = len(plan.rules)
     checks: list[str] = []
     for rule in plan.rules:
         c = rule.condition
+        min_check = _sql_real_eq("d.ValueMin1", c.value_min)
         max_check = ("d.ValueMax1 IS NULL" if c.value_max is None
-                     else "d.ValueMax1=%s" % _sql_float(c.value_max))
+                     else _sql_real_eq("d.ValueMax1", c.value_max))
         checks.append(
             "(SELECT COUNT(*) FROM dbo.CurtailmentConstraints c "
             "JOIN dbo.CurtailmentOperationModes o ON o.Id=c.OperationMode_Id "
             "JOIN dbo.Conditions d ON d.Id=c.Condition_Id WHERE c.Id=%s "
             "AND c.CurtailmentType=%d AND c.Priority=%d AND o.CurtailmentMode=%d "
-            "AND d.Datasense=%d AND d.ConditionOperator1=%d AND d.ValueMin1=%s AND %s)"
+            "AND %s AND d.Datasense=%d AND d.ConditionOperator1=%d AND %s AND %s)"
             % (_sql_literal(rule.rule_id), rule.rule_type, rule.priority, rule.mode,
-               c.datasense, c.operator, _sql_float(c.value_min), max_check))
+               _sql_real_eq("o.PowerFactorOrLimit", rule.power_value),
+               c.datasense, c.operator, min_check, max_check))
         checks.append("(SELECT %s FROM dbo.CurtailmentConstraints WHERE Id=%s)"
                       % (mw._sql_text_eq("Name", rule.name), _sql_literal(rule.rule_id)))
         checks.append("(SELECT %s FROM dbo.CurtailmentOperationModes WHERE Id=%s)"
                       % (mw._sql_text_eq("Name", rule.name),
                          _sql_literal(rule.operation_mode_id)))
     select = (
-        "(SELECT COUNT(*) FROM dbo.CurtailmentConstraints WHERE WRAAnalysis_Id=%s),"
+        "(SELECT COUNT(*) FROM dbo.CurtailmentConstraints WHERE Id IN (%s)),"
         "(SELECT COUNT(*) FROM dbo.Conditions WHERE Id IN (%s)),"
         "(SELECT COUNT(*) FROM dbo.CurtailmentOperationModes WHERE Id IN (%s)),"
         "(SELECT COUNT(*) FROM dbo.WRAAnalysisElementsWT_CurtailmentConstraints "
         "WHERE CurtailmentConstraints_Id IN (%s))"
-    ) % (_sql_literal(plan.analysis_id),
+    ) % (",".join(_sql_literal(r.rule_id) for r in plan.rules),
          ",".join(_sql_literal(r.condition_id) for r in plan.rules),
          ",".join(_sql_literal(r.operation_mode_id) for r in plan.rules),
          ",".join(_sql_literal(r.rule_id) for r in plan.rules))
