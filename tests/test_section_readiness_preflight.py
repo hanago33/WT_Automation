@@ -63,14 +63,29 @@ class TestProbeRegistry(unittest.TestCase):
         self.assertNotIn("Name=N'O'Brien'", sql)
 
     def test_literal_is_n_prefixed(self):
-        """字面量一律带 N 前缀（复核 P3-1 上游修法）：形状从 `'X'` 变成 `N'X'`。"""
+        """纯 ASCII 字面量带 N 前缀（P3-1 上游修法）：形状 `N'X'`。"""
         self.assertEqual(sr._literal("DEMO"), "N'DEMO'")
         self.assertEqual(sr._literal("O'Brien"), "N'O''Brien'")
         self.assertEqual(sr._literal(None), "N''")
-        self.assertEqual(sr._literal("样例站"), "N'样例站'")
+
+    def test_literal_non_ascii_goes_hex(self):
+        """R1：非 ASCII 名走 CONVERT(nvarchar(max), 0x<UTF-16LE hex>)，不再产 N'…'。
+
+        N 前缀只保住服务端编译期不转码，保不住 sqlcmd 进程侧按控制台代码页（CP936）
+        重解码批次文本——N'中文站' 到服务端前就已不是原值（见 mup_site_import._sql_text
+        实测记录）。hex 是纯 ASCII，与代码页无关；形状钉死 + hex 可逆向解回原名。
+        """
+        self.assertEqual(sr._literal("样例站"),
+                         "CONVERT(nvarchar(max), 0x37688B4FD97A)")
+        # hex 主体可逆向解回原字面量（不是随手不可读的哈希形状）
+        self.assertEqual(
+            bytes.fromhex("37688B4FD97A").decode("utf-16-le"), "样例站")
+        # 渲染后的探针 SQL 是纯 ASCII：CP936 通道不再可能改写任何字节
+        sql = sr._render_sql(sr.PROBES["site_case_rows"], "样例站")
+        self.assertTrue(all(ord(ch) < 128 for ch in sql), sql)
 
     def test_resolve_site_id_queries_with_n_prefix(self):
-        """站点解析也走同一个字面量收口：非 ASCII 名不再因代码页丢码而解析成 None。"""
+        """站点解析也走同一个字面量收口：非 ASCII 名走 hex，ASCII 名保持 N'…' 形状。"""
         seen = []
 
         def _rows(db, sql):
@@ -79,20 +94,25 @@ class TestProbeRegistry(unittest.TestCase):
         self.assertEqual(
             sr.resolve_site_id(_rows, "MUPLocalDb", "样例站"),
             "276b9616-0000-0000-0000-000000000000")
-        self.assertIn("SELECT TOP 1 Id FROM dbo.Sites WHERE Name=N'样例站';", seen[0])
+        self.assertIn("SELECT TOP 1 Id FROM dbo.Sites WHERE Name="
+                      "CONVERT(nvarchar(max), 0x37688B4FD97A);", seen[0])
+        seen.clear()
+        sr.resolve_site_id(_rows, "MUPLocalDb", "DEMO")
+        self.assertIn("WHERE Name=N'DEMO'", seen[0])
 
     def test_non_ascii_site_name_literal_survives_code_page(self):
-        """非 ASCII 站点名必须走 nvarchar 字面量：无 N 前缀时它会被按库排序规则代码页转码。
+        """非 ASCII 站点名必须走 hex 字面量：不再产生任何会被代码页转码的引号文本。
 
         本机 MUPLocalDb 排序规则 SQL_Latin1_General_CP1_CI_AS（代码页 1252）放不下中文，
-        varchar 字面量塌成 '?' ⇒ 探针恒 0。这里断言的是「不再产生会被转码的裸字面量」，
-        与 CP=936/65001 控制台无关（SQL 文本自身是 str，代码页只在 sqlcmd 边界上生效）。
+        varchar 字面量塌成 '?' ⇒ 探针恒 0；而 N'…' 字面量在 CP936 stdin 通道上同样丢码
+        （批次文本被 sqlcmd 按 GBK 重解码）。hex 形式让整条 SQL 只含 ASCII 字节。
         """
         sql = sr._render_sql(sr.PROBES["site_case_rows"], "样例站")
-        self.assertIn("WHERE Name=N'样例站'", sql)
-        self.assertNotRegex(sql, r"(?<![NnA-Za-z0-9_])'[^'\n]*[^\x00-\x7f][^'\n]*'")
-        # 渲染后的站点子查询同样带 N（{site_sub} 内联的也是 _literal 的产物）。
-        self.assertIn("(SELECT Id FROM dbo.Sites WHERE Name=N'样例站')", sql)
+        self.assertIn("WHERE Name=CONVERT(nvarchar(max), 0x37688B4FD97A)", sql)
+        self.assertNotRegex(sql, r"'[^'\n]*[^\x00-\x7f][^'\n]*'")
+        # 渲染后的站点子查询同样走 hex（{site_sub} 内联的也是 _literal 的产物）。
+        self.assertIn("(SELECT Id FROM dbo.Sites WHERE Name="
+                      "CONVERT(nvarchar(max), 0x37688B4FD97A))", sql)
 
     def test_cfd_mount_probe_shape(self):
         """cfd 的地形挂载探针就是任务点名的那条 JOIN（Case_EnvironmentDatas×EnvironmentData）。"""

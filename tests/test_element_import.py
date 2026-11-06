@@ -250,6 +250,109 @@ class TestBuildPlan(unittest.TestCase):
         self.assertIn("CaseElementConfiguration", result.message)
 
 
+class TestNameResolutionLiterals(unittest.TestCase):
+    """R2（2026-11-06 批次A）：按名解析的字面量口径——用户可输中文的文本列（站点/案例/
+    配置/机型名）走 hex（CONVERT(nvarchar(max), 0x<UTF-16LE>)），GUID 维持 N'...'。
+
+    序贯 mock（_patch_queries）只看调用序不看 SQL，测不出「字面量编码错了查不到」；
+    这里改为**按 SQL 文本路由**：假库只在 SQL 里携带正确编码的比较字面量时才回行——
+    若实现退回 N'中文'（CP936 通道上会被重解码成别的字），解析必然落空，测试即红。
+    """
+
+    @staticmethod
+    def _routed_rows(routes, seen=None):
+        """routes: [(needle, rows)]；SQL 含 needle → 回对应行，否则回 []。seen 记 SQL。"""
+        def _query_rows(db, sql):
+            if seen is not None:
+                seen.append(sql)
+            for needle, rows in routes:
+                if needle in sql:
+                    return rows
+            return []
+        return _query_rows
+
+    def test_chinese_site_and_case_names_resolve(self):
+        """中文站点名/案例名解析命中：Sites.Id、Cases.Id 都按 hex 字面量路由成功。"""
+        site_hex = "0x" + "复现站甲".encode("utf-16-le").hex().upper()
+        case_hex = "0x" + "工况甲".encode("utf-16-le").hex().upper()
+        seen = []
+        rows_fn = self._routed_rows([
+            ("FROM dbo.Sites WHERE Name=CONVERT(nvarchar(max), " + site_hex,
+             [["site-1", "复现站甲"]]),
+            ("FROM dbo.Cases WHERE Parent_Id=N'site-1' AND Name="
+             "CONVERT(nvarchar(max), " + case_hex, [["case-1"]]),
+            ("FROM dbo.Configurations", [["cfg-1"]]),
+        ], seen)
+        with mock.patch.object(mw, "_query_rows", side_effect=rows_fn):
+            result = el.build_plan(
+                [el.ElementSpec(kind="mast", label="M1", x=1.0, y=2.0, z=3.0)],
+                "MUPLocalDb_element_verify", site="复现站甲", case="工况甲")
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertEqual(plan.site_id, "site-1")
+        self.assertEqual(plan.site_name, "复现站甲")
+        self.assertEqual(plan.case_id, "case-1")
+        sites_sql = next(s for s in seen if "FROM dbo.Sites" in s)
+        cases_sql = next(s for s in seen if "FROM dbo.Cases" in s)
+        self.assertIn("Name=CONVERT(nvarchar(max), " + site_hex, sites_sql)
+        self.assertIn("Name=CONVERT(nvarchar(max), " + case_hex, cases_sql)
+        # 通道免疫性：解析 SQL 不再携带任何会被 CP936 重解码的非 ASCII 引号文本
+        self.assertTrue(all(ord(ch) < 128 for ch in sites_sql), sites_sql)
+
+    def test_chinese_config_name_resolves(self):
+        """中文配置名解析 Configurations.Id 命中（:174 口径）。"""
+        cfg_hex = "0x" + "配置甲".encode("utf-16-le").hex().upper()
+        rows_fn = self._routed_rows([
+            ("FROM dbo.Sites WHERE Name", [["site-1", "站"]]),
+            ("FROM dbo.Cases WHERE Parent_Id", [["case-1"]]),
+            ("FROM dbo.Configurations WHERE Case_Id=N'case-1' AND Name="
+             "CONVERT(nvarchar(max), " + cfg_hex, [["cfg-1"]]),
+        ])
+        with mock.patch.object(mw, "_query_rows", side_effect=rows_fn):
+            result = el.build_plan(
+                [el.ElementSpec(kind="mast", label="M1", x=1.0, y=2.0, z=3.0)],
+                "MUPLocalDb_element_verify", site="站", config_name="配置甲")
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.data["plan_obj"].config_id, "cfg-1")
+
+    def test_chinese_wtg_name_resolves(self):
+        """中文机型名解析 WTType.TurbineModel 命中（:188/:191 口径）。"""
+        wtg_hex = "0x" + "机型甲".encode("utf-16-le").hex().upper()
+        rows_fn = self._routed_rows([
+            ("FROM dbo.Sites WHERE Name", [["site-1", "站"]]),
+            ("FROM dbo.Cases WHERE Parent_Id", [["case-1"]]),
+            ("FROM dbo.Configurations", [["cfg-1"]]),
+            ("FROM dbo.WTType WHERE TurbineModel=CONVERT(nvarchar(max), " + wtg_hex,
+             [["wtg-1"]]),
+        ])
+        with mock.patch.object(mw, "_query_rows", side_effect=rows_fn):
+            result = el.build_plan(
+                [el.ElementSpec(kind="turbine", label="Z1", x=1.0, y=2.0, z=3.0,
+                                wtg="机型甲")],
+                "MUPLocalDb_element_verify", site="站")
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.data["wtg_checks"]["Z1"]["matched_table"], "WTType")
+
+    def test_ascii_names_keep_n_literal_shape(self):
+        """ASCII 计划形状零变化：解析 WHERE 仍是 N'...'，计划 SQL 不出现 CONVERT。"""
+        seen = []
+        rows_fn = self._routed_rows([
+            ("FROM dbo.Sites WHERE Name=N'test'", [["site-1", "test"]]),
+            ("FROM dbo.Cases WHERE Parent_Id", [["case-1"]]),
+            ("FROM dbo.Configurations", [["cfg-1"]]),
+        ], seen)
+        with mock.patch.object(mw, "_query_rows", side_effect=rows_fn):
+            result = el.build_plan(
+                [el.ElementSpec(kind="mast", label="ZM1", x=1.0, y=2.0, z=3.0)],
+                "MUPLocalDb_element_verify", site="test")
+        self.assertTrue(result.ok, result.message)
+        sites_sql = next(s for s in seen if "FROM dbo.Sites" in s)
+        cases_sql = next(s for s in seen if "FROM dbo.Cases" in s)
+        self.assertIn("WHERE Name=N'test'", sites_sql)
+        self.assertIn("Name=N'WT'", cases_sql)
+        self.assertNotIn("CONVERT(", result.data["plan_obj"].sql)
+
+
 class TestGuardsAndVerify(unittest.TestCase):
     def test_run_refuses_prod_db_before_any_query(self):
         with mock.patch.object(mw, "_query_rows") as q:
