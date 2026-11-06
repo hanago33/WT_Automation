@@ -225,7 +225,13 @@ class RoughnessPairsDuplicateKeyTests(unittest.TestCase):
                 "rough:WC10_2020")      # 反查大小写不敏感
 
     def test_empty_value_lines_do_not_break_positional_pairing(self):
-        """空值不入桶：并列组里写空的那条不能被当成「一个位置」，否则后面全体错位。"""
+        """单侧空值 = 有效数量不等：整段不配对并留 note，不靠「丢空后凑数」产出配对。
+
+        （复核 P3-c 后本例的机制换了：空值现在**留在桶里占位**，正因为如此
+        src 两条 / file 里一条为空 ⇒ 这一位置对不上真实文件，整段仍然跳过。
+        期望的形状与旧实现一致，语义更严：旧实现是「丢空以后 2 vs 1」，
+        新实现是「占位以后 2 vs 2 但有效值 2 vs 1」。）
+        """
         lines = [
             ("Config_0_RoughnessSourceName", "rough:WC10_2020"),
             ("Config_0_CorrespondanceFileName", ""),
@@ -239,6 +245,66 @@ class RoughnessPairsDuplicateKeyTests(unittest.TestCase):
         self.assertEqual(len(notes), 1, notes)
         self.assertIn("Config_0", notes[0])
         self.assertIn("数量不等", notes[0])
+
+    def test_empty_placeholder_makes_counts_unequal_not_mispaired(self):
+        """codebuddy P3-c 反例：file 侧夹一个空值，丢空会让两侧凑成同条数从而静默错配。
+
+        src=[A,B] / file=[a,'',c]：位置 1 的 file 是空的、位置 2 的 file 根本没有 src。
+        旧实现先把空值丢掉 ⇒ 两侧都成 2 条 ⇒ 校验通过 ⇒ 产出 B↔c.txt 的错配且无 note。
+        现在空值占位 ⇒ 2 vs 3 落到「数量不等」分支 ⇒ 整段不配对 + note。
+        """
+        lines = [
+            ("Config_5_RoughnessSourceName", "rough:WC10_2020"),
+            ("Config_5_RoughnessSourceName", "rough:WC10_2021"),
+            ("Config_5_CorrespondanceFileName", "ESA2020.txt"),
+            ("Config_5_CorrespondanceFileName", ""),
+            ("Config_5_CorrespondanceFileName", "ESA2021.txt"),
+        ]
+        with patch.object(mup_prod_config, "_merged_lines", return_value=lines):
+            pairs = mup_prod_config.roughness_pairs()
+            notes = mup_prod_config.roughness_pair_notes()
+        self.assertEqual(pairs, [], "空值被丢掉后凑出来的错配不许再出现")
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("Config_5", notes[0])
+        self.assertIn("数量不等", notes[0])
+        self.assertIn("(2)", notes[0])
+        self.assertIn("(3)", notes[0])
+        # 错位对里的两侧值都不许以任何形式出现在配对结果里。
+        flat = [item for pair in pairs for item in pair]
+        self.assertNotIn("rough:WC10_2021", flat)
+        self.assertNotIn("ESA2021.txt", flat)
+
+    def test_symmetric_empty_position_pairs_the_rest_without_note(self):
+        """两侧同一位置都留空 = 这组配置本来就没写：跳过该位置，其余照配、不报降级。"""
+        lines = [
+            ("Config_1_RoughnessSourceName", "rough:CLC2006"),
+            ("Config_1_CorrespondanceFileName", "CLC2006.txt"),
+            ("Config_1_RoughnessSourceName", ""),
+            ("Config_1_CorrespondanceFileName", ""),
+            ("Config_1_RoughnessSourceName", "rough:NLCD2006"),
+            ("Config_1_CorrespondanceFileName", "NLCD2006.txt"),
+        ]
+        with patch.object(mup_prod_config, "_merged_lines", return_value=lines):
+            pairs = mup_prod_config.roughness_pairs()
+            notes = mup_prod_config.roughness_pair_notes()
+        self.assertEqual(pairs, [("rough:CLC2006", "CLC2006.txt"),
+                                 ("rough:NLCD2006", "NLCD2006.txt")])
+        self.assertEqual(notes, [])
+
+    def test_source_to_correspondance_follows_the_note(self):
+        """错位消失的可观测面：正查/反查在降级段上一律查不到，而不是查到一个错文件。"""
+        lines = [
+            ("Config_5_RoughnessSourceName", "rough:WC10_2020"),
+            ("Config_5_RoughnessSourceName", "rough:WC10_2021"),
+            ("Config_5_CorrespondanceFileName", "ESA2020.txt"),
+            ("Config_5_CorrespondanceFileName", ""),
+            ("Config_5_CorrespondanceFileName", "ESA2021.txt"),
+        ]
+        with patch.object(mup_prod_config, "_merged_lines", return_value=lines):
+            self.assertIsNone(
+                mup_prod_config.roughness_source_to_correspondance("rough:WC10_2021"))
+            self.assertIsNone(
+                mup_prod_config.correspondance_to_roughness_source("ESA2021.txt"))
 
     def test_status_exposes_pair_count_and_notes(self):
         """status() 是诊断入口：配对数与降级说明都要能看到，不能只报一个静默的少一组。"""

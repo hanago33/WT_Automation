@@ -7,7 +7,8 @@
   步骤的后置一致性校验（选了 ESA2020.txt 应对应 rough:WC10_2020 源）。
   同段并列多值按**段内出现顺序位置配对**，不再被 get_parameter() 的「后出现者覆盖」
   吃掉一组（2026-11-06 修复；修复前实测只回 7 组，GUI 默认源 WC10_2020↔ESA2020.txt 丢失）。
-  段内两个键数量不等时整段不配对，理由落 roughness_pair_notes()，宁可少一组不给错位的。
+  段内两个键对不上位置时整段不配对（条数不等，或条数相等但有位置只填了一侧），理由落
+  roughness_pair_notes()，宁可少一组不给错位的。空值占位保留在桶里正是为了看得见这种错位。
 - roughness_source_to_correspondance() / correspondance_to_roughness_source()：
   正/反向查询，供 Agent 编排与运行校验。
 - rough_layers()：GeoData_RoughLayers 可用图层清单。
@@ -105,17 +106,29 @@ def roughness_pairs():
 
 
 def roughness_pair_notes():
-    """配对降级说明：哪些段因两个键数量不等而整段不配对（空列表 = 官方配置完整）。"""
+    """配对降级说明：哪些段因「两个键对不上位置」而整段不配对（空列表 = 官方配置完整）。
+
+    两种对不上都会落到这里：条数不等、条数相等但某个位置只填了一侧（有效数量不等）。
+    """
     return _roughness_pairing()[1]
 
 
 def _roughness_pairing():
     """段内位置配对的正体，返回 (pairs, notes)。
 
-    notes 只在「这一段自己就不完整」时出现：官方/Customer 配置里 RoughnessSourceName 与
-    CorrespondanceFileName 条数不等 ⇒ 无法判断哪条对哪条，整段跳过（不猜、不凑、不静默）。
+    notes 只在「这一段自己就不完整」时出现，两种不完整都要报：
+      · 官方/Customer 配置里 RoughnessSourceName 与 CorrespondanceFileName **条数不等**
+        ⇒ 位置对不上，无法判断哪条对哪条；
+      · 条数相等但某个位置**只有一侧填了值** ⇒ 有效条数不等（另一侧多/少一个真实值），
+        位置同样对不上。
+    两种都整段跳过（不猜、不凑、不静默）。
+
+    空值因此**必须留在桶里占位**：旧实现先 `if value:` 丢空再比条数，于是
+    `src=[A,B]` 配 `file=[a,'',c]` 丢空后两侧都成 2 条、校验通过，产出 B↔c.txt 的
+    静默错配且没有任何 note（2026-11-06 复核 P3-c 反例）——正好违反本节自定原则
+    「宁可少一组也不给错位的」。丢空值换不来配对数，只是把错位从可见变成不可见。
     Customer 覆盖是同键整体替换（见 _merged_lines），一个键被覆盖成单值就会造成这种不等，
-    所以这条 note 是配置问题，不是解析问题——调用方（status/Agent）该把它带给用户看。
+    所以这些 note 是配置问题，不是解析问题——调用方（status/Agent）该把它带给用户看。
     """
     sections = {}
     order = []
@@ -129,21 +142,34 @@ def _roughness_pairing():
         if section not in sections:
             sections[section] = {"src": [], "file": []}
             order.append(section)
-        if value:
-            sections[section][bucket].append(value)
+        # 空值也入桶：它是「这一位置写过键但没填」的占位，留着才守得住位置对齐。
+        sections[section][bucket].append(value)
     pairs, notes = [], []
     for section in order:
         srcs = sections[section]["src"]
         files = sections[section]["file"]
-        if not srcs and not files:
-            continue        # 两键都只写了空值：这段本来就没有粗糙度配置，不算降级
         if len(srcs) != len(files):
             notes.append(
                 "官方段 {} 的 RoughnessSourceName({}) 与 CorrespondanceFileName({}) 数量不等，"
                 "该段不配对".format(section, len(srcs), len(files)))
             continue
+        candidates, empty_positions = [], 0
         for src, file_name in zip(srcs, files):
-            pairs.append((src, file_name))
+            src_blank = not str(src or "").strip()
+            file_blank = not str(file_name or "").strip()
+            if src_blank and file_blank:
+                continue    # 两侧都留空：这段本来就没有这一组粗糙度配置，不算降级
+            if src_blank or file_blank:
+                empty_positions += 1
+                continue
+            candidates.append((src, file_name))
+        if empty_positions:
+            notes.append(
+                "官方段 {} 的 RoughnessSourceName({}) 与 CorrespondanceFileName({}) 含 {} 处"
+                "单侧空值，有效数量不等，该段不配对".format(
+                    section, len(srcs), len(files), empty_positions))
+            continue
+        pairs.extend(candidates)
     return pairs, notes
 
 
