@@ -1277,5 +1277,47 @@ class TestApplyAutoRollback(unittest.TestCase):
         self.assertFalse(got.data["checks"]["blob_sha"])
 
 
+class TestSiteNameResolutionHexFamily(unittest.TestCase):
+    """批次B 同族：cfd 的站点按名解析必须走 hex。
+
+    实测（2026-11-06，控制台 CP=936）：样例链 cfd 步 `站点不存在: ExcelP0样例站`；
+    同一语句在 CP=65001 下「碰巧」成功——中文名直写 N'...' 经 sqlcmd 的 GBK stdin
+    通道会被改写，能不能查到取决于共享控制台代码页，不能作为正确性依据。
+    """
+
+    @staticmethod
+    def _hex_of(text):
+        return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+    def test_chinese_site_selector_uses_hex_and_no_id_branch(self):
+        captured: list[str] = []
+
+        def fake(db, sql):
+            captured.append(sql)
+            return []
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            site, res = cf._site_and_case(COPY_DB, "样例站")
+        self.assertIsNone(site)
+        sites_sql = next(s for s in captured if "FROM dbo.Sites" in s)
+        self.assertIn("Name=" + self._hex_of("样例站"), sites_sql)
+        # 非 ASCII 选择器不带 Id 分支（N'中文' 会被改写甚至吞引号炸批次）
+        self.assertNotIn(" OR Id=", sites_sql)
+
+    def test_guid_selector_keeps_plain_n_literal_shape(self):
+        captured: list[str] = []
+
+        def fake(db, sql):
+            captured.append(sql)
+            return []
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            cf._site_and_case(COPY_DB, SITE_ID)
+        sites_sql = next(s for s in captured if "FROM dbo.Sites" in s)
+        # ASCII（GUID）选择器：计划形状与批次B 之前逐字节一致
+        self.assertIn("Name=N'%s' OR Id=N'%s'" % (SITE_ID, SITE_ID), sites_sql)
+        self.assertNotIn("CONVERT(nvarchar", sites_sql)
+
+
 if __name__ == "__main__":
     unittest.main()

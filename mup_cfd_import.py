@@ -535,8 +535,12 @@ def _site_and_case(db: str, key: str,
     多工况必须显式 --case，选择器命中多行也要改用 Id。
     """
     lit = mw._sql_literal
-    rows = mw._query_rows(db, "SELECT Id, Name, CenterX, CenterY FROM dbo.Sites WHERE Name="
-                              + lit(key) + " OR Id=" + lit(key) + ";")
+    # 站点名是用户/Excel 文本：走 mw._sql_name_or_id（非 ASCII 用 hex，见批次B）。
+    # 直写 N'中文' 会被 sqlcmd 的 GBK stdin 通道改写：控制台 CP=936 时按名解析必然
+    # 查不到（实测 `站点不存在: ExcelP0样例站`）；CP=65001 时才「碰巧」成功——同一
+    # 语句的成功与否取决于共享控制台状态，不能作为正确性依据。
+    rows = mw._query_rows(db, "SELECT Id, Name, CenterX, CenterY FROM dbo.Sites WHERE "
+                              + mw._sql_name_or_id("Name", "Id", key) + ";")
     if not rows:
         return None, mw.ImportResult(False, mw.ImportCode.DB_GUARD, "站点不存在: " + str(key))
     if len(rows) > 1:

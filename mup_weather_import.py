@@ -278,7 +278,8 @@ def _sql_text_eq(column: str, value: Optional[str]) -> str:
             f"OR ({column} IS NULL AND {lit} IS NULL) THEN 1 ELSE 0 END")
 
 
-def _sql_name_or_id(name_column: str, id_column: str, selector: Optional[str]) -> str:
+def _sql_name_or_id(name_column: str, id_column: str, selector: Optional[str],
+                    id_first: bool = False) -> str:
     """「按名或按 Id」选择器的 WHERE 片段（批次B）：
     `{name_column}={_sql_text(...)}[ OR {id_column}={_sql_literal(...)}]`。
 
@@ -287,11 +288,16 @@ def _sql_name_or_id(name_column: str, id_column: str, selector: Optional[str]) -
     文本对 GUID 列的比较本来就不可能命中，而 `N'中文'` 在 GBK stdin 通道会被改写甚至
     吞掉收尾引号（实测 Msg 105 `Unclosed quotation mark`），把整条批次炸掉——所以
     非 ASCII 选择器直接不带 Id 分支，批次里不再出现任何非 ASCII 字节。
+
+    `id_first=True` 供**旧形状是 `Id=... OR Name=...`** 的调用面（synthesis）逐字节
+    保留顺序：ASCII 选择器产出 `{id_column}=N'...' OR {name_column}=N'...'`，与改造前
+    完全一致；非 ASCII 仍只留 Name 的 hex 分支。
     """
     text = str(selector or "")
     where = f"{name_column}={_sql_text(text)}"
     if all(ord(ch) < 128 for ch in text):
-        where += f" OR {id_column}={_sql_literal(text)}"
+        id_clause = f"{id_column}={_sql_literal(text)}"
+        where = f"{id_clause} OR {where}" if id_first else f"{where} OR {id_clause}"
     return where
 
 

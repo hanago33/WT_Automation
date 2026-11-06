@@ -919,5 +919,46 @@ class TestSynthesisPreconditions(unittest.TestCase):
         self.assertEqual(res.exit_code(), 2)
 
 
+class TestSiteNameResolutionHexFamily(unittest.TestCase):
+    """批次B 同族：综合的站点按名解析也必须走 hex。
+
+    中文名直写 N'...' 经 sqlcmd 的 GBK stdin 通道会被改写（CP=936 下按名解析
+    必查不到；CP=65001 才碰巧成功），见 mw._sql_name_or_id。
+    """
+
+    @staticmethod
+    def _hex_of(text):
+        return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+
+    def test_chinese_site_selector_uses_hex_and_no_id_branch(self):
+        captured: list[str] = []
+
+        def fake(db, sql):
+            captured.append(sql)
+            return []
+
+        with mock.patch.object(si, "_rows", side_effect=fake):
+            with self.assertRaises(LookupError):
+                si._resolve_site(DB_OK, "样例站")
+        sites_sql = next(s for s in captured if "FROM dbo.Sites" in s)
+        self.assertIn("Name=" + self._hex_of("样例站"), sites_sql)
+        self.assertNotIn(" OR Id=", sites_sql)
+
+    def test_guid_selector_keeps_plain_n_literal_shape(self):
+        captured: list[str] = []
+
+        def fake(db, sql):
+            captured.append(sql)
+            return []
+
+        with mock.patch.object(si, "_rows", side_effect=fake):
+            with self.assertRaises(LookupError):
+                si._resolve_site(DB_OK, "276b9616-655b-4ec5-a52b-539e01519489")
+        sites_sql = next(s for s in captured if "FROM dbo.Sites" in s)
+        # ASCII（GUID）选择器：N'...' 字面量形状不变
+        self.assertIn("Name=N'276b9616-655b-4ec5-a52b-539e01519489'", sites_sql)
+        self.assertNotIn("CONVERT(nvarchar", sites_sql)
+
+
 if __name__ == "__main__":
     unittest.main()

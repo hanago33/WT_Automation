@@ -597,8 +597,10 @@ def _single(rows: list[list[str]], what: str, db: str) -> list[str]:
 
 
 def _resolve_site(db: str, selector: str) -> tuple[str, str]:
-    rows = _rows(db, "SELECT Id, Name FROM dbo.Sites WHERE Id=" + _lit(selector) +
-                 " OR Name=" + _lit(selector) + ";")
+    # 站点名是用户/Excel 文本：走 mw._sql_name_or_id（非 ASCII 用 hex，见批次B）。
+    # N'中文' 直写经 sqlcmd 的 GBK stdin 通道会被改写，CP=936 下按名解析必查不到。
+    rows = _rows(db, "SELECT Id, Name FROM dbo.Sites WHERE " +
+                 mw._sql_name_or_id("Name", "Id", selector, id_first=True) + ";")
     if not rows:
         raise LookupError(f"站点不存在: {selector}（db={db}）")
     if len(rows) > 1:
@@ -830,7 +832,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
 
     # 1) 风机配置（GUI「默认配置」= CaseElementConfiguration 行）
     cfg_rows = _rows(db, "SELECT Id, Name FROM dbo.Configurations WHERE Case_Id=" +
-                     _lit(case_id) + " AND Name=" + _lit(spec.configuration) + ";")
+                     _lit(case_id) + " AND Name=" + mw._sql_text(spec.configuration) + ";")
     if not cfg_rows:
         avail = _rows(db, "SELECT Name FROM dbo.Configurations WHERE Case_Id=" +
                       _lit(case_id) + ";")
