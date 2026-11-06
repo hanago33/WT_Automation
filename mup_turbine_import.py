@@ -44,6 +44,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_weather_import as mw  # _sql_text（用户可输中文文本字面量，批次B 公共实现）
+
 __all__ = [
     "ImportIssue",
     "ImportResult",
@@ -627,7 +629,7 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
     rho = float(air_density if air_density is not None else (wtg.air_density or 1.225))
 
     try:
-        exists = _query_rows(db, f"SELECT TOP 1 Id FROM dbo.WTType WHERE Name={_sql_literal(spec.name)};")
+        exists = _query_rows(db, f"SELECT TOP 1 Id FROM dbo.WTType WHERE Name={mw._sql_text(spec.name)};")
     except Exception as exc:
         return ImportResult(False, ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
     if exists:
@@ -682,37 +684,41 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
         f"{_sql_float(derived.rated_power_mw)},{_sql_float(derived.rated_wind_speed)},"
         f"{_sql_float(design_kw)});")
     # 功率曲线：TI=-100 哨兵（未指定）；推力曲线：TI=NULL（金样一致）。
+    # Version 是用户可输中文文本（Excel version-name 列），走 _sql_text。
     stmts.append(
         "INSERT INTO dbo.WTTypeCurve (Id,PersistedValues,AirDensity,WTTypeCurveCollection_Id,"
         "IsRews,Version,Discriminator,TurbulenceIntensity) VALUES ("
         f"{_sql_literal(ids['power_curve'])},{_sql_hex(power_blob)},{_sql_float(rho)},"
-        f"{_sql_literal(ids['power_coll'])},0,{_sql_literal(spec.version_name)},"
+        f"{_sql_literal(ids['power_coll'])},0,{mw._sql_text(spec.version_name)},"
         f"{_sql_literal(DISC_POWER_CURVE)},{_sql_float(TI_UNSET_SENTINEL)});")
     stmts.append(
         "INSERT INTO dbo.WTTypeCurve (Id,PersistedValues,AirDensity,WTTypeCurveCollection_Id,"
         "IsRews,Version,Discriminator,TurbulenceIntensity) VALUES ("
         f"{_sql_literal(ids['thrust_curve'])},{_sql_hex(thrust_blob)},{_sql_float(rho)},"
-        f"{_sql_literal(ids['thrust_coll'])},0,{_sql_literal(spec.version_name)},"
+        f"{_sql_literal(ids['thrust_coll'])},0,{mw._sql_text(spec.version_name)},"
         f"{_sql_literal(DISC_THRUST_CURVE)},NULL);")
+    # WTType.Name/TurbineModel/Country/Description/Currency 与 WTTypeVersion.Name 都是
+    # 用户/Excel 可输中文的文本列（Excel 样例：country=中国、description=Excel 样例机型），
+    # 走 _sql_text；GUID/Discriminator 维持 _sql_literal（批次B 收口，判定原则见 mw._sql_text）。
     stmts.append(
         "INSERT INTO dbo.WTType (Id,Name,TurbineModel,Country,Description,Certification_Id,"
         "Design_Id,Documents_Id,Image_Id,PowerCurves_Id,ThrustCurves_Id,"
         "Financial_WindTurbineCostByKW_Value,Financial_WindTurbineCostByKW_Currency,"
         "WTTypeHubCollection_Id,NoisesFrequencyCurves_Id,NoisesWindSpeedCurves_Id,"
         "CreationDate,ModificationDate,CreatorId,OwnerId,AccessLevel) VALUES ("
-        f"{_sql_literal(ids['wttype'])},{_sql_literal(spec.name)},"
-        f"{_sql_literal(spec.turbine_model or None)},{_sql_literal(spec.country)},"
-        f"{_sql_literal(spec.description)},{_sql_literal(ids['cert'])},{_sql_literal(ids['design'])},"
+        f"{_sql_literal(ids['wttype'])},{mw._sql_text(spec.name)},"
+        f"{mw._sql_text(spec.turbine_model or None)},{mw._sql_text(spec.country)},"
+        f"{mw._sql_text(spec.description)},{_sql_literal(ids['cert'])},{_sql_literal(ids['design'])},"
         f"{_sql_literal(ids['doc'])},NULL,{_sql_literal(ids['power_coll'])},"
         f"{_sql_literal(ids['thrust_coll'])},{_sql_float(spec.cost_by_kw)},"
-        f"{_sql_literal(spec.currency)},{_sql_literal(ids['hub'])},"
+        f"{mw._sql_text(spec.currency)},{_sql_literal(ids['hub'])},"
         f"{_sql_literal(ids['noise_freq_coll'])},{_sql_literal(ids['noise_ws_coll'])},"
         "SYSDATETIME(),SYSDATETIME()," + _sql_literal(resolved_owner) + "," +
         _sql_literal(resolved_owner) + f",{int(spec.access_level)});")
     stmts.append(
         "INSERT INTO dbo.WTTypeVersion (Id,Name,Description,CreationDateTime,ModificationDateTime,"
         "CreationUserId,ModificationUserId,Type,WTType_Id) VALUES ("
-        f"{_sql_literal(ids['version'])},{_sql_literal(spec.version_name)},NULL,"
+        f"{_sql_literal(ids['version'])},{mw._sql_text(spec.version_name)},NULL,"
         "SYSDATETIME(),SYSDATETIME()," + _sql_literal(resolved_owner) + "," +
         _sql_literal(resolved_owner) + f",0,{_sql_literal(ids['wttype'])});")
 

@@ -50,39 +50,18 @@ _VERIFY_COLUMNS = 9
 
 
 def _sql_text(value: Optional[str]) -> str:
-    """文本字面量（代码页无关）：ASCII 走 mw._sql_literal（N'...'），非 ASCII 走
-    UTF-16LE hex + CONVERT（mup_synthesis_import / mup_project_import 同款实现）。
-
-    为什么 site 面也必须绕开 N'...' 直写（2026-11-06 端到端首验暴露，副本库实测）：
-    mw._run_sql 把脚本按 UTF-8 字节喂 sqlcmd stdin，sqlcmd 在这个通道上按**控制台
-    代码页**（中文 Windows = CP936/GBK）解释批次文本——`-f 65001` 只保住输出侧。
-    于是 `N'复现站甲'` 落库成 6 个乱码字（实测 DATALENGTH 12/LEN 6/UNICODE 28598，
-    真值应为 8/4/22797）；更糟的是**查重复读用的还是同一条被改写批次**，两头错得一致，
-    等值比较照样返回 1，旧版 _verify 因此对坏行报「写后校验通过」。某些字（首验用的
-    `ExcelP0样例站`）的 GBK 重解释会把收尾的 `'` 吞成双字节字的尾字节，直接
-    `Unclosed quotation mark` 报错，site 步整段失败。
-    hex 形式是纯 ASCII，与代码页无关；读回侧走 0/1 比较列，不过控制台文本通道。
-
-    覆盖面：站点名（写侧 + 同名查重 WHERE 同口径）、描述、投影 WKT、工况名。
-    GUID / Discriminator / 常量名是 ASCII，维持 mw._sql_literal（计划形状不变）。
+    """文本字面量（代码页无关）——批次B（2026-11-06）已上收为 `mw._sql_text` 公共
+    实现，本模块只留薄委托；语义、覆盖面与「为什么必须绕开 N'...'」的完整记录
+    （GBK stdin 通道实测、查重两头错得一致、`Unclosed quotation mark` 吞引号）
+    见 mw._sql_text。覆盖面：站点名（写侧 + 同名查重 WHERE 同口径）、描述、
+    投影 WKT、工况名；GUID / Discriminator / 常量名维持 mw._sql_literal。
     """
-    if value is None:
-        return "NULL"
-    text = str(value)
-    if all(ord(ch) < 128 for ch in text):
-        return mw._sql_literal(text)
-    return "CONVERT(nvarchar(max), 0x%s)" % text.encode("utf-16-le").hex().upper()
+    return mw._sql_text(value)
 
 
 def _sql_text_eq(column: str, value: Optional[str]) -> str:
-    """写后校验用的 0/1 比较列：`column` 与 `_sql_text(value)` 在**库内**判等。
-
-    只回 0/1（纯 ASCII），所以不经过 sqlcmd 的文本输出通道——那条通道在 CP936 下会把
-    乱码值再翻一次，读回来看着像对的（本次实测正是这样骗过人的）。NULL 走双向 IS NULL。
-    """
-    lit = _sql_text(value)
-    return (f"CASE WHEN {column} = {lit} "
-            f"OR ({column} IS NULL AND {lit} IS NULL) THEN 1 ELSE 0 END")
+    """写后校验用的 0/1 比较列（批次B 上收为 `mw._sql_text_eq`，薄委托同上）。"""
+    return mw._sql_text_eq(column, value)
 
 
 @dataclass

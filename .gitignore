@@ -165,3 +165,6 @@ site_import_out/
 weather_import_out/
 synthesis_import_out/
 _verify_cfd_synth_codex/
+
+# 验证副本库物理文件与运行产物（避免误提交大二进制）
+mup_formfill_verify/

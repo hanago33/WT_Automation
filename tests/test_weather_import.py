@@ -275,5 +275,104 @@ class TestVariableWidthReadChannel(unittest.TestCase):
         # 长度自洽但不是 hex（库里手写的文本值）：这里只判完整性，保留原样由调用方决定。
         self.assertIsNone(w.hex_length_reason("zz", "1"))
 
+
+class TestSqlTextSharedBatchB(unittest.TestCase):
+    """批次B：共享 _sql_text/_sql_text_eq 上收 mw（全体接口公共模块）+ 五面接入。
+
+    钉三件事：中文名 hex 形状、ASCII 维持 N'...'（计划形状零变化）、四份旧本地
+    实现委托后逐字节一致。
+    """
+
+    def test_shared_sql_text_semantics(self):
+        self.assertEqual(w._sql_text(None), "NULL")
+        self.assertEqual(w._sql_text("a'b"), "N'a''b'")   # ASCII：_sql_literal 形状不变
+        want = "CONVERT(nvarchar(max), 0x%s)" % "样例站".encode("utf-16-le").hex().upper()
+        self.assertEqual(w._sql_text("样例站"), want)
+
+    def test_shared_sql_text_eq_shape(self):
+        lit = w._sql_text("样例站")
+        self.assertEqual(w._sql_text_eq("Name", "样例站"),
+                         "CASE WHEN Name = %s OR (Name IS NULL AND %s IS NULL) "
+                         "THEN 1 ELSE 0 END" % (lit, lit))
+        # None → 双向 IS NULL
+        self.assertIn("Name IS NULL AND NULL IS NULL", w._sql_text_eq("Name", None))
+
+    def test_name_or_id_selector_where(self):
+        # 中文选择器：只有 Name 分支（hex），不带 Id 分支
+        self.assertEqual(w._sql_name_or_id("Name", "Id", "样例站"),
+                         "Name=" + w._sql_text("样例站"))
+        # GUID/ASCII 选择器：与旧实现 `Name=N'..' OR Id=N'..'` 逐字节一致
+        guid = "06ab7ec2-2623-4df3-abe9-225bd9efc7e1"
+        self.assertEqual(w._sql_name_or_id("Name", "Id", guid),
+                         "Name=N'%s' OR Id=N'%s'" % (guid, guid))
+        self.assertEqual(w._sql_name_or_id("Name", "Id", "DEMO"),
+                         "Name=N'DEMO' OR Id=N'DEMO'")
+
+    def test_thin_wrappers_delegate_byte_identical(self):
+        import mup_element_import, mup_project_import, mup_site_import, mup_synthesis_import
+        for value in (None, "ASCII'name", "样例站", "综合6"):
+            for mod in (mup_site_import, mup_project_import,
+                        mup_synthesis_import, mup_element_import):
+                self.assertEqual(mod._sql_text(value), w._sql_text(value), (mod.__name__, value))
+        self.assertEqual(mup_site_import._sql_text_eq("Name", "样例站"),
+                         w._sql_text_eq("Name", "样例站"))
+
+    def test_chinese_climatology_name_uses_hex_in_dedupe_and_plan(self):
+        spec = w.MastSpec(name="样例气象", description="中文描述", latitude=46.3,
+                          longitude=129.7, elevation=101, height=125)
+        hex_lit = "CONVERT(nvarchar(max), 0x%s)" % "样例气象".encode("utf-16-le").hex().upper()
+        hex_desc = "CONVERT(nvarchar(max), 0x%s)" % "中文描述".encode("utf-16-le").hex().upper()
+        with unittest.mock.patch.object(w, "_query_rows", return_value=[]) as query, \
+                unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+            res = w.build_plan(spec, w.SourceFiles(), w.MatrixBlobs(turb=b"ab"),
+                               "MUPLocalDb_zh_verify")
+        self.assertTrue(res.ok, res.message)
+        # 读侧同名查重 WHERE 走 hex（N'中文' 会在 GBK stdin 通道被改写，恒不命中）
+        dedupe_sql = query.call_args_list[0].args[1]
+        self.assertIn("WHERE Name=" + hex_lit, dedupe_sql)
+        # 写侧 Climatologies.Name/Summary_Description 同口径
+        plan = res.data["plan_obj"]
+        self.assertIn("INSERT INTO dbo.Climatologies", plan.sql)
+        self.assertIn("," + hex_lit + "," + hex_desc + ",", plan.sql)
+        # rollback 只碰 GUID，不含文本字面量
+        self.assertNotIn("CONVERT(nvarchar", plan.rollback_sql)
+
+    def test_ascii_climatology_name_keeps_n_literal_shape(self):
+        spec = w.MastSpec(name="M1", latitude=46.3, longitude=129.7,
+                          elevation=101, height=125)
+        with unittest.mock.patch.object(w, "_query_rows", return_value=[]) as query, \
+                unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+            res = w.build_plan(spec, w.SourceFiles(), w.MatrixBlobs(turb=b"ab"),
+                               "MUPLocalDb_zh_verify")
+        self.assertTrue(res.ok, res.message)
+        dedupe_sql = query.call_args_list[0].args[1]
+        self.assertIn("WHERE Name=N'M1'", dedupe_sql)
+        self.assertNotIn("CONVERT(nvarchar", dedupe_sql)
+        self.assertIn("N'M1'", res.data["plan_obj"].sql)
+
+    def test_resolve_internal_tim_uses_hex_for_chinese_name(self):
+        with unittest.mock.patch.object(w, "_query_rows", return_value=[]) as query:
+            self.assertIsNone(w.resolve_internal_tim("MUPLocalDb_zh_verify", "样例气象",
+                                                     Path("Z:/nowhere")))
+        sql = query.call_args_list[0].args[1]
+        self.assertIn("WHERE c.Name=CONVERT(nvarchar(max), 0x%s)"
+                      % "样例气象".encode("utf-16-le").hex().upper(), sql)
+
+    def test_chinese_tim_display_name_uses_hex_in_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim = Path(tmp) / "样例时序.tim"
+            tim.write_bytes(b"VERSION2.0\n*630822816000000000;44$1;92$1;\n")
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=10)
+            hex_name = ("CONVERT(nvarchar(max), 0x%s)"
+                        % "样例时序.tim".encode("utf-16-le").hex().upper())
+            with unittest.mock.patch.object(w, "_query_rows", return_value=[]), \
+                    unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+                res = w.build_plan(spec, w.SourceFiles(tim=tim),
+                                   w.MatrixBlobs(turb=b"ab"), "MUPLocalDb_zh_verify")
+            self.assertTrue(res.ok, res.message)
+            self.assertIn("INSERT INTO dbo.Files", res.data["plan_obj"].sql)
+            self.assertIn(hex_name, res.data["plan_obj"].sql)
+
+
 if __name__ == "__main__":
     unittest.main()

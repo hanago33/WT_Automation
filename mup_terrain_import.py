@@ -757,9 +757,9 @@ def _same_name_conflicts(db: str, spec: TerrainSpec, display_name: str) -> list[
     issues: list[mw.ImportIssue] = []
     rel = f"{OROGRAPHY_REL}\\{display_name}"
     try:
-        if mw._query_rows(db, f"SELECT TOP 1 Id FROM dbo.Files WHERE Path={_lit(rel)};"):
+        if mw._query_rows(db, f"SELECT TOP 1 Id FROM dbo.Files WHERE Path={mw._sql_text(rel)};"):
             issues.append(mw.ImportIssue(mw.ImportCode.CONFLICT, f"Files.Path 已存在: {rel}"))
-        if mw._query_rows(db, f"SELECT TOP 1 Id FROM dbo.GeoData WHERE Title={_lit(spec.terrain_name)};"):
+        if mw._query_rows(db, f"SELECT TOP 1 Id FROM dbo.GeoData WHERE Title={mw._sql_text(spec.terrain_name)};"):
             issues.append(mw.ImportIssue(mw.ImportCode.CONFLICT, f"GeoData.Title 已存在: {spec.terrain_name}"))
     except Exception as exc:
         issues.append(mw.ImportIssue(mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}"))
@@ -788,8 +788,12 @@ def _pick_case(db: str, site_id: str, selector: Optional[str],
     label = site_label or site_id
     try:
         if selector:
+            # 工况名是用户可输中文文本 → Name 分支走 _sql_text；Id 分支只对 ASCII
+            # 选择器保留（GUID/ASCII 形状零变化；非 ASCII 的 N'...' 会炸批次）。
+            id_pred = ("Id=" + _lit(selector) + " OR "
+                       if all(ord(ch) < 128 for ch in str(selector)) else "")
             rows = _rows(db, "SELECT Id, Name FROM dbo.Cases WHERE Parent_Id=" + _lit(site_id) +
-                         " AND (Id=" + _lit(selector) + " OR Name=" + _lit(selector) + ");")
+                         " AND (" + id_pred + "Name=" + mw._sql_text(selector) + ");")
             if not rows:
                 return None, mw.ImportResult(False, mw.ImportCode.PRECONDITION,
                                              f"站点 {label} 下找不到工况 {selector}")
@@ -849,7 +853,9 @@ def _snapshot_env_row(db: str, env_id: str) -> tuple[dict[str, Any], Optional[mw
         elif col in ENV_MOUNT_FLOAT:
             literals.append(repr(float(raw)))
         else:
-            literals.append(_lit(raw))
+            # 快照回读的文本列再写回去：走 _sql_text（ASCII 同 _lit，非 ASCII 与
+            # 代码页无关——读回的是真值文本，N'...' 会在 GBK stdin 通道再次改写）。
+            literals.append(mw._sql_text(raw))
     return {"columns": list(ENV_MOUNT_COLS), "literals": literals}, None
 
 
@@ -887,9 +893,12 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
     改动前逐字一致（仅多一个 created_env=False 的标记位）。
     """
     try:
+        # 站点名是用户可输中文文本 → Name 分支走 _sql_text；Id 分支只对 ASCII 选择器
+        # 保留（GUID/ASCII 形状零变化）。非 ASCII 的 N'...' 会被 GBK stdin 通道改写
+        # 甚至吞引号炸批次（实测 Msg 105），见 mw._sql_name_or_id。
         rows = mw._query_rows(
             db, "SELECT Id, Name, CenterX, CenterY, Radius, Projection FROM dbo.Sites "
-                f"WHERE Name={_lit(selector)} OR Id={_lit(selector)};")
+                f"WHERE {mw._sql_name_or_id('Name', 'Id', selector)};")
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取站点: {exc}")
     if not rows:
@@ -1072,15 +1081,17 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
     file_id, geodata_id = str(uuid.uuid4()), str(uuid.uuid4())
     display_name = meta.path.name
     rel = f"{OROGRAPHY_REL}\\{display_name}"
+    # 用户/Excel 可输中文的文本列（Path 内含文件名、DisplayName、Title、Description、
+    # FileName）走 _sql_text；GUID/Discriminator/生成的 ASCII FootprintJSON 维持 _lit。
     stmts: list[str] = [
         "INSERT INTO dbo.Files (Id,Path,RemoteStatus,Hash,Size,Discriminator,DisplayName) VALUES ("
-        f"{_lit(file_id)},{_lit(rel)},0,{_sql_hex(meta.md5)},{int(meta.size_bytes)},"
-        f"{_lit(DISC_FILE_OROGRAPHY)},{_lit(display_name)});",
+        f"{_lit(file_id)},{mw._sql_text(rel)},0,{_sql_hex(meta.md5)},{int(meta.size_bytes)},"
+        f"{_lit(DISC_FILE_OROGRAPHY)},{mw._sql_text(display_name)});",
         "INSERT INTO dbo.GeoData (Id,Title,Description,FileName,FileExtension,Size,Nature,"
         "Longitude,Latitude,FootprintJSON,Epsg,Discriminator,File_Id,OGCStream_Id,"
         "CreatorId,CreationDate,OwnerId,AccessLevel) VALUES ("
-        f"{_lit(geodata_id)},{_lit(spec.terrain_name)},{_lit(spec.description or '')},"
-        f"{_lit(display_name)},{FILE_EXTENSION_TIF},{int(meta.size_bytes)},{NATURE_OROGRAPHY},"
+        f"{_lit(geodata_id)},{mw._sql_text(spec.terrain_name)},{mw._sql_text(spec.description or '')},"
+        f"{mw._sql_text(display_name)},{FILE_EXTENSION_TIF},{int(meta.size_bytes)},{NATURE_OROGRAPHY},"
         f"0.0,0.0,{_lit(fp_text)},{epsg},{_lit(DISC_GEODATA_FILE)},{_lit(file_id)},NULL,"
         f"{_lit(resolved_owner)},SYSDATETIME(),{_lit(resolved_owner)},{int(spec.access_level)});",
     ]
@@ -1109,7 +1120,7 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
                 "INSERT INTO dbo.Case_EnvironmentDatas (CaseId,EnvironmentDataId) VALUES ("
                 f"{_lit(mount.mount_case_id)},{_lit(mount.env_id)});")
         stmts.append(
-            "UPDATE dbo.Sites SET Projection=" + _lit(mount.projection_wkt) +
+            "UPDATE dbo.Sites SET Projection=" + mw._sql_text(mount.projection_wkt) +
             f", CenterX={_sql_float(mount.center_x)}, CenterY={_sql_float(mount.center_y)} "
             f"WHERE Id={_lit(mount.site_id)};")
         for case in mount.cases:
@@ -1295,8 +1306,11 @@ def build_stream_mount_plan(spec: StreamMountSpec, db: str) -> mw.ImportResult:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
 
     try:
-        sites = _rows(db, "SELECT Id, Name FROM dbo.Sites WHERE Name=" + _lit(spec.site) +
-                      " OR Id=" + _lit(spec.site) + ";")
+        # 站点名是用户可输中文文本 → Name 分支走 _sql_text；Id 分支只对 ASCII 选择器
+        # 保留（非 ASCII 的 N'...' 会被 GBK stdin 通道改写甚至吞引号炸批次，实测
+        # Msg 105；这是 excel 链 terrain 步退出码 7 的根因修复点）。
+        sites = _rows(db, "SELECT Id, Name FROM dbo.Sites WHERE " +
+                      mw._sql_name_or_id("Name", "Id", spec.site) + ";")
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取 {db}.dbo.Sites: {exc}")
     if not sites:
@@ -1602,6 +1616,9 @@ def run_stream_mount(spec: StreamMountSpec, db: str, apply: bool = False,
 def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
     lit, hx = _lit, _sql_hex
     try:
+        # 文本列（Path/DisplayName/Title/FileName）只在库内判等后回 0/1（site 面 _verify
+        # 同口径）：读回的文本本身要走 sqlcmd 输出通道，CP936 下可能被二次改写，
+        # 不足以当证据；hex 写对的中文经文本通道读回必然失配，误报 verify 失败。
         rows = mw._query_rows(
             db,
             "SELECT "
@@ -1613,14 +1630,23 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
             f"(SELECT CASE WHEN Hash={hx(plan.meta.md5)} THEN 1 ELSE 0 END "
             f"FROM dbo.Files WHERE Id={lit(plan.file_id)}),"
             f"ISNULL((SELECT Size FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)}),0),"
-            f"(SELECT COUNT(*) FROM dbo.Files WHERE Path={lit(plan.vault_rel_path)});")
+            f"(SELECT COUNT(*) FROM dbo.Files WHERE Path={lit(plan.vault_rel_path)}),"
+            f"(SELECT {mw._sql_text_eq('Path', plan.vault_rel_path)} "
+            f"FROM dbo.Files WHERE Id={lit(plan.file_id)}),"
+            f"(SELECT {mw._sql_text_eq('DisplayName', plan.display_name)} "
+            f"FROM dbo.Files WHERE Id={lit(plan.file_id)}),"
+            f"(SELECT {mw._sql_text_eq('Title', plan.spec.terrain_name)} "
+            f"FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)}),"
+            f"(SELECT {mw._sql_text_eq('FileName', plan.display_name)} "
+            f"FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)});")
         if not rows:
             return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验无返回")
-        expected = [1, 1, 1, 16, 1, int(plan.meta.size_bytes), 1]
+        expected = [1, 1, 1, 16, 1, int(plan.meta.size_bytes), 1, 1, 1, 1, 1]
         got = [int(v) for v in rows[0]]
         if got != expected:
             return mw.ImportResult(False, mw.ImportCode.VERIFY,
                                    f"写后校验不一致: got={got} expected={expected}")
+        text_eq = got[7:11]   # [Path, DisplayName, Title, FileName] 库内判等结果
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.VERIFY, f"写后校验查询失败: {exc}")
 
@@ -1642,10 +1668,12 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
         checks = {}
         if frow:
             f = frow[0]
-            checks["files_path"] = f[0] == plan.vault_rel_path
+            # 文本列改用第一条查询的库内 0/1 判等结果（text_eq = [Path, DisplayName,
+            # Title, FileName]），不过 sqlcmd 文本通道（理由见上方 text_eq 注释）。
+            checks["files_path"] = text_eq[0] == 1
             checks["files_remote_status"] = int(f[1]) == 0
             checks["files_size"] = int(f[2]) == int(plan.meta.size_bytes)
-            checks["files_display"] = f[3] == plan.display_name
+            checks["files_display"] = text_eq[1] == 1
             checks["files_disc"] = f[8] == DISC_FILE_OROGRAPHY
             checks["files_audit_null"] = all(v == "NULL" for v in (f[4], f[5], f[6], f[7],
                                                                     f[9], f[10], f[11], f[12],
@@ -1653,8 +1681,8 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
                                                                     f[17], f[18], f[19]))
         if grow:
             g = grow[0]
-            checks["geodata_title"] = g[0] == plan.spec.terrain_name
-            checks["geodata_filename"] = g[1] == plan.display_name
+            checks["geodata_title"] = text_eq[2] == 1
+            checks["geodata_filename"] = text_eq[3] == 1
             checks["geodata_ext_nature"] = int(g[2]) == FILE_EXTENSION_TIF and int(g[3]) == NATURE_OROGRAPHY
             checks["geodata_lonlat_zero"] = float(g[4]) == 0.0 and float(g[5]) == 0.0
             checks["geodata_epsg"] = int(g[6]) == plan.epsg
