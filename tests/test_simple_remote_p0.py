@@ -119,6 +119,7 @@ class _BaseRemoteSelf(object):
         self.finish_notes = []
         self.confirm_calls = []
         self.poll_calls = []
+        self.remote_states = []
         self._terminate_remote_tasks = LauncherApp._terminate_remote_tasks.__get__(self)
 
     def _simple_finish_remote_run(self, note=""):
@@ -126,6 +127,10 @@ class _BaseRemoteSelf(object):
 
     def _simple_set_status(self, text, tag=""):
         self.status.append((text, tag))
+
+    def _mark_remote_run_state(self, state, count=0, ok=0, failed=0, note=""):
+        # 新依赖：提交成功后把时间线/报告页切到“远程执行”态（本桩只记录调用）
+        self.remote_states.append((state, count, ok, failed, note))
 
     def _append_log(self, text, tag=""):
         self.logs.append(text)
