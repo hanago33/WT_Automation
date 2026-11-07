@@ -1497,27 +1497,6 @@ def self_check(artifacts: Path, files: SourceFiles) -> ImportResult:
 
 
 # --- 编排 -------------------------------------------------------------------
-def self_check(artifacts: Path, files: SourceFiles) -> ImportResult:
-    checks = []
-    for name, src in (("turb", files.ti), ("tisd", files.tisd)):
-        tsv = artifacts / f"{name}_rows.tsv"
-        if not src:
-            continue
-        if not tsv.is_file():
-            checks.append({"matrix": name, "match": False, "error": "rows_tsv_missing"})
-            continue
-        got = _read_tsv(tsv)
-        want = _parse_stat_table(Path(src))
-        if got == want:
-            checks.append({"matrix": name, "rows": len(got), "match": True})
-        else:
-            first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
-            checks.append({"matrix": name, "rows": len(got), "expected": len(want), "match": False, "first_diff": first})
-    ok = all(c.get("match") for c in checks)
-    return ImportResult(ok, ImportCode.OK if ok else ImportCode.VERIFY,
-                        "矩阵自检通过" if ok else "矩阵自检不一致", data={"checks": checks})
-
-
 def self_check_multi(artifacts: Path, heights: list[float],
                      files_by_height: dict[float, SourceFiles]) -> ImportResult:
     """多高度矩阵自检：每层 TSV 与源 TI/TISD 表逐格比对（i 后缀与宿主 env 序一致）。"""
