@@ -85,7 +85,8 @@ def _check_export_result_outputs(params):
     "synthesis": 综合号}``。判据（任务口径：五件套 + manifest 存在且 sha256 自洽）：
       ① 6 个文件按 `mup_offline_export.build_output_names(name, synthesis)` 的名字存在
         （命名不新造第二套——与导出步、GUI 离线导出同一口径）；
-      ② manifest JSON 可解析，且其 name/synthesis 与 params 一致（防张冠李戴）；
+      ② manifest JSON 可解析，且其 name/synthesis（以及 params 带 case 时的 case）与
+        params 一致（防张冠李戴；case 为可选加固，旧调用不带它不改变语义）；
       ③ manifest.outputs 里五个产物条目逐个重算 sha256，与记录值逐字节相等（自洽）。
     返回 (status, count, boundary)：count=存在的文件数；缺 params/manifest 坏/摘要对不上
     的细分原因都写进 boundary。status 只取 ready/missing/unknown，与 DB 探针同三值。
@@ -98,6 +99,7 @@ def _check_export_result_outputs(params):
     output_dir = str(params.get("output_dir") or "").strip()
     name = str(params.get("name") or "").strip()
     synthesis = params.get("synthesis")
+    case = str(params.get("case") or "").strip()
     if not output_dir or not name or synthesis in (None, ""):
         return (STATUS_UNKNOWN, None,
                 "文件探针 params 不完整（需要 output_dir/name/synthesis）："
@@ -145,6 +147,8 @@ def _check_export_result_outputs(params):
     if manifest.get("synthesis") != synthesis:
         drift.append("manifest.synthesis={!r} ≠ {!r}".format(
             manifest.get("synthesis"), synthesis))
+    if case and str(manifest.get("case") or "") != case:
+        drift.append("manifest.case={!r} ≠ {!r}".format(manifest.get("case"), case))
     recorded = {entry.get("role"): entry for entry in manifest.get("outputs") or []
                 if isinstance(entry, dict)}
     for role in roles[:-1]:  # manifest 自身不在 outputs 里（它最后写）

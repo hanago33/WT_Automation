@@ -3,8 +3,9 @@
 
 定位（2026-11-05 config-form survey §3.2①②③⑤ + zcode 蓝图 §3.2/§3.3）
 --------------------------------------------------------------
-用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有 9 接口 CLI** →
-每步用 chain_manifest 的 readyProbe/outputProbe 做就绪闸 → 汇总 manifest。
+用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有 9 接口 CLI**（外加第 10
+步 export_result 离线导出专用通道，见下方 sheet 映射说明）→ 每步用 chain_manifest 的
+readyProbe/outputProbe 做就绪闸 → 汇总 manifest。
 
 三条铁律（编排器自身的红线，先于各接口闸门）：
   · **零自写 SQL**：编排器对库的读只有 `mup_section_readiness` 的只读探针
@@ -290,8 +291,10 @@ EXPORT_COLUMNS = {
     "site": _col("str", note="case 列缺省时的解析令牌；再缺省走 default_site。"
                              "这是 Vault/生产 LocalDB 侧的身份链，不按 --db 副本库的 Sites 探"),
     "synthesis": _col("int", required=True, note="综合号（{CaseGUID}_synthesis_{n}.wrp 的 n）"),
-    "output-dir": _col("path", required=True, note="五件套+manifest 落盘目录（相对路径按 Excel 目录/仓库根还原）"),
-    "name": _col("str", note="输出文件名前缀；缺省=解析令牌（与 GUI「输出名确认」同语义）"),
+    "output-dir": _col("path", required=True, note="五件套+manifest 落盘目录（相对路径固定按 Excel "
+                                                   "所在目录还原，不随目录是否存在漂移）"),
+    "name": _col("str", note="输出文件名前缀；缺省=解析令牌（与 GUI「输出名确认」同语义）；"
+                             "不允许路径分隔符/盘符（防写出 output-dir）"),
     "context": _col("path", note="ExportContext JSON（工作簿元数据）；缺省走 LocalDB "
                                  "build_context 降级尝试（只读生产库，失败不阻断）"),
     "overwrite": _col("bool", note="输出已存在时是否覆盖（缺省拒，fail-closed）"),
@@ -386,6 +389,20 @@ def _resolve_path(raw: str, base_dirs: list[Path]) -> Path:
         if resolved.exists():
             return resolved.resolve()
     return (base_dirs[-1] / candidate).resolve()
+
+
+def _resolve_output_path(raw: str, base_dirs: list[Path]) -> Path:
+    """输出路径（output-dir）的确定性还原：相对路径**固定**按 Excel 目录（base_dirs[0]）。
+
+    不复用 `_resolve_path` 的存在性回退：输入路径几乎总已存在、按存在性挑基准是合理
+    启发式；输出目录几乎总不存在，按存在性回退会让落点随「目录是否已建」在 Excel
+    目录与仓库根之间漂移（复审 P2-1）。输出面必须是确定性的，否则五件套会静默写到
+    用户找不到的位置。
+    """
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    return (base_dirs[0] / candidate).resolve()
 
 
 class _WorkbookTables(dict):
@@ -690,8 +707,12 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                           .format(where, row["synthesis"]))
         if row.get("context"):
             _resolve_check_path("context", row["context"], row, base_dirs, errors, where)
+        name = str(row.get("name") or "").strip()
+        if name and (Path(name).name != name or any(ch in name for ch in ("/", "\\", ":"))):
+            errors.append("{} name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
+                          "防止五件套写出 output-dir）".format(where, row["name"]))
         if row.get("output-dir"):
-            resolved = _resolve_path(str(row["output-dir"]), base_dirs)
+            resolved = _resolve_output_path(str(row["output-dir"]), base_dirs)
             if resolved.exists() and not resolved.is_dir():
                 errors.append("{} output-dir={} 已存在且不是目录（五件套落盘目录被文件占用）"
                               .format(where, resolved))
@@ -1309,7 +1330,7 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
         "case_token": case_token,
         "synthesis": row["synthesis"],
         "name": str(row.get("name") or "").strip() or case_token,
-        "output_dir": str(_resolve_path(str(output_dir), base_dirs)),
+        "output_dir": str(_resolve_output_path(str(output_dir), base_dirs)),
         "context_path": str(_resolve_path(str(context), base_dirs)) if context else None,
         "overwrite": bool(row.get("overwrite")),
         "row": row["_row"],
@@ -1377,12 +1398,13 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
             step["reason"] = "{}：导出失败——{}".format(where, entry["message"])
             return rollback_entries
         if apply:
-            # 写后核验走注册表里的文件面探针（params=行级 output_dir/name/synthesis；
+            # 写后核验走注册表里的文件面探针（params=行级 output_dir/name/synthesis/case；
             # DB 探针不消费 params，reader 在此仅为签名统一）。
             probe_hits = sr.run_probe(reader, db, output_probe, None,
                                       params={"output_dir": job["output_dir"],
                                               "name": job["name"],
-                                              "synthesis": job["synthesis"]})
+                                              "synthesis": job["synthesis"],
+                                              "case": job["case"]})
             step["probes"].setdefault("output", []).extend(
                 {"site": job["case_token"], "probe": hit["probe"],
                  "status": hit["status"], "count": hit["count"]}
@@ -1398,6 +1420,9 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
             if unknowns:
                 entry["probe_unknown"] = "；".join(
                     hit["boundary"] or hit["probe"] for hit in unknowns)
+                # 与既有 DB 探针路径同语义：unknown 不拦，但 step.reason 必须如实留痕
+                # （此前只写在 calls[].probe_unknown，报告顶层看不见——复审 P3-1）。
+                step["reason"] = "写后探针 unknown（不拦）：{}".format(entry["probe_unknown"])
     step["status"] = "ok"
     return rollback_entries
 

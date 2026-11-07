@@ -92,7 +92,8 @@ def _fixed_resolver(guid=GUID, note="resolved（桩）"):
 
 
 def _write_deliverables(out_dir: Path, name: str, synthesis: int,
-                        corrupt_role: str = "", bad_manifest: str = "") -> Path:
+                        corrupt_role: str = "", bad_manifest: str = "",
+                        case: str = "") -> Path:
     """按 mup_offline_export.build_output_names 的同一命名口径写六件交付物（自洽 manifest）。
 
     corrupt_role：给指定产物追加 tampered 字节（sha256 漂移场景）；
@@ -114,9 +115,11 @@ def _write_deliverables(out_dir: Path, name: str, synthesis: int,
     if bad_manifest:
         manifest_path.write_text(bad_manifest, encoding="utf-8")
     else:
-        manifest_path.write_text(json.dumps(
-            {"generator": "test-fake", "name": name, "synthesis": synthesis,
-             "outputs": outputs}, ensure_ascii=False), encoding="utf-8")
+        payload = {"generator": "test-fake", "name": name, "synthesis": synthesis,
+                   "outputs": outputs}
+        if case:
+            payload["case"] = case
+        manifest_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     return manifest_path
 
 
@@ -130,7 +133,8 @@ def _deliverable_runner(calls, mode="write"):
         if job.get("dry_run"):
             return {"ok": True, "exit_code": 0, "code": "export",
                     "message": "dry-run：可导出性已核（桩），未落盘"}
-        _write_deliverables(Path(job["output_dir"]), job["name"], int(job["synthesis"]))
+        _write_deliverables(Path(job["output_dir"]), job["name"],
+                            int(job["synthesis"]), case=str(job.get("case") or ""))
         return {"ok": True, "exit_code": 0, "code": "export",
                 "message": "五件套+manifest 已生成（6 个文件）", "files": {}}
     return _runner
@@ -226,6 +230,19 @@ class TestFileProbeRegistry(unittest.TestCase):
                                        "synthesis": 2})
         self.assertEqual(results[0]["status"], sr.STATUS_MISSING)
         self.assertIn("manifest.name", results[0]["boundary"])
+
+    def test_manifest_case_mismatch_is_missing_when_case_given(self):
+        """params 带 case 时的第二道身份锁：manifest.case 不符 → missing（P3-5）。"""
+        out = Path(tempfile.mkdtemp())
+        _write_deliverables(out, "DEMO (1)", 2, case=GUID)
+        params = {"output_dir": str(out), "name": "DEMO (1)", "synthesis": 2,
+                  "case": "00000000-0000-0000-0000-000000000000"}
+        results = sr.run_probe(None, None, "export_result_outputs", None, params=params)
+        self.assertEqual(results[0]["status"], sr.STATUS_MISSING)
+        self.assertIn("manifest.case", results[0]["boundary"])
+        params["case"] = GUID
+        results = sr.run_probe(None, None, "export_result_outputs", None, params=params)
+        self.assertEqual(results[0]["status"], sr.STATUS_READY, results[0]["boundary"])
 
 
 class TestChainWiring(unittest.TestCase):
@@ -342,6 +359,69 @@ class TestExportResultStep(unittest.TestCase):
         self.assertIn("Case 身份解析失败", step["reason"])
         self.assertIn("case 列直接给 CaseGUID", step["reason"])
         self.assertEqual(calls, [], "解析不到 Case 就不该碰导出通道")
+
+    def test_static_error_short_circuits_before_resolver(self):
+        """P3-2：步内静态错误早退分支——不留 ok、不触解析/导出通道（直接调用锁住）。"""
+        step = {"sheet": "export-result", "section": "export_result", "rows": 1,
+                "status": "pending", "calls": [], "probes": {}}
+        row = {"case": GUID, "site": None, "synthesis": 2, "output-dir": None,
+               "name": None, "context": None, "overwrite": None, "_row": 2}
+        hits: list = []
+
+        def _resolver(*args, **kwargs):
+            hits.append(("resolver", args, kwargs))
+            return GUID, "stub"
+
+        def _runner(*args, **kwargs):
+            hits.append(("runner", args, kwargs))
+            return {"ok": True}
+
+        entries = eb._run_export_result_step(
+            step, [row], db="MUPLocalDb_x_verify", apply=False, default_site=None,
+            base_dirs=[Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())],
+            vault_root=None, reader=_fake_rows(1),
+            output_probe="export_result_outputs", call_index=0,
+            export_runner=_runner, case_resolver=_resolver)
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("output-dir 缺失", step["reason"])
+        self.assertEqual(entries, [])
+        self.assertEqual(hits, [], "静态错误不得触解析/导出通道")
+
+    def test_multi_row_first_ok_second_fails_stops_with_two_segments(self):
+        """P3-6：两行导出——第 1 行 ok、第 2 行失败 → 步 failed；两段 no_db_writes 都在。"""
+        calls: list = []
+        rows = [_export_row(case=GUID, synthesis=2,
+                            **{"output-dir": str(Path(tempfile.mkdtemp()) / "a")}),
+                _export_row(case=GUID, synthesis=2,
+                            **{"output-dir": str(Path(tempfile.mkdtemp()) / "b")})]
+        path = _write_book({"site": [SAMPLE_SITE], "export_result": rows})
+        state = {"n": 0}
+
+        def _runner(job):
+            calls.append(dict(job))
+            state["n"] += 1
+            if state["n"] == 2:
+                return {"ok": False, "exit_code": 2, "code": "export",
+                        "message": "第二行失败（桩）"}
+            _write_deliverables(Path(job["output_dir"]), job["name"],
+                                int(job["synthesis"]), case=str(job.get("case") or ""))
+            return {"ok": True, "exit_code": 0, "code": "export", "message": "ok"}
+
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
+                              runner=_interface_runner([]), export_runner=_runner,
+                              case_resolver=_fixed_resolver())
+        self.assertFalse(report["ok"])
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "failed")
+        self.assertEqual(len(step["calls"]), 2)
+        self.assertEqual([c["ok"] for c in step["calls"]], [True, False])
+        segments = [item for item in report["rollback_plan"]
+                    if item["sheet"] == "export-result"]
+        self.assertEqual(len(segments), 2)
+        self.assertEqual(segments[1]["order"], segments[0]["order"] + 1,
+                         "两行导出按执行顺序连续编号")
+        self.assertTrue(all(item["no_db_writes"] for item in segments))
 
     def test_runner_claiming_success_without_files_is_caught(self):
         """runner 谎报成功但没落盘 → 写后探针 missing 硬拦（不得 ok，不静默成功）。"""
@@ -553,6 +633,32 @@ class TestExportSchemaAndValidation(unittest.TestCase):
         errors, _ = self._validate_with_rows({"export_result": [row]}, _strict_rows)
         self.assertEqual(errors, [], errors)
 
+    def test_relative_output_dir_resolves_against_excel_dir_deterministically(self):
+        """P2-1 回归锁：相对 output-dir 固定按 Excel 目录，不随目录是否存在漂移。"""
+        excel_dir = Path(tempfile.mkdtemp())
+        base_dirs = [excel_dir, Path(tempfile.mkdtemp())]  # 第二个基准模拟仓库根
+        row = {"case": GUID, "site": None, "synthesis": 2, "_row": 2,
+               "output-dir": "rel_out", "name": None, "context": None,
+               "overwrite": None}
+        job, err = eb._export_job_from_row(row, None, base_dirs)
+        self.assertIsNone(err)
+        expected = (excel_dir / "rel_out").resolve()
+        self.assertEqual(Path(job["output_dir"]), expected)
+        self.assertFalse(expected.exists(), "解析不得依赖目录是否存在")
+        expected.mkdir()
+        job2, _ = eb._export_job_from_row(row, None, base_dirs)
+        self.assertEqual(Path(job2["output_dir"]), expected,
+                         "目录建与不建必须落同一位置（漂移回归锁）")
+
+    def test_name_with_path_separator_is_static_error(self):
+        """P3-3：name 只能是文件名前缀，不允许写出 output-dir。"""
+        for bad in ("..\\..\\escape", "a/b", "C:evil"):
+            row = _export_row(case=GUID, synthesis=2, name=bad,
+                              **{"output-dir": str(Path(tempfile.mkdtemp()) / "out")})
+            errors, _ = self._validate({"export_result": [row]})
+            self.assertTrue([e for e in errors if "name" in e and "文件名前缀" in e],
+                            (bad, errors))
+
     def _validate_with_rows(self, sheets, query_rows):
         path = _write_book(sheets)
         tables, _, base_dirs = eb.parse_workbook(path)
@@ -579,7 +685,8 @@ class TestExportRollbackFace(unittest.TestCase):
 
     def test_export_step_records_rollback_entry_even_when_ok(self):
         calls: list = []
-        row = _export_row(case=GUID, synthesis=2, **{"output-dir": "04-WT输出"})
+        row = _export_row(case=GUID, synthesis=2,
+                          **{"output-dir": str(Path(tempfile.mkdtemp()) / "04-WT输出")})
         path = _write_book({"site": [SAMPLE_SITE], "export_result": [row]})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
