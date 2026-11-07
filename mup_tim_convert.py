@@ -47,6 +47,8 @@ from typing import Any, Optional
 
 __all__ = [
     "ConvertError",
+    "DATASENS_WIND_SPEED",
+    "DATASENS_WIND_DIRECTION",
     "PROVENANCE",
     "bw_string",
     "render_tim",
@@ -55,6 +57,10 @@ __all__ = [
     "convert",
     "main",
 ]
+
+# --- 气象通道常量 -------------------------------------------------------------
+DATASENS_WIND_SPEED = 44         # 平均风速 (m/s)
+DATASENS_WIND_DIRECTION = 92     # 风向 (Deg)
 
 # --- 错误 -------------------------------------------------------------------
 class ConvertError(Exception):
@@ -370,7 +376,7 @@ def _auto_columns(headers: list[str], header_idx: int) -> tuple[int, list[tuple[
             h = 0.0
             warnings.append("表头 %r 里没有高度记号（如 180.00m），按 0 处理；"
                             "实际高度由写入侧 --height 决定" % headers[col])
-        columns.append((col, 44, h))
+        columns.append((col, DATASENS_WIND_SPEED, h))
     for col in dirs:
         h = _token(headers[col])
         if h is None:
@@ -379,7 +385,7 @@ def _auto_columns(headers: list[str], header_idx: int) -> tuple[int, list[tuple[
                     "存在多通道但风向列没有高度记号，无法无歧义分组（请提供按塔配置 XML）: %r"
                     % headers[col], headers=headers[:12])
             h = columns[0][2]     # 单风速单风向：风向层位随风速层位
-        columns.append((col, 92, h))
+        columns.append((col, DATASENS_WIND_DIRECTION, h))
     if multi:
         warnings.append("多通道文件按表头高度记号分组（INFERRED）；按塔配置 XML 的 Height 才是权威口径")
     else:

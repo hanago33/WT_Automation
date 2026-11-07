@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from mup_freq_offline import compute_frequency, serialize_offline_frequency
-from mup_tim_convert import parse_tim
+from mup_tim_convert import parse_tim, DATASENS_WIND_SPEED, DATASENS_WIND_DIRECTION
 
 DEFAULT_SERVER = r"(localdb)\Meteodyn"
 DEFAULT_DB = "MUPLocalDb"
@@ -93,8 +93,8 @@ def verify(
     records = parse_tim(tim_path.read_bytes())
     print(f"时序记录数: {len(records)}")
 
-    speeds = [float(dict(p)[44]) for t, p in records]
-    dirs = [float(dict(p)[92]) for t, p in records]
+    speeds = [float(dict(p)[DATASENS_WIND_SPEED]) for t, p in records]
+    dirs = [float(dict(p)[DATASENS_WIND_DIRECTION]) for t, p in records]
 
     print("计算离线风频矩阵...")
     res = compute_frequency(speeds, dirs)
