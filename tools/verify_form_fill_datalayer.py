@@ -18,6 +18,7 @@
     初始行由综合写者写入（ExecutionStatus=0 的未计算态），本脚本只校验恰 1 行、不再
     把它当计算侧结果表。
   * 不修改 flow JSON、不修改两个接口的实现。
+  * 结构化报告只含 checks/artifacts：GUI/算验轮的事实不进本脚本报告。
 
 对账口径：写前/写后各取一次生产库逐表 `COUNT(*)` + `CHECKSUM_AGG(BINARY_CHECKSUM(*))`
 指纹，差异必须为空；副本库则断言 CFD/WRAAnalysis 各 +1、结果侧表零增量。
@@ -199,17 +200,11 @@ def main(argv: list[str] | None = None) -> int:
            else Path.cwd() / "mup_formfill_verify").resolve()
     out.mkdir(parents=True, exist_ok=True)
     report: dict[str, object] = {"copy_db": args.copy_db, "checks": [], "artifacts": {}}
-    report["observations"] = []
 
     def check(name: str, passed: bool, detail: str = "") -> bool:
         report["checks"].append({"name": name, "ok": bool(passed), "detail": detail})
         log(("  [OK]   " if passed else "  [FAIL] ") + name + (" :: " + detail if detail else ""))
         return bool(passed)
-
-    def observe(detail: str) -> None:
-        """记录事实但不判定：留给 GUI/算验轮的东西都走这里。"""
-        report["observations"].append(detail)
-        log("  [观察] " + detail)
 
     if not args.skip_build:
         built, why = build_copy_db(args.copy_db, out, replace=args.replace_copy)

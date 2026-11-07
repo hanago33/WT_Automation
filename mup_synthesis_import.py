@@ -586,6 +586,8 @@ class WritePlan:
     reference_element_label: str = ""
     configuration_id: str = ""
     configuration_name: str = ""
+    # 克隆路径：新/源曲线集合 Id 成对保存，供写后校验逐对比曲线行数。
+    wtt_copy_pairs: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = self.__dict__.copy()
@@ -831,6 +833,76 @@ def _clone_literals_result(db: str, table: str, schema: dict[str, str], where: s
             "读取克隆源 %s 失败（fail-closed，未写库）: %s" % (table, exc))
 
 
+def _read_wtt_rows(db: str, source_id: str) -> list[list[str]]:
+    """P2-1/P2-2：WRAWTType 的 Version/Name 走与 `_clone_literals` 同口径的定宽 hex 通道。
+
+    其余列是 sqlcmd 文本 token；4 个子树 Id 用 ISNULL 显式渲染 NULL，避免 GUID 列与
+    文本协议里的 NULL 关键字混淆。解码前逐列核对 hex 长度，裁断即 fail-closed。
+    """
+    where = "WRAAnalysis_Id=" + _lit(source_id)
+    hex_col = ("CASE WHEN {0} IS NULL THEN N'NULL' ELSE "
+               "CONVERT(nvarchar(max), CONVERT(varbinary(max), {0}), 2) END")
+    len_col = "CASE WHEN {0} IS NULL THEN -1 ELSE DATALENGTH({0}) END"
+    sql = ("SELECT Id, IsRews, " + hex_col.format("Version") + ", " +
+           len_col.format("Version") + ", " + hex_col.format("Name") + ", " +
+           len_col.format("Name") + ", WindTurbineTypeId, " +
+           "ISNULL(CAST(Certification_Id AS nvarchar(256)), N'NULL'), " +
+           "ISNULL(CAST(Design_Id AS nvarchar(256)), N'NULL'), " +
+           "ISNULL(CAST(PowerCurves_Id AS nvarchar(256)), N'NULL'), " +
+           "ISNULL(CAST(ThrustCurves_Id AS nvarchar(256)), N'NULL'), " +
+           "TurbulenceIntensity FROM dbo.WRAWTType WHERE " + where +
+           " ORDER BY Name, Id;")
+    probe = ("SELECT ISNULL(MAX(v),0) FROM (" +
+             " UNION ALL ".join(
+                 "SELECT DATALENGTH({0}) AS v FROM dbo.WRAWTType WHERE {1}".format(col, where)
+                 for col in ("Version", "Name")) + ") x(v);")
+    rows = _sized_rows(db, sql, _var_width(db, probe))
+    for row in rows:
+        if len(row) != 12:
+            raise LookupError(
+                "WRAWTType 源行 token 数 %d != 12（文本含 '|' 或渲染异常，fail-closed；db=%s）"
+                % (len(row), db))
+        for col, hex_at, len_at in (("Version", 2, 3), ("Name", 4, 5)):
+            reason = mw.hex_length_reason(row[hex_at], row[len_at])
+            if reason:
+                raise LookupError(
+                    "WRAWTType.%s 定宽读取不完整：%s（fail-closed，没有按残缺值克隆；where=%s）"
+                    % (col, reason, where))
+    return rows
+
+
+def _read_wtt_rows_result(db: str, source_id: str) -> tuple[Optional[list[list[str]]],
+                                                             Optional[mw.ImportResult]]:
+    """把定宽通道/解码错误转成「未写库」的 db_guard，不让异常穿出 main()。"""
+    try:
+        return _read_wtt_rows(db, source_id), None
+    except (LookupError, RuntimeError, ValueError) as exc:
+        return None, mw.ImportResult(
+            False, mw.ImportCode.DB_GUARD,
+            "读取克隆源 WRAWTType 失败（fail-closed，未写库）: %s" % exc)
+
+
+def _guard_wtt_subtree(db: str, row: list[str]) -> Optional[mw.ImportResult]:
+    """P2-4：NULL 与「引用行不存在」分别归 INPUT / PRECONDITION，源快照不完整即停。"""
+    _old_id, _is_rews, _ver, _ver_len, _name, _name_len, _lib, *rest = row
+    cert, design, power, thrust, _ti = rest
+    for label, token, table in (("认证", cert, "WTTypeCertification"),
+                                ("设计", design, "WTTypeDesign"),
+                                ("功率曲线集", power, "WTTypeCurveCollection"),
+                                ("推力曲线集", thrust, "WTTypeCurveCollection")):
+        if token.strip().upper() == "NULL":
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 WRAWTType 的{label}引用为 NULL，源快照不完整；未写库（fail-closed）")
+        n = _rows(db, "SELECT COUNT(*) FROM dbo." + table + " WHERE Id=" + _lit(token) + ";")
+        if int(n[0][0]) != 1:
+            return mw.ImportResult(
+                False, mw.ImportCode.PRECONDITION,
+                f"克隆源 WRAWTType 的{label}行 {token} 在 dbo.{table} 不存在，"
+                "源快照不完整；未写库（fail-closed）")
+    return None
+
+
 # --- 计划 ----------------------------------------------------------------------
 
 def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
@@ -977,12 +1049,11 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         "FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id=" + _lit(source["id"]) + ";")
     element_ids = [r[0] for r in elements_rows]
 
-    # 读克隆源的机型快照（WRAWTType）
-    wtt_rows = _rows(
-        db,
-        "SELECT Id, IsRews, Version, Name, WindTurbineTypeId, "
-        "Certification_Id, Design_Id, PowerCurves_Id, ThrustCurves_Id, TurbulenceIntensity "
-        "FROM dbo.WRAWTType WHERE WRAAnalysis_Id=" + _lit(source["id"]) + " ORDER BY Name, Id;")
+    # 读克隆源的机型快照（WRAWTType）：Version/Name 走定宽 hex 通道，不按 -W 截断。
+    wtt_rows, err = _read_wtt_rows_result(db, source["id"])
+    if err:
+        return err
+    assert wtt_rows is not None
 
     cpm_rows = _rows(
         db,
@@ -1024,10 +1095,18 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     new_wtt_cert_ids: list[str] = []
     new_wtt_design_ids: list[str] = []
     new_wtt_curve_coll_ids: list[str] = []
+    wtt_copy_pairs: list[tuple[str, str]] = []
     wtt_stmts: list[str] = []
 
     for r in wtt_rows:
-        old_wtt_id, is_rews, ver, wtt_name, wt_lib_id, cert_id, des_id, pow_id, thr_id, ti = r
+        guard = _guard_wtt_subtree(db, r)
+        if guard:
+            return guard
+        (old_wtt_id, is_rews, ver, _ver_len, wtt_name, _name_len,
+         wt_lib_id, cert_id, des_id, pow_id, thr_id, ti) = r
+        # sqlcmd 文本 token 还原：NULL 不是字符串 'NULL'。
+        ver_value = _hex_text(ver)
+        name_value = _hex_text(wtt_name)
         new_wtt_id = str(uuid.uuid4())
         new_cert_id = str(uuid.uuid4())
         new_des_id = str(uuid.uuid4())
@@ -1038,6 +1117,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         new_wtt_cert_ids.append(new_cert_id)
         new_wtt_design_ids.append(new_des_id)
         new_wtt_curve_coll_ids.extend([new_pow_id, new_thr_id])
+        wtt_copy_pairs.extend([(new_pow_id, pow_id), (new_thr_id, thr_id)])
 
         wtt_stmts.append(_copy_wt_row("WTTypeCertification", new_cert_id, cert_id))
         wtt_stmts.append(_copy_wt_row("WTTypeDesign", new_des_id, des_id))
@@ -1047,16 +1127,18 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         wtt_stmts.append(_copy_curves(new_thr_id, thr_id))
         wtt_stmts.append(_insert("WRAWTType", {
             "Id": _lit(new_wtt_id),
-            "IsRews": _num(int(is_rews)),
-            "Version": _sql_text(ver),
-            "Name": _sql_text(wtt_name),
-            "WindTurbineTypeId": _lit(wt_lib_id),
+            # bit 可空：NULL token 保持 SQL NULL，避免 int('NULL') 穿出 build_plan/main。
+            "IsRews": "NULL" if is_rews.strip().upper() == "NULL" else _num(int(is_rews)),
+            "Version": _sql_text_or_null(ver_value),
+            "Name": _sql_text_or_null(name_value),
+            "WindTurbineTypeId": _sql_text_or_null(wt_lib_id),
             "Certification_Id": _lit(new_cert_id),
             "Design_Id": _lit(new_des_id),
             "PowerCurves_Id": _lit(new_pow_id),
             "ThrustCurves_Id": _lit(new_thr_id),
             "WRAAnalysis_Id": a_lit,
-            "TurbulenceIntensity": _num(float(ti)),
+            "TurbulenceIntensity": ("NULL" if ti.strip().upper() == "NULL"
+                                    else _num(float(ti))),
         }))
 
     for r in elements_rows:
@@ -1237,7 +1319,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
             "reference_param_wake": ref_anchor,
         },
         sql=sql, rollback_sql=rollback_sql,
-        wt_type_count=len(wtt_rows))
+        wt_type_count=len(wtt_rows), wtt_copy_pairs=wtt_copy_pairs)
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -1768,13 +1850,19 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisLargeParkConfiguration WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a}),"
-            f"(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a} AND ExecutionStatus=0),"
+            f"(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a} "
+            "AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL),"
             f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a});"))
         expected = [1, 1, 1, 1, 1, plan.element_count, plan.cpm_insert_count,
                     plan.cfd_count, 1, 1 if plan.temporal else 0,
                     1, plan.wt_type_count]
         got = [int(v) for v in counts[0]]
         checks["counts"] = got == expected
+        # P3-1/P3-4：独立记录 WROutputs 未计算行形状，旧校验只靠 counts 差分无区分力。
+        outputs = _rows(db, (
+            "SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=" + a +
+            " AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL;"))
+        checks["wroutputs_uncomputed"] = int(outputs[0][0]) == 1
 
         # 风机机型引用必须指向本综合自己的 WRAWTType 快照行（禁止跨综合引用）
         el_wt = _rows(db, (
@@ -1782,6 +1870,48 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             "AND WindTurbineType_Id IS NOT NULL "
             f"AND WindTurbineType_Id NOT IN (SELECT Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a});"))
         checks["elements_wt_internal"] = int(el_wt[0][0]) == 0
+
+        # P2-2/P2-5：逐列比对克隆源文本/NULL 语义，并核对新子树与曲线行数。
+        wtt_src = _lit(plan.clone_from_id)
+        values_new = ("SELECT Name, Version, WindTurbineTypeId FROM dbo.WRAWTType "
+                      f"WHERE WRAAnalysis_Id={a}")
+        values_src = ("SELECT Name, Version, WindTurbineTypeId FROM dbo.WRAWTType "
+                      f"WHERE WRAAnalysis_Id={wtt_src}")
+        wtt = _rows(db, (
+            "SELECT "
+            f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a}),"
+            f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={wtt_src}),"
+            "(SELECT COUNT(*) FROM (" + values_new + " EXCEPT " + values_src +
+            ") d) + (SELECT COUNT(*) FROM (" + values_src + " EXCEPT " +
+            values_new + ") d),"
+            f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a} "
+            "AND Certification_Id IS NOT NULL AND Design_Id IS NOT NULL "
+            "AND PowerCurves_Id IS NOT NULL AND ThrustCurves_Id IS NOT NULL),"
+            f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a} "
+            "AND (SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=Certification_Id)=1 "
+            "AND (SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=Design_Id)=1 "
+            "AND (SELECT COUNT(*) FROM dbo.WTTypeCurveCollection "
+            "WHERE Id IN (PowerCurves_Id, ThrustCurves_Id))=2),"
+            "(SELECT COUNT(x.ref) FROM dbo.WRAWTType w CROSS APPLY (VALUES "
+            "(w.Certification_Id), (w.Design_Id), (w.PowerCurves_Id), "
+            f"(w.ThrustCurves_Id)) x(ref) WHERE w.WRAAnalysis_Id={a} "
+            "AND x.ref IS NOT NULL);"))
+        w = [int(v) for v in wtt[0]]
+        checks["wt_type_values_match_source"] = bool(
+            w[0] == plan.wt_type_count and w[1] == plan.wt_type_count
+            and w[2] == 0)
+        pairs = list(getattr(plan, "wtt_copy_pairs", []))
+        checks["wt_type_snapshot"] = bool(
+            w[3] == plan.wt_type_count and w[4] == plan.wt_type_count
+            and w[5] == 4 * plan.wt_type_count
+            and len(pairs) == 2 * plan.wt_type_count)
+        for new_collection, source_collection in pairs:
+            n_new = _rows(db, "SELECT COUNT(*) FROM dbo.WTTypeCurve "
+                          "WHERE WTTypeCurveCollection_Id=" + _lit(new_collection) + ";")
+            n_src = _rows(db, "SELECT COUNT(*) FROM dbo.WTTypeCurve "
+                          "WHERE WTTypeCurveCollection_Id=" + _lit(source_collection) + ";")
+            checks["wt_curve_count_%s" % new_collection] = (
+                int(n_new[0][0]) == int(n_src[0][0]))
 
         # CFD 链接必须是工况现役 DASCFDObject
         cfd_ok = _rows(db, (
@@ -1935,10 +2065,15 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisLargeParkConfiguration WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a}),"
-            f"(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a} AND ExecutionStatus=0);"))
+            f"(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a} "
+            "AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL);"))
         expected = [1, 1, 1, 1, 1, plan.element_count, plan.cpm_insert_count,
                     plan.cfd_count, 1, 1 if plan.temporal else 0, 1]
         checks["counts"] = [int(v) for v in counts[0]] == expected
+        outputs = _rows(db, (
+            "SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=" + a +
+            " AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL;"))
+        checks["wroutputs_uncomputed"] = int(outputs[0][0]) == 1
 
         cfd_ok = _rows(db, (
             f"SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs r WHERE r.WRAAnalysis_Id={a} "

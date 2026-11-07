@@ -427,6 +427,21 @@ class TestSeedPlan(unittest.TestCase):
         self.assertTrue(plan.sql.isascii(), "seed 写脚本里混进了非 ASCII 字节")
         self.assertTrue(plan.rollback_sql.isascii())
 
+    def test_seed_plan_creates_uncomputed_outputs_row_and_rolls_it_back(self):
+        """P3-3：--seed 逐列写入 WROutputs 的未计算形状，且回滚必须删除这一行。"""
+        plan = build()[0].data["plan_obj"]
+        rows = insert_of(plan.sql, "WROutputs")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["ExecutionStatus"], "0")
+        self.assertEqual(row["WRAnalysis_Id"], "N'%s'" % plan.analysis_id)
+        self.assertNotEqual(row["Id"], "NULL")
+        for col in ("Date", "Hour_Start", "Global_Duration",
+                    "Computation_Duration", "ErrorCode"):
+            self.assertEqual(row[col], "NULL")
+        self.assertIn("DELETE FROM dbo.WROutputs WHERE WRAnalysis_Id=N'%s';"
+                      % plan.analysis_id, plan.rollback_sql)
+
     def test_seed_dup_check_query_is_codepage_safe(self):
         """同名查重也要走 hex：按 `N'综合6'` 查在 GBK 控制台下查不到真行，会放过重名。
 

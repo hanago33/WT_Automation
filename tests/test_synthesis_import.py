@@ -41,13 +41,13 @@ FIELD_NAME_HEX = "3A573A5320003100"
 
 
 def _fake_rows(expectations):
-    """expectations: list of (needle, rows)；按首次命中消费一次，未命中即失败。"""
+    """expectations: list of (needle, rows/callable)；按首次命中消费一次，未命中即失败。"""
     def fake(db, sql, timeout=600):
         s = " ".join(sql.split())
         for i, (needle, rows) in enumerate(expectations):
             if needle in s:
                 del expectations[i]
-                return rows
+                return rows(s) if callable(rows) else rows
         raise AssertionError("未预期的查询: " + s[:300])
     return fake
 
@@ -116,6 +116,79 @@ def _sized_row(schema, values):
             encoded = str(value).encode("utf-16-le")
             row.extend([encoded.hex().upper(), str(len(encoded))])
     return row
+
+
+def _wtt_sized_row(identifier=None, is_rews="0", version="V1", name="Turbine",
+                   library="WTLIB", cert="CERT", design="DES", power="POW",
+                   thrust="THR", turbulence="-100.0", id="WT-1"):
+    """`_read_wtt_rows` 的 12-token 行：Version/Name 的 hex 后面紧跟 DATALENGTH。"""
+    if identifier is None:
+        identifier = id
+    def encoded(value):
+        if value is None:
+            return ["NULL", "-1"]
+        raw = str(value).encode("utf-16-le")
+        return [raw.hex().upper(), str(len(raw))]
+    return ([identifier, is_rews] + encoded(version) + encoded(name) +
+            [library, cert, design, power, thrust, turbulence])
+
+
+def _wtt_plain_row(values):
+    """整行前适配：旧实现的 10-token 裸文本查询用这个形状。"""
+    return [str(values.get(k) if values.get(k) is not None else "NULL")
+            for k in ("id", "is_rews", "version", "name", "library",
+                      "cert", "design", "power", "thrust", "turbulence")]
+
+
+def _wtt_rows(values_list):
+    """同一份源行按读 SQL 的形态回 12-token hex 或 10-token 裸文本。
+
+    这样一条负例能同时打到整改前的 `_rows` 路径与整改后的 `_sized_rows` 路径，
+    反证时不会先因列数不同而失去语义区分力。
+    """
+    defaults = dict(id="WT-1", is_rews="0", version="V1", name="Turbine-1",
+                    library="WTLIB-1", cert="CERT-1", design="DES-1",
+                    power="POW-1", thrust="THR-1", turbulence="-100.0")
+    values = [dict(defaults, **v) for v in values_list]
+
+    def rows(sql):
+        if "CONVERT(varbinary(max), Version)" in sql:
+            return [_wtt_sized_row(**v) for v in values]
+        return [_wtt_plain_row(v) for v in values]
+    return rows
+
+
+def build_seed_plan():
+    """给 _verify_seed 的 SQL 形状断言造最小化 seed plan（不触库）。"""
+    return si.WritePlan(
+        spec=si.SynthesisSpec(site="DEMO", seed=True,
+                              reference_climatology="testMESO"),
+        db=DB_OK, site_id=SITE_ID, site_name="DEMO", case_id=CASE_ID,
+        case_name="WT", analysis_id="A", computation_object_id="CO",
+        climato_config_id="CC", name="综合6", synthesis_number=6,
+        clone_from_name="", clone_from_id="", element_count=1, cpm_count=1,
+        cpm_insert_count=1, cfd_count=1, temporal=False,
+        clear_extreme_wind_reference=False,
+        overrides={"height": 80.0, "reference_param_wake": {}},
+        sql="", rollback_sql="", mode="seed", key_source_id=SRC_A,
+        surface_zone_ids=[], surface_count=0, wt_type_count=1,
+        wt_type_library_id="WT", reference_element_id="EL-M1",
+        configuration_id=CFG_ID)
+
+
+def _default_wtt_values():
+    return [{}, dict(id="WT-2", name="Turbine-2", library="WTLIB-2",
+                     cert="CERT-2", design="DES-2", power="POW-2", thrust="THR-2")]
+
+
+def _wtt_guard_rules():
+    """4 个子对象存在性计数（P2-4 守卫）；needle 按假库的 SQL 片段命中。"""
+    return [
+        ("SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=", [["1"]]),
+        ("SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=", [["1"]]),
+        ("SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id=", [["1"]]),
+        ("SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id=", [["1"]]),
+    ]
 
 
 class ReadChannels:
@@ -410,7 +483,8 @@ class TestCloneLiterals(unittest.TestCase):
 
 
 class TestBuildPlan(unittest.TestCase):
-    def _expectations(self, ewr_token=EWR_GUID):
+    def _expectations(self, ewr_token=EWR_GUID, wtt_values=None,
+                      extra_rules=None, one_wtt=False):
         exp = [
             ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
             ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
@@ -470,31 +544,38 @@ class TestBuildPlan(unittest.TestCase):
                           "WRAAnalysis_Id": SRC_A,
                           "LargeParkParameters_Name": "场区 1"})]),
             ("SELECT Id, Discriminator, Element_Id, WindTurbineType_Id, SurfaceZone_Id",
-             [["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"],
-              ["E2", "MTDWRAAnalysisElementsTurbine", "EL-2", "WT-2", "NULL"]]),
-            ("SELECT Id, IsRews, Version, Name, WindTurbineTypeId",
-             [["WT-1", "0", "V1", "Turbine-1", "WTLIB-1", "CERT-1", "DES-1", "POW-1", "THR-1", "-100.0"],
-              ["WT-2", "0", "V1", "Turbine-2", "WTLIB-2", "CERT-2", "DES-2", "POW-2", "THR-2", "-100.0"]]),
+              ([["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"]]
+               if one_wtt else
+               [["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"],
+                ["E2", "MTDWRAAnalysisElementsTurbine", "EL-2", "WT-2", "NULL"]])),
+            ("FROM dbo.WRAWTType WHERE WRAAnalysis_Id=",
+             _wtt_rows(_default_wtt_values() if wtt_values is None else wtt_values)),
             ("FROM dbo.WRAAnalysisComputationPointConfidenceMethod",
-             [["CP1", "1157", "0", "NULL", "E1", "0"],
-              ["CP2", "1158", "0", "NULL", "E2", "0"]]),
+              ([["CP1", "1157", "0", "NULL", "E1", "0"]] if one_wtt else
+               [["CP1", "1157", "0", "NULL", "E1", "0"],
+                ["CP2", "1158", "0", "NULL", "E2", "0"]])),
             ("FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id=",
              [["0.0"] * len(si.T_PARAMETERS)]),
-        ]
+        ] + _wtt_guard_rules() * (2 if wtt_values is None else len(wtt_values)) + list(extra_rules or [])
         return exp
 
-    def _build_plan(self, clear_ewr=False, **spec_kwargs):
+    def _build_plan(self, clear_ewr=False, wtt_values=None, extra_rules=None,
+                    one_wtt=False, **spec_kwargs):
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1",
                                 clear_extreme_wind_reference=clear_ewr, **spec_kwargs)
-        with ReadChannels(self._expectations()):
+        with ReadChannels(self._expectations(wtt_values=wtt_values,
+                                             extra_rules=extra_rules, one_wtt=one_wtt)):
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
         return result.data["plan_obj"]
 
-    def _plan_and_channels(self, **spec_kwargs):
+    def _plan_and_channels(self, wtt_values=None, extra_rules=None,
+                           one_wtt=False, **spec_kwargs):
         """跑完整克隆计划并留下读通道，供代码页断言查重/校验语句形状。"""
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1", **spec_kwargs)
-        channels = ReadChannels(self._expectations())
+        channels = ReadChannels(self._expectations(wtt_values=wtt_values,
+                                                   extra_rules=extra_rules,
+                                                   one_wtt=one_wtt))
         with channels:
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
@@ -582,37 +663,15 @@ class TestBuildPlan(unittest.TestCase):
         self.assertTrue(channels.widths and all(w >= 512 for w in channels.widths),
                         channels.widths)
         # WRAAnalysis（Description+Name）与 LargePark（Name）两处克隆读取都走定宽通道
-        joined = " ".join(channels.sized_sqls)
-        self.assertIn("FROM dbo.WRAAnalysis WHERE", joined)
-        self.assertIn("FROM dbo.WRAAnalysisLargeParkConfiguration WHERE", joined)
-
-    def test_build_plan_turns_clone_read_failure_into_fail_closed_result(self):
-        """P1-A：读不出克隆源时不能抛异常穿出 main()，要返回「未写库」的明确负载。"""
-        channels = ReadChannels(self._expectations())
-        with channels:
-            with mock.patch.object(si, "_var_width",
-                                   side_effect=RuntimeError("超过 sqlcmd -y 上限 8000")):
-                result = si.build_plan(si.SynthesisSpec(site="DEMO", clone_from="综合1"), DB_OK)
-        self.assertFalse(result.ok)
-        self.assertEqual(result.code, mw.ImportCode.DB_GUARD)
-        self.assertIn("未写库", result.message)
-        self.assertEqual(result.exit_code(), 4)
-        self.assertNotIn("plan_obj", result.data)
-
-    def test_build_plan_reads_text_columns_through_the_sized_channel(self):
-        """P1-A 管道级：整条 build_plan 必须用「先探宽度、再定宽读」的通道取 t 列。"""
-        channels = ReadChannels(self._expectations())
-        with channels:
-            result = si.build_plan(si.SynthesisSpec(site="DEMO", clone_from="综合1"), DB_OK)
-        self.assertTrue(result.ok, result.message)
-        self.assertTrue(channels.probes, "没有做过 DATALENGTH 宽度探测")
-        self.assertTrue(all("DATALENGTH(" in p for p in channels.probes), channels.probes)
-        self.assertTrue(channels.widths and all(w >= 512 for w in channels.widths),
-                        channels.widths)
-        # WRAAnalysis（Description+Name）与 LargePark（Name）两处克隆读取都走定宽通道
         joined = " ".join(" ".join(s) for s in [channels.sized_sqls])
         self.assertIn("FROM dbo.WRAAnalysis WHERE", joined)
         self.assertIn("FROM dbo.WRAAnalysisLargeParkConfiguration WHERE", joined)
+        # P2-1：WRAWTType 的 Name/Version 也必须先探测 DATALENGTH，再走 _sized_rows。
+        self.assertIn("FROM dbo.WRAWTType WHERE", joined)
+        self.assertTrue(any("DATALENGTH(Version)" in p and "DATALENGTH(Name)" in p
+                            for p in channels.probes), channels.probes)
+        self.assertTrue(all("FROM dbo.WRAWTType WHERE" not in r for r in channels.reads
+                            if "SELECT Id, IsRews" in r), channels.reads)
 
     def test_build_plan_turns_clone_read_failure_into_fail_closed_result(self):
         """P1-A：读不出克隆源时不能抛异常穿出 main()，要返回「未写库」的明确负载。"""
@@ -683,22 +742,139 @@ class TestBuildPlan(unittest.TestCase):
         self.assertIn("INSERT INTO dbo.WTTypeCurveCollection", plan.sql)
         self.assertIn("INSERT INTO dbo.WTTypeCurve", plan.sql)
         self.assertIn("INSERT INTO dbo.WRAWTType", plan.sql)
-        # 元素引用的机型快照已被重映射（不等于源机型 ID 'WT-1' / 'WT-2'）
-        self.assertNotIn("WindTurbineType_Id) VALUES (N'E1', N'MTDWRAAnalysisElementsTurbine', N'EL-1', N'WT-1'", plan.sql)
-        self.assertNotIn("WindTurbineType_Id) VALUES (N'E2', N'MTDWRAAnalysisElementsTurbine', N'EL-2', N'WT-2'", plan.sql)
+        # 元素外键集合必须恰好等于新 WRAWTType.Id 集合（写 NULL 或沿用旧 id 都会失败）。
+        def insert_rows(table):
+            for stmt in plan.sql.splitlines():
+                if stmt.startswith("INSERT INTO dbo." + table + " "):
+                    names = stmt[stmt.index("(") + 1:stmt.index(") VALUES")].split(", ")
+                    vals = _split_top(stmt[stmt.index("VALUES (") + len("VALUES ("):
+                                           stmt.rindex(");")])
+                    yield dict(zip(names, vals))
+        wt_ids = {r["Id"] for r in insert_rows("WRAWTType")}
+        element_wt_ids = {r["WindTurbineType_Id"]
+                          for r in insert_rows("WRAAnalysisElements")}
+        self.assertEqual(len(wt_ids), 2)
+        self.assertEqual(element_wt_ids, wt_ids)
+        self.assertNotIn("N'WT-1'", element_wt_ids)
+        self.assertNotIn("N'WT-2'", element_wt_ids)
         # 回滚包含 WRAWTType 与子树删除
         self.assertIn(f"DELETE FROM dbo.WRAWTType WHERE WRAAnalysis_Id=N'{plan.analysis_id}';", plan.rollback_sql)
         self.assertIn("DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN (", plan.rollback_sql)
 
+    # --- P2：源行 NULL / 定宽 / 子树完整性 ----------------------------------------
+
+    def test_build_plan_reads_wtt_long_text_whole_via_sized_channel(self):
+        """P2-1：>256 字符的 Version/Name 必须读全，不能生成被 -W 截断的字面量。"""
+        long_version = "V" * 300
+        long_name = "N" * 300
+        values = [dict(id="WT-1", version=long_version, name=long_name,
+                       library="WTLIB-1", cert="CERT-1", design="DES-1",
+                       power="POW-1", thrust="THR-1")]
+        exp = self._expectations(wtt_values=values, one_wtt=True)
+        channels = ReadChannels(exp)
+        with channels:
+            result = si.build_plan(si.SynthesisSpec(site="DEMO", clone_from="综合1"), DB_OK)
+        self.assertTrue(result.ok, result.message)
+        wtt_sql = next(s for s in channels.sized_sqls
+                       if "FROM dbo.WRAWTType WHERE" in s)
+        self.assertIn("CONVERT(varbinary(max), Version)", wtt_sql)
+        self.assertIn("CONVERT(varbinary(max), Name)", wtt_sql)
+        self.assertTrue(any("DATALENGTH(Version)" in p for p in channels.probes))
+        wtt_insert = [ln for ln in result.data["plan_obj"].sql.splitlines()
+                      if ln.startswith("INSERT INTO dbo.WRAWTType ")][0]
+        self.assertIn("N'%s'" % long_version, wtt_insert)
+        self.assertIn("N'%s'" % long_name, wtt_insert)
+        self.assertNotIn("N'%s'" % long_version[:256], wtt_insert)
+        self.assertNotIn("N'%s'" % long_name[:256], wtt_insert)
+
+    def test_build_plan_restores_null_wtt_text_tokens_as_sql_null(self):
+        """P2-2：Version/Name/库 id 为 NULL 时不写 'NULL' 字符串。"""
+        values = [dict(id="WT-1", version=None, name=None,
+                       library="NULL", cert="CERT-1", design="DES-1",
+                       power="POW-1", thrust="THR-1")]
+        plan = self._build_plan(wtt_values=values, one_wtt=True)
+        stmt = [ln for ln in plan.sql.splitlines()
+                if ln.startswith("INSERT INTO dbo.WRAWTType ")][0]
+        names = stmt[stmt.index("(") + 1:stmt.index(") VALUES")].split(", ")
+        vals = _split_top(stmt[stmt.index("VALUES (") + len("VALUES ("):stmt.rindex(");")])
+        row = dict(zip(names, vals))
+        self.assertEqual(row["Version"], "NULL")
+        self.assertEqual(row["Name"], "NULL")
+        self.assertEqual(row["WindTurbineTypeId"], "NULL")
+        self.assertNotIn("N'NULL'", stmt)
+
+    def test_build_plan_keeps_null_is_rews_as_sql_null(self):
+        """P2-3：nullable bit 的 'NULL' token 不得触发 int('NULL')，保持 SQL NULL。"""
+        values = [dict(id="WT-1", is_rews="NULL")]
+        plan = self._build_plan(wtt_values=values, one_wtt=True)
+        stmt = [ln for ln in plan.sql.splitlines()
+                if ln.startswith("INSERT INTO dbo.WRAWTType ")][0]
+        names = stmt[stmt.index("(") + 1:stmt.index(") VALUES")].split(", ")
+        vals = _split_top(stmt[stmt.index("VALUES (") + len("VALUES ("):stmt.rindex(");")])
+        self.assertEqual(dict(zip(names, vals))["IsRews"], "NULL")
+
+    def test_build_plan_rejects_null_subtree_id_as_input(self):
+        """P2-4：NULL 子树引用给 INPUT，且报文说明源快照不完整/未写库。"""
+        values = [dict(id="WT-1", cert="NULL")]
+        spec = si.SynthesisSpec(site="DEMO", clone_from="综合1")
+        with ReadChannels(self._expectations(wtt_values=values, one_wtt=True)):
+            result = si.build_plan(spec, DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertEqual(result.exit_code(), 2)
+        self.assertIn("源快照不完整", result.message)
+        self.assertIn("未写库", result.message)
+        self.assertNotIn("plan_obj", result.data)
+
+    def test_build_plan_rejects_missing_subtree_row_as_precondition(self):
+        """P2-4：子树引用非 NULL 但目标行不存在 ⇒ PRECONDITION（exit 7）。"""
+        values = [dict(id="WT-1")]
+        rule = ("SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=", [["0"]])
+        expectations = self._expectations(wtt_values=values, one_wtt=True,
+                                          extra_rules=[rule] + _wtt_guard_rules()[1:])
+        expectations = [r for r in expectations
+                        if r[0] != "SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id="]
+        expectations.append(rule)
+        spec = si.SynthesisSpec(site="DEMO", clone_from="综合1")
+        with ReadChannels(expectations):
+            result = si.build_plan(spec, DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertEqual(result.exit_code(), 7)
+        self.assertIn("源快照不完整", result.message)
+        self.assertIn("WTTypeCertification", result.message)
+
 
 class TestVerify(unittest.TestCase):
-    def _verify_expectations(self, ew_new=None, ew_src=None):
+    def _verify_expectations(self, plan=None, ew_new=None, ew_src=None):
         ew_new = [["1157", EWR_GUID]] if ew_new is None else ew_new
         ew_src = [["1157", EWR_GUID]] if ew_src is None else ew_src
+        plan = plan or TestBuildPlan()._build_plan()
+        base_curve_count = 1
+        curve_rules = []
+        paired_tokens = set()
+        for new_collection, source_collection in plan.wtt_copy_pairs:
+            needle = ("SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE "
+                      "WTTypeCurveCollection_Id=N'" + new_collection + "'")
+            paired_tokens.add(new_collection)
+            paired_tokens.add(source_collection)
+            curve_rules.append((needle, [["1"]]))
+
+        def source_curve_count(sql):
+            token = sql[sql.rindex("N'") + 2:-2]
+            return [[str(base_curve_count) if token in paired_tokens else "0"]]
+
+        # 每个源集合一条通用规则：按 SQL token 返回与对应新集合相同的行数。
+        generic = ("SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE "
+                   "WTTypeCurveCollection_Id=N'")
+        for _new, source in plan.wtt_copy_pairs:
+            curve_rules.append((generic, source_curve_count))
         return [
             ("COUNT(*) FROM dbo.ComputationObject WHERE Id=",
              [["1", "1", "1", "1", "1", "2", "2", "3", "1", "0", "1", "2"]]),
+            ("SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=", [["1"]]),
             ("AND WindTurbineType_Id NOT IN (SELECT Id FROM dbo.WRAWTType", [["0"]]),
+            ("EXCEPT SELECT Name, Version, WindTurbineTypeId", [["2", "2", "0", "2", "2", "8"]]),
             ("JOIN dbo.CFD cfd", [["3"]]),
             ("ISNULL(SUM(ComputationId),0), COUNT(DISTINCT ComputationId)",
              [["2315", "2"]]),
@@ -712,12 +888,30 @@ class TestVerify(unittest.TestCase):
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", ew_new),
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", ew_src),
             ("AND a.Id<>", [["0"]]),
-        ]
+        ] + curve_rules
+
+    def test_verify_sql_rejects_computed_wroutputs_shape(self):
+        """P3-4：clone/seed 的 counts SQL 必须把 ErrorCode/Date 也锁成 NULL。"""
+        clone_plan = TestBuildPlan()._build_plan()
+        seed_plan = build_seed_plan()
+        seen: list[str] = []
+
+        def spy(db, sql, timeout=600):
+            seen.append(sql)
+            return [["0"] * 20]
+
+        with mock.patch.object(si, "_rows", side_effect=spy):
+            si._verify(DB_OK, clone_plan)
+            si._verify_seed(DB_OK, seed_plan)
+        count_sql = [s for s in seen if "FROM dbo.WROutputs WHERE WRAnalysis_Id=" in s]
+        self.assertEqual(len(count_sql), 4, count_sql)  # 每路 counts + 独立形状断言
+        for sql in count_sql:
+            self.assertIn("ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL", sql)
 
     def test_verify_passes_with_cloned_extreme_wind(self):
         plan = TestBuildPlan()._build_plan()
         with mock.patch.object(si, "_rows",
-                               side_effect=_fake_rows(self._verify_expectations())):
+                               side_effect=_fake_rows(self._verify_expectations(plan))):
             result = si._verify(DB_OK, plan)
         self.assertTrue(result.ok, result.message)
         self.assertTrue(result.data["checks"]["extreme_wind_reference"])
@@ -725,7 +919,7 @@ class TestVerify(unittest.TestCase):
     def test_verify_detects_extreme_wind_drift(self):
         """S-P1-1：EWR 列漂移必须被抓（此前完全不查）。"""
         plan = TestBuildPlan()._build_plan()
-        exp = self._verify_expectations(ew_new=[["1157", EWR_GUID]],
+        exp = self._verify_expectations(plan, ew_new=[["1157", EWR_GUID]],
                                         ew_src=[["1157", "NULL"]])
         with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
             result = si._verify(DB_OK, plan)
@@ -735,7 +929,7 @@ class TestVerify(unittest.TestCase):
     def test_verify_extreme_wind_cleared_branch(self):
         """P3-F：清空分支要同时断言两列成对 (_Id=NULL, PointId=0)。"""
         plan = TestBuildPlan()._build_plan(clear_ewr=True)
-        exp = self._verify_expectations(ew_new=[["0", "NULL"]],
+        exp = self._verify_expectations(plan, ew_new=[["0", "NULL"]],
                                         ew_src=[["1157", EWR_GUID]])
         with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
             result = si._verify(DB_OK, plan)
@@ -746,7 +940,7 @@ class TestVerify(unittest.TestCase):
     def test_verify_rejects_half_cleared_extreme_wind_shape(self):
         """P3-F 负例：_Id 清空但 PointId 仍是 1157 ⇒ 校验失败（过去这条没人查）。"""
         plan = TestBuildPlan()._build_plan(clear_ewr=True)
-        exp = self._verify_expectations(ew_new=[["1157", "NULL"]],
+        exp = self._verify_expectations(plan, ew_new=[["1157", "NULL"]],
                                         ew_src=[["1157", EWR_GUID]])
         with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
             result = si._verify(DB_OK, plan)
@@ -755,7 +949,7 @@ class TestVerify(unittest.TestCase):
 
     def test_verify_cleared_branch_still_checks_the_id_column(self):
         plan = TestBuildPlan()._build_plan(clear_ewr=True)
-        exp = self._verify_expectations(ew_new=[["0", EWR_GUID]],
+        exp = self._verify_expectations(plan, ew_new=[["0", EWR_GUID]],
                                         ew_src=[["1157", EWR_GUID]])
         with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
             result = si._verify(DB_OK, plan)
@@ -770,7 +964,7 @@ class TestVerify(unittest.TestCase):
         （--seed 因为写值走 hex、校验走 hex，第一版才当场暴露）。
         """
         plan = TestBuildPlan()._build_plan(name="综合场景 6")
-        fake = _fake_rows(self._verify_expectations())
+        fake = _fake_rows(self._verify_expectations(plan))
         seen: list[str] = []
 
         def spy(db, sql, timeout=600):
@@ -787,22 +981,71 @@ class TestVerify(unittest.TestCase):
                         "写后校验语句里仍有非 ASCII 字节：%s" % [s for s in seen if not s.isascii()][:1])
 
     def test_verify_detects_missing_wroutputs(self):
-        """WROutputs 缺失时写后校验必须抓获 counts 不一致。"""
+        """P3-1：旧实现只靠 counts 差分无区分力；新校验必须显式抓 WROutputs 形状。"""
         plan = TestBuildPlan()._build_plan()
-        exp = self._verify_expectations()
+        exp = self._verify_expectations(plan)
         # 将 counts 中的 WROutputs (倒数第2项) 改为 0
         exp[0] = ("COUNT(*) FROM dbo.ComputationObject WHERE Id=",
                   [["1", "1", "1", "1", "1", "2", "2", "3", "1", "0", "0", "2"]])
+        # 旧 counts 形状（10 项）下也必须靠独立的 WROutputs 断言失败。
+        old_shape = ("COUNT(*) FROM dbo.ComputationObject WHERE Id=",
+                     [["1", "1", "1", "1", "1", "2", "2", "3", "1", "0"]])
+        exp.insert(0, old_shape)
+        exp[1] = ("COUNT(*) FROM dbo.ComputationObject WHERE Id=",
+                  [["1", "1", "1", "1", "1", "2", "2", "3", "1", "0", "1", "2"]])
+        exp[2] = ("SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=", [["0"]])
         with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
             result = si._verify(DB_OK, plan)
         self.assertFalse(result.ok)
-        self.assertIn("counts", result.data["failed"])
+        checks = result.data["checks"]
+        self.assertIn("wroutputs_uncomputed", checks)
+        self.assertFalse(checks["wroutputs_uncomputed"])
+
+    def test_verify_rejects_computed_wroutputs_shape(self):
+        """P3-4：ExecutionStatus=0 但 ErrorCode/Date 非空也不能算未计算初始行。"""
+        plan = TestBuildPlan()._build_plan()
+        exp = self._verify_expectations(plan)
+        exp[1] = ("SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=", [["0"]])
+        with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+            result = si._verify(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertIn("wroutputs_uncomputed", result.data["failed"])
+
+    def test_verify_clone_wtt_values_drift_is_detected(self):
+        """P2-2：Name/Version/WindTurbineTypeId 与克隆源不等必须被写后校验抓到。"""
+        plan = TestBuildPlan()._build_plan()
+        exp = self._verify_expectations(plan)
+        exp[3] = ("EXCEPT SELECT Name, Version, WindTurbineTypeId", [["2", "2", "1", "2", "2", "8"]])
+        with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+            result = si._verify(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertIn("wt_type_values_match_source", result.data["failed"])
+
+    def test_verify_clone_wtt_subtree_or_curve_mismatch_is_detected(self):
+        """P2-5：缺子树 / 曲线行数与源不一致时，clone verify 也必须失败。"""
+        plan = TestBuildPlan()._build_plan()
+        exp = self._verify_expectations(plan)
+        exp[3] = ("EXCEPT SELECT Name, Version, WindTurbineTypeId", [["2", "2", "0", "1", "1", "4"]])
+        with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+            result = si._verify(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertIn("wt_type_snapshot", result.data["failed"])
+
+        exp = self._verify_expectations(plan)
+        new_collection = plan.wtt_copy_pairs[0][0]
+        needle = ("SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE "
+                  "WTTypeCurveCollection_Id=N'" + new_collection + "'")
+        exp = [(n, [["0"]] if n == needle else rows) for n, rows in exp]
+        with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+            result = si._verify(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertIn("wt_curve_count_" + new_collection, result.data["failed"])
 
     def test_verify_detects_external_wttype_reference(self):
         """元素快照若引用外部综合机型行必须报 elements_wt_internal 失败。"""
         plan = TestBuildPlan()._build_plan()
-        exp = self._verify_expectations()
-        exp[1] = ("AND WindTurbineType_Id NOT IN (SELECT Id FROM dbo.WRAWTType", [["1"]])
+        exp = self._verify_expectations(plan)
+        exp[2] = ("AND WindTurbineType_Id NOT IN (SELECT Id FROM dbo.WRAWTType", [["1"]])
         with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
             result = si._verify(DB_OK, plan)
         self.assertFalse(result.ok)
