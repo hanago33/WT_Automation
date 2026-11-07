@@ -440,6 +440,25 @@ class TestSeedPlan(unittest.TestCase):
         self.assertIn(" AND (a.Name=" + hex_name, dups[0])
         self.assertNotIn(" AND (a.Name=N'综合6'", dups[0])
 
+    def test_seed_reference_climatology_query_is_codepage_safe(self):
+        """气象参考按名解析走 hex：在 GBK 控制台下按 N'中文' 会被破坏导致查不到。"""
+        hex_clim = "CONVERT(nvarchar(max), 0x%s)" % "气象参考甲".encode("utf-16-le").hex().upper()
+        needle = "FROM dbo.Climatologies WHERE Name=" + hex_clim
+        spec = si.SynthesisSpec(
+            site="DEMO",
+            name="综合6",
+            seed=True,
+            computation_id_from="综合1",
+            reference_climatology="气象参考甲",
+            wind_turbine_type="WT-test",
+        )
+        result, fake = build(spec=spec, rules={needle: [[CLIM_ID, "气象参考甲"]]})
+        self.assertTrue(result.ok, result.message)
+        clim_calls = [sql for sql in fake.calls if "FROM dbo.Climatologies WHERE" in sql]
+        self.assertEqual(len(clim_calls), 1)
+        self.assertIn("Name=" + hex_clim, clim_calls[0])
+        self.assertNotIn("Name=N'气象参考甲'", clim_calls[0])
+
 
 class TestSeedFailClosed(unittest.TestCase):
     def test_zero_analysis_case_is_precondition_with_probes(self):
