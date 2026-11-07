@@ -361,7 +361,10 @@ def main(argv: list[str] | None = None) -> int:
     # 缺省前置检查（复审 P2-4）：环境变量与 CLI 都没给时给出清晰指引，而不是报样本缺失
     if not args.samples_dir and not args.zip:
         raise SystemExit("未提供市场样本压缩包：请用 --zip 指定，或设置环境变量 WT_SAMPLE_ZIP")
-    needs_bak = (not args.skip_build) or not args.out_dir or not args.vault_root
+    # 复审 P3-D1：--conversion-only 只跑阶段 A，只有 out_dir 缺省时才回落到 bak_dir；
+    # 其它模式才需要 bak_dir（建副本库或推默认 vault 根）。
+    needs_bak = not args.out_dir or (
+        not args.conversion_only and (not args.skip_build or not args.vault_root))
     if args.bak_dir is None and needs_bak:
         raise SystemExit("未提供备份/副本工作目录：请用 --bak-dir 指定，"
                          "或设置环境变量 WT_VERIFY_BAK_DIR")
