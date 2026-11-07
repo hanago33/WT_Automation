@@ -17,7 +17,8 @@ import mup_pcm as pcm
 import mup_weather_import as mw
 
 HAS_POWERSHELL = shutil.which("powershell") is not None
-GOLD_M1 = Path(r"H:\Rea\rea-main\99_synthesis\_seed_cid_work\blob_analysis\sample_pcm.bin")
+# Optional byte-exact production sample; supplied by the test environment.
+GOLD_M1 = Path(os.environ["MUP_PCM_GOLD_M1"]) if os.environ.get("MUP_PCM_GOLD_M1") else None
 
 
 class TestPointRules(unittest.TestCase):
@@ -83,7 +84,7 @@ class TestPointRules(unittest.TestCase):
 @unittest.skipUnless(HAS_POWERSHELL, "Windows PowerShell/.NET DataSet host unavailable")
 class TestPowerShellIntegration(unittest.TestCase):
     def test_mast_gold_blob_is_byte_exact(self):
-        if not GOLD_M1.is_file():
+        if GOLD_M1 is None or not GOLD_M1.is_file():
             self.skipTest("production M1 gold blob unavailable")
         eid = "56535ecb-5526-4da8-94d0-23c73afa782e"
         elem = pcm.ElementPcm(eid, "M1", "mast", pcm.build_element_points(
