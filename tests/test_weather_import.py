@@ -1,6 +1,7 @@
 # encoding: utf-8
 """mup_weather_import 纯函数测试（不写库、不起 C# 宿主）。"""
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mup_weather_import as w
+import mup_tim_convert
 
 
 class TestWeatherImportUnit(unittest.TestCase):
@@ -359,19 +361,259 @@ class TestSqlTextSharedBatchB(unittest.TestCase):
                       % "样例气象".encode("utf-16-le").hex().upper(), sql)
 
     def test_chinese_tim_display_name_uses_hex_in_plan(self):
+        # G4 修正后 Files.DisplayName 对齐金样口径 = <TimeSeries Id>.tim（ASCII）；
+        # 中文名不再出现在 Files 行，Climatologies.Name 的 hex 口径由上面用例覆盖。
+        # 注意 .tim 字节必须是真实内部格式（0x0B 前缀 + BinaryWriter 字符串流）。
+        import mup_tim_convert
         with tempfile.TemporaryDirectory() as tmp:
             tim = Path(tmp) / "样例时序.tim"
-            tim.write_bytes(b"VERSION2.0\n*630822816000000000;44$1;92$1;\n")
+            tim.write_bytes(mup_tim_convert.render_tim(
+                [(630822816000000000, [(44, "1"), (92, "1")])]))
             spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=10)
-            hex_name = ("CONVERT(nvarchar(max), 0x%s)"
-                        % "样例时序.tim".encode("utf-16-le").hex().upper())
             with unittest.mock.patch.object(w, "_query_rows", return_value=[]), \
                     unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
                 res = w.build_plan(spec, w.SourceFiles(tim=tim),
                                    w.MatrixBlobs(turb=b"ab"), "MUPLocalDb_zh_verify")
             self.assertTrue(res.ok, res.message)
             self.assertIn("INSERT INTO dbo.Files", res.data["plan_obj"].sql)
-            self.assertIn(hex_name, res.data["plan_obj"].sql)
+            # 金样口径：DisplayName 与 Path 同名 = <TimeSeries Id>.tim
+            plan = res.data["plan_obj"]
+            m = re.search(r"N'([0-9a-f-]{36})\.tim'", plan.sql)
+            self.assertIsNotNone(m)
+            self.assertEqual(m.group(1) + ".tim", plan.ts_id + ".tim")
+            self.assertNotIn("样例时序", plan.sql)
+
+
+class TestMultiHeightWriter(unittest.TestCase):
+    """G2 多高度：层位表、每层一套子树、FK 对位、回滚覆盖、单层 SQL 形状不变。"""
+
+    def _spec(self, **kw):
+        base = dict(name="塔A", latitude=46.3, longitude=129.7, elevation=101, height=50.0)
+        base.update(kw)
+        return w.MastSpec(**base)
+
+    @staticmethod
+    def _files_with_tim(tmp, records, name="a.tim"):
+        p = Path(tmp) / name
+        p.write_bytes(mup_tim_convert.render_tim(records))
+        return w.SourceFiles(tim=p)
+
+    def test_heights_property_dedups_keeping_order(self):
+        spec = self._spec(height=50.0, extra_heights=[100.0, 50.0, 10.0])
+        self.assertEqual(spec.heights, [50.0, 100.0, 10.0])
+
+    def test_validate_rejects_nonpositive_extra_height(self):
+        spec = self._spec(height=50.0, extra_heights=[0.0, -3])
+        issues = spec.validate()
+        self.assertEqual([i.code for i in issues].count(w.ImportCode.INPUT), 2)
+        self.assertTrue(all("高度必须为正数" in i.message for i in issues))
+
+    def test_multi_plan_one_rowset_per_height(self):
+        from datetime import datetime, timedelta
+        with tempfile.TemporaryDirectory() as tmp:
+            f50 = self._files_with_tim(tmp, [(630822816000000000, [(44, "3.2"), (92, "100")])])
+            spec = self._spec(height=50.0, extra_heights=[100.0])
+            blobs = {50.0: w.MatrixBlobs(turb=b"t5", tisd=b"d5", freq=b"f5", percentages=b"p5"),
+                     100.0: w.MatrixBlobs(turb=b"t10")}
+            files = {50.0: f50, 100.0: w.SourceFiles()}
+            with unittest.mock.patch.object(w, "_query_rows", return_value=[]), \
+                    unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+                res = w.build_plan_multi(spec, files, blobs, "MUPLocalDb_zh_verify")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        sql = plan.sql
+        self.assertEqual(sql.count("INSERT INTO dbo.Climatologies"), 1)
+        self.assertEqual(sql.count("INSERT INTO dbo.ClimatologyHeights"), 2)
+        self.assertEqual(sql.count("INSERT INTO dbo.ClimatologyStabilities"), 1)
+        self.assertEqual(sql.count("INSERT INTO dbo.ClimatologyFrequenciesContainers"), 1)
+        self.assertEqual(sql.count("INSERT INTO dbo.ClimatologyTurbulences"), 2)
+        self.assertEqual(sql.count("INSERT INTO dbo.ClimatologyTurbulenceStandardDeviations"), 1)
+        self.assertEqual(sql.count("INSERT INTO dbo.ClimatologyTimeSeries"), 1)
+        self.assertEqual(sql.count("INSERT INTO dbo.Files"), 1)
+        # 子树矩阵对位：turb@50 = b"t5"（0x7435），turb@100 = b"t10"（0x743130）
+        hp50 = next(h for h in plan.height_plans if h.height == 50.0)
+        hp100 = next(h for h in plan.height_plans if h.height == 100.0)
+        self.assertIn("0x7435,NULL," + w._sql_literal(hp50.height_id) + ");", sql)
+        self.assertIn("0x743130,NULL," + w._sql_literal(hp100.height_id) + ");", sql)
+        self.assertNotIn("0x7435,NULL," + w._sql_literal(hp100.height_id) + ");", sql)
+        # CreatedFromTimeSeries=0（矩阵来自 TI/TISD 文件导入，金样 C1831 口径）
+        self.assertIn(",0,0x", sql)
+        # DisplayName 金样口径
+        self.assertEqual(re.search(r"N'([0-9a-f-]{36})\.tim'", sql).group(1) + ".tim",
+                         hp50.ts_id + ".tim")
+        # period = 各层 .tim 首末并集
+        self.assertEqual(plan.period_begin,
+                         datetime(1, 1, 1) + timedelta(microseconds=630822816000000000 // 10))
+        # 回滚覆盖两层全部行
+        self.assertEqual(plan.rollback_sql.count("DELETE FROM dbo.ClimatologyHeights"), 2)
+        self.assertEqual(plan.rollback_sql.count("DELETE FROM dbo.Files"), 1)
+        self.assertIn(w._sql_literal(plan.climatology_id), plan.rollback_sql)
+
+    def test_multi_plan_fails_closed_when_a_height_has_no_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self._spec(height=50.0, extra_heights=[100.0])
+            blobs = {50.0: w.MatrixBlobs(turb=b"t")}
+            files = {50.0: w.SourceFiles()}          # 100 层完全缺条目
+            with unittest.mock.patch.object(w, "_query_rows", return_value=[]), \
+                    unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+                res = w.build_plan_multi(spec, files, blobs, "MUPLocalDb_zh_verify")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, w.ImportCode.INPUT)
+        self.assertIn("100", res.message)
+
+    def test_multi_plan_name_conflict(self):
+        spec = self._spec()
+        blobs = {50.0: w.MatrixBlobs(turb=b"t")}
+        files = {50.0: w.SourceFiles()}
+        with unittest.mock.patch.object(w, "_query_rows", return_value=[["exists"]]), \
+                unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+            res = w.build_plan_multi(spec, files, blobs, "MUPLocalDb_zh_verify")
+        self.assertEqual(res.code, w.ImportCode.CONFLICT)
+
+    def test_apply_plan_multi_writes_all_vault_files(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as vault:
+            f50 = self._files_with_tim(tmp, [(630822816000000000, [(44, "1")])], "h50.tim")
+            f100 = self._files_with_tim(tmp, [(630822822000000000, [(44, "2")])], "h100.tim")
+            spec = self._spec(height=50.0, extra_heights=[100.0])
+            blobs = {50.0: w.MatrixBlobs(turb=b"t5"), 100.0: w.MatrixBlobs(turb=b"t10")}
+            files = {50.0: f50, 100.0: f100}
+            with unittest.mock.patch.object(w, "_query_rows", return_value=[]), \
+                    unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+                res = w.build_plan_multi(spec, files, blobs, "MUPLocalDb_zc_test")
+            plan = res.data["plan_obj"]
+            ok = w.ImportResult(True, w.ImportCode.OK, "ok")
+            with unittest.mock.patch.object(w, "_run_sql", return_value=(True, "", "")), \
+                    unittest.mock.patch.object(w, "_verify_multi", return_value=ok) as vm:
+                applied = w.apply_plan("MUPLocalDb_zc_test", plan, Path(vault))
+            self.assertTrue(applied.ok, applied.message)
+            vm.assert_called_once()
+            written = sorted(Path(p) for p in applied_ok_paths(plan, Path(vault)))
+            self.assertEqual(len(written), 2)
+            for hp in plan.height_plans:
+                target = Path(vault) / hp.vault_rel_path
+                self.assertTrue(target.is_file())
+                self.assertEqual(target.read_bytes(), hp.tim_bytes)
+            # 独立断言 verify 收到的 vault_root 透传正确
+            self.assertEqual(vm.call_args.args[2], Path(vault))
+
+    def test_verify_multi_catches_missing_second_height(self):
+        from datetime import datetime
+        with tempfile.TemporaryDirectory() as tmp:
+            f50 = self._files_with_tim(tmp, [(630822816000000000, [(44, "1")])])
+            spec = self._spec(height=50.0, extra_heights=[100.0])
+            blobs = {50.0: w.MatrixBlobs(turb=b"t5"), 100.0: w.MatrixBlobs(turb=b"t10")}
+            files = {50.0: f50, 100.0: w.SourceFiles()}
+            with unittest.mock.patch.object(w, "_query_rows", return_value=[]), \
+                    unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+                plan = w.build_plan_multi(spec, files, blobs, "MUPLocalDb_zh_verify").data["plan_obj"]
+            # 第二层 height 行缺失：除 climatology 外全部为 0
+            names = ["climatology"]
+            for _ in plan.height_plans:
+                names += ["height", "turbulence", "turbulence_std", "stability",
+                          "freq_container", "timeseries", "files"]
+            vals = [1] + [0] * (len(names) - 1)
+            vals += [0] * (3 * len(plan.height_plans))
+            with unittest.mock.patch.object(w, "_query_rows", return_value=[[str(v) for v in vals]]):
+                res = w._verify_multi("MUPLocalDb_zh_verify", plan)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, w.ImportCode.VERIFY)
+        self.assertIn("h50.height", res.message)
+
+    def test_single_height_run_rejects_manual_tim_with_extra_heights(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim = Path(tmp) / "a.tim"
+            tim.write_bytes(mup_tim_convert.render_tim([(630822816000000000, [(44, "1")])]))
+            spec = self._spec(height=50.0, extra_heights=[100.0])
+            res = w.run(spec, w.SourceFiles(tim=tim), "MUPLocalDb_zh_verify", apply=False,
+                        out_dir=Path(tmp) / "out")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, w.ImportCode.INPUT)
+        self.assertIn("mast-txt", res.message)
+
+
+class TestMastTxtOrchestration(unittest.TestCase):
+    """--mast-txt 编排（G1）：转换注入、来源冲突、高度对位、XML 高度读取。"""
+
+    XML_2H = """<?xml version="1.0"?>
+<XMLSettings>
+  <Separator>4</Separator> <HeaderLineNumber>5</HeaderLineNumber> <FirstDataLineNumber>6</FirstDataLineNumber>
+  <SelectedEncoding>US-ASCII</SelectedEncoding> <DoesDateAndTimeShareColumn>true</DoesDateAndTimeShareColumn>
+  <DefaultHeight>50</DefaultHeight> <DateTimeFormat>yyyy/MM/dd HH:mm</DateTimeFormat>
+  <Columns>
+    <ColumnsSettings><Header>Date/Time</Header><DataSens>107</DataSens><Height /></ColumnsSettings>
+    <ColumnsSettings><Header>Anem_50m_Avg [m/s]</Header><DataSens>44</DataSens><Height>50</Height></ColumnsSettings>
+    <ColumnsSettings><Header>Vane_50m_Avg [Deg]</Header><DataSens>92</DataSens><Height>50</Height></ColumnsSettings>
+    <ColumnsSettings><Header>Anem_100m_Avg [m/s]</Header><DataSens>44</DataSens><Height>100</Height></ColumnsSettings>
+    <ColumnsSettings><Header>_</Header><DataSens>0</DataSens><Height /></ColumnsSettings>
+  </Columns>
+</XMLSettings>"""
+
+    TXT_2H = ("Created by Windographer\r\n\r\nLatitude = N 46.3\r\n\r\n"
+              "Date/Time\tAnem_50m_Avg [m/s]\tVane_50m_Avg [Deg]\tAnem_100m_Avg [m/s]\t\r\n"
+              "2023/04/02 00:00\t3.991\t122.6\t5.111\t\r\n"
+              "2023/04/02 00:10\t3.532\t113.6\t5.222\t\r\n")
+
+    def _write(self, tmp):
+        txt = Path(tmp) / "mast-tim.txt"
+        txt.write_text(self.TXT_2H, encoding="ascii", newline="")
+        xml = Path(tmp) / "cfg.xml"
+        xml.write_text(self.XML_2H, encoding="utf-8")
+        return txt, xml
+
+    def test_mast_txt_conflicts_with_tim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt, xml = self._write(tmp)
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50)
+            res = w.run(spec, w.SourceFiles(tim=Path(tmp) / "a.tim"), "MUPLocalDb_zh_verify",
+                        apply=False, out_dir=Path(tmp) / "out",
+                        mast_txt=str(txt), config_xml=str(xml))
+        self.assertEqual(res.code, w.ImportCode.INPUT)
+        self.assertIn("冲突", res.message)
+
+    def test_mast_txt_xml_height_set_must_match_heights(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt, xml = self._write(tmp)
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50,
+                              extra_heights=[80.0])   # XML 组是 50/100 → 不一致
+            res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=False,
+                        out_dir=Path(tmp) / "out", mast_txt=str(txt), config_xml=str(xml))
+        self.assertEqual(res.code, w.ImportCode.INPUT)
+        self.assertIn("不一致", res.message)
+
+    def test_mast_txt_height_count_mismatch_without_xml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt, _xml = self._write(tmp)
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50)
+            # 无 XML：组高度来自表头记号（50/100 两个），给 1 个 --height → 数量不一致
+            res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=False,
+                        out_dir=Path(tmp) / "out", mast_txt=str(txt))
+        self.assertEqual(res.code, w.ImportCode.INPUT)
+        self.assertIn("数量不一致", res.message)
+
+    def test_mast_txt_converts_then_fails_closed_on_vault_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt, xml = self._write(tmp)
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50,
+                              extra_heights=[100.0])
+            res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=True,
+                        out_dir=Path(tmp) / "out", mast_txt=str(txt), config_xml=str(xml))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, w.ImportCode.DB_GUARD)
+        self.assertIn("--vault-root", res.message)
+
+    def test_heights_from_config_xml_reads_column_heights_then_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _txt, xml = self._write(tmp)
+            self.assertEqual(w.heights_from_config_xml(xml), [50.0, 100.0])
+            default_only = Path(tmp) / "default.xml"
+            default_only.write_text(self.XML_2H.replace("<Height>50</Height>", "<Height />")
+                                    .replace("<Height>100</Height>", "<Height />"), encoding="utf-8")
+            self.assertEqual(w.heights_from_config_xml(default_only), [50.0])
+
+
+def applied_ok_paths(plan, vault_root):
+    return [vault_root / hp.vault_rel_path for hp in plan.height_plans
+            if (vault_root / hp.vault_rel_path).is_file()]
 
 
 if __name__ == "__main__":

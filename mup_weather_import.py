@@ -10,6 +10,12 @@
       -> 三块矩阵字节（风频 / 湍流 / 湍流标准差）
       -> 8 表子树写入（Climatologies / Heights / Stabilities / Freq / Turb / TISD / TimeSeries / Files）
 
+2026-11-08 扩展（G1+G2+G4，取证见 99_synthesis/2026-11-08-tim-convert-multiheight-zcode.md）
+  · --mast-txt：Windographer *-tim.txt 自动经 mup_tim_convert 转成内部 .tim 再落库（临时目录 finally 清理）。
+  · --height 可重复：多高度每层一套 Heights/Stabilities/Freq/Turb/TISD/TimeSeries/Files；
+    C# 宿主 PS_SCRIPT_MULTI 按高度循环，一次 ImportTimeSeriesAsync 塞 N 层。单高度旧路径冻结不动。
+  · Files.DisplayName 改为金样口径 <TimeSeries Id>.tim；CreatedFromTimeSeries 按来源（TI/TISD 文件导入=0）。
+
 红线
 ----
   · 默认 dry-run：只算、只产出 plan.json / *.bin / *.sql，不写库、不写 Vault。
@@ -30,7 +36,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -48,8 +53,13 @@ __all__ = [
     "SourceFiles",
     "MatrixBlobs",
     "WritePlan",
+    "HeightPlan",
+    "MultiWritePlan",
     "build_plan",
+    "build_plan_multi",
     "compute_matrices",
+    "compute_matrices_multi",
+    "heights_from_config_xml",
     "run",
     "main",
 ]
@@ -145,9 +155,21 @@ class MastSpec:
     longitude: float
     elevation: float
     height: float
+    # G2 多高度：height 是主高度（兼容旧调用方），extra_heights 是其余各层；
+    # ``heights`` 属性 = 去重后的完整层位表（保持输入顺序）。
+    extra_heights: list[float] = field(default_factory=list)
     access_level: int = 2
     owner_id: Optional[str] = None
     description: str = ""
+
+    @property
+    def heights(self) -> list[float]:
+        out: list[float] = []
+        for value in [self.height, *self.extra_heights]:
+            hv = float(value)
+            if hv not in out:
+                out.append(hv)
+        return out
 
     def validate(self) -> list[ImportIssue]:
         issues: list[ImportIssue] = []
@@ -157,8 +179,11 @@ class MastSpec:
             issues.append(ImportIssue(ImportCode.INPUT, "纬度超出 [-90,90]"))
         if not (-180.0 <= float(self.longitude) <= 180.0):
             issues.append(ImportIssue(ImportCode.INPUT, "经度超出 [-180,180]"))
-        if float(self.height) <= 0:
-            issues.append(ImportIssue(ImportCode.INPUT, "高度必须为正数"))
+        if not self.heights:
+            issues.append(ImportIssue(ImportCode.INPUT, "至少需要一个测量高度"))
+        for idx, h in enumerate(self.heights):
+            if float(h) <= 0:
+                issues.append(ImportIssue(ImportCode.INPUT, "高度必须为正数（第 %d 层: %g）" % (idx + 1, h)))
         if int(self.access_level) not in (0, 1, 2):
             issues.append(ImportIssue(ImportCode.INPUT, "访问级别只能是 0/1/2"))
         return issues
@@ -446,8 +471,7 @@ def _resolve_vault_root(explicit: Optional[str]) -> Path:
 
 
 # --- C# 宿主 ----------------------------------------------------------------
-PS_SCRIPT = r'''
-$ErrorActionPreference = 'Continue'
+PS_SCRIPT = r'''$ErrorActionPreference = 'Continue'
 $mup = $env:MUP_DIR
 $work = $env:WORK_DIR
 $out = $env:OUT_DIR
@@ -542,6 +566,126 @@ try {
 '''
 
 
+# 多高度版宿主（G2）：一次进程里建 N 层塔，逐高度读 .tim 塞 dict，一次
+# ImportTimeSeriesAsync(mast, heights, dict)，再逐高度 FillStatistics / 导 TI/TISD。
+# 键名带高度序号后缀（TIM_COUNT_i / FREQ_STATUS_i / …），制品落 freq_i.bin 等。
+PS_SCRIPT_MULTI = r'''
+$ErrorActionPreference = 'Continue'
+$mup = $env:MUP_DIR
+$work = $env:WORK_DIR
+$out = $env:OUT_DIR
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+[AppDomain]::CurrentDomain.SetData('APPBASE', ($work.TrimEnd([char]92) + [char]92))
+Get-ChildItem $mup -Filter *.dll |
+  Where-Object { $_.Name -match '^(MTD|MUP|MBA|DAS|Meteodyn|HPC|EntityFramework)' } |
+  ForEach-Object { try { [void][Reflection.Assembly]::LoadFrom($_.FullName) } catch {} }
+
+$lines = New-Object System.Collections.Generic.List[string]
+function Emit($k, $v) { $lines.Add([string]$k + "=" + [string]$v) }
+function DumpBin($path, $tsv) {
+  try {
+    $bf = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
+    $fs = [IO.File]::OpenRead($path); $ds = $bf.Deserialize($fs); $fs.Close()
+    $t = $ds.Tables[0]
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($r in $t.Rows) { [void]$sb.AppendLine($r[0].ToString() + [char]9 + $r[1].ToString() + [char]9 + $r[2].ToString()) }
+    [IO.File]::WriteAllText($tsv, $sb.ToString(), [Text.Encoding]::UTF8)
+    Emit ($tsv + "_ROWS") $t.Rows.Count
+  } catch { Emit ($tsv + "_ERROR") $_.Exception.Message }
+}
+
+try {
+  $rd = New-Object 'MTD.Climatology.Services.Importer.MTDClimatologyReadFileService'
+  $imp = New-Object 'MTD.Climatology.Services.Importer.MTDClimatologyImporterService'
+  $mast = New-Object 'MTD.Climatology.Model.MTDClimatologyMast'($env:MAST_NAME, [double]$env:ELEV)
+  $hs = $env:MAST_HEIGHTS -split ';'
+  for ($i = 0; $i -lt $hs.Count; $i++) {
+    $h = New-Object 'MTD.Climatology.Model.MTDClimatologyHeight'([double]$hs[$i])
+    [void]$mast.Heights.Add($h)
+  }
+
+  # --- 时序：逐高度读内部 .tim，一次 ImportTimeSeriesAsync(mast, heights, dict)
+  $open = [Type]'MTDTemplate.MTDTimeSeriesStorage`1'
+  $closed = $open.MakeGenericType([Type]'MTD.Climatology.Model.MTDClimatologyTimeSeriesValues')
+  $dictOpen = [Type]'System.Collections.Generic.Dictionary`2'
+  $dictT = $dictOpen.MakeGenericType([Type]'System.String', $closed)
+  $dict = [Activator]::CreateInstance($dictT)
+  $timHeights = New-Object 'System.Collections.Generic.List[double]'
+  for ($i = 0; $i -lt $hs.Count; $i++) {
+    $tim = [Environment]::GetEnvironmentVariable(('IN_TIM_' + $i))
+    if (-not $tim) { continue }
+    try {
+      $f = New-Object 'MTD.File.Model.Other.MTDFileTimeSeriesData'($tim)
+      $rwT = [Type]'MTD.Climatology.File.Services.MTDClimatologyTimeSeriesFileReaderWriter'
+      $src = $rwT::ReadTimeSeriesDataFrom($f.PSObject.BaseObject)
+      Emit ('TIM_COUNT_' + $i) $src.Count
+      $dates = $src.GetAllStoredDates()
+      $dst = [Activator]::CreateInstance($closed)
+      foreach ($d in $dates) {
+        $v = $src.GetValue($d)
+        [void]$dst.InsertValue($d, (New-Object 'MTD.Climatology.Model.MTDClimatologyTimeSeriesValues'($v)))
+      }
+      $dict.Add([string][double]$hs[$i], $dst)
+      [void]$timHeights.Add([double]$hs[$i])
+    } catch { Emit ('TIM_ERROR_' + $i) $_.Exception.Message }
+  }
+  if ($timHeights.Count -gt 0) {
+    $mi = $imp.GetType().GetMethod('ImportTimeSeriesAsync')
+    [void]$mi.Invoke($imp.PSObject.BaseObject, [object[]]@($mast.PSObject.BaseObject, $timHeights.PSObject.BaseObject, $dict.PSObject.BaseObject)).GetAwaiter().GetResult()
+  }
+
+  # --- 风频：逐高度 FillStatisticsFromTimeSeries（本机内存不足时 FAIL→warn）
+  for ($i = 0; $i -lt $hs.Count; $i++) {
+    if (-not [Environment]::GetEnvironmentVariable(('IN_TIM_' + $i))) { continue }
+    try {
+      $svc = New-Object 'MTD.Climatology.Services.MTDClimatologyServices'
+      $cand = $svc.GetType().GetMethods() | Where-Object { $_.Name -eq 'FillStatisticsFromTimeSeries' -and $_.GetParameters().Count -eq 6 -and $_.GetParameters()[0].ParameterType.Name -eq 'MTDClimatologyObject' }
+      [void]$cand[0].Invoke($svc.PSObject.BaseObject, [object[]]@($mast.PSObject.BaseObject, [double]$hs[$i], [int]16, [single]1.0, [single]40.0, [single]1.0))
+      $H = $mast.Heights | Where-Object { $_.Meter -eq [double]$hs[$i] } | Select-Object -First 1
+      if ($H -and $H.HasStatistics) {
+        $fc = $H.Statistics[0].FrequenciesContainer
+        $pf = Join-Path $out ('freq_' + $i + '.bin'); [IO.File]::WriteAllBytes($pf, $fc.PersistedOccurrencyMatrix)
+        $pp = Join-Path $out ('pct_' + $i + '.bin'); [IO.File]::WriteAllBytes($pp, $fc.PersistedPercentagesOfWindFrequencyPerDirection)
+        Emit ('FREQ_STATUS_' + $i) 'OK'; Emit ('FREQ_LEN_' + $i) (Get-Item $pf).Length; Emit ('PCT_LEN_' + $i) (Get-Item $pp).Length
+        DumpBin $pf (Join-Path $out ('freq_' + $i + '_rows.tsv'))
+      } else { Emit ('FREQ_STATUS_' + $i) 'FAIL'; Emit ('FREQ_ERROR_' + $i) 'no statistics after FillStatistics' }
+    } catch { Emit ('FREQ_STATUS_' + $i) 'FAIL'; Emit ('FREQ_ERROR_' + $i) $_.Exception.Message }
+  }
+
+  # --- TI / TISD：逐高度导入统计表并落矩阵字节
+  for ($i = 0; $i -lt $hs.Count; $i++) {
+    $H = $mast.Heights | Where-Object { $_.Meter -eq [double]$hs[$i] } | Select-Object -First 1
+    $ti = [Environment]::GetEnvironmentVariable(('IN_TI_' + $i))
+    if ($ti) {
+      try {
+        $c = $rd.ReadTurbulenceTableFileAsync($ti).GetAwaiter().GetResult()
+        $m = $imp.GetType().GetMethod('ImportTurbulenceIntensityTableAsync')
+        [void]$m.Invoke($imp.PSObject.BaseObject, [object[]]@($mast.PSObject.BaseObject, $c.PSObject.BaseObject, [double]$hs[$i])).GetAwaiter().GetResult()
+        $p = Join-Path $out ('turb_' + $i + '.bin')
+        [IO.File]::WriteAllBytes($p, $H.Turbulence.PersistedTurbulenceMatrix)
+        Emit ('TURB_STATUS_' + $i) 'OK'; Emit ('TURB_LEN_' + $i) (Get-Item $p).Length
+        DumpBin $p (Join-Path $out ('turb_' + $i + '_rows.tsv'))
+      } catch { Emit ('TURB_STATUS_' + $i) 'FAIL'; Emit ('TURB_ERROR_' + $i) $_.Exception.Message }
+    }
+    $tisd = [Environment]::GetEnvironmentVariable(('IN_TISD_' + $i))
+    if ($tisd) {
+      try {
+        $c2 = $rd.ReadStandardDeviationOfTurbulenceTableFileAsync($tisd).GetAwaiter().GetResult()
+        $m2 = $imp.GetType().GetMethod('ImportTurbulenceStandardDeviationTableAsync')
+        [void]$m2.Invoke($imp.PSObject.BaseObject, [object[]]@($mast.PSObject.BaseObject, [double]$hs[$i], $c2.PSObject.BaseObject)).GetAwaiter().GetResult()
+        $p2 = Join-Path $out ('tisd_' + $i + '.bin')
+        [IO.File]::WriteAllBytes($p2, $H.TurbulenceStandardDeviation.PersistedTurbulenceStandardDeviationMatrix)
+        Emit ('TISD_STATUS_' + $i) 'OK'; Emit ('TISD_LEN_' + $i) (Get-Item $p2).Length
+        DumpBin $p2 (Join-Path $out ('tisd_' + $i + '_rows.tsv'))
+      } catch { Emit ('TISD_STATUS_' + $i) 'FAIL'; Emit ('TISD_ERROR_' + $i) $_.Exception.Message }
+    }
+  }
+  Emit 'STATUS' 'OK'
+} catch { Emit 'STATUS' 'FAIL'; Emit 'ERROR' $_.Exception.Message }
+[IO.File]::WriteAllLines((Join-Path $out 'result.txt'), $lines, [Text.Encoding]::UTF8)
+'''
+
+
 def _parse_kv(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path.is_file():
@@ -555,7 +699,7 @@ def _parse_kv(path: Path) -> dict[str, str]:
 
 def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
                      mup_dir: str = MUP_DIR_DEFAULT, timeout: int = 600) -> ImportResult:
-    """调用 MUP C# 服务，产出三块矩阵字节（纯内存，不落库）。"""
+    """调用 MUP C# 服务，产出三块矩阵字节（纯内存，不落库）。单高度旧路径（冻结）。"""
     issues = spec.validate() + files.validate()
     if issues:
         return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
@@ -610,6 +754,85 @@ def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
     return ImportResult(True, ImportCode.OK, "矩阵计算完成", data=data)
 
 
+def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFiles],
+                           work_dir: Path, mup_dir: str = MUP_DIR_DEFAULT,
+                           timeout: int = 600) -> ImportResult:
+    """多高度 C# 宿主：一次进程建 N 层塔，逐高度出矩阵（G2）。"""
+    heights = list(files_by_height.keys())
+    issues = spec.validate()
+    for h in heights:
+        issues += files_by_height[h].validate()
+    if issues:
+        return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = work_dir / "artifacts"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ps1 = work_dir / "mup_weather_compute_multi.ps1"
+    ps1.write_text(PS_SCRIPT_MULTI, encoding="utf-8")
+
+    env = os.environ.copy()
+    env.update({
+        "MUP_DIR": mup_dir,
+        "WORK_DIR": str(work_dir),
+        "OUT_DIR": str(out_dir),
+        "MAST_NAME": spec.name,
+        "ELEV": str(spec.elevation),
+        "MAST_HEIGHTS": ";".join("%g" % h for h in heights),
+    })
+    for i, h in enumerate(heights):
+        files = files_by_height[h]
+        env["IN_TIM_%d" % i] = str(files.tim or "")
+        env["IN_TI_%d" % i] = str(files.ti or "")
+        env["IN_TISD_%d" % i] = str(files.tisd or "")
+    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
+    try:
+        proc = subprocess.run(command, capture_output=True, timeout=timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ImportResult(False, ImportCode.COMPUTE, f"C# 宿主执行失败: {exc}")
+
+    kv = _parse_kv(out_dir / "result.txt")
+    if kv.get("STATUS") != "OK":
+        return ImportResult(
+            False, ImportCode.COMPUTE,
+            kv.get("ERROR") or "C# 宿主未返回 STATUS=OK",
+            data={"returncode": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace")[-2000:]},
+        )
+
+    blobs_by_height: dict[float, MatrixBlobs] = {}
+    blobs_meta: dict[float, dict] = {}
+    warnings: list[str] = []
+    for i, h in enumerate(heights):
+        blobs = MatrixBlobs(tim_count=int(kv.get("TIM_COUNT_%d" % i) or 0))
+        for key, name in (("turb_%d.bin" % i, "turb"), ("tisd_%d.bin" % i, "tisd"),
+                          ("freq_%d.bin" % i, "freq"), ("pct_%d.bin" % i, "percentages")):
+            p = out_dir / key
+            if p.is_file() and p.stat().st_size > 0:
+                setattr(blobs, name, p.read_bytes())
+        if kv.get("FREQ_STATUS_%d" % i) != "OK":
+            msg = kv.get("FREQ_ERROR_%d" % i) or "unavailable"
+            blobs.warnings.append("freq@%g: %s" % (h, msg))
+            warnings.append("freq@%g: %s" % (h, msg))
+        if kv.get("TIM_ERROR_%d" % i):
+            blobs.warnings.append("tim@%g: %s" % (h, kv["TIM_ERROR_%d" % i]))
+            warnings.append("tim@%g: %s" % (h, kv["TIM_ERROR_%d" % i]))
+        if kv.get("TURB_STATUS_%d" % i) == "FAIL":
+            blobs.warnings.append("turb@%g: %s" % (h, kv.get("TURB_ERROR_%d" % i) or "failed"))
+            warnings.append("turb@%g: %s" % (h, kv.get("TURB_ERROR_%d" % i) or "failed"))
+        if kv.get("TISD_STATUS_%d" % i) == "FAIL":
+            blobs.warnings.append("tisd@%g: %s" % (h, kv.get("TISD_ERROR_%d" % i) or "failed"))
+            warnings.append("tisd@%g: %s" % (h, kv.get("TISD_ERROR_%d" % i) or "failed"))
+        blobs_by_height[h] = blobs
+        blobs_meta[h] = blobs.to_meta()
+
+    data = {"blobs_by_height": blobs_meta, "blob_objects": blobs_by_height, "heights": heights}
+    data["artifacts"] = str(out_dir)
+    data["kv"] = {k: v for k, v in kv.items()
+                  if k.endswith("_STATUS") or k.startswith("TIM_COUNT")}
+    data["warnings"] = warnings
+    return ImportResult(True, ImportCode.OK, "矩阵计算完成（%d 个高度）" % len(heights), data=data)
+
+
 # --- 计划与写入 -------------------------------------------------------------
 @dataclass
 class WritePlan:
@@ -649,30 +872,24 @@ class WritePlan:
 
 
 def _parse_tim_span(tim_path: Path) -> tuple[datetime, datetime]:
-    """从 MUP 内部 .tim 解析首末时间（ticks -> datetime）。"""
-    first = last = None
-    with open(tim_path, "r", encoding="latin1", errors="ignore") as fh:
-        for line in fh:
-            # 记录行形如  *<ticks>;44$..;92$..;   标记可能是 * ( & 等
-            match = re.match(r"[^0-9]*(\d+);", line)
-            if not match:
-                continue
-            try:
-                ticks = int(match.group(1))
-            except ValueError:
-                continue
-            dt = datetime(1, 1, 1) + _timedelta_from_ticks(ticks)
-            if first is None:
-                first = dt
-            last = dt
-    if first is None or last is None:
+    """从 MUP 内部 .tim 解析首末时间（ticks -> datetime）。
+
+    用 mup_tim_convert.parse_tim 的权威解析（BinaryWriter 7-bit 长度前缀）：
+    旧的正则 ``[^0-9]*(\\d+);`` 在「长度前缀字节恰好落在 '0'..'9'」（记录长
+    49..57 字符，多通道时完全可能）时会把前缀数字并进 ticks，得到 1.x 倍的错值。
+    """
+    import mup_tim_convert
+    try:
+        records = mup_tim_convert.parse_tim(Path(tim_path).read_bytes())
+    except mup_tim_convert.ConvertError as exc:
+        raise ValueError("tim 解析失败: %s" % exc.message) from exc
+    if not records:
         raise ValueError("tim 中没有可解析的时间戳")
-    return first, last
-
-
-def _timedelta_from_ticks(ticks: int) -> Any:
     from datetime import timedelta
-    return timedelta(microseconds=ticks // 10)
+    epoch = datetime(1, 1, 1)
+    first = epoch + timedelta(microseconds=records[0][0] // 10)
+    last = epoch + timedelta(microseconds=records[-1][0] // 10)
+    return first, last
 
 
 def _pick_owner(db: str, explicit: Optional[str]) -> tuple[Optional[str], str]:
@@ -770,13 +987,16 @@ def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,
             "INSERT INTO dbo.ClimatologyTimeSeries (Id,ClimatologyHeight_CorrectedTimeSeries_Id,"
             f"ClimatologyHeight_TimeSeries_Id) VALUES ({_sql_literal(tsid)},NULL,{_sql_literal(hid)});"
         )
+        # DisplayName 对齐金样口径：GUI 落库的时序文件 DisplayName 与 Path 同名，
+        # 都是 <TimeSeries Id>.tim（生产金样 C1831/testMESO 实测，2026-11-05 报告 §2.2）；
+        # 旧实现写原始文件名，属 G4 修正。
         stmts.append(
             "INSERT INTO dbo.Files (Id,Path,RemoteStatus,Hash,Size,OfflineTimeStampStr,TimeStampStr,"
             "WktProjection,IsFromPostCFD,Discriminator,CustomLocation_Id,ParentFile_Id,DisplayName,"
             "ClimatologyTimeSeries_Id) VALUES ("
             f"{_sql_literal(fileid)},{_sql_literal(rel)},0,{_sql_hex(_md5_bytes(tim_bytes))},"
             f"{len(tim_bytes)},NULL,NULL,NULL,NULL,{_sql_literal(DISC_TIMESERIES_FILE)},NULL,NULL,"
-            f"{_sql_text(Path(files.tim).name)},{_sql_literal(tsid)});"
+            f"{_sql_text(f'{tsid}.tim')},{_sql_literal(tsid)});"
         )
 
     sql = "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n" + "\n".join(stmts) + "\nCOMMIT;\n"
@@ -797,6 +1017,210 @@ def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,
                      begin, end, sql, rollback, rel)
     return ImportResult(True, ImportCode.OK, "写入计划已生成",
                         data={"plan": plan.to_dict(), "plan_obj": plan})
+
+
+# --- 多高度计划（G2）---------------------------------------------------------
+@dataclass
+class HeightPlan:
+    """一个高度层的子树计划：Heights 1 行 + 该层 Stabilities/Freq/Turb/TISD/TimeSeries/Files。"""
+    height: float
+    height_id: str
+    stability_id: str
+    freq_id: str
+    turb_id: str
+    tisd_id: str
+    ts_id: str
+    file_id: str
+    blobs: MatrixBlobs
+    tim_path: Optional[Path]
+    tim_bytes: Optional[bytes]
+    vault_rel_path: str
+    period_begin: datetime
+    period_end: datetime
+
+    def to_dict(self) -> dict:
+        return {
+            "height": self.height,
+            "height_id": self.height_id,
+            "stability_id": self.stability_id,
+            "freq_id": self.freq_id,
+            "turb_id": self.turb_id,
+            "tisd_id": self.tisd_id,
+            "ts_id": self.ts_id,
+            "file_id": self.file_id,
+            "vault_rel_path": self.vault_rel_path,
+            "matrices": self.blobs.to_meta(),
+        }
+
+
+@dataclass
+class MultiWritePlan:
+    spec: MastSpec
+    climatology_id: str
+    owner_id: str
+    height_plans: list[HeightPlan]
+    period_begin: datetime
+    period_end: datetime
+    sql: str = ""
+    rollback_sql: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "climatology_id": self.climatology_id,
+            "owner_id": self.owner_id,
+            "heights": [hp.to_dict() for hp in self.height_plans],
+            # CLI 兼容键：多高度没有单一 vault_rel_path，给首层的
+            "vault_rel_path": self.height_plans[0].vault_rel_path if self.height_plans else "",
+        }
+
+
+def build_plan_multi(spec: MastSpec, files_by_height: dict[float, SourceFiles],
+                     blobs_by_height: dict[float, MatrixBlobs], db: str,
+                     owner_id: Optional[str] = None) -> ImportResult:
+    """多高度写入计划：1 行 Climatologies + 每高度一整套子树（G2）。
+
+    单层形状与 build_plan 逐字节一致（相同列序与字面量），便于对账；区别只有
+    Heights/子树按层重复、period 取各层 .tim 首末的并集、Files.DisplayName 用
+    金样口径 ``<TimeSeries Id>.tim``。CreatedFromTimeSeries 恒 0：本写者的
+    Turb/TISD 矩阵只来自 TI/TISD 统计文件导入（从时序统计的场景在 GUI 走
+    「从时间序列计算」并落 1，金样 testMESO 实测；写者没有那条来源）。
+    """
+    issues = spec.validate()
+    if issues:
+        return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
+    if not any(b.turb or b.tisd or b.freq for b in blobs_by_height.values()) and \
+            not any(f.tim for f in files_by_height.values()):
+        return ImportResult(False, ImportCode.COMPUTE, "没有任何矩阵或时序可写")
+    for h in spec.heights:
+        if h not in blobs_by_height or h not in files_by_height:
+            return ImportResult(False, ImportCode.INPUT,
+                                "高度 %g 缺少矩阵或输入文件（fail-closed，不静默丢层）" % h)
+
+    try:
+        exists = _query_rows(db, f"SELECT TOP 1 Id FROM dbo.Climatologies WHERE Name={_sql_text(spec.name)};")
+    except Exception as exc:
+        return ImportResult(False, ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
+    if exists:
+        return ImportResult(False, ImportCode.CONFLICT, f"同名气象对象已存在: {spec.name}")
+
+    resolved_owner, owner_err = _pick_owner(db, owner_id or spec.owner_id)
+    if not resolved_owner:
+        return ImportResult(False, ImportCode.DB_GUARD, "无法确定 OwnerId: " + (owner_err or "unknown"))
+
+    cid = str(uuid.uuid4())
+    begin = end = None
+    height_plans: list[HeightPlan] = []
+    for h in spec.heights:
+        files = files_by_height[h]
+        blobs = blobs_by_height[h]
+        hid, sid, fid, tid, tsd, tsid, fileid = (str(uuid.uuid4()) for _ in range(7))
+        if files.tim:
+            try:
+                h_begin, h_end = _parse_tim_span(Path(files.tim))
+            except Exception as exc:
+                return ImportResult(False, ImportCode.INPUT,
+                                    f"高度 %g 的 tim 时间解析失败: {exc}" % h)
+            tim_bytes = Path(files.tim).read_bytes()
+        else:
+            h_begin = h_end = datetime(1900, 1, 1)
+            tim_bytes = None
+        if tim_bytes is not None:
+            # 只有带时序的层参与 period 并集（1900 只是「无数据」哨兵，不是真实期间）
+            begin = h_begin if begin is None else min(begin, h_begin)
+            end = h_end if end is None else max(end, h_end)
+        rel = f"DATAFILES\\TIMESERIES\\{tsid}.tim" if tim_bytes is not None else ""
+        height_plans.append(HeightPlan(h, hid, sid, fid, tid, tsd, tsid, fileid,
+                                       blobs, Path(files.tim) if files.tim else None,
+                                       tim_bytes, rel, h_begin, h_end))
+
+    stmts: list[str] = []
+    stmts.append(
+        "INSERT INTO dbo.Climatologies (Id,Name,Summary_Description,Summary_Latitude,Summary_Longitude,"
+        "Summary_MeasurementPeriodBeginning,Summary_MeasurementPeriodEnd,GroundElevation,Discriminator,"
+        "CreationDate,ModificationDate,CreatorId,OwnerId,AccessLevel) VALUES ("
+        f"{_sql_literal(cid)},{_sql_text(spec.name)},{_sql_text(spec.description or "")},"
+        f"{float(spec.latitude)},{float(spec.longitude)},{_sql_datetime(begin or datetime(1900, 1, 1))},"
+        f"{_sql_datetime(end or datetime(1900, 1, 1))},"
+        f"{float(spec.elevation)},{_sql_literal(DISC_CLIMATOLOGY)},SYSDATETIME(),SYSDATETIME(),"
+        f"{_sql_literal(resolved_owner)},{_sql_literal(resolved_owner)},{int(spec.access_level)});"
+    )
+    for hp in height_plans:
+        stmts.append(
+            "INSERT INTO dbo.ClimatologyHeights (Id,Meter,UseCorrectedTimeSeries,Climatology_Id,Discriminator) VALUES ("
+            f"{_sql_literal(hp.height_id)},{float(hp.height)},0,{_sql_literal(cid)},{_sql_literal(DISC_HEIGHT)});"
+        )
+    for hp in height_plans:
+        stmts.extend(_height_subtree_statements(cid, hp))
+    sql = "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n" + "\n".join(stmts) + "\nCOMMIT;\n"
+
+    rollbacks: list[str] = []
+    for hp in reversed(height_plans):
+        lines: list[str] = []
+        if hp.tim_bytes is not None:
+            lines.append(f"DELETE FROM dbo.Files WHERE Id={_sql_literal(hp.file_id)};")
+            lines.append(f"DELETE FROM dbo.ClimatologyTimeSeries WHERE Id={_sql_literal(hp.ts_id)};")
+        if hp.blobs.tisd:
+            lines.append(f"DELETE FROM dbo.ClimatologyTurbulenceStandardDeviations WHERE Id={_sql_literal(hp.tisd_id)};")
+        if hp.blobs.turb:
+            lines.append(f"DELETE FROM dbo.ClimatologyTurbulences WHERE Id={_sql_literal(hp.turb_id)};")
+        if hp.blobs.freq:
+            lines.append(f"DELETE FROM dbo.ClimatologyFrequenciesContainers WHERE Id={_sql_literal(hp.freq_id)};")
+            lines.append(f"DELETE FROM dbo.ClimatologyStabilities WHERE Id={_sql_literal(hp.stability_id)};")
+        lines.append(f"DELETE FROM dbo.ClimatologyHeights WHERE Id={_sql_literal(hp.height_id)};")
+        rollbacks.append("\n".join(lines))
+    rollback = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                + "\n".join(rollbacks)
+                + f"\nDELETE FROM dbo.Climatologies WHERE Id={_sql_literal(cid)};\nCOMMIT;\n")
+
+    plan = MultiWritePlan(spec, cid, resolved_owner, height_plans, begin, end, sql, rollback)
+    return ImportResult(True, ImportCode.OK, "多高度写入计划已生成",
+                        data={"plan": plan.to_dict(), "plan_obj": plan})
+
+
+def _height_subtree_statements(cid: str, hp: HeightPlan) -> list[str]:
+    """一个高度层的统计/时序/文件 INSERT（列序与 build_plan 逐字节一致）。"""
+    blobs = hp.blobs
+    lit = _sql_literal
+    stmts: list[str] = []
+    if blobs.freq:
+        stmts.append(
+            "INSERT INTO dbo.ClimatologyStabilities (Id,Stability,FrequencyPercentage,ClimatologyHeight_Id) VALUES ("
+            f"{lit(hp.stability_id)},-1,100.0,{lit(hp.height_id)});"
+        )
+        stmts.append(
+            "INSERT INTO dbo.ClimatologyFrequenciesContainers (Id,WindSpeedFactor,DirectionOffset,"
+            "PersistedTabFileHeader,PersistedOccurrencyMatrix,ClimatologyStability_Id,"
+            "PersistedPercentagesOfWindFrequencyPerDirection) VALUES ("
+            f"{lit(hp.freq_id)},1.0,0.0,NULL,{_sql_hex(blobs.freq)},{lit(hp.stability_id)},"
+            f"{_sql_hex(blobs.percentages or b'')});"
+        )
+    if blobs.turb:
+        # CreatedFromTimeSeries=0：矩阵来自 TI 统计文件导入（来源依据见 build_plan_multi 头注）
+        stmts.append(
+            "INSERT INTO dbo.ClimatologyTurbulences (Id,CreatedFromTimeSeries,PersistedTurbulenceMatrix,"
+            "PersistedTurbulenceVector,ClimatologyHeight_Id) VALUES ("
+            f"{lit(hp.turb_id)},0,{_sql_hex(blobs.turb)},NULL,{lit(hp.height_id)});"
+        )
+    if blobs.tisd:
+        stmts.append(
+            "INSERT INTO dbo.ClimatologyTurbulenceStandardDeviations (Id,CreatedFromTimeSeries,"
+            "PersistedTurbulenceStandardDeviationMatrix,ClimatologyHeight_Id) VALUES ("
+            f"{lit(hp.tisd_id)},0,{_sql_hex(blobs.tisd)},{lit(hp.height_id)});"
+        )
+    if hp.tim_bytes is not None:
+        stmts.append(
+            "INSERT INTO dbo.ClimatologyTimeSeries (Id,ClimatologyHeight_CorrectedTimeSeries_Id,"
+            f"ClimatologyHeight_TimeSeries_Id) VALUES ({lit(hp.ts_id)},NULL,{lit(hp.height_id)});"
+        )
+        stmts.append(
+            "INSERT INTO dbo.Files (Id,Path,RemoteStatus,Hash,Size,OfflineTimeStampStr,TimeStampStr,"
+            "WktProjection,IsFromPostCFD,Discriminator,CustomLocation_Id,ParentFile_Id,DisplayName,"
+            "ClimatologyTimeSeries_Id) VALUES ("
+            f"{lit(hp.file_id)},{lit(hp.vault_rel_path)},0,{_sql_hex(_md5_bytes(hp.tim_bytes))},"
+            f"{len(hp.tim_bytes)},NULL,NULL,NULL,NULL,{_sql_literal(DISC_TIMESERIES_FILE)},NULL,NULL,"
+            f"{_sql_text(f'{hp.ts_id}.tim')},{lit(hp.ts_id)});"
+        )
+    return stmts
 
 
 def _verify(db: str, plan: WritePlan, vault_root: Optional[Path] = None) -> ImportResult:
@@ -880,7 +1304,95 @@ def _verify(db: str, plan: WritePlan, vault_root: Optional[Path] = None) -> Impo
                         data={"counts": legacy, "count_map": got_map, "vault": vault_note})
 
 
-def apply_plan(db: str, plan: WritePlan, vault_root: Optional[Path] = None,
+def _verify_multi(db: str, plan: MultiWritePlan,
+                  vault_root: Optional[Path] = None) -> ImportResult:
+    """多高度写后校验：Climatologies 1 行，每高度 1 行 Heights + 各子表 + vault 物理文件对账。"""
+    lit = _sql_literal
+    want_counts = [(1, "climatology",
+                    f"SELECT COUNT(*) FROM dbo.Climatologies WHERE Id={lit(plan.climatology_id)}")]
+    for hp in plan.height_plans:
+        tag = "h%g" % hp.height
+        has_ts = hp.tim_bytes is not None
+        want_counts += [
+            (1, tag + ".height", f"SELECT COUNT(*) FROM dbo.ClimatologyHeights WHERE Id={lit(hp.height_id)}"),
+            (1 if hp.blobs.turb else 0, tag + ".turbulence",
+             f"SELECT COUNT(*) FROM dbo.ClimatologyTurbulences WHERE Id={lit(hp.turb_id)}"),
+            (1 if hp.blobs.tisd else 0, tag + ".turbulence_std",
+             f"SELECT COUNT(*) FROM dbo.ClimatologyTurbulenceStandardDeviations WHERE Id={lit(hp.tisd_id)}"),
+            (1 if hp.blobs.freq else 0, tag + ".stability",
+             f"SELECT COUNT(*) FROM dbo.ClimatologyStabilities WHERE Id={lit(hp.stability_id)}"),
+            (1 if hp.blobs.freq else 0, tag + ".freq_container",
+             f"SELECT COUNT(*) FROM dbo.ClimatologyFrequenciesContainers WHERE Id={lit(hp.freq_id)}"),
+            (1 if has_ts else 0, tag + ".timeseries",
+             f"SELECT COUNT(*) FROM dbo.ClimatologyTimeSeries WHERE Id={lit(hp.ts_id)}"),
+            (1 if has_ts else 0, tag + ".files",
+             f"SELECT COUNT(*) FROM dbo.Files WHERE Id={lit(hp.file_id)} "
+             f"AND ClimatologyTimeSeries_Id={lit(hp.ts_id)}"),
+        ]
+    selects = ",".join("(" + sql + ")" for _, _, sql in want_counts)
+    for hp in plan.height_plans:
+        tag = "h%g" % hp.height
+        selects += (
+            f",ISNULL((SELECT DATALENGTH(PersistedTurbulenceMatrix) FROM dbo.ClimatologyTurbulences"
+            f" WHERE Id={lit(hp.turb_id)}),0)"
+            f",ISNULL((SELECT DATALENGTH(PersistedTurbulenceStandardDeviationMatrix)"
+            f" FROM dbo.ClimatologyTurbulenceStandardDeviations WHERE Id={lit(hp.tisd_id)}),0)"
+            f",ISNULL((SELECT DATALENGTH(PersistedOccurrencyMatrix) FROM dbo.ClimatologyFrequenciesContainers"
+            f" WHERE Id={lit(hp.freq_id)}),0)"
+        )
+    try:
+        rows = _query_rows(db, "SELECT " + selects + ";")
+    except Exception as exc:
+        return ImportResult(False, ImportCode.VERIFY, f"写后校验查询失败: {exc}")
+    if not rows:
+        return ImportResult(False, ImportCode.VERIFY, "写后校验无返回")
+    try:
+        vals = [int(v) for v in rows[0]]
+    except ValueError:
+        return ImportResult(False, ImportCode.VERIFY, f"写后校验返回值非数值: {rows[0]}")
+    names = [name for _, name, _ in want_counts]
+    got_map = dict(zip(names, vals[:len(names)]))
+    want_map = {name: want for want, name, _ in want_counts}
+    bad = [k for k in names if got_map[k] != want_map[k]]
+    if bad:
+        return ImportResult(
+            False, ImportCode.VERIFY,
+            "写后校验行数不一致: " + ", ".join(f"{k} got={got_map[k]} want={want_map[k]}" for k in bad),
+            data={"counts": got_map, "expected": want_map},
+        )
+    lens = vals[len(names):]
+    for hp_i, hp in enumerate(plan.height_plans):
+        want_lens = [len(hp.blobs.turb or b""), len(hp.blobs.tisd or b""), len(hp.blobs.freq or b"")]
+        got_lens = lens[hp_i * 3:(hp_i + 1) * 3]
+        if got_lens != want_lens:
+            return ImportResult(False, ImportCode.VERIFY,
+                                "高度 %g 矩阵长度不一致: got=%s want=%s"
+                                % (hp.height, got_lens, want_lens),
+                                data={"counts": got_map})
+
+    vault_notes = []
+    for hp in plan.height_plans:
+        if hp.tim_bytes is None or vault_root is None:
+            continue
+        target = Path(vault_root) / hp.vault_rel_path
+        note = {"checked": True, "height": hp.height, "path": str(target)}
+        vault_notes.append(note)
+        if not target.is_file():
+            return ImportResult(False, ImportCode.VERIFY,
+                                "vault 文件缺失（高度 %g）: %s" % (hp.height, target),
+                                data={"counts": got_map, "vault": vault_notes})
+        size = target.stat().st_size
+        digest = hashlib.md5(target.read_bytes()).digest()
+        note.update({"size": size, "md5": digest.hex().upper()})
+        if size != len(hp.tim_bytes) or digest != _md5_bytes(hp.tim_bytes):
+            return ImportResult(False, ImportCode.VERIFY,
+                                "vault 文件与计划不一致（高度 %g）：大小/MD5 不符" % hp.height,
+                                data={"counts": got_map, "vault": vault_notes})
+    return ImportResult(True, ImportCode.OK, "多高度写后校验通过",
+                        data={"counts": got_map, "vault": vault_notes})
+
+
+def apply_plan(db: str, plan: WritePlan | MultiWritePlan, vault_root: Optional[Path] = None,
                allow_prod: bool = False, prod_vault_root: Optional[Path] = None) -> ImportResult:
     # 门禁：生产库默认拒绝（大小写归一化，防 muplocaldb 旁路）；副本库必须后缀白名单。
     if is_prod_db(db):
@@ -890,8 +1402,16 @@ def apply_plan(db: str, plan: WritePlan, vault_root: Optional[Path] = None,
     elif not apply_ok(db):
         return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
 
-    target: Optional[Path] = None
-    if plan.tim_bytes is not None:
+    # 收集要落 Vault 的物理文件（单高度 0/1 个；多高度每层 0/1 个）
+    vault_items: list[tuple[str, bytes]] = []
+    if isinstance(plan, MultiWritePlan):
+        vault_items = [(hp.vault_rel_path, hp.tim_bytes) for hp in plan.height_plans
+                       if hp.tim_bytes is not None]
+    elif plan.tim_bytes is not None:
+        vault_items = [(plan.vault_rel_path, plan.tim_bytes)]
+
+    written: list[Path] = []
+    if vault_items:
         if vault_root is None:
             return ImportResult(False, ImportCode.DB_GUARD,
                                 "缺少 vault 根：文件只允许写入显式指定的沙盒/副本 vault")
@@ -903,20 +1423,29 @@ def apply_plan(db: str, plan: WritePlan, vault_root: Optional[Path] = None,
                 False, ImportCode.DB_GUARD,
                 f"副本库 {db} 需配对副本 vault：--vault-root 不得指向生产 vault（{prod_vault_root}）；"
                 "文件只允许复制到副本/沙盒 vault")
-        target = Path(vault_root) / plan.vault_rel_path
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(plan.tim_bytes)
-        except OSError as exc:
-            return ImportResult(False, ImportCode.DB_WRITE, f"Vault 写入失败: {exc}")
+        for rel, payload in vault_items:
+            target = Path(vault_root) / rel
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+                written.append(target)
+            except OSError as exc:
+                for stale in written:
+                    try:
+                        stale.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return ImportResult(False, ImportCode.DB_WRITE, f"Vault 写入失败: {exc}")
     ok, out, err = _run_sql(db, plan.sql)
     if not ok:
-        if target is not None:
+        for stale in written:
             try:
-                target.unlink(missing_ok=True)
+                stale.unlink(missing_ok=True)
             except OSError:
                 pass
         return ImportResult(False, ImportCode.DB_WRITE, f"写库失败: {err or out}")
+    if isinstance(plan, MultiWritePlan):
+        return _verify_multi(db, plan, vault_root)
     return _verify(db, plan, vault_root)
 
 
@@ -968,16 +1497,235 @@ def self_check(artifacts: Path, files: SourceFiles) -> ImportResult:
 
 
 # --- 编排 -------------------------------------------------------------------
+def self_check(artifacts: Path, files: SourceFiles) -> ImportResult:
+    checks = []
+    for name, src in (("turb", files.ti), ("tisd", files.tisd)):
+        tsv = artifacts / f"{name}_rows.tsv"
+        if not src:
+            continue
+        if not tsv.is_file():
+            checks.append({"matrix": name, "match": False, "error": "rows_tsv_missing"})
+            continue
+        got = _read_tsv(tsv)
+        want = _parse_stat_table(Path(src))
+        if got == want:
+            checks.append({"matrix": name, "rows": len(got), "match": True})
+        else:
+            first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
+            checks.append({"matrix": name, "rows": len(got), "expected": len(want), "match": False, "first_diff": first})
+    ok = all(c.get("match") for c in checks)
+    return ImportResult(ok, ImportCode.OK if ok else ImportCode.VERIFY,
+                        "矩阵自检通过" if ok else "矩阵自检不一致", data={"checks": checks})
+
+
+def self_check_multi(artifacts: Path, heights: list[float],
+                     files_by_height: dict[float, SourceFiles]) -> ImportResult:
+    """多高度矩阵自检：每层 TSV 与源 TI/TISD 表逐格比对（i 后缀与宿主 env 序一致）。"""
+    checks = []
+    for i, h in enumerate(heights):
+        files = files_by_height[h]
+        for name, src in (("turb", files.ti), ("tisd", files.tisd)):
+            if not src:
+                continue
+            tsv = artifacts / ("%s_%d_rows.tsv" % (name, i))
+            if not tsv.is_file():
+                checks.append({"height": h, "matrix": name, "match": False,
+                               "error": "rows_tsv_missing"})
+                continue
+            got = _read_tsv(tsv)
+            want = _parse_stat_table(Path(src))
+            if got == want:
+                checks.append({"height": h, "matrix": name, "rows": len(got), "match": True})
+            else:
+                first = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b), None)
+                checks.append({"height": h, "matrix": name, "rows": len(got),
+                               "expected": len(want), "match": False, "first_diff": first})
+    ok = all(c.get("match") for c in checks)
+    return ImportResult(ok, ImportCode.OK if ok else ImportCode.VERIFY,
+                        "矩阵自检通过" if ok else "矩阵自检不一致", data={"checks": checks})
+
+
+def heights_from_config_xml(config_xml) -> list[float]:
+    """从按塔配置 XML 读默认高度：激活列的 Height 去重升序，退回 DefaultHeight。"""
+    import mup_tim_convert
+    settings = mup_tim_convert.parse_config_xml(Path(config_xml))
+    column_heights = sorted({float(h) for (_, sens, h) in settings.columns
+                             if sens not in (0, 107) and h is not None})
+    if column_heights:
+        return column_heights
+    if settings.default_height:
+        return [float(settings.default_height)]
+    return []
+
+
+def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
+               allow_prod: bool, out_dir: Optional[Path], vault_root: Optional[Path],
+               mup_dir: str, require_freq: bool, mast_txt: Optional[str],
+               config_xml: Optional[str], missing: str,
+               ti_height: Optional[float], tisd_height: Optional[float],
+               heights: list[float]) -> ImportResult:
+    """多高度编排（G1+G2）：--mast-txt 先转换到临时目录，再走 C# 宿主与 8 表落库。"""
+    import mup_tim_convert
+    tmp_root: Optional[Path] = None
+    try:
+        conversion_report: Optional[dict] = None
+        files_by_height: dict[float, SourceFiles] = {float(h): SourceFiles() for h in heights}
+        if mast_txt is not None:
+            tmp_root = Path(tempfile.mkdtemp(prefix="mup_tim_convert_"))
+            try:
+                conv = mup_tim_convert.convert(mast_txt, None, config_xml=config_xml,
+                                               out_dir=tmp_root, missing=missing)
+            except mup_tim_convert.ConvertError as exc:
+                return ImportResult(False, ImportCode.INPUT, "mast-txt 转换失败: " + exc.message,
+                                    data={"detail": exc.detail})
+            conversion_report = {
+                "input": conv["input"], "records_total": conv["records_total"],
+                "heights": conv["heights"], "provenance": conv["provenance"],
+                "warnings": conv["warnings"], "missing": conv["missing"],
+                "outputs": [{"height": o["height"], "records": o["records"],
+                             "sha256": o["sha256"]} for o in conv["outputs"]],
+            }
+            groups = {float(o["height"]): Path(o["path"]) for o in conv["outputs"]}
+            if config_xml is not None:
+                # XML 高度是权威口径：写者层位表必须与转换组严格一致
+                if set(groups) != set(map(float, heights)):
+                    return ImportResult(
+                        False, ImportCode.INPUT,
+                        "配置 XML 高度组 %s 与 --height %s 不一致（fail-closed）"
+                        % (sorted(groups), sorted(map(float, heights))))
+                pairs = [(float(h), float(h)) for h in heights]
+            else:
+                # 无 XML：组高度来自表头记号（INFERRED），与 --height 按升序一一对应
+                if len(groups) != len(heights):
+                    return ImportResult(
+                        False, ImportCode.INPUT,
+                        "自动识别出 %d 个高度组（%s），与 --height（%s）数量不一致"
+                        % (len(groups), sorted(groups), sorted(map(float, heights))))
+                pairs = list(zip(sorted(map(float, heights)), sorted(groups)))
+                conversion_report["warnings"].append(
+                    "无 XML：高度组按表头记号 %s 与 --height %s 升序对位（INFERRED）"
+                    % (sorted(groups), sorted(map(float, heights))))
+            for h, group_key in pairs:
+                files_by_height[h].tim = groups[group_key]
+        if mast_txt is None and len(heights) > 1:
+            conversion_report = {"input": None, "records_total": 0, "heights": list(heights),
+                                 "provenance": {}, "warnings": [], "missing": {"policy": missing},
+                                 "outputs": []}
+
+        # TI/TISD 挂到指定层（缺省第一层；GUI 的「导入统计数据」也是逐高度选择）
+        ti_h = float(ti_height) if ti_height is not None else float(heights[0])
+        tisd_h = float(tisd_height) if tisd_height is not None else float(heights[0])
+        if ti_h not in files_by_height or tisd_h not in files_by_height:
+            return ImportResult(False, ImportCode.INPUT,
+                                "--ti-height/--tisd-height 必须是 --height 之一（got %g/%g，现有 %s）"
+                                % (ti_h, tisd_h, heights))
+        files_by_height[ti_h].ti = files.ti
+        files_by_height[tisd_h].tisd = files.tisd
+        empty = [h for h, f in files_by_height.items() if not (f.tim or f.ti or f.tisd)]
+        if empty:
+            return ImportResult(False, ImportCode.INPUT,
+                                "高度 %s 没有任何数据来源（tim/TI/TISD 都为空，fail-closed）" % empty)
+
+        # 写库前定死「写入用 vault 根」（P1-A 红线：缺省不回退生产 Vault）
+        write_root: Optional[Path] = None
+        if apply and any(f.tim for f in files_by_height.values()):
+            try:
+                write_root = _resolve_vault_root(str(vault_root) if vault_root else None)
+            except RuntimeError as exc:
+                return ImportResult(False, ImportCode.DB_GUARD, str(exc))
+
+        work = Path(out_dir or (Path.cwd() / "weather_import_out"))
+        work.mkdir(parents=True, exist_ok=True)
+
+        computed = compute_matrices_multi(spec, files_by_height, work, mup_dir=mup_dir)
+        if not computed.ok:
+            return computed
+        blobs_by_height = computed.data["blob_objects"]
+        check = self_check_multi(work / "artifacts", heights, files_by_height)
+
+        planned = build_plan_multi(spec, files_by_height, blobs_by_height, db,
+                                   owner_id=spec.owner_id)
+        if not planned.ok:
+            return planned
+        plan = planned.data["plan_obj"]
+
+        (work / "plan.json").write_text(json.dumps({
+            "spec": spec.__dict__,
+            "files": {("%g" % h): {k: str(v) if v else None for k, v in f.__dict__.items()}
+                      for h, f in files_by_height.items()},
+            "plan": plan.to_dict(), "self_check": check.data,
+            "mast_txt_conversion": conversion_report,
+        }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
+        (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
+
+        if require_freq and any(not blobs_by_height[h].freq for h in heights
+                                if files_by_height[h].tim):
+            return ImportResult(False, ImportCode.FREQ_UNAVAILABLE,
+                                "缺少风频矩阵（--require-freq）",
+                                data={"warnings": computed.data.get("warnings") or []})
+        if not check.ok:
+            return ImportResult(False, ImportCode.VERIFY, "矩阵自检未通过，拒绝继续",
+                                data={"checks": check.data.get("checks")})
+
+        if not apply:
+            return ImportResult(True, ImportCode.OK, "dry-run 完成（未写库）", data={
+                "plan": plan.to_dict(), "self_check": check.data, "out_dir": str(work),
+                "warnings": computed.data.get("warnings") or [],
+                "mast_txt_conversion": conversion_report,
+            })
+
+        prod_root = _prod_vault_root()
+        applied = apply_plan(db, plan, write_root, allow_prod=allow_prod, prod_vault_root=prod_root)
+        if not applied.ok:
+            return ImportResult(False, applied.code, applied.message, data={
+                "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
+                "out_dir": str(work),
+            })
+        vault_files = [str(write_root / hp.vault_rel_path) for hp in plan.height_plans
+                       if hp.tim_bytes is not None and write_root]
+        return ImportResult(True, ImportCode.OK, "写入并校验通过（%d 个高度）" % len(heights), data={
+            "plan": plan.to_dict(), "self_check": check.data, "verify": applied.data,
+            "out_dir": str(work), "vault_files": vault_files,
+            "mast_txt_conversion": conversion_report,
+            "warnings": computed.data.get("warnings") or [],
+        })
+    finally:
+        if tmp_root is not None:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+
 def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         allow_prod: bool = False, out_dir: Optional[Path] = None,
         vault_root: Optional[Path] = None, mup_dir: str = MUP_DIR_DEFAULT,
         require_freq: bool = False, tim_from: Optional[str] = None,
-        source_db: str = "MUPLocalDb") -> ImportResult:
+        source_db: str = "MUPLocalDb", mast_txt: Optional[str] = None,
+        config_xml: Optional[str] = None, missing: str = "fail",
+        ti_height: Optional[float] = None, tisd_height: Optional[float] = None) -> ImportResult:
     if apply and is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if apply and not is_prod_db(db) and not apply_ok(db):
         return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    heights = spec.heights
+    if mast_txt is not None:
+        if files.tim is not None or tim_from:
+            return ImportResult(False, ImportCode.INPUT,
+                                "--mast-txt 与 --tim/--tim-from 冲突：只能有一个时序来源")
+        return _run_multi(spec, files, db, apply, allow_prod, out_dir, vault_root,
+                          mup_dir, require_freq, mast_txt, config_xml, missing,
+                          ti_height, tisd_height, heights)
+    if len(heights) > 1:
+        if files.tim is not None:
+            return ImportResult(False, ImportCode.INPUT,
+                                "多高度时序必须来自 --mast-txt（一个内部 .tim 只含一个高度的数据）")
+        if not (files.ti or files.tisd):
+            return ImportResult(False, ImportCode.INPUT,
+                                "多高度需要 --mast-txt（只有 TI/TISD 时各层没有时序可写）")
+        return _run_multi(spec, files, db, apply, allow_prod, out_dir, vault_root,
+                          mup_dir, require_freq, None, config_xml, missing,
+                          ti_height, tisd_height, heights)
+
     if files.tim is None and tim_from:
         try:
             # 源文件永远从真实 Vault 反查；vault_root 只决定写入落点
@@ -997,7 +1745,8 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
             return ImportResult(
                 False, ImportCode.INPUT,
                 "--tim 必须是 MUP 内部 .tim（首行 VERSION2.0）；"
-                "Windographer *-tim.txt 请先在 GUI 导入，或改传 Vault 内 DATAFILES/TIMESERIES/*.tim",
+                "Windographer *-tim.txt 请改用 --mast-txt（自动调 mup_tim_convert），"
+                "或改传 Vault 内 DATAFILES/TIMESERIES/*.tim",
             )
 
     # 写库前先把「写入用 vault 根」定死：缺省不回退生产 Vault（P1-A 红线），
@@ -1033,7 +1782,7 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
     (work / "plan.json").write_text(json.dumps({
         "spec": spec.__dict__, "files": {k: str(v) if v else None for k, v in files.__dict__.items()},
         "plan": plan.to_dict(), "self_check": check.data,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
     (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
 
@@ -1096,12 +1845,22 @@ def _read_optional(path: Path) -> Optional[bytes]:
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="气象数据导入（模式 B）：C# 服务算矩阵 + 数据层写入")
     p.add_argument("--name", required=True, help="气象对象名称（如 副本）")
-    p.add_argument("--tim", help="MUP 内部 .tim（VERSION2.0）")
+    p.add_argument("--tim", help="MUP 内部 .tim（VERSION2.0，单高度）")
+    p.add_argument("--mast-txt", help="Windographer *-tim.txt：自动调 mup_tim_convert 转内部 .tim"
+                                      "（G1；多高度按层各转一份，G2）")
+    p.add_argument("--config-xml", help="按塔配置 XML（转换列映射 + 高度权威口径）")
+    p.add_argument("--from-config-xml", help="--config-xml 的别名（读默认高度/列映射）")
+    p.add_argument("--missing", default="fail", choices=["fail", "skip-record"],
+                   help="转换缺测策略（默认 fail）")
     p.add_argument("--tim-from", help="按库内气象对象名反查其内部 .tim")
     p.add_argument("--source-db", default="MUPLocalDb", help="--tim-from 的源库（只读）")
     p.add_argument("--ti", help="湍流强度表 TI.txt")
     p.add_argument("--tisd", help="湍流标准差表 TISD.txt")
-    p.add_argument("--height", type=float, required=True, help="测量高度（米）")
+    p.add_argument("--height", type=float, action="append", dest="heights",
+                   help="测量高度（米），可重复：--height 10 --height 50 --height 100；"
+                        "缺省时从 --from-config-xml 的激活列高度/DefaultHeight 读取")
+    p.add_argument("--ti-height", type=float, help="--ti 挂到哪个高度（缺省第一层）")
+    p.add_argument("--tisd-height", type=float, help="--tisd 挂到哪个高度（缺省第一层）")
     p.add_argument("--lat", type=float, required=True)
     p.add_argument("--lon", type=float, required=True)
     p.add_argument("--elev", type=float, default=0.0)
@@ -1120,9 +1879,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    config_xml = args.config_xml or args.from_config_xml
+    if args.config_xml and args.from_config_xml and \
+            str(args.config_xml) != str(args.from_config_xml):
+        print("[FAIL] --config-xml 与 --from-config-xml 给了不同文件；只能有一个来源")
+        return 2
+    heights = [float(h) for h in (args.heights or [])]
+    if not heights and config_xml:
+        heights = heights_from_config_xml(config_xml)
+    if not heights:
+        print("[FAIL] 未提供 --height，且配置 XML 里没有可用高度（激活列 Height/DefaultHeight）")
+        return 2
     spec = MastSpec(
         name=args.name, latitude=args.lat, longitude=args.lon, elevation=args.elev,
-        height=args.height, access_level=ACCESS_LEVELS[args.access_level], owner_id=args.owner_id,
+        height=heights[0], extra_heights=heights[1:],
+        access_level=ACCESS_LEVELS[args.access_level], owner_id=args.owner_id,
     )
     files = SourceFiles(
         tim=Path(args.tim) if args.tim else None,
@@ -1135,15 +1906,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         vault_root=Path(args.vault_root) if args.vault_root else None,
         mup_dir=args.mup_dir, require_freq=args.require_freq,
         tim_from=args.tim_from, source_db=args.source_db,
+        mast_txt=args.mast_txt, config_xml=config_xml, missing=args.missing,
+        ti_height=args.ti_height, tisd_height=args.tisd_height,
     )
     if args.json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
     else:
         print(("[OK] " if result.ok else "[FAIL] ") + result.message)
         if result.data.get("plan"):
             plan = result.data["plan"]
             print("  climatology_id=" + plan.get("climatology_id", ""))
-            print("  vault_rel=" + plan.get("vault_rel_path", ""))
+            for hp in plan.get("heights", []) or []:
+                print("  height=%s vault_rel=%s" % (hp.get("height"), hp.get("vault_rel_path", "")))
+            if plan.get("vault_rel_path") and not plan.get("heights"):
+                print("  vault_rel=" + plan.get("vault_rel_path", ""))
+        conv = result.data.get("mast_txt_conversion")
+        if conv:
+            print("  mast-txt: %s → %d 行 / %s"
+                  % (conv.get("input"), conv.get("records_total", 0), conv.get("heights")))
         for w in result.data.get("warnings") or []:
             print("  warn: " + w)
         for issue in result.issues:
