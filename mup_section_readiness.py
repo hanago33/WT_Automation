@@ -9,7 +9,9 @@
 
 红线
 ----
-  · 只读：探针一律 `SELECT COUNT(*)`，绝不 INSERT/UPDATE/DELETE，绝不 apply；
+  · 只读：DB 探针一律 `SELECT COUNT(*)`，绝不 INSERT/UPDATE/DELETE，绝不 apply；
+    文件探针（2026-11-08 起，`_atomic(kind="files")`，当前唯一一条 export_result_outputs）
+    只读输出目录与 manifest、重算 sha256，不写任何文件；
   · 读的就是既有只读上下文库（mup_context_db.DEFAULT_DB_NAME），与
     `WT_Launcher._simple_query_synthesis_numbers` 同一口径；写库白名单仍归各接口与 GUI 守卫；
   · 不放宽：预检只能「提前报」，判 ready 也不放行任何后续闸门；
@@ -28,6 +30,9 @@ chain_manifest 新增字段（都是可选，缺省行为与改动前一致）
   在不在」，对 cfd 这类板块两者不同（它依赖 project 的 Sites/Cases，但它自己的门是地形挂载）。
 """
 from __future__ import annotations
+
+import json
+from pathlib import Path
 
 __all__ = [
     "STATUS_READY", "STATUS_MISSING", "STATUS_UNKNOWN",
@@ -54,15 +59,116 @@ _DISC_CFD_OBJECT = "DASCFDObject"
 _DISC_WRA_OBJECT = "MTDWRAAnalysisObject"
 
 
-def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft=False):
+def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft=False,
+            kind="db", check=None):
     """探针定义。`soft=True`：查到 0 只告警不拦（判据本身不是接口自己的硬闸门）。
 
     `gui_only=True` 只有一条判据：**数据层到底有没有写者**。写了它 = 缺块永不按「更早板块会产它」
     降级，所以写者落地后必须同时撤标记 + 改 boundary 文案，否则探针会拦着已经能自动化的板块
     （2026-11-06 三件套落地清的就是这笔账：D2/D1 三条探针的台账当时已全部过期）。
+
+    `kind`（2026-11-08 export_result 接入新增，缺省 "db" 保持既有形状）：
+      · "db"    —— 探针走 `sql` 的 SELECT COUNT(*)（本模块历史唯一形状）；
+      · "files" —— 探针走 `check(params)` 的**文件面**判据（产物在输出目录，不在库里，
+                    DB 计数探不到）。check 返回 (status, count, boundary)；params 由调用方
+                    在 run_probe 的 `params` 形参给（缺参一律 unknown，预检绝不因它 blocking）。
     """
     return {"label": label, "owner": owner, "sql": sql, "scope": scope,
-            "boundary": boundary, "gui_only": gui_only, "soft": soft}
+            "boundary": boundary, "gui_only": gui_only, "soft": soft,
+            "kind": kind, "check": check}
+
+
+def _check_export_result_outputs(params):
+    """export_result_outputs 文件探针的实现（唯一 owner 收口在本模块）。
+
+    params（调用方给的行级事实）：``{"output_dir": 路径, "name": 输出名前缀,
+    "synthesis": 综合号}``。判据（任务口径：五件套 + manifest 存在且 sha256 自洽）：
+      ① 6 个文件按 `mup_offline_export.build_output_names(name, synthesis)` 的名字存在
+        （命名不新造第二套——与导出步、GUI 离线导出同一口径）；
+      ② manifest JSON 可解析，且其 name/synthesis（以及 params 带 case 时的 case）与
+        params 一致（防张冠李戴；case 为可选加固，旧调用不带它不改变语义）；
+      ③ manifest.outputs 里五个产物条目逐个重算 sha256，与记录值逐字节相等（自洽）。
+    返回 (status, count, boundary)：count=存在的文件数；缺 params/manifest 坏/摘要对不上
+    的细分原因都写进 boundary。status 只取 ready/missing/unknown，与 DB 探针同三值。
+    """
+    import mup_offline_export
+
+    if not isinstance(params, dict):
+        return (STATUS_UNKNOWN, None,
+                "文件探针缺 params（output_dir/name/synthesis），无法判定")
+    output_dir = str(params.get("output_dir") or "").strip()
+    name = str(params.get("name") or "").strip()
+    synthesis = params.get("synthesis")
+    case = str(params.get("case") or "").strip()
+    if not output_dir or not name or synthesis in (None, ""):
+        return (STATUS_UNKNOWN, None,
+                "文件探针 params 不完整（需要 output_dir/name/synthesis）："
+                "output_dir={!r} name={!r} synthesis={!r}".format(
+                    output_dir, name, synthesis))
+    try:
+        synthesis = int(synthesis)
+    except (TypeError, ValueError):
+        return (STATUS_UNKNOWN, None, "synthesis={!r} 不是整数".format(synthesis))
+    try:
+        names = mup_offline_export.build_output_names(name, synthesis)
+    except Exception as exc:  # noqa: BLE001 — 命名规则异常按 unknown，不伪装成缺文件
+        return (STATUS_UNKNOWN, None, "build_output_names 失败：{}".format(exc))
+
+    roles = ("frequency", "turbulence", "production", "synthesis", "iec", "manifest")
+    base = Path(output_dir)
+    missing_files: list[str] = []
+    present = 0
+    paths: dict[str, Path] = {}
+    for role in roles:
+        path = base / names[role]
+        paths[role] = path
+        try:
+            if path.is_file():
+                present += 1
+                continue
+        except OSError:
+            pass
+        missing_files.append(names[role])
+    if missing_files:
+        return (STATUS_MISSING, present,
+                "输出目录 {} 缺导出产物：{}".format(output_dir, "、".join(missing_files)))
+
+    # 全部在场 → manifest 自洽性核对（sha256 逐字节对账）。manifest 是六个交付件之一，
+    # 读不了/形状坏是**可断言的缺陷**（不是「判不了」），按 missing 走硬拦。
+    try:
+        manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return (STATUS_MISSING, present, "manifest 不可读/非 JSON：{}".format(exc))
+    if not isinstance(manifest, dict):
+        return (STATUS_MISSING, present, "manifest 根节点不是对象")
+    drift: list[str] = []
+    if str(manifest.get("name") or "") != name:
+        drift.append("manifest.name={!r} ≠ {!r}".format(manifest.get("name"), name))
+    if manifest.get("synthesis") != synthesis:
+        drift.append("manifest.synthesis={!r} ≠ {!r}".format(
+            manifest.get("synthesis"), synthesis))
+    if case and str(manifest.get("case") or "") != case:
+        drift.append("manifest.case={!r} ≠ {!r}".format(manifest.get("case"), case))
+    recorded = {entry.get("role"): entry for entry in manifest.get("outputs") or []
+                if isinstance(entry, dict)}
+    for role in roles[:-1]:  # manifest 自身不在 outputs 里（它最后写）
+        entry = recorded.get(role)
+        if entry is None:
+            drift.append("manifest 缺 role={} 条目".format(role))
+            continue
+        path = paths[role]
+        try:
+            digest = mup_offline_export._sha256(path)
+        except OSError as exc:
+            drift.append("{} 摘要重算失败：{}".format(names[role], exc))
+            continue
+        if str(entry.get("sha256") or "").lower() != digest:
+            drift.append("{} sha256 不自洽（manifest={} 文件={}）".format(
+                names[role], str(entry.get("sha256"))[:12], digest[:12]))
+    if drift:
+        return (STATUS_MISSING, present,
+                "导出产物与 manifest 承诺不一致：{}".format("; ".join(drift[:6])))
+    return (STATUS_READY, present, "")
 
 
 # scope："global" 不依赖站点；"site" 需要 {site} 字面量；"none" 恒 ready。
@@ -185,6 +291,19 @@ PROBES = {
                  "2026-11-05 seed 报告），但 --seed 自身也要本 case 既有 ≥1 张综合供 "
                  "ComputationId 键映射（零综合 → PRECONDITION），故全新 case 的首张卡仍是"
                  "硬前置；克隆路径同理要吃 --clone-from 源。"),
+
+    # 文件面探针（2026-11-08 export_result 接入）：离线导出产物落在输出目录、不落库，
+    # DB 计数探不到，所以这是注册表里第一条 kind="files" 的探针。命名与解析唯一口径是
+    # mup_offline_export.build_output_names（不新造第二套）；sha256 自洽 = manifest 里
+    # 每个产物条目重算摘要后逐字节比对。params 由调用方给（excel 编排层在导出步的
+    # 写后核验处有行级 output_dir/name/synthesis；预检等无参场景一律 unknown 不拦）。
+    "export_result_outputs": _atomic(
+        "离线导出五件套+manifest（文件面存在且 sha256 自洽）", "export_result",
+        None, scope="global", kind="files", check=_check_export_result_outputs,
+        boundary="写者= mup_offline_export.export_case（经 mup_excel_build export_result 步"
+                 "调用，2026-11-08 接入）：五件套（风频/湍流/发电量矩阵 + 综合总表 + IEC）"
+                 "+ _offline_manifest.json 共 6 文件，命名取 build_output_names 单一口径；"
+                 "只读 Vault 与 LocalDB，不写库，故无 rollback.sql、回滚=删输出文件。"),
 }
 
 # 复合探针：每一项都跑并逐条上报（一次报清「缺哪个板块的哪个 DB 对象」，不是首个即停）。
@@ -266,11 +385,15 @@ def _result(probe, spec, status, count=None, boundary="", sql=None):
             "status": status, "count": count, "boundary": boundary, "sql": sql}
 
 
-def run_probe(query_rows, db, name, site_name=None):
+def run_probe(query_rows, db, name, site_name=None, params=None):
     """跑一条探针（复合探针则逐项全跑）→ [result dict, ...]。
 
     status 语义：ready=对象在；missing=查到了且计数为 0（可断言的缺块）；
     unknown=判不了（DB 不可达、站点未解析、探针名不认识、返回值不是计数）。
+
+    `params`（2026-11-08）：文件面探针（kind="files"）的行级判据输入（如导出步的
+    output_dir/name/synthesis），DB 探针不消费它；不给或缺参时文件探针一律 unknown
+    ——预检在无行级上下文的场景调它，绝不能因缺参把「判不了」升级成「缺对象」。
     """
     wanted = str(name or "none")
     members = COMPOSITE_PROBES.get(wanted) or [wanted]
@@ -280,6 +403,24 @@ def run_probe(query_rows, db, name, site_name=None):
         if spec is None:
             out.append(_result(member, None, STATUS_UNKNOWN,
                                boundary="manifest 声明了未知探针名 {}".format(member)))
+            continue
+        if spec.get("kind") == "files":
+            check = spec.get("check")
+            if not callable(check):
+                out.append(_result(member, spec, STATUS_UNKNOWN,
+                                   boundary="文件探针 {} 没有可调用的 check".format(member)))
+                continue
+            try:
+                status, count, boundary = check(params)
+            except Exception as exc:  # noqa: BLE001 — 文件探针异常按 unknown，不伪装成缺块
+                out.append(_result(member, spec, STATUS_UNKNOWN,
+                                   boundary="文件探针失败：{}".format(exc)))
+                continue
+            if status not in (STATUS_READY, STATUS_MISSING, STATUS_UNKNOWN):
+                out.append(_result(member, spec, STATUS_UNKNOWN,
+                                   boundary="文件探针返回了未知状态 {!r}".format(status)))
+                continue
+            out.append(_result(member, spec, status, count=count, boundary=boundary or ""))
             continue
         if spec["scope"] == "none":
             out.append(_result(member, spec, STATUS_READY))

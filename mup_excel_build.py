@@ -3,8 +3,9 @@
 
 定位（2026-11-05 config-form survey §3.2①②③⑤ + zcode 蓝图 §3.2/§3.3）
 --------------------------------------------------------------
-用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有 9 接口 CLI** →
-每步用 chain_manifest 的 readyProbe/outputProbe 做就绪闸 → 汇总 manifest。
+用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有 9 接口 CLI**（外加第 10
+步 export_result 离线导出专用通道，见下方 sheet 映射说明）→ 每步用 chain_manifest 的
+readyProbe/outputProbe 做就绪闸 → 汇总 manifest。
 
 三条铁律（编排器自身的红线，先于各接口闸门）：
   · **零自写 SQL**：编排器对库的读只有 `mup_section_readiness` 的只读探针
@@ -57,6 +58,14 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
                                      交给预检 owner，owner 侧的依赖/降级语义零改动。）
   cfd       → mup_cfd_import        （CFD 对象+参数快照；绝不发送计算）
   synthesis → mup_synthesis_import  （--seed 首种子表单直建）
+  export_result → 专用分支（2026-11-08 数据层接入，CHAIN 第 10 步）：不走 _run_interface
+                ——没有接口脚本，执行通道是 mup_offline_export.export_case 从 Vault 的
+                {CaseGUID}_synthesis_{n}.wrp 离线产五件套+manifest（只读 Vault/LocalDB，
+                无库写 ⇒ 无 rollback.sql，回滚=删输出文件）。sheet 有行才跑：每行先
+                resolve_case_prefix（Vault 身份链，生产库只 SELECT）解析 Case，解析不到/
+                discover_wrp 落空/输出已存在且未允许覆盖 → 该步 failed 停链（行=声明意图，
+                不静默）；dry-run 只判可导出性不落盘。写后探针 export_result_outputs
+                （mup_section_readiness 文件面探针）核五件套+manifest 存在且 sha256 自洽。
 """
 from __future__ import annotations
 
@@ -96,6 +105,13 @@ CHAIN: list[tuple[str, Optional[str], str]] = [
     ("mapping", "mapping", "mapping_element_rows"),
     ("cfd", "cfd", "cfd_object_rows"),
     ("synthesis", "comprehensive", "synthesis_seed_rows"),
+    # 2026-11-08 数据层接入：离线导出步。它不走 INTERFACE_SCRIPTS/_run_interface（没有
+    # 接口脚本；执行通道 = mup_offline_export.export_case，只读 Vault/LocalDB、无库写 ⇒
+    # 无 rollback.sql，rollback_plan 里记 no_db_writes 段），run_chain 里专用分支处理。
+    # outputProbe 是注册表里第一条文件面探针（mup_section_readiness kind="files"）：
+    # 导出产物在输出目录、不在库里，DB 计数探不到。sheet 键带连字符（_norm_header 归一），
+    # 板块键跟 manifest 保持下划线。
+    ("export-result", "export_result", "export_result_outputs"),
 ]
 
 SHEET_ORDER = [item[0] for item in CHAIN]
@@ -127,6 +143,9 @@ CONTAINER_CONSUMERS: dict[str, tuple[str, ...]] = {
     "mapping": ("site",),
     "cfd": ("site",),
     "synthesis": ("site",),
+    # export_result 不吃站点容器：site 列是 Vault 身份链的解析令牌（生产 LocalDB 只
+    # SELECT + Vault 扫描），与 --db 副本库里有没有这个站点无关——导出输入来自 Vault。
+    "export-result": (),
 }
 
 # Excel 里不允许出现的列名：这些面只归命令行/编排器控制。
@@ -262,10 +281,32 @@ SYNTHESIS_COLUMNS = {
     "wind-turbine-type": _col("str"),
 }
 
+# export_result（2026-11-08 数据层接入）：离线导出步，不调接口脚本（执行分支见
+# _run_export_result_step）。列名对齐 mup_offline_export.export_case 的形参面。
+# 行语义：只能指向 Vault 里已有真实计算产物（{CaseGUID}_synthesis_{n}.wrp）的项目——
+# 数据层永不实跑综合，本链新建的站点不会有 .wrp，给它们配导出行只会得到 failed 停链。
+EXPORT_COLUMNS = {
+    "case": _col("str", note="CaseGUID 或站点名（Vault 身份链解析令牌，优先于 site 列）；"
+                             "解析不到 → 该步 failed，不给唯一 Case 兜底"),
+    "site": _col("str", note="case 列缺省时的解析令牌；再缺省走 default_site。"
+                             "这是 Vault/生产 LocalDB 侧的身份链，不按 --db 副本库的 Sites 探"),
+    "synthesis": _col("int", required=True, note="综合号（{CaseGUID}_synthesis_{n}.wrp 的 n）"),
+    "output-dir": _col("path", required=True, note="五件套+manifest 落盘目录（相对路径固定按 Excel "
+                                                   "所在目录还原，不随目录是否存在漂移）"),
+    "name": _col("str", note="输出文件名前缀；缺省=解析令牌（与 GUI「输出名确认」同语义）；"
+                             "不允许路径分隔符/盘符（防写出 output-dir）"),
+    "context": _col("path", note="ExportContext JSON（工作簿元数据）；缺省走 LocalDB "
+                                 "build_context 降级尝试（只读生产库，失败不阻断）"),
+    "overwrite": _col("bool", note="输出已存在时是否覆盖（缺省拒，fail-closed）"),
+}
+
 SHEET_COLUMNS: dict[str, dict[str, dict]] = {
     "project": PROJECT_COLUMNS, "site": SITE_COLUMNS, "terrain": TERRAIN_COLUMNS,
     "weather": WEATHER_COLUMNS, "turbine": TURBINE_COLUMNS, "element": ELEMENT_COLUMNS,
     "mapping": MAPPING_COLUMNS, "cfd": CFD_COLUMNS, "synthesis": SYNTHESIS_COLUMNS,
+    # sheet 键带连字符：parse_workbook 用 _norm_header 归一 sheet 名（下划线→连字符），
+    # Excel 里叫 export_result / export-result 都会归一到这里；manifest 板块键仍是下划线。
+    "export-result": EXPORT_COLUMNS,
 }
 
 BOOL_TRUE = {"true", "1", "yes", "y", "是"}
@@ -348,6 +389,20 @@ def _resolve_path(raw: str, base_dirs: list[Path]) -> Path:
         if resolved.exists():
             return resolved.resolve()
     return (base_dirs[-1] / candidate).resolve()
+
+
+def _resolve_output_path(raw: str, base_dirs: list[Path]) -> Path:
+    """输出路径（output-dir）的确定性还原：相对路径**固定**按 Excel 目录（base_dirs[0]）。
+
+    不复用 `_resolve_path` 的存在性回退：输入路径几乎总已存在、按存在性挑基准是合理
+    启发式；输出目录几乎总不存在，按存在性回退会让落点随「目录是否已建」在 Excel
+    目录与仓库根之间漂移（复审 P2-1）。输出面必须是确定性的，否则五件套会静默写到
+    用户找不到的位置。
+    """
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    return (base_dirs[0] / candidate).resolve()
 
 
 class _WorkbookTables(dict):
@@ -641,6 +696,26 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("wind-turbine-type") and row["wind-turbine-type"] not in turbine_names:
             warnings.append("{} wind-turbine-type={!r} 不在 turbine sheet（库内已有该机型可忽略）"
                             .format(where, row["wind-turbine-type"]))
+
+    for row in tables.get("export-result", []):
+        where = "export_result 第 {} 行".format(row["_row"])
+        if not (row.get("case") or row.get("site") or default_site):
+            errors.append("{} 的 Case 身份无法解析：case/site 列都为空，且 site sheet "
+                          "不是恰好一个站点（可在 case 列直接给 CaseGUID）".format(where))
+        if row.get("synthesis") is not None and row["synthesis"] < 1:
+            errors.append("{} synthesis={} 必须 ≥1（Vault 产物命名 _synthesis_<n>.wrp）"
+                          .format(where, row["synthesis"]))
+        if row.get("context"):
+            _resolve_check_path("context", row["context"], row, base_dirs, errors, where)
+        name = str(row.get("name") or "").strip()
+        if name and (Path(name).name != name or any(ch in name for ch in ("/", "\\", ":"))):
+            errors.append("{} name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
+                          "防止五件套写出 output-dir）".format(where, row["name"]))
+        if row.get("output-dir"):
+            resolved = _resolve_output_path(str(row["output-dir"]), base_dirs)
+            if resolved.exists() and not resolved.is_dir():
+                errors.append("{} output-dir={} 已存在且不是目录（五件套落盘目录被文件占用）"
+                              .format(where, resolved))
 
     # --- 命名唯一性 ---
     for sheet, key in (("project", "name"), ("site", "name"), ("weather", "name"),
@@ -1153,11 +1228,216 @@ def _rollback_artifact(result: dict, work_dir: Path) -> tuple[Optional[str], Opt
     return None, auto
 
 
+# --- export_result 数据层执行分支（2026-11-08 接入） ---------------------------------
+# 为什么不走 _run_interface：mup_offline_export.py 没有编排器约定的 --json ok 负载，
+# 也没有接口脚本的 rollback.sql 面（导出只读 Vault/LocalDB、零库写）；该模块本轮只读
+# 不改，故在编排层开专用分支，执行通道经 case_resolver / export_runner 注入（测试替身
+# 同款接口，与 runner/query_rows 的注入习惯一致）。
+
+def _default_case_resolver(case_token: str,
+                           vault_root: Optional[str]) -> tuple[str, str]:
+    """生产解析通道：mup_offline_export.resolve_case_prefix（站点名/GUID → Vault CaseGUID）。
+
+    默认不启用「Vault 唯一 Case」兜底（fail-closed：多项目时绝不悄悄导错对象）；
+    解析不到时把 note 带回给用户，并提示在 case 列直接给 CaseGUID。生产 LocalDB 只 SELECT。
+    """
+    import mup_offline_export
+    return mup_offline_export.resolve_case_prefix(case_token, vault_root)
+
+
+def _dry_run_export_check(job: dict) -> dict:
+    """dry-run 的可导出性判据：.wrp 在场 + 命名/覆盖无冲突。只读 Vault，不落盘、不建目录。"""
+    import mup_matrix_expander
+    import mup_offline_export
+
+    try:
+        wrp_path = mup_matrix_expander.discover_wrp(
+            case=job["case"], synthesis=int(job["synthesis"]),
+            vault=job.get("vault_root"))
+    except Exception as exc:  # noqa: BLE001 — MatrixExpandError 等统一回不明成功
+        return {"ok": False, "exit_code": 2, "code": "export",
+                "message": "可导出性检查失败：{}".format(exc)}
+    names = mup_offline_export.build_output_names(job["name"], int(job["synthesis"]))
+    out = Path(job["output_dir"])
+    try:
+        conflicts = [value for value in names.values() if (out / value).exists()]
+    except OSError as exc:
+        return {"ok": False, "exit_code": 2, "code": "export",
+                "message": "输出目录不可判定：{}".format(exc)}
+    if conflicts and not job.get("overwrite"):
+        return {"ok": False, "exit_code": 2, "code": "export",
+                "message": "apply 将被拒绝：输出目录已有同名文件 {}（给 overwrite=true 或换目录）"
+                           .format("、".join(conflicts[:3]))}
+    return {"ok": True, "exit_code": 0, "code": "export",
+            "message": "dry-run：可导出性已核（{} 在场、命名/覆盖无冲突），未落盘"
+                       .format(wrp_path.name)}
+
+
+def _default_export_runner(job: dict) -> dict:
+    """生产执行通道：apply 才调 mup_offline_export.export_case 落盘（dry-run 走 _dry_run_export_check）。
+
+    context 缺省走 LocalDB build_context 降级尝试（与 GUI 离线导出同款语义：失败只降级
+    不阻断，导出 manifest 自己会记 context_missing）。生产库只 SELECT。
+    """
+    import mup_offline_export
+
+    if job.get("dry_run"):
+        return _dry_run_export_check(job)
+
+    context = job.get("context_path")
+    context_note = ""
+    if not context:
+        try:
+            import mup_context_db
+            import mup_excel_export_p1
+            build = mup_context_db.build_context(job["case"], int(job["synthesis"]))
+            context = mup_excel_export_p1.ExportContext.from_dict(build.data)
+            if build.missing:
+                context_note = "；LocalDB 元数据缺 {} 项".format(len(build.missing))
+        except Exception as exc:  # noqa: BLE001 — 元数据不可用只降级（GUI 同款）
+            context = None
+            context_note = "；LocalDB 元数据不可用（{}）".format(exc)
+    try:
+        result = mup_offline_export.export_case(
+            job["output_dir"], case=job["case"], synthesis=int(job["synthesis"]),
+            name=job["name"], context=context,
+            overwrite=bool(job.get("overwrite")), vault=job.get("vault_root"))
+    except Exception as exc:  # noqa: BLE001 — OfflineExportError/MatrixExpandError/ExportError/OSError 一律不明成功
+        return {"ok": False, "exit_code": 2, "code": "export", "message": str(exc)}
+    return {"ok": True, "exit_code": 0, "code": "export",
+            "message": "五件套+manifest 已生成（{} 个文件）→ {}{}".format(
+                len(result.files), job["output_dir"], context_note),
+            "files": {key: str(path) for key, path in result.files.items()},
+            "warnings": list(result.warnings)}
+
+
+def _export_job_from_row(row: dict, default_site: Optional[str],
+                         base_dirs: list[Path]) -> tuple[dict, Optional[str]]:
+    """行 → 导出 job + 静态错误（None=可执行）。只读行内事实，不触库、不触 Vault。"""
+    case_token = str(row.get("case") or row.get("site") or default_site or "").strip()
+    output_dir = row.get("output-dir")
+    errors: list[str] = []
+    if not case_token:
+        errors.append("Case 身份无法解析：case/site 列都为空且无 default_site")
+    if not output_dir:
+        errors.append("output-dir 缺失（五件套落盘目录）")
+    if row.get("synthesis") in (None, ""):
+        errors.append("synthesis 缺失")
+    if errors:
+        return {}, "；".join(errors)
+    context = row.get("context")
+    return {
+        "case_token": case_token,
+        "synthesis": row["synthesis"],
+        "name": str(row.get("name") or "").strip() or case_token,
+        "output_dir": str(_resolve_output_path(str(output_dir), base_dirs)),
+        "context_path": str(_resolve_path(str(context), base_dirs)) if context else None,
+        "overwrite": bool(row.get("overwrite")),
+        "row": row["_row"],
+    }, None
+
+
+def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: bool,
+                            default_site: Optional[str], base_dirs: list[Path],
+                            vault_root: Optional[str], reader: Callable,
+                            output_probe: str, call_index: int,
+                            export_runner: Optional[Callable],
+                            case_resolver: Optional[Callable]) -> list[dict]:
+    """export_result 步的专用执行分支：填好 step，返回 rollback_plan 追加段。
+
+    每行=一次导出：身份解析 fail-closed（resolve_case_prefix，不给唯一 Case 兜底）→
+    dry-run 只判可导出性 / apply 真导出（export_case 落五件套+manifest）→ apply 成功后
+    跑写后文件面探针（五件套+manifest 存在且 sha256 自洽）。任一行失败 → 步 failed
+    停链（行=声明意图，不静默：G2 同哲学）。导出零库写 ⇒ 无 rollback.sql，rollback_plan
+    记 no_db_writes 段（rollback_sequence 跳过），undo=删输出目录下的导出文件。
+    """
+    runner = export_runner or _default_export_runner
+    resolver = case_resolver or _default_case_resolver
+    rollback_entries: list[dict] = []
+    for offset, row in enumerate(rows):
+        order = call_index + offset + 1
+        where = "export_result 第 {} 行".format(row["_row"])
+        job, static_error = _export_job_from_row(row, default_site, base_dirs)
+        if static_error:
+            step["status"] = "failed"
+            step["reason"] = "{}：{}".format(where, static_error)
+            return rollback_entries  # 静态错误：本行没跑，后续行也无从谈起
+        resolved, note = resolver(job["case_token"], vault_root)
+        if not resolved:
+            step["status"] = "failed"
+            step["reason"] = ("{}：Case 身份解析失败 case_token={!r}（{}）——"
+                              "可在 case 列直接给 CaseGUID".format(
+                                  where, job["case_token"], note))
+            return rollback_entries
+        job["case"] = resolved
+        # 协调者复核修复：--vault-root 必须随 job 进执行通道（export_case/discover_wrp
+        # 的 vault= 形参），否则解析用副本 vault、取 .wrp 却回落到默认（生产）vault，
+        # 与 CLI 帮助“export_result 的 .wrp 发现同源”相悖——副本 vault 场景会静默导错源。
+        job["vault_root"] = vault_root
+        job["dry_run"] = not apply
+        result = runner(job)
+        entry = {"job": {key: job[key] for key in
+                         ("case_token", "case", "synthesis", "name", "output_dir",
+                          "context_path", "overwrite", "dry_run", "vault_root")},
+                 "exit_code": result.get("exit_code", 0 if result.get("ok") else 2),
+                 "ok": bool(result.get("ok")), "code": "export",
+                 "message": str(result.get("message") or ""),
+                 "rollback": None}  # 导出无库写：没有 rollback.sql，undo=删输出文件
+        if result.get("warnings"):
+            entry["warnings"] = result["warnings"]
+        step["calls"].append(entry)
+        rollback_entries.append({
+            "order": order, "sheet": "export-result", "section": step["section"],
+            "mode": "apply" if apply else "dry-run", "db": db, "sql_path": None,
+            "exists": False, "interface_ok": bool(result.get("ok")),
+            "auto_rollback": None, "no_db_writes": True,
+            "undo_hint": "文件面产物（五件套+manifest）在 {}：无 rollback.sql，"
+                         "清理=删除该目录下的导出文件".format(job["output_dir"])})
+        if not result.get("ok"):
+            step["status"] = "failed"
+            step["reason"] = "{}：导出失败——{}".format(where, entry["message"])
+            return rollback_entries
+        if apply:
+            # 写后核验走注册表里的文件面探针（params=行级 output_dir/name/synthesis/case；
+            # DB 探针不消费 params，reader 在此仅为签名统一）。
+            probe_hits = sr.run_probe(reader, db, output_probe, None,
+                                      params={"output_dir": job["output_dir"],
+                                              "name": job["name"],
+                                              "synthesis": job["synthesis"],
+                                              "case": job["case"]})
+            step["probes"].setdefault("output", []).extend(
+                {"site": job["case_token"], "probe": hit["probe"],
+                 "status": hit["status"], "count": hit["count"]}
+                for hit in probe_hits)
+            hard = [hit for hit in probe_hits
+                    if hit["status"] == "missing" and not hit["soft"]]
+            unknowns = [hit for hit in probe_hits if hit["status"] == "unknown"]
+            if hard:
+                step["status"] = "failed"
+                step["reason"] = "{}：写后探针 missing——{}".format(
+                    where, "；".join(hit["boundary"] or hit["label"] for hit in hard))
+                return rollback_entries
+            if unknowns:
+                entry["probe_unknown"] = "；".join(
+                    hit["boundary"] or hit["probe"] for hit in unknowns)
+                # 与既有 DB 探针路径同语义：unknown 不拦，但 step.reason 必须如实留痕
+                # （此前只写在 calls[].probe_unknown，报告顶层看不见——复审 P3-1）。
+                step["reason"] = "写后探针 unknown（不拦）：{}".format(entry["probe_unknown"])
+    step["status"] = "ok"
+    return rollback_entries
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
-              runner: Optional[Callable] = None) -> dict:
-    """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。"""
+              runner: Optional[Callable] = None,
+              export_runner: Optional[Callable] = None,
+              case_resolver: Optional[Callable] = None) -> dict:
+    """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
+
+    export_runner / case_resolver（2026-11-08）：export_result 步的执行与解析通道，
+    生产实现见 _default_export_runner / _default_case_resolver，测试可注入替身。
+    """
     mode = "apply" if apply else "dry-run"
     tables, parse_warnings, base_dirs = parse_workbook(excel_path)
 
@@ -1244,6 +1524,24 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 steps.append(step)
                 stopped = "步骤 {} 就绪预检未过".format(sheet)
                 break
+
+        if sheet == "export-result":
+            # 专用分支（不走 build_argv/_run_interface，理由见 CHAIN 注释与本文件头）。
+            # 终末步：call_index 推进只为 rollback_plan 的 order 可读，不再有后续调用。
+            rollback_plan.extend(_run_export_result_step(
+                step, rows, db=db, apply=apply, default_site=default_site,
+                base_dirs=base_dirs, vault_root=vault_root, reader=reader,
+                output_probe=output_probe, call_index=call_index,
+                export_runner=export_runner, case_resolver=case_resolver))
+            call_index += len(rows)
+            steps.append(step)
+            if step["status"] == "ok":
+                continue  # 导出不产库对象，不进 produced_earlier（它不是任何下游的生产者）
+            if apply:
+                stopped = ("步骤 {} 失败——停链（后续步骤未执行；导出无库写、无 rollback.sql，"
+                           "undo=删除输出目录下的导出文件，见 steps[].calls[].job）".format(sheet))
+                break
+            continue
 
         argv_sets = build_argv(sheet, rows, db, apply, default_site, base_dirs,
                                vault_root, mup_dir)
@@ -1388,6 +1686,8 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
     plan = manifest_report.get("rollback_plan")
     if isinstance(plan, list) and plan:
         for item in plan:
+            if item.get("no_db_writes"):
+                continue  # export_result 等文件面调用：零库写、无 rollback.sql，无撤销面可记
             _take(item.get("order"), item.get("sheet"), item.get("section"),
                   item.get("mode", "apply"), item.get("db"), item.get("sql_path"),
                   bool(item.get("interface_ok", True)))
@@ -1598,8 +1898,9 @@ def _rollback_entry(manifest_path: Path, apply: bool, db: Optional[str],
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Excel 驱动建站薄编排层：解析多 sheet Excel → 按序调既有 9 接口 CLI。"
-                    "默认 dry-run；--apply 才落库且只接受 *_verify/_test/_sandbox 副本库。")
+        description="Excel 驱动建站薄编排层：解析多 sheet Excel → 按序调既有 9 接口 CLI "
+                    "+ export_result 离线导出。默认 dry-run；--apply 才落库且只接受 "
+                    "*_verify/_test/_sandbox 副本库。")
     parser.add_argument("--excel", help="多 sheet 工作簿路径（跑链时必填）")
     parser.add_argument("--db", help="目标副本库（生产库 MUPLocalDb 硬拒；跑链时必填）")
     parser.add_argument("--apply", action="store_true",
@@ -1608,8 +1909,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="G3 级联回滚：按 excel_build_manifest.json 的 rollback_plan "
                              "逆序执行各步 rollback.sql（默认只列序列，加 --apply 才执行）。"
                              "同样吃生产库硬拒 + 白名单守卫")
-    parser.add_argument("--vault-root", help="副本 vault 根（weather/terrain-tif 需要，"
-                                             "不得指向生产 vault）")
+    parser.add_argument("--vault-root", help="副本 vault 根（weather/terrain-tif 与 "
+                                             "export_result 的 .wrp 发现同源；不得指向生产 vault）")
     parser.add_argument("--mup-dir", help="MUP 安装目录（weather 的 C# 宿主定位）")
     parser.add_argument("--out-dir", help="manifest 与各步 plan/rollback 产物目录")
     parser.add_argument("--json", action="store_true",
