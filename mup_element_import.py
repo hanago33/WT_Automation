@@ -52,10 +52,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 import mup_weather_import as mw
+import mup_pcm
 
 __all__ = [
     "ElementSpec", "ElementPlan", "parse_element_arg", "build_plan", "apply_plan",
-    "run", "main",
+    "run", "main", "parse_ground_elevation",
 ]
 
 DISC_MAST = "MTDElementMast"
@@ -125,6 +126,21 @@ def parse_element_arg(kind: str, text: str) -> tuple[Optional[ElementSpec], Opti
         except ValueError as exc:
             return None, f"{label}: 坐标解析失败（{exc}）"
     return spec, None
+
+
+def parse_ground_elevation(text: str) -> tuple[Optional[tuple[str, float]], Optional[str]]:
+    """Parse a repeatable `label=value` ground elevation argument (fail closed)."""
+    parts = str(text).split("=", 1)
+    label = parts[0].strip()
+    if len(parts) != 2 or not label or not parts[1].strip():
+        return None, f"--ground-elevation 需要 label=value（收到: {text}）"
+    try:
+        value = float(parts[1].strip())
+    except ValueError as exc:
+        return None, f"{label}: 地面高程解析失败（{exc}）"
+    if not value == value or value in (float("inf"), float("-inf")):
+        return None, f"{label}: 地面高程必须是有限数"
+    return (label, value), None
 
 
 # --- 工具 -------------------------------------------------------------------
@@ -226,7 +242,9 @@ class ElementPlan:
             "site_id": self.site_id, "site_name": self.site_name,
             "case_id": self.case_id, "config_id": self.config_id,
             "config_name": self.config_name,
-            "elements": [{k: v for k, v in e.items() if k != "spec"} for e in self.elements],
+            "elements": [{k: v for k, v in e.items()
+                          if k not in ("spec", "pcm_insert_hex")}
+                         for e in self.elements],
         }
 
 
@@ -240,15 +258,16 @@ def _insert_element(elem: dict, site_id: str, referential: Optional[str]) -> str
         diam, posres = "0.0", "0"   # 生产全库 147 行皆 0/0
     else:
         diam, posres = "NULL", "NULL"
+    pcm_hex = elem.get("pcm_insert_hex") or "NULL"
     return (
         "INSERT INTO dbo.Elements (Id,Label,ReferentialFileName,IsFromPostCFD,State,"
         "Point_X,Point_Y,Point_HZ,Point_HZCoordType,Quad_HZCoordType,WT_Diameter,WT_PosRes,"
-        "Discriminator,Parent_Id) VALUES ("
+        "Discriminator,Parent_Id,PersistentComputationModel) VALUES ("
         f"{mw._sql_literal(elem['id'])},{_sql_text(elem['label'])},"
         f"{_sql_text(referential)},0,0,"
         f"{_coord_or_null(elem['x'])},{_coord_or_null(elem['y'])},{_coord_or_null(elem['z'])},"
         f"{hzct},{quadct},{diam},{posres},"
-        f"{mw._sql_literal(DISC_BY_KIND[kind])},{mw._sql_literal(site_id)});"
+        f"{mw._sql_literal(DISC_BY_KIND[kind])},{mw._sql_literal(site_id)},{pcm_hex});"
     )
 
 
@@ -256,7 +275,10 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                case: str = DEFAULT_CASE_NAME, config_name: str = DEFAULT_CONFIG_NAME,
                referential: Optional[str] = None,
                vp_hmin: float = 20.0, vp_hmax: float = 200.0, vp_step: float = 20.0,
-               allow_unverified_result: bool = False) -> mw.ImportResult:
+               allow_unverified_result: bool = False, pcm: bool = False,
+               ground_elevations: Optional[dict[str, float]] = None,
+               pcm_id_start: Optional[int] = None,
+               allow_id_overlap: bool = False) -> mw.ImportResult:
     issues: list[mw.ImportIssue] = []
     for spec in specs:
         issues.extend(spec.validate())
@@ -269,6 +291,42 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
         seen.add(key)
     if not specs:
         issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "至少提供一个 --mast/--turbine/--result"))
+    grounds = dict(ground_elevations or {})
+    labels = [str(s.label) for s in specs]
+    label_counts = {label: labels.count(label) for label in set(labels)}
+    ambiguous_grounds = sorted(k for k in grounds if label_counts.get(k, 0) > 1)
+    unknown_grounds = sorted(set(grounds) - set(labels))
+    if unknown_grounds:
+        issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
+                                     "--ground-elevation 含本次元素外的 Label: "
+                                     + "、".join(unknown_grounds)))
+    if ambiguous_grounds:
+        issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
+                                     "--ground-elevation 的 Label 在本次元素里不唯一: "
+                                     + "、".join(ambiguous_grounds)))
+    if pcm:
+        if (vp_hmin == 0 and vp_hmax == 0 and vp_step == 0
+                and any(s.kind == "turbine" for s in specs)):
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                "--pcm 不接受风机 VertProfiles 占位 0/0/0：PCM 必须有 Step>0 的虚拟风廓线；"
+                "请用生产主导金样 20/200/20 或其他有效参数"))
+        unsupported = [s for s in specs if s.kind not in ("mast", "turbine")]
+        if unsupported:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.PRECONDITION,
+                "--pcm 不支持结果点（MTDElementPoint 无计算点模型），拒绝: "
+                + "、".join(s.label for s in unsupported)))
+        missing = [str(s.label) for s in specs
+                   if s.kind in ("mast", "turbine") and str(s.label) not in grounds]
+        if missing:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.PRECONDITION,
+                "--pcm 必须由 --ground-elevation 显式提供每个 mast/turbine 的地面高程；"
+                "离线不猜 DEM/0；缺失: " + "、".join(missing)))
+        if pcm_id_start is not None and int(pcm_id_start) < 1:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
+                                         "--pcm-id-start 必须 >= 1"))
     # E-P1-1：结果点判别值（MTDElementPoint）属 inference、未经 MUP GUI 验收，
     # 必须显式确认才放行（风格同 mup_cfd_import 的 --allow-unverified-atlas）。
     if any(s.kind == "result" for s in specs) and not allow_unverified_result:
@@ -286,7 +344,11 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
             f"风廓线占位参数不合法: HMin={vp_hmin} HMax={vp_hmax} Step={vp_step}"
             "（需 Step>0 且 HMax>=HMin>=0；主导金样 20/200/20；test 站少数态为三 0）"))
     if issues:
-        return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
+        codes = {i.code for i in issues}
+        code = (mw.ImportCode.PRECONDITION if mw.ImportCode.PRECONDITION in codes
+                else mw.ImportCode.INPUT)
+        messages = [i.message for i in issues if i.code == code] or [i.message for i in issues]
+        return mw.ImportResult(False, code, "；".join(messages), issues=issues)
 
     site_id, site_name, case_id, err = _resolve_site_and_case(db, site, case)
     if err:
@@ -319,6 +381,33 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
 
     stmts: list[str] = []
     elements: list[dict] = []
+    pcm_elements: list[mup_pcm.ElementPcm] = []
+    id_start: Optional[int] = None
+    if pcm:
+        try:
+            # Always read the current global maximum: even an explicit test-only
+            # start must not silently overlap an existing ComputationId.
+            current_next = mup_pcm.next_computation_id(db)
+            if pcm_id_start is not None and int(pcm_id_start) < current_next \
+                    and not allow_id_overlap:
+                return mw.ImportResult(False, mw.ImportCode.INPUT,
+                                       f"--pcm-id-start {pcm_id_start} 小于等于全库现有 "
+                                       f"ComputationId 最大值（下一个可用 ID={current_next}）；"
+                                       "如需刻意重叠请显式加 --allow-id-overlap")
+            id_start = (int(pcm_id_start) if pcm_id_start is not None
+                        else current_next)
+            for spec in specs:
+                # Element GUIDs are not allocated yet; blank IDs are replaced below.
+                pcm_elements.append(mup_pcm.ElementPcm(
+                    element_id="", label=str(spec.label), kind=str(spec.kind),
+                    points=mup_pcm.build_element_points(
+                        "", str(spec.label), str(spec.kind), float(spec.x), float(spec.y),
+                        float(spec.z), float(grounds[str(spec.label)]),
+                        vp_hmin=vp_hmin, vp_hmax=vp_hmax, vp_step=vp_step,
+                        hz_coord_type=1)))
+        except mup_pcm.PcmError as exc:
+            return mup_pcm.import_result_from_error(exc)
+        pcm_elements = mup_pcm.assign_ids(pcm_elements, id_start)
     for spec in specs:
         elem = {
             "id": str(uuid.uuid4()), "kind": spec.kind, "label": spec.label,
@@ -329,9 +418,36 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                   if spec.kind == "turbine" else None,
             "spec": spec,
         }
+        if pcm:
+            elem["ground_z"] = float(grounds[str(spec.label)])
+            elem["ground_z_source"] = "--ground-elevation"
+            pcm_elem = pcm_elements[len(elements)]
+            pcm_elem.element_id = elem["id"]
+            pcm_elem.points = [mup_pcm.replace(p, element_id=elem["id"])
+                               for p in pcm_elem.points]
+            elem["pcm_points"] = len(pcm_elem.points)
+            elem["pcm_id_range"] = [pcm_elem.points[0].id_point,
+                                    pcm_elem.points[-1].id_point]
+            elem["pcm_id_start"] = id_start
         elements.append(elem)
+    pcm_hex_by_id: dict[str, str] = {}
+    if pcm:
+        try:
+            blobs = mup_pcm.serialize(pcm_elements)
+        except mup_pcm.PcmError as exc:
+            return mup_pcm.import_result_from_error(exc)
+        for elem in elements:
+            blob = blobs.get(elem["id"])
+            if not blob:
+                return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                                       f"元素 {elem['label']} 缺少 PCM 字节")
+            pcm_hex_by_id[elem["id"]] = mw._sql_hex(blob)
+            elem["pcm_bytes"] = len(blob)
+            # plan.json / dry-run must show metadata only, never the full blob.
+            elem["pcm_insert_hex"] = pcm_hex_by_id[elem["id"]]
+    for elem in elements:
         stmts.append(_insert_element(elem, site_id, referential))
-        if spec.kind == "turbine":
+        if elem["kind"] == "turbine":
             # 主导金样（生产 144/147 行）：HMin=20/HMax=200/Step=20（轮毂+10 档，
             # 综合侧计算点同口径）；test 站 JWD 3 行 0/0/0 是少数态，需复现时用
             # --vp-hmin 0 --vp-hmax 0 --vp-step 0 显式选择（侧审 E-P1-2）。
@@ -416,6 +532,23 @@ def _verify(db: str, plan: ElementPlan) -> mw.ImportResult:
     if not all(checks.values()):
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致",
                                data={"checks": checks})
+    pcm_elems = [e for e in plan.elements if e.get("pcm_points")]
+    if pcm_elems:
+        try:
+            pcm_map = mup_pcm.read_key_map(db, [e["id"] for e in pcm_elems])
+        except mup_pcm.PcmError as exc:
+            return mup_pcm.import_result_from_error(
+                mup_pcm.PcmError(f"PCM 写后读回失败: {exc}", mw.ImportCode.VERIFY))
+        for elem in pcm_elems:
+            low, high = elem["pcm_id_range"]
+            expected = list(range(int(low), int(high) + 1))
+            if pcm_map.get(elem["id"]) != expected:
+                checks[elem["label"] + ":pcm"] = False
+                return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                                       f"PCM 写后校验不一致: {elem['label']} "
+                                       f"实得 {pcm_map.get(elem['id'])} 期望 {expected}",
+                                       data={"checks": checks})
+            checks[elem["label"] + ":pcm"] = True
     return mw.ImportResult(True, mw.ImportCode.OK, "写后校验通过",
                            data={"checks": checks, "element_count": len(plan.elements)})
 
@@ -450,7 +583,10 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
         referential: Optional[str] = None, apply: bool = False,
         out_dir: Optional[Path] = None,
         vp_hmin: float = 20.0, vp_hmax: float = 200.0, vp_step: float = 20.0,
-        allow_unverified_result: bool = False) -> mw.ImportResult:
+        allow_unverified_result: bool = False, pcm: bool = False,
+        ground_elevations: Optional[dict[str, float]] = None,
+        pcm_id_start: Optional[int] = None,
+        allow_id_overlap: bool = False) -> mw.ImportResult:
     if apply and mw.is_prod_db(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"拒绝写生产库 {db}")
     if apply and not mw.apply_ok(db):
@@ -460,7 +596,10 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
 
     planned = build_plan(specs, db, site=site, case=case, config_name=config_name,
                          referential=referential, vp_hmin=vp_hmin, vp_hmax=vp_hmax,
-                         vp_step=vp_step, allow_unverified_result=allow_unverified_result)
+                         vp_step=vp_step, allow_unverified_result=allow_unverified_result,
+                         pcm=pcm, ground_elevations=ground_elevations,
+                         pcm_id_start=pcm_id_start,
+                         allow_id_overlap=allow_id_overlap)
     if not planned.ok:
         return planned
     plan: ElementPlan = planned.data["plan_obj"]
@@ -477,14 +616,24 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
         "discriminator_evidence": {e["discriminator"]: evidence[e["discriminator"]]
                                    for e in plan.elements},
         "vp_defaults": {"hmin": vp_hmin, "hmax": vp_hmax, "step": vp_step},
+        "pcm": bool(pcm),
+        "ground_elevation_source": "--ground-elevation" if pcm else None,
         "plan": plan.to_dict(), "wtg_checks": planned.data["wtg_checks"],
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
     (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
 
     if not apply:
+        summary = [
+            {"label": e["label"], "pcm_points": e.get("pcm_points", 0),
+             "pcm_id_range": e.get("pcm_id_range"),
+             "ground_z": e.get("ground_z"),
+             "ground_z_source": e.get("ground_z_source")}
+            for e in plan.elements if pcm
+        ]
         return mw.ImportResult(True, mw.ImportCode.OK, "dry-run 完成（未写库）",
                                data={"plan": plan.to_dict(),
+                                     "pcm_summary": summary,
                                      "wtg_checks": planned.data["wtg_checks"],
                                      "out_dir": str(work),
                                      "rollback": str(work / "rollback.sql")})
@@ -530,6 +679,15 @@ def _build_parser() -> argparse.ArgumentParser:
                    action="store_true",
                    help="结果点判别值 MTDElementPoint 属 inference 未经 MUP 验收，"
                         "显式确认后才写 --result（风格同 --allow-unverified-atlas）")
+    p.add_argument("--pcm", action="store_true",
+                   help="为本次 mast/turbine 生成并写入 Elements.PersistentComputationModel")
+    p.add_argument("--ground-elevation", action="append", default=[],
+                   metavar="LABEL=VALUE",
+                   help="显式地面高程（m，可重复）；--pcm 时每个 mast/turbine 必填")
+    p.add_argument("--pcm-id-start", type=int,
+                   help="可选：固定 PCM 起始 ComputationId（仅测试/复现；默认扫全库最大值+1）")
+    p.add_argument("--allow-id-overlap", action="store_true",
+                   help="显式允许 --pcm-id-start 与全库现有 ComputationId 重叠（仅特殊复现）")
     p.add_argument("--db", required=True)
     p.add_argument("--apply", action="store_true", help="显式写库（默认 dry-run）")
     p.add_argument("--out-dir")
@@ -548,6 +706,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                 issues.append(mw.ImportIssue(mw.ImportCode.INPUT, err))
             elif spec:
                 specs.append(spec)
+    grounds: dict[str, float] = {}
+    for text in args.ground_elevation:
+        parsed, err = parse_ground_elevation(text)
+        if err:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, err))
+        elif parsed:
+            label, value = parsed
+            if label in grounds:
+                issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
+                                             f"--ground-elevation Label 重复: {label}"))
+            grounds[label] = value
     if issues:
         result = mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
         if args.json:
@@ -561,11 +730,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                  referential=args.referential, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None,
                  vp_hmin=args.vp_hmin, vp_hmax=args.vp_hmax, vp_step=args.vp_step,
-                 allow_unverified_result=args.allow_unverified_result)
+                 allow_unverified_result=args.allow_unverified_result,
+                 pcm=args.pcm, ground_elevations=grounds,
+                 pcm_id_start=args.pcm_id_start,
+                 allow_id_overlap=args.allow_id_overlap)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(("[OK] " if result.ok else "[FAIL] ") + result.message)
+        for row in result.data.get("pcm_summary") or []:
+            print(f"  pcm {row['label']}: points={row['pcm_points']} "
+                  f"ids={row['pcm_id_range']} ground_z={row['ground_z']} "
+                  f"source={row['ground_z_source']}")
         for issue in result.issues:
             print("  " + issue.code + ": " + issue.message)
     return result.exit_code()
