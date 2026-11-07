@@ -139,7 +139,8 @@ MUP WT 用户手册高级注释（英文原版、中文译本、PDF）及两份�
 ## 10-发布记录
 
 各版本发布说明原文：`RELEASE_NOTES_v4.0.0.md`、`RELEASE_NOTES_v5.0.0.md`、`RELEASE_NOTES_v5.7.0.md`、
-`RELEASE_NOTES_v5.8.0.md`、`RELEASE_NOTES_v5.9.0.md`。新增 Release 时在此目录追加同名文件。
+`RELEASE_NOTES_v5.8.0.md`、`RELEASE_NOTES_v5.9.0.md`、`RELEASE_NOTES_v5.10.0.md`。
+新增 Release 时在此目录追加同名文件。
 
 ## 99-归档
 
