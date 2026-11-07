@@ -51,6 +51,7 @@ __all__ = [
     "export_case",
     "main",
     "write_mup_text",
+    "sha256_file",
 ]
 
 MUP_TEXT_ENCODING = "utf-8-sig"  # MUP 写出带 BOM
@@ -108,15 +109,45 @@ def write_mup_text(path: str | Path, text: str) -> Path:
     return target
 
 
-def _sha256(path: Path, chunk: int = 1 << 20) -> str:
+def sha256_file(path: str | Path, chunk: int = 1 << 20) -> str:
+    """文件字节流的 SHA-256（公开面：文件面探针等外部消费方按此调用，不依赖私有名）。"""
     digest = hashlib.sha256()
-    with path.open("rb") as fh:
+    with Path(path).open("rb") as fh:
         while True:
             block = fh.read(chunk)
             if not block:
                 break
             digest.update(block)
     return digest.hexdigest()
+
+
+# 旧内部名保留为别名：tests/test_mup_offline_export.py 等既有消费方按 _sha256 引用。
+_sha256 = sha256_file
+
+
+def _sweep_partial_export(out_dir: Path, preexisting: set[Path]) -> tuple[list[str], list[str]]:
+    """导出中途失败的回删（P3-7）：只删本次新建的文件，既有文件一律不碰。
+
+    「本次新建」= 失败时在场、但写盘前快照（preexisting）里没有的文件。excel 构表
+    半途崩可能留下没进 written 清单的残件（如已 save 的综合簿），所以按目录快照对账
+    而不是只回删 written。返回 (removed, kept)；kept 非空 = 有残件删不掉（占用/权限），
+    调用方必须把它带进错误消息，不得静默。
+    """
+    removed: list[str] = []
+    kept: list[str] = []
+    try:
+        current = sorted(out_dir.iterdir())
+    except OSError:
+        return removed, kept
+    for path in current:
+        if path in preexisting or not path.is_file():
+            continue
+        try:
+            path.unlink()
+            removed.append(path.name)
+        except OSError:
+            kept.append(path.name)
+    return removed, kept
 
 
 # --------------------------------------------------------------------------
@@ -192,7 +223,9 @@ def export_case(
     names = build_output_names(name, synthesis)
     targets = {key: out / value for key, value in names.items() if key != "manifest"}
     if not overwrite:
-        existing = [str(path) for path in targets.values() if path.exists()]
+        # P3-8（2026-11-08 复审）：冲突集必须含 manifest 本身——此前只查五件套，而
+        # manifest 最后写、无任何闸门，仅有旧 manifest 的输出目录会被新导出静默覆盖。
+        existing = [str(out / value) for value in names.values() if (out / value).exists()]
         if existing:
             raise OfflineExportError(
                 "refusing to overwrite existing outputs (pass overwrite=True): "
@@ -237,58 +270,75 @@ def export_case(
         warnings.append("freshness gate not evaluated (no sent_at supplied)")
 
     written: dict[str, Path] = {}
+    # P3-7（2026-11-08 复审）：导出中途失败此前会留下「半套」产物，重跑 overwrite=false
+    # 会被同名文件拒、要人工清目录。写盘前先快照输出目录，失败回删的「本次新建」判据
+    # =「失败时在场、快照里没有」——只删这批；既有文件（含 overwrite=True 被覆盖的）
+    # 一律不碰，被覆盖者的内容已是本次完整产物，删了反而抹掉回退线索。
+    try:
+        preexisting = set(out.iterdir())
+    except OSError:
+        preexisting = set()
 
-    frequency = wrp.render_gui_text(render_labels)
-    written["frequency"] = write_mup_text(targets["frequency"], frequency)
+    try:
+        frequency = wrp.render_gui_text(render_labels)
+        written["frequency"] = write_mup_text(targets["frequency"], frequency)
 
-    turbulence = wrp.render_turbulence_gui_text(render_labels)
-    written["turbulence"] = write_mup_text(targets["turbulence"], turbulence)
+        turbulence = wrp.render_turbulence_gui_text(render_labels)
+        written["turbulence"] = write_mup_text(targets["turbulence"], turbulence)
 
-    production = wrp.render_production_gui_text(render_labels, kind=production_kind)
-    written["production"] = write_mup_text(targets["production"], production)
+        production = wrp.render_production_gui_text(render_labels, kind=production_kind)
+        written["production"] = write_mup_text(targets["production"], production)
 
-    context_missing: list[str] = []
-    if include_excel:
-        ctx = _resolve_context(context, synthesis=synthesis, name=name, source=source)
-        context_missing = list(getattr(ctx, "missing", []) or [])
-        paths = excel.export_case(wrp, ctx, out, f"{name}_S{synthesis}")
-        written["synthesis"] = paths["synthesis"]
-        written["iec"] = paths["iec"]
+        context_missing: list[str] = []
+        if include_excel:
+            ctx = _resolve_context(context, synthesis=synthesis, name=name, source=source)
+            context_missing = list(getattr(ctx, "missing", []) or [])
+            paths = excel.export_case(wrp, ctx, out, f"{name}_S{synthesis}")
+            written["synthesis"] = paths["synthesis"]
+            written["iec"] = paths["iec"]
 
-    manifest = {
-        "generator": "mup_offline_export",
-        "manifest_version": 1,
-        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "case": case,
-        "synthesis": synthesis,
-        "name": name,
-        "production_kind": production_kind,
-        "source": {
-            "path": str(source),
-            "size": source.stat().st_size,
-            "mtime": source.stat().st_mtime,
-            "sha256": _sha256(source),
-        },
-        "gate": gate_dict,
-        "context_missing": context_missing,
-        "labels": ([str(item) for item in render_labels] if render_labels else sorted(turbine_labels, key=expander._natural_key)),
-        "outputs": [
-            {
-                "role": role,
-                "path": str(path),
-                "name": path.name,
-                "size": path.stat().st_size,
-                "sha256": _sha256(path),
-            }
-            for role, path in written.items()
-        ],
-        "warnings": warnings,
-    }
-    manifest_path = out / names["manifest"]
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    written["manifest"] = manifest_path
+        manifest = {
+            "generator": "mup_offline_export",
+            "manifest_version": 1,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "case": case,
+            "synthesis": synthesis,
+            "name": name,
+            "production_kind": production_kind,
+            "source": {
+                "path": str(source),
+                "size": source.stat().st_size,
+                "mtime": source.stat().st_mtime,
+                "sha256": sha256_file(source),
+            },
+            "gate": gate_dict,
+            "context_missing": context_missing,
+            "labels": ([str(item) for item in render_labels] if render_labels else sorted(turbine_labels, key=expander._natural_key)),
+            "outputs": [
+                {
+                    "role": role,
+                    "path": str(path),
+                    "name": path.name,
+                    "size": path.stat().st_size,
+                    "sha256": sha256_file(path),
+                }
+                for role, path in written.items()
+            ],
+            "warnings": warnings,
+        }
+        manifest_path = out / names["manifest"]
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        written["manifest"] = manifest_path
+    except Exception as exc:  # noqa: BLE001 — 任何中途失败都先回删本次新建的半套产物再上抛
+        removed, kept = _sweep_partial_export(out, preexisting)
+        note = "已回删本次新建产物：{}".format("、".join(removed)) if removed \
+            else "本次没有新建产物可回删"
+        if kept:
+            note += "；以下文件回删失败、需人工清理：{}".format("、".join(kept))
+        raise OfflineExportError(
+            "导出中断（{}）；{}；输出目录 {}".format(exc, note, out)) from exc
 
     return OfflineExportResult(
         case=case or source.name,

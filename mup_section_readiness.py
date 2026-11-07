@@ -120,7 +120,17 @@ def _check_export_result_outputs(params):
     present = 0
     paths: dict[str, Path] = {}
     for role in roles:
-        path = base / names[role]
+        filename = names.get(role)
+        if not filename:
+            # P3-4（2026-11-08 复审）：build_output_names 的角色集合与探针契约漂移时，
+            # 此前 names[role] 的 KeyError 会被 run_probe 统一兜成 unknown（不误报但
+            # 会放行）。显式判 missing：交付件契约缺一个角色是可断言的缺陷，fail-closed
+            # 不按 ready 放行，boundary 写明漂移本身（修探针/导出两侧任一即可消除）。
+            return (STATUS_MISSING, present,
+                    "命名规则漂移：build_output_names({!r}, {}) 缺 role={}，"
+                    "六件交付物契约不完整（fail-closed，不按 ready 放行）".format(
+                        name, synthesis, role))
+        path = base / filename
         paths[role] = path
         try:
             if path.is_file():
@@ -128,7 +138,7 @@ def _check_export_result_outputs(params):
                 continue
         except OSError:
             pass
-        missing_files.append(names[role])
+        missing_files.append(filename)
     if missing_files:
         return (STATUS_MISSING, present,
                 "输出目录 {} 缺导出产物：{}".format(output_dir, "、".join(missing_files)))
@@ -158,7 +168,7 @@ def _check_export_result_outputs(params):
             continue
         path = paths[role]
         try:
-            digest = mup_offline_export._sha256(path)
+            digest = mup_offline_export.sha256_file(path)  # P3-4：公开面，不依赖私有 _sha256
         except OSError as exc:
             drift.append("{} 摘要重算失败：{}".format(names[role], exc))
             continue
