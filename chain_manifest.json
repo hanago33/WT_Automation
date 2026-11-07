@@ -87,7 +87,8 @@
       "requiresRuntime": ["outputDir"],
       "dependsOn": ["comprehensive"],
       "readyProbe": "none",
-      "outputProbe": "none"
+      "outputProbe": "export_result_outputs",
+      "note": "2026-11-08 数据层接入：Excel 链新增 export_result sheet（mup_excel_build.CHAIN 第 10 步），有行时调 mup_offline_export.export_case 从 Vault 的 {CaseGUID}_synthesis_{n}.wrp 离线产五件套+manifest（只读 Vault/LocalDB，不启动 MUP、不实跑计算、无库写故无 rollback.sql）。readyProbe=none 的理由：导出的真前置是 Vault 文件面的 .wrp，不是库对象；库面代理（综合卡）已由 dependsOn=comprehensive 的既有预检语义覆盖，而 .wrp 判据需要行级 params（synthesis/name/output-dir），预检的通用探针接口拿不到——故选 none + 步内自检（export 步每行先 resolve_case_prefix→discover_wrp fail-closed，比预检更强且带全行上下文）。outputProbe=export_result_outputs（mup_section_readiness 注册的文件面探针，kind=files）：五件套+manifest 六文件按 mup_offline_export.build_output_names 判存在 + manifest 逐产物 sha256 重算自洽；缺 params 一律 unknown 不拦。行语义：export_result 行只能指向 Vault 里已有真实计算产物的项目（数据层永不实跑综合，本链新建的站点不会有 .wrp）；无行=skipped（既有语义），有行而解析不到 Case/.wrp/输出已存在且未允许覆盖=该步 failed 停链（行=声明意图，不静默）。site 列是 Vault 身份链的解析令牌（生产 LocalDB 只 SELECT + Vault 扫描），不按 --db 副本库的 Sites 表探——导出输入来自 Vault，与链上建的副本库无关。"
     }
   }
 }

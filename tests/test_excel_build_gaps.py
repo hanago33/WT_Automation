@@ -712,9 +712,12 @@ class TestG5SampleCarriesCfdAndSynthesisRows(unittest.TestCase):
             self.assertTrue(outputs, sheet)
             self.assertEqual({o["probe"] for o in outputs}, {probe})
             self.assertTrue(all(o["status"] == "ready" for o in outputs), outputs)
-        # 九步都在链上（skipped 只允许没有行的 sheet；样例现在九个 sheet 全有行）
-        self.assertEqual([s["status"] for s in report["steps"]], ["ok"] * 9)
-        # G3：九步的 rollback.sql 路径也全记下了（清理入口拿得到完整序列）
+        # 十步都在链上（2026-11-08 起 export_result 是第 10 步；样例没有导出行 →
+        # skipped 是它的合法语义，其余九个 sheet 全有行全 ok）
+        self.assertEqual([s["status"] for s in report["steps"]], ["ok"] * 9 + ["skipped"])
+        self.assertEqual(report["steps"][-1]["sheet"], "export-result")
+        # G3：九步的 rollback.sql 路径也全记下了（清理入口拿得到完整序列；
+        # export_result 步样例里没跑，不产生 no_db_writes 段）
         self.assertEqual(len(report["rollback_plan"]), len(calls))
         self.assertTrue(all(item["sql_path"] for item in report["rollback_plan"]))
         self.assertEqual(report["rollback_gaps"], [])
