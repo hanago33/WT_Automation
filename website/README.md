@@ -366,7 +366,7 @@ python -m http.server 8000
 
 网站内容基于以下实际项目文件：
 
-- 项目架构参考：`PROJECT_ARCHITECTURE.md`
+- 项目架构参考：`docs/01-架构与设计/PROJECT_ARCHITECTURE.md`
 - 项目讲解资料参考：`docs/06-论文与汇报\汇报\WT_Automation_项目讲解材料_讲稿_更新版.md`
 - 项目结构参考：`docs/01-架构与设计\项目结构树_精简美化版.md`
 - 核心代码参考：根目录下的各个 `.py` 文件

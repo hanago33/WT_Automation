@@ -17,8 +17,10 @@ from openpyxl.utils import get_column_letter
 
 RHO0 = 1.225  # 标准空气密度 kg/m3
 
-OUT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "逐时功率计算模板.xlsx")
+# 本脚本位于 tools/dev_utils/，输出仍写回仓库根，保持移动前的行为。
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+OUT_PATH = os.path.join(_REPO_ROOT, "逐时功率计算模板.xlsx")
 
 # ---------- 样式 ----------
 HDR_FILL = PatternFill("solid", fgColor="1F4E78")

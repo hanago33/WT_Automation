@@ -21,6 +21,7 @@
 | [07-外部参考资料](#07-外部参考资料) | MUP 官方手册（中/英）、参考文献、控件信息 | 查 MUP 领域知识 |
 | [08-数据与资产](#08-数据与资产) | 步骤耗时统计、手册译制映射表 | 做性能分析 / 维护译本 |
 | [09-规范与手册](#09-规范与手册) | 步骤填写规范、微尺度高级技术注释、内网便携环境维护手册 | 写步骤 / 补领域知识 / 维护内网运行环境 |
+| [10-发布记录](#10-发布记录) | 历史版本 Release Notes（v4.0.0 起） | 查某版本改了什么 |
 | [99-归档](#99-归档) | 临时脚本残留（见文末说明） | 一般不读 |
 
 ---
@@ -135,6 +136,11 @@ MUP WT 用户手册高级注释（英文原版、中文译本、PDF）及两份�
 `WT_微尺度高级技术注释_中文版.md`（MUP 微尺度领域知识，96 KB）、
 `内网便携Python环境维护手册.md`（3.8→3.11 升级方法、便携包制作/切换/回滚、依赖问题诊断，2026-09-10 建立）。
 
+## 10-发布记录
+
+各版本发布说明原文：`RELEASE_NOTES_v4.0.0.md`、`RELEASE_NOTES_v5.0.0.md`、`RELEASE_NOTES_v5.7.0.md`、
+`RELEASE_NOTES_v5.8.0.md`、`RELEASE_NOTES_v5.9.0.md`。新增 Release 时在此目录追加同名文件。
+
 ## 99-归档
 
 `临时脚本残留/` — 历史一次性脚本与其产物（`_tmp_*`，被 `.gitignore` 忽略、未纳入版本控制）。
@@ -193,11 +199,15 @@ MUP WT 用户手册高级注释（英文原版、中文译本、PDF）及两份�
 
 ### 诊断 / 独立小工具（可独立运行，未被 `.bat` 引用）
 
-`diagnose_mup_windows.py`、`diagnose_session.py`、`control_locator_probe.py`、`fix_server_gm_exe.py`、
-`wt_queue_selfcheck.py`、`wait_global_mapper_ready.py`、`build_auto_capture_index.py`、
-`build_control_map_library.py`、`build_image_template_library.py`、`image_template_index.py`、
-`make_power_template.py`、`text_tools.py`、`txt_merge_tool.py`、`ui_tars_runner.js`、
+`diagnose_session.py`、`control_locator_probe.py`、`fix_server_gm_exe.py`、`wt_queue_selfcheck.py`、
+`wait_global_mapper_ready.py`、`build_control_map_library.py`、`build_image_template_library.py`、
+`image_template_index.py`、`text_tools.py`、`txt_merge_tool.py`、`ui_tars_runner.js`、
 `WT_Automation.robot`、`mup_*.py`（MUP 资产/配置族）。
+
+以下三个已于 2026-11-07 归档到 `tools/dev_utils/`（均零代码引用）：
+`diagnose_mup_windows.py`、`build_auto_capture_index.py`、`make_power_template.py`。
+调用方式 `python tools/dev_utils/<脚本>.py`；前两者内部的仓库根解析已同步上溯，
+`make_power_template.py` 的输出路径仍写回仓库根。
 
 ### 杂项说明
 

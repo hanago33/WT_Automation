@@ -26,10 +26,16 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import sys
+
+# 本脚本位于 tools/dev_utils/，仓库根在其三级之上；须把根目录加入 sys.path
+# 才能复用根目录模块 image_template_index，路径语义与移动前保持一致。
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 import image_template_index
 
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 IMAGE_TEMPLATE_ROOT = os.path.join(PROJECT_ROOT, "image_templates")
 RECORDER_DIR = os.path.join(IMAGE_TEMPLATE_ROOT, "recorder_captures")
 LEGACY_SUBDIR = os.path.join(IMAGE_TEMPLATE_ROOT, "auto_captured", "recorder_legacy")

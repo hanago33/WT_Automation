@@ -236,4 +236,4 @@ sequenceDiagram
 
 ---
 
-核验：2026-09-11 / 涉及：`image_template_index.py`(全文)、`wt_projection_helpers.py`(L26–152)、`WT_Launcher.py`(L61, L1931–1966, L4957–4958, L5989–5997)、`wt_flow_executor.py`(L1916–2002)、`tools/ORC/`、`requirements.txt`、`内网同步说明.md`
+核验：2026-09-11 / 涉及：`image_template_index.py`(全文)、`wt_projection_helpers.py`(L26–152)、`WT_Launcher.py`(L61, L1931–1966, L4957–4958, L5989–5997)、`wt_flow_executor.py`(L1916–2002)、`tools/ORC/`、`requirements.txt`、`docs/09-规范与手册/内网同步说明.md`
