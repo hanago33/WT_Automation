@@ -31,6 +31,9 @@
   python tools/verify_tim_convert_datalayer.py --skip-build   # 复用已建副本库
   python tools/verify_tim_convert_datalayer.py --conversion-only  # 只跑阶段 A
 
+样本包与备份目录无内置默认路径（本机绝对路径不入库）：读环境变量
+WT_SAMPLE_ZIP / WT_VERIFY_BAK_DIR，或用 --zip / --bak-dir 显式指定。
+
 退出码：0 全部断言通过；1 任一断言失败；2 前置/守卫不成立。
 """
 from __future__ import annotations
@@ -39,6 +42,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sys
 import tempfile
 from datetime import datetime, timedelta
@@ -53,8 +57,10 @@ import mup_tim_convert as tc             # noqa: E402
 import verify_form_fill_datalayer as vf  # noqa: E402  (fingerprint/diff/build_copy_db)
 
 PROD_DB = "MUPLocalDb"
-DEFAULT_ZIP = Path(r"E:/My_RF_Project/WT test file/202608_Test.zip")
-DEFAULT_BAK_DIR = Path(r"E:/My_RF_Project/WT_Automation/mup_formfill_verify")
+# 复审 P2-4：本机绝对路径禁止入库（AGENTS.md 禁止事项）。默认值改由环境变量提供，
+# 缺省时在 main() 报清晰错误（--zip/--bak-dir/--samples-dir 等 CLI 参数保持不变）。
+DEFAULT_ZIP = os.environ.get("WT_SAMPLE_ZIP") or None
+DEFAULT_BAK_DIR = os.environ.get("WT_VERIFY_BAK_DIR") or None
 
 # 天气 8 表族（副本库对账面）：这些表允许有本次写入的增量，其余表必须与基线一致
 WEATHER_TABLES = ("Climatologies", "ClimatologyHeights", "ClimatologyStabilities",
@@ -336,10 +342,12 @@ def stage_imports(copy_db: str, vault_root: Path, base: Path, out_dir: Path,
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="tim 转换 + 多高度落库数据层验收")
     p.add_argument("--copy-db", default="MUPLocalDb_tim_convert_zc_verify")
-    p.add_argument("--bak-dir", default=str(DEFAULT_BAK_DIR))
+    p.add_argument("--bak-dir", default=DEFAULT_BAK_DIR,
+                   help="备份/副本工作目录（缺省读环境变量 WT_VERIFY_BAK_DIR）")
     p.add_argument("--vault-root", default=None,
                    help="沙盒 vault 根（必须新建空目录；默认 <bak-dir>/vault_tim_convert_zc）")
-    p.add_argument("--zip", default=str(DEFAULT_ZIP), help="市场样本压缩包")
+    p.add_argument("--zip", default=DEFAULT_ZIP,
+                   help="市场样本压缩包（缺省读环境变量 WT_SAMPLE_ZIP）")
     p.add_argument("--samples-dir", default=None, help="已解包样本目录（缺省解到临时目录）")
     p.add_argument("--golden", default=None,
                    help="生产金样 .tim（只读对比；缺省从生产 Vault 反查）")
@@ -349,6 +357,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--conversion-only", action="store_true", help="只跑阶段 A（不连库）")
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
+
+    # 缺省前置检查（复审 P2-4）：环境变量与 CLI 都没给时给出清晰指引，而不是报样本缺失
+    if not args.samples_dir and not args.zip:
+        raise SystemExit("未提供市场样本压缩包：请用 --zip 指定，或设置环境变量 WT_SAMPLE_ZIP")
+    needs_bak = (not args.skip_build) or not args.out_dir or not args.vault_root
+    if args.bak_dir is None and needs_bak:
+        raise SystemExit("未提供备份/副本工作目录：请用 --bak-dir 指定，"
+                         "或设置环境变量 WT_VERIFY_BAK_DIR")
 
     report: dict = {"copy_db": args.copy_db, "checks": [], "observations": []}
 

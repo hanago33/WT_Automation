@@ -496,6 +496,51 @@ class TestMultiHeightWriter(unittest.TestCase):
             # 独立断言 verify 收到的 vault_root 透传正确
             self.assertEqual(vm.call_args.args[2], Path(vault))
 
+    def test_apply_plan_second_vault_write_failure_rolls_back_first(self):
+        # 复审 P3-8：多 vault 部分写失败 → 已写文件回滚、一条 SQL 都不发
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as vault:
+            f50 = self._files_with_tim(tmp, [(630822816000000000, [(44, "1")])], "h50.tim")
+            f100 = self._files_with_tim(tmp, [(630822822000000000, [(44, "2")])], "h100.tim")
+            spec = self._spec(height=50.0, extra_heights=[100.0])
+            blobs = {50.0: w.MatrixBlobs(turb=b"t5"), 100.0: w.MatrixBlobs(turb=b"t10")}
+            files = {50.0: f50, 100.0: f100}
+            with unittest.mock.patch.object(w, "_query_rows", return_value=[]), \
+                    unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+                plan = w.build_plan_multi(spec, files, blobs, "MUPLocalDb_zc_test").data["plan_obj"]
+            hp100 = next(h for h in plan.height_plans if h.height == 100.0)
+            hp50 = next(h for h in plan.height_plans if h.height == 50.0)
+            # 第二层落点预置为目录 → write_bytes 抛 OSError（height_plans 按 spec.heights
+            # 排序，50 先写成功、100 写失败）
+            (Path(vault) / hp100.vault_rel_path).mkdir(parents=True)
+            with unittest.mock.patch.object(w, "_run_sql") as run_sql:
+                applied = w.apply_plan("MUPLocalDb_zc_test", plan, Path(vault))
+        self.assertFalse(applied.ok)
+        self.assertEqual(applied.code, w.ImportCode.DB_WRITE)
+        self.assertIn("Vault 写入失败", applied.message)
+        run_sql.assert_not_called()
+        self.assertFalse((Path(vault) / hp50.vault_rel_path).exists())   # 第一个已回滚
+
+    def test_apply_plan_sql_failure_deletes_written_files(self):
+        # 复审 P3-8：_run_sql 失败 → 已写 vault 文件全部删除、不进入校验
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as vault:
+            f50 = self._files_with_tim(tmp, [(630822816000000000, [(44, "1")])], "h50.tim")
+            f100 = self._files_with_tim(tmp, [(630822822000000000, [(44, "2")])], "h100.tim")
+            spec = self._spec(height=50.0, extra_heights=[100.0])
+            blobs = {50.0: w.MatrixBlobs(turb=b"t5"), 100.0: w.MatrixBlobs(turb=b"t10")}
+            files = {50.0: f50, 100.0: f100}
+            with unittest.mock.patch.object(w, "_query_rows", return_value=[]), \
+                    unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-1", "")):
+                plan = w.build_plan_multi(spec, files, blobs, "MUPLocalDb_zc_test").data["plan_obj"]
+            with unittest.mock.patch.object(w, "_run_sql", return_value=(False, "", "boom")), \
+                    unittest.mock.patch.object(w, "_verify_multi") as vm:
+                applied = w.apply_plan("MUPLocalDb_zc_test", plan, Path(vault))
+        self.assertFalse(applied.ok)
+        self.assertEqual(applied.code, w.ImportCode.DB_WRITE)
+        self.assertIn("写库失败", applied.message)
+        vm.assert_not_called()
+        for hp in plan.height_plans:
+            self.assertFalse((Path(vault) / hp.vault_rel_path).exists())
+
     def test_verify_multi_catches_missing_second_height(self):
         from datetime import datetime
         with tempfile.TemporaryDirectory() as tmp:
@@ -600,6 +645,55 @@ class TestMastTxtOrchestration(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertEqual(res.code, w.ImportCode.DB_GUARD)
         self.assertIn("--vault-root", res.message)
+
+    def test_mast_txt_temp_column_fails_closed_end_to_end(self):
+        # 复审 P1-1 端到端回归：Temp_50m_Avg [Deg C] 不得再被当风向 92 静默写库
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "mast-tim.txt"
+            txt.write_bytes(("Created by Windographer\r\n\r\nLatitude = N 46.3\r\n\r\n"
+                             "Date/Time\tAnem_50m_Avg [m/s]\tTemp_50m_Avg [Deg C]\t\r\n"
+                             "2023/04/02 00:00\t3.991\t-12.3\t\r\n").encode("ascii"))
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50)
+            res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=False,
+                        out_dir=Path(tmp) / "out", mast_txt=str(txt))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, w.ImportCode.INPUT)
+        self.assertIn("Temp_50m_Avg", res.message)
+        self.assertIn("mast-txt 转换失败", res.message)
+
+    def test_multi_height_rejects_tim_from(self):
+        # 复审 P2-1：多高度分支对 --tim-from 与 --tim 同口径显式拒绝，不得静默丢弃
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50,
+                              extra_heights=[100.0])
+            res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=False,
+                        out_dir=Path(tmp) / "out", tim_from="C1831")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, w.ImportCode.INPUT)
+        self.assertIn("--tim-from", res.message)
+
+    def test_mast_txt_passes_encoding_and_date_format_to_convert(self):
+        # 复审 P2-2：--encoding/--date-format 必须透传给 mup_tim_convert.convert
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50)
+            fake = unittest.mock.Mock(side_effect=mup_tim_convert.ConvertError("stop-here"))
+            with unittest.mock.patch.object(mup_tim_convert, "convert", fake):
+                res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=False,
+                            out_dir=Path(tmp) / "out", mast_txt="whatever-tim.txt",
+                            encoding="gb18030", date_format="%d/%m/%Y %H:%M")
+        self.assertEqual(res.code, w.ImportCode.INPUT)   # 走到转换即被 mock 截停
+        self.assertIn("mast-txt 转换失败", res.message)
+        self.assertEqual(fake.call_args.kwargs.get("encoding"), "gb18030")
+        self.assertEqual(fake.call_args.kwargs.get("date_format"), "%d/%m/%Y %H:%M")
+
+    def test_encoding_requires_mast_txt(self):
+        # 复审 P2-2 同课（P2-1 的静默丢弃反例）：显式参数不允许被静默忽略
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50)
+            res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=False,
+                        out_dir=Path(tmp) / "out", encoding="gb18030")
+        self.assertEqual(res.code, w.ImportCode.INPUT)
+        self.assertIn("--mast-txt", res.message)
 
     def test_heights_from_config_xml_reads_column_heights_then_default(self):
         with tempfile.TemporaryDirectory() as tmp:

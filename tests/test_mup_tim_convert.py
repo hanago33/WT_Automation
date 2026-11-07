@@ -91,6 +91,26 @@ class TestValueFormatting(unittest.TestCase):
             with self.assertRaises(tc.ConvertError, msg=text):
                 tc._fmt_value(text, 0, "h")
 
+    def test_scientific_notation_truly_rejected(self):
+        # 复审 P3-2：报告宣称「科学计数法拒绝」→ 用形状白名单真拒绝（旧实现 1E5→100000）
+        for text in ("1E5", "1e2", "2.5E-2", "1e30", "0.5e1"):
+            with self.assertRaises(tc.ConvertError, msg=text):
+                tc._fmt_value(text, 0, "h")
+        # 普通十进制不受影响
+        for text, want in (("1.5", "1.5"), ("-12.30", "-12.3"), ("100000", "100000")):
+            self.assertEqual(tc._fmt_value(text, 0, "h"), want, text)
+
+    def test_explicit_gb18030_encoding(self):
+        # 复审 P2-2 支撑：中文 Windographer 常见 GB18030 源，显式 --encoding 可转
+        header = "Date/Time\t风速_50m_Avg\t风向_50m_Avg\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t122.6"], header),
+                         encoding="gb18030")
+            rep = tc.convert(src, Path(tmp) / "a.tim", encoding="gb18030")
+            recs = tc.parse_tim((Path(tmp) / "a.tim").read_bytes())
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
+        self.assertEqual(recs[0][1], [(44, "3.99"), (92, "122.6")])
+
 
 def _write(tmp, name, text, encoding="ascii"):
     p = Path(tmp) / name
@@ -135,6 +155,61 @@ class TestAutoDetection(unittest.TestCase):
             with self.assertRaises(tc.ConvertError) as ctx:
                 tc.convert(src, Path(tmp) / "x.tim")
         self.assertIn("高度记号", str(ctx.exception))
+
+
+class TestAutoFailClosed(unittest.TestCase):
+    """复审 P1-1：无 XML 自动识别把非风速/风向列错归类 → 改为 fail-closed。"""
+
+    def test_temp_deg_c_column_fails_closed_and_lists_resolution(self):
+        # 复审实测复现：[Deg C] 命中旧 _DIR_RE 的 \bdeg → 温度被当成风向 92
+        header = "Date/Time\tAnem_50m_Avg [m/s]\tTemp_50m_Avg [Deg C]\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t-12.3"], header))
+            with self.assertRaises(tc.ConvertError) as ctx:
+                tc.convert(src, Path(tmp) / "a.tim")
+        msg = str(ctx.exception)
+        self.assertIn("Temp_50m_Avg", msg)
+        self.assertIn("--config-xml", msg)          # 解决方式 1：XML 人工列映射
+        self.assertIn("列名", msg)                   # 解决方式 2：修正源文件列名
+
+    def test_temp_2m_column_creates_no_fake_height_group(self):
+        # 复审实测：Temp_2m_Avg 的 2m 命中高度记号 → 造出假高度组、错误指向数量不一致
+        header = "Date/Time\tAnem_50m_Avg [m/s]\tTemp_2m_Avg [Deg C]\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t-12.3"], header))
+            with self.assertRaises(tc.ConvertError) as ctx:
+                tc.convert(src, Path(tmp) / "a.tim")
+        msg = str(ctx.exception)
+        self.assertIn("Temp_2m_Avg", msg)
+        self.assertNotIn("个高度组", msg)   # 报错指向无法归类，不是造出 2m 假高度组的数量错位
+
+    def test_gust_same_height_duplicate_sens_fails_closed(self):
+        # 复审 P3-4：Gust_50m [m/s] 与 Anem_50m 同高 → 组内两个 44 → fail-closed
+        header = "Date/Time\tAnem_50m_Avg [m/s]\tGust_50m [m/s]\tVane_50m_Avg [Deg]\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.9\t5.1\t122.6"], header))
+            with self.assertRaises(tc.ConvertError) as ctx:
+                tc.convert(src, Path(tmp) / "a.tim")
+        msg = str(ctx.exception)
+        self.assertIn("重复", msg)
+        self.assertIn("Gust_50m", msg)
+
+    def test_out_of_order_timestamps_fail_closed(self):
+        # 复审 P3-5：金样时序 ticks 严格递增，乱序输入 → fail-closed
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:10\t3.5\t113.6",
+                                             "2023/04/02 00:00\t3.9\t122.6"]))
+            with self.assertRaises(tc.ConvertError) as ctx:
+                tc.convert(src, Path(tmp) / "a.tim")
+        self.assertIn("乱序", str(ctx.exception))
+
+    def test_normal_two_channel_still_passes_with_trailing_empty(self):
+        # 收紧后正常两通道（含行尾空名尾列）仍通过
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t122.6"]))
+            rep = tc.convert(src, Path(tmp) / "a.tim")
+        self.assertEqual(rep["columns"][0]["data_sens"], 44)
+        self.assertEqual(rep["columns"][1]["data_sens"], 92)
 
 
 class TestXmlMapping(unittest.TestCase):
@@ -205,6 +280,26 @@ class TestXmlMapping(unittest.TestCase):
             with self.assertRaises(tc.ConvertError) as ctx:
                 tc.convert(extra, Path(tmp) / "x.tim", config_xml=xml)
         self.assertIn("Ghost", str(ctx.exception))
+
+    def test_datasens_zero_column_present_in_file_is_skipped(self):
+        # 复审 P3-3：XML 里 DataSens=0（忽略）的列（此 XML 的占位名 "_"）真实存在于
+        # 表头 → 允许但跳过不进时序，不再报「没有对映」
+        with tempfile.TemporaryDirectory() as tmp:
+            src, xml = self._case(tmp)
+            present = _write(tmp, "p.txt",
+                             "Created\r\n\r\nDate/Time\tSpd [m/s]\tDir [Deg]\tSig []\t_\t\r\n"
+                             "2023/04/02 00:00\t1.234\t45.6\t0.2\t9\t\r\n")
+            rep = tc.convert(present, Path(tmp) / "p.tim", config_xml=xml)
+            recs = tc.parse_tim((Path(tmp) / "p.tim").read_bytes())
+        # 9（_ 列的值）没有进入 .tim；告警说明按 DataSens=0 跳过
+        self.assertEqual(recs[0][1], [(44, "1.23"), (92, "45.6"), (104, "0.2")])
+        self.assertTrue(any("'_'" in w and "DataSens=0" in w for w in rep["warnings"]))
+
+    def test_dotnet_fraction_format_fails_closed(self):
+        # 复审 P3-6：.NET f 记号（定宽秒小数）与 strptime %f（变宽）语义有歧义 → fail-closed
+        with self.assertRaises(tc.ConvertError) as ctx:
+            tc._dotnet_dateformat_to_strptime("yyyy-MM-dd HH:mm:ss.fff")
+        self.assertIn("f", str(ctx.exception))
 
 
 class TestMissingPolicy(unittest.TestCase):

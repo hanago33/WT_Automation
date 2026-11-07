@@ -22,8 +22,9 @@ testMESO ``74bedf60-….tim``（51961 行，44+92+104 三通道）。
 · 值 = 对文本值 round 到 2 位小数后去尾零（"3.991"→"3.99"、"4.34"→"4.34"、
   "4.0"→"4"）。与金样逐值一致 120344/120670 = 99.73%；326 个不一致全部是
   3 位小数文本的精确中点（…005），其舍入方向由导出管线外的上游精度决定、
-  3 位小数输入不可恢复 → 取 half-up（金样在 1137 个中点值上 1104 上入 / 33 下舍，
-  half-up 是实测最优近似）。[推断，残余未知见报告 §6]
+  3 位小数输入不可恢复 → 取 half-up（金样 5804 个 3 位小数中点上 5478 上入 /
+  326 下舍——下舍数恰为本实现的 326 处残余，half-up 是实测最优近似）。
+  [推断，残余未知见报告 §6]
 · 缺测编码：两份金样均无缺测行（无空字段、无 NaN），MUP 对部分缺测行的内部
   表示无法取证 → 默认 fail-closed，显式 --missing skip-record 才整行丢弃。[未知]
 · DataSens 编码与按塔配置 XML 同一套：107=日期时间、44=平均风速、92=风向、
@@ -254,8 +255,17 @@ _DATE_FORMAT_CANDIDATES = [
     "%d.%m.%Y %H:%M",
 ]
 _SPEED_RE = re.compile(r"(?i)(m/s|anem|speed|风速)")
-_DIR_RE = re.compile(r"(?i)(vane|\bdeg|dir|风向)")
+# 风向只认明确记号（复审 P1-1）：裸 \bdeg / dir 会把 Temp_50m_Avg [Deg C]（温度，
+# 单位写作 "Deg C"）当风向 92 静默写错数据，故去掉；\bwdir 不带尾 \b 是为了匹配
+# "WDir_50m_Avg" 这类下划线后缀（\bwdir\b 会因 _ 是 word 字符而失配）。
+_DIR_RE = re.compile(r"(?i)(vane|wind.?dir|\bwdir|风向)")
+# 显式排除非气象风速/风向记号（temp/pres/hum/rh、Deg C/°C），双重保险：
+# 命中排除的一律不归类，交给下面的 fail-closed 报错。
+_NON_WIND_RE = re.compile(r"(?i)(temp|pres|hum|deg\s*c|°c|rh)")
 _HEIGHT_TOKEN_RE = re.compile(r"(?i)(?<![\d.])(\d+(?:\.\d+)?)\s*m(?![a-z])")
+# 值形状白名单（复审 P3-2）：金样值域只有普通十进制文本，科学计数法（1E5/1e-2）
+# 等形状没有金样口径证据 → 显式拒绝，让报告「NaN/Inf/科学计数法拒绝」名实相符。
+_PLAIN_DECIMAL_RE = re.compile(r"^-?\d+(\.\d+)?$")
 
 
 def _decode_input(path: Path, encoding: Optional[str]) -> str:
@@ -303,26 +313,46 @@ def _find_header(lines: list[str]) -> tuple[int, str]:
 def _auto_columns(headers: list[str], header_idx: int) -> tuple[int, list[tuple[int, int, float]], list[str]]:
     """无 XML：识别 Date/Time、风速（44）、风向（92）列；高度从表头 ``…180.00m…`` 推断。
 
+    复审 P1-1 fail-closed：任何非空、非日期时间、非空名尾列，若不能明确归类为
+    风速(44)/风向(92)，一律报错拒绝转换（列出列名与解决方式），不允许静默跳过
+    —— 否则 Temp_50m_Avg [Deg C] 这类列会被错写成 92 产生物理错误的时序。
+    高度记号只从已归类为风速/风向的列上提取，绝不在任意列上提取。
     多通道文件（多层测风塔的风速列）按表头高度记号分组；任一多通道列缺高度记号
     则无歧义分组失败 → fail-closed（请提供按塔配置 XML）。
     """
     date_col = None
     speeds: list[int] = []
     dirs: list[int] = []
+    unclassified: list[str] = []
     for i, header in enumerate(headers):
         if _DATE_FIELD_RE.match(header.strip()):
             date_col = i
             continue
-        if _SPEED_RE.search(header):
+        if not header:
+            # 空名尾列（行尾多余分隔符）：与 XML 路径同口径，跳过并告警
+            continue
+        if _NON_WIND_RE.search(header) or not (
+                _SPEED_RE.search(header) or _DIR_RE.search(header)):
+            unclassified.append(header)
+        elif _SPEED_RE.search(header):
             speeds.append(i)
-        elif _DIR_RE.search(header):
+        else:
             dirs.append(i)
     if date_col is None:
         raise ConvertError("表头里识别不到 Date/Time 列", headers=headers[:12])
+    if unclassified:
+        raise ConvertError(
+            "无 XML 自动识别：以下表头列无法明确归类为风速(44)/风向(92)，"
+            "拒绝静默跳过或写错物理含义（fail-closed）: %s。解决：提供按塔配置 XML"
+            "（--config-xml，逐列人工指定 DataSens/Height 列映射），或修正源文件列名"
+            % unclassified, headers=headers[:12])
     if not speeds:
         raise ConvertError("表头里识别不到风速列（m/s / Anem / Speed）", headers=headers[:12])
 
     warnings: list[str] = []
+    for i, header in enumerate(headers):
+        if header == "":
+            warnings.append("文件表头第 %d 列是空名（行尾多余分隔符），已跳过" % (i + 1))
     columns: list[tuple[int, int, float]] = []
 
     def _token(header: str) -> Optional[float]:
@@ -394,14 +424,21 @@ def _xml_columns(settings: XmlSettings, headers: list[str]) -> tuple[int, list[t
         columns.append((idx, sens, float(height)))
     if date_col is None:
         raise ConvertError("配置 XML 里没有 107（日期时间）列")
+    # 复审 P3-3：DataSens=0（忽略）列若真实存在于文件表头 → 允许但跳过（0 的语义就是
+    # 不进时序），不再报「没有对映」fail-closed。
+    ignore_map = {header for header, sens, _height in settings.columns if sens == 0}
     for i, header in enumerate(headers):
         if header == "":
             warnings.append("文件表头第 %d 列是空名（行尾多余分隔符），已跳过（金样证明该列不进时序）"
                             % (i + 1))
             continue
-        if header not in active_map:
-            raise ConvertError("文件表头列 %r 在配置 XML 里没有对映（fail-closed）"
-                               % header, headers=headers[:12])
+        if header in active_map:
+            continue
+        if header in ignore_map:
+            warnings.append("文件表头列 %r 在配置 XML 里 DataSens=0（忽略），跳过不进时序" % header)
+            continue
+        raise ConvertError("文件表头列 %r 在配置 XML 里没有对映（fail-closed）"
+                           % header, headers=headers[:12])
     return date_col, columns, warnings
 
 
@@ -436,14 +473,20 @@ def _ticks(dt: datetime) -> int:
 
 
 def _fmt_value(text: str, line_no: int, header: str) -> str:
-    """金样口径：按文本十进制 round 2 位小数（half-up 最优近似）→ 去尾零。[推断]
+    """金样口径：纯十进制文本 → round 2 位小数（half-up 最优近似）→ 去尾零。[推断]
 
+    只接受 ``^-?\\d+(\\.\\d+)?$`` 形状：科学计数法（1E5/1e-2）与 NaN/Inf 在入口即拒绝
+    （复审 P3-2：金样值域只有普通十进制，「NaN/Inf/科学计数法拒绝」由此名实相符）。
     为什么不用 float round：Python ``round(float(t), 2)`` 在二进制 double 低于中点时
     下舍（2.885→2.88），与金样在 2537/120670 处相悖；对文本十进制做 half-up 只在
-    326/120670 个中点处与金样相悖（金样中点上 1104 上入 / 33 下舍，信息在
-    3 位小数导出时已丢失，见模块头 UNKNOWN）。
+    326/120670 个中点处与金样相悖（金样 5804 个 3 位小数中点上 5478 上入 / 326 下舍，
+    下舍方向信息在 3 位小数导出时已丢失，见模块头 UNKNOWN）。
     """
     stripped = text.strip()
+    if not _PLAIN_DECIMAL_RE.match(stripped):
+        raise ConvertError("第 %d 行列 %r 值 %r 不是纯十进制数值文本"
+                           "（科学计数法/NaN/Inf 等形状按金样口径拒绝）"
+                           % (line_no, header, stripped))
     try:
         dec = Decimal(stripped)
     except (InvalidOperation, ValueError) as exc:
@@ -484,9 +527,9 @@ def _dotnet_dateformat_to_strptime(fmt: str) -> str:
                 i += 1
             if ch == "y":
                 token = _DOTNET_TOKEN_MAP["y"].get(4 if run >= 4 else (2 if run == 2 else None))
-            elif ch == "f":
-                token = "%f"
             else:
+                # "f"（秒的小数位）不翻译：strptime %f 是变宽语义，与 .NET 定宽 f 记号
+                # 有歧义，走下面 isalpha 分支 fail-closed（复审 P3-6：删掉不可达死分支）
                 token = _DOTNET_TOKEN_MAP[ch].get(min(run, 2))
             if token is None:
                 raise ConvertError("XML DateTimeFormat 记号 %r 无法翻译成解析格式"
@@ -582,7 +625,21 @@ def convert(input_path, output_path, config_xml=None, encoding=None,
     group_sens: dict[float, list[tuple[int, str]]] = {}
     for col, sens, h in layout.columns:
         group_sens.setdefault(h, []).append((col, sens, layout.headers[col]))
+    # 复审 P3-4：同一高度组内重复 DataSens（如 Anem_50m + Gust_50m 都是 44）→ fail-closed：
+    # MUP 一个 ticks 只能存一个值，取哪条无金样证据，禁止静默二选一。
+    for h, cols in sorted(group_sens.items()):
+        dupes = sorted({sens for _c, sens, _hd in cols
+                        if [s for _c2, s, _h2 in cols].count(sens) > 1})
+        if dupes:
+            detail = "; ".join(
+                "%d ← %s" % (sens, ", ".join(repr(hd) for _c, s2, hd in cols if s2 == sens))
+                for sens in dupes)
+            raise ConvertError(
+                "高度 %g 组内 DataSens 重复（%s）：一个 ticks 只能存一个值，"
+                "无法无歧义写入（fail-closed）；请用按塔配置 XML 精确指定唯一通道"
+                % (h, detail))
     seen_ticks: dict[float, set[int]] = {h: set() for h in group_sens}
+    last_tick: dict[float, Optional[int]] = {h: None for h in group_sens}
     skipped_records = 0
     blank_lines = 0
     records_total = 0
@@ -627,7 +684,15 @@ def convert(input_path, output_path, config_xml=None, encoding=None,
                 raise ConvertError(
                     "第 %d 行时间戳 %s 在高度 %g 组内重复（MUP 时序一个 ticks 只能存一个值）"
                     % (line_no + 1, fields[layout.date_col], h))
+            prev = last_tick[h]
+            if prev is not None and ticks < prev:
+                # 复审 P3-5：金样时序 ticks 严格递增，乱序输入没有金样口径 → fail-closed
+                raise ConvertError(
+                    "第 %d 行时间戳 %s 早于高度 %g 组内前一记录（乱序，非严格递增）；"
+                    "请先按时间排序源文件（fail-closed）"
+                    % (line_no + 1, fields[layout.date_col], h))
             seen_ticks[h].add(ticks)
+            last_tick[h] = ticks
             groups.setdefault(h, []).append((ticks, pairs))
             records_total += 1
 

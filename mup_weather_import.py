@@ -1542,7 +1542,8 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                mup_dir: str, require_freq: bool, mast_txt: Optional[str],
                config_xml: Optional[str], missing: str,
                ti_height: Optional[float], tisd_height: Optional[float],
-               heights: list[float]) -> ImportResult:
+               heights: list[float], encoding: Optional[str] = None,
+               date_format: Optional[str] = None) -> ImportResult:
     """多高度编排（G1+G2）：--mast-txt 先转换到临时目录，再走 C# 宿主与 8 表落库。"""
     import mup_tim_convert
     tmp_root: Optional[Path] = None
@@ -1553,7 +1554,8 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
             tmp_root = Path(tempfile.mkdtemp(prefix="mup_tim_convert_"))
             try:
                 conv = mup_tim_convert.convert(mast_txt, None, config_xml=config_xml,
-                                               out_dir=tmp_root, missing=missing)
+                                               out_dir=tmp_root, missing=missing,
+                                               encoding=encoding, date_format=date_format)
             except mup_tim_convert.ConvertError as exc:
                 return ImportResult(False, ImportCode.INPUT, "mast-txt 转换失败: " + exc.message,
                                     data={"detail": exc.detail})
@@ -1680,21 +1682,32 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         require_freq: bool = False, tim_from: Optional[str] = None,
         source_db: str = "MUPLocalDb", mast_txt: Optional[str] = None,
         config_xml: Optional[str] = None, missing: str = "fail",
-        ti_height: Optional[float] = None, tisd_height: Optional[float] = None) -> ImportResult:
+        ti_height: Optional[float] = None, tisd_height: Optional[float] = None,
+        encoding: Optional[str] = None, date_format: Optional[str] = None) -> ImportResult:
     if apply and is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if apply and not is_prod_db(db) and not apply_ok(db):
         return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     heights = spec.heights
+    if (encoding or date_format) and mast_txt is None:
+        # 与 P2-1 同课：用户显式给的字段不允许被静默丢弃
+        return ImportResult(False, ImportCode.INPUT,
+                            "--encoding/--date-format 只在 --mast-txt 转换路径有意义"
+                            "（--tim 是内部格式、TI/TISD 由 C# 宿主读取）；请随 --mast-txt 提供")
     if mast_txt is not None:
         if files.tim is not None or tim_from:
             return ImportResult(False, ImportCode.INPUT,
                                 "--mast-txt 与 --tim/--tim-from 冲突：只能有一个时序来源")
         return _run_multi(spec, files, db, apply, allow_prod, out_dir, vault_root,
                           mup_dir, require_freq, mast_txt, config_xml, missing,
-                          ti_height, tisd_height, heights)
+                          ti_height, tisd_height, heights, encoding, date_format)
     if len(heights) > 1:
+        # 复审 P2-1：与 --tim 同口径显式拒绝，不得静默丢弃用户指定的时序来源
+        if tim_from:
+            return ImportResult(False, ImportCode.INPUT,
+                                "多高度不支持 --tim-from（与 --tim 同口径：一个内部 .tim 只含"
+                                "一个高度的数据）；多高度时序请用 --mast-txt")
         if files.tim is not None:
             return ImportResult(False, ImportCode.INPUT,
                                 "多高度时序必须来自 --mast-txt（一个内部 .tim 只含一个高度的数据）")
@@ -1831,6 +1844,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from-config-xml", help="--config-xml 的别名（读默认高度/列映射）")
     p.add_argument("--missing", default="fail", choices=["fail", "skip-record"],
                    help="转换缺测策略（默认 fail）")
+    p.add_argument("--encoding", help="--mast-txt 源文件编码（如 utf-8 / gb18030；"
+                                      "缺省 utf-8 / XML SelectedEncoding），透传 mup_tim_convert")
+    p.add_argument("--date-format", help="--mast-txt 日期格式（strptime 句法；缺省自动识别），"
+                                         "透传 mup_tim_convert")
     p.add_argument("--tim-from", help="按库内气象对象名反查其内部 .tim")
     p.add_argument("--source-db", default="MUPLocalDb", help="--tim-from 的源库（只读）")
     p.add_argument("--ti", help="湍流强度表 TI.txt")
@@ -1887,6 +1904,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         tim_from=args.tim_from, source_db=args.source_db,
         mast_txt=args.mast_txt, config_xml=config_xml, missing=args.missing,
         ti_height=args.ti_height, tisd_height=args.tisd_height,
+        encoding=args.encoding, date_format=args.date_format,
     )
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
