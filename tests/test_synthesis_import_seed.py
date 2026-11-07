@@ -557,6 +557,15 @@ class TestSeedFailClosed(unittest.TestCase):
         self.assertIn("mup_element_import --pcm", res.message)
         self.assertIn("GUI", res.message)
 
+    def test_zero_analysis_duplicate_pcm_computation_id_is_precondition(self):
+        keys = dict(PCM_KEYS)
+        keys["EL-W2"] = [1157] + [int(v) for v in TURBINE2_KEYS[1:]]
+        res, _ = build_zero_synthesis(pcm_keys=keys)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("重复 ComputationId", res.message)
+        self.assertIn("未写库", res.message)
+
     def test_zero_analysis_pcm_read_failure_is_precondition(self):
         with mock.patch.object(si.mup_pcm, "read_key_map",
                                side_effect=si.mup_pcm.PcmError("PCM read failed")):

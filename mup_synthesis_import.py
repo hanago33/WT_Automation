@@ -1429,6 +1429,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                    and not pcm_keys.get(e["element_id"])]
         if missing:
             raise PreconditionError(_seed_no_pcm_message(case_name, missing))
+        all_keys = [cid for eid in needed for cid in pcm_keys[eid]]
+        if len(all_keys) != len(set(all_keys)):
+            raise PreconditionError(
+                "零综合 case 的 Elements.PersistentComputationModel 含重复 ComputationId；"
+                "键必须全库唯一，先修复 PCM 再重建综合（fail-closed，未写库）")
         key_map = {eid: [str(cid) for cid in pcm_keys[eid]] for eid in needed}
         pcm_key_map = {eid: list(pcm_keys[eid]) for eid in needed}
         key_src = {"id": "", "number": 0,

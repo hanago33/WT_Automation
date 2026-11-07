@@ -1,5 +1,6 @@
 # encoding: utf-8
 """PCM point rules, PowerShell/.NET round-trip, and element importer integration."""
+import base64
 import json
 import math
 import os
@@ -19,6 +20,7 @@ import mup_weather_import as mw
 HAS_POWERSHELL = shutil.which("powershell") is not None
 # Optional byte-exact production sample; supplied by the test environment.
 GOLD_M1 = Path(os.environ["MUP_PCM_GOLD_M1"]) if os.environ.get("MUP_PCM_GOLD_M1") else None
+GOLD_W1 = Path(__file__).resolve().parent / "fixtures" / "pcm_w1_production.b64"
 
 
 class TestPointRules(unittest.TestCase):
@@ -93,6 +95,28 @@ class TestPowerShellIntegration(unittest.TestCase):
         self.assertEqual(len(blob), 19503)
         self.assertEqual(blob, GOLD_M1.read_bytes())
 
+    def test_turbine_key_pool_is_byte_exact_and_deserializes_to_11_columns(self):
+        """Production reuses one [string] instance per distinct key value."""
+        gold = base64.b64decode("".join(GOLD_W1.read_text(encoding="ascii").split()))
+        eid = "51d28796-d28d-4f32-830a-c94a9deffa16"
+        elem = pcm.ElementPcm(eid, "W1", "turbine", pcm.build_element_points(
+            eid, "W1", "turbine", 38556424, 3163553, 90, 1307.38773702327))
+        blob = pcm.serialize(pcm.assign_ids([elem], 1091))[eid]
+        self.assertEqual(len(gold), 20984)
+        self.assertEqual(blob, gold)
+        self.assertEqual(blob.count(b"VirtualProfile"), 1)
+        rows = pcm.read_rows_from_bytes({eid: blob})[eid]
+        self.assertEqual(len(rows), 11)
+        self.assertTrue(all(len(row) == len(pcm.COLUMN_NAMES) for row in rows))
+        self.assertEqual([row["key"] for row in rows],
+                         ["MainPoint"] + ["VirtualProfile"] * 10)
+        self.assertEqual([row["idPoint"] for row in rows],
+                         [str(cid) for cid in range(1091, 1102)])
+        self.assertEqual([row["labelPoint"] for row in rows],
+                         ["W1"] + [f"W1#{h}" for h in range(20, 201, 20)])
+        self.assertTrue(all(row["subKey"] == "" and row["posres"] == "-1"
+                            and row["HZCoordType"] == "1" for row in rows))
+
     def test_serialize_read_back_all_fields_and_chinese_labels(self):
         mast_label = "中文 塔#1"
         turbine_label = "中文 风机#1"
@@ -149,6 +173,18 @@ def _plan_queries():
     ])
 
 
+def _pcm_plan_queries():
+    # build_plan resolves the site/case/config and existing labels before
+    # next_computation_id asks PowerShell for the current PCM key map.
+    return iter([
+        [["site-1", "test"]],
+        [["case-1"]],
+        [["cfg-1"]],
+        [],
+        [["wtg-1"]],
+    ])
+
+
 class TestElementImportIntegration(unittest.TestCase):
     def test_parse_ground_elevation(self):
         self.assertEqual(el.parse_ground_elevation(" M1 =164.5 "), (("M1", 164.5), None))
@@ -179,6 +215,28 @@ class TestElementImportIntegration(unittest.TestCase):
         self.assertEqual(res.code, mw.ImportCode.INPUT)
         self.assertIn("0/0/0", res.message)
 
+    def test_pcm_id_start_must_exceed_current_global_max(self):
+        specs = [el.ElementSpec(kind="mast", label="M1", x=1, y=2, z=90)]
+        with mock.patch.object(mw, "_query_rows",
+                              side_effect=lambda db, sql: next(_pcm_plan_queries())), \
+                mock.patch.object(el.mup_pcm, "next_computation_id", return_value=1587) as reader:
+            rejected = el.build_plan(specs, "x_verify", site="test", pcm=True,
+                                     ground_elevations={"M1": 100}, pcm_id_start=1586)
+            self.assertFalse(rejected.ok)
+            self.assertEqual(rejected.code, mw.ImportCode.INPUT)
+            self.assertIn("--allow-id-overlap", rejected.message)
+            self.assertEqual(reader.call_count, 1)
+        with mock.patch.object(mw, "_query_rows",
+                              side_effect=lambda db, sql: next(_pcm_plan_queries())), \
+                mock.patch.object(el.mup_pcm, "next_computation_id", return_value=1587), \
+                mock.patch.object(el.mup_pcm, "serialize",
+                                  side_effect=lambda elems: {e.element_id: b"x" for e in elems}):
+            allowed = el.build_plan(specs, "x_verify", site="test", pcm=True,
+                                    ground_elevations={"M1": 100},
+                                    pcm_id_start=1586, allow_id_overlap=True)
+        self.assertTrue(allowed.ok, allowed.message)
+        self.assertEqual(allowed.data["plan_obj"].elements[0]["pcm_id_range"], [1586, 1586])
+
     def test_ground_elevation_labels_must_be_unique_and_in_batch(self):
         mast = el.ElementSpec(kind="mast", label="M1", x=1, y=2, z=90)
         unknown = el.build_plan([mast], "x_verify", site="test",
@@ -199,7 +257,8 @@ class TestElementImportIntegration(unittest.TestCase):
             el.ElementSpec(kind="mast", label="中文塔", x=1, y=2, z=90),
             el.ElementSpec(kind="turbine", label="中文风机", x=3, y=4, z=100, wtg="WT"),
         ]
-        with mock.patch.object(mw, "_query_rows", side_effect=lambda db, sql: next(_plan_queries())):
+        with mock.patch.object(mw, "_query_rows", side_effect=lambda db, sql: next(_pcm_plan_queries())), \
+                mock.patch.object(el.mup_pcm, "next_computation_id", return_value=1):
             result = el.run(
                 specs, "MUPLocalDb_pcm_verify", site="test", pcm=True,
                 ground_elevations={"中文塔": 164.0, "中文风机": 170.0},

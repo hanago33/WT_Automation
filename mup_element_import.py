@@ -277,7 +277,8 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                vp_hmin: float = 20.0, vp_hmax: float = 200.0, vp_step: float = 20.0,
                allow_unverified_result: bool = False, pcm: bool = False,
                ground_elevations: Optional[dict[str, float]] = None,
-               pcm_id_start: Optional[int] = None) -> mw.ImportResult:
+               pcm_id_start: Optional[int] = None,
+               allow_id_overlap: bool = False) -> mw.ImportResult:
     issues: list[mw.ImportIssue] = []
     for spec in specs:
         issues.extend(spec.validate())
@@ -384,8 +385,17 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
     id_start: Optional[int] = None
     if pcm:
         try:
+            # Always read the current global maximum: even an explicit test-only
+            # start must not silently overlap an existing ComputationId.
+            current_next = mup_pcm.next_computation_id(db)
+            if pcm_id_start is not None and int(pcm_id_start) < current_next \
+                    and not allow_id_overlap:
+                return mw.ImportResult(False, mw.ImportCode.INPUT,
+                                       f"--pcm-id-start {pcm_id_start} 小于等于全库现有 "
+                                       f"ComputationId 最大值（下一个可用 ID={current_next}）；"
+                                       "如需刻意重叠请显式加 --allow-id-overlap")
             id_start = (int(pcm_id_start) if pcm_id_start is not None
-                        else mup_pcm.next_computation_id(db))
+                        else current_next)
             for spec in specs:
                 # Element GUIDs are not allocated yet; blank IDs are replaced below.
                 pcm_elements.append(mup_pcm.ElementPcm(
@@ -575,7 +585,8 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
         vp_hmin: float = 20.0, vp_hmax: float = 200.0, vp_step: float = 20.0,
         allow_unverified_result: bool = False, pcm: bool = False,
         ground_elevations: Optional[dict[str, float]] = None,
-        pcm_id_start: Optional[int] = None) -> mw.ImportResult:
+        pcm_id_start: Optional[int] = None,
+        allow_id_overlap: bool = False) -> mw.ImportResult:
     if apply and mw.is_prod_db(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"拒绝写生产库 {db}")
     if apply and not mw.apply_ok(db):
@@ -587,7 +598,8 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                          referential=referential, vp_hmin=vp_hmin, vp_hmax=vp_hmax,
                          vp_step=vp_step, allow_unverified_result=allow_unverified_result,
                          pcm=pcm, ground_elevations=ground_elevations,
-                         pcm_id_start=pcm_id_start)
+                         pcm_id_start=pcm_id_start,
+                         allow_id_overlap=allow_id_overlap)
     if not planned.ok:
         return planned
     plan: ElementPlan = planned.data["plan_obj"]
@@ -674,6 +686,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="显式地面高程（m，可重复）；--pcm 时每个 mast/turbine 必填")
     p.add_argument("--pcm-id-start", type=int,
                    help="可选：固定 PCM 起始 ComputationId（仅测试/复现；默认扫全库最大值+1）")
+    p.add_argument("--allow-id-overlap", action="store_true",
+                   help="显式允许 --pcm-id-start 与全库现有 ComputationId 重叠（仅特殊复现）")
     p.add_argument("--db", required=True)
     p.add_argument("--apply", action="store_true", help="显式写库（默认 dry-run）")
     p.add_argument("--out-dir")
@@ -718,7 +732,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                  vp_hmin=args.vp_hmin, vp_hmax=args.vp_hmax, vp_step=args.vp_step,
                  allow_unverified_result=args.allow_unverified_result,
                  pcm=args.pcm, ground_elevations=grounds,
-                 pcm_id_start=args.pcm_id_start)
+                 pcm_id_start=args.pcm_id_start,
+                 allow_id_overlap=args.allow_id_overlap)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     else:

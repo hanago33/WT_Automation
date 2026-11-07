@@ -184,10 +184,23 @@ try {
       $ds = New-PcmDataSet
       $table = $ds.Tables[0]
       $points = @($element.points)
+      # Production serializes one [string] object per distinct 'key' value and
+      # emits MemberReference for later rows. Pool only this column: pooling
+      # other columns makes the blob shorter than production.
+      $keyPool = @{}
       foreach ($point in $points) {
         $cells = ConvertTo-Cells $point
         $row = $table.NewRow()
-        foreach ($name in $columnNames) { $row[$name] = [string]$cells[$name] }
+        foreach ($name in $columnNames) {
+          if ($name -eq 'key') {
+            $keyValue = [string]$cells[$name]
+            if (-not $keyPool.ContainsKey($keyValue)) { $keyPool[$keyValue] = $keyValue }
+            $cell = $keyPool[$keyValue]
+          } else {
+            $cell = [string]$cells[$name]
+          }
+          $row[$name] = $cell
+        }
         [void]$table.Rows.Add($row)
       }
       $ms = New-Object System.IO.MemoryStream
