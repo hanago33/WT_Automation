@@ -452,6 +452,41 @@ class TestExportResultStep(unittest.TestCase):
                           moe.build_output_names(GUID, 2)["manifest"]).exists(),
                          "dry-run 不落盘")
 
+    def test_export_job_carries_vault_root_to_runner(self):
+        """协调者复核回归：--vault-root 必须随 job 进执行通道（export_case/discover_wrp
+        的 vault= 形参）；否则解析用副本 vault、取 .wrp 回落默认（生产）vault。"""
+        vault = str(Path(tempfile.mkdtemp()))
+        calls: list = []
+        row = _export_row(case=GUID, synthesis=2,
+                          **{"output-dir": str(Path(tempfile.mkdtemp()) / "out")})
+        path = _write_book({"site": [SAMPLE_SITE], "export_result": [row]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()), vault_root=vault,
+                              query_rows=_fake_rows(1), runner=_interface_runner([]),
+                              export_runner=_deliverable_runner(calls),
+                              case_resolver=_fixed_resolver())
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "ok", step.get("reason"))
+        self.assertEqual(calls[0]["vault_root"], vault)
+        self.assertEqual(step["calls"][0]["job"]["vault_root"], vault)
+
+    def test_real_dry_run_honors_vault_root(self):
+        """真实 dry-run 通道必须用给的副本 vault（空 vault → no .wrp 真实失败）。
+        若通道忽略 vault_root 回落默认（生产）vault，本用例会误判 ok——回归锁。"""
+        empty_vault = Path(tempfile.mkdtemp())
+        (empty_vault / "SYNTHESIS_FILES").mkdir()  # 结构合法但没有任何 .wrp
+        out_dir = Path(tempfile.mkdtemp()) / "04-WT输出"
+        row = _export_row(case=GUID, synthesis=2, **{"output-dir": str(out_dir)})
+        path = _write_book({"site": [SAMPLE_SITE], "export_result": [row]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              vault_root=str(empty_vault), query_rows=_fake_rows(1),
+                              runner=_interface_runner([]),
+                              export_runner=None, case_resolver=_fixed_resolver())
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("no .wrp found", step["reason"])
+
     def test_overwrite_conflict_cleared_by_overwrite_flag(self):
         vault = self._fake_vault(Path(tempfile.mkdtemp()))
         out_dir = Path(tempfile.mkdtemp()) / "04-WT输出"

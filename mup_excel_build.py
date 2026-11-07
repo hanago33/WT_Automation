@@ -1349,11 +1349,15 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                                   where, job["case_token"], note))
             return rollback_entries
         job["case"] = resolved
+        # 协调者复核修复：--vault-root 必须随 job 进执行通道（export_case/discover_wrp
+        # 的 vault= 形参），否则解析用副本 vault、取 .wrp 却回落到默认（生产）vault，
+        # 与 CLI 帮助“export_result 的 .wrp 发现同源”相悖——副本 vault 场景会静默导错源。
+        job["vault_root"] = vault_root
         job["dry_run"] = not apply
         result = runner(job)
         entry = {"job": {key: job[key] for key in
                          ("case_token", "case", "synthesis", "name", "output_dir",
-                          "context_path", "overwrite", "dry_run")},
+                          "context_path", "overwrite", "dry_run", "vault_root")},
                  "exit_code": result.get("exit_code", 0 if result.get("ok") else 2),
                  "ok": bool(result.get("ok")), "code": "export",
                  "message": str(result.get("message") or ""),
