@@ -42,8 +42,14 @@ def log(msg: str) -> None:
     print(f"[*] {msg}", flush=True)
 
 
+def check(cond: bool, msg: str) -> None:
+    """显式门禁：不依赖 assert，python -O 下也不会假绿。"""
+    if not cond:
+        raise RuntimeError(msg)
+
+
 def run_verification(copy_db: str = DEFAULT_COPY_DB, copy_dir: Path | None = None,
-                     skip_build: bool = False, replace: bool = True) -> dict:
+                     skip_build: bool = False, replace: bool = False) -> dict:
     results = {}
 
     # 1. 守卫检查
@@ -63,7 +69,7 @@ def run_verification(copy_db: str = DEFAULT_COPY_DB, copy_dir: Path | None = Non
     log(f"正在提取生产库 {PROD_DB} 写前 100 表指纹...")
     fp_before = fingerprint(PROD_DB)
     log(f"生产库表数量: {len(fp_before)}")
-    assert len(fp_before) == 100, f"生产库表数期望 100，实得 {len(fp_before)}"
+    check(len(fp_before) == 100, f"生产库表数期望 100，实得 {len(fp_before)}")
 
     # 3. 创建/复用副本库（复用 verify_form_fill_datalayer.build_copy_db 单一实现）
     if not skip_build:
@@ -84,7 +90,7 @@ def run_verification(copy_db: str = DEFAULT_COPY_DB, copy_dir: Path | None = Non
     ]
     res = element_import.run(specs, copy_db, site="DEMO", apply=True)
     log(f"元素写入结果: ok={res.ok}, code={res.code}, message={res.message}")
-    assert res.ok, f"元素写入失败: {res.message}"
+    check(res.ok, f"元素写入失败: {res.message}")
 
     log("检查数据库中 Elements 行编码与真值（防 GBK 截断与引号破坏）...")
     elem_rows = mw._query_rows(
@@ -96,14 +102,14 @@ def run_verification(copy_db: str = DEFAULT_COPY_DB, copy_dir: Path | None = Non
         "ORDER BY Label;"
     )
     log(f"查得写入元素行: {elem_rows}")
-    assert len(elem_rows) == 2, f"期望查得 2 行，实得 {len(elem_rows)}"
+    check(len(elem_rows) == 2, f"期望查得 2 行，实得 {len(elem_rows)}")
     by_label = {r[0]: (int(r[1]), int(r[2]), int(r[3])) for r in elem_rows}
-    assert "测风塔甲" in by_label, "未查到 '测风塔甲'"
-    assert "风机01号" in by_label, "未查到 '风机01号'"
+    check("测风塔甲" in by_label, "未查到 '测风塔甲'")
+    check("风机01号" in by_label, "未查到 '风机01号'")
     # "测风塔甲" 4个字符 -> UTF-16LE 8 bytes, 首字 "测" unicode 27979
-    assert by_label["测风塔甲"] == (8, 4, ord("测")), f"测风塔甲编码不匹配: {by_label['测风塔甲']}"
+    check(by_label["测风塔甲"] == (8, 4, ord("测")), f"测风塔甲编码不匹配: {by_label['测风塔甲']}")
     # "风机01号" 5个字符 -> UTF-16LE 10 bytes, 首字 "风" unicode 39118
-    assert by_label["风机01号"] == (10, 5, ord("风")), f"风机01号编码不匹配: {by_label['风机01号']}"
+    check(by_label["风机01号"] == (10, 5, ord("风")), f"风机01号编码不匹配: {by_label['风机01号']}")
     log("[PASS] 元素中文 Label 写入与库内精确编码校验全部通过！")
     results["element_import_nonascii"] = "PASS"
 
@@ -115,21 +121,24 @@ def run_verification(copy_db: str = DEFAULT_COPY_DB, copy_dir: Path | None = Non
         copy_db,
         f"UPDATE dbo.Climatologies SET Name={mw._sql_text(zh_clim_name)} WHERE Id='{clim_id}';"
     )
-    assert ok, f"UPDATE 失败: {err or out}"
+    check(ok, f"UPDATE 失败: {err or out}")
 
     lookup_sql = f"SELECT Id, Name FROM dbo.Climatologies WHERE {mw._sql_name_or_id('Name', 'Id', zh_clim_name)};"
     found = mw._query_rows(copy_db, lookup_sql)
     log(f"按中文名查询结果: {found}")
-    assert len(found) == 1 and found[0][0].lower() == clim_id.lower() and found[0][1] == zh_clim_name
+    check(len(found) == 1 and found[0][0].lower() == clim_id.lower() and found[0][1] == zh_clim_name,
+          f"按中文名查询结果不符: {found}")
 
     # 验证按 Id 也可查询（纯 ASCII GUID 兼容）
     found_id = mw._query_rows(copy_db, f"SELECT Id, Name FROM dbo.Climatologies WHERE {mw._sql_name_or_id('Name', 'Id', clim_id)};")
-    assert len(found_id) == 1 and found_id[0][0].lower() == clim_id.lower()
+    check(len(found_id) == 1 and found_id[0][0].lower() == clim_id.lower(),
+          f"按 Id 查询结果不符: {found_id}")
 
     # 模拟 mup_synthesis_import 中的查询通道
     clim_rows = mw._query_rows(copy_db, "SELECT Id, Name FROM dbo.Climatologies WHERE " +
                                mw._sql_name_or_id("Name", "Id", zh_clim_name) + ";")
-    assert len(clim_rows) == 1 and clim_rows[0][1] == zh_clim_name
+    check(len(clim_rows) == 1 and clim_rows[0][1] == zh_clim_name,
+          f"按名解析结果不符: {clim_rows}")
     log("[PASS] 综合中文气象参考名按名解析验证通过！")
     results["synthesis_climatology_lookup_nonascii"] = "PASS"
 
@@ -138,8 +147,8 @@ def run_verification(copy_db: str = DEFAULT_COPY_DB, copy_dir: Path | None = Non
     ctx = context_db.build_context("ea368c7f-9810-487d-be4c-bbcc9339c83e", 2, database=copy_db)
     w1 = ctx.data["turbines"]["W1"]
     log(f"W1 机型与版本: model={w1['model']}, version={w1['version']}")
-    assert w1["version"] == "版本 (1)", f"版本字段期望 '版本 (1)'，实得 {w1['version']!r}"
-    assert w1["turbulence_class"] == "未指定"
+    check(w1["version"] == "版本 (1)", f"版本字段期望 '版本 (1)'，实得 {w1['version']!r}")
+    check(w1["turbulence_class"] == "未指定", f"湍流等级期望 '未指定'，实得 {w1['turbulence_class']!r}")
     log("[PASS] context_db 读通道读取 '版本 (1)' 准确无误！")
     results["context_db_version_nonascii"] = "PASS"
 
@@ -148,7 +157,7 @@ def run_verification(copy_db: str = DEFAULT_COPY_DB, copy_dir: Path | None = Non
     fp_after = fingerprint(PROD_DB)
     diffs = diff_fingerprint(fp_before, fp_after)
     log(f"生产库 100 表指纹差异: {diffs}")
-    assert diffs == [], f"生产库指纹发生变化: {diffs}"
+    check(diffs == [], f"生产库指纹发生变化: {diffs}")
     log("[PASS] 生产库 100 表零变化对账完全一致（0 diffs）！")
     results["prod_100_tables_zero_diff"] = "PASS"
 
@@ -160,7 +169,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--copy-db", default=DEFAULT_COPY_DB, help="副本库名（默认 MUPLocalDb_nonascii_ag_verify）")
     p.add_argument("--copy-dir", default=None, help="副本库物理文件存储目录（默认环境变量 MUP_COPY_DIR 或 ./mup_formfill_verify）")
     p.add_argument("--skip-build", action="store_true", help="复用已有副本库，不重新备份还原")
-    p.add_argument("--no-replace", action="store_true", help="若副本库已存在，不覆盖（默认覆盖）")
+    p.add_argument("--replace-copy", action="store_true",
+                   help="副本库已存在时显式覆盖（默认拒绝，避免误伤共享 *_verify 库）")
     args = p.parse_args(argv)
 
     copy_dir = Path(args.copy_dir).resolve() if args.copy_dir else None
@@ -168,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         copy_db=args.copy_db,
         copy_dir=copy_dir,
         skip_build=args.skip_build,
-        replace=not args.no_replace,
+        replace=args.replace_copy,
     )
     print("\n" + "=" * 50)
     print("验收全部成功！结果汇总:")

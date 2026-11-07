@@ -458,6 +458,40 @@ class TestSeedPlan(unittest.TestCase):
         self.assertEqual(len(clim_calls), 1)
         self.assertIn("Name=" + hex_clim, clim_calls[0])
         self.assertNotIn("Name=N'气象参考甲'", clim_calls[0])
+        self.assertNotIn(" OR Id=", clim_calls[0])
+
+    def test_seed_reference_climatology_ascii_shape(self):
+        """ASCII 气象参考名保持 Name=N'...' OR Id=N'...' 形状（兼容名字与 GUID）。"""
+        spec = si.SynthesisSpec(
+            site="DEMO",
+            name="综合6",
+            seed=True,
+            computation_id_from="综合1",
+            reference_climatology="testMESO",
+            wind_turbine_type="WT-test",
+        )
+        result, fake = build(spec=spec)
+        self.assertTrue(result.ok, result.message)
+        clim_calls = [sql for sql in fake.calls if "FROM dbo.Climatologies WHERE" in sql]
+        self.assertEqual(len(clim_calls), 1)
+        self.assertIn("WHERE Name=N'testMESO' OR Id=N'testMESO'", clim_calls[0])
+
+    def test_seed_reference_climatology_multiple_hits_rejected(self):
+        """气象参考命中多行时报 LookupError('不唯一')，必须 fail-closed。"""
+        spec = si.SynthesisSpec(
+            site="DEMO",
+            name="综合6",
+            seed=True,
+            computation_id_from="综合1",
+            reference_climatology="testMESO",
+            wind_turbine_type="WT-test",
+        )
+        result, _ = build(spec=spec, rules={"FROM dbo.Climatologies WHERE": [
+            ["clim-1", "testMESO"], ["clim-2", "testMESO"]
+        ]})
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("不唯一", result.message)
 
 
 class TestSeedFailClosed(unittest.TestCase):
