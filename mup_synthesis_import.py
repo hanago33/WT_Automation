@@ -1335,8 +1335,10 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
             "或按 formfill 报告 §2.5 的两条 probe 解锁键分配序（未写库）")
 
     # 4) 气象参考（Climatologies + 高度集）
-    clim = _rows(db, "SELECT Id, Name FROM dbo.Climatologies WHERE Name=" +
-                 _lit(spec.reference_climatology) + ";")
+    if not (spec.reference_climatology and spec.reference_climatology.strip()):
+        raise PreconditionError("--seed 必须指定 --reference-climatology")
+    clim = _rows(db, "SELECT Id, Name FROM dbo.Climatologies WHERE " +
+                 mw._sql_name_or_id("Name", "Id", spec.reference_climatology) + ";")
     if not clim:
         avail = ", ".join(r[0] for r in _rows(
             db, "SELECT Name FROM dbo.Climatologies ORDER BY Name;"))

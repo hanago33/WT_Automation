@@ -440,6 +440,59 @@ class TestSeedPlan(unittest.TestCase):
         self.assertIn(" AND (a.Name=" + hex_name, dups[0])
         self.assertNotIn(" AND (a.Name=N'综合6'", dups[0])
 
+    def test_seed_reference_climatology_query_is_codepage_safe(self):
+        """气象参考按名解析走 hex：在 GBK 控制台下按 N'中文' 会被破坏导致查不到。"""
+        hex_clim = "CONVERT(nvarchar(max), 0x%s)" % "气象参考甲".encode("utf-16-le").hex().upper()
+        needle = "FROM dbo.Climatologies WHERE Name=" + hex_clim
+        spec = si.SynthesisSpec(
+            site="DEMO",
+            name="综合6",
+            seed=True,
+            computation_id_from="综合1",
+            reference_climatology="气象参考甲",
+            wind_turbine_type="WT-test",
+        )
+        result, fake = build(spec=spec, rules={needle: [[CLIM_ID, "气象参考甲"]]})
+        self.assertTrue(result.ok, result.message)
+        clim_calls = [sql for sql in fake.calls if "FROM dbo.Climatologies WHERE" in sql]
+        self.assertEqual(len(clim_calls), 1)
+        self.assertIn("Name=" + hex_clim, clim_calls[0])
+        self.assertNotIn("Name=N'气象参考甲'", clim_calls[0])
+        self.assertNotIn(" OR Id=", clim_calls[0])
+
+    def test_seed_reference_climatology_ascii_shape(self):
+        """ASCII 气象参考名保持 Name=N'...' OR Id=N'...' 形状（兼容名字与 GUID）。"""
+        spec = si.SynthesisSpec(
+            site="DEMO",
+            name="综合6",
+            seed=True,
+            computation_id_from="综合1",
+            reference_climatology="testMESO",
+            wind_turbine_type="WT-test",
+        )
+        result, fake = build(spec=spec)
+        self.assertTrue(result.ok, result.message)
+        clim_calls = [sql for sql in fake.calls if "FROM dbo.Climatologies WHERE" in sql]
+        self.assertEqual(len(clim_calls), 1)
+        self.assertIn("WHERE Name=N'testMESO' OR Id=N'testMESO'", clim_calls[0])
+
+    def test_seed_reference_climatology_multiple_hits_rejected(self):
+        """气象参考命中多行时报 LookupError('不唯一')，必须 fail-closed。"""
+        spec = si.SynthesisSpec(
+            site="DEMO",
+            name="综合6",
+            seed=True,
+            computation_id_from="综合1",
+            reference_climatology="testMESO",
+            wind_turbine_type="WT-test",
+        )
+        result, _ = build(spec=spec, rules={"FROM dbo.Climatologies WHERE": [
+            ["clim-1", "testMESO"], ["clim-2", "testMESO"]
+        ]})
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("不唯一", result.message)
+
 
 class TestSeedFailClosed(unittest.TestCase):
     def test_zero_analysis_case_is_precondition_with_probes(self):

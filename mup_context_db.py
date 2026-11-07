@@ -73,6 +73,7 @@ def _query(sql: str, database: str = DEFAULT_DB_NAME) -> list[list[str]]:
         "-h", "-1",
         "-W",
         "-s", "|",
+        "-f", "65001",
         "-Q", "SET NOCOUNT ON; " + sql,
     ]
     try:

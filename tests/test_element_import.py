@@ -333,6 +333,26 @@ class TestNameResolutionLiterals(unittest.TestCase):
         self.assertTrue(result.ok, result.message)
         self.assertEqual(result.data["wtg_checks"]["Z1"]["matched_table"], "WTType")
 
+    def test_chinese_element_label_writes_hex(self):
+        """中文 Label 写侧走 CONVERT(nvarchar(max), 0x<UTF-16LE hex>)，SQL 无非 ASCII 字符。"""
+        label_hex = "0x" + "风机甲".encode("utf-16-le").hex().upper()
+        ref_hex = "0x" + "参考面".encode("utf-16-le").hex().upper()
+        rows_fn = self._routed_rows([
+            ("FROM dbo.Sites", [["site-1", "站"]]),
+            ("FROM dbo.Cases", [["case-1"]]),
+            ("FROM dbo.Configurations", [["cfg-1"]]),
+            ("FROM dbo.Elements", []),
+        ])
+        with mock.patch.object(mw, "_query_rows", side_effect=rows_fn):
+            result = el.build_plan(
+                [el.ElementSpec(kind="turbine", label="风机甲", x=1.0, y=2.0, z=3.0)],
+                "MUPLocalDb_element_verify", site="站", referential="参考面")
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertIn("CONVERT(nvarchar(max), " + label_hex + ")", plan.sql)
+        self.assertIn("CONVERT(nvarchar(max), " + ref_hex + ")", plan.sql)
+        self.assertTrue(all(ord(ch) < 128 for ch in plan.sql), plan.sql)
+
     def test_ascii_names_keep_n_literal_shape(self):
         """ASCII 计划形状零变化：解析 WHERE 仍是 N'...'，计划 SQL 不出现 CONVERT。"""
         seen = []
