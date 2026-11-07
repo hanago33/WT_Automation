@@ -458,5 +458,115 @@ class TestLauncherPreflightWiring(unittest.TestCase):
         self.assertNotIn("INSERT", q.call_args[0][0].upper())
 
 
+class TestLauncherSegmentPreflight(unittest.TestCase):
+    """Simple 队列段间复查（_simple_run_next）接线契约。"""
+
+    def _app(self):
+        import WT_Launcher
+
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = MagicMock()
+        app._append_log = MagicMock()
+        app._simple_set_status = MagicMock()
+        app._chain_block_if_invalid = MagicMock(return_value=False)
+        app.btn_simple_run = MagicMock()
+        app.btn_simple_stop = MagicMock()
+        app.process = None
+        app._simple_run_queue = []
+        app._simple_run_index = 0
+        app._simple_gate_cancel = False
+        app.project_work_dir = r"E:\sites\DEMO"
+        app.chain_manifest = json.load(open(MANIFEST_PATH, encoding="utf-8"))
+        # simple_section_vars 指向真实存在的流程文件
+        app.simple_section_vars = {
+            "project": {"path": __file__},
+            "cfd": {"path": __file__},
+        }
+        app._simple_gate_build_context = MagicMock(return_value={})
+        app._get_flow_definition_path = MagicMock(return_value="dummy.json")
+        app.flow_definition_path_var = MagicMock()
+        app._launch_automation = MagicMock()
+        app._simple_wait_for_next = MagicMock()
+        return app, WT_Launcher
+
+    def test_segment_preflight_blocks_and_aborts_queue(self):
+        """a) 段间 blocking：剩余切片传入预检，预检未通过时中止排队且不启动当前段。"""
+        app, launcher = self._app()
+        app._simple_run_queue = ["project", "cfd"]
+        app._simple_run_index = 1
+        app._chain_preflight_block = MagicMock(return_value=True)
+
+        with patch("threading.Thread") as mock_thread:
+            app._simple_run_next()
+
+        app._chain_preflight_block.assert_called_once_with(["cfd"], when="segment")
+        app._launch_automation.assert_not_called()
+        self.assertEqual(app._simple_run_queue, [])
+        self.assertEqual(app._simple_run_index, 0)
+        app.btn_simple_run.config.assert_called_with(state=launcher.tk.NORMAL)
+        app.btn_simple_stop.config.assert_called_with(state=launcher.tk.DISABLED)
+        app._simple_set_status.assert_called_with("已中止排队：输入就绪预检未通过", "warning")
+        mock_thread.assert_not_called()
+
+    def test_segment_preflight_passes_and_launches_automation(self):
+        """b) 段间放行：预检无 blocking 时启动当前段，且 _simple_run_index 已 +1。"""
+        app, launcher = self._app()
+        app._simple_run_queue = ["project", "cfd"]
+        app._simple_run_index = 1
+        app._chain_preflight_block = MagicMock(return_value=False)
+
+        with patch("threading.Thread") as mock_thread:
+            app._simple_run_next()
+
+        app._chain_preflight_block.assert_called_once_with(["cfd"], when="segment")
+        app._launch_automation.assert_called_once()
+        self.assertEqual(app._simple_run_index, 2)
+        mock_thread.assert_called_once()
+
+    def test_segment_preflight_skipped_at_index_zero(self):
+        """c) index==0 不重复：起跑时已探过全队列，_simple_run_next 不重复调预检。"""
+        app, launcher = self._app()
+        app._simple_run_queue = ["project"]
+        app._simple_run_index = 0
+        app._chain_preflight_block = MagicMock(return_value=False)
+
+        with patch("threading.Thread"):
+            app._simple_run_next()
+
+        app._chain_preflight_block.assert_not_called()
+        app._launch_automation.assert_called_once()
+        self.assertEqual(app._simple_run_index, 1)
+
+    def test_preflight_copy_distinguishes_start_vs_segment(self):
+        """d) 文案：when="segment" 弹窗标题含「段间复查」；默认 when 维持原样。"""
+        app, launcher = self._app()
+        blocking_gap = [{
+            "section": "cfd", "kind": "readyProbe", "probe": "terrain_mounted",
+            "message": "缺地形挂载",
+        }]
+
+        with patch.object(launcher, "mup_section_readiness") as mod, \
+                patch.object(launcher.messagebox, "showerror") as show_error:
+            mod.run_preflight.return_value = (blocking_gap, [])
+
+            # 段间复查文案
+            blocked_segment = app._chain_preflight_block(["cfd"], when="segment")
+            self.assertTrue(blocked_segment)
+            show_error.assert_called_once()
+            seg_title, seg_msg = show_error.call_args[0]
+            self.assertIn("段间复查", seg_title)
+            self.assertIn("已中止排队（当前段未启动）：", seg_msg)
+
+            # 默认起跑预检文案（防回归）
+            show_error.reset_mock()
+            blocked_start = app._chain_preflight_block(["cfd"])
+            self.assertTrue(blocked_start)
+            show_error.assert_called_once()
+            start_title, start_msg = show_error.call_args[0]
+            self.assertEqual(start_title, "输入就绪预检未通过")
+            self.assertNotIn("段间复查", start_title)
+            self.assertIn("已拒绝起跑", start_msg)
+
+
 if __name__ == "__main__":
     unittest.main()
