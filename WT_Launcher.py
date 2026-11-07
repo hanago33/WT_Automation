@@ -6298,8 +6298,11 @@ class LauncherApp:
         work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
         return os.path.basename(work_dir.rstrip("\\/")).strip()
 
-    def _chain_preflight_block(self, keys):
-        """起跑前「输入就绪」预检：按 chain_manifest 的 dependsOn/readyProbe 只读探针。
+    def _chain_preflight_block(self, keys, when="start"):
+        """起跑前/段间「输入就绪」预检：按 chain_manifest 的 dependsOn/readyProbe 只读探针。
+
+        when="start"：起跑前全队列预检，弹窗提示"已拒绝起跑"；
+        when="segment"：段间复查剩余切片，弹窗提示"已中止排队（当前段未启动）"。
 
         为什么要它（链审计断点 D6）：`_simple_wait_for_next` 只认「子进程退出码 0 +
         报告无 failed 步」，前一个板块流程跑绿但库没写对时，要跑到 cfd 才由接口闸门
@@ -6341,9 +6344,15 @@ class LauncherApp:
         self._append_log("输入就绪预检未通过（{} 项）：{}".format(
             len(blocking), "；".join(item["message"] for item in blocking[:6])), tag="error")
         self._simple_set_status("预检未通过：{} 项缺块".format(len(blocking)), "warning")
+        title = "输入就绪预检未通过（段间复查）" if when == "segment" else "输入就绪预检未通过"
+        lead = (
+            "以下板块的前置 DB 对象缺失，已中止排队（当前段未启动）："
+            if when == "segment"
+            else "以下板块的前置 DB 对象缺失，已拒绝起跑（一次报全，不跑到 CFD 才 exit 7）："
+        )
         messagebox.showerror(
-            "输入就绪预检未通过",
-            "以下板块的前置 DB 对象缺失，已拒绝起跑（一次报全，不跑到 CFD 才 exit 7）：\n\n"
+            title,
+            lead + "\n\n"
             + "\n".join(lines)
             + "\n\n站点名按工程目录基名解析：{}。预检只读库，不写任何数据；"
               "补齐后可重新起跑。".format(site or "（未选择项目目录）"),
@@ -6447,6 +6456,14 @@ class LauncherApp:
                 "success",
             )
             return
+
+        # 段间复查：index == 0 不重复探（_start_simple_queue 已对全队列探过）；
+        # index > 0 时对剩余切片复查（前置已跑完不再视为"未来生产者"，真实探测其 DB 产物）
+        if self._simple_run_index > 0:
+            remaining = list(self._simple_run_queue[self._simple_run_index:])
+            if self._chain_preflight_block(remaining, when="segment"):
+                self._simple_abort_queue()
+                return
 
         key = self._simple_run_queue[self._simple_run_index]
         sec = next(s for s in self.SIMPLE_SECTIONS if s["key"] == key)
@@ -8657,15 +8674,18 @@ class LauncherApp:
             self._simple_gate_log("✅ {} 段间完成门通过".format(title), "success")
         self.root.after(0, self._simple_run_next)
 
-    def _simple_abort_queue(self, reason):
+    def _simple_abort_queue(self, reason=None):
         """中止 Simple 排队：清空待跑队列、恢复按钮并提示原因。"""
         self._simple_gate_cancel = True
         self._simple_run_queue = []
         self._simple_run_index = 0
         self.btn_simple_run.config(state=tk.NORMAL)
         self.btn_simple_stop.config(state=tk.DISABLED)
-        self._simple_set_status("⚠ {}".format(reason), "error")
-        self._append_log("Simple 排队已中止：{}".format(reason), tag="warning")
+        if reason:
+            self._simple_set_status("⚠ {}".format(reason), "error")
+            self._append_log("Simple 排队已中止：{}".format(reason), tag="warning")
+        else:
+            self._simple_set_status("已中止排队：输入就绪预检未通过", "warning")
 
 
     def _simple_import_flow(self, section_key):
