@@ -226,13 +226,18 @@ class TestSynthesisImportUnit(unittest.TestCase):
             "WRAAnalysisClimatologyConfiguration": ["Id", "ComputationId", "Element_Id",
                                                     "Climatology_Id", "SelectedHeight",
                                                     "UseTurbulence"],
+            "WROutputs": ["Id", "ExecutionStatus", "WRAnalysis_Id"],
+            "WRAWTType": ["Id", "WRAAnalysis_Id", "Certification_Id", "Design_Id",
+                          "PowerCurves_Id", "ThrustCurves_Id"],
         }
         tables = {"ComputationObject": si.T_COMPUTATION_OBJECT,
                   "WRAAnalysis": si.T_WRA_ANALYSIS,
                   "WRAAnalysisParameters": si.T_PARAMETERS,
                   "WRAAnalysisElements": si.T_ELEMENTS,
                   "WRAAnalysisComputationPointConfidenceMethod": si.T_CPM,
-                  "WRAAnalysisClimatologyConfiguration": si.T_CLIMATO_CONFIG}
+                  "WRAAnalysisClimatologyConfiguration": si.T_CLIMATO_CONFIG,
+                  "WROutputs": si.T_OUTPUTS,
+                  "WRAWTType": si.T_WRAWTYPE}
         for table, cols in required.items():
             for col in cols:
                 self.assertIn(col, tables[table], f"{table}.{col} 缺契约")
@@ -422,6 +427,12 @@ class TestBuildPlan(unittest.TestCase):
             ("WHERE t.name=N'WRAAnalysisLargeParkConfiguration'",
              _schema_rows(si.T_LARGE_PARK)),
             ("WHERE t.name=N'WRAAnalysisParameters'", _schema_rows(si.T_PARAMETERS)),
+            ("WHERE t.name=N'WROutputs'", _schema_rows(si.T_OUTPUTS)),
+            ("WHERE t.name=N'WRAWTType'", _schema_rows(si.T_WRAWTYPE)),
+            ("WHERE t.name=N'WTTypeCertification'", _schema_rows(si.T_WTTYPE_CERT)),
+            ("WHERE t.name=N'WTTypeDesign'", _schema_rows(si.T_WTTYPE_DESIGN)),
+            ("WHERE t.name=N'WTTypeCurveCollection'", _schema_rows(si.T_WTTYPE_CURVECOLL)),
+            ("WHERE t.name=N'WTTypeCurve'", _schema_rows(si.T_WTTYPE_CURVE)),
             ("FROM dbo.Sites WHERE Id=", [[SITE_ID, "DEMO"]]),
             ("FROM dbo.Cases WHERE Parent_Id=", [[CASE_ID, "WT"]]),
             ("FROM dbo.Configurations WHERE Case_Id=", [[CFG_ID, "CaseElementConfiguration"]]),
@@ -461,6 +472,9 @@ class TestBuildPlan(unittest.TestCase):
             ("SELECT Id, Discriminator, Element_Id, WindTurbineType_Id, SurfaceZone_Id",
              [["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"],
               ["E2", "MTDWRAAnalysisElementsTurbine", "EL-2", "WT-2", "NULL"]]),
+            ("SELECT Id, IsRews, Version, Name, WindTurbineTypeId",
+             [["WT-1", "0", "V1", "Turbine-1", "WTLIB-1", "CERT-1", "DES-1", "POW-1", "THR-1", "-100.0"],
+              ["WT-2", "0", "V1", "Turbine-2", "WTLIB-2", "CERT-2", "DES-2", "POW-2", "THR-2", "-100.0"]]),
             ("FROM dbo.WRAAnalysisComputationPointConfidenceMethod",
              [["CP1", "1157", "0", "NULL", "E1", "0"],
               ["CP2", "1158", "0", "NULL", "E2", "0"]]),
@@ -652,6 +666,30 @@ class TestBuildPlan(unittest.TestCase):
         self.assertNotIn(" AND (a.Name=N'综合场景 6'", joined)
         self.assertIn("OR a.SynthesisNumber=", joined)
 
+    def test_build_plan_generates_wroutputs_initial_row(self):
+        """修复 2026-11-08 UI 载入卡死：WROutputs 初始写入 ExecutionStatus=0 (Ready)。"""
+        plan = self._build_plan()
+        self.assertIn("INSERT INTO dbo.WROutputs (Id, ExecutionStatus, Date, Hour_Start, Global_Duration, Computation_Duration, ErrorCode, WRAnalysis_Id) VALUES (", plan.sql)
+        self.assertIn(", 0, NULL, NULL, NULL, NULL, NULL, N'", plan.sql)
+        self.assertIn(f"DELETE FROM dbo.WROutputs WHERE WRAnalysis_Id=N'{plan.analysis_id}';", plan.rollback_sql)
+
+    def test_build_plan_clones_wttype_subtree_and_remaps_elements(self):
+        """修复 2026-11-08 综合对象不可见：深拷贝克隆源机型快照与子树，元素外键重定向。"""
+        plan = self._build_plan()
+        self.assertEqual(plan.wt_type_count, 2)
+        # 包含机型子树拷贝
+        self.assertIn("INSERT INTO dbo.WTTypeCertification", plan.sql)
+        self.assertIn("INSERT INTO dbo.WTTypeDesign", plan.sql)
+        self.assertIn("INSERT INTO dbo.WTTypeCurveCollection", plan.sql)
+        self.assertIn("INSERT INTO dbo.WTTypeCurve", plan.sql)
+        self.assertIn("INSERT INTO dbo.WRAWTType", plan.sql)
+        # 元素引用的机型快照已被重映射（不等于源机型 ID 'WT-1' / 'WT-2'）
+        self.assertNotIn("WindTurbineType_Id) VALUES (N'E1', N'MTDWRAAnalysisElementsTurbine', N'EL-1', N'WT-1'", plan.sql)
+        self.assertNotIn("WindTurbineType_Id) VALUES (N'E2', N'MTDWRAAnalysisElementsTurbine', N'EL-2', N'WT-2'", plan.sql)
+        # 回滚包含 WRAWTType 与子树删除
+        self.assertIn(f"DELETE FROM dbo.WRAWTType WHERE WRAAnalysis_Id=N'{plan.analysis_id}';", plan.rollback_sql)
+        self.assertIn("DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN (", plan.rollback_sql)
+
 
 class TestVerify(unittest.TestCase):
     def _verify_expectations(self, ew_new=None, ew_src=None):
@@ -659,7 +697,8 @@ class TestVerify(unittest.TestCase):
         ew_src = [["1157", EWR_GUID]] if ew_src is None else ew_src
         return [
             ("COUNT(*) FROM dbo.ComputationObject WHERE Id=",
-             [["1", "1", "1", "1", "1", "2", "2", "3", "1", "0"]]),
+             [["1", "1", "1", "1", "1", "2", "2", "3", "1", "0", "1", "2"]]),
+            ("AND WindTurbineType_Id NOT IN (SELECT Id FROM dbo.WRAWTType", [["0"]]),
             ("JOIN dbo.CFD cfd", [["3"]]),
             ("ISNULL(SUM(ComputationId),0), COUNT(DISTINCT ComputationId)",
              [["2315", "2"]]),
@@ -747,6 +786,28 @@ class TestVerify(unittest.TestCase):
         self.assertTrue(all(s.isascii() for s in seen),
                         "写后校验语句里仍有非 ASCII 字节：%s" % [s for s in seen if not s.isascii()][:1])
 
+    def test_verify_detects_missing_wroutputs(self):
+        """WROutputs 缺失时写后校验必须抓获 counts 不一致。"""
+        plan = TestBuildPlan()._build_plan()
+        exp = self._verify_expectations()
+        # 将 counts 中的 WROutputs (倒数第2项) 改为 0
+        exp[0] = ("COUNT(*) FROM dbo.ComputationObject WHERE Id=",
+                  [["1", "1", "1", "1", "1", "2", "2", "3", "1", "0", "0", "2"]])
+        with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+            result = si._verify(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertIn("counts", result.data["failed"])
+
+    def test_verify_detects_external_wttype_reference(self):
+        """元素快照若引用外部综合机型行必须报 elements_wt_internal 失败。"""
+        plan = TestBuildPlan()._build_plan()
+        exp = self._verify_expectations()
+        exp[1] = ("AND WindTurbineType_Id NOT IN (SELECT Id FROM dbo.WRAWTType", [["1"]])
+        with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+            result = si._verify(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertIn("elements_wt_internal", result.data["failed"])
+
 
 class TestRunAndApplyGuards(unittest.TestCase):
     @staticmethod
@@ -832,13 +893,21 @@ class TestRunAndApplyGuards(unittest.TestCase):
 class TestSynthesisPreconditions(unittest.TestCase):
     """P4 错误代数对齐：前置依赖缺失（工况/克隆源/CFD结果）必须返回 PRECONDITION (exit 7)。"""
 
-    def test_missing_case_is_precondition(self):
-        with mock.patch.object(si, "_rows", side_effect=[
+    @staticmethod
+    def _schemas():
+        return [
             _schema_rows(si.T_COMPUTATION_OBJECT), _schema_rows(si.T_WRA_ANALYSIS),
             _schema_rows(si.T_CLIMATO_CONFIG), _schema_rows(si.T_LINK_CLIMATO),
             _schema_rows(si.T_LINK_TEMPORAL), _schema_rows(si.T_LINK_CFD),
             _schema_rows(si.T_ELEMENTS), _schema_rows(si.T_CPM),
             _schema_rows(si.T_LARGE_PARK), _schema_rows(si.T_PARAMETERS),
+            _schema_rows(si.T_OUTPUTS), _schema_rows(si.T_WRAWTYPE),
+            _schema_rows(si.T_WTTYPE_CERT), _schema_rows(si.T_WTTYPE_DESIGN),
+            _schema_rows(si.T_WTTYPE_CURVECOLL), _schema_rows(si.T_WTTYPE_CURVE),
+        ]
+
+    def test_missing_case_is_precondition(self):
+        with mock.patch.object(si, "_rows", side_effect=self._schemas() + [
             [[SITE_ID, "DEMO"]],  # Sites
             [],                   # Cases 为空
         ]):
@@ -849,12 +918,7 @@ class TestSynthesisPreconditions(unittest.TestCase):
         self.assertIn("没有工况", res.message)
 
     def test_multiple_cases_without_case_selector_is_precondition(self):
-        with mock.patch.object(si, "_rows", side_effect=[
-            _schema_rows(si.T_COMPUTATION_OBJECT), _schema_rows(si.T_WRA_ANALYSIS),
-            _schema_rows(si.T_CLIMATO_CONFIG), _schema_rows(si.T_LINK_CLIMATO),
-            _schema_rows(si.T_LINK_TEMPORAL), _schema_rows(si.T_LINK_CFD),
-            _schema_rows(si.T_ELEMENTS), _schema_rows(si.T_CPM),
-            _schema_rows(si.T_LARGE_PARK), _schema_rows(si.T_PARAMETERS),
+        with mock.patch.object(si, "_rows", side_effect=self._schemas() + [
             [[SITE_ID, "DEMO"]],
             [["C1", "WT1"], ["C2", "WT2"]],  # 多个 Case
         ]):
@@ -865,12 +929,7 @@ class TestSynthesisPreconditions(unittest.TestCase):
         self.assertIn("--case", res.message)
 
     def test_missing_clone_source_is_precondition(self):
-        with mock.patch.object(si, "_rows", side_effect=[
-            _schema_rows(si.T_COMPUTATION_OBJECT), _schema_rows(si.T_WRA_ANALYSIS),
-            _schema_rows(si.T_CLIMATO_CONFIG), _schema_rows(si.T_LINK_CLIMATO),
-            _schema_rows(si.T_LINK_TEMPORAL), _schema_rows(si.T_LINK_CFD),
-            _schema_rows(si.T_ELEMENTS), _schema_rows(si.T_CPM),
-            _schema_rows(si.T_LARGE_PARK), _schema_rows(si.T_PARAMETERS),
+        with mock.patch.object(si, "_rows", side_effect=self._schemas() + [
             [[SITE_ID, "DEMO"]],
             [[CASE_ID, "WT"]],
             [[CFG_ID, "CaseElementConfiguration"]],
@@ -884,12 +943,7 @@ class TestSynthesisPreconditions(unittest.TestCase):
         self.assertIn("没有任何既有综合", res.message)
 
     def test_missing_cfd_results_is_precondition(self):
-        with mock.patch.object(si, "_rows", side_effect=[
-            _schema_rows(si.T_COMPUTATION_OBJECT), _schema_rows(si.T_WRA_ANALYSIS),
-            _schema_rows(si.T_CLIMATO_CONFIG), _schema_rows(si.T_LINK_CLIMATO),
-            _schema_rows(si.T_LINK_TEMPORAL), _schema_rows(si.T_LINK_CFD),
-            _schema_rows(si.T_ELEMENTS), _schema_rows(si.T_CPM),
-            _schema_rows(si.T_LARGE_PARK), _schema_rows(si.T_PARAMETERS),
+        with mock.patch.object(si, "_rows", side_effect=self._schemas() + [
             [[SITE_ID, "DEMO"]],
             [[CASE_ID, "WT"]],
             [[CFG_ID, "CaseElementConfiguration"]],
@@ -905,12 +959,7 @@ class TestSynthesisPreconditions(unittest.TestCase):
         self.assertIn("工况没有 CFD 计算结果", res.message)
 
     def test_unknown_site_remains_input_error(self):
-        with mock.patch.object(si, "_rows", side_effect=[
-            _schema_rows(si.T_COMPUTATION_OBJECT), _schema_rows(si.T_WRA_ANALYSIS),
-            _schema_rows(si.T_CLIMATO_CONFIG), _schema_rows(si.T_LINK_CLIMATO),
-            _schema_rows(si.T_LINK_TEMPORAL), _schema_rows(si.T_LINK_CFD),
-            _schema_rows(si.T_ELEMENTS), _schema_rows(si.T_CPM),
-            _schema_rows(si.T_LARGE_PARK), _schema_rows(si.T_PARAMETERS),
+        with mock.patch.object(si, "_rows", side_effect=self._schemas() + [
             [],  # 站点不存在
         ]):
             res = si.build_plan(si.SynthesisSpec(site="NONEXISTENT"), DB_OK)

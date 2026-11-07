@@ -145,6 +145,7 @@ class FakeSeedDb:
                               ("WRAAnalysisComputationPointConfidenceMethod", si.T_CPM),
                               ("WRAAnalysisLargeParkConfiguration", si.T_LARGE_PARK),
                               ("WRAAnalysisParameters", si.T_PARAMETERS),
+                              ("WROutputs", si.T_OUTPUTS),
                               ("WRAWTType", si.T_WRAWTYPE),
                               ("WTTypeCertification", si.T_WTTYPE_CERT),
                               ("WTTypeDesign", si.T_WTTYPE_DESIGN),

@@ -220,7 +220,19 @@ T_PARAMETERS = {
     "Wake_IsSiteOffShore": "n", "SpeedReductionModelPark_KForced": "n",
 }
 
-# --seed 专有写面（克隆路径不碰这些表）：机型快照 + 其自有的认证/设计/功率/推力子树。
+# 输出状态行（WROutputs）：MUP WRA 列表载入时执行 LEFT OUTER JOIN 并将
+# Outputs.ExecutionStatus 强转为非空枚举 ProcessStatusEnum；缺少该行导致 SQL NULL
+# 注入非空值类型从而抛 System.InvalidOperationException 并使 UI 永久停留在"载入"状态。
+# 新建/克隆综合初始写入 ExecutionStatus=0 (Ready / 未运行)，其余字段为 NULL。
+T_OUTPUTS = {
+    "Id": "s", "ExecutionStatus": "n", "Date": "s", "Hour_Start": "s",
+    "Global_Duration": "s", "Computation_Duration": "s", "ErrorCode": "s",
+    "WRAnalysis_Id": "s",
+}
+
+# 机型快照（WRAWTType）及其自有的认证/设计/功率/推力子树。
+# 库内每综合均拥有独立的 WRAWTType 记录与完整的子树深拷贝，跨综合共享快照行会导致
+# 界面属性面板无法按所属综合载入机型对象。
 # 列名取自副本库 sys.columns 实测；列集合不等即 fail-closed（MUP 版本变化不静默猜）。
 T_WRAWTYPE = {
     "Id": "s", "IsRews": "n", "Version": "s", "Name": "s", "WindTurbineTypeId": "s",
@@ -416,6 +428,26 @@ def _num(value: Any) -> str:
 
 def _sql_float(value: float) -> str:
     return _num(value)
+
+
+def _copy_wt_row(table: str, new_id: str, source_id: str) -> str:
+    """服务端深拷贝一行机型子树行（同列名、新 Id）：blob 列不过客户端。"""
+    cols = T_WT_COPY_COLS[table]
+    return ("INSERT INTO dbo.%s (%s) SELECT %s FROM dbo.%s WHERE Id=%s;" % (
+        table, ", ".join(cols),
+        ", ".join([_lit(new_id)] + [c for c in cols if c != "Id"]),
+        table, _lit(source_id)))
+
+
+def _copy_curves(collection_id: str, source_collection: str) -> str:
+    """服务端深拷贝曲线集下的所有曲线行（NEWID、绑新集合）。"""
+    cols = T_WT_COPY_COLS["WTTypeCurve"]
+    vals = [("NEWID()" if c == "Id" else
+             (_lit(collection_id) if c == "WTTypeCurveCollection_Id" else c))
+            for c in cols]
+    return ("INSERT INTO dbo.WTTypeCurve (%s) SELECT %s FROM dbo.WTTypeCurve "
+            "WHERE WTTypeCurveCollection_Id=%s;" % (
+                ", ".join(cols), ", ".join(vals), _lit(source_collection)))
 
 
 def _is_zero_number(token: Any) -> bool:
@@ -816,7 +848,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                           ("WRAAnalysisElements", T_ELEMENTS),
                           ("WRAAnalysisComputationPointConfidenceMethod", T_CPM),
                           ("WRAAnalysisLargeParkConfiguration", T_LARGE_PARK),
-                          ("WRAAnalysisParameters", T_PARAMETERS)):
+                          ("WRAAnalysisParameters", T_PARAMETERS),
+                          ("WROutputs", T_OUTPUTS),
+                          ("WRAWTType", T_WRAWTYPE)) + SEED_WT_COPY_TABLES:
         try:
             _check_columns(db, table, schema)
         except LookupError as exc:
@@ -943,6 +977,13 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         "FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id=" + _lit(source["id"]) + ";")
     element_ids = [r[0] for r in elements_rows]
 
+    # 读克隆源的机型快照（WRAWTType）
+    wtt_rows = _rows(
+        db,
+        "SELECT Id, IsRews, Version, Name, WindTurbineTypeId, "
+        "Certification_Id, Design_Id, PowerCurves_Id, ThrustCurves_Id, TurbulenceIntensity "
+        "FROM dbo.WRAWTType WHERE WRAAnalysis_Id=" + _lit(source["id"]) + " ORDER BY Name, Id;")
+
     cpm_rows = _rows(
         db,
         "SELECT Id, ComputationId, IsNearest, Zone_Id, WRAAnalysisElement_Id, IsRadius "
@@ -964,12 +1005,65 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
 
     # 6) 新 Id 与覆盖
     analysis_id = str(uuid.uuid4())
+    a_lit, cc_link_a = _lit(analysis_id), _lit(analysis_id)
     co_id = str(uuid.uuid4())
     cc_id = str(uuid.uuid4())
     param_id = str(uuid.uuid4())
     lp_id = str(uuid.uuid4())
+    outputs_id = str(uuid.uuid4())
     new_element_ids = {old: str(uuid.uuid4()) for old in element_ids}
     new_cpm_ids = {old: str(uuid.uuid4()) for old in (r[0] for r in cpm_rows)}
+
+    def _insert(table: str, cols: dict[str, str]) -> str:
+        names = ", ".join(cols)
+        vals = ", ".join(cols[c] for c in cols)
+        return f"INSERT INTO dbo.{table} ({names}) VALUES ({vals});"
+
+    # 机型快照深拷贝与 Id 重映射
+    wtt_map: dict[str, str] = {}
+    new_wtt_cert_ids: list[str] = []
+    new_wtt_design_ids: list[str] = []
+    new_wtt_curve_coll_ids: list[str] = []
+    wtt_stmts: list[str] = []
+
+    for r in wtt_rows:
+        old_wtt_id, is_rews, ver, wtt_name, wt_lib_id, cert_id, des_id, pow_id, thr_id, ti = r
+        new_wtt_id = str(uuid.uuid4())
+        new_cert_id = str(uuid.uuid4())
+        new_des_id = str(uuid.uuid4())
+        new_pow_id = str(uuid.uuid4())
+        new_thr_id = str(uuid.uuid4())
+
+        wtt_map[old_wtt_id] = new_wtt_id
+        new_wtt_cert_ids.append(new_cert_id)
+        new_wtt_design_ids.append(new_des_id)
+        new_wtt_curve_coll_ids.extend([new_pow_id, new_thr_id])
+
+        wtt_stmts.append(_copy_wt_row("WTTypeCertification", new_cert_id, cert_id))
+        wtt_stmts.append(_copy_wt_row("WTTypeDesign", new_des_id, des_id))
+        wtt_stmts.append(_copy_wt_row("WTTypeCurveCollection", new_pow_id, pow_id))
+        wtt_stmts.append(_copy_curves(new_pow_id, pow_id))
+        wtt_stmts.append(_copy_wt_row("WTTypeCurveCollection", new_thr_id, thr_id))
+        wtt_stmts.append(_copy_curves(new_thr_id, thr_id))
+        wtt_stmts.append(_insert("WRAWTType", {
+            "Id": _lit(new_wtt_id),
+            "IsRews": _num(int(is_rews)),
+            "Version": _sql_text(ver),
+            "Name": _sql_text(wtt_name),
+            "WindTurbineTypeId": _lit(wt_lib_id),
+            "Certification_Id": _lit(new_cert_id),
+            "Design_Id": _lit(new_des_id),
+            "PowerCurves_Id": _lit(new_pow_id),
+            "ThrustCurves_Id": _lit(new_thr_id),
+            "WRAAnalysis_Id": a_lit,
+            "TurbulenceIntensity": _num(float(ti)),
+        }))
+
+    for r in elements_rows:
+        if r[3] and r[3] not in ("NULL",) and r[3] not in wtt_map:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源元素 {r[0]} 引用的机型快照 {r[3]} 不在克隆源的 WRAWTType 中（fail-closed）")
 
     overrides = {
         "Global_ComputeWindSpeedProfiles": _num(int(spec.compute_profiles)),
@@ -1039,12 +1133,6 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     # 7) INSERT 语句（FK 安全序）+ 回滚（逆序）
     stmts: list[str] = []
     rollback: list[str] = []
-    a_lit, cc_link_a = _lit(analysis_id), _lit(analysis_id)
-
-    def _insert(table: str, cols: dict[str, str]) -> str:
-        names = ", ".join(cols)
-        vals = ", ".join(cols[c] for c in cols)
-        return f"INSERT INTO dbo.{table} ({names}) VALUES ({vals});"
 
     stmts.append(_insert("ComputationObject", co_lit))
     stmts.append(_insert("WRAAnalysisClimatologyConfiguration", cc_lit))
@@ -1053,13 +1141,24 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                          {"WRAAnalysis_Id": a_lit,
                           "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
     stmts.append(_insert("WRAAnalysisParameters", params_lit))
+    # 状态输出行：初始置 ExecutionStatus=0 (Ready / 未运行)，避免 GUI 载入强转枚举时因 NULL 抛错
+    stmts.append(_insert("WROutputs", {
+        "Id": _lit(outputs_id), "ExecutionStatus": _num(0),
+        "Date": "NULL", "Hour_Start": "NULL", "Global_Duration": "NULL",
+        "Computation_Duration": "NULL", "ErrorCode": "NULL",
+        "WRAnalysis_Id": a_lit,
+    }))
+    # 机型子树先于风机元素：WRAAnalysisElements.WindTurbineType_Id → WRAWTType (FK)
+    stmts.extend(wtt_stmts)
     # 元素先于计算点：CPM.WRAAnalysisElement_Id → WRAAnalysisElements（FK）；
     # 表面区 CPM 行（Element_Id 为空，被 MappingConfiguration.SurfaceZone_Id 引用）
     # 跨综合共享、只引用不复制，故无"表面区先于元素"的循环。
     for r in elements_rows:
+        wtt_val = wtt_map.get(r[3]) if r[3] and r[3] not in ("NULL",) else None
         stmts.append(_insert("WRAAnalysisElements", {
             "Id": _lit(new_element_ids[r[0]]), "Discriminator": _lit_or_null(r[1]),
-            "Element_Id": _lit_or_null(r[2]), "WindTurbineType_Id": _lit_or_null(r[3]),
+            "Element_Id": _lit_or_null(r[2]),
+            "WindTurbineType_Id": _lit(wtt_val) if wtt_val else "NULL",
             "WRAAnalysis_Id": a_lit, "SurfaceZone_Id": _lit_or_null(r[4]),
         }))
     for old, new in new_cpm_ids.items():
@@ -1079,6 +1178,20 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                              {"WRAAnalysis_Id": cc_link_a,
                               "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
 
+    if new_wtt_curve_coll_ids:
+        curves_lits = ",".join(_lit(i) for i in new_wtt_curve_coll_ids)
+        cert_lits = ",".join(_lit(i) for i in new_wtt_cert_ids)
+        des_lits = ",".join(_lit(i) for i in new_wtt_design_ids)
+        del_wt = [
+            f"DELETE FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a_lit};",
+            f"DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN ({curves_lits});",
+            f"DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN ({curves_lits});",
+            f"DELETE FROM dbo.WTTypeDesign WHERE Id IN ({des_lits});",
+            f"DELETE FROM dbo.WTTypeCertification WHERE Id IN ({cert_lits});",
+        ]
+    else:
+        del_wt = [f"DELETE FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a_lit};"]
+
     del_cpm = ("DELETE FROM dbo.WRAAnalysisComputationPointConfidenceMethod "
                "WHERE WRAAnalysisElement_Id IN (" +
                ",".join(_lit(i) for i in new_element_ids.values()) + ");")
@@ -1090,6 +1203,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         f"DELETE FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id={a_lit};",
         del_cpm,
         del_elements,
+        f"DELETE FROM dbo.WROutputs WHERE WRAnalysis_Id={a_lit};",
+        *del_wt,
         f"DELETE FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis WHERE Id={a_lit};",
@@ -1121,7 +1236,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
             "height": spec.height,
             "reference_param_wake": ref_anchor,
         },
-        sql=sql, rollback_sql=rollback_sql)
+        sql=sql, rollback_sql=rollback_sql,
+        wt_type_count=len(wtt_rows))
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -1485,23 +1601,6 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         return ("INSERT INTO dbo.%s (%s) VALUES (%s);" % (
             table, ", ".join(cols), ", ".join(cols[c] for c in cols)))
 
-    def _copy(table: str, new_id: str, source_id: str) -> str:
-        """服务端深拷贝一行（同列名、新 Id）：blob 列不过客户端。"""
-        cols = T_WT_COPY_COLS[table]
-        return ("INSERT INTO dbo.%s (%s) SELECT %s FROM dbo.%s WHERE Id=%s;" % (
-            table, ", ".join(cols),
-            ", ".join([_lit(new_id)] + [c for c in cols if c != "Id"]),
-            table, _lit(source_id)))
-
-    def _copy_curves(collection_id: str, source_collection: str) -> str:
-        cols = T_WT_COPY_COLS["WTTypeCurve"]
-        vals = [("NEWID()" if c == "Id" else
-                 (_lit(collection_id) if c == "WTTypeCurveCollection_Id" else c))
-                for c in cols]
-        return ("INSERT INTO dbo.WTTypeCurve (%s) SELECT %s FROM dbo.WTTypeCurve "
-                "WHERE WTTypeCurveCollection_Id=%s;" % (
-                    ", ".join(cols), ", ".join(vals), _lit(source_collection)))
-
     stmts.append(_insert("ComputationObject", {
         "Id": _lit(co_id), "Discriminator": _lit(DISC_WRA_OBJECT),
         "Micro_AtlasId": "NULL", "CFD_Id": "NULL", "Parent_Id": _lit(case_id)}))
@@ -1519,12 +1618,20 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         "WRAAnalysis_Id": a_lit,
         "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
     stmts.append(_insert("WRAAnalysisParameters", param_lit))
+    # 状态输出行：初始置 ExecutionStatus=0 (Ready / 未运行)
+    outputs_id = str(uuid.uuid4())
+    stmts.append(_insert("WROutputs", {
+        "Id": _lit(outputs_id), "ExecutionStatus": _num(0),
+        "Date": "NULL", "Hour_Start": "NULL", "Global_Duration": "NULL",
+        "Computation_Duration": "NULL", "ErrorCode": "NULL",
+        "WRAnalysis_Id": a_lit,
+    }))
     # 机型子树：认证/设计/两条曲线集与曲线全部落自己的 Id（综合5 的真实 GUI 形状）
-    stmts.append(_copy("WTTypeCertification", wt_cert_id, wt["cert"]))
-    stmts.append(_copy("WTTypeDesign", wt_design_id, wt["design"]))
-    stmts.append(_copy("WTTypeCurveCollection", wt_power_id, wt["power"]))
+    stmts.append(_copy_wt_row("WTTypeCertification", wt_cert_id, wt["cert"]))
+    stmts.append(_copy_wt_row("WTTypeDesign", wt_design_id, wt["design"]))
+    stmts.append(_copy_wt_row("WTTypeCurveCollection", wt_power_id, wt["power"]))
     stmts.append(_copy_curves(wt_power_id, wt["power"]))
-    stmts.append(_copy("WTTypeCurveCollection", wt_thrust_id, wt["thrust"]))
+    stmts.append(_copy_wt_row("WTTypeCurveCollection", wt_thrust_id, wt["thrust"]))
     stmts.append(_copy_curves(wt_thrust_id, wt["thrust"]))
     stmts.append(_insert("WRAWTType", {
         "Id": _lit(wt_type_id), "IsRews": _num(0), "Version": _sql_text(wt["version"]),
@@ -1580,6 +1687,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         f"DELETE FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id={a_lit};",
         # 表面区 CPM 行必须在元素之后删：WRAAnalysisElements.SurfaceZone_Id 引用它
         f"DELETE FROM dbo.WRAAnalysisComputationPointConfidenceMethod WHERE Id IN ({surface_lit});",
+        f"DELETE FROM dbo.WROutputs WHERE WRAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a_lit};",
         "DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN "
         f"({_lit(wt_power_id)},{_lit(wt_thrust_id)});",
@@ -1659,11 +1767,21 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             f" WHERE WRAAnalysis_Id={a})),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisLargeParkConfiguration WHERE WRAAnalysis_Id={a}),"
-            f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a});"))
+            f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a}),"
+            f"(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a} AND ExecutionStatus=0),"
+            f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a});"))
         expected = [1, 1, 1, 1, 1, plan.element_count, plan.cpm_insert_count,
-                    plan.cfd_count, 1, 1 if plan.temporal else 0]
+                    plan.cfd_count, 1, 1 if plan.temporal else 0,
+                    1, plan.wt_type_count]
         got = [int(v) for v in counts[0]]
         checks["counts"] = got == expected
+
+        # 风机机型引用必须指向本综合自己的 WRAWTType 快照行（禁止跨综合引用）
+        el_wt = _rows(db, (
+            f"SELECT COUNT(*) FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id={a} "
+            "AND WindTurbineType_Id IS NOT NULL "
+            f"AND WindTurbineType_Id NOT IN (SELECT Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a});"))
+        checks["elements_wt_internal"] = int(el_wt[0][0]) == 0
 
         # CFD 链接必须是工况现役 DASCFDObject
         cfd_ok = _rows(db, (
@@ -1816,9 +1934,10 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             f" WHERE WRAAnalysis_Id={a}) OR Id IN ({surface_lit})),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisLargeParkConfiguration WHERE WRAAnalysis_Id={a}),"
-            f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a});"))
+            f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a}),"
+            f"(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a} AND ExecutionStatus=0);"))
         expected = [1, 1, 1, 1, 1, plan.element_count, plan.cpm_insert_count,
-                    plan.cfd_count, 1, 1 if plan.temporal else 0]
+                    plan.cfd_count, 1, 1 if plan.temporal else 0, 1]
         checks["counts"] = [int(v) for v in counts[0]] == expected
 
         cfd_ok = _rows(db, (

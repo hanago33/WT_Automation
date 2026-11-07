@@ -14,7 +14,9 @@
     COPY_ONLY 不截断日志、不改用户表；备份历史只落 msdb。
   * 写目标必须以 `_verify`/`_test`/`_sandbox` 结尾（`mw.apply_ok`），否则拒绝启动。
   * 不启动 MUP GUI、不触 HASP/许可、不提交 HPC/solver、不写 CFDOutputs/PostCFDOutputs/
-    CFDResultFiles/WROutputs/WRAnalysisResultFiles（那些是计算进程的事）。
+    CFDResultFiles/WRAnalysisResultFiles（那些是计算进程的事）。综合对象的 WROutputs
+    初始行由综合写者写入（ExecutionStatus=0 的未计算态），本脚本只校验恰 1 行、不再
+    把它当计算侧结果表。
   * 不修改 flow JSON、不修改两个接口的实现。
 
 对账口径：写前/写后各取一次生产库逐表 `COUNT(*)` + `CHECKSUM_AGG(BINARY_CHECKSUM(*))`
@@ -61,8 +63,9 @@ PROD_DB = "MUPLocalDb"
 LOCALDB = r"(localdb)\Meteodyn"
 
 # 计算侧结果表：本脚本一条都不许写，行数必须与基线一致
+# （WROutputs 不在其中：新建综合的 ExecutionStatus=0 初始行是对象侧写入，不是计算结果）
 RESULT_TABLES = ("CFDOutputs", "PostCFDOutputs", "CFDResultFiles", "CFDInputFiles",
-                 "WROutputs", "WRAnalysisResultFiles", "WindResourceMaps", "Files")
+                 "WRAnalysisResultFiles", "WindResourceMaps", "Files")
 # 综合对象的附属表族（克隆保真按这些逐表比对）
 # (表, 按综合 Id 计数的 SQL 条件)。WRAAnalysisClimatologyConfiguration 本身没有
 # WRAAnalysis_Id，它经 WRAAnalysis_ClimatologyConfiguration 链接行归属到综合。
@@ -76,6 +79,10 @@ ATTACHED_COUNTS = (
      "WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id={id})"),
     ("WRAAnalysis_TemporalClimatology", "WRAAnalysis_Id={id}"),
     ("WRAAnalysis_CFDs", "WRAAnalysis_Id={id}"),
+    # 新建综合必须恰有 1 行未计算状态行；克隆源也应有 1 行（GUI 金样恒有）
+    ("WROutputs", "WRAnalysis_Id={id}"),
+    # 克隆路径为每个机型快照独立深拷贝，行数应与克隆源一致
+    ("WRAWTType", "WRAAnalysis_Id={id}"),
 )
 
 
@@ -262,17 +269,17 @@ def main(argv: list[str] | None = None) -> int:
     wra_row = mw._query_rows(
         args.copy_db,
         "SELECT CAST(w.SynthesisNumber AS varchar(10)), ISNULL(w.Name,'') FROM dbo.WRAAnalysis w "
-        "WHERE w.Name=" + mw._sql_literal(args.name) + ";")
+        "WHERE w.Name=" + mw._sql_text(args.name) + ";")
     check("新综合 %s 已落库且 SynthesisNumber=%d+1" % (args.name, wra_before),
           bool(wra_row) and wra_row[0][0] == str(wra_before + 1),
           "实测 %s" % (wra_row[0] if wra_row else "无行"))
     new_id = mw._query_rows(
         args.copy_db, "SELECT Id FROM dbo.WRAAnalysis WHERE Name="
-                      + mw._sql_literal(args.name) + ";")[0][0]
+                      + mw._sql_text(args.name) + ";")[0][0]
     src_id = mw._query_rows(
         args.copy_db, "SELECT a.Id FROM dbo.WRAAnalysis a "
                       "JOIN dbo.ComputationObject c ON c.Id=a.ComputationObject_Id "
-                      "WHERE a.Name=" + mw._sql_literal(args.clone_from) + ";")[0][0]
+                      "WHERE a.Name=" + mw._sql_text(args.clone_from) + ";")[0][0]
     attach = {}
     for table, clause in ATTACHED_COUNTS:
         src_n = count(args.copy_db, "SELECT COUNT(*) FROM dbo.%s WHERE %s;"
@@ -289,19 +296,23 @@ def main(argv: list[str] | None = None) -> int:
           all(v["source"] >= 0 and v["new"] == v["source"] for v in non_cfd.values()),
           json.dumps(non_cfd, ensure_ascii=False))
     report["artifacts"]["attached"] = attach
-    # 观察项（不是断言）：新综合自己拥有几行 WRAWTType。既有 5 个综合各自拥有 1~2 行，
-    # 而克隆把 WRAAnalysisElements.WindTurbineType_Id 原样带过来 ⇒ 新综合复用克隆源的
-    # 机型快照行。MUP 认不认这种跨综合的引用属 GUI/算验问题，这里只记录事实。
-    wt_own = count(args.copy_db,
-                   "SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id=%s;"
+    # 新建综合必须恰有 1 行未计算状态行，其余结果字段为 NULL（GUI 金样形状）
+    out_ok = count(args.copy_db,
+                   "SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=%s "
+                   "AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL;"
                    % mw._sql_literal(new_id))
-    wt_ref_owner = mw._query_rows(
-        args.copy_db,
-        "SELECT DISTINCT wt.WRAAnalysis_Id FROM dbo.WRAAnalysisElements e "
-        "JOIN dbo.WRAWTType wt ON wt.Id=e.WindTurbineType_Id "
-        "WHERE e.WRAAnalysis_Id=" + mw._sql_literal(new_id) + ";")
-    observe("新综合自有的 WRAWTType 行数=%d；其元素引用的机型行属于综合 Id %s"
-            "（复用克隆源，非自建）" % (wt_own, [r[0] for r in wt_ref_owner]))
+    check("新综合恰有 1 行 WROutputs 未计算状态行", out_ok == 1,
+          "实测 %d 行" % out_ok)
+    # 新综合的每个风机元素必须引用本综合自己的 WRAWTType 快照（禁止跨综合悬挂）
+    wt_external = count(args.copy_db,
+                        "SELECT COUNT(*) FROM dbo.WRAAnalysisElements e "
+                        "WHERE e.WRAAnalysis_Id=%s AND e.WindTurbineType_Id IS NOT NULL "
+                        "AND e.WindTurbineType_Id NOT IN "
+                        "(SELECT Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id=%s);"
+                        % (mw._sql_literal(new_id), mw._sql_literal(new_id)))
+    check("新综合风机机型引用全部内部闭合", wt_external == 0,
+          "跨综合引用 %d 个" % wt_external)
+    report["artifacts"]["wt_type_rows"] = attach["WRAWTType"]
 
     # 5) 红线：没有实跑计算
     result_after = {t: count(args.copy_db, "SELECT COUNT(*) FROM dbo.%s;" % t)
