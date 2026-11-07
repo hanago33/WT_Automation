@@ -47,11 +47,11 @@
   · --seed（综合首种子，2026-11-05 formfill D1 方案）：不克隆任何源综合的参数行/元素
     快照内容，参数取 dbo.Parameters 的 WRAAnalysis* 全局默认键（56 列映射 + 15 列 pin），
     元素快照由 Configuration_Element ⋈ Elements 现场生成，气象参考行自建。
-    唯一硬 Unknown = ComputationId 分配序（5 种 SQL 序都不可复现，客户端模型内分配）：
-    --seed 只读借用本 case 既有综合的 (Element_Id → ComputationId) 键映射（DEMO 综合1 覆盖
-    全部 147 元素），新综合写自己的 CPM 行、引用同一批键；零综合 case 走 PRECONDITION
-    fail-closed，报文指向两条 probe（CIL 反演 / 一次 GUI 实机观测）。这不是克隆：不读源
-    参数行、不读源元素快照内容，只借键。
+    有既有综合时只读借用本 case 既有综合的 (Element_Id → ComputationId) 键映射（DEMO
+    综合1 覆盖全部 147 元素），新综合写自己的 CPM 行、引用同一批键；这不是克隆，不读源
+    参数行或元素快照内容。零综合 case 改从 Elements.PersistentComputationModel（PCM 母体）
+    读取每个元素的 idPoint；缺 PCM 或读取失败即 PRECONDITION fail-closed（不分配新键、
+    不写库），报文指向 mup_element_import --pcm 补写或 GUI 观测。
   · 消费链：dbo.CFD(16 扇区, Stability) ← ComputationObject(DASCFDObject, Parent_Id=Case)
     ← WRAAnalysis_CFDs ← WRAAnalysis →(计算后) WRAnalysisResultFiles/Files(vault .wri+.wrp)、
     WindResourceMaps(SynthesisId/MappingId)；"设置中"态 = 无结果文件（S1 完成判定同口径）。
@@ -97,6 +97,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import mup_weather_import as mw  # 错误代数 / SQL 工具 / 白名单（与站点/地形接口同款复用）
+import mup_pcm
 
 ImportCode = mw.ImportCode
 ImportIssue = mw.ImportIssue
@@ -577,6 +578,7 @@ class WritePlan:
     mode: str = "clone"
     key_source_name: str = ""     # ComputationId 键映射来源综合（只读键，不读参数/快照）
     key_source_id: str = ""
+    pcm_key_map: dict = field(default_factory=dict)
     surface_zone_ids: list = field(default_factory=list)
     surface_count: int = 0
     wt_type_id: str = ""
@@ -589,6 +591,12 @@ class WritePlan:
 
     def to_dict(self) -> dict:
         d = self.__dict__.copy()
+        # A full zero-synthesis PCM key map can exceed 100k JSON tokens; retain the
+        # frozen map on the plan object for verification, but summarize it for I/O.
+        keys = d.pop("pcm_key_map", None) or {}
+        if keys:
+            d["pcm_key_elements"] = len(keys)
+            d["pcm_key_points"] = sum(len(v) for v in keys.values())
         d["spec"] = self.spec.__dict__
         return d
 
@@ -894,6 +902,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         except (RuntimeError, ValueError) as exc:
             return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                    "读取种子输入失败（fail-closed，未写库）: %s" % exc)
+        except mup_pcm.PcmError as exc:
+            return mw.ImportResult(False, mw.ImportCode.PRECONDITION,
+                                   f"PCM 键映射不可用（fail-closed，未写库）: {exc}")
 
     # 2) 克隆源
     try:
@@ -1281,14 +1292,13 @@ def _seed_defaults(db: str, mapping: dict[str, str], what: str) -> dict[str, str
     return out
 
 
-def _seed_no_mapping_message(case_name: str) -> str:
-    """零综合 case 的失败报文：把两条 probe 说清楚，别让人以为是参数填错。"""
-    return (f"工况 {case_name} 下没有任何既有综合，取不到元素级 ComputationId 键映射；"
-            "本接口不分配新键（分配序不可由 SQL 可见顺序重现，5 种候选序全部不匹配）。"
-            "两条 probe 任一落地即可解锁：① CIL 反演 "
-            "MTDWRAAnalysisModel.SetElement(element, computationId) 的分配序；"
-            "② 一次 GUI 实机观测（副本库导入元素 → GUI 表单建首个综合 → 记录其分配）。"
-            "在此之前零综合 case 走 fail-closed（本接口未写库）。")
+def _seed_no_pcm_message(case_name: str, missing: list[str]) -> str:
+    """Zero-synthesis case: name the exact elements whose PCM keys are absent."""
+    labels = ", ".join(missing[:10]) + (" …" if len(missing) > 10 else "")
+    return (f"工况 {case_name} 下没有任何既有综合；{len(missing)} 个非绘图元素缺 "
+            "Elements.PersistentComputationModel 计算点键（" + labels + "）。"
+            "修复：先运行 mup_element_import --pcm --ground-elevation <label>=<地面高程> "
+            "补写 PCM，或在 MUP GUI 中观测/生成计算模型后再重试；本接口不分配新键、未写库。")
 
 
 def _seed_wt_type(db: str, spec: SynthesisSpec) -> dict:
@@ -1401,54 +1411,72 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
             + (f"（Stability={spec.stability} 过滤后为空）" if spec.stability is not None else ""))
     cfd_ids = [r[0] for r in cfd_rows]
 
-    # 3) 键映射来源（只读借键）：本 case 的既有综合
+    # 3) 键映射来源：既有综合沿用借键路径；零综合时 PCM 才是 ComputationId 母体。
     analyses = _analyses_of_case(db, case_id)
-    if not analyses:
-        raise PreconditionError(_seed_no_mapping_message(case_name))
-    coverage = _rows(
-        db,
-        "SELECT a.Id, a.SynthesisNumber, a.Name, COUNT(DISTINCT e.Element_Id) "
-        "FROM dbo.WRAAnalysis a JOIN dbo.ComputationObject co ON co.Id=a.ComputationObject_Id "
-        "LEFT JOIN dbo.WRAAnalysisElements e ON e.WRAAnalysis_Id=a.Id "
-        "AND e.Element_Id IN (" + ids_sql + ") "
-        "WHERE co.Parent_Id=" + _lit(case_id) + " AND co.Discriminator=" +
-        _lit(DISC_WRA_OBJECT) + " GROUP BY a.Id, a.SynthesisNumber, a.Name "
-        "ORDER BY COUNT(DISTINCT e.Element_Id) DESC, a.SynthesisNumber;")
-    if spec.computation_id_from:
-        sel = spec.computation_id_from
-        hit = [r for r in coverage if r[2] == sel or str(r[1]) == sel or r[0] == sel]
-        if not hit:
-            avail = ", ".join(f"{r[2]}(#{r[1]})" for r in coverage)
-            raise LookupError(f"--computation-id-from {sel} 不存在于工况 {case_name}；可用: {avail}")
-        chosen_src = hit[0]
-    else:
-        chosen_src = coverage[0]
-        if len(coverage) > 1:
-            warnings.append({"message":
-                             f"ComputationId 键映射默认取覆盖最全的综合 {chosen_src[2]}"
-                             f"（{chosen_src[3]}/{len(elements)} 元素）；可用 --computation-id-from 指定"})
-    key_src = {"id": chosen_src[0], "number": int(chosen_src[1]), "name": chosen_src[2]}
-
-    key_rows = _rows(
-        db,
-        "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId) "
-        "FROM dbo.WRAAnalysisElements e LEFT JOIN "
-        "dbo.WRAAnalysisComputationPointConfidenceMethod c ON c.WRAAnalysisElement_Id=e.Id "
-        "WHERE e.WRAAnalysis_Id=" + _lit(key_src["id"]) +
-        " AND e.Element_Id IN (" + ids_sql + ") ORDER BY e.Element_Id, c.ComputationId;")
     key_map: dict[str, list[str]] = {}
-    for element_id, token in key_rows:
-        if token is None or token.strip().upper() == "NULL":
-            continue
-        key_map.setdefault(element_id, []).append(token)
-    missing = [e for e in elements
-               if e["discriminator"] != "MTDElementMapping" and not key_map.get(e["element_id"])]
-    if missing:
-        labels = ", ".join(e["label"] for e in missing[:10]) + (" …" if len(missing) > 10 else "")
-        raise PreconditionError(
-            f"键映射源 {key_src['name']} 未覆盖 {len(missing)} 个元素（{labels}）："
-            "同一物理元素必须有 ComputationId 键；请换 --computation-id-from，"
-            "或按 formfill 报告 §2.5 的两条 probe 解锁键分配序（未写库）")
+    pcm_key_map: dict[str, list[int]] = {}
+    if not analyses:
+        needed = [e["element_id"] for e in elements
+                  if e["discriminator"] != "MTDElementMapping"]
+        try:
+            pcm_keys = mup_pcm.read_key_map(db, needed)
+        except mup_pcm.PcmError as exc:
+            raise PreconditionError(
+                f"零综合 case 读取 Elements.PersistentComputationModel 失败（fail-closed）: {exc}；"
+                "先运行 mup_element_import --pcm 补写 PCM，或在 GUI 观测/生成计算模型；未写库")
+        missing = [e["label"] for e in elements
+                   if e["discriminator"] != "MTDElementMapping"
+                   and not pcm_keys.get(e["element_id"])]
+        if missing:
+            raise PreconditionError(_seed_no_pcm_message(case_name, missing))
+        key_map = {eid: [str(cid) for cid in pcm_keys[eid]] for eid in needed}
+        pcm_key_map = {eid: list(pcm_keys[eid]) for eid in needed}
+        key_src = {"id": "", "number": 0,
+                   "name": "Elements.PersistentComputationModel"}
+        warnings.append({"message": "零综合 case：ComputationId 键映射来自 "
+                                    "Elements.PersistentComputationModel（PCM 母体）"})
+    else:
+        coverage = _rows(
+            db,
+            "SELECT a.Id, a.SynthesisNumber, a.Name, COUNT(DISTINCT e.Element_Id) "
+            "FROM dbo.WRAAnalysis a JOIN dbo.ComputationObject co ON co.Id=a.ComputationObject_Id "
+            "LEFT JOIN dbo.WRAAnalysisElements e ON e.WRAAnalysis_Id=a.Id "
+            "AND e.Element_Id IN (" + ids_sql + ") "
+            "WHERE co.Parent_Id=" + _lit(case_id) + " AND co.Discriminator=" +
+            _lit(DISC_WRA_OBJECT) + " GROUP BY a.Id, a.SynthesisNumber, a.Name "
+            "ORDER BY COUNT(DISTINCT e.Element_Id) DESC, a.SynthesisNumber;")
+        if spec.computation_id_from:
+            sel = spec.computation_id_from
+            hit = [r for r in coverage if r[2] == sel or str(r[1]) == sel or r[0] == sel]
+            if not hit:
+                avail = ", ".join(f"{r[2]}(#{r[1]})" for r in coverage)
+                raise LookupError(f"--computation-id-from {sel} 不存在于工况 {case_name}；可用: {avail}")
+            chosen_src = hit[0]
+        else:
+            chosen_src = coverage[0]
+            if len(coverage) > 1:
+                warnings.append({"message":
+                                 f"ComputationId 键映射默认取覆盖最全的综合 {chosen_src[2]}"
+                                 f"（{chosen_src[3]}/{len(elements)} 元素）；可用 --computation-id-from 指定"})
+        key_src = {"id": chosen_src[0], "number": int(chosen_src[1]), "name": chosen_src[2]}
+        key_rows = _rows(
+            db,
+            "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId) "
+            "FROM dbo.WRAAnalysisElements e LEFT JOIN "
+            "dbo.WRAAnalysisComputationPointConfidenceMethod c ON c.WRAAnalysisElement_Id=e.Id "
+            "WHERE e.WRAAnalysis_Id=" + _lit(key_src["id"]) +
+            " AND e.Element_Id IN (" + ids_sql + ") ORDER BY e.Element_Id, c.ComputationId;")
+        for element_id, token in key_rows:
+            if token is None or token.strip().upper() == "NULL":
+                continue
+            key_map.setdefault(element_id, []).append(token)
+        missing = [e for e in elements
+                   if e["discriminator"] != "MTDElementMapping" and not key_map.get(e["element_id"])]
+        if missing:
+            labels = ", ".join(e["label"] for e in missing[:10]) + (" …" if len(missing) > 10 else "")
+            raise PreconditionError(
+                f"键映射源 {key_src['name']} 未覆盖 {len(missing)} 个元素（{labels}）："
+                "同一物理元素必须有 ComputationId 键；请换 --computation-id-from（未写库）")
 
     # 4) 气象参考（Climatologies + 高度集）
     if not (spec.reference_climatology and spec.reference_climatology.strip()):
@@ -1491,6 +1519,10 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     elif len(mast_elements) == 1:
         ref_element = mast_elements[0]
     else:
+        if not key_src["id"]:
+            names = ", ".join(f"{e['label']}({e['element_id']})" for e in mast_elements)
+            raise LookupError("零综合 case 配置里有多个测风塔，请用 --reference-element "
+                              "指定气象参考塔: " + names)
         src_cc = _rows(
             db,
             "SELECT cc.Element_Id FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
@@ -1521,7 +1553,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                          f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 {WRA_WT_VERSION_FALLBACK}"})
 
     # 7) 同名/同序号冲突（与克隆路径同口径）
-    new_number = max(a["number"] for a in analyses) + 1
+    new_number = max([a["number"] for a in analyses] + [0]) + 1
     new_name = spec.name or f"综合{new_number}"
     dup = _rows(
         db,
@@ -1729,6 +1761,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         },
         sql=sql, rollback_sql=rollback_sql,
         mode="seed", key_source_name=key_src["name"], key_source_id=key_src["id"],
+        pcm_key_map=pcm_key_map,
         surface_zone_ids=list(surface_ids), surface_count=len(surface_ids),
         wt_type_id=wt_type_id, wt_type_count=1, wt_type_library_id=wt["id"],
         reference_element_id=ref_element["element_id"],
@@ -1954,20 +1987,33 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             cfg + " AND ce.ElementId=e.Element_Id);"))
         checks["elements_match_configuration"] = int(el_ok[0][0]) == plan.element_count
 
-        # CPM 键：(Element_Id, ComputationId) 与键映射源逐对相等（双向差集为空）
+        # CPM 键：与键映射源逐对相等（双向差集为空）。零综合时源是 PCM，
+        # 不是某个已删除/不存在的综合 Id，故直接用计划期冻结的键集合比 CPM。
         new_set = ("SELECT e.Element_Id, c.ComputationId FROM dbo.WRAAnalysisElements e "
                    "JOIN dbo.WRAAnalysisComputationPointConfidenceMethod c "
                    "ON c.WRAAnalysisElement_Id=e.Id WHERE e.WRAAnalysis_Id=" + a)
-        src_set = ("SELECT e.Element_Id, c.ComputationId FROM dbo.WRAAnalysisElements e "
-                   "JOIN dbo.WRAAnalysisComputationPointConfidenceMethod c "
-                   "ON c.WRAAnalysisElement_Id=e.Id WHERE e.WRAAnalysis_Id=" +
-                   _lit(plan.key_source_id) +
-                   " AND e.Element_Id IN (SELECT ElementId FROM dbo.Configuration_Element "
-                   "WHERE ConfigurationId=" + cfg + ")")
-        key_ok = _rows(db, (
-            "SELECT (SELECT COUNT(*) FROM (" + new_set + " EXCEPT " + src_set + ") x),"
-            " (SELECT COUNT(*) FROM (" + src_set + " EXCEPT " + new_set + ") y);"))
-        checks["cpm_keys_match_source"] = (int(key_ok[0][0]) == 0 and int(key_ok[0][1]) == 0)
+        if plan.pcm_key_map:
+            actual = _rows(db, "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId) "
+                           "FROM dbo.WRAAnalysisElements e JOIN "
+                           "dbo.WRAAnalysisComputationPointConfidenceMethod c "
+                           "ON c.WRAAnalysisElement_Id=e.Id WHERE e.WRAAnalysis_Id=" + a + ";")
+            got: dict[str, list[int]] = {}
+            for eid, cid in actual:
+                got.setdefault(eid, []).append(int(cid))
+            checks["cpm_keys_match_source"] = (
+                {k: sorted(v) for k, v in got.items()} ==
+                {k: sorted(v) for k, v in plan.pcm_key_map.items()})
+        else:
+            src_set = ("SELECT e.Element_Id, c.ComputationId FROM dbo.WRAAnalysisElements e "
+                       "JOIN dbo.WRAAnalysisComputationPointConfidenceMethod c "
+                       "ON c.WRAAnalysisElement_Id=e.Id WHERE e.WRAAnalysis_Id=" +
+                       _lit(plan.key_source_id) +
+                       " AND e.Element_Id IN (SELECT ElementId FROM dbo.Configuration_Element "
+                       "WHERE ConfigurationId=" + cfg + ")")
+            key_ok = _rows(db, (
+                "SELECT (SELECT COUNT(*) FROM (" + new_set + " EXCEPT " + src_set + ") x),"
+                " (SELECT COUNT(*) FROM (" + src_set + " EXCEPT " + new_set + ") y);"))
+            checks["cpm_keys_match_source"] = (int(key_ok[0][0]) == 0 and int(key_ok[0][1]) == 0)
 
         # 气象配置：自建行逐列
         cc = _rows(db, (
@@ -2164,8 +2210,8 @@ def run(spec: SynthesisSpec, db: str, apply: bool = False,
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="综合(WRA Analysis)对象数据层落库：默认克隆既有综合的元素/计算点快照；"
-                    "--seed 走表单直建（首种子，参数取 dbo.Parameters 默认键，只借 "
-                    "ComputationId 键映射）。只建对象，不触发计算。")
+                    "--seed 走表单直建（首种子，参数取 dbo.Parameters 默认键，键映射取既有综合；"
+                    "零综合时取 Elements.PersistentComputationModel）。只建对象，不触发计算。")
     p.add_argument("--site", required=True, help="站点 Name 或 Id（如 DEMO）")
     p.add_argument("--case", help="工况 Name 或 Id（站点仅 1 个工况时可省）")
     p.add_argument("--name", help="综合名称（默认 综合{max+1}）")
@@ -2198,7 +2244,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # --seed：首种子表单直建（不克隆）
     p.add_argument("--seed", action="store_true",
                    help="表单直建（首种子）：参数取 dbo.Parameters 默认键 + 表单旗，"
-                        "只从本 case 既有综合借 ComputationId 键映射（不克隆）")
+                        "有既有综合时借键；零综合时读取 Elements.PersistentComputationModel（不克隆）")
     p.add_argument("--reference-climatology",
                    help="--seed 必填：气象参考名（dbo.Climatologies.Name，如 testMESO）")
     p.add_argument("--reference-element",

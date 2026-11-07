@@ -1,0 +1,219 @@
+﻿# encoding: utf-8
+param(
+  [Parameter(Mandatory = $true)][ValidateSet('read', 'write', 'format')][string]$Action,
+  [string]$Server,
+  [string]$Database,
+  [string]$ElementIds,
+  [string]$InputJson,
+  [string]$OutDir,
+  [string]$InputDir,
+  [string]$OutPath,
+  [switch]$Full
+)
+
+$ErrorActionPreference = 'Stop'
+# All stdout is explicitly UTF-8 without BOM. Python decodes it as UTF-8; no CP936 fallback.
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
+
+$columnNames = @('key', 'subKey', 'elementId', 'idPoint', 'labelPoint',
+  'XPoint', 'YPoint', 'ZPoint', 'HPoint', 'posres', 'HZCoordType')
+$numericColumns = @('XPoint', 'YPoint', 'ZPoint', 'HPoint')
+$readFields = @('elementId', 'idPoint', 'labelPoint', 'XPoint', 'YPoint',
+  'ZPoint', 'HPoint', 'key')
+
+function Escape-Cell([object]$value) {
+  if ($null -eq $value) { return '' }
+  return [System.Uri]::EscapeDataString([string]$value)
+}
+
+function Get-Cell([System.Data.DataRow]$row, [string]$name) {
+  if ($null -eq $row -or -not $row.Table.Columns.Contains($name)) { throw "PCM 缺列 $name" }
+  return [string]$row[$name]
+}
+
+function ConvertTo-Cells([object]$point) {
+  $cells = @{}
+  foreach ($name in $columnNames) {
+    $value = $point.$name
+    if ($numericColumns -contains $name) {
+      # Production stores .NET [double]->[string] (G15), never Python repr.
+      $cells[$name] = [string][double]$value
+    } else {
+      $cells[$name] = if ($null -eq $value) { '' } else { [string]$value }
+    }
+  }
+  return $cells
+}
+
+function Write-CellsUtf8([string]$path, [object[]]$rows) {
+  # $rows are already fully escaped lines; do not escape delimiters a second time.
+  [System.IO.File]::WriteAllText($path, ($rows -join "`n") + "`n", $utf8NoBom)
+}
+
+function Emit-DataRow([System.Data.DataRow]$row, [string]$elementId) {
+  if ($Full) {
+    $values = @($columnNames | ForEach-Object { Escape-Cell (Get-Cell $row $_) })
+  } else {
+    $values = @(
+      (Escape-Cell $elementId),
+      (Escape-Cell (Get-Cell $row 'idPoint')),
+      (Escape-Cell (Get-Cell $row 'labelPoint')),
+      (Escape-Cell (Get-Cell $row 'XPoint')),
+      (Escape-Cell (Get-Cell $row 'YPoint')),
+      (Escape-Cell (Get-Cell $row 'ZPoint')),
+      (Escape-Cell (Get-Cell $row 'HPoint')),
+      (Escape-Cell (Get-Cell $row 'key'))
+    )
+  }
+  [Console]::Out.WriteLine(($values -join '|'))
+}
+
+function Read-PcmFile([string]$path, [string]$defaultElementId, [object]$formatter) {
+  $bytes = [System.IO.File]::ReadAllBytes($path)
+  if ($bytes.Length -eq 0) { return }
+  $ms = New-Object System.IO.MemoryStream(, $bytes)
+  try {
+    $ds = $formatter.Deserialize($ms)
+    if ($ds.Tables.Count -ne 1) { throw "PCM DataSet 表数 $($ds.Tables.Count) 不为 1" }
+    $table = $ds.Tables[0]
+    if ($table.TableName -ne 'computation_point') {
+      throw "PCM 表名 $($table.TableName) 不为 computation_point"
+    }
+    foreach ($row in $table.Rows) {
+      $eid = Get-Cell $row 'elementId'
+      if (-not $eid) { $eid = $defaultElementId }
+      Emit-DataRow $row $eid
+    }
+  } finally {
+    $ms.Dispose()
+  }
+}
+
+function New-PcmDataSet {
+  $culture = New-Object System.Globalization.CultureInfo(30724)
+  $ds = New-Object System.Data.DataSet('NewDataSet')
+  $ds.CaseSensitive = $false
+  $ds.Locale = $culture
+  $ds.EnforceConstraints = $true
+  $ds.RemotingFormat = [System.Data.SerializationFormat]::Binary
+  $table = New-Object System.Data.DataTable('computation_point')
+  $table.Locale = $culture
+  $table.RemotingFormat = [System.Data.SerializationFormat]::Binary
+  foreach ($name in $columnNames) {
+    $column = New-Object System.Data.DataColumn($name, [string])
+    $column.AllowDBNull = $true
+    [void]$table.Columns.Add($column)
+  }
+  [void]$ds.Tables.Add($table)
+  return $ds
+}
+
+function Protect-SqlText([string]$value) {
+  return $value.Replace("'", "''")
+}
+
+try {
+  if ($Action -eq 'read') {
+    $formatter = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
+    if ($InputDir) {
+      $files = Get-ChildItem -LiteralPath $InputDir -Filter '*.bin' -File | Sort-Object Name
+      foreach ($file in $files) {
+        Read-PcmFile $file.FullName ([System.IO.Path]::GetFileNameWithoutExtension($file.Name)) $formatter
+      }
+    } else {
+      if (-not $Server -or -not $Database) { throw 'read 必须给 -Server/-Database（或 -InputDir）' }
+      if ($Database -notmatch '^[A-Za-z0-9_]{1,64}$') { throw "库名不合法: $Database" }
+      $connection = New-Object System.Data.SqlClient.SqlConnection(
+        "Server=$Server;Database=$Database;Integrated Security=True;")
+      $connection.Open()
+      try {
+        $command = $connection.CreateCommand()
+        $command.CommandText = 'SELECT Id, Label, Discriminator, PersistentComputationModel FROM dbo.Elements'
+        if ($ElementIds) {
+          $literals = @($ElementIds -split ',' | ForEach-Object {
+            $id = $_.Trim()
+            if ($id -notmatch '^[A-Za-z0-9-]{1,64}$') { throw "元素 Id 不合法: $id" }
+            "N'" + (Protect-SqlText $id) + "'"
+          })
+          if ($literals.Count -gt 0) {
+            $command.CommandText += ' WHERE Id IN (' + ($literals -join ',') + ')'
+          }
+        }
+        $command.CommandText += ';'
+        $reader = $command.ExecuteReader()
+        try {
+          while ($reader.Read()) {
+            if ($reader.IsDBNull(3)) { continue }
+            $blob = $reader.GetValue(3)
+            if ($blob.Length -eq 0) { continue }
+            $elementId = [string]$reader.GetValue(0)
+            $label = [string]$reader.GetValue(1)
+            $ms = New-Object System.IO.MemoryStream(, [byte[]]$blob)
+            try {
+              $ds = $formatter.Deserialize($ms)
+              if ($ds.Tables.Count -ne 1 -or $ds.Tables[0].TableName -ne 'computation_point') {
+                throw "元素 $label($elementId) PCM schema 不合法"
+              }
+              foreach ($row in $ds.Tables[0].Rows) { Emit-DataRow $row $elementId }
+            } catch {
+              [Console]::Error.WriteLine("PCM 损坏 blob: $label($elementId): $($_.Exception.Message)")
+              throw
+            } finally {
+              $ms.Dispose()
+            }
+          }
+        } finally {
+          $reader.Dispose()
+        }
+      } finally {
+        $connection.Dispose()
+      }
+    }
+  } elseif ($Action -eq 'write') {
+    if (-not $InputJson -or -not $OutDir) { throw 'write 必须给 -InputJson/-OutDir' }
+    $text = [System.IO.File]::ReadAllText($InputJson, [System.Text.Encoding]::UTF8)
+    $spec = $text | ConvertFrom-Json
+    if (-not $spec.elements) { throw 'write 输入缺 elements' }
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    $formatter = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
+    foreach ($element in @($spec.elements)) {
+      $elementId = [string]$element.elementId
+      if ($elementId -notmatch '^[A-Za-z0-9-]{1,64}$') { throw "元素 Id 不合法: $elementId" }
+      $ds = New-PcmDataSet
+      $table = $ds.Tables[0]
+      $points = @($element.points)
+      foreach ($point in $points) {
+        $cells = ConvertTo-Cells $point
+        $row = $table.NewRow()
+        foreach ($name in $columnNames) { $row[$name] = [string]$cells[$name] }
+        [void]$table.Rows.Add($row)
+      }
+      $ms = New-Object System.IO.MemoryStream
+      try {
+        $formatter.Serialize($ms, $ds)
+        $bytes = $ms.ToArray()
+      } finally {
+        $ms.Dispose()
+      }
+      $path = Join-Path $OutDir ($elementId + '.bin')
+      [System.IO.File]::WriteAllBytes($path, $bytes)
+      # Metadata is pure ASCII and includes no blob contents.
+      [Console]::Out.WriteLine("$elementId|$($bytes.Length)|$($points.Count)")
+    }
+  } elseif ($Action -eq 'format') {
+    if (-not $InputJson -or -not $OutPath) { throw 'format 必须给 -InputJson/-OutPath' }
+    $text = [System.IO.File]::ReadAllText($InputJson, [System.Text.Encoding]::UTF8)
+    $spec = $text | ConvertFrom-Json
+    $rows = foreach ($point in @($spec.points)) {
+      $cells = ConvertTo-Cells $point
+      @($columnNames | ForEach-Object { Escape-Cell $cells[$_] }) -join '|'
+    }
+    Write-CellsUtf8 $OutPath $rows
+  }
+  exit 0
+} catch {
+  [Console]::Error.WriteLine("mup_pcm.ps1 ${Action}: $($_.Exception.Message)")
+  exit 1
+}

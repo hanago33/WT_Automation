@@ -7,11 +7,12 @@
   · --seed 计划形状：元素快照来自配置、CPM 只借 (Element_Id → ComputationId) 键、
     机型快照自建（含认证/设计/曲线子树深拷贝）、表面区自建全零行、LP 名称/ Z0。
   · 三态：dry-run 不写库 / apply 走事务 / 校验失败自动回滚。
-  · fail-closed：无既有综合（零综合 case）、无键、--computation-id-from 不存在、
+  · fail-closed：零综合缺 PCM键 / PCM 读取失败、无既有综合键、--computation-id-from 不存在、
     SelectedHeight 越界、机型子对象 dangling。
 
 真实副本库 e2e 见 99_synthesis/2026-11-05-synthesis-seed-b.md（本文件不触库）。
 """
+import json
 import os
 import sys
 import tempfile
@@ -214,6 +215,25 @@ def seed_spec(**kw):
 def build(spec=None, rules=None):
     fake = FakeSeedDb(rules)
     with fake:
+        result = si.build_plan(spec or seed_spec(), DB_OK)
+    return result, fake
+
+
+ZERO_SYNTHESIS = {"ORDER BY a.SynthesisNumber": []}
+PCM_KEYS = {
+    "EL-M1": [1157],
+    "EL-W1": [int(v) for v in TURBINE_KEYS],
+    "EL-W2": [int(v) for v in TURBINE2_KEYS],
+}
+
+
+def build_zero_synthesis(pcm_keys=None, rules=None, spec=None):
+    """Build a zero-synthesis seed with a fake PCM key-map reader."""
+    merged = dict(ZERO_SYNTHESIS)
+    merged.update(rules or {})
+    fake = FakeSeedDb(merged)
+    keys = PCM_KEYS if pcm_keys is None else pcm_keys
+    with fake, mock.patch.object(si.mup_pcm, "read_key_map", return_value=keys):
         result = si.build_plan(spec or seed_spec(), DB_OK)
     return result, fake
 
@@ -496,14 +516,60 @@ class TestSeedPlan(unittest.TestCase):
 
 
 class TestSeedFailClosed(unittest.TestCase):
-    def test_zero_analysis_case_is_precondition_with_probes(self):
-        res, _ = build(rules={"ORDER BY a.SynthesisNumber": []})
+    def test_zero_analysis_case_uses_pcm_keys(self):
+        """PCM is the key parent when no synthesis exists; reference uses its first point."""
+        res, fake = build_zero_synthesis()
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.synthesis_number, 1)
+        self.assertEqual(plan.key_source_name, "Elements.PersistentComputationModel")
+        self.assertEqual(plan.pcm_key_map, PCM_KEYS)
+        self.assertEqual(plan.cpm_insert_count, 24)
+        rows = insert_of(plan.sql, "WRAAnalysisComputationPointConfidenceMethod")
+        cids = [int(r["ComputationId"]) for r in rows if r["WRAAnalysisElement_Id"] != "NULL"]
+        self.assertEqual(sorted(cids),
+                         sorted(cid for ids in PCM_KEYS.values() for cid in ids))
+        cc = insert_of(plan.sql, "WRAAnalysisClimatologyConfiguration")[0]
+        self.assertEqual(cc["ComputationId"], MAST_KEY)
+        self.assertFalse(any("CONVERT(varchar(20), c.ComputationId)" in sql
+                             for sql in fake.calls))
+
+    def test_zero_synthesis_plan_json_summarizes_pcm_keys(self):
+        """Frozen keys stay on the plan for verification, not in JSON/CLI output."""
+        res, _ = build_zero_synthesis()
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        encoded = res.data["plan"]
+        self.assertNotIn("pcm_key_map", encoded)
+        self.assertEqual(encoded["pcm_key_elements"], len(PCM_KEYS))
+        self.assertEqual(encoded["pcm_key_points"],
+                         sum(len(v) for v in PCM_KEYS.values()))
+        self.assertEqual(plan.pcm_key_map, PCM_KEYS)
+        self.assertIn("pcm_key_elements", json.dumps(encoded, ensure_ascii=False))
+
+    def test_zero_analysis_missing_pcm_is_precondition(self):
+        res, _ = build_zero_synthesis(pcm_keys={"EL-M1": [1157], "EL-W1": [100]})
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
         self.assertEqual(res.exit_code(), 7)
-        self.assertIn("没有任何既有综合", res.message)
-        self.assertIn("SetElement", res.message)      # 两条 probe 之一
+        self.assertIn("PersistentComputationModel", res.message)
+        self.assertIn("W2", res.message)
+        self.assertIn("mup_element_import --pcm", res.message)
         self.assertIn("GUI", res.message)
+
+    def test_zero_analysis_pcm_read_failure_is_precondition(self):
+        with mock.patch.object(si.mup_pcm, "read_key_map",
+                               side_effect=si.mup_pcm.PcmError("PCM read failed")):
+            res, _ = build(rules=ZERO_SYNTHESIS)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("PCM read failed", res.message)
+
+    def test_existing_analysis_behavior_is_unchanged(self):
+        res, _ = build()
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan_obj"].key_source_name, "综合1")
+        self.assertEqual(res.data["plan_obj"].pcm_key_map, {})
 
     def test_missing_key_for_element_is_precondition(self):
         rows = [r for r in _key_rows() if r[0] != "EL-W2"]
@@ -617,6 +683,43 @@ class TestSeedCliAndRun(unittest.TestCase):
         self.assertEqual(out.code, mw.ImportCode.VERIFY)
         self.assertIn("已自动回滚", out.message)
         rs.assert_any_call(DB_OK, plan.rollback_sql)
+
+    def test_zero_synthesis_verify_compares_cpm_sets_to_pcm(self):
+        result, _ = build_zero_synthesis()
+        plan = result.data["plan_obj"]
+        expected = sorted(cid for ids in PCM_KEYS.values() for cid in ids)
+        rows = [[eid, str(cid)] for eid, ids in PCM_KEYS.items() for cid in ids]
+        calls = []
+
+        def fake_rows(_db, sql, timeout=600):
+            calls.append(" ".join(sql.split()))
+            if "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId)" in sql:
+                return rows
+            return [[str(sum(expected)), "1"]]
+
+        with mock.patch.object(si, "_rows", side_effect=fake_rows):
+            verified = si._verify_seed(DB_OK, plan)
+        self.assertTrue(verified.data["checks"]["cpm_keys_match_source"],
+                        verified.message)
+        self.assertTrue(any("CONVERT(varchar(20), c.ComputationId)" in sql
+                            for sql in calls))
+
+    def test_zero_synthesis_verify_rejects_missing_or_extra_cpm_key(self):
+        result, _ = build_zero_synthesis()
+        plan = result.data["plan_obj"]
+        rows = [[eid, str(cid)] for eid, ids in PCM_KEYS.items() for cid in ids]
+        rows.pop()  # one planned PCM key is absent from CPM
+
+        def fake_rows(_db, sql, timeout=600):
+            if "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId)" in sql:
+                return rows
+            return [[str(len(rows)), "1"]]
+
+        with mock.patch.object(si, "_rows", side_effect=fake_rows):
+            verified = si._verify_seed(DB_OK, plan)
+        self.assertFalse(verified.ok)
+        self.assertEqual(verified.code, mw.ImportCode.VERIFY)
+        self.assertIn("cpm_keys_match_source", verified.message)
 
 
 if __name__ == "__main__":
