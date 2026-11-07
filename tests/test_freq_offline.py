@@ -1,0 +1,266 @@
+# encoding: utf-8
+"""MUP 离线风频矩阵算法与双金样字节回归测试。"""
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from mup_freq_offline import (
+    FreqOfflineError,
+    compute_frequency,
+    compute_speeds_number,
+    find_direction_interval,
+    find_speed_interval,
+    serialize_offline_frequency,
+)
+from mup_tim_convert import parse_tim
+import mup_paths
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+MESO_TIM_GUID = "74bedf60-b19f-43ec-9be9-35e7dd499c21.tim"
+C1831_TIM_GUID = "2082c7d4-d9a6-455d-a737-60179bebe320.tim"
+
+
+def _resolve_tim_path(env_var: str, tim_guid: str) -> Path | None:
+    """根据环境变量或生产 Vault 根目录定位金样 .tim 文件。未找到返回 None。"""
+    env_val = os.getenv(env_var)
+    if env_val:
+        p = Path(env_val)
+        if p.is_file():
+            return p
+    try:
+        vroot = mup_paths.vault_root()
+        if vroot:
+            p = Path(vroot) / "DATAFILES" / "TIMESERIES" / tim_guid
+            if p.is_file():
+                return p
+    except Exception:
+        pass
+    return None
+
+
+# --- 1. 算法级单元测试 --------------------------------------------------------
+
+
+def test_direction_interval_boundaries():
+    """测试 16 扇区分箱边界逻辑，包括 0° 跨界与容差吸收。"""
+    # 扇区 0: 中心角 0.0，区间 (348.75, 360] U [0, 11.25]
+    assert find_direction_interval(0.0) == 0.0
+    assert find_direction_interval(5.0) == 0.0
+    assert find_direction_interval(11.25) == 0.0
+    # 上界 1e-5 容差吸收
+    assert find_direction_interval(11.250005) == 0.0
+    assert find_direction_interval(348.75001) == 0.0
+    assert find_direction_interval(355.0) == 0.0
+    assert find_direction_interval(360.0) == 0.0
+
+    # 扇区 1: 中心角 22.5，区间 (11.25, 33.75]
+    assert find_direction_interval(11.26) == 22.5
+    assert find_direction_interval(22.5) == 22.5
+    assert find_direction_interval(33.75) == 22.5
+    assert find_direction_interval(33.750005) == 22.5
+
+    # 其它代表性扇区
+    assert find_direction_interval(45.0) == 45.0
+    assert find_direction_interval(180.0) == 180.0
+    assert find_direction_interval(337.5) == 337.5
+
+
+def test_direction_interval_invalid():
+    """测试风向超出有效范围 [0, 360] 或异常数值抛出异常。"""
+    with pytest.raises(FreqOfflineError, match="有效范围"):
+        find_direction_interval(-0.1)
+    with pytest.raises(FreqOfflineError, match="有效范围"):
+        find_direction_interval(360.1)
+    with pytest.raises(FreqOfflineError, match="有效范围"):
+        find_direction_interval(float("nan"))
+
+
+def test_speed_interval_calm_and_boundaries():
+    """测试风速分箱：静风直接入第 1 箱，常规箱左开右闭与容差吸收。"""
+    # 静风 Calm
+    assert find_speed_interval(0.0, speeds_number=10, speed_step=1.0) == 1.0
+    assert find_speed_interval(0.000005, speeds_number=10, speed_step=1.0) == 1.0
+
+    # 第 1 箱 (0.0, 1.0]
+    assert find_speed_interval(0.5, speeds_number=10, speed_step=1.0) == 1.0
+    assert find_speed_interval(1.0, speeds_number=10, speed_step=1.0) == 1.0
+    assert find_speed_interval(1.000005, speeds_number=10, speed_step=1.0) == 1.0
+
+    # 第 2 箱 (1.0, 2.0]
+    assert find_speed_interval(1.05, speeds_number=10, speed_step=1.0) == 2.0
+    assert find_speed_interval(2.0, speeds_number=10, speed_step=1.0) == 2.0
+
+
+def test_speed_interval_invalid():
+    """测试风速超界或负数抛出异常。"""
+    with pytest.raises(FreqOfflineError, match="非负有限数值"):
+        find_speed_interval(-1.0, speeds_number=10)
+    with pytest.raises(FreqOfflineError, match="超出当前最大箱上界"):
+        find_speed_interval(15.0, speeds_number=10, speed_step=1.0)
+
+
+def test_compute_speeds_number():
+    """测试时序所需风速箱数计算及上限截断。"""
+    assert compute_speeds_number(0.0) == 1
+    assert compute_speeds_number(0.8) == 1
+    assert compute_speeds_number(1.0) == 1
+    assert compute_speeds_number(1.01) == 2
+    assert compute_speeds_number(22.4) == 23
+    assert compute_speeds_number(27.1) == 28
+    # 上限截断
+    assert compute_speeds_number(55.0, speed_max=40.0) == 40
+
+
+def test_compute_frequency_row_sum_and_percentages():
+    """测试多样本合成数据：行和 1000‰ 守恒、百分比求和 100% 守恒。"""
+    speeds = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5] * 20
+    directions = [0.0, 22.5, 45.0, 67.5, 90.0, 112.5, 135.0, 157.5] * 20
+
+    res = compute_frequency(speeds, directions)
+    assert res.total_count == 160
+    assert res.speeds_number == 8
+
+    # 百分比总和必须为 100%
+    pct_sum = sum(res.percentages.values())
+    assert abs(pct_sum - 100.0) < 1e-4
+
+    # 每个有样本的风向，风速条件频率之和必须为 1000‰
+    for d, dc in res.dir_counts.items():
+        if dc > 0:
+            val_sum = sum(res.frequencies[(float(s), d)] for s in range(1, res.speeds_number + 1))
+            assert abs(val_sum - 1000.0) < 1e-3
+
+
+def test_zero_sample_direction_special_case():
+    """测试 0 样本风向特判：第一箱为 0.0001，其余箱为 0.0。"""
+    speeds = [5.0, 5.0, 5.0]
+    directions = [0.0, 0.0, 0.0]  # 仅扇区 0 有数据
+
+    res = compute_frequency(speeds, directions)
+    assert res.dir_counts[0.0] == 3
+    assert res.dir_counts[22.5] == 0
+
+    # 扇区 0 频次和为 1000‰
+    s0_sum = sum(res.frequencies[(float(s), 0.0)] for s in range(1, res.speeds_number + 1))
+    assert abs(s0_sum - 1000.0) < 1e-3
+
+    # 无样本的扇区 22.5
+    assert res.frequencies[(1.0, 22.5)] == 0.0001
+    for s in range(2, res.speeds_number + 1):
+        assert res.frequencies[(float(s), 22.5)] == 0.0
+
+
+def test_speed_max_capping():
+    """测试超大风速时风速箱截断并归入最高箱。"""
+    speeds = [10.0, 45.0, 60.0]  # 包含 > 40 m/s
+    directions = [0.0, 0.0, 0.0]
+    res = compute_frequency(speeds, directions, speed_max=40.0)
+    assert res.speeds_number == 40
+    # 45.0 和 60.0 都被计入第 40 箱
+    assert res.matrix_counts[(40.0, 0.0)] == 2
+
+
+def test_invalid_and_nan_inputs():
+    """测试输入长度不匹配或包含 NaN 时的检验策略。"""
+    with pytest.raises(FreqOfflineError, match="长度不一致"):
+        compute_frequency([1.0, 2.0], [0.0])
+
+    with pytest.raises(FreqOfflineError, match="空值或 NaN"):
+        compute_frequency([1.0, float("nan")], [0.0, 22.5], skip_invalid=False)
+
+    # 启用 skip_invalid
+    res = compute_frequency([1.0, float("nan")], [0.0, 22.5], skip_invalid=True)
+    assert res.total_count == 1
+
+    with pytest.raises(FreqOfflineError, match="有效样本"):
+        compute_frequency([float("nan")], [0.0], skip_invalid=True)
+
+
+# --- 2. 双金样字节回归测试（只读） -------------------------------------------
+
+
+def _have_powershell() -> bool:
+    return shutil.which("powershell") is not None
+
+
+@pytest.mark.skipif(not _have_powershell(), reason="系统未安装 PowerShell")
+def test_gold_testmeso_byte_exact():
+    """testMESO 生产金样端到端计算与序列化回归：0 字节差异。"""
+    freq_b64_path = FIXTURES_DIR / "testmeso_freq.bin.b64"
+    pct_b64_path = FIXTURES_DIR / "testmeso_pct.bin.b64"
+    assert freq_b64_path.is_file(), f"缺少金样 fixture: {freq_b64_path}"
+    assert pct_b64_path.is_file(), f"缺少金样 fixture: {pct_b64_path}"
+
+    gold_freq_bytes = base64.b64decode(freq_b64_path.read_text(encoding="ascii"))
+    gold_pct_bytes = base64.b64decode(pct_b64_path.read_text(encoding="ascii"))
+    assert len(gold_freq_bytes) == 17085
+    assert len(gold_pct_bytes) == 222
+
+    tim_path = _resolve_tim_path("MUP_TIM_TESTMESO", MESO_TIM_GUID)
+    if not tim_path:
+        pytest.skip("金样 .tim 文件不存在 (可通过环境变量 MUP_TIM_TESTMESO 指定，或本机 MUP vault 缺失)")
+
+    records = parse_tim(tim_path.read_bytes())
+    assert len(records) == 51961
+
+    speeds = [float(dict(p)[44]) for t, p in records]
+    dirs = [float(dict(p)[92]) for t, p in records]
+
+    res = compute_frequency(speeds, dirs)
+    assert res.speeds_number == 23
+    assert res.total_count == 51961
+
+    with tempfile.TemporaryDirectory(prefix="test_meso_offline_") as tmp_dir:
+        freq_path, pct_path = serialize_offline_frequency(res, tmp_dir, locale_lcid=2052)
+        gen_freq = freq_path.read_bytes()
+        gen_pct = pct_path.read_bytes()
+
+    assert len(gen_freq) == len(gold_freq_bytes), f"freq.bin 长度不匹配: {len(gen_freq)} vs {len(gold_freq_bytes)}"
+    assert len(gen_pct) == len(gold_pct_bytes), f"pct.bin 长度不匹配: {len(gen_pct)} vs {len(gold_pct_bytes)}"
+    assert gen_freq == gold_freq_bytes, "testMESO freq.bin 字节内容不一致！"
+    assert gen_pct == gold_pct_bytes, "testMESO pct.bin 字节内容不一致！"
+
+
+@pytest.mark.skipif(not _have_powershell(), reason="系统未安装 PowerShell")
+def test_gold_c1831_byte_exact():
+    """C1831 生产金样端到端计算与序列化回归：0 字节差异。"""
+    freq_b64_path = FIXTURES_DIR / "c1831_freq.bin.b64"
+    pct_b64_path = FIXTURES_DIR / "c1831_pct.bin.b64"
+    assert freq_b64_path.is_file(), f"缺少金样 fixture: {freq_b64_path}"
+    assert pct_b64_path.is_file(), f"缺少金样 fixture: {pct_b64_path}"
+
+    gold_freq_bytes = base64.b64decode(freq_b64_path.read_text(encoding="ascii"))
+    gold_pct_bytes = base64.b64decode(pct_b64_path.read_text(encoding="ascii"))
+    assert len(gold_freq_bytes) == 20058
+    assert len(gold_pct_bytes) == 217
+
+    tim_path = _resolve_tim_path("MUP_TIM_C1831", C1831_TIM_GUID)
+    if not tim_path:
+        pytest.skip("金样 .tim 文件不存在 (可通过环境变量 MUP_TIM_C1831 指定，或本机 MUP vault 缺失)")
+
+    records = parse_tim(tim_path.read_bytes())
+    assert len(records) == 60335
+
+    speeds = [float(dict(p)[44]) for t, p in records]
+    dirs = [float(dict(p)[92]) for t, p in records]
+
+    res = compute_frequency(speeds, dirs)
+    assert res.speeds_number == 28
+    assert res.total_count == 60335
+
+    with tempfile.TemporaryDirectory(prefix="test_c1831_offline_") as tmp_dir:
+        freq_path, pct_path = serialize_offline_frequency(res, tmp_dir, locale_lcid=30724)
+        gen_freq = freq_path.read_bytes()
+        gen_pct = pct_path.read_bytes()
+
+    assert len(gen_freq) == len(gold_freq_bytes), f"freq.bin 长度不匹配: {len(gen_freq)} vs {len(gold_freq_bytes)}"
+    assert len(gen_pct) == len(gold_pct_bytes), f"pct.bin 长度不匹配: {len(gen_pct)} vs {len(gold_pct_bytes)}"
+    assert gen_freq == gold_freq_bytes, "C1831 freq.bin 字节内容不一致！"
+    assert gen_pct == gold_pct_bytes, "C1831 pct.bin 字节内容不一致！"
