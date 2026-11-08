@@ -7,6 +7,14 @@
 算法规格源自 MUP 核心程序集（MTDClimatologyServices / MTDClimatologyAlgorithms）
 的 IL 级反编译取证，并通过 testMESO (51,961 行) 与 C1831 (60,335 行) 双生产金样
 逐格复算（100.00% 一致率）与 0 字节差异验证。
+
+2026-11-08 IL 复核（H:/Rea/rea-main/99_synthesis/2026-11-08-g3-40ms-il-antigravity.md）
+修正了此前的两处误读：
+1. 分箱完全 uncapped：``ComputeSpeedsNumber`` 无 speedMaxBin、无任何截断，
+   样本恒落自然箱 ceil(V)；
+2. ``speedMaxBin`` 生产实参为 60.0（6 个调用点；40.0 只是导入向导 UI 默认值），
+   其唯一作用是输出装配循环跳过 ``speedLabel > speedMaxBin`` 的行——被跳过行
+   保留原始计数（不经 ‰ 归一），``pct.bin`` 分母仍包含全部样本。
 """
 from __future__ import annotations
 
@@ -88,6 +96,17 @@ def _validate_speed_step(speed_step: Any) -> None:
         raise FreqOfflineError(f"分箱步长 speed_step 必须为正有限数值: {speed_step!r}")
 
 
+def _validate_speed_max_bin(speed_max_bin: Any) -> None:
+    """输出行过滤上限必须是正有限数值；与 speed_step 校验同风格。"""
+    if (
+        isinstance(speed_max_bin, bool)
+        or not isinstance(speed_max_bin, (int, float))
+        or not math.isfinite(float(speed_max_bin))
+        or float(speed_max_bin) <= 0.0
+    ):
+        raise FreqOfflineError(f"输出上限 speed_max_bin 必须为正有限数值: {speed_max_bin!r}")
+
+
 def find_speed_interval(
     speed: float, speeds_number: int, speed_step: float = 1.0
 ) -> float:
@@ -117,15 +136,13 @@ def find_speed_interval(
     )
 
 
-def compute_speeds_number(
-    max_speed: float, speed_step: float = 1.0, speed_max: float = 40.0
-) -> int:
+def compute_speeds_number(max_speed: float, speed_step: float = 1.0) -> int:
     """计算时序所需的风速箱数量。
 
-    MUP 算法规格：
-    - speedsNumber = floor(maxSpeed / speedStep)
+    MUP 算法规格（IL 2026-11-08-g3-40ms-il-antigravity.md §2.2）：
+    - speedsNumber = (int)(maxSpeed / speedStep)   —— conv.i4 向零截断
     - 若 speedsNumber == 0 或 speedsNumber * speedStep < maxSpeed，则 speedsNumber += 1
-    - 上限截断受 speed_max (默认 40.0) 控制。
+    - 无任何上限截断：speedMaxBin 不参与本计算（方法体无该引用）。
     """
     _validate_speed_step(speed_step)
     if not math.isfinite(max_speed) or max_speed <= 0.0:
@@ -137,14 +154,11 @@ def compute_speeds_number(
     #   11.0000001 → f32 11.0         → floor 11，11 == max ⇒ 不 +1 = 11（C# 同）
     # 金样最大风速 22.4/27.1 不受影响（已有双金样字节回归锁）。
     step_f32 = _f32(speed_step)
-    max_f32 = _f32(speed_max)
-    capped_speed = _f32(min(_f32(max_speed), max_f32))
-    num = int(_f32(capped_speed / step_f32))
-    if num == 0 or _f32(float(num) * step_f32) < capped_speed:
+    max_f32 = _f32(max_speed)
+    num = int(_f32(max_f32 / step_f32))
+    if num == 0 or _f32(float(num) * step_f32) < max_f32:
         num += 1
-
-    max_num = int(_f32(max_f32 / step_f32))
-    return min(num, max_num)
+    return num
 
 
 def _f32(x: float) -> float:
@@ -158,16 +172,17 @@ class FreqResult:
 
     nb_sectors: int
     speed_step: float
-    speed_max: float
+    speed_max_bin: float
     speeds_number: int
     total_count: int
     percentages: dict[float, float]
     frequencies: dict[tuple[float, float], float]  # (speed, direction) -> frequency (‰)
     dir_counts: dict[float, int] = field(default_factory=dict)
     matrix_counts: dict[tuple[float, float], int] = field(default_factory=dict)
-    # 复审 P2-2：风速超过 speed_max*step 的样本数（当前实现归入最高箱）。
-    # C# 对 >40 m/s 的真实处理仍是 UNKNOWN；调用方应据此发告警，避免静默错数据。
-    capped_count: int = 0
+    # IL 复核 2026-11-08：speed > speed_max_bin（严格 >；恰 60.0 不算）的样本数。
+    # 这些样本仍正常入自然箱计数，只是其行在输出中以原始计数（非 ‰）出现——
+    # MUP 自身的行为怪癖（quirk）。调用方应据此发告警，标记输出将含 raw-count 行。
+    over_bin_count: int = 0
 
     def to_powershell_payload(self) -> dict[str, Any]:
         """生成传递给 tools/mup_freq.ps1 的结构化 JSON 载荷。
@@ -213,7 +228,7 @@ def compute_frequency(
     *,
     nb_sectors: int = 16,
     speed_step: float = 1.0,
-    speed_max: float = 40.0,
+    speed_max_bin: float = 60.0,
     skip_invalid: bool = False,
 ) -> FreqResult:
     """计算风向百分比与条件风速风频矩阵。
@@ -222,11 +237,15 @@ def compute_frequency(
     :param directions: 风向数值序列 (度)
     :param nb_sectors: 风向扇区数（默认 16）
     :param speed_step: 风速分箱步长（默认 1.0 m/s）
-    :param speed_max: 最大风速上限截断（默认 40.0 m/s）
+    :param speed_max_bin: 输出行过滤上限（默认 60.0 m/s，与 MUP 生产实参一致）；
+        分箱本身 uncapped，仅 label > speed_max_bin 的行以原始计数输出
     :param skip_invalid: 是否跳过 NaN/无效值（默认 False 报错 fail-closed）
     """
     if isinstance(nb_sectors, bool) or not isinstance(nb_sectors, int) or nb_sectors <= 0:
         raise FreqOfflineError(f"扇区数 nb_sectors 必须为正整数: {nb_sectors}")
+
+    _validate_speed_max_bin(speed_max_bin)
+    speed_max_bin = float(speed_max_bin)
 
     if len(speeds) != len(directions):
         raise FreqOfflineError(
@@ -257,7 +276,7 @@ def compute_frequency(
 
     step_deg = 360.0 / float(nb_sectors)
     max_speed = max(s for s, d in clean_samples)
-    speeds_number = compute_speeds_number(max_speed, speed_step, speed_max)
+    speeds_number = compute_speeds_number(max_speed, speed_step)
 
     # 1. 频数计数初始化
     matrix_counts: dict[tuple[float, float], int] = {}
@@ -268,16 +287,15 @@ def compute_frequency(
             matrix_counts[(sf, float(i) * step_deg)] = 0
 
     # 2. 遍历统计
-    capped_count = 0
-    top_cap = float(speeds_number) * speed_step
+    # IL 复核 2026-11-08 §2.5：分箱完全 uncapped——计数循环无条件先执行，每个样本
+    # 恒落自然箱 ceil(V)（FindSpeedInterval 无 clamp，throw 在本链不可达）。
+    # over_bin_count 仅作可观测统计：> speed_max_bin 的样本其输出行将保留原始计数。
+    over_bin_count = 0
     for s, d in clean_samples:
         d_bin = find_direction_interval(d, nb_sectors)
-        # 若风速超过 speeds_number * speed_step（40 上限截断时），归入最高箱。
-        # P2-2：C# 的真实处理未被金样覆盖（UNKNOWN），因此显式计数由调用方告警。
-        if s > top_cap:
-            capped_count += 1
-        capped_s = min(s, top_cap)
-        s_bin = find_speed_interval(capped_s, speeds_number, speed_step)
+        if s > speed_max_bin:
+            over_bin_count += 1
+        s_bin = find_speed_interval(s, speeds_number, speed_step)
         matrix_counts[(s_bin, d_bin)] += 1
         dir_counts[d_bin] += 1
 
@@ -294,14 +312,20 @@ def compute_frequency(
         percentages[d] = pct_f32
 
     # 4. 计算风速条件频率 (freq.bin, ‰)
-    # 严格对齐 C# IL: (float)cnt / (float)dirCount * 1000f
+    # 严格对齐 C# IL（2026-11-08 复核 §2.6）: (float)cnt / (float)dirCount * 1000f；
+    # 装配循环里 speedLabel > speedMaxBin 的行被 continue 跳过归一化覆写——该行
+    # 保留计数阶段写入的原始计数值（MUP quirk），且 0 样本方向特判只发生在
+    # 未被跳过的行上（continue 先于特判）。
     frequencies: dict[tuple[float, float], float] = {}
     for i in range(nb_sectors):
         d = float(i) * step_deg
         dc = float(dir_counts[d])
         for s in range(1, speeds_number + 1):
             sf = float(s) * speed_step
-            if dc == 0.0:
+            if sf > speed_max_bin:
+                # >speed_max_bin 行：原始计数经 f32 折算输出（C# Single 矩阵）
+                val_f32 = _f32(float(matrix_counts[(sf, d)]))
+            elif dc == 0.0:
                 # MUP 特判: 该风向无数据时，第一箱为 0.0001，其余为 0.0
                 val_f32 = 0.0001 if s == 1 else 0.0
             else:
@@ -313,14 +337,14 @@ def compute_frequency(
     return FreqResult(
         nb_sectors=nb_sectors,
         speed_step=speed_step,
-        speed_max=speed_max,
+        speed_max_bin=speed_max_bin,
         speeds_number=speeds_number,
         total_count=total_count,
         percentages=percentages,
         frequencies=frequencies,
         dir_counts=dir_counts,
         matrix_counts=matrix_counts,
-        capped_count=capped_count,
+        over_bin_count=over_bin_count,
     )
 
 

@@ -130,37 +130,37 @@ def test_speed_interval_invalid():
 
 
 def test_compute_speeds_number():
-    """测试时序所需风速箱数计算及上限截断。"""
+    """测试时序所需风速箱数计算（IL 复核 2026-11-08：完全 uncapped，无任何截断）。"""
     assert compute_speeds_number(0.0) == 1
     assert compute_speeds_number(0.8) == 1
     assert compute_speeds_number(1.0) == 1
     assert compute_speeds_number(1.01) == 2
     assert compute_speeds_number(22.4) == 23
     assert compute_speeds_number(27.1) == 28
-    # 上限截断
-    assert compute_speeds_number(55.0, speed_max=40.0) == 40
     # 复审 P3-1：整数边界按 C# Single (conv.r4) 判断，不再用 1e-5 容差——
     # 22.000002 折成 float32 后仍略大于 22，C# 会 +1；11.0000001 折成 11.0，恰好相等不 +1。
     assert compute_speeds_number(22.000002) == 23
     assert compute_speeds_number(11.0000001) == 11
+    # IL 复核 2026-11-08：speedsNumber 恒为 ceil-ish(max/step)，无 40 截断
     assert compute_speeds_number(40.0) == 40
-    assert compute_speeds_number(40.000002) == 40
+    assert compute_speeds_number(40.000002) == 41
+    assert compute_speeds_number(55.0) == 55
 
-    # 非默认 speed_step 测试（覆盖 num*step == max 与略超边界，以及 speed_max 截断）
+    # 非默认 speed_step 测试（覆盖 num*step == max 与略超边界）
     # speed_step = 0.5
     assert compute_speeds_number(10.0, speed_step=0.5) == 20
     assert compute_speeds_number(10.000002, speed_step=0.5) == 21
-    assert compute_speeds_number(50.0, speed_step=0.5, speed_max=40.0) == 80
+    assert compute_speeds_number(50.0, speed_step=0.5) == 100
 
     # speed_step = 2.0
     assert compute_speeds_number(10.0, speed_step=2.0) == 5
     assert compute_speeds_number(10.000002, speed_step=2.0) == 6
-    assert compute_speeds_number(50.0, speed_step=2.0, speed_max=40.0) == 20
+    assert compute_speeds_number(50.0, speed_step=2.0) == 25
 
-    # 复审 §5-1：max_num 的 f32 除法语义。step=0.1/0.05 是 f32 与 f64 结果分歧的取值
-    # （f64: 399/799；C# Single: 400/800），0.5/2.0 恰好同值，锁不住该行为改动。
-    assert compute_speeds_number(41.0, speed_step=0.1) == 400
-    assert compute_speeds_number(41.0, speed_step=0.05) == 800
+    # IL 复核 §5 延续：f32 除法语义仍须锁住（step=0.1/0.05 是 f32 与 f64 结果分歧的
+    # 取值，f64 int 截断为 409/819，C# Single conv.r4 为 410/820），uncapped 后不回归。
+    assert compute_speeds_number(41.0, speed_step=0.1) == 410
+    assert compute_speeds_number(41.0, speed_step=0.05) == 820
 
 
 def test_speed_step_validation():
@@ -211,20 +211,52 @@ def test_zero_sample_direction_special_case():
         assert res.frequencies[(float(s), 22.5)] == 0.0
 
 
-def test_speed_max_capping():
-    """测试超大风速时风速箱截断并归入最高箱。"""
-    speeds = [10.0, 45.0, 60.0]  # 包含 > 40 m/s
-    directions = [0.0, 0.0, 0.0]
-    res = compute_frequency(speeds, directions, speed_max=40.0)
-    assert res.speeds_number == 40
-    # 45.0 和 60.0 都被计入第 40 箱
-    assert res.matrix_counts[(40.0, 0.0)] == 2
-    # 复审 P2-2：截断样本数必须显式暴露给调用方（C# 真实行为仍是 UNKNOWN）
-    assert res.capped_count == 2
+def test_natural_binning_below_speed_max_bin():
+    """IL 复核 2026-11-08：max ≤ speed_max_bin(60) 时无任何特殊处理——
 
-    # 未超上限时 capped_count 为 0
-    res_ok = compute_frequency([10.0, 39.9], [0.0, 0.0], speed_max=40.0)
-    assert res_ok.capped_count == 0
+    每个样本（含 >40 m/s）都落自然箱 ceil(V) 并以正常 ‰ 行输出；40 不是分箱边界。
+    """
+    speeds = [10.0, 45.0, 60.0]  # 含 >40 样本，但 ≤ 60
+    directions = [0.0, 0.0, 0.0]
+    res = compute_frequency(speeds, directions)
+    assert res.speed_max_bin == 60.0
+    assert res.speeds_number == 60
+    # 自然箱：45→箱 45、60→箱 60（无钳顶、无截断）
+    assert res.matrix_counts[(45.0, 0.0)] == 1
+    assert res.matrix_counts[(60.0, 0.0)] == 1
+    assert res.matrix_counts[(10.0, 0.0)] == 1
+    # 恰 60.0 不算超限（严格 >）→ over_bin_count = 0
+    assert res.over_bin_count == 0
+    # 行 1..60 全部 ‰ 归一，方向 0 行和守恒 1000‰
+    val_sum = sum(res.frequencies[(float(s), 0.0)] for s in range(1, 61))
+    assert abs(val_sum - 1000.0) < 1e-3
+
+
+def test_over_bin_raw_count_rows():
+    """IL 复核 2026-11-08 §2.6：max > 60 时行 61..speeds_number 以原始计数输出。
+
+    被跳过的行不经 ‰ 归一（MUP quirk）；行 1..60 正常 ‰；pct 分母含全部样本。
+    """
+    speeds = [10.0, 45.0, 65.0]
+    directions = [0.0, 0.0, 0.0]
+    res = compute_frequency(speeds, directions)
+    assert res.speeds_number == 65
+    assert res.over_bin_count == 1  # 仅 65.0 > 60（严格 >）
+    # 行 61..65：原始计数（65 箱=1.0，61..64=0.0），非 ‰
+    assert res.frequencies[(65.0, 0.0)] == 1.0
+    for s in range(61, 65):
+        assert res.frequencies[(float(s), 0.0)] == 0.0
+    # 行 1..60 正常 ‰ 归一：份额只含 ≤60 的 2/3 样本（65.0 样本的份额在
+    # raw-count 行里，不计入 ‰ 和）→ 行和 = 666.67‰ < 1000‰（IL quirk 直接体现）
+    val_sum = sum(res.frequencies[(float(s), 0.0)] for s in range(1, 61))
+    assert abs(val_sum - (2.0 / 3.0) * 1000.0) < 1e-3
+    # 65 箱样本仍按自然箱计数（无丢弃、无钳顶）
+    assert res.matrix_counts[(65.0, 0.0)] == 1
+    # pct 分母含全部样本（含 >60）：风向 0 = 100%
+    assert abs(res.percentages[0.0] - 100.0) < 1e-4
+    # 0 样本方向：行 61..65 保留原始计数 0（continue 先于 0.0001 特判）
+    assert res.frequencies[(65.0, 22.5)] == 0.0
+    assert res.frequencies[(1.0, 22.5)] == 0.0001
 
 
 def test_invalid_and_nan_inputs():
