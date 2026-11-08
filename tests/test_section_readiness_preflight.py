@@ -52,9 +52,14 @@ class TestProbeRegistry(unittest.TestCase):
             sql = sr._render_sql(spec, "'DEMO'")
             self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"),
                             "{} 不是计数查询：{}".format(name, sql))
-            for forbidden in ("INSERT", "UPDATE", "DELETE", "DROP", "EXEC", "MERGE", ";--"):
-                self.assertNotIn(forbidden, sql.upper(),
-                                 "{} 的探针含写语句 {}".format(name, forbidden))
+            # 写语句按词边界匹配（2026-11-08）：ExecutionStatus 列名里就含 EXEC 子串，
+            # 裸子串检查会误伤引用该列的合法只读探针（cfd_outputs_rows）；词边界仍拦得住
+            # 真正的写语句。";--" 是注释截断形状，保持子串检查。
+            for forbidden in ("INSERT", "UPDATE", "DELETE", "DROP", "EXEC", "MERGE"):
+                self.assertNotRegex(sql.upper(), r"\b" + forbidden + r"\b",
+                                    "{} 的探针含写语句 {}".format(name, forbidden))
+            self.assertNotIn(";--", sql.upper(),
+                             "{} 的探针含注释截断 {}".format(name, ";--"))
 
     def test_site_name_literal_is_escaped(self):
         """站点名里的单引号必须翻倍：预检的 SQL 由用户可控的目录名拼出来。"""
@@ -127,6 +132,53 @@ class TestProbeRegistry(unittest.TestCase):
         sql = sr._render_sql(sr.PROBES["roughness_mounted"], "DEMO")
         self.assertIn("e.Parent_Id=(SELECT Id FROM dbo.Sites", sql)
         self.assertNotIn("JOIN dbo.Cases c ON c.Id=e.Parent_Id", sql)
+
+    def test_cfd_outputs_invariant_probe_shape(self):
+        """cfd_outputs_rows（2026-11-08 CFD UI 复盘 §4.2）：全有全无指示位的只读 SQL 形状。
+
+        判的是「站点每个 CFD 对象恰 1 行 CFDOutputs + 1 行 PostCFDOutputs 且
+        ExecutionStatus=0」；缺行/多行/非 0 的对象让 NOT EXISTS 失配 ⇒ count=0 ⇒ missing。
+        """
+        spec = sr.PROBES["cfd_outputs_rows"]
+        self.assertEqual(spec["scope"], "site")
+        self.assertEqual(spec["owner"], "cfd")
+        self.assertFalse(spec["soft"])
+        sql = sr._render_sql(spec, "DEMO")
+        self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"))
+        self.assertIn("dbo.CFDOutputs o WHERE o.CFD_Id=cf.Id)<>1", sql)
+        self.assertIn("dbo.PostCFDOutputs p WHERE p.CFD_Id=cf.Id)<>1", sql)
+        self.assertIn("ExecutionStatus", sql)
+        self.assertIn("DASCFDObject", sql)
+        # 站点子查询两处（EXISTS/NOT EXISTS）都内联同一个 {site_sub} 展开
+        self.assertEqual(sql.count("SELECT Id FROM dbo.Sites WHERE Name=N'DEMO'"), 2)
+        for forbidden in ("INSERT", "UPDATE", "DELETE", "DROP", "EXEC", "MERGE", ";--"):
+            if forbidden == ";--":
+                self.assertNotIn(forbidden, sql.upper(), sql)
+            else:
+                # 词边界匹配：ExecutionStatus 列名含 EXEC 子串，裸子串会误报（同全表守卫）
+                self.assertNotRegex(sql.upper(), r"\b" + forbidden + r"\b", sql)
+
+    def test_cfd_outputs_probe_count_semantics(self):
+        """count=1 → ready（不变量全站成立）；count=0 → missing（fail-closed，含缺行/多行/非 0）。"""
+        ready = sr.run_probe(lambda db, sql: [["1"]], "MUPLocalDb",
+                             "cfd_outputs_rows", "DEMO")[0]
+        self.assertEqual(ready["status"], sr.STATUS_READY)
+        self.assertEqual(ready["count"], 1)
+        missing = sr.run_probe(lambda db, sql: [["0"]], "MUPLocalDb",
+                               "cfd_outputs_rows", "DEMO")[0]
+        self.assertEqual(missing["status"], sr.STATUS_MISSING)
+        self.assertFalse(missing["soft"])
+        # boundary 必须把「count=0 = 无对象或有违规对象」讲清，不许让人把 0 读成「没有 CFD」
+        self.assertIn("缺行", missing["boundary"])
+
+    def test_cfd_outputs_probe_failure_and_missing_site_are_unknown(self):
+        def _boom(db, sql):
+            raise RuntimeError("sqlcmd not found")
+        results = sr.run_probe(_boom, "MUPLocalDb", "cfd_outputs_rows", "DEMO")
+        self.assertEqual(results[0]["status"], sr.STATUS_UNKNOWN)
+        results = sr.run_probe(lambda db, sql: [["1"]], "MUPLocalDb",
+                               "cfd_outputs_rows", "")
+        self.assertEqual(results[0]["status"], sr.STATUS_UNKNOWN)
 
     def test_composite_probe_runs_every_member(self):
         rows = _fake_rows()
