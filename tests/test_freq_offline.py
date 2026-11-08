@@ -259,6 +259,63 @@ def test_over_bin_raw_count_rows():
     assert res.frequencies[(1.0, 22.5)] == 0.0001
 
 
+def test_max_plausible_speed_guard_fail_closed():
+    """复审整改 A：样本最大风速超过合理上限必须 fail-closed，不得静默钳顶。
+
+    去 40 截断后 speedsNumber 失去上限，一根坏通道（如 999 m/s）曾会被钳顶
+    掩盖，现在必须显式报错。
+    """
+    with pytest.raises(FreqOfflineError, match="疑似脏数据/配置异常"):
+        compute_frequency([10.0, 999.0], [0.0, 22.5])
+    with pytest.raises(FreqOfflineError, match="不得静默钳顶"):
+        compute_frequency([200.0], [0.0])
+
+    # 恰等于阈值不触发（严格 >），可正常计算
+    res_edge = compute_frequency([10.0, 150.0], [0.0, 22.5])
+    assert res_edge.speeds_number == 150
+
+    # 护栏可覆盖：确认数据真实时调高阈值即可
+    res_ok = compute_frequency([10.0, 999.0], [0.0, 22.5], max_plausible_speed=1000.0)
+    assert res_ok.speeds_number == 999
+
+    # 护栏参数自身非法（NaN 会使比较恒 False、护栏失效）也必须 fail-closed
+    with pytest.raises(FreqOfflineError, match="max_plausible_speed"):
+        compute_frequency([10.0], [0.0], max_plausible_speed=float("nan"))
+
+
+def test_max_freq_cells_guard_fail_closed():
+    """复审整改 A：矩阵格数超 MAX_FREQ_CELLS 必须 fail-closed（防 step 过小爆炸）。"""
+    # speed_step=2^-6 保证 f32 整除：6250 行 ×16 扇区 = 100_000 格，恰好不超
+    res_edge = compute_frequency([97.65625], [0.0], speed_step=0.015625)
+    assert res_edge.speeds_number == 6250
+
+    # 6251×16 = 100_016 > 100_000 → 抛
+    with pytest.raises(FreqOfflineError, match="MAX_FREQ_CELLS"):
+        compute_frequency([97.671875], [0.0], speed_step=0.015625)
+
+    # 常规脏配置场景：max=10、step=0.001 → 10000×16=160_000 格
+    with pytest.raises(FreqOfflineError, match="不得静默钳顶"):
+        compute_frequency([5.0, 10.0], [0.0, 22.5], speed_step=0.001)
+
+
+def test_row_filter_f32_semantics():
+    """复审整改 D：行过滤按 C# Single（bgt.un）语义 _f32(sf) > _f32(speed_max_bin)。
+
+    speed_max_bin=59.9999995 折成 Single 即 60.0f；行标签 60.0 的 Single 比较
+    相等（不 >）→ ‰ 行。double 比较会误判 60.0 > 59.9999995 而多跳一行。
+    """
+    speeds = [0.05, 59.96, 60.0]
+    directions = [0.0, 0.0, 0.0]
+    res = compute_frequency(speeds, directions, speed_step=0.1, speed_max_bin=59.9999995)
+    assert res.speeds_number == 600
+    # 行 60.0（含 59.96 与 60.0 两个样本）：‰ 归一（double 实现此处会输出 raw 计数 2.0）
+    assert abs(res.frequencies[(60.0, 0.0)] - (2.0 / 3.0) * 1000.0) < 1e-3
+    # 行 0.1 正常 ‰
+    assert abs(res.frequencies[(0.1, 0.0)] - (1.0 / 3.0) * 1000.0) < 1e-3
+    # 无任何样本落入 raw-count 行（double 实现会误计 60.0 样本）
+    assert res.over_bin_count == 0
+
+
 def test_invalid_and_nan_inputs():
     """测试输入长度不匹配或包含 NaN 时的检验策略。"""
     with pytest.raises(FreqOfflineError, match="长度不一致"):
