@@ -40,7 +40,14 @@ H:\\Rea\\rea-main\\99_synthesis\\2026-11-04-mapping-cfd-datalayer-codex.md；金
 红线
 ----
   · 默认 dry-run；写库只允许副本库（*_verify / *_test / *_sandbox），生产库硬拒。
-  · **只建对象，不触发计算**：不写 CFDOutputs / PostCFDOutputs / Files，不启动 DASSolver。
+  · **只建对象，不触发计算**：CFDOutputs/PostCFDOutputs 只写创建期占位行（每对象各 1 行，
+    ExecutionStatus=0=Unknown，Mesh/Convergence/Date/Hour_Start/Duration/ErrorCode 全 NULL），
+    绝不写计算结果 —— MUP 实体构造函数创建任一 CFD 容器时硬编码带这两行（缺行会让 CFD 页面
+    加载对 Outputs.ExecutionStatus 的无防护读取 NRE：列表全空（`AllDatas.Clear()` 之后强制
+    求值）；弹窗归因 UNKNOWN —— `Postload` 的 ContinueWith(OnlyOnFaulted|OnlyOnCanceled)
+    吞掉异常，全局处理器不可达，见 2026-11-08 复审 §1.4）；而 ExecutionStatus 1/2、摘要文本、
+    时长与 ErrorCode 都是真实网格/CFD 计算的产物，伪造会让 GUI 把「没算过」的对象显示成
+    「算完了」。不写 CFDInputFiles / CFDResultFiles / Files，不启动 DASSolver。
   · 单事务 + 回滚脚本 + 写后校验（含库内 blob 的 SHA-256 比对）。
   · blob 构建的工作目录每次调用独占（out_dir/mup_cfd_import/<pid>-<uuid>），并发之间不共享。
   · 读变长值只走带 DATALENGTH 断言的定宽通道（见 mup_weather_import 读通道注释）。
@@ -518,8 +525,12 @@ class CfdPlan:
             "atlas_rows": len(self.atlas_rows),
             "atlas_cfd_ids": [a["atlas_cfd_id"] for a in self.atlas_rows],
             "atlas_computation_ids": [a["atlas_computation_id"] for a in self.atlas_rows],
+            "atlas_outputs_ids": [a["outputs_id"] for a in self.atlas_rows],
+            "atlas_post_outputs_ids": [a["post_outputs_id"] for a in self.atlas_rows],
             "computation_ids": [r["computation_id"] for r in self.rows],
             "cfd_ids": [r["cfd_id"] for r in self.rows],
+            "outputs_ids": [r["outputs_id"] for r in self.rows],
+            "post_outputs_ids": [r["post_outputs_id"] for r in self.rows],
             "notes": self.notes,
         }
 
@@ -1319,14 +1330,21 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
 
     rows = []
     for direction in planned_dirs:
+        # 每个风向四个 GUID：CFD 行、计算对象行、以及创建期占位行 CFDOutputs/PostCFDOutputs
+        # 各一行（Id 用新 GUID——金样实测 CFDOutputs.Id ≠ CFD.Id）。
         rows.append({"direction": direction, "stability": int(stability),
-                     "cfd_id": str(uuid.uuid4()), "computation_id": str(uuid.uuid4())})
+                     "cfd_id": str(uuid.uuid4()), "computation_id": str(uuid.uuid4()),
+                     "outputs_id": str(uuid.uuid4()),
+                     "post_outputs_id": str(uuid.uuid4())})
     atlas_rows: list[dict] = []
     for row in rows:
         if spec.atlas:
-            # 每个风向配一个 Atlas（金样缺失，粒度未知；1:1 是最少假设的写法）
+            # 每个风向配一个 Atlas（金样缺失，粒度未知；1:1 是最少假设的写法）。
+            # Atlas 也是 CFD 容器（TPT 父类构造函数同样带 Outputs 占位行），行组同构。
             atlas_rows.append({"atlas_cfd_id": str(uuid.uuid4()),
                                "atlas_computation_id": str(uuid.uuid4()),
+                               "outputs_id": str(uuid.uuid4()),
+                               "post_outputs_id": str(uuid.uuid4()),
                                "direction": row["direction"], "stability": row["stability"],
                                "computation_id": row["computation_id"]})
     if atlas_rows:
@@ -1341,6 +1359,28 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
     plan.rollback_sql = _rollback_sql(plan)
     return mw.ImportResult(True, mw.ImportCode.OK, "CFD 计算写入计划已生成",
                            data={"plan": plan.to_dict(), "plan_obj": plan, "blob_kv": kv})
+
+
+def _outputs_sql(cfd_id: str, row: dict) -> list[str]:
+    """一个 CFD 容器的创建期占位行：CFDOutputs + PostCFDOutputs 各 1 行（§模块红线）。
+
+    MUP 实体构造函数创建任一 CFD 容器时硬编码 new MTDCFDOutputs/MTDPostCFDOutputs
+    （ExecutionStatus=0=Unknown，ProcessStatusEnum：Unknown=0/Running=1/Executed=2）；
+    GUI 的 CFD 页面加载对 Outputs.ExecutionStatus 无 null 防护，缺行 = NRE = 列表全空
+    （弹窗归因 UNKNOWN，见模块红线）。这里只复刻「创建即有」：其余列全 NULL，绝不写计算结果 ——
+    ExecutionStatus 1/2、Mesh/Convergence 摘要、Date/Hour_Start/Duration、ErrorCode
+    是真实网格/CFD 计算的产物，伪造会让 GUI 把「没算过」的对象显示成「算完了」。
+    """
+    lit = mw._sql_literal
+    return [
+        "INSERT INTO dbo.CFDOutputs (Id,Mesh,Convergence,ExecutionStatus,Date,Hour_Start,"
+        "Global_Duration,Computation_Duration,ErrorCode,CFD_Id,AutoConvergenceStep) VALUES ("
+        + lit(row["outputs_id"]) + ",NULL,NULL,0,NULL,NULL,NULL,NULL,NULL,"
+        + lit(cfd_id) + ",NULL);",
+        "INSERT INTO dbo.PostCFDOutputs (Id,ExecutionStatus,Date,Hour_Start,Global_Duration,"
+        "Computation_Duration,ErrorCode,CFD_Id) VALUES ("
+        + lit(row["post_outputs_id"]) + ",0,NULL,NULL,NULL,NULL,NULL," + lit(cfd_id) + ");",
+    ]
 
 
 def _atlas_sql(plan: CfdPlan, atlas: dict, hex_blob: str) -> list[str]:
@@ -1373,6 +1413,8 @@ def _insert_sql(plan: CfdPlan) -> str:
         atlas = by_computation.get(row["computation_id"])
         if atlas:
             stmts.extend(_atlas_sql(plan, atlas, hex_blob))
+            # Atlas 也是 CFD 容器：占位行跟在它自己的三行组后面（FK 要求 CFD 行先行）
+            stmts.extend(_outputs_sql(atlas["atlas_cfd_id"], atlas))
         stmts.append("INSERT INTO dbo.CFD (Id,Discriminator,Direction,Stability,"
                      "Parameters_PersistedParameters) VALUES ("
                      + lit(row["cfd_id"]) + "," + lit(DISC_CFD_CONTAINER) + ","
@@ -1383,6 +1425,8 @@ def _insert_sql(plan: CfdPlan) -> str:
                      + lit(row["computation_id"]) + "," + lit(DISC_COMPUTATION) + ","
                      + lit(plan.case_id) + "," + lit(row["cfd_id"]) + ","
                      + lit(atlas["atlas_cfd_id"] if atlas else None) + ");")
+        # 占位行与 CFD/ComputationObject 同事务（不变量：四个表要么都在、要么都不在）
+        stmts.extend(_outputs_sql(row["cfd_id"], row))
     return ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;" + chr(10)
             + chr(10).join(stmts) + chr(10) + "COMMIT;" + chr(10))
 
@@ -1393,8 +1437,15 @@ def _rollback_sql(plan: CfdPlan) -> str:
     ids += [lit(a["atlas_computation_id"]) for a in plan.atlas_rows]
     cfd_ids = [lit(row["cfd_id"]) for row in plan.rows]
     cfd_ids += [lit(a["atlas_cfd_id"]) for a in plan.atlas_rows]
-    # 删除顺序按 FK：ComputationObject → CFDAtlas → CFD
-    stmts = ["DELETE FROM dbo.ComputationObject WHERE Id IN (" + ",".join(ids) + ");"]
+    outputs_ids = [lit(row["outputs_id"]) for row in plan.rows]
+    outputs_ids += [lit(a["outputs_id"]) for a in plan.atlas_rows]
+    post_ids = [lit(row["post_outputs_id"]) for row in plan.rows]
+    post_ids += [lit(a["post_outputs_id"]) for a in plan.atlas_rows]
+    # 删除顺序按 FK：CFDOutputs/PostCFDOutputs（CFD_Id→CFD.Id）→ ComputationObject →
+    # CFDAtlas → CFD；占位行与主行同一个事务，回滚也按同一份 Id 清单整组撤销。
+    stmts = ["DELETE FROM dbo.CFDOutputs WHERE Id IN (" + ",".join(outputs_ids) + ");",
+             "DELETE FROM dbo.PostCFDOutputs WHERE Id IN (" + ",".join(post_ids) + ");",
+             "DELETE FROM dbo.ComputationObject WHERE Id IN (" + ",".join(ids) + ");"]
     if plan.atlas_rows:
         stmts.append("DELETE FROM dbo.CFDAtlas WHERE Id IN ("
                      + ",".join(lit(a["atlas_cfd_id"]) for a in plan.atlas_rows) + ");")
@@ -1473,6 +1524,43 @@ def _verify(db: str, plan: CfdPlan) -> mw.ImportResult:
             checks["atlas_self_link_" + r[0][:8]] = (len(r) > 5 and r[5].strip() == "")
         if len(atlas_rows) != len(plan.atlas_rows):
             checks["all_atlas_rows_present"] = False
+    # Outputs 不变量（2026-11-08 CFD UI 复盘 §1.3/§4.2）：每个 CFD 容器必须恰好 1 行
+    # CFDOutputs + 1 行 PostCFDOutputs，且 ExecutionStatus 都是 0=Unknown；行 Id 就是
+    # 计划里生成的那两个 GUID。缺行（GUI NRE 的根源）/多行/被别人的行覆盖/非 0
+    # 一律 fail-closed（apply_plan 会带着这条失败自动执行 rollback.sql）。
+    containers = [(row["cfd_id"], row["outputs_id"], row["post_outputs_id"])
+                  for row in plan.rows]
+    containers += [(a["atlas_cfd_id"], a["outputs_id"], a["post_outputs_id"])
+                   for a in plan.atlas_rows]
+    container_ids = ",".join(lit(triple[0]) for triple in containers)
+    try:
+        outputs_rows = mw._query_rows(
+            db, "SELECT CFD_Id, Id, ExecutionStatus FROM dbo.CFDOutputs "
+                "WHERE CFD_Id IN (" + container_ids + ");")
+        post_rows = mw._query_rows(
+            db, "SELECT CFD_Id, Id, ExecutionStatus FROM dbo.PostCFDOutputs "
+                "WHERE CFD_Id IN (" + container_ids + ");")
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               "Outputs 写后校验查询失败: " + str(exc))
+    for table_rows, prefix in ((outputs_rows, "outputs"), (post_rows, "post")):
+        grouped: dict[str, list] = {}
+        for r in table_rows or []:
+            if r and len(r) >= 3:
+                grouped.setdefault(str(r[0]).strip(), []).append(r)
+        for cfd_id, outputs_id, post_id in containers:
+            tag = cfd_id[:8]
+            want_id = outputs_id if prefix == "outputs" else post_id
+            hits = grouped.get(str(cfd_id), [])
+            checks[prefix + "_count_" + tag] = len(hits) == 1
+            if len(hits) != 1:
+                continue
+            checks[prefix + "_id_" + tag] = (
+                str(hits[0][1]).strip().lower() == str(want_id).lower())
+            try:
+                checks[prefix + "_status_" + tag] = int(str(hits[0][2]).strip()) == 0
+            except (TypeError, ValueError):
+                checks[prefix + "_status_" + tag] = False
     if not all(checks.values()):
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致", data={"checks": checks})
     # SHA 无关的内容直证（P1-B）：先把关系列比完，再花一次 .NET 宿主把库里 blob 反解回来，
@@ -1492,6 +1580,7 @@ def _verify(db: str, plan: CfdPlan) -> mw.ImportResult:
     return mw.ImportResult(True, mw.ImportCode.OK, "写后校验通过",
                            data={"checks": checks, "blob_sha256": plan.blob_sha,
                                  "blob_len": len(plan.blob), "rows": len(plan.rows),
+                                 "outputs_containers": len(containers),
                                  "readback": content.data.get("readback"),
                                  "asserted_form_keys": sorted(plan.expected_pairs)})
 

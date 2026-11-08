@@ -287,6 +287,37 @@ PROBES = {
         + _DISC_CFD_OBJECT + "';",
         scope="site"),
 
+    # Outputs 不变量探针（2026-11-08 CFD UI 复盘 §4.2）：MUP 实体构造函数创建任一 CFD
+    # 容器时硬编码带 CFDOutputs/PostCFDOutputs 行（ExecutionStatus=0=Unknown），GUI 的
+    # CFD 页面加载对 Outputs.ExecutionStatus 无 null 防护，缺行 = NRE = 列表全空（弹窗
+    # 归因 UNKNOWN，见 2026-11-08 复审 §1.4）。写者= mup_cfd_import（同事务占位行，
+    # 2026-11-08 起每个对象四行组）。
+    # 计数语义（与既有「count>0=ready」映射相容的全有全无指示位）：
+    #   count=1 → 站点有 CFD 对象，且每一个都满足不变量（恰 1+1 行、ExecutionStatus=0）；
+    #   count=0 → 站点无 CFD 对象，或有任一对象缺行/多行/ExecutionStatus≠0 → fail-closed。
+    # 注意「ExecutionStatus≠0」包含站点里已被真实计算过的对象（=2 Executed）：自动化
+    # 管线的站点内不该出现（红线不实跑计算），出现即是信号，不是误报。
+    "cfd_outputs_rows": _atomic(
+        "CFD Outputs 不变量（每对象恰 1+1 行占位且 ExecutionStatus=0；全有全无）", "cfd",
+        "SELECT COUNT(*) FROM (SELECT 1 AS invariant_ok WHERE EXISTS ("
+        "SELECT 1 FROM dbo.ComputationObject co JOIN dbo.Cases c ON c.Id=co.Parent_Id "
+        "WHERE c.Parent_Id=({site_sub}) AND co.Discriminator='" + _DISC_CFD_OBJECT + "') "
+        "AND NOT EXISTS (SELECT 1 FROM dbo.ComputationObject co "
+        "JOIN dbo.Cases c ON c.Id=co.Parent_Id JOIN dbo.CFD cf ON cf.Id=co.CFD_Id "
+        "WHERE c.Parent_Id=({site_sub}) AND co.Discriminator='" + _DISC_CFD_OBJECT + "' "
+        "AND ((SELECT COUNT(*) FROM dbo.CFDOutputs o WHERE o.CFD_Id=cf.Id)<>1 "
+        "OR (SELECT COUNT(*) FROM dbo.PostCFDOutputs p WHERE p.CFD_Id=cf.Id)<>1 "
+        "OR ISNULL((SELECT TOP 1 o.ExecutionStatus FROM dbo.CFDOutputs o "
+        "WHERE o.CFD_Id=cf.Id),-1)<>0 "
+        "OR ISNULL((SELECT TOP 1 p.ExecutionStatus FROM dbo.PostCFDOutputs p "
+        "WHERE p.CFD_Id=cf.Id),-1)<>0))) t;",
+        scope="site",
+        boundary="写者= mup_cfd_import（创建期占位行与 CFD/ComputationObject 同事务；"
+                 "绝写 0=Unknown，绝不写 1/2 或 Mesh/Duration 等计算结果）。count=1 表示"
+                 "该站点全部 CFD 对象满足 Outputs 不变量；count=0 = 无 CFD 对象或存在"
+                 "缺行/多行/ExecutionStatus≠0 的对象（fail-closed）。逐对象的精确写后"
+                 "校验在 mup_cfd_import._verify（缺行/多行/非 0 都会自动回滚）。"),
+
     "synthesis_seed_rows": _atomic(
         "同 Case 既有综合卡（WRAAnalysis≥1，克隆源/编号基线）", "comprehensive",
         "SELECT COUNT(*) FROM dbo.WRAAnalysis w "

@@ -1120,8 +1120,9 @@ class TestSignatureWiring(LauncherFormHarness):
 #   4) python -m pytest tests/test_launcher_form_datalayer.py -k CopyDbRealWrite
 #
 # 红线不变：只写这份本轮新还原的副本库；四个接口都不碰 vault、不启 MUP GUI、
-# 不触发 solver/HPC、不写 CFDOutputs。生产库不在任何写目标里，且副本库里
-# CFDOutputs 的行数在 CFD/综合写入前后都必须一致。
+# 不触发 solver/HPC、不写计算结果。生产库不在任何写目标里。CFD 写者只在创建期
+# 写 CFDOutputs/PostCFDOutputs 占位行（每新 CFD 各 +1，ExecutionStatus=0），
+# CFDResultFiles 等 solver 产物表零增量；综合写入不改变前两表行数。
 _REAL_WRITE_DB = ""
 _env_db = os.environ.get("WT_MUP_SELFPROBE_DB", "").strip()
 if _env_db.lower().endswith(WT_Launcher.LauncherApp.COPY_DB_SUFFIXES):
@@ -1248,7 +1249,7 @@ class TestCopyDbRealWrite(LauncherFormHarness):
         self.assertTrue(all(checks.values()), "写后校验有未通过项：%s" % checks)
         self.assertEqual(res.data["plan"]["label"], "MAP%s" % self.tag)
 
-    def test_03_cfd_writes_objects_without_outputs(self):
+    def test_03_cfd_writes_objects_with_placeholder_outputs(self):
         # 取两个尚未存在的风向，避免和副本库里已有工况撞 (Direction,Stability)（exit=6）
         import mup_weather_import as mw
         used = {row[0] for row in mw._query_rows(
@@ -1256,6 +1257,8 @@ class TestCopyDbRealWrite(LauncherFormHarness):
         fresh = [str(d) for d in range(1, 360) if str(d) not in used][:2]
         self.assertEqual(len(fresh), 2, "副本库里可用风向不足")
         outputs_before = self._count(_REAL_WRITE_DB, "CFDOutputs")
+        post_outputs_before = self._count(_REAL_WRITE_DB, "PostCFDOutputs")
+        result_files_before = self._count(_REAL_WRITE_DB, "CFDResultFiles")
         before = self._count(_REAL_WRITE_DB, "CFD")
         self._drive(
             "mup_cfd_import", "_simple_cfd_data_layer", "_cfd_import_running",
@@ -1263,8 +1266,13 @@ class TestCopyDbRealWrite(LauncherFormHarness):
              ("风向列表", ",".join(fresh)), ("热稳定度", "2"),
              ("最大迭代次数", "100"), ("每方向核数", "8"), ("收敛阈值", "90")])
         self.assertEqual(self._count(_REAL_WRITE_DB, "CFD"), before + 2)
-        # 红线：只建对象不实跑 —— solver 产物表一格都不许动
-        self.assertEqual(self._count(_REAL_WRITE_DB, "CFDOutputs"), outputs_before)
+        # 创建期不变量（2026-11-08）：每个新 CFD 各带 1+1 行占位行（status=0），不是计算结果
+        self.assertEqual(self._count(_REAL_WRITE_DB, "CFDOutputs"), outputs_before + 2)
+        self.assertEqual(self._count(_REAL_WRITE_DB, "PostCFDOutputs"),
+                         post_outputs_before + 2)
+        # 红线：只建对象不实跑 —— solver 的产物文件表一格都不许动
+        self.assertEqual(self._count(_REAL_WRITE_DB, "CFDResultFiles"),
+                         result_files_before)
 
     def test_04_synthesis_clones_from_existing(self):
         before = self._count(_REAL_WRITE_DB, "WRAAnalysis")
