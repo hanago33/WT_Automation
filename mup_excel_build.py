@@ -87,8 +87,9 @@ BASE_DIR = Path(__file__).resolve().parent
 MANIFEST_PATH = BASE_DIR / "chain_manifest.json"
 
 # 编排序 = survey §3.3 v1+v2 顺序。section=manifest 板块键：
-#   · 九个 sheet 现在全部有板块归属（G4 收口 mapping 悬空）；GUI 绑定契约里的
-#     八个板块在 chain_manifest 的 `sections`，数据层独有的 `mapping` 在
+#   · 十个 sheet 现在全部有板块归属（G4 收口 mapping 悬空；export_result 2026-11-08
+#     接入，板块键 export_result 同样在 GUI 绑定契约的 sections 白名单里）；GUI 绑定
+#     契约的板块在 chain_manifest 的 `sections`，数据层独有的 `mapping` 在
 #     `excelOnlySections`，装载时并回内存副本（见 _load_manifest）。
 #   · 仍允许 None：表示「manifest 里没有这个板块」，此时不做板块预检、探针名直接
 #     取 PROBES 键（owner 仍是 mup_section_readiness，不新增抽象）。今天没有这种步。
@@ -427,8 +428,9 @@ class _WorkbookTables(dict):
 def parse_workbook(excel_path: Path) -> tuple[dict[str, list[dict]], list[str], list[Path]]:
     """读 workbook → (tables, warnings, base_dirs)。tables 见 _WorkbookTables。
 
-    只认 9 个已知 sheet 名；表头行归一后与 SHEET_COLUMNS 对齐，数据行转成
-    {列名: 值, _row: 行号}。相对路径列后续按 base_dirs（Excel 目录 → 仓库根）还原。
+    只认 SHEET_ORDER 里的 10 个已知 sheet 名；表头行归一后与 SHEET_COLUMNS 对齐，
+    数据行转成 {列名: 值, _row: 行号}。相对路径列后续按 base_dirs（Excel 目录 →
+    仓库根）还原。
     """
     try:
         import openpyxl
@@ -1245,6 +1247,21 @@ def _default_case_resolver(case_token: str,
     return mup_offline_export.resolve_case_prefix(case_token, vault_root)
 
 
+def _production_vault_root() -> Optional[Path]:
+    """生产 vault 根（只读解析，mup_weather_import._prod_vault_root 同款链）。
+
+    仅供 export 通道「--vault-root 不得指向生产 vault」守卫做路径比对，不做任何写
+    动作；解析不出（未装 MUP / 无 local_*）返回 None，守卫随之不拦——没有生产 vault
+    就不存在「指到它」这回事。
+    """
+    try:
+        import mup_paths  # 复用既有解析链（env → ini → 盘符探测），不缓存
+        base = mup_paths.vault_root(None) or mup_paths.newest_local(mup_paths.data_root())
+        return Path(base) if base else None
+    except Exception:  # noqa: BLE001 — 解析失败按「无生产 vault」处理，不拦正常导出
+        return None
+
+
 def _dry_run_export_check(job: dict) -> dict:
     """dry-run 的可导出性判据：.wrp 在场 + 命名/覆盖无冲突。只读 Vault，不落盘、不建目录。"""
     import mup_matrix_expander
@@ -1313,7 +1330,14 @@ def _default_export_runner(job: dict) -> dict:
 
 def _export_job_from_row(row: dict, default_site: Optional[str],
                          base_dirs: list[Path]) -> tuple[dict, Optional[str]]:
-    """行 → 导出 job + 静态错误（None=可执行）。只读行内事实，不触库、不触 Vault。"""
+    """行 → 导出 job + 静态错误（None=可执行）。只读行内事实，不触库、不触 Vault。
+
+    P3-R2（2026-11-08 复审）：name 净化不能只活在 validate_tables——本函数与
+    _run_export_result_step 被直调时（测试/上层编排的合法用法）同样要 fail-closed，
+    否则 "..\\..\\escape" 这类前缀会把五件套写出 output-dir（探针按同一拼接核验，
+    发现不了）。判据与 validate_tables 同款（不允许路径分隔符/盘符、Path(name).name
+    必须等于自身），对**生效名**（name 列缺省=解析令牌）再判一次。
+    """
     case_token = str(row.get("case") or row.get("site") or default_site or "").strip()
     output_dir = row.get("output-dir")
     errors: list[str] = []
@@ -1323,13 +1347,17 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
         errors.append("output-dir 缺失（五件套落盘目录）")
     if row.get("synthesis") in (None, ""):
         errors.append("synthesis 缺失")
+    name = str(row.get("name") or "").strip() or case_token
+    if Path(name).name != name or any(ch in name for ch in ("/", "\\", ":")):
+        errors.append("name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
+                      "防止五件套写出 output-dir）".format(name))
     if errors:
         return {}, "；".join(errors)
     context = row.get("context")
     return {
         "case_token": case_token,
         "synthesis": row["synthesis"],
-        "name": str(row.get("name") or "").strip() or case_token,
+        "name": name,
         "output_dir": str(_resolve_output_path(str(output_dir), base_dirs)),
         "context_path": str(_resolve_path(str(context), base_dirs)) if context else None,
         "overwrite": bool(row.get("overwrite")),
@@ -1342,7 +1370,8 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                             vault_root: Optional[str], reader: Callable,
                             output_probe: str, call_index: int,
                             export_runner: Optional[Callable],
-                            case_resolver: Optional[Callable]) -> list[dict]:
+                            case_resolver: Optional[Callable],
+                            allow_production_vault_readonly: bool = False) -> list[dict]:
     """export_result 步的专用执行分支：填好 step，返回 rollback_plan 追加段。
 
     每行=一次导出：身份解析 fail-closed（resolve_case_prefix，不给唯一 Case 兜底）→
@@ -1354,6 +1383,24 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
     runner = export_runner or _default_export_runner
     resolver = case_resolver or _default_case_resolver
     rollback_entries: list[dict] = []
+    # P3-9（2026-11-08 复审）：--vault-root 的帮助文案写着「不得指向生产 vault」，但
+    # 此前只有 weather 的写通道有同款守卫（mup_weather_import 内），export 只读通道
+    # 无任何代码兜——副本 vault 场景会把「读错源」静默落到生产 vault。与 weather 同款
+    # resolve 后比对；命中即 fail-closed 拒跑本步（dry-run 同拒），确需只读导出时
+    # 显式给 --allow-production-vault-readonly。
+    if vault_root and not allow_production_vault_readonly:
+        prod_root = _production_vault_root()
+        try:
+            same = bool(prod_root) and Path(vault_root).resolve() == prod_root.resolve()
+        except OSError:  # pragma: no cover — 路径非法/盘不可达，按「不是生产 vault」放行
+            same = False
+        if same:
+            step["status"] = "failed"
+            step["reason"] = (
+                "--vault-root={!r} 指向生产 vault（{}）：export 通道拒绝读生产源；"
+                "如确需只读导出，请显式加 --allow-production-vault-readonly".format(
+                    vault_root, prod_root))
+            return rollback_entries
     for offset, row in enumerate(rows):
         order = call_index + offset + 1
         where = "export_result 第 {} 行".format(row["_row"])
@@ -1432,11 +1479,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               query_rows: Optional[Callable] = None,
               runner: Optional[Callable] = None,
               export_runner: Optional[Callable] = None,
-              case_resolver: Optional[Callable] = None) -> dict:
+              case_resolver: Optional[Callable] = None,
+              allow_production_vault_readonly: bool = False) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     export_runner / case_resolver（2026-11-08）：export_result 步的执行与解析通道，
     生产实现见 _default_export_runner / _default_case_resolver，测试可注入替身。
+    allow_production_vault_readonly（P3-9）：显式允许 export 步的 --vault-root 指向
+    生产 vault（只读导出；缺省拒，fail-closed）。
     """
     mode = "apply" if apply else "dry-run"
     tables, parse_warnings, base_dirs = parse_workbook(excel_path)
@@ -1532,7 +1582,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 step, rows, db=db, apply=apply, default_site=default_site,
                 base_dirs=base_dirs, vault_root=vault_root, reader=reader,
                 output_probe=output_probe, call_index=call_index,
-                export_runner=export_runner, case_resolver=case_resolver))
+                export_runner=export_runner, case_resolver=case_resolver,
+                allow_production_vault_readonly=allow_production_vault_readonly))
             call_index += len(rows)
             steps.append(step)
             if step["status"] == "ok":
@@ -1911,6 +1962,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "同样吃生产库硬拒 + 白名单守卫")
     parser.add_argument("--vault-root", help="副本 vault 根（weather/terrain-tif 与 "
                                              "export_result 的 .wrp 发现同源；不得指向生产 vault）")
+    parser.add_argument("--allow-production-vault-readonly", action="store_true",
+                        help="export_result 专用：显式允许 --vault-root 指向生产 vault"
+                             "（导出只读；缺省 fail-closed 拒跑本步，防副本场景读错源）")
     parser.add_argument("--mup-dir", help="MUP 安装目录（weather 的 C# 宿主定位）")
     parser.add_argument("--out-dir", help="manifest 与各步 plan/rollback 产物目录")
     parser.add_argument("--json", action="store_true",
@@ -1943,7 +1997,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         report = run_chain(excel_path, db, apply=args.apply, out_dir=out_dir,
-                           vault_root=args.vault_root, mup_dir=args.mup_dir)
+                           vault_root=args.vault_root, mup_dir=args.mup_dir,
+                           allow_production_vault_readonly=args.allow_production_vault_readonly)
     except BuildError as exc:
         print("[FAIL] {}".format(exc))
         return EXIT_INPUT

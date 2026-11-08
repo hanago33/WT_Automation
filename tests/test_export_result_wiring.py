@@ -6,7 +6,7 @@
 文件面探针（export_result_outputs）是唯一吃真实磁盘的部分：交付件由测试按
 mup_offline_export.build_output_names 的同一命名口径写到 tmp_path。
 
-覆盖（任务 F 验收面）：
+覆盖（任务 F 验收面 + 2026-11-08 P3 收尾）：
   · 有 .wrp（runner 落盘五件套+manifest）→ 步 ok、写后探针 ready、报告 ok；
   · 无 .wrp（runner 回失败）→ 步 failed 停链，**不得 ok**，且不产生 rollback gap；
   · Case 解析不到 → fail-closed，导出通道一次都不被调；
@@ -15,8 +15,13 @@ mup_offline_export.build_output_names 的同一命名口径写到 tmp_path。
   · schema/校验边界：synthesis/output-dir 必填、context 文件存在性、output-dir 被文件占用、
     Case 身份无从解析；
   · 回滚面：export 零库写 ⇒ rollback_plan 记 no_db_writes 段，rollback_sequence 跳过、
-    不算 gap。
+    不算 gap；
+  · P3-R1 写后探针 unknown 的 step.reason 留痕；P3-R2 name 净化在 _export_job_from_row
+    直调面同样生效；P3-4 探针走公开 sha256_file、角色集合漂移显式 missing；
+    P3-7 export_case 中途失败回删本次新建产物；P3-8 覆盖冲突集含 manifest；
+    P3-9 --vault-root 指向生产 vault 时 export 步 fail-closed。
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -24,6 +29,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -147,6 +153,35 @@ def _failing_runner(calls, message):
     return _runner
 
 
+class _StubWrp:
+    """export_case 门禁桩（P3-7 用）：不读真实 Vault，渲染面给固定小载荷。"""
+
+    def wind_turbine_labels(self):
+        return ["W1"]
+
+    def render_gui_text(self, labels):
+        return "FREQ,PAYLOAD\n"
+
+    def render_turbulence_gui_text(self, labels):
+        return "TURB,PAYLOAD\n"
+
+    def render_production_gui_text(self, labels, kind="with_wake"):
+        return "PROD,PAYLOAD\n"
+
+
+class _StubGateReport:
+    """三道门全过的假 verify_artifact 报告（identity/format ok，freshness 不评）。"""
+
+    identity_ok = True
+    format_ok = True
+    freshness_checked = False
+    freshness_ok = True
+    reasons: list = []
+
+    def to_dict(self):
+        return {"stub": True}
+
+
 def _run(workbook: Path, *, apply=True, export_runner=None, case_resolver=None,
          query_rows=None):
     calls: list = []
@@ -242,6 +277,37 @@ class TestFileProbeRegistry(unittest.TestCase):
         self.assertIn("manifest.case", results[0]["boundary"])
         params["case"] = GUID
         results = sr.run_probe(None, None, "export_result_outputs", None, params=params)
+        self.assertEqual(results[0]["status"], sr.STATUS_READY, results[0]["boundary"])
+
+    def test_role_set_drift_is_missing_not_silent_unknown(self):
+        """P3-4：build_output_names 角色集合漂移 → 显式 missing（fail-closed），
+        不再被 run_probe 兜成 unknown 放行，也不得误报 ready。"""
+        out = Path(tempfile.mkdtemp())
+        _write_deliverables(out, "DEMO (1)", 2)
+        real_build = moe.build_output_names
+
+        def _drifted(name, synthesis):
+            names = dict(real_build(name, synthesis))
+            names.pop("synthesis")  # 模拟命名规则丢掉一个角色
+            return names
+
+        with mock.patch.object(moe, "build_output_names", _drifted):
+            results = sr.run_probe(None, None, "export_result_outputs", None,
+                                   params={"output_dir": str(out), "name": "DEMO (1)",
+                                           "synthesis": 2})
+        self.assertEqual(results[0]["status"], sr.STATUS_MISSING, results[0]["boundary"])
+        self.assertIn("role=synthesis", results[0]["boundary"])
+        self.assertIn("漂移", results[0]["boundary"])
+
+    def test_probe_verifies_digests_through_public_face(self):
+        """P3-4：sha256 对账走公开 sha256_file——若探针仍依赖私有 _sha256，把它换成
+        假摘要桩后对账必然漂移（missing），本用例即红。"""
+        out = Path(tempfile.mkdtemp())
+        _write_deliverables(out, "DEMO (1)", 2)
+        with mock.patch.object(moe, "_sha256", lambda *a, **k: "deadbeef" * 8):
+            results = sr.run_probe(None, None, "export_result_outputs", None,
+                                   params={"output_dir": str(out), "name": "DEMO (1)",
+                                           "synthesis": 2})
         self.assertEqual(results[0]["status"], sr.STATUS_READY, results[0]["boundary"])
 
 
@@ -582,6 +648,119 @@ class TestExportResultStep(unittest.TestCase):
         step = next(s for s in report["steps"] if s["sheet"] == "export-result")
         self.assertEqual(step["status"], "ok", step.get("reason"))
 
+    def test_probe_unknown_keeps_step_ok_and_persists_reason(self):
+        """P3-R1（M10 回归锁）：写后探针 unknown → 步仍 ok，但 step.reason 必须留痕
+        （此前只记在 calls[].probe_unknown，报告顶层看不见）。"""
+        calls: list = []
+        path = self._book()
+        real_run_probe = sr.run_probe
+
+        def _force_unknown(query_rows, db, name, site_name=None, params=None):
+            hits = real_run_probe(query_rows, db, name, site_name, params)
+            for hit in hits:
+                if hit["probe"] == "export_result_outputs":
+                    hit["status"] = sr.STATUS_UNKNOWN
+                    hit["boundary"] = "（桩）文件探针判不了"
+            return hits
+
+        with mock.patch.object(sr, "run_probe", _force_unknown):
+            report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                                  out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
+                                  runner=_interface_runner([]),
+                                  export_runner=_deliverable_runner(calls),
+                                  case_resolver=_fixed_resolver())
+        self.assertTrue(report["ok"], report["stopped"])
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "ok")
+        self.assertIn("写后探针 unknown", step.get("reason", ""), "unknown 不拦但必须留痕")
+        self.assertIn("（桩）文件探针判不了", step.get("reason", ""))
+
+    def test_direct_step_rejects_path_like_name_before_resolver(self):
+        """P3-R2：直调 _run_export_result_step 时坏 name 也在解析/导出通道前 fail-closed
+        （validate_tables 的净化拦不到直调面，_export_job_from_row 必须再判一次）。"""
+        step = {"sheet": "export-result", "section": "export_result", "rows": 1,
+                "status": "pending", "calls": [], "probes": {}}
+        row = {"case": GUID, "site": None, "synthesis": 2, "_row": 2,
+               "output-dir": str(Path(tempfile.mkdtemp()) / "out"),
+               "name": "..\\..\\escape", "context": None, "overwrite": None}
+        hits: list = []
+        entries = eb._run_export_result_step(
+            step, [row], db="MUPLocalDb_x_verify", apply=True, default_site=None,
+            base_dirs=[Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())],
+            vault_root=None, reader=_fake_rows(1),
+            output_probe="export_result_outputs", call_index=0,
+            export_runner=lambda job: (hits.append(("runner", job)) or {"ok": True}),
+            case_resolver=lambda token, vault:
+                (hits.append(("resolver", token)) or (GUID, "stub")))
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("文件名前缀", step["reason"])
+        self.assertEqual(entries, [])
+        self.assertEqual(hits, [], "name 静态错误不得触解析/导出通道")
+
+    def test_vault_root_at_production_vault_is_refused(self):
+        """P3-9：--vault-root 指向生产 vault → export 步 fail-closed（apply/dry-run 同拒），
+        解析/导出通道零调用。"""
+        prod = Path(tempfile.mkdtemp()) / "prod_vault"
+        (prod / "SYNTHESIS_FILES").mkdir(parents=True)
+        for apply in (True, False):
+            with self.subTest(apply=apply):
+                calls: list = []
+                row = _export_row(case=GUID, synthesis=2,
+                                  **{"output-dir": str(Path(tempfile.mkdtemp()) / "out")})
+                path = _write_book({"site": [SAMPLE_SITE], "export_result": [row]})
+                with mock.patch.object(eb, "_production_vault_root", return_value=prod):
+                    report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=apply,
+                                          out_dir=Path(tempfile.mkdtemp()),
+                                          vault_root=str(prod), query_rows=_fake_rows(1),
+                                          runner=_interface_runner([]),
+                                          export_runner=_deliverable_runner(calls),
+                                          case_resolver=_fixed_resolver())
+                self.assertFalse(report["ok"])
+                step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+                self.assertEqual(step["status"], "failed")
+                self.assertIn("生产 vault", step["reason"])
+                self.assertIn("--allow-production-vault-readonly", step["reason"])
+                self.assertEqual(calls, [], "守卫命中时解析/导出通道都不该被调")
+
+    def test_allow_production_vault_readonly_flag_restores_export(self):
+        """P3-9 对照：显式 allow_production_vault_readonly=True → 只读导出照常放行。"""
+        calls: list = []
+        prod = Path(tempfile.mkdtemp()) / "prod_vault"
+        (prod / "SYNTHESIS_FILES").mkdir(parents=True)
+        row = _export_row(case=GUID, synthesis=2,
+                          **{"output-dir": str(Path(tempfile.mkdtemp()) / "out")})
+        path = _write_book({"site": [SAMPLE_SITE], "export_result": [row]})
+        with mock.patch.object(eb, "_production_vault_root", return_value=prod):
+            report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                                  out_dir=Path(tempfile.mkdtemp()), vault_root=str(prod),
+                                  query_rows=_fake_rows(1), runner=_interface_runner([]),
+                                  export_runner=_deliverable_runner(calls),
+                                  case_resolver=_fixed_resolver(),
+                                  allow_production_vault_readonly=True)
+        self.assertTrue(report["ok"], report["stopped"])
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "ok", step.get("reason"))
+        self.assertEqual(len(calls), 1)
+
+    def test_dry_run_flags_manifest_only_leftover(self):
+        """P3-8：输出目录只剩旧 manifest 时，dry-run 预检也要报「apply 将被拒绝」
+        （apply 侧同款判据见 TestExportCaseFailClosed）。"""
+        vault = self._fake_vault(Path(tempfile.mkdtemp()))
+        out_dir = Path(tempfile.mkdtemp()) / "04-WT输出"
+        out_dir.mkdir(parents=True)
+        (out_dir / moe.build_output_names(GUID, 2)["manifest"]).write_text(
+            '{"stale": true}', encoding="utf-8")
+        row = _export_row(case=GUID, synthesis=2, **{"output-dir": str(out_dir)})
+        path = _write_book({"site": [SAMPLE_SITE], "export_result": [row]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()), vault_root=str(vault),
+                              query_rows=_fake_rows(1), runner=_interface_runner([]),
+                              export_runner=None, case_resolver=_fixed_resolver())
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("apply 将被拒绝", step["reason"])
+        self.assertIn("offline_manifest", step["reason"])
+
 
 class TestExportSchemaAndValidation(unittest.TestCase):
     """schema/静态校验边界：缺列、占用、context 文件、身份无从解析。"""
@@ -659,11 +838,120 @@ class TestExportSchemaAndValidation(unittest.TestCase):
             self.assertTrue([e for e in errors if "name" in e and "文件名前缀" in e],
                             (bad, errors))
 
+    def test_direct_job_build_rejects_path_like_name(self):
+        """P3-R2：name 净化下沉到 _export_job_from_row——直调（不经 validate_tables）
+        也 fail-closed，判据同款；正常名与缺省名（=解析令牌）不受影响。"""
+        base_dirs = [Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())]
+        # 判据与 validate_tables 同款：路径分隔符/盘符 + Path(name).name != name。
+        # 裸 "." / ".." 是合法文件名前缀（产物如 .._WRA2_….txt，不出目录），不拦。
+        for bad in ("..\\..\\escape", "a/b", "C:evil"):
+            row = {"case": GUID, "site": None, "synthesis": 2, "_row": 2,
+                   "output-dir": str(Path(tempfile.mkdtemp()) / "out"),
+                   "name": bad, "context": None, "overwrite": None}
+            job, err = eb._export_job_from_row(row, None, base_dirs)
+            self.assertEqual(job, {}, bad)
+            self.assertIn("文件名前缀", err or "", bad)
+        row = {"case": GUID, "site": None, "synthesis": 2, "_row": 2,
+               "output-dir": str(Path(tempfile.mkdtemp()) / "out"),
+               "name": None, "context": None, "overwrite": None}
+        job, err = eb._export_job_from_row(row, None, base_dirs)
+        self.assertIsNone(err)
+        self.assertEqual(job["name"], GUID)
+
     def _validate_with_rows(self, sheets, query_rows):
         path = _write_book(sheets)
         tables, _, base_dirs = eb.parse_workbook(path)
         return eb.validate_tables(tables, base_dirs, query_rows=query_rows,
                                   db="MUPLocalDb_x_verify")
+
+
+class TestExportCaseFailClosed(unittest.TestCase):
+    """P3-7/P3-8：mup_offline_export.export_case 本体的覆盖冲突集与失败回删语义。
+
+    .wrp 解析与门禁全部打桩（expander.open_wrp / verify_artifact → 桩），不读真实
+    Vault；构表阶段（excel.export_case）行为按用例注入。覆盖冲突用例无需打桩：
+    冲突检查先于 .wrp 解析，junk .wrp 就够用。
+    """
+
+    def _junk_wrp(self, root: Path) -> Path:
+        wrp = root / "junk_synthesis_2.wrp"
+        wrp.write_bytes(b"NOT-A-REAL-WRP")
+        return wrp
+
+    def _stub_core(self, excel_side_effect=None):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(moe.expander, "open_wrp",
+                                              return_value=_StubWrp()))
+        stack.enter_context(mock.patch.object(moe.expander, "verify_artifact",
+                                              return_value=_StubGateReport()))
+        stack.enter_context(mock.patch.object(moe.excel, "export_case",
+                                              side_effect=excel_side_effect))
+        return stack
+
+    def test_manifest_only_leftover_blocks_without_overwrite(self):
+        """P3-8：冲突集含 manifest 本身——只有旧 manifest 的目录不得被静默覆盖。"""
+        out = Path(tempfile.mkdtemp())
+        old_manifest = out / moe.build_output_names("X", 2)["manifest"]
+        old_manifest.write_text('{"old": true}', encoding="utf-8")
+        with self.assertRaises(moe.OfflineExportError) as cm:
+            moe.export_case(out, wrp_path=self._junk_wrp(Path(tempfile.mkdtemp())),
+                            synthesis=2, name="X")
+        self.assertIn("refusing to overwrite", str(cm.exception))
+        self.assertIn(old_manifest.name, str(cm.exception))
+        self.assertEqual(old_manifest.read_text(encoding="utf-8"), '{"old": true}')
+
+    def test_overwrite_flag_gets_past_conflicts_to_wrp_gate(self):
+        """P3-8 对照：overwrite=true 不再被冲突集拦（走到 .wrp 解析才失败）。"""
+        out = Path(tempfile.mkdtemp())
+        (out / moe.build_output_names("X", 2)["manifest"]).write_text('{"old": true}',
+                                                                     encoding="utf-8")
+        with self.assertRaises(Exception) as cm:
+            moe.export_case(out, wrp_path=self._junk_wrp(Path(tempfile.mkdtemp())),
+                            synthesis=2, name="X", overwrite=True)
+        self.assertNotIn("refusing to overwrite", str(cm.exception))
+
+    def test_excel_phase_failure_sweeps_this_run_files(self):
+        """P3-7：构表阶段抛错（synthesis 已写、IEC 没写）→ 本次新建产物全部回删，
+        输出目录不残留半套；错误消息如实带上原始异常与回删清单。"""
+        out = Path(tempfile.mkdtemp()) / "out"
+
+        def _boom(wrp, ctx, out_dir, prefix):
+            (Path(out_dir) / (prefix + ".xlsx")).write_bytes(b"PARTIAL")
+            raise RuntimeError("构表阶段爆炸（注入）")
+
+        with self._stub_core(excel_side_effect=_boom):
+            with self.assertRaises(moe.OfflineExportError) as cm:
+                moe.export_case(out, wrp_path=self._junk_wrp(Path(tempfile.mkdtemp())),
+                                synthesis=2, name="X")
+        message = str(cm.exception)
+        self.assertIn("构表阶段爆炸", message)
+        self.assertIn("已回删本次新建产物", message)
+        self.assertEqual(sorted(p.name for p in out.iterdir()), [],
+                         "输出目录不得残留半套产物")
+
+    def test_sweep_never_touches_preexisting_files(self):
+        """P3-7：回删只针对本次新建——既有文件（含 overwrite=True 被覆盖的目标）不碰。"""
+        out = Path(tempfile.mkdtemp()) / "out"
+        out.mkdir(parents=True)
+        names = moe.build_output_names("X", 2)
+        old_note = out / "旧资料说明.txt"
+        old_note.write_text("keep me", encoding="utf-8")
+        old_freq = out / names["frequency"]
+        old_freq.write_text("OLD FREQ", encoding="utf-8")
+
+        def _boom(wrp, ctx, out_dir, prefix):
+            raise RuntimeError("构表阶段爆炸（注入）")
+
+        with self._stub_core(excel_side_effect=_boom):
+            with self.assertRaises(moe.OfflineExportError):
+                moe.export_case(out, wrp_path=self._junk_wrp(Path(tempfile.mkdtemp())),
+                                synthesis=2, name="X", overwrite=True)
+        self.assertEqual(old_note.read_text(encoding="utf-8"), "keep me")
+        self.assertTrue(old_freq.exists(), "被本次覆盖的既有目标不得回删")
+        self.assertFalse((out / names["turbulence"]).exists())
+        self.assertFalse((out / names["production"]).exists())
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         sorted(["旧资料说明.txt", names["frequency"]]))
 
 
 class TestExportRollbackFace(unittest.TestCase):
