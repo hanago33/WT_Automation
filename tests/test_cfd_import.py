@@ -642,7 +642,7 @@ class TestOutputsPlaceholderRows(unittest.TestCase):
     1 行 PostCFDOutputs，ExecutionStatus=0，与 CFD/ComputationObject 同事务同回滚。
 
     背景：MUP 实体构造函数创建任一 CFD 容器时硬编码带这两行；GUI 页面加载对
-    Outputs.ExecutionStatus 无 null 防护，缺行 = NRE = 列表全空 + 全局错误弹窗。
+    Outputs.ExecutionStatus 无 null 防护，缺行 = NRE = 列表全空（弹窗归因 UNKNOWN）。
     """
 
     def test_plan_pairs_each_cfd_with_two_outputs_guids(self):

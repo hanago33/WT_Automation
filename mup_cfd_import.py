@@ -43,10 +43,11 @@ H:\\Rea\\rea-main\\99_synthesis\\2026-11-04-mapping-cfd-datalayer-codex.md；金
   · **只建对象，不触发计算**：CFDOutputs/PostCFDOutputs 只写创建期占位行（每对象各 1 行，
     ExecutionStatus=0=Unknown，Mesh/Convergence/Date/Hour_Start/Duration/ErrorCode 全 NULL），
     绝不写计算结果 —— MUP 实体构造函数创建任一 CFD 容器时硬编码带这两行（缺行会让 CFD 页面
-    加载对 Outputs.ExecutionStatus 的无防护读取 NRE：列表全空 + 全局错误弹窗，2026-11-08
-    复盘 §1.3/§2）；而 ExecutionStatus 1/2、摘要文本、时长与 ErrorCode 都是真实网格/CFD
-    计算的产物，伪造会让 GUI 把「没算过」的对象显示成「算完了」。不写 CFDInputFiles /
-    CFDResultFiles / Files，不启动 DASSolver。
+    加载对 Outputs.ExecutionStatus 的无防护读取 NRE：列表全空（`AllDatas.Clear()` 之后强制
+    求值）；弹窗归因 UNKNOWN —— `Postload` 的 ContinueWith(OnlyOnFaulted|OnlyOnCanceled)
+    吞掉异常，全局处理器不可达，见 2026-11-08 复审 §1.4）；而 ExecutionStatus 1/2、摘要文本、
+    时长与 ErrorCode 都是真实网格/CFD 计算的产物，伪造会让 GUI 把「没算过」的对象显示成
+    「算完了」。不写 CFDInputFiles / CFDResultFiles / Files，不启动 DASSolver。
   · 单事务 + 回滚脚本 + 写后校验（含库内 blob 的 SHA-256 比对）。
   · blob 构建的工作目录每次调用独占（out_dir/mup_cfd_import/<pid>-<uuid>），并发之间不共享。
   · 读变长值只走带 DATALENGTH 断言的定宽通道（见 mup_weather_import 读通道注释）。
@@ -524,6 +525,8 @@ class CfdPlan:
             "atlas_rows": len(self.atlas_rows),
             "atlas_cfd_ids": [a["atlas_cfd_id"] for a in self.atlas_rows],
             "atlas_computation_ids": [a["atlas_computation_id"] for a in self.atlas_rows],
+            "atlas_outputs_ids": [a["outputs_id"] for a in self.atlas_rows],
+            "atlas_post_outputs_ids": [a["post_outputs_id"] for a in self.atlas_rows],
             "computation_ids": [r["computation_id"] for r in self.rows],
             "cfd_ids": [r["cfd_id"] for r in self.rows],
             "outputs_ids": [r["outputs_id"] for r in self.rows],
@@ -1364,7 +1367,7 @@ def _outputs_sql(cfd_id: str, row: dict) -> list[str]:
     MUP 实体构造函数创建任一 CFD 容器时硬编码 new MTDCFDOutputs/MTDPostCFDOutputs
     （ExecutionStatus=0=Unknown，ProcessStatusEnum：Unknown=0/Running=1/Executed=2）；
     GUI 的 CFD 页面加载对 Outputs.ExecutionStatus 无 null 防护，缺行 = NRE = 列表全空
-    + 全局错误弹窗。这里只复刻「创建即有」：其余列全 NULL，绝不写计算结果 ——
+    （弹窗归因 UNKNOWN，见模块红线）。这里只复刻「创建即有」：其余列全 NULL，绝不写计算结果 ——
     ExecutionStatus 1/2、Mesh/Convergence 摘要、Date/Hour_Start/Duration、ErrorCode
     是真实网格/CFD 计算的产物，伪造会让 GUI 把「没算过」的对象显示成「算完了」。
     """

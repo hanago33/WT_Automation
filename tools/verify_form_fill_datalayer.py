@@ -13,10 +13,12 @@
   * 生产库 MUPLocalDb 严格只读：只做 `SELECT` 与 `BACKUP DATABASE … WITH COPY_ONLY`。
     COPY_ONLY 不截断日志、不改用户表；备份历史只落 msdb。
   * 写目标必须以 `_verify`/`_test`/`_sandbox` 结尾（`mw.apply_ok`），否则拒绝启动。
-  * 不启动 MUP GUI、不触 HASP/许可、不提交 HPC/solver、不写 CFDOutputs/PostCFDOutputs/
-    CFDResultFiles/WRAnalysisResultFiles（那些是计算进程的事）。综合对象的 WROutputs
-    初始行由综合写者写入（ExecutionStatus=0 的未计算态），本脚本只校验恰 1 行、不再
-    把它当计算侧结果表。
+  * 不启动 MUP GUI、不触 HASP/许可、不提交 HPC/solver、不写计算侧结果。CFD 写者只在
+    创建期写入 CFDOutputs/PostCFDOutputs 占位行（每对象恰 1+1 行、ExecutionStatus=0、
+    其余结果列为 NULL），本脚本校验该不变量而不再把两表当「结果零增量」表；
+    CFDResultFiles/WRAnalysisResultFiles 等计算产物表仍必须零增量。综合对象的
+    WROutputs 初始行由综合写者写入（ExecutionStatus=0 的未计算态），本脚本只校验
+    恰 1 行、不再把它当计算侧结果表。
   * 不修改 flow JSON、不修改两个接口的实现。
   * 结构化报告只含 checks/artifacts：GUI/算验轮的事实不进本脚本报告。
 
@@ -64,8 +66,10 @@ PROD_DB = "MUPLocalDb"
 LOCALDB = r"(localdb)\Meteodyn"
 
 # 计算侧结果表：本脚本一条都不许写，行数必须与基线一致
-# （WROutputs 不在其中：新建综合的 ExecutionStatus=0 初始行是对象侧写入，不是计算结果）
-RESULT_TABLES = ("CFDOutputs", "PostCFDOutputs", "CFDResultFiles", "CFDInputFiles",
+# （WROutputs 不在其中：新建综合的 ExecutionStatus=0 初始行是对象侧写入，不是计算结果；
+#   CFDOutputs/PostCFDOutputs 也不在其中：2026-11-08 起 CFD 写者同事务写创建期占位行，
+#   由下方「占位行不变量」逐对象校验，而不是按表零增量校验）
+RESULT_TABLES = ("CFDResultFiles", "CFDInputFiles",
                  "WRAnalysisResultFiles", "WindResourceMaps", "Files")
 # 综合对象的附属表族（克隆保真按这些逐表比对）
 # (表, 按综合 Id 计数的 SQL 条件)。WRAAnalysisClimatologyConfiguration 本身没有
@@ -236,6 +240,34 @@ def main(argv: list[str] | None = None) -> int:
     if not applied.ok:
         log("[FAIL] CFD 写入失败，后续断言无意义: " + applied.message)
         return 1
+
+    # 2b) 创建期占位行不变量（2026-11-08 CFD UI 复盘 §4.2）：逐对象恰 1+1 行、Id 匹配计划、
+    # ExecutionStatus=0、其余结果列全 NULL。两表不参与步骤 5 的「结果表零增量」对账。
+    cfd_plan = applied.data.get("plan") or {}
+    cfd_ids = cfd_plan.get("cfd_ids") or []
+    out_ids = cfd_plan.get("outputs_ids") or []
+    post_ids = cfd_plan.get("post_outputs_ids") or []
+    check("计划携带每个 CFD 的占位行 GUID 对",
+          len(cfd_ids) == len(out_ids) == len(post_ids) == len(directions),
+          "cfd=%d outputs=%d post=%d directions=%d"
+          % (len(cfd_ids), len(out_ids), len(post_ids), len(directions)))
+    out_null = ("Mesh IS NULL AND Convergence IS NULL AND Date IS NULL AND Hour_Start IS NULL "
+                "AND Global_Duration IS NULL AND Computation_Duration IS NULL "
+                "AND ErrorCode IS NULL AND AutoConvergenceStep IS NULL")
+    post_null = ("Date IS NULL AND Hour_Start IS NULL AND Global_Duration IS NULL "
+                 "AND Computation_Duration IS NULL AND ErrorCode IS NULL")
+    for cfd_id, out_id, post_id in zip(cfd_ids, out_ids, post_ids):
+        out_n = count(args.copy_db,
+                      "SELECT COUNT(*) FROM dbo.CFDOutputs WHERE CFD_Id=%s AND Id=%s "
+                      "AND ExecutionStatus=0 AND %s;"
+                      % (mw._sql_literal(cfd_id), mw._sql_literal(out_id), out_null))
+        post_n = count(args.copy_db,
+                       "SELECT COUNT(*) FROM dbo.PostCFDOutputs WHERE CFD_Id=%s AND Id=%s "
+                       "AND ExecutionStatus=0 AND %s;"
+                       % (mw._sql_literal(cfd_id), mw._sql_literal(post_id), post_null))
+        check("CFD %s 恰 1+1 行创建期占位行（status=0，结果列全 NULL）" % cfd_id[:8],
+              out_n == 1 and post_n == 1,
+              "CFDOutputs=%d PostCFDOutputs=%d" % (out_n, post_n))
 
     # 3) 克隆综合5 建综合6
     syn_spec = synth.SynthesisSpec(site=args.site, case=args.case, name=args.name,

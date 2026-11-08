@@ -8143,7 +8143,8 @@ class LauncherApp:
           · 风向留空 = 按气象风频矩阵自动取非零扇区；稳定度留空 = 表单默认；
           · 迭代/线程/收敛阈值留空 = 沿用快照默认，给了就覆盖对应 DAS_ 键；
             迭代与核数按整数解释，非整数（含 0 与 1.5）在 GUI 就弹回，接口 validate 同口径；
-          · Atlas 不勾（本库 CFDAtlas 0 行、无金样），也不提交 HPC/本地求解、不写 CFDOutputs；
+          · Atlas 不勾（本库 CFDAtlas 0 行、无金样），也不提交 HPC/本地求解、不写计算结果
+            （CFDOutputs/PostCFDOutputs 仅创建期占位行，ExecutionStatus=0）；
           · (风向, 稳定度) 与既有对象重复会拒（exit 6）并给出 clash 明细。
         """
         try:
@@ -8235,7 +8236,8 @@ class LauncherApp:
                 "askyesno", label,
                 "将向副本库 {} 新建 CFD 计算对象：\n站点 {} / 工况 {}\n风向 {} / 稳定度 {}\n"
                 "覆盖的表单键：{}\n\n"
-                "红线：只建 CFD 对象与参数快照，绝不提交 HPC/本地求解、绝不写 CFDOutputs、"
+                "红线：只建 CFD 对象与参数快照，绝不提交 HPC/本地求解、不写计算结果"
+                "（CFDOutputs/PostCFDOutputs 仅创建期占位行，ExecutionStatus=0）、"
                 "不启动 MUP。与既有 (风向, 稳定度) 重复会被拒（exit 6）。\n"
                 "前置：需已有地形/绘图/元素/气象，否则 exit 7。\n继续？".format(
                     db, site, case.strip() or "（单工况自动取）", summary,

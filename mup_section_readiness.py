@@ -289,8 +289,9 @@ PROBES = {
 
     # Outputs 不变量探针（2026-11-08 CFD UI 复盘 §4.2）：MUP 实体构造函数创建任一 CFD
     # 容器时硬编码带 CFDOutputs/PostCFDOutputs 行（ExecutionStatus=0=Unknown），GUI 的
-    # CFD 页面加载对 Outputs.ExecutionStatus 无 null 防护，缺行 = NRE = 列表全空 +
-    # 全局错误弹窗。写者= mup_cfd_import（同事务占位行，2026-11-08 起每个对象四行组）。
+    # CFD 页面加载对 Outputs.ExecutionStatus 无 null 防护，缺行 = NRE = 列表全空（弹窗
+    # 归因 UNKNOWN，见 2026-11-08 复审 §1.4）。写者= mup_cfd_import（同事务占位行，
+    # 2026-11-08 起每个对象四行组）。
     # 计数语义（与既有「count>0=ready」映射相容的全有全无指示位）：
     #   count=1 → 站点有 CFD 对象，且每一个都满足不变量（恰 1+1 行、ExecutionStatus=0）；
     #   count=0 → 站点无 CFD 对象，或有任一对象缺行/多行/ExecutionStatus≠0 → fail-closed。
