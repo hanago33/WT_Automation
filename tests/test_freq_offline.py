@@ -116,6 +116,12 @@ def test_compute_speeds_number():
     assert compute_speeds_number(27.1) == 28
     # 上限截断
     assert compute_speeds_number(55.0, speed_max=40.0) == 40
+    # 复审 P3-1：整数边界按 C# Single (conv.r4) 判断，不再用 1e-5 容差——
+    # 22.000002 折成 float32 后仍略大于 22，C# 会 +1；11.0000001 折成 11.0，恰好相等不 +1。
+    assert compute_speeds_number(22.000002) == 23
+    assert compute_speeds_number(11.0000001) == 11
+    assert compute_speeds_number(40.0) == 40
+    assert compute_speeds_number(40.000002) == 40
 
 
 def test_compute_frequency_row_sum_and_percentages():
@@ -165,6 +171,12 @@ def test_speed_max_capping():
     assert res.speeds_number == 40
     # 45.0 和 60.0 都被计入第 40 箱
     assert res.matrix_counts[(40.0, 0.0)] == 2
+    # 复审 P2-2：截断样本数必须显式暴露给调用方（C# 真实行为仍是 UNKNOWN）
+    assert res.capped_count == 2
+
+    # 未超上限时 capped_count 为 0
+    res_ok = compute_frequency([10.0, 39.9], [0.0, 0.0], speed_max=40.0)
+    assert res_ok.capped_count == 0
 
 
 def test_invalid_and_nan_inputs():
@@ -172,12 +184,20 @@ def test_invalid_and_nan_inputs():
     with pytest.raises(FreqOfflineError, match="长度不一致"):
         compute_frequency([1.0, 2.0], [0.0])
 
-    with pytest.raises(FreqOfflineError, match="空值或 NaN"):
+    with pytest.raises(FreqOfflineError, match="空值或 NaN/Inf"):
         compute_frequency([1.0, float("nan")], [0.0, 22.5], skip_invalid=False)
+
+    # 复审 P2-3：Inf 必须与 NaN 同等 fail-closed（此前会静默塌缩成 1 箱）
+    with pytest.raises(FreqOfflineError, match="空值或 NaN/Inf"):
+        compute_frequency([1.0, float("inf")], [0.0, 22.5], skip_invalid=False)
+    with pytest.raises(FreqOfflineError, match="空值或 NaN/Inf"):
+        compute_frequency([1.0, 2.0], [0.0, float("-inf")], skip_invalid=False)
 
     # 启用 skip_invalid
     res = compute_frequency([1.0, float("nan")], [0.0, 22.5], skip_invalid=True)
     assert res.total_count == 1
+    res_inf = compute_frequency([1.0, float("inf")], [0.0, 22.5], skip_invalid=True)
+    assert res_inf.total_count == 1
 
     with pytest.raises(FreqOfflineError, match="有效样本"):
         compute_frequency([float("nan")], [0.0], skip_invalid=True)
@@ -218,7 +238,9 @@ def test_gold_testmeso_byte_exact():
     assert res.total_count == 51961
 
     with tempfile.TemporaryDirectory(prefix="test_meso_offline_") as tmp_dir:
-        freq_path, pct_path = serialize_offline_frequency(res, tmp_dir, locale_lcid=2052)
+        # 复审 P2-1：fixture 直接取自生产库 blob（Locale=30724），必须用 30724 序列化，
+        # 此前用 2052 本地重生成的产物充当金样，属来源性错误。
+        freq_path, pct_path = serialize_offline_frequency(res, tmp_dir, locale_lcid=30724)
         gen_freq = freq_path.read_bytes()
         gen_pct = pct_path.read_bytes()
 

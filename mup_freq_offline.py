@@ -114,9 +114,15 @@ def compute_speeds_number(
     if not math.isfinite(max_speed) or max_speed <= 0.0:
         return 1
 
-    capped_speed = min(max_speed, speed_max)
-    num = int(capped_speed / speed_step)
-    if num == 0 or (float(num) * speed_step < capped_speed and abs(float(num) * speed_step - capped_speed) > TOLERANCE):
+    # 复审 P3-1：IL 里没有 1e-5 容差；C# 侧 maxSpeed/speedStep 是 Single，先按
+    # conv.r4 折成 float32 再判，才能在整数边界上与 C# 对齐：
+    #   22.000002  → f32 22.000001907 → floor 22，22 < max ⇒ +1 = 23（C# 同）
+    #   11.0000001 → f32 11.0         → floor 11，11 == max ⇒ 不 +1 = 11（C# 同）
+    # 金样最大风速 22.4/27.1 不受影响（已有双金样字节回归锁）。
+    step_f32 = _f32(speed_step)
+    capped_speed = _f32(min(max_speed, speed_max))
+    num = int(capped_speed / step_f32)
+    if num == 0 or _f32(float(num) * step_f32) < capped_speed:
         num += 1
 
     max_num = int(speed_max / speed_step)
@@ -141,6 +147,9 @@ class FreqResult:
     frequencies: dict[tuple[float, float], float]  # (speed, direction) -> frequency (‰)
     dir_counts: dict[float, int] = field(default_factory=dict)
     matrix_counts: dict[tuple[float, float], int] = field(default_factory=dict)
+    # 复审 P2-2：风速超过 speed_max*step 的样本数（当前实现归入最高箱）。
+    # C# 对 >40 m/s 的真实处理仍是 UNKNOWN；调用方应据此发告警，避免静默错数据。
+    capped_count: int = 0
 
     def to_powershell_payload(self) -> dict[str, Any]:
         """生成传递给 tools/mup_freq.ps1 的结构化 JSON 载荷。
@@ -205,10 +214,13 @@ def compute_frequency(
 
     clean_samples: list[tuple[float, float]] = []
     for idx, (s, d) in enumerate(zip(speeds, directions)):
-        if s is None or d is None or math.isnan(s) or math.isnan(d):
+        # 复审 P2-3：NaN 与 ±Inf 都按「非有限值」同等 fail-closed。此前只查
+        # math.isnan，Inf 会绕过校验、被 compute_speeds_number 塌缩成 1 箱，
+        # 静默产出整表错误的风频矩阵。
+        if s is None or d is None or not math.isfinite(s) or not math.isfinite(d):
             if skip_invalid:
                 continue
-            raise FreqOfflineError(f"第 {idx} 处样本包含空值或 NaN: speed={s}, dir={d}")
+            raise FreqOfflineError(f"第 {idx} 处样本包含空值或 NaN/Inf: speed={s}, dir={d}")
         if s < 0.0:
             if skip_invalid:
                 continue
@@ -235,10 +247,15 @@ def compute_frequency(
             matrix_counts[(sf, float(i) * step_deg)] = 0
 
     # 2. 遍历统计
+    capped_count = 0
+    top_cap = float(speeds_number) * speed_step
     for s, d in clean_samples:
         d_bin = find_direction_interval(d, nb_sectors)
-        # 若风速超过 speeds_number * speed_step（在极端截断时），归入最高箱
-        capped_s = min(s, float(speeds_number) * speed_step)
+        # 若风速超过 speeds_number * speed_step（40 上限截断时），归入最高箱。
+        # P2-2：C# 的真实处理未被金样覆盖（UNKNOWN），因此显式计数由调用方告警。
+        if s > top_cap:
+            capped_count += 1
+        capped_s = min(s, top_cap)
         s_bin = find_speed_interval(capped_s, speeds_number, speed_step)
         matrix_counts[(s_bin, d_bin)] += 1
         dir_counts[d_bin] += 1
@@ -282,6 +299,7 @@ def compute_frequency(
         frequencies=frequencies,
         dir_counts=dir_counts,
         matrix_counts=matrix_counts,
+        capped_count=capped_count,
     )
 
 
