@@ -705,6 +705,289 @@ class TestMastTxtOrchestration(unittest.TestCase):
             self.assertEqual(w.heights_from_config_xml(default_only), [50.0])
 
 
+class TestWeatherFreqOfflineIntegration(unittest.TestCase):
+    def test_scripts_no_forbidden_symbols(self):
+        """断言两个 PS 脚本字符串中不再出现 FillStatisticsFromTimeSeries / ImportTimeSeriesAsync / IN_TIM。"""
+        for name, script in [("PS_SCRIPT", w.PS_SCRIPT), ("PS_SCRIPT_MULTI", w.PS_SCRIPT_MULTI)]:
+            for forbidden in ["FillStatisticsFromTimeSeries", "ImportTimeSeriesAsync", "IN_TIM"]:
+                self.assertNotIn(forbidden, script, f"{forbidden} 不应出现在 {name} 中")
+
+    def test_extract_wind_series_valid(self):
+        records = [
+            (638000000000000000, [(w.DATASENS_WIND_SPEED, "12.34"), (w.DATASENS_WIND_DIRECTION, "180.5")]),
+            (638000006000000000, [(w.DATASENS_WIND_SPEED, "5.67"), (w.DATASENS_WIND_DIRECTION, "90.0")]),
+        ]
+        speeds, dirs = w.extract_wind_series(records)
+        self.assertEqual(speeds, [12.34, 5.67])
+        self.assertEqual(dirs, [180.5, 90.0])
+
+    def test_extract_wind_series_missing_channel_fail_closed(self):
+        records = [
+            (638000000000000000, [(w.DATASENS_WIND_SPEED, "12.34")]),
+        ]
+        with self.assertRaises(ValueError) as ctx:
+            w.extract_wind_series(records)
+        self.assertIn("记录 #0", str(ctx.exception))
+        self.assertIn(str(w.DATASENS_WIND_DIRECTION), str(ctx.exception))
+
+        records2 = [
+            (638000000000000000, [(w.DATASENS_WIND_SPEED, "12.34"), (w.DATASENS_WIND_DIRECTION, "180.0")]),
+            (638000006000000000, [(w.DATASENS_WIND_DIRECTION, "180.0")]),
+        ]
+        with self.assertRaises(ValueError) as ctx2:
+            w.extract_wind_series(records2)
+        self.assertIn("记录 #1", str(ctx2.exception))
+        self.assertIn(str(w.DATASENS_WIND_SPEED), str(ctx2.exception))
+
+    def test_extract_wind_series_empty_and_nan_fail_closed(self):
+        # 空风速
+        records_empty_spd = [(638000000000000000, [(w.DATASENS_WIND_SPEED, "  "), (w.DATASENS_WIND_DIRECTION, "180.0")])]
+        with self.assertRaises(ValueError) as ctx:
+            w.extract_wind_series(records_empty_spd)
+        self.assertIn("记录 #0", str(ctx.exception))
+        self.assertIn("空值", str(ctx.exception))
+
+        # 空风向
+        records_empty_dir = [(638000000000000000, [(w.DATASENS_WIND_SPEED, "10.0"), (w.DATASENS_WIND_DIRECTION, "")])]
+        with self.assertRaises(ValueError) as ctx:
+            w.extract_wind_series(records_empty_dir)
+        self.assertIn("记录 #0", str(ctx.exception))
+        self.assertIn("空值", str(ctx.exception))
+
+        # NaN / 非数值
+        records_nan = [(638000000000000000, [(w.DATASENS_WIND_SPEED, "NaN"), (w.DATASENS_WIND_DIRECTION, "180.0")])]
+        with self.assertRaises(ValueError) as ctx:
+            w.extract_wind_series(records_nan)
+        self.assertIn("记录 #0", str(ctx.exception))
+
+    def test_single_height_monkeypatch_offline_freq(self):
+        """单高度路径：monkeypatch 替换序列化，验证 freq.bin/pct.bin 映射与 tim_count。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            tim_file = Path(tmp) / "input.tim"
+            records = [
+                (638000000000000000 + i * 6000000000, [(w.DATASENS_WIND_SPEED, "8.5"), (w.DATASENS_WIND_DIRECTION, "120.0")])
+                for i in range(7)
+            ]
+            tim_file.write_bytes(mup_tim_convert.render_tim(records))
+
+            spec = w.MastSpec(name="SingleMast", latitude=45.0, longitude=120.0, elevation=50.0, height=70.0)
+            files = w.SourceFiles(tim=tim_file)
+
+            fake_freq_data = b"MOCK_SINGLE_FREQ_BYTES_123"
+            fake_pct_data = b"MOCK_SINGLE_PCT_BYTES_456"
+
+            def fake_serialize(res, out_dir, **kwargs):
+                fp = Path(out_dir) / "freq.bin"
+                pp = Path(out_dir) / "pct.bin"
+                fp.write_bytes(fake_freq_data)
+                pp.write_bytes(fake_pct_data)
+                return fp, pp
+
+            with unittest.mock.patch.object(w, "serialize_offline_frequency", side_effect=fake_serialize):
+                res = w.compute_matrices(spec, files, work)
+
+            self.assertTrue(res.ok, res.message)
+            self.assertEqual(res.data.get("tim_count"), 7)
+            self.assertEqual(res.data.get("freq_len"), len(fake_freq_data))
+            self.assertEqual(res.data.get("percentages_len"), len(fake_pct_data))
+            self.assertEqual(res.data.get("kv", {}).get("FREQ_STATUS"), "OK")
+            self.assertEqual(res.data.get("kv", {}).get("TIM_COUNT"), "7")
+            self.assertEqual((work / "artifacts" / "freq.bin").read_bytes(), fake_freq_data)
+            self.assertEqual((work / "artifacts" / "pct.bin").read_bytes(), fake_pct_data)
+
+    def test_multi_height_monkeypatch_offline_freq(self):
+        """多高度路径：monkeypatch 替换序列化，验证多层 freq_i.bin/pct_i.bin 映射与 tim_count。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            tim_50 = Path(tmp) / "h50.tim"
+            tim_100 = Path(tmp) / "h100.tim"
+            rec50 = [
+                (638000000000000000 + i * 6000000000, [(w.DATASENS_WIND_SPEED, "6.0"), (w.DATASENS_WIND_DIRECTION, "90.0")])
+                for i in range(3)
+            ]
+            rec100 = [
+                (638000000000000000 + i * 6000000000, [(w.DATASENS_WIND_SPEED, "12.0"), (w.DATASENS_WIND_DIRECTION, "270.0")])
+                for i in range(4)
+            ]
+            tim_50.write_bytes(mup_tim_convert.render_tim(rec50))
+            tim_100.write_bytes(mup_tim_convert.render_tim(rec100))
+
+            spec = w.MastSpec(name="MultiMast", latitude=45.0, longitude=120.0, elevation=50.0, height=50.0, extra_heights=[100.0])
+            files_by_h = {
+                50.0: w.SourceFiles(tim=tim_50),
+                100.0: w.SourceFiles(tim=tim_100),
+            }
+
+            def fake_serialize(res, out_dir, **kwargs):
+                fp = Path(out_dir) / "freq.bin"
+                pp = Path(out_dir) / "pct.bin"
+                fp.write_bytes(b"MOCK_MULTI_FREQ_" + str(res.speeds_number).encode())
+                pp.write_bytes(b"MOCK_MULTI_PCT_" + str(res.total_count).encode())
+                return fp, pp
+
+            with unittest.mock.patch.object(w, "serialize_offline_frequency", side_effect=fake_serialize):
+                res = w.compute_matrices_multi(spec, files_by_h, work)
+
+            self.assertTrue(res.ok, res.message)
+            blobs_by_h = res.data["blob_objects"]
+            self.assertEqual(blobs_by_h[50.0].tim_count, 3)
+            self.assertEqual(blobs_by_h[100.0].tim_count, 4)
+            self.assertEqual(res.data["kv"]["TIM_COUNT_0"], "3")
+            self.assertEqual(res.data["kv"]["TIM_COUNT_1"], "4")
+            self.assertEqual(res.data["kv"]["FREQ_STATUS_0"], "OK")
+            self.assertEqual(res.data["kv"]["FREQ_STATUS_1"], "OK")
+
+            art = work / "artifacts"
+            self.assertTrue((art / "freq_0.bin").is_file())
+            self.assertTrue((art / "freq_1.bin").is_file())
+            self.assertTrue((art / "pct_0.bin").is_file())
+            self.assertTrue((art / "pct_1.bin").is_file())
+
+    def test_skip_csharp_host_when_no_ti_tisd(self):
+        """无 TI/TISD 时跳过 PowerShell C# 宿主，不启动任何子进程。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            tim_file = Path(tmp) / "sample.tim"
+            records = [
+                (638000000000000000, [(w.DATASENS_WIND_SPEED, "10.0"), (w.DATASENS_WIND_DIRECTION, "180.0")])
+            ]
+            tim_file.write_bytes(mup_tim_convert.render_tim(records))
+            spec = w.MastSpec(name="PureTimMast", latitude=45.0, longitude=120.0, elevation=50.0, height=80.0)
+            files = w.SourceFiles(tim=tim_file)
+
+            def fake_serialize(res, out_dir, **kwargs):
+                fp = Path(out_dir) / "freq.bin"
+                pp = Path(out_dir) / "pct.bin"
+                fp.write_bytes(b"FREQ")
+                pp.write_bytes(b"PCT")
+                return fp, pp
+
+            with unittest.mock.patch.object(w, "serialize_offline_frequency", side_effect=fake_serialize), \
+                 unittest.mock.patch("subprocess.run", side_effect=AssertionError("C# 宿主不应被调用")):
+                # 单高度调用
+                res_single = w.compute_matrices(spec, files, work / "single")
+                self.assertTrue(res_single.ok)
+
+                # 多高度调用
+                res_multi = w.compute_matrices_multi(spec, {80.0: files}, work / "multi")
+                self.assertTrue(res_multi.ok)
+
+    def test_offline_freq_failure_warning_semantics(self):
+        """离线计算/序列化异常 → 产生警告，不把异常吞成成功，保留 fail 状态。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            bad_tim = Path(tmp) / "bad.tim"
+            # 记录缺失通道 92
+            records = [(638000000000000000, [(w.DATASENS_WIND_SPEED, "10.0")])]
+            bad_tim.write_bytes(mup_tim_convert.render_tim(records))
+
+            spec = w.MastSpec(name="BadMast", latitude=45.0, longitude=120.0, elevation=50.0, height=60.0)
+            files = w.SourceFiles(tim=bad_tim)
+
+            # 单高度
+            res = w.compute_matrices(spec, files, work / "single")
+            self.assertTrue(res.ok)
+            self.assertIn("freq: 记录 #0 缺失通道", res.data["warnings"][0])
+            self.assertEqual(res.data["kv"]["FREQ_STATUS"], "FAIL")
+            self.assertEqual(res.data["freq_len"], 0)
+
+            # 多高度
+            res_multi = w.compute_matrices_multi(spec, {60.0: files}, work / "multi")
+            self.assertTrue(res_multi.ok)
+            self.assertIn("freq@60: 记录 #0 缺失通道", res_multi.data["warnings"][0])
+            self.assertEqual(res_multi.data["kv"]["FREQ_STATUS_0"], "FAIL")
+            blobs_multi = res_multi.data["blob_objects"][60.0]
+            self.assertIsNone(blobs_multi.freq)
+
+    def test_capped_speed_warning_semantics(self):
+        """P2-2：> speed_max 的样本必有警告，不得静默归入最高箱。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            tim_file = Path(tmp) / "cap.tim"
+            records = [
+                (638000000000000000, [(w.DATASENS_WIND_SPEED, "41.5"), (w.DATASENS_WIND_DIRECTION, "180.0")]),
+                (638000006000000000, [(w.DATASENS_WIND_SPEED, "10.0"), (w.DATASENS_WIND_DIRECTION, "90.0")]),
+            ]
+            tim_file.write_bytes(mup_tim_convert.render_tim(records))
+            spec = w.MastSpec(name="CapMast", latitude=45.0, longitude=120.0, elevation=50.0, height=60.0)
+            files = w.SourceFiles(tim=tim_file)
+
+            def fake_serialize(res, out_dir, **kwargs):
+                fp = Path(out_dir) / "freq.bin"
+                pp = Path(out_dir) / "pct.bin"
+                fp.write_bytes(b"FREQ")
+                pp.write_bytes(b"PCT")
+                return fp, pp
+
+            with unittest.mock.patch.object(w, "serialize_offline_frequency", side_effect=fake_serialize):
+                res = w.compute_matrices(spec, files, work / "single")
+                res_multi = w.compute_matrices_multi(spec, {60.0: files}, work / "multi")
+
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(any("超过 40 m/s 上限" in msg for msg in res.data["warnings"]),
+                            res.data["warnings"])
+            self.assertTrue(res_multi.ok, res_multi.message)
+            self.assertTrue(any("freq@60: 1 个样本风速超过 40 m/s 上限" in msg
+                                for msg in res_multi.data["warnings"]),
+                            res_multi.data["warnings"])
+
+    def test_offline_freq_failure_fails_build_plan(self):
+        """当风频失败且无 TI/TISD 时，build_plan fail-closed 报错没有任何矩阵可写。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            bad_tim = Path(tmp) / "bad.tim"
+            records = [(638000000000000000, [(w.DATASENS_WIND_SPEED, "10.0")])]
+            bad_tim.write_bytes(mup_tim_convert.render_tim(records))
+
+            spec = w.MastSpec(name="BadMast", latitude=45.0, longitude=120.0, elevation=50.0, height=60.0)
+            files = w.SourceFiles(tim=bad_tim)
+            res = w.compute_matrices(spec, files, work)
+            blobs = w.MatrixBlobs(
+                freq=None, percentages=None, turb=None, tisd=None,
+                tim_count=res.data["tim_count"], warnings=res.data["warnings"]
+            )
+            planned = w.build_plan(spec, files, blobs, "MUPLocalDb_test", owner_id="test_owner")
+            self.assertFalse(planned.ok)
+            self.assertEqual(planned.code, w.ImportCode.COMPUTE)
+            self.assertIn("没有任何矩阵可写", planned.message)
+
+    def test_real_tim_end_to_end_multi_gold_byte_exact(self):
+        """真实 C1831 .tim 端到端 compute_matrices_multi：产出字节与金样 0 差异。"""
+        import base64
+        import mup_paths
+        fixtures_dir = Path(__file__).resolve().parent / "fixtures"
+        c1831_freq_b64 = fixtures_dir / "c1831_freq.bin.b64"
+        c1831_pct_b64 = fixtures_dir / "c1831_pct.bin.b64"
+        if not c1831_freq_b64.is_file() or not c1831_pct_b64.is_file():
+            self.skipTest("金样 fixture 不存在，跳过真实端到端比对")
+
+        gold_freq = base64.b64decode(c1831_freq_b64.read_text(encoding="ascii"))
+        gold_pct = base64.b64decode(c1831_pct_b64.read_text(encoding="ascii"))
+
+        root = mup_paths.vault_root()
+        if not root:
+            self.skipTest("无法定位 MUP Vault 根路径")
+        c1831_tim = Path(root) / "DATAFILES" / "TIMESERIES" / "2082c7d4-d9a6-455d-a737-60179bebe320.tim"
+        if not c1831_tim.is_file():
+            self.skipTest(f"C1831 真实 .tim 文件缺失: {c1831_tim}")
+
+        spec = w.MastSpec(name="RealC1831Mast", latitude=46.337733, longitude=129.723439,
+                          elevation=101.0, height=125.0)
+        files_by_h = {125.0: w.SourceFiles(tim=c1831_tim)}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res = w.compute_matrices_multi(spec, files_by_h, Path(tmp))
+            self.assertTrue(res.ok, res.message)
+            blobs = res.data["blob_objects"][125.0]
+
+            self.assertEqual(blobs.tim_count, 60335)
+            self.assertEqual(len(blobs.freq), len(gold_freq))
+            self.assertEqual(len(blobs.percentages), len(gold_pct))
+            self.assertEqual(blobs.freq, gold_freq, "C1831 freq.bin 字节内容不一致！")
+            self.assertEqual(blobs.percentages, gold_pct, "C1831 pct.bin 字节内容不一致！")
+
+
 def applied_ok_paths(plan, vault_root):
     return [vault_root / hp.vault_rel_path for hp in plan.height_plans
             if (vault_root / hp.vault_rel_path).is_file()]

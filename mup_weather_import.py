@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -45,6 +46,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
+
+from mup_freq_offline import FreqOfflineError, compute_frequency, serialize_offline_frequency
+from mup_tim_convert import (
+    ConvertError,
+    DATASENS_WIND_SPEED,
+    DATASENS_WIND_DIRECTION,
+    parse_tim,
+)
 
 __all__ = [
     "ImportIssue",
@@ -59,6 +68,7 @@ __all__ = [
     "build_plan_multi",
     "compute_matrices",
     "compute_matrices_multi",
+    "extract_wind_series",
     "heights_from_config_xml",
     "run",
     "main",
@@ -470,6 +480,65 @@ def _resolve_vault_root(explicit: Optional[str]) -> Path:
     return root
 
 
+# --- 通道提取与离线风频 ---------------------------------------------------
+def extract_wind_series(
+    records: list[tuple[int, list[tuple[int, str]]]]
+) -> tuple[list[float], list[float]]:
+    """从 parse_tim 解析得到的记录中按 DataSens 提取风速(44)与风向(92)序列。
+
+    若任一记录缺失 44 或 92 通道、或对应字段为空/非数值，则 fail-closed
+    报错（指明记录序号与缺失通道/空值详情）。
+    """
+    if not records:
+        raise ValueError("时序文件为空，无记录")
+
+    speeds: list[float] = []
+    directions: list[float] = []
+
+    for idx, (ticks, pairs) in enumerate(records):
+        sens_map: dict[int, str] = {}
+        for sens, val in pairs:
+            sens_map[sens] = val
+
+        missing: list[int] = []
+        if DATASENS_WIND_SPEED not in sens_map:
+            missing.append(DATASENS_WIND_SPEED)
+        if DATASENS_WIND_DIRECTION not in sens_map:
+            missing.append(DATASENS_WIND_DIRECTION)
+
+        if missing:
+            channels_str = "/".join(str(c) for c in missing)
+            raise ValueError(f"记录 #{idx} 缺失通道: DataSens={channels_str}")
+
+        spd_raw = sens_map[DATASENS_WIND_SPEED].strip()
+        dir_raw = sens_map[DATASENS_WIND_DIRECTION].strip()
+
+        if not spd_raw:
+            raise ValueError(f"记录 #{idx} 通道 {DATASENS_WIND_SPEED} (风速) 包含空值")
+        if not dir_raw:
+            raise ValueError(f"记录 #{idx} 通道 {DATASENS_WIND_DIRECTION} (风向) 包含空值")
+
+        try:
+            s = float(spd_raw)
+        except ValueError as exc:
+            raise ValueError(f"记录 #{idx} 通道 {DATASENS_WIND_SPEED} 风速值非法: {spd_raw!r}") from exc
+
+        try:
+            d = float(dir_raw)
+        except ValueError as exc:
+            raise ValueError(f"记录 #{idx} 通道 {DATASENS_WIND_DIRECTION} 风向值非法: {dir_raw!r}") from exc
+
+        if not math.isfinite(s):
+            raise ValueError(f"记录 #{idx} 通道 {DATASENS_WIND_SPEED} 风速为 NaN/Inf: {spd_raw!r}")
+        if not math.isfinite(d):
+            raise ValueError(f"记录 #{idx} 通道 {DATASENS_WIND_DIRECTION} 风向为 NaN/Inf: {dir_raw!r}")
+
+        speeds.append(s)
+        directions.append(d)
+
+    return speeds, directions
+
+
 # --- C# 宿主 ----------------------------------------------------------------
 PS_SCRIPT = r'''$ErrorActionPreference = 'Continue'
 $mup = $env:MUP_DIR
@@ -527,50 +596,15 @@ try {
     } catch { Emit 'TISD_STATUS' 'FAIL'; Emit 'TISD_ERROR' $_.Exception.Message }
   }
 
-  if ($env:IN_TIM) {
-    try {
-      $f = New-Object 'MTD.File.Model.Other.MTDFileTimeSeriesData'($env:IN_TIM)
-      $rwT = [Type]'MTD.Climatology.File.Services.MTDClimatologyTimeSeriesFileReaderWriter'
-      $src = $rwT::ReadTimeSeriesDataFrom($f.PSObject.BaseObject)
-      Emit 'TIM_COUNT' $src.Count
-      $dates = $src.GetAllStoredDates()
-      $open = [Type]'MTDTemplate.MTDTimeSeriesStorage`1'
-      $closed = $open.MakeGenericType([Type]'MTD.Climatology.Model.MTDClimatologyTimeSeriesValues')
-      $dst = [Activator]::CreateInstance($closed)
-      foreach ($d in $dates) {
-        $v = $src.GetValue($d)
-        [void]$dst.InsertValue($d, (New-Object 'MTD.Climatology.Model.MTDClimatologyTimeSeriesValues'($v)))
-      }
-      $dictOpen = [Type]'System.Collections.Generic.Dictionary`2'
-      $dictT = $dictOpen.MakeGenericType([Type]'System.String', $closed)
-      $dict = [Activator]::CreateInstance($dictT)
-      $dict.Add([string]$height, $dst)
-      $heights = New-Object 'System.Collections.Generic.List[double]'; [void]$heights.Add($height)
-      $mi = $imp.GetType().GetMethod('ImportTimeSeriesAsync')
-      [void]$mi.Invoke($imp.PSObject.BaseObject, [object[]]@($mast.PSObject.BaseObject, $heights.PSObject.BaseObject, $dict.PSObject.BaseObject)).GetAwaiter().GetResult()
-      $svc = New-Object 'MTD.Climatology.Services.MTDClimatologyServices'
-      $cand = $svc.GetType().GetMethods() | Where-Object { $_.Name -eq 'FillStatisticsFromTimeSeries' -and $_.GetParameters().Count -eq 6 -and $_.GetParameters()[0].ParameterType.Name -eq 'MTDClimatologyObject' }
-      [void]$cand[0].Invoke($svc.PSObject.BaseObject, [object[]]@($mast.PSObject.BaseObject, $height, [int]16, [single]1.0, [single]40.0, [single]1.0))
-      if ($mast.Heights[0].HasStatistics) {
-        $fc = $mast.Heights[0].Statistics[0].FrequenciesContainer
-        $pf = Join-Path $out 'freq.bin'; [IO.File]::WriteAllBytes($pf, $fc.PersistedOccurrencyMatrix)
-        $pp = Join-Path $out 'pct.bin'; [IO.File]::WriteAllBytes($pp, $fc.PersistedPercentagesOfWindFrequencyPerDirection)
-        Emit 'FREQ_STATUS' 'OK'; Emit 'FREQ_LEN' (Get-Item $pf).Length; Emit 'PCT_LEN' (Get-Item $pp).Length
-        DumpBin $pf (Join-Path $out 'freq_rows.tsv')
-      } else { Emit 'FREQ_STATUS' 'FAIL'; Emit 'FREQ_ERROR' 'no statistics after FillStatistics' }
-    } catch { Emit 'FREQ_STATUS' 'FAIL'; Emit 'FREQ_ERROR' $_.Exception.Message }
-  }
   Emit 'STATUS' 'OK'
 } catch { Emit 'STATUS' 'FAIL'; Emit 'ERROR' $_.Exception.Message }
 [IO.File]::WriteAllLines((Join-Path $out 'result.txt'), $lines, [Text.Encoding]::UTF8)
 '''
 
 
-# 多高度版宿主（G2）：一次进程里建 N 层塔，逐高度读 .tim 塞 dict，一次
-# ImportTimeSeriesAsync(mast, heights, dict)，再逐高度 FillStatistics / 导 TI/TISD。
-# 键名带高度序号后缀（TIM_COUNT_i / FREQ_STATUS_i / …），制品落 freq_i.bin 等。
-PS_SCRIPT_MULTI = r'''
-$ErrorActionPreference = 'Continue'
+# 多高度版宿主（G2+G3）：一次进程里建 N 层塔，逐高度导 TI/TISD 并落矩阵字节。
+# 风频已在 Python 侧离线算好并落 freq_i.bin / pct_i.bin，宿主不加载时序。
+PS_SCRIPT_MULTI = r'''$ErrorActionPreference = 'Continue'
 $mup = $env:MUP_DIR
 $work = $env:WORK_DIR
 $out = $env:OUT_DIR
@@ -602,54 +636,6 @@ try {
   for ($i = 0; $i -lt $hs.Count; $i++) {
     $h = New-Object 'MTD.Climatology.Model.MTDClimatologyHeight'([double]$hs[$i])
     [void]$mast.Heights.Add($h)
-  }
-
-  # --- 时序：逐高度读内部 .tim，一次 ImportTimeSeriesAsync(mast, heights, dict)
-  $open = [Type]'MTDTemplate.MTDTimeSeriesStorage`1'
-  $closed = $open.MakeGenericType([Type]'MTD.Climatology.Model.MTDClimatologyTimeSeriesValues')
-  $dictOpen = [Type]'System.Collections.Generic.Dictionary`2'
-  $dictT = $dictOpen.MakeGenericType([Type]'System.String', $closed)
-  $dict = [Activator]::CreateInstance($dictT)
-  $timHeights = New-Object 'System.Collections.Generic.List[double]'
-  for ($i = 0; $i -lt $hs.Count; $i++) {
-    $tim = [Environment]::GetEnvironmentVariable(('IN_TIM_' + $i))
-    if (-not $tim) { continue }
-    try {
-      $f = New-Object 'MTD.File.Model.Other.MTDFileTimeSeriesData'($tim)
-      $rwT = [Type]'MTD.Climatology.File.Services.MTDClimatologyTimeSeriesFileReaderWriter'
-      $src = $rwT::ReadTimeSeriesDataFrom($f.PSObject.BaseObject)
-      Emit ('TIM_COUNT_' + $i) $src.Count
-      $dates = $src.GetAllStoredDates()
-      $dst = [Activator]::CreateInstance($closed)
-      foreach ($d in $dates) {
-        $v = $src.GetValue($d)
-        [void]$dst.InsertValue($d, (New-Object 'MTD.Climatology.Model.MTDClimatologyTimeSeriesValues'($v)))
-      }
-      $dict.Add([string][double]$hs[$i], $dst)
-      [void]$timHeights.Add([double]$hs[$i])
-    } catch { Emit ('TIM_ERROR_' + $i) $_.Exception.Message }
-  }
-  if ($timHeights.Count -gt 0) {
-    $mi = $imp.GetType().GetMethod('ImportTimeSeriesAsync')
-    [void]$mi.Invoke($imp.PSObject.BaseObject, [object[]]@($mast.PSObject.BaseObject, $timHeights.PSObject.BaseObject, $dict.PSObject.BaseObject)).GetAwaiter().GetResult()
-  }
-
-  # --- 风频：逐高度 FillStatisticsFromTimeSeries（本机内存不足时 FAIL→warn）
-  for ($i = 0; $i -lt $hs.Count; $i++) {
-    if (-not [Environment]::GetEnvironmentVariable(('IN_TIM_' + $i))) { continue }
-    try {
-      $svc = New-Object 'MTD.Climatology.Services.MTDClimatologyServices'
-      $cand = $svc.GetType().GetMethods() | Where-Object { $_.Name -eq 'FillStatisticsFromTimeSeries' -and $_.GetParameters().Count -eq 6 -and $_.GetParameters()[0].ParameterType.Name -eq 'MTDClimatologyObject' }
-      [void]$cand[0].Invoke($svc.PSObject.BaseObject, [object[]]@($mast.PSObject.BaseObject, [double]$hs[$i], [int]16, [single]1.0, [single]40.0, [single]1.0))
-      $H = $mast.Heights | Where-Object { $_.Meter -eq [double]$hs[$i] } | Select-Object -First 1
-      if ($H -and $H.HasStatistics) {
-        $fc = $H.Statistics[0].FrequenciesContainer
-        $pf = Join-Path $out ('freq_' + $i + '.bin'); [IO.File]::WriteAllBytes($pf, $fc.PersistedOccurrencyMatrix)
-        $pp = Join-Path $out ('pct_' + $i + '.bin'); [IO.File]::WriteAllBytes($pp, $fc.PersistedPercentagesOfWindFrequencyPerDirection)
-        Emit ('FREQ_STATUS_' + $i) 'OK'; Emit ('FREQ_LEN_' + $i) (Get-Item $pf).Length; Emit ('PCT_LEN_' + $i) (Get-Item $pp).Length
-        DumpBin $pf (Join-Path $out ('freq_' + $i + '_rows.tsv'))
-      } else { Emit ('FREQ_STATUS_' + $i) 'FAIL'; Emit ('FREQ_ERROR_' + $i) 'no statistics after FillStatistics' }
-    } catch { Emit ('FREQ_STATUS_' + $i) 'FAIL'; Emit ('FREQ_ERROR_' + $i) $_.Exception.Message }
   }
 
   # --- TI / TISD：逐高度导入统计表并落矩阵字节
@@ -699,7 +685,7 @@ def _parse_kv(path: Path) -> dict[str, str]:
 
 def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
                      mup_dir: str = MUP_DIR_DEFAULT, timeout: int = 600) -> ImportResult:
-    """调用 MUP C# 服务，产出三块矩阵字节（纯内存，不落库）。单高度旧路径（冻结）。"""
+    """产出三块矩阵字节（风频走 Python 离线计算 + 序列化，TI/TISD 走 C# 宿主）。单高度旧路径。"""
     issues = spec.validate() + files.validate()
     if issues:
         return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
@@ -707,46 +693,99 @@ def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir = work_dir / "artifacts"
     out_dir.mkdir(parents=True, exist_ok=True)
-    ps1 = work_dir / "mup_weather_compute.ps1"
-    ps1.write_text(PS_SCRIPT, encoding="utf-8")
 
-    env = os.environ.copy()
-    env.update({
-        "MUP_DIR": mup_dir,
-        "WORK_DIR": str(work_dir),
-        "OUT_DIR": str(out_dir),
-        "MAST_NAME": spec.name,
-        "ELEV": str(spec.elevation),
-        "HEIGHT": str(spec.height),
-        "IN_TIM": str(files.tim or ""),
-        "IN_TI": str(files.ti or ""),
-        "IN_TISD": str(files.tisd or ""),
-    })
-    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
-    try:
-        proc = subprocess.run(command, capture_output=True, timeout=timeout, env=env)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return ImportResult(False, ImportCode.COMPUTE, f"C# 宿主执行失败: {exc}")
+    blobs = MatrixBlobs()
+    kv: dict[str, str] = {}
 
-    kv = _parse_kv(out_dir / "result.txt")
-    if kv.get("STATUS") != "OK":
-        return ImportResult(
-            False, ImportCode.COMPUTE,
-            kv.get("ERROR") or "C# 宿主未返回 STATUS=OK",
-            data={"returncode": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace")[-2000:]},
-        )
+    # 1. 离线风频计算与序列化（Python 侧）
+    if files.tim:
+        try:
+            raw_tim = Path(files.tim).read_bytes()
+            records = parse_tim(raw_tim)
+            blobs.tim_count = len(records)
+            kv["TIM_COUNT"] = str(len(records))
 
-    blobs = MatrixBlobs(tim_count=int(kv.get("TIM_COUNT") or 0))
-    for key, name in (("turb.bin", "turb"), ("tisd.bin", "tisd"), ("freq.bin", "freq"), ("pct.bin", "percentages")):
-        p = out_dir / key
-        if p.is_file() and p.stat().st_size > 0:
-            setattr(blobs, name, p.read_bytes())
-    if kv.get("FREQ_STATUS") != "OK":
-        blobs.warnings.append("freq: " + (kv.get("FREQ_ERROR") or "unavailable"))
-    if kv.get("TURB_STATUS") == "FAIL":
-        blobs.warnings.append("turb: " + (kv.get("TURB_ERROR") or "failed"))
-    if kv.get("TISD_STATUS") == "FAIL":
-        blobs.warnings.append("tisd: " + (kv.get("TISD_ERROR") or "failed"))
+            speeds, directions = extract_wind_series(records)
+            res = compute_frequency(speeds, directions)
+            # 复审 P2-2：> speed_max 的样本被归入最高箱，C# 真实行为仍未证实；
+            # 必须显式告警，不能让调用方静默消费可能失真的矩阵。
+            if res.capped_count:
+                blobs.warnings.append(
+                    "freq: %d 个样本风速超过 %g m/s 上限，已归入最高箱（C# 真实行为未证实）"
+                    % (res.capped_count, res.speed_max)
+                )
+            freq_p, pct_p = serialize_offline_frequency(res, out_dir, locale_lcid=30724)
+
+            dest_freq = out_dir / "freq.bin"
+            dest_pct = out_dir / "pct.bin"
+            if freq_p.resolve() != dest_freq.resolve():
+                dest_freq.write_bytes(freq_p.read_bytes())
+            if pct_p.resolve() != dest_pct.resolve():
+                dest_pct.write_bytes(pct_p.read_bytes())
+
+            blobs.freq = dest_freq.read_bytes()
+            blobs.percentages = dest_pct.read_bytes()
+            kv["FREQ_STATUS"] = "OK"
+            kv["FREQ_LEN"] = str(len(blobs.freq))
+            kv["PCT_LEN"] = str(len(blobs.percentages))
+        except (ConvertError, FreqOfflineError, ValueError, OSError, RuntimeError) as exc:
+            kv["FREQ_STATUS"] = "FAIL"
+            kv["FREQ_ERROR"] = str(exc)
+            blobs.warnings.append("freq: " + str(exc))
+    else:
+        blobs.tim_count = 0
+        blobs.warnings.append("freq: unavailable")
+
+    # 2. C# 宿主（仅处理 TI / TISD）
+    has_csharp_work = bool(files.ti or files.tisd)
+    if has_csharp_work:
+        ps1 = work_dir / "mup_weather_compute.ps1"
+        ps1.write_text(PS_SCRIPT, encoding="utf-8")
+
+        env = os.environ.copy()
+        env.update({
+            "MUP_DIR": mup_dir,
+            "WORK_DIR": str(work_dir),
+            "OUT_DIR": str(out_dir),
+            "MAST_NAME": spec.name,
+            "ELEV": str(spec.elevation),
+            "HEIGHT": str(spec.height),
+            "IN_TI": str(files.ti or ""),
+            "IN_TISD": str(files.tisd or ""),
+        })
+        command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
+        try:
+            proc = subprocess.run(command, capture_output=True, timeout=timeout, env=env)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return ImportResult(False, ImportCode.COMPUTE, f"C# 宿主执行失败: {exc}")
+
+        host_kv = _parse_kv(out_dir / "result.txt")
+        if host_kv.get("STATUS") != "OK":
+            return ImportResult(
+                False, ImportCode.COMPUTE,
+                host_kv.get("ERROR") or "C# 宿主未返回 STATUS=OK",
+                data={"returncode": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace")[-2000:]},
+            )
+
+        for k, v in host_kv.items():
+            if k not in kv:
+                kv[k] = v
+        kv["STATUS"] = "OK"
+
+        for key, name in (("turb.bin", "turb"), ("tisd.bin", "tisd")):
+            p = out_dir / key
+            if p.is_file() and p.stat().st_size > 0:
+                setattr(blobs, name, p.read_bytes())
+        if host_kv.get("TURB_STATUS") == "FAIL":
+            blobs.warnings.append("turb: " + (host_kv.get("TURB_ERROR") or "failed"))
+        if host_kv.get("TISD_STATUS") == "FAIL":
+            blobs.warnings.append("tisd: " + (host_kv.get("TISD_ERROR") or "failed"))
+    else:
+        kv["STATUS"] = "OK"
+
+    # 3. 产物与 result.txt 固化
+    res_lines = [f"{k}={v}" for k, v in sorted(kv.items())]
+    (out_dir / "result.txt").write_text("\n".join(res_lines) + "\n", encoding="utf-8")
 
     data = blobs.to_meta()
     data["artifacts"] = str(out_dir)
@@ -757,7 +796,7 @@ def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
 def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFiles],
                            work_dir: Path, mup_dir: str = MUP_DIR_DEFAULT,
                            timeout: int = 600) -> ImportResult:
-    """多高度 C# 宿主：一次进程建 N 层塔，逐高度出矩阵（G2）。"""
+    """多高度宿主：离线风频逐高度计算与序列化，TI/TISD 走 C# 宿主（G2+G3）。"""
     heights = list(files_by_height.keys())
     issues = spec.validate()
     for h in heights:
@@ -768,67 +807,129 @@ def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFi
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir = work_dir / "artifacts"
     out_dir.mkdir(parents=True, exist_ok=True)
-    ps1 = work_dir / "mup_weather_compute_multi.ps1"
-    ps1.write_text(PS_SCRIPT_MULTI, encoding="utf-8")
-
-    env = os.environ.copy()
-    env.update({
-        "MUP_DIR": mup_dir,
-        "WORK_DIR": str(work_dir),
-        "OUT_DIR": str(out_dir),
-        "MAST_NAME": spec.name,
-        "ELEV": str(spec.elevation),
-        "MAST_HEIGHTS": ";".join("%g" % h for h in heights),
-    })
-    for i, h in enumerate(heights):
-        files = files_by_height[h]
-        env["IN_TIM_%d" % i] = str(files.tim or "")
-        env["IN_TI_%d" % i] = str(files.ti or "")
-        env["IN_TISD_%d" % i] = str(files.tisd or "")
-    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
-    try:
-        proc = subprocess.run(command, capture_output=True, timeout=timeout, env=env)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return ImportResult(False, ImportCode.COMPUTE, f"C# 宿主执行失败: {exc}")
-
-    kv = _parse_kv(out_dir / "result.txt")
-    if kv.get("STATUS") != "OK":
-        return ImportResult(
-            False, ImportCode.COMPUTE,
-            kv.get("ERROR") or "C# 宿主未返回 STATUS=OK",
-            data={"returncode": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace")[-2000:]},
-        )
 
     blobs_by_height: dict[float, MatrixBlobs] = {}
     blobs_meta: dict[float, dict] = {}
     warnings: list[str] = []
+    kv: dict[str, str] = {}
+
+    # 1. 离线风频逐高度计算与序列化
     for i, h in enumerate(heights):
-        blobs = MatrixBlobs(tim_count=int(kv.get("TIM_COUNT_%d" % i) or 0))
-        for key, name in (("turb_%d.bin" % i, "turb"), ("tisd_%d.bin" % i, "tisd"),
-                          ("freq_%d.bin" % i, "freq"), ("pct_%d.bin" % i, "percentages")):
-            p = out_dir / key
-            if p.is_file() and p.stat().st_size > 0:
-                setattr(blobs, name, p.read_bytes())
-        if kv.get("FREQ_STATUS_%d" % i) != "OK":
-            msg = kv.get("FREQ_ERROR_%d" % i) or "unavailable"
-            blobs.warnings.append("freq@%g: %s" % (h, msg))
-            warnings.append("freq@%g: %s" % (h, msg))
-        if kv.get("TIM_ERROR_%d" % i):
-            blobs.warnings.append("tim@%g: %s" % (h, kv["TIM_ERROR_%d" % i]))
-            warnings.append("tim@%g: %s" % (h, kv["TIM_ERROR_%d" % i]))
-        if kv.get("TURB_STATUS_%d" % i) == "FAIL":
-            blobs.warnings.append("turb@%g: %s" % (h, kv.get("TURB_ERROR_%d" % i) or "failed"))
-            warnings.append("turb@%g: %s" % (h, kv.get("TURB_ERROR_%d" % i) or "failed"))
-        if kv.get("TISD_STATUS_%d" % i) == "FAIL":
-            blobs.warnings.append("tisd@%g: %s" % (h, kv.get("TISD_ERROR_%d" % i) or "failed"))
-            warnings.append("tisd@%g: %s" % (h, kv.get("TISD_ERROR_%d" % i) or "failed"))
+        files = files_by_height[h]
+        blobs = MatrixBlobs()
+        if files.tim:
+            try:
+                raw_tim = Path(files.tim).read_bytes()
+                records = parse_tim(raw_tim)
+                blobs.tim_count = len(records)
+                kv["TIM_COUNT_%d" % i] = str(len(records))
+
+                speeds, directions = extract_wind_series(records)
+                res = compute_frequency(speeds, directions)
+                if res.capped_count:
+                    cap_msg = (
+                        "freq@%g: %d 个样本风速超过 %g m/s 上限，已归入最高箱（C# 真实行为未证实）"
+                        % (h, res.capped_count, res.speed_max)
+                    )
+                    blobs.warnings.append(cap_msg)
+                    warnings.append(cap_msg)
+
+                ser_tmp_dir = work_dir / ("_freq_ser_%d" % i)
+                ser_tmp_dir.mkdir(parents=True, exist_ok=True)
+                dest_freq = out_dir / ("freq_%d.bin" % i)
+                dest_pct = out_dir / ("pct_%d.bin" % i)
+                try:
+                    f_tmp, p_tmp = serialize_offline_frequency(res, ser_tmp_dir, locale_lcid=30724)
+                    dest_freq.write_bytes(f_tmp.read_bytes())
+                    dest_pct.write_bytes(p_tmp.read_bytes())
+                finally:
+                    shutil.rmtree(ser_tmp_dir, ignore_errors=True)
+
+                blobs.freq = dest_freq.read_bytes()
+                blobs.percentages = dest_pct.read_bytes()
+                kv["FREQ_STATUS_%d" % i] = "OK"
+                kv["FREQ_LEN_%d" % i] = str(len(blobs.freq))
+                kv["PCT_LEN_%d" % i] = str(len(blobs.percentages))
+            except (ConvertError, FreqOfflineError, ValueError, OSError, RuntimeError) as exc:
+                err_msg = str(exc)
+                kv["FREQ_STATUS_%d" % i] = "FAIL"
+                kv["FREQ_ERROR_%d" % i] = err_msg
+                blobs.warnings.append("freq@%g: %s" % (h, err_msg))
+                warnings.append("freq@%g: %s" % (h, err_msg))
+        else:
+            blobs.tim_count = 0
+            blobs.warnings.append("freq@%g: unavailable" % h)
+            warnings.append("freq@%g: unavailable" % h)
+
         blobs_by_height[h] = blobs
-        blobs_meta[h] = blobs.to_meta()
+
+    # 2. C# 宿主（仅处理 TI / TISD）
+    has_csharp_work = any(bool(f.ti or f.tisd) for f in files_by_height.values())
+    if has_csharp_work:
+        ps1 = work_dir / "mup_weather_compute_multi.ps1"
+        ps1.write_text(PS_SCRIPT_MULTI, encoding="utf-8")
+
+        env = os.environ.copy()
+        env.update({
+            "MUP_DIR": mup_dir,
+            "WORK_DIR": str(work_dir),
+            "OUT_DIR": str(out_dir),
+            "MAST_NAME": spec.name,
+            "ELEV": str(spec.elevation),
+            "MAST_HEIGHTS": ";".join("%g" % h for h in heights),
+        })
+        for i, h in enumerate(heights):
+            files = files_by_height[h]
+            env["IN_TI_%d" % i] = str(files.ti or "")
+            env["IN_TISD_%d" % i] = str(files.tisd or "")
+
+        command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
+        try:
+            proc = subprocess.run(command, capture_output=True, timeout=timeout, env=env)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return ImportResult(False, ImportCode.COMPUTE, f"C# 宿主执行失败: {exc}")
+
+        host_kv = _parse_kv(out_dir / "result.txt")
+        if host_kv.get("STATUS") != "OK":
+            return ImportResult(
+                False, ImportCode.COMPUTE,
+                host_kv.get("ERROR") or "C# 宿主未返回 STATUS=OK",
+                data={"returncode": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace")[-2000:]},
+            )
+
+        for k, v in host_kv.items():
+            if k not in kv:
+                kv[k] = v
+        kv["STATUS"] = "OK"
+
+        for i, h in enumerate(heights):
+            blobs = blobs_by_height[h]
+            for key, name in (("turb_%d.bin" % i, "turb"), ("tisd_%d.bin" % i, "tisd")):
+                p = out_dir / key
+                if p.is_file() and p.stat().st_size > 0:
+                    setattr(blobs, name, p.read_bytes())
+            if host_kv.get("TURB_STATUS_%d" % i) == "FAIL":
+                msg = host_kv.get("TURB_ERROR_%d" % i) or "failed"
+                blobs.warnings.append("turb@%g: %s" % (h, msg))
+                warnings.append("turb@%g: %s" % (h, msg))
+            if host_kv.get("TISD_STATUS_%d" % i) == "FAIL":
+                msg = host_kv.get("TISD_ERROR_%d" % i) or "failed"
+                blobs.warnings.append("tisd@%g: %s" % (h, msg))
+                warnings.append("tisd@%g: %s" % (h, msg))
+    else:
+        kv["STATUS"] = "OK"
+
+    # 3. 产物与 result.txt 固化
+    res_lines = [f"{k}={v}" for k, v in sorted(kv.items())]
+    (out_dir / "result.txt").write_text("\n".join(res_lines) + "\n", encoding="utf-8")
+
+    for h in heights:
+        blobs_meta[h] = blobs_by_height[h].to_meta()
 
     data = {"blobs_by_height": blobs_meta, "blob_objects": blobs_by_height, "heights": heights}
     data["artifacts"] = str(out_dir)
     data["kv"] = {k: v for k, v in kv.items()
-                  if k.endswith("_STATUS") or k.startswith("TIM_COUNT")}
+                  if "_STATUS" in k or k.startswith("TIM_COUNT")}
     data["warnings"] = warnings
     return ImportResult(True, ImportCode.OK, "矩阵计算完成（%d 个高度）" % len(heights), data=data)
 
