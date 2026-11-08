@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,8 +30,17 @@ def _read_blobs_from_db(
     server: str, db: str, clim_name: str, height: float
 ) -> tuple[bytes, bytes]:
     """通过 PowerShell SqlClient 从数据库只读导出两个 blob。"""
+    ps_exe = shutil.which("powershell")
+    if not ps_exe:
+        raise RuntimeError("未在系统 PATH 中找到 powershell 可执行程序")
+
+    safe_server = server.replace("'", "''")
+    safe_db = db.replace("'", "''")
+    safe_clim = clim_name.replace("'", "''")
+    safe_height = float(height)
+
     ps_cmd = f"""
-$conn = New-Object System.Data.SqlClient.SqlConnection('Server={server};Database={db};Integrated Security=True;');
+$conn = New-Object System.Data.SqlClient.SqlConnection('Server={safe_server};Database={safe_db};Integrated Security=True;');
 $conn.Open();
 $cmd = $conn.CreateCommand();
 $cmd.CommandText = @"
@@ -39,8 +49,16 @@ FROM dbo.ClimatologyFrequenciesContainers fc
 JOIN dbo.ClimatologyStabilities s ON fc.ClimatologyStability_Id = s.Id
 JOIN dbo.ClimatologyHeights h ON s.ClimatologyHeight_Id = h.Id
 JOIN dbo.Climatologies c ON h.Climatology_Id = c.Id
-WHERE c.Name = '{clim_name}' AND ABS(h.Meter - {height}) < 0.1;
+WHERE c.Name = @clim_name AND ABS(h.Meter - @height) < 0.1;
 "@;
+$pName = New-Object System.Data.SqlClient.SqlParameter('@clim_name', [System.Data.SqlDbType]::NVarChar, 256);
+$pName.Value = '{safe_clim}';
+[void]$cmd.Parameters.Add($pName);
+
+$pHeight = New-Object System.Data.SqlClient.SqlParameter('@height', [System.Data.SqlDbType]::Float);
+$pHeight.Value = [double]{safe_height};
+[void]$cmd.Parameters.Add($pHeight);
+
 $r = $cmd.ExecuteReader();
 if ($r.Read()) {{
     $f = [Convert]::ToBase64String($r.GetValue(0));
@@ -48,14 +66,14 @@ if ($r.Read()) {{
     [Console]::Out.WriteLine($f);
     [Console]::Out.WriteLine($p);
 }} else {{
-    [Console]::Error.WriteLine("未找到匹配记录: {clim_name} / {height}m");
+    [Console]::Error.WriteLine("未找到匹配记录: {safe_clim} / {safe_height}m");
     exit 2;
 }}
 $r.Close();
 $conn.Close();
 """
     res = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", ps_cmd],
+        [ps_exe, "-NoProfile", "-Command", ps_cmd],
         capture_output=True,
         text=True,
         encoding="utf-8",

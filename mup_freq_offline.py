@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -49,6 +50,9 @@ def find_direction_interval(direction: float, nb_sectors: int = 16) -> float:
       含 1e-5 上界容差吸收。
     - 风向必须在 [0.0, 360.0] 范围内。
     """
+    if isinstance(nb_sectors, bool) or not isinstance(nb_sectors, int) or nb_sectors <= 0:
+        raise FreqOfflineError(f"扇区数 nb_sectors 必须为正整数: {nb_sectors}")
+
     if not math.isfinite(direction) or direction < 0.0 or direction > 360.0:
         raise FreqOfflineError(f"风向角度超出有效范围 [0, 360]: {direction}")
 
@@ -120,12 +124,13 @@ def compute_speeds_number(
     #   11.0000001 → f32 11.0         → floor 11，11 == max ⇒ 不 +1 = 11（C# 同）
     # 金样最大风速 22.4/27.1 不受影响（已有双金样字节回归锁）。
     step_f32 = _f32(speed_step)
-    capped_speed = _f32(min(max_speed, speed_max))
-    num = int(capped_speed / step_f32)
+    max_f32 = _f32(speed_max)
+    capped_speed = _f32(min(_f32(max_speed), max_f32))
+    num = int(_f32(capped_speed / step_f32))
     if num == 0 or _f32(float(num) * step_f32) < capped_speed:
         num += 1
 
-    max_num = int(speed_max / speed_step)
+    max_num = int(_f32(max_f32 / step_f32))
     return min(num, max_num)
 
 
@@ -207,6 +212,9 @@ def compute_frequency(
     :param speed_max: 最大风速上限截断（默认 40.0 m/s）
     :param skip_invalid: 是否跳过 NaN/无效值（默认 False 报错 fail-closed）
     """
+    if isinstance(nb_sectors, bool) or not isinstance(nb_sectors, int) or nb_sectors <= 0:
+        raise FreqOfflineError(f"扇区数 nb_sectors 必须为正整数: {nb_sectors}")
+
     if len(speeds) != len(directions):
         raise FreqOfflineError(
             f"风速与风向序列长度不一致: speeds={len(speeds)}, directions={len(directions)}"
@@ -327,12 +335,16 @@ def serialize_offline_frequency(
 
     payload = result.to_powershell_payload()
 
+    ps_exe = shutil.which("powershell")
+    if not ps_exe:
+        raise FreqOfflineError("未在系统 PATH 中找到 powershell 可执行程序")
+
     with tempfile.TemporaryDirectory(prefix="mup_freq_ser_") as tmp_dir:
         json_path = Path(tmp_dir) / "payload.json"
         json_path.write_text(json.dumps(payload, ensure_ascii=True), encoding="utf-8")
 
         cmd = [
-            "powershell",
+            ps_exe,
             "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",

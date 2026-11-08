@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -25,6 +26,10 @@ FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 MESO_TIM_GUID = "74bedf60-b19f-43ec-9be9-35e7dd499c21.tim"
 C1831_TIM_GUID = "2082c7d4-d9a6-455d-a737-60179bebe320.tim"
+
+
+def _have_powershell() -> bool:
+    return shutil.which("powershell") is not None
 
 
 def _resolve_tim_path(env_var: str, tim_guid: str) -> Path | None:
@@ -80,6 +85,20 @@ def test_direction_interval_invalid():
         find_direction_interval(360.1)
     with pytest.raises(FreqOfflineError, match="有效范围"):
         find_direction_interval(float("nan"))
+    with pytest.raises(FreqOfflineError, match="有效范围"):
+        find_direction_interval(float("inf"))
+    with pytest.raises(FreqOfflineError, match="有效范围"):
+        find_direction_interval(float("-inf"))
+
+    # nb_sectors 校验：非正整数抛 FreqOfflineError
+    with pytest.raises(FreqOfflineError, match="正整数"):
+        find_direction_interval(180.0, nb_sectors=0)
+    with pytest.raises(FreqOfflineError, match="正整数"):
+        find_direction_interval(180.0, nb_sectors=-4)
+    with pytest.raises(FreqOfflineError, match="正整数"):
+        find_direction_interval(180.0, nb_sectors=16.5)  # type: ignore[arg-type]
+    with pytest.raises(FreqOfflineError, match="正整数"):
+        find_direction_interval(180.0, nb_sectors=True)  # type: ignore[arg-type]
 
 
 def test_speed_interval_calm_and_boundaries():
@@ -102,6 +121,10 @@ def test_speed_interval_invalid():
     """测试风速超界或负数抛出异常。"""
     with pytest.raises(FreqOfflineError, match="非负有限数值"):
         find_speed_interval(-1.0, speeds_number=10)
+    with pytest.raises(FreqOfflineError, match="非负有限数值"):
+        find_speed_interval(float("inf"), speeds_number=10)
+    with pytest.raises(FreqOfflineError, match="非负有限数值"):
+        find_speed_interval(float("-inf"), speeds_number=10)
     with pytest.raises(FreqOfflineError, match="超出当前最大箱上界"):
         find_speed_interval(15.0, speeds_number=10, speed_step=1.0)
 
@@ -122,6 +145,17 @@ def test_compute_speeds_number():
     assert compute_speeds_number(11.0000001) == 11
     assert compute_speeds_number(40.0) == 40
     assert compute_speeds_number(40.000002) == 40
+
+    # 非默认 speed_step 测试（覆盖 num*step == max 与略超边界，以及 speed_max 截断）
+    # speed_step = 0.5
+    assert compute_speeds_number(10.0, speed_step=0.5) == 20
+    assert compute_speeds_number(10.000002, speed_step=0.5) == 21
+    assert compute_speeds_number(50.0, speed_step=0.5, speed_max=40.0) == 80
+
+    # speed_step = 2.0
+    assert compute_speeds_number(10.0, speed_step=2.0) == 5
+    assert compute_speeds_number(10.000002, speed_step=2.0) == 6
+    assert compute_speeds_number(50.0, speed_step=2.0, speed_max=40.0) == 20
 
 
 def test_compute_frequency_row_sum_and_percentages():
@@ -203,11 +237,92 @@ def test_invalid_and_nan_inputs():
         compute_frequency([float("nan")], [0.0], skip_invalid=True)
 
 
+@pytest.mark.parametrize(
+    "s, d",
+    [
+        (float("inf"), 180.0),
+        (float("-inf"), 180.0),
+        (5.0, float("inf")),
+        (5.0, float("-inf")),
+        (float("inf"), float("inf")),
+        (float("inf"), float("-inf")),
+        (float("-inf"), float("inf")),
+        (float("-inf"), float("-inf")),
+    ],
+)
+def test_inf_combinations_fail_closed_and_skip(s: float, d: float):
+    """测试 ±Inf 在 speed/direction 四组合及笛卡尔积下的对称守卫。
+
+    默认抛出 FreqOfflineError (fail-closed)；启用 skip_invalid 时正确过滤跳过。
+    """
+    speeds = [5.0, s, 6.0]
+    directions = [0.0, d, 45.0]
+
+    # 1. 默认 fail-closed
+    with pytest.raises(FreqOfflineError, match="空值或 NaN/Inf"):
+        compute_frequency(speeds, directions, skip_invalid=False)
+
+    # 2. skip_invalid 跳过无效样本
+    res = compute_frequency(speeds, directions, skip_invalid=True)
+    assert res.total_count == 2
+
+
+@pytest.mark.parametrize("invalid_sectors", [0, -1, -16, 16.5, "16", True, False])
+def test_nb_sectors_validation_in_compute_frequency(invalid_sectors: Any):
+    """测试 compute_frequency 对非法 nb_sectors 抛出明确 FreqOfflineError。"""
+    with pytest.raises(FreqOfflineError, match="正整数"):
+        compute_frequency([5.0], [180.0], nb_sectors=invalid_sectors)
+
+
+@pytest.mark.skipif(not _have_powershell(), reason="系统未安装 PowerShell")
+def test_serialization_culture_invariance_de_de():
+    """测试在 de-DE（逗号小数点）文化下执行序列化，产物仍保持 0 字节差异。"""
+    import json
+    import subprocess
+
+    speeds = [0.5, 1.5, 2.5, 3.5, 8.2, 15.6] * 10
+    directions = [0.0, 22.5, 45.0, 67.5, 180.0, 270.0] * 10
+    res = compute_frequency(speeds, directions)
+
+    ps_exe = shutil.which("powershell")
+    assert ps_exe is not None
+
+    with tempfile.TemporaryDirectory(prefix="culture_test_inv_") as dir_inv, \
+         tempfile.TemporaryDirectory(prefix="culture_test_dede_") as dir_dede:
+
+        # 1. 标准序列化（默认当前环境）
+        freq_inv, pct_inv = serialize_offline_frequency(res, dir_inv, locale_lcid=30724)
+        bytes_freq_inv = freq_inv.read_bytes()
+        bytes_pct_inv = pct_inv.read_bytes()
+
+        # 2. 显式切换 PowerShell 宿主线程文化至 de-DE (German - Germany)
+        payload = res.to_powershell_payload()
+        json_path = Path(dir_dede) / "payload.json"
+        json_path.write_text(json.dumps(payload, ensure_ascii=True), encoding="utf-8")
+
+        ps_script = Path(__file__).resolve().parent.parent / "tools" / "mup_freq.ps1"
+        cmd = [
+            ps_exe,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            f"[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('de-DE'); "
+            f"[System.Threading.Thread]::CurrentThread.CurrentUICulture = [System.Globalization.CultureInfo]::GetCultureInfo('de-DE'); "
+            f"& '{ps_script}' -InputJson '{json_path}' -OutDir '{dir_dede}' -LocaleLcid 30724"
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        assert proc.returncode == 0, f"de-DE 序列化失败:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+        freq_dede = (Path(dir_dede) / "freq.bin").read_bytes()
+        pct_dede = (Path(dir_dede) / "pct.bin").read_bytes()
+
+        # 3. 断言 0 字节差异
+        assert bytes_freq_inv == freq_dede, "de-DE 文化下 freq.bin 出现字节差异！"
+        assert bytes_pct_inv == pct_dede, "de-DE 文化下 pct.bin 出现字节差异！"
+
+
 # --- 2. 双金样字节回归测试（只读） -------------------------------------------
-
-
-def _have_powershell() -> bool:
-    return shutil.which("powershell") is not None
 
 
 @pytest.mark.skipif(not _have_powershell(), reason="系统未安装 PowerShell")
