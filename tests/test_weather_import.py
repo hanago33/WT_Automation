@@ -900,6 +900,38 @@ class TestWeatherFreqOfflineIntegration(unittest.TestCase):
             blobs_multi = res_multi.data["blob_objects"][60.0]
             self.assertIsNone(blobs_multi.freq)
 
+    def test_capped_speed_warning_semantics(self):
+        """P2-2：> speed_max 的样本必有警告，不得静默归入最高箱。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            tim_file = Path(tmp) / "cap.tim"
+            records = [
+                (638000000000000000, [(w.DATASENS_WIND_SPEED, "41.5"), (w.DATASENS_WIND_DIRECTION, "180.0")]),
+                (638000006000000000, [(w.DATASENS_WIND_SPEED, "10.0"), (w.DATASENS_WIND_DIRECTION, "90.0")]),
+            ]
+            tim_file.write_bytes(mup_tim_convert.render_tim(records))
+            spec = w.MastSpec(name="CapMast", latitude=45.0, longitude=120.0, elevation=50.0, height=60.0)
+            files = w.SourceFiles(tim=tim_file)
+
+            def fake_serialize(res, out_dir, **kwargs):
+                fp = Path(out_dir) / "freq.bin"
+                pp = Path(out_dir) / "pct.bin"
+                fp.write_bytes(b"FREQ")
+                pp.write_bytes(b"PCT")
+                return fp, pp
+
+            with unittest.mock.patch.object(w, "serialize_offline_frequency", side_effect=fake_serialize):
+                res = w.compute_matrices(spec, files, work / "single")
+                res_multi = w.compute_matrices_multi(spec, {60.0: files}, work / "multi")
+
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(any("超过 40 m/s 上限" in msg for msg in res.data["warnings"]),
+                            res.data["warnings"])
+            self.assertTrue(res_multi.ok, res_multi.message)
+            self.assertTrue(any("freq@60: 1 个样本风速超过 40 m/s 上限" in msg
+                                for msg in res_multi.data["warnings"]),
+                            res_multi.data["warnings"])
+
     def test_offline_freq_failure_fails_build_plan(self):
         """当风频失败且无 TI/TISD 时，build_plan fail-closed 报错没有任何矩阵可写。"""
         with tempfile.TemporaryDirectory() as tmp:

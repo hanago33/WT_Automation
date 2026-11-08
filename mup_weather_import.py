@@ -707,6 +707,13 @@ def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
 
             speeds, directions = extract_wind_series(records)
             res = compute_frequency(speeds, directions)
+            # 复审 P2-2：> speed_max 的样本被归入最高箱，C# 真实行为仍未证实；
+            # 必须显式告警，不能让调用方静默消费可能失真的矩阵。
+            if res.capped_count:
+                blobs.warnings.append(
+                    "freq: %d 个样本风速超过 %g m/s 上限，已归入最高箱（C# 真实行为未证实）"
+                    % (res.capped_count, res.speed_max)
+                )
             freq_p, pct_p = serialize_offline_frequency(res, out_dir, locale_lcid=30724)
 
             dest_freq = out_dir / "freq.bin"
@@ -819,6 +826,13 @@ def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFi
 
                 speeds, directions = extract_wind_series(records)
                 res = compute_frequency(speeds, directions)
+                if res.capped_count:
+                    cap_msg = (
+                        "freq@%g: %d 个样本风速超过 %g m/s 上限，已归入最高箱（C# 真实行为未证实）"
+                        % (h, res.capped_count, res.speed_max)
+                    )
+                    blobs.warnings.append(cap_msg)
+                    warnings.append(cap_msg)
 
                 ser_tmp_dir = work_dir / ("_freq_ser_%d" % i)
                 ser_tmp_dir.mkdir(parents=True, exist_ok=True)
