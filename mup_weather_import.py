@@ -498,6 +498,12 @@ def extract_wind_series(
     for idx, (ticks, pairs) in enumerate(records):
         sens_map: dict[int, str] = {}
         for sens, val in pairs:
+            # 复审 F2：同一记录内重复的风速/风向通道会让“取末值”静默改变结果，
+            # 属无法判定取值，必须 fail-closed。其它通道本函数不解释，维持末值语义。
+            if sens in sens_map and sens in (DATASENS_WIND_SPEED, DATASENS_WIND_DIRECTION):
+                raise ValueError(
+                    f"记录 #{idx} 通道 DataSens={sens} 重复出现，无法确定风速/风向取值"
+                )
             sens_map[sens] = val
 
         missing: list[int] = []
