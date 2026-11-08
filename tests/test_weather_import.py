@@ -739,6 +739,47 @@ class TestWeatherFreqOfflineIntegration(unittest.TestCase):
         self.assertIn("记录 #1", str(ctx2.exception))
         self.assertIn(str(w.DATASENS_WIND_SPEED), str(ctx2.exception))
 
+    def test_extract_wind_series_duplicate_channel_fail_closed(self):
+        """复审 F2：同一记录内重复 44/92 通道必须 fail-closed，不得静默取末值。"""
+        records = [
+            (638000000000000000, [
+                (w.DATASENS_WIND_SPEED, "10.0"),
+                (w.DATASENS_WIND_SPEED, "99.0"),
+                (w.DATASENS_WIND_DIRECTION, "180.0"),
+            ]),
+        ]
+        with self.assertRaises(ValueError) as ctx:
+            w.extract_wind_series(records)
+        self.assertIn("记录 #0", str(ctx.exception))
+        self.assertIn("重复", str(ctx.exception))
+        self.assertIn(str(w.DATASENS_WIND_SPEED), str(ctx.exception))
+
+        # delta 复核 D1：风向 92 分支必须独立锁住（变异 MB：只留 44 时本断言变红）
+        records_dir = [
+            (638000000000000000, [
+                (w.DATASENS_WIND_SPEED, "10.0"),
+                (w.DATASENS_WIND_DIRECTION, "180.0"),
+                (w.DATASENS_WIND_DIRECTION, "270.0"),
+            ]),
+        ]
+        with self.assertRaises(ValueError) as ctx_dir:
+            w.extract_wind_series(records_dir)
+        self.assertIn("记录 #0", str(ctx_dir.exception))
+        self.assertIn(str(w.DATASENS_WIND_DIRECTION), str(ctx_dir.exception))
+
+        # 非 44/92 的其它通道重复不影响风速/风向提取（本函数不解释它们）
+        records_other = [
+            (638000000000000000, [
+                (44, "10.0"),
+                (99, "1.0"),
+                (99, "2.0"),
+                (92, "180.0"),
+            ]),
+        ]
+        speeds, dirs = w.extract_wind_series(records_other)
+        self.assertEqual(speeds, [10.0])
+        self.assertEqual(dirs, [180.0])
+
     def test_extract_wind_series_empty_and_nan_fail_closed(self):
         # 空风速
         records_empty_spd = [(638000000000000000, [(w.DATASENS_WIND_SPEED, "  "), (w.DATASENS_WIND_DIRECTION, "180.0")])]
