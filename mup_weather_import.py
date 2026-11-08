@@ -713,12 +713,12 @@ def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
 
             speeds, directions = extract_wind_series(records)
             res = compute_frequency(speeds, directions)
-            # 复审 P2-2：> speed_max 的样本被归入最高箱，C# 真实行为仍未证实；
-            # 必须显式告警，不能让调用方静默消费可能失真的矩阵。
-            if res.capped_count:
+            # IL 复核 2026-11-08：> speed_max_bin(60) 的样本正常入自然箱，但其输出行
+            # 保留原始计数（MUP quirk，IL 已证实）；告警标记输出将含 raw-count 行。
+            if res.over_bin_count:
                 blobs.warnings.append(
-                    "freq: %d 个样本风速超过 %g m/s 上限，已归入最高箱（C# 真实行为未证实）"
-                    % (res.capped_count, res.speed_max)
+                    "freq: %d 个样本风速超过 %g m/s 输出上限，其行以原始计数输出（MUP IL 已证实；>上限金样未覆盖）"
+                    % (res.over_bin_count, res.speed_max_bin)
                 )
             freq_p, pct_p = serialize_offline_frequency(res, out_dir, locale_lcid=30724)
 
@@ -832,10 +832,10 @@ def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFi
 
                 speeds, directions = extract_wind_series(records)
                 res = compute_frequency(speeds, directions)
-                if res.capped_count:
+                if res.over_bin_count:
                     cap_msg = (
-                        "freq@%g: %d 个样本风速超过 %g m/s 上限，已归入最高箱（C# 真实行为未证实）"
-                        % (h, res.capped_count, res.speed_max)
+                        "freq@%g: %d 个样本风速超过 %g m/s 输出上限，其行以原始计数输出（MUP IL 已证实；>上限金样未覆盖）"
+                        % (h, res.over_bin_count, res.speed_max_bin)
                     )
                     blobs.warnings.append(cap_msg)
                     warnings.append(cap_msg)

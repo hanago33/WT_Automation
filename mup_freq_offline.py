@@ -7,6 +7,23 @@
 算法规格源自 MUP 核心程序集（MTDClimatologyServices / MTDClimatologyAlgorithms）
 的 IL 级反编译取证，并通过 testMESO (51,961 行) 与 C1831 (60,335 行) 双生产金样
 逐格复算（100.00% 一致率）与 0 字节差异验证。
+
+2026-11-08 IL 复核（H:/Rea/rea-main/99_synthesis/2026-11-08-g3-40ms-il-antigravity.md）
+修正了此前的两处误读：
+1. 分箱完全 uncapped：``ComputeSpeedsNumber`` 无 speedMaxBin、无任何截断，
+   样本恒落自然箱 ceil(V)；
+2. ``speedMaxBin`` 生产实参为 60.0（6 个调用点；40.0 只是导入向导 UI 默认值），
+   其唯一作用是输出装配循环跳过 ``speedLabel > speedMaxBin`` 的行——被跳过行
+   保留原始计数（不经 ‰ 归一），``pct.bin`` 分母仍包含全部样本。
+
+适用范围与前置条件（2026-11-08 独立复核整改 B，见
+H:/Rea/rea-main/99_synthesis/2026-11-08-g3-40ms-il-review-codebuddy.md §2.7/§3）：
+- 仅适用 speedFactor=1（MUP mast 批处理路径实参 1.0）；MESO 路径的中尺度订正
+  系数（speedFactor≠1）未实现，接入前不得将本模块用于 MESO 数据。
+- 输入风速/风向须已按 Round(x, 2)（AwayFromZero）量化，本模块不做任何舍入；
+  3 位小数数据或非 1 系数会改变箱号（Round(·,2) 预处理为 P3 单列，暂不实现）。
+- 去截断后 speedsNumber 无上限，脏数据护栏见 ``MAX_FREQ_CELLS`` 与
+  ``compute_frequency`` 的 ``max_plausible_speed``（fail-closed，不得静默钳顶）。
 """
 from __future__ import annotations
 
@@ -33,6 +50,10 @@ __all__ = [
 
 DEFAULT_PS_SCRIPT = Path(__file__).resolve().parent / "tools" / "mup_freq.ps1"
 TOLERANCE = 1e-5
+# 复审整改 A（P2）：去截断后 speedsNumber 失去上限，原 40 截断实为脏数据保险。
+# 矩阵格数（speeds_number*nb_sectors）超过该值即 fail-closed，防 speed_step 过小
+# 导致矩阵爆炸（生产 28*16=448）。
+MAX_FREQ_CELLS = 100_000
 
 
 class FreqOfflineError(RuntimeError):
@@ -88,6 +109,30 @@ def _validate_speed_step(speed_step: Any) -> None:
         raise FreqOfflineError(f"分箱步长 speed_step 必须为正有限数值: {speed_step!r}")
 
 
+def _validate_speed_max_bin(speed_max_bin: Any) -> None:
+    """输出行过滤上限必须是正有限数值；与 speed_step 校验同风格。"""
+    if (
+        isinstance(speed_max_bin, bool)
+        or not isinstance(speed_max_bin, (int, float))
+        or not math.isfinite(float(speed_max_bin))
+        or float(speed_max_bin) <= 0.0
+    ):
+        raise FreqOfflineError(f"输出上限 speed_max_bin 必须为正有限数值: {speed_max_bin!r}")
+
+
+def _validate_max_plausible_speed(max_plausible_speed: Any) -> None:
+    """合理风速护栏必须是正有限数值；NaN/Inf 会使护栏比较恒 False 而失效。"""
+    if (
+        isinstance(max_plausible_speed, bool)
+        or not isinstance(max_plausible_speed, (int, float))
+        or not math.isfinite(float(max_plausible_speed))
+        or float(max_plausible_speed) <= 0.0
+    ):
+        raise FreqOfflineError(
+            f"合理风速上限 max_plausible_speed 必须为正有限数值: {max_plausible_speed!r}"
+        )
+
+
 def find_speed_interval(
     speed: float, speeds_number: int, speed_step: float = 1.0
 ) -> float:
@@ -117,15 +162,13 @@ def find_speed_interval(
     )
 
 
-def compute_speeds_number(
-    max_speed: float, speed_step: float = 1.0, speed_max: float = 40.0
-) -> int:
+def compute_speeds_number(max_speed: float, speed_step: float = 1.0) -> int:
     """计算时序所需的风速箱数量。
 
-    MUP 算法规格：
-    - speedsNumber = floor(maxSpeed / speedStep)
+    MUP 算法规格（IL 2026-11-08-g3-40ms-il-antigravity.md §2.2）：
+    - speedsNumber = (int)(maxSpeed / speedStep)   —— conv.i4 向零截断
     - 若 speedsNumber == 0 或 speedsNumber * speedStep < maxSpeed，则 speedsNumber += 1
-    - 上限截断受 speed_max (默认 40.0) 控制。
+    - 无任何上限截断：speedMaxBin 不参与本计算（方法体无该引用）。
     """
     _validate_speed_step(speed_step)
     if not math.isfinite(max_speed) or max_speed <= 0.0:
@@ -137,14 +180,11 @@ def compute_speeds_number(
     #   11.0000001 → f32 11.0         → floor 11，11 == max ⇒ 不 +1 = 11（C# 同）
     # 金样最大风速 22.4/27.1 不受影响（已有双金样字节回归锁）。
     step_f32 = _f32(speed_step)
-    max_f32 = _f32(speed_max)
-    capped_speed = _f32(min(_f32(max_speed), max_f32))
-    num = int(_f32(capped_speed / step_f32))
-    if num == 0 or _f32(float(num) * step_f32) < capped_speed:
+    max_f32 = _f32(max_speed)
+    num = int(_f32(max_f32 / step_f32))
+    if num == 0 or _f32(float(num) * step_f32) < max_f32:
         num += 1
-
-    max_num = int(_f32(max_f32 / step_f32))
-    return min(num, max_num)
+    return num
 
 
 def _f32(x: float) -> float:
@@ -158,16 +198,17 @@ class FreqResult:
 
     nb_sectors: int
     speed_step: float
-    speed_max: float
+    speed_max_bin: float
     speeds_number: int
     total_count: int
     percentages: dict[float, float]
     frequencies: dict[tuple[float, float], float]  # (speed, direction) -> frequency (‰)
     dir_counts: dict[float, int] = field(default_factory=dict)
     matrix_counts: dict[tuple[float, float], int] = field(default_factory=dict)
-    # 复审 P2-2：风速超过 speed_max*step 的样本数（当前实现归入最高箱）。
-    # C# 对 >40 m/s 的真实处理仍是 UNKNOWN；调用方应据此发告警，避免静默错数据。
-    capped_count: int = 0
+    # 复审整改 D：落入 raw-count 行的样本数——按 C# Single（bgt.un）语义比较
+    # _f32(箱标签) > _f32(speed_max_bin)（严格 >；恰等于上限标签的样本不算）。
+    # 调用方应据此发告警，标记输出将含 raw-count 行。
+    over_bin_count: int = 0
 
     def to_powershell_payload(self) -> dict[str, Any]:
         """生成传递给 tools/mup_freq.ps1 的结构化 JSON 载荷。
@@ -213,20 +254,34 @@ def compute_frequency(
     *,
     nb_sectors: int = 16,
     speed_step: float = 1.0,
-    speed_max: float = 40.0,
+    speed_max_bin: float = 60.0,
+    max_plausible_speed: float = 150.0,
     skip_invalid: bool = False,
 ) -> FreqResult:
     """计算风向百分比与条件风速风频矩阵。
+
+    前置条件（复审整改 B，仅声明、暂不实现对应逻辑）：
+    - 仅适用 speedFactor=1（MESO 路径的中尺度订正系数未实现，见模块 docstring）；
+    - 输入风速/风向须已按 Round(x, 2)（AwayFromZero）量化，本模块不做舍入。
 
     :param speeds: 风速数值序列 (m/s)
     :param directions: 风向数值序列 (度)
     :param nb_sectors: 风向扇区数（默认 16）
     :param speed_step: 风速分箱步长（默认 1.0 m/s）
-    :param speed_max: 最大风速上限截断（默认 40.0 m/s）
+    :param speed_max_bin: 输出行过滤上限（默认 60.0 m/s，与 MUP 生产实参一致）；
+        分箱本身 uncapped，仅 label > speed_max_bin 的行以原始计数输出
+    :param max_plausible_speed: 合理风速护栏（默认 150.0 m/s，地球实测极值
+        113.3 m/s 留余量）。样本最大风速严格超过即抛 FreqOfflineError，
+        不得静默钳顶；确认数据真实时可调高覆盖。
     :param skip_invalid: 是否跳过 NaN/无效值（默认 False 报错 fail-closed）
     """
     if isinstance(nb_sectors, bool) or not isinstance(nb_sectors, int) or nb_sectors <= 0:
         raise FreqOfflineError(f"扇区数 nb_sectors 必须为正整数: {nb_sectors}")
+
+    _validate_speed_max_bin(speed_max_bin)
+    speed_max_bin = float(speed_max_bin)
+    _validate_max_plausible_speed(max_plausible_speed)
+    max_plausible_speed = float(max_plausible_speed)
 
     if len(speeds) != len(directions):
         raise FreqOfflineError(
@@ -257,7 +312,20 @@ def compute_frequency(
 
     step_deg = 360.0 / float(nb_sectors)
     max_speed = max(s for s, d in clean_samples)
-    speeds_number = compute_speeds_number(max_speed, speed_step, speed_max)
+    # 复审整改 A（P2）：去截断后 speedsNumber 不再有上限，原 40 截断是一道脏数据
+    # 保险。两道护栏均 fail-closed，禁止静默钳顶回退。
+    if max_speed > max_plausible_speed:
+        raise FreqOfflineError(
+            f"样本最大风速 {max_speed} 超过合理上限 {max_plausible_speed} m/s: "
+            "疑似脏数据/配置异常，不得静默钳顶（确认数据真实可调高 max_plausible_speed 覆盖）"
+        )
+    speeds_number = compute_speeds_number(max_speed, speed_step)
+    if speeds_number * nb_sectors > MAX_FREQ_CELLS:
+        raise FreqOfflineError(
+            f"风频矩阵格数 {speeds_number}*{nb_sectors}={speeds_number * nb_sectors}"
+            f" 超过 MAX_FREQ_CELLS={MAX_FREQ_CELLS} (speed_step 过小或风速异常): "
+            "疑似脏数据/配置异常，不得静默钳顶"
+        )
 
     # 1. 频数计数初始化
     matrix_counts: dict[tuple[float, float], int] = {}
@@ -268,16 +336,19 @@ def compute_frequency(
             matrix_counts[(sf, float(i) * step_deg)] = 0
 
     # 2. 遍历统计
-    capped_count = 0
-    top_cap = float(speeds_number) * speed_step
+    # IL 复核 2026-11-08 §2.5：分箱完全 uncapped——计数循环无条件先执行，每个样本
+    # 恒落自然箱 ceil(V)（FindSpeedInterval 无 clamp，throw 在本链不可达）。
+    # 复审整改 D：行归属判定按 C# Single（bgt.un）语义比较——
+    # _f32(箱标签) > _f32(speed_max_bin)；over_bin_count 即「落入 raw-count 行的
+    # 样本数」，恰等于上限标签的样本（如 60.0）不算。double 比较在 step 不可
+    # 精确表示（如 0.1）时会误跳行。
+    smb_f32 = _f32(speed_max_bin)
+    over_bin_count = 0
     for s, d in clean_samples:
         d_bin = find_direction_interval(d, nb_sectors)
-        # 若风速超过 speeds_number * speed_step（40 上限截断时），归入最高箱。
-        # P2-2：C# 的真实处理未被金样覆盖（UNKNOWN），因此显式计数由调用方告警。
-        if s > top_cap:
-            capped_count += 1
-        capped_s = min(s, top_cap)
-        s_bin = find_speed_interval(capped_s, speeds_number, speed_step)
+        s_bin = find_speed_interval(s, speeds_number, speed_step)
+        if _f32(s_bin) > smb_f32:
+            over_bin_count += 1
         matrix_counts[(s_bin, d_bin)] += 1
         dir_counts[d_bin] += 1
 
@@ -294,14 +365,20 @@ def compute_frequency(
         percentages[d] = pct_f32
 
     # 4. 计算风速条件频率 (freq.bin, ‰)
-    # 严格对齐 C# IL: (float)cnt / (float)dirCount * 1000f
+    # 严格对齐 C# IL（2026-11-08 复核 §2.6）: (float)cnt / (float)dirCount * 1000f；
+    # 装配循环里 speedLabel > speedMaxBin 的行被 continue 跳过归一化覆写——该行
+    # 保留计数阶段写入的原始计数值（MUP quirk），且 0 样本方向特判只发生在
+    # 未被跳过的行上（continue 先于特判）。
     frequencies: dict[tuple[float, float], float] = {}
     for i in range(nb_sectors):
         d = float(i) * step_deg
         dc = float(dir_counts[d])
         for s in range(1, speeds_number + 1):
             sf = float(s) * speed_step
-            if dc == 0.0:
+            if _f32(sf) > smb_f32:
+                # >speed_max_bin 行（C# Single 比较）：原始计数经 f32 折算输出
+                val_f32 = _f32(float(matrix_counts[(sf, d)]))
+            elif dc == 0.0:
                 # MUP 特判: 该风向无数据时，第一箱为 0.0001，其余为 0.0
                 val_f32 = 0.0001 if s == 1 else 0.0
             else:
@@ -313,14 +390,14 @@ def compute_frequency(
     return FreqResult(
         nb_sectors=nb_sectors,
         speed_step=speed_step,
-        speed_max=speed_max,
+        speed_max_bin=speed_max_bin,
         speeds_number=speeds_number,
         total_count=total_count,
         percentages=percentages,
         frequencies=frequencies,
         dir_counts=dir_counts,
         matrix_counts=matrix_counts,
-        capped_count=capped_count,
+        over_bin_count=over_bin_count,
     )
 
 
