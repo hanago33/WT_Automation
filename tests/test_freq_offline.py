@@ -157,6 +157,20 @@ def test_compute_speeds_number():
     assert compute_speeds_number(10.000002, speed_step=2.0) == 6
     assert compute_speeds_number(50.0, speed_step=2.0, speed_max=40.0) == 20
 
+    # 复审 §5-1：max_num 的 f32 除法语义。step=0.1/0.05 是 f32 与 f64 结果分歧的取值
+    # （f64: 399/799；C# Single: 400/800），0.5/2.0 恰好同值，锁不住该行为改动。
+    assert compute_speeds_number(41.0, speed_step=0.1) == 400
+    assert compute_speeds_number(41.0, speed_step=0.05) == 800
+
+
+def test_speed_step_validation():
+    """复审 §5-2：非法分箱步长必须抛 FreqOfflineError，不得裸异常或静默负分箱。"""
+    for bad in (0.0, -1.0, float("nan"), float("inf"), True, "1"):
+        with pytest.raises(FreqOfflineError, match="分箱步长"):
+            compute_speeds_number(10.0, speed_step=bad)  # type: ignore[arg-type]
+        with pytest.raises(FreqOfflineError, match="分箱步长"):
+            find_speed_interval(1.0, speeds_number=10, speed_step=bad)  # type: ignore[arg-type]
+
 
 def test_compute_frequency_row_sum_and_percentages():
     """测试多样本合成数据：行和 1000‰ 守恒、百分比求和 100% 守恒。"""

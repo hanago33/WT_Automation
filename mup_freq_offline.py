@@ -77,6 +77,17 @@ def find_direction_interval(direction: float, nb_sectors: int = 16) -> float:
     raise FreqOfflineError(f"风向角度无法归入任何扇区: {direction}")
 
 
+def _validate_speed_step(speed_step: Any) -> None:
+    """分箱步长必须是正有限数值；与 nb_sectors 校验同类，避免裸异常/负分箱。"""
+    if (
+        isinstance(speed_step, bool)
+        or not isinstance(speed_step, (int, float))
+        or not math.isfinite(float(speed_step))
+        or float(speed_step) <= 0.0
+    ):
+        raise FreqOfflineError(f"分箱步长 speed_step 必须为正有限数值: {speed_step!r}")
+
+
 def find_speed_interval(
     speed: float, speeds_number: int, speed_step: float = 1.0
 ) -> float:
@@ -87,6 +98,7 @@ def find_speed_interval(
     - 常规风速分箱: 第 i 箱 (i = 1..speeds_number)，区间为 ( (i-1)*step, i*step ]，左开右闭，
       含 1e-5 上界容差吸收。
     """
+    _validate_speed_step(speed_step)
     if not math.isfinite(speed) or speed < 0.0:
         raise FreqOfflineError(f"风速值必须为非负有限数值: {speed}")
 
@@ -115,6 +127,7 @@ def compute_speeds_number(
     - 若 speedsNumber == 0 或 speedsNumber * speedStep < maxSpeed，则 speedsNumber += 1
     - 上限截断受 speed_max (默认 40.0) 控制。
     """
+    _validate_speed_step(speed_step)
     if not math.isfinite(max_speed) or max_speed <= 0.0:
         return 1
 
