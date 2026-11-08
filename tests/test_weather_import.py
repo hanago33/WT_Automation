@@ -754,6 +754,19 @@ class TestWeatherFreqOfflineIntegration(unittest.TestCase):
         self.assertIn("重复", str(ctx.exception))
         self.assertIn(str(w.DATASENS_WIND_SPEED), str(ctx.exception))
 
+        # delta 复核 D1：风向 92 分支必须独立锁住（变异 MB：只留 44 时本断言变红）
+        records_dir = [
+            (638000000000000000, [
+                (w.DATASENS_WIND_SPEED, "10.0"),
+                (w.DATASENS_WIND_DIRECTION, "180.0"),
+                (w.DATASENS_WIND_DIRECTION, "270.0"),
+            ]),
+        ]
+        with self.assertRaises(ValueError) as ctx_dir:
+            w.extract_wind_series(records_dir)
+        self.assertIn("记录 #0", str(ctx_dir.exception))
+        self.assertIn(str(w.DATASENS_WIND_DIRECTION), str(ctx_dir.exception))
+
         # 非 44/92 的其它通道重复不影响风速/风向提取（本函数不解释它们）
         records_other = [
             (638000000000000000, [
