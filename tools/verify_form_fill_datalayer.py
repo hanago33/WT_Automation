@@ -89,6 +89,13 @@ ATTACHED_COUNTS = (
     # 克隆路径为每个机型快照独立深拷贝，行数应与克隆源一致
     ("WRAWTType", "WRAAnalysis_Id={id}"),
 )
+# 创建期占位行必须为 NULL 的「结果列」清单（与两个写者的 _verify／契约一致）。
+# 单一来源：2b 断言在这里取列名，任何一侧改口径都只改这一处。
+CFD_OUTPUTS_NULL_COLUMNS = ("Mesh", "Convergence", "Date", "Hour_Start",
+                            "Global_Duration", "Computation_Duration",
+                            "ErrorCode", "AutoConvergenceStep")
+POST_CFD_OUTPUTS_NULL_COLUMNS = ("Date", "Hour_Start", "Global_Duration",
+                                 "Computation_Duration", "ErrorCode")
 
 
 def log(msg: str) -> None:
@@ -137,6 +144,49 @@ def diff_fingerprint(before: dict, after: dict) -> list[str]:
 def count(db: str, sql: str) -> int:
     rows = mw._query_rows(db, sql)
     return int(rows[0][0]) if rows and rows[0] else -1
+
+
+def _null_predicate(columns: tuple[str, ...]) -> str:
+    """把列名清单拼成 SQL 谓词：`A IS NULL AND B IS NULL ...`（不做 Python 侧过滤）。"""
+    return " AND ".join("%s IS NULL" % column for column in columns)
+
+
+def cfd_placeholder_checks(cfd_plan: dict, directions: list, count_fn) -> list[tuple[str, bool, str]]:
+    """逐条返回创建期占位行不变量的 (label, ok, detail)，不连库、不做 I/O。
+
+    cfd_plan 取 `mup_cfd_import` 计划里的 cfd_ids / outputs_ids / post_outputs_ids；
+    directions 是本轮要建的风向列表；count_fn(sql) -> int 是唯一的数据库出口
+    （生产实现是 `count(copy_db, sql)`）。SQL 一律用 `mw._sql_literal` 拼，
+    与生产计划形状完全一致——3 组断言（长度三元配对、CFDOutputs、PostCFDOutputs）
+    不做任何 Python 侧替代，避免测试好写而放宽真库口径。
+    """
+    plan = cfd_plan or {}
+    cfd_ids = list(plan.get("cfd_ids") or [])
+    out_ids = list(plan.get("outputs_ids") or [])
+    post_ids = list(plan.get("post_outputs_ids") or [])
+    checks: list[tuple[str, bool, str]] = [(
+        "计划携带每个 CFD 的占位行 GUID 对",
+        len(cfd_ids) == len(out_ids) == len(post_ids) == len(directions),
+        "cfd=%d outputs=%d post=%d directions=%d"
+        % (len(cfd_ids), len(out_ids), len(post_ids), len(directions)),
+    )]
+    out_null = _null_predicate(CFD_OUTPUTS_NULL_COLUMNS)
+    post_null = _null_predicate(POST_CFD_OUTPUTS_NULL_COLUMNS)
+    for cfd_id, out_id, post_id in zip(cfd_ids, out_ids, post_ids):
+        out_n = count_fn(
+            "SELECT COUNT(*) FROM dbo.CFDOutputs WHERE CFD_Id=%s AND Id=%s "
+            "AND ExecutionStatus=0 AND %s;"
+            % (mw._sql_literal(cfd_id), mw._sql_literal(out_id), out_null))
+        post_n = count_fn(
+            "SELECT COUNT(*) FROM dbo.PostCFDOutputs WHERE CFD_Id=%s AND Id=%s "
+            "AND ExecutionStatus=0 AND %s;"
+            % (mw._sql_literal(cfd_id), mw._sql_literal(post_id), post_null))
+        checks.append((
+            "CFD %s 恰 1+1 行创建期占位行（status=0，结果列全 NULL）" % str(cfd_id)[:8],
+            out_n == 1 and post_n == 1,
+            "CFDOutputs=%d PostCFDOutputs=%d" % (out_n, post_n),
+        ))
+    return checks
 
 
 def build_copy_db(copy_db: str, bak_dir: Path, replace: bool = False) -> tuple[bool, str]:
@@ -243,31 +293,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2b) 创建期占位行不变量（2026-11-08 CFD UI 复盘 §4.2）：逐对象恰 1+1 行、Id 匹配计划、
     # ExecutionStatus=0、其余结果列全 NULL。两表不参与步骤 5 的「结果表零增量」对账。
-    cfd_plan = applied.data.get("plan") or {}
-    cfd_ids = cfd_plan.get("cfd_ids") or []
-    out_ids = cfd_plan.get("outputs_ids") or []
-    post_ids = cfd_plan.get("post_outputs_ids") or []
-    check("计划携带每个 CFD 的占位行 GUID 对",
-          len(cfd_ids) == len(out_ids) == len(post_ids) == len(directions),
-          "cfd=%d outputs=%d post=%d directions=%d"
-          % (len(cfd_ids), len(out_ids), len(post_ids), len(directions)))
-    out_null = ("Mesh IS NULL AND Convergence IS NULL AND Date IS NULL AND Hour_Start IS NULL "
-                "AND Global_Duration IS NULL AND Computation_Duration IS NULL "
-                "AND ErrorCode IS NULL AND AutoConvergenceStep IS NULL")
-    post_null = ("Date IS NULL AND Hour_Start IS NULL AND Global_Duration IS NULL "
-                 "AND Computation_Duration IS NULL AND ErrorCode IS NULL")
-    for cfd_id, out_id, post_id in zip(cfd_ids, out_ids, post_ids):
-        out_n = count(args.copy_db,
-                      "SELECT COUNT(*) FROM dbo.CFDOutputs WHERE CFD_Id=%s AND Id=%s "
-                      "AND ExecutionStatus=0 AND %s;"
-                      % (mw._sql_literal(cfd_id), mw._sql_literal(out_id), out_null))
-        post_n = count(args.copy_db,
-                       "SELECT COUNT(*) FROM dbo.PostCFDOutputs WHERE CFD_Id=%s AND Id=%s "
-                       "AND ExecutionStatus=0 AND %s;"
-                       % (mw._sql_literal(cfd_id), mw._sql_literal(post_id), post_null))
-        check("CFD %s 恰 1+1 行创建期占位行（status=0，结果列全 NULL）" % cfd_id[:8],
-              out_n == 1 and post_n == 1,
-              "CFDOutputs=%d PostCFDOutputs=%d" % (out_n, post_n))
+    for label, passed, detail in cfd_placeholder_checks(
+            applied.data.get("plan") or {}, directions,
+            lambda sql: count(args.copy_db, sql)):
+        check(label, passed, detail)
 
     # 3) 克隆综合5 建综合6
     syn_spec = synth.SynthesisSpec(site=args.site, case=args.case, name=args.name,
