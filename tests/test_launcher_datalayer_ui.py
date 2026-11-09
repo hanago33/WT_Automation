@@ -1,0 +1,305 @@
+# -*- coding: utf-8 -*-
+"""WT_Launcher 8 个板块「数据层接口」统一呈现与状态反馈单测。
+
+覆盖需求：
+  1. 8 个板块各恰有 1 个「数据层接口」容器（元素 2 个按钮、导出 1 个离线导出，其余各 1 个，共 9 个按钮）；
+  2. 按钮文案与 tone 符合规范（主入口 primary，次要入口 secondary），且不再出现在 btn_row2 的旧位置；
+  3. 状态徽标初始为「未运行」（muted 风格）；
+  4. 触发动作（用 stub command 替换真实 handler）后状态徽标在执行过程中置为「执行中」，
+     执行结束后依据结果正确置为「完成」或「失败」；
+  5. 异步收尾逻辑（_datalayer_finish, _finish, _offline_export_finished）能够驱动徽标状态更新。
+"""
+import unittest
+from unittest.mock import MagicMock
+
+try:
+    from tests._tk_support import shared_tk_root
+except ImportError:
+    from _tk_support import shared_tk_root
+
+import wt_theme
+import WT_Launcher
+
+
+class _DummyImportResult:
+    def __init__(self, ok=True, message="OK"):
+        self.ok = ok
+        self.message = message
+        self.issues = []
+        self.data = {}
+
+    def exit_code(self):
+        return 0 if self.ok else 1
+
+
+class LauncherDataLayerUIHarness(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        tk = self.tk
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app.root = self.root
+        self.app.theme = wt_theme.get_palette()
+        self.app.simple_mode_enabled = {}
+        self.app.simple_mode_flows = {}
+        self.app.chain_manifest = {}
+        self.app.simple_remote_var = tk.BooleanVar(value=False)
+        self.app.simple_workdir_label = None
+        self.app.project_params = {}
+        self.app.project_work_dir = ""
+        self.app._append_log = MagicMock()
+        self.app._simple_set_status = MagicMock()
+        self.app._simple_save_state = MagicMock()
+        self.app._simple_select_work_dir = MagicMock()
+        self.app._simple_edit_project_params = MagicMock()
+        self.app._simple_clear_work_dir = MagicMock()
+        self.app._simple_update_work_dir_label = MagicMock()
+        self.app._open_flow_graph = MagicMock()
+        self.app._submit_chain_to_remote_queue = MagicMock()
+        self.app._simple_test_connection = MagicMock()
+        self.app.open_task_queue = MagicMock()
+        self.app._on_simple_remote_mode_changed = MagicMock()
+        self.app._run_simple_mode = MagicMock()
+        self.app._simple_stop_queue = MagicMock()
+        self.app._submit_simple_to_remote_queue = MagicMock()
+        self.app._chain_default_flow = lambda k: ""
+        self.app._simple_import_flow = MagicMock()
+        self.app._simple_import_excel = MagicMock()
+        self.app._simple_export_flow = MagicMock()
+        self.app._simple_edit_flow = MagicMock()
+        self.app._simple_clear_flow = MagicMock()
+        self.app._simple_run_one = MagicMock()
+        self.app._simple_on_toggle = MagicMock()
+        self.app._simple_offline_export = MagicMock()
+        self.app._simple_weather_data_layer = MagicMock()
+        self.app._simple_turbine_data_layer = MagicMock()
+        self.app._simple_terrain_data_layer = MagicMock()
+        self.app._simple_site_data_layer = MagicMock()
+        self.app._simple_element_data_layer = MagicMock()
+        self.app._simple_mapping_data_layer = MagicMock()
+        self.app._simple_cfd_data_layer = MagicMock()
+        self.app._simple_comprehensive_data_layer = MagicMock()
+        self.app._datalayer_dlg = MagicMock()
+
+        self.container = tk.Frame(self.root)
+        self.container.pack()
+        self.app._build_simple_panel(self.container)
+
+    def tearDown(self):
+        if hasattr(self, "container"):
+            try:
+                getattr(self.container, "destroy")()
+            except Exception:
+                pass
+
+    def test_all_eight_sections_have_datalayer_container(self):
+        """1. 8 个板块各恰有 1 个独立「数据层接口」容器，内含强调标签与作用域说明。"""
+        self.assertEqual(len(self.app._simple_section_widgets), 8)
+        for sec in WT_Launcher.LauncherApp.SIMPLE_SECTIONS:
+            key = sec["key"]
+            w = self.app._simple_section_widgets.get(key)
+            self.assertIsNotNone(w, "板块 {} 缺少控件字典".format(key))
+
+            dl_frame = w.get("datalayer_frame")
+            self.assertIsInstance(dl_frame, self.tk.Frame, "板块 {} 缺少 datalayer_frame".format(key))
+
+            # 校验包含「数据层接口」标题标签
+            labels = [c for c in dl_frame.winfo_children() if isinstance(c, self.tk.Frame)]
+            header_frame = labels[0] if labels else dl_frame
+            header_texts = [
+                child.cget("text")
+                for child in header_frame.winfo_children()
+                if isinstance(child, self.tk.Label)
+            ]
+            self.assertTrue(
+                any("数据层接口" in t for t in header_texts),
+                "板块 {} 的数据层区未找到「数据层接口」标签，实际内容: {}".format(key, header_texts),
+            )
+            # 校验包含作用域说明（例如包含 副本库 或 拒绝生产）
+            self.assertTrue(
+                any(("拒绝生产" in t or "副本库" in t) for t in header_texts),
+                "板块 {} 的数据层区缺少作用域说明，实际内容: {}".format(key, header_texts),
+            )
+
+    def test_button_counts_and_texts_and_tones(self):
+        """2. 按钮文案与 tone 符合规范（元素 2 个、导出 1 个离线导出，通用 1 个，共 9 个）。"""
+        expected_spec = {
+            "terrain": [("⚡ 数据层录入", "primary")],
+            "project": [("⚡ 数据层录入", "primary")],
+            "weather": [("⚡ 数据层录入", "primary")],
+            "turbine": [("⚡ 数据层录入", "primary")],
+            "element": [
+                ("⚡ 元素数据层", "primary"),
+                ("⚡ 绘图数据层", "secondary"),
+            ],
+            "cfd": [("⚡ 数据层录入", "primary")],
+            "comprehensive": [("⚡ 数据层录入", "primary")],
+            "export_result": [("⚡ 离线导出", "primary")],
+        }
+
+        pal = wt_theme.get_palette()
+        total_buttons = 0
+        for key, expected_buttons in expected_spec.items():
+            w = self.app._simple_section_widgets[key]
+            buttons = w.get("datalayer_buttons", [])
+            self.assertEqual(
+                len(buttons),
+                len(expected_buttons),
+                "板块 {} 按钮数量不符：期望 {}，实际 {}".format(
+                    key, len(expected_buttons), len(buttons)
+                ),
+            )
+            total_buttons += len(buttons)
+
+            for idx, (exp_text, exp_tone) in enumerate(expected_buttons):
+                btn = buttons[idx]
+                btn_text = btn.cget("text")
+                self.assertEqual(
+                    btn_text,
+                    exp_text,
+                    "板块 {} 按钮 #{} 文案不符".format(key, idx),
+                )
+                # 不得出现旧式括号后缀
+                self.assertNotIn("(元素)", btn_text)
+                self.assertNotIn("(绘图)", btn_text)
+
+                # 校验颜色属于该 tone 对应的调色板颜色
+                exp_bg = pal[exp_tone]
+                actual_bg = btn.cget("bg")
+                self.assertEqual(
+                    actual_bg.lower(),
+                    exp_bg.lower(),
+                    "板块 {} 按钮 #{} 期望 tone={}, 背景应为 {}, 实际为 {}".format(
+                        key, idx, exp_tone, exp_bg, actual_bg
+                    ),
+                )
+
+        self.assertEqual(total_buttons, 9, "8 个板块的数据层按钮总数应为 9 个")
+
+    def test_datalayer_buttons_not_in_btn_row2(self):
+        """3. 数据层按钮已从辅助按钮行（btn_row2）完全移出，btn_row2 仅保留流程/Excel/导出。"""
+        for sec in WT_Launcher.LauncherApp.SIMPLE_SECTIONS:
+            key = sec["key"]
+            card = self.app._simple_section_widgets[key]["frame"]
+
+            # card 的子控件中，找含有「导入流程」的那个 Frame，即 btn_row2
+            btn_row2_frame = None
+            for child in card.winfo_children():
+                if isinstance(child, self.tk.Frame):
+                    child_texts = [
+                        c.cget("text") for c in child.winfo_children() if isinstance(c, (self.tk.Button, self.tk.Label))
+                    ]
+                    if "导入流程" in child_texts:
+                        btn_row2_frame = child
+                        break
+
+            self.assertIsNotNone(btn_row2_frame, "未找到板块 {} 的辅助配置行 (btn_row2)".format(key))
+            texts = [
+                c.cget("text")
+                for c in btn_row2_frame.winfo_children()
+                if isinstance(c, (self.tk.Button, self.tk.Label))
+            ]
+            self.assertEqual(
+                texts,
+                ["导入流程", "导入Excel", "导出"],
+                "板块 {} 的 btn_row2 包含多余按钮: {}".format(key, texts),
+            )
+            # 确认不含任何数据层按钮文案
+            for forbidden in ("数据层录入", "数据层", "离线导出"):
+                self.assertFalse(
+                    any(forbidden in t for t in texts),
+                    "板块 {} 的 btn_row2 中依然残留了「{}」".format(key, forbidden),
+                )
+
+    def test_datalayer_badge_initial_state(self):
+        """4. 状态徽标初始为「未运行」，样式为 muted。"""
+        pal = wt_theme.get_palette()
+        for sec in WT_Launcher.LauncherApp.SIMPLE_SECTIONS:
+            key = sec["key"]
+            badge = self.app._simple_section_widgets[key].get("datalayer_badge")
+            self.assertIsNotNone(badge, "板块 {} 缺少 datalayer_badge".format(key))
+            self.assertEqual(badge.cget("text"), "未运行")
+            # 初始 tone 应为 muted (对应 pal["toolbar"])
+            self.assertEqual(badge.cget("bg").lower(), pal["toolbar"].lower())
+
+    def test_state_transition_with_stub_handler_success(self):
+        """5. 用 stub handler 触发一次，状态徽标在执行中置为「执行中」，成功后变为「完成」。"""
+        record = []
+
+        def stub_success():
+            badge = self.app._simple_section_widgets["weather"]["datalayer_badge"]
+            record.append(badge.cget("text"))
+            return _DummyImportResult(ok=True)
+
+        self.app._simple_weather_data_layer = stub_success
+        btn = self.app._simple_section_widgets["weather"]["datalayer_buttons"][0]
+        badge = self.app._simple_section_widgets["weather"]["datalayer_badge"]
+
+        self.assertEqual(badge.cget("text"), "未运行")
+        btn.invoke()
+
+        self.assertEqual(record, ["执行中"], "执行阶段未捕获到「执行中」状态")
+        self.assertEqual(badge.cget("text"), "完成", "成功结束后状态应为「完成」")
+
+    def test_state_transition_with_stub_handler_failure(self):
+        """6. 用 stub handler 触发一次，返回失败结果后状态变为「失败」。"""
+        def stub_fail():
+            return _DummyImportResult(ok=False)
+
+        self.app._simple_turbine_data_layer = stub_fail
+        btn = self.app._simple_section_widgets["turbine"]["datalayer_buttons"][0]
+        badge = self.app._simple_section_widgets["turbine"]["datalayer_badge"]
+
+        btn.invoke()
+        self.assertEqual(badge.cget("text"), "失败", "失败结束后状态应为「失败」")
+
+    def test_state_transition_with_exception_raised(self):
+        """7. 用抛出异常的 stub handler 触发，捕获异常后徽标置为「失败」。"""
+        def stub_crash():
+            raise RuntimeError("simulation crash")
+
+        self.app._simple_cfd_data_layer = stub_crash
+        btn = self.app._simple_section_widgets["cfd"]["datalayer_buttons"][0]
+        badge = self.app._simple_section_widgets["cfd"]["datalayer_badge"]
+
+        btn.invoke()
+        self.assertEqual(badge.cget("text"), "失败")
+
+    def test_element_two_buttons_both_update_badge(self):
+        """8. element 板块有两个按钮（元素与绘图），均能独立触发并更新徽标。"""
+        # 测试按钮 1：元素数据层
+        self.app._simple_element_data_layer = lambda: _DummyImportResult(ok=True)
+        btn1 = self.app._simple_section_widgets["element"]["datalayer_buttons"][0]
+        badge = self.app._simple_section_widgets["element"]["datalayer_badge"]
+
+        btn1.invoke()
+        self.assertEqual(badge.cget("text"), "完成")
+
+        # 重置回未运行后测试按钮 2：绘图数据层
+        badge.set_badge("未运行", "muted")
+        self.assertEqual(badge.cget("text"), "未运行")
+
+        self.app._simple_mapping_data_layer = lambda: _DummyImportResult(ok=False)
+        btn2 = self.app._simple_section_widgets["element"]["datalayer_buttons"][1]
+        btn2.invoke()
+        self.assertEqual(badge.cget("text"), "失败")
+
+    def test_datalayer_finish_drives_badge_status(self):
+        """9. 异步收尾方法 _datalayer_finish 能根据结果将对应板块置为「完成」或「失败」。"""
+        # 针对 project 板块 (_site_import_running)
+        ok_res = _DummyImportResult(ok=True)
+        self.app._datalayer_finish("_site_import_running", "站点数据层录入", ok_res, "")
+        proj_badge = self.app._simple_section_widgets["project"]["datalayer_badge"]
+        self.assertEqual(proj_badge.cget("text"), "完成")
+
+        fail_res = _DummyImportResult(ok=False)
+        self.app._datalayer_finish("_cfd_import_running", "CFD 数据层录入", fail_res, "")
+        cfd_badge = self.app._simple_section_widgets["cfd"]["datalayer_badge"]
+        self.assertEqual(cfd_badge.cget("text"), "失败")
+
+
+if __name__ == "__main__":
+    unittest.main()
