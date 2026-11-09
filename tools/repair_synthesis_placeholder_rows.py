@@ -74,11 +74,9 @@ if str(_REPO_ROOT) not in sys.path:
 import mup_cfd_import  # noqa: E402
 import mup_weather_import as mw  # noqa: E402
 from mup_synthesis_import import (  # noqa: E402
-    SEED_WT_COPY_TABLES,
     T_ELEMENTS,
     T_OUTPUTS,
     T_WRAWTYPE,
-    T_WT_COPY_COLS,
     T_WTTYPE_CERT,
     T_WTTYPE_CURVE,
     T_WTTYPE_CURVECOLL,
@@ -89,18 +87,13 @@ from mup_synthesis_import import (  # noqa: E402
 
 __all__ = [
     "OUTPUTS_NULL_COLUMNS",
-    "OUTPUTS_TABLE",
     "REQUIRED_TABLE_SCHEMAS",
-    "WRAWTT_TABLE",
     "apply_repair",
     "build_repair_plan",
     "main",
     "run",
 ]
 
-OUTPUTS_TABLE = "WROutputs"
-WRAWTT_TABLE = "WRAWTType"
-ELEMENTS_TABLE = "WRAAnalysisElements"
 OUTPUTS_NULL_COLUMNS = (
     "Date",
     "Hour_Start",
@@ -148,7 +141,9 @@ def _check_columns(db: str, table: str, expected: dict[str, str]) -> None:
     sql = ("SELECT c.name, ty.name FROM sys.columns c "
            "JOIN sys.types ty ON ty.user_type_id=c.user_type_id "
            "JOIN sys.tables t ON t.object_id=c.object_id "
-           f"WHERE t.name={mw._sql_literal(table)} ORDER BY c.column_id;")
+           "JOIN sys.schemas s ON s.schema_id=t.schema_id "
+           f"WHERE s.name='dbo' AND t.name={mw._sql_literal(table)} "
+           "ORDER BY c.column_id;")
     rows = mw._query_rows(db, sql)
     actual = {r[0]: r[1] for r in rows}
     missing = sorted(set(expected) - set(actual))
@@ -654,70 +649,62 @@ def build_repair_plan(db: str, synthesis: str = "",
 
 # --- 写后复核与 apply -------------------------------------------------------
 def _post_verify(db: str, plan: dict) -> mw.ImportResult:
-    """逐综合复核 outputs / WTT / 子树 / 元素引用一致性。"""
+    """逐综合复核 outputs / WTT / 子树 / 元素引用一致性（全局异常防护，异常一律折成 VERIFY 触发回滚）。"""
     checks: dict[str, bool] = {}
-    for item in plan["items"]:
-        syn_id = item["synthesis_id"]
-        tag = syn_id[:8]
+    try:
+        for item in plan["items"]:
+            syn_id = item["synthesis_id"]
+            tag = syn_id[:8]
 
-        if "outputs_missing" in item["actions"]:
-            sql = ("SELECT WRAnalysis_Id, COUNT(*), "
-                   "SUM(CASE WHEN ISNULL(ExecutionStatus,-1)<>0 THEN 1 ELSE 0 END), "
-                   + ", ".join(f"SUM(CASE WHEN {col} IS NOT NULL THEN 1 ELSE 0 END)"
-                               for col in OUTPUTS_NULL_COLUMNS)
-                   + f" FROM dbo.WROutputs WHERE WRAnalysis_Id={mw._sql_literal(syn_id)} "
-                   + "GROUP BY WRAnalysis_Id;")
-            try:
+            if "outputs_missing" in item["actions"]:
+                sql = ("SELECT WRAnalysis_Id, COUNT(*), "
+                       "SUM(CASE WHEN ISNULL(ExecutionStatus,-1)<>0 THEN 1 ELSE 0 END), "
+                       + ", ".join(f"SUM(CASE WHEN {col} IS NOT NULL THEN 1 ELSE 0 END)"
+                                   for col in OUTPUTS_NULL_COLUMNS)
+                       + f" FROM dbo.WROutputs WHERE WRAnalysis_Id={mw._sql_literal(syn_id)} "
+                       + "GROUP BY WRAnalysis_Id;")
                 rows = mw._query_rows(db, sql)
-            except Exception as exc:  # noqa: BLE001
-                return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                                       f"写后复核查询 WROutputs 失败: {exc}")
-            row = rows[0] if rows else None
-            checks[f"outputs_count_{tag}"] = bool(row) and _int(row[1]) == 1
-            if row and _int(row[1]) == 1:
-                checks[f"outputs_status_{tag}"] = _int(row[2]) == 0
-                for col, val in zip(OUTPUTS_NULL_COLUMNS, row[3:]):
-                    checks[f"outputs_{col}_{tag}"] = _int(val) == 0
-            else:
-                checks[f"outputs_status_{tag}"] = False
-                for col in OUTPUTS_NULL_COLUMNS:
-                    checks[f"outputs_{col}_{tag}"] = False
+                row = rows[0] if rows else None
+                checks[f"outputs_count_{tag}"] = bool(row) and _int(row[1]) == 1
+                if row and _int(row[1]) == 1:
+                    checks[f"outputs_status_{tag}"] = _int(row[2]) == 0
+                    for col, val in zip(OUTPUTS_NULL_COLUMNS, row[3:]):
+                        checks[f"outputs_{col}_{tag}"] = _int(val) == 0
+                else:
+                    checks[f"outputs_status_{tag}"] = False
+                    for col in OUTPUTS_NULL_COLUMNS:
+                        checks[f"outputs_{col}_{tag}"] = False
 
-        if "wtt_foreign" in item["actions"]:
-            new_wtt_id = item["new_wtt_id"]
-            new_cert_id = item["new_cert_id"]
-            new_des_id = item["new_des_id"]
-            new_pow_id = item["new_pow_id"]
-            new_thr_id = item["new_thr_id"]
-            expected_el_count = item["elements_to_update"]
+            if "wtt_foreign" in item["actions"]:
+                new_wtt_id = item["new_wtt_id"]
+                new_cert_id = item["new_cert_id"]
+                new_des_id = item["new_des_id"]
+                new_pow_id = item["new_pow_id"]
+                new_thr_id = item["new_thr_id"]
+                expected_el_count = item["elements_to_update"]
 
-            # 1. 检查 WRAWTType
-            try:
+                # 1. 检查 WRAWTType
                 wtt_rows = mw._query_rows(
                     db,
                     f"SELECT Id, Certification_Id, Design_Id, PowerCurves_Id, ThrustCurves_Id "
                     f"FROM dbo.WRAWTType WHERE WRAAnalysis_Id={mw._sql_literal(syn_id)};"
                 )
-            except Exception as exc:  # noqa: BLE001
-                return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                                       f"写后复核查询 WRAWTType 失败: {exc}")
-            checks[f"wtt_count_{tag}"] = len(wtt_rows) == 1
-            if len(wtt_rows) == 1:
-                wrow = wtt_rows[0]
-                checks[f"wtt_id_{tag}"] = (wrow[0].lower() == new_wtt_id.lower())
-                checks[f"wtt_cert_{tag}"] = (wrow[1].lower() == new_cert_id.lower())
-                checks[f"wtt_design_{tag}"] = (wrow[2].lower() == new_des_id.lower())
-                checks[f"wtt_power_{tag}"] = (wrow[3].lower() == new_pow_id.lower())
-                checks[f"wtt_thrust_{tag}"] = (wrow[4].lower() == new_thr_id.lower())
-            else:
-                checks[f"wtt_id_{tag}"] = False
-                checks[f"wtt_cert_{tag}"] = False
-                checks[f"wtt_design_{tag}"] = False
-                checks[f"wtt_power_{tag}"] = False
-                checks[f"wtt_thrust_{tag}"] = False
+                checks[f"wtt_count_{tag}"] = len(wtt_rows) == 1
+                if len(wtt_rows) == 1:
+                    wrow = wtt_rows[0]
+                    checks[f"wtt_id_{tag}"] = (wrow[0].lower() == new_wtt_id.lower())
+                    checks[f"wtt_cert_{tag}"] = (wrow[1].lower() == new_cert_id.lower())
+                    checks[f"wtt_design_{tag}"] = (wrow[2].lower() == new_des_id.lower())
+                    checks[f"wtt_power_{tag}"] = (wrow[3].lower() == new_pow_id.lower())
+                    checks[f"wtt_thrust_{tag}"] = (wrow[4].lower() == new_thr_id.lower())
+                else:
+                    checks[f"wtt_id_{tag}"] = False
+                    checks[f"wtt_cert_{tag}"] = False
+                    checks[f"wtt_design_{tag}"] = False
+                    checks[f"wtt_power_{tag}"] = False
+                    checks[f"wtt_thrust_{tag}"] = False
 
-            # 2. 检查子树 4 条快照行存在
-            try:
+                # 2. 检查子树 4 条快照行存在
                 sub_sql = (
                     "SELECT "
                     f"(SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id={mw._sql_literal(new_cert_id)}), "
@@ -726,48 +713,46 @@ def _post_verify(db: str, plan: dict) -> mw.ImportResult:
                     f"(SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id={mw._sql_literal(new_thr_id)});"
                 )
                 sub_rows = mw._query_rows(db, sub_sql)
-            except Exception as exc:  # noqa: BLE001
-                return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                                       f"写后复核查询子树行失败: {exc}")
-            if sub_rows and len(sub_rows[0]) == 4:
-                checks[f"subtree_cert_{tag}"] = _int(sub_rows[0][0]) == 1
-                checks[f"subtree_design_{tag}"] = _int(sub_rows[0][1]) == 1
-                checks[f"subtree_power_{tag}"] = _int(sub_rows[0][2]) == 1
-                checks[f"subtree_thrust_{tag}"] = _int(sub_rows[0][3]) == 1
-            else:
-                checks[f"subtree_cert_{tag}"] = False
-                checks[f"subtree_design_{tag}"] = False
-                checks[f"subtree_power_{tag}"] = False
-                checks[f"subtree_thrust_{tag}"] = False
+                if sub_rows and len(sub_rows[0]) == 4:
+                    checks[f"subtree_cert_{tag}"] = _int(sub_rows[0][0]) == 1
+                    checks[f"subtree_design_{tag}"] = _int(sub_rows[0][1]) == 1
+                    checks[f"subtree_power_{tag}"] = _int(sub_rows[0][2]) == 1
+                    checks[f"subtree_thrust_{tag}"] = _int(sub_rows[0][3]) == 1
+                else:
+                    checks[f"subtree_cert_{tag}"] = False
+                    checks[f"subtree_design_{tag}"] = False
+                    checks[f"subtree_power_{tag}"] = False
+                    checks[f"subtree_thrust_{tag}"] = False
 
-            # 3. 检查元素引用：更新目标数量一致且无残留 foreign
-            try:
+                # 3. 检查元素引用：更新目标数量一致且无残留 foreign
                 el_sql = (
                     "SELECT "
-                    f"SUM(CASE WHEN WindTurbineType_Id={mw._sql_literal(new_wtt_id)} THEN 1 ELSE 0 END), "
-                    f"SUM(CASE WHEN WindTurbineType_Id IS NOT NULL AND WindTurbineType_Id<>{mw._sql_literal(new_wtt_id)} THEN 1 ELSE 0 END) "
+                    f"ISNULL(SUM(CASE WHEN WindTurbineType_Id={mw._sql_literal(new_wtt_id)} THEN 1 ELSE 0 END), 0), "
+                    f"ISNULL(SUM(CASE WHEN WindTurbineType_Id IS NOT NULL AND WindTurbineType_Id<>{mw._sql_literal(new_wtt_id)} THEN 1 ELSE 0 END), 0) "
                     f"FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id={mw._sql_literal(syn_id)};"
                 )
                 el_rows = mw._query_rows(db, el_sql)
-            except Exception as exc:  # noqa: BLE001
-                return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                                       f"写后复核查询元素失败: {exc}")
-            if el_rows and len(el_rows[0]) == 2:
-                updated_cnt = _int(el_rows[0][0])
-                foreign_cnt = _int(el_rows[0][1])
-                checks[f"elements_updated_{tag}"] = updated_cnt == expected_el_count
-                checks[f"elements_no_foreign_{tag}"] = foreign_cnt == 0
-            else:
-                checks[f"elements_updated_{tag}"] = False
-                checks[f"elements_no_foreign_{tag}"] = False
+                if el_rows and len(el_rows[0]) == 2:
+                    updated_cnt = _int(el_rows[0][0])
+                    foreign_cnt = _int(el_rows[0][1])
+                    checks[f"elements_updated_{tag}"] = updated_cnt == expected_el_count
+                    checks[f"elements_no_foreign_{tag}"] = foreign_cnt == 0
+                else:
+                    checks[f"elements_updated_{tag}"] = False
+                    checks[f"elements_no_foreign_{tag}"] = False
 
-    if not all(checks.values()):
+        if not all(checks.values()):
+            return mw.ImportResult(
+                False, mw.ImportCode.VERIFY,
+                "写后复核不一致（应恰 1 行占位 outputs、WTT 快照子树存在、元素无 foreign 引用）",
+                data={"checks": checks})
+        return mw.ImportResult(True, mw.ImportCode.OK, "写后复核通过",
+                               data={"checks": checks, "objects": len(plan["items"])})
+    except Exception as exc:  # noqa: BLE001
         return mw.ImportResult(
             False, mw.ImportCode.VERIFY,
-            "写后复核不一致（应恰 1 行占位 outputs、WTT 快照子树存在、元素无 foreign 引用）",
-            data={"checks": checks})
-    return mw.ImportResult(True, mw.ImportCode.OK, "写后复核通过",
-                           data={"checks": checks, "objects": len(plan["items"])})
+            f"写后复核执行异常（已折成 VERIFY 以触发回滚）: {exc}",
+            data={"verify_exception": str(exc), "checks": checks})
 
 
 def apply_repair(db: str, plan: dict) -> mw.ImportResult:
@@ -776,7 +761,13 @@ def apply_repair(db: str, plan: dict) -> mw.ImportResult:
     if not ok:
         return mw.ImportResult(False, mw.ImportCode.DB_WRITE,
                                "写库失败: " + (err or out))
-    verified = _post_verify(db, plan)
+    try:
+        verified = _post_verify(db, plan)
+    except Exception as exc:  # noqa: BLE001
+        verified = mw.ImportResult(
+            False, mw.ImportCode.VERIFY,
+            f"写后复核执行异常（已折成 VERIFY 以触发回滚）: {exc}",
+            data={"verify_exception": str(exc)})
     if not verified.ok:
         rb_ok, rb_out, rb_err = mw._run_sql(db, plan["rollback_sql"], timeout=180)
         data = dict(verified.data or {})
@@ -812,6 +803,7 @@ def run(db: str, synthesis: str = "", apply: bool = False,
     checked = mup_cfd_import._check_db_name(db)
     if not checked.ok:
         return checked
+    db = checked.data["db"]
     if apply:
         # fail-fast：生产库/非白名单在任何读库动作之前就拒绝（生产库零接触）。
         if mw.is_prod_db(db):
@@ -866,11 +858,10 @@ def _payload(result: mw.ImportResult, mode: str, db: str) -> dict:
         "ambiguous": data.get("ambiguous", []),
         "plan": data.get("plan"),
         "out_dir": data.get("out_dir", ""),
+        "verify": data.get("verify"),
     }
     if result.ok:
         payload["message"] = result.message
-        if "verify" in data:
-            payload["verify"] = data["verify"]
     else:
         payload["code"] = result.code
         payload["message"] = result.message
@@ -882,6 +873,11 @@ def _render_human(payload: dict) -> None:
     print("目标库: %s    模式: %s" % (payload["db"], payload["mode"]))
     if not payload["ok"]:
         print("[失败] code=%s  %s" % (payload.get("code"), payload["message"]))
+        verify = payload.get("verify") or {}
+        if verify.get("rollback"):
+            rb = verify["rollback"]
+            print("  [自动回滚] executed=%s ok=%s error=%s" % (
+                rb.get("executed"), rb.get("ok"), rb.get("error") or "无"))
         return
     plan = payload["plan"] or {}
     print("扫描综合对象: %d" % payload["scanned"])

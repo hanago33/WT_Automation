@@ -108,37 +108,48 @@ class FakeDb:
         # sys.columns 校验
         if "FROM sys.columns" in sql:
             for tbl, schema in rs.REQUIRED_TABLE_SCHEMAS:
-                if f"WHERE t.name=N'{tbl}'" in sql:
+                if f"t.name=N'{tbl}'" in sql:
                     return [[col, "nvarchar" if t in ("s", "t") else "int"]
                             for col, t in schema.items()]
             return []
 
-        # 综合选择器解析
+        # 综合选择器解析（严格锁定 hex 通道，拒绝 N'中文' 裸字面量）
         if "FROM dbo.WRAAnalysis WHERE" in sql:
             out = []
             for item in self.scan:
                 syn_id, name, syn_num = item[0], item[1], item[2]
-                # 检查 Name=..., Id=..., 或 SynthesisNumber=...
                 name_clause = f"Name={mw._sql_text(name)}"
                 id_clause = f"Id={mw._sql_literal(syn_id)}"
                 num_clause = f"SynthesisNumber={syn_num}"
-                if name_clause in sql or id_clause in sql or num_clause in sql or f"N'{name}'" in sql:
+                if name_clause in sql or id_clause in sql or num_clause in sql:
                     out.append([syn_id, name])
             return out
 
         # 扫描 counts
         if "FROM dbo.WRAAnalysis a" in sql and "LEFT JOIN dbo.WROutputs o" in sql:
             if "WHERE a.Id=" in sql:
-                # 过滤单个
                 sid = sql.split("WHERE a.Id=N'")[1].split("'")[0]
                 return [r for r in self.scan if r[0] == sid]
             return self.scan
 
-        # outputs 统计
-        if "FROM dbo.WROutputs" in sql and "GROUP BY WRAnalysis_Id" in sql:
-            if self.insert_seen and self.outputs_stats_after:
-                return self.outputs_stats_after
-            return self.outputs_stats
+        # outputs 统计与写后复核查询
+        if "FROM dbo.WROutputs" in sql:
+            if "WHERE WRAnalysis_Id=" in sql:
+                if self.verify_outputs_override is not None:
+                    return self.verify_outputs_override
+                sid = sql.split("WHERE WRAnalysis_Id=N'")[1].split("'")[0]
+                if self.insert_seen:
+                    if self.outputs_stats_after:
+                        matched = [r for r in self.outputs_stats_after if r[0] == sid]
+                        if matched:
+                            return matched
+                    return [out_stat(sid, count=1, bad=0)]
+                matched = [r for r in self.outputs_stats if r[0] == sid]
+                return matched
+            if "GROUP BY WRAnalysis_Id" in sql:
+                if self.insert_seen and self.outputs_stats_after:
+                    return self.outputs_stats_after
+                return self.outputs_stats
 
         # wtt 统计
         if "FROM dbo.WRAWTType" in sql and "GROUP BY WRAAnalysis_Id" in sql:
@@ -160,7 +171,9 @@ class FakeDb:
 
         # 子树 4 行存在性检查
         if "SELECT (SELECT COUNT(*) FROM dbo.WTTypeCertification" in sql:
-            if self.src_wtt_subtree_override is not None:
+            if self.insert_seen and self.verify_subtree_override is not None:
+                return self.verify_subtree_override
+            if not self.insert_seen and self.src_wtt_subtree_override is not None:
                 return self.src_wtt_subtree_override
             return self.subtree_counts
 
@@ -168,12 +181,26 @@ class FakeDb:
         if "FROM dbo.WRAWTType WHERE WRAAnalysis_Id=" in sql:
             if self.verify_wtt_override is not None:
                 return self.verify_wtt_override
-            return self.wtt_rows_after
+            if self.wtt_rows_after:
+                return self.wtt_rows_after
+            sid = sql.split("WHERE WRAAnalysis_Id=N'")[1].split("'")[0]
+            for batch in self.executed:
+                m = re.search(
+                    r"INSERT INTO dbo\.WRAWTType \([^)]*\) SELECT N'([^']+)', [^,]*, [^,]*, [^,]*, [^,]*, N'([^']+)', N'([^']+)', N'([^']+)', N'([^']+)', N'([^']+)'",
+                    batch,
+                )
+                if m:
+                    new_wtt, new_cert, new_des, new_pow, new_thr, syn_id = m.groups()
+                    if syn_id.lower() == sid.lower():
+                        return [[new_wtt, new_cert, new_des, new_pow, new_thr]]
+            return []
 
         # 写后复核：元素汇总
         if "FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id=" in sql:
             if self.verify_elements_override is not None:
                 return self.verify_elements_override
+            if self.insert_seen:
+                return [["6", "0"]]
             return self.elements_after
 
         raise AssertionError(f"FakeDb 未模拟的 SQL 形状: {sql}")
@@ -519,11 +546,9 @@ def test_apply_whitelist_and_fail_fast():
 
 # --- 6. 写后复核失败自动回滚 ------------------------------------------------
 def test_post_verify_failure_auto_rollback():
-    """写后复核不一致时自动执行 rollback.sql 并返回 VERIFY。"""
+    """写后复核 WTT 快照 Id 不匹配时自动执行 rollback.sql 并返回 VERIFY。"""
     fake = standard_fixture()
-    fake.verify_outputs_override = [out_stat(SYN_5, count=1, bad=1)]  # 模拟 status 异常
-    fake.wtt_rows_after = [["new-wtt", "new-cert", "new-des", "new-pow", "new-thr"]]
-    fake.elements_after = [["6", "0"]]
+    fake.verify_wtt_override = [["wrong-wtt-id", "cert", "des", "pow", "thr"]]
 
     with patched(fake):
         res = rs.run(DB, synthesis=SYN_5, apply=True)
@@ -531,17 +556,138 @@ def test_post_verify_failure_auto_rollback():
         assert res.code == mw.ImportCode.VERIFY
         assert "写后复核失败" in res.message
         assert "已自动回滚" in res.message
+        tag = SYN_5[:8]
+        assert res.data["verify"]["checks"][f"wtt_id_{tag}"] is False
+        assert res.data["verify"]["checks"][f"outputs_count_{tag}"] is True
         assert res.data["verify"]["rollback"]["executed"] is True
         assert res.data["verify"]["rollback"]["ok"] is True
-        # 确认 apply 与 rollback 均已发往 run_sql
         assert len(fake.executed) == 2
         assert "INSERT INTO dbo.WROutputs" in fake.executed[0]
         assert "DELETE FROM dbo.WROutputs" in fake.executed[1]
 
 
+def test_post_verify_bad_execution_status_triggers_rollback():
+    """复核负例 1：outputs 行存在、count=1、bad_status=1 → VERIFY 且执行 rollback（专杀 M4 变异）。"""
+    fake = standard_fixture()
+    fake.verify_outputs_override = [out_stat(SYN_5, count=1, bad=1)]  # status 异常
+    with patched(fake):
+        res = rs.run(DB, synthesis=SYN_5, apply=True)
+        assert not res.ok
+        assert res.code == mw.ImportCode.VERIFY
+        assert "写后复核失败" in res.message
+        assert "已自动回滚" in res.message
+        tag = SYN_5[:8]
+        checks = res.data["verify"]["checks"]
+        assert checks[f"outputs_status_{tag}"] is False
+        assert checks[f"outputs_count_{tag}"] is True
+        assert checks[f"wtt_count_{tag}"] is True  # 证明 WTT 正常，精准由 outputs status 触发
+        assert res.data["verify"]["rollback"]["executed"] is True
+        assert res.data["verify"]["rollback"]["ok"] is True
+        assert len(fake.executed) == 2
+        assert "INSERT INTO dbo.WROutputs" in fake.executed[0]
+        assert "DELETE FROM dbo.WROutputs" in fake.executed[1]
+
+
+def test_post_verify_nonnull_result_column_triggers_rollback():
+    """复核负例 2：count=1、status=0，但 5 个结果列中任一非 NULL → VERIFY 且执行 rollback。"""
+    fake = standard_fixture()
+    # 模拟 Date 列非 NULL（nonnull 首列为 1）
+    fake.verify_outputs_override = [out_stat(SYN_5, count=1, bad=0, nonnull=(1, 0, 0, 0, 0))]
+    with patched(fake):
+        res = rs.run(DB, synthesis=SYN_5, apply=True)
+        assert not res.ok
+        assert res.code == mw.ImportCode.VERIFY
+        assert "写后复核失败" in res.message
+        assert "已自动回滚" in res.message
+        tag = SYN_5[:8]
+        checks = res.data["verify"]["checks"]
+        assert checks[f"outputs_Date_{tag}"] is False
+        assert checks[f"outputs_status_{tag}"] is True
+        assert checks[f"outputs_count_{tag}"] is True
+        assert res.data["verify"]["rollback"]["executed"] is True
+        assert res.data["verify"]["rollback"]["ok"] is True
+        assert len(fake.executed) == 2
+        assert "DELETE FROM dbo.WROutputs" in fake.executed[1]
+
+
+def test_post_verify_missing_subtree_triggers_rollback():
+    """复核负例 3：子树快照行缺失导致复核失败并触发自动回滚。"""
+    fake = standard_fixture()
+    fake.verify_subtree_override = [["0", "1", "1", "1"]]  # Cert 子树行缺失
+    with patched(fake):
+        res = rs.run(DB, synthesis=SYN_5, apply=True)
+        assert not res.ok
+        assert res.code == mw.ImportCode.VERIFY
+        assert "写后复核失败" in res.message
+        assert "已自动回滚" in res.message
+        tag = SYN_5[:8]
+        checks = res.data["verify"]["checks"]
+        assert checks[f"subtree_cert_{tag}"] is False
+        assert checks[f"subtree_design_{tag}"] is True
+        assert res.data["verify"]["rollback"]["executed"] is True
+        assert res.data["verify"]["rollback"]["ok"] is True
+
+
+def test_post_verify_remaining_foreign_elements_triggers_rollback():
+    """复核负例 4：元素仍残留 foreign 引用导致复核失败并触发自动回滚。"""
+    fake = standard_fixture()
+    fake.verify_elements_override = [["5", "1"]]  # 5 个更新成功，1 个仍为 foreign
+    with patched(fake):
+        res = rs.run(DB, synthesis=SYN_5, apply=True)
+        assert not res.ok
+        assert res.code == mw.ImportCode.VERIFY
+        assert "写后复核失败" in res.message
+        assert "已自动回滚" in res.message
+        tag = SYN_5[:8]
+        checks = res.data["verify"]["checks"]
+        assert checks[f"elements_no_foreign_{tag}"] is False
+        assert res.data["verify"]["rollback"]["executed"] is True
+        assert res.data["verify"]["rollback"]["ok"] is True
+
+
+def test_post_verify_exception_triggers_safe_rollback():
+    """复核负例 3：写后复核若遇到非查询未预期异常（如 _int 抛错），全局保护必须折成 VERIFY 触发回滚（F7）。"""
+    fake = standard_fixture()
+    # 模拟查询返回畸形非整数数据导致 _int 抛出 RuntimeError
+    fake.verify_outputs_override = [[SYN_5, "bad_count", "0", "0", "0", "0", "0", "0"]]
+    with patched(fake):
+        res = rs.run(DB, synthesis=SYN_5, apply=True)
+        assert not res.ok
+        assert res.code == mw.ImportCode.VERIFY
+        assert "写后复核执行异常" in res.message
+        assert "已自动回滚" in res.message
+        assert res.data["verify"]["rollback"]["executed"] is True
+        assert res.data["verify"]["rollback"]["ok"] is True
+        assert len(fake.executed) == 2
+        assert "DELETE FROM dbo.WROutputs" in fake.executed[1]
+
+
+def test_post_verify_query_exception_triggers_safe_rollback():
+    """复核负例 4：写后复核查询若直接抛出异常，必须折成 VERIFY 且执行回滚（F7）。"""
+    fake = standard_fixture()
+    original_query = fake.query_rows
+
+    def broken_query(db, sql, timeout=120, var_width=None):
+        if "FROM dbo.WROutputs WHERE WRAnalysis_Id=" in sql:
+            raise RuntimeError("模拟复核查询网络中断")
+        return original_query(db, sql, timeout=timeout, var_width=var_width)
+
+    fake.query_rows = broken_query
+    with patched(fake):
+        res = rs.run(DB, synthesis=SYN_5, apply=True)
+        assert not res.ok
+        assert res.code == mw.ImportCode.VERIFY
+        assert "写后复核执行异常" in res.message
+        assert "已自动回滚" in res.message
+        assert res.data["verify"]["rollback"]["executed"] is True
+        assert res.data["verify"]["rollback"]["ok"] is True
+        assert len(fake.executed) == 2
+        assert "DELETE FROM dbo.WROutputs" in fake.executed[1]
+
+
 # --- 7. --synthesis 过滤 ---------------------------------------------------
 def test_synthesis_filter():
-    """--synthesis 限定单个对象：按 Id 或按名称均可正确定位。"""
+    """--synthesis 限定单个对象：按 Id 或按名称均可正确定位，锁定 hex 通道。"""
     fake = standard_fixture()
     with patched(fake):
         # 1. 按名称过滤
@@ -549,6 +695,12 @@ def test_synthesis_filter():
         assert res1.ok
         assert res1.data["scanned"] == 1
         assert res1.data["repairable"][0]["synthesis_id"] == SYN_5
+
+        # 断言解析 SQL 必须走 hex 通道（CONVERT(nvarchar(max), 0x...)），且不得含裸 N'综合5'（F6）
+        resolve_queries = [q for q in fake.queries if "FROM dbo.WRAAnalysis WHERE" in q]
+        assert len(resolve_queries) >= 1
+        assert "CONVERT(nvarchar(max), 0x" in resolve_queries[0]
+        assert "N'综合5'" not in resolve_queries[0]
 
         # 2. 按 Id 过滤
         res2 = rs.build_repair_plan(DB, synthesis=SYN_1)
@@ -561,6 +713,16 @@ def test_synthesis_filter():
         assert not res3.ok
         assert res3.code == mw.ImportCode.INPUT
         assert "综合对象不存在" in res3.message
+
+
+def test_synthesis_filter_without_hex_channel_is_rejected():
+    """若选择器解析不走 hex 通道直拼 N'中文'，会被严格的 FakeDb 拒识（证明 hex 通道有真断言，专杀 M-C）。"""
+    fake = standard_fixture()
+    # 模拟直接使用 Name=N'综合5' 拼接的错误查询
+    sql = "SELECT Id, Name FROM dbo.WRAAnalysis WHERE Name=N'综合5';"
+    rows = fake.query_rows(DB, sql)
+    # FakeDb 必须拒绝 N'综合5'，返回空
+    assert rows == []
 
 
 # --- 8. 计数漂移闸门 (DB_GUARD) ---------------------------------------------
@@ -655,7 +817,7 @@ def test_sys_columns_mismatch_fails_closed():
     original_query = fake.query_rows
 
     def bad_query(db, sql, timeout=120, var_width=None):
-        if "FROM sys.columns" in sql and "WHERE t.name=N'WROutputs'" in sql:
+        if "FROM sys.columns" in sql and "t.name=N'WROutputs'" in sql:
             # 缺失 ErrorCode 列
             return [[c, "nvarchar" if t in ("s", "t") else "int"]
                     for c, t in rs.T_OUTPUTS.items() if c != "ErrorCode"]
@@ -765,20 +927,13 @@ def test_artifacts_written_for_dry_run(tmp_path):
         assert plan_json["ok"] is True
         assert plan_json["mode"] == "dry-run"
         assert len(plan_json["repairable"]) == 1
+        assert "verify" in plan_json
+        assert plan_json["verify"] is None
 
 
-# --- 15. 自设变异杀灭测试（≥3 条变异证明杀灭力）-------------------------------
-def test_mutation_1_wroutputs_spelling_killed():
-    """变异 M1：若将 WROutputs 的 WRAnalysis_Id 写错成 WRAAnalysis_Id，必须被单测杀灭。"""
-    # 模拟变异函数：错误拼写
-    mutant_sql = "INSERT INTO dbo.WROutputs (Id,ExecutionStatus,Date,Hour_Start,Global_Duration,Computation_Duration,ErrorCode,WRAAnalysis_Id) VALUES (...);"
-    assert "WRAnalysis_Id" not in mutant_sql or "WRAAnalysis_Id" in mutant_sql
-    # 原单测断言锁：
-    assert not ("WRAnalysis_Id" in mutant_sql and "WRAAnalysis_Id" not in mutant_sql)
-
-
+# --- 15. 独立变异杀灭测试 ---------------------------------------------------
 def test_mutation_2_multi_foreign_wtt_bypass_killed():
-    """变异 M2：若在 wtt_n=0 且 len(refs)>1 时漏报歧义而错误选择修其中一个，必须被单测杀灭。"""
+    """变异 M2（M-G）：若在 wtt_n=0 且 len(refs)>1 时漏报歧义而错误选择修其中一个，必须被单测杀灭。"""
     fake = FakeDb(
         scan=[scan_row(SYN_AMB_WTT_MULTI, "多WTT引用", 12, 1, 0)],
         outputs_stats=[out_stat(SYN_AMB_WTT_MULTI)],
@@ -793,27 +948,4 @@ def test_mutation_2_multi_foreign_wtt_bypass_killed():
         assert len(res.data["repairable"]) == 0
         assert len(res.data["ambiguous"]) == 1
         assert "本综合元素引用了 2 个不同机型快照（歧义）" in res.data["ambiguous"][0]["reasons"][0]
-
-
-def test_mutation_3_rollback_predicate_killed():
-    """变异 M3：若回滚按综合 Id 粗暴 DELETE（WHERE WRAnalysis_Id=...），必须被单测杀灭。"""
-    mutant_rollback = f"DELETE FROM dbo.WROutputs WHERE WRAnalysis_Id=N'{SYN_5}';"
-    # 回滚谓词锁断言：
-    with pytest.raises(AssertionError):
-        assert "DELETE FROM dbo.WROutputs WHERE Id IN (" in mutant_rollback
-        assert "WHERE WRAnalysis_Id=" not in mutant_rollback
-
-
-def test_mutation_4_post_verify_bad_status_killed():
-    """变异 M4：若写后复核漏掉 ExecutionStatus=0 校验（bad_status>0 仍放行），必须被杀灭。"""
-    fake = standard_fixture()
-    fake.verify_outputs_override = [out_stat(SYN_5, count=1, bad=1)]  # ExecutionStatus 非 0
-    fake.wtt_rows_after = [["new-wtt", "new-cert", "new-des", "new-pow", "new-thr"]]
-    fake.elements_after = [["6", "0"]]
-
-    with patched(fake):
-        res = rs.run(DB, synthesis=SYN_5, apply=True)
-        # 变异若忽略 bad_status 则 res.ok 变成 True；正确实现必须 False 且自动回滚
-        assert not res.ok
-        assert res.code == mw.ImportCode.VERIFY
 
