@@ -181,20 +181,41 @@ def verify_row(row, plan, sha=None, parent=None, micro_atlas="") -> list:
             parent or plan.case_id, micro_atlas]
 
 
+def make_cfd_outputs_row(cfd_id, outputs_id, status=0, mesh="NULL", convergence="NULL",
+                         date="NULL", hour_start="NULL", global_duration="NULL",
+                         computation_duration="NULL", error_code="NULL",
+                         auto_convergence_step="NULL") -> list:
+    """CFDOutputs 行形状（与 _verify 查询的 11 列一一对应）。"""
+    return [cfd_id, outputs_id, str(status), mesh, convergence,
+            date, hour_start, global_duration, computation_duration,
+            error_code, auto_convergence_step]
+
+
+def make_post_cfd_outputs_row(cfd_id, post_id, status=0, date="NULL",
+                              hour_start="NULL", global_duration="NULL",
+                              computation_duration="NULL", error_code="NULL") -> list:
+    """PostCFDOutputs 行形状（与 _verify 查询的 8 列一一对应）。"""
+    return [cfd_id, post_id, str(status), date, hour_start,
+            global_duration, computation_duration, error_code]
+
+
 def outputs_rows_for(plan, status=0, outputs=None, post=None):
-    """两个 Outputs 表的读数（行形状 = verify 查询的 (CFD_Id, Id, ExecutionStatus)）。
+    """两个 Outputs 表的读数（行形状与 _verify 扩列后的一致）。
 
     默认是「健康」读数：每个容器（主行 + Atlas 行组）恰 1 行、Id 是计划 GUID、
-    ExecutionStatus=0；outputs/post 显式传值用于构造缺行/多行/非 0/被覆盖的坏场景。
+    ExecutionStatus=0，其余结果列均为 SQL NULL（文本 'NULL'）；
+    outputs/post 显式传值用于构造缺行/多行/非 0/被覆盖/结果列非 NULL 的异常场景。
     """
     containers = [(row["cfd_id"], row["outputs_id"], row["post_outputs_id"])
                   for row in plan.rows]
     containers += [(a["atlas_cfd_id"], a["outputs_id"], a["post_outputs_id"])
                    for a in plan.atlas_rows]
     out_rows = outputs if outputs is not None else [
-        [cfd_id, outputs_id, str(status)] for cfd_id, outputs_id, _ in containers]
+        make_cfd_outputs_row(cfd_id, outputs_id, status=status)
+        for cfd_id, outputs_id, _ in containers]
     post_rows = post if post is not None else [
-        [cfd_id, post_id, str(status)] for cfd_id, _, post_id in containers]
+        make_post_cfd_outputs_row(cfd_id, post_id, status=status)
+        for cfd_id, _, post_id in containers]
     return out_rows, post_rows
 
 
@@ -694,12 +715,14 @@ class TestOutputsPlaceholderRows(unittest.TestCase):
                       % (atlas["post_outputs_id"], atlas["atlas_cfd_id"]), sql)
 
     def test_rollback_deletes_outputs_before_parents(self):
-        # FK 顺序：CFDOutputs/PostCFDOutputs（CFD_Id→CFD.Id）先删，再 ComputationObject，再 CFD
+        # FK 顺序：CFDOutputs/PostCFDOutputs（按父键 CFD_Id 清理）先删，再 ComputationObject，再 CFD
         res = plan_for(site="test", directions=[22, 247])
         plan = res.data["plan_obj"]
         rb = plan.rollback_sql
-        self.assertIn("DELETE FROM dbo.CFDOutputs WHERE Id IN", rb)
-        self.assertIn("DELETE FROM dbo.PostCFDOutputs WHERE Id IN", rb)
+        self.assertIn("DELETE FROM dbo.CFDOutputs WHERE CFD_Id IN (", rb)
+        self.assertIn("DELETE FROM dbo.PostCFDOutputs WHERE CFD_Id IN (", rb)
+        self.assertNotIn("DELETE FROM dbo.CFDOutputs WHERE Id IN", rb)
+        self.assertNotIn("DELETE FROM dbo.PostCFDOutputs WHERE Id IN", rb)
         self.assertLess(rb.index("DELETE FROM dbo.CFDOutputs"),
                         rb.index("DELETE FROM dbo.ComputationObject"))
         self.assertLess(rb.index("DELETE FROM dbo.PostCFDOutputs"),
@@ -707,19 +730,77 @@ class TestOutputsPlaceholderRows(unittest.TestCase):
         self.assertLess(rb.index("DELETE FROM dbo.ComputationObject"),
                         rb.index("DELETE FROM dbo.CFD WHERE"))
         for row in plan.rows:
-            self.assertIn(row["outputs_id"], rb)
-            self.assertIn(row["post_outputs_id"], rb)
+            self.assertIn(row["cfd_id"], rb)
+            self.assertNotIn(row["outputs_id"], rb)
+            self.assertNotIn(row["post_outputs_id"], rb)
 
     def test_atlas_rollback_covers_atlas_placeholders(self):
+        # C3: Atlas 行组的占位行同样由父键 CFD_Id 清理
         res = plan_for(site="test", directions=[22], atlas=True, atlas_nb_micro_x=2,
                        atlas_nb_micro_y=3, allow_unverified_atlas=True)
         plan = res.data["plan_obj"]
         rb = plan.rollback_sql
         atlas = plan.atlas_rows[0]
-        self.assertIn(atlas["outputs_id"], rb)
-        self.assertIn(atlas["post_outputs_id"], rb)
+        self.assertIn(atlas["atlas_cfd_id"], rb)
+        self.assertNotIn(atlas["outputs_id"], rb)
+        self.assertNotIn(atlas["post_outputs_id"], rb)
         self.assertEqual(rb.count("DELETE FROM dbo.CFDOutputs"), 1)
         self.assertEqual(rb.count("DELETE FROM dbo.PostCFDOutputs"), 1)
+
+    def test_rollback_deletes_by_cfd_id_and_omits_outputs_ids(self):
+        # C3: CFDOutputs/PostCFDOutputs DELETE 使用 WHERE CFD_Id IN，且 Id 清单不出现
+        res = plan_for(site="test", directions=[22, 247], atlas=True, atlas_nb_micro_x=2,
+                       atlas_nb_micro_y=3, allow_unverified_atlas=True)
+        plan = res.data["plan_obj"]
+        rb = plan.rollback_sql
+        all_cfd_ids = [row["cfd_id"] for row in plan.rows] + [a["atlas_cfd_id"] for a in plan.atlas_rows]
+        all_outputs_ids = [row["outputs_id"] for row in plan.rows] + [a["outputs_id"] for a in plan.atlas_rows]
+        all_post_ids = [row["post_outputs_id"] for row in plan.rows] + [a["post_outputs_id"] for a in plan.atlas_rows]
+
+        self.assertIn("DELETE FROM dbo.CFDOutputs WHERE CFD_Id IN (", rb)
+        self.assertIn("DELETE FROM dbo.PostCFDOutputs WHERE CFD_Id IN (", rb)
+        self.assertNotIn("DELETE FROM dbo.CFDOutputs WHERE Id IN", rb)
+        self.assertNotIn("DELETE FROM dbo.PostCFDOutputs WHERE Id IN", rb)
+
+        # 所有容器的 cfd_id 必须出现在回滚脚本中
+        for cfd_id in all_cfd_ids:
+            self.assertIn(cfd_id, rb)
+
+        # 任何 outputs_id / post_outputs_id 均不得出现在回滚脚本中（C3 避免误导与失效）
+        for oid in all_outputs_ids:
+            self.assertNotIn(oid, rb)
+        for pid in all_post_ids:
+            self.assertNotIn(pid, rb)
+
+    def test_rollback_heals_foreign_covered_outputs_id(self):
+        # C3: 构造「行 Id 被覆盖、CFD_Id 仍指向本容器」的场景，证明该 DELETE 仍能命中自愈
+        res = plan_for(site="test", directions=[22])
+        plan = res.data["plan_obj"]
+        target_cfd = plan.rows[0]["cfd_id"]
+        planned_outputs_id = plan.rows[0]["outputs_id"]
+        foreign_outputs_id = "ffffffff-9999-4444-8888-000000000000"
+
+        # 模拟库内行：Id 被覆盖成了 foreign_outputs_id，但 CFD_Id 仍是指向本容器
+        # 若按 Id 删除：WHERE Id IN ('planned_outputs_id') -> 删不到 foreign 行 -> 留下孤儿 -> 随后的 DELETE CFD 报 FK 违规
+        # 若按 CFD_Id 删除：WHERE CFD_Id IN ('target_cfd') -> 无论其 Id 是什么，均能被清理
+        rb = plan.rollback_sql
+        cfd_outputs_stmt = [s for s in rb.splitlines() if "FROM dbo.CFDOutputs" in s][0]
+        self.assertIn("WHERE CFD_Id IN", cfd_outputs_stmt)
+        self.assertIn(target_cfd, cfd_outputs_stmt)
+        self.assertNotIn(planned_outputs_id, cfd_outputs_stmt)
+        self.assertNotIn(foreign_outputs_id, cfd_outputs_stmt)
+        self.assertIn(mw._sql_literal(target_cfd), cfd_outputs_stmt)
+
+    def test_is_sql_null_semantics(self):
+        # 单元级：断言 _is_sql_null 严格区分 SQL NULL 与空串/零值（锁住「空串不是 SQL NULL」）
+        self.assertTrue(cf._is_sql_null(None))
+        self.assertTrue(cf._is_sql_null("NULL"))
+        self.assertTrue(cf._is_sql_null("NULL "))
+        self.assertTrue(cf._is_sql_null("null"))
+        self.assertTrue(cf._is_sql_null(" null \n"))
+        self.assertFalse(cf._is_sql_null(""))
+        self.assertFalse(cf._is_sql_null("   "))
+        self.assertFalse(cf._is_sql_null("0"))
 
 
 class TestWriteGuardAndVerify(unittest.TestCase):
@@ -755,6 +836,10 @@ class TestWriteGuardAndVerify(unittest.TestCase):
         self.assertTrue(any(k.startswith("readback_pairs_") for k in got.data["checks"]),
                         "SHA 无关的内容直证必须进了校验负载")
         self.assertIn("DAS_Stability", got.data["asserted_form_keys"])
+        for row in plan.rows:
+            tag = row["cfd_id"][:8]
+            self.assertTrue(got.data["checks"]["outputs_null_" + tag])
+            self.assertTrue(got.data["checks"]["post_null_" + tag])
 
     def test_verify_catches_silent_parent_change(self):
         res = plan_for(site="test", directions=[22, 247])
@@ -853,7 +938,10 @@ class TestWriteGuardAndVerify(unittest.TestCase):
         res = plan_for(site="test", directions=[22, 247])
         plan = res.data["plan_obj"]
         rows = [verify_row(row, plan) for row in plan.rows]
-        outputs = [[row["cfd_id"], row["outputs_id"], "0"] for row in plan.rows[:1]]
+        outputs = [
+            make_cfd_outputs_row(row["cfd_id"], row["outputs_id"])
+            for row in plan.rows[:1]
+        ]
         with unittest.mock.patch.object(
                 mw, "_query_rows", side_effect=verify_dispatch(rows, plan, outputs=outputs)), \
                 unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok):
@@ -866,9 +954,14 @@ class TestWriteGuardAndVerify(unittest.TestCase):
         res = plan_for(site="test", directions=[22, 247])
         plan = res.data["plan_obj"]
         rows = [verify_row(row, plan) for row in plan.rows]
-        outputs = [[row["cfd_id"], row["outputs_id"], "0"] for row in plan.rows]
-        outputs.append([plan.rows[0]["cfd_id"],
-                        "ffffffff-0000-0000-0000-000000000000", "0"])
+        outputs = [
+            make_cfd_outputs_row(row["cfd_id"], row["outputs_id"])
+            for row in plan.rows
+        ]
+        outputs.append(
+            make_cfd_outputs_row(plan.rows[0]["cfd_id"],
+                                 "ffffffff-0000-0000-0000-000000000000")
+        )
         with unittest.mock.patch.object(
                 mw, "_query_rows", side_effect=verify_dispatch(rows, plan, outputs=outputs)), \
                 unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok):
@@ -894,14 +987,126 @@ class TestWriteGuardAndVerify(unittest.TestCase):
         res = plan_for(site="test", directions=[22])
         plan = res.data["plan_obj"]
         rows = [verify_row(plan.rows[0], plan)]
-        outputs = [[plan.rows[0]["cfd_id"],
-                    "ffffffff-0000-0000-0000-000000000000", "0"]]
+        outputs = [
+            make_cfd_outputs_row(plan.rows[0]["cfd_id"],
+                                 "ffffffff-0000-0000-0000-000000000000")
+        ]
         with unittest.mock.patch.object(
                 mw, "_query_rows", side_effect=verify_dispatch(rows, plan, outputs=outputs)), \
                 unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok):
             got = cf._verify(COPY_DB, plan)
         self.assertEqual(got.code, mw.ImportCode.VERIFY)
         self.assertFalse(got.data["checks"]["outputs_id_" + plan.rows[0]["cfd_id"][:8]])
+
+    def test_verify_catches_cfd_outputs_non_null_date(self):
+        # C5: CFDOutputs 结果列（如 Date）非 NULL 必须判失败，防伪造计算结果
+        res = plan_for(site="test", directions=[22])
+        plan = res.data["plan_obj"]
+        rows = [verify_row(plan.rows[0], plan)]
+        outputs = [make_cfd_outputs_row(plan.rows[0]["cfd_id"], plan.rows[0]["outputs_id"],
+                                        date="2026-11-09 10:00:00")]
+        with unittest.mock.patch.object(
+                mw, "_query_rows", side_effect=verify_dispatch(rows, plan, outputs=outputs)), \
+                unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok):
+            got = cf._verify(COPY_DB, plan)
+        self.assertEqual(got.code, mw.ImportCode.VERIFY)
+        tag = plan.rows[0]["cfd_id"][:8]
+        self.assertFalse(got.data["checks"]["outputs_null_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_count_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_id_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_status_" + tag])
+        self.assertTrue(got.data["checks"]["post_null_" + tag])
+
+    def test_verify_catches_post_cfd_outputs_non_null_error_code(self):
+        # C5: PostCFDOutputs 结果列（如 ErrorCode）非 NULL 必须判失败
+        res = plan_for(site="test", directions=[22])
+        plan = res.data["plan_obj"]
+        rows = [verify_row(plan.rows[0], plan)]
+        post = [make_post_cfd_outputs_row(plan.rows[0]["cfd_id"], plan.rows[0]["post_outputs_id"],
+                                           error_code="1001")]
+        with unittest.mock.patch.object(
+                mw, "_query_rows", side_effect=verify_dispatch(rows, plan, post=post)), \
+                unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok):
+            got = cf._verify(COPY_DB, plan)
+        self.assertEqual(got.code, mw.ImportCode.VERIFY)
+        tag = plan.rows[0]["cfd_id"][:8]
+        self.assertFalse(got.data["checks"]["post_null_" + tag])
+        self.assertTrue(got.data["checks"]["post_count_" + tag])
+        self.assertTrue(got.data["checks"]["post_id_" + tag])
+        self.assertTrue(got.data["checks"]["post_status_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_null_" + tag])
+
+    def test_verify_catches_empty_string_result_column_as_non_null(self):
+        # 路径级：构造 CFDOutputs 某结果列返回 ''（空串非 SQL NULL），断言 _verify 失败且 outputs_null_<tag> 为 False
+        res = plan_for(site="test", directions=[22])
+        plan = res.data["plan_obj"]
+        rows = [verify_row(plan.rows[0], plan)]
+        # 生产读通道：sqlcmd 对空文本返回 ''，对 NULL 返回 'NULL'；若结果列为 '' 必须判违规
+        outputs = [make_cfd_outputs_row(plan.rows[0]["cfd_id"], plan.rows[0]["outputs_id"],
+                                        error_code="")]
+        with unittest.mock.patch.object(
+                mw, "_query_rows", side_effect=verify_dispatch(rows, plan, outputs=outputs)), \
+                unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok):
+            got = cf._verify(COPY_DB, plan)
+        self.assertEqual(got.code, mw.ImportCode.VERIFY)
+        tag = plan.rows[0]["cfd_id"][:8]
+        self.assertFalse(got.data["checks"]["outputs_null_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_count_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_id_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_status_" + tag])
+        self.assertTrue(got.data["checks"]["post_null_" + tag])
+
+    def test_verify_catches_atlas_cfd_outputs_non_null_mesh(self):
+        # C5: Atlas 行组的 CFDOutputs.Mesh 非 NULL 也必须 fail-closed
+        res = plan_for(site="test", directions=[22], atlas=True, atlas_nb_micro_x=4,
+                       atlas_nb_micro_y=5, allow_unverified_atlas=True)
+        plan = res.data["plan_obj"]
+        rows = [verify_row(plan.rows[0], plan,
+                           micro_atlas=plan.atlas_rows[0]["atlas_cfd_id"])]
+        atlas_rows = [[plan.atlas_rows[0]["atlas_cfd_id"], cf.DISC_ATLAS_CONTAINER,
+                       plan.spec.atlas_nb_micro_x, plan.spec.atlas_nb_micro_y,
+                       plan.atlas_rows[0]["atlas_computation_id"], ""]]
+        # 主行正常，Atlas 行的 Mesh 被污染为非 NULL
+        main_cfd_id = plan.rows[0]["cfd_id"]
+        main_out_id = plan.rows[0]["outputs_id"]
+        atlas_cfd_id = plan.atlas_rows[0]["atlas_cfd_id"]
+        atlas_out_id = plan.atlas_rows[0]["outputs_id"]
+        outputs = [
+            make_cfd_outputs_row(main_cfd_id, main_out_id),
+            make_cfd_outputs_row(atlas_cfd_id, atlas_out_id, mesh="0x010203"),
+        ]
+        with unittest.mock.patch.object(
+                mw, "_query_rows",
+                side_effect=verify_dispatch(rows, plan, outputs=outputs, atlas_rows=atlas_rows)), \
+                unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok):
+            got = cf._verify(COPY_DB, plan)
+        self.assertEqual(got.code, mw.ImportCode.VERIFY)
+        self.assertTrue(got.data["checks"]["outputs_null_" + main_cfd_id[:8]])
+        self.assertFalse(got.data["checks"]["outputs_null_" + atlas_cfd_id[:8]])
+
+    def test_verify_accepts_matching_rows_with_atlas(self):
+        # C5: 正常路径（新建 + Atlas）全部结果列为 NULL 时 verify 顺利通过
+        res = plan_for(site="test", directions=[22], atlas=True, atlas_nb_micro_x=4,
+                       atlas_nb_micro_y=5, allow_unverified_atlas=True)
+        plan = res.data["plan_obj"]
+        rows = [verify_row(plan.rows[0], plan,
+                           micro_atlas=plan.atlas_rows[0]["atlas_cfd_id"])]
+        atlas_rows = [[plan.atlas_rows[0]["atlas_cfd_id"], cf.DISC_ATLAS_CONTAINER,
+                       plan.spec.atlas_nb_micro_x, plan.spec.atlas_nb_micro_y,
+                       plan.atlas_rows[0]["atlas_computation_id"], ""]]
+        with unittest.mock.patch.object(
+                mw, "_query_rows",
+                side_effect=verify_dispatch(rows, plan, atlas_rows=atlas_rows)), \
+                unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok):
+            got = cf._verify(COPY_DB, plan)
+        self.assertTrue(got.ok, got.message)
+        self.assertEqual(got.data["outputs_containers"], 2)
+        main_tag = plan.rows[0]["cfd_id"][:8]
+        atlas_tag = plan.atlas_rows[0]["atlas_cfd_id"][:8]
+        self.assertTrue(got.data["checks"]["outputs_null_" + main_tag])
+        self.assertTrue(got.data["checks"]["post_null_" + main_tag])
+        self.assertTrue(got.data["checks"]["outputs_null_" + atlas_tag])
+        self.assertTrue(got.data["checks"]["post_null_" + atlas_tag])
 
     def test_verify_catches_post_outputs_missing_row(self):
         # PostCFDOutputs 同一不变量：缺行单独判失败（outputs 健康也不行）
