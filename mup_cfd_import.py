@@ -1432,19 +1432,31 @@ def _insert_sql(plan: CfdPlan) -> str:
 
 
 def _rollback_sql(plan: CfdPlan) -> str:
+    """生成回滚 SQL。
+
+    删除顺序严格按外键依赖（全部为 NO_ACTION，先子后父）：
+    CFDOutputs / PostCFDOutputs (CFD_Id -> CFD.Id)
+    -> ComputationObject (CFD_Id -> CFD.Id)
+    -> CFDAtlas (Id -> CFD.Id)
+    -> CFD (Id)
+
+    为什么 CFDOutputs / PostCFDOutputs 按 CFD_Id 删而不是按 Id 删（C3 自愈）：
+    容器（CFD）是本事务刚创建且在同一回滚批次中即将被删除的对象。
+    若占位行在写入后、回滚前被外部改写（例如 Id 被替换或覆盖），按 Id 删除将无法命中，
+    进而导致后续 DELETE dbo.CFD 被 FK_CFDOutputs_CFD / FK_PostCFDOutputs_CFD 阻挡抛错，
+    或留下孤儿占位行。按父键 CFD_Id 清理才能自愈；
+    这会删掉「挂在本次新建 CFD 下、但 Id 不是计划 GUID」的行——由于父容器本就要被整体撤销，
+    这些行是必须一同清掉的专属子行，绝非误删。
+    """
     lit = mw._sql_literal
     ids = [lit(row["computation_id"]) for row in plan.rows]
     ids += [lit(a["atlas_computation_id"]) for a in plan.atlas_rows]
     cfd_ids = [lit(row["cfd_id"]) for row in plan.rows]
     cfd_ids += [lit(a["atlas_cfd_id"]) for a in plan.atlas_rows]
-    outputs_ids = [lit(row["outputs_id"]) for row in plan.rows]
-    outputs_ids += [lit(a["outputs_id"]) for a in plan.atlas_rows]
-    post_ids = [lit(row["post_outputs_id"]) for row in plan.rows]
-    post_ids += [lit(a["post_outputs_id"]) for a in plan.atlas_rows]
-    # 删除顺序按 FK：CFDOutputs/PostCFDOutputs（CFD_Id→CFD.Id）→ ComputationObject →
-    # CFDAtlas → CFD；占位行与主行同一个事务，回滚也按同一份 Id 清单整组撤销。
-    stmts = ["DELETE FROM dbo.CFDOutputs WHERE Id IN (" + ",".join(outputs_ids) + ");",
-             "DELETE FROM dbo.PostCFDOutputs WHERE Id IN (" + ",".join(post_ids) + ");",
+    # 删除顺序按 FK：CFDOutputs/PostCFDOutputs（按父键 CFD_Id 清理以自愈）→ ComputationObject →
+    # CFDAtlas → CFD。
+    stmts = ["DELETE FROM dbo.CFDOutputs WHERE CFD_Id IN (" + ",".join(cfd_ids) + ");",
+             "DELETE FROM dbo.PostCFDOutputs WHERE CFD_Id IN (" + ",".join(cfd_ids) + ");",
              "DELETE FROM dbo.ComputationObject WHERE Id IN (" + ",".join(ids) + ");"]
     if plan.atlas_rows:
         stmts.append("DELETE FROM dbo.CFDAtlas WHERE Id IN ("
@@ -1452,6 +1464,29 @@ def _rollback_sql(plan: CfdPlan) -> str:
     stmts.append("DELETE FROM dbo.CFD WHERE Id IN (" + ",".join(cfd_ids) + ");")
     return ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;" + chr(10)
             + chr(10).join(stmts) + chr(10) + "COMMIT;" + chr(10))
+
+
+def _is_sql_null(val: Any) -> bool:
+    """sqlcmd 以 -s '|' 输出时，SQL NULL 渲染为文本 'NULL'；在 mock 中也兼容 None。
+
+    注意：空串 '' 是空文本，不是 SQL NULL，绝不能判定为 NULL。
+    """
+    if val is None:
+        return True
+    return str(val).strip().upper() == "NULL"
+
+
+CFD_OUTPUTS_QUERY_COLS = (
+    "CFD_Id", "Id", "ExecutionStatus", "Mesh", "Convergence",
+    "Date", "Hour_Start", "Global_Duration", "Computation_Duration",
+    "ErrorCode", "AutoConvergenceStep",
+)
+
+POST_CFD_OUTPUTS_QUERY_COLS = (
+    "CFD_Id", "Id", "ExecutionStatus",
+    "Date", "Hour_Start", "Global_Duration", "Computation_Duration",
+    "ErrorCode",
+)
 
 
 def _verify(db: str, plan: CfdPlan) -> mw.ImportResult:
@@ -1524,9 +1559,10 @@ def _verify(db: str, plan: CfdPlan) -> mw.ImportResult:
             checks["atlas_self_link_" + r[0][:8]] = (len(r) > 5 and r[5].strip() == "")
         if len(atlas_rows) != len(plan.atlas_rows):
             checks["all_atlas_rows_present"] = False
-    # Outputs 不变量（2026-11-08 CFD UI 复盘 §1.3/§4.2）：每个 CFD 容器必须恰好 1 行
-    # CFDOutputs + 1 行 PostCFDOutputs，且 ExecutionStatus 都是 0=Unknown；行 Id 就是
-    # 计划里生成的那两个 GUID。缺行（GUI NRE 的根源）/多行/被别人的行覆盖/非 0
+    # Outputs 不变量（2026-11-08 CFD UI 复盘 §1.3/§4.2，C3/C5 强化）：
+    # 每个 CFD 容器必须恰好 1 行 CFDOutputs + 1 行 PostCFDOutputs，
+    # 且 ExecutionStatus 都是 0=Unknown、行 Id 就是计划里生成的那两个 GUID、
+    # 其余结果列全为 SQL NULL。缺行（GUI NRE 的根源）/多行/被覆盖/非 0/结果列非 NULL
     # 一律 fail-closed（apply_plan 会带着这条失败自动执行 rollback.sql）。
     containers = [(row["cfd_id"], row["outputs_id"], row["post_outputs_id"])
                   for row in plan.rows]
@@ -1535,15 +1571,17 @@ def _verify(db: str, plan: CfdPlan) -> mw.ImportResult:
     container_ids = ",".join(lit(triple[0]) for triple in containers)
     try:
         outputs_rows = mw._query_rows(
-            db, "SELECT CFD_Id, Id, ExecutionStatus FROM dbo.CFDOutputs "
+            db, "SELECT " + ", ".join(CFD_OUTPUTS_QUERY_COLS) + " FROM dbo.CFDOutputs "
                 "WHERE CFD_Id IN (" + container_ids + ");")
         post_rows = mw._query_rows(
-            db, "SELECT CFD_Id, Id, ExecutionStatus FROM dbo.PostCFDOutputs "
+            db, "SELECT " + ", ".join(POST_CFD_OUTPUTS_QUERY_COLS) + " FROM dbo.PostCFDOutputs "
                 "WHERE CFD_Id IN (" + container_ids + ");")
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.VERIFY,
                                "Outputs 写后校验查询失败: " + str(exc))
-    for table_rows, prefix in ((outputs_rows, "outputs"), (post_rows, "post")):
+    for table_rows, prefix, query_cols in (
+            (outputs_rows, "outputs", CFD_OUTPUTS_QUERY_COLS),
+            (post_rows, "post", POST_CFD_OUTPUTS_QUERY_COLS)):
         grouped: dict[str, list] = {}
         for r in table_rows or []:
             if r and len(r) >= 3:
@@ -1561,6 +1599,14 @@ def _verify(db: str, plan: CfdPlan) -> mw.ImportResult:
                 checks[prefix + "_status_" + tag] = int(str(hits[0][2]).strip()) == 0
             except (TypeError, ValueError):
                 checks[prefix + "_status_" + tag] = False
+            # 结果列必须全为 SQL NULL（C5 纵深防御）
+            if len(hits[0]) != len(query_cols):
+                checks[prefix + "_null_" + tag] = False
+            else:
+                row_map = dict(zip(query_cols, hits[0]))
+                checks[prefix + "_null_" + tag] = all(
+                    _is_sql_null(row_map[col]) for col in query_cols[3:]
+                )
     if not all(checks.values()):
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致", data={"checks": checks})
     # SHA 无关的内容直证（P1-B）：先把关系列比完，再花一次 .NET 宿主把库里 blob 反解回来，
