@@ -791,6 +791,17 @@ class TestOutputsPlaceholderRows(unittest.TestCase):
         self.assertNotIn(foreign_outputs_id, cfd_outputs_stmt)
         self.assertIn(mw._sql_literal(target_cfd), cfd_outputs_stmt)
 
+    def test_is_sql_null_semantics(self):
+        # 单元级：断言 _is_sql_null 严格区分 SQL NULL 与空串/零值（锁住「空串不是 SQL NULL」）
+        self.assertTrue(cf._is_sql_null(None))
+        self.assertTrue(cf._is_sql_null("NULL"))
+        self.assertTrue(cf._is_sql_null("NULL "))
+        self.assertTrue(cf._is_sql_null("null"))
+        self.assertTrue(cf._is_sql_null(" null \n"))
+        self.assertFalse(cf._is_sql_null(""))
+        self.assertFalse(cf._is_sql_null("   "))
+        self.assertFalse(cf._is_sql_null("0"))
+
 
 class TestWriteGuardAndVerify(unittest.TestCase):
     def test_apply_refuses_production(self):
@@ -1024,6 +1035,26 @@ class TestWriteGuardAndVerify(unittest.TestCase):
         self.assertTrue(got.data["checks"]["post_id_" + tag])
         self.assertTrue(got.data["checks"]["post_status_" + tag])
         self.assertTrue(got.data["checks"]["outputs_null_" + tag])
+
+    def test_verify_catches_empty_string_result_column_as_non_null(self):
+        # 路径级：构造 CFDOutputs 某结果列返回 ''（空串非 SQL NULL），断言 _verify 失败且 outputs_null_<tag> 为 False
+        res = plan_for(site="test", directions=[22])
+        plan = res.data["plan_obj"]
+        rows = [verify_row(plan.rows[0], plan)]
+        # 生产读通道：sqlcmd 对空文本返回 ''，对 NULL 返回 'NULL'；若结果列为 '' 必须判违规
+        outputs = [make_cfd_outputs_row(plan.rows[0]["cfd_id"], plan.rows[0]["outputs_id"],
+                                        error_code="")]
+        with unittest.mock.patch.object(
+                mw, "_query_rows", side_effect=verify_dispatch(rows, plan, outputs=outputs)), \
+                unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok):
+            got = cf._verify(COPY_DB, plan)
+        self.assertEqual(got.code, mw.ImportCode.VERIFY)
+        tag = plan.rows[0]["cfd_id"][:8]
+        self.assertFalse(got.data["checks"]["outputs_null_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_count_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_id_" + tag])
+        self.assertTrue(got.data["checks"]["outputs_status_" + tag])
+        self.assertTrue(got.data["checks"]["post_null_" + tag])
 
     def test_verify_catches_atlas_cfd_outputs_non_null_mesh(self):
         # C5: Atlas 行组的 CFDOutputs.Mesh 非 NULL 也必须 fail-closed
