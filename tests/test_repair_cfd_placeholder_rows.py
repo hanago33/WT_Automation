@@ -12,6 +12,14 @@
 7. 幂等：修复后（干净占位行）二次 dry-run 报 0 缺行；
 8. 站点解析通道（--site 中文 hex / 不存在 / 多行歧义）与站点子树过滤形状；
 9. CLI：--help 可用；生产库 --apply 在不触库的前提下折成清晰错误（无 traceback）。
+
+复核缺口补测（2026-11-09 追加，00290ee 复审发现，只补测试不改工具行为）：
+F1. 回滚谓词：DELETE 必须含 `WHERE Id IN (` 且不含 `WHERE CFD_Id IN`，字面量恰为本次
+    生成的 row_id、不含任何既有行 Id；
+F2. 扫描/统计计数漂移闸门：(a) scan 说 0 行而统计返回 1 行（并发写疑点）、
+    (b) scan 2 行 vs 统计 1 行 —— 两条都要整体中止（DB_GUARD，message 含「不一致」）；
+F3. 统计 SQL 文本锁：`SUM(CASE WHEN ISNULL(ExecutionStatus,-1)<>0 …)` 哨兵子串
+    （NULL ExecutionStatus 按非 0 处理的口径落点）在两表统计查询里都必须存在。
 """
 import contextlib
 import json
@@ -410,3 +418,76 @@ def test_cli_bad_db_name_rejected_without_traceback():
     payload = json.loads(out)
     assert payload["ok"] is False
     assert "Traceback" not in out + err
+
+
+# ── 12. 复核缺口补测（F1/F2/F3，只补测试不改工具行为）────────────────────────
+
+def test_rollback_deletes_only_by_generated_row_ids(monkeypatch, tmp_path):
+    """F1：回滚谓词必须按本次生成的行 Id（WHERE Id IN），绝不按 CFD_Id。
+
+    变异对照：把 WHERE Id IN 改成 WHERE CFD_Id IN（实库将删不到任何行）→ 本条必须变红。
+    """
+    with patched(base_fixture()):
+        result = rc.run(db=DB, out_dir=tmp_path)
+    assert result.ok
+    rollback = result.data["plan"]["rollback_sql"]
+    row_ids_by_table = {}
+    for items in inserts_by_cfd(result.data["plan"]).values():
+        for item in items:
+            row_ids_by_table.setdefault(item["table"], []).append(item["row_id"])
+    for table in ("CFDOutputs", "PostCFDOutputs"):
+        prefix = "DELETE FROM dbo." + table
+        line = next(line for line in rollback.splitlines() if line.startswith(prefix))
+        assert "WHERE Id IN (" in line, "回滚必须按本次生成的行 Id 删除"
+        assert "WHERE CFD_Id" not in line, "按 CFD_Id 删在实库删不到目标行"
+        literals = re.findall(r"N'([0-9a-fA-F-]{36})'", line)
+        assert sorted(literals) == sorted(row_ids_by_table[table]), \
+            "DELETE 字面量必须恰好是本次新生成的 row_id"
+        assert len(literals) == len(row_ids_by_table[table]), "不允许重复或多余的字面量"
+    for existing in (CFD_A, CFD_B, CFD_C, CFD_D):
+        assert existing not in rollback, "回滚不得引用任何既有行 Id（CFD_Id 等）"
+
+
+def test_scan_stats_drift_scan_zero_stats_one_fails_closed(monkeypatch, tmp_path):
+    """F2(a)：扫描说 0 行、统计却返回 1 行（并发写疑点）→ 整体中止，不带可疑计数继续。"""
+    fake = FakeDb(
+        scan=[scan_row(CFD_A, 0, 1), scan_row(CFD_B, 1, 0)],
+        # B 有 1 行 ⇒ CFDOutputs 统计查询会发出；应答里多出 scan 说 0 行的 A（漂移）
+        out_stats=[out_stat(CFD_B), out_stat(CFD_A)],
+        post_stats=[post_stat(CFD_A)],
+        attribution=[[c, SITE_ID, SITE_NAME] for c in (CFD_A, CFD_B)])
+    with patched(fake):
+        result = rc.run(db=DB, out_dir=tmp_path)
+    assert not result.ok and result.code == mw.ImportCode.DB_GUARD
+    assert "不一致" in result.message
+    assert fake.executed == [], "中止时绝不能有任何写语句"
+
+
+def test_scan_stats_drift_count_mismatch_fails_closed(monkeypatch, tmp_path):
+    """F2(b)：扫描 2 行 vs 统计 1 行 → 计数漂移，整体中止。"""
+    fake = FakeDb(
+        scan=[scan_row(CFD_A, 2, 0)],
+        out_stats=[out_stat(CFD_A, count=1)],
+        post_stats=[],
+        attribution=[[CFD_A, SITE_ID, SITE_NAME]])
+    with patched(fake):
+        result = rc.run(db=DB, out_dir=tmp_path)
+    assert not result.ok and result.code == mw.ImportCode.DB_GUARD
+    assert "不一致" in result.message
+    assert fake.executed == []
+
+
+def test_stats_sql_locks_isnull_execution_status_sentinel(monkeypatch, tmp_path):
+    """F3：统计 SQL 必须携带 ISNULL(ExecutionStatus,-1) 哨兵（NULL 按 非0/ambiguous 的口径落点）。
+
+    变异对照：把哨兵改成裸 ExecutionStatus<>0 → 本条必须变红。
+    """
+    with patched(base_fixture()) as fake:
+        result = rc.run(db=DB, out_dir=tmp_path)
+    assert result.ok
+    stats_sqls = [q for q in fake.queries if "GROUP BY CFD_Id" in q]
+    assert stats_sqls, "必须发过逐表统计查询"
+    for sql in stats_sqls:
+        assert "SUM(CASE WHEN ISNULL(ExecutionStatus,-1)<>0 THEN 1 ELSE 0 END)" in sql
+    assert any("FROM dbo.CFDOutputs" in sql for sql in stats_sqls)
+    assert any("FROM dbo.PostCFDOutputs" in sql for sql in stats_sqls)
