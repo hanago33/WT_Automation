@@ -80,6 +80,31 @@ class TestCfdPlaceholderChecks(unittest.TestCase):
         self.assertIn("CFDOutputs=0", checks[2][2])
         self.assertIn("PostCFDOutputs=1", checks[2][2])
 
+    def test_extra_cfd_outputs_row_fails(self):
+        """「恰 1 行」不是「至少 1 行」：CFDOutputs 回 2 行必须判红。"""
+        rec = SqlRecorder(
+            respond=lambda sql: 2 if ("dbo.CFDOutputs " in sql
+                                      and "CFD_Id=N'%s'" % CFD_IDS[0] in sql) else 1)
+        checks = tool.cfd_placeholder_checks(plan_of(), [10, 20], rec)
+
+        self.assertTrue(checks[0][1], checks[0])
+        self.assertFalse(checks[1][1], checks[1])
+        self.assertIn("CFDOutputs=2", checks[1][2])
+        self.assertIn("PostCFDOutputs=1", checks[1][2])
+        self.assertTrue(checks[2][1], checks[2])
+
+    def test_extra_post_cfd_outputs_row_fails(self):
+        """PostCFDOutputs 侧同样锁「恰 1 行」：回 2 行必须判红。"""
+        rec = SqlRecorder(
+            respond=lambda sql: 2 if ("dbo.PostCFDOutputs " in sql
+                                      and "CFD_Id=N'%s'" % CFD_IDS[1] in sql) else 1)
+        checks = tool.cfd_placeholder_checks(plan_of(), [10, 20], rec)
+
+        self.assertTrue(checks[1][1], checks[1])
+        self.assertFalse(checks[2][1], checks[2])
+        self.assertIn("CFDOutputs=1", checks[2][2])
+        self.assertIn("PostCFDOutputs=2", checks[2][2])
+
     def test_non_null_result_columns_fail(self):
         """只有完整「NULL 形状」的查询返回 0，其余返回 1 ⇒ 断言确实把 NULL 谓词送进了 SQL。
 
