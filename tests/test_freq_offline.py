@@ -316,6 +316,94 @@ def test_row_filter_f32_semantics():
     assert res.over_bin_count == 0
 
 
+def test_speed_max_bin_below_speed_step_all_raw_count():
+    """测试 speed_max_bin < speed_step 边界：所有行超限，全矩阵退化为原始计数（raw-count）。
+
+    锁住的 IL 语义（2026-11-08-g3-40ms-il-antigravity.md §2.6）：
+    1. speeds_number = max(1, ceil(maxSpeed / speed_step))，与 speed_max_bin 无关，
+       分箱完全 uncapped；
+    2. 样本分箱按右闭区间落自然箱，不因 speed_max_bin 钳顶或丢弃；
+    3. 输出装配循环中 `_f32(sf) > _f32(speed_max_bin)` 为 C# Single 比较（bgt.un.s continue）；
+       当 speed_max_bin < speed_step 时，所有行标签 sf = s * speed_step >= speed_step > speed_max_bin，
+       所有行均被 continue 跳过 ‰ 归一化覆写，输出保留计数阶段写入的原始计数；
+    4. over_bin_count 统计落入超限行（标签 > speed_max_bin）的样本数，所有样本（含 0.4）均在超限行；
+    5. pct.bin 百分比分母仍包含全量样本；
+    6. 装配循环中 continue 先于 0 样本方向特判（dc == 0.0），故 0 样本方向行 1..speeds_number
+       也均为原始计数 0.0（而非 0.0001）。
+    """
+    speeds = [0.4, 1.2, 2.0]
+    directions = [0.0, 0.0, 0.0]
+    res = compute_frequency(speeds, directions, speed_step=1.0, speed_max_bin=0.5)
+
+    # 1. speeds_number == 2 (ceil(2.0/1.0)，与 speed_max_bin=0.5 无关)
+    assert res.speeds_number == 2
+
+    # 2. 分箱：0.4 -> 箱 1.0 (区间 (0.0, 1.0])；1.2 与 2.0 -> 箱 2.0 (区间 (1.0, 2.0])
+    assert res.matrix_counts[(1.0, 0.0)] == 1
+    assert res.matrix_counts[(2.0, 0.0)] == 2
+
+    # 3. 输出行 1..2 全部 > 0.5 -> 全部为原始计数（行 1=1.0、行 2=2.0），不是 ‰
+    assert res.frequencies[(1.0, 0.0)] == 1.0
+    assert res.frequencies[(2.0, 0.0)] == 2.0
+    # 明确证明与 ‰ 归一化值（1/3*1000 ≈ 333.33‰ 与 2/3*1000 ≈ 666.67‰）不同
+    assert abs(res.frequencies[(1.0, 0.0)] - (1.0 / 3.0) * 1000.0) > 10.0
+    assert abs(res.frequencies[(2.0, 0.0)] - (2.0 / 3.0) * 1000.0) > 10.0
+
+    # 4. over_bin_count == 3 (含 0.4 那份——它落入标签为 1.0 > 0.5 的箱)
+    assert res.over_bin_count == 3
+
+    # 5. pct[0] == 100.0 (分母仍是全部 3 个样本)
+    assert abs(res.percentages[0.0] - 100.0) < 1e-4
+
+    # 6. 0 样本方向：行 1..2 均为原始计数 0.0（不是 0.0001，因为 continue 先于 0 样本特判）
+    assert res.frequencies[(1.0, 22.5)] == 0.0
+    assert res.frequencies[(2.0, 22.5)] == 0.0
+    for s in range(1, res.speeds_number + 1):
+        for i in range(1, res.nb_sectors):
+            d = float(i) * (360.0 / float(res.nb_sectors))
+            assert res.frequencies[(float(s), d)] == 0.0
+
+
+def test_speed_max_bin_control_exact_boundary():
+    """锁住 C# IL bgt.un.s「严格大于」边界语义（标签恰等于 speed_max_bin 不算超限）。
+
+    对照用例：speed_max_bin=1.0、相同样本 [0.4, 1.2, 2.0]：
+    - 箱 1.0（标签 1.0 == speed_max_bin 1.0）不超限：正常 ‰ 归一（1/3 * 1000 ≈ 333.33‰）；
+      0 样本方向第一箱保留 0.0001 特判；
+    - 箱 2.0（标签 2.0 > speed_max_bin 1.0）超限：以原始计数 2.0 输出；
+      0 样本方向第二箱为原始计数 0.0；
+    - over_bin_count == 2（仅箱 2.0 的 2 个样本超限，箱 1.0 的 0.4 样本不算）。
+    证明不是「所有值都 raw」，锁住严格大于（>）而非大于等于（>=）。
+    """
+    speeds = [0.4, 1.2, 2.0]
+    directions = [0.0, 0.0, 0.0]
+    res = compute_frequency(speeds, directions, speed_step=1.0, speed_max_bin=1.0)
+
+    assert res.speeds_number == 2
+    assert res.over_bin_count == 2
+
+    # 箱 1.0 为正常 ‰ 行（1/3 * 1000 ≈ 333.33‰）
+    assert abs(res.frequencies[(1.0, 0.0)] - (1.0 / 3.0) * 1000.0) < 1e-3
+    # 箱 2.0 为 raw 计数 2.0
+    assert res.frequencies[(2.0, 0.0)] == 2.0
+
+    # 0 样本方向：箱 1.0 未被 continue，触发 0 样本特判第一箱 0.0001；箱 2.0 continue raw 计数 0.0
+    assert res.frequencies[(1.0, 22.5)] == 0.0001
+    assert res.frequencies[(2.0, 22.5)] == 0.0
+
+
+def test_speed_max_bin_validation():
+    """测试 speed_max_bin 校验：0.5 被接受，0 / 负数 / NaN / Inf 抛 FreqOfflineError。"""
+    # 0.5 < speed_step=1.0 仍为合法正有限数值，被正常接受
+    res = compute_frequency([1.0], [0.0], speed_step=1.0, speed_max_bin=0.5)
+    assert res.speed_max_bin == 0.5
+
+    # 非法值（0、负数、NaN、Inf、-Inf、bool、类型错误）必须 fail-closed
+    for bad in (0.0, -1.0, -0.5, float("nan"), float("inf"), float("-inf"), True, False, "0.5"):
+        with pytest.raises(FreqOfflineError, match="speed_max_bin"):
+            compute_frequency([1.0], [0.0], speed_max_bin=bad)  # type: ignore[arg-type]
+
+
 def test_invalid_and_nan_inputs():
     """测试输入长度不匹配或包含 NaN 时的检验策略。"""
     with pytest.raises(FreqOfflineError, match="长度不一致"):
