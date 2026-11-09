@@ -120,7 +120,7 @@ def _datalayer_button_blocks(src):
                 break
             cursor += 1
         text = src[offsets[index]:offsets[cursor]]
-        if "create_flat_button" in text and "数据层录入" in text:
+        if "create_flat_button" in text and ("数据层录入" in text or "数据层" in text):
             blocks.append({"key": key, "start": offsets[index], "end": offsets[cursor],
                            "commands": _COMMAND_RE.findall(text)})
         index = cursor                          # 从板块末尾继续，天然跳过重复 key
@@ -866,8 +866,8 @@ class TestLauncherWiring(unittest.TestCase):
 
     def test_button_labels_and_interfaces_imported(self):
         # 元素/绘图两个按钮共用 element 板块，靠文案区分；四个接口都要在总控台可导入。
-        self.assertIn('text="⚡ 数据层录入(元素)"', self.src)
-        self.assertIn('text="⚡ 数据层录入(绘图)"', self.src)
+        self.assertIn('text="⚡ 元素数据层"', self.src)
+        self.assertIn('text="⚡ 绘图数据层"', self.src)
         for name in ("mup_element_import", "mup_mapping_import",
                      "mup_cfd_import", "mup_synthesis_import"):
             self.assertIn("import {}".format(name), self.src)

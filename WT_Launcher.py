@@ -3632,61 +3632,128 @@ class LauncherApp:
                 btn_row2, text="导出", command=_make_export(),
                 tone="subtle", font=("Microsoft YaHei UI", 8), padx=9, pady=3
             ).pack(side=tk.LEFT, padx=3)
+
+            # ── 操作区 3：数据层接口（统一呈现独立区域、统一交互反馈） ──
+            dl_card = tk.Frame(
+                card, bg=theme.get("panel_soft", "#f8fafc"),
+                padx=10, pady=8,
+                highlightthickness=1, highlightbackground=theme["border"],
+            )
+            dl_card.pack(fill=tk.X, anchor="w", pady=(8, 0))
+            _bind_card_hover(dl_card)
+
+            # 数据层信息行：标题强调条 + 作用域说明 + 状态徽标
+            dl_header = tk.Frame(dl_card, bg=dl_card["bg"])
+            dl_header.pack(fill=tk.X, anchor="w")
+            _bind_card_hover(dl_header)
+
+            tk.Label(
+                dl_header, text="数据层接口",
+                font=("Microsoft YaHei UI", 9, "bold"),
+                bg=dl_card["bg"], fg=theme["primary"],
+            ).pack(side=tk.LEFT)
+
+            scope_desc = " · 离线导出 · 拒绝生产库" if key == "export_result" else " · 写副本库 · 拒绝生产库"
+            tk.Label(
+                dl_header, text=scope_desc,
+                font=("Microsoft YaHei UI", 8),
+                bg=dl_card["bg"], fg=theme["muted"],
+            ).pack(side=tk.LEFT, padx=(2, 0))
+
+            dl_badge = wt_theme.create_badge(
+                dl_header, text="未运行", tone="muted"
+            )
+            dl_badge.pack(side=tk.RIGHT)
+
+            # 数据层按钮行
+            dl_actions = tk.Frame(dl_card, bg=dl_card["bg"])
+            dl_actions.pack(fill=tk.X, anchor="w", pady=(6, 0))
+            _bind_card_hover(dl_actions)
+            dl_buttons = []
+
             if key == "export_result":
                 # 离线导出：与 46 步 GUI 流程并列的新入口，不改动原流程文件。
-                wt_theme.create_flat_button(
-                    btn_row2, text="⚡ 离线导出", command=self._simple_offline_export,
-                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-                ).pack(side=tk.LEFT, padx=(8, 0))
+                btn = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 离线导出", command=self._simple_offline_export,
+                    tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn.pack(side=tk.LEFT)
+                dl_buttons.append(btn)
+                self._wrap_datalayer_button(key, btn, "_simple_offline_export")
             if key == "weather":
                 # 数据层录入：C# 服务算矩阵 + 写副本库；默认拒绝生产库。
-                wt_theme.create_flat_button(
-                    btn_row2, text="⚡ 数据层录入", command=self._simple_weather_data_layer,
-                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-                ).pack(side=tk.LEFT, padx=(8, 0))
+                btn = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 数据层录入", command=self._simple_weather_data_layer,
+                    tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn.pack(side=tk.LEFT)
+                dl_buttons.append(btn)
+                self._wrap_datalayer_button(key, btn, "_simple_weather_data_layer")
             if key == "turbine":
                 # 数据层录入：.wtg 解析 + blob 重建（byte-exact）+ 12 行落库；默认拒绝生产库。
-                wt_theme.create_flat_button(
-                    btn_row2, text="⚡ 数据层录入", command=self._simple_turbine_data_layer,
-                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-                ).pack(side=tk.LEFT, padx=(8, 0))
+                btn = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 数据层录入", command=self._simple_turbine_data_layer,
+                    tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn.pack(side=tk.LEFT)
+                dl_buttons.append(btn)
+                self._wrap_datalayer_button(key, btn, "_simple_turbine_data_layer")
             if key == "terrain":
                 # 数据层录入：GeoTIFF 元数据 + footprint + GeoData/Files 两行落库；默认拒绝生产库。
-                wt_theme.create_flat_button(
-                    btn_row2, text="⚡ 数据层录入", command=self._simple_terrain_data_layer,
-                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-                ).pack(side=tk.LEFT, padx=(8, 0))
+                btn = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 数据层录入", command=self._simple_terrain_data_layer,
+                    tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn.pack(side=tk.LEFT)
+                dl_buttons.append(btn)
+                self._wrap_datalayer_button(key, btn, "_simple_terrain_data_layer")
             if key == "project":
                 # 数据层录入：新建建模站点（Sites+Cases+Configurations 三表落库）；默认拒绝生产库。
                 # 地形挂载/粗糙度挂载不在本接口范围（见方法确认框与预检的 D2/粗糙度边界）。
-                wt_theme.create_flat_button(
-                    btn_row2, text="⚡ 数据层录入", command=self._simple_site_data_layer,
-                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-                ).pack(side=tk.LEFT, padx=(8, 0))
+                btn = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 数据层录入", command=self._simple_site_data_layer,
+                    tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn.pack(side=tk.LEFT)
+                dl_buttons.append(btn)
+                self._wrap_datalayer_button(key, btn, "_simple_site_data_layer")
             if key == "element":
                 # 数据层录入：测风点/风机/结果点元素走 mup_element_import。
                 # 绘图（Mapping）是元素模块里的一个元素类别，不是独立 tab，故同在本板块；
                 # 但它是独立接口 mup_mapping_import（Quad_* 几何），所以另给一个并列按钮。
-                wt_theme.create_flat_button(
-                    btn_row2, text="⚡ 数据层录入(元素)", command=self._simple_element_data_layer,
-                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-                ).pack(side=tk.LEFT, padx=(8, 0))
-                wt_theme.create_flat_button(
-                    btn_row2, text="⚡ 数据层录入(绘图)", command=self._simple_mapping_data_layer,
-                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-                ).pack(side=tk.LEFT, padx=3)
+                btn_elem = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 元素数据层", command=self._simple_element_data_layer,
+                    tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn_elem.pack(side=tk.LEFT, padx=(0, 6))
+                dl_buttons.append(btn_elem)
+                self._wrap_datalayer_button(key, btn_elem, "_simple_element_data_layer")
+
+                btn_map = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 绘图数据层", command=self._simple_mapping_data_layer,
+                    tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn_map.pack(side=tk.LEFT)
+                dl_buttons.append(btn_map)
+                self._wrap_datalayer_button(key, btn_map, "_simple_mapping_data_layer")
             if key == "cfd":
                 # 数据层录入：只建 CFD 计算对象与参数快照，绝不触发求解器/HPC。
-                wt_theme.create_flat_button(
-                    btn_row2, text="⚡ 数据层录入", command=self._simple_cfd_data_layer,
-                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-                ).pack(side=tk.LEFT, padx=(8, 0))
+                btn = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 数据层录入", command=self._simple_cfd_data_layer,
+                    tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn.pack(side=tk.LEFT)
+                dl_buttons.append(btn)
+                self._wrap_datalayer_button(key, btn, "_simple_cfd_data_layer")
             if key == "comprehensive":
                 # 数据层录入：只建综合对象与 CFD 扇区引用，绝不提交计算、不写 vault 产物。
-                wt_theme.create_flat_button(
-                    btn_row2, text="⚡ 数据层录入", command=self._simple_comprehensive_data_layer,
-                    tone="primary", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-                ).pack(side=tk.LEFT, padx=(8, 0))
+                btn = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 数据层录入", command=self._simple_comprehensive_data_layer,
+                    tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn.pack(side=tk.LEFT)
+                dl_buttons.append(btn)
+                self._wrap_datalayer_button(key, btn, "_simple_comprehensive_data_layer")
 
             section_widgets[key] = {
                 "frame": card,
@@ -3695,6 +3762,9 @@ class LauncherApp:
                 "dir_label": dir_label,
                 "badge_label": badge_label,
                 "data_badge_label": data_badge_label,
+                "datalayer_frame": dl_card,
+                "datalayer_badge": dl_badge,
+                "datalayer_buttons": dl_buttons,
             }
             self._simple_cards.append((sec, card))
 
@@ -3715,6 +3785,56 @@ class LauncherApp:
         self._simple_refresh_summary()
         self.root.after(80, lambda: self._simple_relayout_cards(scrollable))
 
+    def _set_datalayer_status(self, section_key, text, tone):
+        w = getattr(self, "_simple_section_widgets", {}).get(section_key)
+        if not w:
+            return
+        badge = w.get("datalayer_badge")
+        if badge and hasattr(badge, "set_badge"):
+            badge.set_badge(text, tone)
+        elif badge:
+            try:
+                badge.config(text=text)
+            except Exception:
+                pass
+
+    def _wrap_datalayer_button(self, section_key, button, method_name):
+        def _on_click():
+            self._set_datalayer_status(section_key, "执行中", "info")
+            if hasattr(self, "root") and hasattr(self.root, "update_idletasks"):
+                try:
+                    self.root.update_idletasks()
+                except Exception:
+                    pass
+            handler = getattr(self, method_name, None)
+            if not handler:
+                return
+            res = None
+            try:
+                res = handler()
+            except Exception as exc:
+                self._set_datalayer_status(section_key, "失败", "danger")
+                raise
+            if res is not None and hasattr(res, "ok"):
+                self._set_datalayer_status(
+                    section_key,
+                    "完成" if res.ok else "失败",
+                    "success" if res.ok else "danger",
+                )
+            elif res is True:
+                self._set_datalayer_status(section_key, "完成", "success")
+            elif res is False:
+                self._set_datalayer_status(section_key, "失败", "danger")
+            else:
+                running_flags = (
+                    "_weather_import_running", "_turbine_import_running", "_terrain_import_running",
+                    "_site_import_running", "_element_import_running", "_mapping_import_running",
+                    "_cfd_import_running", "_synthesis_import_running", "_offline_export_running",
+                )
+                if not any(bool(getattr(self, flag, False)) for flag in running_flags):
+                    self._set_datalayer_status(section_key, "未运行", "muted")
+
+        button.configure(command=_on_click)
 
     def _simple_update_path_label(self, section_key):
         w = self._simple_section_widgets.get(section_key)
@@ -7248,6 +7368,8 @@ class LauncherApp:
                         "数据层录入 {}：{}".format(name, detail),
                         tag="success" if ok else "error")
                 ok_count = sum(1 for _, ok, _ in results if ok)
+                all_ok = (ok_count == len(results) and len(results) > 0)
+                self._set_datalayer_status("weather", "完成" if all_ok else "失败", "success" if all_ok else "danger")
                 messagebox.showinfo(
                     "数据层录入",
                     "完成：{}/{} 成功\n\n{}".format(
@@ -7361,6 +7483,7 @@ class LauncherApp:
             def _finish():
                 self._turbine_import_running = False
                 ok = bool(res and res.ok)
+                self._set_datalayer_status("turbine", "完成" if ok else "失败", "success" if ok else "danger")
                 self._append_log("风机类型数据层录入 {}：{}".format(
                     spec.name, detail), tag="success" if ok else "error")
                 if ok:
@@ -7481,6 +7604,7 @@ class LauncherApp:
             def _finish():
                 self._terrain_import_running = False
                 ok = bool(res and res.ok)
+                self._set_datalayer_status("terrain", "完成" if ok else "失败", "success" if ok else "danger")
                 self._append_log("地形数据层录入 {}：{}".format(
                     spec.terrain_name, detail), tag="success" if ok else "error")
                 if ok:
@@ -7657,6 +7781,17 @@ class LauncherApp:
 
     def _datalayer_finish(self, lock_attr, label, res, crash):
         setattr(self, lock_attr, False)
+        lock_to_sec = {
+            "_site_import_running": "project",
+            "_element_import_running": "element",
+            "_mapping_import_running": "element",
+            "_cfd_import_running": "cfd",
+            "_synthesis_import_running": "comprehensive",
+        }
+        sec = lock_to_sec.get(lock_attr)
+        if sec:
+            ok = bool(res and res.ok and not crash)
+            self._set_datalayer_status(sec, "完成" if ok else "失败", "success" if ok else "danger")
         if res is None:
             self._append_log("{}：{}".format(label, crash), tag="error")
             self._datalayer_dlg("showerror", label, "{}失败\n{}".format(label, crash))
@@ -8554,6 +8689,8 @@ class LauncherApp:
     def _offline_export_finished(self, result, error, context_note=""):
         """后台导出结束后的主线程收尾：恢复按钮状态并汇报结果。"""
         self._offline_export_running = False
+        ok = bool(not error and result is not None)
+        self._set_datalayer_status("export_result", "完成" if ok else "失败", "success" if ok else "danger")
         if error or result is None:
             self._simple_gate_log("离线导出失败：{}".format(error), "error")
             messagebox.showerror("离线导出失败", str(error),
