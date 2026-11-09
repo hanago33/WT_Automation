@@ -716,11 +716,13 @@ def test_synthesis_filter():
         assert res1.data["scanned"] == 1
         assert res1.data["repairable"][0]["synthesis_id"] == SYN_5
 
-        # 断言解析 SQL 必须走 hex 通道（CONVERT(nvarchar(max), 0x...)），且不得含裸 N'综合5'（F6）
+        # 断言解析 SQL 必须走 hex 通道（CONVERT(nvarchar(max), 0x...)），且不得含裸 N'综合5' 等非 ASCII 字面量（F6）
         resolve_queries = [q for q in fake.queries if "FROM dbo.WRAAnalysis WHERE" in q]
         assert len(resolve_queries) >= 1
         assert "CONVERT(nvarchar(max), 0x" in resolve_queries[0]
+        assert "0x" in resolve_queries[0]
         assert "N'综合5'" not in resolve_queries[0]
+        assert not any(ord(c) > 127 for c in resolve_queries[0]), "解析 SQL 不得含任何非 ASCII 字符（防 GBK stdin 改写）"
 
         # 2. 按 Id 过滤
         res2 = rs.build_repair_plan(DB, synthesis=SYN_1)
