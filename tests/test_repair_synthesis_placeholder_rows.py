@@ -685,6 +685,26 @@ def test_post_verify_query_exception_triggers_safe_rollback():
         assert "DELETE FROM dbo.WROutputs" in fake.executed[1]
 
 
+def test_post_verify_internal_exception_does_not_escape():
+    """F7 契约：_post_verify 自身必须把内部异常折成 VERIFY（不冒泡），apply_repair 外层只是兜底。
+
+    直接调用 _post_verify，绕过 run()/apply_repair 的第二层 try：若内层 try 被移除，
+    异常会直接抛给调用方，本用例即变红（专杀 M-F7）。
+    """
+    fake = standard_fixture()
+    with patched(fake):
+        planned = rs.build_repair_plan(DB, synthesis=SYN_5)
+        assert planned.ok
+        plan = planned.data["plan"]
+        fake.verify_outputs_override = [[SYN_5, "bad_count", "0", "0", "0", "0", "0", "0"]]
+        res = rs._post_verify(DB, plan)
+    assert not res.ok
+    assert res.code == mw.ImportCode.VERIFY
+    assert "写后复核执行异常" in res.message
+    assert res.data.get("verify_exception")
+    assert "checks" in res.data
+
+
 # --- 7. --synthesis 过滤 ---------------------------------------------------
 def test_synthesis_filter():
     """--synthesis 限定单个对象：按 Id 或按名称均可正确定位，锁定 hex 通道。"""
