@@ -55,12 +55,15 @@ class StubGate(object):
     instances = []
 
     def __init__(self, vault_root, timeout_seconds=None, sleep=None,
-                 case_prefix=None, result_probe=None):
+                 case_prefix=None, result_probe=None,
+                 on_progress=None, progress_interval=None):
         self.vault_root = vault_root
         self.timeout_seconds = timeout_seconds
         self.sleep = sleep
         self.gate_case_prefix = case_prefix
         self.gate_result_probe = result_probe
+        self.gate_on_progress = on_progress
+        self.gate_progress_interval = progress_interval
         self.cfd_ids = []
         self.site = None
         self.expected_ns = None

@@ -6766,11 +6766,56 @@ class LauncherApp:
             if started and now - float(getattr(self, "_simple_gate_last_hint", 0.0) or 0.0) >= 30.0:
                 self._simple_gate_last_hint = now
                 minutes = int((now - started) // 60)
+                hint = self._simple_gate_wait_hint(minutes)
                 self._post_ui(
-                    lambda m=minutes: self._simple_set_status(
-                        "⏳ 完成门等待中，已等待 {} 分钟".format(m), "running")
+                    lambda text=hint: self._simple_set_status(text, "running")
                 )
             time.sleep(0.2)
+
+    def _simple_gate_wait_hint(self, minutes):
+        """门等待期状态栏文案：有 CFD 百分比就带上，没有就只报已等待时长。"""
+        try:
+            import wt_gate_state
+            return wt_gate_state.format_wait_hint(
+                minutes, getattr(self, "_simple_gate_progress_snapshot", None))
+        except Exception:
+            return "⏳ 完成门等待中，已等待 {} 分钟".format(minutes)
+
+    def _simple_on_gate_progress(self, snapshot):
+        """门线程回调（非 Tk 线程）：只更新快照 + 落盘，绝不碰控件。
+
+        只看不做：进度面坏了不能反过来卡住门（publish 自身吞异常）。
+        """
+        if not isinstance(snapshot, dict):
+            return
+        self._simple_gate_progress_snapshot = dict(snapshot)
+        self._simple_publish_gate_state(
+            "waiting", str(snapshot.get("stage") or ""), None)
+
+    def _simple_publish_gate_state(self, state, key, ctx, reason=""):
+        """把门状态投影到 logs/gate_state.json（UI 之外的只读控制面）。"""
+        try:
+            import wt_gate_state
+            snapshot = getattr(self, "_simple_gate_progress_snapshot", None)
+            snapshot = dict(snapshot) if isinstance(snapshot, dict) else {}
+            stage = str(snapshot.pop("stage", "") or key or "")
+            fields = {}
+            for name in ("target", "progress", "evidence", "status"):
+                if name in snapshot:
+                    fields[name] = snapshot[name]
+            if "elapsedSeconds" in snapshot:
+                fields["elapsed_seconds"] = snapshot["elapsedSeconds"]
+            if not fields.get("target") and isinstance(ctx, dict):
+                # 门还没回吐过进度：至少把"在等谁"写出来
+                if key == "cfd":
+                    fields["target"] = {"casePrefix": ctx.get("case_prefix") or None}
+                else:
+                    fields["target"] = {
+                        "expectedNs": list(ctx.get("expected_ns") or ()),
+                        "casePrefix": ctx.get("case_prefix") or None}
+            wt_gate_state.publish(state=state, stage=stage, reason=reason, **fields)
+        except Exception:
+            pass
 
     def _simple_gate_snapshot_bin(self):
         """发送前 BIN 快照（基线 {文件名: mtime}）。
@@ -7117,6 +7162,32 @@ class LauncherApp:
         return case_prefix, _probe
 
     def _simple_gate_wait_section(self, key, ctx):
+        """段间完成门 + 结构化状态落盘（只读控制面：任务队列 /api/gate）。
+
+        只做投影落盘：判据与放行仍在 mup_completion_watch / CompletionGate；
+        写状态失败不改变判定（wt_gate_state.publish 自身吞异常）。
+        """
+        if key not in self._GATE_SECTIONS:
+            return True, ""
+        self._simple_gate_progress_snapshot = {}
+        self._simple_publish_gate_state("waiting", key, ctx)
+        ok, reason = False, ""
+        terminal = "failed"
+        try:
+            ok, reason = self._simple_gate_wait_section_impl(key, ctx)
+            terminal = "passed" if ok else "failed"
+            return ok, reason
+        except _SimpleGateCancelled:
+            terminal = "cancelled"
+            reason = reason or "用户停止排队：完成门等待被打断"
+            raise
+        except Exception as exc:  # noqa: BLE001 —— 终态照原样上抛，但要落一次 failed
+            reason = "完成门异常：{}".format(exc)
+            raise
+        finally:
+            self._simple_publish_gate_state(terminal, key, ctx, reason=reason)
+
+    def _simple_gate_wait_section_impl(self, key, ctx):
         """后台线程：跑段间完成门，返回 (ok, 诊断)。不碰 Tk 控件。"""
         if key not in self._GATE_SECTIONS:
             return True, ""
@@ -7139,7 +7210,8 @@ class LauncherApp:
             gate = completion.CompletionGate(
                 root, timeout_seconds=self._GATE_CFD_TIMEOUT_SECONDS,
                 sleep=self._simple_gate_sleep,
-                case_prefix=case_prefix or None, result_probe=result_probe)
+                case_prefix=case_prefix or None, result_probe=result_probe,
+                on_progress=self._simple_on_gate_progress)
             self._simple_gate_log(
                 "CFD 完成门：基线 logout {} 个，等待发送后新 cfdId（窗口 {:.0f}s）".format(
                     len(ctx.get("bin_baseline") or ()), self._GATE_ID_DISCOVERY_SECONDS))
@@ -7168,7 +7240,8 @@ class LauncherApp:
 
         gate = completion.CompletionGate(
             root, timeout_seconds=self._GATE_COMPREHENSIVE_TIMEOUT_SECONDS,
-            sleep=self._simple_gate_sleep)
+            sleep=self._simple_gate_sleep,
+            on_progress=self._simple_on_gate_progress)
         site = str(ctx.get("site") or "")
         site_label = str(ctx.get("site_label") or site)
         case_prefix = str(ctx.get("case_prefix") or "")
