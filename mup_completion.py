@@ -21,6 +21,10 @@
    `mup_case_identity`，纯 stdlib、不 spawn 子进程，避免与 `mup_vault_export` 成环。
 5. **fail-closed 骨架保留**：logout XML 真·解析异常 → `status="fail-closed"`；
    vault 不可定位 → watcher 的 `not_started`（`notReady=True`）。
+6. **进度面是纯投影（2026-11-10）**：`on_progress` 把 CFD logout 的
+   `percent/time_passed/convergence`（MUP 自写进度列）与综合的期望号/缺件按
+   `progress_interval` 节流回吐给接线层，落盘到 `wt_gate_state`。它**不参与**
+   `ok/status/exportAllowed` 任何一项；回调抛异常也会被吞掉。
 
 相对旧门的**行为差异**（已由新测试钉住）：
 - 综合不再叠加"齐套后静默 N 秒"闸：齐套即终态（§2.3.2 只以家族 + mtime 判据）；
@@ -170,7 +174,8 @@ class CompletionGate(object):
                  stable_polls=DEFAULT_STABLE_POLLS,
                  clock=None, scan=None, list_procs=None, sleep=None,
                  logout_reader=None, bin_baseline=None,
-                 case_prefix=None, result_probe=None):
+                 case_prefix=None, result_probe=None,
+                 on_progress=None, progress_interval=10.0):
         self.vault_root = vault_root or ""
         self.silence_seconds = float(silence_seconds)
         self.poll_interval = float(poll_interval)
@@ -192,6 +197,13 @@ class CompletionGate(object):
         #     9 族指纹（实现见 mup_cfd_import.probe_cfd_result_families）。门层自己不连库。
         self.case_prefix = str(case_prefix or "").strip()
         self.result_probe = result_probe if callable(result_probe) else None
+        # 进度观测面（只读投影，**不参与判定**）：CFD logout 的 percent/time_passed
+        # 与综合的期望号/缺件按 progress_interval 节流回调给接线层（落盘见
+        # wt_gate_state）。回调异常一律吞掉——观察面坏了不能反过来卡住业务门。
+        self.on_progress = on_progress if callable(on_progress) else None
+        self.progress_interval = float(progress_interval)
+        self._last_progress_at = None
+        self._last_progress = {}
         # legacy 构造参数 → watcher 阈值包（silence_seconds 即"条件满足后的静默下界"）。
         self._cfg = _WATCH_CONFIG._replace(
             poll_interval=self.poll_interval,
@@ -218,6 +230,20 @@ class CompletionGate(object):
         if callable(advance):
             advance(poll_interval)
 
+    def _emit_progress(self, snapshot):
+        """只读进度回调：按 progress_interval 节流，异常一律吞掉。"""
+        if self.on_progress is None:
+            return
+        now = self._mono()
+        if (self._last_progress_at is not None
+                and (now - self._last_progress_at) < self.progress_interval):
+            return
+        self._last_progress_at = now
+        try:
+            self.on_progress(dict(snapshot))
+        except Exception:  # noqa: BLE001 —— 观察面失败不得影响判定
+            pass
+
     def _sample_solver(self):
         """诊断面：当前是否有 DASSolver 进程（永不作门条件，§5.2-1）。"""
         if not callable(self.list_procs):
@@ -228,8 +254,14 @@ class CompletionGate(object):
             return False
         return any(_is_solver(p) for p in (procs or ()))
 
-    def _logout_status(self, cfd_id, frame):
-        """从 watcher 帧定位目标 logout 文件并解析 status（仅 diagnostics）。"""
+    def _logout_state(self, cfd_id, frame):
+        """定位目标 logout 文件并解析 (status, 进度快照)。只进诊断/进度面，不判据。
+
+        `percent` / `time_passed` / `convergence` 是 MUP 自己写的进度列
+        （`MTDXmlLogoutServices.GetNewProgression`，Observed）。2026-11-10 起只做
+        **只读投影**给 `on_progress`/`wt_gate_state`；一律不参与 completed 判定
+        （percent=100 而结果文件未齐，仍按七态判超时/失速）。
+        """
         name = None
         logout_files = frame.get("logoutFiles") or []
         if logout_files:
@@ -240,17 +272,36 @@ class CompletionGate(object):
                      if is_logout_for(n, cfd_id)]
             name = stale[0] if stale else None
         if name is None:
-            return None, None, None
+            return None, None, None, None
         path = os.path.join(self.vault_root, BIN_DIR, name)
         try:
-            _progress, completion = self.logout_reader(path)
+            progress_obj, completion = self.logout_reader(path)
         except FileNotFoundError:
             # 官方"删旧看文件"（R1 §B.3.1）：扫描到读取之间被删不是解析异常。
-            return name, None, None
+            return name, None, None, None
         except Exception as exc:  # noqa: BLE001 —— 保守门：解析异常 fail-closed
-            return name, None, exc
+            return name, None, None, exc
         status = str(getattr(completion, "status", "") or "").strip().lower()
-        return name, (status or None), None
+        return name, (status or None), self._progress_snapshot(progress_obj, name), None
+
+    @staticmethod
+    def _progress_snapshot(progress_obj, name):
+        """logout 进度列 → 可序列化快照；没有 percent 就返回 None（不编数字）。"""
+        percent = getattr(progress_obj, "percent", None)
+        if percent is None:
+            return None
+        try:
+            percent = int(percent)
+        except (TypeError, ValueError):
+            return None
+        return {
+            "percent": percent,
+            "timePassed": getattr(progress_obj, "time_passed", None),
+            "convergence": getattr(progress_obj, "convergence", None),
+            "convergenceStep": getattr(progress_obj, "convergence_step", None),
+            "mesh": getattr(progress_obj, "mesh", None),
+            "logoutName": name,
+        }
 
     # -- CFD -----------------------------------------------------------
     def wait_cfd(self, cfd_id, send_wall=None, timeout_seconds=None,
@@ -292,10 +343,27 @@ class CompletionGate(object):
         last_logout_name = None
         while True:
             frame = watcher.poll()
-            name, status_now, error_now = self._logout_status(cfd_id, frame)
+            name, status_now, progress_now, error_now = self._logout_state(cfd_id, frame)
             if name is not None and name != last_logout_name:
                 last_logout_name = name
                 logout_name, logout_status, parse_error = name, status_now, error_now
+            if progress_now:
+                self._last_progress = progress_now
+            self._emit_progress({
+                "stage": "cfd",
+                "status": frame.get("status"),
+                "target": {"cfdId": cfd_id},
+                "progress": dict(self._last_progress),
+                "evidence": {
+                    "logoutName": logout_name,
+                    "seenLogoutFiles": len(frame.get("logoutFiles") or ()),
+                    "newResults": len(frame.get("newResults") or ()),
+                    "casePrefix": self.case_prefix or None,
+                    "resultProbe": self.result_probe is not None,
+                    "solverSeen": bool(solver_seen),
+                },
+                "elapsedSeconds": frame.get("elapsedSeconds"),
+            })
             if parse_error is not None or frame.get("status") != WAITING:
                 break
             self.sleep(cfg.poll_interval)
@@ -313,6 +381,7 @@ class CompletionGate(object):
         return self._frame(
             "cfd", ok=(status == "completed"), status=status, reason=reason,
             cfdId=cfd_id, logoutName=logout_name, logoutStatus=logout_status,
+            progress=dict(self._last_progress) if self._last_progress else None,
             solverSeen=bool(solver_seen),
             newResults=list(frame.get("newResults") or ()),
             threeState=frame.get("threeState"),
@@ -376,6 +445,7 @@ class CompletionGate(object):
         expected = sorted({int(n) for n in (expected_ns or ())})
         scan_syn = self._scan_dirs((SYNTHESIS_DIR,))
         deadline = self._mono() + timeout
+        started_mono = self._mono()
         target_site = target_site or None
         target_n = max(expected) if expected else None
         watchers = {}
@@ -412,6 +482,22 @@ class CompletionGate(object):
                     watchers[case] = watcher
 
             frames = {case: watcher.poll() for case, watcher in watchers.items()}
+            self._emit_progress({
+                "stage": "comprehensive",
+                "status": (WAITING if any(f.get("status") == WAITING
+                                          for f in frames.values()) else "completed"),
+                "target": {"expectedNs": list(expected), "casePrefix": target_site},
+                "progress": {},
+                "evidence": {
+                    "cases": {str(case): f.get("status")
+                              for case, f in sorted(frames.items())},
+                    "missingRequired": sorted({name for f in frames.values()
+                                               for name in (f.get("missingRequired") or ())}),
+                    "familyHits": len({name for f in frames.values()
+                                       for name in (f.get("familyHits") or ())}),
+                },
+                "elapsedSeconds": round(self._mono() - started_mono, 1),
+            })
             if frames and all(f.get("status") != WAITING for f in frames.values()):
                 break
             if self._mono() >= deadline + cfg.poll_interval:
@@ -477,7 +563,8 @@ class CompletionGate(object):
     # -- 帧 -------------------------------------------------------------
     def _frame(self, flow, **kw):
         base = {"ok": False, "status": "waiting", "reason": "",
-                "flow": flow, "vaultRoot": self.vault_root}
+                "flow": flow, "vaultRoot": self.vault_root,
+                "progress": None}
         base.update(kw)
         return base
 
