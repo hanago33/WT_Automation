@@ -1,0 +1,338 @@
+# MUP Excel 建站手册
+
+> 适用版本：WT_Automation `ai/session-4`（2026-11-11）。
+> 入口：`mup_excel_build.py`。样例工作簿：`samples/e2e_fullchain_sample.xlsx`。
+
+## 1. 它是什么、不是什么
+
+`mup_excel_build.py` 是一层**薄编排器**：读一份多 sheet Excel，按固定顺序调用既有
+接口 CLI，把「建工程 → 建站点 → 挂地形 → 建气象 → 建机型 → 布点位 → 建绘图 →
+配 CFD → 建综合 → 配限功率 → 配大风场 → 离线导出」串成一次可回滚的运行。
+
+**是**：
+
+- Excel 是唯一输入。列名 = 对应接口的 argparse 名（少一层转译）。
+- 每步写库前跑 `chain_manifest` 的就绪探针，写库后跑 `outputProbe` 核对。
+- 任一步失败立即停链，已落盘各步的 `rollback.sql` 按执行顺序完整记入 manifest。
+- 被 Ctrl-C 中断时按已落盘 manifest 自动级联回滚；再按一次 Ctrl-C 中止回滚并列出遗留。
+
+**不是**：
+
+- 不产生任何业务 SQL。业务 SQL 全部由被调接口自己生成；编排器对库只有只读
+  `SELECT COUNT(*)` 探针，唯一写通道是「执行接口自己落盘的 `rollback.sql` 原文」。
+- 不触发计算。argv 面没有「本地/HPC/Post CFD/发送综合」；`synthesis` 只建对象。
+- 不是 GUI 等价物的完整替代。已落库字段有清单（见 §5），未覆盖的见 §7。
+
+## 2. 一次运行的流程
+
+```text
+解析 Excel（sheet 名与表头归一：下划线 → 连字符）
+  → 静态校验（类型/枚举/必填 + 跨 sheet 依赖 + 核心容器 sheet 判据）
+  → 逐 sheet 按 CHAIN 顺序：
+       readyProbe（chain_manifest）→ 组装 argv → 调接口（dry-run 或 --apply）
+       → 写后 outputProbe → 记录 rollback.sql
+  → 汇总 excel_build_manifest.json（每步 argv、plan、rollback 路径、探针结果）
+```
+
+链序（`CHAIN`，改它等于改业务语义，须评估依赖）：
+
+| # | sheet | 写者 | 说明 |
+|---|---|---|---|
+| 1 | `project` | `mup_project_import` | 工程容器（`dbo.Projects`），串最前 |
+| 2 | `site` | `mup_site_import` | 站点 + Case + Configuration |
+| 3 | `terrain` | `mup_terrain_import` | `--mount-stream` 站点挂载 或 `--tif` 全局库 |
+| 4 | `weather` | `mup_weather_import` | TIM/TI/TISD |
+| 5 | `turbine` | `mup_turbine_import` | `.wtg` → blob → 12 行 |
+| 6 | `element` | `mup_element_import` | mast / turbine / result 点位 |
+| 7 | `mapping` | `mup_mapping_import` | `Quad_*` 绘图区域 |
+| 8 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照（不发送计算） |
+| 9 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆 |
+| 10 | `curtailment` | `mup_turbine_import` | `--curtailment-json` 分支；一行=一条规则 |
+| 11 | `large-park` | `mup_largepark_import` | 一行=一座综合的大风场配置 |
+| 12 | `export-result` | `mup_offline_export` | 离线导出（只读 Vault，无库写） |
+
+空 sheet 或缺 sheet ⇒ 该步 skipped（不是错误）。**例外**：`project` / `site` 只要
+sheet 在场且列头合法，就必须有数据行，否则静态校验直接报错停链——拦的是
+「半声明的意图」，也避免下游在接口里才崩。
+
+## 3. 安全与 fail-closed
+
+| 规则 | 行为 |
+|---|---|
+| 生产库 `MUPLocalDb` | 硬拒，连 dry-run 也拒（提示先复制副本库） |
+| `--apply` 目标库 | 必须以 `_verify` / `_test` / `_sandbox` 结尾 |
+| `--rollback-manifest` | 同吃上面两道守卫（回滚也是写操作） |
+| 未知列 / 未知 sheet | 报错（`EXIT_INPUT=2`），不静默丢弃 |
+| 必填列缺失 / 枚举越界 / 类型不符 | 报错停链 |
+| 某步接口退出码非 0 | 立即停链，manifest 落盘 |
+| 写后探针不符 | 该步 failed，停链 |
+| 断链/中断 | 按 manifest 逆序执行 `rollback.sql`；找不到的段落如实记 `rollback_gaps` |
+
+退出码：`0` 成功；`2` 输入/守卫失败；`3` 链中某步失败或回滚未全部成功。
+
+## 4. 运行示例
+
+```powershell
+# 1) 先复制副本库（示例名必须落在白名单后缀）
+sqlcmd -S "(localdb)\Meteodyn" -Q "DBCC CLONEDATABASE(N'MUPLocalDb', N'MUPLocalDb_try_verify') WITH COPY_ONLY"
+
+# 2) dry-run：只产 plan/rollback，不写库
+python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
+    --db MUPLocalDb_try_verify --out-dir _verify_out\try --json
+
+# 3) 真正落库
+python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
+    --db MUPLocalDb_try_verify --apply --out-dir _verify_out\try ^
+    --vault-root _verify_out\try\sandbox_vault ^
+    --mup-vault-root "H:\ProgramData\Meteodyn\MUP\local_<用户>_<GUID>"
+
+# 4) 失败后的级联回滚（先看序列，再执行）
+python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manifest.json ^
+    --db MUPLocalDb_try_verify
+python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manifest.json ^
+    --db MUPLocalDb_try_verify --apply
+```
+
+参数要点：
+
+- `--vault-root`：**副本 vault**（weather/terrain-tif/export-result 的输入源），不得指向生产 vault。
+- `--mup-vault-root`：**MUP 用户工作区** `local_<用户>_<GUID>`，只转发给 `large-park` 步。
+  两者名字相近但语义不同，不要混用；不给则写者自行推断，多工作区时 fail-closed。
+- `--out-dir`：manifest 与各步 plan/rollback 的落盘目录；缺省在系统临时目录。
+- `--json`：stdout 只输出 JSON 负载，便于上层消费。
+
+## 5. Sheet 与列参考
+
+通用约定：
+
+- **列名**写 `power_value` 或 `power-value` 都可以（下划线归一成连字符）。
+- **布尔词表**：真 = `true/1/yes/y/是`；假 = `false/0/no/n/否`。
+- **相对路径**按 Excel 所在目录还原（不随当前工作目录漂移）。
+- 单元格留空 = 不传该 flag，由写者缺省值兜底。**想要「Excel 生效」的证据，就必须填非默认值**。
+
+### 5.1 project
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `name` | str | ✔ | 工程名（`dbo.Projects.Name`，无唯一约束） |
+| `access-level` | enum | | `public/group/private`；枚举语义未经 GUI 验证 |
+| `latitude` / `longitude` | float | | |
+| `replace` | bool | | 副本库内删同名工程后重建 |
+
+### 5.2 site
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `name` | str | ✔ | 站点名；其它 sheet 的 `site` 列按它引用 |
+| `description` | str | | |
+| `case-name` | str | | 缺省 `WT` |
+| `access-level` | enum | | |
+| `center-x` / `center-y` / `radius` | float | | 圆形范围 |
+| `wkt-file` | path | | 多边形范围 |
+| `replace` | bool | | 副本库内删同名站点后重建 |
+
+### 5.3 terrain
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `site` | str | | 挂载目标；`mount-stream` 行必填 |
+| `mount-stream` | str | | OGC 流目录名（`NASADEM30m` / `oro:NASADEM` / `SRTM30m` / `SRTM90m_Meteodyn`） |
+| `tif` | path | | 全局库模式，与 `mount-stream` 二选一 |
+| `terrain-name` / `target-epsg` | str/int | | |
+| `access-level` | int | | 仅 tif 模式（0/1/2） |
+| `description` / `footprint-json` | str/path | | |
+| `mount-site` | bool | | 仅 tif+site：站点缺地形骨架行时同事务自建 |
+| `case` / `replace` / `require-peer` | | | |
+| `wkt-file` / `center-x` / `center-y` | | | |
+| `allow-projection-overwrite` | bool | | |
+
+### 5.4 weather
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `name` | str | ✔ | 气象对象名；建议与 `element` 的 mast label 同名（自动风向纽带） |
+| `tim` | path | | |
+| `tim-from` | str | | |
+| `source-db` | str | | `--tim-from` 的源库（只读）；缺省 = `--db` 本身 |
+| `ti` / `tisd` | path | | |
+| `height` / `lat` / `lon` | float | ✔ | |
+| `elev` | float | | |
+| `access-level` | enum | | |
+| `owner-id` / `require-freq` | str/bool | | |
+
+### 5.5 turbine
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `wtg` | path | ✔ | `.wtg` 文件 |
+| `name` / `version-name` | str | ✔ | |
+| `model` / `country` / `description` | str | | |
+| `cost-by-kw` / `currency` | float/str | | |
+| `blades` / `power-control` / `cert-norm` / `wohler-exponent` / `speed-class` / `turbulence-class` | int | | |
+| `access-level` | int | | 0/1/2 |
+| `air-density` / `hub-height` / `elevation` | float | | |
+| `golden-power` / `golden-thrust` | path | | 金样功率/推力曲线 |
+
+### 5.6 element
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `kind` | enum | ✔ | `mast` / `turbine` / `result` |
+| `label` | str | ✔ | |
+| `x` / `y` / `z` | float | ✔ | `z` 为高度（m） |
+| `site` / `case` / `config` | str | | |
+| `vp-hmin` / `vp-hmax` / `vp-step` | float | | 垂直剖面 |
+| `referential` | str | | |
+| `allow-unverified-result-point` | bool | | `kind=result` 必须为 true（判别值未经 MUP 验收） |
+| `pcm` | bool | | 写 `Elements.PersistentComputationModel`；零综合首种子必开 |
+| `ground-elevation` | float | | `pcm=true` 时每个 mast/turbine 必填 |
+
+### 5.7 mapping
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `site` | str | | |
+| `nw-x` / `nw-y` / `se-x` / `se-y` | float | | 矩形角点 |
+| `x-min` / `x-max` / `y-min` / `y-max` | float | | 或直接给范围 |
+| `height` / `step` | float | | |
+| `label` | str | | |
+| `hz-coord-type` / `config-name` | int/str | | |
+| `no-link` / `allow-no-reference-element` | bool | | |
+
+### 5.8 cfd
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `site` / `case` | str | | |
+| `directions` | str | | 如 `0,22.5,45`；留空 + `climatology` 自动解析 |
+| `climatology` | str | | 气象对象名 |
+| `stability` | int | | 0–9，越界只告警 |
+| `convergence-threshold` / `min-h-res` / `min-v-res` / `exp-coef-h` / `iterations` / `threads` / `convergence-monitoring` | str | | |
+| `auto-cvg` / `force-all-iteration` | enum(true/false) | | |
+| `meso-micro-coupling` | str | | |
+| `turbulence-model` | str | | `KL` / `KEPS`，其它值只告警 |
+| `set` | str | | `k=v` 对，分号分隔；键必须以 `DAS_` 或 `NSParameters_` 开头，如 `NSParameters_nfirst=10;DAS_NumberIterations=30`（前缀不合规 = 写者 `INPUT` 拒绝） |
+| `atlas` / `allow-unverified-atlas` | bool | | |
+| `atlas-nb-micro-x` / `atlas-nb-micro-y` | int | | |
+| `template-cfd` / `job-priority` | str | | |
+| `allow-no-mapping` / `allow-missing-environment` / `allow-no-element` | bool | | |
+
+### 5.9 synthesis
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `site` / `case` / `name` / `description` | str | | |
+| `seed` | bool | | true = 表单直建首种子；留空/false = 必须给 `clone-from` |
+| `clone-from` | str | | 同 case 既有综合 |
+| `configuration` / `stability` | str/int | | |
+| `density` / `altitude` / `sector-step` / `height` | float | | |
+| `use-turbulence` / `compute-profiles` / `compute-wake` / `compute-curtailment` / `compute-temporal` | bool | | |
+| `compute-iec` / `compute-extreme-wind` | int | | 0/1 |
+| `reference-climatology` | str | | `--seed` 必填 |
+| `reference-element` / `computation-id-from` | str | | |
+| `large-park-z0` | float | | |
+| `extreme-wind-reference` | str | | |
+| `clear-extreme-wind-reference` | bool | | 清空 `ExtremeWindReference_Id` |
+| `wind-turbine-type` | str | | |
+| `parallel-core` | int | | 并行核数（默认 1） |
+| `wake-mapping-computation` / `wake-large-park-computation` | int | | 0/1 |
+| `strong-wind-threshold` | float | | 默认 10.0 |
+| `rews-rotor-segments` | int | | 默认 10 |
+| `extreme-wind-type` | int | | 0=平均风速(10min)，1=阵风(3s) |
+| `extreme-wind-speed` / `extreme-wind-speed-100-years` | float | | 50/100 年回归风速 |
+| `iec-turbulence-method` | int | | |
+| `iec-alpha-sigma` | float | | 默认 0.2 |
+| `iec-turbulence-curtailment-coeff` | float | | 默认 0.0 |
+| `turbulence-max-coeff` / `turbulence-min-coeff` / `turbulence-power-density-threshold` | float | | 默认 5.0 / 0.2 / 1.5 |
+| `matrix-dir-max` / `matrix-dir-step` | float | | 默认 360.0 / 1.0 |
+| `matrix-speed-max` / `matrix-speed-min` / `matrix-speed-step` | float | | 默认 60.0 / 0.1 / 0.1 |
+| `weibull-method-mapping` / `weibull-method-points` | int | | 默认 2 / 3 |
+
+### 5.10 curtailment
+
+一行 = 一条限功率规则；同一 `analysis` 的连续行组成同一份规则集，规则序 = 行序。
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `analysis` | str | ✔ | 目标综合名/序号/Id |
+| `name` | str | ✔ | 规则名 |
+| `priority` | int | | 留空 = 行序 |
+| `type` | str | | wind/grid/noise/environmental/other（或 0–4） |
+| `mode` | str | | shutdown/power_limit/power_factor/new_curve（或 0–3） |
+| `power-value` | float | | `power_limit` 填 kW；`power_factor` 填比例 |
+| `new-curve-mode` | str | | 仅 `new_curve` |
+| `logic` | str | | none/and/or |
+| `datasense` / `operator` | str | | 触发量与比较符 |
+| `value-min` / `value-max` | float | | 阈值（between 的下界/上界） |
+| `description` | str | | |
+
+规则合法性的 owner 是写者（`mup_turbine_import.CurtailmentRule.validate`），编排器不复刻判定。
+
+### 5.11 large-park
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `analysis` | str | ✔ | 目标综合名/序号/Id |
+| `park-name` | str | | 场区名 |
+| `h-mean` / `d-mean` | float | | 平均轮毂高度 / 风轮直径 |
+| `z0` | float | | 中尺度粗糙度 |
+| `h-start` / `ibl1` / `ibl2` | float | | IBL 起止高度 |
+| `thrust-curve` | str | | 推力曲线选择器；留空由写者解析 |
+| `polygon-geojson` | path | | 站点平面投影米制坐标、首尾闭合的单 Polygon |
+
+**注意**：场区 GeoJSON 必须落在 MUP 用户工作区（`local_*`）可解析的位置；写进副本 vault 编辑器读不到。
+挂载大风场时写者会强制 `Wake_LargeParkComputation=1`（见 §7）。
+
+### 5.12 export-result
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `case` | str | | CaseGUID 或站点名（Vault 身份链令牌，优先于 `site`） |
+| `site` | str | | `case` 缺省时的令牌；再缺省走 `default_site` |
+| `synthesis` | int | ✔ | `{CaseGUID}_synthesis_{n}.wrp` 的 `n` |
+| `output-dir` | path | ✔ | 五件套 + manifest 落盘目录 |
+| `name` | str | | 输出文件名前缀；不允许路径分隔符/盘符 |
+| `context` | path | | ExportContext JSON；缺省尝试从 LocalDB 构建 |
+| `overwrite` | bool | | 输出已存在时是否覆盖（缺省拒） |
+
+行语义：只能指向 Vault 里**已有真实计算产物**的工程。数据层永不实跑综合，
+本链新建站点不会有 `.wrp`，给它们配导出行只会得到 failed 停链。
+
+## 6. 验证建议
+
+1. 用副本库（白名单后缀）跑 `--apply`，不要只看 `apply.sql`。
+2. 每个想验证的列都填**非默认值**；否则 SELECT 读回时分不清「Excel 生效」还是「默认兜底」。
+3. `real` 列读回有单精度显示误差（`0.15 → 0.15000001`），按语义比较。
+4. 完整回归入口：`tools/verify_fullchain_e2e.py`（apply → 断言 → 级联回滚 → 基线等值）。
+5. 生产库全程只读：`DBCC CLONEDATABASE ... WITH COPY_ONLY` 与 `SELECT`。
+
+## 7. 已知边界与坑
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 最终库里 `Wake_LargeParkComputation` 与 synthesis 值不同 | `large-park` 步挂载时强制置 1 | 看 synthesis 步自己的 `apply.sql`/写后校验，不看最终库值 |
+| `real` 列读回带 `0001` 尾巴 | SQL Server 单精度表示 | 按数值语义比较 |
+| 综合优先级「不落库」 | 实测 GUI/库均无优先级列 | 不提供该列 |
+| MultiMeso 权重、极风忽略风向 | 库内无对应对象 / 0 行，写者无子表能力 | 未覆盖，能力缺口见 `_dispatch` 审计 |
+| `export-result` 对新建站点必然 failed | 没有 `.wrp` | 只对已有计算产物的工程配导出 |
+| `large-park` 找不到工作区 | 多 `local_*` 工作区 | 显式给 `--mup-vault-root` |
+| 站名/描述含非 ASCII | 曾因 `N'...'` 代码页出错 | 已改为 UTF-16LE hex，写后逐字回读校验 |
+
+## 8. 扩展方式的固定套路
+
+新增一个 Excel 列要三处同步，缺一处就是「配置静默失效」：
+
+1. 写者接口加 flag / spec 字段 / 校验（`mup_<module>_import.py`）——判定的 owner 在写者。
+2. `mup_excel_build.py` 的 `<MODULE>_COLUMNS` 加列（类型/必填/`choices`/note）。
+3. `build_argv` 把非空单元格转发成对应 flag（空 = 不传）。
+
+然后补测试：有值转发、空值不传、非法值 fail-closed、样例解析；再在副本库上跑一次
+非默认值全链并用 SELECT 独立复核。参数语义未经 GUI 验证的，不要写成「已验证等价」。
+
+## 9. 参考
+
+- 模块文档字符串：`mup_excel_build.py` 顶部（链序、三条铁律、失败语义）。
+- 板块就绪探针：`chain_manifest.json`、`mup_section_readiness.py`。
+- 各写者：`mup_project_import.py`、`mup_site_import.py`、…、`mup_offline_export.py`。
+- 综合表单取证：`99_synthesis/2026-11-09-synthesis-editor-form-inventory.md`。
+- 全链回归：`tools/verify_fullchain_e2e.py`。
