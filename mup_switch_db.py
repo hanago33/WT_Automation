@@ -5,8 +5,8 @@
 指向对应库」。手工改 XML 有三个坑：MUP 运行中改会被退出时回写覆盖；改错标签会
 让客户端起不来；没有备份就无法回退。本工具把这几步固化成一条可重复的流程：
 
-    读当前库 → 校验目标名 → 备份 user.config → 关闭 MUP → 原子替换 → 校验 →
-    重启 → 登录（密码只从 MUP_PASSWORD 读）
+    读当前库 → 校验目标名 → 检查目标库存在 → 关闭 MUP → 备份 user.config →
+    原子替换 → 回读校验 → 重启 → 登录（密码只从 MUP_PASSWORD 读）
 
 用法：
     set MUP_PASSWORD=...
@@ -43,6 +43,9 @@ import mup_paths
 
 CONFIG_NAME = "user.config"
 BACKUP_PREFIX = "user.config.bak_"
+# 还原前给「当前值」留的安全备份。刻意不叫 .bak_：`--restore-latest` 只挑 .bak_*，
+# 否则连跑两次会先还原成旧值、再被自己刚写的安全备份还原回切换后的值（来回翻）。
+PRE_RESTORE_PREFIX = "user.config.pre_restore_"
 _DB_TAG = re.compile(rb"<Database>[^<]*</Database>")
 _OPEN = b"<Database>"
 _CLOSE = b"</Database>"
@@ -108,12 +111,12 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _backup(config: Path) -> Path:
+def _backup(config: Path, prefix: str = BACKUP_PREFIX) -> Path:
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    backup = config.with_name(config.name + ".bak_" + stamp)
+    backup = config.with_name(prefix + stamp)
     suffix = 1
     while backup.exists():
-        backup = config.with_name(config.name + ".bak_{}_{}".format(stamp, suffix))
+        backup = config.with_name("{}{}_{}".format(prefix, stamp, suffix))
         suffix += 1
     shutil.copy2(config, backup)
     if _sha256(backup) != _sha256(config):
@@ -144,7 +147,7 @@ def _atomic_replace(config: Path, data: bytes) -> None:
 
 
 def write_database(config: Path, target: str, *, backup: bool = True,
-                   dry_run: bool = False) -> dict:
+                   dry_run: bool = False, backup_prefix: str = BACKUP_PREFIX) -> dict:
     """把 config 的 Database 改为 target。返回 {changed, before, after, backup, dry_run}。"""
     config = Path(config)
     validate_database_name(target)
@@ -155,7 +158,7 @@ def write_database(config: Path, target: str, *, backup: bool = True,
     if dry_run:
         return {"changed": True, "before": current, "after": target,
                 "backup": "", "dry_run": True}
-    backup_path = _backup(config) if backup else None
+    backup_path = _backup(config, backup_prefix) if backup else None
     raw = config.read_bytes()
     _atomic_replace(config, replace_database_bytes(raw, target))
     written = read_database(config)
@@ -164,6 +167,17 @@ def write_database(config: Path, target: str, *, backup: bool = True,
     return {"changed": True, "before": current, "after": written,
             "backup": str(backup_path) if backup_path else "",
             "dry_run": False}
+
+
+def database_exists(name: str) -> Optional[bool]:
+    """目标库是否存在：True/False；查询通道不可用时返回 None（不阻断切库）。"""
+    try:
+        import mup_weather_import as mw
+        rows = mw._query_rows("master", "SELECT name FROM sys.databases WHERE name={};"
+                              .format(mw._sql_text(name)))
+        return any(row and str(row[0]).lower() == name.lower() for row in rows)
+    except Exception:
+        return None
 
 
 def latest_backup(config: Path) -> Path:
@@ -256,6 +270,8 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--no-restart", action="store_true", help="只切库，不启动 MUP")
     parser.add_argument("--no-login", action="store_true", help="重启但不自动登录")
     parser.add_argument("--timeout", type=float, default=240.0, help="启动/登录超时秒数")
+    parser.add_argument("--no-db-check", action="store_true",
+                        help="跳过「目标库是否存在」的只读检查（默认检查；查询通道不可用时只告警）")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出结果")
     return parser.parse_args(argv)
 
@@ -299,6 +315,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("[FAIL] " + str(exc))
         return 2
 
+    if not restore_mode and not args.no_db_check:
+        exists = database_exists(target)
+        plan["db_exists"] = exists
+        if exists is False:
+            print("[FAIL] 目标库 {} 在 SQL 实例上不存在；先用副本/备份建库，或加 --no-db-check 跳过检查"
+                  .format(target))
+            return 2
+        if exists is None and not args.json:
+            print("[WARN] 无法通过 SQL 只读通道确认目标库 {} 是否存在（继续切库）".format(target))
+
     running = mup_pids()
     plan["mup_running"] = running
     plan["would_close_mup"] = bool(running)
@@ -319,8 +345,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     result["backup"] = ""
     try:
         if restore_mode:
-            # 还原也是「把 backup 的 Database 写回 config」，同样留一份当前值的备份。
-            write = write_database(config, target, backup=not args.no_backup)
+            # 还原也是「把 backup 的 Database 写回 config」，同样留一份当前值的备份；
+            # 用 pre_restore 前缀，避免下次 --restore-latest 选中它。
+            write = write_database(config, target, backup=not args.no_backup,
+                                   backup_prefix=PRE_RESTORE_PREFIX)
             if not args.no_backup:
                 result["backup"] = write["backup"]
         else:
@@ -328,7 +356,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             result["backup"] = write["backup"]
         result.update({"changed": write["changed"], "after": write["after"]})
     except (SwitchError, OSError) as exc:
-        print("[FAIL] 写配置失败: {}".format(exc))
+        print("[FAIL] 写配置失败或回读不一致（配置可能已切换，备份保留）: {}".format(exc))
         return 4
 
     result["restarted"] = False

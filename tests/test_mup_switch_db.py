@@ -92,6 +92,12 @@ class TestConfigTransform(unittest.TestCase):
 
 
 class TestMainFlow(unittest.TestCase):
+    def setUp(self):
+        # 默认假装目标库存在：单测不该去连真实 SQL 实例。
+        self._db_exists = mock.patch.object(switch, "database_exists", return_value=True)
+        self._db_exists.start()
+        self.addCleanup(self._db_exists.stop)
+
     def _config(self, td: str) -> Path:
         config = Path(td) / "user.config"
         config.write_bytes(_config_text("OLD_DB"))
@@ -154,8 +160,53 @@ class TestMainFlow(unittest.TestCase):
                                   "--no-restart"])
             self.assertEqual(rc, 0)
             self.assertEqual(switch.read_database(config), "RESTORED_DB")
-            # 还原前也留一份当前值的备份。
-            self.assertTrue(list(Path(td).glob("user.config.bak_*")))
+            # 还原前也留一份当前值的备份：必须是新文件，且内容是还原前的 OLD_DB。
+            added = set(Path(td).glob("user.config.pre_restore_*"))
+            self.assertEqual(len(added), 1, added)
+            self.assertEqual(switch.read_database(added.pop()), "OLD_DB")
+            # 安全备份不能被 --restore-latest 选中，否则连跑两次会来回翻。
+            self.assertEqual(switch.latest_backup(config), backup)
+            with mock.patch.object(switch, "mup_pids", return_value=[]), \
+                 mock.patch.object(switch, "close_mup", return_value=True), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = switch.main(["--config", str(config), "--restore-latest",
+                                  "--no-restart"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(switch.read_database(config), "RESTORED_DB")
+
+    def test_missing_target_db_aborts_before_touching_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = self._config(td)
+            with mock.patch.object(switch, "database_exists", return_value=False), \
+                 mock.patch.object(switch, "close_mup") as close, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = switch.main(["--config", str(config), "TYPO_DB"])
+            self.assertEqual(rc, 2)
+            close.assert_not_called()
+            self.assertEqual(switch.read_database(config), "OLD_DB")
+
+    def test_db_check_unavailable_warns_and_continues(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = self._config(td)
+            with mock.patch.object(switch, "database_exists", return_value=None), \
+                 mock.patch.object(switch, "mup_pids", return_value=[]), \
+                 mock.patch.object(switch, "close_mup", return_value=True), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = switch.main(["--config", str(config), "NEW_DB", "--no-restart"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(switch.read_database(config), "NEW_DB")
+
+    def test_no_db_check_skips_lookup(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = self._config(td)
+            with mock.patch.object(switch, "database_exists") as exists, \
+                 mock.patch.object(switch, "mup_pids", return_value=[]), \
+                 mock.patch.object(switch, "close_mup", return_value=True), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = switch.main(["--config", str(config), "NEW_DB", "--no-restart",
+                                  "--no-db-check"])
+            self.assertEqual(rc, 0)
+            exists.assert_not_called()
 
     def test_close_failure_aborts_without_writing(self):
         with tempfile.TemporaryDirectory() as td:

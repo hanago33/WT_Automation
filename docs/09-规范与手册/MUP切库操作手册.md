@@ -6,9 +6,12 @@
 ## 一句话流程
 
 ```text
-读当前库 -> 校验目标名 -> 备份 user.config -> 关闭 MUP -> 原子替换 <Database>
--> 回读校验 -> 启动 MUP -> 用 MUP_PASSWORD 登录
+读当前库 -> 校验目标名 -> 只读检查目标库是否存在（可 --no-db-check 跳过）
+-> 关闭 MUP -> 备份 user.config -> 原子替换 <Database> -> 回读校验
+-> 启动 MUP -> 用 MUP_PASSWORD 登录
 ```
+
+先关 MUP 再备份：备份必须是「MUP 退出后不会再被回写覆盖」的那一版配置。
 
 ## 常用命令
 
@@ -43,6 +46,8 @@ python mup_switch_db.py --restore user.config.bak_20261111_133000 --no-login
 
 1. **默认备份**：每次改写前生成 `user.config.bak_<YYYYmmdd_HHMMSS>`，并校验备份与源文件
    SHA-256 一致。`--no-backup` 只有在明确知道自己在做什么时才用。
+   还原（`--restore*`）前留下的安全备份用 `user.config.pre_restore_*` 前缀，刻意不被
+   `--restore-latest` 选中——否则连跑两次会来回翻。
 2. **先关 MUP 再写**：运行中的客户端退出时会回写 `user.config`，会覆盖切库结果。
    工具会等进程真正退出；关不掉就中止，不写配置。
 3. **原子替换**：同目录临时文件 + `fsync` + `os.replace`，保留原权限；写后回读比对。
@@ -71,9 +76,19 @@ python mup_switch_db.py --restore user.config.bak_20261111_133000 --no-login
 
 ## 失败与处理
 
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 成功（切库或还原完成） |
+| 2 | 参数/配置形状错误，或目标库不存在（`--no-db-check` 可跳过存在性检查） |
+| 3 | 无法关闭 MUP，未改配置 |
+| 4 | 写配置失败或写后回读不一致（配置可能已改，备份保留） |
+| 5 | 配置已切换，但 MUP 启动或登录失败 |
+| 6 | MUP 已启动，但登录未成功 |
+
 | 现象 | 处理 |
 | --- | --- |
 | `无法关闭 MUP，未改配置` | 手工退出 MUP 后重试；工具不会在进程存活时写配置 |
+| `目标库 ... 不存在` | 库名打错或副本未建好；先建库，或确认后用 `--no-db-check` |
 | `写配置失败` / 回读不一致 | 用 `--restore-latest` 还原；检查磁盘权限 |
 | `启动/登录失败` | 配置已切换且留有备份；确认 `MUP_PASSWORD` 已设置，然后手工启动或重跑 `--no-restart` 前的步骤 |
 | 找不到可执行文件 | 确认 MUP 安装在 `mup_paths.INSTALL_INI_CANDIDATES` 覆盖的目录；或手工启动 MUP 后用 `--no-restart` 只改配置 |
