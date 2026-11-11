@@ -43,6 +43,8 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
                                      P3-3 板块归属裁定，串最前）
   site      → mup_site_import       （project 板块：Sites+Cases+Configurations）
   terrain   → mup_terrain_import    （--mount-stream 站点挂载 或 --tif 全局库）
+  roughness → mup_roughness_import    （站点粗糙度挂载 EnvironmentData+DataSource 三行；
+                                       契约在 excelOnlySections.roughness）
   weather   → mup_weather_import    （tim/tim-from/TI/TISD）
   turbine   → mup_turbine_import    （.wtg → blob → 12 行）
   element   → mup_element_import    （mast/turbine/result，按调用参数分组合并）
@@ -119,6 +121,7 @@ CHAIN: list[tuple[str, Optional[str], str]] = [
     ("project", "project", "project_rows"),
     ("site", "project", "site_case_rows"),
     ("terrain", "terrain", "terrain_geodata_rows"),
+    ("roughness", "roughness", "roughness_mounted"),
     ("weather", "weather", "weather_climatology_rows"),
     ("turbine", "turbine", "turbine_type_rows"),
     ("element", "element", "element_point_rows"),
@@ -168,6 +171,7 @@ CORE_CONTAINER_SHEETS = ("project", "site")
 CONTAINER_CONSUMERS: dict[str, tuple[str, ...]] = {
     "site": (),
     "terrain": ("site",),
+    "roughness": ("site",),
     "weather": (),
     "turbine": (),
     "element": ("site",),
@@ -231,6 +235,19 @@ TERRAIN_COLUMNS = {
     "case": _col("str"), "replace": _col("bool"), "require-peer": _col("bool"),
     "wkt-file": _col("path"), "center-x": _col("float"), "center-y": _col("float"),
     "allow-projection-overwrite": _col("bool"),
+}
+
+ROUGHNESS_COLUMNS = {
+    "site": _col("str", required=True, note="挂载目标站点名（Sites.Name 或 Id）"),
+    "case": _col("str", note="Case Name 或 Cases.Id（站点下有多个 Case 时必填）"),
+    "source": _col("str", required=True, note="粗糙度源名（如 ESA10m_2020 / rough:WC10_2020）"),
+    "index-file": _col("str", note="索引文件名（默认按官方 ini 的源↔文件配对解析）"),
+    "unit": _col("str", note="单位：meter/feet/inch/mile 或 LengthUnit 数值（默认米=10000）"),
+    "density": _col("str", note="森林密度：low/normal/high 或 1/2/3（默认中=2）"),
+    "info-type": _col("str", note="数值信息：roughvalue/canopyheightvalue/code/index/rgb 或 0..4（默认 Index=3）"),
+    "file-order-index": _col("int", note="FileOrderIndex（金样=0）"),
+    "use-rasterization": _col("bool", note="写 UseRasterization=1（金样=0）"),
+    "replace": _col("bool", note="站点已有粗糙度挂载时让位（旧三行删除，回滚脚本可还原）"),
 }
 
 WEATHER_COLUMNS = {
@@ -418,6 +435,7 @@ EXPORT_COLUMNS = {
 
 SHEET_COLUMNS: dict[str, dict[str, dict]] = {
     "project": PROJECT_COLUMNS, "site": SITE_COLUMNS, "terrain": TERRAIN_COLUMNS,
+    "roughness": ROUGHNESS_COLUMNS,
     "weather": WEATHER_COLUMNS, "turbine": TURBINE_COLUMNS, "element": ELEMENT_COLUMNS,
     "mapping": MAPPING_COLUMNS, "cfd": CFD_COLUMNS, "synthesis": SYNTHESIS_COLUMNS,
     # sheet 键带连字符：Excel 里叫 large_park / large-park 都归一到 "large-park"
@@ -546,7 +564,7 @@ class _WorkbookTables(dict):
 def parse_workbook(excel_path: Path) -> tuple[dict[str, list[dict]], list[str], list[Path]]:
     """读 workbook → (tables, warnings, base_dirs)。tables 见 _WorkbookTables。
 
-    只认 SHEET_ORDER 里的 10 个已知 sheet 名；表头行归一后与 SHEET_COLUMNS 对齐，
+    只认 SHEET_ORDER 里的已知 sheet 名；表头行归一后与 SHEET_COLUMNS 对齐，
     数据行转成 {列名: 值, _row: 行号}。相对路径列后续按 base_dirs（Excel 目录 →
     仓库根）还原。
     """
@@ -745,6 +763,14 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             if row.get("mount-site") and not (row.get("site") or default_site):
                 errors.append("{} tif+mount-site 需要 site 列".format(where))
 
+    roughness_rows = tables.get("roughness", [])
+    for row in roughness_rows:
+        where = "roughness 第 {} 行".format(row["_row"])
+        if not (row.get("site") or default_site):
+            errors.append("{} 必填列「site」为空".format(where))
+        if not row.get("source"):
+            errors.append("{} 必填列「source」为空".format(where))
+
     weather_rows = tables.get("weather", [])
     for row in weather_rows:
         where = "weather 第 {} 行".format(row["_row"])
@@ -887,7 +913,7 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             seen[name] = row["_row"]
 
     # --- 跨 sheet 依赖（site 列引用）：不在 site sheet → 库探针定夺 ---
-    for sheet in ("terrain", "element", "mapping", "cfd", "synthesis"):
+    for sheet in ("terrain", "roughness", "element", "mapping", "cfd", "synthesis"):
         for row in tables.get(sheet, []):
             name = row.get("site")
             if not name:
@@ -904,7 +930,7 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
 
     # --- 缺省 site 列的可行性 ---
     multi_site = len(site_names) > 1
-    for sheet in ("terrain", "mapping"):
+    for sheet in ("terrain", "roughness", "mapping"):
         for row in tables.get(sheet, []):
             if not row.get("site") and not default_site:
                 errors.append("{} 第 {} 行缺 site 列且 site sheet 不是恰好一个站点，无法缺省"
@@ -1068,6 +1094,21 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag_bool(argv, "replace", row.get("replace"))
                 if vault_root:
                     _flag(argv, "vault-root", vault_root)
+            calls.append(argv)
+
+    elif sheet == "roughness":
+        for row in rows:
+            argv: list[str] = []
+            _flag(argv, "site", _site_of(row))
+            _flag(argv, "case", row.get("case"))
+            _flag(argv, "source", row.get("source"))
+            _flag(argv, "index-file", row.get("index-file"))
+            _flag(argv, "unit", row.get("unit"))
+            _flag(argv, "density", row.get("density"))
+            _flag(argv, "info-type", row.get("info-type"))
+            _flag(argv, "file-order-index", row.get("file-order-index"))
+            _flag_bool(argv, "use-rasterization", row.get("use-rasterization"))
+            _flag_bool(argv, "replace", row.get("replace"))
             calls.append(argv)
 
     elif sheet == "weather":
@@ -1286,6 +1327,7 @@ INTERFACE_SCRIPTS = {
     "project": "mup_project_import.py",
     "site": "mup_site_import.py",
     "terrain": "mup_terrain_import.py",
+    "roughness": "mup_roughness_import.py",
     "weather": "mup_weather_import.py",
     "turbine": "mup_turbine_import.py",
     "element": "mup_element_import.py",

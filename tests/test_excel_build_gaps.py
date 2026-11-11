@@ -837,11 +837,11 @@ class TestG5SampleCarriesCfdAndSynthesisRows(unittest.TestCase):
             self.assertTrue(outputs, sheet)
             self.assertEqual({o["probe"] for o in outputs}, {probe})
             self.assertTrue(all(o["status"] == "ready" for o in outputs), outputs)
-        # 十二步都在链上（2026-11-10 起 curtailment/large-park 插在 synthesis 与
-        # export_result 之间；样例没有那两行、也没有导出行 → skipped 是它们的合法语义，
-        # 前九个 sheet 全有行全 ok）
+        # 十三步都在链上（2026-11-11 起 roughness 插在 terrain 与 weather 之间；
+        # 样例没有 roughness 行、也没有 curtailment/large-park/export-result 行 → skipped 是合法语义，
+        # 既有九个 sheet 全有行全 ok）
         self.assertEqual([s["status"] for s in report["steps"]],
-                         ["ok"] * 9 + ["skipped"] * 3)
+                         ["ok", "ok", "ok", "skipped"] + ["ok"] * 6 + ["skipped"] * 3)
         self.assertEqual([s["sheet"] for s in report["steps"]][-3:],
                          ["curtailment", "large-park", "export-result"])
         # G3：九步的 rollback.sql 路径也全记下了（清理入口拿得到完整序列；

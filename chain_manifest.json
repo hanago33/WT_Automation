@@ -10,6 +10,14 @@
       "outputProbe": "mapping_element_rows",
       "interface": "mup_mapping_import.py",
       "note": "Excel 链第 7 步（element 之后、cfd 之前）。dependsOn 取链上实际顺序：绘图元素要站点容器（project 板块的 Sites/Cases/Configurations）与既有元素可链接（element 板块的 mast/turbine）。readyProbe=configuration_rows：Quad_* 绘图行要挂进本 case 的默认配置，没有配置就写不进去。outputProbe=mapping_element_rows（探针注册表 owner=element，即 MTDElementMapping 判别值计数）。"
+    },
+    "roughness": {
+      "title": "挂载站点粗糙度",
+      "dependsOn": ["project"],
+      "readyProbe": "site_case_rows",
+      "outputProbe": "roughness_mounted",
+      "interface": "mup_roughness_import.py",
+      "note": "Excel 链第 4 步（terrain 之后、weather 之前）。dependsOn 取链上实际依赖：粗糙度挂载需要站点容器（project 板块的 Sites/Cases）。readyProbe=site_case_rows：确保站点与工况已在库中。outputProbe=roughness_mounted（探针注册表 owner=project，即 MTDSiteRoughnessDataWithDatabase 判别值计数）。"
     }
   },
   "sections": {
