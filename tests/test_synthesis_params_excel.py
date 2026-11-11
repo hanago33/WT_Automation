@@ -285,24 +285,26 @@ class TestExcelOrchestratorSynthesisParams:
         assert "synthesis" in tables
         assert len(tables["synthesis"]) == 1
         synth = tables["synthesis"][0]
-        assert synth["parallel-core"] == 1
-        assert synth["wake-mapping-computation"] == 0
-        assert synth["wake-large-park-computation"] == 1
-        assert synth["strong-wind-threshold"] == 10.0
-        assert synth["rews-rotor-segments"] == 10
-        assert synth["extreme-wind-type"] == 0
-        assert synth["extreme-wind-speed"] == -1.0
-        assert synth["extreme-wind-speed-100-years"] == -1.0
-        assert synth["iec-turbulence-method"] == 0
-        assert synth["iec-alpha-sigma"] == 0.2
-        assert synth["iec-turbulence-curtailment-coeff"] == 0.0
-        assert synth["turbulence-max-coeff"] == 5.0
-        assert synth["turbulence-min-coeff"] == 0.2
-        assert synth["turbulence-power-density-threshold"] == 1.5
-        assert synth["matrix-dir-max"] == 360.0
-        assert synth["matrix-dir-step"] == 1.0
-        assert synth["matrix-speed-max"] == 60.0
-        assert synth["matrix-speed-min"] == 0.1
-        assert synth["matrix-speed-step"] == 0.1
-        assert synth["weibull-method-mapping"] == 2
-        assert synth["weibull-method-points"] == 3
+        # 样例刻意全部用非默认值：这些断言同时证明 Excel→parse→argv 的值没有被
+        # 默认值掩盖（只填默认值时，副本库 SELECT 无法区分通路是否真的生效）。
+        assert synth["parallel-core"] == 3
+        assert synth["wake-mapping-computation"] == 1
+        assert synth["wake-large-park-computation"] == 0
+        assert synth["strong-wind-threshold"] == 12.5
+        assert synth["rews-rotor-segments"] == 12
+        assert synth["extreme-wind-type"] == 1
+        assert synth["extreme-wind-speed"] == 42.5
+        assert synth["extreme-wind-speed-100-years"] == 50.5
+        assert synth["iec-turbulence-method"] == 1
+        assert synth["iec-alpha-sigma"] == 0.25
+        assert synth["iec-turbulence-curtailment-coeff"] == 0.15
+        assert synth["turbulence-max-coeff"] == 6.0
+        assert synth["turbulence-min-coeff"] == 0.3
+        assert synth["turbulence-power-density-threshold"] == 2.0
+        assert synth["matrix-dir-max"] == 350.0
+        assert synth["matrix-dir-step"] == 1.5
+        assert synth["matrix-speed-max"] == 55.0
+        assert synth["matrix-speed-min"] == 0.5
+        assert synth["matrix-speed-step"] == 0.2
+        assert synth["weibull-method-mapping"] == 3
+        assert synth["weibull-method-points"] == 4
