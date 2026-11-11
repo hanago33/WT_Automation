@@ -98,6 +98,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import mup_largepark_import as lp  # --mup-vault-root 判据的 owner 是写者的 looks_like_workspace
+import mup_matrix_expander as expander
 import mup_section_readiness as sr
 import mup_weather_import as mw  # G3 回滚执行通道：接口自己也用 mw._run_sql 跑 rollback.sql
 from mup_weather_import import apply_ok, is_prod_db  # 生产库/白名单守卫的唯一口径
@@ -259,6 +260,8 @@ WEATHER_COLUMNS = {
     "lon": _col("float", required=True), "elev": _col("float"),
     "access-level": _col("enum", choices=("public", "group", "private")),
     "owner-id": _col("str"), "require-freq": _col("bool"),
+    "ti-height": _col("float", note="--ti 挂到哪个高度（缺省第一层；写者校验必须是 height 之一）"),
+    "tisd-height": _col("float", note="--tisd 挂到哪个高度（缺省第一层；写者校验必须是 height 之一）"),
 }
 
 TURBINE_COLUMNS = {
@@ -430,6 +433,9 @@ EXPORT_COLUMNS = {
                              "不允许路径分隔符/盘符（防写出 output-dir）"),
     "context": _col("path", note="ExportContext JSON（工作簿元数据）；缺省走 LocalDB "
                                  "build_context 降级尝试（只读生产库，失败不阻断）"),
+    "production-kind": _col("enum", choices=tuple(sorted(expander.PRODUCTION_KINDS)),
+                            note="发电量口径：with_wake / with_curtailment / with_wake_and_curtailment / "
+                                 "without_wake_and_curtailment；留空=写者默认 with_wake"),
     "overwrite": _col("bool", note="输出已存在时是否覆盖（缺省拒，fail-closed）"),
 }
 
@@ -893,6 +899,11 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if name and (Path(name).name != name or any(ch in name for ch in ("/", "\\", ":"))):
             errors.append("{} name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
                           "防止五件套写出 output-dir）".format(where, row["name"]))
+        kind = row.get("production-kind") if "production-kind" in row else row.get("production_kind")
+        if kind is not None and str(kind).strip() != "":
+            if str(kind).strip().lower() not in expander.PRODUCTION_KINDS:
+                errors.append("{} production-kind={!r} 不在允许集合 {}".format(
+                    where, kind, sorted(expander.PRODUCTION_KINDS)))
         if row.get("output-dir"):
             resolved = _resolve_output_path(str(row["output-dir"]), base_dirs)
             if resolved.exists() and not resolved.is_dir():
@@ -1128,6 +1139,10 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag(argv, "ti", _path(row, "ti"))
             if row.get("tisd"):
                 _flag(argv, "tisd", _path(row, "tisd"))
+            if row.get("ti-height") is not None:
+                _flag(argv, "ti-height", _fmt_num(row["ti-height"]))
+            if row.get("tisd-height") is not None:
+                _flag(argv, "tisd-height", _fmt_num(row["tisd-height"]))
             _flag_bool(argv, "require-freq", row.get("require-freq"))
             if mup_dir:
                 _flag(argv, "mup-dir", mup_dir)
@@ -1757,6 +1772,12 @@ def _dry_run_export_check(job: dict) -> dict:
     import mup_matrix_expander
     import mup_offline_export
 
+    production_kind = job.get("production_kind") or "with_wake"
+    if production_kind not in mup_matrix_expander.PRODUCTION_KINDS:
+        return {"ok": False, "exit_code": 2, "code": "export",
+                "message": "production_kind={!r} 非法：必须是 {} 之一"
+                           .format(production_kind, sorted(mup_matrix_expander.PRODUCTION_KINDS))}
+
     try:
         wrp_path = mup_matrix_expander.discover_wrp(
             case=job["case"], synthesis=int(job["synthesis"]),
@@ -1808,6 +1829,7 @@ def _default_export_runner(job: dict) -> dict:
         result = mup_offline_export.export_case(
             job["output_dir"], case=job["case"], synthesis=int(job["synthesis"]),
             name=job["name"], context=context,
+            production_kind=job.get("production_kind") or "with_wake",
             overwrite=bool(job.get("overwrite")), vault=job.get("vault_root"))
     except Exception as exc:  # noqa: BLE001 — OfflineExportError/MatrixExpandError/ExportError/OSError 一律不明成功
         return {"ok": False, "exit_code": 2, "code": "export", "message": str(exc)}
@@ -1841,6 +1863,16 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
     if Path(name).name != name or any(ch in name for ch in ("/", "\\", ":")):
         errors.append("name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
                       "防止五件套写出 output-dir）".format(name))
+    raw_kind = row.get("production-kind") if "production-kind" in row else row.get("production_kind")
+    if raw_kind is not None and str(raw_kind).strip() != "":
+        kind_str = str(raw_kind).strip().lower()
+        if kind_str not in expander.PRODUCTION_KINDS:
+            errors.append("production-kind 取值 {!r} 不在允许集合 {}".format(
+                raw_kind, sorted(expander.PRODUCTION_KINDS)))
+        else:
+            production_kind = kind_str
+    else:
+        production_kind = "with_wake"
     if errors:
         return {}, "；".join(errors)
     context = row.get("context")
@@ -1850,6 +1882,7 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
         "name": name,
         "output_dir": str(_resolve_output_path(str(output_dir), base_dirs)),
         "context_path": str(_resolve_path(str(context), base_dirs)) if context else None,
+        "production_kind": production_kind,
         "overwrite": bool(row.get("overwrite")),
         "row": row["_row"],
     }, None
@@ -1915,7 +1948,7 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
         result = runner(job)
         entry = {"job": {key: job[key] for key in
                          ("case_token", "case", "synthesis", "name", "output_dir",
-                          "context_path", "overwrite", "dry_run", "vault_root")},
+                          "context_path", "production_kind", "overwrite", "dry_run", "vault_root")},
                  "exit_code": result.get("exit_code", 0 if result.get("ok") else 2),
                  "ok": bool(result.get("ok")), "code": "export",
                  "message": str(result.get("message") or ""),
