@@ -34,10 +34,16 @@ class WtNodeLocator:
       - "automation_id": value 为 UIA AutomationId，最稳，优先使用。
       - "name":          value 为控件文本（精确匹配）。
       - "point":         value 为 (x, y) 屏幕像素坐标，仅在拿不到 id 时使用。
+
+    offset: automation_id/name 命中后相对控件中心的落点偏移 (dx, dy)，
+      对应 flow 录制的 click_relative_anchor；point 定位是绝对坐标，不参与。
+    clicks: 点击次数，1=单击，2=双击（对应 flow 录制的 clickKind）。
     """
 
     kind: str
     value: str | tuple[int, int] | None = None
+    offset: tuple[int, int] | None = None
+    clicks: int = 1
 
     def __post_init__(self) -> None:
         if self.kind not in WT_LOCATOR_KINDS:
@@ -45,16 +51,26 @@ class WtNodeLocator:
         if self.kind == "point" and self.value not in (None, ""):
             if not (isinstance(self.value, (tuple, list)) and len(self.value) == 2):
                 raise ValueError("point 定位需要 (x, y)")
+        if self.offset is not None and not (
+            isinstance(self.offset, (tuple, list)) and len(self.offset) == 2
+        ):
+            raise ValueError("offset 需要 (dx, dy)")
+        if not isinstance(self.clicks, int) or isinstance(self.clicks, bool) or self.clicks < 1:
+            raise ValueError("clicks 需要 >=1 的整数")
 
 
-# === 唯一配置点：拿到 WT 节点 AutomationId 后只改这一行的 value ===
+# === 唯一配置点：拿到 WT 节点 AutomationId 后只改这一行的配置 ===
 # 已确认锚点：主面板模块枢纽的「WT」卡片 =
 #   automationId=MainPage_Button_Microscale, controlName='Open Module 按钮',
 #   uiPath=Window_Main > MUPHomePageMainView > OpenModule,
 #   子节点含 'WT' / 'WT微尺度模拟' TextBlock。
 # 证据：flow_packages/flow_definition_创建一个新建模.json step_1「点击-WT」
-#   （create_model 流程实测可打开模块）。value 为空时退回绿色弧兜底。
-WT_NODE_LOCATOR = WtNodeLocator(kind="automation_id", value="MainPage_Button_Microscale")
+#   （实测卡片包围盒 [1447,743,1867,1034]，中心 (1657, 888)）。
+# 策略对齐注记：
+#   - 记录证据 step_1 为双击（clickKind="double"，offset=(88, 24) 落在 TextBlock 中心 (1745, 912)）；
+#   - 现有实现按 WPF Button Invoke 语义默认单击卡片中心 (1657, 888)，真机待验；可由 clicks=2 显式切双击；
+#   - value 为空时退回绿色弧兜底。
+WT_NODE_LOCATOR = WtNodeLocator(kind="automation_id", value="MainPage_Button_Microscale", clicks=1)
 
 SPECIAL = {
     "{": "{{}", "}": "{}}", "+": "{+}", "^": "{^}", "%": "{%}",
@@ -82,23 +98,85 @@ def _mup_pids() -> list[int]:
     return pids
 
 
-def _rect_by_text(w, text: str):
+def _is_element_visible(elem) -> bool:
+    """检查元素是否在屏幕上可见（非离屏且可见）。
+
+    兼容 pywinauto 真实 UIA 控件（UIAWrapper / UIAElementInfo）与单测 Mock。
+    """
+    try:
+        if hasattr(elem, "is_visible") and callable(elem.is_visible):
+            if not elem.is_visible():
+                return False
+    except Exception:
+        pass
+
+    try:
+        off = getattr(elem, "is_offscreen", None)
+        if callable(off):
+            if off():
+                return False
+        elif isinstance(off, bool):
+            if off:
+                return False
+    except Exception:
+        pass
+
+    try:
+        info = getattr(elem, "element_info", None)
+        if info is not None:
+            if hasattr(info, "visible"):
+                v = info.visible
+                if not (v() if callable(v) else v):
+                    return False
+            off_info = getattr(info, "is_offscreen", None)
+            if callable(off_info):
+                if off_info():
+                    return False
+            elif isinstance(off_info, bool) and off_info:
+                return False
+    except Exception:
+        pass
+
+    return True
+
+
+def _find_element_by_automation_id(w, automation_id: str):
+    for d in w.descendants():
+        try:
+            if (d.element_info.automation_id or "") == automation_id:
+                return d
+        except Exception:
+            pass
+    return None
+
+
+def _find_element_by_text(w, text: str):
     for d in w.descendants():
         try:
             if d.window_text().strip() == text:
-                return d.rectangle()
+                return d
+        except Exception:
+            pass
+    return None
+
+
+def _rect_by_text(w, text: str):
+    elem = _find_element_by_text(w, text)
+    if elem is not None:
+        try:
+            return elem.rectangle()
         except Exception:
             pass
     return None
 
 
 def _rect_by_automation_id(w, automation_id: str):
-    for d in w.descendants():
+    elem = _find_element_by_automation_id(w, automation_id)
+    if elem is not None:
         try:
-            if (d.element_info.automation_id or "") == automation_id:
-                r = d.rectangle()
-                if r.right > r.left and r.bottom > r.top:
-                    return r
+            r = elem.rectangle()
+            if r.right > r.left and r.bottom > r.top:
+                return r
         except Exception:
             pass
     return None
@@ -108,28 +186,79 @@ def _center(rect) -> tuple[int, int]:
     return ((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
 
 
-def resolve_wt_target(w, locator: WtNodeLocator | None = None):
-    """把 WT 定位器解析成屏幕点击点；解析不到返回 None。
+def resolve_wt_target_detail(w, locator: WtNodeLocator | None = None) -> tuple[tuple[int, int] | None, str]:
+    """把 WT 定位器解析成 (屏幕点击坐标, 状态原因)。
 
-    纯解析、不点击，便于在不启动 GUI 的单测里验证接线。
+    状态原因：
+      - "ok": 成功解析出有效在屏坐标。
+      - "empty_value": locator.value 未配置或为空字符串。
+      - "not_found": 在当前 UIA 树中未找到匹配元素。
+      - "offscreen": 找到匹配元素，但处于 IsOffscreen / 不可见状态。
+      - "empty_rect": 找到匹配元素，但其包围盒为空 (width <= 0 或 height <= 0)。
     """
     locator = WT_NODE_LOCATOR if locator is None else locator
     if locator.value in (None, ""):
-        return None
+        return None, "empty_value"
     if locator.kind == "point":
-        return (int(locator.value[0]), int(locator.value[1]))
+        pt = (int(locator.value[0]), int(locator.value[1]))
+        return pt, "ok"
+
     if locator.kind == "automation_id":
-        rect = _rect_by_automation_id(w, str(locator.value))
+        elem = _find_element_by_automation_id(w, str(locator.value))
     else:
-        rect = _rect_by_text(w, str(locator.value))
-    return _center(rect) if rect is not None else None
+        elem = _find_element_by_text(w, str(locator.value))
+
+    if elem is None:
+        return None, "not_found"
+
+    if not _is_element_visible(elem):
+        return None, "offscreen"
+
+    try:
+        r = elem.rectangle()
+    except Exception:
+        return None, "empty_rect"
+
+    if r is None or r.right <= r.left or r.bottom <= r.top:
+        return None, "empty_rect"
+
+    target = _center(r)
+    if locator.offset is not None:
+        target = (target[0] + int(locator.offset[0]), target[1] + int(locator.offset[1]))
+    return target, "ok"
+
+
+def resolve_wt_target(w, locator: WtNodeLocator | None = None):
+    """把 WT 定位器解析成屏幕点击点；解析不到或离屏返回 None。
+
+    纯解析、不点击，便于在不启动 GUI 的单测里验证接线。
+    若控件离屏或包围盒无效，返回 None（详细诊断可调 resolve_wt_target_detail）。
+    """
+    target, _status = resolve_wt_target_detail(w, locator)
+    return target
+
+
+# 进入 WT 模块的判据不能只看主面板按钮：WT 卡片打开的是**模块**，模块会恢复上次
+# 活动页签（可能是站点编辑页/GeoData），此时 DashboardView_Button_Refresh 不存在。
+# 模块根可见就说明已经进入 WT；Refresh 保留作兼容判据。
+_MODULE_READY_AUTOMATION_IDS = (
+    "DashboardView_Button_Refresh",
+    "MicroScaleMainView_View_Main",
+    "MicroScale_TabControl_Site",
+)
 
 
 def _dashboard_ready(w) -> bool:
     for d in w.descendants():
         try:
-            if d.element_info.automation_id == "DashboardView_Button_Refresh":
-                return True
+            if d.element_info.automation_id not in _MODULE_READY_AUTOMATION_IDS:
+                continue
+            try:
+                if d.is_visible() is False:
+                    continue
+            except Exception:
+                pass
+            return True
         except Exception:
             pass
     return False
@@ -163,11 +292,14 @@ def _green_node_center():
         return None
 
 
-def _click_and_wait_dashboard(app, point, timeout: float) -> bool:
+def _click_and_wait_dashboard(app, point, timeout: float, clicks: int = 1) -> bool:
     try:
         w = app.windows()[0]
         w.set_focus()
-        mouse.click(button="left", coords=point)
+        if clicks == 2:
+            mouse.double_click(button="left", coords=point)
+        else:
+            mouse.click(button="left", coords=point)
     except Exception:
         return False
     deadline = time.time() + timeout
@@ -183,26 +315,45 @@ def _click_and_wait_dashboard(app, point, timeout: float) -> bool:
 
 def enter_dashboard(app, timeout: int = 60,
                     wt_locator: WtNodeLocator | None = None) -> bool:
-    """第三步：登录后从模块枢纽进入站点主面板。
+    """第三步：登录后从模块枢纽进入 WT 模块。
 
-    定位顺序：显式 WT 节点定位器 -> 绿色弧像素兜底 -> 失败。
-    不再点 Central（实测进入的是项目列表，不是站点主面板）。
+    定位顺序：显式 WT 节点定位器 -> （仅未配置/未命中时）绿色弧像素兜底 -> 失败。
+    不再点 Central（实测进入的是项目列表，不是 WT 模块）。
+
+    **已点击定位器但未进入模块时不再做像素兜底**：点击本身已经改动了页面，
+    再用绿色弧盲点容易把页面带偏（实测点到 GeoData）。进入判据用模块根，
+    而不是只看主面板按钮（模块会恢复上次活动页签）。
     """
     w = app.windows()[0]
     if _dashboard_ready(w):
         return True
 
     locator = WT_NODE_LOCATOR if wt_locator is None else wt_locator
-    target = resolve_wt_target(w, locator)
-    if target is not None:
-        if _click_and_wait_dashboard(app, target, min(20, timeout)):
+    target, status = resolve_wt_target_detail(w, locator)
+    if status == "ok" and target is not None:
+        clicks = getattr(locator, "clicks", 1)
+        wait_time = min(20, timeout)
+        ok = (_click_and_wait_dashboard(app, target, wait_time, clicks=clicks)
+              if clicks != 1 else
+              _click_and_wait_dashboard(app, target, wait_time))
+        if ok:
             return True
-        print("[WARN] WT 节点定位命中但未进入主面板: "
+        print("[WARN] WT 节点已点击但未进入 WT 模块，停止（不再做像素兜底，避免把页面带偏）: "
               + locator.kind + "=" + repr(locator.value))
+        return False
+    elif status == "offscreen":
+        print("[WARN] WT 节点已找到但处于离屏/不可见状态 (IsOffscreen=True)，"
+              "跳过点击: " + locator.kind + "=" + repr(locator.value))
+        return False
+    elif status == "empty_rect":
+        print("[WARN] WT 节点包围盒为空，跳过点击: "
+              + locator.kind + "=" + repr(locator.value))
+        return False
     elif locator.value in (None, ""):
         print("[INFO] WT_NODE_LOCATOR 未配置（占位空值），使用绿色弧兜底")
     else:
-        print("[WARN] WT 节点定位未命中: " + locator.kind + "=" + repr(locator.value))
+        print("[WARN] WT 节点定位未命中，改试绿色弧兜底: "
+              + locator.kind + "=" + repr(locator.value))
 
     center = _green_node_center()
     if center is not None:

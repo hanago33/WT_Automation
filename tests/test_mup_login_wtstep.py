@@ -25,21 +25,31 @@ class _Rect:
 
 
 class _Info:
-    def __init__(self, automation_id):
+    def __init__(self, automation_id, is_offscreen=False, visible=True):
         self.automation_id = automation_id
+        self.is_offscreen = is_offscreen
+        self.visible = visible
 
 
 class _Element:
-    def __init__(self, automation_id="", text="", rect=None):
-        self.element_info = _Info(automation_id)
+    def __init__(self, automation_id="", text="", rect=None, is_offscreen=False, visible=True):
+        self.element_info = _Info(automation_id, is_offscreen=is_offscreen, visible=visible)
         self._text = text
         self._rect = rect or _Rect(0, 0, 0, 0)
+        self._is_offscreen = is_offscreen
+        self._visible = visible
 
     def window_text(self):
         return self._text
 
     def rectangle(self):
         return self._rect
+
+    def is_offscreen(self):
+        return self._is_offscreen
+
+    def is_visible(self):
+        return self._visible
 
 
 class _Window:
@@ -93,6 +103,93 @@ class WtNodeLocatorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mla.WtNodeLocator("point", "1326,595")
 
+    def test_bad_offset_rejected(self):
+        with self.assertRaises(ValueError):
+            mla.WtNodeLocator("automation_id", "WT_Node", offset="88,24")
+
+    def test_bad_clicks_rejected(self):
+        with self.assertRaises(ValueError):
+            mla.WtNodeLocator("automation_id", "WT_Node", clicks=0)
+        with self.assertRaises(ValueError):
+            mla.WtNodeLocator("automation_id", "WT_Node", clicks=-1)
+        with self.assertRaises(ValueError):
+            mla.WtNodeLocator("automation_id", "WT_Node", clicks=False)
+
+    def test_offset_applied_to_center(self):
+        w = _Window([_Element("WT_Node", rect=WT_RECT)])
+        locator = mla.WtNodeLocator("automation_id", "WT_Node", offset=(10, -5))
+        # WT_RECT 中心为 (1230, 590)，偏移 (10, -5) -> (1240, 585)
+        self.assertEqual(mla.resolve_wt_target(w, locator), (1240, 585))
+
+
+class VisibilityAndOffscreenTests(unittest.TestCase):
+    """卡片离屏与空矩形防护测试：杜绝静默盲点无效/离屏坐标。"""
+
+    def test_offscreen_card_resolves_to_none_with_status_offscreen(self):
+        w = _Window([_Element("WT_Node", rect=WT_RECT, is_offscreen=True)])
+        locator = mla.WtNodeLocator("automation_id", "WT_Node")
+        target, status = mla.resolve_wt_target_detail(w, locator)
+        self.assertIsNone(target)
+        self.assertEqual(status, "offscreen")
+        self.assertIsNone(mla.resolve_wt_target(w, locator))
+
+    def test_invisible_card_resolves_to_none_with_status_offscreen(self):
+        w = _Window([_Element("WT_Node", rect=WT_RECT, visible=False)])
+        locator = mla.WtNodeLocator("automation_id", "WT_Node")
+        target, status = mla.resolve_wt_target_detail(w, locator)
+        self.assertIsNone(target)
+        self.assertEqual(status, "offscreen")
+
+    def test_empty_rect_resolves_to_none_with_status_empty_rect(self):
+        empty_rect = _Rect(100, 100, 100, 100)
+        w = _Window([_Element("WT_Node", rect=empty_rect)])
+        locator = mla.WtNodeLocator("automation_id", "WT_Node")
+        target, status = mla.resolve_wt_target_detail(w, locator)
+        self.assertIsNone(target)
+        self.assertEqual(status, "empty_rect")
+        self.assertIsNone(mla.resolve_wt_target(w, locator))
+
+    def test_enter_dashboard_offscreen_card_returns_false_without_green(self):
+        w = _Window([_Element("WT_Node", rect=WT_RECT, is_offscreen=True)])
+        locator = mla.WtNodeLocator("automation_id", "WT_Node")
+        with mock.patch.object(mla, "_click_and_wait_dashboard") as click:
+            with mock.patch.object(mla, "_green_node_center") as green:
+                ok = mla.enter_dashboard(_App(w), timeout=1, wt_locator=locator)
+                self.assertFalse(ok)
+                click.assert_not_called()
+                green.assert_not_called()
+
+    def test_enter_dashboard_empty_rect_returns_false_without_green(self):
+        empty_rect = _Rect(200, 200, 200, 200)
+        w = _Window([_Element("WT_Node", rect=empty_rect)])
+        locator = mla.WtNodeLocator("automation_id", "WT_Node")
+        with mock.patch.object(mla, "_click_and_wait_dashboard") as click:
+            with mock.patch.object(mla, "_green_node_center") as green:
+                ok = mla.enter_dashboard(_App(w), timeout=1, wt_locator=locator)
+                self.assertFalse(ok)
+                click.assert_not_called()
+                green.assert_not_called()
+
+    def test_configured_locator_click_failure_does_not_use_green(self):
+        # 已经点过定位器后，页面可能已经变了；再做像素兜底会把页面带偏（实测点到 GeoData）。
+        w = _Window([_Element("WT_Node", rect=WT_RECT)])
+        locator = mla.WtNodeLocator("automation_id", "WT_Node")
+        with mock.patch.object(mla, "_click_and_wait_dashboard", return_value=False) as click:
+            with mock.patch.object(mla, "_green_node_center") as green:
+                ok = mla.enter_dashboard(_App(w), timeout=1, wt_locator=locator)
+                self.assertFalse(ok)
+                click.assert_called_once()
+                green.assert_not_called()
+
+    def test_module_root_counts_as_entered_without_click(self):
+        # WT 卡片打开的是模块，可能恢复上次页签；模块根可见即算已进入。
+        w = _Window([_Element("MicroScaleMainView_View_Main", rect=WT_RECT)])
+        with mock.patch.object(mla, "_click_and_wait_dashboard") as click:
+            with mock.patch.object(mla, "_green_node_center") as green:
+                self.assertTrue(mla.enter_dashboard(_App(w), timeout=1))
+                click.assert_not_called()
+                green.assert_not_called()
+
 
 class ShippedLocatorTests(unittest.TestCase):
     """出厂配置必须钉在已观测的 WT 模块卡片锚点上。
@@ -104,6 +201,7 @@ class ShippedLocatorTests(unittest.TestCase):
     def test_shipped_locator_pins_microscale_module_card(self):
         self.assertEqual(mla.WT_NODE_LOCATOR.kind, "automation_id")
         self.assertEqual(mla.WT_NODE_LOCATOR.value, "MainPage_Button_Microscale")
+        self.assertEqual(mla.WT_NODE_LOCATOR.clicks, 1)
 
     def test_shipped_locator_resolves_card_center(self):
         # 实测包围盒 [l=1447,t=743,r=1867,b=1034]
@@ -111,6 +209,51 @@ class ShippedLocatorTests(unittest.TestCase):
                      _Element("MainPage_Button_Microscale",
                               rect=_Rect(1447, 743, 1867, 1034))])
         self.assertEqual(mla.resolve_wt_target(w), (1657, 888))
+
+    def test_shipped_locator_with_step1_offset_resolves_textblock_center(self):
+        # 验证 step_1 证据记录中 offset=(88, 24) 精确对应 TextBlock 中心 (1745, 912)
+        w = _Window([_Element("MainPage_Button_Microscale",
+                              rect=_Rect(1447, 743, 1867, 1034))])
+        step1_locator = mla.WtNodeLocator(
+            kind="automation_id",
+            value="MainPage_Button_Microscale",
+            offset=(88, 24),
+            clicks=2,
+        )
+        self.assertEqual(mla.resolve_wt_target(w, step1_locator), (1745, 912))
+
+
+class ClickDispatchTests(unittest.TestCase):
+    """单击与双击分发测试：钉住底层 mouse 调用行为与次数。"""
+
+    def test_single_click_calls_mouse_click_once(self):
+        mock_win = mock.Mock()
+        mock_app = mock.Mock()
+        mock_app.windows.return_value = [mock_win]
+        with mock.patch.object(mla, "mouse") as mock_mouse:
+            with mock.patch.object(mla, "_dashboard_ready", return_value=True):
+                ok = mla._click_and_wait_dashboard(mock_app, (500, 300), timeout=0.1, clicks=1)
+                self.assertTrue(ok)
+                mock_mouse.click.assert_called_once_with(button="left", coords=(500, 300))
+                mock_mouse.double_click.assert_not_called()
+
+    def test_double_click_calls_mouse_double_click_once(self):
+        mock_win = mock.Mock()
+        mock_app = mock.Mock()
+        mock_app.windows.return_value = [mock_win]
+        with mock.patch.object(mla, "mouse") as mock_mouse:
+            with mock.patch.object(mla, "_dashboard_ready", return_value=True):
+                ok = mla._click_and_wait_dashboard(mock_app, (500, 300), timeout=0.1, clicks=2)
+                self.assertTrue(ok)
+                mock_mouse.double_click.assert_called_once_with(button="left", coords=(500, 300))
+                mock_mouse.click.assert_not_called()
+
+    def test_enter_dashboard_dispatches_double_click_when_configured(self):
+        w = _Window([_Element("WT_Node", rect=WT_RECT)])
+        locator = mla.WtNodeLocator("automation_id", "WT_Node", clicks=2)
+        with mock.patch.object(mla, "_click_and_wait_dashboard", return_value=True) as click:
+            self.assertTrue(mla.enter_dashboard(_App(w), timeout=1, wt_locator=locator))
+            click.assert_called_once_with(mock.ANY, (1230, 590), 1, clicks=2)
 
 
 class EnterDashboardWiringTests(unittest.TestCase):
