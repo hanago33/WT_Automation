@@ -340,6 +340,7 @@ SYNTHESIS_COLUMNS = {
     "matrix-speed-step": _col("float", note="矩阵风速步长（默认 0.1）"),
     "weibull-method-mapping": _col("int", note="Weibull 方法(绘图)（默认 2）"),
     "weibull-method-points": _col("int", note="Weibull 方法(点)（默认 3）"),
+    "params": _col("str", note="高级参数覆盖，格式 COL=value;COL=value（白名单数值/bit列）"),
 }
 
 # curtailment（2026-11-10 接入）：一行=一条限功率规则。列名照抄 --curtailment-json
@@ -1236,6 +1237,16 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                            "matrix-speed-min", "matrix-speed-step",
                            "weibull-method-mapping", "weibull-method-points"):
                 _flag(argv, column, row.get(column))
+            raw_params = row.get("params")
+            if raw_params is not None and str(raw_params).strip():
+                for item in str(raw_params).split(";"):
+                    token = item.strip()
+                    if not token:
+                        continue
+                    if "=" not in token or not token.split("=", 1)[0].strip():
+                        raise BuildError(
+                            f"synthesis 第 {row.get('_row', '?')} 行 params 格式错误（必须为 COL=value）: {token}")
+                    _flag(argv, "param", token)
             calls.append(argv)
 
     elif sheet == "curtailment":

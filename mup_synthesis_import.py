@@ -36,6 +36,10 @@
       CFD结果选取         -> WRAAnalysis_CFDs（WRAAnalysis ↔ ComputationObject.DASCFDObject；
                              dbo.CFD.Direction=扇区度数/Stability=热稳定度）
       计算尾流效应        -> WRAAnalysisParameters.Global_ComputeWake（Wake_* 参数行随行保留）
+  · 高级参数白名单覆盖通道（--param COL=VALUE）：
+      支持显式白名单数值/bit参数覆盖（例如 Wake_AlphaMax、Wake_PointsComputation、ExtremeWind_Reference 等 25 项）。
+      高级参数由用户负责语义，写者只做类型/白名单/重复校验，不宣传为已验证的 GUI 等价能力。
+      禁止覆盖已有专用 flag 的列、PARAM_PINS 列或非白名单列；格式与类型错误 fail-closed (ImportCode.INPUT)。
   · ComputationId 语义：MTDElementComputationPoint 计算点 int 键（MTDWRAAnalysisModel
     SetElement(element, computationId)/GetElementComputationPoint CIL）；风机 11 点
     （轮毂+VertProfiles 20..200@20 十档）、塔 1 点；同一物理元素跨综合复用同一 ComputationId
@@ -369,6 +373,151 @@ LARGE_PARK_DEFAULT_KEYS = {
     "LargeParkParameters_Ibl2": "WRAAnalysisLargeParkParameters_Ibl2",
 }
 
+# -----------------------------------------------------------------------------
+# 高级参数白名单覆盖通道（--param COL=VALUE）
+# 高级参数由用户负责语义，写者只做类型/白名单/重复校验，不宣传为已验证的 GUI 等价能力。
+#
+# 纳入标准：
+#   1. dbo.WRAAnalysisParameters 上的列；
+#   2. 数值或 bit 类型（int, real, bit）；
+#   3. dbo.Parameters (PARAM_DEFAULTS_KEY) 中存在默认键；
+#   4. 未被专用 CLI flag 覆盖（排除 30 项已有专用 flag 的列）；
+#   5. 未被写者刻意 pin 固化（排除 PARAM_PINS 中的列）；
+#   6. 排除 Id, WRAAnalysis_Id 等标识列；
+#   7. 排除字符串/枚举名列（v1 不做，防引号与语义漂移）。
+#
+# DDL 证据来源：生产库 (localdb)\Meteodyn -> MUPLocalDb.dbo.WRAAnalysisParameters 之 sys.columns 实测。
+# -----------------------------------------------------------------------------
+PARAM_WHITELIST: dict[str, str] = {
+    # bit 类型 (4 列)
+    "Wake_MappingFollowNorm": "bit",
+    "Wake_PointsComputation": "bit",
+    "Wake_UseWakePropagation": "bit",
+    "Wake_IsSiteOffShore": "bit",
+    # int 类型 (7 列)
+    "ExtremeWind_Reference": "int",
+    "Wake_DirectionalResolution": "int",
+    "TurbulenceModelQuarton_BladesNumber": "int",
+    "TurbulenceModelQuarton_Reference": "int",
+    "Wake_SweepDirection": "int",
+    "Climatology_ElementWeightingRadiusNbNearestPoint": "int",
+    "Climatology_SurfaceWeightingRadiusNbNearestPoint": "int",
+    # real 类型 (14 列)
+    "Wake_AlphaMax": "real",
+    "Wake_DiameterDistanceMax": "real",
+    "Wake_SpeedResolution": "real",
+    "SpeedReductionModelEvm_Resolution": "real",
+    "SpeedReductionModelPark_DecayConstants": "real",
+    "SpeedReductionModelPark_Kmax": "real",
+    "SpeedReductionModelPark_Kmin": "real",
+    "TurbulenceModelQuarton_SpeedRatio": "real",
+    "Wake_SdMax": "real",
+    "Wake_ScMax": "real",
+    "Wake_PAlignement": "real",
+    "Climatology_WeightingDistanceExponent": "real",
+    "Climatology_ElementWeightingRadiusSize": "real",
+    "Climatology_SurfaceWeightingRadiusSize": "real",
+}
+
+# 已有专用 flag 管辖的列名 -> flag 名称映射（用于重复覆盖冲突检测）
+DEDICATED_PARAM_FLAGS: dict[str, str] = {
+    "Climatology_ReferenceAirDensity": "--density",
+    "Climatology_ReferenceAirDensityAltitude": "--altitude",
+    "Global_SectorStep": "--sector-step",
+    "Global_ComputeWindSpeedProfiles": "--compute-profiles",
+    "Global_ComputeWake": "--compute-wake",
+    "Global_ComputeCurtailment": "--compute-curtailment",
+    "Global_ComputeTemporalSynthesis": "--compute-temporal",
+    "Global_ComputeIec": "--compute-iec",
+    "Global_ComputeExtremeWind": "--compute-extreme-wind",
+    "Global_ParallelCore": "--parallel-core",
+    "Wake_MappingComputation": "--wake-mapping-computation",
+    "Wake_LargeParkComputation": "--wake-large-park-computation",
+    "Global_StrongWindThreshold": "--strong-wind-threshold",
+    "Global_RewsRotorSegments": "--rews-rotor-segments",
+    "ExtremeWind_Type": "--extreme-wind-type",
+    "ExtremeWind_ReferenceSpeed": "--extreme-wind-speed",
+    "ExtremeWind_ReferenceSpeed100Years": "--extreme-wind-speed-100-years",
+    "IEC_IECTurbulenceMethod": "--iec-turbulence-method",
+    "IEC_DefaultAlphaSigma": "--iec-alpha-sigma",
+    "IEC_TurbulenceCoefficientUnderCurtailment": "--iec-turbulence-curtailment-coeff",
+    "Turbulence_MaxTurbulenceThresholdCoefficient": "--turbulence-max-coeff",
+    "Turbulence_MinTurbulenceThresholdCoefficient": "--turbulence-min-coeff",
+    "Turbulence_TurbulenceThresholdForPowerDensity": "--turbulence-power-density-threshold",
+    "MatrixDimensions_DirectionMaxValue": "--matrix-dir-max",
+    "MatrixDimensions_DirectionStep": "--matrix-dir-step",
+    "MatrixDimensions_SpeedMaxValue": "--matrix-speed-max",
+    "MatrixDimensions_SpeedMinValue": "--matrix-speed-min",
+    "MatrixDimensions_SpeedStep": "--matrix-speed-step",
+    "Weibull_MethodMapping": "--weibull-method-mapping",
+    "Weibull_MethodPoints": "--weibull-method-points",
+}
+
+
+def _is_dedicated_passed(spec: SynthesisSpec, col: str) -> bool:
+    """判断专用 flag 是否在 spec 中被显式指定。"""
+    if col == "Global_ParallelCore":
+        return spec.parallel_core is not None
+    if col == "Wake_MappingComputation":
+        return spec.wake_mapping_computation is not None
+    if col == "Wake_LargeParkComputation":
+        return spec.wake_large_park_computation is not None
+    if col == "Global_StrongWindThreshold":
+        return spec.strong_wind_threshold is not None
+    if col == "Global_RewsRotorSegments":
+        return spec.rews_rotor_segments is not None
+    if col == "ExtremeWind_Type":
+        return spec.extreme_wind_type is not None
+    if col == "ExtremeWind_ReferenceSpeed":
+        return spec.extreme_wind_speed is not None
+    if col == "ExtremeWind_ReferenceSpeed100Years":
+        return spec.extreme_wind_speed_100_years is not None
+    if col == "IEC_IECTurbulenceMethod":
+        return spec.iec_turbulence_method is not None
+    if col == "IEC_DefaultAlphaSigma":
+        return spec.iec_alpha_sigma is not None
+    if col == "IEC_TurbulenceCoefficientUnderCurtailment":
+        return spec.iec_turbulence_curtailment_coeff is not None
+    if col == "Turbulence_MaxTurbulenceThresholdCoefficient":
+        return spec.turbulence_max_coeff is not None
+    if col == "Turbulence_MinTurbulenceThresholdCoefficient":
+        return spec.turbulence_min_coeff is not None
+    if col == "Turbulence_TurbulenceThresholdForPowerDensity":
+        return spec.turbulence_power_density_threshold is not None
+    if col == "MatrixDimensions_DirectionMaxValue":
+        return spec.matrix_dir_max is not None
+    if col == "MatrixDimensions_DirectionStep":
+        return spec.matrix_dir_step is not None
+    if col == "MatrixDimensions_SpeedMaxValue":
+        return spec.matrix_speed_max is not None
+    if col == "MatrixDimensions_SpeedMinValue":
+        return spec.matrix_speed_min is not None
+    if col == "MatrixDimensions_SpeedStep":
+        return spec.matrix_speed_step is not None
+    if col == "Weibull_MethodMapping":
+        return spec.weibull_method_mapping is not None
+    if col == "Weibull_MethodPoints":
+        return spec.weibull_method_points is not None
+    if col == "Global_ComputeIec":
+        return spec.compute_iec is not None
+    if col == "Global_ComputeExtremeWind":
+        return spec.compute_extreme_wind is not None
+    if col == "Global_ComputeWindSpeedProfiles":
+        return bool(spec.compute_profiles)
+    if col == "Global_ComputeWake":
+        return bool(spec.compute_wake)
+    if col == "Global_ComputeCurtailment":
+        return bool(spec.compute_curtailment)
+    if col == "Global_ComputeTemporalSynthesis":
+        return bool(spec.compute_temporal)
+    if col == "Climatology_ReferenceAirDensity":
+        return abs(spec.density - DEFAULT_DENSITY) > 1e-6
+    if col == "Climatology_ReferenceAirDensityAltitude":
+        return abs(spec.altitude - DEFAULT_ALTITUDE) > 1e-6
+    if col == "Global_SectorStep":
+        return abs(spec.sector_step - DEFAULT_SECTOR_STEP) > 1e-6
+    return False
+
 
 def apply_ok(db: str) -> bool:
     """写库白名单（复用气象接口口径）：*_verify / *_test / *_sandbox。"""
@@ -508,7 +657,9 @@ class SynthesisSpec:
                  matrix_speed_min: Optional[float] = None,
                  matrix_speed_step: Optional[float] = None,
                  weibull_method_mapping: Optional[int] = None,
-                 weibull_method_points: Optional[int] = None) -> None:
+                 weibull_method_points: Optional[int] = None,
+                 param: Optional[list[str]] = None,
+                 params: Optional[list[str] | dict[str, Any]] = None) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -557,6 +708,16 @@ class SynthesisSpec:
         self.matrix_speed_step = None if matrix_speed_step is None else float(matrix_speed_step)
         self.weibull_method_mapping = None if weibull_method_mapping is None else int(weibull_method_mapping)
         self.weibull_method_points = None if weibull_method_points is None else int(weibull_method_points)
+        raw_params: list[str] = []
+        if param:
+            raw_params.extend(param)
+        if params:
+            if isinstance(params, dict):
+                raw_params.extend([f"{k}={v}" for k, v in params.items()])
+            elif isinstance(params, (list, tuple)):
+                raw_params.extend(params)
+        self.param: list[str] = list(raw_params)
+        self.param_overrides: dict[str, Any] = {}
 
     def validate(self) -> list[mw.ImportIssue]:
         issues: list[mw.ImportIssue] = []
@@ -632,6 +793,82 @@ class SynthesisSpec:
                 if value:
                     issues.append(mw.ImportIssue(
                         mw.ImportCode.INPUT, f"--{key.replace('_', '-')} 只在 --seed 下有效"))
+
+        # 白名单高级参数校验与提取（--param COL=VALUE）
+        self.param_overrides = {}
+        seen_param_cols: set[str] = set()
+        for item in self.param:
+            if not isinstance(item, str) or "=" not in item:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, f"--param 格式错误（必须为 COL=VALUE）: {item}"))
+                continue
+            col, _, val_str = item.partition("=")
+            col = col.strip()
+            val_str = val_str.strip()
+            if not col:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, f"--param 列名不能为空: {item}"))
+                continue
+            if col in seen_param_cols:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, f"--param 重复覆盖列 {col}（不允许后写覆盖先写）"))
+                continue
+            seen_param_cols.add(col)
+
+            # 与专用 flag 重复覆盖检查
+            if col in DEDICATED_PARAM_FLAGS:
+                flag = DEDICATED_PARAM_FLAGS[col]
+                if _is_dedicated_passed(self, col):
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT, f"--param 列 {col} 与专用 flag {flag} 重复覆盖"))
+                else:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT, f"--param 列 {col} 已有专用 flag {flag}，禁止通过 --param 覆盖"))
+                continue
+
+            # PARAM_PINS 保护
+            if col in PARAM_PINS:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, f"--param 列 {col} 属于写者固定参数 (PARAM_PINS)，禁止覆盖"))
+                continue
+
+            # 白名单检查
+            if col not in PARAM_WHITELIST:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, f"--param 未知或不允许覆盖的列: {col}"))
+                continue
+
+            expected_type = PARAM_WHITELIST[col]
+            if expected_type == "int":
+                try:
+                    int_val = int(val_str)
+                    self.param_overrides[col] = int_val
+                except ValueError:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT,
+                        f"--param 列 {col} 类型错误：期望整数 (int)，实际为 '{val_str}'"))
+            elif expected_type == "real":
+                try:
+                    real_val = float(val_str)
+                    import math
+                    if not math.isfinite(real_val):
+                        raise ValueError("not finite")
+                    self.param_overrides[col] = real_val
+                except ValueError:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT,
+                        f"--param 列 {col} 类型错误：期望有限数 (real)，实际为 '{val_str}'"))
+            elif expected_type == "bit":
+                low = val_str.lower()
+                if low in ("1", "true"):
+                    self.param_overrides[col] = 1
+                elif low in ("0", "false"):
+                    self.param_overrides[col] = 0
+                else:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT,
+                        f"--param 列 {col} 类型错误：期望布尔位 (bit: 0/1/true/false)，实际为 '{val_str}'"))
+
         return issues
 
 
@@ -1301,6 +1538,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         params_overrides["Weibull_MethodMapping"] = _num(int(spec.weibull_method_mapping))
     if spec.weibull_method_points is not None:
         params_overrides["Weibull_MethodPoints"] = _num(int(spec.weibull_method_points))
+    # 高级参数白名单覆盖（显式传入时覆写克隆源值）
+    for col, val in spec.param_overrides.items():
+        params_overrides[col] = _num(val)
     # 克隆值 + 覆盖（WRAAnalysis_Id 覆盖为新分析）
     params_overrides["Id"] = _lit(param_id)
     params_overrides["WRAAnalysis_Id"] = _lit(analysis_id)
@@ -1852,6 +2092,9 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         param_lit["Weibull_MethodMapping"] = _num(int(spec.weibull_method_mapping))
     if spec.weibull_method_points is not None:
         param_lit["Weibull_MethodPoints"] = _num(int(spec.weibull_method_points))
+    # 高级参数白名单覆盖（显式传入时覆写默认值）
+    for col, val in spec.param_overrides.items():
+        param_lit[col] = _num(val)
     param_lit["Id"] = _lit(param_id)
     param_lit["WRAAnalysis_Id"] = _lit(analysis_id)
 
@@ -2187,7 +2430,8 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             and int(pr[0][4]) == int(o.compute_wake)
             and int(pr[0][5]) == int(o.compute_curtailment)
             and int(pr[0][6]) == int(o.compute_temporal)
-            and pr[0][7] == anchor["Wake_AlphaMax"]
+            and (_token_matches(pr[0][7], _num(o.param_overrides["Wake_AlphaMax"])) if "Wake_AlphaMax" in o.param_overrides
+                 else pr[0][7] == anchor["Wake_AlphaMax"])
             and pr[0][8] == anchor["SpeedReductionModel"]
             and (_token_matches(pr[0][9], _num(int(o.weibull_method_mapping))) if o.weibull_method_mapping is not None
                  else pr[0][9] == anchor["Weibull_MethodMapping"]))
@@ -2216,6 +2460,8 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             ("Weibull_MethodPoints", o.weibull_method_points, lambda v: _num(int(v))),
         ]
         active_cols = [(col, fn(val)) for col, val, fn in col_spec_map if val is not None]
+        for col, val in o.param_overrides.items():
+            active_cols.append((col, _num(val)))
         if active_cols:
             q_cols = ", ".join(c for c, _ in active_cols)
             extra_pr = _rows(db, f"SELECT {q_cols} FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a};")
@@ -2422,6 +2668,8 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             ("Weibull_MethodPoints", spec.weibull_method_points, lambda v: _num(int(v))),
         ]
         active_cols = [(col, fn(val)) for col, val, fn in col_spec_map if val is not None]
+        for col, val in spec.param_overrides.items():
+            active_cols.append((col, _num(val)))
         if active_cols:
             q_cols = ", ".join(c for c, _ in active_cols)
             extra_pr = _rows(db, f"SELECT {q_cols} FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a};")
@@ -2643,6 +2891,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--matrix-speed-step", type=float, default=None, help="矩阵风速步长（默认 0.1）")
     p.add_argument("--weibull-method-mapping", type=int, default=None, help="Weibull 方法(绘图)（默认 2）")
     p.add_argument("--weibull-method-points", type=int, default=None, help="Weibull 方法(点)（默认 3）")
+    p.add_argument("--param", action="append", default=[],
+                   help="高级参数白名单覆盖 COL=VALUE（可重复；仅限数值/bit白名单列）")
     # --seed：首种子表单直建（不克隆）
     p.add_argument("--seed", action="store_true",
                    help="表单直建（首种子）：参数取 dbo.Parameters 默认键 + 表单旗，"
@@ -2707,7 +2957,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         matrix_speed_min=args.matrix_speed_min,
         matrix_speed_step=args.matrix_speed_step,
         weibull_method_mapping=args.weibull_method_mapping,
-        weibull_method_points=args.weibull_method_points)
+        weibull_method_points=args.weibull_method_points,
+        param=args.param)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None)
     if args.json:

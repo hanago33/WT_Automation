@@ -308,3 +308,194 @@ class TestExcelOrchestratorSynthesisParams:
         assert synth["matrix-speed-step"] == 0.2
         assert synth["weibull-method-mapping"] == 3
         assert synth["weibull-method-points"] == 4
+
+
+class TestSynthesisSpecWhitelistParam:
+    """测试高级参数白名单覆盖通道（--param COL=VALUE）的类型与范围校验。"""
+
+    def test_empty_param_valid(self):
+        spec = msi.SynthesisSpec(site="DEMO")
+        assert not spec.param
+        assert not spec.validate()
+        assert spec.param_overrides == {}
+
+    def test_valid_whitelist_params_parsed(self):
+        spec = msi.SynthesisSpec(
+            site="DEMO",
+            param=[
+                "ExtremeWind_Reference=2",
+                "Wake_AlphaMax=42.5",
+                "Wake_PointsComputation=0",
+            ],
+        )
+        assert not spec.validate()
+        assert spec.param_overrides == {
+            "ExtremeWind_Reference": 2,
+            "Wake_AlphaMax": 42.5,
+            "Wake_PointsComputation": 0,
+        }
+
+    def test_bit_values_parsing(self):
+        spec = msi.SynthesisSpec(
+            site="DEMO",
+            param=[
+                "Wake_UseWakePropagation=true",
+                "Wake_IsSiteOffShore=False",
+                "Wake_MappingFollowNorm=1",
+            ],
+        )
+        assert not spec.validate()
+        assert spec.param_overrides["Wake_UseWakePropagation"] == 1
+        assert spec.param_overrides["Wake_IsSiteOffShore"] == 0
+        assert spec.param_overrides["Wake_MappingFollowNorm"] == 1
+
+    def test_unknown_column_rejected_fail_closed(self):
+        spec = msi.SynthesisSpec(site="DEMO", param=["Unknown_Column=100"])
+        issues = spec.validate()
+        assert len(issues) == 1
+        assert issues[0].code == mw.ImportCode.INPUT
+        assert "未知或不允许覆盖" in issues[0].message
+
+    @pytest.mark.parametrize("item,err_fragment", [
+        ("ExtremeWind_Reference=1.5", "期望整数 (int)"),
+        ("ExtremeWind_Reference=abc", "期望整数 (int)"),
+        ("Wake_AlphaMax=abc", "期望有限数 (real)"),
+        ("Wake_AlphaMax=nan", "期望有限数 (real)"),
+        ("Wake_AlphaMax=inf", "期望有限数 (real)"),
+        ("Wake_PointsComputation=2", "期望布尔位 (bit: 0/1/true/false)"),
+        ("Wake_PointsComputation=yes", "期望布尔位 (bit: 0/1/true/false)"),
+    ])
+    def test_type_mismatch_rejected_fail_closed(self, item, err_fragment):
+        spec = msi.SynthesisSpec(site="DEMO", param=[item])
+        issues = spec.validate()
+        assert len(issues) == 1
+        assert issues[0].code == mw.ImportCode.INPUT
+        assert err_fragment in issues[0].message
+
+    def test_duplicate_within_param_rejected_fail_closed(self):
+        spec = msi.SynthesisSpec(
+            site="DEMO",
+            param=["Wake_AlphaMax=30.0", "Wake_AlphaMax=40.0"],
+        )
+        issues = spec.validate()
+        assert len(issues) == 1
+        assert issues[0].code == mw.ImportCode.INPUT
+        assert "重复覆盖列 Wake_AlphaMax" in issues[0].message
+
+    def test_conflict_with_dedicated_flag_rejected_fail_closed(self):
+        # 显式给 Dedicated flag + 给 --param
+        spec = msi.SynthesisSpec(site="DEMO", parallel_core=4, param=["Global_ParallelCore=4"])
+        issues = spec.validate()
+        assert len(issues) == 1
+        assert issues[0].code == mw.ImportCode.INPUT
+        assert "重复覆盖" in issues[0].message
+        assert "--parallel-core" in issues[0].message
+
+        # 未给 Dedicated flag 但在 --param 给出该列（白名单排除已有专用 flag 的列）
+        spec2 = msi.SynthesisSpec(site="DEMO", param=["Global_ParallelCore=4"])
+        issues2 = spec2.validate()
+        assert len(issues2) == 1
+        assert issues2[0].code == mw.ImportCode.INPUT
+        assert "已有专用 flag" in issues2[0].message
+
+    def test_pinned_column_rejected_fail_closed(self):
+        spec = msi.SynthesisSpec(site="DEMO", param=["SpeedReductionModel=2"])
+        issues = spec.validate()
+        assert len(issues) == 1
+        assert issues[0].code == mw.ImportCode.INPUT
+        assert "PARAM_PINS" in issues[0].message
+
+        spec2 = msi.SynthesisSpec(site="DEMO", param=["Wake_SpeedReductionSuperpositionType=1"])
+        issues2 = spec2.validate()
+        assert len(issues2) == 1
+        assert issues2[0].code == mw.ImportCode.INPUT
+        assert "PARAM_PINS" in issues2[0].message
+
+    def test_format_error_rejected_fail_closed(self):
+        spec = msi.SynthesisSpec(site="DEMO", param=["Wake_AlphaMax"])
+        issues = spec.validate()
+        assert len(issues) == 1
+        assert issues[0].code == mw.ImportCode.INPUT
+        assert "格式错误" in issues[0].message
+
+        spec2 = msi.SynthesisSpec(site="DEMO", param=["=40.0"])
+        issues2 = spec2.validate()
+        assert len(issues2) == 1
+        assert issues2[0].code == mw.ImportCode.INPUT
+        assert "列名不能为空" in issues2[0].message
+
+
+class TestExcelOrchestratorParamsColumn:
+    """测试 Excel 编排器对 params 列的拆分与校验。"""
+
+    def test_params_column_registered(self):
+        assert "params" in me.SYNTHESIS_COLUMNS
+        assert me.SYNTHESIS_COLUMNS["params"]["type"] == "str"
+
+    def test_build_argv_omits_empty_params(self):
+        for empty_val in (None, "", "   "):
+            row = {"site": "DEMO", "name": "综合1", "params": empty_val}
+            calls = me.build_argv("synthesis", [row], "MUPLocalDb_verify", False, None, [pathlib.Path(".")], None, None)
+            assert len(calls) == 1
+            assert "--param" not in calls[0]
+
+    def test_build_argv_multi_pair_split(self):
+        row = {
+            "site": "DEMO",
+            "name": "综合1",
+            "params": "ExtremeWind_Reference=2; Wake_AlphaMax=42.5; Wake_PointsComputation=0;",
+        }
+        calls = me.build_argv("synthesis", [row], "MUPLocalDb_verify", False, None, [pathlib.Path(".")], None, None)
+        assert len(calls) == 1
+        argv = calls[0]
+        indices = [i for i, x in enumerate(argv) if x == "--param"]
+        assert len(indices) == 3
+        assert argv[indices[0] + 1] == "ExtremeWind_Reference=2"
+        assert argv[indices[1] + 1] == "Wake_AlphaMax=42.5"
+        assert argv[indices[2] + 1] == "Wake_PointsComputation=0"
+
+    def test_build_argv_format_error_raises_build_error(self):
+        row = {"site": "DEMO", "name": "综合1", "_row": 5, "params": "Wake_AlphaMax42.5"}
+        with pytest.raises(me.BuildError, match="第 5 行 params 格式错误"):
+            me.build_argv("synthesis", [row], "MUPLocalDb_verify", False, None, [pathlib.Path(".")], None, None)
+
+        row2 = {"site": "DEMO", "name": "综合1", "_row": 6, "params": "=42.5"}
+        with pytest.raises(me.BuildError, match="第 6 行 params 格式错误"):
+            me.build_argv("synthesis", [row2], "MUPLocalDb_verify", False, None, [pathlib.Path(".")], None, None)
+
+
+class TestSynthesisWhitelistSQLGeneration:
+    """测试白名单内 int/real/bit 生成的 SQL 带有覆盖值。"""
+
+    def test_seed_sql_carries_whitelist_params(self):
+        from tests.test_synthesis_import_seed import build as seed_build, seed_spec, insert_of
+        spec = seed_spec(param=[
+            "ExtremeWind_Reference=2",
+            "Wake_AlphaMax=42.5",
+            "Wake_PointsComputation=0",
+        ])
+        res, _ = seed_build(spec)
+        assert res.ok, res.message
+        plan = res.data["plan_obj"]
+        p_map = insert_of(plan.sql, "WRAAnalysisParameters")[0]
+        assert p_map["ExtremeWind_Reference"] == "2"
+        assert p_map["Wake_AlphaMax"] == "42.5"
+        assert p_map["Wake_PointsComputation"] == "0"
+        # 未传参数保持默认键
+        assert p_map["Climatology_WeightingDistanceExponent"] == "2"
+
+    def test_clone_sql_carries_whitelist_params(self):
+        from tests.test_synthesis_import import TestBuildPlan, _split_top
+        plan = TestBuildPlan()._build_plan(param=[
+            "ExtremeWind_Reference=2",
+            "Wake_AlphaMax=42.5",
+            "Wake_PointsComputation=0",
+        ])
+        p_stmt = [ln for ln in plan.sql.splitlines()
+                  if ln.startswith("INSERT INTO dbo.WRAAnalysisParameters ")][0]
+        names = _split_top(p_stmt[p_stmt.index("(") + 1:p_stmt.index(") VALUES")])
+        vals = _split_top(p_stmt[p_stmt.index("VALUES (") + len("VALUES ("):p_stmt.rindex(");")])
+        m = dict(zip(names, vals))
+        assert m["ExtremeWind_Reference"] == "2"
+        assert m["Wake_AlphaMax"] == "42.5"
+        assert m["Wake_PointsComputation"] == "0"
