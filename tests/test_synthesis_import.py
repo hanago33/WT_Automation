@@ -625,6 +625,58 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(mapping["ExtremeWindReference_Id"], "NULL")
         self.assertEqual(mapping["ExtremeWindReferencePointId"], "1157")
 
+    def test_build_plan_overrides_new_synthesis_parameters(self):
+        """测试 21 个新增标量参数在克隆路径上被正确覆盖到 WRAAnalysisParameters。"""
+        plan = self._build_plan(
+            parallel_core=3,
+            wake_mapping_computation=1,
+            wake_large_park_computation=1,
+            strong_wind_threshold=12.0,
+            rews_rotor_segments=16,
+            extreme_wind_type=1,
+            extreme_wind_speed=45.0,
+            extreme_wind_speed_100_years=55.0,
+            iec_turbulence_method=1,
+            iec_alpha_sigma=0.25,
+            iec_turbulence_curtailment_coeff=0.08,
+            turbulence_max_coeff=6.0,
+            turbulence_min_coeff=0.15,
+            turbulence_power_density_threshold=1.8,
+            matrix_dir_max=360.0,
+            matrix_dir_step=2.0,
+            matrix_speed_max=70.0,
+            matrix_speed_min=0.2,
+            matrix_speed_step=0.2,
+            weibull_method_mapping=1,
+            weibull_method_points=2,
+        )
+        p_stmt = [ln for ln in plan.sql.splitlines()
+                  if ln.startswith("INSERT INTO dbo.WRAAnalysisParameters ")][0]
+        names = _split_top(p_stmt[p_stmt.index("(") + 1:p_stmt.index(") VALUES")])
+        vals = _split_top(p_stmt[p_stmt.index("VALUES (") + len("VALUES ("):p_stmt.rindex(");")])
+        m = dict(zip(names, vals))
+        self.assertEqual(m["Global_ParallelCore"], "3")
+        self.assertEqual(m["Wake_MappingComputation"], "1")
+        self.assertEqual(m["Wake_LargeParkComputation"], "1")
+        self.assertEqual(m["Global_StrongWindThreshold"], "12.0")
+        self.assertEqual(m["Global_RewsRotorSegments"], "16")
+        self.assertEqual(m["ExtremeWind_Type"], "1")
+        self.assertEqual(m["ExtremeWind_ReferenceSpeed"], "45.0")
+        self.assertEqual(m["ExtremeWind_ReferenceSpeed100Years"], "55.0")
+        self.assertEqual(m["IEC_IECTurbulenceMethod"], "1")
+        self.assertEqual(m["IEC_DefaultAlphaSigma"], "0.25")
+        self.assertEqual(m["IEC_TurbulenceCoefficientUnderCurtailment"], "0.08")
+        self.assertEqual(m["Turbulence_MaxTurbulenceThresholdCoefficient"], "6.0")
+        self.assertEqual(m["Turbulence_MinTurbulenceThresholdCoefficient"], "0.15")
+        self.assertEqual(m["Turbulence_TurbulenceThresholdForPowerDensity"], "1.8")
+        self.assertEqual(m["MatrixDimensions_DirectionMaxValue"], "360.0")
+        self.assertEqual(m["MatrixDimensions_DirectionStep"], "2.0")
+        self.assertEqual(m["MatrixDimensions_SpeedMaxValue"], "70.0")
+        self.assertEqual(m["MatrixDimensions_SpeedMinValue"], "0.2")
+        self.assertEqual(m["MatrixDimensions_SpeedStep"], "0.2")
+        self.assertEqual(m["Weibull_MethodMapping"], "1")
+        self.assertEqual(m["Weibull_MethodPoints"], "2")
+
     def test_build_plan_never_writes_half_cleared_extreme_wind_shape(self):
         """P3-F 形状锁：两列只能是 (NULL,0) 或 (非空,非0)，不许出现 (NULL,1157)。"""
         for clear in (False, True):

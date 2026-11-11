@@ -318,6 +318,28 @@ SYNTHESIS_COLUMNS = {
     "reference-element": _col("str"), "computation-id-from": _col("str"),
     "large-park-z0": _col("float"), "extreme-wind-reference": _col("str"),
     "wind-turbine-type": _col("str"),
+    "clear-extreme-wind-reference": _col("bool", note="清空 ExtremeWindReference_Id"),
+    "parallel-core": _col("int", note="并行核数（默认 1）"),
+    "wake-mapping-computation": _col("int", choices=(0, 1), note="计算绘图尾流效应（0 或 1）"),
+    "wake-large-park-computation": _col("int", choices=(0, 1), note="计算大风场尾流效应（0 或 1）"),
+    "strong-wind-threshold": _col("float", note="强风阈值 m/s（默认 10.0）"),
+    "rews-rotor-segments": _col("int", note="REWS 转子分段数（默认 10）"),
+    "extreme-wind-type": _col("int", choices=(0, 1), note="极风速类型：0=平均风速(10分钟)，1=阵风(3秒)"),
+    "extreme-wind-speed": _col("float", note="极风速 50年回归风速 m/s"),
+    "extreme-wind-speed-100-years": _col("float", note="极风速 100年回归风速 m/s"),
+    "iec-turbulence-method": _col("int", note="IEC 湍流方法（整数）"),
+    "iec-alpha-sigma": _col("float", note="IEC 默认 AlphaSigma（默认 0.2）"),
+    "iec-turbulence-curtailment-coeff": _col("float", note="限功率条件下的湍流贡献系数（默认 0.0）"),
+    "turbulence-max-coeff": _col("float", note="最大湍流阈值系数（默认 5.0）"),
+    "turbulence-min-coeff": _col("float", note="最小湍流阈值系数（默认 0.2）"),
+    "turbulence-power-density-threshold": _col("float", note="功率密度湍流阈值（默认 1.5）"),
+    "matrix-dir-max": _col("float", note="矩阵风向最大值（默认 360.0）"),
+    "matrix-dir-step": _col("float", note="矩阵风向步长（默认 1.0）"),
+    "matrix-speed-max": _col("float", note="矩阵风速最大值（默认 60.0）"),
+    "matrix-speed-min": _col("float", note="矩阵风速最小值（默认 0.1）"),
+    "matrix-speed-step": _col("float", note="矩阵风速步长（默认 0.1）"),
+    "weibull-method-mapping": _col("int", note="Weibull 方法(绘图)（默认 2）"),
+    "weibull-method-points": _col("int", note="Weibull 方法(点)（默认 3）"),
 }
 
 # curtailment（2026-11-10 接入）：一行=一条限功率规则。列名照抄 --curtailment-json
@@ -1203,6 +1225,17 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "computation-id-from", row.get("computation-id-from"))
             _flag(argv, "extreme-wind-reference", row.get("extreme-wind-reference"))
             _flag(argv, "wind-turbine-type", row.get("wind-turbine-type"))
+            _flag_bool(argv, "clear-extreme-wind-reference", row.get("clear-extreme-wind-reference"))
+            for column in ("parallel-core", "wake-mapping-computation", "wake-large-park-computation",
+                           "strong-wind-threshold", "rews-rotor-segments", "extreme-wind-type",
+                           "extreme-wind-speed", "extreme-wind-speed-100-years",
+                           "iec-turbulence-method", "iec-alpha-sigma",
+                           "iec-turbulence-curtailment-coeff", "turbulence-max-coeff",
+                           "turbulence-min-coeff", "turbulence-power-density-threshold",
+                           "matrix-dir-max", "matrix-dir-step", "matrix-speed-max",
+                           "matrix-speed-min", "matrix-speed-step",
+                           "weibull-method-mapping", "weibull-method-points"):
+                _flag(argv, column, row.get(column))
             calls.append(argv)
 
     elif sheet == "curtailment":

@@ -487,7 +487,28 @@ class SynthesisSpec:
                  computation_id_from: Optional[str] = None,
                  large_park_z0: float = DEFAULT_LARGE_PARK_Z0,
                  extreme_wind_reference: Optional[str] = None,
-                 wind_turbine_type: Optional[str] = None) -> None:
+                 wind_turbine_type: Optional[str] = None,
+                 parallel_core: Optional[int] = None,
+                 wake_mapping_computation: Optional[int] = None,
+                 wake_large_park_computation: Optional[int] = None,
+                 strong_wind_threshold: Optional[float] = None,
+                 rews_rotor_segments: Optional[int] = None,
+                 extreme_wind_type: Optional[int] = None,
+                 extreme_wind_speed: Optional[float] = None,
+                 extreme_wind_speed_100_years: Optional[float] = None,
+                 iec_turbulence_method: Optional[int] = None,
+                 iec_alpha_sigma: Optional[float] = None,
+                 iec_turbulence_curtailment_coeff: Optional[float] = None,
+                 turbulence_max_coeff: Optional[float] = None,
+                 turbulence_min_coeff: Optional[float] = None,
+                 turbulence_power_density_threshold: Optional[float] = None,
+                 matrix_dir_max: Optional[float] = None,
+                 matrix_dir_step: Optional[float] = None,
+                 matrix_speed_max: Optional[float] = None,
+                 matrix_speed_min: Optional[float] = None,
+                 matrix_speed_step: Optional[float] = None,
+                 weibull_method_mapping: Optional[int] = None,
+                 weibull_method_points: Optional[int] = None) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -515,6 +536,27 @@ class SynthesisSpec:
         self.large_park_z0 = float(large_park_z0)
         self.extreme_wind_reference = (extreme_wind_reference or "").strip() or None
         self.wind_turbine_type = (wind_turbine_type or "").strip() or None
+        self.parallel_core = None if parallel_core is None else int(parallel_core)
+        self.wake_mapping_computation = None if wake_mapping_computation is None else int(wake_mapping_computation)
+        self.wake_large_park_computation = None if wake_large_park_computation is None else int(wake_large_park_computation)
+        self.strong_wind_threshold = None if strong_wind_threshold is None else float(strong_wind_threshold)
+        self.rews_rotor_segments = None if rews_rotor_segments is None else int(rews_rotor_segments)
+        self.extreme_wind_type = None if extreme_wind_type is None else int(extreme_wind_type)
+        self.extreme_wind_speed = None if extreme_wind_speed is None else float(extreme_wind_speed)
+        self.extreme_wind_speed_100_years = None if extreme_wind_speed_100_years is None else float(extreme_wind_speed_100_years)
+        self.iec_turbulence_method = None if iec_turbulence_method is None else int(iec_turbulence_method)
+        self.iec_alpha_sigma = None if iec_alpha_sigma is None else float(iec_alpha_sigma)
+        self.iec_turbulence_curtailment_coeff = None if iec_turbulence_curtailment_coeff is None else float(iec_turbulence_curtailment_coeff)
+        self.turbulence_max_coeff = None if turbulence_max_coeff is None else float(turbulence_max_coeff)
+        self.turbulence_min_coeff = None if turbulence_min_coeff is None else float(turbulence_min_coeff)
+        self.turbulence_power_density_threshold = None if turbulence_power_density_threshold is None else float(turbulence_power_density_threshold)
+        self.matrix_dir_max = None if matrix_dir_max is None else float(matrix_dir_max)
+        self.matrix_dir_step = None if matrix_dir_step is None else float(matrix_dir_step)
+        self.matrix_speed_max = None if matrix_speed_max is None else float(matrix_speed_max)
+        self.matrix_speed_min = None if matrix_speed_min is None else float(matrix_speed_min)
+        self.matrix_speed_step = None if matrix_speed_step is None else float(matrix_speed_step)
+        self.weibull_method_mapping = None if weibull_method_mapping is None else int(weibull_method_mapping)
+        self.weibull_method_points = None if weibull_method_points is None else int(weibull_method_points)
 
     def validate(self) -> list[mw.ImportIssue]:
         issues: list[mw.ImportIssue] = []
@@ -530,6 +572,47 @@ class SynthesisSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--height 必须为非负数"))
         if self.large_park_z0 < 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--large-park-z0 必须为非负数"))
+        if self.parallel_core is not None and self.parallel_core < 1:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--parallel-core 必须为正整数"))
+        if self.wake_mapping_computation is not None and self.wake_mapping_computation not in (0, 1):
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--wake-mapping-computation 只能是 0 或 1"))
+        if self.wake_large_park_computation is not None and self.wake_large_park_computation not in (0, 1):
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--wake-large-park-computation 只能是 0 或 1"))
+        if self.strong_wind_threshold is not None and self.strong_wind_threshold < 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--strong-wind-threshold 必须为非负数"))
+        if self.rews_rotor_segments is not None and self.rews_rotor_segments < 1:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--rews-rotor-segments 必须为正整数"))
+        if self.extreme_wind_type is not None and self.extreme_wind_type not in (0, 1):
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--extreme-wind-type 只能是 0 或 1"))
+        if self.extreme_wind_speed is not None and self.extreme_wind_speed < 0 and abs(self.extreme_wind_speed - (-1.0)) > 1e-6:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--extreme-wind-speed 必须为非负数（或 -1 哨兵值）"))
+        if self.extreme_wind_speed_100_years is not None and self.extreme_wind_speed_100_years < 0 and abs(self.extreme_wind_speed_100_years - (-1.0)) > 1e-6:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--extreme-wind-speed-100-years 必须为非负数（或 -1 哨兵值）"))
+        if self.iec_turbulence_method is not None and self.iec_turbulence_method < 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--iec-turbulence-method 必须为非负整数"))
+        if self.iec_alpha_sigma is not None and self.iec_alpha_sigma < 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--iec-alpha-sigma 必须为非负数"))
+        if self.iec_turbulence_curtailment_coeff is not None and self.iec_turbulence_curtailment_coeff < 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--iec-turbulence-curtailment-coeff 必须为非负数"))
+        for k, v in (("turbulence-max-coeff", self.turbulence_max_coeff),
+                    ("turbulence-min-coeff", self.turbulence_min_coeff),
+                    ("turbulence-power-density-threshold", self.turbulence_power_density_threshold)):
+            if v is not None and v < 0:
+                issues.append(mw.ImportIssue(mw.ImportCode.INPUT, f"--{k} 必须为非负数"))
+        if self.matrix_dir_max is not None and not (0 < self.matrix_dir_max <= 360):
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-dir-max 必须在 (0, 360] 范围"))
+        if self.matrix_dir_step is not None and self.matrix_dir_step <= 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-dir-step 必须为正数"))
+        if self.matrix_speed_max is not None and self.matrix_speed_max <= 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-speed-max 必须为正数"))
+        if self.matrix_speed_min is not None and self.matrix_speed_min < 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-speed-min 必须为非负数"))
+        if self.matrix_speed_step is not None and self.matrix_speed_step <= 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-speed-step 必须为正数"))
+        if self.weibull_method_mapping is not None and self.weibull_method_mapping < 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--weibull-method-mapping 必须为非负整数"))
+        if self.weibull_method_points is not None and self.weibull_method_points < 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--weibull-method-points 必须为非负整数"))
         seed_only = (("reference_climatology", self.reference_climatology),
                      ("reference_element", self.reference_element),
                      ("computation_id_from", self.computation_id_from),
@@ -1174,6 +1257,48 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         params_overrides["Global_ComputeIec"] = _num(int(spec.compute_iec))
     if spec.compute_extreme_wind is not None:
         params_overrides["Global_ComputeExtremeWind"] = _num(int(spec.compute_extreme_wind))
+    if spec.parallel_core is not None:
+        params_overrides["Global_ParallelCore"] = _num(int(spec.parallel_core))
+    if spec.wake_mapping_computation is not None:
+        params_overrides["Wake_MappingComputation"] = _num(int(spec.wake_mapping_computation))
+    if spec.wake_large_park_computation is not None:
+        params_overrides["Wake_LargeParkComputation"] = _num(int(spec.wake_large_park_computation))
+    if spec.strong_wind_threshold is not None:
+        params_overrides["Global_StrongWindThreshold"] = _num(spec.strong_wind_threshold)
+    if spec.rews_rotor_segments is not None:
+        params_overrides["Global_RewsRotorSegments"] = _num(int(spec.rews_rotor_segments))
+    if spec.extreme_wind_type is not None:
+        params_overrides["ExtremeWind_Type"] = _num(int(spec.extreme_wind_type))
+    if spec.extreme_wind_speed is not None:
+        params_overrides["ExtremeWind_ReferenceSpeed"] = _num(spec.extreme_wind_speed)
+    if spec.extreme_wind_speed_100_years is not None:
+        params_overrides["ExtremeWind_ReferenceSpeed100Years"] = _num(spec.extreme_wind_speed_100_years)
+    if spec.iec_turbulence_method is not None:
+        params_overrides["IEC_IECTurbulenceMethod"] = _num(int(spec.iec_turbulence_method))
+    if spec.iec_alpha_sigma is not None:
+        params_overrides["IEC_DefaultAlphaSigma"] = _num(spec.iec_alpha_sigma)
+    if spec.iec_turbulence_curtailment_coeff is not None:
+        params_overrides["IEC_TurbulenceCoefficientUnderCurtailment"] = _num(spec.iec_turbulence_curtailment_coeff)
+    if spec.turbulence_max_coeff is not None:
+        params_overrides["Turbulence_MaxTurbulenceThresholdCoefficient"] = _num(spec.turbulence_max_coeff)
+    if spec.turbulence_min_coeff is not None:
+        params_overrides["Turbulence_MinTurbulenceThresholdCoefficient"] = _num(spec.turbulence_min_coeff)
+    if spec.turbulence_power_density_threshold is not None:
+        params_overrides["Turbulence_TurbulenceThresholdForPowerDensity"] = _num(spec.turbulence_power_density_threshold)
+    if spec.matrix_dir_max is not None:
+        params_overrides["MatrixDimensions_DirectionMaxValue"] = _num(spec.matrix_dir_max)
+    if spec.matrix_dir_step is not None:
+        params_overrides["MatrixDimensions_DirectionStep"] = _num(spec.matrix_dir_step)
+    if spec.matrix_speed_max is not None:
+        params_overrides["MatrixDimensions_SpeedMaxValue"] = _num(spec.matrix_speed_max)
+    if spec.matrix_speed_min is not None:
+        params_overrides["MatrixDimensions_SpeedMinValue"] = _num(spec.matrix_speed_min)
+    if spec.matrix_speed_step is not None:
+        params_overrides["MatrixDimensions_SpeedStep"] = _num(spec.matrix_speed_step)
+    if spec.weibull_method_mapping is not None:
+        params_overrides["Weibull_MethodMapping"] = _num(int(spec.weibull_method_mapping))
+    if spec.weibull_method_points is not None:
+        params_overrides["Weibull_MethodPoints"] = _num(int(spec.weibull_method_points))
     # 克隆值 + 覆盖（WRAAnalysis_Id 覆盖为新分析）
     params_overrides["Id"] = _lit(param_id)
     params_overrides["WRAAnalysis_Id"] = _lit(analysis_id)
@@ -1683,6 +1808,48 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         param_lit["Global_ComputeIec"] = _num(int(spec.compute_iec))
     if spec.compute_extreme_wind is not None:
         param_lit["Global_ComputeExtremeWind"] = _num(int(spec.compute_extreme_wind))
+    if spec.parallel_core is not None:
+        param_lit["Global_ParallelCore"] = _num(int(spec.parallel_core))
+    if spec.wake_mapping_computation is not None:
+        param_lit["Wake_MappingComputation"] = _num(int(spec.wake_mapping_computation))
+    if spec.wake_large_park_computation is not None:
+        param_lit["Wake_LargeParkComputation"] = _num(int(spec.wake_large_park_computation))
+    if spec.strong_wind_threshold is not None:
+        param_lit["Global_StrongWindThreshold"] = _num(spec.strong_wind_threshold)
+    if spec.rews_rotor_segments is not None:
+        param_lit["Global_RewsRotorSegments"] = _num(int(spec.rews_rotor_segments))
+    if spec.extreme_wind_type is not None:
+        param_lit["ExtremeWind_Type"] = _num(int(spec.extreme_wind_type))
+    if spec.extreme_wind_speed is not None:
+        param_lit["ExtremeWind_ReferenceSpeed"] = _num(spec.extreme_wind_speed)
+    if spec.extreme_wind_speed_100_years is not None:
+        param_lit["ExtremeWind_ReferenceSpeed100Years"] = _num(spec.extreme_wind_speed_100_years)
+    if spec.iec_turbulence_method is not None:
+        param_lit["IEC_IECTurbulenceMethod"] = _num(int(spec.iec_turbulence_method))
+    if spec.iec_alpha_sigma is not None:
+        param_lit["IEC_DefaultAlphaSigma"] = _num(spec.iec_alpha_sigma)
+    if spec.iec_turbulence_curtailment_coeff is not None:
+        param_lit["IEC_TurbulenceCoefficientUnderCurtailment"] = _num(spec.iec_turbulence_curtailment_coeff)
+    if spec.turbulence_max_coeff is not None:
+        param_lit["Turbulence_MaxTurbulenceThresholdCoefficient"] = _num(spec.turbulence_max_coeff)
+    if spec.turbulence_min_coeff is not None:
+        param_lit["Turbulence_MinTurbulenceThresholdCoefficient"] = _num(spec.turbulence_min_coeff)
+    if spec.turbulence_power_density_threshold is not None:
+        param_lit["Turbulence_TurbulenceThresholdForPowerDensity"] = _num(spec.turbulence_power_density_threshold)
+    if spec.matrix_dir_max is not None:
+        param_lit["MatrixDimensions_DirectionMaxValue"] = _num(spec.matrix_dir_max)
+    if spec.matrix_dir_step is not None:
+        param_lit["MatrixDimensions_DirectionStep"] = _num(spec.matrix_dir_step)
+    if spec.matrix_speed_max is not None:
+        param_lit["MatrixDimensions_SpeedMaxValue"] = _num(spec.matrix_speed_max)
+    if spec.matrix_speed_min is not None:
+        param_lit["MatrixDimensions_SpeedMinValue"] = _num(spec.matrix_speed_min)
+    if spec.matrix_speed_step is not None:
+        param_lit["MatrixDimensions_SpeedStep"] = _num(spec.matrix_speed_step)
+    if spec.weibull_method_mapping is not None:
+        param_lit["Weibull_MethodMapping"] = _num(int(spec.weibull_method_mapping))
+    if spec.weibull_method_points is not None:
+        param_lit["Weibull_MethodPoints"] = _num(int(spec.weibull_method_points))
     param_lit["Id"] = _lit(param_id)
     param_lit["WRAAnalysis_Id"] = _lit(analysis_id)
 
@@ -2020,7 +2187,40 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             and int(pr[0][6]) == int(o.compute_temporal)
             and pr[0][7] == anchor["Wake_AlphaMax"]
             and pr[0][8] == anchor["SpeedReductionModel"]
-            and pr[0][9] == anchor["Weibull_MethodMapping"])
+            and (_token_matches(pr[0][9], _num(int(o.weibull_method_mapping))) if o.weibull_method_mapping is not None
+                 else pr[0][9] == anchor["Weibull_MethodMapping"]))
+
+        # 如果克隆时覆盖了新标量参数，对覆盖列进行针对性校验
+        col_spec_map = [
+            ("Global_ParallelCore", o.parallel_core, lambda v: _num(int(v))),
+            ("Wake_MappingComputation", o.wake_mapping_computation, lambda v: _num(int(v))),
+            ("Wake_LargeParkComputation", o.wake_large_park_computation, lambda v: _num(int(v))),
+            ("Global_StrongWindThreshold", o.strong_wind_threshold, lambda v: _num(v)),
+            ("Global_RewsRotorSegments", o.rews_rotor_segments, lambda v: _num(int(v))),
+            ("ExtremeWind_Type", o.extreme_wind_type, lambda v: _num(int(v))),
+            ("ExtremeWind_ReferenceSpeed", o.extreme_wind_speed, lambda v: _num(v)),
+            ("ExtremeWind_ReferenceSpeed100Years", o.extreme_wind_speed_100_years, lambda v: _num(v)),
+            ("IEC_IECTurbulenceMethod", o.iec_turbulence_method, lambda v: _num(int(v))),
+            ("IEC_DefaultAlphaSigma", o.iec_alpha_sigma, lambda v: _num(v)),
+            ("IEC_TurbulenceCoefficientUnderCurtailment", o.iec_turbulence_curtailment_coeff, lambda v: _num(v)),
+            ("Turbulence_MaxTurbulenceThresholdCoefficient", o.turbulence_max_coeff, lambda v: _num(v)),
+            ("Turbulence_MinTurbulenceThresholdCoefficient", o.turbulence_min_coeff, lambda v: _num(v)),
+            ("Turbulence_TurbulenceThresholdForPowerDensity", o.turbulence_power_density_threshold, lambda v: _num(v)),
+            ("MatrixDimensions_DirectionMaxValue", o.matrix_dir_max, lambda v: _num(v)),
+            ("MatrixDimensions_DirectionStep", o.matrix_dir_step, lambda v: _num(v)),
+            ("MatrixDimensions_SpeedMaxValue", o.matrix_speed_max, lambda v: _num(v)),
+            ("MatrixDimensions_SpeedMinValue", o.matrix_speed_min, lambda v: _num(v)),
+            ("MatrixDimensions_SpeedStep", o.matrix_speed_step, lambda v: _num(v)),
+            ("Weibull_MethodPoints", o.weibull_method_points, lambda v: _num(int(v))),
+        ]
+        active_cols = [(col, fn(val)) for col, val, fn in col_spec_map if val is not None]
+        if active_cols:
+            q_cols = ", ".join(c for c, _ in active_cols)
+            extra_pr = _rows(db, f"SELECT {q_cols} FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a};")
+            if not extra_pr or len(extra_pr[0]) != len(active_cols):
+                checks["params"] = False
+            else:
+                checks["params"] = checks["params"] and all(_token_matches(got, exp) for got, (_, exp) in zip(extra_pr[0], active_cols))
 
         # 极风参考（侧审 S-P1-1 + P3-F）：默认两列与克隆源一致；显式清空时两列成对
         # (_Id=NULL, PointId=0)。生产只有 (NULL,0) 与 (非空,非0) 两种形状，半清空
@@ -2179,6 +2379,7 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
         # dbo.Parameters 默认键：ComputeIec=True→1、ComputeExtremeWind=False→0
         iec = "1" if spec.compute_iec is None else _num(int(spec.compute_iec))
         ewind = "0" if spec.compute_extreme_wind is None else _num(int(spec.compute_extreme_wind))
+        ew_100 = _num(spec.extreme_wind_speed_100_years) if spec.extreme_wind_speed_100_years is not None else PARAM_PINS["ExtremeWind_ReferenceSpeed100Years"]
         p_expect = [
             _num(spec.density), _num(spec.altitude), _num(spec.sector_step),
             _num(int(spec.compute_profiles)), _num(int(spec.compute_wake)),
@@ -2189,11 +2390,43 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             PARAM_PINS["Climatology_ElementWeightingNbNearestPoint"],
             PARAM_PINS["Climatology_SurfaceWeightingNbNearestPoint"],
             PARAM_PINS["SpeedReductionModel"], PARAM_PINS["TurbulenceModel"],
-            PARAM_PINS["ExtremeWind_ReferenceSpeed100Years"],
+            ew_100,
             PARAM_PINS["SpeedReductionModelPark_KForced"],
         ]
         checks["params"] = bool(pr) and all(
             _token_matches(got, exp) for got, exp in zip(pr[0], p_expect))
+
+        # 如果 seed 时指定了新标量参数，对覆盖列进行针对性校验
+        col_spec_map = [
+            ("Global_ParallelCore", spec.parallel_core, lambda v: _num(int(v))),
+            ("Wake_MappingComputation", spec.wake_mapping_computation, lambda v: _num(int(v))),
+            ("Wake_LargeParkComputation", spec.wake_large_park_computation, lambda v: _num(int(v))),
+            ("Global_StrongWindThreshold", spec.strong_wind_threshold, lambda v: _num(v)),
+            ("Global_RewsRotorSegments", spec.rews_rotor_segments, lambda v: _num(int(v))),
+            ("ExtremeWind_Type", spec.extreme_wind_type, lambda v: _num(int(v))),
+            ("ExtremeWind_ReferenceSpeed", spec.extreme_wind_speed, lambda v: _num(v)),
+            ("IEC_IECTurbulenceMethod", spec.iec_turbulence_method, lambda v: _num(int(v))),
+            ("IEC_DefaultAlphaSigma", spec.iec_alpha_sigma, lambda v: _num(v)),
+            ("IEC_TurbulenceCoefficientUnderCurtailment", spec.iec_turbulence_curtailment_coeff, lambda v: _num(v)),
+            ("Turbulence_MaxTurbulenceThresholdCoefficient", spec.turbulence_max_coeff, lambda v: _num(v)),
+            ("Turbulence_MinTurbulenceThresholdCoefficient", spec.turbulence_min_coeff, lambda v: _num(v)),
+            ("Turbulence_TurbulenceThresholdForPowerDensity", spec.turbulence_power_density_threshold, lambda v: _num(v)),
+            ("MatrixDimensions_DirectionMaxValue", spec.matrix_dir_max, lambda v: _num(v)),
+            ("MatrixDimensions_DirectionStep", spec.matrix_dir_step, lambda v: _num(v)),
+            ("MatrixDimensions_SpeedMaxValue", spec.matrix_speed_max, lambda v: _num(v)),
+            ("MatrixDimensions_SpeedMinValue", spec.matrix_speed_min, lambda v: _num(v)),
+            ("MatrixDimensions_SpeedStep", spec.matrix_speed_step, lambda v: _num(v)),
+            ("Weibull_MethodMapping", spec.weibull_method_mapping, lambda v: _num(int(v))),
+            ("Weibull_MethodPoints", spec.weibull_method_points, lambda v: _num(int(v))),
+        ]
+        active_cols = [(col, fn(val)) for col, val, fn in col_spec_map if val is not None]
+        if active_cols:
+            q_cols = ", ".join(c for c, _ in active_cols)
+            extra_pr = _rows(db, f"SELECT {q_cols} FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a};")
+            if not extra_pr or len(extra_pr[0]) != len(active_cols):
+                checks["params"] = False
+            else:
+                checks["params"] = checks["params"] and all(_token_matches(got, exp) for got, (_, exp) in zip(extra_pr[0], active_cols))
 
         # 机型快照：自有行 + 认证/设计/两条曲线子树（行数与库侧一致）
         wt = _rows(db, (
@@ -2381,6 +2614,33 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--clear-extreme-wind-reference", dest="clear_extreme_wind_reference",
                    action="store_true",
                    help="清空 ExtremeWindReference_Id（默认原样克隆源行该列，含 NULL/NOT NULL）")
+    p.add_argument("--parallel-core", type=int, default=None, help="并行核数（正整数，默认 1）")
+    p.add_argument("--wake-mapping-computation", type=int, choices=(0, 1), default=None,
+                   help="计算绘图尾流效应（0 或 1）")
+    p.add_argument("--wake-large-park-computation", type=int, choices=(0, 1), default=None,
+                   help="计算大风场尾流效应（0 或 1）")
+    p.add_argument("--strong-wind-threshold", type=float, default=None, help="强风阈值 m/s（默认 10.0）")
+    p.add_argument("--rews-rotor-segments", type=int, default=None, help="REWS 转子分段数（正整数，默认 10）")
+    p.add_argument("--extreme-wind-type", type=int, choices=(0, 1), default=None,
+                   help="极风速类型：0=平均风速(10分钟)，1=阵风(3秒)")
+    p.add_argument("--extreme-wind-speed", type=float, default=None, help="极风速 50年回归风速 m/s")
+    p.add_argument("--extreme-wind-speed-100-years", type=float, default=None,
+                   help="极风速 100年回归风速 m/s")
+    p.add_argument("--iec-turbulence-method", type=int, default=None, help="IEC 湍流方法（整数）")
+    p.add_argument("--iec-alpha-sigma", type=float, default=None, help="IEC 默认 AlphaSigma（默认 0.2）")
+    p.add_argument("--iec-turbulence-curtailment-coeff", type=float, default=None,
+                   help="限功率条件下的湍流贡献系数（默认 0.0）")
+    p.add_argument("--turbulence-max-coeff", type=float, default=None, help="最大湍流阈值系数（默认 5.0）")
+    p.add_argument("--turbulence-min-coeff", type=float, default=None, help="最小湍流阈值系数（默认 0.2）")
+    p.add_argument("--turbulence-power-density-threshold", type=float, default=None,
+                   help="功率密度湍流阈值（默认 1.5）")
+    p.add_argument("--matrix-dir-max", type=float, default=None, help="矩阵风向最大值（默认 360.0）")
+    p.add_argument("--matrix-dir-step", type=float, default=None, help="矩阵风向步长（默认 1.0）")
+    p.add_argument("--matrix-speed-max", type=float, default=None, help="矩阵风速最大值（默认 60.0）")
+    p.add_argument("--matrix-speed-min", type=float, default=None, help="矩阵风速最小值（默认 0.1）")
+    p.add_argument("--matrix-speed-step", type=float, default=None, help="矩阵风速步长（默认 0.1）")
+    p.add_argument("--weibull-method-mapping", type=int, default=None, help="Weibull 方法(绘图)（默认 2）")
+    p.add_argument("--weibull-method-points", type=int, default=None, help="Weibull 方法(点)（默认 3）")
     # --seed：首种子表单直建（不克隆）
     p.add_argument("--seed", action="store_true",
                    help="表单直建（首种子）：参数取 dbo.Parameters 默认键 + 表单旗，"
@@ -2424,7 +2684,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         computation_id_from=args.computation_id_from,
         large_park_z0=args.large_park_z0,
         extreme_wind_reference=args.extreme_wind_reference,
-        wind_turbine_type=args.wind_turbine_type)
+        wind_turbine_type=args.wind_turbine_type,
+        parallel_core=args.parallel_core,
+        wake_mapping_computation=args.wake_mapping_computation,
+        wake_large_park_computation=args.wake_large_park_computation,
+        strong_wind_threshold=args.strong_wind_threshold,
+        rews_rotor_segments=args.rews_rotor_segments,
+        extreme_wind_type=args.extreme_wind_type,
+        extreme_wind_speed=args.extreme_wind_speed,
+        extreme_wind_speed_100_years=args.extreme_wind_speed_100_years,
+        iec_turbulence_method=args.iec_turbulence_method,
+        iec_alpha_sigma=args.iec_alpha_sigma,
+        iec_turbulence_curtailment_coeff=args.iec_turbulence_curtailment_coeff,
+        turbulence_max_coeff=args.turbulence_max_coeff,
+        turbulence_min_coeff=args.turbulence_min_coeff,
+        turbulence_power_density_threshold=args.turbulence_power_density_threshold,
+        matrix_dir_max=args.matrix_dir_max,
+        matrix_dir_step=args.matrix_dir_step,
+        matrix_speed_max=args.matrix_speed_max,
+        matrix_speed_min=args.matrix_speed_min,
+        matrix_speed_step=args.matrix_speed_step,
+        weibull_method_mapping=args.weibull_method_mapping,
+        weibull_method_points=args.weibull_method_points)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None)
     if args.json:

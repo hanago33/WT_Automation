@@ -1,0 +1,307 @@
+# encoding: utf-8
+"""针对新建综合新参数扩展的写者与 Excel 编排器测试。
+
+覆盖重点（对齐 spec_zcode 审点）：
+1. 有值 → argv / params 覆盖
+2. 空值 → 不传 flag / 保持写者默认（防止默认值漂移）
+3. 非法值 → fail-closed 拦截（既有 ImportCode.INPUT / BuildError）
+4. CLI parser 默认值与参数传递无漂移
+"""
+from __future__ import annotations
+
+import pathlib
+import pytest
+import mup_synthesis_import as msi
+import mup_excel_build as me
+import mup_weather_import as mw
+
+
+class TestSynthesisSpecValidation:
+    """测试 SynthesisSpec 参数校验及 fail-closed 边界。"""
+
+    def test_default_params_are_none(self):
+        spec = msi.SynthesisSpec(site="DEMO")
+        assert spec.parallel_core is None
+        assert spec.wake_mapping_computation is None
+        assert spec.wake_large_park_computation is None
+        assert spec.strong_wind_threshold is None
+        assert spec.rews_rotor_segments is None
+        assert spec.extreme_wind_type is None
+        assert spec.extreme_wind_speed is None
+        assert spec.extreme_wind_speed_100_years is None
+        assert spec.iec_turbulence_method is None
+        assert spec.iec_alpha_sigma is None
+        assert spec.iec_turbulence_curtailment_coeff is None
+        assert spec.turbulence_max_coeff is None
+        assert spec.turbulence_min_coeff is None
+        assert spec.turbulence_power_density_threshold is None
+        assert spec.matrix_dir_max is None
+        assert spec.matrix_dir_step is None
+        assert spec.matrix_speed_max is None
+        assert spec.matrix_speed_min is None
+        assert spec.matrix_speed_step is None
+        assert spec.weibull_method_mapping is None
+        assert spec.weibull_method_points is None
+        assert not spec.validate()
+
+    def test_valid_custom_params_pass(self):
+        spec = msi.SynthesisSpec(
+            site="DEMO",
+            parallel_core=4,
+            wake_mapping_computation=1,
+            wake_large_park_computation=1,
+            strong_wind_threshold=12.5,
+            rews_rotor_segments=15,
+            extreme_wind_type=1,
+            extreme_wind_speed=42.0,
+            extreme_wind_speed_100_years=50.0,
+            iec_turbulence_method=1,
+            iec_alpha_sigma=0.25,
+            iec_turbulence_curtailment_coeff=0.05,
+            turbulence_max_coeff=6.0,
+            turbulence_min_coeff=0.15,
+            turbulence_power_density_threshold=1.8,
+            matrix_dir_max=360.0,
+            matrix_dir_step=1.5,
+            matrix_speed_max=70.0,
+            matrix_speed_min=0.2,
+            matrix_speed_step=0.2,
+            weibull_method_mapping=1,
+            weibull_method_points=2,
+        )
+        assert not spec.validate()
+
+    def test_extreme_wind_sentinel_negative_one_allowed(self):
+        spec = msi.SynthesisSpec(site="DEMO", extreme_wind_speed=-1.0)
+        assert not spec.validate()
+
+    @pytest.mark.parametrize("kwargs,err_text", [
+        ({"parallel_core": 0}, "--parallel-core 必须为正整数"),
+        ({"parallel_core": -1}, "--parallel-core 必须为正整数"),
+        ({"wake_mapping_computation": 2}, "--wake-mapping-computation 只能是 0 或 1"),
+        ({"wake_large_park_computation": -1}, "--wake-large-park-computation 只能是 0 或 1"),
+        ({"strong_wind_threshold": -0.5}, "--strong-wind-threshold 必须为非负数"),
+        ({"rews_rotor_segments": 0}, "--rews-rotor-segments 必须为正整数"),
+        ({"extreme_wind_type": 2}, "--extreme-wind-type 只能是 0 或 1"),
+        ({"extreme_wind_speed": -2.0}, "--extreme-wind-speed 必须为非负数"),
+        ({"extreme_wind_speed_100_years": -2.0}, "--extreme-wind-speed-100-years 必须为非负数（或 -1 哨兵值）"),
+        ({"iec_turbulence_method": -1}, "--iec-turbulence-method 必须为非负整数"),
+        ({"iec_alpha_sigma": -0.1}, "--iec-alpha-sigma 必须为非负数"),
+        ({"iec_turbulence_curtailment_coeff": -0.1}, "--iec-turbulence-curtailment-coeff 必须为非负数"),
+        ({"turbulence_max_coeff": -1.0}, "--turbulence-max-coeff 必须为非负数"),
+        ({"turbulence_min_coeff": -0.1}, "--turbulence-min-coeff 必须为非负数"),
+        ({"turbulence_power_density_threshold": -0.5}, "--turbulence-power-density-threshold 必须为非负数"),
+        ({"matrix_dir_max": 0.0}, "--matrix-dir-max 必须在 (0, 360] 范围"),
+        ({"matrix_dir_max": 361.0}, "--matrix-dir-max 必须在 (0, 360] 范围"),
+        ({"matrix_dir_step": 0.0}, "--matrix-dir-step 必须为正数"),
+        ({"matrix_speed_max": 0.0}, "--matrix-speed-max 必须为正数"),
+        ({"matrix_speed_min": -0.1}, "--matrix-speed-min 必须为非负数"),
+        ({"matrix_speed_step": 0.0}, "--matrix-speed-step 必须为正数"),
+        ({"weibull_method_mapping": -1}, "--weibull-method-mapping 必须为非负整数"),
+        ({"weibull_method_points": -1}, "--weibull-method-points 必须为非负整数"),
+    ])
+    def test_invalid_params_rejected_fail_closed(self, kwargs, err_text):
+        spec = msi.SynthesisSpec(site="DEMO", **kwargs)
+        issues = spec.validate()
+        assert len(issues) == 1
+        assert issues[0].code == mw.ImportCode.INPUT
+        assert err_text in issues[0].message
+
+
+class TestSynthesisParser:
+    """测试 CLI 命令行解析。"""
+
+    def test_parser_defaults_are_none(self):
+        parser = msi._build_parser()
+        args = parser.parse_args(["--site", "DEMO", "--db", "MUPLocalDb_verify"])
+        assert args.parallel_core is None
+        assert args.wake_mapping_computation is None
+        assert args.wake_large_park_computation is None
+        assert args.strong_wind_threshold is None
+        assert args.rews_rotor_segments is None
+        assert args.extreme_wind_type is None
+        assert args.extreme_wind_speed is None
+        assert args.extreme_wind_speed_100_years is None
+        assert args.iec_turbulence_method is None
+        assert args.iec_alpha_sigma is None
+        assert args.iec_turbulence_curtailment_coeff is None
+        assert args.turbulence_max_coeff is None
+        assert args.turbulence_min_coeff is None
+        assert args.turbulence_power_density_threshold is None
+        assert args.matrix_dir_max is None
+        assert args.matrix_dir_step is None
+        assert args.matrix_speed_max is None
+        assert args.matrix_speed_min is None
+        assert args.matrix_speed_step is None
+        assert args.weibull_method_mapping is None
+        assert args.weibull_method_points is None
+
+    def test_parser_receives_all_flags(self):
+        parser = msi._build_parser()
+        cmd = [
+            "--site", "DEMO", "--db", "MUPLocalDb_verify",
+            "--parallel-core", "3",
+            "--wake-mapping-computation", "1",
+            "--wake-large-park-computation", "1",
+            "--strong-wind-threshold", "11.5",
+            "--rews-rotor-segments", "12",
+            "--extreme-wind-type", "1",
+            "--extreme-wind-speed", "38.5",
+            "--extreme-wind-speed-100-years", "48.0",
+            "--iec-turbulence-method", "1",
+            "--iec-alpha-sigma", "0.22",
+            "--iec-turbulence-curtailment-coeff", "0.1",
+            "--turbulence-max-coeff", "4.8",
+            "--turbulence-min-coeff", "0.18",
+            "--turbulence-power-density-threshold", "1.6",
+            "--matrix-dir-max", "360.0",
+            "--matrix-dir-step", "2.0",
+            "--matrix-speed-max", "55.0",
+            "--matrix-speed-min", "0.2",
+            "--matrix-speed-step", "0.2",
+            "--weibull-method-mapping", "2",
+            "--weibull-method-points", "3",
+        ]
+        args = parser.parse_args(cmd)
+        assert args.parallel_core == 3
+        assert args.wake_mapping_computation == 1
+        assert args.wake_large_park_computation == 1
+        assert args.strong_wind_threshold == 11.5
+        assert args.rews_rotor_segments == 12
+        assert args.extreme_wind_type == 1
+        assert args.extreme_wind_speed == 38.5
+        assert args.extreme_wind_speed_100_years == 48.0
+        assert args.iec_turbulence_method == 1
+        assert args.iec_alpha_sigma == 0.22
+        assert args.iec_turbulence_curtailment_coeff == 0.1
+        assert args.turbulence_max_coeff == 4.8
+        assert args.turbulence_min_coeff == 0.18
+        assert args.turbulence_power_density_threshold == 1.6
+        assert args.matrix_dir_max == 360.0
+        assert args.matrix_dir_step == 2.0
+        assert args.matrix_speed_max == 55.0
+        assert args.matrix_speed_min == 0.2
+        assert args.matrix_speed_step == 0.2
+        assert args.weibull_method_mapping == 2
+        assert args.weibull_method_points == 3
+
+
+class TestExcelOrchestratorSynthesisParams:
+    """测试 Excel 编排器 SYNTHESIS_COLUMNS 与 build_argv。"""
+
+    def test_synthesis_columns_registered(self):
+        expected_cols = [
+            "clear-extreme-wind-reference",
+            "parallel-core", "wake-mapping-computation", "wake-large-park-computation",
+            "strong-wind-threshold", "rews-rotor-segments", "extreme-wind-type",
+            "extreme-wind-speed", "extreme-wind-speed-100-years",
+            "iec-turbulence-method", "iec-alpha-sigma",
+            "iec-turbulence-curtailment-coeff", "turbulence-max-coeff",
+            "turbulence-min-coeff", "turbulence-power-density-threshold",
+            "matrix-dir-max", "matrix-dir-step", "matrix-speed-max",
+            "matrix-speed-min", "matrix-speed-step",
+            "weibull-method-mapping", "weibull-method-points",
+        ]
+        for col in expected_cols:
+            assert col in me.SYNTHESIS_COLUMNS, f"{col} 必须在 SYNTHESIS_COLUMNS 中"
+
+    def test_build_argv_omits_empty_cells(self):
+        row = {"site": "DEMO", "name": "综合测试", "seed": True}
+        calls = me.build_argv("synthesis", [row], "MUPLocalDb_verify", False, None, [pathlib.Path(".")], None, None)
+        assert len(calls) == 1
+        argv = calls[0]
+        # 空单元格不传任何新 flag
+        for flag in ("--parallel-core", "--wake-mapping-computation", "--wake-large-park-computation",
+                     "--strong-wind-threshold", "--rews-rotor-segments", "--extreme-wind-type",
+                     "--extreme-wind-speed", "--extreme-wind-speed-100-years",
+                     "--iec-turbulence-method", "--iec-alpha-sigma",
+                     "--iec-turbulence-curtailment-coeff", "--turbulence-max-coeff",
+                     "--turbulence-min-coeff", "--turbulence-power-density-threshold",
+                     "--matrix-dir-max", "--matrix-dir-step", "--matrix-speed-max",
+                     "--matrix-speed-min", "--matrix-speed-step",
+                     "--weibull-method-mapping", "--weibull-method-points",
+                     "--clear-extreme-wind-reference"):
+            assert flag not in argv
+
+    def test_build_argv_appends_flags_when_values_present(self):
+        row = {
+            "site": "DEMO",
+            "name": "综合扩展",
+            "seed": True,
+            "clear-extreme-wind-reference": True,
+            "parallel-core": 2,
+            "wake-mapping-computation": 1,
+            "wake-large-park-computation": 0,
+            "strong-wind-threshold": 15.0,
+            "rews-rotor-segments": 20,
+            "extreme-wind-type": 1,
+            "extreme-wind-speed": 45.0,
+            "extreme-wind-speed-100-years": 55.0,
+            "iec-turbulence-method": 2,
+            "iec-alpha-sigma": 0.3,
+            "iec-turbulence-curtailment-coeff": 0.15,
+            "turbulence-max-coeff": 5.5,
+            "turbulence-min-coeff": 0.25,
+            "turbulence-power-density-threshold": 1.7,
+            "matrix-dir-max": 360.0,
+            "matrix-dir-step": 2.5,
+            "matrix-speed-max": 65.0,
+            "matrix-speed-min": 0.5,
+            "matrix-speed-step": 0.5,
+            "weibull-method-mapping": 1,
+            "weibull-method-points": 2,
+        }
+        calls = me.build_argv("synthesis", [row], "MUPLocalDb_verify", False, None, [pathlib.Path(".")], None, None)
+        assert len(calls) == 1
+        argv = calls[0]
+        assert "--clear-extreme-wind-reference" in argv
+        assert argv[argv.index("--parallel-core") + 1] == "2"
+        assert argv[argv.index("--wake-mapping-computation") + 1] == "1"
+        assert argv[argv.index("--wake-large-park-computation") + 1] == "0"
+        assert argv[argv.index("--strong-wind-threshold") + 1] == "15.0"
+        assert argv[argv.index("--rews-rotor-segments") + 1] == "20"
+        assert argv[argv.index("--extreme-wind-type") + 1] == "1"
+        assert argv[argv.index("--extreme-wind-speed") + 1] == "45.0"
+        assert argv[argv.index("--extreme-wind-speed-100-years") + 1] == "55.0"
+        assert argv[argv.index("--iec-turbulence-method") + 1] == "2"
+        assert argv[argv.index("--iec-alpha-sigma") + 1] == "0.3"
+        assert argv[argv.index("--iec-turbulence-curtailment-coeff") + 1] == "0.15"
+        assert argv[argv.index("--turbulence-max-coeff") + 1] == "5.5"
+        assert argv[argv.index("--turbulence-min-coeff") + 1] == "0.25"
+        assert argv[argv.index("--turbulence-power-density-threshold") + 1] == "1.7"
+        assert argv[argv.index("--matrix-dir-max") + 1] == "360.0"
+        assert argv[argv.index("--matrix-dir-step") + 1] == "2.5"
+        assert argv[argv.index("--matrix-speed-max") + 1] == "65.0"
+        assert argv[argv.index("--matrix-speed-min") + 1] == "0.5"
+        assert argv[argv.index("--matrix-speed-step") + 1] == "0.5"
+        assert argv[argv.index("--weibull-method-mapping") + 1] == "1"
+        assert argv[argv.index("--weibull-method-points") + 1] == "2"
+
+    def test_e2e_sample_parses_cleanly(self):
+        sample_path = pathlib.Path("samples/e2e_fullchain_sample.xlsx")
+        tables, warnings, base_dirs = me.parse_workbook(sample_path)
+        assert not warnings
+        assert "synthesis" in tables
+        assert len(tables["synthesis"]) == 1
+        synth = tables["synthesis"][0]
+        assert synth["parallel-core"] == 1
+        assert synth["wake-mapping-computation"] == 0
+        assert synth["wake-large-park-computation"] == 1
+        assert synth["strong-wind-threshold"] == 10.0
+        assert synth["rews-rotor-segments"] == 10
+        assert synth["extreme-wind-type"] == 0
+        assert synth["extreme-wind-speed"] == -1.0
+        assert synth["extreme-wind-speed-100-years"] == -1.0
+        assert synth["iec-turbulence-method"] == 0
+        assert synth["iec-alpha-sigma"] == 0.2
+        assert synth["iec-turbulence-curtailment-coeff"] == 0.0
+        assert synth["turbulence-max-coeff"] == 5.0
+        assert synth["turbulence-min-coeff"] == 0.2
+        assert synth["turbulence-power-density-threshold"] == 1.5
+        assert synth["matrix-dir-max"] == 360.0
+        assert synth["matrix-dir-step"] == 1.0
+        assert synth["matrix-speed-max"] == 60.0
+        assert synth["matrix-speed-min"] == 0.1
+        assert synth["matrix-speed-step"] == 0.1
+        assert synth["weibull-method-mapping"] == 2
+        assert synth["weibull-method-points"] == 3
