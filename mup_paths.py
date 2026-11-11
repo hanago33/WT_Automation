@@ -84,12 +84,18 @@ def data_root():
 
 
 def local_dirs(base=None):
-    """返回 base 下全部 `local_*` 目录（按修改时间新→旧）。"""
+    """返回 base 下全部 `local_*` **目录**（按修改时间新→旧）。
+
+    名字匹配 `local_*` 的普通文件不是工作区：以前不过滤，调用方会把
+    `local_notes.txt` 当成唯一 vault，写盘时才在 mkdir 处炸。目录枚举失败
+    （权限/UNC 断开）仍是空列表，由调用方决定如何报告。
+    """
     base = base or data_root()
     if not base or not os.path.isdir(base):
         return []
     try:
-        candidates = glob.glob(os.path.join(base, "local_*"))
+        candidates = [p for p in glob.glob(os.path.join(base, "local_*"))
+                      if os.path.isdir(p)]
         candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
     except OSError:
         return []

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -92,6 +93,18 @@ SAMPLE_ELEMENT_MAST = ["mast", "M1", 1.0, 2.0, 80.0, "样例站", None, None, No
                        None, None, None]
 SAMPLE_MAPPING = ["样例站", 1.0, 2.0, 3.0, 4.0, None, None, None, None, 125.0, 100.0,
                   "Map1", None, None, None, None]
+
+
+def _row(sheet: str, **values) -> list:
+    """按 sheet 的表头顺序拼一行（None 填充）。
+
+    键名用 Excel 侧的自然写法（park_name / power_value …）：parse_workbook 的
+    _norm_header 会把下划线归一成连字符，这里做同一件事，测试才写得出可读的列名。
+    """
+    row = [None] * len(HEADERS[sheet])
+    for key, value in values.items():
+        row[HEADERS[sheet].index(key.replace("_", "-"))] = value
+    return row
 
 
 def _make_wtg(directory: Path) -> str:
@@ -713,6 +726,456 @@ class TestGuards(unittest.TestCase):
                     self.assertNotIn("--danger-write-prod", argv)
                     self.assertNotIn("--db", argv)  # --db 由 run_chain 统一追加
                     self.assertNotIn("--apply", argv)
+
+
+class TestCurtailmentSection(unittest.TestCase):
+    """2026-11-10：curtailment sheet（限功率）接进 Excel 编排器。
+
+    一行=一条规则，但接口吃的是**一个 JSON 文件**（--curtailment-json），所以转译是
+    「按 analysis 分组 → 每组一份临时 JSON → 一次调用」。全程 mock：runner 是注入的假
+    接口（读到临时 JSON 就存档），query_rows 是注入的假读通道——**不连库、不起子进程、
+    不触 GUI/HASP**。
+    """
+
+    def _fake(self, calls: list, fail: bool = False):
+        """假接口：记 argv；--curtailment-json 指到的临时 JSON 当场读出来（步内文件还在）。
+
+        真接口会在 --out-dir 落 rollback.sql；这里同样落一份，免得 apply 步平白多出
+        「写了库却没有撤销面」的 gap（那条 gap 的语义与本测试无关）。
+        """
+        def _runner(script, command, work_dir):
+            argv = list(command)
+            record = {"script": script, "argv": argv, "work_dir": Path(work_dir)}
+            if "--curtailment-json" in argv:
+                json_path = Path(argv[argv.index("--curtailment-json") + 1])
+                record["json_path"] = json_path
+                record["payload"] = json.loads(json_path.read_text(encoding="utf-8"))
+            calls.append(record)
+            Path(work_dir).mkdir(parents=True, exist_ok=True)
+            (Path(work_dir) / "rollback.sql").write_text(
+                "SET NOCOUNT ON;\n-- stub rollback\n", encoding="utf-8")
+            if fail and "--curtailment-json" in argv:
+                return {"exit_code": 3, "ok": False, "message": "写后校验失败（桩）",
+                        "code": "verify", "issues": [], "data": {}}
+            return {"exit_code": 0, "ok": True, "message": "写入并校验通过（桩）",
+                    "code": "ok", "issues": [], "data": {}}
+        return _runner
+
+    @staticmethod
+    def _curtailment_calls(calls: list) -> list:
+        return [call for call in calls if call["script"] == "mup_turbine_import.py"]
+
+    def test_same_analysis_rows_merge_into_one_json_and_one_call(self):
+        calls: list = []
+        rows = [
+            _row("curtailment", analysis="综合1", name="风速15以上限功率1000",
+                 priority=1, type="wind", mode="power_limit", power_value=1000.0,
+                 logic="none", datasense="wind_speed", operator="greater_than",
+                 value_min=15.0),
+            _row("curtailment", analysis="综合1", name="低风速停机", mode="shutdown",
+                 datasense="wind_speed", operator="less_than", value_min=3.0),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows_by_marker({"CurtailmentConstraints": 2}),
+                              runner=self._fake(calls))
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        curtailment_calls = self._curtailment_calls(calls)
+        self.assertEqual(len(curtailment_calls), 1, "同一 analysis 的多行只该有一次调用")
+        payload = curtailment_calls[0]["payload"]
+        self.assertEqual(payload["analysis"], "综合1")
+        self.assertEqual(payload["bind_elements"], "all")
+        # 规则序 = 行序（优先级缺省由写者按序号算，编排器不替它补第二条判据）
+        self.assertEqual([rule["name"] for rule in payload["rules"]],
+                         ["风速15以上限功率1000", "低风速停机"])
+        self.assertEqual(payload["rules"][0]["priority"], 1)
+        self.assertNotIn("priority", payload["rules"][1])
+        self.assertEqual(payload["rules"][0]["condition"],
+                         {"datasense": "wind_speed", "operator": "greater_than",
+                          "value_min": 15.0})
+        self.assertEqual(payload["rules"][1]["condition"],
+                         {"datasense": "wind_speed", "operator": "less_than",
+                          "value_min": 3.0})
+        argv = curtailment_calls[0]["argv"]
+        # command = [python, <script>, ...argv]（_run_interface 的组装面）
+        self.assertTrue(argv[1].endswith("mup_turbine_import.py"), argv[:2])
+        self.assertEqual(argv[argv.index("--curtailment-json") + 1],
+                         str(curtailment_calls[0]["json_path"]))
+        self.assertIn("--apply", argv)
+        self.assertIn("--json", argv)
+        self.assertEqual(argv[argv.index("--db") + 1], "MUPLocalDb_x_verify")
+        # 写后探针按「综合」作用域问（不是站点），报告里带 analysis
+        step = next(s for s in report["steps"] if s["sheet"] == "curtailment")
+        self.assertEqual(step["status"], "ok")
+        self.assertEqual([hit["probe"] for hit in step["probes"]["output"]],
+                         ["curtailment_constraint_rows"])
+        self.assertEqual(step["probes"]["output"][0]["analysis"], "综合1")
+        self.assertEqual(step["probes"]["output"][0]["status"], "ready")
+
+    def test_two_analyses_get_two_calls_and_two_temp_files(self):
+        calls: list = []
+        rows = [
+            _row("curtailment", analysis="综合1", name="A1", mode="shutdown"),
+            _row("curtailment", analysis="综合2", name="B1", mode="shutdown"),
+            _row("curtailment", analysis="综合1", name="A2", mode="shutdown"),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        curtailment_calls = self._curtailment_calls(calls)
+        self.assertEqual(len(curtailment_calls), 2, "两座综合 → 两次调用")
+        self.assertEqual([call["payload"]["analysis"] for call in curtailment_calls],
+                         ["综合1", "综合2"], "分组序 = analysis 首次出现序")
+        # 被别的综合行隔开的同分析行仍并入同一组（规则序=行序），并如实告警
+        self.assertEqual([rule["name"] for rule in curtailment_calls[0]["payload"]["rules"]],
+                         ["A1", "A2"])
+        self.assertTrue([text for text in report["warnings"] if "隔开" in text], report["warnings"])
+        paths = [call["json_path"] for call in curtailment_calls]
+        self.assertEqual(len({str(item) for item in paths}), 2, "每组一份自己的临时 JSON")
+        for item in paths:
+            self.assertFalse(item.exists(), "临时 JSON 必须被清理：{}".format(item))
+        # 两次调用的写后探针各按自己的综合问一遍
+        step = next(s for s in report["steps"] if s["sheet"] == "curtailment")
+        self.assertEqual([hit["analysis"] for hit in step["probes"]["output"]],
+                         ["综合1", "综合2"])
+
+    def test_temp_json_is_removed_after_the_step(self):
+        calls: list = []
+        path = _write_book({"site": [SAMPLE_SITE],
+                            "curtailment": [_row("curtailment", analysis="综合1",
+                                                 name="A1", mode="shutdown")]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        json_path = self._curtailment_calls(calls)[0]["json_path"]
+        self.assertFalse(json_path.exists(), "临时 JSON 不在链跑完后继续留在盘上")
+        self.assertFalse(json_path.parent.exists(), "临时目录整份清掉（不被 %TEMP% 攒下来）")
+
+    def test_temp_json_is_removed_when_the_step_fails(self):
+        """失败/停链路径也必须清（循环体内有 break，清理只能在 finally 里）。"""
+        calls: list = []
+        path = _write_book({"site": [SAMPLE_SITE],
+                            "curtailment": [_row("curtailment", analysis="综合1",
+                                                 name="A1", mode="shutdown")]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1),
+                              runner=self._fake(calls, fail=True))
+        self.assertFalse(report["ok"])
+        step = next(s for s in report["steps"] if s["sheet"] == "curtailment")
+        self.assertEqual(step["status"], "failed")
+        json_path = self._curtailment_calls(calls)[0]["json_path"]
+        self.assertFalse(json_path.exists(), "失败路径同样要删临时 JSON")
+        self.assertFalse(json_path.parent.exists())
+
+    def test_dry_run_has_no_apply_flag(self):
+        calls: list = []
+        path = _write_book({"site": [SAMPLE_SITE],
+                            "curtailment": [_row("curtailment", analysis="综合1",
+                                                 name="A1", mode="shutdown")]})
+        eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                     out_dir=Path(tempfile.mkdtemp()),
+                     query_rows=_fake_rows(1), runner=self._fake(calls))
+        argv = self._curtailment_calls(calls)[0]["argv"]
+        self.assertNotIn("--apply", argv, "dry-run 不写库")
+        self.assertIn("--json", argv)
+
+    def test_empty_sheet_is_recorded_but_is_not_a_core_container(self):
+        """空 curtailment sheet：进 empty_sheets（用户看得见），但不是核心容器 ⇒ 不拦。"""
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": []})
+        tables, _warnings, base_dirs = eb.parse_workbook(path)
+        self.assertIn("curtailment", tables.empty_sheets)
+        errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+        self.assertEqual(errors, [], errors)
+
+
+class TestLargeParkSection(unittest.TestCase):
+    """2026-11-10：large-park sheet（大风场）接进 Excel 编排器。
+
+    一行=一座综合；列名与 mup_largepark_import 的同名 flag 逐字对应。该接口 argparse
+    **没有 --out-dir**，回滚文本只在 --json 负载的 data.plan.rollback_sql 里——编排器
+    把它原文落成 rollback.sql（本类同时钉住这条接线）。全程 mock，不连库。
+    """
+
+    ROLLBACK = "SET NOCOUNT ON;\nDELETE FROM dbo.Files WHERE Id=N'x';\n"
+
+    def _fake(self, calls: list):
+        def _runner(script, command, work_dir):
+            calls.append({"script": script, "argv": list(command),
+                          "work_dir": Path(work_dir)})
+            Path(work_dir).mkdir(parents=True, exist_ok=True)
+            return {"exit_code": 0, "ok": True,
+                    "message": "大风场尾流配置导入成功（桩）", "code": "ok",
+                    "issues": [], "data": {"plan": {"rollback_sql": self.ROLLBACK}}}
+        return _runner
+
+    def _polygon(self) -> Path:
+        path = Path(tempfile.mkdtemp()) / "park.geojson"
+        path.write_text('{"type": "FeatureCollection", "features": []}', encoding="utf-8")
+        return path
+
+    def test_row_maps_to_same_named_flags(self):
+        calls: list = []
+        polygon = self._polygon()
+        rows = [_row("large-park", analysis="综合1", park_name="场区A", h_mean=110.0,
+                     d_mean=200.0, z0=0.06, h_start=10.0, ibl1=0.1, ibl2=0.35,
+                     thrust_curve="WT6250", polygon_geojson=str(polygon))]
+        path = _write_book({"site": [SAMPLE_SITE], "large-park": rows})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        step_calls = [call for call in calls
+                      if call["script"] == "mup_largepark_import.py"]
+        self.assertEqual(len(step_calls), 1)
+        argv = step_calls[0]["argv"]
+
+        def value(flag: str) -> str:
+            return argv[argv.index(flag) + 1]
+
+        self.assertEqual(value("--analysis"), "综合1")
+        self.assertEqual(value("--park-name"), "场区A")
+        self.assertEqual(value("--h-mean"), "110.0")
+        self.assertEqual(value("--d-mean"), "200.0")
+        self.assertEqual(value("--z0"), "0.06")
+        self.assertEqual(value("--h-start"), "10.0")
+        self.assertEqual(value("--ibl1"), "0.1")
+        self.assertEqual(value("--ibl2"), "0.35")
+        self.assertEqual(value("--thrust-curve"), "WT6250")
+        self.assertEqual(value("--polygon-geojson"), str(polygon))
+        self.assertEqual(value("--db"), "MUPLocalDb_x_verify")
+        self.assertIn("--apply", argv)
+        self.assertIn("--json", argv)
+        self.assertNotIn("--out-dir", argv,
+                         "该接口没有 --out-dir 形参，塞进去会被 argparse 直接拒收")
+        # 回滚面：负载里的 rollback_sql 原文落成 rollback.sql（逐字转发，不拼 SQL）
+        entry = next(item for item in report["rollback_plan"]
+                     if item["sheet"] == "large-park")
+        self.assertTrue(entry["sql_path"], entry)
+        self.assertEqual(Path(entry["sql_path"]).read_text(encoding="utf-8"), self.ROLLBACK)
+        self.assertEqual(report["rollback_gaps"], [])
+        # 写后探针：复合（开关硬判 + Files 软判），按综合作用域问
+        step = next(s for s in report["steps"] if s["sheet"] == "large-park")
+        self.assertEqual(step["status"], "ok")
+        self.assertEqual([hit["probe"] for hit in step["probes"]["output"]],
+                         ["largepark_parameters_rows", "largepark_file_rows"])
+        self.assertEqual({hit["analysis"] for hit in step["probes"]["output"]}, {"综合1"})
+
+    def test_blank_thrust_curve_and_polygon_omit_their_flags(self):
+        calls: list = []
+        rows = [_row("large-park", analysis="综合1", park_name="场区A", h_mean=110.0)]
+        path = _write_book({"site": [SAMPLE_SITE], "large-park": rows})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        argv = [call for call in calls
+                if call["script"] == "mup_largepark_import.py"][0]["argv"]
+        self.assertNotIn("--thrust-curve", argv,
+                         "留空 = 不传该 flag，让写者按综合现有推力曲线解析")
+        self.assertNotIn("--polygon-geojson", argv)
+
+    def test_rerun_same_out_dir_overwrites_stale_rollback(self):
+        """回归：同一 --out-dir 复跑时必须用**本次**负载里的回滚原文。
+
+        out_dir 默认是 `%TEMP%/mup_excel_build/<Excel stem>`，work_dir 是
+        `out_dir/<mode>/large-park-<call_index>`——两次运行会落到同一个目录。旧实现的
+        文件面候选先于 payload 分支，于是第二次复跑读到上一次留下的 rollback.sql，
+        manifest 记到过期撤销面（实测：第二份是 `-- second`，落盘仍是 `-- first`）。
+        """
+        out = Path(tempfile.mkdtemp())
+        for expected in ("-- first\n", "-- second\n"):
+            calls: list = []
+
+            def runner(script, command, work_dir, _expected=expected):
+                calls.append({"script": script, "argv": list(command)})
+                Path(work_dir).mkdir(parents=True, exist_ok=True)
+                return {"exit_code": 0, "ok": True, "message": "桩", "code": "ok",
+                        "issues": [], "data": {"plan": {"rollback_sql": _expected}}}
+
+            rows = [_row("large-park", analysis="综合1", park_name="场区A", h_mean=110.0)]
+            path = _write_book({"site": [SAMPLE_SITE], "large-park": rows})
+            report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True, out_dir=out,
+                                  query_rows=_fake_rows(1), runner=runner)
+            self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+            entry = next(item for item in report["rollback_plan"]
+                         if item["sheet"] == "large-park")
+            self.assertEqual(Path(entry["sql_path"]).read_text(encoding="utf-8"), expected)
+
+    def test_stale_rollback_from_a_previous_run_is_not_reused(self):
+        """回归：负载不带 rollback_sql 时，上一次运行留下的 rollback.sql 不能算数。
+
+        场景（生产同款）：同一个 --out-dir 跑两次。第一次留下 rollback.sql，第二次
+        接口成功但负载里没有撤销面——旧实现会把第一次的文件当成第二次的产物。
+        """
+        out = Path(tempfile.mkdtemp())
+        rows = [_row("large-park", analysis="综合1", park_name="场区A", h_mean=110.0)]
+
+        def first_runner(script, command, work_dir):
+            Path(work_dir).mkdir(parents=True, exist_ok=True)
+            if script == "mup_largepark_import.py":
+                (Path(work_dir) / "rollback.sql").write_text(
+                    "-- stale from a previous run\n", encoding="utf-8")
+            return {"exit_code": 0, "ok": True, "message": "桩", "code": "ok",
+                    "issues": [], "data": {}}
+
+        def second_runner(script, command, work_dir):
+            Path(work_dir).mkdir(parents=True, exist_ok=True)
+            return {"exit_code": 0, "ok": True, "message": "桩", "code": "ok",
+                    "issues": [], "data": {}}
+
+        path = _write_book({"site": [SAMPLE_SITE], "large-park": rows})
+        eb.run_chain(path, "MUPLocalDb_x_verify", apply=True, out_dir=out,
+                     query_rows=_fake_rows(1), runner=first_runner)
+        report = eb.run_chain(_write_book({"site": [SAMPLE_SITE], "large-park": rows}),
+                              "MUPLocalDb_x_verify", apply=True, out_dir=out,
+                              query_rows=_fake_rows(1), runner=second_runner)
+        entry = next(item for item in report["rollback_plan"]
+                     if item["sheet"] == "large-park")
+        self.assertIsNone(entry["sql_path"], entry)
+        self.assertTrue(any("rollback" in gap for gap in report["rollback_gaps"]),
+                        report["rollback_gaps"])
+
+    def _workspace(self) -> Path:
+        """MUP 用户工作区形状：已存在的 local_<用户>_<GUID> 目录。"""
+        path = Path(tempfile.mkdtemp()) / "local_tester_55555555-5555-5555-5555-555555555555"
+        path.mkdir()
+        return path
+
+    def test_mup_vault_root_is_forwarded_to_largepark_only(self):
+        """--mup-vault-root（MUP 用户工作区）只转发给 large-park 的 --vault-root。
+
+        与副本 --vault-root 是两件事：同一次 build_argv 里给齐两个值，weather/terrain
+        拿到的必须是副本那一个，且看不到工作区那一个（weather/terrain 的 argv 形状不变）。
+        """
+        workspace = str(self._workspace())
+        copy_vault = str(Path(tempfile.mkdtemp()) / "copy_vault")
+        row_values = _row("large-park", analysis="综合1", park_name="场区A", h_mean=110.0)
+        park_row = dict(zip(HEADERS["large-park"], row_values))
+
+        argv = eb.build_argv("large-park", [park_row], "MUPLocalDb_x_verify", False,
+                             "样例站", [Path(".")], copy_vault, None,
+                             mup_vault_root=workspace)[0]
+        self.assertEqual(argv[argv.index("--vault-root") + 1], workspace)
+        self.assertEqual(argv.count("--vault-root"), 1)
+        self.assertNotIn(copy_vault, argv, "副本 vault 不能漏进这一步")
+
+        weather_row = dict(zip(HEADERS["weather"], SAMPLE_WEATHER))
+        weather_argv = eb.build_argv("weather", [weather_row], "MUPLocalDb_x_verify", False,
+                                     "样例站", [Path(".")], copy_vault, None,
+                                     mup_vault_root=workspace)[0]
+        self.assertEqual(weather_argv[weather_argv.index("--vault-root") + 1], copy_vault)
+        self.assertNotIn(workspace, weather_argv)
+
+        terrain_row = {"tif": str(Path(tempfile.mkdtemp()) / "dem.tif"), "site": "样例站"}
+        terrain_argv = eb.build_argv("terrain", [terrain_row], "MUPLocalDb_x_verify", False,
+                                     "样例站", [Path(".")], copy_vault, None,
+                                     mup_vault_root=workspace)[0]
+        self.assertEqual(terrain_argv[terrain_argv.index("--vault-root") + 1], copy_vault)
+        self.assertNotIn(workspace, terrain_argv)
+
+        # 接线到 run_chain：值一路穿到真正被调用的 argv（argv 形状其余部分不变）。
+        calls: list = []
+        path = _write_book({"site": [SAMPLE_SITE], "large-park": [row_values]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls),
+                              mup_vault_root=workspace)
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        called = [call for call in calls if call["script"] == "mup_largepark_import.py"][0]
+        self.assertEqual(called["argv"][called["argv"].index("--vault-root") + 1], workspace)
+
+    def test_largepark_has_no_vault_root_when_the_flag_is_absent(self):
+        """不给 --mup-vault-root 就一个字都不加：连副本 --vault-root 也不许隐式转发。"""
+        copy_vault = str(Path(tempfile.mkdtemp()) / "copy_vault")
+        row_values = _row("large-park", analysis="综合1", park_name="场区A", h_mean=110.0)
+        argv = eb.build_argv("large-park", [dict(zip(HEADERS["large-park"], row_values))],
+                             "MUPLocalDb_x_verify", False, "样例站", [Path(".")],
+                             copy_vault, None)[0]
+        self.assertNotIn("--vault-root", argv)
+
+        calls: list = []
+        path = _write_book({"site": [SAMPLE_SITE], "large-park": [row_values]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()), vault_root=copy_vault,
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        called = [call for call in calls if call["script"] == "mup_largepark_import.py"][0]
+        self.assertNotIn("--vault-root", called["argv"])
+        self.assertNotIn(copy_vault, called["argv"])
+
+    def test_main_rejects_a_mup_vault_root_that_is_not_a_workspace(self):
+        """跑链前 fail-closed：非 local_* 或不存在 → EXIT_INPUT，run_chain 一次都不调。"""
+        excel = _write_book({"site": [SAMPLE_SITE]})
+        plain = Path(tempfile.mkdtemp()) / "Program Files" / "Meteodyn"
+        plain.mkdir(parents=True)
+        bogus_values = [str(plain), str(Path(tempfile.mkdtemp()) / "local_gone")]
+        for bogus in bogus_values:
+            with mock.patch.object(eb, "run_chain") as run_chain:
+                code = eb.main(["--excel", str(excel), "--db", "MUPLocalDb_x_verify",
+                                "--mup-vault-root", bogus])
+            self.assertEqual(code, eb.EXIT_INPUT, bogus)
+            run_chain.assert_not_called()
+
+        # 合法工作区照旧往下走（判据不误拒），且转发的是 resolve() 后的绝对路径。
+        report = {"ok": True, "mode": "dry-run", "db": "MUPLocalDb_x_verify",
+                  "excel": str(excel), "warnings": [], "steps": [], "errors": [],
+                  "stopped": None, "rollback_plan": [], "rollback_gaps": []}
+        workspace = self._workspace()
+        with mock.patch.object(eb, "run_chain", return_value=report) as run_chain:
+            code = eb.main(["--excel", str(excel), "--db", "MUPLocalDb_x_verify",
+                            "--mup-vault-root", str(workspace)])
+        self.assertEqual(code, eb.EXIT_OK)
+        self.assertEqual(run_chain.call_args.kwargs["mup_vault_root"],
+                         str(workspace.resolve()))
+
+    def test_unknown_polygon_file_fails_before_any_interface_call(self):
+        calls: list = []
+        rows = [_row("large-park", analysis="综合1", park_name="场区A",
+                     polygon_geojson="Z:/no/such/park.geojson")]
+        path = _write_book({"site": [SAMPLE_SITE], "large-park": rows})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertFalse(report["ok"])
+        self.assertEqual(calls, [], "输入材料缺失是静态错误，接口一次都不该被调")
+        self.assertTrue([text for text in report["errors"] if "polygon-geojson" in text],
+                        report["errors"])
+
+
+class TestNewSectionsNeedTheSiteContainer(unittest.TestCase):
+    """CONTAINER_CONSUMERS 接线：两张新表按综合名解析，综合挂在站点上 ⇒ 站点容器空
+    就按既有 G2 规则 fail-closed，不许 skipped 放行到接口里崩。"""
+
+    def _report(self, sheet: str, rows: list) -> tuple:
+        calls: list = []
+        path = _write_book({"site": [], sheet: rows})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=_ok_runner(calls))
+        return report, calls
+
+    def test_curtailment_rows_block_when_site_container_is_empty(self):
+        report, calls = self._report(
+            "curtailment", [_row("curtailment", analysis="综合1", name="A1")])
+        self.assertFalse(report["ok"])
+        self.assertEqual(calls, [])
+        blob = " ".join(report["errors"])
+        self.assertIn("核心容器", blob)
+        self.assertIn("site", blob)
+
+    def test_largepark_rows_block_when_site_container_is_empty(self):
+        report, calls = self._report(
+            "large-park", [_row("large-park", analysis="综合1", park_name="场区A")])
+        self.assertFalse(report["ok"])
+        self.assertEqual(calls, [])
+        blob = " ".join(report["errors"])
+        self.assertIn("核心容器", blob)
+        self.assertIn("site", blob)
 
 
 class TestNLiteralChannel(unittest.TestCase):

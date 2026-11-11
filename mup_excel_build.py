@@ -3,9 +3,10 @@
 
 定位（2026-11-05 config-form survey §3.2①②③⑤ + zcode 蓝图 §3.2/§3.3）
 --------------------------------------------------------------
-用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有 9 接口 CLI**（外加第 10
-步 export_result 离线导出专用通道，见下方 sheet 映射说明）→ 每步用 chain_manifest 的
-readyProbe/outputProbe 做就绪闸 → 汇总 manifest。
+用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有接口 CLI**（12 步：10 个
+接口步 + curtailment/large-park 两个综合作用域步，末步 export_result 走离线导出专用
+通道，见下方 sheet 映射说明）→ 每步用 chain_manifest 的 readyProbe/outputProbe 做
+就绪闸 → 汇总 manifest。
 
 三条铁律（编排器自身的红线，先于各接口闸门）：
   · **零自写 SQL**：编排器对库的读只有 `mup_section_readiness` 的只读探针
@@ -58,6 +59,20 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
                                      交给预检 owner，owner 侧的依赖/降级语义零改动。）
   cfd       → mup_cfd_import        （CFD 对象+参数快照；绝不发送计算）
   synthesis → mup_synthesis_import  （--seed 首种子表单直建）
+  curtailment → mup_turbine_import  （--curtailment-json 分支，2026-11-10 接入）：
+                一**行**=一条限功率规则（语义与接口一致：同一综合多行=多条规则，规则序=行序
+                ⇒ 优先级缺省即行序）。接口吃的是**一个 JSON 文件**而不是逐行 flag，所以
+                转译分两步：先按 analysis 分组（首次出现序），每组写一份临时 JSON
+                （tempfile，UTF-8/ensure_ascii=False），再把该临时文件路径交给
+                `--curtailment-json`；`--apply` 仍由编排器统一控制（sheet 里没有 apply 列）。
+  large-park → mup_largepark_import（2026-11-10 接入）：一**行**=一座综合的大风场配置，
+                列名与接口 flag 同名（下划线→连字符直译）。该接口的 argparse **没有
+                --out-dir 形参**（计划 SQL/回滚 SQL 只在 --json 负载里返回），所以编排器
+                这一步不硬塞 --out-dir，而是把负载里的 rollback_sql **原文**落成
+                work_dir/rollback.sql（见 _rollback_artifact 的 payload 分支），级联回滚
+                仍有撤销面。Files.Path 由 MUP 在它自己的 local_<用户>_<GUID> 用户工作区
+                下解析，所以只有这一步转发 `--mup-vault-root` → 它的 `--vault-root`；
+                副本 `--vault-root` 不进来（weather/terrain-tif 的 argv 逐字不受影响）。
   export_result → 专用分支（2026-11-08 数据层接入，CHAIN 第 10 步）：不走 _run_interface
                 ——没有接口脚本，执行通道是 mup_offline_export.export_case 从 Vault 的
                 {CaseGUID}_synthesis_{n}.wrp 离线产五件套+manifest（只读 Vault/LocalDB，
@@ -73,12 +88,14 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import mup_largepark_import as lp  # --mup-vault-root 判据的 owner 是写者的 looks_like_workspace
 import mup_section_readiness as sr
 import mup_weather_import as mw  # G3 回滚执行通道：接口自己也用 mw._run_sql 跑 rollback.sql
 from mup_weather_import import apply_ok, is_prod_db  # 生产库/白名单守卫的唯一口径
@@ -92,7 +109,9 @@ MANIFEST_PATH = BASE_DIR / "chain_manifest.json"
 #     契约的板块在 chain_manifest 的 `sections`，数据层独有的 `mapping` 在
 #     `excelOnlySections`，装载时并回内存副本（见 _load_manifest）。
 #   · 仍允许 None：表示「manifest 里没有这个板块」，此时不做板块预检、探针名直接
-#     取 PROBES 键（owner 仍是 mup_section_readiness，不新增抽象）。今天没有这种步。
+#     取 PROBES 键（owner 仍是 mup_section_readiness，不新增抽象）。2026-11-10 起
+#     curtailment / large-park 两步就取 None（数据层独有、GUI 无绑定键，且本轮不改
+#     chain_manifest 数据文件），见 CHAIN 里那两行上的注释。
 CHAIN: list[tuple[str, Optional[str], str]] = [
     # (sheet, manifest 板块键(或 None), 该步写后 outputProbe 探针名)
     # P3-3 板块归属裁定：Projects 行（工程容器）与 Sites/Cases 行是同一 GUI「创建一个
@@ -106,6 +125,17 @@ CHAIN: list[tuple[str, Optional[str], str]] = [
     ("mapping", "mapping", "mapping_element_rows"),
     ("cfd", "cfd", "cfd_object_rows"),
     ("synthesis", "comprehensive", "synthesis_seed_rows"),
+    # 2026-11-10 接入：两个**综合作用域**步（挂站点上的综合，不挂站点本身）。
+    #   · section=None：chain_manifest 是数据文件，本轮不改它；这两个板块没有 GUI 绑定
+    #     键（GUI 的 section 白名单里没有它们，写进 sections 会被 mup_input_contract 判
+    #     致命）。None 的既有语义正是「manifest 里没有这个板块」⇒ 不做板块预检、探针名
+    #     直接取 PROBES 键（owner 仍归 mup_section_readiness），不新增抽象。
+    #   · 第三列是写后 outputProbe：两条新探针都是 params 驱动（按行上的 analysis 定位），
+    #     见 mup_section_readiness.PROBES 里 curtailment_constraint_rows /
+    #     largepark_wake_rows 的 boundary。大风场那条是复合探针（开关项硬判 + Files 项
+    #     soft）。这两步排在 synthesis 之后：它们都要求综合（WRAAnalysis）已在库里存在。
+    ("curtailment", None, "curtailment_constraint_rows"),
+    ("large-park", None, "largepark_wake_rows"),
     # 2026-11-08 数据层接入：离线导出步。它不走 INTERFACE_SCRIPTS/_run_interface（没有
     # 接口脚本；执行通道 = mup_offline_export.export_case，只读 Vault/LocalDB、无库写 ⇒
     # 无 rollback.sql，rollback_plan 里记 no_db_writes 段），run_chain 里专用分支处理。
@@ -144,6 +174,12 @@ CONTAINER_CONSUMERS: dict[str, tuple[str, ...]] = {
     "mapping": ("site",),
     "cfd": ("site",),
     "synthesis": ("site",),
+    # 这两个板块按**综合名**解析目标（WRAAnalysis 挂在 Case/Site 下），接口自己也按综合名
+    # 反查站点——所以站点容器不在场时它们和 synthesis 一样是真崩点，按行拦（CONTAINER_CONSUMERS
+    # 的唯一判据：这一行落地需不需要站点容器已建）。它们没有 site 列：站点走 default_site /
+    # 接口的「唯一站点」解析，容器判据只看「site sheet 在不在场且有没有数据行」。
+    "curtailment": ("site",),
+    "large-park": ("site",),
     # export_result 不吃站点容器：site 列是 Vault 身份链的解析令牌（生产 LocalDB 只
     # SELECT + Vault 扫描），与 --db 副本库里有没有这个站点无关——导出输入来自 Vault。
     "export-result": (),
@@ -231,6 +267,8 @@ ELEMENT_COLUMNS = {
     "vp-hmin": _col("float"), "vp-hmax": _col("float"), "vp-step": _col("float"),
     "referential": _col("str"),
     "allow-unverified-result-point": _col("bool", note="kind=result 必须为 true（结果点判别值未经 MUP 验收）"),
+    "pcm": _col("bool", note="为 mast/turbine 写入 Elements.PersistentComputationModel（零综合首种子必开）"),
+    "ground-elevation": _col("float", note="地面高程 m（pcm=true 时每个 mast/turbine 必填）"),
 }
 
 MAPPING_COLUMNS = {
@@ -282,6 +320,60 @@ SYNTHESIS_COLUMNS = {
     "wind-turbine-type": _col("str"),
 }
 
+# curtailment（2026-11-10 接入）：一行=一条限功率规则。列名照抄 --curtailment-json
+# 的 payload 键（analysis/bind_elements/rules[].*），condition 子对象的四个键平铺成
+# 四列（datasense/operator/value_min/value_max）——Excel 里没有嵌套，接口侧按 group 重建。
+# 规则语义（各模式对 power_value 的要求、Between 必须 value_max、logic 只能 none/and/or…）
+# 的 owner 是写者 mup_turbine_import.CurtailmentRule.validate：编排器不复刻第二套判定，
+# 只做「必填在不在」「分组怎么切」「临时 JSON 怎么落/清」三件事（判据只在产生它的边界判一次）。
+# 空单元格 = 该键不写进 payload，由写者按自身缺省（priority=行序+1、datasense=wind_speed、
+# operator=greater_than、logic=none）兜底——缺省值同样归写者所有。
+CURTAILMENT_COLUMNS = {
+    "analysis": _col("str", required=True,
+                     note="目标综合名/序号/Id（写者按 WRAAnalysis.Name 解析）；同名的连续行=同一份规则集"),
+    "name": _col("str", required=True, note="规则名（CurtailmentConstraints.Name）"),
+    "priority": _col("int", note="规则优先级；留空=写者按行序（第 n 行 → n）"),
+    "type": _col("str", note="CurtailmentType：wind/grid/noise/environmental/other（或 0..4）；留空=wind"),
+    "mode": _col("str", note="操作模式：shutdown/power_limit/power_factor/new_curve（或 0..3）；留空=shutdown"),
+    # 列名带连字符 = parse_workbook 归一后的键（_norm_header：下划线→连字符，Excel 里
+    # 写 power_value / power-value 都落到同一个键）；payload 里的键由 build_argv 还原成
+    # 接口的下划线形状（power_value 等），两侧形状各自属于各自的 owner。
+    "power-value": _col("float", note="power_limit 填 kW；power_factor 填比例（0<x≤1）"),
+    "new-curve-mode": _col("str", note="仅 mode=new_curve 需要"),
+    "logic": _col("str", note="none/and/or（条件树形状）；留空=none"),
+    "datasense": _col("str", note="触发量：wind_speed/ambient_ti/temperature/...；留空=wind_speed"),
+    "operator": _col("str", note="比较符：greater_than/between/...；留空=greater_than"),
+    "value-min": _col("float", note="条件阈值（between 的下界）"),
+    "value-max": _col("float", note="between/not_between 的上界"),
+    "description": _col("str"),
+}
+
+# large-park（2026-11-10 接入）：一行=一座综合的大风场配置。列名与 mup_largepark_import
+# 的 argparse 名逐字对应（下划线→连字符直译，不经任何改名表）；同一个 flag 面里没有的
+# 东西（--data-root 是本机安装路径、--vault-root 是 MUP 用户工作区、--apply/--db/--json
+# 归命令行）都不进 schema。
+# **不要把编排器的 --vault-root 转发给 large-park**：那是副本 vault（weather/terrain 的
+# 输入源），而 Files.Path 由 MUP 在它自己的 local_<用户>_<GUID> 工作区下解析；写进副本
+# vault 的场区文件编辑器读不到。这条决策不变，只是另开一个**不同名**的全局参数
+# `--mup-vault-root`（MUP 用户工作区）转发成这步的 `--vault-root`；不给就不转发，写者
+# 自行推断，多工作区机器上它照旧 fail-closed 要求人工指定。
+# 两个名字必须各管各的：复用同名参数会把副本 vault 当工作区送进这一步。
+# 多边形校验（单个 Polygon、≥4 点、首尾闭合、平面投影米制坐标）的 owner 是写者
+# （mup_largepark_import 的 GeoJSON 校验），编排器只核「文件在不在」。
+LARGEPARK_COLUMNS = {
+    "analysis": _col("str", required=True,
+                     note="目标综合名/序号/Id（写者按 WRAAnalysis.Name/SynthesisNumber 解析）"),
+    "park-name": _col("str", note="场区名（WRAAnalysisLargeParkConfiguration）"),
+    "h-mean": _col("float", note="平均轮毂高度 m"),
+    "d-mean": _col("float", note="平均风轮直径 m"),
+    "z0": _col("float", note="中尺度粗糙度 z0 m"),
+    "h-start": _col("float", note="IBL 起始高度 m"),
+    "ibl1": _col("float"), "ibl2": _col("float"),
+    "thrust-curve": _col("str", note="推力曲线选择器（WTTypeCurve GUID/机型/版本）；留空=不传该 flag，"
+                                     "由写者按综合现有推力曲线解析"),
+    "polygon-geojson": _col("path", note="场区多边形 GeoJSON（站点平面投影米制坐标，首尾闭合单个 Polygon）"),
+}
+
 # export_result（2026-11-08 数据层接入）：离线导出步，不调接口脚本（执行分支见
 # _run_export_result_step）。列名对齐 mup_offline_export.export_case 的形参面。
 # 行语义：只能指向 Vault 里已有真实计算产物（{CaseGUID}_synthesis_{n}.wrp）的项目——
@@ -305,6 +397,9 @@ SHEET_COLUMNS: dict[str, dict[str, dict]] = {
     "project": PROJECT_COLUMNS, "site": SITE_COLUMNS, "terrain": TERRAIN_COLUMNS,
     "weather": WEATHER_COLUMNS, "turbine": TURBINE_COLUMNS, "element": ELEMENT_COLUMNS,
     "mapping": MAPPING_COLUMNS, "cfd": CFD_COLUMNS, "synthesis": SYNTHESIS_COLUMNS,
+    # sheet 键带连字符：Excel 里叫 large_park / large-park 都归一到 "large-park"
+    # （_norm_header 下划线→连字符；curtailment 无分隔符，两种写法本就同一个键）。
+    "curtailment": CURTAILMENT_COLUMNS, "large-park": LARGEPARK_COLUMNS,
     # sheet 键带连字符：parse_workbook 用 _norm_header 归一 sheet 名（下划线→连字符），
     # Excel 里叫 export_result / export-result 都会归一到这里；manifest 板块键仍是下划线。
     "export-result": EXPORT_COLUMNS,
@@ -662,6 +757,11 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("kind") == "result" and not row.get("allow-unverified-result-point"):
             errors.append("{} kind=result 需要 allow-unverified-result-point=true"
                           "（结果点判别值 MTDElementPoint 属推断，显式确认后才可写）".format(where))
+        if row.get("pcm"):
+            if row.get("kind") == "result":
+                errors.append("{} kind=result 不支持 pcm=true（结果点无计算点模型）".format(where))
+            elif row.get("ground-elevation") is None:
+                errors.append("{} pcm=true 时每个 mast/turbine 必须填写 ground-elevation（地面高程）".format(where))
 
     for row in tables.get("mapping", []):
         where = "mapping 第 {} 行".format(row["_row"])
@@ -698,6 +798,37 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("wind-turbine-type") and row["wind-turbine-type"] not in turbine_names:
             warnings.append("{} wind-turbine-type={!r} 不在 turbine sheet（库内已有该机型可忽略）"
                             .format(where, row["wind-turbine-type"]))
+
+    # --- 综合作用域的两张 sheet（2026-11-10） -------------------------------------
+    # 规则/参数语义（模式与 power_value 的搭配、Between 要 value_max、GeoJSON 的 Polygon
+    # 形状与坐标系）owner 全在写者侧（mup_turbine_import.CurtailmentRule.validate、
+    # mup_largepark_import 的 GeoJSON 校验）：编排器再判一遍就是第二套判据，两处漂移时
+    # 谁都不该是权威。这里只补两条编排器独有的判据——
+    #   ① 分组可读性：同一 analysis 的行被别的综合行隔开时，分组仍按首次出现序合并
+    #      （规则序=行序，优先级缺省即序号），但那种写法几乎总是不小心的，如实告警；
+    #   ② GeoJSON 是输入材料：文件不在，接口必失败，早报到文件面（_resolve_check_path 口径）。
+    curtailment_rows = tables.get("curtailment", [])
+    blocks: dict[str, list[int]] = {}
+    previous: Optional[str] = None
+    for row in curtailment_rows:
+        name = str(row.get("analysis") or "").strip()
+        if not name:
+            continue
+        if name != previous:
+            blocks.setdefault(name, []).append(row["_row"])
+            previous = name
+    for name, starts in blocks.items():
+        if len(starts) > 1:
+            warnings.append("curtailment：analysis={!r} 的行被别的综合行隔开（第 {} 行各起一段）"
+                            "——分组按 analysis 首次出现序合并、规则序仍按行序，优先级缺省取序号；"
+                            "若这不是本意，请把同一综合的行排在一起"
+                            .format(name, "、".join(str(start) for start in starts)))
+
+    for row in tables.get("large-park", []):
+        where = "large-park 第 {} 行".format(row["_row"])
+        if row.get("polygon-geojson"):
+            _resolve_check_path("polygon-geojson", row["polygon-geojson"], row, base_dirs,
+                                errors, where)
 
     for row in tables.get("export-result", []):
         where = "export_result 第 {} 行".format(row["_row"])
@@ -786,10 +917,71 @@ def _flag_bool(argv: list[str], name: str, value: Any) -> None:
         argv.append("--" + name)
 
 
+def curtailment_payloads(rows: list[dict]) -> list[dict]:
+    """curtailment 行 → 每座综合一份 `--curtailment-json` payload（一份 = 一次调用）。
+
+    分组键是 analysis，序=首次出现序：同一综合的多行合成一组（一行=一条规则，规则序
+    就是行序 ⇒ 优先级缺省即序号，正是接口的语义），不同综合各成一组、各调一次。
+    空单元格**不写进 payload**，让写者按自己的缺省兜底（priority=行序+1、datasense=
+    wind_speed、operator=greater_than、logic=none）——缺省值归写者所有，编排器不复制。
+    `bind_elements` 固定 "all"：Excel 面没有这一列（任务口径里它不属于 sheet 列），
+    而 payload 要求它显式在场（接口缺省也是 all，这里写出来只是把意图固定）。
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(str(row.get("analysis") or "").strip(), []).append(row)
+    payloads: list[dict] = []
+    for analysis, group in groups.items():
+        rules: list[dict] = []
+        for row in group:
+            rule: dict[str, Any] = {"name": str(row.get("name") or "").strip()}
+            # 表格列名是连字符形（解析后归一），payload 的键是接口的下划线形：
+            # 只在这里做一次形状还原，别让两种形状往上下游继续传。
+            for column in ("priority", "type", "mode", "power-value", "new-curve-mode",
+                           "logic", "description"):
+                if row.get(column) is not None:
+                    rule[column.replace("-", "_")] = row[column]
+            condition = {column.replace("-", "_"): row[column] for column in
+                         ("datasense", "operator", "value-min", "value-max")
+                         if row.get(column) is not None}
+            if condition:
+                rule["condition"] = condition
+            rules.append(rule)
+        payloads.append({"analysis": analysis, "bind_elements": "all", "rules": rules})
+    return payloads
+
+
+def _write_curtailment_json(payload: dict, directory: Optional[Path]) -> Path:
+    """把一份规则集写成临时 JSON（tempfile，UTF-8，ensure_ascii=False）。
+
+    落点由调用方给：run_chain 每个 curtailment step 开一个 tempfile.mkdtemp，
+    finally 里整目录删掉（临时文件的生命周期归它的 owner，不靠 GC）。调用方不给时
+    自己开临时目录——那种调用面（只看 argv 形状）不清理，属测试/探查用法。
+    """
+    if directory is None:
+        directory = tempfile.mkdtemp(prefix="mup_curtailment_")
+    base = Path(directory)
+    base.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="curtailment-",
+                                         dir=str(base), delete=False, encoding="utf-8")
+    with handle as stream:
+        json.dump(payload, stream, ensure_ascii=False, indent=2)
+    return Path(handle.name)
+
+
 def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                default_site: Optional[str], base_dirs: list[Path],
-               vault_root: Optional[str], mup_dir: Optional[str]) -> list[list[str]]:
-    """sheet 数据行 → 若干条 CLI argv（element 按调用参数分组，其余每行一条）。"""
+               vault_root: Optional[str], mup_dir: Optional[str],
+               payload_dir: Optional[Path] = None,
+               mup_vault_root: Optional[str] = None) -> list[list[str]]:
+    """sheet 数据行 → 若干条 CLI argv（element 按调用参数分组，其余每行一条）。
+
+    `payload_dir`：只给「接口吃文件而不是 flag」的 sheet（今天= curtailment）用；临时
+    JSON 落在这里，生命周期由调用方（run_chain）持有并在 finally 删除。
+    `mup_vault_root`：MUP 用户工作区（`local_<用户>_<GUID>`，来自 `--mup-vault-root`），
+    **只在 large-park 分支**转发成该接口的 `--vault-root`。与副本 vault `vault_root` 无关：
+    weather/terrain-tif 的 argv 逐字不变（那两步的 owner 是副本 vault）。
+    """
     calls: list[list[str]] = []
 
     def _site_of(row: dict) -> Optional[str]:
@@ -895,7 +1087,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             calls.append(argv)
 
     elif sheet == "element":
-        # 同 (site,case,config,vp-*,referential,allow-*) 的行合并进一次调用
+        # 同 (site,case,config,vp-*,referential,allow-*,pcm) 的行合并进一次调用
         # （--mast/--turbine/--result 是 append 参数）。
         groups: dict[tuple, dict] = {}
         order: list[tuple] = []
@@ -903,13 +1095,14 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             site = _site_of(row)
             key = (site, row.get("case"), row.get("config"),
                    row.get("vp-hmin"), row.get("vp-hmax"), row.get("vp-step"),
-                   row.get("referential"), bool(row.get("allow-unverified-result-point")))
+                   row.get("referential"), bool(row.get("allow-unverified-result-point")),
+                   bool(row.get("pcm")))
             if key not in groups:
                 groups[key] = {"rows": []}
                 order.append(key)
             groups[key]["rows"].append(row)
         for key in order:
-            site, case, config, hmin, hmax, step, referential, allow_result = key
+            site, case, config, hmin, hmax, step, referential, allow_result, has_pcm = key
             argv: list[str] = []
             if site:
                 _flag(argv, "site", site)
@@ -929,6 +1122,15 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             for name, value in (("vp-hmin", hmin), ("vp-hmax", hmax), ("vp-step", step)):
                 _flag(argv, name, value)
             _flag_bool(argv, "allow-unverified-result-point", allow_result)
+            if has_pcm:
+                argv.append("--pcm")
+                for row in groups[key]["rows"]:
+                    if row["kind"] in ("mast", "turbine"):
+                        ge = row.get("ground-elevation")
+                        if ge is not None:
+                            argv.extend(["--ground-elevation", "{}={}".format(row["label"], _fmt_num(ge))])
+                        else:
+                            raise BuildError("element 第 {} 行 pcm=true 必须给 ground-elevation".format(row["_row"]))
             calls.append(argv)
 
     elif sheet == "mapping":
@@ -1003,6 +1205,32 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "wind-turbine-type", row.get("wind-turbine-type"))
             calls.append(argv)
 
+    elif sheet == "curtailment":
+        # 接口吃的是**一个 JSON 文件**（--curtailment-json）而不是逐行 flag：按 analysis
+        # 分组，每组写一份临时 JSON、调一次。临时文件的清理归 run_chain（payload_dir 的
+        # owner），这里只负责落盘 + 把路径接进 argv。
+        for payload in curtailment_payloads(rows):
+            path = _write_curtailment_json(payload, payload_dir)
+            calls.append(["--curtailment-json", str(path)])
+
+    elif sheet == "large-park":
+        # 一行=一座综合的大风场配置；列名与接口 flag 逐字同名（下划线→连字符），空单元格
+        # 不传该 flag（thrust_curve 留空就是不传 --thrust-curve，让写者按综合现有曲线解析）。
+        for row in rows:
+            argv: list[str] = []
+            _flag(argv, "analysis", row.get("analysis"))
+            # 列名（解析后归一）= flag 名，逐个直译，不改名也不补默认值——缺省由接口
+            # 自己的 argparse default 兜（h-mean=100.0 等），编排器不复制一套默认。
+            for column in ("park-name", "h-mean", "d-mean", "z0", "h-start",
+                           "ibl1", "ibl2", "thrust-curve"):
+                _flag(argv, column, row.get(column))
+            _flag(argv, "polygon-geojson", _path(row, "polygon-geojson"))
+            # 只有这一步吃 MUP 用户工作区：Files.Path 由 MUP 在 local_* 下解析，副本
+            # vault（weather/terrain 的输入源）写进去编辑器读不到。值为空就是「不转发」，
+            # 由写者按 --data-root 自行推断（多工作区时它 fail-closed 要求人工指定）。
+            _flag(argv, "vault-root", mup_vault_root)
+            calls.append(argv)
+
     else:  # pragma: no cover - SHEET_ORDER 约束
         raise BuildError("未知 sheet {}".format(sheet))
     return calls
@@ -1020,7 +1248,17 @@ INTERFACE_SCRIPTS = {
     "mapping": "mup_mapping_import.py",
     "cfd": "mup_cfd_import.py",
     "synthesis": "mup_synthesis_import.py",
+    # 2026-11-10：限功率复用 mup_turbine_import 的 --curtailment-json 分支（原
+    # mup_curtailment_import.py 已删除，勿复活）；大风场是独立脚本。
+    "curtailment": "mup_turbine_import.py",
+    "large-park": "mup_largepark_import.py",
 }
+
+# 这些 sheet 的接口 argparse 面**没有 --out-dir**（mup_largepark_import 只收 --data-root /
+# --vault-root，计划 SQL / 回滚 SQL 由 --json 负载返回）。编排器不硬塞对方会拒收的 flag（"unrecognized
+# arguments" 会让整步 exit 2），这步的 rollback.sql 由 _rollback_artifact 从负载里的
+# rollback_sql 原文落盘——逐字转发接口自己的文本，编排器不拼一条 SQL。
+NO_OUT_DIR_SHEETS = {"large-park"}
 
 
 # 探针 SQL 里的非 ASCII 无 N 前缀字面量（sqlcmd 通道 varchar 丢码，见 _n_prefix_literals）
@@ -1114,6 +1352,35 @@ def _probe_sites(output_probe: str, sheet: str, rows: list[dict],
     return sites or [default_site]
 
 
+# 探针作用域是「综合」而不是「站点」的 sheet（2026-11-10）：这两个接口按综合名写库
+# （WRAAnalysis 挂在 Case 下），行上没有 site 列，写后探针按行上的 analysis 逐个问。
+# 判据不写在 sheet→探针的映射表里也不许猜：探针自己在 PROBES 里声明 params_required
+# （scope="params"），这里只是把行上的 analysis 喂给它。
+ANALYSIS_SCOPED_SHEETS = ("curtailment", "large-park")
+
+
+def _probe_targets(output_probe: str, sheet: str, rows: list[dict],
+                   default_site: Optional[str]) -> list[tuple[Optional[str], Optional[dict]]]:
+    """写后探针的 (站点, params) 目标清单。
+
+    · 综合作用域 sheet（curtailment / large-park）→ 每座综合一条 (None, {"analysis": 名})，
+      序=首次出现序（与调用序同构，报告读起来按行序）；
+    · 其余 → 沿用 G1 的站点口径（_probe_sites），params=None。
+    """
+    if sheet in ANALYSIS_SCOPED_SHEETS:
+        names = list(dict.fromkeys(str(row.get("analysis") or "").strip()
+                                   for row in rows if row.get("analysis")))
+        return [(None, {"analysis": name}) for name in names]
+    return [(site, None) for site in _probe_sites(output_probe, sheet, rows, default_site)]
+
+
+def _probe_label(site: Optional[str], params: Optional[dict]) -> str:
+    """探针命中项在报告里的作用域标签（综合作用域报综合名，站点作用域报站点名）。"""
+    if params and params.get("analysis"):
+        return "综合:{}".format(params["analysis"])
+    return str(site)
+
+
 def _load_manifest() -> dict:
     """装载 chain_manifest，并把 `excelOnlySections` 并回 sections 的内存副本。
 
@@ -1199,32 +1466,145 @@ def _reask_blocking_at_real_sites(manifest: dict, chain_keys: list[str], db: str
     return kept, extra
 
 
-def _rollback_artifact(result: dict, work_dir: Path) -> tuple[Optional[str], Optional[dict]]:
+def _downgrade_seed_pcm_blocking(tables: dict, blocking: list[dict],
+                                 advisories: list[dict],
+                                 default_site: Optional[str] = None,
+                                 probe_site: Optional[str] = None
+                                 ) -> tuple[list[dict], list[dict]]:
+    """将「声明了 PCM 键源的零综合 seed 新站」的 synthesis_seed_rows blocking 降级为提示。
+
+    有界规则（三条件缺一不可，否则保持原 blocking fail-closed）：
+      1. synthesis 行 seed=true；
+      2. 该 synthesis 行的 site/case 是本次工作簿 element 行覆盖的新站（created sites）；
+      3. 该站全部 mast/turbine 元素行都声明 pcm=true 且有 ground-elevation（且至少有 1 个元素）。
+    站点边界约束（P1-4）：
+      若提供了 probe_site（或回退 default_site），非本链 seed+PCM 站点直接返回原 blocking。
+    """
+    if not blocking:
+        return blocking, advisories
+
+    created_sites = {str(row.get("name") or "").strip()
+                     for row in tables.get("site") or [] if row.get("name")}
+    element_rows = tables.get("element") or []
+
+    seed_pcm_sites: set[str] = set()
+    for row in tables.get("synthesis") or []:
+        if not row.get("seed"):
+            continue
+        site = str(row.get("site") or default_site or "").strip()
+        if not site or site not in created_sites:
+            continue
+        site_elements = [r for r in element_rows
+                         if str(r.get("site") or default_site or "").strip() == site]
+        mast_turbines = [r for r in site_elements if r.get("kind") in ("mast", "turbine")]
+        if not mast_turbines:
+            continue
+        all_pcm = all(bool(r.get("pcm")) and r.get("ground-elevation") is not None
+                      for r in mast_turbines)
+        if all_pcm:
+            seed_pcm_sites.add(site)
+
+    if not seed_pcm_sites:
+        return blocking, advisories
+
+    target_site = str(probe_site or default_site or "").strip()
+    if not target_site or target_site not in seed_pcm_sites:
+        return blocking, advisories
+
+    kept: list[dict] = []
+    extra: list[dict] = list(advisories)
+    for item in blocking:
+        probe = str(item.get("probe") or "")
+        section = str(item.get("section") or "")
+        if probe == "synthesis_seed_rows" and section == "comprehensive":
+            extra.append({
+                "section": section,
+                "kind": "seed_pcm_downgrade",
+                "probe": probe,
+                "site": target_site,
+                "message": (
+                    "零综合 seed 将走 PCM 键源（本工作簿新站「{}」已声明 element pcm=true 与地面高程），"
+                    "synthesis_seed_rows 由 blocking 降级为提示，由写者最终 fail-closed"
+                    .format(target_site)
+                ),
+            })
+        else:
+            kept.append(item)
+    return kept, extra
+
+
+def _file_stamp(path: Path) -> Optional[tuple[int, int]]:
+    """文件的 (mtime_ns, size)；不存在/不可读 → None。
+
+    用于区分「这一次调用写的 rollback.sql」和「上一次运行留在同一目录里的」。
+    比 mtime 与墙钟阈值比较可靠：文件系统时间戳的精度可能比 `time.time()` 粗，
+    实测同一调用内写入的文件也可能比调用开始时刻再早零点几毫秒。
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _rollback_artifact(result: dict, work_dir: Path,
+                       previous_rollback: Optional[tuple[int, int]] = None
+                       ) -> tuple[Optional[str], Optional[dict]]:
     """一次接口调用留下了什么回滚产物（G3：manifest 必须把每步路径记全）。
 
     接口负载里 `data.rollback` 的形状本来就不统一，这里一次收口：
+      · 负载自带 `data.plan.rollback_sql` 原文（large-park：该接口没有 --out-dir
+        形参）→ **最先**处理：原文逐字落成 work_dir/rollback.sql 并返回。必须先于
+        文件面候选，否则同一 out_dir 复跑时会命中上一次留下的旧 rollback.sql，
+        manifest 就记到了过期撤销面（实测：第二份 payload 是 `-- second`，落盘仍
+        是 `-- first`）；
       · 字符串路径（terrain/weather/element/mapping/cfd/synthesis 成功态）→ 直接用；
       · dict（写后校验失败、接口自己已经执行过 rollback）→ 记 auto_rollback，
         路径另从 out_dir/rollback.sql 取；
       · 缺失（project/site 两个接口的成功负载只报 out_dir）→ 按接口约定
         「rollback.sql 就落在 --out-dir 里」兜底推导，再退一步用编排器自己给的
-        work_dir。两处都不存在 → 返回 None，调用方把这一步如实记进 rollback_gaps，不静默。
+        work_dir；
+      · 文件面候选按 `previous_rollback` 过滤：out_dir/work_dir 会在同 stem 的两次运行
+        之间复用。调用方在调用**前**用 `_file_stamp` 取一次 work_dir/rollback.sql 的
+        (mtime_ns, size)，调用后若文件戳一字未变，就说明它是上一次运行留下的，
+        不是这次调用的产物（`None` = 调用前文件不存在 → 现在的文件必然是新的）。
+        全都没有 → 返回 None，调用方把这一步如实记进 rollback_gaps，不静默。
     """
     data = result.get("data") or {}
     auto: Optional[dict] = None
     raw = data.get("rollback")
-    candidates: list[Path] = []
     if isinstance(raw, dict):
         auto = raw
-    elif isinstance(raw, str) and raw.strip():
+
+    plan = data.get("plan")
+    text = plan.get("rollback_sql") if isinstance(plan, dict) else None
+    if isinstance(text, str) and text.strip():
+        target = Path(work_dir) / "rollback.sql"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # 无条件覆盖：这个目录只保留**这次**调用的撤销面。
+            target.write_text(text, encoding="utf-8")
+        except OSError:  # pragma: no cover - 落盘失败：调用方照旧记 gap，不静默成功
+            return None, auto
+        return str(target), auto
+
+    work_rollback = Path(work_dir) / "rollback.sql"
+    candidates: list[Path] = []
+    if isinstance(raw, str) and raw.strip():
         candidates.append(Path(raw.strip()))
     if data.get("out_dir"):
         candidates.append(Path(str(data["out_dir"])) / "rollback.sql")
-    candidates.append(Path(work_dir) / "rollback.sql")
+    candidates.append(work_rollback)
     for candidate in candidates:
         try:
-            if candidate.is_file():
-                return str(candidate), auto
+            if not candidate.is_file():
+                continue
+            # 「调用前就存在且一字未变」= 上一次运行的产物，不算这次调用的撤销面。
+            # 只对编排器自己的 work_dir 面做这个判断：raw 路径是接口本次返回的。
+            if (candidate == work_rollback and previous_rollback is not None
+                    and _file_stamp(candidate) == previous_rollback):
+                continue
+            return str(candidate), auto
         except OSError:  # pragma: no cover - 路径非法/网络盘抖动，如实当成没找到
             continue
     return None, auto
@@ -1474,19 +1854,64 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
     return rollback_entries
 
 
+def _recover_interrupted_artifact(in_flight: dict) -> tuple[Optional[str], Optional[str]]:
+    """从被打断调用的 work_dir 恢复撤销面，返回 (rollback_sql_path, file_path)。
+
+    两条来源：
+      · large-park 写者的 `--journal-path` 日志（写库/写盘**之前**落盘）：取其中
+        rollback_sql 原文落到 work_dir/rollback.sql，并记下目标文件路径；
+      · 接口自己先写 rollback.sql 再干活的情形：文件戳相对调用前发生变化才算本次产物。
+    用文件戳而不是墙钟，理由同 `_file_stamp` 的 docstring（out_dir 会在同 stem 的
+    多次运行间复用，旧文件不能当成本次撤销面）。
+    """
+    work_dir = Path(in_flight["work_dir"])
+    sql_path: Optional[str] = None
+    file_path: Optional[str] = None
+
+    journal = work_dir / "largepark_plan.json"
+    stamp = _file_stamp(journal)
+    if (in_flight.get("sheet") == "large-park" and stamp is not None
+            and stamp != in_flight.get("prior_journal")):
+        try:
+            payload = json.loads(journal.read_text(encoding="utf-8"))
+            plan = ((payload.get("data") or {}).get("plan") or {})
+            text = plan.get("rollback_sql")
+            if isinstance(text, str) and text.strip():
+                target = work_dir / "rollback.sql"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+                sql_path = str(target)
+            file_plan = plan.get("file_plan") or {}
+            if file_plan.get("target_path"):
+                file_path = str(file_plan["target_path"])
+        except (OSError, ValueError):
+            # 日志损坏：不猜内容，交给调用方按「无撤销面」如实报告。
+            pass
+
+    if sql_path is None:
+        candidate = work_dir / "rollback.sql"
+        stamp = _file_stamp(candidate)
+        if stamp is not None and stamp != in_flight.get("prior_rollback"):
+            sql_path = str(candidate)
+    return sql_path, file_path
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
               runner: Optional[Callable] = None,
               export_runner: Optional[Callable] = None,
               case_resolver: Optional[Callable] = None,
-              allow_production_vault_readonly: bool = False) -> dict:
+              allow_production_vault_readonly: bool = False,
+              mup_vault_root: Optional[str] = None) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     export_runner / case_resolver（2026-11-08）：export_result 步的执行与解析通道，
     生产实现见 _default_export_runner / _default_case_resolver，测试可注入替身。
     allow_production_vault_readonly（P3-9）：显式允许 export 步的 --vault-root 指向
     生产 vault（只读导出；缺省拒，fail-closed）。
+    mup_vault_root（`--mup-vault-root`）：MUP 用户工作区，只转发给 large-park 步的
+    `--vault-root`；None = 不转发（写者自行推断）。与副本 `vault_root` 是两件事。
     """
     mode = "apply" if apply else "dry-run"
     tables, parse_warnings, base_dirs = parse_workbook(excel_path)
@@ -1528,6 +1953,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     blocking, advisories = _reask_blocking_at_real_sites(
         manifest, chain_keys, db, tables, blocking, advisories, reader, titles,
         default_site)
+    blocking, advisories = _downgrade_seed_pcm_blocking(
+        tables, blocking, advisories, default_site=default_site, probe_site=default_site)
     for item in blocking:
         warnings.append("[预检-blocking] " + item["message"])
     for item in advisories:
@@ -1547,143 +1974,231 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     # dry-run 专用：依赖「本 workbook 更早 sheet 将创建的对象」的步骤在 dry-run 里
     # 必然解析失败（库态不变），这不是编排错误——单列 expected-dry-run，不告失败。
     produced_earlier: set[str] = set()
-    for sheet, section, output_probe in CHAIN:
-        rows = tables.get(sheet) or []
-        if not rows:
-            steps.append({"sheet": sheet, "section": section, "rows": 0, "status": "skipped"})
-            continue
-        step: dict[str, Any] = {"sheet": sheet, "section": section, "rows": len(rows),
-                                "status": "pending", "calls": [], "probes": {}}
-        if apply and section:
-            # 步前实时预检（apply 才有意义：dry-run 库态不变，全链预检已报过）。
-            # 站点作用域探针一问一名（P2-1）：多站点交叉引用时不再把站点坍缩成 None——
-            # 那会让全 site 探针 unknown→advisory→cfd 被真放行；改为逐站点各预检一遍，
-            # 每条 argv 自己的 site 必须各自过闸，任一站点 blocking 即拦。
-            row_sites = sorted({(row.get("site") or default_site) for row in rows} - {None})
-            ready_blocking, ready_advisories = [], []
-            for probe_site in (row_sites or [default_site]):
-                blocking_i, advisories_i = sr.preflight_sections(
-                    manifest, [section], db, probe_site, reader, titles=titles)
-                ready_blocking.extend(blocking_i)
-                ready_advisories.extend(advisories_i)
-            step["probes"]["ready"] = [item["message"] for item in
-                                       (ready_blocking + ready_advisories)]
-            if ready_blocking:
-                step["status"] = "failed"
-                step["reason"] = "readyProbe blocking：" + ready_blocking[0]["message"]
-                steps.append(step)
-                stopped = "步骤 {} 就绪预检未过".format(sheet)
-                break
-
-        if sheet == "export-result":
-            # 专用分支（不走 build_argv/_run_interface，理由见 CHAIN 注释与本文件头）。
-            # 终末步：call_index 推进只为 rollback_plan 的 order 可读，不再有后续调用。
-            rollback_plan.extend(_run_export_result_step(
-                step, rows, db=db, apply=apply, default_site=default_site,
-                base_dirs=base_dirs, vault_root=vault_root, reader=reader,
-                output_probe=output_probe, call_index=call_index,
-                export_runner=export_runner, case_resolver=case_resolver,
-                allow_production_vault_readonly=allow_production_vault_readonly))
-            call_index += len(rows)
-            steps.append(step)
-            if step["status"] == "ok":
-                continue  # 导出不产库对象，不进 produced_earlier（它不是任何下游的生产者）
-            if apply:
-                stopped = ("步骤 {} 失败——停链（后续步骤未执行；导出无库写、无 rollback.sql，"
-                           "undo=删除输出目录下的导出文件，见 steps[].calls[].job）".format(sheet))
-                break
-            continue
-
-        argv_sets = build_argv(sheet, rows, db, apply, default_site, base_dirs,
-                               vault_root, mup_dir)
-        step_ok = True
-        for argv in argv_sets:
-            call_index += 1
-            work_dir = out_dir / mode / "{}-{}".format(sheet, call_index)
-            argv_full = [*argv, "--db", db, "--out-dir", str(work_dir), "--json"]
-            if apply:
-                argv_full.append("--apply")
-            result = _run_interface(INTERFACE_SCRIPTS[sheet], argv_full, work_dir,
-                                    runner=runner)
-            entry = {"argv": argv_full, "exit_code": result["exit_code"],
-                     "ok": result["ok"], "message": result["message"],
-                     "code": result["code"]}
-            if result.get("issues"):
-                entry["issues"] = result["issues"]
-            sql_path, auto_rollback = _rollback_artifact(result, work_dir)
-            entry["rollback"] = sql_path  # None 也照样写出来：缺了要看得见，不静默
-            if auto_rollback is not None:
-                entry["auto_rollback"] = auto_rollback
-            rollback_plan.append({"order": call_index, "sheet": sheet,
-                                  "section": section, "mode": mode, "db": db,
-                                  "sql_path": sql_path,
-                                  "exists": bool(sql_path),
-                                  "interface_ok": bool(result["ok"]),
-                                  "auto_rollback": auto_rollback})
-            # 缺口只记「这次调用真写了库、却找不到撤销面」。失败的调用没提交（或接口
-            # 已经自己按 rollback.sql 撤过），把它算成缺口会在回滚时把整条序列卡死。
-            if sql_path is None and apply and result["ok"]:
-                rollback_gaps.append(
-                    "第 {} 次调用（sheet={}）没有可定位的 rollback.sql：接口负载没报路径，"
-                    "编排器给的 --out-dir 与接口自报 out_dir 里也没有该文件；"
-                    "本步已写库的产物不能经 --rollback-manifest 自动清理，请手工处理"
-                    .format(call_index, sheet))
-            step["calls"].append(entry)
-            if not result["ok"]:
-                if not apply and _looks_dependency_shaped(result) and produced_earlier:
-                    step["status"] = "expected-dry-run"
-                    step["reason"] = ("接口解析不到前置对象（报文：{}）——dry-run 不写库，"
-                                      "更早 sheet 将在 apply 模式按序创建"
-                                      .format(result["message"][:80]))
-                    step_ok = False
+    # P2 收口（2026-11-11）：中断恢复。in_flight 记录「已经发起、尚未拿到结果」的调用：
+    # Ctrl-C 落在这里时，接口可能已经写库/写盘，但结果 JSON 永远不会回来。没有这条
+    # 记录，rollback_plan 里就没有这一段，清理方也就不知道要撤什么。
+    interrupted = False
+    in_flight: Optional[dict] = None
+    try:
+        for sheet, section, output_probe in CHAIN:
+            rows = tables.get(sheet) or []
+            if not rows:
+                steps.append({"sheet": sheet, "section": section, "rows": 0, "status": "skipped"})
+                continue
+            step: dict[str, Any] = {"sheet": sheet, "section": section, "rows": len(rows),
+                                    "status": "pending", "calls": [], "probes": {}}
+            if apply and section:
+                # 步前实时预检（apply 才有意义：dry-run 库态不变，全链预检已报过）。
+                # 站点作用域探针一问一名（P2-1）：多站点交叉引用时不再把站点坍缩成 None——
+                # 那会让全 site 探针 unknown→advisory→cfd 被真放行；改为逐站点各预检一遍，
+                # 每条 argv 自己的 site 必须各自过闸，任一站点 blocking 即拦。
+                row_sites = sorted({(row.get("site") or default_site) for row in rows} - {None})
+                ready_blocking, ready_advisories = [], []
+                for probe_site in (row_sites or [default_site]):
+                    blocking_i, advisories_i = sr.preflight_sections(
+                        manifest, [section], db, probe_site, reader, titles=titles)
+                    blocking_i, advisories_i = _downgrade_seed_pcm_blocking(
+                        tables, blocking_i, advisories_i, default_site=default_site, probe_site=probe_site)
+                    ready_blocking.extend(blocking_i)
+                    ready_advisories.extend(advisories_i)
+                step["probes"]["ready"] = [item["message"] for item in
+                                           (ready_blocking + ready_advisories)]
+                if ready_blocking:
+                    step["status"] = "failed"
+                    step["reason"] = "readyProbe blocking：" + ready_blocking[0]["message"]
+                    steps.append(step)
+                    stopped = "步骤 {} 就绪预检未过".format(sheet)
                     break
-                step["status"] = "failed"
-                step["reason"] = "接口退出码 {}：{}".format(result["exit_code"],
-                                                          result["message"])
-                step_ok = False
-                break
 
-        if step_ok and apply:
-            # G1 写后探针逐站点（2026-11-06 批次A）：site 作用域探针按本 sheet 各行站点
-            # 各跑一遍 output_probe——多站点工作簿曾把站点坍缩成 None（default_site=None），
-            # scope=site 探针全 unknown，再被 elif any(unknown) 当 ok 放行，写后核验形同
-            # 虚设；单站点保持 default_site 单一（行为不回归）。任一站点 missing 且非 soft
-            # → failed；unknown 仍不硬拦（接口自身 verify 已过），但必须如实记入 reason，
-            # 不再静默 ok。
-            probe_hits: list[tuple[Optional[str], dict]] = []
-            for probe_site in _probe_sites(output_probe, sheet, rows, default_site):
-                for result_row in sr.run_probe(reader, db, output_probe, probe_site):
-                    probe_hits.append((probe_site, result_row))
-            step["probes"]["output"] = [
-                {"site": site, "probe": r["probe"], "status": r["status"], "count": r["count"]}
-                for site, r in probe_hits]
-            hard_missing = [(site, r) for site, r in probe_hits
-                            if r["status"] == "missing" and not r["soft"]]
-            if hard_missing:
-                step["status"] = "failed"
-                step["reason"] = "写后探针 missing：{}".format("; ".join(
-                    "[{}] {}".format(site, r["label"]) for site, r in hard_missing))
-                step_ok = False
-            else:
-                unknowns = [(site, r) for site, r in probe_hits
-                            if r["status"] == "unknown"]
+            if sheet == "export-result":
+                # 专用分支（不走 build_argv/_run_interface，理由见 CHAIN 注释与本文件头）。
+                # 终末步：call_index 推进只为 rollback_plan 的 order 可读，不再有后续调用。
+                rollback_plan.extend(_run_export_result_step(
+                    step, rows, db=db, apply=apply, default_site=default_site,
+                    base_dirs=base_dirs, vault_root=vault_root, reader=reader,
+                    output_probe=output_probe, call_index=call_index,
+                    export_runner=export_runner, case_resolver=case_resolver,
+                    allow_production_vault_readonly=allow_production_vault_readonly))
+                call_index += len(rows)
+                steps.append(step)
+                if step["status"] == "ok":
+                    continue  # 导出不产库对象，不进 produced_earlier（它不是任何下游的生产者）
+                if apply:
+                    stopped = ("步骤 {} 失败——停链（后续步骤未执行；导出无库写、无 rollback.sql，"
+                               "undo=删除输出目录下的导出文件，见 steps[].calls[].job）".format(sheet))
+                    break
+                continue
+
+            # 吃文件的接口（今天只有 curtailment：--curtailment-json 要一个 JSON 文件）：
+            # 临时 JSON 落在这一 step 私有的临时目录里，build_argv 负责写、这里负责删。
+            # 用 finally 而不是「循环后删」：循环体内有 break（首个失败即停链），正常路径
+            # 之外的退出也必须把临时文件清掉，否则失败一次就在 %TEMP% 里留一份规则集。
+            step_ok = True
+            payload_dir = Path(tempfile.mkdtemp(prefix="mup_curtailment_")) \
+                if sheet == "curtailment" else None
+            try:
+                argv_sets = build_argv(sheet, rows, db, apply, default_site, base_dirs,
+                                       vault_root, mup_dir, payload_dir,
+                                       mup_vault_root=mup_vault_root)
+                for argv in argv_sets:
+                    call_index += 1
+                    work_dir = out_dir / mode / "{}-{}".format(sheet, call_index)
+                    # --out-dir 只给 argparse 面真有的接口（NO_OUT_DIR_SHEETS 见上方说明）。
+                    argv_full = [*argv, "--db", db]
+                    if sheet not in NO_OUT_DIR_SHEETS:
+                        argv_full += ["--out-dir", str(work_dir)]
+                    if sheet == "large-park" and apply:
+                        # 写者无 --out-dir；用 journal 在写库/写盘前留下撤销面，
+                        # 供本编排器在 Ctrl-C 后恢复（见 run_chain 的 KeyboardInterrupt 分支）。
+                        argv_full += ["--journal-path", str(work_dir / "largepark_plan.json")]
+                    argv_full.append("--json")
+                    if apply:
+                        argv_full.append("--apply")
+                    # 调用前先记下 work_dir/rollback.sql 的文件戳：out_dir 会在同 stem
+                    # 的两次运行间复用，调用后戳没变就说明它是上一次运行留下的，
+                    # 不能记进本次 manifest（见 _rollback_artifact 的 previous_rollback）。
+                    prior_rollback = _file_stamp(work_dir / "rollback.sql")
+                    in_flight = {"order": call_index, "sheet": sheet, "section": section,
+                                 "work_dir": work_dir, "prior_rollback": prior_rollback,
+                                 "prior_journal": _file_stamp(work_dir / "largepark_plan.json"),
+                                 "argv": argv_full, "step": step}
+                    result = _run_interface(INTERFACE_SCRIPTS[sheet], argv_full, work_dir,
+                                            runner=runner)
+                    entry = {"argv": argv_full, "exit_code": result["exit_code"],
+                             "ok": result["ok"], "message": result["message"],
+                             "code": result["code"]}
+                    if result.get("issues"):
+                        entry["issues"] = result["issues"]
+                    sql_path, auto_rollback = _rollback_artifact(
+                        result, work_dir, previous_rollback=prior_rollback)
+                    entry["rollback"] = sql_path  # None 也照样写出来：缺了要看得见，不静默
+                    if auto_rollback is not None:
+                        entry["auto_rollback"] = auto_rollback
+                    rollback_item = {"order": call_index, "sheet": sheet,
+                                     "section": section, "mode": mode, "db": db,
+                                     "sql_path": sql_path,
+                                     "exists": bool(sql_path),
+                                     "interface_ok": bool(result["ok"]),
+                                     "auto_rollback": auto_rollback}
+                    if sheet == "large-park" and result.get("ok"):
+                        plan_data = (result.get("data") or {}).get("plan") or {}
+                        file_plan = plan_data.get("file_plan") or {}
+                        if file_plan.get("target_path"):
+                            rollback_item["file_path"] = str(file_plan["target_path"])
+                            rollback_item["file_id"] = file_plan.get("file_id")
+                    rollback_plan.append(rollback_item)
+                    in_flight = None
+                    # 缺口只记「这次调用真写了库、却找不到撤销面」。失败的调用没提交（或接口
+                    # 已经自己按 rollback.sql 撤过），把它算成缺口会在回滚时把整条序列卡死。
+                    if sql_path is None and apply and result["ok"]:
+                        rollback_gaps.append(
+                            "第 {} 次调用（sheet={}）没有可定位的 rollback.sql：接口负载没报路径，"
+                            "编排器给的 --out-dir 与接口自报 out_dir 里也没有该文件；"
+                            "本步已写库的产物不能经 --rollback-manifest 自动清理，请手工处理"
+                            .format(call_index, sheet))
+                    step["calls"].append(entry)
+                    if not result["ok"]:
+                        if not apply and _looks_dependency_shaped(result) and produced_earlier:
+                            step["status"] = "expected-dry-run"
+                            step["reason"] = ("接口解析不到前置对象（报文：{}）——dry-run 不写库，"
+                                              "更早 sheet 将在 apply 模式按序创建"
+                                              .format(result["message"][:80]))
+                            step_ok = False
+                            break
+                        step["status"] = "failed"
+                        step["reason"] = "接口退出码 {}：{}".format(result["exit_code"],
+                                                                  result["message"])
+                        step_ok = False
+                        break
+            finally:
+                if payload_dir is not None:
+                    shutil.rmtree(payload_dir, ignore_errors=True)
+
+            if step_ok and apply:
+                # G1 写后探针逐站点（2026-11-06 批次A）：site 作用域探针按本 sheet 各行站点
+                # 各跑一遍 output_probe——多站点工作簿曾把站点坍缩成 None（default_site=None），
+                # scope=site 探针全 unknown，再被 elif any(unknown) 当 ok 放行，写后核验形同
+                # 虚设；单站点保持 default_site 单一（行为不回归）。任一站点 missing 且非 soft
+                # → failed；unknown 仍不硬拦（接口自身 verify 已过），但必须如实记入 reason，
+                # 不再静默 ok。
+                # 2026-11-10：作用域不再只有「站点」这一种——curtailment/large-park 的探针按
+                # 行上的综合名问（探针自己声明 params_required，见 _probe_targets）。
+                probe_hits: list[tuple[Optional[str], Optional[dict], dict]] = []
+                for probe_site, probe_params in _probe_targets(output_probe, sheet, rows,
+                                                               default_site):
+                    for result_row in sr.run_probe(reader, db, output_probe, probe_site,
+                                                   params=probe_params):
+                        probe_hits.append((probe_site, probe_params, result_row))
+                step["probes"]["output"] = []
+                for site, params, hit in probe_hits:
+                    item = {"site": site, "probe": hit["probe"], "status": hit["status"],
+                            "count": hit["count"]}
+                    if params:
+                        item["analysis"] = params["analysis"]
+                    step["probes"]["output"].append(item)
+                hard_missing = [(site, params, r) for site, params, r in probe_hits
+                                if r["status"] == "missing" and not r["soft"]]
+                if hard_missing:
+                    step["status"] = "failed"
+                    step["reason"] = "写后探针 missing：{}".format("; ".join(
+                        "[{}] {}".format(_probe_label(site, params), r["label"])
+                        for site, params, r in hard_missing))
+                    step_ok = False
+                else:
+                    unknowns = [(site, params, r) for site, params, r in probe_hits
+                                if r["status"] == "unknown"]
+                    step["status"] = "ok"
+                    if unknowns:
+                        step["reason"] = "写后探针 unknown（接口自身 verify 已过；不拦，见 probes）：{}".format(
+                            "; ".join("[{}] {}".format(_probe_label(site, params), r["probe"])
+                                      for site, params, r in unknowns))
+            elif step_ok:
                 step["status"] = "ok"
-                if unknowns:
-                    step["reason"] = "写后探针 unknown（接口自身 verify 已过；不拦，见 probes）：{}".format(
-                        "; ".join("[{}] {}".format(site, r["probe"])
-                                  for site, r in unknowns))
-        elif step_ok:
-            step["status"] = "ok"
-        steps.append(step)
-        if step_ok:
-            produced_earlier.add(sheet)
-            continue
-        if apply:
-            stopped = ("步骤 {} 失败——停链（后续步骤未执行；每一步的 rollback.sql 见 "
-                       "steps[].calls 与 rollback_plan，清理半途中断的副本库用 "
-                       "`--rollback-manifest <manifest> --apply`）".format(sheet))
-            break
-        # dry-run：继续把后续步骤的静态图景跑完（各自独立 dry-run，互不写库）
+            steps.append(step)
+            if step_ok:
+                produced_earlier.add(sheet)
+                continue
+            if apply:
+                stopped = ("步骤 {} 失败——停链（后续步骤未执行；每一步的 rollback.sql 见 "
+                           "steps[].calls 与 rollback_plan，清理半途中断的副本库用 "
+                           "`--rollback-manifest <manifest> --apply`）".format(sheet))
+                break
+            # dry-run：继续把后续步骤的静态图景跑完（各自独立 dry-run，互不写库）
+    except KeyboardInterrupt:
+        interrupted = True
+        stopped = "全链 Apply 被用户中断 (KeyboardInterrupt)"
+        warnings.append("[中断] 用户触发 KeyboardInterrupt，已中断后续步骤执行；已执行步骤记入 rollback_plan")
+        if apply and in_flight is not None:
+            # 被打断的这次调用没有结果 JSON：从写者日志/已落盘 rollback.sql 恢复撤销面。
+            sql_path, file_path = _recover_interrupted_artifact(in_flight)
+            rollback_item = {"order": in_flight["order"], "sheet": in_flight["sheet"],
+                             "section": in_flight["section"], "mode": mode, "db": db,
+                             "sql_path": sql_path, "exists": bool(sql_path),
+                             "interface_ok": False, "auto_rollback": None,
+                             "interrupted": True}
+            if file_path:
+                rollback_item["file_path"] = file_path
+            rollback_plan.append(rollback_item)
+            if sql_path is None:
+                warnings.append(
+                    "[中断] 第 {} 次调用（sheet={}）没有可恢复的 rollback.sql；"
+                    "若接口已提交写库，该段无法经 --rollback-manifest 自动清理。"
+                    .format(in_flight["order"], in_flight["sheet"]))
+            else:
+                warnings.append(
+                    "[中断] 已从第 {} 次调用（sheet={}）恢复撤销面: {}"
+                    .format(in_flight["order"], in_flight["sheet"], sql_path))
+            step_ref = in_flight.get("step")
+            if isinstance(step_ref, dict):
+                step_ref["calls"].append({
+                    "argv": in_flight["argv"], "exit_code": None, "ok": False,
+                    "message": "用户中断：接口未返回结果",
+                    "code": "interrupted", "rollback": sql_path,
+                    "interrupted": True})
+                step_ref["status"] = "failed"
+                step_ref["reason"] = "用户中断：接口未返回结果"
+                if step_ref not in steps:
+                    steps.append(step_ref)
     if not apply:
         genuine = [s for s in steps if s.get("status") == "failed"]
         if genuine:
@@ -1694,7 +2209,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     ok = stopped is None
     return {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
             "errors": [], "warnings": warnings, "steps": steps,
-            "stopped": stopped,
+            "stopped": stopped, "interrupted": interrupted,
             # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
             "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps}
 
@@ -1724,12 +2239,15 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
     segments: list[dict] = []
 
     def _take(order: Any, sheet: Any, section: Any, mode: Any, db: Any,
-              path: Any, wrote: bool) -> None:
+              path: Any, wrote: bool, file_path: Optional[str] = None) -> None:
         if str(mode or "apply") != "apply":
             return
         if path:
-            segments.append({"order": order, "sheet": sheet, "section": section,
-                             "mode": mode, "db": db, "sql_path": str(path)})
+            seg = {"order": order, "sheet": sheet, "section": section,
+                   "mode": mode, "db": db, "sql_path": str(path)}
+            if file_path:
+                seg["file_path"] = str(file_path)
+            segments.append(seg)
         elif wrote:
             gaps.append("第 {} 段（sheet={}）写了库却没有 rollback.sql 路径："
                         "这一段本工具撤不掉，请手工核对".format(order, sheet))
@@ -1741,7 +2259,8 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
                 continue  # export_result 等文件面调用：零库写、无 rollback.sql，无撤销面可记
             _take(item.get("order"), item.get("sheet"), item.get("section"),
                   item.get("mode", "apply"), item.get("db"), item.get("sql_path"),
-                  bool(item.get("interface_ok", True)))
+                  bool(item.get("interface_ok", True)),
+                  file_path=item.get("file_path"))
         return segments, gaps
 
     legacy_mode = str(manifest_report.get("mode") or "apply")
@@ -1829,13 +2348,38 @@ def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
         result = runner(target_db, sql) or {}
         item["exit_code"] = result.get("exit_code")
         item["message"] = str(result.get("message") or "")[-500:]
-        if result.get("ok"):
-            item["status"] = "ok"
-            continue
-        item["status"] = "failed"
-        stopped = "第 {} 段（sheet={}）rollback.sql 执行失败——停在这里，后续未跑".format(
-            item["order"], item["sheet"])
-        break
+        file_err: Optional[str] = None
+        if segment.get("sheet") == "large-park" and segment.get("file_path"):
+            fp = Path(segment["file_path"])
+            if not fp.exists():
+                item["file_cleanup"] = "already_absent"
+                item["file_message"] = f"文件回滚前已不存在: {fp}"
+            else:
+                try:
+                    fp.unlink()
+                    if fp.exists():
+                        raise OSError(f"文件删除后依然存在: {fp}")
+                    item["file_cleanup"] = "removed"
+                    item["file_deleted"] = str(fp)
+                except OSError as exc:
+                    item["file_cleanup"] = "failed"
+                    item["file_error"] = str(exc)
+                    file_err = f"大风场文件删除失败: {exc}"
+
+        if not result.get("ok"):
+            item["status"] = "failed"
+            stopped = "第 {} 段（sheet={}）rollback.sql 执行失败——停在这里，后续未跑".format(
+                item["order"], item["sheet"])
+            break
+
+        if file_err:
+            item["status"] = "failed"
+            item["message"] = (item.get("message") + "; " if item.get("message") else "") + file_err
+            stopped = "第 {} 段（sheet={}）{}——停在这里，后续未跑".format(
+                item["order"], item["sheet"], file_err)
+            break
+
+        item["status"] = "ok"
     if stopped:
         done = {e["order"] for e in executed}
         # 剩下的段落按同一逆序口径列出来（越靠后建的越该先撤），状态如实记 not-run。
@@ -1955,13 +2499,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--excel", help="多 sheet 工作簿路径（跑链时必填）")
     parser.add_argument("--db", help="目标副本库（生产库 MUPLocalDb 硬拒；跑链时必填）")
     parser.add_argument("--apply", action="store_true",
-                        help="真正按序写库（默认 dry-run：各接口只产 plan/rollback）")
+                        help="真正按序写库（默认 dry-run：各接口只产 plan/rollback）。"
+                             "被 Ctrl-C 中断时自动按已落盘 manifest 级联回滚；再按一次 Ctrl-C 中止回滚并列出遗留")
     parser.add_argument("--rollback-manifest", metavar="MANIFEST.json",
                         help="G3 级联回滚：按 excel_build_manifest.json 的 rollback_plan "
                              "逆序执行各步 rollback.sql（默认只列序列，加 --apply 才执行）。"
                              "同样吃生产库硬拒 + 白名单守卫")
     parser.add_argument("--vault-root", help="副本 vault 根（weather/terrain-tif 与 "
-                                             "export_result 的 .wrp 发现同源；不得指向生产 vault）")
+                                             "export_result 的 .wrp 发现同源；不得指向生产 vault）。"
+                                             "这不是 MUP 用户工作区，后者见 --mup-vault-root")
+    parser.add_argument("--mup-vault-root", metavar="LOCAL_DIR",
+                        help="MUP 用户工作区 local_<用户>_<GUID>（MUP 运行日志里 "
+                             "FileNotFoundException 指向的那个目录）：只作为 large-park 步的 "
+                             "--vault-root 转发给它，其它 sheet 一律不吃。与副本 --vault-root "
+                             "无关；不给则由写者自行推断（多工作区时会 fail-closed）")
     parser.add_argument("--allow-production-vault-readonly", action="store_true",
                         help="export_result 专用：显式允许 --vault-root 指向生产 vault"
                              "（导出只读；缺省 fail-closed 拒跑本步，防副本场景读错源）")
@@ -1992,13 +2543,33 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not excel_path.is_file():
         print("[FAIL] Excel 不存在: {}".format(excel_path))
         return EXIT_INPUT
+    # --mup-vault-root 的判据 owner 是写者（mup_largepark_import.looks_like_workspace）：
+    # 编排器只复用，不另写一份 startswith("local_")。给了就必须是已存在的 local_* 目录；
+    # 不给就一个字都不猜（写者自己推断，多工作区时它 fail-closed）。
+    mup_vault_root: Optional[str] = None
+    if args.mup_vault_root:
+        candidate = Path(args.mup_vault_root).resolve()
+        if not lp.looks_like_workspace(candidate):
+            print("[FAIL] --mup-vault-root={!r} 不是 MUP 用户工作区：需已存在、目录名为 "
+                  "local_<用户>_<GUID>".format(args.mup_vault_root))
+            print("[HINT] 路径取 MUP 运行日志里 FileNotFoundException 指向的那个 "
+                  "'...\\local_<用户>_<GUID>\\DATAFILES\\LARGEPARK\\...'；base 根"
+                  "（如 H:\\ProgramData\\Meteodyn\\MUP）即使含 DATAFILES 也不接受")
+            return EXIT_INPUT
+        # 转发 resolve() 后的绝对路径：子进程 cwd 是脚本目录，原样转发相对路径会解析错。
+        mup_vault_root = str(candidate)
+
     out_dir = Path(args.out_dir) if args.out_dir else \
         Path(tempfile.gettempdir()) / "mup_excel_build" / excel_path.stem
 
     try:
         report = run_chain(excel_path, db, apply=args.apply, out_dir=out_dir,
                            vault_root=args.vault_root, mup_dir=args.mup_dir,
-                           allow_production_vault_readonly=args.allow_production_vault_readonly)
+                           allow_production_vault_readonly=args.allow_production_vault_readonly,
+                           mup_vault_root=mup_vault_root)
+    except KeyboardInterrupt:
+        print("[WARN] 全链执行被用户中断 (KeyboardInterrupt)")
+        return EXIT_CHAIN
     except BuildError as exc:
         print("[FAIL] {}".format(exc))
         return EXIT_INPUT
@@ -2008,6 +2579,40 @@ def main(argv: Optional[list[str]] = None) -> int:
     manifest_file = out_dir / "excel_build_manifest.json"
     manifest_file.write_text(json.dumps(report, ensure_ascii=False, indent=2),
                              encoding="utf-8")
+
+    # P2 收口（2026-11-11）：直接跑 --apply 被 Ctrl-C 时自动按已落盘 manifest 回滚。
+    # 之前只有 E2E 包装层做这件事，直接 CLI 中断会静默留下库行/工作区文件
+    # （11:24/11:28 两次事故的原路径）。第二次 Ctrl-C 会中止回滚并如实列出遗留。
+    if report.get("interrupted") and args.apply:
+        print("[WARN] 检测到中断：按已落盘 manifest 自动执行级联回滚...")
+        try:
+            interrupt_rollback = run_rollback(manifest_file, db=db)
+        except KeyboardInterrupt:
+            interrupt_rollback = {
+                "ok": False, "mode": "rollback", "db": db,
+                "manifest": str(manifest_file), "segments": [],
+                "errors": ["中断回滚再次被用户中断"], "gaps": [],
+                "stopped": "中断回滚再次被用户中断——可能仍有残留"}
+        except Exception as exc:  # noqa: BLE001 - 回滚失败必须变成可读报告
+            interrupt_rollback = {
+                "ok": False, "mode": "rollback", "db": db,
+                "manifest": str(manifest_file), "segments": [],
+                "errors": ["中断回滚异常: {}".format(exc)], "gaps": [],
+                "stopped": "中断回滚异常——可能仍有残留"}
+        report["interrupt_rollback"] = interrupt_rollback
+        report["leftover_files"] = [
+            str(item["file_path"]) for item in (report.get("rollback_plan") or [])
+            if item.get("file_path") and Path(item["file_path"]).exists()
+        ]
+        manifest_file.write_text(json.dumps(report, ensure_ascii=False, indent=2),
+                                 encoding="utf-8")
+        if interrupt_rollback.get("ok") and not report["leftover_files"]:
+            print("[OK] 中断后级联回滚完成，无遗留文件；报告已更新: {}".format(manifest_file))
+        else:
+            print("[FAIL] 中断后回滚未完全成功：{}".format(
+                interrupt_rollback.get("stopped") or "存在遗留"))
+            for leftover in report["leftover_files"]:
+                print("[ALERT] 遗留文件: " + leftover)
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))

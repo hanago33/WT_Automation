@@ -32,11 +32,16 @@
 P1（2026-11-06，item6 审查后追加）
 ----
   · --curtailment-json 分支写综合作用域的限功率规则：
-      Conditions（TPH，Discriminator=MTDConditionFloat）
-      + CurtailmentOperationModes
+      Conditions（TPH，Discriminator=MTDConditionFloat；可选 logic=and/or 时
+                 先插 MTDCondition 组合根，叶子 Condition_Id 指向根）
+      + CurtailmentOperationModes（Name=枚举名 ShutDown/PowerLimit/PowerFactor/NewCurve，
+                                   ModeId=0，PowerFactorOrLimit 见 IL 证据 §4）
       + CurtailmentConstraints（Discriminator=MTDCurtailmentConstraint，WRAAnalysis_Id）
       + WRAAnalysisElementsWT_CurtailmentConstraints（规则 × 风机元素）
     既有 --wtg 导入路径与 12 行计划形状零变化。
+    规则形状由 IL 直读裁决（curtailment_shape_il_evidence.md）：
+      · 单叶子根合法（Condition_Id=NULL）；组合根只在 logic=and/or 时存在；
+      · 单值运算符 ValueMin1/ValueMax1 同值；Value 叶子不得有子节点。
 """
 from __future__ import annotations
 
@@ -921,6 +926,11 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
 DISC_WT_ELEMENT = "MTDWRAAnalysisWTConfiguration"
 DISC_CURTAILMENT_CONSTRAINT = "MTDCurtailmentConstraint"
 DISC_CONDITION_FLOAT = "MTDConditionFloat"
+# AND/OR 组合根（IL: MBAWTTCurtailmentRulesValueOperatorsSelector::CreateConditionModel
+# 只在 AND/OR 组时才 new MTDCondition{ValueType=6(None), ConditionType=1|2}；单叶子直接返回叶子实体）
+DISC_CONDITION = "MTDCondition"
+# MTDCurtailmentMode -> 枚举名（IL: OperationMode.Name = ((MTDCurtailmentMode)Mode).ToString()）
+CURTAILMENT_MODE_NAMES = {0: "ShutDown", 1: "PowerLimit", 2: "PowerFactor", 3: "NewCurve"}
 
 # MeteodynUtils.Constantes.DataEnums+DataSense（Reflection 读出的显式值）
 DATASENSE_VALUES = {
@@ -976,6 +986,10 @@ class CurtailmentRule:
     rule_id: str = ""
     condition_id: str = ""
     operation_mode_id: str = ""
+    # 条件树形状：none = 单叶子根（Condition_Id=NULL）；and/or = 组合根 + 一个叶子
+    # （IL: CreateConditionModel 只在组合节点建 MTDCondition 根）
+    logic: str = "none"
+    root_condition_id: str = ""
 
     def validate(self) -> list[ImportIssue]:
         issues: list[ImportIssue] = []
@@ -993,6 +1007,13 @@ class CurtailmentRule:
             issues.append(ImportIssue(ImportCode.INPUT, "Between/NotBetween 必须给 value_max"))
         if self.mode == 3 and not str(self.new_curve_mode or "").strip():
             issues.append(ImportIssue(ImportCode.INPUT, "NewCurve 模式必须给 new_curve_mode"))
+        if self.logic not in ("none", "and", "or"):
+            issues.append(ImportIssue(ImportCode.INPUT, "logic 只能是 none/and/or"))
+        if self.mode == 1 and self.power_value <= 0:
+            issues.append(ImportIssue(ImportCode.INPUT, "PowerLimit 需要 power_value > 0（kW）"))
+        if self.mode == 2 and not (0.0 < self.power_value <= 1.0):
+            issues.append(ImportIssue(
+                ImportCode.INPUT, "PowerFactor 需要 0 < power_value <= 1（比例，不是百分数）"))
         return issues
 
 
@@ -1011,9 +1032,15 @@ class CurtailmentPlan:
             "element_count": len(self.element_ids),
             "rule_count": len(self.rules),
             "join_count": len(self.element_ids) * len(self.rules),
+            # 条件行数：单叶子根 1 行；and/or 组合根 + 叶子 2 行
+            "condition_row_count": sum(2 if r.root_condition_id else 1 for r in self.rules),
             "rules": [
                 {"rule_id": r.rule_id, "name": r.name, "type": r.rule_type,
-                 "mode": r.mode, "datasense": r.condition.datasense,
+                 "mode": r.mode, "mode_name": CURTAILMENT_MODE_NAMES.get(r.mode, ""),
+                 "logic": r.logic,
+                 "condition_id": r.condition_id,
+                 "condition_root_id": r.root_condition_id or None,
+                 "datasense": r.condition.datasense,
                  "operator": r.condition.operator,
                  "value_min": r.condition.value_min,
                  "value_max": r.condition.value_max}
@@ -1041,14 +1068,18 @@ def parse_curtailment_payload(payload: dict[str, Any]) -> tuple[str, str, list[C
     for idx, raw in enumerate(payload.get("rules") or []):
         if not isinstance(raw, dict):
             raise ValueError("第 %d 条规则不是对象" % (idx + 1))
+        # 优先级缺省 = 列表序号 + 1（IL: ApplyToModel 写 IndexOf(rule)+1，1 基）
+        raw_priority = raw.get("priority")
+        priority = (idx + 1) if raw_priority is None else int(raw_priority)
         rules.append(CurtailmentRule(
             name=str(raw.get("name") or "").strip(),
             description=str(raw.get("description") or ""),
-            priority=int(raw.get("priority", 0) or 0),
+            priority=priority,
             rule_type=_enum_value(raw.get("type", "wind"), CURTAILMENT_TYPE_VALUES, "type"),
             mode=_enum_value(raw.get("mode", "shutdown"), CURTAILMENT_MODE_VALUES, "mode"),
             power_value=float(raw.get("power_value", 0.0) or 0.0),
             new_curve_mode=raw.get("new_curve_mode"),
+            logic=str(raw.get("logic") or "none").strip().lower(),
             condition=_parse_condition(raw.get("condition") or {}),
         ))
     return analysis, bind, rules
@@ -1125,29 +1156,46 @@ def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
         rule.rule_id = str(uuid.uuid4())
         rule.condition_id = str(uuid.uuid4())
         rule.operation_mode_id = str(uuid.uuid4())
+        rule.root_condition_id = ""
         c = rule.condition
+        # 单值运算符：GUI 把 ValueMin1/ValueMax1 写成同一个值（IL GetConditionValueModel
+        # Float 分支 ldloc/stloc 同一个值）；只有显式 value_max（Between 等）才不同。
+        value_max = c.value_max if c.value_max is not None else c.value_min
+        parent_id = None
+        if rule.logic in ("and", "or"):
+            rule.root_condition_id = str(uuid.uuid4())
+            parent_id = rule.root_condition_id
+            stmts.append(
+                "INSERT INTO dbo.Conditions (Id,ValueType,ConditionType,"
+                "Discriminator,Condition_Id) VALUES ("
+                f"{_sql_literal(rule.root_condition_id)},6,"
+                f"{1 if rule.logic == 'and' else 2},"
+                f"{_sql_literal(DISC_CONDITION)},NULL);")
         stmts.append(
             "INSERT INTO dbo.Conditions (Id,ValueType,ConditionType,Datasense,"
             "ConditionOperator1,ValueMin1,ValueMax1,Hysteresis,HysteresisValueEnter,"
-            "HysteresisValueExit,Discriminator) VALUES ("
+            "HysteresisValueExit,Discriminator,Condition_Id) VALUES ("
             f"{_sql_literal(rule.condition_id)},0,0,{int(c.datasense)},"
             f"{int(c.operator)},{_sql_float(c.value_min)},"
-            f"{'NULL' if c.value_max is None else _sql_float(c.value_max)},"
+            f"{_sql_float(value_max)},"
             f"{1 if c.hysteresis else 0},{_sql_float(c.hysteresis_enter)},"
-            f"{_sql_float(c.hysteresis_exit)},{_sql_literal(DISC_CONDITION_FLOAT)});")
+            f"{_sql_float(c.hysteresis_exit)},{_sql_literal(DISC_CONDITION_FLOAT)},"
+            f"{'NULL' if parent_id is None else _sql_literal(parent_id)});")
         stmts.append(
             "INSERT INTO dbo.CurtailmentOperationModes (Id,Name,ModeId,CurtailmentMode,"
             "PowerFactorOrLimit,NewCurveMode) VALUES ("
-            f"{_sql_literal(rule.operation_mode_id)},{mw._sql_text(rule.name)},"
-            f"{int(rule.mode)},{int(rule.mode)},{_sql_float(rule.power_value)},"
-            f"{mw._sql_text(rule.new_curve_mode)});")
+            f"{_sql_literal(rule.operation_mode_id)},"
+            f"{_sql_literal(CURTAILMENT_MODE_NAMES[rule.mode])},0,{int(rule.mode)},"
+            f"{_sql_float(rule.power_value if rule.mode in (1, 2) else 0.0)},"
+            f"{mw._sql_text(rule.new_curve_mode if rule.mode == 3 else None)});")
         stmts.append(
             "INSERT INTO dbo.CurtailmentConstraints (Id,Name,Priority,Description,"
             "CurtailmentType,Condition_Id,OperationMode_Id,Discriminator,WRAAnalysis_Id,"
             "CreatorId,CreationDate,OwnerId,AccessLevel) VALUES ("
             f"{_sql_literal(rule.rule_id)},{mw._sql_text(rule.name)},{int(rule.priority)},"
             f"{mw._sql_text(rule.description)},{int(rule.rule_type)},"
-            f"{_sql_literal(rule.condition_id)},{_sql_literal(rule.operation_mode_id)},"
+            f"{_sql_literal(parent_id or rule.condition_id)},"
+            f"{_sql_literal(rule.operation_mode_id)},"
             f"{_sql_literal(DISC_CURTAILMENT_CONSTRAINT)},{_sql_literal(analysis_id)},"
             f"{_sql_literal(resolved_owner)},SYSDATETIME(),{_sql_literal(resolved_owner)},2);")
         for element_id in elements:
@@ -1169,8 +1217,12 @@ def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
     for rule in rules:
         deletes.append("DELETE FROM dbo.CurtailmentOperationModes WHERE Id=%s;"
                        % _sql_literal(rule.operation_mode_id))
+        # Conditions 是自引用 FK：必须先删叶子再删 AND/OR 根
         deletes.append("DELETE FROM dbo.Conditions WHERE Id=%s;"
                        % _sql_literal(rule.condition_id))
+        if rule.root_condition_id:
+            deletes.append("DELETE FROM dbo.Conditions WHERE Id=%s;"
+                           % _sql_literal(rule.root_condition_id))
     rollback = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
                 + "\n".join(deletes) + "\nCOMMIT;\n")
 
@@ -1195,26 +1247,41 @@ def _sql_real_eq(column: str, value: float) -> str:
 
 def _verify_curtailment(db: str, plan: CurtailmentPlan) -> ImportResult:
     rule_count = len(plan.rules)
+    condition_ids: list[str] = []
     checks: list[str] = []
     for rule in plan.rules:
         c = rule.condition
+        # 单值运算符的 ValueMax1 镜像 ValueMin1（GUI 同值写两列）
+        value_max = c.value_max if c.value_max is not None else c.value_min
+        mode_value = rule.power_value if rule.mode in (1, 2) else 0.0
         min_check = _sql_real_eq("d.ValueMin1", c.value_min)
-        max_check = ("d.ValueMax1 IS NULL" if c.value_max is None
-                     else _sql_real_eq("d.ValueMax1", c.value_max))
+        max_check = _sql_real_eq("d.ValueMax1", value_max)
+        parent_check = ("d.Condition_Id IS NULL" if not rule.root_condition_id
+                        else "d.Condition_Id=%s" % _sql_literal(rule.root_condition_id))
+        condition_ids.append(rule.condition_id)
+        if rule.root_condition_id:
+            condition_ids.append(rule.root_condition_id)
         checks.append(
             "(SELECT COUNT(*) FROM dbo.CurtailmentConstraints c "
             "JOIN dbo.CurtailmentOperationModes o ON o.Id=c.OperationMode_Id "
             "JOIN dbo.Conditions d ON d.Id=c.Condition_Id WHERE c.Id=%s "
             "AND c.CurtailmentType=%d AND c.Priority=%d AND o.CurtailmentMode=%d "
-            "AND %s AND d.Datasense=%d AND d.ConditionOperator1=%d AND %s AND %s)"
+            "AND o.ModeId=0 AND o.Name=%s "
+            "AND %s AND d.Datasense=%d AND d.ConditionOperator1=%d AND %s AND %s "
+            "AND %s)"
             % (_sql_literal(rule.rule_id), rule.rule_type, rule.priority, rule.mode,
-               _sql_real_eq("o.PowerFactorOrLimit", rule.power_value),
-               c.datasense, c.operator, min_check, max_check))
+               mw._sql_text(CURTAILMENT_MODE_NAMES[rule.mode]),
+               _sql_real_eq("o.PowerFactorOrLimit", mode_value),
+               c.datasense, c.operator, min_check, max_check, parent_check))
         checks.append("(SELECT %s FROM dbo.CurtailmentConstraints WHERE Id=%s)"
                       % (mw._sql_text_eq("Name", rule.name), _sql_literal(rule.rule_id)))
-        checks.append("(SELECT %s FROM dbo.CurtailmentOperationModes WHERE Id=%s)"
-                      % (mw._sql_text_eq("Name", rule.name),
-                         _sql_literal(rule.operation_mode_id)))
+        if rule.root_condition_id:
+            checks.append(
+                "(SELECT COUNT(*) FROM dbo.Conditions WHERE Id=%s AND ValueType=6 "
+                "AND ConditionType=%d AND Condition_Id IS NULL "
+                "AND Discriminator=N'MTDCondition')"
+                % (_sql_literal(rule.root_condition_id),
+                   1 if rule.logic == "and" else 2))
     select = (
         "(SELECT COUNT(*) FROM dbo.CurtailmentConstraints WHERE Id IN (%s)),"
         "(SELECT COUNT(*) FROM dbo.Conditions WHERE Id IN (%s)),"
@@ -1222,7 +1289,7 @@ def _verify_curtailment(db: str, plan: CurtailmentPlan) -> ImportResult:
         "(SELECT COUNT(*) FROM dbo.WRAAnalysisElementsWT_CurtailmentConstraints "
         "WHERE CurtailmentConstraints_Id IN (%s))"
     ) % (",".join(_sql_literal(r.rule_id) for r in plan.rules),
-         ",".join(_sql_literal(r.condition_id) for r in plan.rules),
+         ",".join(_sql_literal(cid) for cid in condition_ids),
          ",".join(_sql_literal(r.operation_mode_id) for r in plan.rules),
          ",".join(_sql_literal(r.rule_id) for r in plan.rules))
     select += "," + ",".join(checks)
@@ -1234,7 +1301,7 @@ def _verify_curtailment(db: str, plan: CurtailmentPlan) -> ImportResult:
     except Exception as exc:
         return ImportResult(False, ImportCode.VERIFY, f"写后校验查询失败: {exc}")
 
-    expected = [rule_count, rule_count, rule_count,
+    expected = [rule_count, len(condition_ids), rule_count,
                 len(plan.element_ids) * rule_count] + [1] * len(checks)
     if got != expected:
         return ImportResult(False, ImportCode.VERIFY,
@@ -1378,7 +1445,14 @@ def main_curtailment(argv: Optional[list[str]] = None) -> int:
             plan = result.data["plan"]
             print("  rules=" + str(plan.get("rule_count")) +
                   " elements=" + str(plan.get("element_count")) +
-                  " joins=" + str(plan.get("join_count")))
+                  " joins=" + str(plan.get("join_count")) +
+                  " conditions=" + str(plan.get("condition_row_count")))
+            for idx, rule in enumerate(plan.get("rules") or [], start=1):
+                shape = ("and/or-root+leaf" if rule.get("condition_root_id")
+                         else "leaf-root")
+                print("  rule%d mode=%s logic=%s shape=%s" % (
+                    idx, rule.get("mode_name") or rule.get("mode"),
+                    rule.get("logic"), shape))
         if result.data.get("verify"):
             print("  verify=" + json.dumps(result.data["verify"], ensure_ascii=False))
         for issue in result.issues:

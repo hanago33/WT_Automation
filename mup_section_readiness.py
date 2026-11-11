@@ -48,6 +48,16 @@ STATUS_UNKNOWN = "unknown"
 # 「计数>0 但归属不确定」，比拿第一个 Id 当权威更诚实（上层仍报 ready，边界见报告）。
 _SITE_ID_SUBQUERY = "SELECT Id FROM dbo.Sites WHERE Name={site}"
 
+# 综合选择器 → WRAAnalysis.Id 的子查询（2026-11-10）。两个写者的分析器都接受**三形选择器**
+# （综合名 / 综合序号 / GUID：mup_turbine_import._resolve_analysis 走 mw._sql_name_or_id，
+# mup_largepark_import.resolve_analysis 三者都认）。写后探针必须按同一套选择器定位，否则
+# Excel 里填序号/GUID 时，接口写成功了探针却按 Name 查 0 行 → 假 missing 停链。
+# 三形是 OR 的并集（任何一形命中都算这张综合），不会把写成功的步判成缺块；代价是
+# 「某综合名恰好等于另一张综合的序号」这种极端重名会多算，边界记在这里不装作没有。
+_ANALYSIS_ID_SUBQUERY = ("SELECT Id FROM dbo.WRAAnalysis WHERE Name={analysis} "
+                         "OR CONVERT(nvarchar(36), Id)={analysis} "
+                         "OR CONVERT(nvarchar(36), SynthesisNumber)={analysis}")
+
 # 判别值与既有接口常量同口径（唯一 owner 是各 mup_*_import；这里只读比对，不改写它们）。
 _DISC_MAST = "MTDElementMast"
 _DISC_TURBINE = "MTDElementWindTurbine"
@@ -60,7 +70,7 @@ _DISC_WRA_OBJECT = "MTDWRAAnalysisObject"
 
 
 def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft=False,
-            kind="db", check=None):
+            kind="db", check=None, params_required=()):
     """探针定义。`soft=True`：查到 0 只告警不拦（判据本身不是接口自己的硬闸门）。
 
     `gui_only=True` 只有一条判据：**数据层到底有没有写者**。写了它 = 缺块永不按「更早板块会产它」
@@ -72,10 +82,16 @@ def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft
       · "files" —— 探针走 `check(params)` 的**文件面**判据（产物在输出目录，不在库里，
                     DB 计数探不到）。check 返回 (status, count, boundary)；params 由调用方
                     在 run_probe 的 `params` 形参给（缺参一律 unknown，预检绝不因它 blocking）。
+
+    `params_required`（2026-11-10 限功率/大风场接入新增）：DB 探针可以声明自己吃哪些行级
+    params（如综合名 `analysis`），SQL 里用 `{analysis}` 占位。声明了却缺参 → unknown
+    （不猜、不报成「缺对象」）；未声明时行为与改动前完全一致（零参数占位）。`scope="params"`
+    表示「作用域由 params 决定，不需要站点名」，与 scope="site" 的「缺站点=unknown」区分开。
     """
     return {"label": label, "owner": owner, "sql": sql, "scope": scope,
             "boundary": boundary, "gui_only": gui_only, "soft": soft,
-            "kind": kind, "check": check}
+            "kind": kind, "check": check,
+            "params_required": tuple(params_required or ())}
 
 
 def _check_export_result_outputs(params):
@@ -333,6 +349,50 @@ PROBES = {
                  "ComputationId 键映射（零综合 → PRECONDITION），故全新 case 的首张卡仍是"
                  "硬前置；克隆路径同理要吃 --clone-from 源。"),
 
+    # --- 综合作用域的两条写后探针（2026-11-10 限功率 / 大风场并进 Excel 编排器） -------
+    # 这两个板块按**综合名**写库（CurtailmentConstraints / WRAAnalysisParameters 都挂在
+    # WRAAnalysis 上，不挂站点），所以它们的判据不能用 scope="site"（多站点工作簿里
+    # default_site=None 会把 site 作用域探针全打成 unknown，写后核验形同虚设），也不该
+    # 用 scope="global"（那会把「任何综合有规则」当成「这一张综合有规则」）。改为
+    # scope="params" + params_required=("analysis",)：由调用方给行上的综合名，SQL 用
+    # {analysis} 占位（_literal 收口，非 ASCII 走 UTF-16LE hex，CP936 通道不可改写）。
+    # 判别值取自写者自己的常量（mup_turbine_import.DISC_CURTAILMENT_CONSTRAINT /
+    # mup_largepark_import.DISC_LARGEPARK_FILE）：本模块只读比对，不改写它们。
+    "curtailment_constraint_rows": _atomic(
+        "综合限功率规则（CurtailmentConstraints 行）", "turbine",
+        "SELECT COUNT(*) FROM dbo.CurtailmentConstraints cc "
+        "JOIN dbo.WRAAnalysis w ON w.Id=cc.WRAAnalysis_Id "
+        "WHERE cc.Discriminator='MTDCurtailmentConstraint' "
+        "AND w.Id IN ({analysis_sub});",
+        scope="params", params_required=("analysis",),
+        boundary="写者= mup_turbine_import --curtailment-json（2026-11-10 由 excel 编排器"
+                 "curtailment sheet 调用）：综合作用域三件事——CurtailmentConstraints"
+                 "（含 Conditions 树）+ CurtailmentOperationModes + "
+                 "WRAAnalysisElementsWT_CurtailmentConstraints 规则×风机元素关联。"),
+
+    "largepark_parameters_rows": _atomic(
+        "综合大风场开关（WRAAnalysisParameters.Wake_LargeParkComputation=1）", "comprehensive",
+        "SELECT COUNT(*) FROM dbo.WRAAnalysisParameters p "
+        "WHERE p.Wake_LargeParkComputation=1 AND p.WRAAnalysis_Id IN ({analysis_sub});",
+        scope="params", params_required=("analysis",),
+        boundary="写者= mup_largepark_import（2026-11-10 由 excel 编排器 large-park sheet "
+                 "调用）：激活综合的 Wake_LargeParkComputation 并 upsert "
+                 "WRAAnalysisLargeParkConfiguration 场区参数行。"),
+
+    # 多边形是**可选**输入（不给 --polygon-geojson 就没有 Files 行），所以这一项 soft：
+    # 查到 0 只说明「这次没配多边形文件」，不是缺块。挂在复合探针里与开关项一起报，
+    # 「=1 且 Files 有大风场行」两问各报各的，不用一条 SQL 把两件事糊成 count>0。
+    "largepark_file_rows": _atomic(
+        "综合大风场多边形文件行（Files，Discriminator=MTDWRAAnalysisLargeParkFile）",
+        "comprehensive",
+        "SELECT COUNT(*) FROM dbo.Files f "
+        "JOIN dbo.WRAAnalysisLargeParkConfiguration lp ON lp.Id=f.LargeParkFile_Id "
+        "WHERE f.Discriminator='MTDWRAAnalysisLargeParkFile' "
+        "AND lp.WRAAnalysis_Id IN ({analysis_sub});",
+        scope="params", params_required=("analysis",), soft=True,
+        boundary="多边形是可选输入（--polygon-geojson 缺省则不写 Files 行）；本项为软判据："
+                 "查到 0 只提示「这张综合没有场区多边形文件」，不拦。"),
+
     # 文件面探针（2026-11-08 export_result 接入）：离线导出产物落在输出目录、不落库，
     # DB 计数探不到，所以这是注册表里第一条 kind="files" 的探针。命名与解析唯一口径是
     # mup_offline_export.build_output_names（不新造第二套）；sha256 自洽 = manifest 里
@@ -356,6 +416,9 @@ COMPOSITE_PROBES = {
                           "element_point_rows", "weather_sector_linkage_rows"],
     "synthesis_preconditions": ["configuration_elements_rows",
                                 "synthesis_seed_rows", "cfd_object_rows"],
+    # 大风场的「=1 且 Files 有大风场行」是两问，用复合探针逐项报（不是首个即停）：
+    # 开关项硬判（写后应当为 1），Files 项 soft（多边形可选，见该探针 boundary）。
+    "largepark_wake_rows": ["largepark_parameters_rows", "largepark_file_rows"],
 }
 
 
@@ -404,10 +467,12 @@ def resolve_site_id(query_rows, db, site_name):
     return None
 
 
-def _render_sql(spec, site_name):
-    """把探针 SQL 的两个占位符展开成只读 SQL。
+def _render_sql(spec, site_name, params=None):
+    """把探针 SQL 的占位符展开成只读 SQL。
 
-    `{site_sub}` → 站点 Id 子查询，`{site}` → 转义后的站点名字面量。占位符在这里统一展开，
+    `{site_sub}` → 站点 Id 子查询，`{site}` → 转义后的站点名字面量，`{<param>}` →
+    调用方 params 里同名值的字面量（**只展开探针自己声明的 params_required**，不拿
+    params 里的任意键去猜 SQL 形状）。占位符在这里统一展开，
     不在表定义里展开：`"a" + X + "b".format(...)` 的 `.format` 只绑到最后一段字面量，
     表定义里写 `.format` 会静默漏掉前半段的占位符（本机实扫踩到，SQL 原样带着 `{site_sub}`
     发给 sqlcmd）。表定义保持纯字符串拼接 + 本函数展开，才不会再被优先级咬到。
@@ -416,6 +481,13 @@ def _render_sql(spec, site_name):
     if sql is None:
         return None
     sql = sql.replace("{site_sub}", _SITE_ID_SUBQUERY)
+    # 必须在 params 循环**之前**展开：{analysis_sub} 里本身就带 {analysis}（三处），
+    # 先填 params 会把子查询里的占位符留在原地。
+    sql = sql.replace("{analysis_sub}", _ANALYSIS_ID_SUBQUERY)
+    for key in spec.get("params_required") or ():
+        placeholder = "{" + key + "}"
+        if placeholder in sql:
+            sql = sql.replace(placeholder, _literal((params or {}).get(key)))
     return sql.replace("{site}", _literal(site_name))
 
 
@@ -433,8 +505,9 @@ def run_probe(query_rows, db, name, site_name=None, params=None):
     unknown=判不了（DB 不可达、站点未解析、探针名不认识、返回值不是计数）。
 
     `params`（2026-11-08）：文件面探针（kind="files"）的行级判据输入（如导出步的
-    output_dir/name/synthesis），DB 探针不消费它；不给或缺参时文件探针一律 unknown
-    ——预检在无行级上下文的场景调它，绝不能因缺参把「判不了」升级成「缺对象」。
+    output_dir/name/synthesis）；2026-11-10 起 DB 探针也能声明 params_required
+    （如综合作用域探针的 analysis）。不给或缺参时一律 unknown——预检在无行级上下文的
+    场景调它，绝不能因缺参把「判不了」升级成「缺对象」。
     """
     wanted = str(name or "none")
     members = COMPOSITE_PROBES.get(wanted) or [wanted]
@@ -466,11 +539,21 @@ def run_probe(query_rows, db, name, site_name=None, params=None):
         if spec["scope"] == "none":
             out.append(_result(member, spec, STATUS_READY))
             continue
+        required = spec.get("params_required") or ()
+        if required:
+            given = params if isinstance(params, dict) else {}
+            missing = [key for key in required
+                       if not str(given.get(key) or "").strip()]
+            if missing:
+                out.append(_result(member, spec, STATUS_UNKNOWN,
+                                   boundary="探针 {} 缺行级 params（{}）：无法定位作用域"
+                                            .format(member, "/".join(missing))))
+                continue
         if spec["scope"] == "site" and not str(site_name or "").strip():
             out.append(_result(member, spec, STATUS_UNKNOWN,
                                boundary="未解析站点名，预检无法判定"))
             continue
-        sql = _render_sql(spec, site_name)
+        sql = _render_sql(spec, site_name, params)
         try:
             rows = query_rows(db, sql)
         except Exception as exc:  # noqa: BLE001 - 只读探针失败不得伪装成「缺对象」

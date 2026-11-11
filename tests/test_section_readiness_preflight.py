@@ -207,6 +207,120 @@ class TestProbeRegistry(unittest.TestCase):
         self.assertEqual(results[0]["status"], sr.STATUS_UNKNOWN)
 
 
+class TestAnalysisScopedProbeParams(unittest.TestCase):
+    """2026-11-10：限功率 / 大风场的写后探针是**综合作用域**的（按综合名问，不按站点）。
+
+    两条判据都挂在 WRAAnalysis 上，不能拿 scope="site"（多站点工作簿里 default_site=None
+    会把它们全打成 unknown），也不能拿 scope="global"（「任何综合有规则」不等于「这一张
+    综合有规则」）。契约：scope="params" + params_required=("analysis",)，SQL 用
+    {analysis} 占位、由调用方给行上的综合名；缺参一律 unknown，绝不报成「缺对象」。
+    """
+
+    def test_curtailment_probe_declares_the_analysis_param(self):
+        spec = sr.PROBES["curtailment_constraint_rows"]
+        self.assertEqual(spec["scope"], "params")
+        self.assertEqual(spec["params_required"], ("analysis",))
+        self.assertEqual(spec["owner"], "turbine")
+        self.assertFalse(spec["soft"])
+        sql = sr._render_sql(spec, None, {"analysis": "COMP1"})
+        self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"))
+        self.assertIn("dbo.CurtailmentConstraints", sql)
+        self.assertIn("MTDCurtailmentConstraint", sql)
+        # 选择器三形（综合名/序号/GUID）都认：写者按这三形解析，探针不能只认名字，
+        # 否则 Excel 里填序号/GUID 时写成功了却被判 missing（假停链）。
+        self.assertIn("Name=N'COMP1'", sql)
+        self.assertIn("CONVERT(nvarchar(36), Id)=N'COMP1'", sql)
+        self.assertIn("CONVERT(nvarchar(36), SynthesisNumber)=N'COMP1'", sql)
+        self.assertNotIn("{analysis}", sql)
+        # 综合作用域：不经站点子查询（站点名在这条判据里不参与）
+        self.assertNotIn("dbo.Sites", sql)
+
+    def test_curtailment_probe_without_params_is_unknown_not_missing(self):
+        for params in (None, {}, {"analysis": ""}):
+            results = sr.run_probe(_fake_rows(), "MUPLocalDb",
+                                   "curtailment_constraint_rows", None, params=params)
+            self.assertEqual(results[0]["status"], sr.STATUS_UNKNOWN, params)
+            self.assertIn("analysis", results[0]["boundary"])
+
+    def test_curtailment_probe_counts_rows_under_that_analysis(self):
+        seen: list = []
+
+        def _rows(db, sql):
+            seen.append(sql)
+            return [["3"]]
+
+        results = sr.run_probe(_rows, "MUPLocalDb", "curtailment_constraint_rows", None,
+                               params={"analysis": "综合1"})
+        self.assertEqual(results[0]["status"], sr.STATUS_READY)
+        self.assertEqual(results[0]["count"], 3)
+        # 非 ASCII 综合名与站点名同款收口：hex 字面量，CP936 通道不改写
+        self.assertIn("CONVERT(nvarchar(max), 0x", seen[0])
+        self.assertTrue(all(ord(ch) < 128 for ch in seen[0]), seen[0])
+
+    def test_largepark_composite_has_hard_switch_and_soft_file_row(self):
+        self.assertEqual(sr.COMPOSITE_PROBES["largepark_wake_rows"],
+                         ["largepark_parameters_rows", "largepark_file_rows"])
+        switch = sr.PROBES["largepark_parameters_rows"]
+        files = sr.PROBES["largepark_file_rows"]
+        self.assertFalse(switch["soft"], "开关项是写后硬判：Wake_LargeParkComputation 要为 1")
+        self.assertTrue(files["soft"], "多边形可选：没有 --polygon-geojson 时就没有 Files 行")
+        self.assertEqual(switch["owner"], "comprehensive")
+        sql = sr._render_sql(files, None, {"analysis": "COMP1"})
+        self.assertIn("dbo.Files", sql)
+        self.assertIn("MTDWRAAnalysisLargeParkFile", sql)
+        self.assertIn("dbo.WRAAnalysisLargeParkConfiguration", sql)
+        self.assertIn("Name=N'COMP1'", sql)
+        self.assertNotIn("{analysis", sql, "占位符必须全部展开")
+
+    def test_largepark_composite_reports_both_members(self):
+        """开关=1、多边形=0 → 一项 ready、一项 soft-missing（不拦），两项都报出来。"""
+        def _rows(db, sql):
+            return [["1" if "dbo.WRAAnalysisParameters" in sql else "0"]]
+
+        results = sr.run_probe(_rows, "MUPLocalDb", "largepark_wake_rows", None,
+                               params={"analysis": "COMP1"})
+        self.assertEqual([hit["probe"] for hit in results],
+                         ["largepark_parameters_rows", "largepark_file_rows"])
+        self.assertEqual([hit["status"] for hit in results],
+                         [sr.STATUS_READY, sr.STATUS_MISSING])
+        self.assertTrue(results[1]["soft"])
+
+    def test_composite_reports_second_member_when_first_is_hard_missing(self):
+        """复合探针逐项全跑：第一项硬缺（开关=0）也必须把第二项报出来。
+
+        回归：实现若改成「首个即停」（break/return），这条会红——而预检恰恰要在
+        一次报告里看全两项，否则修好开关后还得再跑一遍才发现 Files 行也缺。
+        """
+        def _rows(db, sql):
+            return [["0" if "dbo.WRAAnalysisParameters" in sql else "1"]]
+
+        results = sr.run_probe(_rows, "MUPLocalDb", "largepark_wake_rows", None,
+                               params={"analysis": "COMP1"})
+        self.assertEqual([hit["probe"] for hit in results],
+                         ["largepark_parameters_rows", "largepark_file_rows"])
+        self.assertEqual([hit["status"] for hit in results],
+                         [sr.STATUS_MISSING, sr.STATUS_READY])
+        self.assertFalse(results[0]["soft"], "开关项是硬判")
+
+    def test_composite_continues_after_first_member_raises(self):
+        """第一项查询抛异常 → 该项 unknown，第二项照常报（不是整条探针作废）。"""
+        def _rows(db, sql):
+            if "dbo.WRAAnalysisParameters" in sql:
+                raise RuntimeError("查询失败")
+            return [["1"]]
+
+        results = sr.run_probe(_rows, "MUPLocalDb", "largepark_wake_rows", None,
+                               params={"analysis": "COMP1"})
+        self.assertEqual([hit["status"] for hit in results],
+                         [sr.STATUS_UNKNOWN, sr.STATUS_READY])
+
+    def test_composite_without_params_is_unknown_not_blocking(self):
+        """预检等无行级上下文的调用面：两项都 unknown（advisory），不许 blocking。"""
+        results = sr.run_probe(_fake_rows(), "MUPLocalDb", "largepark_wake_rows", None)
+        self.assertEqual([hit["status"] for hit in results],
+                         [sr.STATUS_UNKNOWN, sr.STATUS_UNKNOWN])
+
+
 class TestPreflightQueueSemantics(unittest.TestCase):
     """队列序语义：前置会在本队列更早跑就不重复拦；齐备放行；缺块一次报全。"""
 

@@ -46,6 +46,17 @@ class TestCurtailmentSpec(unittest.TestCase):
         self.assertEqual(rules[1].condition.value_max, 12.0)
         self.assertEqual(rules[1].mode, 1)
 
+    def test_priority_defaults_to_one_based_index(self):
+        # GUI: Priority = IndexOf(rule) + 1（IL ApplyToModel）
+        _, _, rules = t.parse_curtailment_payload(_payload())
+        self.assertEqual(rules[0].priority, 1)   # 显式给出，保留
+        self.assertEqual(rules[1].priority, 2)   # 缺省 = 序号 + 1
+        explicit = {"analysis": "综合1", "rules": [
+            {"name": "a", "priority": 7, "condition": {"value_min": 1}},
+            {"name": "b", "priority": 0, "condition": {"value_min": 1}}]}
+        _, _, rules = t.parse_curtailment_payload(explicit)
+        self.assertEqual((rules[0].priority, rules[1].priority), (7, 0))
+
     def test_validate_errors(self):
         bad = t.CurtailmentRule(name="", condition=t.CurtailmentCondition(0, 99, 0.0),
                                 mode=9, rule_type=9)
@@ -76,8 +87,8 @@ class TestCurtailmentPlan(unittest.TestCase):
         self.assertEqual(order.count("WRAAnalysisElementsWT_CurtailmentConstraints"), 4)
         self.assertEqual(len(plan.element_ids), 2)
         self.assertEqual(len(plan.rules), 2)
-        # 条件：Datasense=44 / 运算符 4 / 阈值 25
-        self.assertIn(",0,0,44,4,25.0,NULL,", plan.sql)
+        # 条件：Datasense=44 / 运算符 4 / 阈值 25（单值：ValueMin1=ValueMax1 同值）
+        self.assertIn(",0,0,44,4,25.0,25.0,", plan.sql)
         # Between 带 Max
         self.assertIn(",44,6,6.0,12.0,", plan.sql)
         # 约束挂综合 + 判别值
@@ -127,7 +138,7 @@ class TestCurtailmentPlan(unittest.TestCase):
         plan = res.data["plan_obj"]
         rule_count = len(plan.rules)
         counts = [str(rule_count)] * 3 + [str(len(plan.element_ids) * rule_count)]
-        counts += ["1"] * (len(plan.rules) * 3)
+        counts += ["1"] * (len(plan.rules) * 2)
         with mock.patch.object(t, "_query_rows", return_value=[counts]) as q:
             verified = t._verify_curtailment("MUPLocalDb_x_verify", plan)
         self.assertTrue(verified.ok, verified.message)
@@ -152,7 +163,7 @@ class TestCurtailmentPlan(unittest.TestCase):
         self.assertTrue(res.ok, res.message)
         plan = res.data["plan_obj"]
         with mock.patch.object(t, "_query_rows",
-                               return_value=[["1", "1", "1", "1", "1", "1", "1"]]) as q:
+                               return_value=[["1", "1", "1", "1", "1", "1"]]) as q:
             verified = t._verify_curtailment("MUPLocalDb_x_verify", plan)
         self.assertTrue(verified.ok, verified.message)
         sql = q.call_args.args[1]
@@ -196,6 +207,150 @@ class TestCurtailmentGuards(unittest.TestCase):
             p.write_text(json.dumps(_payload(), ensure_ascii=False), encoding="utf-8")
             rc = t.main(["--curtailment-json", str(p), "--db", "MUPLocalDb", "--apply", "--json"])
         self.assertEqual(rc, 4)  # 生产库先拒
+
+
+class TestCurtailmentShape(unittest.TestCase):
+    """IL 直读口径（curtailment_shape_il_evidence.md）：模式行枚举名/ModeId=0、
+    单值 ValueMax1 镜像、可选 and/or 根。"""
+
+    def _plan(self, rules, elements=1):
+        payload = {"analysis": "综合1", "bind_elements": "all", "rules": rules}
+        analysis, bind, parsed = t.parse_curtailment_payload(payload)
+        side = [["analysis-1"], [["e%d" % i] for i in range(1, elements + 1)], []]
+        with mock.patch.object(t, "_query_rows", side_effect=side):
+            res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, parsed,
+                                           bind=bind, owner_id="owner-1")
+        self.assertTrue(res.ok, res.message)
+        return res.data["plan_obj"]
+
+    @staticmethod
+    def _rule(**kwargs):
+        base = {"name": "规则", "type": "wind", "mode": "power_limit",
+                "power_value": 1000.0,
+                "condition": {"datasense": "wind_speed",
+                              "operator": "greater_than", "value_min": 15.0}}
+        base.update(kwargs)
+        return base
+
+    def _mode_row(self, plan):
+        return [ln for ln in plan.sql.splitlines()
+                if "INSERT INTO dbo.CurtailmentOperationModes" in ln][0]
+
+    def test_mode_row_uses_enum_name_and_zero_mode_id(self):
+        plan = self._plan([self._rule(mode="power_limit", power_value=1000.0)])
+        row = self._mode_row(plan)
+        self.assertIn(",N'PowerLimit',0,1,1000.0,NULL);", row)
+
+        plan = self._plan([self._rule(mode="power_factor", power_value=0.8)])
+        self.assertIn(",N'PowerFactor',0,2,0.8,NULL);", self._mode_row(plan))
+
+        plan = self._plan([self._rule(mode="shutdown", power_value=0.0)])
+        self.assertIn(",N'ShutDown',0,0,0.0,NULL);", self._mode_row(plan))
+
+        plan = self._plan([self._rule(mode="new_curve", power_value=0.0,
+                                      new_curve_mode="WT-A")])
+        self.assertIn(",N'NewCurve',0,3,0.0,N'WT-A');", self._mode_row(plan))
+
+    def test_non_newcurve_mode_never_writes_curve_name(self):
+        plan = self._plan([self._rule(mode="power_limit", power_value=1000.0,
+                                      new_curve_mode="WT-A")])
+        self.assertNotIn("WT-A", self._mode_row(plan))
+
+    def test_value_max_mirrors_min_by_default(self):
+        plan = self._plan([self._rule()])
+        self.assertIn(",44,4,15.0,15.0,", plan.sql)
+
+    def test_explicit_value_max_is_kept(self):
+        plan = self._plan([self._rule(condition={
+            "datasense": "wind_speed", "operator": "between",
+            "value_min": 6.0, "value_max": 12.0})])
+        self.assertIn(",44,6,6.0,12.0,", plan.sql)
+
+    def test_logic_none_is_single_leaf_root(self):
+        plan = self._plan([self._rule()])
+        rule = plan.rules[0]
+        self.assertEqual(rule.logic, "none")
+        self.assertEqual(rule.root_condition_id, "")
+        self.assertEqual(plan.sql.count("INSERT INTO dbo.Conditions"), 1)
+        self.assertIn(",N'MTDConditionFloat',NULL);", plan.sql)
+        constraint = plan.sql.split("INSERT INTO dbo.CurtailmentConstraints")[1]
+        self.assertIn("N'%s'" % rule.condition_id, constraint)
+        self.assertEqual(plan.to_dict()["condition_row_count"], 1)
+        self.assertEqual(plan.to_dict()["rules"][0]["logic"], "none")
+
+    def test_logic_and_inserts_root_before_leaf(self):
+        plan = self._plan([self._rule(logic="and")])
+        rule = plan.rules[0]
+        self.assertEqual(rule.logic, "and")
+        self.assertTrue(rule.root_condition_id)
+        root_pos = plan.sql.index("INSERT INTO dbo.Conditions (Id,ValueType,ConditionType,"
+                                  "Discriminator,Condition_Id)")
+        leaf_pos = plan.sql.index("INSERT INTO dbo.Conditions (Id,ValueType,ConditionType,"
+                                  "Datasense,")
+        mode_pos = plan.sql.index("INSERT INTO dbo.CurtailmentOperationModes")
+        self.assertLess(root_pos, leaf_pos)
+        self.assertLess(leaf_pos, mode_pos)
+        self.assertIn("VALUES (N'%s',6,1,N'MTDCondition',NULL);" % rule.root_condition_id,
+                      plan.sql)
+        self.assertIn(",N'MTDConditionFloat',N'%s');" % rule.root_condition_id, plan.sql)
+        constraint = plan.sql.split("INSERT INTO dbo.CurtailmentConstraints")[1]
+        self.assertIn("N'%s'" % rule.root_condition_id, constraint)
+        self.assertNotIn("N'%s'" % rule.condition_id, constraint)
+        self.assertEqual(plan.to_dict()["condition_row_count"], 2)
+        self.assertEqual(plan.to_dict()["rules"][0]["condition_root_id"],
+                         rule.root_condition_id)
+
+    def test_logic_or_sets_condition_type_two(self):
+        plan = self._plan([self._rule(logic="or")])
+        root_id = plan.rules[0].root_condition_id
+        self.assertIn("VALUES (N'%s',6,2,N'MTDCondition',NULL);" % root_id, plan.sql)
+
+    def test_rollback_deletes_leaf_before_root(self):
+        plan = self._plan([self._rule(logic="and")])
+        rule = plan.rules[0]
+        leaf_del = "DELETE FROM dbo.Conditions WHERE Id=N'%s';" % rule.condition_id
+        root_del = "DELETE FROM dbo.Conditions WHERE Id=N'%s';" % rule.root_condition_id
+        self.assertLess(plan.rollback_sql.index(leaf_del),
+                        plan.rollback_sql.index(root_del))
+
+    def test_mixed_logic_rules_keep_order_per_rule(self):
+        plan = self._plan([self._rule(name="A", logic="and"),
+                           self._rule(name="B", logic="none")], elements=1)
+        self.assertEqual(plan.sql.count("INSERT INTO dbo.Conditions"), 3)
+        self.assertEqual(plan.to_dict()["condition_row_count"], 3)
+
+    def test_validate_rejects_bad_power_and_logic(self):
+        bad_logic = t.CurtailmentRule(name="x", condition=t.CurtailmentCondition(44, 4, 1.0),
+                                     logic="xor")
+        self.assertEqual(len(bad_logic.validate()), 1)
+        bad_factor = t.CurtailmentRule(name="x", condition=t.CurtailmentCondition(44, 4, 1.0),
+                                       mode=2, power_value=1.5)
+        self.assertEqual(len(bad_factor.validate()), 1)
+        zero_limit = t.CurtailmentRule(name="x", condition=t.CurtailmentCondition(44, 4, 1.0),
+                                       mode=1, power_value=0.0)
+        self.assertEqual(len(zero_limit.validate()), 1)
+
+    def test_parse_reads_logic_default_and_case(self):
+        _, _, rules = t.parse_curtailment_payload({"analysis": "A",
+                                                   "rules": [self._rule(logic="AND")]})
+        self.assertEqual(rules[0].logic, "and")
+        _, _, plain = t.parse_curtailment_payload({"analysis": "A", "rules": [self._rule()]})
+        self.assertEqual(plain[0].logic, "none")
+
+    def test_verify_covers_mode_name_modeid_and_root(self):
+        plan = self._plan([self._rule(logic="and", mode="power_limit",
+                                      power_value=1000.0)])
+        counts = ["1", "2", "1", "1", "1", "1", "1"]  # 条件行=2（叶子+AND 根）
+        with mock.patch.object(t, "_query_rows", return_value=[counts]) as q:
+            verified = t._verify_curtailment("MUPLocalDb_x_verify", plan)
+        self.assertTrue(verified.ok, verified.message)
+        text = q.call_args.args[1]
+        self.assertIn("o.ModeId=0", text)
+        self.assertIn("N'PowerLimit'", text)
+        self.assertIn("d.ValueMax1", text)
+        self.assertIn("ValueType=6", text)
+        self.assertIn("ConditionType=1", text)
+        self.assertIn("ABS(CAST(o.PowerFactorOrLimit AS float)", text)
 
 
 if __name__ == "__main__":
