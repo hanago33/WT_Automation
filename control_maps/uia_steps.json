@@ -258,7 +258,7 @@
         "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
         "captured_at": "2026-11-11"
       },
-      "notes": "同一 aid 在树里可能出现多个实例（含 0,0,0,0 的隐藏副本）；必须用 present+enabled+visible 三前置，不能按第一个命中就点。"
+      "notes": "同一 aid 在树里可能出现多个实例（含 0,0,0,0 的隐藏副本）；必须用 present+enabled+visible 三前置，不能按第一个命中就点。 2026-11-11 E2E 副本库实测：CFD/综合 是 navigatable tab，进入后页签行只剩 CFD/新计算/结果；点 `TabControlWithButtons_Button_Left`（back 箭头）可返回站点页签行（建模/元素/CFD/综合）。同一按钮在编辑器全屏时也用于退出，语义是「返回上一层页签」。"
     },
     {
       "id": "mup.cfd.select_tile",
@@ -350,12 +350,12 @@
         "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md#11",
         "captured_at": "2026-11-11"
       },
-      "notes": "实测只画出焦点边框、拿到键盘焦点，UIA 树零差异；8 个 InterestAreas_Button_Edit 仍全灰。卡片不暴露 SelectionItemPattern。下一步由 codex IL 查 Edit 使能链，不要重复双击盲试。"
+      "notes": "实测只画出焦点边框、拿到键盘焦点，UIA 树零差异；8 个 InterestAreas_Button_Edit 仍全灰。卡片不暴露 SelectionItemPattern。codex 只读 IL：Edit 绑定 EditSelectedElementCommand，参数为祖先 MUPMSCElementListView.ElementType；CanExecute 经 MUPMSCInterestAreasViewModel 许可证门进入 MBAInterestAreasViewModel.CanEditElement，要求加载态、Explorer.SelectedData 非空且类型匹配及 PostCFD/结果引用上下文校验。真正写入 IsSelected/SelectedDatas 才会经 Explorer.SelectionChanged 刷新 Edit；空白带双击只证明焦点，未证明 VM 选中态。下一次按 codex_mapping_edit_enablement.md 单击 Mapping(1) 标题 (476,287) 后读 SelectedData 与 8 个 Edit enabled；不要重复双击盲试。无真机验证，status 保持 blocked。"
     },
     {
       "id": "mup.mapping.select_card.title_click",
       "title": "元素页：单击 Mapping(1) 标题文字尝试选中",
-      "status": "unverified",
+      "status": "blocked",
       "window": {
         "process": "MUPSmartClient.exe"
       },
@@ -383,11 +383,11 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/_cap3b_00_before.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md#11.8",
+        "tree": "_dispatch/synthesis_page_crawl/mapping_title_click_evidence/before_title_click.json + after_title_click.json",
+        "report": "_dispatch/synthesis_page_crawl/specs/spec_codex_mapping_edit_enablement.md",
         "captured_at": "2026-11-11"
       },
-      "notes": "offset 是 2026-11-11 窗口 [144,57,1776,975] 下卡片中心到标题中心的相对值，窗口尺寸变化后必须重算；只在 codex 给出使能链结论后使用。"
+      "notes": "offset 是 2026-11-11 窗口 [144,57,1776,975] 下卡片中心到标题中心的相对值，窗口尺寸变化后必须重算；只在 codex 给出使能链结论后使用。 2026-11-11 真机受控观测（DEMO 站点/元素页，窗口 [144,57,1776,975]）：进入元素页后 8 个 Edit 全灰；单击 Mapping(1) 标题中心 (476,287) 一次，point 来自实时 rect [225,279,728,295]，未用旧 offset。结果：卡片 RadListBoxItem 获得键盘焦点（focus False→True），但 8 个 InterestAreas_Button_Edit 仍全部 enabled=False，无 MBAMappingEditionView 出现；SelectedData/SelectedDatas 无法经 UIA 只读获得。结论：焦点≠ViewModel 选中态，本手势不能作为打开绘图编辑器的入口。codex 静态建议的下一分支是 hit-test 归属 / Case.IsLoaded / IsReadOnly / PostCFD 门值观测；但 2026-11-11 加密狗再次拔出，GUI 全部暂停，本条保持 blocked，不重复点击。 2026-11-11 加密狗插回后复测（窗口已最大化 [0,0,1920,1032]，标题中心变为 (332,230)）：① 卡片不暴露 SelectionItemPattern（Select() 抛 NoPatternInterfaceError）；② 单击标题仅获得键盘焦点，8 个 Edit 仍全灰；③ 随后发送一次 SPACE 无变化。同时刻 Add 8/8 enabled、Edit 0/8、Delete 0/8，说明许可证/加载态大体正常，缺口在 Explorer.SelectedData 未写入。证据：_dispatch/synthesis_page_crawl/_map_select_probe.json。UIA 常规手势（单击标题/双击空白/SPACE/SelectionItemPattern）均已试过且无效，不再盲试。 2026-11-11 新站对照（MUPLocalDb_e2e_gui_verify 的 E2E站，无 PostCFD 结果）：单击 Mapping1 标题后 Edit 仍 0/8、Add 8/8，卡片甚至没有拿到键盘焦点；说明这不是 DEMO 站状态导致的，而是该元素列表的 UIA 选中通路整体不成立。证据：_dispatch/synthesis_page_crawl/gui_e2e_spotcheck_result.json、gui_e2e_site_*.png。"
     },
     {
       "id": "mup.mapping.open_editor",
@@ -420,7 +420,50 @@
         "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md#11",
         "captured_at": "2026-11-11"
       },
-      "notes": "页面上有 8 个同 aid 的 Edit；真机实测全部 enabled=False，Invoke 被 WPF 拒绝。前置 enabled 未满足时台账会拒绝执行，不得盲点。"
+      "notes": "页面上有 8 个同 aid 的 Edit；真机实测全部 enabled=False，Invoke 被 WPF 拒绝。前置 enabled 未满足时台账会拒绝执行，不得盲点。codex 静态 IL：按钮 enabled 由 WPF 按 EditSelectedElementCommand.CanExecute(ElementType) 反算；CanExecute 依赖 CreateSaveDuplicateAuthorized、Case/VM 加载态、非空且类型匹配的 Explorer.SelectedData 及 ContextualValidator 的 PostCFD/映射结果引用校验。样式层可能有 !MUPMSCElementListView.IsReadOnly，但 BAML deferred 节点归属 UNKNOWN；MBAElementEditorViewModel.IsElementReadOnly 是编辑器字段只读，不是按钮门。当前运行时门值与选中态未观测，status 保持 blocked。 2026-11-11 补证：单击 Mapping(1) 标题仅把键盘焦点移到卡片，8 个 Edit 仍全灰（evidence: mapping_title_click_evidence/）。焦点变化不触发 Edit 使能，不得据此推断已选中。 2026-11-11 补证 2：最大化窗口下重测，SelectionItemPattern 不可用，SPACE 也不能把焦点转成选中；Add=8/8、Edit=0/8、Delete=0/8，编辑/删除成对灰，符合「需要 SelectedData」。下一步应在不依赖选中态的场景（新站/无 PostCFD 结果）验证 Edit，或改走非 UIA 的选中路径，需另行授权。"
+    },
+    {
+      "id": "mup.dashboard.open_site.double",
+      "title": "主面板站点列表：双击站点名打开站点编辑器",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "class_name": "TextBlock",
+        "control_type": "Text",
+        "name": "{{SITE_NAME}}"
+      },
+      "action": {
+        "kind": "double_click",
+        "button": "left"
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "present",
+          "selector": {
+            "automation_id": "MainView_TabControl_SiteName"
+          },
+          "timeout_s": 15
+        }
+      ],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/gui_test_site_projection/test_site_modeling.json",
+        "screenshot": "_dispatch/synthesis_page_crawl/gui_test_site_projection/test_site_modeling.png",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "真机 2026-11-11（窗口最大化 [0,0,1920,1032]）：主面板 SitesExplorerView_GridView_SitesList 里单击站点名只更新右侧详情，双击才打开站点编辑器页签（MainView_TabControl_SiteName 出现对应站名）。{{SITE_NAME}} 由调用方替换；同屏站点有 test/DEMO/ExcelP0样例站，按 name 精确匹配。"
     }
   ]
 }
