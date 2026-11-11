@@ -499,3 +499,24 @@ class TestSynthesisWhitelistSQLGeneration:
         assert m["ExtremeWind_Reference"] == "2"
         assert m["Wake_AlphaMax"] == "42.5"
         assert m["Wake_PointsComputation"] == "0"
+
+
+class TestTokenMatchesTolerance:
+    """写后回读比对容差（P2-1）：real 大数量级小数不假失败，int 仍严格。"""
+
+    def test_real_large_magnitude_rounding_passes(self):
+        # real 只有约 7 位十进制有效数字：50500.7 回读为 50500.699
+        assert msi._token_matches("50500.699", "50500.7")
+        assert msi._token_matches("4000.6998", "4000.7")
+
+    def test_real_small_rounding_passes(self):
+        assert msi._token_matches("0.15000001", "0.15")
+
+    def test_integer_tokens_compare_exactly(self):
+        # 整数列回读无舍入，不能被相对容差放松
+        assert not msi._token_matches("2000000000", "2000000001")
+        assert msi._token_matches("2", "2")
+
+    def test_null_stays_strict(self):
+        assert msi._token_matches("NULL", "NULL")
+        assert not msi._token_matches("0", "NULL")

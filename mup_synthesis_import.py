@@ -2505,16 +2505,31 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
                            data={"checks": checks})
 
 
+def _is_int_token(token: str) -> bool:
+    """纯整数字面量（含符号）判定；用于整数列严格比对，避免被相对容差放松。"""
+    return token.lstrip("+-").isdigit()
+
+
 def _token_matches(token: Any, expected: str) -> bool:
-    """写后回读 token 与期望字面量比对：NULL 严格、数值按 1e-6 容差、其余文本全等。"""
+    """写后回读 token 与期望字面量比对。
+
+    NULL 严格；整数 token 按整数严格相等（int 列回读无舍入）；其余数值按
+    「绝对 1e-6 或相对 1e-6」容差——`real` 只有约 7 位十进制有效数字，
+    大数量级小数（如 50500.7 回读 50500.699）在纯绝对容差下会被误判失败。
+    其余文本全等。
+    """
     raw = str(token if token is not None else "").strip()
     exp = str(expected).strip()
     if exp.upper() == "NULL":
         return raw.upper() == "NULL"
+    if _is_int_token(raw) and _is_int_token(exp):
+        return int(raw) == int(exp)
     try:
-        return abs(float(raw) - float(exp)) < 1e-6
+        rawn = float(raw)
+        expn = float(exp)
     except ValueError:
         return raw == exp
+    return abs(rawn - expn) <= max(1e-6, 1e-6 * abs(expn))
 
 
 def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
