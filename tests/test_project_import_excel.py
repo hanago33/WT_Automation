@@ -892,6 +892,171 @@ class TestCurtailmentSection(unittest.TestCase):
         errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
         self.assertEqual(errors, [], errors)
 
+    def test_bind_elements_single_row(self):
+        """bind 出现在 payload 的 bind_elements：指定机型、显式 all、留空=all。"""
+        # 1. 显式指定机型名
+        calls = []
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": [
+            _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown")
+        ]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        payload = self._curtailment_calls(calls)[0]["payload"]
+        self.assertEqual(payload["bind_elements"], "WT6250D220-Test")
+
+        # 2. 显式 all
+        calls = []
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": [
+            _row("curtailment", analysis="综合1", name="R2", bind="all", mode="shutdown")
+        ]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"])
+        payload = self._curtailment_calls(calls)[0]["payload"]
+        self.assertEqual(payload["bind_elements"], "all")
+
+        # 3. 留空（None）= all
+        calls = []
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": [
+            _row("curtailment", analysis="综合1", name="R3", mode="shutdown")
+        ]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"])
+        payload = self._curtailment_calls(calls)[0]["payload"]
+        self.assertEqual(payload["bind_elements"], "all")
+
+    def test_hysteresis_columns_in_condition(self):
+        """迟滞三列进 condition：true+数值进入/退出、false 保留、空值省略。"""
+        calls = []
+        rows = [
+            # 规则 1：迟滞全配 (true, enter, exit)
+            _row("curtailment", analysis="综合1", name="R_HYST_ON", mode="shutdown",
+                 datasense="wind_speed", operator="greater_than", value_min=15.0,
+                 hysteresis=True, hysteresis_enter=12.5, hysteresis_exit=10.0),
+            # 规则 2：显式 false（false 是显式布尔值，保留不略，enter/exit 为空省略）
+            _row("curtailment", analysis="综合1", name="R_HYST_FALSE", mode="shutdown",
+                 datasense="wind_speed", operator="greater_than", value_min=20.0,
+                 hysteresis=False),
+            # 规则 3：迟滞三列均留空（全部省略）
+            _row("curtailment", analysis="综合1", name="R_HYST_NONE", mode="shutdown",
+                 datasense="wind_speed", operator="less_than", value_min=3.0),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        payload = self._curtailment_calls(calls)[0]["payload"]
+        rules = payload["rules"]
+        self.assertEqual(len(rules), 3)
+
+        # 规则 1 断言：三键俱在且类型正确
+        c1 = rules[0]["condition"]
+        self.assertIs(c1["hysteresis"], True)
+        self.assertEqual(c1["hysteresis_enter"], 12.5)
+        self.assertEqual(c1["hysteresis_exit"], 10.0)
+
+        # 规则 2 断言：hysteresis=False 显式保留，enter/exit 不在 condition 中
+        c2 = rules[1]["condition"]
+        self.assertIs(c2["hysteresis"], False)
+        self.assertNotIn("hysteresis_enter", c2)
+        self.assertNotIn("hysteresis_exit", c2)
+
+        # 规则 3 断言：三键均不在 condition 中
+        c3 = rules[2]["condition"]
+        self.assertNotIn("hysteresis", c3)
+        self.assertNotIn("hysteresis_enter", c3)
+        self.assertNotIn("hysteresis_exit", c3)
+
+    def test_multi_row_bind_resolution_and_conflict(self):
+        """同组多行时 bind 的取值规则（含冲突 fail-closed）。"""
+        # 1. 组内两行机型名一致 -> 成功，bind_elements 为该机型
+        calls = []
+        rows_ok1 = [
+            _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown"),
+            _row("curtailment", analysis="综合1", name="R2", bind="WT6250D220-Test", mode="shutdown"),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_ok1})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"])
+        self.assertEqual(self._curtailment_calls(calls)[0]["payload"]["bind_elements"], "WT6250D220-Test")
+
+        # 2. 首行给机型名，次行留空（继承首行） -> 成功，bind_elements 为该机型
+        calls = []
+        rows_ok2 = [
+            _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown"),
+            _row("curtailment", analysis="综合1", name="R2", mode="shutdown"),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_ok2})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"])
+        self.assertEqual(self._curtailment_calls(calls)[0]["payload"]["bind_elements"], "WT6250D220-Test")
+
+        # 3. 冲突 A：首行给机型 A，次行给机型 B -> fail-closed 拦截
+        calls = []
+        rows_err_ab = [
+            _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown"),
+            _row("curtailment", analysis="综合1", name="R2", bind="WT_OTHER", mode="shutdown"),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_err_ab})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertFalse(report["ok"])
+        self.assertIn("冲突", " ".join(report["errors"]))
+        self.assertEqual(len(calls), 0, "冲突时不调接口")
+        # 直接调用 curtailment_payloads 也必须抛 BuildError
+        with self.assertRaises(eb.BuildError):
+            eb.curtailment_payloads([
+                {"analysis": "综合1", "name": "R1", "bind": "WT6250D220-Test"},
+                {"analysis": "综合1", "name": "R2", "bind": "WT_OTHER"},
+            ])
+
+        # 4. 冲突 B：首行给机型 A，次行给 all -> fail-closed 拦截
+        calls = []
+        rows_err_all = [
+            _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown"),
+            _row("curtailment", analysis="综合1", name="R2", bind="all", mode="shutdown"),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_err_all})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertFalse(report["ok"])
+        self.assertIn("冲突", " ".join(report["errors"]))
+        with self.assertRaises(eb.BuildError):
+            eb.curtailment_payloads([
+                {"analysis": "综合1", "name": "R1", "bind": "WT6250D220-Test"},
+                {"analysis": "综合1", "name": "R2", "bind": "all"},
+            ])
+
+        # 5. 冲突 C：首行留空（默认 all），次行给特定机型 -> fail-closed 拦截
+        calls = []
+        rows_err_empty_then_specific = [
+            _row("curtailment", analysis="综合1", name="R1", mode="shutdown"),
+            _row("curtailment", analysis="综合1", name="R2", bind="WT6250D220-Test", mode="shutdown"),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_err_empty_then_specific})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertFalse(report["ok"])
+        self.assertIn("冲突", " ".join(report["errors"]))
+        with self.assertRaises(eb.BuildError):
+            eb.curtailment_payloads([
+                {"analysis": "综合1", "name": "R1"},
+                {"analysis": "综合1", "name": "R2", "bind": "WT6250D220-Test"},
+            ])
+
 
 class TestLargeParkSection(unittest.TestCase):
     """2026-11-10：large-park sheet（大风场）接进 Excel 编排器。
