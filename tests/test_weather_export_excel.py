@@ -11,13 +11,14 @@
      - EXPORT_COLUMNS 注册 production-kind（enum, 规范词汇对齐 sorted(PRODUCTION_KINDS)）；
      - 空默认：留空时进入 job 为 with_wake（写者默认口径）；
      - 合法值：进入 job 并传给 runner（注入 fake runner 断言形参）；
-     - 静态校验：非法值在 validate_tables / _export_job_from_row 静态报错拦截（EXIT_INPUT）；
+     - 校验：解析期 enum（_coerce）与 _export_job_from_row 兜底双重拦截（EXIT_INPUT）；
      - dry-run 参数校验：_dry_run_export_check 对非法 production_kind 报错拦截；
      - _default_export_runner 透传 production_kind 给 export_case；
-     - 真实产物验证（若 Vault .wrp 在场）：核验 without_wake_and_curtailment 的 manifest 与报表文本口径。
+     - 真实产物验证（须显式设 MUP_VERIFY_WRP）：核验 without_wake_and_curtailment 的 manifest 与报表文本口径。
 """
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -31,11 +32,10 @@ import mup_matrix_expander as expander
 import mup_offline_export as moe
 import mup_weather_import as mwi
 
-GUID = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
-VAULT_WRP = Path(
-    r"H:\ProgramData\Meteodyn\MUP\local_liao_be917e43-a15c-4db7-8573-822cecb16f78"
-    r"\SYNTHESIS_FILES\ea368c7f-9810-487d-be4c-bbcc9339c83e_synthesis_2.wrp"
-)
+# 机器无关的案例令牌：只作 Vault 身份链字符串，不指向本机任何真实 Case/GUID。
+GUID = "00000000-0000-4000-8000-0000000000d3"
+# 真实 Vault 回归必须显式给路径（避免把本机用户工作区/真实 Case 身份写进仓库）。
+VERIFY_WRP_ENV = "MUP_VERIFY_WRP"
 
 
 class TestWeatherColumnsAndArgv(unittest.TestCase):
@@ -185,20 +185,12 @@ class TestExportResultProductionKind(unittest.TestCase):
             self.assertIn("production-kind", err)
             self.assertIn("不在允许集合", err)
 
-    def test_validate_tables_rejects_illegal_production_kind(self):
-        base_dirs = [Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())]
-        bad_row = {
-            "case": GUID,
-            "synthesis": 2,
-            "output-dir": str(Path(tempfile.mkdtemp()) / "out"),
-            "name": "DEMO",
-            "production-kind": "invalid_kind",
-            "_row": 2,
-        }
-        tables = {"export-result": [bad_row]}
-        errors, warnings = eb.validate_tables(tables, base_dirs)
-        self.assertTrue(any("production-kind" in e and "不在允许集合" in e for e in errors),
-                        errors)
+    def test_coerce_rejects_illegal_production_kind(self):
+        """解析期是第一道门：enum 列的 choices 在 _coerce 就 fail-closed。"""
+        spec = eb.EXPORT_COLUMNS["production-kind"]
+        with self.assertRaises(eb.BuildError) as ctx:
+            eb._coerce("production-kind", spec, "invalid_kind", "export-result 第 2 行")
+        self.assertIn("不在允许集合", str(ctx.exception))
 
     def test_runner_receives_production_kind_via_step(self):
         """注入 fake runner，断言 runner 接收到的形参含生效的 production_kind。"""
@@ -280,12 +272,19 @@ class TestRealVaultExportVerification(unittest.TestCase):
     """实测边界：利用本机已有的 Vault DEMO .wrp 实跑 without_wake_and_curtailment 导出。"""
 
     def test_real_wrp_export_without_wake_and_curtailment(self):
-        if not VAULT_WRP.exists():
-            self.skipTest(f"Vault .wrp 不存在: {VAULT_WRP}")
+        raw = os.environ.get(VERIFY_WRP_ENV)
+        if not raw:
+            self.skipTest(f"未设置 {VERIFY_WRP_ENV}（指向本机真实 _synthesis_<n>.wrp）")
+        wrp = Path(raw)
+        if not wrp.is_file():
+            self.skipTest(f"{VERIFY_WRP_ENV} 指向的文件不存在: {wrp}")
+        match = re.search(r"_synthesis_(\d+)\.wrp$", wrp.name)
+        if not match:
+            self.skipTest(f"{VERIFY_WRP_ENV} 文件名不含 _synthesis_<n>.wrp: {wrp.name}")
 
         with tempfile.TemporaryDirectory() as td:
             res = moe.export_case(
-                td, wrp_path=VAULT_WRP, synthesis=2, name="DEMO_D3_VERIFY",
+                td, wrp_path=wrp, synthesis=int(match.group(1)), name="D3_VERIFY",
                 production_kind="without_wake_and_curtailment", overwrite=True,
             )
             self.assertIn("manifest", res.files)

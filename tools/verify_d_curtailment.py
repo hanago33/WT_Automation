@@ -7,7 +7,6 @@
 3. 验证完成后 DROP 副本库，清理临时目录。
 """
 import json
-import os
 import shutil
 import sys
 import tempfile

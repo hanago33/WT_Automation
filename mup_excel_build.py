@@ -239,7 +239,7 @@ TERRAIN_COLUMNS = {
 }
 
 ROUGHNESS_COLUMNS = {
-    "site": _col("str", required=True, note="挂载目标站点名（Sites.Name 或 Id）"),
+    "site": _col("str", note="挂载目标站点名（Sites.Name 或 Id）；单站点工作簿可留空，由 default_site 兜底"),
     "case": _col("str", note="Case Name 或 Cases.Id（站点下有多个 Case 时必填）"),
     "source": _col("str", required=True, note="粗糙度源名（如 ESA10m_2020 / rough:WC10_2020）"),
     "index-file": _col("str", note="索引文件名（默认按官方 ini 的源↔文件配对解析）"),
@@ -437,10 +437,10 @@ EXPORT_COLUMNS = {
                              "不允许路径分隔符/盘符（防写出 output-dir）"),
     "context": _col("path", note="ExportContext JSON（工作簿元数据）；缺省走 LocalDB "
                                  "build_context 降级尝试（只读生产库，失败不阻断）"),
+    "overwrite": _col("bool", note="输出已存在时是否覆盖（缺省拒，fail-closed）"),
     "production-kind": _col("enum", choices=tuple(sorted(expander.PRODUCTION_KINDS)),
                             note="发电量口径：with_wake / with_curtailment / with_wake_and_curtailment / "
                                  "without_wake_and_curtailment；留空=写者默认 with_wake"),
-    "overwrite": _col("bool", note="输出已存在时是否覆盖（缺省拒，fail-closed）"),
 }
 
 SHEET_COLUMNS: dict[str, dict[str, dict]] = {
@@ -462,6 +462,49 @@ BOOL_FALSE = {"false", "0", "no", "n", "否"}
 
 class BuildError(Exception):
     """fail-closed 输入错误（schema/校验/守卫），退出码 2。"""
+
+
+def _bind_key(value: Any) -> str:
+    """`bind` 的语义比较键：去空白、大小写不敏感；`all` 是大小写不敏感的哨兵。
+
+    写者 `_resolve_elements` 用 `bind.lower() == "all"` 判哨兵、用 SQL 的默认排序规则比机型名，
+    编排器的组内一致性判据必须同口径，否则 `all`/`ALL` 混写会被误报冲突。
+    """
+    text = str(value or "").strip()
+    return "all" if text.casefold() == "all" else text.casefold()
+
+
+def _curtailment_bind_conflicts(analysis: str, group: list[dict]) -> list[str]:
+    """同一综合的多行共享一个 `bind_elements`：返回组内 bind 冲突说明（空 = 一致）。
+
+    判据只在编排器成立（写者一次只收一份 payload，看不到跨行冲突），所以静态校验与
+    `curtailment_payloads` 共用这一份实现，避免两处措辞/口径分叉。
+    """
+    if not group:
+        return []
+    first_row = group[0]
+    first_bind = str(first_row.get("bind") or "").strip()
+    first_key = _bind_key(first_bind)
+    conflicts: list[str] = []
+    for row in group[1:]:
+        row_bind = str(row.get("bind") or "").strip()
+        if not row_bind:
+            continue
+        row_key = _bind_key(row_bind)
+        if first_key:
+            if row_key != first_key:
+                conflicts.append(
+                    "curtailment 综合「{}」第 {} 行 bind「{}」与第 {} 行 bind「{}」冲突："
+                    "同一综合所有规则共享同一个 bind_elements，组内必须一致。"
+                    .format(analysis, row.get("_row", "?"), row_bind,
+                            first_row.get("_row", "?"), first_bind))
+        elif row_key != "all":
+            conflicts.append(
+                "curtailment 综合「{}」第 {} 行 bind 留空（默认 all），但第 {} 行"
+                "指定了 bind「{}」冲突：同一综合所有规则共享同一个 bind_elements，组内必须一致。"
+                .format(analysis, first_row.get("_row", "?"),
+                        row.get("_row", "?"), row_bind))
+    return conflicts
 
 
 # --- 解析 --------------------------------------------------------------------
@@ -889,26 +932,7 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if name:
             curtailment_groups.setdefault(name, []).append(row)
     for analysis_name, group in curtailment_groups.items():
-        first_bind = str(group[0].get("bind") or "").strip()
-        for row in group[1:]:
-            row_bind = str(row.get("bind") or "").strip()
-            if row_bind:
-                if first_bind:
-                    if row_bind != first_bind:
-                        errors.append(
-                            "curtailment 综合「{}」第 {} 行 bind「{}」与第 {} 行 bind「{}」冲突："
-                            "同一综合所有规则共享同一个 bind_elements，组内必须一致。"
-                            .format(analysis_name, row.get("_row", "?"), row_bind,
-                                    group[0].get("_row", "?"), first_bind)
-                        )
-                else:
-                    if row_bind.lower() != "all":
-                        errors.append(
-                            "curtailment 综合「{}」第 {} 行 bind 留空（默认 all），但第 {} 行"
-                            "指定了 bind「{}」冲突：同一综合所有规则共享同一个 bind_elements，组内必须一致。"
-                            .format(analysis_name, group[0].get("_row", "?"),
-                                    row.get("_row", "?"), row_bind)
-                        )
+        errors.extend(_curtailment_bind_conflicts(analysis_name, group))
 
     for row in tables.get("large-park", []):
         where = "large-park 第 {} 行".format(row["_row"])
@@ -930,11 +954,6 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if name and (Path(name).name != name or any(ch in name for ch in ("/", "\\", ":"))):
             errors.append("{} name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
                           "防止五件套写出 output-dir）".format(where, row["name"]))
-        kind = row.get("production-kind") if "production-kind" in row else row.get("production_kind")
-        if kind is not None and str(kind).strip() != "":
-            if str(kind).strip().lower() not in expander.PRODUCTION_KINDS:
-                errors.append("{} production-kind={!r} 不在允许集合 {}".format(
-                    where, kind, sorted(expander.PRODUCTION_KINDS)))
         if row.get("output-dir"):
             resolved = _resolve_output_path(str(row["output-dir"]), base_dirs)
             if resolved.exists() and not resolved.is_dir():
@@ -1027,23 +1046,9 @@ def curtailment_payloads(rows: list[dict]) -> list[dict]:
     for analysis, group in groups.items():
         first_bind = str(group[0].get("bind") or "").strip()
         base_bind = first_bind if first_bind else "all"
-        for idx, row in enumerate(group[1:], start=2):
-            row_bind = str(row.get("bind") or "").strip()
-            if row_bind:
-                if first_bind:
-                    if row_bind != first_bind:
-                        raise BuildError(
-                            "curtailment 综合「{}」第 {} 行 bind「{}」与第 1 行 bind「{}」冲突："
-                            "同一综合所有规则共享同一个 bind_elements，组内必须一致。"
-                            .format(analysis, row.get("_row", idx), row_bind, first_bind)
-                        )
-                else:
-                    if row_bind.lower() != "all":
-                        raise BuildError(
-                            "curtailment 综合「{}」第 1 行 bind 留空（默认 all），但第 {} 行"
-                            "指定了 bind「{}」冲突：同一综合所有规则共享同一个 bind_elements，组内必须一致。"
-                            .format(analysis, row.get("_row", idx), row_bind)
-                        )
+        conflicts = _curtailment_bind_conflicts(analysis, group)
+        if conflicts:
+            raise BuildError("；".join(conflicts))
 
         rules: list[dict] = []
         for row in group:
@@ -1823,17 +1828,16 @@ def _production_vault_root() -> Optional[Path]:
 
 def _dry_run_export_check(job: dict) -> dict:
     """dry-run 的可导出性判据：.wrp 在场 + 命名/覆盖无冲突。只读 Vault，不落盘、不建目录。"""
-    import mup_matrix_expander
     import mup_offline_export
 
     production_kind = job.get("production_kind") or "with_wake"
-    if production_kind not in mup_matrix_expander.PRODUCTION_KINDS:
+    if production_kind not in expander.PRODUCTION_KINDS:
         return {"ok": False, "exit_code": 2, "code": "export",
                 "message": "production_kind={!r} 非法：必须是 {} 之一"
-                           .format(production_kind, sorted(mup_matrix_expander.PRODUCTION_KINDS))}
+                           .format(production_kind, sorted(expander.PRODUCTION_KINDS))}
 
     try:
-        wrp_path = mup_matrix_expander.discover_wrp(
+        wrp_path = expander.discover_wrp(
             case=job["case"], synthesis=int(job["synthesis"]),
             vault=job.get("vault_root"))
     except Exception as exc:  # noqa: BLE001 — MatrixExpandError 等统一回不明成功

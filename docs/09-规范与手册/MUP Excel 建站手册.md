@@ -6,8 +6,8 @@
 ## 1. 它是什么、不是什么
 
 `mup_excel_build.py` 是一层**薄编排器**：读一份多 sheet Excel，按固定顺序调用既有
-接口 CLI，把「建工程 → 建站点 → 挂地形 → 建气象 → 建机型 → 布点位 → 建绘图 →
-配 CFD → 建综合 → 配限功率 → 配大风场 → 离线导出」串成一次可回滚的运行。
+接口 CLI，把「建工程 → 建站点 → 挂地形 → 挂粗糙度 → 建气象 → 建机型 → 布点位 →
+建绘图 → 配 CFD → 建综合 → 配限功率 → 配大风场 → 离线导出」串成一次可回滚的运行。
 
 **是**：
 
@@ -41,15 +41,16 @@
 | 1 | `project` | `mup_project_import` | 工程容器（`dbo.Projects`），串最前 |
 | 2 | `site` | `mup_site_import` | 站点 + Case + Configuration |
 | 3 | `terrain` | `mup_terrain_import` | `--mount-stream` 站点挂载 或 `--tif` 全局库 |
-| 4 | `weather` | `mup_weather_import` | TIM/TI/TISD |
-| 5 | `turbine` | `mup_turbine_import` | `.wtg` → blob → 12 行 |
-| 6 | `element` | `mup_element_import` | mast / turbine / result 点位 |
-| 7 | `mapping` | `mup_mapping_import` | `Quad_*` 绘图区域 |
-| 8 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照（不发送计算） |
-| 9 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆 |
-| 10 | `curtailment` | `mup_turbine_import` | `--curtailment-json` 分支；一行=一条规则 |
-| 11 | `large-park` | `mup_largepark_import` | 一行=一座综合的大风场配置 |
-| 12 | `export-result` | `mup_offline_export` | 离线导出（只读 Vault，无库写） |
+| 4 | `roughness` | `mup_roughness_import` | 站点粗糙度挂载（`EnvironmentData` → `TopographyStream`） |
+| 5 | `weather` | `mup_weather_import` | TIM/TI/TISD |
+| 6 | `turbine` | `mup_turbine_import` | `.wtg` → blob → 12 行 |
+| 7 | `element` | `mup_element_import` | mast / turbine / result 点位 |
+| 8 | `mapping` | `mup_mapping_import` | `Quad_*` 绘图区域 |
+| 9 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照（不发送计算） |
+| 10 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆 |
+| 11 | `curtailment` | `mup_turbine_import` | `--curtailment-json` 分支；一行=一条规则 |
+| 12 | `large-park` | `mup_largepark_import` | 一行=一座综合的大风场配置 |
+| 13 | `export-result` | `mup_offline_export` | 离线导出（只读 Vault，无库写） |
 
 空 sheet 或缺 sheet ⇒ 该步 skipped（不是错误）。**例外**：`project` / `site` 只要
 sheet 在场且列头合法，就必须有数据行，否则静态校验直接报错停链——拦的是
@@ -146,7 +147,29 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `wkt-file` / `center-x` / `center-y` | | | |
 | `allow-projection-overwrite` | bool | | |
 
-### 5.4 weather
+### 5.4 roughness
+
+站点级粗糙度挂载（链上第 4 步，terrain 之后、weather 之前）。写者把粗糙度源解析成
+`EnvironmentData` 行并挂到站点的 `DataSource.TopographyStream_Id`，同时写
+`Case_EnvironmentDatas`；未挂载时计算退化为全域默认值（通常 0.05 m），会影响 AEP。
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `site` | str | | 挂载目标站点；单站点工作簿可留空（`default_site` 兜底），多站点时必填 |
+| `case` | str | | Case Name 或 `Cases.Id`（站点下有多个 Case 时必填） |
+| `source` | str | ✔ | 粗糙度源名（如 `ESA10m_2020` / `rough:WC10_2020`） |
+| `index-file` | str | | 索引文件名；缺省按官方 ini 的源↔文件配对解析 |
+| `unit` | str | | `meter/feet/inch/mile` 或 LengthUnit 数值（默认米） |
+| `density` | str | | 森林密度 `low/normal/high` 或 `1/2/3`（默认 normal） |
+| `info-type` | str | | `roughvalue/canopyheightvalue/code/index/rgb` 或 `0..4`（默认 index） |
+| `file-order-index` | int | | `FileOrderIndex`（金样=0） |
+| `use-rasterization` | bool | | 写 `UseRasterization=1`（金样=0） |
+| `replace` | bool | | 站点已有挂载时替换（旧行写入回滚脚本，可还原） |
+
+判据：`site` 与 `default_site` 至少要有一个（`validate_tables` 里 fail-closed）；
+写后探针 `roughness_mounted` 核对 `MTDSiteRoughnessDataWithDatabase` 判别值计数。
+
+### 5.5 weather
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -155,12 +178,13 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `tim-from` | str | | |
 | `source-db` | str | | `--tim-from` 的源库（只读）；缺省 = `--db` 本身 |
 | `ti` / `tisd` | path | | |
+| `ti-height` / `tisd-height` | float | | 独立湍流/湍流强度文件对应的测量高度（留空走写者缺省） |
 | `height` / `lat` / `lon` | float | ✔ | |
 | `elev` | float | | |
 | `access-level` | enum | | |
 | `owner-id` / `require-freq` | str/bool | | |
 
-### 5.5 turbine
+### 5.6 turbine
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -173,7 +197,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `air-density` / `hub-height` / `elevation` | float | | |
 | `golden-power` / `golden-thrust` | path | | 金样功率/推力曲线 |
 
-### 5.6 element
+### 5.7 element
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -187,7 +211,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `pcm` | bool | | 写 `Elements.PersistentComputationModel`；零综合首种子必开 |
 | `ground-elevation` | float | | `pcm=true` 时每个 mast/turbine 必填 |
 
-### 5.7 mapping
+### 5.8 mapping
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -199,7 +223,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `hz-coord-type` / `config-name` | int/str | | |
 | `no-link` / `allow-no-reference-element` | bool | | |
 
-### 5.8 cfd
+### 5.9 cfd
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -217,7 +241,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `template-cfd` / `job-priority` | str | | |
 | `allow-no-mapping` / `allow-missing-environment` / `allow-no-element` | bool | | |
 
-### 5.9 synthesis
+### 5.10 synthesis
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -247,9 +271,9 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `matrix-dir-max` / `matrix-dir-step` | float | | 默认 360.0 / 1.0 |
 | `matrix-speed-max` / `matrix-speed-min` / `matrix-speed-step` | float | | 默认 60.0 / 0.1 / 0.1 |
 | `weibull-method-mapping` / `weibull-method-points` | int | | 默认 2 / 3 |
-| `params` | str | | 高级参数覆盖，格式 `COL=value;COL=value`（白名单数值/bit 列，见 §5.9.1） |
+| `params` | str | | 高级参数覆盖，格式 `COL=value;COL=value`（白名单数值/bit 列，见 §5.10.1） |
 
-#### 5.9.1 高级参数覆盖（`params` / `--param`）
+#### 5.10.1 高级参数覆盖（`params` / `--param`）
 
 用于 `WRAAnalysisParameters` 上没有专用列的数值/bit 列。白名单是写者里的静态表
 （`mup_synthesis_import.PARAM_WHITELIST`，25 列）：
@@ -271,7 +295,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 - 只在显式给出时覆写：clone 路径未给的列保持克隆源值，seed 路径未给的列保持 `dbo.Parameters` 默认值。
 - **高级参数的业务语义由使用者负责**，写者只保证类型/白名单/重复校验；不作为 GUI 等价能力宣传。
 
-### 5.10 curtailment
+### 5.11 curtailment
 
 一行 = 一条限功率规则；同一 `analysis` 的连续行组成同一份规则集，规则序 = 行序。
 
@@ -279,6 +303,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 |---|---|---|---|
 | `analysis` | str | ✔ | 目标综合名/序号/Id |
 | `name` | str | ✔ | 规则名 |
+| `bind` | str | | 绑定元素：机型名 / 逗号分隔多机型 / `all`（大小写不敏感哨兵）。**同一综合所有规则共享一份 `bind_elements`**，组内必须一致，冲突在静态校验即停链 |
 | `priority` | int | | 留空 = 行序 |
 | `type` | str | | wind/grid/noise/environmental/other（或 0–4） |
 | `mode` | str | | shutdown/power_limit/power_factor/new_curve（或 0–3） |
@@ -287,11 +312,13 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `logic` | str | | none/and/or |
 | `datasense` / `operator` | str | | 触发量与比较符 |
 | `value-min` / `value-max` | float | | 阈值（between 的下界/上界） |
+| `hysteresis` | bool | | 迟滞开关 |
+| `hysteresis-enter` / `hysteresis-exit` | float | | 迟滞进/出阈值（`CurtailmentCondition`） |
 | `description` | str | | |
 
 规则合法性的 owner 是写者（`mup_turbine_import.CurtailmentRule.validate`），编排器不复刻判定。
 
-### 5.11 large-park
+### 5.12 large-park
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -306,7 +333,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 **注意**：场区 GeoJSON 必须落在 MUP 用户工作区（`local_*`）可解析的位置；写进副本 vault 编辑器读不到。
 挂载大风场时写者会强制 `Wake_LargeParkComputation=1`（见 §7）。
 
-### 5.12 export-result
+### 5.13 export-result
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -317,6 +344,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `name` | str | | 输出文件名前缀；不允许路径分隔符/盘符 |
 | `context` | path | | ExportContext JSON；缺省尝试从 LocalDB 构建 |
 | `overwrite` | bool | | 输出已存在时是否覆盖（缺省拒） |
+| `production-kind` | enum | | 发电量口径：`with_wake` / `with_curtailment` / `with_wake_and_curtailment` / `without_wake_and_curtailment`；留空=写者默认 `with_wake`。**写者没有 `without_wake` 别名**，只能用规范词汇 |
 
 行语义：只能指向 Vault 里**已有真实计算产物**的工程。数据层永不实跑综合，
 本链新建站点不会有 `.wrp`，给它们配导出行只会得到 failed 停链。

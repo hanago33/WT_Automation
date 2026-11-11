@@ -75,8 +75,9 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
         self.assertEqual(list(eb.ROUGHNESS_COLUMNS.keys()), expected_cols)
         self.assertEqual(eb.SHEET_COLUMNS.get("roughness"), eb.ROUGHNESS_COLUMNS)
 
-        # 必填项
-        self.assertTrue(eb.ROUGHNESS_COLUMNS["site"]["required"])
+        # 必填项：site 不做列级必填（单站点由 default_site 兜底，多站点在
+        # validate_tables 里按「site 或 default_site 缺一不可」fail-closed）
+        self.assertFalse(eb.ROUGHNESS_COLUMNS["site"]["required"])
         self.assertTrue(eb.ROUGHNESS_COLUMNS["source"]["required"])
         self.assertFalse(eb.ROUGHNESS_COLUMNS["case"]["required"])
         self.assertFalse(eb.ROUGHNESS_COLUMNS["index-file"]["required"])

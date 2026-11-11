@@ -1058,6 +1058,21 @@ class TestCurtailmentSection(unittest.TestCase):
             ])
 
 
+    def test_bind_conflict_comparison_is_case_insensitive(self):
+        """`bind` 组内一致性按大小写不敏感比较：`all`/`ALL` 与机型大小写混写不误报冲突。"""
+        payloads = eb.curtailment_payloads([
+            {"analysis": "综合1", "name": "R1", "mode": "shutdown", "bind": "ALL"},
+            {"analysis": "综合1", "name": "R2", "mode": "shutdown", "bind": "all"},
+        ])
+        self.assertEqual(payloads[0]["bind_elements"], "ALL")
+
+        payloads = eb.curtailment_payloads([
+            {"analysis": "综合2", "name": "R1", "mode": "shutdown", "bind": "WT6250D220-Test"},
+            {"analysis": "综合2", "name": "R2", "mode": "shutdown", "bind": "wt6250d220-test"},
+        ])
+        self.assertEqual(payloads[0]["bind_elements"], "WT6250D220-Test")
+
+
 class TestLargeParkSection(unittest.TestCase):
     """2026-11-10：large-park sheet（大风场）接进 Excel 编排器。
 
