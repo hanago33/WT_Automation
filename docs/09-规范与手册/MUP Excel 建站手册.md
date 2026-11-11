@@ -247,6 +247,29 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `matrix-dir-max` / `matrix-dir-step` | float | | 默认 360.0 / 1.0 |
 | `matrix-speed-max` / `matrix-speed-min` / `matrix-speed-step` | float | | 默认 60.0 / 0.1 / 0.1 |
 | `weibull-method-mapping` / `weibull-method-points` | int | | 默认 2 / 3 |
+| `params` | str | | 高级参数覆盖，格式 `COL=value;COL=value`（白名单数值/bit 列，见 §5.9.1） |
+
+#### 5.9.1 高级参数覆盖（`params` / `--param`）
+
+用于 `WRAAnalysisParameters` 上没有专用列的数值/bit 列。白名单是写者里的静态表
+（`mup_synthesis_import.PARAM_WHITELIST`，25 列）：
+
+- `Wake_*`：`MappingFollowNorm`、`PointsComputation`、`UseWakePropagation`、`IsSiteOffShore`、
+  `DirectionalResolution`、`SweepDirection`、`AlphaMax`、`DiameterDistanceMax`、`SpeedResolution`、
+  `SdMax`、`ScMax`、`PAlignement`
+- `SpeedReductionModelEvm_Resolution`、`SpeedReductionModelPark_DecayConstants` / `Kmax` / `Kmin`
+- `TurbulenceModelQuarton_BladesNumber` / `Reference` / `SpeedRatio`
+- `ExtremeWind_Reference`
+- `Climatology_WeightingDistanceExponent`、`ElementWeightingRadiusNbNearestPoint` /
+  `RadiusSize`、`SurfaceWeightingRadiusNbNearestPoint` / `RadiusSize`
+
+规则：
+
+- 值类型必须匹配：`int` 整数、`real` 有限数、`bit` 只接受 `0/1/true/false`。
+- 未知列、类型错误、同一列重复、或与已有专用 Excel 列指向同一列 → `ImportCode.INPUT`（退出码 2）。
+- `PARAM_PINS` 的 12 项是写者刻意固定的语义，禁止覆盖（另有 3 项是已被专用列覆盖的兜底默认）。
+- 只在显式给出时覆写：clone 路径未给的列保持克隆源值，seed 路径未给的列保持 `dbo.Parameters` 默认值。
+- **高级参数的业务语义由使用者负责**，写者只保证类型/白名单/重复校验；不作为 GUI 等价能力宣传。
 
 ### 5.10 curtailment
 
