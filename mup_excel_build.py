@@ -354,6 +354,7 @@ SYNTHESIS_COLUMNS = {
 CURTAILMENT_COLUMNS = {
     "analysis": _col("str", required=True,
                      note="目标综合名/序号/Id（写者按 WRAAnalysis.Name 解析）；同名的连续行=同一份规则集"),
+    "bind": _col("str", note="绑定的风机集合：机型名或 all；留空=all（同综合多行共享同一个 bind_elements，组内冲突则强拒）"),
     "name": _col("str", required=True, note="规则名（CurtailmentConstraints.Name）"),
     "priority": _col("int", note="规则优先级；留空=写者按行序（第 n 行 → n）"),
     "type": _col("str", note="CurtailmentType：wind/grid/noise/environmental/other（或 0..4）；留空=wind"),
@@ -368,6 +369,9 @@ CURTAILMENT_COLUMNS = {
     "operator": _col("str", note="比较符：greater_than/between/...；留空=greater_than"),
     "value-min": _col("float", note="条件阈值（between 的下界）"),
     "value-max": _col("float", note="between/not_between 的上界"),
+    "hysteresis": _col("bool", note="是否启用迟滞区间；留空=不启用(False)"),
+    "hysteresis-enter": _col("float", note="迟滞进入值（HysteresisValueEnter）"),
+    "hysteresis-exit": _col("float", note="迟滞退出值（HysteresisValueExit）"),
     "description": _col("str"),
 }
 
@@ -847,6 +851,33 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                             "若这不是本意，请把同一综合的行排在一起"
                             .format(name, "、".join(str(start) for start in starts)))
 
+    curtailment_groups: dict[str, list[dict]] = {}
+    for row in curtailment_rows:
+        name = str(row.get("analysis") or "").strip()
+        if name:
+            curtailment_groups.setdefault(name, []).append(row)
+    for analysis_name, group in curtailment_groups.items():
+        first_bind = str(group[0].get("bind") or "").strip()
+        for row in group[1:]:
+            row_bind = str(row.get("bind") or "").strip()
+            if row_bind:
+                if first_bind:
+                    if row_bind != first_bind:
+                        errors.append(
+                            "curtailment 综合「{}」第 {} 行 bind「{}」与第 {} 行 bind「{}」冲突："
+                            "同一综合所有规则共享同一个 bind_elements，组内必须一致。"
+                            .format(analysis_name, row.get("_row", "?"), row_bind,
+                                    group[0].get("_row", "?"), first_bind)
+                        )
+                else:
+                    if row_bind.lower() != "all":
+                        errors.append(
+                            "curtailment 综合「{}」第 {} 行 bind 留空（默认 all），但第 {} 行"
+                            "指定了 bind「{}」冲突：同一综合所有规则共享同一个 bind_elements，组内必须一致。"
+                            .format(analysis_name, group[0].get("_row", "?"),
+                                    row.get("_row", "?"), row_bind)
+                        )
+
     for row in tables.get("large-park", []):
         where = "large-park 第 {} 行".format(row["_row"])
         if row.get("polygon-geojson"):
@@ -947,14 +978,36 @@ def curtailment_payloads(rows: list[dict]) -> list[dict]:
     就是行序 ⇒ 优先级缺省即序号，正是接口的语义），不同综合各成一组、各调一次。
     空单元格**不写进 payload**，让写者按自己的缺省兜底（priority=行序+1、datasense=
     wind_speed、operator=greater_than、logic=none）——缺省值归写者所有，编排器不复制。
-    `bind_elements` 固定 "all"：Excel 面没有这一列（任务口径里它不属于 sheet 列），
-    而 payload 要求它显式在场（接口缺省也是 all，这里写出来只是把意图固定）。
+    迟滞三列（hysteresis / hysteresis-enter / hysteresis-exit）仅在非空时写入 condition，
+    其中 hysteresis=False 是显式布尔值，保留不略，只有 None 才省略。
+    `bind_elements` 取该组第一行（若留空则为 'all'）；后续行可留空（继承首行）或填写与首行
+    完全一致的值，若出现冲突的非空取值则 fail-closed 抛出 BuildError 拦截。
     """
     groups: dict[str, list[dict]] = {}
     for row in rows:
         groups.setdefault(str(row.get("analysis") or "").strip(), []).append(row)
     payloads: list[dict] = []
     for analysis, group in groups.items():
+        first_bind = str(group[0].get("bind") or "").strip()
+        base_bind = first_bind if first_bind else "all"
+        for idx, row in enumerate(group[1:], start=2):
+            row_bind = str(row.get("bind") or "").strip()
+            if row_bind:
+                if first_bind:
+                    if row_bind != first_bind:
+                        raise BuildError(
+                            "curtailment 综合「{}」第 {} 行 bind「{}」与第 1 行 bind「{}」冲突："
+                            "同一综合所有规则共享同一个 bind_elements，组内必须一致。"
+                            .format(analysis, row.get("_row", idx), row_bind, first_bind)
+                        )
+                else:
+                    if row_bind.lower() != "all":
+                        raise BuildError(
+                            "curtailment 综合「{}」第 1 行 bind 留空（默认 all），但第 {} 行"
+                            "指定了 bind「{}」冲突：同一综合所有规则共享同一个 bind_elements，组内必须一致。"
+                            .format(analysis, row.get("_row", idx), row_bind)
+                        )
+
         rules: list[dict] = []
         for row in group:
             rule: dict[str, Any] = {"name": str(row.get("name") or "").strip()}
@@ -965,12 +1018,13 @@ def curtailment_payloads(rows: list[dict]) -> list[dict]:
                 if row.get(column) is not None:
                     rule[column.replace("-", "_")] = row[column]
             condition = {column.replace("-", "_"): row[column] for column in
-                         ("datasense", "operator", "value-min", "value-max")
+                         ("datasense", "operator", "value-min", "value-max",
+                          "hysteresis", "hysteresis-enter", "hysteresis-exit")
                          if row.get(column) is not None}
             if condition:
                 rule["condition"] = condition
             rules.append(rule)
-        payloads.append({"analysis": analysis, "bind_elements": "all", "rules": rules})
+        payloads.append({"analysis": analysis, "bind_elements": base_bind, "rules": rules})
     return payloads
 
 

@@ -46,6 +46,29 @@ class TestCurtailmentSpec(unittest.TestCase):
         self.assertEqual(rules[1].condition.value_max, 12.0)
         self.assertEqual(rules[1].mode, 1)
 
+    def test_parse_condition_hysteresis(self):
+        payload = {
+            "analysis": "综合1",
+            "bind_elements": "WT6250D220-Test",
+            "rules": [{
+                "name": "r1",
+                "condition": {
+                    "datasense": "wind_speed",
+                    "operator": "greater_than",
+                    "value_min": 15.0,
+                    "hysteresis": True,
+                    "hysteresis_enter": 12.5,
+                    "hysteresis_exit": 10.0,
+                }
+            }]
+        }
+        analysis, bind, rules = t.parse_curtailment_payload(payload)
+        self.assertEqual(bind, "WT6250D220-Test")
+        c = rules[0].condition
+        self.assertTrue(c.hysteresis)
+        self.assertEqual(c.hysteresis_enter, 12.5)
+        self.assertEqual(c.hysteresis_exit, 10.0)
+
     def test_priority_defaults_to_one_based_index(self):
         # GUI: Priority = IndexOf(rule) + 1（IL ApplyToModel）
         _, _, rules = t.parse_curtailment_payload(_payload())
