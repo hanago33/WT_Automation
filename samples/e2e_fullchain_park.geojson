@@ -1,0 +1,25 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "Name": "E2E_PARK",
+        "DMean": 220.0,
+        "HMean": 100.0
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [38560500.0, 3164500.0],
+            [38562500.0, 3164500.0],
+            [38562500.0, 3166000.0],
+            [38560500.0, 3166000.0],
+            [38560500.0, 3164500.0]
+          ]
+        ]
+      }
+    }
+  ]
+}

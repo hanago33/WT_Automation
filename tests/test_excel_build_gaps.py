@@ -20,11 +20,13 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mup_excel_build as eb  # noqa: E402
 import mup_input_contract as nic  # noqa: E402
+import mup_section_readiness as sr  # noqa: E402
 
 HEADERS = {sheet: list(cols.keys()) for sheet, cols in eb.SHEET_COLUMNS.items()}
 SAMPLE_SITE = ["样例站", "描述", "WT", "private", 1.0, 2.0, 3.0, "", None]
@@ -567,6 +569,67 @@ class TestG3CascadeRollback(unittest.TestCase):
         self.assertEqual(eb.main(["--rollback-manifest", str(manifest), "--apply"]),
                          eb.EXIT_INPUT)
 
+    def test_rollback_largepark_file_cleanup_three_states_and_exit_code(self):
+        """测试 P1-2：大风场回滚删文件的三态 (removed, already_absent, failed) 与退出码。"""
+        # 1. removed: 文件在场且成功删除
+        with tempfile.TemporaryDirectory() as td:
+            dummy_file = Path(td) / "lp_test_largePark.json"
+            dummy_file.write_text("{}", encoding="utf-8")
+            report = self._plan_report(["large-park"], {"large-park": "DELETE -- LP"})
+            report["rollback_plan"][0]["file_path"] = str(dummy_file)
+            report["rollback_plan"][0]["file_id"] = "lp-uuid"
+            manifest = self._write_manifest(report)
+
+            res_removed = eb.run_rollback(manifest, sql_runner=lambda db, sql: {"ok": True, "exit_code": 0, "message": ""})
+            self.assertTrue(res_removed["ok"])
+            seg_removed = res_removed["segments"][0]
+            self.assertEqual(seg_removed["file_cleanup"], "removed")
+            self.assertEqual(seg_removed["status"], "ok")
+            self.assertFalse(dummy_file.exists(), "文件应被成功删除")
+
+        # 2. already_absent: 回滚时文件已不存在，视为成功
+        with tempfile.TemporaryDirectory() as td:
+            absent_file = Path(td) / "lp_non_existent.json"
+            report = self._plan_report(["large-park"], {"large-park": "DELETE -- LP"})
+            report["rollback_plan"][0]["file_path"] = str(absent_file)
+            manifest = self._write_manifest(report)
+
+            res_absent = eb.run_rollback(manifest, sql_runner=lambda db, sql: {"ok": True, "exit_code": 0, "message": ""})
+            self.assertTrue(res_absent["ok"])
+            seg_absent = res_absent["segments"][0]
+            self.assertEqual(seg_absent["file_cleanup"], "already_absent")
+            self.assertEqual(seg_absent["status"], "ok")
+            self.assertIn("已不存在", seg_absent.get("file_message", ""))
+
+        # 3. failed: 模拟删除抛错，必须 status=failed, ok=false, 退出码非 0
+        with tempfile.TemporaryDirectory() as td:
+            locked_file = Path(td) / "lp_locked_largePark.json"
+            locked_file.write_text("{}", encoding="utf-8")
+            report = self._plan_report(["large-park"], {"large-park": "DELETE -- LP"})
+            report["rollback_plan"][0]["file_path"] = str(locked_file)
+            manifest = self._write_manifest(report)
+
+            # mock Path.unlink 抛出 OSError
+            with patch.object(Path, "unlink", side_effect=OSError("Permission denied")):
+                res_failed = eb.run_rollback(manifest, sql_runner=lambda db, sql: {"ok": True, "exit_code": 0, "message": ""})
+                self.assertFalse(res_failed["ok"], "删文件失败整体必须 ok=false")
+                seg_failed = res_failed["segments"][0]
+                self.assertEqual(seg_failed["file_cleanup"], "failed")
+                self.assertEqual(seg_failed["status"], "failed")
+                self.assertIn("Permission denied", seg_failed.get("file_error", ""))
+                self.assertIsNotNone(res_failed.get("stopped"))
+                self.assertTrue(any("大风场文件删除失败" in err for err in res_failed["errors"]))
+
+                # 验证 CLI 入口返回非 0 退出码 (EXIT_CHAIN)
+                buffer = StringIO()
+                with redirect_stdout(buffer):
+                    cli_code = eb.main(["--rollback-manifest", str(manifest),
+                                        "--db", "MUPLocalDb_x_verify", "--apply", "--json"])
+                self.assertEqual(cli_code, eb.EXIT_CHAIN, "删文件失败必须非 0 退出 (EXIT_CHAIN)")
+                cli_payload = json.loads(buffer.getvalue())
+                self.assertFalse(cli_payload["ok"])
+                self.assertEqual(cli_payload["segments"][0]["file_cleanup"], "failed")
+
     def test_cli_needs_excel_and_db_for_chain_runs(self):
         """--excel/--db 从 required=True 降级成「跑链时必填」：漏了必须报错，不能默默跑空。"""
         with self.assertRaises(SystemExit) as caught:
@@ -592,8 +655,17 @@ class TestG4MappingSectionContract(unittest.TestCase):
         entry = next(item for item in eb.CHAIN if item[0] == "mapping")
         self.assertEqual(entry[1], "mapping")
         self.assertEqual(entry[2], "mapping_element_rows")
-        self.assertTrue(all(item[1] for item in eb.CHAIN),
-                        "九个 sheet 现在都该有板块归属（悬空就是 G4 的成因）")
+        # 2026-11-10：curtailment / large-park 两步是数据层独有（GUI 没有对应板块键、
+        # chain_manifest 是数据文件本轮不改）⇒ section=None 是**显式契约**，不是 G4 说的
+        # 那种悬空。除这两步外每一步都必须有板块归属，且第三列探针名必须真在注册表里
+        # （不许 None、不许编名字）。
+        data_layer_only = {item[0] for item in eb.CHAIN if item[1] is None}
+        self.assertEqual(data_layer_only, {"curtailment", "large-park"})
+        for sheet, section, probe in eb.CHAIN:
+            if sheet not in data_layer_only:
+                self.assertTrue(section, sheet)
+            self.assertTrue(sr.probe_spec(probe) or probe in sr.COMPOSITE_PROBES,
+                            "sheet「{}」的 outputProbe {!r} 不在注册表".format(sheet, probe))
 
     def test_mapping_participates_in_step_preflight(self):
         """mapping 步入场要过自己的预检：库里没有默认配置 → 拦，且不调接口。"""
@@ -712,10 +784,13 @@ class TestG5SampleCarriesCfdAndSynthesisRows(unittest.TestCase):
             self.assertTrue(outputs, sheet)
             self.assertEqual({o["probe"] for o in outputs}, {probe})
             self.assertTrue(all(o["status"] == "ready" for o in outputs), outputs)
-        # 十步都在链上（2026-11-08 起 export_result 是第 10 步；样例没有导出行 →
-        # skipped 是它的合法语义，其余九个 sheet 全有行全 ok）
-        self.assertEqual([s["status"] for s in report["steps"]], ["ok"] * 9 + ["skipped"])
-        self.assertEqual(report["steps"][-1]["sheet"], "export-result")
+        # 十二步都在链上（2026-11-10 起 curtailment/large-park 插在 synthesis 与
+        # export_result 之间；样例没有那两行、也没有导出行 → skipped 是它们的合法语义，
+        # 前九个 sheet 全有行全 ok）
+        self.assertEqual([s["status"] for s in report["steps"]],
+                         ["ok"] * 9 + ["skipped"] * 3)
+        self.assertEqual([s["sheet"] for s in report["steps"]][-3:],
+                         ["curtailment", "large-park", "export-result"])
         # G3：九步的 rollback.sql 路径也全记下了（清理入口拿得到完整序列；
         # export_result 步样例里没跑，不产生 no_db_writes 段）
         self.assertEqual(len(report["rollback_plan"]), len(calls))
@@ -777,6 +852,132 @@ class TestG5PreflightSiteRetarget(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("全链预检 blocking", report["stopped"])
         self.assertEqual(calls, [], "被拦住了却还起了接口")
+
+
+class TestInterruptRecovery(unittest.TestCase):
+    """P2 收口（2026-11-11）：直接跑 --apply 被 Ctrl-C 时必须留下可撤销面并自动回滚。
+
+    事故原路径：11:24/11:28 两次 apply 被中断，manifest 没写、rollback_plan 没记，
+    结果库里/工作区里留下孤儿。修法不是「下次记得手工清」，而是：
+      · 发起调用前记 in_flight；
+      · large-park 写者在写库/写盘前落 journal（含 rollback_sql 与目标文件路径）；
+      · 中断后把恢复到的段落补进 rollback_plan，main 按 manifest 自动级联回滚。
+    """
+
+    def test_interrupted_call_recovers_written_rollback_sql(self):
+        def interrupting_runner(script, command, work_dir):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (work_dir / "rollback.sql").write_text("-- rollback project\n", encoding="utf-8")
+            raise KeyboardInterrupt()
+
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=interrupting_runner)
+
+        self.assertTrue(report["interrupted"])
+        self.assertFalse(report["ok"])
+        self.assertEqual(len(report["rollback_plan"]), 1, report["rollback_plan"])
+        item = report["rollback_plan"][0]
+        self.assertEqual(item["sheet"], "project")
+        self.assertTrue(item["interrupted"])
+        self.assertTrue(item["sql_path"])
+        self.assertTrue(Path(item["sql_path"]).is_file())
+        # steps 里也要能看见被打断的那次调用，而不是整段消失。
+        calls = [c for step in report["steps"] for c in (step.get("calls") or [])]
+        self.assertEqual([c["code"] for c in calls], ["interrupted"])
+
+    def test_recover_interrupted_artifact_reads_largepark_journal(self):
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            journal = work_dir / "largepark_plan.json"
+            journal.write_text(json.dumps({
+                "ok": True, "mode": "apply",
+                "data": {"plan": {
+                    "rollback_sql": "DELETE FROM dbo.Files WHERE Id='f-1';",
+                    "file_plan": {"target_path": str(work_dir / "f-1_largePark.json")},
+                }},
+            }, ensure_ascii=False), encoding="utf-8")
+            sql_path, file_path = eb._recover_interrupted_artifact({
+                "sheet": "large-park", "work_dir": work_dir,
+                "prior_journal": None, "prior_rollback": None,
+            })
+            self.assertTrue(sql_path and Path(sql_path).is_file())
+            self.assertIn("DELETE FROM dbo.Files", Path(sql_path).read_text(encoding="utf-8"))
+            self.assertEqual(file_path, str(work_dir / "f-1_largePark.json"))
+
+    def test_recover_ignores_stale_journal_from_previous_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            journal = work_dir / "largepark_plan.json"
+            journal.write_text(json.dumps({"data": {"plan": {"rollback_sql": "-- old"}}}),
+                               encoding="utf-8")
+            stale_stamp = eb._file_stamp(journal)
+            sql_path, file_path = eb._recover_interrupted_artifact({
+                "sheet": "large-park", "work_dir": work_dir,
+                "prior_journal": stale_stamp, "prior_rollback": None,
+            })
+            self.assertIsNone(sql_path)
+            self.assertIsNone(file_path)
+
+    def test_main_auto_rolls_back_after_interrupt(self):
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            leftover = Path(td) / "orphan_largePark.json"
+            leftover.write_text("{}", encoding="utf-8")
+            report = {
+                "ok": False, "mode": "apply", "db": "MUPLocalDb_x_verify",
+                "errors": [], "warnings": [], "steps": [],
+                "stopped": "全链 Apply 被用户中断 (KeyboardInterrupt)",
+                "interrupted": True, "rollback_gaps": [],
+                "rollback_plan": [{"order": 1, "sheet": "large-park",
+                                   "section": "comprehensive", "mode": "apply",
+                                   "db": "MUPLocalDb_x_verify", "sql_path": None,
+                                   "exists": False, "interface_ok": False,
+                                   "interrupted": True,
+                                   "file_path": str(leftover)}],
+            }
+            rollback_calls = []
+
+            def fake_rollback(manifest_path, db=None):
+                rollback_calls.append((Path(manifest_path), db))
+                return {"ok": True, "mode": "rollback", "segments": [],
+                        "errors": [], "gaps": [], "stopped": None}
+
+            with patch.object(eb, "run_chain", return_value=report), \
+                 patch.object(eb, "run_rollback", side_effect=fake_rollback), \
+                 redirect_stdout(StringIO()):
+                rc = eb.main(["--excel", str(path), "--db", "MUPLocalDb_x_verify",
+                              "--apply", "--out-dir", str(out_dir), "--json"])
+
+            self.assertEqual(rc, eb.EXIT_CHAIN)
+            self.assertEqual(len(rollback_calls), 1)
+            manifest = json.loads((out_dir / "excel_build_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(manifest["interrupt_rollback"]["ok"])
+            self.assertEqual(manifest["leftover_files"], [str(leftover)])
+            # 孤儿文件仍存在 → 如实列出，不假装已清理。
+            self.assertTrue(leftover.exists())
+
+    def test_main_reports_interrupt_rollback_failure(self):
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            report = {
+                "ok": False, "mode": "apply", "db": "MUPLocalDb_x_verify",
+                "errors": [], "warnings": [], "steps": [],
+                "stopped": "interrupted", "interrupted": True,
+                "rollback_gaps": [], "rollback_plan": [],
+            }
+            with patch.object(eb, "run_chain", return_value=report), \
+                 patch.object(eb, "run_rollback", return_value={
+                     "ok": False, "mode": "rollback", "segments": [],
+                     "errors": ["boom"], "gaps": [], "stopped": "第 1 段失败"}), \
+                 redirect_stdout(StringIO()) as out:
+                rc = eb.main(["--excel", str(path), "--db", "MUPLocalDb_x_verify",
+                              "--apply", "--out-dir", str(out_dir)])
+            self.assertEqual(rc, eb.EXIT_CHAIN)
+            self.assertIn("中断后回滚未完全成功", out.getvalue())
 
 
 if __name__ == "__main__":
