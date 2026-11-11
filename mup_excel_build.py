@@ -294,7 +294,7 @@ CFD_COLUMNS = {
     "force-all-iteration": _col("enum", choices=("true", "false")),
     "meso-micro-coupling": _col("str"),
     "turbulence-model": _col("str", note="KL/KEPS，其它值只告警"),
-    "set": _col("str", note="k=v 对，分号分隔（如 kl_nfirst=10;kl_ratiomax=100）"),
+    "set": _col("str", note="k=v 对，分号分隔（键必须以 DAS_ 或 NSParameters_ 开头，如 NSParameters_nfirst=10;DAS_NumberIterations=30）"),
     "atlas": _col("bool"), "allow-unverified-atlas": _col("bool"),
     "atlas-nb-micro-x": _col("int"), "atlas-nb-micro-y": _col("int"),
     "template-cfd": _col("str"), "job-priority": _col("str"),

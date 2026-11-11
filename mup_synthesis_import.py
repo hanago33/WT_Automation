@@ -607,6 +607,8 @@ class SynthesisSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-speed-max 必须为正数"))
         if self.matrix_speed_min is not None and self.matrix_speed_min < 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-speed-min 必须为非负数"))
+        if self.matrix_speed_min is not None and self.matrix_speed_max is not None and self.matrix_speed_min >= self.matrix_speed_max:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-speed-min 必须小于 --matrix-speed-max"))
         if self.matrix_speed_step is not None and self.matrix_speed_step <= 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-speed-step 必须为正数"))
         if self.weibull_method_mapping is not None and self.weibull_method_mapping < 0:

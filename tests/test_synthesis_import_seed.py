@@ -323,6 +323,56 @@ class TestSeedParameterDefaults(unittest.TestCase):
         self.assertEqual(row["Global_ComputeExtremeWind"], "0")
         self.assertTrue(any("dbo.Parameters" in c for c in fake.calls))
 
+    def test_seed_plan_applies_all_21_new_parameters(self):
+        """--seed 路径：显式传入 21 个新标量参数时，生成的 SQL INSERT 包含全部对应值。"""
+        spec = seed_spec(
+            parallel_core=8,
+            wake_mapping_computation=1,
+            wake_large_park_computation=1,
+            strong_wind_threshold=15.5,
+            rews_rotor_segments=20,
+            extreme_wind_type=1,
+            extreme_wind_speed=42.5,
+            extreme_wind_speed_100_years=48.0,
+            iec_turbulence_method=1,
+            iec_alpha_sigma=0.35,
+            iec_turbulence_curtailment_coeff=0.5,
+            turbulence_max_coeff=6.5,
+            turbulence_min_coeff=0.15,
+            turbulence_power_density_threshold=2.2,
+            matrix_dir_max=180.0,
+            matrix_dir_step=2.5,
+            matrix_speed_max=45.0,
+            matrix_speed_min=0.5,
+            matrix_speed_step=0.25,
+            weibull_method_mapping=1,
+            weibull_method_points=4,
+        )
+        result, fake = build(spec=spec)
+        self.assertTrue(result.ok, result.message)
+        row = insert_of(result.data["plan_obj"].sql, "WRAAnalysisParameters")[0]
+        self.assertEqual(row["Global_ParallelCore"], "8")
+        self.assertEqual(row["Wake_MappingComputation"], "1")
+        self.assertEqual(row["Wake_LargeParkComputation"], "1")
+        self.assertEqual(row["Global_StrongWindThreshold"], "15.5")
+        self.assertEqual(row["Global_RewsRotorSegments"], "20")
+        self.assertEqual(row["ExtremeWind_Type"], "1")
+        self.assertEqual(row["ExtremeWind_ReferenceSpeed"], "42.5")
+        self.assertEqual(row["ExtremeWind_ReferenceSpeed100Years"], "48.0")
+        self.assertEqual(row["IEC_IECTurbulenceMethod"], "1")
+        self.assertEqual(row["IEC_DefaultAlphaSigma"], "0.35")
+        self.assertEqual(row["IEC_TurbulenceCoefficientUnderCurtailment"], "0.5")
+        self.assertEqual(row["Turbulence_MaxTurbulenceThresholdCoefficient"], "6.5")
+        self.assertEqual(row["Turbulence_MinTurbulenceThresholdCoefficient"], "0.15")
+        self.assertEqual(row["Turbulence_TurbulenceThresholdForPowerDensity"], "2.2")
+        self.assertEqual(row["MatrixDimensions_DirectionMaxValue"], "180.0")
+        self.assertEqual(row["MatrixDimensions_DirectionStep"], "2.5")
+        self.assertEqual(row["MatrixDimensions_SpeedMaxValue"], "45.0")
+        self.assertEqual(row["MatrixDimensions_SpeedMinValue"], "0.5")
+        self.assertEqual(row["MatrixDimensions_SpeedStep"], "0.25")
+        self.assertEqual(row["Weibull_MethodMapping"], "1")
+        self.assertEqual(row["Weibull_MethodPoints"], "4")
+
 
 class TestSeedPlan(unittest.TestCase):
     def test_plan_shape(self):

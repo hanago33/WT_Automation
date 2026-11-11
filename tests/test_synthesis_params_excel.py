@@ -83,7 +83,7 @@ class TestSynthesisSpecValidation:
         ({"strong_wind_threshold": -0.5}, "--strong-wind-threshold 必须为非负数"),
         ({"rews_rotor_segments": 0}, "--rews-rotor-segments 必须为正整数"),
         ({"extreme_wind_type": 2}, "--extreme-wind-type 只能是 0 或 1"),
-        ({"extreme_wind_speed": -2.0}, "--extreme-wind-speed 必须为非负数"),
+        ({"extreme_wind_speed": -2.0}, "--extreme-wind-speed 必须为非负数（或 -1 哨兵值）"),
         ({"extreme_wind_speed_100_years": -2.0}, "--extreme-wind-speed-100-years 必须为非负数（或 -1 哨兵值）"),
         ({"iec_turbulence_method": -1}, "--iec-turbulence-method 必须为非负整数"),
         ({"iec_alpha_sigma": -0.1}, "--iec-alpha-sigma 必须为非负数"),
@@ -96,6 +96,7 @@ class TestSynthesisSpecValidation:
         ({"matrix_dir_step": 0.0}, "--matrix-dir-step 必须为正数"),
         ({"matrix_speed_max": 0.0}, "--matrix-speed-max 必须为正数"),
         ({"matrix_speed_min": -0.1}, "--matrix-speed-min 必须为非负数"),
+        ({"matrix_speed_min": 60.0, "matrix_speed_max": 50.0}, "--matrix-speed-min 必须小于 --matrix-speed-max"),
         ({"matrix_speed_step": 0.0}, "--matrix-speed-step 必须为正数"),
         ({"weibull_method_mapping": -1}, "--weibull-method-mapping 必须为非负整数"),
         ({"weibull_method_points": -1}, "--weibull-method-points 必须为非负整数"),
@@ -105,7 +106,7 @@ class TestSynthesisSpecValidation:
         issues = spec.validate()
         assert len(issues) == 1
         assert issues[0].code == mw.ImportCode.INPUT
-        assert err_text in issues[0].message
+        assert issues[0].message == err_text
 
 
 class TestSynthesisParser:
