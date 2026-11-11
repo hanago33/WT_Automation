@@ -81,6 +81,19 @@ cp /d/My_RF_Project/WT_Automation/WT_AUTOMATION_Agent/_gui_config.json \
 4. **禁止**把主目录文件手工拷回主干：正确方向永远是「worktree → 主干 → 主目录」
    （2026-09-30 的三处工作区脏改动即由反方向拷贝造成）。
 
+## UIA 操作台账（强制沉淀）
+
+任何 AI 在探索或验证 MUP GUI 时，必须把可复用的 UIA 步骤沉淀到
+`control_maps/uia_steps.json`，规范见
+[`docs/09-规范与手册/UIA操作台账规范.md`](docs/09-规范与手册/UIA操作台账规范.md)。
+
+- 用 `mup_uia_steps.py` 查询/执行/校验，不要每次重新 dump 整棵树找控件。
+- 成功的手势标 `verified`；只观察到的标 `observed`；被挡住的标 `blocked` 并在
+  `notes` 写失败现象与下一次需要的观测，不要重复盲试。
+- selector 必须来自实测树或 flow 记录；不猜 automation_id。元素 `enabled/visible`
+  不满足时执行器会拒绝动作。
+- 新增/更新用 `python mup_uia_steps.py add --file <step.json>`（整表校验后才落盘）。
+
 ## 禁止事项
 
 无论在哪个目录：

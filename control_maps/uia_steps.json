@@ -1,0 +1,426 @@
+{
+  "schema": 1,
+  "mup_version": "1.10.1",
+  "notes": "MUP UIA 操作台账。条目只记录语义 selector、动作、前后置探针与证据；不保存整棵树。新增/更新请用 mup_uia_steps.upsert_step 或 CLI add，落盘前会整表校验。status: observed=树里观察到但未执行过；verified=真机执行并达到后置条件；unverified=待验证；blocked=已尝试但前置/结果不成立。",
+  "steps": [
+    {
+      "id": "mup.wt.open_module.single",
+      "title": "模块枢纽 WT 卡片：单击卡片中心进入主面板",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "MainPage_Button_Microscale",
+        "control_type": "Button",
+        "name": "OpenModule"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1,
+        "anchor": "center"
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "present",
+          "selector": {
+            "automation_id": "MicroScaleMainView_View_Main"
+          },
+          "timeout_s": 20
+        }
+      ],
+      "evidence": {
+        "source": "flow_packages/flow_definition_创建一个新建模.json#step_1",
+        "tree": "_dispatch/synthesis_page_crawl/_wt_verify_tree_a2.json (枢纽) / _wt_verify_tree_a3b.json (点后) / _wt_verify_tree_e0.json (主面板)",
+        "report": "_dispatch/synthesis_page_crawl/cb_wt_live_verify.md",
+        "click_log": "_dispatch/synthesis_page_crawl/_wt_verify_enter_single.json",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "真机 2026-11-11（pid 14620, 1.10.0）：单击卡片中心 (1191,595)【live rect 1062,505,1321,685，勿用 flow 记录的 1447,743,1867,1034——那是最大化窗口】确实打开了 WT 模块，但 20s 内未出现后置条件 DashboardView_Button_Refresh，故 status=blocked。证据：模块标题栏 MUPMicroscaleInformationViewModel_Button_Wt 只在模块内可见（枢纽态 vis=False、点后 vis=True），而单击后唯一另一次点击命中的正是该栏的「地理信息数据」按钮，说明模块已打开。判据缺陷：卡片打开的是模块，模块恢复上次活动页签（本次=站点编辑页），主面板按钮此时不存在；点「主面板」页签后 DashboardView_Button_Refresh 立即出现（[695,130,725,160] visible/enabled）。另：判失败后绿色弧兜底会盲点像素质心（实测点到 (250,74) 把页面带偏到 GeoData），建议兜底仅在定位器未配置时启用。出厂 clicks=1 成立，无需改 WT_NODE_LOCATOR。 2026-11-11 判据修复：enter_dashboard 不再只等 DashboardView_Button_Refresh，改为模块根 MicroScaleMainView_View_Main / MicroScale_TabControl_Site 可见即算进入；且点击定位器后失败不再做绿色弧盲点。真机单击成立，status 升级为 verified。"
+    },
+    {
+      "id": "mup.wt.open_module.double",
+      "title": "模块枢纽 WT 卡片：双击 TextBlock 落点进入主面板",
+      "status": "observed",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "MainPage_Button_Microscale",
+        "control_type": "Button",
+        "name": "OpenModule"
+      },
+      "action": {
+        "kind": "double_click",
+        "button": "left",
+        "offset": [
+          88,
+          24
+        ]
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "present",
+          "selector": {
+            "automation_id": "MicroScaleMainView_View_Main"
+          },
+          "timeout_s": 20
+        }
+      ],
+      "evidence": {
+        "source": "flow_packages/flow_definition_创建一个新建模.json#step_1 (clickKind=double, offset=(88,24))",
+        "tree": "_dispatch/synthesis_page_crawl/_wt_verify_tree_d0.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_wt_live_verify.md",
+        "click_log": "_dispatch/synthesis_page_crawl/_wt_verify_enter_double.json",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "真机 2026-11-11：双击 (1279,619)（=live 卡片中心 1191,595 + offset 88,24）同样打开 WT 模块（tree_d0：MicroScaleMainView_View_Main visible=True、模块切换栏 visible=True、MainPage_Button_Microscale visible=False），但仍未出现 DashboardView_Button_Refresh（同样因为落在上次站点页签），故 status=blocked。结论：双击相对单击无额外增益，出厂保持 clicks=1；本条仅作对照留档，不建议切到双击。 2026-11-11 判据修复后：双击同样能打开模块，但相对单击无额外增益；保留作对照，出厂仍用单击。status 从 blocked 降为 observed（不再是待修故障）。"
+    },
+    {
+      "id": "mup.site.tab.modeling",
+      "title": "站点编辑页：切到「建模」页签",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "TabItem_Header_Label",
+        "control_type": "TextBlock",
+        "name": "建模"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/_cap2_04_final_state.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "同一 aid 的页签还有 元素/绘图/CFD/综合；各自单列条目，避免用 name 之外的猜测。"
+    },
+    {
+      "id": "mup.site.tab.elements",
+      "title": "站点编辑页：切到「元素」页签",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "TabItem_Header_Label",
+        "control_type": "TextBlock",
+        "name": "元素"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/tree_elements.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "元素页的真实根是 MUPMSCElementMainView + 元素卡片 ListItem；文档里的 MUPMicroScaleElementsView 不存在。"
+    },
+    {
+      "id": "mup.site.tab.cfd",
+      "title": "站点编辑页：切到「CFD」页签",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "TabItem_Header_Label",
+        "control_type": "TextBlock",
+        "name": "CFD"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/tree_cfd.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "CFD 页内有「新计算 / 结果」子页签；选中结果瓦片用 mup.cfd.select_tile。"
+    },
+    {
+      "id": "mup.site.tab.synthesis",
+      "title": "站点编辑页：切到「综合」页签",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "TabItem_Header_Label",
+        "control_type": "TextBlock",
+        "name": "综合"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/tree_synthesis.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "点开综合编辑器会生成默认参数的空白草稿（如 综合10）；未保存时生产 WRAAnalysis 不落库。"
+    },
+    {
+      "id": "mup.site.exit_editor",
+      "title": "退出站点编辑器/编辑器全屏：点左侧返回键",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "TabControlWithButtons_Button_Left",
+        "control_type": "Button"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/_cap2_01_after_exit_synthesis.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "同一 aid 在树里可能出现多个实例（含 0,0,0,0 的隐藏副本）；必须用 present+enabled+visible 三前置，不能按第一个命中就点。"
+    },
+    {
+      "id": "mup.cfd.select_tile",
+      "title": "CFD 结果页：选中一个 CFD 结果瓦片",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "DASResults_ListItem_CFDResultTile",
+        "control_type": "ListItem"
+      },
+      "action": {
+        "kind": "select"
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/tree_cfd_selected.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "用 SelectionItemPattern.Select 只选中、不点开 ResultsView；之前读不到选中态是 dump_tree.py 没记 CurrentIsSelected，不是 UIA 不提供。"
+    },
+    {
+      "id": "mup.mapping.tile_header",
+      "title": "元素页：定位「绘图」瓦片头",
+      "status": "observed",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "InterestAreasView_Tile_Header",
+        "control_type": "TextBlock",
+        "name": "绘图"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/_cap3b_00_before.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "绘图不是顶级页签，而是元素页里的 MBAMappingViewModel 卡片/瓦片。"
+    },
+    {
+      "id": "mup.mapping.select_card.double",
+      "title": "元素页：双击 Mapping 卡片（空白带）尝试选中",
+      "status": "blocked",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "class_name": "RadListBoxItem",
+        "control_type": "ListItem",
+        "name_contains": "Mapping(1)"
+      },
+      "action": {
+        "kind": "double_click",
+        "button": "left"
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/_cap3b_00_before.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md#11",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "实测只画出焦点边框、拿到键盘焦点，UIA 树零差异；8 个 InterestAreas_Button_Edit 仍全灰。卡片不暴露 SelectionItemPattern。下一步由 codex IL 查 Edit 使能链，不要重复双击盲试。"
+    },
+    {
+      "id": "mup.mapping.select_card.title_click",
+      "title": "元素页：单击 Mapping(1) 标题文字尝试选中",
+      "status": "unverified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "class_name": "RadListBoxItem",
+        "control_type": "ListItem",
+        "name_contains": "Mapping(1)"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1,
+        "offset": [
+          25,
+          -63
+        ]
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/_cap3b_00_before.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md#11.8",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "offset 是 2026-11-11 窗口 [144,57,1776,975] 下卡片中心到标题中心的相对值，窗口尺寸变化后必须重算；只在 codex 给出使能链结论后使用。"
+    },
+    {
+      "id": "mup.mapping.open_editor",
+      "title": "元素页：点绘图卡片的编辑按钮",
+      "status": "blocked",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "InterestAreas_Button_Edit",
+        "control_type": "Button"
+      },
+      "action": {
+        "kind": "invoke"
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/synthesis_page_crawl/_cap3b_00_before.json",
+        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md#11",
+        "captured_at": "2026-11-11"
+      },
+      "notes": "页面上有 8 个同 aid 的 Edit；真机实测全部 enabled=False，Invoke 被 WPF 拒绝。前置 enabled 未满足时台账会拒绝执行，不得盲点。"
+    }
+  ]
+}
