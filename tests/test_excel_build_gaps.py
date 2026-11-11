@@ -571,13 +571,14 @@ class TestG3CascadeRollback(unittest.TestCase):
 
     def test_rollback_largepark_file_cleanup_three_states_and_exit_code(self):
         """测试 P1-2：大风场回滚删文件的三态 (removed, already_absent, failed) 与退出码。"""
-        # 1. removed: 文件在场且成功删除
+        # 1. removed: 文件在场且成功删除（本次新建）
         with tempfile.TemporaryDirectory() as td:
             dummy_file = Path(td) / "lp_test_largePark.json"
             dummy_file.write_text("{}", encoding="utf-8")
             report = self._plan_report(["large-park"], {"large-park": "DELETE -- LP"})
             report["rollback_plan"][0]["file_path"] = str(dummy_file)
             report["rollback_plan"][0]["file_id"] = "lp-uuid"
+            report["rollback_plan"][0]["file_created"] = True
             manifest = self._write_manifest(report)
 
             res_removed = eb.run_rollback(manifest, sql_runner=lambda db, sql: {"ok": True, "exit_code": 0, "message": ""})
@@ -592,6 +593,7 @@ class TestG3CascadeRollback(unittest.TestCase):
             absent_file = Path(td) / "lp_non_existent.json"
             report = self._plan_report(["large-park"], {"large-park": "DELETE -- LP"})
             report["rollback_plan"][0]["file_path"] = str(absent_file)
+            report["rollback_plan"][0]["file_created"] = True
             manifest = self._write_manifest(report)
 
             res_absent = eb.run_rollback(manifest, sql_runner=lambda db, sql: {"ok": True, "exit_code": 0, "message": ""})
@@ -607,6 +609,7 @@ class TestG3CascadeRollback(unittest.TestCase):
             locked_file.write_text("{}", encoding="utf-8")
             report = self._plan_report(["large-park"], {"large-park": "DELETE -- LP"})
             report["rollback_plan"][0]["file_path"] = str(locked_file)
+            report["rollback_plan"][0]["file_created"] = True
             manifest = self._write_manifest(report)
 
             # mock Path.unlink 抛出 OSError
@@ -620,15 +623,65 @@ class TestG3CascadeRollback(unittest.TestCase):
                 self.assertIsNotNone(res_failed.get("stopped"))
                 self.assertTrue(any("大风场文件删除失败" in err for err in res_failed["errors"]))
 
-                # 验证 CLI 入口返回非 0 退出码 (EXIT_CHAIN)
+                # 验证 CLI 入口返回非 0 退出码 (EXIT_CHAIN)。CLI 用真实 sql_runner，
+                # 这里替身成成功，才能走到删文件失败那一步。
                 buffer = StringIO()
-                with redirect_stdout(buffer):
+                with patch.object(eb, "default_sql_runner",
+                                  return_value={"ok": True, "exit_code": 0, "message": ""}), \
+                     redirect_stdout(buffer):
                     cli_code = eb.main(["--rollback-manifest", str(manifest),
                                         "--db", "MUPLocalDb_x_verify", "--apply", "--json"])
                 self.assertEqual(cli_code, eb.EXIT_CHAIN, "删文件失败必须非 0 退出 (EXIT_CHAIN)")
                 cli_payload = json.loads(buffer.getvalue())
                 self.assertFalse(cli_payload["ok"])
                 self.assertEqual(cli_payload["segments"][0]["file_cleanup"], "failed")
+
+    def test_rollback_keeps_update_branch_file(self):
+        """UPDATE/覆盖分支：库回滚后仍引用该文件，清理方绝不能删。"""
+        with tempfile.TemporaryDirectory() as td:
+            existing = Path(td) / "lp_existing_largePark.json"
+            existing.write_text("OLD", encoding="utf-8")
+            report = self._plan_report(["large-park"], {"large-park": "UPDATE -- LP"})
+            report["rollback_plan"][0]["file_path"] = str(existing)
+            report["rollback_plan"][0]["file_created"] = False
+            manifest = self._write_manifest(report)
+
+            res = eb.run_rollback(manifest, sql_runner=lambda db, sql: {"ok": True, "exit_code": 0, "message": ""})
+            self.assertTrue(res["ok"])
+            seg = res["segments"][0]
+            self.assertEqual(seg["file_cleanup"], "kept_referenced")
+            self.assertTrue(existing.exists(), "被库引用的旧文件必须保留")
+            self.assertEqual(existing.read_text(encoding="utf-8"), "OLD")
+
+    def test_rollback_missing_file_created_flag_keeps_file(self):
+        """旧 manifest 没记 file_created：宁可保留待人工确认，不能误删。"""
+        with tempfile.TemporaryDirectory() as td:
+            unknown = Path(td) / "lp_unknown_largePark.json"
+            unknown.write_text("{}", encoding="utf-8")
+            report = self._plan_report(["large-park"], {"large-park": "DELETE -- LP"})
+            report["rollback_plan"][0]["file_path"] = str(unknown)
+            manifest = self._write_manifest(report)
+
+            res = eb.run_rollback(manifest, sql_runner=lambda db, sql: {"ok": True, "exit_code": 0, "message": ""})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["segments"][0]["file_cleanup"], "kept_unknown")
+            self.assertTrue(unknown.exists())
+
+    def test_rollback_sql_failure_keeps_file(self):
+        """回滚 SQL 失败时必须先停，不能先把文件删了。"""
+        with tempfile.TemporaryDirectory() as td:
+            created = Path(td) / "lp_created_largePark.json"
+            created.write_text("{}", encoding="utf-8")
+            report = self._plan_report(["large-park"], {"large-park": "DELETE -- LP"})
+            report["rollback_plan"][0]["file_path"] = str(created)
+            report["rollback_plan"][0]["file_created"] = True
+            manifest = self._write_manifest(report)
+
+            res = eb.run_rollback(manifest, sql_runner=lambda db, sql: {
+                "ok": False, "exit_code": 3, "message": "boom"})
+            self.assertFalse(res["ok"])
+            self.assertTrue(created.exists(), "SQL 失败时文件不得被删除")
+            self.assertNotIn("file_cleanup", res["segments"][0])
 
     def test_cli_needs_excel_and_db_for_chain_runs(self):
         """--excel/--db 从 required=True 降级成「跑链时必填」：漏了必须报错，不能默默跑空。"""
@@ -898,13 +951,14 @@ class TestInterruptRecovery(unittest.TestCase):
                     "file_plan": {"target_path": str(work_dir / "f-1_largePark.json")},
                 }},
             }, ensure_ascii=False), encoding="utf-8")
-            sql_path, file_path = eb._recover_interrupted_artifact({
+            sql_path, file_path, file_created = eb._recover_interrupted_artifact({
                 "sheet": "large-park", "work_dir": work_dir,
                 "prior_journal": None, "prior_rollback": None,
             })
             self.assertTrue(sql_path and Path(sql_path).is_file())
             self.assertIn("DELETE FROM dbo.Files", Path(sql_path).read_text(encoding="utf-8"))
             self.assertEqual(file_path, str(work_dir / "f-1_largePark.json"))
+            self.assertIsNone(file_created, "旧 journal 没有 file_created 时必须保持 unknown")
 
     def test_recover_ignores_stale_journal_from_previous_run(self):
         with tempfile.TemporaryDirectory() as td:
@@ -913,12 +967,30 @@ class TestInterruptRecovery(unittest.TestCase):
             journal.write_text(json.dumps({"data": {"plan": {"rollback_sql": "-- old"}}}),
                                encoding="utf-8")
             stale_stamp = eb._file_stamp(journal)
-            sql_path, file_path = eb._recover_interrupted_artifact({
+            sql_path, file_path, file_created = eb._recover_interrupted_artifact({
                 "sheet": "large-park", "work_dir": work_dir,
                 "prior_journal": stale_stamp, "prior_rollback": None,
             })
             self.assertIsNone(sql_path)
             self.assertIsNone(file_path)
+            self.assertIsNone(file_created)
+
+    def test_interrupted_without_recoverable_sql_records_gap(self):
+        """中断且拿不到撤销面时，必须进 rollback_gaps，不能报「无遗留」。"""
+        def bare_interrupt(script, command, work_dir):
+            raise KeyboardInterrupt()
+
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=bare_interrupt)
+        self.assertTrue(report["interrupted"])
+        self.assertTrue(report["rollback_gaps"], report["rollback_gaps"])
+        self.assertIn("没有可恢复的 rollback.sql", report["rollback_gaps"][0])
+        res = eb.run_rollback(_dump_manifest(report),
+                              sql_runner=lambda db, sql: {"ok": True, "exit_code": 0, "message": ""})
+        self.assertFalse(res["ok"], "有中断缺口时不得报回滚成功")
+        self.assertEqual(len(res["gaps"]), 1)
 
     def test_main_auto_rolls_back_after_interrupt(self):
         path = _write_book({"project": [SAMPLE_PROJECT]})
@@ -978,6 +1050,28 @@ class TestInterruptRecovery(unittest.TestCase):
                               "--apply", "--out-dir", str(out_dir)])
             self.assertEqual(rc, eb.EXIT_CHAIN)
             self.assertIn("中断后回滚未完全成功", out.getvalue())
+
+
+class TestAtomicRollbackWrite(unittest.TestCase):
+    """回滚 SQL 必须原子落盘：中断不能留下截断文件被当成撤销面执行。"""
+
+    def test_failed_replace_leaves_previous_content_and_no_temp(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "rollback.sql"
+            target.write_text("-- previous", encoding="utf-8")
+            with patch.object(eb.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    eb._write_text_atomic(target, "DELETE FROM T;")
+            self.assertEqual(target.read_text(encoding="utf-8"), "-- previous")
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+
+    def test_success_replaces_content(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "rollback.sql"
+            target.write_text("-- previous", encoding="utf-8")
+            eb._write_text_atomic(target, "DELETE FROM T;")
+            self.assertEqual(target.read_text(encoding="utf-8"), "DELETE FROM T;")
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

@@ -1283,8 +1283,24 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
     if not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许写库白名单列表: {db}")
 
+    written_file: Optional[Path] = None
+    prior_file_bytes: Optional[bytes] = None
+    file_created = False
+    target: Optional[Path] = None
+    if plan.file_plan is not None:
+        target = Path(plan.file_plan.target_path)
+        # 覆盖前的旧字节必须留底：UPDATE 分支的目标文件通常已存在，失败回滚要还原它。
+        try:
+            prior_file_bytes = target.read_bytes() if target.is_file() else None
+        except OSError as exc:
+            return mw.ImportResult(False, mw.ImportCode.INPUT, f"读取待覆盖文件失败，拒绝写盘: {exc}")
+        # 只记「本次新建」：UPDATE 分支复用旧文件，清理方删掉它会让库内回滚后的
+        # Files 行指向不存在的文件（MUP 打开综合时 FileNotFoundException）。
+        file_created = prior_file_bytes is None
+
     if journal_path is not None:
-        payload = {"ok": True, "mode": "apply", "data": {"plan": plan.to_dict()}}
+        payload = {"ok": True, "mode": "apply", "file_created": file_created,
+                   "data": {"plan": plan.to_dict()}}
         try:
             atomic_write(journal_path,
                          json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
@@ -1293,15 +1309,7 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
             return mw.ImportResult(False, mw.ImportCode.INPUT,
                                    f"写中断恢复日志失败，拒绝继续写库: {exc}")
 
-    written_file: Optional[Path] = None
-    prior_file_bytes: Optional[bytes] = None
     if plan.file_plan is not None:
-        target = Path(plan.file_plan.target_path)
-        # 覆盖前的旧字节必须留底：UPDATE 分支的目标文件通常已存在，失败回滚要还原它。
-        try:
-            prior_file_bytes = target.read_bytes() if target.is_file() else None
-        except OSError as exc:
-            return mw.ImportResult(False, mw.ImportCode.INPUT, f"读取待覆盖文件失败，拒绝写盘: {exc}")
         try:
             data = plan.file_plan.source_path.read_bytes()
             atomic_write(target, data)
@@ -1355,7 +1363,7 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
         True,
         mw.ImportCode.OK,
         f"大风场尾流配置导入成功（综合: {plan.wra_name}, 场区: {plan.spec.park_name}）",
-        data={"plan": plan.to_dict()},
+        data={"plan": plan.to_dict(), "file_created": file_created},
     )
 
 

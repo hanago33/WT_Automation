@@ -1175,7 +1175,40 @@ class TestApplyRollback(unittest.TestCase):
             saved = payload["data"]["plan"]
             self.assertEqual(saved["rollback_sql"], plan.rollback_sql)
             self.assertEqual(saved["file_plan"]["target_path"], str(target))
+            self.assertTrue(payload["file_created"], "新文件必须在 journal 里标成本次新建")
             # 日志先于写盘落盘：中断发生时目标文件已经写出来了。
+            self.assertTrue(target.is_file())
+
+    def test_success_result_reports_file_created(self):
+        """编排器清理方靠 file_created 判断能不能删文件，成功负载必须带上它。"""
+        with tempfile.TemporaryDirectory() as td:
+            plan, _target = self._plan(Path(td), prior=None)
+            with mock.patch.object(mw, "_run_sql", return_value=(True, "", "")), \
+                 mock.patch.object(lp, "_verify",
+                                   return_value=mw.ImportResult(True, mw.ImportCode.OK, "ok")):
+                res = lp.apply_plan(FAKE_DB, plan)
+            self.assertTrue(res.ok)
+            self.assertIs(res.data.get("file_created"), True)
+
+        with tempfile.TemporaryDirectory() as td:
+            plan, _target = self._plan(Path(td), prior=b"OLD")
+            with mock.patch.object(mw, "_run_sql", return_value=(True, "", "")), \
+                 mock.patch.object(lp, "_verify",
+                                   return_value=mw.ImportResult(True, mw.ImportCode.OK, "ok")):
+                res = lp.apply_plan(FAKE_DB, plan)
+            self.assertTrue(res.ok)
+            self.assertIs(res.data.get("file_created"), False)
+
+    def test_journal_marks_update_branch_file_not_created(self):
+        """UPDATE/覆盖分支：目标文件本来就在，journal 必须标 file_created=false。"""
+        with tempfile.TemporaryDirectory() as td:
+            plan, target = self._plan(Path(td), prior=b"OLD")
+            journal = Path(td) / "largepark_plan.json"
+            with mock.patch.object(mw, "_run_sql", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    lp.apply_plan(FAKE_DB, plan, journal_path=journal)
+            payload = json.loads(journal.read_text(encoding="utf-8"))
+            self.assertFalse(payload["file_created"])
             self.assertTrue(target.is_file())
 
     def test_journal_write_failure_refuses_to_touch_targets(self):

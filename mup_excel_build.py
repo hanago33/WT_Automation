@@ -1547,6 +1547,31 @@ def _file_stamp(path: Path) -> Optional[tuple[int, int]]:
     return (st.st_mtime_ns, st.st_size)
 
 
+def _write_text_atomic(target: Path, text: str) -> None:
+    """同目录临时文件 + fsync + os.replace：Ctrl-C 不会留下截断的 rollback.sql。
+
+    截断文件比「没有文件」更危险：非空残片会被当作可执行 SQL 跑一半，空文件则被
+    当成 empty 继续回滚，都会少撤一段且不报错。
+    """
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp",
+                                    dir=str(target.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _rollback_artifact(result: dict, work_dir: Path,
                        previous_rollback: Optional[tuple[int, int]] = None
                        ) -> tuple[Optional[str], Optional[dict]]:
@@ -1581,9 +1606,8 @@ def _rollback_artifact(result: dict, work_dir: Path,
     if isinstance(text, str) and text.strip():
         target = Path(work_dir) / "rollback.sql"
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            # 无条件覆盖：这个目录只保留**这次**调用的撤销面。
-            target.write_text(text, encoding="utf-8")
+            # 无条件覆盖（原子替换）：这个目录只保留**这次**调用的撤销面。
+            _write_text_atomic(target, text)
         except OSError:  # pragma: no cover - 落盘失败：调用方照旧记 gap，不静默成功
             return None, auto
         return str(target), auto
@@ -1854,8 +1878,9 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
     return rollback_entries
 
 
-def _recover_interrupted_artifact(in_flight: dict) -> tuple[Optional[str], Optional[str]]:
-    """从被打断调用的 work_dir 恢复撤销面，返回 (rollback_sql_path, file_path)。
+def _recover_interrupted_artifact(
+        in_flight: dict) -> tuple[Optional[str], Optional[str], Optional[bool]]:
+    """从被打断调用的 work_dir 恢复撤销面，返回 (sql_path, file_path, file_created)。
 
     两条来源：
       · large-park 写者的 `--journal-path` 日志（写库/写盘**之前**落盘）：取其中
@@ -1867,6 +1892,7 @@ def _recover_interrupted_artifact(in_flight: dict) -> tuple[Optional[str], Optio
     work_dir = Path(in_flight["work_dir"])
     sql_path: Optional[str] = None
     file_path: Optional[str] = None
+    file_created: Optional[bool] = None
 
     journal = work_dir / "largepark_plan.json"
     stamp = _file_stamp(journal)
@@ -1878,12 +1904,13 @@ def _recover_interrupted_artifact(in_flight: dict) -> tuple[Optional[str], Optio
             text = plan.get("rollback_sql")
             if isinstance(text, str) and text.strip():
                 target = work_dir / "rollback.sql"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text, encoding="utf-8")
+                _write_text_atomic(target, text)
                 sql_path = str(target)
             file_plan = plan.get("file_plan") or {}
             if file_plan.get("target_path"):
                 file_path = str(file_plan["target_path"])
+                if isinstance(payload.get("file_created"), bool):
+                    file_created = payload["file_created"]
         except (OSError, ValueError):
             # 日志损坏：不猜内容，交给调用方按「无撤销面」如实报告。
             pass
@@ -1893,7 +1920,7 @@ def _recover_interrupted_artifact(in_flight: dict) -> tuple[Optional[str], Optio
         stamp = _file_stamp(candidate)
         if stamp is not None and stamp != in_flight.get("prior_rollback"):
             sql_path = str(candidate)
-    return sql_path, file_path
+    return sql_path, file_path, file_created
 
 
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
@@ -2081,11 +2108,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                                      "interface_ok": bool(result["ok"]),
                                      "auto_rollback": auto_rollback}
                     if sheet == "large-park" and result.get("ok"):
-                        plan_data = (result.get("data") or {}).get("plan") or {}
+                        result_data = result.get("data") or {}
+                        plan_data = result_data.get("plan") or {}
                         file_plan = plan_data.get("file_plan") or {}
                         if file_plan.get("target_path"):
                             rollback_item["file_path"] = str(file_plan["target_path"])
                             rollback_item["file_id"] = file_plan.get("file_id")
+                            # 只有「本次新建」才允许清理方删除；UPDATE 覆盖的旧文件在
+                            # 库回滚后仍被引用（见 mup_largepark_import.apply_plan）。
+                            rollback_item["file_created"] = bool(result_data.get("file_created"))
                     rollback_plan.append(rollback_item)
                     in_flight = None
                     # 缺口只记「这次调用真写了库、却找不到撤销面」。失败的调用没提交（或接口
@@ -2170,7 +2201,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         warnings.append("[中断] 用户触发 KeyboardInterrupt，已中断后续步骤执行；已执行步骤记入 rollback_plan")
         if apply and in_flight is not None:
             # 被打断的这次调用没有结果 JSON：从写者日志/已落盘 rollback.sql 恢复撤销面。
-            sql_path, file_path = _recover_interrupted_artifact(in_flight)
+            sql_path, file_path, file_created = _recover_interrupted_artifact(in_flight)
             rollback_item = {"order": in_flight["order"], "sheet": in_flight["sheet"],
                              "section": in_flight["section"], "mode": mode, "db": db,
                              "sql_path": sql_path, "exists": bool(sql_path),
@@ -2178,12 +2209,17 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                              "interrupted": True}
             if file_path:
                 rollback_item["file_path"] = file_path
+                if file_created is not None:
+                    rollback_item["file_created"] = file_created
             rollback_plan.append(rollback_item)
             if sql_path is None:
-                warnings.append(
-                    "[中断] 第 {} 次调用（sheet={}）没有可恢复的 rollback.sql；"
-                    "若接口已提交写库，该段无法经 --rollback-manifest 自动清理。"
-                    .format(in_flight["order"], in_flight["sheet"]))
+                gap = ("[中断] 第 {} 次调用（sheet={}）被中断且没有可恢复的 rollback.sql："
+                       "若接口已写库/写盘，本工具无法自动清理，请人工核对"
+                       .format(in_flight["order"], in_flight["sheet"]))
+                warnings.append(gap)
+                # 必须进 gap：否则 rollback_sequence 跳过该段、run_rollback 仍报 ok，
+                # 中断后 main 会误打「无遗留文件」。
+                rollback_gaps.append(gap)
             else:
                 warnings.append(
                     "[中断] 已从第 {} 次调用（sheet={}）恢复撤销面: {}"
@@ -2239,7 +2275,8 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
     segments: list[dict] = []
 
     def _take(order: Any, sheet: Any, section: Any, mode: Any, db: Any,
-              path: Any, wrote: bool, file_path: Optional[str] = None) -> None:
+              path: Any, wrote: bool, file_path: Optional[str] = None,
+              file_created: Any = None) -> None:
         if str(mode or "apply") != "apply":
             return
         if path:
@@ -2247,6 +2284,8 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
                    "mode": mode, "db": db, "sql_path": str(path)}
             if file_path:
                 seg["file_path"] = str(file_path)
+            if isinstance(file_created, bool):
+                seg["file_created"] = file_created
             segments.append(seg)
         elif wrote:
             gaps.append("第 {} 段（sheet={}）写了库却没有 rollback.sql 路径："
@@ -2260,7 +2299,8 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
             _take(item.get("order"), item.get("sheet"), item.get("section"),
                   item.get("mode", "apply"), item.get("db"), item.get("sql_path"),
                   bool(item.get("interface_ok", True)),
-                  file_path=item.get("file_path"))
+                  file_path=item.get("file_path"),
+                  file_created=item.get("file_created"))
         return segments, gaps
 
     legacy_mode = str(manifest_report.get("mode") or "apply")
@@ -2348,10 +2388,27 @@ def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
         result = runner(target_db, sql) or {}
         item["exit_code"] = result.get("exit_code")
         item["message"] = str(result.get("message") or "")[-500:]
+        # 先判 SQL 成败，再碰文件：回滚 SQL 失败时把文件原地保留，人工还能对得上库。
+        if not result.get("ok"):
+            item["status"] = "failed"
+            stopped = "第 {} 段（sheet={}）rollback.sql 执行失败——停在这里，后续未跑".format(
+                item["order"], item["sheet"])
+            break
+
         file_err: Optional[str] = None
         if segment.get("sheet") == "large-park" and segment.get("file_path"):
             fp = Path(segment["file_path"])
-            if not fp.exists():
+            created = segment.get("file_created")
+            if created is False:
+                # UPDATE/覆盖分支：文件本来就在，库回滚后仍指向它，绝不能删。
+                item["file_cleanup"] = "kept_referenced"
+                item["file_message"] = "本次未新建该文件（UPDATE/覆盖），保留以维持库内引用"
+            elif created is None:
+                # 旧 manifest 没记 file_created：宁可留着让人看，也不能误删被引用的文件。
+                item["file_cleanup"] = "kept_unknown"
+                item["file_message"] = ("manifest 未记录 file_created，无法判断是否本次新建；"
+                                        "保留文件待人工确认")
+            elif not fp.exists():
                 item["file_cleanup"] = "already_absent"
                 item["file_message"] = f"文件回滚前已不存在: {fp}"
             else:
@@ -2365,12 +2422,6 @@ def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
                     item["file_cleanup"] = "failed"
                     item["file_error"] = str(exc)
                     file_err = f"大风场文件删除失败: {exc}"
-
-        if not result.get("ok"):
-            item["status"] = "failed"
-            stopped = "第 {} 段（sheet={}）rollback.sql 执行失败——停在这里，后续未跑".format(
-                item["order"], item["sheet"])
-            break
 
         if file_err:
             item["status"] = "failed"
