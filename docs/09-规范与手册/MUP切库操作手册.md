@@ -1,0 +1,85 @@
+# MUP 切库操作手册
+
+适用：GUI 抽查、内网测试、给员工开独立库后让 MUP 指向该库，以及切回生产库。
+工具：`mup_switch_db.py`（本仓库根目录）。
+
+## 一句话流程
+
+```text
+读当前库 -> 校验目标名 -> 备份 user.config -> 关闭 MUP -> 原子替换 <Database>
+-> 回读校验 -> 启动 MUP -> 用 MUP_PASSWORD 登录
+```
+
+## 常用命令
+
+```bash
+cd E:\My_RF_Project\WT_Automation
+
+# 1. 只看当前库与配置路径（不改任何东西）
+python mup_switch_db.py --show
+
+# 2. 演练：打印「当前 -> 目标」以及 MUP 是否在跑，不关进程、不写盘
+python mup_switch_db.py MUPLocalDb --dry-run
+
+# 3. 正式切换（备份 -> 关 MUP -> 写配置 -> 重启 -> 登录）
+set MUP_PASSWORD=...
+python mup_switch_db.py MUPLocalDb
+
+# 4. 只切库，不启动 MUP
+python mup_switch_db.py MUPLocalDb_test_verify --no-restart
+
+# 5. 从最近一次备份还原（还原前也会给当前值留备份）
+python mup_switch_db.py --restore-latest
+
+# 6. 指定备份还原，只重启不登录
+python mup_switch_db.py --restore user.config.bak_20261111_133000 --no-login
+```
+
+配置路径默认由 `mup_paths.data_root() / user.config` 解析（环境变量 `MUP_DATA_DIR` /
+官方 `PROD_MUPSmartClient.ini` / 盘符探测，优先级见 `mup_paths.py`）。需要指向别处时用
+`--config <path>`。
+
+## 安全约定
+
+1. **默认备份**：每次改写前生成 `user.config.bak_<YYYYmmdd_HHMMSS>`，并校验备份与源文件
+   SHA-256 一致。`--no-backup` 只有在明确知道自己在做什么时才用。
+2. **先关 MUP 再写**：运行中的客户端退出时会回写 `user.config`，会覆盖切库结果。
+   工具会等进程真正退出；关不掉就中止，不写配置。
+3. **原子替换**：同目录临时文件 + `fsync` + `os.replace`，保留原权限；写后回读比对。
+4. **fail-closed**：`<Database>` 标签不是恰好 1 个、目标名含 `< > &`、名称为空/带首尾空白，
+   一律拒绝。
+5. **密码**：只从环境变量 `MUP_PASSWORD` 读，不写盘、不打印、不进命令行历史。
+6. **切库 ≠ 授权写库**：`mup_excel_build --apply` 仍只接受 `*_verify/_test/_sandbox`
+   副本库；切到生产库后写工具会硬拒，这是故意的。
+
+## 内网给员工开独立库
+
+推荐命名：`MUPLocalDb_emp_<英文名>` 或 `MUPLocalDb_test_<用途>`。
+
+1. 从生产库或用例基线做**副本**（`COPY_ONLY` 备份 + RESTORE 成新库名），不要在员工库上
+   直接做实验性写入；
+2. 员工登录自己的 Windows 账号后，运行：
+   ```bash
+   set MUP_PASSWORD=...
+   python mup_switch_db.py MUPLocalDb_emp_zhangsan
+   ```
+3. 切回生产库：`python mup_switch_db.py MUPLocalDb`；
+4. 回退本次切换：`python mup_switch_db.py --restore-latest`。
+
+> 不同 Windows 用户的数据根可能不同（`mup_paths` 会按官方 ini / 盘符解析）。若员工机器
+> 数据根不是默认值，用 `--config` 显式指到各自的 `user.config`。
+
+## 失败与处理
+
+| 现象 | 处理 |
+| --- | --- |
+| `无法关闭 MUP，未改配置` | 手工退出 MUP 后重试；工具不会在进程存活时写配置 |
+| `写配置失败` / 回读不一致 | 用 `--restore-latest` 还原；检查磁盘权限 |
+| `启动/登录失败` | 配置已切换且留有备份；确认 `MUP_PASSWORD` 已设置，然后手工启动或重跑 `--no-restart` 前的步骤 |
+| 找不到可执行文件 | 确认 MUP 安装在 `mup_paths.INSTALL_INI_CANDIDATES` 覆盖的目录；或手工启动 MUP 后用 `--no-restart` 只改配置 |
+
+## 可复现性
+
+- 单元测试：`python -m pytest tests/test_mup_switch_db.py -q`
+  （只操作临时配置，不启 MUP、不碰真实 `user.config`）。
+- 切换后核对：`python mup_switch_db.py --show`。
