@@ -59,6 +59,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_sql
 import mup_weather_import as mw  # _sql_text（用户可输中文文本字面量，批次B 公共实现）
 
 __all__ = [
@@ -80,9 +81,9 @@ __all__ = [
     "main",
 ]
 
-SQLCMD_DEFAULT = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
+SQLCMD_DEFAULT = mup_sql.DEFAULT_SQLCMD
 DEFAULT_DB = "MUPLocalDb"
-PROD_DB_NAMES = {"MUPLocalDb"}
+PROD_DB_NAMES = {"MUPLocalDb"}  # 兼容常量，不再参与判定；真实生产库名单由 MUP_PROD_DBS 在调用期决定（见 mup_sql）
 DEFAULT_LOCALE_LCID = 30724  # GUI SelectedCulture='zh'；blob byte-exact 的关键②
 
 DISC_POWER_COLL = "MTDWindTurbineTypeAirDensityTurbulenceIntensityCurveCollection"
@@ -304,15 +305,7 @@ def _f32(x: float) -> float:
 
 
 def _sqlcmd() -> str:
-    configured = os.environ.get("MUP_SQLCMD")
-    if configured and Path(configured).is_file():
-        return configured
-    found = shutil.which("sqlcmd")
-    if found:
-        return found
-    if Path(SQLCMD_DEFAULT).is_file():
-        return SQLCMD_DEFAULT
-    raise RuntimeError("sqlcmd not found; set MUP_SQLCMD")
+    return mup_sql.sqlcmd_path()
 
 
 def _sql_literal(value: Optional[str]) -> str:
@@ -331,10 +324,17 @@ def _sql_hex(data: bytes) -> str:
 
 def _run_sql(db: str, sql: str, timeout: int = 120) -> tuple[bool, str, str]:
     """执行 SQL（stdin 传脚本，避免 Windows 路径转换问题）。"""
-    command = [_sqlcmd(), "-S", os.environ.get("MUP_LOCALDB_SERVER", r"(localdb)\Meteodyn"),
+    command = ([_sqlcmd(), "-S", mup_sql.sql_server(),
                "-d", db, "-b", "-r1", "-h", "-1", "-W", "-s", "|", "-f", "65001"]
+               + mup_sql.auth_args())
     try:
-        proc = subprocess.run(command, input=sql.encode("utf-8"), capture_output=True, timeout=timeout)
+        proc = subprocess.run(
+            command,
+            input=sql.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+            env=mup_sql.subprocess_env(),
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, "", str(exc)
     out = _decode_console(proc.stdout).strip()
@@ -828,7 +828,7 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
 
 
 def apply_plan(db: str, plan: WritePlan, allow_prod: bool = False) -> ImportResult:
-    if db in PROD_DB_NAMES and not allow_prod:
+    if mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     ok, out, err = _run_sql(db, plan.sql)
@@ -842,7 +842,7 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         allow_prod: bool = False, out_dir: Optional[Path] = None,
         golden_power: Optional[Path] = None, golden_thrust: Optional[Path] = None,
         lcid: int = DEFAULT_LOCALE_LCID, air_density: Optional[float] = None) -> ImportResult:
-    if apply and db in PROD_DB_NAMES and not allow_prod:
+    if apply and mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if apply and not apply_ok(db):
@@ -1312,7 +1312,7 @@ def _verify_curtailment(db: str, plan: CurtailmentPlan) -> ImportResult:
 
 def apply_curtailment_plan(db: str, plan: CurtailmentPlan, allow_prod: bool = False
                            ) -> ImportResult:
-    if db in PROD_DB_NAMES and not allow_prod:
+    if mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if not apply_ok(db):
@@ -1326,7 +1326,7 @@ def apply_curtailment_plan(db: str, plan: CurtailmentPlan, allow_prod: bool = Fa
 def run_curtailment(payload: dict[str, Any], db: str, apply: bool,
                     allow_prod: bool = False, out_dir: Optional[Path] = None
                     ) -> ImportResult:
-    if apply and db in PROD_DB_NAMES and not allow_prod:
+    if apply and mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if apply and not apply_ok(db):

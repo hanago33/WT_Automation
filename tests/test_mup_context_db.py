@@ -140,3 +140,58 @@ def test_query_decodes_utf8_stderr(monkeypatch):
     with pytest.raises(context_db.ContextDBError) as excinfo:
         context_db._query("SELECT 1")
     assert "对象名无效" in str(excinfo.value)
+
+
+def test_query_uses_env_server_and_db_at_call_time(monkeypatch, tmp_path):
+    """改 env 后 _query 使用新 server/db（证明调用期解析，支持内网模式 B 与远端实例）。"""
+    monkeypatch.setenv("MUP_LOCALDB_SERVER", r"10.0.0.99\INTRANET_MUP")
+    monkeypatch.setenv("MUP_LOCALDB_NAME", "MUPDB")
+    monkeypatch.setattr(context_db, "_sqlcmd", lambda: "sqlcmd")
+
+    # 动态属性访问也反映新配置
+    assert context_db.DEFAULT_DATABASE == r"10.0.0.99\INTRANET_MUP"
+    assert context_db.DEFAULT_DB_NAME == "MUPDB"
+
+    captured_commands = []
+    captured_envs = []
+
+    def fake_run(command, *args, **kwargs):
+        captured_commands.append(command)
+        captured_envs.append(kwargs.get("env"))
+        return _FakeCompleted(b"1\r\n")
+
+    monkeypatch.setattr(context_db.subprocess, "run", fake_run)
+
+    # 1. 默认库名：应使用调用期从 MUP_LOCALDB_NAME 读取的 MUPDB，server 应使用 10.0.0.99\INTRANET_MUP
+    res = context_db._query("SELECT 1")
+    assert res == [["1"]]
+    cmd = captured_commands[0]
+    assert "-S" in cmd
+    idx_s = cmd.index("-S")
+    assert cmd[idx_s + 1] == r"10.0.0.99\INTRANET_MUP"
+    assert "-d" in cmd
+    idx_d = cmd.index("-d")
+    assert cmd[idx_d + 1] == "MUPDB"
+
+    # 2. 显式指定库名：应优先使用传入库名
+    context_db._query("SELECT 2", database="CustomOverrideDB")
+    cmd2 = captured_commands[1]
+    idx_d2 = cmd2.index("-d")
+    assert cmd2[idx_d2 + 1] == "CustomOverrideDB"
+
+    # 3. 注入认证信息：argv 出现 -U，密码只在 env 中
+    pwd_file = tmp_path / "sql_pwd.txt"
+    pwd_file.write_text("secret_password_test\n", encoding="utf-8-sig")
+    monkeypatch.setenv("MUP_SQL_USER", "sa")
+    monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+
+    context_db._query("SELECT 3")
+    cmd3 = captured_commands[2]
+    assert "-U" in cmd3
+    idx_u = cmd3.index("-U")
+    assert cmd3[idx_u + 1] == "sa"
+    assert "secret_password_test" not in cmd3
+    env3 = captured_envs[2]
+    assert env3 is not None
+    assert env3.get("SQLCMDPASSWORD") == "secret_password_test"
+

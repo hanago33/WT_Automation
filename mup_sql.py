@@ -1,0 +1,138 @@
+# encoding: utf-8
+"""公共 SQL 配置与凭据通道。
+
+统一管理 SQL Server 实例解析、sqlcmd 路径解析、生产库名单、认证参数与子进程环境。
+保持本机 LocalDB + Windows 集成认证默认行为不变；内网或远端通过环境变量覆盖。
+"""
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+from typing import Optional
+
+__all__ = [
+    "DEFAULT_SQLCMD",
+    "DEFAULT_SERVER",
+    "DEFAULT_PROD_DBS",
+    "DEFAULT_DB_NAME",
+    "sqlcmd_path",
+    "sql_server",
+    "default_db_name",
+    "prod_db_names",
+    "is_prod_db",
+    "auth_args",
+    "subprocess_env",
+]
+
+DEFAULT_SQLCMD = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
+DEFAULT_SERVER = r"(localdb)\Meteodyn"
+DEFAULT_PROD_DBS = ("MUPLocalDb",)
+DEFAULT_DB_NAME = "MUPLocalDb"
+
+
+def sqlcmd_path() -> str:
+    """MUP_SQLCMD 显式设置时必须是存在的文件，否则报错（带路径与原因）；
+    未设置时才依次回退 shutil.which("sqlcmd")、DEFAULT_SQLCMD。
+    """
+    configured = os.environ.get("MUP_SQLCMD")
+    if configured is not None and configured.strip() != "":
+        p = Path(configured.strip())
+        if not p.is_file():
+            raise RuntimeError(f"MUP_SQLCMD path does not exist or is not a file: {configured}")
+        return configured.strip()
+    found = shutil.which("sqlcmd")
+    if found:
+        return found
+    if Path(DEFAULT_SQLCMD).is_file():
+        return DEFAULT_SQLCMD
+    raise RuntimeError(
+        f"sqlcmd not found; set MUP_SQLCMD (checked shutil.which('sqlcmd') and {DEFAULT_SQLCMD})"
+    )
+
+
+def sql_server() -> str:
+    """调用期读取 MUP_LOCALDB_SERVER，缺省 DEFAULT_SERVER。"""
+    raw = os.environ.get("MUP_LOCALDB_SERVER")
+    if raw is not None and raw.strip() != "":
+        return raw.strip()
+    return DEFAULT_SERVER
+
+
+def default_db_name() -> str:
+    """调用期读取 MUP_LOCALDB_NAME，缺省 DEFAULT_DB_NAME。"""
+    raw = os.environ.get("MUP_LOCALDB_NAME")
+    if raw is not None and raw.strip() != "":
+        return raw.strip()
+    return DEFAULT_DB_NAME
+
+
+def prod_db_names() -> set[str]:
+    """调用期读取 MUP_PROD_DBS（分号分隔，去空白、去空项）；
+    未设置/为空时回退 DEFAULT_PROD_DBS。
+    """
+    raw = os.environ.get("MUP_PROD_DBS", "")
+    names = {p.strip() for p in raw.split(";") if p.strip()}
+    return names or set(DEFAULT_PROD_DBS)
+
+
+def is_prod_db(db: str) -> bool:
+    """去空白 + 小写归一后与 prod_db_names() 比较。"""
+    cleaned = str(db or "").strip().lower()
+    if not cleaned:
+        return False
+    return cleaned in {name.strip().lower() for name in prod_db_names()}
+
+
+def _read_password_from_file(file_path: str) -> str:
+    path = Path(file_path)
+    if not path.exists():
+        raise RuntimeError(f"MUP_SQL_PASSWORD_FILE not found: {path}")
+    if not path.is_file():
+        raise RuntimeError(f"MUP_SQL_PASSWORD_FILE is not a file: {path}")
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise RuntimeError(f"Failed to read MUP_SQL_PASSWORD_FILE at {path}: {exc}") from exc
+    lines = content.splitlines()
+    if not lines or not lines[0]:
+        raise RuntimeError(f"MUP_SQL_PASSWORD_FILE first line is empty: {path}")
+    return lines[0]
+
+
+def _get_auth_config() -> tuple[Optional[str], Optional[str]]:
+    raw_user = os.environ.get("MUP_SQL_USER")
+    raw_pwd_file = os.environ.get("MUP_SQL_PASSWORD_FILE")
+
+    user = raw_user.strip() if raw_user is not None and raw_user.strip() != "" else None
+    pwd_file = raw_pwd_file.strip() if raw_pwd_file is not None and raw_pwd_file.strip() != "" else None
+
+    if user and not pwd_file:
+        raise RuntimeError("MUP_SQL_USER is set but MUP_SQL_PASSWORD_FILE is not set")
+    if pwd_file and not user:
+        raise RuntimeError("MUP_SQL_PASSWORD_FILE is set but MUP_SQL_USER is not set")
+
+    return user, pwd_file
+
+
+def auth_args() -> list[str]:
+    """MUP_SQL_USER 设置时返回 ["-U", user]；未设置返回 []。"""
+    user, pwd_file = _get_auth_config()
+    if not user or not pwd_file:
+        return []
+    # Fail-closed: ensure password file is valid
+    _read_password_from_file(pwd_file)
+    return ["-U", user]
+
+
+def subprocess_env() -> dict[str, str]:
+    """os.environ 副本；MUP_SQL_PASSWORD_FILE 设置时把首行写入 SQLCMDPASSWORD。
+    密码不得出现在 argv、日志、异常文本里。
+    """
+    user, pwd_file = _get_auth_config()
+    env = os.environ.copy()
+    if not pwd_file:
+        return env
+    password = _read_password_from_file(pwd_file)
+    env["SQLCMDPASSWORD"] = password
+    return env

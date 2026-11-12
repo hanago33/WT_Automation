@@ -50,6 +50,14 @@ class TestTurbineImportUnit(unittest.TestCase):
         self.assertFalse(t.apply_ok("MUPLocalDb"))
         self.assertFalse(t.apply_ok("master"))
 
+    def test_apply_plan_rejects_case_variants_of_prod_db(self):
+        """修复生产库判定大小写敏感缺陷：任何大小写变体均被拒绝。"""
+        for name in ("MUPLocalDb", "muplocaldb", "MUPLOCALDB", " Muplocaldb "):
+            res = t.apply_plan(name, None)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+            self.assertIn("拒绝写生产库", res.message)
+
     def test_turbine_spec_validate(self):
         ok = t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429")
         self.assertEqual(ok.validate(), [])
