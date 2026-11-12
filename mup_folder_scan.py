@@ -58,7 +58,9 @@ PATH_EXTENSIONS = {
     "config-xml": (".xml",), "ti": (".txt",), "tisd": (".txt",),
     "tif": (".tif", ".tiff"), "polygon-geojson": (".geojson",),
     "wkt-file": (".wkt",), "footprint-json": (".json",),
-    "golden-power": (".bin", ".dat"), "golden-thrust": (".bin", ".dat"),
+    # golden-power / golden-thrust 故意不在这里：写者
+    # （mup_turbine_import.Compare-Golden）用 ReadAllBytes 按字节比对任意文件，
+    # 不认扩展名；写死 .bin/.dat 会拒掉写者本可读的金样。
 }
 ANGLE_COLUMNS = ("sector-step", "matrix-dir-max", "matrix-dir-step")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -315,9 +317,13 @@ def _validate_row(ctx: dict, sheet: str, row: dict, locator: str) -> None:
         if has_stream == has_tif:
             _error(ctx, "MISSING_METADATA", "project.json",
                    "{}: exactly one of mount-stream/tif is required".format(locator))
-        if has_stream and not row.get("site"):
+        # 写者（mup_excel_build）在 site sheet 只有一座站点时用 default_site
+        # 兜底，所以单站点项目允许 mount-stream 行省略 site；本扫描器只支持
+        # 一个顶层 site 对象，ctx["site_name"] 就是那座默认站点。
+        if has_stream and not row.get("site") and not ctx["site_name"]:
             _error(ctx, "MISSING_METADATA", "project.json",
-                   "{}: mount-stream requires site".format(locator))
+                   "{}: mount-stream requires site (no default site declared)".format(
+                       locator))
 
     elif sheet == "weather":
         source_fields = ("tim", "tim-from", "mast-txt", "ti", "tisd")

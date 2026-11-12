@@ -338,7 +338,11 @@ def test_duplicate_json_key_is_not_silently_overwritten(tmp_path):
     assert manifest["sheets"]["project"] == []
 
 
-def test_golden_power_and_thrust_extension_validation(tmp_path):
+def test_golden_power_and_thrust_accept_any_extension(tmp_path):
+    """写者按字节比对金样（Compare-Golden/ReadAllBytes），不限扩展名。
+
+    扫描器只校验文件存在，不把 .bin/.dat 当硬约束——否则会拒掉写者本可读的金样。
+    """
     data = deepcopy(BASE_PROJECT)
     data["turbines"][0]["golden-power"] = "turbines/sample_power.bin"
     data["turbines"][0]["golden-thrust"] = "turbines/sample_thrust.dat"
@@ -351,14 +355,17 @@ def test_golden_power_and_thrust_extension_validation(tmp_path):
     assert manifest["sheets"]["turbine"][0]["golden-power"] == "turbines/sample_power.bin"
     assert manifest["sheets"]["turbine"][0]["golden-thrust"] == "turbines/sample_thrust.dat"
 
-    # Negative: wrong extension (.txt) triggers INVALID_EXTENSION
-    data["turbines"][0]["golden-power"] = "turbines/sample_power.txt"
-    project_file_bad = _write_project(tmp_path / "project_bad", data)
-    root_bad = project_file_bad.parent
-    (root_bad / "turbines/sample_power.txt").write_text("not bin", encoding="utf-8")
-    (root_bad / "turbines/sample_thrust.dat").write_bytes(b"blob thrust data")
-    manifest_bad = scan.scan_folder(root_bad)
-    assert "INVALID_EXTENSION" in _errors(manifest_bad)
+    # 任意扩展名（.golden / .txt）也不报 INVALID_EXTENSION：写者逐字节比对。
+    data["turbines"][0]["golden-power"] = "turbines/sample_power.golden"
+    data["turbines"][0]["golden-thrust"] = "turbines/sample_thrust.txt"
+    project_file_any = _write_project(tmp_path / "project_any", data)
+    root_any = project_file_any.parent
+    (root_any / "turbines/sample_power.golden").write_bytes(b"blob power data")
+    (root_any / "turbines/sample_thrust.txt").write_bytes(b"blob thrust data")
+    manifest_any = scan.scan_folder(root_any)
+    assert manifest_any["errors"] == []
+    assert manifest_any["sheets"]["turbine"][0]["golden-power"] == \
+        "turbines/sample_power.golden"
 
 
 def test_json_key_normalization_and_collision(tmp_path):
@@ -415,14 +422,22 @@ def test_duplicate_row_names_or_labels_rejected(tmp_path):
 
 
 def test_schema_note_constraints_mount_stream_and_synthesis(tmp_path):
-    # terrain mount-stream without site
+    # 单站点项目：terrain.mount-stream 可省略 site（写者 default_site 兜底）
     data = deepcopy(BASE_PROJECT)
     del data["terrain"]["site"]
-    project_file = _write_project(tmp_path / "project_no_site", data)
+    project_file = _write_project(tmp_path / "project_default_site", data)
     manifest = scan.scan_folder(project_file.parent)
-    assert "MISSING_METADATA" in _errors(manifest)
+    assert manifest["errors"] == []
+
+    # 没有声明任何站点时，mount-stream 缺 site 仍然 fail-closed
+    data_no_site = deepcopy(BASE_PROJECT)
+    del data_no_site["terrain"]["site"]
+    del data_no_site["site"]
+    project_file_no_site = _write_project(tmp_path / "project_no_site", data_no_site)
+    manifest_no_site = scan.scan_folder(project_file_no_site.parent)
+    assert "MISSING_METADATA" in _errors(manifest_no_site)
     assert any("mount-stream requires site" in err["message"]
-               for err in manifest["errors"])
+               for err in manifest_no_site["errors"])
 
     # synthesis with seed=false and no clone-from
     data_synth = deepcopy(BASE_PROJECT)
