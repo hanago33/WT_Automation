@@ -371,7 +371,24 @@ SYNTHESIS_COLUMNS = {
     "weibull-method-mapping": _col("int", note="Weibull 方法(绘图)（默认 2）"),
     "weibull-method-points": _col("int", note="Weibull 方法(点)（默认 3）"),
     "params": _col("str", note="高级参数覆盖，格式 COL=value;COL=value（白名单数值/bit列）"),
+    # 每塔映射（P1-2/P1-3 seed 侧，2026-11-13）：多条用 ; 分隔，格式 <元素 label|Id>=<值>
+    # （temporal-elements 只有选择器一侧）。选择器/取值的合法性归写者（SynthesisSpec.validate
+    # 与 build 阶段），这里只做「空项 fail-closed」与按单元格顺序搬运；仅 --seed 生效，
+    # 元素缺失/重复/高度不在集合里由写者 fail-closed 并列出名字。
+    "element-types": _col("str", note="每风机元素挂哪个机型，格式 元素=机型;元素=机型（如 W1=WT_A;W2=WT_B）；"
+                                      "仅 --seed 生效，与 wind-turbine-type 互斥（写者判）"),
+    "element-climatology": _col("str", note="每测风塔用哪份气象，格式 塔=气象 名|Id（参考塔可省略）；"
+                                           "配置多塔而未给全时写者 fail-closed"),
+    "element-height": _col("str", note="每测风塔选哪个气象高度（米），格式 塔=高度；"
+                                      "该气象恰 1 个高度才可省"),
+    "element-use-turbulence": _col("str", note="每塔显式覆盖 UseTurbulence，格式 塔=true|false（文本原样转发，写者判）"),
+    "temporal-elements": _col("str", note="参与时序合成的塔，格式 塔1;塔2；仅 --compute-temporal 打开时有意义"),
 }
+
+# 这 5 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
+# tests/test_chain_integrity.py 按它豁免样例表头对齐——样例 xlsx 本轮约定不动。
+SEED_ONLY_MAPPING_COLUMNS = ("element-types", "element-climatology", "element-height",
+                             "element-use-turbulence", "temporal-elements")
 
 # curtailment（2026-11-10 接入）：一行=一条限功率规则。列名照抄 --curtailment-json
 # 的 payload 键（analysis/bind_elements/rules[].*），condition 子对象的四个键平铺成
@@ -1151,6 +1168,24 @@ def _flag_bool(argv: list[str], name: str, value: Any) -> None:
         argv.append("--" + name)
 
 
+# 三态布尔只发给写者面里用 argparse.BooleanOptionalAction 的 5 个开关（--no-* 与
+# 「压根没传」可区分）；replace/mount-site 等没有 --no-* 的旗保持 _flag_bool，
+# 绝不往那边发 --no-*（对方会以 unrecognized arguments 整步 exit 2）。
+TRISTATE_BOOL_COLUMNS = ("use-turbulence", "compute-profiles", "compute-wake",
+                         "compute-curtailment", "compute-temporal")
+
+
+def _flag_tristate(argv: list[str], name: str, value: Any) -> None:
+    """True → --x；False → --no-x；None/空 → 不传（三态：显式开/显式关/继承写者缺省）。
+
+    取值必须来自 _coerce 的 bool 列解析（false → Python False，空 → None）；
+    字符串原样传进来时按真值判（"false" 是 truthy），调用面不得绕过解析层。
+    """
+    if value is None or value == "":
+        return
+    argv.append("--" + name if value else "--no-" + name)
+
+
 def curtailment_payloads(rows: list[dict]) -> list[dict]:
     """curtailment 行 → 每座综合一份 `--curtailment-json` payload（一份 = 一次调用）。
 
@@ -1210,6 +1245,24 @@ def _write_curtailment_json(payload: dict, directory: Optional[Path]) -> Path:
     with handle as stream:
         json.dump(payload, stream, ensure_ascii=False, indent=2)
     return Path(handle.name)
+
+
+def _flag_map(argv: list[str], flag: str, raw: Any, where: str, column: str) -> None:
+    """`W1=WT_A;W2=WT_B` 形的多值单元格 → 重复 flag（`--flag W1=WT_A` × N）。
+
+    拆分/trim 后的空项 fail-closed（静默跳过会把 `;;` 这类笔误吞成合法 argv）；
+    重复/存在性/高度合法性归写者 SynthesisSpec.validate 与 build 阶段，这里不复刻。
+    选择器两侧的格式（必须含 =）也是写者的 INPUT 校验，编排器只管搬运与顺序
+    （argv 按单元格从左到右的顺序发，不重排）。
+    """
+    if raw is None or not str(raw).strip():
+        return
+    for token in str(raw).split(";"):
+        item = token.strip()
+        if not item:
+            raise BuildError("{} 列「{}」含空项（分号分隔后不能为空）: {!r}".format(
+                where, column, str(raw)))
+        _flag(argv, flag, item)
 
 
 def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
@@ -1465,9 +1518,8 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             for column in ("density", "altitude", "sector-step", "height",
                            "large-park-z0"):
                 _flag(argv, column, row.get(column))
-            for column in ("use-turbulence", "compute-profiles", "compute-wake",
-                           "compute-curtailment", "compute-temporal"):
-                _flag_bool(argv, column, row.get(column))
+            for column in TRISTATE_BOOL_COLUMNS:
+                _flag_tristate(argv, column, row.get(column))
             _flag(argv, "compute-iec", row.get("compute-iec"))
             _flag(argv, "compute-extreme-wind", row.get("compute-extreme-wind"))
             _flag(argv, "reference-climatology", row.get("reference-climatology"))
@@ -1476,6 +1528,17 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "extreme-wind-reference", row.get("extreme-wind-reference"))
             _flag(argv, "wind-turbine-type", row.get("wind-turbine-type"))
             _flag_bool(argv, "clear-extreme-wind-reference", row.get("clear-extreme-wind-reference"))
+            # 每塔映射（P1-2/P1-3 seed 侧接线，2026-11-13）：列名复数、flag 名单数
+            # （element-types → --element-type / temporal-elements → --temporal-element），
+            # 其余两列列名=flag 名。空单元格不传任何 flag（走写者缺省）。
+            where = "synthesis 第 {} 行".format(row.get("_row", "?"))
+            _flag_map(argv, "element-type", row.get("element-types"),
+                      where, "element-types")
+            for column in ("element-climatology", "element-height",
+                           "element-use-turbulence"):
+                _flag_map(argv, column, row.get(column), where, column)
+            _flag_map(argv, "temporal-element", row.get("temporal-elements"),
+                      where, "temporal-elements")
             for column in ("parallel-core", "wake-mapping-computation", "wake-large-park-computation",
                            "strong-wind-threshold", "rews-rotor-segments", "extreme-wind-type",
                            "extreme-wind-speed", "extreme-wind-speed-100-years",
