@@ -268,8 +268,8 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
         return result.data["plan_obj"]
 
     @staticmethod
-    def _fake(plan, subtree=None, elements_wt_internal="0"):
-        """按 _verify_seed 的查询形状回假数据；wt 子树可逐次覆盖。"""
+    def _fake(plan, subtree=None, element_wt_map=None):
+        """按 _verify_seed 的查询形状回假数据；wt 子树/元素→机型映射可覆盖。"""
         subtree = list(subtree or [])
         spec = plan.spec
 
@@ -312,17 +312,25 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
             s = " ".join(sql.split())
             if "(SELECT COUNT(*) FROM dbo.ComputationObject WHERE Id=" in s:
                 return [[
-                    "1", "1", "1", "1", "1", str(plan.element_count),
+                    "1", "1", "1",
+                    str(len(plan.climatology_rows)), str(len(plan.climatology_rows)),
+                    str(plan.element_count),
                     str(plan.cpm_insert_count), str(plan.cfd_count), "1",
-                    "1" if plan.temporal else "0", "1",
+                    str(len(plan.temporal_config_ids)), "1",
                 ]]
+            if s.startswith("SELECT Id, UseTurbulence, SelectedHeight, Climatology_Id"):
+                return [[r["cc_id"], str(int(bool(r["use_turbulence"]))), si._num(r["height"]),
+                         r["climatology_id"], r["element_id"], str(r["computation_id"])]
+                        for r in plan.climatology_rows]
+            if ("SELECT e.Element_Id, e.WindTurbineType_Id FROM dbo.WRAAnalysisElements e"
+                    in s):
+                mapping = (element_wt_map if element_wt_map is not None
+                           else {eid: sid for eid, sid in plan.wt_type_map.items()})
+                return [[eid, sid] for eid, sid in mapping.items()]
             if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WRAWTType WHERE Id="):
                 if subtree:
                     return [subtree.pop(0)]
                 return [["1", "1", "1", "3", "3", "3", "3"]]
-            if ("SELECT COUNT(*) FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id="
-                    in s and "Discriminator=" in s):
-                return [[elements_wt_internal]]
             if "SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs r" in s:
                 return [[str(plan.cfd_count)]]
             if "SELECT COUNT(*) FROM dbo.WRAAnalysisElements e WHERE" in s:
@@ -334,9 +342,6 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
             if s.startswith("SELECT Global_ParallelCore,"):
                 cols = _split_top(s[s.index("SELECT ") + 7:s.index(" FROM dbo.WRAAnalysisParameters")])
                 return [[_expected_literal(c.strip()) for c in cols]]
-            if s.startswith("SELECT UseTurbulence, SelectedHeight, Climatology_Id"):
-                return [["0", str(si._num(plan.overrides["height"])), "CLIM-1",
-                         plan.reference_element_id, "1157"]]
             if s.startswith("SELECT Climatology_ReferenceAirDensity"):
                 return [[
                     si._num(spec.density), si._num(spec.altitude), si._num(spec.sector_step),
@@ -359,8 +364,8 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
             if "LargeParkParameters_Z0" in s:
                 return [[str(spec.large_park_z0), si.DEFAULT_LARGE_PARK_NAME, "NULL",
                          "100", "100"]]
-            if s.startswith("SELECT a.ExtremeWindReferencePointId"):
-                return [["0", "NULL", "1157"]]
+            if s.startswith("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id"):
+                return [["0", "NULL"]]
             return [["1"]]
         return fake_rows
 
@@ -370,6 +375,7 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
             result = si._verify_seed(DB_OK, plan)
         self.assertTrue(result.ok, result.message)
         self.assertTrue(result.data["checks"]["wt_type_snapshot"])
+        self.assertTrue(result.data["checks"]["elements_wt_map"])
 
     def test_verify_detects_missing_thrust_curves_on_second_type(self):
         """第二套机型的推力曲线行数与库侧不一致（3 -> 2）必须被抓到。"""
@@ -383,12 +389,16 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
         self.assertIn("wt_type_snapshot", result.data["failed"])
 
     def test_verify_requires_every_turbine_element_on_own_snapshot(self):
+        """P2-3：两个风机元素全挂第一个机型快照必须被抓到（旧的「挂在本综合任一
+        快照上」断言抓不到这种漂移）。"""
         plan = self._plan()
+        first = plan.wt_type_map["EL-W1"]
+        drifted = {"EL-W1": first, "EL-W2": first}     # 元素 W2 本该挂第二套
         with mock.patch.object(si, "_rows",
-                               side_effect=self._fake(plan, elements_wt_internal="1")):
+                               side_effect=self._fake(plan, element_wt_map=drifted)):
             result = si._verify_seed(DB_OK, plan)
         self.assertFalse(result.ok)
-        self.assertIn("elements_wt_internal", result.data["failed"])
+        self.assertIn("elements_wt_map", result.data["failed"])
 
 
 if __name__ == "__main__":

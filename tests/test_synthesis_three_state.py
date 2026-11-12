@@ -360,6 +360,20 @@ class TestThreeStateCloneInheritance(unittest.TestCase):
                          si.DEFAULT_ALTITUDE)
         self.assertEqual(plan.spec.density, 1.2)
 
+    def test_new_parameters_appended_to_signature_end(self):
+        """P2-7：新增参数一律追加到签名末尾，仓外按位置传参不会错位。"""
+        import inspect
+        names = list(inspect.signature(si.SynthesisSpec.__init__).parameters)
+        self.assertLess(names.index("wind_turbine_type"), names.index("parallel_core"))
+        self.assertGreater(names.index("element_type"), names.index("params"))
+        for flag in ("element_climatology", "element_height",
+                     "element_use_turbulence", "temporal_element"):
+            self.assertGreater(names.index(flag), names.index("element_type"))
+        # 位置参数前五名仍是历史语义（site/case/name/description/clone_from）
+        spec = si.SynthesisSpec("DEMO", "WT", "综合9", "d", "综合1")
+        self.assertEqual((spec.site, spec.case, spec.name, spec.description,
+                          spec.clone_from), ("DEMO", "WT", "综合9", "d", "综合1"))
+
     def test_clone_inherits_use_turbulence(self):
         """克隆源 UseTurbulence=1、未传 -> 新行=1；显式 --no-use-turbulence -> 0。"""
         src_cc = [SRC_CC, "5", "1", "80.0", "0.1", "CLIM-1", "EL-1"]
