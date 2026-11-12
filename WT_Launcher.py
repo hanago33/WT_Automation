@@ -397,6 +397,50 @@ def validate_imported_flow_payload_or_raise(payload, source_label="导入流程"
     return normalized_payload
 
 
+# 综合数据层「高级映射」输入的解析（2026-11-13 接线写者 seed 多塔/多机型参数）：
+# 键名与 Excel synthesis sheet 的每塔映射列同名，值是 SynthesisSpec 的关键字实参名
+# （构造参数以写者签名为准）。重复/存在性/格式合法性归写者 spec.validate()，这里只拆段。
+SYNTHESIS_ADVANCED_MAPPING_KEYS = {
+    "element-types": "element_type",
+    "element-climatology": "element_climatology",
+    "element-height": "element_height",
+    "element-use-turbulence": "element_use_turbulence",
+    "temporal-elements": "temporal_element",
+}
+
+
+def parse_synthesis_advanced_mapping(text):
+    """「高级映射」输入 → SynthesisSpec 关键字实参（list[str]，参数名与写者签名一致）。
+
+    格式（段间 | 分隔，值内多条映射 ; 分隔）：
+      element-types=W1=WT_A;W2=WT_B | element-climatology=M1=M1_80m | temporal-elements=W1;W2
+    整体留空 → {}（全部不传：未填 = 继承写者语义，不为新增参数发明默认值）。
+    拆分后按原文本顺序保留；element-use-turbulence 的 true/false 保留原样文本，
+    由写者解释。空段 / 缺 = / 拆分后空项 / 未知键 → ValueError（GUI 在 spec.validate()
+    之前弹出该错误，不进入写库路径）。
+    """
+    if text is None or not text.strip():
+        return {}
+    kwargs = {}
+    for segment in text.split("|"):
+        segment = segment.strip()
+        if not segment:
+            raise ValueError("存在空的映射段（| 之间不能为空）")
+        key, sep, value = segment.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise ValueError("映射段格式错误（必须为 键=值）: {!r}".format(segment))
+        spec_key = SYNTHESIS_ADVANCED_MAPPING_KEYS.get(key)
+        if spec_key is None:
+            raise ValueError("未知映射键 {!r}（可用：{}）".format(
+                key, "、".join(SYNTHESIS_ADVANCED_MAPPING_KEYS)))
+        items = [item.strip() for item in value.split(";")]
+        if any(not item for item in items):
+            raise ValueError("映射段含空项（分号分隔后不能为空）: {!r}".format(segment))
+        kwargs[spec_key] = items
+    return kwargs
+
+
 PROJECT_SETTINGS = load_project_settings()
 DEFAULT_GM_EXE = PROJECT_SETTINGS.get("GM_EXE", "")
 DEFAULT_SOURCE_FILE_PATH = PROJECT_SETTINGS.get("SOURCE_FILE_PATH", "")
@@ -8444,9 +8488,26 @@ class LauncherApp:
             initialvalue="", parent=getattr(self, "root", None))
         if name is None:
             return
+        mapping_text = simpledialog.askstring(
+            label, "高级映射（可留空；映射段之间用 | 分隔）：\n"
+                   "element-types=W1=WT_A;W2=WT_B\n"
+                   "| element-climatology=塔=气象名\n"
+                   "| element-height=塔=米\n"
+                   "| element-use-turbulence=塔=true 或 false\n"
+                   "| temporal-elements=塔1;塔2",
+            initialvalue="", parent=getattr(self, "root", None))
+        if mapping_text is None:
+            return
+        try:
+            mapping_kwargs = parse_synthesis_advanced_mapping(mapping_text)
+        except ValueError as exc:
+            self._datalayer_dlg("showerror", label,
+                                "高级映射格式不合法（不会写库）：\n{}".format(exc))
+            return
         spec = mup_synthesis_import.SynthesisSpec(
             site=site, case=case, name=name, clone_from=clone,
-            configuration=configuration.strip() or mup_synthesis_import.DEFAULT_CONFIGURATION)
+            configuration=configuration.strip() or mup_synthesis_import.DEFAULT_CONFIGURATION,
+            **mapping_kwargs)
         issues = spec.validate()
         if issues:
             self._datalayer_dlg(
@@ -8454,16 +8515,21 @@ class LauncherApp:
                 "输入不合法（exit=2，不会写库）：\n" +
                 "\n".join("{}：{}".format(i.code, i.message) for i in issues))
             return
+        mapping_echo = ""
+        if mapping_kwargs:
+            mapping_echo = "\n\n高级映射（传给写者）：\n" + "\n".join(
+                "  {}: {}".format(key, ";".join(value))
+                for key, value in mapping_kwargs.items())
         if not self._datalayer_dlg(
                 "askyesno", label,
                 "将向副本库 {} 新建综合对象：\n站点 {} / 工况 {} / 配置 {}\n"
-                "克隆源 {} / 名称 {}\n\n"
+                "克隆源 {} / 名称 {}{}\n\n"
                 "红线：只建综合对象与 CFD 扇区引用，绝不提交计算、不产生/删除 vault 产物、"
                 "不启动 MUP；EWR 两列原样克隆源行；不支持 --replace，同名/同序号一律拒。\n"
                 "前置：站点需已有带结果的 CFD，否则 exit 7。\n继续？".format(
                     db, site, case.strip() or "（单工况自动取）",
                     spec.configuration, clone.strip() or "（自动选）",
-                    name.strip() or "综合{max+1}")):
+                    name.strip() or "综合{max+1}", mapping_echo)):
             return
 
         def _call(out_dir):
