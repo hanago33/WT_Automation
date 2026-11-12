@@ -58,6 +58,14 @@ class TestTurbineImportUnit(unittest.TestCase):
             self.assertEqual(res.code, t.ImportCode.DB_GUARD)
             self.assertIn("拒绝写生产库", res.message)
 
+    def test_apply_plan_rejects_non_whitelist_db(self):
+        """F-04 / F-07: apply_plan 补 apply_ok(db) 第二道闸，拒绝非白名单库。"""
+        for bad_db in ("master", "tempdb", "MUPLocalDb_invalid", "CustomDB"):
+            res = t.apply_plan(bad_db, None)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+            self.assertIn("目标库不在允许列表", res.message)
+
     def test_turbine_spec_validate(self):
         ok = t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429")
         self.assertEqual(ok.validate(), [])
@@ -187,6 +195,24 @@ class TestTurbineImportUnit(unittest.TestCase):
             self.assertEqual(res.code, t.ImportCode.DB_GUARD)   # 白名单外拒绝
             res = t.run(spec, Path(tmp) / "no.wtg", "MUPLocalDb_mupx_verify", apply=False)
             self.assertEqual(res.code, t.ImportCode.INPUT)      # 缺文件再拒
+
+    def test_run_rejects_muplocaldb_and_non_whitelist(self):
+        """F-07: run 拒绝 muplocaldb（大小写变体）与非白名单库。"""
+        spec = t.TurbineSpec(name="x", version_name="Cp1.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            wtg_file = Path(tmp) / "dummy.wtg"
+            # 1. 拒绝 muplocaldb 大小写变体
+            for prod in ("muplocaldb", "MUPLOCALDB", "MUPLocalDb", " muplocaldb "):
+                res = t.run(spec, wtg_file, prod, apply=True)
+                self.assertFalse(res.ok)
+                self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+                self.assertIn("拒绝写生产库", res.message)
+            # 2. 拒绝非白名单库
+            for bad in ("bad_db", "master", "tempdb", "MUPLocalDb_mupx"):
+                res = t.run(spec, wtg_file, bad, apply=True)
+                self.assertFalse(res.ok)
+                self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+                self.assertIn("目标库不在允许列表", res.message)
 
     def test_run_dry_run_end_to_end_with_ps(self):
         """PowerShell 可用时的完整 dry-run（不写库）；CI 无 PS 时跳过。"""

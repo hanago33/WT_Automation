@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 import mup_context_db as context_db  # noqa: E402
 import mup_excel_export_p1 as p1  # noqa: E402
 import mup_matrix_expander as expander  # noqa: E402
+import mup_sql  # noqa: E402
 
 VAULT = Path(
     r"H:\ProgramData\Meteodyn\MUP\local_liao_be917e43-a15c-4db7-8573-822cecb16f78"
@@ -194,4 +195,63 @@ def test_query_uses_env_server_and_db_at_call_time(monkeypatch, tmp_path):
     env3 = captured_envs[2]
     assert env3 is not None
     assert env3.get("SQLCMDPASSWORD") == "secret_password_test"
+
+
+def test_build_context_resolves_database_at_call_time(monkeypatch):
+    """F-02: build_context 默认 database=None 并在调用期解析 MUP_LOCALDB_NAME。"""
+    captured_dbs = []
+
+    def fake_query(sql, database=None):
+        captured_dbs.append(database)
+        if "FROM dbo.WRAAnalysis" in sql:
+            return [["site_1", "DEMO", "desc", "PROJCS[]", "wra_1"]]
+        if "FROM dbo.WRAAnalysisElements" in sql and "Discriminator" in sql:
+            return [["elem_1", "W1", "WindTurbine", "0", "0", "0"]]
+        if "FROM dbo.WRAAnalysisElements" in sql and "TurbulenceIntensity" in sql:
+            return [["W1", "ModelX", "v1", "0.1", ""]]
+        return []
+
+    monkeypatch.setattr(context_db, "_query", fake_query)
+    monkeypatch.setattr(context_db, "_projection_parameters", lambda wkt: None)
+
+    # 1. 默认环境下（未设置 MUP_LOCALDB_NAME）
+    monkeypatch.delenv("MUP_LOCALDB_NAME", raising=False)
+    res1 = context_db.build_context("DEMO", 1)
+    assert captured_dbs[0] == "MUPLocalDb"
+    assert res1.data["case_name"] == "DEMO"
+
+    # 2. 动态修改 MUP_LOCALDB_NAME 后调用生效
+    captured_dbs.clear()
+    monkeypatch.setenv("MUP_LOCALDB_NAME", "DynamicMUPDB")
+    res2 = context_db.build_context("DEMO", 1)
+    assert captured_dbs[0] == "DynamicMUPDB"
+    assert res2.data["case_name"] == "DEMO"
+
+    # 3. 显式传入 database 参数覆盖
+    captured_dbs.clear()
+    res3 = context_db.build_context("DEMO", 1, database="ExplicitDB")
+    assert captured_dbs[0] == "ExplicitDB"
+    assert res3.data["case_name"] == "DEMO"
+
+
+def test_constants_backward_compatibility(monkeypatch):
+    """F-03: DEFAULT_DB_NAME / DEFAULT_DATABASE / DEFAULT_SQLCMD 保留可读且不抛 AttributeError。"""
+    # 静态常量
+    assert context_db.DEFAULT_SQLCMD == mup_sql.DEFAULT_SQLCMD
+
+    # 默认值
+    monkeypatch.delenv("MUP_LOCALDB_NAME", raising=False)
+    monkeypatch.delenv("MUP_LOCALDB_SERVER", raising=False)
+    assert context_db.DEFAULT_DB_NAME == "MUPLocalDb"
+    assert context_db.DEFAULT_DATABASE == mup_sql.DEFAULT_SERVER
+
+    # 动态变更
+    monkeypatch.setenv("MUP_LOCALDB_NAME", "RemoteMUPDB")
+    monkeypatch.setenv("MUP_LOCALDB_SERVER", r"10.0.0.88\MUP_INSTANCE")
+    assert context_db.DEFAULT_DB_NAME == "RemoteMUPDB"
+    assert context_db.DEFAULT_DATABASE == r"10.0.0.88\MUP_INSTANCE"
+
+    # 不存在的属性抛出 AttributeError
+    with pytest.raises(AttributeError):
+        _ = context_db.NON_EXISTENT_ATTRIBUTE
 

@@ -37,10 +37,18 @@ def sqlcmd_path() -> str:
     """
     configured = os.environ.get("MUP_SQLCMD")
     if configured is not None and configured.strip() != "":
-        p = Path(configured.strip())
+        raw = configured.strip()
+        cleaned = raw
+        while len(cleaned) >= 2 and (
+            (cleaned.startswith('"') and cleaned.endswith('"'))
+            or (cleaned.startswith("'") and cleaned.endswith("'"))
+        ):
+            cleaned = cleaned[1:-1].strip()
+        p = Path(cleaned)
         if not p.is_file():
-            raise RuntimeError(f"MUP_SQLCMD path does not exist or is not a file: {configured}")
-        return configured.strip()
+            detail = f"{configured} (cleaned: {cleaned})" if cleaned != configured else configured
+            raise RuntimeError(f"MUP_SQLCMD path does not exist or is not a file: {detail}")
+        return cleaned
     found = shutil.which("sqlcmd")
     if found:
         return found
@@ -68,12 +76,12 @@ def default_db_name() -> str:
 
 
 def prod_db_names() -> set[str]:
-    """调用期读取 MUP_PROD_DBS（分号分隔，去空白、去空项）；
-    未设置/为空时回退 DEFAULT_PROD_DBS。
+    """调用期读取 MUP_PROD_DBS（分号分隔，去空白、去空项），并与 DEFAULT_PROD_DBS 取并集；
+    未设置/为空时只有 DEFAULT_PROD_DBS。
     """
     raw = os.environ.get("MUP_PROD_DBS", "")
-    names = {p.strip() for p in raw.split(";") if p.strip()}
-    return names or set(DEFAULT_PROD_DBS)
+    env_names = {p.strip() for p in raw.split(";") if p.strip()}
+    return set(DEFAULT_PROD_DBS) | env_names
 
 
 def is_prod_db(db: str) -> bool:
@@ -116,7 +124,11 @@ def _get_auth_config() -> tuple[Optional[str], Optional[str]]:
 
 
 def auth_args() -> list[str]:
-    """MUP_SQL_USER 设置时返回 ["-U", user]；未设置返回 []。"""
+    """MUP_SQL_USER 设置时返回 ["-U", user]；未设置返回 []。
+
+    注（F-08）：ODBC 18 / 远端 SQL Server 强制加密时的 -C (TrustServerCertificate)
+    或 Encrypt 参数留给批次 2 统一执行器扩展。
+    """
     user, pwd_file = _get_auth_config()
     if not user or not pwd_file:
         return []

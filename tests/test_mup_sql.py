@@ -32,7 +32,7 @@ class TestProdDbConfig:
         """2. 分号列表 "MUPLocalDb;MUPDB"；空白/空项；大小写归一。"""
         monkeypatch.setenv("MUP_PROD_DBS", "  ; MUPDB ; ; muplocaldb ;  ")
         names = mup_sql.prod_db_names()
-        assert names == {"MUPDB", "muplocaldb"}
+        assert names == {"MUPLocalDb", "MUPDB", "muplocaldb"}
         # 大小写归一化判定
         assert mup_sql.is_prod_db("mupdb")
         assert mup_sql.is_prod_db("MUPDB")
@@ -41,6 +41,34 @@ class TestProdDbConfig:
         assert mup_sql.is_prod_db("MUPLOCALDB")
         assert not mup_sql.is_prod_db("MUPDB_verify")
         assert not mup_sql.is_prod_db("MUPDB_test")
+
+    def test_prod_dbs_union_with_default(self, monkeypatch):
+        """F-06: prod_db_names() 返回 set(DEFAULT_PROD_DBS) | env_names 并集。
+        - MUP_PROD_DBS=MUPDB 时 MUPLocalDb 仍然算生产库；
+        - 环境变量为空/未设置时只有默认值；
+        - 补测试：并集、大小写、空白、重复。
+        """
+        # 1. 环境变量仅设 MUPDB，默认库 MUPLocalDb 依然在并集中
+        monkeypatch.setenv("MUP_PROD_DBS", "MUPDB")
+        assert mup_sql.prod_db_names() == {"MUPLocalDb", "MUPDB"}
+        assert mup_sql.is_prod_db("MUPDB")
+        assert mup_sql.is_prod_db("mupdb")
+        assert mup_sql.is_prod_db("MUPLocalDb")
+        assert mup_sql.is_prod_db("muplocaldb")
+        assert mup_sql.is_prod_db("MUPLOCALDB")
+
+        # 2. 空白、连续分号、重复项与大小写变体
+        monkeypatch.setenv("MUP_PROD_DBS", " MUPDB ; ; muplocaldb ; MUPDB ;   ")
+        assert mup_sql.prod_db_names() == {"MUPLocalDb", "MUPDB", "muplocaldb"}
+        assert mup_sql.is_prod_db("MUPDB")
+        assert mup_sql.is_prod_db("muplocaldb")
+        assert mup_sql.is_prod_db("Muplocaldb")
+
+        # 3. 环境变量为空或未设置时只有默认值
+        monkeypatch.setenv("MUP_PROD_DBS", "")
+        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
+        monkeypatch.delenv("MUP_PROD_DBS", raising=False)
+        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
 
     def test_whitespace_only_falls_back_to_default(self, monkeypatch):
         """MUP_PROD_DBS 为全空白或连续分号时回退默认。"""
@@ -96,6 +124,38 @@ class TestSqlcmdDiscovery:
         fake_bin.write_text("fake binary")
         monkeypatch.setenv("MUP_SQLCMD", str(fake_bin))
         assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+    def test_configured_path_with_quotes_and_spaces(self, monkeypatch, tmp_path):
+        """F-05: MUP_SQLCMD 双引号、单引号、前后空白、有效文件解析。"""
+        fake_bin = tmp_path / "sqlcmd.exe"
+        fake_bin.write_text("fake binary")
+
+        # 双引号包裹
+        monkeypatch.setenv("MUP_SQLCMD", f'"{fake_bin}"')
+        assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+        # 单引号包裹
+        monkeypatch.setenv("MUP_SQLCMD", f"'{fake_bin}'")
+        assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+        # 前后空白 + 双引号
+        monkeypatch.setenv("MUP_SQLCMD", f'   "{fake_bin}"   ')
+        assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+        # 前后空白 + 单引号
+        monkeypatch.setenv("MUP_SQLCMD", f"   '{fake_bin}'   ")
+        assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+    def test_configured_path_quoted_nonexistent_fails_closed(self, monkeypatch):
+        """F-05: 引号包裹但文件不存在时 fail-closed，错误信息保留原始值与清洗路径。"""
+        nonexistent = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\NO_SUCH_SQLCMD.EXE"
+        quoted = f'"{nonexistent}"'
+        monkeypatch.setenv("MUP_SQLCMD", quoted)
+        with pytest.raises(RuntimeError) as excinfo:
+            mup_sql.sqlcmd_path()
+        err_msg = str(excinfo.value)
+        assert quoted in err_msg or nonexistent in err_msg
+        assert "not exist" in err_msg.lower() or "不存在" in err_msg
 
     def test_fallback_when_unset(self, monkeypatch):
         """4. 未设置时 → 走 which / 默认路径。"""

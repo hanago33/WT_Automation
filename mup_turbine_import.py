@@ -831,6 +831,8 @@ def apply_plan(db: str, plan: WritePlan, allow_prod: bool = False) -> ImportResu
     if mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if not apply_ok(db):
+        return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     ok, out, err = _run_sql(db, plan.sql)
     if not ok:
         return ImportResult(False, ImportCode.DB_WRITE, f"写库失败: {err or out}")
