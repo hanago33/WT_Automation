@@ -39,12 +39,17 @@
     WRAAnalysis_TemporalClimatology，条数与源一致（1 塔 1 条、多塔按源实际选择），
     不从塔数推断；源 flag=1 却 0 条、引用越界、重复行都 fail-closed。
     显式 --no-compute-temporal 仍是最强覆盖（不读不写链接行）。
+    取证边界（36 库只读）：开关=1 的 70/70 个综合恰 1 条链接且指向参考配置，
+    开关=0 的 123/123 个 0 条；**没有**多链接/非参考塔/「=1 却 0 条」样本，
+    所以「temporal ≠ 参考塔」的多塔语义仍未验证（§2.2.1）。
   · 多塔 seed（P1-3 seed 侧，2026-11-12）：`--element-climatology` 指定每塔气象
     （参考塔可省略、沿用 --reference-climatology）、`--element-height` 指定高度
     （气象恰 1 个高度才可省）、`--element-use-turbulence` 显式覆盖（未给时按该气象
-    该高度是否导入 TI/TISD 自动判定）、`--temporal-element` 指定参与时序合成的塔
-    （单塔缺省=参考塔，多塔必填）。配置多塔却没有 --element-climatology 即 fail-closed，
-    不回落单塔。每塔 1 行配置 + 1 行链接，回滚按 Id 列表全删。
+    该高度是否导入 TI/TISD 判定 —— 这是**启发式默认**，真库有 16/193 条
+    「=0 且有 TI/TISD」的反例，不复刻 GUI 语义）、`--temporal-element` 指定参与
+    时序合成的塔（单塔缺省=参考塔，多塔必填）。配置多塔却没有
+    --element-climatology 即 fail-closed，不回落单塔。每塔 1 行配置 + 1 行链接，
+    回滚按 Id 列表全删。
       空气密度/海拔       -> WRAAnalysisParameters.Climatology_ReferenceAirDensity /
                              Climatology_ReferenceAirDensityAltitude
       分离区输出          -> WRAAnalysisParameters.Global_SectorStep（22.5）
@@ -2514,6 +2519,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         """该气象该高度是否导入了 TI/TISD（ClimatologyHeight_Id 关联）。
 
         用户口径：UseTurbulence 由「该气象是否导入 TI/TISD」决定 —— 导入了才用。
+        这是**启发式默认值，不是 GUI 语义的复刻**：2026-11-12 的 36 库只读取证里，
+        「UseTurbulence=1 但无 TI/TISD」0 例（正分支无反例），但「=0 且有 TI/TISD」
+        有 16 例（同一气象同一高度 0/1 并存），对这些历史状态本判定会写 1。
+        要复刻它们用 --element-use-turbulence <塔>=false；详见
+        docs/09-规范与手册/综合写者三态与多塔.md §3.2.1。
         """
         rows = _rows(db, (
             "SELECT COUNT(*) FROM dbo.ClimatologyHeights h "
@@ -3787,8 +3797,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         "未给时该气象恰 1 个高度才可省略；多高度即 fail-closed")
     p.add_argument("--element-use-turbulence", action="append", default=None,
                    metavar="ELEMENT=true|false",
-                   help="--seed 可选（可重复）：显式覆盖该塔的 UseTurbulence；未给时自动判定"
-                        "（该气象该高度有 TI/TISD 行即 1，否则 0）")
+                   help="--seed 可选（可重复）：显式覆盖该塔的 UseTurbulence。未给时按"
+                        "启发式默认判定（该气象该高度有 TI/TISD 行即 1，否则 0）；"
+                        "该默认不是 GUI 语义复刻（真库有 16/193 条「=0 且有 TI/TISD」），"
+                        "要复刻这些历史值请显式传 false")
     p.add_argument("--temporal-element", action="append", default=None, metavar="ELEMENT",
                    help="--seed 可选（可重复）：--compute-temporal 打开时参与时序合成的测风塔"
                         "（塔元素 label|Id）。单塔缺省即参考塔；多塔必须显式给")
