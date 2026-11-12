@@ -1033,6 +1033,12 @@ class WritePlan:
     climato_config_ids: list = field(default_factory=list)
     climato_source_ids: list = field(default_factory=list)
     reference_climatology_source_id: str = ""
+    # 时序链接行（P2-1 收口）：参与时序合成的塔由**源对象的显式选择**决定（克隆路径按源
+    # WRAAnalysis_TemporalClimatology 逐行克隆）或由 --temporal-element 显式指定（seed）。
+    # temporal_config_ids[i] ← temporal_source_ids[i]（克隆）；seed 只用前者。
+    # 写后校验的期望条数取自这两个列表，不再按「temporal 开关 → 1 条」推断。
+    temporal_config_ids: list = field(default_factory=list)
+    temporal_source_ids: list = field(default_factory=list)
     # seed 多机型（P1-2）：(新 WRAWTType Id, 机型库 Id) 成对，供写后校验逐机型比子树。
     wt_type_pairs: list = field(default_factory=list)
 
@@ -1730,6 +1736,56 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     effective_use_turbulence = _bool_token(ref_cc_lit["UseTurbulence"])
     effective_height = _float_token(ref_cc_lit.get("SelectedHeight"))
 
+    # 时序链接行（P2-1）：**temporal 用哪些塔由源对象的显式选择决定**——用户口径是
+    # 「计算时序时人为指定参考塔（代表性最好的塔）」或「选时序完全重合的塔」，克隆时
+    # 源对象已包含这个显式选择，不需要也不允许从塔数推断。因此逐行克隆源的
+    # WRAAnalysis_TemporalClimatology，条数与源一致（1 塔 1 条、多塔按源实际选择）。
+    #   · 源 compute_temporal=1 但 0 条链接行 -> 源对象自相矛盾，拒；
+    #   · 链接行引用的配置 Id 不在源气象配置集合内 -> 越界，拒；
+    #   · 重复链接行 -> 拒（先于 INSERT）。
+    # 显式 --no-compute-temporal 仍是最强覆盖：不读、不写链接行（旧行为不变）。
+    # 显式 --compute-temporal 打开但源没有选择时，只有单塔可以无歧义地取唯一塔；
+    # 多塔无从推断 -> 拒（要求换带时序选择的源，或改用 --seed --temporal-element）。
+    temporal_src_ids: list[str] = []
+    if effective_compute_temporal:
+        t_rows = _rows(
+            db,
+            "SELECT WRAAnalysisClimatologyConfiguration_Id "
+            "FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=" +
+            _lit(source["id"]) + " ORDER BY WRAAnalysisClimatologyConfiguration_Id;")
+        t_ids = [r[0] for r in t_rows]
+        if len(set(t_ids)) != len(t_ids):
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的时序链接行重复：{len(t_ids)} 行指向 "
+                f"{len(set(t_ids))} 个配置（fail-closed，未写库）")
+        outside = [t for t in t_ids if t not in new_cc_ids]
+        if outside:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的时序链接行引用了不在其气象配置集合内的配置 Id "
+                f"{', '.join(outside[:3])}（fail-closed，未写库）")
+        if t_ids:
+            temporal_src_ids = t_ids
+            if len(t_ids) < len(src_cc_ids):
+                warnings.append({"message":
+                                 f"temporal 只连了 {len(t_ids)}/{len(src_cc_ids)} 座塔："
+                                 "按源对象的显式选择克隆，未从塔数推断"})
+        elif spec.compute_temporal is None:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的 Global_ComputeTemporalSynthesis=1 但没有"
+                "WRAAnalysis_TemporalClimatology 链接行（源对象自相矛盾，fail-closed，未写库）")
+        elif len(src_cc_ids) == 1:
+            # 单塔显式打开时序：唯一一座塔就是参与塔（旧行为）
+            temporal_src_ids = [src_cc_ids[0]]
+        else:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 有 {len(src_cc_ids)} 座塔且没有时序链接行："
+                "无法推断参与时序合成的塔（时序塔必须人为指定，fail-closed；"
+                "请改用带时序选择的源，或显式 --no-compute-temporal）")
+
     # 侧审 S-P1-1：默认原样克隆源行 ExtremeWindReference_Id（含 NULL/NOT NULL），
     # 需清空走 --clear-extreme-wind-reference；不再静默置 NULL。
     # P3-F：清空要成对 —— 生产只观测到 (_Id=NULL, PointId=0) 与 (_Id 非空, PointId=非0) 两种形状
@@ -1807,10 +1863,11 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         stmts.append(_insert("WRAAnalysis_CFDs",
                              {"WRAAnalysis_Id": a_lit, "CFD_Id": _lit(cfd)}))
     stmts.append(_insert("WRAAnalysisLargeParkConfiguration", lp_lit))
-    if effective_compute_temporal:
+    for t_src in temporal_src_ids:
         stmts.append(_insert("WRAAnalysis_TemporalClimatology",
                              {"WRAAnalysis_Id": cc_link_a,
-                              "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
+                              "WRAAnalysisClimatologyConfiguration_Id":
+                                  _lit(new_cc_ids[t_src])}))
 
     if new_wtt_curve_coll_ids:
         curves_lits = ",".join(_lit(i) for i in new_wtt_curve_coll_ids)
@@ -1919,7 +1976,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         wt_type_count=len(wtt_rows), wtt_copy_pairs=wtt_copy_pairs,
         climato_config_ids=list(new_cc_ids.values()),
         climato_source_ids=list(src_cc_ids),
-        reference_climatology_source_id=src_ref_cc_id)
+        reference_climatology_source_id=src_ref_cc_id,
+        temporal_config_ids=[new_cc_ids[t] for t in temporal_src_ids],
+        temporal_source_ids=list(temporal_src_ids))
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -2660,11 +2719,19 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             "AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL),"
             f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a});"))
         n_cc = len(cc_ids)
+        expected_temporal = list(getattr(plan, "temporal_config_ids", []) or [])
         expected = [1, 1, 1, n_cc, n_cc, plan.element_count, plan.cpm_insert_count,
-                    plan.cfd_count, 1, 1 if plan.temporal else 0,
+                    plan.cfd_count, 1, len(expected_temporal),
                     1, plan.wt_type_count]
         got = [int(v) for v in counts[0]]
         checks["counts"] = got == expected
+        # P2-1：temporal 链接行逐行比对映射（新配置 Id ↔ 源配置 Id 经 new_cc_ids 转写）。
+        # 期望集合来自源的显式选择（或显式 --no-compute-temporal 后的空集），不按塔数推断。
+        if expected_temporal:
+            got_temporal = [r[0] for r in _rows(db, (
+                "SELECT WRAAnalysisClimatologyConfiguration_Id "
+                "FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=" + a + ";"))]
+            checks["temporal_links"] = sorted(got_temporal) == sorted(expected_temporal)
         # P3-1/P3-4：独立记录 WROutputs 未计算行形状，旧校验只靠 counts 差分无区分力。
         outputs = _rows(db, (
             "SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=" + a +

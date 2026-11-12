@@ -42,11 +42,16 @@ def _custom_parameters_row(**custom):
     return [vals[c] for c in si.T_PARAMETERS]
 
 
-def _build_clone_expectations(param_row=None, cc_row=None, ewr_token=EWR_GUID):
-    """构造克隆路径的最小标准假读规则。"""
+def _build_clone_expectations(param_row=None, cc_row=None, ewr_token=EWR_GUID,
+                              temporal_rows=None):
+    """构造克隆路径的最小标准假读规则。
+
+    temporal_rows：源 WRAAnalysis_TemporalClimatology 的配置 Id 行（None = 该用例不读，
+    即源 compute_temporal 未打开或显式关闭）。
+    """
     p_row = param_row if param_row is not None else _custom_parameters_row()
     c_row = cc_row if cc_row is not None else [SRC_CC, "5", "0", "80.0", "0.1", "CLIM-1", "EL-1"]
-    return [
+    exp = [
         ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
         ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
         ("WHERE t.name=N'WRAAnalysisClimatologyConfiguration'", _schema_rows(si.T_CLIMATO_CONFIG)),
@@ -108,6 +113,10 @@ def _build_clone_expectations(param_row=None, cc_row=None, ewr_token=EWR_GUID):
         ("FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id=",
          [p_row]),
     ] + _wtt_guard_rules() * 2
+    if temporal_rows is not None:
+        exp.append(("FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=",
+                    temporal_rows))
+    return exp
 
 
 def _get_insert_values(sql: str, table: str) -> dict[str, str]:
@@ -221,7 +230,7 @@ class TestThreeStateCloneInheritance(unittest.TestCase):
     def test_clone_explicit_true_overrides_source_zero_for_all_flags(self):
         """逐字段：源全 0 时显式 true 必须写 1（四态开关 + 湍流）。"""
         src_params = _custom_parameters_row()          # 全 0
-        exp = _build_clone_expectations(param_row=src_params)
+        exp = _build_clone_expectations(param_row=src_params, temporal_rows=[])
         with ReadChannels(exp):
             plan = si.build_plan(si.SynthesisSpec(
                 site="DEMO", clone_from="综合1",
@@ -281,7 +290,8 @@ class TestThreeStateCloneInheritance(unittest.TestCase):
     def test_clone_inherits_compute_temporal_and_links_table(self):
         """克隆源 compute_temporal=1、未传 -> 新综合有 WRAAnalysis_TemporalClimatology 行。"""
         src_params = _custom_parameters_row(Global_ComputeTemporalSynthesis="1")
-        exp = _build_clone_expectations(param_row=src_params)
+        exp = _build_clone_expectations(param_row=src_params,
+                                        temporal_rows=[[SRC_CC]])
         with ReadChannels(exp):
             plan_unspec = si.build_plan(si.SynthesisSpec(site="DEMO", clone_from="综合1"), DB_OK).data["plan_obj"]
         p_vals = _get_insert_values(plan_unspec.sql, "WRAAnalysisParameters")

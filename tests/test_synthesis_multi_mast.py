@@ -40,11 +40,13 @@ def _cc_row(cc_id, computation_id, use_turbulence, height, clim="CLIM-1", elemen
     return [cc_id, computation_id, use_turbulence, height, "0.1", clim, element]
 
 
-def _multi_mast_expectations(link_rows=None, cc_rows=None, param_row=None):
+def _multi_mast_expectations(link_rows=None, cc_rows=None, param_row=None,
+                             temporal_rows=None):
     """构造多塔克隆的假读规则。
 
     link_rows: [(cc_id, is_reference_flag)]，默认三塔、A 为参考。
     cc_rows:   每个源 cc 一行（按 link_rows 顺序消费）。
+    temporal_rows: 源 WRAAnalysis_TemporalClimatology 的配置 Id 行（None = 该用例不读）。
     """
     if link_rows is None:
         link_rows = [[CC_A, "1"], [CC_B, "0"], [CC_C, "0"]]
@@ -105,6 +107,9 @@ def _multi_mast_expectations(link_rows=None, cc_rows=None, param_row=None):
          [["CP1", "1157", "0", "NULL", "E1", "0"]]),
         ("FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id=", [p_row]),
     ] + [("FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id=", [row]) for row in cc_rows]
+    if temporal_rows is not None:
+        rules.append(("FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=",
+                      temporal_rows))
     return rules + _wtt_guard_rules() * 2
 
 
@@ -125,8 +130,10 @@ def _unlit(literal: str) -> str:
     return text[2:-1].replace("''", "'")
 
 
-def _build(link_rows=None, cc_rows=None, **spec_kwargs):
-    exp = _multi_mast_expectations(link_rows=link_rows, cc_rows=cc_rows)
+def _build(link_rows=None, cc_rows=None, param_row=None, temporal_rows=None,
+           **spec_kwargs):
+    exp = _multi_mast_expectations(link_rows=link_rows, cc_rows=cc_rows,
+                                   param_row=param_row, temporal_rows=temporal_rows)
     spec = si.SynthesisSpec(site="DEMO", clone_from="综合1", **spec_kwargs)
     with ReadChannels(exp):
         result = si.build_plan(spec, DB_OK)
@@ -283,7 +290,7 @@ class TestMultiMastVerify(unittest.TestCase):
     """写后校验：N 行链接 + 引用映射。"""
 
     def _verify_expectations(self, plan, link_flags=None, ref_hits="1", n_links=None,
-                             new_rows=None, src_rows=None):
+                             new_rows=None, src_rows=None, temporal_rows=None):
         link_flags = [True] * len(plan.climato_config_ids) if link_flags is None else link_flags
         n_links = sum(link_flags) if n_links is None else n_links
         new_rows = new_rows if new_rows is not None else [
@@ -296,9 +303,11 @@ class TestMultiMastVerify(unittest.TestCase):
             for i, (sid, h, el, cid) in enumerate(zip(
                 plan.climato_source_ids, ["80.0", "60.0", "50.0"],
                 [EL_A, EL_B, EL_C], ["101", "102", "103"]))]
+        expected_temporal = list(getattr(plan, "temporal_config_ids", []) or [])
         counts = ["1", "1", "1", str(len(plan.climato_config_ids)),
                   str(n_links), str(plan.element_count), str(plan.cpm_insert_count),
-                  str(plan.cfd_count), "1", "0", "1", str(plan.wt_type_count)]
+                  str(plan.cfd_count), "1", str(len(expected_temporal)),
+                  "1", str(plan.wt_type_count)]
         rules = [
             ("COUNT(*) FROM dbo.ComputationObject WHERE Id=", [counts]),
             ("SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=", [["1"]]),
@@ -315,11 +324,18 @@ class TestMultiMastVerify(unittest.TestCase):
             ("JOIN dbo.WRAAnalysisClimatologyConfiguration c", src_rows),
             ("AND a.ReferenceClimatology_Id=", [[ref_hits]]),
             ("SELECT Climatology_ReferenceAirDensity",
-             [["1.225", "0.0", "22.5", "0", "0", "0", "0", "0.075", "3", "1"]]),
+             [["1.225", "0.0", "22.5", "0", "0", "0",
+               str(int(bool(plan.spec.compute_temporal))), "0.075", "3", "1"]]),
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", [["1157", EWR_GUID]]),
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", [["1157", EWR_GUID]]),
             ("AND a.Id<>", [["0"]]),
         ]
+        if expected_temporal:
+            rules.append((
+                "SELECT WRAAnalysisClimatologyConfiguration_Id "
+                "FROM dbo.WRAAnalysis_TemporalClimatology",
+                temporal_rows if temporal_rows is not None
+                else [[i] for i in expected_temporal]))
         rules += [(("SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE "
                     "WTTypeCurveCollection_Id=N'" + new + "'"), [["1"]])
                   for new, _src in plan.wtt_copy_pairs]
@@ -391,6 +407,107 @@ class TestMultiMastVerify(unittest.TestCase):
             result = si._verify(DB_OK, plan)
         self.assertFalse(result.ok)
         self.assertIn("climato_config", result.data["failed"])
+
+
+class TestTemporalClimatologyClone(unittest.TestCase):
+    """P2-1 收口：temporal 链接行按**源对象的显式选择**逐行克隆，条数与源一致。
+
+    旧实现多塔时恒写 1 条指向参考行，verify 把 1 钉成期望值 —— 未取证推断。
+    """
+
+    def _params(self, temporal):
+        return _custom_parameters_row(Global_ComputeTemporalSynthesis=temporal)
+
+    def test_clones_source_selection_not_from_tower_count(self):
+        """源 3 塔只选了 2 座（B、C）-> 新综合写 2 行，映射到 B/C 的新 Id。"""
+        result = _build(param_row=self._params("1"),
+                        temporal_rows=[[CC_B], [CC_C]])
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        rows = _inserts(plan.sql, "WRAAnalysis_TemporalClimatology")
+        self.assertEqual(len(rows), 2)
+        src_to_new = dict(zip(plan.climato_source_ids, plan.climato_config_ids))
+        self.assertEqual(
+            sorted(_unlit(r["WRAAnalysisClimatologyConfiguration_Id"]) for r in rows),
+            sorted([src_to_new[CC_B], src_to_new[CC_C]]))
+        self.assertEqual(plan.temporal_config_ids,
+                         [src_to_new[CC_B], src_to_new[CC_C]])
+        self.assertEqual(plan.temporal_source_ids, [CC_B, CC_C])
+        # 条数少于塔数时给出「未从塔数推断」的 warning
+        warnings = " ".join(w["message"] for w in result.data["warnings"])
+        self.assertIn("未从塔数推断", warnings)
+
+    def test_single_tower_source_one_row(self):
+        link_rows = [[CC_A, "1"]]
+        cc_rows = [_cc_row(CC_A, "101", "1", "80.0", element=EL_A)]
+        result = _build(link_rows=link_rows, cc_rows=cc_rows,
+                        param_row=self._params("1"), temporal_rows=[[CC_A]])
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertEqual(len(_inserts(plan.sql, "WRAAnalysis_TemporalClimatology")), 1)
+
+    def test_source_flag_on_without_links_fails_closed(self):
+        result = _build(param_row=self._params("1"), temporal_rows=[])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("Global_ComputeTemporalSynthesis=1", result.message)
+        self.assertIn("没有WRAAnalysis_TemporalClimatology", result.message.replace(" ", ""))
+
+    def test_temporal_link_outside_climatology_set_fails_closed(self):
+        result = _build(param_row=self._params("1"),
+                        temporal_rows=[["bbbbbbbb-0000-0000-0000-00000000dead"]])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("不在其气象配置集合内", result.message)
+
+    def test_duplicate_temporal_links_fail_closed(self):
+        result = _build(param_row=self._params("1"), temporal_rows=[[CC_A], [CC_A]])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("时序链接行重复", result.message)
+
+    def test_explicit_off_writes_no_links_and_reads_nothing(self):
+        """显式 --no-compute-temporal 仍是最强覆盖：不读源的时序表、不写行。"""
+        result = _build(param_row=self._params("1"), compute_temporal=False)
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertEqual(_inserts(plan.sql, "WRAAnalysis_TemporalClimatology"), [])
+        self.assertEqual(plan.temporal_config_ids, [])
+
+    def test_explicit_on_without_source_selection_rejects_multi_mast(self):
+        result = _build(param_row=self._params("0"), compute_temporal=True,
+                        temporal_rows=[])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("无法推断参与时序合成的塔", result.message)
+
+    def test_verify_expects_source_count(self):
+        from tests.test_synthesis_import import _fake_rows
+        from unittest import mock
+        result = _build(param_row=self._params("1"),
+                        temporal_rows=[[CC_B], [CC_C]])
+        plan = result.data["plan_obj"]
+        with mock.patch.object(si, "_rows",
+                               side_effect=_fake_rows(self._verify_expectations(plan))):
+            verified = si._verify(DB_OK, plan)
+        self.assertTrue(verified.ok, verified.message)
+        self.assertTrue(verified.data["checks"]["temporal_links"])
+
+    def test_verify_detects_temporal_row_drift(self):
+        from tests.test_synthesis_import import _fake_rows
+        from unittest import mock
+        result = _build(param_row=self._params("1"),
+                        temporal_rows=[[CC_B], [CC_C]])
+        plan = result.data["plan_obj"]
+        # 只回读了 1 行（期望 2 行）
+        exp = self._verify_expectations(plan, temporal_rows=[[plan.temporal_config_ids[0]]])
+        with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+            verified = si._verify(DB_OK, plan)
+        self.assertFalse(verified.ok)
+        self.assertIn("temporal_links", verified.data["failed"])
+
+    def _verify_expectations(self, plan, temporal_rows=None):
+        return TestMultiMastVerify()._verify_expectations(plan, temporal_rows=temporal_rows)
 
 
 if __name__ == "__main__":
