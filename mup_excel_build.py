@@ -517,6 +517,84 @@ def _curtailment_bind_conflicts(analysis: str, group: list[dict]) -> list[str]:
     return conflicts
 
 
+def _display_cell(value: Any) -> str:
+    """静态校验报文里的当前值：布尔写 `true/false`，空值写「（留空）」。"""
+    if value is None:
+        return "（留空）"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return repr(value)
+
+
+def _same_analysis_selector(left: Any, right: Any) -> bool:
+    """综合选择器匹配：按写者 `_sql_name_or_id` 的 ASCII 口径精确比较名或 Id。
+
+    synthesis.name 是新建综合名（str）；curtailment.analysis 也接受纯 ASCII
+    GUID/序号。序号无法从工作簿行反推，因此只认显式 name/Id 字面量相等。
+    """
+    return str(left or "").strip() == str(right or "").strip()
+
+
+def curtailment_switch_gaps(tables: dict[str, list[dict]],
+                            assume_existing_analysis: bool = False
+                            ) -> tuple[list[str], list[str]]:
+    """P0-1 静态硬门：有规则就必须在同一工作簿里显式启用该综合的限功率计算。
+
+    按 synthesis.name 精确匹配（兼容纯 ASCII Id 选择器）；库内序号是写后才确定的，
+    工作簿里没有可核对的列，不能凭猜把规则挂到某一行综合上。逐个 analysis 报错，
+    不因第一个失败掩盖其余。
+
+    `assume_existing_analysis=True`（CLI `--assume-curtailment-enabled`）：调用方
+    显式声明 curtailment 指向的是**库内既有综合**且其 `Global_ComputeCurtailment`
+    已为 1，允许工作簿不给 synthesis 行；每个这样的 analysis 产出一条 warning，
+    apply 模式下写后探针仍会复核开关。若工作簿**带了** synthesis 行，门照常要求
+    该行 `compute-curtailment=true`：显式断言不覆盖工作簿内的显式 false。
+
+    返回 `(errors, warnings)`。
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in tables.get("curtailment") or []:
+        analysis = str(row.get("analysis") or "").strip()
+        if analysis:
+            groups.setdefault(analysis, []).append(row)
+    synthesis_rows = tables.get("synthesis") or []
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    for analysis, rules in groups.items():
+        matches = [row for row in synthesis_rows
+                   if _same_analysis_selector(row.get("name"), analysis)]
+        where = "curtailment 综合「{}」（规则 {} 行）".format(analysis, len(rules))
+        if not matches:
+            if assume_existing_analysis:
+                warnings.append(
+                    "{} 未提供 synthesis 行：按 --assume-curtailment-enabled 视为库内"
+                    "既有综合；apply 模式的写后探针会复核 "
+                    "Global_ComputeCurtailment=1，未启用则本步失败".format(where))
+                continue
+            errors.append(
+                "{} 缺 synthesis 对应行：synthesis sheet 没有 name/Id={!r} 的行，"
+                "无法确认 Global_ComputeCurtailment 已启用。该综合已在库内时，请先"
+                "确认 GUI 已勾选「计算限功率」，再加 --assume-curtailment-enabled；"
+                "若要在本工作簿新建综合，则必须补该综合的 synthesis 行"
+                .format(where, analysis))
+            continue
+        if len(matches) > 1:
+            errors.append(
+                "{} 的 synthesis 对应行不唯一：name/Id={!r} 有 {} 行，"
+                "无法确认该综合的 compute-curtailment".format(
+                    where, analysis, len(matches)))
+            continue
+        row = matches[0]
+        value = row.get("compute-curtailment")
+        if value is not True:
+            errors.append(
+                "{} 的 synthesis 第 {} 行 compute-curtailment 当前值 {}，"
+                "必须显式填 true/1/yes 才会启用计算并在 GUI 显示规则".format(
+                    where, row.get("_row", "?"), _display_cell(value)))
+    return errors, warnings
+
+
 # --- 解析 --------------------------------------------------------------------
 
 def _norm_header(text: Any) -> str:
@@ -776,7 +854,9 @@ def core_container_gaps(tables: dict[str, list[dict]],
 
 def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                     query_rows: Optional[Callable] = None,
-                    db: Optional[str] = None) -> tuple[list[dict], list[str]]:
+                    db: Optional[str] = None,
+                    assume_curtailment_enabled: bool = False
+                    ) -> tuple[list[dict], list[str]]:
     """静态校验 + 跨 sheet 依赖检查（chain_manifest dependsOn 语义的 Excel 侧）。
 
     返回 (errors, warnings)。依赖规则：site 列引用的名字不在 site sheet →
@@ -798,6 +878,13 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                 errors.append(message)
     # G2：核心容器空位（静态，先于一切库探针——库里有什么都不该让它放行）。
     errors.extend(core_container_gaps(tables))
+    # P0-1：规则写了但综合开关没打开时，GUI 不显示规则；执行前逐综合拦下。
+    # --assume-curtailment-enabled 只放行「不给 synthesis 行、指向库内既有综合」，
+    # 显式 false 的 synthesis 行仍拒绝（见 curtailment_switch_gaps）。
+    switch_errors, switch_warnings = curtailment_switch_gaps(
+        tables, assume_existing_analysis=assume_curtailment_enabled)
+    errors.extend(switch_errors)
+    warnings.extend(switch_warnings)
     site_names = [row.get("name") for row in tables.get("site", []) if row.get("name")]
     default_site = site_names[0] if len(site_names) == 1 else None
 
@@ -2154,7 +2241,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               export_runner: Optional[Callable] = None,
               case_resolver: Optional[Callable] = None,
               allow_production_vault_readonly: bool = False,
-              mup_vault_root: Optional[str] = None) -> dict:
+              mup_vault_root: Optional[str] = None,
+              assume_curtailment_enabled: bool = False) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     export_runner / case_resolver（2026-11-08）：export_result 步的执行与解析通道，
@@ -2163,6 +2251,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     生产 vault（只读导出；缺省拒，fail-closed）。
     mup_vault_root（`--mup-vault-root`）：MUP 用户工作区，只转发给 large-park 步的
     `--vault-root`；None = 不转发（写者自行推断）。与副本 `vault_root` 是两件事。
+    assume_curtailment_enabled（`--assume-curtailment-enabled`）：curtailment 指向
+    库内既有综合、工作簿不给 synthesis 行时，由调用方显式声明该综合已启用
+    Global_ComputeCurtailment；写后探针仍复核。
     """
     mode = "apply" if apply else "dry-run"
     tables, parse_warnings, base_dirs = parse_workbook(excel_path)
@@ -2173,7 +2264,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         """只读读通道：探针 owner 通道 + 非 ASCII 字面量 N 前缀通道修复。"""
         return base_reader(db, _n_prefix_literals(sql))
 
-    errors, warnings = validate_tables(tables, base_dirs, query_rows=reader, db=db)
+    errors, warnings = validate_tables(
+        tables, base_dirs, query_rows=reader, db=db,
+        assume_curtailment_enabled=assume_curtailment_enabled)
     if errors:
         return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                 "errors": errors, "warnings": parse_warnings + warnings,
@@ -2388,6 +2481,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 for site, params, hit in probe_hits:
                     item = {"site": site, "probe": hit["probe"], "status": hit["status"],
                             "count": hit["count"]}
+                    if hit.get("boundary") and hit["status"] == "missing":
+                        item["reason"] = hit["boundary"]
                     if params:
                         item["analysis"] = params["analysis"]
                     step["probes"]["output"].append(item)
@@ -2396,7 +2491,11 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 if hard_missing:
                     step["status"] = "failed"
                     step["reason"] = "写后探针 missing：{}".format("; ".join(
-                        "[{}] {}".format(_probe_label(site, params), r["label"])
+                        "[{}] {}{}".format(
+                            _probe_label(site, params), r["label"],
+                            "（{}）".format(r["boundary"])
+                            if r.get("boundary") and
+                            "规则已写但未启用计算" in r["boundary"] else "")
                         for site, params, r in hard_missing))
                     step_ok = False
                 else:
@@ -2792,6 +2891,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="export_result 专用：显式允许 --vault-root 指向生产 vault"
                              "（导出只读；缺省 fail-closed 拒跑本步，防副本场景读错源）")
     parser.add_argument("--mup-dir", help="MUP 安装目录（weather 的 C# 宿主定位）")
+    parser.add_argument("--assume-curtailment-enabled", action="store_true",
+                        help="显式声明 curtailment 指向的综合已在库内且 GUI 已勾选"
+                             "「计算限功率」（Global_ComputeCurtailment=1）：允许工作簿"
+                             "不给 synthesis 行；apply 模式的写后探针仍会复核开关。"
+                             "工作簿如果带了该综合的 synthesis 行，仍要求 "
+                             "compute-curtailment=true")
     parser.add_argument("--out-dir", help="manifest 与各步 plan/rollback 产物目录")
     parser.add_argument("--json", action="store_true",
                         help="stdout 只输出完整 JSON 负载（跑链=excel_build_manifest；"
@@ -2841,7 +2946,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         report = run_chain(excel_path, db, apply=args.apply, out_dir=out_dir,
                            vault_root=args.vault_root, mup_dir=args.mup_dir,
                            allow_production_vault_readonly=args.allow_production_vault_readonly,
-                           mup_vault_root=mup_vault_root)
+                           mup_vault_root=mup_vault_root,
+                           assume_curtailment_enabled=args.assume_curtailment_enabled)
     except KeyboardInterrupt:
         print("[WARN] 全链执行被用户中断 (KeyboardInterrupt)")
         return EXIT_CHAIN

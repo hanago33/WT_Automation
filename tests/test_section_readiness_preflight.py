@@ -50,8 +50,11 @@ class TestProbeRegistry(unittest.TestCase):
             if spec["sql"] is None:
                 continue
             sql = sr._render_sql(spec, "'DEMO'")
-            self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"),
-                            "{} 不是计数查询：{}".format(name, sql))
+            # P0-1 的限功率探针返回 0/1/2 只读指示位，其余探针仍返回计数。
+            scalar_prefix = ("SELECT ISNULL(MAX(STATE), 0)" if name ==
+                             "curtailment_constraint_rows" else "SELECT COUNT(*)")
+            self.assertTrue(sql.upper().startswith(scalar_prefix),
+                            "{} 不是只读标量查询：{}".format(name, sql))
             # 写语句按词边界匹配（2026-11-08）：ExecutionStatus 列名里就含 EXEC 子串，
             # 裸子串检查会误伤引用该列的合法只读探针（cfd_outputs_rows）；词边界仍拦得住
             # 真正的写语句。";--" 是注释截断形状，保持子串检查。
@@ -223,7 +226,8 @@ class TestAnalysisScopedProbeParams(unittest.TestCase):
         self.assertEqual(spec["owner"], "turbine")
         self.assertFalse(spec["soft"])
         sql = sr._render_sql(spec, None, {"analysis": "COMP1"})
-        self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"))
+        self.assertTrue(sql.upper().startswith("SELECT ISNULL(MAX(STATE), 0)"),
+                        "限功率探针必须返回 0/1/2 指示位而非 UNION 行数")
         self.assertIn("dbo.CurtailmentConstraints", sql)
         self.assertIn("MTDCurtailmentConstraint", sql)
         # 选择器三形（综合名/序号/GUID）都认：写者按这三形解析，探针不能只认名字，
@@ -243,16 +247,18 @@ class TestAnalysisScopedProbeParams(unittest.TestCase):
             self.assertIn("analysis", results[0]["boundary"])
 
     def test_curtailment_probe_counts_rows_under_that_analysis(self):
+        """P0-1：写后探针的计数是 0/1/2 指示位，不再把「规则数」误当 ready。"""
         seen: list = []
 
         def _rows(db, sql):
             seen.append(sql)
-            return [["3"]]
+            return [["1"]]
 
         results = sr.run_probe(_rows, "MUPLocalDb", "curtailment_constraint_rows", None,
                                params={"analysis": "综合1"})
         self.assertEqual(results[0]["status"], sr.STATUS_READY)
-        self.assertEqual(results[0]["count"], 3)
+        self.assertEqual(results[0]["count"], 1)
+        self.assertIn("Global_ComputeCurtailment=1", seen[0])
         # 非 ASCII 综合名与站点名同款收口：hex 字面量，CP936 通道不改写
         self.assertIn("CONVERT(nvarchar(max), 0x", seen[0])
         self.assertTrue(all(ord(ch) < 128 for ch in seen[0]), seen[0])

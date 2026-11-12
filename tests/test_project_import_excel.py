@@ -765,6 +765,19 @@ class TestCurtailmentSection(unittest.TestCase):
     def _curtailment_calls(calls: list) -> list:
         return [call for call in calls if call["script"] == "mup_turbine_import.py"]
 
+    @staticmethod
+    def _enabled_synthesis(name: str) -> list:
+        """P0-1：这些测试只核 JSON/argv，补一行已启用计算开关的目标综合。"""
+        return [_row("synthesis", name=name, seed=True,
+                    reference_climatology="M1", compute_curtailment=True)]
+
+    @staticmethod
+    def _enabled_syntheses(*names: str) -> list:
+        rows: list = []
+        for name in names:
+            rows.extend(TestCurtailmentSection._enabled_synthesis(name))
+        return rows
+
     def test_same_analysis_rows_merge_into_one_json_and_one_call(self):
         calls: list = []
         rows = [
@@ -775,10 +788,10 @@ class TestCurtailmentSection(unittest.TestCase):
             _row("curtailment", analysis="综合1", name="低风速停机", mode="shutdown",
                  datasense="wind_speed", operator="less_than", value_min=3.0),
         ]
-        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows})
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows, "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
-                              query_rows=_rows_by_marker({"CurtailmentConstraints": 2}),
+                              query_rows=_fake_rows(1),
                               runner=self._fake(calls))
         self.assertTrue(report["ok"], report["stopped"] or report["errors"])
         curtailment_calls = self._curtailment_calls(calls)
@@ -820,7 +833,8 @@ class TestCurtailmentSection(unittest.TestCase):
             _row("curtailment", analysis="综合2", name="B1", mode="shutdown"),
             _row("curtailment", analysis="综合1", name="A2", mode="shutdown"),
         ]
-        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows})
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows,
+                            "synthesis": self._enabled_syntheses("综合1", "综合2")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -846,7 +860,8 @@ class TestCurtailmentSection(unittest.TestCase):
         calls: list = []
         path = _write_book({"site": [SAMPLE_SITE],
                             "curtailment": [_row("curtailment", analysis="综合1",
-                                                 name="A1", mode="shutdown")]})
+                                                 name="A1", mode="shutdown")],
+                            "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -860,7 +875,8 @@ class TestCurtailmentSection(unittest.TestCase):
         calls: list = []
         path = _write_book({"site": [SAMPLE_SITE],
                             "curtailment": [_row("curtailment", analysis="综合1",
-                                                 name="A1", mode="shutdown")]})
+                                                 name="A1", mode="shutdown")],
+                            "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1),
@@ -876,7 +892,8 @@ class TestCurtailmentSection(unittest.TestCase):
         calls: list = []
         path = _write_book({"site": [SAMPLE_SITE],
                             "curtailment": [_row("curtailment", analysis="综合1",
-                                                 name="A1", mode="shutdown")]})
+                                                 name="A1", mode="shutdown")],
+                            "synthesis": self._enabled_synthesis("综合1")})
         eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
                      out_dir=Path(tempfile.mkdtemp()),
                      query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -886,7 +903,7 @@ class TestCurtailmentSection(unittest.TestCase):
 
     def test_empty_sheet_is_recorded_but_is_not_a_core_container(self):
         """空 curtailment sheet：进 empty_sheets（用户看得见），但不是核心容器 ⇒ 不拦。"""
-        path = _write_book({"site": [SAMPLE_SITE], "curtailment": []})
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": [], "synthesis": []})
         tables, _warnings, base_dirs = eb.parse_workbook(path)
         self.assertIn("curtailment", tables.empty_sheets)
         errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
@@ -898,7 +915,7 @@ class TestCurtailmentSection(unittest.TestCase):
         calls = []
         path = _write_book({"site": [SAMPLE_SITE], "curtailment": [
             _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown")
-        ]})
+        ], "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -910,7 +927,7 @@ class TestCurtailmentSection(unittest.TestCase):
         calls = []
         path = _write_book({"site": [SAMPLE_SITE], "curtailment": [
             _row("curtailment", analysis="综合1", name="R2", bind="all", mode="shutdown")
-        ]})
+        ], "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -922,7 +939,7 @@ class TestCurtailmentSection(unittest.TestCase):
         calls = []
         path = _write_book({"site": [SAMPLE_SITE], "curtailment": [
             _row("curtailment", analysis="综合1", name="R3", mode="shutdown")
-        ]})
+        ], "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -946,7 +963,8 @@ class TestCurtailmentSection(unittest.TestCase):
             _row("curtailment", analysis="综合1", name="R_HYST_NONE", mode="shutdown",
                  datasense="wind_speed", operator="less_than", value_min=3.0),
         ]
-        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows})
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows,
+                            "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -981,7 +999,8 @@ class TestCurtailmentSection(unittest.TestCase):
             _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown"),
             _row("curtailment", analysis="综合1", name="R2", bind="WT6250D220-Test", mode="shutdown"),
         ]
-        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_ok1})
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_ok1,
+                            "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -994,7 +1013,8 @@ class TestCurtailmentSection(unittest.TestCase):
             _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown"),
             _row("curtailment", analysis="综合1", name="R2", mode="shutdown"),
         ]
-        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_ok2})
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_ok2,
+                            "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -1007,7 +1027,8 @@ class TestCurtailmentSection(unittest.TestCase):
             _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown"),
             _row("curtailment", analysis="综合1", name="R2", bind="WT_OTHER", mode="shutdown"),
         ]
-        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_err_ab})
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_err_ab,
+                            "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -1027,7 +1048,8 @@ class TestCurtailmentSection(unittest.TestCase):
             _row("curtailment", analysis="综合1", name="R1", bind="WT6250D220-Test", mode="shutdown"),
             _row("curtailment", analysis="综合1", name="R2", bind="all", mode="shutdown"),
         ]
-        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_err_all})
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_err_all,
+                            "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))
@@ -1045,7 +1067,8 @@ class TestCurtailmentSection(unittest.TestCase):
             _row("curtailment", analysis="综合1", name="R1", mode="shutdown"),
             _row("curtailment", analysis="综合1", name="R2", bind="WT6250D220-Test", mode="shutdown"),
         ]
-        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_err_empty_then_specific})
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows_err_empty_then_specific,
+                            "synthesis": self._enabled_synthesis("综合1")})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1), runner=self._fake(calls))

@@ -101,6 +101,11 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
   两者名字相近但语义不同，不要混用；不给则写者自行推断，多工作区时 fail-closed。
 - `--out-dir`：manifest 与各步 plan/rollback 的落盘目录；缺省在系统临时目录。
 - `--json`：stdout 只输出 JSON 负载，便于上层消费。
+- `--assume-curtailment-enabled`：`curtailment.analysis` 指向**库内既有综合**、
+  工作簿故意不给 synthesis 行时使用；表示调用方已在 GUI 勾选该综合的
+  「计算限功率」。静态门降级为 warning；apply 模式的写后探针仍复核
+  `Global_ComputeCurtailment=1`，未启用则该步 failed。工作簿如果带了该综合的
+  synthesis 行，本开关不让步：那一行仍必须 `compute-curtailment=true`。
 
 ## 5. Sheet 与列参考
 
@@ -330,6 +335,17 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `description` | str | | |
 
 规则合法性的 owner 是写者（`mup_turbine_import.CurtailmentRule.validate`），编排器不复刻判定。
+
+**跨 sheet 硬门（P0-1）**：规则写了但 `WRAAnalysisParameters.Global_ComputeCurtailment=0`
+时，库里有规则、GUI 却不显示。因此工作簿里每个 `curtailment.analysis` 必须满足其一：
+
+1. 同一工作簿有 `synthesis` 行，`name`（或 Id）与 `analysis` 精确相等，且
+   `compute-curtailment` 显式为真；或
+2. 目标综合已在库内、GUI 已勾选「计算限功率」，调用时加 `--assume-curtailment-enabled`
+   （只放行「缺 synthesis 行」，不覆盖工作簿内的显式 `false`）。
+
+写法 1 是新建综合/新建站点的正常路径；写法 2 用于只给既有综合补规则。规则是否
+真的生效由写后探针按 `analysis` 复核，不只看行数。
 
 ### 5.12 large-park
 

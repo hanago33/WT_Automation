@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import openpyxl
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -43,6 +45,9 @@ DEFAULT_PARK_GEOJSON = ROOT / "samples" / "e2e_fullchain_park.geojson"
 DEFAULT_MUP_VAULT_ROOT = Path(
     r"H:\ProgramData\Meteodyn\MUP\local_liao_be917e43-a15c-4db7-8573-822cecb16f78"
 )
+
+# export-result 只对 Vault 里已有真实 .wrp 的既有工程配置独立样例；全链样例新建的
+# 站点没有计算产物，故意不放导出行，避免伪造产物把该步从 failed 洗成绿灯。
 
 # 计算侧结果表（不许产生计算产物，写后增量必须为 0）
 CALC_RESULT_TABLES = (
@@ -466,6 +471,41 @@ def run_e2e_verification(
                 curt_ok = len(curt_rows) == 1 and curt_rows[0][0] == "Rule_Shutdown" and str(curt_rows[0][1]) == "0"
                 all_assertions_passed &= check("4.10 CurtailmentConstraints 限功率规则匹配 (Rule_Shutdown, mode=0)", curt_ok, f"rows={curt_rows}")
 
+                # P0-1：开关=0 时 GUI 不显示规则；规则行数和开关必须同时核对。
+                flag_rows = mw._query_rows(
+                    copy_db,
+                    f"SELECT Global_ComputeCurtailment FROM dbo.WRAAnalysisParameters "
+                    f"WHERE WRAAnalysis_Id='{wra_id}';",
+                )
+                flag_value = flag_rows[0][0] if flag_rows else None
+                all_assertions_passed &= check(
+                    "4.10b WRAAnalysisParameters.Global_ComputeCurtailment=1",
+                    str(flag_value) == "1",
+                    f"Global_ComputeCurtailment={flag_value!r}",
+                )
+                try:
+                    book = openpyxl.load_workbook(excel_path, read_only=True,
+                                                 data_only=True)
+                    try:
+                        sheet = book["curtailment"]
+                        excel_rule_rows = sum(
+                            1 for row in sheet.iter_rows(min_row=2, values_only=True)
+                            if any(value is not None and str(value).strip() != ""
+                                   for value in row))
+                    finally:
+                        book.close()
+                except Exception as exc:  # noqa: BLE001 — 读取失败必须成为失败断言
+                    excel_rule_rows = -1
+                    excel_read_error = str(exc)
+                else:
+                    excel_read_error = ""
+                all_assertions_passed &= check(
+                    "4.10c CurtailmentConstraints 规则行数与 Excel curtailment 行数一致",
+                    len(curt_rows) == excel_rule_rows,
+                    f"db_rows={len(curt_rows)} excel_rows={excel_rule_rows}"
+                    + (f" read_error={excel_read_error}" if excel_read_error else ""),
+                )
+
             # 4.11 Large Park
             if wra_id:
                 lp_rows = mw._query_rows(
@@ -532,6 +572,8 @@ def run_e2e_verification(
                     )
             else:
                 all_assertions_passed &= check("4.10 CurtailmentConstraints 限功率规则匹配 (Rule_Shutdown, mode=0)", False, "前置 WRAAnalysis 综合对象缺失")
+                all_assertions_passed &= check("4.10b WRAAnalysisParameters.Global_ComputeCurtailment=1", False, "前置 WRAAnalysis 综合对象缺失")
+                all_assertions_passed &= check("4.10c CurtailmentConstraints 规则行数与 Excel curtailment 行数一致", False, "前置 WRAAnalysis 综合对象缺失")
                 all_assertions_passed &= check("4.11.1 WRAAnalysisLargeParkConfiguration 行存在且 ParkName='E2E_PARK'", False, "前置 WRAAnalysis 综合对象缺失")
                 all_assertions_passed &= check("4.11.2 大风场工作区文件真实存在且可读", False, "前置 WRAAnalysis 综合对象缺失")
                 all_assertions_passed &= check("4.11.3 大风场文件内容与输入 GeoJSON 字节完全一致", False, "前置 WRAAnalysis 综合对象缺失")

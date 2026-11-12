@@ -70,7 +70,7 @@ _DISC_WRA_OBJECT = "MTDWRAAnalysisObject"
 
 
 def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft=False,
-            kind="db", check=None, params_required=()):
+            kind="db", check=None, params_required=(), check_counter=None):
     """探针定义。`soft=True`：查到 0 只告警不拦（判据本身不是接口自己的硬闸门）。
 
     `gui_only=True` 只有一条判据：**数据层到底有没有写者**。写了它 = 缺块永不按「更早板块会产它」
@@ -87,11 +87,15 @@ def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft
     params（如综合名 `analysis`），SQL 里用 `{analysis}` 占位。声明了却缺参 → unknown
     （不猜、不报成「缺对象」）；未声明时行为与改动前完全一致（零参数占位）。`scope="params"`
     表示「作用域由 params 决定，不需要站点名」，与 scope="site" 的「缺站点=unknown」区分开。
+
+    `check_counter`（P0-1）：单条 DB 探针需要在通用 count→status 映射之外解释特殊计数；
+    仅做只读结果的语义分类，不追加查询、不写库。
     """
     return {"label": label, "owner": owner, "sql": sql, "scope": scope,
             "boundary": boundary, "gui_only": gui_only, "soft": soft,
             "kind": kind, "check": check,
-            "params_required": tuple(params_required or ())}
+            "params_required": tuple(params_required or ()),
+            "check_counter": check_counter}
 
 
 def _check_export_result_outputs(params):
@@ -195,6 +199,30 @@ def _check_export_result_outputs(params):
         return (STATUS_MISSING, present,
                 "导出产物与 manifest 承诺不一致：{}".format("; ".join(drift[:6])))
     return (STATUS_READY, present, "")
+
+
+def _curtailment_enabled_status(count, spec, sql):
+    """限功率写后探针：0 规则保持 missing；规则已写但计算开关未启用另行点名。"""
+    # SQL 返回 MAX(指示位)：0=无规则、1=规则+开关、2=规则但开关未启用。
+    # 不能用 COUNT(*) 包住 UNION——那会把开启/未开启两种状态都压成 1。
+    boundary = spec.get("boundary") or ""
+    if count == 0:
+        return _result("curtailment_constraint_rows", spec,
+                       STATUS_MISSING, count=0, boundary=boundary, sql=sql)
+    if count > 2:
+        return _result("curtailment_constraint_rows", spec, STATUS_UNKNOWN,
+                       count=count,
+                       boundary="指示位计数 {} 不是 0/1/2（SQL 形状或读通道异常）"
+                                .format(count),
+                       sql=sql)
+    if count == 1:
+        return _result("curtailment_constraint_rows", spec, STATUS_READY, count=count,
+                       boundary=boundary, sql=sql)
+    return _result("curtailment_constraint_rows", spec, STATUS_MISSING, count=count,
+                   boundary="规则已写但未启用计算："
+                            "WRAAnalysisParameters.Global_ComputeCurtailment=0；"
+                            "synthesis sheet 必须显式填 compute-curtailment=true。"
+                            + boundary, sql=sql)
 
 
 # scope："global" 不依赖站点；"site" 需要 {site} 字面量；"none" 恒 ready。
@@ -359,16 +387,27 @@ PROBES = {
     # 判别值取自写者自己的常量（mup_turbine_import.DISC_CURTAILMENT_CONSTRAINT /
     # mup_largepark_import.DISC_LARGEPARK_FILE）：本模块只读比对，不改写它们。
     "curtailment_constraint_rows": _atomic(
-        "综合限功率规则（CurtailmentConstraints 行）", "turbine",
-        "SELECT COUNT(*) FROM dbo.CurtailmentConstraints cc "
-        "JOIN dbo.WRAAnalysis w ON w.Id=cc.WRAAnalysis_Id "
-        "WHERE cc.Discriminator='MTDCurtailmentConstraint' "
-        "AND w.Id IN ({analysis_sub});",
+        "综合限功率规则且计算开关已启用", "turbine",
+        # 0/1/2 指示位：同综合有规则且 Global_ComputeCurtailment=1 才为 1；
+        # 规则>0 但开关=0 返回 2，由 _curtailment_enabled_status 报成明确的
+        # missing（不静默按 ready 放行）；无规则仍返回 0，保持既有写入前语义。
+        "SELECT ISNULL(MAX(state), 0) FROM (SELECT 1 AS state WHERE EXISTS ("
+        "SELECT 1 FROM dbo.CurtailmentConstraints cc WHERE cc.Discriminator="
+        "'MTDCurtailmentConstraint' AND cc.WRAAnalysis_Id IN ({analysis_sub})) "
+        "AND EXISTS (SELECT 1 FROM dbo.WRAAnalysisParameters p WHERE "
+        "p.Global_ComputeCurtailment=1 AND p.WRAAnalysis_Id IN ({analysis_sub})) "
+        "UNION ALL SELECT 2 AS state WHERE EXISTS ("
+        "SELECT 1 FROM dbo.CurtailmentConstraints cc WHERE cc.Discriminator="
+        "'MTDCurtailmentConstraint' AND cc.WRAAnalysis_Id IN ({analysis_sub})) "
+        "AND NOT EXISTS (SELECT 1 FROM dbo.WRAAnalysisParameters p WHERE "
+        "p.Global_ComputeCurtailment=1 AND p.WRAAnalysis_Id IN ({analysis_sub}))) t;",
         scope="params", params_required=("analysis",),
+        check_counter=_curtailment_enabled_status,
         boundary="写者= mup_turbine_import --curtailment-json（2026-11-10 由 excel 编排器"
                  "curtailment sheet 调用）：综合作用域三件事——CurtailmentConstraints"
                  "（含 Conditions 树）+ CurtailmentOperationModes + "
-                 "WRAAnalysisElementsWT_CurtailmentConstraints 规则×风机元素关联。"),
+                 "WRAAnalysisElementsWT_CurtailmentConstraints 规则×风机元素关联；"
+                 "综合参数 Global_ComputeCurtailment=1 才会在 GUI 显示规则。"),
 
     "largepark_parameters_rows": _atomic(
         "综合大风场开关（WRAAnalysisParameters.Wake_LargeParkComputation=1）", "comprehensive",
@@ -569,6 +608,10 @@ def run_probe(query_rows, db, name, site_name=None, params=None):
         if count is None:
             out.append(_result(member, spec, STATUS_UNKNOWN,
                                boundary="探针返回值不是计数（SQL 形状或读通道异常）", sql=sql))
+            continue
+        check_counter = spec.get("check_counter")
+        if callable(check_counter):
+            out.append(check_counter(count, spec, sql))
             continue
         status = STATUS_READY if count > 0 else STATUS_MISSING
         out.append(_result(member, spec, status, count=count,
