@@ -218,6 +218,52 @@ class TestThreeStateCloneInheritance(unittest.TestCase):
         self.assertFalse(plan_override.spec.compute_wake)
         self.assertFalse(plan_override.overrides["compute_wake"])
 
+    def test_clone_explicit_true_overrides_source_zero_for_all_flags(self):
+        """逐字段：源全 0 时显式 true 必须写 1（四态开关 + 湍流）。"""
+        src_params = _custom_parameters_row()          # 全 0
+        exp = _build_clone_expectations(param_row=src_params)
+        with ReadChannels(exp):
+            plan = si.build_plan(si.SynthesisSpec(
+                site="DEMO", clone_from="综合1",
+                compute_profiles=True, compute_wake=True, compute_curtailment=True,
+                compute_temporal=True), DB_OK).data["plan_obj"]
+        p_vals = _get_insert_values(plan.sql, "WRAAnalysisParameters")
+        self.assertEqual(p_vals["Global_ComputeWindSpeedProfiles"], "1")
+        self.assertEqual(p_vals["Global_ComputeWake"], "1")
+        self.assertEqual(p_vals["Global_ComputeCurtailment"], "1")
+        self.assertEqual(p_vals["Global_ComputeTemporalSynthesis"], "1")
+        self.assertTrue(plan.temporal)
+        self.assertTrue(plan.spec.compute_temporal)
+        temporal_inserts = [ln for ln in plan.sql.splitlines()
+                            if ln.startswith("INSERT INTO dbo.WRAAnalysis_TemporalClimatology ")]
+        self.assertEqual(len(temporal_inserts), 1)
+
+        # 源 UseTurbulence=0，显式 true -> 1
+        exp2 = _build_clone_expectations(
+            param_row=src_params,
+            cc_row=[SRC_CC, "5", "0", "80.0", "0.1", "CLIM-1", "EL-1"])
+        with ReadChannels(exp2):
+            plan_t = si.build_plan(si.SynthesisSpec(
+                site="DEMO", clone_from="综合1", use_turbulence=True), DB_OK).data["plan_obj"]
+        cc_vals = _get_insert_values(plan_t.sql, "WRAAnalysisClimatologyConfiguration")
+        self.assertEqual(cc_vals["UseTurbulence"], "1")
+        self.assertTrue(plan_t.spec.use_turbulence)
+
+    def test_clone_inherits_profiles_and_curtailment_when_unspecified(self):
+        """逐字段：compute_profiles / compute_curtailment 未指定时继承源值（1）。"""
+        src_params = _custom_parameters_row(
+            Global_ComputeWindSpeedProfiles="1", Global_ComputeCurtailment="1")
+        exp = _build_clone_expectations(param_row=src_params)
+        with ReadChannels(exp):
+            plan = si.build_plan(si.SynthesisSpec(site="DEMO", clone_from="综合1"), DB_OK).data["plan_obj"]
+        p_vals = _get_insert_values(plan.sql, "WRAAnalysisParameters")
+        self.assertEqual(p_vals["Global_ComputeWindSpeedProfiles"], "1")
+        self.assertEqual(p_vals["Global_ComputeCurtailment"], "1")
+        self.assertTrue(plan.spec.compute_profiles)
+        self.assertTrue(plan.spec.compute_curtailment)
+        self.assertTrue(plan.overrides["compute_profiles"])
+        self.assertTrue(plan.overrides["compute_curtailment"])
+
     def test_clone_source_zero_stays_zero_when_unspecified(self):
         """克隆源 =0、未传 -> 0（不能因为“源行有值”就误判成覆盖）。"""
         src_params = _custom_parameters_row(Global_ComputeWake="0", Global_ComputeWindSpeedProfiles="0")
