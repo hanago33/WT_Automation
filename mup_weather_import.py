@@ -379,11 +379,11 @@ def _run_sql(db: str, sql: str, timeout: int = 120,
 
     var_width 非空 ⇒ 用 -y <width> 且不带 -W（读变长列，见上面注释）。
     """
-    width_args = ["-y", str(int(var_width))] if var_width else ["-W"]
-    command = ([_sqlcmd(), "-S", mup_sql.sql_server(),
-               "-d", db, "-b", "-r1", "-h", "-1", "-s", "|", "-f", "65001"]
-               + mup_sql.auth_args() + width_args)
     try:
+        width_args = ["-y", str(int(var_width))] if var_width else ["-W"]
+        command = ([_sqlcmd(), "-S", mup_sql.sql_server(),
+                   "-d", db, "-b", "-r1", "-h", "-1", "-s", "|", "-f", "65001"]
+                   + mup_sql.auth_args() + width_args)
         proc = subprocess.run(
             command,
             input=sql.encode("utf-8"),
@@ -391,7 +391,7 @@ def _run_sql(db: str, sql: str, timeout: int = 120,
             timeout=timeout,
             env=mup_sql.subprocess_env(),
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
         return False, "", str(exc)
     out = _decode_console(proc.stdout).strip()
     err = _decode_console(proc.stderr).strip()

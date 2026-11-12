@@ -17,7 +17,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -87,18 +86,18 @@ def _quote(value: str) -> str:
 
 def _query(sql: str, database: str | None = None) -> list[list[str]]:
     db = database if database is not None else _default_db_name()
-    command = [
-        _sqlcmd(),
-        "-S", mup_sql.sql_server(),
-        "-d", db,
-        "-h", "-1",
-        "-W",
-        "-s", "|",
-        "-f", "65001",
-    ] + mup_sql.auth_args() + [
-        "-Q", "SET NOCOUNT ON; " + sql,
-    ]
     try:
+        command = [
+            _sqlcmd(),
+            "-S", mup_sql.sql_server(),
+            "-d", db,
+            "-h", "-1",
+            "-W",
+            "-s", "|",
+            "-f", "65001",
+        ] + mup_sql.auth_args() + [
+            "-Q", "SET NOCOUNT ON; " + sql,
+        ]
         completed = subprocess.run(
             command,
             capture_output=True,
@@ -108,6 +107,10 @@ def _query(sql: str, database: str | None = None) -> list[list[str]]:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ContextDBError(f"sqlcmd failed: {exc}") from exc
+    except RuntimeError as exc:
+        raise ContextDBError(
+            f"SQL 配置/凭据错误（MUP_SQL_PASSWORD_FILE 或 MUP_SQLCMD 配置非法）: {exc}"
+        ) from exc
     if completed.returncode != 0:
         stderr = mw._decode_console(completed.stderr).strip()
         raise ContextDBError(f"sqlcmd returned {completed.returncode}: {stderr}")

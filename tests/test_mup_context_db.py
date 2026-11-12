@@ -197,6 +197,29 @@ def test_query_uses_env_server_and_db_at_call_time(monkeypatch, tmp_path):
     assert env3.get("SQLCMDPASSWORD") == "secret_password_test"
 
 
+def test_query_auth_config_error_wrapped_in_context_db_error(monkeypatch):
+    """P1-1 & P1-2: 认证配置缺失或非法时不抛裸 RuntimeError，统一转为 ContextDBError。"""
+    monkeypatch.setattr(context_db, "_sqlcmd", lambda: "sqlcmd")
+
+    # 1. 有 user 但无密码文件
+    monkeypatch.setenv("MUP_SQL_USER", "sa")
+    monkeypatch.delenv("MUP_SQL_PASSWORD_FILE", raising=False)
+    with pytest.raises(context_db.ContextDBError) as excinfo:
+        context_db._query("SELECT 1")
+    assert "SQL 配置/凭据" in str(excinfo.value)
+    assert type(excinfo.value) is context_db.ContextDBError
+    assert type(excinfo.value) is not RuntimeError
+
+    # 2. 密码文件指向不存在的路径
+    fake_pwd = r"C:\fake\no_such_pwd_file.txt"
+    monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", fake_pwd)
+    with pytest.raises(context_db.ContextDBError) as excinfo2:
+        context_db._query("SELECT 1")
+    assert fake_pwd in str(excinfo2.value)
+    assert "SQL 配置/凭据" in str(excinfo2.value)
+    assert type(excinfo2.value) is context_db.ContextDBError
+
+
 def test_build_context_resolves_database_at_call_time(monkeypatch):
     """F-02: build_context 默认 database=None 并在调用期解析 MUP_LOCALDB_NAME。"""
     captured_dbs = []
@@ -254,4 +277,3 @@ def test_constants_backward_compatibility(monkeypatch):
     # 不存在的属性抛出 AttributeError
     with pytest.raises(AttributeError):
         _ = context_db.NON_EXISTENT_ATTRIBUTE
-

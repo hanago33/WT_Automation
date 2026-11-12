@@ -34,6 +34,9 @@ DEFAULT_DB_NAME = "MUPLocalDb"
 def sqlcmd_path() -> str:
     """MUP_SQLCMD 显式设置时必须是存在的文件，否则报错（带路径与原因）；
     未设置时才依次回退 shutil.which("sqlcmd")、DEFAULT_SQLCMD。
+
+    注：MUP_SQLCMD 设置为全空白（如 "   "）视为未设置，静默回退到自动发现。
+    这是可接受行为：空白值无法作为合法路径，让调用者无需区分"未设置"与"误留空格"。
     """
     configured = os.environ.get("MUP_SQLCMD")
     if configured is not None and configured.strip() != "":
@@ -85,7 +88,11 @@ def prod_db_names() -> set[str]:
 
 
 def is_prod_db(db: str) -> bool:
-    """去空白 + 小写归一后与 prod_db_names() 比较。"""
+    """去空白 + 小写归一后与 prod_db_names() 比较。
+
+    注（P2-7）：生产库匹配采用去空白+小写不敏感比对；对于非标准排序规则（区分大小写）的 SQL 实例，
+    当前通过 MUP_PROD_DBS 显式配置并集覆盖。暂不改实现。
+    """
     cleaned = str(db or "").strip().lower()
     if not cleaned:
         return False
@@ -100,6 +107,8 @@ def _read_password_from_file(file_path: str) -> str:
         raise RuntimeError(f"MUP_SQL_PASSWORD_FILE is not a file: {path}")
     try:
         content = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        raise RuntimeError(f"MUP_SQL_PASSWORD_FILE is not valid UTF-8: {path}")
     except OSError as exc:
         raise RuntimeError(f"Failed to read MUP_SQL_PASSWORD_FILE at {path}: {exc}") from exc
     lines = content.splitlines()
@@ -140,6 +149,10 @@ def auth_args() -> list[str]:
 def subprocess_env() -> dict[str, str]:
     """os.environ 副本；MUP_SQL_PASSWORD_FILE 设置时把首行写入 SQLCMDPASSWORD。
     密码不得出现在 argv、日志、异常文本里。
+
+    注（P2-5）：密码文件读取生命周期与内存驻留：当前通过 subprocess_env 在调用期读取
+    并注入子进程环境变量，密码不进 argv 与日志；内存常驻由 Python 运行时进程生存期限定，
+    文件级权限控制依赖 OS ACL。暂不改实现。
     """
     user, pwd_file = _get_auth_config()
     env = os.environ.copy()

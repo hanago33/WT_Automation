@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -305,3 +304,36 @@ class TestAuthAndCredentialChannel:
                 mup_sql.auth_args()
             assert secret_password not in str(exc.value)
             assert secret_password not in repr(exc.value)
+
+    def test_fail_closed_password_file_is_directory(self, monkeypatch, tmp_path):
+        """P2-4: MUP_SQL_PASSWORD_FILE 指向目录而非文件时 fail-closed。"""
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(tmp_path))
+
+        with pytest.raises(RuntimeError) as exc1:
+            mup_sql.auth_args()
+        assert "is not a file" in str(exc1.value)
+        assert str(tmp_path) in str(exc1.value)
+
+        with pytest.raises(RuntimeError) as exc2:
+            mup_sql.subprocess_env()
+        assert "is not a file" in str(exc2.value)
+
+    def test_fail_closed_non_utf8_password_file(self, monkeypatch, tmp_path):
+        """P2-3: 非 UTF-8 编码密码文件（GB18030/ANSI）捕获并报错为明确的 not valid UTF-8。"""
+        non_utf8_file = tmp_path / "gbk_pass.txt"
+        # GB18030 写入含非 ASCII 字符的字节序列（在 UTF-8 下是非法字节）
+        non_utf8_bytes = "密码123\r\n".encode("gb18030")
+        non_utf8_file.write_bytes(non_utf8_bytes)
+
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(non_utf8_file))
+
+        with pytest.raises(RuntimeError) as exc1:
+            mup_sql.auth_args()
+        assert "not valid UTF-8" in str(exc1.value)
+        assert str(non_utf8_file) in str(exc1.value)
+
+        with pytest.raises(RuntimeError) as exc2:
+            mup_sql.subprocess_env()
+        assert "not valid UTF-8" in str(exc2.value)

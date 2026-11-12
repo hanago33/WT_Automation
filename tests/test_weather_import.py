@@ -1047,5 +1047,109 @@ def applied_ok_paths(plan, vault_root):
             if (vault_root / hp.vault_rel_path).is_file()]
 
 
+class TestWeatherRunSqlAuthChannel(unittest.TestCase):
+    """P1-2: weather _run_sql 认证通道与配置缺失时的返回行为（fake subprocess，不连库）。"""
+
+    def _setup_auth(self, monkeypatch_or_tmp, user="sa", pwd="TestP@ss1"):
+        """把密码写入临时文件，返回 (pwd_file_path, password)。"""
+        import tempfile as _tf
+        tmpdir = _tf.mkdtemp()
+        pwd_file = Path(tmpdir) / "sql_pass.txt"
+        pwd_file.write_text(pwd + "\n", encoding="utf-8")
+        return pwd_file, pwd
+
+    def test_run_sql_argv_contains_user_not_password(self):
+        """设置 MUP_SQL_USER + 密码文件后，argv 含 -U <user>，不含密码。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pwd_file = Path(tmp) / "pw.txt"
+            pwd = "SuperSecretPwd!"
+            pwd_file.write_text(pwd + "\n", encoding="utf-8")
+
+            seen = {}
+
+            class FakeProc:
+                returncode = 0
+                stdout = b""
+                stderr = b""
+
+            def fake_run(command, **kwargs):
+                seen["command"] = list(command)
+                seen["env"] = kwargs.get("env")
+                return FakeProc()
+
+            with unittest.mock.patch.dict(os.environ, {
+                "MUP_SQL_USER": "sa",
+                "MUP_SQL_PASSWORD_FILE": str(pwd_file),
+            }), unittest.mock.patch.object(w.subprocess, "run", side_effect=fake_run):
+                ok, _out, _err = w._run_sql("MUPLocalDb_verify", "SELECT 1")
+
+            self.assertTrue(ok)
+            cmd = seen["command"]
+            self.assertIn("-U", cmd)
+            self.assertEqual(cmd[cmd.index("-U") + 1], "sa")
+            self.assertNotIn(pwd, cmd)
+
+    def test_run_sql_env_contains_sqlcmdpassword(self):
+        """设置认证后，subprocess env["SQLCMDPASSWORD"] 等于密码文件首行。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pwd_file = Path(tmp) / "pw.txt"
+            pwd = "EnvPwd@2026"
+            pwd_file.write_text(pwd + "\n", encoding="utf-8")
+
+            seen = {}
+
+            class FakeProc:
+                returncode = 0
+                stdout = b""
+                stderr = b""
+
+            def fake_run(command, **kwargs):
+                seen["env"] = kwargs.get("env")
+                return FakeProc()
+
+            with unittest.mock.patch.dict(os.environ, {
+                "MUP_SQL_USER": "sa",
+                "MUP_SQL_PASSWORD_FILE": str(pwd_file),
+            }), unittest.mock.patch.object(w.subprocess, "run", side_effect=fake_run):
+                w._run_sql("MUPLocalDb_verify", "SELECT 1")
+
+            self.assertIsNotNone(seen.get("env"))
+            self.assertEqual(seen["env"].get("SQLCMDPASSWORD"), pwd)
+
+    def test_run_sql_returns_failure_when_user_set_but_no_password_file(self):
+        """MUP_SQL_USER 设置、MUP_SQL_PASSWORD_FILE 未设 → 返回 (False, "", reason)，不抛异常。"""
+        env_patch = {"MUP_SQL_USER": "sa"}
+        # 确保密码文件不存在
+        env_no_pwd = {k: v for k, v in os.environ.items() if k != "MUP_SQL_PASSWORD_FILE"}
+        env_no_pwd.update(env_patch)
+        with unittest.mock.patch.dict(os.environ, {"MUP_SQL_USER": "sa"}, clear=False):
+            # delenv 等效：临时把 PASSWORD_FILE 从环境中移除
+            os.environ.pop("MUP_SQL_PASSWORD_FILE", None)
+            ok, out, err = w._run_sql("MUPLocalDb_verify", "SELECT 1")
+
+        self.assertFalse(ok)
+        self.assertEqual(out, "")
+        self.assertNotEqual(err, "")  # 有可诊断原因
+
+    def test_run_weather_guard_mupdb_hard_reject(self):
+        """设置 MUP_PROD_DBS=MUPDB 后，weather apply 路径对 MUPDB 硬拒。"""
+        import mup_sql
+        with unittest.mock.patch.dict(os.environ, {"MUP_PROD_DBS": "MUPDB"}):
+            self.assertTrue(mup_sql.is_prod_db("MUPDB"))
+            # run() apply=True 时对生产库硬拒
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=10)
+            res = w.run(spec, w.SourceFiles(), "MUPDB", apply=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, w.ImportCode.DB_GUARD)
+        self.assertIn("拒绝写生产库", res.message)
+
+    def test_run_weather_verify_db_allowed(self):
+        """MUPDB_intranet_verify 放行（不实际写入，只验证门禁分支）。"""
+        import mup_sql
+        with unittest.mock.patch.dict(os.environ, {"MUP_PROD_DBS": "MUPDB"}):
+            self.assertFalse(mup_sql.is_prod_db("MUPDB_intranet_verify"))
+            self.assertTrue(w.apply_ok("MUPDB_intranet_verify"))
+
+
 if __name__ == "__main__":
     unittest.main()

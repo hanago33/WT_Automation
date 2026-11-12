@@ -298,5 +298,102 @@ class TestSqlTextTurbineBatchB(unittest.TestCase):
         self.assertIn("N'EUR'", plan.sql)
 
 
+class TestTurbineRunSqlAuthAndGuards(unittest.TestCase):
+    """P1-2: turbine _run_sql 认证通道与 MUP_PROD_DBS 门禁测试（fake subprocess，不连库）。"""
+
+    def test_run_sql_argv_contains_user_not_password(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pwd_file = Path(tmp) / "pw.txt"
+            pwd = "TurbineSecretPwd!123"
+            pwd_file.write_text(pwd + "\n", encoding="utf-8")
+
+            seen = {}
+
+            class FakeProc:
+                returncode = 0
+                stdout = b""
+                stderr = b""
+
+            def fake_run(command, **kwargs):
+                seen["command"] = list(command)
+                seen["env"] = kwargs.get("env")
+                return FakeProc()
+
+            with unittest.mock.patch.dict(os.environ, {
+                "MUP_SQL_USER": "sa",
+                "MUP_SQL_PASSWORD_FILE": str(pwd_file),
+            }), unittest.mock.patch.object(t.subprocess, "run", side_effect=fake_run):
+                ok, _out, _err = t._run_sql("MUPLocalDb_mupx_verify", "SELECT 1")
+
+            self.assertTrue(ok)
+            cmd = seen["command"]
+            self.assertIn("-U", cmd)
+            self.assertEqual(cmd[cmd.index("-U") + 1], "sa")
+            self.assertNotIn(pwd, cmd)
+
+    def test_run_sql_env_contains_sqlcmdpassword(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pwd_file = Path(tmp) / "pw.txt"
+            pwd = "TurbineEnvPwd@2026"
+            pwd_file.write_text(pwd + "\n", encoding="utf-8")
+
+            seen = {}
+
+            class FakeProc:
+                returncode = 0
+                stdout = b""
+                stderr = b""
+
+            def fake_run(command, **kwargs):
+                seen["env"] = kwargs.get("env")
+                return FakeProc()
+
+            with unittest.mock.patch.dict(os.environ, {
+                "MUP_SQL_USER": "sa",
+                "MUP_SQL_PASSWORD_FILE": str(pwd_file),
+            }), unittest.mock.patch.object(t.subprocess, "run", side_effect=fake_run):
+                t._run_sql("MUPLocalDb_mupx_verify", "SELECT 1")
+
+            self.assertIsNotNone(seen.get("env"))
+            self.assertEqual(seen["env"].get("SQLCMDPASSWORD"), pwd)
+
+    def test_run_sql_returns_failure_when_user_set_but_no_password_file(self):
+        """MUP_SQL_USER 设置、MUP_SQL_PASSWORD_FILE 未设 → 返回 (False, "", reason)，不抛异常。"""
+        with unittest.mock.patch.dict(os.environ, {"MUP_SQL_USER": "sa"}, clear=False):
+            os.environ.pop("MUP_SQL_PASSWORD_FILE", None)
+            ok, out, err = t._run_sql("MUPLocalDb_mupx_verify", "SELECT 1")
+
+        self.assertFalse(ok)
+        self.assertEqual(out, "")
+        self.assertNotEqual(err, "")
+
+    def test_turbine_guard_mupdb_configured_in_prod_dbs(self):
+        """设置 MUP_PROD_DBS=MUPDB 后：
+        1. apply_plan("MUPDB", ..., allow_prod=True) 仍被 apply_ok 拦截返回 DB_GUARD；
+        2. apply_plan("MUPDB", ..., allow_prod=False) 被生产库门禁拦截返回 DB_GUARD；
+        3. MUPDB_intranet_verify 放行门禁（不触发 DB_GUARD）。
+        """
+        import mup_sql
+        with unittest.mock.patch.dict(os.environ, {"MUP_PROD_DBS": "MUPDB"}):
+            self.assertTrue(mup_sql.is_prod_db("MUPDB"))
+
+            # 1. allow_prod=True 试图绕过生产库，仍受 apply_ok 白名单约束 → DB_GUARD
+            res_allow = t.apply_plan("MUPDB", None, allow_prod=True)
+            self.assertFalse(res_allow.ok)
+            self.assertEqual(res_allow.code, t.ImportCode.DB_GUARD)
+            self.assertIn("目标库不在允许列表", res_allow.message)
+
+            # 2. allow_prod=False → DB_GUARD 生产库拒绝
+            res_deny = t.apply_plan("MUPDB", None, allow_prod=False)
+            self.assertFalse(res_deny.ok)
+            self.assertEqual(res_deny.code, t.ImportCode.DB_GUARD)
+            self.assertIn("拒绝写生产库", res_deny.message)
+
+            # 3. MUPDB_intranet_verify 放行门禁
+            self.assertFalse(mup_sql.is_prod_db("MUPDB_intranet_verify"))
+            self.assertTrue(t.apply_ok("MUPDB_intranet_verify"))
+
+
 if __name__ == "__main__":
     unittest.main()
+

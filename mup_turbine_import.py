@@ -49,7 +49,6 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import struct
 import subprocess
 import sys
@@ -324,10 +323,10 @@ def _sql_hex(data: bytes) -> str:
 
 def _run_sql(db: str, sql: str, timeout: int = 120) -> tuple[bool, str, str]:
     """执行 SQL（stdin 传脚本，避免 Windows 路径转换问题）。"""
-    command = ([_sqlcmd(), "-S", mup_sql.sql_server(),
-               "-d", db, "-b", "-r1", "-h", "-1", "-W", "-s", "|", "-f", "65001"]
-               + mup_sql.auth_args())
     try:
+        command = ([_sqlcmd(), "-S", mup_sql.sql_server(),
+                   "-d", db, "-b", "-r1", "-h", "-1", "-W", "-s", "|", "-f", "65001"]
+                   + mup_sql.auth_args())
         proc = subprocess.run(
             command,
             input=sql.encode("utf-8"),
@@ -335,7 +334,7 @@ def _run_sql(db: str, sql: str, timeout: int = 120) -> tuple[bool, str, str]:
             timeout=timeout,
             env=mup_sql.subprocess_env(),
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
         return False, "", str(exc)
     out = _decode_console(proc.stdout).strip()
     err = _decode_console(proc.stderr).strip()
@@ -1396,7 +1395,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--golden-thrust", help="推力 blob 金样（提供则强制逐字节比对）")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
-    p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb（需人工授权）")
+    p.add_argument("--danger-write-prod", action="store_true",
+                   help="允许写 MUPLocalDb（需人工授权）。"
+                        "注：该开关只放过「生产库判断」，仍受 apply_ok 副本库白名单约束；"
+                        "对 turbine 子命令当前无实际效果，须同时确保目标库在 apply_ok 白名单中。")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true", help="输出 JSON")
     return p
@@ -1419,7 +1421,10 @@ def _build_curtailment_parser() -> argparse.ArgumentParser:
                    help="规则 JSON（analysis / bind_elements / rules）")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
-    p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb")
+    p.add_argument("--danger-write-prod", action="store_true",
+                   help="允许写 MUPLocalDb（需人工授权）。"
+                        "注：该开关只放过「生产库判断」，仍受 apply_ok 副本库白名单约束；"
+                        "对 curtailment 子命令当前无实际效果，须同时确保目标库在 apply_ok 白名单中。")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true")
     return p
