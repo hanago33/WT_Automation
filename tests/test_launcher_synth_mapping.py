@@ -97,19 +97,55 @@ def test_clone_mode_rejects_seed_only_inputs(seed_only):
 
 
 def test_seed_mode_kwargs_full_shape():
-    """seed 通道：seed=True + 必填参考气象 + 可选参考塔元素/高度 + 高级映射。"""
+    """seed 通道：seed=True + 必填参考气象 + 可选参考塔元素/高度/时序开关 + 高级映射。"""
     kwargs = WT_Launcher.build_synthesis_spec_kwargs(
         "seed",
         reference_climatology=" testMESO ",
         reference_element=" M1 ",
         height_text="80",
-        mapping_text="element-types=W1=WT_A;W2=WT_B | temporal-elements=M1")
+        mapping_text="element-types=W1=WT_A;W2=WT_B | temporal-elements=M1",
+        compute_temporal_text=" y ")
     assert kwargs["seed"] is True
     assert kwargs["reference_climatology"] == "testMESO"
     assert kwargs["reference_element"] == "M1"
     assert kwargs["height"] == 80.0
+    assert kwargs["compute_temporal"] is True
     assert kwargs["element_type"] == ["W1=WT_A", "W2=WT_B"]
     assert kwargs["temporal_element"] == ["M1"]
+
+
+@pytest.mark.parametrize("answer", ["", "n", "no", "false", "0", "否"])
+def test_seed_temporal_elements_require_compute_temporal(answer):
+    """temporal-elements 未同时打开时序合成即 ValueError（写者 INPUT 同口径）。
+
+    留空与显式 n 在 seed 下等价（写者 seed_compute_temporal = bool(...)）。
+    """
+    with pytest.raises(ValueError, match="temporal-elements"):
+        WT_Launcher.build_synthesis_spec_kwargs(
+            "seed", reference_climatology="testMESO",
+            mapping_text="temporal-elements=M1", compute_temporal_text=answer)
+
+
+def test_seed_compute_temporal_off_is_forwarded_explicitly():
+    """显式 n 会写进 kwargs（False），与留空（不传 = 写者缺省 False）区分开。"""
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed", reference_climatology="testMESO", compute_temporal_text="n")
+    assert kwargs["compute_temporal"] is False
+    assert "temporal_element" not in kwargs
+
+
+@pytest.mark.parametrize("bad", ["maybe", "打开", "y/n"])
+def test_seed_compute_temporal_only_accepts_yes_no(bad):
+    with pytest.raises(ValueError, match="时序合成开关"):
+        WT_Launcher.build_synthesis_spec_kwargs(
+            "seed", reference_climatology="testMESO", compute_temporal_text=bad)
+
+
+def test_clone_mode_compute_temporal_is_forwarded_when_given():
+    """compute_temporal 不是 seed-only（写者三态），纯函数照传；GUI 克隆路径不提问。"""
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "clone", clone_from="综合5", compute_temporal_text="y")
+    assert kwargs == {"clone_from": "综合5", "compute_temporal": True}
 
 
 def test_seed_mode_minimal_kwargs_omit_optionals():
@@ -155,3 +191,15 @@ def test_seed_kwargs_fit_writer_signature_and_validate_clean():
     assert spec.clone_from is None  # seed 不克隆（--seed 与 --clone-from 互斥由写者判）
     assert spec.reference_climatology == "testMESO"
     assert spec.validate() == []
+
+
+def test_seed_temporal_kwargs_fit_writer_signature_and_validate_clean():
+    """时序开关 + temporal-elements 组合在写者侧零 issue（Launcher 不再问必被拒的组合）。"""
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed", reference_climatology="testMESO", compute_temporal_text="y",
+        mapping_text="temporal-elements=M1")
+    spec = msi.SynthesisSpec(site="DEMO", case="WT", name="seed时序", **kwargs)
+    assert spec.compute_temporal is True
+    assert spec.validate() == []
+    # temporal_elements 由 validate() 归一（原始 --temporal-element 在 self.temporal_element）
+    assert spec.temporal_elements == ["M1"]
