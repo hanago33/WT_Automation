@@ -841,8 +841,8 @@ class SynthesisSpec:
         """`<元素>=<值>` 可重复参数 → {元素选择器: 值}（不改写、不猜，重复即拒）。
 
         元素选择器（label 或 Id）在 build 阶段才解析到具体元素；这里只做格式与重复
-        校验，所以两条不同的选择器指向同一元素时要等 `_resolve_element_selector`
-        才能发现（那里再 fail-closed）。
+        校验，所以两条不同的选择器指向同一元素时要等 build 阶段按元素解析时才能发现
+        （那里再 fail-closed）。
         """
         out: dict[str, str] = {}
         for item in items:
