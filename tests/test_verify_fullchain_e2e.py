@@ -111,19 +111,20 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
                 self.assertIn(sec, content)
 
     def test_e2e_workbook_fixture_parse_and_order(self):
-        """测试夹具工作簿能被 mup_excel_build 解析出 11 个 sheet 且顺序与依赖正确。"""
+        """测试夹具工作簿能被 mup_excel_build 解析出 12 个 sheet 且顺序与依赖正确。"""
         self.assertTrue(DEFAULT_EXCEL.is_file(), f"Excel 夹具文件缺失: {DEFAULT_EXCEL}")
         self.assertTrue(DEFAULT_PARK_GEOJSON.is_file(), f"GeoJSON 夹具文件缺失: {DEFAULT_PARK_GEOJSON}")
 
         tables, warnings, base_dirs = meb.parse_workbook(DEFAULT_EXCEL)
         self.assertEqual(warnings, [])
 
-        # 解析出的非空 sheet 恰好为 11 个
+        # 解析出的非空 sheet 恰好为 12 个
         non_empty_sheets = [s for s in meb.SHEET_ORDER if tables.get(s)]
-        expected_11_sheets = [
+        expected_12_sheets = [
             "project",
             "site",
             "terrain",
+            "roughness",
             "weather",
             "turbine",
             "element",
@@ -133,10 +134,10 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
             "curtailment",
             "large-park",
         ]
-        self.assertEqual(non_empty_sheets, expected_11_sheets)
+        self.assertEqual(non_empty_sheets, expected_12_sheets)
 
         # 依赖顺序验证：project 在 site 之前，site 在下游之前，synthesis 在 curtailment/large-park 之前
-        order_indices = {name: expected_11_sheets.index(name) for name in expected_11_sheets}
+        order_indices = {name: expected_12_sheets.index(name) for name in expected_12_sheets}
         self.assertLess(order_indices["project"], order_indices["site"])
         self.assertLess(order_indices["site"], order_indices["terrain"])
         self.assertLess(order_indices["site"], order_indices["element"])
@@ -315,6 +316,8 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
                     return [["wra-uuid-1", "E2E_SYNTHESIS"]]
                 if "dbo.CurtailmentConstraints" in sql:
                     return [["Rule_Shutdown", "0"]]
+                if "dbo.WRAAnalysisParameters" in sql:
+                    return [["1"]]
                 if "dbo.WRAAnalysisLargeParkConfiguration" in sql:
                     return [["lp-uuid-1", "E2E_PARK"]]
                 if "dbo.Files" in sql:
@@ -334,7 +337,7 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
 
             self.assertEqual(exit_code, 0)
             self.assertTrue(report["ok"])
-            self.assertEqual(len(report["checks"]), 30, f"断言总数应为 30 (7流程+23数据断言): {len(report['checks'])}")
+            self.assertEqual(len(report["checks"]), 32, f"断言总数应为 32 (7流程+25数据断言): {len(report['checks'])}")
             check_names = [c["name"] for c in report["checks"]]
             self.assertTrue(any("4.1 dbo.Projects" in name for name in check_names))
             self.assertTrue(any("4.6b 本 case 全部 mast/turbine 元素 PersistentComputationModel 非空" in name for name in check_names))
@@ -405,6 +408,8 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
                     return [["wra-uuid-1", "E2E_SYNTHESIS"]]
                 if "dbo.CurtailmentConstraints" in sql:
                     return [["Rule_Shutdown", "0"]]
+                if "dbo.WRAAnalysisParameters" in sql:
+                    return [["1"]]
                 if "dbo.WRAAnalysisLargeParkConfiguration" in sql:
                     return [["lp-uuid-1", "E2E_PARK"]]
                 if "dbo.Files" in sql:
@@ -436,7 +441,7 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
     def test_run_e2e_verification_largepark_files_missing_fails_closed(
         self, mock_query, mock_count, mock_rollback, mock_apply, mock_fp, mock_build
     ):
-        """测试 P1-1：大风场 Files 关联缺失时必须 fail-closed，且断言数不缩水（30/30）。"""
+        """测试 P1-1：大风场 Files 关联缺失时必须 fail-closed，且断言数不缩水（32/32）。"""
         mock_build.return_value = (True, "mock_built")
         baseline = {tbl: ("0", "0") for tbl in CALC_RESULT_TABLES}
         mock_fp.return_value = baseline
@@ -485,6 +490,8 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
                     return [["wra-uuid-1", "E2E_SYNTHESIS"]]
                 if "dbo.CurtailmentConstraints" in sql:
                     return [["Rule_Shutdown", "0"]]
+                if "dbo.WRAAnalysisParameters" in sql:
+                    return [["1"]]
                 if "dbo.WRAAnalysisLargeParkConfiguration" in sql:
                     return [["lp-uuid-1", "E2E_PARK"]]
                 if "dbo.Files" in sql:
@@ -505,8 +512,8 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
 
             self.assertEqual(exit_code, 1, "Files 缺失时整体必须失败 (exit_code 1)")
             self.assertFalse(report["ok"])
-            # 断言数不缩水：依然是 30 条 check！
-            self.assertEqual(len(report["checks"]), 30, f"断言数不得缩水: got {len(report['checks'])}")
+            # 断言数不缩水：依然是 32 条 check！
+            self.assertEqual(len(report["checks"]), 32, f"断言数不得缩水: got {len(report['checks'])}")
             failed_map = {c["name"]: c for c in report["checks"] if not c["ok"]}
             self.assertIn("4.11.2 大风场工作区文件真实存在且可读", failed_map)
             self.assertIn("4.11.3 大风场文件内容与输入 GeoJSON 字节完全一致", failed_map)
@@ -583,7 +590,7 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
 
             self.assertEqual(exit_code, 1)
             self.assertFalse(report["ok"])
-            self.assertEqual(len(report["checks"]), 30, f"断言数不得缩水: got {len(report['checks'])}")
+            self.assertEqual(len(report["checks"]), 32, f"断言数不得缩水: got {len(report['checks'])}")
             failed_map = {c["name"]: c for c in report["checks"] if not c["ok"]}
             self.assertIn("4.9.2 WROutputs 存在恰 1 行未计算态占位 (ExecutionStatus=0)", failed_map)
             self.assertIn("6.1 级联回滚 CLI 执行成功", failed_map)
@@ -830,6 +837,8 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
                     return [["wra-uuid-1", "E2E_SYNTHESIS"]]
                 if "dbo.CurtailmentConstraints" in sql:
                     return [["Rule_Shutdown", "0"]]
+                if "dbo.WRAAnalysisParameters" in sql:
+                    return [["1"]]
                 if "dbo.WRAAnalysisLargeParkConfiguration" in sql:
                     return [["lp-uuid-1", "E2E_PARK"]]
                 if "dbo.Files" in sql:

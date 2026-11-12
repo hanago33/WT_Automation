@@ -517,6 +517,65 @@ def _curtailment_bind_conflicts(analysis: str, group: list[dict]) -> list[str]:
     return conflicts
 
 
+def _display_cell(value: Any) -> str:
+    """静态校验报文里的当前值：布尔写 `true/false`，空值写「（留空）」。"""
+    if value is None:
+        return "（留空）"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return repr(value)
+
+
+def _same_analysis_selector(left: Any, right: Any) -> bool:
+    """综合选择器匹配：按写者 `_sql_name_or_id` 的 ASCII 口径精确比较名或 Id。
+
+    synthesis.name 是新建综合名（str）；curtailment.analysis 也接受纯 ASCII
+    GUID/序号。序号无法从工作簿行反推，因此只认显式 name/Id 字面量相等。
+    """
+    return str(left or "").strip() == str(right or "").strip()
+
+
+def curtailment_switch_gaps(tables: dict[str, list[dict]]) -> list[str]:
+    """P0-1 静态硬门：有规则就必须在同一工作簿里显式启用该综合的限功率计算。
+
+    按 synthesis.name 精确匹配（兼容纯 ASCII Id 选择器）；库内序号是写后才确定的，
+    工作簿里没有可核对的列，不能凭猜把规则挂到某一行综合上。逐个 analysis 报错，
+    不因第一个失败掩盖其余。
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in tables.get("curtailment") or []:
+        analysis = str(row.get("analysis") or "").strip()
+        if analysis:
+            groups.setdefault(analysis, []).append(row)
+    synthesis_rows = tables.get("synthesis") or []
+
+    errors: list[str] = []
+    for analysis, rules in groups.items():
+        matches = [row for row in synthesis_rows
+                   if _same_analysis_selector(row.get("name"), analysis)]
+        where = "curtailment 综合「{}」（规则 {} 行）".format(analysis, len(rules))
+        if not matches:
+            errors.append(
+                "{} 缺 synthesis 对应行：synthesis sheet 没有 name/Id={!r} 的行，"
+                "无法确认 Global_ComputeCurtailment 已启用（仅指向库内既有综合时，"
+                "该综合的开关必须已为 1；本工作簿无法证明）".format(where, analysis))
+            continue
+        if len(matches) > 1:
+            errors.append(
+                "{} 的 synthesis 对应行不唯一：name/Id={!r} 有 {} 行，"
+                "无法确认该综合的 compute-curtailment".format(
+                    where, analysis, len(matches)))
+            continue
+        row = matches[0]
+        value = row.get("compute-curtailment")
+        if value is not True:
+            errors.append(
+                "{} 的 synthesis 第 {} 行 compute-curtailment 当前值 {}，"
+                "必须显式填 true/1/yes 才会启用计算并在 GUI 显示规则".format(
+                    where, row.get("_row", "?"), _display_cell(value)))
+    return errors
+
+
 # --- 解析 --------------------------------------------------------------------
 
 def _norm_header(text: Any) -> str:
@@ -798,6 +857,8 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                 errors.append(message)
     # G2：核心容器空位（静态，先于一切库探针——库里有什么都不该让它放行）。
     errors.extend(core_container_gaps(tables))
+    # P0-1：规则写了但综合开关没打开时，GUI 不显示规则；执行前逐综合拦下。
+    errors.extend(curtailment_switch_gaps(tables))
     site_names = [row.get("name") for row in tables.get("site", []) if row.get("name")]
     default_site = site_names[0] if len(site_names) == 1 else None
 
@@ -2388,6 +2449,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 for site, params, hit in probe_hits:
                     item = {"site": site, "probe": hit["probe"], "status": hit["status"],
                             "count": hit["count"]}
+                    if hit.get("boundary") and hit["status"] == "missing":
+                        item["reason"] = hit["boundary"]
                     if params:
                         item["analysis"] = params["analysis"]
                     step["probes"]["output"].append(item)
@@ -2396,7 +2459,11 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 if hard_missing:
                     step["status"] = "failed"
                     step["reason"] = "写后探针 missing：{}".format("; ".join(
-                        "[{}] {}".format(_probe_label(site, params), r["label"])
+                        "[{}] {}{}".format(
+                            _probe_label(site, params), r["label"],
+                            "（{}）".format(r["boundary"])
+                            if r.get("boundary") and
+                            "规则已写但未启用计算" in r["boundary"] else "")
                         for site, params, r in hard_missing))
                     step_ok = False
                 else:

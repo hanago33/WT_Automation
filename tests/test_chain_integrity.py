@@ -1,0 +1,221 @@
+# encoding: utf-8
+"""链路可信度：限功率开关三道门 + E2E 样例表头对齐（不连库、不跑 MUP）。"""
+from __future__ import annotations
+
+import io
+import tempfile
+import unittest
+from unittest import mock
+from pathlib import Path
+
+import openpyxl
+
+import mup_excel_build as eb
+import mup_section_readiness as sr
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLE = ROOT / "samples" / "e2e_fullchain_sample.xlsx"
+E2E_SOURCE = ROOT / "tools" / "verify_fullchain_e2e.py"
+HEADERS = {sheet: list(columns) for sheet, columns in eb.SHEET_COLUMNS.items()}
+
+
+def _row(sheet: str, **values) -> list:
+    row = [None] * len(HEADERS[sheet])
+    for key, value in values.items():
+        row[HEADERS[sheet].index(key.replace("_", "-"))] = value
+    return row
+
+
+def _book(sheets: dict) -> Path:
+    book = openpyxl.Workbook()
+    book.remove(book.active)
+    for sheet, rows in sheets.items():
+        ws = book.create_sheet(title=sheet)
+        ws.append(HEADERS[sheet])
+        for row in rows:
+            ws.append(row)
+    handle = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+    book.save(handle.name)
+    book.close()
+    return Path(handle.name)
+
+
+def _validate(sheets: dict) -> list[str]:
+    path = _book(sheets)
+    tables, _, base_dirs = eb.parse_workbook(path)
+    errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+    return errors
+
+
+class TestSampleWorkbookHeaders(unittest.TestCase):
+    def test_existing_sheets_match_current_schema(self):
+        """样例每张实际 sheet 的表头是 schema 子集，且 required 列全部在场。"""
+        book = openpyxl.load_workbook(SAMPLE, read_only=True, data_only=True)
+        try:
+            sheets = {}
+            for name in book.sheetnames:
+                key = eb._norm_header(name)
+                self.assertIn(key, eb.SHEET_COLUMNS, name)
+                headers = [eb._norm_header(cell) for cell in
+                           next(book[name].iter_rows(values_only=True))]
+                sheets[key] = headers
+        finally:
+            book.close()
+
+        self.assertIn("roughness", sheets)
+        self.assertNotIn("export-result", sheets,
+                         "全链样例新建站点没有 .wrp，不伪造 export-result 行")
+        for sheet, headers in sheets.items():
+            known = HEADERS[sheet]
+            unknown = [column for column in headers if column and column not in known]
+            self.assertEqual(unknown, [], "{} 有 schema 外列".format(sheet))
+            missing = [column for column, spec in eb.SHEET_COLUMNS[sheet].items()
+                       if spec["required"] and column not in headers]
+            self.assertEqual(missing, [], "{} 缺必填列".format(sheet))
+            # 新增列不得静默丢失：样例显式带齐当前 schema 的全部表头。
+            self.assertEqual(set(headers), set(known), "{} 表头落后于 schema".format(sheet))
+
+    def test_roughness_and_curtailment_switch_are_real_rows(self):
+        tables, warnings, base_dirs = eb.parse_workbook(SAMPLE)
+        self.assertEqual(warnings, [])
+        errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+        self.assertEqual(errors, [], errors)
+        self.assertEqual(len(tables["roughness"]), 1)
+        self.assertEqual(tables["roughness"][0]["source"], "ESA10m_2020")
+        self.assertIs(tables["synthesis"][0]["compute-curtailment"], True)
+        self.assertEqual(tables["curtailment"][0]["analysis"],
+                         tables["synthesis"][0]["name"])
+        rough_argv = eb.build_argv("roughness", tables["roughness"],
+                                   "MUPLocalDb_x_verify", False, "E2E站",
+                                   base_dirs, None, None, None)
+        self.assertIn("--source", rough_argv[0])
+        self.assertIn("ESA10m_2020", rough_argv[0])
+        self.assertNotIn("H:\\", str(rough_argv))
+
+    def test_fullchain_e2e_describes_export_result_as_separate_sample(self):
+        source = E2E_SOURCE.read_text(encoding="utf-8")
+        self.assertIn("已有真实 .wrp", source)
+        self.assertIn("export-result", source)
+
+
+class TestCurtailmentStaticHardGate(unittest.TestCase):
+    RULES = [_row("curtailment", analysis="E2E_SYNTHESIS", name="Rule_A")]
+
+    def _sheets(self, value=None, name="E2E_SYNTHESIS"):
+        synthesis = _row("synthesis", name=name, compute_curtailment=value,
+                         seed=True, reference_climatology="M1")
+        return {"site": [_row("site", name="E2E站")],
+                "synthesis": [synthesis], "curtailment": self.RULES}
+
+    def test_switch_off_and_blank_are_rejected_with_current_value(self):
+        for value in (False, 0, "FALSE", "no", None):
+            with self.subTest(value=value):
+                errors = _validate(self._sheets(value))
+                hits = [error for error in errors if "compute-curtailment" in error]
+                self.assertEqual(len(hits), 1, errors)
+                self.assertIn("E2E_SYNTHESIS", hits[0])
+                self.assertIn("当前值", hits[0])
+                if value is False:
+                    self.assertIn("false", hits[0])
+
+    def test_explicit_true_forms_pass(self):
+        for value in (True, 1, "TRUE", "yes", "Y", "是"):
+            with self.subTest(value=value):
+                self.assertEqual(_validate(self._sheets(value)), [])
+
+    def test_missing_synthesis_row_is_rejected(self):
+        errors = _validate({"site": [_row("site", name="E2E站")],
+                            "curtailment": self.RULES})
+        hits = [error for error in errors if "缺 synthesis 对应行" in error]
+        self.assertEqual(len(hits), 1, errors)
+        self.assertIn("E2E_SYNTHESIS", hits[0])
+
+    def test_every_analysis_is_reported(self):
+        rules = [_row("curtailment", analysis="A", name="R_A"),
+                 _row("curtailment", analysis="B", name="R_B")]
+        synthesis = [_row("synthesis", name="A", compute_curtailment=True,
+                          seed=True, reference_climatology="M1")]
+        errors = _validate({"site": [_row("site", name="E2E站")],
+                            "synthesis": synthesis, "curtailment": rules})
+        hits = [error for error in errors if "缺 synthesis 对应行" in error]
+        self.assertEqual(len(hits), 1, errors)
+        self.assertIn("「B」", hits[0])
+        self.assertNotIn("「A」", hits[0])
+
+        synthesis.append(_row("synthesis", name="B", compute_curtailment=0,
+                              seed=True, reference_climatology="M1"))
+        errors = _validate({"site": [_row("site", name="E2E站")],
+                            "synthesis": synthesis, "curtailment": rules})
+        self.assertEqual(len([e for e in errors if "compute-curtailment" in e]), 1,
+                         errors)
+        errors = eb.curtailment_switch_gaps({
+            "synthesis": [{"name": "A", "compute-curtailment": False, "_row": 2},
+                          {"name": "B", "compute-curtailment": False, "_row": 3}],
+            "curtailment": [{"analysis": "A", "_row": 2},
+                            {"analysis": "B", "_row": 3}],
+        })
+        self.assertEqual(len(errors), 2, errors)
+
+    def test_main_returns_exit_input_before_any_interface(self):
+        calls = []
+        path = _book(self._sheets(False))
+        original = eb.run_chain
+
+        def _runner(*args, **kwargs):
+            calls.append(args)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(eb, "run_chain", side_effect=_runner), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            rc = eb.main(["--excel", str(path), "--db", "MUPLocalDb_x_verify",
+                          "--out-dir", str(Path(tempfile.mkdtemp()))])
+        self.assertEqual(rc, eb.EXIT_INPUT)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], path)
+
+
+class TestCurtailmentReadinessProbe(unittest.TestCase):
+    def _probe(self, count):
+        seen = []
+
+        def rows(_db, sql):
+            seen.append(sql)
+            return [[str(count)]]
+
+        result = sr.run_probe(rows, "MUPLocalDb_x_verify",
+                              "curtailment_constraint_rows", None,
+                              params={"analysis": "E2E_SYNTHESIS"})[0]
+        return result, seen[0]
+
+    def test_switch_off_is_missing_with_explicit_reason(self):
+        result, sql = self._probe(2)
+        self.assertEqual(result["status"], sr.STATUS_MISSING)
+        self.assertIn("规则已写但未启用计算", result["boundary"])
+        self.assertIn("Global_ComputeCurtailment", result["boundary"])
+        self.assertIn("Global_ComputeCurtailment=1", sql)
+        self.assertIn("ISNULL(MAX(state), 0)", sql,
+                      "UNION 指示位必须用 MAX，不能用 COUNT 压成统一行数")
+        self.assertNotRegex(sql.upper(), r"\b(INSERT|UPDATE|DELETE|DROP)\b")
+
+    def test_switch_on_is_ready_and_no_rules_keeps_existing_status(self):
+        ready, _ = self._probe(1)
+        self.assertEqual(ready["status"], sr.STATUS_READY)
+        no_rules, _ = self._probe(0)
+        self.assertEqual(no_rules["status"], sr.STATUS_MISSING)
+        self.assertNotIn("规则已写但未启用计算", no_rules["boundary"])
+
+
+class TestE2EAssertions(unittest.TestCase):
+    def test_source_has_switch_and_excel_rule_count_assertions(self):
+        source = E2E_SOURCE.read_text(encoding="utf-8")
+        self.assertIn("Global_ComputeCurtailment=1", source)
+        self.assertIn("SELECT Global_ComputeCurtailment FROM dbo.WRAAnalysisParameters",
+                      source)
+        self.assertIn("规则行数与 Excel curtailment 行数一致", source)
+        self.assertIn("excel_rule_rows", source)
+        self.assertIn("len(curt_rows) == excel_rule_rows", source)
+        self.assertIn("4.10 CurtailmentConstraints 限功率规则匹配", source)
+
+
+if __name__ == "__main__":
+    unittest.main()
