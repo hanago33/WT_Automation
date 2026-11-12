@@ -464,6 +464,201 @@
         "captured_at": "2026-11-11"
       },
       "notes": "真机 2026-11-11（窗口最大化 [0,0,1920,1032]）：主面板 SitesExplorerView_GridView_SitesList 里单击站点名只更新右侧详情，双击才打开站点编辑器页签（MainView_TabControl_SiteName 出现对应站名）。{{SITE_NAME}} 由调用方替换；同屏站点有 test/DEMO/ExcelP0样例站，按 name 精确匹配。"
+    },
+    {
+      "id": "mup.synthesis.select_tile",
+      "title": "综合页：单击综合瓦片标题（选中该综合分析）",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "WRAComputation_Text_Header",
+        "control_type": "Text",
+        "name": "综合1"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/gui_demo_synth_flag.png",
+        "report": "_dispatch/d_batch2/coordinator_closure.md"
+      },
+      "notes": "瓦片标题文字随综合号变化；选中后「结果」列表的编辑按钮才可用。多个综合并存时把 name 改成目标综合号。"
+    },
+    {
+      "id": "mup.synthesis.open_editor",
+      "title": "综合页：点结果工具栏铅笔按钮打开选中综合的编辑器",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "WRAResults_Button_EditWRA",
+        "control_type": "Button"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "present",
+          "selector": {
+            "automation_id": "MUPWRAAnalysisEditorView_CheckBox_ComputeCurtailment"
+          },
+          "timeout_s": 15
+        }
+      ],
+      "evidence": {
+        "tree": "_dispatch/gui_z1_edit.png",
+        "report": "_dispatch/d_batch2/coordinator_closure.md"
+      }
+    },
+    {
+      "id": "mup.synthesis.expand_curtailment",
+      "title": "综合编辑器：「限功率」区块展开/收起",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "ExpanderWithToolBar_Button_ToggleState",
+        "control_type": "Button",
+        "name": "限功率"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "present",
+          "selector": {
+            "automation_id": "MUPWRAAnalysisEditorView_CheckBox_ComputeCurtailment"
+          },
+          "timeout_s": 10
+        }
+      ],
+      "evidence": {
+        "tree": "_dispatch/gui_z1_recheck.png",
+        "report": "_dispatch/d_batch2/coordinator_closure.md"
+      },
+      "notes": "展开后只显示「计算限功率」与规则表；该开关为 0 时即使库里有 CurtailmentConstraints 也不显示规则。"
+    },
+    {
+      "id": "mup.synthesis.open_rule_editor",
+      "title": "限功率规则表：点铅笔按钮打开选中规则的编辑器",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "MUPWRAAnalysisEditorView_Button_EditCurtailmentRule",
+        "control_type": "Button"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "present",
+          "selector": {
+            "automation_id": "MUPWRACurtailmentRulesEditorView_ComboBox_WindTurbines"
+          },
+          "timeout_s": 15
+        }
+      ],
+      "evidence": {
+        "tree": "_dispatch/gui_rule1.png",
+        "report": "_dispatch/d_batch2/coordinator_closure.md"
+      },
+      "notes": "先单击规则行的名称文字选中行，再点该按钮。"
+    },
+    {
+      "id": "mup.synthesis.open_rule_condition",
+      "title": "限功率规则编辑器：打开「限功率条件」编辑对话框（含迟滞）",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "MTDConditionTreeRecursiveControl_Button_Edit",
+        "control_type": "Button"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/gui_cond_editor.png",
+        "report": "_dispatch/d_batch2/coordinator_closure.md"
+      },
+      "notes": "对话框内容不在主窗口 UIA 子树里；「取消」按屏幕坐标点(1168,597)关闭，不要点确定。"
     }
   ]
 }

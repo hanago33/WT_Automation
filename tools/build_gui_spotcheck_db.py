@@ -9,7 +9,10 @@
 3. weather 合成 TI/TISD 多高度 → D5_WX_TI（137/200，TI→200、TISD→137，
    写者直调；Excel 链仅支持单高度）；
 4. 综合1：复制 WT6250D220-Test 并改 44 台风机机型，然后两次限功率 apply
-   （bind=机型 + bind=all），均带迟滞 1/12.5/10.0。
+   （bind=机型 + bind=all），均带迟滞 1/12.5/10.0；最后把
+   `WRAAnalysisParameters.Global_ComputeCurtailment` 置 1——GUI 的「限功率」
+   区块只在该开关打开时才显示规则，开关归 synthesis 参数文档所有，
+   curtailment 写者不负责它。
 
 安全：生产库只读（COPY_ONLY + SELECT）；写入只落副本库；不跑计算、不碰 HASP。
 """
@@ -173,8 +176,18 @@ def build() -> None:
         if not rep["ok"]:
             raise RuntimeError(f"curtailment {tag} 失败: {rep.get('stopped')} | {rep.get('errors')}")
 
+    # GUI 的「限功率」区块由 synthesis 参数文档的 Global_ComputeCurtailment 控制；
+    # curtailment 写者只建规则/绑定，不会替用户勾选「计算限功率」。抽查库要看到
+    # 规则就必须补这一位，否则 GUI 只显示一个未勾选的空区块。
+    ok_sql, out, err = mw._run_sql(COPY_DB, f"""
+        UPDATE dbo.WRAAnalysisParameters SET Global_ComputeCurtailment=1
+        WHERE WRAAnalysis_Id='{analysis_id}';
+    """)
+    if not ok_sql:
+        raise RuntimeError(f"计算限功率开关失败: {err or out}")
+
     print(f"[+] 抽查库就绪: {COPY_DB}（temp={temp_dir}）")
-    print("    D1_ROUGH_SITE / D4_WX_TIM / D5_WX_TI / 综合1 两条限功率规则")
+    print("    D1_ROUGH_SITE / D4_WX_TIM / D5_WX_TI / 综合1 两条限功率规则（已开计算限功率）")
 
 
 def drop() -> None:
