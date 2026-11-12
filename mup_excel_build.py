@@ -314,7 +314,7 @@ MAPPING_COLUMNS = {
 
 CFD_COLUMNS = {
     "site": _col("str"), "case": _col("str"),
-    "directions": _col("str", note="如 0,22.5,45（或留空 + climatology 自动解析）"),
+    "directions": _col("str", note="如 0,22,45（整数；写者只收 list[int]，小数会被拒。或留空 + climatology 自动解析）"),
     "climatology": _col("str", note="气象对象名（不在 weather sheet 时只告警，接口自会兜底）"),
     "stability": _col("int", note="0-9，越界只告警（判据不在接口 argparse 面）"),
     "convergence-threshold": _col("str"), "min-h-res": _col("str"), "min-v-res": _col("str"),

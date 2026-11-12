@@ -246,7 +246,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `site` / `case` | str | | |
-| `directions` | str | | 如 `0,22.5,45`；留空 + `climatology` 自动解析 |
+| `directions` | str | | 如 `0,22,45`（整数；写者只收 `list[int]`，小数会被拒）；留空 + `climatology` 自动解析 |
 | `climatology` | str | | 气象对象名 |
 | `stability` | int | | 0–9，越界只告警 |
 | `convergence-threshold` / `min-h-res` / `min-v-res` / `exp-coef-h` / `iterations` / `threads` / `convergence-monitoring` | str | | |
