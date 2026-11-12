@@ -4,7 +4,8 @@
 对应 docs/09-规范与手册/综合写者三态与多塔.md §6.3：WT_Launcher.parse_synthesis_advanced_mapping
 把输入解析成写者 SynthesisSpec 的关键字实参；整体留空 = 全不传（继承写者语义）；
 非法格式 ValueError（GUI 在 spec.validate() 之前弹 showerror，不进写库路径）。
-只测模块级解析函数，不自动化 GUI 对话框（对话框流程已做静态验证）。
+2026-11-13 整改起另测「新建方式 → kwargs」纯函数 build_synthesis_spec_kwargs
+（克隆不带映射、seed 带映射与参考气象、重复段键拒绝）；GUI 对话框只做桩验证，不自动化。
 """
 import os
 import sys
@@ -57,3 +58,100 @@ def test_kwargs_fit_writer_signature():
 def test_parse_illegal_format_raises(bad):
     with pytest.raises(ValueError):
         WT_Launcher.parse_synthesis_advanced_mapping(bad)
+
+
+# --- P2-1（2026-11-13）：同一映射键出现第二次即拒（不允许后写覆盖先写） --------
+
+@pytest.mark.parametrize("dup", [
+    "element-types=W1=WT_A | element-types=W2=WT_B",   # 审核报告原始触发样本
+    "temporal-elements=M1 | temporal-elements=M2",
+    "element-climatology=M1=M1_80m | element-climatology=M2=M2_80m",
+])
+def test_duplicate_segment_key_raises(dup):
+    with pytest.raises(ValueError, match="重复的映射键"):
+        WT_Launcher.parse_synthesis_advanced_mapping(dup)
+
+
+# --- P1-1（2026-11-13）：新建方式 + 输入 → SynthesisSpec 关键字实参（纯函数） ----
+
+def test_clone_mode_kwargs_carry_only_clone_from():
+    """克隆通道：只传 clone_from；不询问也不转发任何 seed-only 输入。"""
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "clone", clone_from=" 综合5 ")
+    assert kwargs == {"clone_from": "综合5"}
+    assert not (set(kwargs) & WT_Launcher.SYNTHESIS_MAPPING_KWARGS)
+    # 空克隆源 = 写者自动选源，键保留、值由写者归一成 None
+    assert WT_Launcher.build_synthesis_spec_kwargs("clone") == {"clone_from": ""}
+
+
+@pytest.mark.parametrize("seed_only", [
+    {"reference_climatology": "testMESO"},
+    {"reference_element": "M1"},
+    {"height_text": "80"},
+    {"mapping_text": "element-types=W1=WT_A"},
+])
+def test_clone_mode_rejects_seed_only_inputs(seed_only):
+    """克隆分支带任何 seed-only 输入即 ValueError（写者在克隆路径会 INPUT 拒，提前拦）。"""
+    with pytest.raises(ValueError, match="克隆通道不支持"):
+        WT_Launcher.build_synthesis_spec_kwargs("clone", **seed_only)
+
+
+def test_seed_mode_kwargs_full_shape():
+    """seed 通道：seed=True + 必填参考气象 + 可选参考塔元素/高度 + 高级映射。"""
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed",
+        reference_climatology=" testMESO ",
+        reference_element=" M1 ",
+        height_text="80",
+        mapping_text="element-types=W1=WT_A;W2=WT_B | temporal-elements=M1")
+    assert kwargs["seed"] is True
+    assert kwargs["reference_climatology"] == "testMESO"
+    assert kwargs["reference_element"] == "M1"
+    assert kwargs["height"] == 80.0
+    assert kwargs["element_type"] == ["W1=WT_A", "W2=WT_B"]
+    assert kwargs["temporal_element"] == ["M1"]
+
+
+def test_seed_mode_minimal_kwargs_omit_optionals():
+    """可选输入留空 = 相关键不出现（height 交给写者判定，不发明默认值）。"""
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed", reference_climatology="testMESO")
+    assert kwargs == {"seed": True, "reference_climatology": "testMESO"}
+
+
+def test_seed_mode_requires_reference_climatology():
+    with pytest.raises(ValueError, match="参考气象"):
+        WT_Launcher.build_synthesis_spec_kwargs("seed")
+
+
+@pytest.mark.parametrize("bad_height", ["abc", "80米"])
+def test_seed_mode_height_must_be_numeric(bad_height):
+    """高度非数值在这里拦下（写者 float 的报错不可读）；负数留给写者 validate 判。"""
+    with pytest.raises(ValueError, match="气象高度"):
+        WT_Launcher.build_synthesis_spec_kwargs(
+            "seed", reference_climatology="testMESO", height_text=bad_height)
+
+
+def test_seed_mode_mapping_format_errors_surface():
+    with pytest.raises(ValueError):
+        WT_Launcher.build_synthesis_spec_kwargs(
+            "seed", reference_climatology="testMESO",
+            mapping_text="element-types=W1=WT_A | element-types=W1=WT_B")  # 重复段键
+
+
+def test_unknown_mode_raises():
+    with pytest.raises(ValueError, match="新建方式"):
+        WT_Launcher.build_synthesis_spec_kwargs("3")
+
+
+def test_seed_kwargs_fit_writer_signature_and_validate_clean():
+    """seed 关键字实参必须能直接塞进写者 SynthesisSpec 且 validate() 零 issue
+    （temporal-element 未配 --compute-temporal 会报 issue，本样例不带 temporal）。"""
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed", reference_climatology="testMESO", height_text="80",
+        mapping_text="element-types=W1=WT_A;W2=WT_B")
+    spec = msi.SynthesisSpec(site="DEMO", case="WT", name="seed样例", **kwargs)
+    assert spec.seed is True
+    assert spec.clone_from is None  # seed 不克隆（--seed 与 --clone-from 互斥由写者判）
+    assert spec.reference_climatology == "testMESO"
+    assert spec.validate() == []

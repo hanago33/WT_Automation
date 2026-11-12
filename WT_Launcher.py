@@ -416,8 +416,10 @@ def parse_synthesis_advanced_mapping(text):
       element-types=W1=WT_A;W2=WT_B | element-climatology=M1=M1_80m | temporal-elements=W1;W2
     整体留空 → {}（全部不传：未填 = 继承写者语义，不为新增参数发明默认值）。
     拆分后按原文本顺序保留；element-use-turbulence 的 true/false 保留原样文本，
-    由写者解释。空段 / 缺 = / 拆分后空项 / 未知键 → ValueError（GUI 在 spec.validate()
-    之前弹出该错误，不进入写库路径）。
+    由写者解释。空段 / 缺 = / 拆分后空项 / 未知键 / 同一键出现第二次 →
+    ValueError（GUI 在 spec.validate() 之前弹出该错误，不进入写库路径）。
+    重复键拒绝与写者 _parse_seed_pairs 的「不允许后写覆盖先写」口径一致
+    （2026-11-13 P2-1）：Excel 通道同形输入会发两个 flag 由写者拒绝，这里提前同口径拦。
     """
     if text is None or not text.strip():
         return {}
@@ -434,10 +436,61 @@ def parse_synthesis_advanced_mapping(text):
         if spec_key is None:
             raise ValueError("未知映射键 {!r}（可用：{}）".format(
                 key, "、".join(SYNTHESIS_ADVANCED_MAPPING_KEYS)))
+        if spec_key in kwargs:
+            raise ValueError("重复的映射键 {!r}（同一键出现第二次即拒，"
+                             "不允许后写覆盖先写）".format(key))
         items = [item.strip() for item in value.split(";")]
         if any(not item for item in items):
             raise ValueError("映射段含空项（分号分隔后不能为空）: {!r}".format(segment))
         kwargs[spec_key] = items
+    return kwargs
+
+
+SYNTHESIS_MAPPING_KWARGS = set(SYNTHESIS_ADVANCED_MAPPING_KEYS.values())
+
+
+def build_synthesis_spec_kwargs(mode, *, clone_from="", reference_climatology="",
+                                reference_element="", height_text="",
+                                mapping_text=""):
+    """「新建方式 + GUI 输入」→ SynthesisSpec 其余关键字实参（模块级纯函数，2026-11-13 P1-1）。
+
+    mode="clone"（克隆既有综合）：只传 clone_from（可空 = 写者自动选源）；5 个
+    每塔映射参数在克隆路径会被写者 spec.validate() 以「只在 --seed 下有效」INPUT
+    拒绝，所以克隆分支不询问、也拒绝转发任何 seed-only 输入（非空即 ValueError）。
+    mode="seed"（表单首建）：传 seed=True、必填 reference_climatology（缺失即
+    ValueError）、可选 reference_element 与 height（留空 = 不传，由写者判定：
+    参考气象有多个高度且未显式给高度时会 fail-closed 报「--height 必填」，GUI 把
+    写者错误原样展示），再加「高级映射」解析结果。
+    全部格式错误（缺参考气象 / 高度非数值 / 映射段非法）统一 ValueError，
+    GUI 在 spec.validate() 之前弹 showerror，不进入写库路径。
+    """
+    if mode == "clone":
+        for name, value in (("参考气象", reference_climatology),
+                            ("参考塔元素", reference_element),
+                            ("气象高度", height_text),
+                            ("高级映射", mapping_text)):
+            if value and str(value).strip():
+                raise ValueError(
+                    "克隆通道不支持{}（这些输入只在 seed（表单首建）下有效）：{!r}".format(
+                        name, value))
+        return {"clone_from": (clone_from or "").strip()}
+    if mode != "seed":
+        raise ValueError("未知新建方式 {!r}（只支持 clone / seed）".format(mode))
+    kwargs = {"seed": True}
+    reference_climatology = (reference_climatology or "").strip()
+    if not reference_climatology:
+        raise ValueError("seed 模式必填参考气象（--reference-climatology）")
+    kwargs["reference_climatology"] = reference_climatology
+    reference_element = (reference_element or "").strip()
+    if reference_element:
+        kwargs["reference_element"] = reference_element
+    height_text = (height_text or "").strip()
+    if height_text:
+        try:
+            kwargs["height"] = float(height_text)
+        except ValueError:
+            raise ValueError("气象高度必须是数值（米）: {!r}".format(height_text)) from None
+    kwargs.update(parse_synthesis_advanced_mapping(mapping_text))
     return kwargs
 
 
@@ -8437,6 +8490,9 @@ class LauncherApp:
         与「发送综合计算」GUI 流程并列，不改动原流程文件：
           · 综合对象要承接 CFD 结果扇区，本轮只在 DEMO 站验证过该形状，故默认站点 DEMO，
             改成别的站点需用户再确认一次（多半返回 exit 7 缺前置）；
+          · 新建方式二选一（2026-11-13 P1-1）：克隆既有综合（既有路径，不问高级映射）
+            或表单首建 seed（必填参考气象，可选参考塔元素/高度，高级映射只在 seed 下
+            询问与转发）；两条路径都先过 spec.validate()，不自己判断库内前置条件；
           · EWR（ExtremeWindReference）保真克隆：默认原样克隆源行的两列，
             只有在接口侧的清空开关下才成对写 (NULL, 0)，不会造生产未观测的半清空形状；
           · 只建对象/引用，不提交计算、不产生/删除 vault 产物；不支持 --replace，
@@ -8472,11 +8528,39 @@ class LauncherApp:
             initialvalue="", parent=getattr(self, "root", None))
         if case is None:
             return
-        clone = simpledialog.askstring(
-            label, "克隆源综合（名称/序号/Id；留空 = 自动选元素集与配置一致的那个）：",
-            initialvalue="", parent=getattr(self, "root", None))
-        if clone is None:
+        # 新建方式（2026-11-13 P1-1）：高级映射 5 参数只在 --seed 下有效，写者会把
+        # 克隆 + 非空映射直接 INPUT 拒掉，所以克隆分支不再询问映射；seed 分支补
+        # 参考气象三件套后仍走同一套 spec.validate() 前置拦截与红线文案。
+        mode_text = simpledialog.askstring(
+            label, "新建方式（1=克隆既有综合，2=新建首种子 seed；留空=1）：",
+            initialvalue="1", parent=getattr(self, "root", None))
+        if mode_text is None:
             return
+        mode = mode_text.strip() or "1"
+        if mode not in ("1", "2"):
+            self._datalayer_dlg("showerror", label,
+                                "新建方式只接受 1（克隆）或 2（seed）：{!r}".format(mode_text))
+            return
+        seed_inputs = {}
+        clone = ""
+        if mode == "1":
+            clone = simpledialog.askstring(
+                label, "克隆源综合（名称/序号/Id；留空 = 自动选元素集与配置一致的那个）：",
+                initialvalue="", parent=getattr(self, "root", None))
+            if clone is None:
+                return
+        else:
+            for prompt, key, initial in (
+                    ("参考气象（名称/Id；seed 必填）：", "reference_climatology", ""),
+                    ("参考塔元素（名称/Id，可留空）：", "reference_element", ""),
+                    ("气象高度（米，可留空；参考气象有多个高度且留空时由写者报错）：",
+                     "height_text", "")):
+                value = simpledialog.askstring(
+                    label, prompt, initialvalue=initial,
+                    parent=getattr(self, "root", None))
+                if value is None:
+                    return
+                seed_inputs[key] = value
         configuration = simpledialog.askstring(
             label, "风机配置名（dbo.Configurations.Name）：",
             initialvalue=mup_synthesis_import.DEFAULT_CONFIGURATION,
@@ -8488,26 +8572,34 @@ class LauncherApp:
             initialvalue="", parent=getattr(self, "root", None))
         if name is None:
             return
-        mapping_text = simpledialog.askstring(
-            label, "高级映射（可留空；映射段之间用 | 分隔）：\n"
-                   "element-types=W1=WT_A;W2=WT_B\n"
-                   "| element-climatology=塔=气象名\n"
-                   "| element-height=塔=米\n"
-                   "| element-use-turbulence=塔=true 或 false\n"
-                   "| temporal-elements=塔1;塔2",
-            initialvalue="", parent=getattr(self, "root", None))
-        if mapping_text is None:
-            return
+        mapping_text = ""
+        if mode == "2":
+            mapping_text = simpledialog.askstring(
+                label, "高级映射（可留空；映射段之间用 | 分隔，只在 seed 下生效）：\n"
+                       "element-types=W1=WT_A;W2=WT_B\n"
+                       "| element-climatology=塔=气象名\n"
+                       "| element-height=塔=米\n"
+                       "| element-use-turbulence=塔=true 或 false\n"
+                       "| temporal-elements=塔1;塔2",
+                initialvalue="", parent=getattr(self, "root", None))
+            if mapping_text is None:
+                return
         try:
-            mapping_kwargs = parse_synthesis_advanced_mapping(mapping_text)
+            spec_kwargs = build_synthesis_spec_kwargs(
+                "clone" if mode == "1" else "seed",
+                clone_from=clone,
+                reference_climatology=seed_inputs.get("reference_climatology", ""),
+                reference_element=seed_inputs.get("reference_element", ""),
+                height_text=seed_inputs.get("height_text", ""),
+                mapping_text=mapping_text)
         except ValueError as exc:
             self._datalayer_dlg("showerror", label,
-                                "高级映射格式不合法（不会写库）：\n{}".format(exc))
+                                "输入不合法（不会写库）：\n{}".format(exc))
             return
         spec = mup_synthesis_import.SynthesisSpec(
-            site=site, case=case, name=name, clone_from=clone,
+            site=site, case=case, name=name,
             configuration=configuration.strip() or mup_synthesis_import.DEFAULT_CONFIGURATION,
-            **mapping_kwargs)
+            **spec_kwargs)
         issues = spec.validate()
         if issues:
             self._datalayer_dlg(
@@ -8516,12 +8608,25 @@ class LauncherApp:
                 "\n".join("{}：{}".format(i.code, i.message) for i in issues))
             return
         mapping_echo = ""
-        if mapping_kwargs:
-            mapping_echo = "\n\n高级映射（传给写者）：\n" + "\n".join(
-                "  {}: {}".format(key, ";".join(value))
-                for key, value in mapping_kwargs.items())
-        if not self._datalayer_dlg(
-                "askyesno", label,
+        if spec.seed:
+            echo_rows = ["  {}: {}".format(key, ";".join(spec_kwargs[key]))
+                         for key in spec_kwargs if key in SYNTHESIS_MAPPING_KWARGS]
+            if echo_rows:
+                mapping_echo = "\n\n高级映射（传给写者）：\n" + "\n".join(echo_rows)
+        if spec.seed:
+            confirm_text = (
+                "将向副本库 {} 新建综合对象（表单首建 seed）：\n"
+                "站点 {} / 工况 {} / 配置 {}\n"
+                "参考气象 {} / 名称 {}{}\n\n"
+                "红线：只建综合对象与 CFD 扇区引用；seed 走表单首建"
+                "（不克隆源综合、不提交计算、不产生/删除 vault 产物、不启动 MUP）；"
+                "不支持 --replace，同名/同序号一律拒。\n"
+                "前置：站点需已有带结果的 CFD，否则 exit 7。\n继续？".format(
+                    db, site, case.strip() or "（单工况自动取）",
+                    spec.configuration, spec.reference_climatology,
+                    name.strip() or "综合{max+1}", mapping_echo))
+        else:
+            confirm_text = (
                 "将向副本库 {} 新建综合对象：\n站点 {} / 工况 {} / 配置 {}\n"
                 "克隆源 {} / 名称 {}{}\n\n"
                 "红线：只建综合对象与 CFD 扇区引用，绝不提交计算、不产生/删除 vault 产物、"
@@ -8529,7 +8634,8 @@ class LauncherApp:
                 "前置：站点需已有带结果的 CFD，否则 exit 7。\n继续？".format(
                     db, site, case.strip() or "（单工况自动取）",
                     spec.configuration, clone.strip() or "（自动选）",
-                    name.strip() or "综合{max+1}", mapping_echo)):
+                    name.strip() or "综合{max+1}", mapping_echo))
+        if not self._datalayer_dlg("askyesno", label, confirm_text):
             return
 
         def _call(out_dir):
