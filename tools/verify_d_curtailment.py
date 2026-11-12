@@ -62,8 +62,11 @@ def run_verify() -> dict:
         print(f"[+] 副本库就绪: {msg}")
 
         # 1. 查询综合1与风机总数
+        # 非 ASCII 名必须走 _sql_text（hex 通道）：N'中文' 直写会被 sqlcmd stdin
+        # 按控制台代码页改写，按名查询永远对不上库内真名。
         analyses = mw._query_rows(
-            COPY_DB, "SELECT Id FROM dbo.WRAAnalysis WHERE Name=N'综合1';"
+            COPY_DB,
+            "SELECT Id FROM dbo.WRAAnalysis WHERE Name={};".format(mw._sql_text("综合1")),
         )
         if not analyses or not analyses[0]:
             raise RuntimeError("副本库中未找到 综合1")
@@ -251,7 +254,7 @@ def run_verify() -> dict:
             COPY_DB,
             f"SELECT COUNT(*) FROM dbo.WRAAnalysisElementsWT_CurtailmentConstraints j "
             f"JOIN dbo.CurtailmentConstraints c ON c.Id=j.CurtailmentConstraints_Id "
-            f"WHERE c.Name=N'全场限功率_EMPTY_BIND';",
+            f"WHERE c.Name={mw._sql_text('全场限功率_EMPTY_BIND')};",
         )
         r3_bound = int(r3_bound_rows[0][0])
         print(f"[+] bind 留空绑定行数: {r3_bound}, bind=all 绑定行数: {r2_bound}")

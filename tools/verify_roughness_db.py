@@ -150,12 +150,25 @@ def main() -> int:
     print(f"5. 验证三处数据库写入事实...")
     copy_baseline_after = query_baseline(COPY_DB)
 
-    # 断言 1: EnvironmentData 的 MTDSiteRoughnessDataWithDatabase 行数 +1
+    # 断言 1: 目标站点下恰好 1 行 MTDSiteRoughnessDataWithDatabase
+    # （按站点精确定位；全局 +1 只作旁证，避免将来别的步骤写同类行时计数互相掩盖）
     rough_count_after = copy_baseline_after.get("MTDSiteRoughnessDataWithDatabase", 0)
     assert rough_count_after == rough_count_before + 1, (
-        f"断言 1 失败: MTDSiteRoughnessDataWithDatabase 行数期望 {rough_count_before + 1}，实际 {rough_count_after}"
+        f"断言 1a 失败: MTDSiteRoughnessDataWithDatabase 全局计数期望 {rough_count_before + 1}，"
+        f"实际 {rough_count_after}"
     )
-    print(f"   [OK] 断言 1 通过: EnvironmentData.MTDSiteRoughnessDataWithDatabase 由 {rough_count_before} 增至 {rough_count_after} (+1)")
+    scoped_rough = mw._query_rows(
+        COPY_DB,
+        "SELECT COUNT(*) FROM dbo.EnvironmentData e "
+        "JOIN dbo.Sites s ON s.Id=e.Parent_Id "
+        "WHERE s.Name='D1_ROUGH_SITE' AND e.Discriminator='MTDSiteRoughnessDataWithDatabase';"
+    )
+    scoped_rough_count = int(scoped_rough[0][0]) if scoped_rough else -1
+    assert scoped_rough_count == 1, (
+        f"断言 1b 失败: 目标站点 D1_ROUGH_SITE 下的粗糙度行数期望 1，实际 {scoped_rough_count}"
+    )
+    print(f"   [OK] 断言 1 通过: 目标站点下恰好 1 行 MTDSiteRoughnessDataWithDatabase"
+          f"（全局 {rough_count_before}→{rough_count_after}）")
 
     # 断言 2: DataSource.TopographyStream_Id 指向所选 OGC 流
     ds_rows = mw._query_rows(
@@ -190,7 +203,14 @@ def main() -> int:
         "WHERE s.Name='D1_ROUGH_SITE';"
     )
     assert case_link_rows and len(case_link_rows) == 1, f"断言 3 失败: 目标 Case 关联缺失: {case_link_rows}"
-    print(f"   [OK] 断言 3 通过: Case_EnvironmentDatas 关联行数由 {case_env_count_before} 增至 {case_env_count_after} (+1)")
+    linked_case, linked_discriminator = case_link_rows[0][0], case_link_rows[0][1]
+    assert linked_case == "WT", f"断言 3 失败: 关联 Case 期望 'WT'，实际 {linked_case!r}"
+    assert linked_discriminator == "MTDSiteRoughnessDataWithDatabase", (
+        f"断言 3 失败: 关联 EnvironmentData 判别值期望 MTDSiteRoughnessDataWithDatabase，"
+        f"实际 {linked_discriminator!r}"
+    )
+    print(f"   [OK] 断言 3 通过: Case 'WT' 关联且判别值为 MTDSiteRoughnessDataWithDatabase"
+          f"（Case_EnvironmentDatas 全局 {case_env_count_before}→{case_env_count_after}）")
 
     # 6. 删除副本库
     print(f"6. 清理并 DROP 副本库 {COPY_DB}...")
