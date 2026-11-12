@@ -1613,6 +1613,13 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         return mw.ImportResult(False, mw.ImportCode.INPUT,
                                f"克隆源 {source['name']} 没有气象配置链接行（fail-closed）")
     src_cc_ids = [r[0] for r in link_rows]
+    if len(set(src_cc_ids)) != len(src_cc_ids):
+        # P2-5：重复链接行（同一配置被连两次）会在事务内撞主键，错误信息指向 SQL 约束
+        # 而不是「源数据重复」。先于 INSERT fail-closed 并说清是源数据问题。
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"克隆源 {source['name']} 的气象配置链接行重复：{len(src_cc_ids)} 行指向 "
+            f"{len(set(src_cc_ids))} 个配置（fail-closed，未写库）")
     ref_hits = [r[0] for r in link_rows if _bool_token(r[1])]
     if len(ref_hits) != 1:
         return mw.ImportResult(
@@ -1844,6 +1851,20 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         if err:
             return err
         lit["Id"] = _lit(new_cc_ids[src_cc])
+        # P2-4：源行关键列为 NULL 时不能静默克隆 NULL（新综合会变成不可用对象，
+        # 而写后校验的 NULL==NULL 还会通过）。只守两处具名缺口：
+        #   ① 任意塔行的 Climatology_Id；② 参考塔行的 SelectedHeight。
+        if str(lit.get("Climatology_Id", "")).strip().upper() == "NULL":
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的气象配置行 {src_cc} 的 Climatology_Id 为 NULL"
+                "（源数据不完整，fail-closed，未写库）")
+        if (src_cc == src_ref_cc_id
+                and str(lit.get("SelectedHeight", "")).strip().upper() == "NULL"):
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的参考气象配置行 {src_cc} 的 SelectedHeight 为 NULL"
+                "（源数据不完整；可用 --height 显式给值，fail-closed，未写库）")
         cc_lits.append((src_cc, lit))
         if src_cc == src_ref_cc_id:
             ref_cc_lit = lit
@@ -2892,8 +2913,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         weibull_method_mapping=2 if spec.weibull_method_mapping is None else spec.weibull_method_mapping,
         weibull_method_points=3 if spec.weibull_method_points is None else spec.weibull_method_points,
         param=spec.param,
+        element_type=list(spec.element_type),
     )
     plan_spec.param_overrides = dict(spec.param_overrides)
+    # P2-2：元素→机型映射冻结在 plan 上（下游从 plan 读，不解析 SQL）。
+    plan_spec.element_type_map = dict(spec.element_type_map)
 
     plan = WritePlan(
         spec=plan_spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,

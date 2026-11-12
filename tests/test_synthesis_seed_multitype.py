@@ -28,10 +28,12 @@ from tests.test_synthesis_import_seed import (
 
 WT_A = "wt-aaaa-0000-0000-0000-000000000001"
 WT_B = "wt-bbbb-0000-0000-0000-000000000002"
-CERT_A = "cert-a", "des-a", "pow-a", "thr-a"
-CERT_B = "cert-b", "des-b", "pow-b", "thr-b"
+# 机型子对象四元组（certification / design / power 曲线集 / thrust 曲线集），
+# 不是单个「认证 Id」——命名按内容取，避免把 4 元组误读成一个 Id。
+WT_SUB_A = ("cert-a", "des-a", "pow-a", "thr-a")
+WT_SUB_B = ("cert-b", "des-b", "pow-b", "thr-b")
 WT_REF = {WT_ID: (CERT_ID, DESIGN_ID, POWER_ID, THRUST_ID),
-          WT_A: CERT_A, WT_B: CERT_B}
+          WT_A: WT_SUB_A, WT_B: WT_SUB_B}
 WT_NAMES = {WT_ID: "WT-test", WT_A: "WTG-A", WT_B: "WTG-B"}
 
 

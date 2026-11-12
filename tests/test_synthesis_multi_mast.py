@@ -250,6 +250,40 @@ class TestMultiMastClone(unittest.TestCase):
             self.assertIn(new_id, plan.rollback_sql)
         self.assertIn("DELETE FROM dbo.WRAAnalysis_ClimatologyConfiguration", plan.rollback_sql)
 
+    def test_duplicate_source_link_rows_fail_closed(self):
+        """P2-5：源链接行重复 -> 先于 INSERT fail-closed（不是撞主键的 DB_WRITE）。"""
+        link_rows = [[CC_A, "1"], [CC_A, "0"], [CC_B, "0"]]
+        cc_rows = [_cc_row(CC_A, "101", "1", "80.0", element=EL_A),
+                   _cc_row(CC_B, "102", "0", "60.0", element=EL_B)]
+        result = _build(link_rows=link_rows, cc_rows=cc_rows)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("链接行重复", result.message)
+        self.assertIn("3 行指向 2 个配置", result.message)
+
+    def test_source_row_with_null_climatology_fails_closed(self):
+        """P2-4：源气象行 Climatology_Id 为 NULL -> fail-closed，不静默克隆 NULL。"""
+        cc_rows = [_cc_row(CC_A, "101", "1", "80.0", clim="NULL", element=EL_A),
+                   _cc_row(CC_B, "102", "0", "60.0", element=EL_B)]
+        link_rows = [[CC_A, "1"], [CC_B, "0"]]
+        result = _build(link_rows=link_rows, cc_rows=cc_rows)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("Climatology_Id 为 NULL", result.message)
+
+    def test_reference_row_with_null_height_fails_closed(self):
+        """P2-4：参考行 SelectedHeight 为 NULL -> fail-closed（--height 可解）。"""
+        cc_rows = [_cc_row(CC_A, "101", "1", "NULL", element=EL_A),
+                   _cc_row(CC_B, "102", "0", "60.0", element=EL_B)]
+        link_rows = [[CC_A, "1"], [CC_B, "0"]]
+        result = _build(link_rows=link_rows, cc_rows=cc_rows)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("SelectedHeight 为 NULL", result.message)
+
+        ok = _build(link_rows=link_rows, cc_rows=cc_rows, height=80.0)
+        self.assertTrue(ok.ok, ok.message)
+
     def test_source_reference_outside_links_fails_closed(self):
         """源引用不在链接行集合内（命中 0 行）-> fail-closed 并点名。"""
         link_rows = [[CC_A, "0"], [CC_B, "0"]]
