@@ -28,6 +28,13 @@
       参考点/气象参考      -> WRAAnalysisClimatologyConfiguration(Element_Id, Climatology_Id,
                              SelectedHeight, UseTurbulence) + WRAAnalysis.ReferenceClimatology_Id
                              指向该行；多塔从属行同表追加（金样单塔）
+  · 多测风塔克隆（P1-3 克隆侧，2026-11-12）：克隆源有 N 行
+    WRAAnalysis_ClimatologyConfiguration 时逐行克隆（各新 Id、各写一行链接），
+    WRAAnalysis.ReferenceClimatology_Id 映射到**源实际引用的那一行**的新 Id；
+    源引用不在链接行集合内（0 行或多行命中）即 fail-closed 并点名行数。
+    `--use-turbulence` / `--height` 属于「参考点/气象参考」表单区，只作用于参考行；
+    从属塔行原样继承各自源值。写后校验按「新 Id ↔ 源 Id」成对比五列。
+    seed 路径仍只建 1 行气象配置（多塔 seed 见下方取证说明）。
       空气密度/海拔       -> WRAAnalysisParameters.Climatology_ReferenceAirDensity /
                              Climatology_ReferenceAirDensityAltitude
       分离区输出          -> WRAAnalysisParameters.Global_SectorStep（22.5）
@@ -960,6 +967,11 @@ class WritePlan:
     configuration_name: str = ""
     # 克隆路径：新/源曲线集合 Id 成对保存，供写后校验逐对比曲线行数。
     wtt_copy_pairs: list = field(default_factory=list)
+    # 克隆路径多塔（P1-3）：全部新气象配置 Id、对应源 Id、以及被 ReferenceClimatology_Id
+    # 引用的那一行源 Id。三者顺序一一对应（climato_config_ids[i] ← climato_source_ids[i]）。
+    climato_config_ids: list = field(default_factory=list)
+    climato_source_ids: list = field(default_factory=list)
+    reference_climatology_source_id: str = ""
 
     def to_dict(self) -> dict:
         d = self.__dict__.copy()
@@ -1400,19 +1412,29 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     ref_anchor = {"Wake_AlphaMax": ref_params[0][0],
                   "SpeedReductionModel": ref_params[0][1],
                   "Weibull_MethodMapping": ref_params[0][2]}
-    # 气象配置：克隆源的链接行（金样每综合恰 1 行）
-    link_rows = _rows(db, "SELECT WRAAnalysisClimatologyConfiguration_Id "
-                          "FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id=" +
-                      _lit(source["id"]) + ";")
-    if len(link_rows) != 1:
+    # 气象配置：克隆源的全部链接行（单塔=1，多塔=N），并标出哪一行被
+    # WRAAnalysis.ReferenceClimatology_Id 引用（参考塔那行）。P1-3：过去这里
+    # 「链接行必须恰 1 行」直接 fail-closed，多塔综合无法克隆。
+    link_rows = _rows(
+        db,
+        "SELECT l.WRAAnalysisClimatologyConfiguration_Id, "
+        "CASE WHEN a.ReferenceClimatology_Id=l.WRAAnalysisClimatologyConfiguration_Id "
+        "THEN 1 ELSE 0 END "
+        "FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+        "JOIN dbo.WRAAnalysis a ON a.Id=l.WRAAnalysis_Id "
+        "WHERE l.WRAAnalysis_Id=" + _lit(source["id"]) +
+        " ORDER BY l.WRAAnalysisClimatologyConfiguration_Id;")
+    if not link_rows:
         return mw.ImportResult(False, mw.ImportCode.INPUT,
-                               f"克隆源 {source['name']} 有 {len(link_rows)} 行气象配置链接"
-                               "（多塔场景未支持，fail-closed；金样单塔=1）")
-    ref_cc_id = link_rows[0][0]
-    ref_cc, err = _clone_literals_result(db, "WRAAnalysisClimatologyConfiguration",
-                                         T_CLIMATO_CONFIG, "Id=" + _lit(ref_cc_id), {})
-    if err:
-        return err
+                               f"克隆源 {source['name']} 没有气象配置链接行（fail-closed）")
+    src_cc_ids = [r[0] for r in link_rows]
+    ref_hits = [r[0] for r in link_rows if _bool_token(r[1])]
+    if len(ref_hits) != 1:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"克隆源 {source['name']} 的 ReferenceClimatology_Id 不在其 "
+            f"{len(src_cc_ids)} 行气象配置链接内（命中 {len(ref_hits)} 行，fail-closed）")
+    src_ref_cc_id = ref_hits[0]
     ref_lp_rows = _rows(db, "SELECT Id FROM dbo.WRAAnalysisLargeParkConfiguration "
                             "WHERE WRAAnalysis_Id=" + _lit(source["id"]) + ";")
     if len(ref_lp_rows) != 1:
@@ -1459,7 +1481,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     analysis_id = str(uuid.uuid4())
     a_lit, cc_link_a = _lit(analysis_id), _lit(analysis_id)
     co_id = str(uuid.uuid4())
-    cc_id = str(uuid.uuid4())
+    # 每个源气象配置行一个新 Id；参考行的新 Id 就是 WRAAnalysis.ReferenceClimatology_Id。
+    new_cc_ids = {src: str(uuid.uuid4()) for src in src_cc_ids}
+    cc_id = new_cc_ids[src_ref_cc_id]
     param_id = str(uuid.uuid4())
     lp_id = str(uuid.uuid4())
     outputs_id = str(uuid.uuid4())
@@ -1609,19 +1633,29 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     effective_compute_curtailment = _bool_token(params_lit["Global_ComputeCurtailment"])
     effective_compute_temporal = _bool_token(params_lit["Global_ComputeTemporalSynthesis"])
 
-    cc_overrides = {"Id": _lit(cc_id)}
-    if spec.use_turbulence is not None:
-        cc_overrides["UseTurbulence"] = _num(int(spec.use_turbulence))
-    if spec.height is not None:
-        cc_overrides["SelectedHeight"] = _num(spec.height)
-    cc_lit, err = _clone_literals_result(db, "WRAAnalysisClimatologyConfiguration",
-                                         T_CLIMATO_CONFIG, "Id=" + _lit(ref_cc_id), cc_overrides)
-    if err:
-        return err
-    cc_lit["Id"] = _lit(cc_id)
-    effective_use_turbulence = _bool_token(cc_lit["UseTurbulence"])
-    effective_height = (float(cc_lit["SelectedHeight"])
-                        if cc_lit.get("SelectedHeight") not in (None, "NULL") else None)
+    # 逐行克隆全部气象配置（P1-3 多塔）。`--use-turbulence` / `--height` 属于「参考点/
+    # 气象参考」表单区，只作用于**被 WRAAnalysis.ReferenceClimatology_Id 引用的那一行**；
+    # 其余塔行原样继承各自的源值（不因主塔设置而改写从属塔）。
+    cc_lits: list[tuple[str, dict[str, str]]] = []
+    ref_cc_lit: Optional[dict[str, str]] = None
+    for src_cc in src_cc_ids:
+        cc_overrides = {"Id": _lit(new_cc_ids[src_cc])}
+        if src_cc == src_ref_cc_id:
+            if spec.use_turbulence is not None:
+                cc_overrides["UseTurbulence"] = _num(int(spec.use_turbulence))
+            if spec.height is not None:
+                cc_overrides["SelectedHeight"] = _num(spec.height)
+        lit, err = _clone_literals_result(db, "WRAAnalysisClimatologyConfiguration",
+                                          T_CLIMATO_CONFIG, "Id=" + _lit(src_cc), cc_overrides)
+        if err:
+            return err
+        lit["Id"] = _lit(new_cc_ids[src_cc])
+        cc_lits.append((src_cc, lit))
+        if src_cc == src_ref_cc_id:
+            ref_cc_lit = lit
+    assert ref_cc_lit is not None
+    effective_use_turbulence = _bool_token(ref_cc_lit["UseTurbulence"])
+    effective_height = _float_token(ref_cc_lit.get("SelectedHeight"))
 
     # 侧审 S-P1-1：默认原样克隆源行 ExtremeWindReference_Id（含 NULL/NOT NULL），
     # 需清空走 --clear-extreme-wind-reference；不再静默置 NULL。
@@ -1659,11 +1693,14 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     rollback: list[str] = []
 
     stmts.append(_insert("ComputationObject", co_lit))
-    stmts.append(_insert("WRAAnalysisClimatologyConfiguration", cc_lit))
+    for _src_cc, cc_lit in cc_lits:
+        stmts.append(_insert("WRAAnalysisClimatologyConfiguration", cc_lit))
     stmts.append(_insert("WRAAnalysis", wra_lit))
-    stmts.append(_insert("WRAAnalysis_ClimatologyConfiguration",
-                         {"WRAAnalysis_Id": a_lit,
-                          "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
+    for src_cc, _lit_row in cc_lits:
+        stmts.append(_insert("WRAAnalysis_ClimatologyConfiguration",
+                             {"WRAAnalysis_Id": a_lit,
+                              "WRAAnalysisClimatologyConfiguration_Id":
+                                  _lit(new_cc_ids[src_cc])}))
     stmts.append(_insert("WRAAnalysisParameters", params_lit))
     # 状态输出行：初始置 ExecutionStatus=0 (Ready / 未运行)，避免 GUI 载入强转枚举时因 NULL 抛错
     stmts.append(_insert("WROutputs", {
@@ -1732,7 +1769,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         f"DELETE FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis WHERE Id={a_lit};",
-        f"DELETE FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id={_lit(cc_id)};",
+        # 全部新配置行（单塔 1 行、多塔 N 行）一起删
+        "DELETE FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN ("
+        + ",".join(_lit(i) for i in new_cc_ids.values()) + ");",
         f"DELETE FROM dbo.ComputationObject WHERE Id={_lit(co_id)};",
     ])
 
@@ -1804,7 +1843,10 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
             "reference_param_wake": ref_anchor,
         },
         sql=sql, rollback_sql=rollback_sql,
-        wt_type_count=len(wtt_rows), wtt_copy_pairs=wtt_copy_pairs)
+        wt_type_count=len(wtt_rows), wtt_copy_pairs=wtt_copy_pairs,
+        climato_config_ids=list(new_cc_ids.values()),
+        climato_source_ids=list(src_cc_ids),
+        reference_climatology_source_id=src_ref_cc_id)
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -2440,6 +2482,9 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
     a = _lit(plan.analysis_id)
     checks: dict[str, bool] = {}
     try:
+        # 气象配置可能是 1 行（单塔）或 N 行（多塔）：两者都按「全部新 Id」计数。
+        cc_ids = list(plan.climato_config_ids) or [plan.climato_config_id]
+        cc_id_lits = ",".join(_lit(i) for i in cc_ids)
         counts = _rows(db, (
             "SELECT "
             f"(SELECT COUNT(*) FROM dbo.ComputationObject WHERE Id={_lit(plan.computation_object_id)}"
@@ -2449,9 +2494,9 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             f" AND ReferenceClimatology_Id={_lit(plan.climato_config_id)}"
             f" AND ComputationObject_Id={_lit(plan.computation_object_id)}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}),"
-            f"(SELECT COUNT(*) FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id={_lit(plan.climato_config_id)}),"
+            f"(SELECT COUNT(*) FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN ({cc_id_lits})),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id={a}"
-            f" AND WRAAnalysisClimatologyConfiguration_Id={_lit(plan.climato_config_id)}),"
+            f" AND WRAAnalysisClimatologyConfiguration_Id IN ({cc_id_lits})),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisComputationPointConfidenceMethod"
             f" WHERE WRAAnalysisElement_Id IN (SELECT Id FROM dbo.WRAAnalysisElements"
@@ -2462,7 +2507,8 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             f"(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a} "
             "AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL),"
             f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a});"))
-        expected = [1, 1, 1, 1, 1, plan.element_count, plan.cpm_insert_count,
+        n_cc = len(cc_ids)
+        expected = [1, 1, 1, n_cc, n_cc, plan.element_count, plan.cpm_insert_count,
                     plan.cfd_count, 1, 1 if plan.temporal else 0,
                     1, plan.wt_type_count]
         got = [int(v) for v in counts[0]]
@@ -2552,23 +2598,69 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             " AND s.Element_Id=e.Element_Id AND s.Discriminator=e.Discriminator);"))
         checks["elements_match_source"] = int(el_ok[0][0]) == plan.element_count
 
-        # 气象配置逐列（覆盖项 + 源项）
-        cc = _rows(db, (
-            "SELECT UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, ComputationId "
-            "FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id=" +
-            _lit(plan.climato_config_id) + ";"))
-        cc_src = _rows(db, (
-            "SELECT UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, ComputationId "
-            "FROM dbo.WRAAnalysisClimatologyConfiguration "
-            "WHERE Id=(SELECT WRAAnalysisClimatologyConfiguration_Id "
-            "FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id=" +
-            _lit(plan.clone_from_id) + ");"))
-        checks["climato_config"] = bool(cc and cc_src and
-                                        cc[0][2] == cc_src[0][2] and cc[0][3] == cc_src[0][3]
-                                        and cc[0][4] == cc_src[0][4]
-                                        and int(cc[0][0]) == int(bool(plan.spec.use_turbulence))
-                                        and (plan.spec.height is not None
-                                             or cc[0][1] == cc_src[0][1]))
+        # 气象配置逐行逐列（多塔 P1-3：新→源 Id 成对比较）。
+        #   · 参考行：Climatology_Id/Element_Id/ComputationId 沿用源；UseTurbulence 与
+        #     SelectedHeight 用有效值（表单覆盖后的值，未覆盖即源值）。
+        #   · 其余塔行：五列全部与各自的源行一致（主塔设置不改写从属塔）。
+        cc_rows = _rows(db, (
+            "SELECT Id, UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, ComputationId "
+            "FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN (" +
+            cc_id_lits + ");"))
+        cc_src_rows = _rows(db, (
+            "SELECT c.Id, c.UseTurbulence, c.SelectedHeight, c.Climatology_Id, c.Element_Id, "
+            "c.ComputationId FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+            "JOIN dbo.WRAAnalysisClimatologyConfiguration c "
+            "ON c.Id=l.WRAAnalysisClimatologyConfiguration_Id WHERE l.WRAAnalysis_Id=" +
+            _lit(plan.clone_from_id) + ";"))
+        checks["climato_config"] = bool(cc_rows and cc_src_rows)
+        if checks["climato_config"]:
+            if plan.climato_config_ids:
+                # 多塔：按 Id 精确配对，不能只比行数
+                checks["climato_config"] = bool(
+                    len(cc_rows) == len(plan.climato_config_ids) == len(cc_src_rows))
+                new_by_id = {r[0]: r for r in cc_rows}
+                src_by_id = {r[0]: r for r in cc_src_rows}
+                for new_id, src_id in zip(plan.climato_config_ids, plan.climato_source_ids):
+                    n_row, s_row = new_by_id.get(new_id), src_by_id.get(src_id)
+                    if n_row is None or s_row is None:
+                        checks["climato_config"] = False
+                        break
+                    # Climatology_Id / Element_Id / ComputationId 必须沿用同一源行
+                    if not (n_row[3] == s_row[3] and n_row[4] == s_row[4]
+                            and _token_matches(n_row[5], s_row[5])):
+                        checks["climato_config"] = False
+                        break
+                    if src_id == plan.reference_climatology_source_id:
+                        # 参考行：UseTurbulence/SelectedHeight 取有效值
+                        if int(n_row[1]) != int(bool(plan.spec.use_turbulence)):
+                            checks["climato_config"] = False
+                            break
+                        if (plan.spec.height is not None
+                                and not _token_matches(n_row[2], _num(plan.spec.height))):
+                            checks["climato_config"] = False
+                            break
+                    else:
+                        # 从属塔行：原样继承各自的源值
+                        if (int(n_row[1]) != int(s_row[1])
+                                or not _token_matches(n_row[2], s_row[2])):
+                            checks["climato_config"] = False
+                            break
+            else:
+                # 旧式计划（未记录成对 Id）沿用单行比较口径
+                checks["climato_config"] = bool(
+                    cc_rows[0][3] == cc_src_rows[0][3] and cc_rows[0][4] == cc_src_rows[0][4]
+                    and cc_rows[0][5] == cc_src_rows[0][5]
+                    and int(cc_rows[0][1]) == int(bool(plan.spec.use_turbulence))
+                    and (plan.spec.height is not None
+                         or cc_rows[0][2] == cc_src_rows[0][2]))
+
+        # 参考气象配置必须指向新链接集合里的那一行（多塔时最容易错的就是「指向源 Id」）
+        checks["climato_reference_in_links"] = int(_rows(db, (
+            f"SELECT COUNT(*) FROM dbo.WRAAnalysis a "
+            f"JOIN dbo.WRAAnalysis_ClimatologyConfiguration l ON l.WRAAnalysis_Id=a.Id "
+            f"WHERE a.Id={a} AND a.ReferenceClimatology_Id={_lit(plan.climato_config_id)} "
+            "AND l.WRAAnalysisClimatologyConfiguration_Id=a.ReferenceClimatology_Id;"
+        ))[0][0]) == 1
 
         # 参数：覆盖项 + 表单外克隆锚点 + 克隆源整体列级抽查
         pr = _rows(db, (
