@@ -262,6 +262,50 @@ def test_output_manifest_cannot_overwrite_project_json(tmp_path):
     assert json.loads(project_file.read_text(encoding="utf-8")) == BASE_PROJECT
 
 
+def test_empty_override_array_does_not_declare_authority(tmp_path):
+    data = deepcopy(BASE_PROJECT)
+    data.pop("weather")
+    data["overrides"]["weather"] = []
+    project_file = _write_project(tmp_path / "project", data)
+    assert _run(project_file.parent, "--json") == 2
+    manifest = scan.scan_folder(project_file.parent)
+    assert "AMBIGUOUS_METADATA" in _errors(manifest)
+    assert manifest["sheets"]["weather"] == []
+
+
+def test_empty_terrain_tifs_does_not_declare_authority(tmp_path):
+    data = deepcopy(BASE_PROJECT)
+    data["terrain"] = {"tifs": []}
+    project_file = _write_project(tmp_path / "project", data)
+    assert _run(project_file.parent, "--json") == 2
+    manifest = scan.scan_folder(project_file.parent)
+    assert "AMBIGUOUS_METADATA" in _errors(manifest)
+
+
+def test_out_manifest_refuses_existing_file_inside_root(tmp_path):
+    project_file = _write_project(tmp_path / "project")
+    readme = project_file.parent / "README.md"
+    readme.write_text("keep me\n", encoding="utf-8")
+    assert _run(project_file.parent, "--out-manifest", str(readme)) == 2
+    assert readme.read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_out_manifest_force_overwrites_existing_file_inside_root(tmp_path):
+    project_file = _write_project(tmp_path / "project")
+    readme = project_file.parent / "README.md"
+    readme.write_text("replace me\n", encoding="utf-8")
+    assert _run(project_file.parent, "--out-manifest", str(readme), "--force") == 0
+    assert "sheets" in json.loads(readme.read_text(encoding="utf-8"))
+
+
+def test_empty_csv_header_is_rejected(tmp_path):
+    project_file = _write_project(tmp_path / "project")
+    (project_file.parent / "elements.csv").write_text(
+        "kind,label,,x,y,z\nmast,M1,IGNORED,1,2,3\n", encoding="utf-8")
+    manifest = scan.scan_folder(project_file.parent)
+    assert "INVALID_METADATA" in _errors(manifest)
+
+
 def test_cli_writes_manifest_outside_project_root(tmp_path):
     project_file = _write_project(tmp_path / "project")
     out = tmp_path / "nested/manifest.json"

@@ -51,7 +51,7 @@ DEFAULT_ELEMENTS_CSV = "elements.csv"
 PATH_EXTENSIONS = {
     "wtg": (".wtg",), "tim": (".tim",), "mast-txt": (".txt",),
     "config-xml": (".xml",), "ti": (".txt",), "tisd": (".txt",),
-    "tif": (".tif",), "polygon-geojson": (".geojson",),
+    "tif": (".tif", ".tiff"), "polygon-geojson": (".geojson",),
     "wkt-file": (".wkt",), "footprint-json": (".json",),
 }
 BOOL_TRUE = frozenset({"true", "1", "yes", "y", "on"})
@@ -181,9 +181,15 @@ def _is_blank(value: Any) -> bool:
 
 
 def _has_metadata(value: Any) -> bool:
-    """Empty arrays/objects do not declare authority over directory candidates."""
-    if isinstance(value, (list, dict)):
-        return bool(value)
+    """Empty arrays/objects do not declare authority over directory candidates.
+
+    A container that only holds empty containers (for example ``{"tifs": []}``)
+    carries no physical value either, so treat it as absent rather than explicit.
+    """
+    if isinstance(value, dict):
+        return any(_has_metadata(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_metadata(item) for item in value)
     return not _is_blank(value)
 
 
@@ -412,6 +418,7 @@ def _emit_row(ctx: dict, sheet: str, raw: Any, origin: Path, locator: str) -> No
     if not row:
         _error(ctx, "MISSING_METADATA", "project.json",
                "{}: no SHEET_COLUMNS[{!r}] fields could be resolved".format(locator, sheet))
+        return
 
     for field, spec in columns.items():
         if spec.get("required") and field not in row:
@@ -456,7 +463,7 @@ def _collect_terrain(ctx: dict, value: Any, origin: Path) -> None:
 
     has_mount = not _is_blank(value.get("mount-stream"))
     has_tif = not _is_blank(value.get("tif"))
-    has_tifs = "tifs" in value and not _is_blank(value["tifs"])
+    has_tifs = "tifs" in value and _has_metadata(value["tifs"])
     if sum((has_mount, has_tif, has_tifs)) > 1:
         _error(ctx, "AMBIGUOUS_METADATA", "project.json",
                "project.json:terrain: use one of mount-stream/tif/tifs")
@@ -481,7 +488,7 @@ def _collect_terrain(ctx: dict, value: Any, origin: Path) -> None:
                       "project.json:terrain.tifs[{}]".format(index))
         return
 
-    if (set(value) & set(SHEET_COLUMNS["terrain"])) or value:
+    if (set(value) & set(SHEET_COLUMNS["terrain"])) or _has_metadata(value):
         raw = {key: item for key, item in value.items() if key != "tifs"}
         _emit_row(ctx, "terrain", raw, origin, "project.json:terrain")
 
@@ -496,7 +503,7 @@ def _collect_overrides(ctx: dict, value: Any, origin: Path) -> None:
                "project.json:overrides: {!r} is not a supported output sheet".format(key))
     group = ctx["explicit_groups"]
     for sheet in OVERRIDE_SHEETS:
-        if sheet in value and sheet in OVERRIDE_GROUPS:
+        if sheet in value and _has_metadata(value[sheet]) and sheet in OVERRIDE_GROUPS:
             group.add(OVERRIDE_GROUPS[sheet])
     # Fixed sheet order makes output independent of JSON object key order.
     for sheet in OVERRIDE_SHEETS:
@@ -521,6 +528,11 @@ def _read_elements_csv(ctx: dict, origin: Path, relative: str) -> None:
         return text.strip().lower().replace("_", "-")
 
     headers = [normalize_header(item) for item in rows[0]]
+    empty_headers = [index for index, header in enumerate(headers, start=1) if not header]
+    if empty_headers:
+        _error(ctx, "INVALID_METADATA", relative,
+               "{}: empty CSV header column(s) at position {}; values would be silently dropped".format(
+                   relative, ", ".join(str(index) for index in empty_headers)))
     columns = SHEET_COLUMNS["element"]
     for header in sorted(set(headers) - set(columns)):
         if header:
@@ -637,7 +649,7 @@ def _discover_candidates(ctx: dict) -> list[dict]:
 
     add("turbines", "turbine", (".wtg",))
     add("weather", "weather", (".tim", ".txt", ".xml"))
-    add("terrain", "terrain", (".tif",))
+    add("terrain", "terrain", (".tif", ".tiff"))
     add("mapping", "mapping", (".wkt",))
     add("parks", "large-park", (".geojson",))
 
@@ -783,11 +795,21 @@ def _print_errors(errors: list[dict]) -> None:
             item["code"], item["path"], item["message"]))
 
 
-def _write_manifest(ctx: dict, manifest: dict, target: str) -> bool:
+def _write_manifest(ctx: dict, manifest: dict, target: str, force: bool = False) -> bool:
     out = Path(target).resolve()
     if out in ctx["input_abs_paths"] or out.is_dir():
         _error(ctx, "INVALID_OUTPUT", out.name,
                "--out-manifest must not overwrite a project input or be a directory")
+        return False
+    try:
+        out.relative_to(ctx["root"])
+        inside_root = True
+    except ValueError:
+        inside_root = False
+    if inside_root and out.exists() and not force:
+        _error(ctx, "INVALID_OUTPUT", out.name,
+               "--out-manifest would overwrite an existing file inside the project root; "
+               "pass --force to allow it")
         return False
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -808,6 +830,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="write manifest JSON to stdout")
     parser.add_argument("--allow-partial", action="store_true",
                         help="emit a manifest with errors and exit 0")
+    parser.add_argument("--force", action="store_true",
+                        help="allow --out-manifest to overwrite an existing file inside the project root")
     args = parser.parse_args(argv)
 
     ctx = _scan(args.root)
@@ -817,7 +841,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_INPUT
 
     error_count = len(ctx["errors"])
-    if args.out_manifest and not _write_manifest(ctx, manifest, args.out_manifest):
+    if args.out_manifest and not _write_manifest(ctx, manifest, args.out_manifest, args.force):
         _print_errors(ctx["errors"][-1:])
         if error_count:
             _print_errors(ctx["errors"][:error_count])
