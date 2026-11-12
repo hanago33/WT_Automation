@@ -2466,6 +2466,16 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         ref_element = omitted[0]
 
     tower_elements = mast_elements if per_tower else [ref_element]
+    # 参考塔以外的每一座都必须显式映射气象（一塔一气象，不拿参考气象兜底猜 ——
+    # 真实数据里元素名与气象名不对应，如 Mast1 ↔ C1831）。
+    missing_clim = [e["label"] for e in tower_elements
+                    if e["element_id"] != ref_element["element_id"]
+                    and e["element_id"] not in clim_map]
+    if missing_clim:
+        raise LookupError(
+            f"--element-climatology 未覆盖 {len(missing_clim)} 座测风塔: "
+            + ", ".join(missing_clim[:10]) + (" …" if len(missing_clim) > 10 else "")
+            + "（一塔一气象，必须显式指定，fail-closed；参考塔可省略）")
 
     # 5b) 每座塔的气象 / 高度 / UseTurbulence：全部显式给出或由库内数据唯一确定。
     clim_cache: dict[str, tuple[str, str]] = {}

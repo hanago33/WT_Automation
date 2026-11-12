@@ -188,6 +188,16 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("--reference-element", result.message)
 
+    def test_missing_climatology_for_secondary_tower_fails_closed(self):
+        """参考塔以外的塔缺映射时不得拿参考气象兜底（一塔一气象，不猜）。"""
+        spec = two_mast_spec(element_climatology=["M1=testMESO"],
+                             reference_element="M1")
+        result, _ = build_two_mast(spec)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("--element-climatology 未覆盖 1 座测风塔", result.message)
+        self.assertIn("M2", result.message)
+
     def test_unknown_tower_selector_fails_closed(self):
         spec = two_mast_spec(element_climatology=["M9=M2_2020"])
         result, _ = build_two_mast(spec)
