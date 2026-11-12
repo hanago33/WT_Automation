@@ -20,7 +20,12 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
 
-from mup_excel_build import SHEET_COLUMNS
+from mup_excel_build import (
+    BOOL_FALSE,
+    BOOL_TRUE,
+    SHEET_COLUMNS,
+    _norm_header,
+)
 
 
 EXIT_OK = 0
@@ -53,9 +58,8 @@ PATH_EXTENSIONS = {
     "config-xml": (".xml",), "ti": (".txt",), "tisd": (".txt",),
     "tif": (".tif", ".tiff"), "polygon-geojson": (".geojson",),
     "wkt-file": (".wkt",), "footprint-json": (".json",),
+    "golden-power": (".bin", ".dat"), "golden-thrust": (".bin", ".dat"),
 }
-BOOL_TRUE = frozenset({"true", "1", "yes", "y", "on"})
-BOOL_FALSE = frozenset({"false", "0", "no", "n", "off"})
 ANGLE_COLUMNS = ("sector-step", "matrix-dir-max", "matrix-dir-step")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 TI_MARKER_RE = re.compile(r"(?:^|[_-])ti(?:[_-]|\d|$)")
@@ -219,7 +223,9 @@ def _coerce_scalar(ctx: dict, sheet: str, field: str, spec: dict,
         return invalid("expected a boolean (true/false), got {!r}".format(value))
 
     if ctype == "enum":
-        if not isinstance(value, str):
+        if isinstance(value, bool):
+            value = "true" if value else "false"
+        elif not isinstance(value, str):
             return invalid("expected an enum string, got {!r}".format(value))
         text = value.strip().lower()
         allowed = tuple(str(item).lower() for item in (choices or ()))
@@ -309,6 +315,9 @@ def _validate_row(ctx: dict, sheet: str, row: dict, locator: str) -> None:
         if has_stream == has_tif:
             _error(ctx, "MISSING_METADATA", "project.json",
                    "{}: exactly one of mount-stream/tif is required".format(locator))
+        if has_stream and not row.get("site"):
+            _error(ctx, "MISSING_METADATA", "project.json",
+                   "{}: mount-stream requires site".format(locator))
 
     elif sheet == "weather":
         source_fields = ("tim", "tim-from", "mast-txt", "ti", "tisd")
@@ -357,9 +366,15 @@ def _validate_row(ctx: dict, sheet: str, row: dict, locator: str) -> None:
                        locator))
 
     elif sheet == "synthesis":
-        if row.get("seed") and not row.get("reference-climatology"):
-            _error(ctx, "MISSING_METADATA", "project.json",
-                   "{}: seed=true requires reference-climatology".format(locator))
+        is_seed = bool(row.get("seed"))
+        if is_seed:
+            if not row.get("reference-climatology"):
+                _error(ctx, "MISSING_METADATA", "project.json",
+                       "{}: seed=true requires reference-climatology".format(locator))
+        else:
+            if not row.get("clone-from"):
+                _error(ctx, "MISSING_METADATA", "project.json",
+                       "{}: seed=false or omitted requires clone-from".format(locator))
         for key in ANGLE_COLUMNS:
             if key in row and not 0 < row[key] <= 360:
                 _error(ctx, "INVALID_VALUE", "project.json",
@@ -378,25 +393,43 @@ def _validate_row(ctx: dict, sheet: str, row: dict, locator: str) -> None:
                        "{}: pcm=true requires ground-elevation".format(locator))
 
 
+def _normalize_dict_keys(ctx: dict, raw: dict, locator: str,
+                         origin_rel: str) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    orig_keys: dict[str, str] = {}
+    for key, value in raw.items():
+        norm_key = _norm_header(key)
+        if norm_key in orig_keys and orig_keys[norm_key] != key:
+            _error(ctx, "AMBIGUOUS_METADATA", origin_rel,
+                   "{}: duplicate keys after normalization: {!r} and {!r} both normalize to {!r}".format(
+                       locator, orig_keys[norm_key], key, norm_key))
+        else:
+            orig_keys[norm_key] = key
+            normalized[norm_key] = value
+    return normalized
+
+
 def _emit_row(ctx: dict, sheet: str, raw: Any, origin: Path, locator: str) -> None:
+    origin_rel = _relative_posix(ctx["root"], origin) or "project.json"
     if not isinstance(raw, dict):
-        _error(ctx, "INVALID_METADATA", "project.json",
+        _error(ctx, "INVALID_METADATA", origin_rel,
                "{}: expected an object with SHEET_COLUMNS keys".format(locator))
         return
+    raw_norm = _normalize_dict_keys(ctx, raw, locator, origin_rel)
     columns = SHEET_COLUMNS[sheet]
     for key in raw:
-        normalized = key.strip().lower().replace("_", "-") if isinstance(key, str) else key
-        if normalized not in columns or normalized != key:
-            _error(ctx, "UNKNOWN_KEY", "project.json",
+        normalized = _norm_header(key)
+        if normalized not in columns:
+            _error(ctx, "UNKNOWN_KEY", origin_rel,
                    "{}: {!r} is not a SHEET_COLUMNS[{!r}] key".format(locator, key, sheet))
 
     row_index = len(ctx["sheets"][sheet])
     row: dict[str, Any] = {}
     file_sources: list[tuple[str, Path]] = []
     for field, spec in columns.items():
-        if field not in raw or _is_blank(raw[field]):
+        if field not in raw_norm or _is_blank(raw_norm[field]):
             continue
-        value = raw[field]
+        value = raw_norm[field]
         if spec["type"] == "path":
             relative = _normalize_relative(ctx, value, "{}:{}".format(locator, field))
             if relative is None:
@@ -416,16 +449,39 @@ def _emit_row(ctx: dict, sheet: str, raw: Any, origin: Path, locator: str) -> No
     # A row without any usable cell is not a declaration; fail closed rather
     # than emitting an empty record that the Excel chain would misinterpret.
     if not row:
-        _error(ctx, "MISSING_METADATA", "project.json",
+        _error(ctx, "MISSING_METADATA", origin_rel,
                "{}: no SHEET_COLUMNS[{!r}] fields could be resolved".format(locator, sheet))
         return
 
     for field, spec in columns.items():
         if spec.get("required") and field not in row:
-            _error(ctx, "MISSING_METADATA", "project.json",
+            _error(ctx, "MISSING_METADATA", origin_rel,
                    "{}: required SHEET_COLUMNS[{!r}] field {!r} is missing".format(
                        locator, sheet, field))
     _validate_row(ctx, sheet, row, locator)
+
+    if sheet == "turbine" and "name" in row:
+        name = row["name"]
+        for prev in ctx["sheets"]["turbine"]:
+            if prev.get("name") == name:
+                _error(ctx, "AMBIGUOUS_METADATA", origin_rel,
+                       "{}: duplicate turbine name {!r}".format(locator, name))
+                break
+    elif sheet == "element" and "label" in row:
+        label = row["label"]
+        for prev in ctx["sheets"]["element"]:
+            if prev.get("label") == label:
+                _error(ctx, "AMBIGUOUS_METADATA", origin_rel,
+                       "{}: duplicate element label {!r}".format(locator, label))
+                break
+    elif sheet == "weather" and "name" in row:
+        name = row["name"]
+        for prev in ctx["sheets"]["weather"]:
+            if prev.get("name") == name:
+                _error(ctx, "AMBIGUOUS_METADATA", origin_rel,
+                       "{}: duplicate weather name {!r}".format(locator, name))
+                break
+
     ctx["sheets"][sheet].append(row)
     _add_source(ctx, sheet, row_index, METADATA_FIELD, origin)
     for field, absolute in file_sources:
@@ -452,34 +508,38 @@ def _collect_array(ctx: dict, value: Any, sheet: str,
 
 
 def _collect_terrain(ctx: dict, value: Any, origin: Path) -> None:
+    origin_rel = _relative_posix(ctx["root"], origin) or "project.json"
     if not isinstance(value, dict):
-        _error(ctx, "INVALID_METADATA", "project.json",
+        _error(ctx, "INVALID_METADATA", origin_rel,
                "project.json:terrain: expected an object")
         return
+    value_norm = _normalize_dict_keys(ctx, value, "project.json:terrain", origin_rel)
     allowed = set(SHEET_COLUMNS["terrain"]) | {"tifs"}
-    for key in sorted(set(value) - allowed):
-        _error(ctx, "UNKNOWN_KEY", "project.json",
-               "project.json:terrain: {!r} is not a SHEET_COLUMNS['terrain'] key".format(key))
+    for key in value:
+        normalized = _norm_header(key)
+        if normalized not in allowed:
+            _error(ctx, "UNKNOWN_KEY", origin_rel,
+                   "project.json:terrain: {!r} is not a SHEET_COLUMNS['terrain'] key".format(key))
 
-    has_mount = not _is_blank(value.get("mount-stream"))
-    has_tif = not _is_blank(value.get("tif"))
-    has_tifs = "tifs" in value and _has_metadata(value["tifs"])
+    has_mount = not _is_blank(value_norm.get("mount-stream"))
+    has_tif = not _is_blank(value_norm.get("tif"))
+    has_tifs = "tifs" in value_norm and _has_metadata(value_norm["tifs"])
     if sum((has_mount, has_tif, has_tifs)) > 1:
-        _error(ctx, "AMBIGUOUS_METADATA", "project.json",
+        _error(ctx, "AMBIGUOUS_METADATA", origin_rel,
                "project.json:terrain: use one of mount-stream/tif/tifs")
         return
 
     if has_tifs:
-        entries = value["tifs"]
+        entries = value_norm["tifs"]
         if not isinstance(entries, list):
-            _error(ctx, "INVALID_METADATA", "project.json",
+            _error(ctx, "INVALID_METADATA", origin_rel,
                    "project.json:terrain.tifs: expected an array")
             return
-        common = {key: item for key, item in value.items()
+        common = {key: item for key, item in value_norm.items()
                   if key in SHEET_COLUMNS["terrain"] and key != "mount-stream"}
         for index, entry in enumerate(entries):
             if not isinstance(entry, dict):
-                _error(ctx, "INVALID_METADATA", "project.json",
+                _error(ctx, "INVALID_METADATA", origin_rel,
                        "project.json:terrain.tifs[{}]: expected an object".format(index))
                 continue
             raw = dict(common)
@@ -488,27 +548,31 @@ def _collect_terrain(ctx: dict, value: Any, origin: Path) -> None:
                       "project.json:terrain.tifs[{}]".format(index))
         return
 
-    if (set(value) & set(SHEET_COLUMNS["terrain"])) or _has_metadata(value):
-        raw = {key: item for key, item in value.items() if key != "tifs"}
+    if (set(value_norm) & set(SHEET_COLUMNS["terrain"])) or _has_metadata(value_norm):
+        raw = {key: item for key, item in value_norm.items() if key != "tifs"}
         _emit_row(ctx, "terrain", raw, origin, "project.json:terrain")
 
 
 def _collect_overrides(ctx: dict, value: Any, origin: Path) -> None:
+    origin_rel = _relative_posix(ctx["root"], origin) or "project.json"
     if not isinstance(value, dict):
-        _error(ctx, "INVALID_METADATA", "project.json",
+        _error(ctx, "INVALID_METADATA", origin_rel,
                "project.json:overrides: expected an object")
         return
-    for key in sorted(set(value) - set(OVERRIDE_SHEETS)):
-        _error(ctx, "UNKNOWN_SHEET", "project.json",
-               "project.json:overrides: {!r} is not a supported output sheet".format(key))
+    value_norm = _normalize_dict_keys(ctx, value, "project.json:overrides", origin_rel)
+    for key in value:
+        normalized = _norm_header(key)
+        if normalized not in OVERRIDE_SHEETS:
+            _error(ctx, "UNKNOWN_SHEET", origin_rel,
+                   "project.json:overrides: {!r} is not a supported output sheet".format(key))
     group = ctx["explicit_groups"]
     for sheet in OVERRIDE_SHEETS:
-        if sheet in value and _has_metadata(value[sheet]) and sheet in OVERRIDE_GROUPS:
+        if sheet in value_norm and _has_metadata(value_norm[sheet]) and sheet in OVERRIDE_GROUPS:
             group.add(OVERRIDE_GROUPS[sheet])
     # Fixed sheet order makes output independent of JSON object key order.
     for sheet in OVERRIDE_SHEETS:
-        if sheet in value:
-            _collect_array(ctx, value[sheet], sheet,
+        if sheet in value_norm:
+            _collect_array(ctx, value_norm[sheet], sheet,
                            "project.json:overrides.{}".format(sheet), origin)
 
 
@@ -524,10 +588,7 @@ def _read_elements_csv(ctx: dict, origin: Path, relative: str) -> None:
         _error(ctx, "MISSING_METADATA", relative, "elements CSV has no header")
         return
 
-    def normalize_header(text: str) -> str:
-        return text.strip().lower().replace("_", "-")
-
-    headers = [normalize_header(item) for item in rows[0]]
+    headers = [_norm_header(item) for item in rows[0]]
     empty_headers = [index for index, header in enumerate(headers, start=1) if not header]
     if empty_headers:
         _error(ctx, "INVALID_METADATA", relative,
@@ -585,8 +646,11 @@ def _collect_elements(ctx: dict, data: dict) -> None:
                        relative))
     else:
         relative = DEFAULT_ELEMENTS_CSV
-        origin = (ctx["root"] / relative).resolve()
-        if not origin.is_file():
+        default_candidate = ctx["root"] / relative
+        if not default_candidate.exists() and not default_candidate.is_symlink():
+            return
+        origin = _resolve_file(ctx, relative, "default elements.csv", relative)
+        if origin is None:
             return
 
     _mark_consumed(ctx, origin, "project.json:elements")
@@ -634,9 +698,15 @@ def _discover_candidates(ctx: dict) -> list[dict]:
             except OSError:
                 continue
             relative = _relative_posix(root, absolute)
-            if relative is None or absolute.suffix.lower() not in suffixes:
+            if relative is None:
                 continue
             ctx["input_abs_paths"].add(absolute)
+            if absolute.suffix.lower() not in suffixes:
+                candidates.append({
+                    "path": relative, "absolute": absolute, "group": group,
+                    "kind": "unrecognized_extension", "ambiguous": False,
+                })
+                continue
             kind, ambiguous = ("unknown", False)
             if group == "weather":
                 kind, ambiguous = _classify_weather(relative)
@@ -674,6 +744,10 @@ def _finalize_candidates(ctx: dict) -> None:
             continue
         group = item["group"]
         explicit = group in ctx["explicit_groups"]
+        if item["kind"] == "unrecognized_extension":
+            reason = "目录文件扩展名不在已知类型内"
+            _unknown(ctx, relative, reason)
+            continue
         if item["ambiguous"]:
             reason = "ambiguous weather filename; no physical value is inferred"
         elif item["kind"] == "unknown":
