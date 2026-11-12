@@ -708,7 +708,7 @@ class TestSeedCliAndRun(unittest.TestCase):
         p = si._build_parser()
         args = p.parse_args(["--site", "DEMO", "--db", DB_OK])
         self.assertFalse(args.seed)
-        self.assertEqual(args.density, 1.225)
+        self.assertIsNone(args.density)
         self.assertEqual(args.large_park_z0, 0.05)
         self.assertIsNone(args.reference_climatology)
         self.assertIsNone(args.computation_id_from)

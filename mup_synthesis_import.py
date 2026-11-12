@@ -28,11 +28,46 @@
       参考点/气象参考      -> WRAAnalysisClimatologyConfiguration(Element_Id, Climatology_Id,
                              SelectedHeight, UseTurbulence) + WRAAnalysis.ReferenceClimatology_Id
                              指向该行；多塔从属行同表追加（金样单塔）
+  · 多测风塔克隆（P1-3 克隆侧，2026-11-12）：克隆源有 N 行
+    WRAAnalysis_ClimatologyConfiguration 时逐行克隆（各新 Id、各写一行链接），
+    WRAAnalysis.ReferenceClimatology_Id 映射到**源实际引用的那一行**的新 Id；
+    源引用不在链接行集合内（0 行或多行命中）、链接行重复、源行 Climatology_Id 为 NULL
+    即 fail-closed。`--use-turbulence` / `--height` 属于「参考点/气象参考」表单区，
+    只作用于参考行；从属塔行原样继承各自源值。写后校验按「新 Id ↔ 源 Id」成对比五列。
+  · temporal 链接行（P2-1 收口，2026-11-12）：参与时序合成的塔由**源对象的显式选择**
+    决定（用户口径：计算时序时人为指定参考塔），克隆路径逐行克隆源的
+    WRAAnalysis_TemporalClimatology，条数与源一致（1 塔 1 条、多塔按源实际选择），
+    不从塔数推断；源 flag=1 却 0 条、引用越界、重复行都 fail-closed。
+    显式 --no-compute-temporal 仍是最强覆盖（不读不写链接行）。
+    取证边界（36 库只读）：开关=1 的 70/70 个综合恰 1 条链接且指向参考配置，
+    开关=0 的 123/123 个 0 条；**没有**多链接/非参考塔/「=1 却 0 条」样本，
+    所以「temporal ≠ 参考塔」的多塔语义仍未验证（§2.2.1）。
+  · 多塔 seed（P1-3 seed 侧，2026-11-12）：`--element-climatology` 指定每塔气象
+    （参考塔可省略、沿用 --reference-climatology）、`--element-height` 指定高度
+    （气象恰 1 个高度才可省）、`--element-use-turbulence` 显式覆盖（未给时按该气象
+    该高度是否导入 TI/TISD 判定 —— 这是**启发式默认**，真库有 16/193 条
+    「=0 且有 TI/TISD」的反例，不复刻 GUI 语义）、`--temporal-element` 指定参与
+    时序合成的塔（单塔缺省=参考塔，多塔必填）。配置多塔却没有
+    --element-climatology 即 fail-closed，不回落单塔。每塔 1 行配置 + 1 行链接，
+    回滚按 Id 列表全删。
       空气密度/海拔       -> WRAAnalysisParameters.Climatology_ReferenceAirDensity /
                              Climatology_ReferenceAirDensityAltitude
       分离区输出          -> WRAAnalysisParameters.Global_SectorStep（22.5）
       时间序列综合        -> WRAAnalysisParameters.Global_ComputeTemporalSynthesis
                              （勾选才加 WRAAnalysis_TemporalClimatology 链接行）
+  · 表单字段三态（P0-2，2026-11-12）：`use_turbulence` / `compute_profiles` /
+    `compute_wake` / `compute_curtailment` / `compute_temporal` / `density` /
+    `altitude` / `sector_step` 八个字段在 `SynthesisSpec` 上保留 `Optional[...]`，
+    不再被 `bool()` / `float()` 折叠成常量：
+        None        = 未指定 -> 克隆路径继承克隆源行原值；seed 路径用表单默认
+                      （0 / DEFAULT_DENSITY / DEFAULT_ALTITUDE / DEFAULT_SECTOR_STEP）。
+        显式值       = 覆盖，写进 `params_overrides` / `cc_overrides`。
+    历史缺陷：过去未传也会写成常量 0 / 1.225 / 0 / 22.5，把克隆源本来开着的开关关掉。
+    `compute_temporal` 未指定时按**克隆源的有效值**决定是否写 TemporalClimatology 链接行，
+    不能只看 `spec.compute_temporal`（None 不是 False）。`plan.spec` 与写后校验一律用
+    **有效值**（克隆后从实际 params 行回读），不把 None 当 False。
+    残余语义：`mup_excel_build` 目前只在 true 时传 flag，false/空都等于未指定 ——
+    Excel 侧接线待 owner 合并后统一处理，本批只保证 CLI/数据层三态正确。
       CFD结果选取         -> WRAAnalysis_CFDs（WRAAnalysis ↔ ComputationObject.DASCFDObject；
                              dbo.CFD.Direction=扇区度数/Stability=热稳定度）
       计算尾流效应        -> WRAAnalysisParameters.Global_ComputeWake（Wake_* 参数行随行保留）
@@ -48,6 +83,15 @@
     1 行），跨综合引用是克隆路径的产物；表单直建（--seed）按综合5 的真实 GUI 形状自建
     1 行/机型，并同事务深拷贝机型的 Certification/Design/PowerCurves/ThrustCurves 子树
     （综合5 的这 4 个引用都指向它自己那份拷贝，不是库内共享行）。
+  · 多机型 seed（P1-2，2026-11-12）：`--element-type <风机元素 label|Id>=<机型 名|Id>`
+    可重复，按元素指定机型；每个不同 WTG 各建一套 WRAWTType 子树，风机元素按映射挂
+    WindTurbineType_Id。未映射的风机元素即 fail-closed 并列出元素名；与
+    `--wind-turbine-type` 同时出现也 fail-closed（两套语义会打架）。
+    未提供 `--element-type` 时单机型行为完全不变。
+    残余：Excel `element.wind-turbine-type` 尚未接入本参数（`mup_excel_build` 的
+    `_flag_bool/_flag` 通道只发单机型），接线等 Excel owner 合并后统一做。
+  · 多塔 seed（P1-3 seed 侧）见上；单塔配置且不带任何按塔参数时完全走旧路径
+    （只建 1 行气象配置、UseTurbulence 未勾即 0，行为逐字不变）。
   · --seed（综合首种子，2026-11-05 formfill D1 方案）：不克隆任何源综合的参数行/元素
     快照内容，参数取 dbo.Parameters 的 WRAAnalysis* 全局默认键（56 列映射 + 15 列 pin），
     元素快照由 Configuration_Element ⋈ Elements 现场生成，气象参考行自建。
@@ -503,19 +547,19 @@ def _is_dedicated_passed(spec: SynthesisSpec, col: str) -> bool:
     if col == "Global_ComputeExtremeWind":
         return spec.compute_extreme_wind is not None
     if col == "Global_ComputeWindSpeedProfiles":
-        return bool(spec.compute_profiles)
+        return spec.compute_profiles is not None
     if col == "Global_ComputeWake":
-        return bool(spec.compute_wake)
+        return spec.compute_wake is not None
     if col == "Global_ComputeCurtailment":
-        return bool(spec.compute_curtailment)
+        return spec.compute_curtailment is not None
     if col == "Global_ComputeTemporalSynthesis":
-        return bool(spec.compute_temporal)
+        return spec.compute_temporal is not None
     if col == "Climatology_ReferenceAirDensity":
-        return abs(spec.density - DEFAULT_DENSITY) > 1e-6
+        return spec.density is not None
     if col == "Climatology_ReferenceAirDensityAltitude":
-        return abs(spec.altitude - DEFAULT_ALTITUDE) > 1e-6
+        return spec.altitude is not None
     if col == "Global_SectorStep":
-        return abs(spec.sector_step - DEFAULT_SECTOR_STEP) > 1e-6
+        return spec.sector_step is not None
     return False
 
 
@@ -614,6 +658,60 @@ def _is_zero_number(token: Any) -> bool:
         return False
 
 
+def _bool_token(token: Any) -> bool:
+    """把 SQL 文本或数值/布尔还原为 bool：'1'/'true' -> True, '0'/'false' -> False。"""
+    raw = str(token if token is not None else "").strip().lower()
+    if raw in ("1", "true"):
+        return True
+    if raw in ("0", "false"):
+        return False
+    try:
+        return float(raw) != 0.0
+    except ValueError:
+        return False
+
+
+def _int_token(token: Any) -> Optional[int]:
+    """把 SQL 文本还原为 int（支持 '0.0'/'1' 等，NULL 返回 None）。"""
+    raw = str(token if token is not None else "").strip()
+    if not raw or raw.upper() == "NULL":
+        return None
+    try:
+        return int(float(raw))
+    except ValueError:
+        return None
+
+
+def _float_token(token: Any) -> Optional[float]:
+    """把 SQL 文本还原为 float（NULL 返回 None）。"""
+    raw = str(token if token is not None else "").strip()
+    if not raw or raw.upper() == "NULL":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _effective_number(literals: dict[str, str], col: str, default: float,
+                      warnings: list[dict], label: str) -> float:
+    """克隆路径的数值回退链：显式值 → 克隆源有效值 → 表单默认（P1-1）。
+
+    `literals` 里已经是「源值 + 显式覆盖」的结果：显式值非 None 时覆盖过，不会是 NULL。
+    剩下唯一可能为 NULL 的是**源行该列为 NULL 且用户没传**。旧实现直接
+    `float("NULL")` 抛 ValueError 穿出 build_plan/main（进程 traceback），调用方拿不到
+    「未写库」这个事实。现在把 NULL 当作「源无值」：写回表单默认并记一条 warning，
+    新行不会带着 NULL 落库，写后校验也不会拿 NULL 去比。
+    """
+    value = _float_token(literals.get(col))
+    if value is None:
+        literals[col] = _num(default)
+        warnings.append({"message": "%s 的克隆源值为 NULL，按表单默认 %s 写入（未静默克隆 NULL）"
+                                    % (label, _num(default))})
+        return default
+    return value
+
+
 class SynthesisSpec:
     """综合对象输入参数（综合6 表单口径；未显式给定的表单字段用表单默认）。"""
 
@@ -621,11 +719,11 @@ class SynthesisSpec:
                  description: Optional[str] = None, clone_from: Optional[str] = None,
                  configuration: str = DEFAULT_CONFIGURATION,
                  stability: Optional[int] = None,
-                 density: float = DEFAULT_DENSITY, altitude: float = DEFAULT_ALTITUDE,
-                 sector_step: float = DEFAULT_SECTOR_STEP,
-                 use_turbulence: bool = False, compute_profiles: bool = False,
-                 compute_wake: bool = False, compute_curtailment: bool = False,
-                 compute_temporal: bool = False,
+                 density: Optional[float] = None, altitude: Optional[float] = None,
+                 sector_step: Optional[float] = None,
+                 use_turbulence: Optional[bool] = None, compute_profiles: Optional[bool] = None,
+                 compute_wake: Optional[bool] = None, compute_curtailment: Optional[bool] = None,
+                 compute_temporal: Optional[bool] = None,
                  compute_iec: Optional[bool] = None,
                  compute_extreme_wind: Optional[bool] = None,
                  height: Optional[float] = None,
@@ -659,7 +757,14 @@ class SynthesisSpec:
                  weibull_method_mapping: Optional[int] = None,
                  weibull_method_points: Optional[int] = None,
                  param: Optional[list[str]] = None,
-                 params: Optional[list[str] | dict[str, Any]] = None) -> None:
+                 params: Optional[list[str] | dict[str, Any]] = None,
+                 # P2-7：新增参数一律追加到签名末尾，仓外按位置传参的调用方不会错位
+                 # （旧位置在 wind_turbine_type 与 parallel_core 之间，见 2026-11-12 审核）。
+                 element_type: Optional[list[str]] = None,
+                 element_climatology: Optional[list[str]] = None,
+                 element_height: Optional[list[str]] = None,
+                 element_use_turbulence: Optional[list[str]] = None,
+                 temporal_element: Optional[list[str]] = None) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -667,14 +772,14 @@ class SynthesisSpec:
         self.clone_from = (clone_from or "").strip() or None
         self.configuration = (configuration or "").strip() or DEFAULT_CONFIGURATION
         self.stability = stability
-        self.density = float(density)
-        self.altitude = float(altitude)
-        self.sector_step = float(sector_step)
-        self.use_turbulence = bool(use_turbulence)
-        self.compute_profiles = bool(compute_profiles)
-        self.compute_wake = bool(compute_wake)
-        self.compute_curtailment = bool(compute_curtailment)
-        self.compute_temporal = bool(compute_temporal)
+        self.density = None if density is None else float(density)
+        self.altitude = None if altitude is None else float(altitude)
+        self.sector_step = None if sector_step is None else float(sector_step)
+        self.use_turbulence = None if use_turbulence is None else bool(use_turbulence)
+        self.compute_profiles = None if compute_profiles is None else bool(compute_profiles)
+        self.compute_wake = None if compute_wake is None else bool(compute_wake)
+        self.compute_curtailment = None if compute_curtailment is None else bool(compute_curtailment)
+        self.compute_temporal = None if compute_temporal is None else bool(compute_temporal)
         self.compute_iec = compute_iec
         self.compute_extreme_wind = compute_extreme_wind
         self.height = None if height is None else float(height)
@@ -687,6 +792,22 @@ class SynthesisSpec:
         self.large_park_z0 = float(large_park_z0)
         self.extreme_wind_reference = (extreme_wind_reference or "").strip() or None
         self.wind_turbine_type = (wind_turbine_type or "").strip() or None
+        # --element-type（P1-2，仅 seed）：可重复的 <风机元素 label|Id>=<机型 名|Id>。
+        # 解析结果落在 element_type_map（validate 填充），未提供时保持单机型行为。
+        self.element_type: list[str] = [str(x) for x in (element_type or [])]
+        self.element_type_map: dict[str, str] = {}
+        # --element-climatology / --element-height / --element-use-turbulence
+        # （P1-3 seed 侧，仅 seed）：按测风塔元素指定气象、高度与湍流开关。
+        # 原始串保留在 *_raw 上，validate() 解析成 element_id 无关的 selector 映射，
+        # build 阶段再按 label/Id 解析到元素（未知/重复在那里 fail-closed）。
+        self.element_climatology: list[str] = [str(x) for x in (element_climatology or [])]
+        self.element_height: list[str] = [str(x) for x in (element_height or [])]
+        self.element_use_turbulence: list[str] = [str(x) for x in (element_use_turbulence or [])]
+        self.temporal_element: list[str] = [str(x) for x in (temporal_element or [])]
+        self.climatology_map: dict[str, str] = {}
+        self.height_map: dict[str, float] = {}
+        self.use_turbulence_map: dict[str, bool] = {}
+        self.temporal_elements: list[str] = []
         self.parallel_core = None if parallel_core is None else int(parallel_core)
         self.wake_mapping_computation = None if wake_mapping_computation is None else int(wake_mapping_computation)
         self.wake_large_park_computation = None if wake_large_park_computation is None else int(wake_large_park_computation)
@@ -719,6 +840,35 @@ class SynthesisSpec:
         self.param: list[str] = list(raw_params)
         self.param_overrides: dict[str, Any] = {}
 
+    @staticmethod
+    def _parse_seed_pairs(items: list[str], flag: str,
+                          issues: list[mw.ImportIssue]) -> dict[str, str]:
+        """`<元素>=<值>` 可重复参数 → {元素选择器: 值}（不改写、不猜，重复即拒）。
+
+        元素选择器（label 或 Id）在 build 阶段才解析到具体元素；这里只做格式与重复
+        校验，所以两条不同的选择器指向同一元素时要等 build 阶段按元素解析时才能发现
+        （那里再 fail-closed）。
+        """
+        out: dict[str, str] = {}
+        for item in items:
+            if "=" not in item:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, f"{flag} 格式错误（必须为 元素=值）: {item}"))
+                continue
+            sel, _, value = item.partition("=")
+            sel, value = sel.strip(), value.strip()
+            if not sel or not value:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, f"{flag} 两侧都不能为空: {item}"))
+                continue
+            if sel in out:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"{flag} 重复指定同一测风塔 {sel}（不允许后写覆盖先写）"))
+                continue
+            out[sel] = value
+        return out
+
     def validate(self) -> list[mw.ImportIssue]:
         issues: list[mw.ImportIssue] = []
         if not self.site:
@@ -727,7 +877,7 @@ class SynthesisSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--stability 必须为非负整数"))
         for key, value in (("density", self.density), ("altitude", self.altitude),
                            ("sector-step", self.sector_step)):
-            if value < 0:
+            if value is not None and value < 0:
                 issues.append(mw.ImportIssue(mw.ImportCode.INPUT, f"--{key} 必须为非负数"))
         if self.height is not None and self.height < 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--height 必须为非负数"))
@@ -780,7 +930,12 @@ class SynthesisSpec:
                      ("reference_element", self.reference_element),
                      ("computation_id_from", self.computation_id_from),
                      ("extreme_wind_reference", self.extreme_wind_reference),
-                     ("wind_turbine_type", self.wind_turbine_type))
+                     ("wind_turbine_type", self.wind_turbine_type),
+                     ("element_type", self.element_type),
+                     ("element_climatology", self.element_climatology),
+                     ("element_height", self.element_height),
+                     ("element_use_turbulence", self.element_use_turbulence),
+                     ("temporal_element", self.temporal_element))
         if self.seed:
             if self.clone_from:
                 issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
@@ -793,6 +948,88 @@ class SynthesisSpec:
                 if value:
                     issues.append(mw.ImportIssue(
                         mw.ImportCode.INPUT, f"--{key.replace('_', '-')} 只在 --seed 下有效"))
+
+        # --element-type（P1-2，仅 seed）：<风机元素 label|Id>=<机型 名|Id>
+        self.element_type_map = {}
+        if self.element_type:
+            if self.wind_turbine_type:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    "--element-type 与 --wind-turbine-type 互斥（前者按元素指定机型，"
+                    "同时给两套会打架）"))
+            for item in self.element_type:
+                if "=" not in item:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT, f"--element-type 格式错误（必须为 元素=机型）: {item}"))
+                    continue
+                elem_sel, _, wt_sel = item.partition("=")
+                elem_sel, wt_sel = elem_sel.strip(), wt_sel.strip()
+                if not elem_sel or not wt_sel:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT, f"--element-type 两侧都不能为空: {item}"))
+                    continue
+                if elem_sel in self.element_type_map:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT,
+                        f"--element-type 重复指定同一元素 {elem_sel}（不允许后写覆盖先写）"))
+                    continue
+                self.element_type_map[elem_sel] = wt_sel
+
+        # --element-climatology / --element-height / --element-use-turbulence /
+        # --temporal-element（P1-3 seed 侧，仅 --seed）：格式、重复、取值合法性在这里
+        # 收口；元素选择器是否存在要等 build 阶段读到配置元素才知道。
+        self.climatology_map = self._parse_seed_pairs(
+            self.element_climatology, "--element-climatology", issues)
+        self.height_map = {}
+        raw_heights = self._parse_seed_pairs(
+            self.element_height, "--element-height", issues)
+        for elem_sel, value in raw_heights.items():
+            try:
+                meters = float(value)
+            except ValueError:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"--element-height 的值必须是数值米: {elem_sel}={value}"))
+                continue
+            if meters < 0:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"--element-height 必须为非负数: {elem_sel}={value}"))
+                continue
+            self.height_map[elem_sel] = meters
+        self.use_turbulence_map = {}
+        raw_ti = self._parse_seed_pairs(
+            self.element_use_turbulence, "--element-use-turbulence", issues)
+        for elem_sel, value in raw_ti.items():
+            low = value.strip().lower()
+            if low in ("true", "1"):
+                self.use_turbulence_map[elem_sel] = True
+            elif low in ("false", "0"):
+                self.use_turbulence_map[elem_sel] = False
+            else:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"--element-use-turbulence 只能是 true/false: {elem_sel}={value}"))
+        self.temporal_elements = []
+        seen_temporal: set[str] = set()
+        for item in self.temporal_element:
+            sel = str(item).strip()
+            if not sel:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, "--temporal-element 不能为空"))
+                continue
+            if sel in seen_temporal:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"--temporal-element 重复指定同一测风塔 {sel}（不允许后写覆盖先写）"))
+                continue
+            seen_temporal.add(sel)
+            self.temporal_elements.append(sel)
+        if self.seed and self.temporal_elements and not self.compute_temporal:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                "--temporal-element 只在 --compute-temporal 打开时有效"
+                "（未打开就不做时序合成，也就没有参与塔可选）"))
 
         # 白名单高级参数校验与提取（--param COL=VALUE）
         self.param_overrides = {}
@@ -908,10 +1145,34 @@ class WritePlan:
     wt_type_library_id: str = ""
     reference_element_id: str = ""
     reference_element_label: str = ""
+    # --extreme-wind-reference 的冻结目标（seed）：可指向任一一座已建塔；缺省 (NULL, 0)。
+    extreme_wind_reference_element_id: str = ""
+    extreme_wind_reference_point: str = ""
     configuration_id: str = ""
     configuration_name: str = ""
     # 克隆路径：新/源曲线集合 Id 成对保存，供写后校验逐对比曲线行数。
     wtt_copy_pairs: list = field(default_factory=list)
+    # 克隆路径多塔（P1-3）：全部新气象配置 Id、对应源 Id、以及被 ReferenceClimatology_Id
+    # 引用的那一行源 Id。三者顺序一一对应（climato_config_ids[i] ← climato_source_ids[i]）。
+    climato_config_ids: list = field(default_factory=list)
+    climato_source_ids: list = field(default_factory=list)
+    reference_climatology_source_id: str = ""
+    # 时序链接行（P2-1 收口）：参与时序合成的塔由**源对象的显式选择**决定（克隆路径按源
+    # WRAAnalysis_TemporalClimatology 逐行克隆）或由 --temporal-element 显式指定（seed）。
+    # temporal_config_ids[i] ← temporal_source_ids[i]（克隆）；seed 只用前者。
+    # 写后校验的期望条数取自这两个列表，不再按「temporal 开关 → 1 条」推断。
+    temporal_config_ids: list = field(default_factory=list)
+    temporal_source_ids: list = field(default_factory=list)
+    # seed：参与时序合成的塔元素 Id（与 temporal_config_ids 一一对应；克隆路径为空，
+    # 因为源侧只想得到配置 Id）。P2-2：下游从 plan 读「元素→temporal」，不回解 SQL。
+    temporal_element_ids: list = field(default_factory=list)
+    # seed 多塔（P1-3 seed 侧）：每座测风塔一行气象配置的冻结映射，下游（Launcher/Excel/
+    # 报告）直接读这里，不再回解析 SQL 文本。元素→机型映射见 spec.element_type_map。
+    climatology_rows: list = field(default_factory=list)
+    # 风机元素 → 本综合自己的 WRAWTType 新 Id（写后逐元素回读比对，抓「全挂第一个」）。
+    wt_type_map: dict = field(default_factory=dict)
+    # seed 多机型（P1-2）：(新 WRAWTType Id, 机型库 Id) 成对，供写后校验逐机型比子树。
+    wt_type_pairs: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = self.__dict__.copy()
@@ -1307,6 +1568,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         return mw.ImportResult(False, mw.ImportCode.PRECONDITION, str(exc))
     except LookupError as exc:
         return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+    warnings: list[dict] = [warn.to_dict()] if warn else []
 
     # 3) CFD 结果链（CFD结果选取）：Case 的 DASCFDObject（可选按热稳定度过滤）
     cfd_filter = ""
@@ -1352,19 +1614,36 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     ref_anchor = {"Wake_AlphaMax": ref_params[0][0],
                   "SpeedReductionModel": ref_params[0][1],
                   "Weibull_MethodMapping": ref_params[0][2]}
-    # 气象配置：克隆源的链接行（金样每综合恰 1 行）
-    link_rows = _rows(db, "SELECT WRAAnalysisClimatologyConfiguration_Id "
-                          "FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id=" +
-                      _lit(source["id"]) + ";")
-    if len(link_rows) != 1:
+    # 气象配置：克隆源的全部链接行（单塔=1，多塔=N），并标出哪一行被
+    # WRAAnalysis.ReferenceClimatology_Id 引用（参考塔那行）。P1-3：过去这里
+    # 「链接行必须恰 1 行」直接 fail-closed，多塔综合无法克隆。
+    link_rows = _rows(
+        db,
+        "SELECT l.WRAAnalysisClimatologyConfiguration_Id, "
+        "CASE WHEN a.ReferenceClimatology_Id=l.WRAAnalysisClimatologyConfiguration_Id "
+        "THEN 1 ELSE 0 END "
+        "FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+        "JOIN dbo.WRAAnalysis a ON a.Id=l.WRAAnalysis_Id "
+        "WHERE l.WRAAnalysis_Id=" + _lit(source["id"]) +
+        " ORDER BY l.WRAAnalysisClimatologyConfiguration_Id;")
+    if not link_rows:
         return mw.ImportResult(False, mw.ImportCode.INPUT,
-                               f"克隆源 {source['name']} 有 {len(link_rows)} 行气象配置链接"
-                               "（多塔场景未支持，fail-closed；金样单塔=1）")
-    ref_cc_id = link_rows[0][0]
-    ref_cc, err = _clone_literals_result(db, "WRAAnalysisClimatologyConfiguration",
-                                         T_CLIMATO_CONFIG, "Id=" + _lit(ref_cc_id), {})
-    if err:
-        return err
+                               f"克隆源 {source['name']} 没有气象配置链接行（fail-closed）")
+    src_cc_ids = [r[0] for r in link_rows]
+    if len(set(src_cc_ids)) != len(src_cc_ids):
+        # P2-5：重复链接行（同一配置被连两次）会在事务内撞主键，错误信息指向 SQL 约束
+        # 而不是「源数据重复」。先于 INSERT fail-closed 并说清是源数据问题。
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"克隆源 {source['name']} 的气象配置链接行重复：{len(src_cc_ids)} 行指向 "
+            f"{len(set(src_cc_ids))} 个配置（fail-closed，未写库）")
+    ref_hits = [r[0] for r in link_rows if _bool_token(r[1])]
+    if len(ref_hits) != 1:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"克隆源 {source['name']} 的 ReferenceClimatology_Id 不在其 "
+            f"{len(src_cc_ids)} 行气象配置链接内（命中 {len(ref_hits)} 行，fail-closed）")
+    src_ref_cc_id = ref_hits[0]
     ref_lp_rows = _rows(db, "SELECT Id FROM dbo.WRAAnalysisLargeParkConfiguration "
                             "WHERE WRAAnalysis_Id=" + _lit(source["id"]) + ";")
     if len(ref_lp_rows) != 1:
@@ -1411,7 +1690,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     analysis_id = str(uuid.uuid4())
     a_lit, cc_link_a = _lit(analysis_id), _lit(analysis_id)
     co_id = str(uuid.uuid4())
-    cc_id = str(uuid.uuid4())
+    # 每个源气象配置行一个新 Id；参考行的新 Id 就是 WRAAnalysis.ReferenceClimatology_Id。
+    new_cc_ids = {src: str(uuid.uuid4()) for src in src_cc_ids}
+    cc_id = new_cc_ids[src_ref_cc_id]
     param_id = str(uuid.uuid4())
     lp_id = str(uuid.uuid4())
     outputs_id = str(uuid.uuid4())
@@ -1480,18 +1761,21 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                 False, mw.ImportCode.INPUT,
                 f"克隆源元素 {r[0]} 引用的机型快照 {r[3]} 不在克隆源的 WRAWTType 中（fail-closed）")
 
-    overrides = {
-        "Global_ComputeWindSpeedProfiles": _num(int(spec.compute_profiles)),
-        "Global_ComputeWake": _num(int(spec.compute_wake)),
-        "Global_ComputeCurtailment": _num(int(spec.compute_curtailment)),
-        "Global_ComputeTemporalSynthesis": _num(int(spec.compute_temporal)),
-    }
     params_overrides: dict[str, Any] = {}
-    for col, lit in overrides.items():
-        params_overrides[col] = lit
-    params_overrides["Climatology_ReferenceAirDensity"] = _num(spec.density)
-    params_overrides["Climatology_ReferenceAirDensityAltitude"] = _num(spec.altitude)
-    params_overrides["Global_SectorStep"] = _num(spec.sector_step)
+    if spec.compute_profiles is not None:
+        params_overrides["Global_ComputeWindSpeedProfiles"] = _num(int(spec.compute_profiles))
+    if spec.compute_wake is not None:
+        params_overrides["Global_ComputeWake"] = _num(int(spec.compute_wake))
+    if spec.compute_curtailment is not None:
+        params_overrides["Global_ComputeCurtailment"] = _num(int(spec.compute_curtailment))
+    if spec.compute_temporal is not None:
+        params_overrides["Global_ComputeTemporalSynthesis"] = _num(int(spec.compute_temporal))
+    if spec.density is not None:
+        params_overrides["Climatology_ReferenceAirDensity"] = _num(spec.density)
+    if spec.altitude is not None:
+        params_overrides["Climatology_ReferenceAirDensityAltitude"] = _num(spec.altitude)
+    if spec.sector_step is not None:
+        params_overrides["Global_SectorStep"] = _num(spec.sector_step)
     if spec.compute_iec is not None:
         params_overrides["Global_ComputeIec"] = _num(int(spec.compute_iec))
     if spec.compute_extreme_wind is not None:
@@ -1550,14 +1834,110 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     if err:
         return err
 
-    cc_overrides = {"Id": _lit(cc_id), "UseTurbulence": _num(int(spec.use_turbulence))}
-    if spec.height is not None:
-        cc_overrides["SelectedHeight"] = _num(spec.height)
-    cc_lit, err = _clone_literals_result(db, "WRAAnalysisClimatologyConfiguration",
-                                         T_CLIMATO_CONFIG, "Id=" + _lit(ref_cc_id), cc_overrides)
-    if err:
-        return err
-    cc_lit["Id"] = _lit(cc_id)
+    # P1-1：源行那三列可能为 NULL（且用户未显式传参）。旧实现直接 float("NULL")
+    # 抛 ValueError 穿出 build_plan，调用方连「未写库」都拿不到。回退链：
+    # 显式值 → 克隆源有效值 → 表单默认；NULL 视为无源值。
+    effective_density = _effective_number(
+        params_lit, "Climatology_ReferenceAirDensity", DEFAULT_DENSITY,
+        warnings, "空气密度")
+    effective_altitude = _effective_number(
+        params_lit, "Climatology_ReferenceAirDensityAltitude", DEFAULT_ALTITUDE,
+        warnings, "参考海拔")
+    effective_sector_step = _effective_number(
+        params_lit, "Global_SectorStep", DEFAULT_SECTOR_STEP,
+        warnings, "分离区输出")
+    effective_compute_profiles = _bool_token(params_lit["Global_ComputeWindSpeedProfiles"])
+    effective_compute_wake = _bool_token(params_lit["Global_ComputeWake"])
+    effective_compute_curtailment = _bool_token(params_lit["Global_ComputeCurtailment"])
+    effective_compute_temporal = _bool_token(params_lit["Global_ComputeTemporalSynthesis"])
+
+    # 逐行克隆全部气象配置（P1-3 多塔）。`--use-turbulence` / `--height` 属于「参考点/
+    # 气象参考」表单区，只作用于**被 WRAAnalysis.ReferenceClimatology_Id 引用的那一行**；
+    # 其余塔行原样继承各自的源值（不因主塔设置而改写从属塔）。
+    cc_lits: list[tuple[str, dict[str, str]]] = []
+    ref_cc_lit: Optional[dict[str, str]] = None
+    for src_cc in src_cc_ids:
+        cc_overrides = {"Id": _lit(new_cc_ids[src_cc])}
+        if src_cc == src_ref_cc_id:
+            if spec.use_turbulence is not None:
+                cc_overrides["UseTurbulence"] = _num(int(spec.use_turbulence))
+            if spec.height is not None:
+                cc_overrides["SelectedHeight"] = _num(spec.height)
+        lit, err = _clone_literals_result(db, "WRAAnalysisClimatologyConfiguration",
+                                          T_CLIMATO_CONFIG, "Id=" + _lit(src_cc), cc_overrides)
+        if err:
+            return err
+        lit["Id"] = _lit(new_cc_ids[src_cc])
+        # P2-4：源行关键列为 NULL 时不能静默克隆 NULL（新综合会变成不可用对象，
+        # 而写后校验的 NULL==NULL 还会通过）。只守两处具名缺口：
+        #   ① 任意塔行的 Climatology_Id；② 参考塔行的 SelectedHeight。
+        if str(lit.get("Climatology_Id", "")).strip().upper() == "NULL":
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的气象配置行 {src_cc} 的 Climatology_Id 为 NULL"
+                "（源数据不完整，fail-closed，未写库）")
+        if (src_cc == src_ref_cc_id
+                and str(lit.get("SelectedHeight", "")).strip().upper() == "NULL"):
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的参考气象配置行 {src_cc} 的 SelectedHeight 为 NULL"
+                "（源数据不完整；可用 --height 显式给值，fail-closed，未写库）")
+        cc_lits.append((src_cc, lit))
+        if src_cc == src_ref_cc_id:
+            ref_cc_lit = lit
+    assert ref_cc_lit is not None
+    effective_use_turbulence = _bool_token(ref_cc_lit["UseTurbulence"])
+    effective_height = _float_token(ref_cc_lit.get("SelectedHeight"))
+
+    # 时序链接行（P2-1）：**temporal 用哪些塔由源对象的显式选择决定**——用户口径是
+    # 「计算时序时人为指定参考塔（代表性最好的塔）」或「选时序完全重合的塔」，克隆时
+    # 源对象已包含这个显式选择，不需要也不允许从塔数推断。因此逐行克隆源的
+    # WRAAnalysis_TemporalClimatology，条数与源一致（1 塔 1 条、多塔按源实际选择）。
+    #   · 源 compute_temporal=1 但 0 条链接行 -> 源对象自相矛盾，拒；
+    #   · 链接行引用的配置 Id 不在源气象配置集合内 -> 越界，拒；
+    #   · 重复链接行 -> 拒（先于 INSERT）。
+    # 显式 --no-compute-temporal 仍是最强覆盖：不读、不写链接行（旧行为不变）。
+    # 显式 --compute-temporal 打开但源没有选择时，只有单塔可以无歧义地取唯一塔；
+    # 多塔无从推断 -> 拒（要求换带时序选择的源，或改用 --seed --temporal-element）。
+    temporal_src_ids: list[str] = []
+    if effective_compute_temporal:
+        t_rows = _rows(
+            db,
+            "SELECT WRAAnalysisClimatologyConfiguration_Id "
+            "FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=" +
+            _lit(source["id"]) + " ORDER BY WRAAnalysisClimatologyConfiguration_Id;")
+        t_ids = [r[0] for r in t_rows]
+        if len(set(t_ids)) != len(t_ids):
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的时序链接行重复：{len(t_ids)} 行指向 "
+                f"{len(set(t_ids))} 个配置（fail-closed，未写库）")
+        outside = [t for t in t_ids if t not in new_cc_ids]
+        if outside:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的时序链接行引用了不在其气象配置集合内的配置 Id "
+                f"{', '.join(outside[:3])}（fail-closed，未写库）")
+        if t_ids:
+            temporal_src_ids = t_ids
+            if len(t_ids) < len(src_cc_ids):
+                warnings.append({"message":
+                                 f"temporal 只连了 {len(t_ids)}/{len(src_cc_ids)} 座塔："
+                                 "按源对象的显式选择克隆，未从塔数推断"})
+        elif spec.compute_temporal is None:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的 Global_ComputeTemporalSynthesis=1 但没有"
+                "WRAAnalysis_TemporalClimatology 链接行（源对象自相矛盾，fail-closed，未写库）")
+        elif len(src_cc_ids) == 1:
+            # 单塔显式打开时序：唯一一座塔就是参与塔（旧行为）
+            temporal_src_ids = [src_cc_ids[0]]
+        else:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 有 {len(src_cc_ids)} 座塔且没有时序链接行："
+                "无法推断参与时序合成的塔（时序塔必须人为指定，fail-closed；"
+                "请改用带时序选择的源，或显式 --no-compute-temporal）")
 
     # 侧审 S-P1-1：默认原样克隆源行 ExtremeWindReference_Id（含 NULL/NOT NULL），
     # 需清空走 --clear-extreme-wind-reference；不再静默置 NULL。
@@ -1595,11 +1975,14 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     rollback: list[str] = []
 
     stmts.append(_insert("ComputationObject", co_lit))
-    stmts.append(_insert("WRAAnalysisClimatologyConfiguration", cc_lit))
+    for _src_cc, cc_lit in cc_lits:
+        stmts.append(_insert("WRAAnalysisClimatologyConfiguration", cc_lit))
     stmts.append(_insert("WRAAnalysis", wra_lit))
-    stmts.append(_insert("WRAAnalysis_ClimatologyConfiguration",
-                         {"WRAAnalysis_Id": a_lit,
-                          "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
+    for src_cc, _lit_row in cc_lits:
+        stmts.append(_insert("WRAAnalysis_ClimatologyConfiguration",
+                             {"WRAAnalysis_Id": a_lit,
+                              "WRAAnalysisClimatologyConfiguration_Id":
+                                  _lit(new_cc_ids[src_cc])}))
     stmts.append(_insert("WRAAnalysisParameters", params_lit))
     # 状态输出行：初始置 ExecutionStatus=0 (Ready / 未运行)，避免 GUI 载入强转枚举时因 NULL 抛错
     stmts.append(_insert("WROutputs", {
@@ -1633,10 +2016,11 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         stmts.append(_insert("WRAAnalysis_CFDs",
                              {"WRAAnalysis_Id": a_lit, "CFD_Id": _lit(cfd)}))
     stmts.append(_insert("WRAAnalysisLargeParkConfiguration", lp_lit))
-    if spec.compute_temporal:
+    for t_src in temporal_src_ids:
         stmts.append(_insert("WRAAnalysis_TemporalClimatology",
                              {"WRAAnalysis_Id": cc_link_a,
-                              "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
+                              "WRAAnalysisClimatologyConfiguration_Id":
+                                  _lit(new_cc_ids[t_src])}))
 
     if new_wtt_curve_coll_ids:
         curves_lits = ",".join(_lit(i) for i in new_wtt_curve_coll_ids)
@@ -1668,7 +2052,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         f"DELETE FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis WHERE Id={a_lit};",
-        f"DELETE FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id={_lit(cc_id)};",
+        # 全部新配置行（单塔 1 行、多塔 N 行）一起删
+        "DELETE FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN ("
+        + ",".join(_lit(i) for i in new_cc_ids.values()) + ");",
         f"DELETE FROM dbo.ComputationObject WHERE Id={_lit(co_id)};",
     ])
 
@@ -1677,31 +2063,79 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     rollback_sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
                     + "\n".join(rollback) + "\nCOMMIT;\n")
 
+    plan_spec = SynthesisSpec(
+        site=spec.site, case=spec.case, name=new_name, description=spec.description,
+        clone_from=source["name"], configuration=spec.configuration,
+        stability=spec.stability, density=effective_density, altitude=effective_altitude,
+        sector_step=effective_sector_step, use_turbulence=effective_use_turbulence,
+        compute_profiles=effective_compute_profiles, compute_wake=effective_compute_wake,
+        compute_curtailment=effective_compute_curtailment,
+        compute_temporal=effective_compute_temporal,
+        compute_iec=spec.compute_iec,
+        compute_extreme_wind=spec.compute_extreme_wind,
+        height=effective_height,
+        clear_extreme_wind_reference=spec.clear_extreme_wind_reference,
+        seed=spec.seed, reference_climatology=spec.reference_climatology,
+        reference_element=spec.reference_element,
+        computation_id_from=spec.computation_id_from,
+        large_park_z0=spec.large_park_z0,
+        extreme_wind_reference=spec.extreme_wind_reference,
+        wind_turbine_type=spec.wind_turbine_type,
+        parallel_core=spec.parallel_core,
+        wake_mapping_computation=spec.wake_mapping_computation,
+        wake_large_park_computation=spec.wake_large_park_computation,
+        strong_wind_threshold=spec.strong_wind_threshold,
+        rews_rotor_segments=spec.rews_rotor_segments,
+        extreme_wind_type=spec.extreme_wind_type,
+        extreme_wind_speed=spec.extreme_wind_speed,
+        extreme_wind_speed_100_years=spec.extreme_wind_speed_100_years,
+        iec_turbulence_method=spec.iec_turbulence_method,
+        iec_alpha_sigma=spec.iec_alpha_sigma,
+        iec_turbulence_curtailment_coeff=spec.iec_turbulence_curtailment_coeff,
+        turbulence_max_coeff=spec.turbulence_max_coeff,
+        turbulence_min_coeff=spec.turbulence_min_coeff,
+        turbulence_power_density_threshold=spec.turbulence_power_density_threshold,
+        matrix_dir_max=spec.matrix_dir_max,
+        matrix_dir_step=spec.matrix_dir_step,
+        matrix_speed_max=spec.matrix_speed_max,
+        matrix_speed_min=spec.matrix_speed_min,
+        matrix_speed_step=spec.matrix_speed_step,
+        weibull_method_mapping=spec.weibull_method_mapping,
+        weibull_method_points=spec.weibull_method_points,
+        param=spec.param,
+    )
+    plan_spec.param_overrides = dict(spec.param_overrides)
+
     plan = WritePlan(
-        spec=spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
+        spec=plan_spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
         case_name=case_name, analysis_id=analysis_id, computation_object_id=co_id,
         climato_config_id=cc_id, name=new_name, synthesis_number=new_number,
         clone_from_name=source["name"], clone_from_id=source["id"],
         element_count=len(element_ids), cpm_count=len(cpm_rows),
         cpm_insert_count=len(new_cpm_ids), cfd_count=len(cfd_ids),
-        temporal=bool(spec.compute_temporal),
+        temporal=effective_compute_temporal,
         clear_extreme_wind_reference=bool(spec.clear_extreme_wind_reference),
         overrides={
-            "density": spec.density, "altitude": spec.altitude,
-            "sector_step": spec.sector_step, "use_turbulence": spec.use_turbulence,
-            "compute_profiles": spec.compute_profiles, "compute_wake": spec.compute_wake,
-            "compute_curtailment": spec.compute_curtailment,
-            "compute_temporal": spec.compute_temporal,
-            "compute_iec": spec.compute_iec, "compute_extreme_wind": spec.compute_extreme_wind,
-            "height": spec.height,
+            "density": effective_density, "altitude": effective_altitude,
+            "sector_step": effective_sector_step, "use_turbulence": effective_use_turbulence,
+            "compute_profiles": effective_compute_profiles, "compute_wake": effective_compute_wake,
+            "compute_curtailment": effective_compute_curtailment,
+            "compute_temporal": effective_compute_temporal,
+            "compute_iec": plan_spec.compute_iec, "compute_extreme_wind": plan_spec.compute_extreme_wind,
+            "height": effective_height,
             "reference_param_wake": ref_anchor,
         },
         sql=sql, rollback_sql=rollback_sql,
-        wt_type_count=len(wtt_rows), wtt_copy_pairs=wtt_copy_pairs)
+        wt_type_count=len(wtt_rows), wtt_copy_pairs=wtt_copy_pairs,
+        climato_config_ids=list(new_cc_ids.values()),
+        climato_source_ids=list(src_cc_ids),
+        reference_climatology_source_id=src_ref_cc_id,
+        temporal_config_ids=[new_cc_ids[t] for t in temporal_src_ids],
+        temporal_source_ids=list(temporal_src_ids))
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
-            "warnings": [warn.to_dict()] if warn else []}
+            "warnings": warnings}
     return mw.ImportResult(True, mw.ImportCode.OK, "写入计划已生成", data=data)
 
 
@@ -1750,18 +2184,21 @@ def _seed_no_pcm_message(case_name: str, missing: list[str]) -> str:
             "补写 PCM，或在 MUP GUI 中观测/生成计算模型后再重试；本接口不分配新键、未写库。")
 
 
-def _seed_wt_type(db: str, spec: SynthesisSpec) -> dict:
-    """解析机型（库 WTType）并校验存量：快照要引用的 4 个子对象必须现存。"""
+def _seed_wt_type(db: str, selector: Optional[str] = None) -> dict:
+    """解析机型（库 WTType）并校验存量：快照要引用的 4 个子对象必须现存。
+
+    selector：机型名或 Id；None 时要求库内唯一机型（P1-2 之前的行为）。
+    """
     lib = _rows(db, "SELECT Id, Name FROM dbo.WTType ORDER BY Name;")
     if not lib:
         raise PreconditionError("库里没有风机机型（WTType）：先用 mup_turbine_import.py 导入机型再来")
-    if spec.wind_turbine_type:
-        hit = [r for r in lib if r[1] == spec.wind_turbine_type or r[0] == spec.wind_turbine_type]
+    if selector:
+        hit = [r for r in lib if r[1] == selector or r[0] == selector]
         if not hit:
-            names = ", ".join(r[1] for r in lib)
-            raise LookupError(f"--wind-turbine-type {spec.wind_turbine_type} 不存在；可用: {names}")
+            names = ", ".join(f"{r[1]}({r[0]})" for r in lib)
+            raise LookupError(f"机型 {selector} 不存在；可用: {names}")
         if len(hit) > 1:
-            raise LookupError(f"机型名 {spec.wind_turbine_type} 不唯一，请用 Id")
+            raise LookupError(f"机型名 {selector} 不唯一，请用 Id")
         chosen = hit[0]
     elif len(lib) == 1:
         chosen = lib[0]
@@ -1797,6 +2234,56 @@ def _seed_wt_type(db: str, spec: SynthesisSpec) -> dict:
             "version": ver[0][0] if ver else WRA_WT_VERSION_FALLBACK,
             "cert": cert, "design": design, "power": power, "thrust": thrust,
             "version_source": "WTTypeVersion" if ver else "fallback"}
+
+
+def _resolve_seed_element_types(db: str, turbine_elements: list[dict],
+                                mapping: dict[str, str]) -> tuple[dict[str, str], list[dict]]:
+    """--element-type：把「风机元素 → 机型」映射解析成库内机型快照来源。
+
+    返回 (element_id → 机型库 Id, 去重后的机型描述列表（按首现顺序）)。
+    fail-closed：元素选择器不是本配置的风机元素、同一元素被指定两次、
+    有风机元素没被映射（列出元素名）——不猜默认机型。
+    """
+    by_selector: dict[str, dict] = {}
+    for e in turbine_elements:
+        by_selector.setdefault(e["label"], e)
+        by_selector.setdefault(e["element_id"], e)
+
+    wt_cache: dict[str, dict] = {}      # 用户写的机型选择器 -> 已解析机型
+    wts: dict[str, dict] = {}           # 机型库 Id -> 机型（去重、保序）
+    wt_by_element: dict[str, str] = {}
+    unknown: list[str] = []
+    duplicates: list[str] = []
+    for elem_sel, wt_sel in mapping.items():
+        elem = by_selector.get(elem_sel)
+        if elem is None:
+            unknown.append(elem_sel)
+            continue
+        if elem["element_id"] in wt_by_element:
+            duplicates.append(elem_sel)
+            continue
+        resolved = wt_cache.get(wt_sel)
+        if resolved is None:
+            resolved = _seed_wt_type(db, wt_sel)
+            wt_cache[wt_sel] = resolved
+        wts.setdefault(resolved["id"], resolved)
+        wt_by_element[elem["element_id"]] = resolved["id"]
+
+    if unknown:
+        names = ", ".join(f"{e['label']}({e['element_id']})" for e in turbine_elements)
+        raise LookupError(
+            f"--element-type 里的 {', '.join(unknown)} 不是本配置的风机元素；可用: {names}")
+    if duplicates:
+        raise LookupError(
+            f"--element-type 里同一风机元素被指定了多次: {', '.join(duplicates)}（fail-closed）")
+    unmapped = [e["label"] for e in turbine_elements
+                if e["element_id"] not in wt_by_element]
+    if unmapped:
+        raise LookupError(
+            f"--element-type 未覆盖 {len(unmapped)} 个风机元素: "
+            + ", ".join(unmapped[:10]) + (" …" if len(unmapped) > 10 else "")
+            + "（每个风机元素都必须指定机型，fail-closed）")
+    return wt_by_element, list(wts.values())
 
 
 def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
@@ -1932,79 +2419,189 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                 f"键映射源 {key_src['name']} 未覆盖 {len(missing)} 个元素（{labels}）："
                 "同一物理元素必须有 ComputationId 键；请换 --computation-id-from（未写库）")
 
-    # 4) 气象参考（Climatologies + 高度集）
+    # 4) 测风塔气象：一塔一气象（用户口径）。参考塔的气象来自 --reference-climatology；
+    #    其余塔必须用 --element-climatology 显式指定（气象名可能很长、包含元素名，但不猜）。
     if not (spec.reference_climatology and spec.reference_climatology.strip()):
         raise PreconditionError("--seed 必须指定 --reference-climatology")
-    clim = _rows(db, "SELECT Id, Name FROM dbo.Climatologies WHERE " +
-                 mw._sql_name_or_id("Name", "Id", spec.reference_climatology) + ";")
-    if not clim:
-        avail = ", ".join(r[0] for r in _rows(
-            db, "SELECT Name FROM dbo.Climatologies ORDER BY Name;"))
-        raise LookupError(f"气象参考 {spec.reference_climatology} 不存在；可用: {avail}")
-    if len(clim) > 1:
-        raise LookupError(f"气象参考 {spec.reference_climatology} 不唯一，请用 Id")
-    clim_id = clim[0][0]
-    heights = [float(r[0]) for r in _rows(
-        db, "SELECT Meter FROM dbo.ClimatologyHeights WHERE Climatology_Id=" +
-        _lit(clim_id) + " ORDER BY Meter;")]
-    if not heights:
-        raise PreconditionError(
-            f"气象参考 {spec.reference_climatology} 没有高度行（ClimatologyHeights）："
-            "先用 mup_weather_import.py 导入")
-    if spec.height is None:
-        if len(heights) != 1:
-            raise LookupError(
-                f"--height 必填：气象参考 {spec.reference_climatology} 有 {len(heights)} 个高度 {heights}")
-        height = heights[0]
-    else:
-        height = spec.height
-        if not any(abs(h - height) < 1e-6 for h in heights):
-            raise LookupError(
-                f"--height {height} 不在气象参考 {spec.reference_climatology} 的高度集 {heights} 内")
 
-    # 5) 气象参考塔元素（多塔时默认沿用键映射源的参考塔，可用 --reference-element 指定）
-    if spec.reference_element:
-        sel = spec.reference_element
+    def _elem_of(sel: str, flag: str) -> dict:
         hit = [e for e in mast_elements if e["label"] == sel or e["element_id"] == sel]
         if not hit:
             names = ", ".join(f"{e['label']}({e['element_id']})" for e in mast_elements)
-            raise LookupError(f"--reference-element {sel} 不是配置里的测风塔；可用: {names}")
-        ref_element = hit[0]
+            raise LookupError(f"{flag} 的 {sel} 不是本配置里的测风塔；可用: {names}")
+        if len(hit) > 1:
+            raise LookupError(f"{flag} 的 {sel} 命中 {len(hit)} 座测风塔，请用元素 Id")
+        return hit[0]
+
+    def _resolve_pairs(raw: dict, flag: str) -> dict[str, str]:
+        """selector 映射 → 元素 element_id 映射（未知元素/同一元素两次都 fail-closed）。"""
+        out: dict[str, str] = {}
+        for sel, value in raw.items():
+            element = _elem_of(sel, flag)
+            if element["element_id"] in out:
+                raise LookupError(
+                    f"{flag} 里同一测风塔被指定了多次: {sel}（fail-closed）")
+            out[element["element_id"]] = value
+        return out
+
+    clim_map = _resolve_pairs(spec.climatology_map, "--element-climatology")
+    height_map = _resolve_pairs(spec.height_map, "--element-height")
+    use_turbulence_map = _resolve_pairs(spec.use_turbulence_map,
+                                       "--element-use-turbulence")
+    # 每塔一行 vs 旧单塔路径：显式给了任一按塔参数，或配置本来就有多座塔 -> 每塔一行。
+    per_tower = bool(clim_map or height_map or use_turbulence_map
+                     or spec.temporal_elements or len(mast_elements) > 1)
+    if len(mast_elements) > 1 and not clim_map:
+        names = ", ".join(f"{e['label']}({e['element_id']})" for e in mast_elements)
+        raise LookupError(
+            f"配置里有 {len(mast_elements)} 座测风塔：必须用 --element-climatology 给每座塔"
+            "指定气象（一塔一气象，不靠名字猜）；可用塔: " + names)
+
+    # 5) 参考塔元素：--reference-element 显式指定；单塔即那座塔；多塔时允许把
+    #    `--element-climatology` 里**唯一省略的那一座**当参考塔（它的气象沿用
+    #    --reference-climatology），否则必须显式指定 —— 不猜。
+    if spec.reference_element:
+        ref_element = _elem_of(spec.reference_element, "--reference-element")
     elif len(mast_elements) == 1:
         ref_element = mast_elements[0]
     else:
-        if not key_src["id"]:
-            names = ", ".join(f"{e['label']}({e['element_id']})" for e in mast_elements)
-            raise LookupError("零综合 case 配置里有多个测风塔，请用 --reference-element "
-                              "指定气象参考塔: " + names)
-        src_cc = _rows(
-            db,
-            "SELECT cc.Element_Id FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
-            "JOIN dbo.WRAAnalysisClimatologyConfiguration cc "
-            "ON cc.Id=l.WRAAnalysisClimatologyConfiguration_Id WHERE l.WRAAnalysis_Id=" +
-            _lit(key_src["id"]) + ";")
-        candidate = src_cc[0][0] if len(src_cc) == 1 else None
-        hit = [e for e in mast_elements if e["element_id"] == candidate]
-        if not hit:
+        omitted = [e for e in mast_elements if e["element_id"] not in clim_map]
+        if len(omitted) != 1:
             names = ", ".join(f"{e['label']}({e['element_id']})" for e in mast_elements)
             raise LookupError(
-                f"配置里有 {len(mast_elements)} 个测风塔，请用 --reference-element 指定气象参考塔: {names}")
-        ref_element = hit[0]
-        warnings.append({"message":
-                         f"配置有 {len(mast_elements)} 个测风塔，气象参考塔默认沿用 "
-                         f"{key_src['name']} 的参考塔 {ref_element['label']}；"
-                         "需要别的塔请加 --reference-element"})
-    ref_keys = key_map.get(ref_element["element_id"]) or []
-    if len(ref_keys) != 1:
-        raise PreconditionError(
-            f"参考塔 {ref_element['label']} 在键映射源 {key_src['name']} 里有 "
-            f"{len(ref_keys)} 个计算点（金样塔=1），fail-closed")
+                f"配置里有 {len(mast_elements)} 座测风塔，请用 --reference-element 指定气象"
+                "参考塔，或在 --element-climatology 里只省略参考塔一座；可用塔: " + names)
+        ref_element = omitted[0]
 
-    # 6) 机型快照（每库机型 1 行 + 自有认证/设计/曲线子树深拷贝）
-    wt = _seed_wt_type(db, spec)
-    if wt["version_source"] == "fallback":
-        warnings.append({"message":
-                         f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 {WRA_WT_VERSION_FALLBACK}"})
+    tower_elements = mast_elements if per_tower else [ref_element]
+    # 参考塔以外的每一座都必须显式映射气象（一塔一气象，不拿参考气象兜底猜 ——
+    # 真实数据里元素名与气象名不对应，如 Mast1 ↔ C1831）。
+    missing_clim = [e["label"] for e in tower_elements
+                    if e["element_id"] != ref_element["element_id"]
+                    and e["element_id"] not in clim_map]
+    if missing_clim:
+        raise LookupError(
+            f"--element-climatology 未覆盖 {len(missing_clim)} 座测风塔: "
+            + ", ".join(missing_clim[:10]) + (" …" if len(missing_clim) > 10 else "")
+            + "（一塔一气象，必须显式指定，fail-closed；参考塔可省略）")
+
+    # 5b) 每座塔的气象 / 高度 / UseTurbulence：全部显式给出或由库内数据唯一确定。
+    clim_cache: dict[str, tuple[str, str]] = {}
+
+    def _clim_of(selector: str) -> tuple[str, str]:
+        if selector not in clim_cache:
+            rows = _rows(db, "SELECT Id, Name FROM dbo.Climatologies WHERE " +
+                         mw._sql_name_or_id("Name", "Id", selector) + ";")
+            if not rows:
+                avail = ", ".join(r[0] for r in _rows(
+                    db, "SELECT Name FROM dbo.Climatologies ORDER BY Name;"))
+                raise LookupError(f"气象参考 {selector} 不存在；可用: {avail}")
+            if len(rows) > 1:
+                raise LookupError(f"气象参考 {selector} 不唯一，请用 Id")
+            clim_cache[selector] = (rows[0][0], rows[0][1])
+        return clim_cache[selector]
+
+    heights_cache: dict[str, list[float]] = {}
+
+    def _heights_of(clim_id: str, label: str) -> list[float]:
+        if clim_id not in heights_cache:
+            heights_cache[clim_id] = [float(r[0]) for r in _rows(
+                db, "SELECT Meter FROM dbo.ClimatologyHeights WHERE Climatology_Id=" +
+                _lit(clim_id) + " ORDER BY Meter;")]
+        heights = heights_cache[clim_id]
+        if not heights:
+            raise PreconditionError(
+                f"气象 {label} 没有高度行（ClimatologyHeights）："
+                "先用 mup_weather_import.py 导入")
+        return heights
+
+    def _has_turbulence(clim_id: str, height: float) -> bool:
+        """该气象该高度是否导入了 TI/TISD（ClimatologyHeight_Id 关联）。
+
+        用户口径：UseTurbulence 由「该气象是否导入 TI/TISD」决定 —— 导入了才用。
+        这是**启发式默认值，不是 GUI 语义的复刻**：2026-11-12 的 36 库只读取证里，
+        「UseTurbulence=1 但无 TI/TISD」0 例（正分支无反例），但「=0 且有 TI/TISD」
+        有 16 例（同一气象同一高度 0/1 并存），对这些历史状态本判定会写 1。
+        要复刻它们用 --element-use-turbulence <塔>=false；详见
+        docs/09-规范与手册/综合写者三态与多塔.md §3.2.1。
+        """
+        rows = _rows(db, (
+            "SELECT COUNT(*) FROM dbo.ClimatologyHeights h "
+            "WHERE h.Climatology_Id=" + _lit(clim_id) +
+            " AND ABS(h.Meter - " + _num(height) + ") < 0.001 AND ("
+            "EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulences t "
+            "WHERE t.ClimatologyHeight_Id=h.Id) OR "
+            "EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulenceStandardDeviations d "
+            "WHERE d.ClimatologyHeight_Id=h.Id));"))
+        return int(rows[0][0]) > 0
+
+    climato_rows: list[dict] = []
+    for element in tower_elements:
+        is_ref = element["element_id"] == ref_element["element_id"]
+        clim_selector = clim_map.get(element["element_id"], spec.reference_climatology)
+        clim_id, clim_name = _clim_of(clim_selector)
+        heights = _heights_of(clim_id, clim_name)
+        if element["element_id"] in height_map:
+            height = height_map[element["element_id"]]
+            if not any(abs(h - height) < 1e-6 for h in heights):
+                raise LookupError(
+                    f"--element-height {element['label']}={height} 不在气象 {clim_name} "
+                    f"的高度集 {heights} 内")
+        elif is_ref and spec.height is not None:
+            height = spec.height
+            if not any(abs(h - height) < 1e-6 for h in heights):
+                raise LookupError(
+                    f"--height {height} 不在气象参考 {spec.reference_climatology} "
+                    f"的高度集 {heights} 内")
+        elif len(heights) == 1:
+            height = heights[0]
+        elif is_ref:
+            raise LookupError(
+                f"--height 必填：气象参考 {spec.reference_climatology} 有 "
+                f"{len(heights)} 个高度 {heights}")
+        else:
+            raise LookupError(
+                f"--element-height 必填：测风塔 {element['label']} 的气象 {clim_name} 有 "
+                f"{len(heights)} 个高度 {heights}（无法判断用哪个，fail-closed）")
+        # UseTurbulence 优先级：--use-turbulence（只对参考行，最高）→ 按塔显式覆盖 →
+        # TI/TISD 自动判定。单塔旧路径（没有任何按塔参数）保持「未勾即 0」且不查 TI 表。
+        if is_ref and spec.use_turbulence is not None:
+            use_turbulence = bool(spec.use_turbulence)
+        elif element["element_id"] in use_turbulence_map:
+            use_turbulence = use_turbulence_map[element["element_id"]]
+        elif per_tower:
+            use_turbulence = _has_turbulence(clim_id, height)
+        else:
+            use_turbulence = False
+        keys = key_map.get(element["element_id"]) or []
+        if len(keys) != 1:
+            raise PreconditionError(
+                f"测风塔 {element['label']} 在键映射源 {key_src['name']} 里有 "
+                f"{len(keys)} 个计算点（金样塔=1），fail-closed")
+        climato_rows.append({
+            "element_id": element["element_id"], "element_label": element["label"],
+            "climatology_id": clim_id, "climatology_name": clim_name,
+            "height": height, "use_turbulence": use_turbulence,
+            "computation_id": int(keys[0]), "cc_id": str(uuid.uuid4())})
+
+    row_by_element = {r["element_id"]: r for r in climato_rows}
+    ref_row = row_by_element[ref_element["element_id"]]
+    height = ref_row["height"]
+
+    # 6) 机型快照：未给 --element-type 时沿用「全库唯一机型/--wind-turbine-type」单机型行为；
+    #    给了 --element-type 则按元素映射到多个机型，各自建一套快照子树（P1-2）。
+    if spec.element_type_map:
+        wt_by_element, wts = _resolve_seed_element_types(db, turbine_elements,
+                                                         spec.element_type_map)
+    else:
+        wt = _seed_wt_type(db, spec.wind_turbine_type)
+        wts = [wt]
+        wt_by_element = {e["element_id"]: wt["id"] for e in turbine_elements}
+    for wt in wts:
+        if wt["version_source"] == "fallback":
+            warnings.append({"message":
+                             f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 "
+                             f"{WRA_WT_VERSION_FALLBACK}"})
 
     # 7) 同名/同序号冲突（与克隆路径同口径）
     new_number = max([a["number"] for a in analyses] + [0]) + 1
@@ -2022,30 +2619,40 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     # 8) 新 Id
     analysis_id = str(uuid.uuid4())
     co_id = str(uuid.uuid4())
-    cc_id = str(uuid.uuid4())
+    # 参考塔那行的新 Id 就是 WRAAnalysis.ReferenceClimatology_Id（每塔一行，各有新 Id）。
+    cc_id = ref_row["cc_id"]
     param_id = str(uuid.uuid4())
     lp_id = str(uuid.uuid4())
-    wt_type_id = str(uuid.uuid4())
-    wt_cert_id = str(uuid.uuid4())
-    wt_design_id = str(uuid.uuid4())
-    wt_power_id = str(uuid.uuid4())
-    wt_thrust_id = str(uuid.uuid4())
+    wt_type_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
+    wt_cert_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
+    wt_design_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
+    wt_power_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
+    wt_thrust_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
     new_element_ids = {e["element_id"]: str(uuid.uuid4()) for e in elements}
     surface_ids = [str(uuid.uuid4()) for _ in mapping_elements]
     surface_of = {e["element_id"]: sid for e, sid in zip(mapping_elements, surface_ids)}
 
     # 9) 参数：默认键 + pin + 表单旗
+    seed_density = spec.density if spec.density is not None else DEFAULT_DENSITY
+    seed_altitude = spec.altitude if spec.altitude is not None else DEFAULT_ALTITUDE
+    seed_sector_step = spec.sector_step if spec.sector_step is not None else DEFAULT_SECTOR_STEP
+    seed_use_turbulence = bool(ref_row["use_turbulence"])
+    seed_compute_profiles = bool(spec.compute_profiles) if spec.compute_profiles is not None else False
+    seed_compute_wake = bool(spec.compute_wake) if spec.compute_wake is not None else False
+    seed_compute_curtailment = bool(spec.compute_curtailment) if spec.compute_curtailment is not None else False
+    seed_compute_temporal = bool(spec.compute_temporal) if spec.compute_temporal is not None else False
+
     param_lit = _seed_defaults(
         db, {c: k for c, k in PARAM_DEFAULTS_KEY.items() if c not in PARAM_PINS},
         "WRAAnalysisParameters")
     param_lit.update(PARAM_PINS)
-    param_lit["Climatology_ReferenceAirDensity"] = _num(spec.density)
-    param_lit["Climatology_ReferenceAirDensityAltitude"] = _num(spec.altitude)
-    param_lit["Global_SectorStep"] = _num(spec.sector_step)
-    param_lit["Global_ComputeWindSpeedProfiles"] = _num(int(spec.compute_profiles))
-    param_lit["Global_ComputeWake"] = _num(int(spec.compute_wake))
-    param_lit["Global_ComputeCurtailment"] = _num(int(spec.compute_curtailment))
-    param_lit["Global_ComputeTemporalSynthesis"] = _num(int(spec.compute_temporal))
+    param_lit["Climatology_ReferenceAirDensity"] = _num(seed_density)
+    param_lit["Climatology_ReferenceAirDensityAltitude"] = _num(seed_altitude)
+    param_lit["Global_SectorStep"] = _num(seed_sector_step)
+    param_lit["Global_ComputeWindSpeedProfiles"] = _num(int(seed_compute_profiles))
+    param_lit["Global_ComputeWake"] = _num(int(seed_compute_wake))
+    param_lit["Global_ComputeCurtailment"] = _num(int(seed_compute_curtailment))
+    param_lit["Global_ComputeTemporalSynthesis"] = _num(int(seed_compute_temporal))
     if spec.compute_iec is not None:
         param_lit["Global_ComputeIec"] = _num(int(spec.compute_iec))
     if spec.compute_extreme_wind is not None:
@@ -2108,18 +2715,21 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         "LargeParkParameters_Name": _sql_text(DEFAULT_LARGE_PARK_NAME),
     })
 
-    # 11) 极风参考：缺省 (NULL,0)；给了元素则 (该塔 Element_Id, 该塔计算点)
+    # 11) 极风参考：缺省 (NULL,0)；给了元素则 (该塔 Element_Id, 该塔计算点)。
+    #     P1-3 seed 侧：每塔都有自己的配置行，因此可指向任一一座已建塔（不再限参考塔）。
     if spec.extreme_wind_reference:
         sel = spec.extreme_wind_reference
         hit = [e for e in mast_elements if e["label"] == sel or e["element_id"] == sel]
         if not hit:
             names = ", ".join(f"{e['label']}({e['element_id']})" for e in mast_elements)
             raise LookupError(f"--extreme-wind-reference {sel} 不是本配置里的测风塔；可用: {names}")
-        if hit[0]["element_id"] != ref_element["element_id"]:
+        ewr_row = row_by_element.get(hit[0]["element_id"])
+        if ewr_row is None:
             raise LookupError(
-                "本接口只建 1 行气象配置，--extreme-wind-reference 只能是气象参考塔 "
-                f"{ref_element['label']}（多参考塔未支持，fail-closed）")
-        ewr_ref, ewr_point = _lit(ref_element["element_id"]), _num(int(ref_keys[0]))
+                f"--extreme-wind-reference {sel} 没有对应的气象配置行（本综合只给 "
+                + ", ".join(r["element_label"] for r in climato_rows)
+                + " 建了行，fail-closed）")
+        ewr_ref, ewr_point = _lit(ewr_row["element_id"]), _num(ewr_row["computation_id"])
     else:
         ewr_ref, ewr_point = "NULL", _num(0)
 
@@ -2135,19 +2745,25 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     stmts.append(_insert("ComputationObject", {
         "Id": _lit(co_id), "Discriminator": _lit(DISC_WRA_OBJECT),
         "Micro_AtlasId": "NULL", "CFD_Id": "NULL", "Parent_Id": _lit(case_id)}))
-    stmts.append(_insert("WRAAnalysisClimatologyConfiguration", {
-        "Id": _lit(cc_id), "ComputationId": _num(int(ref_keys[0])),
-        "UseTurbulence": _num(int(spec.use_turbulence)), "SelectedHeight": _num(height),
-        "AlphaSigmaCoefficient": "NULL", "Climatology_Id": _lit(clim_id),
-        "Element_Id": _lit(ref_element["element_id"])}))
+    # 每座测风塔 1 行气象配置（单塔旧路径时就是参考塔那 1 行）。
+    # AlphaSigmaCoefficient 仍写 NULL：三种取值并存，语义属既有 unknown（文档 §3）。
+    for row in climato_rows:
+        stmts.append(_insert("WRAAnalysisClimatologyConfiguration", {
+            "Id": _lit(row["cc_id"]), "ComputationId": _num(row["computation_id"]),
+            "UseTurbulence": _num(int(row["use_turbulence"])),
+            "SelectedHeight": _num(row["height"]),
+            "AlphaSigmaCoefficient": "NULL",
+            "Climatology_Id": _lit(row["climatology_id"]),
+            "Element_Id": _lit(row["element_id"])}))
     stmts.append(_insert("WRAAnalysis", {
         "Id": a_lit, "Description": _sql_text(spec.description), "Name": _sql_text(new_name),
         "SynthesisNumber": _num(new_number),
         "ExtremeWindReferencePointId": ewr_point, "ExtremeWindReference_Id": ewr_ref,
         "ReferenceClimatology_Id": _lit(cc_id), "ComputationObject_Id": _lit(co_id)}))
-    stmts.append(_insert("WRAAnalysis_ClimatologyConfiguration", {
-        "WRAAnalysis_Id": a_lit,
-        "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
+    for row in climato_rows:
+        stmts.append(_insert("WRAAnalysis_ClimatologyConfiguration", {
+            "WRAAnalysis_Id": a_lit,
+            "WRAAnalysisClimatologyConfiguration_Id": _lit(row["cc_id"])}))
     stmts.append(_insert("WRAAnalysisParameters", param_lit))
     # 状态输出行：初始置 ExecutionStatus=0 (Ready / 未运行)
     outputs_id = str(uuid.uuid4())
@@ -2157,32 +2773,43 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         "Computation_Duration": "NULL", "ErrorCode": "NULL",
         "WRAnalysis_Id": a_lit,
     }))
-    # 机型子树：认证/设计/两条曲线集与曲线全部落自己的 Id（综合5 的真实 GUI 形状）
-    stmts.append(_copy_wt_row("WTTypeCertification", wt_cert_id, wt["cert"]))
-    stmts.append(_copy_wt_row("WTTypeDesign", wt_design_id, wt["design"]))
-    stmts.append(_copy_wt_row("WTTypeCurveCollection", wt_power_id, wt["power"]))
-    stmts.append(_copy_curves(wt_power_id, wt["power"]))
-    stmts.append(_copy_wt_row("WTTypeCurveCollection", wt_thrust_id, wt["thrust"]))
-    stmts.append(_copy_curves(wt_thrust_id, wt["thrust"]))
-    stmts.append(_insert("WRAWTType", {
-        "Id": _lit(wt_type_id), "IsRews": _num(0), "Version": _sql_text(wt["version"]),
-        "Name": _sql_text(wt["name"]), "WindTurbineTypeId": _lit(wt["id"]),
-        "Certification_Id": _lit(wt_cert_id), "Design_Id": _lit(wt_design_id),
-        "PowerCurves_Id": _lit(wt_power_id), "ThrustCurves_Id": _lit(wt_thrust_id),
-        "WRAAnalysis_Id": a_lit, "TurbulenceIntensity": _num(-100.0)}))
+    # 机型子树：每个不同机型一套「认证/设计/两条曲线集与曲线」，全部落自己的 Id
+    # （综合5 的真实 GUI 形状；P1-2 多机型时每个 WTG 各一套）。
+    for wt in wts:
+        lib_id = wt["id"]
+        new_cert_id = wt_cert_ids[lib_id]
+        new_design_id = wt_design_ids[lib_id]
+        new_power_id = wt_power_ids[lib_id]
+        new_thrust_id = wt_thrust_ids[lib_id]
+        stmts.append(_copy_wt_row("WTTypeCertification", new_cert_id, wt["cert"]))
+        stmts.append(_copy_wt_row("WTTypeDesign", new_design_id, wt["design"]))
+        stmts.append(_copy_wt_row("WTTypeCurveCollection", new_power_id, wt["power"]))
+        stmts.append(_copy_curves(new_power_id, wt["power"]))
+        stmts.append(_copy_wt_row("WTTypeCurveCollection", new_thrust_id, wt["thrust"]))
+        stmts.append(_copy_curves(new_thrust_id, wt["thrust"]))
+        stmts.append(_insert("WRAWTType", {
+            "Id": _lit(wt_type_ids[lib_id]), "IsRews": _num(0),
+            "Version": _sql_text(wt["version"]),
+            "Name": _sql_text(wt["name"]), "WindTurbineTypeId": _lit(lib_id),
+            "Certification_Id": _lit(new_cert_id), "Design_Id": _lit(new_design_id),
+            "PowerCurves_Id": _lit(new_power_id), "ThrustCurves_Id": _lit(new_thrust_id),
+            "WRAAnalysis_Id": a_lit, "TurbulenceIntensity": _num(-100.0)}))
     # 表面区 CPM 行（全零、Element_Id 为空；被 MappingConfiguration.SurfaceZone_Id 引用）
     for sid in surface_ids:
         stmts.append(_insert("WRAAnalysisComputationPointConfidenceMethod", {
             "Id": _lit(sid), "ComputationId": _num(0), "IsNearest": _num(0),
             "Zone_Id": "NULL", "WRAAnalysisElement_Id": "NULL", "IsRadius": _num(0)}))
-    # 元素快照（判别映射：风机/塔/绘图）
+    # 元素快照（判别映射：风机/塔/绘图）；风机元素按 --element-type 映射挂各自机型快照
     for e in elements:
+        if e["discriminator"] == "MTDElementWindTurbine":
+            wt_type_lit = _lit(wt_type_ids[wt_by_element[e["element_id"]]])
+        else:
+            wt_type_lit = "NULL"
         stmts.append(_insert("WRAAnalysisElements", {
             "Id": _lit(new_element_ids[e["element_id"]]),
             "Discriminator": _lit(e["snapshot"]),
             "Element_Id": _lit(e["element_id"]),
-            "WindTurbineType_Id": (_lit(wt_type_id)
-                                   if e["discriminator"] == "MTDElementWindTurbine" else "NULL"),
+            "WindTurbineType_Id": wt_type_lit,
             "WRAAnalysis_Id": a_lit,
             "SurfaceZone_Id": (_lit(surface_of[e["element_id"]])
                                if e["element_id"] in surface_of else "NULL")}))
@@ -2202,13 +2829,49 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         stmts.append(_insert("WRAAnalysis_CFDs",
                              {"WRAAnalysis_Id": a_lit, "CFD_Id": _lit(cfd)}))
     stmts.append(_insert("WRAAnalysisLargeParkConfiguration", lp_lit))
-    if spec.compute_temporal:
-        stmts.append(_insert("WRAAnalysis_TemporalClimatology", {
-            "WRAAnalysis_Id": a_lit,
-            "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
+    # 时间序列综合：参与塔由 --temporal-element 显式指定（用户口径：计算时序时**人为
+    # 指定**参考塔，通常是代表性最好的塔，或选时序完全重合的塔）。单塔缺省即参考塔
+    # （旧行为）；多塔缺省 fail-closed —— 不从塔数推断。
+    temporal_rows: list[dict] = []
+    if seed_compute_temporal:
+        if spec.temporal_elements:
+            selected: list[dict] = []
+            for sel in spec.temporal_elements:
+                element = _elem_of(sel, "--temporal-element")
+                row = row_by_element.get(element["element_id"])
+                if row is None:
+                    raise LookupError(
+                        f"--temporal-element {sel} 没有对应的气象配置行；本综合只给 "
+                        + ", ".join(r["element_label"] for r in climato_rows)
+                        + " 建了行（fail-closed）")
+                if any(x["element_id"] == row["element_id"] for x in selected):
+                    raise LookupError(
+                        f"--temporal-element 重复指定同一测风塔 {sel}（fail-closed）")
+                selected.append(row)
+        elif len(mast_elements) > 1:
+            names = ", ".join(f"{e['label']}({e['element_id']})" for e in mast_elements)
+            raise LookupError(
+                f"配置里有 {len(mast_elements)} 座测风塔：--compute-temporal 打开时必须用 "
+                "--temporal-element 指定参与时序合成的塔（参考塔必须人为指定，无法推断）: "
+                + names)
+        else:
+            selected = [ref_row]
+        temporal_rows = selected
+        for row in temporal_rows:
+            stmts.append(_insert("WRAAnalysis_TemporalClimatology", {
+                "WRAAnalysis_Id": a_lit,
+                "WRAAnalysisClimatologyConfiguration_Id": _lit(row["cc_id"])}))
 
     el_lit = ",".join(_lit(v) for v in new_element_ids.values())
     surface_lit = ",".join(_lit(s) for s in surface_ids) or "NULL"
+    # 单塔（旧路径）保持逐字不变的 `WHERE Id=` 形状；多塔一次删全部新行。
+    cc_id_list = [r["cc_id"] for r in climato_rows]
+    if len(cc_id_list) == 1:
+        del_cc = ("DELETE FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id="
+                  + _lit(cc_id_list[0]) + ";")
+    else:
+        del_cc = ("DELETE FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN ("
+                  + ",".join(_lit(i) for i in cc_id_list) + ");")
     rollback.extend([
         f"DELETE FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysisLargeParkConfiguration WHERE WRAAnalysis_Id={a_lit};",
@@ -2220,16 +2883,20 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         f"DELETE FROM dbo.WRAAnalysisComputationPointConfidenceMethod WHERE Id IN ({surface_lit});",
         f"DELETE FROM dbo.WROutputs WHERE WRAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a_lit};",
-        "DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN "
-        f"({_lit(wt_power_id)},{_lit(wt_thrust_id)});",
-        "DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN "
-        f"({_lit(wt_power_id)},{_lit(wt_thrust_id)});",
-        f"DELETE FROM dbo.WTTypeDesign WHERE Id={_lit(wt_design_id)};",
-        f"DELETE FROM dbo.WTTypeCertification WHERE Id={_lit(wt_cert_id)};",
+        "DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN ("
+        + ",".join(_lit(i) for i in
+                   list(wt_power_ids.values()) + list(wt_thrust_ids.values())) + ");",
+        "DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN ("
+        + ",".join(_lit(i) for i in
+                   list(wt_power_ids.values()) + list(wt_thrust_ids.values())) + ");",
+        "DELETE FROM dbo.WTTypeDesign WHERE Id IN ("
+        + ",".join(_lit(i) for i in wt_design_ids.values()) + ");",
+        "DELETE FROM dbo.WTTypeCertification WHERE Id IN ("
+        + ",".join(_lit(i) for i in wt_cert_ids.values()) + ");",
         f"DELETE FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis WHERE Id={a_lit};",
-        f"DELETE FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id={_lit(cc_id)};",
+        del_cc,
         f"DELETE FROM dbo.ComputationObject WHERE Id={_lit(co_id)};",
     ])
 
@@ -2238,23 +2905,69 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     rollback_sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
                     + "\n".join(rollback) + "\nCOMMIT;\n")
 
+    plan_spec = SynthesisSpec(
+        site=spec.site, case=spec.case, name=new_name, description=spec.description,
+        clone_from=key_src["name"], configuration=spec.configuration,
+        stability=spec.stability, density=seed_density, altitude=seed_altitude,
+        sector_step=seed_sector_step, use_turbulence=seed_use_turbulence,
+        compute_profiles=seed_compute_profiles, compute_wake=seed_compute_wake,
+        compute_curtailment=seed_compute_curtailment,
+        compute_temporal=seed_compute_temporal,
+        compute_iec=spec.compute_iec,
+        compute_extreme_wind=spec.compute_extreme_wind,
+        height=height,
+        clear_extreme_wind_reference=False,
+        seed=True, reference_climatology=spec.reference_climatology,
+        reference_element=ref_element["label"],
+        computation_id_from=spec.computation_id_from,
+        large_park_z0=spec.large_park_z0,
+        extreme_wind_reference=spec.extreme_wind_reference,
+        wind_turbine_type=spec.wind_turbine_type,
+        parallel_core=1 if spec.parallel_core is None else spec.parallel_core,
+        wake_mapping_computation=0 if spec.wake_mapping_computation is None else spec.wake_mapping_computation,
+        wake_large_park_computation=0 if spec.wake_large_park_computation is None else spec.wake_large_park_computation,
+        strong_wind_threshold=10.0 if spec.strong_wind_threshold is None else spec.strong_wind_threshold,
+        rews_rotor_segments=10 if spec.rews_rotor_segments is None else spec.rews_rotor_segments,
+        extreme_wind_type=0 if spec.extreme_wind_type is None else spec.extreme_wind_type,
+        extreme_wind_speed=-1.0 if spec.extreme_wind_speed is None else spec.extreme_wind_speed,
+        extreme_wind_speed_100_years=spec.extreme_wind_speed_100_years,
+        iec_turbulence_method=spec.iec_turbulence_method,
+        iec_alpha_sigma=0.2 if spec.iec_alpha_sigma is None else spec.iec_alpha_sigma,
+        iec_turbulence_curtailment_coeff=0.0 if spec.iec_turbulence_curtailment_coeff is None else spec.iec_turbulence_curtailment_coeff,
+        turbulence_max_coeff=5.0 if spec.turbulence_max_coeff is None else spec.turbulence_max_coeff,
+        turbulence_min_coeff=0.2 if spec.turbulence_min_coeff is None else spec.turbulence_min_coeff,
+        turbulence_power_density_threshold=1.5 if spec.turbulence_power_density_threshold is None else spec.turbulence_power_density_threshold,
+        matrix_dir_max=360.0 if spec.matrix_dir_max is None else spec.matrix_dir_max,
+        matrix_dir_step=1.0 if spec.matrix_dir_step is None else spec.matrix_dir_step,
+        matrix_speed_max=60.0 if spec.matrix_speed_max is None else spec.matrix_speed_max,
+        matrix_speed_min=0.1 if spec.matrix_speed_min is None else spec.matrix_speed_min,
+        matrix_speed_step=0.1 if spec.matrix_speed_step is None else spec.matrix_speed_step,
+        weibull_method_mapping=2 if spec.weibull_method_mapping is None else spec.weibull_method_mapping,
+        weibull_method_points=3 if spec.weibull_method_points is None else spec.weibull_method_points,
+        param=spec.param,
+        element_type=list(spec.element_type),
+    )
+    plan_spec.param_overrides = dict(spec.param_overrides)
+    # P2-2：元素→机型映射冻结在 plan 上（下游从 plan 读，不解析 SQL）。
+    plan_spec.element_type_map = dict(spec.element_type_map)
+
     plan = WritePlan(
-        spec=spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
+        spec=plan_spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
         case_name=case_name, analysis_id=analysis_id, computation_object_id=co_id,
         climato_config_id=cc_id, name=new_name, synthesis_number=new_number,
         clone_from_name=key_src["name"], clone_from_id=key_src["id"],
         element_count=len(elements), cpm_count=cpm_points + len(surface_ids),
         cpm_insert_count=cpm_points + len(surface_ids),
-        cfd_count=len(cfd_ids), temporal=bool(spec.compute_temporal),
+        cfd_count=len(cfd_ids), temporal=seed_compute_temporal,
         clear_extreme_wind_reference=False,
         overrides={
-            "density": spec.density, "altitude": spec.altitude,
-            "sector_step": spec.sector_step, "use_turbulence": spec.use_turbulence,
-            "compute_profiles": spec.compute_profiles, "compute_wake": spec.compute_wake,
-            "compute_curtailment": spec.compute_curtailment,
-            "compute_temporal": spec.compute_temporal,
-            "compute_iec": spec.compute_iec,
-            "compute_extreme_wind": spec.compute_extreme_wind,
+            "density": seed_density, "altitude": seed_altitude,
+            "sector_step": seed_sector_step, "use_turbulence": seed_use_turbulence,
+            "compute_profiles": seed_compute_profiles, "compute_wake": seed_compute_wake,
+            "compute_curtailment": seed_compute_curtailment,
+            "compute_temporal": seed_compute_temporal,
+            "compute_iec": plan_spec.compute_iec,
+            "compute_extreme_wind": plan_spec.compute_extreme_wind,
             "height": height, "large_park_z0": spec.large_park_z0,
             "reference_param_wake": {},
         },
@@ -2262,10 +2975,22 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         mode="seed", key_source_name=key_src["name"], key_source_id=key_src["id"],
         pcm_key_map=pcm_key_map,
         surface_zone_ids=list(surface_ids), surface_count=len(surface_ids),
-        wt_type_id=wt_type_id, wt_type_count=1, wt_type_library_id=wt["id"],
+        wt_type_id=wt_type_ids[wts[0]["id"]], wt_type_count=len(wts),
+        wt_type_library_id=wts[0]["id"],
+        wt_type_pairs=[(wt_type_ids[wt["id"]], wt["id"]) for wt in wts],
         reference_element_id=ref_element["element_id"],
         reference_element_label=ref_element["label"],
-        configuration_id=config_id, configuration_name=config_name)
+        extreme_wind_reference_element_id=(ewr_row["element_id"]
+                                           if spec.extreme_wind_reference else ""),
+        extreme_wind_reference_point=_num(ewr_row["computation_id"])
+        if spec.extreme_wind_reference else "",
+        configuration_id=config_id, configuration_name=config_name,
+        # P1-3 seed 侧：每塔一行气象配置的冻结映射 + 时序选择 + 元素→新快照映射。
+        climato_config_ids=[r["cc_id"] for r in climato_rows],
+        climatology_rows=[dict(r) for r in climato_rows],
+        temporal_config_ids=[r["cc_id"] for r in temporal_rows],
+        temporal_element_ids=[r["element_id"] for r in temporal_rows],
+        wt_type_map={eid: wt_type_ids[lib] for eid, lib in wt_by_element.items()})
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -2281,6 +3006,9 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
     a = _lit(plan.analysis_id)
     checks: dict[str, bool] = {}
     try:
+        # 气象配置可能是 1 行（单塔）或 N 行（多塔）：两者都按「全部新 Id」计数。
+        cc_ids = list(plan.climato_config_ids) or [plan.climato_config_id]
+        cc_id_lits = ",".join(_lit(i) for i in cc_ids)
         counts = _rows(db, (
             "SELECT "
             f"(SELECT COUNT(*) FROM dbo.ComputationObject WHERE Id={_lit(plan.computation_object_id)}"
@@ -2290,9 +3018,9 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             f" AND ReferenceClimatology_Id={_lit(plan.climato_config_id)}"
             f" AND ComputationObject_Id={_lit(plan.computation_object_id)}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}),"
-            f"(SELECT COUNT(*) FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id={_lit(plan.climato_config_id)}),"
+            f"(SELECT COUNT(*) FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN ({cc_id_lits})),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id={a}"
-            f" AND WRAAnalysisClimatologyConfiguration_Id={_lit(plan.climato_config_id)}),"
+            f" AND WRAAnalysisClimatologyConfiguration_Id IN ({cc_id_lits})),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisComputationPointConfidenceMethod"
             f" WHERE WRAAnalysisElement_Id IN (SELECT Id FROM dbo.WRAAnalysisElements"
@@ -2303,11 +3031,20 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             f"(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a} "
             "AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL),"
             f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a});"))
-        expected = [1, 1, 1, 1, 1, plan.element_count, plan.cpm_insert_count,
-                    plan.cfd_count, 1, 1 if plan.temporal else 0,
+        n_cc = len(cc_ids)
+        expected_temporal = list(getattr(plan, "temporal_config_ids", []) or [])
+        expected = [1, 1, 1, n_cc, n_cc, plan.element_count, plan.cpm_insert_count,
+                    plan.cfd_count, 1, len(expected_temporal),
                     1, plan.wt_type_count]
         got = [int(v) for v in counts[0]]
         checks["counts"] = got == expected
+        # P2-1：temporal 链接行逐行比对映射（新配置 Id ↔ 源配置 Id 经 new_cc_ids 转写）。
+        # 期望集合来自源的显式选择（或显式 --no-compute-temporal 后的空集），不按塔数推断。
+        if expected_temporal:
+            got_temporal = [r[0] for r in _rows(db, (
+                "SELECT WRAAnalysisClimatologyConfiguration_Id "
+                "FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=" + a + ";"))]
+            checks["temporal_links"] = sorted(got_temporal) == sorted(expected_temporal)
         # P3-1/P3-4：独立记录 WROutputs 未计算行形状，旧校验只靠 counts 差分无区分力。
         outputs = _rows(db, (
             "SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=" + a +
@@ -2393,23 +3130,69 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             " AND s.Element_Id=e.Element_Id AND s.Discriminator=e.Discriminator);"))
         checks["elements_match_source"] = int(el_ok[0][0]) == plan.element_count
 
-        # 气象配置逐列（覆盖项 + 源项）
-        cc = _rows(db, (
-            "SELECT UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, ComputationId "
-            "FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id=" +
-            _lit(plan.climato_config_id) + ";"))
-        cc_src = _rows(db, (
-            "SELECT UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, ComputationId "
-            "FROM dbo.WRAAnalysisClimatologyConfiguration "
-            "WHERE Id=(SELECT WRAAnalysisClimatologyConfiguration_Id "
-            "FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id=" +
-            _lit(plan.clone_from_id) + ");"))
-        checks["climato_config"] = bool(cc and cc_src and
-                                        cc[0][2] == cc_src[0][2] and cc[0][3] == cc_src[0][3]
-                                        and cc[0][4] == cc_src[0][4]
-                                        and int(cc[0][0]) == int(bool(plan.spec.use_turbulence))
-                                        and (plan.spec.height is not None
-                                             or cc[0][1] == cc_src[0][1]))
+        # 气象配置逐行逐列（多塔 P1-3：新→源 Id 成对比较）。
+        #   · 参考行：Climatology_Id/Element_Id/ComputationId 沿用源；UseTurbulence 与
+        #     SelectedHeight 用有效值（表单覆盖后的值，未覆盖即源值）。
+        #   · 其余塔行：五列全部与各自的源行一致（主塔设置不改写从属塔）。
+        cc_rows = _rows(db, (
+            "SELECT Id, UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, ComputationId "
+            "FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN (" +
+            cc_id_lits + ");"))
+        cc_src_rows = _rows(db, (
+            "SELECT c.Id, c.UseTurbulence, c.SelectedHeight, c.Climatology_Id, c.Element_Id, "
+            "c.ComputationId FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+            "JOIN dbo.WRAAnalysisClimatologyConfiguration c "
+            "ON c.Id=l.WRAAnalysisClimatologyConfiguration_Id WHERE l.WRAAnalysis_Id=" +
+            _lit(plan.clone_from_id) + ";"))
+        checks["climato_config"] = bool(cc_rows and cc_src_rows)
+        if checks["climato_config"]:
+            if plan.climato_config_ids:
+                # 多塔：按 Id 精确配对，不能只比行数
+                checks["climato_config"] = bool(
+                    len(cc_rows) == len(plan.climato_config_ids) == len(cc_src_rows))
+                new_by_id = {r[0]: r for r in cc_rows}
+                src_by_id = {r[0]: r for r in cc_src_rows}
+                for new_id, src_id in zip(plan.climato_config_ids, plan.climato_source_ids):
+                    n_row, s_row = new_by_id.get(new_id), src_by_id.get(src_id)
+                    if n_row is None or s_row is None:
+                        checks["climato_config"] = False
+                        break
+                    # Climatology_Id / Element_Id / ComputationId 必须沿用同一源行
+                    if not (n_row[3] == s_row[3] and n_row[4] == s_row[4]
+                            and _token_matches(n_row[5], s_row[5])):
+                        checks["climato_config"] = False
+                        break
+                    if src_id == plan.reference_climatology_source_id:
+                        # 参考行：UseTurbulence/SelectedHeight 取有效值
+                        if int(n_row[1]) != int(bool(plan.spec.use_turbulence)):
+                            checks["climato_config"] = False
+                            break
+                        if (plan.spec.height is not None
+                                and not _token_matches(n_row[2], _num(plan.spec.height))):
+                            checks["climato_config"] = False
+                            break
+                    else:
+                        # 从属塔行：原样继承各自的源值
+                        if (int(n_row[1]) != int(s_row[1])
+                                or not _token_matches(n_row[2], s_row[2])):
+                            checks["climato_config"] = False
+                            break
+            else:
+                # 旧式计划（未记录成对 Id）沿用单行比较口径
+                checks["climato_config"] = bool(
+                    cc_rows[0][3] == cc_src_rows[0][3] and cc_rows[0][4] == cc_src_rows[0][4]
+                    and cc_rows[0][5] == cc_src_rows[0][5]
+                    and int(cc_rows[0][1]) == int(bool(plan.spec.use_turbulence))
+                    and (plan.spec.height is not None
+                         or cc_rows[0][2] == cc_src_rows[0][2]))
+
+        # 参考气象配置必须指向新链接集合里的那一行（多塔时最容易错的就是「指向源 Id」）
+        checks["climato_reference_in_links"] = int(_rows(db, (
+            f"SELECT COUNT(*) FROM dbo.WRAAnalysis a "
+            f"JOIN dbo.WRAAnalysis_ClimatologyConfiguration l ON l.WRAAnalysis_Id=a.Id "
+            f"WHERE a.Id={a} AND a.ReferenceClimatology_Id={_lit(plan.climato_config_id)} "
+            "AND l.WRAAnalysisClimatologyConfiguration_Id=a.ReferenceClimatology_Id;"
+        ))[0][0]) == 1
 
         # 参数：覆盖项 + 表单外克隆锚点 + 克隆源整体列级抽查
         pr = _rows(db, (
@@ -2544,6 +3327,12 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
     spec = plan.spec
     surface_lit = ",".join(_lit(s) for s in plan.surface_zone_ids) or "NULL"
     cfg = _lit(plan.configuration_id)
+    # 多塔：每塔一行气象配置 + 每塔一行链接；单塔时这两组就是旧的 1 行。
+    climato_rows = list(getattr(plan, "climatology_rows", []) or [])
+    cc_ids = ([r["cc_id"] for r in climato_rows]
+              or list(getattr(plan, "climato_config_ids", []) or [plan.climato_config_id]))
+    cc_id_lits = ",".join(_lit(i) for i in cc_ids)
+    expected_temporal = list(getattr(plan, "temporal_config_ids", []) or [])
     checks: dict[str, bool] = {}
     try:
         counts = _rows(db, (
@@ -2556,9 +3345,9 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             f" AND ComputationObject_Id={_lit(plan.computation_object_id)}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisClimatologyConfiguration"
-            f" WHERE Id={_lit(plan.climato_config_id)}),"
+            f" WHERE Id IN ({cc_id_lits})),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id={a}"
-            f" AND WRAAnalysisClimatologyConfiguration_Id={_lit(plan.climato_config_id)}),"
+            f" AND WRAAnalysisClimatologyConfiguration_Id IN ({cc_id_lits})),"
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id={a}),"
             "(SELECT COUNT(*) FROM dbo.WRAAnalysisComputationPointConfidenceMethod "
             f"WHERE WRAAnalysisElement_Id IN (SELECT Id FROM dbo.WRAAnalysisElements"
@@ -2568,9 +3357,16 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             f"(SELECT COUNT(*) FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a}),"
             f"(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a} "
             "AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL);"))
-        expected = [1, 1, 1, 1, 1, plan.element_count, plan.cpm_insert_count,
-                    plan.cfd_count, 1, 1 if plan.temporal else 0, 1]
+        n_cc = len(cc_ids)
+        expected = [1, 1, 1, n_cc, n_cc, plan.element_count, plan.cpm_insert_count,
+                    plan.cfd_count, 1, len(expected_temporal), 1]
         checks["counts"] = [int(v) for v in counts[0]] == expected
+        # 时序链接行的逐行映射（参与塔 = --temporal-element / 单塔参考塔，不从塔数推断）
+        if expected_temporal:
+            got_temporal = [r[0] for r in _rows(db, (
+                "SELECT WRAAnalysisClimatologyConfiguration_Id "
+                "FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=" + a + ";"))]
+            checks["temporal_links"] = sorted(got_temporal) == sorted(expected_temporal)
         outputs = _rows(db, (
             "SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=" + a +
             " AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL;"))
@@ -2618,16 +3414,45 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
                 " (SELECT COUNT(*) FROM (" + src_set + " EXCEPT " + new_set + ") y);"))
             checks["cpm_keys_match_source"] = (int(key_ok[0][0]) == 0 and int(key_ok[0][1]) == 0)
 
-        # 气象配置：自建行逐列
+        # 气象配置：逐行逐列比对计划期冻结的每塔映射（单塔时就是旧的那 1 行）。
+        # 参考行 = WRAAnalysis.ReferenceClimatology_Id 指向的那行（plan.climato_config_id）。
         cc = _rows(db, (
-            "SELECT UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, ComputationId "
-            "FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id=" +
-            _lit(plan.climato_config_id) + ";"))
-        checks["climato_config"] = bool(cc) and (
-            int(cc[0][0]) == int(bool(spec.use_turbulence))
-            and abs(float(cc[0][1]) - float(plan.overrides["height"])) < 1e-6
-            and cc[0][3] == plan.reference_element_id
-            and cc[0][2].strip().upper() != "NULL")
+            "SELECT Id, UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, ComputationId "
+            "FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN (" + cc_id_lits + ");"))
+        expected_cc = ({r["cc_id"]: r for r in climato_rows} if climato_rows else
+                       {plan.climato_config_id: {
+                           "cc_id": plan.climato_config_id,
+                           "use_turbulence": spec.use_turbulence,
+                           "height": plan.overrides["height"],
+                           "climatology_id": None,
+                           "element_id": plan.reference_element_id,
+                           "computation_id": None}})
+        by_id = {r[0]: r for r in cc}
+        checks["climato_config"] = bool(cc) and len(cc) == len(expected_cc)
+        for cc_id_value, exp in expected_cc.items():
+            got = by_id.get(cc_id_value)
+            if got is None:
+                checks["climato_config"] = False
+                break
+            if int(got[1]) != int(bool(exp["use_turbulence"])):
+                checks["climato_config"] = False
+                break
+            if not _token_matches(got[2], _num(exp["height"])):
+                checks["climato_config"] = False
+                break
+            if str(got[3]).strip().upper() == "NULL":
+                checks["climato_config"] = False
+                break
+            if got[4] != exp["element_id"]:
+                checks["climato_config"] = False
+                break
+            if exp["climatology_id"] is not None and got[3] != exp["climatology_id"]:
+                checks["climato_config"] = False
+                break
+            if (exp["computation_id"] is not None
+                    and not _token_matches(got[5], _num(exp["computation_id"]))):
+                checks["climato_config"] = False
+                break
 
         # 参数：默认键/表单旗/pin 的抽样列
         pr = _rows(db, (
@@ -2693,27 +3518,55 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             else:
                 checks["params"] = checks["params"] and all(_token_matches(got, exp) for got, (_, exp) in zip(extra_pr[0], active_cols))
 
-        # 机型快照：自有行 + 认证/设计/两条曲线子树（行数与库侧一致）
-        wt = _rows(db, (
-            "SELECT "
-            f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a}"
-            f" AND WindTurbineTypeId={_lit(plan.wt_type_library_id)}"
-            f" AND Certification_Id IS NOT NULL AND Design_Id IS NOT NULL),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=(SELECT Certification_Id "
-            f"FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=(SELECT Design_Id "
-            f"FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-            f"SELECT PowerCurves_Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-            f"SELECT PowerCurves_Id FROM dbo.WTType WHERE Id={_lit(plan.wt_type_library_id)})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-            f"SELECT ThrustCurves_Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-            f"SELECT ThrustCurves_Id FROM dbo.WTType WHERE Id={_lit(plan.wt_type_library_id)}));"))
-        w = [int(v) for v in wt[0]]
-        checks["wt_type_snapshot"] = (w[0] == plan.wt_type_count and w[1] == 1 and w[2] == 1
-                                      and w[3] == w[4] and w[5] == w[6])
+        # 机型快照：每个机型一套自有行 + 认证/设计/两条曲线子树（行数与库侧一致）。
+        # P1-2 多机型时逐对（新快照 Id, 机型库 Id）校验，不是只看第一套。
+        pairs = list(getattr(plan, "wt_type_pairs", []) or
+                     [(plan.wt_type_id, plan.wt_type_library_id)])
+        checks["wt_type_snapshot"] = len(pairs) == plan.wt_type_count
+        for new_wt_id, lib_wt_id in pairs:
+            wt = _rows(db, (
+                "SELECT "
+                f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)}"
+                f" AND WRAAnalysis_Id={a} AND WindTurbineTypeId={_lit(lib_wt_id)}"
+                " AND Certification_Id IS NOT NULL AND Design_Id IS NOT NULL),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=(SELECT Certification_Id "
+                f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=(SELECT Design_Id "
+                f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                f"SELECT PowerCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                f"SELECT PowerCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                f"SELECT ThrustCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                f"SELECT ThrustCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)}));"))
+            if not wt:
+                checks["wt_type_snapshot"] = False
+                break
+            w = [int(v) for v in wt[0]]
+            if not (w[0] == 1 and w[1] == 1 and w[2] == 1
+                    and w[3] == w[4] and w[5] == w[6]):
+                checks["wt_type_snapshot"] = False
+                break
+
+        # 每个风机元素必须挂在**计划冻结的那一个**机型快照上（P2-3）：
+        # 不是「挂在本综合任一快照上」——那种断言抓不到「所有风机元素全挂第一个」。
+        expected_wt = dict(getattr(plan, "wt_type_map", {}) or {})
+        if expected_wt:
+            got_wt = _rows(db, (
+                "SELECT e.Element_Id, e.WindTurbineType_Id FROM dbo.WRAAnalysisElements e "
+                f"WHERE e.WRAAnalysis_Id={a} AND "
+                "e.Discriminator=N'MTDWRAAnalysisWTConfiguration';"))
+            checks["elements_wt_map"] = (
+                {r[0]: r[1] for r in got_wt} == expected_wt)
+        else:
+            # 旧式计划（未冻结映射）退回「挂在本综合自己的某个快照上」的弱断言。
+            checks["elements_wt_internal"] = int(_rows(db, (
+                f"SELECT COUNT(*) FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id={a} "
+                "AND Discriminator=N'MTDWRAAnalysisWTConfiguration' "
+                "AND (WindTurbineType_Id IS NULL OR WindTurbineType_Id NOT IN "
+                f"(SELECT Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a}));"))[0][0]) == 0
 
         # 表面区行：全零、Element_Id 为空
         sp = _rows(db, (
@@ -2741,17 +3594,20 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             and lp[0][2].strip().upper() == "NULL"
             and float(lp[0][3]) > 0 and float(lp[0][4]) > 0)
 
-        # 极风参考：缺省 (NULL,0)；给了元素则 (塔 Element_Id, 该塔计算点)
+        # 极风参考：缺省 (NULL,0)；给了元素则 (该塔 Element_Id, 该塔计算点)。可在任意
+        # 已建塔之间选择，所以期望值取自计划冻结的目标（不是「参考塔」）。
         ew = _rows(db, (
-            "SELECT a.ExtremeWindReferencePointId, a.ExtremeWindReference_Id, cc.ComputationId "
-            "FROM dbo.WRAAnalysis a JOIN dbo.WRAAnalysisClimatologyConfiguration cc "
-            "ON cc.Id=a.ReferenceClimatology_Id WHERE a.Id=" + a + ";"))
+            "SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id "
+            "FROM dbo.WRAAnalysis WHERE Id=" + a + ";"))
         if not ew:
             checks["extreme_wind_reference"] = False
         elif spec.extreme_wind_reference:
-            checks["extreme_wind_reference"] = (
-                ew[0][1] == plan.reference_element_id
-                and _token_matches(ew[0][0], ew[0][2]))
+            expected_ewr_element = plan.extreme_wind_reference_element_id
+            expected_ewr_point = plan.extreme_wind_reference_point
+            checks["extreme_wind_reference"] = bool(
+                expected_ewr_element and expected_ewr_point
+                and ew[0][1] == expected_ewr_element
+                and _token_matches(ew[0][0], expected_ewr_point))
         else:
             checks["extreme_wind_reference"] = (
                 ew[0][1].strip().upper() == "NULL" and _is_zero_number(ew[0][0]))
@@ -2858,20 +3714,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--configuration", default=DEFAULT_CONFIGURATION,
                    help=f"风机配置名（默认 {DEFAULT_CONFIGURATION}=GUI「默认配置」）")
     p.add_argument("--stability", type=int, help="CFD 热稳定度过滤（缺省链接全部扇区）")
-    p.add_argument("--density", type=float, default=DEFAULT_DENSITY,
-                   help=f"空气密度 kg/m3（默认 {DEFAULT_DENSITY}，dbo.Parameters 默认键口径）")
-    p.add_argument("--altitude", type=float, default=DEFAULT_ALTITUDE,
-                   help=f"参考海拔 m（默认 {DEFAULT_ALTITUDE}）")
-    p.add_argument("--sector-step", type=float, default=DEFAULT_SECTOR_STEP,
-                   help=f"分离区输出（度，默认 {DEFAULT_SECTOR_STEP}）")
+    p.add_argument("--density", type=float, default=None,
+                   help=f"空气密度 kg/m3（默认继承克隆源；seed 默认 {DEFAULT_DENSITY}）")
+    p.add_argument("--altitude", type=float, default=None,
+                   help=f"参考海拔 m（默认继承克隆源；seed 默认 {DEFAULT_ALTITUDE}）")
+    p.add_argument("--sector-step", type=float, default=None,
+                   help=f"分离区输出（度，默认继承克隆源；seed 默认 {DEFAULT_SECTOR_STEP}）")
     p.add_argument("--height", type=float, help="气象参考高度 m（默认克隆源值）")
-    p.add_argument("--use-turbulence", action="store_true", help="使用湍流数据（默认不勾）")
-    p.add_argument("--compute-profiles", action="store_true",
-                   help="对所有风机点计算风廓线（默认不勾）")
-    p.add_argument("--compute-wake", action="store_true", help="计算尾流效应（默认不勾）")
-    p.add_argument("--compute-curtailment", action="store_true", help="计算限功率（默认不勾）")
-    p.add_argument("--compute-temporal", action="store_true",
-                   help="时间序列综合（默认不勾；勾选才写 TemporalClimatology 链接行）")
+    p.add_argument("--use-turbulence", action=argparse.BooleanOptionalAction, default=None,
+                   help="使用湍流数据（默认继承克隆源；seed 默认不勾）")
+    p.add_argument("--compute-profiles", action=argparse.BooleanOptionalAction, default=None,
+                   help="对所有风机点计算风廓线（默认继承克隆源；seed 默认不勾）")
+    p.add_argument("--compute-wake", action=argparse.BooleanOptionalAction, default=None,
+                   help="计算尾流效应（默认继承克隆源；seed 默认不勾）")
+    p.add_argument("--compute-curtailment", action=argparse.BooleanOptionalAction, default=None,
+                   help="计算限功率（默认继承克隆源；seed 默认不勾）")
+    p.add_argument("--compute-temporal", action=argparse.BooleanOptionalAction, default=None,
+                   help="时间序列综合（默认继承克隆源；seed 默认不勾；勾选才写 TemporalClimatology 链接行）")
     p.add_argument("--compute-iec", type=int, choices=(0, 1), default=None,
                    help="计算 IEC（缺省沿用克隆源）")
     p.add_argument("--compute-extreme-wind", type=int, choices=(0, 1), default=None,
@@ -2924,6 +3783,27 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="--seed 可选：极风参考塔元素名（缺省 (NULL,0)，综合1/3 形状）")
     p.add_argument("--wind-turbine-type",
                    help="--seed 可选：机型（库 WTType 名/Id；库内唯一机型时自动取）")
+    p.add_argument("--element-type", action="append", default=None, metavar="ELEMENT=WTG",
+                   help="--seed 可选（可重复）：按风机元素指定机型 "
+                        "<风机元素 label|Id>=<机型 名|Id>；与 --wind-turbine-type 互斥。"
+                        "每个风机元素都必须映射到机型（未映射即 fail-closed）")
+    p.add_argument("--element-climatology", action="append", default=None,
+                   metavar="ELEMENT=CLIMATOLOGY",
+                   help="--seed 可选（可重复）：按测风塔元素指定气象 "
+                        "<塔元素 label|Id>=<气象 名|Id>。配置有多座塔时必填；参考塔可省略"
+                        "（沿用 --reference-climatology）。一塔一气象，不靠名字猜")
+    p.add_argument("--element-height", action="append", default=None, metavar="ELEMENT=METERS",
+                   help="--seed 可选（可重复）：该塔选哪个气象高度 <塔元素>=<米>。"
+                        "未给时该气象恰 1 个高度才可省略；多高度即 fail-closed")
+    p.add_argument("--element-use-turbulence", action="append", default=None,
+                   metavar="ELEMENT=true|false",
+                   help="--seed 可选（可重复）：显式覆盖该塔的 UseTurbulence。未给时按"
+                        "启发式默认判定（该气象该高度有 TI/TISD 行即 1，否则 0）；"
+                        "该默认不是 GUI 语义复刻（真库有 16/193 条「=0 且有 TI/TISD」），"
+                        "要复刻这些历史值请显式传 false")
+    p.add_argument("--temporal-element", action="append", default=None, metavar="ELEMENT",
+                   help="--seed 可选（可重复）：--compute-temporal 打开时参与时序合成的测风塔"
+                        "（塔元素 label|Id）。单塔缺省即参考塔；多塔必须显式给")
     p.add_argument("--db", required=True, help="目标数据库名（生产库 MUPLocalDb 一律拒绝）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--out-dir")
@@ -2973,7 +3853,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         matrix_speed_step=args.matrix_speed_step,
         weibull_method_mapping=args.weibull_method_mapping,
         weibull_method_points=args.weibull_method_points,
-        param=args.param)
+        param=args.param,
+        element_type=args.element_type,
+        element_climatology=args.element_climatology,
+        element_height=args.element_height,
+        element_use_turbulence=args.element_use_turbulence,
+        temporal_element=args.temporal_element)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None)
     if args.json:

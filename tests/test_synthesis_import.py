@@ -247,17 +247,16 @@ class TestSynthesisImportUnit(unittest.TestCase):
         self.assertEqual(len(bad.validate()), 6)  # site + 5 个负值
 
     def test_form_defaults_match_parameters_table(self):
-        """表单默认：密度 1.225（dbo.Parameters 默认键 + 综合1/5 金样）/海拔0/分离区22.5、全不勾。
-
-        2026-11-05 formfill D1 §2.3 修正：旧值 1.255 是综合6 表单截图口径，与本库默认键不符。
-        """
+        """三态默认：未指定时为 None（克隆继承源值，seed 用表单默认）。"""
         s = si.SynthesisSpec(site="DEMO")
-        self.assertEqual((s.density, s.altitude, s.sector_step), (1.225, 0.0, 22.5))
-        self.assertFalse(s.use_turbulence)
-        self.assertFalse(s.compute_profiles)
-        self.assertFalse(s.compute_wake)
-        self.assertFalse(s.compute_curtailment)
-        self.assertFalse(s.compute_temporal)
+        self.assertIsNone(s.density)
+        self.assertIsNone(s.altitude)
+        self.assertIsNone(s.sector_step)
+        self.assertIsNone(s.use_turbulence)
+        self.assertIsNone(s.compute_profiles)
+        self.assertIsNone(s.compute_wake)
+        self.assertIsNone(s.compute_curtailment)
+        self.assertIsNone(s.compute_temporal)
         self.assertIsNone(s.compute_iec)          # 表单外字段沿用克隆源
         self.assertIsNone(s.compute_extreme_wind)
         self.assertFalse(s.clear_extreme_wind_reference)
@@ -332,10 +331,10 @@ class TestSynthesisImportUnit(unittest.TestCase):
         p = si._build_parser()
         args = p.parse_args(["--site", "DEMO", "--db", "MUPLocalDb_site_verify"])
         self.assertEqual(args.configuration, "CaseElementConfiguration")
-        self.assertEqual(args.density, 1.225)
-        self.assertEqual(args.sector_step, 22.5)
-        self.assertFalse(args.use_turbulence)
-        self.assertFalse(args.compute_temporal)
+        self.assertIsNone(args.density)
+        self.assertIsNone(args.sector_step)
+        self.assertIsNone(args.use_turbulence)
+        self.assertIsNone(args.compute_temporal)
         self.assertIsNone(args.compute_iec)
         self.assertFalse(args.clear_extreme_wind_reference)
 
@@ -482,6 +481,17 @@ class TestCloneLiterals(unittest.TestCase):
         self.assertEqual(out["ExtremeWindReferencePointId"], "1157")
 
 
+def _mock_parameters_row():
+    vals = {c: "0.0" for c in si.T_PARAMETERS}
+    vals["Climatology_ReferenceAirDensity"] = "1.225"
+    vals["Climatology_ReferenceAirDensityAltitude"] = "0.0"
+    vals["Global_SectorStep"] = "22.5"
+    vals["Wake_AlphaMax"] = "0.075"
+    vals["SpeedReductionModel"] = "3"
+    vals["Weibull_MethodMapping"] = "1"
+    return [vals[c] for c in si.T_PARAMETERS]
+
+
 class TestBuildPlan(unittest.TestCase):
     def _expectations(self, ewr_token=EWR_GUID, wtt_values=None,
                       extra_rules=None, one_wtt=False):
@@ -527,8 +537,8 @@ class TestBuildPlan(unittest.TestCase):
                           "ComputationObject_Id": SRC_CO})]),
             ("SELECT Wake_AlphaMax, SpeedReductionModel, Weibull_MethodMapping",
              [["0.075", "3", "1"]]),
-            ("FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id=",
-             [[SRC_CC]]),
+            ("FROM dbo.WRAAnalysis_ClimatologyConfiguration l JOIN dbo.WRAAnalysis a",
+             [[SRC_CC, "1"]]),
             ("FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id=",
              [[SRC_CC, "5", "0", "80.0", "0.1", "CLIM-1", "EL-1"]]),
             ("FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id=",
@@ -555,7 +565,7 @@ class TestBuildPlan(unittest.TestCase):
                [["CP1", "1157", "0", "NULL", "E1", "0"],
                 ["CP2", "1158", "0", "NULL", "E2", "0"]])),
             ("FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id=",
-             [["0.0"] * len(si.T_PARAMETERS)]),
+             [_mock_parameters_row()]),
         ] + _wtt_guard_rules() * (2 if wtt_values is None else len(wtt_values)) + list(extra_rules or [])
         return exp
 
@@ -933,8 +943,12 @@ class TestVerify(unittest.TestCase):
             ("ISNULL(SUM(ComputationId),0), COUNT(DISTINCT ComputationId)",
              [["2315", "2"]]),
             ("FROM dbo.WRAAnalysisElements s", [["2"]]),
-            ("WHERE Id=N'", [["0", "80.0", "CLIM-1", "EL-1", "5"]]),
-            ("WHERE Id=(SELECT", [["0", "80.0", "CLIM-1", "EL-1", "5"]]),
+            ("FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN (",
+             [[plan.climato_config_id, "0", "80.0", "CLIM-1", "EL-1", "5"]]),
+            ("JOIN dbo.WRAAnalysisClimatologyConfiguration c",
+             [[plan.climato_source_ids[0] if plan.climato_source_ids else SRC_CC,
+               "0", "80.0", "CLIM-1", "EL-1", "5"]]),
+            ("AND a.ReferenceClimatology_Id=", [["1"]]),
             ("SELECT Climatology_ReferenceAirDensity",
              [["1.225", "0.0", "22.5", "0", "0", "0", "0", "0.075", "3", "1"]]),
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", ew_new),
