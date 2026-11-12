@@ -27,7 +27,7 @@ BASE_PROJECT = {
         "case-name": "WT", "center-x": 38561500, "center-y": 3165100,
         "radius": 3000,
     },
-    "terrain": {"mount-stream": "NASADEM30m"},
+    "terrain": {"mount-stream": "NASADEM30m", "site": "SITE_X"},
     "weather": [{
         "name": "M1", "height": 80, "lat": 39.9, "lon": 116.4, "elev": 50,
         "tim": "weather/M1/M1.tim",
@@ -336,3 +336,180 @@ def test_duplicate_json_key_is_not_silently_overwritten(tmp_path):
     manifest = scan.scan_folder(project_file.parent)
     assert "INVALID_JSON" in _errors(manifest)
     assert manifest["sheets"]["project"] == []
+
+
+def test_golden_power_and_thrust_accept_any_extension(tmp_path):
+    """写者按字节比对金样（Compare-Golden/ReadAllBytes），不限扩展名。
+
+    扫描器只校验文件存在，不把 .bin/.dat 当硬约束——否则会拒掉写者本可读的金样。
+    """
+    data = deepcopy(BASE_PROJECT)
+    data["turbines"][0]["golden-power"] = "turbines/sample_power.bin"
+    data["turbines"][0]["golden-thrust"] = "turbines/sample_thrust.dat"
+    project_file = _write_project(tmp_path / "project", data)
+    root = project_file.parent
+    (root / "turbines/sample_power.bin").write_bytes(b"blob power data")
+    (root / "turbines/sample_thrust.dat").write_bytes(b"blob thrust data")
+    manifest = scan.scan_folder(root)
+    assert manifest["errors"] == []
+    assert manifest["sheets"]["turbine"][0]["golden-power"] == "turbines/sample_power.bin"
+    assert manifest["sheets"]["turbine"][0]["golden-thrust"] == "turbines/sample_thrust.dat"
+
+    # 任意扩展名（.golden / .txt）也不报 INVALID_EXTENSION：写者逐字节比对。
+    data["turbines"][0]["golden-power"] = "turbines/sample_power.golden"
+    data["turbines"][0]["golden-thrust"] = "turbines/sample_thrust.txt"
+    project_file_any = _write_project(tmp_path / "project_any", data)
+    root_any = project_file_any.parent
+    (root_any / "turbines/sample_power.golden").write_bytes(b"blob power data")
+    (root_any / "turbines/sample_thrust.txt").write_bytes(b"blob thrust data")
+    manifest_any = scan.scan_folder(root_any)
+    assert manifest_any["errors"] == []
+    assert manifest_any["sheets"]["turbine"][0]["golden-power"] == \
+        "turbines/sample_power.golden"
+
+
+def test_json_key_normalization_and_collision(tmp_path):
+    # Normalized JSON key (access_level -> access-level, mount_stream -> mount-stream)
+    data = deepcopy(BASE_PROJECT)
+    del data["project"]["access-level"]
+    data["project"]["access_level"] = "private"
+    del data["terrain"]["mount-stream"]
+    data["terrain"]["mount_stream"] = "NASADEM30m"
+    project_file = _write_project(tmp_path / "project", data)
+    manifest = scan.scan_folder(project_file.parent)
+    assert manifest["errors"] == []
+    assert manifest["sheets"]["project"][0]["access-level"] == "private"
+    assert manifest["sheets"]["terrain"][0]["mount-stream"] == "NASADEM30m"
+
+    # Collision: access_level and access-level simultaneously -> AMBIGUOUS_METADATA
+    data["project"]["access-level"] = "public"
+    project_file_collision = _write_project(tmp_path / "project_collision", data)
+    manifest_collision = scan.scan_folder(project_file_collision.parent)
+    assert "AMBIGUOUS_METADATA" in _errors(manifest_collision)
+    assert any("duplicate keys after normalization" in err["message"]
+               for err in manifest_collision["errors"])
+
+
+def test_duplicate_row_names_or_labels_rejected(tmp_path):
+    # Duplicate turbine.name
+    data = deepcopy(BASE_PROJECT)
+    data["turbines"].append({
+        "wtg": "turbines/WT6250_v2.wtg",
+        "name": "WT6250",  # same name as turbines[0]
+        "version-name": "Cp0.430",
+    })
+    project_file = _write_project(tmp_path / "project_dup_turbine", data)
+    root = project_file.parent
+    (root / "turbines/WT6250_v2.wtg").write_bytes(b"another wtg")
+    manifest = scan.scan_folder(root)
+    assert "AMBIGUOUS_METADATA" in _errors(manifest)
+    assert any("duplicate turbine name 'WT6250'" in err["message"]
+               for err in manifest["errors"])
+
+    # Duplicate element.label in elements.csv
+    project_file = _write_project(tmp_path / "project_dup_element")
+    root_elem = project_file.parent
+    (root_elem / "elements.csv").write_text(
+        "kind,label,x,y,z\n"
+        "mast,M1,38561500,3165100,80\n"
+        "mast,M1,38561600,3165200,80\n",
+        encoding="utf-8"
+    )
+    manifest_elem = scan.scan_folder(root_elem)
+    assert "AMBIGUOUS_METADATA" in _errors(manifest_elem)
+    assert any("duplicate element label 'M1'" in err["message"]
+               for err in manifest_elem["errors"])
+
+
+def test_schema_note_constraints_mount_stream_and_synthesis(tmp_path):
+    # 单站点项目：terrain.mount-stream 可省略 site（写者 default_site 兜底）
+    data = deepcopy(BASE_PROJECT)
+    del data["terrain"]["site"]
+    project_file = _write_project(tmp_path / "project_default_site", data)
+    manifest = scan.scan_folder(project_file.parent)
+    assert manifest["errors"] == []
+
+    # 没有声明任何站点时，mount-stream 缺 site 仍然 fail-closed
+    data_no_site = deepcopy(BASE_PROJECT)
+    del data_no_site["terrain"]["site"]
+    del data_no_site["site"]
+    project_file_no_site = _write_project(tmp_path / "project_no_site", data_no_site)
+    manifest_no_site = scan.scan_folder(project_file_no_site.parent)
+    assert "MISSING_METADATA" in _errors(manifest_no_site)
+    assert any("mount-stream requires site" in err["message"]
+               for err in manifest_no_site["errors"])
+
+    # synthesis with seed=false and no clone-from
+    data_synth = deepcopy(BASE_PROJECT)
+    data_synth["overrides"]["synthesis"] = [{
+        "site": "SITE_X", "name": "综合_clone", "seed": False,
+        # missing clone-from
+    }]
+    project_file_synth = _write_project(tmp_path / "project_no_clone", data_synth)
+    manifest_synth = scan.scan_folder(project_file_synth.parent)
+    assert "MISSING_METADATA" in _errors(manifest_synth)
+    assert any("requires clone-from" in err["message"]
+               for err in manifest_synth["errors"])
+
+    # synthesis with seed=false and clone-from provided succeeds
+    data_synth["overrides"]["synthesis"][0]["clone-from"] = "综合1"
+    project_file_ok = _write_project(tmp_path / "project_synth_ok", data_synth)
+    manifest_ok = scan.scan_folder(project_file_ok.parent)
+    assert manifest_ok["errors"] == []
+    assert manifest_ok["sheets"]["synthesis"][0]["clone-from"] == "综合1"
+
+
+def test_unrecognized_directory_file_extension_enters_unknowns_without_error(tmp_path):
+    project_file = _write_project(tmp_path / "project")
+    root = project_file.parent
+    (root / "turbines/readme.md").write_text("# Turbines README\n", encoding="utf-8")
+    (root / "weather/notes.dat").write_bytes(b"some notes")
+    manifest = scan.scan_folder(root)
+    assert manifest["errors"] == []
+    unknown_paths = {item["path"]: item["reason"] for item in manifest["unknowns"]}
+    assert "turbines/readme.md" in unknown_paths
+    assert "weather/notes.dat" in unknown_paths
+    assert unknown_paths["turbines/readme.md"] == "目录文件扩展名不在已知类型内"
+    assert unknown_paths["weather/notes.dat"] == "目录文件扩展名不在已知类型内"
+    assert _run(root, "--json") == 0
+
+
+def test_default_elements_csv_outside_root_rejected(tmp_path, monkeypatch):
+    project_file = _write_project(tmp_path / "project")
+    root = project_file.parent
+    outside_file = tmp_path / "outside_elements.csv"
+    outside_file.write_text("kind,label,x,y,z\nmast,M1,1,2,3\n", encoding="utf-8")
+
+    default_elem = root / "elements.csv"
+    default_elem.write_text("dummy\n", encoding="utf-8")
+
+    orig_resolve = Path.resolve
+    def fake_resolve(self, *args, **kwargs):
+        if self == default_elem:
+            return outside_file.resolve()
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    manifest = scan.scan_folder(root)
+    assert "INVALID_PATH" in _errors(manifest)
+    assert any("resolves outside project root" in err["message"]
+               for err in manifest["errors"])
+
+
+def test_boolean_and_enum_coercion_align_with_excel(tmp_path):
+    data = deepcopy(BASE_PROJECT)
+    # Boolean accepting Chinese '是' from mup_excel_build.BOOL_TRUE
+    data["weather"][0]["require-freq"] = "是"
+    # Enum accepting JSON boolean true -> 'true'
+    data["overrides"]["cfd"][0]["auto-cvg"] = True
+    project_file = _write_project(tmp_path / "project", data)
+    manifest = scan.scan_folder(project_file.parent)
+    assert manifest["errors"] == []
+    assert manifest["sheets"]["weather"][0]["require-freq"] is True
+    assert manifest["sheets"]["cfd"][0]["auto-cvg"] == "true"
+
+    # Negative: invalid enum value
+    data["overrides"]["cfd"][0]["auto-cvg"] = "invalid_enum_val"
+    project_file_bad = _write_project(tmp_path / "project_bad_enum", data)
+    manifest_bad = scan.scan_folder(project_file_bad.parent)
+    assert "INVALID_VALUE" in _errors(manifest_bad)
