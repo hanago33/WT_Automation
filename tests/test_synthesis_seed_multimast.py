@@ -273,6 +273,8 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         self.assertEqual(_unlit(rows[0]["WRAAnalysisClimatologyConfiguration_Id"]),
                          _unlit(cc["EL-M2"]["Id"]))
         self.assertEqual(plan.temporal_config_ids, [_unlit(cc["EL-M2"]["Id"])])
+        # P2-2：元素→temporal 映射也冻结在 plan 上（不用回解 SQL）
+        self.assertEqual(plan.temporal_element_ids, ["EL-M2"])
 
     def test_temporal_can_select_both_towers(self):
         spec = two_mast_spec(compute_temporal=True,

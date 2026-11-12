@@ -1158,6 +1158,9 @@ class WritePlan:
     # 写后校验的期望条数取自这两个列表，不再按「temporal 开关 → 1 条」推断。
     temporal_config_ids: list = field(default_factory=list)
     temporal_source_ids: list = field(default_factory=list)
+    # seed：参与时序合成的塔元素 Id（与 temporal_config_ids 一一对应；克隆路径为空，
+    # 因为源侧只想得到配置 Id）。P2-2：下游从 plan 读「元素→temporal」，不回解 SQL。
+    temporal_element_ids: list = field(default_factory=list)
     # seed 多塔（P1-3 seed 侧）：每座测风塔一行气象配置的冻结映射，下游（Launcher/Excel/
     # 报告）直接读这里，不再回解析 SQL 文本。元素→机型映射见 spec.element_type_map。
     climatology_rows: list = field(default_factory=list)
@@ -2976,6 +2979,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         climato_config_ids=[r["cc_id"] for r in climato_rows],
         climatology_rows=[dict(r) for r in climato_rows],
         temporal_config_ids=[r["cc_id"] for r in temporal_rows],
+        temporal_element_ids=[r["element_id"] for r in temporal_rows],
         wt_type_map={eid: wt_type_ids[lib] for eid, lib in wt_by_element.items()})
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
