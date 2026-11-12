@@ -306,6 +306,50 @@ class TestThreeStateCloneInheritance(unittest.TestCase):
                              if ln.startswith("INSERT INTO dbo.WRAAnalysis_TemporalClimatology ")]
         self.assertEqual(len(temporal_inserts2), 0)
 
+    def test_clone_null_source_params_fall_back_to_form_defaults(self):
+        """P1-1：克隆源三列为 NULL 且未传参 -> 表单默认，不抛 ValueError 穿出 main()。
+
+        回退链 = 显式值 -> 克隆源有效值 -> 表单默认；NULL 视为「源无值」。
+        """
+        src_params = _custom_parameters_row(
+            Climatology_ReferenceAirDensity="NULL",
+            Climatology_ReferenceAirDensityAltitude="NULL",
+            Global_SectorStep="NULL")
+        exp = _build_clone_expectations(param_row=src_params)
+        with ReadChannels(exp):
+            result = si.build_plan(si.SynthesisSpec(site="DEMO", clone_from="综合1"), DB_OK)
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        p_vals = _get_insert_values(plan.sql, "WRAAnalysisParameters")
+        self.assertEqual(float(p_vals["Climatology_ReferenceAirDensity"]),
+                         si.DEFAULT_DENSITY)
+        self.assertEqual(float(p_vals["Climatology_ReferenceAirDensityAltitude"]),
+                         si.DEFAULT_ALTITUDE)
+        self.assertEqual(float(p_vals["Global_SectorStep"]), si.DEFAULT_SECTOR_STEP)
+        self.assertEqual(plan.spec.density, si.DEFAULT_DENSITY)
+        self.assertEqual(plan.spec.altitude, si.DEFAULT_ALTITUDE)
+        self.assertEqual(plan.spec.sector_step, si.DEFAULT_SECTOR_STEP)
+        # 回退要留痕（plan/warnings 说明没静默克隆 NULL）
+        null_warnings = [w for w in result.data["warnings"] if "NULL" in w["message"]]
+        self.assertEqual(len(null_warnings), 3)
+
+    def test_clone_null_source_param_still_honours_explicit_value(self):
+        """显式值优先于默认：源 NULL 只影响未传参的那几列。"""
+        src_params = _custom_parameters_row(
+            Climatology_ReferenceAirDensity="NULL",
+            Climatology_ReferenceAirDensityAltitude="NULL",
+            Global_SectorStep="NULL")
+        exp = _build_clone_expectations(param_row=src_params)
+        with ReadChannels(exp):
+            plan = si.build_plan(
+                si.SynthesisSpec(site="DEMO", clone_from="综合1", density=1.2),
+                DB_OK).data["plan_obj"]
+        p_vals = _get_insert_values(plan.sql, "WRAAnalysisParameters")
+        self.assertEqual(float(p_vals["Climatology_ReferenceAirDensity"]), 1.2)
+        self.assertEqual(float(p_vals["Climatology_ReferenceAirDensityAltitude"]),
+                         si.DEFAULT_ALTITUDE)
+        self.assertEqual(plan.spec.density, 1.2)
+
     def test_clone_inherits_use_turbulence(self):
         """克隆源 UseTurbulence=1、未传 -> 新行=1；显式 --no-use-turbulence -> 0。"""
         src_cc = [SRC_CC, "5", "1", "80.0", "0.1", "CLIM-1", "EL-1"]

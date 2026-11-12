@@ -679,6 +679,25 @@ def _float_token(token: Any) -> Optional[float]:
         return None
 
 
+def _effective_number(literals: dict[str, str], col: str, default: float,
+                      warnings: list[dict], label: str) -> float:
+    """克隆路径的数值回退链：显式值 → 克隆源有效值 → 表单默认（P1-1）。
+
+    `literals` 里已经是「源值 + 显式覆盖」的结果：显式值非 None 时覆盖过，不会是 NULL。
+    剩下唯一可能为 NULL 的是**源行该列为 NULL 且用户没传**。旧实现直接
+    `float("NULL")` 抛 ValueError 穿出 build_plan/main（进程 traceback），调用方拿不到
+    「未写库」这个事实。现在把 NULL 当作「源无值」：写回表单默认并记一条 warning，
+    新行不会带着 NULL 落库，写后校验也不会拿 NULL 去比。
+    """
+    value = _float_token(literals.get(col))
+    if value is None:
+        literals[col] = _num(default)
+        warnings.append({"message": "%s 的克隆源值为 NULL，按表单默认 %s 写入（未静默克隆 NULL）"
+                                    % (label, _num(default))})
+        return default
+    return value
+
+
 class SynthesisSpec:
     """综合对象输入参数（综合6 表单口径；未显式给定的表单字段用表单默认）。"""
 
@@ -1411,6 +1430,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         return mw.ImportResult(False, mw.ImportCode.PRECONDITION, str(exc))
     except LookupError as exc:
         return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+    warnings: list[dict] = [warn.to_dict()] if warn else []
 
     # 3) CFD 结果链（CFD结果选取）：Case 的 DASCFDObject（可选按热稳定度过滤）
     cfd_filter = ""
@@ -1669,9 +1689,18 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     if err:
         return err
 
-    effective_density = float(params_lit["Climatology_ReferenceAirDensity"])
-    effective_altitude = float(params_lit["Climatology_ReferenceAirDensityAltitude"])
-    effective_sector_step = float(params_lit["Global_SectorStep"])
+    # P1-1：源行那三列可能为 NULL（且用户未显式传参）。旧实现直接 float("NULL")
+    # 抛 ValueError 穿出 build_plan，调用方连「未写库」都拿不到。回退链：
+    # 显式值 → 克隆源有效值 → 表单默认；NULL 视为无源值。
+    effective_density = _effective_number(
+        params_lit, "Climatology_ReferenceAirDensity", DEFAULT_DENSITY,
+        warnings, "空气密度")
+    effective_altitude = _effective_number(
+        params_lit, "Climatology_ReferenceAirDensityAltitude", DEFAULT_ALTITUDE,
+        warnings, "参考海拔")
+    effective_sector_step = _effective_number(
+        params_lit, "Global_SectorStep", DEFAULT_SECTOR_STEP,
+        warnings, "分离区输出")
     effective_compute_profiles = _bool_token(params_lit["Global_ComputeWindSpeedProfiles"])
     effective_compute_wake = _bool_token(params_lit["Global_ComputeWake"])
     effective_compute_curtailment = _bool_token(params_lit["Global_ComputeCurtailment"])
@@ -1894,7 +1923,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
-            "warnings": [warn.to_dict()] if warn else []}
+            "warnings": warnings}
     return mw.ImportResult(True, mw.ImportCode.OK, "写入计划已生成", data=data)
 
 
