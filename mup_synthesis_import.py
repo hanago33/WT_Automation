@@ -31,10 +31,20 @@
   · 多测风塔克隆（P1-3 克隆侧，2026-11-12）：克隆源有 N 行
     WRAAnalysis_ClimatologyConfiguration 时逐行克隆（各新 Id、各写一行链接），
     WRAAnalysis.ReferenceClimatology_Id 映射到**源实际引用的那一行**的新 Id；
-    源引用不在链接行集合内（0 行或多行命中）即 fail-closed 并点名行数。
-    `--use-turbulence` / `--height` 属于「参考点/气象参考」表单区，只作用于参考行；
-    从属塔行原样继承各自源值。写后校验按「新 Id ↔ 源 Id」成对比五列。
-    seed 路径仍只建 1 行气象配置（多塔 seed 见下方取证说明）。
+    源引用不在链接行集合内（0 行或多行命中）、链接行重复、源行 Climatology_Id 为 NULL
+    即 fail-closed。`--use-turbulence` / `--height` 属于「参考点/气象参考」表单区，
+    只作用于参考行；从属塔行原样继承各自源值。写后校验按「新 Id ↔ 源 Id」成对比五列。
+  · temporal 链接行（P2-1 收口，2026-11-12）：参与时序合成的塔由**源对象的显式选择**
+    决定（用户口径：计算时序时人为指定参考塔），克隆路径逐行克隆源的
+    WRAAnalysis_TemporalClimatology，条数与源一致（1 塔 1 条、多塔按源实际选择），
+    不从塔数推断；源 flag=1 却 0 条、引用越界、重复行都 fail-closed。
+    显式 --no-compute-temporal 仍是最强覆盖（不读不写链接行）。
+  · 多塔 seed（P1-3 seed 侧，2026-11-12）：`--element-climatology` 指定每塔气象
+    （参考塔可省略、沿用 --reference-climatology）、`--element-height` 指定高度
+    （气象恰 1 个高度才可省）、`--element-use-turbulence` 显式覆盖（未给时按该气象
+    该高度是否导入 TI/TISD 自动判定）、`--temporal-element` 指定参与时序合成的塔
+    （单塔缺省=参考塔，多塔必填）。配置多塔却没有 --element-climatology 即 fail-closed，
+    不回落单塔。每塔 1 行配置 + 1 行链接，回滚按 Id 列表全删。
       空气密度/海拔       -> WRAAnalysisParameters.Climatology_ReferenceAirDensity /
                              Climatology_ReferenceAirDensityAltitude
       分离区输出          -> WRAAnalysisParameters.Global_SectorStep（22.5）
@@ -75,9 +85,8 @@
     未提供 `--element-type` 时单机型行为完全不变。
     残余：Excel `element.wind-turbine-type` 尚未接入本参数（`mup_excel_build` 的
     `_flag_bool/_flag` 通道只发单机型），接线等 Excel owner 合并后统一做。
-  · 多塔 seed（P1-3 seed 侧）仍只建 1 行气象配置：其余塔行的 ComputationId/
-    Element_Id/SelectedHeight/UseTurbulence 组合缺少金样与 GUI 观测证据（见
-    docs/09-规范与手册/综合写者三态与多塔.md 的取证清单），在有证据前保持 fail-closed。
+  · 多塔 seed（P1-3 seed 侧）见上；单塔配置且不带任何按塔参数时完全走旧路径
+    （只建 1 行气象配置、UseTurbulence 未勾即 0，行为逐字不变）。
   · --seed（综合首种子，2026-11-05 formfill D1 方案）：不克隆任何源综合的参数行/元素
     快照内容，参数取 dbo.Parameters 的 WRAAnalysis* 全局默认键（56 列映射 + 15 列 pin），
     元素快照由 Configuration_Element ⋈ Elements 现场生成，气象参考行自建。
