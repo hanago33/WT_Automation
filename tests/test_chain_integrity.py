@@ -40,10 +40,16 @@ def _book(sheets: dict) -> Path:
     return Path(handle.name)
 
 
-def _validate(sheets: dict) -> list[str]:
+def _validate_result(sheets: dict, assume_curtailment_enabled: bool = False):
     path = _book(sheets)
     tables, _, base_dirs = eb.parse_workbook(path)
-    errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
+    return eb.validate_tables(
+        tables, base_dirs, query_rows=None, db=None,
+        assume_curtailment_enabled=assume_curtailment_enabled)
+
+
+def _validate(sheets: dict, assume_curtailment_enabled: bool = False) -> list[str]:
+    errors, _ = _validate_result(sheets, assume_curtailment_enabled)
     return errors
 
 
@@ -129,6 +135,34 @@ class TestCurtailmentStaticHardGate(unittest.TestCase):
         hits = [error for error in errors if "缺 synthesis 对应行" in error]
         self.assertEqual(len(hits), 1, errors)
         self.assertIn("E2E_SYNTHESIS", hits[0])
+        self.assertIn("--assume-curtailment-enabled", hits[0],
+                      "报错必须给出可执行的出路，而不是让用户补一行会 CONFLICT 的综合")
+
+    def test_assume_existing_analysis_allows_missing_synthesis_row(self):
+        """显式 opt-in：指向库内既有综合、工作簿不带 synthesis 行 → 告警放行。"""
+        errors, warnings = _validate_result(
+            {"site": [_row("site", name="E2E站")], "curtailment": self.RULES},
+            assume_curtailment_enabled=True)
+        self.assertEqual(errors, [])
+        hits = [warning for warning in warnings if "既有综合" in warning]
+        self.assertEqual(len(hits), 1, warnings)
+        self.assertIn("E2E_SYNTHESIS", hits[0])
+        self.assertIn("写后探针", hits[0])
+
+    def test_assume_flag_does_not_override_explicit_false_or_duplicate(self):
+        """opt-in 只补「缺行」，不覆盖工作簿里的显式 false / 重复行。"""
+        false_errors = _validate(self._sheets(False), assume_curtailment_enabled=True)
+        self.assertEqual(len([e for e in false_errors
+                              if "compute-curtailment" in e]), 1, false_errors)
+
+        # 两行同值会撞行内重复校验；直接调门确认「不唯一」分支不被 opt-in 吞掉。
+        errors, _ = eb.curtailment_switch_gaps(
+            {"synthesis": [{"name": "E2E_SYNTHESIS", "compute-curtailment": True},
+                           {"name": "E2E_SYNTHESIS", "compute-curtailment": True}],
+             "curtailment": [{"analysis": "E2E_SYNTHESIS"}]},
+            assume_existing_analysis=True)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("不唯一", errors[0])
 
     def test_every_analysis_is_reported(self):
         rules = [_row("curtailment", analysis="A", name="R_A"),
@@ -148,13 +182,14 @@ class TestCurtailmentStaticHardGate(unittest.TestCase):
                             "synthesis": synthesis, "curtailment": rules})
         self.assertEqual(len([e for e in errors if "compute-curtailment" in e]), 1,
                          errors)
-        errors = eb.curtailment_switch_gaps({
+        errors, warnings = eb.curtailment_switch_gaps({
             "synthesis": [{"name": "A", "compute-curtailment": False, "_row": 2},
                           {"name": "B", "compute-curtailment": False, "_row": 3}],
             "curtailment": [{"analysis": "A", "_row": 2},
                             {"analysis": "B", "_row": 3}],
         })
         self.assertEqual(len(errors), 2, errors)
+        self.assertEqual(warnings, [])
 
     def test_main_returns_exit_input_before_any_interface(self):
         calls = []
@@ -172,6 +207,26 @@ class TestCurtailmentStaticHardGate(unittest.TestCase):
         self.assertEqual(rc, eb.EXIT_INPUT)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], path)
+
+    def test_main_forwards_assume_flag_to_run_chain(self):
+        seen = {}
+        path = _book({"site": [_row("site", name="E2E站")],
+                      "curtailment": self.RULES})
+
+        def _runner(*args, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True, "mode": "dry-run", "db": args[1],
+                    "excel": str(args[0]), "errors": [], "warnings": [],
+                    "steps": [], "stopped": None, "rollback_plan": [],
+                    "rollback_gaps": []}
+
+        with mock.patch.object(eb, "run_chain", side_effect=_runner), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            rc = eb.main(["--excel", str(path), "--db", "MUPLocalDb_x_verify",
+                          "--out-dir", str(Path(tempfile.mkdtemp())),
+                          "--assume-curtailment-enabled"])
+        self.assertEqual(rc, eb.EXIT_OK)
+        self.assertIs(seen.get("assume_curtailment_enabled"), True)
 
 
 class TestCurtailmentReadinessProbe(unittest.TestCase):
