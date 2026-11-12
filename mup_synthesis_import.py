@@ -68,6 +68,16 @@
     1 行），跨综合引用是克隆路径的产物；表单直建（--seed）按综合5 的真实 GUI 形状自建
     1 行/机型，并同事务深拷贝机型的 Certification/Design/PowerCurves/ThrustCurves 子树
     （综合5 的这 4 个引用都指向它自己那份拷贝，不是库内共享行）。
+  · 多机型 seed（P1-2，2026-11-12）：`--element-type <风机元素 label|Id>=<机型 名|Id>`
+    可重复，按元素指定机型；每个不同 WTG 各建一套 WRAWTType 子树，风机元素按映射挂
+    WindTurbineType_Id。未映射的风机元素即 fail-closed 并列出元素名；与
+    `--wind-turbine-type` 同时出现也 fail-closed（两套语义会打架）。
+    未提供 `--element-type` 时单机型行为完全不变。
+    残余：Excel `element.wind-turbine-type` 尚未接入本参数（`mup_excel_build` 的
+    `_flag_bool/_flag` 通道只发单机型），接线等 Excel owner 合并后统一做。
+  · 多塔 seed（P1-3 seed 侧）仍只建 1 行气象配置：其余塔行的 ComputationId/
+    Element_Id/SelectedHeight/UseTurbulence 组合缺少金样与 GUI 观测证据（见
+    docs/09-规范与手册/综合写者三态与多塔.md 的取证清单），在有证据前保持 fail-closed。
   · --seed（综合首种子，2026-11-05 formfill D1 方案）：不克隆任何源综合的参数行/元素
     快照内容，参数取 dbo.Parameters 的 WRAAnalysis* 全局默认键（56 列映射 + 15 列 pin），
     元素快照由 Configuration_Element ⋈ Elements 现场生成，气象参考行自建。
@@ -692,6 +702,7 @@ class SynthesisSpec:
                  large_park_z0: float = DEFAULT_LARGE_PARK_Z0,
                  extreme_wind_reference: Optional[str] = None,
                  wind_turbine_type: Optional[str] = None,
+                 element_type: Optional[list[str]] = None,
                  parallel_core: Optional[int] = None,
                  wake_mapping_computation: Optional[int] = None,
                  wake_large_park_computation: Optional[int] = None,
@@ -742,6 +753,10 @@ class SynthesisSpec:
         self.large_park_z0 = float(large_park_z0)
         self.extreme_wind_reference = (extreme_wind_reference or "").strip() or None
         self.wind_turbine_type = (wind_turbine_type or "").strip() or None
+        # --element-type（P1-2，仅 seed）：可重复的 <风机元素 label|Id>=<机型 名|Id>。
+        # 解析结果落在 element_type_map（validate 填充），未提供时保持单机型行为。
+        self.element_type: list[str] = [str(x) for x in (element_type or [])]
+        self.element_type_map: dict[str, str] = {}
         self.parallel_core = None if parallel_core is None else int(parallel_core)
         self.wake_mapping_computation = None if wake_mapping_computation is None else int(wake_mapping_computation)
         self.wake_large_park_computation = None if wake_large_park_computation is None else int(wake_large_park_computation)
@@ -835,7 +850,8 @@ class SynthesisSpec:
                      ("reference_element", self.reference_element),
                      ("computation_id_from", self.computation_id_from),
                      ("extreme_wind_reference", self.extreme_wind_reference),
-                     ("wind_turbine_type", self.wind_turbine_type))
+                     ("wind_turbine_type", self.wind_turbine_type),
+                     ("element_type", self.element_type))
         if self.seed:
             if self.clone_from:
                 issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
@@ -848,6 +864,32 @@ class SynthesisSpec:
                 if value:
                     issues.append(mw.ImportIssue(
                         mw.ImportCode.INPUT, f"--{key.replace('_', '-')} 只在 --seed 下有效"))
+
+        # --element-type（P1-2，仅 seed）：<风机元素 label|Id>=<机型 名|Id>
+        self.element_type_map = {}
+        if self.element_type:
+            if self.wind_turbine_type:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    "--element-type 与 --wind-turbine-type 互斥（前者按元素指定机型，"
+                    "同时给两套会打架）"))
+            for item in self.element_type:
+                if "=" not in item:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT, f"--element-type 格式错误（必须为 元素=机型）: {item}"))
+                    continue
+                elem_sel, _, wt_sel = item.partition("=")
+                elem_sel, wt_sel = elem_sel.strip(), wt_sel.strip()
+                if not elem_sel or not wt_sel:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT, f"--element-type 两侧都不能为空: {item}"))
+                    continue
+                if elem_sel in self.element_type_map:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT,
+                        f"--element-type 重复指定同一元素 {elem_sel}（不允许后写覆盖先写）"))
+                    continue
+                self.element_type_map[elem_sel] = wt_sel
 
         # 白名单高级参数校验与提取（--param COL=VALUE）
         self.param_overrides = {}
@@ -972,6 +1014,8 @@ class WritePlan:
     climato_config_ids: list = field(default_factory=list)
     climato_source_ids: list = field(default_factory=list)
     reference_climatology_source_id: str = ""
+    # seed 多机型（P1-2）：(新 WRAWTType Id, 机型库 Id) 成对，供写后校验逐机型比子树。
+    wt_type_pairs: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = self.__dict__.copy()
@@ -1899,18 +1943,21 @@ def _seed_no_pcm_message(case_name: str, missing: list[str]) -> str:
             "补写 PCM，或在 MUP GUI 中观测/生成计算模型后再重试；本接口不分配新键、未写库。")
 
 
-def _seed_wt_type(db: str, spec: SynthesisSpec) -> dict:
-    """解析机型（库 WTType）并校验存量：快照要引用的 4 个子对象必须现存。"""
+def _seed_wt_type(db: str, selector: Optional[str] = None) -> dict:
+    """解析机型（库 WTType）并校验存量：快照要引用的 4 个子对象必须现存。
+
+    selector：机型名或 Id；None 时要求库内唯一机型（P1-2 之前的行为）。
+    """
     lib = _rows(db, "SELECT Id, Name FROM dbo.WTType ORDER BY Name;")
     if not lib:
         raise PreconditionError("库里没有风机机型（WTType）：先用 mup_turbine_import.py 导入机型再来")
-    if spec.wind_turbine_type:
-        hit = [r for r in lib if r[1] == spec.wind_turbine_type or r[0] == spec.wind_turbine_type]
+    if selector:
+        hit = [r for r in lib if r[1] == selector or r[0] == selector]
         if not hit:
-            names = ", ".join(r[1] for r in lib)
-            raise LookupError(f"--wind-turbine-type {spec.wind_turbine_type} 不存在；可用: {names}")
+            names = ", ".join(f"{r[1]}({r[0]})" for r in lib)
+            raise LookupError(f"机型 {selector} 不存在；可用: {names}")
         if len(hit) > 1:
-            raise LookupError(f"机型名 {spec.wind_turbine_type} 不唯一，请用 Id")
+            raise LookupError(f"机型名 {selector} 不唯一，请用 Id")
         chosen = hit[0]
     elif len(lib) == 1:
         chosen = lib[0]
@@ -1946,6 +1993,56 @@ def _seed_wt_type(db: str, spec: SynthesisSpec) -> dict:
             "version": ver[0][0] if ver else WRA_WT_VERSION_FALLBACK,
             "cert": cert, "design": design, "power": power, "thrust": thrust,
             "version_source": "WTTypeVersion" if ver else "fallback"}
+
+
+def _resolve_seed_element_types(db: str, turbine_elements: list[dict],
+                                mapping: dict[str, str]) -> tuple[dict[str, str], list[dict]]:
+    """--element-type：把「风机元素 → 机型」映射解析成库内机型快照来源。
+
+    返回 (element_id → 机型库 Id, 去重后的机型描述列表（按首现顺序）)。
+    fail-closed：元素选择器不是本配置的风机元素、同一元素被指定两次、
+    有风机元素没被映射（列出元素名）——不猜默认机型。
+    """
+    by_selector: dict[str, dict] = {}
+    for e in turbine_elements:
+        by_selector.setdefault(e["label"], e)
+        by_selector.setdefault(e["element_id"], e)
+
+    wt_cache: dict[str, dict] = {}      # 用户写的机型选择器 -> 已解析机型
+    wts: dict[str, dict] = {}           # 机型库 Id -> 机型（去重、保序）
+    wt_by_element: dict[str, str] = {}
+    unknown: list[str] = []
+    duplicates: list[str] = []
+    for elem_sel, wt_sel in mapping.items():
+        elem = by_selector.get(elem_sel)
+        if elem is None:
+            unknown.append(elem_sel)
+            continue
+        if elem["element_id"] in wt_by_element:
+            duplicates.append(elem_sel)
+            continue
+        resolved = wt_cache.get(wt_sel)
+        if resolved is None:
+            resolved = _seed_wt_type(db, wt_sel)
+            wt_cache[wt_sel] = resolved
+        wts.setdefault(resolved["id"], resolved)
+        wt_by_element[elem["element_id"]] = resolved["id"]
+
+    if unknown:
+        names = ", ".join(f"{e['label']}({e['element_id']})" for e in turbine_elements)
+        raise LookupError(
+            f"--element-type 里的 {', '.join(unknown)} 不是本配置的风机元素；可用: {names}")
+    if duplicates:
+        raise LookupError(
+            f"--element-type 里同一风机元素被指定了多次: {', '.join(duplicates)}（fail-closed）")
+    unmapped = [e["label"] for e in turbine_elements
+                if e["element_id"] not in wt_by_element]
+    if unmapped:
+        raise LookupError(
+            f"--element-type 未覆盖 {len(unmapped)} 个风机元素: "
+            + ", ".join(unmapped[:10]) + (" …" if len(unmapped) > 10 else "")
+            + "（每个风机元素都必须指定机型，fail-closed）")
+    return wt_by_element, list(wts.values())
 
 
 def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
@@ -2149,11 +2246,20 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
             f"参考塔 {ref_element['label']} 在键映射源 {key_src['name']} 里有 "
             f"{len(ref_keys)} 个计算点（金样塔=1），fail-closed")
 
-    # 6) 机型快照（每库机型 1 行 + 自有认证/设计/曲线子树深拷贝）
-    wt = _seed_wt_type(db, spec)
-    if wt["version_source"] == "fallback":
-        warnings.append({"message":
-                         f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 {WRA_WT_VERSION_FALLBACK}"})
+    # 6) 机型快照：未给 --element-type 时沿用「全库唯一机型/--wind-turbine-type」单机型行为；
+    #    给了 --element-type 则按元素映射到多个机型，各自建一套快照子树（P1-2）。
+    if spec.element_type_map:
+        wt_by_element, wts = _resolve_seed_element_types(db, turbine_elements,
+                                                         spec.element_type_map)
+    else:
+        wt = _seed_wt_type(db, spec.wind_turbine_type)
+        wts = [wt]
+        wt_by_element = {e["element_id"]: wt["id"] for e in turbine_elements}
+    for wt in wts:
+        if wt["version_source"] == "fallback":
+            warnings.append({"message":
+                             f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 "
+                             f"{WRA_WT_VERSION_FALLBACK}"})
 
     # 7) 同名/同序号冲突（与克隆路径同口径）
     new_number = max([a["number"] for a in analyses] + [0]) + 1
@@ -2174,11 +2280,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     cc_id = str(uuid.uuid4())
     param_id = str(uuid.uuid4())
     lp_id = str(uuid.uuid4())
-    wt_type_id = str(uuid.uuid4())
-    wt_cert_id = str(uuid.uuid4())
-    wt_design_id = str(uuid.uuid4())
-    wt_power_id = str(uuid.uuid4())
-    wt_thrust_id = str(uuid.uuid4())
+    wt_type_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
+    wt_cert_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
+    wt_design_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
+    wt_power_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
+    wt_thrust_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
     new_element_ids = {e["element_id"]: str(uuid.uuid4()) for e in elements}
     surface_ids = [str(uuid.uuid4()) for _ in mapping_elements]
     surface_of = {e["element_id"]: sid for e, sid in zip(mapping_elements, surface_ids)}
@@ -2315,32 +2421,43 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         "Computation_Duration": "NULL", "ErrorCode": "NULL",
         "WRAnalysis_Id": a_lit,
     }))
-    # 机型子树：认证/设计/两条曲线集与曲线全部落自己的 Id（综合5 的真实 GUI 形状）
-    stmts.append(_copy_wt_row("WTTypeCertification", wt_cert_id, wt["cert"]))
-    stmts.append(_copy_wt_row("WTTypeDesign", wt_design_id, wt["design"]))
-    stmts.append(_copy_wt_row("WTTypeCurveCollection", wt_power_id, wt["power"]))
-    stmts.append(_copy_curves(wt_power_id, wt["power"]))
-    stmts.append(_copy_wt_row("WTTypeCurveCollection", wt_thrust_id, wt["thrust"]))
-    stmts.append(_copy_curves(wt_thrust_id, wt["thrust"]))
-    stmts.append(_insert("WRAWTType", {
-        "Id": _lit(wt_type_id), "IsRews": _num(0), "Version": _sql_text(wt["version"]),
-        "Name": _sql_text(wt["name"]), "WindTurbineTypeId": _lit(wt["id"]),
-        "Certification_Id": _lit(wt_cert_id), "Design_Id": _lit(wt_design_id),
-        "PowerCurves_Id": _lit(wt_power_id), "ThrustCurves_Id": _lit(wt_thrust_id),
-        "WRAAnalysis_Id": a_lit, "TurbulenceIntensity": _num(-100.0)}))
+    # 机型子树：每个不同机型一套「认证/设计/两条曲线集与曲线」，全部落自己的 Id
+    # （综合5 的真实 GUI 形状；P1-2 多机型时每个 WTG 各一套）。
+    for wt in wts:
+        lib_id = wt["id"]
+        new_cert_id = wt_cert_ids[lib_id]
+        new_design_id = wt_design_ids[lib_id]
+        new_power_id = wt_power_ids[lib_id]
+        new_thrust_id = wt_thrust_ids[lib_id]
+        stmts.append(_copy_wt_row("WTTypeCertification", new_cert_id, wt["cert"]))
+        stmts.append(_copy_wt_row("WTTypeDesign", new_design_id, wt["design"]))
+        stmts.append(_copy_wt_row("WTTypeCurveCollection", new_power_id, wt["power"]))
+        stmts.append(_copy_curves(new_power_id, wt["power"]))
+        stmts.append(_copy_wt_row("WTTypeCurveCollection", new_thrust_id, wt["thrust"]))
+        stmts.append(_copy_curves(new_thrust_id, wt["thrust"]))
+        stmts.append(_insert("WRAWTType", {
+            "Id": _lit(wt_type_ids[lib_id]), "IsRews": _num(0),
+            "Version": _sql_text(wt["version"]),
+            "Name": _sql_text(wt["name"]), "WindTurbineTypeId": _lit(lib_id),
+            "Certification_Id": _lit(new_cert_id), "Design_Id": _lit(new_design_id),
+            "PowerCurves_Id": _lit(new_power_id), "ThrustCurves_Id": _lit(new_thrust_id),
+            "WRAAnalysis_Id": a_lit, "TurbulenceIntensity": _num(-100.0)}))
     # 表面区 CPM 行（全零、Element_Id 为空；被 MappingConfiguration.SurfaceZone_Id 引用）
     for sid in surface_ids:
         stmts.append(_insert("WRAAnalysisComputationPointConfidenceMethod", {
             "Id": _lit(sid), "ComputationId": _num(0), "IsNearest": _num(0),
             "Zone_Id": "NULL", "WRAAnalysisElement_Id": "NULL", "IsRadius": _num(0)}))
-    # 元素快照（判别映射：风机/塔/绘图）
+    # 元素快照（判别映射：风机/塔/绘图）；风机元素按 --element-type 映射挂各自机型快照
     for e in elements:
+        if e["discriminator"] == "MTDElementWindTurbine":
+            wt_type_lit = _lit(wt_type_ids[wt_by_element[e["element_id"]]])
+        else:
+            wt_type_lit = "NULL"
         stmts.append(_insert("WRAAnalysisElements", {
             "Id": _lit(new_element_ids[e["element_id"]]),
             "Discriminator": _lit(e["snapshot"]),
             "Element_Id": _lit(e["element_id"]),
-            "WindTurbineType_Id": (_lit(wt_type_id)
-                                   if e["discriminator"] == "MTDElementWindTurbine" else "NULL"),
+            "WindTurbineType_Id": wt_type_lit,
             "WRAAnalysis_Id": a_lit,
             "SurfaceZone_Id": (_lit(surface_of[e["element_id"]])
                                if e["element_id"] in surface_of else "NULL")}))
@@ -2378,12 +2495,16 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         f"DELETE FROM dbo.WRAAnalysisComputationPointConfidenceMethod WHERE Id IN ({surface_lit});",
         f"DELETE FROM dbo.WROutputs WHERE WRAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a_lit};",
-        "DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN "
-        f"({_lit(wt_power_id)},{_lit(wt_thrust_id)});",
-        "DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN "
-        f"({_lit(wt_power_id)},{_lit(wt_thrust_id)});",
-        f"DELETE FROM dbo.WTTypeDesign WHERE Id={_lit(wt_design_id)};",
-        f"DELETE FROM dbo.WTTypeCertification WHERE Id={_lit(wt_cert_id)};",
+        "DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN ("
+        + ",".join(_lit(i) for i in
+                   list(wt_power_ids.values()) + list(wt_thrust_ids.values())) + ");",
+        "DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN ("
+        + ",".join(_lit(i) for i in
+                   list(wt_power_ids.values()) + list(wt_thrust_ids.values())) + ");",
+        "DELETE FROM dbo.WTTypeDesign WHERE Id IN ("
+        + ",".join(_lit(i) for i in wt_design_ids.values()) + ");",
+        "DELETE FROM dbo.WTTypeCertification WHERE Id IN ("
+        + ",".join(_lit(i) for i in wt_cert_ids.values()) + ");",
         f"DELETE FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis WHERE Id={a_lit};",
@@ -2463,7 +2584,9 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         mode="seed", key_source_name=key_src["name"], key_source_id=key_src["id"],
         pcm_key_map=pcm_key_map,
         surface_zone_ids=list(surface_ids), surface_count=len(surface_ids),
-        wt_type_id=wt_type_id, wt_type_count=1, wt_type_library_id=wt["id"],
+        wt_type_id=wt_type_ids[wts[0]["id"]], wt_type_count=len(wts),
+        wt_type_library_id=wts[0]["id"],
+        wt_type_pairs=[(wt_type_ids[wt["id"]], wt["id"]) for wt in wts],
         reference_element_id=ref_element["element_id"],
         reference_element_label=ref_element["label"],
         configuration_id=config_id, configuration_name=config_name)
@@ -2944,27 +3067,44 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             else:
                 checks["params"] = checks["params"] and all(_token_matches(got, exp) for got, (_, exp) in zip(extra_pr[0], active_cols))
 
-        # 机型快照：自有行 + 认证/设计/两条曲线子树（行数与库侧一致）
-        wt = _rows(db, (
-            "SELECT "
-            f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a}"
-            f" AND WindTurbineTypeId={_lit(plan.wt_type_library_id)}"
-            f" AND Certification_Id IS NOT NULL AND Design_Id IS NOT NULL),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=(SELECT Certification_Id "
-            f"FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=(SELECT Design_Id "
-            f"FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-            f"SELECT PowerCurves_Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-            f"SELECT PowerCurves_Id FROM dbo.WTType WHERE Id={_lit(plan.wt_type_library_id)})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-            f"SELECT ThrustCurves_Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a})),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-            f"SELECT ThrustCurves_Id FROM dbo.WTType WHERE Id={_lit(plan.wt_type_library_id)}));"))
-        w = [int(v) for v in wt[0]]
-        checks["wt_type_snapshot"] = (w[0] == plan.wt_type_count and w[1] == 1 and w[2] == 1
-                                      and w[3] == w[4] and w[5] == w[6])
+        # 机型快照：每个机型一套自有行 + 认证/设计/两条曲线子树（行数与库侧一致）。
+        # P1-2 多机型时逐对（新快照 Id, 机型库 Id）校验，不是只看第一套。
+        pairs = list(getattr(plan, "wt_type_pairs", []) or
+                     [(plan.wt_type_id, plan.wt_type_library_id)])
+        checks["wt_type_snapshot"] = len(pairs) == plan.wt_type_count
+        for new_wt_id, lib_wt_id in pairs:
+            wt = _rows(db, (
+                "SELECT "
+                f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)}"
+                f" AND WRAAnalysis_Id={a} AND WindTurbineTypeId={_lit(lib_wt_id)}"
+                " AND Certification_Id IS NOT NULL AND Design_Id IS NOT NULL),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=(SELECT Certification_Id "
+                f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=(SELECT Design_Id "
+                f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                f"SELECT PowerCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                f"SELECT PowerCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                f"SELECT ThrustCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                f"SELECT ThrustCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)}));"))
+            if not wt:
+                checks["wt_type_snapshot"] = False
+                break
+            w = [int(v) for v in wt[0]]
+            if not (w[0] == 1 and w[1] == 1 and w[2] == 1
+                    and w[3] == w[4] and w[5] == w[6]):
+                checks["wt_type_snapshot"] = False
+                break
+
+        # 每个风机元素必须挂在本综合自己的某个机型快照行上（多机型时不能全挂第一个）
+        checks["elements_wt_internal"] = int(_rows(db, (
+            f"SELECT COUNT(*) FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id={a} "
+            "AND Discriminator=N'MTDWRAAnalysisWTConfiguration' "
+            "AND (WindTurbineType_Id IS NULL OR WindTurbineType_Id NOT IN "
+            f"(SELECT Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a}));"))[0][0]) == 0
 
         # 表面区行：全零、Element_Id 为空
         sp = _rows(db, (
@@ -3178,6 +3318,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="--seed 可选：极风参考塔元素名（缺省 (NULL,0)，综合1/3 形状）")
     p.add_argument("--wind-turbine-type",
                    help="--seed 可选：机型（库 WTType 名/Id；库内唯一机型时自动取）")
+    p.add_argument("--element-type", action="append", default=None, metavar="ELEMENT=WTG",
+                   help="--seed 可选（可重复）：按风机元素指定机型 "
+                        "<风机元素 label|Id>=<机型 名|Id>；与 --wind-turbine-type 互斥。"
+                        "每个风机元素都必须映射到机型（未映射即 fail-closed）")
     p.add_argument("--db", required=True, help="目标数据库名（生产库 MUPLocalDb 一律拒绝）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--out-dir")
@@ -3206,6 +3350,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         large_park_z0=args.large_park_z0,
         extreme_wind_reference=args.extreme_wind_reference,
         wind_turbine_type=args.wind_turbine_type,
+        element_type=args.element_type,
         parallel_core=args.parallel_core,
         wake_mapping_computation=args.wake_mapping_computation,
         wake_large_park_computation=args.wake_large_park_computation,
