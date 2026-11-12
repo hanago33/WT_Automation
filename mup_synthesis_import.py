@@ -33,6 +33,19 @@
       分离区输出          -> WRAAnalysisParameters.Global_SectorStep（22.5）
       时间序列综合        -> WRAAnalysisParameters.Global_ComputeTemporalSynthesis
                              （勾选才加 WRAAnalysis_TemporalClimatology 链接行）
+  · 表单字段三态（P0-2，2026-11-12）：`use_turbulence` / `compute_profiles` /
+    `compute_wake` / `compute_curtailment` / `compute_temporal` / `density` /
+    `altitude` / `sector_step` 八个字段在 `SynthesisSpec` 上保留 `Optional[...]`，
+    不再被 `bool()` / `float()` 折叠成常量：
+        None        = 未指定 -> 克隆路径继承克隆源行原值；seed 路径用表单默认
+                      （0 / DEFAULT_DENSITY / DEFAULT_ALTITUDE / DEFAULT_SECTOR_STEP）。
+        显式值       = 覆盖，写进 `params_overrides` / `cc_overrides`。
+    历史缺陷：过去未传也会写成常量 0 / 1.225 / 0 / 22.5，把克隆源本来开着的开关关掉。
+    `compute_temporal` 未指定时按**克隆源的有效值**决定是否写 TemporalClimatology 链接行，
+    不能只看 `spec.compute_temporal`（None 不是 False）。`plan.spec` 与写后校验一律用
+    **有效值**（克隆后从实际 params 行回读），不把 None 当 False。
+    残余语义：`mup_excel_build` 目前只在 true 时传 flag，false/空都等于未指定 ——
+    Excel 侧接线待 owner 合并后统一处理，本批只保证 CLI/数据层三态正确。
       CFD结果选取         -> WRAAnalysis_CFDs（WRAAnalysis ↔ ComputationObject.DASCFDObject；
                              dbo.CFD.Direction=扇区度数/Stability=热稳定度）
       计算尾流效应        -> WRAAnalysisParameters.Global_ComputeWake（Wake_* 参数行随行保留）
@@ -503,19 +516,19 @@ def _is_dedicated_passed(spec: SynthesisSpec, col: str) -> bool:
     if col == "Global_ComputeExtremeWind":
         return spec.compute_extreme_wind is not None
     if col == "Global_ComputeWindSpeedProfiles":
-        return bool(spec.compute_profiles)
+        return spec.compute_profiles is not None
     if col == "Global_ComputeWake":
-        return bool(spec.compute_wake)
+        return spec.compute_wake is not None
     if col == "Global_ComputeCurtailment":
-        return bool(spec.compute_curtailment)
+        return spec.compute_curtailment is not None
     if col == "Global_ComputeTemporalSynthesis":
-        return bool(spec.compute_temporal)
+        return spec.compute_temporal is not None
     if col == "Climatology_ReferenceAirDensity":
-        return abs(spec.density - DEFAULT_DENSITY) > 1e-6
+        return spec.density is not None
     if col == "Climatology_ReferenceAirDensityAltitude":
-        return abs(spec.altitude - DEFAULT_ALTITUDE) > 1e-6
+        return spec.altitude is not None
     if col == "Global_SectorStep":
-        return abs(spec.sector_step - DEFAULT_SECTOR_STEP) > 1e-6
+        return spec.sector_step is not None
     return False
 
 
@@ -614,6 +627,41 @@ def _is_zero_number(token: Any) -> bool:
         return False
 
 
+def _bool_token(token: Any) -> bool:
+    """把 SQL 文本或数值/布尔还原为 bool：'1'/'true' -> True, '0'/'false' -> False。"""
+    raw = str(token if token is not None else "").strip().lower()
+    if raw in ("1", "true"):
+        return True
+    if raw in ("0", "false"):
+        return False
+    try:
+        return float(raw) != 0.0
+    except ValueError:
+        return False
+
+
+def _int_token(token: Any) -> Optional[int]:
+    """把 SQL 文本还原为 int（支持 '0.0'/'1' 等，NULL 返回 None）。"""
+    raw = str(token if token is not None else "").strip()
+    if not raw or raw.upper() == "NULL":
+        return None
+    try:
+        return int(float(raw))
+    except ValueError:
+        return None
+
+
+def _float_token(token: Any) -> Optional[float]:
+    """把 SQL 文本还原为 float（NULL 返回 None）。"""
+    raw = str(token if token is not None else "").strip()
+    if not raw or raw.upper() == "NULL":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
 class SynthesisSpec:
     """综合对象输入参数（综合6 表单口径；未显式给定的表单字段用表单默认）。"""
 
@@ -621,11 +669,11 @@ class SynthesisSpec:
                  description: Optional[str] = None, clone_from: Optional[str] = None,
                  configuration: str = DEFAULT_CONFIGURATION,
                  stability: Optional[int] = None,
-                 density: float = DEFAULT_DENSITY, altitude: float = DEFAULT_ALTITUDE,
-                 sector_step: float = DEFAULT_SECTOR_STEP,
-                 use_turbulence: bool = False, compute_profiles: bool = False,
-                 compute_wake: bool = False, compute_curtailment: bool = False,
-                 compute_temporal: bool = False,
+                 density: Optional[float] = None, altitude: Optional[float] = None,
+                 sector_step: Optional[float] = None,
+                 use_turbulence: Optional[bool] = None, compute_profiles: Optional[bool] = None,
+                 compute_wake: Optional[bool] = None, compute_curtailment: Optional[bool] = None,
+                 compute_temporal: Optional[bool] = None,
                  compute_iec: Optional[bool] = None,
                  compute_extreme_wind: Optional[bool] = None,
                  height: Optional[float] = None,
@@ -667,14 +715,14 @@ class SynthesisSpec:
         self.clone_from = (clone_from or "").strip() or None
         self.configuration = (configuration or "").strip() or DEFAULT_CONFIGURATION
         self.stability = stability
-        self.density = float(density)
-        self.altitude = float(altitude)
-        self.sector_step = float(sector_step)
-        self.use_turbulence = bool(use_turbulence)
-        self.compute_profiles = bool(compute_profiles)
-        self.compute_wake = bool(compute_wake)
-        self.compute_curtailment = bool(compute_curtailment)
-        self.compute_temporal = bool(compute_temporal)
+        self.density = None if density is None else float(density)
+        self.altitude = None if altitude is None else float(altitude)
+        self.sector_step = None if sector_step is None else float(sector_step)
+        self.use_turbulence = None if use_turbulence is None else bool(use_turbulence)
+        self.compute_profiles = None if compute_profiles is None else bool(compute_profiles)
+        self.compute_wake = None if compute_wake is None else bool(compute_wake)
+        self.compute_curtailment = None if compute_curtailment is None else bool(compute_curtailment)
+        self.compute_temporal = None if compute_temporal is None else bool(compute_temporal)
         self.compute_iec = compute_iec
         self.compute_extreme_wind = compute_extreme_wind
         self.height = None if height is None else float(height)
@@ -727,7 +775,7 @@ class SynthesisSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--stability 必须为非负整数"))
         for key, value in (("density", self.density), ("altitude", self.altitude),
                            ("sector-step", self.sector_step)):
-            if value < 0:
+            if value is not None and value < 0:
                 issues.append(mw.ImportIssue(mw.ImportCode.INPUT, f"--{key} 必须为非负数"))
         if self.height is not None and self.height < 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--height 必须为非负数"))
@@ -1480,18 +1528,21 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                 False, mw.ImportCode.INPUT,
                 f"克隆源元素 {r[0]} 引用的机型快照 {r[3]} 不在克隆源的 WRAWTType 中（fail-closed）")
 
-    overrides = {
-        "Global_ComputeWindSpeedProfiles": _num(int(spec.compute_profiles)),
-        "Global_ComputeWake": _num(int(spec.compute_wake)),
-        "Global_ComputeCurtailment": _num(int(spec.compute_curtailment)),
-        "Global_ComputeTemporalSynthesis": _num(int(spec.compute_temporal)),
-    }
     params_overrides: dict[str, Any] = {}
-    for col, lit in overrides.items():
-        params_overrides[col] = lit
-    params_overrides["Climatology_ReferenceAirDensity"] = _num(spec.density)
-    params_overrides["Climatology_ReferenceAirDensityAltitude"] = _num(spec.altitude)
-    params_overrides["Global_SectorStep"] = _num(spec.sector_step)
+    if spec.compute_profiles is not None:
+        params_overrides["Global_ComputeWindSpeedProfiles"] = _num(int(spec.compute_profiles))
+    if spec.compute_wake is not None:
+        params_overrides["Global_ComputeWake"] = _num(int(spec.compute_wake))
+    if spec.compute_curtailment is not None:
+        params_overrides["Global_ComputeCurtailment"] = _num(int(spec.compute_curtailment))
+    if spec.compute_temporal is not None:
+        params_overrides["Global_ComputeTemporalSynthesis"] = _num(int(spec.compute_temporal))
+    if spec.density is not None:
+        params_overrides["Climatology_ReferenceAirDensity"] = _num(spec.density)
+    if spec.altitude is not None:
+        params_overrides["Climatology_ReferenceAirDensityAltitude"] = _num(spec.altitude)
+    if spec.sector_step is not None:
+        params_overrides["Global_SectorStep"] = _num(spec.sector_step)
     if spec.compute_iec is not None:
         params_overrides["Global_ComputeIec"] = _num(int(spec.compute_iec))
     if spec.compute_extreme_wind is not None:
@@ -1550,7 +1601,17 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     if err:
         return err
 
-    cc_overrides = {"Id": _lit(cc_id), "UseTurbulence": _num(int(spec.use_turbulence))}
+    effective_density = float(params_lit["Climatology_ReferenceAirDensity"])
+    effective_altitude = float(params_lit["Climatology_ReferenceAirDensityAltitude"])
+    effective_sector_step = float(params_lit["Global_SectorStep"])
+    effective_compute_profiles = _bool_token(params_lit["Global_ComputeWindSpeedProfiles"])
+    effective_compute_wake = _bool_token(params_lit["Global_ComputeWake"])
+    effective_compute_curtailment = _bool_token(params_lit["Global_ComputeCurtailment"])
+    effective_compute_temporal = _bool_token(params_lit["Global_ComputeTemporalSynthesis"])
+
+    cc_overrides = {"Id": _lit(cc_id)}
+    if spec.use_turbulence is not None:
+        cc_overrides["UseTurbulence"] = _num(int(spec.use_turbulence))
     if spec.height is not None:
         cc_overrides["SelectedHeight"] = _num(spec.height)
     cc_lit, err = _clone_literals_result(db, "WRAAnalysisClimatologyConfiguration",
@@ -1558,6 +1619,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     if err:
         return err
     cc_lit["Id"] = _lit(cc_id)
+    effective_use_turbulence = _bool_token(cc_lit["UseTurbulence"])
+    effective_height = (float(cc_lit["SelectedHeight"])
+                        if cc_lit.get("SelectedHeight") not in (None, "NULL") else None)
 
     # 侧审 S-P1-1：默认原样克隆源行 ExtremeWindReference_Id（含 NULL/NOT NULL），
     # 需清空走 --clear-extreme-wind-reference；不再静默置 NULL。
@@ -1633,7 +1697,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         stmts.append(_insert("WRAAnalysis_CFDs",
                              {"WRAAnalysis_Id": a_lit, "CFD_Id": _lit(cfd)}))
     stmts.append(_insert("WRAAnalysisLargeParkConfiguration", lp_lit))
-    if spec.compute_temporal:
+    if effective_compute_temporal:
         stmts.append(_insert("WRAAnalysis_TemporalClimatology",
                              {"WRAAnalysis_Id": cc_link_a,
                               "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
@@ -1677,23 +1741,66 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     rollback_sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
                     + "\n".join(rollback) + "\nCOMMIT;\n")
 
+    plan_spec = SynthesisSpec(
+        site=spec.site, case=spec.case, name=new_name, description=spec.description,
+        clone_from=source["name"], configuration=spec.configuration,
+        stability=spec.stability, density=effective_density, altitude=effective_altitude,
+        sector_step=effective_sector_step, use_turbulence=effective_use_turbulence,
+        compute_profiles=effective_compute_profiles, compute_wake=effective_compute_wake,
+        compute_curtailment=effective_compute_curtailment,
+        compute_temporal=effective_compute_temporal,
+        compute_iec=spec.compute_iec,
+        compute_extreme_wind=spec.compute_extreme_wind,
+        height=effective_height,
+        clear_extreme_wind_reference=spec.clear_extreme_wind_reference,
+        seed=spec.seed, reference_climatology=spec.reference_climatology,
+        reference_element=spec.reference_element,
+        computation_id_from=spec.computation_id_from,
+        large_park_z0=spec.large_park_z0,
+        extreme_wind_reference=spec.extreme_wind_reference,
+        wind_turbine_type=spec.wind_turbine_type,
+        parallel_core=spec.parallel_core,
+        wake_mapping_computation=spec.wake_mapping_computation,
+        wake_large_park_computation=spec.wake_large_park_computation,
+        strong_wind_threshold=spec.strong_wind_threshold,
+        rews_rotor_segments=spec.rews_rotor_segments,
+        extreme_wind_type=spec.extreme_wind_type,
+        extreme_wind_speed=spec.extreme_wind_speed,
+        extreme_wind_speed_100_years=spec.extreme_wind_speed_100_years,
+        iec_turbulence_method=spec.iec_turbulence_method,
+        iec_alpha_sigma=spec.iec_alpha_sigma,
+        iec_turbulence_curtailment_coeff=spec.iec_turbulence_curtailment_coeff,
+        turbulence_max_coeff=spec.turbulence_max_coeff,
+        turbulence_min_coeff=spec.turbulence_min_coeff,
+        turbulence_power_density_threshold=spec.turbulence_power_density_threshold,
+        matrix_dir_max=spec.matrix_dir_max,
+        matrix_dir_step=spec.matrix_dir_step,
+        matrix_speed_max=spec.matrix_speed_max,
+        matrix_speed_min=spec.matrix_speed_min,
+        matrix_speed_step=spec.matrix_speed_step,
+        weibull_method_mapping=spec.weibull_method_mapping,
+        weibull_method_points=spec.weibull_method_points,
+        param=spec.param,
+    )
+    plan_spec.param_overrides = dict(spec.param_overrides)
+
     plan = WritePlan(
-        spec=spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
+        spec=plan_spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
         case_name=case_name, analysis_id=analysis_id, computation_object_id=co_id,
         climato_config_id=cc_id, name=new_name, synthesis_number=new_number,
         clone_from_name=source["name"], clone_from_id=source["id"],
         element_count=len(element_ids), cpm_count=len(cpm_rows),
         cpm_insert_count=len(new_cpm_ids), cfd_count=len(cfd_ids),
-        temporal=bool(spec.compute_temporal),
+        temporal=effective_compute_temporal,
         clear_extreme_wind_reference=bool(spec.clear_extreme_wind_reference),
         overrides={
-            "density": spec.density, "altitude": spec.altitude,
-            "sector_step": spec.sector_step, "use_turbulence": spec.use_turbulence,
-            "compute_profiles": spec.compute_profiles, "compute_wake": spec.compute_wake,
-            "compute_curtailment": spec.compute_curtailment,
-            "compute_temporal": spec.compute_temporal,
-            "compute_iec": spec.compute_iec, "compute_extreme_wind": spec.compute_extreme_wind,
-            "height": spec.height,
+            "density": effective_density, "altitude": effective_altitude,
+            "sector_step": effective_sector_step, "use_turbulence": effective_use_turbulence,
+            "compute_profiles": effective_compute_profiles, "compute_wake": effective_compute_wake,
+            "compute_curtailment": effective_compute_curtailment,
+            "compute_temporal": effective_compute_temporal,
+            "compute_iec": plan_spec.compute_iec, "compute_extreme_wind": plan_spec.compute_extreme_wind,
+            "height": effective_height,
             "reference_param_wake": ref_anchor,
         },
         sql=sql, rollback_sql=rollback_sql,
@@ -2035,17 +2142,26 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     surface_of = {e["element_id"]: sid for e, sid in zip(mapping_elements, surface_ids)}
 
     # 9) 参数：默认键 + pin + 表单旗
+    seed_density = spec.density if spec.density is not None else DEFAULT_DENSITY
+    seed_altitude = spec.altitude if spec.altitude is not None else DEFAULT_ALTITUDE
+    seed_sector_step = spec.sector_step if spec.sector_step is not None else DEFAULT_SECTOR_STEP
+    seed_use_turbulence = bool(spec.use_turbulence) if spec.use_turbulence is not None else False
+    seed_compute_profiles = bool(spec.compute_profiles) if spec.compute_profiles is not None else False
+    seed_compute_wake = bool(spec.compute_wake) if spec.compute_wake is not None else False
+    seed_compute_curtailment = bool(spec.compute_curtailment) if spec.compute_curtailment is not None else False
+    seed_compute_temporal = bool(spec.compute_temporal) if spec.compute_temporal is not None else False
+
     param_lit = _seed_defaults(
         db, {c: k for c, k in PARAM_DEFAULTS_KEY.items() if c not in PARAM_PINS},
         "WRAAnalysisParameters")
     param_lit.update(PARAM_PINS)
-    param_lit["Climatology_ReferenceAirDensity"] = _num(spec.density)
-    param_lit["Climatology_ReferenceAirDensityAltitude"] = _num(spec.altitude)
-    param_lit["Global_SectorStep"] = _num(spec.sector_step)
-    param_lit["Global_ComputeWindSpeedProfiles"] = _num(int(spec.compute_profiles))
-    param_lit["Global_ComputeWake"] = _num(int(spec.compute_wake))
-    param_lit["Global_ComputeCurtailment"] = _num(int(spec.compute_curtailment))
-    param_lit["Global_ComputeTemporalSynthesis"] = _num(int(spec.compute_temporal))
+    param_lit["Climatology_ReferenceAirDensity"] = _num(seed_density)
+    param_lit["Climatology_ReferenceAirDensityAltitude"] = _num(seed_altitude)
+    param_lit["Global_SectorStep"] = _num(seed_sector_step)
+    param_lit["Global_ComputeWindSpeedProfiles"] = _num(int(seed_compute_profiles))
+    param_lit["Global_ComputeWake"] = _num(int(seed_compute_wake))
+    param_lit["Global_ComputeCurtailment"] = _num(int(seed_compute_curtailment))
+    param_lit["Global_ComputeTemporalSynthesis"] = _num(int(seed_compute_temporal))
     if spec.compute_iec is not None:
         param_lit["Global_ComputeIec"] = _num(int(spec.compute_iec))
     if spec.compute_extreme_wind is not None:
@@ -2137,7 +2253,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         "Micro_AtlasId": "NULL", "CFD_Id": "NULL", "Parent_Id": _lit(case_id)}))
     stmts.append(_insert("WRAAnalysisClimatologyConfiguration", {
         "Id": _lit(cc_id), "ComputationId": _num(int(ref_keys[0])),
-        "UseTurbulence": _num(int(spec.use_turbulence)), "SelectedHeight": _num(height),
+        "UseTurbulence": _num(int(seed_use_turbulence)), "SelectedHeight": _num(height),
         "AlphaSigmaCoefficient": "NULL", "Climatology_Id": _lit(clim_id),
         "Element_Id": _lit(ref_element["element_id"])}))
     stmts.append(_insert("WRAAnalysis", {
@@ -2202,7 +2318,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         stmts.append(_insert("WRAAnalysis_CFDs",
                              {"WRAAnalysis_Id": a_lit, "CFD_Id": _lit(cfd)}))
     stmts.append(_insert("WRAAnalysisLargeParkConfiguration", lp_lit))
-    if spec.compute_temporal:
+    if seed_compute_temporal:
         stmts.append(_insert("WRAAnalysis_TemporalClimatology", {
             "WRAAnalysis_Id": a_lit,
             "WRAAnalysisClimatologyConfiguration_Id": _lit(cc_id)}))
@@ -2238,23 +2354,66 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     rollback_sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
                     + "\n".join(rollback) + "\nCOMMIT;\n")
 
+    plan_spec = SynthesisSpec(
+        site=spec.site, case=spec.case, name=new_name, description=spec.description,
+        clone_from=key_src["name"], configuration=spec.configuration,
+        stability=spec.stability, density=seed_density, altitude=seed_altitude,
+        sector_step=seed_sector_step, use_turbulence=seed_use_turbulence,
+        compute_profiles=seed_compute_profiles, compute_wake=seed_compute_wake,
+        compute_curtailment=seed_compute_curtailment,
+        compute_temporal=seed_compute_temporal,
+        compute_iec=spec.compute_iec,
+        compute_extreme_wind=spec.compute_extreme_wind,
+        height=height,
+        clear_extreme_wind_reference=False,
+        seed=True, reference_climatology=spec.reference_climatology,
+        reference_element=ref_element["label"],
+        computation_id_from=spec.computation_id_from,
+        large_park_z0=spec.large_park_z0,
+        extreme_wind_reference=spec.extreme_wind_reference,
+        wind_turbine_type=spec.wind_turbine_type,
+        parallel_core=1 if spec.parallel_core is None else spec.parallel_core,
+        wake_mapping_computation=0 if spec.wake_mapping_computation is None else spec.wake_mapping_computation,
+        wake_large_park_computation=0 if spec.wake_large_park_computation is None else spec.wake_large_park_computation,
+        strong_wind_threshold=10.0 if spec.strong_wind_threshold is None else spec.strong_wind_threshold,
+        rews_rotor_segments=10 if spec.rews_rotor_segments is None else spec.rews_rotor_segments,
+        extreme_wind_type=0 if spec.extreme_wind_type is None else spec.extreme_wind_type,
+        extreme_wind_speed=-1.0 if spec.extreme_wind_speed is None else spec.extreme_wind_speed,
+        extreme_wind_speed_100_years=spec.extreme_wind_speed_100_years,
+        iec_turbulence_method=spec.iec_turbulence_method,
+        iec_alpha_sigma=0.2 if spec.iec_alpha_sigma is None else spec.iec_alpha_sigma,
+        iec_turbulence_curtailment_coeff=0.0 if spec.iec_turbulence_curtailment_coeff is None else spec.iec_turbulence_curtailment_coeff,
+        turbulence_max_coeff=5.0 if spec.turbulence_max_coeff is None else spec.turbulence_max_coeff,
+        turbulence_min_coeff=0.2 if spec.turbulence_min_coeff is None else spec.turbulence_min_coeff,
+        turbulence_power_density_threshold=1.5 if spec.turbulence_power_density_threshold is None else spec.turbulence_power_density_threshold,
+        matrix_dir_max=360.0 if spec.matrix_dir_max is None else spec.matrix_dir_max,
+        matrix_dir_step=1.0 if spec.matrix_dir_step is None else spec.matrix_dir_step,
+        matrix_speed_max=60.0 if spec.matrix_speed_max is None else spec.matrix_speed_max,
+        matrix_speed_min=0.1 if spec.matrix_speed_min is None else spec.matrix_speed_min,
+        matrix_speed_step=0.1 if spec.matrix_speed_step is None else spec.matrix_speed_step,
+        weibull_method_mapping=2 if spec.weibull_method_mapping is None else spec.weibull_method_mapping,
+        weibull_method_points=3 if spec.weibull_method_points is None else spec.weibull_method_points,
+        param=spec.param,
+    )
+    plan_spec.param_overrides = dict(spec.param_overrides)
+
     plan = WritePlan(
-        spec=spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
+        spec=plan_spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
         case_name=case_name, analysis_id=analysis_id, computation_object_id=co_id,
         climato_config_id=cc_id, name=new_name, synthesis_number=new_number,
         clone_from_name=key_src["name"], clone_from_id=key_src["id"],
         element_count=len(elements), cpm_count=cpm_points + len(surface_ids),
         cpm_insert_count=cpm_points + len(surface_ids),
-        cfd_count=len(cfd_ids), temporal=bool(spec.compute_temporal),
+        cfd_count=len(cfd_ids), temporal=seed_compute_temporal,
         clear_extreme_wind_reference=False,
         overrides={
-            "density": spec.density, "altitude": spec.altitude,
-            "sector_step": spec.sector_step, "use_turbulence": spec.use_turbulence,
-            "compute_profiles": spec.compute_profiles, "compute_wake": spec.compute_wake,
-            "compute_curtailment": spec.compute_curtailment,
-            "compute_temporal": spec.compute_temporal,
-            "compute_iec": spec.compute_iec,
-            "compute_extreme_wind": spec.compute_extreme_wind,
+            "density": seed_density, "altitude": seed_altitude,
+            "sector_step": seed_sector_step, "use_turbulence": seed_use_turbulence,
+            "compute_profiles": seed_compute_profiles, "compute_wake": seed_compute_wake,
+            "compute_curtailment": seed_compute_curtailment,
+            "compute_temporal": seed_compute_temporal,
+            "compute_iec": plan_spec.compute_iec,
+            "compute_extreme_wind": plan_spec.compute_extreme_wind,
             "height": height, "large_park_z0": spec.large_park_z0,
             "reference_param_wake": {},
         },
@@ -2858,20 +3017,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--configuration", default=DEFAULT_CONFIGURATION,
                    help=f"风机配置名（默认 {DEFAULT_CONFIGURATION}=GUI「默认配置」）")
     p.add_argument("--stability", type=int, help="CFD 热稳定度过滤（缺省链接全部扇区）")
-    p.add_argument("--density", type=float, default=DEFAULT_DENSITY,
-                   help=f"空气密度 kg/m3（默认 {DEFAULT_DENSITY}，dbo.Parameters 默认键口径）")
-    p.add_argument("--altitude", type=float, default=DEFAULT_ALTITUDE,
-                   help=f"参考海拔 m（默认 {DEFAULT_ALTITUDE}）")
-    p.add_argument("--sector-step", type=float, default=DEFAULT_SECTOR_STEP,
-                   help=f"分离区输出（度，默认 {DEFAULT_SECTOR_STEP}）")
+    p.add_argument("--density", type=float, default=None,
+                   help=f"空气密度 kg/m3（默认继承克隆源；seed 默认 {DEFAULT_DENSITY}）")
+    p.add_argument("--altitude", type=float, default=None,
+                   help=f"参考海拔 m（默认继承克隆源；seed 默认 {DEFAULT_ALTITUDE}）")
+    p.add_argument("--sector-step", type=float, default=None,
+                   help=f"分离区输出（度，默认继承克隆源；seed 默认 {DEFAULT_SECTOR_STEP}）")
     p.add_argument("--height", type=float, help="气象参考高度 m（默认克隆源值）")
-    p.add_argument("--use-turbulence", action="store_true", help="使用湍流数据（默认不勾）")
-    p.add_argument("--compute-profiles", action="store_true",
-                   help="对所有风机点计算风廓线（默认不勾）")
-    p.add_argument("--compute-wake", action="store_true", help="计算尾流效应（默认不勾）")
-    p.add_argument("--compute-curtailment", action="store_true", help="计算限功率（默认不勾）")
-    p.add_argument("--compute-temporal", action="store_true",
-                   help="时间序列综合（默认不勾；勾选才写 TemporalClimatology 链接行）")
+    p.add_argument("--use-turbulence", action=argparse.BooleanOptionalAction, default=None,
+                   help="使用湍流数据（默认继承克隆源；seed 默认不勾）")
+    p.add_argument("--compute-profiles", action=argparse.BooleanOptionalAction, default=None,
+                   help="对所有风机点计算风廓线（默认继承克隆源；seed 默认不勾）")
+    p.add_argument("--compute-wake", action=argparse.BooleanOptionalAction, default=None,
+                   help="计算尾流效应（默认继承克隆源；seed 默认不勾）")
+    p.add_argument("--compute-curtailment", action=argparse.BooleanOptionalAction, default=None,
+                   help="计算限功率（默认继承克隆源；seed 默认不勾）")
+    p.add_argument("--compute-temporal", action=argparse.BooleanOptionalAction, default=None,
+                   help="时间序列综合（默认继承克隆源；seed 默认不勾；勾选才写 TemporalClimatology 链接行）")
     p.add_argument("--compute-iec", type=int, choices=(0, 1), default=None,
                    help="计算 IEC（缺省沿用克隆源）")
     p.add_argument("--compute-extreme-wind", type=int, choices=(0, 1), default=None,
