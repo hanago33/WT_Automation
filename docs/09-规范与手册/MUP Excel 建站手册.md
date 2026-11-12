@@ -331,6 +331,9 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
   合法性判定归写者 `SynthesisSpec.validate` 与 build 阶段，编排器不复制第二套判定。
 - 五列全部只在 `--seed` 路径生效（写者侧约束）；`element-types` 与 `wind-turbine-type`
   同时给 = 写者 INPUT 拒绝。
+- **克隆行（seed 留空/false）不能填这 5 列**：`validate_tables` 在静态校验阶段即报错
+  （synthesis 第 N 行填了只在 seed 行有效的列：…），不会拖到写者 `parse_args` 才出现。
+  要用每塔映射必须把该行 `seed` 置 true 并给 `reference-climatology`（2026-11-13 P2-2）。
 
 ### 5.11 curtailment
 

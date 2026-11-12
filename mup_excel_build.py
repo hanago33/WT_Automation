@@ -1036,6 +1036,17 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                 errors.append("{} seed=true 需要 reference-climatology（--seed 必填）".format(where))
         elif not row.get("clone-from"):
             errors.append("{} 非 seed 行必须给 clone-from（克隆通道）".format(where))
+        if not row.get("seed"):
+            # 结构性判据（2026-11-13 P2-2，owner 是编排器持有的 seed 列）：克隆行填了
+            # 5 个每塔映射列之一时写者必 INPUT 拒，这里提前到 validate 阶段报行号。
+            # 只判「列归属」，不复制写者的重复/存在性/高度校验。错误语义沿用
+            # mup_folder_scan 的 INVALID_METADATA（值存在但对该行种属无效），
+            # 不是 MISSING_METADATA（那指必填值缺失）。
+            filled = [column for column in SEED_ONLY_MAPPING_COLUMNS if row.get(column)]
+            if filled:
+                errors.append("{} 填了只在 seed 行有效的列：{}"
+                              "（这些列仅 --seed 生效，克隆通道会被写者拒绝；"
+                              "请留空或改 seed=true）".format(where, "、".join(filled)))
         if row.get("stability") is not None and not 0 <= row["stability"] <= 9:
             warnings.append("{} stability={} 越出 0-9（不硬拦）".format(where, row["stability"]))
         if row.get("wind-turbine-type") and row["wind-turbine-type"] not in turbine_names:

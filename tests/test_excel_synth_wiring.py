@@ -4,7 +4,8 @@
 覆盖（对应 docs/09-规范与手册/综合写者三态与多塔.md §6.1/§6.2）：
 1. 三态布尔：true/false/空 → --x / --no-x / 不传（_flag_tristate + build_argv + parse_workbook）；
 2. 每塔映射列：单条/多条/空项 BuildError/空单元格不传，argv 顺序=单元格顺序，
-   值保留原样文本；编排器不复制写者的重复/存在性校验。
+   值保留原样文本；编排器不复制写者的重复/存在性校验；
+3. 克隆行填 seed-only 列 → validate_tables 静态即报（P2-2，2026-11-13），不拖到写者。
 
 全程 mock：不起子进程、不连库、不触 GUI/HASP、不实跑计算；工作簿用 openpyxl 现造。
 """
@@ -169,4 +170,45 @@ def test_mapping_validation_left_to_writer():
     assert argv[argv.index("--element-use-turbulence") + 1] == "W1=maybe"
 
 
-# Launcher 侧「高级映射」解析的测试见 tests/test_launcher_synth_mapping.py（§6.3）。
+# --- 克隆行不能填 seed-only 列（P2-2，validate_tables 静态拦） ------------------
+
+def _validate_synthesis_row(row):
+    errors, _warnings = eb.validate_tables({"synthesis": [row]}, [Path(".")])
+    return errors
+
+
+def test_clone_row_with_seed_only_column_is_static_error():
+    """审核报告原始触发样本：clone-from + element-types 必须在 validate 阶段报行号。"""
+    row = {"_row": 2, "site": "DEMO", "clone-from": "综合5",
+           "element-types": "W1=WT_A;W2=WT_B"}
+    errors = _validate_synthesis_row(row)
+    assert any("第 2 行" in e and "只在 seed 行有效" in e and "element-types" in e
+               for e in errors), errors
+
+
+@pytest.mark.parametrize("column", eb.SEED_ONLY_MAPPING_COLUMNS)
+def test_clone_row_with_any_seed_only_column_is_named(column):
+    row = {"_row": 3, "site": "DEMO", "clone-from": "综合5", column: "M1=x"}
+    errors = _validate_synthesis_row(row)
+    assert any(column in e and "只在 seed 行有效" in e for e in errors), (column, errors)
+
+
+def test_clone_row_without_mapping_columns_has_no_seed_only_error():
+    row = {"_row": 2, "site": "DEMO", "clone-from": "综合5"}
+    errors = _validate_synthesis_row(row)
+    assert not any("只在 seed 行有效" in e for e in errors), errors
+
+
+def test_seed_row_with_mapping_columns_passes_validate():
+    """seed 行用满 5 列是合法形状（seed-only 拦截只针对克隆行）。"""
+    row = {"_row": 2, "site": "DEMO", "seed": True,
+           "reference-climatology": "testMESO",
+           "element-types": "W1=WT_A", "element-climatology": "M1=M1_80m",
+           "element-height": "M1=80", "element-use-turbulence": "M1=true",
+           "temporal-elements": "M1"}
+    errors = _validate_synthesis_row(row)
+    assert not any("只在 seed 行有效" in e for e in errors), errors
+
+
+# Launcher 侧「高级映射」解析与「新建方式→kwargs」的测试
+# 见 tests/test_launcher_synth_mapping.py（§6.3）。
