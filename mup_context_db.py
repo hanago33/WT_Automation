@@ -17,25 +17,49 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import mup_sql
 import mup_weather_import as mw  # 共享读通道解码（_decode_console，UTF-8 优先、GB18030 回退）
 
-__all__ = ["ContextDBError", "ContextBuild", "build_context", "inverse_transverse_mercator"]
+__all__ = [
+    "ContextDBError",
+    "ContextBuild",
+    "build_context",
+    "inverse_transverse_mercator",
+    "DEFAULT_SQLCMD",
+    "DEFAULT_DATABASE",
+    "DEFAULT_DB_NAME",
+]
 
-DEFAULT_SQLCMD = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
-DEFAULT_DATABASE = os.environ.get("MUP_LOCALDB_SERVER", r"(localdb)\Meteodyn")
-DEFAULT_DB_NAME = os.environ.get("MUP_LOCALDB_NAME", "MUPLocalDb")
+DEFAULT_SQLCMD = mup_sql.DEFAULT_SQLCMD
+
+
+def _default_server() -> str:
+    return mup_sql.sql_server()
+
+
+def _default_db_name() -> str:
+    return mup_sql.default_db_name()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "DEFAULT_DATABASE":
+        return _default_server()
+    if name == "DEFAULT_DB_NAME":
+        return _default_db_name()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 # WTTypeCertification.CertificationNorm -> IEC workbook edition.
 IEC_EDITIONS = {1: "2.0", 2: "3.1", 3: "4.0"}
 
 
-class ContextDBError(Exception):
+class ContextDBError(RuntimeError):
     """LocalDB read failed or returned an unusable row."""
 
 
@@ -50,41 +74,43 @@ class ContextBuild:
 
 
 def _sqlcmd() -> str:
-    configured = os.environ.get("MUP_SQLCMD")
-    if configured and Path(configured).is_file():
-        return configured
-    found = shutil.which("sqlcmd")
-    if found:
-        return found
-    if Path(DEFAULT_SQLCMD).is_file():
-        return DEFAULT_SQLCMD
-    raise ContextDBError("sqlcmd not found; set MUP_SQLCMD")
+    try:
+        return mup_sql.sqlcmd_path()
+    except RuntimeError as exc:
+        raise ContextDBError(str(exc)) from exc
 
 
 def _quote(value: str) -> str:
     return str(value).replace("'", "''")
 
 
-def _query(sql: str, database: str = DEFAULT_DB_NAME) -> list[list[str]]:
-    command = [
-        _sqlcmd(),
-        "-S", DEFAULT_DATABASE,
-        "-d", database,
-        "-h", "-1",
-        "-W",
-        "-s", "|",
-        "-f", "65001",
-        "-Q", "SET NOCOUNT ON; " + sql,
-    ]
+def _query(sql: str, database: str | None = None) -> list[list[str]]:
+    db = database if database is not None else _default_db_name()
     try:
+        command = [
+            _sqlcmd(),
+            "-S", mup_sql.sql_server(),
+            "-d", db,
+            "-h", "-1",
+            "-W",
+            "-s", "|",
+            "-f", "65001",
+        ] + mup_sql.auth_args() + [
+            "-Q", "SET NOCOUNT ON; " + sql,
+        ]
         completed = subprocess.run(
             command,
             capture_output=True,
             timeout=20,
             check=False,
+            env=mup_sql.subprocess_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ContextDBError(f"sqlcmd failed: {exc}") from exc
+    except RuntimeError as exc:
+        raise ContextDBError(
+            f"SQL 配置/凭据错误（MUP_SQL_PASSWORD_FILE 或 MUP_SQLCMD 配置非法）: {exc}"
+        ) from exc
     if completed.returncode != 0:
         stderr = mw._decode_console(completed.stderr).strip()
         raise ContextDBError(f"sqlcmd returned {completed.returncode}: {stderr}")
@@ -198,10 +224,11 @@ def build_context(
     case: str,
     synthesis: int,
     overrides: dict[str, Any] | None = None,
-    database: str = DEFAULT_DB_NAME,
+    database: str | None = None,
 ) -> ContextBuild:
     case = str(case).strip()
     synthesis = int(synthesis)
+    db = database if database is not None else _default_db_name()
     missing: list[str] = []
 
     site_rows = _query(
@@ -215,7 +242,7 @@ def build_context(
         WHERE w.SynthesisNumber = {synthesis}
           AND (c.Id = '{_quote(case)}' OR s.Name = '{_quote(case)}')
         """,
-        database,
+        db,
     )
     if not site_rows:
         raise ContextDBError(f"no LocalDB case/site for case={case!r} synthesis={synthesis}")
@@ -231,7 +258,7 @@ def build_context(
         WHERE wae.WRAAnalysis_Id = '{_quote(wra_id)}'
         ORDER BY e.Label
         """,
-        database,
+        db,
     )
     if not element_rows:
         raise ContextDBError(f"no elements for site {site_name!r}")
@@ -245,7 +272,7 @@ def build_context(
         LEFT JOIN dbo.WRAWTType t ON t.Id = wae.WindTurbineType_Id
         WHERE wae.WRAAnalysis_Id = '{_quote(wra_id)}'
         """,
-        database,
+        db,
     )
     types = {row[0]: row for row in type_rows if len(row) >= 5}
 
@@ -262,7 +289,7 @@ def build_context(
             FROM dbo.WTTypeCertification
             WHERE Id = '{_quote(certification_id)}'
             """,
-            database,
+            db,
         )
         if certification_id else []
     )

@@ -1,0 +1,339 @@
+# encoding: utf-8
+"""mup_sql 模块单元测试（不连真实库、纯离线、内存与临时文件测试）。"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+import mup_sql
+
+
+class TestProdDbConfig:
+    """生产库名单配置与门禁（对应清单 A 部分）。"""
+
+    def test_default_prod_dbs_when_unset(self, monkeypatch):
+        """1. MUP_PROD_DBS 未设置 → 默认 MUPLocalDb。"""
+        monkeypatch.delenv("MUP_PROD_DBS", raising=False)
+        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
+        assert mup_sql.is_prod_db("MUPLocalDb")
+        assert mup_sql.is_prod_db("muplocaldb")
+        assert mup_sql.is_prod_db("  MUPLocalDb  ")
+        assert not mup_sql.is_prod_db("MUPLocalDb_verify")
+        assert not mup_sql.is_prod_db("OtherDb")
+        assert not mup_sql.is_prod_db("")
+        assert not mup_sql.is_prod_db(None)
+
+    def test_semicolon_list_with_spaces_and_empty_items(self, monkeypatch):
+        """2. 分号列表 "MUPLocalDb;MUPDB"；空白/空项；大小写归一。"""
+        monkeypatch.setenv("MUP_PROD_DBS", "  ; MUPDB ; ; muplocaldb ;  ")
+        names = mup_sql.prod_db_names()
+        assert names == {"MUPLocalDb", "MUPDB", "muplocaldb"}
+        # 大小写归一化判定
+        assert mup_sql.is_prod_db("mupdb")
+        assert mup_sql.is_prod_db("MUPDB")
+        assert mup_sql.is_prod_db(" MupDb ")
+        assert mup_sql.is_prod_db("MUPLocalDb")
+        assert mup_sql.is_prod_db("MUPLOCALDB")
+        assert not mup_sql.is_prod_db("MUPDB_verify")
+        assert not mup_sql.is_prod_db("MUPDB_test")
+
+    def test_prod_dbs_union_with_default(self, monkeypatch):
+        """F-06: prod_db_names() 返回 set(DEFAULT_PROD_DBS) | env_names 并集。
+        - MUP_PROD_DBS=MUPDB 时 MUPLocalDb 仍然算生产库；
+        - 环境变量为空/未设置时只有默认值；
+        - 补测试：并集、大小写、空白、重复。
+        """
+        # 1. 环境变量仅设 MUPDB，默认库 MUPLocalDb 依然在并集中
+        monkeypatch.setenv("MUP_PROD_DBS", "MUPDB")
+        assert mup_sql.prod_db_names() == {"MUPLocalDb", "MUPDB"}
+        assert mup_sql.is_prod_db("MUPDB")
+        assert mup_sql.is_prod_db("mupdb")
+        assert mup_sql.is_prod_db("MUPLocalDb")
+        assert mup_sql.is_prod_db("muplocaldb")
+        assert mup_sql.is_prod_db("MUPLOCALDB")
+
+        # 2. 空白、连续分号、重复项与大小写变体
+        monkeypatch.setenv("MUP_PROD_DBS", " MUPDB ; ; muplocaldb ; MUPDB ;   ")
+        assert mup_sql.prod_db_names() == {"MUPLocalDb", "MUPDB", "muplocaldb"}
+        assert mup_sql.is_prod_db("MUPDB")
+        assert mup_sql.is_prod_db("muplocaldb")
+        assert mup_sql.is_prod_db("Muplocaldb")
+
+        # 3. 环境变量为空或未设置时只有默认值
+        monkeypatch.setenv("MUP_PROD_DBS", "")
+        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
+        monkeypatch.delenv("MUP_PROD_DBS", raising=False)
+        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
+
+    def test_whitespace_only_falls_back_to_default(self, monkeypatch):
+        """MUP_PROD_DBS 为全空白或连续分号时回退默认。"""
+        monkeypatch.setenv("MUP_PROD_DBS", "   ; ; ")
+        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
+
+    def test_call_time_resolution_after_import(self, monkeypatch):
+        """3. 导入后再改环境变量也生效（证明调用期解析，不被导入期固化）。"""
+        # 初始未设置该库
+        monkeypatch.delenv("MUP_PROD_DBS", raising=False)
+        assert not mup_sql.is_prod_db("DynamicProdDb")
+
+        # 运行时改环境变量
+        monkeypatch.setenv("MUP_PROD_DBS", "DynamicProdDb;MUPLocalDb")
+        assert mup_sql.is_prod_db("dynamicproddb")
+        assert mup_sql.is_prod_db("DynamicProdDb")
+
+        # server 解析同为调用期
+        monkeypatch.delenv("MUP_LOCALDB_SERVER", raising=False)
+        assert mup_sql.sql_server() == mup_sql.DEFAULT_SERVER
+        monkeypatch.setenv("MUP_LOCALDB_SERVER", r"192.168.1.50\MUP_INSTANCE")
+        assert mup_sql.sql_server() == r"192.168.1.50\MUP_INSTANCE"
+
+        # default_db_name 调用期解析
+        monkeypatch.delenv("MUP_LOCALDB_NAME", raising=False)
+        assert mup_sql.default_db_name() == "MUPLocalDb"
+        monkeypatch.setenv("MUP_LOCALDB_NAME", "RemoteMUPDB")
+        assert mup_sql.default_db_name() == "RemoteMUPDB"
+
+
+class TestSqlcmdDiscovery:
+    """sqlcmd 路径解析与配错 fail-closed（对应清单 C 部分）。"""
+
+    def test_configured_path_must_exist(self, monkeypatch):
+        """4. MUP_SQLCMD 指向不存在路径 → 报错且消息含该路径。"""
+        fake_path = r"C:\path\to\nonexistent_sqlcmd.exe"
+        monkeypatch.setenv("MUP_SQLCMD", fake_path)
+        with pytest.raises(RuntimeError) as excinfo:
+            mup_sql.sqlcmd_path()
+        assert fake_path in str(excinfo.value)
+        assert "not exist" in str(excinfo.value).lower() or "不存在" in str(excinfo.value)
+
+    def test_configured_path_directory_fails_closed(self, monkeypatch, tmp_path):
+        """MUP_SQLCMD 指向目录而非文件时报错。"""
+        monkeypatch.setenv("MUP_SQLCMD", str(tmp_path))
+        with pytest.raises(RuntimeError) as excinfo:
+            mup_sql.sqlcmd_path()
+        assert str(tmp_path) in str(excinfo.value)
+
+    def test_configured_path_valid_file(self, monkeypatch, tmp_path):
+        """MUP_SQLCMD 指向真实存在的文件时直接返回该路径。"""
+        fake_bin = tmp_path / "sqlcmd.exe"
+        fake_bin.write_text("fake binary")
+        monkeypatch.setenv("MUP_SQLCMD", str(fake_bin))
+        assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+    def test_configured_path_with_quotes_and_spaces(self, monkeypatch, tmp_path):
+        """F-05: MUP_SQLCMD 双引号、单引号、前后空白、有效文件解析。"""
+        fake_bin = tmp_path / "sqlcmd.exe"
+        fake_bin.write_text("fake binary")
+
+        # 双引号包裹
+        monkeypatch.setenv("MUP_SQLCMD", f'"{fake_bin}"')
+        assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+        # 单引号包裹
+        monkeypatch.setenv("MUP_SQLCMD", f"'{fake_bin}'")
+        assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+        # 前后空白 + 双引号
+        monkeypatch.setenv("MUP_SQLCMD", f'   "{fake_bin}"   ')
+        assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+        # 前后空白 + 单引号
+        monkeypatch.setenv("MUP_SQLCMD", f"   '{fake_bin}'   ")
+        assert mup_sql.sqlcmd_path() == str(fake_bin)
+
+    def test_configured_path_quoted_nonexistent_fails_closed(self, monkeypatch):
+        """F-05: 引号包裹但文件不存在时 fail-closed，错误信息保留原始值与清洗路径。"""
+        nonexistent = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\NO_SUCH_SQLCMD.EXE"
+        quoted = f'"{nonexistent}"'
+        monkeypatch.setenv("MUP_SQLCMD", quoted)
+        with pytest.raises(RuntimeError) as excinfo:
+            mup_sql.sqlcmd_path()
+        err_msg = str(excinfo.value)
+        assert quoted in err_msg or nonexistent in err_msg
+        assert "not exist" in err_msg.lower() or "不存在" in err_msg
+
+    def test_fallback_when_unset(self, monkeypatch):
+        """4. 未设置时 → 走 which / 默认路径。"""
+        monkeypatch.delenv("MUP_SQLCMD", raising=False)
+        # 1. which 命中
+        monkeypatch.setattr(mup_sql.shutil, "which", lambda cmd: r"C:\MockBin\sqlcmd.exe")
+        assert mup_sql.sqlcmd_path() == r"C:\MockBin\sqlcmd.exe"
+
+        # 2. which 未命中，默认路径存在
+        monkeypatch.setattr(mup_sql.shutil, "which", lambda cmd: None)
+        with mock.patch("mup_sql.Path.is_file", return_value=True):
+            assert mup_sql.sqlcmd_path() == mup_sql.DEFAULT_SQLCMD
+
+        # 3. which 未命中，默认路径亦不存在 → 报错
+        with mock.patch("mup_sql.Path.is_file", return_value=False):
+            with pytest.raises(RuntimeError) as excinfo:
+                mup_sql.sqlcmd_path()
+            assert "sqlcmd not found" in str(excinfo.value)
+
+
+class TestAuthAndCredentialChannel:
+    """SQL 认证参数与凭据通道（对应清单 B 部分）。"""
+
+    def test_integrated_auth_when_unset(self, monkeypatch):
+        """未设置认证变量时：集成认证模式，argv 无 -U，subprocess_env 不注入 SQLCMDPASSWORD。"""
+        monkeypatch.delenv("MUP_SQL_USER", raising=False)
+        monkeypatch.delenv("MUP_SQL_PASSWORD_FILE", raising=False)
+        assert mup_sql.auth_args() == []
+        env = mup_sql.subprocess_env()
+        assert "SQLCMDPASSWORD" not in env or env.get("SQLCMDPASSWORD") == os.environ.get("SQLCMDPASSWORD")
+
+    def test_sql_auth_user_and_password_file(self, monkeypatch, tmp_path):
+        """5. MUP_SQL_USER + 密码文件 → argv 只有 -U <user>，密码只在 env["SQLCMDPASSWORD"]。"""
+        secret_pwd = "P@ssw0rd!_Test_456"
+        pwd_file = tmp_path / "sql_pass.txt"
+        pwd_file.write_text(f"{secret_pwd}\nsecond line is ignored\n", encoding="utf-8-sig")
+
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+
+        argv = mup_sql.auth_args()
+        assert argv == ["-U", "sa"]
+        assert secret_pwd not in argv
+
+        env = mup_sql.subprocess_env()
+        assert env["SQLCMDPASSWORD"] == secret_pwd
+
+    def test_password_file_preserves_spaces_and_handles_bom(self, monkeypatch, tmp_path):
+        """utf-8-sig 容忍 BOM；只去行尾换行，首尾空格保留。"""
+        raw_pwd = "  padded password with spaces  "
+        pwd_file = tmp_path / "bom_pass.txt"
+        # 写入带有 UTF-8 BOM 和 \r\n 的密码
+        pwd_file.write_bytes(b"\xef\xbb\xbf" + raw_pwd.encode("utf-8") + b"\r\n")
+
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+
+        env = mup_sql.subprocess_env()
+        assert env["SQLCMDPASSWORD"] == raw_pwd
+
+    def test_fail_closed_only_user_set(self, monkeypatch):
+        """6. 只设 user → fail-closed，且错误信息不回显用户名。"""
+        monkeypatch.setenv("MUP_SQL_USER", "sensitive_username")
+        monkeypatch.delenv("MUP_SQL_PASSWORD_FILE", raising=False)
+
+        with pytest.raises(RuntimeError) as exc1:
+            mup_sql.auth_args()
+        assert "MUP_SQL_PASSWORD_FILE" in str(exc1.value)
+        assert "sensitive_username" not in str(exc1.value)
+
+        with pytest.raises(RuntimeError) as exc2:
+            mup_sql.subprocess_env()
+        assert "MUP_SQL_PASSWORD_FILE" in str(exc2.value)
+        assert "sensitive_username" not in str(exc2.value)
+
+    def test_fail_closed_only_password_file_set(self, monkeypatch, tmp_path):
+        """6. 只设密码文件 → fail-closed。"""
+        pwd_file = tmp_path / "pass.txt"
+        pwd_file.write_text("password123\n")
+        monkeypatch.delenv("MUP_SQL_USER", raising=False)
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+
+        with pytest.raises(RuntimeError) as exc1:
+            mup_sql.auth_args()
+        assert "MUP_SQL_USER" in str(exc1.value)
+
+        with pytest.raises(RuntimeError) as exc2:
+            mup_sql.subprocess_env()
+        assert "MUP_SQL_USER" in str(exc2.value)
+
+    def test_fail_closed_missing_password_file(self, monkeypatch):
+        """6. 密码文件不存在 → fail-closed，错误信息含路径与原因。"""
+        missing_path = r"C:\fake\no_such_password_file_abc.txt"
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", missing_path)
+
+        with pytest.raises(RuntimeError) as exc1:
+            mup_sql.auth_args()
+        assert missing_path in str(exc1.value)
+
+        with pytest.raises(RuntimeError) as exc2:
+            mup_sql.subprocess_env()
+        assert missing_path in str(exc2.value)
+
+    def test_fail_closed_empty_password_file(self, monkeypatch, tmp_path):
+        """6. 密码文件为空文件或首行为换行 → fail-closed。"""
+        empty_file = tmp_path / "empty.txt"
+        empty_file.write_text("")
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(empty_file))
+
+        with pytest.raises(RuntimeError) as exc1:
+            mup_sql.auth_args()
+        assert "empty" in str(exc1.value).lower()
+        assert str(empty_file) in str(exc1.value)
+
+        with pytest.raises(RuntimeError) as exc2:
+            mup_sql.subprocess_env()
+        assert "empty" in str(exc2.value).lower()
+        assert str(empty_file) in str(exc2.value)
+
+        # 首行为空换行
+        newline_file = tmp_path / "newline.txt"
+        newline_file.write_text("\r\nsecond line\n")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(newline_file))
+        with pytest.raises(RuntimeError) as exc3:
+            mup_sql.auth_args()
+        assert "empty" in str(exc3.value).lower()
+
+    def test_no_password_in_errors_or_repr(self, monkeypatch, tmp_path):
+        """7. 错误消息与 repr 中绝对不含真实密码。"""
+        secret_password = "ULTRA_CONFIDENTIAL_SECRET_12345"
+        pwd_file = tmp_path / "secret.txt"
+        pwd_file.write_text(f"{secret_password}\n")
+
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+
+        # 认证参数断言
+        args = mup_sql.auth_args()
+        assert secret_password not in repr(args)
+        assert secret_password not in str(args)
+
+        # 模拟读异常时不漏密码
+        with mock.patch("mup_sql.Path.read_text", side_effect=OSError("disk read error")):
+            with pytest.raises(RuntimeError) as exc:
+                mup_sql.auth_args()
+            assert secret_password not in str(exc.value)
+            assert secret_password not in repr(exc.value)
+
+    def test_fail_closed_password_file_is_directory(self, monkeypatch, tmp_path):
+        """P2-4: MUP_SQL_PASSWORD_FILE 指向目录而非文件时 fail-closed。"""
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(tmp_path))
+
+        with pytest.raises(RuntimeError) as exc1:
+            mup_sql.auth_args()
+        assert "is not a file" in str(exc1.value)
+        assert str(tmp_path) in str(exc1.value)
+
+        with pytest.raises(RuntimeError) as exc2:
+            mup_sql.subprocess_env()
+        assert "is not a file" in str(exc2.value)
+
+    def test_fail_closed_non_utf8_password_file(self, monkeypatch, tmp_path):
+        """P2-3: 非 UTF-8 编码密码文件（GB18030/ANSI）捕获并报错为明确的 not valid UTF-8。"""
+        non_utf8_file = tmp_path / "gbk_pass.txt"
+        # GB18030 写入含非 ASCII 字符的字节序列（在 UTF-8 下是非法字节）
+        non_utf8_bytes = "密码123\r\n".encode("gb18030")
+        non_utf8_file.write_bytes(non_utf8_bytes)
+
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(non_utf8_file))
+
+        with pytest.raises(RuntimeError) as exc1:
+            mup_sql.auth_args()
+        assert "not valid UTF-8" in str(exc1.value)
+        assert str(non_utf8_file) in str(exc1.value)
+
+        with pytest.raises(RuntimeError) as exc2:
+            mup_sql.subprocess_env()
+        assert "not valid UTF-8" in str(exc2.value)

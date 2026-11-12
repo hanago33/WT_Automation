@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from mup_freq_offline import FreqOfflineError, compute_frequency, serialize_offline_frequency
+import mup_sql
 from mup_tim_convert import (
     ConvertError,
     DATASENS_WIND_SPEED,
@@ -75,19 +76,14 @@ __all__ = [
 ]
 
 MUP_DIR_DEFAULT = r"H:\Program Files\Meteodyn\MeteodynUniverse"
-SQLCMD_DEFAULT = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
+SQLCMD_DEFAULT = mup_sql.DEFAULT_SQLCMD
 DEFAULT_DB = "MUPLocalDb"
-PROD_DB_NAMES = {"MUPLocalDb"}
+PROD_DB_NAMES = {"MUPLocalDb"}  # 兼容常量，不再参与判定；真实生产库名单由 MUP_PROD_DBS 在调用期决定（见 mup_sql）
 
 
 def is_prod_db(db: str) -> bool:
-    """生产库判定：去空白 + 大小写归一化。
-
-    为什么必须归一化：SQL Server 库名本身不区分大小写，sqlcmd -d muplocaldb
-    会直接命中生产库 MUPLocalDb；而 PROD_DB_NAMES 是区分大小写的
-    set，直接 db in PROD_DB_NAMES 会让小写变体旁路门禁。
-    """
-    return str(db or "").strip().lower() in {name.lower() for name in PROD_DB_NAMES}
+    """生产库判定：去空白 + 大小写归一化（委托 mup_sql）。"""
+    return mup_sql.is_prod_db(db)
 
 
 ACCESS_LEVELS = {"public": 0, "group": 1, "private": 2}
@@ -253,15 +249,7 @@ def _md5_bytes(data: bytes) -> bytes:
 
 
 def _sqlcmd() -> str:
-    configured = os.environ.get("MUP_SQLCMD")
-    if configured and Path(configured).is_file():
-        return configured
-    found = shutil.which("sqlcmd")
-    if found:
-        return found
-    if Path(SQLCMD_DEFAULT).is_file():
-        return SQLCMD_DEFAULT
-    raise RuntimeError("sqlcmd not found; set MUP_SQLCMD")
+    return mup_sql.sqlcmd_path()
 
 
 def _sql_literal(value: Optional[str]) -> str:
@@ -391,12 +379,19 @@ def _run_sql(db: str, sql: str, timeout: int = 120,
 
     var_width 非空 ⇒ 用 -y <width> 且不带 -W（读变长列，见上面注释）。
     """
-    width_args = ["-y", str(int(var_width))] if var_width else ["-W"]
-    command = [_sqlcmd(), "-S", os.environ.get("MUP_LOCALDB_SERVER", r"(localdb)\Meteodyn"),
-               "-d", db, "-b", "-r1", "-h", "-1", "-s", "|", "-f", "65001"] + width_args
     try:
-        proc = subprocess.run(command, input=sql.encode("utf-8"), capture_output=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        width_args = ["-y", str(int(var_width))] if var_width else ["-W"]
+        command = ([_sqlcmd(), "-S", mup_sql.sql_server(),
+                   "-d", db, "-b", "-r1", "-h", "-1", "-s", "|", "-f", "65001"]
+                   + mup_sql.auth_args() + width_args)
+        proc = subprocess.run(
+            command,
+            input=sql.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+            env=mup_sql.subprocess_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
         return False, "", str(exc)
     out = _decode_console(proc.stdout).strip()
     err = _decode_console(proc.stderr).strip()
