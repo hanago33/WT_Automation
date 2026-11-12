@@ -184,6 +184,11 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `access-level` | enum | | |
 | `owner-id` / `require-freq` | str/bool | | |
 
+**单高度限制**：本 sheet 每行只发一个 `--height`，所以 `ti-height`/`tisd-height`
+只能等于该行 `height`（写者会校验必须是 `--height` 之一）。多高度气象对象
+（TI 挂 A 层、TISD 挂 B 层）当前只能直接调写者（`--height` 可重复）；
+已由 `tools/verify_weather_ti_db.py` 在副本库实测（TI→200、TISD→137）。
+
 ### 5.6 turbine
 
 | 列 | 类型 | 必填 | 说明 |
