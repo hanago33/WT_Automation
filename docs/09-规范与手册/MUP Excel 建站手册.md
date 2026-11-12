@@ -246,7 +246,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `site` / `case` | str | | |
-| `directions` | str | | 如 `0,22.5,45`；留空 + `climatology` 自动解析 |
+| `directions` | str | | 如 `0,22,45`（整数；写者只收 `list[int]`，小数会被拒）；留空 + `climatology` 自动解析 |
 | `climatology` | str | | 气象对象名 |
 | `stability` | int | | 0–9，越界只告警 |
 | `convergence-threshold` / `min-h-res` / `min-v-res` / `exp-coef-h` / `iterations` / `threads` / `convergence-monitoring` | str | | |
@@ -268,7 +268,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `clone-from` | str | | 同 case 既有综合 |
 | `configuration` / `stability` | str/int | | |
 | `density` / `altitude` / `sector-step` / `height` | float | | |
-| `use-turbulence` / `compute-profiles` / `compute-wake` / `compute-curtailment` / `compute-temporal` | bool | | |
+| `use-turbulence` / `compute-profiles` / `compute-wake` / `compute-curtailment` / `compute-temporal` | bool | | 三态：`true` → `--x`、`false` → `--no-x`、留空 → 不传（克隆继承源行 / seed 走写者缺省） |
 | `compute-iec` / `compute-extreme-wind` | int | | 0/1 |
 | `reference-climatology` | str | | `--seed` 必填 |
 | `reference-element` / `computation-id-from` | str | | |
@@ -290,6 +290,11 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `matrix-speed-max` / `matrix-speed-min` / `matrix-speed-step` | float | | 默认 60.0 / 0.1 / 0.1 |
 | `weibull-method-mapping` / `weibull-method-points` | int | | 默认 2 / 3 |
 | `params` | str | | 高级参数覆盖，格式 `COL=value;COL=value`（白名单数值/bit 列，见 §5.10.1） |
+| `element-types` | str | | 每风机元素挂哪个机型：`元素=机型;元素=机型`（如 `W1=WT_A;W2=WT_B`）；仅 `--seed` 生效，与 `wind-turbine-type` 互斥（写者判） |
+| `element-climatology` | str | | 每测风塔用哪份气象：`塔=气象 名\|Id`（参考塔可省略）；配置多塔而未给全时写者 fail-closed |
+| `element-height` | str | | 每测风塔选哪个气象高度（米）：`塔=高度`；该气象恰 1 个高度才可省 |
+| `element-use-turbulence` | str | | 每塔显式覆盖 UseTurbulence：`塔=true\|false`（文本原样转发，写者解释） |
+| `temporal-elements` | str | | 参与时序合成的塔：`塔1;塔2`；仅 `--compute-temporal` 打开时有意义 |
 
 #### 5.10.1 高级参数覆盖（`params` / `--param`）
 
@@ -312,6 +317,23 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 - `PARAM_PINS` 的 12 项是写者刻意固定的语义，禁止覆盖（另有 3 项是已被专用列覆盖的兜底默认）。
 - 只在显式给出时覆写：clone 路径未给的列保持克隆源值，seed 路径未给的列保持 `dbo.Parameters` 默认值。
 - **高级参数的业务语义由使用者负责**，写者只保证类型/白名单/重复校验；不作为 GUI 等价能力宣传。
+
+#### 5.10.2 每塔映射列（`element-types` 等 5 列）
+
+与写者 seed 侧的 `--element-type` / `--element-climatology` / `--element-height` /
+`--element-use-turbulence` / `--temporal-element` 一一对应（多塔/多机型的编排层接线，
+2026-11-13）。共同规则：
+
+- 多条映射用 `;` 分隔，argv 按单元格从左到右的顺序发重复 flag，不重排。
+- 空单元格 → 不传任何 flag（走写者缺省：克隆继承源行、seed 走写者自动判定）。
+- 拆分/trim 后出现空项（如 `W1=WT_A;;W2=WT_B`）→ `BuildError` 拦整条链（不静默跳过）。
+- 选择器两侧接受 label 或 Id；重复指定、元素/气象/机型不存在、高度不在集合里等
+  合法性判定归写者 `SynthesisSpec.validate` 与 build 阶段，编排器不复制第二套判定。
+- 五列全部只在 `--seed` 路径生效（写者侧约束）；`element-types` 与 `wind-turbine-type`
+  同时给 = 写者 INPUT 拒绝。
+- **克隆行（seed 留空/false）不能填这 5 列**：`validate_tables` 在静态校验阶段即报错
+  （synthesis 第 N 行填了只在 seed 行有效的列：…），不会拖到写者 `parse_args` 才出现。
+  要用每塔映射必须把该行 `seed` 置 true 并给 `reference-climatology`（2026-11-13 P2-2）。
 
 ### 5.11 curtailment
 
