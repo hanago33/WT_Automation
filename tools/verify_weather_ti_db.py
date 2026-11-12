@@ -3,10 +3,10 @@
 
 为什么单独做
 ------------
-Excel weather sheet 每行只发一个 `--height`，所以链上 `ti-height`/`tisd-height`
-只能是「唯一层」，无法表达「TI 挂 A 层、TISD 挂 B 层」。该路由语义的 owner 是写者
-（`mup_weather_import._run_multi`），因此这里直接对写者做副本库实测，并把
-「Excel 链单高度」这一限制写进手册与收口记录。
+该路由语义的 owner 是写者（`mup_weather_import._run_multi`）。Excel 链自本轮起已支持
+`extra-heights` + `mast-txt`（多高度时序），但一行仍只能选一种时序来源；这里保留
+写者级直调，用最小合成夹具把「TI 挂 A 层、TISD 挂 B 层」的语义单独钉死，
+与真实材料的 `tools/verify_weather_real_db.py` 分工。
 
 材料
 ----

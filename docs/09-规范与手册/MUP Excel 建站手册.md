@@ -174,20 +174,28 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `name` | str | ✔ | 气象对象名；建议与 `element` 的 mast label 同名（自动风向纽带） |
-| `tim` | path | | |
-| `tim-from` | str | | |
+| `tim` | path | | 内部 `.tim`（单高度）；与 `mast-txt` 互斥 |
+| `tim-from` | str | | 按库内气象对象名反查内部 `.tim`（单高度）；与 `mast-txt` 互斥 |
+| `mast-txt` | path | | Windographer `*-tim.txt`；自动转内部 `.tim`，**多高度时序的唯一来源** |
+| `config-xml` | path | | `mast-txt` 的按塔配置 XML（高度权威口径） |
+| `missing` | enum | | `mast-txt` 缺测策略：`fail`（默认）/ `skip-record` |
+| `encoding` / `date-format` | str | | `mast-txt` 源编码/日期格式；缺省自动识别 |
 | `source-db` | str | | `--tim-from` 的源库（只读）；缺省 = `--db` 本身 |
-| `ti` / `tisd` | path | | |
-| `ti-height` / `tisd-height` | float | | 独立湍流/湍流强度文件对应的测量高度（留空走写者缺省） |
-| `height` / `lat` / `lon` | float | ✔ | |
+| `ti` / `tisd` | path | | 湍流强度 / 湍流标准差统计表 |
+| `ti-height` / `tisd-height` | float | | 统计表挂到哪一层（必须是层位表之一；留空走写者缺省） |
+| `height` | float | ✔ | 主测量高度 |
+| `extra-heights` | heights | | 额外测量高度（分号/逗号分隔，如 `100;120`） |
+| `lat` / `lon` | float | ✔ | |
 | `elev` | float | | |
 | `access-level` | enum | | |
 | `owner-id` / `require-freq` | str/bool | | |
 
-**单高度限制**：本 sheet 每行只发一个 `--height`，所以 `ti-height`/`tisd-height`
-只能等于该行 `height`（写者会校验必须是 `--height` 之一）。多高度气象对象
-（TI 挂 A 层、TISD 挂 B 层）当前只能直接调写者（`--height` 可重复）；
-已由 `tools/verify_weather_ti_db.py` 在副本库实测（TI→200、TISD→137）。
+**多高度**：`height` 是主高度，`extra-heights` 逐层追加；`ti-height`/`tisd-height`
+可分别指向任意一层（写者校验必须是 `--height` 之一）。多高度**时序**必须来自
+`mast-txt`（一个内部 `.tim` 只含一个高度），`config-xml` 给高度权威口径，
+`missing`/`encoding`/`date-format` 只随 `mast-txt` 生效。副本库实测：
+`tools/verify_weather_ti_db.py`（合成夹具，TI→200、TISD→137）与
+`tools/verify_weather_real_db.py`（C1831 真实材料：单高度 Excel 链 + 双高度路由）。
 
 ### 5.6 turbine
 

@@ -129,6 +129,90 @@ class TestWeatherColumnsAndArgv(unittest.TestCase):
             self.assertIn("--ti-height/--tisd-height 必须是 --height 之一", res.message)
 
 
+    def test_weather_columns_registered_for_multi_height(self):
+        self.assertEqual(eb.WEATHER_COLUMNS["extra-heights"]["type"], "heights")
+        self.assertEqual(eb.WEATHER_COLUMNS["mast-txt"]["type"], "path")
+        self.assertEqual(eb.WEATHER_COLUMNS["config-xml"]["type"], "path")
+        self.assertEqual(eb.WEATHER_COLUMNS["missing"]["choices"], ("fail", "skip-record"))
+
+    def test_coerce_heights_parses_mixed_separators(self):
+        spec = eb.WEATHER_COLUMNS["extra-heights"]
+        got = eb._coerce("extra-heights", spec, "100; 120，80", "weather 第 2 行")
+        self.assertEqual(got, [100.0, 120.0, 80.0])
+
+    def test_coerce_heights_rejects_non_numeric(self):
+        spec = eb.WEATHER_COLUMNS["extra-heights"]
+        with self.assertRaises(eb.BuildError) as ctx:
+            eb._coerce("extra-heights", spec, "100;abc", "weather 第 2 行")
+        self.assertIn("非数值高度", str(ctx.exception))
+
+    def test_build_argv_forwards_all_heights_and_mast_txt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mast = Path(tmp) / "mast.txt"
+            mast.write_text("x", encoding="utf-8")
+            cfg = Path(tmp) / "cfg.xml"
+            cfg.write_text("<x/>", encoding="utf-8")
+            rows = [{
+                "name": "Mast1", "height": 180.0, "extra-heights": [200.0, 80.5],
+                "lat": 46.3, "lon": 129.7, "mast-txt": str(mast),
+                "config-xml": str(cfg), "missing": "skip-record",
+                "encoding": "gb18030", "date-format": "%Y/%m/%d %H:%M",
+            }]
+            calls = eb.build_argv("weather", rows, db="test_db", apply=False,
+                                  default_site=None, base_dirs=[Path(tmp)],
+                                  vault_root=None, mup_dir=None)
+        argv = calls[0]
+        heights = [argv[i + 1] for i, value in enumerate(argv) if value == "--height"]
+        self.assertEqual(heights, ["180", "200", "80.5"])
+        self.assertIn("--mast-txt", argv)
+        self.assertIn("--config-xml", argv)
+        self.assertEqual(argv[argv.index("--missing") + 1], "skip-record")
+        self.assertEqual(argv[argv.index("--encoding") + 1], "gb18030")
+        self.assertEqual(argv[argv.index("--date-format") + 1], "%Y/%m/%d %H:%M")
+        self.assertNotIn("--tim", argv)
+
+    def _weather_validation_errors(self, tmp: Path, **values) -> list[str]:
+        row = {"_row": 2, "_errors": [], "name": "M1", "height": 180.0,
+               "lat": 30.0, "lon": 120.0}
+        row.update(values)
+        errors, _ = eb.validate_tables({"weather": [row]}, [tmp])
+        return errors
+
+    def test_validate_accepts_mast_txt_as_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mast = Path(tmp) / "mast.txt"
+            mast.write_text("x", encoding="utf-8")
+            errors = self._weather_validation_errors(Path(tmp), **{"mast-txt": str(mast)})
+        self.assertFalse([item for item in errors if "至少提供" in item])
+
+    def test_validate_rejects_mast_txt_with_tim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mast = Path(tmp) / "mast.txt"
+            tim = Path(tmp) / "m.tim"
+            mast.write_text("x", encoding="utf-8")
+            tim.write_text("x", encoding="utf-8")
+            errors = self._weather_validation_errors(
+                Path(tmp), **{"mast-txt": str(mast), "tim": str(tim)})
+        self.assertTrue(any("只能有一个时序来源" in item for item in errors))
+
+    def test_validate_rejects_extra_heights_with_internal_tim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim = Path(tmp) / "m.tim"
+            tim.write_text("x", encoding="utf-8")
+            errors = self._weather_validation_errors(
+                Path(tmp), tim=str(tim), **{"extra-heights": [200.0]})
+        self.assertTrue(any("多高度时序必须用 mast-txt" in item for item in errors))
+
+    def test_validate_rejects_conversion_options_without_mast_txt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg.xml"
+            cfg.write_text("<x/>", encoding="utf-8")
+            errors = self._weather_validation_errors(
+                Path(tmp), **{"config-xml": str(cfg), "missing": "fail",
+                              "encoding": "utf-8"})
+        self.assertTrue(any("只在 mast-txt 行有效" in item for item in errors))
+
+
 class TestExportResultProductionKind(unittest.TestCase):
     """export_result 板块 production-kind 列注册、校验与 runner 透传测试。"""
 

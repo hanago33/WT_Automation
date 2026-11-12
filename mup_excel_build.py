@@ -262,6 +262,16 @@ WEATHER_COLUMNS = {
     "owner-id": _col("str"), "require-freq": _col("bool"),
     "ti-height": _col("float", note="--ti 挂到哪个高度（缺省第一层；写者校验必须是 height 之一）"),
     "tisd-height": _col("float", note="--tisd 挂到哪个高度（缺省第一层；写者校验必须是 height 之一）"),
+    # 2026-11-12 多高度：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
+    "mast-txt": _col("path", note="Windographer *-tim.txt；自动调 mup_tim_convert 转内部 .tim"
+                                   "（多高度时序的唯一来源，与 tim/tim-from 互斥）"),
+    "config-xml": _col("path", note="mast-txt 的按塔配置 XML（高度权威口径；仅 mast-txt 行有效）"),
+    "missing": _col("enum", choices=("fail", "skip-record"),
+                    note="mast-txt 缺测策略（默认 fail；仅 mast-txt 行有效）"),
+    "encoding": _col("str", note="mast-txt 源文件编码（如 utf-8 / gb18030；仅 mast-txt 行有效）"),
+    "date-format": _col("str", note="mast-txt 日期格式（strptime 句法；缺省自动识别；仅 mast-txt 行有效）"),
+    "extra-heights": _col("heights", note="额外测量高度（分号/逗号分隔，如 100;120）；"
+                                          "主高度仍填 height，多高度时序必须配合 mast-txt"),
 }
 
 TURBINE_COLUMNS = {
@@ -560,6 +570,21 @@ def _coerce(column: str, spec: dict, raw: Any, where: str) -> Any:
             return float(text)
         except ValueError:
             raise BuildError("{} 列「{}」不是数值: {!r}".format(where, column, raw))
+    if spec["type"] == "heights":
+        # 多高度单元格：分号/逗号/中文标点/空白都作分隔符；逐项转 float。
+        # 去重/顺序语义归写者 MastSpec.heights（owner），这里只负责解析。
+        values: list[float] = []
+        for part in re.split(r"[;,，；\s]+", text):
+            if not part:
+                continue
+            try:
+                values.append(float(part))
+            except ValueError:
+                raise BuildError("{} 列「{}」含非数值高度: {!r}".format(
+                    where, column, part))
+        if not values:
+            raise BuildError("{} 列「{}」没有可解析的高度: {!r}".format(where, column, raw))
+        return values
     if spec["type"] == "path":
         return text
     raise BuildError("schema 内部错误：未知列类型 {}".format(spec["type"]))
@@ -827,14 +852,26 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     weather_rows = tables.get("weather", [])
     for row in weather_rows:
         where = "weather 第 {} 行".format(row["_row"])
-        sources = [bool(row.get(key)) for key in ("tim", "tim-from", "ti", "tisd")]
+        sources = [bool(row.get(key))
+                   for key in ("tim", "tim-from", "mast-txt", "ti", "tisd")]
         if not any(sources):
-            errors.append("{} 至少提供 tim / tim-from / ti / tisd 之一（接口硬约束）".format(where))
-        for key in ("tim", "ti", "tisd"):
+            errors.append("{} 至少提供 tim / tim-from / mast-txt / ti / tisd 之一"
+                          "（接口硬约束）".format(where))
+        for key in ("tim", "mast-txt", "config-xml", "ti", "tisd"):
             if row.get(key):
                 _resolve_check_path(key, row[key], row, base_dirs, errors, where)
-        if row.get("height") is not None and row["height"] <= 0:
-            errors.append("{} height 必须为正数".format(where))
+        if row.get("mast-txt") and (row.get("tim") or row.get("tim-from")):
+            errors.append("{} mast-txt 与 tim/tim-from 只能有一个时序来源".format(where))
+        if row.get("extra-heights") and (row.get("tim") or row.get("tim-from")):
+            errors.append("{} 多高度时序必须用 mast-txt（一个内部 .tim 只含一个高度）".format(where))
+        if not row.get("mast-txt"):
+            for key in ("config-xml", "missing", "encoding", "date-format"):
+                if row.get(key):
+                    errors.append("{} 列「{}」只在 mast-txt 行有效（写者不会转发）".format(
+                        where, key))
+        for value in [row.get("height"), *(row.get("extra-heights") or [])]:
+            if value is not None and value <= 0:
+                errors.append("{} 高度必须为正数（{}）".format(where, value))
         if row.get("lat") is not None and not -90 <= row["lat"] <= 90:
             errors.append("{} lat 超出 [-90,90]".format(where))
         if row.get("lon") is not None and not -180 <= row["lon"] <= 180:
@@ -1183,12 +1220,22 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
 
     elif sheet == "weather":
         for row in rows:
-            argv = ["--name", str(row["name"]), "--height", _fmt_num(row["height"]),
-                    "--lat", _fmt_num(row["lat"]), "--lon", _fmt_num(row["lon"])]
+            argv = ["--name", str(row["name"])]
+            # --height 可重复：主高度在前，extra-heights 逐层追加（写者按层位表建对象）。
+            for value in [row["height"], *(row.get("extra-heights") or [])]:
+                _flag(argv, "height", _fmt_num(value))
+            _flag(argv, "lat", _fmt_num(row["lat"]))
+            _flag(argv, "lon", _fmt_num(row["lon"]))
             _flag(argv, "elev", row.get("elev"))
             _flag(argv, "access-level", row.get("access-level"))
             _flag(argv, "owner-id", row.get("owner-id"))
-            if row.get("tim"):
+            if row.get("mast-txt"):
+                _flag(argv, "mast-txt", _path(row, "mast-txt"))
+                _flag(argv, "config-xml", _path(row, "config-xml") if row.get("config-xml") else None)
+                _flag(argv, "missing", row.get("missing"))
+                _flag(argv, "encoding", row.get("encoding"))
+                _flag(argv, "date-format", row.get("date-format"))
+            elif row.get("tim"):
                 _flag(argv, "tim", _path(row, "tim"))
             elif row.get("tim-from"):
                 _flag(argv, "tim-from", row["tim-from"])
