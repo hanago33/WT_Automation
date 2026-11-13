@@ -59,6 +59,7 @@ __all__ = [
     "sha256_bytes",
     "rollback_journal",
     "mark_journal_completed",
+    "atomic_write_json",
 ]
 
 SCHEMA = "mup_file_journal/v2"
@@ -138,11 +139,11 @@ def _inside(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
         return False
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def atomic_write_json(path: Path | str, payload: dict[str, Any]) -> None:
     """同目录临时文件 + fsync + os.replace。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False)
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False, default=str)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp",
                                     dir=str(path.parent))
     tmp = Path(tmp_name)
@@ -169,6 +170,9 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         pass
     finally:
         os.close(dir_fd)
+
+
+_atomic_write_json = atomic_write_json
 
 
 class FileJournal:

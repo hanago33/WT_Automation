@@ -63,6 +63,8 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 | 生产库 `MUPLocalDb` | 硬拒，连 dry-run 也拒（提示先复制副本库） |
 | `--apply` 目标库 | 必须以 `_verify` / `_test` / `_sandbox` 结尾 |
 | `--rollback-manifest` | 同吃上面两道守卫（回滚也是写操作） |
+| 运行中旧 manifest 残留（`--apply` 前置） | 目标目录发现 `status=="running"` 时 fail-closed 拦截，指引先 `--rollback-manifest` 清理 |
+| 终态旧 manifest 归档 | 目标目录已有终态 manifest 时，新运行前原子改名为 `excel_build_manifest.<旧run_id>.json`，不覆盖旧文件 |
 | 未知列 / 未知 sheet | 报错（`EXIT_INPUT=2`），不静默丢弃 |
 | 必填列缺失 / 枚举越界 / 类型不符 | 报错停链 |
 | 某步接口退出码非 0 | 立即停链，manifest 落盘 |
@@ -92,6 +94,11 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
     --db MUPLocalDb_try_verify
 python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manifest.json ^
     --db MUPLocalDb_try_verify --apply
+
+# 5) 异常崩溃/强杀后的前置检查与恢复（P1-9）：
+# 若运行过程中进程被杀或崩溃，目标目录会留下 status="running" 的增量 manifest。
+# 再次以 --apply 启动时，编排器在任何接口调用前 fail-closed 拦截，提示旧 run_id、
+# started_at 与残留 in_flight。先按上述步骤 4 执行逆序回滚清理残留，再重新跑全链。
 ```
 
 参数要点：
