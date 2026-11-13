@@ -289,6 +289,42 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")   # 参考行被显式关闭
         self.assertEqual(cc["EL-M2"]["UseTurbulence"], "0")   # 自动判定（无 TI）
 
+    def test_reference_tower_map_true_without_ti_fails_closed(self):
+        """回归：--element-use-turbulence M1=true（参考塔、未传 --use-turbulence）
+        也是显式 true——无 TI/TISD 时同样 fail-closed，不因 is_ref 漏门写 1。"""
+        db = TwoMastSeedDb(ti={"M1": False, "M2": False})
+        spec = two_mast_spec(element_use_turbulence=["M1=true"])
+        result, _ = build_two_mast(spec, db=db)
+        self.assertFalse(result.ok)
+        self.assertIn("显式要求 UseTurbulence=1", result.message)
+        self.assertIn("M1", result.message)
+        self.assertIn("testMESO", result.message)
+        self.assertIn("问答第10期", result.message)
+        self.assertIn("fail-closed", result.message)
+
+    def test_reference_tower_map_true_with_ti_writes_one(self):
+        """同条件 TI 存在 -> 参考行按 map 显式值写 1（硬门放行）。"""
+        db = TwoMastSeedDb(ti={"M1": True, "M2": False})
+        spec = two_mast_spec(element_use_turbulence=["M1=true"])
+        result, _ = build_two_mast(spec, db=db)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "1")
+
+    def test_reference_tower_map_false_skips_ti_query(self):
+        """参考塔 map=false（未传 --use-turbulence）-> 0 且不查 TI 表（显式 false 不查表）。"""
+        db = TwoMastSeedDb(ti={"M1": True, "M2": False})
+        spec = two_mast_spec(element_use_turbulence=["M1=false"])
+        result, fake = build_two_mast(spec, db=db)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
+        # 参考塔显式 false 短路：M1 的气象不触发 TI 查询（M2 无按塔值走自动判定仍查）
+        m1_ti_calls = [c for c in fake.calls
+                       if "FROM dbo.ClimatologyHeights h" in c
+                       and CLIM_M1 in c]
+        self.assertEqual(m1_ti_calls, [])
+
     def test_multi_height_without_element_height_fails_closed(self):
         db = TwoMastSeedDb(heights={"M1": ["80.0"], "M2": ["100.0", "125.0"]})
         result, _ = build_two_mast(db=db)

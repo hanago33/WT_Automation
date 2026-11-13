@@ -3400,13 +3400,15 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         # 显式 true 是 TI/TISD 硬门（问答第10期）：没有湍流强度矩阵的库该选项不可用，
         # 所以显式 true 必须数据支撑——单独查一次 TI/TISD，查不到就 fail-closed，
         # 不写 UseTurbulence=1；显式 false 永远允许（有 TI/TISD 也不用，不查表）。
-        explicit_true = ((is_ref and spec.use_turbulence is True)
-                         or (not is_ref
-                             and use_turbulence_map.get(element["element_id"]) is True))
+        # explicit_true 在每个胜出分支内赋值，与优先级链严格同源：两条显式通道
+        # （参考行 --use-turbulence 与按塔 map，对参考塔同样生效）都受门约束。
+        explicit_true = False
         if is_ref and spec.use_turbulence is not None:
             use_turbulence = bool(spec.use_turbulence)
+            explicit_true = use_turbulence
         elif element["element_id"] in use_turbulence_map:
             use_turbulence = use_turbulence_map[element["element_id"]]
+            explicit_true = use_turbulence
         elif per_tower:
             use_turbulence = _has_turbulence(clim_id, height)
         else:
