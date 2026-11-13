@@ -2031,10 +2031,13 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     compute_extreme_wind = _extreme_wind_enabled(
         params_lit["Global_ComputeExtremeWind"])
     if ignored_cfd_ids and not compute_extreme_wind:
+        reason = ("本次显式 --compute-extreme-wind 0 覆盖了源开关"
+                  if spec.compute_extreme_wind == 0 else
+                  "源对象自相矛盾：数据层有行、业务无效果")
         return mw.ImportResult(
             False, mw.ImportCode.INPUT,
             "克隆源有极风忽略方向行，但目标有效 Global_ComputeExtremeWind=0"
-            "（源对象自相矛盾：数据层有行、业务无效果；fail-closed，未写库）")
+            f"（{reason}；fail-closed，未写库）")
     try:
         extra_ignored_ids = _resolve_ignore_dirs(
             spec.extreme_wind_ignore_dirs, cfd_rows)
@@ -2320,7 +2323,9 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         extreme_wind_ignore_dirs=list(spec.extreme_wind_ignore_dirs),
     )
     plan_spec.param_overrides = dict(spec.param_overrides)
-    # 构造器只存 raw（validate 才解析）；plan JSON 要冻结「实际写入的方向集合」。
+    # 构造器只存 raw（validate 才解析）；plan JSON 冻结的是**用户输入**方向。
+    # clone 的实际写入集合是 源忽略行 ∪ 用户方向，见
+    # plan.extreme_wind_ignore_cfd_ids（CFD_Id 集合）。
     plan_spec.extreme_wind_ignore_dirs = list(spec.extreme_wind_ignore_dirs)
 
     plan = WritePlan(
@@ -3978,7 +3983,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--extreme-wind-ignore-dirs", default=None,
                    metavar="DEG[,DEG;DEG...]",
                    help="极风忽略方向（度，逗号/分号分隔；支持 22.5 与 22 两种写法；"
-                        "仅在有效 Global_ComputeExtremeWind=1 时写入；0 条即合法空状态）")
+                        "仅在有效 Global_ComputeExtremeWind=1 时写入；0 条即合法空状态；"
+                        "clone 时与源忽略行取并集；GUI 0° 对应库内 360，传 0 会无候选 fail-closed）")
     p.add_argument("--clear-extreme-wind-reference", dest="clear_extreme_wind_reference",
                    action="store_true",
                    help="清空 ExtremeWindReference_Id（默认原样克隆源行该列，含 NULL/NOT NULL）")

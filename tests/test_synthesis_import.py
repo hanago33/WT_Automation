@@ -822,6 +822,17 @@ class TestBuildPlan(unittest.TestCase):
                             "INSERT INTO dbo.WRAAnalysis_ExtremeWindIgnoredDirections ")]
         self.assertEqual(len(ignore_lines), 2)
 
+    def test_build_plan_pure_copies_source_ignore_rows_without_user_dirs(self):
+        plan = self._build_plan(
+            compute_extreme_wind=1,
+            extra_rules=self._source_ignore_rules([["CFO1", "1"]]))
+        self.assertEqual(plan.extreme_wind_ignore_cfd_ids, ["CFO1"])
+        self.assertEqual(plan.spec.extreme_wind_ignore_dirs, [])
+        ignore_lines = [ln for ln in plan.sql.splitlines()
+                        if ln.startswith(
+                            "INSERT INTO dbo.WRAAnalysis_ExtremeWindIgnoredDirections ")]
+        self.assertEqual(len(ignore_lines), 1)
+
     def test_build_plan_source_ignore_rows_require_target_switch(self):
         result = self._try_build_plan(
             extra_rules=self._source_ignore_rules([["CFO1", "1"]]))
