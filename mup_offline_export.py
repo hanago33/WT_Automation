@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import mup_excel_export_p1 as excel
+import mup_file_journal
 import mup_matrix_expander as expander
 
 __all__ = [
@@ -87,12 +88,18 @@ def build_output_names(name: str, synthesis: int) -> dict[str, str]:
 # --------------------------------------------------------------------------
 
 
+def _encode_mup_text(text: str) -> bytes:
+    """MUP 文本载荷编码：UTF-8 BOM + 原样换行（写盘与 journal digest 共用同一份字节）。"""
+    return (text.encode("utf-8") if text.startswith("\ufeff")
+            else ("\ufeff" + text).encode("utf-8"))
+
+
 def write_mup_text(path: str | Path, text: str) -> Path:
     """按 MUP 原样格式落盘：UTF-8 BOM、LF 换行、临时文件 + 原子替换。"""
 
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = text.encode("utf-8") if text.startswith("\ufeff") else ("\ufeff" + text).encode("utf-8")
+    payload = _encode_mup_text(text)
     if b"\r\n" in payload:
         raise OfflineExportError(f"{target}: payload must use LF line endings")
     handle, tmp = tempfile.mkstemp(prefix=".mup_offline_", dir=str(target.parent))
@@ -202,8 +209,18 @@ def export_case(
     include_excel: bool = True,
     overwrite: bool = False,
     vault: str | Path | None = None,
+    file_journal: Any = None,
+    journal_root: str | Path | None = None,
 ) -> OfflineExportResult:
-    """把一份 ``.wrp`` 导出为 MUP 基准格式的五件套并写 manifest。"""
+    """把一份 ``.wrp`` 导出为 MUP 基准格式的五件套并写 manifest。
+
+    ``file_journal``（P0-4）：可选 FileJournal 实例或路径。给了就**每次写盘前**先记录
+    （三份 .txt、两份 .xlsx、manifest 共 6 条），供 Excel 编排器按 journal 撤销本次
+    导出；记录失败即抛错、目标文件一个都不写（fail-closed）。
+    ``journal_root``：journal 的越界护栏根（缺省 = 本 case 的导出目录 out_dir）。
+    """
+
+    journal = mup_file_journal.as_journal(file_journal)
 
     if wrp_path is None:
         if case is None:
@@ -270,6 +287,20 @@ def export_case(
         warnings.append("freshness gate not evaluated (no sent_at supplied)")
 
     written: dict[str, Path] = {}
+    journal_root_path = Path(journal_root) if journal_root is not None else out
+
+    def _record(target: Path, payload: bytes) -> None:
+        """写盘前记录；journal 写失败直接抛错，调用方因而写不到目标。"""
+        if journal is None:
+            return
+        journal.record_write(target, owner="offline_export", root=journal_root_path,
+                             digest=mup_file_journal.sha256_bytes(payload))
+
+    def _write_text(role: str, text: str) -> Path:
+        target = targets[role]
+        _record(target, _encode_mup_text(text))
+        return write_mup_text(target, text)
+
     # P3-7（2026-11-08 复审）：导出中途失败此前会留下「半套」产物，重跑 overwrite=false
     # 会被同名文件拒、要人工清目录。写盘前先快照输出目录，失败回删的「本次新建」判据
     # =「失败时在场、快照里没有」——只删这批；既有文件（含 overwrite=True 被覆盖的）
@@ -281,21 +312,36 @@ def export_case(
 
     try:
         frequency = wrp.render_gui_text(render_labels)
-        written["frequency"] = write_mup_text(targets["frequency"], frequency)
+        written["frequency"] = _write_text("frequency", frequency)
 
         turbulence = wrp.render_turbulence_gui_text(render_labels)
-        written["turbulence"] = write_mup_text(targets["turbulence"], turbulence)
+        written["turbulence"] = _write_text("turbulence", turbulence)
 
         production = wrp.render_production_gui_text(render_labels, kind=production_kind)
-        written["production"] = write_mup_text(targets["production"], production)
+        written["production"] = _write_text("production", production)
 
         context_missing: list[str] = []
         if include_excel:
             ctx = _resolve_context(context, synthesis=synthesis, name=name, source=source)
             context_missing = list(getattr(ctx, "missing", []) or [])
-            paths = excel.export_case(wrp, ctx, out, f"{name}_S{synthesis}")
-            written["synthesis"] = paths["synthesis"]
-            written["iec"] = paths["iec"]
+            if journal is None:
+                paths = excel.export_case(wrp, ctx, out, f"{name}_S{synthesis}")
+                written["synthesis"] = paths["synthesis"]
+                written["iec"] = paths["iec"]
+            else:
+                # 两份 xlsx 由 openpyxl 直接落盘、无法预知字节：先落到同目录暂存夹，
+                # 算完 digest 并记录后才 os.replace 到目标——保持「先 record 后写」，
+                # 同时 overwrite=True 时 record_replace 备份的是真正的旧字节。
+                with tempfile.TemporaryDirectory(prefix=".mup_offline_stage_",
+                                                 dir=str(out)) as stage:
+                    paths = excel.export_case(wrp, ctx, stage, f"{name}_S{synthesis}")
+                    for role in ("synthesis", "iec"):
+                        staged = Path(paths[role])
+                        payload = staged.read_bytes()
+                        target = out / staged.name
+                        _record(target, payload)
+                        os.replace(staged, target)
+                        written[role] = target
 
         manifest = {
             "generator": "mup_offline_export",
@@ -327,9 +373,11 @@ def export_case(
             "warnings": warnings,
         }
         manifest_path = out / names["manifest"]
-        manifest_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+        manifest_payload = manifest_text.encode("utf-8")
+        _record(manifest_path, manifest_payload)
+        # 按 journal 记录的同一份字节落盘（write_text 在 Windows 会做 CRLF 转换，digest 对不上）
+        manifest_path.write_bytes(manifest_payload)
         written["manifest"] = manifest_path
     except Exception as exc:  # noqa: BLE001 — 任何中途失败都先回删本次新建的半套产物再上抛
         removed, kept = _sweep_partial_export(out, preexisting)

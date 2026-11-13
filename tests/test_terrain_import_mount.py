@@ -498,6 +498,10 @@ class TestStreamMountApplyAndGuards(unittest.TestCase):
         self.assertEqual(len(calls), 2)                    # 写 + 自动回滚
         self.assertIn("DELETE FROM dbo.Case_EnvironmentDatas", calls[1])
         self.assertTrue(out.data["auto_rollback"]["ok"])
+        # P1-1/P2-1：已执行的 DB 回滚必须带 executed 标记并提升到顶层，
+        # 否则编排器会把本段当成「未回滚」再跑一次还原 INSERT。
+        self.assertTrue(out.data["db_rollback"]["executed"])
+        self.assertTrue(out.data["db_rollback"]["ok"])
 
     def test_write_failure_reports_rollback_hint(self):
         with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)), \

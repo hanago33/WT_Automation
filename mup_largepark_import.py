@@ -65,7 +65,10 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 import mup_paths
+import mup_file_journal
 import mup_weather_import as mw
+
+DEFAULT_FILE_JOURNAL_NAME = mup_file_journal.DEFAULT_JOURNAL_NAME
 
 __all__ = [
     "LargeParkSpec",
@@ -575,7 +578,7 @@ def validate_turbine_coverage(polygon: LargeParkPolygon,
 
 def atomic_write(target_path: Path | str, data: bytes) -> str:
     """使用临时文件 + rename 原子写入磁盘，并返回内容 SHA-256 摘要。"""
-    target = Path(target_path).resolve()
+    target = Path(os.path.realpath(os.path.abspath(str(target_path))))
     target.parent.mkdir(parents=True, exist_ok=True)
     sha256 = hashlib.sha256(data).hexdigest()
 
@@ -1208,7 +1211,7 @@ def _verify(db: str, plan: LargeParkPlan) -> mw.ImportResult:
     if plan.file_plan is not None:
         # MUP 只在用户工作区（local_<用户>_<GUID>）下解析 Files.Path 相对路径；
         # 文件若落到数据根 base 下，编辑器读不到并中断整段尾流效应填充。
-        target = Path(plan.file_plan.target_path)
+        target = Path(os.path.realpath(os.path.abspath(str(plan.file_plan.target_path))))
         if not target.is_file():
             return mw.ImportResult(False, mw.ImportCode.VERIFY, f"多边形文件不在 MUP 用户工作区: {target}")
         if target.stat().st_size != plan.file_plan.size_bytes:
@@ -1262,13 +1265,18 @@ def _rollback_file(target: Path, prior_bytes: Optional[bytes]) -> Optional[str]:
 
 
 def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
-               journal_path: Optional[Path] = None) -> mw.ImportResult:
+               journal_path: Optional[Path] = None,
+               file_journal=None) -> mw.ImportResult:
     """执行计划：写入多边形文件 + 提交 SQL 事务 + 写后校验 + 失败自动回滚。
 
     journal_path（P2 收口）：在**任何写盘/写库之前**把计划（含 rollback_sql 与
     file_plan.target_path）原子落盘。调用方（excel 编排器）被 Ctrl-C 时，接口进程
     往往来不及返回结果 JSON；只有这份日志能让清理方拿到撤销面，避免 2026-11-11
     11:24/11:28 那类「中断后留下孤儿 largePark.json」。
+
+    file_journal（P0-3）：统一写盘 journal（FileJournal 实例或路径）。给了就在写
+    GeoJSON 之前记录该文件；失败路径先回滚 SQL 再按 journal 撤文件。只撤**本次**记录的
+    文件：既有孤儿文件不会被 record_create 覆盖，也不会被误删。
     """
     if dry_run:
         return mw.ImportResult(
@@ -1282,6 +1290,12 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"拒绝写生产库 {db}；请用副本库")
     if not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许写库白名单列表: {db}")
+
+    try:
+        journal = mup_file_journal.as_journal(file_journal)
+    except mup_file_journal.FileJournalError as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"文件 journal 不可用，拒绝写库: {exc}")
 
     written_file: Optional[Path] = None
     prior_file_bytes: Optional[bytes] = None
@@ -1312,15 +1326,42 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
     if plan.file_plan is not None:
         try:
             data = plan.file_plan.source_path.read_bytes()
+            if journal is not None:
+                # 越界护栏根取工作区（DATAFILES 的父级）；结构异常时退到文件所在目录，
+                # 绝不退到盘符根——宁可拦住也不给「删整个目录」的机会。
+                try:
+                    file_root = target.parents[2]
+                except IndexError:
+                    file_root = target.parent
+                journal.record_write(target, owner="largepark", root=file_root,
+                                     digest=hashlib.sha256(data).hexdigest())
             atomic_write(target, data)
             written_file = target
+        except mup_file_journal.FileJournalError as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   f"文件 journal 记录失败，拒绝写盘: {exc}")
         except Exception as exc:
             return mw.ImportResult(False, mw.ImportCode.INPUT, f"原子写入 GeoJSON 文件失败: {exc}")
 
     def _undo_file() -> str:
+        nonlocal file_report
         if written_file is None:
             return ""
+        if journal is not None:
+            # 统一 journal 撤销：digest 不符（被外部改过）会报 CONFLICT 并保留文件，
+            # 不会静默删掉别人写过的东西。
+            try:
+                report = journal.rollback()
+            except (mup_file_journal.FileJournalError, OSError) as exc:
+                file_report = {"ok": False, "error": str(exc)}
+                return f"；文件 journal 撤销失败（需人工介入）: {exc}"
+            file_report = report
+            if report.get("ok"):
+                return ""
+            return "；文件 journal 撤销未完成（需人工介入）: %s" % json.dumps(
+                {k: report.get(k) for k in ("conflicts", "failed")}, ensure_ascii=False)
         err = _rollback_file(written_file, prior_file_bytes)
+        file_report = {"ok": err is None, "error": err or ""}
         return f"；文件回滚失败（需人工介入）: {err}" if err else ""
 
     def _undo_sql() -> tuple[bool, str]:
@@ -1331,14 +1372,25 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
             return False, f"回滚 SQL 调用异常: {exc}"
         return rb_ok, "" if rb_ok else (rb_err or rb_out)
 
+    db_report: dict = {"executed": False, "ok": False, "stdout": "", "stderr": "",
+                       "skipped": "尚未执行"}
+    file_report: dict = {"ok": True, "skipped": "未写文件"}
+
     def _fail_with_rollback(code: mw.ImportCode, headline: str) -> mw.ImportResult:
+        nonlocal db_report
         """写盘已完成后的任何失败：SQL 与磁盘都必须尝试回到写前状态。"""
         rb_ok, rb_detail = _undo_sql()
+        db_report = {"executed": True, "ok": rb_ok, "stdout": "",
+                     "stderr": "" if rb_ok else rb_detail, "skipped": ""}
         file_undo = _undo_file()
+        payload = {"db_rollback": db_report, "file_journal": file_report,
+                   "file_owner": "largepark"}
         if rb_ok:
-            return mw.ImportResult(False, code, f"{headline}，已自动执行 SQL 回滚{file_undo}")
+            return mw.ImportResult(False, code, f"{headline}，已自动执行 SQL 回滚{file_undo}",
+                                   data=payload)
         return mw.ImportResult(
-            False, code, f"{headline}且自动回滚失败（需人工介入）: {rb_detail}{file_undo}"
+            False, code, f"{headline}且自动回滚失败（需人工介入）: {rb_detail}{file_undo}",
+            data=payload,
         )
 
     try:
@@ -1347,8 +1399,12 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
         return _fail_with_rollback(mw.ImportCode.DB_WRITE, f"写库调用异常: {exc}")
     if not ok:
         # 事务批次 BEGIN…COMMIT 失败=未提交，只需撤掉本次写的文件。
+        file_undo = _undo_file()
         return mw.ImportResult(
-            False, mw.ImportCode.DB_WRITE, f"写库事务失败: {err or out}{_undo_file()}"
+            False, mw.ImportCode.DB_WRITE, f"写库事务失败: {err or out}{file_undo}",
+            data={"db_rollback": {"executed": False, "ok": True, "stdout": "",
+                                  "stderr": "", "skipped": "写库事务未提交"},
+                  "file_journal": file_report, "file_owner": "largepark"},
         )
 
     try:
@@ -1363,18 +1419,21 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
         True,
         mw.ImportCode.OK,
         f"大风场尾流配置导入成功（综合: {plan.wra_name}, 场区: {plan.spec.park_name}）",
-        data={"plan": plan.to_dict(), "file_created": file_created},
+        data={"plan": plan.to_dict(), "file_created": file_created,
+              "file_journal": str(journal.path) if journal is not None else ""},
     )
 
 
 def run(spec: LargeParkSpec, dry_run: bool = True,
-        journal_path: Optional[Path] = None) -> mw.ImportResult:
+        journal_path: Optional[Path] = None,
+        file_journal=None) -> mw.ImportResult:
     """高层执行入口。"""
     res = build_plan(spec)
     if not res.ok:
         return res
     plan: LargeParkPlan = res.data["plan_obj"]
-    return apply_plan(spec.db, plan, dry_run=dry_run, journal_path=journal_path)
+    return apply_plan(spec.db, plan, dry_run=dry_run, journal_path=journal_path,
+                      file_journal=file_journal)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -1403,6 +1462,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--journal-path", type=Path, default=None,
                    help="apply 前把计划（含 rollback_sql 与目标文件路径）原子落盘到该文件；"
                         "供调用方在进程被中断时恢复撤销面。日志写失败则拒绝开始写库")
+    p.add_argument("--file-journal", type=Path, default=None,
+                   help="写盘文件 journal 路径（缺省 %s，落在 --journal-path 同目录或 cwd）；"
+                        "记录本次写入的 largePark.json，失败时据此撤销" % DEFAULT_FILE_JOURNAL_NAME)
     p.add_argument("--json", action="store_true", default=False,
                    help="以 JSON 格式打印执行结果")
     return p
@@ -1429,7 +1491,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
 
     dry_run = not args.apply
-    res = run(spec, dry_run=dry_run, journal_path=args.journal_path)
+    # P0-3：journal 缺省与 P2 的中断恢复日志同目录（都放在调用方的工作目录里，
+    # 便于一次清理）；--journal-path 未给时退到 cwd。
+    if args.file_journal is not None:
+        journal_path = args.file_journal
+    else:
+        base = (args.journal_path.parent if args.journal_path is not None
+                else Path.cwd())
+        journal_path = mup_file_journal.default_journal_path(base)
+    res = run(spec, dry_run=dry_run, journal_path=args.journal_path,
+              file_journal=journal_path)
+    if args.file_journal is None and res.ok:
+        # 只有 CLI 自己派生的 journal 由 CLI 收口（标记 completed，留作审计面）；
+        # 编排器 --file-journal 传进来的那份归编排器，写者越权收口会让后续步骤失败时
+        # 编排器的级联回滚删不掉本次写下的 largePark.json。
+        try:
+            res.data["file_journal_completed"] = mup_file_journal.mark_journal_completed(
+                journal_path)
+        except (mup_file_journal.FileJournalError, OSError) as exc:  # pragma: no cover
+            res.data["file_journal_completed"] = {"ok": False, "journal": str(journal_path),
+                                                  "error": str(exc)}
 
     if args.json:
         out_dict = res.to_dict()

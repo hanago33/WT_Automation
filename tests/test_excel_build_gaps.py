@@ -61,6 +61,11 @@ def _fake_rows(count=1):
     return _query_rows
 
 
+def _ok_sql(db, sql):
+    """回滚执行桩：自动回滚路径不得连真实库。"""
+    return {"ok": True, "exit_code": 0, "message": ""}
+
+
 def _rows_by_marker(mapping, default=1):
     def _query_rows(db, sql):
         for needle, value in mapping.items():
@@ -231,7 +236,8 @@ class TestG3RollbackPlan(unittest.TestCase):
         out_dir = Path(tempfile.mkdtemp())
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
                               query_rows=_fake_rows(1),
-                              runner=_rollback_runner(calls, fail_sheet=fail_sheet))
+                              runner=_rollback_runner(calls, fail_sheet=fail_sheet),
+                              sql_runner=_ok_sql)
         return report, out_dir, calls
 
     def test_every_completed_call_records_rollback_path(self):
@@ -731,7 +737,8 @@ class TestG4MappingSectionContract(unittest.TestCase):
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_rows_by_marker({"dbo.Configurations": 0}),
-                              runner=_rollback_runner(calls, written_sheets=("site",)))
+                              runner=_rollback_runner(calls, written_sheets=("site",)),
+                              sql_runner=_ok_sql)
         self.assertFalse(report["ok"])
         mapping_step = next(s for s in report["steps"] if s["sheet"] == "mapping")
         self.assertEqual(mapping_step["section"], "mapping")
@@ -926,7 +933,8 @@ class TestInterruptRecovery(unittest.TestCase):
         path = _write_book({"project": [SAMPLE_PROJECT]})
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
-                              query_rows=_fake_rows(1), runner=interrupting_runner)
+                              query_rows=_fake_rows(1), runner=interrupting_runner,
+                              sql_runner=_ok_sql)
 
         self.assertTrue(report["interrupted"])
         self.assertFalse(report["ok"])
