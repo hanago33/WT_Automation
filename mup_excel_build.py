@@ -2789,9 +2789,33 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         except Exception as exc:
             warnings.append(f"[WARN] manifest 落盘失败: {exc}")
 
-    # P1-9：预检通过后：若存在旧终态 manifest 先改名归档，再写入初始 running manifest
+    # P1-9：预检通过后：若存在旧终态 manifest 先改名归档，再写入初始 running manifest。
+    # 归档失败（os.replace 报错 / 备份名冲突重试后仍失败）必须 fail-closed：
+    # 旧 manifest 里是上一轮的 rollback_plan/file_journals 回滚面，被新 running
+    # manifest 覆盖即永久丢失。旧文件不动、一个字节都不写。
     if apply:
-        _archive_previous_manifest(manifest_path)
+        if manifest_path.is_file() and _archive_previous_manifest(manifest_path) is None:
+            manifest_str = str(manifest_path)
+            stopped_msg = (
+                f"旧 manifest 无法归档（改名失败）：{manifest_str}；"
+                f"为保护上一轮回滚面（rollback_plan/file_journals）本次不写入任何 manifest。"
+                f"手工处理：确认该文件已不再需要后，自行移走或备份（例如改名为 "
+                f"{manifest_str}.bak），再重跑。"
+            )
+            return {
+                "ok": False, "mode": mode, "db": db, "excel": str(excel_path),
+                "out_dir": str(out_dir_path), "run_id": run_id,
+                "status": "failed", "started_at": started_at,
+                "finished_at": datetime.now().isoformat(timespec="seconds"),
+                "in_flight": None, "errors": [stopped_msg], "warnings": [],
+                "steps": [], "stopped": stopped_msg,
+                "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                "manifest_archive_failure": {
+                    "path": manifest_str,
+                    "recovery_hint": "自行移走/备份该 manifest 后重跑；上一轮残留可用 "
+                                     f"--rollback-manifest {manifest_str} 检查",
+                },
+            }
         _save_manifest("running", in_flight_val=None)
 
     try:
@@ -3543,19 +3567,30 @@ def _rollback_entry(manifest_path: Path, apply: bool, db: Optional[str],
     result = run_rollback(manifest_path, db=target_db, sql_runner=sql_runner)
     out_file = manifest_path.parent / "rollback_report.json"
     result["report_path"] = str(out_file)  # 落盘负载与 stdout JSON 同形状
-    out_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # P1 修复：回滚成功时原地原子更新 manifest 为 rolled_back，防重跑时再次触发 fail-closed 死锁
-    if result["ok"]:
+    # P1 修复：回滚成功时原地原子更新 manifest 为 rolled_back，防重跑时再次触发 fail-closed 死锁。
+    # 更新失败不再静默吞掉：文本模式打 [WARN] 提示手工处理，JSON 负载带 manifest_status_updated
+    # 字段（成功 true / 失败 false / 无 manifest 或回滚失败为 null）。退出码不变——回滚本身成功；
+    # 但 manifest 仍为 running，下次重跑会被 fail-closed，所以必须让用户看见并手工收口。
+    manifest_status_updated: Optional[bool] = None
+    if result["ok"] and manifest_path.is_file():
+        manifest_status_updated = False
         try:
             manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(manifest_data, dict):
-                manifest_data["status"] = "rolled_back"
-                manifest_data["rolled_back_at"] = datetime.now().isoformat(timespec="seconds")
-                manifest_data["rollback_report"] = str(out_file)
-                mup_file_journal.atomic_write_json(manifest_path, manifest_data)
-        except Exception:
-            pass
+            if not isinstance(manifest_data, dict):
+                raise ValueError("manifest 根节点必须是对象")
+            manifest_data["status"] = "rolled_back"
+            manifest_data["rolled_back_at"] = datetime.now().isoformat(timespec="seconds")
+            manifest_data["rollback_report"] = str(out_file)
+            mup_file_journal.atomic_write_json(manifest_path, manifest_data)
+            manifest_status_updated = True
+        except Exception as exc:  # noqa: BLE001 — 读/写任何失败都必须可见，吞掉就是无提示的死锁
+            manifest_status_updated = False
+            if not as_json:
+                print("[WARN] manifest 状态更新失败（仍为 running）：{}；重跑前请手工处理".format(exc))
+    result["manifest_status_updated"] = manifest_status_updated
+    out_file.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+
     if as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return EXIT_OK if result["ok"] else EXIT_CHAIN
@@ -3696,7 +3731,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("[FAIL] {}".format(exc))
         return EXIT_INPUT
 
-    if report.get("stale_manifest"):
+    # stale 与归档失败两种 fail-closed 同形处理：JSON 原样输出，文本打印 [FAIL] stopped，退出码非 0
+    if report.get("stale_manifest") or report.get("manifest_archive_failure"):
         if args.json:
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:

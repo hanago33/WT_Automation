@@ -9,6 +9,8 @@
 4. 正常完成 → status=="completed"、finished_at、in_flight is None，且原有键与值集合不回退。
 5. 同目录无残留 .tmp 文件（原子写）。
 6. 既有中断路径与 dry-run 行为（dry-run 只 warn 不拒跑、不写 manifest）。
+7. P1-9 收口回归：归档失败 fail-closed 不覆盖旧 manifest；回滚后 manifest 状态更新
+   失败可见（WARN + manifest_status_updated 字段），成功时字段为 true。
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from contextlib import redirect_stdout
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 import mup_excel_build as eb
 from tests.test_excel_build_gaps import (
@@ -553,6 +556,158 @@ class TestExcelBuildCrashRecovery(unittest.TestCase):
         self.assertEqual(degraded[0]["sheet"], "site")
         self.assertIn("raw", degraded[0])
         self.assertTrue(any("steps 序列化降级" in w for w in warnings))
+
+    # ---- P1-9 收口回归：归档失败 fail-closed / 回滚状态更新可见 ----
+
+    def _write_running_manifest(self, out_dir: Path, run_id: str, sql_file: Path) -> Path:
+        """造一个含单段 rollback_plan 的 running manifest（回滚入口测试的公共输入）。"""
+        manifest_file = out_dir / "excel_build_manifest.json"
+        manifest_file.write_text(json.dumps({
+            "status": "running",
+            "run_id": run_id,
+            "started_at": "2026-11-13T10:00:00",
+            "mode": "apply",
+            "db": "MUPLocalDb_x_verify",
+            "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": [],
+            "rollback_plan": [
+                {
+                    "order": 1, "sheet": "project", "section": "project",
+                    "mode": "apply", "db": "MUPLocalDb_x_verify",
+                    "sql_path": str(sql_file), "exists": True, "interface_ok": True,
+                }
+            ],
+            "rollback_gaps": [],
+            "file_journals": [],
+            "in_flight": None,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        return manifest_file
+
+    def test_11_archive_failure_fails_closed_keeps_old_manifest_untouched(self):
+        """P1-9 收口回归 1：旧终态 manifest 改名归档失败（os.replace 抛 OSError）→
+        run_chain fail-closed：ok=False、stopped/errors 含「无法归档」与路径；
+        旧 manifest 逐字未变，不产生备份文件，也不调用任何接口。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        manifest_file = out_dir / "excel_build_manifest.json"
+        old_payload = json.dumps({
+            "status": "completed",
+            "run_id": "arch_0011",
+            "started_at": "2026-11-13T08:00:00",
+            "finished_at": "2026-11-13T08:05:00",
+            "mode": "apply",
+            "db": "MUPLocalDb_x_verify",
+            "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "ok": True,
+            "steps": [],
+            "rollback_plan": [],
+            "rollback_gaps": [],
+            "file_journals": [],
+            "in_flight": None,
+        }, ensure_ascii=False, indent=2)
+        manifest_file.write_text(old_payload, encoding="utf-8")
+
+        calls = []
+        with patch("mup_excel_build.os.replace", side_effect=OSError("mocked: 目录只读/句柄占用")):
+            report = eb.run_chain(
+                self.book_path,
+                "MUPLocalDb_x_verify",
+                apply=True,
+                out_dir=out_dir,
+                query_rows=_fake_rows(1),
+                runner=_rollback_runner(calls, written_sheets=("project", "site", "terrain")),
+                sql_runner=_ok_sql,
+            )
+
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("无法归档", report["stopped"])
+        self.assertIn(str(manifest_file), report["stopped"])
+        self.assertIn(report["stopped"], report["errors"])
+        self.assertTrue(report.get("manifest_archive_failure"))
+        self.assertEqual(report["manifest_archive_failure"]["path"], str(manifest_file))
+        self.assertTrue(report["manifest_archive_failure"]["recovery_hint"])
+
+        # 旧 manifest 逐字未变（不得被新 running manifest 覆盖）；也没有改名出的备份
+        self.assertEqual(manifest_file.read_text(encoding="utf-8"), old_payload)
+        self.assertEqual(list(out_dir.glob("excel_build_manifest.*.json")), [])
+        # fail-closed 必须发生在任何接口调用之前
+        self.assertEqual(calls, [])
+
+    def test_12_rollback_update_failure_warns_and_reports_field_false(self):
+        """P1-9 收口回归 2：回滚成功但 manifest 状态更新失败（atomic_write_json 抛错）→
+        退出码仍为成功；JSON 负载带 manifest_status_updated=false（stdout 仍是单一 JSON，
+        无 WARN 泄漏）；文本模式打 [WARN] 提示手工处理；manifest 磁盘上仍为 running。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        sql_file = out_dir / "test_rb.sql"
+        sql_file.write_text("DELETE FROM T;\n", encoding="utf-8")
+        manifest_file = self._write_running_manifest(out_dir, "upd_0012", sql_file)
+
+        def _ok_sql_runner(db, sql):
+            return {"exit_code": 0, "ok": True, "message": "ok"}
+
+        # JSON 模式：字段为 false，stdout 无 WARN 污染
+        buf = StringIO()
+        with patch.object(eb.mup_file_journal, "atomic_write_json",
+                          side_effect=OSError("mocked: 磁盘只读")):
+            with redirect_stdout(buf):
+                rc = eb._rollback_entry(manifest_file, apply=True,
+                                        db="MUPLocalDb_x_verify", as_json=True,
+                                        sql_runner=_ok_sql_runner)
+        self.assertEqual(rc, eb.EXIT_OK)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertIs(payload["manifest_status_updated"], False)
+
+        # 文本模式：[WARN] 可见，退出码不变
+        buf2 = StringIO()
+        with patch.object(eb.mup_file_journal, "atomic_write_json",
+                          side_effect=OSError("mocked: 磁盘只读")):
+            with redirect_stdout(buf2):
+                rc2 = eb._rollback_entry(manifest_file, apply=True,
+                                         db="MUPLocalDb_x_verify",
+                                         sql_runner=_ok_sql_runner)
+        self.assertEqual(rc2, eb.EXIT_OK)
+        self.assertIn("[WARN] manifest 状态更新失败", buf2.getvalue())
+        self.assertIn("仍为 running", buf2.getvalue())
+        self.assertIn("重跑前请手工处理", buf2.getvalue())
+
+        # 两次更新都失败：manifest 磁盘状态仍为 running
+        self.assertEqual(
+            json.loads(manifest_file.read_text(encoding="utf-8"))["status"], "running")
+
+    def test_13_rollback_update_success_reports_field_true(self):
+        """P1-9 收口回归 3：回滚成功且 manifest 更新成功 → JSON 负载
+        manifest_status_updated=true、磁盘 status 变为 rolled_back；
+        落盘 rollback_report.json 与 stdout 同形，同样含该字段。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        sql_file = out_dir / "test_rb.sql"
+        sql_file.write_text("DELETE FROM T;\n", encoding="utf-8")
+        manifest_file = self._write_running_manifest(out_dir, "upd_0013", sql_file)
+
+        def _ok_sql_runner(db, sql):
+            return {"exit_code": 0, "ok": True, "message": "ok"}
+
+        buf = StringIO()
+        with redirect_stdout(buf):
+            rc = eb._rollback_entry(manifest_file, apply=True,
+                                    db="MUPLocalDb_x_verify", as_json=True,
+                                    sql_runner=_ok_sql_runner)
+        self.assertEqual(rc, eb.EXIT_OK)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertIs(payload["manifest_status_updated"], True)
+
+        updated = json.loads(manifest_file.read_text(encoding="utf-8"))
+        self.assertEqual(updated["status"], "rolled_back")
+        self.assertIn("rolled_back_at", updated)
+
+        persisted = json.loads(Path(payload["report_path"]).read_text(encoding="utf-8"))
+        self.assertIs(persisted["manifest_status_updated"], True)
 
 
 if __name__ == "__main__":

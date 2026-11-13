@@ -65,6 +65,8 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 | `--rollback-manifest` | 同吃上面两道守卫（回滚也是写操作） |
 | 运行中旧 manifest 残留（`--apply` 前置） | 目标目录发现 `status=="running"` 时 fail-closed 拦截，指引先 `--rollback-manifest` 清理 |
 | 终态旧 manifest 归档 | 目标目录已有终态 manifest 时，新运行前原子改名为 `excel_build_manifest.<旧run_id>.json`，不覆盖旧文件 |
+| 归档失败（`--apply` 前置） | 旧 manifest 改名失败（如目录只读/句柄占用）时 fail-closed：不写任何 manifest，`stopped` 含「无法归档」与路径，指引先自行移走/备份旧文件再重跑 |
+| 回滚后 manifest 状态更新失败（`--rollback-manifest --apply`） | 不静默：文本模式打 `[WARN] manifest 状态更新失败（仍为 running）…`，JSON 负载带 `manifest_status_updated: false`；退出码不变（回滚本身成功），但重跑前需手工把 manifest 收口 |
 | 未知列 / 未知 sheet | 报错（`EXIT_INPUT=2`），不静默丢弃 |
 | 必填列缺失 / 枚举越界 / 类型不符 | 报错停链 |
 | 某步接口退出码非 0 | 立即停链，manifest 落盘 |
