@@ -67,6 +67,8 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
                 转译分两步：先按 analysis 分组（首次出现序），每组写一份临时 JSON
                 （tempfile，UTF-8/ensure_ascii=False），再把该临时文件路径交给
                 `--curtailment-json`；`--apply` 仍由编排器统一控制（sheet 里没有 apply 列）。
+                P1-1（2026-11-13）：`rule-bind` 列给**单条规则**自己的风机集合（写进
+                `rules[].bind_elements`），留空则继承组级 `bind`——组级 `bind` 仍必须组内一致。
   large-park → mup_largepark_import（2026-11-10 接入）：一**行**=一座综合的大风场配置，
                 列名与接口 flag 同名（下划线→连字符直译）。该接口的 argparse **没有
                 --out-dir 形参**（计划 SQL/回滚 SQL 只在 --json 负载里返回），所以编排器
@@ -401,7 +403,10 @@ SEED_ONLY_MAPPING_COLUMNS = ("element-types", "element-climatology", "element-he
 CURTAILMENT_COLUMNS = {
     "analysis": _col("str", required=True,
                      note="目标综合名/序号/Id（写者按 WRAAnalysis.Name 解析）；同名的连续行=同一份规则集"),
-    "bind": _col("str", note="绑定的风机集合：机型名或 all；留空=all（同综合多行共享同一个 bind_elements，组内冲突则强拒）"),
+    "bind": _col("str", note="组级默认绑定：机型名或 all；留空=all（同综合多行共享这一份 bind_elements，"
+                             "组内不一致则强拒；逐规则覆盖用 rule-bind）"),
+    "rule-bind": _col("str", note="规则级绑定（P1-1）：机型名或 all，只作用于本行这条规则；"
+                                  "留空=继承组级 bind。同组不同规则可以各绑各的机型"),
     "name": _col("str", required=True, note="规则名（CurtailmentConstraints.Name）"),
     "priority": _col("int", note="规则优先级；留空=写者按行序（第 n 行 → n）"),
     "type": _col("str", note="CurtailmentType：wind/grid/noise/environmental/other（或 0..4）；留空=wind"),
@@ -502,10 +507,15 @@ def _bind_key(value: Any) -> str:
 
 
 def _curtailment_bind_conflicts(analysis: str, group: list[dict]) -> list[str]:
-    """同一综合的多行共享一个 `bind_elements`：返回组内 bind 冲突说明（空 = 一致）。
+    """同一综合的多行共享一个**组级** `bind_elements`：返回组内 bind 冲突说明（空 = 一致）。
 
     判据只在编排器成立（写者一次只收一份 payload，看不到跨行冲突），所以静态校验与
     `curtailment_payloads` 共用这一份实现，避免两处措辞/口径分叉。
+
+    P1-1 起 `rule-bind` 是**逐规则**覆盖，组内各规则可以各绑各的机型，不受这条一致性
+    约束；这里只管 `bind` 列本身（组级默认）。换句话说：
+      · `bind` 组内必须一致（或全留空 → all），否则 fail-closed；
+      · `rule-bind` 不参与一致性检查，冲突检查留给写者（每条规则各自解析元素集）。
     """
     if not group:
         return []
@@ -522,13 +532,15 @@ def _curtailment_bind_conflicts(analysis: str, group: list[dict]) -> list[str]:
             if row_key != first_key:
                 conflicts.append(
                     "curtailment 综合「{}」第 {} 行 bind「{}」与第 {} 行 bind「{}」冲突："
-                    "同一综合所有规则共享同一个 bind_elements，组内必须一致。"
+                    "同一综合所有规则共享同一个组级 bind_elements，组内必须一致；"
+                    "要让某条规则绑不同机型，请用 rule-bind 列（逐规则覆盖）。"
                     .format(analysis, row.get("_row", "?"), row_bind,
                             first_row.get("_row", "?"), first_bind))
         elif row_key != "all":
             conflicts.append(
                 "curtailment 综合「{}」第 {} 行 bind 留空（默认 all），但第 {} 行"
-                "指定了 bind「{}」冲突：同一综合所有规则共享同一个 bind_elements，组内必须一致。"
+                "指定了 bind「{}」冲突：同一综合所有规则共享同一个组级 bind_elements，"
+                "组内必须一致；要让某条规则绑不同机型，请用 rule-bind 列（逐规则覆盖）。"
                 .format(analysis, first_row.get("_row", "?"),
                         row.get("_row", "?"), row_bind))
     return conflicts
@@ -1208,6 +1220,10 @@ def curtailment_payloads(rows: list[dict]) -> list[dict]:
     其中 hysteresis=False 是显式布尔值，保留不略，只有 None 才省略。
     `bind_elements` 取该组第一行（若留空则为 'all'）；后续行可留空（继承首行）或填写与首行
     完全一致的值，若出现冲突的非空取值则 fail-closed 抛出 BuildError 拦截。
+
+    P1-1（规则级绑定）：`rule-bind` 列非空时写进该规则的 `rules[].bind_elements`，只作用于
+    这一条规则；留空则不写该键，写者按「规则值否则顶层值」继承组级 `bind_elements`。
+    这样旧工作簿（没有 rule-bind 列）产出的 payload 与以前逐字一致。
     """
     groups: dict[str, list[dict]] = {}
     for row in rows:
@@ -1229,6 +1245,10 @@ def curtailment_payloads(rows: list[dict]) -> list[dict]:
                            "logic", "description"):
                 if row.get(column) is not None:
                     rule[column.replace("-", "_")] = row[column]
+            # 规则级绑定：空 = 不写该键（写者继承组级 bind_elements）。
+            rule_bind = str(row.get("rule-bind") or "").strip()
+            if rule_bind:
+                rule["bind_elements"] = rule_bind
             condition = {column.replace("-", "_"): row[column] for column in
                          ("datasense", "operator", "value-min", "value-max",
                           "hysteresis", "hysteresis-enter", "hysteresis-exit")

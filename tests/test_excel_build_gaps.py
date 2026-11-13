@@ -1052,6 +1052,61 @@ class TestInterruptRecovery(unittest.TestCase):
             self.assertIn("中断后回滚未完全成功", out.getvalue())
 
 
+class TestG6CurtailmentPerRuleBind(unittest.TestCase):
+    """G6（P1-1）：curtailment 的 `rule-bind` 列 —— 逐规则绑定与组级 bind 的关系。
+
+    `bind` 仍是组级默认（组内必须一致），`rule-bind` 只作用于本行这条规则、留空继承
+    组级 bind。两者在 `curtailment_payloads` 里的落点是：组级 → 顶层 `bind_elements`，
+    规则级 → `rules[].bind_elements`（留空则不写键，让写者继承）。
+    """
+
+    def test_rule_bind_column_is_in_schema_between_bind_and_name(self):
+        columns = list(eb.SHEET_COLUMNS["curtailment"])
+        self.assertIn("rule-bind", columns)
+        self.assertEqual(columns.index("rule-bind"), columns.index("bind") + 1)
+        # 非必填：旧工作簿（没有这一列）必须照旧通过解析
+        self.assertFalse(eb.SHEET_COLUMNS["curtailment"]["rule-bind"]["required"])
+
+    def test_rule_bind_lands_in_rules_not_top_level(self):
+        payloads = eb.curtailment_payloads([
+            {"analysis": "综合1", "name": "R1", "mode": "shutdown",
+             "bind": "WT-A", "rule-bind": "WT-B"},
+            {"analysis": "综合1", "name": "R2", "mode": "shutdown", "bind": "WT-A"},
+        ])
+        self.assertEqual(payloads[0]["bind_elements"], "WT-A", "组级 bind 不受 rule-bind 影响")
+        self.assertEqual(payloads[0]["rules"][0]["bind_elements"], "WT-B")
+        self.assertNotIn("bind_elements", payloads[0]["rules"][1])
+
+    def test_group_bind_conflict_still_fails_closed(self):
+        with self.assertRaises(eb.BuildError) as ctx:
+            eb.curtailment_payloads([
+                {"analysis": "综合1", "name": "R1", "bind": "WT-A", "rule-bind": "WT-X"},
+                {"analysis": "综合1", "name": "R2", "bind": "WT-C", "rule-bind": "WT-X"},
+            ])
+        self.assertIn("冲突", str(ctx.exception))
+        self.assertIn("rule-bind", str(ctx.exception))
+
+    def test_workbook_with_rule_bind_reaches_the_payload(self):
+        """整链：rule-bind 列 → parse_workbook 归一后的行 → payload 的 rules[].bind_elements。"""
+        headers = HEADERS["curtailment"]
+        row_a = [None] * len(headers)
+        row_a[headers.index("analysis")] = "综合1"
+        row_a[headers.index("bind")] = "WT-A"
+        row_a[headers.index("rule-bind")] = "WT-B"
+        row_a[headers.index("name")] = "R1"
+        row_a[headers.index("mode")] = "shutdown"
+        row_b = list(row_a)
+        row_b[headers.index("rule-bind")] = None
+        row_b[headers.index("name")] = "R2"
+        path = _write_book({"curtailment": [row_a, row_b]})
+        tables, warnings, _ = eb.parse_workbook(path)
+        self.assertEqual(warnings, [])
+        payload = eb.curtailment_payloads(tables["curtailment"])[0]
+        self.assertEqual(payload["bind_elements"], "WT-A", "组级 bind 取首行")
+        self.assertEqual(payload["rules"][0]["bind_elements"], "WT-B")
+        self.assertNotIn("bind_elements", payload["rules"][1], "留空=继承，不写键")
+
+
 class TestAtomicRollbackWrite(unittest.TestCase):
     """回滚 SQL 必须原子落盘：中断不能留下截断文件被当成撤销面执行。"""
 

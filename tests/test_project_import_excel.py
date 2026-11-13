@@ -1096,6 +1096,107 @@ class TestCurtailmentSection(unittest.TestCase):
         self.assertEqual(payloads[0]["bind_elements"], "WT6250D220-Test")
 
 
+    def test_rule_bind_column_written_per_rule(self):
+        """P1-1：rule-bind 非空 → 只写进该条规则的 rules[].bind_elements。"""
+        payloads = eb.curtailment_payloads([
+            {"analysis": "综合1", "name": "R1", "mode": "shutdown",
+             "bind": "WT-A", "rule-bind": "WT-B"},
+            {"analysis": "综合1", "name": "R2", "mode": "shutdown",
+             "bind": "WT-A", "rule-bind": "all"},
+            {"analysis": "综合1", "name": "R3", "mode": "shutdown", "bind": "WT-A"},
+        ])
+        self.assertEqual(len(payloads), 1)
+        payload = payloads[0]
+        # 组级 bind 不变：仍是第一行的 bind
+        self.assertEqual(payload["bind_elements"], "WT-A")
+        rules = payload["rules"]
+        self.assertEqual([r["name"] for r in rules], ["R1", "R2", "R3"])
+        self.assertEqual(rules[0]["bind_elements"], "WT-B")
+        self.assertEqual(rules[1]["bind_elements"], "all")
+        # 留空 = 不写该键（写者继承组级 bind_elements），旧工作簿 payload 逐字不变
+        self.assertNotIn("bind_elements", rules[2])
+
+    def test_rule_bind_blank_inherits_group_bind(self):
+        """rule-bind 全留空：payload 里没有任何 rules[].bind_elements（纯继承）。"""
+        payloads = eb.curtailment_payloads([
+            {"analysis": "综合1", "name": "R1", "mode": "shutdown", "bind": "WT-A"},
+            {"analysis": "综合1", "name": "R2", "mode": "shutdown", "bind": "WT-A",
+             "rule-bind": "   "},
+        ])
+        self.assertEqual(payloads[0]["bind_elements"], "WT-A")
+        for rule in payloads[0]["rules"]:
+            self.assertNotIn("bind_elements", rule)
+
+    def test_rule_bind_may_differ_but_group_bind_must_agree(self):
+        """不同规则可以各绑各的机型；但组级 bind 本身仍必须组内一致。"""
+        # 1. 组级 bind 一致 + 各规则 rule-bind 不同 → 通过
+        payloads = eb.curtailment_payloads([
+            {"analysis": "综合1", "name": "R1", "mode": "shutdown",
+             "bind": "WT-A", "rule-bind": "WT-B"},
+            {"analysis": "综合1", "name": "R2", "mode": "shutdown",
+             "bind": "WT-A", "rule-bind": "WT-C"},
+        ])
+        self.assertEqual([r["bind_elements"] for r in payloads[0]["rules"]],
+                         ["WT-B", "WT-C"])
+        self.assertEqual(payloads[0]["bind_elements"], "WT-A")
+
+        # 2. 组级 bind 冲突 → 仍 fail-closed（rule-bind 不能豁免这条）
+        with self.assertRaises(eb.BuildError) as ctx:
+            eb.curtailment_payloads([
+                {"analysis": "综合1", "name": "R1", "mode": "shutdown",
+                 "bind": "WT-A", "rule-bind": "WT-B"},
+                {"analysis": "综合1", "name": "R2", "mode": "shutdown",
+                 "bind": "WT-C", "rule-bind": "WT-B"},
+            ])
+        self.assertIn("冲突", str(ctx.exception))
+        self.assertIn("rule-bind", str(ctx.exception))
+
+        # 3. 只有 rule-bind 有值、组级 bind 全留空 → 组级 bind=all，不误报冲突
+        payloads = eb.curtailment_payloads([
+            {"analysis": "综合2", "name": "R1", "mode": "shutdown", "rule-bind": "WT-B"},
+            {"analysis": "综合2", "name": "R2", "mode": "shutdown", "rule-bind": "WT-C"},
+        ])
+        self.assertEqual(payloads[0]["bind_elements"], "all")
+        self.assertEqual([r["bind_elements"] for r in payloads[0]["rules"]],
+                         ["WT-B", "WT-C"])
+
+    def test_rule_bind_column_reaches_payload_through_workbook(self):
+        """整链：Excel 的 rule-bind 列 → 临时 JSON payload 的 rules[].bind_elements。"""
+        calls = []
+        rows = [
+            _row("curtailment", analysis="综合1", name="R1", bind="WT-A",
+                 rule_bind="WT-B", mode="shutdown"),
+            _row("curtailment", analysis="综合1", name="R2", bind="WT-A", mode="shutdown"),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows,
+                            "synthesis": self._enabled_synthesis("综合1")})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertTrue(report["ok"], report["stopped"] or report["errors"])
+        payload = self._curtailment_calls(calls)[0]["payload"]
+        self.assertEqual(payload["bind_elements"], "WT-A")
+        self.assertEqual(payload["rules"][0]["bind_elements"], "WT-B")
+        self.assertNotIn("bind_elements", payload["rules"][1])
+
+    def test_rule_bind_conflicting_group_bind_blocks_through_workbook(self):
+        """组级 bind 冲突在静态校验阶段就被拦下（不调接口）。"""
+        calls = []
+        rows = [
+            _row("curtailment", analysis="综合1", name="R1", bind="WT-A",
+                 rule_bind="WT-B", mode="shutdown"),
+            _row("curtailment", analysis="综合1", name="R2", bind="WT-C", mode="shutdown"),
+        ]
+        path = _write_book({"site": [SAMPLE_SITE], "curtailment": rows,
+                            "synthesis": self._enabled_synthesis("综合1")})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=self._fake(calls))
+        self.assertFalse(report["ok"])
+        self.assertIn("冲突", " ".join(report["errors"]))
+        self.assertEqual(len(calls), 0, "冲突时不调接口")
+
+
 class TestLargeParkSection(unittest.TestCase):
     """2026-11-10：large-park sheet（大风场）接进 Excel 编排器。
 
