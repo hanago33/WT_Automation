@@ -11,6 +11,9 @@
 6. 既有中断路径与 dry-run 行为（dry-run 只 warn 不拒跑、不写 manifest）。
 7. P1-9 收口回归：归档失败 fail-closed 不覆盖旧 manifest；回滚后 manifest 状态更新
    失败可见（WARN + manifest_status_updated 字段），成功时字段为 true。
+8. 恢复指引判别与 fail-closed 收口：likely_completed=true 不引导回滚；failed step /
+   in_flight 维持回滚指引且 in_flight 不在自动回滚范围（[ALERT] + in_flight_recovery）；
+   初始 manifest 写失败 fail-closed；不可解析旧 manifest 警告+归档；时间字段带时区偏移。
 """
 from __future__ import annotations
 
@@ -708,6 +711,265 @@ class TestExcelBuildCrashRecovery(unittest.TestCase):
 
         persisted = json.loads(Path(payload["report_path"]).read_text(encoding="utf-8"))
         self.assertIs(persisted["manifest_status_updated"], True)
+
+    # ---- P1-1/P1-2/P2-1/P2-3/P2-5：恢复指引判别与 fail-closed 收口 ----
+
+    def _write_manifest(self, out_dir: Path, payload: dict) -> Path:
+        manifest_file = out_dir / "excel_build_manifest.json"
+        manifest_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                                 encoding="utf-8")
+        return manifest_file
+
+    def test_14_likely_completed_running_manifest_hints_no_rollback(self):
+        """P1-1 测试 1：steps 全部 ok + in_flight=None 的 running manifest →
+        重跑被拦，hint 含「不要回滚/确认成功」且 likely_completed=true；实验不执行 rollback。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        manifest_file = self._write_manifest(out_dir, {
+            "status": "running",
+            "run_id": "done_0014",
+            "started_at": "2026-11-13T15:00:00",
+            "mode": "apply",
+            "db": "MUPLocalDb_x_verify",
+            "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": [
+                {"sheet": "project", "status": "ok"},
+                {"sheet": "site", "status": "ok"},
+                {"sheet": "terrain", "status": "ok"},
+            ],
+            "rollback_plan": [],
+            "rollback_gaps": [],
+            "file_journals": [],
+            "in_flight": None,
+        })
+        original_text = manifest_file.read_text(encoding="utf-8")
+
+        def _unreachable_runner(*args, **kwargs):
+            raise AssertionError("likely_completed 判别仍必须 fail-closed，不调任何接口")
+
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=_unreachable_runner)
+
+        self.assertFalse(report["ok"])
+        stale = report["stale_manifest"]
+        self.assertIs(stale["likely_completed"], True)
+        self.assertTrue(stale["likely_completed_reason"])
+        # hint 含「不要回滚/确认成功」，且不含「确认后加 --apply」的回滚引导
+        for phrase in ("不要回滚", "确认成功", "dry-run"):
+            self.assertIn(phrase, stale["recovery_hint"])
+        self.assertIn("不要回滚", report["stopped"])
+        self.assertIn("确认成功", report["stopped"])
+        self.assertNotIn("确认后加", stale["recovery_hint"])
+        self.assertNotIn("确认后加", report["stopped"])
+
+        # 实验：未执行任何回滚——旧 manifest 原样在场、磁盘未被改动
+        self.assertEqual(manifest_file.read_text(encoding="utf-8"), original_text)
+        self.assertEqual(list(out_dir.glob("excel_build_manifest.*.json")), [])
+
+    def test_15_failed_step_keeps_rollback_hint(self):
+        """P1-1 测试 2a：steps 存在 failed → likely_completed=false，hint 仍引导
+        `--rollback-manifest ... --apply` 回滚。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_manifest(out_dir, {
+            "status": "running",
+            "run_id": "fail_0015",
+            "started_at": "2026-11-13T15:00:00",
+            "mode": "apply",
+            "db": "MUPLocalDb_x_verify",
+            "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": [
+                {"sheet": "project", "status": "ok"},
+                {"sheet": "terrain", "status": "failed"},
+            ],
+            "rollback_plan": [],
+            "rollback_gaps": [],
+            "file_journals": [],
+            "in_flight": None,
+        })
+
+        def _unreachable_runner(*args, **kwargs):
+            raise AssertionError("fail-closed 守卫必须在任何 runner 调用前触发")
+
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=_unreachable_runner)
+
+        self.assertFalse(report["ok"])
+        stale = report["stale_manifest"]
+        self.assertIs(stale["likely_completed"], False)
+        self.assertIn("steps", stale["likely_completed_reason"])
+        for phrase in ("--rollback-manifest", "--apply"):
+            self.assertIn(phrase, stale["recovery_hint"])
+            self.assertIn(phrase, report["stopped"])
+        self.assertNotIn("不要回滚", report["stopped"])
+
+    def test_16_in_flight_call_not_covered_by_auto_rollback(self):
+        """P1-2 测试 2b：in_flight 非空 → hint 含「不在自动回滚范围」与 journal 提示，
+        stale_manifest 带 in_flight_recovery（covered=false）；文本模式补 [ALERT] 一行，
+        JSON 模式 stdout 仍是单一负载。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        journal_path = str(out_dir / "apply" / "terrain-2" / "files_journal-abc.json")
+        self._write_manifest(out_dir, {
+            "status": "running",
+            "run_id": "kill_0016",
+            "started_at": "2026-11-13T15:00:00",
+            "mode": "apply",
+            "db": "MUPLocalDb_x_verify",
+            "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": [{"sheet": "project", "status": "ok"}],
+            "rollback_plan": [],
+            "rollback_gaps": [],
+            "file_journals": [],
+            "in_flight": {
+                "order": 2, "sheet": "terrain", "section": "terrain",
+                "argv": ["python", "mup_terrain_import.py"],
+                "work_dir": str(out_dir / "apply" / "terrain-2"),
+                "file_journal": journal_path,
+            },
+        })
+
+        def _unreachable_runner(*args, **kwargs):
+            raise AssertionError("fail-closed 守卫必须在任何 runner 调用前触发")
+
+        # 1) run_chain 直接调用：hint 与 in_flight_recovery 结构
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=_unreachable_runner)
+        self.assertFalse(report["ok"])
+        stale = report["stale_manifest"]
+        self.assertIs(stale["likely_completed"], False)
+        self.assertIn("不在自动回滚范围", stale["recovery_hint"])
+        self.assertIn("rollback_journal", stale["recovery_hint"])
+        self.assertIn("不在自动回滚范围", report["stopped"])
+        recovery = stale["in_flight_recovery"]
+        self.assertEqual(recovery["work_dir"], str(out_dir / "apply" / "terrain-2"))
+        self.assertEqual(recovery["journal"], journal_path)
+        self.assertIs(recovery["covered"], False)
+        for phrase in ("--rollback-manifest", "--apply"):
+            self.assertIn(phrase, stale["recovery_hint"])
+
+        # 2) main 文本模式：[ALERT] 单独一行
+        buf = StringIO()
+        with redirect_stdout(buf):
+            rc = eb.main(["--excel", str(self.book_path), "--db", "MUPLocalDb_x_verify",
+                          "--apply", "--out-dir", str(out_dir)])
+        self.assertEqual(rc, eb.EXIT_CHAIN)
+        self.assertIn("[ALERT] in_flight 的那次调用不在自动回滚范围", buf.getvalue())
+        self.assertIn(journal_path, buf.getvalue())
+
+        # 3) main JSON 模式：stdout 是单一 JSON，无 [ALERT] 泄漏
+        buf2 = StringIO()
+        with redirect_stdout(buf2):
+            eb.main(["--excel", str(self.book_path), "--db", "MUPLocalDb_x_verify",
+                     "--apply", "--out-dir", str(out_dir), "--json"])
+        payload = json.loads(buf2.getvalue())
+        self.assertIs(payload["stale_manifest"]["in_flight_recovery"]["covered"], False)
+        self.assertNotIn("[ALERT]", buf2.getvalue())
+
+    def test_17_initial_manifest_write_failure_fails_closed(self):
+        """P2-1 测试 3：初始 running manifest 写失败（atomic_write_json 抛错）→
+        ok=False、stopped 含「无法建立运行 manifest，崩溃恢复不可用」+ 异常信息，
+        未调用任何 runner。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        calls = []
+
+        def _recording_runner(script, command, work_dir):
+            calls.append((script, list(command)))
+            return {"exit_code": 0, "ok": True, "message": "ok", "code": "ok", "data": {}}
+
+        with patch.object(eb.mup_file_journal, "atomic_write_json",
+                          side_effect=OSError("mocked: out_dir 只读")):
+            report = eb.run_chain(
+                self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+                query_rows=_fake_rows(1), runner=_recording_runner, sql_runner=_ok_sql)
+
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("无法建立运行 manifest", report["stopped"])
+        self.assertIn("崩溃恢复不可用", report["stopped"])
+        self.assertIn("mocked: out_dir 只读", report["stopped"])
+        self.assertIn(report["stopped"], report["errors"])
+        self.assertEqual(report.get("manifest_write_failure", {}).get("path"),
+                         str(out_dir / "excel_build_manifest.json"))
+        # fail-closed 必须发生在任何接口调用之前
+        self.assertEqual(calls, [])
+
+    def test_18_unparseable_manifest_warns_and_archives(self):
+        """P2-5 测试 4：不可解析旧 manifest → warning 含「不可解析/人工确认」，
+        旧文件被改名归档（不丢弃），新运行正常完成。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        manifest_file = out_dir / "excel_build_manifest.json"
+        garbage = "这不是 JSON {{{ 残缺内容"
+        manifest_file.write_text(garbage, encoding="utf-8")
+
+        calls = []
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1),
+            runner=_rollback_runner(calls, written_sheets=("project", "site", "terrain")),
+            sql_runner=_ok_sql)
+
+        self.assertTrue(report["ok"])
+        warn_match = any("不可解析" in w and "人工确认" in w for w in report["warnings"])
+        self.assertTrue(warn_match, f"warnings 应含不可解析提示: {report['warnings']}")
+
+        # 旧文件被归档（legacy 名，内容逐字保留），新 manifest 是本轮的
+        legacy = list(out_dir.glob("excel_build_manifest.legacy-*.json"))
+        self.assertEqual(len(legacy), 1, "不可解析旧文件必须被改名归档而不是丢弃/覆盖")
+        self.assertEqual(legacy[0].read_text(encoding="utf-8"), garbage)
+        new_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        self.assertEqual(new_data["status"], "completed")
+        self.assertNotEqual(new_data.get("run_id"), "")
+        # 判别结果可从检测函数直接拿到：不可解析 → unparseable 标记；新 completed manifest → None
+        detected_garbage = eb._detect_stale_manifest(legacy[0], "whatever_run_id")
+        self.assertTrue(isinstance(detected_garbage, dict) and detected_garbage.get("unparseable"))
+        self.assertIsNone(eb._detect_stale_manifest(manifest_file, "whatever_run_id"))
+
+    def test_19_time_fields_carry_utc_offset(self):
+        """P2-3 测试 5：started_at/finished_at/rolled_back_at 均带时区偏移。"""
+        out_dir = Path(tempfile.mkdtemp())
+        calls = []
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1),
+            runner=_rollback_runner(calls, written_sheets=("project", "site", "terrain")),
+            sql_runner=_ok_sql)
+        self.assertTrue(report["ok"])
+        for field in ("started_at", "finished_at"):
+            parsed = datetime.fromisoformat(report[field])
+            self.assertIsNotNone(parsed.utcoffset(),
+                                 f"{field}={report[field]!r} 必须带时区偏移")
+
+        # rolled_back_at 同口径
+        sql_file = out_dir / "tz_rb.sql"
+        sql_file.write_text("DELETE FROM T;\n", encoding="utf-8")
+        out_dir2 = Path(tempfile.mkdtemp())
+        manifest_file = self._write_manifest(out_dir2, {
+            "status": "running", "run_id": "tz_0019",
+            "started_at": "2026-11-13T15:00:00", "mode": "apply",
+            "db": "MUPLocalDb_x_verify", "excel": str(self.book_path),
+            "out_dir": str(out_dir2), "steps": [],
+            "rollback_plan": [{"order": 1, "sheet": "project", "section": "project",
+                               "mode": "apply", "db": "MUPLocalDb_x_verify",
+                               "sql_path": str(sql_file), "exists": True,
+                               "interface_ok": True}],
+            "rollback_gaps": [], "file_journals": [], "in_flight": None,
+        })
+        rc = eb._rollback_entry(manifest_file, apply=True, db="MUPLocalDb_x_verify",
+                                sql_runner=lambda db, sql: {"exit_code": 0, "ok": True, "message": "ok"})
+        self.assertEqual(rc, eb.EXIT_OK)
+        updated = json.loads(manifest_file.read_text(encoding="utf-8"))
+        parsed = datetime.fromisoformat(updated["rolled_back_at"])
+        self.assertIsNotNone(parsed.utcoffset(),
+                             f"rolled_back_at={updated['rolled_back_at']!r} 必须带时区偏移")
 
 
 if __name__ == "__main__":
