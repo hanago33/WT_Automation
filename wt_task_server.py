@@ -1220,6 +1220,12 @@ class TaskQueueHandler(BaseHTTPRequestHandler):
             return
         if not self._check_auth():
             return
+        if path == "/api/gate":
+            # 只读：门状态由本地 Launcher 写入 logs/gate_state.json；跨机部署或
+            # 还没跑过门时 available=False（不要把 idle 冒充成"门在等但没进度"）。
+            import wt_gate_state
+            self._send_json({"ok": True, "gate": wt_gate_state.load()})
+            return
         if path == "/api/queue/stats":
             self._send_json(
                 wt_task_queue.get_queue_stats(

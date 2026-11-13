@@ -1,0 +1,229 @@
+# encoding: utf-8
+"""段间完成门的**结构化状态**落盘（只读消费者：队列 API / 外部总控 / 人工排查）。
+
+分工（刻意不新增第三个完成判据）：
+  · 判据唯一实现者 = `mup_completion_watch`（七态）；
+  · `mup_completion.CompletionGate` = 投影壳（七态 → ok/status/reason）；
+  · 本模块 = **只把门的中间态与终态写成一份原子 JSON**，让 UI 之外的控制面
+    （任务队列 `/api/gate`、外部总控、排障脚本）能回答三个问题：
+    在等谁、等了多久、算到几成。
+
+红线：不判据、不放行、不读 vault、不连库、不碰 Tk。写失败一律吞掉——
+状态面坏了不能反过来卡住真正的业务门（判据优先级见 AGENTS/蓝图 §2.3）。
+
+数据形状（字段缺省不写，读取端必须容忍缺字段）::
+
+    {
+      "state": "idle|waiting|passed|failed|cancelled",
+      "stage": "cfd|comprehensive",
+      "status": "waiting|completed|completed_with_gaps|failed|...",
+      "target": {"cfdId": 7} | {"expectedNs": [2, 3]},
+      "progress": {"percent": 42, "timePassed": "12mn 03sec", ...},
+      "evidence": {"casePrefix": "...", "newResults": 3, "missingRequired": [...]},
+      "elapsedSeconds": 742.0,
+      "reason": "",
+      "startedAt": "2026-11-10T10:00:00",
+      "endedAt": null,
+      "updatedAt": "2026-11-10T10:12:22",
+      "source": "wt_gate_state"
+    }
+"""
+import json
+import os
+import tempfile
+from datetime import datetime
+
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(BASE_DIR, "logs", "gate_state.json")
+DEFAULT_SOURCE = "wt_gate_state"
+
+
+def _now_iso():
+    # 毫秒：门状态是 10s 级刷新的等待时间线，秒级会在快速重启时看不出换段
+    return datetime.now().isoformat(timespec="milliseconds")
+
+
+def default_state():
+    """门状态缺省值（未跑过门 / 状态文件缺失时读取端看到的东西）。"""
+    return {
+        "state": "idle",
+        "stage": "",
+        "status": "",
+        "target": {},
+        "progress": {},
+        "evidence": {},
+        "elapsedSeconds": None,
+        "reason": "",
+        "startedAt": None,
+        "endedAt": None,
+        "updatedAt": _now_iso(),
+        "source": DEFAULT_SOURCE,
+    }
+
+
+def load(path=None):
+    """读当前门状态；文件缺失/损坏 → 缺省 idle（`available=False`）。
+
+    `available` 只在本函数附加，不写回文件：它表达"这份状态是不是本机真跑出来的"，
+    跨机部署时服务端读不到门状态文件也不会把 idle 冒充成"门在等但没进度"。
+    """
+    file_path = path or STATE_FILE
+    try:
+        with open(file_path, "r", encoding="utf-8") as file_obj:
+            payload = json.load(file_obj)
+        if isinstance(payload, dict):
+            payload.setdefault("source", DEFAULT_SOURCE)
+            payload["available"] = True
+            return payload
+    except Exception:
+        pass
+    payload = default_state()
+    payload["available"] = False
+    return payload
+
+
+def publish(
+    state=None,
+    stage=None,
+    status=None,
+    reason=None,
+    target=None,
+    progress=None,
+    evidence=None,
+    elapsed_seconds=None,
+    path=None,
+):
+    """原子写门状态（读-改-写合并；只覆盖显式给出的字段）。
+
+    `target/progress/evidence` 属"快照型"字段：给了就整体替换，避免旧综合号或
+    旧百分比在下一段残留。
+    """
+    file_path = path or STATE_FILE
+    payload = load(file_path)
+    payload.pop("available", None)
+    now = _now_iso()
+    previous_state = payload.get("state")
+
+    if state is not None:
+        state_text = str(state)
+        payload["state"] = state_text
+        if state_text == "waiting":
+            if previous_state != "waiting":
+                # 新一次等待：上一段的综合号/百分比/缺件不得残留
+                payload["target"] = {}
+                payload["progress"] = {}
+                payload["evidence"] = {}
+                payload["elapsedSeconds"] = None
+                payload["reason"] = ""
+                payload["status"] = ""
+                payload["startedAt"] = now
+            else:
+                payload["startedAt"] = payload.get("startedAt") or now
+            payload["endedAt"] = None
+        else:
+            payload["endedAt"] = now
+    if stage is not None:
+        payload["stage"] = str(stage)
+    if status is not None:
+        payload["status"] = str(status)
+    if reason is not None:
+        payload["reason"] = str(reason)
+    for key, value in (("target", target), ("progress", progress), ("evidence", evidence)):
+        if value is not None:
+            payload[key] = dict(value)
+    if elapsed_seconds is not None:
+        try:
+            payload["elapsedSeconds"] = round(float(elapsed_seconds), 1)
+        except (TypeError, ValueError):
+            pass
+
+    payload["updatedAt"] = now
+    payload["source"] = DEFAULT_SOURCE
+    try:
+        _atomic_write(file_path, payload)
+    except OSError:
+        # 状态面写失败不得反向卡住业务门（调用方多为门线程回调）
+        payload["available"] = False
+        return payload
+    payload["available"] = True
+    return payload
+
+
+def clear(path=None):
+    """回到 idle（门未在等；例如排队被清空或启动新的运行）。"""
+    payload = default_state()
+    payload["updatedAt"] = _now_iso()
+    try:
+        _atomic_write(path or STATE_FILE, payload)
+    except OSError:
+        payload["available"] = False
+        return payload
+    payload["available"] = True
+    return payload
+
+
+def format_wait_hint(minutes, snapshot=None):
+    """门等待期状态栏文案（纯函数，可单测；UI 每 30s 调一次）。
+
+    `snapshot` = 门 `on_progress` 回调给的那份字典（stage/target/progress/...）。
+    没有百分比时绝不编数字：只报"在等谁 + 等了多久"。
+    """
+    try:
+        waited = max(0, int(minutes or 0))
+    except (TypeError, ValueError):
+        waited = 0
+    text = "⏳ 完成门等待中，已等待 {} 分钟".format(waited)
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    stage = str(snap.get("stage") or snap.get("section") or "").strip().lower()
+    target = snap.get("target") if isinstance(snap.get("target"), dict) else {}
+    progress = snap.get("progress") if isinstance(snap.get("progress"), dict) else {}
+
+    if stage == "cfd":
+        bits = []
+        cfd_id = target.get("cfdId")
+        if cfd_id is not None:
+            bits.append("cfdId={}".format(cfd_id))
+        percent = progress.get("percent")
+        if isinstance(percent, int):
+            bits.append("{}%".format(percent))
+        time_passed = progress.get("timePassed")
+        if time_passed:
+            bits.append("已跑 {}".format(time_passed))
+        detail = "CFD 计算中" + ("，" + "，".join(bits) if bits else "")
+        return text + " · " + detail
+    if stage == "comprehensive":
+        numbers = target.get("expectedNs") or []
+        try:
+            numbers = [int(n) for n in numbers]
+        except (TypeError, ValueError):
+            numbers = []
+        detail = "综合计算中"
+        if numbers:
+            detail += "，综合号={}".format(",".join(str(n) for n in numbers))
+        return text + " · " + detail
+    return text
+
+
+def _atomic_write(file_path, payload):
+    directory = os.path.dirname(file_path) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=directory,
+            prefix="gate_state.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            json.dump(payload, tmp, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, file_path)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
