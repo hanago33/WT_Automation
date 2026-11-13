@@ -23,9 +23,10 @@ import mup_synthesis_import as si
 import mup_weather_import as mw
 
 from tests.test_synthesis_import import (
-    DB_OK, SRC_A, SRC_CC, ReadChannels, TestBuildPlan, TestVerify,
-    _sized_row, _fake_rows, _hex_payload,
+    DB_OK, SRC_A, SRC_CC, ReadChannels, _sized_row, _fake_rows, _hex_payload,
 )
+# 以模块方式引用既有测试类，避免 pytest 把 import 进来的 TestCase 重复收集。
+from tests import test_synthesis_import as _synthesis_tests
 from tests.test_synthesis_import_seed import (
     FakeSeedDb, seed_spec, insert_of, TURBINE_KEYS,
 )
@@ -416,7 +417,7 @@ class TestZoneVerify(unittest.TestCase):
 
 class TestZoneClone(unittest.TestCase):
     def _expectations(self, cpm_rows=None, source_zone_rows=None, extra=None):
-        return TestBuildPlan()._expectations(
+        return _synthesis_tests.TestBuildPlan()._expectations(
             cpm_rows=cpm_rows, source_zone_rows=source_zone_rows,
             extra_rules=extra)
 
@@ -550,7 +551,7 @@ class TestZoneClone(unittest.TestCase):
                              extra=self._zone_rules())
         self.assertTrue(result.ok, result.message)
         plan = result.data["plan_obj"]
-        exp = TestVerify()._verify_expectations(plan)
+        exp = _synthesis_tests.TestVerify()._verify_expectations(plan)
         exp += [("SELECT COUNT(*) FROM dbo.WRAAnalysisWeightingZone WHERE Id=",
                  [["1"]]),
                 ("FROM dbo.WRAAnalysisWeightingZoneClimatologyWeight WHERE Zone_Id=",
