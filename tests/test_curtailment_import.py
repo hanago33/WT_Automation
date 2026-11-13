@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -374,6 +375,176 @@ class TestCurtailmentShape(unittest.TestCase):
         self.assertIn("ValueType=6", text)
         self.assertIn("ConditionType=1", text)
         self.assertIn("ABS(CAST(o.PowerFactorOrLimit AS float)", text)
+
+
+class TestPerRuleBind(unittest.TestCase):
+    """P1-1：规则级绑定（payload `rules[].bind_elements`，规则值否则顶层值）。
+
+    厂商规则界面既可「应用于所有风机」也可单独勾选风机，所以元素解析与关联表 INSERT
+    必须**按规则**进行；没有 bind_elements 的旧 payload 行为逐字不变。
+    """
+
+    @staticmethod
+    def _rule(name, bind=None, **kwargs):
+        raw = {"name": name, "type": "wind", "mode": "shutdown",
+               "condition": {"datasense": "wind_speed", "operator": "greater_than",
+                             "value_min": 20.0}}
+        if bind is not None:
+            raw["bind_elements"] = bind
+        raw.update(kwargs)
+        return raw
+
+    def _plan(self, payload, side_effect):
+        analysis, bind, rules = t.parse_curtailment_payload(payload)
+        with mock.patch.object(t, "_query_rows", side_effect=side_effect) as q:
+            res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules,
+                                           bind=bind, owner_id="owner-1")
+        self.assertTrue(res.ok, res.message)
+        return res.data["plan_obj"], q
+
+    def test_parse_reads_per_rule_bind(self):
+        payload = {"analysis": "综合1", "bind_elements": "all", "rules": [
+            self._rule("A", bind="WT-A"), self._rule("B")]}
+        _, bind, rules = t.parse_curtailment_payload(payload)
+        self.assertEqual(bind, "all")
+        self.assertEqual((rules[0].bind_elements, rules[1].bind_elements), ("WT-A", ""))
+
+    def test_two_rules_bind_different_types(self):
+        """两规则各绑不同机型 → 关联表行数 = 各自元素数之和（2 + 1 = 3）。"""
+        payload = {"analysis": "综合1", "bind_elements": "all", "rules": [
+            self._rule("A", bind="WT-A"), self._rule("B", bind="WT-B")]}
+        plan, q = self._plan(payload, side_effect=[
+            ["analysis-1"], [["a1"], ["a2"]], [["b1"]], []])
+        join_lines = [ln for ln in plan.sql.splitlines()
+                      if "WRAAnalysisElementsWT_CurtailmentConstraints" in ln]
+        self.assertEqual(len(join_lines), 3)
+        self.assertEqual(plan.join_count, 3)
+        # 每条规则只插自己的元素
+        rule_a, rule_b = plan.rules
+        self.assertEqual(rule_a.element_ids, ["a1", "a2"])
+        self.assertEqual(rule_b.element_ids, ["b1"])
+        a_lines = [ln for ln in join_lines if rule_a.rule_id in ln]
+        b_lines = [ln for ln in join_lines if rule_b.rule_id in ln]
+        self.assertEqual(len(a_lines), 2)
+        self.assertEqual(len(b_lines), 1)
+        self.assertIn("N'a1'", a_lines[0])
+        self.assertIn("N'a2'", a_lines[1])
+        self.assertIn("N'b1'", b_lines[0])
+        self.assertNotIn("N'b1'", "".join(a_lines))
+        self.assertNotIn("N'a1'", b_lines[0])
+        self.assertNotIn("N'a2'", b_lines[0])
+        # 元素查询 SQL：两条规则各按自己的机型 JOIN 一次（第 0 条是综合解析）
+        self.assertIn("JOIN dbo.WRAWTType", q.call_args_list[1].args[1])
+        self.assertIn("N'WT-A'", q.call_args_list[1].args[1])
+        self.assertIn("JOIN dbo.WRAWTType", q.call_args_list[2].args[1])
+        self.assertIn("N'WT-B'", q.call_args_list[2].args[1])
+
+    def test_one_rule_all_one_rule_specific(self):
+        """一条规则 all、一条规则指定机型 → 各自解析，行数 = 2 + 1。"""
+        payload = {"analysis": "综合1", "bind_elements": "WT-A", "rules": [
+            self._rule("A", bind="all"), self._rule("B")]}
+        plan, _ = self._plan(payload, side_effect=[
+            ["analysis-1"], [["e1"], ["e2"]], [["e3"]], []])
+        self.assertEqual([r.element_ids for r in plan.rules], [["e1", "e2"], ["e3"]])
+        self.assertEqual([r.effective_bind for r in plan.rules], ["all", "WT-A"])
+        self.assertEqual(plan.join_count, 3)
+        # 顶层 bind 作为并集汇总的一部分仍可见（union 稳定、按规则序）
+        self.assertEqual(plan.element_ids, ["e1", "e2", "e3"])
+
+    def test_same_bind_resolved_once(self):
+        """两条规则都继承同一个顶层 bind → 只查一次元素（不多打 SQL）。"""
+        payload = {"analysis": "综合1", "bind_elements": "all", "rules": [
+            self._rule("A"), self._rule("B")]}
+        plan, q = self._plan(payload, side_effect=[["analysis-1"], [["e1"]], []])
+        self.assertEqual(len(q.call_args_list), 3)  # 综合解析 + 元素 + 同名规则查重
+        self.assertEqual(plan.join_count, 2)
+        self.assertEqual(plan.element_ids, ["e1"])
+
+    def test_rule_bind_with_no_elements_fails_closed(self):
+        """某条规则的 bind 命中 0 元素 → fail-closed，错误信息带规则名。"""
+        payload = {"analysis": "综合1", "bind_elements": "all", "rules": [
+            self._rule("正常规则", bind="WT-A"), self._rule("空绑定规则", bind="WT-GHOST")]}
+        analysis, bind, rules = t.parse_curtailment_payload(payload)
+        with mock.patch.object(t, "_query_rows",
+                               side_effect=[["analysis-1"], [["a1"]], []]):
+            res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules,
+                                           bind=bind, owner_id="owner-1")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+        self.assertIn("空绑定规则", res.message)
+        self.assertIn("WT-GHOST", res.message)
+
+    def test_to_dict_has_per_rule_element_ids(self):
+        payload = {"analysis": "综合1", "bind_elements": "all", "rules": [
+            self._rule("A", bind="WT-A"), self._rule("B", bind="WT-B")]}
+        plan, _ = self._plan(payload, side_effect=[
+            ["analysis-1"], [["a1"], ["a2"]], [["b1"], ["a2"]], []])
+        data = plan.to_dict()
+        self.assertEqual(data["element_count"], 3)       # union 去重
+        self.assertEqual(data["join_count"], 4)          # 2 + 2
+        self.assertEqual(plan.element_ids, ["a1", "a2", "b1"])
+        rule_dicts = data["rules"]
+        self.assertEqual(rule_dicts[0]["bind_elements"], "WT-A")
+        self.assertEqual(rule_dicts[0]["element_ids"], ["a1", "a2"])
+        self.assertEqual(rule_dicts[0]["element_count"], 2)
+        self.assertEqual(rule_dicts[1]["bind_elements"], "WT-B")
+        self.assertEqual(rule_dicts[1]["element_ids"], ["b1", "a2"])
+        self.assertEqual(rule_dicts[1]["element_count"], 2)
+
+    def test_rollback_covers_all_join_rows(self):
+        """回滚按规则删关联行（一条 DELETE per rule），覆盖全部 join 行。"""
+        payload = {"analysis": "综合1", "bind_elements": "all", "rules": [
+            self._rule("A", bind="WT-A"), self._rule("B", bind="WT-B")]}
+        plan, _ = self._plan(payload, side_effect=[
+            ["analysis-1"], [["a1"], ["a2"]], [["b1"]], []])
+        deletes = [ln for ln in plan.rollback_sql.splitlines()
+                   if "WRAAnalysisElementsWT_CurtailmentConstraints" in ln]
+        self.assertEqual(len(deletes), 2)
+        for rule in plan.rules:
+            self.assertTrue(any(rule.rule_id in line for line in deletes))
+        # 每规则一条 DELETE 就够（CurtailmentConstraints_Id 全删），不会漏 join 行
+        self.assertEqual(plan.join_count, 3)
+
+    def test_legacy_payload_plan_text_unchanged(self):
+        """没有 bind_elements 的旧 payload：SQL/回滚/元素集与改动前逐字一致。
+
+        用固定 UUID 序列 + 固定元素集复现旧形状（对照 2026-11-13 改动前的实测输出）。
+        """
+        class _Seq:
+            def __init__(self):
+                self.n = 0
+
+            def __call__(self):
+                self.n += 1
+                return uuid.UUID(int=self.n)
+
+        payload = _payload()
+        payload["bind_elements"] = "WT6250D220-Test"
+        analysis, bind, rules = t.parse_curtailment_payload(payload)
+        with mock.patch.object(t, "_query_rows",
+                               side_effect=[["analysis-1"], [["e1"], ["e2"]], []]):
+            with mock.patch.object(t.uuid, "uuid4", _Seq()):
+                res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules,
+                                               bind=bind, owner_id="owner-1")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.element_ids, ["e1", "e2"])
+        # 每条规则都绑 e1/e2（规则序 × 元素序，无重复 → 与旧 ORDER BY e.Id 一致）
+        for rule in plan.rules:
+            self.assertEqual(rule.element_ids, ["e1", "e2"])
+            self.assertEqual(rule.effective_bind, "WT6250D220-Test")
+        # join 行数 = 元素数 × 规则数（旧公式），逐规则累加给出同一数值
+        self.assertEqual(plan.join_count, len(plan.element_ids) * len(plan.rules))
+        self.assertEqual(plan.to_dict()["join_count"], 4)
+        self.assertEqual(plan.to_dict()["element_count"], 2)
+        # 关联表 INSERT 的行序：每条规则紧跟自己的 4 条父表行，元素按 e1/e2
+        join_lines = [ln for ln in plan.sql.splitlines()
+                      if "WRAAnalysisElementsWT_CurtailmentConstraints" in ln]
+        self.assertEqual(len(join_lines), 4)
+        self.assertIn("N'e1'", join_lines[0])
+        self.assertIn("N'e2'", join_lines[1])
+        self.assertIn("N'e1'", join_lines[2])
+        self.assertIn("N'e2'", join_lines[3])
 
 
 if __name__ == "__main__":

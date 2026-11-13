@@ -991,6 +991,12 @@ class CurtailmentRule:
     # （IL: CreateConditionModel 只在组合节点建 MTDCondition 根）
     logic: str = "none"
     root_condition_id: str = ""
+    # 规则级绑定（P1-1，厂商公众号第 14 期：规则可「应用于所有风机」或单独勾选风机）。
+    # bind_elements 存 payload 原值（""=未给）；effective_bind/element_ids 由
+    # build_curtailment_plan 解析后回填，供 to_dict 与写后校验使用。
+    bind_elements: str = ""
+    effective_bind: str = ""
+    element_ids: list[str] = field(default_factory=list)
 
     def validate(self) -> list[ImportIssue]:
         issues: list[ImportIssue] = []
@@ -1027,12 +1033,20 @@ class CurtailmentPlan:
     rollback_sql: str
     owner_id: Optional[str] = None
 
+    @property
+    def join_count(self) -> int:
+        """规则 × 元素 join 行数：逐规则累加（per-rule bind 下各规则元素集不同）。"""
+        return sum(len(r.element_ids) for r in self.rules)
+
     def to_dict(self) -> dict:
+        # element_ids 是逐规则元素集的并集，按「规则序 × 元素序」首次出现序去重：
+        # 旧 payload（所有规则共用顶层 bind）下它与原来的 SQL ORDER BY 结果逐字一致，
+        # 不重排——uniqueidentifier 的库内排序与字符串排序不同，Python 侧再 sort 会漂移。
         return {
             "analysis_id": self.analysis_id,
             "element_count": len(self.element_ids),
             "rule_count": len(self.rules),
-            "join_count": len(self.element_ids) * len(self.rules),
+            "join_count": self.join_count,
             # 条件行数：单叶子根 1 行；and/or 组合根 + 叶子 2 行
             "condition_row_count": sum(2 if r.root_condition_id else 1 for r in self.rules),
             "rules": [
@@ -1044,7 +1058,11 @@ class CurtailmentPlan:
                  "datasense": r.condition.datasense,
                  "operator": r.condition.operator,
                  "value_min": r.condition.value_min,
-                 "value_max": r.condition.value_max}
+                 "value_max": r.condition.value_max,
+                 # P1-1：per-rule bind 回显（有效值，已按「规则值否则顶层值」解析）
+                 "bind_elements": r.effective_bind,
+                 "element_ids": list(r.element_ids),
+                 "element_count": len(r.element_ids)}
                 for r in self.rules
             ],
         }
@@ -1082,8 +1100,22 @@ def parse_curtailment_payload(payload: dict[str, Any]) -> tuple[str, str, list[C
             new_curve_mode=raw.get("new_curve_mode"),
             logic=str(raw.get("logic") or "none").strip().lower(),
             condition=_parse_condition(raw.get("condition") or {}),
+            bind_elements=str(raw.get("bind_elements") or "").strip(),
         ))
     return analysis, bind, rules
+
+
+def _effective_bind(rule: CurtailmentRule, plan_bind: str) -> str:
+    """规则的有效 bind：规则自己的非空值优先，否则沿用顶层（计划级）bind。
+
+    顶层 bind 在 parse_curtailment_payload 里已把缺省落成 "all"，所以这里空串只会来自
+    「调用方直接构造 CurtailmentRule」的场景，按写者同口径兜成 all。
+    """
+    rule_bind = str(rule.bind_elements or "").strip()
+    if rule_bind:
+        return rule_bind
+    plan_bind = str(plan_bind or "").strip()
+    return plan_bind or "all"
 
 
 def _resolve_elements(db: str, analysis_id: str, bind: str) -> list[str]:
@@ -1099,6 +1131,23 @@ def _resolve_elements(db: str, analysis_id: str, bind: str) -> list[str]:
     return [r[0] for r in rows if r and r[0]]
 
 
+def _resolve_rule_elements(db: str, analysis_id: str, rules: list[CurtailmentRule],
+                           bind: str) -> None:
+    """逐规则解析风机元素（P1-1），结果回填到每条规则的 effective_bind / element_ids。
+
+    同一次调用里同一 bind 只查一次库（两条规则都写 `all` 时不多打一条 SQL），但每条规则
+    各自持有自己的元素列表——INSERT 按规则发，同一元素被多条规则绑定时各插一行。
+    """
+    cache: dict[str, list[str]] = {}
+    for rule in rules:
+        rule.effective_bind = _effective_bind(rule, bind)
+        key = ("all" if rule.effective_bind.lower() == "all"
+               else rule.effective_bind)
+        if key not in cache:
+            cache[key] = _resolve_elements(db, analysis_id, rule.effective_bind)
+        rule.element_ids = list(cache[key])
+
+
 def _resolve_analysis(db: str, selector: str) -> tuple[Optional[str], str]:
     """按 Id 或名称解析 WRAAnalysis（名称走 _sql_text，避免 GBK 改写）。
 
@@ -1112,6 +1161,23 @@ def _resolve_analysis(db: str, selector: str) -> tuple[Optional[str], str]:
     if rows and rows[0]:
         return rows[0][0], ""
     return None, "综合不存在（按 Id 与名称均未命中）: " + selector
+
+
+def _union_element_ids(rules: list[CurtailmentRule]) -> list[str]:
+    """逐规则元素集的并集，按「规则序 × 元素序」首次出现序去重（稳定，不重排）。
+
+    旧 payload（所有规则共用顶层 bind）下每条规则的元素集相同，这里得到的就是原来那条
+    `SELECT ... ORDER BY e.Id` 的顺序——计划摘要逐字不变。uniqueidentifier 的库内排序
+    与字符串排序不同，所以这里刻意不 sort，保持写者/库给的原序。
+    """
+    union: list[str] = []
+    seen: set[str] = set()
+    for rule in rules:
+        for element_id in rule.element_ids:
+            if element_id not in seen:
+                seen.add(element_id)
+                union.append(element_id)
+    return union
 
 
 def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
@@ -1133,10 +1199,18 @@ def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
     analysis_id, err = _resolve_analysis(db, analysis)
     if not analysis_id:
         return ImportResult(False, ImportCode.DB_GUARD, err)
-    elements = _resolve_elements(db, analysis_id, bind)
-    if not elements:
+    # P1-1：元素解析改为**逐规则**（规则值否则顶层 bind）。旧 payload 里所有规则都没有
+    # bind_elements ⇒ 每条规则的有效 bind 都是顶层值 ⇒ 缓存只查一次库、各规则元素集相同，
+    # 计划文本与旧实现逐字一致。
+    _resolve_rule_elements(db, analysis_id, rules, bind)
+    empty = [r for r in rules if not r.element_ids]
+    if empty:
+        # fail-closed：任一规则的 bind 命中 0 个元素就整批停（漏绑一条规则的后果是
+        # 该规则在 GUI 里不生效，静默放过比报错更贵）。错误信息带规则名。
         return ImportResult(False, ImportCode.DB_GUARD,
-                            "综合下没有可绑定的风机元素（bind=%s）" % bind)
+                            "综合下没有可绑定的风机元素（%s）" % "；".join(
+                                "规则「%s」bind=%s" % (r.name, r.effective_bind)
+                                for r in empty))
 
     existing = _query_rows(
         db, "SELECT TOP 1 Name FROM dbo.CurtailmentConstraints WHERE WRAAnalysis_Id=%s "
@@ -1199,7 +1273,7 @@ def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
             f"{_sql_literal(rule.operation_mode_id)},"
             f"{_sql_literal(DISC_CURTAILMENT_CONSTRAINT)},{_sql_literal(analysis_id)},"
             f"{_sql_literal(resolved_owner)},SYSDATETIME(),{_sql_literal(resolved_owner)},2);")
-        for element_id in elements:
+        for element_id in rule.element_ids:
             stmts.append(
                 "INSERT INTO dbo.WRAAnalysisElementsWT_CurtailmentConstraints "
                 "(WRAAnalysisElements_Id,CurtailmentConstraints_Id) VALUES ("
@@ -1227,7 +1301,8 @@ def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
     rollback = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
                 + "\n".join(deletes) + "\nCOMMIT;\n")
 
-    plan = CurtailmentPlan(analysis_id=analysis_id, element_ids=elements, rules=rules,
+    plan = CurtailmentPlan(analysis_id=analysis_id,
+                           element_ids=_union_element_ids(rules), rules=rules,
                            sql=sql, rollback_sql=rollback, owner_id=resolved_owner)
     return ImportResult(True, ImportCode.OK, "限功率规则写入计划已生成",
                         data={"plan": plan.to_dict(), "plan_obj": plan})
@@ -1303,12 +1378,14 @@ def _verify_curtailment(db: str, plan: CurtailmentPlan) -> ImportResult:
         return ImportResult(False, ImportCode.VERIFY, f"写后校验查询失败: {exc}")
 
     expected = [rule_count, len(condition_ids), rule_count,
-                len(plan.element_ids) * rule_count] + [1] * len(checks)
+                plan.join_count] + [1] * len(checks)
     if got != expected:
         return ImportResult(False, ImportCode.VERIFY,
                             f"写后校验不一致: got={got[:6]} expected={expected[:6]}")
     return ImportResult(True, ImportCode.OK, "写后校验通过",
-                        data={"counts": expected[:4], "check_count": len(checks)})
+                        data={"counts": expected[:4], "check_count": len(checks),
+                              "join_count": plan.join_count,
+                              "element_count": len(plan.element_ids)})
 
 
 def apply_curtailment_plan(db: str, plan: CurtailmentPlan, allow_prod: bool = False
@@ -1418,7 +1495,8 @@ def _build_curtailment_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="风机限功率规则写入（P1，综合作用域：CurtailmentConstraints + Conditions）")
     p.add_argument("--curtailment-json", required=True,
-                   help="规则 JSON（analysis / bind_elements / rules）")
+                   help="规则 JSON（analysis / bind_elements / rules[]；rules[].bind_elements "
+                        "可选，逐规则覆盖顶层 bind_elements）")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true",
@@ -1457,9 +1535,10 @@ def main_curtailment(argv: Optional[list[str]] = None) -> int:
             for idx, rule in enumerate(plan.get("rules") or [], start=1):
                 shape = ("and/or-root+leaf" if rule.get("condition_root_id")
                          else "leaf-root")
-                print("  rule%d mode=%s logic=%s shape=%s" % (
+                print("  rule%d mode=%s logic=%s shape=%s bind=%s elements=%s" % (
                     idx, rule.get("mode_name") or rule.get("mode"),
-                    rule.get("logic"), shape))
+                    rule.get("logic"), shape,
+                    rule.get("bind_elements"), rule.get("element_count")))
         if result.data.get("verify"):
             print("  verify=" + json.dumps(result.data["verify"], ensure_ascii=False))
         for issue in result.issues:
