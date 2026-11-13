@@ -314,8 +314,10 @@ def run_e2e_verification(
     report["baseline"]["before"] = {k: list(v) for k, v in baseline_before.items()}
     check(f"2. 写前基线采集完成 (覆盖 {len(baseline_before)} 张表)", len(baseline_before) > 0)
 
-    # 2.5 气象前置检查：样例综合配置引用的气象必须已在目标库存在；缺失则
-    # fail-closed，避免 apply 已写完全链后才在 4.4 断言处失败。
+    # 2.5 参考气象前置检查：synthesis 行的 reference-climatology 必须已在目标库存在；
+    # 缺失则 fail-closed，避免 apply 已写完全链后才在 4.4 断言处失败。
+    # 范围仅限参考气象；element-climatology（塔=气象名|Id）仍由综合写者 plan 阶段校验，
+    # 不在本检查内，勿把本步宣称为“全部气象依赖已预检”。
     try:
         wb_tables, _wb_warnings, _wb_base_dirs = meb.parse_workbook(excel_path)
     except Exception as exc:
@@ -340,17 +342,17 @@ def run_e2e_verification(
         ]
         if missing_clims:
             msg = (
-                "目标库缺少样例综合配置依赖的气象对象: "
+                "目标库缺少样例综合配置的参考气象: "
                 + "、".join(missing_clims)
                 + "。该样例依赖目标库已有气象，请换包含该气象的库，或先跑 seed 建气象。"
             )
-            log("  [FAIL] 气象前置检查未通过: " + msg)
+            log("  [FAIL] 参考气象前置检查未通过: " + msg)
             report["stage"] = "climatology_precheck"
             report["error"] = msg
             report["missing_climatologies"] = missing_clims
             return 2, report
     log(
-        "  [OK] 气象前置检查通过 (依赖气象: "
+        "  [OK] 参考气象前置检查通过 (reference-climatology: "
         + (", ".join(ref_clims) if ref_clims else "无")
         + ")"
     )
