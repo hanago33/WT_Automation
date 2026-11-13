@@ -402,6 +402,8 @@ class TestSeedMultiMastVerify(unittest.TestCase):
                 return default_temporal if temporal_rows is None else temporal_rows
             if s.startswith("SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id="):
                 return [["1"]]
+            if s.startswith("SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections"):
+                return [[i] for i in getattr(plan, "extreme_wind_ignore_cfd_ids", [])]
             if "SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs r" in s:
                 return [[str(plan.cfd_count)]]
             if "SELECT COUNT(*) FROM dbo.WRAAnalysisElements e WHERE" in s:

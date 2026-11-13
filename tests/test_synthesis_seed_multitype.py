@@ -366,6 +366,8 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
             if "LargeParkParameters_Z0" in s:
                 return [[str(spec.large_park_z0), si.DEFAULT_LARGE_PARK_NAME, "NULL",
                          "100", "100"]]
+            if s.startswith("SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections"):
+                return [[i] for i in getattr(plan, "extreme_wind_ignore_cfd_ids", [])]
             if s.startswith("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id"):
                 return [["0", "NULL"]]
             return [["1"]]
