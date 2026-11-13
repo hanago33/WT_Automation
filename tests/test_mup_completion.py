@@ -143,6 +143,49 @@ class SynthesisGateTests(unittest.TestCase):
         self.assertEqual(r["status"], "completed")
         self.assertEqual(r["expectedNs"], [1, 2])
 
+    def test_computation_state_vocabulary(self):
+        """状态词表：取消优先于失败；齐套优先于任何 DB 残留；没产物=设置中。"""
+        state = m.CompletionGate._computation_state
+        self.assertEqual(state("cancelled"), "cancelled")
+        self.assertEqual(state("waiting", 0, "1000#Cancelled"), "cancelled")
+        self.assertEqual(state("completed", 0, "1000#Cancelled"), "completed")
+        self.assertEqual(state("timeout"), "failed")
+        self.assertEqual(state("waiting", 2), "computing")
+        self.assertEqual(state("waiting", 0), "setting")
+
+    def test_comprehensive_progress_is_case_level(self):
+        """综合进度只有号级（casesDone/casesTotal/phase）：MUP 不落百分比，门里不许编。"""
+        state = {m.SYNTHESIS_DIR: dict(full_syn(n=1), **full_syn(n=2))}
+        seen = []
+        gate, clk = self._gate(state, timeout_seconds=6.0,
+                               on_progress=seen.append, progress_interval=0.0)
+        r = gate.wait_comprehensive("SiteA", send_wall=1999.0, expected_ns=[1, 2, 3])
+        self.assertFalse(r["ok"])
+        self.assertTrue(seen)
+        last = seen[-1]["progress"]
+        self.assertEqual(last["casesTotal"], 3)
+        self.assertEqual(last["casesDone"], 2)
+        self.assertEqual(last["phase"], "running")
+        self.assertNotIn("percent", last)
+        # 对外状态词表：齐套=completed；还没出料的号=setting（不得冒充已完成）
+        first = seen[0]["progress"]
+        self.assertEqual(first["states"]["1"], "completed")
+        self.assertEqual(first["states"]["2"], "completed")
+        self.assertIn(first["states"]["3"], ("setting", "computing"))
+        # 门到点未齐套 → 该号对外状态必须是 failed（不是"计算中"糊过去）
+        self.assertEqual(last["states"]["3"], "failed")
+
+    def test_comprehensive_progress_not_started_without_fresh_family(self):
+        """一个新鲜族都没有 → not_started（不能用"在等"冒充"已起算"）。"""
+        seen = []
+        gate, clk = self._gate({m.SYNTHESIS_DIR: {}}, timeout_seconds=4.0,
+                               on_progress=seen.append, progress_interval=0.0)
+        gate.wait_comprehensive("SiteA", send_wall=1999.0, expected_ns=[1])
+        last = seen[-1]["progress"]
+        self.assertEqual(last["casesTotal"], 1)
+        self.assertEqual(last["casesDone"], 0)
+        self.assertEqual(last["phase"], "not_started")
+
     def test_comprehensive_auto_discovers_site(self):
         """site 缺省 → 从 SYNTHESIS_FILES 命名族自动发现站点并保留原大小写。"""
         gate, clk = self._gate({m.SYNTHESIS_DIR: full_syn(site="SiteB")})

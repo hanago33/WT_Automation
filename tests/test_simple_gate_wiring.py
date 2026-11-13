@@ -15,6 +15,9 @@ import os
 import queue
 import sys
 import tempfile
+import time
+
+import pytest
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_DIR not in sys.path:
@@ -423,3 +426,23 @@ def _stub_completion():
         parse_logout_id=mup_completion.parse_logout_id,
     )
     return stub
+
+
+def test_cfd_id_discovery_uses_cancellable_gate_sleep(tmp_path):
+    """发现窗口必须走 _simple_gate_sleep：裸 time.sleep 会吞掉「停止排队」最长 600s，
+    也刷不出等待文案（2026-11-10 复核 P2 收尾）。
+
+    旧实现下本用例会走完 0.05s 截止窗口返回 []，断言失败而不是挂住 600s。
+    """
+    vault = str(tmp_path / "vault")
+    os.makedirs(os.path.join(vault, "BIN"))
+    app = object.__new__(WT_Launcher.LauncherApp)
+    app._simple_gate_cancel = False
+    app._GATE_ID_DISCOVERY_SECONDS = 0.05
+
+    def _stop(_seconds):
+        raise WT_Launcher._SimpleGateCancelled()
+
+    app._simple_gate_sleep = _stop
+    with pytest.raises(WT_Launcher._SimpleGateCancelled):
+        app._simple_wait_new_cfd_ids(vault, {}, time.time(), 1)
