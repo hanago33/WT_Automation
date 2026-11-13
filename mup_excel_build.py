@@ -2660,7 +2660,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     if apply and sheet in FILE_JOURNAL_SHEETS:
                         # P0-3：写盘 journal 由编排器派生（写者不再自行收口），链尾按
                         # 整条链的成败统一 mark_completed / rollback。
-                        call_journal = work_dir / mup_file_journal.DEFAULT_JOURNAL_NAME
+                        # run 隔离：同一 --out-dir 复跑不得复用上一轮 journal
+                        # （completed 记录会拒绝追加，或把旧撤销面带进本轮回滚）。
+                        call_journal = work_dir / "files_journal-{}.json".format(
+                            run_id or uuid.uuid4().hex[:8])
                         argv_full += ["--file-journal", str(call_journal)]
                     argv_full.append("--json")
                     if apply:
@@ -2920,6 +2923,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     # 回滚结果结构化写入 rollback_summary；失败时 _finalize_file_journals 对未撤销的
     # journal 一律 ok=false（不再用 ok=True+skipped 粉饰）。
     rollback_summary: Optional[dict] = None
+    journal_finalize_failed = False
     if apply and not ok:
         rollback_summary = _auto_rollback_chain(
             {"mode": mode, "db": db, "rollback_plan": rollback_plan,
@@ -2934,14 +2938,17 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         # 成功链但 journal 收口失败：产物已写对，不做破坏性回滚；但顶层必须报
         # ok=false，否则后续误回滚会把本次成功交付当失败产物删掉。
         ok = False
+        journal_finalize_failed = True
         stopped = stopped or "成功链的文件 journal 收口失败（见 file_journals）"
         warnings.append(
-            "[journal] 收口失败：成功产物未封存，后续误回滚可能删除；见 file_journals")
+            "[journal] 收口失败：成功产物未封存。不要对本次 manifest 直接执行 "
+            "--rollback-manifest（会删除已交付产物）；先人工核对 file_journals")
     result = {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
               # P0-1：本次运行的一次性 id（export-result journal 的文件名后缀）。
               "run_id": run_id,
               "errors": [], "warnings": warnings, "steps": steps,
               "stopped": stopped, "interrupted": interrupted,
+              "journal_finalize_failed": journal_finalize_failed,
               # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
               "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps,
               "file_journals": journal_report}

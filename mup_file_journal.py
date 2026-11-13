@@ -31,9 +31,10 @@ DB 写入有 `rollback.sql`，文件写入过去没有撤销面：写后校验�
   `rollback(from_index=N)` 只撤本次调用新增的条目（N = 调用前的 `len(entries)`）。
   共享 journal 只保证**串行**生产者安全；并发写请让每个 run 用独立 journal
   （`FileJournal` 不加文件锁，`_flush` 全量覆盖）。
-* overwrite 备份默认落在 `<journal 同目录>/backups/`（写者可显式指定
-  `<root>/.mup_file_journal_backups`）。它是回滚还原所需的正常产物，成功
-  `mark_completed()` 后由调用方/运维清理；不属于孤儿文件。
+* overwrite 备份默认落在写者声明 root 下的 `.mup_file_journal_backups/`
+  （`record_replace(backup_dir=...)` 可显式指定；weather 即 `vault_root` 下同名目录）。
+  它是回滚还原所需的正常产物，成功 `mark_completed()` 后由调用方/运维清理；
+  不属于孤儿文件。
 """
 from __future__ import annotations
 
