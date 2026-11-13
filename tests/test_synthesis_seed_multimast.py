@@ -215,12 +215,70 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         self.assertTrue(any("FROM dbo.ClimatologyHeights h" in c for c in fake.calls))
 
     def test_element_use_turbulence_overrides_auto_detection(self):
+        """显式覆盖自动判定：M1=false（有 TI 也不用）、M2=true（有 TI 才放行）。"""
         spec = two_mast_spec(element_use_turbulence=["M1=false", "M2=true"])
-        result, _ = build_two_mast(spec)
+        db = TwoMastSeedDb(ti={"M1": True, "M2": True})
+        result, _ = build_two_mast(spec, db=db)
         self.assertTrue(result.ok, result.message)
         cc = _cc_by_element(result.data["plan_obj"].sql)
         self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
         self.assertEqual(cc["EL-M2"]["UseTurbulence"], "1")
+
+    def test_explicit_true_without_ti_fails_closed(self):
+        """M2 无 TI/TISD，显式 true -> fail-closed（问答第10期硬门）。"""
+        spec = two_mast_spec(element_use_turbulence=["M2=true"])
+        result, _ = build_two_mast(spec)
+        self.assertFalse(result.ok)
+        self.assertIn("显式要求 UseTurbulence=1", result.message)
+        self.assertIn("M2_2020", result.message)
+        self.assertIn("125.0", result.message)
+        self.assertIn("问答第10期", result.message)
+        self.assertIn("TI/TISD", result.message)
+        self.assertIn("mup_weather_import.py", result.message)
+        self.assertIn("--element-use-turbulence M2=false", result.message)
+        self.assertIn("fail-closed", result.message)
+
+    def test_explicit_true_with_ti_writes_one(self):
+        """M1 有 TI/TISD，显式 true -> 1（硬门放行）。"""
+        spec = two_mast_spec(element_use_turbulence=["M1=true"])
+        result, _ = build_two_mast(spec)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "1")
+
+    def test_explicit_false_with_ti_stays_zero(self):
+        """M1 有 TI/TISD，显式 false -> 0（显式 false 永远允许）。"""
+        spec = two_mast_spec(element_use_turbulence=["M1=false"])
+        result, _ = build_two_mast(spec)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
+
+    def test_use_turbulence_flag_true_without_ti_fails_closed(self):
+        """--use-turbulence 1（参考行显式 true）无 TI -> fail-closed。"""
+        db = TwoMastSeedDb(ti={"M1": False, "M2": False})
+        spec = two_mast_spec(use_turbulence=True)
+        result, _ = build_two_mast(spec, db=db)
+        self.assertFalse(result.ok)
+        self.assertIn("显式要求 UseTurbulence=1", result.message)
+        self.assertIn("testMESO", result.message)
+        self.assertIn("80.0", result.message)
+        self.assertIn("问答第10期", result.message)
+
+    def test_use_turbulence_flag_true_with_ti_writes_one(self):
+        db = TwoMastSeedDb(ti={"M1": True, "M2": False})
+        spec = two_mast_spec(use_turbulence=True)
+        result, _ = build_two_mast(spec, db=db)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "1")
+
+    def test_explicit_true_tolerates_explicit_false_on_other_tower(self):
+        """同一次调用：参考塔显式 true + 从属塔显式 false，各自独立判定。"""
+        spec = two_mast_spec(element_use_turbulence=["M2=false"],
+                             use_turbulence=True)
+        result, _ = build_two_mast(spec)
+        self.assertTrue(result.ok, result.message)
 
     def test_use_turbulence_flag_only_touches_reference_row(self):
         """--use-turbulence 对参考行优先级最高，但不改写从属塔的自动判定。"""
@@ -262,19 +320,29 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         self.assertEqual(result.code, mw.ImportCode.INPUT)
         self.assertIn("--temporal-element", result.message)
 
-    def test_temporal_element_writes_one_link_per_selected_tower(self):
+    def test_temporal_element_excluding_reference_tower_fails_closed(self):
+        """参考塔被排除 -> fail-closed（问答第03期问题3：第一座塔默认参与时序合成）。"""
         spec = two_mast_spec(compute_temporal=True, temporal_element=["M2"])
+        result, _ = build_two_mast(spec)
+        self.assertFalse(result.ok)
+        self.assertIn("temporal 参与塔必须包含参考塔 M1", result.message)
+        self.assertIn("M2", result.message)
+        self.assertIn("问答第03期", result.message)
+        self.assertIn("fail-closed", result.message)
+
+    def test_temporal_element_writes_one_link_per_selected_tower(self):
+        spec = two_mast_spec(compute_temporal=True, temporal_element=["M1", "M2"])
         result, _ = build_two_mast(spec)
         self.assertTrue(result.ok, result.message)
         plan = result.data["plan_obj"]
         cc = _cc_by_element(plan.sql)
         rows = insert_of(plan.sql, "WRAAnalysis_TemporalClimatology")
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(_unlit(rows[0]["WRAAnalysisClimatologyConfiguration_Id"]),
-                         _unlit(cc["EL-M2"]["Id"]))
-        self.assertEqual(plan.temporal_config_ids, [_unlit(cc["EL-M2"]["Id"])])
+        self.assertEqual(len(rows), 2)
+        selected_ids = {_unlit(r["WRAAnalysisClimatologyConfiguration_Id"]) for r in rows}
+        self.assertEqual(selected_ids,
+                         {_unlit(cc["EL-M1"]["Id"]), _unlit(cc["EL-M2"]["Id"])})
         # P2-2：元素→temporal 映射也冻结在 plan 上（不用回解 SQL）
-        self.assertEqual(plan.temporal_element_ids, ["EL-M2"])
+        self.assertEqual(sorted(plan.temporal_element_ids), ["EL-M1", "EL-M2"])
 
     def test_temporal_can_select_both_towers(self):
         spec = two_mast_spec(compute_temporal=True,
@@ -451,7 +519,8 @@ class TestSeedMultiMastVerify(unittest.TestCase):
         return fake_rows
 
     def test_verify_passes_for_two_masts(self):
-        plan = self._plan(compute_temporal=True, temporal_element=["M2"])
+        # temporal 选择必须含参考塔（问答第03期），验证用例改选两塔
+        plan = self._plan(compute_temporal=True, temporal_element=["M1", "M2"])
         with mock.patch.object(si, "_rows", side_effect=self._fake(plan)):
             result = si._verify_seed(DB_OK, plan)
         self.assertTrue(result.ok, result.message)

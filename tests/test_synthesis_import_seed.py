@@ -170,6 +170,8 @@ class FakeSeedDb:
             ("CONVERT(varchar(20), c.ComputationId)", _key_rows()),
             ("FROM dbo.Climatologies WHERE Name=", [[CLIM_ID, "testMESO"]]),
             ("SELECT Meter FROM dbo.ClimatologyHeights", [["80.0"]]),
+            # 默认参考气象在 80m 已有 TI/TISD：--use-turbulence 1 的硬门（问答第10期）放行
+            ("FROM dbo.ClimatologyHeights h", [["1"]]),
             ("SELECT Id, Name FROM dbo.WTType ORDER BY Name", [[WT_ID, "WT-test"]]),
             ("SELECT COUNT(*) FROM dbo.WTType WHERE Id=", [["1"]]),
             ("ISNULL(Certification_Id,'NULL')", [[CERT_ID, DESIGN_ID, POWER_ID, THRUST_ID]]),
