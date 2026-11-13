@@ -15,6 +15,7 @@ from tools.verify_fullchain_e2e import (
     DEFAULT_EXCEL,
     DEFAULT_PARK_GEOJSON,
     generate_gui_spotcheck_md,
+    manual_gate_summary_lines,
     run_e2e_verification,
 )
 
@@ -453,6 +454,7 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
             manifest_file.write_text(json.dumps({"ok": True}), encoding="utf-8")
 
             mock_vault = Path(td) / "vault"
+            mock_vault.mkdir(parents=True, exist_ok=True)
             mock_apply.return_value = (True, {"ok": True}, "apply ok")
             mock_rollback.return_value = (True, {"ok": True}, "rollback ok")
 
@@ -538,6 +540,8 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "out"
             out_dir.mkdir(parents=True, exist_ok=True)
+            vault_dir = Path(td) / "vault"
+            vault_dir.mkdir(parents=True, exist_ok=True)
             # 故意不写 manifest：apply 视为成功但未落盘 manifest。
             mock_apply.return_value = (True, {"ok": True}, "apply ok")
             mock_rollback.return_value = (True, {"ok": True}, "rollback ok")
@@ -582,7 +586,7 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
             exit_code, report = run_e2e_verification(
                 copy_db="MUPLocalDb_e2e_zcode_verify",
                 excel_path=DEFAULT_EXCEL,
-                mup_vault_root=Path(td) / "vault",
+                mup_vault_root=vault_dir,
                 out_dir=out_dir,
                 skip_build=False,
                 replace_copy=True,
@@ -601,13 +605,15 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
     @patch("tools.verify_fullchain_e2e.fingerprint")
     @patch("tools.verify_fullchain_e2e.run_apply")
     @patch("tools.verify_fullchain_e2e.run_cascade_rollback")
+    @patch("tools.verify_fullchain_e2e.count")
     def test_run_e2e_verification_keyboard_interrupt_handles_rollback_and_leftovers(
-        self, mock_rollback, mock_apply, mock_fp, mock_build
+        self, mock_count, mock_rollback, mock_apply, mock_fp, mock_build
     ):
         """测试 P1-3：apply 期间抛 KeyboardInterrupt 时，若 manifest 存在尝试回滚并写报告。"""
         mock_build.return_value = (True, "mock_built")
         mock_fp.return_value = {"Sites": ("1", "100")}
         mock_rollback.return_value = (True, {"ok": True}, "emergency rollback ok")
+        mock_count.return_value = 1
 
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "out"
@@ -635,6 +641,7 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
                 run_e2e_verification(
                     copy_db="MUPLocalDb_e2e_zcode_verify",
                     excel_path=DEFAULT_EXCEL,
+                    mup_vault_root=out_dir,
                     out_dir=out_dir,
                     skip_build=False,
                 )
@@ -861,6 +868,121 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
             mock_run_sql.assert_called_once()
             self.assertIn("DROP DATABASE [MUPLocalDb_e2e_zcode_verify]", mock_run_sql.call_args[0][1])
             self.assertEqual(report["idempotency"]["copy_db_lifecycle"], "dropped")
+
+    @patch("tools.verify_fullchain_e2e.mup_paths.vault_root", return_value="")
+    @patch("tools.verify_fullchain_e2e.build_copy_db")
+    def test_vault_root_default_empty_fails_closed(self, mock_build, _mock_vr):
+        """缺省 vault 根且 mup_paths.vault_root() 返回空 → 任何写操作前 fail-closed。"""
+        logs: list[str] = []
+        with patch("tools.verify_fullchain_e2e.log", side_effect=logs.append):
+            exit_code, report = run_e2e_verification(copy_db="MUPLocalDb_test_verify")
+        self.assertEqual(exit_code, 2)
+        self.assertFalse(report["ok"])
+        self.assertIn("--mup-vault-root", report["error"])
+        self.assertIn("--mup-vault-root", "\n".join(logs))
+        mock_build.assert_not_called()
+
+    @patch("tools.verify_fullchain_e2e.build_copy_db")
+    @patch("tools.verify_fullchain_e2e.run_apply")
+    def test_vault_root_nonexistent_dir_fails_closed(self, mock_apply, mock_build):
+        """显式传入不存在的 vault 根目录 → fail-closed 且未调用 apply。"""
+        with tempfile.TemporaryDirectory() as td:
+            logs: list[str] = []
+            with patch("tools.verify_fullchain_e2e.log", side_effect=logs.append):
+                exit_code, report = run_e2e_verification(
+                    copy_db="MUPLocalDb_test_verify",
+                    mup_vault_root=Path(td) / "no_such_vault",
+                )
+        self.assertEqual(exit_code, 2)
+        self.assertFalse(report["ok"])
+        self.assertIn("--mup-vault-root", report["error"])
+        self.assertIn("--mup-vault-root", "\n".join(logs))
+        mock_apply.assert_not_called()
+        mock_build.assert_not_called()
+
+    @patch("tools.verify_fullchain_e2e.log")
+    @patch("tools.verify_fullchain_e2e.mup_paths.vault_root")
+    @patch("mup_weather_import._query_rows")
+    @patch("tools.verify_fullchain_e2e.count")
+    @patch("tools.verify_fullchain_e2e.run_cascade_rollback")
+    @patch("tools.verify_fullchain_e2e.run_apply")
+    @patch("tools.verify_fullchain_e2e.fingerprint")
+    @patch("tools.verify_fullchain_e2e.build_copy_db")
+    @patch("tools.verify_fullchain_e2e.meb.parse_workbook")
+    def test_climatology_precheck_missing_and_present(
+        self, mock_pw, mock_build, mock_fp, mock_apply, mock_rb,
+        mock_count, mock_query, mock_vr, mock_log,
+    ):
+        """气象缺失 → apply 前 fail-closed 且列出缺失名；气象存在 → 继续执行。"""
+        mock_pw.return_value = (
+            {"synthesis": [{"_row": 2, "reference-climatology": "M1"}]},
+            [],
+            [],
+        )
+        mock_build.return_value = (True, "mock_built")
+        mock_fp.return_value = {tbl: ("0", "0") for tbl in CALC_RESULT_TABLES}
+        mock_apply.return_value = (True, {"ok": True}, "apply ok")
+        mock_rb.return_value = (True, {"ok": True}, "rollback ok")
+
+        with tempfile.TemporaryDirectory() as td:
+            mock_vr.return_value = td
+            out_dir = Path(td) / "out"
+
+            # 缺失：count 对 Climatologies 查询返回 0 → apply 前 fail-closed。
+            mock_count.return_value = 0
+            exit_code, report = run_e2e_verification(
+                copy_db="MUPLocalDb_test_verify", out_dir=out_dir
+            )
+            self.assertEqual(exit_code, 2)
+            self.assertEqual(report["stage"], "climatology_precheck")
+            self.assertIn("M1", report["error"])
+            self.assertIn("先跑 seed 建气象", report["error"])
+            mock_apply.assert_not_called()
+
+            # 存在：count 返回 1 → 继续往下走（后续断言因空查询失败，退出码 1）。
+            mock_count.side_effect = None
+            mock_count.return_value = 1
+            mock_query.return_value = []
+            exit_code, report = run_e2e_verification(
+                copy_db="MUPLocalDb_test_verify", out_dir=out_dir
+            )
+            self.assertEqual(exit_code, 1)
+            self.assertNotEqual(report.get("stage"), "climatology_precheck")
+            mock_apply.assert_called()
+
+    def test_gui_spotcheck_contains_manual_gate_section(self):
+        """抽查清单必须显式列出人工门（export-result 脚本不执行、不得算作通过）。"""
+        with tempfile.TemporaryDirectory() as td:
+            md_path = Path(td) / "gui_spotcheck.md"
+            generate_gui_spotcheck_md(md_path, {"db": "MUPLocalDb_test_verify"})
+            content = md_path.read_text(encoding="utf-8")
+        self.assertIn("人工门（脚本不执行）", content)
+        self.assertIn("export-result", content)
+        self.assertIn("不得把它算作通过", content)
+
+    def test_manual_gate_summary_lines(self):
+        """最终汇总输出的人工门行与 all_assertions_passed 分开。"""
+        self.assertIn("未验证（人工门）: export-result", manual_gate_summary_lines())
+
+        # run_e2e_verification 汇总阶段真实输出人工门行（用最小 mock 走完整流程）。
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with patch("tools.verify_fullchain_e2e.mup_paths.vault_root", return_value=td), \
+                 patch("tools.verify_fullchain_e2e.build_copy_db", return_value=(True, "b")), \
+                 patch("tools.verify_fullchain_e2e.fingerprint", return_value={}), \
+                 patch("tools.verify_fullchain_e2e.meb.parse_workbook", return_value=({"synthesis": []}, [], [])), \
+                 patch("tools.verify_fullchain_e2e.count", return_value=1), \
+                 patch("mup_weather_import._query_rows", return_value=[]), \
+                 patch("tools.verify_fullchain_e2e.run_apply", return_value=(True, {"ok": True}, "ok")), \
+                 patch("tools.verify_fullchain_e2e.run_cascade_rollback", return_value=(True, {"ok": True}, "rb")), \
+                 patch("tools.verify_fullchain_e2e.log") as mock_log:
+                exit_code, report = run_e2e_verification(
+                    copy_db="MUPLocalDb_test_verify", out_dir=out_dir
+                )
+            logged = "\n".join(str(c.args[0]) for c in mock_log.call_args_list if c.args)
+            self.assertIn("未验证（人工门）: export-result", logged)
+            self.assertEqual(report["manual_gates"], ["export-result"])
 
 
 if __name__ == "__main__":

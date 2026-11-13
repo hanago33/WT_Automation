@@ -27,6 +27,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import mup_largepark_import as lp
+import mup_excel_build as meb
+import mup_paths
 import mup_weather_import as mw
 from tools.verify_form_fill_datalayer import (
     CFD_OUTPUTS_NULL_COLUMNS,
@@ -42,12 +44,10 @@ from tools.verify_form_fill_datalayer import (
 DEFAULT_COPY_DB = "MUPLocalDb_e2e_zcode_verify"
 DEFAULT_EXCEL = ROOT / "samples" / "e2e_fullchain_sample.xlsx"
 DEFAULT_PARK_GEOJSON = ROOT / "samples" / "e2e_fullchain_park.geojson"
-DEFAULT_MUP_VAULT_ROOT = Path(
-    r"H:\ProgramData\Meteodyn\MUP\local_liao_be917e43-a15c-4db7-8573-822cecb16f78"
-)
 
 # export-result 只对 Vault 里已有真实 .wrp 的既有工程配置独立样例；全链样例新建的
 # 站点没有计算产物，故意不放导出行，避免伪造产物把该步从 failed 洗成绿灯。
+MANUAL_GATES = ("export-result",)
 
 # 计算侧结果表（不许产生计算产物，写后增量必须为 0）
 CALC_RESULT_TABLES = (
@@ -62,6 +62,37 @@ def count(db: str, sql: str) -> int:
     """执行单个整数计数的 SQL。"""
     rows = mw._query_rows(db, sql)
     return int(rows[0][0]) if rows and rows[0] and rows[0][0] is not None else -1
+
+
+def resolve_mup_vault_root(explicit: Optional[Path]) -> tuple[Optional[Path], str]:
+    """解析 MUP vault 根。不可用返回 (None, 错误文案)。
+
+    显式为 None 时走 mup_paths.vault_root()（唯一解析器）；空串不当成当前目录。
+    """
+    if explicit is not None:
+        raw = str(explicit)
+    else:
+        raw = mup_paths.vault_root() or ""
+    raw = (raw or "").strip()
+    if not raw:
+        return None, (
+            "MUP vault 根不可用 (mup_paths.vault_root() 返回空)。"
+            "请显式指定 --mup-vault-root <MUP 用户工作区根目录>，"
+            '例如 --mup-vault-root "H:\\ProgramData\\Meteodyn\\MUP\\local_<用户>_<GUID>"'
+        )
+    path = Path(raw)
+    if not path.is_dir():
+        return None, (
+            f"MUP vault 根目录不存在: {path}。"
+            "请用 --mup-vault-root <路径> 指向已存在的 MUP 用户工作区根目录 "
+            "(local_<用户>_<GUID>)。"
+        )
+    return path.resolve(), ""
+
+
+def manual_gate_summary_lines() -> list[str]:
+    """最终汇总里的人工门行（脚本不执行、不计入 all_assertions_passed）。"""
+    return [f"未验证（人工门）: {name}" for name in MANUAL_GATES]
 
 
 def generate_gui_spotcheck_md(out_path: Path, data: dict[str, Any]) -> None:
@@ -96,6 +127,14 @@ def generate_gui_spotcheck_md(out_path: Path, data: dict[str, Any]) -> None:
 | 9 | **综合 (Synthesis)** | `{site_name}` → `{case_name}` → 综合评估 | 综合名称 `{synth_name}`，参考气象 `M1`，状态为「未计算」 | 检查综合属性 |
 | 10 | **限功率 (Curtailment)** | `{synth_name}` → 属性/控制策略 | 规则 `Rule_Shutdown`，风速 > 999 m/s 停机，绑定所有风机 | 检查限功率规则列表 |
 | 11 | **大风场尾流 (Large Park)** | `{synth_name}` → 大风场尾流 | 开关启用，场区 `{park_name}`，H=100m，D=220m，多边形覆盖 T01/T02 | 检查场区多边形与参数 |
+
+---
+
+## 人工门（脚本不执行）
+
+- **export-result**：需要 Vault 里已有真实 `.wrp` 计算产物；全链样例新建站点故意不配
+  导出行。本脚本不执行该步骤，**验收结论不得把它算作通过**，需人工对已有计算产物的
+  工程单独验证。
 
 ---
 """
@@ -209,7 +248,7 @@ def run_cascade_rollback(manifest_path: Path, db: str) -> tuple[bool, dict[str, 
 def run_e2e_verification(
     copy_db: str = DEFAULT_COPY_DB,
     excel_path: Path = DEFAULT_EXCEL,
-    mup_vault_root: Path = DEFAULT_MUP_VAULT_ROOT,
+    mup_vault_root: Optional[Path] = None,
     vault_root: Optional[Path] = None,
     out_dir: Optional[Path] = None,
     skip_build: bool = False,
@@ -218,6 +257,12 @@ def run_e2e_verification(
     gui_gate_file: Optional[Path] = None,
 ) -> tuple[int, dict[str, Any]]:
     """核心回归执行流程。返回 (exit_code, full_report)。"""
+    # 0. vault 根 fail-closed：解析失败/目录不存在时在任何写操作之前退出。
+    mup_vault_root, vault_err = resolve_mup_vault_root(mup_vault_root)
+    if vault_err:
+        log("[FAIL] " + vault_err)
+        return 2, {"ok": False, "stage": "vault_root", "error": vault_err}
+
     refusal = guard(copy_db)
     if refusal:
         log("[FAIL] 前置守卫拒绝: " + refusal)
@@ -231,6 +276,7 @@ def run_e2e_verification(
         "ok": False,
         "copy_db": copy_db,
         "excel": str(excel_path),
+        "mup_vault_root": str(mup_vault_root),
         "out_dir": str(out_dir_path),
         "checks": [],
         "steps": {},
@@ -267,6 +313,47 @@ def run_e2e_verification(
     baseline_before = fingerprint(copy_db)
     report["baseline"]["before"] = {k: list(v) for k, v in baseline_before.items()}
     check(f"2. 写前基线采集完成 (覆盖 {len(baseline_before)} 张表)", len(baseline_before) > 0)
+
+    # 2.5 气象前置检查：样例综合配置引用的气象必须已在目标库存在；缺失则
+    # fail-closed，避免 apply 已写完全链后才在 4.4 断言处失败。
+    try:
+        wb_tables, _wb_warnings, _wb_base_dirs = meb.parse_workbook(excel_path)
+    except Exception as exc:
+        msg = f"气象前置检查无法解析样例工作簿 {excel_path}: {exc}"
+        log("  [FAIL] " + msg)
+        report["stage"] = "climatology_precheck"
+        report["error"] = msg
+        return 2, report
+    ref_clims = sorted({
+        str(row["reference-climatology"]).strip()
+        for row in wb_tables.get("synthesis", [])
+        if row.get("reference-climatology")
+    })
+    if ref_clims:
+        missing_clims = [
+            name for name in ref_clims
+            if count(
+                copy_db,
+                "SELECT COUNT(*) FROM dbo.Climatologies WHERE Name='%s';"
+                % name.replace("'", "''"),
+            ) <= 0
+        ]
+        if missing_clims:
+            msg = (
+                "目标库缺少样例综合配置依赖的气象对象: "
+                + "、".join(missing_clims)
+                + "。该样例依赖目标库已有气象，请换包含该气象的库，或先跑 seed 建气象。"
+            )
+            log("  [FAIL] 气象前置检查未通过: " + msg)
+            report["stage"] = "climatology_precheck"
+            report["error"] = msg
+            report["missing_climatologies"] = missing_clims
+            return 2, report
+    log(
+        "  [OK] 气象前置检查通过 (依赖气象: "
+        + (", ".join(ref_clims) if ref_clims else "无")
+        + ")"
+    )
 
     # 3. 执行 Apply
     manifest_path = out_dir_path / "excel_build_manifest.json"
@@ -721,6 +808,9 @@ def run_e2e_verification(
 
     overall_ok = apply_ok and all_assertions_passed and rollback_passed
     report["ok"] = overall_ok
+    report["manual_gates"] = list(MANUAL_GATES)
+    for gate_line in manual_gate_summary_lines():
+        log("  [SUMMARY] " + gate_line + " (需 Vault 已有真实 .wrp；不计入 all_assertions_passed)")
 
     # 7. 幂等性与可重复性声明
     report["idempotency"] = {
@@ -742,7 +832,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="单工作簿全链 E2E 常驻回归")
     parser.add_argument("--copy-db", default=DEFAULT_COPY_DB, help="副本库名（必须以 _verify/_test/_sandbox 结尾）")
     parser.add_argument("--excel", default=str(DEFAULT_EXCEL), help="工作簿路径")
-    parser.add_argument("--mup-vault-root", default=str(DEFAULT_MUP_VAULT_ROOT), help="MUP 用户工作区根目录")
+    parser.add_argument("--mup-vault-root", default=None, help="MUP 用户工作区根目录（缺省用 mup_paths.vault_root() 解析）")
     parser.add_argument("--vault-root", default=None, help="气象沙盒/副本 vault 根目录")
     parser.add_argument("--out-dir", default=None, help="输出目录")
     parser.add_argument("--skip-build", action="store_true", help="跳过建库，复用现有副本库")
@@ -757,7 +847,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         exit_code, report = run_e2e_verification(
             copy_db=args.copy_db,
             excel_path=Path(args.excel).resolve(),
-            mup_vault_root=Path(args.mup_vault_root).resolve(),
+            mup_vault_root=Path(args.mup_vault_root) if args.mup_vault_root else None,
             vault_root=Path(args.vault_root).resolve() if args.vault_root else None,
             out_dir=Path(args.out_dir).resolve() if args.out_dir else None,
             skip_build=args.skip_build,
