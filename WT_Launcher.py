@@ -409,27 +409,47 @@ def validate_imported_flow_payload_or_raise(payload, source_label="导入流程"
     return normalized_payload
 
 
-# 综合数据层「高级映射」输入的解析（2026-11-13 接线写者 seed 多塔/多机型参数）：
-# 键名与 Excel synthesis sheet 的每塔映射列同名，值是 SynthesisSpec 的关键字实参名
+# 综合数据层「高级映射」输入的解析（2026-11-13 接线写者 seed 多塔/多机型参数；
+# 2026-11-13 同日补 P1-5 极风忽略方向与 P1-4 信任系数/权重区）：
+# 键名与 Excel synthesis sheet 的对应列同名，值是 SynthesisSpec 的关键字实参名
 # （构造参数以写者签名为准）。键名白名单、重复键、空段/空项由本解析器 fail-closed；
-# 元素/气象是否存在、高度是否唯一等库内语义仍归写者 spec.validate() 与 build 阶段。
+# 元素/气象是否存在、高度是否唯一、三参数是否同给等库内语义仍归写者
+# spec.validate() 与 build 阶段，Launcher 不复制第二套判定。
 SYNTHESIS_ADVANCED_MAPPING_KEYS = {
     "element-types": "element_type",
     "element-climatology": "element_climatology",
     "element-height": "element_height",
     "element-use-turbulence": "element_use_turbulence",
     "temporal-elements": "temporal_element",
+    "ignore-dirs": "extreme_wind_ignore_dirs",
+    "zone-name": "weighting_zone_name",
+    "zone-weights": "weighting_zone_weights",
+    "zone-elements": "weighting_zone_elements",
 }
+
+# 前 5 个键是 seed-only（写者在克隆路径以 INPUT 拒）；克隆分支必须拒绝它们，
+# 但后 4 个键不是 seed-only：ignore-dirs 在 clone 与源忽略行取并集，weighting
+# 三列在 clone 源无组时可新建一组（源有组时写者 INPUT）。clone 流程不主动询问
+# 这 4 个键，但显式给出时照常转发，语义由写者处理。
+SYNTHESIS_SEED_ONLY_MAPPING_KWARGS = frozenset({
+    "element_type", "element_climatology", "element_height",
+    "element_use_turbulence", "temporal_element",
+})
+# zone-name 是组名（单值字符串），其余键的值是 list[str]；分号只对其余键是分隔符。
+SYNTHESIS_SCALAR_MAPPING_KWARGS = frozenset({"weighting_zone_name"})
 
 
 def parse_synthesis_advanced_mapping(text):
-    """「高级映射」输入 → SynthesisSpec 关键字实参（list[str]，参数名与写者签名一致）。
+    """「高级映射」输入 → SynthesisSpec 关键字实参（参数名与写者签名一致）。
 
     格式（段间 | 分隔，值内多条映射 ; 分隔）：
       element-types=W1=WT_A;W2=WT_B | element-climatology=M1=M1_80m | temporal-elements=W1;W2
+      | ignore-dirs=22.5;45 | zone-name=第一组 | zone-weights=M1=1;M2=0 | zone-elements=WT1;WT2
     整体留空 → {}（全部不传：未填 = 继承写者语义，不为新增参数发明默认值）。
-    拆分后按原文本顺序保留；element-use-turbulence 的 true/false 保留原样文本，
-    由写者解释。空段 / 缺 = / 拆分后空项 / 未知键 / 同一键出现第二次 →
+    拆分后按原文本顺序保留；element-use-turbulence 的 true/false 与 P1-5/P1-4 的
+    方向/权重/元素文本都原样转发，由写者解释（Launcher 不解析数值或做三参数同给判定）。
+    除 zone-name 是单值字符串外，其余键的值为 list[str]；zone-name 的分号不是分隔符
+    （组名按整段原样保留）。空段 / 缺 = / 拆分后空项 / 未知键 / 同一键出现第二次 →
     ValueError（GUI 在 spec.validate() 之前弹出该错误，不进入写库路径）。
     重复键拒绝与写者 _parse_seed_pairs 的「不允许后写覆盖先写」口径一致
     （2026-11-13 P2-1）：Excel 通道同形输入会发两个 flag 由写者拒绝，这里提前同口径拦。
@@ -452,6 +472,12 @@ def parse_synthesis_advanced_mapping(text):
         if spec_key in kwargs:
             raise ValueError("重复的映射键 {!r}（同一键出现第二次即拒，"
                              "不允许后写覆盖先写）".format(key))
+        if spec_key in SYNTHESIS_SCALAR_MAPPING_KWARGS:
+            scalar = value.strip()
+            if not scalar:
+                raise ValueError("映射段值为空（键=值 的值为空）: {!r}".format(segment))
+            kwargs[spec_key] = scalar
+            continue
         items = [item.strip() for item in value.split(";")]
         if any(not item for item in items):
             raise ValueError("映射段含空项（分号分隔后不能为空）: {!r}".format(segment))
@@ -481,38 +507,58 @@ def _parse_synthesis_compute_temporal(text):
 
 def build_synthesis_spec_kwargs(mode, *, clone_from="", reference_climatology="",
                                 reference_element="", height_text="",
-                                mapping_text="", compute_temporal_text=""):
+                                mapping_text="", compute_temporal_text="",
+                                ignore_dirs_text=""):
     """「新建方式 + GUI 输入」→ SynthesisSpec 其余关键字实参（模块级纯函数，2026-11-13 P1-1）。
 
-    mode="clone"（克隆既有综合）：只传 clone_from（可空 = 写者自动选源）；5 个
+    mode="clone"（克隆既有综合）：传 clone_from（可空 = 写者自动选源）；5 个
     每塔映射参数在克隆路径会被写者 spec.validate() 以「只在 --seed 下有效」INPUT
-    拒绝，所以克隆分支不询问、也拒绝转发任何 seed-only 输入（非空即 ValueError）。
-    compute_temporal（非 seed-only）纯函数接受并转发，但 GUI 克隆路径不提问
-    （留空 = 沿用克隆源有效值）。
+    拒绝，所以克隆分支不询问、也拒绝转发任何 seed-only 映射键（非空即 ValueError）。
+    非 seed-only 的映射键（ignore-dirs / zone-name / zone-weights / zone-elements）
+    与 compute_temporal 一样接受并转发，但 GUI 克隆路径不主动询问（留空 = 写者按
+    克隆源语义处理：ignore-dirs 与源忽略行取并集；weighting 三列在源无组时可新建）。
     mode="seed"（表单首建）：传 seed=True、必填 reference_climatology（缺失即
     ValueError）、可选 reference_element 与 height（留空 = 不传，由写者判定：
     参考气象有多个高度且未显式给高度时会 fail-closed 报「--height 必填」，GUI 把
-    写者错误原样展示）、可选 compute_temporal（y/n），再加「高级映射」解析结果。
+    写者错误原样展示）、可选 compute_temporal（y/n）、可选「极风忽略方向」专用
+    提示（文本原样转发），再加「高级映射」解析结果。
     `temporal-elements` 映射需要 compute_temporal 打开：写者会对 seed +
     temporal_elements + 未打开 compute_temporal 报 INPUT（mup_synthesis_import.py
     `if self.seed and self.temporal_elements and not self.compute_temporal`），
     这里提前以同一口径 ValueError，免得 GUI 问了必然被拒的一组输入。
+    `ignore_dirs_text` 与高级映射的 `ignore-dirs` 同时给出 → ValueError（不静默
+    后写覆盖先写）。
     全部格式错误（缺参考气象 / 高度非数值 / 开关非 y/n / 映射段非法）统一
     ValueError，GUI 在 spec.validate() 之前弹 showerror，不进入写库路径。
     """
     compute_temporal = _parse_synthesis_compute_temporal(compute_temporal_text)
+    ignore_dirs_text = (ignore_dirs_text or "").strip()
+    mapping = parse_synthesis_advanced_mapping(mapping_text)
+    if ignore_dirs_text and "extreme_wind_ignore_dirs" in mapping:
+        raise ValueError(
+            "极风忽略方向被指定了两次（「极风忽略方向」提示与高级映射 ignore-dirs），"
+            "请只保留一处")
     if mode == "clone":
         for name, value in (("参考气象", reference_climatology),
                             ("参考塔元素", reference_element),
-                            ("气象高度", height_text),
-                            ("高级映射", mapping_text)):
+                            ("气象高度", height_text)):
             if value and str(value).strip():
                 raise ValueError(
                     "克隆通道不支持{}（这些输入只在 seed（表单首建）下有效）：{!r}".format(
                         name, value))
+        seed_only_keys = [key for key, spec_key in SYNTHESIS_ADVANCED_MAPPING_KEYS.items()
+                          if spec_key in mapping
+                          and spec_key in SYNTHESIS_SEED_ONLY_MAPPING_KWARGS]
+        if seed_only_keys:
+            raise ValueError(
+                "克隆通道不支持高级映射键 {}（这些输入只在 seed（表单首建）下有效）".format(
+                    "、".join(seed_only_keys)))
         kwargs = {"clone_from": (clone_from or "").strip()}
         if compute_temporal is not None:
             kwargs["compute_temporal"] = compute_temporal
+        if ignore_dirs_text:
+            kwargs["extreme_wind_ignore_dirs"] = ignore_dirs_text
+        kwargs.update(mapping)
         return kwargs
     if mode != "seed":
         raise ValueError("未知新建方式 {!r}（只支持 clone / seed）".format(mode))
@@ -530,7 +576,6 @@ def build_synthesis_spec_kwargs(mode, *, clone_from="", reference_climatology=""
             kwargs["height"] = float(height_text)
         except ValueError:
             raise ValueError("气象高度必须是数值（米）: {!r}".format(height_text)) from None
-    mapping = parse_synthesis_advanced_mapping(mapping_text)
     if "temporal_element" in mapping and not compute_temporal:
         raise ValueError(
             "高级映射 temporal-elements 需要同时打开时序合成（上一问回答 y，"
@@ -538,6 +583,8 @@ def build_synthesis_spec_kwargs(mode, *, clone_from="", reference_climatology=""
             "「--temporal-element 只在 --compute-temporal 打开时有效」")
     if compute_temporal is not None:
         kwargs["compute_temporal"] = compute_temporal
+    if ignore_dirs_text:
+        kwargs["extreme_wind_ignore_dirs"] = ignore_dirs_text
     kwargs.update(mapping)
     return kwargs
 
@@ -8812,6 +8859,11 @@ class LauncherApp:
                     ("参考塔元素（名称/Id，可留空）：", "reference_element", ""),
                     ("气象高度（米，可留空；参考气象有多个高度且留空时由写者报错）：",
                      "height_text", ""),
+                    # P1-5 接线：seed 流程的极风输入。写者只在有效
+                    # Global_ComputeExtremeWind=1 时接受非空方向；开关为 0 时由写者
+                    # fail-closed 并在 spec.validate() 之后原样展示错误。
+                    ("极风忽略方向（--extreme-wind-ignore-dirs，逗号/分号；留空=不忽略）：",
+                     "extreme_wind_ignore_dirs_text", ""),
                     ("是否计算时序合成（--compute-temporal，y/N；默认 N）：",
                      "compute_temporal_text", "")):
                 value = simpledialog.askstring(
@@ -8834,12 +8886,15 @@ class LauncherApp:
         mapping_text = ""
         if mode == "2":
             mapping_text = simpledialog.askstring(
-                label, "高级映射（可留空；映射段之间用 | 分隔，只在 seed 下生效）：\n"
+                label, "高级映射（可留空；映射段之间用 | 分隔）：\n"
                        "element-types=W1=WT_A;W2=WT_B\n"
                        "| element-climatology=塔=气象名\n"
                        "| element-height=塔=米\n"
                        "| element-use-turbulence=塔=true 或 false\n"
-                       "| temporal-elements=塔1;塔2（需上面「时序合成」回答 y）",
+                       "| temporal-elements=塔1;塔2（需上面「时序合成」回答 y）\n"
+                       "| ignore-dirs=22.5;45（也可用上面专用提示）\n"
+                       "| zone-name=组名 | zone-weights=塔=权重 | zone-elements=元素1;元素2\n"
+                       "（信任系数三键必须同时给；每塔映射 5 键只在 seed 下生效）",
                 initialvalue="", parent=getattr(self, "root", None))
             if mapping_text is None:
                 return
@@ -8851,7 +8906,8 @@ class LauncherApp:
                 reference_element=seed_inputs.get("reference_element", ""),
                 height_text=seed_inputs.get("height_text", ""),
                 mapping_text=mapping_text,
-                compute_temporal_text=seed_inputs.get("compute_temporal_text", ""))
+                compute_temporal_text=seed_inputs.get("compute_temporal_text", ""),
+                ignore_dirs_text=seed_inputs.get("extreme_wind_ignore_dirs_text", ""))
         except ValueError as exc:
             self._datalayer_dlg("showerror", label,
                                 "输入不合法（不会写库）：\n{}".format(exc))
@@ -8869,8 +8925,15 @@ class LauncherApp:
             return
         mapping_echo = ""
         if spec.seed:
-            echo_rows = ["  {}: {}".format(key, ";".join(spec_kwargs[key]))
-                         for key in spec_kwargs if key in SYNTHESIS_MAPPING_KWARGS]
+            # 映射值多数是 list[str]，zone-name 是单值字符串——回显时区分，
+            # 别把组名按字符拆开（2026-11-13 P1-4 接线）。
+            echo_rows = []
+            for key in spec_kwargs:
+                if key not in SYNTHESIS_MAPPING_KWARGS:
+                    continue
+                value = spec_kwargs[key]
+                echo_rows.append("  {}: {}".format(
+                    key, value if isinstance(value, str) else ";".join(value)))
             if echo_rows:
                 mapping_echo = "\n\n高级映射（传给写者）：\n" + "\n".join(echo_rows)
         if spec.seed:

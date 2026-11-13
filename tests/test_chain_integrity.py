@@ -86,6 +86,28 @@ class TestSampleWorkbookHeaders(unittest.TestCase):
             self.assertEqual(set(known) - set(headers) - exempt, set(),
                              "{} 表头落后于 schema".format(sheet))
 
+    def test_sample_synthesis_carries_new_wiring_columns_empty(self):
+        """P1-5/P1-4 的 4 列已进样例表头且值留空 → argv 不含对应 flag（payload 不变）。"""
+        book = openpyxl.load_workbook(SAMPLE, read_only=True, data_only=True)
+        try:
+            headers = [eb._norm_header(cell) for cell in
+                       next(book["synthesis"].iter_rows(values_only=True))]
+        finally:
+            book.close()
+        new_columns = ("extreme-wind-ignore-dirs", "weighting-zone-name",
+                       "weighting-zone-weights", "weighting-zone-elements")
+        for column in new_columns:
+            self.assertIn(column, headers)
+        tables, warnings, base_dirs = eb.parse_workbook(SAMPLE)
+        self.assertEqual(warnings, [])
+        row = tables["synthesis"][0]
+        for column in new_columns:
+            self.assertIsNone(row[column])
+        argv = eb.build_argv("synthesis", [row], "MUPLocalDb_x_verify", False, "E2E站",
+                             base_dirs, None, None)[0]
+        for column in new_columns:
+            self.assertNotIn("--" + column, argv)
+
     def test_roughness_and_curtailment_switch_are_real_rows(self):
         tables, warnings, base_dirs = eb.parse_workbook(SAMPLE)
         self.assertEqual(warnings, [])
