@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1283,6 +1284,558 @@ class TestVaultExportFivePieceJournal(unittest.TestCase):
             self.assertTrue(report["ok"], report)
             for item in copied:
                 self.assertFalse(Path(item["target"]).exists())
+
+
+# --- P0-1：export-result journal 跨 run 隔离 ---------------------------------
+
+_EXPORT_GUID = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+
+
+def _export_row_values(**kw):
+    values = [None] * len(_HEADERS["export-result"])
+    for key, value in kw.items():
+        values[_HEADERS["export-result"].index(key)] = value
+    return values
+
+
+def _journaled_deliverables(job: dict, tag: str) -> None:
+    """按 build_output_names 的口径写六件交付物；有 journal 时逐条先 record 后写。"""
+    import mup_offline_export as moe
+
+    names = moe.build_output_names(job["name"], int(job["synthesis"]))
+    out = Path(job["output_dir"])
+    out.mkdir(parents=True, exist_ok=True)
+    root = job.get("journal_root") or out
+    journal = fj.FileJournal(job["file_journal"]) if job.get("file_journal") else None
+    outputs = []
+    for role in ("frequency", "turbulence", "production", "synthesis", "iec"):
+        payload = ("%s %s" % (tag, role)).encode("utf-8")
+        target = out / names[role]
+        if journal is not None:
+            journal.record_write(target, owner="offline_export", root=root,
+                                 digest=_digest(payload))
+        target.write_bytes(payload)
+        outputs.append({"role": role, "path": str(target), "name": names[role],
+                        "size": len(payload), "sha256": _digest(payload)})
+    manifest = json.dumps({"generator": "test-fake", "name": job["name"],
+                           "synthesis": int(job["synthesis"]),
+                           "case": job.get("case") or "",
+                           "outputs": outputs}, ensure_ascii=False).encode("utf-8")
+    target = out / names["manifest"]
+    if journal is not None:
+        journal.record_write(target, owner="offline_export", root=root,
+                             digest=_digest(manifest))
+    target.write_bytes(manifest)
+
+
+def _journaled_export_runner(calls, tag="v1", fail=False):
+    def _runner(job):
+        calls.append(dict(job))
+        _journaled_deliverables(job, tag)
+        if fail:
+            return {"ok": False, "exit_code": 5, "code": "export",
+                    "message": "导出失败（桩）"}
+        return {"ok": True, "exit_code": 0, "code": "export", "message": "已生成（桩）"}
+    return _runner
+
+
+def _ok_sql(db, sql):
+    return {"ok": True, "exit_code": 0, "message": ""}
+
+
+class TestExportResultRunIsolation(unittest.TestCase):
+    """P0-1：成功链 journal 收口；同 out-dir 第二次失败不得删上一轮交付物。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def _book(self):
+        row = _export_row_values(case=_EXPORT_GUID, synthesis=2,
+                                 **{"output-dir": str(self.tmp / "case1"),
+                                    "name": "DEMO"})
+        return _write_chain_book({"site": [_SAMPLE_SITE], "export-result": [row]})
+
+    def _run(self, book, runner, out_dir=None):
+        return eb.run_chain(
+            book, "MUPLocalDb_x_verify", apply=True,
+            out_dir=out_dir or (self.tmp / "work"), query_rows=_chain_rows,
+            runner=_chain_runner([]), export_runner=runner,
+            case_resolver=lambda token, vault: (_EXPORT_GUID, "stub"),
+            sql_runner=_ok_sql)
+
+    def _export_journals(self, report):
+        return [item for item in report["file_journals"]
+                if item["exists"] and "export-" in item["journal"]]
+
+    def test_successful_run_completes_export_journal(self):
+        book = self._book()
+        report = self._run(book, _journaled_export_runner([]))
+        self.assertTrue(report["ok"], report["stopped"])
+        journals = self._export_journals(report)
+        self.assertEqual(len(journals), 1, report["file_journals"])
+        self.assertTrue(journals[0].get("completed"), journals[0])
+        path = Path(journals[0]["journal"])
+        self.assertEqual(path.name, "files_journal-%s.json" % report["run_id"])
+        self.assertTrue(fj.FileJournal.load(path).completed,
+                        "成功链必须 mark_completed，否则下一轮会按旧记录误删")
+        self.assertTrue((self.tmp / "case1").is_dir())
+        self.assertTrue(list((self.tmp / "case1").glob("*.txt")))
+
+    def test_second_run_failure_keeps_first_run_deliverables(self):
+        import mup_offline_export as moe
+        book = self._book()
+        first = self._run(book, _journaled_export_runner([]), out_dir=self.tmp / "work1")
+        self.assertTrue(first["ok"], first["stopped"])
+        first_journal = Path(self._export_journals(first)[0]["journal"])
+        names = moe.build_output_names("DEMO", 2)
+        delivered = [self.tmp / "case1" / names[role]
+                     for role in ("frequency", "turbulence", "production",
+                                  "synthesis", "iec", "manifest")]
+        for path in delivered:
+            self.assertTrue(path.is_file(), path)
+
+        second = self._run(book, _journaled_export_runner([], tag="v2", fail=True),
+                           out_dir=self.tmp / "work2")
+        self.assertFalse(second["ok"])
+        second_journals = self._export_journals(second)
+        self.assertEqual(len(second_journals), 1, second["file_journals"])
+        self.assertNotEqual(second_journals[0]["journal"], str(first_journal),
+                            "同一 out-dir 的第二次运行必须用新的 journal 文件名")
+        self.assertTrue(second_journals[0].get("rolled_back"),
+                        second_journals[0])
+        for path in delivered:
+            self.assertTrue(path.is_file(), "上一轮已交付产物不得被本轮回滚删除: %s" % path)
+        self.assertEqual((self.tmp / "case1" / names["frequency"]).read_bytes(),
+                         b"v1 frequency", "本轮覆盖必须按 journal 还原上一轮字节")
+        self.assertTrue(fj.FileJournal.load(first_journal).completed)
+
+    def test_rollback_manifest_skips_completed_run_journal(self):
+        book = self._book()
+        report = self._run(book, _journaled_export_runner([]))
+        self.assertTrue(report["ok"], report["stopped"])
+        import mup_offline_export as moe
+        names = moe.build_output_names("DEMO", 2)
+        delivered = [self.tmp / "case1" / names[role]
+                     for role in ("frequency", "turbulence", "production",
+                                  "synthesis", "iec", "manifest")]
+        result = eb.run_rollback(_dump_report(self.tmp, report), sql_runner=_ok_sql)
+        self.assertTrue(result["ok"], result)
+        export_seg = next(seg for seg in result["segments"]
+                          if seg["sheet"] == "export-result")
+        self.assertTrue(export_seg["file_journal_rollback"].get("completed"))
+        self.assertIn("completed", export_seg["file_journal_rollback"].get("skipped", ""))
+        for path in delivered:
+            self.assertTrue(path.is_file(), "completed journal 必须被跳过: %s" % path)
+
+
+# --- P0-2：中断路径收口 ------------------------------------------------------
+
+class TestChainInterruptJournal(unittest.TestCase):
+    """Ctrl-C 落在接口/导出通道里：journal 必须进报告并按它撤销已写文件。"""
+
+    def test_interrupt_rolls_back_journaled_file_and_reports_it(self):
+        book = _write_chain_book({"site": [_SAMPLE_SITE],
+                                  "weather": [_SAMPLE_WEATHER]})
+
+        def _runner(script, command, work_dir):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            if "weather" in script:
+                journal_path = command[command.index("--file-journal") + 1]
+                journal = fj.FileJournal(journal_path)
+                target = Path(journal_path).parent / "partial.tim"
+                journal.record_create(target, owner="weather",
+                                      root=Path(journal_path).parent,
+                                      digest=_digest(b"PARTIAL"))
+                target.write_bytes(b"PARTIAL")
+                (work_dir / "rollback.sql").write_text(
+                    "-- rollback weather\n", encoding="utf-8")
+                raise KeyboardInterrupt()
+            (work_dir / "rollback.sql").write_text("-- rollback site\n",
+                                                   encoding="utf-8")
+            return {"exit_code": 0, "ok": True, "message": "ok", "code": "ok",
+                    "issues": [], "data": {}}
+
+        report = eb.run_chain(book, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_chain_rows, runner=_runner,
+                              sql_runner=_ok_sql)
+        self.assertTrue(report["interrupted"])
+        item = next(i for i in report["rollback_plan"] if i["sheet"] == "weather")
+        self.assertTrue(item["interrupted"])
+        self.assertTrue(item.get("file_journal"))
+        target = Path(item["file_journal"]).parent / "partial.tim"
+        self.assertFalse(target.exists(), "中断调用已记录的写盘必须按 journal 撤销")
+        journal_item = next(i for i in report["file_journals"]
+                            if i["journal"] == item["file_journal"])
+        self.assertTrue(journal_item.get("rolled_back"), journal_item)
+        self.assertTrue(report["rollback_summary"]["ok"], report["rollback_summary"])
+
+    def test_interrupt_export_journal_rolls_back_written_files(self):
+        out = Path(tempfile.mkdtemp())
+        row = _export_row_values(case=_EXPORT_GUID, synthesis=2,
+                                 **{"output-dir": str(out / "case1"),
+                                    "name": "DEMO"})
+        book = _write_chain_book({"site": [_SAMPLE_SITE], "export-result": [row]})
+
+        def _runner(job):
+            _journaled_deliverables(job, "v1")
+            raise KeyboardInterrupt()
+
+        report = eb.run_chain(
+            book, "MUPLocalDb_x_verify", apply=True, out_dir=out,
+            query_rows=_chain_rows, runner=_chain_runner([]),
+            export_runner=_runner,
+            case_resolver=lambda token, vault: (_EXPORT_GUID, "stub"),
+            sql_runner=_ok_sql)
+        self.assertTrue(report["interrupted"])
+        self.assertTrue(report["rollback_plan"], "中断导出必须留下撤销段")
+        item = next(i for i in report["rollback_plan"]
+                    if i["sheet"] == "export-result")
+        self.assertTrue(item.get("file_journal"), item)
+        self.assertTrue(item.get("no_db_writes"))
+        leftovers = [p for p in (out / "case1").rglob("*") if p.is_file()]
+        self.assertEqual(leftovers, [], "中断导出已记录的文件必须全部撤掉")
+        journal_item = next(i for i in report["file_journals"]
+                            if i["journal"] == item["file_journal"])
+        self.assertTrue(journal_item.get("rolled_back"), journal_item)
+
+
+# --- P1-1：写者已执行 DB 回滚时不得二次执行 rollback.sql --------------------
+
+def _sql_file(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class TestWriterSelfRollbackNotRepeated(unittest.TestCase):
+    def test_run_rollback_skips_sql_already_executed_by_writer(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            target = _write(tmp / "vault" / "a.tif", b"TIF")
+            journal = fj.FileJournal(tmp / "files_journal.json")
+            journal.record_create(target, owner="terrain", root=tmp / "vault",
+                                  digest=_digest(b"TIF"))
+            site_sql = _sql_file(tmp / "site_rollback.sql",
+                                 "-- rollback of site\nDELETE FROM Site;")
+            terrain_sql = _sql_file(
+                tmp / "terrain_rollback.sql",
+                "-- rollback of terrain\nSET XACT_ABORT ON;\nINSERT old rows;\n")
+            report = {"ok": False, "mode": "apply", "db": "MUPLocalDb_x_verify",
+                      "errors": [], "warnings": [], "steps": [],
+                      "stopped": "步骤 terrain 失败",
+                      "rollback_gaps": [],
+                      "rollback_plan": [
+                          {"order": 1, "sheet": "site", "section": "project",
+                           "mode": "apply", "db": "MUPLocalDb_x_verify",
+                           "sql_path": str(site_sql), "exists": True,
+                           "interface_ok": True},
+                          {"order": 2, "sheet": "terrain", "section": "terrain",
+                           "mode": "apply", "db": "MUPLocalDb_x_verify",
+                           "sql_path": str(terrain_sql), "exists": True,
+                           "interface_ok": False,
+                           "sql_already_rolled_back": True,
+                           "db_rollback_ok": True,
+                           "file_journal": str(journal.path)}]}
+            seen = []
+            result = eb.run_rollback(
+                _dump_report(tmp, report),
+                sql_runner=lambda db, sql: (seen.append(sql) or
+                                            {"ok": True, "exit_code": 0,
+                                             "message": ""}))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(seen), 1, "只该执行未自行回滚段落的 SQL")
+            self.assertIn("rollback of site", seen[0])
+            self.assertFalse(any("rollback of terrain" in sql for sql in seen))
+            terrain_seg = next(seg for seg in result["segments"]
+                               if seg["sheet"] == "terrain")
+            self.assertTrue(terrain_seg["sql_already_rolled_back"])
+            self.assertIn("跳过", terrain_seg["sql_skipped"])
+            self.assertFalse(target.exists(), "SQL 跳过不代表文件面可以跳过")
+
+    def test_writer_rollback_failure_is_reported_without_stopping(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            site_sql = _sql_file(tmp / "site_rollback.sql",
+                                 "-- rollback of site\nDELETE FROM Site;")
+            terrain_sql = _sql_file(tmp / "terrain_rollback.sql",
+                                    "-- rollback of terrain\nINSERT old rows;\n")
+            report = {"ok": False, "mode": "apply", "db": "MUPLocalDb_x_verify",
+                      "errors": [], "warnings": [], "steps": [],
+                      "stopped": "步骤 terrain 失败", "rollback_gaps": [],
+                      "rollback_plan": [
+                          {"order": 1, "sheet": "site", "section": "project",
+                           "mode": "apply", "db": "MUPLocalDb_x_verify",
+                           "sql_path": str(site_sql), "exists": True,
+                           "interface_ok": True},
+                          {"order": 2, "sheet": "terrain", "section": "terrain",
+                           "mode": "apply", "db": "MUPLocalDb_x_verify",
+                           "sql_path": str(terrain_sql), "exists": True,
+                           "interface_ok": False,
+                           "sql_already_rolled_back": True,
+                           "db_rollback_ok": False}]}
+            seen = []
+            result = eb.run_rollback(
+                _dump_report(tmp, report),
+                sql_runner=lambda db, sql: (seen.append(sql) or
+                                            {"ok": True, "exit_code": 0,
+                                             "message": ""}))
+            self.assertFalse(result["ok"], "写者回滚失败不得报清理成功")
+            terrain_seg = next(seg for seg in result["segments"]
+                               if seg["sheet"] == "terrain")
+            self.assertEqual(terrain_seg["status"], "writer-rollback-failed")
+            self.assertTrue(any("写者" in err for err in result["errors"]))
+            self.assertEqual(len(seen), 1, "跳过写者段 SQL，但后续段仍须执行")
+            self.assertIn("rollback of site", seen[0])
+
+    def test_chain_keeps_writer_db_rollback_payload_and_skips_repeat(self):
+        seen = []
+
+        def _runner(script, command, work_dir):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            if "terrain" in script:
+                journal_path = command[command.index("--file-journal") + 1]
+                journal = fj.FileJournal(journal_path)
+                target = Path(journal_path).parent / "selfrolled.tif"
+                journal.record_create(target, owner="terrain",
+                                      root=Path(journal_path).parent,
+                                      digest=_digest(b"TIF"))
+                target.write_bytes(b"TIF")
+                (work_dir / "rollback.sql").write_text(
+                    "-- rollback of terrain\nSET XACT_ABORT ON;\nINSERT old rows;\n",
+                    encoding="utf-8")
+                return {"exit_code": 5, "ok": False,
+                        "message": "写后校验失败（桩）", "code": "verify",
+                        "issues": [],
+                        "data": {"db_rollback": {"executed": True, "ok": True,
+                                                 "stdout": "", "stderr": "",
+                                                 "skipped": ""},
+                                 "file_journal": {"ok": True}}}
+            (work_dir / "rollback.sql").write_text(
+                "-- rollback of %s\n" % script, encoding="utf-8")
+            return {"exit_code": 0, "ok": True, "message": "ok", "code": "ok",
+                    "issues": [], "data": {}}
+
+        book = _write_chain_book({"site": [_SAMPLE_SITE],
+                                  "terrain": [_SAMPLE_TERRAIN]})
+        report = eb.run_chain(
+            book, "MUPLocalDb_x_verify", apply=True,
+            out_dir=Path(tempfile.mkdtemp()), query_rows=_chain_rows,
+            runner=_runner,
+            sql_runner=lambda db, sql: (seen.append(sql) or
+                                        {"ok": True, "exit_code": 0,
+                                         "message": ""}))
+        self.assertFalse(report["ok"])
+        item = next(i for i in report["rollback_plan"] if i["sheet"] == "terrain")
+        self.assertTrue(item["sql_already_rolled_back"])
+        terrain_step = next(s for s in report["steps"] if s["sheet"] == "terrain")
+        call = terrain_step["calls"][0]
+        # P2-5/P2-1：写者的 db_rollback / auto_rollback 负载必须原样保留，不再只剩 message。
+        self.assertEqual(call["db_rollback"]["executed"], True)
+        self.assertEqual(call["auto_rollback"]["executed"], True)
+        self.assertFalse(any("rollback of terrain" in sql for sql in seen),
+                         "写者已执行 DB 回滚，链级不得二次执行")
+        self.assertTrue(any("rollback of" in sql and "terrain" not in sql
+                            for sql in seen), "后续段落仍须执行")
+        summary = report["rollback_summary"]
+        self.assertTrue(summary["ok"], summary)
+        terrain_seg = next(seg for seg in summary["segments"]
+                           if seg["sheet"] == "terrain")
+        self.assertTrue(terrain_seg["sql_already_rolled_back"])
+        self.assertFalse((Path(item["file_journal"]).parent
+                          / "selfrolled.tif").exists())
+
+
+# --- P1-2：S7 journal 跨 run 隔离 -------------------------------------------
+
+class TestS7RunIsolation(unittest.TestCase):
+    """S7 默认 journal 按 run 隔离；共享 journal 只撤本次调用新增的条目。"""
+
+    @staticmethod
+    def _vault(tmp: Path, cases: dict) -> Path:
+        vault = tmp / "vault"
+        syn = vault / "SYNTHESIS_FILES"
+        syn.mkdir(parents=True)
+        for n, suffixes in cases.items():
+            for suffix in suffixes:
+                (syn / ("JournalSite_synthesis_%d.%s" % (n, suffix))).write_text(
+                    "payload-%s" % suffix, encoding="utf-8")
+        return vault
+
+    _TABLE = [{"stepMode": "create", "synthesisName": "综合1", "wohler": "1"},
+              {"stepMode": "copy", "synthesisName": "综合2", "wohler": "4"}]
+
+    def test_success_completes_run_isolated_journal(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault = self._vault(tmp, {1: ("wri", "wrp", "wrt")})
+            out = tmp / "04-WT输出"
+            res = export_s7.run_export_s7(
+                site="JournalSite",
+                param_table=[{"stepMode": "create", "synthesisName": "综合1",
+                              "wohler": "1"}],
+                output_dir=str(out), vault_root=str(vault), copy=True)
+            self.assertTrue(res["ok"], res["failure_reason"])
+            journal = Path(res["file_journal"])
+            self.assertNotEqual(journal.name, fj.DEFAULT_JOURNAL_NAME,
+                                "默认 journal 不得固定复用同一文件名")
+            self.assertTrue(journal.name.startswith("files_journal-"))
+            self.assertEqual(res["file_journal_start_index"], 0)
+            self.assertTrue(fj.FileJournal.load(journal).completed,
+                            "成功导出必须 mark_completed（否则下一轮会按旧记录误删）")
+
+    def test_second_run_failure_keeps_first_run_delivered_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault = self._vault(tmp, {1: ("wri",), 2: ("wri", "wrp")})
+            out = tmp / "04-WT输出"
+            first = export_s7.run_export_s7(
+                site="JournalSite", param_table=self._TABLE,
+                output_dir=str(out), vault_root=str(vault), copy=True)
+            self.assertEqual(first["outcome"], "failed")
+            retained = list(first["retained_files"])
+            self.assertTrue(retained)
+            first_journal = first["file_journal"]
+
+            with mock.patch.object(ve, "validate_manifest_safety",
+                                   side_effect=RuntimeError("boom")):
+                second = export_s7.run_export_s7(
+                    site="JournalSite", param_table=self._TABLE,
+                    output_dir=str(out), vault_root=str(vault), copy=True)
+            self.assertEqual(second["outcome"], "failed")
+            self.assertNotEqual(second["file_journal"], first_journal,
+                                "同目录的第二次运行必须派生新的 journal 文件")
+            self.assertEqual(second["file_journal_start_index"], 0)
+            for path in retained:
+                self.assertTrue(Path(path).is_file(),
+                                "上一轮部分交付的文件不得被本轮整批撤销: %s" % path)
+            self.assertTrue((out / "m4" / "JournalSite_synthesis_2.wri").is_file())
+            self.assertTrue((out / "m4" / "JournalSite_synthesis_2.wrp").is_file())
+
+    def test_shared_journal_only_rolls_back_this_run_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault = self._vault(tmp, {1: ("wri",), 2: ("wri", "wrp")})
+            out = tmp / "04-WT输出"
+            shared = tmp / "shared_journal.json"
+            first = export_s7.run_export_s7(
+                site="JournalSite", param_table=self._TABLE,
+                output_dir=str(out), vault_root=str(vault), copy=True,
+                file_journal=shared)
+            self.assertEqual(first["outcome"], "failed")
+            before = fj.FileJournal.load(shared).entries
+            self.assertTrue(first["retained_files"])
+
+            with mock.patch.object(ve, "validate_manifest_safety",
+                                   side_effect=RuntimeError("boom")):
+                second = export_s7.run_export_s7(
+                    site="JournalSite", param_table=self._TABLE,
+                    output_dir=str(out), vault_root=str(vault), copy=True,
+                    file_journal=shared)
+            self.assertEqual(second["outcome"], "failed")
+            self.assertEqual(second["file_journal_start_index"], len(before))
+            after = fj.FileJournal.load(shared).entries
+            self.assertEqual(after[:len(before)], before,
+                             "共享 journal 里上一轮（别人）的条目必须原样保留")
+            for path in first["retained_files"]:
+                self.assertTrue(Path(path).is_file(),
+                                "共享 journal 回滚不得撤掉本次调用之前的条目")
+
+
+# --- P2-5：journal 硬化测试补强 ---------------------------------------------
+
+class TestJournalHardening(unittest.TestCase):
+    def test_tampered_backup_digest_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = _write(root / "a.bin", b"OLD")
+            journal = fj.FileJournal(root / "files_journal.json")
+            journal.record_replace(target, root / "backups", owner="x",
+                                   root=root, digest=_digest(b"NEW"))
+            backup = Path(journal.entries[0]["backup"])
+            backup.write_bytes(b"TAMPERED")
+            target.write_bytes(b"NEW")
+            report = journal.rollback()
+            self.assertFalse(report["ok"])
+            self.assertEqual(len(report["failed"]), 1)
+            self.assertIn("备份字节", report["failed"][0]["detail"])
+            self.assertEqual(target.read_bytes(), b"NEW", "备份不可信时不得覆盖目标")
+
+    def test_tampered_journal_backup_escape_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            root = tmp / "root"
+            root.mkdir()
+            target = _write(root / "a.bin", b"OLD")
+            journal = fj.FileJournal(tmp / "j.json")
+            entry = journal.record_replace(target, root / ".bk", owner="x",
+                                           root=root, digest=_digest(b"NEW"))
+            entry["backup"] = str(_write(tmp / "outside.bin", b"OLD"))
+            bad = tmp / "bad.json"
+            bad.write_text(json.dumps({"schema": fj.SCHEMA, "entries": [entry]}),
+                           encoding="utf-8")
+            with self.assertRaises(fj.FileJournalError) as caught:
+                fj.FileJournal.load(bad)
+            self.assertIn("backup", str(caught.exception))
+            self.assertFalse(fj.rollback_journal(bad)["ok"])
+            self.assertEqual(target.read_bytes(), b"OLD")
+
+    def test_rollback_from_index_only_touches_new_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            first = _write(root / "first.bin", b"FIRST")
+            journal = fj.FileJournal(root / "files_journal.json")
+            journal.record_create(first, owner="run1", root=root,
+                                  digest=_digest(b"FIRST"))
+            start = len(journal.entries)
+            second = _write(root / "second.bin", b"SECOND")
+            journal.record_create(second, owner="run2", root=root,
+                                  digest=_digest(b"SECOND"))
+            report = journal.rollback(from_index=start)
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(report["from_index"], start)
+            self.assertFalse(second.exists(), "本次调用新增的条目要撤")
+            self.assertTrue(first.is_file(), "共享 journal 里别人的条目不得被撤")
+            self.assertEqual(len(fj.FileJournal.load(journal.path).entries), 2,
+                             "from_index 回滚不删 journal 记录")
+
+    def test_rollback_from_index_out_of_range_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            journal = fj.FileJournal(root / "files_journal.json")
+            journal.record_create(_write(root / "a.bin", b"A"), owner="x",
+                                  root=root, digest=_digest(b"A"))
+            report = journal.rollback(from_index=3)
+            self.assertFalse(report["ok"])
+            self.assertIn("超出", report["error"])
+            self.assertTrue((root / "a.bin").is_file())
+
+    def test_junction_escape_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            root = tmp / "work"
+            root.mkdir()
+            outside = tmp / "outside"
+            outside.mkdir()
+            _write(outside / "evil.bin", b"PRECIOUS")
+            link = root / "link"
+            done = subprocess.run(["cmd", "/c", "mklink", "/J", str(link),
+                                   str(outside)], capture_output=True, check=False)
+            if done.returncode != 0:
+                self.skipTest("本机无法创建 junction: %s"
+                              % done.stderr.decode("utf-8", "replace"))
+            try:
+                journal = fj.FileJournal(root / "files_journal.json")
+                with self.assertRaises(fj.FileJournalError) as caught:
+                    journal.record_create(link / "evil.bin", owner="x",
+                                          root=root,
+                                          digest=_digest(b"PRECIOUS"))
+                self.assertIn("越界", str(caught.exception))
+                self.assertTrue((outside / "evil.bin").is_file())
+            finally:
+                try:
+                    os.rmdir(link)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

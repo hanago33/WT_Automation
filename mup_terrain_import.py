@@ -1560,9 +1560,14 @@ def apply_stream_plan(db: str, plan: StreamMountPlan,
     verified = _verify_stream(db, plan)
     if not verified.ok:
         rb_ok, rb_out, rb_err = mw._run_sql(db, plan.rollback_sql, timeout=180)
+        # P1-1：mount-stream/replace 的 rollback.sql 含还原旧三行的 INSERT；这里已经
+        # 执行过就必须带 executed 标记，否则编排器会二次执行并因主键冲突中断整轮清理。
+        db_rollback = {"executed": True, "ok": bool(rb_ok), "stdout": rb_out or "",
+                       "stderr": rb_err or "", "skipped": ""}
         return mw.ImportResult(False, verified.code, verified.message, data={
             "checks": verified.data.get("checks"),
-            "auto_rollback": {"ok": rb_ok, "stdout": rb_out, "stderr": rb_err},
+            "db_rollback": db_rollback,
+            "auto_rollback": db_rollback,
         })
     return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
         "verify": verified.data, "sql_output": out})
@@ -1922,11 +1927,15 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
     applied = apply_plan(db, plan, write_root, allow_prod=allow_prod,
                          file_journal=file_journal)
     if not applied.ok:
+        # P2-1/P1-1：回滚负载提升到顶层，编排器才能识别「写者已自行执行 DB 回滚」；
+        # 只嵌在 verify 里会被链级回滚当成未执行，二次跑还原 INSERT 会主键冲突。
         return mw.ImportResult(False, applied.code, applied.message, data={
             "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
             "out_dir": str(work), "vault": vault_note, "verify": applied.data,
             "file_journal": applied.data.get("file_journal"),
             "journal_path": _journal_path_text(file_journal),
+            "db_rollback": applied.data.get("db_rollback"),
+            "auto_rollback": applied.data.get("auto_rollback"),
             "warnings": planned.data.get("warnings")})
     # journal 收口在 dispatch（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
     return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={

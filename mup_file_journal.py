@@ -26,6 +26,9 @@ DB 写入有 `rollback.sql`，文件写入过去没有撤销面：写后校验�
   `conflict` 并保留，绝不静默删。digest 是必需字段，不提供“未知所以照删”的降级。
 * 回滚可重入：已删除的文件记 `already_absent`，已还原的备份记 `already_restored`。
 * `mark_completed()` 之后的 journal 不再参与撤销（成功完成的产物不该被一次误调用清掉）。
+* 跨 run 隔离：多 run 共用的交付目录里，写者默认 journal 用 `unique_journal_path()`
+  按「时间戳 + uuid」起名；调用方显式传入共享 journal 时，用
+  `rollback(from_index=N)` 只撤本次调用新增的条目（N = 调用前的 `len(entries)`）。
 """
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ import hashlib
 import json
 import os
 import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -44,6 +48,7 @@ __all__ = [
     "FileJournal",
     "as_journal",
     "default_journal_path",
+    "unique_journal_path",
     "sha256_file",
     "sha256_bytes",
     "rollback_journal",
@@ -84,6 +89,19 @@ def sha256_file(path: str | os.PathLike[str], chunk_size: int = 1 << 20) -> str:
 def default_journal_path(base_dir: str | os.PathLike[str]) -> Path:
     """out_dir / 回滚产物同目录下的默认 journal 名。"""
     return Path(base_dir) / DEFAULT_JOURNAL_NAME
+
+
+def unique_journal_path(base_dir: str | os.PathLike[str]) -> Path:
+    """run 隔离的 journal 路径：`files_journal-<时间戳>-<uuid8>.json`。
+
+    单写者自己的默认 journal 必须按运行隔离：同一个交付目录会被多次运行复用，
+    固定文件名会让后一次运行载入前一次的记录，失败回滚时按旧记录删掉上一轮
+    已成功交付的产物（P0-1/P1-2 复现路径）。写者自建的 journal 成功时
+    `mark_completed()` 收口，失败时整份撤销；两者都不该影响别的运行。
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stem = DEFAULT_JOURNAL_NAME[:-len(".json")]
+    return Path(base_dir) / ("%s-%s-%s.json" % (stem, stamp, uuid.uuid4().hex[:8]))
 
 
 def as_journal(value: "FileJournal | str | os.PathLike[str] | None") -> Optional["FileJournal"]:
@@ -368,11 +386,17 @@ class FileJournal:
         self._flush()
 
     # --- 撤销 --------------------------------------------------------------
-    def rollback(self) -> dict[str, Any]:
+    def rollback(self, from_index: int = 0) -> dict[str, Any]:
         """按记录倒序撤销。可重入；不做任何越界/覆盖外部改动的动作。
+
+        `from_index`（P1-2）：只撤销「第 from_index 条起」的记录。调用方传入共享
+        journal 时先记下 `len(journal.entries)`，失败时从该索引回滚——绝不能把
+        别人（上一轮运行 / 另一个调用）写进同一份 journal 的条目一起撤掉。
+        索引越界（大于现有记录数）视为 journal 被外部改写，fail-closed 不猜。
 
         返回 payload（可直接塞进接口结果）：
           ok            所有条目都到达了安全终态（removed/restored/already_*）
+          from_index    本次撤销的起始记录索引
           removed       本次删除的新建文件
           restored      本次还原的被覆盖文件
           already_absent / already_restored   上一次回滚已处理（幂等证据）
@@ -384,6 +408,7 @@ class FileJournal:
             "ok": True,
             "journal": str(self.path),
             "completed": self._completed,
+            "from_index": 0,
             "removed": [],
             "restored": [],
             "already_absent": [],
@@ -394,7 +419,17 @@ class FileJournal:
         if self._completed:
             report["skipped"] = "journal 已标记 completed，不执行撤销（审计面保留）"
             return report
-        for entry in reversed(self._entries):
+        if isinstance(from_index, bool) or not isinstance(from_index, int) or from_index < 0:
+            report["ok"] = False
+            report["error"] = "from_index 必须是非负整数: %r" % (from_index,)
+            return report
+        if from_index > len(self._entries):
+            report["ok"] = False
+            report["error"] = ("from_index={} 超出 journal 记录数 {}（journal 可能已被外部改写）"
+                               .format(from_index, len(self._entries)))
+            return report
+        report["from_index"] = from_index
+        for entry in reversed(self._entries[from_index:]):
             outcome = self._rollback_entry(entry)
             status = outcome["status"]
             if status == "removed":
@@ -506,8 +541,12 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
 
 
 def rollback_journal(path: str | os.PathLike[str],
-                     expect_existing: bool = False) -> dict[str, Any]:
-    """按路径撤销一份 journal（编排器用）。损坏返回带 error 的失败 payload。"""
+                     expect_existing: bool = False,
+                     from_index: int = 0) -> dict[str, Any]:
+    """按路径撤销一份 journal（编排器用）。损坏返回带 error 的失败 payload。
+
+    `from_index` 透传给 `FileJournal.rollback()`：共享 journal 只撤本次调用新增的条目。
+    """
     journal_path = Path(os.path.abspath(str(path)))
     if not journal_path.exists():
         if expect_existing:
@@ -524,7 +563,7 @@ def rollback_journal(path: str | os.PathLike[str],
         return {"ok": False, "journal": str(journal_path), "error": str(exc),
                 "removed": [], "restored": [], "conflicts": [], "failed": [],
                 "already_absent": [], "already_restored": []}
-    return journal.rollback()
+    return journal.rollback(from_index=from_index)
 
 
 def mark_journal_completed(path: str | os.PathLike[str]) -> dict[str, Any]:

@@ -1879,10 +1879,16 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         applied = apply_plan(db, plan, write_root, allow_prod=allow_prod,
                              prod_vault_root=prod_root, file_journal=file_journal)
         if not applied.ok:
+            # P2-1：写后失败时 apply_plan 的结构化回滚负载不能在这一层被丢掉——
+            # 编排器靠 data.db_rollback.executed 判断「SQL 已跑过、链级不要再跑」。
             return ImportResult(False, applied.code, applied.message, data={
                 "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
                 "out_dir": str(work), "file_journal": applied.data.get("file_journal"),
                 "journal_path": _journal_path_text(file_journal),
+                "db_rollback": applied.data.get("db_rollback"),
+                "auto_rollback": applied.data.get("auto_rollback"),
+                "file_journal_scope": applied.data.get("file_journal_scope"),
+                "unjournaled_writes": applied.data.get("unjournaled_writes"),
             })
         # journal 收口在 main（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
         vault_files = [str(write_root / hp.vault_rel_path) for hp in plan.height_plans

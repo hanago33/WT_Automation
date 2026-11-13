@@ -223,9 +223,12 @@ def run_export_s7(
       db_query_fn: 可选 LocalDB 查询函数注入（无外部 subprocess 依赖）。
       preserve_names: 是否保留源文件名（建议 True）。
       diagnostics: 可选外部诊断容器。
-      file_journal: P0-3 可选；FileJournal 实例或路径（缺省落在 output_dir/files_journal.json）。
-                    本次拷出的五件套都会先记录再写盘；整批失败且没有合法交付时按它撤销，
-                    部分 case 已交付时保留交付物并在结果里写 retained_files + ok=false。
+      file_journal: P0-3 可选；FileJournal 实例或路径。缺省按 run 隔离生成
+                    `output_dir/files_journal-<时间戳>-<uuid8>.json`（P1-2：固定文件名会让
+                    后一轮失败回滚载入前一轮记录、删掉上一轮已交付的产物）。
+                    本次拷出的五件套都会先记录再写盘；整批失败且没有合法交付时按它撤销
+                    （共享 journal 只撤本次调用新增的条目），部分 case 已交付时保留交付物
+                    并在结果里写 retained_files + ok=false。
 
     返回完整执行报告 dict。
     """
@@ -244,13 +247,18 @@ def run_export_s7(
     target_root = os.path.abspath(output_dir)
     os.makedirs(target_root, exist_ok=True)
 
-    # P0-3：导出五件套的写盘 journal。缺省落在交付根目录，便于与 export_manifest.json 对账。
+    # P0-3/P1-2：导出五件套的写盘 journal。缺省落在交付根目录，便于与
+    # export_manifest.json 对账；**文件名按 run 隔离**——固定名会让同一 output_dir 的
+    # 第二次运行载入上一轮记录，失败回滚时把上一轮已交付的产物删掉。
     # 自己推导出来的 journal 在整条管线成功时收口（mark_completed）；调用方显式传进来的
     # 可能被更上层的编排共享，收口责任留在编排器，这里不越权标记。
     owns_journal = file_journal is None
     journal_path = (file_journal if file_journal is not None
-                    else mup_file_journal.default_journal_path(target_root))
+                    else mup_file_journal.unique_journal_path(target_root))
     file_journal = mup_file_journal.as_journal(journal_path)
+    # P1-2：共享 journal 的撤销面只算本次调用新增的条目。记下调用前的条数，
+    # 失败时从该索引回滚；自有 journal（每 run 唯一）天然是 0。
+    journal_start_index = len(file_journal.entries) if file_journal is not None else 0
 
     # 1. 站点身份解析与 Case GUID 提取
     case_prefix = mup_vault_export.resolve_site_case_id(
@@ -332,7 +340,9 @@ def run_export_s7(
             }
         else:
             try:
-                file_journal_rollback = mup_file_journal.rollback_journal(file_journal.path)
+                # P1-2：只撤本次调用新增的条目（共享 journal 里别人的记录原样保留）。
+                file_journal_rollback = mup_file_journal.rollback_journal(
+                    file_journal.path, from_index=journal_start_index)
             except Exception as exc:  # noqa: BLE001 — journal 层不该抛，但别让失败报告消失
                 file_journal_rollback = {"ok": False, "journal": str(file_journal.path),
                                          "error": "文件 journal 撤销异常: %s" % exc}
@@ -356,6 +366,8 @@ def run_export_s7(
         "gap_cases_count": manifest.get("gap_cases_count", 0),
         "copied_count": manifest.get("copied_count", 0),
         "file_journal": str(file_journal.path) if file_journal is not None else "",
+        # P1-2：共享 journal 的撤销起点（0 = 自有 journal / 撤销本次调用全部记录）。
+        "file_journal_start_index": journal_start_index,
         "file_journal_rollback": file_journal_rollback,
         "file_journal_completed": journal_done,
         "retained_files": retained_files,
@@ -389,10 +401,11 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="预演模式（不实际复制）")
     parser.add_argument("--generate-flow", default=None, help="导出生成的残余 GUI flow JSON 路径")
     parser.add_argument("--file-journal", default=None,
-                        help="写盘文件 journal 路径（缺省 <output-dir>/%s）；"
-                             "记录本次拷出的五件套。整批失败且没有合法交付时据它撤销；"
-                             "部分 case 已交付时保留交付物（结果写 retained_files、ok=false）"
-                             % mup_file_journal.DEFAULT_JOURNAL_NAME)
+                        help="写盘文件 journal 路径（缺省 <output-dir>/files_journal-"
+                             "<时间戳>-<uuid8>.json，按 run 隔离）；记录本次拷出的五件套。"
+                             "整批失败且没有合法交付时据它撤销（共享 journal 只撤本次调用"
+                             "新增的条目）；部分 case 已交付时保留交付物"
+                             "（结果写 retained_files、ok=false）")
 
     args = parser.parse_args()
     try:
