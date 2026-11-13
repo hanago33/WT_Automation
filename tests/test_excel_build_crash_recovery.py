@@ -14,6 +14,10 @@
 8. 恢复指引判别与 fail-closed 收口：likely_completed=true 不引导回滚；failed step /
    in_flight 维持回滚指引且 in_flight 不在自动回滚范围（[ALERT] + in_flight_recovery）；
    初始 manifest 写失败 fail-closed；不可解析旧 manifest 警告+归档；时间字段带时区偏移。
+9. P1-9 收口（2026-11-14）：每步终态后补 running 落盘——链成功仅终态写失败时磁盘
+   最后一步是 ok、judge 判 completed 引导不回滚；中步硬杀 pending 形态（含多调用
+   步骤 calls 全 ok）与空 steps 仍判 false 引导回滚；dry-run warning 复用 in_flight
+   gap 文案；null journal 不给 rollback_journal(...) 函数调用外形。
 """
 from __future__ import annotations
 
@@ -970,6 +974,242 @@ class TestExcelBuildCrashRecovery(unittest.TestCase):
         parsed = datetime.fromisoformat(updated["rolled_back_at"])
         self.assertIsNotNone(parsed.utcoffset(),
                              f"rolled_back_at={updated['rolled_back_at']!r} 必须带时区偏移")
+
+    # ---- P1-9 收口（2026-11-14）：步终态 running 落盘 + 三个 P2 ----
+
+    def test_20_chain_success_with_terminal_write_failure_judges_completed(self):
+        """P1 收口旗舰场景：真实链成功、仅终态 manifest 落盘失败 → 磁盘最后一步是
+        ok（不再是 pending）、in_flight=None，judge 判 likely_completed=true，
+        重跑 hint 引导「不要回滚」而不是破坏性回滚。
+        """
+        book_path = _write_book({"project": [SAMPLE_PROJECT], "site": [SAMPLE_SITE]})
+        out_dir = Path(tempfile.mkdtemp())
+        manifest_file = out_dir / "excel_build_manifest.json"
+
+        real_atomic = eb.mup_file_journal.atomic_write_json
+
+        def _terminal_write_fails(path, payload):
+            # running 落盘照常；只有终态写失败（status 已定，payload 一眼可辨）
+            if payload.get("status") != "running":
+                raise OSError("mocked: 终态落盘失败（磁盘满）")
+            return real_atomic(path, payload)
+
+        calls = []
+        with patch.object(eb.mup_file_journal, "atomic_write_json",
+                          side_effect=_terminal_write_fails):
+            report = eb.run_chain(
+                book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+                query_rows=_fake_rows(1),
+                runner=_rollback_runner(calls, written_sheets=("project", "site")),
+                sql_runner=_ok_sql)
+
+        # 写盘失败不得误杀成功链：链照常交付，仅降级 warning
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertEqual(report["status"], "completed")
+        self.assertTrue(any("manifest 落盘失败" in w for w in report["warnings"]),
+                        report["warnings"])
+
+        # 磁盘 manifest：最后一次 running 落盘发生在步终态确定之后
+        self.assertTrue(manifest_file.is_file())
+        disk = json.loads(manifest_file.read_text(encoding="utf-8"))
+        self.assertEqual(disk["status"], "running")
+        # CHAIN 遍历全部 sheet：project/site 执行为 ok，空 sheet 记 skipped——
+        # 关键是**不再有任何 pending**（修复前磁盘最后一步停在 pending）。
+        statuses = [s["status"] for s in disk["steps"]]
+        self.assertEqual(statuses[:2], ["ok", "ok"], f"磁盘 steps 前 2 步应为 ok: {disk['steps']}")
+        self.assertNotIn("pending", statuses,
+                         f"步终态落盘后磁盘不得再出现 pending: {statuses}")
+        self.assertIsNone(disk["in_flight"])
+
+        completed, reason = eb._judge_likely_completed(disk)
+        self.assertTrue(completed, reason)
+
+        # 重跑同一 out_dir：fail-closed，hint 引导不要回滚
+        def _unreachable_runner(*args, **kwargs):
+            raise AssertionError("likely_completed 判别仍必须 fail-closed，不调任何接口")
+
+        report2 = eb.run_chain(
+            book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=_unreachable_runner, sql_runner=_ok_sql)
+        self.assertFalse(report2["ok"])
+        stale = report2["stale_manifest"]
+        self.assertIs(stale["likely_completed"], True)
+        self.assertIn("不要回滚", stale["recovery_hint"])
+        self.assertIn("不要回滚", report2["stopped"])
+
+    def test_21_mid_chain_hard_kill_pending_step_keeps_rollback_hint(self):
+        """P1 负例：中步硬杀形态（前步 ok + 当前步 pending + in_flight=None）仍判
+        false 并引导回滚。多调用步骤「末步 pending 但 calls 全 ok」同样不得误判
+        completed——两次调用之间磁盘就该是 pending 形态。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        manifest_file = out_dir / "excel_build_manifest.json"
+
+        def _unreachable_runner(*args, **kwargs):
+            raise AssertionError("fail-closed 守卫必须在任何 runner 调用前触发")
+
+        # 形态 A：中步硬杀（当前步 pending，无 calls 记录）
+        self._write_manifest(out_dir, {
+            "status": "running", "run_id": "kill_0021",
+            "started_at": "2026-11-14T10:00:00", "mode": "apply",
+            "db": "MUPLocalDb_x_verify", "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": [
+                {"sheet": "project", "status": "ok"},
+                {"sheet": "terrain", "status": "pending"},
+            ],
+            "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+            "in_flight": None,
+        })
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=_unreachable_runner, sql_runner=_ok_sql)
+        self.assertFalse(report["ok"])
+        stale = report["stale_manifest"]
+        self.assertIs(stale["likely_completed"], False)
+        self.assertIn("pending", stale["likely_completed_reason"])
+        for phrase in ("--rollback-manifest", "--apply"):
+            self.assertIn(phrase, stale["recovery_hint"])
+            self.assertIn(phrase, report["stopped"])
+        self.assertNotIn("不要回滚", report["stopped"])
+
+        # 形态 B：多调用步骤两次调用之间被杀——末步 pending 但 calls 全 ok，仍判 false
+        self._write_manifest(out_dir, {
+            "status": "running", "run_id": "kill_0021b",
+            "started_at": "2026-11-14T10:00:00", "mode": "apply",
+            "db": "MUPLocalDb_x_verify", "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": [
+                {"sheet": "project", "status": "ok"},
+                {"sheet": "terrain", "status": "pending",
+                 "calls": [{"argv": ["python", "mup_terrain_import.py"],
+                            "exit_code": 0, "ok": True, "message": "ok", "code": "ok"}]},
+            ],
+            "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+            "in_flight": None,
+        })
+        report_b = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=_unreachable_runner, sql_runner=_ok_sql)
+        self.assertFalse(report_b["ok"])
+        self.assertIs(report_b["stale_manifest"]["likely_completed"], False)
+        self.assertNotIn("不要回滚", report_b["stopped"])
+
+    def test_22_empty_steps_not_judged_likely_completed(self):
+        """P2 #2：steps 为空（初始 running 落盘后、任何步执行前被杀）→ 判 false，
+        维持回滚指引；判别函数直接调用同样 false。
+        """
+        completed, reason = eb._judge_likely_completed({
+            "status": "running", "steps": [], "in_flight": None, "stopped": None,
+        })
+        self.assertFalse(completed)
+        self.assertIn("steps 为空", reason)
+        self.assertIn("尚未执行任何步骤", reason)
+
+        # run_chain 回归：磁盘上只有初始 running manifest（steps=[]）→ 引导回滚
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_manifest(out_dir, {
+            "status": "running", "run_id": "early_0022",
+            "started_at": "2026-11-14T10:00:00", "mode": "apply",
+            "db": "MUPLocalDb_x_verify", "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": [], "rollback_plan": [], "rollback_gaps": [],
+            "file_journals": [], "in_flight": None,
+        })
+
+        def _unreachable_runner(*args, **kwargs):
+            raise AssertionError("fail-closed 守卫必须在任何 runner 调用前触发")
+
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=_unreachable_runner, sql_runner=_ok_sql)
+        self.assertFalse(report["ok"])
+        stale = report["stale_manifest"]
+        self.assertIs(stale["likely_completed"], False)
+        self.assertIn("steps 为空", stale["likely_completed_reason"])
+        self.assertIn("--rollback-manifest", stale["recovery_hint"])
+        self.assertNotIn("不要回滚", report["stopped"])
+
+    def test_23_dry_run_warning_covers_in_flight_gap(self):
+        """P2 #3：dry-run 遇残留 in_flight → warning 复用 apply 路径的文案，
+        含「不在自动回滚范围」与 work_dir/journal 入口，两端口径一致。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        work_dir = out_dir / "apply" / "terrain-2"
+        journal_path = str(work_dir / "files_journal-abc.json")
+        self._write_manifest(out_dir, {
+            "status": "running", "run_id": "dry_0023",
+            "started_at": "2026-11-14T10:00:00", "mode": "apply",
+            "db": "MUPLocalDb_x_verify", "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": [{"sheet": "project", "status": "ok"}],
+            "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+            "in_flight": {
+                "order": 2, "sheet": "terrain", "section": "terrain",
+                "argv": ["python", "mup_terrain_import.py"],
+                "work_dir": str(work_dir), "file_journal": journal_path,
+            },
+        })
+
+        calls = []
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=False, out_dir=out_dir,
+            query_rows=_fake_rows(1),
+            runner=_rollback_runner(calls, written_sheets=("project", "site", "terrain")))
+        self.assertTrue(report["ok"], "dry-run 不拦截")
+        gap_warnings = [w for w in report["warnings"] if "不在自动回滚范围" in w]
+        self.assertTrue(gap_warnings, f"warning 应含 in_flight gap 提示: {report['warnings']}")
+        self.assertIn(str(work_dir), gap_warnings[0])
+        self.assertIn(journal_path, gap_warnings[0])
+        self.assertIn("rollback_journal", gap_warnings[0],
+                      "journal 非空时保持函数调用提示")
+
+    def test_24_null_journal_hint_has_no_rollback_journal_call_shape(self):
+        """P2 #4：in_flight.file_journal 为空 → hint 不给 `rollback_journal(...)`
+        函数调用外形，改说「manifest 未记 journal 路径，文件面无从手工撤销」；
+        dry-run warning 同口径。
+        """
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_manifest(out_dir, {
+            "status": "running", "run_id": "nullj_0024",
+            "started_at": "2026-11-14T10:00:00", "mode": "apply",
+            "db": "MUPLocalDb_x_verify", "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": [{"sheet": "project", "status": "ok"}],
+            "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+            "in_flight": {
+                "order": 2, "sheet": "terrain", "section": "terrain",
+                "argv": ["python", "mup_terrain_import.py"],
+                "work_dir": str(out_dir / "apply" / "terrain-2"),
+                "file_journal": None,
+            },
+        })
+
+        def _unreachable_runner(*args, **kwargs):
+            raise AssertionError("fail-closed 守卫必须在任何 runner 调用前触发")
+
+        # apply 端
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=_unreachable_runner, sql_runner=_ok_sql)
+        self.assertFalse(report["ok"])
+        stale = report["stale_manifest"]
+        self.assertIn("不在自动回滚范围", stale["recovery_hint"])
+        self.assertIn("manifest 未记 journal 路径，文件面无从手工撤销",
+                      stale["recovery_hint"])
+        self.assertNotIn("rollback_journal(", stale["recovery_hint"])
+
+        # dry-run 端同口径（dry-run 不改写 manifest，可共用同一残留）
+        calls = []
+        report_dry = eb.run_chain(
+            self.book_path, "MUPLocalDb_x_verify", apply=False, out_dir=out_dir,
+            query_rows=_fake_rows(1),
+            runner=_rollback_runner(calls, written_sheets=("project", "site", "terrain")))
+        self.assertTrue(report_dry["ok"])
+        dry_gap = [w for w in report_dry["warnings"] if "不在自动回滚范围" in w]
+        self.assertTrue(dry_gap, report_dry["warnings"])
+        self.assertIn("manifest 未记 journal 路径，文件面无从手工撤销", dry_gap[0])
+        self.assertNotIn("rollback_journal(", dry_gap[0])
 
 
 if __name__ == "__main__":

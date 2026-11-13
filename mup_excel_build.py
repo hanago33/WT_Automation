@@ -2583,14 +2583,40 @@ def _detect_stale_manifest(manifest_path: Path, current_run_id: str) -> Optional
     return None
 
 
+def _in_flight_gap_hint(old_in_flight: dict) -> str:
+    """P2-3/P2-4：in_flight 调用不在自动回滚范围的提示——apply 的 hint 与 dry-run
+    的 warning 共用同一段文案（两端口径一致）。
+
+    null journal（manifest 未记路径）不给出 `mup_file_journal.rollback_journal(...)`
+    的函数调用外形：没有路径就没有可执行入口，只会误导人工去找一个不存在的 journal。
+    """
+    in_flight_work_dir = old_in_flight.get("work_dir") or "(manifest 未记 work_dir)"
+    in_flight_journal = old_in_flight.get("file_journal")
+    if in_flight_journal:
+        file_face = "文件面可用 `mup_file_journal.rollback_journal({})` 手工撤销".format(
+            in_flight_journal)
+    else:
+        file_face = "manifest 未记 journal 路径，文件面无从手工撤销"
+    return (
+        "注意：in_flight 的那次调用**不在自动回滚范围**：请检查 {} 下的 rollback.sql；"
+        "{}".format(in_flight_work_dir, file_face)
+    )
+
+
 def _judge_likely_completed(old_data: dict) -> tuple[bool, str]:
     """P1-1：判别残留 running manifest 是「可能已成功、仅终态未落盘」还是硬杀残留。
 
-    判据（全部满足才判 likely_completed=true）：status==running、in_flight 为空、
-    steps 全部 ok/skipped、stopped 为空。任一不满足即按硬杀残留对待（维持回滚指引）。
+    判据（全部满足才判 likely_completed=true）：status==running、steps 非空、
+    in_flight 为空、steps 全部 ok/skipped、stopped 为空。任一不满足即按硬杀残留
+    对待（维持回滚指引）。
     """
     if old_data.get("status") != "running":
         return False, "status={!r} 不是 running".format(old_data.get("status"))
+    if not old_data.get("steps"):
+        # P2 #2：初始 running manifest 落盘后、任何步执行前被杀 → steps 为空，
+        # 磁盘上没有任何已完成的证据，不得判 likely_completed（否则引导不回滚，
+        # 残留的半途产物无人清理）。
+        return False, "steps 为空（尚未执行任何步骤）"
     if old_data.get("in_flight") is not None:
         return False, "in_flight 非空（存在已发起、未拿到结果的调用）"
     bad_steps = [str(s.get("status"))
@@ -2714,14 +2740,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             if old_in_flight:
                 # P1-2：in_flight 的调用不在 rollback_plan 里、run_rollback 不消费它——
                 # hint 不得暗示自动回滚已覆盖该次调用。
-                in_flight_work_dir = old_in_flight.get("work_dir") or "(manifest 未记 work_dir)"
-                in_flight_journal = old_in_flight.get("file_journal")
-                hint += (
-                    "注意：in_flight 的那次调用**不在自动回滚范围**：请检查 {} 下的 rollback.sql；"
-                    "文件面可用 `mup_file_journal.rollback_journal({})` 手工撤销".format(
-                        in_flight_work_dir,
-                        in_flight_journal if in_flight_journal else "（manifest 未记 journal 路径）")
-                )
+                hint += _in_flight_gap_hint(old_in_flight)
         msg_parts.append(hint)
         stopped_msg = "；".join(msg_parts)
 
@@ -2770,6 +2789,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 f"[WARN] 检测到同目录下存在未收口的运行中旧 manifest (run_id={old_run_id!r}, started_at={old_started_at!r})："
                 f"残留 in_flight={old_in_flight}；dry-run 不拦截，但 --apply 将被拒绝直至清理。"
                 f"恢复步骤：先执行 `python mup_excel_build.py --rollback-manifest {manifest_str}`（dry-run 查看逆序序列），确认后加 `--apply`，再重跑。"
+                # P2-3：dry-run 与 apply 同口径提示 in_flight 不在自动回滚范围；
+                # P2-4：null journal 不给 rollback_journal(...) 外形（复用同一文案）。
+                + (_in_flight_gap_hint(old_in_flight) if old_in_flight else "")
             )
 
     base_reader = query_rows or sr.default_query_rows
@@ -2948,6 +2970,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             rows = tables.get(sheet) or []
             if not rows:
                 steps.append({"sheet": sheet, "section": section, "rows": 0, "status": "skipped"})
+                # P1-9：skipped 也是终态——立即落盘，磁盘最后一步不再是 pending。
+                _save_manifest("running", in_flight_val=None)
                 continue
             step: dict[str, Any] = {"sheet": sheet, "section": section, "rows": len(rows),
                                     "status": "pending", "calls": [], "probes": {}}
@@ -2971,6 +2995,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     step["status"] = "failed"
                     step["reason"] = "readyProbe blocking：" + ready_blocking[0]["message"]
                     steps.append(step)
+                    # P1-9：步终态已定（failed）——落盘后再停链。
+                    _save_manifest("running", in_flight_val=None)
                     stopped = "步骤 {} 就绪预检未过".format(sheet)
                     break
 
@@ -2988,6 +3014,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     manifest_callback=lambda inf: _save_manifest("running", in_flight_val=inf, current_step=step))
                 call_index += len(rows)
                 steps.append(step)
+                # P1-9：导出步终态已定（ok/failed）——补一次 running 落盘，磁盘
+                # 最后一步不再是 pending（此前的最后一次落盘在置 ok 之前）。
+                _save_manifest("running", in_flight_val=None)
                 if step["status"] == "ok":
                     continue  # 导出不产库对象，不进 produced_earlier（它不是任何下游的生产者）
                 if apply:
@@ -3176,6 +3205,11 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             elif step_ok:
                 step["status"] = "ok"
             steps.append(step)
+            # P1-9：本步终态已定（ok/failed/expected-dry-run）——进入下一步前补一次
+            # running 落盘，磁盘 manifest 的最后一步不再是 pending。链成功、仅终态
+            # manifest 写失败时，judge 才能凭「最后一步 ok」判 likely_completed。
+            # 多调用步骤的两次调用之间不受影响：那里步状态仍是 pending，judge 仍判 false。
+            _save_manifest("running", in_flight_val=None)
             if step_ok:
                 produced_earlier.add(sheet)
                 continue
