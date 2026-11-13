@@ -63,6 +63,13 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 | 生产库 `MUPLocalDb` | 硬拒，连 dry-run 也拒（提示先复制副本库） |
 | `--apply` 目标库 | 必须以 `_verify` / `_test` / `_sandbox` 结尾 |
 | `--rollback-manifest` | 同吃上面两道守卫（回滚也是写操作） |
+| 运行中旧 manifest 残留（`--apply` 前置） | 目标目录发现 `status=="running"` 时 fail-closed 拦截；先判别「可能已成功、仅终态未落盘」（`likely_completed=true`：steps 全部 ok/skipped、无 in_flight、stopped 为空）——此时指引**不要回滚**，核对 steps 与交付产物、确认成功后手工改名归档再重跑；存在 failed/中断 steps 或 in_flight 非空时仍指引先 `--rollback-manifest` 清理 |
+| 残留 in_flight（`--apply` 前置） | in_flight 的那次调用**不在自动回滚范围**（`run_rollback` 只消费 `rollback_plan`）：`stale_manifest.in_flight_recovery` 给出 work_dir/journal，文本模式补 `[ALERT]` 一行；文件面可手工 `mup_file_journal.rollback_journal(<journal 路径>)` 撤销（不自动执行） |
+| 旧 manifest 不可解析（`--apply` 前置） | 不静默跳过：加 warning「归档前请人工确认」，仍按归档流程处理——先把旧文件改名归档再写新 running manifest，不覆盖之前的证据 |
+| 初始运行 manifest 写失败（`--apply` 前置） | fail-closed：不调用任何接口、不写库，`stopped` 含「无法建立运行 manifest，崩溃恢复不可用」与异常信息（中期/终态写失败仍降级 warning + stderr 即时输出） |
+| 终态旧 manifest 归档 | 目标目录已有终态 manifest 时，新运行前原子改名为 `excel_build_manifest.<旧run_id>.json`，不覆盖旧文件 |
+| 归档失败（`--apply` 前置） | 旧 manifest 改名失败（如目录只读/句柄占用）时 fail-closed：不写任何 manifest，`stopped` 含「无法归档」与路径，指引先自行移走/备份旧文件再重跑 |
+| 回滚后 manifest 状态更新失败（`--rollback-manifest --apply`） | 不静默：文本模式打 `[WARN] manifest 状态更新失败（仍为 running）…`，JSON 负载带 `manifest_status_updated: false`；退出码不变（回滚本身成功），但重跑前需手工把 manifest 收口 |
 | 未知列 / 未知 sheet | 报错（`EXIT_INPUT=2`），不静默丢弃 |
 | 必填列缺失 / 枚举越界 / 类型不符 | 报错停链 |
 | 某步接口退出码非 0 | 立即停链，manifest 落盘 |
@@ -92,6 +99,18 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
     --db MUPLocalDb_try_verify
 python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manifest.json ^
     --db MUPLocalDb_try_verify --apply
+
+# 5) 异常崩溃/强杀后的前置检查与恢复（P1-9）：
+# 若运行过程中进程被杀或崩溃，目标目录会留下 status="running" 的增量 manifest。
+# 再次以 --apply 启动时，编排器在任何接口调用前 fail-closed 拦截，提示旧 run_id、
+# started_at 与残留 in_flight。编排器会先判别残留性质：
+#   · likely_completed=true（steps 全部 ok/skipped、无 in_flight、stopped 为空）：
+#     疑似「链已成功、仅终态落盘失败」——先核对 steps 与交付产物；确认成功则
+#     不要回滚（回滚会把已交付的链整链 DELETE），手工把该 manifest 改名归档后重跑。
+#   · 否则（存在 failed/中断 steps 或 in_flight 非空）：先按上述步骤 4 执行逆序
+#     回滚清理残留，再重新跑全链。注意 in_flight 的那次调用不在自动回滚范围：
+#     检查其 work_dir 下的 rollback.sql，文件面可用 mup_file_journal.rollback_journal
+#     (<journal 路径>) 手工撤销。
 ```
 
 参数要点：
@@ -100,6 +119,11 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 - `--mup-vault-root`：**MUP 用户工作区** `local_<用户>_<GUID>`，只转发给 `large-park` 步。
   两者名字相近但语义不同，不要混用；不给则写者自行推断，多工作区时 fail-closed。
 - `--out-dir`：manifest 与各步 plan/rollback 的落盘目录；缺省在系统临时目录。
+  **同一 `--out-dir` 不支持并发 `--apply`**：并发运行会 last-writer-wins 互相覆盖
+  manifest，rollback 证据可能丢失；同一目录的链必须串行执行。
+  时间口径：manifest/report 正文里的 `started_at`/`finished_at`/`rolled_back_at`
+  为本地时区 ISO 8601（含 `+HH:MM` 偏移）；归档备份文件名
+  （`legacy-YYYYmmddTHHMMSSZ`）里的时间戳为 UTC。
 - `--json`：stdout 只输出 JSON 负载，便于上层消费。
 - `--assume-curtailment-enabled`：`curtailment.analysis` 指向**库内既有综合**、
   工作簿故意不给 synthesis 行时使用；表示调用方已在 GUI 勾选该综合的
