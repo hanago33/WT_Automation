@@ -482,6 +482,8 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 3. `real` 列读回有单精度显示误差（`0.15 → 0.15000001`），按语义比较。
 4. 完整回归入口：`tools/verify_fullchain_e2e.py`（apply → 断言 → 级联回滚 → 基线等值）。
 5. 生产库全程只读：`DBCC CLONEDATABASE ... WITH COPY_ONLY` 与 `SELECT`。
+6. `export-result` 是 E2E 报告里的**人工门**：脚本不执行它（全链样例新建站点故意不放
+   导出行，Vault 里也没有真实 `.wrp`），验收结论不得把它算作通过。
 
 ## 7. 已知边界与坑
 
