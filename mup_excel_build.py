@@ -2654,6 +2654,23 @@ def _archive_previous_manifest(manifest_path: Path) -> Optional[Path]:
         return None
 
 
+def _mark_manifest_rolled_back(manifest_path: Path) -> bool:
+    """P1-12 方案 C：--recover-stale 回滚成功后，把旧 running manifest 原地置为终态
+    `rolled_back`（与 `--rollback-manifest --apply` 成功后的 P1 修复同一口径），
+    随后交给 `_archive_previous_manifest` 改名归档。任何读写失败返回 False：
+    调用方 fail-closed，旧 manifest 保持 running 不被破坏。"""
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        data["status"] = "rolled_back"
+        data["rolled_back_at"] = _now_iso()
+        mup_file_journal.atomic_write_json(manifest_path, data)
+        return True
+    except Exception:  # noqa: BLE001 — 置终态失败必须 fail-closed，不能带病继续
+        return False
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -2663,7 +2680,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               allow_production_vault_readonly: bool = False,
               mup_vault_root: Optional[str] = None,
               assume_curtailment_enabled: bool = False,
-              sql_runner: Optional[Callable] = None) -> dict:
+              sql_runner: Optional[Callable] = None,
+              recover_stale: bool = False) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     链失败（任一步失败/写后探针 missing/中断）时，按本次 rollback_plan 逆序自动执行
@@ -2679,6 +2697,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     assume_curtailment_enabled（`--assume-curtailment-enabled`）：curtailment 指向
     库内既有综合、工作簿不给 synthesis 行时，由调用方显式声明该综合已启用
     Global_ComputeCurtailment；写后探针仍复核。
+    recover_stale（P1-12 方案 C，`--recover-stale`，只在 apply 模式动手）：同一
+    --out-dir 重跑时，若上次 running 残留被旧 manifest 证明是本链自己没跑完的半成品
+    （likely_completed=false、无 in_flight、每段写库调用都有 rollback 条目、目标库
+    一致），先按同一份 rollback_plan 执行既有回滚、置 rolled_back 并归档旧 manifest，
+    再开始本次运行。四个条件任一不满足即拒绝恢复，照旧 fail-closed 由人处理；
+    dry-run 只预告将撤销什么，不执行回滚。
     """
     mode = "apply" if apply else "dry-run"
     # P0-1：一次性 run id。export-result 的 journal 路径必须按运行隔离——同一个
@@ -2700,6 +2724,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             "本次按归档流程处理：apply 模式会先把旧文件改名归档再写新 running manifest，"
             "不覆盖之前的证据".format(manifest_path, stale_data.get("parse_error")))
         stale_data = None
+    stale_recovery_report: Optional[dict] = None
     if stale_data is not None:
         old_run_id = stale_data.get("run_id")
         old_started_at = stale_data.get("started_at")
@@ -2708,6 +2733,32 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         # P1-1：先判别「可能已成功、仅终态未落盘」与「硬杀残留」——对前者引导回滚
         # 会把已成功交付的链整链 DELETE（codex 实测）。
         likely_completed, likely_reason = _judge_likely_completed(stale_data)
+        # P1-12 方案 C：--recover-stale 的自动恢复前置判定。所有权只认旧 manifest 的
+        # rollback_plan / file_journals / in_flight（它们只记本链创建的 ID 与文件），
+        # 不按名字猜：rollback_sequence 给出「有撤销面的段」与「写了库却无撤销面的段」。
+        # 四道前置门（任一不满足即拒绝恢复、照旧 fail-closed）：
+        #   ① likely_completed=false；② 无残留 in_flight；③ 目标库与本次 --db 一致；
+        #   ④ rollback_sequence 无 gaps（每个写库调用都有回滚条目）。
+        stale_recovery_segments: list[dict] = []
+        stale_recovery_gaps: list[str] = []
+        stale_recovery_decline: Optional[str] = None
+        if recover_stale and not likely_completed:
+            if old_in_flight:
+                stale_recovery_decline = (
+                    "--recover-stale 拒绝自动恢复：残留 in_flight 非空，该次调用不在自动回滚范围"
+                    "（rollback_plan 里没有它），文件面需人工处理")
+            elif str(stale_data.get("db") or "") != str(db):
+                stale_recovery_decline = (
+                    "--recover-stale 拒绝自动恢复：旧 manifest 的目标库 {!r} 与本次 --db {!r} "
+                    "不一致，不是同一条链的重跑，不在自动回滚范围".format(
+                        stale_data.get("db"), db))
+            else:
+                stale_recovery_segments, stale_recovery_gaps = rollback_sequence(stale_data)
+                if stale_recovery_gaps:
+                    stale_recovery_decline = (
+                        "--recover-stale 拒绝自动恢复：旧 run 有 {} 段写了库但在 rollback_plan/"
+                        "file_journals 里没有撤销条目（下列 gap 逐条列出），自动恢复只覆盖有"
+                        "回滚条目的步骤，本次不自动恢复".format(len(stale_recovery_gaps)))
         dry_run_hint_suffix = "（不要加 --apply）" if likely_completed else "，确认后加 `--apply`，再重跑。"
         msg_parts = [
             f"检测到同目录下存在未收口的运行中旧 manifest (run_id={old_run_id!r}, started_at={old_started_at!r})",
@@ -2741,11 +2792,106 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 # P1-2：in_flight 的调用不在 rollback_plan 里、run_rollback 不消费它——
                 # hint 不得暗示自动回滚已覆盖该次调用。
                 hint += _in_flight_gap_hint(old_in_flight)
+        if recover_stale:
+            # P1-12 方案 C：拒绝原因写进 hint → stopped/errors/报告，日志与报告同源。
+            if likely_completed:
+                hint += ("--recover-stale 对 likely_completed=true 一律拒绝自动恢复："
+                         "先人工核对，再决定归档或回滚。")
+            elif stale_recovery_decline:
+                hint += stale_recovery_decline
+                if stale_recovery_gaps:
+                    hint += "；" + "；".join(stale_recovery_gaps)
         msg_parts.append(hint)
         stopped_msg = "；".join(msg_parts)
 
-        if apply:
-            # fail-closed: 不写任何东西
+        if apply and recover_stale and stale_recovery_decline is None and not likely_completed:
+            # P1-12 方案 C：四道前置门全过 → 按旧 manifest 的同一份 rollback_plan 执行
+            # 既有回滚（复用 _auto_rollback_chain：与链失败自动回滚、--rollback-manifest
+            # 同一条实现），成功后置 rolled_back、归档旧 manifest，再开始本次运行。
+            stale_recovery = _auto_rollback_chain(stale_data, db, sql_runner=sql_runner)
+            if not stale_recovery.get("ok"):
+                # 回滚失败 → fail-closed：manifest 保持 running，本次一个接口都不调。
+                stopped_msg = (
+                    "--recover-stale 自动回滚未完全成功，fail-closed：{}；"
+                    "旧 manifest 保持 running（路径: {}），未撤销项见 stale_manifest_recovery；"
+                    "人工处理：核对后执行 `python mup_excel_build.py --rollback-manifest {} --apply`"
+                    .format(stale_recovery.get("stopped") or "存在失败/缺口",
+                            manifest_str, manifest_str))
+                return {
+                    "ok": False, "mode": mode, "db": db, "excel": str(excel_path),
+                    "out_dir": str(out_dir_path), "run_id": run_id,
+                    "status": "failed", "started_at": started_at,
+                    "finished_at": _now_iso(),
+                    "in_flight": None,
+                    "errors": [stopped_msg]
+                        + ["[{}段] {}".format(s.get("order"), s.get("message") or s.get("status"))
+                           for s in stale_recovery.get("segments", [])
+                           if s.get("status") in ("missing", "failed", "not-run")],
+                    "warnings": [], "steps": [], "stopped": stopped_msg,
+                    "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                    "stale_manifest": {
+                        "path": manifest_str, "run_id": old_run_id,
+                        "started_at": old_started_at, "in_flight": old_in_flight,
+                        "likely_completed": likely_completed,
+                        "likely_completed_reason": likely_reason,
+                        "recovery_hint": hint,
+                    },
+                    "stale_manifest_recovery": dict(stale_recovery, requested=True, executed=True),
+                }
+            if not _mark_manifest_rolled_back(manifest_path):
+                # 置终态失败（读/写报错）→ fail-closed：旧 manifest 保持 running，
+                # 不允许在收口状态不明时继续本次运行。
+                stopped_msg = (
+                    "--recover-stale 回滚已执行，但旧 manifest 置 rolled_back 失败（读写报错），"
+                    "fail-closed：{}；旧 manifest 保持 running。人工处理：核对回滚结果后"
+                    "手工改名归档该 manifest 再重跑".format(manifest_str))
+                return {
+                    "ok": False, "mode": mode, "db": db, "excel": str(excel_path),
+                    "out_dir": str(out_dir_path), "run_id": run_id,
+                    "status": "failed", "started_at": started_at,
+                    "finished_at": _now_iso(),
+                    "in_flight": None, "errors": [stopped_msg], "warnings": [],
+                    "steps": [], "stopped": stopped_msg,
+                    "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                    "stale_manifest": {
+                        "path": manifest_str, "run_id": old_run_id,
+                        "started_at": old_started_at, "in_flight": old_in_flight,
+                        "likely_completed": likely_completed,
+                        "likely_completed_reason": likely_reason,
+                        "recovery_hint": hint,
+                    },
+                    "stale_manifest_recovery": {
+                        "requested": True, "executed": True, "ok": True,
+                        "manifest_status_updated": False,
+                        "path": manifest_str, "run_id": old_run_id,
+                        "segments": stale_recovery.get("segments", []),
+                        "gaps": [], "archive_path": None,
+                    },
+                }
+            archive_path = _archive_previous_manifest(manifest_path)
+            if archive_path is None:
+                # 归档失败不在这里 fail-closed：旧 manifest 已是终态 rolled_back，
+                # 下方 apply 归档闸会再试一次，仍失败才挡住新 running manifest 的写入。
+                early_warnings.append(
+                    "[WARN] 旧 manifest 归档失败（改名失败）：{}；已置 rolled_back，"
+                    "写新 running manifest 前的归档闸会再次尝试".format(manifest_str))
+            stale_recovery_report = {
+                "requested": True, "executed": True,
+                "ok": True, "manifest_status_updated": True,
+                "path": manifest_str, "run_id": old_run_id,
+                "started_at": old_started_at,
+                "db": db,
+                "segments": stale_recovery.get("segments", []),
+                "gaps": [],
+                "archive_path": str(archive_path) if archive_path else None,
+            }
+            early_warnings.append(
+                "[recover-stale] 已按旧 manifest (run_id={}) 的 rollback_plan 逆序回滚 {} 段，"
+                "旧 manifest 置 rolled_back 并归档至 {}，本次运行继续".format(
+                    old_run_id, len(stale_recovery_report["segments"]),
+                    stale_recovery_report["archive_path"] or "（归档失败，见 WARN）"))
+        elif apply:
+            # fail-closed: 不写任何东西（带不带 --recover-stale 同形；拒绝原因见 recover_stale 字段）
             stale_report: dict = {
                 "path": manifest_str,
                 "run_id": old_run_id,
@@ -2755,6 +2901,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "likely_completed_reason": likely_reason,
                 "recovery_hint": hint,
             }
+            if recover_stale:
+                stale_report["recover_stale"] = {
+                    "requested": True,
+                    "executed": False,
+                    "declined_reason": (
+                        "likely_completed=true：疑似已成功交付，--recover-stale 也不自动回滚（先人工核对）"
+                        if likely_completed else stale_recovery_decline),
+                    "declined_gaps": list(stale_recovery_gaps),
+                }
             if old_in_flight:
                 # P1-2：给人工核查的可执行入口（不自动执行 journal 撤销，保持人工确认）。
                 stale_report["in_flight_recovery"] = {
@@ -2783,6 +2938,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 f"先核对 steps 与交付产物；确认成功则不要回滚，手工改名归档后重跑。"
                 f"dry-run 不拦截，但 --apply 将被拒绝直至清理。"
                 f"查看回滚序列可先执行 `python mup_excel_build.py --rollback-manifest {manifest_str}`（不要加 --apply）。"
+                + ("--recover-stale 对 likely_completed=true 一律拒绝自动恢复（先人工核对）。"
+                   if recover_stale else "")
             )
         else:
             parse_warnings.append(
@@ -2793,6 +2950,22 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 # P2-4：null journal 不给 rollback_journal(...) 外形（复用同一文案）。
                 + (_in_flight_gap_hint(old_in_flight) if old_in_flight else "")
             )
+        if recover_stale and not likely_completed:
+            if stale_recovery_decline:
+                # 有步没回滚条目 / in_flight / 库不一致：本次（apply 时）不自动恢复。
+                parse_warnings.append(
+                    "[WARN] " + stale_recovery_decline
+                    + ("；" + "；".join(stale_recovery_gaps) if stale_recovery_gaps else ""))
+            elif stale_recovery_segments:
+                # P1-12 方案 C ④：dry-run 只预告将撤销什么，不执行任何回滚。
+                parse_warnings.append(
+                    "[WARN] --recover-stale（dry-run 预告）：加 --apply 将先自动按逆序回滚以下 {} 段再重跑"
+                    "（本次 dry-run 不执行任何回滚）：{}".format(
+                        len(stale_recovery_segments),
+                        "；".join("第 {} 段 sheet={} <- {}".format(
+                            s.get("order"), s.get("sheet"),
+                            s.get("sql_path") or "（仅文件面撤销）")
+                            for s in reversed(stale_recovery_segments))))
 
     base_reader = query_rows or sr.default_query_rows
 
@@ -3365,6 +3538,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               "in_flight": None}
     if rollback_summary is not None:
         result["rollback_summary"] = rollback_summary
+    if stale_recovery_report is not None:
+        # P1-12 方案 C：本次运行开头对旧 running 残留做过的自动恢复（回滚+归档）。
+        result["stale_manifest_recovery"] = stale_recovery_report
 
     if apply:
         _save_manifest(final_status, in_flight_val=None, finished=True,
@@ -3833,6 +4009,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "工作簿如果带了该综合的 synthesis 行，仍要求 "
                              "compute-curtailment=true")
     parser.add_argument("--out-dir", help="manifest 与各步 plan/rollback 产物目录")
+    parser.add_argument("--recover-stale", action="store_true",
+                        help="P1-12 方案 C：--apply 重跑同一 --out-dir 时，若上次 running 残留"
+                             "被旧 manifest 证明是本链自己没跑完的半成品（likely_completed=false、"
+                             "无 in_flight、目标库一致、每段写库调用都有 rollback 条目），先按既有"
+                             "回滚机制清掉再重跑；其余同名残留一律照旧 fail-closed 由人处理。"
+                             "dry-run 只预告将撤销什么，不执行回滚")
     parser.add_argument("--json", action="store_true",
                         help="stdout 只输出完整 JSON 负载（跑链=excel_build_manifest；"
                              "--rollback-manifest=回滚序列/回滚报告）")
@@ -3882,7 +4064,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                            vault_root=args.vault_root, mup_dir=args.mup_dir,
                            allow_production_vault_readonly=args.allow_production_vault_readonly,
                            mup_vault_root=mup_vault_root,
-                           assume_curtailment_enabled=args.assume_curtailment_enabled)
+                           assume_curtailment_enabled=args.assume_curtailment_enabled,
+                           recover_stale=args.recover_stale)
     except KeyboardInterrupt:
         print("[WARN] 全链执行被用户中断 (KeyboardInterrupt)")
         return EXIT_CHAIN

@@ -65,6 +65,7 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 | `--rollback-manifest` | 同吃上面两道守卫（回滚也是写操作） |
 | 运行中旧 manifest 残留（`--apply` 前置） | 目标目录发现 `status=="running"` 时 fail-closed 拦截；先判别「可能已成功、仅终态未落盘」（`likely_completed=true`：steps 全部 ok/skipped、无 in_flight、stopped 为空）——此时指引**不要回滚**，核对 steps 与交付产物、确认成功后手工改名归档再重跑；存在 failed/中断 steps 或 in_flight 非空时仍指引先 `--rollback-manifest` 清理 |
 | 残留 in_flight（`--apply` 前置） | in_flight 的那次调用**不在自动回滚范围**（`run_rollback` 只消费 `rollback_plan`）：`stale_manifest.in_flight_recovery` 给出 work_dir/journal，文本模式补 `[ALERT]` 一行；文件面可手工 `mup_file_journal.rollback_journal(<journal 路径>)` 撤销（不自动执行） |
+| `--recover-stale`（P1-12 方案 C） | 带 `--apply` 重跑同一 `--out-dir` 时，若上次 running 残留被旧 manifest 证明是**本链自己没跑完的半成品**，先按既有回滚机制清理再重跑。四道前置门（任一不满足即照旧 fail-closed，由人处理）：① `likely_completed=false`（疑似已交付的链带开关也**拒绝**，提示先人工核对）；② 无残留 in_flight（该次调用不在自动回滚范围）；③ 旧 manifest 的 `db` 与本次 `--db` 一致；④ `rollback_sequence` 无 gaps——**自动恢复只覆盖有 rollback 条目的步骤**，某段写了库而没有回滚条目时拒绝自动恢复并把 gap 逐条写进日志与报告。四门全过：按同一份 `rollback_plan` 逆序执行既有回滚（`_auto_rollback_chain`）→ 旧 manifest 置 `rolled_back` → 按 run_id 归档 → 本次运行继续；结果在 `stale_manifest_recovery` 与 `[recover-stale]` warning。回滚失败 fail-closed：旧 manifest 保持 running，一个接口都不调。dry-run + 开关只**预告**将撤销什么，不执行任何回滚。所有权只来自旧 manifest 的 `rollback_plan`/`file_journals`/`in_flight`，不按名字猜 |
 | 旧 manifest 不可解析（`--apply` 前置） | 不静默跳过：加 warning「归档前请人工确认」，仍按归档流程处理——先把旧文件改名归档再写新 running manifest，不覆盖之前的证据 |
 | 初始运行 manifest 写失败（`--apply` 前置） | fail-closed：不调用任何接口、不写库，`stopped` 含「无法建立运行 manifest，崩溃恢复不可用」与异常信息（中期/终态写失败仍降级 warning + stderr 即时输出） |
 | 终态旧 manifest 归档 | 目标目录已有终态 manifest 时，新运行前原子改名为 `excel_build_manifest.<旧run_id>.json`，不覆盖旧文件 |
@@ -100,17 +101,24 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manifest.json ^
     --db MUPLocalDb_try_verify --apply
 
-# 5) 异常崩溃/强杀后的前置检查与恢复（P1-9）：
+# 5) 异常崩溃/强杀后的前置检查与恢复（P1-9 / P1-12 方案 C）：
 # 若运行过程中进程被杀或崩溃，目标目录会留下 status="running" 的增量 manifest。
 # 再次以 --apply 启动时，编排器在任何接口调用前 fail-closed 拦截，提示旧 run_id、
 # started_at 与残留 in_flight。编排器会先判别残留性质：
 #   · likely_completed=true（steps 全部 ok/skipped、无 in_flight、stopped 为空）：
 #     疑似「链已成功、仅终态落盘失败」——先核对 steps 与交付产物；确认成功则
 #     不要回滚（回滚会把已交付的链整链 DELETE），手工把该 manifest 改名归档后重跑。
-#   · 否则（存在 failed/中断 steps 或 in_flight 非空）：先按上述步骤 4 执行逆序
-#     回滚清理残留，再重新跑全链。注意 in_flight 的那次调用不在自动回滚范围：
+#     --recover-stale 对这种情况一律拒绝，不会替你回滚。
+#   · 否则（存在 failed/中断 steps 或 in_flight 非空）：两条路——
+#     a) 自动（P1-12 方案 C）：重跑时加 --recover-stale --apply。旧 manifest 证明
+#        「本链没跑完」（likely_completed=false、无 in_flight、同库、每段写库调用
+#        都有 rollback 条目）时，编排器先按同一份 rollback_plan 逆序回滚、置
+#        rolled_back、归档旧 manifest，再开始本次运行；结果见 stale_manifest_recovery。
+#     b) 手工：先按上述步骤 4 执行逆序回滚清理残留，再重新跑全链。
+#     注意 in_flight 的那次调用不在自动回滚范围（--recover-stale 也不覆盖）：
 #     检查其 work_dir 下的 rollback.sql，文件面可用 mup_file_journal.rollback_journal
-#     (<journal 路径>) 手工撤销。
+#     (<journal 路径>) 手工撤销。有段写了库而没有回滚条目（rollback_gaps）时，
+#     --recover-stale 拒绝自动恢复，gap 逐条列出，由人处理。
 ```
 
 参数要点：
@@ -121,6 +129,9 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 - `--out-dir`：manifest 与各步 plan/rollback 的落盘目录；缺省在系统临时目录。
   **同一 `--out-dir` 不支持并发 `--apply`**：并发运行会 last-writer-wins 互相覆盖
   manifest，rollback 证据可能丢失；同一目录的链必须串行执行。
+  串行重跑时的 `--recover-stale`（P1-12 方案 C）也只帮你清理**有 rollback 条目的
+  步骤**：某段写了库而没有回滚条目（gap）、或旧 manifest 无法证明「本链没跑完」时，
+  自动恢复拒绝执行，残留照旧 fail-closed 由人处理。
   时间口径：manifest/report 正文里的 `started_at`/`finished_at`/`rolled_back_at`
   为本地时区 ISO 8601（含 `+HH:MM` 偏移）；归档备份文件名
   （`legacy-YYYYmmddTHHMMSSZ`）里的时间戳为 UTC。
