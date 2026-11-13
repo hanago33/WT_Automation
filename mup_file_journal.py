@@ -18,11 +18,12 @@ DB 写入有 `rollback.sql`，文件写入过去没有撤销面：写后校验�
 
 * journal 自身原子写（同目录临时文件 + fsync + `os.replace`），每条记录立即落盘，
   Ctrl-C 不会留下截断的 journal；截断的 journal 比没有 journal 更危险。
-* 路径一律绝对路径，且必须落在记录里声明的 `root`（调用方给的 out_dir / workspace）内。
-  越界即拒绝——否则一份被改过的 journal 就是任意删除器。
+* 路径一律解析为真实绝对路径，且必须落在记录里声明的 `root`（调用方给的
+  out_dir / workspace）内。`..`、符号链接/junction 解析后越界即拒绝——否则一份
+  被改过的 journal 就是任意删除器。
 * journal 损坏、schema 不符、条目缺字段 → 抛 `FileJournalError`，不降级、不猜。
-* 删除前校验：仅当文件仍存在且（记录 digest 为空或与当前字节一致）才删；文件被外部
-  改过 → 记 `conflict` 并保留，绝不静默删。
+* 删除前校验：仅当文件仍存在且与记录 digest 一致才删；文件被外部改过 → 记
+  `conflict` 并保留，绝不静默删。digest 是必需字段，不提供“未知所以照删”的降级。
 * 回滚可重入：已删除的文件记 `already_absent`，已还原的备份记 `already_restored`。
 * `mark_completed()` 之后的 journal 不再参与撤销（成功完成的产物不该被一次误调用清掉）。
 """
@@ -49,11 +50,14 @@ __all__ = [
     "mark_journal_completed",
 ]
 
-SCHEMA = "mup_file_journal/v1"
+SCHEMA = "mup_file_journal/v2"
 DEFAULT_JOURNAL_NAME = "files_journal.json"
 
 # 每条记录必须齐全的字段；缺任何一个都视为损坏（不猜默认值）。
-_ENTRY_KEYS = ("path", "root", "owner", "action", "digest", "prior_digest", "backup")
+_ENTRY_KEYS = (
+    "path", "root", "owner", "action", "digest", "prior_digest", "backup",
+    "backup_digest",
+)
 _ACTIONS = ("create", "replace")
 
 
@@ -96,11 +100,12 @@ def as_journal(value: "FileJournal | str | os.PathLike[str] | None") -> Optional
 
 
 def _abspath(path: str | os.PathLike[str]) -> str:
-    return os.path.normcase(os.path.abspath(str(path)))
+    """规范化为真实路径；不存在路径也解析其已有父目录中的链接。"""
+    return os.path.normcase(os.path.realpath(os.path.abspath(str(path))))
 
 
 def _inside(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
-    """path 是否落在 root 之内（同盘、按大小写归一后的前缀比较）。"""
+    """path 是否落在 root 之内（先解析链接，再按大小写归一后的前缀比较）。"""
     target = _abspath(path)
     base = _abspath(root)
     try:
@@ -205,6 +210,11 @@ class FileJournal:
         action = entry["action"]
         if action not in _ACTIONS:
             raise FileJournalError(f"journal 第 {index} 条记录 action 非法: {action!r}")
+        digest = entry["digest"]
+        if not isinstance(digest, str) or not digest:
+            raise FileJournalError(
+                f"journal 第 {index} 条记录缺 digest（无法校验外部修改）: {path}"
+            )
         if action == "replace" and not entry.get("backup"):
             raise FileJournalError(
                 f"journal 第 {index} 条记录是 replace 但无 backup: {path}"
@@ -213,13 +223,31 @@ class FileJournal:
             raise FileJournalError(
                 f"journal 第 {index} 条记录越界（{path} 不在 {root} 内）"
             )
+        backup = entry.get("backup")
+        backup_digest = entry.get("backup_digest")
+        if action == "replace":
+            if not isinstance(backup, str) or not os.path.isabs(backup):
+                raise FileJournalError(
+                    f"journal 第 {index} 条记录 backup 不是绝对路径: {backup!r}"
+                )
+            if not _inside(backup, root):
+                raise FileJournalError(
+                    f"journal 第 {index} 条记录 backup 越界（{backup} 不在 {root} 内）"
+                )
+            if not isinstance(backup_digest, str) or not backup_digest:
+                raise FileJournalError(
+                    f"journal 第 {index} 条记录缺 backup_digest: {path}"
+                )
         clean = dict(entry)
-        clean["path"] = os.path.abspath(path)
-        clean["root"] = os.path.abspath(root)
-        clean["digest"] = str(entry["digest"] or "")
+        clean["path"] = os.path.realpath(os.path.abspath(path))
+        clean["root"] = os.path.realpath(os.path.abspath(root))
+        clean["digest"] = str(digest)
         clean["prior_digest"] = str(entry["prior_digest"] or "")
         clean["owner"] = str(entry["owner"] or "")
-        clean["backup"] = str(entry["backup"]) if entry["backup"] else None
+        clean["backup"] = (
+            os.path.realpath(os.path.abspath(backup)) if backup else None
+        )
+        clean["backup_digest"] = str(backup_digest or "")
         return clean
 
     # --- 写入 --------------------------------------------------------------
@@ -246,7 +274,8 @@ class FileJournal:
     def _add(self, entry: dict[str, Any]) -> dict[str, Any]:
         if self._completed:
             raise FileJournalError(
-                f"journal 已标记 completed，拒绝追加记录: {self.path}"
+                f"journal 已标记 completed，拒绝追加记录: {self.path}；"
+                "复跑请用新的 --file-journal 路径"
             )
         checked = self._validate_entry(entry, len(self._entries))
         self._entries.append(checked)
@@ -259,24 +288,29 @@ class FileJournal:
 
     def record_create(self, path: str | os.PathLike[str], owner: str,
                       root: str | os.PathLike[str],
-                      digest: Optional[str] = None) -> dict[str, Any]:
-        """记录「本次运行新建的文件」。digest 是即将写入字节的 sha256（未知可留空）。"""
-        target = os.path.abspath(str(path))
+                      digest: str) -> dict[str, Any]:
+        """记录「本次运行新建的文件」；digest 是即将写入字节的 sha256。"""
+        target = os.path.realpath(os.path.abspath(str(path)))
+        if not digest:
+            raise FileJournalError("record_create 必须提供 digest")
         return self._add({
             "path": target,
-            "root": os.path.abspath(str(root)),
+            "root": os.path.realpath(os.path.abspath(str(root))),
             "owner": owner,
             "action": "create",
-            "digest": digest or "",
+            "digest": digest,
             "prior_digest": "",
             "backup": None,
+            "backup_digest": "",
         })
 
     def record_replace(self, path: str | os.PathLike[str], backup_dir: str | os.PathLike[str],
                        owner: str, root: str | os.PathLike[str],
-                       digest: Optional[str] = None) -> dict[str, Any]:
+                       digest: str) -> dict[str, Any]:
         """记录「即将覆盖的既有文件」：先把原字节备份进 journal 目录，再允许覆盖。"""
-        target = os.path.abspath(str(path))
+        if not digest:
+            raise FileJournalError("record_replace 必须提供 digest")
+        target = os.path.realpath(os.path.abspath(str(path)))
         if not _inside(target, root):
             raise FileJournalError(f"路径越界（{target} 不在 {root} 内），拒绝记录")
         if not os.path.isfile(target):
@@ -290,28 +324,40 @@ class FileJournal:
         try:
             backup_dir.mkdir(parents=True, exist_ok=True)
             backup = backup_dir / ("%s.%s.bak" % (Path(target).name, prior_digest[:12]))
-            backup.write_bytes(original)
+            _atomic_write_bytes(backup, original)
         except OSError as exc:
             raise FileJournalError(f"备份原文件失败: {target}: {exc}") from exc
+        real_root = os.path.realpath(os.path.abspath(str(root)))
+        real_backup = os.path.realpath(os.path.abspath(str(backup)))
+        if not _inside(real_backup, real_root):
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+            raise FileJournalError(
+                f"备份目录越界（{real_backup} 不在 {real_root} 内），拒绝记录"
+            )
         return self._add({
             "path": target,
-            "root": os.path.abspath(str(root)),
+            "root": real_root,
             "owner": owner,
             "action": "replace",
-            "digest": digest or "",
+            "digest": digest,
             "prior_digest": prior_digest,
-            "backup": str(backup),
+            "backup": real_backup,
+            "backup_digest": prior_digest,
         })
 
     def record_write(self, path: str | os.PathLike[str], owner: str,
                      root: str | os.PathLike[str],
-                     digest: Optional[str] = None,
+                     digest: str,
                      backup_dir: Optional[str | os.PathLike[str]] = None
                      ) -> dict[str, Any]:
         """写盘前的统一入口：目标已存在走 record_replace，否则 record_create。"""
         target = Path(str(path))
         if target.exists():
-            base = backup_dir if backup_dir is not None else Path(self.path).parent / "backups"
+            base = (backup_dir if backup_dir is not None
+                    else Path(root) / ".mup_file_journal_backups")
             return self.record_replace(target, base, owner=owner, root=root, digest=digest)
         return self.record_create(target, owner=owner, root=root, digest=digest)
 
@@ -367,8 +413,8 @@ class FileJournal:
         return report
 
     def _rollback_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
-        path = entry["path"]
-        root = entry["root"]
+        path = os.path.realpath(entry["path"])
+        root = os.path.realpath(entry["root"])
         base = {"path": path, "owner": entry["owner"], "action": entry["action"]}
         # 二次校验：journal 可能被外部改过，回滚时再验一遍越界。
         if not _inside(path, root):
@@ -380,30 +426,43 @@ class FileJournal:
             if not os.path.isfile(path):
                 return dict(base, status="conflict", detail="路径存在但不是普通文件，保留")
             recorded = entry["digest"]
-            if recorded:
-                try:
-                    current = sha256_file(path)
-                except OSError as exc:
-                    return dict(base, status="failed", detail=f"无法校验当前文件: {exc}")
-                if current != recorded:
-                    return dict(base, status="conflict",
-                                detail="文件已被外部修改（digest 不符），保留不删",
-                                recorded_digest=recorded, current_digest=current)
+            if not recorded:
+                return dict(base, status="failed", detail="记录缺 digest，拒绝删除")
+            try:
+                current = sha256_file(path)
+            except OSError as exc:
+                return dict(base, status="failed", detail=f"无法校验当前文件: {exc}")
+            if current != recorded:
+                return dict(base, status="conflict",
+                            detail="文件已被外部修改（digest 不符），保留不删",
+                            recorded_digest=recorded, current_digest=current)
             try:
                 os.unlink(path)
             except OSError as exc:
                 return dict(base, status="failed", detail=f"删除失败: {exc}")
             return dict(base, status="removed", detail="已删除本次新建文件")
         # replace：先看备份在不在（备份丢了就不能假装还原成功）
-        backup = entry["backup"]
+        backup = os.path.realpath(entry["backup"]) if entry["backup"] else None
         if not backup or not os.path.isfile(backup):
             return dict(base, status="failed",
                         detail=f"备份缺失、无法还原: {backup}")
+        if not _inside(backup, root):
+            return dict(base, status="failed",
+                        detail=f"备份越界（{backup} 不在 {root} 内），拒绝使用")
         try:
             original = Path(backup).read_bytes()
         except OSError as exc:
             return dict(base, status="failed", detail=f"备份不可读: {exc}")
-        prior_digest = entry["prior_digest"] or sha256_bytes(original)
+        prior_digest = entry["prior_digest"]
+        backup_digest = entry["backup_digest"]
+        actual_backup_digest = sha256_bytes(original)
+        if not prior_digest or not backup_digest:
+            return dict(base, status="failed", detail="记录缺 prior_digest/backup_digest")
+        if actual_backup_digest != backup_digest or actual_backup_digest != prior_digest:
+            return dict(base, status="failed",
+                        detail="备份字节与记录 digest 不符，拒绝还原",
+                        backup_digest=backup_digest,
+                        actual_backup_digest=actual_backup_digest)
         if exists and os.path.isfile(path):
             try:
                 current = sha256_file(path)
@@ -412,7 +471,9 @@ class FileJournal:
             if current == prior_digest:
                 return dict(base, status="already_restored", detail="已是原始字节（幂等）")
             recorded = entry["digest"]
-            if recorded and current != recorded:
+            if not recorded:
+                return dict(base, status="failed", detail="记录缺 digest，拒绝覆盖")
+            if current != recorded:
                 return dict(base, status="conflict",
                             detail="文件已被外部修改（digest 不符），保留不还原",
                             recorded_digest=recorded, current_digest=current)
@@ -444,10 +505,16 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
         raise
 
 
-def rollback_journal(path: str | os.PathLike[str]) -> dict[str, Any]:
-    """按路径撤销一份 journal（编排器用）。缺失/损坏都返回带 error 的失败 payload。"""
+def rollback_journal(path: str | os.PathLike[str],
+                     expect_existing: bool = False) -> dict[str, Any]:
+    """按路径撤销一份 journal（编排器用）。损坏返回带 error 的失败 payload。"""
     journal_path = Path(os.path.abspath(str(path)))
     if not journal_path.exists():
+        if expect_existing:
+            return {"ok": False, "journal": str(journal_path),
+                    "error": "已声明的 journal 不存在，无法确认文件撤销面",
+                    "removed": [], "restored": [], "conflicts": [], "failed": [],
+                    "already_absent": [], "already_restored": []}
         return {"ok": True, "journal": str(journal_path), "skipped": "journal 不存在",
                 "removed": [], "restored": [], "conflicts": [], "failed": [],
                 "already_absent": [], "already_restored": []}

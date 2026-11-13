@@ -578,7 +578,7 @@ def validate_turbine_coverage(polygon: LargeParkPolygon,
 
 def atomic_write(target_path: Path | str, data: bytes) -> str:
     """使用临时文件 + rename 原子写入磁盘，并返回内容 SHA-256 摘要。"""
-    target = Path(target_path).resolve()
+    target = Path(os.path.realpath(os.path.abspath(str(target_path))))
     target.parent.mkdir(parents=True, exist_ok=True)
     sha256 = hashlib.sha256(data).hexdigest()
 
@@ -1211,7 +1211,7 @@ def _verify(db: str, plan: LargeParkPlan) -> mw.ImportResult:
     if plan.file_plan is not None:
         # MUP 只在用户工作区（local_<用户>_<GUID>）下解析 Files.Path 相对路径；
         # 文件若落到数据根 base 下，编辑器读不到并中断整段尾流效应填充。
-        target = Path(plan.file_plan.target_path)
+        target = Path(os.path.realpath(os.path.abspath(str(plan.file_plan.target_path))))
         if not target.is_file():
             return mw.ImportResult(False, mw.ImportCode.VERIFY, f"多边形文件不在 MUP 用户工作区: {target}")
         if target.stat().st_size != plan.file_plan.size_bytes:
@@ -1344,6 +1344,7 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
             return mw.ImportResult(False, mw.ImportCode.INPUT, f"原子写入 GeoJSON 文件失败: {exc}")
 
     def _undo_file() -> str:
+        nonlocal file_report
         if written_file is None:
             return ""
         if journal is not None:
@@ -1352,12 +1353,15 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
             try:
                 report = journal.rollback()
             except (mup_file_journal.FileJournalError, OSError) as exc:
+                file_report = {"ok": False, "error": str(exc)}
                 return f"；文件 journal 撤销失败（需人工介入）: {exc}"
+            file_report = report
             if report.get("ok"):
                 return ""
             return "；文件 journal 撤销未完成（需人工介入）: %s" % json.dumps(
                 {k: report.get(k) for k in ("conflicts", "failed")}, ensure_ascii=False)
         err = _rollback_file(written_file, prior_file_bytes)
+        file_report = {"ok": err is None, "error": err or ""}
         return f"；文件回滚失败（需人工介入）: {err}" if err else ""
 
     def _undo_sql() -> tuple[bool, str]:
@@ -1368,14 +1372,25 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
             return False, f"回滚 SQL 调用异常: {exc}"
         return rb_ok, "" if rb_ok else (rb_err or rb_out)
 
+    db_report: dict = {"executed": False, "ok": False, "stdout": "", "stderr": "",
+                       "skipped": "尚未执行"}
+    file_report: dict = {"ok": True, "skipped": "未写文件"}
+
     def _fail_with_rollback(code: mw.ImportCode, headline: str) -> mw.ImportResult:
+        nonlocal db_report
         """写盘已完成后的任何失败：SQL 与磁盘都必须尝试回到写前状态。"""
         rb_ok, rb_detail = _undo_sql()
+        db_report = {"executed": True, "ok": rb_ok, "stdout": "",
+                     "stderr": "" if rb_ok else rb_detail, "skipped": ""}
         file_undo = _undo_file()
+        payload = {"db_rollback": db_report, "file_journal": file_report,
+                   "file_owner": "largepark"}
         if rb_ok:
-            return mw.ImportResult(False, code, f"{headline}，已自动执行 SQL 回滚{file_undo}")
+            return mw.ImportResult(False, code, f"{headline}，已自动执行 SQL 回滚{file_undo}",
+                                   data=payload)
         return mw.ImportResult(
-            False, code, f"{headline}且自动回滚失败（需人工介入）: {rb_detail}{file_undo}"
+            False, code, f"{headline}且自动回滚失败（需人工介入）: {rb_detail}{file_undo}",
+            data=payload,
         )
 
     try:
@@ -1384,8 +1399,12 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
         return _fail_with_rollback(mw.ImportCode.DB_WRITE, f"写库调用异常: {exc}")
     if not ok:
         # 事务批次 BEGIN…COMMIT 失败=未提交，只需撤掉本次写的文件。
+        file_undo = _undo_file()
         return mw.ImportResult(
-            False, mw.ImportCode.DB_WRITE, f"写库事务失败: {err or out}{_undo_file()}"
+            False, mw.ImportCode.DB_WRITE, f"写库事务失败: {err or out}{file_undo}",
+            data={"db_rollback": {"executed": False, "ok": True, "stdout": "",
+                                  "stderr": "", "skipped": "写库事务未提交"},
+                  "file_journal": file_report, "file_owner": "largepark"},
         )
 
     try:

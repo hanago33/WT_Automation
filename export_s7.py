@@ -26,6 +26,7 @@ import sys
 import copy
 import json
 import argparse
+from pathlib import Path
 from typing import Dict, List, Any, Optional
 
 import mup_vault_export
@@ -223,6 +224,8 @@ def run_export_s7(
       preserve_names: 是否保留源文件名（建议 True）。
       diagnostics: 可选外部诊断容器。
       file_journal: P0-3 可选；FileJournal 实例或路径（缺省落在 output_dir/files_journal.json）。
+                    本次拷出的五件套都会先记录再写盘；整批失败且没有合法交付时按它撤销，
+                    部分 case 已交付时保留交付物并在结果里写 retained_files + ok=false。
 
     返回完整执行报告 dict。
     """
@@ -271,42 +274,77 @@ def run_export_s7(
         diagnostics=diagnostics,
     )
 
-    # 3. 执行 Vault 直取拷贝
-    manifest = mup_vault_export.export_by_manifest(
-        manifest_or_param_table=manifest,
-        site=site,
-        output_dir=target_root,
-        vault_root=vault_root,
-        copy=copy,
-        preserve_names=preserve_names,
-        case_prefix=case_prefix,
-        case_name=case_name,
-        db_query_fn=db_query_fn,
-        diagnostics=diagnostics,
-        file_journal=file_journal,
-        journal_root=target_root,
-    )
-
-    # 4. 组装残余 36 步 GUI 流程包
-    residual_flow = build_residual_gui_flow(
-        manifest=manifest,
-    )
-    diagnostics["residual_gui_flow_steps"] = residual_flow.get("totalSteps", 0)
-
-    # 5. 校验敏感路径安全性
-    mup_vault_export.validate_manifest_safety(manifest)
+    # 3. 执行 Vault 直取拷贝 + 4. 组装残余流程 + 5. 敏感路径校验。
+    # P0-3：任一环抛错都不能让已复制文件成孤儿——先按本次 journal 撤销，再把
+    # 结构化失败结果返回（不再把异常裸奔给调用方、也不再让 file_journal_rollback
+    # 当恒 None 的占位）。
+    residual_flow: Dict[str, Any] = {}
+    pipeline_error = ""
+    try:
+        manifest = mup_vault_export.export_by_manifest(
+            manifest_or_param_table=manifest,
+            site=site,
+            output_dir=target_root,
+            vault_root=vault_root,
+            copy=copy,
+            preserve_names=preserve_names,
+            case_prefix=case_prefix,
+            case_name=case_name,
+            db_query_fn=db_query_fn,
+            diagnostics=diagnostics,
+            file_journal=file_journal,
+            journal_root=target_root,
+        )
+        residual_flow = build_residual_gui_flow(manifest=manifest)
+        diagnostics["residual_gui_flow_steps"] = residual_flow.get("totalSteps", 0)
+        mup_vault_export.validate_manifest_safety(manifest)
+    except Exception as exc:  # noqa: BLE001 — 失败必须带着撤销结果返回
+        pipeline_error = "S7 导出中断（%s）: %s" % (type(exc).__name__, exc)
+        diagnostics["export_exception"] = pipeline_error
 
     # 6. 构造返回摘要
-    outcome = "succeeded" if manifest.get("overall_status") == "succeeded" else "failed"
+    outcome = ("succeeded" if not pipeline_error
+               and manifest.get("overall_status") == "succeeded" else "failed")
     journal_done = None
-    if outcome == "succeeded" and owns_journal and file_journal is not None:
-        try:
-            file_journal.mark_completed()
-            journal_done = {"ok": True, "journal": str(file_journal.path), "completed": True}
-        except (mup_file_journal.FileJournalError, OSError) as exc:
-            journal_done = {"ok": False, "journal": str(file_journal.path),
-                            "error": "文件 journal 标记完成失败: %s" % exc}
+    file_journal_rollback: Optional[Dict[str, Any]] = None
+    retained_files: List[str] = []
+    if outcome == "succeeded":
+        if owns_journal and file_journal is not None and Path(file_journal.path).is_file():
+            try:
+                file_journal.mark_completed()
+                journal_done = {"ok": True, "journal": str(file_journal.path), "completed": True}
+            except (mup_file_journal.FileJournalError, OSError) as exc:
+                journal_done = {"ok": False, "journal": str(file_journal.path),
+                                "error": "文件 journal 标记完成失败: %s" % exc}
+    elif file_journal is not None:
+        delivered = _delivered_files(manifest)
+        if delivered and not pipeline_error:
+            # 既有语义：单 case 失败不影响其他 case——已交付的 mN 必须保留，不能为了
+            # 撤失败 case 把整批合法交付一起删掉。这里明确 ok=false + retained_files。
+            retained_files = delivered
+            file_journal_rollback = {
+                "ok": False,
+                "journal": str(file_journal.path),
+                "completed": False,
+                "retained_files": list(delivered),
+                "skipped": "保留部分交付：%d 个 case 已交付，未整批撤销"
+                           % int(manifest.get("delivered_cases_count") or 0),
+            }
+        else:
+            try:
+                file_journal_rollback = mup_file_journal.rollback_journal(file_journal.path)
+            except Exception as exc:  # noqa: BLE001 — journal 层不该抛，但别让失败报告消失
+                file_journal_rollback = {"ok": False, "journal": str(file_journal.path),
+                                         "error": "文件 journal 撤销异常: %s" % exc}
+            kept = [str(item.get("path")) for item in
+                    (list(file_journal_rollback.get("conflicts") or [])
+                     + list(file_journal_rollback.get("failed") or []))
+                    if isinstance(item, dict) and item.get("path")]
+            if kept:
+                retained_files = kept
+                file_journal_rollback["retained_files"] = list(kept)
     result = {
+        "ok": outcome == "succeeded",
         "outcome": outcome,
         "site": site,
         "case_prefix": case_prefix,
@@ -318,14 +356,28 @@ def run_export_s7(
         "gap_cases_count": manifest.get("gap_cases_count", 0),
         "copied_count": manifest.get("copied_count", 0),
         "file_journal": str(file_journal.path) if file_journal is not None else "",
-        "file_journal_rollback": manifest.get("file_journal_rollback"),
+        "file_journal_rollback": file_journal_rollback,
         "file_journal_completed": journal_done,
-        "failure_reason": manifest.get("failure_reason", ""),
+        "retained_files": retained_files,
+        "failure_reason": pipeline_error or manifest.get("failure_reason", ""),
         "residual_gui_flow_steps": residual_flow.get("totalSteps", 0),
         "diagnostics": diagnostics,
         "manifest": manifest,
     }
     return result
+
+
+def _delivered_files(manifest: Dict[str, Any]) -> List[str]:
+    """本次真正交付（status=export/delivered）且仍在盘上的文件路径。"""
+    files: List[str] = []
+    for case in manifest.get("cases") or []:
+        if case.get("status") not in ("export", "delivered"):
+            continue
+        for item in case.get("copied_files") or []:
+            target = item.get("target")
+            if target and Path(target).is_file():
+                files.append(str(target))
+    return files
 
 
 def main():
@@ -338,7 +390,8 @@ def main():
     parser.add_argument("--generate-flow", default=None, help="导出生成的残余 GUI flow JSON 路径")
     parser.add_argument("--file-journal", default=None,
                         help="写盘文件 journal 路径（缺省 <output-dir>/%s）；"
-                             "记录本次拷出的五件套，导出失败时据此撤销"
+                             "记录本次拷出的五件套。整批失败且没有合法交付时据它撤销；"
+                             "部分 case 已交付时保留交付物（结果写 retained_files、ok=false）"
                              % mup_file_journal.DEFAULT_JOURNAL_NAME)
 
     args = parser.parse_args()

@@ -31,9 +31,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mup_file_journal as fj
 import mup_excel_build as eb
 import mup_largepark_import as lp
+import mup_offline_export as moe
 import mup_terrain_import as t
 import mup_vault_export as ve
 import mup_weather_import as w
+import export_s7
 
 FAKE_DB = "MUPLocalDb_zc_test"
 
@@ -93,13 +95,15 @@ class TestJournalCore(unittest.TestCase):
             fresh = root / "new.bin"
             old = _write(root / "old.bin", b"OLD")
             journal = fj.FileJournal(root / "files_journal.json")
-            self.assertEqual(journal.record_write(fresh, owner="x", root=root)["action"],
+            self.assertEqual(journal.record_write(fresh, owner="x", root=root,
+                                                  digest=_digest(b"NEW"))["action"],
                              "create")
-            self.assertEqual(journal.record_write(old, owner="x", root=root)["action"],
+            self.assertEqual(journal.record_write(old, owner="x", root=root,
+                                                  digest=_digest(b"NEW"))["action"],
                              "replace")
-            # 未显式给 backup_dir 时退到 journal 同目录 backups/
+            # 默认备份目录必须与目标同根，备份才能通过 journal 的 root 护栏。
             backups = Path(journal.entries[1]["backup"]).parent
-            self.assertEqual(backups.name, "backups")
+            self.assertEqual(backups.name, ".mup_file_journal_backups")
 
     def test_external_modification_is_conflict_and_file_is_kept(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,8 +164,11 @@ class TestJournalCore(unittest.TestCase):
             journal = fj.FileJournal(root / "files_journal.json")
             journal.record_create(target, owner="x", root=root, digest=_digest(b"NEW"))
             journal.mark_completed()
-            with self.assertRaises(fj.FileJournalError):
-                journal.record_create(root / "b.bin", owner="x", root=root)
+            with self.assertRaises(fj.FileJournalError) as caught:
+                journal.record_create(root / "b.bin", owner="x", root=root,
+                                      digest=_digest(b"NEW"))
+            self.assertIn("--file-journal", str(caught.exception),
+                          "completed journal 复跑要把人指到新的 --file-journal 路径")
             report = journal.rollback()
             self.assertTrue(report["ok"])
             self.assertIn("completed", report["skipped"])
@@ -173,7 +180,8 @@ class TestJournalCore(unittest.TestCase):
             root = Path(tmp)
             journal = fj.FileJournal(root / "files_journal.json")
             for index in range(3):
-                journal.record_create(root / ("f%d.bin" % index), owner="x", root=root)
+                journal.record_create(root / ("f%d.bin" % index), owner="x", root=root,
+                                      digest=_digest(b"NEW"))
                 payload = _read_journal(journal.path)
                 self.assertEqual(len(payload["entries"]), index + 1)
                 self.assertEqual(payload["schema"], fj.SCHEMA)
@@ -221,7 +229,8 @@ class TestJournalCore(unittest.TestCase):
             outside = _write(Path(tmp) / "outside.bin", b"PRECIOUS")
             journal = fj.FileJournal(root / "files_journal.json")
             with self.assertRaises(fj.FileJournalError) as caught:
-                journal.record_create(outside, owner="x", root=root)
+                journal.record_create(outside, owner="x", root=root,
+                                      digest=_digest(b"PRECIOUS"))
             self.assertIn("越界", str(caught.exception))
 
             # 被改过的 journal（root 指到 work、path 指到外面）→ 载入即拒，文件不动
@@ -246,7 +255,8 @@ class TestJournalCore(unittest.TestCase):
             journal = fj.FileJournal(root / "files_journal.json")
             journal._entries.append({
                 "path": str(outside), "root": str(root), "owner": "x",
-                "action": "create", "digest": "", "prior_digest": "", "backup": None,
+                "action": "create", "digest": _digest(b"PRECIOUS"),
+                "prior_digest": "", "backup": None, "backup_digest": "",
             })
             report = journal.rollback()
             self.assertFalse(report["ok"])
@@ -260,14 +270,15 @@ class TestJournalCore(unittest.TestCase):
             journal = fj.FileJournal(root / "files_journal.json")
             with self.assertRaises(fj.FileJournalError):
                 journal.record_replace(root / "nope.bin", root / "backups",
-                                       owner="x", root=root)
+                                       owner="x", root=root, digest=_digest(b"NEW"))
 
     def test_replace_with_missing_backup_reports_failed_not_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = _write(root / "a.bin", b"OLD")
             journal = fj.FileJournal(root / "files_journal.json")
-            entry = journal.record_replace(target, root / "backups", owner="x", root=root)
+            entry = journal.record_replace(target, root / "backups", owner="x", root=root,
+                                           digest=_digest(b"NEW"))
             Path(entry["backup"]).unlink()
             report = journal.rollback()
             self.assertFalse(report["ok"])
@@ -285,7 +296,8 @@ class TestJournalCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             journal = fj.FileJournal(root / "files_journal.json")
-            journal.record_create(root / "a.bin", owner="x", root=root)
+            journal.record_create(root / "a.bin", owner="x", root=root,
+                                  digest=_digest(b""))
             report = fj.mark_journal_completed(journal.path)
             self.assertTrue(report["ok"], report)
             self.assertEqual(report["entries"], 1)
@@ -331,6 +343,9 @@ class TestWeatherWriterJournal(unittest.TestCase):
             self.assertEqual(payload["entries"][0]["action"], "create")
             self.assertEqual(payload["entries"][0]["owner"], "weather")
             self.assertEqual(payload["entries"][0]["digest"], _digest(b"TIM"))
+            # P2-12：journal 只覆盖 vault .tim；freq/pct 中间产物必须如实列为未记录。
+            self.assertIn("unjournaled_writes", res.data)
+            self.assertIn("freq", res.data["file_journal_scope"]["unjournaled_writes"][0])
 
     def test_sql_failure_rolls_back_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -396,7 +411,8 @@ class TestWeatherWriterJournal(unittest.TestCase):
             journal_path = Path(tmp) / "files_journal.json"
             plan = self._plan()
             journal = fj.FileJournal(journal_path)
-            journal.record_create(vault / plan.vault_rel_path, owner="weather", root=vault)
+            journal.record_create(vault / plan.vault_rel_path, owner="weather", root=vault,
+                                  digest=_digest(b"TIM"))
             finalized = w._finalize_journal(journal_path)
             self.assertTrue(finalized["ok"], finalized)
             self.assertTrue(fj.FileJournal.load(journal_path).completed)
@@ -553,8 +569,8 @@ class TestVaultExportJournal(unittest.TestCase):
 class TestLargeParkWriterJournal(unittest.TestCase):
     """large-park 工作区 GeoJSON：本次新建才撤；覆盖要还原；既有孤儿不误删。"""
 
-    def _plan(self, td: Path, *, prior):
-        target = td / "vault" / "DATAFILES" / "LARGEPARK" / "f-1_largePark.json"
+    def _plan(self, td: Path, *, prior, filename="f-1_largePark.json"):
+        target = td / "vault" / "DATAFILES" / "LARGEPARK" / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         if prior is not None:
             target.write_bytes(prior)
@@ -639,6 +655,30 @@ class TestLargeParkWriterJournal(unittest.TestCase):
             self.assertFalse(res.ok)
             self.assertFalse(target.exists())
             self.assertEqual(orphan.read_bytes(), b"OLD ORPHAN")
+
+    def test_target_that_is_a_historical_orphan_is_replaced_then_restored(self):
+        """P1-10：本次目标恰好等于历史孤儿文件名 → 走 replace，只能还原旧字节，不许删。
+
+        孤儿（DB 无引用而留在工作区的 448afedc..._largePark.json）不在本次 journal 里；
+        但当本次 plan 指名同一个文件时，它就是「本次覆盖的既有文件」，撤销语义是
+        replace + 备份还原，而不是把它当本次新建产物删掉。
+        """
+        name = "448afedc-1111-2222-3333-444455556666_largePark.json"
+        with tempfile.TemporaryDirectory() as td:
+            plan, target = self._plan(Path(td), prior=b"OLD ORPHAN BYTES", filename=name)
+            journal_path = Path(td) / "files_journal.json"
+            with mock.patch.object(w, "_run_sql", return_value=(True, "", "")), \
+                    mock.patch.object(lp, "_verify",
+                                      return_value=w.ImportResult(
+                                          False, w.ImportCode.VERIFY, "mismatch")):
+                res = lp.apply_plan(FAKE_DB, plan, file_journal=journal_path)
+            self.assertFalse(res.ok)
+            self.assertTrue(target.is_file(), "历史孤儿被本次覆盖后只能还原，不能删除")
+            self.assertEqual(target.read_bytes(), b"OLD ORPHAN BYTES")
+            entry = _read_journal(journal_path)["entries"][0]
+            self.assertEqual(entry["action"], "replace")
+            self.assertEqual(entry["prior_digest"], _digest(b"OLD ORPHAN BYTES"))
+            self.assertTrue(Path(entry["backup"]).is_file())
 
     def test_externally_modified_geojson_is_kept(self):
         with tempfile.TemporaryDirectory() as td:
@@ -756,7 +796,7 @@ class TestExcelOrchestratorJournal(unittest.TestCase):
                                digest=_digest(b"NEW"))
             pending = fj.FileJournal(tmp / "pending.json")
             pending.record_create(tmp / "workspace" / "b.json", owner="largepark",
-                                  root=tmp / "workspace")
+                                  root=tmp / "workspace", digest=_digest(b"PENDING"))
 
             report = eb._finalize_file_journals([done.path, tmp / "absent.json"], True)
             self.assertTrue(report[0]["ok"], report)
@@ -765,10 +805,484 @@ class TestExcelOrchestratorJournal(unittest.TestCase):
             self.assertEqual(report[1]["skipped"], "journal 未生成（本次未写盘）")
 
             report = eb._finalize_file_journals([pending.path], False)
-            self.assertTrue(report[0]["ok"])
-            self.assertIn("rollback-manifest", report[0]["skipped"])
+            self.assertFalse(report[0]["ok"],
+                             "链失败时未撤销的 journal 不得用 ok=True 粉饰")
+            self.assertIn("pending_rollback", report[0])
             self.assertFalse(fj.FileJournal.load(pending.path).completed,
                              "链失败时不许收口，否则级联回滚撤不掉文件")
+
+            # P0-2：自动回滚覆盖该 journal 后，收口报告跟随真实撤销结果。
+            target = tmp / "workspace" / "b.json"
+            target.write_bytes(b"PENDING")
+            cleanup = fj.rollback_journal(pending.path)
+            self.assertTrue(cleanup["ok"], cleanup)
+            report = eb._finalize_file_journals(
+                [pending.path], False,
+                {"segments": [{"file_journal": str(pending.path),
+                               "file_journal_rollback": cleanup}]})
+            self.assertTrue(report[0]["ok"], report)
+            self.assertTrue(report[0]["rolled_back"])
+            self.assertFalse(target.exists())
+
+
+# --- P0-4：离线导出五件套接 journal -----------------------------------------
+
+class _StubWrp:
+    """export_case 渲染桩：不读真实 Vault，渲染面给固定小载荷。"""
+
+    def wind_turbine_labels(self):
+        return ["W1"]
+
+    def render_gui_text(self, labels):
+        return "FREQ,PAYLOAD\n"
+
+    def render_turbulence_gui_text(self, labels):
+        return "TURB,PAYLOAD\n"
+
+    def render_production_gui_text(self, labels, kind="with_wake"):
+        return "PROD,PAYLOAD\n"
+
+
+class _StubGateReport:
+    identity_ok = True
+    format_ok = True
+    freshness_checked = False
+    freshness_ok = True
+    reasons: list = []
+
+    def to_dict(self):
+        return {"stub": True}
+
+
+def _write_fake_workbooks(wrp, ctx, out_dir, prefix):
+    """构表桩：按真实命名写两份 xlsx，返回 role→path。"""
+    paths = {}
+    for suffix, role, payload in (("", "synthesis", b"XLSX-SYN"),
+                                  ("_IEC", "iec", b"XLSX-IEC")):
+        path = Path(out_dir) / (prefix + suffix + ".xlsx")
+        path.write_bytes(payload)
+        paths[role] = path
+    return paths
+
+
+def _offline_stubs():
+    return (
+        mock.patch.object(moe.expander, "open_wrp", return_value=_StubWrp()),
+        mock.patch.object(moe.expander, "verify_artifact", return_value=_StubGateReport()),
+        mock.patch.object(moe.excel, "export_case", side_effect=_write_fake_workbooks),
+    )
+
+
+class TestOfflineExportJournal(unittest.TestCase):
+    """P0-4：export_case 每次写盘前记录五件套 + manifest，可整批撤销。"""
+
+    def _run(self, tmp: Path, out: Path, journal_path, *, overwrite=False):
+        wrp = tmp / "junk_synthesis_2.wrp"
+        wrp.write_bytes(b"NOT-A-REAL-WRP")
+        patches = _offline_stubs()
+        with patches[0], patches[1], patches[2]:
+            return moe.export_case(out, wrp_path=wrp, synthesis=2, name="X",
+                                   overwrite=overwrite,
+                                   file_journal=journal_path, journal_root=out)
+
+    def test_every_five_piece_and_manifest_is_recorded_then_removed(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out = tmp / "out"
+            journal_path = tmp / "files_journal.json"
+            result = self._run(tmp, out, journal_path)
+
+            entries = fj.FileJournal.load(journal_path).entries
+            self.assertEqual(len(entries), 6, "五件套 + manifest 每条都要有记录")
+            self.assertEqual({entry["owner"] for entry in entries}, {"offline_export"})
+            self.assertEqual({entry["action"] for entry in entries}, {"create"})
+            recorded = {os.path.normcase(os.path.abspath(entry["path"]))
+                        for entry in entries}
+            expected = {os.path.normcase(os.path.abspath(str(path)))
+                        for path in result.files.values()}
+            self.assertEqual(recorded, expected)
+            for entry in entries:
+                self.assertEqual(entry["digest"],
+                                 _digest(Path(entry["path"]).read_bytes()),
+                                 "journal digest 必须等于真正落盘的字节")
+
+            report = fj.rollback_journal(journal_path)
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(len(report["removed"]), 6)
+            for path in result.files.values():
+                self.assertFalse(Path(path).exists())
+
+    def test_overwrite_existing_outputs_is_restored_on_rollback(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out = tmp / "out"
+            out.mkdir()
+            names = moe.build_output_names("X", 2)
+            old_freq = _write(out / names["frequency"], b"OLD-FREQ")
+            old_manifest = _write(out / names["manifest"], b"OLD-MANIFEST")
+            journal_path = tmp / "files_journal.json"
+            self._run(tmp, out, journal_path, overwrite=True)
+
+            actions = {Path(entry["path"]).name: entry["action"]
+                       for entry in fj.FileJournal.load(journal_path).entries}
+            self.assertEqual(actions[names["frequency"]], "replace")
+            self.assertEqual(actions[names["manifest"]], "replace")
+            self.assertNotEqual(old_freq.read_bytes(), b"OLD-FREQ")
+
+            report = fj.rollback_journal(journal_path)
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(old_freq.read_bytes(), b"OLD-FREQ")
+            self.assertEqual(old_manifest.read_bytes(), b"OLD-MANIFEST")
+
+    def test_journal_write_failure_refuses_all_targets(self):
+        """journal 落不了盘 → 第一份 .txt 都不写（fail-closed 拒绝写目标）。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out = tmp / "out"
+            out.mkdir()
+            blocker = tmp / "blocker"
+            blocker.write_bytes(b"NOT-A-DIRECTORY")
+            journal_path = blocker / "files_journal.json"
+            wrp = tmp / "junk_synthesis_2.wrp"
+            wrp.write_bytes(b"NOT-A-REAL-WRP")
+            patches = _offline_stubs()
+            with patches[0], patches[1], patches[2]:
+                with self.assertRaises(moe.OfflineExportError) as caught:
+                    moe.export_case(out, wrp_path=wrp, synthesis=2, name="X",
+                                    file_journal=journal_path, journal_root=out)
+            self.assertIn("导出中断", str(caught.exception))
+            self.assertEqual(list(out.iterdir()), [], "journal 失败时不得留下半套产物")
+
+    def test_corrupt_journal_fails_closed_before_any_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out = tmp / "out"
+            out.mkdir()
+            journal_path = tmp / "files_journal.json"
+            journal_path.write_text("{not json", encoding="utf-8")
+            wrp = tmp / "junk_synthesis_2.wrp"
+            wrp.write_bytes(b"NOT-A-REAL-WRP")
+            with self.assertRaises(fj.FileJournalError):
+                moe.export_case(out, wrp_path=wrp, synthesis=2, name="X",
+                                file_journal=journal_path, journal_root=out)
+            self.assertEqual(list(out.iterdir()), [])
+
+
+# --- P0-3：S7 导出失败撤销 ---------------------------------------------------
+
+class TestS7FailureJournalRollback(unittest.TestCase):
+    """S7：整批失败无交付 → 按 journal 撤销；部分 case 已交付 → 保留并 ok=false。"""
+
+    @staticmethod
+    def _vault(tmp: Path, cases: dict) -> Path:
+        vault = tmp / "vault"
+        syn = vault / "SYNTHESIS_FILES"
+        syn.mkdir(parents=True)
+        for n, suffixes in cases.items():
+            for suffix in suffixes:
+                (syn / ("JournalSite_synthesis_%d.%s" % (n, suffix))).write_text(
+                    "payload-%s" % suffix, encoding="utf-8")
+        return vault
+
+    def test_partial_delivery_is_retained_and_reported_ok_false(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault = self._vault(tmp, {1: ("wri",), 2: ("wri", "wrp")})
+            out = tmp / "04-WT输出"
+            res = export_s7.run_export_s7(
+                site="JournalSite",
+                param_table=[{"stepMode": "create", "synthesisName": "综合1",
+                              "wohler": "1"},
+                             {"stepMode": "copy", "synthesisName": "综合2",
+                              "wohler": "4"}],
+                output_dir=str(out), vault_root=str(vault), copy=True)
+
+            self.assertEqual(res["outcome"], "failed")
+            rollback = res["file_journal_rollback"]
+            self.assertIsNotNone(rollback, "S7 失败必须给出结构化撤销结果")
+            self.assertFalse(rollback["ok"])
+            self.assertIn("保留部分交付", rollback.get("skipped", ""))
+            self.assertTrue(res["retained_files"])
+            for path in res["retained_files"]:
+                self.assertTrue(Path(path).is_file(), "已交付 case 的文件不得被撤掉")
+            self.assertTrue((out / "m4" / "JournalSite_synthesis_2.wri").is_file())
+            self.assertFalse(fj.FileJournal.load(res["file_journal"]).completed,
+                             "失败时不得收口 journal")
+
+    def test_pipeline_exception_rolls_back_all_copied_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault = self._vault(tmp, {1: ("wri", "wrp", "wrt")})
+            out = tmp / "04-WT输出"
+            with mock.patch.object(ve, "validate_manifest_safety",
+                                   side_effect=RuntimeError("unsafe manifest")):
+                res = export_s7.run_export_s7(
+                    site="JournalSite",
+                    param_table=[{"stepMode": "create", "synthesisName": "综合1",
+                                  "wohler": "1"}],
+                    output_dir=str(out), vault_root=str(vault), copy=True)
+
+            self.assertEqual(res["outcome"], "failed")
+            self.assertIn("unsafe manifest", res["failure_reason"])
+            rollback = res["file_journal_rollback"]
+            self.assertTrue(rollback["ok"], rollback)
+            self.assertEqual(res["retained_files"], [])
+            self.assertGreater(len(rollback["removed"]), 0,
+                               "整批失败必须真的删掉本次复制的文件")
+            for item in rollback["removed"]:
+                self.assertFalse(Path(item["path"]).exists())
+
+
+# --- P0-2：Excel 链失败自动回滚 ---------------------------------------------
+
+_HEADERS = {sheet: list(cols.keys()) for sheet, cols in eb.SHEET_COLUMNS.items()}
+_SAMPLE_SITE = ["样例站", "描述", "WT", "private", 1.0, 2.0, 3.0, "", None]
+_SAMPLE_PROJECT = ["PROJ_P3", "private", 39.9042, 116.4074, False]
+_SAMPLE_TERRAIN = ["样例站", "NASADEM30m", None, None, None, None, None, None, None,
+                   None, None, None, None, None, None]
+_SAMPLE_WEATHER = ["M1", None, "testMESO", None, None, None, 80.0, 39.9, 116.4, 50.0,
+                   "private", None, None]
+
+
+def _write_chain_book(sheets: dict) -> Path:
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    book.remove(book.active)
+    for sheet, rows in sheets.items():
+        ws = book.create_sheet(title=sheet)
+        ws.append(_HEADERS[sheet])
+        for row in rows:
+            ws.append(row)
+    path = Path(tempfile.mkdtemp()) / "chain.xlsx"
+    book.save(path)
+    return path
+
+
+def _chain_rows(db, sql):
+    return [["1"]]
+
+
+def _chain_runner(calls, *, fail_sheet="", journal_sheet=""):
+    """假接口：写 rollback.sql；journal_sheet 先落一份文件 journal（模拟写后失败）。"""
+
+    def _runner(script, command, work_dir):
+        calls.append((script, list(command), Path(work_dir)))
+        sheet = next((name for name in eb.SHEET_ORDER if name in script), "")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if journal_sheet and sheet == journal_sheet and "--file-journal" in command:
+            journal_path = command[command.index("--file-journal") + 1]
+            journal = fj.FileJournal(journal_path)
+            target = Path(journal_path).parent / "written.json"
+            journal.record_create(target, owner="weather",
+                                  root=Path(journal_path).parent,
+                                  digest=_digest(b"NEW"))
+            target.write_bytes(b"NEW")
+        if fail_sheet and sheet == fail_sheet:
+            return {"exit_code": 3, "ok": False, "message": "接口内部失败（桩）",
+                    "code": "verify", "issues": [], "data": {}}
+        (work_dir / "rollback.sql").write_text(
+            "SET NOCOUNT ON;\n-- rollback of %s\nDELETE x;\n" % sheet,
+            encoding="utf-8")
+        return {"exit_code": 0, "ok": True, "message": "写入并校验通过（桩）",
+                "code": "ok", "issues": [], "data": {}}
+
+    return _runner
+
+
+class TestExcelChainAutoRollback(unittest.TestCase):
+    """P0-2：链失败自动按逆序回滚 DB（SQL）与文件（journal），结果结构化。"""
+
+    def test_failed_chain_auto_rolls_back_applied_segments(self):
+        calls = []
+        seen = []
+        book = _write_chain_book({"project": [_SAMPLE_PROJECT],
+                                  "site": [_SAMPLE_SITE],
+                                  "weather": [_SAMPLE_WEATHER]})
+        report = eb.run_chain(
+            book, "MUPLocalDb_x_verify", apply=True,
+            out_dir=Path(tempfile.mkdtemp()), query_rows=_chain_rows,
+            runner=_chain_runner(calls, fail_sheet="weather"),
+            sql_runner=lambda db, sql: (seen.append(sql),
+                                        {"ok": True, "exit_code": 0, "message": ""})[1])
+        self.assertFalse(report["ok"])
+        summary = report["rollback_summary"]
+        self.assertTrue(summary["ok"], summary)
+        self.assertEqual([segment["sheet"] for segment in summary["segments"]],
+                         ["site", "project"], "逆序执行：后建的先撤")
+        self.assertEqual(len(seen), 2)
+        self.assertIn("rollback of site", seen[0])
+        self.assertIn("rollback of project", seen[1])
+        self.assertTrue(all(segment["status"] == "ok"
+                            for segment in summary["segments"]), summary["segments"])
+
+    def test_auto_rollback_removes_journaled_file_of_failed_step(self):
+        calls = []
+        book = _write_chain_book({"site": [_SAMPLE_SITE],
+                                  "weather": [_SAMPLE_WEATHER]})
+        report = eb.run_chain(
+            book, "MUPLocalDb_x_verify", apply=True,
+            out_dir=Path(tempfile.mkdtemp()), query_rows=_chain_rows,
+            runner=_chain_runner(calls, fail_sheet="weather",
+                                 journal_sheet="weather"),
+            sql_runner=lambda db, sql: {"ok": True, "exit_code": 0, "message": ""})
+        self.assertFalse(report["ok"])
+        weather_journal = next(item for item in report["file_journals"]
+                               if item["exists"] and "weather" in item["journal"])
+        self.assertTrue(weather_journal["ok"], weather_journal)
+        self.assertTrue(weather_journal["rolled_back"])
+        written = Path(weather_journal["journal"]).parent / "written.json"
+        self.assertFalse(written.exists(), "失败步骤本次写的文件必须按 journal 撤掉")
+
+    def test_auto_rollback_refuses_prod_db(self):
+        book = _write_chain_book({"site": [_SAMPLE_SITE],
+                                  "weather": [_SAMPLE_WEATHER]})
+        calls = []
+        report = eb.run_chain(
+            book, "MUPLocalDb", apply=True,
+            out_dir=Path(tempfile.mkdtemp()), query_rows=_chain_rows,
+            runner=_chain_runner(calls, fail_sheet="weather"),
+            sql_runner=lambda db, sql: (_ for _ in ()).throw(
+                AssertionError("生产库不得自动回滚")))
+        self.assertFalse(report["ok"])
+        summary = report["rollback_summary"]
+        self.assertFalse(summary["ok"])
+        self.assertIn("生产库", "；".join(summary["errors"]))
+
+
+# --- P1-6：空 rollback.sql / 纯文件段 ---------------------------------------
+
+def _dump_report(tmp: Path, report: dict) -> Path:
+    path = tmp / "excel_build_manifest.json"
+    path.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+class TestRollbackFileOnlySegments(unittest.TestCase):
+    """空 SQL 只跳过库动作，不跳过文件撤销；纯文件段不触发 sql_runner。"""
+
+    def _report(self, tmp: Path, item: dict) -> dict:
+        return {"ok": False, "mode": "apply", "db": "MUPLocalDb_x_verify",
+                "errors": [], "warnings": [], "steps": [], "stopped": "步骤失败",
+                "rollback_plan": [item], "rollback_gaps": []}
+
+    def test_empty_sql_file_still_rolls_back_journal(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            target = _write(tmp / "vault" / "a.tim", b"TIM")
+            journal = fj.FileJournal(tmp / "files_journal.json")
+            journal.record_create(target, owner="weather", root=tmp / "vault",
+                                  digest=_digest(b"TIM"))
+            sql_path = tmp / "rollback.sql"
+            sql_path.write_text("   \n", encoding="utf-8")
+            report = self._report(tmp, {
+                "order": 1, "sheet": "weather", "section": "weather",
+                "mode": "apply", "db": "MUPLocalDb_x_verify",
+                "sql_path": str(sql_path), "exists": True, "interface_ok": True,
+                "file_journal": str(journal.path)})
+            result = eb.run_rollback(
+                _dump_report(tmp, report),
+                sql_runner=lambda db, sql: (_ for _ in ()).throw(
+                    AssertionError("空 rollback.sql 不该调用 sql_runner")))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["segments"][0]["status"], "empty")
+            self.assertFalse(target.exists(), "库面为空不代表文件面可跳过")
+
+    def test_pure_file_segment_runs_without_sql(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            target = _write(tmp / "04-WT输出" / "m1" / "a.txt", b"EXPORT")
+            journal = fj.FileJournal(tmp / "export-1" / "files_journal.json")
+            journal.record_create(target, owner="offline_export",
+                                  root=tmp / "04-WT输出", digest=_digest(b"EXPORT"))
+            report = self._report(tmp, {
+                "order": 1, "sheet": "export-result", "section": "export_result",
+                "mode": "apply", "db": "MUPLocalDb_x_verify", "sql_path": None,
+                "exists": False, "interface_ok": True, "no_db_writes": True,
+                "file_journal": str(journal.path)})
+            segments, gaps = eb.rollback_sequence(report)
+            self.assertEqual(len(segments), 1)
+            self.assertTrue(segments[0]["file_only"])
+            self.assertEqual(gaps, [])
+            result = eb.run_rollback(
+                _dump_report(tmp, report),
+                sql_runner=lambda db, sql: (_ for _ in ()).throw(
+                    AssertionError("纯文件段不该调用 sql_runner")))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["segments"][0]["status"], "ok")
+            self.assertFalse(target.exists())
+
+    def test_declared_but_missing_journal_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            target = _write(tmp / "vault" / "a.tim", b"KEEP")
+            report = self._report(tmp, {
+                "order": 1, "sheet": "weather", "section": "weather",
+                "mode": "apply", "db": "MUPLocalDb_x_verify", "sql_path": None,
+                "exists": False, "interface_ok": False,
+                "file_journal": str(tmp / "absent.json")})
+            result = eb.run_rollback(_dump_report(tmp, report),
+                                     sql_runner=lambda db, sql: {"ok": True})
+            self.assertFalse(result["ok"], "已声明的撤销面缺失必须 fail-closed")
+            self.assertTrue(any("不存在" in err for err in result["errors"]),
+                            result["errors"])
+            self.assertEqual(target.read_bytes(), b"KEEP")
+
+    def test_corrupt_journal_fails_closed_without_deleting(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            target = _write(tmp / "vault" / "a.tim", b"KEEP")
+            journal_path = tmp / "files_journal.json"
+            journal_path.write_text("{broken", encoding="utf-8")
+            report = self._report(tmp, {
+                "order": 1, "sheet": "weather", "section": "weather",
+                "mode": "apply", "db": "MUPLocalDb_x_verify", "sql_path": None,
+                "exists": False, "interface_ok": False,
+                "file_journal": str(journal_path)})
+            result = eb.run_rollback(_dump_report(tmp, report),
+                                     sql_runner=lambda db, sql: {"ok": True})
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["segments"][0]["file_journal_rollback"]["error"])
+            self.assertEqual(target.read_bytes(), b"KEEP")
+
+
+# --- P1-5：vault 五件套每个 copy 都进 journal --------------------------------
+
+class TestVaultExportFivePieceJournal(unittest.TestCase):
+    def test_every_copied_product_is_recorded_and_rolled_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault = tmp / "vault"
+            syn = vault / "SYNTHESIS_FILES"
+            syn.mkdir(parents=True)
+            for suffix in ("wri", "wrp", "wrt"):
+                (syn / ("JournalSite_synthesis_1.%s" % suffix)).write_text(
+                    "payload-%s" % suffix, encoding="utf-8")
+            out = tmp / "04-WT输出"
+            journal_path = tmp / "files_journal.json"
+            manifest = ve.export_by_manifest(
+                [{"stepMode": "create", "synthesisName": "综合1", "wohler": "1"}],
+                site="JournalSite", output_dir=str(out), vault_root=str(vault),
+                copy=True, file_journal=journal_path, journal_root=str(out))
+
+            copied = [item for case in manifest["cases"]
+                      for item in (case.get("copied_files") or [])]
+            self.assertGreaterEqual(len(copied), 3)
+            entries = fj.FileJournal.load(journal_path).entries
+            self.assertEqual(len(entries), len(copied),
+                             "每个 copy 都必须有一条 journal 记录")
+            by_path = {os.path.normcase(os.path.abspath(entry["path"])): entry
+                       for entry in entries}
+            for item in copied:
+                entry = by_path[os.path.normcase(os.path.abspath(item["target"]))]
+                self.assertEqual(entry["owner"], "vault_export")
+                self.assertEqual(entry["action"], "create")
+                self.assertEqual(entry["digest"], item["hash"])
+
+            report = fj.rollback_journal(journal_path)
+            self.assertTrue(report["ok"], report)
+            for item in copied:
+                self.assertFalse(Path(item["target"]).exists())
 
 
 if __name__ == "__main__":

@@ -1803,8 +1803,8 @@ def apply_plan(db: str, plan: WritePlan, vault_root: Path,
                                data={"file_journal": cleanup})
     verified = _verify(db, plan, vault_root)
     if not verified.ok:
-        # P0-3：写后校验失败 → 文件面必须撤销（否则 .tif 成孤儿、下次运行判 CONFLICT）。
-        # DB 面语义不变：本接口不在这里自动跑 rollback.sql。
+        # P0-1：写后校验失败 → 先撤库，再撤文件；两者结果都进 payload。
+        db_rollback = mw._rollback_db(db, plan.rollback_sql)
         cleanup = _rollback_file_journal(journal)
         if journal is None:
             try:
@@ -1814,8 +1814,22 @@ def apply_plan(db: str, plan: WritePlan, vault_root: Path,
                 cleanup = {"ok": False,
                            "failed": [{"path": str(target), "detail": str(exc)}]}
         data = dict(verified.data or {})
+        data["db_rollback"] = db_rollback
         data["file_journal"] = cleanup
-        return mw.ImportResult(False, verified.code, verified.message, data=data,
+        data["auto_rollback"] = db_rollback
+        failures = []
+        if not db_rollback["ok"]:
+            failures.append("DB 回滚失败: %s" % (
+                db_rollback.get("stderr") or db_rollback.get("stdout")
+                or db_rollback.get("skipped") or "未知错误"))
+        if not cleanup.get("ok"):
+            failures.append("文件回滚未完成: %s" % (
+                cleanup.get("error") or cleanup.get("conflicts")
+                or cleanup.get("failed") or "未知错误"))
+        message = verified.message
+        if failures:
+            message = "%s；%s" % (message, "；".join(failures))
+        return mw.ImportResult(False, verified.code, message, data=data,
                                issues=verified.issues)
     return verified
 

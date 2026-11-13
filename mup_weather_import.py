@@ -1566,32 +1566,88 @@ def apply_plan(db: str, plan: WritePlan | MultiWritePlan, vault_root: Optional[P
                     journal.record_write(
                         target, owner="weather", root=vault_root,
                         digest=mup_file_journal.sha256_bytes(payload),
-                        backup_dir=Path(journal.path).parent / "backups")
+                        backup_dir=Path(vault_root) / ".mup_file_journal_backups")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(payload)
                 written.append(target)
         except (OSError, mup_file_journal.FileJournalError) as exc:
             cleanup = _rollback_written(written, journal)
             return ImportResult(False, ImportCode.DB_WRITE, f"Vault 写入失败: {exc}",
-                                data={"file_journal": cleanup})
+                                data={"file_journal": cleanup,
+                                      **_file_journal_scope()})
     ok, out, err = _run_sql(db, plan.sql)
     if not ok:
         cleanup = _rollback_written(written, journal if vault_items else None)
         return ImportResult(False, ImportCode.DB_WRITE, f"写库失败: {err or out}",
-                            data={"file_journal": cleanup})
+                            data={"file_journal": cleanup,
+                                  **_file_journal_scope()})
     if isinstance(plan, MultiWritePlan):
         verified = _verify_multi(db, plan, vault_root)
     else:
         verified = _verify(db, plan, vault_root)
     if not verified.ok:
-        # P0-3：写后校验失败。DB 面语义不变（本接口不在这里跑 rollback.sql，由调用方/
-        # 编排器决定），但文件面必须撤销：留下的 .tim 会让下一次运行误判既有产物。
+        # P0-1：写后校验失败。SQL 已提交，先撤库再撤文件；两者结果都必须进 payload。
+        db_rollback = _rollback_db(db, plan.rollback_sql)
         cleanup = _rollback_written(written, journal if vault_items else None)
         data = dict(verified.data or {})
+        data["db_rollback"] = db_rollback
         data["file_journal"] = cleanup
-        return ImportResult(False, verified.code, verified.message, data=data,
+        data.update(_file_journal_scope())
+        # 兼容 Excel 既有读取：auto_rollback 仍表示 DB 回滚结果。
+        data["auto_rollback"] = db_rollback
+        failures = []
+        if not db_rollback["ok"]:
+            failures.append("DB 回滚失败: %s" % (
+                db_rollback.get("stderr") or db_rollback.get("stdout")
+                or db_rollback.get("skipped") or "未知错误"))
+        if not cleanup.get("ok"):
+            failures.append("文件回滚未完成: %s" % (
+                cleanup.get("error") or cleanup.get("conflicts")
+                or cleanup.get("failed") or "未知错误"))
+        message = verified.message
+        if failures:
+            message = "%s；%s" % (message, "；".join(failures))
+        return ImportResult(False, verified.code, message, data=data,
                             issues=verified.issues)
+    # 成功路径也要如实说明 journal 的记录面：预览用 freq/pct 中间产物不在其中。
+    verified.data = dict(verified.data or {})
+    verified.data.update(_file_journal_scope())
     return verified
+
+
+def _file_journal_scope() -> dict:
+    """P2-12：journal 只记录 vault 正式 .tim；风频/百分比中间产物如实列为未记录。
+
+    这些 ``out_dir/freq*.bin`` / ``pct*.bin`` 是 run() 早期为构造矩阵落的本机暂存，
+    读完即进 blobs，不写 vault，也不该让下一次运行把它们当既有产物；因此不纳入
+    journal 的撤销面，但结果里必须说清楚，避免「给了 journal 就以为全部写盘都可撤」。
+    """
+    return {
+        "file_journal_scope": {
+            "journaled": ["vault 正式 .tim（写盘前 record_write，失败按 journal 撤销）"],
+            "unjournaled_writes": [
+                "out_dir/freq*.bin、out_dir/pct*.bin：风频/百分比计算中间产物，"
+                "仅本机暂存并读回；不写 vault，不随本次 journal 撤销",
+            ],
+        },
+        "unjournaled_writes": [
+            "out_dir/freq*.bin、out_dir/pct*.bin（风频/百分比计算中间产物）",
+        ],
+    }
+
+
+def _rollback_db(db: str, rollback_sql: str) -> dict:
+    """执行写后失败的回滚 SQL；空 SQL 明确 skipped，不伪装成功。"""
+    if not str(rollback_sql or "").strip():
+        return {"executed": False, "ok": False, "stdout": "", "stderr": "",
+                "skipped": "无 rollback_sql"}
+    try:
+        ok, out, err = _run_sql(db, rollback_sql)
+    except Exception as exc:  # noqa: BLE001 - 回滚失败必须变成结果
+        return {"executed": True, "ok": False, "stdout": "", "stderr": str(exc),
+                "skipped": ""}
+    return {"executed": True, "ok": bool(ok), "stdout": out or "",
+            "stderr": err or "", "skipped": ""}
 
 
 def _rollback_written(written: list[Path], journal) -> dict:

@@ -77,6 +77,11 @@ def _fake_rows(count=1):
     return _query_rows
 
 
+def _ok_sql(db, sql):
+    """回滚执行桩：自动回滚路径不得连真实库。"""
+    return {"ok": True, "exit_code": 0, "message": ""}
+
+
 def _interface_runner(calls, written_sheets=("site",)):
     """假接口：成功并按真接口习惯把 rollback.sql 落进 work_dir（只给 sheet 面）。"""
     def _runner(script, command, work_dir):
@@ -403,7 +408,7 @@ class TestExportResultStep(unittest.TestCase):
                               runner=_interface_runner([]),
                               export_runner=_failing_runner(
                                   calls, "SYNTHESIS_FILES: no .wrp found for case=…"),
-                              case_resolver=_fixed_resolver())
+                              case_resolver=_fixed_resolver(), sql_runner=_ok_sql)
         self.assertFalse(report["ok"])
         self.assertIn("停链", report["stopped"])
         step = next(s for s in report["steps"] if s["sheet"] == "export-result")
@@ -423,7 +428,8 @@ class TestExportResultStep(unittest.TestCase):
                               runner=_interface_runner([]),
                               export_runner=_deliverable_runner(calls),
                               case_resolver=lambda token, vault:
-                                  ("", "no LocalDB case matched 'X'"))
+                                  ("", "no LocalDB case matched 'X'"),
+                              sql_runner=_ok_sql)
         self.assertFalse(report["ok"])
         step = next(s for s in report["steps"] if s["sheet"] == "export-result")
         self.assertEqual(step["status"], "failed")
@@ -481,7 +487,7 @@ class TestExportResultStep(unittest.TestCase):
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
                               runner=_interface_runner([]), export_runner=_runner,
-                              case_resolver=_fixed_resolver())
+                              case_resolver=_fixed_resolver(), sql_runner=_ok_sql)
         self.assertFalse(report["ok"])
         step = next(s for s in report["steps"] if s["sheet"] == "export-result")
         self.assertEqual(step["status"], "failed")
@@ -502,7 +508,7 @@ class TestExportResultStep(unittest.TestCase):
                               out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
                               runner=_interface_runner([]),
                               export_runner=_deliverable_runner(calls, mode="claim_only"),
-                              case_resolver=_fixed_resolver())
+                              case_resolver=_fixed_resolver(), sql_runner=_ok_sql)
         self.assertFalse(report["ok"])
         step = next(s for s in report["steps"] if s["sheet"] == "export-result")
         self.assertEqual(step["status"], "failed")
@@ -524,7 +530,7 @@ class TestExportResultStep(unittest.TestCase):
                               out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
                               runner=_interface_runner([]),
                               export_runner=_drifty_runner,
-                              case_resolver=_fixed_resolver())
+                              case_resolver=_fixed_resolver(), sql_runner=_ok_sql)
         step = next(s for s in report["steps"] if s["sheet"] == "export-result")
         self.assertEqual(step["status"], "failed")
         self.assertIn("sha256 不自洽", step["reason"])
@@ -719,7 +725,8 @@ class TestExportResultStep(unittest.TestCase):
                                           vault_root=str(prod), query_rows=_fake_rows(1),
                                           runner=_interface_runner([]),
                                           export_runner=_deliverable_runner(calls),
-                                          case_resolver=_fixed_resolver())
+                                          case_resolver=_fixed_resolver(),
+                                          sql_runner=_ok_sql)
                 self.assertFalse(report["ok"])
                 step = next(s for s in report["steps"] if s["sheet"] == "export-result")
                 self.assertEqual(step["status"], "failed")

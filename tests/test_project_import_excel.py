@@ -880,7 +880,9 @@ class TestCurtailmentSection(unittest.TestCase):
         report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
                               out_dir=Path(tempfile.mkdtemp()),
                               query_rows=_fake_rows(1),
-                              runner=self._fake(calls, fail=True))
+                              runner=self._fake(calls, fail=True),
+                              sql_runner=lambda db, sql: {"ok": True, "exit_code": 0,
+                                                          "message": ""})
         self.assertFalse(report["ok"])
         step = next(s for s in report["steps"] if s["sheet"] == "curtailment")
         self.assertEqual(step["status"], "failed")

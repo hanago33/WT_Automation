@@ -2104,7 +2104,11 @@ def _default_export_runner(job: dict) -> dict:
             job["output_dir"], case=job["case"], synthesis=int(job["synthesis"]),
             name=job["name"], context=context,
             production_kind=job.get("production_kind") or "with_wake",
-            overwrite=bool(job.get("overwrite")), vault=job.get("vault_root"))
+            overwrite=bool(job.get("overwrite")), vault=job.get("vault_root"),
+            # P0-4：五件套+manifest 每次写盘前记进 journal（编排器派生的路径）；
+            # 失败时由 run_chain 的自动回滚按段撤销，不再只靠局部 sweep。
+            file_journal=job.get("file_journal"),
+            journal_root=job.get("journal_root") or job["output_dir"])
     except Exception as exc:  # noqa: BLE001 — OfflineExportError/MatrixExpandError/ExportError/OSError 一律不明成功
         return {"ok": False, "exit_code": 2, "code": "export", "message": str(exc)}
     return {"ok": True, "exit_code": 0, "code": "export",
@@ -2168,7 +2172,8 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                             output_probe: str, call_index: int,
                             export_runner: Optional[Callable],
                             case_resolver: Optional[Callable],
-                            allow_production_vault_readonly: bool = False) -> list[dict]:
+                            allow_production_vault_readonly: bool = False,
+                            out_dir: Optional[Path] = None) -> list[dict]:
     """export_result 步的专用执行分支：填好 step，返回 rollback_plan 追加段。
 
     每行=一次导出：身份解析 fail-closed（resolve_case_prefix，不给唯一 Case 兜底）→
@@ -2219,6 +2224,17 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
         # 与 CLI 帮助“export_result 的 .wrp 发现同源”相悖——副本 vault 场景会静默导错源。
         job["vault_root"] = vault_root
         job["dry_run"] = not apply
+        # P0-4：export-result 是零库写的纯文件段。每次导出派生独立 journal，
+        # 五件套+manifest 逐条记录；rollback_sequence 允许「无 SQL 的纯文件段」，
+        # 失败时由 run_chain 的自动回滚只跑文件撤销。
+        call_journal: Optional[Path] = None
+        if apply:
+            journal_base = (Path(out_dir) if out_dir is not None
+                            else Path(job["output_dir"]).parent)
+            call_journal = (journal_base / "apply" / "export-{}".format(order)
+                            / mup_file_journal.DEFAULT_JOURNAL_NAME)
+            job["file_journal"] = str(call_journal)
+            job["journal_root"] = str(Path(job["output_dir"]).resolve())
         result = runner(job)
         entry = {"job": {key: job[key] for key in
                          ("case_token", "case", "synthesis", "name", "output_dir",
@@ -2227,16 +2243,21 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                  "ok": bool(result.get("ok")), "code": "export",
                  "message": str(result.get("message") or ""),
                  "rollback": None}  # 导出无库写：没有 rollback.sql，undo=删输出文件
+        if call_journal is not None:
+            entry["file_journal"] = str(call_journal)
         if result.get("warnings"):
             entry["warnings"] = result["warnings"]
         step["calls"].append(entry)
-        rollback_entries.append({
+        rollback_entry = {
             "order": order, "sheet": "export-result", "section": step["section"],
             "mode": "apply" if apply else "dry-run", "db": db, "sql_path": None,
             "exists": False, "interface_ok": bool(result.get("ok")),
             "auto_rollback": None, "no_db_writes": True,
             "undo_hint": "文件面产物（五件套+manifest）在 {}：无 rollback.sql，"
-                         "清理=删除该目录下的导出文件".format(job["output_dir"])})
+                         "清理=删除该目录下的导出文件".format(job["output_dir"])}
+        if call_journal is not None and call_journal.is_file():
+            rollback_entry["file_journal"] = str(call_journal)
+        rollback_entries.append(rollback_entry)
         if not result.get("ok"):
             step["status"] = "failed"
             step["reason"] = "{}：导出失败——{}".format(where, entry["message"])
@@ -2316,16 +2337,34 @@ def _recover_interrupted_artifact(
     return sql_path, file_path, file_created
 
 
-def _finalize_file_journals(journals: list[Path], ok: bool) -> list[dict]:
-    """链尾收口写盘 journal（P0-3）。
+def _journal_rollback_outcome(rollback_summary: Optional[dict],
+                              path: Path) -> Optional[dict]:
+    """从自动回滚结果里找出某份 journal 的撤销结局（按真实路径比对）。"""
+    if not isinstance(rollback_summary, dict):
+        return None
+    target = os.path.normcase(os.path.abspath(str(path)))
+    for segment in rollback_summary.get("segments") or []:
+        recorded = segment.get("file_journal")
+        if not recorded:
+            continue
+        if os.path.normcase(os.path.abspath(str(recorded))) == target:
+            return segment.get("file_journal_rollback") or {
+                "ok": False, "journal": str(path), "error": "回滚段缺少 journal 结果"}
+    return None
+
+
+def _finalize_file_journals(journals: list[Path], ok: bool,
+                            rollback_summary: Optional[dict] = None) -> list[dict]:
+    """链尾收口写盘 journal（P0-3 / P0-2）。
 
     成功（`ok`）：逐个 mark_completed——journal 保留成审计面，之后即使有人误调
     rollback 也不会删掉已交付的产物。
-    失败/中断：**什么都不做**，只如实报告路径。文件必须与库行同进同退：库行已提交时
-    先删文件会让 Files.Path 指向不存在的文件，所以撤销入口统一收敛到
-    `run_rollback`（--rollback-manifest / main 的中断自动回滚），由它按逆序先跑
-    rollback.sql 再按 journal 删文件。
-    单条失败不打断其它条：报告里逐条带 ok/error，调用方（人）能看清哪份没收口。
+    失败/中断：调用方已按逆序先跑 DB rollback.sql 再按 journal 撤文件
+    （`rollback_summary`）；这里只如实转写每份 journal 的结局：
+      · 撤销成功 → ok=True + rolled_back；
+      · 撤销冲突/失败 → ok=False + unrevoked 明细；
+      · 没被自动回滚覆盖 → ok=False + pending_rollback（绝不再用 ok=True 粉饰未清理）。
+    journal 从未生成（写者一次都没写盘）不是错误：ok=True + skipped 如实说明。
     """
     report: list[dict] = []
     for path in journals:
@@ -2337,7 +2376,20 @@ def _finalize_file_journals(journals: list[Path], ok: bool) -> list[dict]:
             report.append(item)
             continue
         if not ok:
-            item.update({"ok": True, "skipped": "链未成功：保留待 --rollback-manifest 撤销"})
+            outcome = _journal_rollback_outcome(rollback_summary, path)
+            if outcome is None:
+                item.update({
+                    "ok": False,
+                    "pending_rollback": "链未成功且本次自动回滚未覆盖该 journal："
+                                        "保留待 --rollback-manifest 或人工撤销",
+                })
+            else:
+                item["rolled_back"] = bool(outcome.get("ok"))
+                item["ok"] = bool(outcome.get("ok"))
+                item["rollback"] = outcome
+                if not outcome.get("ok"):
+                    item["unrevoked"] = (list(outcome.get("conflicts") or [])
+                                         + list(outcome.get("failed") or []))
             report.append(item)
             continue
         try:
@@ -2349,6 +2401,34 @@ def _finalize_file_journals(journals: list[Path], ok: bool) -> list[dict]:
     return report
 
 
+def _auto_rollback_chain(report: dict, db: str,
+                         sql_runner: Optional[Callable] = None) -> dict:
+    """P0-2：链失败时按 rollback_plan 逆序执行既有回滚机制（先库后文件）。
+
+    与 `run_rollback` 同一条实现（`_run_rollback_report`），只是不经过 manifest 文件：
+    失败 report 还没落盘，却必须先把库/文件退回去。生产库/非白名单库一律不自动回滚
+    （回滚是写操作，守卫不放宽），结果仍然结构化返回，由调用方置 ok=false。
+    """
+    base = {"mode": "rollback", "db": db, "manifest": "", "segments": [],
+            "errors": [], "gaps": list(report.get("rollback_gaps") or []), "stopped": None}
+    if is_prod_db(db):
+        return dict(base, ok=False,
+                    errors=["生产库 {} 硬拒：拒绝自动回滚".format(db)],
+                    stopped="生产库拒绝")
+    if not apply_ok(db):
+        return dict(base, ok=False,
+                    errors=["目标库 {} 不在白名单（须以 _verify/_test/_sandbox 结尾）："
+                            "拒绝自动回滚".format(db)],
+                    stopped="白名单拒绝")
+    try:
+        return _run_rollback_report(report, db, sql_runner=sql_runner,
+                                    manifest_path=None)
+    except Exception as exc:  # noqa: BLE001 — 自动回滚失败必须变成可读报告
+        return dict(base, ok=False,
+                    errors=["自动回滚异常: {}".format(exc)],
+                    stopped="自动回滚异常——可能仍有残留")
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -2357,9 +2437,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               case_resolver: Optional[Callable] = None,
               allow_production_vault_readonly: bool = False,
               mup_vault_root: Optional[str] = None,
-              assume_curtailment_enabled: bool = False) -> dict:
+              assume_curtailment_enabled: bool = False,
+              sql_runner: Optional[Callable] = None) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
+    链失败（任一步失败/写后探针 missing/中断）时，按本次 rollback_plan 逆序自动执行
+    既有回滚机制（P0-2：先 DB rollback.sql，再文件 journal），结果写入
+    `rollback_summary`；未撤销项在 `file_journals` 里 ok=false。
+    sql_runner：回滚 SQL 执行通道（测试注入；缺省 default_sql_runner）。
     export_runner / case_resolver（2026-11-08）：export_result 步的执行与解析通道，
     生产实现见 _default_export_runner / _default_case_resolver，测试可注入替身。
     allow_production_vault_readonly（P3-9）：显式允许 export 步的 --vault-root 指向
@@ -2480,7 +2565,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     base_dirs=base_dirs, vault_root=vault_root, reader=reader,
                     output_probe=output_probe, call_index=call_index,
                     export_runner=export_runner, case_resolver=case_resolver,
-                    allow_production_vault_readonly=allow_production_vault_readonly))
+                    allow_production_vault_readonly=allow_production_vault_readonly,
+                    out_dir=out_dir))
                 call_index += len(rows)
                 steps.append(step)
                 if step["status"] == "ok":
@@ -2699,19 +2785,31 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         genuine = []
 
     ok = stopped is None
-    # P0-3：写盘 journal 的收口。成功 → 全部 mark_completed（保留作审计面，之后误调
-    # rollback 也删不掉已交付产物）；失败 → **不自动撤文件**，只把路径如实写进负载，
-    # 交给 run_rollback 与 DB rollback.sql 一起逆序处理。
-    # 为什么不在这里撤：库行已经提交，先删文件会让 Files.Path 指向不存在的文件
-    # （MUP 打开综合即 FileNotFoundException）；文件与库必须同进同退，而同退的入口
-    # 只有 --rollback-manifest（以及 main 的中断自动回滚）。
-    journal_report = _finalize_file_journals(file_journals, ok)
-    return {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
-            "errors": [], "warnings": warnings, "steps": steps,
-            "stopped": stopped, "interrupted": interrupted,
-            # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
-            "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps,
-            "file_journals": journal_report}
+    # P0-2：链失败（含中断）时自动按逆序撤销本次已 apply 的段——先 DB rollback.sql，
+    # 再按文件 journal 删本次新建/还原被覆盖。不这么做的话「跑一半失败」会把库行与
+    # 文件都留给人工；反过来「只撤文件不撤库」又会让 Files.Path 指向不存在的文件。
+    # 回滚结果结构化写入 rollback_summary；失败时 _finalize_file_journals 对未撤销的
+    # journal 一律 ok=false（不再用 ok=True+skipped 粉饰）。
+    rollback_summary: Optional[dict] = None
+    if apply and not ok:
+        rollback_summary = _auto_rollback_chain(
+            {"mode": mode, "db": db, "rollback_plan": rollback_plan,
+             "rollback_gaps": rollback_gaps},
+            db=db, sql_runner=sql_runner)
+        if not rollback_summary.get("ok"):
+            warnings.append(
+                "[自动回滚] 未完全成功：{}；未撤销项见 rollback_summary / file_journals".format(
+                    rollback_summary.get("stopped") or "存在失败/缺口"))
+    journal_report = _finalize_file_journals(file_journals, ok, rollback_summary)
+    result = {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
+              "errors": [], "warnings": warnings, "steps": steps,
+              "stopped": stopped, "interrupted": interrupted,
+              # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
+              "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps,
+              "file_journals": journal_report}
+    if rollback_summary is not None:
+        result["rollback_summary"] = rollback_summary
+    return result
 
 
 # --- G3：级联回滚（把半途中断的副本库清干净） ------------------------------
@@ -2743,9 +2841,13 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
               file_created: Any = None, file_journal: Any = None) -> None:
         if str(mode or "apply") != "apply":
             return
-        if path:
+        # P0-4/P1-6：有 file_journal 的段即使没有 rollback.sql（export-result 纯文件段、
+        # 或该步 rollback.sql 为空）也要进序列——只跑文件回滚，不跑 sql_runner。
+        if path or file_journal:
             seg = {"order": order, "sheet": sheet, "section": section,
-                   "mode": mode, "db": db, "sql_path": str(path)}
+                   "mode": mode, "db": db, "sql_path": str(path) if path else None}
+            if not path:
+                seg["file_only"] = True
             if file_path:
                 seg["file_path"] = str(file_path)
             if isinstance(file_created, bool):
@@ -2760,14 +2862,18 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
     plan = manifest_report.get("rollback_plan")
     if isinstance(plan, list) and plan:
         for item in plan:
-            if item.get("no_db_writes"):
-                continue  # export_result 等文件面调用：零库写、无 rollback.sql，无撤销面可记
+            file_journal = item.get("file_journal")
+            if item.get("no_db_writes") and not file_journal:
+                # export_result 等文件面调用：零库写、无 rollback.sql、也没有 journal
+                # （旧 manifest / runner 未落 journal）⇒ 本工具没有撤销面，跳过。
+                continue
             _take(item.get("order"), item.get("sheet"), item.get("section"),
                   item.get("mode", "apply"), item.get("db"), item.get("sql_path"),
-                  bool(item.get("interface_ok", True)),
+                  # 零库写段不能因为「没有 rollback.sql + interface_ok」被误记成 gap。
+                  bool(item.get("interface_ok", True)) and not item.get("no_db_writes"),
                   file_path=item.get("file_path"),
                   file_created=item.get("file_created"),
-                  file_journal=item.get("file_journal"))
+                  file_journal=file_journal)
         return segments, gaps
 
     legacy_mode = str(manifest_report.get("mode") or "apply")
@@ -2824,6 +2930,14 @@ def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
                 "errors": ["目标库 {} 不在白名单（须以 _verify/_test/_sandbox 结尾）".format(target_db)],
                 "stopped": "白名单拒绝"}
 
+    return _run_rollback_report(report, target_db, sql_runner=sql_runner,
+                                manifest_path=manifest_path)
+
+
+def _run_rollback_report(report: dict, target_db: str,
+                         sql_runner: Optional[Callable] = None,
+                         manifest_path: Optional[Path] = None) -> dict:
+    """逆序回滚的共用实现：CLI（run_rollback）与链失败自动回滚（P0-2）同一条路径。"""
     segments, gaps = rollback_sequence(report)
     runner = sql_runner or default_sql_runner
     executed: list[dict] = []
@@ -2832,44 +2946,50 @@ def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
         item = {"order": segment.get("order"), "sheet": segment.get("sheet"),
                 "section": segment.get("section"), "db": target_db,
                 "sql_path": segment.get("sql_path"), "status": "pending"}
+        if segment.get("file_only"):
+            item["file_only"] = True
         executed.append(item)
         path = segment.get("sql_path")
-        if not path:
+        if path:
+            try:
+                sql = Path(path).read_text(encoding="utf-8")
+            except (OSError, ValueError) as exc:
+                item["status"] = "missing"
+                item["message"] = "rollback.sql 读不到: {}（{}）".format(path, exc)
+                stopped = "第 {} 段 rollback.sql 不可读——停在这里".format(item["order"])
+                break
+            if sql.strip():
+                result = runner(target_db, sql) or {}
+                item["exit_code"] = result.get("exit_code")
+                item["message"] = str(result.get("message") or "")[-500:]
+                # 先判 SQL 成败，再碰文件：回滚 SQL 失败时把文件原地保留，人工还能对得上库。
+                if not result.get("ok"):
+                    item["status"] = "failed"
+                    stopped = "第 {} 段（sheet={}）rollback.sql 执行失败——停在这里，后续未跑".format(
+                        item["order"], item["sheet"])
+                    break
+            else:
+                # P1-6：空文件 = 该步没有库可撤，但**不是**没有文件可撤。如实记 empty，
+                # 继续走下面的 journal 回滚（此前 continue 会把文件撤销一并跳过）。
+                item["status"] = "empty"
+                item["message"] = "rollback.sql 是空文件，无需执行；继续文件面撤销"
+        elif not segment.get("file_journal"):
             item["status"] = "missing"
             item["message"] = "该步没有 rollback.sql 记录（见 manifest gaps），无法自动回滚"
             stopped = "第 {} 段（sheet={}）缺 rollback.sql 记录——停在这里".format(
                 item["order"], item["sheet"])
             break
-        try:
-            sql = Path(path).read_text(encoding="utf-8")
-        except (OSError, ValueError) as exc:
-            item["status"] = "missing"
-            item["message"] = "rollback.sql 读不到: {}（{}）".format(path, exc)
-            stopped = "第 {} 段 rollback.sql 不可读——停在这里".format(item["order"])
-            break
-        if not sql.strip():
-            # 空文件 = 该步本来就没有撤销面（例如零删除的计划）：如实记录，不算失败。
-            item["status"] = "empty"
-            item["message"] = "rollback.sql 是空文件，无需执行"
-            continue
-        result = runner(target_db, sql) or {}
-        item["exit_code"] = result.get("exit_code")
-        item["message"] = str(result.get("message") or "")[-500:]
-        # 先判 SQL 成败，再碰文件：回滚 SQL 失败时把文件原地保留，人工还能对得上库。
-        if not result.get("ok"):
-            item["status"] = "failed"
-            stopped = "第 {} 段（sheet={}）rollback.sql 执行失败——停在这里，后续未跑".format(
-                item["order"], item["sheet"])
-            break
 
         file_err: Optional[str] = None
-        # P0-3：先 DB 后文件。rollback.sql 已经成功，库行不再引用本次写入的产物，
-        # 这时才轮到文件 journal 撤文件/还原被覆盖的原字节。顺序不能反：先删文件
-        # 再回滚库，中途失败就是「库指向不存在的文件」。
+        # P0-3：先 DB 后文件。rollback.sql 已经成功（或本来就没有库写），库行不再引用
+        # 本次写入的产物，这时才轮到文件 journal 撤文件/还原被覆盖的原字节。顺序不能反：
+        # 先删文件再回滚库，中途失败就是「库指向不存在的文件」。
         if segment.get("file_journal"):
             item["file_journal"] = segment["file_journal"]
             try:
-                journal_report = mup_file_journal.rollback_journal(segment["file_journal"])
+                # P2-14：manifest 声明过的 journal 现在缺失 = 撤销面被破坏，fail-closed。
+                journal_report = mup_file_journal.rollback_journal(
+                    segment["file_journal"], expect_existing=True)
             except Exception as exc:                      # 兜底：journal 层不该抛，但别让它带崩整轮
                 journal_report = {"ok": False, "journal": segment["file_journal"],
                                   "error": "文件 journal 撤销异常: {}".format(exc)}
@@ -2915,7 +3035,8 @@ def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
                 item["order"], item["sheet"], file_err)
             break
 
-        item["status"] = "ok"
+        if item.get("status") != "empty":
+            item["status"] = "ok"
     if stopped:
         done = {e["order"] for e in executed}
         # 剩下的段落按同一逆序口径列出来（越靠后建的越该先撤），状态如实记 not-run。
@@ -2928,7 +3049,7 @@ def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
               for e in executed if e["status"] in ("missing", "failed", "not-run")]
     errors.extend("[gap] " + text for text in gaps)
     return {"ok": stopped is None and not gaps, "mode": "rollback", "db": target_db,
-            "manifest": str(manifest_path), "segments": executed,
+            "manifest": str(manifest_path) if manifest_path else "", "segments": executed,
             "errors": errors, "gaps": gaps, "stopped": stopped}
 
 
@@ -3027,6 +3148,40 @@ def _rollback_entry(manifest_path: Path, apply: bool, db: Optional[str],
     return EXIT_CHAIN
 
 
+def _collect_leftover_files(report: dict,
+                            rollback_summary: Optional[dict] = None) -> list[str]:
+    """汇总回滚后仍在场的文件：large-park 旧字段 + journal 回滚冲突/失败项。"""
+    summary = rollback_summary
+    if summary is None and isinstance(report.get("rollback_summary"), dict):
+        summary = report["rollback_summary"]
+    leftovers: list[str] = []
+    seen: set[str] = set()
+
+    def _add(path: Any) -> None:
+        if not path:
+            return
+        text = str(path)
+        key = os.path.normcase(os.path.abspath(text))
+        if key in seen:
+            return
+        try:
+            exists = Path(text).exists()
+        except OSError:  # pragma: no cover - 路径非法/盘不可达：如实当遗留
+            exists = True
+        if exists:
+            seen.add(key)
+            leftovers.append(text)
+
+    for item in report.get("rollback_plan") or []:
+        _add(item.get("file_path"))
+    for segment in (summary or {}).get("segments") or []:
+        journal_report = segment.get("file_journal_rollback") or {}
+        for entry in (list(journal_report.get("conflicts") or [])
+                      + list(journal_report.get("failed") or [])):
+            _add(entry.get("path") if isinstance(entry, dict) else entry)
+    return leftovers
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Excel 驱动建站薄编排层：解析多 sheet Excel → 按序调既有 9 接口 CLI "
@@ -3123,30 +3278,35 @@ def main(argv: Optional[list[str]] = None) -> int:
     manifest_file.write_text(json.dumps(report, ensure_ascii=False, indent=2),
                              encoding="utf-8")
 
-    # P2 收口（2026-11-11）：直接跑 --apply 被 Ctrl-C 时自动按已落盘 manifest 回滚。
-    # 之前只有 E2E 包装层做这件事，直接 CLI 中断会静默留下库行/工作区文件
-    # （11:24/11:28 两次事故的原路径）。第二次 Ctrl-C 会中止回滚并如实列出遗留。
+    # P0-2：链失败（含中断）的回滚结果。run_chain 已在返回前按逆序执行过
+    # （rollback_summary）；这里只负责转写/落盘/回报，不再跑第二遍 SQL。
+    # 兼容旧调用路径：若拿到的 report 没有 rollback_summary（例如测试替身），
+    # 中断场景仍按已落盘 manifest 执行一次级联回滚。
+    if args.apply and not report.get("ok"):
+        report["leftover_files"] = _collect_leftover_files(report)
     if report.get("interrupted") and args.apply:
-        print("[WARN] 检测到中断：按已落盘 manifest 自动执行级联回滚...")
-        try:
-            interrupt_rollback = run_rollback(manifest_file, db=db)
-        except KeyboardInterrupt:
-            interrupt_rollback = {
-                "ok": False, "mode": "rollback", "db": db,
-                "manifest": str(manifest_file), "segments": [],
-                "errors": ["中断回滚再次被用户中断"], "gaps": [],
-                "stopped": "中断回滚再次被用户中断——可能仍有残留"}
-        except Exception as exc:  # noqa: BLE001 - 回滚失败必须变成可读报告
-            interrupt_rollback = {
-                "ok": False, "mode": "rollback", "db": db,
-                "manifest": str(manifest_file), "segments": [],
-                "errors": ["中断回滚异常: {}".format(exc)], "gaps": [],
-                "stopped": "中断回滚异常——可能仍有残留"}
+        if isinstance(report.get("rollback_summary"), dict):
+            interrupt_rollback = report["rollback_summary"]
+            if not args.json:
+                print("[WARN] 检测到中断：链内自动回滚已按逆序执行（结果见 rollback_summary）")
+        else:
+            print("[WARN] 检测到中断：按已落盘 manifest 自动执行级联回滚...")
+            try:
+                interrupt_rollback = run_rollback(manifest_file, db=db)
+            except KeyboardInterrupt:
+                interrupt_rollback = {
+                    "ok": False, "mode": "rollback", "db": db,
+                    "manifest": str(manifest_file), "segments": [],
+                    "errors": ["中断回滚再次被用户中断"], "gaps": [],
+                    "stopped": "中断回滚再次被用户中断——可能仍有残留"}
+            except Exception as exc:  # noqa: BLE001 - 回滚失败必须变成可读报告
+                interrupt_rollback = {
+                    "ok": False, "mode": "rollback", "db": db,
+                    "manifest": str(manifest_file), "segments": [],
+                    "errors": ["中断回滚异常: {}".format(exc)], "gaps": [],
+                    "stopped": "中断回滚异常——可能仍有残留"}
         report["interrupt_rollback"] = interrupt_rollback
-        report["leftover_files"] = [
-            str(item["file_path"]) for item in (report.get("rollback_plan") or [])
-            if item.get("file_path") and Path(item["file_path"]).exists()
-        ]
+        report["leftover_files"] = _collect_leftover_files(report, interrupt_rollback)
         manifest_file.write_text(json.dumps(report, ensure_ascii=False, indent=2),
                                  encoding="utf-8")
         if interrupt_rollback.get("ok") and not report["leftover_files"]:
@@ -3155,6 +3315,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("[FAIL] 中断后回滚未完全成功：{}".format(
                 interrupt_rollback.get("stopped") or "存在遗留"))
             for leftover in report["leftover_files"]:
+                print("[ALERT] 遗留文件: " + leftover)
+    elif args.apply and not report.get("ok") and not args.json:
+        summary = report.get("rollback_summary")
+        if isinstance(summary, dict) and summary.get("ok"):
+            print("[OK] 链失败后自动回滚完成（{} 段）".format(
+                len(summary.get("segments") or [])))
+        elif isinstance(summary, dict):
+            print("[FAIL] 链失败后自动回滚未完全成功：{}".format(
+                summary.get("stopped") or "见 rollback_summary"))
+            for leftover in report.get("leftover_files") or []:
                 print("[ALERT] 遗留文件: " + leftover)
 
     if args.json:
