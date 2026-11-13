@@ -43,11 +43,13 @@ def _custom_parameters_row(**custom):
 
 
 def _build_clone_expectations(param_row=None, cc_row=None, ewr_token=EWR_GUID,
-                              temporal_rows=None):
+                              temporal_rows=None, ti_rows=None):
     """构造克隆路径的最小标准假读规则。
 
     temporal_rows：源 WRAAnalysis_TemporalClimatology 的配置 Id 行（None = 该用例不读，
     即源 compute_temporal 未打开或显式关闭）。
+    ti_rows：显式 --use-turbulence 1 硬门查 ClimatologyHeights h 的 TI/TISD 计数行
+    （None = 该用例不查；[["1"]] 有 TI/TISD、[["0"]] 没有）。
     """
     p_row = param_row if param_row is not None else _custom_parameters_row()
     c_row = cc_row if cc_row is not None else [SRC_CC, "5", "0", "80.0", "0.1", "CLIM-1", "EL-1"]
@@ -122,6 +124,8 @@ def _build_clone_expectations(param_row=None, cc_row=None, ewr_token=EWR_GUID,
     if temporal_rows is not None:
         exp.append(("FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=",
                     temporal_rows))
+    if ti_rows is not None:
+        exp.append(("FROM dbo.ClimatologyHeights h", ti_rows))
     return _add_source_ignore_dir_rule(_add_ignore_dir_rule(exp))
 
 
@@ -253,16 +257,56 @@ class TestThreeStateCloneInheritance(unittest.TestCase):
                             if ln.startswith("INSERT INTO dbo.WRAAnalysis_TemporalClimatology ")]
         self.assertEqual(len(temporal_inserts), 1)
 
-        # 源 UseTurbulence=0，显式 true -> 1
+        # 源 UseTurbulence=0，显式 true -> 1（源气象高度已有 TI/TISD，硬门放行）
         exp2 = _build_clone_expectations(
             param_row=src_params,
-            cc_row=[SRC_CC, "5", "0", "80.0", "0.1", "CLIM-1", "EL-1"])
+            cc_row=[SRC_CC, "5", "0", "80.0", "0.1", "CLIM-1", "EL-1"],
+            ti_rows=[["1"]])
         with ReadChannels(exp2):
             plan_t = si.build_plan(si.SynthesisSpec(
                 site="DEMO", clone_from="综合1", use_turbulence=True), DB_OK).data["plan_obj"]
         cc_vals = _get_insert_values(plan_t.sql, "WRAAnalysisClimatologyConfiguration")
         self.assertEqual(cc_vals["UseTurbulence"], "1")
         self.assertTrue(plan_t.spec.use_turbulence)
+
+    def test_clone_explicit_true_without_ti_fails_closed(self):
+        """克隆显式 --use-turbulence 1 但源气象高度无 TI/TISD -> fail-closed，未写库。"""
+        exp = _build_clone_expectations(
+            cc_row=[SRC_CC, "5", "0", "80.0", "0.1", "CLIM-1", "EL-1"],
+            ti_rows=[["0"]])
+        with ReadChannels(exp):
+            result = si.build_plan(
+                si.SynthesisSpec(site="DEMO", clone_from="综合1", use_turbulence=True), DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("没有导入湍流强度 TI/TISD", result.message)
+        self.assertIn("80.0", result.message)
+        self.assertIn("问答第10期", result.message)
+        self.assertIn("fail-closed", result.message)
+
+    def test_clone_pure_inheritance_does_not_query_ti(self):
+        """未传 --use-turbulence（纯继承源值）不查 TI 表——源状态权威，不重新解释。"""
+        src_cc = [SRC_CC, "5", "1", "80.0", "0.1", "CLIM-1", "EL-1"]  # 源 UseTurbulence=1
+        exp = _build_clone_expectations(cc_row=src_cc)               # 不给 ti_rows
+        with ReadChannels(exp):
+            plan = si.build_plan(
+                si.SynthesisSpec(site="DEMO", clone_from="综合1"), DB_OK).data["plan_obj"]
+        cc_vals = _get_insert_values(plan.sql, "WRAAnalysisClimatologyConfiguration")
+        self.assertEqual(cc_vals["UseTurbulence"], "1")
+
+    def test_clone_explicit_true_null_height_saved_by_flag_height(self):
+        """clone 显式 true + 源 SelectedHeight=NULL + --height 80 + 有 TI -> 计划成功
+        （钉住 --height 可救 NULL 高度，硬门按覆盖后的有效高度查 TI）。"""
+        exp = _build_clone_expectations(
+            cc_row=[SRC_CC, "5", "0", "NULL", "0.1", "CLIM-1", "EL-1"],
+            ti_rows=[["1"]])
+        with ReadChannels(exp):
+            plan = si.build_plan(
+                si.SynthesisSpec(site="DEMO", clone_from="综合1", use_turbulence=True,
+                                 height=80.0), DB_OK).data["plan_obj"]
+        cc_vals = _get_insert_values(plan.sql, "WRAAnalysisClimatologyConfiguration")
+        self.assertEqual(cc_vals["UseTurbulence"], "1")
+        self.assertEqual(float(cc_vals["SelectedHeight"]), 80.0)
 
     def test_clone_inherits_profiles_and_curtailment_when_unspecified(self):
         """逐字段：compute_profiles / compute_curtailment 未指定时继承源值（1）。"""
