@@ -18,6 +18,11 @@
    最后一步是 ok、judge 判 completed 引导不回滚；中步硬杀 pending 形态（含多调用
    步骤 calls 全 ok）与空 steps 仍判 false 引导回滚；dry-run warning 复用 in_flight
    gap 文案；null journal 不给 rollback_journal(...) 函数调用外形。
+10. P1-12 方案 C（2026-11-14）：--recover-stale 只自动清理「上次自己建的一半」——
+   硬杀残留（无 in_flight、每段有回滚条目、同库）+ apply 自动回滚→置 rolled_back→
+   归档→重跑继续；likely_completed / in_flight / 无回滚条目（gap）/ 库不一致一律拒绝
+   （零回滚调用）；回滚失败 fail-closed 旧 manifest 保持 running；不带开关行为不变；
+   无残留时开关为空操作；dry-run 只预告不执行；CLI 接线传参。
 """
 from __future__ import annotations
 
@@ -1210,6 +1215,368 @@ class TestExcelBuildCrashRecovery(unittest.TestCase):
         self.assertTrue(dry_gap, report_dry["warnings"])
         self.assertIn("manifest 未记 journal 路径，文件面无从手工撤销", dry_gap[0])
         self.assertNotIn("rollback_journal(", dry_gap[0])
+
+
+class TestRecoverStaleAutoRecovery(unittest.TestCase):
+    """P1-12 方案 C：--recover-stale 只自动清理「上次自己建的一半」。
+
+    所有权只来自旧 manifest 的 rollback_plan/file_journals/in_flight：四道前置门
+    （likely_completed=false、无 in_flight、同库、rollback_sequence 无 gaps）任一
+    不满足即拒绝恢复、零回滚调用、旧 manifest 逐字未动。
+    """
+
+    DB = "MUPLocalDb_x_verify"
+
+    def setUp(self):
+        self.book_path = _write_book({
+            "project": [SAMPLE_PROJECT],
+            "site": [SAMPLE_SITE],
+            "terrain": [SAMPLE_TERRAIN],
+        })
+
+    # ---- 造残留与公共桩 -------------------------------------------------
+
+    def _write_stale_manifest(self, out_dir: Path, run_id: str, *, steps,
+                              rollback_plan, in_flight=None,
+                              rollback_gaps=None) -> Path:
+        manifest_file = out_dir / "excel_build_manifest.json"
+        manifest_file.write_text(json.dumps({
+            "status": "running",
+            "run_id": run_id,
+            "started_at": "2026-11-14T09:00:00+08:00",
+            "mode": "apply",
+            "db": self.DB,
+            "excel": str(self.book_path),
+            "out_dir": str(out_dir),
+            "steps": steps,
+            "rollback_plan": rollback_plan,
+            "rollback_gaps": rollback_gaps or [],
+            "file_journals": [],
+            "in_flight": in_flight,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        return manifest_file
+
+    def _write_rollback_sql(self, out_dir: Path) -> Path:
+        sql_file = out_dir / "apply" / "project-1" / "rollback.sql"
+        sql_file.parent.mkdir(parents=True, exist_ok=True)
+        sql_file.write_text("SET NOCOUNT ON;\n-- rollback of project\nDELETE x;\n",
+                            encoding="utf-8")
+        return sql_file
+
+    def _plan_item(self, out_dir: Path) -> dict:
+        return {"order": 1, "sheet": "project", "section": "project",
+                "mode": "apply", "db": self.DB,
+                "sql_path": str(out_dir / "apply" / "project-1" / "rollback.sql"),
+                "exists": True, "interface_ok": True}
+
+    @staticmethod
+    def _recording_sql(calls: list):
+        def _run(db, sql):
+            calls.append((db, sql))
+            return {"ok": True, "exit_code": 0, "message": ""}
+        return _run
+
+    @staticmethod
+    def _unreachable_iface(*args, **kwargs):
+        raise AssertionError("本次运行不应调用任何接口（fail-closed 必须在任何接口调用前）！")
+
+    def _hard_kill_steps(self) -> list:
+        """硬杀残留的 steps 形态：前一步 ok、后一步停在 running（judge 判 false）。"""
+        return [{"sheet": "project", "status": "ok"},
+                {"sheet": "site", "status": "running"}]
+
+    # ---- 1. 硬杀残留 + --recover-stale --apply → 回滚→归档→重跑继续 ----
+
+    def test_01_recover_stale_rolls_back_then_rerun_continues(self):
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_rollback_sql(out_dir)
+        manifest_file = self._write_stale_manifest(
+            out_dir, "stale_rec_001", steps=self._hard_kill_steps(),
+            rollback_plan=[self._plan_item(out_dir)])
+
+        rollback_calls = []
+        iface_calls = []
+        report = eb.run_chain(
+            self.book_path, self.DB, apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1),
+            runner=_rollback_runner(iface_calls,
+                                    written_sheets=("project", "site", "terrain")),
+            sql_runner=self._recording_sql(rollback_calls),
+            recover_stale=True)
+
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(report["status"], "completed")
+        # 回滚被调用：恰好 1 段，跑的是旧 manifest 登记的那份 rollback.sql
+        self.assertEqual(len(rollback_calls), 1, rollback_calls)
+        self.assertEqual(rollback_calls[0][0], self.DB)
+        self.assertIn("rollback of project", rollback_calls[0][1])
+        # 报告带恢复负载，且 [recover-stale] INFO 进 warnings（日志与报告同源）
+        recovery = report["stale_manifest_recovery"]
+        self.assertTrue(recovery["executed"])
+        self.assertTrue(recovery["ok"])
+        self.assertEqual(recovery["run_id"], "stale_rec_001")
+        self.assertEqual(len(recovery["segments"]), 1)
+        self.assertTrue(any("[recover-stale]" in w for w in report["warnings"]))
+        # 旧 manifest 置 rolled_back 并按旧 run_id 归档
+        archive = Path(recovery["archive_path"])
+        self.assertEqual(archive.name, "excel_build_manifest.stale_rec_001.json")
+        archived = json.loads(archive.read_text(encoding="utf-8"))
+        self.assertEqual(archived["status"], "rolled_back")
+        self.assertTrue(archived.get("rolled_back_at"))
+        self.assertEqual(archived["run_id"], "stale_rec_001")
+        # 本次运行继续：3 步接口都被调、新 manifest 收口 completed
+        self.assertEqual(len(iface_calls), 3)
+        new_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        self.assertEqual(new_manifest["status"], "completed")
+        self.assertNotEqual(new_manifest["run_id"], "stale_rec_001")
+
+    # ---- 2. likely_completed=true → 拒绝，提示先人工核对 ----
+
+    def test_02_recover_stale_refuses_likely_completed(self):
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_rollback_sql(out_dir)
+        manifest_file = self._write_stale_manifest(
+            out_dir, "stale_done_002",
+            steps=[{"sheet": "project", "status": "ok"}],
+            rollback_plan=[self._plan_item(out_dir)])
+        original_text = manifest_file.read_text(encoding="utf-8")
+
+        rollback_calls = []
+        report = eb.run_chain(
+            self.book_path, self.DB, apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=self._unreachable_iface,
+            sql_runner=self._recording_sql(rollback_calls),
+            recover_stale=True)
+
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["status"], "failed")
+        stale = report["stale_manifest"]
+        self.assertIs(stale["likely_completed"], True)
+        recover = stale["recover_stale"]
+        self.assertIs(recover["executed"], False)
+        self.assertIn("likely_completed", recover["declined_reason"])
+        self.assertIn("先人工核对", recover["declined_reason"])
+        self.assertIn("先核对", stale["recovery_hint"])
+        self.assertEqual(rollback_calls, [], "疑似已交付的链不得自动回滚")
+        # 旧 manifest 逐字未动
+        self.assertEqual(manifest_file.read_text(encoding="utf-8"), original_text)
+
+    # ---- 3. in_flight 非空 → 拒绝，不在自动回滚范围 ----
+
+    def test_03_recover_stale_refuses_in_flight(self):
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_rollback_sql(out_dir)
+        old_in_flight = {
+            "order": 2, "sheet": "terrain", "section": "terrain",
+            "argv": ["python", "mup_terrain_import.py", "--apply", "--json"],
+            "work_dir": str(out_dir / "apply" / "terrain-2"),
+            "file_journal": "C:/tmp/fj_terrain.json",
+        }
+        manifest_file = self._write_stale_manifest(
+            out_dir, "stale_inf_003", steps=self._hard_kill_steps(),
+            rollback_plan=[self._plan_item(out_dir)], in_flight=old_in_flight)
+        original_text = manifest_file.read_text(encoding="utf-8")
+
+        rollback_calls = []
+        report = eb.run_chain(
+            self.book_path, self.DB, apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=self._unreachable_iface,
+            sql_runner=self._recording_sql(rollback_calls),
+            recover_stale=True)
+
+        self.assertFalse(report["ok"])
+        stale = report["stale_manifest"]
+        self.assertIs(stale["likely_completed"], False)
+        self.assertIs(stale["recover_stale"]["executed"], False)
+        self.assertIn("不在自动回滚范围", stale["recover_stale"]["declined_reason"])
+        self.assertIn("不在自动回滚范围", stale["recovery_hint"])
+        self.assertIs(stale["in_flight_recovery"]["covered"], False)
+        self.assertEqual(rollback_calls, [], "in_flight 的调用不在自动回滚范围，不得执行")
+        self.assertEqual(manifest_file.read_text(encoding="utf-8"), original_text)
+
+    # ---- 4. 回滚执行失败 → fail-closed，旧 manifest 保持 running ----
+
+    def test_04_recover_stale_rollback_failure_fails_closed(self):
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_rollback_sql(out_dir)
+        manifest_file = self._write_stale_manifest(
+            out_dir, "stale_fail_004", steps=self._hard_kill_steps(),
+            rollback_plan=[self._plan_item(out_dir)])
+        original_text = manifest_file.read_text(encoding="utf-8")
+
+        def _failing_sql(db, sql):
+            return {"ok": False, "exit_code": 1, "message": "boom（桩）"}
+
+        report = eb.run_chain(
+            self.book_path, self.DB, apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=self._unreachable_iface,
+            sql_runner=_failing_sql, recover_stale=True)
+
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("--recover-stale 自动回滚未完全成功", report["stopped"])
+        recovery = report["stale_manifest_recovery"]
+        self.assertIs(recovery["executed"], True)
+        self.assertIs(recovery["ok"], False)
+        # fail-closed：旧 manifest 保持 running、未归档，本次未写任何新 manifest
+        disk = json.loads(manifest_file.read_text(encoding="utf-8"))
+        self.assertEqual(disk["status"], "running")
+        self.assertEqual(disk["run_id"], "stale_fail_004")
+        self.assertEqual(manifest_file.read_text(encoding="utf-8"), original_text)
+        self.assertFalse(
+            (out_dir / "excel_build_manifest.stale_fail_004.json").exists(),
+            "回滚失败不得归档旧 manifest")
+
+    # ---- 5. 不带开关 → 与现状一致（fail-closed + 指引，零回滚调用） ----
+
+    def test_05_without_flag_behavior_unchanged(self):
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_rollback_sql(out_dir)
+        manifest_file = self._write_stale_manifest(
+            out_dir, "stale_old_005", steps=self._hard_kill_steps(),
+            rollback_plan=[self._plan_item(out_dir)])
+        original_text = manifest_file.read_text(encoding="utf-8")
+
+        rollback_calls = []
+        report = eb.run_chain(
+            self.book_path, self.DB, apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=self._unreachable_iface,
+            sql_runner=self._recording_sql(rollback_calls))
+
+        self.assertFalse(report["ok"])
+        self.assertIn("--rollback-manifest", report["stopped"])
+        self.assertIn("stale_old_005", report["stopped"])
+        self.assertNotIn("recover_stale", report["stale_manifest"],
+                         "不带开关时报告不得出现 recover_stale 字段")
+        self.assertEqual(rollback_calls, [])
+        self.assertEqual(manifest_file.read_text(encoding="utf-8"), original_text)
+
+    # ---- 6. 无残留 manifest → 开关为空操作 ----
+
+    def test_06_no_stale_manifest_flag_is_noop(self):
+        out_dir = Path(tempfile.mkdtemp())
+        rollback_calls = []
+        iface_calls = []
+        report = eb.run_chain(
+            self.book_path, self.DB, apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1),
+            runner=_rollback_runner(iface_calls,
+                                    written_sheets=("project", "site", "terrain")),
+            sql_runner=self._recording_sql(rollback_calls),
+            recover_stale=True)
+
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(report["status"], "completed")
+        self.assertNotIn("stale_manifest_recovery", report)
+        self.assertEqual(rollback_calls, [], "无残留时开关必须是空操作（零回滚调用）")
+        self.assertEqual(len(iface_calls), 3)
+        manifest = json.loads((out_dir / "excel_build_manifest.json")
+                              .read_text(encoding="utf-8"))
+        self.assertEqual(manifest["status"], "completed")
+
+    # ---- 7. dry-run + 开关 → 只预告、零回滚调用、旧 manifest 未动 ----
+
+    def test_07_dry_run_with_flag_only_warns(self):
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_rollback_sql(out_dir)
+        manifest_file = self._write_stale_manifest(
+            out_dir, "stale_dry_007", steps=self._hard_kill_steps(),
+            rollback_plan=[self._plan_item(out_dir)])
+        original_text = manifest_file.read_text(encoding="utf-8")
+
+        rollback_calls = []
+        report = eb.run_chain(
+            self.book_path, self.DB, apply=False, out_dir=out_dir,
+            query_rows=_fake_rows(1),
+            runner=_rollback_runner([]),
+            sql_runner=self._recording_sql(rollback_calls),
+            recover_stale=True)
+
+        self.assertTrue(report["ok"], report.get("stopped"))
+        preview = [w for w in report["warnings"] if "dry-run 预告" in w]
+        self.assertTrue(preview, report["warnings"])
+        self.assertIn("第 1 段 sheet=project", preview[0])
+        self.assertIn("不执行任何回滚", preview[0])
+        self.assertEqual(rollback_calls, [])
+        self.assertEqual(manifest_file.read_text(encoding="utf-8"), original_text)
+
+    # ---- 8.（需求 3）有段没有回滚条目（gap）→ 拒绝自动恢复，gap 进日志与报告 ----
+
+    def test_08_step_without_rollback_entry_declines_recovery(self):
+        out_dir = Path(tempfile.mkdtemp())
+        # 造一个「写了库却没有 rollback.sql 路径」的段：rollback_sequence 会转成 gap
+        gap_item = {"order": 1, "sheet": "project", "section": "project",
+                    "mode": "apply", "db": self.DB, "sql_path": None,
+                    "exists": False, "interface_ok": True}
+        manifest_file = self._write_stale_manifest(
+            out_dir, "stale_gap_008", steps=self._hard_kill_steps(),
+            rollback_plan=[gap_item])
+        original_text = manifest_file.read_text(encoding="utf-8")
+
+        rollback_calls = []
+        report = eb.run_chain(
+            self.book_path, self.DB, apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=self._unreachable_iface,
+            sql_runner=self._recording_sql(rollback_calls),
+            recover_stale=True)
+
+        self.assertFalse(report["ok"])
+        recover = report["stale_manifest"]["recover_stale"]
+        self.assertIs(recover["executed"], False)
+        self.assertIn("本次不自动恢复", recover["declined_reason"])
+        self.assertTrue(recover["declined_gaps"])
+        # gap 逐条进 stopped（errors 同源），日志与报告都能看见
+        self.assertIn("写了库却没有 rollback.sql 路径", report["stopped"])
+        self.assertIn("写了库却没有 rollback.sql 路径", recover["declined_gaps"][0])
+        self.assertEqual(rollback_calls, [])
+        self.assertEqual(manifest_file.read_text(encoding="utf-8"), original_text)
+
+    # ---- 9.（安全门）旧 manifest 目标库与本次 --db 不一致 → 拒绝 ----
+
+    def test_09_db_mismatch_declines_recovery(self):
+        out_dir = Path(tempfile.mkdtemp())
+        self._write_rollback_sql(out_dir)
+        manifest_file = self._write_stale_manifest(
+            out_dir, "stale_db_009", steps=self._hard_kill_steps(),
+            rollback_plan=[self._plan_item(out_dir)])
+        original_text = manifest_file.read_text(encoding="utf-8")
+
+        rollback_calls = []
+        report = eb.run_chain(
+            self.book_path, "MUPLocalDb_y_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1), runner=self._unreachable_iface,
+            sql_runner=self._recording_sql(rollback_calls),
+            recover_stale=True)
+
+        self.assertFalse(report["ok"])
+        recover = report["stale_manifest"]["recover_stale"]
+        self.assertIs(recover["executed"], False)
+        self.assertIn("不一致", recover["declined_reason"])
+        self.assertIn("不在自动回滚范围", recover["declined_reason"])
+        self.assertEqual(rollback_calls, [])
+        self.assertEqual(manifest_file.read_text(encoding="utf-8"), original_text)
+
+    # ---- 10. CLI 接线：--recover-stale 传进 run_chain ----
+
+    def test_10_cli_wiring_passes_flag_to_run_chain(self):
+        fake_report = {"ok": True, "mode": "apply", "status": "completed",
+                       "run_id": "wiring", "errors": [], "warnings": [],
+                       "steps": [], "stopped": None, "rollback_plan": [],
+                       "rollback_gaps": [], "file_journals": [],
+                       "in_flight": None, "interrupted": False}
+        with patch.object(eb, "run_chain", return_value=fake_report) as mock_chain, \
+                redirect_stdout(StringIO()):
+            rc = eb.main(["--excel", str(self.book_path), "--db", self.DB,
+                          "--apply", "--out-dir", str(Path(tempfile.mkdtemp())),
+                          "--recover-stale", "--json"])
+        self.assertEqual(rc, eb.EXIT_OK)
+        self.assertIs(mock_chain.call_args.kwargs.get("recover_stale"), True)
+
+        with patch.object(eb, "run_chain", return_value=fake_report) as mock_chain2, \
+                redirect_stdout(StringIO()):
+            eb.main(["--excel", str(self.book_path), "--db", self.DB,
+                     "--apply", "--out-dir", str(Path(tempfile.mkdtemp())), "--json"])
+        self.assertIs(mock_chain2.call_args.kwargs.get("recover_stale"), False)
 
 
 if __name__ == "__main__":
