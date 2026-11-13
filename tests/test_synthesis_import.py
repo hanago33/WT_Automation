@@ -605,7 +605,8 @@ class TestExtremeWindIgnoreDirs(unittest.TestCase):
 
 class TestBuildPlan(unittest.TestCase):
     def _expectations(self, ewr_token=EWR_GUID, wtt_values=None,
-                      extra_rules=None, one_wtt=False, cfd_rows=None):
+                      extra_rules=None, one_wtt=False, cfd_rows=None,
+                      cpm_rows=None, source_zone_rows=None):
         exp = [
             ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
             ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
@@ -618,6 +619,9 @@ class TestBuildPlan(unittest.TestCase):
             ("WHERE t.name=N'WRAAnalysis_CFDs'", _schema_rows(si.T_LINK_CFD)),
             ("WHERE t.name=N'WRAAnalysis_ExtremeWindIgnoredDirections'",
              _schema_rows(si.T_LINK_IGNORED_DIRECTIONS)),
+            ("WHERE t.name=N'WRAAnalysisWeightingZone'", _schema_rows(si.T_WEIGHTING_ZONE)),
+            ("WHERE t.name=N'WRAAnalysisWeightingZoneClimatologyWeight'",
+             _schema_rows(si.T_WEIGHTING_WEIGHT)),
             ("WHERE t.name=N'WRAAnalysisElements'", _schema_rows(si.T_ELEMENTS)),
             ("WHERE t.name=N'WRAAnalysisComputationPointConfidenceMethod'",
              _schema_rows(si.T_CPM)),
@@ -675,9 +679,12 @@ class TestBuildPlan(unittest.TestCase):
             ("FROM dbo.WRAWTType WHERE WRAAnalysis_Id=",
              _wtt_rows(_default_wtt_values() if wtt_values is None else wtt_values)),
             ("FROM dbo.WRAAnalysisComputationPointConfidenceMethod",
-              ([["CP1", "1157", "0", "NULL", "E1", "0"]] if one_wtt else
-               [["CP1", "1157", "0", "NULL", "E1", "0"],
-                ["CP2", "1158", "0", "NULL", "E2", "0"]])),
+              (cpm_rows if cpm_rows is not None else
+               ([["CP1", "1157", "0", "NULL", "E1", "0"]] if one_wtt else
+                [["CP1", "1157", "0", "NULL", "E1", "0"],
+                 ["CP2", "1158", "0", "NULL", "E2", "0"]]))),
+            ("SELECT Id FROM dbo.WRAAnalysisWeightingZone WHERE WRAAnalysis_Id=",
+             [] if source_zone_rows is None else source_zone_rows),
             ("FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id=",
              [_mock_parameters_row()]),
         ] + _wtt_guard_rules() * (2 if wtt_values is None else len(wtt_values)) + list(extra_rules or [])
@@ -1472,6 +1479,7 @@ class TestSynthesisPreconditions(unittest.TestCase):
             _schema_rows(si.T_CLIMATO_CONFIG), _schema_rows(si.T_LINK_CLIMATO),
             _schema_rows(si.T_LINK_TEMPORAL), _schema_rows(si.T_LINK_CFD),
             _schema_rows(si.T_LINK_IGNORED_DIRECTIONS),
+            _schema_rows(si.T_WEIGHTING_ZONE), _schema_rows(si.T_WEIGHTING_WEIGHT),
             _schema_rows(si.T_ELEMENTS), _schema_rows(si.T_CPM),
             _schema_rows(si.T_LARGE_PARK), _schema_rows(si.T_PARAMETERS),
             _schema_rows(si.T_OUTPUTS), _schema_rows(si.T_WRAWTYPE),

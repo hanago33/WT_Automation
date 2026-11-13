@@ -115,6 +115,15 @@
     CFD.Direction 两跳解析（全库 0 行真实样本，GUI 回读仍待人工验收）。0 行合法，
     非空只在有效 Global_ComputeExtremeWind=1 时写；方向映射不唯一/未关联/开关关闭
     全部 fail-closed。写后按 (WRAAnalysis_Id, CFD_Id) 集合比对，失败自动回滚。
+  · 信任系数/权重区（P1-4，2026-11-13）：一期只支持**单组**，落点仅
+    WRAAnalysisWeightingZone（1 行）+ WRAAnalysisWeightingZoneClimatologyWeight
+    （N 行，Weight 是 real）+ WRAAnalysisComputationPointConfidenceMethod.Zone_Id
+    （把元素划入组）；WRAAnalysisBatch* 与权重无关，禁止触碰，也不写
+    WRAAnalysisParameters 的距离权重列。显式 --weighting-zone-* 三参数必须同时给；
+    权重键/元素名按元素 label 或 Element_Id 唯一解析（0/多候选 -> INPUT 带候选）；
+    clone 源 0 组不建、1 组原样复制并重写配置/元素映射、>1 组或显式参数与源组并存
+    一律 fail-closed。全库 0 行真实样本：归一化语义、多组组合、ComputationId 语义与
+    「缺权重是否等价 0」全部未验证，GUI 回读与计算验证均未做。
   · 变长列读取（P1-A）：克隆源的 t 列（WRAAnalysis.Description/Name、
     LargeParkParameters_Name）走 hex 通道，先探 MAX(DATALENGTH) 换算 sqlcmd -y 宽度、
     读回时逐列带回 DATALENGTH 并在解码前断言 len(hex)==2×DATALENGTH。过去默认 -W 通道
@@ -191,6 +200,10 @@ DEFAULT_LARGE_PARK_NAME = "场区 1"
 IGNORED_DIRECTIONS_TABLE = "WRAAnalysis_ExtremeWindIgnoredDirections"
 # GUI 的 22.5 度扇区标签 -> CFD.Direction 的整数度值。只接受这八个半度
 # 标签；任意其他非整数都不是库内方向，不能靠 floor 猜。
+# P1-4：信任系数/权重区（一期单组）。真正落点只有这两张表 + CPM.Zone_Id；
+# WRAAnalysisBatch* 三表属于批量计算域，与权重无关，禁止触碰。
+WEIGHTING_ZONE_TABLE = "WRAAnalysisWeightingZone"
+WEIGHTING_WEIGHT_TABLE = "WRAAnalysisWeightingZoneClimatologyWeight"
 EXTREME_WIND_HALF_STEP_DIRECTIONS = {
     22.5: 22.0,
     67.5: 67.0,
@@ -234,6 +247,13 @@ T_LINK_CFD = {
 }
 T_LINK_IGNORED_DIRECTIONS = {
     "WRAAnalysis_Id": "s", "CFD_Id": "s",
+}
+# P1-4：信任系数/权重区。Name 可空但本期显式参数要求非空；克隆源可空则原样克隆。
+T_WEIGHTING_ZONE = {
+    "Id": "s", "Name": "t", "WRAAnalysis_Id": "s",
+}
+T_WEIGHTING_WEIGHT = {
+    "Id": "s", "Weight": "n", "ClimatologyConfiguration_Id": "s", "Zone_Id": "s",
 }
 T_ELEMENTS = {
     "Id": "s", "Discriminator": "s", "Element_Id": "s", "WindTurbineType_Id": "s",
@@ -878,6 +898,404 @@ def _verify_ignore_dirs(db: str, analysis_lit: str,
             and sorted(got) == sorted(expected_ids))
 
 
+# --- P1-4: single weighting zone / trust coefficients -----------------------
+
+def _split_zone_tokens(values: Any) -> list[str]:
+    """逗号/分号分隔的用户文本 -> 非空 token 列表（权重键与元素名共用）。"""
+    raw_items = values if isinstance(values, (list, tuple)) else [values]
+    out: list[str] = []
+    for item in raw_items:
+        if item is None:
+            continue
+        for token in re.split(r"[,;]", str(item)):
+            token = token.strip()
+            if token:
+                out.append(token)
+    return out
+
+
+def _parse_zone_weights(values: Any,
+                        issues: list[mw.ImportIssue]) -> dict[str, float]:
+    """`测风塔=权重` token -> {选择器: 权重}（有限且 >=0；重复键 fail-closed）。
+
+    选择器要到 build 阶段读到本综合的测风塔气象配置才能解析；这里只做格式/数值校验。
+    """
+    out: dict[str, float] = {}
+    for token in _split_zone_tokens(values):
+        if "=" not in token:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"--weighting-zone-weights 格式错误（必须为 测风塔=权重）: {token}"))
+            continue
+        selector, _, raw = token.partition("=")
+        selector, raw = selector.strip(), raw.strip()
+        if not selector or not raw:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"--weighting-zone-weights 两侧都不能为空: {token}"))
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"--weighting-zone-weights 权重必须是数值: {token}"))
+            continue
+        if not math.isfinite(value):
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"--weighting-zone-weights 权重必须是有限数: {token}"))
+            continue
+        if value < 0:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"--weighting-zone-weights 权重必须为非负数: {token}"))
+            continue
+        if selector in out:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"--weighting-zone-weights 重复指定同一测风塔 {selector}"
+                "（不允许后写覆盖先写）"))
+            continue
+        out[selector] = value
+    return out
+
+
+def _parse_zone_elements(values: Any,
+                         issues: list[mw.ImportIssue]) -> list[str]:
+    """逗号/分号分隔的元素名 -> 去重列表（重复即 INPUT，不允许后写覆盖先写）。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in _split_zone_tokens(values):
+        if token in seen:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"--weighting-zone-elements 重复指定同一元素 {token}"
+                "（不允许后写覆盖先写）"))
+            continue
+        seen.add(token)
+        out.append(token)
+    return out
+
+
+def _text_from_literal(literal: str) -> Optional[str]:
+    """把 `_sql_text`/`_sql_text_or_null` 生成的字面量还原成文本（只用于 payload）。
+
+    支持 hex CONVERT 与 N'...' 两种形状；NULL -> None。不参与库内比较，
+    反向还原失败也不影响写入（只是 payload 里少一个可读值）。
+    """
+    raw = (literal or "").strip()
+    if raw.upper() == "NULL":
+        return None
+    prefix = "CONVERT(nvarchar(max), 0x"
+    if raw.upper().startswith(prefix.upper()):
+        hex_part = raw[len(prefix):]
+        if hex_part.endswith(")"):
+            hex_part = hex_part[:-1]
+        try:
+            return bytes.fromhex(hex_part).decode("utf-16-le")
+        except ValueError:
+            return None
+    if raw.startswith("N'") and raw.endswith("'") and len(raw) >= 3:
+        return raw[2:-1].replace("''", "'")
+    return raw
+
+
+def _zone_candidates_text(candidates: list[dict]) -> str:
+    return ", ".join("%s(%s)" % (c.get("label") or "?", c.get("element_id") or "?")
+                     for c in candidates)
+
+
+def _match_weight_selector(selector: str, candidates: list[dict],
+                           what: str) -> dict:
+    """权重键 -> 唯一测风塔气象配置；0/多候选都带候选列表 fail-closed。"""
+    hits = [c for c in candidates
+            if selector in (c.get("label"), c.get("element_id"))]
+    available = _zone_candidates_text(candidates) or "（无）"
+    if not hits:
+        raise LookupError(
+            f"{what} 键 {selector} 无法解析到本综合的测风塔气象配置（0 个候选；"
+            f"fail-closed，未写库）；可用: {available}")
+    if len(hits) > 1:
+        raise LookupError(
+            f"{what} 键 {selector} 命中 {len(hits)} 个测风塔气象配置候选（必须唯一；"
+            f"fail-closed，未写库）: {_zone_candidates_text(hits)}")
+    return hits[0]
+
+
+def _match_zone_element(selector: str, candidates: list[dict],
+                        what: str) -> dict:
+    """元素名 -> 唯一元素快照；0/多候选都带候选列表 fail-closed。"""
+    hits = [c for c in candidates
+            if selector in (c.get("label"), c.get("element_id"))]
+    available = _zone_candidates_text(candidates) or "（无）"
+    if not hits:
+        raise LookupError(
+            f"{what} 元素 {selector} 无法解析到本综合的 WRAAnalysisElements"
+            f"（0 个候选；fail-closed，未写库）；可用: {available}")
+    if len(hits) > 1:
+        raise LookupError(
+            f"{what} 元素 {selector} 命中 {len(hits)} 个元素候选（必须唯一；"
+            f"fail-closed，未写库）: {_zone_candidates_text(hits)}")
+    return hits[0]
+
+
+def _plan_explicit_weighting_zone(spec: "SynthesisSpec",
+                                  config_candidates: list[dict],
+                                  element_candidates: list[dict],
+                                  cpm_counts: dict[str, int]) -> dict:
+    """校验显式 --weighting-zone-* 的名称解析并冻结单组计划（不读写库）。
+
+    权重键 = 测风塔配置显示名（元素 label 或 Element_Id）——仓库既有 seed/clone
+    命名口径；元素名 = 元素快照的 label 或 Element_Id。
+    """
+    weights: list[dict] = []
+    seen_cc: set[str] = set()
+    for selector, value in spec.weighting_zone_weights.items():
+        target = _match_weight_selector(selector, config_candidates,
+                                        "--weighting-zone-weights")
+        cc_id = target["cc_id"]
+        if cc_id in seen_cc:
+            raise LookupError(
+                f"--weighting-zone-weights 的多个键解析到同一测风塔气象配置 {cc_id}"
+                "（fail-closed，未写库）")
+        seen_cc.add(cc_id)
+        weights.append({"selector": selector,
+                        "climatology_configuration_id": cc_id,
+                        "weight": float(value)})
+    element_ids: list[str] = []
+    element_labels: list[str] = []
+    seen_element: set[str] = set()
+    for selector in spec.weighting_zone_elements:
+        target = _match_zone_element(selector, element_candidates,
+                                     "--weighting-zone-elements")
+        new_id = target["new_element_id"]
+        if new_id in seen_element:
+            raise LookupError(
+                f"--weighting-zone-elements 的多个名称解析到同一元素 {new_id}"
+                "（fail-closed，未写库）")
+        seen_element.add(new_id)
+        if not cpm_counts.get(new_id):
+            raise LookupError(
+                f"--weighting-zone-elements 元素 {selector} 在本综合没有"
+                " ComputationPointConfidenceMethod 计算点（无法划入组；"
+                "fail-closed，未写库）")
+        element_ids.append(new_id)
+        element_labels.append(target.get("label") or selector)
+    return {
+        "zone_id": str(uuid.uuid4()),
+        "name": spec.weighting_zone_name,
+        "name_literal": _sql_text(spec.weighting_zone_name),
+        "source": "explicit",
+        "weights": weights,
+        "element_ids": element_ids,
+        "element_labels": element_labels,
+        "cpm_rows": {e: int(cpm_counts[e]) for e in element_ids},
+    }
+
+
+def _guard_no_weighting_zones(db: str, analysis_lit: str) -> None:
+    """一期单组：目标综合已有任何权重区行即 fail-closed（禁止叠加）。"""
+    rows = _rows(db, "SELECT COUNT(*) FROM dbo." + WEIGHTING_ZONE_TABLE +
+                 " WHERE WRAAnalysis_Id=" + analysis_lit + ";")
+    if rows and int(rows[0][0]) != 0:
+        raise LookupError(
+            "目标综合已有 WRAAnalysisWeightingZone 行（一期只支持单组，禁止叠加；"
+            "fail-closed，未写库）")
+
+
+def _plan_source_weighting_zone(db: str, source_name: str, src_zone_id: str,
+                                new_cc_ids: dict[str, str],
+                                new_element_ids: dict[str, str],
+                                cpm_rows: list[list[str]],
+                                warnings: list[dict]) -> dict:
+    """克隆源的 1 个权重区：Zone + 全部 Weight 行 + CPM 元素映射。
+
+    任一权重行/CPM 元素映射缺失都 fail-closed，不写半套。
+    """
+    literal, err = _clone_literals_result(db, WEIGHTING_ZONE_TABLE,
+                                          T_WEIGHTING_ZONE,
+                                          "Id=" + _lit(src_zone_id), {})
+    if err:
+        raise LookupError(err.message)
+    assert literal is not None
+    weights: list[dict] = []
+    seen_cc: set[str] = set()
+    weight_rows = _rows(
+        db, "SELECT Id, Weight, ClimatologyConfiguration_Id FROM dbo." +
+        WEIGHTING_WEIGHT_TABLE + " WHERE Zone_Id=" + _lit(src_zone_id) +
+        " ORDER BY ClimatologyConfiguration_Id, Id;")
+    for row in weight_rows:
+        src_cc = row[2]
+        if src_cc in seen_cc:
+            raise LookupError(
+                f"克隆源 {source_name} 的权重行重复引用同一气象配置 {src_cc}"
+                "（fail-closed，未写库）")
+        seen_cc.add(src_cc)
+        if src_cc not in new_cc_ids:
+            raise LookupError(
+                f"克隆源 {source_name} 的权重行引用了未克隆的气象配置 {src_cc}"
+                "（映射缺失；fail-closed，未写库）")
+        value = _float_token(row[1])
+        if value is None or not math.isfinite(value):
+            raise LookupError(
+                f"克隆源 {source_name} 的权重行 {row[0]} 的 Weight 不是有限数"
+                "（fail-closed，未写库）")
+        weights.append({"selector": src_cc,
+                        "climatology_configuration_id": new_cc_ids[src_cc],
+                        "weight": value})
+    if not weights:
+        warnings.append({"message":
+                         "克隆源的信任系数/权重区没有权重行，按源原样克隆空组"})
+    assigned = _rows(
+        db, "SELECT DISTINCT WRAAnalysisElement_Id FROM dbo."
+            "WRAAnalysisComputationPointConfidenceMethod WHERE Zone_Id=" +
+            _lit(src_zone_id) + ";")
+    missing = [r[0] for r in assigned if r[0] not in new_element_ids]
+    if missing:
+        raise LookupError(
+            "克隆源的权重区元素映射缺失: " + ", ".join(missing[:3]) +
+            "（不在源元素快照内；fail-closed，未写库）")
+    cpm_counts: dict[str, int] = {}
+    for row in cpm_rows:
+        token = row[3]
+        if token is None or token.strip().upper() == "NULL":
+            continue
+        if token != src_zone_id:
+            raise LookupError(
+                "克隆源的计算点信任系数引用了未复制的权重区 " + token +
+                "（fail-closed，未写库）")
+        new_element = new_element_ids[row[4]]
+        cpm_counts[new_element] = cpm_counts.get(new_element, 0) + 1
+    assigned_new = [new_element_ids[r[0]] for r in assigned]
+    if set(assigned_new) != set(cpm_counts):
+        raise LookupError(
+            "克隆源的权重区元素与计算点行列不一致（源数据自相矛盾；"
+            "fail-closed，未写库）")
+    if not assigned_new:
+        warnings.append({"message":
+                         "克隆源的信任系数/权重区没有元素，按源原样克隆空组"})
+    return {
+        "zone_id": str(uuid.uuid4()),
+        "name": _text_from_literal(literal.get("Name", "NULL")) or "",
+        "name_literal": literal.get("Name", "NULL"),
+        "source": "source",
+        "weights": weights,
+        "element_ids": assigned_new,
+        # 源克隆路径不额外查 Elements.Label；payload 用元素 Id 代替标签。
+        "element_labels": list(assigned_new),
+        "cpm_rows": cpm_counts,
+    }
+
+
+def _cpm_zone_literals(cpm_rows: list[list[str]], source_zone_id: str,
+                       zone: Optional[dict],
+                       new_element_ids: dict[str, str]) -> dict[str, str]:
+    """克隆 CPM 行时的 Zone_Id 字面量：源组 -> 新组；显式新组按元素划入；其余 NULL。
+
+    非 NULL 且无映射的 Zone_Id 会指向目标库不存在的行（FK 失败），必须提前 fail-closed。
+    """
+    new_zone_id = zone["zone_id"] if zone else ""
+    explicit = (set(zone["element_ids"])
+                if zone and zone["source"] == "explicit" else set())
+    out: dict[str, str] = {}
+    for row in cpm_rows:
+        token = row[3]
+        new_element = new_element_ids[row[4]]
+        if token is None or token.strip().upper() == "NULL":
+            out[row[0]] = (_lit(new_zone_id) if new_element in explicit else "NULL")
+        elif source_zone_id and token == source_zone_id and new_zone_id:
+            out[row[0]] = _lit(new_zone_id)
+        else:
+            raise LookupError(
+                "克隆源的计算点信任系数引用了未复制的权重区 " + token +
+                "（fail-closed，未写库）")
+    return out
+
+
+def _weighting_zone_statements(analysis_lit: str, zone: dict) -> list[str]:
+    """1 行 Zone + N 行 Weight（ASCII-only SQL）。"""
+    zone_lit = _lit(zone["zone_id"])
+    stmts = [
+        "INSERT INTO dbo.%s (Id, Name, WRAAnalysis_Id) VALUES (%s, %s, %s);"
+        % (WEIGHTING_ZONE_TABLE, zone_lit, zone["name_literal"], analysis_lit),
+    ]
+    for weight in zone["weights"]:
+        stmts.append(
+            "INSERT INTO dbo.%s (Id, Weight, ClimatologyConfiguration_Id, Zone_Id) "
+            "VALUES (%s, %s, %s, %s);"
+            % (WEIGHTING_WEIGHT_TABLE, _lit(str(uuid.uuid4())),
+               _num(weight["weight"]),
+               _lit(weight["climatology_configuration_id"]), zone_lit))
+    return stmts
+
+
+def _weighting_zone_update_statements(zone: dict) -> list[str]:
+    """把目标元素全部 CPM 计算点划入新组（每元素一条 UPDATE）。"""
+    zone_lit = _lit(zone["zone_id"])
+    return [
+        "UPDATE dbo.WRAAnalysisComputationPointConfidenceMethod "
+        "SET Zone_Id=%s WHERE WRAAnalysisElement_Id=%s;"
+        % (zone_lit, _lit(element_id))
+        for element_id in zone["element_ids"]]
+
+
+def _weighting_zone_rollback_statements(zone: dict) -> list[str]:
+    """FK 安全序：先删 Weight 行再删 Zone 行；调用点必须已删除 CPM 行。"""
+    zone_lit = _lit(zone["zone_id"])
+    return [
+        "DELETE FROM dbo.%s WHERE Zone_Id=%s;" % (WEIGHTING_WEIGHT_TABLE, zone_lit),
+        "DELETE FROM dbo.%s WHERE Id=%s;" % (WEIGHTING_ZONE_TABLE, zone_lit),
+    ]
+
+
+def _verify_weighting_zone(db: str, plan: "WritePlan",
+                           analysis_lit: str) -> tuple[dict[str, bool], int]:
+    """写后校验：Zone 行 + (Zone, Climatology) Weight 集合 + CPM 元素集合/行数。"""
+    zone_id = getattr(plan, "weighting_zone_id", "") or ""
+    if not zone_id:
+        return {}, 0
+    checks: dict[str, bool] = {}
+    zone_lit = _lit(zone_id)
+    name_literal = getattr(plan, "weighting_zone_name_literal", "") or "NULL"
+    name_cond = ("Name IS NULL" if name_literal.strip().upper() == "NULL"
+                 else "Name=" + name_literal)
+    zone_count = _rows(db, (
+        "SELECT COUNT(*) FROM dbo." + WEIGHTING_ZONE_TABLE + " WHERE Id=" +
+        zone_lit + " AND WRAAnalysis_Id=" + analysis_lit + " AND " + name_cond + ";"))
+    checks["weighting_zone_row"] = int(zone_count[0][0]) == 1
+
+    weight_rows = _rows(db, (
+        "SELECT ClimatologyConfiguration_Id, Weight FROM dbo." +
+        WEIGHTING_WEIGHT_TABLE + " WHERE Zone_Id=" + zone_lit + ";"))
+    got: dict[str, list[str]] = {}
+    for row in weight_rows:
+        got.setdefault(row[0], []).append(row[1])
+    expected = list(getattr(plan, "weighting_zone_weights", []) or [])
+    weight_ok = (len(weight_rows) == len(expected)
+                 and all(len(values) == 1 for values in got.values()))
+    if weight_ok:
+        expected_map = {w["climatology_configuration_id"]: float(w["weight"])
+                        for w in expected}
+        weight_ok = set(got) == set(expected_map)
+        if weight_ok:
+            for cc_id, values in got.items():
+                if not _token_matches(values[0], _num(expected_map[cc_id])):
+                    weight_ok = False
+                    break
+    checks["weighting_zone_weights"] = weight_ok
+
+    cpm = _rows(db, (
+        "SELECT WRAAnalysisElement_Id, COUNT(*) FROM dbo."
+        "WRAAnalysisComputationPointConfidenceMethod WHERE Zone_Id=" + zone_lit +
+        " GROUP BY WRAAnalysisElement_Id;"))
+    got_counts = {row[0]: int(row[1]) for row in cpm}
+    expected_counts = {k: int(v) for k, v in
+                       (getattr(plan, "weighting_zone_cpm_rows", {}) or {}).items()}
+    checks["weighting_zone_elements"] = got_counts == expected_counts
+    return checks, sum(got_counts.values())
+
+
 class SynthesisSpec:
     """综合对象输入参数（综合6 表单口径；未显式给定的表单字段用表单默认）。"""
 
@@ -931,7 +1349,11 @@ class SynthesisSpec:
                  element_height: Optional[list[str]] = None,
                  element_use_turbulence: Optional[list[str]] = None,
                  temporal_element: Optional[list[str]] = None,
-                 extreme_wind_ignore_dirs: Optional[list[float]] = None) -> None:
+                 extreme_wind_ignore_dirs: Optional[list[float]] = None,
+                 # P1-4：单组信任系数/权重区（三个参数必须同时给或同时不给）
+                 weighting_zone_name: Optional[str] = None,
+                 weighting_zone_weights: Optional[list[str] | dict[str, Any]] = None,
+                 weighting_zone_elements: Optional[list[str]] = None) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -982,6 +1404,26 @@ class SynthesisSpec:
         else:
             self.extreme_wind_ignore_dirs_raw = [str(extreme_wind_ignore_dirs)]
         self.extreme_wind_ignore_dirs: list[float] = []
+        # --weighting-zone-*（P1-4）：raw 保留用户输入形态，validate() 解析；
+        # 解析结果落在 weighting_zone_weights / weighting_zone_elements。
+        self.weighting_zone_name = (weighting_zone_name or "").strip() or None
+        if weighting_zone_weights is None:
+            self.weighting_zone_weights_raw: list[str] = []
+        elif isinstance(weighting_zone_weights, dict):
+            self.weighting_zone_weights_raw = [
+                f"{k}={v}" for k, v in weighting_zone_weights.items()]
+        elif isinstance(weighting_zone_weights, (list, tuple)):
+            self.weighting_zone_weights_raw = [str(x) for x in weighting_zone_weights]
+        else:
+            self.weighting_zone_weights_raw = [str(weighting_zone_weights)]
+        if weighting_zone_elements is None:
+            self.weighting_zone_elements_raw: list[str] = []
+        elif isinstance(weighting_zone_elements, (list, tuple)):
+            self.weighting_zone_elements_raw = [str(x) for x in weighting_zone_elements]
+        else:
+            self.weighting_zone_elements_raw = [str(weighting_zone_elements)]
+        self.weighting_zone_weights: dict[str, float] = {}
+        self.weighting_zone_elements: list[str] = []
         self.parallel_core = None if parallel_core is None else int(parallel_core)
         self.wake_mapping_computation = None if wake_mapping_computation is None else int(wake_mapping_computation)
         self.wake_large_park_computation = None if wake_large_park_computation is None else int(wake_large_park_computation)
@@ -1207,6 +1649,41 @@ class SynthesisSpec:
                 "--temporal-element 只在 --compute-temporal 打开时有效"
                 "（未打开就不做时序合成，也就没有参与塔可选）"))
 
+        # --weighting-zone-*（P1-4）：三个参数必须同时给或同时不给；名称/权重/元素
+        # 的解析在这里收口，名称解析（测风塔/元素是否在本综合里）要等 build 阶段。
+        self.weighting_zone_weights = {}
+        self.weighting_zone_elements = []
+        zone_requested = bool(self.weighting_zone_name
+                              or self.weighting_zone_weights_raw
+                              or self.weighting_zone_elements_raw)
+        if zone_requested:
+            missing = []
+            if not self.weighting_zone_name:
+                missing.append("--weighting-zone-name")
+            if not self.weighting_zone_weights_raw:
+                missing.append("--weighting-zone-weights")
+            if not self.weighting_zone_elements_raw:
+                missing.append("--weighting-zone-elements")
+            if missing:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    "信任系数/权重区参数必须同时给出（--weighting-zone-name / "
+                    "--weighting-zone-weights / --weighting-zone-elements）；缺少: "
+                    + ", ".join(missing)))
+            else:
+                self.weighting_zone_weights = _parse_zone_weights(
+                    self.weighting_zone_weights_raw, issues)
+                if not self.weighting_zone_weights:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT,
+                        "--weighting-zone-weights 至少要有一行 测风塔=权重"))
+                self.weighting_zone_elements = _parse_zone_elements(
+                    self.weighting_zone_elements_raw, issues)
+                if not self.weighting_zone_elements:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT,
+                        "--weighting-zone-elements 至少要有一个元素"))
+
         # 白名单高级参数校验与提取（--param COL=VALUE）
         self.param_overrides = {}
         seen_param_cols: set[str] = set()
@@ -1351,6 +1828,18 @@ class WritePlan:
     wt_type_map: dict = field(default_factory=dict)
     # seed 多机型（P1-2）：(新 WRAWTType Id, 机型库 Id) 成对，供写后校验逐机型比子树。
     wt_type_pairs: list = field(default_factory=list)
+    # P1-4：单组信任系数/权重区（空闲态 = 空串/空集合，既有计划形态不变）。
+    weighting_zone_id: str = ""
+    weighting_zone_name: str = ""
+    weighting_zone_name_literal: str = ""
+    weighting_zone_source: str = ""   # "explicit"（用户参数）| "source"（克隆源）
+    # [{"selector", "climatology_configuration_id", "weight"}]，供写后按 (Zone, Climatology) 比对
+    weighting_zone_weights: list = field(default_factory=list)
+    weighting_zone_element_ids: list = field(default_factory=list)  # 目标元素新 Id
+    weighting_zone_element_labels: list = field(default_factory=list)
+    # 目标元素 Id -> 期望被划入组的 CPM 行数（写后校验 group-by 全等）
+    weighting_zone_cpm_rows: dict = field(default_factory=dict)
+    weighting_zone_cpm_rows_updated: int = 0
 
     def to_dict(self) -> dict:
         d = self.__dict__.copy()
@@ -1687,6 +2176,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                           ("WRAAnalysis_TemporalClimatology", T_LINK_TEMPORAL),
                           ("WRAAnalysis_CFDs", T_LINK_CFD),
                           (IGNORED_DIRECTIONS_TABLE, T_LINK_IGNORED_DIRECTIONS),
+                          (WEIGHTING_ZONE_TABLE, T_WEIGHTING_ZONE),
+                          (WEIGHTING_WEIGHT_TABLE, T_WEIGHTING_WEIGHT),
                           ("WRAAnalysisElements", T_ELEMENTS),
                           ("WRAAnalysisComputationPointConfidenceMethod", T_CPM),
                           ("WRAAnalysisLargeParkConfiguration", T_LARGE_PARK),
@@ -1893,6 +2384,23 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     outputs_id = str(uuid.uuid4())
     new_element_ids = {old: str(uuid.uuid4()) for old in element_ids}
     new_cpm_ids = {old: str(uuid.uuid4()) for old in (r[0] for r in cpm_rows)}
+
+    # P1-4：源综合的信任系数/权重区（一期单组）。0 组 = 目标不建组；>1 组 fail-closed；
+    # 显式 --weighting-zone-* 与源组同时存在时语义含糊（覆盖 or 叠加），一律拒绝。
+    src_zone_rows = _rows(
+        db, "SELECT Id FROM dbo." + WEIGHTING_ZONE_TABLE +
+        " WHERE WRAAnalysis_Id=" + _lit(source["id"]) + " ORDER BY Id;")
+    if len(src_zone_rows) > 1:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"克隆源 {source['name']} 有 {len(src_zone_rows)} 个信任系数/权重区"
+            "（一期只支持单组，fail-closed，未写库）")
+    src_zone_id = src_zone_rows[0][0] if src_zone_rows else ""
+    if src_zone_id and spec.weighting_zone_name:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "--weighting-zone-* 与克隆源已有的信任系数/权重区同时存在"
+            "（一期不允许覆盖/叠加，fail-closed，未写库）")
 
     def _insert(table: str, cols: dict[str, str]) -> str:
         names = ", ".join(cols)
@@ -2184,6 +2692,54 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     lp_lit["Id"] = _lit(lp_id)
     lp_lit["WRAAnalysis_Id"] = _lit(analysis_id)
 
+    # P1-4：单组信任系数/权重区（源克隆，或无源组时的显式参数）。
+    zone = None
+    if src_zone_id:
+        try:
+            zone = _plan_source_weighting_zone(
+                db, source["name"], src_zone_id, new_cc_ids, new_element_ids,
+                cpm_rows, warnings)
+        except LookupError as exc:
+            return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+    elif spec.weighting_zone_name:
+        try:
+            _guard_no_weighting_zones(db, a_lit)
+            labels: dict[str, str] = {}
+            if elements_rows:
+                label_ids = {r[2] for r in elements_rows
+                             if r[2] and r[2].strip().upper() != "NULL"}
+                label_ids.update(
+                    text for text in
+                    (_text_from_literal(lit.get("Element_Id", "NULL"))
+                     for _src, lit in cc_lits)
+                    if text)
+                if label_ids:
+                    label_rows = _rows(
+                        db, "SELECT Id, Label FROM dbo.Elements WHERE Id IN (" +
+                        ",".join(_lit(i) for i in sorted(label_ids)) + ");")
+                    labels = {r[0]: r[1] for r in label_rows}
+            cpm_counts: dict[str, int] = {}
+            for row in cpm_rows:
+                new_el = new_element_ids[row[4]]
+                cpm_counts[new_el] = cpm_counts.get(new_el, 0) + 1
+            zone = _plan_explicit_weighting_zone(
+                spec,
+                [{"cc_id": new_cc_ids[src_cc],
+                  "element_id": _text_from_literal(lit.get("Element_Id", "NULL")),
+                  "label": labels.get(_text_from_literal(
+                      lit.get("Element_Id", "NULL")), "")}
+                 for src_cc, lit in cc_lits],
+                [{"new_element_id": new_element_ids[r[0]], "element_id": r[2],
+                  "label": labels.get(r[2], "")} for r in elements_rows],
+                cpm_counts)
+        except LookupError as exc:
+            return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+    try:
+        cpm_zone_tokens = _cpm_zone_literals(
+            cpm_rows, src_zone_id, zone, new_element_ids)
+    except LookupError as exc:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+
     # 7) INSERT 语句（FK 安全序）+ 回滚（逆序）
     stmts: list[str] = []
     rollback: list[str] = []
@@ -2192,6 +2748,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     for _src_cc, cc_lit in cc_lits:
         stmts.append(_insert("WRAAnalysisClimatologyConfiguration", cc_lit))
     stmts.append(_insert("WRAAnalysis", wra_lit))
+    if zone:
+        stmts.extend(_weighting_zone_statements(a_lit, zone))
     for src_cc, _lit_row in cc_lits:
         stmts.append(_insert("WRAAnalysis_ClimatologyConfiguration",
                              {"WRAAnalysis_Id": a_lit,
@@ -2224,7 +2782,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         src = next(r for r in cpm_rows if r[0] == old)
         stmts.append(_insert("WRAAnalysisComputationPointConfidenceMethod", {
             "Id": _lit(new), "ComputationId": _num(int(src[1])),
-            "IsNearest": _num(int(src[2])), "Zone_Id": _lit_or_null(src[3]),
+            "IsNearest": _num(int(src[2])), "Zone_Id": cpm_zone_tokens[old],
             "WRAAnalysisElement_Id": _lit(new_element_ids[src[4]]),
             "IsRadius": _num(int(src[5])),
         }))
@@ -2257,12 +2815,14 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                ",".join(_lit(i) for i in new_element_ids.values()) + ");")
     del_elements = ("DELETE FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id=" +
                     a_lit + ";")
+    rb_zone = _weighting_zone_rollback_statements(zone) if zone else []
     rollback.extend([
         ignored_delete,
         f"DELETE FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysisLargeParkConfiguration WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id={a_lit};",
         del_cpm,
+        *rb_zone,
         del_elements,
         f"DELETE FROM dbo.WROutputs WHERE WRAnalysis_Id={a_lit};",
         *del_wt,
@@ -2321,12 +2881,17 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         weibull_method_points=spec.weibull_method_points,
         param=spec.param,
         extreme_wind_ignore_dirs=list(spec.extreme_wind_ignore_dirs),
+        weighting_zone_name=spec.weighting_zone_name,
+        weighting_zone_weights=dict(spec.weighting_zone_weights),
+        weighting_zone_elements=list(spec.weighting_zone_elements),
     )
     plan_spec.param_overrides = dict(spec.param_overrides)
     # 构造器只存 raw（validate 才解析）；plan JSON 冻结的是**用户输入**方向。
     # clone 的实际写入集合是 源忽略行 ∪ 用户方向，见
     # plan.extreme_wind_ignore_cfd_ids（CFD_Id 集合）。
     plan_spec.extreme_wind_ignore_dirs = list(spec.extreme_wind_ignore_dirs)
+    plan_spec.weighting_zone_weights = dict(spec.weighting_zone_weights)
+    plan_spec.weighting_zone_elements = list(spec.weighting_zone_elements)
 
     plan = WritePlan(
         spec=plan_spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
@@ -2354,7 +2919,17 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         reference_climatology_source_id=src_ref_cc_id,
         temporal_config_ids=[new_cc_ids[t] for t in temporal_src_ids],
         temporal_source_ids=list(temporal_src_ids),
-        extreme_wind_ignore_cfd_ids=list(ignored_cfd_ids))
+        extreme_wind_ignore_cfd_ids=list(ignored_cfd_ids),
+        weighting_zone_id=(zone or {}).get("zone_id", ""),
+        weighting_zone_name=(zone or {}).get("name") or "",
+        weighting_zone_name_literal=(zone or {}).get("name_literal", ""),
+        weighting_zone_source=(zone or {}).get("source", ""),
+        weighting_zone_weights=list(zone["weights"]) if zone else [],
+        weighting_zone_element_ids=list(zone["element_ids"]) if zone else [],
+        weighting_zone_element_labels=list(zone["element_labels"]) if zone else [],
+        weighting_zone_cpm_rows=dict(zone["cpm_rows"]) if zone else {},
+        weighting_zone_cpm_rows_updated=(sum(zone["cpm_rows"].values())
+                                         if zone else 0))
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -3059,6 +3634,25 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                 "IsNearest": _num(0), "Zone_Id": "NULL",
                 "WRAAnalysisElement_Id": _lit(new_element_ids[e["element_id"]]),
                 "IsRadius": _num(0)}))
+    # P1-4：单组信任系数/权重区（显式参数）。INSERT 形状 = 1 行 Zone + N 行 Weight，
+    # 随后把目标元素的全部 CPM 计算点 UPDATE 进该组（元素/CPM 行已先落库）。
+    zone = None
+    if spec.weighting_zone_name:
+        try:
+            _guard_no_weighting_zones(db, a_lit)
+            zone = _plan_explicit_weighting_zone(
+                spec,
+                [{"cc_id": r["cc_id"], "element_id": r["element_id"],
+                  "label": r["element_label"]} for r in climato_rows],
+                [{"new_element_id": new_element_ids[e["element_id"]],
+                  "element_id": e["element_id"], "label": e["label"]}
+                 for e in elements],
+                {new_element_ids[e["element_id"]]: len(key_map[e["element_id"]])
+                 for e in elements if e["discriminator"] != "MTDElementMapping"})
+        except LookupError as exc:
+            return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+        stmts.extend(_weighting_zone_statements(a_lit, zone))
+        stmts.extend(_weighting_zone_update_statements(zone))
     for cfd in cfd_ids:
         stmts.append(_insert("WRAAnalysis_CFDs",
                              {"WRAAnalysis_Id": a_lit, "CFD_Id": _lit(cfd)}))
@@ -3100,6 +3694,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     surface_lit = ",".join(_lit(s) for s in surface_ids) or "NULL"
     # 单塔（旧路径）保持逐字不变的 `WHERE Id=` 形状；多塔一次删全部新行。
     cc_id_list = [r["cc_id"] for r in climato_rows]
+    rb_zone = _weighting_zone_rollback_statements(zone) if zone else []
     if len(cc_id_list) == 1:
         del_cc = ("DELETE FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id="
                   + _lit(cc_id_list[0]) + ";")
@@ -3113,6 +3708,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         f"DELETE FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id={a_lit};",
         "DELETE FROM dbo.WRAAnalysisComputationPointConfidenceMethod "
         f"WHERE WRAAnalysisElement_Id IN ({el_lit});",
+        *rb_zone,
         f"DELETE FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id={a_lit};",
         # 表面区 CPM 行必须在元素之后删：WRAAnalysisElements.SurfaceZone_Id 引用它
         f"DELETE FROM dbo.WRAAnalysisComputationPointConfidenceMethod WHERE Id IN ({surface_lit});",
@@ -3182,12 +3778,17 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         param=spec.param,
         element_type=list(spec.element_type),
         extreme_wind_ignore_dirs=list(spec.extreme_wind_ignore_dirs),
+        weighting_zone_name=spec.weighting_zone_name,
+        weighting_zone_weights=dict(spec.weighting_zone_weights),
+        weighting_zone_elements=list(spec.weighting_zone_elements),
     )
     plan_spec.param_overrides = dict(spec.param_overrides)
     # 构造器只存 raw（validate 才解析）；plan JSON 要冻结「实际写入的方向集合」。
     plan_spec.extreme_wind_ignore_dirs = list(spec.extreme_wind_ignore_dirs)
     # P2-2：元素→机型映射冻结在 plan 上（下游从 plan 读，不解析 SQL）。
     plan_spec.element_type_map = dict(spec.element_type_map)
+    plan_spec.weighting_zone_weights = dict(spec.weighting_zone_weights)
+    plan_spec.weighting_zone_elements = list(spec.weighting_zone_elements)
 
     plan = WritePlan(
         spec=plan_spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
@@ -3229,7 +3830,17 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         temporal_config_ids=[r["cc_id"] for r in temporal_rows],
         temporal_element_ids=[r["element_id"] for r in temporal_rows],
         extreme_wind_ignore_cfd_ids=list(ignored_cfd_ids),
-        wt_type_map={eid: wt_type_ids[lib] for eid, lib in wt_by_element.items()})
+        wt_type_map={eid: wt_type_ids[lib] for eid, lib in wt_by_element.items()},
+        weighting_zone_id=(zone or {}).get("zone_id", ""),
+        weighting_zone_name=(zone or {}).get("name") or "",
+        weighting_zone_name_literal=(zone or {}).get("name_literal", ""),
+        weighting_zone_source=(zone or {}).get("source", ""),
+        weighting_zone_weights=list(zone["weights"]) if zone else [],
+        weighting_zone_element_ids=list(zone["element_ids"]) if zone else [],
+        weighting_zone_element_labels=list(zone["element_labels"]) if zone else [],
+        weighting_zone_cpm_rows=dict(zone["cpm_rows"]) if zone else {},
+        weighting_zone_cpm_rows_updated=(sum(zone["cpm_rows"].values())
+                                         if zone else 0))
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -3245,6 +3856,7 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
     a = _lit(plan.analysis_id)
     expected_ignored = list(getattr(plan, "extreme_wind_ignore_cfd_ids", []) or [])
     checks: dict[str, bool] = {}
+    wz_rows_updated = 0
     try:
         # 气象配置可能是 1 行（单塔）或 N 行（多塔）：两者都按「全部新 Id」计数。
         cc_ids = list(plan.climato_config_ids) or [plan.climato_config_id]
@@ -3292,6 +3904,8 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
         checks["wroutputs_uncomputed"] = int(outputs[0][0]) == 1
         checks["extreme_wind_ignored_directions"] = _verify_ignore_dirs(
             db, a, expected_ignored)
+        wz_checks, wz_rows_updated = _verify_weighting_zone(db, plan, a)
+        checks.update(wz_checks)
 
         # 风机机型引用必须指向本综合自己的 WRAWTType 快照行（禁止跨综合引用）
         el_wt = _rows(db, (
@@ -3525,9 +4139,11 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
     if bad:
         return mw.ImportResult(False, mw.ImportCode.VERIFY,
                                "写后校验不一致: " + ", ".join(sorted(bad)),
-                               data={"failed": bad, "checks": checks})
+                               data={"failed": bad, "checks": checks,
+                                     "weighting_zone_rows_updated": wz_rows_updated})
     return mw.ImportResult(True, mw.ImportCode.OK, "写后校验通过",
-                           data={"checks": checks})
+                           data={"checks": checks,
+                                 "weighting_zone_rows_updated": wz_rows_updated})
 
 
 def _is_int_token(token: str) -> bool:
@@ -3577,6 +4193,7 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
     cc_id_lits = ",".join(_lit(i) for i in cc_ids)
     expected_temporal = list(getattr(plan, "temporal_config_ids", []) or [])
     checks: dict[str, bool] = {}
+    wz_rows_updated = 0
     try:
         counts = _rows(db, (
             "SELECT "
@@ -3616,6 +4233,8 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
         checks["wroutputs_uncomputed"] = int(outputs[0][0]) == 1
         checks["extreme_wind_ignored_directions"] = _verify_ignore_dirs(
             db, a, expected_ignored)
+        wz_checks, wz_rows_updated = _verify_weighting_zone(db, plan, a)
+        checks.update(wz_checks)
 
         cfd_ok = _rows(db, (
             f"SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs r WHERE r.WRAAnalysis_Id={a} "
@@ -3869,9 +4488,11 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
     if bad:
         return mw.ImportResult(False, mw.ImportCode.VERIFY,
                                "写后校验不一致: " + ", ".join(sorted(bad)),
-                               data={"failed": bad, "checks": checks})
+                               data={"failed": bad, "checks": checks,
+                                     "weighting_zone_rows_updated": wz_rows_updated})
     return mw.ImportResult(True, mw.ImportCode.OK, "写后校验通过（--seed）",
-                           data={"checks": checks})
+                           data={"checks": checks,
+                                 "weighting_zone_rows_updated": wz_rows_updated})
 
 
 def apply_plan(db: str, plan: WritePlan) -> mw.ImportResult:
@@ -4054,6 +4675,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--temporal-element", action="append", default=None, metavar="ELEMENT",
                    help="--seed 可选（可重复）：--compute-temporal 打开时参与时序合成的测风塔"
                         "（塔元素 label|Id）。单塔缺省即参考塔；多塔必须显式给")
+    # P1-4：单组信任系数/权重区（三个参数必须同时给或同时不给）
+    p.add_argument("--weighting-zone-name",
+                   help="信任系数/权重区组名（一期单组；与 --weighting-zone-weights / "
+                        "--weighting-zone-elements 必须同时给出）")
+    p.add_argument("--weighting-zone-weights", action="append", default=None,
+                   metavar="MAST=WEIGHT[,MAST=WEIGHT...]",
+                   help="信任系数权重（可重复；键=测风塔元素 label|Id，值=有限非负数）。"
+                        "允许部分塔不给权重，但至少一行")
+    p.add_argument("--weighting-zone-elements", action="append", default=None,
+                   metavar="ELEMENT[,ELEMENT...]",
+                   help="划入该信任系数组的元素（可重复；元素 label|Id，逗号/分号分隔）")
     p.add_argument("--db", required=True, help="目标数据库名（生产库 MUPLocalDb 一律拒绝）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--out-dir")
@@ -4109,7 +4741,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         element_height=args.element_height,
         element_use_turbulence=args.element_use_turbulence,
         temporal_element=args.temporal_element,
-        extreme_wind_ignore_dirs=args.extreme_wind_ignore_dirs)
+        extreme_wind_ignore_dirs=args.extreme_wind_ignore_dirs,
+        weighting_zone_name=args.weighting_zone_name,
+        weighting_zone_weights=args.weighting_zone_weights,
+        weighting_zone_elements=args.weighting_zone_elements)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None)
     if args.json:
