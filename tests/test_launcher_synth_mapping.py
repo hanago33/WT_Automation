@@ -203,3 +203,85 @@ def test_seed_temporal_kwargs_fit_writer_signature_and_validate_clean():
     assert spec.validate() == []
     # temporal_elements 由 validate() 归一（原始 --temporal-element 在 self.temporal_element）
     assert spec.temporal_elements == ["M1"]
+
+
+# --- P1-5 极风忽略方向 / P1-4 信任系数权重区（2026-11-13 接线） ----------------
+
+def test_parse_new_mapping_keys_into_spec_kwargs():
+    text = ("ignore-dirs=22.5;45 | zone-name=第一组 | "
+            "zone-weights=M1=1;M2=0 | zone-elements=WT1;WT2")
+    kwargs = WT_Launcher.parse_synthesis_advanced_mapping(text)
+    assert kwargs == {
+        "extreme_wind_ignore_dirs": ["22.5", "45"],
+        # zone-name 是单值字符串（不是 list）；分号不是组名分隔符
+        "weighting_zone_name": "第一组",
+        "weighting_zone_weights": ["M1=1", "M2=0"],
+        "weighting_zone_elements": ["WT1", "WT2"],
+    }
+
+
+def test_new_mapping_keys_fit_writer_signature_and_validate():
+    """4 个键直接塞进 SynthesisSpec；写者 validate() 解析出方向/权重/元素。"""
+    kwargs = WT_Launcher.parse_synthesis_advanced_mapping(
+        "ignore-dirs=22.5,45 | zone-name=第一组 | "
+        "zone-weights=M1=1,M2=0 | zone-elements=WT1,WT2")
+    spec = msi.SynthesisSpec(site="DEMO", seed=True, compute_extreme_wind=1,
+                             reference_climatology="testMESO", **kwargs)
+    assert spec.validate() == []
+    assert spec.extreme_wind_ignore_dirs == [22.5, 45.0]
+    assert spec.weighting_zone_name == "第一组"
+    assert spec.weighting_zone_weights == {"M1": 1.0, "M2": 0.0}
+    assert spec.weighting_zone_elements == ["WT1", "WT2"]
+
+
+@pytest.mark.parametrize("bad", [
+    "ignore-dirs=",        # 值内空项
+    "zone-name=",          # 标量键空值
+    "zone-name=   ",
+    "zone-weights=;M1=1",  # 值内空项
+])
+def test_new_mapping_keys_reject_empty_values(bad):
+    with pytest.raises(ValueError):
+        WT_Launcher.parse_synthesis_advanced_mapping(bad)
+
+
+def test_new_mapping_keys_unknown_key_still_rejected():
+    with pytest.raises(ValueError, match="未知映射键"):
+        WT_Launcher.parse_synthesis_advanced_mapping("ignore-direction=22.5")
+
+
+def test_seed_mode_ignore_dirs_prompt_is_forwarded_verbatim():
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed", reference_climatology="testMESO", ignore_dirs_text=" 22.5;45 ")
+    assert kwargs["extreme_wind_ignore_dirs"] == "22.5;45"
+
+
+def test_ignore_dirs_given_twice_is_rejected():
+    with pytest.raises(ValueError, match="指定了两次"):
+        WT_Launcher.build_synthesis_spec_kwargs(
+            "seed", reference_climatology="testMESO",
+            ignore_dirs_text="22.5", mapping_text="ignore-dirs=45")
+
+
+def test_clone_mode_forwards_new_keys_but_rejects_seed_only_keys():
+    """克隆流程不主动询问这 4 键；显式给出时照常转发（语义归写者）。"""
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "clone", clone_from="综合5",
+        mapping_text="ignore-dirs=22.5 | zone-name=组 | "
+                     "zone-weights=M1=1 | zone-elements=W1")
+    assert kwargs["clone_from"] == "综合5"
+    assert kwargs["extreme_wind_ignore_dirs"] == ["22.5"]
+    assert kwargs["weighting_zone_name"] == "组"
+    assert kwargs["weighting_zone_weights"] == ["M1=1"]
+    assert kwargs["weighting_zone_elements"] == ["W1"]
+
+    with pytest.raises(ValueError, match="克隆通道不支持高级映射键"):
+        WT_Launcher.build_synthesis_spec_kwargs(
+            "clone", mapping_text="zone-name=组 | element-types=W1=WT_A")
+
+
+def test_clone_mode_ignore_dirs_prompt_forwarded_when_given():
+    """GUI 克隆路径不提问，但纯函数对显式给的专用输入照常转发（写者做并集）。"""
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "clone", clone_from="综合5", ignore_dirs_text="22.5,45")
+    assert kwargs["extreme_wind_ignore_dirs"] == "22.5,45"

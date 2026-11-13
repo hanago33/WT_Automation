@@ -387,10 +387,28 @@ SYNTHESIS_COLUMNS = {
                                       "该气象恰 1 个高度才可省"),
     "element-use-turbulence": _col("str", note="每塔显式覆盖 UseTurbulence，格式 塔=true|false（文本原样转发，写者判）"),
     "temporal-elements": _col("str", note="参与时序合成的塔，格式 塔1;塔2；仅 --compute-temporal 打开时有意义"),
+    # P1-5 / P1-4（2026-11-13 接线）：列名=写者 flag 名，单元格文本原样转发（逗号/分号
+    # 分隔都归写者解析）；空单元格不传任何 flag。方向格式、三参数同给、clone 源有组时
+    # 禁止显式权重区等判定全部归写者 SynthesisSpec.validate 与 build 阶段，编排器不做
+    # 第二套判定。这 4 列**不是 seed-only**：ignore-dirs 在 clone 也有效（与源忽略行取
+    # 并集），weighting 三列在 clone 源无组时也可用。
+    "extreme-wind-ignore-dirs": _col(
+        "str", note="极风忽略方向（度，逗号/分号分隔；如 22.5,45）；仅在有效 "
+                    "Global_ComputeExtremeWind=1 时写入，留空=不忽略"),
+    "weighting-zone-name": _col(
+        "str", note="信任系数/权重区组名（一期单组）；与 weighting-zone-weights / "
+                    "weighting-zone-elements 必须同时给（写者判）"),
+    "weighting-zone-weights": _col(
+        "str", note="信任系数权重 塔=权重，逗号/分号分隔（如 M1=1,M2=0）；"
+                    "文本原样转发，重复/非数值/负值归写者判"),
+    "weighting-zone-elements": _col(
+        "str", note="划入该信任系数组的元素，逗号/分号分隔（如 WT1,WT2）；"
+                    "文本原样转发，存在性/重复归写者判"),
 }
 
 # 这 5 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
-# tests/test_chain_integrity.py 按它豁免样例表头对齐——样例 xlsx 本轮约定不动。
+# tests/test_chain_integrity.py 按它豁免样例表头对齐——样例 xlsx 保留原形状，不含这
+# 5 列；P1-5/P1-4 的 4 列不是 seed-only，样例表头照常带齐（值留空）。
 SEED_ONLY_MAPPING_COLUMNS = ("element-types", "element-climatology", "element-height",
                              "element-use-turbulence", "temporal-elements")
 
@@ -1572,6 +1590,12 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag_map(argv, column, row.get(column), where, column)
             _flag_map(argv, "temporal-element", row.get("temporal-elements"),
                       where, "temporal-elements")
+            # P1-5 / P1-4（2026-11-13 接线）：列名=写者 flag 名，单元格文本原样转发
+            # （不分号拆分、不归一逗号；--weighting-zone-* 的 append 语义接受一条含逗号
+            # 的整串）。空单元格不传，方向/三参数同给/存在性全归写者判定。
+            for column in ("extreme-wind-ignore-dirs", "weighting-zone-name",
+                           "weighting-zone-weights", "weighting-zone-elements"):
+                _flag(argv, column, row.get(column))
             for column in ("parallel-core", "wake-mapping-computation", "wake-large-park-computation",
                            "strong-wind-threshold", "rews-rotor-segments", "extreme-wind-type",
                            "extreme-wind-speed", "extreme-wind-speed-100-years",

@@ -210,5 +210,96 @@ def test_seed_row_with_mapping_columns_passes_validate():
     assert not any("只在 seed 行有效" in e for e in errors), errors
 
 
+# --- P1-5 极风忽略方向 / P1-4 信任系数权重区（2026-11-13 接线） ----------------
+
+NEW_COLUMNS = ("extreme-wind-ignore-dirs", "weighting-zone-name",
+               "weighting-zone-weights", "weighting-zone-elements")
+
+
+def test_new_columns_declared_as_plain_text_and_not_seed_only():
+    for column in NEW_COLUMNS:
+        assert column in eb.SYNTHESIS_COLUMNS
+        assert eb.SYNTHESIS_COLUMNS[column]["type"] == "str"
+        assert column not in eb.SEED_ONLY_MAPPING_COLUMNS
+
+
+def test_extreme_wind_ignore_dirs_forwards_raw_text():
+    argv = _synth_argv({"site": "DEMO", "name": "极风",
+                        "extreme-wind-ignore-dirs": "22.5;45,67.5"})
+    assert argv[argv.index("--extreme-wind-ignore-dirs") + 1] == "22.5;45,67.5"
+    assert argv.count("--extreme-wind-ignore-dirs") == 1
+
+
+def test_weighting_zone_columns_forward_raw_text_as_single_flags():
+    row = {"site": "DEMO", "name": "权重区",
+           "weighting-zone-name": "第一组",
+           "weighting-zone-weights": "M1=1,M2=0",
+           "weighting-zone-elements": "WT1,WT2"}
+    argv = _synth_argv(row)
+    assert argv[argv.index("--weighting-zone-name") + 1] == "第一组"
+    # 写者的 --weighting-zone-* 是 append 语义、值内再按逗号/分号拆；编排器只发
+    # 一条整串，不改写也不预先拆分。
+    assert argv[argv.index("--weighting-zone-weights") + 1] == "M1=1,M2=0"
+    assert argv[argv.index("--weighting-zone-elements") + 1] == "WT1,WT2"
+    assert argv.count("--weighting-zone-weights") == 1
+    assert argv.count("--weighting-zone-elements") == 1
+
+
+def test_empty_new_columns_send_no_flags():
+    argv = _synth_argv({"site": "DEMO", "name": "空权重"})
+    for column in NEW_COLUMNS:
+        assert "--" + column not in argv
+
+
+def test_new_columns_survive_parse_workbook_without_rewriting():
+    """raw 文本经 parse_workbook 原样落到行 dict（只 trim 首尾，内部标点不动）。"""
+    import openpyxl
+    headers = list(eb.SYNTHESIS_COLUMNS)
+    values = [None] * len(headers)
+    values[headers.index("site")] = "DEMO"
+    values[headers.index("name")] = "原样转发"
+    expected = {
+        "extreme-wind-ignore-dirs": "22.5;45,67.5",
+        "weighting-zone-name": "第一组",
+        "weighting-zone-weights": "M1=1,M2=0",
+        "weighting-zone-elements": "WT1, WT2",
+    }
+    for column, text in expected.items():
+        values[headers.index(column)] = text
+    book = openpyxl.Workbook()
+    ws = book.create_sheet(title="synthesis")
+    ws.append(headers)
+    ws.append(values)
+    fd, path = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    book.save(path)
+    book.close()
+    try:
+        tables, _warnings, _base_dirs = eb.parse_workbook(Path(path))
+    finally:
+        os.unlink(path)
+    row = tables["synthesis"][0]
+    for column, text in expected.items():
+        assert row[column] == text
+    argv = _synth_argv(row)
+    for column, text in expected.items():
+        assert argv[argv.index("--" + column) + 1] == text
+
+
+def test_clone_row_with_new_columns_passes_seed_only_gate():
+    """4 列不是 seed-only：克隆行填它们不触发「只在 seed 行有效」静态拦截。
+
+    真正的语义（clone 源有组时禁显式权重区、开关关闭时禁非空忽略方向）归写者
+    spec.validate()/build，编排器不复制第二套判定。
+    """
+    row = {"_row": 2, "site": "DEMO", "clone-from": "综合5",
+           "extreme-wind-ignore-dirs": "22.5",
+           "weighting-zone-name": "第一组",
+           "weighting-zone-weights": "M1=1",
+           "weighting-zone-elements": "W1"}
+    errors = _validate_synthesis_row(row)
+    assert not any("只在 seed 行有效" in e for e in errors), errors
+
+
 # Launcher 侧「高级映射」解析与「新建方式→kwargs」的测试
 # 见 tests/test_launcher_synth_mapping.py（§6.3）。

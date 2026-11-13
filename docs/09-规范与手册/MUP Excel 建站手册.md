@@ -295,6 +295,10 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `element-height` | str | | 每测风塔选哪个气象高度（米）：`塔=高度`；该气象恰 1 个高度才可省 |
 | `element-use-turbulence` | str | | 每塔显式覆盖 UseTurbulence：`塔=true\|false`（文本原样转发，写者解释） |
 | `temporal-elements` | str | | 参与时序合成的塔：`塔1;塔2`；仅 `--compute-temporal` 打开时有意义 |
+| `extreme-wind-ignore-dirs` | str | | 极风忽略方向（度，逗号/分号分隔，如 `22.5,45`）；仅在有效 `Global_ComputeExtremeWind=1` 时写入；留空 = 不忽略（0 行是合法状态） |
+| `weighting-zone-name` | str | | 信任系数/权重区组名（一期单组）；与下面两列**必须同时给**（缺一由写者 INPUT 拒绝） |
+| `weighting-zone-weights` | str | | 信任系数权重 `塔=权重`，逗号/分号分隔（如 `M1=1,M2=0`）；重复/非数值/负值归写者判 |
+| `weighting-zone-elements` | str | | 划入该信任系数组的元素，逗号/分号分隔（如 `WT1,WT2`）；存在性/重复归写者判 |
 
 #### 5.10.1 高级参数覆盖（`params` / `--param`）
 
@@ -334,6 +338,17 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 - **克隆行（seed 留空/false）不能填这 5 列**：`validate_tables` 在静态校验阶段即报错
   （synthesis 第 N 行填了只在 seed 行有效的列：…），不会拖到写者 `parse_args` 才出现。
   要用每塔映射必须把该行 `seed` 置 true 并给 `reference-climatology`（2026-11-13 P2-2）。
+
+#### 5.10.3 极风忽略方向与信任系数/权重区列（P1-5 / P1-4）
+
+- 4 列都是 `str`，单元格文本**原样转发**为同名 flag（`--extreme-wind-ignore-dirs` /
+  `--weighting-zone-name` / `--weighting-zone-weights` / `--weighting-zone-elements`）；
+  编排器不预先拆分逗号/分号、不换算数值，空单元格不传任何 flag。
+- 方向解析、三参数同给、权重/元素存在性与重复等判定全部归写者
+  `SynthesisSpec.validate` 与 build 阶段，Excel 侧不做第二套判定。
+- 这 4 列**不是 seed-only**：`extreme-wind-ignore-dirs` 在克隆通道与源忽略行取并集；
+  `weighting-zone-*` 在克隆源没有组时可新建一组，源已有组时由写者 INPUT 拒绝
+  （语义含糊，不猜覆盖还是叠加）。
 
 ### 5.11 curtailment
 
