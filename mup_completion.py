@@ -22,9 +22,11 @@
 5. **fail-closed 骨架保留**：logout XML 真·解析异常 → `status="fail-closed"`；
    vault 不可定位 → watcher 的 `not_started`（`notReady=True`）。
 6. **进度面是纯投影（2026-11-10）**：`on_progress` 把 CFD logout 的
-   `percent/time_passed/convergence`（MUP 自写进度列）与综合的期望号/缺件按
-   `progress_interval` 节流回吐给接线层，落盘到 `wt_gate_state`。它**不参与**
-   `ok/status/exportAllowed` 任何一项；回调抛异常也会被吞掉。
+   `percent/time_passed/convergence`（MUP 自写进度列）与综合的**号级**进度
+   （`casesDone/casesTotal/phase` + 每号 `states`：setting/computing/completed/
+   cancelled/failed）+ 新鲜族数按 `progress_interval` 节流回吐给接线层，落盘到
+   `wt_gate_state`。MUP 不落综合百分比，投影层不造数字。
+   它**不参与** `ok/status/exportAllowed` 任何一项；回调抛异常也会被吞掉。
 
 相对旧门的**行为差异**（已由新测试钉住）：
 - 综合不再叠加"齐套后静默 N 秒"闸：齐套即终态（§2.3.2 只以家族 + mtime 判据）；
@@ -337,6 +339,10 @@ class CompletionGate(object):
             watcher.baseline[BIN_DIR] = dict(baseline_bin)
 
         solver_seen = self._sample_solver()
+        # 每次等待只报本 cfdId 的进度：同一 gate 会串行等多个 cfdId，
+        # 上一号残留的 percent/logoutName 不得冒充新号（否则"在等谁"被旧数字污染）。
+        self._last_progress = {}
+        self._last_progress_at = None
         logout_name = None
         logout_status = None
         parse_error = None
@@ -349,11 +355,15 @@ class CompletionGate(object):
                 logout_name, logout_status, parse_error = name, status_now, error_now
             if progress_now:
                 self._last_progress = progress_now
+            cfd_progress = dict(self._last_progress)
+            cfd_progress["state"] = self._computation_state(
+                frame.get("status"),
+                1 if (self._last_progress or frame.get("newResults")) else 0)
             self._emit_progress({
                 "stage": "cfd",
                 "status": frame.get("status"),
                 "target": {"cfdId": cfd_id},
-                "progress": dict(self._last_progress),
+                "progress": cfd_progress,
                 "evidence": {
                     "logoutName": logout_name,
                     "seenLogoutFiles": len(frame.get("logoutFiles") or ()),
@@ -487,14 +497,18 @@ class CompletionGate(object):
                 "status": (WAITING if any(f.get("status") == WAITING
                                           for f in frames.values()) else "completed"),
                 "target": {"expectedNs": list(expected), "casePrefix": target_site},
-                "progress": {},
+                "progress": self._case_progress(frames),
                 "evidence": {
                     "cases": {str(case): f.get("status")
                               for case, f in sorted(frames.items())},
                     "missingRequired": sorted({name for f in frames.values()
                                                for name in (f.get("missingRequired") or ())}),
-                    "familyHits": len({name for f in frames.values()
-                                       for name in (f.get("familyHits") or ())}),
+                    # 按号保留缺口：聚合后的 union 回答不了"哪一号缺什么"。
+                    "missingByCase": {str(case): list(f.get("missingRequired") or ())
+                                      for case, f in sorted(frames.items())},
+                    # 只数发送后新鲜命中的族：stale 命中会虚报"已出产物"。
+                    "freshFamilies": {str(case): len(f.get("freshFamilyHits") or ())
+                                      for case, f in sorted(frames.items())},
                 },
                 "elapsedSeconds": round(self._mono() - started_mono, 1),
             })
@@ -559,6 +573,62 @@ class CompletionGate(object):
                 "caseCandidates": list(case_candidates or ()),
                 "cases": {str(case): f.get("status") for case, f in sorted(frames.items())},
             })
+
+    # 计算状态词表（只按可观测证据判，不猜 MUP 内部枚举）：
+    #   completed ← 门判齐套（含"缺口确认"的 completed_with_gaps）；
+    #   cancelled ← 取消标记（CFD 文件面）或本次运行的取消错误码（综合 DB 面）；
+    #   failed    ← 门内终态失败（失败/超时/失速/未起算）；
+    #   computing ← 已出新鲜产物，尚未齐套；
+    #   setting   ← 卡/算例已建但一个产物都没出（设置中 / 刚发送未出料）。
+    _COMPLETED_STATES = ("completed", "completed_with_gaps")
+    _CANCELLED_STATES = ("cancelled",)
+    _FAILED_STATES = ("failed", "timeout", "stalled", "not_started", "fail-closed")
+
+    @staticmethod
+    def _computation_state(status, fresh_families=0, db_error=None):
+        """单次计算状态 → `setting|computing|completed|cancelled|failed`。
+
+        `db_error` 只在接线层拿得到（DB 面归接线层），且必须已证明是**本次运行**
+        写下的记录；这里只按"含 cancel"识别取消，其余错误码仍交由文件面判 fail-closed。
+        """
+        text = str(status or "waiting").strip().lower()
+        if text in CompletionGate._COMPLETED_STATES:
+            return "completed"          # 齐套优先：上一轮的取消错误码不得抹掉本轮完成
+        if text in CompletionGate._CANCELLED_STATES:
+            return "cancelled"
+        if db_error and "cancel" in str(db_error).lower():
+            return "cancelled"
+        if text in CompletionGate._FAILED_STATES:
+            return "failed"
+        try:
+            fresh = int(fresh_families or 0)
+        except (TypeError, ValueError):
+            fresh = 0
+        return "computing" if fresh > 0 else "setting"
+
+    @staticmethod
+    def _case_progress(frames):
+        """综合的**号级**进度与状态（MUP 不落综合百分比，别在此编数字）。
+
+        `phase` 三档：`not_started`（无新鲜族命中）/ `running` / `complete`；
+        `states` 给每个号一个对外状态词（见 `_computation_state`）。分母用实际
+        在等的号数（可能由自动发现得来，与 expected_ns 为空时一致）。
+        """
+        total = len(frames)
+        # 只数"齐套"：timeout/stalled/not_started 也是终态，但不是进度。
+        done = len([1 for frame in frames.values()
+                    if frame.get("status") == "completed"])
+        if total and done == total:
+            phase = "complete"
+        elif done or any(frame.get("freshFamilyHits") for frame in frames.values()):
+            phase = "running"
+        else:
+            phase = "not_started"
+        states = {str(case): CompletionGate._computation_state(
+                      frame.get("status"), len(frame.get("freshFamilyHits") or ()))
+                  for case, frame in frames.items()}
+        return {"casesDone": done, "casesTotal": total, "phase": phase,
+                "states": states}
 
     # -- 帧 -------------------------------------------------------------
     def _frame(self, flow, **kw):

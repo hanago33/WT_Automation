@@ -93,6 +93,9 @@ def test_cfd_frame_and_callback_carry_logout_percent():
     # 首轮 logout 还没落盘 ⇒ 进度为空是诚实行为；后续快照必须带上真实百分比
     assert any(s["progress"].get("percent") == 42 for s in seen), seen
     assert seen[-1]["evidence"]["newResults"] >= 0
+    # CFD 与综合共用同一套状态词：没出 logout 前是 setting，终态是 completed
+    states = [s["progress"].get("state") for s in seen]
+    assert "setting" in states and "completed" in states, states
 
 
 def test_percent_100_without_results_is_still_timeout():
@@ -131,6 +134,37 @@ def test_emit_progress_is_throttled_and_never_raises():
     gate.on_progress = boom
     gate._last_progress_at = None
     gate._emit_progress({"stage": "cfd"})  # 不得抛出
+
+
+def test_second_cfd_does_not_inherit_previous_progress():
+    """同一 gate 串行等第二个 cfdId 时，不得把上一号的 percent/logoutName 报成新号。
+
+    真实链路（WT_Launcher CFD 段）会用一个 gate 依次 wait_cfd(ids...)：若不清快照，
+    新号 logout 还没落盘的那几分钟里，状态栏与 /api/gate 会显示"cfdId=8 100%"，
+    而 100% 其实来自 cfdId=7 —— 正是本次要解决的"等待期黑箱"被旧数字污染。
+    """
+    tmp = tempfile.mkdtemp()
+    seen = []
+    gate, clock, phase = _cfd_gate(tmp, results=("7_DR_0001.xml",),
+                                   on_progress=seen.append, timeout_seconds=60.0)
+
+    def keep_polling(_seconds):
+        phase["n"] += 1
+        clock.advance(2.0)
+
+    gate.sleep = keep_polling
+    clock.advance(30.0)
+    first = gate.wait_cfd(7, send_wall=998.0)
+    assert first["ok"] is True and first["progress"]["percent"] == 42
+
+    gate.timeout_seconds = 0.0
+    second = gate.wait_cfd(8, send_wall=998.0)
+
+    assert second["ok"] is False
+    assert second["progress"] is None or second["progress"] == {}, second["progress"]
+    freshest = [s for s in seen if s["target"].get("cfdId") == 8]
+    assert freshest, "第二号至少要回报一次进度快照（哪怕为空）"
+    assert all(not s["progress"].get("percent") for s in freshest), freshest
 
 
 def test_progress_snapshot_without_percent_is_none():

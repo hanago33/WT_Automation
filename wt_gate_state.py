@@ -11,6 +11,16 @@
 红线：不判据、不放行、不读 vault、不连库、不碰 Tk。写失败一律吞掉——
 状态面坏了不能反过来卡住真正的业务门（判据优先级见 AGENTS/蓝图 §2.3）。
 
+活性与作用域（消费端必读，运维口径见 docs/00-技术文档/E5 §2.1.1）：
+  · `available` 只说明"本机存在可解析的状态文件"，**不说明这份状态现在有效**；
+  · `state="waiting"` 靠写入方心跳刷新：门轮询期每 `progress_interval`（默认 10s）
+    写一次；发送后的 cfdId 发现窗口（最长 600s）没有门回调，由 `_simple_gate_sleep`
+    每 30s 补一拍。`updatedAt` 静默超过约 2 分钟（≈4 拍）即应判 unknown，不得
+    当成"门还在等"（多半是 Launcher 被杀/崩溃）；
+  · 只有 Launcher 本地驱动的段间门会写本文件；队列 worker
+    （`WT_AUT_recorded.py`）没有门逻辑、从不写它，此时读到的是上一次本地运行
+    的终态——任务是否在跑请看任务队列 `/api/tasks`，别看这里。
+
 数据形状（字段缺省不写，读取端必须容忍缺字段）::
 
     {
@@ -27,6 +37,11 @@
       "updatedAt": "2026-11-10T10:12:22",
       "source": "wt_gate_state"
     }
+
+综合段没有百分比：`progress` 是号级 `{casesDone, casesTotal, phase, states}`，
+`states` 取值 `setting|computing|completed|cancelled|failed`（判据见
+`mup_completion.CompletionGate._computation_state`）。CFD 用同一套词，放在
+`progress.state`（单值）。
 """
 import json
 import os
@@ -180,6 +195,10 @@ def format_wait_hint(minutes, snapshot=None):
     progress = snap.get("progress") if isinstance(snap.get("progress"), dict) else {}
 
     if stage == "cfd":
+        state = str(progress.get("state") or "")
+        state_label = {"setting": "设置中", "computing": "计算中",
+                       "completed": "计算完成", "cancelled": "已取消",
+                       "failed": "计算失败"}.get(state, "计算中")
         bits = []
         cfd_id = target.get("cfdId")
         if cfd_id is not None:
@@ -190,7 +209,7 @@ def format_wait_hint(minutes, snapshot=None):
         time_passed = progress.get("timePassed")
         if time_passed:
             bits.append("已跑 {}".format(time_passed))
-        detail = "CFD 计算中" + ("，" + "，".join(bits) if bits else "")
+        detail = "CFD " + state_label + ("，" + "，".join(bits) if bits else "")
         return text + " · " + detail
     if stage == "comprehensive":
         numbers = target.get("expectedNs") or []
@@ -198,7 +217,28 @@ def format_wait_hint(minutes, snapshot=None):
             numbers = [int(n) for n in numbers]
         except (TypeError, ValueError):
             numbers = []
-        detail = "综合计算中"
+        states = progress.get("states")
+        if isinstance(states, dict) and states:
+            # 对外状态词表（判据见 mup_completion.CompletionGate._computation_state）：
+            # setting=卡已建未出料 / computing / completed / cancelled / failed。
+            labels = (("setting", "设置中"), ("computing", "计算中"),
+                      ("completed", "计算完成"), ("cancelled", "已取消"),
+                      ("failed", "计算失败"))
+            counts = {}
+            for value in states.values():
+                counts[str(value)] = counts.get(str(value), 0) + 1
+            parts = ["{} {}".format(name, counts[key])
+                     for key, name in labels if counts.get(key)]
+            detail = "综合：" + ("，".join(parts) if parts else "状态未知")
+        else:
+            detail = "综合计算中"
+            total = progress.get("casesTotal")
+            done = progress.get("casesDone")
+            if isinstance(total, int) and total:
+                # 旧快照没有 states：退回号级完成数（不编百分比）。
+                detail = ("综合尚未起算" if progress.get("phase") == "not_started"
+                          else "综合计算中")
+                detail += "，完成 {}/{} 号".format(int(done or 0), total)
         if numbers:
             detail += "，综合号={}".format(",".join(str(n) for n in numbers))
         return text + " · " + detail

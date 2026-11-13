@@ -1221,8 +1221,10 @@ class TaskQueueHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
         if path == "/api/gate":
-            # 只读：门状态由本地 Launcher 写入 logs/gate_state.json；跨机部署或
+            # 只读诊断面：门状态由本地 Launcher 写入 logs/gate_state.json；跨机部署或
             # 还没跑过门时 available=False（不要把 idle 冒充成"门在等但没进度"）。
+            # 作用域仅限 Launcher 本地驱动的运行——队列 worker（WT_AUT_recorded.py）
+            # 没有门逻辑、从不写该文件；远程任务态请看 /api/tasks（E5 §2.1.1）。
             import wt_gate_state
             self._send_json({"ok": True, "gate": wt_gate_state.load()})
             return

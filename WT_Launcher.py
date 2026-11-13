@@ -99,6 +99,18 @@ class _SimpleGateCancelled(Exception):
     """Simple 段间完成门被「停止排队」打断（后台线程内控制流信号，不外泄）。"""
 
 
+class _SimpleGateAborted(Exception):
+    """完成门被外部证据判定"不可能完成"（如 DB 报取消）——提前 fail-closed，不等超时。
+
+    与 `_SimpleGateCancelled` 区分：那个是用户停队列，发布 state=cancelled；
+    这个说明**计算本身**被取消，门按 failed 返回，每号状态仍是 cancelled。
+    """
+
+    def __init__(self, reason=""):
+        Exception.__init__(self, reason)
+        self.reason = str(reason or "")
+
+
 def _completion_gate_module():
     """完成门模块（惰性导入；单测可替换此函数注入脚本化门）。"""
     import mup_completion
@@ -6759,12 +6771,19 @@ class LauncherApp:
         while True:
             if self._simple_gate_cancelled():
                 raise _SimpleGateCancelled()
+            abort_reason = str(getattr(self, "_simple_gate_abort_reason", "") or "")
+            if abort_reason:
+                # 取消已确认：不必再等到 stalled/timeout，直接 fail-closed 退出等待。
+                raise _SimpleGateAborted(abort_reason)
             now = time.time()
             if now >= end:
                 return
             started = float(getattr(self, "_simple_gate_wait_started", 0.0) or 0.0)
             if started and now - float(getattr(self, "_simple_gate_last_hint", 0.0) or 0.0) >= 30.0:
                 self._simple_gate_last_hint = now
+                # 等待期心跳：发现窗口没有门回调，靠这里把 updatedAt 顶到 ≤30s，
+                # 消费端才能用“waiting 静默 > 2 分钟”判失联（E5 §2.1.1）。
+                self._simple_publish_gate_state("waiting", "", None)
                 minutes = int((now - started) // 60)
                 hint = self._simple_gate_wait_hint(minutes)
                 self._post_ui(
@@ -6788,7 +6807,20 @@ class LauncherApp:
         """
         if not isinstance(snapshot, dict):
             return
-        self._simple_gate_progress_snapshot = dict(snapshot)
+        snapshot = dict(snapshot)
+        if str(snapshot.get("stage") or "") == "comprehensive":
+            # DB 面归接线层：取消只有 WROutputs.ErrorCode 知道（综合没有文件面取消标记）。
+            self._simple_probe_synthesis_cancels()
+            snapshot = self._simple_apply_cancel_states(snapshot)
+            states = (snapshot.get("progress") or {}).get("states") or {}
+            cancelled = sorted(str(key) for key, value in states.items()
+                               if value == "cancelled")
+            if cancelled and not getattr(self, "_simple_gate_abort_reason", ""):
+                # 已确认取消：让门在下一拍睡眠里提前退出，而不是干等到 stalled/timeout。
+                self._simple_gate_abort_reason = (
+                    "综合计算被取消（DB ErrorCode 含 Cancelled）：综合号={}".format(
+                        ",".join(cancelled)))
+        self._simple_gate_progress_snapshot = snapshot
         self._simple_publish_gate_state(
             "waiting", str(snapshot.get("stage") or ""), None)
 
@@ -6798,6 +6830,7 @@ class LauncherApp:
             import wt_gate_state
             snapshot = getattr(self, "_simple_gate_progress_snapshot", None)
             snapshot = dict(snapshot) if isinstance(snapshot, dict) else {}
+            snapshot = self._simple_apply_cancel_states(snapshot)
             stage = str(snapshot.pop("stage", "") or key or "")
             fields = {}
             for name in ("target", "progress", "evidence", "status"):
@@ -6805,6 +6838,12 @@ class LauncherApp:
                     fields[name] = snapshot[name]
             if "elapsedSeconds" in snapshot:
                 fields["elapsed_seconds"] = snapshot["elapsedSeconds"]
+            else:
+                # 心跳/早失败没有门回吐的段内时长：用段落钟兜底，保证
+                # “等了多久”从等待一开始就有值（发现窗口最长 600s 也能答）。
+                started = float(getattr(self, "_simple_gate_wait_started", 0.0) or 0.0)
+                if started:
+                    fields["elapsed_seconds"] = max(0.0, time.time() - started)
             if not fields.get("target") and isinstance(ctx, dict):
                 # 门还没回吐过进度：至少把"在等谁"写出来
                 if key == "cfd":
@@ -6813,7 +6852,9 @@ class LauncherApp:
                     fields["target"] = {
                         "expectedNs": list(ctx.get("expected_ns") or ()),
                         "casePrefix": ctx.get("case_prefix") or None}
-            wt_gate_state.publish(state=state, stage=stage, reason=reason, **fields)
+            # 心跳不带 stage 时传 None：空串会把上一段（cfd/综合）的 stage 抹掉。
+            wt_gate_state.publish(state=state, stage=(stage or None),
+                                  reason=reason, **fields)
         except Exception:
             pass
 
@@ -6863,6 +6904,75 @@ class LauncherApp:
             return wiring.is_cancelled_row(row)
         except Exception:
             return "cancel" in str((row or {}).get("error") or "").lower()
+
+    def _simple_synthesis_signatures(self, rows):
+        """执行记录指纹 {n: "error|date|hour"}：区分"本轮写的"与"上一轮残留"。"""
+        out = {}
+        for row in rows or ():
+            try:
+                number = int(row.get("n"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            out[number] = "{}|{}|{}".format(
+                str(row.get("error") or ""), str(row.get("date") or ""),
+                str(row.get("hour") or ""))
+        return out
+
+    def _simple_probe_synthesis_cancels(self, force=False):
+        """等综合时每 60s 只读查一次 WROutputs，抓本轮取消（ErrorCode 含 Cancelled）。
+
+        采信规则：只有**相对发送前基线发生变化**（新卡出现，或 error/date/hour 变了）
+        才认；基线拿不到（发送前 DB 查询失败）就完全不信——宁可晚报，也不把上一轮
+        的取消按到这一次头上。每次探测对门线程是一次几百 ms 的 sqlcmd，故 60s 节流。
+        """
+        case_prefix = str(getattr(self, "_simple_gate_case_prefix", "") or "")
+        baseline = getattr(self, "_simple_gate_cancel_baseline", None)
+        if not case_prefix or baseline is None:
+            return
+        now = time.time()
+        last_at = float(getattr(self, "_simple_gate_cancel_probe_at", 0.0) or 0.0)
+        if not force and now - last_at < 60.0:
+            return
+        self._simple_gate_cancel_probe_at = now
+        rows = self._simple_query_synthesis_numbers(case_prefix)
+        if not isinstance(rows, list):
+            return
+        cancelled = set()
+        for number, signature in self._simple_synthesis_signatures(rows).items():
+            if baseline.get(number) == signature:
+                continue                      # 与发送前完全一致：上一轮残留
+            if "cancel" in signature.split("|", 1)[0].lower():
+                cancelled.add(number)
+        previous = list(getattr(self, "_simple_gate_cancelled_ns", []) or [])
+        self._simple_gate_cancelled_ns = sorted(cancelled)
+        if self._simple_gate_cancelled_ns != previous and cancelled:
+            # 只记变化，避免每 60s 刷同一行；句柄/队列写入在门线程是安全的。
+            self._simple_gate_log(
+                "综合完成门：DB 报取消（ErrorCode 含 Cancelled）综合号={}".format(
+                    sorted(cancelled)), "warning")
+
+    def _simple_apply_cancel_states(self, snapshot):
+        """把 DB 确认的取消覆盖到每号状态；已完成（completed）不被覆盖。"""
+        if not isinstance(snapshot, dict):
+            return snapshot
+        progress = snapshot.get("progress")
+        if not isinstance(progress, dict):
+            return snapshot
+        states = progress.get("states")
+        cancelled = set(getattr(self, "_simple_gate_cancelled_ns", ()) or ())
+        if not isinstance(states, dict) or not states or not cancelled:
+            return snapshot
+        merged = dict(states)
+        for key, value in states.items():
+            try:
+                number = int(key)
+            except (TypeError, ValueError):
+                continue
+            if number in cancelled and value != "completed":
+                merged[key] = "cancelled"
+        if merged == states:
+            return snapshot
+        return dict(snapshot, progress=dict(progress, states=merged))
 
     def _simple_expected_synthesis_numbers(self, flow_path, case_prefix="",
                                            baseline_numbers=None,
@@ -6999,20 +7109,26 @@ class LauncherApp:
         return lines[-1] if lines else ""
 
     def _simple_query_synthesis_numbers(self, case_prefix):
-        """只读查询某 Case 的综合卡号与最后一次执行的 ErrorCode。
+        """只读查询某 Case 的综合卡号与最后一次执行记录。
 
-        返回 `[{"n": int, "error": str}, ...]`；`None` 表示 DB 不可用/查询失败，
-        与“查询成功但没有卡”的 `[]` 严格区分（前者不得用于“全量当新增”）。
+        返回 `[{"n": int, "error": str, "date": str, "hour": str}, ...]`；
+        `None` 表示 DB 不可用/查询失败，与“查询成功但没有卡”的 `[]` 严格区分
+        （前者不得用于“全量当新增”）。`date`/`hour` 是**执行记录的时间戳**，
+        用来判断一条 ErrorCode 是本次运行写下的、还是上一轮的残留。
         """
         literal = str(case_prefix or "").replace("'", "''")
         if not literal or not self._simple_is_case_guid(case_prefix):
             return None
         sql = (
             "SET NOCOUNT ON; SELECT w.SynthesisNumber, "
-            "ISNULL((SELECT TOP 1 o.ErrorCode FROM WROutputs o "
-            "WHERE o.WRAnalysis_Id = w.Id ORDER BY o.Date DESC), '') "
+            "ISNULL(o.ErrorCode, ''), "
+            "ISNULL(CONVERT(varchar(30), o.Date, 120), ''), "
+            "ISNULL(o.Hour_Start, '') "
             "FROM WRAAnalysis w JOIN ComputationObject co "
             "ON w.ComputationObject_Id = co.Id "
+            "OUTER APPLY (SELECT TOP 1 o2.ErrorCode, o2.Date, o2.Hour_Start "
+            "FROM WROutputs o2 WHERE o2.WRAnalysis_Id = w.Id "
+            "ORDER BY o2.Date DESC) o "
             "WHERE co.Parent_Id = '%s' ORDER BY w.SynthesisNumber;" % literal
         )
         cmd = ["sqlcmd", "-S", "(localdb)\\Meteodyn", "-d", "MUPLocalDb",
@@ -7036,7 +7152,9 @@ class LauncherApp:
             except (ValueError, IndexError):
                 continue
             error = parts[1].strip() if len(parts) > 1 else ""
-            rows.append({"n": number, "error": error})
+            date = parts[2].strip() if len(parts) > 2 else ""
+            hour = parts[3].strip() if len(parts) > 3 else ""
+            rows.append({"n": number, "error": error, "date": date, "hour": hour})
         return rows
 
     def _simple_wait_new_cfd_ids(self, root, baseline, send_wall, expected_count):
@@ -7075,7 +7193,9 @@ class LauncherApp:
                         "（多方向批量等待金样口径）".format(
                             len(all_ids), all_ids, picked), "warning")
                 return picked
-            time.sleep(2.0)
+            # 走门睡眠而不是裸 time.sleep：发现窗口最长 600s，期间同样要能
+            # 「停止排队」立即打断，并每 30s 刷新一次等待文案。
+            self._simple_gate_sleep(2.0)
         return []
 
     # CFD 结果登记交叉校验的读节流：探针在「未齐」时每轮都问一次 sqlcmd 太贵（一次几百 ms），
@@ -7170,6 +7290,16 @@ class LauncherApp:
         if key not in self._GATE_SECTIONS:
             return True, ""
         self._simple_gate_progress_snapshot = {}
+        # 取消归因只对本次等待有效：上一段/上一次的取消集合与基线必须清掉，
+        # 否则综合段会把 60s 前那一段的取消记到新段落头上。
+        self._simple_gate_case_prefix = ""
+        self._simple_gate_cancel_baseline = None
+        self._simple_gate_cancelled_ns = []
+        self._simple_gate_cancel_probe_at = 0.0
+        self._simple_gate_abort_reason = ""
+        # 段落钟在首次落盘前就位：elapsedSeconds 才不会沿用上一段/上一次运行的旧值。
+        self._simple_gate_wait_started = time.time()
+        self._simple_gate_last_hint = self._simple_gate_wait_started
         self._simple_publish_gate_state("waiting", key, ctx)
         ok, reason = False, ""
         terminal = "failed"
@@ -7185,6 +7315,9 @@ class LauncherApp:
             reason = "完成门异常：{}".format(exc)
             raise
         finally:
+            if key == "comprehensive":
+                # 终态补一次强制探测：取消/失败归因不能等到下一拍 60s。
+                self._simple_probe_synthesis_cancels(force=True)
             self._simple_publish_gate_state(terminal, key, ctx, reason=reason)
 
     def _simple_gate_wait_section_impl(self, key, ctx):
@@ -7202,8 +7335,8 @@ class LauncherApp:
         root = mup_paths.vault_root()
         if not root:
             return False, "完成门无法定位 MUP vault 根（mup_paths.data_root 不可用）"
-        self._simple_gate_wait_started = time.time()
-        self._simple_gate_last_hint = self._simple_gate_wait_started
+        # 段落钟已由 _simple_gate_wait_section 在首次落盘前设好（勿覆盖，否则
+        # 第一次心跳的 elapsed 会从 impl 起点重新计时，与 startedAt 脱节）。
         send_wall = float(ctx.get("launch_wall") or time.time())
         if key == "cfd":
             case_prefix, result_probe = self._simple_gate_cfd_result_channels(ctx)
@@ -7287,15 +7420,30 @@ class LauncherApp:
         ctx["cancelled_ns"] = list(cancelled)
         ctx["created_ns"] = created_ns
 
+        # 取消归因基线：发送前那次查询的执行记录指纹（ctx 里是发送前快照）。
+        # DB 当时不可用 → None → 本轮不做取消采信（宁可晚报，不误判）。
+        self._simple_gate_case_prefix = case_prefix
+        baseline_rows = ctx.get("baseline_synthesis_rows")
+        self._simple_gate_cancel_baseline = (
+            self._simple_synthesis_signatures(baseline_rows)
+            if isinstance(baseline_rows, list) else None)
+        self._simple_gate_cancelled_ns = []
+        self._simple_gate_cancel_probe_at = 0.0
+
         self._simple_gate_log(
             "综合完成门：站点={} 产物前缀={}（来源={}）期望综合号={}（来源={}）".format(
                 site_label or "自动发现", case_prefix or "-",
                 ctx.get("case_source") or "-", expected_ns or "自动发现",
                 expected_source))
-        frame = gate.wait_comprehensive(site, send_wall=send_wall,
-                                        expected_ns=expected_ns or None,
-                                        case_prefix=case_prefix or None,
-                                        site_label=site_label or None)
+        try:
+            frame = gate.wait_comprehensive(site, send_wall=send_wall,
+                                            expected_ns=expected_ns or None,
+                                            case_prefix=case_prefix or None,
+                                            site_label=site_label or None)
+        except _SimpleGateAborted as exc:
+            # 取消已确认：不等超时，直接 fail-closed；每号状态仍是 cancelled。
+            return False, "综合完成门提前终止：{}".format(
+                exc.reason or "外部证据判定不可完成")
         self._simple_gate_log("综合完成门 → {}｜{}".format(frame.get("status"), frame.get("reason")))
         if not frame.get("ok"):
             return False, "综合完成门未通过：{} {}".format(frame.get("status"), frame.get("reason"))
