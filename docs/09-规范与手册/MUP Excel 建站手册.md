@@ -343,7 +343,8 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 |---|---|---|---|
 | `analysis` | str | ✔ | 目标综合名/序号/Id |
 | `name` | str | ✔ | 规则名 |
-| `bind` | str | | 绑定元素：机型名 / 逗号分隔多机型 / `all`（大小写不敏感哨兵）。**同一综合所有规则共享一份 `bind_elements`**，组内必须一致，冲突在静态校验即停链 |
+| `bind` | str | | **组级默认**绑定元素：机型名 / `all`（大小写不敏感哨兵）。同一综合所有行共享这一份 `bind_elements`，组内必须一致，冲突在静态校验即停链。要让单条规则绑不同机型，用 `rule-bind` |
+| `rule-bind` | str | | **规则级**绑定（P1-1）：机型名 / `all`，只作用于本行这条规则（payload 里落成 `rules[].bind_elements`）。留空 = 继承组级 `bind`；同组不同规则可以各绑各的 |
 | `priority` | int | | 留空 = 行序 |
 | `type` | str | | wind/grid/noise/environmental/other（或 0–4） |
 | `mode` | str | | shutdown/power_limit/power_factor/new_curve（或 0–3） |
@@ -357,6 +358,41 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `description` | str | | |
 
 规则合法性的 owner 是写者（`mup_turbine_import.CurtailmentRule.validate`），编排器不复刻判定。
+
+**组级 / 规则级绑定的选择规则（P1-1）**：厂商规则界面既可以「应用于所有风机」，也可以
+单独勾选受该规则影响的风机；同一综合下多条规则并存时按 `priority` 决定先后。
+
+1. 每行先看 `rule-bind`：非空 → 该规则只用这一份风机集合（payload `rules[].bind_elements`）；
+2. `rule-bind` 留空 → 继承组级 `bind`；
+3. 组级 `bind` 也留空 → `all`（综合下所有风机元素）。
+
+组级 `bind` 仍受组内一致性约束（同一综合的行写不同的 `bind` 会停链），`rule-bind` 不受此限。
+写者侧对**每条规则**各自解析元素集：某条规则的 bind 命中 0 个元素时整批 fail-closed
+（错误信息带规则名），不会静默写成「规则存在但不生效」。同一元素被多条规则绑定时，
+关联表里各插一行（每条规则一行）。
+
+示例（两条规则分别绑不同机型，组级默认留空 = `all`）：
+
+| analysis | bind | rule-bind | name | priority | mode | power-value |
+|---|---|---|---|---|---|---|
+| 综合1 | | WT-A | 高风速停机 | 1 | shutdown | |
+| 综合1 | | WT-B | 夜间降噪 | 2 | power_limit | 1500 |
+
+对应的 `--curtailment-json`：
+
+```json
+{"analysis": "综合1", "bind_elements": "all", "rules": [
+  {"name": "高风速停机", "priority": 1, "mode": "shutdown",
+   "bind_elements": "WT-A", "condition": {"datasense": "wind_speed",
+                                          "operator": "greater_than", "value_min": 25.0}},
+  {"name": "夜间降噪", "priority": 2, "mode": "power_limit", "power_value": 1500.0,
+   "bind_elements": "WT-B", "condition": {"datasense": "wind_speed",
+                                          "operator": "between",
+                                          "value_min": 6.0, "value_max": 12.0}}
+]}
+```
+
+省略 `rules[].bind_elements` 的旧 payload 行为逐字不变：所有规则沿用顶层 `bind_elements`。
 
 **跨 sheet 硬门（P0-1）**：规则写了但 `WRAAnalysisParameters.Global_ComputeCurtailment=0`
 时，库里有规则、GUI 却不显示。因此工作簿里每个 `curtailment.analysis` 必须满足其一：
