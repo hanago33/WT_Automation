@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from mup_freq_offline import FreqOfflineError, compute_frequency, serialize_offline_frequency
+import mup_file_journal
 import mup_sql
 from mup_tim_convert import (
     ConvertError,
@@ -1494,8 +1495,35 @@ def _verify_multi(db: str, plan: MultiWritePlan,
                         data={"counts": got_map, "vault": vault_notes})
 
 
+def _journal_path_text(file_journal) -> Optional[str]:
+    """结果 payload 里的 journal 路径（没启用 journal 时 None，不编造路径）。"""
+    journal = mup_file_journal.as_journal(file_journal) if file_journal is not None else None
+    return str(journal.path) if journal is not None else None
+
+
+def _finalize_journal(file_journal) -> Optional[dict]:
+    """成功路径：把 journal 标记 completed（保留审计面，之后不再参与撤销）。
+
+    只在 **CLI 自己派生了 journal** 时调用（见 main）：编排器显式传进来的 journal
+    由编排器统一收口——写者抢着标 completed，后续步骤失败时编排器的级联回滚就撤不掉
+    前面写好的文件了（那正是 P0-3 要消灭的孤儿）。
+    """
+    if file_journal is None:
+        return None
+    journal = mup_file_journal.as_journal(file_journal)
+    if journal is None:
+        return None
+    try:
+        journal.mark_completed()
+    except (mup_file_journal.FileJournalError, OSError) as exc:
+        return {"ok": False, "error": "文件 journal 标记完成失败: %s" % exc,
+                "journal": str(journal.path)}
+    return {"ok": True, "journal": str(journal.path), "completed": True}
+
+
 def apply_plan(db: str, plan: WritePlan | MultiWritePlan, vault_root: Optional[Path] = None,
-               allow_prod: bool = False, prod_vault_root: Optional[Path] = None) -> ImportResult:
+               allow_prod: bool = False, prod_vault_root: Optional[Path] = None,
+               file_journal=None) -> ImportResult:
     # 门禁：生产库默认拒绝（大小写归一化，防 muplocaldb 旁路）；副本库必须后缀白名单。
     if is_prod_db(db):
         if not allow_prod:
@@ -1525,30 +1553,62 @@ def apply_plan(db: str, plan: WritePlan | MultiWritePlan, vault_root: Optional[P
                 False, ImportCode.DB_GUARD,
                 f"副本库 {db} 需配对副本 vault：--vault-root 不得指向生产 vault（{prod_vault_root}）；"
                 "文件只允许复制到副本/沙盒 vault")
-        for rel, payload in vault_items:
-            target = Path(vault_root) / rel
-            try:
+        try:
+            journal = mup_file_journal.as_journal(file_journal)
+        except mup_file_journal.FileJournalError as exc:
+            return ImportResult(False, ImportCode.DB_GUARD, f"文件 journal 不可用: {exc}")
+        try:
+            for rel, payload in vault_items:
+                target = Path(vault_root) / rel
+                # P0-3：写盘之前先落 journal（新建/覆盖 + 目标字节 sha256）。校验失败或
+                # 写库失败后 .tim 会成孤儿，被下一次运行当既有产物或冲突。
+                if journal is not None:
+                    journal.record_write(
+                        target, owner="weather", root=vault_root,
+                        digest=mup_file_journal.sha256_bytes(payload),
+                        backup_dir=Path(journal.path).parent / "backups")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(payload)
                 written.append(target)
-            except OSError as exc:
-                for stale in written:
-                    try:
-                        stale.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                return ImportResult(False, ImportCode.DB_WRITE, f"Vault 写入失败: {exc}")
+        except (OSError, mup_file_journal.FileJournalError) as exc:
+            cleanup = _rollback_written(written, journal)
+            return ImportResult(False, ImportCode.DB_WRITE, f"Vault 写入失败: {exc}",
+                                data={"file_journal": cleanup})
     ok, out, err = _run_sql(db, plan.sql)
     if not ok:
-        for stale in written:
-            try:
-                stale.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return ImportResult(False, ImportCode.DB_WRITE, f"写库失败: {err or out}")
+        cleanup = _rollback_written(written, journal if vault_items else None)
+        return ImportResult(False, ImportCode.DB_WRITE, f"写库失败: {err or out}",
+                            data={"file_journal": cleanup})
     if isinstance(plan, MultiWritePlan):
-        return _verify_multi(db, plan, vault_root)
-    return _verify(db, plan, vault_root)
+        verified = _verify_multi(db, plan, vault_root)
+    else:
+        verified = _verify(db, plan, vault_root)
+    if not verified.ok:
+        # P0-3：写后校验失败。DB 面语义不变（本接口不在这里跑 rollback.sql，由调用方/
+        # 编排器决定），但文件面必须撤销：留下的 .tim 会让下一次运行误判既有产物。
+        cleanup = _rollback_written(written, journal if vault_items else None)
+        data = dict(verified.data or {})
+        data["file_journal"] = cleanup
+        return ImportResult(False, verified.code, verified.message, data=data,
+                            issues=verified.issues)
+    return verified
+
+
+def _rollback_written(written: list[Path], journal) -> dict:
+    """撤销本次已写的 vault 文件。有 journal 时走 journal（digest 校验 + 冲突保留）。"""
+    if journal is not None:
+        try:
+            return journal.rollback()
+        except (mup_file_journal.FileJournalError, OSError) as exc:
+            return {"ok": False, "error": "文件 journal 回滚失败: %s" % exc}
+    removed, failed = [], []
+    for stale in written:
+        try:
+            stale.unlink(missing_ok=True)
+            removed.append(str(stale))
+        except OSError as exc:
+            failed.append({"path": str(stale), "detail": str(exc)})
+    return {"ok": not failed, "removed": removed, "failed": failed}
 
 
 # --- 自检：矩阵 TSV 与源文件逐格比对 ---------------------------------------
@@ -1645,7 +1705,8 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                config_xml: Optional[str], missing: str,
                ti_height: Optional[float], tisd_height: Optional[float],
                heights: list[float], encoding: Optional[str] = None,
-               date_format: Optional[str] = None) -> ImportResult:
+               date_format: Optional[str] = None,
+               file_journal=None) -> ImportResult:
     """多高度编排（G1+G2）：--mast-txt 先转换到临时目录，再走 C# 宿主与 8 表落库。"""
     import mup_tim_convert
     tmp_root: Optional[Path] = None
@@ -1759,17 +1820,21 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
             })
 
         prod_root = _prod_vault_root()
-        applied = apply_plan(db, plan, write_root, allow_prod=allow_prod, prod_vault_root=prod_root)
+        applied = apply_plan(db, plan, write_root, allow_prod=allow_prod,
+                             prod_vault_root=prod_root, file_journal=file_journal)
         if not applied.ok:
             return ImportResult(False, applied.code, applied.message, data={
                 "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
-                "out_dir": str(work),
+                "out_dir": str(work), "file_journal": applied.data.get("file_journal"),
+                "journal_path": _journal_path_text(file_journal),
             })
+        # journal 收口在 main（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
         vault_files = [str(write_root / hp.vault_rel_path) for hp in plan.height_plans
                        if hp.tim_bytes is not None and write_root]
         return ImportResult(True, ImportCode.OK, "写入并校验通过（%d 个高度）" % len(heights), data={
             "plan": plan.to_dict(), "self_check": check.data, "verify": applied.data,
             "out_dir": str(work), "vault_files": vault_files,
+            "journal_path": _journal_path_text(file_journal),
             "mast_txt_conversion": conversion_report,
             "warnings": computed.data.get("warnings") or [],
         })
@@ -1785,7 +1850,8 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         source_db: str = "MUPLocalDb", mast_txt: Optional[str] = None,
         config_xml: Optional[str] = None, missing: str = "fail",
         ti_height: Optional[float] = None, tisd_height: Optional[float] = None,
-        encoding: Optional[str] = None, date_format: Optional[str] = None) -> ImportResult:
+        encoding: Optional[str] = None, date_format: Optional[str] = None,
+        file_journal=None) -> ImportResult:
     if apply and is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
@@ -1803,7 +1869,8 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                                 "--mast-txt 与 --tim/--tim-from 冲突：只能有一个时序来源")
         return _run_multi(spec, files, db, apply, allow_prod, out_dir, vault_root,
                           mup_dir, require_freq, mast_txt, config_xml, missing,
-                          ti_height, tisd_height, heights, encoding, date_format)
+                          ti_height, tisd_height, heights, encoding, date_format,
+                          file_journal=file_journal)
     if len(heights) > 1:
         # 复审 P2-1：与 --tim 同口径显式拒绝，不得静默丢弃用户指定的时序来源
         if tim_from:
@@ -1818,7 +1885,8 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                                 "多高度需要 --mast-txt（只有 TI/TISD 时各层没有时序可写）")
         return _run_multi(spec, files, db, apply, allow_prod, out_dir, vault_root,
                           mup_dir, require_freq, None, config_xml, missing,
-                          ti_height, tisd_height, heights)
+                          ti_height, tisd_height, heights,
+                          file_journal=file_journal)
 
     if files.tim is None and tim_from:
         try:
@@ -1894,15 +1962,20 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         })
 
     prod_root = _prod_vault_root()
-    applied = apply_plan(db, plan, write_root, allow_prod=allow_prod, prod_vault_root=prod_root)
+    applied = apply_plan(db, plan, write_root, allow_prod=allow_prod,
+                         prod_vault_root=prod_root, file_journal=file_journal)
     if not applied.ok:
         return ImportResult(False, applied.code, applied.message, data={
             "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"), "out_dir": str(work),
+            "file_journal": applied.data.get("file_journal"),
+            "journal_path": _journal_path_text(file_journal),
         })
+    # journal 收口在 main（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
     vault_file = str(write_root / plan.vault_rel_path) if (write_root and plan.vault_rel_path) else None
     return ImportResult(True, ImportCode.OK, "写入并校验通过", data={
         "plan": plan.to_dict(), "self_check": check.data, "verify": applied.data,
         "out_dir": str(work), "vault_file": vault_file,
+        "journal_path": _journal_path_text(file_journal),
     })
 
 
@@ -1969,6 +2042,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb（需人工授权）")
     p.add_argument("--vault-root")
     p.add_argument("--out-dir")
+    p.add_argument("--file-journal",
+                   help="写盘文件 journal 路径（缺省 %s，落在 --out-dir 同目录）；"
+                        "记录本次新建/覆盖的 vault 文件，校验失败时据此撤销"
+                        % mup_file_journal.DEFAULT_JOURNAL_NAME)
     p.add_argument("--require-freq", action="store_true", help="缺风频矩阵时 fail-closed")
     p.add_argument("--mup-dir", default=MUP_DIR_DEFAULT)
     p.add_argument("--json", action="store_true", help="输出 JSON")
@@ -1998,16 +2075,29 @@ def main(argv: Optional[list[str]] = None) -> int:
         ti=Path(args.ti) if args.ti else None,
         tisd=Path(args.tisd) if args.tisd else None,
     )
+    # P0-3：journal 缺省落在 --out-dir（rollback.sql 的同目录）里，路径回写进 payload。
+    out_dir = Path(args.out_dir) if args.out_dir else None
+    journal_path = (Path(args.file_journal) if args.file_journal
+                    else mup_file_journal.default_journal_path(
+                        out_dir or (Path.cwd() / "weather_import_out")))
     result = run(
         spec, files, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
-        out_dir=Path(args.out_dir) if args.out_dir else None,
+        out_dir=out_dir,
         vault_root=Path(args.vault_root) if args.vault_root else None,
         mup_dir=args.mup_dir, require_freq=args.require_freq,
         tim_from=args.tim_from, source_db=args.source_db,
         mast_txt=args.mast_txt, config_xml=config_xml, missing=args.missing,
         ti_height=args.ti_height, tisd_height=args.tisd_height,
         encoding=args.encoding, date_format=args.date_format,
+        file_journal=journal_path,
     )
+    if args.file_journal is None and result.ok:
+        # 只有 CLI 自己派生的 journal 由 CLI 收口（标记 completed，留作审计面）；
+        # 编排器 --file-journal 传进来的那份归编排器，写者越权收口会让后续步骤失败时
+        # 编排器的级联回滚撤不掉本次写好的文件。
+        finalized = _finalize_journal(journal_path)
+        if finalized is not None:
+            result.data["file_journal_completed"] = finalized
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
     else:

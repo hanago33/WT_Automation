@@ -54,6 +54,7 @@ except ImportError:
     resolve_case_identity = None
 
 import mup_paths
+import mup_file_journal
 from mup_completion import is_result_for as _is_result_for
 
 # ── vault 根解析（与 mup_data_files/mup_assets 共用同一 owner：mup_paths）──────
@@ -861,15 +862,28 @@ def _file_sha256(path, chunksize=1 << 20):
     return h.hexdigest()
 
 
-def _copy_file(src, dst_dir, dst_name):
+def _copy_file(src, dst_dir, dst_name, file_journal=None, root=None,
+               owner="vault_export", digest=None):
+    """拷贝单个产物；给了 file_journal 时**先记录再写**，失败可据此撤销。
+
+    digest 由调用方传入（源文件 sha256），避免同一文件算两遍。
+    """
     os.makedirs(dst_dir, exist_ok=True)
     dst = os.path.join(dst_dir, dst_name)
+    if file_journal is not None:
+        file_journal.record_write(dst, owner=owner, root=root or dst_dir, digest=digest)
     shutil.copy2(src, dst)
     return dst
 
 
+def _journal_root(output_dir, fallback):
+    """journal 的越界护栏根：显式 output_dir 优先，否则退到实际落盘目录。"""
+    return os.path.abspath(str(output_dir)) if output_dir else os.path.abspath(str(fallback))
+
+
 def export(site, n, output_dir, vault_root=None, param_table=None, mapping=None,
-           case_label=None, copy=True, preserve_names=False, case_prefix=None):
+           case_label=None, copy=True, preserve_names=False, case_prefix=None,
+           file_journal=None, journal_root=None):
     """Vault 直取导出：拷贝 site 第 n 个综合的全部产物到 output_dir，产出单 case manifest。
 
     参数：
@@ -883,9 +897,13 @@ def export(site, n, output_dir, vault_root=None, param_table=None, mapping=None,
       copy            True 实际拷贝；False 仅产 manifest 计划（dry_run）。
       preserve_names  True 保持源文件名；False 附加前缀。
       case_prefix     显式传入已解析的 Case GUID。
+      file_journal    P0-3 可选；FileJournal 实例或路径。给了就**先记录再拷贝**，
+                      供调用方在校验失败/回滚时撤销本次新建或还原本次覆盖。
+      journal_root    越界护栏根（缺省取 output_dir）；目标必须落在其内。
 
     返回 manifest dict。全部纯只读：不写 vault、不删源。
     """
+    file_journal = mup_file_journal.as_journal(file_journal)
     root = resolve_vault_root(vault_root)
     resolved_prefix = case_prefix or resolve_site_case_id(site, vault_root=root)
     mapping_rows = build_case_mapping(param_table, mapping)
@@ -943,7 +961,10 @@ def export(site, n, output_dir, vault_root=None, param_table=None, mapping=None,
         prefix = "%s_%s" % (m_dir, p["category"]) if m_dir else p["category"]
         dst_name = p["name"] if preserve_names else ("%s_%s" % (prefix, p["name"]))
         src = p["path"]
-        dst = _copy_file(src, target_dir, dst_name) if copy else os.path.join(target_dir, dst_name)
+        src_hash = _file_sha256(src)
+        dst = (_copy_file(src, target_dir, dst_name, file_journal=file_journal,
+                          root=journal_root or output_dir, digest=src_hash)
+               if copy else os.path.join(target_dir, dst_name))
         copied.append({
             "category": p["category"],
             "kind": p["kind"],
@@ -951,7 +972,7 @@ def export(site, n, output_dir, vault_root=None, param_table=None, mapping=None,
             "target": os.path.abspath(dst),
             "name": p["name"],
             "dst_name": dst_name,
-            "hash": _file_sha256(src),
+            "hash": src_hash,
             "is_mandatory": p.get("is_mandatory", False),
         })
 
@@ -978,13 +999,15 @@ def export(site, n, output_dir, vault_root=None, param_table=None, mapping=None,
         "requires_gui_count": len(gui_pending),
         "mandatory_present": len(mand_items),
         "optional_present": len(opt_items),
+        "file_journal": str(file_journal.path) if file_journal is not None else "",
     }
     return manifest
 
 
 def export_by_manifest(manifest_or_param_table, site=None, output_dir=None, vault_root=None,
                        mapping=None, copy=True, preserve_names=False, case_prefix=None,
-                       case_name=None, db_query_fn=None, diagnostics=None):
+                       case_name=None, db_query_fn=None, diagnostics=None,
+                       file_journal=None, journal_root=None):
     """按 export_manifest 统一执行全部 cases 的 Vault 直取导出到 04-WT输出/mN/。
 
     参数：
@@ -999,11 +1022,14 @@ def export_by_manifest(manifest_or_param_table, site=None, output_dir=None, vaul
       case_name: 多 Case 场景指定名称。
       db_query_fn: LocalDB 查询注入。
       diagnostics: 外部诊断容器。
+      file_journal: P0-3 可选；FileJournal 实例或路径。给了就逐文件先记录再拷贝。
+      journal_root: 越界护栏根（缺省取 output_dir / manifest target_dir）。
 
     返回执行后的完整 manifest 字典，并在 output_dir 写入 export_manifest.json。
     """
     if diagnostics is None:
         diagnostics = {}
+    file_journal = mup_file_journal.as_journal(file_journal)
 
     if isinstance(manifest_or_param_table, dict) and "schema" in manifest_or_param_table:
         manifest = dict(manifest_or_param_table)
@@ -1094,6 +1120,8 @@ def export_by_manifest(manifest_or_param_table, site=None, output_dir=None, vaul
                     copy=copy,
                     preserve_names=preserve_names,
                     case_prefix=prefix,
+                    file_journal=file_journal,
+                    journal_root=journal_root or target_root,
                 )
                 c["copied_files"] = m_res.get("direct_available", [])
                 c["copied_count"] = len(c["copied_files"])
@@ -1160,6 +1188,13 @@ def export_by_manifest(manifest_or_param_table, site=None, output_dir=None, vaul
         failed_cases = [c["case"] for c in export_cases if c.get("status") == "failed"]
         manifest["failure_reason"] = "Export failed for cases: %s" % failed_cases
 
+    # P0-3：本函数只**记录**写盘面（file_journal），不自动撤销。
+    # 既有语义是「单 case 缺必出 => 该 case failed，其余 case 照常交付」，整批判 failed
+    # 但已交付的 mN 目录必须保留；因此是否撤销由编排器（mup_excel_build / run_export_s7
+    # 的调用方）按失败性质决定，避免把别的 case 的交付物一起删掉。
+    if file_journal is not None:
+        manifest["file_journal"] = str(file_journal.path)
+
     # 校验敏感路径安全性
     validate_manifest_safety(manifest)
 
@@ -1168,18 +1203,22 @@ def export_by_manifest(manifest_or_param_table, site=None, output_dir=None, vaul
     return manifest
 
 
-def export_cfd(cfd_id, output_dir, vault_root=None, copy=True):
+def export_cfd(cfd_id, output_dir, vault_root=None, copy=True,
+               file_journal=None, journal_root=None):
     """（可选）从 RESULT_FILES 直取 CFD 扇区产物 {cfdId}_DR_*.xml 等。
 
     匹配器与 `mup_completion.is_result_for` 共用（前缀 + 数字边界）：cfdId=1 不会
     把 `12_*` 当成自己的产物。签名强制转 str（传 int 不再 TypeError）。
+    file_journal 给了就逐文件先记录再拷贝（P0-3 撤销面）。
     """
     cfd_id = str(cfd_id).strip()
+    file_journal = mup_file_journal.as_journal(file_journal)
     root = resolve_vault_root(vault_root)
     d = vault_dir(root, "RESULT_FILES")
     if not d:
         return {"schema": "mup_vault_export/cfd/v1", "cfd_id": cfd_id,
-                "copied": [], "copied_count": 0}
+                "copied": [], "copied_count": 0,
+                "file_journal": str(file_journal.path) if file_journal else ""}
     out = []
     try:
         names = os.listdir(d)
@@ -1194,17 +1233,23 @@ def export_cfd(cfd_id, output_dir, vault_root=None, copy=True):
         if not os.path.isfile(src):
             continue
         dst = os.path.join(output_dir, "cfd_%s" % name)
+        src_hash = _file_sha256(src)
         if copy:
             os.makedirs(output_dir, exist_ok=True)
+            if file_journal is not None:
+                file_journal.record_write(dst, owner="vault_export_cfd",
+                                          root=journal_root or output_dir,
+                                          digest=src_hash)
             shutil.copy2(src, dst)
         out.append({
             "source": os.path.abspath(src),
             "target": os.path.abspath(dst),
             "name": name,
-            "hash": _file_sha256(src),
+            "hash": src_hash,
         })
     return {"schema": "mup_vault_export/cfd/v1", "cfd_id": cfd_id,
-            "vault_root": root or "", "copied": out, "copied_count": len(out)}
+            "vault_root": root or "", "copied": out, "copied_count": len(out),
+            "file_journal": str(file_journal.path) if file_journal else ""}
 
 
 def write_manifest(manifest, output_dir, filename="export_manifest.json"):

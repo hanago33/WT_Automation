@@ -97,6 +97,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import mup_file_journal  # P0-3：写盘 journal（编排器按调用派生、链尾统一收口/撤销）
 import mup_largepark_import as lp  # --mup-vault-root 判据的 owner 是写者的 looks_like_workspace
 import mup_matrix_expander as expander
 import mup_section_readiness as sr
@@ -1628,6 +1629,13 @@ INTERFACE_SCRIPTS = {
 # rollback_sql 原文落盘——逐字转发接口自己的文本，编排器不拼一条 SQL。
 NO_OUT_DIR_SHEETS = {"large-park"}
 
+# P0-3：会**写盘**（不止写库）的 sheet。它们的接口都吃 `--file-journal`，编排器按调用
+# 传一份 journal 落在 work_dir 里：写盘前由写者记录（新建/覆盖 + 目标 sha256 + 备份），
+# 写后校验失败时写者自己按 journal 撤；整条链失败时编排器（run_rollback）按同一份
+# journal 撤前面已成功步骤写下的文件——这正是过去「回滚后留下 .tim/.tif/largePark.json
+# 孤儿」的缺口。dry-run 不写盘，不传。
+FILE_JOURNAL_SHEETS = ("terrain", "weather", "large-park")
+
 
 # 探针 SQL 里的非 ASCII 无 N 前缀字面量（sqlcmd 通道 varchar 丢码，见 _n_prefix_literals）
 _NON_ASCII_LITERAL = re.compile(r"(?<![NnA-Za-z_])'([^'\n]*[^\x00-\x7f][^'\n]*)'")
@@ -2308,6 +2316,39 @@ def _recover_interrupted_artifact(
     return sql_path, file_path, file_created
 
 
+def _finalize_file_journals(journals: list[Path], ok: bool) -> list[dict]:
+    """链尾收口写盘 journal（P0-3）。
+
+    成功（`ok`）：逐个 mark_completed——journal 保留成审计面，之后即使有人误调
+    rollback 也不会删掉已交付的产物。
+    失败/中断：**什么都不做**，只如实报告路径。文件必须与库行同进同退：库行已提交时
+    先删文件会让 Files.Path 指向不存在的文件，所以撤销入口统一收敛到
+    `run_rollback`（--rollback-manifest / main 的中断自动回滚），由它按逆序先跑
+    rollback.sql 再按 journal 删文件。
+    单条失败不打断其它条：报告里逐条带 ok/error，调用方（人）能看清哪份没收口。
+    """
+    report: list[dict] = []
+    for path in journals:
+        item: dict[str, Any] = {"journal": str(path), "exists": Path(path).is_file()}
+        if not item["exists"]:
+            # 写者一次都没写盘（或整步失败在写之前）：没有 journal 文件是正常的，
+            # 不是错误——但要看得见，别让人以为收口成功了。
+            item.update({"ok": True, "skipped": "journal 未生成（本次未写盘）"})
+            report.append(item)
+            continue
+        if not ok:
+            item.update({"ok": True, "skipped": "链未成功：保留待 --rollback-manifest 撤销"})
+            report.append(item)
+            continue
+        try:
+            outcome = mup_file_journal.mark_journal_completed(path)
+        except (mup_file_journal.FileJournalError, OSError) as exc:  # pragma: no cover
+            outcome = {"ok": False, "journal": str(path), "error": str(exc)}
+        item.update({key: value for key, value in outcome.items() if key != "journal"})
+        report.append(item)
+    return report
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -2389,6 +2430,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     # G3：按执行顺序记录每一次调用留下的 rollback.sql（级联回滚吃这个序列，逆序跑）。
     rollback_plan: list[dict] = []
     rollback_gaps: list[str] = []
+    # P0-3：本次运行派生过的写盘 journal（执行序）。成功统一 mark_completed；
+    # 失败只报路径，撤销由 run_rollback / main 的中断自动回滚按逆序做。
+    file_journals: list[Path] = []
     # dry-run 专用：依赖「本 workbook 更早 sheet 将创建的对象」的步骤在 dry-run 里
     # 必然解析失败（库态不变），这不是编排错误——单列 expected-dry-run，不告失败。
     produced_earlier: set[str] = set()
@@ -2469,6 +2513,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                         # 写者无 --out-dir；用 journal 在写库/写盘前留下撤销面，
                         # 供本编排器在 Ctrl-C 后恢复（见 run_chain 的 KeyboardInterrupt 分支）。
                         argv_full += ["--journal-path", str(work_dir / "largepark_plan.json")]
+                    call_journal: Optional[Path] = None
+                    if apply and sheet in FILE_JOURNAL_SHEETS:
+                        # P0-3：写盘 journal 由编排器派生（写者不再自行收口），链尾按
+                        # 整条链的成败统一 mark_completed / rollback。
+                        call_journal = work_dir / mup_file_journal.DEFAULT_JOURNAL_NAME
+                        argv_full += ["--file-journal", str(call_journal)]
                     argv_full.append("--json")
                     if apply:
                         argv_full.append("--apply")
@@ -2479,6 +2529,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     in_flight = {"order": call_index, "sheet": sheet, "section": section,
                                  "work_dir": work_dir, "prior_rollback": prior_rollback,
                                  "prior_journal": _file_stamp(work_dir / "largepark_plan.json"),
+                                 "file_journal": str(call_journal) if call_journal else None,
                                  "argv": argv_full, "step": step}
                     result = _run_interface(INTERFACE_SCRIPTS[sheet], argv_full, work_dir,
                                             runner=runner)
@@ -2490,6 +2541,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     sql_path, auto_rollback = _rollback_artifact(
                         result, work_dir, previous_rollback=prior_rollback)
                     entry["rollback"] = sql_path  # None 也照样写出来：缺了要看得见，不静默
+                    if call_journal is not None:
+                        entry["file_journal"] = str(call_journal)
+                        if call_journal not in file_journals:
+                            file_journals.append(call_journal)
                     if auto_rollback is not None:
                         entry["auto_rollback"] = auto_rollback
                     rollback_item = {"order": call_index, "sheet": sheet,
@@ -2498,6 +2553,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                                      "exists": bool(sql_path),
                                      "interface_ok": bool(result["ok"]),
                                      "auto_rollback": auto_rollback}
+                    if call_journal is not None and call_journal.is_file():
+                        # 只在 journal 真落了盘时才记路径：没写盘就没有撤销面，
+                        # 记一个不存在的路径会让 run_rollback 凭空多一段。
+                        rollback_item["file_journal"] = str(call_journal)
                     if sheet == "large-park" and result.get("ok"):
                         result_data = result.get("data") or {}
                         plan_data = result_data.get("plan") or {}
@@ -2640,11 +2699,19 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         genuine = []
 
     ok = stopped is None
+    # P0-3：写盘 journal 的收口。成功 → 全部 mark_completed（保留作审计面，之后误调
+    # rollback 也删不掉已交付产物）；失败 → **不自动撤文件**，只把路径如实写进负载，
+    # 交给 run_rollback 与 DB rollback.sql 一起逆序处理。
+    # 为什么不在这里撤：库行已经提交，先删文件会让 Files.Path 指向不存在的文件
+    # （MUP 打开综合即 FileNotFoundException）；文件与库必须同进同退，而同退的入口
+    # 只有 --rollback-manifest（以及 main 的中断自动回滚）。
+    journal_report = _finalize_file_journals(file_journals, ok)
     return {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
             "errors": [], "warnings": warnings, "steps": steps,
             "stopped": stopped, "interrupted": interrupted,
             # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
-            "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps}
+            "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps,
+            "file_journals": journal_report}
 
 
 # --- G3：级联回滚（把半途中断的副本库清干净） ------------------------------
@@ -2673,7 +2740,7 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
 
     def _take(order: Any, sheet: Any, section: Any, mode: Any, db: Any,
               path: Any, wrote: bool, file_path: Optional[str] = None,
-              file_created: Any = None) -> None:
+              file_created: Any = None, file_journal: Any = None) -> None:
         if str(mode or "apply") != "apply":
             return
         if path:
@@ -2683,6 +2750,8 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
                 seg["file_path"] = str(file_path)
             if isinstance(file_created, bool):
                 seg["file_created"] = file_created
+            if file_journal:
+                seg["file_journal"] = str(file_journal)
             segments.append(seg)
         elif wrote:
             gaps.append("第 {} 段（sheet={}）写了库却没有 rollback.sql 路径："
@@ -2697,7 +2766,8 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
                   item.get("mode", "apply"), item.get("db"), item.get("sql_path"),
                   bool(item.get("interface_ok", True)),
                   file_path=item.get("file_path"),
-                  file_created=item.get("file_created"))
+                  file_created=item.get("file_created"),
+                  file_journal=item.get("file_journal"))
         return segments, gaps
 
     legacy_mode = str(manifest_report.get("mode") or "apply")
@@ -2793,7 +2863,25 @@ def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
             break
 
         file_err: Optional[str] = None
-        if segment.get("sheet") == "large-park" and segment.get("file_path"):
+        # P0-3：先 DB 后文件。rollback.sql 已经成功，库行不再引用本次写入的产物，
+        # 这时才轮到文件 journal 撤文件/还原被覆盖的原字节。顺序不能反：先删文件
+        # 再回滚库，中途失败就是「库指向不存在的文件」。
+        if segment.get("file_journal"):
+            item["file_journal"] = segment["file_journal"]
+            try:
+                journal_report = mup_file_journal.rollback_journal(segment["file_journal"])
+            except Exception as exc:                      # 兜底：journal 层不该抛，但别让它带崩整轮
+                journal_report = {"ok": False, "journal": segment["file_journal"],
+                                  "error": "文件 journal 撤销异常: {}".format(exc)}
+            item["file_journal_rollback"] = journal_report
+            if not journal_report.get("ok"):
+                conflict_n = len(journal_report.get("conflicts") or [])
+                failed_n = len(journal_report.get("failed") or [])
+                file_err = "文件 journal 撤销未完成（冲突 {} 条、失败 {} 条）{}".format(
+                    conflict_n, failed_n,
+                    ("：" + str(journal_report.get("error"))) if journal_report.get("error") else "")
+        elif segment.get("sheet") == "large-park" and segment.get("file_path"):
+            # 旧 manifest（没有 file_journal 字段）的兼容分支：按 file_created 判断能否删。
             fp = Path(segment["file_path"])
             created = segment.get("file_created")
             if created is False:

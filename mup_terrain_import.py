@@ -67,6 +67,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_file_journal
 import mup_weather_import as mw  # 错误代数 / SQL 工具 / vault 白名单（与 mup_site_import 同款复用）
 
 # 错误代数重导出（API 使用方从本模块取，语义与气象/站点接口完全一致）
@@ -1760,7 +1761,7 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
 
 
 def apply_plan(db: str, plan: WritePlan, vault_root: Path,
-               allow_prod: bool = False) -> mw.ImportResult:
+               allow_prod: bool = False, file_journal=None) -> mw.ImportResult:
     if mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
@@ -1770,21 +1771,63 @@ def apply_plan(db: str, plan: WritePlan, vault_root: Path,
     if target.exists():
         return mw.ImportResult(False, mw.ImportCode.CONFLICT, f"vault 目标文件已存在: {target}")
     try:
+        journal = mup_file_journal.as_journal(file_journal)
+    except mup_file_journal.FileJournalError as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"文件 journal 不可用: {exc}")
+    if journal is not None:
+        # P0-3：copyfile 之前先落记录。目标按本接口约定必须不存在（上面已判 CONFLICT），
+        # 所以是 record_create；digest 取源 tif 字节，撤销时校验「确实还是我写的这份」。
+        try:
+            journal.record_create(target, owner="terrain", root=vault_root,
+                                  digest=mup_file_journal.sha256_file(plan.meta.path))
+        except (OSError, mup_file_journal.FileJournalError) as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"文件 journal 记录失败: {exc}")
+    try:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(plan.meta.path, target)
     except OSError as exc:
-        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"Vault 复制失败: {exc}")
+        cleanup = _rollback_file_journal(journal)
+        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"Vault 复制失败: {exc}",
+                               data={"file_journal": cleanup})
     ok, out, err = mw._run_sql(db, plan.sql)
     if not ok:
-        try:
-            target.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"写库失败: {err or out}")
+        if journal is not None:
+            cleanup = _rollback_file_journal(journal)
+        else:
+            try:
+                target.unlink(missing_ok=True)
+                cleanup = {"ok": True, "removed": [str(target)]}
+            except OSError as exc:
+                cleanup = {"ok": False, "failed": [{"path": str(target), "detail": str(exc)}]}
+        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"写库失败: {err or out}",
+                               data={"file_journal": cleanup})
     verified = _verify(db, plan, vault_root)
     if not verified.ok:
-        return verified
+        # P0-3：写后校验失败 → 文件面必须撤销（否则 .tif 成孤儿、下次运行判 CONFLICT）。
+        # DB 面语义不变：本接口不在这里自动跑 rollback.sql。
+        cleanup = _rollback_file_journal(journal)
+        if journal is None:
+            try:
+                target.unlink(missing_ok=True)
+                cleanup = {"ok": True, "removed": [str(target)]}
+            except OSError as exc:
+                cleanup = {"ok": False,
+                           "failed": [{"path": str(target), "detail": str(exc)}]}
+        data = dict(verified.data or {})
+        data["file_journal"] = cleanup
+        return mw.ImportResult(False, verified.code, verified.message, data=data,
+                               issues=verified.issues)
     return verified
+
+
+def _rollback_file_journal(journal) -> dict:
+    """撤销 journal；失败只报告、不吞（保留 ownership）。"""
+    if journal is None:
+        return {"ok": True, "skipped": "未启用文件 journal"}
+    try:
+        return journal.rollback()
+    except (mup_file_journal.FileJournalError, OSError) as exc:
+        return {"ok": False, "error": "文件 journal 回滚失败: %s" % exc}
 
 
 def apply_ok(db: str) -> bool:
@@ -1801,7 +1844,8 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         allow_projection_overwrite: bool = False,
         target_epsg: int = DEFAULT_TARGET_EPSG,
         mount_site: bool = False,
-        case_selector: Optional[str] = None) -> mw.ImportResult:
+        case_selector: Optional[str] = None,
+        file_journal=None) -> mw.ImportResult:
     # 生产库判定一律走 mw.is_prod_db（大小写归一）：SQL Server 库名不分大小写，
     # 直接 `db in PROD_DB_NAMES` 会让 muplocaldb 这类变体旁路门禁（P1，与粗糙度写者同口径）。
     if apply and mw.is_prod_db(db) and not allow_prod:
@@ -1861,16 +1905,56 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
             False, mw.ImportCode.DB_GUARD,
             f"副本库 {db} 需配对副本 vault：--vault-root 不得指向生产 vault（{prod_root}）；"
             "文件只允许复制到副本/沙盒 vault")
-    applied = apply_plan(db, plan, write_root, allow_prod=allow_prod)
+    applied = apply_plan(db, plan, write_root, allow_prod=allow_prod,
+                         file_journal=file_journal)
     if not applied.ok:
         return mw.ImportResult(False, applied.code, applied.message, data={
             "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
             "out_dir": str(work), "vault": vault_note, "verify": applied.data,
+            "file_journal": applied.data.get("file_journal"),
+            "journal_path": _journal_path_text(file_journal),
             "warnings": planned.data.get("warnings")})
+    # journal 收口在 dispatch（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
     return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
         "plan": plan.to_dict(), "verify": applied.data, "out_dir": str(work),
         "vault_file": str(write_root / plan.vault_rel_path), "vault": vault_note,
+        "file_journal": applied.data.get("file_journal"),
+        "journal_path": _journal_path_text(file_journal),
         "warnings": planned.data.get("warnings")})
+
+
+def _journal_path_text(file_journal) -> Optional[str]:
+    """结果 payload 里的 journal 路径（未启用时为 None，不编造）。"""
+    if file_journal is None:
+        return None
+    try:
+        journal = mup_file_journal.as_journal(file_journal)
+    except mup_file_journal.FileJournalError:
+        return None
+    return str(journal.path) if journal is not None else None
+
+
+def _finalize_journal(file_journal) -> Optional[dict]:
+    """成功路径：把 journal 标记 completed（保留审计面，之后不再参与撤销）。
+
+    只在 **CLI 自己派生了 journal** 时调用（见 dispatch）：编排器显式传进来的 journal
+    由编排器统一收口——写者抢着标 completed，后续步骤失败时编排器的级联回滚就撤不掉
+    前面复制进 vault 的 tif 了（那正是 P0-3 要消灭的孤儿）。
+    """
+    if file_journal is None:
+        return None
+    try:
+        journal = mup_file_journal.as_journal(file_journal)
+    except mup_file_journal.FileJournalError as exc:
+        return {"ok": False, "error": "文件 journal 载入失败: %s" % exc}
+    if journal is None:
+        return None
+    try:
+        journal.mark_completed()
+    except (mup_file_journal.FileJournalError, OSError) as exc:
+        return {"ok": False, "error": "文件 journal 标记完成失败: %s" % exc,
+                "journal": str(journal.path)}
+    return {"ok": True, "journal": str(journal.path), "completed": True}
 
 
 # --- CLI --------------------------------------------------------------------
@@ -1913,6 +1997,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb（需人工授权）")
     p.add_argument("--vault-root", help="vault 根（副本库必填且不得指向生产 vault）")
     p.add_argument("--out-dir")
+    p.add_argument("--file-journal",
+                   help="写盘文件 journal 路径（缺省 %s，落在 --out-dir 同目录）；"
+                        "记录本次复制的 vault .tif，校验失败时据此撤销"
+                        % mup_file_journal.DEFAULT_JOURNAL_NAME)
     p.add_argument("--json", action="store_true", help="输出 JSON")
     return p
 
@@ -1985,7 +2073,12 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         terrain_name=(args.terrain_name or tif_path.stem).strip(),
         access_level=args.access_level, owner_id=args.owner_id,
         description=args.description)
-    return run(
+    # P0-3：journal 缺省落在 --out-dir（rollback.sql 同目录）；--mount-stream 零文件写入、
+    # 不落 journal（路径仍回写进 payload 以便编排器统一读取）。
+    journal_path = (Path(args.file_journal) if args.file_journal
+                    else mup_file_journal.default_journal_path(
+                        out_dir or (Path.cwd() / "terrain_import_out")))
+    result = run(
         spec, tif_path, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
         out_dir=out_dir,
         vault_root=Path(args.vault_root) if args.vault_root else None,
@@ -1994,7 +2087,16 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         wkt_file=Path(args.wkt_file) if args.wkt_file else None,
         allow_projection_overwrite=args.allow_projection_overwrite,
         target_epsg=args.target_epsg,
-        mount_site=bool(args.mount_site), case_selector=args.case)
+        mount_site=bool(args.mount_site), case_selector=args.case,
+        file_journal=journal_path)
+    if args.file_journal is None and result.ok:
+        # 只有 CLI 自己派生的 journal 由 CLI 收口（标记 completed，留作审计面）；
+        # 编排器 --file-journal 传进来的那份归编排器，写者越权收口会让后续步骤失败时
+        # 编排器的级联回滚撤不掉已复制进 vault 的 tif。
+        finalized = _finalize_journal(journal_path)
+        if finalized is not None:
+            result.data["file_journal_completed"] = finalized
+    return result
 
 
 if __name__ == "__main__":

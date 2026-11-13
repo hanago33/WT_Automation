@@ -29,6 +29,7 @@ import argparse
 from typing import Dict, List, Any, Optional
 
 import mup_vault_export
+import mup_file_journal
 
 
 def build_residual_gui_flow(
@@ -207,6 +208,7 @@ def run_export_s7(
     db_query_fn=None,
     preserve_names: bool = True,
     diagnostics: Optional[Dict[str, Any]] = None,
+    file_journal=None,
 ) -> Dict[str, Any]:
     """S7 导出直取完整管线：接在综合完成门之后，执行直取落盘、manifest v2 生成及 36 步残余 GUI 流组装。
 
@@ -220,6 +222,7 @@ def run_export_s7(
       db_query_fn: 可选 LocalDB 查询函数注入（无外部 subprocess 依赖）。
       preserve_names: 是否保留源文件名（建议 True）。
       diagnostics: 可选外部诊断容器。
+      file_journal: P0-3 可选；FileJournal 实例或路径（缺省落在 output_dir/files_journal.json）。
 
     返回完整执行报告 dict。
     """
@@ -237,6 +240,14 @@ def run_export_s7(
 
     target_root = os.path.abspath(output_dir)
     os.makedirs(target_root, exist_ok=True)
+
+    # P0-3：导出五件套的写盘 journal。缺省落在交付根目录，便于与 export_manifest.json 对账。
+    # 自己推导出来的 journal 在整条管线成功时收口（mark_completed）；调用方显式传进来的
+    # 可能被更上层的编排共享，收口责任留在编排器，这里不越权标记。
+    owns_journal = file_journal is None
+    journal_path = (file_journal if file_journal is not None
+                    else mup_file_journal.default_journal_path(target_root))
+    file_journal = mup_file_journal.as_journal(journal_path)
 
     # 1. 站点身份解析与 Case GUID 提取
     case_prefix = mup_vault_export.resolve_site_case_id(
@@ -272,6 +283,8 @@ def run_export_s7(
         case_name=case_name,
         db_query_fn=db_query_fn,
         diagnostics=diagnostics,
+        file_journal=file_journal,
+        journal_root=target_root,
     )
 
     # 4. 组装残余 36 步 GUI 流程包
@@ -285,6 +298,14 @@ def run_export_s7(
 
     # 6. 构造返回摘要
     outcome = "succeeded" if manifest.get("overall_status") == "succeeded" else "failed"
+    journal_done = None
+    if outcome == "succeeded" and owns_journal and file_journal is not None:
+        try:
+            file_journal.mark_completed()
+            journal_done = {"ok": True, "journal": str(file_journal.path), "completed": True}
+        except (mup_file_journal.FileJournalError, OSError) as exc:
+            journal_done = {"ok": False, "journal": str(file_journal.path),
+                            "error": "文件 journal 标记完成失败: %s" % exc}
     result = {
         "outcome": outcome,
         "site": site,
@@ -296,6 +317,9 @@ def run_export_s7(
         "export_cases_count": manifest.get("export_cases_count", 0),
         "gap_cases_count": manifest.get("gap_cases_count", 0),
         "copied_count": manifest.get("copied_count", 0),
+        "file_journal": str(file_journal.path) if file_journal is not None else "",
+        "file_journal_rollback": manifest.get("file_journal_rollback"),
+        "file_journal_completed": journal_done,
         "failure_reason": manifest.get("failure_reason", ""),
         "residual_gui_flow_steps": residual_flow.get("totalSteps", 0),
         "diagnostics": diagnostics,
@@ -312,6 +336,10 @@ def main():
     parser.add_argument("--vault-root", default=None, help="MUP Vault 存储根目录")
     parser.add_argument("--dry-run", action="store_true", help="预演模式（不实际复制）")
     parser.add_argument("--generate-flow", default=None, help="导出生成的残余 GUI flow JSON 路径")
+    parser.add_argument("--file-journal", default=None,
+                        help="写盘文件 journal 路径（缺省 <output-dir>/%s）；"
+                             "记录本次拷出的五件套，导出失败时据此撤销"
+                             % mup_file_journal.DEFAULT_JOURNAL_NAME)
 
     args = parser.parse_args()
     try:
@@ -327,6 +355,7 @@ def main():
         vault_root=args.vault_root,
         copy=not args.dry_run,
         diagnostics=diag,
+        file_journal=args.file_journal,
     )
 
     if args.generate_flow:
