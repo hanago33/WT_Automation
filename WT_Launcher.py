@@ -43,6 +43,7 @@ import wt_queue_selfcheck
 import wt_project_workdir_parser
 import mup_input_contract
 import mup_section_readiness
+import mup_sql
 import wt_simple_options
 import wt_mast_config_xml
 import wt_ui_state
@@ -115,6 +116,50 @@ def _completion_gate_module():
     """完成门模块（惰性导入；单测可替换此函数注入脚本化门）。"""
     import mup_completion
     return mup_completion
+
+
+# 综合门 LocalDB 只读探测的统一入口（P1-10）：可执行文件/实例/库名/认证全部走 mup_sql，
+# 不再写死 (localdb)\Meteodyn + MUPLocalDb。失败原因词表：
+#   sqlcmd_missing   —— 未配置 MUP_SQLCMD 且自动发现（PATH / 默认安装路径）也找不到，
+#                      或运行期可执行文件消失（FileNotFoundError/OSError）；
+#   sql_config_error —— MUP_SQLCMD 指向不存在文件、MUP_SQL_USER/MUP_SQL_PASSWORD_FILE
+#                      只设一半、密码文件不可读等 mup_sql 抛出的 RuntimeError；
+#   timeout          —— 子进程超过探测窗口；
+#   exit_code        —— sqlcmd 正常退出但返回码非 0。
+_SIMPLE_DB_TIMEOUT_SECONDS = 5
+
+
+def _simple_run_db_query(sql, column_sep=None, timeout=_SIMPLE_DB_TIMEOUT_SECONDS):
+    """综合门 LocalDB 只读查询的最小执行器（模块级，便于单测与接线层复用）。
+
+    返回 (stdout, error)：error == "" 表示成功；失败时 error 以原因词表 token 开头，
+    后缀带人读上下文。密码只经 SQLCMDPASSWORD 环境变量传递，不出现在 argv 与返回值里。
+    """
+    try:
+        exe = mup_sql.sqlcmd_path()
+    except RuntimeError as exc:
+        # MUP_SQLCMD 显式配置坏了 → 配置错误；未配置且到处找不到 → 缺失。
+        configured = os.environ.get("MUP_SQLCMD", "").strip()
+        return "", "%s: %s" % ("sql_config_error" if configured else "sqlcmd_missing", exc)
+    try:
+        env = mup_sql.subprocess_env()
+        auth_args = mup_sql.auth_args()
+    except RuntimeError as exc:
+        return "", "sql_config_error: %s" % exc
+    cmd = ([exe, "-S", mup_sql.sql_server(), "-d", mup_sql.default_db_name(),
+            "-h", "-1", "-W"]
+           + (["-s", column_sep] if column_sep else [])
+           + auth_args
+           + ["-Q", sql])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    except (FileNotFoundError, OSError) as exc:
+        return "", "sqlcmd_missing: %s" % exc
+    except subprocess.TimeoutExpired:
+        return "", "timeout: sqlcmd not finished within %ss" % timeout
+    if proc.returncode != 0:
+        return "", "exit_code: %s" % proc.returncode
+    return proc.stdout or "", ""
 
 
 def _inject_mast_config_xml_override(flow_path, text_ovr, rc, log_fn=None):
@@ -7266,10 +7311,25 @@ class LauncherApp:
         return mup_case_identity.resolve_case_identity(
             site, vault_root=vault_root, query_case_id=self._simple_query_case_guid)
 
+    def _simple_report_db_error(self, error):
+        """失败原因变化时经 `_simple_gate_log` 记一次，避免每次探测刷屏。
+
+        `error` 为 `_simple_run_db_query` 返回的原因词表 token（非空）；查询恢复成功
+        时传 ""，让下一次失败能重新上报。"""
+        last = getattr(self, "_simple_last_db_error", "")
+        if str(error or "") == last:
+            return
+        self._simple_last_db_error = str(error or "")
+        if not self._simple_last_db_error:
+            return
+        self._simple_gate_log("LocalDB 只读查询失败：%s" % self._simple_last_db_error,
+                              "warning")
+
     def _simple_query_case_guid(self, site):
         """LocalDB 查询 `Sites.Name -> Cases.Id`（仅接线层可 spawn sqlcmd）。
 
-        失败/超时/未装 sqlcmd 一律返回 ""（由 leaf 降级到下一级，不阻塞发送）。
+        失败/超时/未装 sqlcmd 一律返回 ""（由 leaf 降级到下一级，不阻塞发送）；
+        配置类失败经 `_simple_report_db_error` 记一次原因，不当成"查无数据"吞掉。
         站点名来自项目文件夹名，单引号按 SQL 字面量转义（`''`）。
         """
         literal = str(site or "").replace("'", "''")
@@ -7277,15 +7337,11 @@ class LauncherApp:
             return ""
         sql = ("SET NOCOUNT ON; SELECT TOP 1 c.Id FROM Cases c "
                "JOIN Sites s ON c.Parent_Id = s.Id WHERE s.Name = '%s';" % literal)
-        cmd = ["sqlcmd", "-S", "(localdb)\\Meteodyn", "-d", "MUPLocalDb",
-               "-h", "-1", "-W", "-Q", sql]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
+        stdout, error = _simple_run_db_query(sql)
+        self._simple_report_db_error(error)
+        if error:
             return ""
-        if proc.returncode != 0:
-            return ""
-        lines = [line.strip() for line in str(proc.stdout or "").splitlines() if line.strip()]
+        lines = [line.strip() for line in str(stdout or "").splitlines() if line.strip()]
         return lines[-1] if lines else ""
 
     def _simple_query_synthesis_numbers(self, case_prefix):
@@ -7293,7 +7349,8 @@ class LauncherApp:
 
         返回 `[{"n": int, "error": str, "date": str, "hour": str}, ...]`；
         `None` 表示 DB 不可用/查询失败，与“查询成功但没有卡”的 `[]` 严格区分
-        （前者不得用于“全量当新增”）。`date`/`hour` 是**执行记录的时间戳**，
+        （前者不得用于“全量当新增”）。配置类失败经 `_simple_report_db_error`
+        记一次原因。`date`/`hour` 是**执行记录的时间戳**，
         用来判断一条 ErrorCode 是本次运行写下的、还是上一轮的残留。
         """
         literal = str(case_prefix or "").replace("'", "''")
@@ -7311,16 +7368,12 @@ class LauncherApp:
             "ORDER BY o2.Date DESC) o "
             "WHERE co.Parent_Id = '%s' ORDER BY w.SynthesisNumber;" % literal
         )
-        cmd = ["sqlcmd", "-S", "(localdb)\\Meteodyn", "-d", "MUPLocalDb",
-               "-h", "-1", "-W", "-s", "|", "-Q", sql]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if proc.returncode != 0:
+        stdout, error = _simple_run_db_query(sql, column_sep="|")
+        self._simple_report_db_error(error)
+        if error:
             return None
         rows = []
-        for line in str(proc.stdout or "").splitlines():
+        for line in str(stdout or "").splitlines():
             line = line.strip()
             if not line:
                 continue

@@ -446,3 +446,170 @@ def test_cfd_id_discovery_uses_cancellable_gate_sleep(tmp_path):
     app._simple_gate_sleep = _stop
     with pytest.raises(WT_Launcher._SimpleGateCancelled):
         app._simple_wait_new_cfd_ids(vault, {}, time.time(), 1)
+
+
+# ── P1-10：LocalDB 只读查询收归 mup_sql + 失败原因通道 ──
+# 原因词表：sqlcmd_missing / sql_config_error / timeout / exit_code（+ 调用方契约不变）。
+
+_MUP_SQL_ENV_KEYS = ("MUP_SQLCMD", "MUP_SQL_USER", "MUP_SQL_PASSWORD_FILE",
+                     "MUP_LOCALDB_SERVER", "MUP_LOCALDB_NAME")
+
+_CASE_GUID = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+
+
+def _clear_mup_sql_env(monkeypatch):
+    for name in _MUP_SQL_ENV_KEYS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _fake_sqlcmd_file(tmp_path):
+    """假 sqlcmd 可执行文件：mup_sql.sqlcmd_path() 只要求 is_file()，不执行。"""
+    exe = tmp_path / "fake_sqlcmd.exe"
+    exe.write_text("", encoding="utf-8")
+    return str(exe)
+
+
+class _FakeProcResult(object):
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _capture_run(monkeypatch, returncode=0, stdout="", stderr=""):
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return _FakeProcResult(returncode, stdout, stderr)
+
+    monkeypatch.setattr(WT_Launcher.subprocess, "run", fake_run)
+    return captured
+
+
+def test_simple_run_db_query_uses_mup_sql_env_overrides(monkeypatch, tmp_path):
+    """MUP_LOCALDB_SERVER / MUP_LOCALDB_NAME / MUP_SQLCMD 覆盖后，argv 使用覆盖值。"""
+    _clear_mup_sql_env(monkeypatch)
+    fake_exe = _fake_sqlcmd_file(tmp_path)
+    monkeypatch.setenv("MUP_SQLCMD", fake_exe)
+    monkeypatch.setenv("MUP_LOCALDB_SERVER", "10.1.2.3,1433")
+    monkeypatch.setenv("MUP_LOCALDB_NAME", "OtherDb")
+    captured = _capture_run(monkeypatch, stdout="guid-1\n")
+
+    stdout, error = WT_Launcher._simple_run_db_query("SELECT 1;")
+
+    assert (stdout, error) == ("guid-1\n", "")
+    cmd = captured["cmd"]
+    assert cmd[0] == fake_exe, "可执行文件必须来自 mup_sql.sqlcmd_path()"
+    assert cmd[cmd.index("-S") + 1] == "10.1.2.3,1433"
+    assert cmd[cmd.index("-d") + 1] == "OtherDb"
+    assert "-W" in cmd and cmd[-2] == "-Q" and cmd[-1] == "SELECT 1;"
+    assert "env" in captured["kwargs"], "子进程必须显式传 env"
+
+
+def test_simple_query_config_error_keeps_contract_and_logs_once(monkeypatch, tmp_path):
+    """MUP_SQLCMD 指向不存在文件：两个查询返回契约不变（""/None），
+    原因经 _simple_gate_log 记一次；重复探测不刷屏。"""
+    _clear_mup_sql_env(monkeypatch)
+    monkeypatch.setenv("MUP_SQLCMD", str(tmp_path / "no_such_sqlcmd.exe"))
+    monkeypatch.setattr(WT_Launcher.subprocess, "run",
+                        lambda cmd, **kw: pytest.fail("配置坏了不得真正 spawn sqlcmd"))
+    app = object.__new__(WT_Launcher.LauncherApp)
+    app.output_queue = queue.Queue()
+
+    assert app._simple_query_case_guid("DEMO") == ""
+    assert app._simple_query_synthesis_numbers(_CASE_GUID) is None
+
+    logs = _captured_logs(app)
+    assert len(logs) == 1, "同一原因只记一次，避免每次探测刷屏"
+    assert logs[0].startswith("warning|LocalDB 只读查询失败：sql_config_error"), logs
+
+    # 契约不变：继续失败仍返回空，且不重复记日志
+    assert app._simple_query_case_guid("DEMO") == ""
+    assert app._simple_query_synthesis_numbers(_CASE_GUID) is None
+    assert _captured_logs(app) == []
+
+
+def test_simple_run_db_query_sqlcmd_missing_when_autodiscover_fails(monkeypatch):
+    """未配置 MUP_SQLCMD 且自动发现失败 → sqlcmd_missing（区别于 sql_config_error）。"""
+    _clear_mup_sql_env(monkeypatch)
+
+    def _not_found():
+        raise RuntimeError("sqlcmd not found; set MUP_SQLCMD")
+
+    monkeypatch.setattr(WT_Launcher.mup_sql, "sqlcmd_path", _not_found)
+    monkeypatch.setattr(WT_Launcher.subprocess, "run",
+                        lambda cmd, **kw: pytest.fail("无 sqlcmd 不得 spawn"))
+
+    stdout, error = WT_Launcher._simple_run_db_query("SELECT 1;")
+    assert stdout == ""
+    assert error.startswith("sqlcmd_missing:"), error
+
+
+def test_simple_run_db_query_timeout_and_exit_code_reasons(monkeypatch, tmp_path):
+    """timeout / exit_code 两个原因 token 的直接覆盖。"""
+    import subprocess as _subprocess
+
+    _clear_mup_sql_env(monkeypatch)
+    monkeypatch.setenv("MUP_SQLCMD", _fake_sqlcmd_file(tmp_path))
+
+    _capture_run(monkeypatch, returncode=1, stderr="boom")
+    stdout, error = WT_Launcher._simple_run_db_query("SELECT 1;")
+    assert (stdout, error) == ("", "exit_code: 1")
+
+    def fake_timeout(cmd, **kwargs):
+        raise _subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+
+    monkeypatch.setattr(WT_Launcher.subprocess, "run", fake_timeout)
+    stdout, error = WT_Launcher._simple_run_db_query("SELECT 1;")
+    assert stdout == "" and error.startswith("timeout:"), error
+
+    def fake_missing(cmd, **kwargs):
+        raise FileNotFoundError("exe vanished")
+
+    monkeypatch.setattr(WT_Launcher.subprocess, "run", fake_missing)
+    stdout, error = WT_Launcher._simple_run_db_query("SELECT 1;")
+    assert stdout == "" and error.startswith("sqlcmd_missing:"), error
+
+
+def test_simple_query_sql_auth_via_env_vars(monkeypatch, tmp_path):
+    """MUP_SQL_USER + MUP_SQL_PASSWORD_FILE：argv 含 -U，密码只走 SQLCMDPASSWORD env。"""
+    _clear_mup_sql_env(monkeypatch)
+    monkeypatch.setenv("MUP_SQLCMD", _fake_sqlcmd_file(tmp_path))
+    monkeypatch.setenv("MUP_SQL_USER", "mup_user")
+    pwd_file = tmp_path / "sql_pwd.txt"
+    pwd_file.write_text("s3cret!pwd\n", encoding="utf-8")
+    monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+    captured = _capture_run(monkeypatch, stdout=_CASE_GUID + "\n")
+    app = object.__new__(WT_Launcher.LauncherApp)
+    app.output_queue = queue.Queue()
+
+    guid = app._simple_query_case_guid("DEMO")
+
+    assert guid == _CASE_GUID
+    cmd = captured["cmd"]
+    assert "-U" in cmd and cmd[cmd.index("-U") + 1] == "mup_user"
+    assert captured["kwargs"]["env"].get("SQLCMDPASSWORD") == "s3cret!pwd"
+    assert "s3cret!pwd" not in " ".join(str(x) for x in cmd), "密码不得出现在 argv"
+    assert _captured_logs(app) == [], "成功路径不产生失败日志"
+
+
+def test_simple_query_synthesis_numbers_success_rows(monkeypatch, tmp_path):
+    """成功路径回归：| 分列解析形状不变（n/error/date/hour），失败通道保持静默。"""
+    _clear_mup_sql_env(monkeypatch)
+    monkeypatch.setenv("MUP_SQLCMD", _fake_sqlcmd_file(tmp_path))
+    captured = _capture_run(
+        monkeypatch, stdout="1|||\n2|E01|2026-01-02 03:04:05.000|08\n")
+    app = object.__new__(WT_Launcher.LauncherApp)
+    app.output_queue = queue.Queue()
+
+    rows = app._simple_query_synthesis_numbers(_CASE_GUID)
+
+    assert rows == [
+        {"n": 1, "error": "", "date": "", "hour": ""},
+        {"n": 2, "error": "E01", "date": "2026-01-02 03:04:05.000", "hour": "08"},
+    ]
+    cmd = captured["cmd"]
+    assert "-s" in cmd and cmd[cmd.index("-s") + 1] == "|", "综合号查询保持 | 分列"
+    assert _captured_logs(app) == []

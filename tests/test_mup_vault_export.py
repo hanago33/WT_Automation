@@ -701,3 +701,118 @@ def test_real_demo_vault_export_s7_observed(tmp_path):
         assert forbidden_word not in low_text, f"manifest 泄露了敏感路径: {forbidden_word}"
 
 
+
+
+# ── P1-10：_default_db_query_cases 收归 mup_sql（可执行/实例/库名/认证可覆盖）──
+
+_MUP_SQL_ENV_KEYS = ("MUP_SQLCMD", "MUP_SQL_USER", "MUP_SQL_PASSWORD_FILE",
+                     "MUP_LOCALDB_SERVER", "MUP_LOCALDB_NAME")
+
+
+def _clear_mup_sql_env(monkeypatch):
+    for name in _MUP_SQL_ENV_KEYS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _fake_sqlcmd_file(tmp_path):
+    """假 sqlcmd 可执行文件：mup_sql.sqlcmd_path() 只要求 is_file()，不执行。"""
+    exe = tmp_path / "fake_sqlcmd.exe"
+    exe.write_text("", encoding="utf-8")
+    return str(exe)
+
+
+class _FakeProcResult(object):
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_default_db_query_cases_uses_mup_sql_env_overrides(monkeypatch, tmp_path):
+    """MUP_LOCALDB_SERVER / MUP_LOCALDB_NAME 覆盖后，argv 必须使用覆盖值；
+    -v 变量绑定与 -b fail-closed 保持原形状。"""
+    _clear_mup_sql_env(monkeypatch)
+    fake_exe = _fake_sqlcmd_file(tmp_path)
+    monkeypatch.setenv("MUP_SQLCMD", fake_exe)
+    monkeypatch.setenv("MUP_LOCALDB_SERVER", "(localdb)\\OtherInstance")
+    monkeypatch.setenv("MUP_LOCALDB_NAME", "OtherDb")
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return _FakeProcResult(returncode=0,
+                               stdout="ea368c7f-9810-487d-be4c-bbcc9339c83e DEMO\n")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    diag = {}
+    cases = mup_vault_export._default_db_query_cases("DEMO", diagnostics=diag)
+
+    assert cases == [{"id": "ea368c7f-9810-487d-be4c-bbcc9339c83e", "name": "DEMO"}]
+    assert diag["db_cases_found"] == 1
+    cmd = captured["cmd"]
+    assert cmd[0] == fake_exe, "可执行文件必须来自 mup_sql.sqlcmd_path()"
+    assert cmd[cmd.index("-S") + 1] == "(localdb)\\OtherInstance"
+    assert cmd[cmd.index("-d") + 1] == "OtherDb"
+    assert "-b" in cmd, "fail-closed 语义不得丢"
+    assert "-v" in cmd and "site_name=DEMO" in cmd, "-v 变量绑定不得退回字符串拼接"
+    assert "kwargs" in captured and "env" in captured["kwargs"], "子进程必须显式传 env"
+
+
+def test_default_db_query_cases_bad_mup_sqlcmd_is_config_error(monkeypatch, tmp_path):
+    """MUP_SQLCMD 指向不存在文件 → db_error 以 sql_config_error 开头，返回 []。"""
+    _clear_mup_sql_env(monkeypatch)
+    monkeypatch.setenv("MUP_SQLCMD", str(tmp_path / "no_such_sqlcmd.exe"))
+    monkeypatch.setattr("subprocess.run",
+                        lambda cmd, **kw: pytest.fail("配置坏了不得真正 spawn sqlcmd"))
+
+    diag = {}
+    cases = mup_vault_export._default_db_query_cases("DEMO", diagnostics=diag)
+    assert cases == []
+    assert diag["db_error"].startswith("sql_config_error"), diag
+    assert "no_such_sqlcmd.exe" in diag["db_error"], "原因里应带路径便于现场排查"
+
+
+def test_default_db_query_cases_sql_auth_via_env_vars(monkeypatch, tmp_path):
+    """MUP_SQL_USER + MUP_SQL_PASSWORD_FILE：argv 含 -U，SQLCMDPASSWORD 只在 env，
+    密码不得出现在 argv。"""
+    _clear_mup_sql_env(monkeypatch)
+    monkeypatch.setenv("MUP_SQLCMD", _fake_sqlcmd_file(tmp_path))
+    monkeypatch.setenv("MUP_SQL_USER", "mup_user")
+    pwd_file = tmp_path / "sql_pwd.txt"
+    pwd_file.write_text("s3cret!pwd\nsecond line ignored\n", encoding="utf-8")
+    monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return _FakeProcResult(returncode=0,
+                               stdout="ea368c7f-9810-487d-be4c-bbcc9339c83e DEMO\n")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    diag = {}
+    cases = mup_vault_export._default_db_query_cases("DEMO", diagnostics=diag)
+    assert len(cases) == 1
+    cmd = captured["cmd"]
+    assert "-U" in cmd and cmd[cmd.index("-U") + 1] == "mup_user"
+    env = captured["kwargs"]["env"]
+    assert env.get("SQLCMDPASSWORD") == "s3cret!pwd", "密码必须经 SQLCMDPASSWORD 传给子进程"
+    assert "s3cret!pwd" not in " ".join(cmd), "密码不得出现在 argv"
+    assert "s3cret!pwd" not in json.dumps(diag), "密码不得泄进 diagnostics"
+
+
+def test_default_db_query_cases_half_auth_is_config_error(monkeypatch, tmp_path):
+    """只设 MUP_SQL_USER 不设 MUP_SQL_PASSWORD_FILE → sql_config_error，不 spawn。"""
+    _clear_mup_sql_env(monkeypatch)
+    monkeypatch.setenv("MUP_SQLCMD", _fake_sqlcmd_file(tmp_path))
+    monkeypatch.setenv("MUP_SQL_USER", "mup_user")
+    monkeypatch.setattr("subprocess.run",
+                        lambda cmd, **kw: pytest.fail("认证配置不完整不得 spawn"))
+
+    diag = {}
+    cases = mup_vault_export._default_db_query_cases("DEMO", diagnostics=diag)
+    assert cases == []
+    assert diag["db_error"].startswith("sql_config_error"), diag

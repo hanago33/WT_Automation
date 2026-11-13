@@ -55,6 +55,7 @@ except ImportError:
 
 import mup_paths
 import mup_file_journal
+import mup_sql
 from mup_completion import is_result_for as _is_result_for
 
 # ── vault 根解析（与 mup_data_files/mup_assets 共用同一 owner：mup_paths）──────
@@ -583,11 +584,16 @@ def build_export_manifest(param_table=None, site=None, case_prefix=None, mapping
 
 # ── 站点身份与 Case GUID 解析（EXPORT-BYPASS 核心映射）──────────────────
 def _default_db_query_cases(site_name, case_name=None, diagnostics=None):
-    """通过参数化 sqlcmd 只读查询 MUPLocalDb Cases 表。
+    """通过参数化 sqlcmd 只读查询 LocalDB Cases 表。
 
     防注入：过滤控制字符、单引号转义，并使用 sqlcmd -v 变量绑定；
     明确排序：ORDER BY c.Name ASC, c.Id ASC；
-    失败原因全记录进 diagnostics，绝不以 except pass 吞掉造成静默零匹配。
+    可执行文件/实例/库名/认证统一走 mup_sql（MUP_SQLCMD / MUP_LOCALDB_SERVER /
+    MUP_LOCALDB_NAME / MUP_SQL_USER / MUP_SQL_PASSWORD_FILE 可覆盖），
+    密码只经 SQLCMDPASSWORD 环境变量传递，不进 argv。
+    失败原因全记录进 diagnostics，绝不以 except pass 吞掉造成静默零匹配；
+    mup_sql 配置错误（MUP_SQLCMD 指向不存在文件、认证只设一半、密码文件不可读）
+    单独记为 `sql_config_error: <原因>`，不得与"查无数据"混同。
     """
     if diagnostics is None:
         diagnostics = {}
@@ -596,9 +602,12 @@ def _default_db_query_cases(site_name, case_name=None, diagnostics=None):
         return []
 
     s = str(site_name).strip()
-    sqlcmd_path = shutil.which("sqlcmd")
-    if not sqlcmd_path:
-        diagnostics["db_error"] = "sqlcmd_not_found: SQLCMD.EXE not found on system PATH"
+    try:
+        sqlcmd_path = mup_sql.sqlcmd_path()
+    except RuntimeError as exc:
+        configured = os.environ.get("MUP_SQLCMD", "").strip()
+        diagnostics["db_error"] = "%s: %s" % (
+            "sql_config_error" if configured else "sqlcmd_missing", exc)
         return []
 
     safe_site = s.replace("'", "''")
@@ -611,8 +620,8 @@ def _default_db_query_cases(site_name, case_name=None, diagnostics=None):
     sql = "SET NOCOUNT ON; SELECT c.Id, c.Name FROM Cases c JOIN Sites s ON c.Parent_Id = s.Id %s ORDER BY c.Name ASC, c.Id ASC;" % where_clause
     cmd = [
         sqlcmd_path,
-        "-S", "(localdb)\\Meteodyn",
-        "-d", "MUPLocalDb",
+        "-S", mup_sql.sql_server(),
+        "-d", mup_sql.default_db_name(),
         "-h", "-1",
         "-W",
         "-b",
@@ -623,8 +632,16 @@ def _default_db_query_cases(site_name, case_name=None, diagnostics=None):
     cmd.extend(["-Q", sql])
 
     try:
+        auth_args = mup_sql.auth_args()
+        env = mup_sql.subprocess_env()
+    except RuntimeError as exc:
+        diagnostics["db_error"] = "sql_config_error: %s" % exc
+        return []
+
+    cmd.extend(auth_args)
+    try:
         import subprocess
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env)
         if p.returncode != 0:
             diagnostics["db_error"] = "sqlcmd_exit_nonzero: code=%d, stderr=%s" % (p.returncode, p.stderr.strip())
             return []
@@ -652,7 +669,7 @@ def resolve_site_case_id(site, vault_root=None, case_name=None, db_query_fn=None
     1. 若可 import mup_case_identity，消费其标准接口；
     2. 若已是 36 位标准 GUID 字符串，直接返回；
     3. 若 vault 目录下存在以 {site}_ 开头的文件（如 mock 模式），保留 site；
-    4. 查询 LocalDB (localdb)\\Meteodyn (MUPLocalDb)：
+    4. 查询 LocalDB（实例/库名由 mup_sql 统一解析，可经 MUP_LOCALDB_SERVER/NAME 覆盖）：
        - 支持 db_query_fn 依赖注入；
        - 参数化 SQL 变量绑定，彻底避免拼串注入；
        - SELECT c.Id, c.Name ... ORDER BY c.Name ASC, c.Id ASC；
