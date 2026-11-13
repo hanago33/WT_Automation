@@ -294,7 +294,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `element-climatology` | str | | 每测风塔用哪份气象：`塔=气象 名\|Id`（参考塔可省略）；配置多塔而未给全时写者 fail-closed |
 | `element-height` | str | | 每测风塔选哪个气象高度（米）：`塔=高度`；该气象恰 1 个高度才可省 |
 | `element-use-turbulence` | str | | 每塔显式覆盖 UseTurbulence：`塔=true\|false`（文本原样转发，写者解释） |
-| `temporal-elements` | str | | 参与时序合成的塔：`塔1;塔2`；仅 `--compute-temporal` 打开时有意义 |
+| `temporal-elements` | str | | 参与时序合成的塔：`塔1;塔2`；仅 `--compute-temporal` 打开时有意义；选择**必须包含参考塔**，否则写者 fail-closed（问答第03期问题3） |
 | `extreme-wind-ignore-dirs` | str | | 极风忽略方向（度，逗号/分号分隔，如 `22.5,45`）；仅在有效 `Global_ComputeExtremeWind=1` 时写入；留空 = 不忽略（0 行是合法状态） |
 | `weighting-zone-name` | str | | 信任系数/权重区组名（一期单组）；与下面两列**必须同时给**（缺一由写者 INPUT 拒绝） |
 | `weighting-zone-weights` | str | | 信任系数权重 `塔=权重`，逗号/分号分隔（如 `M1=1,M2=0`）；重复/非数值/负值归写者判 |

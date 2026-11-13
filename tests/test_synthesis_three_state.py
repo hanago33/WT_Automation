@@ -294,6 +294,20 @@ class TestThreeStateCloneInheritance(unittest.TestCase):
         cc_vals = _get_insert_values(plan.sql, "WRAAnalysisClimatologyConfiguration")
         self.assertEqual(cc_vals["UseTurbulence"], "1")
 
+    def test_clone_explicit_true_null_height_saved_by_flag_height(self):
+        """clone 显式 true + 源 SelectedHeight=NULL + --height 80 + 有 TI -> 计划成功
+        （钉住 --height 可救 NULL 高度，硬门按覆盖后的有效高度查 TI）。"""
+        exp = _build_clone_expectations(
+            cc_row=[SRC_CC, "5", "0", "NULL", "0.1", "CLIM-1", "EL-1"],
+            ti_rows=[["1"]])
+        with ReadChannels(exp):
+            plan = si.build_plan(
+                si.SynthesisSpec(site="DEMO", clone_from="综合1", use_turbulence=True,
+                                 height=80.0), DB_OK).data["plan_obj"]
+        cc_vals = _get_insert_values(plan.sql, "WRAAnalysisClimatologyConfiguration")
+        self.assertEqual(cc_vals["UseTurbulence"], "1")
+        self.assertEqual(float(cc_vals["SelectedHeight"]), 80.0)
+
     def test_clone_inherits_profiles_and_curtailment_when_unspecified(self):
         """逐字段：compute_profiles / compute_curtailment 未指定时继承源值（1）。"""
         src_params = _custom_parameters_row(

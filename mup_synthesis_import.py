@@ -2140,6 +2140,28 @@ def _read_wtt_rows_result(db: str, source_id: str) -> tuple[Optional[list[list[s
             "读取克隆源 WRAWTType 失败（fail-closed，未写库）: %s" % exc)
 
 
+def _has_ti_tisd(db: str, clim_id: str, height: float) -> bool:
+    """该气象该高度是否导入了 TI/TISD（ClimatologyHeight_Id 关联）。
+
+    seed（自动判定 + 显式 true 硬门）与 clone（显式覆盖硬门）共用同一条 SQL，
+    避免两份文本漂移。用户口径：UseTurbulence 由「该气象是否导入 TI/TISD」决定
+    —— 导入了才用。作为自动判定时这是**启发式默认值，不是 GUI 语义的复刻**：
+    2026-11-12 的 36 库只读取证里，「UseTurbulence=1 但无 TI/TISD」0 例（正分支
+    无反例），但「=0 且有 TI/TISD」有 16 例（同一气象同一高度 0/1 并存），对这些
+    历史状态本判定会写 1。要复刻它们用 --element-use-turbulence <塔>=false；详见
+    docs/09-规范与手册/综合写者三态与多塔.md §3.2.1。
+    """
+    rows = _rows(db, (
+        "SELECT COUNT(*) FROM dbo.ClimatologyHeights h "
+        "WHERE h.Climatology_Id=" + _lit(clim_id) +
+        " AND ABS(h.Meter - " + _num(height) + ") < 0.001 AND ("
+        "EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulences t "
+        "WHERE t.ClimatologyHeight_Id=h.Id) OR "
+        "EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulenceStandardDeviations d "
+        "WHERE d.ClimatologyHeight_Id=h.Id));"))
+    return int(rows[0][0]) > 0
+
+
 def _guard_wtt_subtree(db: str, row: list[str]) -> Optional[mw.ImportResult]:
     """P2-4：NULL 与「引用行不存在」分别归 INPUT / PRECONDITION，源快照不完整即停。"""
     _old_id, _is_rews, _ver, _ver_len, _name, _name_len, _lib, *rest = row
@@ -2590,43 +2612,10 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         if err:
             return err
         lit["Id"] = _lit(new_cc_ids[src_cc])
-        # 显式 --use-turbulence 1 的 TI/TISD 硬门（问答第10期）：克隆路径只校验**显式
-        # 覆盖**，纯继承源对象不动（源状态是权威，不重新解释）。校验放在任何 INSERT
-        # 之前；TI 查询按源行 Climatology_Id + 有效高度走与 seed 相同的表。
-        if (src_cc == src_ref_cc_id and spec.use_turbulence is True):
-            src_clim_id = _text_from_literal(lit.get("Climatology_Id", ""))
-            if not src_clim_id:
-                return mw.ImportResult(
-                    False, mw.ImportCode.INPUT,
-                    f"克隆源 {source['name']} 的参考气象配置行 {src_cc} 的 Climatology_Id "
-                    "为 NULL，无法校验 UseTurbulence=1 所需的 TI/TISD（fail-closed，未写库）")
-            src_height = _float_token(lit.get("SelectedHeight"))
-            if src_height is None:
-                return mw.ImportResult(
-                    False, mw.ImportCode.INPUT,
-                    f"克隆源 {source['name']} 的参考气象配置行 {src_cc} 的 SelectedHeight "
-                    "为 NULL，无法校验 UseTurbulence=1 所需的 TI/TISD；可用 --height 显式给值"
-                    "（fail-closed，未写库）")
-            ti_rows = _rows(db, (
-                "SELECT COUNT(*) FROM dbo.ClimatologyHeights h "
-                "WHERE h.Climatology_Id=" + _lit(src_clim_id) +
-                " AND ABS(h.Meter - " + _num(src_height) + ") < 0.001 AND ("
-                "EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulences t "
-                "WHERE t.ClimatologyHeight_Id=h.Id) OR "
-                "EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulenceStandardDeviations d "
-                "WHERE d.ClimatologyHeight_Id=h.Id));"))
-            if not (int(ti_rows[0][0]) > 0):
-                return mw.ImportResult(
-                    False, mw.ImportCode.INPUT,
-                    f"克隆源 {source['name']} 的参考气象 {src_clim_id} 在高度 {src_height}m "
-                    "没有导入湍流强度 TI/TISD（ClimatologyTurbulences / "
-                    "ClimatologyTurbulenceStandardDeviations 均无行），显式 --use-turbulence 1 "
-                    "不能落库。厂商口径（问答第10期）：综合计算的设置里没有湍流强度矩阵就不能"
-                    "勾选使用湍流数据。修复方向：先给源气象导入 TI/TISD，或去掉 "
-                    "--use-turbulence 覆盖（继承源值）。（fail-closed，未写库）")
         # P2-4：源行关键列为 NULL 时不能静默克隆 NULL（新综合会变成不可用对象，
         # 而写后校验的 NULL==NULL 还会通过）。只守两处具名缺口：
         #   ① 任意塔行的 Climatology_Id；② 参考塔行的 SelectedHeight。
+        # （放显式 --use-turbulence 1 硬门之前：源数据不完整的报错优先出现。）
         if str(lit.get("Climatology_Id", "")).strip().upper() == "NULL":
             return mw.ImportResult(
                 False, mw.ImportCode.INPUT,
@@ -2644,6 +2633,38 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     assert ref_cc_lit is not None
     effective_use_turbulence = _bool_token(ref_cc_lit["UseTurbulence"])
     effective_height = _float_token(ref_cc_lit.get("SelectedHeight"))
+
+    # 显式 --use-turbulence 1 的 TI/TISD 硬门（问答第10期）：克隆路径只校验**显式
+    # 覆盖**，纯继承源对象不动（源状态是权威，不重新解释）。放在 P2-4 NULL 守卫
+    # 之后（两者都先于任何 INSERT，源数据不完整的报错优先出现）；TI 查询复用
+    # 模块级 _has_ti_tisd，与 seed 同一条 SQL。
+    if spec.use_turbulence is True:
+        raw_clim = _text_from_literal(ref_cc_lit.get("Climatology_Id", ""))
+        if raw_clim is None:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的参考气象配置行 {src_ref_cc_id} 的 Climatology_Id "
+                "为 NULL，无法校验 UseTurbulence=1 所需的 TI/TISD（fail-closed，未写库）")
+        if not raw_clim:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的参考气象配置行 {src_ref_cc_id} 的 Climatology_Id "
+                "为空/无法还原，无法校验 UseTurbulence=1 所需的 TI/TISD（fail-closed，未写库）")
+        if effective_height is None:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的参考气象配置行 {src_ref_cc_id} 的 SelectedHeight "
+                "为 NULL，无法校验 UseTurbulence=1 所需的 TI/TISD；可用 --height 显式给值"
+                "（fail-closed，未写库）")
+        if not _has_ti_tisd(db, raw_clim, effective_height):
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 的参考气象 {raw_clim} 在高度 {effective_height}m "
+                "没有导入湍流强度 TI/TISD（ClimatologyTurbulences / "
+                "ClimatologyTurbulenceStandardDeviations 均无行），显式 --use-turbulence 1 "
+                "不能落库。厂商口径（问答第10期）：综合计算的设置里没有湍流强度矩阵就不能"
+                "勾选使用湍流数据。修复方向：去掉 --use-turbulence 覆盖（继承源值），"
+                "或先给源气象导入 TI/TISD 再克隆。（fail-closed，未写库）")
 
     # 时序链接行（P2-1）：**temporal 用哪些塔由源对象的显式选择决定**——用户口径是
     # 「计算时序时人为指定参考塔（代表性最好的塔）」或「选时序完全重合的塔」，克隆时
@@ -3348,24 +3369,8 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         return heights
 
     def _has_turbulence(clim_id: str, height: float) -> bool:
-        """该气象该高度是否导入了 TI/TISD（ClimatologyHeight_Id 关联）。
-
-        用户口径：UseTurbulence 由「该气象是否导入 TI/TISD」决定 —— 导入了才用。
-        这是**启发式默认值，不是 GUI 语义的复刻**：2026-11-12 的 36 库只读取证里，
-        「UseTurbulence=1 但无 TI/TISD」0 例（正分支无反例），但「=0 且有 TI/TISD」
-        有 16 例（同一气象同一高度 0/1 并存），对这些历史状态本判定会写 1。
-        要复刻它们用 --element-use-turbulence <塔>=false；详见
-        docs/09-规范与手册/综合写者三态与多塔.md §3.2.1。
-        """
-        rows = _rows(db, (
-            "SELECT COUNT(*) FROM dbo.ClimatologyHeights h "
-            "WHERE h.Climatology_Id=" + _lit(clim_id) +
-            " AND ABS(h.Meter - " + _num(height) + ") < 0.001 AND ("
-            "EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulences t "
-            "WHERE t.ClimatologyHeight_Id=h.Id) OR "
-            "EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulenceStandardDeviations d "
-            "WHERE d.ClimatologyHeight_Id=h.Id));"))
-        return int(rows[0][0]) > 0
+        """该气象该高度是否导入了 TI/TISD（模块级 `_has_ti_tisd` 的 seed 闭包薄封装）。"""
+        return _has_ti_tisd(db, clim_id, height)
 
     climato_rows: list[dict] = []
     for element in tower_elements:
@@ -3414,14 +3419,19 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         else:
             use_turbulence = False
         if explicit_true and not _has_turbulence(clim_id, height):
+            # 关闭选项按触发通道给：参考行 scalar 胜出时（优先级最高，压过按塔值）
+            # 只提 --use-turbulence 0；按塔 map 胜出时只提该塔的 --element-use-turbulence。
+            if is_ref and spec.use_turbulence is not None:
+                off_hint = "--use-turbulence 0（参考行 scalar 优先于按塔值）"
+            else:
+                off_hint = f"--element-use-turbulence {element['label']}=false"
             raise PreconditionError(
                 f"测风塔 {element['label']} 显式要求 UseTurbulence=1，但气象 {clim_name} "
                 f"在高度 {height}m 没有导入湍流强度 TI/TISD（ClimatologyTurbulences / "
                 "ClimatologyTurbulenceStandardDeviations 均无行）。厂商口径（问答第10期）："
                 "综合计算的设置里没有湍流强度矩阵就不能勾选使用湍流数据。两个修复方向："
                 "① 先用 mup_weather_import.py 导入该气象该高度的 TI/TISD；"
-                "② 或显式关闭（--use-turbulence 0 / --element-use-turbulence "
-                f"{element['label']}=false）。（fail-closed，未写库）")
+                f"② 或显式关闭（{off_hint}）。（fail-closed，未写库）")
         keys = key_map.get(element["element_id"]) or []
         if len(keys) != 1:
             raise PreconditionError(
@@ -3741,13 +3751,20 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         if ref_row["element_id"] not in selected_ids:
             names = ", ".join(f"{r['element_label']}({r['element_id']})" for r in selected)
             ref_label = ref_row["element_label"]
+            # 气象归因按参考塔的映射方式措辞：参考塔被 --element-climatology 显式映射时
+            # 说「映射的气象」，只有沿 --reference-climatology 继承时才归因到它。
+            if ref_element["element_id"] in clim_map:
+                clim_attr = f"--element-climatology 给它映射的气象 {ref_row['climatology_name']}"
+            else:
+                clim_attr = f"--reference-climatology 指向它的气象 {ref_row['climatology_name']}"
             raise LookupError(
                 f"temporal 参与塔必须包含参考塔 {ref_label}"
-                f"({ref_row['element_id']})：--reference-climatology 指向它的气象 "
-                f"{ref_row['climatology_name']}，但 --temporal-element 只选了 {names}。"
+                f"({ref_row['element_id']})：{clim_attr}，但 --temporal-element 只选了 {names}。"
                 "厂商口径（问答第03期问题3）：第一座塔默认参与时序合成。两个修复方向："
-                f"① 把 {ref_label} 加进 --temporal-element；② 或把 --reference-climatology "
-                "改到选中塔的气象，使参考塔与选择一致。（fail-closed，未写库）")
+                f"① 把 {ref_label} 加进 --temporal-element；② 或用 --reference-element "
+                "把参考塔改为已选中的塔，并相应调整 --element-climatology / "
+                "--reference-climatology 使其一致（只改 --reference-climatology 无效，"
+                "参考塔由 --reference-element / 映射省略规则决定）。（fail-closed，未写库）")
         temporal_rows = selected
         for row in temporal_rows:
             stmts.append(_insert("WRAAnalysis_TemporalClimatology", {

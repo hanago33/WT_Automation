@@ -325,6 +325,36 @@ class TestSeedMultiMastPlan(unittest.TestCase):
                        and CLIM_M1 in c]
         self.assertEqual(m1_ti_calls, [])
 
+    def test_scalar_false_beats_reference_map_true(self):
+        """交叉优先级：scalar=False 胜出参考塔 map=true，写 0 且硬门不拦（无 TI）。"""
+        db = TwoMastSeedDb(ti={"M1": False, "M2": False})
+        spec = two_mast_spec(use_turbulence=False,
+                             element_use_turbulence=["M1=true"])
+        result, _ = build_two_mast(spec, db=db)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
+
+    def test_scalar_true_beats_reference_map_false_without_ti(self):
+        """交叉优先级：scalar=True 胜出参考塔 map=false，无 TI 时仍硬门拒绝。"""
+        db = TwoMastSeedDb(ti={"M1": False, "M2": False})
+        spec = two_mast_spec(use_turbulence=True,
+                             element_use_turbulence=["M1=false"])
+        result, _ = build_two_mast(spec, db=db)
+        self.assertFalse(result.ok)
+        self.assertIn("显式要求 UseTurbulence=1", result.message)
+        self.assertIn("--use-turbulence 0", result.message)   # scalar 通道的关闭选项
+
+    def test_scalar_true_beats_reference_map_false_with_ti(self):
+        """同条件 TI 存在 -> scalar 胜出写 1。"""
+        db = TwoMastSeedDb(ti={"M1": True, "M2": False})
+        spec = two_mast_spec(use_turbulence=True,
+                             element_use_turbulence=["M1=false"])
+        result, _ = build_two_mast(spec, db=db)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "1")
+
     def test_multi_height_without_element_height_fails_closed(self):
         db = TwoMastSeedDb(heights={"M1": ["80.0"], "M2": ["100.0", "125.0"]})
         result, _ = build_two_mast(db=db)
