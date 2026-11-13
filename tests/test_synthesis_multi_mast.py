@@ -24,7 +24,7 @@ import mup_weather_import as mw
 from tests.test_synthesis_import import (
     DB_OK, SITE_ID, CASE_ID, CFG_ID, SRC_A, SRC_CO, SRC_LP, EWR_GUID,
     ReadChannels, _sized_row, _wtt_rows, _default_wtt_values, _wtt_guard_rules,
-    _schema_rows, _split_top,
+    _schema_rows, _split_top, _add_ignore_dir_rule, _add_source_ignore_dir_rule,
 )
 from tests.test_synthesis_three_state import _custom_parameters_row
 
@@ -62,6 +62,8 @@ def _multi_mast_expectations(link_rows=None, cc_rows=None, param_row=None,
         ("WHERE t.name=N'WRAAnalysis_ClimatologyConfiguration'", _schema_rows(si.T_LINK_CLIMATO)),
         ("WHERE t.name=N'WRAAnalysis_TemporalClimatology'", _schema_rows(si.T_LINK_TEMPORAL)),
         ("WHERE t.name=N'WRAAnalysis_CFDs'", _schema_rows(si.T_LINK_CFD)),
+        ("WHERE t.name=N'WRAAnalysis_ExtremeWindIgnoredDirections'",
+         _schema_rows(si.T_LINK_IGNORED_DIRECTIONS)),
         ("WHERE t.name=N'WRAAnalysisElements'", _schema_rows(si.T_ELEMENTS)),
         ("WHERE t.name=N'WRAAnalysisComputationPointConfidenceMethod'", _schema_rows(si.T_CPM)),
         ("WHERE t.name=N'WRAAnalysisLargeParkConfiguration'", _schema_rows(si.T_LARGE_PARK)),
@@ -110,7 +112,8 @@ def _multi_mast_expectations(link_rows=None, cc_rows=None, param_row=None,
     if temporal_rows is not None:
         rules.append(("FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=",
                       temporal_rows))
-    return rules + _wtt_guard_rules() * 2
+    return _add_source_ignore_dir_rule(
+        _add_ignore_dir_rule(rules + _wtt_guard_rules() * 2))
 
 
 def _inserts(sql: str, table: str) -> list[dict[str, str]]:
@@ -345,6 +348,8 @@ class TestMultiMastVerify(unittest.TestCase):
         rules = [
             ("COUNT(*) FROM dbo.ComputationObject WHERE Id=", [counts]),
             ("SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=", [["1"]]),
+            ("SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections WHERE",
+             [[i] for i in getattr(plan, "extreme_wind_ignore_cfd_ids", [])]),
             ("AND WindTurbineType_Id NOT IN (SELECT Id FROM dbo.WRAWTType", [["0"]]),
             ("EXCEPT SELECT Name, Version, WindTurbineTypeId",
              [[str(plan.wt_type_count), str(plan.wt_type_count), "0",

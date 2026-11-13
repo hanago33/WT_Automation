@@ -52,6 +52,33 @@ def _fake_rows(expectations):
     return fake
 
 
+def _verify_ignore_dir_rows(expected_ids):
+    return [[i] for i in expected_ids]
+
+
+def _append_ignore_dir_rules(rules, expected_ids=None):
+    """Keep legacy verify fakes working with the new exact-set read."""
+    rules.append(("SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections",
+                  _verify_ignore_dir_rows(expected_ids or [])))
+    return rules
+
+
+def _add_ignore_dir_rule(exp, expected_ids=None):
+    """Append the ignored-direction read to an already-built expectation list."""
+    exp = list(exp)
+    exp.append(("SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections WHERE",
+                _verify_ignore_dir_rows(expected_ids or [])))
+    return exp
+
+
+def _add_source_ignore_dir_rule(exp, ignored_ids=None):
+    """Clone build reads the source ignored rows before deciding what to copy."""
+    exp = list(exp)
+    exp.append(("FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections d LEFT JOIN",
+                [[i, "1"] for i in (ignored_ids or [])]))
+    return exp
+
+
 def _schema_rows(schema):
     return [[col, "nvarchar"] for col in schema]
 
@@ -492,9 +519,93 @@ def _mock_parameters_row():
     return [vals[c] for c in si.T_PARAMETERS]
 
 
+class TestExtremeWindIgnoreDirs(unittest.TestCase):
+    """P1-5：方向解析与 22.5° 标签 → CFD.Direction 的解析（纯函数，不触库）。"""
+
+    def test_parse_accepts_separators_integers_and_dedupes_in_input_order(self):
+        issues = []
+        got = si._parse_ignore_dirs("22;22.0,45,22.5", issues)
+        self.assertEqual(got, [22.0, 45.0, 22.5])
+        self.assertEqual(issues, [])
+
+    def test_parse_accepts_zero_and_three_sixty(self):
+        issues = []
+        self.assertEqual(si._parse_ignore_dirs("0,360", issues), [0.0, 360.0])
+        self.assertEqual(issues, [])
+
+    def test_parse_rejects_out_of_range_and_non_numeric_with_raw_value(self):
+        issues = []
+        got = si._parse_ignore_dirs(["361,-1,abc,nan,inf"], issues)
+        self.assertEqual(got, [])
+        self.assertEqual(len(issues), 5)
+        joined = " ".join(i.message for i in issues)
+        for raw in ("'361'", "'-1'", "'abc'", "'nan'", "'inf'"):
+            self.assertIn(raw, joined)
+        self.assertTrue(all(i.code == mw.ImportCode.INPUT for i in issues))
+
+    def test_resolve_maps_half_step_labels_to_integer_directions(self):
+        rows = [["CFO1", "22", "2"], ["CFO2", "45", "2"], ["CFO3", "337", "2"]]
+        self.assertEqual(si._resolve_ignore_dirs([22.5, 45, 337.5], rows),
+                         ["CFO1", "CFO2", "CFO3"])
+        # 22 与 22.5 命中同一行：按 CFD_Id 去重，不重复写复合主键
+        self.assertEqual(si._resolve_ignore_dirs([22, 22.5], rows), ["CFO1"])
+
+    def test_resolve_rejects_no_match_and_lists_available_directions(self):
+        rows = [["CFO1", "22", "2"], ["CFO2", "45", "2"]]
+        with self.assertRaises(LookupError) as ctx:
+            si._resolve_ignore_dirs([90], rows)
+        message = str(ctx.exception)
+        self.assertIn("命中 0 个候选", message)
+        self.assertIn("可用方向: 22, 45", message)
+        self.assertIn("未写库", message)
+
+    def test_resolve_rejects_multiple_candidates(self):
+        rows = [["CFO1", "22", "2"], ["CFO1B", "22", "2"]]
+        with self.assertRaises(LookupError) as ctx:
+            si._resolve_ignore_dirs([22.5], rows)
+        self.assertIn("命中 2 个候选", str(ctx.exception))
+
+    def test_resolve_rejects_non_half_fraction_without_floor_guessing(self):
+        """22.6 不是 GUI 扇区标签，也不等于库内整数方向：不能 floor 成 22。"""
+        rows = [["CFO1", "22", "2"]]
+        with self.assertRaises(LookupError) as ctx:
+            si._resolve_ignore_dirs([22.6], rows)
+        self.assertIn("22.6", str(ctx.exception))
+        self.assertIn("不是库内整数方向", str(ctx.exception))
+
+    def test_spec_validate_parses_cli_style_string(self):
+        spec = si.SynthesisSpec(site="DEMO", clone_from="综合1",
+                                extreme_wind_ignore_dirs="22.5;45")
+        self.assertEqual(spec.validate(), [])
+        self.assertEqual(spec.extreme_wind_ignore_dirs, [22.5, 45.0])
+
+    def test_spec_validate_reports_illegal_direction_as_input_issue(self):
+        spec = si.SynthesisSpec(site="DEMO", clone_from="综合1",
+                                extreme_wind_ignore_dirs="north")
+        issues = spec.validate()
+        self.assertTrue(any(i.code == mw.ImportCode.INPUT and "'north'" in i.message
+                            for i in issues))
+
+    def test_cli_parser_accepts_semicolon_list(self):
+        args = si._build_parser().parse_args(
+            ["--site", "DEMO", "--db", DB_OK,
+             "--extreme-wind-ignore-dirs", "22.5;45"])
+        self.assertEqual(args.extreme_wind_ignore_dirs, "22.5;45")
+
+    def test_ignore_statements_are_ascii_and_pairwise(self):
+        inserts, delete = si._ignore_dir_statements("N'A'", ["CFO1", "CFO2"])
+        self.assertEqual(len(inserts), 2)
+        self.assertTrue(all(s.isascii() for s in inserts + [delete]))
+        self.assertIn("VALUES (N'A', N'CFO1')", inserts[0])
+        self.assertEqual(
+            delete,
+            "DELETE FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections "
+            "WHERE WRAAnalysis_Id=N'A';")
+
+
 class TestBuildPlan(unittest.TestCase):
     def _expectations(self, ewr_token=EWR_GUID, wtt_values=None,
-                      extra_rules=None, one_wtt=False):
+                      extra_rules=None, one_wtt=False, cfd_rows=None):
         exp = [
             ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
             ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
@@ -505,6 +616,8 @@ class TestBuildPlan(unittest.TestCase):
             ("WHERE t.name=N'WRAAnalysis_TemporalClimatology'",
              _schema_rows(si.T_LINK_TEMPORAL)),
             ("WHERE t.name=N'WRAAnalysis_CFDs'", _schema_rows(si.T_LINK_CFD)),
+            ("WHERE t.name=N'WRAAnalysis_ExtremeWindIgnoredDirections'",
+             _schema_rows(si.T_LINK_IGNORED_DIRECTIONS)),
             ("WHERE t.name=N'WRAAnalysisElements'", _schema_rows(si.T_ELEMENTS)),
             ("WHERE t.name=N'WRAAnalysisComputationPointConfidenceMethod'",
              _schema_rows(si.T_CPM)),
@@ -525,8 +638,9 @@ class TestBuildPlan(unittest.TestCase):
             ("ORDER BY a.SynthesisNumber", [[SRC_A, "综合1", "1", SRC_CO, "2"]]),
             ("ORDER BY a.SynthesisNumber", [[SRC_A, "综合1", "1", SRC_CO, "2"]]),
             ("AND NOT EXISTS", [["0"]]),
-            ("JOIN dbo.CFD cfd ON", [["CFO1", "22", "2"], ["CFO2", "45", "2"],
-                                     ["CFO3", "67", "2"]]),
+            ("JOIN dbo.CFD cfd ON",
+             [["CFO1", "22", "2"], ["CFO2", "45", "2"], ["CFO3", "67", "2"]]
+             if cfd_rows is None else cfd_rows),
             ("OR a.SynthesisNumber=", [["0"]]),
             ("FROM dbo.WRAAnalysis WHERE Id=",
              [_sized_row(si.T_WRA_ANALYSIS,
@@ -567,7 +681,7 @@ class TestBuildPlan(unittest.TestCase):
             ("FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id=",
              [_mock_parameters_row()]),
         ] + _wtt_guard_rules() * (2 if wtt_values is None else len(wtt_values)) + list(extra_rules or [])
-        return exp
+        return _add_source_ignore_dir_rule(exp)
 
     def _build_plan(self, clear_ewr=False, wtt_values=None, extra_rules=None,
                     one_wtt=False, **spec_kwargs):
@@ -578,6 +692,13 @@ class TestBuildPlan(unittest.TestCase):
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
         return result.data["plan_obj"]
+
+    def _try_build_plan(self, cfd_rows=None, extra_rules=None, **spec_kwargs):
+        """负例用：不预设 result.ok，由调用方断言失败码/消息。"""
+        spec = si.SynthesisSpec(site="DEMO", clone_from="综合1", **spec_kwargs)
+        with ReadChannels(self._expectations(cfd_rows=cfd_rows,
+                                             extra_rules=extra_rules)):
+            return si.build_plan(spec, DB_OK)
 
     def _plan_and_channels(self, wtt_values=None, extra_rules=None,
                            one_wtt=False, **spec_kwargs):
@@ -634,6 +755,102 @@ class TestBuildPlan(unittest.TestCase):
         mapping = self._wra_insert_mapping(result.data["plan_obj"].sql)
         self.assertEqual(mapping["ExtremeWindReference_Id"], "NULL")
         self.assertEqual(mapping["ExtremeWindReferencePointId"], "1157")
+
+    # --- P1-5 极风忽略方向（clone 路径） -------------------------------------
+
+    @staticmethod
+    def _source_ignore_rules(rows):
+        return [("FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections d LEFT JOIN", rows)]
+
+    def test_build_plan_writes_ignore_rows_after_parameters(self):
+        """seed/clone 同序：参数行之后逐行写忽略行；回滚首条按分析删。"""
+        plan = self._build_plan(compute_extreme_wind=1,
+                                extreme_wind_ignore_dirs="22.5,45")
+        self.assertEqual(plan.extreme_wind_ignore_cfd_ids, ["CFO1", "CFO2"])
+        self.assertEqual(plan.spec.extreme_wind_ignore_dirs, [22.5, 45.0])
+        lines = plan.sql.splitlines()
+        param_at = next(i for i, ln in enumerate(lines)
+                        if ln.startswith("INSERT INTO dbo.WRAAnalysisParameters "))
+        ignore_at = [i for i, ln in enumerate(lines)
+                     if ln.startswith(
+                         "INSERT INTO dbo.WRAAnalysis_ExtremeWindIgnoredDirections ")]
+        self.assertEqual(len(ignore_at), 2)
+        self.assertTrue(all(i > param_at for i in ignore_at))
+        self.assertIn("N'CFO1'", lines[ignore_at[0]])
+        self.assertIn("N'CFO2'", lines[ignore_at[1]])
+        self.assertIn("DELETE FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections "
+                      "WHERE WRAAnalysis_Id=", plan.rollback_sql.splitlines()[1])
+
+    def test_build_plan_ignore_dirs_require_enabled_extreme_wind(self):
+        result = self._try_build_plan(extreme_wind_ignore_dirs="22.5")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("Global_ComputeExtremeWind=0", result.message)
+        self.assertIn("未写库", result.message)
+
+    def test_build_plan_ignore_dir_unmatched_fails_closed(self):
+        result = self._try_build_plan(compute_extreme_wind=1,
+                                      extreme_wind_ignore_dirs="90")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("命中 0 个候选", result.message)
+        self.assertIn("可用方向: 22, 45, 67", result.message)
+
+    def test_build_plan_ignore_dir_multiple_candidates_fails_closed(self):
+        result = self._try_build_plan(
+            compute_extreme_wind=1, extreme_wind_ignore_dirs="22.5",
+            cfd_rows=[["CFO1", "22", "2"], ["CFO1B", "22", "2"]])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("命中 2 个候选", result.message)
+
+    def test_build_plan_ignore_dir_requires_explicit_half_step_label(self):
+        """45.5 之类不是 GUI 扇区标签，也不等于库内整数方向：拒绝而非 floor。"""
+        result = self._try_build_plan(compute_extreme_wind=1,
+                                      extreme_wind_ignore_dirs="45.5")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("不是库内整数方向", result.message)
+
+    def test_build_plan_copies_source_ignore_rows_and_merges_user_dirs(self):
+        plan = self._build_plan(
+            compute_extreme_wind=1, extreme_wind_ignore_dirs="67.5",
+            extra_rules=self._source_ignore_rules([["CFO1", "1"]]))
+        self.assertEqual(plan.extreme_wind_ignore_cfd_ids, ["CFO1", "CFO3"])
+        ignore_lines = [ln for ln in plan.sql.splitlines()
+                        if ln.startswith(
+                            "INSERT INTO dbo.WRAAnalysis_ExtremeWindIgnoredDirections ")]
+        self.assertEqual(len(ignore_lines), 2)
+
+    def test_build_plan_source_ignore_rows_require_target_switch(self):
+        result = self._try_build_plan(
+            extra_rules=self._source_ignore_rules([["CFO1", "1"]]))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("源对象自相矛盾", result.message)
+
+    def test_build_plan_source_ignore_row_outside_source_links_fails_closed(self):
+        result = self._try_build_plan(
+            extra_rules=self._source_ignore_rules([["CFO9", "0"]]))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("未关联 CFD", result.message)
+
+    def test_build_plan_source_ignore_rows_duplicate_fails_closed(self):
+        result = self._try_build_plan(
+            extra_rules=self._source_ignore_rules([["CFO1", "1"], ["CFO1", "1"]]))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("重复 CFD_Id", result.message)
+
+    def test_build_plan_source_ignore_row_outside_target_cfd_set_fails_closed(self):
+        """源行在源综合里合法，但不在目标要复制的 CFD 关联集合（如 --stability 过滤）。"""
+        result = self._try_build_plan(
+            compute_extreme_wind=1,
+            extra_rules=self._source_ignore_rules([["CFO9", "1"]]))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("不在目标综合的 CFD 关联集合内", result.message)
 
     def test_build_plan_overrides_new_synthesis_parameters(self):
         """测试 21 个新增标量参数在克隆路径上被正确覆盖到 WRAAnalysisParameters。"""
@@ -931,7 +1148,7 @@ class TestVerify(unittest.TestCase):
                    "WTTypeCurveCollection_Id=N'")
         for _new, source in plan.wtt_copy_pairs:
             curve_rules.append((generic, source_curve_count))
-        return [
+        exp = _append_ignore_dir_rules([
             ("COUNT(*) FROM dbo.ComputationObject WHERE Id=",
              [["1", "1", "1", "1", "1", "2", "2", "3", "1", "0", "1", "2"]]),
             ("SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=", [["1"]]),
@@ -954,7 +1171,8 @@ class TestVerify(unittest.TestCase):
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", ew_new),
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", ew_src),
             ("AND a.Id<>", [["0"]]),
-        ] + curve_rules
+        ] + curve_rules, getattr(plan, "extreme_wind_ignore_cfd_ids", []))
+        return exp
 
     def test_verify_sql_rejects_computed_wroutputs_shape(self):
         """P3-4：clone/seed 的 counts SQL 必须把 ErrorCode/Date 也锁成 NULL。"""
@@ -981,6 +1199,40 @@ class TestVerify(unittest.TestCase):
             result = si._verify(DB_OK, plan)
         self.assertTrue(result.ok, result.message)
         self.assertTrue(result.data["checks"]["extreme_wind_reference"])
+
+    def test_verify_ignore_dirs_requires_exact_set(self):
+        """P1-5：按 (WRAAnalysis_Id, CFD_Id) 集合精确比对：缺、多、重复都失败。"""
+        def fake_rows(_db, _sql, timeout=600):
+            return [["A"], ["B"]]
+
+        with mock.patch.object(si, "_rows", side_effect=fake_rows):
+            self.assertTrue(si._verify_ignore_dirs(DB_OK, "N'X'", ["A", "B"]))
+            self.assertFalse(si._verify_ignore_dirs(DB_OK, "N'X'", ["A"]))
+            self.assertFalse(si._verify_ignore_dirs(DB_OK, "N'X'", ["A", "C"]))
+            self.assertFalse(si._verify_ignore_dirs(DB_OK, "N'X'", ["A", "A"]))
+            self.assertFalse(si._verify_ignore_dirs(DB_OK, "N'X'", []))
+
+    def test_verify_passes_with_exact_ignored_direction_set(self):
+        plan = TestBuildPlan()._build_plan(compute_extreme_wind=1,
+                                           extreme_wind_ignore_dirs="22.5,45")
+        with mock.patch.object(si, "_rows",
+                               side_effect=_fake_rows(self._verify_expectations(plan))):
+            result = si._verify(DB_OK, plan)
+        self.assertTrue(result.ok, result.message)
+        self.assertTrue(result.data["checks"]["extreme_wind_ignored_directions"])
+
+    def test_verify_detects_ignored_directions_drift(self):
+        plan = TestBuildPlan()._build_plan(compute_extreme_wind=1,
+                                           extreme_wind_ignore_dirs="22.5,45")
+        exp = [(needle, [["EXTRA"]] if needle.startswith(
+                    "SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections")
+                else rows)
+               for needle, rows in self._verify_expectations(plan)]
+        with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+            result = si._verify(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.VERIFY)
+        self.assertIn("extreme_wind_ignored_directions", result.data["failed"])
 
     def test_verify_detects_extreme_wind_drift(self):
         """S-P1-1：EWR 列漂移必须被抓（此前完全不查）。"""
@@ -1208,6 +1460,7 @@ class TestSynthesisPreconditions(unittest.TestCase):
             _schema_rows(si.T_COMPUTATION_OBJECT), _schema_rows(si.T_WRA_ANALYSIS),
             _schema_rows(si.T_CLIMATO_CONFIG), _schema_rows(si.T_LINK_CLIMATO),
             _schema_rows(si.T_LINK_TEMPORAL), _schema_rows(si.T_LINK_CFD),
+            _schema_rows(si.T_LINK_IGNORED_DIRECTIONS),
             _schema_rows(si.T_ELEMENTS), _schema_rows(si.T_CPM),
             _schema_rows(si.T_LARGE_PARK), _schema_rows(si.T_PARAMETERS),
             _schema_rows(si.T_OUTPUTS), _schema_rows(si.T_WRAWTYPE),

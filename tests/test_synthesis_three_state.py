@@ -25,7 +25,7 @@ import mup_weather_import as mw
 from tests.test_synthesis_import import (
     DB_OK, SITE_ID, CASE_ID, CFG_ID, SRC_A, SRC_CO, SRC_CC, SRC_LP, EWR_GUID,
     ReadChannels, _sized_row, _wtt_rows, _default_wtt_values, _wtt_guard_rules,
-    _schema_rows, _split_top,
+    _schema_rows, _split_top, _add_ignore_dir_rule, _add_source_ignore_dir_rule,
 )
 
 
@@ -58,6 +58,8 @@ def _build_clone_expectations(param_row=None, cc_row=None, ewr_token=EWR_GUID,
         ("WHERE t.name=N'WRAAnalysis_ClimatologyConfiguration'", _schema_rows(si.T_LINK_CLIMATO)),
         ("WHERE t.name=N'WRAAnalysis_TemporalClimatology'", _schema_rows(si.T_LINK_TEMPORAL)),
         ("WHERE t.name=N'WRAAnalysis_CFDs'", _schema_rows(si.T_LINK_CFD)),
+        ("WHERE t.name=N'WRAAnalysis_ExtremeWindIgnoredDirections'",
+         _schema_rows(si.T_LINK_IGNORED_DIRECTIONS)),
         ("WHERE t.name=N'WRAAnalysisElements'", _schema_rows(si.T_ELEMENTS)),
         ("WHERE t.name=N'WRAAnalysisComputationPointConfidenceMethod'", _schema_rows(si.T_CPM)),
         ("WHERE t.name=N'WRAAnalysisLargeParkConfiguration'", _schema_rows(si.T_LARGE_PARK)),
@@ -116,7 +118,7 @@ def _build_clone_expectations(param_row=None, cc_row=None, ewr_token=EWR_GUID,
     if temporal_rows is not None:
         exp.append(("FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=",
                     temporal_rows))
-    return exp
+    return _add_source_ignore_dir_rule(_add_ignore_dir_rule(exp))
 
 
 def _get_insert_values(sql: str, table: str) -> dict[str, str]:

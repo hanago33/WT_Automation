@@ -142,6 +142,8 @@ class FakeSeedDb:
                               ("WRAAnalysis_ClimatologyConfiguration", si.T_LINK_CLIMATO),
                               ("WRAAnalysis_TemporalClimatology", si.T_LINK_TEMPORAL),
                               ("WRAAnalysis_CFDs", si.T_LINK_CFD),
+                              ("WRAAnalysis_ExtremeWindIgnoredDirections",
+                               si.T_LINK_IGNORED_DIRECTIONS),
                               ("WRAAnalysisElements", si.T_ELEMENTS),
                               ("WRAAnalysisComputationPointConfidenceMethod", si.T_CPM),
                               ("WRAAnalysisLargeParkConfiguration", si.T_LARGE_PARK),
@@ -580,6 +582,106 @@ class TestSeedPlan(unittest.TestCase):
         self.assertIn("不唯一", result.message)
 
 
+class TestSeedExtremeWindIgnoreDirs(unittest.TestCase):
+    """P1-5：seed 路径的极风忽略方向（写行、开关前置、映射 fail-closed、写后校验）。"""
+
+    def test_seed_writes_ignore_rows_after_parameters(self):
+        result, _ = build(seed_spec(compute_extreme_wind=1,
+                                    extreme_wind_ignore_dirs="22.5;45"))
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertEqual(plan.extreme_wind_ignore_cfd_ids, ["CFO-1", "CFO-2"])
+        self.assertEqual(plan.spec.extreme_wind_ignore_dirs, [22.5, 45.0])
+        lines = plan.sql.splitlines()
+        param_at = next(i for i, ln in enumerate(lines)
+                        if ln.startswith("INSERT INTO dbo.WRAAnalysisParameters "))
+        ignore_at = [i for i, ln in enumerate(lines)
+                     if ln.startswith(
+                         "INSERT INTO dbo.WRAAnalysis_ExtremeWindIgnoredDirections ")]
+        self.assertEqual(len(ignore_at), 2)
+        self.assertTrue(all(i > param_at for i in ignore_at))
+        self.assertIn("N'CFO-1'", lines[ignore_at[0]])
+        self.assertIn("N'CFO-2'", lines[ignore_at[1]])
+        self.assertIn("DELETE FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections "
+                      "WHERE WRAAnalysis_Id=", plan.rollback_sql.splitlines()[1])
+
+    def test_seed_zero_dirs_is_legal_and_writes_no_rows(self):
+        """GUI「未选择风向，极风速不会被计算」：0 行是合法状态。"""
+        result, _ = build(seed_spec(compute_extreme_wind=1))
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertEqual(plan.extreme_wind_ignore_cfd_ids, [])
+        self.assertNotIn("INSERT INTO dbo.WRAAnalysis_ExtremeWindIgnoredDirections",
+                         plan.sql)
+        # 回滚语句仍保留（0 行时执行是无害的），保证形状统一
+        self.assertIn("DELETE FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections",
+                      plan.rollback_sql)
+
+    def test_seed_ignore_dirs_require_compute_extreme_wind(self):
+        result, _ = build(seed_spec(extreme_wind_ignore_dirs="22.5"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("Global_ComputeExtremeWind=0", result.message)
+        self.assertIn("未写库", result.message)
+
+    def test_seed_ignore_dir_unmatched_fails_closed(self):
+        result, _ = build(seed_spec(compute_extreme_wind=1,
+                                    extreme_wind_ignore_dirs="90"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("命中 0 个候选", result.message)
+        self.assertIn("可用方向: 22, 45", result.message)
+
+    def test_seed_ignore_dir_multiple_candidates_fails_closed(self):
+        result, _ = build(
+            seed_spec(compute_extreme_wind=1, extreme_wind_ignore_dirs="22.5"),
+            rules={"JOIN dbo.CFD cfd ON": [["CFO-1", "22", "2"],
+                                           ["CFO-1B", "22", "2"]]})
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("命中 2 个候选", result.message)
+
+    def test_seed_verify_detects_ignored_directions_drift(self):
+        result, _ = build(seed_spec(compute_extreme_wind=1,
+                                    extreme_wind_ignore_dirs="22.5"))
+        plan = result.data["plan_obj"]
+        calls = []
+
+        def fake_rows(_db, sql, timeout=600):
+            s = " ".join(sql.split())
+            calls.append(s)
+            if s.startswith(
+                    "SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections"):
+                return [["OTHER"]]
+            # 其它计数/行读取给宽行，避免无关列数差异掩盖本用例要断言的 ignore 检查
+            return [["1"] * 20]
+
+        with mock.patch.object(si, "_rows", side_effect=fake_rows):
+            verified = si._verify_seed(DB_OK, plan)
+        self.assertFalse(verified.ok)
+        self.assertEqual(verified.code, mw.ImportCode.VERIFY)
+        self.assertIn("extreme_wind_ignored_directions", verified.message)
+        self.assertTrue(any("WRAAnalysis_ExtremeWindIgnoredDirections" in c
+                            for c in calls))
+
+    def test_apply_rolls_back_when_ignored_directions_drift(self):
+        result, _ = build(seed_spec(compute_extreme_wind=1,
+                                    extreme_wind_ignore_dirs="22.5"))
+        plan = result.data["plan_obj"]
+        failed = mw.ImportResult(
+            False, mw.ImportCode.VERIFY, "写后校验不一致",
+            data={"failed": ["extreme_wind_ignored_directions"]})
+        with mock.patch.object(mw, "_run_sql",
+                               side_effect=[(True, "applied", None),
+                                            (True, "rb", None)]) as rs, \
+                mock.patch.object(si, "_verify", return_value=failed):
+            out = si.apply_plan(DB_OK, plan)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, mw.ImportCode.VERIFY)
+        self.assertIn("extreme_wind_ignored_directions", out.data["failed"])
+        rs.assert_any_call(DB_OK, plan.rollback_sql)
+
+
 class TestSeedFailClosed(unittest.TestCase):
     def test_zero_analysis_case_uses_pcm_keys(self):
         """PCM is the key parent when no synthesis exists; reference uses its first point."""
@@ -769,6 +871,8 @@ class TestSeedCliAndRun(unittest.TestCase):
             calls.append(" ".join(sql.split()))
             if "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId)" in sql:
                 return rows
+            if "SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections WHERE" in sql:
+                return []
             return [[str(sum(expected)), "1"]]
 
         with mock.patch.object(si, "_rows", side_effect=fake_rows):
@@ -787,6 +891,8 @@ class TestSeedCliAndRun(unittest.TestCase):
         def fake_rows(_db, sql, timeout=600):
             if "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId)" in sql:
                 return rows
+            if "SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections WHERE" in sql:
+                return []
             return [[str(len(rows)), "1"]]
 
         with mock.patch.object(si, "_rows", side_effect=fake_rows):

@@ -110,6 +110,11 @@
     PointId=1157)）。--clear-extreme-wind-reference 成对置 (_Id=NULL, PointId=0)：
     「_Id=NULL 但 PointId 仍指向点位」是生产从未观测的半清空形状，GUI 是否会忽略 _Id 仍属
     unknown（侧审 §9.6），所以不造这个形状；写后校验按开关分支同时断言两列。
+  · 极风忽略方向（P1-5，2026-11-13）：`WRAAnalysis_ExtremeWindIgnoredDirections`
+    的 CFD_Id 是 ComputationObject.Id，方向经 WRAAnalysis_CFDs → ComputationObject →
+    CFD.Direction 两跳解析（全库 0 行真实样本，GUI 回读仍待人工验收）。0 行合法，
+    非空只在有效 Global_ComputeExtremeWind=1 时写；方向映射不唯一/未关联/开关关闭
+    全部 fail-closed。写后按 (WRAAnalysis_Id, CFD_Id) 集合比对，失败自动回滚。
   · 变长列读取（P1-A）：克隆源的 t 列（WRAAnalysis.Description/Name、
     LargeParkParameters_Name）走 hex 通道，先探 MAX(DATALENGTH) 换算 sqlcmd -y 宽度、
     读回时逐列带回 DATALENGTH 并在解码前断言 len(hex)==2×DATALENGTH。过去默认 -W 通道
@@ -138,6 +143,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -181,6 +188,19 @@ DEFAULT_SECTOR_STEP = 22.5
 # 表单参数化，缺省按金样）。名称恒为「场区 1」（双金样）。
 DEFAULT_LARGE_PARK_Z0 = 0.05
 DEFAULT_LARGE_PARK_NAME = "场区 1"
+IGNORED_DIRECTIONS_TABLE = "WRAAnalysis_ExtremeWindIgnoredDirections"
+# GUI 的 22.5 度扇区标签 -> CFD.Direction 的整数度值。只接受这八个半度
+# 标签；任意其他非整数都不是库内方向，不能靠 floor 猜。
+EXTREME_WIND_HALF_STEP_DIRECTIONS = {
+    22.5: 22.0,
+    67.5: 67.0,
+    112.5: 112.0,
+    157.5: 157.0,
+    202.5: 202.0,
+    247.5: 247.0,
+    292.5: 292.0,
+    337.5: 337.0,
+}
 # 机型版本名缺失时的兜底（综合1~4 观测值）；有 WTTypeVersion 行时取其 Name（综合5=Cp0.429）。
 WRA_WT_VERSION_FALLBACK = "版本 (1)"
 
@@ -210,6 +230,9 @@ T_LINK_TEMPORAL = {
     "WRAAnalysis_Id": "s", "WRAAnalysisClimatologyConfiguration_Id": "s",
 }
 T_LINK_CFD = {
+    "WRAAnalysis_Id": "s", "CFD_Id": "s",
+}
+T_LINK_IGNORED_DIRECTIONS = {
     "WRAAnalysis_Id": "s", "CFD_Id": "s",
 }
 T_ELEMENTS = {
@@ -712,6 +735,149 @@ def _effective_number(literals: dict[str, str], col: str, default: float,
     return value
 
 
+# --- P1-5: ExtremeWind ignored directions -----------------------------------
+
+def _parse_ignore_dirs(values: Any, issues: list[mw.ImportIssue]) -> list[float]:
+    """Comma/semicolon direction list -> finite [0, 360] floats, first occurrence kept.
+
+    GUI sector labels are half-step degrees (22.5/45/...), while CFD.Direction stores
+    rounded integer degrees. Resolution to those integers happens after reading the
+    target's linked CFDs, never here: this parser only validates user input.
+    """
+    out: list[float] = []
+    seen: set[float] = set()
+    raw_items = values if isinstance(values, (list, tuple)) else [values]
+    for item in raw_items:
+        for token in re.split(r"[,;]", str(item)):
+            raw = token.strip()
+            if not raw:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"--extreme-wind-ignore-dirs 非法方向值 {raw!r}（必须是 0~360 的数值）"))
+                continue
+            if not math.isfinite(value) or not 0 <= value <= 360:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"--extreme-wind-ignore-dirs 方向 {raw!r} 越界（必须是有限数且 0~360）"))
+                continue
+            if value not in seen:
+                seen.add(value)
+                out.append(value)
+    return out
+
+
+def _available_ignore_directions(cfd_rows: list[list[str]]) -> list[float]:
+    """Integer CFD.Direction values from a (computation_object_id, direction, ...) read."""
+    values: list[float] = []
+    for row in cfd_rows:
+        direction = _float_token(row[1])
+        if direction is not None and direction not in values:
+            values.append(direction)
+    return sorted(values)
+
+
+def _format_direction(value: float) -> str:
+    return str(int(value)) if value.is_integer() else f"{value:g}"
+
+
+def _resolve_ignore_dirs(values: list[float], cfd_rows: list[list[str]]) -> list[str]:
+    """Match each user direction to exactly one linked ComputationObject.Id.
+
+    CFD.Direction stores integer degrees while GUI labels use 22.5-degree steps.
+    The only accepted non-integer inputs are the eight explicit GUI half-steps
+    (22.5->22, 67.5->67, ...); every other non-integer is rejected. Integer
+    inputs match their exact numeric direction. Duplicate candidates or a
+    requested direction outside the linked set are rejected rather than
+    silently skipped.
+    """
+    available = _available_ignore_directions(cfd_rows)
+    out: list[str] = []
+    for value in values:
+        half_step = value in EXTREME_WIND_HALF_STEP_DIRECTIONS
+        direction = (EXTREME_WIND_HALF_STEP_DIRECTIONS[value]
+                     if half_step else value)
+        if not half_step and not direction.is_integer():
+            raise LookupError(
+                f"--extreme-wind-ignore-dirs 方向 {value:g} 不是库内整数方向或 "
+                "八个 22.5 度扇区标签之一（无唯一候选；fail-closed，未写库）；"
+                "该综合可用方向: "
+                + ", ".join(_format_direction(d) for d in available))
+        candidates = [r[0] for r in cfd_rows
+                      if _float_token(r[1]) == direction]
+        if len(candidates) != 1:
+            raise LookupError(
+                f"--extreme-wind-ignore-dirs 方向 {value:g}"
+                f"{' (库内方向 ' + _format_direction(direction) + ')' if half_step else ''} "
+                f"在本综合关联的 CFD 中命中 {len(candidates)} 个候选（必须唯一；"
+                "fail-closed，未写库）；该综合可用方向: "
+                + ", ".join(_format_direction(d) for d in available))
+        if candidates[0] not in out:
+            out.append(candidates[0])
+    return out
+
+
+def _read_source_ignore_cfd_ids(db: str, source_id: str) -> list[str]:
+    """Source ignored rows are copied row by row, with source integrity guards."""
+    rows = _rows(db, (
+        "SELECT d.CFD_Id, CASE WHEN ac.CFD_Id IS NULL THEN 0 ELSE 1 END "
+        "FROM dbo." + IGNORED_DIRECTIONS_TABLE + " d "
+        "LEFT JOIN dbo.WRAAnalysis_CFDs ac ON ac.WRAAnalysis_Id=d.WRAAnalysis_Id "
+        "AND ac.CFD_Id=d.CFD_Id WHERE d.WRAAnalysis_Id=" + _lit(source_id) +
+        " ORDER BY d.CFD_Id;"))
+    ids = [r[0] for r in rows]
+    if not ids:
+        return []
+    if len(set(ids)) != len(ids):
+        raise LookupError(
+            f"克隆源的极风忽略方向有重复 CFD_Id（fail-closed，未写库）")
+    outside = [r[0] for r in rows if not _bool_token(r[1])]
+    if outside:
+        raise LookupError(
+            "克隆源的极风忽略方向引用了未关联 CFD: " + ", ".join(outside[:3]) +
+            "（fail-closed，未写库）")
+    return ids
+
+
+def _extreme_wind_enabled(literal: Any) -> bool:
+    """Effective Global_ComputeExtremeWind from a parameter literal (NULL -> off)."""
+    value = _int_token(literal)
+    return value == 1
+
+
+def _guard_ignore_dirs_enabled(enabled: bool, ignored_ids: list[str]) -> Optional[mw.ImportResult]:
+    if ignored_ids and not enabled:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "Global_ComputeExtremeWind=0 时不能写极风忽略方向（数据层允许但业务无效果，"
+            "fail-closed，未写库）；请先启用 --compute-extreme-wind 1 或清空忽略方向")
+    return None
+
+
+def _ignore_dir_statements(analysis_lit: str, cfd_ids: list[str]) -> tuple[list[str], str]:
+    """INSERTs plus the FK-safe rollback DELETE (ASCII-only SQL)."""
+    inserts = [f"INSERT INTO dbo.{IGNORED_DIRECTIONS_TABLE} "
+               f"(WRAAnalysis_Id, CFD_Id) VALUES ({analysis_lit}, {_lit(cfd_id)});"
+               for cfd_id in cfd_ids]
+    delete = (f"DELETE FROM dbo.{IGNORED_DIRECTIONS_TABLE} "
+              f"WHERE WRAAnalysis_Id={analysis_lit};")
+    return inserts, delete
+
+
+def _verify_ignore_dirs(db: str, analysis_lit: str,
+                         expected_ids: list[str]) -> bool:
+    """Exact (WRAAnalysis_Id, CFD_Id) count and set equality."""
+    rows = _rows(db, (
+        "SELECT CFD_Id FROM dbo." + IGNORED_DIRECTIONS_TABLE +
+        " WHERE WRAAnalysis_Id=" + analysis_lit + ";"))
+    got = [r[0] for r in rows]
+    return (len(got) == len(expected_ids)
+            and sorted(got) == sorted(expected_ids))
+
+
 class SynthesisSpec:
     """综合对象输入参数（综合6 表单口径；未显式给定的表单字段用表单默认）。"""
 
@@ -764,7 +930,8 @@ class SynthesisSpec:
                  element_climatology: Optional[list[str]] = None,
                  element_height: Optional[list[str]] = None,
                  element_use_turbulence: Optional[list[str]] = None,
-                 temporal_element: Optional[list[str]] = None) -> None:
+                 temporal_element: Optional[list[str]] = None,
+                 extreme_wind_ignore_dirs: Optional[list[float]] = None) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -808,6 +975,13 @@ class SynthesisSpec:
         self.height_map: dict[str, float] = {}
         self.use_turbulence_map: dict[str, bool] = {}
         self.temporal_elements: list[str] = []
+        if extreme_wind_ignore_dirs is None:
+            self.extreme_wind_ignore_dirs_raw: list[str] = []
+        elif isinstance(extreme_wind_ignore_dirs, (list, tuple)):
+            self.extreme_wind_ignore_dirs_raw = [str(x) for x in extreme_wind_ignore_dirs]
+        else:
+            self.extreme_wind_ignore_dirs_raw = [str(extreme_wind_ignore_dirs)]
+        self.extreme_wind_ignore_dirs: list[float] = []
         self.parallel_core = None if parallel_core is None else int(parallel_core)
         self.wake_mapping_computation = None if wake_mapping_computation is None else int(wake_mapping_computation)
         self.wake_large_park_computation = None if wake_large_park_computation is None else int(wake_large_park_computation)
@@ -873,6 +1047,8 @@ class SynthesisSpec:
         issues: list[mw.ImportIssue] = []
         if not self.site:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "site 必填（站点 Name 或 Id）"))
+        self.extreme_wind_ignore_dirs = _parse_ignore_dirs(
+            self.extreme_wind_ignore_dirs_raw, issues)
         if self.stability is not None and self.stability < 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--stability 必须为非负整数"))
         for key, value in (("density", self.density), ("altitude", self.altitude),
@@ -1163,6 +1339,8 @@ class WritePlan:
     # 写后校验的期望条数取自这两个列表，不再按「temporal 开关 → 1 条」推断。
     temporal_config_ids: list = field(default_factory=list)
     temporal_source_ids: list = field(default_factory=list)
+    # P1-5：写后校验按 (WRAAnalysis_Id, CFD_Id) 精确比对计划冻结的忽略行集合。
+    extreme_wind_ignore_cfd_ids: list = field(default_factory=list)
     # seed：参与时序合成的塔元素 Id（与 temporal_config_ids 一一对应；克隆路径为空，
     # 因为源侧只想得到配置 Id）。P2-2：下游从 plan 读「元素→temporal」，不回解 SQL。
     temporal_element_ids: list = field(default_factory=list)
@@ -1508,6 +1686,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                           ("WRAAnalysis_ClimatologyConfiguration", T_LINK_CLIMATO),
                           ("WRAAnalysis_TemporalClimatology", T_LINK_TEMPORAL),
                           ("WRAAnalysis_CFDs", T_LINK_CFD),
+                          (IGNORED_DIRECTIONS_TABLE, T_LINK_IGNORED_DIRECTIONS),
                           ("WRAAnalysisElements", T_ELEMENTS),
                           ("WRAAnalysisComputationPointConfidenceMethod", T_CPM),
                           ("WRAAnalysisLargeParkConfiguration", T_LARGE_PARK),
@@ -1637,6 +1816,22 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
             False, mw.ImportCode.INPUT,
             f"克隆源 {source['name']} 的气象配置链接行重复：{len(src_cc_ids)} 行指向 "
             f"{len(set(src_cc_ids))} 个配置（fail-closed，未写库）")
+    # P1-5：0 行合法（GUI「未选择风向，极风速不会被计算」）；有行则逐行复制。
+    # 源忽略行目标关闭时「数据层允许但业务无效果」，视为源对象自相矛盾。
+    try:
+        ignored_cfd_ids = _read_source_ignore_cfd_ids(db, source["id"])
+    except LookupError as exc:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+    # 克隆目标会按 --stability 过滤 CFD；源忽略行即使在本综合里合法，也必须
+    # 仍属于目标要复制的关联集合，否则会把未关联 CFD 写成死数据。
+    target_cfd_ids = set(cfd_ids)
+    outside_target = [i for i in ignored_cfd_ids if i not in target_cfd_ids]
+    if outside_target:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "克隆源的极风忽略方向不在目标综合的 CFD 关联集合内: "
+            + ", ".join(outside_target[:3])
+            + "（可能被 --stability 过滤；fail-closed，未写库）")
     ref_hits = [r[0] for r in link_rows if _bool_token(r[1])]
     if len(ref_hits) != 1:
         return mw.ImportResult(
@@ -1833,6 +2028,22 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                                              params_overrides)
     if err:
         return err
+    compute_extreme_wind = _extreme_wind_enabled(
+        params_lit["Global_ComputeExtremeWind"])
+    if ignored_cfd_ids and not compute_extreme_wind:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "克隆源有极风忽略方向行，但目标有效 Global_ComputeExtremeWind=0"
+            "（源对象自相矛盾：数据层有行、业务无效果；fail-closed，未写库）")
+    try:
+        extra_ignored_ids = _resolve_ignore_dirs(
+            spec.extreme_wind_ignore_dirs, cfd_rows)
+    except LookupError as exc:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+    ignored_cfd_ids = list(dict.fromkeys(ignored_cfd_ids + extra_ignored_ids))
+    guard = _guard_ignore_dirs_enabled(compute_extreme_wind, ignored_cfd_ids)
+    if guard:
+        return guard
 
     # P1-1：源行那三列可能为 NULL（且用户未显式传参）。旧实现直接 float("NULL")
     # 抛 ValueError 穿出 build_plan，调用方连「未写库」都拿不到。回退链：
@@ -1984,6 +2195,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                               "WRAAnalysisClimatologyConfiguration_Id":
                                   _lit(new_cc_ids[src_cc])}))
     stmts.append(_insert("WRAAnalysisParameters", params_lit))
+    ignored_inserts, ignored_delete = _ignore_dir_statements(a_lit, ignored_cfd_ids)
+    stmts.extend(ignored_inserts)
     # 状态输出行：初始置 ExecutionStatus=0 (Ready / 未运行)，避免 GUI 载入强转枚举时因 NULL 抛错
     stmts.append(_insert("WROutputs", {
         "Id": _lit(outputs_id), "ExecutionStatus": _num(0),
@@ -2042,6 +2255,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     del_elements = ("DELETE FROM dbo.WRAAnalysisElements WHERE WRAAnalysis_Id=" +
                     a_lit + ";")
     rollback.extend([
+        ignored_delete,
         f"DELETE FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysisLargeParkConfiguration WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id={a_lit};",
@@ -2103,8 +2317,11 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         weibull_method_mapping=spec.weibull_method_mapping,
         weibull_method_points=spec.weibull_method_points,
         param=spec.param,
+        extreme_wind_ignore_dirs=list(spec.extreme_wind_ignore_dirs),
     )
     plan_spec.param_overrides = dict(spec.param_overrides)
+    # 构造器只存 raw（validate 才解析）；plan JSON 要冻结「实际写入的方向集合」。
+    plan_spec.extreme_wind_ignore_dirs = list(spec.extreme_wind_ignore_dirs)
 
     plan = WritePlan(
         spec=plan_spec, db=db, site_id=site_id, site_name=site_name, case_id=case_id,
@@ -2131,7 +2348,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         climato_source_ids=list(src_cc_ids),
         reference_climatology_source_id=src_ref_cc_id,
         temporal_config_ids=[new_cc_ids[t] for t in temporal_src_ids],
-        temporal_source_ids=list(temporal_src_ids))
+        temporal_source_ids=list(temporal_src_ids),
+        extreme_wind_ignore_cfd_ids=list(ignored_cfd_ids))
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -2704,6 +2922,15 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         param_lit[col] = _num(val)
     param_lit["Id"] = _lit(param_id)
     param_lit["WRAAnalysis_Id"] = _lit(analysis_id)
+    seed_compute_extreme_wind = _extreme_wind_enabled(
+        param_lit["Global_ComputeExtremeWind"])
+    try:
+        ignored_cfd_ids = _resolve_ignore_dirs(spec.extreme_wind_ignore_dirs, cfd_rows)
+    except LookupError as exc:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+    guard = _guard_ignore_dirs_enabled(seed_compute_extreme_wind, ignored_cfd_ids)
+    if guard:
+        return guard
 
     # 10) 大型风电场配置（默认键 + Z0 参数化 + 名 '场区 1' + 无推力曲线）
     lp_lit = _seed_defaults(db, LARGE_PARK_DEFAULT_KEYS, "WRAAnalysisLargeParkConfiguration")
@@ -2765,6 +2992,8 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
             "WRAAnalysis_Id": a_lit,
             "WRAAnalysisClimatologyConfiguration_Id": _lit(row["cc_id"])}))
     stmts.append(_insert("WRAAnalysisParameters", param_lit))
+    ignored_inserts, ignored_delete = _ignore_dir_statements(a_lit, ignored_cfd_ids)
+    stmts.extend(ignored_inserts)
     # 状态输出行：初始置 ExecutionStatus=0 (Ready / 未运行)
     outputs_id = str(uuid.uuid4())
     stmts.append(_insert("WROutputs", {
@@ -2873,6 +3102,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         del_cc = ("DELETE FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN ("
                   + ",".join(_lit(i) for i in cc_id_list) + ");")
     rollback.extend([
+        ignored_delete,
         f"DELETE FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysisLargeParkConfiguration WHERE WRAAnalysis_Id={a_lit};",
         f"DELETE FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id={a_lit};",
@@ -2946,8 +3176,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         weibull_method_points=3 if spec.weibull_method_points is None else spec.weibull_method_points,
         param=spec.param,
         element_type=list(spec.element_type),
+        extreme_wind_ignore_dirs=list(spec.extreme_wind_ignore_dirs),
     )
     plan_spec.param_overrides = dict(spec.param_overrides)
+    # 构造器只存 raw（validate 才解析）；plan JSON 要冻结「实际写入的方向集合」。
+    plan_spec.extreme_wind_ignore_dirs = list(spec.extreme_wind_ignore_dirs)
     # P2-2：元素→机型映射冻结在 plan 上（下游从 plan 读，不解析 SQL）。
     plan_spec.element_type_map = dict(spec.element_type_map)
 
@@ -2990,6 +3223,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         climatology_rows=[dict(r) for r in climato_rows],
         temporal_config_ids=[r["cc_id"] for r in temporal_rows],
         temporal_element_ids=[r["element_id"] for r in temporal_rows],
+        extreme_wind_ignore_cfd_ids=list(ignored_cfd_ids),
         wt_type_map={eid: wt_type_ids[lib] for eid, lib in wt_by_element.items()})
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
@@ -3004,6 +3238,7 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
     if getattr(plan, "mode", "clone") == "seed":
         return _verify_seed(db, plan)
     a = _lit(plan.analysis_id)
+    expected_ignored = list(getattr(plan, "extreme_wind_ignore_cfd_ids", []) or [])
     checks: dict[str, bool] = {}
     try:
         # 气象配置可能是 1 行（单塔）或 N 行（多塔）：两者都按「全部新 Id」计数。
@@ -3050,6 +3285,8 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             "SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=" + a +
             " AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL;"))
         checks["wroutputs_uncomputed"] = int(outputs[0][0]) == 1
+        checks["extreme_wind_ignored_directions"] = _verify_ignore_dirs(
+            db, a, expected_ignored)
 
         # 风机机型引用必须指向本综合自己的 WRAWTType 快照行（禁止跨综合引用）
         el_wt = _rows(db, (
@@ -3325,6 +3562,7 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
     """
     a = _lit(plan.analysis_id)
     spec = plan.spec
+    expected_ignored = list(getattr(plan, "extreme_wind_ignore_cfd_ids", []) or [])
     surface_lit = ",".join(_lit(s) for s in plan.surface_zone_ids) or "NULL"
     cfg = _lit(plan.configuration_id)
     # 多塔：每塔一行气象配置 + 每塔一行链接；单塔时这两组就是旧的 1 行。
@@ -3371,6 +3609,8 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             "SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id=" + a +
             " AND ExecutionStatus=0 AND ErrorCode IS NULL AND Date IS NULL;"))
         checks["wroutputs_uncomputed"] = int(outputs[0][0]) == 1
+        checks["extreme_wind_ignored_directions"] = _verify_ignore_dirs(
+            db, a, expected_ignored)
 
         cfd_ok = _rows(db, (
             f"SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs r WHERE r.WRAAnalysis_Id={a} "
@@ -3735,6 +3975,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="计算 IEC（缺省沿用克隆源）")
     p.add_argument("--compute-extreme-wind", type=int, choices=(0, 1), default=None,
                    help="计算极风（缺省沿用克隆源）")
+    p.add_argument("--extreme-wind-ignore-dirs", default=None,
+                   metavar="DEG[,DEG;DEG...]",
+                   help="极风忽略方向（度，逗号/分号分隔；支持 22.5 与 22 两种写法；"
+                        "仅在有效 Global_ComputeExtremeWind=1 时写入；0 条即合法空状态）")
     p.add_argument("--clear-extreme-wind-reference", dest="clear_extreme_wind_reference",
                    action="store_true",
                    help="清空 ExtremeWindReference_Id（默认原样克隆源行该列，含 NULL/NOT NULL）")
@@ -3858,7 +4102,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         element_climatology=args.element_climatology,
         element_height=args.element_height,
         element_use_turbulence=args.element_use_turbulence,
-        temporal_element=args.temporal_element)
+        temporal_element=args.temporal_element,
+        extreme_wind_ignore_dirs=args.extreme_wind_ignore_dirs)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None)
     if args.json:
