@@ -2269,8 +2269,9 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                 "argv": [], "step": step, "export_journal_only": True,
             }
         result = runner(job)
-        if in_flight_box is not None:
-            in_flight_box["current"] = None
+        # P1-1：in_flight 必须保留到撤销面**登记完成之后**再清空——否则 Ctrl-C
+        # 落在「runner 已返回、journal 还没进 rollback_plan/file_journals」的窗口里，
+        # 中断分支看不到这次导出，报告会误称无遗留。
         entry = {"job": {key: job[key] for key in
                          ("case_token", "case", "synthesis", "name", "output_dir",
                           "context_path", "production_kind", "overwrite", "dry_run", "vault_root")},
@@ -2304,6 +2305,9 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
             # mark_completed()，否则成功交付的 journal 永远停在「可回滚」状态。
             if call_journal not in file_journals:
                 file_journals.append(call_journal)
+        # 撤销面（rollback_plan + file_journals）已登记，才允许清空 in_flight。
+        if in_flight_box is not None:
+            in_flight_box["current"] = None
         if not result.get("ok"):
             step["status"] = "failed"
             step["reason"] = "{}：导出失败——{}".format(where, entry["message"])
@@ -2817,6 +2821,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         # 这次调用的 journal 也还在撤销面里。
         in_flight = in_flight_box["current"] or in_flight
         if apply and in_flight is not None:
+            # 打断可能落在「撤销面已登记、in_flight 尚未清空」的窗口：同一次调用
+            # 已在 rollback_plan 里就不再重复登记。
+            already_registered = any(
+                item.get("order") == in_flight["order"]
+                and item.get("sheet") == in_flight["sheet"]
+                for item in rollback_plan)
             # P0-2：export-result 走专用分支，没有 rollback.sql（零库写），撤销面只有
             # 本次派生的文件 journal；接口调用则从写者日志/已落盘 rollback.sql 恢复。
             export_only = bool(in_flight.get("export_journal_only"))
@@ -2847,7 +2857,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 rollback_item["file_journal_exists"] = journal_exists
                 if journal_exists and Path(journal_path) not in file_journals:
                     file_journals.append(Path(journal_path))
-            rollback_plan.append(rollback_item)
+            if not already_registered:
+                rollback_plan.append(rollback_item)
             if sql_path is None:
                 if export_only:
                     if journal_path and journal_exists:
@@ -2876,14 +2887,21 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     .format(in_flight["order"], in_flight["sheet"], sql_path))
             step_ref = in_flight.get("step")
             if isinstance(step_ref, dict):
-                call_entry = {
-                    "argv": in_flight["argv"], "exit_code": None, "ok": False,
-                    "message": "用户中断：接口未返回结果",
-                    "code": "interrupted", "rollback": sql_path,
-                    "interrupted": True}
-                if journal_path:
-                    call_entry["file_journal"] = str(journal_path)
-                step_ref["calls"].append(call_entry)
+                existing_calls = step_ref.get("calls") or []
+                duplicate_call = any(
+                    call.get("interrupted")
+                    or (journal_path
+                        and call.get("file_journal") == str(journal_path))
+                    for call in existing_calls)
+                if not duplicate_call:
+                    call_entry = {
+                        "argv": in_flight["argv"], "exit_code": None, "ok": False,
+                        "message": "用户中断：接口未返回结果",
+                        "code": "interrupted", "rollback": sql_path,
+                        "interrupted": True}
+                    if journal_path:
+                        call_entry["file_journal"] = str(journal_path)
+                    step_ref["calls"].append(call_entry)
                 step_ref["status"] = "failed"
                 step_ref["reason"] = "用户中断：接口未返回结果"
                 if step_ref not in steps:
@@ -2912,6 +2930,13 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "[自动回滚] 未完全成功：{}；未撤销项见 rollback_summary / file_journals".format(
                     rollback_summary.get("stopped") or "存在失败/缺口"))
     journal_report = _finalize_file_journals(file_journals, ok, rollback_summary)
+    if ok and any(not item.get("ok", True) for item in journal_report):
+        # 成功链但 journal 收口失败：产物已写对，不做破坏性回滚；但顶层必须报
+        # ok=false，否则后续误回滚会把本次成功交付当失败产物删掉。
+        ok = False
+        stopped = stopped or "成功链的文件 journal 收口失败（见 file_journals）"
+        warnings.append(
+            "[journal] 收口失败：成功产物未封存，后续误回滚可能删除；见 file_journals")
     result = {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
               # P0-1：本次运行的一次性 id（export-result journal 的文件名后缀）。
               "run_id": run_id,

@@ -2030,6 +2030,10 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         return ImportResult(False, applied.code, applied.message, data={
             "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"), "out_dir": str(work),
             "file_journal": applied.data.get("file_journal"),
+            "db_rollback": applied.data.get("db_rollback"),
+            "auto_rollback": applied.data.get("auto_rollback"),
+            "file_journal_scope": applied.data.get("file_journal_scope"),
+            "unjournaled_writes": applied.data.get("unjournaled_writes"),
             "journal_path": _journal_path_text(file_journal),
         })
     # journal 收口在 main（只有 CLI 自己派生 journal 时才收口）；库函数不越权。

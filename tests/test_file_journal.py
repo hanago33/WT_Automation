@@ -1499,6 +1499,35 @@ class TestChainInterruptJournal(unittest.TestCase):
                             if i["journal"] == item["file_journal"])
         self.assertTrue(journal_item.get("rolled_back"), journal_item)
 
+    def test_in_flight_kept_until_rollback_entry_registered(self):
+        """P1-1 窄窗口：runner 返回后、登记完成前被打断时，in_flight 必须仍在。"""
+        out = Path(tempfile.mkdtemp())
+        row = {"_row": 1, "case": _EXPORT_GUID, "synthesis": 2,
+               "output-dir": str(out / "case1"), "name": "DEMO"}
+        step = {"section": "export-result", "calls": [], "status": "running",
+                "reason": ""}
+        box = {"current": None}
+
+        class _InterruptSink(list):
+            def append(self, item):
+                raise KeyboardInterrupt()
+
+        def _runner(job):
+            return {"ok": True, "exit_code": 0, "message": "ok"}
+
+        with self.assertRaises(KeyboardInterrupt):
+            eb._run_export_result_step(
+                step, [row], db="MUPLocalDb_x_verify", apply=True,
+                default_site="DEMO", base_dirs=[], vault_root=None,
+                reader=None, output_probe="", call_index=0,
+                export_runner=_runner,
+                case_resolver=lambda token, vault: (_EXPORT_GUID, "direct"),
+                out_dir=out, run_id="r1", file_journals=[],
+                rollback_plan_sink=_InterruptSink(), in_flight_box=box)
+        self.assertIsNotNone(box["current"], "登记窗口内 in_flight 不得提前清空")
+        self.assertEqual(box["current"]["order"], 1)
+        self.assertEqual(box["current"]["sheet"], "export-result")
+
 
 # --- P1-1：写者已执行 DB 回滚时不得二次执行 rollback.sql --------------------
 

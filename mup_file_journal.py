@@ -29,6 +29,11 @@ DB 写入有 `rollback.sql`，文件写入过去没有撤销面：写后校验�
 * 跨 run 隔离：多 run 共用的交付目录里，写者默认 journal 用 `unique_journal_path()`
   按「时间戳 + uuid」起名；调用方显式传入共享 journal 时，用
   `rollback(from_index=N)` 只撤本次调用新增的条目（N = 调用前的 `len(entries)`）。
+  共享 journal 只保证**串行**生产者安全；并发写请让每个 run 用独立 journal
+  （`FileJournal` 不加文件锁，`_flush` 全量覆盖）。
+* overwrite 备份默认落在 `<journal 同目录>/backups/`（写者可显式指定
+  `<root>/.mup_file_journal_backups`）。它是回滚还原所需的正常产物，成功
+  `mark_completed()` 后由调用方/运维清理；不属于孤儿文件。
 """
 from __future__ import annotations
 
@@ -293,7 +298,8 @@ class FileJournal:
         if self._completed:
             raise FileJournalError(
                 f"journal 已标记 completed，拒绝追加记录: {self.path}；"
-                "复跑请用新的 --file-journal 路径"
+                "复跑请用新的 --file-journal 路径（Excel 链请换 --out-dir，"
+                "或使用 unique_journal_path 派生新名）"
             )
         checked = self._validate_entry(entry, len(self._entries))
         self._entries.append(checked)
