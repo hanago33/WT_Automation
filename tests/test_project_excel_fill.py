@@ -1,0 +1,377 @@
+# encoding: utf-8
+"""mup_project_excel_fill：项目文件夹 → Excel 全链工作簿的纯映射 / 集成 / Launcher helper 测试。
+
+三组：
+  1. 纯映射单测（合成 summary dict，不读真实项目文件夹）；
+  2. 示例项目文件夹集成（默认跳过不存在时），验证回读后无 schema 外列且 ok=True；
+  3. Launcher 纯 helper（不建 Tk）：默认路径、副本库白名单、退出码文案。
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import mup_excel_build as eb
+import mup_project_excel_fill as fill
+
+ROOT = Path(__file__).resolve().parents[1]
+# 示例项目文件夹（开发/手工验证用，只读）；不存在时整组跳过，可用环境变量指向别的项目
+EXAMPLE_PATH = os.environ.get(
+    "WT_EXCEL_CHAIN_EXAMPLE", r"C:\Users\liao\Desktop\202608_Test\202608_Test")
+
+
+def _point(name, category, x, y, z=125.0):
+    return {"name": name, "category": category, "x": x, "y": y, "z": z}
+
+
+def _summary(**overrides):
+    """合成 summary（形状照 summarize_project_work_dir）。"""
+    data = {
+        "project_name": "SYNTH",
+        "work_dir": r"C:\projects\SYNTH",
+        "projection_abbrev": "CGCS2000 43",
+        "terrain_file": r"C:\projects\SYNTH\03-WT输入\02-地形图\terrain.tif",
+        "terrain_name": "terrain",
+        "terrain_selection": "crs_4531",
+        "turbine_curve": r"C:\projects\SYNTH\04-功率曲线\WT6250D220_A.4.wtg",
+        "turbine_type": "WT6250D220_A.4",
+        "cp_version": "华润Ⅰ类-0.429",
+        "turbine_description": "WT6250D220 (6250 kW)",
+        "thrust_curve": "",
+        "config_file": "",
+        "config_source": "none",
+        "roughness_file": "",
+        "roughness_index": "ESA2020.txt",
+        "roughness_source": "builtin",
+        "mast_ids": ["M1", "M2"],
+        "masts": [
+            {"mastName": "M1", "longitude": "129.1", "latitude": "46.1", "elevation": "101",
+             "hubHeight": "125", "utmX": "43555697.968", "utmY": "5133880.894",
+             "meteoName": "M1_125_Auto"},
+            {"mastName": "M2", "longitude": "129.2", "latitude": "46.2", "elevation": "98",
+             "hubHeight": "120", "utmX": "43557000.000", "utmY": "5136000.000",
+             "meteoName": "M2_120_Auto"},
+        ],
+        "mast_data": [
+            {"mastName": "M1", "tim": r"C:\projects\SYNTH\m1-tim.txt",
+             "ti": r"C:\projects\SYNTH\m1-TI.txt", "tis": r"C:\projects\SYNTH\m1-TISD.txt"},
+            {"mastName": "M2", "tim": r"C:\projects\SYNTH\m2-tim.txt",
+             "ti": r"C:\projects\SYNTH\m2-TI.txt", "tis": r"C:\projects\SYNTH\m2-TISD.txt"},
+        ],
+        "spatial_domain": {"square_domain": {"nw_corner": {"x": 1.0, "y": 2.0},
+                                             "se_corner": {"x": 3.0, "y": 4.0}}},
+        "domain_center_x": "43552948.938",
+        "domain_center_y": "5144983.166",
+        "domain_radius_r": "19237",
+        "domain_nw_x": "43539346.7",
+        "domain_nw_y": "5158585.4",
+        "domain_se_x": "43566551.2",
+        "domain_se_y": "5131380.9",
+        "output_dir": "",
+        "output_masts": [],
+    }
+    data.update(overrides)
+    return data
+
+
+SYNTH_POINTS = [
+    _point("M1", "CFT", 43555697.968, 5133880.894),
+    _point("M2", "CFT", 43557000.0, 5136000.0),
+    _point("JWD1", "JWD", 43557986.525, 5136125.583),
+    _point("JWD2", "JWD", 43547911.351, 5144931.285),
+]
+
+
+class TestBuildRowsMapping(unittest.TestCase):
+    """纯映射：不读文件、不写盘，只断言行形状与取值来源。"""
+
+    def setUp(self):
+        self.rows, self.warnings, self.missing, self.errors = fill.build_rows(
+            _summary(), SYNTH_POINTS)
+
+    def test_no_errors(self):
+        self.assertEqual(self.errors, [])
+        self.assertEqual(set(self.rows), set(fill.GENERATED_SHEETS))
+
+    def test_project_row(self):
+        self.assertEqual(self.rows["project"], [{"name": "SYNTH"}])
+
+    def test_site_row_center_radius(self):
+        row = self.rows["site"][0]
+        self.assertEqual(row["name"], "SYNTH")
+        self.assertAlmostEqual(row["center-x"], 43552948.938)
+        self.assertAlmostEqual(row["center-y"], 5144983.166)
+        self.assertEqual(row["radius"], 19237)
+        self.assertIn("SYNTH", row["description"])
+
+    def test_terrain_row_is_tif_mode(self):
+        row = self.rows["terrain"][0]
+        self.assertEqual(row["site"], "SYNTH")
+        self.assertEqual(row["tif"], _summary()["terrain_file"])
+        self.assertEqual(row["terrain-name"], "terrain")
+        self.assertEqual(row["target-epsg"], 4531)
+        self.assertTrue(row["mount-site"])
+        self.assertEqual(row["access-level"], 2)
+        # 模板行是 mount-stream 模式，必须被清空（否则 validate 判二选一失败）
+        self.assertIsNone(row["mount-stream"])
+
+    def test_roughness_row(self):
+        row = self.rows["roughness"][0]
+        self.assertEqual(row["site"], "SYNTH")
+        self.assertEqual(row["source"], fill.DEFAULT_ROUGHNESS_SOURCE)
+        self.assertEqual(row["index-file"], "ESA2020.txt")
+
+    def test_weather_rows_per_mast(self):
+        rows = self.rows["weather"]
+        self.assertEqual([row["name"] for row in rows], ["M1_125_Auto", "M2_120_Auto"])
+        self.assertEqual([row["height"] for row in rows], [125.0, 120.0])
+        self.assertAlmostEqual(rows[0]["lat"], 46.1)
+        self.assertAlmostEqual(rows[0]["lon"], 129.1)
+        self.assertEqual(rows[0]["elev"], 101.0)
+        for row in rows:
+            # 模板行的 tim-from（按库内气象名反查）必须清掉，否则与 tim/mast-txt 冲突
+            self.assertIsNone(row["tim-from"])
+            self.assertTrue(row.get("mast-txt") or row.get("tim"))
+
+    def test_weather_windographer_text_uses_mast_txt(self):
+        """非内部 .tim 必须走 mast-txt（写者 --tim 只收 VERSION2.0）。"""
+        rows = self.rows["weather"]
+        self.assertTrue(all(row.get("mast-txt") for row in rows))
+        self.assertTrue(all("tim" not in row or row.get("tim") is None for row in rows))
+        self.assertTrue(any("mast-txt" in text for text in self.warnings))
+
+    def test_weather_internal_tim_stays_in_tim_column(self):
+        handle = tempfile.NamedTemporaryFile(suffix="-tim.txt", delete=False)
+        handle.write(b"VERSION2.0\nsome,tim\n")
+        handle.close()
+        self.addCleanup(lambda: os.path.exists(handle.name) and os.unlink(handle.name))
+        summary = _summary(mast_data=[
+            {"mastName": "M1", "tim": handle.name, "ti": "", "tis": ""},
+            {"mastName": "M2", "tim": handle.name, "ti": "", "tis": ""},
+        ])
+        rows, _warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["weather"][0]["tim"], handle.name)
+        self.assertNotIn("mast-txt", rows["weather"][0])
+
+    def test_turbine_row(self):
+        row = self.rows["turbine"][0]
+        self.assertEqual(row["name"], "WT6250D220_A.4")
+        self.assertEqual(row["wtg"], _summary()["turbine_curve"])
+        self.assertEqual(row["version-name"], "华润Ⅰ类-0.429")
+        self.assertEqual(row["model"], "WT6250D220_A.4")
+        self.assertEqual(row["hub-height"], 125.0)
+        self.assertEqual(row["air-density"], fill.DEFAULT_AIR_DENSITY)
+
+    def test_element_rows_cover_all_points(self):
+        rows = self.rows["element"]
+        self.assertEqual([row["label"] for row in rows], ["M1", "M2", "JWD1", "JWD2"])
+        self.assertEqual([row["kind"] for row in rows], ["mast", "mast", "turbine", "turbine"])
+        self.assertEqual([row["z"] for row in rows], [125.0, 120.0, 125.0, 125.0])
+        for row in rows:
+            self.assertEqual(row["site"], "SYNTH")
+        # CFT 用本塔海拔；JWD 没有高程来源（不编造）
+        self.assertEqual(rows[0]["ground-elevation"], 101.0)
+        self.assertNotIn("ground-elevation", rows[2])
+        self.assertTrue(any("ground-elevation" in text for text in self.warnings))
+
+    def test_mapping_row_corners(self):
+        row = self.rows["mapping"][0]
+        self.assertEqual(row["site"], "SYNTH")
+        self.assertAlmostEqual(row["nw-x"], 43539346.7)
+        self.assertAlmostEqual(row["se-y"], 5131380.9)
+
+    def _square(self):
+        return _summary(domain_nw_x="0", domain_nw_y="1000",
+                        domain_se_x="250", domain_se_y="750")
+
+    def test_mapping_snaps_span_to_step(self):
+        """跨度不是步长整数倍时，NW 角不动、SE 角内缩不到一步（写者 input_invalid 的硬约束）。"""
+        rows, warnings, _missing, errors = fill.build_rows(
+            self._square(), SYNTH_POINTS, {"mapping_step": 100})
+        self.assertEqual(errors, [])
+        row = rows["mapping"][0]
+        self.assertAlmostEqual(row["nw-x"], 0.0)
+        self.assertAlmostEqual(row["nw-y"], 1000.0)
+        self.assertAlmostEqual(row["se-x"], 200.0)
+        self.assertAlmostEqual(row["se-y"], 800.0)
+        self.assertTrue(any("取整" in text for text in warnings))
+
+    def test_mapping_untouched_without_step(self):
+        rows, _warnings, _missing, errors = fill.build_rows(self._square(), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        row = rows["mapping"][0]
+        self.assertAlmostEqual(row["se-x"], 250.0)
+        self.assertAlmostEqual(row["se-y"], 750.0)
+
+    def test_cfd_row(self):
+        row = self.rows["cfd"][0]
+        self.assertEqual(row["site"], "SYNTH")
+        self.assertEqual(row["stability"], 2)
+        self.assertIsNone(row["directions"])
+        self.assertEqual(row["climatology"], "M1_125_Auto")
+
+    def test_synthesis_row(self):
+        row = self.rows["synthesis"][0]
+        self.assertEqual(row["site"], "SYNTH")
+        self.assertEqual(row["name"], "SYNTH")
+        self.assertTrue(row["seed"])
+        self.assertEqual(row["reference-climatology"], "M1_125_Auto")
+        self.assertEqual(row["reference-element"], "M1")
+        self.assertEqual(row["element-types"],
+                         "JWD1=WT6250D220_A.4;JWD2=WT6250D220_A.4")
+        self.assertEqual(row["element-climatology"], "M1=M1_125_Auto;M2=M2_120_Auto")
+        self.assertEqual(row["element-height"], "M1=125.0;M2=120.0")
+        # 写者判 --element-type 与 --wind-turbine-type 互斥：后者必须留空
+        self.assertIsNone(row.get("wind-turbine-type"))
+
+    def test_no_rows_for_dropped_sheets(self):
+        for sheet in fill.DROPPED_SHEETS:
+            self.assertEqual(self.rows.get(sheet, []), [])
+
+    def test_overrides_change_names(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"site_name": "站点X", "synthesis_name": "综合Y"})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["site"][0]["name"], "站点X")
+        self.assertEqual(rows["synthesis"][0]["name"], "综合Y")
+        for sheet in ("terrain", "roughness", "element", "mapping", "cfd"):
+            self.assertEqual(rows[sheet][0]["site"], "站点X", sheet)
+
+    def test_missing_inputs_are_errors(self):
+        summary = _summary(terrain_file="", turbine_curve="", mast_data=[])
+        _rows, _warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        joined = "\n".join(errors)
+        self.assertIn("地形", joined)
+        self.assertIn("功率曲线", joined)
+        self.assertIn("tim/TI/TISD", joined)
+
+    def test_missing_optional_inputs_only_warn(self):
+        _rows, _warnings, missing, errors = fill.build_rows(_summary(), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        joined = "\n".join(missing)
+        self.assertIn("推力曲线", joined)
+        self.assertIn("配置 XML", joined)
+        self.assertIn("粗糙度", joined)
+
+
+class TestBuildWorkbookNoFiles(unittest.TestCase):
+    """目录/模板缺失时不抛异常、不写文件。"""
+
+    def test_bad_work_dir(self):
+        target = Path(tempfile.mkdtemp()) / "out.xlsx"
+        result = fill.build_workbook(r"C:\no\such\dir", target)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.errors)
+        self.assertFalse(target.exists())
+
+    def test_bad_template(self):
+        target = Path(tempfile.mkdtemp()) / "out.xlsx"
+        result = fill.build_workbook(str(ROOT), target, template=ROOT / "nope.xlsx")
+        self.assertFalse(result.ok)
+        self.assertFalse(target.exists())
+
+
+@unittest.skipUnless(os.path.isdir(EXAMPLE_PATH),
+                     "示例项目文件夹不存在（可用 WT_EXCEL_CHAIN_EXAMPLE 覆盖）")
+class TestExampleProjectWorkbook(unittest.TestCase):
+    """示例项目文件夹集成：生成 → 回读 → 断言每个板块都有行且无 schema 外列。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.mkdtemp(prefix="excel_chain_fill_")
+        cls.target = Path(cls.temp) / "202608_Test_全链.xlsx"
+        cls.result = fill.build_workbook(EXAMPLE_PATH, cls.target)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.temp, ignore_errors=True)
+
+    def test_ok_and_file_written(self):
+        self.assertTrue(self.result.ok, "\n".join(self.result.errors))
+        self.assertTrue(self.target.is_file())
+        self.assertEqual(self.result.workbook_path, self.target)
+
+    def test_every_sheet_has_rows(self):
+        expected = {"project": 1, "site": 1, "terrain": 1, "roughness": 1,
+                    "weather": 2, "turbine": 1, "element": 5, "mapping": 1,
+                    "cfd": 1, "synthesis": 1}
+        actual = {sheet: len(self.result.rows.get(sheet) or []) for sheet in expected}
+        self.assertEqual(actual, expected)
+
+    def test_parse_workbook_has_no_schema_out_columns(self):
+        _tables, warnings, _base_dirs = eb.parse_workbook(self.target)
+        offenders = [text for text in warnings if "未知列" in text or "未知 sheet" in text]
+        self.assertEqual(offenders, [])
+
+    def test_dropped_sheets_absent(self):
+        _tables, _warnings, _base_dirs = eb.parse_workbook(self.target)
+        import openpyxl
+        book = openpyxl.load_workbook(self.target, read_only=True)
+        try:
+            for sheet in fill.DROPPED_SHEETS:
+                self.assertNotIn(sheet, book.sheetnames)
+        finally:
+            book.close()
+
+    def test_example_values(self):
+        rows = self.result.rows
+        self.assertEqual(rows["project"][0]["name"], "202608_Test")
+        self.assertEqual(rows["terrain"][0]["target-epsg"], 4531)
+        self.assertEqual(rows["weather"][0]["name"], "C1831_125_Auto")
+        self.assertEqual(rows["turbine"][0]["version-name"], "华润Ⅰ类-0.429")
+        self.assertEqual([row["label"] for row in rows["element"]],
+                         ["C1831", "C1832", "JWD1", "JWD2", "JWD3"])
+        self.assertEqual(rows["synthesis"][0]["reference-climatology"], "C1831_125_Auto")
+
+    def test_mapping_span_is_step_multiple(self):
+        """模板步长参与映射：跨度必须是它的整数倍，否则写者 input_invalid 硬拒。"""
+        row = self.result.rows["mapping"][0]
+        for span in (row["se-x"] - row["nw-x"], row["nw-y"] - row["se-y"]):
+            self.assertAlmostEqual(span % 100.0, 0.0, places=6)
+
+
+class TestLauncherHelpers(unittest.TestCase):
+    """Launcher 纯 helper（不建 Tk）：默认路径 / 副本库白名单 / 退出码文案。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import WT_Launcher
+        cls.app = WT_Launcher.LauncherApp
+
+    def test_default_xlsx_path(self):
+        path = self.app._excel_chain_default_xlsx(r"C:\proj\DEMO", "DEMO", "20260101_010101")
+        self.assertEqual(path, os.path.join(r"C:\proj\DEMO", "04-WT输出",
+                                            "DEMO_全链_20260101_010101.xlsx"))
+
+    def test_default_xlsx_path_falls_back_to_dir_name(self):
+        path = self.app._excel_chain_default_xlsx(r"C:\proj\DEMO", "", "S")
+        self.assertTrue(os.path.basename(path) == "DEMO_全链_S.xlsx")
+
+    def test_default_out_dir(self):
+        path = self.app._excel_chain_default_out_dir(r"C:\proj\DEMO", "20260101")
+        self.assertEqual(path, os.path.join(r"C:\proj\DEMO", "04-WT输出",
+                                            "excel_chain_20260101"))
+
+    def test_copy_db_whitelist(self):
+        for good in ("MUPLocalDb_verify", "MUPLocalDb_test", "MUPLocalDb_SANDBOX"):
+            self.assertTrue(self.app._excel_chain_copy_db_ok(good), good)
+        for bad in ("MUPLocalDb", "", "   ", "MUPLocalDb_test2", None):
+            self.assertFalse(self.app._excel_chain_copy_db_ok(bad), bad)
+
+    def test_status_text_mentions_exit_code_and_manifest(self):
+        text = self.app._excel_chain_status_text(0, r"C:\out\manifest.json")
+        self.assertIn("exit=0", text)
+        self.assertIn("manifest.json", text)
+        # 没有 manifest 路径时不拼 "manifest=" 段（文案里提到 rollback_summary 是允许的）
+        self.assertNotIn("manifest=", self.app._excel_chain_status_text(3, ""))
+        for code in (2, 3):
+            self.assertIn("exit={}".format(code), self.app._excel_chain_status_text(code))
+
+
+if __name__ == "__main__":
+    unittest.main()
