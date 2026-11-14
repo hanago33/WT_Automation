@@ -428,6 +428,11 @@ def parse_wtg(path: Path) -> ImportResult:
             False, ImportCode.INPUT,
             "PerformanceTable 含 {} 张 DataTable（同一密度下多套曲线数据）。当前只支持一套："
             "请拆成多次导入，或先确认业务需求".format(len(data_tables)))
+    if not data_tables:
+        # 旧路径 DataTable 缺失时 findall 返回空表、由下方「无 DataPoint」兜底；
+        # 现在要取 data_tables[0]，必须先把这一边界显式化，否则 IndexError 越过 Result。
+        return ImportResult(
+            False, ImportCode.INPUT, "PerformanceTable 内没有 DataTable（无曲线可导入）")
     if table.get("AirDensity"):
         try:
             wtg.air_density = float(table.get("AirDensity"))
