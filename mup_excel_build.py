@@ -2589,12 +2589,16 @@ def _in_flight_gap_hint(old_in_flight: dict) -> str:
 
     null journal（manifest 未记路径）不给出 `mup_file_journal.rollback_journal(...)`
     的函数调用外形：没有路径就没有可执行入口，只会误导人工去找一个不存在的 journal。
+    记了路径但写者尚未起跑时 journal 也可能还没落盘（实测存在这个窗口），所以提示里
+    同时说明「文件不存在就只核对 work_dir」，不把函数调用当成必然可用的入口。
     """
     in_flight_work_dir = old_in_flight.get("work_dir") or "(manifest 未记 work_dir)"
     in_flight_journal = old_in_flight.get("file_journal")
     if in_flight_journal:
-        file_face = "文件面可用 `mup_file_journal.rollback_journal({})` 手工撤销".format(
-            in_flight_journal)
+        file_face = (
+            "文件面可用 `mup_file_journal.rollback_journal({})` 手工撤销"
+            "（若该文件不存在，说明写者尚未落盘 journal，核对 work_dir 即可）".format(
+                in_flight_journal))
     else:
         file_face = "manifest 未记 journal 路径，文件面无从手工撤销"
     return (

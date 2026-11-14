@@ -44,6 +44,52 @@ from tools.verify_form_fill_datalayer import build_copy_db  # noqa: E402
 DRILL_DB = "MUPLocalDb_ctrlc_drill_verify"
 SAMPLE = REPO / "samples" / "e2e_fullchain_sample.xlsx"
 
+ZERO_DB_STATE = {"projects": 0, "sites": 0, "parks": 0, "files": 0}
+# 中断落点：写者仍在 large-park 调用 in-flight，还是调用已成功返回、撤销面已登记。
+WINDOW_IN_FLIGHT = "in_flight"
+WINDOW_POST_REGISTRATION = "post_registration"
+WINDOW_NONE = "none"
+
+
+def classify_window(interrupted, interrupted_items) -> str:
+    """按 rollback_plan 的 interrupted 标记判断 Ctrl-C 落在哪个窗口。
+
+    `in_flight` 走 in_flight 恢复面（largepark_plan.json + files_journal），
+    `post_registration` 走已登记的 rollback_plan/文件 journal。两者都必须零残留，
+    但只有前者覆盖「写者未返回」的文件面恢复路径。
+    """
+    if not interrupted:
+        return WINDOW_NONE
+    if any(i.get("sheet") == "large-park" for i in (interrupted_items or [])):
+        return WINDOW_IN_FLIGHT
+    return WINDOW_POST_REGISTRATION
+
+
+def failed_assertions(result: dict) -> list:
+    """List every unmet drill assertion, so a false verdict says why.
+
+    `ok` 仍是严格判据：必须证明 large-park 调用 in-flight 被打断（文件面恢复路径）。
+    落在相邻窗口的零残留运行会列出 `large-park in-flight`，不会被误读成"有残留"。
+    """
+    failed = []
+    if not result.get("watchdog_fired"):
+        failed.append("watchdog_fired")
+    if not result.get("interrupted"):
+        failed.append("interrupted")
+    if not result.get("covers_file_journal_live"):
+        failed.append("large-park in-flight（文件面未被 in-flight 打断）")
+    if not (result.get("interrupt_rollback") or {}).get("ok"):
+        failed.append("interrupt_rollback")
+    if result.get("leftover_files"):
+        failed.append("leftover_files")
+    if result.get("file_still_exists"):
+        failed.append("file_still_exists")
+    if result.get("fingerprint_diff"):
+        failed.append("fingerprint_diff")
+    if result.get("db_state") != ZERO_DB_STATE:
+        failed.append("db_state")
+    return failed
+
 
 def new_vault() -> Path:
     base = Path(tempfile.mkdtemp(prefix="ctrlc_drill_"))
@@ -131,12 +177,10 @@ def attempt(delay: float, tag: str, baseline: dict, db: str, excel: Path) -> dic
         "db_state": db_state(db),
         "log_tail": buf.getvalue().splitlines()[-25:],
     }
-    result["ok"] = bool(
-        result["watchdog_fired"] and result["interrupted"] and lp_items
-        and result["interrupt_rollback"] and result["interrupt_rollback"].get("ok")
-        and not (result["leftover_files"] or [])
-        and not result["file_still_exists"] and not diff
-        and result["db_state"] == {"projects": 0, "sites": 0, "parks": 0, "files": 0})
+    result["window"] = classify_window(result["interrupted"], result["interrupted_items"])
+    result["covers_file_journal_live"] = result["window"] == WINDOW_IN_FLIGHT
+    result["failed_assertions"] = failed_assertions(result)
+    result["ok"] = not result["failed_assertions"]
     return result
 
 
@@ -191,10 +235,13 @@ def main(argv=None) -> int:
                      ensure_ascii=False, indent=2))
     for item in out["attempts"]:
         print("attempt", item["tag"], "delay", item["delay_s"], "ok", item["ok"],
-              "rc", item["rc"], "interrupted", item["interrupted"],
+              "window", item.get("window"), "rc", item["rc"],
+              "interrupted", item["interrupted"],
               "rb", (item.get("interrupt_rollback") or {}).get("ok"),
               "leftovers", item.get("leftover_files"),
               "file_still", item.get("file_still_exists"), "diff", item.get("fingerprint_diff"))
+        if item.get("failed_assertions"):
+            print("  failed_assertions:", "; ".join(item["failed_assertions"]))
     if out["ok"] and not args.keep_db:
         mw._run_sql("master", "ALTER DATABASE [{}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
                               "DROP DATABASE [{}];".format(db, db), timeout=120)

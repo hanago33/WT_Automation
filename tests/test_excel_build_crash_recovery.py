@@ -1168,6 +1168,8 @@ class TestExcelBuildCrashRecovery(unittest.TestCase):
         self.assertIn(journal_path, gap_warnings[0])
         self.assertIn("rollback_journal", gap_warnings[0],
                       "journal 非空时保持函数调用提示")
+        self.assertIn("若该文件不存在", gap_warnings[0],
+                      "写者未起跑时 journal 可能尚未落盘，提示不能只给函数调用")
 
     def test_24_null_journal_hint_has_no_rollback_journal_call_shape(self):
         """P2 #4：in_flight.file_journal 为空 → hint 不给 `rollback_journal(...)`
