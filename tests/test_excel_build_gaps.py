@@ -1137,5 +1137,61 @@ class TestAtomicRollbackWrite(unittest.TestCase):
             self.assertEqual(list(Path(td).glob("*.tmp")), [])
 
 
+class TestExcelFlagWiringP2(unittest.TestCase):
+    """2026-11-15 P2 收口：turbine owner-id / roughness allow-info-mismatch 列 → argv。"""
+
+    def setUp(self):
+        self.tmpd = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpd.cleanup)
+
+    def test_turbine_owner_id_forwards_to_argv(self):
+        row = {"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
+               "owner-id": "OWN-1", "_row": 2}
+        argv = eb.build_argv("turbine", [row], "MUPLocalDb_x_verify", False, "s",
+                             [Path.cwd()], None, None)[0]
+        self.assertIn("--owner-id", argv)
+        self.assertEqual(argv[argv.index("--owner-id") + 1], "OWN-1")
+
+    def test_turbine_owner_id_empty_does_not_forward(self):
+        row = {"wtg": "a.wtg", "name": "WT1", "version-name": "v1", "_row": 2}
+        argv = eb.build_argv("turbine", [row], "MUPLocalDb_x_verify", False, "s",
+                             [Path.cwd()], None, None)[0]
+        self.assertNotIn("--owner-id", argv)
+
+    def test_turbine_group_takes_owner_id_from_first_row(self):
+        rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
+                 "air-density": 1.225, "owner-id": "OWN-1", "_row": 2},
+                {"wtg": "b.wtg", "name": "WT1", "version-name": "v2",
+                 "air-density": 1.15, "owner-id": "OWN-1", "_row": 3}]
+        argv = eb.build_argv("turbine", rows, "MUPLocalDb_x_verify", False, "s",
+                             [Path.cwd()], None, None,
+                             payload_dir=Path(self.tmpd.name))[0]
+        self.assertIn("--curves-json", argv)
+        self.assertIn("--owner-id", argv)
+        self.assertEqual(argv[argv.index("--owner-id") + 1], "OWN-1")
+
+    def test_turbine_group_owner_id_conflict_is_build_error(self):
+        rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
+                 "air-density": 1.225, "owner-id": "OWN-1", "_row": 2},
+                {"wtg": "b.wtg", "name": "WT1", "version-name": "v2",
+                 "air-density": 1.15, "owner-id": "OWN-2", "_row": 3}]
+        with self.assertRaises(eb.BuildError):
+            eb.build_argv("turbine", rows, "MUPLocalDb_x_verify", False, "s",
+                          [Path.cwd()], None, None,
+                          payload_dir=Path(self.tmpd.name))
+
+    def test_roughness_allow_info_mismatch_forwards_to_argv(self):
+        row = {"source": "ESA10m_2020", "allow-info-mismatch": True, "_row": 2}
+        argv = eb.build_argv("roughness", [row], "MUPLocalDb_x_verify", False, "s",
+                             [Path.cwd()], None, None)[0]
+        self.assertIn("--allow-info-mismatch", argv)
+
+    def test_roughness_allow_info_mismatch_empty_does_not_forward(self):
+        row = {"source": "ESA10m_2020", "_row": 2}
+        argv = eb.build_argv("roughness", [row], "MUPLocalDb_x_verify", False, "s",
+                             [Path.cwd()], None, None)[0]
+        self.assertNotIn("--allow-info-mismatch", argv)
+
+
 if __name__ == "__main__":
     unittest.main()

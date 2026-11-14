@@ -70,7 +70,9 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
         """ROUGHNESS_COLUMNS 列名逐字对齐写者 CLI 参数。"""
         expected_cols = [
             "site", "case", "source", "index-file", "unit", "density",
-            "info-type", "file-order-index", "use-rasterization", "replace"
+            "info-type", "file-order-index", "use-rasterization", "replace",
+            # 2026-11-15 P2 收口：新列一律追加在末尾，保持既有列序稳定。
+            "allow-info-mismatch"
         ]
         self.assertEqual(list(eb.ROUGHNESS_COLUMNS.keys()), expected_cols)
         self.assertEqual(eb.SHEET_COLUMNS.get("roughness"), eb.ROUGHNESS_COLUMNS)
@@ -88,6 +90,7 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
         self.assertEqual(eb.ROUGHNESS_COLUMNS["file-order-index"]["type"], "int")
         self.assertEqual(eb.ROUGHNESS_COLUMNS["use-rasterization"]["type"], "bool")
         self.assertEqual(eb.ROUGHNESS_COLUMNS["replace"]["type"], "bool")
+        self.assertEqual(eb.ROUGHNESS_COLUMNS["allow-info-mismatch"]["type"], "bool")
 
 
 class TestManifestContract(unittest.TestCase):

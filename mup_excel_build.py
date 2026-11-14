@@ -254,6 +254,9 @@ ROUGHNESS_COLUMNS = {
     "file-order-index": _col("int", note="FileOrderIndex（金样=0）"),
     "use-rasterization": _col("bool", note="写 UseRasterization=1（金样=0）"),
     "replace": _col("bool", note="站点已有粗糙度挂载时让位（旧三行删除，回滚脚本可还原）"),
+    # 2026-11-15：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
+    "allow-info-mismatch": _col("bool", note="豁免「数值信息 ↔ 索引文件族」一致性检查"
+                                             "（粗糙度信息与站点不一致时放行；默认 false）"),
 }
 
 WEATHER_COLUMNS = {
@@ -290,6 +293,8 @@ TURBINE_COLUMNS = {
     "access-level": _col("int", choices=(0, 1, 2)),
     "air-density": _col("float"), "hub-height": _col("float"), "elevation": _col("float"),
     "golden-power": _col("path"), "golden-thrust": _col("path"),
+    # 2026-11-15：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
+    "owner-id": _col("str", note="库内所有权 Id（Ownership 表；缺省由写者按同名规则解析）"),
 }
 
 ELEMENT_COLUMNS = {
@@ -328,7 +333,8 @@ CFD_COLUMNS = {
     "auto-cvg": _col("enum", choices=("true", "false")),
     "force-all-iteration": _col("enum", choices=("true", "false")),
     "meso-micro-coupling": _col("str"),
-    "turbulence-model": _col("str", note="KL/KEPS，其它值只告警"),
+    "turbulence-model": _col("str", note="KL/KEPS（大小写不敏感，写库前统一规范化为 KL/KEPS）；"
+                                         "白名单外值默认 fail-closed，需同行 allow-unknown-enum=true"),
     "set": _col("str", note="k=v 对，分号分隔（键必须以 DAS_ 或 NSParameters_ 开头，如 NSParameters_nfirst=10;DAS_NumberIterations=30；"
                             "键不在金样快照键集合里默认拒绝，需同行的 allow-unknown-params=true）"),
     "atlas": _col("bool"), "allow-unverified-atlas": _col("bool"),
@@ -337,6 +343,9 @@ CFD_COLUMNS = {
     "template-cfd": _col("str"), "job-priority": _col("str"),
     "allow-no-mapping": _col("bool"), "allow-missing-environment": _col("bool"),
     "allow-no-element": _col("bool"),
+    # 2026-11-15：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
+    "allow-unknown-enum": _col("bool", note="允许 turbulence-model 写 KL/KEPS 白名单之外的值"
+                                            "（照写并记 plan note；默认 false=fail-closed）"),
 }
 
 SYNTHESIS_COLUMNS = {
@@ -918,6 +927,7 @@ TURBINE_GROUP_COLUMNS = (
     "blades", "power-control", "cert-norm", "wohler-exponent",
     "speed-class", "turbulence-class", "access-level", "hub-height", "elevation",
     "golden-power", "golden-thrust",
+    "owner-id",
 )
 
 
@@ -1119,8 +1129,9 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                             .format(where, row["stability"]))
         if row.get("turbulence-model") and str(row["turbulence-model"]).upper() \
                 not in ("KL", "KEPS"):
-            warnings.append("{} turbulence-model={!r} 不在 KL/KEPS（不硬拦）".format(
-                where, row["turbulence-model"]))
+            warnings.append("{} turbulence-model={!r} 不在 KL/KEPS 白名单"
+                            "（写者默认 fail-closed，集合外值需同行 allow-unknown-enum=true）"
+                            .format(where, row["turbulence-model"]))
         if row.get("climatology") and row["climatology"] not in \
                 [r.get("name") for r in weather_rows]:
             warnings.append("{} climatology={!r} 不在 weather sheet（若库内已有该对象可忽略本告警）"
@@ -1400,6 +1411,7 @@ def _turbine_spec_flags(argv: list[str], row: dict, base_dirs: list[Path]) -> No
     for column in ("blades", "power-control", "cert-norm", "wohler-exponent",
                    "speed-class", "turbulence-class", "access-level"):
         _flag(argv, column, row.get(column))
+    _flag(argv, "owner-id", row.get("owner-id"))
     _flag(argv, "golden-power", _resolve_path(str(row["golden-power"]), base_dirs)
           if row.get("golden-power") else None)
     _flag(argv, "golden-thrust", _resolve_path(str(row["golden-thrust"]), base_dirs)
@@ -1497,6 +1509,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "file-order-index", row.get("file-order-index"))
             _flag_bool(argv, "use-rasterization", row.get("use-rasterization"))
             _flag_bool(argv, "replace", row.get("replace"))
+            _flag_bool(argv, "allow-info-mismatch", row.get("allow-info-mismatch"))
             calls.append(argv)
 
     elif sheet == "weather":
@@ -1647,6 +1660,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag_bool(argv, "atlas", row.get("atlas"))
             _flag_bool(argv, "allow-unverified-atlas", row.get("allow-unverified-atlas"))
             _flag_bool(argv, "allow-unknown-params", row.get("allow-unknown-params"))
+            _flag_bool(argv, "allow-unknown-enum", row.get("allow-unknown-enum"))
             _flag(argv, "atlas-nb-micro-x", row.get("atlas-nb-micro-x"))
             _flag(argv, "atlas-nb-micro-y", row.get("atlas-nb-micro-y"))
             _flag_bool(argv, "allow-no-mapping", row.get("allow-no-mapping"))
