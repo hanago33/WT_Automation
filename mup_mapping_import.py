@@ -383,12 +383,14 @@ def _rollback_sql(plan: MappingPlan) -> str:
 def _verify(db: str, plan: MappingPlan) -> mw.ImportResult:
     lit = mw._sql_literal
     try:
-        # 末列是 Label 的库内 0/1 判等（_sql_text_eq，site 面 _verify 同口径）：
-        # 读回的 Label 文本要走 sqlcmd 输出通道，CP936 下可能被二次改写，不足以当证据；
-        # 中文 Label 经文本通道读回必然失配，会误报 verify 失败（进而误回滚）。
+        # P0-5 同族收口：用户可输文本不得以裸列形式进 `|` 分列输出通道。裸 `Label`
+        # 列已删除（没有任何 check 用它，含 `|` 的 Label 反而会把读回行拆错位 →
+        # 误触发自动回滚）；Label 判等只用末列库内 0/1（_sql_text_eq，site 面 _verify
+        # 同口径）——读回的 Label 文本走 sqlcmd 输出通道，CP936 下可能被二次改写，
+        # 不足以当证据。
         rows = mw._query_rows(
             db,
-            "SELECT Label, Discriminator, Parent_Id, State, Quad_HZCoordType,"
+            "SELECT Discriminator, Parent_Id, State, Quad_HZCoordType,"
             "Quad_Origin_X, Quad_Origin_Y, Quad_Origin_Z,"
             "Quad_Edge1_X, Quad_Edge1_Y, Quad_Edge1_NbStep, Quad_Edge1_StepLength,"
             "Quad_Edge2_X, Quad_Edge2_Y, Quad_Edge2_NbStep, Quad_Edge2_StepLength,"
@@ -403,9 +405,9 @@ def _verify(db: str, plan: MappingPlan) -> mw.ImportResult:
     r = rows[0]
     # 回读形状本身也要断言：列数不足/值不可解析必须是 verify_failed（进而自动回滚），
     # 不能变成 IndexError 冒到调用方 —— 那会让库里留下没有回滚的残留行（P1-A 同族）。
-    if len(r) < 18:
+    if len(r) < 17:
         return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                               "写后校验回读列数不足：期望 18，实得 %d（%r）" % (len(r), r))
+                               "写后校验回读列数不足：期望 17，实得 %d（%r）" % (len(r), r))
     try:
         return _check_row(plan, r)
     except (ValueError, TypeError, IndexError) as exc:
@@ -414,7 +416,8 @@ def _verify(db: str, plan: MappingPlan) -> mw.ImportResult:
 
 
 def _check_row(plan: MappingPlan, r: list) -> mw.ImportResult:
-    """逐列比对 + 角点反算。调用方保证 r 有 18 列（末列=Label 库内判等 0/1）；
+    """逐列比对 + 角点反算。调用方保证 r 有 17 列（末列=Label 库内判等 0/1，
+    裸 Label 列已删，P0-5 同族收口）；
     解析异常由 _verify 转成 verify_failed。"""
     spec = plan.spec
 
@@ -425,26 +428,26 @@ def _check_row(plan: MappingPlan, r: list) -> mw.ImportResult:
         return int(r[idx])
 
     checks = {
-        # Label 用库内 0/1 判等结果（第 18 列），不过 sqlcmd 文本通道。
-        "label": integer(17) == 1,
-        "discriminator": r[1] == DISC_MAPPING,
-        "parent_is_site": r[2] == plan.site_id,
-        "state": integer(3) == 0,
-        "hz_coord_type": integer(4) == int(spec.hz_coord_type),
-        "origin_x": abs(num(5) - plan.origin_x) < 1e-6,
-        "origin_y": abs(num(6) - plan.origin_y) < 1e-6,
-        "height": abs(num(7) - float(spec.height)) < 1e-6,
-        "edge1_axis": abs(num(8) - 1.0) < 1e-9 and abs(num(9)) < 1e-9,
-        "edge1_nbstep": integer(10) == plan.nb_step_x,
-        "edge1_step": abs(num(11) - float(spec.step)) < 1e-6,
-        "edge2_axis": abs(num(12)) < 1e-9 and abs(num(13) - 1.0) < 1e-9,
-        "edge2_nbstep": integer(14) == plan.nb_step_y,
-        "edge2_step": abs(num(15) - float(spec.step)) < 1e-6,
-        "config_link": integer(16) == (1 if plan.link_configuration else 0),
+        # Label 用库内 0/1 判等结果（第 17 列），不过 sqlcmd 文本通道。
+        "label": integer(16) == 1,
+        "discriminator": r[0] == DISC_MAPPING,
+        "parent_is_site": r[1] == plan.site_id,
+        "state": integer(2) == 0,
+        "hz_coord_type": integer(3) == int(spec.hz_coord_type),
+        "origin_x": abs(num(4) - plan.origin_x) < 1e-6,
+        "origin_y": abs(num(5) - plan.origin_y) < 1e-6,
+        "height": abs(num(6) - float(spec.height)) < 1e-6,
+        "edge1_axis": abs(num(7) - 1.0) < 1e-9 and abs(num(8)) < 1e-9,
+        "edge1_nbstep": integer(9) == plan.nb_step_x,
+        "edge1_step": abs(num(10) - float(spec.step)) < 1e-6,
+        "edge2_axis": abs(num(11)) < 1e-9 and abs(num(12) - 1.0) < 1e-9,
+        "edge2_nbstep": integer(13) == plan.nb_step_y,
+        "edge2_step": abs(num(14) - float(spec.step)) < 1e-6,
+        "config_link": integer(15) == (1 if plan.link_configuration else 0),
     }
     # 角点反算：Origin + Edge1/Edge2 必须还原用户给定的西北/东南角
-    checks["corner_east_edge"] = abs(num(5) + num(11) * integer(10) - spec.se_x) < 1e-6
-    checks["corner_north_edge"] = abs(num(6) + num(15) * integer(14) - spec.nw_y) < 1e-6
+    checks["corner_east_edge"] = abs(num(4) + num(10) * integer(9) - spec.se_x) < 1e-6
+    checks["corner_north_edge"] = abs(num(5) + num(14) * integer(13) - spec.nw_y) < 1e-6
     if not all(checks.values()):
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致",
                                data={"checks": checks, "row": r})

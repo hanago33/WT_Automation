@@ -1636,7 +1636,7 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
             f"(SELECT CASE WHEN Hash={hx(plan.meta.md5)} THEN 1 ELSE 0 END "
             f"FROM dbo.Files WHERE Id={lit(plan.file_id)}),"
             f"ISNULL((SELECT Size FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)}),0),"
-            f"(SELECT COUNT(*) FROM dbo.Files WHERE Path={lit(plan.vault_rel_path)}),"
+            f"(SELECT COUNT(*) FROM dbo.Files WHERE Path={mw._sql_text(plan.vault_rel_path)}),"
             f"(SELECT {mw._sql_text_eq('Path', plan.vault_rel_path)} "
             f"FROM dbo.Files WHERE Id={lit(plan.file_id)}),"
             f"(SELECT {mw._sql_text_eq('DisplayName', plan.display_name)} "
@@ -1658,9 +1658,13 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
 
     # 金样模板逐字段（Files 22 列的审计列全 NULL + GeoData 关键字段）
     try:
+        # P0-5 同族收口：用户可输文本不得以裸列形式进 `|` 分列输出通道。Path/
+        # DisplayName/Title/FileName/Description 都是未使用的裸文本列（判等证据已由
+        # 第一条查询的 0/1 列给出），含 `|` 时会把读回行拆错位 → 金样逐字段校验全体
+        # 偏移 → 误报 verify 失败（进而误回滚），故全部删除。
         frow = mw._query_rows(
             db,
-            "SELECT Path, RemoteStatus, Size, DisplayName, TimeStampStr, OfflineTimeStampStr, "
+            "SELECT RemoteStatus, Size, TimeStampStr, OfflineTimeStampStr, "
             "WktProjection, IsFromPostCFD, Discriminator, CustomLocation_Id, ParentFile_Id, "
             "OPTWTLInput_Id, ClimatologyTimeSeries_Id, LargeParkFile_Id, WindResourceMap_Id, "
             "ProjectDocument_Id, ClimatoMultiMesoAssociation_File_Id, "
@@ -1668,8 +1672,8 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
             f"FROM dbo.Files WHERE Id={lit(plan.file_id)};")
         grow = mw._query_rows(
             db,
-            "SELECT Title, FileName, FileExtension, Nature, Longitude, Latitude, Epsg, "
-            "Discriminator, File_Id, OGCStream_Id, Description, AccessLevel, FootprintJSON, "
+            "SELECT FileExtension, Nature, Longitude, Latitude, Epsg, "
+            "Discriminator, File_Id, OGCStream_Id, AccessLevel, FootprintJSON, "
             f"CreatorId, OwnerId FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)};")
         checks = {}
         if frow:
@@ -1677,26 +1681,26 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
             # 文本列改用第一条查询的库内 0/1 判等结果（text_eq = [Path, DisplayName,
             # Title, FileName]），不过 sqlcmd 文本通道（理由见上方 text_eq 注释）。
             checks["files_path"] = text_eq[0] == 1
-            checks["files_remote_status"] = int(f[1]) == 0
-            checks["files_size"] = int(f[2]) == int(plan.meta.size_bytes)
+            checks["files_remote_status"] = int(f[0]) == 0
+            checks["files_size"] = int(f[1]) == int(plan.meta.size_bytes)
             checks["files_display"] = text_eq[1] == 1
-            checks["files_disc"] = f[8] == DISC_FILE_OROGRAPHY
-            checks["files_audit_null"] = all(v == "NULL" for v in (f[4], f[5], f[6], f[7],
-                                                                    f[9], f[10], f[11], f[12],
-                                                                    f[13], f[14], f[15], f[16],
-                                                                    f[17], f[18], f[19]))
+            checks["files_disc"] = f[6] == DISC_FILE_OROGRAPHY
+            checks["files_audit_null"] = all(v == "NULL" for v in (f[2], f[3], f[4], f[5],
+                                                                    f[7], f[8], f[9], f[10],
+                                                                    f[11], f[12], f[13], f[14],
+                                                                    f[15], f[16], f[17]))
         if grow:
             g = grow[0]
             checks["geodata_title"] = text_eq[2] == 1
             checks["geodata_filename"] = text_eq[3] == 1
-            checks["geodata_ext_nature"] = int(g[2]) == FILE_EXTENSION_TIF and int(g[3]) == NATURE_OROGRAPHY
-            checks["geodata_lonlat_zero"] = float(g[4]) == 0.0 and float(g[5]) == 0.0
-            checks["geodata_epsg"] = int(g[6]) == plan.epsg
-            checks["geodata_disc_fileid"] = g[7] == DISC_GEODATA_FILE and g[8] == plan.file_id
-            checks["geodata_stream_null"] = g[9] == "NULL"
-            checks["geodata_access"] = int(g[11]) == int(plan.spec.access_level)
-            checks["geodata_footprint"] = g[12] == plan.footprint
-            checks["geodata_owner"] = g[13] == plan.owner_id and g[14] == plan.owner_id
+            checks["geodata_ext_nature"] = int(g[0]) == FILE_EXTENSION_TIF and int(g[1]) == NATURE_OROGRAPHY
+            checks["geodata_lonlat_zero"] = float(g[2]) == 0.0 and float(g[3]) == 0.0
+            checks["geodata_epsg"] = int(g[4]) == plan.epsg
+            checks["geodata_disc_fileid"] = g[5] == DISC_GEODATA_FILE and g[6] == plan.file_id
+            checks["geodata_stream_null"] = g[7] == "NULL"
+            checks["geodata_access"] = int(g[8]) == int(plan.spec.access_level)
+            checks["geodata_footprint"] = g[9] == plan.footprint
+            checks["geodata_owner"] = g[10] == plan.owner_id and g[11] == plan.owner_id
         bad = [k for k, v in checks.items() if not v]
         if not frow or not grow or bad:
             return mw.ImportResult(False, mw.ImportCode.VERIFY, "金样模板逐字段校验不一致",

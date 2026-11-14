@@ -419,11 +419,12 @@ class TestGuardsAndVerify(unittest.TestCase):
                  "vp": (20.0, 200.0, 20.0)},
             ])
 
-    # _verify 读回列序：Id,Label,Disc,State,Parent,X,Y,HZ,HZCT,QuadCT,cfgN,vpN,HMin,HMax,Step
+    # _verify 读回列序（P0-5 收口后）：Id,Label判等0/1,Disc,State,Parent,X,Y,HZ,
+    # HZCT,QuadCT,cfgN,vpN,HMin,HMax,Step（裸 Label 列已换成库内判等 0/1）
     _OK_ROWS = [
-        ["e1", "ZM1", el.DISC_MAST, "0", "site-1", "43555698", "5133880.9", "125",
+        ["e1", "1", el.DISC_MAST, "0", "site-1", "43555698", "5133880.9", "125",
          "1", "-1", "1", "0", "-1e+18", "-1e+18", "-1e+18"],
-        ["e2", "ZW1", el.DISC_TURBINE, "0", "site-1", "1", "2", "3",
+        ["e2", "1", el.DISC_TURBINE, "0", "site-1", "1", "2", "3",
          "1", "-1", "1", "1", "20.0", "200.0", "20.0"],
     ]
 
@@ -433,13 +434,35 @@ class TestGuardsAndVerify(unittest.TestCase):
         self.assertTrue(result.ok, result.message)
 
     def test_verify_compares_label(self):
-        """E-P2-1：写后校验必须比对 Label，插入端转义漂移不得静默。"""
+        """E-P2-1：写后校验必须比对 Label（库内判等 0/1），插入端转义漂移不得静默。"""
         rows = [list(r) for r in self._OK_ROWS]
-        rows[0][1] = "ZM1?"        # Label 漂移
+        rows[0][1] = "0"           # 库内判等失败（Label 漂移）
         with _patch_queries([rows]):
             result = el._verify("MUPLocalDb_element_verify", self._verify_plan())
         self.assertFalse(result.ok)
         self.assertEqual(result.code, mw.ImportCode.VERIFY)
+
+    def test_verify_label_uses_library_equality_not_bare_column(self):
+        """P0-5 同族：verify SELECT 不得再取裸 e.Label 列（`|` 拆行 → 列错位 →
+        假校验/误回滚）；期望 Label 以 VALUES join 进库内判等，非 ASCII 走 hex 字面量。"""
+        plan = el.ElementPlan(
+            site_id="site-1", site_name="test", case_id="case-1", config_id="cfg-1",
+            config_name="CaseElementConfiguration",
+            elements=[{"id": "e1", "kind": "mast", "label": "塔|甲", "x": 1.0,
+                       "y": 2.0, "z": 3.0, "discriminator": el.DISC_MAST,
+                       "vp_id": None, "vp": None}])
+        captured: list[str] = []
+        with mock.patch.object(mw, "_query_rows",
+                               side_effect=lambda db, sql: captured.append(sql) or []):
+            el._verify("MUPLocalDb_element_verify", plan)
+        self.assertEqual(len(captured), 1)
+        sql = captured[0]
+        self.assertIn("CASE WHEN e.Label=v.Label", sql)
+        self.assertIn("LEFT JOIN (VALUES", sql)
+        self.assertNotIn("SELECT e.Id, e.Label,", sql)   # 裸列已被替换
+        # 非 ASCII 期望值走 _sql_text 的 hex 通道，N'中文' 直写不再出现
+        self.assertNotIn("N'塔|甲'", sql)
+        self.assertIn("CONVERT(nvarchar(max), 0x", sql)
 
     def test_verify_checks_vp_values(self):
         """E-P1-2：VP 占位值漂移（如仍写 0/0/0）必须被抓。"""
@@ -450,6 +473,23 @@ class TestGuardsAndVerify(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.code, mw.ImportCode.VERIFY)
 
+    def test_verify_malformed_readback_fails_closed(self):
+        """P1-A 同族：回读错位（如历史裸列形状残留/列被拆）必须 verify_failed，
+        不能把解析异常冒给调用方——否则 apply_plan 不回滚、库里留残留行。"""
+        plan = el.ElementPlan(
+            site_id="site-1", site_name="test", case_id="case-1", config_id="cfg-1",
+            config_name="CaseElementConfiguration",
+            elements=[{"id": "e1", "kind": "mast", "label": "塔|甲", "x": 1.0,
+                       "y": 2.0, "z": 3.0, "discriminator": el.DISC_MAST,
+                       "vp_id": None, "vp": None}])
+        rows = [["e1", "拆行错位", el.DISC_MAST, "0", "site-1", "1", "2", "3",
+                 "1", "-1", "1", "0", "-1e+18", "-1e+18", "-1e+18"]]
+        with _patch_queries([rows]):
+            result = el._verify("MUPLocalDb_element_verify", plan)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.VERIFY)
+        self.assertIn("无法解析", result.message)
+
     def test_verify_detects_drift(self):
         plan = el.ElementPlan(
             site_id="site-1", site_name="test", case_id="case-1", config_id="cfg-1",
@@ -457,7 +497,7 @@ class TestGuardsAndVerify(unittest.TestCase):
             elements=[{"id": "e1", "kind": "mast", "label": "ZM1", "x": 43555698.0,
                        "y": 5133880.9, "z": 125.0, "discriminator": el.DISC_MAST,
                        "vp_id": None, "vp": None}])
-        rows = [["e1", "ZM1", el.DISC_MAST, "0", "site-1", "999", "5133880.9", "125",
+        rows = [["e1", "1", el.DISC_MAST, "0", "site-1", "999", "5133880.9", "125",
                  "1", "-1", "1", "0", "-1e+18", "-1e+18", "-1e+18"]]
         with _patch_queries([rows]):
             result = el._verify("MUPLocalDb_element_verify", plan)
@@ -480,6 +520,7 @@ class TestGuardsAndVerify(unittest.TestCase):
         self.assertEqual(result.code, mw.ImportCode.VERIFY)
         self.assertIn("已自动回滚", result.message)
         self.assertTrue(result.data["rollback"]["ok"])
+        self.assertEqual(result.data["verify_message"], "写后校验不一致")
         rs.assert_any_call("MUPLocalDb_element_verify", "ROLLBACK")
 
     def test_apply_plan_rollback_failure_escalates(self):
