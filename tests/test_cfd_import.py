@@ -411,6 +411,27 @@ class TestFormValueTranslation(unittest.TestCase):
         notes = (res.data.get("plan") or {}).get("notes", [])
         self.assertTrue(any("不在已知枚举集合" in note for note in notes), notes)
 
+    def test_allow_unknown_enum_without_turbulence_model_adds_no_note(self):
+        """只开逃生口、没填 turbulence-model：不得产生「正在照写某值」的假 note。
+
+        回归：旧实现条件用 `(overrides or {})` 兜底、note 正文却直接
+        `spec.overrides.get(...)`，实测写出
+        「DAS_TurbulenceModel_Type=None 不在已知枚举集合…照写」。
+        """
+        res = plan_for(site="test", directions=[22], allow_unknown_enum=True)
+        self.assertTrue(res.ok, res.message)
+        notes = (res.data.get("plan") or {}).get("notes", [])
+        self.assertFalse(any("不在已知枚举集合" in note for note in notes), notes)
+
+    def test_allow_unknown_enum_with_whitelisted_model_adds_no_note(self):
+        """白名单内的值即使开着逃生口也不该记「集合外」note。"""
+        res = plan_for(site="test", directions=[22],
+                       overrides={"DAS_TurbulenceModel_Type": "KL"},
+                       allow_unknown_enum=True)
+        self.assertTrue(res.ok, res.message)
+        notes = (res.data.get("plan") or {}).get("notes", [])
+        self.assertFalse(any("不在已知枚举集合" in note for note in notes), notes)
+
     def test_cli_flag_allow_unknown_enum_reaches_spec(self):
         parser = cf._build_parser()
         args = parser.parse_args(["--site", "test", "--db", COPY_DB,

@@ -1177,12 +1177,13 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
         return res
     lit = mw._sql_literal
     notes: list[str] = []
-    if spec.allow_unknown_enum and str(
-            (spec.overrides or {}).get("DAS_TurbulenceModel_Type", "")).strip().upper() \
-            not in _TURBULENCE_MODEL_ENUM:
+    # 只在**确实要写集合外值**时记 note：未填 turbulence-model 时不得产生
+    # 「正在照写某值」的假证据（取一次局部值，缺键/空串直接跳过）。
+    _enum_value = (spec.overrides or {}).get("DAS_TurbulenceModel_Type")
+    if spec.allow_unknown_enum and str(_enum_value or "").strip() \
+            and str(_enum_value).strip().upper() not in _TURBULENCE_MODEL_ENUM:
         notes.append("DAS_TurbulenceModel_Type=%s 不在已知枚举集合（KL/KEPS），"
-                     "因 --allow-unknown-enum 照写"
-                     % spec.overrides.get("DAS_TurbulenceModel_Type"))
+                     "因 --allow-unknown-enum 照写" % _enum_value)
     try:
         env_rows = mw._query_rows(
             db, "SELECT e.Discriminator FROM dbo.Case_EnvironmentDatas ce "
