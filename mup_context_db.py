@@ -86,40 +86,18 @@ def _quote(value: str) -> str:
 
 def _query(sql: str, database: str | None = None) -> list[list[str]]:
     db = database if database is not None else _default_db_name()
+    # 底层执行统一走 mup_sql.run_sql（P1-8 唯一 owner）：后端选择/argv/凭据全部
+    # 由 mup_sql 决定，本模块只保留 SQL 拼装与 ContextDBError 包装契约。
     try:
-        command = [
-            _sqlcmd(),
-            "-S", mup_sql.sql_server(),
-            "-d", db,
-            "-h", "-1",
-            "-W",
-            "-s", "|",
-            "-f", "65001",
-        ] + mup_sql.auth_args() + [
-            "-Q", "SET NOCOUNT ON; " + sql,
-        ]
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            timeout=20,
-            check=False,
-            env=mup_sql.subprocess_env(),
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ContextDBError(f"sqlcmd failed: {exc}") from exc
+        ok, out, err = mup_sql.run_sql(db, "SET NOCOUNT ON; " + sql, timeout=20)
     except RuntimeError as exc:
         raise ContextDBError(
             f"SQL 配置/凭据错误（MUP_SQL_PASSWORD_FILE 或 MUP_SQLCMD 配置非法）: {exc}"
         ) from exc
-    if completed.returncode != 0:
-        stderr = mw._decode_console(completed.stderr).strip()
-        raise ContextDBError(f"sqlcmd returned {completed.returncode}: {stderr}")
-    # sqlcmd 的控制台输出码页随**共享控制台 CP** 变化：有写者以 `-f 65001` 调用过
-    # sqlcmd 后，控制台 CP 会被翻成 65001，之后不带 -f 的调用按 UTF-8 输出；在 CP936
-    # 下则按 GBK 输出。只用 GB18030 解码会在前者情形把「版本 (1)」读成「鐗堟湰 (1)」
-    # （2026-11-06 实测：跑过 turbine 写者测试后 context 两例必挂）。解码语义与
-    # mw._run_sql 同一归属边界：UTF-8 优先、GB18030 回退。
-    text = mw._decode_console(completed.stdout)
+    if not ok:
+        raise ContextDBError(f"sqlcmd failed: {err or out}")
+    # 解码语义已随执行上收 mup_sql（UTF-8 优先、GB18030 回退），此处只做行切分。
+    text = out
     rows: list[list[str]] = []
     for line in text.splitlines():
         if not line.strip():
