@@ -118,6 +118,14 @@ def _completion_gate_module():
     return mup_completion
 
 
+def _weather_source_db() -> str:
+    """数据层录入的时序来源库（tim_from 的内部 .tim 从哪个库取，见
+    mup_weather_import.resolve_internal_tim）：MUP_SOURCE_DB 显式指定（内网生产库
+    设为 MUPDB），缺省回落 mup_sql.default_db_name()（本机即 MUPLocalDb，行为不变）。
+    """
+    return (os.environ.get("MUP_SOURCE_DB") or "").strip() or mup_sql.default_db_name()
+
+
 # 综合门 LocalDB 只读探测的统一入口（P1-10）：可执行文件/实例/库名/认证全部走 mup_sql，
 # 不再写死 (localdb)\Meteodyn + MUPLocalDb。失败原因词表：
 #   sqlcmd_missing   —— 未配置 MUP_SQLCMD 且自动发现（PATH / 默认安装路径）也找不到，
@@ -7888,7 +7896,7 @@ class LauncherApp:
                     res = mup_weather_import.run(
                         spec, files, db, apply=True, out_dir=out_dir,
                         vault_root=vault_root,
-                        tim_from=tim_from, source_db="MUPLocalDb")
+                        tim_from=tim_from, source_db=_weather_source_db())
                 except Exception as exc:  # noqa: BLE001
                     results.append((spec.name, False, "异常：{}".format(exc)))
                     continue

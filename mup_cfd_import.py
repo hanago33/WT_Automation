@@ -70,6 +70,7 @@ from pathlib import Path
 from typing import Optional
 
 import mup_weather_import as mw
+import mup_sql
 import mup_vault_names
 
 __all__ = ["CfdSpec", "CfdPlan", "build_plan", "apply_plan", "run", "main",
@@ -352,7 +353,8 @@ $lines = New-Object System.Collections.Generic.List[string]
 function Emit($k, $v) { [void]$lines.Add([string]$k + "=" + [string]$v) }
 try {
   $payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:MUP_READBACK_B64)) | ConvertFrom-Json
-  $cs = "Server=" + $env:MUP_READBACK_SERVER + ";Database=" + $env:MUP_READBACK_DB + ";Integrated Security=True;"
+  $cs = "Server=" + $env:MUP_READBACK_SERVER + ";Database=" + $env:MUP_READBACK_DB + ";"
+  ''' + mup_sql.PS_CONNECTION_AUTH_SNIPPET + r'''
   $conn = New-Object System.Data.SqlClient.SqlConnection $cs
   $conn.Open()
   foreach ($item in @($payload.rows)) {
@@ -399,6 +401,17 @@ try {
 [System.IO.File]::WriteAllLines($env:MUP_READBACK_OUT, $lines, [System.Text.Encoding]::UTF8)
 exit 0
 '''
+
+
+def _ps_connect_lines(db: str) -> str:
+    """PS 连接串两行：Server/Database 前缀 + 认证片段（认证方式由 mup_sql 环境变量决定）。
+
+    未设 MUP_SQL_USER 时与旧写死 Integrated Security=True 完全一致；
+    设了 MUP_SQL_USER 时 PS 从 $env: 拼 User ID/Password，密码只经
+    mup_sql.subprocess_env() 注入的子进程环境，绝不进 Python 字符串或 argv。
+    """
+    return ("$cs='Server=" + mup_sql.sql_server() + ";Database=" + db + ";'\n"
+            + mup_sql.PS_CONNECTION_AUTH_SNIPPET + "\n")
 
 
 @dataclass
@@ -674,9 +687,8 @@ def _dotnet_scalar_to_file(db: str, sql: str, out_path: Path) -> mw.ImportResult
         return checked
     script = (
         "$ErrorActionPreference='Stop'\n"
-        "$cs='Server=" + os.environ.get("MUP_LOCALDB_SERVER", r"(localdb)\Meteodyn")
-        + ";Database=" + checked.data["db"] + ";Integrated Security=True;'\n"
-        "$c=New-Object System.Data.SqlClient.SqlConnection $cs;$c.Open()\n"
+        + _ps_connect_lines(checked.data["db"])
+        + "$c=New-Object System.Data.SqlClient.SqlConnection $cs;$c.Open()\n"
         "$q=$c.CreateCommand();$q.CommandText=@'\n" + sql + "\n'@\n"
         "$v=$q.ExecuteScalar()\n"
         "$c.Close()\n"
@@ -687,7 +699,8 @@ def _dotnet_scalar_to_file(db: str, sql: str, out_path: Path) -> mw.ImportResult
     tmp.write_text(script, encoding="utf-8-sig")
     try:
         proc = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                               "-File", str(tmp)], capture_output=True, timeout=120)
+                               "-File", str(tmp)], capture_output=True, timeout=120,
+                              env=mup_sql.subprocess_env())
     except (OSError, subprocess.TimeoutExpired) as exc:
         return mw.ImportResult(False, mw.ImportCode.COMPUTE, "读取标量失败: " + str(exc))
     finally:
@@ -831,9 +844,8 @@ def _download_blob(db: str, cfd_id: str, out_path: Path) -> mw.ImportResult:
         return checked
     script = (
         "$ErrorActionPreference='Stop'\n"
-        "$cs='Server=" + os.environ.get("MUP_LOCALDB_SERVER", r"(localdb)\Meteodyn")
-        + ";Database=" + checked.data["db"] + ";Integrated Security=True;'\n"
-        "$c=New-Object System.Data.SqlClient.SqlConnection $cs;$c.Open()\n"
+        + _ps_connect_lines(checked.data["db"])
+        + "$c=New-Object System.Data.SqlClient.SqlConnection $cs;$c.Open()\n"
         "$q=$c.CreateCommand();$q.CommandText=\"SELECT Parameters_PersistedParameters FROM dbo.CFD"
         " WHERE Id='" + cfd_id.replace("'", "''") + "'\"\n"
         "$b=$q.ExecuteScalar();$c.Close()\n"
@@ -843,7 +855,8 @@ def _download_blob(db: str, cfd_id: str, out_path: Path) -> mw.ImportResult:
     tmp.write_text(script, encoding="utf-8-sig")
     try:
         proc = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                               "-File", str(tmp)], capture_output=True, timeout=120)
+                               "-File", str(tmp)], capture_output=True, timeout=120,
+                              env=mup_sql.subprocess_env())
     except (OSError, subprocess.TimeoutExpired) as exc:
         return mw.ImportResult(False, mw.ImportCode.COMPUTE, "读取模板 blob 失败: " + str(exc))
     finally:
@@ -932,11 +945,10 @@ def _readback_blob_pairs(db: str, rows: list[dict], timeout: int = 180) -> mw.Im
         script = Path(tmp) / "cfd_blob_readback.ps1"
         out_path = Path(tmp) / "result.txt"
         script.write_text(PS_READBACK_SCRIPT, encoding="utf-8-sig")
-        env = os.environ.copy()
+        env = mup_sql.subprocess_env()
         env.update({"MUP_READBACK_B64": b64,
                     "MUP_READBACK_DB": str(checked.data["db"]),
-                    "MUP_READBACK_SERVER": os.environ.get("MUP_LOCALDB_SERVER",
-                                                          r"(localdb)\Meteodyn"),
+                    "MUP_READBACK_SERVER": mup_sql.sql_server(),
                     "MUP_READBACK_OUT": str(out_path)})
         try:
             proc = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
