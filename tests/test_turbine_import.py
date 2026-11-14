@@ -465,6 +465,83 @@ class TestTurbineRunSqlAuthAndGuards(unittest.TestCase):
             self.assertTrue(t.apply_ok("MUPDB_intranet_verify"))
 
 
+class TestApplyPlanVerifyRollback(unittest.TestCase):
+    """P0-5：verify 失败 → 自动执行 rollback.sql 并把回滚结果写进负载（P2-C 范式）。
+
+    守卫现状复核（2026-11-14）：apply_plan 已有 is_prod_db（allow_prod 显式开关）与
+    apply_ok 两道闸，清单里「turbine apply_plan 绕过 apply_ok」这一半不成立——本类只
+    钉死新补的回滚分支，不为已满足的点造改动。
+    """
+
+    def _plan(self, tmp):
+        """打桩 _query_rows（无同名冲突 + 显式 owner），纯离线生成计划。"""
+        with mock.patch.object(t, "_query_rows", return_value=[]):
+            spec = t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429",
+                                 turbine_model="WT6250D220", owner_id="owner-1")
+            parsed = t.parse_wtg(_write_wtg(Path(tmp) / "a.wtg", points=GOLDEN_POINTS))
+            self.assertTrue(parsed.ok)
+            meta = parsed.data["wtg_meta"]
+            wtg = t.WindTurbineFile(
+                path=Path(tmp) / "a.wtg", description=meta["description"],
+                manufacturer=meta["manufacturer"], rotor_diameter=meta["rotor_diameter"],
+                suggested_heights=meta["suggested_heights"], air_density=meta["air_density"],
+                points=[t.CurvePoint(**p) for p in parsed.data["points"]])
+            planned = t.build_plan(spec, wtg, t.derive_design(wtg.points),
+                                   b"\x01power", b"\x02thrust",
+                                   "MUPLocalDb_mupx_verify", owner_id="owner-1")
+            self.assertTrue(planned.ok, planned.message)
+            plan = planned.data["plan_obj"]
+            self.assertTrue(plan.rollback_sql)
+            return plan
+
+    def _fail_verify(self):
+        return t.ImportResult(False, t.ImportCode.VERIFY, "写后校验不一致",
+                              data={"counts": [0, 1]})
+
+    def test_verify_failure_executes_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self._plan(tmp)
+            with mock.patch.object(t, "_run_sql", side_effect=[
+                    (True, "", ""), (True, "(12 rows affected)", "")]) as run_sql, \
+                    mock.patch.object(t, "_verify", return_value=self._fail_verify()):
+                res = t.apply_plan("MUPLocalDb_mupx_verify", plan)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, t.ImportCode.VERIFY)
+            self.assertEqual(run_sql.call_count, 2)
+            self.assertEqual(run_sql.call_args_list[1][0][1], plan.rollback_sql)
+            self.assertTrue(res.data["rollback"]["executed"])
+            self.assertTrue(res.data["rollback"]["ok"])
+            self.assertEqual(res.data["verify_message"], "写后校验不一致")
+            self.assertIn("写后校验失败（写后校验不一致），已自动回滚", res.message)
+
+    def test_rollback_failure_reports_manual_intervention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self._plan(tmp)
+            with mock.patch.object(t, "_run_sql", side_effect=[
+                    (True, "", ""), (False, "", "perm denied")]), \
+                    mock.patch.object(t, "_verify", return_value=self._fail_verify()):
+                res = t.apply_plan("MUPLocalDb_mupx_verify", plan)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, t.ImportCode.VERIFY)
+            self.assertIn("且自动回滚失败（需人工介入）", res.message)
+            self.assertFalse(res.data["rollback"]["ok"])
+            self.assertEqual(res.data["rollback"]["error"], "perm denied")
+            self.assertEqual(res.data["verify_message"], "写后校验不一致")
+
+    def test_verify_pass_keeps_untouched_behavior(self):
+        """verify 通过时行为不变：不执行回滚、原样返回 _verify 的结果。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self._plan(tmp)
+            ok = t.ImportResult(True, t.ImportCode.OK, "写后校验通过", data={"counts": [1]})
+            with mock.patch.object(t, "_run_sql", return_value=(True, "", "")) as run_sql, \
+                    mock.patch.object(t, "_verify", return_value=ok):
+                res = t.apply_plan("MUPLocalDb_mupx_verify", plan)
+            self.assertTrue(res.ok)
+            run_sql.assert_called_once()
+            run_sql.assert_called_with("MUPLocalDb_mupx_verify", plan.sql)
+            self.assertNotIn("rollback", res.data)
+
+
 if __name__ == "__main__":
     unittest.main()
 
