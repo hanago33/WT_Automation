@@ -334,7 +334,8 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `auto-cvg` / `force-all-iteration` | enum(true/false) | | |
 | `meso-micro-coupling` | str | | |
 | `turbulence-model` | str | | `KL` / `KEPS`，其它值只告警 |
-| `set` | str | | `k=v` 对，分号分隔；键必须以 `DAS_` 或 `NSParameters_` 开头，如 `NSParameters_nfirst=10;DAS_NumberIterations=30`（前缀不合规 = 写者 `INPUT` 拒绝） |
+| `set` | str | | `k=v` 对，分号分隔；键必须以 `DAS_` 或 `NSParameters_` 开头，如 `NSParameters_nfirst=10;DAS_NumberIterations=30`（前缀不合规 = 写者 `INPUT` 拒绝）。**键还必须在金样快照键集合内**（40 个 `DAS_` + 77 个 `NSParameters_`），集合外的键写进 blob 后 MUP 未必读取 → 默认 `INPUT` 拒绝 |
+| `allow-unknown-params` | bool | | 允许 `set` 写集合外的参数键（MUP 未必读取；默认 false = fail-closed）。确认新版本新增键且要试写时才开 |
 | `atlas` / `allow-unverified-atlas` | bool | | |
 | `atlas-nb-micro-x` / `atlas-nb-micro-y` | int | | |
 | `template-cfd` / `job-priority` | str | | |

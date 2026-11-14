@@ -338,6 +338,46 @@ class TestFormValueTranslation(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.INPUT)
 
+    def test_key_outside_golden_snapshot_set_is_rejected_by_default(self):
+        """2026-11-14：前缀合法但不在金样键集合里的键写进 blob 后 MUP 未必读，
+        属于「看起来成功、实际没生效」⇒ 默认 fail-closed。"""
+        res = plan_for(site="test", directions=[22],
+                       overrides={"DAS_NotInGoldenSet": "1"})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        self.assertTrue(any("--allow-unknown-params" in issue.message
+                            for issue in res.issues), res.issues)
+
+    def test_allow_unknown_params_opts_in(self):
+        res = plan_for(site="test", directions=[22],
+                       overrides={"DAS_NotInGoldenSet": "1"}, allow_unknown_params=True)
+        self.assertTrue(res.ok, res.message)
+
+    def test_golden_snapshot_keys_need_no_opt_in(self):
+        res = plan_for(site="test", directions=[22],
+                       overrides={"DAS_InitialResolution_Horizontal": "33"})
+        self.assertTrue(res.ok, res.message)
+
+    def test_cli_flag_reaches_spec(self):
+        parser = cf._build_parser()
+        args = parser.parse_args(["--site", "test", "--db", "MUPLocalDb_x_verify",
+                                  "--allow-unknown-params"])
+        self.assertTrue(args.allow_unknown_params)
+        self.assertFalse(parser.parse_args(["--site", "test", "--db", "MUPLocalDb_x_verify"])
+                         .allow_unknown_params)
+
+    def test_excel_column_forwards_opt_in_flag(self):
+        import mup_excel_build as eb
+        row = {"site": "test", "directions": "22", "set": "DAS_NotInGoldenSet=1",
+               "allow-unknown-params": True, "_row": 2}
+        argv = eb.build_argv("cfd", [row], "MUPLocalDb_x_verify", False, "test",
+                             [Path.cwd()], None, None)[0]
+        self.assertIn("--allow-unknown-params", argv)
+        row["allow-unknown-params"] = False
+        argv = eb.build_argv("cfd", [row], "MUPLocalDb_x_verify", False, "test",
+                             [Path.cwd()], None, None)[0]
+        self.assertNotIn("--allow-unknown-params", argv)
+
 
 class TestPlanShape(unittest.TestCase):
     def test_directions_come_from_climatology_and_stability_from_the_form_default(self):

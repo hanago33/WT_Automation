@@ -416,6 +416,10 @@ class CfdSpec:
     # Atlas 行的 CFD 父行取值（Direction/Stability/快照）在本机没有任何金样可对照
     # （CFDAtlas 0 行，DEMO/test 都未勾 Atlas）⇒ 只有显式接受未验证才写。
     allow_unverified_atlas: bool = False
+    # 2026-11-14：--set 的键必须落在金样快照键集合（GOLDEN_DAS_KEYS + GOLDEN_NS_KEYS）
+    # 内。集合外的键会写进 blob，但 MUP 未必读取（此前只记 note），属于「看起来成功、
+    # 实际没生效」的 P0 型静默失败 ⇒ 默认拒绝；显式加 --allow-unknown-params 才写。
+    allow_unknown_params: bool = False
     template_cfd_id: str = ""
     require_mapping: bool = True
     require_environment: bool = True
@@ -449,10 +453,18 @@ class CfdSpec:
                 "计算对象(DASAtlasObject) 三行。本库 CFDAtlas 有 0 行，没有任何金样能告诉我们 Atlas "
                 "父行的 Direction/Stability/参数快照该填什么；实测只写 CFDAtlas 会被 FK_CFDAtlas_CFD "
                 "拒掉。确认接受这份未验证写入才加 --allow-unverified-atlas"))
+        known_keys = set(GOLDEN_DAS_KEYS) | set(GOLDEN_NS_KEYS)
         for key, value in (self.overrides or {}).items():
             if not str(key).startswith(("DAS_", "NSParameters_")):
                 issues.append(mw.ImportIssue(
                     mw.ImportCode.INPUT, "参数键必须以 DAS_ 或 NSParameters_ 开头: " + str(key)))
+            elif key not in known_keys and not self.allow_unknown_params:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    "参数键 %s 不在金样快照键集合（%d 个 DAS_ + %d 个 NSParameters_）里："
+                    "写进 blob 后 MUP 未必读取，属于「看起来成功、实际没生效」；"
+                    "确认要写才加 --allow-unknown-params"
+                    % (key, len(GOLDEN_DAS_KEYS), len(GOLDEN_NS_KEYS))))
             if key == "DAS_ConvergenceThreshold":
                 issues.extend(_convergence_threshold_issues(value))
             elif key in INTEGER_SNAPSHOT_KEYS:
@@ -1743,6 +1755,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--atlas", action="store_true", help="勾选 Atlas（建 CFDAtlas 行）")
     p.add_argument("--allow-unverified-atlas", dest="allow_unverified_atlas", action="store_true",
                    help="明确接受 Atlas 三行组的未验证写入（本库无 Atlas 金样可对照）")
+    p.add_argument("--allow-unknown-params", dest="allow_unknown_params", action="store_true",
+                   help="允许 --set 写金样键集合之外的参数键（MUP 未必读取；默认拒绝）")
     p.add_argument("--atlas-nb-micro-x", type=int, default=0)
     p.add_argument("--atlas-nb-micro-y", type=int, default=0)
     p.add_argument("--template-cfd", default="", help="指定作为参数快照模板的 CFD 行 Id")
@@ -1810,6 +1824,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         case=(str(args.case).strip() or None) if args.case else None,
         climatology=args.climatology, overrides=overrides, atlas=bool(args.atlas),
         allow_unverified_atlas=bool(args.allow_unverified_atlas),
+        allow_unknown_params=bool(args.allow_unknown_params),
         atlas_nb_micro_x=args.atlas_nb_micro_x, atlas_nb_micro_y=args.atlas_nb_micro_y,
         template_cfd_id=args.template_cfd, require_mapping=not args.allow_no_mapping,
         require_environment=not args.allow_missing_environment,

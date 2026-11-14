@@ -329,8 +329,10 @@ CFD_COLUMNS = {
     "force-all-iteration": _col("enum", choices=("true", "false")),
     "meso-micro-coupling": _col("str"),
     "turbulence-model": _col("str", note="KL/KEPS，其它值只告警"),
-    "set": _col("str", note="k=v 对，分号分隔（键必须以 DAS_ 或 NSParameters_ 开头，如 NSParameters_nfirst=10;DAS_NumberIterations=30）"),
+    "set": _col("str", note="k=v 对，分号分隔（键必须以 DAS_ 或 NSParameters_ 开头，如 NSParameters_nfirst=10;DAS_NumberIterations=30；"
+                            "键不在金样快照键集合里默认拒绝，需同行的 allow-unknown-params=true）"),
     "atlas": _col("bool"), "allow-unverified-atlas": _col("bool"),
+    "allow-unknown-params": _col("bool", note="允许 set 列写金样键集合之外的参数键（MUP 未必读取；默认 false=fail-closed）"),
     "atlas-nb-micro-x": _col("int"), "atlas-nb-micro-y": _col("int"),
     "template-cfd": _col("str"), "job-priority": _col("str"),
     "allow-no-mapping": _col("bool"), "allow-missing-environment": _col("bool"),
@@ -1644,6 +1646,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                     _flag(argv, "set", pair.strip())
             _flag_bool(argv, "atlas", row.get("atlas"))
             _flag_bool(argv, "allow-unverified-atlas", row.get("allow-unverified-atlas"))
+            _flag_bool(argv, "allow-unknown-params", row.get("allow-unknown-params"))
             _flag(argv, "atlas-nb-micro-x", row.get("atlas-nb-micro-x"))
             _flag(argv, "atlas-nb-micro-y", row.get("atlas-nb-micro-y"))
             _flag_bool(argv, "allow-no-mapping", row.get("allow-no-mapping"))
