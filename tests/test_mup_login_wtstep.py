@@ -282,6 +282,62 @@ class EnterDashboardWiringTests(unittest.TestCase):
                 green.assert_not_called()
 
 
+def _fake_clock(step: float = 1.0):
+    state = {"now": 0.0}
+
+    def _now():
+        state["now"] += step
+        return state["now"]
+
+    return _now
+
+
+class MainWindowReadyTests(unittest.TestCase):
+    """2026-11-14：登录成功只认主界面正证据（模块枢纽/主视图），不再用「登录页消失」。"""
+
+    def test_module_hub_card_is_positive_evidence(self):
+        self.assertTrue(mla._main_window_ready(
+            _Window([_Element("MainPage_Button_Microscale")])))
+
+    def test_main_view_is_positive_evidence(self):
+        for aid in ("MainView_View_Main", "DashboardView_Button_Refresh",
+                    "MicroScaleMainView_View_Main"):
+            self.assertTrue(mla._main_window_ready(_Window([_Element(aid)])), aid)
+
+    def test_login_page_controls_are_not_evidence(self):
+        w = _Window([_Element(text="用户名"), _Element(text="密码"), _Element(text="登录")])
+        self.assertFalse(mla._main_window_ready(w))
+
+    def test_empty_tree_is_not_evidence(self):
+        self.assertFalse(mla._main_window_ready(_Window([])))
+
+    def test_invisible_anchor_is_not_evidence(self):
+        self.assertFalse(mla._main_window_ready(
+            _Window([_Element("MainPage_Button_Microscale", visible=False)])))
+
+
+class LoginSuccessCriterionTests(unittest.TestCase):
+    """切库工具的 logged_in 误报回归：登录页控件找不到 ≠ 已登录。"""
+
+    def _login(self, window, timeout=5):
+        app = _App(window)
+        fake_app = mock.Mock()
+        fake_app.connect.return_value = app
+        with mock.patch.object(mla, "Application", return_value=fake_app), \
+                mock.patch.object(mla, "_mup_pids", return_value=[1234]), \
+                mock.patch.object(mla.time, "time", side_effect=_fake_clock()), \
+                mock.patch.object(mla.time, "sleep", lambda _s: None):
+            return mla.login(timeout=timeout, password="pw", dashboard=False)
+
+    def test_no_false_positive_when_only_login_page_is_missing(self):
+        # UIA 还没渲染出任何控件：旧实现会立刻 return True；现在必须等超时后 False。
+        self.assertFalse(self._login(_Window([])))
+
+    def test_success_requires_main_window(self):
+        self.assertTrue(self._login(
+            _Window([_Element("MainPage_Button_Microscale")])))
+
+
 if __name__ == "__main__":
     unittest.main()
 

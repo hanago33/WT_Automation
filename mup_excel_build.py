@@ -494,6 +494,11 @@ EXPORT_COLUMNS = {
     "production-kind": _col("enum", choices=tuple(sorted(expander.PRODUCTION_KINDS)),
                             note="发电量口径：with_wake / with_curtailment / with_wake_and_curtailment / "
                                  "without_wake_and_curtailment；留空=写者默认 with_wake"),
+    # 2026-11-14：freshness 门缺列的收口。写者 export_case 一直有 sent_at（给了才评
+    # freshness，缺省只告警），但 Excel 面没这列 ⇒ 从 Excel 走永远不评估新鲜度。
+    # 列值透传给 verify_artifact，格式（ISO-8601 / epoch）由其判定，给错值即 failed。
+    "sent-at": _col("str", note="综合发送时间（ISO-8601 或 epoch 秒）；给了才评估 freshness 门，"
+                                "留空=不评估（manifest 记 freshness gate not evaluated）"),
 }
 
 SHEET_COLUMNS: dict[str, dict[str, dict]] = {
@@ -2249,6 +2254,8 @@ def _default_export_runner(job: dict) -> dict:
             job["output_dir"], case=job["case"], synthesis=int(job["synthesis"]),
             name=job["name"], context=context,
             production_kind=job.get("production_kind") or "with_wake",
+            # 2026-11-14：Excel 的 sent-at 列透传到 freshness 门（None=不评估）。
+            sent_at=job.get("sent_at"),
             overwrite=bool(job.get("overwrite")), vault=job.get("vault_root"),
             # P0-4：五件套+manifest 每次写盘前记进 journal（编排器派生的路径）；
             # 失败时由 run_chain 的自动回滚按段撤销，不再只靠局部 sweep。
@@ -2299,6 +2306,11 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
     if errors:
         return {}, "；".join(errors)
     context = row.get("context")
+    # sent-at 是 freshness 门的唯一输入：留空 ⇒ 门不评估（写者只告警，不伪造通过）。
+    raw_sent_at = row.get("sent-at")
+    sent_at = None
+    if raw_sent_at is not None and str(raw_sent_at).strip() != "":
+        sent_at = str(raw_sent_at).strip()
     return {
         "case_token": case_token,
         "synthesis": row["synthesis"],
@@ -2307,6 +2319,7 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
         "context_path": str(_resolve_path(str(context), base_dirs)) if context else None,
         "production_kind": production_kind,
         "overwrite": bool(row.get("overwrite")),
+        "sent_at": sent_at,
         "row": row["_row"],
     }, None
 
@@ -2417,7 +2430,8 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
         # 中断分支看不到这次导出，报告会误称无遗留。
         entry = {"job": {key: job[key] for key in
                          ("case_token", "case", "synthesis", "name", "output_dir",
-                          "context_path", "production_kind", "overwrite", "dry_run", "vault_root")},
+                          "context_path", "production_kind", "overwrite", "dry_run",
+                          "vault_root", "sent_at")},
                  "exit_code": result.get("exit_code", 0 if result.get("ok") else 2),
                  "ok": bool(result.get("ok")), "code": "export",
                  "message": str(result.get("message") or ""),

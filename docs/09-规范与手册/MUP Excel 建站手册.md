@@ -528,6 +528,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `context` | path | | ExportContext JSON；缺省尝试从 LocalDB 构建 |
 | `overwrite` | bool | | 输出已存在时是否覆盖（缺省拒） |
 | `production-kind` | enum | | 发电量口径：`with_wake` / `with_curtailment` / `with_wake_and_curtailment` / `without_wake_and_curtailment`；留空=写者默认 `with_wake`。**写者没有 `without_wake` 别名**，只能用规范词汇 |
+| `sent-at` | str | | 综合发送时间（ISO-8601 或 epoch 秒）。给了才评估 freshness 门（.wrp 太旧即 failed）；留空=不评估，manifest 记 `freshness gate not evaluated` |
 
 行语义：只能指向 Vault 里**已有真实计算产物**的工程。数据层永不实跑综合，
 本链新建站点不会有 `.wrp`，给它们配导出行只会得到 failed 停链。

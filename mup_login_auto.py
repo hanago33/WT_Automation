@@ -247,6 +247,35 @@ _MODULE_READY_AUTOMATION_IDS = (
     "MicroScale_TabControl_Site",
 )
 
+# 2026-11-14：登录成功的**正证据**。此前 login() 把「登录页三件套找不到」当成已登录，
+# UIA 还没渲染出来或 MUP 停在半启动状态时会误报成功（切库工具 `logged_in: true`
+# 但界面仍在登录页）。这里只认主界面控件：模块枢纽卡片（登录后第一屏）或主视图。
+_MAIN_WINDOW_AUTOMATION_IDS = ("MainPage_Button_Microscale",)
+_MAIN_WINDOW_AUTOMATION_PREFIXES = ("MainPage_Button_", "MainView_", "DashboardView_",
+                                    "MicroScaleMainView_")
+
+
+def _main_window_ready(w) -> bool:
+    """主界面正证据：模块枢纽卡片或主视图控件在场且可见。
+
+    只看「登录页控件消失」不算成功——那是负证据，渲染空窗/半启动都能满足。
+    """
+    for d in w.descendants():
+        try:
+            aid = d.element_info.automation_id or ""
+            if not (aid in _MAIN_WINDOW_AUTOMATION_IDS
+                    or aid.startswith(_MAIN_WINDOW_AUTOMATION_PREFIXES)):
+                continue
+            try:
+                if d.is_visible() is False:
+                    continue
+            except Exception:
+                pass
+            return True
+        except Exception:
+            pass
+    return False
+
 
 def _dashboard_ready(w) -> bool:
     for d in w.descendants():
@@ -388,8 +417,15 @@ def login(timeout: int = 120, password: str | None = None, pid: int | None = Non
         pwd = _rect_by_text(w, "密码")
         btn = _rect_by_text(w, "登录")
         if not (user and pwd and btn):
-            # 已经登录（登录页文本消失）
-            return True
+            # 2026-11-14：不再把「登录页控件找不到」直接当成功（UIA 未就绪/半启动会误报）。
+            # 只认主界面正证据；没有就继续等，超时返回 False（fail-closed）。
+            if _main_window_ready(w):
+                if dashboard:
+                    return enter_dashboard(app, timeout=max(30, timeout // 2),
+                                           wt_locator=wt_locator)
+                return True
+            time.sleep(2)
+            continue
         w.set_focus()
         time.sleep(0.4)
         # 用户名：点击 -> 全选 -> 删除 -> 输入
@@ -408,8 +444,8 @@ def login(timeout: int = 120, password: str | None = None, pid: int | None = Non
         time.sleep(0.3)
         mouse.click(button="left", coords=((btn.left + btn.right) // 2, (btn.top + btn.bottom) // 2))
         time.sleep(6)
-        # 登录页消失即成功
-        if _rect_by_text(app.windows()[0], "用户名") is None:
+        # 2026-11-14：成功判据从「登录页消失」改为「主界面正证据在场」。
+        if _main_window_ready(app.windows()[0]):
             if dashboard:
                 return enter_dashboard(app, timeout=max(30, timeout // 2),
                                        wt_locator=wt_locator)

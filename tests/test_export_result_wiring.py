@@ -1003,5 +1003,80 @@ class TestExportRollbackFace(unittest.TestCase):
         self.assertEqual(report["rollback_gaps"], [])
 
 
+class TestExportResultSentAt(unittest.TestCase):
+    """2026-11-14：Excel 面 sent-at 列透传到 freshness 门。
+
+    此前写者 export_case 支持 sent_at，但 Excel 无此列 ⇒ 从 Excel 走的导出永远只拿到
+    「freshness gate not evaluated」告警，新鲜度从未被评估（静默缺门）。
+    """
+
+    def test_column_registered_optional(self):
+        self.assertIn("sent-at", eb.EXPORT_COLUMNS)
+        col = eb.EXPORT_COLUMNS["sent-at"]
+        self.assertEqual(col["type"], "str")
+        self.assertFalse(col["required"], "老工作簿没有这列时必须照常解析")
+
+    def test_job_maps_value_and_blank(self):
+        base_dirs = [Path(tempfile.mkdtemp())]
+        base = {"case": GUID, "synthesis": 2,
+                "output-dir": str(Path(tempfile.mkdtemp()) / "out"), "_row": 2}
+        job, err = eb._export_job_from_row(
+            dict(base, **{"sent-at": "2026-11-14T08:00:00Z"}), None, base_dirs)
+        self.assertIsNone(err)
+        self.assertEqual(job["sent_at"], "2026-11-14T08:00:00Z")
+        for blank in (None, "", "   "):
+            row = dict(base)
+            if blank is not None:
+                row["sent-at"] = blank
+            job, err = eb._export_job_from_row(row, None, base_dirs)
+            self.assertIsNone(err)
+            self.assertIsNone(job["sent_at"], "空白 sent-at 必须等价于不评估，不得传空串")
+
+    def test_step_passes_sent_at_to_runner(self):
+        step = {"sheet": "export-result", "section": "export_result", "rows": 1,
+                "status": "pending", "calls": [], "probes": {}}
+        row = {"case": GUID, "synthesis": 2,
+               "output-dir": str(Path(tempfile.mkdtemp()) / "out"), "name": "DEMO",
+               "sent-at": "2026-11-14T08:00:00Z", "_row": 2}
+        called: list[dict] = []
+
+        def _fake_runner(job):
+            called.append(dict(job))
+            return {"ok": True, "exit_code": 0, "message": "done"}
+
+        eb._run_export_result_step(
+            step, [row], db="MUPLocalDb_x_verify", apply=False, default_site=None,
+            base_dirs=[Path(tempfile.mkdtemp())], vault_root=None,
+            reader=lambda db, sql: [], output_probe="export_result_outputs",
+            call_index=0, export_runner=_fake_runner,
+            case_resolver=lambda token, vault_root: (token, "resolved"))
+        self.assertEqual(len(called), 1)
+        self.assertEqual(called[0]["sent_at"], "2026-11-14T08:00:00Z")
+        self.assertEqual(step["calls"][0]["job"]["sent_at"], "2026-11-14T08:00:00Z")
+
+    def test_default_runner_forwards_sent_at_to_export_case(self):
+        fake_result = mock.Mock(files={"manifest": "demo_manifest.json"}, warnings=[])
+        job = {"case": GUID, "synthesis": 2, "name": "DEMO",
+               "output_dir": str(Path(tempfile.mkdtemp()) / "out"),
+               "production_kind": "with_wake", "overwrite": False,
+               "sent_at": "2026-11-14T08:00:00Z"}
+        with mock.patch("mup_offline_export.export_case",
+                        return_value=fake_result) as mock_export:
+            res = eb._default_export_runner(job)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(mock_export.call_args.kwargs.get("sent_at"),
+                         "2026-11-14T08:00:00Z")
+
+    def test_default_runner_sends_none_when_absent(self):
+        fake_result = mock.Mock(files={"manifest": "demo_manifest.json"}, warnings=[])
+        job = {"case": GUID, "synthesis": 2, "name": "DEMO",
+               "output_dir": str(Path(tempfile.mkdtemp()) / "out"),
+               "production_kind": "with_wake", "overwrite": False}
+        with mock.patch("mup_offline_export.export_case",
+                        return_value=fake_result) as mock_export:
+            eb._default_export_runner(job)
+        self.assertIsNone(mock_export.call_args.kwargs.get("sent_at"))
+
+
 if __name__ == "__main__":
     unittest.main()
