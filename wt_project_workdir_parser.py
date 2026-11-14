@@ -971,6 +971,78 @@ def list_mast_entries(work_dir):
     return _parse_cft_info_file(cft_path)
 
 
+def collect_points(work_dir):
+    """坐标文件 → 逐个元素点 [{"name","category","x","y","z"}]（纯数据，不读库、不写盘）。
+
+    category：`CFT` = 测风塔坐标文件（CFT*/测风塔*/mast*），`JWD` = 机位点坐标文件
+    （JWD*/机位*/turbine*）。x/y 取行内首个「合理 UTM 数对」（与 _read_utm_pair 同口径：
+    X≥1e5、Y≥1e6），z 取该数对之后的下一列（坐标文件第 4 列 = 塔高/轮毂高，缺列时 None）。
+
+    为什么不复用 mastEntries：CFT信息.txt 是「塔名 + 经纬度 + 轮毂高」的清单，不是坐标点
+    文件；把它当坐标文件读会让同一个塔出现两次、x/y 被经纬度串位。这里按文件名排除它
+    （它的 UTM 列由 summarize_project_work_dir 的 masts 承担）。
+    """
+    work_dir = (work_dir or "").strip().rstrip("\\/")
+    if not work_dir or not os.path.isdir(work_dir):
+        return []
+    input_root = os.path.join(work_dir, "03-WT输入")
+    if not os.path.isdir(input_root):
+        return []
+
+    coord_files = []
+    for path in _scan_files(input_root, (".txt",)):
+        low = os.path.basename(path).lower()
+        if any(key in low for key in _CFT_INFO_KEYWORDS):
+            continue
+        # 时序数据（tim/TI/TISD）行内混着成片数值，不能当坐标文件解析
+        if "-tim" in low or "-ti." in low or "-tis" in low:
+            continue
+        if _is_mast_coord(path):
+            coord_files.append((path, "CFT"))
+        elif any(key in low for key in _TURBINE_COORD_KEYWORDS):
+            coord_files.append((path, "JWD"))
+
+    points = []
+    seen = set()
+    for path, category in coord_files:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fobj:
+                for raw_line in fobj:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    cells = [p for p in _FIELD_SEP_RE.split(line) if p != ""]
+                    if not cells:
+                        continue
+                    name = cells[0]
+                    if not _MAST_TOKEN_RE.match(name):
+                        continue
+                    if (name, category) in seen:
+                        continue
+                    values = []
+                    for cell in cells[1:]:
+                        try:
+                            values.append(float(cell))
+                        except ValueError:
+                            values.append(None)
+                    x = y = z = None
+                    for index in range(len(values) - 1):
+                        if values[index] is None or values[index + 1] is None:
+                            continue
+                        if _is_plausible_utm(values[index], values[index + 1]):
+                            x, y = values[index], values[index + 1]
+                            z = values[index + 2] if len(values) > index + 2 else None
+                            break
+                    if x is None or y is None:
+                        continue
+                    seen.add((name, category))
+                    points.append({"name": name, "category": category,
+                                   "x": x, "y": y, "z": z})
+        except OSError:
+            continue
+    return points
+
+
 def summarize_project_work_dir(work_dir, project_params=None):
     """
     汇总「解析参数」展示数据（供 Simple 模式「项目计算参数（人工确认）」对话框的

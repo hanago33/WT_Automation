@@ -1,0 +1,602 @@
+# encoding: utf-8
+"""项目文件夹 → Excel 全链工作簿注入（纯数据模块）。
+
+职责：把 wt_project_workdir_parser 解析出的项目参数，按固定映射表写进
+samples/e2e_fullchain_sample.xlsx 的模板副本，产出一份可直接交给
+mup_excel_build.run_chain 的工作簿。不 import tkinter、不连库、不启动 MUP、不计算。
+
+三条边界：
+  · 模板优先：与项目无关的默认值（CFD 参数、综合开关、绘图步长…）一律沿用模板里那一行，
+    只覆盖本模块明确映射的列，不另造一套默认。
+  · 不猜：映射表没定义的列不填；拿不准的取值只进 warnings / missing，不静默编造。
+  · 不留半成品：写盘后用 mup_excel_build.parse_workbook + validate_tables 回读校验，
+    任何硬错误都删掉输出文件并返回 ok=False。
+
+与写者口径的三处必要换算（均为「照字面写会被写者拒绝」的换算，理由见各自注释）：
+  · weather 时序来源：Windographer *-tim.txt 走 mast-txt 列（写者 --tim 只收内部 .tim）；
+  · synthesis 机型：给 element-types 时不能同时给 wind-turbine-type（写者判互斥）；
+  · mapping 角点：跨度按模板步长取整（Quad_Edge*_NbStep 是整数列，非整数倍直接 input_invalid）。
+"""
+from __future__ import annotations
+
+import math
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import mup_excel_build as eb
+import wt_project_workdir_parser as wp
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_TEMPLATE = ROOT / "samples" / "e2e_fullchain_sample.xlsx"
+
+# 本入口生成的板块（其余板块不生成行，见 DROPPED_SHEETS）。
+GENERATED_SHEETS = ("project", "site", "terrain", "roughness", "weather", "turbine",
+                    "element", "mapping", "cfd", "synthesis")
+# 模板里有、但本入口不生成行的板块：整张 sheet 删掉。
+# 留一张「有表头零数据行」的空 sheet 等于声明了这一步却产不出东西（run_chain 会当
+# skipped 的空声明记一笔）；模板里的行又指向 E2E_SYNTHESIS 等本项目不存在的对象，
+# 留着只会让校验和写者一起拦下来。
+DROPPED_SHEETS = ("curtailment", "large-park", "export-result")
+
+DEFAULT_AIR_DENSITY = 1.225
+# 写者 --source 只认库内粗糙度流（dbo.OgcStream 的 IdOgcData「rough:xxx」或 DisplayName），
+# 所以映射表里的 builtin/file 语义要落成**真实源名**：内置索引恒为 ESA2020.txt
+# （wt_project_workdir_parser.DEFAULT_ROUGHNESS_INDEX_FILE），其 GUI 默认源名是 ESA10m_2020。
+DEFAULT_ROUGHNESS_SOURCE = "ESA10m_2020"
+
+_PROJECT_SOURCE_NOTE = "（映射表未定义取值来源，沿用模板默认）"
+
+
+@dataclass
+class FillResult:
+    """注入结果。rows 的键是 mup_excel_build.SHEET_COLUMNS 的列名。"""
+
+    ok: bool = False
+    workbook_path: Optional[Path] = None
+    rows: dict = field(default_factory=dict)
+    warnings: list = field(default_factory=list)
+    missing: list = field(default_factory=list)
+    errors: list = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 取值小工具（全部不抛异常：脏值一律当「缺」处理，缺什么由调用方记 missing/errors）
+# ---------------------------------------------------------------------------
+
+def _text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _num(value: Any) -> Optional[float]:
+    try:
+        if value is None or str(value).strip() == "":
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _epsg_from_selection(selection: Any) -> Optional[int]:
+    """terrain_selection（如 crs_4531 / unique）→ EPSG 号。解析不到返回 None。"""
+    text = _text(selection).lower()
+    if not text:
+        return None
+    marker = text.rfind("crs_")
+    digits = ""
+    if marker >= 0:
+        digits = text[marker + 4:marker + 10]
+    else:
+        digits = text
+    digits = "".join(ch for ch in digits if ch.isdigit())
+    return int(digits) if digits else None
+
+
+def _is_internal_tim(path: Any) -> bool:
+    """内部 .tim 首行是 VERSION2.0；Windographer *-tim.txt 是文本导出。"""
+    text = _text(path)
+    if not text or not os.path.isfile(text):
+        return False
+    try:
+        with open(text, "rb") as handle:
+            head = handle.read(64)
+    except OSError:
+        return False
+    return b"VERSION2.0" in head
+
+
+def _snap_corners(nw_x: float, nw_y: float, se_x: float, se_y: float,
+                  step: Optional[float], warnings: list) -> tuple:
+    """把绘图跨度按模板步长取整到整数倍（写者要求跨度是 step 的整数倍）。
+
+    Quad_Edge*_NbStep 是整数列，写者对「跨度 / 步长」非整数直接 input_invalid 硬拒。
+    这里只做一件事：NW 角点不动，把 SE 角点沿两轴向内缩不到一个步长。解析出的方域是
+    「点集外扩 2500 m」得到的，内缩 ≤ 1 步（100 m）不会把任何点挤出框。
+    step 缺失/非法时原样返回（不制造第二套默认）。
+    """
+    if step is None or step <= 0:
+        return nw_x, nw_y, se_x, se_y
+    # NW 角点 = (西, 北)，SE 角点 = (东, 南)：宽度 = se_x - nw_x，南北向 = nw_y - se_y
+    span_x, span_y = se_x - nw_x, nw_y - se_y
+    if span_x <= 0 or span_y <= 0:
+        return nw_x, nw_y, se_x, se_y  # 角点顺序异常：交给写者报错，不在这里改写
+    snapped_x = math.floor(span_x / step + 1e-9) * step
+    snapped_y = math.floor(span_y / step + 1e-9) * step
+    if snapped_x <= 0 or snapped_y <= 0:
+        return nw_x, nw_y, se_x, se_y
+    if abs(snapped_x - span_x) < 1e-6 and abs(snapped_y - span_y) < 1e-6:
+        return nw_x, nw_y, se_x, se_y
+    warnings.append(
+        "mapping 跨度按步长 {:g}m 取整：东西 {:.1f}→{:.1f}、南北 {:.1f}→{:.1f} m"
+        "（写者要求跨度是步长整数倍；NW 角不动，SE 角内缩）".format(
+            step, span_x, snapped_x, span_y, snapped_y))
+    return nw_x, nw_y, nw_x + snapped_x, nw_y - snapped_y
+
+
+def _basename(path: Any) -> str:
+    text = _text(path)
+    return os.path.basename(text) if text else ""
+
+
+# ---------------------------------------------------------------------------
+# 映射（纯函数：summary + points → 各 sheet 的行）
+# ---------------------------------------------------------------------------
+
+def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
+               ) -> tuple[dict, list, list, list]:
+    """按映射表生成各 sheet 的行：返回 (rows, warnings, missing, errors)。
+
+    summary = wt_project_workdir_parser.summarize_project_work_dir 的返回值；
+    points  = wt_project_workdir_parser.collect_points 的返回值；
+    overrides 支持 site_name / synthesis_name（Launcher 的「站点名 / 综合名覆盖」）。
+    不读文件、不写盘，纯映射——单测直接喂合成 dict 即可。
+    """
+    summary = summary or {}
+    overrides = overrides or {}
+    warnings: list = []
+    missing: list = []
+    errors: list = []
+    rows: dict = {name: [] for name in GENERATED_SHEETS}
+
+    project_name = _text(summary.get("project_name")) or \
+        os.path.basename(_text(summary.get("work_dir")).rstrip("\\/"))
+    if not project_name:
+        errors.append("无法确定工程名（summary 无 project_name，工作目录名也为空）")
+        return rows, warnings, missing, errors
+    site_name = _text(overrides.get("site_name")) or project_name
+    synthesis_name = _text(overrides.get("synthesis_name")) or project_name
+
+    masts = [item for item in (summary.get("masts") or [])
+             if _text(item.get("mastName"))]
+    if not masts:
+        errors.append("项目文件夹没有测风塔条目：缺 03-WT输入/01-测风塔及机位点坐标/CFT信息.txt")
+    reference = masts[0] if masts else {}
+    reference_mast = _text(reference.get("mastName"))
+    reference_hub = _num(reference.get("hubHeight"))
+    reference_meteo = _text(reference.get("meteoName")) or reference_mast
+
+    def _mast_hub(entry: dict) -> Optional[float]:
+        return _num(entry.get("hubHeight")) or reference_hub
+
+    # --- project：只写工程名 -------------------------------------------------
+    rows["project"] = [{"name": project_name}]
+    warnings.append("project 行的 latitude/longitude 沿用模板默认值" + _PROJECT_SOURCE_NOTE)
+
+    # --- site：工程名 + 空间计算域中心/内圆半径 ------------------------------
+    center_x = _num(summary.get("domain_center_x"))
+    center_y = _num(summary.get("domain_center_y"))
+    radius = _num(summary.get("domain_radius_r"))
+    if center_x is None or center_y is None or radius is None:
+        errors.append("无法从测风点/机位点坐标推导空间计算域（中心或内圆半径 R 缺失）")
+    site_row = {"name": site_name,
+                "description": "{}（项目文件夹自动生成）".format(project_name)}
+    if center_x is not None:
+        site_row["center-x"] = center_x
+    if center_y is not None:
+        site_row["center-y"] = center_y
+    if radius is not None:
+        site_row["radius"] = int(round(radius))
+    rows["site"] = [site_row]
+
+    # --- terrain：tif 全局库模式 + 挂站点 -----------------------------------
+    terrain_file = _text(summary.get("terrain_file"))
+    if not terrain_file:
+        errors.append("缺地形文件：03-WT输入/02-地形图 下没有可用 .tif")
+    epsg = _epsg_from_selection(summary.get("terrain_selection"))
+    if epsg is None:
+        warnings.append("terrain target-epsg 留空：terrain_selection={!r} 解析不出 EPSG 号"
+                        .format(_text(summary.get("terrain_selection"))))
+    rows["terrain"] = [{
+        "site": site_name,
+        # 模板行是 mount-stream（OGC 流目录名）模式；这里走 tif，必须清掉它
+        # （validate_tables 判「--mount-stream 与 --tif 必须二选一」）。
+        "mount-stream": None,
+        "tif": terrain_file or None,
+        "terrain-name": _text(summary.get("terrain_name")) or _basename(terrain_file),
+        "target-epsg": epsg,
+        "mount-site": True,
+        "access-level": 2,
+    }]
+
+    # --- roughness：site + source + index-file ------------------------------
+    rough_kind = _text(summary.get("roughness_source")).lower()
+    rough_index = _text(summary.get("roughness_index"))
+    if not rough_kind or rough_kind == "none":
+        missing.append("粗糙度：项目无索引文件且未指定内置源")
+        warnings.append("roughness.source 用内置默认 {}（解析结果为 none）"
+                        .format(DEFAULT_ROUGHNESS_SOURCE))
+    elif rough_kind != "builtin":
+        # project / explicit：项目自带索引文件，但「索引文件 → 库内源名」的配对归写者
+        # 的官方配置（mup_roughness_import.official_pairs），本入口不解析安装目录。
+        warnings.append("粗糙度来自项目索引文件（{}）：本入口不解析「索引文件 → 库内源名」"
+                        "配对，source 暂写内置默认 {}，运行前请核对"
+                        .format(rough_index or "(未命名)", DEFAULT_ROUGHNESS_SOURCE))
+    rows["roughness"] = [{
+        "site": site_name,
+        "source": DEFAULT_ROUGHNESS_SOURCE,
+        "index-file": rough_index or None,
+    }]
+    if rough_kind == "builtin":
+        missing.append("粗糙度：仅内置源（index={}），无项目自带粗糙度文件"
+                       .format(rough_index or "(空)"))
+
+    # --- weather：每塔一行 --------------------------------------------------
+    mast_data = {_text(item.get("mastName")): item
+                 for item in (summary.get("mast_data") or []) if _text(item.get("mastName"))}
+    for entry in masts:
+        mast_name = _text(entry.get("mastName"))
+        meteo_name = _text(entry.get("meteoName")) or mast_name
+        data = mast_data.get(mast_name) or {}
+        tim = _text(data.get("tim")) or _text(summary.get("mast_tim") if len(masts) == 1 else "")
+        ti = _text(data.get("ti"))
+        tisd = _text(data.get("tis"))
+        row = {"name": meteo_name, "access-level": "private",
+               # 模板行用 tim-from（按库内气象名反查 .tim）指示例对象；本项目自带时序文件，
+               # 这两列必须清掉，否则和 tim/mast-txt 冲突（validate_tables 直接拦）。
+               "tim-from": None, "source-db": None}
+        hub = _mast_hub(entry)
+        if hub is None:
+            errors.append("测风塔 {} 缺轮毂高度（CFT信息.txt 第 5 列）".format(mast_name))
+        else:
+            row["height"] = hub
+        lat = _num(entry.get("latitude"))
+        lon = _num(entry.get("longitude"))
+        if lat is None or lon is None:
+            errors.append("测风塔 {} 缺经纬度（CFT信息.txt / tim 头）".format(mast_name))
+        else:
+            row["lat"] = lat
+            row["lon"] = lon
+        elev = _num(entry.get("elevation"))
+        if elev is not None:
+            row["elev"] = elev
+        if not (tim or ti or tisd):
+            errors.append("测风塔 {} 没有 tim/TI/TISD 数据（weather 行必填）".format(mast_name))
+        if tim:
+            # 写者 --tim 只收 MUP 内部 .tim（首行 VERSION2.0）；Windographer 文本必须走
+            # --mast-txt（自动调 mup_tim_convert 转内部 .tim）。按文件头判，不看文件名。
+            if _is_internal_tim(tim):
+                row["tim"] = tim
+            else:
+                row["mast-txt"] = tim
+                warnings.append("测风塔 {} 的时序文件是 Windographer 文本，写入 mast-txt 列"
+                                "（写者 --tim 只收内部 .tim）：{}".format(
+                                    mast_name, _basename(tim)))
+        if ti:
+            row["ti"] = ti
+        if tisd:
+            row["tisd"] = tisd
+        rows["weather"].append(row)
+
+    config_file = _text(summary.get("config_file"))
+    if not config_file:
+        missing.append("测风塔配置 XML：未找到「<塔>配置信息.xml」（多高度时序缺少高度权威口径）")
+    else:
+        warnings.append("已解析到配置 XML（{}），但映射表不含 weather.config-xml 列，"
+                        "本次未注入".format(_basename(config_file)))
+
+    # --- turbine：机型本体 --------------------------------------------------
+    turbine_curve = _text(summary.get("turbine_curve"))
+    if not turbine_curve:
+        errors.append("缺机型功率曲线（.wtg）：04-功率曲线 下没有 .wtg")
+    turbine_type = _text(summary.get("turbine_type"))
+    if not turbine_type:
+        errors.append("缺机型名：.wtg 文件名解析不出机型")
+    cp_version = _text(summary.get("cp_version"))
+    if not cp_version:
+        errors.append("缺 Cp 版本名（--version-name 必填）")
+    if not _text(summary.get("thrust_curve")):
+        missing.append("推力曲线：项目无独立推力曲线文件（.wtg 内含推力曲线时无影响）")
+    turbine_row = {
+        "wtg": turbine_curve or None,
+        "name": turbine_type or None,
+        "version-name": cp_version or None,
+        "model": turbine_type or None,
+        "description": _text(summary.get("turbine_description")) or turbine_type or None,
+        "air-density": DEFAULT_AIR_DENSITY,
+    }
+    if reference_hub is not None:
+        turbine_row["hub-height"] = reference_hub
+    else:
+        missing.append("机型轮毂高：CFT信息.txt 与 .wtg 都没给（turbine.hub-height 留空）")
+    rows["turbine"] = [turbine_row]
+
+    # --- element：每个 CFT / JWD 点一行 -------------------------------------
+    if not points:
+        errors.append("缺机位点/测风点坐标：03-WT输入/01-测风塔及机位点坐标 下没有可解析的坐标文件")
+    mast_hubs = {_text(item.get("mastName")): _mast_hub(item) for item in masts}
+    mast_elevs = {_text(item.get("mastName")): _num(item.get("elevation")) for item in masts}
+    for point in points or []:
+        name = _text(point.get("name"))
+        category = _text(point.get("category")).upper() or "CFT"
+        kind = "mast" if category == "CFT" else "turbine"
+        x = _num(point.get("x"))
+        y = _num(point.get("y"))
+        if x is None or y is None:
+            errors.append("元素点 {} 缺平面坐标（x/y）".format(name))
+            continue
+        z = mast_hubs.get(name) if kind == "mast" else reference_hub
+        if z is None:
+            z = _num(point.get("z"))
+        if z is None:
+            errors.append("元素点 {} 缺高度（z）：测风塔轮毂高与坐标文件第 4 列都为空".format(name))
+            continue
+        row = {"kind": kind, "label": name, "x": x, "y": y, "z": z, "site": site_name}
+        if kind == "mast":
+            elev = mast_elevs.get(name)
+            if elev is not None:
+                row["ground-elevation"] = elev
+        rows["element"].append(row)
+    if points and not any(_text(item.get("category")).upper() != "CFT" for item in points):
+        missing.append("机位点：坐标文件里没有 JWD（风机）行，元素表只有测风点")
+
+    # 风机元素的地面高程没有来源（项目只给测风塔海拔）：模板默认值不是本项目的实测值。
+    if any(row["kind"] == "turbine" for row in rows["element"]):
+        warnings.append("风机元素 ground-elevation 沿用模板默认值（项目未给机位点高程）；"
+                        "element.pcm=true 时请运行前核对")
+
+    # --- mapping：角点式（nw/se） -------------------------------------------
+    nw_x = _num(summary.get("domain_nw_x"))
+    nw_y = _num(summary.get("domain_nw_y"))
+    se_x = _num(summary.get("domain_se_x"))
+    se_y = _num(summary.get("domain_se_y"))
+    if None in (nw_x, nw_y, se_x, se_y):
+        errors.append("无法推导绘图范围角点（spatial_domain.square_domain.nw/se 缺失）")
+    else:
+        nw_x, nw_y, se_x, se_y = _snap_corners(
+            nw_x, nw_y, se_x, se_y, _num(overrides.get("mapping_step")), warnings)
+    rows["mapping"] = [{"site": site_name, "nw-x": nw_x, "nw-y": nw_y,
+                        "se-x": se_x, "se-y": se_y}]
+
+    # --- cfd：stability=2，风向留给气象自动解析 -----------------------------
+    rows["cfd"] = [{"site": site_name, "directions": None, "stability": 2,
+                    "climatology": reference_meteo or None}]
+    warnings.append("cfd.directions 留空（由气象自动解析）；climatology 由模板的示例气象名"
+                    "替换为第一塔 {}，其余 CFD 参数沿用模板".format(reference_meteo))
+
+    # --- synthesis：首种子 + 每元素映射 -------------------------------------
+    synthesis_row: dict = {"site": site_name, "name": synthesis_name,
+                           "description": "{}（项目文件夹自动生成）".format(project_name),
+                           "seed": True,
+                           "reference-climatology": reference_meteo or None}
+    turbine_points = [p for p in (points or [])
+                      if _text(p.get("category")).upper() != "CFT"
+                      and _text(p.get("name"))]
+    if turbine_points:
+        synthesis_row["element-types"] = ";".join(
+            "{}={}".format(_text(p.get("name")), turbine_type) for p in turbine_points)
+        # 模板默认机型名（示例机型）必须清掉：不清就会与 element-types 同时出现
+        synthesis_row["wind-turbine-type"] = None
+        # 写者 --element-type 与 --wind-turbine-type 互斥（同时给两套会 INPUT 拒绝），
+        # 所以这一行只走 element-types，wind-turbine-type 必须留空。
+        warnings.append("synthesis.wind-turbine-type 留空：写者与 element-types 互斥，"
+                        "机型已按元素写入 element-types")
+    else:
+        synthesis_row["wind-turbine-type"] = turbine_type or None
+    if masts:
+        # 气象按塔：写者只给测风塔建气象行（turbine 元素没有气象映射），
+        # 所以这里只列 CFT；参考塔同时用 reference-element 显式钉住，不靠「省略谁」猜。
+        synthesis_row["element-height"] = ";".join(
+            "{}={}".format(_text(item.get("mastName")), _mast_hub(item)) for item in masts
+            if _mast_hub(item) is not None)
+        synthesis_row["element-climatology"] = ";".join(
+            "{}={}".format(_text(item.get("mastName")),
+                           _text(item.get("meteoName")) or _text(item.get("mastName")))
+            for item in masts)
+        if reference_mast:
+            synthesis_row["reference-element"] = reference_mast
+        if len(masts) > 1:
+            warnings.append("synthesis.element-climatology 只覆盖测风塔（写者只对测风塔建气象行）；"
+                            "映射表里的「JWD→参考塔」没有对应列可写，风机元素按配置继承参考塔气象")
+    rows["synthesis"] = [synthesis_row]
+
+    return rows, warnings, missing, errors
+
+
+# ---------------------------------------------------------------------------
+# 写盘（只覆盖映射列，其余单元格保留模板值）
+# ---------------------------------------------------------------------------
+
+def _norm(value: Any) -> str:
+    return _text(value).lower().replace("_", "-")
+
+
+def _cell_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value if value.strip() else None
+    return value
+
+
+def _template_mapping_step(template: Path) -> Optional[float]:
+    """读模板 mapping 行的步长（角点跨度必须是它的整数倍）。读不到就返回 None。"""
+    try:
+        import openpyxl
+        book = openpyxl.load_workbook(str(template), read_only=True, data_only=True)
+        try:
+            if "mapping" not in book.sheetnames:
+                return None
+            rows = [list(row) for row in book["mapping"].iter_rows(values_only=True) if row]
+        finally:
+            book.close()
+    except Exception:  # noqa: BLE001 - 模板读不动时由 _write_workbook/回读校验报错
+        return None
+    if len(rows) < 2:
+        return None
+    header = [_norm(value) for value in rows[0]]
+    if "step" not in header:
+        return None
+    index = header.index("step")
+    if index >= len(rows[1]):
+        return None
+    return _num(rows[1][index])
+
+
+def _write_workbook(template: Path, target: Path, rows: dict, warnings: list) -> None:
+    """把 rows 写进模板副本；未出现在 rows 里的列/单元格保留模板原值。"""
+    import openpyxl
+
+    book = openpyxl.load_workbook(str(template))
+    try:
+        for name in DROPPED_SHEETS:
+            if name in book.sheetnames:
+                del book[name]
+        for sheet in GENERATED_SHEETS:
+            sheet_rows = rows.get(sheet) or []
+            if not sheet_rows:
+                continue
+            if sheet not in book.sheetnames:
+                ws = book.create_sheet(title=sheet)
+                header = list(eb.SHEET_COLUMNS[sheet].keys())
+                ws.append(header)
+                for row in sheet_rows:
+                    ws.append([_cell_value(row.get(column)) for column in header])
+                warnings.append("模板缺 sheet「{}」：已按 schema 新建表头".format(sheet))
+                continue
+            ws = book[sheet]
+            originals = [cell.value for cell in ws[1]]
+            header = [_norm(value) for value in originals]
+            defaults: dict = {}
+            if ws.max_row >= 2:
+                for key, value in zip(header, [cell.value for cell in ws[2]]):
+                    if key:
+                        defaults[key] = value
+            # 行里出现、模板表头没有的 schema 列：追加到表尾（不丢值，也不产生表外列）
+            for row in sheet_rows:
+                for key in row:
+                    if key not in header:
+                        header.append(key)
+                        originals.append(key)
+            if ws.max_row >= 2:
+                ws.delete_rows(2, ws.max_row - 1)
+            for index, value in enumerate(originals, start=1):
+                ws.cell(row=1, column=index, value=value)
+            for offset, row in enumerate(sheet_rows, start=2):
+                merged = dict(defaults)
+                merged.update(row)
+                for index, key in enumerate(header, start=1):
+                    ws.cell(row=offset, column=index, value=_cell_value(merged.get(key)))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(target.name + ".tmp")
+        book.save(str(temp))
+        book.close()
+    except Exception:
+        book.close()
+        # 只清临时文件：target 可能是用户已存在的旧工作簿，写失败不该连它一起删
+        _discard(target.with_name(target.name + ".tmp"))
+        raise
+    os.replace(str(temp), str(target))
+
+
+# ---------------------------------------------------------------------------
+# 对外入口
+# ---------------------------------------------------------------------------
+
+def build_workbook(work_dir: str, out_xlsx: Path, *, template: Optional[Path] = None,
+                   overrides: Optional[dict] = None) -> FillResult:
+    """项目文件夹 → 全链工作簿。失败不留下半成品文件。
+
+    overrides 支持：
+      · site_name / synthesis_name —— Launcher 的「站点名 / 综合名覆盖」；
+      · mapping_step —— 绘图步长（缺省从模板 mapping 行读）；角点跨度按它取整。
+    """
+    result = FillResult()
+    work = _text(work_dir)
+    out_path = Path(out_xlsx)
+    template_path = Path(template) if template else DEFAULT_TEMPLATE
+
+    if not work or not os.path.isdir(work):
+        result.errors.append("项目文件夹无效：{!r}".format(work))
+        return result
+    if not template_path.is_file():
+        result.errors.append("模板工作簿不存在：{}".format(template_path))
+        return result
+
+    summary = wp.summarize_project_work_dir(work)
+    if not summary:
+        result.errors.append("无法解析项目文件夹（需含 03-WT输入 且文件名符合命名规则）：{}"
+                             .format(work))
+        return result
+    points = wp.collect_points(work)
+
+    # 模板的绘图步长要参与映射（角点跨度必须是它的整数倍），所以先读模板再建行；
+    # 调用方显式给 mapping_step 时以调用方为准。
+    merged_overrides = dict(overrides or {})
+    if not merged_overrides.get("mapping_step"):
+        merged_overrides["mapping_step"] = _template_mapping_step(template_path)
+
+    rows, warnings, missing, errors = build_rows(summary, points, merged_overrides)
+    result.rows = rows
+    result.warnings = warnings
+    result.missing = missing
+    result.errors = errors
+    if errors:
+        return result
+    # 输入文件本体在不在是「材料」问题：build_rows 只管映射（保持纯函数可单测），
+    # 落盘前在这里统一核一次，报错信息带上真实路径（早于写盘，不留半成品）。
+    for label, path in (("地形", _text(summary.get("terrain_file"))),
+                        ("机型功率曲线", _text(summary.get("turbine_curve")))):
+        if path and not os.path.isfile(path):
+            result.errors.append("{}文件不存在：{}".format(label, path))
+    if result.errors:
+        return result
+
+    try:
+        _write_workbook(template_path, out_path, rows, result.warnings)
+    except Exception as exc:  # noqa: BLE001 - 写盘失败必须变成可读错误
+        result.errors.append("写入工作簿失败：{}".format(exc))
+        _discard(out_path)
+        return result
+
+    try:
+        tables, parse_warnings, base_dirs = eb.parse_workbook(out_path)
+        validate_errors, validate_warnings = eb.validate_tables(tables, base_dirs)
+    except Exception as exc:  # noqa: BLE001 - 回读失败与写盘失败同等处理
+        result.errors.append("回读校验失败：{}".format(exc))
+        _discard(out_path)
+        return result
+
+    # schema 外列/未知 sheet 是「模板与 schema 分叉」的信号，不能只当告警
+    schema_out = [text for text in parse_warnings if "未知列" in text or "未知 sheet" in text]
+    result.errors.extend(schema_out)
+    result.errors.extend(validate_errors)
+    result.warnings.extend(text for text in parse_warnings if text not in schema_out)
+    result.warnings.extend(validate_warnings)
+    if result.errors:
+        _discard(out_path)
+        return result
+
+    result.ok = True
+    result.workbook_path = out_path
+    return result
+
+
+def _discard(path: Path) -> None:
+    """删掉半成品（含临时文件）；删除失败不掩盖原始错误。"""
+    for candidate in (path, path.with_name(path.name + ".tmp")):
+        try:
+            if candidate.exists():
+                candidate.unlink()
+        except OSError:
+            pass

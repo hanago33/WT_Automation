@@ -3521,7 +3521,19 @@ class LauncherApp:
             activebackground=theme["secondary_active"],
         )
         self.btn_simple_clear_workdir.pack(side=tk.LEFT, padx=(0, 4))
+
+        # ⚡ Excel 全链：读项目文件夹 → 注入工作簿 → 调 mup_excel_build 跑整链。
+        # 与「数据层录入」同一条红线（只写副本库、默认 dry-run），入口在工具条因为它
+        # 消费的是整个项目的参数，不属于某一个板块。
+        self.btn_simple_excel_chain = tk.Button(
+            toolbar_top, text="⚡ Excel 全链", command=self._simple_excel_chain,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["secondary_active"],
+        )
+        self.btn_simple_excel_chain.pack(side=tk.LEFT, padx=(0, 4))
         self._simple_update_work_dir_label()
+
 
         # 远程协同与扩展工具（右对齐）
         self.btn_simple_flow_graph = tk.Button(
@@ -8337,6 +8349,339 @@ class LauncherApp:
             self._datalayer_dlg("showinfo", label, "{}完成\n\n{}".format(label, text))
         else:
             self._datalayer_dlg("showerror", label, "{}失败\n\n{}".format(label, text))
+
+    # ── ⚡ Excel 全链：项目文件夹 → 注入工作簿 → mup_excel_build.run_chain ─────────
+    # 与「数据层录入」共享同一条红线（只写 *_verify/_test/_sandbox 副本库、默认 dry-run、
+    # 生产库一律拒），但入口放在顶部工具条：它吃的是整个项目的参数，不属于某一个板块。
+    EXCEL_CHAIN_EXIT_HINTS = {
+        0: "成功",
+        2: "输入/校验失败：工作簿未生成或没通过回读校验，改输入再来",
+        3: "链中某步失败：看上方日志与 manifest 的 rollback_summary",
+    }
+
+    @staticmethod
+    def _excel_chain_stamp(now=None):
+        from datetime import datetime as _datetime
+        return (now or _datetime.now()).strftime("%Y%m%d_%H%M%S")
+
+    @classmethod
+    def _excel_chain_default_xlsx(cls, work_dir, project_name, stamp=None):
+        """默认生成路径：<工作目录>/04-WT输出/<项目名>_全链_<时间戳>.xlsx。"""
+        name = str(project_name or "").strip() or \
+            os.path.basename(str(work_dir or "").rstrip("\\/"))
+        return os.path.join(
+            str(work_dir or ""), "04-WT输出",
+            "{}_全链_{}.xlsx".format(name or "项目", stamp or cls._excel_chain_stamp()))
+
+    @classmethod
+    def _excel_chain_default_out_dir(cls, work_dir, stamp=None):
+        """默认产物目录（manifest 与各步 plan/rollback 落这里）。"""
+        return os.path.join(str(work_dir or ""), "04-WT输出",
+                            "excel_chain_{}".format(stamp or cls._excel_chain_stamp()))
+
+    @classmethod
+    def _excel_chain_copy_db_ok(cls, db):
+        """副本库白名单（与 _datalayer_ask_copy_db / 写者 apply_ok 同口径）。"""
+        text = str(db or "").strip()
+        return bool(text) and text.lower().endswith(cls.COPY_DB_SUFFIXES)
+
+    @classmethod
+    def _excel_chain_status_text(cls, code, manifest_path=None):
+        """退出码 → 状态栏/日志文案（0 成功 / 2 输入校验失败 / 3 链中失败）。"""
+        hint = cls.EXCEL_CHAIN_EXIT_HINTS.get(code, "未知退出码")
+        text = "Excel 全链 exit={}：{}".format(code, hint)
+        if manifest_path:
+            text += "；manifest={}".format(manifest_path)
+        return text
+
+    def _simple_excel_chain(self):
+        """⚡ Excel 全链：按项目文件夹生成工作簿并跑整链（默认 dry-run）。"""
+        label = "Excel 全链"
+        try:
+            import mup_excel_build  # noqa: F401
+            import mup_project_excel_fill  # noqa: F401
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", label, "全链模块不可用：{}".format(exc))
+            return
+        if self._datalayer_busy("_excel_chain_running", label):
+            return
+        params = self._excel_chain_ask(label)
+        if not params:
+            return
+        self._excel_chain_start(label, params)
+
+    def _excel_chain_ask(self, label):
+        """参数对话框：项目文件夹 / 模式 / 模板 / 生成路径 / 副本库 / 产物目录 / 名字覆盖 / apply。
+
+        返回参数字典；取消或校验不过返回 None。刻意不复用 _datalayer_ask_copy_db：
+        那里是「一次问一个字段」，这里 8 个字段必须能一起看见、一起改。
+        """
+        from pathlib import Path as _Path
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir or not os.path.isdir(work_dir):
+            self._datalayer_dlg("showinfo", label,
+                                "请先在顶部「选择项目文件夹」选定项目工作目录。")
+            return None
+        theme = self.theme
+        project_name = os.path.basename(work_dir.rstrip("\\/"))
+        stamp = self._excel_chain_stamp()
+        dialog = tk.Toplevel(self.root)
+        dialog.title("⚡ Excel 全链（项目文件夹 → 工作簿 → 全链）")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 780, 470)
+
+        form = tk.Frame(dialog, bg=theme["bg"])
+        form.pack(fill=tk.BOTH, expand=True, padx=14, pady=(12, 4))
+        form.columnconfigure(1, weight=1)
+
+        work_var = tk.StringVar(value=work_dir)
+        mode_var = tk.StringVar(value="build")
+        template_var = tk.StringVar(
+            value=str(_Path(__file__).resolve().parent / "samples" / "e2e_fullchain_sample.xlsx"))
+        xlsx_var = tk.StringVar(value=self._excel_chain_default_xlsx(work_dir, project_name, stamp))
+        db_var = tk.StringVar(value="MUPLocalDb_verify")
+        out_var = tk.StringVar(value=self._excel_chain_default_out_dir(work_dir, stamp))
+        site_var = tk.StringVar(value="")
+        synth_var = tk.StringVar(value="")
+        apply_var = tk.BooleanVar(value=False)
+
+        row = 0
+
+        def _label(text):
+            tk.Label(form, text=text, anchor="w", bg=theme["bg"], fg=theme["text"],
+                     font=("Microsoft YaHei UI", 9, "bold")).grid(
+                row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+
+        def _field(text, variable, browse=None):
+            nonlocal row
+            _label(text)
+            entry = tk.Entry(
+                form, textvariable=variable, font=("Microsoft YaHei UI", 9),
+                bg=theme["card"], fg=theme["text"], relief=tk.FLAT,
+                highlightthickness=1, highlightbackground=theme.get("border", "#d7e0ee"))
+            entry.grid(row=row, column=1, sticky="ew", pady=3, ipady=3)
+            if browse is not None:
+                tk.Button(
+                    form, text="浏览…", command=browse, bg=theme["secondary"],
+                    fg=theme["text"], relief=tk.FLAT, padx=8, cursor="hand2",
+                    font=("Microsoft YaHei UI", 9),
+                    activebackground=theme["secondary_active"]).grid(
+                    row=row, column=2, padx=(6, 0))
+            row += 1
+            return entry
+
+        def _pick_dir(variable):
+            chosen = filedialog.askdirectory(
+                parent=dialog, initialdir=variable.get() or work_dir)
+            if chosen:
+                variable.set(chosen)
+
+        def _pick_template():
+            chosen = filedialog.askopenfilename(
+                parent=dialog, title="选择模板工作簿",
+                initialdir=os.path.dirname(template_var.get()) or work_dir,
+                filetypes=[("Excel 工作簿", "*.xlsx")])
+            if chosen:
+                template_var.set(chosen)
+
+        def _pick_xlsx():
+            chosen = filedialog.asksaveasfilename(
+                parent=dialog, title="选择工作簿路径", defaultextension=".xlsx",
+                initialdir=os.path.dirname(xlsx_var.get()) or work_dir,
+                initialfile=os.path.basename(xlsx_var.get()),
+                filetypes=[("Excel 工作簿", "*.xlsx")])
+            if chosen:
+                xlsx_var.set(chosen)
+
+        work_entry = _field("项目文件夹", work_var, lambda: _pick_dir(work_var))
+
+        _label("模式")
+        mode_frame = tk.Frame(form, bg=theme["bg"])
+        mode_frame.grid(row=row, column=1, columnspan=2, sticky="w", pady=3)
+        row += 1
+        radio_build = tk.Radiobutton(
+            mode_frame, text="按项目生成（默认）", variable=mode_var, value="build",
+            bg=theme["bg"], fg=theme["text"], selectcolor=theme["card"],
+            activebackground=theme["bg"], activeforeground=theme["text"],
+            font=("Microsoft YaHei UI", 9), anchor="w")
+        radio_build.pack(side=tk.LEFT, padx=(0, 16))
+        radio_run = tk.Radiobutton(
+            mode_frame, text="直接运行已有 xlsx", variable=mode_var, value="run",
+            bg=theme["bg"], fg=theme["text"], selectcolor=theme["card"],
+            activebackground=theme["bg"], activeforeground=theme["text"],
+            font=("Microsoft YaHei UI", 9), anchor="w")
+        radio_run.pack(side=tk.LEFT)
+
+        template_entry = _field("模板 xlsx（模式 1）", template_var, _pick_template)
+        xlsx_entry = _field("工作簿路径（模式 1 生成 / 模式 2 已有）", xlsx_var, _pick_xlsx)
+        _field("目标副本库", db_var)
+        out_entry = _field("产物目录", out_var, lambda: _pick_dir(out_var))
+        _field("站点名覆盖（可空）", site_var)
+        _field("综合名覆盖（可空）", synth_var)
+
+        tk.Checkbutton(
+            form, text="apply（真正写库；不勾 = dry-run，只出 plan/rollback）",
+            variable=apply_var, bg=theme["bg"], fg=theme["text"],
+            selectcolor=theme["card"], activebackground=theme["bg"],
+            activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
+            anchor="w").grid(row=row, column=1, columnspan=2, sticky="w", pady=(6, 0))
+        row += 1
+
+        def _sync_mode():
+            # 模板只在模式 1 有意义；工作簿路径两种模式都要用（模式 2 直接指已有 xlsx）。
+            template_entry.config(state=tk.NORMAL if mode_var.get() == "build" else tk.DISABLED)
+
+        radio_build.config(command=_sync_mode)
+        radio_run.config(command=_sync_mode)
+
+        result = {"value": None}
+
+        def _confirm():
+            db = db_var.get().strip()
+            if not os.path.isdir(work_var.get().strip()):
+                self._datalayer_dlg("showerror", label, "项目文件夹不存在，请重新选择。")
+                return
+            if not self._excel_chain_copy_db_ok(db):
+                self._datalayer_dlg(
+                    "showerror", label,
+                    "拒绝写入 {}：只允许副本库（*_verify/_test/_sandbox）。\n"
+                    "总控台不支持写生产库。".format(db or "(空)"))
+                return
+            if mode_var.get() == "build":
+                if not os.path.isfile(template_var.get().strip()):
+                    self._datalayer_dlg("showerror", label, "模板工作簿不存在，请重新选择。")
+                    return
+            elif not os.path.isfile(xlsx_var.get().strip()):
+                self._datalayer_dlg("showerror", label, "要运行的工作簿不存在，请重新选择。")
+                return
+            result["value"] = {
+                "work_dir": work_var.get().strip(),
+                "mode": mode_var.get(),
+                "template": template_var.get().strip() if mode_var.get() == "build" else "",
+                "xlsx": xlsx_var.get().strip(),
+                "db": db,
+                "out_dir": out_var.get().strip(),
+                "site_name": site_var.get().strip(),
+                "synthesis_name": synth_var.get().strip(),
+                "apply": bool(apply_var.get()),
+            }
+            dialog.destroy()
+
+        buttons = tk.Frame(dialog, bg=theme["bg"])
+        buttons.pack(fill=tk.X, padx=14, pady=(0, 12))
+        tk.Button(buttons, text="取消", command=dialog.destroy, bg=theme["secondary"],
+                  fg=theme["text"], relief=tk.FLAT, padx=16, pady=4, cursor="hand2",
+                  font=("Microsoft YaHei UI", 9),
+                  activebackground=theme["secondary_active"]).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(buttons, text="开始", command=_confirm, bg=theme["primary"],
+                  fg="#ffffff", relief=tk.FLAT, padx=20, pady=4, cursor="hand2",
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.RIGHT)
+
+        work_entry.focus_set()
+        _sync_mode()
+        self.root.wait_window(dialog)
+        return result["value"]
+
+    def _excel_chain_start(self, label, params):
+        """起后台线程（不阻塞 Tk 主线程），日志按行回主线程追加。"""
+        setattr(self, "_excel_chain_running", True)
+        self._append_log(
+            "{}开始：mode={} db={} apply={} 工作簿={}".format(
+                label, params.get("mode"), params.get("db"),
+                bool(params.get("apply")), params.get("xlsx")),
+            tag="system")
+        self._simple_set_status_safe("Excel 全链执行中…", "running")
+        pending = []
+
+        def _flush(message, tag):
+            pending.append(message)
+            self._append_log(message, tag=tag)
+
+        def _worker():
+            code, manifest = 3, ""
+            try:
+                code, manifest = self._excel_chain_worker(params, _flush)
+            except Exception as exc:  # noqa: BLE001 - 线程里任何异常都要变成可见失败
+                _flush("[FAIL] 异常：{}".format(exc), "error")
+                code = 3
+            self.root.after(0, lambda: self._excel_chain_finish(label, code, manifest))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _excel_chain_worker(self, params, log):
+        """后台执行体：模式 1 先注入工作簿，再 run_chain。返回 (退出码, manifest 路径)。"""
+        from pathlib import Path as _Path
+
+        import mup_excel_build
+        import mup_project_excel_fill
+
+        xlsx = _Path(params["xlsx"])
+        if params.get("mode") == "build":
+            result = mup_project_excel_fill.build_workbook(
+                params["work_dir"], xlsx,
+                template=_Path(params["template"]) if params.get("template") else None,
+                overrides={"site_name": params.get("site_name", ""),
+                           "synthesis_name": params.get("synthesis_name", "")})
+            for message in result.warnings:
+                log("[WARN] {}".format(message), "warning")
+            for message in result.missing:
+                log("[MISS] {}".format(message), "system")
+            if not result.ok:
+                for message in result.errors:
+                    log("[FAIL] {}".format(message), "error")
+                return 2, ""
+            log("[OK] 工作簿已生成：{}（{} 个板块）".format(
+                result.workbook_path, len(result.rows)), "success")
+        elif not xlsx.is_file():
+            log("[FAIL] 工作簿不存在：{}".format(xlsx), "error")
+            return 2, ""
+
+        out_dir = _Path(params["out_dir"])
+        manifest = out_dir / "excel_build_manifest.json"
+        try:
+            report = mup_excel_build.run_chain(
+                xlsx, params["db"], bool(params.get("apply")), out_dir)
+        except mup_excel_build.BuildError as exc:
+            log("[FAIL] 输入/校验失败：{}".format(exc), "error")
+            return 2, str(manifest)
+        except Exception as exc:  # noqa: BLE001
+            log("[FAIL] 全链异常：{}".format(exc), "error")
+            return 3, str(manifest)
+
+        for message in report.get("warnings") or []:
+            log("[WARN] {}".format(message), "warning")
+        for step in report.get("steps") or []:
+            log("[STEP] {:<10} rows={:<3} {}".format(
+                step.get("sheet"), step.get("rows", 0), step.get("status", "")), "info")
+            for call in step.get("calls") or []:
+                log("        [{}] {}".format("OK" if call.get("ok") else "FAIL",
+                                            call.get("message")), "info")
+        if report.get("stopped"):
+            log("[FAIL] {}".format(report["stopped"]), "error")
+        summary = report.get("rollback_summary")
+        if isinstance(summary, dict) and summary:
+            log("[ROLLBACK] ok={} 段={}{}".format(
+                summary.get("ok"), len(summary.get("segments") or []),
+                "；" + str(summary.get("stopped")) if summary.get("stopped") else ""),
+                "warning" if not summary.get("ok") else "info")
+        return (0 if report.get("ok") else 3), str(manifest)
+
+    def _excel_chain_finish(self, label, code, manifest):
+        """主线程收尾：状态栏 + 弹窗写明退出码与 manifest 路径。"""
+        setattr(self, "_excel_chain_running", False)
+        text = self._excel_chain_status_text(code, manifest)
+        self._append_log(text, tag="success" if code == 0 else "error")
+        self._simple_set_status_safe(text, "success" if code == 0 else "error")
+        if code == 0:
+            self._datalayer_dlg("showinfo", label, "Excel 全链完成\n\n" + text)
+        else:
+            self._datalayer_dlg(
+                "showerror", label,
+                "Excel 全链失败\n\n{}\n\n看主窗口日志与 manifest 的 rollback_summary。"
+                .format(text))
+
 
     def _simple_site_data_layer(self):
         """数据层新建建模站点（模式 B）：mup_site_import → Sites+Cases+Configurations → 副本库。
