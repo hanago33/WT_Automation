@@ -237,8 +237,12 @@ class TestRegisteredVerifiesSelectNoBareTextColumns(unittest.TestCase):
             wttype_id="w-1", design_id="d-1", cert_id="c-1", version_id="v-1",
             hub_collection_id="hc-1", document_collection_id="dc-1",
             power_coll_id="pc-1", thrust_coll_id="tc-1", noise_freq_coll_id="nf-1",
-            noise_ws_coll_id="nw-1", power_curve_id="p-1", thrust_curve_id="t-1",
-            power_blob=b"AB", thrust_blob=b"CD", owner_id="o-1")
+            noise_ws_coll_id="nw-1",
+            # P1-11：WritePlan 改为 curves 列表（单表 = 一条），旧单数视图是只读属性。
+            curves=[tb.PlannedCurve(
+                air_density=1.0, version="v-1", power_curve_id="p-1",
+                thrust_curve_id="t-1", power_blob=b"AB", thrust_blob=b"CD")],
+            owner_id="o-1")
 
     def _curtailment_plan(self):
         rule = tb.CurtailmentRule(
