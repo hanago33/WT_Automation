@@ -250,6 +250,29 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `air-density` / `hub-height` / `elevation` | float | | |
 | `golden-power` / `golden-thrust` | path | | 金样功率/推力曲线 |
 
+**turbine 行为边界（P1-11，2026-11-14 查清）**：
+
+- **单套曲线、单一空气密度（fail-closed）**：一个 `.wtg` 只接受一张
+  `PerformanceTable`（一个空气密度）且其中一张 `DataTable`。出现多张
+  `PerformanceTable`（不同密度）或多张 `DataTable` 时，`mup_turbine_import`
+  直接 INPUT 拒绝（`mup_turbine_import.py` parse_wtg），不会静默只取第一张。
+  需要多密度时请拆成多次导入（每次一个 `.wtg`、不同 `name`/`version-name`），
+  或先确认业务需求——厂商口径即"每次导入一套曲线、一个密度"
+  （美迪 MUP 公众号问答第 15 期问题 1/2：密度修正靠风机类型"功率调节方式"
+  + 综合配置页的空气密度/海拔，不靠给一个机型存多套密度曲线）。
+- **`air-density` 列**：留空取 `.wtg` 的 `PerformanceTable@AirDensity`；
+  填了则覆盖两条曲线（功率+推力）落库的同一个 `WTTypeCurve.AirDensity`。
+- **曲线 TI（湍流强度）无输入口**：功率曲线 `TurbulenceIntensity` 固定落
+  `-100` 哨兵（=未指定）、推力曲线落 `NULL`（与 GUI 金样一致）；
+  Excel 无 `element-ti` 列、CLI 无对应参数。综合 sheet 的 `element-use-turbulence`
+  是每塔 `UseTurbulence` 开关、`seed` 是表单直建首种子，均与曲线 TI 无关。
+- **噪声集合是空壳**：导入只建 `NoisesFrequencyCurves`/`NoisesWindSpeedCurves`
+  两条空 collection 行（Id+Discriminator），不写任何噪声曲线；GUI 建型同样不填。
+- **`hub-height` / `elevation` 不落库**：仅记入该步 `plan.json` 的
+  `not_persisted` 存档。厂商口径（问答第 12 期问题 3）：计算用的轮毂高度在
+  **风机元素高度**上（element sheet 的 `z` 列），风机类型属性里的默认/可用
+  轮毂高度只服务排布优化模块。
+
 ### 5.7 element
 
 | 列 | 类型 | 必填 | 说明 |

@@ -98,6 +98,77 @@ class TestTurbineImportUnit(unittest.TestCase):
             no_points = _write_wtg(Path(tmp) / "no_points.wtg")
             self.assertEqual(t.parse_wtg(no_points).code, t.ImportCode.INPUT)
 
+    def test_parse_wtg_rejects_multiple_performance_tables(self):
+        """P1-11：多张 PerformanceTable（不同空气密度）INPUT 拒绝，不静默只取第一张。
+
+        拒绝发生在 parse_wtg（纯 XML 解析、不接库），故此时必然未写库；
+        单套（1 张）路径由 test_parse_wtg_golden_sample 回归。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            multi = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<WindTurbineGenerator FormatVersion="1.01" RotorDiameter="220">\n'
+                '  <PerformanceTable AirDensity="1.225">\n'
+                '    <DataTable>\n'
+                '      <DataPoint WindSpeed="3.0" PowerOutput="0.0" ThrustCoEfficient="0.82"/>\n'
+                '    </DataTable>\n'
+                '  </PerformanceTable>\n'
+                '  <PerformanceTable AirDensity="1.1">\n'
+                '    <DataTable>\n'
+                '      <DataPoint WindSpeed="3.0" PowerOutput="0.0" ThrustCoEfficient="0.80"/>\n'
+                '    </DataTable>\n'
+                '  </PerformanceTable>\n'
+                '</WindTurbineGenerator>\n')
+            p = Path(tmp) / "multi_table.wtg"
+            p.write_text(multi, encoding="utf-8")
+            res = t.parse_wtg(p)
+            self.assertEqual(res.code, t.ImportCode.INPUT)
+            self.assertFalse(res.ok)
+            self.assertIn("当前只支持一套", res.message)
+            self.assertIn("PerformanceTable", res.message)
+
+    def test_parse_wtg_rejects_multiple_datatables(self):
+        """P1-11：同一 PerformanceTable 内多张 DataTable 同样 INPUT 拒绝（不静默合并）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            multi = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<WindTurbineGenerator FormatVersion="1.01" RotorDiameter="220">\n'
+                '  <PerformanceTable AirDensity="1.225">\n'
+                '    <DataTable>\n'
+                '      <DataPoint WindSpeed="3.0" PowerOutput="0.0" ThrustCoEfficient="0.82"/>\n'
+                '    </DataTable>\n'
+                '    <DataTable>\n'
+                '      <DataPoint WindSpeed="3.0" PowerOutput="0.0" ThrustCoEfficient="0.80"/>\n'
+                '    </DataTable>\n'
+                '  </PerformanceTable>\n'
+                '</WindTurbineGenerator>\n')
+            p = Path(tmp) / "multi_datatable.wtg"
+            p.write_text(multi, encoding="utf-8")
+            res = t.parse_wtg(p)
+            self.assertEqual(res.code, t.ImportCode.INPUT)
+            self.assertFalse(res.ok)
+            self.assertIn("当前只支持一套", res.message)
+            self.assertIn("DataTable", res.message)
+
+    def test_parse_wtg_rejects_missing_datatable(self):
+        """P1-11 回归：PerformanceTable 内一张 DataTable 都没有 → INPUT，不得抛 IndexError。
+
+        改动前由「无 DataPoint」兜底；改成取 data_tables[0] 后必须显式处理空表。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                   '<WindTurbineGenerator FormatVersion="1.01" RotorDiameter="220">\n'
+                   '  <PerformanceTable AirDensity="1.225">\n'
+                   '    <StartStopStrategy HighSpeedCutOut="25.0"/>\n'
+                   '  </PerformanceTable>\n'
+                   '</WindTurbineGenerator>\n')
+            p = Path(tmp) / "no_datatable.wtg"
+            p.write_text(xml, encoding="utf-8")
+            res = t.parse_wtg(p)
+            self.assertEqual(res.code, t.ImportCode.INPUT)
+            self.assertFalse(res.ok)
+            self.assertIn("没有 DataTable", res.message)
+
     def test_derive_design_matches_il_rules(self):
         """CutIn/CutOut/RatedPower/RatedWindSpeed 对应 RefreshCharacteristics() 的 IL 规则。"""
         pts = [t.CurvePoint(3.0 + 0.5 * i, [0.0, 42.0, 115.0, 235.0, 410.0, 645.0, 950.0,

@@ -370,6 +370,8 @@ def parse_wtg(path: Path) -> ImportResult:
 
     依据侦查：曲线数据点在 `//DataPoint`（WindSpeed/PowerOutput/ThrustCoEfficient），
     AirDensity 在 PerformanceTable，RotorDiameter 在根节点。
+    多张 PerformanceTable / 同一表内多张 DataTable 直接 INPUT 拒绝
+    （P1-11：当前只支持一套曲线一个密度，不静默截取）。
     """
     path = Path(path)
     if not path.is_file():
@@ -395,16 +397,34 @@ def parse_wtg(path: Path) -> ImportResult:
         except ValueError:
             pass
 
-    table = root.find("./PerformanceTable")
+    tables = root.findall("./PerformanceTable")
+    if len(tables) > 1:
+        # P1-11：多套曲线/密度不给静默截取——只取第一张会让其余密度被无声丢弃。
+        return ImportResult(
+            False, ImportCode.INPUT,
+            ".wtg 含 {} 张 PerformanceTable（多套曲线/密度）。当前只支持一套："
+            "请拆成多次导入（每次一个 .wtg、一个空气密度），或先确认业务需求".format(len(tables)))
+    table = tables[0] if tables else None
     if table is None:
         return ImportResult(False, ImportCode.INPUT, ".wtg 缺少 PerformanceTable（无曲线可导入）")
+    data_tables = table.findall("./DataTable")
+    if len(data_tables) > 1:
+        return ImportResult(
+            False, ImportCode.INPUT,
+            "PerformanceTable 含 {} 张 DataTable（同一密度下多套曲线数据）。当前只支持一套："
+            "请拆成多次导入，或先确认业务需求".format(len(data_tables)))
+    if not data_tables:
+        # 旧路径 DataTable 缺失时 findall 返回空表、由下方「无 DataPoint」兜底；
+        # 现在要取 data_tables[0]，必须先把这一边界显式化，否则 IndexError 越过 Result。
+        return ImportResult(
+            False, ImportCode.INPUT, "PerformanceTable 内没有 DataTable（无曲线可导入）")
     if table.get("AirDensity"):
         try:
             wtg.air_density = float(table.get("AirDensity"))
         except ValueError:
             return ImportResult(False, ImportCode.INPUT, "PerformanceTable@AirDensity 不是数值")
 
-    for idx, dp in enumerate(table.findall("./DataTable/DataPoint")):
+    for idx, dp in enumerate(data_tables[0].findall("./DataPoint")):
         try:
             wtg.points.append(CurvePoint(
                 wind_speed=float(dp.get("WindSpeed")),
