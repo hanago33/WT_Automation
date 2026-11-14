@@ -645,17 +645,19 @@ class TestMountSiteSkeleton(unittest.TestCase):
                            file_id="f-1", geodata_id="g-1", display_name="s.tif",
                            vault_rel_path="p", footprint="{}", epsg=4531, owner_id="o",
                            site=mount)
-        files_row = [["p", "0", "1", "s.tif", "NULL", "NULL", "NULL", "NULL",
+        # 金样行形状（P0-5 同族收口后）：未使用的裸文本列（Path/DisplayName/Title/
+        # FileName/Description）已从 verify SELECT 删除，判等证据走第一查询的 0/1 列。
+        files_row = [["0", "1", "NULL", "NULL", "NULL", "NULL",
                       t.DISC_FILE_OROGRAPHY] + ["NULL"] * 11]
-        geodata_row = [["S", "s.tif", str(t.FILE_EXTENSION_TIF), str(t.NATURE_OROGRAPHY),
-                        "0.0", "0.0", "4531", t.DISC_GEODATA_FILE, "f-1", "NULL", "", "2",
+        geodata_row = [[str(t.FILE_EXTENSION_TIF), str(t.NATURE_OROGRAPHY),
+                        "0.0", "0.0", "4531", t.DISC_GEODATA_FILE, "f-1", "NULL", "2",
                         "{}", "o", "o"]]
         routes = [
             # 行数/Hash 校验行 + 4 个文本列库内判等 0/1（批次B：Path/DisplayName/
             # Title/FileName 走 _sql_text_eq，第 8-11 列）。
             ("DATALENGTH(Hash)", [[1, 1, 1, 16, 1, 1, 1, 1, 1, 1, 1]]),
-            ("SELECT Path, RemoteStatus", files_row),
-            ("SELECT Title, FileName", geodata_row),
+            ("SELECT RemoteStatus, Size", files_row),
+            ("SELECT FileExtension, Nature", geodata_row),
             ("SELECT CenterX, CenterY, Projection", [["1", "2", "PROJCS[X]"]]),
             ("AND File_Id=", [["1"]]),                            # 文件 DS 已挂
             ("MTDSiteEnvironmentOgcStreamDataSource", [["0"]]),   # 无让位残留

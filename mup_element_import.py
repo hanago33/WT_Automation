@@ -483,8 +483,18 @@ _NULL_SENTINEL = "-1e+18"
 
 def _verify(db: str, plan: ElementPlan) -> mw.ImportResult:
     ids = ",".join(mw._sql_literal(e["id"]) for e in plan.elements)
+    # P0-5 同族收口：用户可输文本不得以裸列形式进 `|` 分列输出通道——Label 含 `|`
+    # 会把读回行拆错位（后续列全体偏移 → 假校验/误回滚），非 ASCII 还受控制台编码
+    # 影响。多行回读时每行期望 Label 不同，把计划期望值做成 VALUES 派生表 join 进来，
+    # 逐行库内判等回 0/1（字面量走 mw._sql_text：非 ASCII 是纯 ASCII hex，与代码页无关）。
+    label_rows = ",".join(
+        "(%s,%s)" % (mw._sql_literal(e["id"]), mw._sql_text(e["label"]))
+        for e in plan.elements)
     sql = (
-        "SELECT e.Id, e.Label, e.Discriminator, e.State, e.Parent_Id, "
+        "SELECT e.Id, "
+        "CASE WHEN e.Label=v.Label OR (e.Label IS NULL AND v.Label IS NULL) "
+        "THEN 1 ELSE 0 END, "
+        "e.Discriminator, e.State, e.Parent_Id, "
         "ISNULL(e.Point_X,-1e18), ISNULL(e.Point_Y,-1e18), ISNULL(e.Point_HZ,-1e18), "
         "ISNULL(e.Point_HZCoordType,-1), ISNULL(e.Quad_HZCoordType,-1), "
         "(SELECT COUNT(*) FROM dbo.Configuration_Element ce WHERE ce.ElementId=e.Id "
@@ -493,7 +503,8 @@ def _verify(db: str, plan: ElementPlan) -> mw.ImportResult:
         "(SELECT ISNULL(vp.HMin,-1e18) FROM dbo.VertProfiles vp WHERE vp.WTElement_Id=e.Id), "
         "(SELECT ISNULL(vp.HMax,-1e18) FROM dbo.VertProfiles vp WHERE vp.WTElement_Id=e.Id), "
         "(SELECT ISNULL(vp.Step,-1e18) FROM dbo.VertProfiles vp WHERE vp.WTElement_Id=e.Id) "
-        f"FROM dbo.Elements e WHERE e.Id IN ({ids});"
+        f"FROM dbo.Elements e LEFT JOIN (VALUES {label_rows}) v(Id,Label) ON v.Id=e.Id "
+        f"WHERE e.Id IN ({ids});"
     )
     try:
         rows = mw._query_rows(db, sql)
@@ -509,25 +520,34 @@ def _verify(db: str, plan: ElementPlan) -> mw.ImportResult:
         if r is None:
             checks[elem["label"]] = False
             continue
-        # E-P2-1：Label 一并比对（列 1），插入端转义/编码漂移不得静默。
-        ok = (str(r[1]) == elem["label"]
-              and str(r[2]) == elem["discriminator"] and int(r[3]) == 0
-              and str(r[4]) == plan.site_id and int(r[10]) == 1
-              and int(r[11]) == (1 if elem["kind"] == "turbine" else 0))
-        for idx, want in ((5, elem["x"]), (6, elem["y"]), (7, elem["z"])):
-            if want is None:
-                ok = ok and float(r[idx]) == -1e18
-            else:
-                ok = ok and abs(float(r[idx]) - float(want)) < 1e-6
-        # 金样/惯例：三型点元素 Point_HZCoordType 恒为 1；Quad_HZCoordType 只属绘图。
-        want_hzct = 1
-        want_quadct = -1
-        ok = ok and int(r[8]) == want_hzct and int(r[9]) == want_quadct
-        # E-P1-2：风机的 VP 占位值按计划值（默认 20/200/20）逐列回读比对。
-        if elem["kind"] == "turbine":
-            hmin, hmax, step = elem["vp"]
-            for idx, want in ((12, hmin), (13, hmax), (14, step)):
-                ok = ok and abs(float(r[idx]) - float(want)) < 1e-6
+        try:
+            # E-P2-1：Label 库内判等（列 1 的 0/1，不再读裸 Label 文本），
+            # 插入端转义/编码漂移不得静默。
+            ok = (int(r[1]) == 1
+                  and str(r[2]) == elem["discriminator"] and int(r[3]) == 0
+                  and str(r[4]) == plan.site_id and int(r[10]) == 1
+                  and int(r[11]) == (1 if elem["kind"] == "turbine" else 0))
+            for idx, want in ((5, elem["x"]), (6, elem["y"]), (7, elem["z"])):
+                if want is None:
+                    ok = ok and float(r[idx]) == -1e18
+                else:
+                    ok = ok and abs(float(r[idx]) - float(want)) < 1e-6
+            # 金样/惯例：三型点元素 Point_HZCoordType 恒为 1；Quad_HZCoordType 只属绘图。
+            want_hzct = 1
+            want_quadct = -1
+            ok = ok and int(r[8]) == want_hzct and int(r[9]) == want_quadct
+            # E-P1-2：风机的 VP 占位值按计划值（默认 20/200/20）逐列回读比对。
+            if elem["kind"] == "turbine":
+                hmin, hmax, step = elem["vp"]
+                for idx, want in ((12, hmin), (13, hmax), (14, step)):
+                    ok = ok and abs(float(r[idx]) - float(want)) < 1e-6
+        except (ValueError, TypeError, IndexError) as exc:
+            # P1-A 同族：回读形状错位/不可解析必须 fail-closed 成 verify_failed
+            #（进而触发 apply_plan 自动回滚），不能把解析异常冒给调用方留残留行。
+            checks[elem["label"]] = False
+            return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                                   f"写后校验回读无法解析: {exc}（元素 {elem['label']}）",
+                                   data={"checks": checks})
         checks[elem["label"]] = bool(ok)
     if not all(checks.values()):
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致",

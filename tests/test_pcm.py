@@ -291,7 +291,8 @@ class TestElementImportIntegration(unittest.TestCase):
                        "z": 90, "discriminator": el.DISC_MAST,
                        "vp_id": None, "vp": None, "pcm_points": 1,
                        "pcm_id_range": [10, 10]}])
-        rows = [["e1", "M1", el.DISC_MAST, "0", "s", "1", "2", "90",
+        # 列 1 = Label 库内判等 0/1（P0-5 同族收口后裸 Label 列已换成 0/1 列）
+        rows = [["e1", "1", el.DISC_MAST, "0", "s", "1", "2", "90",
                  "1", "-1", "1", "0", "-1e+18", "-1e+18", "-1e+18"]]
         with mock.patch.object(mw, "_query_rows", return_value=rows), \
                 mock.patch.object(pcm, "read_key_map", return_value={"e1": [11]}):

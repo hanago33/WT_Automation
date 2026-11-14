@@ -253,8 +253,9 @@ class TestWriteGuards(unittest.TestCase):
     def test_verify_catches_wrong_nbstep(self):
         _, res = build()
         plan = res.data["plan_obj"]
-        # 末列 "1" = Label 库内判等 0/1（批次B：_verify 第 18 列，_sql_text_eq）。
-        row = [plan.label, mp.DISC_MAPPING, plan.site_id, "0", "1",
+        # 末列 "1" = Label 库内判等 0/1（批次B：_verify 第 17 列，_sql_text_eq；
+        # P0-5 同族收口后裸 Label 列已删除，行首直接从 Discriminator 开始）。
+        row = [mp.DISC_MAPPING, plan.site_id, "0", "1",
                "43538274.0", "5130516.0", "125.0",
                "1", "0", "999", "100.0", "0", "1", "296", "100.0", "1", "1"]
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
@@ -266,13 +267,32 @@ class TestWriteGuards(unittest.TestCase):
     def test_verify_passes_on_matching_row(self):
         _, res = build()
         plan = res.data["plan_obj"]
-        row = [plan.label, mp.DISC_MAPPING, plan.site_id, "0", "1",
+        row = [mp.DISC_MAPPING, plan.site_id, "0", "1",
                "43538274.0", "5130516.0", "125.0",
                "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1", "1"]
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
             got = mp._verify("MUPLocalDb_mapcfd_verify", plan)
         self.assertTrue(got.ok, got.message)
         self.assertTrue(all(got.data["checks"].values()))
+
+    def test_verify_tolerates_pipe_and_non_ascii_label(self):
+        """P0-5 同族：`|`/中文 Label 不得再毒化 verify 读回形状——裸 Label 列已删，
+        判等只走末列 0/1，读回行里没有任何用户文本（`|` 拆行 → 列错位 → 误回滚）。"""
+        _, res = build()
+        plan = res.data["plan_obj"]
+        plan.label = "绘图|乙"
+        row = [mp.DISC_MAPPING, plan.site_id, "0", "1",
+               "43538274.0", "5130516.0", "125.0",
+               "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1", "1"]
+        captured: list[str] = []
+        with unittest.mock.patch.object(mw, "_query_rows",
+                                        side_effect=lambda db, sql:
+                                        captured.append(sql) or [row]):
+            got = mp._verify("MUPLocalDb_mapcfd_verify", plan)
+        self.assertTrue(got.ok, got.message)
+        self.assertTrue(got.data["checks"]["label"])
+        self.assertIn("SELECT Discriminator", captured[0])
+        self.assertNotIn("SELECT Label", captured[0])
 
 
 class TestDryRunArtifacts(unittest.TestCase):
@@ -299,7 +319,7 @@ class TestDryRunArtifacts(unittest.TestCase):
     def test_apply_writes_then_verifies(self):
         _, res = build()
         plan = res.data["plan_obj"]
-        row = [plan.label, mp.DISC_MAPPING, plan.site_id, "0", "1",
+        row = [mp.DISC_MAPPING, plan.site_id, "0", "1",
                "43538274.0", "5130516.0", "125.0",
                "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1", "1"]
         with unittest.mock.patch.object(mw, "_run_sql", return_value=(True, "", "")), \
@@ -391,11 +411,12 @@ class TestApplyAutoRollback(unittest.TestCase):
     """G-2：写后校验失败必须自动执行 rollback.sql（对齐 element 的 E-P2-2）。"""
 
     # 库里 NbStep=999 与计划 317 不一致 ⇒ 校验失败（G-1 时代的取整残留形状）。
-    # 两行末列 "1" = Label 库内判等 0/1（批次B：_verify 第 18 列，_sql_text_eq）。
-    BAD_ROW = ["Mapping(2)", mp.DISC_MAPPING, SITE_ID, "0", "1",
+    # 两行末列 "1" = Label 库内判等 0/1（批次B：_verify 第 17 列，_sql_text_eq；
+    # P0-5 同族收口后裸 Label 列已删除，行首直接从 Discriminator 开始）。
+    BAD_ROW = [mp.DISC_MAPPING, SITE_ID, "0", "1",
                "43538274.0", "5130516.0", "125.0",
                "1", "0", "999", "100.0", "0", "1", "296", "100.0", "1", "1"]
-    GOOD_ROW = ["Mapping(2)", mp.DISC_MAPPING, SITE_ID, "0", "1",
+    GOOD_ROW = [mp.DISC_MAPPING, SITE_ID, "0", "1",
                 "43538274.0", "5130516.0", "125.0",
                 "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1", "1"]
 
@@ -618,8 +639,9 @@ class TestSqlTextMappingBatchB(unittest.TestCase):
     def test_verify_label_equality_is_in_library_01(self):
         _, res = build()
         plan = res.data["plan_obj"]
-        # 第 18 列=Label 库内判等结果：读回文本列 r[0] 是乱码也不影响判等（不进文本通道）。
-        row = ["<mojibake>", mp.DISC_MAPPING, plan.site_id, "0", "1",
+        # 第 17 列=Label 库内判等结果（P0-5 同族收口后裸 Label 列已删除，读回行里
+        # 不再有任何用户文本，`|` 与乱码都无法拆行）。
+        row = [mp.DISC_MAPPING, plan.site_id, "0", "1",
                "43538274.0", "5130516.0", "125.0",
                "1", "0", "317", "100.0", "0", "1", "296", "100.0", "1", "1"]
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
@@ -628,7 +650,7 @@ class TestSqlTextMappingBatchB(unittest.TestCase):
         self.assertTrue(got.data["checks"]["label"])
         # 判等列为 0 → label 失配（写后校验抓漂移的能力不丢）
         bad = list(row)
-        bad[17] = "0"
+        bad[16] = "0"
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[bad]):
             got = mp._verify("MUPLocalDb_zh_verify", plan)
         self.assertFalse(got.ok)
