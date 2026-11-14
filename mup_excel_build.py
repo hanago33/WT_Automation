@@ -902,6 +902,60 @@ def core_container_gaps(tables: dict[str, list[dict]],
     return gaps
 
 
+# --- turbine 同名多行（P1-11：一个机型同集合写 N 条不同密度曲线）-------------------
+# 行键 = name；同名多行 = 同一 WTType 的多套曲线（每行一个 .wtg / 一个空气密度）。
+# 这些列属于**机型本体**（会落进同一个 WTType/Design/Cert/Version 行），组内必须一致，
+# 不一致就是配置笔误——静默取第一行会把某一行用户填的值丢掉。
+TURBINE_GROUP_COLUMNS = (
+    "model", "country", "description", "cost-by-kw", "currency",
+    "blades", "power-control", "cert-norm", "wohler-exponent",
+    "speed-class", "turbulence-class", "access-level", "hub-height", "elevation",
+    "golden-power", "golden-thrust",
+)
+
+
+def turbine_groups(rows: list[dict]) -> list[tuple[str, list[dict]]]:
+    """turbine 行按 name 分组（序 = 首次出现序）。同名多行 = 同机型多密度曲线。"""
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(str(row.get("name") or "").strip(), []).append(row)
+    return list(groups.items())
+
+
+def _turbine_group_conflicts(name: str, group: list[dict]) -> list[str]:
+    """同名多行的冲突判定（机型本体列不一致 / 同密度重复）。
+
+    「同密度重复」对齐厂商口径：MUP 手册 en p.71 §1.19.6 明文
+    "It is not possible to import multiple power/thrust curves for the same air density."
+    （DB 无唯一约束，所以必须在编排/写者这层拒绝。）
+    """
+    errors: list[str] = []
+    rows_desc = "、".join(str(row.get("_row")) for row in group)
+    where = "turbine 同名机型「{}」（第 {} 行）".format(name, rows_desc)
+    first = group[0]
+    for column in TURBINE_GROUP_COLUMNS:
+        values = {json.dumps(row.get(column), ensure_ascii=False, default=str) for row in group}
+        if len(values) > 1:
+            errors.append("{} 列「{}」取值不一致（{}）：同名多行属于同一个 WTType，"
+                          "机型本体列必须一致".format(
+                              where, column,
+                              " / ".join(sorted(values))))
+    seen: dict[float, int] = {}
+    for row in group:
+        if row.get("air-density") is None:
+            continue
+        rho = float(row["air-density"])
+        seen[rho] = seen.get(rho, 0) + 1
+    for rho, count in sorted(seen.items()):
+        if count > 1:
+            errors.append("{} 空气密度 {} 出现 {} 次：同一密度多套曲线厂商口径不支持"
+                          "（手册 §1.19.6），请每个密度只留一行".format(where, rho, count))
+    if any(row.get("air-density") is None for row in group) and len(group) > 1:
+        errors.append("{} 同名多行必须每行填 air-density（留空时密度取自各 .wtg，"
+                      "编排期无法判断是否撞密度）".format(where))
+    return errors
+
+
 def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                     query_rows: Optional[Callable] = None,
                     db: Optional[str] = None,
@@ -1027,6 +1081,9 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             _resolve_check_path("golden-thrust", row["golden-thrust"], row, base_dirs, errors, where)
         if row.get("name"):
             turbine_names.append(row["name"])
+    for name, group in turbine_groups(tables.get("turbine", [])):
+        if len(group) > 1:
+            errors.extend(_turbine_group_conflicts(name, group))
 
     for row in tables.get("element", []):
         where = "element 第 {} 行".format(row["_row"])
@@ -1146,8 +1203,9 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                               .format(where, resolved))
 
     # --- 命名唯一性 ---
-    for sheet, key in (("project", "name"), ("site", "name"), ("weather", "name"),
-                       ("turbine", "name")):
+    # turbine 的行键是 (name, air-density)：同名多行 = 同一机型的多套密度曲线（P1-11），
+    # 所以不进这张表；「同名同密度」由 _turbine_group_conflicts 带厂商口径报错。
+    for sheet, key in (("project", "name"), ("site", "name"), ("weather", "name")):
         seen: dict[str, int] = {}
         for row in tables.get(sheet, []):
             name = row.get(key)
@@ -1281,22 +1339,27 @@ def curtailment_payloads(rows: list[dict]) -> list[dict]:
     return payloads
 
 
-def _write_curtailment_json(payload: dict, directory: Optional[Path]) -> Path:
-    """把一份规则集写成临时 JSON（tempfile，UTF-8，ensure_ascii=False）。
+def _write_payload_json(payload: dict, directory: Optional[Path], prefix: str) -> Path:
+    """把一份 payload 写成临时 JSON（UTF-8，ensure_ascii=False）。
 
-    落点由调用方给：run_chain 每个 curtailment step 开一个 tempfile.mkdtemp，
+    落点由调用方给：run_chain 每个「吃文件」的 step 开一个 tempfile.mkdtemp，
     finally 里整目录删掉（临时文件的生命周期归它的 owner，不靠 GC）。调用方不给时
     自己开临时目录——那种调用面（只看 argv 形状）不清理，属测试/探查用法。
     """
     if directory is None:
-        directory = tempfile.mkdtemp(prefix="mup_curtailment_")
+        directory = tempfile.mkdtemp(prefix=prefix)
     base = Path(directory)
     base.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix="curtailment-",
+    handle = tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix=prefix,
                                          dir=str(base), delete=False, encoding="utf-8")
     with handle as stream:
         json.dump(payload, stream, ensure_ascii=False, indent=2)
     return Path(handle.name)
+
+
+def _write_curtailment_json(payload: dict, directory: Optional[Path]) -> Path:
+    """curtailment 规则集 JSON（一份 = 一次调用）。"""
+    return _write_payload_json(payload, directory, "curtailment-")
 
 
 def _flag_map(argv: list[str], flag: str, raw: Any, where: str, column: str) -> None:
@@ -1315,6 +1378,25 @@ def _flag_map(argv: list[str], flag: str, raw: Any, where: str, column: str) -> 
             raise BuildError("{} 列「{}」含空项（分号分隔后不能为空）: {!r}".format(
                 where, column, str(raw)))
         _flag(argv, flag, item)
+
+
+def _turbine_spec_flags(argv: list[str], row: dict, base_dirs: list[Path]) -> None:
+    """turbine 机型本体参数 -> flag（单行 argv 与同名多行的 --curves-json 共用一份转发）。
+
+    同名多行时这些列由 _turbine_group_conflicts 保证组内一致，取首行即整组的值；
+    air-density 不在这里——多行时它属于每条曲线（写在 --curves-json 的每项里）。
+    """
+    for column in ("model", "country", "description", "currency"):
+        _flag(argv, column, row.get(column))
+    for column in ("cost-by-kw", "hub-height", "elevation"):
+        _flag(argv, column, row.get(column))
+    for column in ("blades", "power-control", "cert-norm", "wohler-exponent",
+                   "speed-class", "turbulence-class", "access-level"):
+        _flag(argv, column, row.get(column))
+    _flag(argv, "golden-power", _resolve_path(str(row["golden-power"]), base_dirs)
+          if row.get("golden-power") else None)
+    _flag(argv, "golden-thrust", _resolve_path(str(row["golden-thrust"]), base_dirs)
+          if row.get("golden-thrust") else None)
 
 
 def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
@@ -1449,18 +1531,28 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             calls.append(argv)
 
     elif sheet == "turbine":
-        for row in rows:
-            argv = ["--wtg", str(_resolve_path(str(row["wtg"]), base_dirs)),
-                    "--name", str(row["name"]), "--version-name", str(row["version-name"])]
-            for column in ("model", "country", "description", "currency"):
-                _flag(argv, column, row.get(column))
-            for column in ("cost-by-kw", "air-density", "hub-height", "elevation"):
-                _flag(argv, column, row.get(column))
-            for column in ("blades", "power-control", "cert-norm", "wohler-exponent",
-                           "speed-class", "turbulence-class", "access-level"):
-                _flag(argv, column, row.get(column))
-            _flag(argv, "golden-power", _path(row, "golden-power"))
-            _flag(argv, "golden-thrust", _path(row, "golden-thrust"))
+        # P1-11：按 name 分组——同名多行 = 同一 WTType 的多套密度曲线（一次调用写完）；
+        # 单行保留改动前的 argv 形状（--wtg + 各 flag）逐字不变。
+        for name, group in turbine_groups(rows):
+            first = group[0]
+            if len(group) == 1:
+                argv = ["--wtg", str(_resolve_path(str(first["wtg"]), base_dirs)),
+                        "--name", str(first["name"]),
+                        "--version-name", str(first["version-name"])]
+                _flag(argv, "air-density", first.get("air-density"))
+            else:
+                conflicts = _turbine_group_conflicts(name, group)
+                if conflicts:
+                    raise BuildError("；".join(conflicts))
+                payload = {"curves": [
+                    {"wtg": str(_resolve_path(str(row["wtg"]), base_dirs)),
+                     "air-density": row.get("air-density"),
+                     "version-name": str(row["version-name"])}
+                    for row in group]}
+                path = _write_payload_json(payload, payload_dir, "turbine-curves-")
+                argv = ["--curves-json", str(path), "--name", str(first["name"]),
+                        "--version-name", str(first["version-name"])]
+            _turbine_spec_flags(argv, first, base_dirs)
             calls.append(argv)
 
     elif sheet == "element":
@@ -3202,13 +3294,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     break
                 continue
 
-            # 吃文件的接口（今天只有 curtailment：--curtailment-json 要一个 JSON 文件）：
-            # 临时 JSON 落在这一 step 私有的临时目录里，build_argv 负责写、这里负责删。
-            # 用 finally 而不是「循环后删」：循环体内有 break（首个失败即停链），正常路径
-            # 之外的退出也必须把临时文件清掉，否则失败一次就在 %TEMP% 里留一份规则集。
+            # 吃文件的接口（curtailment 的 --curtailment-json、turbine 同名多行的
+            # --curves-json）：临时 JSON 落在这一 step 私有的临时目录里，build_argv
+            # 负责写、这里负责删。用 finally 而不是「循环后删」：循环体内有 break
+            # （首个失败即停链），异常退出也必须清掉临时文件，否则失败一次就在
+            # %TEMP% 里留一份规则集。
             step_ok = True
-            payload_dir = Path(tempfile.mkdtemp(prefix="mup_curtailment_")) \
-                if sheet == "curtailment" else None
+            payload_dir = Path(tempfile.mkdtemp(prefix="mup_step_payload_")) \
+                if sheet in ("curtailment", "turbine") else None
             try:
                 argv_sets = build_argv(sheet, rows, db, apply, default_site, base_dirs,
                                        vault_root, mup_dir, payload_dir,

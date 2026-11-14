@@ -241,27 +241,47 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `wtg` | path | ✔ | `.wtg` 文件 |
-| `name` / `version-name` | str | ✔ | |
+| `wtg` | path | ✔ | `.wtg` 文件；一张 `PerformanceTable` = 一个空气密度的一套功率+推力（根下多张 = 多密度，P1-11） |
+| `name` / `version-name` | str | ✔ | `name` 是行键：**同名多行 = 同一机型的多套密度曲线**；`version-name` 是曲线 Version 文本标签（多套可用同一文本，区分靠 `air-density`） |
 | `model` / `country` / `description` | str | | |
 | `cost-by-kw` / `currency` | float/str | | |
 | `blades` / `power-control` / `cert-norm` / `wohler-exponent` / `speed-class` / `turbulence-class` | int | | |
 | `access-level` | int | | 0/1/2 |
-| `air-density` / `hub-height` / `elevation` | float | | |
+| `air-density` / `hub-height` / `elevation` | float | | `air-density`：单行可留空（取 .wtg）；**同名多行每行必填**，同密度重复直接拒绝 |
 | `golden-power` / `golden-thrust` | path | | 金样功率/推力曲线 |
 
-**turbine 行为边界（P1-11，2026-11-14 查清）**：
+**turbine 行形状（P1-11，2026-11-14）**：行键 = `name`。同名多行 = **同一机型的多套
+不同密度曲线**（每行一个 `.wtg`、一个 `air-density`、一个 `version-name`），编排器按
+`name` 分组后**一次调用**写完（内部走 `mup_turbine_import --curves-json`）；单行输入
+仍与旧样例逐字兼容（`--wtg` + 各 flag，形状零变化）。
 
-- **单套曲线、单一空气密度（fail-closed）**：一个 `.wtg` 只接受一张
-  `PerformanceTable`（一个空气密度）且其中一张 `DataTable`。出现多张
-  `PerformanceTable`（不同密度）或多张 `DataTable` 时，`mup_turbine_import`
-  直接 INPUT 拒绝（`mup_turbine_import.py` parse_wtg），不会静默只取第一张。
-  需要多密度时请拆成多次导入（每次一个 `.wtg`、不同 `name`/`version-name`），
-  或先确认业务需求——厂商口径即"每次导入一套曲线、一个密度"
-  （美迪 MUP 公众号问答第 15 期问题 1/2：密度修正靠风机类型"功率调节方式"
-  + 综合配置页的空气密度/海拔，不靠给一个机型存多套密度曲线）。
-- **`air-density` 列**：留空取 `.wtg` 的 `PerformanceTable@AirDensity`；
-  填了则覆盖两条曲线（功率+推力）落库的同一个 `WTTypeCurve.AirDensity`。
+**turbine 行为边界（P1-11，2026-11-14）**：
+
+- **多密度 = 支持（一个集合装 N 条）**：一个机型只有一个 `WTType`，`PowerCurves_Id` /
+  `ThrustCurves_Id` 各指向**一个** collection，collection 内每条曲线一行
+  `WTTypeCurve`，靠 `AirDensity` 区分。〔观测〕本机 `MUPLocalDb` 的 `WRAWTType`
+  样本集合内有 23 条功率 + 23 条推力曲线（密度 0.805–1.245），`Version` 全是
+  `版本 (1)` —— 即 GUI 的区分列是密度，不是 Version。
+  - `.wtg`：**一张 `PerformanceTable` = 一个密度下「功率+推力」成对的一套数据**；
+    根下 N（≥1）张表 → N 套曲线，全部写进同一个集合。
+  - Excel：同名多行（见上），组内机型本体列（model/country/description/currency/
+    cost-by-kw/blades/power-control/cert-*/hub-height/elevation/golden-*）必须一致，
+    不一致直接拒绝（不会静默取第一行）；同名多行**每行都要填 `air-density`**。
+- **同密度多套曲线 = 拒绝（厂商口径）**：〔原文〕手册 en p.71 §1.19.6：
+  *"It is not possible to import multiple power/thrust curves for the same air density."*
+  写者（`parse_wtg` / `build_plan` / `run`）与编排器（`validate_tables`）都 fail-closed，
+  报错点名密度值与出现次数。DB 层**没有**唯一约束（〔观测〕`sys.foreign_keys` /
+  索引里只有非唯一 `IX_WTTypeCurveCollection_Id`）——写入不会被数据库拦住，所以这层
+  守卫只能在写者/编排器里。
+  - 同一张 `PerformanceTable` 内多张 `DataTable` 同样拒绝（同密度另一套数据）。
+- **`air-density` 列**：单行时留空取 `.wtg` 的 `PerformanceTable@AirDensity`（缺失按
+  1.225 落库）；填了则覆盖该套曲线（功率+推力同值）。**多表 `.wtg` 禁止与覆盖同用**
+  （覆盖无从定位到某一张 → INPUT），此时密度必须写在各表 `AirDensity` 上。
+- **`version-name` 只是文本标签**：写进曲线行 `WTTypeCurve.Version` 与
+  `WTTypeVersion.Name`；多套曲线用同一文本是合法的（GUI 的 23 条样本就是这样），
+  **不参与**曲线区分。〔推断〕同 collection 内两条曲线靠 `(AirDensity,
+  TurbulenceIntensity, Version)` 组合区分，但没有任何库级约束；计算端按密度取哪条
+  不可见（schema 只有 `OPTWTLTypeConfiguration.SelectedPowerCurve_Id` 这类单选结果列）。
 - **曲线 TI（湍流强度）无输入口**：功率曲线 `TurbulenceIntensity` 固定落
   `-100` 哨兵（=未指定）、推力曲线落 `NULL`（与 GUI 金样一致）；
   Excel 无 `element-ti` 列、CLI 无对应参数。综合 sheet 的 `element-use-turbulence`
@@ -272,6 +292,9 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
   `not_persisted` 存档。厂商口径（问答第 12 期问题 3）：计算用的轮毂高度在
   **风机元素高度**上（element sheet 的 `z` 列），风机类型属性里的默认/可用
   轮毂高度只服务排布优化模块。
+- **写后校验与回滚按集合算**：校验按 collection 分别计数 = N（不写死 2）、每条曲线
+  的两条 blob 在 SQL 内逐字节比对；回滚按 `WTTypeCurveCollection_Id IN (...)` 删曲线，
+  N 条一次覆盖（删序：版本 → 主表 → 曲线 → 认证/设计 → 单行集合 → 曲线集合）。
 
 ### 5.7 element
 
