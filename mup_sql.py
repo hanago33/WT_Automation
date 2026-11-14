@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -16,6 +17,8 @@ __all__ = [
     "DEFAULT_SERVER",
     "DEFAULT_PROD_DBS",
     "DEFAULT_DB_NAME",
+    "SQL_BACKEND_SQLCMD",
+    "SQL_BACKEND_DOTNET",
     "sqlcmd_path",
     "sql_server",
     "default_db_name",
@@ -23,12 +26,19 @@ __all__ = [
     "is_prod_db",
     "auth_args",
     "subprocess_env",
+    "decode_console",
+    "sql_backend",
+    "run_sql",
 ]
 
 DEFAULT_SQLCMD = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
 DEFAULT_SERVER = r"(localdb)\Meteodyn"
 DEFAULT_PROD_DBS = ("MUPLocalDb",)
 DEFAULT_DB_NAME = "MUPLocalDb"
+
+SQL_BACKEND_SQLCMD = "sqlcmd"
+SQL_BACKEND_DOTNET = "dotnet"
+DEFAULT_POWERSHELL = "powershell.exe"
 
 
 def sqlcmd_path() -> str:
@@ -161,3 +171,111 @@ def subprocess_env() -> dict[str, str]:
     password = _read_password_from_file(pwd_file)
     env["SQLCMDPASSWORD"] = password
     return env
+
+
+def sql_backend() -> str:
+    """调用期读取 MUP_SQL_BACKEND：未设置/sqlcmd → sqlcmd；dotnet → .NET SqlClient。
+
+    其他值（含大小写与空白之外的拼写变体）直接报错，不静默回退；
+    空白值视为未设置，与 MUP_SQLCMD 的既定语义一致。
+    """
+    raw = os.environ.get("MUP_SQL_BACKEND")
+    if raw is None or raw.strip() == "":
+        return SQL_BACKEND_SQLCMD
+    backend = raw.strip().lower()
+    if backend not in (SQL_BACKEND_SQLCMD, SQL_BACKEND_DOTNET):
+        raise RuntimeError(
+            f"MUP_SQL_BACKEND has invalid value {raw!r}; "
+            f"expected {SQL_BACKEND_SQLCMD!r} or {SQL_BACKEND_DOTNET!r}"
+        )
+    return backend
+
+
+def sqlclient_exec_script() -> str:
+    """dotnet 后端执行脚本（tools/sqlclient_exec.ps1）路径；缺失即报错。"""
+    script = Path(__file__).resolve().parent / "tools" / "sqlclient_exec.ps1"
+    if not script.is_file():
+        raise RuntimeError(f"dotnet backend script not found: {script}")
+    return str(script)
+
+
+def decode_console(data: bytes) -> str:
+    """控制台输出解码（唯一 owner）：UTF-8 优先、GB18030 回退。
+
+    sqlcmd 的控制台输出码页随共享控制台 CP 变化（跑过带 `-f 65001` 的调用后可能变
+    UTF-8，否则 GBK），所以不能只按一种编码解。各调用方（weather/turbine/context）
+    统一委托本函数，不再各自复制。
+    """
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _sqlcmd_command(db: str, var_width: Optional[int], exe: str) -> list[str]:
+    """sqlcmd 后端 argv：与原 weather/turbine _run_sql 逐参数一致。
+
+    var_width 非空 ⇒ 用 -y <width> 且不带 -W（-W 与 -y 互斥，见 weather 注释）。
+    """
+    width_args = ["-y", str(int(var_width))] if var_width else ["-W"]
+    return (
+        [exe, "-S", sql_server(), "-d", db,
+         "-b", "-r1", "-h", "-1", "-s", "|", "-f", "65001"]
+        + auth_args() + width_args
+    )
+
+
+def _dotnet_command(db: str, timeout: int) -> list[str]:
+    """dotnet 后端 argv：密码只经 SQLCMDPASSWORD 环境（见 sqlclient_exec.ps1），不进 argv。"""
+    powershell = shutil.which("powershell") or DEFAULT_POWERSHELL
+    return [
+        powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", sqlclient_exec_script(),
+        "-Server", sql_server(),
+        "-Database", db,
+        "-TimeoutSeconds", str(int(timeout)),
+    ]
+
+
+def run_sql(db: str, sql: str, timeout: int = 120,
+            var_width: Optional[int] = None) -> tuple[bool, str, str]:
+    """统一 SQL 执行接口（唯一 owner）：(ok, stdout, stderr)。
+
+    输出契约与 sqlcmd 参数对齐：无表头、去尾随空白、| 分隔；NULL 渲染为字面量
+    `NULL`（sqlcmd 的实际行为，两个后端已对齐；空字符串字段才是空字段）。
+    失败时 stderr 含 SQL Server 原始错误，不含密码。
+    var_width 仅 sqlcmd 后端有意义（-y 显示宽度）；dotnet 后端无显示宽裁剪，忽略之。
+
+    已知限制：datetime/decimal/float 等非字符串类型的渲染**未逐类型对照**——sqlcmd 与
+    本 .NET 后端可能不同；调用方应继续在 SQL 侧用 CONVERT 成字符串（现有调用方如此）。
+
+    配置类错误（后端非法、sqlcmd 缺失、凭据配置非法、脚本缺失）抛 RuntimeError；
+    执行类失败（进程异常/超时/退出码非 0）返回 (False, ...)。
+    """
+    backend = sql_backend()
+    if backend == SQL_BACKEND_DOTNET:
+        command = _dotnet_command(db, timeout)
+    else:
+        try:
+            exe = sqlcmd_path()
+        except RuntimeError as exc:
+            # sqlcmd 路径解析失败（含缺失/配错）：提示 dotnet 后端，不自动切换。
+            raise RuntimeError(
+                f"{exc}; 或设置 MUP_SQL_BACKEND=dotnet 改走 .NET SqlClient 后端"
+            ) from exc
+        command = _sqlcmd_command(db, var_width, exe)
+    try:
+        proc = subprocess.run(
+            command,
+            input=sql.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+            env=subprocess_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, "", str(exc)
+    out = decode_console(proc.stdout).strip()
+    err = decode_console(proc.stderr).strip()
+    return proc.returncode == 0, out, err

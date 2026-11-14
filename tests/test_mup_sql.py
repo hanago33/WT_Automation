@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import subprocess as _subprocess
 from pathlib import Path
 from unittest import mock
 
@@ -337,3 +338,198 @@ class TestAuthAndCredentialChannel:
         with pytest.raises(RuntimeError) as exc2:
             mup_sql.subprocess_env()
         assert "not valid UTF-8" in str(exc2.value)
+
+
+class _FakeProc:
+    returncode = 0
+    stdout = b""
+    stderr = b""
+
+
+class TestSqlBackendSelection:
+    """MUP_SQL_BACKEND 选择语义：未设置/sqlcmd/dotnet/非法值。"""
+
+    def test_unset_and_whitespace_default_to_sqlcmd(self, monkeypatch):
+        monkeypatch.delenv("MUP_SQL_BACKEND", raising=False)
+        assert mup_sql.sql_backend() == "sqlcmd"
+        monkeypatch.setenv("MUP_SQL_BACKEND", "   ")
+        assert mup_sql.sql_backend() == "sqlcmd"
+
+    def test_explicit_sqlcmd_and_dotnet(self, monkeypatch):
+        monkeypatch.setenv("MUP_SQL_BACKEND", "sqlcmd")
+        assert mup_sql.sql_backend() == "sqlcmd"
+        monkeypatch.setenv("MUP_SQL_BACKEND", "dotnet")
+        assert mup_sql.sql_backend() == "dotnet"
+
+    def test_case_and_surrounding_whitespace_normalized(self, monkeypatch):
+        monkeypatch.setenv("MUP_SQL_BACKEND", " DotNet ")
+        assert mup_sql.sql_backend() == "dotnet"
+        monkeypatch.setenv("MUP_SQL_BACKEND", " SQLCMD ")
+        assert mup_sql.sql_backend() == "sqlcmd"
+
+    def test_invalid_value_fails_closed_without_fallback(self, monkeypatch):
+        monkeypatch.setenv("MUP_SQL_BACKEND", "odbc")
+        with pytest.raises(RuntimeError) as excinfo:
+            mup_sql.sql_backend()
+        assert "odbc" in str(excinfo.value)
+        assert "dotnet" in str(excinfo.value)
+
+
+class TestRunSqlBackends:
+    """run_sql 两个后端的 argv/stdin/env 构造（fake subprocess，不连库）。"""
+
+    @staticmethod
+    def _fake_run(seen):
+        def fake_run(command, **kwargs):
+            seen["command"] = list(command)
+            seen["kwargs"] = kwargs
+            return _FakeProc()
+        return fake_run
+
+    def test_sqlcmd_backend_argv_shape(self, monkeypatch):
+        """未设置 backend ⇒ 与旧 weather/turbine argv 逐参数一致。"""
+        monkeypatch.delenv("MUP_SQL_BACKEND", raising=False)
+        monkeypatch.delenv("MUP_SQL_USER", raising=False)
+        monkeypatch.delenv("MUP_SQL_PASSWORD_FILE", raising=False)
+        seen = {}
+        with mock.patch.object(mup_sql, "sqlcmd_path", return_value="sqlcmd.exe"), \
+                mock.patch.object(_subprocess, "run",
+                                  side_effect=self._fake_run(seen)):
+            ok, out, err = mup_sql.run_sql("MUPLocalDb_verify", "SELECT 1")
+        assert ok and out == "" and err == ""
+        cmd = seen["command"]
+        for flag in ("-S", "-d", "-b", "-r1", "-h", "-1", "-W", "-s", "-f"):
+            assert flag in cmd
+        idx = cmd.index("-s")
+        assert cmd[idx + 1] == "|"
+        assert "-y" not in cmd
+        assert seen["kwargs"]["input"] == b"SELECT 1"
+        assert seen["kwargs"]["env"].get("SQLCMDPASSWORD") in (None, os.environ.get("SQLCMDPASSWORD"))
+
+    def test_sqlcmd_backend_var_width_swaps_w_for_y(self, monkeypatch):
+        """-W 与 -y 互斥：var_width 通道只给 -y <width>。"""
+        monkeypatch.delenv("MUP_SQL_BACKEND", raising=False)
+        seen = {}
+        with mock.patch.object(mup_sql, "sqlcmd_path", return_value="sqlcmd.exe"), \
+                mock.patch.object(_subprocess, "run",
+                                  side_effect=self._fake_run(seen)):
+            mup_sql.run_sql("MUPLocalDb_verify", "SELECT 1", var_width=912)
+        cmd = seen["command"]
+        assert "-W" not in cmd
+        idx = cmd.index("-y")
+        assert cmd[idx + 1] == "912"
+
+    def test_dotnet_backend_argv_stdin_env(self, monkeypatch, tmp_path):
+        """dotnet 后端：argv 只有 -Server/-Database/-TimeoutSeconds 与脚本路径；
+        密码不进 argv、只经子进程 env["SQLCMDPASSWORD"]；SQL 走 stdin（UTF-8）。"""
+        pwd = "DotnetBackendPwd!7"
+        pwd_file = tmp_path / "pw.txt"
+        pwd_file.write_text(pwd + "\n", encoding="utf-8")
+        monkeypatch.setenv("MUP_SQL_BACKEND", "dotnet")
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+        monkeypatch.setenv("MUP_LOCALDB_SERVER", "10.0.0.9\\MUP")
+        seen = {}
+        with mock.patch.object(_subprocess, "run",
+                               side_effect=self._fake_run(seen)):
+            ok, _out, _err = mup_sql.run_sql("MUPDB", "SELECT 1", timeout=45)
+        assert ok
+        cmd = seen["command"]
+        assert Path(cmd[0]).name.lower().startswith("powershell")
+        for flag in ("-NoProfile", "-ExecutionPolicy", "-File"):
+            assert flag in cmd
+        idx = cmd.index("-Server")
+        assert cmd[idx + 1] == "10.0.0.9\\MUP"
+        idx = cmd.index("-Database")
+        assert cmd[idx + 1] == "MUPDB"
+        idx = cmd.index("-TimeoutSeconds")
+        assert cmd[idx + 1] == "45"
+        script = cmd[cmd.index("-File") + 1]
+        assert script.endswith("sqlclient_exec.ps1")
+        assert pwd not in cmd
+        assert seen["kwargs"]["env"]["SQLCMDPASSWORD"] == pwd
+        assert seen["kwargs"]["input"] == b"SELECT 1"
+
+    def test_dotnet_backend_ignores_var_width(self, monkeypatch):
+        """dotnet 后端无显示宽裁剪：var_width 不产生任何 -y/-W 参数。"""
+        monkeypatch.setenv("MUP_SQL_BACKEND", "dotnet")
+        seen = {}
+        with mock.patch.object(_subprocess, "run",
+                               side_effect=self._fake_run(seen)):
+            mup_sql.run_sql("MUPLocalDb_verify", "SELECT 1", var_width=912)
+        cmd = seen["command"]
+        assert "-y" not in cmd and "-W" not in cmd
+
+    def test_invalid_backend_fails_before_subprocess(self, monkeypatch):
+        monkeypatch.setenv("MUP_SQL_BACKEND", "odbc")
+        with mock.patch.object(_subprocess, "run") as run_mock:
+            with pytest.raises(RuntimeError):
+                mup_sql.run_sql("MUPLocalDb_verify", "SELECT 1")
+            run_mock.assert_not_called()
+
+    def test_sqlcmd_missing_reports_dotnet_hint(self, monkeypatch):
+        """选 sqlcmd 但找不到：报错并提示 MUP_SQL_BACKEND=dotnet，不自动切换。"""
+        monkeypatch.delenv("MUP_SQL_BACKEND", raising=False)
+        monkeypatch.setenv("MUP_SQLCMD", r"C:\no_such_dir\no_sqlcmd.exe")
+        with pytest.raises(RuntimeError) as excinfo:
+            mup_sql.run_sql("MUPLocalDb_verify", "SELECT 1")
+        assert "MUP_SQLCMD" in str(excinfo.value)
+        assert "MUP_SQL_BACKEND=dotnet" in str(excinfo.value)
+
+    def test_sqlcmd_undiscovered_reports_dotnet_hint(self, monkeypatch):
+        """MUP_SQLCMD 未设置且自动发现失败：同样报错并提示 dotnet 后端。"""
+        monkeypatch.delenv("MUP_SQL_BACKEND", raising=False)
+        monkeypatch.delenv("MUP_SQLCMD", raising=False)
+        with mock.patch.object(mup_sql.shutil, "which", return_value=None), \
+                mock.patch.object(mup_sql.Path, "is_file", return_value=False):
+            with pytest.raises(RuntimeError) as excinfo:
+                mup_sql.run_sql("MUPLocalDb_verify", "SELECT 1")
+        assert "sqlcmd not found" in str(excinfo.value)
+        assert "MUP_SQL_BACKEND=dotnet" in str(excinfo.value)
+
+    def test_dotnet_backend_script_missing_fails_closed(self, monkeypatch):
+        monkeypatch.setenv("MUP_SQL_BACKEND", "dotnet")
+        with mock.patch.object(mup_sql, "sqlclient_exec_script",
+                               side_effect=RuntimeError("dotnet backend script not found: x")):
+            with pytest.raises(RuntimeError) as excinfo:
+                mup_sql.run_sql("MUPLocalDb_verify", "SELECT 1")
+        assert "script not found" in str(excinfo.value)
+
+
+class TestRunSqlOutputContract:
+    """run_sql 输出契约：原始透传（CRLF 保留、仅去首尾空白），行内解析归调用方。"""
+
+    def test_stdout_passthrough_keeps_crlf_and_empty_fields(self, monkeypatch):
+        proc = _FakeProc()
+        proc.stdout = "a||b\r\n|x|\r\n".encode("utf-8")
+        monkeypatch.delenv("MUP_SQL_BACKEND", raising=False)
+        with mock.patch.object(mup_sql, "sqlcmd_path", return_value="sqlcmd.exe"), \
+                mock.patch.object(_subprocess, "run", return_value=proc):
+            ok, out, _err = mup_sql.run_sql("MUPLocalDb_verify", "SELECT 1")
+        assert ok
+        assert out == "a||b\r\n|x|"
+
+    def test_failure_surfaces_stderr_without_password(self, monkeypatch, tmp_path):
+        pwd = "ErrSurfacePwd!9"
+        pwd_file = tmp_path / "pw.txt"
+        pwd_file.write_text(pwd + "\n", encoding="utf-8")
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+        proc = _FakeProc()
+        proc.returncode = 1
+        proc.stderr = "Msg 208 对象名无效".encode("utf-8")
+        monkeypatch.delenv("MUP_SQL_BACKEND", raising=False)
+        with mock.patch.object(mup_sql, "sqlcmd_path", return_value="sqlcmd.exe"), \
+                mock.patch.object(_subprocess, "run", return_value=proc):
+            ok, out, err = mup_sql.run_sql("MUPLocalDb_verify", "SELECT 1")
+        assert not ok and out == ""
+        assert "对象名无效" in err
+        assert pwd not in err
+
+
+def test_decode_console_handles_utf8_gbk_and_invalid_bytes():
+    """控制台解码唯一 owner：UTF-8 优先、GB18030 回退，两者都非法时替换兜底不抛。"""
+    text = "版本 (1)"
+    assert mup_sql.decode_console(text.encode("utf-8")) == text
+    assert mup_sql.decode_console(text.encode("gb18030")) == text
+    assert "�" in mup_sql.decode_console(b"\xff\xff\xff")

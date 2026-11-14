@@ -105,102 +105,55 @@ def test_db_context_reaches_full_gold(tmp_path: Path):
     }
 
 
-class _FakeCompleted:
-    def __init__(self, stdout: bytes, stderr: bytes = b"", returncode: int = 0) -> None:
-        self.stdout = stdout
-        self.stderr = stderr
-        self.returncode = returncode
+def _fake_run_sql(monkeypatch, ok=True, out="", err=""):
+    """P1-8：执行与解码已上收 mup_sql.run_sql；本层只验证包装契约与库名解析。"""
+    calls = []
+
+    def fake(db, sql, timeout=120, var_width=None):
+        calls.append({"db": db, "sql": sql, "timeout": timeout})
+        return ok, out, err
+
+    monkeypatch.setattr(mup_sql, "run_sql", fake)
+    return calls
 
 
-def _no_sqlcmd(monkeypatch, completed: _FakeCompleted) -> None:
-    monkeypatch.setattr(context_db, "_sqlcmd", lambda: "sqlcmd")
-    monkeypatch.setattr(
-        context_db.subprocess, "run", lambda *args, **kwargs: completed
-    )
-
-
-def test_query_decodes_utf8_console_output(monkeypatch):
-    """有写者以 `-f 65001` 调过 sqlcmd 后共享控制台 CP 变为 65001，sqlcmd 输出
-    UTF-8 字节；读通道必须与写者同一解码口径，否则「版本 (1)」被解成「鐗堟湰 (1)」
-    （2026-11-06 实测：先跑 turbine 写者测试、再跑 context 测试必挂）。"""
-    _no_sqlcmd(monkeypatch, _FakeCompleted("版本 (1)".encode("utf-8") + b"\r\n"))
+def test_query_parses_rows_from_run_sql(monkeypatch):
+    """run_sql 已解码的文本按行/| 切分（解码本身的覆盖在 tests/test_mup_sql.py）。"""
+    _fake_run_sql(monkeypatch, out="版本 (1)\r\n")
     assert context_db._query("SELECT 1") == [["版本 (1)"]]
 
 
-def test_query_decodes_gbk_console_output(monkeypatch):
-    """控制台 CP 仍是 936 时 sqlcmd 输出 GBK 字节，同一读通道要能回退解码。"""
-    _no_sqlcmd(monkeypatch, _FakeCompleted("版本 (1)".encode("gb18030") + b"\r\n"))
-    assert context_db._query("SELECT 1") == [["版本 (1)"]]
-
-
-def test_query_decodes_utf8_stderr(monkeypatch):
-    _no_sqlcmd(
-        monkeypatch,
-        _FakeCompleted(b"", "对象名无效".encode("utf-8"), returncode=1),
-    )
+def test_query_wraps_run_sql_failure(monkeypatch):
+    _fake_run_sql(monkeypatch, ok=False, err="对象名无效")
     with pytest.raises(context_db.ContextDBError) as excinfo:
         context_db._query("SELECT 1")
     assert "对象名无效" in str(excinfo.value)
 
 
-def test_query_uses_env_server_and_db_at_call_time(monkeypatch, tmp_path):
-    """改 env 后 _query 使用新 server/db（证明调用期解析，支持内网模式 B 与远端实例）。"""
+def test_query_uses_env_server_and_db_at_call_time(monkeypatch):
+    """改 env 后 _query 在调用期解析库名（server 解析由 mup_sql 自身覆盖）。"""
     monkeypatch.setenv("MUP_LOCALDB_SERVER", r"10.0.0.99\INTRANET_MUP")
     monkeypatch.setenv("MUP_LOCALDB_NAME", "MUPDB")
-    monkeypatch.setattr(context_db, "_sqlcmd", lambda: "sqlcmd")
 
     # 动态属性访问也反映新配置
     assert context_db.DEFAULT_DATABASE == r"10.0.0.99\INTRANET_MUP"
     assert context_db.DEFAULT_DB_NAME == "MUPDB"
 
-    captured_commands = []
-    captured_envs = []
+    calls = _fake_run_sql(monkeypatch, out="1\r\n")
 
-    def fake_run(command, *args, **kwargs):
-        captured_commands.append(command)
-        captured_envs.append(kwargs.get("env"))
-        return _FakeCompleted(b"1\r\n")
-
-    monkeypatch.setattr(context_db.subprocess, "run", fake_run)
-
-    # 1. 默认库名：应使用调用期从 MUP_LOCALDB_NAME 读取的 MUPDB，server 应使用 10.0.0.99\INTRANET_MUP
-    res = context_db._query("SELECT 1")
-    assert res == [["1"]]
-    cmd = captured_commands[0]
-    assert "-S" in cmd
-    idx_s = cmd.index("-S")
-    assert cmd[idx_s + 1] == r"10.0.0.99\INTRANET_MUP"
-    assert "-d" in cmd
-    idx_d = cmd.index("-d")
-    assert cmd[idx_d + 1] == "MUPDB"
+    # 1. 默认库名：应使用调用期从 MUP_LOCALDB_NAME 读取的 MUPDB
+    assert context_db._query("SELECT 1") == [["1"]]
+    assert calls[0]["db"] == "MUPDB"
 
     # 2. 显式指定库名：应优先使用传入库名
     context_db._query("SELECT 2", database="CustomOverrideDB")
-    cmd2 = captured_commands[1]
-    idx_d2 = cmd2.index("-d")
-    assert cmd2[idx_d2 + 1] == "CustomOverrideDB"
+    assert calls[1]["db"] == "CustomOverrideDB"
 
-    # 3. 注入认证信息：argv 出现 -U，密码只在 env 中
-    pwd_file = tmp_path / "sql_pwd.txt"
-    pwd_file.write_text("secret_password_test\n", encoding="utf-8-sig")
-    monkeypatch.setenv("MUP_SQL_USER", "sa")
-    monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
-
-    context_db._query("SELECT 3")
-    cmd3 = captured_commands[2]
-    assert "-U" in cmd3
-    idx_u = cmd3.index("-U")
-    assert cmd3[idx_u + 1] == "sa"
-    assert "secret_password_test" not in cmd3
-    env3 = captured_envs[2]
-    assert env3 is not None
-    assert env3.get("SQLCMDPASSWORD") == "secret_password_test"
+    # 3. argv/认证/密码环境归属已上收 mup_sql，由 tests/test_mup_sql.py 的同名用例覆盖。
 
 
 def test_query_auth_config_error_wrapped_in_context_db_error(monkeypatch):
     """P1-1 & P1-2: 认证配置缺失或非法时不抛裸 RuntimeError，统一转为 ContextDBError。"""
-    monkeypatch.setattr(context_db, "_sqlcmd", lambda: "sqlcmd")
-
     # 1. 有 user 但无密码文件
     monkeypatch.setenv("MUP_SQL_USER", "sa")
     monkeypatch.delenv("MUP_SQL_PASSWORD_FILE", raising=False)

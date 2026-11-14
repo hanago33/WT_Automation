@@ -322,32 +322,17 @@ def _sql_hex(data: bytes) -> str:
 
 
 def _run_sql(db: str, sql: str, timeout: int = 120) -> tuple[bool, str, str]:
-    """执行 SQL（stdin 传脚本，避免 Windows 路径转换问题）。"""
+    """执行 SQL（委托 mup_sql.run_sql，唯一执行 owner；P1-8）。"""
     try:
-        command = ([_sqlcmd(), "-S", mup_sql.sql_server(),
-                   "-d", db, "-b", "-r1", "-h", "-1", "-W", "-s", "|", "-f", "65001"]
-                   + mup_sql.auth_args())
-        proc = subprocess.run(
-            command,
-            input=sql.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-            env=mup_sql.subprocess_env(),
-        )
-    except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
+        return mup_sql.run_sql(db, sql, timeout=timeout)
+    except RuntimeError as exc:
+        # 配置类错误保持既有契约：返回 (False, "", 原因)，不抛异常。
         return False, "", str(exc)
-    out = _decode_console(proc.stdout).strip()
-    err = _decode_console(proc.stderr).strip()
-    return proc.returncode == 0, out, err
 
 
 def _decode_console(data: bytes) -> str:
-    for enc in ("utf-8", "gb18030"):
-        try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("utf-8", errors="replace")
+    """保留本模块的私有别名：解码 owner 已上收到 mup_sql.decode_console。"""
+    return mup_sql.decode_console(data)
 
 
 def _query_rows(db: str, sql: str) -> list[list[str]]:
