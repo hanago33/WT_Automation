@@ -208,7 +208,8 @@ class TestVerify(unittest.TestCase):
 
     def test_verify_passes_on_matching_row(self):
         plan = self._plan()
-        row = [make_spec().name, str(LAT), str(LON), "0", "1", "1", "0", "0"]
+        # P0-5：首列是 Name 的库内判等 0/1（裸 Name 列已删除）
+        row = ["1", str(LAT), str(LON), "0", "1", "1", "0", "0"]
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
             res = p._verify("MUPLocalDb_project_verify", plan)
         self.assertTrue(res.ok, res.message)
@@ -216,7 +217,7 @@ class TestVerify(unittest.TestCase):
 
     def test_verify_fails_on_access_mismatch(self):
         plan = self._plan()
-        row = [make_spec().name, str(LAT), str(LON), "2", "1", "1", "0", "0"]
+        row = ["1", str(LAT), str(LON), "2", "1", "1", "0", "0"]
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
             res = p._verify("MUPLocalDb_project_verify", plan)
         self.assertFalse(res.ok)
@@ -225,7 +226,7 @@ class TestVerify(unittest.TestCase):
 
     def test_verify_fails_when_child_rows_appeared(self):
         plan = self._plan()
-        row = [make_spec().name, str(LAT), str(LON), "0", "1", "1", "1", "0"]
+        row = ["1", str(LAT), str(LON), "0", "1", "1", "1", "0"]
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
             res = p._verify("MUPLocalDb_project_verify", plan)
         self.assertFalse(res.ok)
@@ -236,6 +237,34 @@ class TestVerify(unittest.TestCase):
             res = p._verify("MUPLocalDb_project_verify", self._plan())
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.VERIFY)
+
+    def test_verify_fails_when_name_flag_is_zero(self):
+        plan = self._plan()
+        row = ["0", str(LAT), str(LON), "0", "1", "1", "0", "0"]
+        with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
+            res = p._verify("MUPLocalDb_project_verify", plan)
+        self.assertFalse(res.ok)
+        self.assertFalse(res.data["checks"]["name"])
+
+    def test_verify_sql_has_no_bare_name_column(self):
+        """P0-5：工程名不再以裸列进 `|` 分列通道，库内判等回 0/1。"""
+        plan = build(spec=make_spec(name="工程|丙")).data["plan_obj"]
+        with unittest.mock.patch.object(mw, "_query_rows",
+                                        return_value=[["1", str(LAT), str(LON), "0", "1", "1", "0", "0"]]) as query:
+            res = p._verify("MUPLocalDb_project_verify", plan)
+        sql = query.call_args_list[0][0][1]
+        self.assertNotIn("Name,", sql)
+        self.assertIn("CASE WHEN Name =", sql)
+        self.assertTrue(res.ok, res.message)
+
+    def test_pipe_and_quote_name_does_not_break_verify(self):
+        """工程名含 `|` 与中文单引号：判等在库内完成，读回形状不受影响。"""
+        spec = make_spec(name="工程‘|’丙")
+        plan = build(spec=spec).data["plan_obj"]
+        row = ["1", str(LAT), str(LON), "0", "1", "1", "0", "0"]
+        with unittest.mock.patch.object(mw, "_query_rows", return_value=[row]):
+            res = p._verify("MUPLocalDb_project_verify", plan)
+        self.assertTrue(res.ok, res.message)
 
 
 class TestGuards(unittest.TestCase):
@@ -264,6 +293,40 @@ class TestGuards(unittest.TestCase):
             res = p.apply_plan("MUPLocalDb_project_verify", self._plan())
         self.assertTrue(res.ok)
         run_sql.assert_called_once()
+
+    def _fail_verify(self):
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致",
+                               data={"checks": {"name": False}})
+
+    def test_verify_failure_executes_rollback(self):
+        """P0-5：verify 失败 → 自动执行 rollback.sql，负载带 rollback 与 verify_message。"""
+        plan = self._plan()
+        with unittest.mock.patch.object(
+                mw, "_run_sql",
+                side_effect=[(True, "", ""), (True, "(1 rows affected)", "")]) as run_sql, \
+                unittest.mock.patch.object(p, "_verify", return_value=self._fail_verify()):
+            res = p.apply_plan("MUPLocalDb_project_verify", plan)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.VERIFY)
+        self.assertEqual(run_sql.call_count, 2)
+        self.assertEqual(run_sql.call_args_list[1][0][1], plan.rollback_sql)
+        self.assertTrue(res.data["rollback"]["executed"])
+        self.assertTrue(res.data["rollback"]["ok"])
+        self.assertEqual(res.data["verify_message"], "写后校验不一致")
+        self.assertIn("写后校验失败（写后校验不一致），已自动回滚", res.message)
+
+    def test_rollback_failure_reports_manual_intervention(self):
+        plan = self._plan()
+        with unittest.mock.patch.object(
+                mw, "_run_sql", side_effect=[(True, "", ""), (False, "", "perm denied")]), \
+                unittest.mock.patch.object(p, "_verify", return_value=self._fail_verify()):
+            res = p.apply_plan("MUPLocalDb_project_verify", plan)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.VERIFY)
+        self.assertIn("且自动回滚失败（需人工介入）", res.message)
+        self.assertFalse(res.data["rollback"]["ok"])
+        self.assertEqual(res.data["rollback"]["error"], "perm denied")
+        self.assertEqual(res.data["verify_message"], "写后校验不一致")
 
     def test_write_failure_surfaces_db_write(self):
         with unittest.mock.patch.object(mw, "_run_sql", return_value=(False, "", "fk violation")):

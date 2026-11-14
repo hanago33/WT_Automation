@@ -46,7 +46,9 @@ DEFAULT_WKT_PATH = Path(__file__).with_name("wkt_4531_official.txt")
 ACCESS_LEVELS = {"public": 0, "group": 1, "private": 2}
 
 # _verify 的 SELECT 列数（顺序见该函数）；读回行必须严格等于它才可信。
-_VERIFY_COLUMNS = 9
+# P0-5：9→8——裸 `Name` 列退出 `|` 分列通道（站名含 `|` 时会把一行拆成 10 段，
+# 实测 verify_failed 但行已提交），名字判等由末两列的库内 0/1 完成。
+_VERIFY_COLUMNS = 8
 
 
 def _sql_text(value: Optional[str]) -> str:
@@ -241,11 +243,15 @@ def build_plan(spec: SiteSpec, db: str, owner_id: Optional[str] = None,
 
 def _verify(db: str, plan: SitePlan) -> mw.ImportResult:
     lit = mw._sql_literal
+    # P0-5 原则：用户可输文本不得以裸列形式进 `|` 分列输出通道（值里的 `|` 会把一行
+    # 拆成多段、后续列全体错位），要么库内判等回 0/1（`_sql_text_eq`），要么走 hex 通道。
+    # 站名/描述判等由末两列 0/1 完成，裸 `Name` 列已被删除——它没有被任何 checks 使用，
+    # 只会毒化读回形状（P0-5 第三轮实测：站点名「站点|乙」→ 读回 10 列 → verify_failed）。
     try:
         rows = mw._query_rows(
             db,
             "SELECT "
-            f"ISNULL(LEN(Projection),0), CenterX, CenterY, Radius, Name, "
+            f"ISNULL(LEN(Projection),0), CenterX, CenterY, Radius, "
             f"(SELECT COUNT(*) FROM dbo.Cases WHERE Parent_Id={lit(plan.site_id)}), "
             f"(SELECT COUNT(*) FROM dbo.Configurations WHERE Case_Id={lit(plan.case_id)}), "
             # 文本列只在库内判等后回 0/1：读回的文本本身要走 sqlcmd 输出通道，
@@ -271,11 +277,11 @@ def _verify(db: str, plan: SitePlan) -> mw.ImportResult:
         "center_x": abs(float(r[1]) - float(plan.spec.center_x)) < 1e-6,
         "center_y": abs(float(r[2]) - float(plan.spec.center_y)) < 1e-6,
         "radius": abs(float(r[3]) - float(plan.spec.radius)) < 1e-6,
-        "case_count": int(r[5]) == 1,
-        "config_count": int(r[6]) == 1,
+        "case_count": int(r[4]) == 1,
+        "config_count": int(r[5]) == 1,
         # 站名/描述必须与写值逐字相等（非 ASCII 走 hex 才可能成立）
-        "name_match": int(r[7]) == 1,
-        "description_match": int(r[8]) == 1,
+        "name_match": int(r[6]) == 1,
+        "description_match": int(r[7]) == 1,
     }
     if not all(checks.values()):
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致",
@@ -301,6 +307,12 @@ def _verify(db: str, plan: SitePlan) -> mw.ImportResult:
 
 
 def apply_plan(db: str, plan: SitePlan) -> mw.ImportResult:
+    """写库 + 写后校验；校验失败立刻执行 rollback.sql 并把回滚结果写进负载（P2-C，P0-5）。
+
+    与 mup_cfd_import 的 P2-C / mup_synthesis_import 的 S-P2-5 同范式。以前这里直接
+    `return _verify(db, plan)`：「已提交又与计划漂移」的校验失败只会留下残留行
+    （实测 verify_failed 但行已提交且不回滚），rollback.sql 落盘却没人执行。
+    """
     if mw.is_prod_db(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库")
@@ -309,7 +321,21 @@ def apply_plan(db: str, plan: SitePlan) -> mw.ImportResult:
     ok, out, err = mw._run_sql(db, plan.sql)
     if not ok:
         return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"写库失败: {err or out}")
-    return _verify(db, plan)
+    verified = _verify(db, plan)
+    if not verified.ok:
+        rb_ok, rb_out, rb_err = mw._run_sql(db, plan.rollback_sql)
+        data = dict(verified.data or {})
+        data["rollback"] = {"executed": True, "ok": bool(rb_ok),
+                            "output": (rb_out or "")[-2000:], "error": rb_err}
+        # 校验失败原因必须活着出来，否则负载里只剩「失败」两个字（编排侧无法分岔）。
+        data["verify_message"] = verified.message
+        detail = f"（{verified.message}）" if verified.message else ""
+        if rb_ok:
+            return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                                   f"写后校验失败{detail}，已自动回滚", data=data)
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               f"写后校验失败{detail}且自动回滚失败（需人工介入）", data=data)
+    return verified
 
 
 def run(spec: SiteSpec, db: str, apply: bool = False, replace: bool = False,

@@ -220,13 +220,15 @@ class TestNonAsciiPlan(unittest.TestCase):
 
 
 class TestVerifyTextColumns(unittest.TestCase):
-    """写后校验：文本列只在库内判等后回 0/1，读回文本本身不算证据。"""
+    """写后校验：文本列只在库内判等后回 0/1，读回文本本身不算证据（P0-5：裸 Name
+    列已删除——站名含 `|` 会把 sqlcmd 的 `|` 分列输出拆成 10 段）。"""
 
-    ROW = ["725", str(CENTER_X), str(CENTER_Y), str(RADIUS), "SITE_UNIT_A", "1", "1"]
+    ROW = ["725", str(CENTER_X), str(CENTER_Y), str(RADIUS), "1", "1"]
     CASE_ROW = [str(CENTER_X), str(CENTER_Y), str(RADIUS)]
 
     def _verify(self, plan, name_flag="1", desc_flag="1"):
-        # 每次 _query_rows 调用返回「行列表」：第一次 1 行 9 列，第二次 Cases 中心 1 行
+        # 每次 _query_rows 调用返回「行列表」：第一次 1 行 8 列（无裸 Name），第二次
+        # Cases 中心 1 行。
         rows = [[self.ROW + [name_flag, desc_flag]], [self.CASE_ROW]]
         with unittest.mock.patch.object(mw, "_query_rows", side_effect=rows) as query:
             res = s._verify("MUPLocalDb_site_verify", plan)
@@ -250,12 +252,34 @@ class TestVerifyTextColumns(unittest.TestCase):
         _, query = self._verify(plan)
         self.assertIn(hex_text("中文站点乙"), query.call_args_list[0][0][1])
 
+    def test_verify_sql_has_no_bare_name_column(self):
+        """P0-5：verify SELECT 不得再取裸 `Name,` 列（用户可输文本不进 `|` 分列通道）。"""
+        plan = build().data["plan_obj"]
+        _, query = self._verify(plan)
+        sql = query.call_args_list[0][0][1]
+        self.assertNotIn("Name,", sql)
+        self.assertIn("CASE WHEN Name =", sql)
+
+    def test_pipe_name_does_not_break_verify(self):
+        """站名含 `|`（P0-5 实测毒化形状）不再影响读回：判等在库内完成。"""
+        plan = build(spec=make_spec(name="站点|乙", case_name="工况|丙")).data["plan_obj"]
+        res, _ = self._verify(plan)
+        self.assertTrue(res.ok, res.message)
+
     def test_short_row_is_fail_closed(self):
-        """旧 7 列形状（少两列）不得按错位索引继续判。"""
+        """旧形状（列数不足）不得按错位索引继续判。"""
         with unittest.mock.patch.object(mw, "_query_rows", return_value=[self.ROW]):
             res = s._verify("MUPLocalDb_site_verify", build().data["plan_obj"])
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.VERIFY)
+        self.assertIn("列数", res.message)
+
+    def test_pipe_split_row_is_fail_closed(self):
+        """就算将来再有值把行拆出多余列，列数断言也必须 fail-closed。"""
+        split = [self.ROW[:4] + ["站点", "乙", "1", "1", "1", "1"]]  # 10 列
+        with unittest.mock.patch.object(mw, "_query_rows", return_value=[split]):
+            res = s._verify("MUPLocalDb_site_verify", build().data["plan_obj"])
+        self.assertFalse(res.ok)
         self.assertIn("列数", res.message)
 
 
@@ -285,6 +309,40 @@ class TestGuards(unittest.TestCase):
             res = s.apply_plan("MUPLocalDb_site_verify", self._plan())
         self.assertTrue(res.ok)
         run_sql.assert_called_once()
+
+    def _fail_verify(self):
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致",
+                               data={"checks": {"name_match": False}})
+
+    def test_verify_failure_executes_rollback(self):
+        """P0-5：verify 失败 → 自动执行 rollback.sql，负载带 rollback 与 verify_message。"""
+        plan = self._plan()
+        with unittest.mock.patch.object(
+                mw, "_run_sql",
+                side_effect=[(True, "", ""), (True, "(1 rows affected)", "")]) as run_sql, \
+                unittest.mock.patch.object(s, "_verify", return_value=self._fail_verify()):
+            res = s.apply_plan("MUPLocalDb_site_verify", plan)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.VERIFY)
+        self.assertEqual(run_sql.call_count, 2)
+        self.assertEqual(run_sql.call_args_list[1][0][1], plan.rollback_sql)
+        self.assertTrue(res.data["rollback"]["executed"])
+        self.assertTrue(res.data["rollback"]["ok"])
+        self.assertEqual(res.data["verify_message"], "写后校验不一致")
+        self.assertIn("写后校验失败（写后校验不一致），已自动回滚", res.message)
+
+    def test_rollback_failure_reports_manual_intervention(self):
+        plan = self._plan()
+        with unittest.mock.patch.object(
+                mw, "_run_sql", side_effect=[(True, "", ""), (False, "", "perm denied")]), \
+                unittest.mock.patch.object(s, "_verify", return_value=self._fail_verify()):
+            res = s.apply_plan("MUPLocalDb_site_verify", plan)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.VERIFY)
+        self.assertIn("且自动回滚失败（需人工介入）", res.message)
+        self.assertFalse(res.data["rollback"]["ok"])
+        self.assertEqual(res.data["rollback"]["error"], "perm denied")
+        self.assertEqual(res.data["verify_message"], "写后校验不一致")
 
     def test_write_failure_surfaces_db_write(self):
         with unittest.mock.patch.object(mw, "_run_sql", return_value=(False, "", "fk violation")):
