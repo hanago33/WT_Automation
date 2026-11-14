@@ -165,12 +165,21 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertTrue(any("mast-txt" in text for text in self.warnings))
 
     def test_measurement_height_vs_hub_height(self):
-        """两个高度语义不同：weather.height=测量高度(180)、元素 z=轮毂高(125)，只告警不报错。"""
+        """两列取值来源不同：weather.height=tim 测量高度(180)、元素 z=CFT 塔高(125/120)。
+
+        但**两者本应一致**（厂商问答第12期问题2：不一致时 MUP 综合配置会提醒），
+        所以不一致要报「请核对」，不能说成「正常现象」。
+        """
         weather = self.rows["weather"]
         self.assertEqual([row["height"] for row in weather], [180.0, 180.0])
         mast_elements = [row for row in self.rows["element"] if row["kind"] == "mast"]
         self.assertEqual([row["z"] for row in mast_elements], [125.0, 120.0])
-        self.assertTrue(any("正常现象" in text for text in self.warnings))
+        mismatch = [t for t in self.warnings if "不一致" in t]
+        self.assertEqual(len(mismatch), 2, self.warnings)
+        for text in mismatch:
+            self.assertIn("本应一致", text)
+            self.assertIn("核对", text)
+        self.assertFalse(any("正常现象" in text for text in self.warnings), self.warnings)
 
     def test_unparsable_tim_height_is_error(self):
         handle = tempfile.NamedTemporaryFile(suffix="-tim.txt", delete=False)

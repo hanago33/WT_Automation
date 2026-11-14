@@ -314,10 +314,15 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             row["height"] = measured
             mast_measure_heights[mast_name] = measured
             if hub is not None and abs(hub - measured) > 1e-6:
+                # 测风塔高度与气象数据高度**本应一致**（厂商问答第12期问题2：不一致时
+                # 综合配置会提醒）。不一致通常说明 CFT信息.txt 的轮毂高填错，或 tim
+                # 通道高度与塔实际测风高度不符——必须让人核对，不能当常态放过。
                 warnings.append(
-                    "测风塔 {}：气象测量高度 {:g} m 与轮毂高 {:g} m 不同（正常现象）——"
-                    "weather.height=测量高度（tim 通道）、元素 z=测风点相对地表高度（轮毂高），"
-                    "综合按前者外推".format(mast_name, measured, hub))
+                    "测风塔 {}：气象测量高度 {:g} m 与 CFT信息.txt 的测风塔高度 {:g} m "
+                    "不一致——两者本应一致（MUP 综合配置在测风塔高度与气象数据高度不符时"
+                    "会提醒）。请核对是 CFT信息.txt 高度填错，还是 tim 通道高度与实际测风"
+                    "高度不符；已按 tim 通道（{:g} m）写 weather.height，按 CFT 高度写元素 z"
+                    .format(mast_name, measured, hub, measured))
         lat = _num(entry.get("latitude"))
         lon = _num(entry.get("longitude"))
         if lat is None or lon is None:
