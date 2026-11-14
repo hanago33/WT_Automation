@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -46,7 +47,7 @@ DEFAULT_AIR_DENSITY = 1.225
 # （wt_project_workdir_parser.DEFAULT_ROUGHNESS_INDEX_FILE），其 GUI 默认源名是 ESA10m_2020。
 DEFAULT_ROUGHNESS_SOURCE = "ESA10m_2020"
 
-_PROJECT_SOURCE_NOTE = "（映射表未定义取值来源，沿用模板默认）"
+_PROJECT_SOURCE_NOTE = "（映射表未定义取值来源）"
 
 
 @dataclass
@@ -91,6 +92,43 @@ def _epsg_from_selection(selection: Any) -> Optional[int]:
         digits = text
     digits = "".join(ch for ch in digits if ch.isdigit())
     return int(digits) if digits else None
+
+
+_HEIGHT_CHANNEL_RE = re.compile(r"_(\d+(?:\.\d+)?)m_")
+
+
+def _tim_measure_height(path: Any) -> Optional[float]:
+    """从 tim 文件头解析**测量数据高度**（m）；解析不到返回 None。
+
+    Windographer 导出把通道名首尾相连（无分隔符），例如：
+
+        Date/TimeCh2_Anem_180.00m_SE_Avg_m/s [m/s]Ch13_Vane_180.00m_N_Avg_Deg []
+
+    通道名形如 Ch<n>_<种类>_<高度>m_<方向>_<统计>_<单位>。优先取风速通道
+    （Anem / WSpeed / m/s），其次取任意「_<高度>m_」；取不到返回 None（由调用方报错，
+    不拿轮毂高顶替——那是另一个概念，见 build_rows 的 weather 段注释）。
+    """
+    text = _text(path)
+    if not text or not os.path.isfile(text):
+        return None
+    try:
+        with open(text, "r", encoding="utf-8", errors="ignore") as handle:
+            head = handle.read(65536)
+    except OSError:
+        return None
+    if not head:
+        return None
+    fallback: Optional[float] = None
+    for chunk in re.split(r"(?=Ch\d+[_-])", head):
+        match = _HEIGHT_CHANNEL_RE.search(chunk)
+        if not match:
+            continue
+        probe = chunk[:80].lower()
+        if "anem" in probe or "wspeed" in probe or "wind speed" in probe or "m/s" in probe:
+            return float(match.group(1))
+        if fallback is None:
+            fallback = float(match.group(1))
+    return fallback
 
 
 def _is_internal_tim(path: Any) -> bool:
@@ -181,7 +219,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
 
     # --- project：只写工程名 -------------------------------------------------
     rows["project"] = [{"name": project_name}]
-    warnings.append("project 行的 latitude/longitude 沿用模板默认值" + _PROJECT_SOURCE_NOTE)
+    warnings.append("project 行的 latitude/longitude 是模板占位值（写者的 Projects.Lat/Lon 只是"
+                    "「工程在地图上标在哪」，与站点/测风塔没有派生关系，项目文件夹也给不出），"
+                    "如需请手工改" + _PROJECT_SOURCE_NOTE)
 
     # --- site：工程名 + 空间计算域中心/内圆半径 ------------------------------
     center_x = _num(summary.get("domain_center_x"))
@@ -242,8 +282,13 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                        .format(rough_index or "(空)"))
 
     # --- weather：每塔一行 --------------------------------------------------
+    # weather.height 是**气象数据对象的测量高度**（厂商口径：导入气象数据时设置的数据高度，
+    # 大气稳定度评估等处要用，必须正确填写），必须等于 tim 里风速通道的实际高度，
+    # 不是轮毂高。element 行的 z（测风点相对地表高度）才是轮毂高——两个高度是两个概念，
+    # 本项目就是「180 m 测量 / 125 m 轮毂」的典型。
     mast_data = {_text(item.get("mastName")): item
                  for item in (summary.get("mast_data") or []) if _text(item.get("mastName"))}
+    mast_measure_heights: dict = {}
     for entry in masts:
         mast_name = _text(entry.get("mastName"))
         meteo_name = _text(entry.get("meteoName")) or mast_name
@@ -258,8 +303,21 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         hub = _mast_hub(entry)
         if hub is None:
             errors.append("测风塔 {} 缺轮毂高度（CFT信息.txt 第 5 列）".format(mast_name))
+        measured = _tim_measure_height(tim) if tim else None
+        if measured is None:
+            # 不拿轮毂高顶替：那会把「测量高度」写成一个看似有据、实则错位的数字
+            errors.append(
+                "测风塔 {} 的 tim 表头没有可识别的测量高度（{}）：weather.height 是"
+                "「气象测量数据高度」，不能拿轮毂高顶替，请人工确认后手工填".format(
+                    mast_name, _basename(tim) or "无 tim 文件"))
         else:
-            row["height"] = hub
+            row["height"] = measured
+            mast_measure_heights[mast_name] = measured
+            if hub is not None and abs(hub - measured) > 1e-6:
+                warnings.append(
+                    "测风塔 {}：气象测量高度 {:g} m 与轮毂高 {:g} m 不同（正常现象）——"
+                    "weather.height=测量高度（tim 通道）、元素 z=测风点相对地表高度（轮毂高），"
+                    "综合按前者外推".format(mast_name, measured, hub))
         lat = _num(entry.get("latitude"))
         lon = _num(entry.get("longitude"))
         if lat is None or lon is None:
@@ -396,9 +454,14 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     if masts:
         # 气象按塔：写者只给测风塔建气象行（turbine 元素没有气象映射），
         # 所以这里只列 CFT；参考塔同时用 reference-element 显式钉住，不靠「省略谁」猜。
-        synthesis_row["element-height"] = ";".join(
-            "{}={}".format(_text(item.get("mastName")), _mast_hub(item)) for item in masts
-            if _mast_hub(item) is not None)
+        # element-height 选的是**气象高度**（写者按 ClimatologyHeights 校验），与
+        # weather.height 同源；它不是轮毂高——两者不同时写轮毂高会被写者 LookupError。
+        height_pairs = ["{}={:g}".format(_text(item.get("mastName")),
+                                         mast_measure_heights[_text(item.get("mastName"))])
+                        for item in masts
+                        if _text(item.get("mastName")) in mast_measure_heights]
+        if height_pairs:
+            synthesis_row["element-height"] = ";".join(height_pairs)
         synthesis_row["element-climatology"] = ";".join(
             "{}={}".format(_text(item.get("mastName")),
                            _text(item.get("meteoName")) or _text(item.get("mastName")))

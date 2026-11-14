@@ -27,6 +27,26 @@ def _point(name, category, x, y, z=125.0):
     return {"name": name, "category": category, "x": x, "y": y, "z": z}
 
 
+_TIM_DIR = tempfile.mkdtemp(prefix="excel_chain_tim_")
+
+
+def _tim_file(name, height="180.00"):
+    """最小 Windographer 风格 tim 头：通道名首尾相连（无分隔符），风速通道带测量高度。"""
+    path = os.path.join(_TIM_DIR, name)
+    header = (
+        "Created 2026/6/25 by Windographer 4.0.27\n"
+        "\n"
+        "Latitude = N 46.337733\n"
+        "Longitude = E 129.723439\n"
+        "Elevation = 101 m\n"
+        "Date/TimeCh2_Anem_{h}m_SE_Avg_m/s [m/s]"
+        "Ch13_Vane_{h}m_N_Avg_Deg []\n"
+    ).format(h=height)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(header + "2023/04/02 00:003.991122.6\n")
+    return path
+
+
 def _summary(**overrides):
     """合成 summary（形状照 summarize_project_work_dir）。"""
     data = {
@@ -56,9 +76,9 @@ def _summary(**overrides):
              "meteoName": "M2_120_Auto"},
         ],
         "mast_data": [
-            {"mastName": "M1", "tim": r"C:\projects\SYNTH\m1-tim.txt",
+            {"mastName": "M1", "tim": _tim_file("m1-tim.txt"),
              "ti": r"C:\projects\SYNTH\m1-TI.txt", "tis": r"C:\projects\SYNTH\m1-TISD.txt"},
-            {"mastName": "M2", "tim": r"C:\projects\SYNTH\m2-tim.txt",
+            {"mastName": "M2", "tim": _tim_file("m2-tim.txt"),
              "ti": r"C:\projects\SYNTH\m2-TI.txt", "tis": r"C:\projects\SYNTH\m2-TISD.txt"},
         ],
         "spatial_domain": {"square_domain": {"nw_corner": {"x": 1.0, "y": 2.0},
@@ -127,7 +147,8 @@ class TestBuildRowsMapping(unittest.TestCase):
     def test_weather_rows_per_mast(self):
         rows = self.rows["weather"]
         self.assertEqual([row["name"] for row in rows], ["M1_125_Auto", "M2_120_Auto"])
-        self.assertEqual([row["height"] for row in rows], [125.0, 120.0])
+        # height = 气象测量数据高度（tim 通道），不是轮毂高
+        self.assertEqual([row["height"] for row in rows], [180.0, 180.0])
         self.assertAlmostEqual(rows[0]["lat"], 46.1)
         self.assertAlmostEqual(rows[0]["lon"], 129.1)
         self.assertEqual(rows[0]["elev"], 101.0)
@@ -143,6 +164,26 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertTrue(all("tim" not in row or row.get("tim") is None for row in rows))
         self.assertTrue(any("mast-txt" in text for text in self.warnings))
 
+    def test_measurement_height_vs_hub_height(self):
+        """两个高度语义不同：weather.height=测量高度(180)、元素 z=轮毂高(125)，只告警不报错。"""
+        weather = self.rows["weather"]
+        self.assertEqual([row["height"] for row in weather], [180.0, 180.0])
+        mast_elements = [row for row in self.rows["element"] if row["kind"] == "mast"]
+        self.assertEqual([row["z"] for row in mast_elements], [125.0, 120.0])
+        self.assertTrue(any("正常现象" in text for text in self.warnings))
+
+    def test_unparsable_tim_height_is_error(self):
+        handle = tempfile.NamedTemporaryFile(suffix="-tim.txt", delete=False)
+        handle.write(b"no channel header here\n")
+        handle.close()
+        self.addCleanup(lambda: os.path.exists(handle.name) and os.unlink(handle.name))
+        summary = _summary(mast_data=[
+            {"mastName": "M1", "tim": handle.name, "ti": "", "tis": ""},
+            {"mastName": "M2", "tim": handle.name, "ti": "", "tis": ""},
+        ])
+        _rows, _warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertTrue(any("测量高度" in text for text in errors))
+
     def test_weather_internal_tim_stays_in_tim_column(self):
         handle = tempfile.NamedTemporaryFile(suffix="-tim.txt", delete=False)
         handle.write(b"VERSION2.0\nsome,tim\n")
@@ -153,9 +194,10 @@ class TestBuildRowsMapping(unittest.TestCase):
             {"mastName": "M2", "tim": handle.name, "ti": "", "tis": ""},
         ])
         rows, _warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
-        self.assertEqual(errors, [])
         self.assertEqual(rows["weather"][0]["tim"], handle.name)
         self.assertNotIn("mast-txt", rows["weather"][0])
+        # 内部 .tim 解码不出测量高度：fail-closed 报错，不拿轮毂高顶替
+        self.assertTrue(any("测量高度" in text for text in errors))
 
     def test_turbine_row(self):
         row = self.rows["turbine"][0]
@@ -224,7 +266,8 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(row["element-types"],
                          "JWD1=WT6250D220_A.4;JWD2=WT6250D220_A.4")
         self.assertEqual(row["element-climatology"], "M1=M1_125_Auto;M2=M2_120_Auto")
-        self.assertEqual(row["element-height"], "M1=125.0;M2=120.0")
+        # element-height 选的是气象高度（写者按 ClimatologyHeights 校验），与 weather.height 同源
+        self.assertEqual(row["element-height"], "M1=180;M2=180")
         # 写者判 --element-type 与 --wind-turbine-type 互斥：后者必须留空
         self.assertIsNone(row.get("wind-turbine-type"))
 
@@ -323,6 +366,8 @@ class TestExampleProjectWorkbook(unittest.TestCase):
         self.assertEqual(rows["project"][0]["name"], "202608_Test")
         self.assertEqual(rows["terrain"][0]["target-epsg"], 4531)
         self.assertEqual(rows["weather"][0]["name"], "C1831_125_Auto")
+        self.assertEqual(rows["weather"][0]["height"], 180.0)  # tim 通道 180.00m
+        self.assertEqual(rows["element"][0]["z"], 125.0)       # 测风点相对地表 = 轮毂高
         self.assertEqual(rows["turbine"][0]["version-name"], "华润Ⅰ类-0.429")
         self.assertEqual([row["label"] for row in rows["element"]],
                          ["C1831", "C1832", "JWD1", "JWD2", "JWD3"])
