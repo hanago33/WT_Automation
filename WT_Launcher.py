@@ -8347,7 +8347,8 @@ class LauncherApp:
           · 投影固定用官方 EPSG:4531 WKT（接口内嵌常量 + 同目录 wkt_4531_official.txt 双保险）；
           · 地形挂载（GUI 11-14 步）与粗糙度挂载（15-20 步）**不在本接口范围**：站点级
             挂载走 mup_terrain_import --mount-site（CLI；Launcher 的地形数据层按钮只写
-            GeoData 全局库，不挂站点）与 mup_roughness_import（仅 CLI，无 Launcher 按钮），
+            GeoData 全局库，不挂站点）与 mup_roughness_import（Launcher 侧入口在
+            terrain 卡片的「更多 ▾」折叠区，本接口不代劳），
             确认框里直说，不承诺接口没有的能力；
           · 只写库、不写 vault（站点三表是纯库操作），所以不弹「副本 vault 根」；
           · 写入仍只允许 *_verify/_test/_sandbox 副本库，与其余按钮同口径（不加新后缀）。
@@ -8419,7 +8420,7 @@ class LauncherApp:
                 "域中心：{}, {}\n域半径：{}\n访问级别：2（私有分组）\n工况名：{}（默认值，勿改，"
                 "改了会断 element/cfd 的默认链）\n\n"
                 "本接口只写库不写 vault；地形挂载走 mup_terrain_import --mount-site"
-                "（CLI），粗糙度挂载走 mup_roughness_import（当前无 Launcher 按钮）。\n继续？".format(
+                "（CLI），粗糙度挂载走「地形」卡片的「更多 ▾」→「⚡ 粗糙度数据层」。\n继续？".format(
                     db, spec.name, spec.description or "（空）",
                     len(spec.projection_wkt), spec.center_x, spec.center_y,
                     spec.radius, spec.case_name)):
