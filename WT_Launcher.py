@@ -3992,6 +3992,9 @@ class LauncherApp:
                 dl_buttons.append(btn)
                 self._wrap_datalayer_button(key, btn, "_simple_comprehensive_data_layer")
 
+            # ── 低频数据层入口：默认折叠，「更多 ▾」在本卡片内展开/收起（不持久化） ──
+            extra = self._build_datalayer_extra_controls(key, dl_card, dl_actions)
+
             section_widgets[key] = {
                 "frame": card,
                 "top_bar": top_bar,
@@ -4002,6 +4005,7 @@ class LauncherApp:
                 "datalayer_frame": dl_card,
                 "datalayer_badge": dl_badge,
                 "datalayer_buttons": dl_buttons,
+                "datalayer_extra": extra,
             }
             self._simple_cards.append((sec, card))
 
@@ -4067,11 +4071,80 @@ class LauncherApp:
                     "_weather_import_running", "_turbine_import_running", "_terrain_import_running",
                     "_site_import_running", "_element_import_running", "_mapping_import_running",
                     "_cfd_import_running", "_synthesis_import_running", "_offline_export_running",
+                    "_roughness_import_running", "_project_import_running",
+                    "_curtailment_import_running", "_largepark_import_running",
                 )
                 if not any(bool(getattr(self, flag, False)) for flag in running_flags):
                     self._set_datalayer_status(section_key, "未运行", "muted")
 
         button.configure(command=_on_click)
+
+    # 低频数据层入口（板块 key → (方法名, 按钮文案)）：默认折叠进「更多」，点开才显示。
+    # 收进字典而不是 if key == 分支：每张卡片的 if 链保持「一个主入口」的原样语义，
+    # 主入口按钮金样（datalayer_buttons 计数与接线断言）不因加按钮而变。
+    EXTRA_DATALAYER_BUTTONS = {
+        "terrain": (("_simple_roughness_data_layer", "⚡ 粗糙度数据层"),),
+        "project": (("_simple_project_container_data_layer", "⚡ 工程容器"),),
+        "comprehensive": (("_simple_curtailment_data_layer", "⚡ 限功率数据层"),
+                          ("_simple_largepark_data_layer", "⚡ 大风场数据层"),),
+    }
+
+    @staticmethod
+    def _datalayer_toggle_extra(is_open, show, hide):
+        """「更多」折叠状态机（pack/unpack 可注入，测试不起 Tk）。
+
+        返回切换后的展开态；show/hide 由调用方注入（真实界面传 frame.pack/.pack_forget，
+        测试传计数桩），状态与文案的映射在调用点，展开/收起的判断只有这一处。
+        """
+        open_next = not is_open
+        if open_next:
+            show()
+        else:
+            hide()
+        return open_next
+
+    def _build_datalayer_extra_controls(self, section_key, dl_card, dl_actions):
+        """低频数据层入口的折叠区：卡片内追加「更多」切换按钮 + 默认隐藏的按钮框。
+
+        折叠交互（默认收起、不持久化，每次启动都收起）：extra_frame 创建后不 pack
+        （收起态在布局里根本不存在，不是 disabled 假折叠）；点「更多 ▾」pack 到
+        dl_actions 之下并显示本板块的额外按钮，文案变「收起 ▴」，再点 pack_forget 收起。
+        低频按钮不进 datalayer_buttons（主入口按钮计数金样不变），但同样包
+        _wrap_datalayer_button，让板块徽标照常反映执行状态。
+
+        返回 (extra_frame, more_btn)，无额外入口的板块返回 None。
+        """
+        extras = self.EXTRA_DATALAYER_BUTTONS.get(section_key)
+        if not extras:
+            return None
+        extra_frame = tk.Frame(dl_card, bg=dl_card["bg"])
+
+        for method_name, text in extras:
+            btn = wt_theme.create_flat_button(
+                extra_frame, text=text,
+                command=getattr(self, method_name, None),
+                tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=4)
+            btn.pack(side=tk.LEFT, padx=(0, 6))
+            self._wrap_datalayer_button(section_key, btn, method_name)
+
+        state = {"open": False}
+
+        def _show_extra():
+            # 不用 after=dl_actions 定位：它要求参照框必须已被 pack 管理，徒增依赖。
+            # dl_header/dl_actions 在构建时已 pack 且从不 unpack，这里 pack 永远排在
+            # 两者之后（pack_forget 再 pack 也一样），视觉位置稳定。
+            extra_frame.pack(fill=tk.X, anchor="w", pady=(6, 0))
+
+        def _toggle_more():
+            state["open"] = self._datalayer_toggle_extra(
+                state["open"], _show_extra, extra_frame.pack_forget)
+            more_btn.config(text="收起 ▴" if state["open"] else "更多 ▾")
+
+        more_btn = wt_theme.create_flat_button(
+            dl_actions, text="更多 ▾", command=_toggle_more,
+            tone="subtle", font=("Microsoft YaHei UI", 8), padx=9, pady=3)
+        more_btn.pack(side=tk.LEFT, padx=(6, 0))
+        return extra_frame, more_btn
 
     def _simple_update_path_label(self, section_key):
         w = self._simple_section_widgets.get(section_key)
@@ -8241,6 +8314,10 @@ class LauncherApp:
             "_mapping_import_running": "element",
             "_cfd_import_running": "cfd",
             "_synthesis_import_running": "comprehensive",
+            "_roughness_import_running": "terrain",
+            "_project_import_running": "project",
+            "_curtailment_import_running": "comprehensive",
+            "_largepark_import_running": "comprehensive",
         }
         sec = lock_to_sec.get(lock_attr)
         if sec:
@@ -9022,6 +9099,429 @@ class LauncherApp:
 
         self._datalayer_start("_synthesis_import_running", label, work_dir,
                               os.path.join("synthesis_import", site, self._datalayer_stamp()),
+                              _call)
+
+    def _datalayer_ask_int_value(self, label, prompt, default):
+        """整数输入（带默认值，浮点不收）：取消/非法返回 None，调用方一律 return。
+
+        复用 `_datalayer_ask_number` 的「留空用默认」语义，再补一道整数收口：
+        粗糙度的单位/密度/数值信息与工程容器的访问级别都是离散整数枚举，
+        10000.5 这类输入不该被静默截断成 10000。
+        """
+        value = self._datalayer_ask_number(label, prompt, default)
+        if value is None:
+            return None
+        rounded = int(round(value))
+        if abs(value - rounded) > 1e-9:
+            self._datalayer_dlg("showerror", label,
+                                "{} 需要整数，收到 {}".format(prompt, value))
+            return None
+        return rounded
+
+    def _simple_roughness_data_layer(self):
+        """数据层挂载站点粗糙度（模式 B）：mup_roughness_import → EnvironmentData +
+        DataSource(OgcStream) + Case_EnvironmentDatas 三行 → 副本库。
+
+        与站点 GUI 的「粗糙度挂载」（新建建模 15-20 步）并列，不改动原流程文件：
+          · 粗糙度数据来自 Geoserver OGC 流（零 vault/零数据文件写入）；「来源」下拉
+            只决定索引文件怎么给：builtin = 官方内置 ESA2020.txt（source 默认
+            rough:WC10_2020，与官方 ini 配对一致）；file = 自选本地 .txt 索引文件
+            （取基名进 Files 配对），source 仍需用户给出——写者没有「本地粗糙度
+            数据文件」这个概念，本地文件只有索引文件一种；
+          · 同站点已有粗糙度挂载会被拒（exit 6），本入口不给 --replace（换源走 CLI）；
+          · 数值信息与索引文件族不一致默认拒绝，勾选放行才映射 --allow-info-mismatch；
+          · 只写库、不写 vault、不触发计算；只允许 *_verify/_test/_sandbox 副本库。
+        """
+        try:
+            import mup_roughness_import
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", "粗糙度数据层录入",
+                                "mup_roughness_import 不可用：{}".format(exc))
+            return
+        label = "粗糙度数据层录入"
+        if self._datalayer_busy("_roughness_import_running", label):
+            return
+        work_dir = self._datalayer_work_dir(label)
+        if not work_dir:
+            return
+        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_roughness_verify")
+        if not db:
+            return
+        site = self._datalayer_ask_site(label, work_dir)
+        if not site:
+            return
+        case = simpledialog.askstring(
+            label, "工况名（站点下有多个 Case 时必填，留空单工况自动取）：",
+            initialvalue="", parent=getattr(self, "root", None))
+        if case is None:
+            return
+        case = case.strip() or None
+        mode_text = simpledialog.askstring(
+            label, "索引文件来源（builtin=官方内置，默认 ESA2020.txt / file=自选索引文件）：",
+            initialvalue="builtin", parent=getattr(self, "root", None))
+        if mode_text is None:
+            return
+        source_mode = str(mode_text).strip().lower()
+        if source_mode not in ("builtin", "file"):
+            self._datalayer_dlg("showerror", label,
+                                "索引文件来源只接受 builtin 或 file：{!r}".format(mode_text))
+            return
+        source = simpledialog.askstring(
+            label, "粗糙度源（dbo.OgcStream 粗糙度流名，rough:WC10_2020 / "
+                   "ESA10m_2020 写法均可）：",
+            initialvalue="rough:WC10_2020" if source_mode == "builtin" else "",
+            parent=getattr(self, "root", None))
+        if source is None:
+            return
+        source = source.strip()
+        if not source:
+            self._datalayer_dlg("showerror", label,
+                                "粗糙度源不能为空（接口按它解析库内 OGC 流）。")
+            return
+        if source_mode == "builtin":
+            index_file = simpledialog.askstring(
+                label, "索引文件名（dbo.Files.Display_Name）：",
+                initialvalue="ESA2020.txt", parent=getattr(self, "root", None))
+            if index_file is None:
+                return
+            index_file = index_file.strip() or "ESA2020.txt"
+        else:
+            picked = filedialog.askopenfilename(
+                title=label, parent=getattr(self, "root", None),
+                filetypes=[("索引文件", "*.txt"), ("所有文件", "*.*")])
+            if not picked:
+                return
+            index_file = os.path.basename(picked)
+        unit = self._datalayer_ask_int_value(label, "单位（LengthUnit 数值，米=10000）", 10000)
+        if unit is None:
+            return
+        density = self._datalayer_ask_int_value(label, "森林密度（1=低 / 2=中 / 3=高）", 2)
+        if density is None:
+            return
+        info_type = self._datalayer_ask_int_value(label, "数值信息（0..4，Index=3）", 3)
+        if info_type is None:
+            return
+        allow_info_mismatch = self._datalayer_dlg(
+            "askyesno", label,
+            "数值信息与索引文件族不一致时是否放行写入？\n"
+            "默认不放行（对应 CLI --allow-info-mismatch，不勾就是默认口径）。")
+        spec = mup_roughness_import.RoughnessSpec(
+            site=site, source=source, case=case, index_file=index_file,
+            unit=unit, density=density, info_type=info_type,
+            file_order_index=0, use_rasterization=0,
+            allow_info_mismatch=bool(allow_info_mismatch), replace=False)
+        issues = spec.validate()
+        if issues:
+            self._datalayer_dlg(
+                "showerror", label,
+                "输入不合法（exit=2，不会写库）：\n" +
+                "\n".join("{}：{}".format(i.code, i.message) for i in issues))
+            return
+        if not self._datalayer_dlg(
+                "askyesno", label,
+                "将向副本库 {} 挂载站点粗糙度：\n站点 {} / 工况 {}\n"
+                "源 {} / 索引文件 {}\n单位 {} / 森林密度 {} / 数值信息 {}\n"
+                "信息不一致放行 {}\n\n"
+                "红线：粗糙度数据来自 Geoserver OGC 流（零 vault/零文件写入），"
+                "只写库、不触发计算；同站点已有挂载会被拒（exit 6，本入口不提供"
+                " --replace）。\n继续？".format(
+                    db, site, case or "（单工况自动取）", source, index_file,
+                    unit, density, info_type,
+                    "是" if allow_info_mismatch else "否")):
+            return
+
+        def _call(out_dir):
+            return mup_roughness_import.run(spec, db, apply=True, out_dir=out_dir)
+
+        self._datalayer_start("_roughness_import_running", label, work_dir,
+                              os.path.join("roughness_import", site, self._datalayer_stamp()),
+                              _call)
+
+    def _simple_project_container_data_layer(self):
+        """数据层新建工程容器（模式 B）：mup_project_import → dbo.Projects 单行 → 副本库。
+
+        与「新建工程项目」GUI 的工程对话框（Name/AccessLevel/Latitude/Longitude）并列，
+        不改动原流程文件：
+          · 只写 dbo.Projects 一行，不建 Sites/Cases/Configurations——库里两件事互相
+            独立（mup_project_import 的外键全扫结论），站点三表是「数据层录入」
+            站点按钮（mup_site_import）的写面；
+          · 访问级别 0/1/2（枚举成员语义未经 GUI 验证，默认 0 与 Projects.Access
+            列默认约束一致）；
+          · 同名 Projects 行默认拒绝（本入口不给 --replace）；只写库、不写 vault、
+            不触发计算；只允许 *_verify/_test/_sandbox 副本库。
+        """
+        try:
+            import mup_project_import
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", "工程容器数据层录入",
+                                "mup_project_import 不可用：{}".format(exc))
+            return
+        label = "工程容器数据层录入"
+        if self._datalayer_busy("_project_import_running", label):
+            return
+        work_dir = self._datalayer_work_dir(label)
+        if not work_dir:
+            return
+        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_project_verify")
+        if not db:
+            return
+        base = os.path.basename(str(work_dir).rstrip("\\/")).strip()
+        name = simpledialog.askstring(
+            label, "工程名称（dbo.Projects.Name，默认取工程目录基名）：",
+            initialvalue=base, parent=getattr(self, "root", None))
+        if name is None:
+            return
+        name = name.strip() or base
+        if not name:
+            self._datalayer_dlg("showinfo", label,
+                                "无法从工程目录名得到工程名称，请重新填写。")
+            return
+        latitude = self._datalayer_ask_number(label, "纬度（dbo.Projects.Latitude，[-90,90]）",
+                                              0.0)
+        if latitude is None:
+            return
+        longitude = self._datalayer_ask_number(label, "经度（dbo.Projects.Longitude，[-180,180]）",
+                                               0.0)
+        if longitude is None:
+            return
+        access_level = self._datalayer_ask_int_value(
+            label, "访问级别（0=public / 1=group / 2=private）", 0)
+        if access_level is None:
+            return
+        spec = mup_project_import.ProjectSpec(
+            name=name, access_level=access_level,
+            latitude=latitude, longitude=longitude)
+        issues = spec.validate()
+        if issues:
+            self._datalayer_dlg(
+                "showerror", label,
+                "输入不合法（exit=2，不会写库）：\n" +
+                "\n".join("{}：{}".format(i.code, i.message) for i in issues))
+            return
+        if not self._datalayer_dlg(
+                "askyesno", label,
+                "将向副本库 {} 新建工程容器：\n名称 {}\n访问级别 {}（0=public / "
+                "1=group / 2=private，成员语义未经 GUI 验证）\n纬度 {} / 经度 {}\n\n"
+                "红线：只写 dbo.Projects 一行，不建站点/案例/配置（用「数据层录入」"
+                "站点按钮），不写 vault、不触发计算；同名工程会被拒。\n继续？".format(
+                    db, spec.name, spec.access_level, spec.latitude, spec.longitude)):
+            return
+
+        def _call(out_dir):
+            return mup_project_import.run(spec, db, apply=True, out_dir=out_dir)
+
+        self._datalayer_start("_project_import_running", label, work_dir,
+                              os.path.join("project_import", name, self._datalayer_stamp()),
+                              _call)
+
+    def _simple_curtailment_data_layer(self):
+        """数据层写限功率规则（模式 B，综合作用域）：mup_turbine_import.run_curtailment
+        → CurtailmentConstraints + Conditions + OperationModes → 副本库。
+
+        与风机 GUI 的限功率配置并列，不改动原流程文件：
+          · 规则来自 --curtailment-json 同形状的 JSON 文件（analysis / bind_elements /
+            rules[]），文件读入先 json.loads 校验，再进接口；
+          · 两段式：先 apply=False dry-run（只读建计划，不写库），把计划摘要（综合名 /
+            规则数 / 绑定）给用户确认后才 apply=True 写库——比其它按钮多一道人工闸；
+          · 绑定解析、同名冲突、OwnerId 都由接口负责；本入口不给 --danger-write-prod；
+          · 只写库、不写 vault、不触发计算；只允许 *_verify/_test/_sandbox 副本库。
+        """
+        try:
+            import mup_turbine_import
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", "限功率数据层录入",
+                                "mup_turbine_import 不可用：{}".format(exc))
+            return
+        label = "限功率数据层录入"
+        if self._datalayer_busy("_curtailment_import_running", label):
+            return
+        work_dir = self._datalayer_work_dir(label)
+        if not work_dir:
+            return
+        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_curtailment_verify")
+        if not db:
+            return
+        path = filedialog.askopenfilename(
+            title=label, parent=getattr(self, "root", None),
+            filetypes=[("限功率规则 JSON", "*.json"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig") as fh:
+                payload = json.loads(fh.read())
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            self._datalayer_dlg("showerror", label, "规则 JSON 读取/解析失败：{}".format(exc))
+            return
+        if not isinstance(payload, dict):
+            self._datalayer_dlg(
+                "showerror", label,
+                "规则 JSON 顶层必须是对象（analysis / bind_elements / rules[]）。")
+            return
+
+        # 两段式的第一段（dry-run）也走后台线程：计划要连库解析综合与元素，不能卡界面。
+        # 锁贯穿两段：dry-run 失败/用户不写库时在收口处解锁，apply 段由 _datalayer_finish 解锁。
+        setattr(self, "_curtailment_import_running", True)
+        self._append_log("{}：dry-run 开始（未写库）".format(label), tag="system")
+
+        def _dry_worker():
+            from pathlib import Path as _Path
+            out_dir = _Path(os.path.join(work_dir, "04-WT输出", "curtailment_import",
+                                         "dryrun", self._datalayer_stamp()))
+            res = None
+            crash = ""
+            try:
+                res = mup_turbine_import.run_curtailment(payload, db, apply=False,
+                                                         out_dir=out_dir)
+            except Exception as exc:  # noqa: BLE001
+                crash = "异常：{}".format(exc)
+            self.root.after(0, lambda: self._curtailment_dry_done(
+                label, payload, db, work_dir, res, crash))
+
+        threading.Thread(target=_dry_worker, daemon=True).start()
+
+    def _curtailment_dry_done(self, label, payload, db, work_dir, res, crash):
+        """限功率 dry-run 收口（主线程）：失败走 _datalayer_finish；成功给摘要再问是否写库。"""
+        if res is None or not getattr(res, "ok", False):
+            # 失败（含崩溃）与其它按钮的收口同路径：日志 + 弹窗 + 解锁 + 徽标。
+            self._datalayer_finish("_curtailment_import_running", label, res, crash)
+            return
+        plan = (getattr(res, "data", None) or {}).get("plan") or {}
+        rules = plan.get("rules") or []
+        binds = "；".join("{}→{}".format(r.get("name") or "规则{}".format(i + 1),
+                                         r.get("bind_elements") or "all")
+                          for i, r in enumerate(rules[:6]))
+        if len(rules) > 6:
+            binds += " 等 {} 条".format(len(rules))
+        if not self._datalayer_dlg(
+                "askyesno", label,
+                "dry-run 完成（未写库）。计划摘要：\n综合 {}：规则数 {} / 绑定元素 {} / "
+                "join 行数 {}\n绑定：{}\n\n是否把以上规则写入副本库 {}？".format(
+                    payload.get("analysis") or "（payload 未给 analysis）",
+                    plan.get("rule_count"), plan.get("element_count"),
+                    plan.get("join_count"), binds or "（无规则）", db)):
+            setattr(self, "_curtailment_import_running", False)
+            self._append_log("{}：用户在 dry-run 后取消，未写库".format(label), tag="warning")
+            self._set_datalayer_status("comprehensive", "未运行", "muted")
+            return
+        analysis = str(payload.get("analysis") or "curtailment").strip() or "curtailment"
+
+        def _call(out_dir):
+            import mup_turbine_import
+            return mup_turbine_import.run_curtailment(payload, db, apply=True,
+                                                      out_dir=out_dir)
+
+        # 第二段走标准后台线程收尾（日志/徽标/结果弹窗与其它按钮同一路径）。
+        self._datalayer_start("_curtailment_import_running", label, work_dir,
+                              os.path.join("curtailment_import", analysis,
+                                           self._datalayer_stamp()),
+                              _call)
+
+    def _simple_largepark_data_layer(self):
+        """数据层写大风场尾流配置（模式 B）：mup_largepark_import → WRA 大风场对象 +
+        场区多边形文件（DATAFILES\\LARGEPARK）→ 副本库。
+
+        与 MUP GUI 的大风场（LargePark）配置并列，不改动原流程文件：
+          · spec.validate() 有错（含 GeoJSON 结构问题）就拒绝，不调 run；
+          · 场区多边形 GeoJSON 必选；vault-root 是 MUP 用户工作区 local_<用户>_<GUID>
+            （MUP 实际读 Files.Path 的地方），不给时接口从 data_root 候选自行裁决；
+          · 写盘面只有场区多边形一个文件（写前留中断恢复 journal，失败自动回滚）；
+            只写库与这一个文件、不触发计算；只允许 *_verify/_test/_sandbox 副本库。
+        """
+        try:
+            import mup_largepark_import
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", "大风场数据层录入",
+                                "mup_largepark_import 不可用：{}".format(exc))
+            return
+        label = "大风场数据层录入"
+        if self._datalayer_busy("_largepark_import_running", label):
+            return
+        work_dir = self._datalayer_work_dir(label)
+        if not work_dir:
+            return
+        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_largepark_verify")
+        if not db:
+            return
+        analysis = simpledialog.askstring(
+            label, "目标综合（名称/序号/GUID，必填）：",
+            initialvalue="", parent=getattr(self, "root", None))
+        if analysis is None:
+            return
+        analysis = analysis.strip()
+        if not analysis:
+            self._datalayer_dlg("showerror", label, "目标综合不能为空。")
+            return
+        park_name = simpledialog.askstring(
+            label, "场区名称（大风场对象名）：",
+            initialvalue=mup_largepark_import.DEFAULT_PARK_NAME,
+            parent=getattr(self, "root", None))
+        if park_name is None:
+            return
+        park_name = park_name.strip() or mup_largepark_import.DEFAULT_PARK_NAME
+        h_mean = self._datalayer_ask_number(label, "平均轮毂高度 m（--h-mean）", 100.0)
+        if h_mean is None:
+            return
+        d_mean = self._datalayer_ask_number(label, "平均风轮直径 m（--d-mean）", 100.0)
+        if d_mean is None:
+            return
+        z0 = self._datalayer_ask_number(label, "中尺度粗糙度 z0 m（--z0）", 0.05)
+        if z0 is None:
+            return
+        h_start = self._datalayer_ask_number(label, "内边界层起始高度 m（--h-start）", 0.0)
+        if h_start is None:
+            return
+        ibl1 = self._datalayer_ask_number(label, "内边界层增长率 1（--ibl1）", 0.05)
+        if ibl1 is None:
+            return
+        ibl2 = self._datalayer_ask_number(label, "内边界层增长率 2（--ibl2）", 0.3)
+        if ibl2 is None:
+            return
+        polygon = filedialog.askopenfilename(
+            title=label, parent=getattr(self, "root", None),
+            filetypes=[("场区多边形 GeoJSON", "*.json *.geojson"), ("所有文件", "*.*")])
+        if not polygon:
+            self._datalayer_dlg("showinfo", label, "场区多边形 GeoJSON 是必填项。")
+            return
+        vault_root = filedialog.askdirectory(
+            title=label + "：MUP 用户工作区（可取消跳过，留空由接口自行裁决）",
+            parent=getattr(self, "root", None))
+        from pathlib import Path as _Path
+        spec = mup_largepark_import.LargeParkSpec(
+            db=db, analysis=analysis, park_name=park_name,
+            h_mean=h_mean, d_mean=d_mean, z0=z0, h_start=h_start, ibl1=ibl1, ibl2=ibl2,
+            thrust_curve=None, polygon_geojson=_Path(polygon),
+            vault_root=(_Path(vault_root) if vault_root else None))
+        issues = spec.validate()
+        if issues:
+            self._datalayer_dlg(
+                "showerror", label,
+                "输入不合法（不会写库）：\n" +
+                "\n".join("{}：{}".format(i.code, i.message) for i in issues))
+            return
+        if not self._datalayer_dlg(
+                "askyesno", label,
+                "将向副本库 {db} 写大风场尾流配置：\n综合 {analysis} / 场区 {park}\n"
+                "h_mean={h_mean} d_mean={d_mean} z0={z0} h_start={h_start}\n"
+                "ibl1={ibl1} ibl2={ibl2}\n多边形 {polygon}\nvault 根 {vault}\n\n"
+                "红线：只写库与场区多边形文件（写前留中断恢复 journal，失败自动回滚），"
+                "不触发计算、不启动 MUP。\n继续？".format(
+                    db=db, analysis=analysis, park=park_name, h_mean=h_mean,
+                    d_mean=d_mean, z0=z0, h_start=h_start, ibl1=ibl1, ibl2=ibl2,
+                    polygon=polygon, vault=vault_root or "（不给，接口自行裁决）")):
+            return
+
+        def _call(out_dir):
+            import mup_file_journal
+            import mup_largepark_import
+            # 中断恢复 journal 与文件 journal 都落独占产物目录：写库/写盘前先留撤销面。
+            journal = out_dir / "largepark_journal.json"
+            file_journal = mup_file_journal.unique_journal_path(out_dir)
+            return mup_largepark_import.run(spec, dry_run=False, journal_path=journal,
+                                            file_journal=file_journal)
+
+        self._datalayer_start("_largepark_import_running", label, work_dir,
+                              os.path.join("largepark_import", analysis,
+                                           self._datalayer_stamp()),
                               _call)
 
     def _simple_offline_export(self):
