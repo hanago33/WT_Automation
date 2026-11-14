@@ -520,6 +520,7 @@ class TestGuardsAndVerify(unittest.TestCase):
         self.assertEqual(result.code, mw.ImportCode.VERIFY)
         self.assertIn("已自动回滚", result.message)
         self.assertTrue(result.data["rollback"]["ok"])
+        self.assertEqual(result.data["verify_message"], "写后校验不一致")
         rs.assert_any_call("MUPLocalDb_element_verify", "ROLLBACK")
 
     def test_apply_plan_rollback_failure_escalates(self):

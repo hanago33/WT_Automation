@@ -589,6 +589,9 @@ def apply_plan(db: str, plan: ElementPlan) -> mw.ImportResult:
         data = dict(verified.data or {})
         data["rollback"] = {"executed": True, "ok": bool(rb_ok),
                             "output": (rb_out or "")[-2000:], "error": rb_err}
+        # P2-C 负载形状：校验失败原因必须活着出来（与 mapping/cfd 同口径），
+        # 否则负载被回滚结果顶掉后，编排侧只能看到「失败」两个字。
+        data["verify_message"] = verified.message
         if rb_ok:
             return mw.ImportResult(False, mw.ImportCode.VERIFY,
                                    "写后校验失败，已自动回滚", data=data)
