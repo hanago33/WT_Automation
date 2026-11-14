@@ -519,6 +519,61 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 6. `export-result` 是 E2E 报告里的**人工门**：脚本不执行它（全链样例新建站点故意不放
    导出行，Vault 里也没有真实 `.wrp`），验收结论不得把它算作通过。
 
+### 6.1 工程/站点/工况只读回读（P1-7 第一段）
+
+`mup_project_readback.read_project_tree(db, project_name=None, query_rows=None)` 从库
+里**只读**确认「工程 / 站点 / 工况到底是什么」，供 Excel / Launcher / 验收脚本在
+`--apply` 之前或之后结构化核对。模块无 CLI、无写面：全部语句是 SELECT，文本列走
+hex 读通道（synthesis S-P2-3 同款），数值列转 float/int（保留原始值、不做单位换算）。
+
+```python
+import mup_project_readback as pr
+
+res = pr.read_project_tree("MUPLocalDb_project_verify")            # 全库
+res = pr.read_project_tree(db, project_name="PROJ_A")              # 精确名过滤
+if not res.ok:
+    print(res.code, res.message)                                   # DB_GUARD + 原因
+print(res.data["projects"], res.data["sites"])
+```
+
+返回复用 `mup_weather_import.ImportResult`（ok / code / message / data / issues）：
+
+```json
+{
+  "projects": [{"id": "...", "name": "...", "latitude": 0.0, "longitude": 0.0,
+                "created": "...", "modified": "...", "access": 0,
+                "sites": []}],
+  "sites":    [{"id": "...", "name": "...", "center_x": 0.0, "center_y": 0.0,
+                "radius": 0.0,
+                "cases": [{"id": "...", "name": "...", "discriminator": "..."}]}],
+  "orphan_cases": [],
+  "project_site_relation": "none（Sites 无 Project 列/外键，工程与站点在数据层互相独立）",
+  "partial": false
+}
+```
+
+**树形是「工程与站点互相独立」，不是「工程下挂站点」**：取证（`mup_project_import.py`
+模块文档 2026-11-06 生产库只读取证；`mup_context_db.py` 的 join 链同证）表明 Sites 没有
+Project 列、也没有指向 Projects 的外键，数据层唯一真实父子关系是 `Cases.Parent_Id →
+Sites.Id`。因此 `projects[].sites` **恒为空列表**——这不是「该工程下没有站点」，调用方
+必须按 `data["project_site_relation"]` 标记理解；站点与工况是全库清单，工况按真实
+Parent_Id 嵌进 `sites[].cases`，Parent_Id 指向不存在站点的工况如实进 `orphan_cases`。
+
+行为口径：
+
+- `project_name` 只过滤 Projects（字面量与写者查重同走 `mw._sql_text`，匹配行为由服务端
+  排序规则决定）；`sites` / `orphan_cases` 不受过滤影响。不命中返回 `ok=True` 空列表，
+  回读不报 CONFLICT。
+- 查询成功但无行（空库）→ `ok=True`、空列表，不是失败。
+- 任一阶段（宽度探测 / Projects / Sites / Cases）失败 → `ok=False`、`code=DB_GUARD`、
+  message 带阶段与原因，已取得部分留在 `data` 并 `partial=True`；Cases 阶段失败时
+  `sites[].cases` 是 `[]` 形状占位，不代表无工况。
+- Name 经 hex 解码**原样返回**（业务空白、竖线、引号都不动）；Id/Parent_Id 原样保留字符串。
+
+**边界（未验证，需要 GUI 证据）**：本接口只做一次性只读回读。刷新/缓存通道仍未验证——
+GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取证，本模块不声称也不提供 GUI
+刷新能力。
+
 ## 7. 已知边界与坑
 
 | 现象 | 原因 | 处理 |
