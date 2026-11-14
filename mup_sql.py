@@ -26,6 +26,7 @@ __all__ = [
     "is_prod_db",
     "auth_args",
     "subprocess_env",
+    "decode_console",
     "sql_backend",
     "run_sql",
 ]
@@ -198,9 +199,13 @@ def sqlclient_exec_script() -> str:
     return str(script)
 
 
-def _decode_console(data: bytes) -> str:
-    """与 mup_weather_import._decode_console 同一归属边界的解码语义：
-    UTF-8 优先、GB18030 回退（sqlcmd 控制台码页随共享控制台变化）。"""
+def decode_console(data: bytes) -> str:
+    """控制台输出解码（唯一 owner）：UTF-8 优先、GB18030 回退。
+
+    sqlcmd 的控制台输出码页随共享控制台 CP 变化（跑过带 `-f 65001` 的调用后可能变
+    UTF-8，否则 GBK），所以不能只按一种编码解。各调用方（weather/turbine/context）
+    统一委托本函数，不再各自复制。
+    """
     for enc in ("utf-8", "gb18030"):
         try:
             return data.decode(enc)
@@ -238,9 +243,13 @@ def run_sql(db: str, sql: str, timeout: int = 120,
             var_width: Optional[int] = None) -> tuple[bool, str, str]:
     """统一 SQL 执行接口（唯一 owner）：(ok, stdout, stderr)。
 
-    输出契约与 sqlcmd 参数对齐：无表头、去尾随空白、| 分隔、NULL 为空字段；
+    输出契约与 sqlcmd 参数对齐：无表头、去尾随空白、| 分隔；NULL 渲染为字面量
+    `NULL`（sqlcmd 的实际行为，两个后端已对齐；空字符串字段才是空字段）。
     失败时 stderr 含 SQL Server 原始错误，不含密码。
     var_width 仅 sqlcmd 后端有意义（-y 显示宽度）；dotnet 后端无显示宽裁剪，忽略之。
+
+    已知限制：datetime/decimal/float 等非字符串类型的渲染**未逐类型对照**——sqlcmd 与
+    本 .NET 后端可能不同；调用方应继续在 SQL 侧用 CONVERT 成字符串（现有调用方如此）。
 
     配置类错误（后端非法、sqlcmd 缺失、凭据配置非法、脚本缺失）抛 RuntimeError；
     执行类失败（进程异常/超时/退出码非 0）返回 (False, ...)。
@@ -267,6 +276,6 @@ def run_sql(db: str, sql: str, timeout: int = 120,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, "", str(exc)
-    out = _decode_console(proc.stdout).strip()
-    err = _decode_console(proc.stderr).strip()
+    out = decode_console(proc.stdout).strip()
+    err = decode_console(proc.stderr).strip()
     return proc.returncode == 0, out, err

@@ -17,14 +17,12 @@ import json
 import math
 import os
 import re
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import mup_sql
-import mup_weather_import as mw  # 共享读通道解码（_decode_console，UTF-8 优先、GB18030 回退）
 
 __all__ = [
     "ContextDBError",
@@ -71,13 +69,6 @@ class ContextBuild:
 
     def to_dict(self) -> dict:
         return {"context": self.data, "missing": self.missing, "diagnostics": self.diagnostics}
-
-
-def _sqlcmd() -> str:
-    try:
-        return mup_sql.sqlcmd_path()
-    except RuntimeError as exc:
-        raise ContextDBError(str(exc)) from exc
 
 
 def _quote(value: str) -> str:

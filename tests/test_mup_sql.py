@@ -525,3 +525,11 @@ class TestRunSqlOutputContract:
         assert not ok and out == ""
         assert "对象名无效" in err
         assert pwd not in err
+
+
+def test_decode_console_handles_utf8_gbk_and_invalid_bytes():
+    """控制台解码唯一 owner：UTF-8 优先、GB18030 回退，两者都非法时替换兜底不抛。"""
+    text = "版本 (1)"
+    assert mup_sql.decode_console(text.encode("utf-8")) == text
+    assert mup_sql.decode_console(text.encode("gb18030")) == text
+    assert "�" in mup_sql.decode_console(b"\xff\xff\xff")
