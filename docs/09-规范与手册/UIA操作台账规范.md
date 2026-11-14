@@ -97,5 +97,7 @@ python mup_uia_steps.py add --file path/to/step.json --replace # 更新
 
 - `wt_flow_locator.py` / `flow_packages`：完整流程执行，条目可引用其 step 证据；
 - `control_maps/library`：控件扫描库，台账可引用其 automation_id；
-- `mup_readback.py`：只读回读，台账可作为“打开哪个页面”的导航步骤来源；
+- `mup_project_readback.py`：Projects/Sites/Cases 只读回读器（纯 SELECT，不写库）；
+  台账可作为“打开哪个页面”的导航步骤来源，但库内数据核对归它、UI 操作归台账，
+  两者职责不重叠；
 - 本台账：**轻量、语义化、可执行、带前后置条件**的中间层。
