@@ -659,6 +659,84 @@
         "report": "_dispatch/d_batch2/coordinator_closure.md"
       },
       "notes": "对话框内容不在主窗口 UIA 子树里；「取消」按屏幕坐标点(1168,597)关闭，不要点确定。"
+    },
+    {
+      "id": "mup.site.info_expand",
+      "title": "站点编辑器建模页：展开「信息」分组（名称/访问级别/描述）",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "ExpanderWithToolBar_Button_ToggleState",
+        "control_type": "Button",
+        "name": "信息"
+      },
+      "action": {
+        "kind": "click",
+        "button": "left",
+        "clicks": 1
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "present",
+          "selector": {
+            "control_type": "Text",
+            "name": "描述"
+          },
+          "timeout_s": 10
+        }
+      ],
+      "evidence": {
+        "tree": "_dispatch/verification_round6_20261114/site_editor_info_expanded.json",
+        "screenshot": "_dispatch/verification_round6_20261114/site_editor_info_expanded.png",
+        "captured_at": "2026-11-14"
+      },
+      "notes": "无狗副本库实测 2026-11-14（pid 21924, 1.10.1.0）：从 test 站点编辑器建模页单击「信息」分组头成功展开，内容区出现 名称(PART_ContentHost 96,219,465,242)/访问级别(PART_DropDownButton 95,253,466,277)/描述(PART_ContentHost 35,312,465,372)；描述内层控件 class=MBASiteDescriptionView。分组未展开时内容区 vis=False，必须先展开。"
+    },
+    {
+      "id": "mup.site.info_edit_description",
+      "title": "站点编辑器建模页：编辑「描述」字段并保存（无狗被许可拦截）",
+      "status": "blocked",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "control_type": "Pane",
+        "automation_id": "PART_ContentHost",
+        "class_name": "ScrollViewer"
+      },
+      "action": {
+        "kind": "keys",
+        "keys": "任意文本"
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [],
+      "evidence": {
+        "tree": "_dispatch/verification_round6_20261114/site_editor_info_expanded.json",
+        "report": "_dispatch/verification_round6_20261114/bz_report.md",
+        "screenshot": "_dispatch/verification_round6_20261114/after_desc_typed.png",
+        "captured_at": "2026-11-14"
+      },
+      "notes": "无狗副本库实测 2026-11-14（登录页横幅「无效的许可证」，枢纽 GCS/WPA/WFO 卡片带锁）：test 站点（状态=建模/绿点，非计算中）编辑器的 名称/描述 字段不接受任何输入——单击/双击可选中文字（选中高亮可见），但 SendInput 逐键、wrapper type_keys、WM_CHAR PostMessage、剪贴板 Ctrl+V 四种注入全部不落字；同会话同窗口的 主面板全文检索框 与 访问级别 ComboBox 正常接受键盘（demo 过滤成功、ESC 收起下拉）。UIA 树中该字段无 Edit/ValuePattern（描述内层为 Custom class=MBASiteDescriptionView，LegacyIAccessible state=0x0），整个站点编辑器不存在 保存 按钮。结论：无狗时 MUP 把站点数据编辑整体置为只读，保存被许可机制在编辑入口处拦截，而非弹许可对话框。下一次观测需要：有狗或有效许可的环境做对照，确认这些字段正常态是否可编辑、保存入口长什么样。红线：未点击 Attach/Detach License/激活/刷新许可证。"
     }
   ]
 }
