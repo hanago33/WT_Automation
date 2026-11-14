@@ -378,6 +378,59 @@ class TestFormValueTranslation(unittest.TestCase):
                              [Path.cwd()], None, None)[0]
         self.assertNotIn("--allow-unknown-params", argv)
 
+    def test_turbulence_model_enum_normalised_to_canonical_spelling(self):
+        """KL/KEPs/keps 都是同一语义：写库前统一成 KL/KEPS（_collect_overrides 一处）。"""
+        for raw, canon in (("KL", "KL"), ("keps", "KEPS"), ("KEPs", "KEPS")):
+            args = argparse.Namespace(turbulence_model=raw, sets=[])
+            self.assertEqual(cf._collect_overrides(args),
+                             {"DAS_TurbulenceModel_Type": canon})
+
+    def test_turbulence_model_kl_and_keps_pass_validation(self):
+        # 生产库 dbo.Parameters 实测只有 KL；KEPS 无生产样本，白名单按界面语义。
+        res = plan_for(site="test", directions=[22],
+                       overrides={"DAS_TurbulenceModel_Type": "KEPS"})
+        self.assertTrue(res.ok, res.message)
+        res = plan_for(site="test", directions=[22],
+                       overrides={"DAS_TurbulenceModel_Type": "KL"})
+        self.assertTrue(res.ok, res.message)
+
+    def test_turbulence_model_outside_enum_is_input_error(self):
+        res = plan_for(site="test", directions=[22],
+                       overrides={"DAS_TurbulenceModel_Type": "foo"})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        self.assertTrue(any("KL / KEPS" in issue.message for issue in res.issues),
+                        res.issues)
+
+    def test_allow_unknown_enum_opts_in_and_notes(self):
+        """--allow-unknown-enum 逃生口：集合外值照写，plan note 记「不在已知枚举集合」。"""
+        res = plan_for(site="test", directions=[22],
+                       overrides={"DAS_TurbulenceModel_Type": "foo"},
+                       allow_unknown_enum=True)
+        self.assertTrue(res.ok, res.message)
+        notes = (res.data.get("plan") or {}).get("notes", [])
+        self.assertTrue(any("不在已知枚举集合" in note for note in notes), notes)
+
+    def test_cli_flag_allow_unknown_enum_reaches_spec(self):
+        parser = cf._build_parser()
+        args = parser.parse_args(["--site", "test", "--db", COPY_DB,
+                                  "--allow-unknown-enum"])
+        self.assertTrue(args.allow_unknown_enum)
+        self.assertFalse(parser.parse_args(["--site", "test", "--db", COPY_DB])
+                         .allow_unknown_enum)
+
+    def test_excel_column_forwards_allow_unknown_enum(self):
+        import mup_excel_build as eb
+        row = {"site": "test", "directions": "22", "turbulence-model": "foo",
+               "allow-unknown-enum": True, "_row": 2}
+        argv = eb.build_argv("cfd", [row], COPY_DB, False, "test",
+                             [Path.cwd()], None, None)[0]
+        self.assertIn("--allow-unknown-enum", argv)
+        row["allow-unknown-enum"] = False
+        argv = eb.build_argv("cfd", [row], COPY_DB, False, "test",
+                             [Path.cwd()], None, None)[0]
+        self.assertNotIn("--allow-unknown-enum", argv)
+
 
 class TestPlanShape(unittest.TestCase):
     def test_directions_come_from_climatology_and_stability_from_the_form_default(self):

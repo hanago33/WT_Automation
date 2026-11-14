@@ -420,6 +420,11 @@ class CfdSpec:
     # 内。集合外的键会写进 blob，但 MUP 未必读取（此前只记 note），属于「看起来成功、
     # 实际没生效」的 P0 型静默失败 ⇒ 默认拒绝；显式加 --allow-unknown-params 才写。
     allow_unknown_params: bool = False
+    # 2026-11-15：--turbulence-model / --set DAS_TurbulenceModel_Type 只收 KL/KEPS
+    # （大小写不敏感，见 _TURBULENCE_MODEL_ENUM）。生产库 dbo.Parameters 实测只有
+    # KL=KL；KEPS 的库内拼写无生产样本，白名单按界面语义（UI 下拉 KL / KEPs）。
+    # 集合外值默认 fail-closed；--allow-unknown-enum 逃生口打开时原样照写并记 note。
+    allow_unknown_enum: bool = False
     template_cfd_id: str = ""
     require_mapping: bool = True
     require_environment: bool = True
@@ -469,6 +474,8 @@ class CfdSpec:
                 issues.extend(_convergence_threshold_issues(value))
             elif key in INTEGER_SNAPSHOT_KEYS:
                 issues.extend(_positive_int_issues(key, value))
+            elif key == "DAS_TurbulenceModel_Type" and not self.allow_unknown_enum:
+                issues.extend(_turbulence_model_issues(value))
         return issues
 
 
@@ -500,6 +507,22 @@ def _positive_int_issues(key: str, value: object) -> list[mw.ImportIssue]:
     if not _POSITIVE_INT_RE.fullmatch(str(value).strip()):
         return [mw.ImportIssue(mw.ImportCode.INPUT,
                                "%s 需要是正整数: %s" % (key, value))]
+    return []
+
+
+# 湍流模型枚举白名单：写库口径 KL/KEPS（规范化在 _collect_overrides 一处做）。
+# 生产库 dbo.Parameters 实测只有 DAS_TurbulenceModel_Type=KL；KEPS 无生产样本，
+# 集合按界面语义（UI 下拉 KL / KEPs）划定。
+_TURBULENCE_MODEL_ENUM = ("KL", "KEPS")
+
+
+def _turbulence_model_issues(value: object) -> list[mw.ImportIssue]:
+    """湍流模型只收 KL/KEPS（大小写不敏感）；集合外值 fail-closed。"""
+    if str(value).strip().upper() not in _TURBULENCE_MODEL_ENUM:
+        return [mw.ImportIssue(
+            mw.ImportCode.INPUT,
+            "DAS_TurbulenceModel_Type=%s 不在湍流模型枚举白名单，允许 KL / KEPS"
+            "（确认要写集合外值才加 --allow-unknown-enum）" % value)]
     return []
 
 
@@ -1154,6 +1177,12 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
         return res
     lit = mw._sql_literal
     notes: list[str] = []
+    if spec.allow_unknown_enum and str(
+            (spec.overrides or {}).get("DAS_TurbulenceModel_Type", "")).strip().upper() \
+            not in _TURBULENCE_MODEL_ENUM:
+        notes.append("DAS_TurbulenceModel_Type=%s 不在已知枚举集合（KL/KEPS），"
+                     "因 --allow-unknown-enum 照写"
+                     % spec.overrides.get("DAS_TurbulenceModel_Type"))
     try:
         env_rows = mw._query_rows(
             db, "SELECT e.Discriminator FROM dbo.Case_EnvironmentDatas ce "
@@ -1757,6 +1786,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="明确接受 Atlas 三行组的未验证写入（本库无 Atlas 金样可对照）")
     p.add_argument("--allow-unknown-params", dest="allow_unknown_params", action="store_true",
                    help="允许 --set 写金样键集合之外的参数键（MUP 未必读取；默认拒绝）")
+    p.add_argument("--allow-unknown-enum", dest="allow_unknown_enum", action="store_true",
+                   help="允许 --turbulence-model/--set 写 KL/KEPS 枚举白名单之外的湍流模型值"
+                        "（照写并在 plan note 记「不在已知枚举集合」；默认拒绝）")
     p.add_argument("--atlas-nb-micro-x", type=int, default=0)
     p.add_argument("--atlas-nb-micro-y", type=int, default=0)
     p.add_argument("--template-cfd", default="", help="指定作为参数快照模板的 CFD 行 Id")
@@ -1800,6 +1832,14 @@ def _collect_overrides(args: argparse.Namespace) -> dict[str, str]:
         if not sep:
             raise ValueError("--set 需要 KEY=VALUE 形式: " + str(item))
         overrides[head.strip()] = tail.strip()
+    # 湍流模型写库口径的规范化只在这一处做（--turbulence-model 与 --set 两条通道
+    # 共同收敛）：KL/KEPs/keps 等写法统一成 KL/KEPS，避免同一语义多种写法进库。
+    # 集合外值原样保留，由 CfdSpec.validate fail-closed（--allow-unknown-enum
+    # 逃生口打开时照写并在 plan note 记「不在已知枚举集合」）。
+    if "DAS_TurbulenceModel_Type" in overrides:
+        canon = str(overrides["DAS_TurbulenceModel_Type"]).strip().upper()
+        if canon in _TURBULENCE_MODEL_ENUM:
+            overrides["DAS_TurbulenceModel_Type"] = canon
     return overrides
 
 
@@ -1825,6 +1865,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         climatology=args.climatology, overrides=overrides, atlas=bool(args.atlas),
         allow_unverified_atlas=bool(args.allow_unverified_atlas),
         allow_unknown_params=bool(args.allow_unknown_params),
+        allow_unknown_enum=bool(args.allow_unknown_enum),
         atlas_nb_micro_x=args.atlas_nb_micro_x, atlas_nb_micro_y=args.atlas_nb_micro_y,
         template_cfd_id=args.template_cfd, require_mapping=not args.allow_no_mapping,
         require_environment=not args.allow_missing_environment,
