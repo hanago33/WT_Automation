@@ -66,9 +66,15 @@ __all__ = [
     "ImportResult",
     "TurbineSpec",
     "CurvePoint",
+    "CurveSet",
     "WindTurbineFile",
     "DerivedDesign",
+    "CurveInput",
+    "PlannedCurve",
+    "CurveSource",
     "WritePlan",
+    "dense_duplicates",
+    "load_curve_sources",
     "parse_wtg",
     "derive_design",
     "description_prefix",
@@ -91,6 +97,7 @@ DISC_NOISE_COLL = "MTDWindTurbineTypeNoiseCurveCollection"
 DISC_POWER_CURVE = "MUPWindTurbineTypeAirDensityTurbulenceIntensityCurve"
 DISC_THRUST_CURVE = "MUPWindTurbineTypeAirDensityCurve"
 TI_UNSET_SENTINEL = -100.0  # WTTypeCurve.TurbulenceIntensity 哨兵 = 未指定
+DEFAULT_AIR_DENSITY = 1.225  # 曲线密度缺省（手册 en p.25：功率曲线基准密度 1.225 kg/m³）
 
 # WTTypeCertification 默认 = GUI 向导 IEC 61400-1 Class I（金样 0fd1fbf1 实测）。
 CERT_DEFAULTS = {
@@ -205,14 +212,39 @@ class CurvePoint:
 
 
 @dataclass
+class CurveSet:
+    """一个空气密度下的「功率+推力」成对数据 = .wtg 的一张 PerformanceTable（P1-11）。"""
+    air_density: Optional[float] = None
+    points: list[CurvePoint] = field(default_factory=list)
+
+    def effective_density(self) -> float:
+        """密度缺省按既有单表口径取 1.225（缺失不报错，显式非正数才拒）。"""
+        return float(self.air_density if self.air_density is not None else DEFAULT_AIR_DENSITY)
+
+    def to_meta(self) -> dict:
+        return {"air_density": self.air_density, "points": len(self.points)}
+
+
+@dataclass
 class WindTurbineFile:
     path: Path
     description: str = ""
     manufacturer: str = ""
     rotor_diameter: Optional[float] = None
     suggested_heights: list[float] = field(default_factory=list)
+    # air_density / points 是**第一套**曲线（单表时的全部）；多表时 curves 才有全量。
+    # 保留这两个字段是为了不炸既有调用方（GUI 预览、测试、plan.json 老形状）。
     air_density: Optional[float] = None
     points: list[CurvePoint] = field(default_factory=list)
+    curves: list[CurveSet] = field(default_factory=list)
+
+    def sets(self) -> list[CurveSet]:
+        """全量曲线套（多表）；老调用方只填了 points 时退化成单套。"""
+        if self.curves:
+            return list(self.curves)
+        if self.points:
+            return [CurveSet(air_density=self.air_density, points=list(self.points))]
+        return []
 
     def to_meta(self) -> dict:
         return {
@@ -223,6 +255,7 @@ class WindTurbineFile:
             "suggested_heights": list(self.suggested_heights),
             "air_density": self.air_density,
             "points": len(self.points),
+            "curves": [c.to_meta() for c in self.sets()],
         }
 
 
@@ -245,6 +278,36 @@ class DerivedDesign:
 
 
 @dataclass
+class PlannedCurve:
+    """一条待写曲线：一个空气密度 + 功率/推力两条 WTTypeCurve 行（P1-11）。"""
+    air_density: float
+    version: str
+    power_curve_id: str
+    thrust_curve_id: str
+    power_blob: bytes
+    thrust_blob: bytes
+
+    def to_dict(self) -> dict:
+        return {
+            "air_density": self.air_density,
+            "version": self.version,
+            "power_curve_id": self.power_curve_id,
+            "thrust_curve_id": self.thrust_curve_id,
+            "power_blob_len": len(self.power_blob),
+            "thrust_blob_len": len(self.thrust_blob),
+        }
+
+
+@dataclass
+class CurveInput:
+    """计划输入：一条曲线要写的密度 / Version 文本 / 两条已重建的 blob。"""
+    air_density: float
+    version: str
+    power_blob: bytes
+    thrust_blob: bytes
+
+
+@dataclass
 class WritePlan:
     spec: TurbineSpec
     wtg: WindTurbineFile
@@ -260,14 +323,33 @@ class WritePlan:
     thrust_coll_id: str
     noise_freq_coll_id: str
     noise_ws_coll_id: str
-    power_curve_id: str
-    thrust_curve_id: str
-    power_blob: bytes
-    thrust_blob: bytes
+    # P1-11：一个机型的一个集合装 N 条曲线，N>=1（单表 = 1 条，形状与旧版一致）。
+    curves: list[PlannedCurve]
     owner_id: str
     sql: str = ""
     rollback_sql: str = ""
     not_persisted: dict[str, Any] = field(default_factory=dict)
+
+    # --- 单表兼容视图（老调用方读单数属性；多表时 = 第一套）-------------------
+    @property
+    def power_curve_id(self) -> str:
+        return self.curves[0].power_curve_id
+
+    @property
+    def thrust_curve_id(self) -> str:
+        return self.curves[0].thrust_curve_id
+
+    @property
+    def power_blob(self) -> bytes:
+        return self.curves[0].power_blob
+
+    @property
+    def thrust_blob(self) -> bytes:
+        return self.curves[0].thrust_blob
+
+    @property
+    def curve_count(self) -> int:
+        return len(self.curves)
 
     def to_dict(self) -> dict:
         return {
@@ -288,6 +370,8 @@ class WritePlan:
             "air_density": self.air_density,
             "power_blob_len": len(self.power_blob),
             "thrust_blob_len": len(self.thrust_blob),
+            "curve_count": self.curve_count,
+            "curves": [c.to_dict() for c in self.curves],
             "wtg": self.wtg.to_meta(),
             "not_persisted": dict(self.not_persisted),
         }
@@ -365,13 +449,43 @@ def apply_ok(db: str) -> bool:
 
 
 # --- .wtg 解析（Python 是唯一解析方；PS 只做 .NET 序列化）--------------------
-def parse_wtg(path: Path) -> ImportResult:
-    """解析 Windographer .wtg：根属性 + PerformanceTable DataPoint。
+def dense_duplicates(curves: list["CurveSet"]) -> list[tuple[float, int]]:
+    """同一批曲线里重复出现的空气密度 -> [(密度, 出现次数)]（升序）。
 
-    依据侦查：曲线数据点在 `//DataPoint`（WindSpeed/PowerOutput/ThrustCoEfficient），
+    厂商口径：同密度多套曲线**不支持**——手册 en p.71 第 1.19.6 节原文
+    "It is not possible to import multiple power/thrust curves for the same air density."
+    DB 层没有唯一约束（写入不会被拦），所以必须在写者这层 fail-closed。
+    """
+    counts: dict[float, int] = {}
+    for curve in curves:
+        rho = curve.effective_density()
+        counts[rho] = counts.get(rho, 0) + 1
+    return [(rho, n) for rho, n in sorted(counts.items()) if n > 1]
+
+
+def _density_conflict_result(duplicates: list[tuple[float, int]],
+                             source: str = ".wtg") -> ImportResult:
+    detail = "、".join("{} 出现 {} 次".format(rho, n) for rho, n in duplicates)
+    return ImportResult(
+        False, ImportCode.INPUT,
+        "{} 同空气密度重复：{}。同一密度多套曲线厂商口径不支持"
+        "（手册第 1.19.6 节：It is not possible to import multiple power/thrust curves "
+        "for the same air density.）；请每个空气密度只保留一套功率+推力曲线"
+        .format(source, detail),
+        data={"duplicates": [{"air_density": rho, "count": n} for rho, n in duplicates]})
+
+
+def parse_wtg(path: Path) -> ImportResult:
+    """解析 Windographer .wtg：根属性 + 每张 PerformanceTable 的 DataPoint。
+
+    依据侦查：曲线数据点在 //DataPoint（WindSpeed/PowerOutput/ThrustCoEfficient），
     AirDensity 在 PerformanceTable，RotorDiameter 在根节点。
-    多张 PerformanceTable / 同一表内多张 DataTable 直接 INPUT 拒绝
-    （P1-11：当前只支持一套曲线一个密度，不静默截取）。
+
+    P1-11（2026-11-14）形状：
+      · 一张 PerformanceTable = 一个空气密度下「功率+推力」成对的一套数据；
+        根下允许 N>=1 张 -> N 套曲线（背后是同一 collection 的 N 行，靠 AirDensity 区分）。
+      · 同一张表内多张 DataTable 仍拒绝（同密度多套曲线，厂商口径不支持）。
+      · 同密度重复仍拒绝（多张表撞同一 AirDensity，同样撞手册 p.71 口径）。
     """
     path = Path(path)
     if not path.is_file():
@@ -398,49 +512,67 @@ def parse_wtg(path: Path) -> ImportResult:
             pass
 
     tables = root.findall("./PerformanceTable")
-    if len(tables) > 1:
-        # P1-11：多套曲线/密度不给静默截取——只取第一张会让其余密度被无声丢弃。
-        return ImportResult(
-            False, ImportCode.INPUT,
-            ".wtg 含 {} 张 PerformanceTable（多套曲线/密度）。当前只支持一套："
-            "请拆成多次导入（每次一个 .wtg、一个空气密度），或先确认业务需求".format(len(tables)))
-    table = tables[0] if tables else None
-    if table is None:
+    if not tables:
         return ImportResult(False, ImportCode.INPUT, ".wtg 缺少 PerformanceTable（无曲线可导入）")
-    data_tables = table.findall("./DataTable")
-    if len(data_tables) > 1:
-        return ImportResult(
-            False, ImportCode.INPUT,
-            "PerformanceTable 含 {} 张 DataTable（同一密度下多套曲线数据）。当前只支持一套："
-            "请拆成多次导入，或先确认业务需求".format(len(data_tables)))
-    if not data_tables:
-        # 旧路径 DataTable 缺失时 findall 返回空表、由下方「无 DataPoint」兜底；
-        # 现在要取 data_tables[0]，必须先把这一边界显式化，否则 IndexError 越过 Result。
-        return ImportResult(
-            False, ImportCode.INPUT, "PerformanceTable 内没有 DataTable（无曲线可导入）")
-    if table.get("AirDensity"):
-        try:
-            wtg.air_density = float(table.get("AirDensity"))
-        except ValueError:
-            return ImportResult(False, ImportCode.INPUT, "PerformanceTable@AirDensity 不是数值")
 
-    for idx, dp in enumerate(data_tables[0].findall("./DataPoint")):
-        try:
-            wtg.points.append(CurvePoint(
-                wind_speed=float(dp.get("WindSpeed")),
-                power_kw=float(dp.get("PowerOutput")),
-                thrust_ct=float(dp.get("ThrustCoEfficient")),
-            ))
-        except (TypeError, ValueError):
+    for t_idx, table in enumerate(tables):
+        multi = len(tables) > 1
+        label = "第 {} 张 PerformanceTable".format(t_idx + 1) if multi else "PerformanceTable"
+        data_tables = table.findall("./DataTable")
+        if len(data_tables) > 1:
+            # 同密度多套曲线：厂商口径不支持（手册 1.19.6），不静默合并/截取。
             return ImportResult(
                 False, ImportCode.INPUT,
-                f"第 {idx + 1} 个 DataPoint 的 WindSpeed/PowerOutput/ThrustCoEfficient 缺失或不是数值")
-    if not wtg.points:
-        return ImportResult(False, ImportCode.INPUT, ".wtg 无 DataPoint（NoCurvesInFile）")
+                "{} 含 {} 张 DataTable（同一密度下多套曲线数据）。当前只支持一套："
+                "请拆成多次导入，或先确认业务需求".format(label, len(data_tables)))
+        if not data_tables:
+            # DataTable 缺失时 findall 返回空表，必须显式化，否则 IndexError 越过 Result。
+            return ImportResult(
+                False, ImportCode.INPUT, "{} 内没有 DataTable（无曲线可导入）".format(label))
+        density: Optional[float] = None
+        if table.get("AirDensity"):
+            try:
+                density = float(table.get("AirDensity"))
+            except ValueError:
+                return ImportResult(False, ImportCode.INPUT,
+                                    "{}@AirDensity 不是数值".format(label))
+        points: list[CurvePoint] = []
+        for idx, dp in enumerate(data_tables[0].findall("./DataPoint")):
+            try:
+                points.append(CurvePoint(
+                    wind_speed=float(dp.get("WindSpeed")),
+                    power_kw=float(dp.get("PowerOutput")),
+                    thrust_ct=float(dp.get("ThrustCoEfficient")),
+                ))
+            except (TypeError, ValueError):
+                suffix = "（{}）".format(label) if multi else ""
+                return ImportResult(
+                    False, ImportCode.INPUT,
+                    f"第 {idx + 1} 个 DataPoint 的 WindSpeed/PowerOutput/ThrustCoEfficient 缺失或不是数值{suffix}")
+        if not points:
+            return ImportResult(
+                False, ImportCode.INPUT,
+                "{} 无 DataPoint（NoCurvesInFile）".format(label) if multi
+                else ".wtg 无 DataPoint（NoCurvesInFile）")
+        wtg.curves.append(CurveSet(air_density=density, points=points))
+
+    duplicates = dense_duplicates(wtg.curves)
+    if duplicates:
+        return _density_conflict_result(duplicates)
+
+    # 单表形状：第一套即全部（老调用方读 points / air_density）。
+    first = wtg.curves[0]
+    wtg.air_density, wtg.points = first.air_density, first.points
     return ImportResult(True, ImportCode.OK, ".wtg 解析完成",
                         data={"wtg_meta": wtg.to_meta(),
                               "points": [{"wind_speed": p.wind_speed, "power_kw": p.power_kw,
-                                          "thrust_ct": p.thrust_ct} for p in wtg.points]})
+                                          "thrust_ct": p.thrust_ct} for p in wtg.points],
+                              "curves": [{"air_density": c.air_density,
+                                          "points": [{"wind_speed": p.wind_speed,
+                                                      "power_kw": p.power_kw,
+                                                      "thrust_ct": p.thrust_ct}
+                                                     for p in c.points]}
+                                         for c in wtg.curves]})
 
 
 def derive_design(points: list[CurvePoint]) -> DerivedDesign:
@@ -639,13 +771,40 @@ def build_blobs(points: list[CurvePoint], work_dir: Path, lcid: int = DEFAULT_LO
 
 # --- 计划与写入 -------------------------------------------------------------
 def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
-               power_blob: bytes, thrust_blob: bytes, db: str,
+               power_blob: bytes = b"", thrust_blob: bytes = b"", db: str = "",
                owner_id: Optional[str] = None,
-               air_density: Optional[float] = None) -> ImportResult:
+               air_density: Optional[float] = None,
+               curves: Optional[list[CurveInput]] = None) -> ImportResult:
+    """生成落库计划。
+
+    P1-11（2026-11-14）：`curves` 给出时按 N 条曲线写——每条曲线（一个 AirDensity）两根
+    WTTypeCurve 行（功率+推力），全部写进**同一个** power/thrust collection；集合、WTType、
+    WTTypeVersion 的行数不随 N 变（一个机型挂一个集合，靠密度区分曲线）。
+    `power_blob/thrust_blob/air_density` 保留给单表旧签名：curves 缺省时由它们 +
+    spec.version_name 组成一套，计划形状与改动前逐字一致。
+    """
     issues = spec.validate()
     if issues:
         return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
-    rho = float(air_density if air_density is not None else (wtg.air_density or 1.225))
+
+    if curves is None:
+        rho = float(air_density if air_density is not None
+                    else (wtg.air_density or DEFAULT_AIR_DENSITY))
+        curves = [CurveInput(air_density=rho, version=spec.version_name,
+                             power_blob=power_blob, thrust_blob=thrust_blob)]
+    if not curves:
+        return ImportResult(False, ImportCode.INPUT, "没有曲线可写（curves 为空）")
+    for curve in curves:
+        if float(curve.air_density) <= 0:
+            return ImportResult(False, ImportCode.INPUT,
+                                "空气密度必须为正数（{}）".format(curve.air_density))
+        if not curve.power_blob or not curve.thrust_blob:
+            return ImportResult(False, ImportCode.INPUT,
+                                "曲线 blob 为空，拒绝写库（AirDensity={}）".format(curve.air_density))
+    duplicates = dense_duplicates([CurveSet(air_density=c.air_density) for c in curves])
+    if duplicates:
+        return _density_conflict_result(duplicates, source="写入计划")
+    rho = float(curves[0].air_density)
 
     try:
         exists = _query_rows(db, f"SELECT TOP 1 Id FROM dbo.WTType WHERE Name={mw._sql_text(spec.name)};")
@@ -660,8 +819,11 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
 
     ids = {k: str(uuid.uuid4()) for k in (
         "wttype", "design", "cert", "version", "hub", "doc",
-        "power_coll", "thrust_coll", "noise_freq_coll", "noise_ws_coll",
-        "power_curve", "thrust_curve")}
+        "power_coll", "thrust_coll", "noise_freq_coll", "noise_ws_coll")}
+    # 每条曲线两个新 Id；行序 = curves 序（写后校验与回滚都只看集合，不依赖行序）。
+    rows = [{"air_density": float(c.air_density), "version": c.version,
+             "power_curve_id": str(uuid.uuid4()), "thrust_curve_id": str(uuid.uuid4()),
+             "power_blob": c.power_blob, "thrust_blob": c.thrust_blob} for c in curves]
     cert = {k: spec.cert.get(k, v) for k, v in CERT_DEFAULTS.items()}
     design_kw = derived.theoretical_rated_power_kw
 
@@ -704,19 +866,20 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
         f"{_sql_float(design_kw)});")
     # 功率曲线：TI=-100 哨兵（未指定）；推力曲线：TI=NULL（金样一致）。
     # Version 是用户可输中文文本（Excel version-name 列），走 _sql_text。
-    stmts.append(
-        "INSERT INTO dbo.WTTypeCurve (Id,PersistedValues,AirDensity,WTTypeCurveCollection_Id,"
-        "IsRews,Version,Discriminator,TurbulenceIntensity) VALUES ("
-        f"{_sql_literal(ids['power_curve'])},{_sql_hex(power_blob)},{_sql_float(rho)},"
-        f"{_sql_literal(ids['power_coll'])},0,{mw._sql_text(spec.version_name)},"
-        f"{_sql_literal(DISC_POWER_CURVE)},{_sql_float(TI_UNSET_SENTINEL)});")
-    stmts.append(
-        "INSERT INTO dbo.WTTypeCurve (Id,PersistedValues,AirDensity,WTTypeCurveCollection_Id,"
-        "IsRews,Version,Discriminator,TurbulenceIntensity) VALUES ("
-        f"{_sql_literal(ids['thrust_curve'])},{_sql_hex(thrust_blob)},{_sql_float(rho)},"
-        f"{_sql_literal(ids['thrust_coll'])},0,{mw._sql_text(spec.version_name)},"
-        f"{_sql_literal(DISC_THRUST_CURVE)},NULL);")
-    # WTType.Name/TurbineModel/Country/Description/Currency 与 WTTypeVersion.Name 都是
+    # 多密度：N 条曲线写进同一个 collection，Version 文本可以逐条不同（默认同一份）。
+    for row in rows:
+        stmts.append(
+            "INSERT INTO dbo.WTTypeCurve (Id,PersistedValues,AirDensity,WTTypeCurveCollection_Id,"
+            "IsRews,Version,Discriminator,TurbulenceIntensity) VALUES ("
+            f"{_sql_literal(row['power_curve_id'])},{_sql_hex(row['power_blob'])},{_sql_float(row['air_density'])},"
+            f"{_sql_literal(ids['power_coll'])},0,{mw._sql_text(row['version']) },"
+            f"{_sql_literal(DISC_POWER_CURVE)},{_sql_float(TI_UNSET_SENTINEL)});")
+        stmts.append(
+            "INSERT INTO dbo.WTTypeCurve (Id,PersistedValues,AirDensity,WTTypeCurveCollection_Id,"
+            "IsRews,Version,Discriminator,TurbulenceIntensity) VALUES ("
+            f"{_sql_literal(row['thrust_curve_id'])},{_sql_hex(row['thrust_blob'])},{_sql_float(row['air_density'])},"
+            f"{_sql_literal(ids['thrust_coll'])},0,{mw._sql_text(row['version']) },"
+            f"{_sql_literal(DISC_THRUST_CURVE)},NULL);")    # WTType.Name/TurbineModel/Country/Description/Currency 与 WTTypeVersion.Name 都是
     # 用户/Excel 可输中文的文本列（Excel 样例：country=中国、description=Excel 样例机型），
     # 走 _sql_text；GUID/Discriminator 维持 _sql_literal（批次B 收口，判定原则见 mw._sql_text）。
     stmts.append(
@@ -742,18 +905,21 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
         _sql_literal(resolved_owner) + f",0,{_sql_literal(ids['wttype'])});")
 
     sql = "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n" + "\n".join(stmts) + "\nCOMMIT;\n"
+    # 删序 = 子行先于父行：版本 → 主表 → 曲线（按集合，N 条一次覆盖）→ 认证/设计/
+    # 单行集合 → 曲线集合。曲线与 WTType 都引用 collection，故集合必须最后删。
     rollback = (
         "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
         f"DELETE FROM dbo.WTTypeVersion WHERE Id={_sql_literal(ids['version'])};\n"
         f"DELETE FROM dbo.WTType WHERE Id={_sql_literal(ids['wttype'])};\n"
-        f"DELETE FROM dbo.WTTypeCurve WHERE Id IN ({_sql_literal(ids['power_curve'])},{_sql_literal(ids['thrust_curve'])});\n"
+        "DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN ("
+        f"{_sql_literal(ids['power_coll'])},{_sql_literal(ids['thrust_coll'])});\n"
         f"DELETE FROM dbo.WTTypeDesign WHERE Id={_sql_literal(ids['design'])};\n"
         f"DELETE FROM dbo.WTTypeCertification WHERE Id={_sql_literal(ids['cert'])};\n"
         f"DELETE FROM dbo.WTTypeHubCollection WHERE Id={_sql_literal(ids['hub'])};\n"
         f"DELETE FROM dbo.WTTypeDocumentCollection WHERE Id={_sql_literal(ids['doc'])};\n"
-        f"DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN ({_sql_literal(ids['power_coll'])},"
-        f"{_sql_literal(ids['thrust_coll'])},{_sql_literal(ids['noise_freq_coll'])},"
-        f"{_sql_literal(ids['noise_ws_coll'])});\n"
+        "DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN ("
+        f"{_sql_literal(ids['power_coll'])},{_sql_literal(ids['thrust_coll'])},"
+        f"{_sql_literal(ids['noise_freq_coll'])},{_sql_literal(ids['noise_ws_coll'])});\n"
         "COMMIT;\n"
     )
 
@@ -770,16 +936,25 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
         version_id=ids["version"], hub_collection_id=ids["hub"],
         document_collection_id=ids["doc"], power_coll_id=ids["power_coll"],
         thrust_coll_id=ids["thrust_coll"], noise_freq_coll_id=ids["noise_freq_coll"],
-        noise_ws_coll_id=ids["noise_ws_coll"], power_curve_id=ids["power_curve"],
-        thrust_curve_id=ids["thrust_curve"], power_blob=power_blob,
-        thrust_blob=thrust_blob, owner_id=resolved_owner,
+        noise_ws_coll_id=ids["noise_ws_coll"],
+        curves=[PlannedCurve(air_density=row["air_density"], version=row["version"],
+                             power_curve_id=row["power_curve_id"],
+                             thrust_curve_id=row["thrust_curve_id"],
+                             power_blob=row["power_blob"], thrust_blob=row["thrust_blob"])
+                for row in rows],
+        owner_id=resolved_owner,
         sql=sql, rollback_sql=rollback, not_persisted=not_persisted)
     return ImportResult(True, ImportCode.OK, "写入计划已生成",
                         data={"plan": plan.to_dict(), "plan_obj": plan})
 
 
 def _verify(db: str, plan: WritePlan) -> ImportResult:
-    """写后校验：12 行逐表计数 + 两条 blob 逐字节比对（SQL 内二进制等值）。"""
+    """写后校验：各表计数 + **按集合**分别计数 = N + 每条曲线两条 blob 逐字节比对。
+
+    P1-11：曲线行数不再写死 2——N 条曲线 = 每个集合 N 行，blob 比对覆盖 N x 2 条。
+    """
+    curves = plan.curves
+    n = len(curves)
     try:
         rows = _query_rows(
             db,
@@ -791,20 +966,18 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
             "(SELECT COUNT(*) FROM dbo.WTTypeHubCollection WHERE Id=%s),"
             "(SELECT COUNT(*) FROM dbo.WTTypeDocumentCollection WHERE Id=%s),"
             "(SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id IN (%s,%s,%s,%s)),"
-            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN (%s,%s)),"
-            "ISNULL((SELECT DATALENGTH(PersistedValues) FROM dbo.WTTypeCurve WHERE Id=%s),0),"
-            "ISNULL((SELECT DATALENGTH(PersistedValues) FROM dbo.WTTypeCurve WHERE Id=%s),0);"
+            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=%s),"
+            "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=%s);"
             % (_sql_literal(plan.wttype_id), _sql_literal(plan.design_id),
                _sql_literal(plan.cert_id), _sql_literal(plan.version_id),
                _sql_literal(plan.wttype_id), _sql_literal(plan.hub_collection_id),
                _sql_literal(plan.document_collection_id),
                _sql_literal(plan.power_coll_id), _sql_literal(plan.thrust_coll_id),
                _sql_literal(plan.noise_freq_coll_id), _sql_literal(plan.noise_ws_coll_id),
-               _sql_literal(plan.power_coll_id), _sql_literal(plan.thrust_coll_id),
-               _sql_literal(plan.power_curve_id), _sql_literal(plan.thrust_curve_id)))
+               _sql_literal(plan.power_coll_id), _sql_literal(plan.thrust_coll_id)))
         if not rows:
             return ImportResult(False, ImportCode.VERIFY, "写后校验无返回")
-        expected = [1, 1, 1, 1, 1, 1, 4, 2, len(plan.power_blob), len(plan.thrust_blob)]
+        expected = [1, 1, 1, 1, 1, 1, 4, n, n]
         got = [int(v) for v in rows[0]]
         if got != expected:
             return ImportResult(False, ImportCode.VERIFY,
@@ -812,23 +985,30 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
     except Exception as exc:
         return ImportResult(False, ImportCode.VERIFY, f"写后校验查询失败: {exc}")
 
-    # blob 逐字节比对（在 SQL 内以二进制字面量等值判定，绕开 sqlcmd 列宽限制）。
-    try:
-        rows = _query_rows(
-            db,
-            "SELECT "
-            "(SELECT CASE WHEN PersistedValues=%s THEN 1 ELSE 0 END FROM dbo.WTTypeCurve WHERE Id=%s),"
-            "(SELECT CASE WHEN PersistedValues=%s THEN 1 ELSE 0 END FROM dbo.WTTypeCurve WHERE Id=%s);"
-            % (_sql_hex(plan.power_blob), _sql_literal(plan.power_curve_id),
-               _sql_hex(plan.thrust_blob), _sql_literal(plan.thrust_curve_id)))
-        got = [int(v) for v in rows[0]] if rows else [0, 0]
-        if got != [1, 1]:
-            return ImportResult(False, ImportCode.VERIFY,
-                                f"blob 写入比对不一致: power={got[0]} thrust={got[1]}")
-    except Exception as exc:
-        return ImportResult(False, ImportCode.VERIFY, f"blob 写入比对失败: {exc}")
+    # blob 逐字节比对：在 SQL 内以二进制字面量等值判定，绕开 sqlcmd 列宽限制。
+    # 逐条曲线各查一次（N 条 = N 次查询），失败信息点名密度，便于定位是哪一套写歪了。
+    for idx, curve in enumerate(curves, 1):
+        for mode, blob, curve_id in (("功率", curve.power_blob, curve.power_curve_id),
+                                     ("推力", curve.thrust_blob, curve.thrust_curve_id)):
+            try:
+                rows = _query_rows(
+                    db,
+                    "SELECT CASE WHEN PersistedValues=%s THEN 1 ELSE 0 END "
+                    "FROM dbo.WTTypeCurve WHERE Id=%s;"
+                    % (_sql_hex(blob), _sql_literal(curve_id)))
+            except Exception as exc:
+                return ImportResult(False, ImportCode.VERIFY, f"blob 写入比对失败: {exc}")
+            if not rows:
+                return ImportResult(
+                    False, ImportCode.VERIFY,
+                    f"第 {idx}/{n} 条曲线的{mode}行不存在（AirDensity={curve.air_density}）")
+            if int(rows[0][0]) != 1:
+                return ImportResult(
+                    False, ImportCode.VERIFY,
+                    f"blob 写入比对不一致: 第 {idx}/{n} 条曲线（AirDensity={curve.air_density}）{mode}")
     return ImportResult(True, ImportCode.OK, "写后校验通过",
-                        data={"counts": expected})
+                        data={"counts": expected, "curve_count": n,
+                              "densities": [c.air_density for c in curves]})
 
 
 def apply_plan(db: str, plan: WritePlan, allow_prod: bool = False) -> ImportResult:
@@ -865,10 +1045,39 @@ def apply_plan(db: str, plan: WritePlan, allow_prod: bool = False) -> ImportResu
 
 
 # --- 编排 -------------------------------------------------------------------
+@dataclass
+class CurveSource:
+    """一条曲线来源：一个 .wtg（自身可含多张 PerformanceTable）+ 可选密度覆盖 + Version 文本。
+
+    `air_density` 只能覆盖**单表**文件（多表时无从定位是哪一张，走 INPUT）；
+    `version_name` 缺省沿用 spec.version_name（同一机型多套曲线可用同一份文本标签，
+    与 GUI 的 23 条样本一致：Version 全是「版本 (1)」，区分靠 AirDensity）。
+    """
+    wtg: Path
+    air_density: Optional[float] = None
+    version_name: Optional[str] = None
+
+
+def _curve_sets_from_parse(parsed: ImportResult) -> list[CurveSet]:
+    """parse_wtg 的 data["curves"] -> CurveSet 列表（含 points）。"""
+    out: list[CurveSet] = []
+    for raw in parsed.data.get("curves") or []:
+        out.append(CurveSet(air_density=raw.get("air_density"),
+                            points=[CurvePoint(**p) for p in raw.get("points") or []]))
+    return out
+
+
 def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         allow_prod: bool = False, out_dir: Optional[Path] = None,
         golden_power: Optional[Path] = None, golden_thrust: Optional[Path] = None,
-        lcid: int = DEFAULT_LOCALE_LCID, air_density: Optional[float] = None) -> ImportResult:
+        lcid: int = DEFAULT_LOCALE_LCID, air_density: Optional[float] = None,
+        curve_sources: Optional[list[CurveSource]] = None) -> ImportResult:
+    """编排：解析 -> 逐套重建 blob -> 计划 -> (可选) 写库 + 校验。
+
+    `curve_sources` 给出时按来源逐个解析（Excel 同名多行 = 多个来源，每条自带密度/版本，
+    P1-11）；缺省时按 `wtg_path` 单来源走老路径。一个 `WTType` 的 N 套曲线写进同一个
+    collection，靠 AirDensity 区分。
+    """
     if apply and mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
@@ -881,32 +1090,77 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
     if air_density is not None and float(air_density) <= 0:
         return ImportResult(False, ImportCode.INPUT, "空气密度必须为正数")
 
-    parsed = parse_wtg(Path(wtg_path))
-    if not parsed.ok:
-        return parsed
-    meta = parsed.data["wtg_meta"]
-    wtg = WindTurbineFile(
-        path=Path(wtg_path),
-        description=meta["description"], manufacturer=meta["manufacturer"],
-        rotor_diameter=meta["rotor_diameter"], suggested_heights=meta["suggested_heights"],
-        air_density=meta["air_density"],
-        points=[CurvePoint(**p) for p in parsed.data["points"]])
+    sources = list(curve_sources) if curve_sources else [
+        CurveSource(wtg=Path(wtg_path), air_density=air_density)]
+    if not sources:
+        return ImportResult(False, ImportCode.INPUT, "没有曲线来源（curve_sources 为空）")
 
-    derived = derive_design(wtg.points)
-    if derived.cut_out_speed <= derived.cut_in_speed:
-        return ImportResult(False, ImportCode.INPUT,
-                            f"曲线风速区间非法: CutIn={derived.cut_in_speed} >= CutOut={derived.cut_out_speed}")
+    collected: list[tuple[CurveSet, str]] = []
+    first_meta: Optional[dict] = None
+    for source in sources:
+        parsed = parse_wtg(Path(source.wtg))
+        if not parsed.ok:
+            return parsed
+        if first_meta is None:
+            first_meta = parsed.data["wtg_meta"]
+        sets = _curve_sets_from_parse(parsed)
+        if source.air_density is not None:
+            # 密度覆盖只对「一个文件一套曲线」无歧义；多表文件必须让每张表自己带密度。
+            if len(sets) != 1:
+                return ImportResult(
+                    False, ImportCode.INPUT,
+                    "{} 含 {} 张 PerformanceTable：密度覆盖无从定位到某一张，"
+                    "多表时请把空气密度写进各表 AirDensity".format(source.wtg, len(sets)))
+            if float(source.air_density) <= 0:
+                return ImportResult(False, ImportCode.INPUT, "空气密度必须为正数")
+            sets[0].air_density = float(source.air_density)
+        version = str(source.version_name or spec.version_name)
+        for curve in sets:
+            collected.append((curve, version))
+    if not collected:
+        return ImportResult(False, ImportCode.INPUT, "没有曲线可导入（NoCurvesInFile）")
+
+    duplicates = dense_duplicates([curve for curve, _ in collected])
+    if duplicates:
+        return _density_conflict_result(duplicates, source="本次导入")
+
+    for curve, _version in collected:
+        derived_curve = derive_design(curve.points)
+        if derived_curve.cut_out_speed <= derived_curve.cut_in_speed:
+            return ImportResult(
+                False, ImportCode.INPUT,
+                f"曲线风速区间非法（AirDensity={curve.effective_density()}）: "
+                f"CutIn={derived_curve.cut_in_speed} >= CutOut={derived_curve.cut_out_speed}")
+    first_curve = collected[0][0]
+    derived = derive_design(first_curve.points)
 
     work = Path(out_dir or (Path.cwd() / "turbine_import_out"))
     work.mkdir(parents=True, exist_ok=True)
+    inputs: list[CurveInput] = []
+    self_checks: list[dict] = []
+    for idx, (curve, version) in enumerate(collected, 1):
+        # 单套时落点与改动前一致（work/artifacts）；多套各占一个子目录，避免互相覆盖。
+        blob_dir = work if len(collected) == 1 else work / "curve_{:02d}".format(idx)
+        built = build_blobs(curve.points, blob_dir, lcid=lcid,
+                            golden_power=golden_power, golden_thrust=golden_thrust)
+        if not built.ok:
+            return built
+        inputs.append(CurveInput(air_density=curve.effective_density(), version=version,
+                                 power_blob=built.data["power_blob"],
+                                 thrust_blob=built.data["thrust_blob"]))
+        self_checks.append(dict(built.data.get("kv") or {}))
 
-    built = build_blobs(wtg.points, work, lcid=lcid,
-                        golden_power=golden_power, golden_thrust=golden_thrust)
-    if not built.ok:
-        return built
+    assert first_meta is not None
+    wtg = WindTurbineFile(
+        path=Path(first_meta["path"]),
+        description=first_meta["description"], manufacturer=first_meta["manufacturer"],
+        rotor_diameter=first_meta["rotor_diameter"],
+        suggested_heights=first_meta["suggested_heights"],
+        air_density=inputs[0].air_density, points=first_curve.points,
+        curves=[curve for curve, _ in collected])
 
-    planned = build_plan(spec, wtg, derived, built.data["power_blob"], built.data["thrust_blob"],
-                         db, owner_id=spec.owner_id, air_density=air_density)
+    planned = build_plan(spec, wtg, derived, db=db, owner_id=spec.owner_id,
+                         air_density=inputs[0].air_density, curves=inputs)
     if not planned.ok:
         return planned
     plan: WritePlan = planned.data["plan_obj"]
@@ -916,7 +1170,9 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         "wtg": wtg.to_meta(), "derived": derived.to_dict(),
         "air_density": plan.air_density,
         "plan": plan.to_dict(),
-        "self_check": built.data.get("kv", {}),
+        "curves": [{"air_density": curve.air_density, "version": curve.version,
+                    "self_check": kv} for curve, kv in zip(plan.curves, self_checks)],
+        "self_check": self_checks[0],
     }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
     (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
@@ -924,7 +1180,7 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
     if not apply:
         return ImportResult(True, ImportCode.OK, "dry-run 完成（未写库）", data={
             "plan": plan.to_dict(), "derived": derived.to_dict(),
-            "self_check": built.data.get("kv", {}), "out_dir": str(work),
+            "self_check": self_checks[0], "out_dir": str(work),
         })
 
     applied = apply_plan(db, plan, allow_prod=allow_prod)
@@ -934,7 +1190,7 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
             "out_dir": str(work), "verify": applied.data,
         })
     return ImportResult(True, ImportCode.OK, "写入并校验通过", data={
-        "plan": plan.to_dict(), "self_check": built.data.get("kv", {}),
+        "plan": plan.to_dict(), "self_check": self_checks[0],
         "verify": applied.data, "out_dir": str(work),
     })
 
@@ -1471,7 +1727,10 @@ def run_curtailment(payload: dict[str, Any], db: str, apply: bool,
 # --- CLI --------------------------------------------------------------------
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="风机类型导入（模式 B）：.wtg 解析 + blob 重建 + 12 行落库")
-    p.add_argument("--wtg", required=True, help="Windographer .wtg 路径（原文不留存）")
+    p.add_argument("--wtg",
+                   help="Windographer .wtg 路径（原文不留存）；一张 PerformanceTable = "
+                        "一个空气密度的一套功率+推力曲线，根下多张 = 多密度（P1-11）；"
+                        "同一密度重复仍拒绝；与 --curves-json 二选一")
     p.add_argument("--name", required=True, help="风机类型名称（如 WT6250D220-Test）")
     p.add_argument("--model", help="TurbineModel（GUI 为用户输入；默认取 .wtg Description 前缀）")
     p.add_argument("--version-name", required=True, help="曲线版本名（WTTypeVersion.Name，如 Cp0.429）")
@@ -1488,7 +1747,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--turbulence-class", type=int, default=CERT_DEFAULTS["turbulence_class"])
     p.add_argument("--access-level", type=int, default=2, choices=(0, 1, 2),
                    help="0=Public / 1=Group / 2=Private")
-    p.add_argument("--air-density", type=float, help="覆盖 .wtg 的 PerformanceTable@AirDensity")
+    p.add_argument("--air-density", type=float,
+                   help="覆盖 .wtg 的 PerformanceTable@AirDensity（只对单表 .wtg 有效；"
+                        "多表时覆盖无从定位到某一张，直接 INPUT 拒绝）")
+    p.add_argument("--curves-json",
+                   help="多曲线来源 JSON（Excel 同名多行用）：curves 为列表，每项含 "
+                        "wtg / air-density / version-name；每个来源一个 .wtg（可自带多张表）")
     p.add_argument("--locale-lcid", type=int, default=DEFAULT_LOCALE_LCID,
                    help="blob DataSet.Locale LCID（默认 30724=zh，与 GUI SelectedCulture 一致）")
     p.add_argument("--hub-height", type=float, help="轮毂高度（无库级落点，仅记入 plan.json）")
@@ -1572,11 +1836,67 @@ def main_curtailment(argv: Optional[list[str]] = None) -> int:
     return result.exit_code()
 
 
+def load_curve_sources(path: Path) -> ImportResult:
+    """--curves-json -> [CurveSource]（data["curve_sources"]）。
+
+    JSON 形状：{"curves": [{"wtg": path, "air-density": 1.225, "version-name": "标况"}, ...]}
+    （顶层直接是列表也认）。连字符形键与 Excel 列名一致，下划线形也接受。
+    """
+    path = Path(path)
+    if not path.is_file():
+        return ImportResult(False, ImportCode.INPUT, f"曲线来源 JSON 不存在: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return ImportResult(False, ImportCode.INPUT, f"曲线来源 JSON 解析失败: {exc}")
+    items = raw.get("curves") if isinstance(raw, dict) else raw
+    if not isinstance(items, list) or not items:
+        return ImportResult(False, ImportCode.INPUT, "曲线来源 JSON 里没有 curves（列表且非空）")
+    sources: list[CurveSource] = []
+    for idx, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            return ImportResult(False, ImportCode.INPUT, f"第 {idx} 条曲线不是对象")
+        wtg = item.get("wtg") or item.get("wtg-file")
+        if not str(wtg or "").strip():
+            return ImportResult(False, ImportCode.INPUT, f"第 {idx} 条曲线缺 wtg")
+        density = item.get("air-density", item.get("air_density"))
+        if density is not None:
+            try:
+                density = float(density)
+            except (TypeError, ValueError):
+                return ImportResult(False, ImportCode.INPUT,
+                                    f"第 {idx} 条曲线的 air-density 不是数值: {density}")
+            if density <= 0:
+                return ImportResult(False, ImportCode.INPUT,
+                                    f"第 {idx} 条曲线的 air-density 必须为正数: {density}")
+        version = item.get("version-name", item.get("version_name"))
+        sources.append(CurveSource(wtg=Path(str(wtg)), air_density=density,
+                                   version_name=str(version) if version else None))
+    return ImportResult(True, ImportCode.OK, "曲线来源已读取",
+                        data={"curve_sources": sources})
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
     if "--curtailment-json" in args_list:
         return main_curtailment(args_list)
-    args = _build_parser().parse_args(args_list)
+    parser = _build_parser()
+    args = parser.parse_args(args_list)
+    if args.curves_json and args.wtg:
+        parser.error("--wtg 与 --curves-json 只能二选一（多来源走 --curves-json）")
+    sources: Optional[list[CurveSource]] = None
+    if args.curves_json:
+        loaded = load_curve_sources(Path(args.curves_json))
+        if not loaded.ok:
+            if args.json:
+                print(json.dumps(loaded.to_dict(), ensure_ascii=False, indent=2, default=str))
+            else:
+                print("[FAIL] " + loaded.message)
+            return loaded.exit_code()
+        sources = loaded.data["curve_sources"]
+        args.wtg = str(sources[0].wtg)
+    elif not args.wtg:
+        parser.error("--wtg 或 --curves-json 必须给一个")
     if not args.model:
         parsed = parse_wtg(Path(args.wtg))
         args.model = description_prefix(parsed.data["wtg_meta"]["description"]) if parsed.ok else ""
@@ -1597,6 +1917,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         golden_power=Path(args.golden_power) if args.golden_power else None,
         golden_thrust=Path(args.golden_thrust) if args.golden_thrust else None,
         lcid=args.locale_lcid, air_density=args.air_density,
+        curve_sources=sources,
     )
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
