@@ -26,6 +26,7 @@ __all__ = [
     "is_prod_db",
     "auth_args",
     "subprocess_env",
+    "PS_CONNECTION_AUTH_SNIPPET",
     "decode_console",
     "sql_backend",
     "run_sql",
@@ -171,6 +172,17 @@ def subprocess_env() -> dict[str, str]:
     password = _read_password_from_file(pwd_file)
     env["SQLCMDPASSWORD"] = password
     return env
+
+
+# PS 侧连接串认证片段（$cs 已含 "Server=...;Database=...;" 前缀，此处追加认证段）。
+# 未设 MUP_SQL_USER → Integrated Security=True（本机默认行为不变）；
+# 设了 MUP_SQL_USER → User ID/Password 从 $env:MUP_SQL_USER / $env:SQLCMDPASSWORD 拼。
+# 密码只经 subprocess_env() 注入的子进程环境变量，绝不进 Python 字符串、argv 或日志。
+PS_CONNECTION_AUTH_SNIPPET = (
+    "if ($env:MUP_SQL_USER) { "
+    "$cs = $cs + 'User ID=' + $env:MUP_SQL_USER + ';Password=' + $env:SQLCMDPASSWORD + ';' "
+    "} else { $cs = $cs + 'Integrated Security=True;' }"
+)
 
 
 def sql_backend() -> str:

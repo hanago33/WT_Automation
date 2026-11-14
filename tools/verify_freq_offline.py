@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from mup_freq_offline import compute_frequency, serialize_offline_frequency
+import mup_sql
 from mup_tim_convert import parse_tim, DATASENS_WIND_SPEED, DATASENS_WIND_DIRECTION
 
 DEFAULT_SERVER = r"(localdb)\Meteodyn"
@@ -40,7 +41,9 @@ def _read_blobs_from_db(
     safe_height = float(height)
 
     ps_cmd = f"""
-$conn = New-Object System.Data.SqlClient.SqlConnection('Server={safe_server};Database={safe_db};Integrated Security=True;');
+$cs = 'Server={safe_server};Database={safe_db};';
+{mup_sql.PS_CONNECTION_AUTH_SNIPPET}
+$conn = New-Object System.Data.SqlClient.SqlConnection($cs);
 $conn.Open();
 $cmd = $conn.CreateCommand();
 $cmd.CommandText = @"
@@ -78,6 +81,7 @@ $conn.Close();
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=mup_sql.subprocess_env(),
     )
     if res.returncode != 0:
         raise RuntimeError(f"读取数据库失败: {res.stderr.strip() or res.stdout.strip()}")
