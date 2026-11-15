@@ -262,9 +262,14 @@ def _check_dialog(tk, app):
     check("C1 对话框标题含「Excel 全链」",
           "Excel 全链" in (captured.get("title") or ""), repr(captured.get("title")))
     entries = captured.get("entries") or []
-    check("C2 对话框字段数 >= 7（项目/模板/工作簿/库/产物/站点/综合）",
-          len(entries) >= 7, "共 {} 个 Entry".format(len(entries)))
+    check("C2 对话框字段数 >= 8（项目/模板/工作簿/库/产物/vault/站点/综合）",
+          len(entries) >= 8, "共 {} 个 Entry".format(len(entries)))
     joined = " | ".join(entries)
+    # 副本 vault 是 apply 的硬前置（terrain/weather 都要求，且不得指向生产 vault）
+    check("C2b 有副本 vault 字段且默认落在产物目录下",
+          any("excel_chain_" in text and text.rstrip("\\/").endswith("vault")
+              for text in entries),
+          joined[:200])
     check("C3 默认模板指向 samples/e2e_fullchain_sample.xlsx",
           "e2e_fullchain_sample.xlsx" in joined, joined[:200])
     check("C4 默认副本库为 MUPLocalDb_verify",

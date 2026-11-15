@@ -8388,6 +8388,16 @@ class LauncherApp:
                             "excel_chain_{}".format(stamp or cls._excel_chain_stamp()))
 
     @classmethod
+    def _excel_chain_default_vault(cls, out_dir):
+        """默认副本 vault：落在产物目录下的 vault/ 子目录。
+
+        apply 时 terrain（tif）与 weather（mast-txt）都要求 `--vault-root`，且副本库
+        必须配对**副本** vault（不得指向生产 vault，写者 fail-closed）。留空会让这两步
+        在真库上直接失败；默认值给出一个与本项目产物同处的独立目录，用户可改。
+        """
+        return os.path.join(str(out_dir or ""), "vault")
+
+    @classmethod
     def _excel_chain_copy_db_ok(cls, db):
         """副本库白名单（与 _datalayer_ask_copy_db / 写者 apply_ok 同口径）。"""
         text = str(db or "").strip()
@@ -8526,6 +8536,8 @@ class LauncherApp:
         xlsx_entry = _field("工作簿路径（模式 1 生成 / 模式 2 已有）", xlsx_var, _pick_xlsx)
         _field("目标副本库", db_var)
         out_entry = _field("产物目录", out_var, lambda: _pick_dir(out_var))
+        vault_var = tk.StringVar(value=self._excel_chain_default_vault(out_var.get()))
+        _field("副本 vault（apply 必填）", vault_var, lambda: _pick_dir(vault_var))
         _field("站点名覆盖（可空）", site_var)
         _field("综合名覆盖（可空）", synth_var)
 
@@ -8571,6 +8583,7 @@ class LauncherApp:
                 "xlsx": xlsx_var.get().strip(),
                 "db": db,
                 "out_dir": out_var.get().strip(),
+                "vault_root": vault_var.get().strip(),
                 "site_name": site_var.get().strip(),
                 "synthesis_name": synth_var.get().strip(),
                 "apply": bool(apply_var.get()),
@@ -8648,9 +8661,19 @@ class LauncherApp:
 
         out_dir = _Path(params["out_dir"])
         manifest = out_dir / "excel_build_manifest.json"
+        # 副本 vault：apply 时 terrain(tif) 与 weather(mast-txt) 必填，且不得指向生产
+        # vault（写者 fail-closed）。给不出就不传，让写者按自己的口径报错，不伪造路径。
+        vault_root = params.get("vault_root") or ""
+        if vault_root:
+            try:
+                _Path(vault_root).mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                log("[FAIL] 副本 vault 目录不可用：{}（{}）".format(vault_root, exc), "error")
+                return 2, str(manifest)
         try:
             report = mup_excel_build.run_chain(
-                xlsx, params["db"], bool(params.get("apply")), out_dir)
+                xlsx, params["db"], bool(params.get("apply")), out_dir,
+                vault_root=vault_root or None)
         except mup_excel_build.BuildError as exc:
             log("[FAIL] 输入/校验失败：{}".format(exc), "error")
             return 2, str(manifest)
