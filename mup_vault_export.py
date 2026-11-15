@@ -641,7 +641,9 @@ def _default_db_query_cases(site_name, case_name=None, diagnostics=None):
     cmd.extend(auth_args)
     try:
         import subprocess
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env,
+                           # GUI（pythonw）下不弹控制台窗口
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if p.returncode != 0:
             diagnostics["db_error"] = "sqlcmd_exit_nonzero: code=%d, stderr=%s" % (p.returncode, p.stderr.strip())
             return []

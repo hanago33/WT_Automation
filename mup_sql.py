@@ -285,6 +285,9 @@ def run_sql(db: str, sql: str, timeout: int = 120,
             capture_output=True,
             timeout=timeout,
             env=subprocess_env(),
+            # 不弹控制台窗口：GUI（pythonw）下每次 SQL 都会闪一个黑框，
+            # 全链十几步每步多次调用，用户看到的就是「一直在闪」。
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, "", str(exc)

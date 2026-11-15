@@ -215,7 +215,9 @@ def _run_powershell(args: list[str], timeout: int = 600) -> str:
            "-File", str(PCM_SCRIPT)] + args
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_minimal_env(),
-                              cwd=str(PCM_SCRIPT.parent))
+                              cwd=str(PCM_SCRIPT.parent),
+                              # GUI（pythonw）下不弹控制台窗口
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PcmError(f"PCM PowerShell 宿主执行失败: {exc}", mw.ImportCode.UNSUPPORTED) from exc
     try:

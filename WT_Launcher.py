@@ -8666,7 +8666,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         out_var = tk.StringVar(value=self._excel_chain_default_out_dir(work_dir, stamp))
         site_var = tk.StringVar(value="")
         synth_var = tk.StringVar(value="")
-        apply_var = tk.BooleanVar(value=False)
+        # 默认勾选「真正写库」：用户点「Excel 全链 → 开始」的意图就是建站，
+        # 默认跑 dry-run 会让人以为「点了运行却什么都没建」。
+        # 想先看 plan/rollback 演练的，取消勾选即可（下方标签写明区别）。
+        apply_var = tk.BooleanVar(value=True)
 
         row = 0
 
@@ -8745,7 +8748,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         _field("综合名覆盖（可空）", synth_var)
 
         tk.Checkbutton(
-            form, text="apply（真正写库；不勾 = dry-run，只出 plan/rollback）",
+            form, text="apply（勾选 = 真正建站写库｜取消勾选 = 演练，只出 plan/rollback 不写库）",
             variable=apply_var, bg=theme["bg"], fg=theme["text"],
             selectcolor=theme["card"], activebackground=theme["bg"],
             activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),

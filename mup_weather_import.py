@@ -742,7 +742,10 @@ def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
         })
         command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
         try:
-            proc = subprocess.run(command, capture_output=True, timeout=timeout, env=env)
+            proc = subprocess.run(
+                command, capture_output=True, timeout=timeout, env=env,
+                # GUI（pythonw）下不弹控制台窗口，否则全链每一步都会闪黑框
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.TimeoutExpired) as exc:
             return ImportResult(False, ImportCode.COMPUTE, f"C# 宿主执行失败: {exc}")
 
@@ -872,7 +875,10 @@ def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFi
 
         command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
         try:
-            proc = subprocess.run(command, capture_output=True, timeout=timeout, env=env)
+            proc = subprocess.run(
+                command, capture_output=True, timeout=timeout, env=env,
+                # GUI（pythonw）下不弹控制台窗口，否则全链每一步都会闪黑框
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.TimeoutExpired) as exc:
             return ImportResult(False, ImportCode.COMPUTE, f"C# 宿主执行失败: {exc}")
 

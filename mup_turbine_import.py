@@ -728,7 +728,10 @@ def build_blobs(points: list[CurvePoint], work_dir: Path, lcid: int = DEFAULT_LO
     })
     command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
     try:
-        proc = subprocess.run(command, capture_output=True, timeout=timeout, env=env)
+        proc = subprocess.run(
+            command, capture_output=True, timeout=timeout, env=env,
+            # GUI（pythonw）下不弹控制台窗口，否则全链每一步都会闪黑框
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return ImportResult(False, ImportCode.COMPUTE, f"PowerShell 序列化宿主执行失败: {exc}")
 

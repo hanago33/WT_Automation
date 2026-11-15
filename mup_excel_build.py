@@ -1813,6 +1813,16 @@ def _n_prefix_literals(sql: str) -> str:
     return _NON_ASCII_LITERAL.sub(lambda m: "N" + m.group(0), sql)
 
 
+def _no_window_flag() -> int:
+    """子进程不弹控制台窗口。
+
+    GUI 启动时（pythonw，无控制台）每个接口调用都会弹一个黑框，一闪就消失；
+    全链十几步 + 每步的 sqlcmd/PowerShell 子进程会让用户看到「一直在闪」。
+    这只影响窗口可见性，不改子进程行为或输出。
+    """
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def _run_interface(script: str, argv: list[str], work_dir: Path,
                    runner: Optional[Callable] = None) -> dict:
     """调一个接口 CLI（--json 出口），返回 {exit_code, ok, message, issues, raw}。
@@ -1824,8 +1834,16 @@ def _run_interface(script: str, argv: list[str], work_dir: Path,
     if runner is not None:
         return runner(script, command, work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    completed = subprocess.run(command, capture_output=True, cwd=str(BASE_DIR),
-                               timeout=1800, check=False)
+    # 子进程必须按 UTF-8 输出：接口的 --json 出口含中文（失败原因、站点名），而
+    # Windows 控制台默认码页是 GBK。下面按 UTF-8 解码，两侧口径必须一致。
+    # 不能只靠开发机 shell 里已有的 PYTHONUTF8=1 —— GUI 从资源管理器启动时没有它，
+    # 实测会拿到 GBK 字节当 UTF-8 解 → 「接口退出码 2: ???：Night」这种乱码。
+    child_env = os.environ.copy()
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    child_env["PYTHONUTF8"] = "1"
+    completed = subprocess.run(
+        command, capture_output=True, cwd=str(BASE_DIR), timeout=1800, check=False,
+        env=child_env, creationflags=_no_window_flag())
     stdout = completed.stdout.decode("utf-8", errors="replace")
     parsed: dict[str, Any] = {}
     try:

@@ -132,7 +132,9 @@ def _tasklist_solver_images():
         raw = subprocess.run(
             ["tasklist", "/NH", "/FO", "CSV"],
             capture_output=True, text=True, timeout=15.0,
-            check=False).stdout or ""
+            check=False,
+            # GUI（pythonw）下不弹控制台窗口
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or ""
     except (OSError, subprocess.SubprocessError):
         return None
     out = []

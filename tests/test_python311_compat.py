@@ -175,14 +175,20 @@ class TestPython311Compat(unittest.TestCase):
                 source = path.read_text(encoding="utf-8")
             except (UnicodeDecodeError, OSError):
                 continue
+            lines = source.splitlines()
             for lineno, attr in _int_method_calls(source):
-                offenders.append("{}:{}  .{}()".format(
-                    path.relative_to(BASE_DIR), lineno, attr))
+                code = lines[lineno - 1].strip() if 0 < lineno <= len(lines) else ""
+                offenders.append((str(path.relative_to(BASE_DIR)), lineno, attr, code))
         # 已有代码里存在带 float 守卫的合法调用；这里只要求「新增的不出现」，
         # 故以白名单形式固化当前已知合法位置，其余一律失败。
+        #
+        # 白名单按**源码内容**锚定，不按行号：行号会随任何编辑整体偏移，
+        # 曾因为在一个模块上方加了 4 行就让这里误报（2026-11-15 实测）。
         allowed = self._allowed_int_method_sites()
-        unexpected = [item for item in offenders
-                      if item.split("  ")[0] not in allowed]
+        unexpected = [
+            "{}:{}  .{}()  |{}".format(rel, lineno, attr, code)
+            for rel, lineno, attr, code in offenders
+            if (rel, code) not in allowed]
         self.assertEqual(
             unexpected, [],
             "以下 .is_integer() 调用没有 float 转换/类型守卫，"
@@ -192,16 +198,27 @@ class TestPython311Compat(unittest.TestCase):
               "若要新增合法位置，把它加入 _allowed_int_method_sites()。")
 
     def _allowed_int_method_sites(self):
-        """已确认安全的调用点（有 float() 转换或 isinstance 守卫）。"""
+        """已确认安全的调用点，按 (文件, 该行源码去空白) 锚定。
+
+        用源码内容而不是行号：行号会随任何编辑偏移，导致「改别处、这里红」。
+        新增合法调用时，把失败信息里 `|` 后面那行源码原样加进来。
+        """
         return {
-            "mup_synthesis_import.py:814",   # _is_integral 内的 isinstance(value, float) 分支
-            "flow_excel_io.py:533",          # numeric 来自 float 解析
-            "mup_cfd_import.py:1831",        # number 来自 float 解析
-            "mup_excel_build.py:850",        # 显式 isinstance(value, float)
-            "mup_excel_export_p1.py:645",    # 显式 float(angle)
-            "mup_folder_scan.py:246",        # value 来自 float 解析
-            "mup_folder_scan.py:251",        # parsed 来自 float 解析
-            "mup_vault_export.py:193",       # f 来自 float 解析
+            # _is_integral 内的 isinstance(value, float) 分支
+            ("mup_synthesis_import.py", "return value.is_integer()"),
+            # numeric 来自 float 解析
+            ("flow_excel_io.py", "if numeric.is_integer():"),
+            # number 来自 float 解析
+            ("mup_cfd_import.py",
+             'if number.is_integer() and "." not in text and "e" not in text.lower():'),
+            # 显式 isinstance(value, float)
+            ("mup_excel_build.py", "if isinstance(value, float) and value.is_integer():"),
+            # value 来自 float 解析
+            ("mup_folder_scan.py", "if not value.is_integer():"),
+            # parsed 来自 float 解析
+            ("mup_folder_scan.py", "if not parsed.is_integer():"),
+            # f 来自 float 解析
+            ("mup_vault_export.py", "if f.is_integer():"),
         }
 
     def test_launcher_declares_min_python(self):

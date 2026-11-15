@@ -448,7 +448,10 @@ def serialize_offline_frequency(
             str(locale_lcid),
         ]
 
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                             errors="replace",
+                             # GUI（pythonw）下不弹控制台窗口
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if res.returncode != 0:
             raise FreqOfflineError(
                 f"mup_freq.ps1 执行失败 (code={res.returncode}):\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"

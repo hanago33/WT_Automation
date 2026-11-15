@@ -700,7 +700,8 @@ def _dotnet_scalar_to_file(db: str, sql: str, out_path: Path) -> mw.ImportResult
     try:
         proc = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                                "-File", str(tmp)], capture_output=True, timeout=120,
-                              env=mup_sql.subprocess_env())
+                              env=mup_sql.subprocess_env(),
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return mw.ImportResult(False, mw.ImportCode.COMPUTE, "读取标量失败: " + str(exc))
     finally:
@@ -856,7 +857,8 @@ def _download_blob(db: str, cfd_id: str, out_path: Path) -> mw.ImportResult:
     try:
         proc = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                                "-File", str(tmp)], capture_output=True, timeout=120,
-                              env=mup_sql.subprocess_env())
+                              env=mup_sql.subprocess_env(),
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return mw.ImportResult(False, mw.ImportCode.COMPUTE, "读取模板 blob 失败: " + str(exc))
     finally:
@@ -953,7 +955,8 @@ def _readback_blob_pairs(db: str, rows: list[dict], timeout: int = 180) -> mw.Im
         try:
             proc = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                                    "-File", str(script)], capture_output=True, timeout=timeout,
-                                   env=env)
+                                   env=env,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.TimeoutExpired) as exc:
             return mw.ImportResult(False, mw.ImportCode.COMPUTE,
                                    "库内 blob 反解宿主无法启动: " + str(exc))
@@ -979,7 +982,8 @@ def build_blob(pairs_payload: dict, work_dir: Path, timeout: int = 120) -> mw.Im
     env.update({"PAIRS_JSON": str(pairs_json), "OUT_DIR": str(out_dir)})
     try:
         proc = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                               "-File", str(ps1)], capture_output=True, timeout=timeout, env=env)
+                               "-File", str(ps1)], capture_output=True, timeout=timeout, env=env,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return mw.ImportResult(False, mw.ImportCode.COMPUTE, "blob 宿主执行失败: " + str(exc))
     kv = mw._parse_kv(out_dir / "result.txt")
