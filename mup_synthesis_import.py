@@ -2209,7 +2209,15 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         try:
             _check_columns(db, table, schema)
         except LookupError as exc:
+            # 表列与期望不一致 = MUP 版本变化，同样是 DB_GUARD（原口径）。
             return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc))
+        except RuntimeError as exc:
+            # _rows 在「库读不到」（库不存在/登录失败/sqlcmd 故障）时抛 RuntimeError。
+            # 不在这里接住的话异常会一路冒到 main 之外：退出码 1 + 空 message，
+            # manifest 只剩「接口退出码 1：」，人看不出为什么失败。其余写者
+            # （element/weather/cfd）对同一情形统一是 DB_GUARD + 「无法读取目标库」。
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   "无法读取目标库: %s" % exc)
 
     try:
         site_id, site_name = _resolve_site(db, spec.site)
@@ -3157,6 +3165,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
             _check_columns(db, table, schema)
         except LookupError as exc:
             return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc))
+        except RuntimeError as exc:
+            # 同 build_plan 的克隆路径：库读不到 → DB_GUARD + 明确原因，
+            # 不让异常冒到 main 之外变成「exit 1 + 空 message」。
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   "无法读取目标库: %s" % exc)
 
     # 1) 配置元素 = 元素快照的现场来源
     el_rows = _rows(

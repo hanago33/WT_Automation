@@ -907,5 +907,33 @@ class TestSeedCliAndRun(unittest.TestCase):
         self.assertIn("cpm_keys_match_source", verified.message)
 
 
+class TestUnreadableDbIsTyped(unittest.TestCase):
+    """库读不到（不存在/登录失败/sqlcmd 故障）必须是 typed DB_GUARD，不能裸异常。
+
+    `_rows` 在这种情形抛 RuntimeError。若调用点只接 LookupError，异常会一路冒到
+    main 之外：CLI 退出码 1、message 为空，manifest 只剩「接口退出码 1：」，
+    人看不出为什么失败——其余 9 个写者都是 exit 4 + db_guard + 明确原因。
+    """
+
+    def _boom(self, _db, _sql, timeout=600):
+        raise RuntimeError("Login failed for user 'x'. Cannot open database.")
+
+    def test_clone_path_schema_probe_is_db_guard(self):
+        with mock.patch.object(si, "_rows", side_effect=self._boom):
+            result = si.build_plan(si.SynthesisSpec(site="DEMO", clone_from="综合1"), DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.DB_GUARD)
+        self.assertIn("无法读取目标库", result.message)
+        self.assertEqual(result.exit_code(), 4)
+
+    def test_seed_path_schema_probe_is_db_guard(self):
+        with mock.patch.object(si, "_rows", side_effect=self._boom):
+            result = si.build_plan(seed_spec(), DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.DB_GUARD)
+        self.assertIn("无法读取目标库", result.message)
+        self.assertEqual(result.exit_code(), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
