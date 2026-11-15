@@ -132,6 +132,73 @@ def _tim_measure_height(path: Any) -> Optional[float]:
     return fallback
 
 
+_DIR_CHANNEL_HINTS = ("vane", "dir", "deg", "风向")
+_SECTOR_COUNT = 16          # MUP 固定 16 扇区（22.5°）；库内风频矩阵实测同为 16
+_HEADER_LINE = 13           # Windographer 文本导出：第 13 行是列头（与 C1832配置信息.xml 一致）
+
+
+def _tim_sector_directions(path: Any) -> Optional[list]:
+    """从 tim 的风向通道实测统计 16 扇区，返回有数据的扇区终点角（升序）。
+
+    为什么由本入口算而不是留给 CFD 写者自动解析：写者的自动风向靠
+    `Climatologies.Name == Elements.Label` 这条同名纽带（见
+    mup_section_readiness.weather_sector_linkage_rows 记录的 D4 断点），而本入口按
+    用户既有命名规则把气象对象命名为 `<塔>_<轮毂高>_Auto`，两者必然不同名 ⇒ 自动
+    扇区为空、CFD 步 fail-closed。这里从实测风向直接推导，不依赖那条纽带。
+
+    扇区口径与写者一致（mup_cfd_import._sector_directions）：16 扇区、取有数据的扇区、
+    角度 = floor(扇区起点 + 22.5)。实测校验：本项目算出的集合与库内风频矩阵
+    （ClimatologyFrequenciesContainers）逐项相同。
+
+    解析不到风向通道返回 None（调用方留空并告警，交给写者 fail-closed，不编造）。
+    """
+    text = _text(path)
+    if not text or not os.path.isfile(text):
+        return None
+    try:
+        with open(text, "r", encoding="utf-8-sig", errors="replace") as handle:
+            lines = []
+            for index, line in enumerate(handle):
+                lines.append(line.rstrip("\r\n"))
+                if index >= _HEADER_LINE:
+                    break
+    except OSError:
+        return None
+    if len(lines) < _HEADER_LINE:
+        return None
+    headers = [cell.strip() for cell in lines[_HEADER_LINE - 1].split("\t")]
+    dir_index = None
+    for index, header in enumerate(headers):
+        low = header.lower()
+        if any(hint in low for hint in _DIR_CHANNEL_HINTS):
+            dir_index = index
+            break
+    if dir_index is None or dir_index == 0:
+        return None
+
+    counts = [0] * _SECTOR_COUNT
+    try:
+        with open(text, "r", encoding="utf-8-sig", errors="replace") as handle:
+            for index, line in enumerate(handle):
+                if index < _HEADER_LINE:
+                    continue
+                parts = line.rstrip("\r\n").split("\t")
+                if len(parts) <= dir_index:
+                    continue
+                try:
+                    degree = float(parts[dir_index])
+                except ValueError:
+                    continue
+                if not (0.0 <= degree <= 360.0):
+                    continue
+                counts[int(degree % 360.0 // 22.5)] += 1
+    except OSError:
+        return None
+    step = 360.0 / _SECTOR_COUNT
+    return [int(math.floor(index * step + step + 1e-6))
+            for index, count in enumerate(counts) if count > 0]
+
+
 def _is_internal_tim(path: Any) -> bool:
     """内部 .tim 首行是 VERSION2.0；Windographer *-tim.txt 是文本导出。"""
     text = _text(path)
@@ -432,11 +499,28 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     rows["mapping"] = [{"site": site_name, "nw-x": nw_x, "nw-y": nw_y,
                         "se-x": se_x, "se-y": se_y}]
 
-    # --- cfd：stability=2，风向留给气象自动解析 -----------------------------
-    rows["cfd"] = [{"site": site_name, "directions": None, "stability": 2,
-                    "climatology": reference_meteo or None}]
-    warnings.append("cfd.directions 留空（由气象自动解析）；climatology 由模板的示例气象名"
-                    "替换为第一塔 {}，其余 CFD 参数沿用模板".format(reference_meteo))
+    # --- cfd：stability=2，风向由参考塔的实测风向推导 ----------------------
+    # 不能留空：写者的自动风向靠「Climatologies.Name == Elements.Label」同名纽带
+    # （D4 断点），而本入口按既有规则把气象命名为 <塔>_<轮毂高>_Auto，必然不同名，
+    # 留空会让 CFD 步在真库上 fail-closed（全链 E2E 实测：exit 7）。
+    reference_tim = _text((mast_data.get(reference_mast) or {}).get("tim"))
+    reference_dirs = _tim_sector_directions(reference_tim) if reference_tim else None
+    cfd_row = {"site": site_name, "stability": 2,
+               "climatology": reference_meteo or None}
+    if reference_dirs:
+        cfd_row["directions"] = ",".join(str(item) for item in reference_dirs)
+        warnings.append(
+            "cfd.directions 由参考塔 {} 的实测风向推导（{} 个非零扇区）；"
+            "climatology={}，其余 CFD 参数沿用模板".format(
+                reference_mast, len(reference_dirs), reference_meteo))
+    else:
+        warnings.append(
+            "cfd.directions 留空：参考塔 {} 的时序文件里没有可识别的风向通道。"
+            "写者的自动风向依赖「气象名 == 塔 label」同名纽带，而本入口按命名规则"
+            "生成 {}，两者不同名 ⇒ CFD 步会在真库上 fail-closed；"
+            "请手工填 directions（16 扇区，如 22,45,...,360）".format(
+                reference_mast, reference_meteo))
+    rows["cfd"] = [cfd_row]
 
     # --- synthesis：首种子 + 每元素映射 -------------------------------------
     synthesis_row: dict = {"site": site_name, "name": synthesis_name,

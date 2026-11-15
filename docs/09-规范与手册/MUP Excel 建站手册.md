@@ -636,6 +636,19 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 2. 给 `element-types` 时不能同时给 `wind-turbine-type`（写者判互斥）；
 3. `mapping` 角点跨度按模板步长取整（`Quad_Edge*_NbStep` 是整数列）。
 
+**CFD 风向必须显式给**（全链真库实测的坑）：
+
+写者的自动风向靠 `Climatologies.Name == Elements.Label` 这条同名纽带
+（`mup_section_readiness.weather_sector_linkage_rows` 记录的 D4 断点）。本入口按既有
+命名规则把气象对象命名为 `<塔>_<轮毂高>_Auto`，与元素 label 必然不同名 ⇒
+`cfd.directions` 留空时 CFD 步在真库上直接 fail-closed（实测 exit 7：
+「未能从站点测风塔关联的气象对象解出风向扇区」）。
+
+本入口改为**从参考塔 tim 的风向通道实测推导** 16 扇区（口径与写者
+`_sector_directions` 一致：`floor(扇区起点 + 22.5)`，只取有数据的扇区）。
+校验方式：算出的集合与库内 `ClimatologyFrequenciesContainers` 的风频矩阵逐项相同。
+没有风向通道时留空 + 告警，不编造。
+
 **高度语义**（最容易写错的一处）：
 
 | 列 | 含义 | 来源 |

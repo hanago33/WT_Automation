@@ -31,19 +31,36 @@ _TIM_DIR = tempfile.mkdtemp(prefix="excel_chain_tim_")
 
 
 def _tim_file(name, height="180.00"):
-    """最小 Windographer 风格 tim 头：通道名首尾相连（无分隔符），风速通道带测量高度。"""
+    """Windographer 文本导出（真实形态：Tab 分隔，第 13 行列头）。
+
+    真实导出是 12 行文件头 + 第 13 行列头 + 数据行（与 C1832配置信息.xml 的
+    HeaderLineNumber=13 / FirstDataLineNumber=14 一致）。早期夹具把通道名首尾相连
+    塞在一行里，那是为了测「无分隔符」解析；但风向扇区推导按真实形态读第 13 行，
+    所以这里统一成真实布局——两条通道都在同一行列头里，仍能覆盖高度解析。
+    """
     path = os.path.join(_TIM_DIR, name)
-    header = (
-        "Created 2026/6/25 by Windographer 4.0.27\n"
-        "\n"
-        "Latitude = N 46.337733\n"
-        "Longitude = E 129.723439\n"
-        "Elevation = 101 m\n"
-        "Date/TimeCh2_Anem_{h}m_SE_Avg_m/s [m/s]"
-        "Ch13_Vane_{h}m_N_Avg_Deg []\n"
-    ).format(h=height)
+    lines = [
+        "Created 2026/6/25 by Windographer 4.0.27",
+        "",
+        "Latitude = N 46.337733",
+        "Longitude = E 129.723439",
+        "Elevation = 101 m",
+        "Calm threshold = 0 m/s",
+        "",
+        "Included flags: <Unflagged data>",
+        "Excluded flags: ",
+        "",
+        "Time stamps indicate the beginning of the time step.",
+        "",
+        "Date/Time\tCh2_Anem_{h}m_SE_Avg_m/s [m/s]\t"
+        "Ch13_Vane_{h}m_N_Avg_Deg []\t".format(h=height),
+        # 每 22.5° 至少一条，保证 16 扇区都有数据
+        "2023/04/02 00:00\t3.991\t%.1f" % 0.0,
+        "2023/04/02 00:10\t4.100\t%.1f" % 30.0,
+        "2023/04/02 00:20\t4.200\t%.1f" % 200.0,
+    ]
     with open(path, "w", encoding="utf-8") as handle:
-        handle.write(header + "2023/04/02 00:003.991122.6\n")
+        handle.write("\n".join(lines) + "\n")
     return path
 
 
@@ -262,8 +279,26 @@ class TestBuildRowsMapping(unittest.TestCase):
         row = self.rows["cfd"][0]
         self.assertEqual(row["site"], "SYNTH")
         self.assertEqual(row["stability"], 2)
-        self.assertIsNone(row["directions"])
         self.assertEqual(row["climatology"], "M1_125_Auto")
+        # 风向必须显式给出：写者的自动风向靠「气象名 == 塔 label」同名纽带，
+        # 而本入口按规则命名 M1_125_Auto ≠ M1，留空会在真库上 fail-closed。
+        # 夹具三条数据是 0° / 30° / 200°：0°→扇区 0（终点 22）、30°→扇区 1（终点 45）、
+        # 200°→扇区 8（终点 202）；口径 = floor(扇区起点 + 22.5)，与写者一致。
+        self.assertEqual(row["directions"], "22,45,202")
+
+    def test_cfd_directions_absent_when_no_vane_channel(self):
+        """没有风向通道时留空 + 告警（不编造），由写者 fail-closed。"""
+        handle = tempfile.NamedTemporaryFile(suffix="-tim.txt", delete=False)
+        handle.write(b"Date/Time\tCh2_Anem_125.00m_SE_Avg_m/s [m/s]\t\n")
+        handle.close()
+        self.addCleanup(lambda: os.path.exists(handle.name) and os.unlink(handle.name))
+        summary = _summary(mast_data=[
+            {"mastName": "M1", "tim": handle.name, "ti": "", "tis": ""},
+            {"mastName": "M2", "tim": handle.name, "ti": "", "tis": ""},
+        ])
+        rows, warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertNotIn("directions", rows["cfd"][0])
+        self.assertTrue(any("没有可识别的风向通道" in text for text in warnings), warnings)
 
     def test_synthesis_row(self):
         row = self.rows["synthesis"][0]
