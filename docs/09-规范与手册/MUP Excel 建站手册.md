@@ -237,6 +237,13 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 `tools/verify_weather_ti_db.py`（合成夹具，TI→200、TISD→137）与
 `tools/verify_weather_real_db.py`（C1831 真实材料：单高度 Excel 链 + 双高度路由）。
 
+> **`config-xml` 按塔自动注入（2026-11-15 补齐）**：`mup_project_excel_fill` 会为每个
+> mast-txt 行填该塔自己的 `<塔>配置信息.xml`（解析器 `_find_mast_config_xml` 按塔定位，
+> 禁止串用他塔配置）。某塔有 mast-txt 却没有配置 XML 时**不会静默留空**，而是告警说明
+> 「`mup_tim_convert` 将按默认布局推断列映射，多高度时序可能错列」——多高度的
+> DataSens/Height/日期格式/编码全赖这份 XML，猜错就是错列入库。
+> 不要用 `summary["config_file"]` 顶替：它只按选中塔解析一次，多塔项目下其余塔会全空。
+
 ### 5.6 turbine
 
 | 列 | 类型 | 必填 | 说明 |
