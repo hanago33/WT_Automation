@@ -7657,7 +7657,7 @@ class LauncherApp:
             import mup_paths
             completion = _completion_gate_module()
         except Exception as exc:
-            return False, "完成门模块不可用：{}".format(exc)
+            return False, "完成门模块不可用：{}".format(exc, _import_error_hint(exc))
         root = mup_paths.vault_root()
         if not root:
             return False, "完成门无法定位 MUP vault 根（mup_paths.data_root 不可用）"
@@ -7796,7 +7796,7 @@ class LauncherApp:
         try:
             import mup_weather_import
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("数据层录入", "mup_weather_import 不可用：{}".format(exc),
+            messagebox.showerror("数据层录入", "mup_weather_import 不可用：{}".format(exc, _import_error_hint(exc)),
                                  parent=getattr(self, "root", None))
             return
         if getattr(self, "_weather_import_running", False):
@@ -7940,7 +7940,7 @@ class LauncherApp:
         try:
             import mup_turbine_import
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("数据层录入", "mup_turbine_import 不可用：{}".format(exc),
+            messagebox.showerror("数据层录入", "mup_turbine_import 不可用：{}".format(exc, _import_error_hint(exc)),
                                  parent=getattr(self, "root", None))
             return
         if getattr(self, "_turbine_import_running", False):
@@ -8065,7 +8065,7 @@ class LauncherApp:
         try:
             import mup_terrain_import
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("数据层录入", "mup_terrain_import 不可用：{}".format(exc),
+            messagebox.showerror("数据层录入", "mup_terrain_import 不可用：{}".format(exc, _import_error_hint(exc)),
                                  parent=getattr(self, "root", None))
             return
         if getattr(self, "_terrain_import_running", False):
@@ -8734,7 +8734,7 @@ class LauncherApp:
         try:
             import mup_site_import
         except Exception as exc:  # noqa: BLE001
-            self._datalayer_dlg("showerror", label, "mup_site_import 不可用：{}".format(exc))
+            self._datalayer_dlg("showerror", label, "mup_site_import 不可用：{}".format(exc, _import_error_hint(exc)))
             return
         if self._datalayer_busy("_site_import_running", label):
             return
@@ -8824,7 +8824,7 @@ class LauncherApp:
             import mup_element_import
         except Exception as exc:  # noqa: BLE001
             self._datalayer_dlg("showerror", "元素数据层录入",
-                                "mup_element_import 不可用：{}".format(exc))
+                                "mup_element_import 不可用：{}".format(exc, _import_error_hint(exc)))
             return
         label = "元素数据层录入"
         if self._datalayer_busy("_element_import_running", label):
@@ -9008,7 +9008,7 @@ class LauncherApp:
             import mup_mapping_import
         except Exception as exc:  # noqa: BLE001
             self._datalayer_dlg("showerror", "绘图数据层录入",
-                                "mup_mapping_import 不可用：{}".format(exc))
+                                "mup_mapping_import 不可用：{}".format(exc, _import_error_hint(exc)))
             return
         label = "绘图数据层录入"
         if self._datalayer_busy("_mapping_import_running", label):
@@ -9197,7 +9197,7 @@ class LauncherApp:
             import mup_cfd_import
         except Exception as exc:  # noqa: BLE001
             self._datalayer_dlg("showerror", "CFD 数据层录入",
-                                "mup_cfd_import 不可用：{}".format(exc))
+                                "mup_cfd_import 不可用：{}".format(exc, _import_error_hint(exc)))
             return
         label = "CFD 数据层录入"
         if self._datalayer_busy("_cfd_import_running", label):
@@ -9316,7 +9316,7 @@ class LauncherApp:
             import mup_synthesis_import
         except Exception as exc:  # noqa: BLE001
             self._datalayer_dlg("showerror", "综合数据层录入",
-                                "mup_synthesis_import 不可用：{}".format(exc))
+                                "mup_synthesis_import 不可用：{}".format(exc, _import_error_hint(exc)))
             return
         label = "综合数据层录入"
         if self._datalayer_busy("_synthesis_import_running", label):
@@ -9514,7 +9514,7 @@ class LauncherApp:
             import mup_roughness_import
         except Exception as exc:  # noqa: BLE001
             self._datalayer_dlg("showerror", "粗糙度数据层录入",
-                                "mup_roughness_import 不可用：{}".format(exc))
+                                "mup_roughness_import 不可用：{}".format(exc, _import_error_hint(exc)))
             return
         label = "粗糙度数据层录入"
         if self._datalayer_busy("_roughness_import_running", label):
@@ -9632,7 +9632,7 @@ class LauncherApp:
             import mup_project_import
         except Exception as exc:  # noqa: BLE001
             self._datalayer_dlg("showerror", "工程容器数据层录入",
-                                "mup_project_import 不可用：{}".format(exc))
+                                "mup_project_import 不可用：{}".format(exc, _import_error_hint(exc)))
             return
         label = "工程容器数据层录入"
         if self._datalayer_busy("_project_import_running", label):
@@ -9708,7 +9708,7 @@ class LauncherApp:
             import mup_turbine_import
         except Exception as exc:  # noqa: BLE001
             self._datalayer_dlg("showerror", "限功率数据层录入",
-                                "mup_turbine_import 不可用：{}".format(exc))
+                                "mup_turbine_import 不可用：{}".format(exc, _import_error_hint(exc)))
             return
         label = "限功率数据层录入"
         if self._datalayer_busy("_curtailment_import_running", label):
@@ -9809,7 +9809,7 @@ class LauncherApp:
             import mup_largepark_import
         except Exception as exc:  # noqa: BLE001
             self._datalayer_dlg("showerror", "大风场数据层录入",
-                                "mup_largepark_import 不可用：{}".format(exc))
+                                "mup_largepark_import 不可用：{}".format(exc, _import_error_hint(exc)))
             return
         label = "大风场数据层录入"
         if self._datalayer_busy("_largepark_import_running", label):
@@ -9919,7 +9919,7 @@ class LauncherApp:
             import mup_offline_export
             import mup_vault_export
         except Exception as exc:  # noqa: BLE001 — 缺模块时给出可读原因
-            messagebox.showerror("离线导出", "离线导出模块不可用：{}".format(exc),
+            messagebox.showerror("离线导出", "离线导出模块不可用：{}".format(exc, _import_error_hint(exc)),
                                  parent=getattr(self, "root", None))
             return
 
@@ -10154,7 +10154,7 @@ class LauncherApp:
         try:
             import export_s7_wiring as wiring
         except Exception as exc:
-            return False, "导出接线模块不可用：{}".format(exc)
+            return False, "导出接线模块不可用：{}".format(exc, _import_error_hint(exc))
 
         site_label = str(ctx.get("site_label") or frame.get("siteLabel")
                          or ctx.get("site") or "")
