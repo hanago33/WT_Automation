@@ -301,5 +301,89 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
         self.assertEqual(cfd_badge.cget("text"), "失败")
 
 
+class TestCopyDbDefaultAndProbe(unittest.TestCase):
+    """副本库默认名与存在性探测（2026-11-15 用户实测暴露的产品缺陷）。
+
+    背景：数据层入口原来各自写死默认名（MUPLocalDb_cfd_verify / _site_verify / ...），
+    这些库**在本机一个都不存在**，用户点「开始」只拿到 `Cannot open database`，
+    界面却从不说明「这个库要先建」。对从零建站的业务流程来说，
+    让用户面对一个凭空出现的库名是错的：默认名必须可从生产库名推导，
+    且不存在时要给出建库入口。
+    """
+
+    def test_default_name_derives_from_prod_db(self):
+        app = WT_Launcher.LauncherApp
+        prod = app._prod_db_name()
+        self.assertTrue(prod, "生产库名不能为空")
+        self.assertEqual(app._copy_db_default_name(), prod + "_verify")
+        self.assertEqual(app._copy_db_default_name("cfd"), prod + "_cfd_verify")
+
+    def test_default_name_passes_whitelist(self):
+        """派生出的名字必须天然过白名单，否则用户默认值直接被自己的守卫拒绝。"""
+        app = WT_Launcher.LauncherApp
+        for purpose in ("", "cfd", "weather", "site", "element", "mapping",
+                        "synth", "roughness", "project", "curtailment", "largepark"):
+            name = app._copy_db_default_name(purpose)
+            self.assertTrue(
+                name.lower().endswith(app.COPY_DB_SUFFIXES),
+                "{} 未通过白名单".format(name))
+
+    def test_no_hardcoded_copy_db_defaults_remain(self):
+        """源码里不应再有写死的 `MUPLocalDb_xxx_verify` 默认值。"""
+        import pathlib
+        import re
+        source = pathlib.Path(WT_Launcher.__file__).read_text(encoding="utf-8")
+        hits = re.findall(r'"MUPLocalDb_[a-zA-Z]+_verify"', source)
+        self.assertEqual(
+            hits, [],
+            "仍有写死的副本库默认名，应改用 _copy_db_default_name()：{}".format(hits))
+
+    def test_probe_returns_none_when_sql_unavailable(self):
+        """连不上库时必须返回 None（未知），不能谎报 False（不存在）。"""
+        from unittest.mock import patch
+        app = WT_Launcher.LauncherApp
+        with patch("mup_sql.run_sql", side_effect=RuntimeError("boom")):
+            self.assertIsNone(app._copy_db_exists("MUPLocalDb_verify"))
+        with patch("mup_sql.run_sql", return_value=(False, "", "login failed")):
+            self.assertIsNone(app._copy_db_exists("MUPLocalDb_verify"))
+
+    def test_probe_reads_truth_value(self):
+        from unittest.mock import patch
+        app = WT_Launcher.LauncherApp
+        with patch("mup_sql.run_sql", return_value=(True, "1", "")):
+            self.assertIs(app._copy_db_exists("x_verify"), True)
+        with patch("mup_sql.run_sql", return_value=(True, "0", "")):
+            self.assertIs(app._copy_db_exists("x_verify"), False)
+
+    def test_prepare_skips_when_db_exists(self):
+        """库已存在时不弹建库询问，直接放行。"""
+        from unittest.mock import patch
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = None
+        asked = []
+        app._datalayer_dlg = lambda kind, *a, **k: asked.append(kind) or True
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True):
+            self.assertTrue(app._copy_db_prepare("t", "x_verify"))
+        self.assertEqual(asked, [], "库存在时不该弹任何对话框")
+
+    def test_prepare_declines_when_user_says_no(self):
+        from unittest.mock import patch
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = None
+        app._datalayer_dlg = lambda kind, *a, **k: False   # 用户选「否」
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=False):
+            self.assertFalse(app._copy_db_prepare("t", "x_verify"))
+
+    def test_prepare_errors_when_probe_unknown(self):
+        from unittest.mock import patch
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = None
+        kinds = []
+        app._datalayer_dlg = lambda kind, *a, **k: kinds.append(kind) or True
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=None):
+            self.assertFalse(app._copy_db_prepare("t", "x_verify"))
+        self.assertEqual(kinds, ["showerror"], "探测不了要说清是连不上库，不能猜")
+
+
 if __name__ == "__main__":
     unittest.main()

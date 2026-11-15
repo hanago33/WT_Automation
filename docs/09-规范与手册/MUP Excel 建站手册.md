@@ -79,6 +79,48 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 
 退出码：`0` 成功；`2` 输入/守卫失败；`3` 链中某步失败或回滚未全部成功。
 
+### 3.0 dry-run 与 apply 差什么（先看这里，别把 dry-run 的产物当故障）
+
+| | dry-run（默认） | `--apply` |
+|---|---|---|
+| 写数据库 | 不写 | 写（仅副本库） |
+| 写 manifest | **不写** | 写 `excel_build_manifest.json` |
+| 各步状态 | 前几步可能 `ok`（只读校验通过），写库步骤记 `expected-dry-run` | `ok` / `failed` |
+| 失败后回滚 | 无（本来就没写） | 按 `rollback_plan` 逆序执行 |
+
+> **常见误会**：dry-run 失败时去输出目录找 `excel_build_manifest.json` 会**找不到**——
+> 它只在 apply 模式落盘。要具体失败原因看主窗口「运行日志」的 `[FAIL]` 行；
+> 总控台的失败弹窗现在也会直接显示「第一个失败的步骤：<sheet>：<原因>」。
+
+### 3.1 副本库从哪来（GUI 默认值不许「凭空出现」）
+
+数据层入口一律只写副本库，这是保护生产库的正确设计。但**副本库本身不会凭空存在**——
+2026-11-15 用户实测暴露过这个坑：总控台各入口原本各自写死默认名
+（`MUPLocalDb_cfd_verify` / `_site_verify` / …），这些库在本机一个都不存在，
+点「开始」只拿到 `Login failed ... Cannot open database`，界面却从不说明要先建库。
+
+现在的行为（`WT_Launcher`）：
+
+| 环节 | 规则 |
+|---|---|
+| 默认库名 | `<生产库名>_<用途>_verify`，生产库名取 `mup_sql.default_db_name()`（唯一权威源）；不再逐入口写死字面量 |
+| 库不存在 | 弹框说明「只写副本库 / 生产库只读」，询问是否现在创建 |
+| 创建方式 | 复用 `tools/verify_form_fill_datalayer.build_copy_db`：`BACKUP ... WITH COPY_ONLY` + `RESTORE`，**生产库只做 SELECT 与 COPY_ONLY 备份**，不改一个字节 |
+| 探测不了 | 返回「未知」并明确报「连不上库」，**不谎报不存在**（否则会误触发建库） |
+
+手工建副本库（等价，任选其一）：
+
+```bat
+:: A. 仓库自带工具（推荐；COPY_ONLY 备份 + RESTORE，用完删 .bak）
+python -c "import pathlib,tempfile;from tools.verify_form_fill_datalayer import build_copy_db;print(build_copy_db('MUPLocalDb_verify', pathlib.Path(tempfile.gettempdir())/'bak'))"
+
+:: B. DBCC CLONEDATABASE（只复制架构+统计，不含数据；适合只要空表结构）
+sqlcmd -S "(localdb)\Meteodyn" -Q "DBCC CLONEDATABASE(N'MUPLocalDb', N'MUPLocalDb_try_verify') WITH COPY_ONLY"
+```
+
+> 两者语义不同：**A 复制数据**（可用于「拿现有站点的真实行做参照」），
+> **B 只复制架构**（空库，适合从零建站时验证写者）。从零建站用 B 更贴合业务。
+
 ## 4. 运行示例
 
 ```powershell

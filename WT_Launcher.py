@@ -7819,21 +7819,8 @@ class LauncherApp:
             messagebox.showinfo("数据层录入", "项目目录下未解析到测风塔（03-测风塔数据）。",
                                 parent=getattr(self, "root", None))
             return
-        db = simpledialog.askstring(
-            "数据层录入",
-            "目标数据库（只允许副本库 *_verify/_test/_sandbox）：",
-            initialvalue="MUPLocalDb_mupx_verify",
-            parent=getattr(self, "root", None),
-        )
+        db = self._datalayer_ask_copy_db("数据层录入", self._copy_db_default_name("weather"))
         if not db:
-            return
-        db = db.strip()
-        if not db.lower().endswith(("_verify", "_test", "_sandbox")):
-            messagebox.showerror(
-                "数据层录入",
-                "拒绝写入 {}：只允许副本库。\n生产库请用 CLI 并显式 --danger-write-prod。".format(db),
-                parent=getattr(self, "root", None),
-            )
             return
         vault_root = filedialog.askdirectory(
             title="选择配对副本 vault 根（不得指向生产 vault）",
@@ -7980,21 +7967,8 @@ class LauncherApp:
             parent=getattr(self, "root", None))
         if not version_name or not version_name.strip():
             return
-        db = simpledialog.askstring(
-            "数据层录入",
-            "目标数据库（只允许副本库 *_verify/_test/_sandbox）：",
-            initialvalue="MUPLocalDb_mupx_verify",
-            parent=getattr(self, "root", None),
-        )
+        db = self._datalayer_ask_copy_db("数据层录入", self._copy_db_default_name("turbine"))
         if not db:
-            return
-        db = db.strip()
-        if not db.lower().endswith(("_verify", "_test", "_sandbox")):
-            messagebox.showerror(
-                "数据层录入",
-                "拒绝写入 {}：只允许副本库。\n生产库请用 CLI 并显式 --danger-write-prod。".format(db),
-                parent=getattr(self, "root", None),
-            )
             return
         if not messagebox.askyesno(
                 "数据层录入",
@@ -8093,20 +8067,8 @@ class LauncherApp:
             initialvalue=_Path(tif_path).stem, parent=getattr(self, "root", None))
         if not name or not name.strip():
             return
-        db = simpledialog.askstring(
-            "数据层录入",
-            "目标数据库（只允许副本库 *_verify/_test/_sandbox）：",
-            initialvalue="MUPLocalDb_terrain_verify",
-            parent=getattr(self, "root", None),
-        )
+        db = self._datalayer_ask_copy_db("数据层录入", self._copy_db_default_name("terrain"))
         if not db:
-            return
-        db = db.strip()
-        if not db.lower().endswith(("_verify", "_test", "_sandbox")):
-            messagebox.showerror(
-                "数据层录入",
-                "拒绝写入 {}：只允许副本库。\n生产库请用 CLI 并显式 --danger-write-prod。".format(db),
-                parent=getattr(self, "root", None))
             return
         vault_root = filedialog.askdirectory(
             title="选择配对副本 vault 根（不得指向生产 vault）",
@@ -8184,6 +8146,28 @@ class LauncherApp:
     # 所以这里不弹「选副本 vault 根」：拿一个没人用的目录只会让人以为它会写进去。
     COPY_DB_SUFFIXES = ("_verify", "_test", "_sandbox")
 
+    # 副本库默认名：由生产库名 + 后缀派生，而不是写死一串 `MUPLocalDb_xxx_verify`。
+    # 为什么改（2026-11-15 用户实测）：原来 10 处入口各自写死一个默认名
+    # （MUPLocalDb_cfd_verify / _site_verify / ...），这些库**在本机一个都不存在**，
+    # 用户点「开始」只会拿到 `Login failed ... Cannot open database`，而界面从不提示
+    # 「这个库需要先建」。对「从零开始建站」的业务流程来说，让用户面对一个凭空出现的
+    # 库名是错的——默认值应当是**可推导的**，并且在不存在时给出建库入口。
+    @classmethod
+    def _prod_db_name(cls):
+        """生产库名（mup_sql.default_db_name 是唯一权威来源，此处不再写死）。"""
+        try:
+            import mup_sql
+            return str(mup_sql.default_db_name() or "").strip() or "MUPLocalDb"
+        except Exception:  # noqa: BLE001
+            return "MUPLocalDb"
+
+    @classmethod
+    def _copy_db_default_name(cls, purpose=""):
+        """副本库默认名：<生产库名>_<用途>_verify（无用途则 <生产库名>_verify）。"""
+        prod = cls._prod_db_name()
+        tag = str(purpose or "").strip()
+        return "{}_{}_verify".format(prod, tag) if tag else "{}_verify".format(prod)
+
     # 编排契约（99_synthesis/2026-11-05-form-fix-codex.md §5）：退出码 → 用户下一步做什么。
     DATALAYER_EXIT_HINTS = {
         0: "成功",
@@ -8220,10 +8204,88 @@ class LauncherApp:
             return ""
         return work_dir
 
+    @classmethod
+    def _copy_db_exists(cls, db):
+        """只读探测副本库是否存在。返回 True/False；探测不了返回 None（未知）。
+
+        走 mup_sql.run_sql（唯一 SQL 出口），只查 master 的 DB_ID，不碰任何业务表。
+        """
+        name = str(db or "").strip()
+        if not name:
+            return None
+        try:
+            import mup_sql
+            escaped = name.replace("'", "''")
+            ok, out, _err = mup_sql.run_sql(
+                "master",
+                "SET NOCOUNT ON; SELECT CASE WHEN DB_ID(N'{}') IS NULL "
+                "THEN '0' ELSE '1' END;".format(escaped),
+                timeout=30)
+        except Exception:  # noqa: BLE001
+            return None
+        if not ok:
+            return None
+        value = (out or "").strip().splitlines()
+        if not value:
+            return None
+        return value[-1].strip() == "1"
+
+    def _copy_db_prepare(self, label, db):
+        """不存在就按 COPY_ONLY 从生产库还原一个副本。返回 True=可用。
+
+        为什么需要这一步：数据层入口一律只写副本库（保护生产库，这是对的），
+        但副本库本身**不会凭空存在**。以前界面直接甩一个不存在的默认名，
+        用户点开始只会拿到 `Cannot open database`，且不知道要做什么。
+        这里复用 tools/verify_form_fill_datalayer.build_copy_db（生产库严格只读：
+        只做 SELECT 与 BACKUP ... WITH COPY_ONLY，不写生产库）。
+        """
+        exists = self._copy_db_exists(db)
+        if exists is True:
+            return True
+        if exists is None:
+            self._datalayer_dlg(
+                "showerror", label,
+                "无法确认副本库 {} 是否存在（连不上库或读不到 master）。\n"
+                "请确认 MUP 的 LocalDB 实例已启动后再试。".format(db))
+            return False
+        # 确认不存在 → 询问是否现在创建
+        if not self._datalayer_dlg(
+                "askyesno", label,
+                "副本库 {} 还不存在。\n\n"
+                "数据层写入只允许落在副本库（生产库 {} 严格只读，不会被写）。\n"
+                "是否现在从生产库 COPY_ONLY 备份并还原出这个副本库？\n"
+                "（只读生产库：只做 SELECT 与 BACKUP WITH COPY_ONLY，不改生产数据）".format(
+                    db, self._prod_db_name())):
+            return False
+        return self._copy_db_create(label, db)
+
+    def _copy_db_create(self, label, db):
+        """执行 COPY_ONLY 还原，返回 True=成功可用。"""
+        try:
+            from tools.verify_form_fill_datalayer import build_copy_db
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", label,
+                                "建库工具不可用：{}{}".format(exc, _import_error_hint(exc)))
+            return False
+        import tempfile
+        bak_dir = os.path.join(tempfile.gettempdir(), "mup_copy_db_bak")
+        try:
+            ok, message = build_copy_db(db, __import__("pathlib").Path(bak_dir))
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", label,
+                                "建库失败（异常）：{}".format(exc))
+            return False
+        if not ok:
+            self._datalayer_dlg("showerror", label, "建库失败：{}".format(message))
+            return False
+        self._datalayer_dlg("showinfo", label, message)
+        return True
+
     def _datalayer_ask_copy_db(self, label, initialvalue):
-        """副本库名输入 + 白名单守卫。取消或被拒都返回 ""（调用方直接 return）。"""
+        """副本库名输入 + 白名单守卫 + 存在性检查。取消/被拒/建库失败都返回 ""。"""
         db = simpledialog.askstring(
-            label, "目标数据库（只允许副本库 *_verify/_test/_sandbox）：",
+            label,
+            "目标数据库（只允许副本库 *_verify/_test/_sandbox；不存在会提示创建）：",
             initialvalue=initialvalue, parent=getattr(self, "root", None))
         if not db:
             return ""
@@ -8233,6 +8295,8 @@ class LauncherApp:
                 "showerror", label,
                 "拒绝写入 {}：只允许副本库（*_verify/_test/_sandbox）。\n"
                 "总控台与这四个数据层接口都不支持写生产库，CLI 侧也没有生产放行开关。".format(db))
+            return ""
+        if not self._copy_db_prepare(label, db):
             return ""
         return db
 
@@ -8361,10 +8425,14 @@ class LauncherApp:
     # ── ⚡ Excel 全链：项目文件夹 → 注入工作簿 → mup_excel_build.run_chain ─────────
     # 与「数据层录入」共享同一条红线（只写 *_verify/_test/_sandbox 副本库、默认 dry-run、
     # 生产库一律拒），但入口放在顶部工具条：它吃的是整个项目的参数，不属于某一个板块。
+    # 退出码 → 用户下一步。注意 dry-run 与 apply 的产物不同：**manifest 只在 apply
+    # 模式写**（dry-run 不落 manifest），所以 dry-run 失败时让用户「看 manifest」
+    # 是空指向——2026-11-15 用户实测就被这条文案带到空目录。
     EXCEL_CHAIN_EXIT_HINTS = {
         0: "成功",
         2: "输入/校验失败：工作簿未生成或没通过回读校验，改输入再来",
-        3: "链中某步失败：看上方日志与 manifest 的 rollback_summary",
+        3: "链中某步失败：看上方日志里第一个 failed 步骤的原因"
+           "（apply 模式下还可看 manifest 的 rollback_summary；dry-run 不写 manifest）",
     }
 
     @staticmethod
@@ -8698,21 +8766,35 @@ class LauncherApp:
                 summary.get("ok"), len(summary.get("segments") or []),
                 "；" + str(summary.get("stopped")) if summary.get("stopped") else ""),
                 "warning" if not summary.get("ok") else "info")
+        # 失败时把「第一个 failed 步骤 + 它自己的原因」带回去，让弹窗能直接说清
+        # 哪一步坏了、为什么——只给 exit=3 会让用户去翻日志翻 manifest，
+        # 而 dry-run 根本不会写 manifest（2026-11-15 用户实测踩过）。
+        first_failure = ""
+        for step in report.get("steps") or []:
+            if step.get("status") == "failed":
+                reason = str(step.get("reason") or "").strip()
+                first_failure = "{}：{}".format(step.get("sheet"), reason or "（接口未给原因）")
+                break
+        if not first_failure and report.get("stopped"):
+            first_failure = str(report.get("stopped"))
+        self._excel_chain_first_failure = first_failure
         return (0 if report.get("ok") else 3), str(manifest)
 
     def _excel_chain_finish(self, label, code, manifest):
-        """主线程收尾：状态栏 + 弹窗写明退出码与 manifest 路径。"""
+        """主线程收尾：状态栏 + 弹窗写明退出码、失败步骤与 manifest 路径。"""
         setattr(self, "_excel_chain_running", False)
         text = self._excel_chain_status_text(code, manifest)
         self._append_log(text, tag="success" if code == 0 else "error")
         self._simple_set_status_safe(text, "success" if code == 0 else "error")
         if code == 0:
             self._datalayer_dlg("showinfo", label, "Excel 全链完成\n\n" + text)
-        else:
-            self._datalayer_dlg(
-                "showerror", label,
-                "Excel 全链失败\n\n{}\n\n看主窗口日志与 manifest 的 rollback_summary。"
-                .format(text))
+            return
+        detail = str(getattr(self, "_excel_chain_first_failure", "") or "").strip()
+        lines = ["Excel 全链失败", "", text]
+        if detail:
+            lines += ["", "第一个失败的步骤：", detail]
+        lines += ["", "完整的逐步骤日志见主窗口「运行日志」。"]
+        self._datalayer_dlg("showerror", label, "\n".join(lines))
 
 
     def _simple_site_data_layer(self):
@@ -8741,7 +8823,7 @@ class LauncherApp:
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_site_verify")
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("site"))
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -8832,7 +8914,7 @@ class LauncherApp:
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_element_verify")
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("element"))
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -9016,7 +9098,7 @@ class LauncherApp:
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_mapping_verify")
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("mapping"))
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -9205,7 +9287,7 @@ class LauncherApp:
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_cfd_verify")
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("cfd"))
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -9324,7 +9406,7 @@ class LauncherApp:
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_synth_verify")
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("synth"))
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir, default="DEMO")
@@ -9522,7 +9604,7 @@ class LauncherApp:
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_roughness_verify")
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("roughness"))
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -9640,7 +9722,7 @@ class LauncherApp:
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_project_verify")
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("project"))
         if not db:
             return
         base = os.path.basename(str(work_dir).rstrip("\\/")).strip()
@@ -9716,7 +9798,7 @@ class LauncherApp:
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_curtailment_verify")
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("curtailment"))
         if not db:
             return
         path = filedialog.askopenfilename(
@@ -9817,7 +9899,7 @@ class LauncherApp:
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, "MUPLocalDb_largepark_verify")
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("largepark"))
         if not db:
             return
         analysis = simpledialog.askstring(
