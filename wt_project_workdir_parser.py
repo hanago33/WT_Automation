@@ -1124,8 +1124,12 @@ def summarize_project_work_dir(work_dir, project_params=None):
 
 def _collect_mast_data_files(work_dir, summary):
     """
-    按测风塔编号组织各塔的气象数据文件（tim/TI/TISD），供「解析参数」页展示全部测风塔。
-    返回 [{"mastName", "tim", "ti", "tis"}, ...]；无测风塔时返回 []。
+    按测风塔编号组织各塔的气象数据文件（tim/TI/TISD + 配置 XML），供「解析参数」页展示全部测风塔。
+    返回 [{"mastName", "tim", "ti", "tis", "config_xml"}, ...]；无测风塔时返回 []。
+
+    config_xml 是**按塔**解析的（`<塔>配置信息.xml`），不能拿 summary["config_file"] 顶替：
+    后者只按选中塔 mastName 解析一次，多塔项目下其余塔会全空。config-xml 列在写者侧
+    「仅 mast-txt 行有效」，而本项目 weather 行正是 mast-txt 行，所以每塔都得给自己的。
     """
     mast_names = [str(e.get("mastName", "")).strip() for e in summary.get("masts") or []]
     mast_names = [n for n in mast_names if n]
@@ -1142,11 +1146,13 @@ def _collect_mast_data_files(work_dir, summary):
     tis_files = [p for p in all_txt if "-tis" in p.lower() or "tis." in p.lower()]
     out = []
     for mast_name in mast_names:
+        config_path, _candidates = _find_mast_config_xml(input_root, mast_name)
         out.append({
             "mastName": mast_name,
             "tim": _pick_mast_file(tim_files, mast_name, input_root),
             "ti": _pick_mast_file(ti_files, mast_name, input_root),
             "tis": _pick_mast_file(tis_files, mast_name, input_root),
+            "config_xml": config_path,
         })
     return out
 

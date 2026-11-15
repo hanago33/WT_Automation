@@ -417,14 +417,24 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             row["ti"] = ti
         if tisd:
             row["tisd"] = tisd
+        # 按塔配置 XML：写者的 config-xml 列「仅 mast-txt 行有效」，而 Windographer 文本
+        # 正是走 mast-txt，所以这里必须给每塔自己的那份。用 summary["config_file"]
+        # 顶替是错的——它只按选中塔解析一次，多塔项目下其余塔会全空且无声。
+        config_xml = _text(data.get("config_xml"))
+        if config_xml and _text(row.get("mast-txt")):
+            row["config-xml"] = config_xml
+        elif _text(row.get("mast-txt")):
+            # mast-txt 行缺配置 XML 不是无害的：多高度时序要靠它定 DataSens/Height/
+            # 日期格式/编码，缺了 mup_tim_convert 只能按默认布局猜，猜错就是错列静默入错。
+            warnings.append(
+                "测风塔 {} 有时序文本但没找到「{}配置信息.xml」：weather.config-xml 留空，"
+                "mup_tim_convert 将按默认布局推断列映射（多高度时序可能错列），"
+                "建议补齐该塔配置 XML".format(mast_name, mast_name))
         rows["weather"].append(row)
 
     config_file = _text(summary.get("config_file"))
     if not config_file:
         missing.append("测风塔配置 XML：未找到「<塔>配置信息.xml」（多高度时序缺少高度权威口径）")
-    else:
-        warnings.append("已解析到配置 XML（{}），但映射表不含 weather.config-xml 列，"
-                        "本次未注入".format(_basename(config_file)))
 
     # --- turbine：机型本体 --------------------------------------------------
     turbine_curve = _text(summary.get("turbine_curve"))

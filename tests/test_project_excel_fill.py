@@ -225,6 +225,49 @@ class TestBuildRowsMapping(unittest.TestCase):
         # 内部 .tim 解码不出测量高度：fail-closed 报错，不拿轮毂高顶替
         self.assertTrue(any("测量高度" in text for text in errors))
 
+    def test_weather_config_xml_is_per_mast(self):
+        """config-xml 必须按塔给：summary["config_file"] 只覆盖选中塔，多塔时会漏。"""
+        summary = _summary(
+            config_file=r"C:\projects\SYNTH\03-WT输入\03-测风塔数据\M1\M1配置信息.xml",
+            mast_data=[
+                {"mastName": "M1", "tim": _tim_file("m1-tim.txt"), "ti": "", "tis": "",
+                 "config_xml": r"C:\projects\SYNTH\03-WT输入\03-测风塔数据\M1\M1配置信息.xml"},
+                {"mastName": "M2", "tim": _tim_file("m2-tim.txt"), "ti": "", "tis": "",
+                 "config_xml": r"C:\projects\SYNTH\03-WT输入\03-测风塔数据\M2\M2配置信息.xml"},
+            ])
+        rows, _warnings, _missing, _errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertTrue(rows["weather"][0]["mast-txt"].endswith("m1-tim.txt"))
+        self.assertTrue(rows["weather"][0]["config-xml"].endswith("M1配置信息.xml"))
+        self.assertTrue(rows["weather"][1]["config-xml"].endswith("M2配置信息.xml"),
+                        "M2 必须拿到自己的配置，不能空也不能串用 M1 的")
+
+    def test_weather_config_xml_absent_warns(self):
+        """有 mast-txt 却没配置 XML 必须告警（多高度时序会按默认布局猜列）。"""
+        summary = _summary(mast_data=[
+            {"mastName": "M1", "tim": _tim_file("m1-tim.txt"), "ti": "", "tis": ""},
+            {"mastName": "M2", "tim": _tim_file("m2-tim.txt"), "ti": "", "tis": ""},
+        ])
+        rows, warnings, _missing, _errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertNotIn("config-xml", rows["weather"][0])
+        self.assertTrue(any("配置信息.xml" in text and "默认布局" in text
+                            for text in warnings), warnings)
+
+    def test_weather_internal_tim_gets_no_config_xml(self):
+        """config-xml 仅对 mast-txt 行有效；内部 .tim 行写它会被写者拒。"""
+        handle = tempfile.NamedTemporaryFile(suffix="-tim.txt", delete=False)
+        handle.write(b"VERSION2.0\nsome,tim\n")
+        handle.close()
+        self.addCleanup(lambda: os.path.exists(handle.name) and os.unlink(handle.name))
+        summary = _summary(mast_data=[
+            {"mastName": "M1", "tim": handle.name, "ti": "", "tis": "",
+             "config_xml": r"C:\projects\SYNTH\M1配置信息.xml"},
+            {"mastName": "M2", "tim": handle.name, "ti": "", "tis": "",
+             "config_xml": r"C:\projects\SYNTH\M2配置信息.xml"},
+        ])
+        rows, _warnings, _missing, _errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(rows["weather"][0]["tim"], handle.name)
+        self.assertNotIn("config-xml", rows["weather"][0])
+
     def test_turbine_row(self):
         row = self.rows["turbine"][0]
         self.assertEqual(row["name"], "WT6250D220_A.4")
