@@ -472,8 +472,11 @@ def write_readme(out_dir: Path, manifest: dict) -> None:
     for a in manifest["articles"]:
         _, label, _ = issue_slug(a["title"])
         status = "ok" if a["status"] == "ok" else f"失败（{a['status'].split(':', 1)[-1][:30]}）"
+        # f-string 表达式内不能有反斜杠（PEP 701 之前的限制，3.11 会报 SyntaxError），
+        # 先算好再拼。
+        escaped_title = a["title"].replace("|", "\\|")
         lines.append(
-            f"| {label} | {a['title'].replace('|', '\\|')} | {a['create_date']} "
+            f"| {label} | {escaped_title} | {a['create_date']} "
             f"| [原文]({a['url']}) | [{a['file']}]({a['file']}) | {status} |"
         )
     if manifest["crawl"].get("stopped_reason"):

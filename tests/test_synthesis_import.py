@@ -573,6 +573,21 @@ class TestExtremeWindIgnoreDirs(unittest.TestCase):
         self.assertIn("22.6", str(ctx.exception))
         self.assertIn("不是库内整数方向", str(ctx.exception))
 
+    def test_is_integral_accepts_plain_int_on_any_python(self):
+        """int.is_integer() 是 3.12+ 才有的；3.11（启动器实际环境）会 AttributeError。
+
+        回归点：`--extreme-wind-ignore-dirs 90` 传进来是 int，旧代码裸调
+        `direction.is_integer()` 会在 3.11 直接崩，而不是给出「命中 0 个候选」。
+        """
+        self.assertTrue(si._is_integral(90))
+        self.assertTrue(si._is_integral(90.0))
+        self.assertFalse(si._is_integral(22.5))
+        self.assertFalse(si._is_integral("90"))
+        # bool 是 int 子类，但不是「方向」语义
+        self.assertFalse(si._is_integral(True))
+        self.assertEqual(si._format_direction(90), "90")
+        self.assertEqual(si._format_direction(22.5), "22.5")
+
     def test_spec_validate_parses_cli_style_string(self):
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1",
                                 extreme_wind_ignore_dirs="22.5;45")

@@ -800,8 +800,23 @@ def _available_ignore_directions(cfd_rows: list[list[str]]) -> list[float]:
     return sorted(values)
 
 
-def _format_direction(value: float) -> str:
-    return str(int(value)) if value.is_integer() else f"{value:g}"
+def _is_integral(value) -> bool:
+    """整数值判定，兼容 int 与 float。
+
+    不要用 `value.is_integer()`：那是 **Python 3.12+** 才给 int 补上的方法，
+    3.11 下 `[90]` 这类整数入参会抛 AttributeError（启动器固定跑 py -3.11）。
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return value.is_integer()
+    return False
+
+
+def _format_direction(value) -> str:
+    return str(int(value)) if _is_integral(value) else f"{value:g}"
 
 
 def _resolve_ignore_dirs(values: list[float], cfd_rows: list[list[str]]) -> list[str]:
@@ -820,7 +835,7 @@ def _resolve_ignore_dirs(values: list[float], cfd_rows: list[list[str]]) -> list
         half_step = value in EXTREME_WIND_HALF_STEP_DIRECTIONS
         direction = (EXTREME_WIND_HALF_STEP_DIRECTIONS[value]
                      if half_step else value)
-        if not half_step and not direction.is_integer():
+        if not half_step and not _is_integral(direction):
             raise LookupError(
                 f"--extreme-wind-ignore-dirs 方向 {value:g} 不是库内整数方向或 "
                 "八个 22.5 度扇区标签之一（无唯一候选；fail-closed，未写库）；"

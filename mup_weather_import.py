@@ -1037,7 +1037,10 @@ def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,
         "INSERT INTO dbo.Climatologies (Id,Name,Summary_Description,Summary_Latitude,Summary_Longitude,"
         "Summary_MeasurementPeriodBeginning,Summary_MeasurementPeriodEnd,GroundElevation,Discriminator,"
         "CreationDate,ModificationDate,CreatorId,OwnerId,AccessLevel) VALUES ("
-        f"{_sql_literal(cid)},{_sql_text(spec.name)},{_sql_text(spec.description or "")},"
+        # 内层用单引号：双引号 f-string 里再套双引号是 PEP 701（Python 3.12+）才允许的，
+        # 而启动器固定跑 py -3.11（见「启动WT自动化总控台.bat」的 HEADLESS_ARGS=-3.11），
+        # 3.11 会报 "f-string: unmatched '('" 并让整个模块 import 失败。
+        f"{_sql_literal(cid)},{_sql_text(spec.name)},{_sql_text(spec.description or '')},"
         f"{float(spec.latitude)},{float(spec.longitude)},{_sql_datetime(begin)},{_sql_datetime(end)},"
         f"{float(spec.elevation)},{_sql_literal(DISC_CLIMATOLOGY)},SYSDATETIME(),SYSDATETIME(),"
         f"{_sql_literal(resolved_owner)},{_sql_literal(resolved_owner)},{int(spec.access_level)});"
@@ -1226,7 +1229,10 @@ def build_plan_multi(spec: MastSpec, files_by_height: dict[float, SourceFiles],
         "INSERT INTO dbo.Climatologies (Id,Name,Summary_Description,Summary_Latitude,Summary_Longitude,"
         "Summary_MeasurementPeriodBeginning,Summary_MeasurementPeriodEnd,GroundElevation,Discriminator,"
         "CreationDate,ModificationDate,CreatorId,OwnerId,AccessLevel) VALUES ("
-        f"{_sql_literal(cid)},{_sql_text(spec.name)},{_sql_text(spec.description or "")},"
+        # 内层用单引号：双引号 f-string 里再套双引号是 PEP 701（Python 3.12+）才允许的，
+        # 而启动器固定跑 py -3.11（见「启动WT自动化总控台.bat」的 HEADLESS_ARGS=-3.11），
+        # 3.11 会报 "f-string: unmatched '('" 并让整个模块 import 失败。
+        f"{_sql_literal(cid)},{_sql_text(spec.name)},{_sql_text(spec.description or '')},"
         f"{float(spec.latitude)},{float(spec.longitude)},{_sql_datetime(begin or datetime(1900, 1, 1))},"
         f"{_sql_datetime(end or datetime(1900, 1, 1))},"
         f"{float(spec.elevation)},{_sql_literal(DISC_CLIMATOLOGY)},SYSDATETIME(),SYSDATETIME(),"

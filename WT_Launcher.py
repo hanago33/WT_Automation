@@ -8419,7 +8419,8 @@ class LauncherApp:
             import mup_excel_build  # noqa: F401
             import mup_project_excel_fill  # noqa: F401
         except Exception as exc:  # noqa: BLE001
-            self._datalayer_dlg("showerror", label, "全链模块不可用：{}".format(exc))
+            self._datalayer_dlg("showerror", label,
+                                "全链模块不可用：{}{}".format(exc, _import_error_hint(exc)))
             return
         if self._datalayer_busy("_excel_chain_running", label):
             return
@@ -17012,6 +17013,31 @@ def _show_elevation_hint():
     )
 
 
+def _import_error_hint(exc):
+    """把「模块 import 失败」区分为环境问题与真实缺陷，给出可执行的下一步。
+
+    背景：各入口用 try/except 包住 import 并提示「XX 模块不可用：<异常>」。
+    这个兜底本身是对的（fail-closed，不崩窗口），但它会把「解释器版本不对」
+    显示成和「代码有 bug」一模一样的样子——用户看到
+    `f-string: unmatched '('` 只会以为功能坏了。这里按异常特征补一句人话。
+    """
+    text = str(exc)
+    version_related = (
+        isinstance(exc, SyntaxError)
+        or "f-string" in text
+        or "unmatched" in text
+        or "is_integer" in text
+    )
+    if version_related:
+        return (
+            "\n\n—— 这更像是解释器版本不匹配，不是功能缺陷。本项目兼容基线是 "
+            "Python {}.{}（启动 bat 固定跑 py -3.11），当前是 {}.{}。\n"
+            "请用「启动WT自动化总控台.bat」启动，或手动：py -3.11 WT_Launcher.py"
+            .format(MIN_PYTHON[0], MIN_PYTHON[1],
+                    sys.version_info[0], sys.version_info[1]))
+    return ""
+
+
 def _maybe_relaunch_elevated():
     """启动早期的自动提权入口：需要时先弹 UAC 以管理员重启，否则返回 False 正常启动。"""
     global _ELEVATION_HINT_SHOWN
@@ -17025,7 +17051,49 @@ def _maybe_relaunch_elevated():
     return False
 
 
+MIN_PYTHON = (3, 11)
+
+
+def _check_python_version():
+    """启动即校验解释器版本，把「版本不对」直说成版本问题。
+
+    为什么需要这道闸：启动 bat 固定跑 `py -3.11`，但开发者本地可能装了 3.14，
+    于是代码里一旦用了 3.12+ 才有的语法/API（PEP 701 的 f-string 引号复用、
+    `int.is_integer()`），在 3.14 下测全绿、在 3.11 下点按钮才炸，而且报错被
+    各入口的 try/except 包成「XX 模块不可用：f-string: unmatched '('」——
+    看起来像功能坏了，其实是解释器不对。这道闸让它一眼可见。
+
+    低于下限：直接弹框退出（模块多半 import 不了，继续跑没意义）。
+    高于下限：只警告——3.12+ 能跑，但代码必须保持 3.11 兼容，否则用户
+    换回 bat 启动就炸。这条警告是给改代码的人看的。
+    """
+    if sys.version_info[:2] < MIN_PYTHON:
+        message = (
+            "Python 版本过低：当前 {}.{}，需要 {}.{} 或更高。\n\n"
+            "请用「启动WT自动化总控台.bat」启动（它会选 py -3.11），"
+            "或手动运行：py -3.11 WT_Launcher.py".format(
+                sys.version_info[0], sys.version_info[1], *MIN_PYTHON))
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("Python 版本过低", message)
+            root.destroy()
+        except Exception:
+            pass
+        sys.stderr.write(message + "\n")
+        return False
+    if sys.version_info[:2] > MIN_PYTHON:
+        # 不阻断，但必须留痕：全仓代码以 3.11 为兼容基线（见 MIN_PYTHON 注释）。
+        sys.stderr.write(
+            "[WARN] 当前 Python {}.{}，本项目兼容基线是 {}.{}；"
+            "用更高版本验证过的代码不一定能在 bat 启动的 3.11 下运行。\n".format(
+                sys.version_info[0], sys.version_info[1], *MIN_PYTHON))
+    return True
+
+
 def main():
+    if not _check_python_version():
+        return
     if _maybe_relaunch_elevated():
         return
     wt_dpi.enable_process_dpi_awareness()
