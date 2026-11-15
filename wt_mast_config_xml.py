@@ -23,6 +23,9 @@ import re
 import sys
 
 # ── 固定模板：C1831配置信息1.xml（用户手工导出正确版，勿改结构/常量）──
+# 列名里的 125.00m 只是**占位锚点**：生成时一律被 tim 第 13 行的实际列名替换
+# （见 build_mast_config_xml 第 3 步）。2026-11-15 起示例项目已对齐为 125 m，
+# 故锚点也用 125，避免「模板写着 180、实际塔是 125」这种自相矛盾的文本。
 _TEMPLATE_XML = """<?xml version="1.0"?>
 <XMLSettings xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <Separator>4</Separator>
@@ -44,12 +47,12 @@ _TEMPLATE_XML = """<?xml version="1.0"?>
       <Height />
     </ColumnsSettings>
     <ColumnsSettings>
-      <Header>Ch2_Anem_180.00m_SE_Avg_m/s [m/s]</Header>
+      <Header>Ch2_Anem_125.00m_SE_Avg_m/s [m/s]</Header>
       <DataSens>44</DataSens>
       <Height>125</Height>
     </ColumnsSettings>
     <ColumnsSettings>
-      <Header>Ch13_Vane_180.00m_N_Avg_Deg []</Header>
+      <Header>Ch13_Vane_125.00m_N_Avg_Deg []</Header>
       <DataSens>92</DataSens>
       <Height>125</Height>
     </ColumnsSettings>
@@ -62,8 +65,8 @@ _TEMPLATE_XML = """<?xml version="1.0"?>
 </XMLSettings>"""
 
 # 模板内风速/风向列 Header 锚点（用于按 DataSens 精确替换；模板内唯一）
-_TEMPLATE_WIND_HEADER = "Ch2_Anem_180.00m_SE_Avg_m/s [m/s]"
-_TEMPLATE_DIR_HEADER = "Ch13_Vane_180.00m_N_Avg_Deg []"
+_TEMPLATE_WIND_HEADER = "Ch2_Anem_125.00m_SE_Avg_m/s [m/s]"
+_TEMPLATE_DIR_HEADER = "Ch13_Vane_125.00m_N_Avg_Deg []"
 
 _HEADER_LINE_NUMBER = 13     # tim 列头行（固定）
 _OUTPUT_SUFFIX = "配置信息.xml"

@@ -349,7 +349,8 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `seed` | bool | | true = 表单直建首种子；留空/false = 必须给 `clone-from` |
 | `clone-from` | str | | 同 case 既有综合 |
 | `configuration` / `stability` | str/int | | |
-| `density` / `altitude` / `sector-step` / `height` | float | | |
+| `density` / `altitude` / `sector-step` | float | | |
+| `height` | float | | 参考塔的**气象高度**兜底标量：只在「单塔且没给 `element-height`」时生效。模板里的 80 是示例数值，实际业务随项目变；`mup_project_excel_fill` 会显式写成参考塔的测量高度，不留 80 |
 | `use-turbulence` / `compute-profiles` / `compute-wake` / `compute-curtailment` / `compute-temporal` | bool | | 三态：`true` → `--x`、`false` → `--no-x`、留空 → 不传（克隆继承源行 / seed 走写者缺省） |
 | `compute-iec` / `compute-extreme-wind` | int | | 0/1 |
 | `reference-climatology` | str | | `--seed` 必填 |
@@ -600,6 +601,55 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 刷新能力。
 
 ## 7. 已知边界与坑
+
+### 7.0 「项目文件夹 → Excel」入口（`mup_project_excel_fill`）
+
+总控台「⚡ Excel 全链」的默认模式：读项目文件夹，按**唯一一份映射表**
+（`mup_project_excel_fill.build_rows`）注入模板副本，再交给 `run_chain`。
+这张映射表是「项目文件夹 → Excel」的唯一解释权所在，改它等于改业务口径。
+
+**生成的 10 个板块**：`project` / `site` / `terrain` / `roughness` / `weather` /
+`turbine` / `element` / `mapping` / `cfd` / `synthesis`。
+模板里的 `curtailment` / `large-park` / `export-result` 三张 sheet 会被**删掉**
+（不是留空表头）：留一张零数据行的空 sheet 等于声明了这一步却产不出东西，
+`run_chain` 会当 skipped 的空声明记一笔，而模板里那些行还指向本项目不存在的对象。
+
+**工作簿排版**（2026-11-15 加，只加样式不改值）：
+
+| 视觉 | 含义 |
+|---|---|
+| 绿底 | 本入口按项目文件夹算出的值 |
+| 橙底 | 本入口**显式清空**（模板有值但不适用于本项目，如 `weather.tim-from`） |
+| 灰底 | 沿用模板默认（**不是**本项目实测值，运行前请核对） |
+| 无底色 | 空，且本入口未定义来源 |
+| 表头深蓝底 + 批注 | 批注含该列类型/必填/候选值/取值来源；每表第一列表头批注末尾附图例 |
+
+另加：首行冻结 + 自动筛选 + 按内容宽度自适应（CJK 按双宽计）+ 按板块分类的标签页颜色。
+
+排版对写者零影响——`parse_workbook` 用 `iter_rows(values_only=True)` 读值。
+**不要**为了放图例而新建 sheet：未知 sheet 会被 `parse_workbook` 记警告，
+`build_workbook` 把它当硬错误。图例走文档属性 `title`/`description` + 表头批注。
+
+**三处必要换算**（照字面写会被写者拒绝）：
+
+1. Windographer `*-tim.txt` 走 `mast-txt` 列（写者 `--tim` 只收内部 `.tim`，按文件头判）；
+2. 给 `element-types` 时不能同时给 `wind-turbine-type`（写者判互斥）；
+3. `mapping` 角点跨度按模板步长取整（`Quad_Edge*_NbStep` 是整数列）。
+
+**高度语义**（最容易写错的一处）：
+
+| 列 | 含义 | 来源 |
+|---|---|---|
+| `weather.height` | 气象数据的**测量高度** | tim 风速通道表头 |
+| `element.z` | 测风点相对地表高度（= 轮毂高） | CFT信息.txt |
+| `synthesis.element-height` | 综合选用的**气象高度** | 同 `weather.height` |
+| `synthesis.height` | 单塔且无 `element-height` 时的兜底标量 | 本入口显式写参考塔测量高度 |
+
+前两者本应**一致**（不一致时 MUP 综合配置会提醒），不一致即告警要求核对。
+`synthesis.height` 的模板值是 80（示例数值，实际业务随项目变），本入口会覆盖成
+真实测量高度，避免删掉 `element-height` 后 80 静默顶上。
+
+### 其他坑
 
 | 现象 | 原因 | 处理 |
 |---|---|---|

@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -467,6 +468,13 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                         if _text(item.get("mastName")) in mast_measure_heights]
         if height_pairs:
             synthesis_row["element-height"] = ";".join(height_pairs)
+            # synthesis.height 是「单塔且不给 element-height」时才生效的兜底标量。
+            # 模板里它是 80（示例数值，实际业务必然不同），本入口显式覆盖成参考塔的
+            # 气象高度：这样即便有人删掉 element-height 单元格，也不会让 80 这个
+            # 测试数字静默顶上（写者会按 ClimatologyHeights 校验，80 不在层位表里
+            # 直接 LookupError——错得响，而不是错得安静）。
+            if reference_mast in mast_measure_heights:
+                synthesis_row["height"] = mast_measure_heights[reference_mast]
         synthesis_row["element-climatology"] = ";".join(
             "{}={}".format(_text(item.get("mastName")),
                            _text(item.get("meteoName")) or _text(item.get("mastName")))
@@ -495,6 +503,144 @@ def _cell_value(value: Any) -> Any:
     if isinstance(value, str):
         return value if value.strip() else None
     return value
+
+
+# ---------------------------------------------------------------------------
+# 排版：只加样式与批注，不动任何单元格值
+# ---------------------------------------------------------------------------
+# parse_workbook 用 iter_rows(values_only=True) 读值，样式/批注对校验零影响；
+# 这一层唯一目的是让工程师打开工作簿时能一眼分清「自动化算出来的」和「模板默认的」，
+# 而不是逐个单元格反推来源。
+
+# 单元格取值状态（决定底色）
+STATE_WRITTEN = "written"      # 本入口按项目文件夹算出来的值
+STATE_CLEARED = "cleared"      # 本入口显式清空（模板有值但不适用于本项目）
+STATE_TEMPLATE = "template"    # 沿用模板默认（非本项目实测）
+STATE_EMPTY = "empty"          # 空且本入口未定义来源
+
+_STATE_FILL = {
+    STATE_WRITTEN: "E8F5E9",   # 浅绿
+    STATE_CLEARED: "FFE0B2",   # 浅橙
+    STATE_TEMPLATE: "F2F2F2",  # 浅灰
+}
+_HEADER_FILL = "1F3864"
+_HEADER_FONT_COLOR = "FFFFFF"
+# 板块分类 → 标签页颜色（工程师按颜色就能找到要改的页）
+_TAB_COLORS = {
+    "project": "1F3864", "site": "1F3864",
+    "terrain": "2E7D32", "roughness": "2E7D32",
+    "weather": "1565C0", "turbine": "1565C0",
+    "element": "1565C0", "mapping": "1565C0",
+    "cfd": "6A1B9A", "synthesis": "6A1B9A",
+}
+
+_LEGEND = (
+    "REA · 项目文件夹 → 全链工作簿（mup_project_excel_fill 生成）\n"
+    "绿底 = 本入口按项目文件夹算出的值（核对来源后可直接改）\n"
+    "橙底 = 本入口显式清空（模板有值但不适用于本项目）\n"
+    "灰底 = 沿用模板默认（不是本项目实测值，运行前请核对）\n"
+    "无底色 = 空（本入口未定义来源）\n"
+    "表头批注 = 该列的类型/必填/候选值与取值说明（源自 mup_excel_build.SHEET_COLUMNS）"
+)
+
+
+def _cell_state(key: str, row: dict, defaults: dict) -> str:
+    """某列在某行的取值来源（决定底色）。纯函数，单测直接喂 dict。"""
+    if key in row:
+        return STATE_WRITTEN if _cell_value(row[key]) is not None else STATE_CLEARED
+    if _cell_value(defaults.get(key)) is not None:
+        return STATE_TEMPLATE
+    return STATE_EMPTY
+
+
+def _display_width(text: Any) -> int:
+    """终端/Excel 显示宽度：CJK 与全角字符按 2 计（openpyxl 的列宽单位近似字符宽）。"""
+    width = 0
+    for char in str(text):
+        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return width
+
+
+def _header_comment(sheet: str, key: str, states: set) -> str:
+    """表头批注：schema 文档 + 本表该列的实际取值来源。"""
+    spec = (eb.SHEET_COLUMNS.get(sheet) or {}).get(key) or {}
+    lines = []
+    marks = ["必填"] if spec.get("required") else []
+    lines.append("【{}】{}".format("·".join(marks) or "选填",
+                                   spec.get("type") or "未知类型"))
+    choices = spec.get("choices")
+    if choices:
+        lines.append("候选值：" + " / ".join(str(item) for item in choices))
+    note = _text(spec.get("note"))
+    if note:
+        lines.append(note)
+    source = {
+        STATE_WRITTEN: "本入口写入（项目文件夹解析结果）",
+        STATE_CLEARED: "本入口清空（模板值不适用于本项目）",
+        STATE_TEMPLATE: "沿用模板默认（非本项目实测，请核对）",
+        STATE_EMPTY: "空（本入口未定义来源）",
+    }
+    present = [source[state] for state in (STATE_WRITTEN, STATE_CLEARED, STATE_TEMPLATE)
+               if state in states]
+    if present:
+        lines.append("取值来源：" + "；".join(present))
+    return "\n".join(lines)
+
+
+def _style_sheet(ws, sheet: str, header: list, originals: list,
+                 sheet_rows: list, defaults: dict) -> None:
+    """给一张已写好值的 sheet 加排版（表头/底色/批注/列宽/冻结/筛选/标签色）。"""
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    last_col = get_column_letter(len(header))
+    header_font = Font(bold=True, color=_HEADER_FONT_COLOR)
+    header_fill = PatternFill("solid", start_color=_HEADER_FILL, end_color=_HEADER_FILL)
+    header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    # 每列在本表的取值来源集合（写进表头批注）
+    states_by_key: dict = {key: set() for key in header}
+    for row in sheet_rows:
+        for key in header:
+            states_by_key[key].add(_cell_state(key, row, defaults))
+
+    widths = [_display_width(_text(originals[index - 1]) or key)
+              for index, key in enumerate(header, start=1)]
+
+    for index, key in enumerate(header, start=1):
+        cell = ws.cell(row=1, column=index)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = header_align
+        comment_text = _header_comment(sheet, key, states_by_key[key])
+        if index == 1:
+            # 图例只挂在每张表第一列表头：悬停即可读到配色含义，且不新建 sheet
+            # （未知 sheet 会被 parse_workbook 记警告、被 build_workbook 判硬错误）。
+            comment_text = comment_text + "\n\n" + "─" * 20 + "\n" + _LEGEND
+        cell.comment = Comment(comment_text, "REA")
+        for row_offset, row in enumerate(sheet_rows, start=2):
+            value = _cell_value(row.get(key)) if key in row else _cell_value(
+                defaults.get(key))
+            state = _cell_state(key, row, defaults)
+            fill = _STATE_FILL.get(state)
+            if fill:
+                ws.cell(row=row_offset, column=index).fill = PatternFill(
+                    "solid", start_color=fill, end_color=fill)
+            if value is not None:
+                widths[index - 1] = max(widths[index - 1],
+                                        _display_width(value))
+
+    for index, key in enumerate(header, start=1):
+        ws.column_dimensions[get_column_letter(index)].width = min(
+            max(10, widths[index - 1] + 2), 46)
+
+    ws.row_dimensions[1].height = 30
+    ws.freeze_panes = "B2" if len(header) > 1 else "A2"
+    ws.auto_filter.ref = "A1:{}{}".format(last_col, max(ws.max_row, 2))
+    tab_color = _TAB_COLORS.get(sheet)
+    if tab_color:
+        ws.sheet_properties.tabColor = tab_color
 
 
 def _template_mapping_step(template: Path) -> Optional[float]:
@@ -540,6 +686,7 @@ def _write_workbook(template: Path, target: Path, rows: dict, warnings: list) ->
                 ws.append(header)
                 for row in sheet_rows:
                     ws.append([_cell_value(row.get(column)) for column in header])
+                _style_sheet(ws, sheet, header, header, sheet_rows, {})
                 warnings.append("模板缺 sheet「{}」：已按 schema 新建表头".format(sheet))
                 continue
             ws = book[sheet]
@@ -565,6 +712,13 @@ def _write_workbook(template: Path, target: Path, rows: dict, warnings: list) ->
                 merged.update(row)
                 for index, key in enumerate(header, start=1):
                     ws.cell(row=offset, column=index, value=_cell_value(merged.get(key)))
+            # 排版在值写完、且必须发生在回读校验之前之外——它只加样式/批注/列宽，
+            # 不碰单元格值，parse_workbook(values_only) 看不到任何差异。
+            _style_sheet(ws, sheet, header, originals, sheet_rows, defaults)
+        # 图例写进文档属性（不能新建 sheet：未知 sheet 会被 parse_workbook 记警告，
+        # build_workbook 把它当硬错误）。
+        book.properties.description = _LEGEND
+        book.properties.title = "MUP 全链工作簿（项目文件夹自动生成）"
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.with_name(target.name + ".tmp")
         book.save(str(temp))

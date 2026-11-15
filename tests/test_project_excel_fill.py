@@ -280,6 +280,26 @@ class TestBuildRowsMapping(unittest.TestCase):
         # 写者判 --element-type 与 --wind-turbine-type 互斥：后者必须留空
         self.assertIsNone(row.get("wind-turbine-type"))
 
+    def test_synthesis_height_overrides_template_default(self):
+        """synthesis.height 是「单塔且不给 element-height」才生效的兜底标量。
+
+        模板里它是 80（示例数值，实际业务必然不同）。本入口必须显式覆盖成参考塔的
+        气象高度，否则一旦有人删掉 element-height 单元格，80 就会静默顶上。
+        """
+        row = self.rows["synthesis"][0]
+        self.assertEqual(row["height"], 180.0)  # = 参考塔 M1 的 tim 测量高度
+        self.assertNotEqual(row["height"], 80)
+
+    def test_synthesis_height_absent_without_measurement(self):
+        """解析不出测量高度时不许编一个数：height 留空，由写者 fail-closed。"""
+        summary = _summary(mast_data=[
+            {"mastName": "M1", "tim": "", "ti": "", "tis": ""},
+            {"mastName": "M2", "tim": "", "ti": "", "tis": ""},
+        ])
+        rows, _warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertTrue(any("测量高度" in text for text in errors))
+        self.assertNotIn("height", rows["synthesis"][0])
+
     def test_no_rows_for_dropped_sheets(self):
         for sheet in fill.DROPPED_SHEETS:
             self.assertEqual(self.rows.get(sheet, []), [])
@@ -375,18 +395,101 @@ class TestExampleProjectWorkbook(unittest.TestCase):
         self.assertEqual(rows["project"][0]["name"], "202608_Test")
         self.assertEqual(rows["terrain"][0]["target-epsg"], 4531)
         self.assertEqual(rows["weather"][0]["name"], "C1831_125_Auto")
-        self.assertEqual(rows["weather"][0]["height"], 180.0)  # tim 通道 180.00m
+        # 示例项目已对齐：tim 通道高度 = CFT 塔高 = 125 m（用户授权修正测试数据）
+        self.assertEqual(rows["weather"][0]["height"], 125.0)  # tim 通道 125.00m
         self.assertEqual(rows["element"][0]["z"], 125.0)       # 测风点相对地表 = 轮毂高
         self.assertEqual(rows["turbine"][0]["version-name"], "华润Ⅰ类-0.429")
         self.assertEqual([row["label"] for row in rows["element"]],
                          ["C1831", "C1832", "JWD1", "JWD2", "JWD3"])
         self.assertEqual(rows["synthesis"][0]["reference-climatology"], "C1831_125_Auto")
+        # 两高度一致时不得产生「请核对」告警（这正是本波语义修正要保住的行为）
+        self.assertFalse([t for t in self.result.warnings if "不一致" in t],
+                         self.result.warnings)
+        # synthesis 的气象高度与 weather.height 同源，也必须是 125
+        self.assertEqual(rows["synthesis"][0]["element-height"], "C1831=125;C1832=125")
 
     def test_mapping_span_is_step_multiple(self):
         """模板步长参与映射：跨度必须是它的整数倍，否则写者 input_invalid 硬拒。"""
         row = self.result.rows["mapping"][0]
         for span in (row["se-x"] - row["nw-x"], row["nw-y"] - row["se-y"]):
             self.assertAlmostEqual(span % 100.0, 0.0, places=6)
+
+
+class TestWorkbookLayout(unittest.TestCase):
+    """排版层：只加样式/批注/列宽/冻结/筛选，不改任何单元格值。
+
+    这一层对写者零影响（parse_workbook 用 values_only 读值），但会让工程师打开
+    工作簿时分不清「自动化算的」和「模板默认的」——所以取值来源必须显式标色，
+    且配色/图例本身要有断言，不能只靠人眼看一眼。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import openpyxl
+        cls.temp = tempfile.mkdtemp(prefix="excel_chain_style_")
+        cls.target = Path(cls.temp) / "layout.xlsx"
+        # 直接喂合成行：排版层与「项目文件夹是否在」无关，不依赖示例项目存在。
+        rows, _warnings, _missing, errors = fill.build_rows(_summary(), SYNTH_POINTS)
+        assert not errors, errors
+        fill._write_workbook(fill.DEFAULT_TEMPLATE, cls.target, rows, [])
+        cls.book = openpyxl.load_workbook(cls.target)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.book.close()
+        except Exception:
+            pass
+        shutil.rmtree(cls.temp, ignore_errors=True)
+
+    def test_values_unchanged_by_styling(self):
+        """排版前后回读值完全一致（样式不得污染 parse_workbook 的结果）。"""
+        _tables, warnings, _dirs = eb.parse_workbook(self.target)
+        offenders = [t for t in warnings if "未知列" in t or "未知 sheet" in t]
+        self.assertEqual(offenders, [])
+
+    def test_header_style_on_every_generated_sheet(self):
+        for sheet in fill.GENERATED_SHEETS:
+            ws = self.book[sheet]
+            head = ws.cell(row=1, column=1)
+            self.assertTrue(head.font.b, sheet)
+            self.assertEqual(head.fill.start_color.rgb, "00" + fill._HEADER_FILL, sheet)
+            self.assertIsNotNone(head.comment, sheet)
+            self.assertGreaterEqual(ws.row_dimensions[1].height, 24, sheet)
+
+    def test_first_column_comment_carries_legend(self):
+        """图例挂在第一列表头批注里（不能新建 sheet：未知 sheet 是硬错误）。"""
+        for sheet in fill.GENERATED_SHEETS:
+            text = self.book[sheet].cell(row=1, column=1).comment.text
+            self.assertIn("绿底", text, sheet)
+            self.assertIn("橙底", text, sheet)
+            self.assertIn("灰底", text, sheet)
+
+    def test_freeze_and_filter(self):
+        for sheet in fill.GENERATED_SHEETS:
+            ws = self.book[sheet]
+            self.assertEqual(ws.freeze_panes, "B2", sheet)
+            self.assertTrue(ws.auto_filter.ref, sheet)
+
+    def test_no_extra_sheet_created(self):
+        self.assertEqual(sorted(self.book.sheetnames), sorted(fill.GENERATED_SHEETS))
+
+    def test_state_colors_are_distinct(self):
+        """三种状态三种底色，且空值不上色（否则「空」和「模板默认」看起来一样）。"""
+        self.assertEqual(len(set(fill._STATE_FILL.values())), 3)
+        self.assertNotIn(fill.STATE_EMPTY, fill._STATE_FILL)
+
+    def test_cell_state_classification(self):
+        self.assertEqual(fill._cell_state("name", {"name": "X"}, {}), fill.STATE_WRITTEN)
+        self.assertEqual(fill._cell_state("tim-from", {"tim-from": None},
+                                          {"tim-from": "testMESO"}), fill.STATE_CLEARED)
+        self.assertEqual(fill._cell_state("lat", {}, {"lat": 39.9}), fill.STATE_TEMPLATE)
+        self.assertEqual(fill._cell_state("wkt-file", {}, {}), fill.STATE_EMPTY)
+
+    def test_display_width_counts_cjk_as_two(self):
+        self.assertEqual(fill._display_width("abc"), 3)
+        self.assertEqual(fill._display_width("中"), 2)
+        self.assertEqual(fill._display_width(""), 0)
 
 
 class TestLauncherHelpers(unittest.TestCase):
