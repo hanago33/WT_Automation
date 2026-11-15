@@ -104,28 +104,59 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 | 环节 | 规则 |
 |---|---|
 | 默认库名 | `<生产库名>_<用途>_verify`，生产库名取 `mup_sql.default_db_name()`（唯一权威源）；不再逐入口写死字面量 |
-| 库不存在 | 弹框说明「只写副本库 / 生产库只读」，询问是否现在创建 |
-| 创建方式 | 复用 `tools/verify_form_fill_datalayer.build_copy_db`：`BACKUP ... WITH COPY_ONLY` + `RESTORE`，**生产库只做 SELECT 与 COPY_ONLY 备份**，不改一个字节 |
+| 库不存在 | 弹框说明「只写副本库 / 生产库只读」，让用户选建库方式 |
+| 创建方式 | 见下表两种；两者都走 `BACKUP ... WITH COPY_ONLY` + `RESTORE`，**生产库只做 SELECT 与 COPY_ONLY 备份**，不改一个字节 |
 | 探测不了 | 返回「未知」并明确报「连不上库」，**不谎报不存在**（否则会误触发建库） |
 
-手工建副本库（等价，任选其一）：
+两种建库方式（GUI 弹框「是 / 否」）：
+
+| 方式 | 内容 | 能否跑通全链 |
+|---|---|---|
+| **含数据**（推荐，默认） | COPY_ONLY 备份 + 还原整个生产库：表结构 + 现有站点/工程数据 | **能**。实测 10 步全通 |
+| **空库**（显式选项） | 同样还原，再禁用外键 → 逐表 DELETE → 恢复外键（`WITH CHECK CHECK`），得到结构完整、零数据行的库 | **不能**。见下方实测 |
+
+> **空库为什么跑不通（2026-11-15 实测，`MUPLocalDb_emptytest2_verify`，100 表 0 行）**
+> MUP 每个写者启动时都要从 `Identities` 表读 `MUPUserObject` 身份行来确定 OwnerId。
+> 空库没有这一行，于是：
+>
+> ```
+> project    failed  接口退出码 4：无法确定 OwnerId: no MUPUserObject in Identities
+> site       failed  接口退出码 4：无法确定 OwnerId: no MUPUserObject in Identities
+> terrain    failed  接口退出码 4：无法确定 OwnerId: no MUPUserObject in Identities
+> roughness  failed  接口退出码 7：站点不存在：202608_Test
+> weather / turbine  同样报 no MUPUserObject in Identities
+> element / mapping / cfd / synthesis  下游统一报 站点不存在
+> ```
+>
+> 因此 GUI 默认给「含数据」；空库保留给「结构检查 / 待补齐身份行」的场景，
+> 选中后会明确告警。要让空库可用，须先向 `Identities` 补一行 `MUPUserObject`——
+> 这一步的字段语义**尚未取证**，不要照猜。
+
+~~`DBCC CLONEDATABASE(...) WITH COPY_ONLY`~~ **这条写法是错的，别再用了**，两个原因
+（均为本机实测）：
+
+1. `DBCC CLONEDATABASE` **不接受 `COPY_ONLY` 选项** → `Msg 195 'COPY_ONLY' is not a recognized option`；
+2. 本机 SQL Server 是 **Express Edition 16.0**（`SERVERPROPERTY('Edition')`），
+   而 `DBCC CLONEDATABASE` **在 Express 上不提供** → 去掉 `COPY_ONLY` 后报
+   `Msg 615 Could not find database ID 5`。
+
+手工建副本库：
 
 ```bat
-:: A. 仓库自带工具（推荐；COPY_ONLY 备份 + RESTORE，用完删 .bak）
+:: A. 含数据副本（推荐；COPY_ONLY 备份 + RESTORE，用完删 .bak）
 python -c "import pathlib,tempfile;from tools.verify_form_fill_datalayer import build_copy_db;print(build_copy_db('MUPLocalDb_verify', pathlib.Path(tempfile.gettempdir())/'bak'))"
 
-:: B. DBCC CLONEDATABASE（只复制架构+统计，不含数据；适合只要空表结构）
-sqlcmd -S "(localdb)\Meteodyn" -Q "DBCC CLONEDATABASE(N'MUPLocalDb', N'MUPLocalDb_try_verify') WITH COPY_ONLY"
+:: B. 空库副本 = A 之后再清空数据行（只有 GUI 里有；对应
+::    WT_Launcher.LauncherApp._copy_db_clear_rows，禁用外键→逐表 DELETE→恢复外键）
 ```
 
-> 两者语义不同：**A 复制数据**（可用于「拿现有站点的真实行做参照」），
-> **B 只复制架构**（空库，适合从零建站时验证写者）。从零建站用 B 更贴合业务。
+> 空库没有独立的 CLI 入口，因为它**目前跑不通全链**（见上），只作结构检查用。
 
 ## 4. 运行示例
 
 ```powershell
 # 1) 先复制副本库（示例名必须落在白名单后缀）
-sqlcmd -S "(localdb)\Meteodyn" -Q "DBCC CLONEDATABASE(N'MUPLocalDb', N'MUPLocalDb_try_verify') WITH COPY_ONLY"
+python -c "import pathlib,tempfile;from tools.verify_form_fill_datalayer import build_copy_db;print(build_copy_db('MUPLocalDb_try_verify', pathlib.Path(tempfile.gettempdir())/'bak'))"
 
 # 2) dry-run：只产 plan/rollback，不写库
 python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
@@ -590,7 +621,8 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 2. 每个想验证的列都填**非默认值**；否则 SELECT 读回时分不清「Excel 生效」还是「默认兜底」。
 3. `real` 列读回有单精度显示误差（`0.15 → 0.15000001`），按语义比较。
 4. 完整回归入口：`tools/verify_fullchain_e2e.py`（apply → 断言 → 级联回滚 → 基线等值）。
-5. 生产库全程只读：`DBCC CLONEDATABASE ... WITH COPY_ONLY` 与 `SELECT`。
+5. 生产库全程只读：`BACKUP ... WITH COPY_ONLY` 与 `SELECT`（**不是** `DBCC CLONEDATABASE`，
+   见 §3.1 的实测说明）。
 6. `export-result` 是 E2E 报告里的**人工门**：脚本不执行它（全链样例新建站点故意不放
    导出行，Vault 里也没有真实 `.wrp`），验收结论不得把它算作通过。
 

@@ -8231,13 +8231,22 @@ class LauncherApp:
         return value[-1].strip() == "1"
 
     def _copy_db_prepare(self, label, db):
-        """不存在就按 COPY_ONLY 从生产库还原一个副本。返回 True=可用。
+        """不存在就让用户选建库方式并创建。返回 True=可用。
 
         为什么需要这一步：数据层入口一律只写副本库（保护生产库，这是对的），
         但副本库本身**不会凭空存在**。以前界面直接甩一个不存在的默认名，
         用户点开始只会拿到 `Cannot open database`，且不知道要做什么。
-        这里复用 tools/verify_form_fill_datalayer.build_copy_db（生产库严格只读：
-        只做 SELECT 与 BACKUP ... WITH COPY_ONLY，不写生产库）。
+
+        两种建法（用户选，默认含数据）：
+          · **含数据**（build_copy_db：BACKUP ... WITH COPY_ONLY + RESTORE）：
+            表结构 + 现有数据都在。**实测这是唯一能跑通全链的一种**：MUP 每个写者
+            启动时都要从 Identities 表读 `MUPUserObject` 身份行，空库没有这一行，
+            10 个步骤会全部以「无法确定 OwnerId: no MUPUserObject in Identities」
+            失败（2026-11-15 在 MUPLocalDb_emptytest2_verify 上实测）。
+          · **空库**（还原后清空数据行，保留结构）：库里只有结构，写进去的每一行
+            都来自本项目，验收时不会把旧项目的残留行误当成本次结果。**但目前跑不通**，
+            除非先补齐 MUP 的身份行；作为显式选项保留，并在选中时明确告警。
+        生产库在两种方式下都严格只读。
         """
         exists = self._copy_db_exists(db)
         if exists is True:
@@ -8248,19 +8257,44 @@ class LauncherApp:
                 "无法确认副本库 {} 是否存在（连不上库或读不到 master）。\n"
                 "请确认 MUP 的 LocalDB 实例已启动后再试。".format(db))
             return False
-        # 确认不存在 → 询问是否现在创建
-        if not self._datalayer_dlg(
-                "askyesno", label,
-                "副本库 {} 还不存在。\n\n"
-                "数据层写入只允许落在副本库（生产库 {} 严格只读，不会被写）。\n"
-                "是否现在从生产库 COPY_ONLY 备份并还原出这个副本库？\n"
-                "（只读生产库：只做 SELECT 与 BACKUP WITH COPY_ONLY，不改生产数据）".format(
-                    db, self._prod_db_name())):
+        choice = self._copy_db_ask_mode(label, db)
+        if not choice:
             return False
-        return self._copy_db_create(label, db)
+        return self._copy_db_create(label, db, choice)
 
-    def _copy_db_create(self, label, db):
-        """执行 COPY_ONLY 还原，返回 True=成功可用。"""
+    def _copy_db_ask_mode(self, label, db):
+        """询问建库方式：返回 "data"（含数据）/ "schema"（空库）/ ""（取消）。
+
+        用三段式对话框而不是 askyesno：两种建法语义差别大（一个空一个有旧数据），
+        必须让用户看见区别再选，不能用一个「是否创建」把语义糊过去。
+
+        默认推荐「含数据」，是因为实测空库跑不通全链：MUP 每个写者都要从
+        Identities 表读 MUPUserObject 身份行，空库没有它，全部步骤会失败。
+        「空库」保留为显式选项，但必须让用户看到这个后果。
+        """
+        message = (
+            "副本库 {} 还不存在，需要先建一个。\n\n"
+            "数据层写入只允许落在副本库；生产库 {} 严格只读，两种方式都不写它。\n\n"
+            "请选择建库方式：\n\n"
+            "【是】含现有数据（推荐，目前唯一能跑通全链）\n"
+            "    备份并还原整个生产库：表结构 + 现有站点/工程数据都在。\n"
+            "    MUP 写者需要库里的身份行（MUPUserObject），空库没有它会直接失败。\n"
+            "    代价：库里混着别的项目的数据，验收时注意别把旧行当成本次结果。\n\n"
+            "【否】空库（结构干净，但目前跑不通）\n"
+            "    只保留表结构，不含任何数据。写进去的每一行都来自本项目，\n"
+            "    验收最干净——但实测 10 个步骤会全部报\n"
+            "    「无法确定 OwnerId: no MUPUserObject in Identities」，\n"
+            "    除非你先手工补齐 MUP 身份行，否则这个库只能用于结构检查。"
+        ).format(db, self._prod_db_name())
+        answer = self._datalayer_dlg("askyesnocancel", label, message)
+        if answer is None:
+            return ""
+        return "data" if answer else "schema"
+
+    def _copy_db_create(self, label, db, mode="data"):
+        """建库。mode="data" 走 COPY_ONLY 还原；"schema" 还原后清空数据行。"""
+        if mode == "schema":
+            return self._copy_db_create_schema_only(label, db)
         try:
             from tools.verify_form_fill_datalayer import build_copy_db
         except Exception as exc:  # noqa: BLE001
@@ -8280,6 +8314,106 @@ class LauncherApp:
             return False
         self._datalayer_dlg("showinfo", label, message)
         return True
+
+    def _copy_db_create_schema_only(self, label, db):
+        """建**空副本库**：完整表结构 + 零数据行。
+
+        为什么不用 DBCC CLONEDATABASE（本机实测不可用，别照抄网上的写法）：
+          本机 SQL Server 是 **Express Edition 16.0**，`DBCC CLONEDATABASE` 在
+          Express 上不提供（实测报 Msg 615 "Could not find database ID"，三种重试
+          全失败）；而且它本来也不接受 `COPY_ONLY` 选项（Msg 195）。
+          手册里那条 `DBCC CLONEDATABASE(...) WITH COPY_ONLY` 是错的，已一并修正。
+
+        实际做法（已在本机验证：100 张表、总行数 0）：
+          1) 用既有的 build_copy_db 从生产库 COPY_ONLY 还原一个完整副本
+             （生产库只读，只做 SELECT + BACKUP WITH COPY_ONLY）；
+          2) 在副本里禁用全部外键 → 逐表 DELETE → 恢复外键（WITH CHECK CHECK），
+             得到「结构完整、零数据」的空库。
+
+        实测限制（2026-11-15，别把它当默认推荐）：
+          空库建出来是干净的，但**跑不通全链**。MUP 每个写者启动时都要从
+          Identities 表读 `MUPUserObject` 身份行，空库没有它，10 个步骤会全部报
+          「无法确定 OwnerId: no MUPUserObject in Identities」，站点类步骤再报
+          「站点不存在」。所以默认建法是「含数据」，空库只作结构检查/待补身份行时用。
+        """
+        try:
+            from tools.verify_form_fill_datalayer import build_copy_db
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", label,
+                                "建库工具不可用：{}{}".format(exc, _import_error_hint(exc)))
+            return False
+        prod = self._prod_db_name()
+        import tempfile
+        bak_dir = os.path.join(tempfile.gettempdir(), "mup_copy_db_bak")
+        try:
+            ok, message = build_copy_db(db, __import__("pathlib").Path(bak_dir))
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", label,
+                                "还原副本失败（异常）：{}".format(exc))
+            return False
+        if not ok:
+            self._datalayer_dlg("showerror", label, "还原副本失败：{}".format(message))
+            return False
+        cleared, detail = self._copy_db_clear_rows(db)
+        if not cleared:
+            self._datalayer_dlg(
+                "showerror", label,
+                "副本已还原但清空数据失败：{}\n\n"
+                "该库现处于「含数据」状态。若你就是要含数据的副本，可直接使用；\n"
+                "否则请删掉 {} 重来。".format(detail, db))
+            return False
+        self._datalayer_dlg(
+            "showwarning", label,
+            "空副本库 {} 已建好：结构完整、零数据行。\n\n"
+            "生产库 {} 未被修改（只做了 COPY_ONLY 备份）。\n"
+            "{}\n\n"
+            "⚠ 重要：这个空库**现在还不能跑全链**。MUP 的写者要从 Identities 表读\n"
+            "身份行 MUPUserObject，空库里没有它，各步骤会报\n"
+            "「无法确定 OwnerId: no MUPUserObject in Identities」。\n"
+            "要真正建站，请删掉 {} 后重建为「含数据」的副本库。".format(
+                db, prod, detail, db))
+        return True
+
+    @staticmethod
+    def _copy_db_clear_rows(db):
+        """清空副本库全部用户表的数据行，保留结构。返回 (ok, 说明)。
+
+        必须先禁用外键再逐表 DELETE（表间有引用，直接删会撞约束），删完
+        `WITH CHECK CHECK CONSTRAINT ALL` 把外键恢复为可信状态——只用
+        `CHECK CONSTRAINT ALL` 会把外键留在「不可信」状态，后续写入不校验。
+        """
+        try:
+            import mup_sql
+        except Exception as exc:  # noqa: BLE001
+            return False, "SQL 层不可用：{}".format(exc)
+        sql = """
+SET NOCOUNT ON;
+DECLARE @sql NVARCHAR(MAX) = N'';
+SELECT @sql = @sql + N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.'
+    + QUOTENAME(t.name) + N' NOCHECK CONSTRAINT ALL;' + CHAR(10)
+FROM sys.tables t WHERE t.is_ms_shipped = 0;
+EXEC sp_executesql @sql;
+SET @sql = N'';
+SELECT @sql = @sql + N'DELETE FROM ' + QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.'
+    + QUOTENAME(t.name) + N';' + CHAR(10)
+FROM sys.tables t WHERE t.is_ms_shipped = 0;
+EXEC sp_executesql @sql;
+SET @sql = N'';
+SELECT @sql = @sql + N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.'
+    + QUOTENAME(t.name) + N' WITH CHECK CHECK CONSTRAINT ALL;' + CHAR(10)
+FROM sys.tables t WHERE t.is_ms_shipped = 0;
+EXEC sp_executesql @sql;
+SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR(20));
+"""
+        try:
+            ok, out, err = mup_sql.run_sql(db, sql, timeout=900)
+        except Exception as exc:  # noqa: BLE001
+            return False, "清空异常：{}".format(exc)
+        if not ok:
+            return False, (err or out).strip()[:600]
+        tables = (out or "").strip().splitlines()
+        return True, "已清空 {} 张用户表的数据行（结构保留）".format(
+            tables[-1].strip() if tables else "?")
 
     def _datalayer_ask_copy_db(self, label, initialvalue):
         """副本库名输入 + 白名单守卫 + 存在性检查。取消/被拒/建库失败都返回 ""。"""

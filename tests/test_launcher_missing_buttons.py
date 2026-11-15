@@ -111,6 +111,9 @@ class MissingButtonsHarness(unittest.TestCase):
             patch.object(WT_Launcher.filedialog, "askdirectory",
                          side_effect=lambda **kwargs: self.pick_dir),
             patch.object(threading, "Thread", _SyncThread),
+            # 副本库存在性探测会真连 LocalDB（子进程），本文件只测表单/守卫，
+            # 直接声明「库已存在」放行；建库流程见 test_launcher_datalayer_ui.py。
+            patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True),
         ]
         for patcher in self.patchers:
             patcher.start()

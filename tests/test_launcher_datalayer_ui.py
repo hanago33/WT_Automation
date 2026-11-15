@@ -366,11 +366,16 @@ class TestCopyDbDefaultAndProbe(unittest.TestCase):
             self.assertTrue(app._copy_db_prepare("t", "x_verify"))
         self.assertEqual(asked, [], "库存在时不该弹任何对话框")
 
-    def test_prepare_declines_when_user_says_no(self):
+    def test_prepare_declines_when_user_cancels(self):
+        """取消建库（askyesnocancel 返回 None）→ 不建库、返回 False。
+
+        注意「否」不再是取消：三段式对话框里「否」= 建空库（见
+        TestCopyDbModeChoice）。取消是 Cancel。
+        """
         from unittest.mock import patch
         app = object.__new__(WT_Launcher.LauncherApp)
         app.root = None
-        app._datalayer_dlg = lambda kind, *a, **k: False   # 用户选「否」
+        app._datalayer_dlg = lambda kind, *a, **k: None   # 用户按 Cancel
         with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=False):
             self.assertFalse(app._copy_db_prepare("t", "x_verify"))
 
@@ -383,6 +388,84 @@ class TestCopyDbDefaultAndProbe(unittest.TestCase):
         with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=None):
             self.assertFalse(app._copy_db_prepare("t", "x_verify"))
         self.assertEqual(kinds, ["showerror"], "探测不了要说清是连不上库，不能猜")
+
+
+class TestCopyDbModeChoice(unittest.TestCase):
+    """建库方式询问的语义（2026-11-15 空库实测后调整）。
+
+    实测事实：空库（100 表 0 行）跑全链时 10 个步骤全部失败，根因是 MUP 写者
+    要从 Identities 表读 MUPUserObject 身份行，空库没有。因此：
+      · 默认/推荐必须是「含数据」；
+      · 「空库」仍可选，但弹框必须把后果写清楚，建完还要再告警一次。
+    """
+
+    def _ask(self, answer):
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = None
+        seen = {}
+
+        def dlg(kind, label, message, **kwargs):
+            seen["kind"] = kind
+            seen["message"] = message
+            return answer
+
+        app._datalayer_dlg = dlg
+        return app._copy_db_ask_mode("t", "MUPLocalDb_verify"), seen
+
+    def test_yes_means_data_mode(self):
+        """「是」= 含数据（默认推荐项，因为这是唯一跑得通的）。"""
+        self.assertEqual(self._ask(True)[0], "data")
+
+    def test_no_means_schema_mode(self):
+        self.assertEqual(self._ask(False)[0], "schema")
+
+    def test_cancel_returns_empty(self):
+        self.assertEqual(self._ask(None)[0], "")
+
+    def test_dialog_warns_empty_db_cannot_run_chain(self):
+        """空库选项必须写明「跑不通全链」及根因，不能只说「结构干净」。"""
+        _, seen = self._ask(None)
+        msg = seen["message"]
+        self.assertEqual(seen["kind"], "askyesnocancel")
+        self.assertIn("MUPUserObject", msg, "必须写明缺身份行这个真实根因")
+        self.assertIn("跑不通", msg, "必须直说空库目前跑不通")
+        self.assertIn("推荐", msg, "必须标出推荐项")
+        # 推荐项应指向含数据
+        rec = msg.split("推荐")[0].rsplit("【", 1)[-1]
+        self.assertIn("含现有数据", rec, "推荐项必须是含数据，不是空库")
+
+    def test_dialog_names_both_databases(self):
+        _, seen = self._ask(None)
+        self.assertIn("MUPLocalDb_verify", seen["message"])
+        self.assertIn(WT_Launcher.LauncherApp._prod_db_name(), seen["message"])
+
+
+class TestCopyDbCreateDispatch(unittest.TestCase):
+    """_copy_db_create 按 mode 分派，且默认 mode 必须是 data。"""
+
+    def test_default_mode_is_data(self):
+        import inspect
+        sig = inspect.signature(WT_Launcher.LauncherApp._copy_db_create)
+        self.assertEqual(sig.parameters["mode"].default, "data")
+
+    def test_schema_mode_dispatches_to_schema_only(self):
+        app = object.__new__(WT_Launcher.LauncherApp)
+        called = []
+        app._copy_db_create_schema_only = lambda label, db: called.append(db) or True
+        self.assertTrue(app._copy_db_create("t", "x_verify", "schema"))
+        self.assertEqual(called, ["x_verify"])
+
+    def test_data_mode_does_not_touch_schema_only(self):
+        from unittest.mock import patch
+        app = object.__new__(WT_Launcher.LauncherApp)
+        called = []
+        app._copy_db_create_schema_only = lambda label, db: called.append(db) or True
+        app._datalayer_dlg = lambda *a, **k: None
+        with patch("tools.verify_form_fill_datalayer.build_copy_db",
+                   return_value=(True, "ok")) as bc:
+            self.assertTrue(app._copy_db_create("t", "x_verify", "data"))
+        self.assertEqual(called, [], "data 模式不该走清空逻辑")
+        self.assertTrue(bc.called)
 
 
 if __name__ == "__main__":

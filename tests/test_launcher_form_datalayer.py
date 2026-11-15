@@ -219,6 +219,13 @@ class LauncherFormHarness(unittest.TestCase):
                              side_effect=self._note("showinfo")),
                 patch.object(WT_Launcher.messagebox, "askyesno", side_effect=self._ask_yes),
                 patch.object(threading, "Thread", _SyncThread),
+                # 副本库存在性探测会真的去连 LocalDB（mup_sql.run_sql → 子进程），
+                # 没被替身接住时整条用例会挂在等数据库上。这些用例关心的是表单
+                # 解析与写者调用，不是建库流程，所以直接声明「库已存在」放行。
+                # 建库流程本身由 tests/test_launcher_datalayer_ui.py 的
+                # TestCopyDbModeChoice / TestCopyDbCreateDispatch 覆盖。
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_exists",
+                             return_value=True),
             ]
             for patcher in patchers:
                 patcher.start()
