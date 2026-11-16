@@ -468,6 +468,30 @@ class TestExcelWiring(unittest.TestCase):
 
     def test_split_element_list_handles_spaces_and_empty_items(self):
         self.assertEqual(eb._split_element_list(" M1 , W1 ，,； "), ["M1", "W1"])
+
+    def test_one_config_call_per_site_case_config_across_call_groups(self):
+        """同一个配置的元素行落在**多个调用组**时，配置调用只能有一条、且排在全部元素调用之后。
+
+        调用分组键包含 vp-* / referential / allow-unverified-result-point / pcm
+        （见 build_argv 的 element 分支）。典型填法：mast 行填 vp-*、turbine 行不填 ⇒
+        同一 (site,case,config) 被拆成两组。若按调用组各发一条配置调用：
+          1) 同名配置会建两次，第二条必 CONFLICT；
+          2) 第一条配置调用排在自己组的元素行之后、却在别组元素行之前 ⇒ 写者解析不到
+             尚未写入的元素（PRECONDITION），整步必失败。
+        """
+        rows = [_row(label="M1", vp_hmin=20, vp_hmax=200, vp_step=20,
+                     config_create=True, **{"config-elements": "M1, WT1"}),
+                _row(label="WT1", kind="turbine", config_create=True,
+                     **{"config-elements": "WT1;M1"})]
+        calls = self._argv(rows)
+        element_calls = [c for c in calls if "--config-name" not in c]
+        config_calls = [c for c in calls if "--config-name" in c]
+        self.assertEqual(len(element_calls), 2, calls)      # 两组元素调用（原分组逻辑不动）
+        self.assertEqual(len(config_calls), 1, calls)       # 配置只建一次
+        self.assertEqual(calls[-1], config_calls[0])        # 且排在全部元素调用之后
+        elements = [calls[-1][i + 1] for i, token in enumerate(calls[-1])
+                    if token == "--element"]
+        self.assertEqual(elements, ["M1", "WT1"])           # 并集、去重保序
         self.assertEqual(eb._split_element_list(""), [])
         self.assertEqual(eb._split_element_list(None), [])
         # label 里的空格是名字的一部分，不按空白切
