@@ -370,7 +370,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `access-level` | int | | 0/1/2 |
 | `air-density` / `hub-height` / `elevation` | float | | `air-density`：单行可留空（取 .wtg）；**同名多行每行必填**，同密度重复直接拒绝 |
 | `golden-power` / `golden-thrust` | path | | 金样功率/推力曲线 |
-| `owner-id` | str | | 库内所有权 Id（`Ownership` 表）；留空 = 写者自动取 `dbo.Identities` 里 `MUPUserObject` 行的 Id（`TOP 1`）；填了就原样写入，不校验库内是否存在 |
+| `owner-id` | str | | 库内所有权 Id；留空 = 写者自动取 `dbo.Identities` 里 `Discriminator='MUPUserObject'` 的 `TOP 1 Id`（按 `Id` 排序）；填了就原样写入，**不查 `Ownership` 表、不按同名解析、也不校验库内是否存在** |
 
 **turbine 行形状（P1-11，2026-11-14）**：行键 = `name`。同名多行 = **同一机型的多套
 不同密度曲线**（每行一个 `.wtg`、一个 `air-density`、一个 `version-name`），编排器按
