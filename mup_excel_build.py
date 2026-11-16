@@ -416,6 +416,10 @@ SYNTHESIS_COLUMNS = {
     "weighting-zone-elements": _col(
         "str", note="划入该信任系数组的元素，逗号/分号分隔（如 WT1,WT2）；"
                     "文本原样转发，存在性/重复归写者判"),
+    # 2026-11-16：新列一律**追加在末尾**（样例表头也按此顺序只追加，不回退既有列）。
+    "allow-no-cfd-result": _col(
+        "bool", note="豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合"
+                     "做占位才用；结果登记探针读不到仍 fail-closed"),
 }
 
 # 这 5 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
@@ -1692,6 +1696,8 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "extreme-wind-reference", row.get("extreme-wind-reference"))
             _flag(argv, "wind-turbine-type", row.get("wind-turbine-type"))
             _flag_bool(argv, "clear-extreme-wind-reference", row.get("clear-extreme-wind-reference"))
+            # 2026-11-16：结果文件门禁逃生口（列名=flag 名；false/空都不传）。
+            _flag_bool(argv, "allow-no-cfd-result", row.get("allow-no-cfd-result"))
             # 每塔映射（P1-2/P1-3 seed 侧接线，2026-11-13）：列名复数、flag 名单数
             # （element-types → --element-type / temporal-elements → --temporal-element），
             # 其余两列列名=flag 名。空单元格不传任何 flag（走写者缺省）。

@@ -160,6 +160,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_cfd_import  # 只读复用结果登记探针（mup_cfd_import 不 import 本模块，反向导入不成环）
 import mup_weather_import as mw  # 错误代数 / SQL 工具 / 白名单（与站点/地形接口同款复用）
 import mup_pcm
 
@@ -1368,7 +1369,9 @@ class SynthesisSpec:
                  # P1-4：单组信任系数/权重区（三个参数必须同时给或同时不给）
                  weighting_zone_name: Optional[str] = None,
                  weighting_zone_weights: Optional[list[str] | dict[str, Any]] = None,
-                 weighting_zone_elements: Optional[list[str]] = None) -> None:
+                 weighting_zone_elements: Optional[list[str]] = None,
+                 # P2-7 继续有效：新参数仍追加在签名末尾（本次 --allow-no-cfd-result）。
+                 allow_no_cfd_result: bool = False) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -1470,6 +1473,9 @@ class SynthesisSpec:
                 raw_params.extend(params)
         self.param: list[str] = list(raw_params)
         self.param_overrides: dict[str, Any] = {}
+        # --allow-no-cfd-result：刻意建空综合做占位时的显式逃生口。只跳过「至少一个
+        # 完整结果」这条判定；探针读不到（DB_GUARD/unknown）依旧 fail-closed。
+        self.allow_no_cfd_result = bool(allow_no_cfd_result)
 
     @staticmethod
     def _parse_seed_pairs(items: list[str], flag: str,
@@ -1855,6 +1861,10 @@ class WritePlan:
     # 目标元素 Id -> 期望被划入组的 CPM 行数（写后校验 group-by 全等）
     weighting_zone_cpm_rows: dict = field(default_factory=dict)
     weighting_zone_cpm_rows_updated: int = 0
+    # 计划级提示（不是错误）：例如「M 个 CFD 对象中仅 K 个有完整结果族」或
+    # 「已显式豁免：工况无完整 CFD 结果」。与 warnings（源数据降级/继承告警）分开，
+    # 便于下游按「门禁放行条件」精确读取；to_dict 原样带出。
+    notes: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = self.__dict__.copy()
@@ -2198,6 +2208,78 @@ def _guard_wtt_subtree(db: str, row: list[str]) -> Optional[mw.ImportResult]:
     return None
 
 
+# --- CFD 结果文件门禁（三态：未知 ≠ 空）-----------------------------------------
+#
+# 「有 DASCFDObject」只证明综合能挂哪些 CFD 行，不证明那些 CFD 算完了。真实负向金样
+# `202608_Test`/WT：16 个 `DASCFDObject`，每个 `CFDResultFiles` 计数 = 0、
+# `MAX(ExecutionStatus)` = 0（ProcessStatusEnum.Unknown）；正向金样生产 `MUPLocalDb`
+# 的 DEMO/WT：16 个对象、每个 9 个结果行、`ExecutionStatus` = 2。旧门禁只看对象是否存在，
+# 于是没算完的工况照样能建综合，用户在 GUI 的「对应热稳定度的 CFD 结果」里才发现选不到。
+#
+# 判据不在本模块另立：`mup_cfd_import.probe_case_result_families` 已经拥有
+# `CFDResultFiles × Files.Discriminator` 的 9 族齐套口径（且做了 Case GUID 白名单）。
+# 这里只做接线与三态判定：探针读不到 = unknown（fail-closed），不是「没有结果」。
+
+def _probe_cfd_results(db: str, case_id: str) -> mw.ImportResult:
+    """只读问一次「本 Case 名下 CFD 的结果族齐套情况」。
+
+    探针本身把查询失败折算成 DB_GUARD；这里再兜一层模块级异常，保证任何失败都
+    以 ImportResult 的形状回到判定处，绝不会冒成「读不到 = 0 个齐套」。
+    """
+    try:
+        return mup_cfd_import.probe_case_result_families(db, case_id)
+    except Exception as exc:  # noqa: BLE001 - 探针炸了 = unknown，不是 0
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "结果登记探针不可用: " + str(exc))
+
+
+def _count_field(data: dict, key: str) -> Optional[int]:
+    """探针负载里的计数：取不到/不是整数 → None（unknown，不折算成 0）。"""
+    try:
+        return int(str(data.get(key)).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _judge_cfd_results(probe: mw.ImportResult, cfd_object_count: int,
+                       allow_no_cfd_result: bool,
+                       notes: list[str]) -> Optional[mw.ImportResult]:
+    """三态判定：探针失败 → PRECONDITION；0 个齐套 → PRECONDITION（除非显式豁免）；
+    部分齐套 → 放行并记 note；全部齐套 → 放行。
+
+    `cfd_object_count` 是本次（可能按热稳定度过滤后的）DASCFDObject 数。探针的
+    `cfd_total` 只统计**至少有一行结果登记**的 CFD，所以 0 文件的对象不会出现在里面；
+    取两者较大值作为「M 个 CFD 对象」的口径，避免把 16 个对象里只有 2 个有结果的
+    工况说成「2 个对象全齐」。
+    """
+    if not probe.ok:
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            "无法确认 CFD 结果状态：%s（只读探针未给出判定；fail-closed，未写库）"
+            % (probe.message or "原因未知"))
+    data = probe.data or {}
+    total = _count_field(data, "cfd_total")
+    complete = _count_field(data, "complete_count")
+    if total is None or complete is None:
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            "无法确认 CFD 结果状态：只读探针负载缺 cfd_total/complete_count"
+            "（fail-closed，未写库）")
+    total = max(total, int(cfd_object_count))
+    if complete <= 0:
+        if allow_no_cfd_result:
+            notes.append("已显式豁免：工况无完整 CFD 结果（--allow-no-cfd-result）")
+            return None
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            "工况 %d 个 CFD 对象均无结果文件（CFDResultFiles=0 / 未算完）；"
+            "先在 MUP 里算完 CFD 再建综合" % int(cfd_object_count))
+    if complete < total:
+        notes.append("%d 个 CFD 对象中仅 %d 个有完整结果族，其余未算完"
+                     % (total, complete))
+    return None
+
+
 # --- 计划 ----------------------------------------------------------------------
 
 def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
@@ -2300,6 +2382,14 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                                "工况没有 CFD 计算结果（DASCFDObject）——新建综合必须先有 CFD 结果"
                                + (f"（Stability={spec.stability} 过滤后为空）" if spec.stability is not None else ""))
     cfd_ids = [r[0] for r in cfd_rows]
+
+    # 3b) 结果文件门禁（三态）：对象存在 ≠ 算完了。探针只读复用 mup_cfd_import 的
+    # 9 族齐套口径；读不到 = unknown，不能当成「没有结果」也不能当成「有结果」。
+    notes: list[str] = []
+    gate = _judge_cfd_results(_probe_cfd_results(db, case_id), len(cfd_rows),
+                              spec.allow_no_cfd_result, notes)
+    if gate:
+        return gate
 
     # 4) 同名/同序号冲突
     new_number = max(a["number"] for a in _analyses_of_case(db, case_id)) + 1
@@ -3007,7 +3097,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         weighting_zone_element_labels=list(zone["element_labels"]) if zone else [],
         weighting_zone_cpm_rows=dict(zone["cpm_rows"]) if zone else {},
         weighting_zone_cpm_rows_updated=(sum(zone["cpm_rows"].values())
-                                         if zone else 0))
+                                         if zone else 0),
+        notes=notes)
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -3173,6 +3264,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     ComputationId 只从本 case 既有综合借键（唯一硬 Unknown，见模块头注）。
     """
     warnings: list[dict] = []
+    notes: list[str] = []
 
     # 0) --seed 专有表列契约（克隆路径不查这些表）
     for table, schema in (("WRAWTType", T_WRAWTYPE),) + SEED_WT_COPY_TABLES:
@@ -3227,6 +3319,13 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
             "工况没有 CFD 计算结果（DASCFDObject）——新建综合必须先有 CFD 结果"
             + (f"（Stability={spec.stability} 过滤后为空）" if spec.stability is not None else ""))
     cfd_ids = [r[0] for r in cfd_rows]
+
+    # 2b) 结果文件门禁（三态）：与克隆路径同一个判据/同一段报文；seed 分支保持
+    # 「内部 raise PreconditionError、build_plan 统一折算 PRECONDITION」的既有约定。
+    gate = _judge_cfd_results(_probe_cfd_results(db, case_id), len(cfd_rows),
+                              spec.allow_no_cfd_result, notes)
+    if gate:
+        raise PreconditionError(gate.message)
 
     # 3) 键映射来源：既有综合沿用借键路径；零综合时 PCM 才是 ComputationId 母体。
     analyses = _analyses_of_case(db, case_id)
@@ -3949,7 +4048,8 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         weighting_zone_element_labels=list(zone["element_labels"]) if zone else [],
         weighting_zone_cpm_rows=dict(zone["cpm_rows"]) if zone else {},
         weighting_zone_cpm_rows_updated=(sum(zone["cpm_rows"].values())
-                                         if zone else 0))
+                                         if zone else 0),
+        notes=notes)
     data = {"plan_obj": plan, "plan": plan.to_dict(),
             "cfd_sectors": [{"id": r[0], "direction": int(r[1]), "stability": int(r[2])}
                             for r in cfd_rows],
@@ -4795,6 +4895,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--weighting-zone-elements", action="append", default=None,
                    metavar="ELEMENT[,ELEMENT...]",
                    help="划入该信任系数组的元素（可重复；元素 label|Id，逗号/分号分隔）")
+    p.add_argument("--allow-no-cfd-result", dest="allow_no_cfd_result",
+                   action="store_true",
+                   help="豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合"
+                        "做占位时才用；结果登记探针读不到（unknown）仍 fail-closed，"
+                        "plan.notes 会记「已显式豁免」")
     p.add_argument("--db", required=True, help="目标数据库名（生产库 MUPLocalDb 一律拒绝）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--out-dir")
@@ -4853,7 +4958,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         extreme_wind_ignore_dirs=args.extreme_wind_ignore_dirs,
         weighting_zone_name=args.weighting_zone_name,
         weighting_zone_weights=args.weighting_zone_weights,
-        weighting_zone_elements=args.weighting_zone_elements)
+        weighting_zone_elements=args.weighting_zone_elements,
+        allow_no_cfd_result=args.allow_no_cfd_result)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None)
     if args.json:
@@ -4877,6 +4983,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                       f" cfds={plan.get('cfd_count', '')}")
         for w in result.data.get("warnings") or []:
             print("  warn: " + w.get("message", ""))
+        for note in (plan or {}).get("notes") or []:
+            print("  note: " + str(note))
         for issue in result.issues:
             print("  issue: " + issue.code + " " + issue.message)
     return result.exit_code()

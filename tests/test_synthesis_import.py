@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mup_weather_import as mw
 import mup_synthesis_import as si
+import mup_excel_build as eb
 
 DB_OK = "MUPLocalDb_site_verify"
 SITE_ID = "11111111-1111-1111-1111-111111111111"
@@ -218,19 +219,46 @@ def _wtt_guard_rules():
     ]
 
 
-class ReadChannels:
-    """接管两条读通道：普通定宽读 `_rows` + P1-A 的变长定宽读 `_sized_rows`/`_var_width`。"""
+def _probe_result(complete_count=0, cfd_total=0, ok=True, message=""):
+    """只读结果登记探针的返回形状（mup_weather_import.ImportResult，不连库）。"""
+    return mw.ImportResult(
+        ok, mw.ImportCode.OK if ok else mw.ImportCode.DB_GUARD, message,
+        data={"case_id": CASE_ID, "cfd_total": cfd_total,
+              "complete_count": complete_count, "per_cfd": {}})
 
-    def __init__(self, expectations):
+
+class ReadChannels:
+    """接管两条读通道：普通定宽读 `_rows` + P1-A 的变长定宽读 `_sized_rows`/`_var_width`。
+
+    `probe`：结果登记探针的替身（默认「本 fake 库的 CFD 全齐套」）。探针是只读
+    SELECT，走 mup_cfd_import 自己的通道而不是 `si._rows`，所以这里单独接管；
+    负例显式传 `_probe_result(...)`，正面用例保持默认完整。
+    """
+
+    def __init__(self, expectations, probe=None):
         self.fake = _fake_rows(expectations)
         self.probes: list[str] = []
         self.widths: list[int] = []
         self.sized_sqls: list[str] = []
         self.reads: list[str] = []      # 定宽通道看过的 SQL（代码页安全性要断言查重语句）
+        self.cfd_total = 0
+        self.probe = probe
+        self.probe_calls: list[tuple[str, str]] = []
 
     def _rows(self, db, sql, timeout=600):
         self.reads.append(sql)
-        return self.fake(db, sql)
+        rows = self.fake(db, sql)
+        if "JOIN dbo.CFD cfd ON" in " ".join(sql.split()):
+            self.cfd_total = len(rows or [])
+        return rows
+
+    def _probe_cfd(self, db, case_id):
+        self.probe_calls.append((db, case_id))
+        if callable(self.probe):
+            return self.probe(db, case_id)
+        if self.probe is not None:
+            return self.probe
+        return _probe_result(self.cfd_total, self.cfd_total)
 
     def _sized(self, db, sql, width, timeout=600):
         # 没有宽度就不许走变长通道：这正是 P1-A 的失效形态（默认 -W 按 256 字符裁）。
@@ -247,6 +275,7 @@ class ReadChannels:
             mock.patch.object(si, "_rows", side_effect=self._rows),
             mock.patch.object(si, "_sized_rows", side_effect=self._sized),
             mock.patch.object(si, "_var_width", side_effect=self._width),
+            mock.patch.object(si, "_probe_cfd_results", side_effect=self._probe_cfd),
         ]
         for patcher in self._patches:
             patcher.start()
@@ -715,11 +744,13 @@ class TestBuildPlan(unittest.TestCase):
         self.assertTrue(result.ok, result.message)
         return result.data["plan_obj"]
 
-    def _try_build_plan(self, cfd_rows=None, extra_rules=None, **spec_kwargs):
+    def _try_build_plan(self, cfd_rows=None, extra_rules=None, probe=None,
+                        **spec_kwargs):
         """负例用：不预设 result.ok，由调用方断言失败码/消息。"""
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1", **spec_kwargs)
         with ReadChannels(self._expectations(cfd_rows=cfd_rows,
-                                             extra_rules=extra_rules)):
+                                             extra_rules=extra_rules),
+                          probe=probe):
             return si.build_plan(spec, DB_OK)
 
     def _plan_and_channels(self, wtt_values=None, extra_rules=None,
@@ -1155,6 +1186,97 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(result.exit_code(), 7)
         self.assertIn("源快照不完整", result.message)
         self.assertIn("WTTypeCertification", result.message)
+
+
+class TestCfdResultGate(unittest.TestCase):
+    """2026-11-16 门禁硬化：CFD 对象存在 ≠ CFD 算完了。
+
+    负向金样 `202608_Test`/WT：16 个 DASCFDObject、每个 CFDResultFiles=0、
+    MAX(ExecutionStatus)=0；正向金样生产 `MUPLocalDb` DEMO/WT：16 个对象、每个 9 行、
+    ExecutionStatus=2。本类只驱动假探针，不连库、不启动 MUP。
+    """
+
+    def setUp(self):
+        self.builder = TestBuildPlan()
+
+    def _build(self, probe, **spec_kwargs):
+        return self.builder._try_build_plan(probe=probe, **spec_kwargs)
+
+    def test_objects_without_result_files_are_precondition(self):
+        res = self._build(_probe_result(complete_count=0, cfd_total=0))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertEqual(res.exit_code(), 7)
+        self.assertIn("3 个 CFD 对象均无结果文件", res.message)
+        self.assertIn("先在 MUP 里算完 CFD", res.message)
+
+    def test_probe_unknown_is_precondition_not_zero(self):
+        res = self._build(_probe_result(ok=False,
+                                        message="Login failed for user 'x'"))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("无法确认 CFD 结果状态", res.message)
+        self.assertIn("Login failed", res.message)
+
+    def test_partial_completion_passes_with_note(self):
+        res = self._build(_probe_result(complete_count=2, cfd_total=16))
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["notes"],
+                         ["16 个 CFD 对象中仅 2 个有完整结果族，其余未算完"])
+
+    def test_all_complete_passes_without_note(self):
+        res = self._build(_probe_result(complete_count=3, cfd_total=3))
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["notes"], [])
+
+    def test_allow_no_cfd_result_escape_hatch_passes_with_note(self):
+        res = self._build(_probe_result(complete_count=0, cfd_total=0),
+                          allow_no_cfd_result=True)
+        self.assertTrue(res.ok, res.message)
+        self.assertIn("已显式豁免：工况无完整 CFD 结果", res.data["plan"]["notes"][0])
+
+    def test_allow_hatch_does_not_mask_unknown(self):
+        """逃生口只跳过「至少一个完整结果」；探针读不到仍 fail-closed。"""
+        res = self._build(_probe_result(ok=False, message="sqlcmd 超时"),
+                          allow_no_cfd_result=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("无法确认 CFD 结果状态", res.message)
+
+    def test_probe_wired_with_case_guid(self):
+        """证明门禁真的调了探针（而不是被测试替身顺手关掉）。"""
+        channels = ReadChannels(self.builder._expectations())
+        with channels:
+            res = si.build_plan(si.SynthesisSpec(site="DEMO", clone_from="综合1"), DB_OK)
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(channels.probe_calls, [(DB_OK, CASE_ID)])
+
+    def test_parser_accepts_allow_no_cfd_result(self):
+        args = si._build_parser().parse_args(
+            ["--site", "DEMO", "--db", DB_OK, "--allow-no-cfd-result"])
+        self.assertTrue(args.allow_no_cfd_result)
+        default = si._build_parser().parse_args(["--site", "DEMO", "--db", DB_OK])
+        self.assertFalse(default.allow_no_cfd_result)
+        self.assertFalse(si.SynthesisSpec(site="DEMO").allow_no_cfd_result)
+
+
+class TestSynthesisCfdResultExcelWiring(unittest.TestCase):
+    """Excel 列 allow-no-cfd-result：schema 末尾追加 + true/false 透传成 CLI flag。"""
+
+    @staticmethod
+    def _argv(value):
+        row = {"site": "DEMO", "name": "综合豁免", "allow-no-cfd-result": value}
+        return eb.build_argv("synthesis", [row], "MUPLocalDb_x_verify", False,
+                             None, [], None, None)[0]
+
+    def test_column_declared_last_as_bool(self):
+        self.assertEqual(list(eb.SYNTHESIS_COLUMNS)[-1], "allow-no-cfd-result")
+        self.assertEqual(eb.SYNTHESIS_COLUMNS["allow-no-cfd-result"]["type"], "bool")
+
+    def test_true_forwards_flag_and_false_or_blank_does_not(self):
+        self.assertIn("--allow-no-cfd-result", self._argv(True))
+        self.assertNotIn("--allow-no-cfd-result", self._argv(False))
+        self.assertNotIn("--allow-no-cfd-result", self._argv(None))
 
 
 class TestVerify(unittest.TestCase):

@@ -127,12 +127,28 @@ def _key_rows():
     return rows
 
 
-class FakeSeedDb:
-    """按 SQL 片段分派的假读通道；overrides 优先（负例用）。"""
+def _probe_result(complete_count=0, cfd_total=0, ok=True, message=""):
+    """只读结果登记探针的返回形状（mup_weather_import.ImportResult，不连库）。"""
+    return mw.ImportResult(
+        ok, mw.ImportCode.OK if ok else mw.ImportCode.DB_GUARD, message,
+        data={"case_id": CASE_ID, "cfd_total": cfd_total,
+              "complete_count": complete_count, "per_cfd": {}})
 
-    def __init__(self, overrides=None):
+
+class FakeSeedDb:
+    """按 SQL 片段分派的假读通道；overrides 优先（负例用）。
+
+    `probe`：结果登记探针替身。默认「本 fake 库的 CFD 全齐套」；负例显式传
+    `_probe_result(...)`。探针走 mup_cfd_import 自己的读通道，故与 `si._rows`
+    分开接管。
+    """
+
+    def __init__(self, overrides=None, probe=None):
         self.overrides = dict(overrides or {})
         self.calls = []
+        self.cfd_total = 0
+        self.probe = probe
+        self.probe_calls = []
 
     def _rules(self):
         rules = []
@@ -196,19 +212,36 @@ class FakeSeedDb:
         self.calls.append(s)
         for needle, rows in self.overrides.items():
             if needle in s:
+                if needle == "JOIN dbo.CFD cfd ON":
+                    self.cfd_total = len(rows or [])
                 return rows
         for needle, rows in self._rules():
             if needle in s:
+                if needle == "JOIN dbo.CFD cfd ON":
+                    self.cfd_total = len(rows or [])
                 return rows
         raise AssertionError("未预期的查询: " + s[:240])
 
+    def _probe_cfd(self, db, case_id):
+        self.probe_calls.append((db, case_id))
+        if callable(self.probe):
+            return self.probe(db, case_id)
+        if self.probe is not None:
+            return self.probe
+        return _probe_result(self.cfd_total, self.cfd_total)
+
     def __enter__(self):
-        self._patch = mock.patch.object(si, "_rows", side_effect=self)
-        self._patch.start()
+        self._patches = [
+            mock.patch.object(si, "_rows", side_effect=self),
+            mock.patch.object(si, "_probe_cfd_results", side_effect=self._probe_cfd),
+        ]
+        for patcher in self._patches:
+            patcher.start()
         return self
 
     def __exit__(self, *exc):
-        self._patch.stop()
+        for patcher in self._patches:
+            patcher.stop()
         return False
 
 
@@ -219,8 +252,8 @@ def seed_spec(**kw):
     return si.SynthesisSpec(**base)
 
 
-def build(spec=None, rules=None):
-    fake = FakeSeedDb(rules)
+def build(spec=None, rules=None, probe=None):
+    fake = FakeSeedDb(rules, probe=probe)
     with fake:
         result = si.build_plan(spec or seed_spec(), DB_OK)
     return result, fake
@@ -234,11 +267,11 @@ PCM_KEYS = {
 }
 
 
-def build_zero_synthesis(pcm_keys=None, rules=None, spec=None):
+def build_zero_synthesis(pcm_keys=None, rules=None, spec=None, probe=None):
     """Build a zero-synthesis seed with a fake PCM key-map reader."""
     merged = dict(ZERO_SYNTHESIS)
     merged.update(rules or {})
-    fake = FakeSeedDb(merged)
+    fake = FakeSeedDb(merged, probe=probe)
     keys = PCM_KEYS if pcm_keys is None else pcm_keys
     with fake, mock.patch.object(si.mup_pcm, "read_key_map", return_value=keys):
         result = si.build_plan(spec or seed_spec(), DB_OK)
@@ -905,6 +938,54 @@ class TestSeedCliAndRun(unittest.TestCase):
         self.assertFalse(verified.ok)
         self.assertEqual(verified.code, mw.ImportCode.VERIFY)
         self.assertIn("cpm_keys_match_source", verified.message)
+
+
+class TestSeedCfdResultGate(unittest.TestCase):
+    """--seed 路径的结果文件门禁：与克隆路径同一判据、同一段报文（内部 raise）。
+
+    负向金样 `202608_Test`/WT 的 16 个 CFD 全 0 结果行；正向金样生产 `MUPLocalDb`
+    DEMO/WT 每个 9 行。这里只驱动假探针，不连库。
+    """
+
+    def test_objects_without_result_files_are_precondition(self):
+        result, fake = build(probe=_probe_result(complete_count=0, cfd_total=0))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertEqual(result.exit_code(), 7)
+        self.assertIn("均无结果文件", result.message)
+        self.assertIn("先在 MUP 里算完 CFD", result.message)
+        self.assertEqual(fake.probe_calls, [(DB_OK, CASE_ID)])
+
+    def test_internal_gate_raises_precondition_error(self):
+        """seed 分支内部保持「raise PreconditionError」约定（build_plan 统一折算）。"""
+        with FakeSeedDb(probe=_probe_result(complete_count=0, cfd_total=0)):
+            with self.assertRaises(si.PreconditionError):
+                si._build_seed_plan(seed_spec(), DB_OK, SITE_ID, "DEMO", CASE_ID,
+                                    "WT", CFG_ID, "CaseElementConfiguration", 4)
+
+    def test_probe_unknown_is_precondition_not_zero(self):
+        result, _ = build(probe=_probe_result(ok=False, message="sqlcmd 超时"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("无法确认 CFD 结果状态", result.message)
+        self.assertIn("sqlcmd 超时", result.message)
+
+    def test_partial_completion_passes_with_note(self):
+        result, _ = build(probe=_probe_result(complete_count=2, cfd_total=16))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.data["plan"]["notes"],
+                         ["16 个 CFD 对象中仅 2 个有完整结果族，其余未算完"])
+
+    def test_all_complete_passes_without_note(self):
+        result, _ = build(probe=_probe_result(complete_count=2, cfd_total=2))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.data["plan"]["notes"], [])
+
+    def test_allow_no_cfd_result_escape_hatch_passes_with_note(self):
+        result, _ = build(seed_spec(allow_no_cfd_result=True),
+                          probe=_probe_result(complete_count=0, cfd_total=0))
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("已显式豁免：工况无完整 CFD 结果", result.data["plan"]["notes"][0])
 
 
 class TestUnreadableDbIsTyped(unittest.TestCase):
