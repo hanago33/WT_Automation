@@ -60,6 +60,9 @@ from pathlib import Path
 from typing import Optional
 
 import mup_weather_import as mw
+# 配置解析只在元素侧有一份实现（_require_config：不存在 ⇒ PRECONDITION、读库异常 ⇒ DB_GUARD）。
+# 2026-11-16 起本模块不再自己写「配置存在性」SQL，避免两处口径分叉。
+import mup_element_import as el
 
 __all__ = ["MappingSpec", "MappingPlan", "build_plan", "apply_plan", "run", "main"]
 
@@ -294,10 +297,6 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True) -> m
         case_rows = mw._query_rows(
             db, "SELECT Id FROM dbo.Cases WHERE Parent_Id=" + mw._sql_literal(site["id"])
                 + " ORDER BY Name;")
-        conf_rows = mw._query_rows(
-            db, "SELECT cf.Id FROM dbo.Configurations cf WHERE cf.Case_Id IN ("
-                "SELECT Id FROM dbo.Cases WHERE Parent_Id=" + mw._sql_literal(site["id"]) + ")"
-                " AND cf.Name=" + mw._sql_text(spec.config_name) + ";")
         ref_rows = mw._query_rows(
             db, "SELECT COUNT(*) FROM dbo.Elements WHERE Parent_Id=" + mw._sql_literal(site["id"])
                 + " AND Discriminator IN ('MTDElementMast','MTDElementWindTurbine')"
@@ -327,16 +326,26 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True) -> m
     if dup:
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                "同名绘图元素已存在: " + spec.label + "（留空 Label 可自动编号）")
-    if link_configuration and not conf_rows:
-        notes.append("未找到 %s，只写 Elements 行、不写 Configuration_Element" % spec.config_name)
-        link_configuration = False
+    # 2026-11-16：配置不存在**不再静默降级**成「只写 Elements 行」。挂不上配置的绘图在
+    # GUI 里就是「没有配置的元素」，比一次失败的调用更难发现；而且同一件事在
+    # mup_element_import._resolve_config 那边是 fail-closed 的，两条路径口径必须一致。
+    # 只有显式 --no-link（link_configuration=False）才允许不写连接行。
+    configuration_id = ""
+    if link_configuration:
+        # 连接行挂在计划使用的这个 Case 的配置上（不是「站点任意 Case 里的同名配置」）。
+        configuration_id, conf_err = el._require_config(db, case_rows[0][0], spec.config_name)
+        if conf_err:
+            return mw.ImportResult(
+                False, conf_err.code,
+                conf_err.message + "；如确实只写元素行、不挂配置，请显式加 --no-link",
+                issues=conf_err.issues)
 
     # G-1：非整数跨度已在 spec.validate() 计划期硬拒，这里拿到的必然是整倍数。
     nb_x, nb_y = spec.nb_steps()
 
     plan = MappingPlan(
         spec=spec, element_id=str(uuid.uuid4()), site_id=site["id"], case_id=case_rows[0][0],
-        configuration_id=(conf_rows[0][0] if conf_rows else ""),
+        configuration_id=configuration_id,
         label=_next_label(db, site["id"], spec.label),
         nb_step_x=int(round(nb_x)), nb_step_y=int(round(nb_y)),
         origin_x=spec.nw_x, origin_y=spec.se_y, link_configuration=bool(link_configuration),

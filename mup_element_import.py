@@ -57,6 +57,7 @@ import mup_pcm
 __all__ = [
     "ElementSpec", "ElementPlan", "parse_element_arg", "build_plan", "apply_plan",
     "run", "main", "parse_ground_elevation",
+    "ConfigPlan", "build_config_plan", "apply_config_plan", "create_config",
 ]
 
 DISC_MAST = "MTDElementMast"
@@ -193,20 +194,54 @@ def _resolve_site_and_case(db: str, site: Optional[str], case: str
     return rows[0][1], rows[0][2], rows[0][0], None
 
 
+def _config_ids_by_name(db: str, case_id: str, config_name: str) -> list[str]:
+    """该案例下名为 config_name 的配置 Id 清单（schema 无唯一约束 ⇒ 可能 >1 行）。
+
+    配置名是用户可输中文的文本列，比较字面量走 _sql_text；case_id 是 GUID 维持 lit。
+    """
+    lit = mw._sql_literal
+    rows = mw._query_rows(db, f"SELECT Id FROM dbo.Configurations WHERE Case_Id={lit(case_id)} "
+                              f"AND Name={_sql_text(config_name)};")
+    return [str(r[0]) for r in rows]
+
+
+def _available_config_names(db: str, case_id: str) -> str:
+    """该案例现有配置名（报错用，口径同 _resolve_config 的「可用: …」）。"""
+    lit = mw._sql_literal
+    rows = mw._query_rows(db, f"SELECT Name FROM dbo.Configurations WHERE Case_Id={lit(case_id)};")
+    return "、".join(str(r[0]) for r in rows) or "(无)"
+
+
 def _resolve_config(db: str, case_id: str, config_name: str
                     ) -> tuple[Optional[str], Optional[str]]:
-    lit = mw._sql_literal
     try:
-        # R2：配置名是用户可输中文的文本列走 _sql_text；case_id 是 GUID 维持 lit。
-        rows = mw._query_rows(db, f"SELECT Id FROM dbo.Configurations WHERE Case_Id={lit(case_id)} "
-                                  f"AND Name={_sql_text(config_name)};")
-        if not rows:
-            names = mw._query_rows(db, f"SELECT Name FROM dbo.Configurations WHERE Case_Id={lit(case_id)};")
-            avail = "、".join(str(r[0]) for r in names) or "(无)"
-            return None, f"配置不存在: {config_name}（该案例可用: {avail}）"
+        ids = _config_ids_by_name(db, case_id, config_name)
+        if not ids:
+            return None, "配置不存在: %s（该案例可用: %s）" % (
+                config_name, _available_config_names(db, case_id))
     except Exception as exc:
         return None, f"无法读取目标库: {exc}"
-    return rows[0][0], None
+    return ids[0], None
+
+
+def _require_config(db: str, case_id: str, config_name: str
+                    ) -> tuple[Optional[str], Optional[mw.ImportResult]]:
+    """fail-closed 版解析：配置不存在 ⇒ PRECONDITION（要先去建配置），读库异常 ⇒ DB_GUARD。
+
+    与 _resolve_config 共用同一份查法与措辞；差别只在错误代数——写元素时挂不到的配置
+    是「缺前置」，静默降级成「只写元素行」会让库里留下没人挂得上的元素
+    （mup_mapping_import 2026-11-16 起同口径）。
+    """
+    try:
+        ids = _config_ids_by_name(db, case_id, config_name)
+        if not ids:
+            return None, mw.ImportResult(
+                False, mw.ImportCode.PRECONDITION,
+                "配置不存在: %s（该案例可用: %s）" % (
+                    config_name, _available_config_names(db, case_id)))
+    except Exception as exc:
+        return None, mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
+    return ids[0], None
 
 
 def _check_wtg(db: str, wtg: str) -> tuple[Optional[dict], Optional[str]]:
@@ -600,6 +635,388 @@ def apply_plan(db: str, plan: ElementPlan) -> mw.ImportResult:
     return verified
 
 
+# --- 配置创建（按显式清单） ---------------------------------------------------
+# 2026-11-16：用户报「元素的配置项完全没有配置」，一个站点一般要两个配置：
+#   NoMapping（全部风机 + 测风塔）与 Mapping（同上 + 绘图）。
+# 库结构实测（生产 MUPLocalDb 与副本库一致）：
+#   dbo.Configurations 只有 3 列 Id / Name / Case_Id，(Case_Id,Name) 上**没有**唯一约束
+#   （同名在 schema 层面合法 ⇒ 写者必须自己拦）；
+#   dbo.Configuration_Element(ConfigurationId, ElementId) 是复合主键，同一元素可挂多个配置。
+# 配置组成是**逐配置任意的**，不存在推导规则：副本库 Mapping=1 绘图+2 塔+3 机、
+# Nomapping=2 塔+3 机；生产 DEMO「不带绘图」=1 塔+6 机、「没绘图」=1 塔+144 机。
+# 所以本接口只接受**显式元素清单**（label 优先、元素 Id 兜底），拒绝「按元素类型自动推断
+# 该建哪几个配置」的想象——那种规则在真实库里立刻就会被反例打死。
+
+_DISC_LABEL = {disc: _KIND_LABEL[kind] for kind, disc in DISC_BY_KIND.items()}
+
+
+def _decode_utf16_hex(token: Optional[str]) -> str:
+    """sqlcmd hex 通道回读的 nvarchar 原值（mw._sql_text 的逆操作）。
+
+    元素 label 要参与「输入 label == 库内 label」的比较，不能读裸文本：值里的竖线
+    会打断 _query_rows 的列切分（其后各列全体错位），非 ASCII 还会被 CP936 再翻一次。
+    """
+    text = str(token or "").strip()
+    if not text:
+        return ""
+    return bytes.fromhex(text).decode("utf-16-le")
+
+
+def _site_element_index(db: str, site_id: str) -> list[dict]:
+    """站点下全部元素 (Id, Label, Discriminator)；Label 走 hex 通道。"""
+    lit = mw._sql_literal
+    rows = mw._query_rows(
+        db,
+        "SELECT Id, CONVERT(varchar(max), CONVERT(varbinary(max), ISNULL(Label,N'')), 2), "
+        "Discriminator FROM dbo.Elements WHERE Parent_Id=" + lit(site_id) + ";")
+    out: list[dict] = []
+    for r in rows:
+        out.append({
+            "id": str(r[0]),
+            "label": _decode_utf16_hex(r[1] if len(r) > 1 else ""),
+            "discriminator": str(r[2]) if len(r) > 2 else "",
+        })
+    return out
+
+
+def _resolve_config_elements(db: str, site_id: str, site_name: str, keys: list[str]
+                             ) -> tuple[Optional[list[dict]], Optional[mw.ImportResult]]:
+    """元素标识清单 → 元素行。label 优先、元素 Id 兜底；**任何一个解析不到即拒**（不静默跳过）。"""
+    try:
+        index = _site_element_index(db, site_id)
+    except Exception as exc:
+        return None, mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
+    available = "、".join(
+        "%s(%s)" % (e["label"], _DISC_LABEL.get(e["discriminator"], e["discriminator"]))
+        for e in index) or "(无)"
+    by_label: dict[str, list[dict]] = {}
+    by_id: dict[str, dict] = {}
+    for elem in index:
+        by_label.setdefault(elem["label"], []).append(elem)
+        by_id[elem["id"].strip().lower()] = elem
+
+    resolved: list[dict] = []
+    missing: list[str] = []
+    ambiguous: list[str] = []
+    duplicated: list[str] = []
+    seen: set[str] = set()
+    for key in keys:
+        if key in seen:
+            duplicated.append(key)
+            continue
+        seen.add(key)
+        hits = by_label.get(key) or []
+        if len(hits) == 1:
+            resolved.append(hits[0])
+            continue
+        if len(hits) > 1:
+            ambiguous.append("%s（同名 %d 行，Id: %s）" % (
+                key, len(hits), "、".join(str(e["id"]) for e in hits)))
+            continue
+        hit = by_id.get(key.lower())
+        if hit:
+            resolved.append(hit)
+        else:
+            missing.append(key)
+    problems: list[mw.ImportIssue] = []
+    if missing:
+        problems.append(mw.ImportIssue(
+            mw.ImportCode.PRECONDITION,
+            "站点 %s 下找不到元素: %s（该站点现有元素: %s）"
+            % (site_name, "、".join(missing), available)))
+    if ambiguous:
+        problems.append(mw.ImportIssue(
+            mw.ImportCode.PRECONDITION,
+            "元素在站点下不唯一（同名跨类型），请改用元素 Id: " + "；".join(ambiguous)))
+    if duplicated:
+        problems.append(mw.ImportIssue(mw.ImportCode.INPUT,
+                                       "元素清单重复: " + "、".join(duplicated)))
+    if problems:
+        code = (mw.ImportCode.PRECONDITION
+                if any(p.code == mw.ImportCode.PRECONDITION for p in problems)
+                else mw.ImportCode.INPUT)
+        return None, mw.ImportResult(False, code, "；".join(p.message for p in problems),
+                                     issues=problems)
+    return resolved, None
+
+
+@dataclass
+class ConfigPlan:
+    site_id: str
+    site_name: str
+    case_id: str
+    config_id: str
+    config_name: str
+    elements: list[dict] = field(default_factory=list)   # [{id,label,discriminator}]
+    replace: bool = False
+    old_config_id: str = ""
+    old_config_name: Optional[str] = None
+    old_element_ids: list[str] = field(default_factory=list)
+    sql: str = ""
+    rollback_sql: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "site_id": self.site_id, "site_name": self.site_name,
+            "case_id": self.case_id, "config_id": self.config_id,
+            "config_name": self.config_name, "replace": self.replace,
+            "element_count": len(self.elements),
+            "elements": [dict(e) for e in self.elements],
+            # replace 的快照写进计划：回滚脚本据此还原旧行，人工核查也看得到被让位的行。
+            "replaced_config": ({"id": self.old_config_id, "name": self.old_config_name,
+                                 "element_ids": list(self.old_element_ids)}
+                                if self.old_config_id else None),
+        }
+
+
+def _snapshot_config(db: str, config_id: str) -> tuple[Optional[dict], Optional[str]]:
+    """旧配置行快照（Id + Name 原值 + 旧连接行）。
+
+    Name 原值走 hex 回读（DATALENGTH 判 NULL）：还原时必须写回**库内原值**，而不是
+    用户这次输入的名字——(Case_Id,Name) 无唯一约束、列排序规则还可能大小写/尾空格不敏感，
+    用输入值还原会把让位前的行悄悄改名。
+    """
+    lit = mw._sql_literal
+    rows = mw._query_rows(
+        db,
+        "SELECT CASE WHEN Name IS NULL THEN -1 ELSE DATALENGTH(Name) END, "
+        "ISNULL(CONVERT(varchar(max), CONVERT(varbinary(max), Name), 2), '') "
+        "FROM dbo.Configurations WHERE Id=" + lit(config_id) + ";")
+    if not rows:
+        return None, "快照旧配置失败（查无此行）: " + config_id
+    r = rows[0]
+    try:
+        name = None if int(r[0]) < 0 else _decode_utf16_hex(r[1] if len(r) > 1 else "")
+    except (ValueError, TypeError, IndexError) as exc:
+        return None, "快照旧配置失败（回读无法解析: %s）" % exc
+    links = [str(x[0]) for x in mw._query_rows(
+        db, "SELECT ElementId FROM dbo.Configuration_Element WHERE ConfigurationId="
+        + lit(config_id) + ";")]
+    return {"id": config_id, "name": name, "links": links}, None
+
+
+def build_config_plan(db: str, config_name: str, element_keys: Optional[list[str]] = None,
+                      site: Optional[str] = None, case: str = DEFAULT_CASE_NAME,
+                      replace: bool = False, allow_empty: bool = False) -> mw.ImportResult:
+    """按**显式元素清单**建一个配置（写 Configurations + Configuration_Element）。
+
+    element_keys：元素 label（站点内唯一时）或元素 Id；顺序即连接行写入顺序。
+    replace：同名配置先删（旧连接行 + 旧配置行）再建，回滚脚本按快照还原旧行。
+    """
+    issues: list[mw.ImportIssue] = []
+    name = str(config_name or "").strip()
+    if not name:
+        issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "配置名不能为空"))
+    keys = [str(k).strip() for k in (element_keys or []) if str(k or "").strip()]
+    if not keys and not allow_empty:
+        issues.append(mw.ImportIssue(
+            mw.ImportCode.INPUT,
+            "配置不含任何元素（确认要建空配置请显式 --allow-empty）；"
+            "配置组成必须逐配置显式给出，本接口不按元素类型推断"))
+    if issues:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
+
+    site_id, site_name, case_id, err = _resolve_site_and_case(db, site, case)
+    if err:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, err)
+    elements, bad = _resolve_config_elements(db, site_id, site_name, keys)
+    if bad:
+        return bad
+
+    try:
+        existing = _config_ids_by_name(db, case_id, name)
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
+    if len(existing) > 1:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "该案例已有 %d 个同名配置「%s」((Case_Id,Name) 无唯一约束，schema 允许同名)；"
+            "无法安全 --replace，请先人工清理" % (len(existing), name))
+    if existing and not replace:
+        try:
+            avail = _available_config_names(db, case_id)
+        except Exception as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
+        return mw.ImportResult(
+            False, mw.ImportCode.CONFLICT,
+            "配置已存在: %s（该案例现有: %s）；重建（先删后建）请加 --replace" % (name, avail))
+
+    old: Optional[dict] = None
+    if existing:
+        old, serr = _snapshot_config(db, existing[0])
+        if serr:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, serr)
+
+    lit = mw._sql_literal
+    config_id = str(uuid.uuid4())
+    stmts: list[str] = []
+    if old:
+        # replace：先删旧连接行再删旧配置行（Configuration_Element 引用 Configurations）
+        stmts.append("DELETE FROM dbo.Configuration_Element WHERE ConfigurationId="
+                     + lit(old["id"]) + ";")
+        stmts.append("DELETE FROM dbo.Configurations WHERE Id=" + lit(old["id"]) + ";")
+    stmts.append("INSERT INTO dbo.Configurations (Id,Name,Case_Id) VALUES ("
+                 + lit(config_id) + "," + _sql_text(name) + "," + lit(case_id) + ");")
+    for elem in elements:
+        stmts.append(
+            "INSERT INTO dbo.Configuration_Element (ConfigurationId,ElementId) VALUES ("
+            + lit(config_id) + "," + lit(elem["id"]) + ");")
+    sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;" + chr(10)
+           + chr(10).join(stmts) + chr(10) + "COMMIT;" + chr(10))
+
+    # 回滚逆序：新连接行 → 新配置行 → 还原旧配置行 → 还原旧连接行
+    roll: list[str] = [
+        "DELETE FROM dbo.Configuration_Element WHERE ConfigurationId=" + lit(config_id) + ";",
+        "DELETE FROM dbo.Configurations WHERE Id=" + lit(config_id) + ";",
+    ]
+    if old:
+        roll.append("INSERT INTO dbo.Configurations (Id,Name,Case_Id) VALUES ("
+                    + lit(old["id"]) + "," + _sql_text(old["name"]) + "," + lit(case_id) + ");")
+        for element_id in old["links"]:
+            roll.append(
+                "INSERT INTO dbo.Configuration_Element (ConfigurationId,ElementId) VALUES ("
+                + lit(old["id"]) + "," + lit(element_id) + ");")
+    rollback = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;" + chr(10)
+                + chr(10).join(roll) + chr(10) + "COMMIT;" + chr(10))
+
+    plan = ConfigPlan(site_id=site_id, site_name=site_name, case_id=case_id,
+                      config_id=config_id, config_name=name, elements=elements,
+                      replace=bool(old is not None),
+                      old_config_id=(old["id"] if old else ""),
+                      old_config_name=(old["name"] if old else None),
+                      old_element_ids=(list(old["links"]) if old else []),
+                      sql=sql, rollback_sql=rollback)
+    return mw.ImportResult(True, mw.ImportCode.OK, "配置写入计划已生成",
+                           data={"plan": plan.to_dict(), "plan_obj": plan})
+
+
+def _verify_config(db: str, plan: ConfigPlan) -> mw.ImportResult:
+    """写后校验：配置行在（Id + Case_Id + 名称库内判等）、连接行数 == 期望、每个 ElementId 都在。
+
+    全部只回 COUNT / 0-1：文本名判等走库内表达式（mw._sql_text_eq），不读回裸文本
+    （P0-5 同族：值里的竖线会把读回行拆错位，假校验比不校验更危险）。
+    """
+    lit = mw._sql_literal
+    ids = [str(e["id"]) for e in plan.elements]
+    expected = len(ids)
+    id_list = ",".join(lit(i) for i in ids) if ids else "NULL"
+    linked_in_set = ("(SELECT COUNT(*) FROM dbo.Configuration_Element ce WHERE ce.ConfigurationId="
+                     + lit(plan.config_id) + " AND ce.ElementId IN (" + id_list + "))")
+    if ids:
+        values = ",".join("(%s)" % lit(i) for i in ids)
+        present = ("(SELECT COUNT(*) FROM (VALUES " + values + ") v(Id) WHERE EXISTS ("
+                   "SELECT 1 FROM dbo.Configuration_Element ce WHERE ce.ConfigurationId="
+                   + lit(plan.config_id) + " AND ce.ElementId=v.Id))")
+    else:
+        present = "0"
+    old_rows = ("(SELECT COUNT(*) FROM dbo.Configurations WHERE Id=" + lit(plan.old_config_id) + ")"
+                if plan.old_config_id else "0")
+    sql = (
+        "SELECT "
+        "(SELECT COUNT(*) FROM dbo.Configurations WHERE Id=" + lit(plan.config_id)
+        + " AND Case_Id=" + lit(plan.case_id) + "), "
+        "(SELECT ISNULL((SELECT " + mw._sql_text_eq("Name", plan.config_name)
+        + " FROM dbo.Configurations WHERE Id=" + lit(plan.config_id) + "), 0)), "
+        "(SELECT COUNT(*) FROM dbo.Configuration_Element WHERE ConfigurationId="
+        + lit(plan.config_id) + "), "
+        + linked_in_set + ", " + present + ", " + old_rows + ";")
+    try:
+        rows = mw._query_rows(db, sql)
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, f"写后校验失败: {exc}")
+    if not rows:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, "配置行不存在")
+    r = rows[0]
+    if len(r) < 6:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               "写后校验回读列数不足：期望 6，实得 %d（%r）" % (len(r), r))
+    try:
+        checks = {
+            "config_row": int(r[0]) == 1,
+            "config_name": int(r[1]) == 1,
+            "link_count": int(r[2]) == expected,
+            "link_no_stray": int(r[3]) == expected,
+            "every_element_linked": int(r[4]) == expected,
+            "replaced_config_removed": int(r[5]) == 0,
+        }
+    except (ValueError, TypeError, IndexError) as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               "写后校验回读无法解析: %s（row=%r）" % (exc, r),
+                               data={"row": r})
+    if not all(checks.values()):
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验不一致",
+                               data={"checks": checks, "row": r})
+    return mw.ImportResult(True, mw.ImportCode.OK, "写后校验通过",
+                           data={"checks": checks, "element_count": expected})
+
+
+def apply_config_plan(db: str, plan: ConfigPlan, allow_prod: bool = False) -> mw.ImportResult:
+    if mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if not mw.is_prod_db(db) and not mw.apply_ok(db):
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    ok, out, err = mw._run_sql(db, plan.sql)
+    if not ok:
+        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"写库失败: {err or out}")
+    verified = _verify_config(db, plan)
+    if verified.ok:
+        return verified
+    # 同 element/mapping 口径：已提交事务与计划漂移 ⇒ 自动跑 rollback.sql 并把结果写进负载。
+    rb_ok, rb_out, rb_err = mw._run_sql(db, plan.rollback_sql)
+    data = dict(verified.data or {})
+    data["rollback"] = {"executed": True, "ok": bool(rb_ok),
+                        "output": (rb_out or "")[-2000:], "error": rb_err}
+    data["verify_message"] = verified.message
+    if rb_ok:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               "写后校验失败，已自动回滚", data=data)
+    return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                           "写后校验失败且自动回滚失败（需人工介入）", data=data)
+
+
+def create_config(db: str, config_name: str, element_keys: Optional[list[str]] = None,
+                  site: Optional[str] = None, case: str = DEFAULT_CASE_NAME,
+                  replace: bool = False, allow_empty: bool = False,
+                  apply: bool = False, allow_prod: bool = False,
+                  out_dir: Optional[Path] = None) -> mw.ImportResult:
+    """按显式元素清单建配置（默认 dry-run；--apply 才写库）。"""
+    if apply and mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if apply and not mw.is_prod_db(db) and not mw.apply_ok(db):
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    work = Path(out_dir or (Path(tempfile.gettempdir()) / "mup_config_create"))
+    work.mkdir(parents=True, exist_ok=True)
+
+    planned = build_config_plan(db, config_name, element_keys, site=site, case=case,
+                               replace=replace, allow_empty=allow_empty)
+    if not planned.ok:
+        return planned
+    plan: ConfigPlan = planned.data["plan_obj"]
+    (work / "plan.json").write_text(json.dumps(
+        {"db": db, "apply": bool(apply), "plan": plan.to_dict()},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+    (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
+    (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
+
+    if not apply:
+        return mw.ImportResult(True, mw.ImportCode.OK, "dry-run 完成（未写库）",
+                               data={"plan": plan.to_dict(), "out_dir": str(work),
+                                     "rollback": str(work / "rollback.sql")})
+    applied = apply_config_plan(db, plan, allow_prod=allow_prod)
+    if not applied.ok:
+        return mw.ImportResult(False, applied.code, applied.message,
+                               data={"plan": plan.to_dict(), "out_dir": str(work),
+                                     "rollback": str(work / "rollback.sql"),
+                                     "verify": applied.data})
+    return mw.ImportResult(True, mw.ImportCode.OK,
+                           "配置写入并校验通过（%d 个元素）" % len(plan.elements),
+                           data={"plan": plan.to_dict(), "verify": applied.data,
+                                 "out_dir": str(work),
+                                 "rollback": str(work / "rollback.sql")})
+
+
 # --- 编排 -------------------------------------------------------------------
 def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
         case: str = DEFAULT_CASE_NAME, config_name: str = DEFAULT_CONFIG_NAME,
@@ -679,8 +1096,18 @@ def _build_parser() -> argparse.ArgumentParser:
         description="数据层写入 MUP 站点元素（测风点/风机/结果点）并挂载到配置")
     p.add_argument("--site", help="站点名（省略时按案例名全库解析，重名即拒）")
     p.add_argument("--case", default=DEFAULT_CASE_NAME, help=f"计算案例名（默认 {DEFAULT_CASE_NAME}）")
-    p.add_argument("--config", default=DEFAULT_CONFIG_NAME,
-                   help=f"挂载配置名（默认 {DEFAULT_CONFIG_NAME}）")
+    p.add_argument("--config", default=None,
+                   help=f"元素挂载到哪个配置（默认 {DEFAULT_CONFIG_NAME}；须已存在）")
+    # 2026-11-16：建配置（按显式元素清单）。--config-name 是**本次新建**的配置名，
+    # 与 --config（元素挂载目标）互斥，别混用。
+    p.add_argument("--config-name",
+                   help="新建配置名（配 --element；与 --config 互斥）")
+    p.add_argument("--element", action="append", default=[], metavar="LABEL|ID",
+                   help="新配置的元素清单（可重复；元素 label，同名跨类型时用元素 Id）")
+    p.add_argument("--replace", action="store_true",
+                   help="同名配置已存在时先删后建（旧行快照进回滚脚本）")
+    p.add_argument("--allow-empty", action="store_true",
+                   help="允许建不含任何元素的空配置（默认拒绝）")
     p.add_argument("--mast", action="append", default=[],
                    help="测风点 label,x,y,z（可重复）")
     p.add_argument("--turbine", action="append", default=[],
@@ -713,15 +1140,73 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="显式允许 --pcm-id-start 与全库现有 ComputationId 重叠（仅特殊复现）")
     p.add_argument("--db", required=True)
     p.add_argument("--apply", action="store_true", help="显式写库（默认 dry-run）")
+    p.add_argument("--danger-write-prod", action="store_true",
+                   help="允许写生产库 MUPLocalDb（需人工授权）")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true")
     return p
+
+
+def _print_result(result: mw.ImportResult, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return
+    print(("[OK] " if result.ok else "[FAIL] ") + result.message)
+    for row in result.data.get("pcm_summary") or []:
+        print(f"  pcm {row['label']}: points={row['pcm_points']} "
+              f"ids={row['pcm_id_range']} ground_z={row['ground_z']} "
+              f"source={row['ground_z_source']}")
+    # 配置创建计划的摘要（element_count 只在 ConfigPlan.to_dict 里，元素计划没有该键）。
+    plan = result.data.get("plan") or {}
+    if "element_count" in plan:
+        print(f"  config {plan.get('config_name')}: {plan['element_count']} 个元素"
+              f"（site={plan.get('site_name')} case_id={plan.get('case_id')}）")
+    for issue in result.issues:
+        print("  " + issue.code + ": " + issue.message)
+
+
+def _run_config_cli(args: argparse.Namespace) -> int:
+    """--config-name 分支：按显式元素清单建配置（不写元素行）。"""
+    result = create_config(args.db, args.config_name, args.element,
+                           site=args.site, case=args.case, replace=args.replace,
+                           allow_empty=args.allow_empty, apply=args.apply,
+                           allow_prod=args.danger_write_prod,
+                           out_dir=Path(args.out_dir) if args.out_dir else None)
+    _print_result(result, args.json)
+    return result.exit_code()
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     specs: list[ElementSpec] = []
     issues: list[mw.ImportIssue] = []
+    # 建配置（--config-name）与写元素（--mast/--turbine/--result）是两条互斥路径：
+    # --config 是元素挂载目标、--config-name 是本次新建的配置名，同时给必然是误用。
+    if args.config_name is not None:
+        if args.config is not None:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                "--config 与 --config-name 不能同时给：--config 是元素挂载目标（须已存在），"
+                "--config-name 是本次新建的配置名"))
+        for flag, values in (("--mast", args.mast), ("--turbine", args.turbine),
+                             ("--result", args.result)):
+            if values:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"建配置不接受 {flag}：元素用 --element（label 或元素 Id）显式列出，"
+                    "元素本身请在另一次调用里写"))
+        if not issues:
+            return _run_config_cli(args)
+        result = mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
+        _print_result(result, args.json)
+        return result.exit_code()
+    if args.element:
+        issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
+                                     "--element 只能与 --config-name 一起用（建配置路径）"))
+    if args.danger_write_prod:
+        issues.append(mw.ImportIssue(
+            mw.ImportCode.INPUT,
+            "--danger-write-prod 只对 --config-name（建配置）生效；元素写入路径永不写生产库"))
     for kind, values in (("mast", args.mast), ("turbine", args.turbine), ("result", args.result)):
         for text in values:
             spec, err = parse_element_arg(kind, text)
@@ -742,14 +1227,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             grounds[label] = value
     if issues:
         result = mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
-        if args.json:
-            print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
-        else:
-            print("[FAIL] " + result.message)
-            for issue in result.issues:
-                print("  " + issue.code + ": " + issue.message)
+        _print_result(result, args.json)
         return result.exit_code()
-    result = run(specs, args.db, site=args.site, case=args.case, config_name=args.config,
+    result = run(specs, args.db, site=args.site, case=args.case,
+                 config_name=args.config or DEFAULT_CONFIG_NAME,
                  referential=args.referential, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None,
                  vp_hmin=args.vp_hmin, vp_hmax=args.vp_hmax, vp_step=args.vp_step,
@@ -757,16 +1238,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                  pcm=args.pcm, ground_elevations=grounds,
                  pcm_id_start=args.pcm_id_start,
                  allow_id_overlap=args.allow_id_overlap)
-    if args.json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
-    else:
-        print(("[OK] " if result.ok else "[FAIL] ") + result.message)
-        for row in result.data.get("pcm_summary") or []:
-            print(f"  pcm {row['label']}: points={row['pcm_points']} "
-                  f"ids={row['pcm_id_range']} ground_z={row['ground_z']} "
-                  f"source={row['ground_z_source']}")
-        for issue in result.issues:
-            print("  " + issue.code + ": " + issue.message)
+    _print_result(result, args.json)
     return result.exit_code()
 
 

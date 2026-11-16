@@ -314,6 +314,12 @@ ELEMENT_COLUMNS = {
     "allow-unverified-result-point": _col("bool", note="kind=result 必须为 true（结果点判别值未经 MUP 验收）"),
     "pcm": _col("bool", note="为 mast/turbine 写入 Elements.PersistentComputationModel（零综合首种子必开）"),
     "ground-elevation": _col("float", note="地面高程 m（pcm=true 时每个 mast/turbine 必填）"),
+    # 2026-11-16：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
+    # 同一 (site,case,config) 组除了写元素，还可以顺带按显式清单建那个配置。
+    "config-create": _col("bool", note="该行（或该组）是否顺带创建 config 指定的配置"
+                                      "（额外一条「只建配置」调用，排在组内元素调用之后）"),
+    "config-elements": _col("str", note="逗号分隔的元素 label 清单（同名跨类型时填元素 Id）；"
+                                       "仅 config-create=true 生效，组内多行取并集、去重保序"),
 }
 
 MAPPING_COLUMNS = {
@@ -590,6 +596,16 @@ def _curtailment_bind_conflicts(analysis: str, group: list[dict]) -> list[str]:
                 .format(analysis, first_row.get("_row", "?"),
                         row.get("_row", "?"), row_bind))
     return conflicts
+
+
+def _split_element_list(text: Any) -> list[str]:
+    """config-elements 单元格 → 元素标识清单（中英文逗号/分号都当分隔符）。
+
+    去空白、丢空项（尾逗号/连续逗号不产生空 token）；label 里的空格是名字的一部分，
+    所以不按空白切。去重与顺序语义归调用方（build_argv 组内并集）。
+    """
+    parts = re.split(r"[,，;；]", str(text or ""))
+    return [part.strip() for part in parts if part.strip()]
 
 
 def _display_cell(value: Any) -> str:
@@ -1121,6 +1137,17 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                 errors.append("{} kind=result 不支持 pcm=true（结果点无计算点模型）".format(where))
             elif row.get("ground-elevation") is None:
                 errors.append("{} pcm=true 时每个 mast/turbine 必须填写 ground-elevation（地面高程）".format(where))
+        # 2026-11-16：顺带建配置。配置组成必须显式列出（没有任何推导规则），Excel 面
+        # 也不允许留空——「建个空配置」只能从 CLI 用 --allow-empty 显式表达。
+        if row.get("config-create"):
+            if not row.get("config"):
+                errors.append("{} config-create=true 需要 config 列（要建的配置名）".format(where))
+            if not _split_element_list(row.get("config-elements")):
+                errors.append("{} config-create=true 需要 config-elements"
+                              "（逗号分隔的元素 label；同名跨类型时填元素 Id）".format(where))
+        elif row.get("config-elements"):
+            warnings.append("{} 填了 config-elements 但 config-create 不是 true："
+                            "该列不生效（不会建配置）".format(where))
 
     for row in tables.get("mapping", []):
         where = "mapping 第 {} 行".format(row["_row"])
@@ -1634,6 +1661,34 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                         else:
                             raise BuildError("element 第 {} 行 pcm=true 必须给 ground-elevation".format(row["_row"]))
             calls.append(argv)
+            # 2026-11-16：配置组成是**用户输入**，没有任何推导规则（同库里「Nomapping」
+            # 可能不含绘图，「不带绘图」也可能只有 1 塔 + 6 机）。组内标了 config-create
+            # 的行把 config-elements 并起来（去重保序），在**组内元素调用之后**额外产出一条
+            # 只建配置的调用——元素必须先存在，否则写者的元素解析必然落空。
+            create_rows = [row for row in groups[key]["rows"] if row.get("config-create")]
+            if create_rows:
+                if not config:
+                    raise BuildError(
+                        "element 第 {} 行 config-create=true 但 config 列为空："
+                        "要建的配置名走 config 列".format(create_rows[0].get("_row", "?")))
+                items: list[str] = []
+                for row in create_rows:
+                    for item in _split_element_list(row.get("config-elements")):
+                        if item not in items:
+                            items.append(item)
+                if not items:
+                    raise BuildError(
+                        "element 第 {} 行 config-create=true 但 config-elements 为空："
+                        "配置组成必须显式列出（Excel 面不建空配置）"
+                        .format(create_rows[0].get("_row", "?")))
+                config_argv: list[str] = []
+                if site:
+                    _flag(config_argv, "site", site)
+                _flag(config_argv, "case", case)
+                _flag(config_argv, "config-name", config)
+                for item in items:
+                    _flag(config_argv, "element", item)
+                calls.append(config_argv)
 
     elif sheet == "mapping":
         for row in rows:
