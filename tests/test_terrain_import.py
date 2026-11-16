@@ -289,7 +289,7 @@ class TestTerrainImportUnit(unittest.TestCase):
                                    "MUPLocalDb_terrain_verify", site="DEMO")
         self.assertTrue(res.ok, res.message)                  # 不再虚假 CONFLICT
         rb = res.data["plan_obj"].rollback_sql
-        self.assertIn("SET Projection=NULL,", rb)             # 真 NULL 关键字还原
+        self.assertIn("SET Projection=NULL WHERE", rb)        # 真 NULL 关键字还原
         self.assertNotIn("N'NULL'", rb)
 
     def test_site_mount_rollback_sql(self):

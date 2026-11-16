@@ -10,7 +10,10 @@ GeoTIFF 元数据解析 + WGS84 footprint + GeoData 全局库两行落库（可�
       -> 两行落库（Files: MTDFileOrography + GeoData: MTDGeoDataFile）
       -> vault 原样字节复制 DATAFILES\\OROGRAPHY\\<源文件名>
   可选 --site：站点挂载扩展（接口预留）—— DataSource(MTDSiteEnvironmentFileDataSource)
-      + Sites.Projection（官方 725 字符 WKT）+ Cases.CenterX/CenterY 联动，快照回滚。
+      + Sites.Projection（官方 725 字符 WKT），快照回滚。
+      站点/工况中心（Sites.CenterX/CenterY、Cases.CenterX/CenterY）**只读不写**：
+      中心由 mup_site_import 按项目范围推导，是地形/绘图/CFD 的共同参照原点，
+      挂载地形不得重定位站点（2026-11-16 用户报「WT 坐标偏差」即此缺陷）。
   --mount-stream（2026-11-05 「创建新的地形数据」表单取证）：选内置 OGC 流目录
       （NASADEM30m / SRTM30m / SRTM90m_Meteodyn）→ 恰好 3 行落库：
       EnvironmentData(MTDSiteOrographyData, Unit=10000=米) +
@@ -18,7 +21,7 @@ GeoTIFF 元数据解析 + WGS84 footprint + GeoData 全局库两行落库（可�
       Case_EnvironmentDatas。无 tif、无 vault、无投影联动（与粗糙度写者同构）。
   --mount-site：既有 --site 的「首挂解锁」——站点没有地形 EnvironmentData 骨架行时，
       在同一事务里先自建骨架（EnvironmentData + Case_EnvironmentDatas），再写文件
-      DataSource + 投影/中心；骨架行已存在时行为与今天逐字一致（不改语义）。
+      DataSource + 投影；骨架行已存在时行为与今天逐字一致（不改语义）。
 
 证据锚点（99_synthesis/2026-11-04-terrain-*.md 四轮验证 + 本轮独立复算，均为观测）
 ----
@@ -659,7 +662,11 @@ class TerrainSpec:
 
 @dataclass
 class SiteMount:
-    """站点挂载扩展（接口预留）：对既有站点写 DataSource + 投影/中心联动。"""
+    """站点挂载扩展（接口预留）：对既有站点写 DataSource + 投影。
+
+    中心（Sites.CenterX/CenterY、Cases.CenterX/CenterY）是站点的**只读快照**：
+    center_old_* 记录挂载前的值，供 _verify 断言「未被本次挂载改动」。
+    """
     site_selector: str               # 站点 Name 或 Id
     site_id: str = ""
     site_name: str = ""
@@ -667,11 +674,8 @@ class SiteMount:
     ds_id: str = ""                  # 新增 DataSource 行
     projection_wkt: str = ""
     projection_old: Optional[str] = None
-    center_x: float = 0.0
-    center_y: float = 0.0
-    center_old_x: float = 0.0
+    center_old_x: float = 0.0        # 挂载前快照（只读，用于「未改动」校验）
     center_old_y: float = 0.0
-    cases: list[dict[str, Any]] = field(default_factory=list)   # [{id, name, x, y}]
     retired_ogc: list[dict[str, Any]] = field(default_factory=list)  # 让位的 OGC 流 DataSource
     projection_overwrite_allowed: bool = False
     # --mount-site 首挂解锁：站点没有地形骨架行时自建（created_env=True 才写这两行）
@@ -686,9 +690,8 @@ class SiteMount:
             "site_name": self.site_name, "env_id": self.env_id, "ds_id": self.ds_id,
             "projection_len": len(self.projection_wkt or ""),
             "projection_old_len": (len(self.projection_old) if self.projection_old else 0),
-            "center": [self.center_x, self.center_y],
             "center_old": [self.center_old_x, self.center_old_y],
-            "cases": list(self.cases), "retired_ogc_rows": len(self.retired_ogc),
+            "retired_ogc_rows": len(self.retired_ogc),
             "created_env": self.created_env, "env_unit": int(self.env_unit),
             "mount_case_id": self.mount_case_id, "mount_case_name": self.mount_case_name,
             "verification_status": "db_verified_gui_pending",
@@ -730,10 +733,6 @@ def _lit_or_null(value: Optional[str]) -> str:
     if value is None or (isinstance(value, str) and value.strip().upper() == "NULL"):
         return "NULL"
     return _lit(value)
-
-
-def _sql_float(value: float) -> str:
-    return repr(float(value))
 
 
 def _sql_hex(data: bytes) -> str:
@@ -781,6 +780,14 @@ def _num(text: str) -> str:
     except ValueError:
         return s
     return str(int(f)) if f == int(f) else repr(f)
+
+
+def _same_number(text: Any, old: float) -> bool:
+    """sqlcmd 数值文本与挂载前快照是否相等（NULL 文本/空值一律判不等）。"""
+    try:
+        return abs(float(text) - float(old)) < 1e-6
+    except (TypeError, ValueError):
+        return False
 
 
 def _pick_case(db: str, site_id: str, selector: Optional[str],
@@ -882,8 +889,7 @@ def _env_skeleton_insert(env_id: str, site_id: str, unit: int = UNIT_METER,
 
 
 def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
-                     wkt_file: Optional[Path], center_x: Optional[float],
-                     center_y: Optional[float],
+                     wkt_file: Optional[Path],
                      allow_overwrite: bool,
                      mount_skeleton: bool = False,
                      case_selector: Optional[str] = None) -> mw.ImportResult:
@@ -892,6 +898,8 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
     mount_skeleton=True（CLI --mount-site）时解锁「首挂」：站点还没有地形 EnvironmentData
     骨架行 ⇒ 在同事务里自建骨架（ENV + Case_EnvironmentDatas）；骨架行已存在时行为与本函数
     改动前逐字一致（仅多一个 created_env=False 的标记位）。
+
+    站点/工况中心只读：挂载地形不改 Sites.CenterX/CenterY，也不改 Cases 的中心。
     """
     try:
         # 站点名是用户可输中文文本 → Name 分支走 _sql_text；Id 分支只对 ASCII 选择器
@@ -974,48 +982,32 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
             f"站点 {site_name} 已有其他投影（{len(proj_old)} 字符）；"
             "覆盖需显式 --allow-projection-overwrite")
 
-    cx = float(center_x) if center_x is not None else (meta.bbox["xmin"] + meta.bbox["xmax"]) / 2.0
-    cy = float(center_y) if center_y is not None else (meta.bbox["ymin"] + meta.bbox["ymax"]) / 2.0
-
-    try:
-        case_rows = mw._query_rows(
-            db, "SELECT Id, Name, CenterX, CenterY FROM dbo.Cases WHERE Parent_Id=" +
-            _lit(site_id) + ";")
-    except Exception as exc:
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取 Cases: {exc}")
-
+    # 站点中心只读：本模块不改 Sites/Cases 的中心（见模块 docstring）。
+    # center_old_* 仅作为挂载前快照，供 _verify 断言「未被本次挂载改动」。
     mount = SiteMount(
         site_selector=selector, site_id=site_id, site_name=site_name, env_id=env_id,
         ds_id=str(uuid.uuid4()), projection_wkt=wkt, projection_old=proj_old,
-        center_x=cx, center_y=cy, center_old_x=float(sx), center_old_y=float(sy),
-        cases=[{"id": r[0], "name": r[1], "x": float(r[2]), "y": float(r[3])} for r in case_rows],
+        center_old_x=float(sx), center_old_y=float(sy),
         retired_ogc=[{"id": r[0], "disc": r[1], "file_id": r[2], "stream_id": r[3],
                       "env_id": r[4]} for r in ogc_rows],
         projection_overwrite_allowed=allow_overwrite,
         created_env=created_env, env_unit=UNIT_METER,
         mount_case_id=mount_case_id, mount_case_name=mount_case_name)
     warnings: list[mw.ImportIssue] = []
-    if not case_rows:
-        warnings.append(mw.ImportIssue(mw.ImportCode.INPUT,
-                                       f"站点 {site_name} 无 Cases 行；Cases 中心联动无行可更"))
     radius = float(radius or 0.0)
-    if center_x is None and center_y is None:
-        # 默认重定位到 DEM 中心：告警只看半径能否覆盖 DEM 范围
-        half_diag = math.hypot(meta.bbox["xmax"] - meta.bbox["xmin"],
-                               meta.bbox["ymax"] - meta.bbox["ymin"]) / 2.0
-        if radius and half_diag > radius:
+    if radius:
+        # 覆盖性告警只针对「站点自己的中心」：DEM 四角是否都落在站点半径内。
+        # 大型区域/瓦片 DEM 远超站点半径属正常（用户点 2/3 的常态），
+        # 因此只告警不阻塞，并明说「可能是区域底图」。
+        far = max(math.hypot(meta.bbox[x] - float(sx), meta.bbox[y] - float(sy))
+                  for x, y in (("xmin", "ymin"), ("xmin", "ymax"),
+                               ("xmax", "ymin"), ("xmax", "ymax")))
+        if far > radius:
             warnings.append(mw.ImportIssue(
                 mw.ImportCode.INPUT,
-                f"DEM 半对角线 {half_diag:.0f} m 超出站点半径 {radius:.0f} m，"
-                "站点范围不能完整覆盖 DEM（数据范围问题，不阻塞写入）"))
-    elif radius:
-        dist = math.hypot(cx - meta.bbox["xmin"] - (meta.bbox["xmax"] - meta.bbox["xmin"]) / 2.0,
-                          cy - meta.bbox["ymin"] - (meta.bbox["ymax"] - meta.bbox["ymin"]) / 2.0)
-        if dist > radius:
-            warnings.append(mw.ImportIssue(
-                mw.ImportCode.INPUT,
-                f"显式站点中心距 DEM 中心 {dist:.0f} m，超出站点半径 {radius:.0f} m"
-                "（数据覆盖范围问题，不阻塞写入）"))
+                f"DEM 最远角距站点中心 {far:.0f} m，超出站点半径 {radius:.0f} m；"
+                "若这是区域/瓦片底图属正常，仅提示计算范围外的地形不会被用到"
+                "（不阻塞写入）"))
     return mw.ImportResult(True, mw.ImportCode.OK, "站点挂载参数已解析",
                            data={"mount": mount}, issues=warnings)
 
@@ -1023,7 +1015,6 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
 def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional[str] = None,
                target_epsg: int = DEFAULT_TARGET_EPSG, footprint_override: Optional[str] = None,
                site: Optional[str] = None, wkt_file: Optional[Path] = None,
-               center_x: Optional[float] = None, center_y: Optional[float] = None,
                allow_projection_overwrite: bool = False,
                mount_site: bool = False,
                case_selector: Optional[str] = None) -> mw.ImportResult:
@@ -1072,8 +1063,8 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
 
     mount_result = None
     if site:
-        mount_result = _plan_site_mount(db, site, meta, epsg, wkt_file, center_x,
-                                        center_y, allow_projection_overwrite,
+        mount_result = _plan_site_mount(db, site, meta, epsg, wkt_file,
+                                        allow_projection_overwrite,
                                         mount_skeleton=mount_site,
                                         case_selector=case_selector)
         if not mount_result.ok:
@@ -1120,15 +1111,12 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
             stmts.append(
                 "INSERT INTO dbo.Case_EnvironmentDatas (CaseId,EnvironmentDataId) VALUES ("
                 f"{_lit(mount.mount_case_id)},{_lit(mount.env_id)});")
+        # 只写投影：站点/工况中心由 mup_site_import 拥有，挂地形不得重定位
+        #（重定位会让绘图/风机/CFD 的共同参照原点漂移，用户报「WT 坐标偏差」即此）。
         stmts.append(
             "UPDATE dbo.Sites SET Projection=" + mw._sql_text(mount.projection_wkt) +
-            f", CenterX={_sql_float(mount.center_x)}, CenterY={_sql_float(mount.center_y)} "
-            f"WHERE Id={_lit(mount.site_id)};")
-        for case in mount.cases:
-            stmts.append(
-                f"UPDATE dbo.Cases SET CenterX={_sql_float(mount.center_x)}, "
-                f"CenterY={_sql_float(mount.center_y)} WHERE Id={_lit(case['id'])};")
-        # 快照回滚：连接行 -> 新 DataSource -> 自建骨架行 -> 让位行还原 -> Sites/Cases 还原
+            f" WHERE Id={_lit(mount.site_id)};")
+        # 快照回滚：连接行 -> 新 DataSource -> 自建骨架行 -> 让位行还原 -> Sites 投影还原
         # -> 地形两行删除（删除一律子→父：Case_EnvironmentDatas → DataSource → EnvironmentData；
         #   EnvironmentData.Parent_Id→Sites 是 CASCADE，绝不能反过来，更不能误删站点行）
         rb_mount: list[str] = []
@@ -1147,12 +1135,7 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
             rb_mount.append(f"DELETE FROM dbo.EnvironmentData WHERE Id={_lit(mount.env_id)};")
         rb_mount.append(
             "UPDATE dbo.Sites SET Projection=" + _lit_or_null(mount.projection_old) +
-            f", CenterX={_sql_float(mount.center_old_x)}, "
-            f"CenterY={_sql_float(mount.center_old_y)} WHERE Id={_lit(mount.site_id)};")
-        for case in mount.cases:
-            rb_mount.append(
-                f"UPDATE dbo.Cases SET CenterX={_sql_float(case['x'])}, "
-                f"CenterY={_sql_float(case['y'])} WHERE Id={_lit(case['id'])};")
+            f" WHERE Id={_lit(mount.site_id)};")
         rollback = rb_mount + rollback
         mount_obj = mount
 
@@ -1729,9 +1712,6 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
             orows = mw._query_rows(
                 db, "SELECT COUNT(*) FROM dbo.DataSource WHERE EnvironmentData_Id=" +
                 lit(m.env_id) + f" AND Discriminator={lit(DISC_DS_OGC)};")
-            crows = mw._query_rows(
-                db, "SELECT COUNT(*) FROM dbo.Cases WHERE Parent_Id=" + lit(m.site_id) +
-                f" AND CenterX={_sql_float(m.center_x)} AND CenterY={_sql_float(m.center_y)};")
             erows = crows2 = []
             if m.created_env:      # 首挂自建骨架：额外校验骨架行 + 工况连接行
                 erows = mw._query_rows(
@@ -1745,12 +1725,13 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
         except Exception as exc:
             return mw.ImportResult(False, mw.ImportCode.VERIFY, f"站点挂载校验失败: {exc}")
         site_checks = {
-            "site_center": bool(srows) and abs(float(srows[0][0]) - m.center_x) < 1e-6
-                           and abs(float(srows[0][1]) - m.center_y) < 1e-6,
+            # 挂载只写投影；中心必须与挂载前快照一致（未被本模块重定位）
+            "site_center_unchanged": bool(srows)
+                                     and _same_number(srows[0][0], m.center_old_x)
+                                     and _same_number(srows[0][1], m.center_old_y),
             "site_projection": bool(srows) and srows[0][2] == m.projection_wkt,
             "ds_file_mounted": drows and int(drows[0][0]) == 1,
             "ogc_retired": orows and int(orows[0][0]) == 0,
-            "cases_synced": crows and int(crows[0][0]) == len(m.cases),
         }
         if m.created_env:
             site_checks["env_skeleton_created"] = (
@@ -1862,7 +1843,6 @@ def apply_ok(db: str) -> bool:
 def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         allow_prod: bool = False, out_dir: Optional[Path] = None,
         vault_root: Optional[Path] = None, site: Optional[str] = None,
-        center_x: Optional[float] = None, center_y: Optional[float] = None,
         footprint_override: Optional[str] = None, wkt_file: Optional[Path] = None,
         allow_projection_overwrite: bool = False,
         target_epsg: int = DEFAULT_TARGET_EPSG,
@@ -1892,7 +1872,6 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
     planned = build_plan(
         spec, meta, db, owner_id=spec.owner_id, target_epsg=target_epsg,
         footprint_override=footprint_override, site=site, wkt_file=wkt_file,
-        center_x=center_x, center_y=center_y,
         allow_projection_overwrite=allow_projection_overwrite,
         mount_site=mount_site, case_selector=case_selector)
     if not planned.ok:
@@ -2015,8 +1994,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wkt-file",
                    help=f"站点挂载用官方 WKT（缺省优先脚本同目录 {DEFAULT_WKT_PATH.name}，"
                         "无文件时用内置 4531 常量）")
-    p.add_argument("--center-x", type=float, help="站点中心 X（默认 DEM bbox 中心）")
-    p.add_argument("--center-y", type=float, help="站点中心 Y（默认 DEM bbox 中心）")
     p.add_argument("--allow-projection-overwrite", action="store_true",
                    help="允许覆盖站点已有投影（默认拒绝）")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
@@ -2068,7 +2045,6 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         file_only = [name for name, val in (
             ("--tif", args.tif), ("--vault-root", args.vault_root),
             ("--footprint-json", args.footprint_json), ("--wkt-file", args.wkt_file),
-            ("--center-x", args.center_x), ("--center-y", args.center_y),
             ("--terrain-name", args.terrain_name), ("--target-epsg",
                                                     args.target_epsg if args.target_epsg
                                                     != DEFAULT_TARGET_EPSG else None),
@@ -2109,7 +2085,7 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         spec, tif_path, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
         out_dir=out_dir,
         vault_root=Path(args.vault_root) if args.vault_root else None,
-        site=args.site, center_x=args.center_x, center_y=args.center_y,
+        site=args.site,
         footprint_override=args.footprint_json,
         wkt_file=Path(args.wkt_file) if args.wkt_file else None,
         allow_projection_overwrite=args.allow_projection_overwrite,

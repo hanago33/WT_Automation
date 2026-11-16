@@ -239,7 +239,7 @@ TERRAIN_COLUMNS = {
     "description": _col("str"), "footprint-json": _col("path"),
     "mount-site": _col("bool", note="仅 tif+site：站点缺地形骨架行时同事务自建"),
     "case": _col("str"), "replace": _col("bool"), "require-peer": _col("bool"),
-    "wkt-file": _col("path"), "center-x": _col("float"), "center-y": _col("float"),
+    "wkt-file": _col("path"),
     "allow-projection-overwrite": _col("bool"),
 }
 
@@ -1474,8 +1474,6 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag(argv, "site", _site_of(row))
                 _flag(argv, "case", row.get("case"))
                 _flag(argv, "wkt-file", _path(row, "wkt-file"))
-                _flag(argv, "center-x", row.get("center-x"))
-                _flag(argv, "center-y", row.get("center-y"))
                 _flag_bool(argv, "mount-site", row.get("mount-site"))
                 _flag_bool(argv, "replace", row.get("replace"))
                 _flag_bool(argv, "require-peer", row.get("require-peer"))

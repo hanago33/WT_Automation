@@ -602,6 +602,31 @@ class TestMountSiteSkeleton(unittest.TestCase):
                             rb.index("DELETE FROM dbo.GeoData"))
             self.assertNotIn("DELETE FROM dbo.Sites", rb)
 
+    def test_tif_mount_never_relocates_site_or_case_center(self):
+        """2026-11-16 用户报「WT 坐标偏差」的回归：地形挂载只写投影。
+
+        旧实现无条件 `UPDATE dbo.Sites SET Projection=…, CenterX=<DEM bbox 中心>,
+        CenterY=…` 并逐工况改 `dbo.Cases` 的中心，把 mup_site_import 按项目范围
+        推导的原点替换成 DEM 四角中心 → 绘图区被推出内圆计算域。
+        中心归 mup_site_import 所有；本入口只读快照，写后校验它没变。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            with mock.patch.object(t.mw, "_query_rows", side_effect=site_fake([["env-1"]])):
+                out = t.build_plan(t.TerrainSpec(terrain_name="S"), meta, DB, site="DEMO")
+            self.assertTrue(out.ok, out.message)
+            plan = out.data["plan_obj"]
+            sql = plan.sql
+            self.assertIn("UPDATE dbo.Sites SET Projection=", sql)
+            self.assertNotIn("CenterX", sql)                 # 站点中心不得被挂载重定位
+            self.assertNotIn("CenterY", sql)
+            self.assertNotIn("UPDATE dbo.Cases", sql)        # 工况中心同样不归本入口
+            self.assertNotIn("CenterX", plan.rollback_sql)
+            self.assertNotIn("CenterY", plan.rollback_sql)
+            # 快照只用于「未改动」校验，且值来自库里的站点行
+            self.assertAlmostEqual(plan.site.center_old_x, 38560818.0)
+            self.assertAlmostEqual(plan.site.center_old_y, 3164215.0)
+
     def test_skeleton_row_present_behaves_exactly_as_before(self):
         with tempfile.TemporaryDirectory() as tmp:
             meta = self._meta(tmp)
@@ -636,8 +661,7 @@ class TestMountSiteSkeleton(unittest.TestCase):
         digest = hashlib.md5(b"x").digest()
         mount = t.SiteMount(site_selector="DEMO", site_id="site-1", site_name="DEMO",
                             env_id="env-new", ds_id="ds-new", projection_wkt="PROJCS[X]",
-                            projection_old=None, center_x=1.0, center_y=2.0,
-                            cases=[{"id": "case-1", "name": "WT", "x": 1.0, "y": 2.0}],
+                            projection_old=None, center_old_x=1.0, center_old_y=2.0,
                             created_env=True, mount_case_id="case-1")
         meta = mock.MagicMock()
         meta.md5, meta.size_bytes = digest, 1
@@ -661,7 +685,6 @@ class TestMountSiteSkeleton(unittest.TestCase):
             ("SELECT CenterX, CenterY, Projection", [["1", "2", "PROJCS[X]"]]),
             ("AND File_Id=", [["1"]]),                            # 文件 DS 已挂
             ("MTDSiteEnvironmentOgcStreamDataSource", [["0"]]),   # 无让位残留
-            ("SELECT COUNT(*) FROM dbo.Cases", [["1"]]),
             ("SELECT Unit, Discriminator, Parent_Id, ISNULL(CorrespondenceFile_Id",
              [["10000", t.DISC_ENV_OROGRAPHY, "site-1", "NULL", "NULL"]]),
             ("SELECT CaseId FROM dbo.Case_EnvironmentDatas", [["case-1"]]),

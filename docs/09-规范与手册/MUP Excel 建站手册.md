@@ -257,8 +257,13 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `description` / `footprint-json` | str/path | | |
 | `mount-site` | bool | | 仅 tif+site：站点缺地形骨架行时同事务自建 |
 | `case` / `replace` / `require-peer` | | | |
-| `wkt-file` / `center-x` / `center-y` | | | |
+| `wkt-file` | | | 投影 WKT 文件 |
 | `allow-projection-overwrite` | bool | | |
+
+> **中心只由 site 决定。** terrain 行不再有 `center-x` / `center-y`：站点与工况的中心
+> 由 `mup_site_import` 按项目范围推导，是绘图/风机/CFD 的共同参照原点，挂载地形不得
+> 重定位它（2026-11-16「WT 坐标偏差」即旧实现用 DEM 四角中心覆盖站点中心所致）。
+> 挂载只写投影与 DataSource，写后校验断言中心未变。
 
 ### 5.4 roughness
 
