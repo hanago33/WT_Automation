@@ -251,7 +251,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 |---|---|---|---|
 | `site` | str | | 挂载目标；`mount-stream` 行必填 |
 | `mount-stream` | str | | OGC 流目录名（`NASADEM30m` / `oro:NASADEM` / `SRTM30m` / `SRTM90m_Meteodyn`） |
-| `tif` | path | | 全局库模式，与 `mount-stream` 二选一 |
+| `tif` | path | | 全局库模式，与 `mount-stream` 二选一（与 `tiles` 合计三选一） |
 | `terrain-name` / `target-epsg` | str/int | | |
 | `access-level` | int | | 仅 tif 模式（0/1/2） |
 | `description` / `footprint-json` | str/path | | |
@@ -262,6 +262,9 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `file-order-index` | int | | `FileOrderIndex`：实测地形在上=较小、在线地形在下=较大。现网金样全 0（单层） |
 | `stack` | bool | | 在既有挂载之外**再叠一层**（新建地形骨架行，不删既有行）。`--tif` 路径必须同时给 `mount-site` |
 | `allow-duplicate-order` | bool | | 允许本层 `FileOrderIndex` 与站点既有层相同；默认拒绝 |
+| `tiles` | str | | 分幅名清单（`,` `，` `;` `；` 分隔，如 `n25_e085;n25_e090`）。与 `mount-stream` / `tif` **三选一**。本轮只解析+校验，不挂载（见 §5.3.2） |
+| `tile-deg` | int | | 分幅边长（度）；留空 = 5（地形口径）。只在填了 `tiles` 时生效 |
+| `area-latlon` | str | | 计算区域地理范围 `minLat,minLon,maxLat,maxLon`（如 `23.5,98.5,27.5,102.5`）。留空 = 覆盖判定 `unknown` |
 
 > **中心只由 site 决定。** terrain 行不再有 `center-x` / `center-y`：站点与工况的中心
 > 由 `mup_site_import` 按项目范围推导，是绘图/风机/CFD 的共同参照原点，挂载地形不得
@@ -297,6 +300,71 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
   「有 N 行地形 EnvironmentData，拒绝挂载」；`mount-stream` 路径是 `CONFLICT`
   「已有 N 行地形挂载」），两条报文都提示「换源用 `--replace`，叠一层用 `--stack`」。
 
+#### 5.3.2 分幅声明（`tiles` / `tile-deg` / `area-latlon`）
+
+**本轮定位（必读）**：分幅三列只做**填写 → 解析 → 校验 → 进报告**，**不挂载**。
+地形写者要真实文件路径（`--tif` + `--vault-root`），分幅名此刻还没有路径——要等
+内网读库按名检索后才有。也**不做**「按计算区域自动挑选分幅」。
+
+**三选一**：同一 terrain 行只能声明一种地形来源——`mount-stream` / `tif` / `tiles`，
+同时给两种以上 ⇒ `validate_tables` 报错停链；三样全不给 ⇒ 报「缺地形来源」。
+
+**命名族与角点约定**：只认两种形状——
+
+- `compact`：`N24E099` / `S24W099`（3° 粗糙度口径）
+- `underscore`：`n25_e085_nasadem`（5° 地形口径，尾缀可多段）
+
+数字取**西南角**：`N24E099` 覆盖纬度 `[24,27)`、经度 `[99,102)`（半开区间，落在边界上的
+区域不多要一格）。**这是 inference，未经厂商确认**——SRTM/NASADEM 惯例如此，但仓内
+零证据（生产代码与 `docs/` 对分幅名零命中）。实现只认这一种约定，不做第二种兼容。
+
+**覆盖判定三态**：`covered` / `not_covered` / `unknown`。
+
+- 只有同时填了 `tiles` 与 `area-latlon`、且 `tile-deg` 为正，才可能得出 `covered` /
+  `not_covered`；已解析的分幅把 `area-latlon` 全覆盖 ⇒ `covered`（多出来的无法解析
+  名字不影响结论）；
+- 有空格且**全部**名字可解析 ⇒ `not_covered`；有空格但存在推不出范围的名字 ⇒
+  **`unknown`**（那些名字可能正好补上空格，不能判死），此时 `missing` 仍列出已解析
+  分幅留下的空格，但不构成结论；
+- 没填 `area-latlon` 或 `tile-deg` 非法 ⇒ **`unknown`，绝不退化成 `covered`**。
+  原因：本机没有 `pyproj`，站点/绘图坐标是 EPSG:4531 米、分幅名是经纬度，
+  **两者在仓内没有任何换算通路**，覆盖范围只能由用户填。
+
+**校验判据**（纯静态，不读库）：
+
+| 情形 | 结果 |
+|---|---|
+| `tiles` 非空但解析出 0 个名字（只有分隔符） | error |
+| 名字含 `/` `\` 或内部空白（像路径） | error |
+| 名字归一化（upper）后重复 | error |
+| `tile-deg` ≤ 0 | error |
+| `area-latlon` 解析不出 4 个数值 / `min≥max` / 经纬度越界 | error（附正确形状示例） |
+| 全部名字可解析且**不覆盖** `area-latlon` | error（缺格最多列 8 个 + 「…共 N 个」） |
+| 名字形状不在已知命名族 | warning（内网可能有别的命名族，硬拒会误杀） |
+| 有 `tiles`、无 `area-latlon` | warning：覆盖判定 `unknown`（不默认通过） |
+| 部分名字推不出范围 | warning：覆盖判定不完整 |
+| 有 `area-latlon`、无 `tiles` | warning |
+| `tiles` 为空但填了 `tile-deg` | 忽略（不报错） |
+
+**实际行为**：
+
+- **roughness**：`tiles` 不产生任何 CLI 参数（粗糙度写者没有文件型通路，
+  `File_Id=NULL`），行照常产出调用（`source` 仍必填），分幅只进报告。
+- **terrain**：只有 `tiles` 的行**不产出调用**；该步在 `steps[]` 里记 `deferred`
+  （「只声明了分幅（第 N 行），本轮不挂载…」），不会静默标成「ok 但什么都没做」。
+  校验期另发一条 warning。
+
+**报告**：`run_chain` 返回 dict 恒带 `tile_plan`（失败早退路径也带），形如
+
+```python
+"tile_plan": {"roughness": [...], "terrain": [...]}
+# 每项 {sheet, row, site, tiles, tile_deg, area_latlon, coverage, missing, unparsed}
+```
+
+`coverage` 三态见上；`missing` 是缺失格坐标；`unparsed` 是形状推不出的名字。非 JSON
+输出另有 `[TILE]` 行与 `deferred:` 行，肉眼可见。**空清单不等于没填**：workbook 尚未
+解析时 `tile_plan` 为空列表。
+
 ### 5.4 roughness
 
 站点级粗糙度挂载（链上第 4 步，terrain 之后、weather 之前）。写者把粗糙度源解析成
@@ -316,12 +384,19 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `use-rasterization` | bool | | 写 `UseRasterization=1`（金样=0） |
 | `replace` | bool | | 站点已有挂载时替换（旧行写入回滚脚本，可还原） |
 | `allow-info-mismatch` | bool | | 豁免「数值信息（`info-type`）↔ 索引文件族」一致性检查。默认 false = fail-closed；粗糙度信息与站点不一致时先查清，确认要写才开 |
+| `tiles` | str | | 分幅名清单（`,` `，` `;` `；` 分隔，如 `N24E099;N24E100`）。**不产生 CLI 参数**，只解析+校验+进报告 |
+| `tile-deg` | int | | 分幅边长（度）；留空 = 3（粗糙度口径）。只在填了 `tiles` 时生效 |
+| `area-latlon` | str | | 计算区域地理范围 `minLat,minLon,maxLat,maxLon`。留空 = 覆盖判定 `unknown` |
 
 判据：`site` 与 `default_site` 至少要有一个（`validate_tables` 里 fail-closed）；
 写后探针 `roughness_mounted` 核对 `MTDSiteRoughnessDataWithDatabase` 判别值计数。
 `info-type` 与索引文件族对不上时写者默认拒绝（`ImportCode.INPUT`，如
 「数值信息=3 期望索引文件族 …，实际 …」），报文会提示加 `--allow-info-mismatch`；
 这是逃生口，不是默认路径。
+
+`tiles` / `tile-deg` / `area-latlon` 三列的命名族、覆盖三态与校验判据与 terrain
+**完全同一套**（缺省边长 3° 而非 5°），详见 §5.3.2；区别只在于粗糙度侧连调用都不产生
+（写者无文件型通路），分幅清单只进报告 `tile_plan.roughness`。
 
 ### 5.5 weather
 
