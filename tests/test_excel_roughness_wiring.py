@@ -72,7 +72,9 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
             "site", "case", "source", "index-file", "unit", "density",
             "info-type", "file-order-index", "use-rasterization", "replace",
             # 2026-11-15 P2 收口：新列一律追加在末尾，保持既有列序稳定。
-            "allow-info-mismatch"
+            "allow-info-mismatch",
+            # 2026-11-16 分幅（tile）：只解析+校验+进报告，不挂载（写者无文件型通路）。
+            "tiles", "tile-deg", "area-latlon"
         ]
         self.assertEqual(list(eb.ROUGHNESS_COLUMNS.keys()), expected_cols)
         self.assertEqual(eb.SHEET_COLUMNS.get("roughness"), eb.ROUGHNESS_COLUMNS)
@@ -91,6 +93,9 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
         self.assertEqual(eb.ROUGHNESS_COLUMNS["use-rasterization"]["type"], "bool")
         self.assertEqual(eb.ROUGHNESS_COLUMNS["replace"]["type"], "bool")
         self.assertEqual(eb.ROUGHNESS_COLUMNS["allow-info-mismatch"]["type"], "bool")
+        self.assertEqual(eb.ROUGHNESS_COLUMNS["tiles"]["type"], "str")
+        self.assertEqual(eb.ROUGHNESS_COLUMNS["tile-deg"]["type"], "int")
+        self.assertEqual(eb.ROUGHNESS_COLUMNS["area-latlon"]["type"], "str")
 
 
 class TestManifestContract(unittest.TestCase):
