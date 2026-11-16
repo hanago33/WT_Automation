@@ -1,0 +1,19 @@
+﻿sheet,order,column,type,required,choices,note
+curtailment,1,analysis,str,Y,,目标综合名/序号/Id（写者按 WRAAnalysis.Name 解析）；同名的连续行=同一份规则集
+curtailment,2,bind,str,,,组级默认绑定：机型名或 all；留空=all（同综合多行共享这一份 bind_elements，组内不一致则强拒；逐规则覆盖用 rule-bind）
+curtailment,3,rule-bind,str,,,规则级绑定（P1-1）：机型名或 all，只作用于本行这条规则；留空=继承组级 bind。同组不同规则可以各绑各的机型
+curtailment,4,name,str,Y,,规则名（CurtailmentConstraints.Name）
+curtailment,5,priority,int,,,规则优先级；留空=写者按行序（第 n 行 → n）
+curtailment,6,type,str,,,CurtailmentType：wind/grid/noise/environmental/other（或 0..4）；留空=wind
+curtailment,7,mode,str,,,操作模式：shutdown/power_limit/power_factor/new_curve（或 0..3）；留空=shutdown
+curtailment,8,power-value,float,,,power_limit 填 kW；power_factor 填比例（0<x≤1）
+curtailment,9,new-curve-mode,str,,,仅 mode=new_curve 需要
+curtailment,10,logic,str,,,none/and/or（条件树形状）；留空=none
+curtailment,11,datasense,str,,,触发量：wind_speed/ambient_ti/temperature/...；留空=wind_speed
+curtailment,12,operator,str,,,比较符：greater_than/between/...；留空=greater_than
+curtailment,13,value-min,float,,,条件阈值（between 的下界）
+curtailment,14,value-max,float,,,between/not_between 的上界
+curtailment,15,hysteresis,bool,,,是否启用迟滞区间；留空=不启用(False)
+curtailment,16,hysteresis-enter,float,,,迟滞进入值（HysteresisValueEnter）
+curtailment,17,hysteresis-exit,float,,,迟滞退出值（HysteresisValueExit）
+curtailment,18,description,str,,,

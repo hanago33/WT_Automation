@@ -462,7 +462,7 @@ class TestTileBuildArgv(unittest.TestCase):
             "sheet": "roughness", "row": 2, "site": "E2E站",
             "tiles": ["N24E099", "N24E102"], "tile_deg": 3,
             "area_latlon": [24.0, 99.0, 27.0, 105.0],
-            "coverage": "covered", "missing": [], "unparsed": [],
+            "coverage": "covered", "missing": [], "missing_count": 0, "unparsed": [],
         }])
         self.assertEqual(plan["terrain"][0]["coverage"], "unknown")
         self.assertEqual(plan["terrain"][0]["tiles"], ["n25_e085_nasadem"])
@@ -473,6 +473,24 @@ class TestTileBuildArgv(unittest.TestCase):
         tables = {"roughness": [{"_row": 2, "tiles": None}],
                   "terrain": [{"_row": 3, "tiles": "  "}]}
         self.assertEqual(eb.build_tile_plan(tables), {"roughness": [], "terrain": []})
+
+    def test_missing_is_truncated_with_total_count(self):
+        """全球 area 按 3° 切是 7200 格，给 1 幅后仍缺 7199；报告只留前 N 个 + 总数。"""
+        tables = {"roughness": [{"_row": 2, "tiles": "N24E099",
+                                 "area-latlon": "-90,-180,90,180"}]}
+        entry = eb.build_tile_plan(tables)["roughness"][0]
+        self.assertEqual(entry["coverage"], "not_covered")
+        self.assertEqual(entry["missing_count"], 7199)
+        self.assertEqual(len(entry["missing"]), eb.TILE_MISSING_LIMIT)
+        # 截断只影响清单长度，不影响覆盖结论与总数。
+        self.assertLess(eb.TILE_MISSING_LIMIT, entry["missing_count"])
+
+    def test_missing_not_truncated_when_under_limit(self):
+        tables = {"roughness": [{"_row": 2, "tiles": "N24E099",
+                                 "area-latlon": "24,99,27,105"}]}
+        entry = eb.build_tile_plan(tables)["roughness"][0]
+        self.assertEqual(entry["missing"], [[24.0, 102.0]])
+        self.assertEqual(entry["missing_count"], 1)
 
 
 class TestTilePlanInRunChain(_WorkbookCase):
@@ -522,6 +540,7 @@ class TestTilePlanInRunChain(_WorkbookCase):
         entry = report["tile_plan"]["roughness"][0]
         self.assertEqual(entry["coverage"], "not_covered")
         self.assertEqual(entry["missing"], [[24.0, 102.0]])
+        self.assertEqual(entry["missing_count"], 1)
 
     def test_terrain_tiles_only_is_deferred_but_reported(self):
         sheets = {"site": [["E2E站"]],

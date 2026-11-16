@@ -1,0 +1,11 @@
+﻿sheet,order,column,type,required,choices,note
+large-park,1,analysis,str,Y,,目标综合名/序号/Id（写者按 WRAAnalysis.Name/SynthesisNumber 解析）
+large-park,2,park-name,str,,,场区名（WRAAnalysisLargeParkConfiguration）
+large-park,3,h-mean,float,,,平均轮毂高度 m
+large-park,4,d-mean,float,,,平均风轮直径 m
+large-park,5,z0,float,,,中尺度粗糙度 z0 m
+large-park,6,h-start,float,,,IBL 起始高度 m
+large-park,7,ibl1,float,,,
+large-park,8,ibl2,float,,,
+large-park,9,thrust-curve,str,,,推力曲线选择器（WTTypeCurve GUID/机型/版本）；留空=不传该 flag，由写者按综合现有推力曲线解析
+large-park,10,polygon-geojson,path,,,场区多边形 GeoJSON（站点平面投影米制坐标，首尾闭合单个 Polygon）

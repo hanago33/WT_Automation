@@ -1,0 +1,15 @@
+﻿sheet,order,column,type,required,choices,note
+roughness,1,site,str,,,挂载目标站点名（Sites.Name 或 Id）；单站点工作簿可留空，由 default_site 兜底
+roughness,2,case,str,,,Case Name 或 Cases.Id（站点下有多个 Case 时必填）
+roughness,3,source,str,Y,,粗糙度源名（如 ESA10m_2020 / rough:WC10_2020）
+roughness,4,index-file,str,,,索引文件名（默认按官方 ini 的源↔文件配对解析）
+roughness,5,unit,str,,,单位：meter/feet/inch/mile 或 LengthUnit 数值（默认米=10000）
+roughness,6,density,str,,,森林密度：low/normal/high 或 1/2/3（默认中=2）
+roughness,7,info-type,str,,,数值信息：roughvalue/canopyheightvalue/code/index/rgb 或 0..4（默认 Index=3）
+roughness,8,file-order-index,int,,,FileOrderIndex（金样=0）
+roughness,9,use-rasterization,bool,,,写 UseRasterization=1（金样=0）
+roughness,10,replace,bool,,,站点已有粗糙度挂载时让位（旧三行删除，回滚脚本可还原）
+roughness,11,allow-info-mismatch,bool,,,豁免「数值信息 ↔ 索引文件族」一致性检查（粗糙度信息与站点不一致时放行；默认 false）
+roughness,12,tiles,str,,,分幅名清单（逗号/中文逗号/分号分隔，如 N24E099;N24E100）；内网按名检索用；本轮只解析+校验，不挂载
+roughness,13,tile-deg,int,,,分幅边长（度）；留空=3（粗糙度口径）
+roughness,14,area-latlon,str,,,"计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；留空=分幅覆盖判定为 unknown"

@@ -1,0 +1,59 @@
+﻿sheet,order,column,type,required,choices,note
+synthesis,1,site,str,,,
+synthesis,2,case,str,,,
+synthesis,3,name,str,,,
+synthesis,4,description,str,,,
+synthesis,5,seed,bool,,,true=表单直建首种子（--seed）；留空/false=必须给 clone-from
+synthesis,6,clone-from,str,,,
+synthesis,7,configuration,str,,,
+synthesis,8,stability,int,,,
+synthesis,9,density,float,,,
+synthesis,10,altitude,float,,,
+synthesis,11,sector-step,float,,,
+synthesis,12,height,float,,,
+synthesis,13,use-turbulence,bool,,,
+synthesis,14,compute-profiles,bool,,,
+synthesis,15,compute-wake,bool,,,
+synthesis,16,compute-curtailment,bool,,,
+synthesis,17,compute-temporal,bool,,,
+synthesis,18,compute-iec,int,,0|1,
+synthesis,19,compute-extreme-wind,int,,0|1,
+synthesis,20,reference-climatology,str,,,--seed 必填
+synthesis,21,reference-element,str,,,
+synthesis,22,computation-id-from,str,,,
+synthesis,23,large-park-z0,float,,,
+synthesis,24,extreme-wind-reference,str,,,
+synthesis,25,wind-turbine-type,str,,,
+synthesis,26,clear-extreme-wind-reference,bool,,,清空 ExtremeWindReference_Id
+synthesis,27,parallel-core,int,,,并行核数（默认 1）
+synthesis,28,wake-mapping-computation,int,,0|1,计算绘图尾流效应（0 或 1）
+synthesis,29,wake-large-park-computation,int,,0|1,计算大风场尾流效应（0 或 1）
+synthesis,30,strong-wind-threshold,float,,,强风阈值 m/s（默认 10.0）
+synthesis,31,rews-rotor-segments,int,,,REWS 转子分段数（默认 10）
+synthesis,32,extreme-wind-type,int,,0|1,极风速类型：0=平均风速(10分钟)，1=阵风(3秒)
+synthesis,33,extreme-wind-speed,float,,,极风速 50年回归风速 m/s
+synthesis,34,extreme-wind-speed-100-years,float,,,极风速 100年回归风速 m/s
+synthesis,35,iec-turbulence-method,int,,,IEC 湍流方法（整数）
+synthesis,36,iec-alpha-sigma,float,,,IEC 默认 AlphaSigma（默认 0.2）
+synthesis,37,iec-turbulence-curtailment-coeff,float,,,限功率条件下的湍流贡献系数（默认 0.0）
+synthesis,38,turbulence-max-coeff,float,,,最大湍流阈值系数（默认 5.0）
+synthesis,39,turbulence-min-coeff,float,,,最小湍流阈值系数（默认 0.2）
+synthesis,40,turbulence-power-density-threshold,float,,,功率密度湍流阈值（默认 1.5）
+synthesis,41,matrix-dir-max,float,,,矩阵风向最大值（默认 360.0）
+synthesis,42,matrix-dir-step,float,,,矩阵风向步长（默认 1.0）
+synthesis,43,matrix-speed-max,float,,,矩阵风速最大值（默认 60.0）
+synthesis,44,matrix-speed-min,float,,,矩阵风速最小值（默认 0.1）
+synthesis,45,matrix-speed-step,float,,,矩阵风速步长（默认 0.1）
+synthesis,46,weibull-method-mapping,int,,,Weibull 方法(绘图)（默认 2）
+synthesis,47,weibull-method-points,int,,,Weibull 方法(点)（默认 3）
+synthesis,48,params,str,,,高级参数覆盖，格式 COL=value;COL=value（白名单数值/bit列）
+synthesis,49,element-types,str,,,每风机元素挂哪个机型，格式 元素=机型;元素=机型（如 W1=WT_A;W2=WT_B）；仅 --seed 生效，与 wind-turbine-type 互斥（写者判）
+synthesis,50,element-climatology,str,,,每测风塔用哪份气象，格式 塔=气象 名|Id（参考塔可省略）；配置多塔而未给全时写者 fail-closed
+synthesis,51,element-height,str,,,每测风塔选哪个气象高度（米），格式 塔=高度；该气象恰 1 个高度才可省
+synthesis,52,element-use-turbulence,str,,,每塔显式覆盖 UseTurbulence，格式 塔=true|false（文本原样转发，写者判）
+synthesis,53,temporal-elements,str,,,参与时序合成的塔，格式 塔1;塔2；仅 --compute-temporal 打开时有意义
+synthesis,54,extreme-wind-ignore-dirs,str,,,"极风忽略方向（度，逗号/分号分隔；如 22.5,45）；仅在有效 Global_ComputeExtremeWind=1 时写入，留空=不忽略"
+synthesis,55,weighting-zone-name,str,,,信任系数/权重区组名（一期单组）；与 weighting-zone-weights / weighting-zone-elements 必须同时给（写者判）
+synthesis,56,weighting-zone-weights,str,,,"信任系数权重 塔=权重，逗号/分号分隔（如 M1=1,M2=0）；文本原样转发，重复/非数值/负值归写者判"
+synthesis,57,weighting-zone-elements,str,,,"划入该信任系数组的元素，逗号/分号分隔（如 WT1,WT2）；文本原样转发，存在性/重复归写者判"
+synthesis,58,allow-no-cfd-result,bool,,,豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合做占位才用；结果登记探针读不到仍 fail-closed

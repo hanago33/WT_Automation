@@ -1,0 +1,10 @@
+﻿sheet,order,column,type,required,choices,note
+site,1,name,str,Y,,站点名（site/terrain/element/... 各 sheet 的 site 列都按它引用）
+site,2,description,str,,,
+site,3,case-name,str,,,缺省 WT（与接口默认一致）
+site,4,access-level,enum,,public|group|private,
+site,5,center-x,float,,,
+site,6,center-y,float,,,
+site,7,radius,float,,,
+site,8,wkt-file,path,,,
+site,9,replace,bool,,,副本库内删除同名站点后重建

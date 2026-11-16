@@ -1,0 +1,29 @@
+﻿sheet,order,column,type,required,choices,note
+cfd,1,site,str,,,
+cfd,2,case,str,,,
+cfd,3,directions,str,,,"如 0,22,45（整数；写者只收 list[int]，小数会被拒。或留空 + climatology 自动解析）"
+cfd,4,climatology,str,,,气象对象名（不在 weather sheet 时只告警，接口自会兜底）
+cfd,5,stability,int,,,0-9，越界只告警（判据不在接口 argparse 面）
+cfd,6,convergence-threshold,str,,,
+cfd,7,min-h-res,str,,,
+cfd,8,min-v-res,str,,,
+cfd,9,exp-coef-h,str,,,
+cfd,10,iterations,str,,,
+cfd,11,threads,str,,,
+cfd,12,convergence-monitoring,str,,,
+cfd,13,auto-cvg,enum,,true|false,
+cfd,14,force-all-iteration,enum,,true|false,
+cfd,15,meso-micro-coupling,str,,,
+cfd,16,turbulence-model,str,,,KL/KEPS（大小写不敏感，写库前统一规范化为 KL/KEPS）；白名单外值默认 fail-closed，需同行 allow-unknown-enum=true
+cfd,17,set,str,,,k=v 对，分号分隔（键必须以 DAS_ 或 NSParameters_ 开头，如 NSParameters_nfirst=10;DAS_NumberIterations=30；键不在金样快照键集合里默认拒绝，需同行的 allow-unknown-params=true）
+cfd,18,atlas,bool,,,
+cfd,19,allow-unverified-atlas,bool,,,
+cfd,20,allow-unknown-params,bool,,,允许 set 列写金样键集合之外的参数键（MUP 未必读取；默认 false=fail-closed）
+cfd,21,atlas-nb-micro-x,int,,,
+cfd,22,atlas-nb-micro-y,int,,,
+cfd,23,template-cfd,str,,,
+cfd,24,job-priority,str,,,
+cfd,25,allow-no-mapping,bool,,,
+cfd,26,allow-missing-environment,bool,,,
+cfd,27,allow-no-element,bool,,,
+cfd,28,allow-unknown-enum,bool,,,允许 turbulence-model 写 KL/KEPS 白名单之外的值（照写并记 plan note；默认 false=fail-closed）

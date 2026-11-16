@@ -358,12 +358,20 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 
 ```python
 "tile_plan": {"roughness": [...], "terrain": [...]}
-# 每项 {sheet, row, site, tiles, tile_deg, area_latlon, coverage, missing, unparsed}
+# 每项 {sheet, row, site, tiles, tile_deg, area_latlon,
+#       coverage, missing, missing_count, unparsed}
 ```
 
-`coverage` 三态见上；`missing` 是缺失格坐标；`unparsed` 是形状推不出的名字。非 JSON
-输出另有 `[TILE]` 行与 `deferred:` 行，肉眼可见。**空清单不等于没填**：workbook 尚未
-解析时 `tile_plan` 为空列表。
+`coverage` 三态见上；`unparsed` 是形状推不出的名字。
+
+`missing` / `missing_count`：`missing` 是缺失格坐标（格子西南角），**只列前
+`TILE_MISSING_LIMIT = 50` 个**；`missing_count` 是未截断的总数。两者不等就说明被截断了
+——例如 `area-latlon` 填成全球而 `tile-deg=3` 时缺 7200 格，报告只留 50 个 + 总数 7200
+（不截断的话单行 JSON 就有 ~110 KB，而人要看的是「缺哪一片」，不是全部 7200 个坐标）。
+覆盖结论 `coverage` 在截断之前就已定下，不受影响。校验报文里的同类清单更紧（8 个）。
+
+非 JSON 输出另有 `[TILE]` 行与 `deferred:` 行，肉眼可见。**空清单不等于没填**：workbook
+尚未解析时 `tile_plan` 为空列表。
 
 ### 5.4 roughness
 

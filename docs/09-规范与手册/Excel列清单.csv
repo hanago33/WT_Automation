@@ -1,0 +1,247 @@
+﻿sheet,order,column,type,required,choices,note
+project,1,name,str,Y,,工程名（dbo.Projects.Name，无唯一约束；同名默认拒，replace 仅限副本库）
+project,2,access-level,enum,,public|group|private,0/1/2 枚举语义未经 GUI 验证（见 mup_project_import 文档）
+project,3,latitude,float,,,
+project,4,longitude,float,,,
+project,5,replace,bool,,,副本库内删除同名工程后重建
+site,1,name,str,Y,,站点名（site/terrain/element/... 各 sheet 的 site 列都按它引用）
+site,2,description,str,,,
+site,3,case-name,str,,,缺省 WT（与接口默认一致）
+site,4,access-level,enum,,public|group|private,
+site,5,center-x,float,,,
+site,6,center-y,float,,,
+site,7,radius,float,,,
+site,8,wkt-file,path,,,
+site,9,replace,bool,,,副本库内删除同名站点后重建
+terrain,1,site,str,,,挂载目标站点名；--mount-stream 行必填
+terrain,2,mount-stream,str,,,OGC 地形流目录名（NASADEM30m / oro:NASADEM / SRTM30m / SRTM90m_Meteodyn）
+terrain,3,tif,path,,,GeoTIFF 路径（全局库模式；与 mount-stream / tiles 三选一）
+terrain,4,terrain-name,str,,,
+terrain,5,target-epsg,int,,,
+terrain,6,access-level,int,,0|1|2,仅 tif 模式（terrain 接口口径=整数）
+terrain,7,description,str,,,
+terrain,8,footprint-json,path,,,
+terrain,9,mount-site,bool,,,仅 tif+site：站点缺地形骨架行时同事务自建
+terrain,10,case,str,,,
+terrain,11,replace,bool,,,
+terrain,12,require-peer,bool,,,
+terrain,13,wkt-file,path,,,
+terrain,14,allow-projection-overwrite,bool,,,
+terrain,15,file-order-index,int,,,FileOrderIndex：实测在上=较小、在线在下=较大（现网金样全 0）
+terrain,16,stack,bool,,,在既有地形挂载之外再挂一层（不删既有行；inference，未经 GUI 验收）
+terrain,17,allow-duplicate-order,bool,,,允许与既有行 FileOrderIndex 相同
+terrain,18,tiles,str,,,分幅名清单（逗号/中文逗号/分号分隔，如 n25_e085;n25_e090）；内网按名检索用；本轮只解析+校验，不挂载
+terrain,19,tile-deg,int,,,分幅边长（度）；留空=5（地形口径）
+terrain,20,area-latlon,str,,,"计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；留空=分幅覆盖判定为 unknown"
+roughness,1,site,str,,,挂载目标站点名（Sites.Name 或 Id）；单站点工作簿可留空，由 default_site 兜底
+roughness,2,case,str,,,Case Name 或 Cases.Id（站点下有多个 Case 时必填）
+roughness,3,source,str,Y,,粗糙度源名（如 ESA10m_2020 / rough:WC10_2020）
+roughness,4,index-file,str,,,索引文件名（默认按官方 ini 的源↔文件配对解析）
+roughness,5,unit,str,,,单位：meter/feet/inch/mile 或 LengthUnit 数值（默认米=10000）
+roughness,6,density,str,,,森林密度：low/normal/high 或 1/2/3（默认中=2）
+roughness,7,info-type,str,,,数值信息：roughvalue/canopyheightvalue/code/index/rgb 或 0..4（默认 Index=3）
+roughness,8,file-order-index,int,,,FileOrderIndex（金样=0）
+roughness,9,use-rasterization,bool,,,写 UseRasterization=1（金样=0）
+roughness,10,replace,bool,,,站点已有粗糙度挂载时让位（旧三行删除，回滚脚本可还原）
+roughness,11,allow-info-mismatch,bool,,,豁免「数值信息 ↔ 索引文件族」一致性检查（粗糙度信息与站点不一致时放行；默认 false）
+roughness,12,tiles,str,,,分幅名清单（逗号/中文逗号/分号分隔，如 N24E099;N24E100）；内网按名检索用；本轮只解析+校验，不挂载
+roughness,13,tile-deg,int,,,分幅边长（度）；留空=3（粗糙度口径）
+roughness,14,area-latlon,str,,,"计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；留空=分幅覆盖判定为 unknown"
+weather,1,name,str,Y,,气象对象名；建议与 element sheet 的 mast label 同名（自动风向纽带）
+weather,2,tim,path,,,
+weather,3,tim-from,str,,,
+weather,4,source-db,str,,,--tim-from 的源库（只读）；缺省=--db 本身，不读生产库
+weather,5,ti,path,,,
+weather,6,tisd,path,,,
+weather,7,height,float,Y,,
+weather,8,lat,float,Y,,
+weather,9,lon,float,Y,,
+weather,10,elev,float,,,
+weather,11,access-level,enum,,public|group|private,
+weather,12,owner-id,str,,,
+weather,13,require-freq,bool,,,
+weather,14,ti-height,float,,,--ti 挂到哪个高度（缺省第一层；写者校验必须是 height 之一）
+weather,15,tisd-height,float,,,--tisd 挂到哪个高度（缺省第一层；写者校验必须是 height 之一）
+weather,16,mast-txt,path,,,Windographer *-tim.txt；自动调 mup_tim_convert 转内部 .tim（多高度时序的唯一来源，与 tim/tim-from 互斥）
+weather,17,config-xml,path,,,mast-txt 的按塔配置 XML（高度权威口径；仅 mast-txt 行有效）
+weather,18,missing,enum,,fail|skip-record,mast-txt 缺测策略（默认 fail；仅 mast-txt 行有效）
+weather,19,encoding,str,,,mast-txt 源文件编码（如 utf-8 / gb18030；仅 mast-txt 行有效）
+weather,20,date-format,str,,,mast-txt 日期格式（strptime 句法；缺省自动识别；仅 mast-txt 行有效）
+weather,21,extra-heights,heights,,,额外测量高度（分号/逗号分隔，如 100;120）；主高度仍填 height，多高度时序必须配合 mast-txt
+turbine,1,wtg,path,Y,,
+turbine,2,name,str,Y,,
+turbine,3,version-name,str,Y,,
+turbine,4,model,str,,,
+turbine,5,country,str,,,
+turbine,6,description,str,,,
+turbine,7,cost-by-kw,float,,,
+turbine,8,currency,str,,,
+turbine,9,blades,int,,,
+turbine,10,power-control,int,,,
+turbine,11,cert-norm,int,,,
+turbine,12,wohler-exponent,int,,,
+turbine,13,speed-class,int,,,
+turbine,14,turbulence-class,int,,,
+turbine,15,access-level,int,,0|1|2,
+turbine,16,air-density,float,,,
+turbine,17,hub-height,float,,,
+turbine,18,elevation,float,,,
+turbine,19,golden-power,path,,,
+turbine,20,golden-thrust,path,,,
+turbine,21,owner-id,str,,,库内所有权 Id（dbo.Identities.Id）；缺省取 Discriminator='MUPUserObject' 的 TOP 1，不查 Ownership 表
+element,1,kind,enum,Y,mast|turbine|result,决定进 --mast / --turbine / --result
+element,2,label,str,Y,,
+element,3,x,float,Y,,
+element,4,y,float,Y,,
+element,5,z,float,Y,,高度 m
+element,6,site,str,,,
+element,7,case,str,,,
+element,8,config,str,,,
+element,9,vp-hmin,float,,,
+element,10,vp-hmax,float,,,
+element,11,vp-step,float,,,
+element,12,referential,str,,,
+element,13,allow-unverified-result-point,bool,,,kind=result 必须为 true（结果点判别值未经 MUP 验收）
+element,14,pcm,bool,,,为 mast/turbine 写入 Elements.PersistentComputationModel（零综合首种子必开）
+element,15,ground-elevation,float,,,地面高程 m（pcm=true 时每个 mast/turbine 必填）
+element,16,config-create,bool,,,该行（或该组）是否顺带创建 config 指定的配置（额外一条「只建配置」调用，排在组内元素调用之后）
+element,17,config-elements,str,,,逗号分隔的元素 label 清单（同名跨类型时填元素 Id）；仅 config-create=true 生效，组内多行取并集、去重保序
+mapping,1,site,str,,,
+mapping,2,nw-x,float,,,
+mapping,3,nw-y,float,,,
+mapping,4,se-x,float,,,
+mapping,5,se-y,float,,,
+mapping,6,x-min,float,,,
+mapping,7,x-max,float,,,
+mapping,8,y-min,float,,,
+mapping,9,y-max,float,,,
+mapping,10,height,float,,,
+mapping,11,step,float,,,
+mapping,12,label,str,,,
+mapping,13,hz-coord-type,int,,,
+mapping,14,config-name,str,,,
+mapping,15,no-link,bool,,,
+mapping,16,allow-no-reference-element,bool,,,
+cfd,1,site,str,,,
+cfd,2,case,str,,,
+cfd,3,directions,str,,,"如 0,22,45（整数；写者只收 list[int]，小数会被拒。或留空 + climatology 自动解析）"
+cfd,4,climatology,str,,,气象对象名（不在 weather sheet 时只告警，接口自会兜底）
+cfd,5,stability,int,,,0-9，越界只告警（判据不在接口 argparse 面）
+cfd,6,convergence-threshold,str,,,
+cfd,7,min-h-res,str,,,
+cfd,8,min-v-res,str,,,
+cfd,9,exp-coef-h,str,,,
+cfd,10,iterations,str,,,
+cfd,11,threads,str,,,
+cfd,12,convergence-monitoring,str,,,
+cfd,13,auto-cvg,enum,,true|false,
+cfd,14,force-all-iteration,enum,,true|false,
+cfd,15,meso-micro-coupling,str,,,
+cfd,16,turbulence-model,str,,,KL/KEPS（大小写不敏感，写库前统一规范化为 KL/KEPS）；白名单外值默认 fail-closed，需同行 allow-unknown-enum=true
+cfd,17,set,str,,,k=v 对，分号分隔（键必须以 DAS_ 或 NSParameters_ 开头，如 NSParameters_nfirst=10;DAS_NumberIterations=30；键不在金样快照键集合里默认拒绝，需同行的 allow-unknown-params=true）
+cfd,18,atlas,bool,,,
+cfd,19,allow-unverified-atlas,bool,,,
+cfd,20,allow-unknown-params,bool,,,允许 set 列写金样键集合之外的参数键（MUP 未必读取；默认 false=fail-closed）
+cfd,21,atlas-nb-micro-x,int,,,
+cfd,22,atlas-nb-micro-y,int,,,
+cfd,23,template-cfd,str,,,
+cfd,24,job-priority,str,,,
+cfd,25,allow-no-mapping,bool,,,
+cfd,26,allow-missing-environment,bool,,,
+cfd,27,allow-no-element,bool,,,
+cfd,28,allow-unknown-enum,bool,,,允许 turbulence-model 写 KL/KEPS 白名单之外的值（照写并记 plan note；默认 false=fail-closed）
+synthesis,1,site,str,,,
+synthesis,2,case,str,,,
+synthesis,3,name,str,,,
+synthesis,4,description,str,,,
+synthesis,5,seed,bool,,,true=表单直建首种子（--seed）；留空/false=必须给 clone-from
+synthesis,6,clone-from,str,,,
+synthesis,7,configuration,str,,,
+synthesis,8,stability,int,,,
+synthesis,9,density,float,,,
+synthesis,10,altitude,float,,,
+synthesis,11,sector-step,float,,,
+synthesis,12,height,float,,,
+synthesis,13,use-turbulence,bool,,,
+synthesis,14,compute-profiles,bool,,,
+synthesis,15,compute-wake,bool,,,
+synthesis,16,compute-curtailment,bool,,,
+synthesis,17,compute-temporal,bool,,,
+synthesis,18,compute-iec,int,,0|1,
+synthesis,19,compute-extreme-wind,int,,0|1,
+synthesis,20,reference-climatology,str,,,--seed 必填
+synthesis,21,reference-element,str,,,
+synthesis,22,computation-id-from,str,,,
+synthesis,23,large-park-z0,float,,,
+synthesis,24,extreme-wind-reference,str,,,
+synthesis,25,wind-turbine-type,str,,,
+synthesis,26,clear-extreme-wind-reference,bool,,,清空 ExtremeWindReference_Id
+synthesis,27,parallel-core,int,,,并行核数（默认 1）
+synthesis,28,wake-mapping-computation,int,,0|1,计算绘图尾流效应（0 或 1）
+synthesis,29,wake-large-park-computation,int,,0|1,计算大风场尾流效应（0 或 1）
+synthesis,30,strong-wind-threshold,float,,,强风阈值 m/s（默认 10.0）
+synthesis,31,rews-rotor-segments,int,,,REWS 转子分段数（默认 10）
+synthesis,32,extreme-wind-type,int,,0|1,极风速类型：0=平均风速(10分钟)，1=阵风(3秒)
+synthesis,33,extreme-wind-speed,float,,,极风速 50年回归风速 m/s
+synthesis,34,extreme-wind-speed-100-years,float,,,极风速 100年回归风速 m/s
+synthesis,35,iec-turbulence-method,int,,,IEC 湍流方法（整数）
+synthesis,36,iec-alpha-sigma,float,,,IEC 默认 AlphaSigma（默认 0.2）
+synthesis,37,iec-turbulence-curtailment-coeff,float,,,限功率条件下的湍流贡献系数（默认 0.0）
+synthesis,38,turbulence-max-coeff,float,,,最大湍流阈值系数（默认 5.0）
+synthesis,39,turbulence-min-coeff,float,,,最小湍流阈值系数（默认 0.2）
+synthesis,40,turbulence-power-density-threshold,float,,,功率密度湍流阈值（默认 1.5）
+synthesis,41,matrix-dir-max,float,,,矩阵风向最大值（默认 360.0）
+synthesis,42,matrix-dir-step,float,,,矩阵风向步长（默认 1.0）
+synthesis,43,matrix-speed-max,float,,,矩阵风速最大值（默认 60.0）
+synthesis,44,matrix-speed-min,float,,,矩阵风速最小值（默认 0.1）
+synthesis,45,matrix-speed-step,float,,,矩阵风速步长（默认 0.1）
+synthesis,46,weibull-method-mapping,int,,,Weibull 方法(绘图)（默认 2）
+synthesis,47,weibull-method-points,int,,,Weibull 方法(点)（默认 3）
+synthesis,48,params,str,,,高级参数覆盖，格式 COL=value;COL=value（白名单数值/bit列）
+synthesis,49,element-types,str,,,每风机元素挂哪个机型，格式 元素=机型;元素=机型（如 W1=WT_A;W2=WT_B）；仅 --seed 生效，与 wind-turbine-type 互斥（写者判）
+synthesis,50,element-climatology,str,,,每测风塔用哪份气象，格式 塔=气象 名|Id（参考塔可省略）；配置多塔而未给全时写者 fail-closed
+synthesis,51,element-height,str,,,每测风塔选哪个气象高度（米），格式 塔=高度；该气象恰 1 个高度才可省
+synthesis,52,element-use-turbulence,str,,,每塔显式覆盖 UseTurbulence，格式 塔=true|false（文本原样转发，写者判）
+synthesis,53,temporal-elements,str,,,参与时序合成的塔，格式 塔1;塔2；仅 --compute-temporal 打开时有意义
+synthesis,54,extreme-wind-ignore-dirs,str,,,"极风忽略方向（度，逗号/分号分隔；如 22.5,45）；仅在有效 Global_ComputeExtremeWind=1 时写入，留空=不忽略"
+synthesis,55,weighting-zone-name,str,,,信任系数/权重区组名（一期单组）；与 weighting-zone-weights / weighting-zone-elements 必须同时给（写者判）
+synthesis,56,weighting-zone-weights,str,,,"信任系数权重 塔=权重，逗号/分号分隔（如 M1=1,M2=0）；文本原样转发，重复/非数值/负值归写者判"
+synthesis,57,weighting-zone-elements,str,,,"划入该信任系数组的元素，逗号/分号分隔（如 WT1,WT2）；文本原样转发，存在性/重复归写者判"
+synthesis,58,allow-no-cfd-result,bool,,,豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合做占位才用；结果登记探针读不到仍 fail-closed
+curtailment,1,analysis,str,Y,,目标综合名/序号/Id（写者按 WRAAnalysis.Name 解析）；同名的连续行=同一份规则集
+curtailment,2,bind,str,,,组级默认绑定：机型名或 all；留空=all（同综合多行共享这一份 bind_elements，组内不一致则强拒；逐规则覆盖用 rule-bind）
+curtailment,3,rule-bind,str,,,规则级绑定（P1-1）：机型名或 all，只作用于本行这条规则；留空=继承组级 bind。同组不同规则可以各绑各的机型
+curtailment,4,name,str,Y,,规则名（CurtailmentConstraints.Name）
+curtailment,5,priority,int,,,规则优先级；留空=写者按行序（第 n 行 → n）
+curtailment,6,type,str,,,CurtailmentType：wind/grid/noise/environmental/other（或 0..4）；留空=wind
+curtailment,7,mode,str,,,操作模式：shutdown/power_limit/power_factor/new_curve（或 0..3）；留空=shutdown
+curtailment,8,power-value,float,,,power_limit 填 kW；power_factor 填比例（0<x≤1）
+curtailment,9,new-curve-mode,str,,,仅 mode=new_curve 需要
+curtailment,10,logic,str,,,none/and/or（条件树形状）；留空=none
+curtailment,11,datasense,str,,,触发量：wind_speed/ambient_ti/temperature/...；留空=wind_speed
+curtailment,12,operator,str,,,比较符：greater_than/between/...；留空=greater_than
+curtailment,13,value-min,float,,,条件阈值（between 的下界）
+curtailment,14,value-max,float,,,between/not_between 的上界
+curtailment,15,hysteresis,bool,,,是否启用迟滞区间；留空=不启用(False)
+curtailment,16,hysteresis-enter,float,,,迟滞进入值（HysteresisValueEnter）
+curtailment,17,hysteresis-exit,float,,,迟滞退出值（HysteresisValueExit）
+curtailment,18,description,str,,,
+large-park,1,analysis,str,Y,,目标综合名/序号/Id（写者按 WRAAnalysis.Name/SynthesisNumber 解析）
+large-park,2,park-name,str,,,场区名（WRAAnalysisLargeParkConfiguration）
+large-park,3,h-mean,float,,,平均轮毂高度 m
+large-park,4,d-mean,float,,,平均风轮直径 m
+large-park,5,z0,float,,,中尺度粗糙度 z0 m
+large-park,6,h-start,float,,,IBL 起始高度 m
+large-park,7,ibl1,float,,,
+large-park,8,ibl2,float,,,
+large-park,9,thrust-curve,str,,,推力曲线选择器（WTTypeCurve GUID/机型/版本）；留空=不传该 flag，由写者按综合现有推力曲线解析
+large-park,10,polygon-geojson,path,,,场区多边形 GeoJSON（站点平面投影米制坐标，首尾闭合单个 Polygon）
+export-result,1,case,str,,,CaseGUID 或站点名（Vault 身份链解析令牌，优先于 site 列）；解析不到 → 该步 failed，不给唯一 Case 兜底
+export-result,2,site,str,,,case 列缺省时的解析令牌；再缺省走 default_site。这是 Vault/生产 LocalDB 侧的身份链，不按 --db 副本库的 Sites 探
+export-result,3,synthesis,int,Y,,综合号（{CaseGUID}_synthesis_{n}.wrp 的 n）
+export-result,4,output-dir,path,Y,,五件套+manifest 落盘目录（相对路径固定按 Excel 所在目录还原，不随目录是否存在漂移）
+export-result,5,name,str,,,输出文件名前缀；缺省=解析令牌（与 GUI「输出名确认」同语义）；不允许路径分隔符/盘符（防写出 output-dir）
+export-result,6,context,path,,,ExportContext JSON（工作簿元数据）；缺省走 LocalDB build_context 降级尝试（只读生产库，失败不阻断）
+export-result,7,overwrite,bool,,,输出已存在时是否覆盖（缺省拒，fail-closed）
+export-result,8,production-kind,enum,,with_curtailment|with_wake|with_wake_and_curtailment|without_wake_and_curtailment,发电量口径：with_wake / with_curtailment / with_wake_and_curtailment / without_wake_and_curtailment；留空=写者默认 with_wake
+export-result,9,sent-at,str,,,综合发送时间（ISO-8601 或 epoch 秒）；给了才评估 freshness 门，留空=不评估（manifest 记 freshness gate not evaluated）

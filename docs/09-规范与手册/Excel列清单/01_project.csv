@@ -1,0 +1,6 @@
+﻿sheet,order,column,type,required,choices,note
+project,1,name,str,Y,,工程名（dbo.Projects.Name，无唯一约束；同名默认拒，replace 仅限副本库）
+project,2,access-level,enum,,public|group|private,0/1/2 枚举语义未经 GUI 验证（见 mup_project_import 文档）
+project,3,latitude,float,,,
+project,4,longitude,float,,,
+project,5,replace,bool,,,副本库内删除同名工程后重建

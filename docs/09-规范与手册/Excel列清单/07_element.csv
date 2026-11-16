@@ -1,0 +1,18 @@
+﻿sheet,order,column,type,required,choices,note
+element,1,kind,enum,Y,mast|turbine|result,决定进 --mast / --turbine / --result
+element,2,label,str,Y,,
+element,3,x,float,Y,,
+element,4,y,float,Y,,
+element,5,z,float,Y,,高度 m
+element,6,site,str,,,
+element,7,case,str,,,
+element,8,config,str,,,
+element,9,vp-hmin,float,,,
+element,10,vp-hmax,float,,,
+element,11,vp-step,float,,,
+element,12,referential,str,,,
+element,13,allow-unverified-result-point,bool,,,kind=result 必须为 true（结果点判别值未经 MUP 验收）
+element,14,pcm,bool,,,为 mast/turbine 写入 Elements.PersistentComputationModel（零综合首种子必开）
+element,15,ground-elevation,float,,,地面高程 m（pcm=true 时每个 mast/turbine 必填）
+element,16,config-create,bool,,,该行（或该组）是否顺带创建 config 指定的配置（额外一条「只建配置」调用，排在组内元素调用之后）
+element,17,config-elements,str,,,逗号分隔的元素 label 清单（同名跨类型时填元素 Id）；仅 config-create=true 生效，组内多行取并集、去重保序

@@ -652,6 +652,13 @@ TILE_NAME_PATTERNS = (
 ROUGHNESS_TILE_DEG = 3
 TERRAIN_TILE_DEG = 5
 
+# 缺失格坐标的上限。area-latlon 填成全球而 tile-deg=3 时缺格是 7200 个，全塞进
+# 报告 JSON 单行就 ~110 KB——保留完整清单没有用处（人看的是「缺哪一片」），
+# 所以报告只留前 TILE_MISSING_LIMIT 个 + `missing_count` 总数；校验报文更紧（8 个）。
+# 覆盖结论不受影响：`coverage` 在截断之前就已定下。
+TILE_MISSING_LIMIT = 50
+TILE_MISSING_ERROR_LIMIT = 8
+
 
 def _split_tile_list(text: Any) -> list[str]:
     """分幅名清单 → 名字列表。分隔符与 _split_element_list 一致（, ， ; ；）。
@@ -817,6 +824,9 @@ def build_tile_plan(tables: dict[str, list[dict]],
     只有 `tiles` 单元格非空的行才进清单——这就是「我填的分幅被读到了」的凭据。
     `coverage` 三态见 `_tile_reading`；用户没填 area-latlon 时是 unknown（不默认通过）。
     行里别的列（source / mount-stream / tif）一律不动：本函数只读 tiles 三列。
+
+    `missing` 只留前 `TILE_MISSING_LIMIT` 个格坐标，`missing_count` 是未截断的总数
+    （覆盖结论在截断前已定，两者不冲突）。`missing_count == len(missing)` 时没有截断。
     """
     plan: dict[str, list[dict]] = {"roughness": [], "terrain": []}
     for sheet, default_deg in (("roughness", ROUGHNESS_TILE_DEG),
@@ -833,7 +843,8 @@ def build_tile_plan(tables: dict[str, list[dict]],
                 "tile_deg": reading["tile_deg"],
                 "area_latlon": list(reading["area"]) if reading["area"] else None,
                 "coverage": reading["coverage"],
-                "missing": [list(cell) for cell in reading["missing"]],
+                "missing": [list(cell) for cell in reading["missing"][:TILE_MISSING_LIMIT]],
+                "missing_count": len(reading["missing"]),
                 "unparsed": list(reading["unparsed"]),
             })
     return plan
@@ -1308,8 +1319,9 @@ def _validate_tile_columns(row: dict, where: str, default_deg: int,
         elif reading["coverage"] == "not_covered":
             missing = reading["missing"]
             shown = "、".join("({},{})".format(_fmt_num(lat), _fmt_num(lon))
-                              for lat, lon in missing[:8])
-            tail = "" if len(missing) <= 8 else "，…共 {} 个".format(len(missing))
+                              for lat, lon in missing[:TILE_MISSING_ERROR_LIMIT])
+            tail = "" if len(missing) <= TILE_MISSING_ERROR_LIMIT \
+                else "，…共 {} 个".format(len(missing))
             errors.append(
                 "{} 分幅清单不覆盖 area-latlon：缺 {} 个格子（{}{}）；"
                 "请补分幅或修正 area-latlon".format(where, len(missing), shown, tail))
@@ -3273,6 +3285,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     文件型通路（File_Id=NULL）、地形写者要真实文件路径（--tif + --vault-root），分幅名
     此刻还没有路径 ⇒ 不挂载、不按计算区域自动挑选。workbook 解析前就停链的路径
     （旧 manifest 残留等）给空清单——空 ≠ 用户没填，是本轮没读到（见 stopped）。
+    `missing` 只留前 TILE_MISSING_LIMIT 个格坐标，`missing_count` 是总数（覆盖结论
+    在截断前已定）。
     recover_stale（P1-12 方案 C，`--recover-stale`，只在 apply 模式动手）：同一
     --out-dir 重跑时，若上次 running 残留被旧 manifest 证明是本链自己没跑完的半成品
     （likely_completed=false、无 in_flight、每段写库调用都有 rollback 条目、目标库
@@ -4777,10 +4791,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 note = ""
                 if entry.get("unparsed"):
                     note += " unparsed=" + ",".join(entry["unparsed"])
-                if entry.get("missing"):
-                    note += " missing={}".format(",".join(
-                        "({},{})".format(cell[0], cell[1])
-                        for cell in entry["missing"][:8]))
+                if entry.get("missing_count"):
+                    shown = entry.get("missing") or []
+                    note += " missing={}{}".format(
+                        ",".join("({},{})".format(cell[0], cell[1]) for cell in shown[:8]),
+                        "" if entry["missing_count"] <= len(shown[:8])
+                        else "…共 {} 个".format(entry["missing_count"]))
                 print("[TILE] {:<9} row={:<3} site={} deg={} coverage={} tiles={}{}".format(
                     sheet, entry.get("row"), entry.get("site") or "-",
                     entry.get("tile_deg"), entry.get("coverage"),
