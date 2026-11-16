@@ -217,6 +217,12 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 
 ## 5. Sheet 与列参考
 
+> 需要检索「某列叫什么、什么类型、必填与否」时，用生成的
+> `docs/09-规范与手册/Excel列清单.csv`（扁平）或 `Excel列清单/`（按 sheet 拆分）。
+> 两者由 `py -3.11 tools/export_excel_columns.py` 从 `mup_excel_build.SHEET_COLUMNS`
+> 生成，**不要手改**；改了列定义要重跑，`tests/test_excel_columns_catalog.py` 会对账。
+> 下文表格是人读的说明，权威定义仍在 `SHEET_COLUMNS`。
+
 通用约定：
 
 - **列名**写 `power_value` 或 `power-value` 都可以（下划线归一成连字符）。
