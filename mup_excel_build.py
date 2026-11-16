@@ -2016,34 +2016,46 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                         else:
                             raise BuildError("element 第 {} 行 pcm=true 必须给 ground-elevation".format(row["_row"]))
             calls.append(argv)
-            # 2026-11-16：配置组成是**用户输入**，没有任何推导规则（同库里「Nomapping」
-            # 可能不含绘图，「不带绘图」也可能只有 1 塔 + 6 机）。组内标了 config-create
-            # 的行把 config-elements 并起来（去重保序），在**组内元素调用之后**额外产出一条
-            # 只建配置的调用——元素必须先存在，否则写者的元素解析必然落空。
-            create_rows = [row for row in groups[key]["rows"] if row.get("config-create")]
-            if create_rows:
-                if not config:
-                    raise BuildError(
-                        "element 第 {} 行 config-create=true 但 config 列为空："
-                        "要建的配置名走 config 列".format(create_rows[0].get("_row", "?")))
-                items: list[str] = []
-                for row in create_rows:
-                    for item in _split_element_list(row.get("config-elements")):
-                        if item not in items:
-                            items.append(item)
-                if not items:
-                    raise BuildError(
-                        "element 第 {} 行 config-create=true 但 config-elements 为空："
-                        "配置组成必须显式列出（Excel 面不建空配置）"
-                        .format(create_rows[0].get("_row", "?")))
-                config_argv: list[str] = []
-                if site:
-                    _flag(config_argv, "site", site)
-                _flag(config_argv, "case", case)
-                _flag(config_argv, "config-name", config)
-                for item in items:
-                    _flag(config_argv, "element", item)
-                calls.append(config_argv)
+
+        # 2026-11-16：配置组成是**用户输入**，没有任何推导规则（同库里「Nomapping」
+        # 可能不含绘图，「不带绘图」也可能只有 1 塔 + 6 机）。标了 config-create 的行把
+        # config-elements 并起来（去重保序），额外产出一条只建配置的调用——元素必须
+        # 先存在，否则写者的元素解析必然落空。
+        #
+        # 归组键只能是 (site, case, config)：上面的调用分组键还带 vp-* / referential /
+        # allow-unverified-result-point / pcm，同一个配置的元素行很容易落在多个调用组里
+        # （典型：mast 行填了 vp-*、turbine 行没填）。按调用组各发一条会（a）同名配置建
+        # 两次，第二条必 CONFLICT；（b）第一组的配置调用排在自己的元素行之前，写者解析
+        # 不到后面组的元素。所以这里单独归组，并统一排在**全部元素调用之后**。
+        config_groups: dict[tuple, dict] = {}
+        for row in rows:
+            if not row.get("config-create"):
+                continue
+            site_key, case_key, config_key = _site_of(row), row.get("case"), row.get("config")
+            if not config_key:
+                raise BuildError(
+                    "element 第 {} 行 config-create=true 但 config 列为空："
+                    "要建的配置名走 config 列".format(row.get("_row", "?")))
+            entry = config_groups.setdefault(
+                (site_key, case_key, config_key), {"items": [], "rows": []})
+            entry["rows"].append(row)
+            for item in _split_element_list(row.get("config-elements")):
+                if item not in entry["items"]:
+                    entry["items"].append(item)
+        for (site_key, case_key, config_key), entry in config_groups.items():
+            if not entry["items"]:
+                raise BuildError(
+                    "element 第 {} 行 config-create=true 但 config-elements 为空："
+                    "配置组成必须显式列出（Excel 面不建空配置）"
+                    .format(entry["rows"][0].get("_row", "?")))
+            config_argv: list[str] = []
+            if site_key:
+                _flag(config_argv, "site", site_key)
+            _flag(config_argv, "case", case_key)
+            _flag(config_argv, "config-name", config_key)
+            for item in entry["items"]:
+                _flag(config_argv, "element", item)
+            calls.append(config_argv)
 
     elif sheet == "mapping":
         for row in rows:
