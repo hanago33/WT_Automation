@@ -59,6 +59,7 @@ M_ORPHAN = "SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE d.Id"
 M_PEER = "GROUP BY Discriminator"
 M_SNAP = "ISNULL(CAST([Id] AS nvarchar(max))"
 M_EXIST = "SELECT Id FROM dbo.EnvironmentData WHERE Parent_Id"
+M_ORDERS = "SELECT Id, ISNULL(FileOrderIndex,0) FROM dbo.EnvironmentData WHERE Parent_Id"
 M_RET_DS = "FROM dbo.DataSource WHERE EnvironmentData_Id"
 M_CED = "FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId"
 M_SITES = "FROM dbo.Sites WHERE Name"
@@ -290,7 +291,61 @@ class TestStreamMountPlan(unittest.TestCase):
         self.assertEqual(out.code, t.ImportCode.CONFLICT)
         self.assertEqual(out.exit_code(), 6)
         self.assertIn("--replace", out.message)
+        self.assertIn("--stack", out.message)      # 叠加的出路必须写进拒绝信息
         self.assertIn(ENV_GOLDEN, out.message)
+
+    def test_stack_adds_second_layer_without_deleting_existing_rows(self):
+        """--stack：在既有 1 行之外**再挂一层**（新 env + DS + CED），绝不删既有行。
+
+        厂商口径（05 期问题 2）：实测地形与在线地形同时挂载、实测在上/在线在下。
+        库结构上一层 = 一行 EnvironmentData（DataSource 是 1:N，EnvironmentData_Id 无唯一约束）。
+        """
+        rows = dict(BASE_ROWS)
+        rows[M_EXIST] = [[ENV_GOLDEN]]
+        rows[M_ORDERS] = [[ENV_GOLDEN, "0"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(stack=True, file_order_index=1), DB)
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan_obj"]
+        self.assertEqual(plan.sql.count("DELETE FROM"), 0)         # 既有层一行都不删
+        self.assertEqual(plan.sql.count("INSERT INTO"), 3)        # 新层三行
+        self.assertEqual(plan.sql.count("INSERT INTO dbo.EnvironmentData"), 1)
+        # FileOrderIndex 是骨架行第 5 列、第 5 个值（列序见 _env_skeleton_insert）
+        self.assertIn(",10000,NULL,N'',1,NULL,NULL,NULL,N'MTDSiteOrographyData',NULL,", plan.sql)
+        self.assertEqual(out.data["plan"]["replaced"], [])
+        self.assertTrue(out.data["plan"]["stack"])
+        self.assertEqual(out.data["plan"]["form_values"]["FileOrderIndex"], 1)
+        # 回滚只撤新三行；既有行的快照没有进来（它从未被动过）
+        self.assertEqual(plan.rollback_sql.count("INSERT INTO"), 0)
+        self.assertEqual(plan.rollback_sql.count("DELETE FROM"), 3)
+
+    def test_stack_order_conflict_is_input_unless_allowed(self):
+        """默认拒绝与既有层同 FileOrderIndex（同序叠加无意义）；显式放行才可叠。"""
+        rows = dict(BASE_ROWS)
+        rows[M_EXIST] = [[ENV_GOLDEN]]
+        rows[M_ORDERS] = [[ENV_GOLDEN, "0"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            blocked = t.build_stream_mount_plan(sspec(stack=True, file_order_index=0), DB)
+            allowed = t.build_stream_mount_plan(
+                sspec(stack=True, file_order_index=0, allow_duplicate_order=True), DB)
+        self.assertEqual(blocked.code, t.ImportCode.INPUT)
+        self.assertIn("--allow-duplicate-order", blocked.message)
+        self.assertTrue(allowed.ok, allowed.message)
+
+    def test_replace_and_stack_are_mutually_exclusive(self):
+        rows = dict(BASE_ROWS)
+        rows[M_EXIST] = [[ENV_GOLDEN]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(replace=True, stack=True), DB)
+        self.assertEqual(out.code, t.ImportCode.INPUT)
+        self.assertIn("互斥", " ".join(i.message for i in out.issues))
+
+    def test_stack_without_existing_rows_also_works(self):
+        """站点空着时 --stack 与普通挂载等价（新三行），不因 stack 多拦一道。"""
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            out = t.build_stream_mount_plan(sspec(stack=True, file_order_index=1), DB)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual(out.data["plan_obj"].sql.count("INSERT INTO"), 3)
 
     def test_replace_retires_old_three_rows_and_restores_them_on_rollback(self):
         rows = dict(BASE_ROWS)
@@ -408,12 +463,25 @@ class TestStreamMountVerify(unittest.TestCase):
         self.assertFalse(out.ok)
         self.assertIn("FK_orphans", str(out.data["checks"]))
 
-    def test_verify_catches_second_orography_row_on_same_site(self):
+    def test_verify_accepts_stacked_second_orography_row(self):
+        """多层叠加（实测在上 / 在线在下）：同站点 2 行地形是合法终态，不再是冲突。"""
         rows = self._rows()
         rows[M_PEER] = [[t.DISC_ENV_OROGRAPHY, "2"], [t.DISC_ENV_ROUGHNESS_DB, "1"]]
         with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t._verify_stream(DB, gold_plan(spec=sspec(stack=True)))
+        self.assertTrue(out.ok, out.data)
+        peer_check = next(c for c in out.data["checks"]
+                          if c.get("target") == "peer_with_roughness")
+        self.assertEqual(peer_check["orography_rows"], 2)
+
+    def test_verify_fails_when_site_has_no_orography_row(self):
+        """校验仍是 fail-closed：站点一行地形都数不到 → VERIFY（不是「恰好 1 行」）。"""
+        rows = self._rows()
+        rows[M_PEER] = [[t.DISC_ENV_ROUGHNESS_DB, "1"]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
             out = t._verify_stream(DB, gold_plan())
         self.assertFalse(out.ok)
+        self.assertEqual(out.code, t.ImportCode.VERIFY)
         self.assertIn("peer_with_roughness", str(out.data["checks"]))
 
     def test_missing_roughness_peer_warns_unless_required(self):
@@ -461,7 +529,7 @@ class TestStreamMountApplyAndGuards(unittest.TestCase):
             payload = json.loads((work / "plan.json").read_text(encoding="utf-8"))
             self.assertEqual(payload["plan"]["ogc_display_name"], "NASADEM30m")
             self.assertIn("零 Vault", payload["note"])
-            self.assertEqual(len(payload["spec"]), 8)     # StreamMountSpec 字段全集
+            self.assertEqual(len(payload["spec"]), 10)    # StreamMountSpec 字段全集（含 stack 三项）
 
     def test_apply_writes_single_transaction_then_verifies(self):
         calls = []
@@ -642,6 +710,72 @@ class TestMountSiteSkeleton(unittest.TestCase):
             self.assertEqual(sql.count("INSERT INTO dbo.Case_EnvironmentDatas"), 0)
             self.assertEqual(sql.count("INSERT INTO"), 3)     # Files + GeoData + DataSource
 
+    def test_stack_creates_second_skeleton_row_and_keeps_existing(self):
+        """--tif --site --mount-site --stack：在既有 env 行之外再建一行，FileOrderIndex 落入 SQL。
+
+        列序断言是位置性的：_env_skeleton_insert 的第 5 列 FileOrderIndex 对第 5 个值
+        （`,10000,NULL,N'',<order>,NULL,...`）——只断言「有 INSERT」会漏掉 order 丢包的回归。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            with mock.patch.object(t.mw, "_query_rows",
+                                   side_effect=site_fake([["env-1", "0"]])):
+                out = t.build_plan(
+                    t.TerrainSpec(terrain_name="S", file_order_index=3, stack=True),
+                    meta, DB, site="DEMO", mount_site=True)
+            self.assertTrue(out.ok, out.message)
+            plan = out.data["plan_obj"]
+            self.assertTrue(plan.site.created_env)                  # 叠加一律新建骨架行
+            self.assertNotEqual(plan.site.env_id, "env-1")          # 不复用既有行
+            self.assertEqual(plan.site.env_file_order_index, 3)
+            sql = plan.sql
+            self.assertEqual(sql.count("INSERT INTO dbo.EnvironmentData"), 1)
+            self.assertEqual(sql.count("DELETE FROM dbo.EnvironmentData"), 0)   # 不删既有层
+            self.assertEqual(sql.count("INSERT INTO"), 5)           # 地形两行 + 新层三行
+            self.assertIn(",10000,NULL,N'',3,NULL,NULL,NULL,N'MTDSiteOrographyData',NULL,"
+                          + t._lit("site-1") + ",0,0,0,0);", sql)
+            # 回滚只撤本轮新增（新层 CED/DS/ENV），不含既有 env 的还原 INSERT
+            rb = plan.rollback_sql
+            self.assertEqual(rb.count("INSERT INTO dbo.EnvironmentData"), 0)
+            self.assertLess(rb.index("DELETE FROM dbo.Case_EnvironmentDatas"),
+                            rb.index("DELETE FROM dbo.DataSource"))
+
+    def test_tif_stack_requires_mount_site(self):
+        """--stack 必须配 --mount-site：叠加层总是新建骨架行，没有它就没有落地路径。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            with mock.patch.object(t.mw, "_query_rows",
+                                   side_effect=site_fake([["env-1", "0"]])):
+                out = t.build_plan(t.TerrainSpec(terrain_name="S", stack=True),
+                                   meta, DB, site="DEMO")
+            self.assertEqual(out.code, t.ImportCode.INPUT)
+            self.assertIn("--mount-site", out.message)
+
+    def test_tif_stack_order_conflict_rejected_unless_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            with mock.patch.object(t.mw, "_query_rows",
+                                   side_effect=site_fake([["env-1", "0"]])):
+                blocked = t.build_plan(
+                    t.TerrainSpec(terrain_name="S", stack=True),
+                    meta, DB, site="DEMO", mount_site=True)
+                allowed = t.build_plan(
+                    t.TerrainSpec(terrain_name="S", stack=True, allow_duplicate_order=True),
+                    meta, DB, site="DEMO", mount_site=True)
+        self.assertEqual(blocked.code, t.ImportCode.INPUT)
+        self.assertIn("--allow-duplicate-order", blocked.message)
+        self.assertTrue(allowed.ok, allowed.message)
+
+    def test_non_stack_multiple_layers_still_refused_with_stack_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            with mock.patch.object(t.mw, "_query_rows",
+                                   side_effect=site_fake([["env-1", "0"], ["env-2", "1"]])):
+                out = t.build_plan(t.TerrainSpec(terrain_name="S"), meta, DB, site="DEMO",
+                                   mount_site=True)
+        self.assertEqual(out.code, t.ImportCode.INPUT)
+        self.assertIn("--stack", out.message)
+
     def test_mount_site_multiple_cases_requires_case(self):
         rows = {"FROM DBO.CASES WHERE PARENT_ID": [["case-1", "WT", 1.0, 2.0],
                                                    ["case-2", "WT2", 3.0, 4.0]]}
@@ -686,7 +820,7 @@ class TestMountSiteSkeleton(unittest.TestCase):
             ("AND File_Id=", [["1"]]),                            # 文件 DS 已挂
             ("MTDSiteEnvironmentOgcStreamDataSource", [["0"]]),   # 无让位残留
             ("SELECT Unit, Discriminator, Parent_Id, ISNULL(CorrespondenceFile_Id",
-             [["10000", t.DISC_ENV_OROGRAPHY, "site-1", "NULL", "NULL"]]),
+             [["10000", t.DISC_ENV_OROGRAPHY, "site-1", "NULL", "NULL", "0"]]),
             ("SELECT CaseId FROM dbo.Case_EnvironmentDatas", [["case-1"]]),
         ]
         with mock.patch.object(t.mw, "_query_rows", side_effect=fake_db(dict(routes))):
@@ -734,6 +868,50 @@ class TestCliDispatch(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(payload["data"]["plan"]["ogc_display_name"], "NASADEM30m")
         self.assertIn("dry-run", payload["message"])
+
+    def test_stack_flags_parse_with_unchanged_defaults(self):
+        parser = t._build_parser()
+        args = parser.parse_args(["--mount-stream", "NASADEM30m", "--site", "DEMO", "--db", DB,
+                                  "--file-order-index", "3", "--stack",
+                                  "--allow-duplicate-order"])
+        self.assertEqual(args.file_order_index, 3)
+        self.assertTrue(args.stack)
+        self.assertTrue(args.allow_duplicate_order)
+        defaults = parser.parse_args(["--mount-stream", "x", "--site", "y", "--db", DB])
+        self.assertEqual(defaults.file_order_index, 0)     # 现网金样全 0
+        self.assertFalse(defaults.stack)
+        self.assertFalse(defaults.allow_duplicate_order)
+
+    def test_mount_stream_cli_stack_plan_carries_order_index(self):
+        """CLI --stack + --file-order-index → 新层骨架行携带该序号，且不删既有行。"""
+        rows = dict(BASE_ROWS)
+        rows[M_EXIST] = [[ENV_GOLDEN]]
+        rows[M_ORDERS] = [[ENV_GOLDEN, "0"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+                rc, payload = self._capture(
+                    ["--mount-stream", "NASADEM30m", "--site", "DEMO", "--case", "WT",
+                     "--db", DB, "--json", "--file-order-index", "1", "--stack",
+                     "--out-dir", str(Path(tmp) / "o")], raw=True)
+            self.assertEqual(rc, 0, payload)
+            self.assertEqual(payload["data"]["plan"]["form_values"]["FileOrderIndex"], 1)
+            self.assertTrue(payload["data"]["plan"]["stack"])
+            work = Path(payload["data"]["out_dir"])
+            written = json.loads((work / "plan.json").read_text(encoding="utf-8"))
+            self.assertTrue(written["spec"]["stack"])
+            apply_sql = (work / "apply.sql").read_text(encoding="utf-8")
+        self.assertNotIn("DELETE FROM", apply_sql)
+        self.assertIn(",10000,NULL,N'',1,", apply_sql)
+
+    def test_tif_stack_without_mount_site_rejected_by_cli(self):
+        write_tif = _load_tif_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            tif = write_tif(Path(tmp) / "s.tif", width=4, height=4,
+                            tie=(43550906.0, 5144221.0))
+            out = self._capture(["--tif", str(tif), "--site", "DEMO", "--stack",
+                                 "--db", DB, "--out-dir", str(Path(tmp) / "o")])
+        self.assertEqual(out["code"], t.ImportCode.INPUT)
+        self.assertIn("--mount-site", out["message"])
 
     def _capture(self, argv, raw=False):
         """跑 main()，返回解析后的 JSON（--json 强制）。"""

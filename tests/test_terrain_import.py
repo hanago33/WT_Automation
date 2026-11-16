@@ -351,6 +351,68 @@ class TestTerrainImportUnit(unittest.TestCase):
         self.assertIn('key == "terrain"', src)
 
 
+class TestTerrainExcelStackWiring(unittest.TestCase):
+    """Excel terrain 面：FileOrderIndex / stack / allow-duplicate-order 贯通（两子分支）。"""
+
+    @staticmethod
+    def _argv(row):
+        import mup_excel_build as eb
+        return eb.build_argv("terrain", [row], "MUPLocalDb_x_verify", False, None,
+                             [Path.cwd()], None, None)[0]
+
+    def test_mount_stream_branch_sends_order_and_stack_flags(self):
+        argv = self._argv({"site": "S", "mount-stream": "NASADEM30m",
+                           "file-order-index": 1, "stack": True,
+                           "allow-duplicate-order": True})
+        self.assertEqual(argv[:2], ["--mount-stream", "NASADEM30m"])
+        self.assertIn("--file-order-index", argv)
+        self.assertEqual(argv[argv.index("--file-order-index") + 1], "1")
+        self.assertIn("--stack", argv)
+        self.assertIn("--allow-duplicate-order", argv)
+
+    def test_tif_branch_sends_order_and_stack_flags(self):
+        argv = self._argv({"site": "S", "tif": "a.tif", "file-order-index": 2,
+                           "stack": True, "allow-duplicate-order": True,
+                           "mount-site": True})
+        self.assertEqual(argv[0], "--tif")
+        self.assertIn("--file-order-index", argv)
+        self.assertEqual(argv[argv.index("--file-order-index") + 1], "2")
+        self.assertIn("--stack", argv)
+        self.assertIn("--allow-duplicate-order", argv)
+
+    def test_empty_cells_do_not_emit_flags(self):
+        for row in ({"site": "S", "mount-stream": "NASADEM30m"},
+                    {"site": "S", "tif": "a.tif"}):
+            argv = self._argv(row)
+            for flag in ("--file-order-index", "--stack", "--allow-duplicate-order"):
+                self.assertNotIn(flag, argv, (row, argv))
+
+    def test_sample_workbook_terrain_headers_carry_new_columns(self):
+        """样例 terrain 表头按 schema 顺序在末尾带三列且值留空（行不含新 flag）。"""
+        import openpyxl
+        import mup_excel_build as eb
+        sample = Path(__file__).resolve().parent.parent / "samples" / "e2e_fullchain_sample.xlsx"
+        book = openpyxl.load_workbook(sample, read_only=True, data_only=True)
+        try:
+            headers = [eb._norm_header(cell) for cell in
+                       next(book["terrain"].iter_rows(values_only=True))]
+        finally:
+            book.close()
+        schema = list(eb.TERRAIN_COLUMNS)
+        new_columns = ("file-order-index", "stack", "allow-duplicate-order")
+        self.assertEqual(headers, schema)                 # 样例表头与 schema 同序同全集
+        self.assertEqual(tuple(headers[-3:]), new_columns)
+        tables, warnings, base_dirs = eb.parse_workbook(sample)
+        self.assertEqual(warnings, [])
+        row = tables["terrain"][0]
+        for column in new_columns:
+            self.assertIsNone(row[column])
+        argv = eb.build_argv("terrain", [row], "MUPLocalDb_x_verify", False, "E2E站",
+                             base_dirs, None, None)[0]
+        for flag in new_columns:
+            self.assertNotIn("--" + flag, argv)
+
+
 class TestSqlTextTerrainBatchB(unittest.TestCase):
     """批次B：terrain 面中文名 hex 形状钉死——读侧（同名冲突 Files.Path/GeoData.Title、
     流挂载站点按名解析）+ 写侧（Files.Path/DisplayName、GeoData.Title/Description/
