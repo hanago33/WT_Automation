@@ -29,7 +29,12 @@ Sites/Cases/Configurations **没有任何指向 Projects 的外键**，Sites 也
   · 默认 dry-run；写库只允许副本库（*_verify / *_test / *_sandbox）。
   · 单事务 + 回滚脚本 + 写后校验（行存在、四字段回读、工程文档/链接子表零增量）。
   · 同名 Projects 行默认拒绝（--replace 仅限副本库，且从属行 >0 时 fail-closed：
-    ProjectDocuments/ProjectLinkItem 外键为 NO_ACTION）。
+    ProjectDocuments/ProjectLinkItem 外键为 ON DELETE NO_ACTION）。
+    2026-11-16 副本库实测（2 ProjectDocuments + 2 ProjectLinkItem）：--replace 直接
+    CONFLICT 退出码 6，不产出任何计划文件，工程行与子行逐字节不变 ⇒ 既不删工程也不留
+    孤儿子行；「计划时刻零子行、apply 前才出现子行」由计划内的事务二次断言（Msg 51000）
+    整体回滚，实测同样零删除。子行级联删除 + 回滚还原因此**没有实现**：拒绝路径下
+    子行永不被删，rollback.sql 只删本批次新插入的工程行。
   · 访问级别沿用既有 0/1/2 约定（public/group/private；Sites.AccessLevel 生产行
     实测 0/1、Projects.Access 列默认 0）。⛔ 枚举成员语义未经 GUI 验证（蓝图 §5：
     实机只见「私有」），待算验轮确认。
@@ -170,11 +175,15 @@ def build_plan(spec: ProjectSpec, db: str, owner_id: Optional[str] = None,
         # 连接。每条子表 DELETE 前在**同一事务内**二次断言：从属行若在两次连接之间出现
         # （TOCTOU 窗口），THROW 终止批，XACT_ABORT + 未 COMMIT 的连接关闭把事务整体
         # 回滚——不会先删掉「计划时还不存在」的从属数据，也不会留下半删状态。
+        # THROW 文本必须纯 ASCII：_run_sql 按 UTF-8 把批次喂给 sqlcmd stdin，sqlcmd 在
+        # CP936 控制台下会把这个字面量重新解释成乱码（2026-11-16 副本库实测：迟到子行
+        # 触发 Msg 51000 后，报文读回为「replace 浜嬪姟鍐呭鏍稿け璐?…」，操作者看不到
+        # 真实原因；同 `_sql_text` 文档里的代码页陷阱）。表名是 ASCII，故整条断言 ASCII。
         for table in _CHILD_TABLES:
             stmts.append(
                 f"IF EXISTS (SELECT 1 FROM dbo.{table} WHERE Project_Id={lit(old_project)}) "
-                f"BEGIN; THROW 51000, 'replace 事务内复核失败: dbo.{table} 从属数据在计划后出现"
-                f"（NO_ACTION 外键），整体回滚', 1; END;")
+                f"BEGIN; THROW 51000, 'replace aborted: dbo.{table} child rows appeared "
+                f"after planning (ON DELETE NO_ACTION FK); whole transaction rolled back', 1; END;")
             stmts.append(f"DELETE FROM dbo.{table} WHERE Project_Id={lit(old_project)};")
         stmts.append(f"DELETE FROM dbo.Projects WHERE Id={lit(old_project)};")
     stmts.append(
@@ -311,7 +320,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="工程经度（NOT NULL；GUI 为地图取点，默认值未验证）")
     p.add_argument("--db", required=True)
     p.add_argument("--apply", action="store_true")
-    p.add_argument("--replace", action="store_true", help="副本库内删除同名工程后重建")
+    p.add_argument("--replace", action="store_true",
+                   help="副本库内删除同名工程后重建；该工程若有 ProjectDocuments/"
+                        "ProjectLinkItem 从属行则拒绝（CONFLICT，退出码 6），"
+                        "需先在 GUI 或其它流程清理这些子行，或改用别的工程名")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true")
     return p

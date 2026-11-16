@@ -258,7 +258,14 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `name` | str | ✔ | 工程名（`dbo.Projects.Name`，无唯一约束） |
 | `access-level` | enum | | `public/group/private`；枚举语义未经 GUI 验证 |
 | `latitude` / `longitude` | float | | |
-| `replace` | bool | | 副本库内删同名工程后重建 |
+| `replace` | bool | | 副本库内删同名工程后重建；工程有从属行时拒绝（见下） |
+
+> `--replace` 的**前提是该工程没有任何 `ProjectDocuments` / `ProjectLinkItem` 从属行**
+> （两张子表的外键都是 `ON DELETE NO_ACTION`）。实测（2026-11-16，副本库 2 文档 + 2 链接）：
+> 写者直接 `CONFLICT` 拒绝，退出码 6，**不产出任何计划文件**，工程行与子行逐字节不变
+> ——所以不会出现「删了工程、把子行留成孤儿」。要重建就在 MUP/GUI 侧先删这些子行，
+> 或换工程名。另一条边界：`--replace` 的回滚脚本只删本次新插入的工程行，**不恢复**
+> 被替换掉的旧工程行（旧行需重建）。
 
 ### 5.2 site
 

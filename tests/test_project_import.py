@@ -84,6 +84,38 @@ class TestBuildPlan(unittest.TestCase):
         self.assertIn("ProjectDocuments=3", res.message)
         self.assertNotIn("plan_obj", res.data)  # 阻断时不产出任何可执行计划
 
+    def test_replace_refusal_reports_both_child_tables(self):
+        """2026-11-16 副本库实测形状（2 ProjectDocuments + 2 ProjectLinkItem）：
+        两张表都要点名并带计数，退出码 6，且不产出可执行计划。"""
+        res = build(responses=[[["old-project-id"]], [["2"], ["2"]]], replace=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.CONFLICT)
+        self.assertEqual(res.exit_code(), 6)
+        self.assertIn("ProjectDocuments=2", res.message)
+        self.assertIn("ProjectLinkItem=2", res.message)
+        self.assertNotIn("plan_obj", res.data)
+
+    def test_replace_refused_when_only_link_items_present(self):
+        """只有 ProjectLinkItem 有子行（文档 0、链接 2）同样拒绝，且只点名非零的表。"""
+        res = build(responses=[[["old-project-id"]], [["0"], ["2"]]], replace=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.CONFLICT)
+        self.assertIn("ProjectLinkItem=2", res.message)
+        self.assertNotIn("ProjectDocuments=", res.message)
+
+    def test_replace_plan_text_is_pure_ascii(self):
+        """计划/回滚文本必须纯 ASCII：批次按 UTF-8 喂 sqlcmd stdin，CP936 控制台会把
+        中文字面量改写成乱码（2026-11-16 实测：迟到子行触发 Msg 51000 后报文读回为
+        「replace 浜嬪姟鍐呭鏍稿け璐?…」，真实原因对操作者不可读）。中文工程名走 hex，
+        THROW 消息只能是 ASCII。"""
+        res = build(spec=make_spec(name="中文工程P3"),
+                    responses=[[["old-project-id"]], [["0"], ["0"]]], replace=True)
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertTrue(plan.sql.isascii(),
+                        [ln for ln in plan.sql.splitlines() if not ln.isascii()])
+        self.assertTrue(plan.rollback_sql.isascii())
+
     def test_short_read_child_counts_fail_closed(self):
         """P3-1：从属计数只回了 1 行（短读）→ fail-closed，不得当成「无从属」放行删库。"""
         res = build(responses=[[["old-project-id"]], [["0"]]], replace=True)
@@ -355,6 +387,20 @@ class TestRun(unittest.TestCase):
             res = p.run(make_spec(), "MUPLocalDb", apply=True)
         self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
         q.assert_not_called()
+
+    def test_replace_refusal_writes_no_plan_files(self):
+        """2026-11-16 副本库实测：--replace 因子行被拒时 out-dir 为空——不落
+        plan.json/apply.sql/rollback.sql（不给被拒的操作留可执行计划）。"""
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(
+                    mw, "_query_rows",
+                    side_effect=[[["old-project-id"]], [["2"], ["2"]]]), \
+                unittest.mock.patch.object(mw, "_pick_owner", return_value=("owner-id", "")):
+            res = p.run(make_spec(), "MUPLocalDb_project_verify", apply=True,
+                        replace=True, out_dir=Path(tmp))
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, mw.ImportCode.CONFLICT)
+            self.assertEqual(os.listdir(tmp), [])
 
 
 if __name__ == "__main__":
