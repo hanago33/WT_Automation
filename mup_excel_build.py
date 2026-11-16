@@ -318,7 +318,9 @@ TURBINE_COLUMNS = {
     "air-density": _col("float"), "hub-height": _col("float"), "elevation": _col("float"),
     "golden-power": _col("path"), "golden-thrust": _col("path"),
     # 2026-11-15：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
-    "owner-id": _col("str", note="库内所有权 Id（Ownership 表；缺省由写者按同名规则解析）"),
+    "owner-id": _col("str", note="库内所有权 Id（dbo.Identities.Id）；缺省取 "
+                                 "Discriminator='MUPUserObject' 的 TOP 1，不查 Ownership 表"),
+
 }
 
 ELEMENT_COLUMNS = {
