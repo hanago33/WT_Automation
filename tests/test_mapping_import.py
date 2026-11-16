@@ -2,7 +2,7 @@
 """mup_mapping_import 单元测试（不连库、不启动 GUI/HASP）。
 
 覆盖：生产金样几何复现（test 站与 DEMO 站两条）、角点顺序与「天上地下」闸门、
-高度 0-9000 前置门、同名查重、Configuration_Element 挂载与降级、
+高度 0-9000 前置门、同名查重、Configuration_Element 挂载（配置不存在 fail-closed）、
 回滚脚本只删本行、生产库/非白名单库拒写、写后校验能发现问题。
 """
 import os
@@ -207,17 +207,58 @@ class TestGates(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.CONFLICT)
 
-    def test_missing_configuration_downgrades_link(self):
+    def test_missing_configuration_fails_closed(self):
+        """E-P0（2026-11-16）：配置不存在不再静默降级成「只写 Elements 行」。
+
+        元素写入侧（mup_element_import._resolve_config）一直是 fail-closed 的；同一个
+        「配置不存在」在绘图侧却只留一行 note 就照写，库里于是多出一个挂不上配置的绘图
+        ——GUI 里看不到它属于哪个配置，比一次失败调用更难发现。现在两边同口径：
+        PRECONDITION（exit 7）+ 列出该案例可用配置名；只有显式 --no-link 才允许不写连接行。
+        """
         def fake(db, sql):
             if "dbo.Configurations" in sql:
                 return []
             return rows_for(sql)
         with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
             res = mp.build_plan(make_spec(), "MUPLocalDb_mapcfd_verify")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertEqual(res.exit_code(), 7)
+        self.assertIn("配置不存在: CaseElementConfiguration", res.message)
+        self.assertIn("该案例可用", res.message)
+        self.assertIn("--no-link", res.message, "失败报文必须给出唯一合法的放行方式")
+
+    def test_missing_configuration_lists_available_names(self):
+        """报文要列出该案例现有配置名（对齐 _resolve_config 的「可用: …」）。"""
+        def fake(db, sql):
+            if "SELECT Name FROM dbo.Configurations" in sql:
+                return [["Mapping"], ["Nomapping"]]
+            if "dbo.Configurations" in sql:
+                return []
+            return rows_for(sql)
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = mp.build_plan(make_spec(config_name="NoMapping|缺"), "MUPLocalDb_mapcfd_verify")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("Mapping", res.message)
+        self.assertIn("Nomapping", res.message)
+
+    def test_no_link_skips_config_lookup_and_link_rows(self):
+        """--no-link：**不查配置**、不写连接行（显式放弃挂载是合法路径）。"""
+        captured: list[str] = []
+
+        def fake(db, sql):
+            captured.append(sql)
+            return rows_for(sql)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = mp.build_plan(make_spec(), "MUPLocalDb_mapcfd_verify",
+                                link_configuration=False)
         self.assertTrue(res.ok, res.message)
         self.assertFalse(res.data["plan"]["link_configuration"])
-        self.assertIn("dbo.Elements", res.data["plan_obj"].sql)
         self.assertNotIn("Configuration_Element", res.data["plan_obj"].sql)
+        self.assertFalse([s for s in captured if "dbo.Configurations" in s],
+                         "--no-link 不该读 Configurations")
 
 
 class TestWriteGuards(unittest.TestCase):
@@ -634,7 +675,10 @@ class TestSqlTextMappingBatchB(unittest.TestCase):
         # 形状维持 N'...'（ASCII 计划形状零变化）
         self.assertIn(",N'Mapping(2)',", res2.data["plan_obj"].sql)
         conf_sql = next(s for s in res2_sql if "dbo.Configurations" in s)
-        self.assertIn("cf.Name=N'CaseElementConfiguration'", conf_sql)
+        # 2026-11-16：配置解析改由 mup_element_import._require_config 统一 owner
+        # （不存在 ⇒ PRECONDITION），SQL 形状随之变成按 Case_Id + Name 精确查。
+        self.assertIn("WHERE Case_Id=", conf_sql)
+        self.assertIn("Name=N'CaseElementConfiguration'", conf_sql)
 
     def test_verify_label_equality_is_in_library_01(self):
         _, res = build()
