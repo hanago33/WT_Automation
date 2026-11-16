@@ -1,6 +1,6 @@
 # MUP Excel 建站手册
 
-> 适用版本：WT_Automation `ai/session-4`（2026-11-11）。
+> 适用版本：WT_Automation `ai/session-5`（2026-11-16）。
 > 入口：`mup_excel_build.py`。样例工作簿：`samples/e2e_fullchain_sample.xlsx`。
 
 ## 1. 它是什么、不是什么
@@ -259,11 +259,43 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `case` / `replace` / `require-peer` | | | |
 | `wkt-file` | | | 投影 WKT 文件 |
 | `allow-projection-overwrite` | bool | | |
+| `file-order-index` | int | | `FileOrderIndex`：实测地形在上=较小、在线地形在下=较大。现网金样全 0（单层） |
+| `stack` | bool | | 在既有挂载之外**再叠一层**（新建地形骨架行，不删既有行）。`--tif` 路径必须同时给 `mount-site` |
+| `allow-duplicate-order` | bool | | 允许本层 `FileOrderIndex` 与站点既有层相同；默认拒绝 |
 
 > **中心只由 site 决定。** terrain 行不再有 `center-x` / `center-y`：站点与工况的中心
 > 由 `mup_site_import` 按项目范围推导，是绘图/风机/CFD 的共同参照原点，挂载地形不得
 > 重定位它（2026-11-16「WT 坐标偏差」即旧实现用 DEM 四角中心覆盖站点中心所致）。
 > 挂载只写投影与 DataSource，写后校验断言中心未变。
+
+#### 5.3.1 多层叠加（`stack` / `file-order-index` / `allow-duplicate-order`）
+
+**厂商口径**〔美迪 MUP 公众号问答 05 期问题 2 选项 (2)、07 期第 40 行〕：实测地形与
+在线地形（NASADEM / SRTM）**同时挂载**，实测在上、在线在下，软件计算时用在线数据
+补齐实测未覆盖的外围。
+
+**机制**：每一层 = 同站点**再新建**一行 `EnvironmentData`（+ 自己的 `DataSource` /
+`Case_EnvironmentDatas`），不删、不复用既有行；层序**只**由 `FileOrderIndex` 表达
+（实测在上=较小值、在线在下=较大值）。
+
+**与 `replace` 的区别**：`replace` 是换源（删旧行再挂新的），`stack` 是叠一层（留旧行）。
+两者语义互斥，同一行都填 ⇒ 写者 `INPUT` 拒绝（报文：「`--replace`（删旧挂新）与
+`--stack`（在既有行之外叠加一层）互斥，请二选一」）。
+
+**验证状态（必读）**：现网零多层金样（2 行 orography / 2 行 roughness，`FileOrderIndex`
+全 0）⇒「实测在上 / 在线在下」的**顺序语义属 inference，未经 MUP GUI 验收**。
+写进库不报错**不等于** MUP 计算时按这个顺序取数——它只保证 `FileOrderIndex` 落库。
+
+**失败语义**：
+
+- `stack` 未配 `mount-site`（`tif` 路径）⇒ 写者 `INPUT` 拒绝（叠加层总是新建一行地形
+  骨架行，没有 `--mount-site` 就没有骨架行的落地路径）；`mount-stream` 路径天然新建
+  三行，不强制 `mount-site`。
+- 本层 `file-order-index` 与站点既有层相同 ⇒ 写者 `INPUT` 拒绝，报文提示换序号或显式
+  加 `allow-duplicate-order`（顺序相同的叠加没有意义）。
+- 非 `stack` 路径下站点已有地形挂载 ⇒ 写者拒绝（`tif` 路径已有**多层**时是 `INPUT`
+  「有 N 行地形 EnvironmentData，拒绝挂载」；`mount-stream` 路径是 `CONFLICT`
+  「已有 N 行地形挂载」），两条报文都提示「换源用 `--replace`，叠一层用 `--stack`」。
 
 ### 5.4 roughness
 
@@ -283,9 +315,13 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `file-order-index` | int | | `FileOrderIndex`（金样=0） |
 | `use-rasterization` | bool | | 写 `UseRasterization=1`（金样=0） |
 | `replace` | bool | | 站点已有挂载时替换（旧行写入回滚脚本，可还原） |
+| `allow-info-mismatch` | bool | | 豁免「数值信息（`info-type`）↔ 索引文件族」一致性检查。默认 false = fail-closed；粗糙度信息与站点不一致时先查清，确认要写才开 |
 
 判据：`site` 与 `default_site` 至少要有一个（`validate_tables` 里 fail-closed）；
 写后探针 `roughness_mounted` 核对 `MTDSiteRoughnessDataWithDatabase` 判别值计数。
+`info-type` 与索引文件族对不上时写者默认拒绝（`ImportCode.INPUT`，如
+「数值信息=3 期望索引文件族 …，实际 …」），报文会提示加 `--allow-info-mismatch`；
+这是逃生口，不是默认路径。
 
 ### 5.5 weather
 
@@ -334,6 +370,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `access-level` | int | | 0/1/2 |
 | `air-density` / `hub-height` / `elevation` | float | | `air-density`：单行可留空（取 .wtg）；**同名多行每行必填**，同密度重复直接拒绝 |
 | `golden-power` / `golden-thrust` | path | | 金样功率/推力曲线 |
+| `owner-id` | str | | 库内所有权 Id（`Ownership` 表）；留空 = 写者自动取 `dbo.Identities` 里 `MUPUserObject` 行的 Id（`TOP 1`）；填了就原样写入，不校验库内是否存在 |
 
 **turbine 行形状（P1-11，2026-11-14）**：行键 = `name`。同名多行 = **同一机型的多套
 不同密度曲线**（每行一个 `.wtg`、一个 `air-density`、一个 `version-name`），编排器按
@@ -350,7 +387,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
   - `.wtg`：**一张 `PerformanceTable` = 一个密度下「功率+推力」成对的一套数据**；
     根下 N（≥1）张表 → N 套曲线，全部写进同一个集合。
   - Excel：同名多行（见上），组内机型本体列（model/country/description/currency/
-    cost-by-kw/blades/power-control/cert-*/hub-height/elevation/golden-*）必须一致，
+    cost-by-kw/blades/power-control/cert-*/hub-height/elevation/golden-*/owner-id）必须一致，
     不一致直接拒绝（不会静默取第一行）；同名多行**每行都要填 `air-density`**。
 - **同密度多套曲线 = 拒绝（厂商口径）**：〔原文〕手册 en p.71 §1.19.6：
   *"It is not possible to import multiple power/thrust curves for the same air density."*
@@ -394,6 +431,27 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `allow-unverified-result-point` | bool | | `kind=result` 必须为 true（判别值未经 MUP 验收） |
 | `pcm` | bool | | 写 `Elements.PersistentComputationModel`；零综合首种子必开 |
 | `ground-elevation` | float | | `pcm=true` 时每个 mast/turbine 必填 |
+| `config-create` | bool | | 该行（或该组）顺带按 `config-elements` 建那个配置。`config` 列必须同时给 |
+| `config-elements` | str | | 逗号/分号分隔的元素 label 清单（同名跨类型时填元素 Id）；仅 `config-create=true` 生效 |
+
+#### 5.7.1 顺带建配置（`config-create` / `config-elements`）
+
+- **产出的是额外一条调用**：编排器在**组内元素调用之后**再产出一条
+  `--config-name <config> --element a --element b`（不带 `--mast/--turbine/--result`）。
+  元素得先存在，配置才能引用它们，所以顺序不能颠倒。
+- **组内并集、去重保序**：同一 `(site, case, config)` 组内多行都标 `config-create=true`
+  时，各行 `config-elements` 拆分后**取并集、去重保序**（分隔符：中英文逗号与分号都算）。
+- **静态校验（`validate_tables`）**：
+  - `config-create=true` 但 `config` 为空 ⇒ **error**；
+  - `config-create=true` 但 `config-elements` 解析为空 ⇒ **error**；
+  - 填了 `config-elements` 但没开 `config-create` ⇒ **warning（该列不生效，不会建配置）**。
+- **元素标识**：label 优先、元素 Id 兜底。解析不到 ⇒ 写者 `PRECONDITION`，报文列出
+  全部缺失标识与该站点现有元素；同名跨类型导致不唯一 ⇒ `PRECONDITION`，报文提示改用
+  元素 Id。**不静默跳过任何一项**（清单里重复的同一标识 ⇒ `INPUT`）。
+- **同名配置已存在** ⇒ 写者 `CONFLICT`（退出码 6），报文提示重建（先删后建）请加
+  `--replace`。**注意**：`--replace` 是**写者 CLI 上的开关，Excel 侧没有对应的 replace
+  列**——Excel 走不了「重建同名配置」这条路，只能改配置名或先在 MUP/GUI 侧清理。
+- **验证状态**：该能力在副本库验证过，**未经 GUI 验收**（GUI 建配置的等价性未逐项比对）。
 
 ### 5.8 mapping
 
@@ -418,13 +476,20 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `convergence-threshold` / `min-h-res` / `min-v-res` / `exp-coef-h` / `iterations` / `threads` / `convergence-monitoring` | str | | |
 | `auto-cvg` / `force-all-iteration` | enum(true/false) | | |
 | `meso-micro-coupling` | str | | |
-| `turbulence-model` | str | | `KL` / `KEPS`，其它值只告警 |
+| `turbulence-model` | str | | `KL` / `KEPS`（大小写不敏感，写库前统一规范化为 `KL`/`KEPS`）；集合外值默认**写者 `INPUT` 拒绝**（Excel 侧静态校验只**告警**，真正拦它的是写者）。要写集合外值须同行 `allow-unknown-enum=true` |
 | `set` | str | | `k=v` 对，分号分隔；键必须以 `DAS_` 或 `NSParameters_` 开头，如 `NSParameters_nfirst=10;DAS_NumberIterations=30`（前缀不合规 = 写者 `INPUT` 拒绝）。**键还必须在金样快照键集合内**（40 个 `DAS_` + 77 个 `NSParameters_`），集合外的键写进 blob 后 MUP 未必读取 → 默认 `INPUT` 拒绝 |
 | `allow-unknown-params` | bool | | 允许 `set` 写集合外的参数键（MUP 未必读取；默认 false = fail-closed）。确认新版本新增键且要试写时才开 |
+| `allow-unknown-enum` | bool | | 允许 `turbulence-model`（及 `set` 里的 `DAS_TurbulenceModel_Type`）写 `KL`/`KEPS` 白名单之外的值。默认 false = fail-closed |
 | `atlas` / `allow-unverified-atlas` | bool | | |
 | `atlas-nb-micro-x` / `atlas-nb-micro-y` | int | | |
 | `template-cfd` / `job-priority` | str | | |
 | `allow-no-mapping` / `allow-missing-environment` / `allow-no-element` | bool | | |
+
+> **两个 `allow-unknown-*` 别混用**：`allow-unknown-params` 管 `set` 里的**参数键**
+> （`DAS_` / `NSParameters_` 白名单之外的键）；`allow-unknown-enum` 管**枚举值**
+> （`turbulence-model`，以及 `set` 里的 `DAS_TurbulenceModel_Type` 写出 `KL`/`KEPS`
+> 之外的值）。键在白名单内但值是集合外枚举 ⇒ 要开 `allow-unknown-enum`；键本身不在
+> 白名单 ⇒ 要开 `allow-unknown-params`。两者互不替代。
 
 ### 5.10 synthesis
 
@@ -467,6 +532,13 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `weighting-zone-name` | str | | 信任系数/权重区组名（一期单组）；与下面两列**必须同时给**（缺一由写者 INPUT 拒绝） |
 | `weighting-zone-weights` | str | | 信任系数权重 `塔=权重`，逗号/分号分隔（如 `M1=1,M2=0`）；重复/非数值/负值归写者判 |
 | `weighting-zone-elements` | str | | 划入该信任系数组的元素，逗号/分号分隔（如 `WT1,WT2`）；存在性/重复归写者判 |
+| `allow-no-cfd-result` | bool | | 豁免「工况必须有完整 CFD 结果」门禁（默认 false）。只用于刻意建空综合做占位 |
+
+**`allow-no-cfd-result` 的限定**：开了它，**结果登记探针读不到仍 fail-closed**（写者
+`PRECONDITION`，报文「无法确认 CFD 结果状态：…（只读探针未给出判定；fail-closed，
+未写库）」）。这一列只放行「探针读得到、但确认没有 CFD 具备完整结果族」的前置门禁
+（豁免时写者记一条 note：「已显式豁免：工况无完整 CFD 结果」）；**不放行写后校验**，
+也不改变「部分齐套 ⇒ 放行并告警」的口径。
 
 #### 5.10.1 高级参数覆盖（`params` / `--param`）
 
@@ -768,6 +840,12 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 1. 写者接口加 flag / spec 字段 / 校验（`mup_<module>_import.py`）——判定的 owner 在写者。
 2. `mup_excel_build.py` 的 `<MODULE>_COLUMNS` 加列（类型/必填/`choices`/note）。
 3. `build_argv` 把非空单元格转发成对应 flag（空 = 不传）。
+
+4. **新列一律追加在末尾**：`*_COLUMNS` 的键序就是模板/位置型调用方的列序，插在中间会让
+   既有工作簿错列。代码里 `2026-11-15` / `2026-11-16` 的注释已把这条定为约定。
+5. **样例工作簿表头要跟着补**：`samples/e2e_fullchain_sample.xlsx` 的表头由
+   `tests/test_chain_integrity.py` 的 `TestSampleWorkbookHeaders` 与 `SHEET_COLUMNS`
+   对账，漏补必红（`SEED_ONLY_MAPPING_COLUMNS` 里那 5 列是唯一豁免）。
 
 然后补测试：有值转发、空值不传、非法值 fail-closed、样例解析；再在副本库上跑一次
 非默认值全链并用 SELECT 独立复核。参数语义未经 GUI 验证的，不要写成「已验证等价」。
