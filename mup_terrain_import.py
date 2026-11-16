@@ -22,6 +22,15 @@ GeoTIFF 元数据解析 + WGS84 footprint + GeoData 全局库两行落库（可�
   --mount-site：既有 --site 的「首挂解锁」——站点没有地形 EnvironmentData 骨架行时，
       在同一事务里先自建骨架（EnvironmentData + Case_EnvironmentDatas），再写文件
       DataSource + 投影；骨架行已存在时行为与今天逐字一致（不改语义）。
+  --stack：多层叠加（用户第 3 条需求 (b)/(c) 的机制层）——厂商口径（美迪 MUP 公众号问答
+      05 期问题 2 选项 (2)、07 期第 40 行）要求实测地形与在线地形（NASADEM/SRTM）**同时
+      挂载**、实测在上 / 在线在下，软件计算时用在线数据补齐实测未覆盖的外围。实现上
+      每一层 = 同站点**再新建**一行 EnvironmentData（+ 自己的 DataSource/Case_EnvironmentDatas），
+      **不删/不复用既有行**；层序靠 FileOrderIndex（实测在上=较小值、在线在下=较大值），
+      默认拒绝与既有层同序（--allow-duplicate-order 放行）。--tif 路径必须配 --mount-site
+      （叠加层总是新建骨架行），--mount-stream 路径天然新建三行。
+      现网零多层金样（2 行 orography/2 行 roughness、FileOrderIndex 全 0）⇒ 顺序语义属
+      inference，MUP GUI 验收待办。
 
 证据锚点（99_synthesis/2026-11-04-terrain-*.md 四轮验证 + 本轮独立复算，均为观测）
 ----
@@ -650,6 +659,14 @@ class TerrainSpec:
     access_level: int = 2            # 金样=2（Private）
     owner_id: Optional[str] = None
     description: Optional[str] = None
+    # 2026-11-16 用户第 3 条需求（多层叠加）· 厂商口径（美迪 MUP 公众号问答 05 期问题 2、
+    # 07 期第 40 行）：实测地形与在线地形（NASADEM/SRTM）**同时挂载**，实测在上、在线在下，
+    # 软件计算时用在线数据补齐实测未覆盖的外围。库结构上「层」= 同站点多行 EnvironmentData
+    # + 各自的 DataSource（1:N，EnvironmentData_Id 无唯一约束），层间靠 FileOrderIndex 定序。
+    # 注意：现网零多层金样（见 docs 报告），这三个字段的顺序语义属 inference，待 GUI 验收。
+    file_order_index: int = 0        # 本层 FileOrderIndex（实测在上=较小值，在线在下=较大值）
+    stack: bool = False              # 在既有地形挂载之外再挂一层（不删既有行）
+    allow_duplicate_order: bool = False   # 允许与既有行 FileOrderIndex 相同（默认拒绝）
 
     def validate(self) -> list[mw.ImportIssue]:
         issues: list[mw.ImportIssue] = []
@@ -657,6 +674,9 @@ class TerrainSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "地形名称不能为空"))
         if int(self.access_level) not in (0, 1, 2):
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "访问级别只能是 0/1/2"))
+        if int(self.file_order_index) < 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
+                                         "FileOrderIndex 必须 >= 0（金样全为 0）"))
         return issues
 
 
@@ -678,9 +698,11 @@ class SiteMount:
     center_old_y: float = 0.0
     retired_ogc: list[dict[str, Any]] = field(default_factory=list)  # 让位的 OGC 流 DataSource
     projection_overwrite_allowed: bool = False
-    # --mount-site 首挂解锁：站点没有地形骨架行时自建（created_env=True 才写这两行）
+    # --mount-site 首挂/叠加解锁：站点没有地形骨架行（或 stack 叠加层）时自建
+    # （created_env=True 才写这两行）
     created_env: bool = False
     env_unit: int = UNIT_METER       # 自建骨架行的 Unit（金样唯一观测值 10000=米）
+    env_file_order_index: int = 0    # 自建骨架行的 FileOrderIndex（叠加层靠它定序）
     mount_case_id: str = ""          # Case_EnvironmentDatas 的工况
     mount_case_name: str = ""
 
@@ -693,6 +715,7 @@ class SiteMount:
             "center_old": [self.center_old_x, self.center_old_y],
             "retired_ogc_rows": len(self.retired_ogc),
             "created_env": self.created_env, "env_unit": int(self.env_unit),
+            "env_file_order_index": int(self.env_file_order_index),
             "mount_case_id": self.mount_case_id, "mount_case_name": self.mount_case_name,
             "verification_status": "db_verified_gui_pending",
         }
@@ -790,6 +813,41 @@ def _same_number(text: Any, old: float) -> bool:
         return False
 
 
+def _existing_env_orders(db: str, site_id: str) -> tuple[set[str], Optional[mw.ImportResult]]:
+    """站点既有地形行的 FileOrderIndex 集合（**只读**：stack 叠加只用来判序冲突）。
+
+    stack 模式不删既有行（那是 --replace 的语义），只发这一条附加查询；非 stack 路径
+    维持改动前逐字一致的 SQL（既有 Cast 断言与假库路由不受影响）。
+    """
+    try:
+        rows = _rows(db, "SELECT Id, ISNULL(FileOrderIndex,0) FROM dbo.EnvironmentData "
+                         "WHERE Parent_Id=" + _lit(site_id) +
+                         f" AND Discriminator={_lit(DISC_ENV_OROGRAPHY)};")
+    except Exception as exc:
+        return set(), mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                      f"无法读取既有地形行的 FileOrderIndex: {exc}")
+    return {_num(r[1]) for r in rows if len(r) > 1}, None
+
+
+def _check_order_available(used: set[str], file_order_index: int,
+                           allow_duplicate_order: bool,
+                           site_label: str) -> Optional[mw.ImportResult]:
+    """叠加层的 FileOrderIndex 与既有行冲突 → INPUT（顺序相同的叠加没有意义）。
+
+    现网金样全部是单层且 FileOrderIndex=0，所以「实测在上=较小、在线在下=较大」这个
+    顺序语义来自厂商口径（05 期问题 2 / 07 期第 40 行），**未经 MUP GUI 验收**。
+    """
+    if allow_duplicate_order:
+        return None
+    if _num(str(int(file_order_index))) in used:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"站点 {site_label} 已有地形行使用 FileOrderIndex={int(file_order_index)}；"
+            "顺序相同的叠加无意义。请换一个序号（实测地形在上=较小值、在线地形在下=较大值），"
+            "或显式加 --allow-duplicate-order")
+    return None
+
+
 def _pick_case(db: str, site_id: str, selector: Optional[str],
                site_label: str = "") -> tuple[Optional[list[str]], Optional[mw.ImportResult]]:
     """在站点下选工况：无 --case 且站点多个工况时不猜，直接让用户点名。"""
@@ -878,7 +936,9 @@ def _env_skeleton_insert(env_id: str, site_id: str, unit: int = UNIT_METER,
       · `Tags_SerializedValue=N''`——空串而不是 NULL（粗糙度金样同口径，NULL 会让 GUI 反序列化炸）。
       · `Density` / `ValueInformation` / `CorrespondenceFile_Id` / `ParentName` / `AttributName`
         = NULL（这三项是粗糙度表单专用，地形行不填）。
-      · `FileOrderIndex=0`、`XOffset=YOffset=ZOffset=0`、`UseRasterization=0`。
+      · `FileOrderIndex` 由调用方给出（首挂金样=0；--stack 叠加层 = 较小值在上、较大值在下）。
+        列序见下：第 5 列 FileOrderIndex 对第 5 个值，别按「末尾追加」猜位置。
+      · `XOffset=YOffset=ZOffset=0`、`UseRasterization=0`。
       · `Parent_Id` 指向 **Sites.Id**（站点级，不是 Case 级；该 FK 是 CASCADE）。
     """
     return ("INSERT INTO dbo.EnvironmentData (Id,Unit,ParentName,Tags_SerializedValue,"
@@ -892,12 +952,22 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
                      wkt_file: Optional[Path],
                      allow_overwrite: bool,
                      mount_skeleton: bool = False,
-                     case_selector: Optional[str] = None) -> mw.ImportResult:
+                     case_selector: Optional[str] = None,
+                     stack: bool = False,
+                     file_order_index: int = 0,
+                     allow_duplicate_order: bool = False) -> mw.ImportResult:
     """解析既有站点并产出挂载参数（不写库）。
 
     mount_skeleton=True（CLI --mount-site）时解锁「首挂」：站点还没有地形 EnvironmentData
     骨架行 ⇒ 在同事务里自建骨架（ENV + Case_EnvironmentDatas）；骨架行已存在时行为与本函数
     改动前逐字一致（仅多一个 created_env=False 的标记位）。
+
+    stack=True（CLI --stack）时解锁「叠加」：厂商口径（美迪 MUP 公众号问答 05 期问题 2）
+    要求实测地形与在线地形**同时挂载**、实测在上/在线在下。库结构上每一层就是**新的一行**
+    EnvironmentData + 自己的 DataSource（DataSource 与 EnvironmentData 是 1:N，
+    EnvironmentData_Id 无唯一约束），所以叠加一律新建骨架行、**不删/不复用既有行**
+    （让位删旧仍只属 --replace）。叠加层必须 --mount-site（在 validate/build_plan 强制），
+    且 FileOrderIndex 默认不得与既有层重复（--allow-duplicate-order 才放行）。
 
     站点/工况中心只读：挂载地形不改 Sites.CenterX/CenterY，也不改 Cases 的中心。
     """
@@ -926,7 +996,30 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
     created_env = False
     mount_case_id = ""
     mount_case_name = ""
-    if not env_rows:
+    env_id = ""
+    if stack:
+        # 叠加：无论站点已有几行地形，**一律新建一行 EnvironmentData**（不复用旧行）。
+        # 这里先做序冲突判定（只读既有行），再选工况；任何旧行都不进 retired。
+        if not mount_skeleton:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"--stack 叠加需要在既有挂载之外新建地形骨架行，请与 --mount-site 同用"
+                f"（站点 {site_name}）")
+        used_orders, oerr = _existing_env_orders(db, site_id)
+        if oerr:
+            return oerr
+        conflict = _check_order_available(used_orders, file_order_index,
+                                          allow_duplicate_order, site_name)
+        if conflict:
+            return conflict
+        case_row, cerr = _pick_case(db, site_id, case_selector, site_label=site_name)
+        if cerr:
+            return cerr
+        created_env = True
+        mount_case_id = case_row[0]
+        mount_case_name = case_row[1] if len(case_row) > 1 else ""
+        env_id = str(uuid.uuid4())
+    elif not env_rows:
         if not mount_skeleton:
             return mw.ImportResult(
                 False, mw.ImportCode.INPUT,
@@ -940,8 +1033,11 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
         mount_case_name = case_row[1] if len(case_row) > 1 else ""
         env_id = str(uuid.uuid4())
     elif len(env_rows) > 1:
-        return mw.ImportResult(False, mw.ImportCode.INPUT,
-                               f"站点 {site_name} 有 {len(env_rows)} 行地形 EnvironmentData，拒绝挂载")
+        # 非 stack：站点已有多层地形 —— 换源用 --replace，叠一层用 --stack（新建骨架行）
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"站点 {site_name} 有 {len(env_rows)} 行地形 EnvironmentData，拒绝挂载"
+            "；如需在既有行之外再叠一层请加 --stack --mount-site")
     else:
         env_id = env_rows[0][0]
 
@@ -952,6 +1048,8 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取 DataSource: {exc}")
     if ds_rows:
+        # stack 模式下 env_id 是本轮新生成的 GUID，天然查不到行；能走到这里只可能是
+        # 非 stack 复用既有 env 行的路径——同站点第二个文件地形仍属冲突。
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                f"站点 {site_name} 已挂载文件地形 File_Id={ds_rows[0][1]}")
     try:
@@ -992,6 +1090,7 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
                       "env_id": r[4]} for r in ogc_rows],
         projection_overwrite_allowed=allow_overwrite,
         created_env=created_env, env_unit=UNIT_METER,
+        env_file_order_index=int(file_order_index),
         mount_case_id=mount_case_id, mount_case_name=mount_case_name)
     warnings: list[mw.ImportIssue] = []
     radius = float(radius or 0.0)
@@ -1021,6 +1120,14 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
+    if spec.stack and not mount_site:
+        # 叠加层一律新建 EnvironmentData 行（见 _plan_site_mount）：没有 --mount-site 就
+        # 没有骨架行的落地路径。mount_site 是 build_plan 的参数而非 spec 字段，validate()
+        # 尝不到它，所以这条语义约束在这里强制（测：stack 未给 --mount-site → INPUT）。
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "--stack 叠加必须与 --mount-site 同用（叠加层总是新建一行地形骨架行，"
+            "不复用/不删既有行）")
 
     # 投影一致性：GeoData.Epsg 以 --target-epsg（调用方权威，GUI 同样从目录/用户选择得出）
     # 为准；tif GeoKeys 若携带真实 EPSG 且与之不一致则拒（user-defined 32767 允许——金样正是此形态）。
@@ -1066,7 +1173,10 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
         mount_result = _plan_site_mount(db, site, meta, epsg, wkt_file,
                                         allow_projection_overwrite,
                                         mount_skeleton=mount_site,
-                                        case_selector=case_selector)
+                                        case_selector=case_selector,
+                                        stack=spec.stack,
+                                        file_order_index=spec.file_order_index,
+                                        allow_duplicate_order=spec.allow_duplicate_order)
         if not mount_result.ok:
             return mount_result
 
@@ -1096,9 +1206,13 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
         mount: SiteMount = mount_result.data["mount"]
         mount.ds_id = str(uuid.uuid4())
         if mount.created_env:
-            # 首挂（--mount-site）：同事务先自建站点级地形骨架行
+            # 首挂（--mount-site）：同事务先自建站点级地形骨架行。
+            # 叠加（--stack）走同一分支，但 FileOrderIndex 由 spec 给出（实测在上=较小值、
+            # 在线在下=较大值）——列序见 _env_skeleton_insert：第 5 列 FileOrderIndex 对
+            # 第 5 个值。
             stmts.append(_env_skeleton_insert(mount.env_id, mount.site_id,
                                               int(mount.env_unit),
+                                              int(mount.env_file_order_index),
                                               use_rasterization=0))
         for r in mount.retired_ogc:
             stmts.append(
@@ -1169,6 +1283,9 @@ class StreamMountSpec:
     use_rasterization: int = 0
     replace: bool = False            # 站点已有地形挂载时让位（快照回滚可还原）
     require_peer: bool = False       # 要求站点同时有粗糙度挂载（默认只告警）
+    # 2026-11-16 多层叠加（厂商口径：实测在上 / 在线在下；见 TerrainSpec 同名字段注释）
+    stack: bool = False              # 在既有地形挂载之外再挂一层（不删既有行）
+    allow_duplicate_order: bool = False   # 允许与既有行 FileOrderIndex 相同（默认拒绝）
 
     def validate(self) -> list[mw.ImportIssue]:
         issues: list[mw.ImportIssue] = []
@@ -1182,6 +1299,13 @@ class StreamMountSpec:
                 f"地形挂载 Unit 本轮只支持 {UNIT_METER}（米，金样唯一观测值），收到 {self.unit}"))
         if int(self.use_rasterization) not in (0, 1):
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "UseRasterization 只能是 0/1"))
+        if int(self.file_order_index) < 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
+                                         "FileOrderIndex 必须 >= 0（金样全为 0）"))
+        if self.replace and self.stack:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                "--replace（删旧挂新）与 --stack（在既有行之外叠加一层）互斥，请二选一"))
         return issues
 
 
@@ -1215,6 +1339,8 @@ class StreamMountPlan:
                 "UseRasterization": int(self.spec.use_rasterization),
             },
             "replaced": list(self.retired),
+            "stack": bool(self.spec.stack),
+            "allow_duplicate_order": bool(self.spec.allow_duplicate_order),
             "verification_status": "db_verified_gui_pending",
         }
 
@@ -1315,20 +1441,31 @@ def build_stream_mount_plan(spec: StreamMountSpec, db: str) -> mw.ImportResult:
         return resolved
     ogc = resolved.data
 
-    # 冲突闸门：站点已有地形挂载行 → 拒（对齐 mup_roughness_import 的口径）；--replace 才让位
+    # 冲突闸门：站点已有地形挂载行 → 拒（对齐 mup_roughness_import 的口径）；
+    # --replace 才对旧行让位（删旧挂新），--stack 则在既有行之外**再挂一层**（不删旧行）。
     try:
         existing = _rows(db, "SELECT Id FROM dbo.EnvironmentData WHERE Parent_Id=" + _lit(site_id) +
                          " AND Discriminator=" + _lit(DISC_ENV_OROGRAPHY) + ";")
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取 dbo.EnvironmentData: {exc}")
     retired: list[dict[str, Any]] = []
-    if existing and not spec.replace:
+    if existing and not spec.replace and not spec.stack:
         return mw.ImportResult(
             False, mw.ImportCode.CONFLICT,
             f"站点 {site_name} 已有 {len(existing)} 行地形挂载"
-            f"（EnvironmentData={existing[0][0]}）；换源请加 --replace",
+            f"（EnvironmentData={existing[0][0]}）；换源请加 --replace，"
+            "如需在既有挂载之外叠加一层（实测在上 / 在线在下）请加 --stack",
             data={"existing": [r[0] for r in existing]})
-    if existing:
+    if existing and spec.stack:
+        # 叠加：既有行只读参与 FileOrderIndex 冲突判定，一律不进 retired（不删任何行）
+        used_orders, oerr = _existing_env_orders(db, site_id)
+        if oerr:
+            return oerr
+        conflict = _check_order_available(used_orders, spec.file_order_index,
+                                          spec.allow_duplicate_order, site_name)
+        if conflict:
+            return conflict
+    if existing and spec.replace:
         for row in existing:
             snap, serr = _snapshot_env_row(db, row[0])
             if serr:
@@ -1504,13 +1641,17 @@ def _verify_stream(db: str, plan: StreamMountPlan) -> mw.ImportResult:
         ok = False
         checks.append({"mismatch": "FK_orphans", "want": ["0", "0", "0", "0"], "got": got_orph})
 
-    # 与粗糙度挂载并列（同站点两类兄弟行并存，互不覆盖）
+    # 与粗糙度挂载并列（同站点两类兄弟行并存，互不覆盖）。
+    # 地形行数 >= 1 即可：多层叠加（实测在上 / 在线在下）会让同站点出现 2+ 行
+    # MTDSiteOrographyData，所以这里数的是「至少有一行地形」，不是「恰好一行」。
     got_peer = {x[0]: x[1] for x in peer}
-    checks.append({"target": "peer_with_roughness", "got": got_peer})
-    if got_peer.get(DISC_ENV_OROGRAPHY) != "1":
+    oro_rows = int(_num(got_peer.get(DISC_ENV_OROGRAPHY, "0")) or 0)
+    checks.append({"target": "peer_with_roughness", "got": got_peer,
+                   "orography_rows": oro_rows})
+    if oro_rows < 1:
         ok = False
         checks.append({"mismatch": "peer_with_roughness",
-                       "want": {DISC_ENV_OROGRAPHY: "1"}, "got": got_peer})
+                       "want": {DISC_ENV_OROGRAPHY: ">=1"}, "got": got_peer})
     if got_peer.get(DISC_ENV_ROUGHNESS_DB) != "1":
         msg = ("站点 %s 没有粗糙度挂载行（%s=%s）：地形行本身合法，但「地形/粗糙度」并列不成立"
                % (plan.site_name, DISC_ENV_ROUGHNESS_DB, got_peer.get(DISC_ENV_ROUGHNESS_DB, "0")))
@@ -1713,11 +1854,12 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
                 db, "SELECT COUNT(*) FROM dbo.DataSource WHERE EnvironmentData_Id=" +
                 lit(m.env_id) + f" AND Discriminator={lit(DISC_DS_OGC)};")
             erows = crows2 = []
-            if m.created_env:      # 首挂自建骨架：额外校验骨架行 + 工况连接行
+            if m.created_env:      # 首挂/叠加自建骨架：额外校验骨架行 + 工况连接行
                 erows = mw._query_rows(
                     db, "SELECT Unit, Discriminator, Parent_Id, "
                         "ISNULL(CorrespondenceFile_Id,'NULL'), "
-                        "ISNULL(CAST(ParentName AS varchar(50)),'NULL') "
+                        "ISNULL(CAST(ParentName AS varchar(50)),'NULL'), "
+                        "ISNULL(FileOrderIndex,0) "
                         "FROM dbo.EnvironmentData WHERE Id=" + lit(m.env_id) + ";")
                 crows2 = mw._query_rows(
                     db, "SELECT CaseId FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId=" +
@@ -1735,11 +1877,12 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
         }
         if m.created_env:
             site_checks["env_skeleton_created"] = (
-                len(erows) == 1
+                len(erows) == 1 and len(erows[0]) >= 6
                 and _num(erows[0][0]) == str(int(m.env_unit))
                 and erows[0][1] == DISC_ENV_OROGRAPHY
                 and erows[0][2] == m.site_id
-                and erows[0][3] == "NULL" and erows[0][4] == "NULL")
+                and erows[0][3] == "NULL" and erows[0][4] == "NULL"
+                and _num(erows[0][5]) == str(int(m.env_file_order_index)))
             site_checks["ced_mount_created"] = m.mount_case_id in [r[0] for r in crows2]
         bad = [k for k, v in site_checks.items() if not v]
         if bad:
@@ -1991,6 +2134,12 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="--mount-stream：站点已有地形挂载时让位（旧三行快照，rollback.sql 可还原）")
     p.add_argument("--require-peer", dest="require_peer", action="store_true",
                    help="--mount-stream：站点必须同时有粗糙度挂载，否则写后校验失败（默认只告警）")
+    p.add_argument("--file-order-index", type=int, default=0,
+                   help="FileOrderIndex：实测地形在上=较小值，在线地形在下=较大值（现网金样全为 0）")
+    p.add_argument("--stack", action="store_true",
+                   help="在既有地形挂载之外再挂一层（不删既有行）；--tif 路径必须配 --mount-site")
+    p.add_argument("--allow-duplicate-order", dest="allow_duplicate_order", action="store_true",
+                   help="允许与既有行 FileOrderIndex 相同（默认拒绝：同序叠加无意义）")
     p.add_argument("--wkt-file",
                    help=f"站点挂载用官方 WKT（缺省优先脚本同目录 {DEFAULT_WKT_PATH.name}，"
                         "无文件时用内置 4531 常量）")
@@ -2059,7 +2208,10 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
                                    "--mount-stream 需要 --site <站点 Name 或 Id>")
         spec = StreamMountSpec(
             site=args.site, stream=args.mount_stream, case=args.case,
-            replace=bool(args.replace), require_peer=bool(args.require_peer))
+            file_order_index=args.file_order_index,
+            replace=bool(args.replace), require_peer=bool(args.require_peer),
+            stack=bool(args.stack),
+            allow_duplicate_order=bool(args.allow_duplicate_order))
         return run_stream_mount(spec, args.db, apply=args.apply,
                                 allow_prod=args.danger_write_prod, out_dir=out_dir)
 
@@ -2075,7 +2227,10 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
     spec = TerrainSpec(
         terrain_name=(args.terrain_name or tif_path.stem).strip(),
         access_level=args.access_level, owner_id=args.owner_id,
-        description=args.description)
+        description=args.description,
+        file_order_index=args.file_order_index,
+        stack=bool(args.stack),
+        allow_duplicate_order=bool(args.allow_duplicate_order))
     # P0-3：journal 缺省落在 --out-dir（rollback.sql 同目录）；--mount-stream 零文件写入、
     # 不落 journal（路径仍回写进 payload 以便编排器统一读取）。
     journal_path = (Path(args.file_journal) if args.file_journal

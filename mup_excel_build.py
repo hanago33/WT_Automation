@@ -241,6 +241,11 @@ TERRAIN_COLUMNS = {
     "case": _col("str"), "replace": _col("bool"), "require-peer": _col("bool"),
     "wkt-file": _col("path"),
     "allow-projection-overwrite": _col("bool"),
+    # 2026-11-16 多层叠加（厂商口径：实测在上 / 在线在下）：新列一律**追加在末尾**，
+    # 保持既有模板/位置型调用方的列序稳定。
+    "file-order-index": _col("int", note="FileOrderIndex：实测在上=较小、在线在下=较大（现网金样全 0）"),
+    "stack": _col("bool", note="在既有地形挂载之外再挂一层（不删既有行；inference，未经 GUI 验收）"),
+    "allow-duplicate-order": _col("bool", note="允许与既有行 FileOrderIndex 相同"),
 }
 
 ROUGHNESS_COLUMNS = {
@@ -1479,6 +1484,9 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag_bool(argv, "require-peer", row.get("require-peer"))
                 _flag_bool(argv, "allow-projection-overwrite",
                            row.get("allow-projection-overwrite"))
+                _flag(argv, "file-order-index", row.get("file-order-index"))
+                _flag_bool(argv, "stack", row.get("stack"))
+                _flag_bool(argv, "allow-duplicate-order", row.get("allow-duplicate-order"))
             else:
                 argv = ["--tif", str(_resolve_path(str(row["tif"]), base_dirs))]
                 _flag(argv, "site", _site_of(row))
@@ -1490,6 +1498,9 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag_bool(argv, "mount-site", row.get("mount-site"))
                 _flag(argv, "case", row.get("case"))
                 _flag_bool(argv, "replace", row.get("replace"))
+                _flag(argv, "file-order-index", row.get("file-order-index"))
+                _flag_bool(argv, "stack", row.get("stack"))
+                _flag_bool(argv, "allow-duplicate-order", row.get("allow-duplicate-order"))
                 if vault_root:
                     _flag(argv, "vault-root", vault_root)
             calls.append(argv)
