@@ -229,7 +229,8 @@ class TestEnumAndRules(unittest.TestCase):
         path = _write_book({"site": [SAMPLE_SITE], "terrain": [empty]})
         tables, _, _ = eb.parse_workbook(path)
         errors, _ = eb.validate_tables(tables, [path.parent], query_rows=None, db=None)
-        self.assertTrue(any("二选一" in e for e in errors), errors)
+        # 2026-11-16 三选一：mount-stream / tif / tiles；一个都不给仍 fail-closed。
+        self.assertTrue(any("缺地形来源" in e for e in errors), errors)
 
     def test_mapping_requires_complete_set(self):
         row = list(SAMPLE_MAPPING)

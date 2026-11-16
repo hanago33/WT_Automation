@@ -90,6 +90,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -233,7 +234,7 @@ SITE_COLUMNS = {
 TERRAIN_COLUMNS = {
     "site": _col("str", note="挂载目标站点名；--mount-stream 行必填"),
     "mount-stream": _col("str", note="OGC 地形流目录名（NASADEM30m / oro:NASADEM / SRTM30m / SRTM90m_Meteodyn）"),
-    "tif": _col("path", note="GeoTIFF 路径（全局库模式；与 mount-stream 二选一）"),
+    "tif": _col("path", note="GeoTIFF 路径（全局库模式；与 mount-stream / tiles 三选一）"),
     "terrain-name": _col("str"), "target-epsg": _col("int"),
     "access-level": _col("int", choices=(0, 1, 2), note="仅 tif 模式（terrain 接口口径=整数）"),
     "description": _col("str"), "footprint-json": _col("path"),
@@ -246,6 +247,15 @@ TERRAIN_COLUMNS = {
     "file-order-index": _col("int", note="FileOrderIndex：实测在上=较小、在线在下=较大（现网金样全 0）"),
     "stack": _col("bool", note="在既有地形挂载之外再挂一层（不删既有行；inference，未经 GUI 验收）"),
     "allow-duplicate-order": _col("bool", note="允许与既有行 FileOrderIndex 相同"),
+    # 2026-11-16 分幅（tile）：新列一律**追加在末尾**。本轮只解析+校验+进报告，
+    # **不挂载**：地形写者要真实文件路径（--tif + --vault-root），分幅名此刻还没有
+    # 路径——要等内网读库按名检索后才有。与 roughness 同名列刻意同名（语义相同、
+    # 校验函数复用、文档一张表讲清）。
+    "tiles": _col("str", note="分幅名清单（逗号/中文逗号/分号分隔，如 n25_e085;n25_e090）；"
+                              "内网按名检索用；本轮只解析+校验，不挂载"),
+    "tile-deg": _col("int", note="分幅边长（度）；留空=5（地形口径）"),
+    "area-latlon": _col("str", note="计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；"
+                                    "留空=分幅覆盖判定为 unknown"),
 }
 
 ROUGHNESS_COLUMNS = {
@@ -262,6 +272,15 @@ ROUGHNESS_COLUMNS = {
     # 2026-11-15：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
     "allow-info-mismatch": _col("bool", note="豁免「数值信息 ↔ 索引文件族」一致性检查"
                                              "（粗糙度信息与站点不一致时放行；默认 false）"),
+    # 2026-11-16 分幅（tile）：新列一律**追加在末尾**。本轮只解析+校验+进报告，
+    # **不挂载**：粗糙度写者没有文件型通路（mup_roughness_import 的 File_Id=NULL，
+    # 只解析 dbo.OgcStream；DISC_DS_FILE 在该文件出现 0 次）。与 terrain 同名列
+    # 刻意同名（语义相同、校验函数复用、文档一张表讲清）。
+    "tiles": _col("str", note="分幅名清单（逗号/中文逗号/分号分隔，如 N24E099;N24E100）；"
+                              "内网按名检索用；本轮只解析+校验，不挂载"),
+    "tile-deg": _col("int", note="分幅边长（度）；留空=3（粗糙度口径）"),
+    "area-latlon": _col("str", note="计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；"
+                                    "留空=分幅覆盖判定为 unknown"),
 }
 
 WEATHER_COLUMNS = {
@@ -608,6 +627,216 @@ def _split_element_list(text: Any) -> list[str]:
     return [part.strip() for part in parts if part.strip()]
 
 
+# --- 分幅（tile）解析：名字 → 西南角 → 覆盖格子 --------------------------------
+# 口径来源与限制（2026-11-16，用户裁定「Excel 里只做解析+校验」）：
+#   · **分幅名形状与角点约定来自用户口述，仓内零证据**：生产代码与 docs 里搜不到
+#     「分幅 / N24E099 / n25_e085」。粗糙度 3°×3°、地形 5°×5° 也是口述。
+#     SRTM/NASADEM 的惯例是「角点取西南角、边长按整度」，本模块按该惯例落地——
+#     这是 **inference，未经厂商确认**；不为了「更稳」再猜第二套约定（两种都认=都不认）。
+#   · 数字取西南角：N24E099 覆盖纬度 [24,27)、经度 [99,102)（3° 粗糙度口径）。
+#   · 这里只做形状推断：不挂载、不读库、不换算坐标系。本机没有 pyproj
+#     （py -3.11 -c "import pyproj" → ModuleNotFoundError），mup_input_contract 的
+#     EXPECTED_TERRAIN_EPSG=4531 只用来读 GeoTIFF 的 GeoKey 3072；站点/绘图坐标是
+#     EPSG:4531 米、分幅名是经纬度，**两者在仓内没有任何换算通路**。
+#     ⇒「分幅是否覆盖计算区域」只能吃用户填的 area-latlon；没填就是 unknown。
+TILE_NAME_PATTERNS = (
+    # N24E099 / S24W099 —— 3° 粗糙度分幅口径
+    (re.compile(r"^([NSns])(\d{2})([EWew])(\d{3})$"), "compact"),
+    # n25_e085_nasadem —— 5° 地形分幅口径
+    (re.compile(r"^([NSns])(\d{2})_([EWew])(\d{3})(?:_[A-Za-z0-9]+)*$"), "underscore"),
+)
+
+# 分幅边长（度）的缺省口径：粗糙度 3°、地形 5°（用户口述；tile-deg 列可逐行覆盖）。
+ROUGHNESS_TILE_DEG = 3
+TERRAIN_TILE_DEG = 5
+
+
+def _split_tile_list(text: Any) -> list[str]:
+    """分幅名清单 → 名字列表。分隔符与 _split_element_list 一致（, ， ; ；）。
+
+    去空白、丢空项（尾分隔符/连续分隔符不产生空 token）；**不做大小写归一**——
+    保留用户原样，内网按名检索时大小写可能有意区分；判重时才按 upper 归一。
+    单元格非空但这里返回空（只有分隔符）由校验层报错，不当「没填」。
+    """
+    parts = re.split(r"[,，;；]", str(text or ""))
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _match_tile_name(name: Any) -> Optional[tuple[str, float, float]]:
+    """名字 → (命名族, lat0, lon0)；不认识的形状返回 None。
+
+    只认 TILE_NAME_PATTERNS 里的两个命名族。数字取西南角（inference，见上）。
+    """
+    text = str(name or "").strip()
+    for pattern, family in TILE_NAME_PATTERNS:
+        match = pattern.match(text)
+        if match is None:
+            continue
+        lat = float(match.group(2))
+        lon = float(match.group(4))
+        if match.group(1).upper() == "S":
+            lat = -lat
+        if match.group(3).upper() == "W":
+            lon = -lon
+        return family, lat, lon
+    return None
+
+
+def parse_tile_name(name: str) -> Optional[tuple[float, float]]:
+    """分幅名 → (lat0, lon0) 西南角；不认识的形状返回 None。
+
+    **inference（未经厂商确认）**：数字取西南角（SRTM/NASADEM 惯例），边长由同一行
+    的 tile-deg 给（留空取 3°/5° 口径缺省）。本函数只做形状识别——不校验取值范围、
+    不读盘、不换算坐标系，也不推断文件名（分幅名此刻还没有路径）。
+    """
+    matched = _match_tile_name(name)
+    if matched is None:
+        return None
+    return matched[1], matched[2]
+
+
+def tile_bbox(lat0: float, lon0: float, size: float) -> tuple[float, float, float, float]:
+    """→ (minLat, minLon, maxLat, maxLon)，半开区间 [lat0, lat0+size)。
+
+    半开是刻意的：相邻分幅在边界上既不重叠也不留缝（[24,27) + [27,30)）。
+    """
+    size = float(size)
+    return (float(lat0), float(lon0), float(lat0) + size, float(lon0) + size)
+
+
+def _grid_key(lat: float, lon: float) -> tuple[float, float]:
+    """格子键：坐标按 1e-9 取整，避免 0.1 这类边长的浮点乘法把同一格算成两格。"""
+    return (round(float(lat), 9), round(float(lon), 9))
+
+
+def tiles_cover_area(tiles: list[tuple[float, float]], size: float,
+                     area: tuple[float, float, float, float]) -> dict:
+    """按名字推出来的分幅是否覆盖 area。返回
+    {"covered": bool, "missing": [(cell_lat, cell_lon), ...], "tiles_parsed": n}。
+
+    做法：按 size 把 area 切成格子（floor(minLat/size) .. floor((maxLat-eps)/size)），
+    逐格查是否在 tiles 集合里。eps=1e-9（落在分幅边界上的 area 不算多要一格）。
+    `missing` 是格子西南角（与 parse_tile_name 同坐标口径），只有 area 合法时才有意义。
+
+    注意：这是**从名字推出来的**覆盖，不是从文件内容推出来的——名字形状未知的名字
+    根本进不来（调用方须把 unparsed 一起带上，不能让「推不出」冒充「不覆盖」）。
+    """
+    size = float(size)
+    eps = 1e-9
+    min_lat, min_lon, max_lat, max_lon = (float(value) for value in area)
+    cell_lats = range(math.floor(min_lat / size), math.floor((max_lat - eps) / size) + 1)
+    cell_lons = range(math.floor(min_lon / size), math.floor((max_lon - eps) / size) + 1)
+    have = {_grid_key(lat, lon) for lat, lon in tiles}
+    missing = [(lat * size, lon * size) for lat in cell_lats for lon in cell_lons
+               if _grid_key(lat * size, lon * size) not in have]
+    return {"covered": not missing, "missing": missing, "tiles_parsed": len(tiles)}
+
+
+def _parse_area_latlon(text: Any) -> Optional[tuple[float, float, float, float]]:
+    """`area-latlon` 单元格 → (minLat, minLon, maxLat, maxLon)；解析不出 4 个数返回 None。
+
+    中英文逗号/分号/空白都作分隔符（与其它清单列同口径）。只解析形状——顺序
+    （min<max）与取值范围（lat∈[-90,90]、lon∈[-180,180]）由校验层判。
+    """
+    tokens = [token for token in re.split(r"[,，;；\s]+", str(text or "").strip()) if token]
+    if len(tokens) != 4:
+        return None
+    try:
+        return tuple(float(token) for token in tokens)  # type: ignore[return-value]
+    except ValueError:
+        return None
+
+
+def _area_latlon_ok(area: Optional[tuple[float, float, float, float]]) -> bool:
+    """area 可用于覆盖判定：顺序成立且落在经纬度合法区间内。"""
+    if area is None:
+        return False
+    min_lat, min_lon, max_lat, max_lon = area
+    return (min_lat < max_lat and min_lon < max_lon
+            and -90 <= min_lat <= 90 and -90 <= max_lat <= 90
+            and -180 <= min_lon <= 180 and -180 <= max_lon <= 180)
+
+
+def _tile_reading(row: dict, default_deg: int) -> dict:
+    """分幅三列 → 一份只读读数（校验层与 tile_plan 共用，避免两处口径分叉）。
+
+    coverage 三态（**unknown 不退化成 covered**）：
+      · tiles 为空 / tile-deg 非法 / area-latlon 缺失或不可用 → unknown；
+      · 已解析分幅把 area 全覆盖 → covered（多出来的无法解析名字不影响结论）；
+      · 有空格且全部名字可解析 → not_covered；
+      · 有空格且存在无法解析的名字 → unknown（那些名字可能正好补上空格，不能判死），
+        此时 `missing` 仍列出已解析分幅留下的空格，但它不构成结论。
+    """
+    raw_tiles = row.get("tiles")
+    text = "" if raw_tiles is None else str(raw_tiles).strip()
+    names = _split_tile_list(text)
+    parsed: list[tuple[float, float]] = []
+    unparsed: list[str] = []
+    for name in names:
+        coords = parse_tile_name(name)
+        if coords is None:
+            unparsed.append(name)
+        else:
+            parsed.append(coords)
+    deg = row.get("tile-deg")
+    if deg is None:
+        size: Optional[float] = default_deg
+    elif isinstance(deg, (int, float)) and not isinstance(deg, bool) and deg > 0:
+        size = deg
+    else:
+        size = None
+    area = _parse_area_latlon(row.get("area-latlon"))
+    coverage = "unknown"
+    missing: list[tuple[float, float]] = []
+    if text and size is not None and _area_latlon_ok(area):
+        measured = tiles_cover_area(parsed, size, area)
+        missing = list(measured["missing"])
+        if not missing:
+            coverage = "covered"
+        elif not unparsed:
+            coverage = "not_covered"
+    return {"tiles_text": text, "names": names, "parsed": parsed,
+            "unparsed": unparsed, "tile_deg": size, "area": area,
+            "coverage": coverage, "missing": missing}
+
+
+def _empty_tile_plan() -> dict[str, list[dict]]:
+    """空的分幅清单，给「workbook 还没解析就停链」的路径（旧 manifest 残留等）。
+
+    空清单 ≠ 用户没填：`tiles` 列根本没被读到。报告里 `stopped` 会说明停在哪一步。
+    """
+    return {"roughness": [], "terrain": []}
+
+
+def build_tile_plan(tables: dict[str, list[dict]],
+                    default_site: Optional[str] = None) -> dict[str, list[dict]]:
+    """分幅清单 → 报告用 `tile_plan`（纯静态：不读库、不换算、不挂载）。
+
+    只有 `tiles` 单元格非空的行才进清单——这就是「我填的分幅被读到了」的凭据。
+    `coverage` 三态见 `_tile_reading`；用户没填 area-latlon 时是 unknown（不默认通过）。
+    行里别的列（source / mount-stream / tif）一律不动：本函数只读 tiles 三列。
+    """
+    plan: dict[str, list[dict]] = {"roughness": [], "terrain": []}
+    for sheet, default_deg in (("roughness", ROUGHNESS_TILE_DEG),
+                               ("terrain", TERRAIN_TILE_DEG)):
+        for row in tables.get(sheet) or []:
+            reading = _tile_reading(row, default_deg)
+            if not reading["tiles_text"]:
+                continue
+            plan[sheet].append({
+                "sheet": sheet,
+                "row": row.get("_row"),
+                "site": row.get("site") or default_site,
+                "tiles": list(reading["names"]),
+                "tile_deg": reading["tile_deg"],
+                "area_latlon": list(reading["area"]) if reading["area"] else None,
+                "coverage": reading["coverage"],
+                "missing": [list(cell) for cell in reading["missing"]],
+                "unparsed": list(reading["unparsed"]),
+            })
+    return plan
+
+
 def _display_cell(value: Any) -> str:
     """静态校验报文里的当前值：布尔写 `true/false`，空值写「（留空）」。"""
     if value is None:
@@ -891,11 +1120,16 @@ def _row_containers(sheet: str, row: dict) -> tuple[str, ...]:
 
     terrain 是唯一要分模式的：--tif 全局库模式只要不给 site/mount-site，产物不挂站点，
     缺 site 容器不算它的事；mount-stream 模式（必带 site）与 tif+site/tif+mount-site
-    都要站点容器在场。其余 sheet 按 CONTAINER_CONSUMERS 直取。今天取值只会是
+    都要站点容器在场。**只声明分幅**（tiles 有、mount-stream/tif 都没有）的行本轮
+    不产出任何调用，同样不需要站点容器——用户顺手填的 site 是「这些分幅属于哪个站」
+    的备忘，不是挂载目标。其余 sheet 按 CONTAINER_CONSUMERS 直取。今天取值只会是
     「site」或空：dbo.Projects 没有行级消费者，它的空位走判据②（见 core_container_gaps）。
     """
     containers = tuple(CONTAINER_CONSUMERS.get(sheet, ()))
-    if sheet == "terrain" and "site" in containers \
+    if sheet == "terrain" and row.get("tiles") \
+            and not row.get("mount-stream") and not row.get("tif"):
+        containers = tuple(item for item in containers if item != "site")
+    elif sheet == "terrain" and "site" in containers \
             and not row.get("mount-stream") \
             and not row.get("site") and not row.get("mount-site"):
         containers = tuple(item for item in containers if item != "site")
@@ -998,6 +1232,87 @@ def _turbine_group_conflicts(name: str, group: list[dict]) -> list[str]:
     return errors
 
 
+def _validate_tile_columns(row: dict, where: str, default_deg: int,
+                           errors: list[str], warnings: list[str]) -> None:
+    """分幅三列的行内静态校验（roughness/terrain 共用；纯静态，不读库）。
+
+    判据分两层（**能推就推、推不出就如实说 unknown**）：
+      · 名字本身脏——只有分隔符、像路径/含空白、归一化后重复 → error（用户笔误，
+        留着它只会让内网检索静默落空）；
+      · 名字形状不在已知命名族 → 只 warning：内网可能有别的命名族（本轮只见过
+        用户口述的两族），硬拒会误杀合法清单；
+      · 覆盖判定**只吃用户填的 area-latlon**：仓内没有 EPSG:4531↔经纬度换算通路
+        （本机无 pyproj，站点坐标是米、分幅名是度），没填 = unknown，绝不默认通过；
+        有无法解析的名字时覆盖判定不完整，同样只 warning（那些名字可能正好补上空格）。
+    `default_deg` 是该 sheet 的缺省边长（粗糙度 3、地形 5）。
+    """
+    reading = _tile_reading(row, default_deg)
+    names = reading["names"]
+    filled_tiles = bool(reading["tiles_text"])
+
+    if filled_tiles and not names:
+        errors.append("{} 列「tiles」只有分隔符，没有任何分幅名".format(where))
+    for name in names:
+        if "/" in name or "\\" in name or any(char.isspace() for char in name):
+            errors.append("{} 分幅名「{}」不能是路径或含空白".format(where, name))
+    seen: dict[str, str] = {}
+    duplicates: list[str] = []
+    for name in names:
+        key = name.upper()
+        if key not in seen:
+            seen[key] = name
+        elif seen[key] not in duplicates:
+            duplicates.append(seen[key])
+    if duplicates:
+        errors.append("{} 分幅名归一化后重复：{}（大小写不敏感）"
+                      .format(where, "、".join(duplicates)))
+    for name in reading["unparsed"]:
+        warnings.append("{} 分幅名「{}」形状未知，无法从名字推断覆盖范围".format(where, name))
+
+    # tile-deg 只在真的声明了分幅时才判：没有 tiles 时它不参与任何事（见判据表
+    # 「tiles 为空 ⇒ 忽略 tile-deg」），不必拿一个本轮不生效的列去拦用户。
+    if filled_tiles and row.get("tile-deg") is not None and reading["tile_deg"] is None:
+        errors.append("{} 列「tile-deg」必须是正数（当前值 {}）"
+                      .format(where, _display_cell(row.get("tile-deg"))))
+
+    raw_area = row.get("area-latlon")
+    filled_area = "" if raw_area is None else str(raw_area).strip()
+    if filled_area and reading["area"] is None:
+        errors.append("{} 列「area-latlon」解析不出 4 个数值: {!r}"
+                      "（正确形状 minLat,minLon,maxLat,maxLon，例如 23.5,98.5,27.5,102.5）"
+                      .format(where, raw_area))
+    elif filled_area:
+        min_lat, min_lon, max_lat, max_lon = reading["area"]
+        if min_lat >= max_lat or min_lon >= max_lon:
+            errors.append("{} 列「area-latlon」要求 minLat<maxLat 且 minLon<maxLon：{!r}"
+                          .format(where, raw_area))
+        elif not (-90 <= min_lat <= 90 and -90 <= max_lat <= 90
+                  and -180 <= min_lon <= 180 and -180 <= max_lon <= 180):
+            errors.append("{} 列「area-latlon」越界：纬度须在 [-90,90]、"
+                          "经度须在 [-180,180]：{!r}".format(where, raw_area))
+
+    if names and not filled_area:
+        warnings.append("{} 未填 area-latlon，分幅覆盖判定为 unknown（不默认通过）"
+                        .format(where))
+    elif filled_area and not names:
+        warnings.append("{} 填了 area-latlon 但没有分幅清单".format(where))
+
+    if names and filled_area and reading["area"] is not None:
+        total = len(names)
+        unparsed = len(reading["unparsed"])
+        if unparsed:
+            warnings.append("{} 有 {}/{} 个分幅名无法推断范围，覆盖判定不完整"
+                            .format(where, unparsed, total))
+        elif reading["coverage"] == "not_covered":
+            missing = reading["missing"]
+            shown = "、".join("({},{})".format(_fmt_num(lat), _fmt_num(lon))
+                              for lat, lon in missing[:8])
+            tail = "" if len(missing) <= 8 else "，…共 {} 个".format(len(missing))
+            errors.append(
+                "{} 分幅清单不覆盖 area-latlon：缺 {} 个格子（{}{}）；"
+                "请补分幅或修正 area-latlon".format(where, len(missing), shown, tail))
+
+
 def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                     query_rows: Optional[Callable] = None,
                     db: Optional[str] = None,
@@ -1057,11 +1372,28 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     terrain_rows = tables.get("terrain", [])
     for row in terrain_rows:
         where = "terrain 第 {} 行".format(row["_row"])
+        # 分幅三列先校验：三选一冲突时 tiles 列自己的脏值也要一次报全（不靠 continue 吞）。
+        _validate_tile_columns(row, where, TERRAIN_TILE_DEG, errors, warnings)
         has_stream = bool(row.get("mount-stream"))
         has_tif = bool(row.get("tif"))
-        if has_stream == has_tif:
-            errors.append("{} --mount-stream 与 --tif 必须二选一".format(where))
+        has_tiles = bool(row.get("tiles"))
+        # 2026-11-16 三选一（口径照 mup_folder_scan：sum(...) > 1）：分幅清单是一份
+        # 「声明」而不是一份可挂的文件，但同一行同时给两样会让人以为两样都生效。
+        declared = sum(1 for flag in (has_stream, has_tif, has_tiles) if flag)
+        if declared > 1:
+            errors.append("{} --mount-stream / --tif / tiles 必须三选一"
+                          "（同一行只能声明一种地形来源）".format(where))
             continue
+        if declared == 0:
+            errors.append("{} 缺地形来源：--mount-stream / --tif / tiles 必须给一个"
+                          .format(where))
+            continue
+        if has_tiles:
+            # 显式延期，不静默丢：地形写者要真实文件路径（--tif + --vault-root），
+            # 分幅名此刻**还没有路径**（要等内网读库按名检索）。本行不产出调用，
+            # 但清单进报告 tile_plan——用户靠它确认「我填的分幅被读到了」。
+            warnings.append("{} 只声明了分幅，本轮不挂载（缺文件路径；待内网读库按名解析）"
+                            .format(where))
         if has_stream and not row.get("site") and not default_site:
             errors.append("{} mount-stream 模式需要 site 列（site sheet 非单站点时不可省）".format(where))
         if has_stream and row.get("access-level") is not None:
@@ -1081,6 +1413,9 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             errors.append("{} 必填列「site」为空".format(where))
         if not row.get("source"):
             errors.append("{} 必填列「source」为空".format(where))
+        # 分幅只解析+校验+进报告：粗糙度写者没有文件型通路（File_Id=NULL），
+        # 所以 tiles 不产生 flag，但列内容照样按同一套判据校验。
+        _validate_tile_columns(row, where, ROUGHNESS_TILE_DEG, errors, warnings)
 
     weather_rows = tables.get("weather", [])
     for row in weather_rows:
@@ -1276,6 +1611,12 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             name = row.get("site")
             if not name:
                 continue  # 缺省走 default_site / 接口自身解析，此处不管
+            if sheet == "terrain" and row.get("tiles") \
+                    and not row.get("mount-stream") and not row.get("tif"):
+                # 只声明分幅的行本轮不挂站点（不产出调用）：site 是「这些分幅属于
+                # 哪个站」的备忘，不能拿站点解析闸去拦它——那会把一份合法的分幅
+                # 声明判死。下轮读库按名检索时才真正需要站点身份。
+                continue
             if name in site_names:
                 continue
             status = _probe_site(str(name))
@@ -1290,6 +1631,12 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     multi_site = len(site_names) > 1
     for sheet in ("terrain", "roughness", "mapping"):
         for row in tables.get(sheet, []):
+            if sheet == "terrain" and row.get("tiles") \
+                    and not row.get("mount-stream") and not row.get("tif"):
+                # 只声明分幅的行本轮不产出任何调用（见 validate 的延期告警），
+                # 也就不需要 site 缺省——否则多站点工作簿会被一条「无法缺省」
+                # 拦死，而它根本没有要挂的目标。
+                continue
             if not row.get("site") and not default_site:
                 errors.append("{} 第 {} 行缺 site 列且 site sheet 不是恰好一个站点，无法缺省"
                               .format(sheet, row["_row"]))
@@ -1518,7 +1865,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag(argv, "file-order-index", row.get("file-order-index"))
                 _flag_bool(argv, "stack", row.get("stack"))
                 _flag_bool(argv, "allow-duplicate-order", row.get("allow-duplicate-order"))
-            else:
+            elif row.get("tif"):
                 argv = ["--tif", str(_resolve_path(str(row["tif"]), base_dirs))]
                 _flag(argv, "site", _site_of(row))
                 _flag(argv, "terrain-name", row.get("terrain-name"))
@@ -1534,6 +1881,12 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag_bool(argv, "allow-duplicate-order", row.get("allow-duplicate-order"))
                 if vault_root:
                     _flag(argv, "vault-root", vault_root)
+            else:
+                # 只声明了分幅（或三列全空——validate_tables 已 fail-closed）⇒ 本轮
+                # **不产出调用**。显式延期，不静默丢：地形写者要真实文件路径
+                # （--tif + --vault-root），分幅名此刻还没有路径（等内网读库按名检索）；
+                # 清单照样进报告 tile_plan，validate 也已发延期 warning。
+                continue
             calls.append(argv)
 
     elif sheet == "roughness":
@@ -2912,6 +3265,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     assume_curtailment_enabled（`--assume-curtailment-enabled`）：curtailment 指向
     库内既有综合、工作簿不给 synthesis 行时，由调用方显式声明该综合已启用
     Global_ComputeCurtailment；写后探针仍复核。
+    tile_plan（2026-11-16）：返回值恒带 `tile_plan`（{"roughness": [...], "terrain": [...]}），
+    逐行记录 tiles / tile-deg / area-latlon 的解析与覆盖三态（covered / not_covered /
+    unknown），用户靠它确认「我填的分幅被读到了」。本轮**只解析+校验**：粗糙度写者没有
+    文件型通路（File_Id=NULL）、地形写者要真实文件路径（--tif + --vault-root），分幅名
+    此刻还没有路径 ⇒ 不挂载、不按计算区域自动挑选。workbook 解析前就停链的路径
+    （旧 manifest 残留等）给空清单——空 ≠ 用户没填，是本轮没读到（见 stopped）。
     recover_stale（P1-12 方案 C，`--recover-stale`，只在 apply 模式动手）：同一
     --out-dir 重跑时，若上次 running 残留被旧 manifest 证明是本链自己没跑完的半成品
     （likely_completed=false、无 in_flight、每段写库调用都有 rollback 条目、目标库
@@ -3044,6 +3403,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                            if s.get("status") in ("missing", "failed", "not-run")],
                     "warnings": [], "steps": [], "stopped": stopped_msg,
                     "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                    # workbook 还没解析（停在旧 manifest 残留）：空清单=没读到，不是没填。
+                    "tile_plan": _empty_tile_plan(),
                     "stale_manifest": {
                         "path": manifest_str, "run_id": old_run_id,
                         "started_at": old_started_at, "in_flight": old_in_flight,
@@ -3068,6 +3429,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     "in_flight": None, "errors": [stopped_msg], "warnings": [],
                     "steps": [], "stopped": stopped_msg,
                     "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                    "tile_plan": _empty_tile_plan(),
                     "stale_manifest": {
                         "path": manifest_str, "run_id": old_run_id,
                         "started_at": old_started_at, "in_flight": old_in_flight,
@@ -3140,6 +3502,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "in_flight": None, "errors": [stopped_msg], "warnings": [],
                 "steps": [], "stopped": stopped_msg,
                 "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                "tile_plan": _empty_tile_plan(),
                 "stale_manifest": stale_report,
             }
 
@@ -3191,6 +3554,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     errors, warnings = validate_tables(
         tables, base_dirs, query_rows=reader, db=db,
         assume_curtailment_enabled=assume_curtailment_enabled)
+    # 分幅清单（2026-11-16）：纯静态解析结果，进报告供用户确认「我填的分幅被读到了」。
+    # 它不依赖库探针，所以校验 fail-closed / 预检 blocking 的早退也要带上（见下面的
+    # returns）；tile_plan 里 coverage=unknown 就是 unknown，不退化成 covered。
+    plan_site_names = [row.get("name") for row in tables.get("site") or [] if row.get("name")]
+    tile_plan = build_tile_plan(
+        tables, plan_site_names[0] if len(plan_site_names) == 1 else None)
     if errors:
         return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                 "out_dir": str(out_dir_path), "run_id": run_id,
@@ -3199,7 +3568,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "in_flight": None,
                 "errors": errors, "warnings": parse_warnings + warnings,
                 "steps": [], "stopped": "校验失败（fail-closed，未调任何接口）",
-                "rollback_plan": [], "rollback_gaps": [], "file_journals": []}
+                "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                "tile_plan": tile_plan}
 
     warnings = parse_warnings + warnings
     site_names = [row["name"] for row in tables["site"] if row.get("name")]
@@ -3239,7 +3609,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "in_flight": None,
                 "errors": [], "warnings": warnings, "steps": [],
                 "stopped": "全链预检 blocking（{} 项）——见 warnings 逐条边界".format(len(blocking)),
-                "rollback_plan": [], "rollback_gaps": [], "file_journals": []}
+                "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                "tile_plan": tile_plan}
 
     steps: list[dict] = []
     stopped: Optional[str] = None
@@ -3321,6 +3692,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "in_flight": None, "errors": [stopped_msg], "warnings": [],
                 "steps": [], "stopped": stopped_msg,
                 "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                "tile_plan": tile_plan,
                 "manifest_archive_failure": {
                     "path": manifest_str,
                     "recovery_hint": "自行移走/备份该 manifest 后重跑；上一轮残留可用 "
@@ -3346,6 +3718,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "in_flight": None, "errors": [stopped_msg], "warnings": [],
                 "steps": [], "stopped": stopped_msg,
                 "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                "tile_plan": tile_plan,
                 "manifest_write_failure": {
                     "path": manifest_str,
                     "reason": str(exc),
@@ -3593,6 +3966,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                                       for site, params, r in unknowns))
             elif step_ok:
                 step["status"] = "ok"
+            if sheet == "terrain" and not step["calls"]:
+                tile_rows = [row["_row"] for row in rows if row.get("tiles")]
+                if tile_rows:
+                    # 显式延期，不静默：本步一行都没调用 ⇒ 只在声明分幅。别让报告
+                    # 只显示「rows=1 ok」而不说这一步什么也没挂。
+                    step["deferred"] = (
+                        "只声明了分幅（第 {} 行），本轮不挂载：分幅名还没有文件路径，"
+                        "待内网读库按名解析；清单见报告 tile_plan".format(
+                            "、".join(str(item) for item in tile_rows)))
             steps.append(step)
             # P1-9：本步终态已定（ok/failed/expected-dry-run）——进入下一步前补一次
             # running 落盘，磁盘 manifest 的最后一步不再是 pending。链成功、仅终态
@@ -3746,6 +4128,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               "started_at": started_at,
               "finished_at": finished_at,
               "errors": [], "warnings": warnings, "steps": steps,
+              # 分幅解析结果（2026-11-16）：只解析+校验+报告，不挂载（见 build_tile_plan）。
+              "tile_plan": tile_plan,
               "stopped": stopped, "interrupted": interrupted,
               "journal_finalize_failed": journal_finalize_failed,
               # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
@@ -4383,6 +4767,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                     print("         probe[{}]: {}".format(kind, message))
             if step.get("reason"):
                 print("         reason: " + step["reason"])
+            if step.get("deferred"):
+                print("         deferred: " + step["deferred"])
+        # 分幅：本轮只解析+校验（不挂载）。逐行打出来，用户才看得到「填的分幅被读到了」。
+        for sheet, entries in (report.get("tile_plan") or {}).items():
+            for entry in entries:
+                note = ""
+                if entry.get("unparsed"):
+                    note += " unparsed=" + ",".join(entry["unparsed"])
+                if entry.get("missing"):
+                    note += " missing={}".format(",".join(
+                        "({},{})".format(cell[0], cell[1])
+                        for cell in entry["missing"][:8]))
+                print("[TILE] {:<9} row={:<3} site={} deg={} coverage={} tiles={}{}".format(
+                    sheet, entry.get("row"), entry.get("site") or "-",
+                    entry.get("tile_deg"), entry.get("coverage"),
+                    ",".join(entry.get("tiles") or []), note))
         for error in report["errors"]:
             print("[ERR] " + error)
         if report["stopped"]:

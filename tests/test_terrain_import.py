@@ -388,7 +388,7 @@ class TestTerrainExcelStackWiring(unittest.TestCase):
                 self.assertNotIn(flag, argv, (row, argv))
 
     def test_sample_workbook_terrain_headers_carry_new_columns(self):
-        """样例 terrain 表头按 schema 顺序在末尾带三列且值留空（行不含新 flag）。"""
+        """样例 terrain 表头按 schema 顺序带齐各批末尾列且值留空（行不含新 flag）。"""
         import openpyxl
         import mup_excel_build as eb
         sample = Path(__file__).resolve().parent.parent / "samples" / "e2e_fullchain_sample.xlsx"
@@ -399,18 +399,21 @@ class TestTerrainExcelStackWiring(unittest.TestCase):
         finally:
             book.close()
         schema = list(eb.TERRAIN_COLUMNS)
-        new_columns = ("file-order-index", "stack", "allow-duplicate-order")
+        # 2026-11-16 分幅三列追加在末尾（只解析+校验，不挂载），file-order 三列退到 -6..-4。
+        stack_columns = ("file-order-index", "stack", "allow-duplicate-order")
+        new_columns = ("tiles", "tile-deg", "area-latlon")
         self.assertEqual(headers, schema)                 # 样例表头与 schema 同序同全集
         self.assertEqual(tuple(headers[-3:]), new_columns)
+        self.assertEqual(tuple(headers[-6:-3]), stack_columns)
         tables, warnings, base_dirs = eb.parse_workbook(sample)
         self.assertEqual(warnings, [])
         row = tables["terrain"][0]
-        for column in new_columns:
+        for column in stack_columns + new_columns:
             self.assertIsNone(row[column])
         argv = eb.build_argv("terrain", [row], "MUPLocalDb_x_verify", False, "E2E站",
                              base_dirs, None, None)[0]
-        for flag in new_columns:
-            self.assertNotIn("--" + flag, argv)
+        for column in stack_columns + new_columns:
+            self.assertNotIn("--" + column, argv)
 
 
 class TestSqlTextTerrainBatchB(unittest.TestCase):
