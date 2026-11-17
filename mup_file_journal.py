@@ -47,6 +47,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_paths  # 路径归属判定唯一 owner（UNC 共享根见 mup_paths.is_under）
+
 __all__ = [
     "SCHEMA",
     "DEFAULT_JOURNAL_NAME",
@@ -124,19 +126,15 @@ def as_journal(value: "FileJournal | str | os.PathLike[str] | None") -> Optional
     return FileJournal(value)
 
 
-def _abspath(path: str | os.PathLike[str]) -> str:
-    """规范化为真实路径；不存在路径也解析其已有父目录中的链接。"""
-    return os.path.normcase(os.path.realpath(os.path.abspath(str(path))))
-
-
 def _inside(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
-    """path 是否落在 root 之内（先解析链接，再按大小写归一后的前缀比较）。"""
-    target = _abspath(path)
-    base = _abspath(root)
-    try:
-        return os.path.commonpath([target, base]) == base
-    except ValueError:            # 不同盘符 / 混合绝对相对
-        return False
+    """path 是否落在 root 之内（先解析链接，再按大小写归一后的组件比较）。
+
+    口径归 `mup_paths.is_under()` 独有：本模块原先自带一份 `commonpath` 实现，
+    在 UNC 共享根（`\\\\server\\share`，splitdrive 尾巴为空）上会抛
+    `ValueError: Can't mix absolute and relative paths` 并被当成「越界」——
+    内网沙盒 vault 正是这个形态，journal 会把每一次合法写入都拒掉。
+    """
+    return mup_paths.is_under(path, root)
 
 
 def atomic_write_json(path: Path | str, payload: dict[str, Any]) -> None:

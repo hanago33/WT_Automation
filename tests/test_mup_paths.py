@@ -143,6 +143,21 @@ class TestCopyVaultVerdict(_NoEnvProdVault):
                                  mup_paths.VERDICT_OK)
 
 
+class _NoRealpathForUnc(unittest.TestCase):
+    """UNC 用例把 realpath 换成恒等函数。
+
+    这些主机在测试机上不存在，而 Windows 的 realpath 对**不可达 UNC** 会做 DNS/
+    连接超时（本机实测单次 2–42 秒）。realpath 的链接解析语义与 is_under 的
+    「组件归属」判定无关，这里只需要路径形状不被改变。
+    """
+
+    def setUp(self):
+        self._realpath = mock.patch.object(
+            mup_paths.os.path, "realpath", side_effect=lambda p: str(p))
+        self._realpath.start()
+        self.addCleanup(self._realpath.stop)
+
+
 class TestIsUnder(unittest.TestCase):
     def test_prefix_does_not_count_as_under(self):
         """`...\\MUP_evil` 不是 `...\\MUP` 的子目录（纯字符串前缀比较会误判）。"""
@@ -151,6 +166,49 @@ class TestIsUnder(unittest.TestCase):
 
     def test_cross_drive_is_not_under(self):
         self.assertFalse(mup_paths.is_under(r"C:\Data\MUP\local_x", r"H:\Data\MUP"))
+
+
+class TestIsUnderUnc(_NoRealpathForUnc):
+    def test_unc_share_root_contains_its_subpaths(self):
+        """UNC 共享根必须是有效 base。
+
+        回归：`\\\\host\\share` 在 ntpath.splitdrive 里尾巴是空串，旧实现用
+        os.path.commonpath 会抛 `ValueError: Can't mix absolute and relative paths`，
+        异常被当成「不在其内」。内网沙盒 vault 就是这个形态
+        （`\\\\<host>\\MUPSQLFTP_sandbox`），写盘 journal 与三态守卫会因此把每一次
+        合法写入都判成越界 / 认不出。
+        """
+        share = r"\\host\MUPSQLFTP_sandbox"
+        self.assertTrue(mup_paths.is_under(share + r"\DATAFILES\TIMESERIES\x.tim", share))
+        self.assertTrue(mup_paths.is_under(share + r"\local_admin_GUID\SYNTHESIS_FILES",
+                                           share))
+        self.assertTrue(mup_paths.is_under(share, share))
+        self.assertTrue(mup_paths.is_under(share + "\\", share))
+
+    def test_unc_prefix_and_sibling_shares_are_not_under(self):
+        share = r"\\host\MUPSQLFTP_sandbox"
+        self.assertFalse(mup_paths.is_under(r"\\host\MUPSQLFTP", share))
+        self.assertFalse(mup_paths.is_under(share + "_evil", share))
+        self.assertFalse(mup_paths.is_under(share + "_evil\\x.tim", share))
+
+    def test_unc_subdirectory_base(self):
+        """共享根下的子目录作 base 同样成立（不是只有共享根这一种形态）。"""
+        base = r"\\host\MUPSQLFTP_sandbox\local_admin_GUID"
+        self.assertTrue(mup_paths.is_under(base + r"\DATAFILES\x.tim", base))
+        self.assertFalse(mup_paths.is_under(r"\\host\MUPSQLFTP_sandbox\DATAFILES\x.tim",
+                                            base))
+
+    def test_drive_and_unc_are_different_anchors(self):
+        """同一台服务器的盘符路径与管理共享路径不是同一个字符串空间 ⇒ 不判「在内」。
+
+        这正是内网要把 `MUP_PROD_VAULT_ROOT` 与 `--vault-root` 写成**同一种形态**
+        的原因；跨形态的等价性不做推断（做不到可靠，且会掩盖拼写错误）。
+        """
+        self.assertFalse(mup_paths.is_under(r"\\host\MUPSQLFTP", r"D:\MUPSQLFTP"))
+        self.assertFalse(mup_paths.is_under(r"D:\MUPSQLFTP", r"\\host\D$\MUPSQLFTP"))
+
+    def test_unc_comparison_is_case_insensitive(self):
+        self.assertTrue(mup_paths.is_under(r"\\HOST\Share\x.tim", r"\\host\share"))
 
 
 if __name__ == "__main__":

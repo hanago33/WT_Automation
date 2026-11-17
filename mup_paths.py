@@ -262,14 +262,30 @@ VERDICT_IS_PROD = "is_prod"
 VERDICT_UNKNOWN = "unknown"
 
 
+def _anchor(path):
+    """把归一后的路径拆成（锚点, 组件元组）；锚点是盘符或 UNC 共享根。"""
+    anchor, tail = os.path.splitdrive(path)
+    parts = tuple(seg for seg in tail.split(os.sep) if seg and seg != os.curdir)
+    return anchor, parts
+
+
 def is_under(path, base):
-    """path 是否在 base 之内（同一盘符；realpath + normcase 归一后比较）。"""
+    """path 是否在 base 之内（同一锚点；realpath + normcase 归一后按组件比较）。
+
+    不用 `os.path.commonpath`：UNC 共享根 `\\\\server\\share` 在 `ntpath.splitdrive`
+    里尾巴是**空串**，commonpath 于是把它当成相对路径并抛
+    `ValueError: Can't mix absolute and relative paths`（Python 3.11.9 实测），
+    结果是「子路径在共享根内」被判成否。内网沙盒 vault 正是这个形态
+    （`\\\\<host>\\MUPSQLFTP_sandbox`），守卫与写盘 journal 都会因此误报越界。
+    按组件比较没有这个盲区，也天然挡住 `...\\MUP_evil` 这类纯前缀串。
+    """
     if not path or not base:
         return False
-    try:
-        return os.path.commonpath([_norm(path), _norm(base)]) == _norm(base)
-    except ValueError:  # 跨盘符（如 C: 与 UNC）没有公共前缀
+    path_anchor, path_parts = _anchor(_norm(path))
+    base_anchor, base_parts = _anchor(_norm(base))
+    if path_anchor != base_anchor:
         return False
+    return path_parts[:len(base_parts)] == base_parts
 
 
 def copy_vault_verdict(write_root, prod_root=None):
