@@ -90,7 +90,9 @@ python mup_switch_db.py --restore user.config.bak_20261111_133000 --no-login
 | `无法关闭 MUP，未改配置` | 手工退出 MUP 后重试；工具不会在进程存活时写配置 |
 | `目标库 ... 不存在` | 库名打错或副本未建好；先建库，或确认后用 `--no-db-check` |
 | `写配置失败` / 回读不一致 | 用 `--restore-latest` 还原；检查磁盘权限 |
-| `启动/登录失败` | 配置已切换且留有备份；确认 `MUP_PASSWORD` 已设置，然后手工启动或重跑 `--no-restart` 前的步骤 |
+| `启动/登录失败` | 配置已切换且留有备份；确认 `MUP_PASSWORD` 已设置，然后手工启动或重跑 `--no-restart` 前的步骤。原因带异常类型名（如 `RuntimeError`）：这些 UIA 异常 `str()` 为空，类型名是兜底 |
+| `[INFO] 登录页控件尚未可操作，等待重试` | **不是失败**：冷启动时登录页控件还没翻成可见/可操作，工具在 deadline 内重试。后面出现 `[OK]` 或退出码 0 即为成功 |
+| 登录后进的不是目标库 | 本工具只改 `<Database>`，不改 `<Server>` / `<ConnectionMode>`。内网连服务器实例见 [`内网MUP沙箱库操作与风险.md`](./内网MUP沙箱库操作与风险.md) 的 R4 |
 | 找不到可执行文件 | 确认 MUP 安装在 `mup_paths.INSTALL_INI_CANDIDATES` 覆盖的目录；或手工启动 MUP 后用 `--no-restart` 只改配置 |
 
 ## 可复现性

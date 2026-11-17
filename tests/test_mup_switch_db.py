@@ -218,6 +218,25 @@ class TestMainFlow(unittest.TestCase):
             self.assertEqual(rc, 3)
             self.assertEqual(switch.read_database(config), "OLD_DB")
 
+    def test_empty_exception_message_still_reports_type_name(self):
+        """2026-11-17 实测：ElementNotVisible 等 str() 为空，不能打印成空白失败原因。"""
+        with tempfile.TemporaryDirectory() as td:
+            config = self._config(td)
+            out = io.StringIO()
+
+            def raise_blank(*_a, **_k):
+                raise RuntimeError()
+
+            with mock.patch.object(switch, "database_exists", return_value=True), \
+                 mock.patch.object(switch, "mup_pids", return_value=[]), \
+                 mock.patch.object(switch, "close_mup", return_value=True), \
+                 mock.patch.object(switch, "start_mup", return_value=999), \
+                 mock.patch.object(switch, "wait_and_login", side_effect=raise_blank), \
+                 contextlib.redirect_stdout(out):
+                rc = switch.main(["--config", str(config), "NEW_DB"])
+            self.assertEqual(rc, 5)
+            self.assertIn("启动/登录失败: RuntimeError", out.getvalue())
+
     def test_start_mup_does_not_inherit_pipes(self):
         """GUI 继承 stdout 会让 `... | tail` 永远不结束（工具已退出、管道仍被 MUP 持有）。"""
         proc = mock.Mock(pid=4242)

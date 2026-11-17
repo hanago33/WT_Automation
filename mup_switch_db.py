@@ -369,7 +369,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not args.no_login:
                 result["logged_in"] = bool(wait_and_login(args.timeout))
         except (SwitchError, RuntimeError, OSError) as exc:
-            print("[FAIL] 启动/登录失败: {}".format(exc))
+            # 有些 pywinauto 异常（ElementNotVisible 等）str() 为空，直接 format 会打印出
+            # "[FAIL] 启动/登录失败: " 后面一片空白，看起来像未知故障。带上类型名兜底。
+            reason = str(exc) or type(exc).__name__
+            print("[FAIL] 启动/登录失败: {}".format(reason))
             print("[HINT] 配置已切换并留有备份: {}".format(result["backup"]))
             return 5
 

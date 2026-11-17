@@ -21,6 +21,11 @@ import time
 from dataclasses import dataclass
 
 from pywinauto import Application, mouse
+from pywinauto.base_wrapper import ElementNotEnabled, ElementNotVisible, InvalidElement
+
+# 冷启动时"元素已在 UIA 树里、但还没翻成可见/可操作"的异常。三者都是 RuntimeError
+# 的子类且 str() 为空，直接上抛会让调用方打印出空原因（2026-11-17 实测）。
+_NOT_READY_ERRORS = (ElementNotVisible, ElementNotEnabled, InvalidElement)
 
 # WT 节点定位器的合法类型：automation id / 控件文本 / 屏幕坐标。
 WT_LOCATOR_KINDS = ("automation_id", "name", "point")
@@ -426,24 +431,37 @@ def login(timeout: int = 120, password: str | None = None, pid: int | None = Non
                 return True
             time.sleep(2)
             continue
-        w.set_focus()
-        time.sleep(0.4)
-        # 用户名：点击 -> 全选 -> 删除 -> 输入
-        mouse.click(button="left", coords=((user.left + user.right) // 2, user.bottom - 4))
-        time.sleep(0.3)
-        w.type_keys("^a", pause=0.05)
-        w.type_keys("{DELETE}", pause=0.05)
-        w.type_keys("admin", with_spaces=True, pause=0.03)
-        time.sleep(0.3)
-        # 密码：同样先清空
-        mouse.click(button="left", coords=((pwd.left + pwd.right) // 2, pwd.bottom - 4))
-        time.sleep(0.3)
-        w.type_keys("^a", pause=0.05)
-        w.type_keys("{DELETE}", pause=0.05)
-        w.type_keys(_escape(password), with_spaces=True, pause=0.03)
-        time.sleep(0.3)
-        mouse.click(button="left", coords=((btn.left + btn.right) // 2, (btn.top + btn.bottom) // 2))
-        time.sleep(6)
+        try:
+            w.set_focus()
+            time.sleep(0.4)
+            # 用户名：点击 -> 全选 -> 删除 -> 输入
+            mouse.click(button="left", coords=((user.left + user.right) // 2, user.bottom - 4))
+            time.sleep(0.3)
+            w.type_keys("^a", pause=0.05)
+            w.type_keys("{DELETE}", pause=0.05)
+            w.type_keys("admin", with_spaces=True, pause=0.03)
+            time.sleep(0.3)
+            # 密码：同样先清空
+            mouse.click(button="left", coords=((pwd.left + pwd.right) // 2, pwd.bottom - 4))
+            time.sleep(0.3)
+            w.type_keys("^a", pause=0.05)
+            w.type_keys("{DELETE}", pause=0.05)
+            w.type_keys(_escape(password), with_spaces=True, pause=0.03)
+            time.sleep(0.3)
+            mouse.click(button="left", coords=((btn.left + btn.right) // 2, (btn.top + btn.bottom) // 2))
+            time.sleep(6)
+        except _NOT_READY_ERRORS as exc:
+            # 冷启动竞态（2026-11-17 实测）：登录页控件已经能被 _rect_by_text 找到（UIA 树里有），
+            # 但还没翻成可见/可操作；此时 type_keys 的 verify_actionable() 抛
+            # ElementNotVisible()/ElementNotEnabled()，它们的 str() 是空的——上层
+            # 只打印 "[FAIL] 启动/登录失败: " 后面什么都没有，看起来像未知故障。
+            # 这不是登录失败，是"还没准备好"：等下一轮重试即可（deadline 仍然生效）。
+            # 真的超时会在循环末尾返回 False，调用方据此报错。
+            # 只捕获这三个"元素状态还没就绪"的异常，其余异常照常上抛，不掩盖真缺陷。
+            print("[INFO] 登录页控件尚未可操作，等待重试: "
+                  + type(exc).__name__ + (" (" + str(exc) + ")" if str(exc) else ""))
+            time.sleep(2)
+            continue
         # 2026-11-14：成功判据从「登录页消失」改为「主界面正证据在场」。
         if _main_window_ready(app.windows()[0]):
             if dashboard:
@@ -463,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ok = login(timeout=args.timeout, pid=args.pid, dashboard=not args.no_dashboard)
     except Exception as exc:
-        print("[FAIL] " + str(exc))
+        print("[FAIL] " + (str(exc) or type(exc).__name__))
         return 2
     print("[OK] logged in" if ok else "[FAIL] login not completed")
     return 0 if ok else 1
