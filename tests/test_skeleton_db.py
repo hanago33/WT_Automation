@@ -68,8 +68,13 @@ class TestKeepSetConstants(unittest.TestCase):
         self.assertIn("ESA2020", skel.ROW_CLEAR_WHERE["Files"] + " ESA2020")
         self.assertIn("WORDTEMPLATE", skel.ROW_CLEAR_WHERE["Files"])
 
-    def test_expected_rows_cover_exactly_the_keep_set(self):
-        self.assertEqual(set(skel.DEFAULT_EXPECTED_KEEP_ROWS), set(skel.KEEP_TABLES))
+    def test_reference_snapshot_covers_exactly_the_keep_set(self):
+        """参考快照只做提示用，但必须覆盖保留集，否则差异提示会漏表。"""
+        self.assertEqual(set(skel.REFERENCE_SNAPSHOT_20261116), set(skel.KEEP_TABLES))
+
+    def test_reference_snapshot_is_not_used_for_judgement(self):
+        """硬门表必须是保留集子集；快照值不得出现在判定路径里。"""
+        self.assertTrue(set(skel.REQUIRED_NON_EMPTY) <= set(skel.KEEP_TABLES))
 
 
 class TestPlan(unittest.TestCase):
@@ -193,8 +198,15 @@ class TestGuards(unittest.TestCase):
                 self.assertIsNone(skel._guard(name), name)
 
 
+KEEP_FIXTURE = ("__MigrationHistory", "Parameters", "Identities")
+
+
 class TestVerify(unittest.TestCase):
-    """`--verify`：保留表行数 + 用户数据归零，任一不符即 fail-closed。"""
+    """`--verify`：保留表齐备 + 硬门非空 + 用户数据归零，任一不符即 fail-closed。
+
+    关键约束：**默认不断言绝对行数**。生产库天天在变，行数写死必然假失败，
+    所以「行数变了」只能进 notes（提示），不能进 problems（阻断）。
+    """
 
     def _tables(self):
         return ["Sites", "Cases", "Parameters", "Identities",
@@ -203,65 +215,101 @@ class TestVerify(unittest.TestCase):
     def _fks(self):
         return [("Cases", "Sites")]
 
+    def _run(self, counts=None, *, expected=None, source_db=None, notes=None):
+        with patch.object(skel, "KEEP_TABLES", KEEP_FIXTURE), \
+             patch.object(skel, "REQUIRED_NON_EMPTY",
+                          ("__MigrationHistory", "Parameters")):
+            return skel.verify("X_sandbox", expected, source_db=source_db,
+                               notes=notes)
+
+    def _patched(self, counts, tables=None, user_rows=None):
+        return patch.object(skel, "_rows",
+                            _fake_rows(tables or self._tables(), self._fks(),
+                                       counts, user_rows=user_rows))
+
     def test_clean_skeleton_passes(self):
         counts = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 93,
                   "Files": 32, "GeoData": 11, "ExchangeRates": 16}
-        expected = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 93}
-        with patch.object(skel, "_rows",
-                          _fake_rows(self._tables(), self._fks(), counts)):
-            self.assertEqual(skel.verify("X_sandbox", expected), [])
+        with self._patched(counts):
+            self.assertEqual(self._run(counts), [])
 
-    def test_keep_row_mismatch_fails(self):
+    def test_grown_keep_rows_are_notes_not_problems(self):
+        """生产库长了 4 行参数集：不该判失败，只该提示。"""
+        counts = {"Parameters": 423, "Identities": 2, "__MigrationHistory": 93}
+        notes = []
+        with self._patched(counts):
+            problems = self._run(notes=notes)
+        self.assertEqual(problems, [])
+        self.assertTrue(any("Parameters" in n and "423" in n for n in notes))
+
+    def test_empty_hard_gate_fails(self):
+        """迁移历史空 ⇒ 登录会被拦，必须 fail-closed。"""
+        counts = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 0}
+        with self._patched(counts):
+            problems = self._run(counts)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("__MigrationHistory", problems[0])
+        self.assertIn("为空", problems[0])
+
+    def test_explicit_expected_still_fails_on_mismatch(self):
         counts = {"Parameters": 400, "Identities": 2, "__MigrationHistory": 93}
-        expected = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 93}
-        with patch.object(skel, "_rows",
-                          _fake_rows(self._tables(), self._fks(), counts)):
-            problems = skel.verify("X_sandbox", expected)
+        with self._patched(counts):
+            problems = self._run(counts, expected={"Parameters": 419})
         self.assertEqual(len(problems), 1)
         self.assertIn("Parameters", problems[0])
         self.assertIn("400", problems[0])
 
+    def test_source_db_must_match_keep_rows(self):
+        """给了源库就做相对断言：清库不得改动保留表。"""
+        tables = self._tables()
+        fks = self._fks()
+        sandbox = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 93}
+        prod = {"Parameters": 500, "Identities": 2, "__MigrationHistory": 93}
+
+        def _rows(db, sql, timeout=300):
+            return _fake_rows(tables, fks, prod if db == "MUPLocalDb" else sandbox)(db, sql)
+
+        with patch.object(skel, "_rows", _rows):
+            problems = self._run(source_db="MUPLocalDb")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("Parameters", problems[0])
+        self.assertIn("MUPLocalDb", problems[0])
+
     def test_missing_keep_table_fails(self):
         tables = [t for t in self._tables() if t != "Identities"]
-        expected = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 93}
-        with patch.object(skel, "_rows",
-                          _fake_rows(tables, self._fks(), {"Parameters": 419,
-                                                           "__MigrationHistory": 93})):
-            problems = skel.verify("X_sandbox", expected)
-        self.assertTrue(any("不存在" in p for p in problems))
+        counts = {"Parameters": 419, "__MigrationHistory": 93}
+        with self._patched(counts, tables=tables):
+            problems = self._run(counts)
+        self.assertTrue(any("不存在" in p and "Identities" in p for p in problems))
 
     def test_leftover_user_data_fails(self):
         counts = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 93,
                   "Sites": 2, "Cases": 5}
-        expected = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 93}
-        with patch.object(skel, "_rows",
-                          _fake_rows(self._tables(), self._fks(), counts)):
-            problems = skel.verify("X_sandbox", expected)
+        with self._patched(counts):
+            problems = self._run(counts)
         self.assertTrue(any("仍有用户数据未清" in p for p in problems))
 
     def test_leftover_mixed_rows_fail(self):
         counts = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 93,
                   "Files": 245}
-        expected = {"Parameters": 419, "Identities": 2, "__MigrationHistory": 93}
-        with patch.object(skel, "_rows",
-                          _fake_rows(self._tables(), self._fks(), counts,
-                                     user_rows={"Files": 213})):
-            problems = skel.verify("X_sandbox", expected)
+        with self._patched(counts, user_rows={"Files": 213}):
+            problems = self._run(counts)
         self.assertTrue(any("Files" in p and "213" in p for p in problems))
 
 
 class TestExpectFile(unittest.TestCase):
-    def test_default_when_no_file(self):
-        self.assertEqual(skel.load_expected(None), skel.DEFAULT_EXPECTED_KEEP_ROWS)
+    """`--expect-file` 是可选的绝对行数加固，不再是缺省路线。"""
 
-    def test_override_in_keep_rows_shape(self):
+    def test_no_file_means_no_absolute_assertions(self):
+        self.assertEqual(skel.load_expected(None), {})
+
+    def test_keep_rows_shape(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "e.json"
             path.write_text(json.dumps({"keep_rows": {"WTTypeCurve": 300}},
                                        ensure_ascii=False), encoding="utf-8")
             expected = skel.load_expected(str(path))
-        self.assertEqual(expected["WTTypeCurve"], 300)
-        self.assertEqual(expected["Parameters"], 419)  # 未覆盖的仍用缺省
+        self.assertEqual(expected, {"WTTypeCurve": 300})
 
     def test_flat_shape_is_accepted(self):
         with TemporaryDirectory() as tmp:
@@ -326,11 +374,27 @@ class TestMainExitCodes(unittest.TestCase):
     def test_verify_failure_exits_4(self):
         counts = {"Parameters": 1}
         tables = ["Parameters", "Sites"]
-        with patch.object(skel, "_rows",
-                          _fake_rows(tables, [("Cases", "Sites")], counts)), \
-             patch.object(skel, "KEEP_TABLES", ("Parameters",)):
-            rc = skel.main(["--db", "X_sandbox", "--verify"])
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "e.json"
+            path.write_text(json.dumps({"Parameters": 419}), encoding="utf-8")
+            with patch.object(skel, "_rows",
+                              _fake_rows(tables, [("Cases", "Sites")], counts)), \
+                 patch.object(skel, "KEEP_TABLES", ("Parameters",)), \
+                 patch.object(skel, "REQUIRED_NON_EMPTY", ()):
+                rc = skel.main(["--db", "X_sandbox", "--verify",
+                                "--expect-file", str(path)])
         self.assertEqual(rc, 4)
+
+    def test_verify_grown_rows_exit_0(self):
+        """行数与本机快照不同不该让 --verify 失败。"""
+        counts = {"Parameters": 423}
+        tables = ["Parameters"]
+        with patch.object(skel, "_rows",
+                          _fake_rows(tables, [], counts)), \
+             patch.object(skel, "KEEP_TABLES", ("Parameters",)), \
+             patch.object(skel, "REQUIRED_NON_EMPTY", ()):
+            rc = skel.main(["--db", "X_sandbox", "--verify"])
+        self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

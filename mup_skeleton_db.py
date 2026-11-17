@@ -22,8 +22,10 @@
 保留集与混合表判据都是**代码常量**（`KEEP_TABLES` / `ROW_CLEAR_WHERE`），不靠
 「跑一遍生产库重新算」。但「哪些表要清」仍按**目标副本库**的外键闭包求——这样
 新版本多出来的表会落进「未分类」并原样保留（fail-closed），不会被误清。
-行数断言只在 `--verify` 里做，且可用 `--expect-file` 覆盖：内网生产库 `MUPDB`
-的机型库 / 参数集可能被 DBA 改过，行数与本机不同是正常的。
+`--verify` **不断言绝对行数**：内网生产库有人天天在用，机型曲线、参数集、地形目录
+每天都在长，写死行数过几天必然假失败。判定只看与时间无关的事实——保留表齐备、
+三张硬门表非空、用户数据归零；给了 `--source-db` 时再加一条相对断言（保留表行数
+必须与刚备份的源库一致）。`--expect-file` 仍保留，属可选的绝对行数加固。
 
 安全边界：
   - 生产库只 SELECT（`--prod-db` 仅用于 BACKUP 源与逻辑文件名读取）；
@@ -42,8 +44,8 @@
     # 副本库已由 DBA 还原好：只清库，不做备份/还原
     py -3.11 mup_skeleton_db.py --db MUPDB_intranet_verify
 
-    # 断言 26 张保留表行数（缺省用本机实测值，内网用 --expect-file 覆盖）
-    py -3.11 mup_skeleton_db.py --db MUPDB_intranet_verify --verify --expect-file expect.json
+    # 校验（不断言绝对行数；给 --source-db 则要求保留表与源库逐表一致）
+    py -3.11 mup_skeleton_db.py --db MUPDB_intranet_verify --verify --source-db MUPDB
 """
 from __future__ import annotations
 
@@ -122,9 +124,19 @@ ROW_CLEAR_WHERE = {
     "ExchangeRates": "Discriminator <> N'MTDExchangeDefaultRate'",
 }
 
-# ── --verify 的缺省期望行数（本机生产库 2026-11-16 实测）───────────────────
-# 只用于 --verify；内网字典行数可能不同，用 --expect-file 覆盖。
-DEFAULT_EXPECTED_KEEP_ROWS = {
+# ── 登录/计算硬门：这些保留表必须**非空** ─────────────────────────────────
+# 只断言「有行」，不断言具体行数：内网生产库有人天天在用，机型曲线、参数集、
+# 地形目录的行数每天都在变，任何写死的绝对行数过几天就是错的。
+#   __MigrationHistory → EF6 `IsUpToDate` 是纯 COUNT 比较，空表=落后=登录被拦
+#   Parameters         → 计算参数集，空表 ⇒ CFD 算不出来
+#   OgcStream          → 官方地形目录，空表 ⇒ 地形挂载无源可选
+REQUIRED_NON_EMPTY = ("__MigrationHistory", "Parameters", "OgcStream")
+
+# ── 仅作参考的本机快照（2026-11-16），**不参与判定** ──────────────────────
+# 用途只有一个：没给 `--source-db` 时，把目标库与本机快照的差异打成提示，
+# 让人一眼看出「这份副本比本机新/旧多少」。行数不等是正常的（生产在增长），
+# 所以它永远进 notes，不进 problems，不影响退出码。
+REFERENCE_SNAPSHOT_20261116 = {
     "__MigrationHistory": 93,
     "Parameters": 419,
     "OgcStream": 11,
@@ -152,10 +164,6 @@ DEFAULT_EXPECTED_KEEP_ROWS = {
     "WTTypeManufacturer": 0,
     "WTTypeTowerTube": 0,
 }
-
-# 本机实测「混合表里应保留的种子行数」（仅用于自检提示，不作为 fail-closed 条件：
-# 内网发行资产可能更多）。
-LOCAL_SEED_ROWS = {"Files": 32, "GeoData": 11, "ExchangeRates": 16}
 
 
 # ── SQL 通道（测试可整体替换这两个函数）────────────────────────────────────
@@ -426,34 +434,76 @@ def build_copy_db(copy_db: str, prod_db: str, bak_dir: Path,
 
 
 def load_expected(expect_file: Optional[str]) -> dict[str, int]:
-    """--expect-file 覆盖缺省期望值。接受 {'keep_rows': {...}} 或扁平 {表: 行数}。"""
+    """读 --expect-file 的显式行数断言。接受 {'keep_rows': {...}} 或扁平 {表: 行数}。
+
+    这是**可选的加固**，不是默认路线：内网生产库每天在变，把今天的行数写死成
+    断言，明天就会假失败。默认 `--verify` 不断言绝对行数（见 `verify`）。
+    """
     if not expect_file:
-        return dict(DEFAULT_EXPECTED_KEEP_ROWS)
+        return {}
     data = json.loads(Path(expect_file).read_text(encoding="utf-8"))
     if isinstance(data, dict) and isinstance(data.get("keep_rows"), dict):
         data = data["keep_rows"]
     if not isinstance(data, dict):
         raise RuntimeError("--expect-file 必须是 JSON 对象：{表名: 期望行数}")
-    expected = dict(DEFAULT_EXPECTED_KEEP_ROWS)
+    expected: dict[str, int] = {}
     for key, value in data.items():
-        if key not in expected:
+        if key not in KEEP_TABLES:
             raise RuntimeError("--expect-file 里的 %r 不在保留集 26 张表里" % (key,))
         expected[key] = int(value)
     return expected
 
 
-def verify(db: str, expected: Optional[dict[str, int]] = None) -> list[str]:
-    """断言保留表行数 + 用户数据已清空。返回问题清单（空 = 通过）。"""
-    expected = dict(expected or DEFAULT_EXPECTED_KEEP_ROWS)
+def verify(db: str, expected: Optional[dict[str, int]] = None,
+           source_db: Optional[str] = None,
+           notes: Optional[list[str]] = None) -> list[str]:
+    """断言「副本是干净骨架」。返回问题清单（空 = 通过）。
+
+    默认**不断言绝对行数**——生产库有人天天在用，机型曲线/参数集/地形目录每天都在
+    长，写死行数必然假失败。判定只看三类与时间无关的事实：
+
+    1. 26 张保留表都在（缺表 ⇒ 结构不对，登录或计算必断）；
+    2. `REQUIRED_NON_EMPTY` 三张非空（迁移历史空=登录被拦，参数集空=算不出，地形目录空=挂载无源）；
+    3. 用户数据归零、混合表无用户行（这是清库的直接目的）。
+
+    给了 `source_db` 时再加一条**相对**断言：保留表行数必须与源库一致（清库没碰保留表）。
+    这比写死行数可靠得多——源库天天变，比较对象跟着变。
+
+    绝对行数只在显式给了 `expected`（`--expect-file`）时才查，属可选的加固。
+    """
     problems: list[str] = []
-    actual = row_counts(db, sorted(expected))
-    for table in sorted(expected):
-        want = expected[table]
-        got = actual.get(table)
-        if got is None:
+    notes = notes if notes is not None else []
+
+    actual = row_counts(db, list(KEEP_TABLES))
+    for table in KEEP_TABLES:
+        if table not in actual:
             problems.append("保留表 %s 在库里不存在" % table)
-        elif got != want:
-            problems.append("保留表 %s 行数 %d ≠ 期望 %d" % (table, got, want))
+    for table in REQUIRED_NON_EMPTY:
+        got = actual.get(table)
+        if got is not None and got == 0:
+            problems.append("保留表 %s 为空（登录/计算硬门，必须非空）" % table)
+
+    # 相对断言：与源库逐表比，清库不得改动保留表。
+    if source_db:
+        src = row_counts(source_db, list(KEEP_TABLES))
+        for table in KEEP_TABLES:
+            if table in actual and table in src and actual[table] != src[table]:
+                problems.append("保留表 %s 行数 %d 与源库 %s 的 %d 不一致"
+                                % (table, actual[table], source_db, src[table]))
+    else:
+        for table in sorted(REFERENCE_SNAPSHOT_20261116):
+            got = actual.get(table)
+            ref = REFERENCE_SNAPSHOT_20261116[table]
+            if got is not None and got != ref:
+                notes.append("保留表 %s 有 %d 行（2026-11-16 本机快照为 %d）；"
+                             "行数不同是正常的，要严格比对请给 --source-db"
+                             % (table, got, ref))
+
+    # 显式断言（可选加固）
+    for table, want in sorted((expected or {}).items()):
+        got = actual.get(table)
+        if got is not None and got != want:
+            problems.append("保留表 %s 行数 %d ≠ 指定期望 %d" % (table, got, want))
 
     # 用户数据必须为空：外键闭包（扣掉混合表与保留集）应全为 0。
     try:
@@ -498,9 +548,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--dry-run", action="store_true",
                    help="只打印将清的表和行数，不写库")
     p.add_argument("--verify", action="store_true",
-                   help="只校验保留表行数与用户数据是否清空，不写库")
+                   help="只校验（保留表存在且硬门非空、用户数据已清），不写库")
+    p.add_argument("--source-db", default=None,
+                   help="--verify 的相对基线：保留表行数应与该库一致。注意比的是"
+                        "**当前**源库，源库若正在被写入会出现假差异；紧接备份后跑最准")
     p.add_argument("--expect-file", default=None,
-                   help="JSON：覆盖 --verify 的期望行数（{'keep_rows': {...}} 或扁平 {表: 行数}）")
+                   help="可选加固：JSON 指定保留表的绝对期望行数（{'keep_rows': {...}} 或扁平）")
     p.add_argument("--sql-out", default=None,
                    help="把待执行清库 SQL 写到该文件（便于 DBA 审核）")
     p.add_argument("--json", action="store_true", help="输出 JSON 报告")
@@ -512,17 +565,23 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     if args.verify:
+        notes: list[str] = []
         try:
-            problems = verify(args.db, load_expected(args.expect_file))
+            problems = verify(args.db, load_expected(args.expect_file),
+                              source_db=args.source_db, notes=notes)
         except Exception as exc:  # noqa: BLE001
             print("[FAIL] 校验无法完成: %s" % exc)
             return 3
+        if notes:
+            print("[NOTE] %d 项与本机 2026-11-16 快照不同（不影响判定）：" % len(notes))
+            for item in notes:
+                print("  - " + item)
         if problems:
             print("[FAIL] 校验未通过（%d 项）：" % len(problems))
             for item in problems:
                 print("  - " + item)
             return 4
-        print("[OK] 保留表行数与用户数据清空状态全部符合预期")
+        print("[OK] 保留表齐备、硬门非空、用户数据已清")
         return 0
 
     report: dict = {"db": args.db, "dry_run": bool(args.dry_run)}
