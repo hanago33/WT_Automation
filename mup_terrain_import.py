@@ -763,17 +763,22 @@ def _sql_hex(data: bytes) -> str:
 
 
 def _resolve_vault(explicit: Optional[Path]) -> tuple[Path, Optional[Path]]:
-    """返回 (写入用 vault 根, 生产 vault 根或 None)。显式参数接受 base 根或 local_* 根。"""
+    """返回 (写入用 vault 根, 生产 vault 根或 None)。显式参数接受 base 根或 local_* 根。
+
+    写入根**必须**显式给：缺省一律报错，绝不静默回退生产 Vault（与气象写者同口径）。
+    回退会让副本库写入把 .tif 落进生产 Vault，而 rollback.sql 只删库行、不清理文件。
+    生产根只用于「副本库不得配对生产 vault」比对，取自 mup_paths.production_vault_root()
+    （按「有项目产物」识别，不按 mtime，避免换库新建的空 local_* 被当成生产 vault）。
+    """
     import mup_paths  # 唯一解析器（env -> ini -> 盘符）
-    prod = mup_paths.vault_root(None)
-    if explicit:
-        root = mup_paths.vault_root(str(explicit))
-        if not root:
-            raise RuntimeError(f"vault root 不存在: {explicit}")
-        return Path(root), Path(prod) if prod else None
-    if prod:
-        return Path(prod), Path(prod)
-    raise RuntimeError("无法定位 MUP Vault；请用 --vault-root 显式指定")
+    prod = mup_paths.production_vault_root()
+    if not explicit:
+        raise RuntimeError(
+            "必须显式 --vault-root（沙盒/副本 vault）；缺省不回退生产 Vault")
+    root = mup_paths.vault_root(str(explicit))
+    if not root:
+        raise RuntimeError(f"vault root 不存在: {explicit}")
+    return Path(root), Path(prod) if prod else None
 
 
 def _same_name_conflicts(db: str, spec: TerrainSpec, display_name: str) -> list[mw.ImportIssue]:
@@ -2021,11 +2026,25 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         return planned
     plan: WritePlan = planned.data["plan_obj"]
 
+    # 写入根在**任何模式**下都先定死：解析失败/dry-run 都不得放行。旧写法把
+    # `--vault-root` 缺失/无效吞成 plan.json 里的 `vault.error` 再 `return OK`，
+    # 编排器只看到一条绿，等 --apply 时才炸；更糟的是「dry-run 通过」被当成
+    # 「这条链可以跑」，掩盖了落点还没定这件事。
     try:
         write_root, prod_root = _resolve_vault(vault_root)
-        vault_note = {"write_root": str(write_root), "production_root": str(prod_root) if prod_root else None}
     except Exception as exc:
-        write_root, prod_root, vault_note = None, None, {"error": str(exc)}
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc),
+                               data={"vault": {"error": str(exc)}})
+    vault_note = {"write_root": str(write_root),
+                  "production_root": str(prod_root) if prod_root else None}
+
+    # 守卫口径归 mw.copy_vault_guard（weather/terrain/export 共用）：认不出生产参照
+    # 也拒（fail-closed），旧写法 `if prod_root and ...` 会把「认不出」当成「没有」。
+    # dry-run 同样要过：否则预览报绿、--apply 才拒，链级预检等于没做。
+    refused = mw.copy_vault_guard(db, write_root, prod_root)
+    if refused is not None:
+        return mw.ImportResult(False, refused.code, refused.message,
+                               data={"vault": vault_note})
 
     (work / "plan.json").write_text(json.dumps({
         "spec": spec.__dict__, "tif": meta.to_dict(), "plan": plan.to_dict(),
@@ -2040,16 +2059,6 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
                                      "vault": vault_note,
                                      "warnings": planned.data.get("warnings")})
 
-    if write_root is None:
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
-                               "无法定位 vault：请显式 --vault-root",
-                               data={"vault": vault_note})
-    if not mw.is_prod_db(db) and prod_root and \
-            write_root.resolve() == prod_root.resolve():
-        return mw.ImportResult(
-            False, mw.ImportCode.DB_GUARD,
-            f"副本库 {db} 需配对副本 vault：--vault-root 不得指向生产 vault（{prod_root}）；"
-            "文件只允许复制到副本/沙盒 vault")
     applied = apply_plan(db, plan, write_root, allow_prod=allow_prod,
                          file_journal=file_journal)
     if not applied.ok:

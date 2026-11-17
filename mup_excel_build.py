@@ -2720,17 +2720,23 @@ def _default_case_resolver(case_token: str,
 
 
 def _production_vault_root() -> Optional[Path]:
-    """生产 vault 根（只读解析，mup_weather_import._prod_vault_root 同款链）。
+    """生产 vault 根（只读解析，与 mup_weather_import._prod_vault_root 同一口径）。
 
     仅供 export 通道「--vault-root 不得指向生产 vault」守卫做路径比对，不做任何写
-    动作；解析不出（未装 MUP / 无 local_*）返回 None，守卫随之不拦——没有生产 vault
-    就不存在「指到它」这回事。
+    动作。解析口径归 mup_paths.production_vault_root()：按「有项目产物」识别并排除
+    当前在用 vault，**不**按 mtime 取最新（换库首次登录会新建空 local_*，比生产 vault
+    还新；按 mtime 会挑中它，守卫就永远不触发）。
+
+    返回 None **只表示「认不出」**，不等于「没有生产 vault」。旧注释把两者当同一件事，
+    于是守卫写成 `same = bool(prod_root) and ...`：认不出就静默放行（fail-open），
+    客户端正指着生产 vault、本机只有这一个有产物的 vault 时，这条只读通道照样读生产源。
+    判定统一走 mup_paths.copy_vault_verdict()（三态），认不出即 UNKNOWN 由调用方拒。
     """
     try:
-        import mup_paths  # 复用既有解析链（env → ini → 盘符探测），不缓存
-        base = mup_paths.vault_root(None) or mup_paths.newest_local(mup_paths.data_root())
+        import mup_paths  # 复用唯一解析器，不缓存
+        base = mup_paths.production_vault_root()
         return Path(base) if base else None
-    except Exception:  # noqa: BLE001 — 解析失败按「无生产 vault」处理，不拦正常导出
+    except Exception:  # noqa: BLE001 — 解析失败按「认不出」处理（调用方 fail-closed）
         return None
 
 
@@ -2900,21 +2906,30 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
     rollback_entries: list[dict] = []
     # P3-9（2026-11-08 复审）：--vault-root 的帮助文案写着「不得指向生产 vault」，但
     # 此前只有 weather 的写通道有同款守卫（mup_weather_import 内），export 只读通道
-    # 无任何代码兜——副本 vault 场景会把「读错源」静默落到生产 vault。与 weather 同款
-    # resolve 后比对；命中即 fail-closed 拒跑本步（dry-run 同拒），确需只读导出时
-    # 显式给 --allow-production-vault-readonly。
+    # 无任何代码兜——副本 vault 场景会把「读错源」静默落到生产 vault。
+    # 2026-11-17：判定收口到 mup_paths.copy_vault_verdict（三态）。旧写法
+    # `same = bool(prod_root) and ...` 把「认不出生产参照」当成「不是生产 vault」，
+    # 客户端正指着生产 vault 时守卫失效。export 是**只读**通道，这里不用
+    # mw.copy_vault_guard（那个对生产库直接放行，是写者口径）：生产库导出本来就要读
+    # 生产 vault，本守卫管的是「声明了副本却指到生产源」。
     if vault_root and not allow_production_vault_readonly:
-        prod_root = _production_vault_root()
-        try:
-            same = bool(prod_root) and Path(vault_root).resolve() == prod_root.resolve()
-        except OSError:  # pragma: no cover — 路径非法/盘不可达，按「不是生产 vault」放行
-            same = False
-        if same:
+        import mup_paths
+        verdict, detail = mup_paths.copy_vault_verdict(
+            vault_root, _production_vault_root())
+        if verdict == mup_paths.VERDICT_IS_PROD:
             step["status"] = "failed"
             step["reason"] = (
                 "--vault-root={!r} 指向生产 vault（{}）：export 通道拒绝读生产源；"
                 "如确需只读导出，请显式加 --allow-production-vault-readonly".format(
-                    vault_root, prod_root))
+                    vault_root, detail))
+            return rollback_entries
+        if verdict == mup_paths.VERDICT_UNKNOWN:
+            step["status"] = "failed"
+            step["reason"] = (
+                "--vault-root={!r} 无法确认不是生产 vault（客户端数据根 {}）："
+                "export 通道拒绝读生产源。请显式声明生产 vault：环境变量 "
+                "MUP_PROD_VAULT_ROOT=<生产 vault 根>；如确需只读导出生产源，"
+                "请显式加 --allow-production-vault-readonly".format(vault_root, detail))
             return rollback_entries
     for offset, row in enumerate(rows):
         order = call_index + offset + 1

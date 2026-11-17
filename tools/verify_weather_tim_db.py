@@ -50,13 +50,17 @@ WEATHER_NAME = "D4_WX_TIM"
 HEIGHT = 137.0
 
 
-def _prod_vault_root() -> Path:
-    """生产 Vault 根（只读解析源 .tim；不回退到任何写路径）。"""
+def _data_vault_root() -> Path:
+    """数据 Vault 根（只读解析源 .tim；不回退到任何写路径）。
+
+    用 mup_paths.data_vault_root()：要的是「真有 .tim 的那个 vault」，不是
+    production_vault_root()（那是守卫参照，会排除当前在用 vault）。
+    """
     import mup_paths
 
-    root = mup_paths.vault_root(None) or mup_paths.newest_local(mup_paths.data_root())
+    root = mup_paths.data_vault_root()
     if not root:
-        raise RuntimeError("无法解析生产 Vault 根")
+        raise RuntimeError("无法解析数据 Vault 根（可显式设置 MUP_PROD_VAULT_ROOT）")
     return Path(root)
 
 
@@ -97,7 +101,7 @@ def _write_book(path: Path, tim: Path) -> None:
 
 def main() -> int:
     print("=== Task D4 weather 真实 .tim 落库验证 ===")
-    vault = _prod_vault_root()
+    vault = _data_vault_root()
     tim = _pick_tim(vault)
     tim_bytes = tim.read_bytes()
     tim_md5 = hashlib.md5(tim_bytes).hexdigest().upper()
