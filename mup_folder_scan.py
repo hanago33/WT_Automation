@@ -25,6 +25,7 @@ from mup_excel_build import (
     BOOL_TRUE,
     SHEET_COLUMNS,
     _norm_header,
+    element_pcm_gap,
 )
 
 
@@ -390,13 +391,13 @@ def _validate_row(ctx: dict, sheet: str, row: dict, locator: str) -> None:
         if row.get("kind") == "result" and not row.get("allow-unverified-result-point"):
             _error(ctx, "MISSING_METADATA", "project.json",
                    "{}: kind=result requires allow-unverified-result-point=true".format(locator))
-        if row.get("pcm"):
-            if row.get("kind") == "result":
-                _error(ctx, "INVALID_VALUE", "project.json",
-                       "{}: kind=result cannot use pcm=true".format(locator))
-            elif "ground-elevation" not in row:
-                _error(ctx, "MISSING_METADATA", "project.json",
-                       "{}: pcm=true requires ground-elevation".format(locator))
+        pcm_gap = element_pcm_gap(row)
+        if pcm_gap == "result":
+            _error(ctx, "INVALID_VALUE", "project.json",
+                   "{}: kind=result cannot use pcm=true".format(locator))
+        elif pcm_gap == "missing-ground-elevation":
+            _error(ctx, "MISSING_METADATA", "project.json",
+                   "{}: pcm=true requires ground-elevation".format(locator))
 
 
 def _normalize_dict_keys(ctx: dict, raw: dict, locator: str,

@@ -741,12 +741,21 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 |---|---|---|
 | `weather.height` | 气象数据的**测量高度** | tim 风速通道表头 |
 | `element.z` | 测风点相对地表高度（= 轮毂高） | CFT信息.txt |
+| `element.ground-elevation` | 点位**地面高程**（绝对海拔），不是轮毂高 | 测风塔取 `CFT信息.txt` 的 `elev`；风机项目不给，留空 |
 | `synthesis.element-height` | 综合选用的**气象高度** | 同 `weather.height` |
 | `synthesis.height` | 单塔且无 `element-height` 时的兜底标量 | 本入口显式写参考塔测量高度 |
 
 前两者本应**一致**（不一致时 MUP 综合配置会提醒），不一致即告警要求核对。
 `synthesis.height` 的模板值是 80（示例数值，实际业务随项目变），本入口会覆盖成
 真实测量高度，避免删掉 `element-height` 后 80 静默顶上。
+
+`element.ground-elevation` 与 `element.z` 是**两个概念**：PCM 点的绝对高度 =
+地面高程 + 相对高度（`mup_pcm.build_element_points` 返回 `z = ground_z + h`），
+所以地面高程错多少，该元素所有 PCM 点就整体偏多少。JWD 坐标文件只有
+name/x/y/轮毂高，**项目没有机位点海拔来源**；本入口对风机行显式清空
+`ground-elevation` 与 `pcm`（不让模板样例第 2 行的 `50`/`true` 冒充本项目实测），
+并在 `missing` 里提示「运行前逐台填写」。零综合首种子要走 PCM 键源时，
+必须在工作簿里补齐风机地面高程并把 `pcm` 置 true。
 
 ### 其他坑
 

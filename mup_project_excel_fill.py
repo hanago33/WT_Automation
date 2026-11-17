@@ -487,14 +487,24 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             elev = mast_elevs.get(name)
             if elev is not None:
                 row["ground-elevation"] = elev
+        else:
+            # 风机地面高程项目不给（JWD 坐标文件只有 name/x/y/轮毂高）。显式清空，
+            # 不让模板样例第 2 行的默认值冒充本项目实测值；pcm 随之关闭——模板里
+            # 那一格是 true，留着就会让 validate_tables 因「pcm=true 缺地面高程」
+            # 整表拒绝，或者更糟：带着一个编出来的高程去写 PCM 点。
+            row["ground-elevation"] = None
+            row["pcm"] = None
         rows["element"].append(row)
     if points and not any(_text(item.get("category")).upper() != "CFT" for item in points):
         missing.append("机位点：坐标文件里没有 JWD（风机）行，元素表只有测风点")
 
-    # 风机元素的地面高程没有来源（项目只给测风塔海拔）：模板默认值不是本项目的实测值。
+    # 风机元素的地面高程项目不给（JWD 坐标文件只有 name/x/y/轮毂高），而
+    # ground-elevation 与 z（轮毂高）是两个概念：PCM 点的绝对高度 = 地面高程 + 相对高度。
+    # 编一个值比缺值更糟，所以这里走 missing（非致命），由工程师在运行前补。
     if any(row["kind"] == "turbine" for row in rows["element"]):
-        warnings.append("风机元素 ground-elevation 沿用模板默认值（项目未给机位点高程）；"
-                        "element.pcm=true 时请运行前核对")
+        missing.append("机位点地面高程：项目文件夹没有风机海拔来源（JWD 坐标文件只有 "
+                       "name/x/y 与轮毂高），element 表风机行的 ground-elevation 与 pcm "
+                       "已置空——零综合首种子（pcm 键源）需要运行前逐台填写地面高程")
 
     # --- mapping：角点式（nw/se） -------------------------------------------
     nw_x = _num(summary.get("domain_nw_x"))

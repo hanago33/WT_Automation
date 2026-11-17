@@ -286,8 +286,11 @@ class TestBuildRowsMapping(unittest.TestCase):
             self.assertEqual(row["site"], "SYNTH")
         # CFT 用本塔海拔；JWD 没有高程来源（不编造）
         self.assertEqual(rows[0]["ground-elevation"], 101.0)
-        self.assertNotIn("ground-elevation", rows[2])
-        self.assertTrue(any("ground-elevation" in text for text in self.warnings))
+        # 风机：显式清空 ground-elevation 与 pcm，不让模板样例的 50.0 / true 冒充本项目实测
+        for row in rows[2:]:
+            self.assertIsNone(row["ground-elevation"])
+            self.assertIsNone(row["pcm"])
+        self.assertTrue(any("机位点地面高程" in text for text in self.missing), self.missing)
 
     def test_mapping_row_corners(self):
         row = self.rows["mapping"][0]
