@@ -198,8 +198,25 @@ WHERE s.database_id > 4;   -- 排除 master/tempdb/model/msdb
 库里 `Files.Path` 存的是**相对路径**（`DATAFILES\TIMESERIES\<guid>.tim`），GUI 按自己的
 Vault 根去还原。自动化指到 A 目录、客户端指到 B 目录 ⇒ 库里行都在，GUI 打开对象报文件找不到。
 
-内网形态：Vault 在服务器侧（`D:\MUPSQLFTP`，约 64 万文件）。**推导**：自动化必须跑在
-能同时碰到 SQL 和 Vault 的那台机器上（调查说明里的「模式 B」），或者 Vault 以 UNC 暴露。
+内网形态：Vault 在服务器侧（`D:\MUPSQLFTP`，约 64 万文件），客户端以 **FTP 模式**
+（协议 FTP / 主机 `10.102.96.59` / 端口 21）访问，不是本地盘、也不是 UNC 直挂。
+
+**FTP 模式下「Vault 根」不是一个路径字符串，而是服务端账号的 Home 目录。** 内网实测
+`newftpuser` 被沙盒连接和两个生产连接共用，所以**绝不能改它的 Home**——那会把两个生产
+连接一起指到沙盒，生产数据反过来写进沙盒。正确做法是两把锁同时上：
+
+| 锁 | 管住谁 | 落点 |
+|---|---|---|
+| ① FTP 账号 Home 隔离 | `MUPSmartClient.exe` | 新建 `sandboxftp`，Home = `D:\MUPSQLFTP_sandbox`；不动 `newftpuser`/`ftpuser` |
+| ② 文件系统路径 + 三态守卫 | 自动化写者 | `MUP_VAULT_ROOT` = 沙盒目录（本地/UNC）；`MUP_PROD_VAULT_ROOT` = `D:\MUPSQLFTP` |
+
+**只做 ① 不够**：写者用 `Path(vault_root) / <相对路径>` 直接写文件系统
+（`mup_weather_import.py:1426/1518/1597`、`mup_terrain_import.py:1841/1908`），
+仓库里**没有 FTP 客户端**（全仓无 `ftplib` / `FtpWebRequest`）。所以自动化执行机必须能以
+**本地路径或 UNC** 看到沙盒 Vault；若只能 FTP 到达，写者无法工作，属硬阻塞。
+账号怎么建、需要什么权限、要回传什么，见
+[`内网MUP权限与副本库申请单_20261112.md`](../04-调研与对标/内网MUP权限与副本库申请单_20261112.md)
+§4.0–4.3。
 
 配套的写入保护：非生产库若配成**生产 Vault 根**，`mup_weather_import` 会直接
 `db_guard` 拒绝（"副本库需配对副本 vault"）。这是故意的，别用 `--force` 之类的思路绕过。
