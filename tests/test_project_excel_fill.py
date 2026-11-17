@@ -286,11 +286,28 @@ class TestBuildRowsMapping(unittest.TestCase):
             self.assertEqual(row["site"], "SYNTH")
         # CFT 用本塔海拔；JWD 没有高程来源（不编造）
         self.assertEqual(rows[0]["ground-elevation"], 101.0)
+        self.assertEqual(rows[1]["ground-elevation"], 98.0)
         # 风机：显式清空 ground-elevation 与 pcm，不让模板样例的 50.0 / true 冒充本项目实测
         for row in rows[2:]:
             self.assertIsNone(row["ground-elevation"])
             self.assertIsNone(row["pcm"])
+        # 测风塔同样不声明 pcm：模板第 2 行是 true，静默继承就会带着「只有塔有高程」
+        # 的半套声明去碰 PCM 键源（风机行必然缺高程，凑不出完整键源）。
+        for row in rows[:2]:
+            self.assertIsNone(row["pcm"])
         self.assertTrue(any("机位点地面高程" in text for text in self.missing), self.missing)
+
+    def test_mast_without_cft_elevation_clears_both_fields(self):
+        """CFT信息.txt 的 elev 为空时，测风塔行不能吃模板的 50.0 / pcm=true。"""
+        summary = _summary()
+        for mast in summary["masts"]:
+            mast["elevation"] = ""
+        rows, _warnings, missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        for row in rows["element"]:
+            self.assertIsNone(row["ground-elevation"], row)
+            self.assertIsNone(row["pcm"], row)
+        self.assertTrue(any("测风塔地面高程" in text and "M1" in text for text in missing), missing)
 
     def test_mapping_row_corners(self):
         row = self.rows["mapping"][0]
@@ -571,6 +588,35 @@ class TestWorkbookLayout(unittest.TestCase):
         self.assertEqual(fill._display_width("abc"), 3)
         self.assertEqual(fill._display_width("中"), 2)
         self.assertEqual(fill._display_width(""), 0)
+
+    def test_written_element_cells_never_inherit_template_elevation(self):
+        """缺陷只在落盘后可见：_write_workbook 用 merged=dict(defaults) 补键。
+
+        所以断言必须读回磁盘上的工作簿，不能只看 build_rows 的 dict——
+        行里缺 ground-elevation / pcm 时，模板第 2 行的 50.0 / true 会灌进来。
+        """
+        import openpyxl
+        summary = _summary()
+        for mast in summary["masts"]:
+            mast["elevation"] = ""
+        rows, warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        target = Path(tempfile.mkdtemp(prefix="excel_chain_pcm_")) / "pcm.xlsx"
+        self.addCleanup(shutil.rmtree, str(target.parent), True)
+        fill._write_workbook(fill.DEFAULT_TEMPLATE, target, rows, warnings)
+        book = openpyxl.load_workbook(target, read_only=True)
+        self.addCleanup(book.close)
+        ws = book["element"]
+        header = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
+        col_kind = header.index("kind")
+        col_ge = header.index("ground-elevation")
+        col_pcm = header.index("pcm")
+        seen = []
+        for values in ws.iter_rows(min_row=2, values_only=True):
+            seen.append(values[col_kind])
+            self.assertIsNone(values[col_ge], "{} 行继承了模板 ground-elevation".format(values[col_kind]))
+            self.assertIsNone(values[col_pcm], "{} 行继承了模板 pcm".format(values[col_kind]))
+        self.assertEqual(sorted(seen), ["mast", "mast", "turbine", "turbine"])
 
 
 class TestLauncherHelpers(unittest.TestCase):

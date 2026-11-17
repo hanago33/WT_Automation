@@ -752,10 +752,15 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 `element.ground-elevation` 与 `element.z` 是**两个概念**：PCM 点的绝对高度 =
 地面高程 + 相对高度（`mup_pcm.build_element_points` 返回 `z = ground_z + h`），
 所以地面高程错多少，该元素所有 PCM 点就整体偏多少。JWD 坐标文件只有
-name/x/y/轮毂高，**项目没有机位点海拔来源**；本入口对风机行显式清空
-`ground-elevation` 与 `pcm`（不让模板样例第 2 行的 `50`/`true` 冒充本项目实测），
-并在 `missing` 里提示「运行前逐台填写」。零综合首种子要走 PCM 键源时，
-必须在工作簿里补齐风机地面高程并把 `pcm` 置 true。
+name/x/y/轮毂高，**项目没有机位点海拔来源**；测风塔取 `CFT信息.txt` 的 `elev`
+（该栏也可能是空的）。本入口**逐行显式写 `pcm=None`**，不靠模板第 2 行兜底：
+模板那一格是 `true`，而 `_write_workbook` 用 `merged = dict(defaults)` 补键，
+行里不写就会静默继承——带着 `pcm=true` 却缺 `ground-elevation` 会被
+`validate_tables` 整表拒绝，更糟的是带着编出来的 `50` 去写 PCM 点。
+缺高程时同时在 `missing` 里点名（风机整批、测风塔按塔名），非致命。
+零综合首种子要走 PCM 键源时，必须在工作簿里补齐**全站** mast/turbine 的
+地面高程并把 `pcm` 置 true（只有部分元素声明凑不出完整键源，
+`_downgrade_seed_pcm_blocking` 会保持 blocking）。
 
 ### 其他坑
 

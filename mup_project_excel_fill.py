@@ -483,17 +483,18 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             errors.append("元素点 {} 缺高度（z）：测风塔轮毂高与坐标文件第 4 列都为空".format(name))
             continue
         row = {"kind": kind, "label": name, "x": x, "y": y, "z": z, "site": site_name}
+        # 地面高程两路来源，pcm 一律由本入口显式决定（不靠模板第 2 行兜底）：
+        #   · 测风塔：CFT信息.txt 的 elev，有就填；
+        #   · 风机：项目文件夹没有海拔来源（JWD 坐标文件只有 name/x/y/轮毂高）。
+        # 两路都**不声明 pcm**：模板那一格是 true，静默继承会让 validate_tables 因
+        # 「pcm=true 缺地面高程」整表拒绝，或者更糟——带着编出来的高程去写 PCM 点。
+        # 而且 PCM 键源要求全站 mast/turbine 齐备，风机行必然缺高程，
+        # 只有测风塔声明 pcm 也凑不出完整键源，不如一致留空由工程师显式开启。
         if kind == "mast":
-            elev = mast_elevs.get(name)
-            if elev is not None:
-                row["ground-elevation"] = elev
+            row["ground-elevation"] = mast_elevs.get(name)
         else:
-            # 风机地面高程项目不给（JWD 坐标文件只有 name/x/y/轮毂高）。显式清空，
-            # 不让模板样例第 2 行的默认值冒充本项目实测值；pcm 随之关闭——模板里
-            # 那一格是 true，留着就会让 validate_tables 因「pcm=true 缺地面高程」
-            # 整表拒绝，或者更糟：带着一个编出来的高程去写 PCM 点。
             row["ground-elevation"] = None
-            row["pcm"] = None
+        row["pcm"] = None
         rows["element"].append(row)
     if points and not any(_text(item.get("category")).upper() != "CFT" for item in points):
         missing.append("机位点：坐标文件里没有 JWD（风机）行，元素表只有测风点")
@@ -505,6 +506,12 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         missing.append("机位点地面高程：项目文件夹没有风机海拔来源（JWD 坐标文件只有 "
                        "name/x/y 与轮毂高），element 表风机行的 ground-elevation 与 pcm "
                        "已置空——零综合首种子（pcm 键源）需要运行前逐台填写地面高程")
+    no_elev_masts = [row["label"] for row in rows["element"]
+                     if row["kind"] == "mast" and row.get("ground-elevation") is None]
+    if no_elev_masts:
+        missing.append("测风塔地面高程：CFT信息.txt 的 elev 为空（{}），element 表对应行的 "
+                       "ground-elevation 与 pcm 已置空——零综合首种子（pcm 键源）需要运行前"
+                       "填写地面高程".format("、".join(no_elev_masts)))
 
     # --- mapping：角点式（nw/se） -------------------------------------------
     nw_x = _num(summary.get("domain_nw_x"))
