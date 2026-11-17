@@ -23,6 +23,10 @@ CASE_ID = "3fda28d9-ba92-4aec-b7cf-a099350aed3a"
 CONF_ID = "33d4c0cd-4ba7-4d2d-9150-8100aceb4af8"
 DEMO_ID = "323235aa-bc89-45cd-9c3a-6757e3a1f469"
 DEMO_CASE_ID = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+SITE_202608_ID = "6c2a6d1e-2b7f-4e0a-9c25-1a4b6f0d7e33"
+# 生产副本库 202608_Test 的绘图框（excel_chain_20261115_232903/mapping-9）
+CHAIN_QUAD = dict(nw_x=43539346.7, nw_y=5158585.4, se_x=43566546.7, se_y=5131385.4,
+                  height=125.0, step=100.0)
 # 生产 test 站 Mapping(1) 金样（2026-11-04 侦察实测）
 GOLDEN = dict(nw_x=43538274.0, nw_y=5160116.0, se_x=43569974.0, se_y=5130516.0,
               height=125.0, step=100.0)
@@ -41,6 +45,10 @@ def rows_for(sql: str) -> list:
         # 站点定位：mock 按查询里的站点名/Id 回对应的行（几何不同，闸门也不同）
         if "DEMO" in sql:
             return [[DEMO_ID, "DEMO", "38560818.0", "3164215.0", "8000.0", "607"]]
+        if "202608_Test" in sql:
+            # 生产副本库实测：Sites 中心 = DEM 包围盒中心，绘图框中心比它偏 ~2180 m
+            return [[SITE_202608_ID, "202608_Test", "43550906.17029979",
+                     "5144221.16993208", "19237.0", "725"]]
         return [[SITE_ID, "test", "43554124.0", "5145316.0", "22185.537", "725"]]
     if "FROM dbo.Cases" in sql:
         return [[DEMO_CASE_ID]] if "DEMO" in sql else [[CASE_ID]]
@@ -160,6 +168,50 @@ class TestGates(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertTrue(any("合理性闸门" in res.message or "坐标系" in i.message
                             for i in res.issues), res.message)
+
+    def test_quad_outside_site_radius_rejected(self):
+        """202608_Test 实测形状：四角都在，但最远角超 R 1998.8 m。
+
+        该站 Sites 中心取自 DEM 包围盒中心，与绘图框中心差 ~2180 m；
+        旧闸门 radius×3=57.7 km 完全放行，新规则按 GUI 的「正方形外接圆」判。
+        """
+        _, res = build(make_spec(site="202608_Test", **CHAIN_QUAD))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        issue = [i for i in res.issues if "超出站点计算域" in i.message]
+        self.assertTrue(issue, res.message)
+        detail = issue[0].detail
+        self.assertAlmostEqual(detail["radius_m"], 19237.0, places=6)
+        self.assertAlmostEqual(detail["max_corner_m"], 21235.77, delta=0.5)
+        self.assertAlmostEqual(detail["over_m"], 1998.77, delta=0.5)
+        self.assertEqual(len(detail["corners"]), 4)
+
+    def test_quad_inside_site_radius_passes(self):
+        """两条生产金样都必须过：test 最远角 21685.5 / R 22185.5，DEMO 7637.8 / R 8000。"""
+        _, res = build()
+        self.assertTrue(res.ok, res.message)
+        spec = make_spec(site="DEMO", nw_x=38555118.0, nw_y=3168059.0,
+                         se_x=38567418.0, se_y=3161959.0, height=80.0)
+        self.assertLessEqual(spec.max_corner_distance(38560818.0, 3164215.0), 8000.0)
+
+    def test_radius_rounding_within_one_metre_tolerated(self):
+        """site_import 把 R 取整到米，四角可能差零点几米 —— 1 m 容差不拦。"""
+        # test 站 R 取整 22185（真值 22185.537），角点 21685.5 仍在内
+        issues = make_spec().sanity_issues(43554124.0, 5145316.0, 22185.0)
+        self.assertEqual(issues, [])
+        # 半径正好卡在角点距离上（21685.54）也放行
+        issues = make_spec().sanity_issues(43554124.0, 5145316.0, 21685.5)
+        self.assertEqual(issues, [])
+
+    def test_zero_radius_falls_back_to_coarse_offset_gate(self):
+        """Radius 缺失时不能静默放行：粗粒度中心偏移仍然生效。"""
+        issues = make_spec(nw_x=43000000.0, nw_y=5200000.0,
+                           se_x=43010000.0, se_y=5190000.0).sanity_issues(
+            43554124.0, 5145316.0, 0.0)
+        self.assertTrue(issues, "Radius=0 时必须退回粗粒度闸门")
+        self.assertIn("坐标系", issues[0].message)
+        # 同中心的小框在 Radius=0 下放行（旧行为保留）
+        self.assertEqual(make_spec().sanity_issues(43554124.0, 5145316.0, 0.0), [])
 
     def test_height_outside_0_9000_rejected(self):
         _, res = build(make_spec(height=9500.0))
