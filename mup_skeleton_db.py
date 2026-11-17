@@ -273,7 +273,13 @@ def plan(db: str) -> Plan:
     规则：
       1. 整表清空 = 外键闭包 − 混合表 − KEEP_TABLES；
       2. 闭包里出现 KEEP_TABLES 的表 ⇒ 分类漂移，直接拒绝（不猜谁对）；
-      3. 既不在闭包也不在保留集的表 ⇒ 未分类，原样保留并报出来（fail-closed）。
+      3. 既不在闭包也不在保留集的表 ⇒ 未分类，原样保留并报出来（fail-closed）；
+      4. 一张保留表都没有 ⇒ 目标库没有 MUP schema，直接拒绝。
+
+    第 4 条是这个工具最容易踩的边界：它只清数据、**不建表**，MUP 客户端也不会给
+    空库建 schema。若放过去，`clear` / `mixed` 都是空集，报错会退化成
+    「清空集合为空，拒绝生成 SQL」——看起来像内部 bug，实际是库建错了。
+    在规划阶段就失败，才能把「拿空库来」这件事说清楚。
     """
     all_tables = user_tables(db)
     all_set = set(all_tables)
@@ -292,6 +298,15 @@ def plan(db: str) -> Plan:
     mixed = {t: ROW_CLEAR_WHERE[t] for t in MIXED_TABLES if t in all_set}
     keep = sorted(keep_set & all_set)
     missing_keep = sorted(keep_set - all_set)
+
+    if not keep:
+        raise RuntimeError(
+            "目标库 %s 没有 MUP schema：%d 张保留表一张都不存在（用户表共 %d 张）。\n"
+            "本工具只清用户数据、**不建表**；MUP 客户端也不会给空库建 schema。\n"
+            "请让 DBA 用 RESTORE 建出带 schema 的副本库，或改走 --clone / --backup-dir。\n"
+            "这不是权限问题，也不是参数写错。"
+            % (db, len(keep_set), len(all_tables)))
+
     unclassified = sorted(all_set - closure - keep_set - mixed_set)
 
     counted = row_counts(db, all_tables)

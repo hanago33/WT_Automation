@@ -124,6 +124,29 @@ class TestPlan(unittest.TestCase):
             p = skel.plan("X_sandbox")
         self.assertEqual(p.missing_keep, ["Parameters"])
 
+    def test_schema_less_db_is_refused_with_actionable_reason(self):
+        """空库（0 张用户表）必须在规划阶段就说清「本工具不建表」。
+
+        旧行为：plan() 返回 clear=[]/mixed={}，一直走到 build_clear_sql 才抛
+        「清空集合为空，拒绝生成 SQL」，读起来像内部 bug。内网 DBA 若真建了个空库，
+        这条错误会把人引向错误的方向（怀疑权限、怀疑参数）。
+        """
+        with patch.object(skel, "_rows", _fake_rows([], [])):
+            with self.assertRaises(RuntimeError) as ctx:
+                skel.plan("X_sandbox")
+        msg = str(ctx.exception)
+        self.assertIn("没有 MUP schema", msg)
+        self.assertIn("不建表", msg)
+        self.assertIn("RESTORE", msg)
+
+    def test_db_with_only_user_tables_but_no_keep_set_is_refused(self):
+        """不是空库、但没有任何保留表的库同样拒绝：结构不对，清也白清。"""
+        with patch.object(skel, "_rows",
+                          _fake_rows(["Sites", "Cases"], [("Cases", "Sites")])):
+            with self.assertRaises(RuntimeError) as ctx:
+                skel.plan("X_sandbox")
+        self.assertIn("没有 MUP schema", str(ctx.exception))
+
     def test_classification_drift_is_refused(self):
         """保留集里的表若进了外键闭包 ⇒ 拒绝继续，不自动选边。"""
         tables = self._tables()
