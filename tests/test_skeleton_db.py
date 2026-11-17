@@ -68,6 +68,18 @@ class TestKeepSetConstants(unittest.TestCase):
         self.assertIn("ESA2020", skel.ROW_CLEAR_WHERE["Files"] + " ESA2020")
         self.assertIn("WORDTEMPLATE", skel.ROW_CLEAR_WHERE["Files"])
 
+    def test_files_predicate_does_not_leave_null_path_rows(self):
+        """`Path` 可空：`NOT (Path LIKE ...)` 对 NULL 是 UNKNOWN，
+        这些行既不会被 DELETE 也不会被 --verify 数出来，会静默留在库里。"""
+        where = skel.ROW_CLEAR_WHERE["Files"]
+        self.assertIn("Path IS NULL OR", where)
+        self.assertTrue(skel.seed_where(where).startswith("NOT (Path IS NULL OR"))
+
+    def test_seed_predicate_is_exact_complement(self):
+        """种子判据 = 删除判据的补集，否则「留下」和「搬入」是两个不同集合。"""
+        for table, where in skel.ROW_CLEAR_WHERE.items():
+            self.assertEqual(skel.seed_where(where), "NOT (%s)" % where, table)
+
     def test_reference_snapshot_covers_exactly_the_keep_set(self):
         """参考快照只做提示用，但必须覆盖保留集，否则差异提示会漏表。"""
         self.assertEqual(set(skel.REFERENCE_SNAPSHOT_20261116), set(skel.KEEP_TABLES))
@@ -367,6 +379,111 @@ class TestBuildCopyDb(unittest.TestCase):
         self.assertEqual(skel.source_prod_db("B"), "B")
 
 
+class TestCloneRoute(unittest.TestCase):
+    """克隆路线：给几十 GB 的生产库用，不备份不还原，只搬保留表 + 种子行。"""
+
+    def test_clone_runs_in_source_context(self):
+        """DBCC CLONEDATABASE 必须在源库上下文执行：从 master 跑会报 Msg 615。"""
+        executed = []
+
+        def _exec(db, sql, timeout=3600):
+            executed.append((db, sql))
+            return True, "", ""
+
+        with patch.object(skel, "_rows", return_value=[["0"]]), \
+             patch.object(skel, "_exec", _exec):
+            skel.build_clone_db("X_sandbox", "MUPLocalDb")
+
+        self.assertEqual(len(executed), 2)
+        ctx, sql = executed[0]
+        self.assertEqual(ctx, "MUPLocalDb")
+        self.assertIn("DBCC CLONEDATABASE", sql)
+        self.assertIn("X_sandbox", sql)
+
+    def test_clone_is_made_writable_before_fill(self):
+        """DBCC CLONEDATABASE 的产物默认只读，不翻回可写则 fill 必报 Msg 3906。"""
+        executed = []
+
+        def _exec(db, sql, timeout=3600):
+            executed.append((db, sql))
+            return True, "", ""
+
+        with patch.object(skel, "_rows", return_value=[["0"]]), \
+             patch.object(skel, "_exec", _exec):
+            skel.build_clone_db("X_sandbox", "MUPLocalDb")
+
+        ctx, sql = executed[1]
+        self.assertEqual(ctx, "master")
+        self.assertIn("ALTER DATABASE", sql)
+        self.assertIn("SET READ_WRITE", sql)
+        self.assertIn("X_sandbox", sql)
+
+    def test_existing_clone_requires_replace_and_drops_first(self):
+        executed = []
+
+        def _exec(db, sql, timeout=3600):
+            executed.append((db, sql))
+            return True, "", ""
+
+        with patch.object(skel, "_rows", return_value=[["1"]]), \
+             patch.object(skel, "_exec", _exec):
+            with self.assertRaises(RuntimeError) as ctx:
+                skel.build_clone_db("X_sandbox", "MUPLocalDb")
+            self.assertIn("--replace", str(ctx.exception))
+            self.assertEqual(executed, [])   # 没批准就一个语句都不发
+
+            skel.build_clone_db("X_sandbox", "MUPLocalDb", replace=True)
+        self.assertIn("DROP DATABASE", executed[0][1])
+        self.assertIn("DBCC CLONEDATABASE", executed[1][1])
+
+    def _fill(self, identity_tables=()):
+        executed = []
+        rows = [[t, "Id"] for t in identity_tables]
+
+        def _rows(db, sql, timeout=300):
+            return rows if "is_identity" in sql else []
+
+        def _exec(db, sql, timeout=3600):
+            executed.append(sql)
+            return True, "", ""
+
+        with patch.object(skel, "_rows", _rows), patch.object(skel, "_exec", _exec):
+            skel.fill_clone_db("X_sandbox", "MUPLocalDb")
+        return executed[0]
+
+    def test_fill_wraps_everything_in_one_transaction(self):
+        sql = self._fill()
+        self.assertIn("SET XACT_ABORT ON", sql)
+        self.assertEqual(sql.count("BEGIN TRANSACTION"), 1)
+        self.assertEqual(sql.count("COMMIT TRANSACTION"), 1)
+        self.assertLess(sql.index("BEGIN TRANSACTION"), sql.index("NOCHECK CONSTRAINT"))
+        self.assertLess(sql.index("NOCHECK CONSTRAINT"),
+                        sql.index("WITH CHECK CHECK CONSTRAINT"))
+
+    def test_fill_copies_all_keep_tables_and_only_seed_rows_of_mixed(self):
+        sql = self._fill()
+        for table in skel.KEEP_TABLES:
+            self.assertIn("INSERT INTO dbo.[%s] SELECT * FROM [MUPLocalDb].dbo.[%s];"
+                          % (table, table), sql)
+        # 混合表带种子判据，不是整表搬。
+        self.assertIn("WHERE NOT (Path IS NULL OR NOT (Path LIKE", sql)
+        self.assertIn("WHERE NOT (Discriminator <> N'MTDGeoDataOGC')", sql)
+
+    def test_fill_opens_identity_insert_only_when_needed(self):
+        self.assertNotIn("IDENTITY_INSERT", self._fill())
+        sql = self._fill(identity_tables=["Parameters"])
+        self.assertEqual(sql.count("SET IDENTITY_INSERT dbo.[Parameters] ON;"), 1)
+        self.assertEqual(sql.count("SET IDENTITY_INSERT dbo.[Parameters] OFF;"), 1)
+
+    def test_fill_failure_is_reported_as_rolled_back(self):
+        with patch.object(skel, "_rows", return_value=[]), \
+             patch.object(skel, "_exec", return_value=(False, "", "Msg 547 孤儿行")):
+            with self.assertRaises(RuntimeError) as ctx:
+                skel.fill_clone_db("X_sandbox", "MUPLocalDb")
+        self.assertIn("Msg 547", str(ctx.exception))
+        self.assertIn("回滚", str(ctx.exception))
+
+
 class TestMainExitCodes(unittest.TestCase):
     def test_prod_target_exits_2(self):
         self.assertEqual(skel.main(["--db", "MUPLocalDb"]), 2)
@@ -395,6 +512,10 @@ class TestMainExitCodes(unittest.TestCase):
              patch.object(skel, "REQUIRED_NON_EMPTY", ()):
             rc = skel.main(["--db", "X_sandbox", "--verify"])
         self.assertEqual(rc, 0)
+
+    def test_clone_and_backup_dir_are_mutually_exclusive(self):
+        rc = skel.main(["--db", "X_sandbox", "--clone", "--backup-dir", "D:\\bak"])
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

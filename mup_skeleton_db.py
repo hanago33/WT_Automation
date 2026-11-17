@@ -1,17 +1,31 @@
 # encoding: utf-8
 """骨架库（skeleton DB）构建与校验工具。
 
-把一个「从生产库 COPY_ONLY 还原出来的副本库」清成 MUP 可登录、全链可跑的**空站骨架**：
+把一个副本库清成 MUP 可登录、全链可跑的**空站骨架**。两条建库路线：
 
-    COPY_ONLY BACKUP → RESTORE WITH MOVE → 清用户数据（71 张整表 + 3 张按行）→ 自检
+    A. 还原路线（小库、本机）
+       COPY_ONLY BACKUP → RESTORE WITH MOVE → 清用户数据（71 张整表 + 3 张按行）→ 自检
+    B. 克隆路线（**几十 GB 的生产库**）
+       DBCC CLONEDATABASE（schema + 统计，零数据行）→ 只搬 26 张保留表 + 混合表种子行
+       → 清库 → 自检
 
-为什么必须「还原 + 清」而不是「建空库 + 建表」：
+两条路线的差别是「搬多少数据」：
+  - 还原路线搬整库（几十 GB ⇒ 要等量空闲磁盘 + 数小时备份还原）；
+  - 克隆路线只搬保留表：本机 842 行 + 种子行 59 行，跨库 `INSERT ... SELECT`
+    秒级完成，实际占用 15.4 MB，**与源库多大无关**。克隆库与源库的
+    100 表 / 2169 列 / 440 索引 / 158 外键 / 92 默认约束 / 9 用户 schema 逐项一致，
+    只有 auto_created 统计少 10 条（SQL 按需重建，不影响查询结果）。
+
+为什么不能「建空库 + 建表」：
   - MUP 客户端**不会**给空库建 schema（内网实测：空库 0 张表、0 条迁移历史，
     登录被 `IsUpToDate` 判为「数据库版本早于客户端版本」直接拒）；
   - 生产库 100 张用户表、0 视图 / 0 存储过程 / 0 触发器 / 0 非 dbo schema，
     没有任何可用的 DDL 生成入口；158 条外键也无法靠手写建表复现；
   - `__MigrationHistory` 的 93 行只影响**登录**（`IsUpToDate` 是纯 COUNT 比较，
     行内容不参与），且没有自动补行路径。
+  - 克隆路线必须显式补这一条：`DBCC CLONEDATABASE` 只复制 schema，不复制行，
+    克隆出来的 `__MigrationHistory` 是空的 ⇒ 登录会被拒。`fill_clone_db` 就是
+    为此存在的。
 
 分类（本机生产库 2026-11-16 实测，行数自洽 842 + 4741 + 274 = 5857）：
   - 26 张保留 = 登录硬门 + 计算参数 + 地形目录 + 机型字典 + 身份权限 + 空字典；
@@ -40,6 +54,9 @@
 
     # 从生产库备份还原出一个新副本库并清成骨架（物理文件落 --backup-dir）
     py -3.11 mup_skeleton_db.py --db MUPLocalDb_sandbox --backup-dir D:\\MUP_bak
+
+    # 生产库几十 GB：走克隆路线（不备份、不还原，只搬保留表）
+    py -3.11 mup_skeleton_db.py --db MUPLocalDb_sandbox --clone
 
     # 副本库已由 DBA 还原好：只清库，不做备份/还原
     py -3.11 mup_skeleton_db.py --db MUPDB_intranet_verify
@@ -116,7 +133,11 @@ ROW_CLEAR_WHERE = {
     # 随软件发行：DATA\ 下的纹理 / 3D 模型 / 粗糙度对应表（含 ESA2020.txt，
     # 粗糙度写者按 DisplayName 查它）、DATAFILES\WORDTEMPLATE\ 报告模板。
     # 清掉这 32 行 ⇒ roughness 步骤 input_invalid。
-    "Files": "NOT (Path LIKE N'DATA\\%' OR Path LIKE N'DATAFILES\\WORDTEMPLATE\\%')",
+    # `Path IS NULL OR` 不能省：Path 可空，而 NULL LIKE ... 是 UNKNOWN，
+    # `NOT (...)` 于是也是 UNKNOWN ⇒ 这些行既不会被 DELETE 也不会被 --verify
+    # 数出来，静默留在库里。把 NULL 显式归入「要删」，判定和删除才是同一个集合。
+    "Files": "Path IS NULL OR NOT (Path LIKE N'DATA\\%' "
+             "OR Path LIKE N'DATAFILES\\WORDTEMPLATE\\%')",
     # MTDGeoDataOGC = 官方地形目录（与 OgcStream 11 行一一对应）；MTDGeoDataFile = 用户 tif。
     # 清掉 OGC 行 ⇒ terrain 写后探针 missing + site --replace 被 ON DELETE NO_ACTION 拒。
     "GeoData": "Discriminator <> N'MTDGeoDataOGC'",
@@ -430,6 +451,123 @@ def build_copy_db(copy_db: str, prod_db: str, bak_dir: Path,
         copy_db, prod_db, len(logical))
 
 
+# ── 克隆路线（大库用）─────────────────────────────────────────────────────
+
+
+def seed_where(del_where: str) -> str:
+    """混合表的「种子行」判据 = 删除判据的补集。
+
+    注意 NULL：`NOT (Path IS NULL OR NOT (...))` 才是真正的补集，
+    直接把 `NOT (NOT (...))` 写出来会漏掉 NULL 行（NULL 三态）。
+    """
+    return "NOT (%s)" % del_where
+
+
+def build_clone_db(clone_db: str, prod_db: str, replace: bool = False) -> str:
+    """`DBCC CLONEDATABASE` 出纯 schema 空库，再只把保留表 + 种子行搬过去。
+
+    给**几十 GB 的生产库**用：备份/还原要把全部数据搬一遍，得等量空闲磁盘、耗时数
+    小时；克隆只搬 schema + 统计信息，再补 26 张保留表（本机 842 行）和 3 张混合表
+    的种子行（59 行）。**克隆库的大小只取决于这些保留行，与源库体积无关**。
+
+    为什么克隆之后还要搬数据：克隆库 `__MigrationHistory` 是空的，而 EF6
+    `IsUpToDate` 做纯 COUNT 比较 ⇒ 空表 = 落后 = 登录被拒。保留表本身也不只是
+    登录用：参数集空算不出 CFD、地形目录空挂不上地形、机型字典空选不了风机。
+
+    本机实测（SQL 2022 Express 16.0.1000.6）：克隆库与源库的
+    100 表 / 2169 列 / 440 索引 / 158 外键 / 92 默认约束 / 9 个用户 schema 逐项一致，
+    只有 auto_created 统计少 10 条（SQL 会按需重建，不影响查询结果）。
+
+    体积实测：刚建出的空克隆库 8 MB 数据 + 8 MB 日志 = 16 MB；搬完 901 行保留数据后
+    文件**分配**到 72 + 72 = 144 MB。这不是数据变大了——实际只占 15.4 MB（源库
+    29.5 MB），多出来的是 LocalDB 按 64 MB 步长自动增长的结果（8 MB 一次长到 72 MB）。
+    要点：**克隆库的体积只取决于保留行数，与源库多大无关**；几十 GB 的内网库克隆
+    出来同样是这个量级，而还原路线搬的是全部数据。判断体积看实际占用，别看分配值。
+
+    前提：源库上下文里能执行 `DBCC CLONEDATABASE`（本机 LocalDB 是 sysadmin；
+    内网需要服务账号有 dbcreator 或 sysadmin，按最小权限申请时写清这一条）。
+    """
+    exists = _rows("master", "SELECT CASE WHEN DB_ID(N'%s') IS NULL THEN 0 ELSE 1 END;"
+                   % clone_db.replace("'", "''"))
+    if exists and exists[0][0] == "1":
+        if not replace:
+            raise RuntimeError(
+                "目标库 %s 已存在；克隆不会覆盖已有库。确认要重建才加 --replace"
+                "（会先 DROP 掉它），或换一个唯一名" % clone_db)
+        ok, out, err = _exec(
+            "master", "ALTER DATABASE %s SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+                      "DROP DATABASE %s;" % (_q(clone_db), _q(clone_db)))
+        if not ok:
+            raise RuntimeError("DROP 旧克隆库 %s 失败: %s" % (clone_db, err or out))
+
+    # DBCC CLONEDATABASE 要在**源库上下文**里跑：从 master 上下文执行会报
+    # Msg 615 "Could not find database ID n"（本机实测，不是权限问题）。
+    ok, out, err = _exec(prod_db, "DBCC CLONEDATABASE (%s, %s);"
+                         % (_q(prod_db), _q(clone_db)))
+    if not ok:
+        raise RuntimeError("DBCC CLONEDATABASE 失败: %s" % (err or out))
+
+    # DBCC CLONEDATABASE 有意把产物设成只读（它本来只用来做 schema 对比），
+    # 而本工具要在克隆库上补写保留表与种子行，必须先翻回可写——不翻的话
+    # 后面 fill_clone_db 的任何写入都会报 Msg 3906 "database is read-only"。
+    # 本机实测：这一步会顺带把文件从 8 MB 预分配到 72 MB，属正常。
+    ok, out, err = _exec("master", "ALTER DATABASE %s SET READ_WRITE;"
+                         % _q(clone_db))
+    if not ok:
+        raise RuntimeError("克隆库 %s 改可写失败: %s" % (clone_db, err or out))
+    return "克隆库 %s 已从 %s 的 schema 建出（无数据行，已置为可写）" % (
+        clone_db, prod_db)
+
+
+def fill_clone_db(clone_db: str, prod_db: str) -> dict[str, int]:
+    """把保留表与混合表种子行从生产库搬进克隆库，返回 {表: 搬入行数}。
+
+    整批 + `XACT_ABORT ON` + 显式事务：先 `NOCHECK` 全部约束（保留表之间有 47 条
+    外键，插入顺序无法线性化），搬完 `WITH CHECK CHECK` 统一验一遍——有孤儿行就
+    整批回滚，不会留下「约束关着、数据半搬」的库。
+
+    本机实测：保留表里 0 个 identity / 0 个计算列 / 0 个触发器，所以
+    `INSERT ... SELECT *` 列序一致即可，不需要 `IDENTITY_INSERT` 或列名清单。
+    这里仍然先探测 identity 列并在有则开 `IDENTITY_INSERT`，避免换版本后静默错位。
+    """
+    tables = list(KEEP_TABLES) + list(MIXED_TABLES)
+    identity = _rows(clone_db, """
+        SELECT t.name, c.name FROM sys.tables t
+        JOIN sys.columns c ON c.object_id = t.object_id
+        WHERE c.is_identity = 1 AND t.name IN (%s)
+        ORDER BY t.name, c.column_id;""" % ", ".join("N'%s'" % t for t in tables))
+    identity_tables = {row[0] for row in identity}
+
+    lines = ["SET NOCOUNT ON;", "SET XACT_ABORT ON;", "BEGIN TRANSACTION;"]
+    for t in tables:
+        lines.append("ALTER TABLE dbo.%s NOCHECK CONSTRAINT ALL;" % _q(t))
+    # 克隆库本来就是空的，DELETE 只为让「对已有库重跑」也幂等。
+    for t in tables:
+        lines.append("DELETE FROM dbo.%s;" % _q(t))
+    for t in KEEP_TABLES:
+        if t in identity_tables:
+            lines.append("SET IDENTITY_INSERT dbo.%s ON;" % _q(t))
+        lines.append("INSERT INTO dbo.%s SELECT * FROM [%s].dbo.%s;"
+                     % (_q(t), prod_db, _q(t)))
+        if t in identity_tables:
+            lines.append("SET IDENTITY_INSERT dbo.%s OFF;" % _q(t))
+    for t, where in sorted(ROW_CLEAR_WHERE.items()):
+        if t in identity_tables:
+            lines.append("SET IDENTITY_INSERT dbo.%s ON;" % _q(t))
+        lines.append("INSERT INTO dbo.%s SELECT * FROM [%s].dbo.%s WHERE %s;"
+                     % (_q(t), prod_db, _q(t), seed_where(where)))
+        if t in identity_tables:
+            lines.append("SET IDENTITY_INSERT dbo.%s OFF;" % _q(t))
+    for t in tables:
+        lines.append("ALTER TABLE dbo.%s WITH CHECK CHECK CONSTRAINT ALL;" % _q(t))
+    lines.append("COMMIT TRANSACTION;")
+
+    ok, out, err = _exec(clone_db, "\n".join(lines))
+    if not ok:
+        raise RuntimeError("搬运保留表失败（整批已回滚）: %s" % (err or out))
+    return row_counts(clone_db, tables)
+
+
 # ── 校验 ──────────────────────────────────────────────────────────────────
 
 
@@ -543,8 +681,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help="同时做 COPY_ONLY 备份+还原时，副本库物理文件的落地目录（服务器可见路径）")
     p.add_argument("--prod-db", default=None,
                    help="备份源生产库（缺省取唯一的 MUP_PROD_DBS 成员）")
+    p.add_argument("--clone", action="store_true",
+                   help="走克隆路线（DBCC CLONEDATABASE + 只搬保留表）：给几十 GB 的"
+                        "生产库用，不需要等量空闲磁盘、不用等几小时备份")
     p.add_argument("--replace", action="store_true",
-                   help="允许 RESTORE 覆盖已存在的副本库")
+                   help="允许覆盖已存在的目标库（RESTORE 整库覆盖 / 克隆前 DROP）")
     p.add_argument("--dry-run", action="store_true",
                    help="只打印将清的表和行数，不写库")
     p.add_argument("--verify", action="store_true",
@@ -586,7 +727,30 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     report: dict = {"db": args.db, "dry_run": bool(args.dry_run)}
 
-    if args.backup_dir:
+    if args.clone and args.backup_dir:
+        print("[FAIL] --clone 与 --backup-dir 是两条互斥路线，只能选一条")
+        return 2
+
+    if args.clone:
+        if args.dry_run:
+            print("[dry-run] 将执行：DBCC CLONEDATABASE（schema only）→ "
+                  "搬 26 张保留表 + 3 张混合表的种子行 → 清库 → 自检")
+        else:
+            try:
+                prod = source_prod_db(args.prod_db)
+                if mup_sql.is_prod_db(args.db) or args.db.lower() == prod.lower():
+                    print("[FAIL] 目标库与生产库同名: %s" % args.db)
+                    return 2
+                print(build_clone_db(args.db, prod, replace=args.replace))
+                filled = fill_clone_db(args.db, prod)
+                report["clone_rows"] = {k: v for k, v in sorted(filled.items()) if v}
+                print("已搬入 %d 张表 / %d 行（保留表 + 混合表种子行）"
+                      % (len(filled), sum(filled.values())))
+            except Exception as exc:  # noqa: BLE001
+                print("[FAIL] 克隆路线失败: %s" % exc)
+                return 3
+
+    elif args.backup_dir:
         if args.dry_run:
             print("[dry-run] 将执行：COPY_ONLY 备份 → RESTORE WITH MOVE → 清库")
         else:
