@@ -26,7 +26,7 @@
 | 3 | 沙箱库**带着完整 MUP schema** 到场（本工具不建表） | 空库 ⇒ `plan()` 直接拒绝，登录也会被 `IsUpToDate` 拦 | 建库步骤 |
 | 4 | 沙箱库的 `__MigrationHistory` **非空**（行数与客户端版本对应） | 客户端登录被 `IsUpToDate` 判为「数据库版本落后」直接拒 | 建库步骤 |
 | 5 | 客户端 `user.config` 指向沙箱库（**服务器地址、认证方式也要对**） | 登录后进的还是生产库，或连不上 | 切库步骤 |
-| 6 | 沙箱库配套的 **Vault 目录**与库同源 | 库里行都在，GUI 打开对象报文件找不到 | 建库步骤 |
+| 6 | 沙箱库配套的 **Vault 目录**与库同源（Vault 根在 `user.config` 的 `<SharedFolder>`，**切库工具改不了**，要 GUI 单独改） | 库里行都在，GUI 打开对象报文件找不到；或写者把测试文件写进生产 Vault | 换根步骤，见 [Vault 换根说明](./内网MUP沙箱库Vault换根说明_20261117.md) |
 
 第 1、2 条只能问 DBA；第 3–6 条本仓库工具能覆盖或校验。
 
@@ -203,6 +203,12 @@ Vault 根去还原。自动化指到 A 目录、客户端指到 B 目录 ⇒ 库
 
 配套的写入保护：非生产库若配成**生产 Vault 根**，`mup_weather_import` 会直接
 `db_guard` 拒绝（"副本库需配对副本 vault"）。这是故意的，别用 `--force` 之类的思路绕过。
+
+判定是**三态**的（`mup_paths.copy_vault_verdict()`）：`ok` 放行、`is_prod` 拒绝、
+`unknown` **也拒绝**。「认不出生产 Vault」不再当成「没有生产 Vault」放行。内网沙盒
+Vault 全新、没有项目产物时，只有显式设 `MUP_PROD_VAULT_ROOT` 才能通过——
+**换根的具体操作、播种判据与这个变量的设置见**
+[`内网MUP沙箱库Vault换根说明_20261117.md`](./内网MUP沙箱库Vault换根说明_20261117.md)。
 
 ### R6（中）内网可能没有 `sqlcmd`
 
@@ -462,7 +468,8 @@ py -3.11 mup_switch_db.py MUPDB_intranet_verify        # 备份 -> 关 MUP -> �
 | `MUP_SQL_PASSWORD_FILE` | 密码文件（首行即密码，UTF-8） | 未设 | ACL 仅服务账号可读；**不进 argv、不进日志** |
 | `MUP_SQL_BACKEND` | `sqlcmd`（默认）/ `dotnet` | `sqlcmd` | 非法值直接报错，不静默回退；空白值视为未设 |
 | `MUP_SQLCMD` | sqlcmd 可执行文件路径 | 自动发现 | 显式设置但文件不存在 ⇒ 报错（fail-closed） |
-| `MUP_VAULT_ROOT` / `MUP_DATA_DIR` | Vault 根 | ini `[data] path` → 盘符探测 → 默认目录 | 可给 base 根或 `local_*` 目录 |
+| `MUP_VAULT_ROOT` / `MUP_DATA_DIR` | Vault 根（**读写**落点） | ini `[data] path` → 盘符探测 → 默认目录 | 可给 base 根或 `local_*` 目录；内网**必设**为沙盒 |
+| `MUP_PROD_VAULT_ROOT` | 生产 Vault 根，**仅用于比对** | 未设 ⇒ 走「有项目产物」启发式，认不出即拒 | 内网**必设**为生产 Vault。**不要填沙盒**——填成沙盒守卫永远判通过 |
 | `MUP_PASSWORD` | MUP 客户端登录密码 | 无 | 只从环境读，不写盘、不打印 |
 
 写库白名单（`mup_weather_import.apply_ok()`）：目标库名必须以 `_verify` / `_test` /
@@ -530,7 +537,7 @@ py -3.11 mup_switch_db.py MUPDB_intranet_verify        # 备份 -> 关 MUP -> �
 | 内网服务账号能否跑 `DBCC CLONEDATABASE`（R2） | 未知，需 DBA 授权 |
 | 内网副本库账号是否被授予 `ALTER`（**只有做阶段 1b 才需要**） | **未知，且与申请单「不授 `db_owner`」冲突**，见阶段 1b |
 | `IsLocal` / `AccessType` / `Server` / `ConnectionMode` / `Timeout` 的正确取值（R4） | **全仓无文档**，需测试机实测 |
-| 内网 Vault 形态是否 `local_*` 工作区（R5） | 需 P8 探测确认 |
+| 内网 Vault 形态是否 `local_*` 工作区（R5） | 需 P8 探测确认；本地只观测到「`<SharedFolder>` 是 base 根、`local_*` 在其下」，未观测到客户端创建那一刻。换根后按 [Vault 换根说明](./内网MUP沙箱库Vault换根说明_20261117.md) §7 第 2 条回传实际形态 |
 | `MUP_SQL_BACKEND=dotnet` 在内网服务器上的完整链路 | 2026-11-12 只验证了单条连接，未跑全链 |
 | 内网生产库实际行数（保留表） | 每天都在变，`--verify` 只用相对断言 |
 | GUI 登录 + 完整站点操作 | 需要狗（HASP），pilot 阶段不做 |

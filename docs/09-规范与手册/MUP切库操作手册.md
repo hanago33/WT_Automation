@@ -56,6 +56,9 @@ python mup_switch_db.py --restore user.config.bak_20261111_133000 --no-login
 5. **密码**：只从环境变量 `MUP_PASSWORD` 读，不写盘、不打印、不进命令行历史。
 6. **切库 ≠ 授权写库**：`mup_excel_build --apply` 仍只接受 `*_verify/_test/_sandbox`
    副本库；切到生产库后写工具会硬拒，这是故意的。
+7. **切库 ≠ 换 Vault 根**：本工具只改 `<Database>`，`<SharedFolder>`（Vault 根）一个
+   字节都不动。切到副本库后如果 Vault 根仍指着生产 Vault，写者会把文件写进生产 Vault。
+   换根要 GUI 操作，见 [`内网MUP沙箱库Vault换根说明_20261117.md`](./内网MUP沙箱库Vault换根说明_20261117.md)。
 
 ## 内网给员工开独立库
 
@@ -93,6 +96,8 @@ python mup_switch_db.py --restore user.config.bak_20261111_133000 --no-login
 | `启动/登录失败` | 配置已切换且留有备份；确认 `MUP_PASSWORD` 已设置，然后手工启动或重跑 `--no-restart` 前的步骤。原因带异常类型名（如 `RuntimeError`）：这些 UIA 异常 `str()` 为空，类型名是兜底 |
 | `[INFO] 登录页控件尚未可操作，等待重试` | **不是失败**：冷启动时登录页控件还没翻成可见/可操作，工具在 deadline 内重试。后面出现 `[OK]` 或退出码 0 即为成功 |
 | 登录后进的不是目标库 | 本工具只改 `<Database>`，不改 `<Server>` / `<ConnectionMode>`。内网连服务器实例见 [`内网MUP沙箱库操作与风险.md`](./内网MUP沙箱库操作与风险.md) 的 R4 |
+| 库切对了，但打开对象报文件找不到 | Vault 根没跟着换。Vault 根在 `<SharedFolder>`（**本工具不碰**），见 [`内网MUP沙箱库Vault换根说明_20261117.md`](./内网MUP沙箱库Vault换根说明_20261117.md) |
+| 切到副本库后写工具把文件写进了生产 Vault | `MUP_VAULT_ROOT` / `--vault-root` 没指向沙盒 Vault；按 Vault 换根说明 §6 设 `MUP_VAULT_ROOT` + `MUP_PROD_VAULT_ROOT` |
 | 找不到可执行文件 | 确认 MUP 安装在 `mup_paths.INSTALL_INI_CANDIDATES` 覆盖的目录；或手工启动 MUP 后用 `--no-restart` 只改配置 |
 
 ## 可复现性
