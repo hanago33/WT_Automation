@@ -908,27 +908,26 @@
         "control_type": "Button"
       },
       "action": {
-        "kind": "click",
-        "button": "left",
-        "clicks": 1
+        "kind": "invoke"
       },
       "preconditions": [
         {
           "kind": "present"
+        },
+        {
+          "kind": "enabled"
         }
       ],
       "postconditions": [],
       "evidence": {
-        "source": "本次六表单 UIA 采集（_dispatch/uia_forms_20261114/）",
-        "tree": "_dispatch/uia_forms_20261114/_03_terrain_expanded_tree.json",
-        "report": "_dispatch/cb_docs_uia_report.md（未提交）",
-        "captured_at": "2026-11-14"
+        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a4_geodata_creator.json",
+        "report": "_dispatch/wave2026-11-16/A1_report.md"
       },
-      "notes": "阻塞点 2026-11-14（无狗）：「+」(MicroscaleGeoData_Button_AddNewGeoData) 在 test 与 DEMO 两站均 enabled=False（同组 RemoveGeoData/Decrease/Increase 与 位置组 ComputeCenterAndRadius/TargetSiteAndRadiusCase 亦 disabled），创建地形对话框（数据层 --mount-site 的 GUI 等价）无法打开。中/微尺度耦合数据组的 MicroscaleGeoData_Menu_AddNewGeoData(MenuItem) 在 test 站 visible+enabled，但属耦合数据组非地形组，本次未点。automation_id 在 地形/粗糙度/耦合数据 三组各有一份同名实例，执行时须按可见性+行序挑地形组那份。待有狗会话验证。"
+      "notes": "2026-11-17 有狗态仍未验证：本入口在站点编辑器建模页内，而「打开站点」这一步在后台不可达（见 A1_report 的站点门结论），所以没能到达该页。可用的等价入口已实测为 mup.geodata.open_creator（地理信息数据全局页的 GeoData_Button_Add → 同一套 文件/标题/访问级别/性质/投影系 表单），两者是不同按钮不同页，不要混用。"
     },
     {
       "id": "mup.turbine.open_editor",
-      "title": "风机类型列表：打开机型编辑器（功率/推力曲线）",
+      "title": "风机类型列表：打开机型编辑器（功率/推力曲线）——需先选中一行",
       "status": "blocked",
       "window": {
         "process": "MUPSmartClient.exe"
@@ -938,23 +937,23 @@
         "control_type": "Button"
       },
       "action": {
-        "kind": "click",
-        "button": "left",
-        "clicks": 1
+        "kind": "invoke"
       },
       "preconditions": [
         {
           "kind": "present"
+        },
+        {
+          "kind": "enabled"
         }
       ],
       "postconditions": [],
       "evidence": {
-        "source": "本次六表单 UIA 采集（_dispatch/uia_forms_20261114/）",
-        "tree": "_dispatch/uia_forms_20261114/_09_turbine_type_editor_tree.json",
-        "report": "_dispatch/cb_docs_uia_report.md（未提交）",
-        "captured_at": "2026-11-14"
+        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a3_turbine_types.json",
+        "report": "_dispatch/wave2026-11-16/A1_report.md",
+        "method": "只读枚举 + pattern 探测，未点击"
       },
-      "notes": "阻塞点 2026-11-14（无狗）：WTTypeExplorer_Button_Modify(铅笔) enabled=False，New/Delete 同 disabled；双击行「名称」格（WT6250D220-Test）进入的是行内重命名编辑态而非机型编辑器，已按 ESC 退出、行名未变。机型编辑器（功率/推力曲线、多密度集合等，对齐 P1-11）的控件树待有狗会话：确认 Modify 可用后单击进入，或探测行其他区域/右键菜单是否有「编辑」入口。"
+      "notes": "有狗态 2026-11-17 重测定因（不是许可门）：同一工具栏 New enabled=True、Refresh enabled=True，而 Modify enabled=False、Delete enabled=False。已装载机型行 WT6250D220_A.4 与 WT6250D220-Test 的单元格全部是 Text 且 PATTERNS=(none)——Telerik 网格行不暴露 SelectionItemPattern，既不能 Select 也不能 SetFocus（SetFocus 抛 COMError，因主窗在 -32000 离屏态）。故 Modify 的灰是「Explorer.SelectedData 为空」即需行选中，而非无狗：许可门会把 New 一起置灰。前置 enabled 永不满足，台账执行器会拒绝 invoke，本条保持 blocked。可复用事实：机型列表含 WT6250D220_A.4 / WT6250D220-Test，列=名称|制造商|风机型号|叶轮直径(米)|高度(m)|额定功率(kW)|功率调节方式|创建日期|修改日期|创建者|所有者|访问级别。"
     },
     {
       "id": "mup.turbine.open_module_page",
@@ -1083,6 +1082,126 @@
         "captured_at": "2026-11-14"
       },
       "notes": "真机 2026-11-14（无狗）：双击列表行名称文本（TextBlock 无独立 automation_id，行名数据绑定——换库/换对象要按实际行名改 selector）打开气象对象窗口（非独立 HWND，主视图切换）。窗口结构：一般信息（名称/访问级别 下拉/描述=MeteoData_TextBox_Description Edit/创建/最后一次保存）、位置（纬度/经度/地表海拔）、测量区间（开始/结束日期/时间段）、高度表（高度(m)/热稳定度等级/统计/时间序列/湍流/湍流强度相对标准 复选列，实测行 125m）；右侧数据页签 时间序列/频率分布表/湍流强度/湍流强度相对标准偏差（TabItem_Container, MBA.Climatology.ViewModel）。关键按钮：MeteoData_Button_Save(保存) 无狗 disabled；MeteoData_Button_ExportToCSV(导出为 csv) enabled 但红线未点；MUPClimatologyEditView_ToggleButton_ExpandGraph enabled。返回列表用 MeteoEditView_Button_GoBack（左上角箭头，实测点击成功）。"
+    },
+    {
+      "id": "mup.geodata.open_creator",
+      "title": "地理信息数据页：点「+」打开地形创建表单（新 TabItem，非独立窗口）",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "GeoData_Button_Add",
+        "control_type": "Button"
+      },
+      "action": {
+        "kind": "invoke"
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "present",
+          "selector": {
+            "name": "MUP.Module.GeoData.ViewModels.MUPGeographicalDataCreatorViewModel",
+            "control_type": "TabItem"
+          },
+          "timeout_s": 10
+        }
+      ],
+      "evidence": {
+        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a4_geodata_creator.json",
+        "report": "_dispatch/wave2026-11-16/A1_report.md",
+        "method": "pywinauto UIA InvokePattern（无鼠标、无合成输入）；orca provider 的 treeText 在 TabItem 处截断，看不到本页"
+      },
+      "notes": "真机 2026-11-17 有狗（pid 16348）：GeoData_Button_Add enabled=True、PATTERNS=invoke。invoke 后枚举 594→596 行，新增 TabItem name=MUP.Module.GeoData.ViewModels.MUPGeographicalDataCreatorViewModel（creator 表单），GeoData_Button_Add 本身消失。表单控件：FileToAdd(文件)/TitleNewFile(标题)/AccessLevelNewFile(访问级别)/NatureNewFile(性质)/GeoData_Button_Browse(...)/投影系瓦片(无-EPSG 表：EPSG|名称|基准 三列 Text)/GeoData_Button_Apply(应用, enabled=False 直到选定文件)/MainView_TabControl_CloseCreator。注意与站点编辑器地形组的 MicroscaleGeoData_Button_AddNewGeoData 不是同一入口——后者仍需先打开站点，仍未验证。"
+    },
+    {
+      "id": "mup.geodata.close_creator",
+      "title": "地理信息数据创建表单：关闭（回到列表）",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "MainView_TabControl_CloseCreator",
+        "control_type": "Button"
+      },
+      "action": {
+        "kind": "invoke"
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        },
+        {
+          "kind": "visible"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "absent",
+          "selector": {
+            "name": "MUP.Module.GeoData.ViewModels.MUPGeographicalDataCreatorViewModel",
+            "control_type": "TabItem"
+          },
+          "timeout_s": 10
+        }
+      ],
+      "evidence": {
+        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a4_creator_closed.json",
+        "report": "_dispatch/wave2026-11-16/A1_report.md",
+        "method": "pywinauto UIA InvokePattern"
+      },
+      "notes": "真机 2026-11-17 实测：invoke 后 596→594 行，creator TabItem 消失、GeoData_Button_Add 回到列表工具栏。与 mup.geodata.open_creator 成对使用，可反复进出创建表单而不落库（未点 应用）。"
+    },
+    {
+      "id": "mup.dashboard.new_site_dialog",
+      "title": "主面板工具栏：点「新建建模」打开 创建一个新建模 对话框",
+      "status": "verified",
+      "window": {
+        "process": "MUPSmartClient.exe"
+      },
+      "selector": {
+        "automation_id": "DashboardView_Button_NewSite",
+        "control_type": "Button"
+      },
+      "action": {
+        "kind": "invoke"
+      },
+      "preconditions": [
+        {
+          "kind": "present"
+        },
+        {
+          "kind": "enabled"
+        }
+      ],
+      "postconditions": [
+        {
+          "kind": "present",
+          "selector": {
+            "name": "创建一个新建模",
+            "control_type": "Window"
+          },
+          "timeout_s": 15
+        }
+      ],
+      "evidence": {
+        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a5_newsite_dialog.json",
+        "report": "_dispatch/wave2026-11-16/A1_report.md",
+        "method": "pywinauto UIA InvokePattern"
+      },
+      "notes": "有狗态 2026-11-17（pid 16348，MUPLocalDb_verify）实测：DashboardView_Button_NewSite enabled=True（2026-11-14 无狗时 enabled=False，本条即那个门的有狗对照）。invoke 后新增一个 UIA Window name=创建一个新建模 rect=[749,369,1171,663]，但该 Window 的 children()==0 —— 对话框内容完全不在 UIA 树里，无法读字段、无法填值、也没有可 Invoke 的确认按钮，因此「新建工程项目 vs 新建站点」的表单语义仍无法验证。右侧 ▾ 分体下拉同刻仍 enabled=False（无名 Image + Text 标 ▾），即它不随有狗恢复。"
     }
   ]
 }
