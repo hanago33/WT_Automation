@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -23,8 +24,9 @@ from mup_freq_offline import compute_frequency, serialize_offline_frequency
 import mup_sql
 from mup_tim_convert import parse_tim, DATASENS_WIND_SPEED, DATASENS_WIND_DIRECTION
 
-DEFAULT_SERVER = r"(localdb)\Meteodyn"
-DEFAULT_DB = "MUPLocalDb"
+# 实例名与库名不在此固化：一律调用期问 mup_sql（MUP_LOCALDB_SERVER / MUP_LOCALDB_NAME，
+# 缺省回落到 mup_sql.DEFAULT_SERVER / DEFAULT_DB_NAME）。原先本文件自带一份
+# `(localdb)\...` + `"MUPLocalDb"` 常量，内网会直接连错实例且无法用环境变量纠正（P1 #4）。
 
 
 def _read_blobs_from_db(
@@ -102,10 +104,12 @@ def verify(
     height: float,
     tim_path: Path,
     *,
-    server: str = DEFAULT_SERVER,
-    db: str = DEFAULT_DB,
+    server: Optional[str] = None,
+    db: Optional[str] = None,
     locale_lcid: int = 30724,
 ) -> bool:
+    server = server or mup_sql.sql_server()
+    db = db or mup_sql.default_db_name()
     print(f"=== 验证目标: {clim_name} ({height}m) ===")
     print(f"读取时序: {tim_path}")
     if not tim_path.is_file():
@@ -149,8 +153,8 @@ def main() -> int:
     parser.add_argument("--climatology", default="C1831", help="测风塔/综合名称 (默认 C1831)")
     parser.add_argument("--height", type=float, default=125.0, help="高度 (米, 默认 125)")
     parser.add_argument("--tim", type=Path, help=".tim 文件路径 (默认自动推断)")
-    parser.add_argument("--server", default=DEFAULT_SERVER, help="SQL Server 实例名")
-    parser.add_argument("--db", default=DEFAULT_DB, help="数据库名")
+    parser.add_argument("--server", help="SQL Server 实例名（缺省 MUP_LOCALDB_SERVER）")
+    parser.add_argument("--db", help="数据库名（缺省 MUP_LOCALDB_NAME）")
     parser.add_argument("--locale", type=int, default=30724, help="Locale LCID (默认 30724)")
     args = parser.parse_args()
 

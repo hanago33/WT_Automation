@@ -130,6 +130,20 @@ class TestProbeRegistry(unittest.TestCase):
         self.assertIn("MTDSiteOrographyData", sql)
         self.assertIn("SELECT Id FROM dbo.Sites WHERE Name=N'DEMO'", sql)
 
+    def test_terrain_geodata_probe_excludes_shipped_ogc_catalogue(self):
+        """`terrain_geodata_rows` 只数用户 tif 行（MTDGeoDataFile），不数发行目录行。
+
+        GeoData 里 `MTDGeoDataOGC` 是随软件发行的官方地形目录（本机 11 行，与 OgcStream
+        一一对应），骨架库保留它们。全库 `SELECT COUNT(*) FROM dbo.GeoData` 于是恒 ≥11：
+        tif 写者一行没写也判 ready（假绿）。判据必须落在写者真正产出的那一类行上。
+        """
+        spec = sr.PROBES["terrain_geodata_rows"]
+        sql = sr._render_sql(spec, "DEMO")
+        self.assertIn("Discriminator='MTDGeoDataFile'", sql)
+        self.assertNotIn("MTDGeoDataOGC", sql)
+        # 不带 WHERE 的全库计数就是这个缺陷本身
+        self.assertNotEqual(sql.strip().rstrip(";"), "SELECT COUNT(*) FROM dbo.GeoData")
+
     def test_environment_data_roughness_is_site_scoped_not_case_scoped(self):
         """EnvironmentData.Parent_Id 指向 Sites.Id（mup_terrain_import 同口径），别错接 Cases。"""
         sql = sr._render_sql(sr.PROBES["roughness_mounted"], "DEMO")
@@ -367,22 +381,33 @@ class TestPreflightQueueSemantics(unittest.TestCase):
         self.assertEqual(blocking, [])
 
     def test_missing_dependency_reports_every_gap_not_just_first(self):
-        """只跑 cfd/comprehensive，且库里只有站点：必须一次报出地形/绘图/元素/风机/气象多块。"""
+        """只跑 cfd/comprehensive，且库里只有站点：必须一次报出地形/绘图/元素/风机/气象多块。
+
+        地形这一问的探针名是 `terrain_mounted`（P1 #3）：terrain 板块的 outputProbe 从
+        「全库 dbo.GeoData 行」改成「站点地形挂载三行」——写者 `--mount-stream` 只写挂载
+        三行、**不写 dbo.GeoData**，拿全库 GeoData 计数当 terrain 的产物断言会在
+        GeoData 被清空的副本库上把写者自己的成功写成失败。`terrain_geodata_rows` 仍
+        注册在探针表里（「地形库有没有 GeoData」是另一个合法问句），由
+        `test_...terrain_geodata_rows...` 那组直调 run_probe 的用例守住。
+        """
         rows = _rows_by_marker({"dbo.GeoData": 0, "dbo.WTType": 0,
                                "dbo.Elements": 0, "dbo.Climatologies": 0,
                                "MTDSiteOrographyData": 0, "dbo.Cases": 1})
         blocking, _adv = self._preflight(["cfd", "comprehensive"], rows)
         self.assertTrue(blocking, "缺前置却一项都没报")
         names = {item["probe"] for item in blocking}
-        self.assertIn("terrain_geodata_rows", names)
+        self.assertIn("terrain_mounted", names)
         self.assertIn("turbine_type_rows", names)
         self.assertIn("element_point_rows", names)
         self.assertIn("weather_climatology_rows", names)
-        self.assertIn("terrain_mounted", names)
         # 一次报全：blocking 项数必须大于 1（首个即停的老毛病就在这里被抓）
         self.assertGreater(len(blocking), 4)
         sections = {item["section"] for item in blocking}
         self.assertEqual(sections, {"cfd", "comprehensive"})
+        # 同一 (板块, 探针) 只报一条：cfd 的 dependsOn 含 terrain、readyProbe 也含
+        # terrain_mounted，两条路径各报一条会把「共 N 项阻断」翻倍。
+        keys = [(item["section"], item["probe"]) for item in blocking]
+        self.assertEqual(len(keys), len(set(keys)), "同一缺块被数了两遍：{}".format(keys))
 
     def test_dependency_queued_earlier_is_trusted_not_blocked(self):
         """terrain/project/element 与 cfd 同队列且在前：它们的产物不在库里也不拦（既有门负责）。

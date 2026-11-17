@@ -63,6 +63,7 @@ _DISC_MAST = "MTDElementMast"
 _DISC_TURBINE = "MTDElementWindTurbine"
 _DISC_MAPPING = "MTDElementMapping"
 _DISC_OROGRAPHY = "MTDSiteOrographyData"
+_DISC_GEODATA_FILE = "MTDGeoDataFile"
 _DISC_ROUGHNESS = "MTDSiteRoughnessDataWithDatabase"
 _DISC_CLIMATOLOGY = "MTDClimatologyMast"
 _DISC_CFD_OBJECT = "DASCFDObject"
@@ -253,8 +254,15 @@ PROBES = {
         scope="site"),
 
     "terrain_geodata_rows": _atomic(
-        "地形库（dbo.GeoData 行）", "terrain",
-        "SELECT COUNT(*) FROM dbo.GeoData;"),
+        "地形库（用户 tif 的 dbo.GeoData 行）", "terrain",
+        # 只数用户 tif 行（MTDGeoDataFile），不数随软件发行的 OGC 地形目录行
+        # （MTDGeoDataOGC，本机 11 行，与 OgcStream 一一对应）。全库计数会把发行种子行
+        # 当成写者的产物：骨架库里 GeoData 永远有 11 行，tif 写失败也判 ready。
+        # 本探针只服务 `--tif` 通路（`_terrain_row_probe`）；`--mount-stream` 的写后
+        # 断言是站点作用域的 `terrain_mounted`。
+        "SELECT COUNT(*) FROM dbo.GeoData WHERE Discriminator='"
+        + _DISC_GEODATA_FILE + "';",
+        boundary="写者= mup_terrain_import --tif（同时写 dbo.Files + 本行）。"),
 
     "weather_climatology_rows": _atomic(
         "气象对象（dbo.Climatologies 行，全局表）", "weather",
@@ -646,6 +654,13 @@ def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None):
       · blocking  → 调用方必须拒绝起跑（fail-closed）；
       · advisories→ 只提示：unknown（判不了）、soft 判据、或生产者会在本队列更早跑。
 
+    同一个 `(板块, 探针)` 只报一条：`dependsOn` 与 `readyProbe` 会问到同一个对象
+    （`cfd.dependsOn` 含 terrain，`cfd.readyProbe=cfd_preconditions` 也含 terrain_mounted；
+    element_point_rows 同理），两条路径各报一条等于把同一缺块数两遍——「共 N 项阻断」
+    翻倍，用户清单也要读两遍。去重规则：blocking 压过 advisory；同为 blocking 时保留
+    后一条（readyProbe 是本板块自己的输入前置，报文带 fail-closed 补救指引，比
+    「依赖某板块的产物」更可执行），位置不动。
+
     `db` 可为 None：交由 query_rows 自己决定（生产通道 = mup_context_db.DEFAULT_DB_NAME）。
     降级规则有边界，不能被「更早跑」一条通吃：
       · `soft`（断点 D4 那类同名纽带）缺了不拦——它不是接口自己的硬闸门；
@@ -716,7 +731,37 @@ def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None):
             blocking.append({"section": key, "kind": "readyProbe",
                              "probe": res["probe"],
                              "message": message + "（fail-closed：拒绝起跑，不假装可自动化）"})
-    return blocking, advisories
+    return _dedupe_gaps(blocking), _drop_shadowed(_dedupe_gaps(advisories), blocking)
+
+
+def _dedupe_gaps(items):
+    """同一个 `(板块, 探针)` 只留一条：后到者覆盖先到者，位置取首次出现。
+
+    `probe is None` 的项（「声明了未知前置板块」这类契约错误）不参与去重——同一板块
+    可能一次报出多个坏前置名，压成一条会把清单读短。
+    """
+    positions: dict[tuple, int] = {}
+    out = []
+    for item in items:
+        probe = item.get("probe")
+        if probe is None:
+            out.append(item)
+            continue
+        key = (item.get("section"), probe)
+        if key in positions:
+            out[positions[key]] = item
+            continue
+        positions[key] = len(out)
+        out.append(item)
+    return out
+
+
+def _drop_shadowed(advisories, blocking):
+    """已经进了 blocking 的 `(板块, 探针)` 不再重复出现在提示里（同一缺块两种口气）。"""
+    blocked = {(item.get("section"), item.get("probe"))
+               for item in blocking if item.get("probe") is not None}
+    return [item for item in advisories
+            if (item.get("section"), item.get("probe")) not in blocked]
 
 
 def default_query_rows(db, sql):

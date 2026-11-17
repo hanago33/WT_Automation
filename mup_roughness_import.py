@@ -87,8 +87,6 @@ __all__ = [
     "main",
 ]
 
-DEFAULT_DB = "MUPLocalDb"
-
 # --- 判别值（生产库 + 程序集双向确证）--------------------------------------
 DISC_ENV_ROUGHNESS_DB = "MTDSiteRoughnessDataWithDatabase"
 DISC_ENV_OROGRAPHY = "MTDSiteOrographyData"

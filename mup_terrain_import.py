@@ -1993,7 +1993,7 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         case_selector: Optional[str] = None,
         file_journal=None) -> mw.ImportResult:
     # 生产库判定一律走 mw.is_prod_db（大小写归一）：SQL Server 库名不分大小写，
-    # 直接 `db in PROD_DB_NAMES` 会让 muplocaldb 这类变体旁路门禁（P1，与粗糙度写者同口径）。
+    # 直接比常量集合会让 muplocaldb 这类变体旁路门禁（P1，与粗糙度写者同口径）。
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")

@@ -29,7 +29,7 @@
       "terrainCrsGate": true,
       "dependsOn": [],
       "readyProbe": "none",
-      "outputProbe": "terrain_geodata_rows"
+      "outputProbe": "terrain_mounted"
     },
     "project": {
       "title": "新建工程项目",

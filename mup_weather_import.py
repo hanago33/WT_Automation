@@ -78,8 +78,6 @@ __all__ = [
 
 MUP_DIR_DEFAULT = r"H:\Program Files\Meteodyn\MeteodynUniverse"
 SQLCMD_DEFAULT = mup_sql.DEFAULT_SQLCMD
-DEFAULT_DB = "MUPLocalDb"
-PROD_DB_NAMES = {"MUPLocalDb"}  # 兼容常量，不再参与判定；真实生产库名单由 MUP_PROD_DBS 在调用期决定（见 mup_sql）
 
 
 def is_prod_db(db: str) -> bool:
