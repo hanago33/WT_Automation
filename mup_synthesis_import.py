@@ -6,8 +6,38 @@
 ----
   站点/工况选择 + 参考综合（克隆源） + 表单参数（综合6 字段）
       -> 校验既有链路（Case → DASCFDObject×N → dbo.CFD 方向/稳定度）
-      -> 按金样同构 9~10 张表单事务落库（ComputationObject → WRAAnalysis 家族）
+      -> 按金样同构事务落库（ComputationObject → WRAAnalysis 家族）：共 19 张表
+         = 必写 10 张 + 机型快照子树 5 张（源/配置有机型才写）+ 条件写 4 张
+         （表清单见下方「落库表清单」，2026-11-18 用 AST 枚举复核）
       -> 写后校验（行数 + 键等值 + 参数逐列）+ rollback.sql
+
+落库表清单（2026-11-18 按 `_insert()` / `_copy_wt_row()` / `_copy_curves()` /
+`_weighting_zone_statements()` / `_ignore_dir_statements()` 实际调用点枚举；
+clone 路径与 seed 路径**同构**，19 张一致）：
+  必写 10 张（计划恒发 INSERT）
+    · ComputationObject（容器）
+    · WRAAnalysis（主行）
+    · WRAAnalysisClimatologyConfiguration（气象配置行）
+    · WRAAnalysis_ClimatologyConfiguration（气象链接行）
+    · WRAAnalysisParameters（参数行，69 列）
+    · WROutputs（状态输出行）
+    · WRAAnalysisElements（元素快照行）
+    · WRAAnalysisComputationPointConfidenceMethod（计算点/信任系数行）
+    · WRAAnalysis_CFDs（CFD 链接行）
+    · WRAAnalysisLargeParkConfiguration（大型风电场配置行）
+  机型快照子树 5 张（源综合/配置里有机型才写；--seed 按机型各一套）
+    · WRAWTType
+    · WTTypeCertification
+    · WTTypeDesign
+    · WTTypeCurveCollection
+    · WTTypeCurve
+  条件写 4 张
+    · WRAAnalysis_TemporalClimatology（时序开关=1 且指定了时序塔才写）
+    · WRAAnalysis_ExtremeWindIgnoredDirections（有忽略方向行才写；0 行合法）
+    · WRAAnalysisWeightingZone（--weighting-zone-* 才写）
+    · WRAAnalysisWeightingZoneClimatologyWeight（--weighting-zone-* 才写）
+  口径说明：旧文案「9~10 张」是「WRAAnalysis 家族核心表」口径，不是实际
+  INSERT 目标表口径；交接/审查请以上面这份枚举为准（F1 声明面，2026-11-18）。
 
 金样与证据锚点（H:\\Rea\\rea-main\\99_synthesis\\2026-11-04-synthesis-datalayer-zcode.md，
 全部为观测；P3-J：本仓 E:\\My_RF_Project\\MUP_recon\\99_synthesis\\ 下没有这份，引用改绑实存位置）
@@ -24,7 +54,11 @@
       计算限功率          -> WRAAnalysisParameters.Global_ComputeCurtailment
                              （本接口只写该标志位；WRAAnalysisElementsWT_CurtailmentConstraints
                              约束行是 GUI 勾选路径的产物，本接口从不写——副本库实测该表 0 行，
-                             侧审 S-P3-2 修正此处文档漂移）
+                             侧审 S-P3-2 修正此处文档漂移。克隆路径同样只继承开关、不克隆
+                             源规则行（规则行 = dbo.CurtailmentConstraints +
+                             dbo.WRAAnalysisElementsWT_CurtailmentConstraints，唯一写者是
+                             mup_turbine_import --curtailment-json）；开关=1 时 build_plan
+                             会追加一条前置提示 warning，见 `_curtailment_precondition_note`）
       参考点/气象参考      -> WRAAnalysisClimatologyConfiguration(Element_Id, Climatology_Id,
                              SelectedHeight, UseTurbulence) + WRAAnalysis.ReferenceClimatology_Id
                              指向该行；多塔从属行同表追加（金样单塔）
@@ -754,6 +788,23 @@ def _effective_number(literals: dict[str, str], col: str, default: float,
                                     % (label, _num(default))})
         return default
     return value
+
+
+def _curtailment_precondition_note(enabled: bool) -> Optional[dict]:
+    """F1：限功率开关=1 时提示「规则行不归本接口写」（2026-11-18 发送前置核查）。
+
+    本接口只写 WRAAnalysisParameters.Global_ComputeCurtailment；规则行
+    （dbo.CurtailmentConstraints + dbo.WRAAnalysisElementsWT_CurtailmentConstraints）
+    的唯一写者是 mup_turbine_import --curtailment-json。克隆路径也不克隆源规则行，
+    因此开关=1 的目标对象在规则写入前，限功率输入是不完整的。
+    """
+    if not enabled:
+        return None
+    return {"message": (
+        "限功率开关 Global_ComputeCurtailment=1：本接口只写开关，不写也不克隆约束行"
+        "（dbo.CurtailmentConstraints / dbo.WRAAnalysisElementsWT_CurtailmentConstraints）。"
+        "发送综合前必须另行运行 mup_turbine_import --curtailment-json 写入规则，"
+        "否则综合的限功率输入不完整（2026-11-18 发送前置核查 F1）。")}
 
 
 # --- P1-5: ExtremeWind ignored directions -----------------------------------
@@ -2707,6 +2758,13 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     effective_compute_wake = _bool_token(params_lit["Global_ComputeWake"])
     effective_compute_curtailment = _bool_token(params_lit["Global_ComputeCurtailment"])
     effective_compute_temporal = _bool_token(params_lit["Global_ComputeTemporalSynthesis"])
+    # F1（2026-11-18 发送前置核查）：限功率规则行的唯一写者是
+    # mup_turbine_import --curtailment-json，克隆路径只继承开关、不克隆规则行。
+    # 开关=1 时补一条明确的前置提示（不 fail-closed：先建综合、再跑限功率写者
+    # 是合法顺序）。warning 随 result.data["warnings"] 出到 main()。
+    note = _curtailment_precondition_note(effective_compute_curtailment)
+    if note:
+        warnings.append(note)
 
     # 逐行克隆全部气象配置（P1-3 多塔）。`--use-turbulence` / `--height` 属于「参考点/
     # 气象参考」表单区，只作用于**被 WRAAnalysis.ReferenceClimatology_Id 引用的那一行**；
@@ -3627,6 +3685,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     seed_compute_wake = bool(spec.compute_wake) if spec.compute_wake is not None else False
     seed_compute_curtailment = bool(spec.compute_curtailment) if spec.compute_curtailment is not None else False
     seed_compute_temporal = bool(spec.compute_temporal) if spec.compute_temporal is not None else False
+    # F1（2026-11-18 发送前置核查）：seed 路径同样只写开关、不写限功率约束行；
+    # 开关=1 时补一条明确的前置提示（规则由 mup_turbine_import --curtailment-json 写）。
+    note = _curtailment_precondition_note(seed_compute_curtailment)
+    if note:
+        warnings.append(note)
 
     param_lit = _seed_defaults(
         db, {c: k for c, k in PARAM_DEFAULTS_KEY.items() if c not in PARAM_PINS},
