@@ -545,6 +545,10 @@ def _mock_parameters_row():
     vals["Wake_AlphaMax"] = "0.075"
     vals["SpeedReductionModel"] = "3"
     vals["Weibull_MethodMapping"] = "1"
+    # E1/E2（2026-11-18）：源行必须是库内合法形态——副本库 7/7 综合这两列
+    # 分别为 ≥1 与 0/1；全 0 夹具会先撞 build_plan 的语义守卫。
+    vals["Global_ParallelCore"] = "4"
+    vals["Global_ComputeIec"] = "1"
     return [vals[c] for c in si.T_PARAMETERS]
 
 
@@ -650,7 +654,7 @@ class TestExtremeWindIgnoreDirs(unittest.TestCase):
 class TestBuildPlan(unittest.TestCase):
     def _expectations(self, ewr_token=EWR_GUID, wtt_values=None,
                       extra_rules=None, one_wtt=False, cfd_rows=None,
-                      cpm_rows=None, source_zone_rows=None):
+                      cpm_rows=None, source_zone_rows=None, param_row=None):
         exp = [
             ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
             ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
@@ -730,26 +734,28 @@ class TestBuildPlan(unittest.TestCase):
             ("SELECT Id FROM dbo.WRAAnalysisWeightingZone WHERE WRAAnalysis_Id=",
              [] if source_zone_rows is None else source_zone_rows),
             ("FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id=",
-             [_mock_parameters_row()]),
+             [param_row if param_row is not None else _mock_parameters_row()]),
         ] + _wtt_guard_rules() * (2 if wtt_values is None else len(wtt_values)) + list(extra_rules or [])
         return _add_source_ignore_dir_rule(exp)
 
     def _build_plan(self, clear_ewr=False, wtt_values=None, extra_rules=None,
-                    one_wtt=False, **spec_kwargs):
+                    one_wtt=False, param_row=None, **spec_kwargs):
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1",
                                 clear_extreme_wind_reference=clear_ewr, **spec_kwargs)
         with ReadChannels(self._expectations(wtt_values=wtt_values,
-                                             extra_rules=extra_rules, one_wtt=one_wtt)):
+                                             extra_rules=extra_rules, one_wtt=one_wtt,
+                                             param_row=param_row)):
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
         return result.data["plan_obj"]
 
     def _try_build_plan(self, cfd_rows=None, extra_rules=None, probe=None,
-                        **spec_kwargs):
+                        param_row=None, **spec_kwargs):
         """负例用：不预设 result.ok，由调用方断言失败码/消息。"""
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1", **spec_kwargs)
         with ReadChannels(self._expectations(cfd_rows=cfd_rows,
-                                             extra_rules=extra_rules),
+                                             extra_rules=extra_rules,
+                                             param_row=param_row),
                           probe=probe):
             return si.build_plan(spec, DB_OK)
 
@@ -1279,8 +1285,96 @@ class TestSynthesisCfdResultExcelWiring(unittest.TestCase):
         self.assertNotIn("--allow-no-cfd-result", self._argv(None))
 
 
+class TestParameterSemanticsGuard(unittest.TestCase):
+    """E1/E2（2026-11-18 发送前置核查）：ParallelCore≥1、ComputeIec∈{0,1} 的守卫。
+
+    MUP 把这两列原样消费（TaskRessources.NumberOfCores / getMemoryEstimation），
+    写者从克隆源静默继承 0/NULL 会把「未定性值」带进新综合，因此 build_plan 必须
+    fail-closed，且写后校验要盯住两列。
+    """
+
+    # ---- 纯函数 ----
+
+    def test_parallel_core_zero_is_rejected_with_flag_hint(self):
+        res = si._guard_parameter_semantics(
+            {"Global_ParallelCore": "0", "Global_ComputeIec": "1"}, "克隆源")
+        self.assertIsNotNone(res)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("--parallel-core", res.message)
+        self.assertIn("未写库", res.message)
+
+    def test_parallel_core_null_or_missing_is_rejected(self):
+        for literals in ({"Global_ParallelCore": "NULL", "Global_ComputeIec": "1"},
+                         {"Global_ComputeIec": "1"},
+                         {"Global_ParallelCore": "", "Global_ComputeIec": "1"}):
+            res = si._guard_parameter_semantics(literals, "克隆源")
+            self.assertIsNotNone(res, literals)
+            self.assertEqual(res.code, mw.ImportCode.PRECONDITION, literals)
+
+    def test_compute_iec_null_is_rejected_with_flag_hint(self):
+        res = si._guard_parameter_semantics(
+            {"Global_ParallelCore": "4", "Global_ComputeIec": "NULL"}, "克隆源")
+        self.assertIsNotNone(res)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("--compute-iec", res.message)
+
+    def test_legal_values_pass(self):
+        self.assertIsNone(si._guard_parameter_semantics(
+            {"Global_ParallelCore": "4", "Global_ComputeIec": "1"}, "克隆源"))
+        self.assertIsNone(si._guard_parameter_semantics(
+            {"Global_ParallelCore": "1", "Global_ComputeIec": "0"}, "克隆源"))
+        # '4.0' 形态（sqlcmd 数值渲染）按 4 解析，不能误伤
+        self.assertIsNone(si._guard_parameter_semantics(
+            {"Global_ParallelCore": "4.0", "Global_ComputeIec": "1.0"}, "克隆源"))
+
+    # ---- clone 计划级（真实经过守卫，不 mock 掉） ----
+
+    def test_clone_source_zero_parallel_core_fails_closed_without_sql(self):
+        row = _mock_parameters_row()
+        row[list(si.T_PARAMETERS).index("Global_ParallelCore")] = "0"
+        result = TestBuildPlan()._try_build_plan(param_row=row)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("--parallel-core", result.message)
+        self.assertNotIn("plan_obj", result.data or {})
+
+    def test_clone_source_null_iec_fails_closed(self):
+        row = _mock_parameters_row()
+        row[list(si.T_PARAMETERS).index("Global_ComputeIec")] = "NULL"
+        result = TestBuildPlan()._try_build_plan(param_row=row)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("--compute-iec", result.message)
+        self.assertNotIn("plan_obj", result.data or {})
+
+    def test_clone_explicit_parallel_core_rescues_zero_source(self):
+        row = _mock_parameters_row()
+        row[list(si.T_PARAMETERS).index("Global_ParallelCore")] = "0"
+        plan = TestBuildPlan()._build_plan(param_row=row, parallel_core=2)
+        p_stmt = [ln for ln in plan.sql.splitlines()
+                  if ln.startswith("INSERT INTO dbo.WRAAnalysisParameters ")][0]
+        names = _split_top(p_stmt[p_stmt.index("(") + 1:p_stmt.index(") VALUES")])
+        vals = _split_top(p_stmt[p_stmt.index("VALUES (") + len("VALUES ("):p_stmt.rindex(");")])
+        m = dict(zip(names, vals))
+        self.assertEqual(m["Global_ParallelCore"], "2")
+        self.assertEqual(plan.overrides["effective_parallel_core"], 2)
+
+    def test_clone_explicit_compute_iec_rescues_null_source(self):
+        row = _mock_parameters_row()
+        row[list(si.T_PARAMETERS).index("Global_ComputeIec")] = "NULL"
+        plan = TestBuildPlan()._build_plan(param_row=row, compute_iec=0)
+        p_stmt = [ln for ln in plan.sql.splitlines()
+                  if ln.startswith("INSERT INTO dbo.WRAAnalysisParameters ")][0]
+        names = _split_top(p_stmt[p_stmt.index("(") + 1:p_stmt.index(") VALUES")])
+        vals = _split_top(p_stmt[p_stmt.index("VALUES (") + len("VALUES ("):p_stmt.rindex(");")])
+        m = dict(zip(names, vals))
+        self.assertEqual(m["Global_ComputeIec"], "0")
+        self.assertEqual(plan.overrides["effective_compute_iec"], 0)
+
+
 class TestVerify(unittest.TestCase):
-    def _verify_expectations(self, plan=None, ew_new=None, ew_src=None):
+    def _verify_expectations(self, plan=None, ew_new=None, ew_src=None,
+                             param_row=None):
         ew_new = [["1157", EWR_GUID]] if ew_new is None else ew_new
         ew_src = [["1157", EWR_GUID]] if ew_src is None else ew_src
         plan = plan or TestBuildPlan()._build_plan()
@@ -1322,7 +1416,9 @@ class TestVerify(unittest.TestCase):
                "0", "80.0", "CLIM-1", "EL-1", "5"]]),
             ("AND a.ReferenceClimatology_Id=", [["1"]]),
             ("SELECT Climatology_ReferenceAirDensity",
-             [["1.225", "0.0", "22.5", "0", "0", "0", "0", "0.075", "3", "1"]]),
+             [param_row if param_row is not None else
+              ["1.225", "0.0", "22.5", "0", "0", "0", "0", "0.075", "3", "1",
+               "4", "1"]]),
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", ew_new),
             ("SELECT ExtremeWindReferencePointId, ExtremeWindReference_Id", ew_src),
             ("AND a.Id<>", [["0"]]),
@@ -1354,6 +1450,21 @@ class TestVerify(unittest.TestCase):
             result = si._verify(DB_OK, plan)
         self.assertTrue(result.ok, result.message)
         self.assertTrue(result.data["checks"]["extreme_wind_reference"])
+
+    def test_verify_detects_parallel_core_and_compute_iec_drift(self):
+        """E1/E2 写后校验：回读值必须等于计划的有效值，任一列漂移即 VERIFY。"""
+        plan = TestBuildPlan()._build_plan()
+        base = ["1.225", "0.0", "22.5", "0", "0", "0", "0", "0.075", "3", "1",
+                "4", "1"]
+        for index, drifted_value in ((10, "2"), (11, "0")):
+            drifted = list(base)
+            drifted[index] = drifted_value
+            exp = self._verify_expectations(plan, param_row=drifted)
+            with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+                result = si._verify(DB_OK, plan)
+            self.assertFalse(result.ok, "列 %d 漂移未被抓住" % index)
+            self.assertEqual(result.code, mw.ImportCode.VERIFY)
+            self.assertIn("params", result.data["failed"])
 
     def test_verify_ignore_dirs_requires_exact_set(self):
         """P1-5：按 (WRAAnalysis_Id, CFD_Id) 集合精确比对：缺、多、重复都失败。"""

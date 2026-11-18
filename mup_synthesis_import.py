@@ -756,6 +756,41 @@ def _effective_number(literals: dict[str, str], col: str, default: float,
     return value
 
 
+def _guard_parameter_semantics(literals: dict[str, str],
+                               source_label: str) -> Optional[mw.ImportResult]:
+    """E1/E2：拒绝把语义未定性的参数值原样写进新综合（2026-11-18 发送前置核查）。
+
+    两列的值都会被 MUP 原样消费，且写者在旧版本里可能从克隆源静默继承：
+      · `Global_ParallelCore`（int NOT NULL）：`Add → RunPostCFD` 与
+        `getWRAComputationBlock` 都直接写进 `TaskRessources.NumberOfCores`；
+        MUP 不判空、不夹取、不回退，0 会按「0 核」登记（真实后果 = UNKNOWN）。
+        ⇒ 最终写入值必须 ≥1。
+      · `Global_ComputeIec`（bit NULL）：模型侧 `getMemoryEstimation` 以无判空链式
+        读取 `Parameters.Global.ComputeIec`，NULL 的装载语义未定性。⇒ 必须为 0/1。
+    显式 `--parallel-core`（validate 已拒绝 <1）与 `--compute-iec 0|1` 会先覆盖进
+    `literals`，所以这里拦下的只能是「从源行/默认键继承的坏值」。
+    """
+    core_raw = str(literals.get("Global_ParallelCore") or "").strip()
+    core = _int_token(core_raw)
+    if core is None or core < 1:
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            "%s 的 Global_ParallelCore=%s：MUP 会把该值原样登记为综合计算资源"
+            "（Add→RunPostCFD/getWRAComputationBlock→TaskRessources.NumberOfCores；"
+            "0 不夹取、NULL 后果未定性）。拒绝写库；请显式 --parallel-core <正整数>"
+            "（fail-closed，未写库）" % (source_label, core_raw or "NULL"))
+    iec_raw = str(literals.get("Global_ComputeIec") or "").strip()
+    iec = _int_token(iec_raw)
+    if iec not in (0, 1):
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            "%s 的 Global_ComputeIec=%s：该列是可空 bit，模型侧按无判空链式读取"
+            "（getMemoryEstimation→Parameters.Global.ComputeIec），NULL 的装载语义未定性。"
+            "拒绝写库；请显式 --compute-iec 0 或 1（fail-closed，未写库）"
+            % (source_label, iec_raw or "NULL"))
+    return None
+
+
 # --- P1-5: ExtremeWind ignored directions -----------------------------------
 
 def _parse_ignore_dirs(values: Any, issues: list[mw.ImportIssue]) -> list[float]:
@@ -2671,6 +2706,11 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
                                              params_overrides)
     if err:
         return err
+    guard = _guard_parameter_semantics(params_lit, "克隆源 WRAAnalysisParameters")
+    if guard:
+        return guard
+    effective_parallel_core = _int_token(params_lit["Global_ParallelCore"])
+    effective_compute_iec = _int_token(params_lit["Global_ComputeIec"])
     compute_extreme_wind = _extreme_wind_enabled(
         params_lit["Global_ComputeExtremeWind"])
     if ignored_cfd_ids and not compute_extreme_wind:
@@ -3079,6 +3119,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
             "compute_iec": plan_spec.compute_iec, "compute_extreme_wind": plan_spec.compute_extreme_wind,
             "height": effective_height,
             "reference_param_wake": ref_anchor,
+            "effective_parallel_core": effective_parallel_core,
+            "effective_compute_iec": effective_compute_iec,
         },
         sql=sql, rollback_sql=rollback_sql,
         wt_type_count=len(wtt_rows), wtt_copy_pairs=wtt_copy_pairs,
@@ -3690,6 +3732,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         param_lit[col] = _num(val)
     param_lit["Id"] = _lit(param_id)
     param_lit["WRAAnalysis_Id"] = _lit(analysis_id)
+    guard = _guard_parameter_semantics(param_lit, "本综合参数（dbo.Parameters 默认键 + 表单旗）")
+    if guard:
+        return guard
+    effective_parallel_core = _int_token(param_lit["Global_ParallelCore"])
+    effective_compute_iec = _int_token(param_lit["Global_ComputeIec"])
     seed_compute_extreme_wind = _extreme_wind_enabled(
         param_lit["Global_ComputeExtremeWind"])
     try:
@@ -4017,6 +4064,8 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
             "compute_extreme_wind": plan_spec.compute_extreme_wind,
             "height": height, "large_park_z0": spec.large_park_z0,
             "reference_param_wake": {},
+            "effective_parallel_core": effective_parallel_core,
+            "effective_compute_iec": effective_compute_iec,
         },
         sql=sql, rollback_sql=rollback_sql,
         mode="seed", key_source_name=key_src["name"], key_source_id=key_src["id"],
@@ -4264,7 +4313,8 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             "SELECT Climatology_ReferenceAirDensity, Climatology_ReferenceAirDensityAltitude, "
             "Global_SectorStep, Global_ComputeWindSpeedProfiles, Global_ComputeWake, "
             "Global_ComputeCurtailment, Global_ComputeTemporalSynthesis, Wake_AlphaMax, "
-            "SpeedReductionModel, Weibull_MethodMapping FROM dbo.WRAAnalysisParameters "
+            "SpeedReductionModel, Weibull_MethodMapping, Global_ParallelCore, "
+            "Global_ComputeIec FROM dbo.WRAAnalysisParameters "
             f"WHERE WRAAnalysis_Id={a};"))
         o = plan.spec
         anchor = plan.overrides["reference_param_wake"]
@@ -4282,7 +4332,11 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
                  else pr[0][7] == anchor["Wake_AlphaMax"])
             and pr[0][8] == anchor["SpeedReductionModel"]
             and (_token_matches(pr[0][9], _num(int(o.weibull_method_mapping))) if o.weibull_method_mapping is not None
-                 else pr[0][9] == anchor["Weibull_MethodMapping"]))
+                 else pr[0][9] == anchor["Weibull_MethodMapping"])
+            # E1/E2（2026-11-18）：两列的有效写入值必须与 build_plan 守卫判定的
+            # 最终值一致。整数列回读通常是 '4'，防御 '4.0' 用 _int_token 而非 int()。
+            and _int_token(pr[0][10]) == int(plan.overrides["effective_parallel_core"])
+            and _int_token(pr[0][11]) == int(plan.overrides["effective_compute_iec"]))
 
         # 如果克隆时覆盖了新标量参数，对覆盖列进行针对性校验
         col_spec_map = [
@@ -4535,7 +4589,8 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             "Global_ComputeExtremeWind, Wake_SpeedReductionSuperpositionType, "
             "Wake_AddedTurbulenceSuperpositionType, Climatology_ElementWeightingNbNearestPoint, "
             "Climatology_SurfaceWeightingNbNearestPoint, SpeedReductionModel, TurbulenceModel, "
-            "ExtremeWind_ReferenceSpeed100Years, SpeedReductionModelPark_KForced "
+            "ExtremeWind_ReferenceSpeed100Years, SpeedReductionModelPark_KForced, "
+            "Global_ParallelCore "
             "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id=" + a + ";"))
         # dbo.Parameters 默认键：ComputeIec=True→1、ComputeExtremeWind=False→0
         iec = "1" if spec.compute_iec is None else _num(int(spec.compute_iec))
@@ -4553,6 +4608,9 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
             PARAM_PINS["SpeedReductionModel"], PARAM_PINS["TurbulenceModel"],
             ew_100,
             PARAM_PINS["SpeedReductionModelPark_KForced"],
+            # E1（2026-11-18）：写入值必须等于 build_plan 守卫判定的最终值
+            # （默认键 1 之外的合法值，如显式覆盖/默认键非 1）。
+            _num(int(plan.overrides["effective_parallel_core"])),
         ]
         checks["params"] = bool(pr) and all(
             _token_matches(got, exp) for got, exp in zip(pr[0], p_expect))
