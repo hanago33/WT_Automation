@@ -144,6 +144,10 @@ def _mock_parameters_row(compute_curtailment="0"):
     vals["Wake_AlphaMax"] = "0.075"
     vals["SpeedReductionModel"] = "3"
     vals["Weibull_MethodMapping"] = "1"
+    # 与并行任务 A（E1/E2 守卫）合并后仍成立：源行的并行核数/IEC 必须是库内
+    # 合法形态，否则 build_plan 会先 fail-closed，接线测试到不了限功率提示。
+    vals["Global_ParallelCore"] = "4"
+    vals["Global_ComputeIec"] = "1"
     vals["Global_ComputeCurtailment"] = compute_curtailment
     return [vals[c] for c in si.T_PARAMETERS]
 
