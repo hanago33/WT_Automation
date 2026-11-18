@@ -37,6 +37,9 @@ def _custom_parameters_row(**custom):
     vals["Wake_AlphaMax"] = "0.075"
     vals["SpeedReductionModel"] = "3"
     vals["Weibull_MethodMapping"] = "1"
+    # E1/E2（2026-11-18）：源行按库内合法形态给默认值，避免先撞参数语义守卫。
+    vals["Global_ParallelCore"] = "4"
+    vals["Global_ComputeIec"] = "1"
     for k, v in custom.items():
         vals[k] = str(v)
     return [vals[c] for c in si.T_PARAMETERS]
@@ -238,8 +241,8 @@ class TestThreeStateCloneInheritance(unittest.TestCase):
         self.assertFalse(plan_override.overrides["compute_wake"])
 
     def test_clone_explicit_true_overrides_source_zero_for_all_flags(self):
-        """逐字段：源全 0 时显式 true 必须写 1（四态开关 + 湍流）。"""
-        src_params = _custom_parameters_row()          # 全 0
+        """逐字段：源四项开关全 0 时显式 true 必须写 1（四态开关 + 湍流）。"""
+        src_params = _custom_parameters_row()          # 四项开关全 0
         exp = _build_clone_expectations(param_row=src_params, temporal_rows=[])
         with ReadChannels(exp):
             plan = si.build_plan(si.SynthesisSpec(

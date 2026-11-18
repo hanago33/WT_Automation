@@ -771,6 +771,39 @@ class TestSeedFailClosed(unittest.TestCase):
         self.assertIn("重复 ComputationId", res.message)
         self.assertIn("未写库", res.message)
 
+    def _defaults_with_parallel_core(self, value):
+        """复刻 FakeSeedDb 的 dbo.Parameters 规则，只改 ParallelCore 默认键。
+
+        注意 override 会同时命中大场默认键查询（同一 SELECT 形状），所以两批键都要给。
+        """
+        rows = [[k, str(value) if k == "WRAAnalysisGlobalParameters_ParallelCore" else v]
+                for k, v in DEFAULTS_SNAPSHOT.items()]
+        rows += [["WRAAnalysisLargeParkParameters_HMean", "100"],
+                 ["WRAAnalysisLargeParkParameters_DMean", "100"],
+                 ["WRAAnalysisLargeParkParameters_HStart", "0"],
+                 ["WRAAnalysisLargeParkParameters_Ibl1", "0.05"],
+                 ["WRAAnalysisLargeParkParameters_Ibl2", "0.3"]]
+        return {"SELECT [Key], CONVERT(nvarchar(max), [Value]) FROM dbo.Parameters": rows}
+
+    def test_seed_parallel_core_zero_default_key_is_precondition(self):
+        """E1（2026-11-18）：默认键 ParallelCore=0 会原样进新综合 → fail-closed。"""
+        res, _ = build(rules=self._defaults_with_parallel_core("0"))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("--parallel-core", res.message)
+        self.assertIn("未写库", res.message)
+        self.assertNotIn("plan_obj", res.data or {})
+
+    def test_seed_explicit_parallel_core_rescues_zero_default_key(self):
+        """显式 --parallel-core 在守卫前覆盖默认键：0 默认值不再拦截，写入 2。"""
+        res, _ = build(seed_spec(parallel_core=2),
+                       rules=self._defaults_with_parallel_core("0"))
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.overrides["effective_parallel_core"], 2)
+        rows = insert_of(plan.sql, "WRAAnalysisParameters")
+        self.assertEqual(rows[0]["Global_ParallelCore"], "2")
+
     def test_zero_analysis_pcm_read_failure_is_precondition(self):
         with mock.patch.object(si.mup_pcm, "read_key_map",
                                side_effect=si.mup_pcm.PcmError("PCM read failed")):
