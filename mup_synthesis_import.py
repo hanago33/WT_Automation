@@ -2355,6 +2355,10 @@ def _judge_cfd_results(probe: mw.ImportResult, cfd_object_count: int,
     if complete <= 0:
         if allow_no_cfd_result:
             notes.append("已显式豁免：工况无完整 CFD 结果（--allow-no-cfd-result）")
+            # 豁免语义不变（仍然放行），但输出必须说清后果：这张综合卡只是占位，
+            # 运行期发送/计算会失败（服务层读不到 CFD 结果文件）。
+            notes.append("已按 --allow-no-cfd-result 豁免：该综合卡关联 CFD 未算完，"
+                         "运行期发送/计算将失败（仅占位用途）")
             return None
         return mw.ImportResult(
             False, mw.ImportCode.PRECONDITION,
@@ -4306,6 +4310,19 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
             "WHERE s.WRAAnalysis_Id=" + _lit(plan.clone_from_id) +
             " AND s.Element_Id=e.Element_Id AND s.Discriminator=e.Discriminator);"))
         checks["elements_match_source"] = int(el_ok[0][0]) == plan.element_count
+
+        # G5（2026-11-19 加固）：克隆源 Element_Id 悬空必须拦住。
+        # WRAAnalysisElements 只复制引用、不写元素本体（clone 路径），克隆源快照坏掉时
+        # 写出来的 WRAAnalysisElements.Element_Id 指向已不存在的 dbo.Elements 行（或 NULL），
+        # 运行期 getMemoryEstimation 取元素会拿到 null ⇒ NRE。
+        # 旧校验只比元素集「行数/键与源一致」，悬空引用照样通过；这里显式扫悬空计数，
+        # 非 0 即判 VERIFY 失败 → apply_plan 走既有自动回滚路径（fail-closed）。
+        # seed 路径不查：seed 的元素来自配置元素，天然有引用（_verify_seed 单独实现）。
+        dangling = _rows(db, (
+            "SELECT COUNT(*) FROM dbo.WRAAnalysisElements e WHERE e.WRAAnalysis_Id=" + a +
+            " AND (e.Element_Id IS NULL OR NOT EXISTS (SELECT 1 FROM dbo.Elements el"
+            " WHERE el.Id=e.Element_Id));"))
+        checks["elements_resolve"] = int(dangling[0][0]) == 0
 
         # 气象配置逐行逐列（多塔 P1-3：新→源 Id 成对比较）。
         #   · 参考行：Climatology_Id/Element_Id/ComputationId 沿用源；UseTurbulence 与
