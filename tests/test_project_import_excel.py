@@ -425,8 +425,13 @@ class TestStepPreflightFailClosed(unittest.TestCase):
         self.assertNotIn("mup_cfd_import.py", [script for script, _ in calls])
         cfd_step = next(s for s in report["steps"] if s["sheet"] == "cfd")
         self.assertIn("terrain_mounted", cfd_step["reason"])
-        self.assertIn("拒绝起跑", cfd_step["reason"])
         self.assertIn("mup_terrain_import --mount-stream", cfd_step["reason"])
+        # 2026-11-19（顺序依赖波 T3）后 terrain 板块的 outputProbe 也是 terrain_mounted
+        # （原为全局目录表口径 terrain_geodata_rows）⇒ 同一个缺块从两条线报出来：
+        # ① cfd 的 dependsOn=terrain 查地形板块产物；② cfd 自己的 readyProbe 成员。
+        # reason 取第一条（dependsOn 那条），两条都在 probes.ready 里逐条报全。
+        ready_messages = " ".join(cfd_step["probes"]["ready"])
+        self.assertIn("拒绝起跑", ready_messages)
 
     def test_cfd_allowed_when_terrain_mount_ready(self):
         """正向对照：三行形在库（terrain_mounted ready）→ cfd 步不被预检误拦。"""

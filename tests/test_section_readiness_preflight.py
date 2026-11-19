@@ -139,8 +139,13 @@ class TestProbeRegistry(unittest.TestCase):
     def test_cfd_outputs_invariant_probe_shape(self):
         """cfd_outputs_rows（2026-11-08 CFD UI 复盘 §4.2）：全有全无指示位的只读 SQL 形状。
 
-        判的是「站点每个 CFD 对象恰 1 行 CFDOutputs + 1 行 PostCFDOutputs 且
-        ExecutionStatus=0」；缺行/多行/非 0 的对象让 NOT EXISTS 失配 ⇒ count=0 ⇒ missing。
+        判的是「站点每个 CFD 对象恰 1 行 CFDOutputs + 1 行 PostCFDOutputs」；
+        缺行/多行的对象让 NOT EXISTS 失配 ⇒ count=0 ⇒ missing。
+
+        2026-11-19（顺序依赖波 T2）：**删掉 ExecutionStatus=0 条件**——已真实算过的
+        站点（DEMO 实测 16 个 CFD 的 ExecutionStatus=2）是合法形态，旧判据会把它判成
+        违规，接进链级写后探针会把「跑到已有产物的站」判失败。状态分布另由
+        `cfd_computed_objects` 单独报。
         """
         spec = sr.PROBES["cfd_outputs_rows"]
         self.assertEqual(spec["scope"], "site")
@@ -150,7 +155,7 @@ class TestProbeRegistry(unittest.TestCase):
         self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"))
         self.assertIn("dbo.CFDOutputs o WHERE o.CFD_Id=cf.Id)<>1", sql)
         self.assertIn("dbo.PostCFDOutputs p WHERE p.CFD_Id=cf.Id)<>1", sql)
-        self.assertIn("ExecutionStatus", sql)
+        self.assertNotIn("ExecutionStatus", sql)
         self.assertIn("DASCFDObject", sql)
         # 站点子查询两处（EXISTS/NOT EXISTS）都内联同一个 {site_sub} 展开
         self.assertEqual(sql.count("SELECT Id FROM dbo.Sites WHERE Name=N'DEMO'"), 2)
@@ -196,13 +201,13 @@ class TestProbeRegistry(unittest.TestCase):
     def test_non_count_return_is_unknown_not_missing(self):
         def _bad(db, sql):
             return [["not-a-number"]]
-        results = sr.run_probe(_bad, "MUPLocalDb", "terrain_geodata_rows", "DEMO")
+        results = sr.run_probe(_bad, "MUPLocalDb", "terrain_mounted", "DEMO")
         self.assertEqual(results[0]["status"], sr.STATUS_UNKNOWN)
 
     def test_empty_result_set_is_unknown_not_missing(self):
         """读通道一行都没回 = 判不了；「查到了并且是 0」才是 missing。"""
         results = sr.run_probe(lambda db, sql: [], "MUPLocalDb",
-                               "terrain_geodata_rows", "DEMO")
+                               "terrain_mounted", "DEMO")
         self.assertEqual(results[0]["status"], sr.STATUS_UNKNOWN)
 
     def test_site_scoped_probe_without_site_name_is_unknown(self):
@@ -374,11 +379,13 @@ class TestPreflightQueueSemantics(unittest.TestCase):
         blocking, _adv = self._preflight(["cfd", "comprehensive"], rows)
         self.assertTrue(blocking, "缺前置却一项都没报")
         names = {item["probe"] for item in blocking}
-        self.assertIn("terrain_geodata_rows", names)
+        # 2026-11-19（顺序依赖波 T3）：terrain 的 outputProbe 从全局目录表口径
+        # （terrain_geodata_rows，探针已删除）换成站点作用域的 terrain_mounted。
+        self.assertNotIn("terrain_geodata_rows", sr.PROBES)
+        self.assertIn("terrain_mounted", names)
         self.assertIn("turbine_type_rows", names)
         self.assertIn("element_point_rows", names)
         self.assertIn("weather_climatology_rows", names)
-        self.assertIn("terrain_mounted", names)
         # 一次报全：blocking 项数必须大于 1（首个即停的老毛病就在这里被抓）
         self.assertGreater(len(blocking), 4)
         sections = {item["section"] for item in blocking}
@@ -398,7 +405,6 @@ class TestPreflightQueueSemantics(unittest.TestCase):
         blocking, adv = self._preflight(["terrain", "project", "element", "cfd"], rows)
         blocked = {item["probe"]: item["message"] for item in blocking}
         advised = {item["probe"]: item["message"] for item in adv}
-        self.assertNotIn("terrain_geodata_rows", blocked, "terrain 在本队列更早跑，不该重复拦")
         self.assertNotIn("element_point_rows", blocked, "element 在本队列更早跑，不该重复拦")
         self.assertIn("element_point_rows", advised)
         self.assertIn("更早的板块", advised["element_point_rows"])
@@ -413,14 +419,19 @@ class TestPreflightQueueSemantics(unittest.TestCase):
 
         撤掉 `gui_only` 不等于放行：单跑 cfd 时没有任何更早板块会产这条挂载行，
         fail-closed 不变，只是报文从「只有 GUI 会产」换成可执行的补救指引。
+
+        2026-11-19（顺序依赖波 T3）后这条挂载判据出现在**两处**且都该拦：
+        ① cfd 的 dependsOn=terrain 查 terrain 板块的 outputProbe（现为 terrain_mounted）；
+        ② cfd 自己的 readyProbe=cfd_preconditions 里就有 terrain_mounted。
         """
         rows = _rows_by_marker({"MTDSiteOrographyData": 0})
         blocking, _adv = self._preflight(["cfd"], rows)
         hit = [item for item in blocking if item["probe"] == "terrain_mounted"]
-        self.assertEqual(len(hit), 1)
-        self.assertIn("拒绝起跑", hit[0]["message"])
-        self.assertIn("mup_terrain_import --mount-stream", hit[0]["message"])
-        self.assertNotIn("数据层无写者", hit[0]["message"])
+        self.assertEqual(len(hit), 2, hit)
+        self.assertTrue(all("mup_terrain_import --mount-stream" in item["message"]
+                            for item in hit), hit)
+        self.assertTrue(any("拒绝起跑" in item["message"] for item in hit), hit)
+        self.assertTrue(all("数据层无写者" not in item["message"] for item in hit), hit)
 
     def test_missing_synthesis_seed_reports_d1_boundary(self):
         """D1 现在的拦法理由：写者存在，但首张综合卡没有 ComputationId 键源。"""
@@ -495,6 +506,133 @@ class TestPreflightQueueSemantics(unittest.TestCase):
                                              _fake_rows(0))
         self.assertEqual(blocking, [])
         self.assertEqual(adv, [])
+
+
+class TestOrderDependencyWaveProbes(unittest.TestCase):
+    """2026-11-19 顺序依赖波新增的五条只读探针（口径 / 语义 / 接线）。
+
+    五条探针全是 soft：不改任何既有闸门的 fail 语义，只把「运行期形态」提前暴露。
+    两条「坏计数」探针的 SQL 数的是**不合判据的对象**，所以语义必须反转
+    （bad==0 → ready），否则通用映射会把「查出 3 张坏卡」当成 ready。
+    """
+
+    def _count_reader(self, value):
+        def _rows(db, sql):
+            return [[str(value)]]
+        return _rows
+
+    def test_cfd_computed_objects_is_informational(self):
+        """恒 ready 的读数：查 0 也报 ready（库里还没有已算 CFD 是正常形态）。"""
+        spec = sr.PROBES["cfd_computed_objects"]
+        self.assertEqual(spec["scope"], "site")
+        self.assertEqual(spec["owner"], "cfd")
+        self.assertTrue(spec["soft"])
+        sql = sr._render_sql(spec, "DEMO")
+        self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"))
+        self.assertIn("ExecutionStatus=2", sql)
+        self.assertIn("DASCFDObject", sql)
+        for value in (0, 16):
+            hit = sr.run_probe(self._count_reader(value), "MUPLocalDb",
+                               "cfd_computed_objects", "DEMO")[0]
+            self.assertEqual(hit["status"], sr.STATUS_READY)
+            self.assertEqual(hit["count"], value)
+        # boundary 必须把「>0 ⇒ 跳过高程 / 0 ⇒ 现场触发高程」写清
+        self.assertIn("跳过高程", spec["boundary"])
+        self.assertIn("高程状态库面不可观测", spec["boundary"])
+
+    def test_cfd_results_ready_uses_the_single_family_table(self):
+        """9 族判别值取自 mup_vault_names（唯一口径），本模块不手抄第二套表。"""
+        import mup_vault_names
+
+        spec = sr.PROBES["cfd_results_ready"]
+        self.assertTrue(spec["soft"])
+        self.assertEqual(spec["scope"], "site")
+        sql = sr._render_sql(spec, "DEMO")
+        self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"))
+        self.assertIn("dbo.CFDResultFiles", sql)
+        self.assertIn("dbo.Files", sql)
+        for disc in mup_vault_names.CFD_RESULT_DISCRIMINATORS:
+            self.assertIn(disc, sql)
+        self.assertIn(")=%d;" % len(mup_vault_names.CFD_RESULT_DISCRIMINATORS), sql)
+        # 计数语义：齐套数 >0 → ready；=0 → missing（soft，不拦）
+        ready = sr.run_probe(self._count_reader(16), "MUPLocalDb",
+                             "cfd_results_ready", "DEMO")[0]
+        self.assertEqual(ready["status"], sr.STATUS_READY)
+        missing = sr.run_probe(self._count_reader(0), "MUPLocalDb",
+                               "cfd_results_ready", "DEMO")[0]
+        self.assertEqual(missing["status"], sr.STATUS_MISSING)
+        self.assertTrue(missing["soft"])
+        self.assertIn("fail-closed", missing["boundary"])
+
+    def test_bad_count_probes_invert_the_semantics(self):
+        """两条坏计数探针：bad==0 → ready；bad>0 → missing（soft）。"""
+        for name in ("synthesis_cfd_links_rows", "synthesis_mapping_input_rows"):
+            spec = sr.PROBES[name]
+            self.assertEqual(spec["scope"], "site")
+            self.assertTrue(spec["soft"], name)
+            self.assertTrue(spec["count_is_bad"], name)
+            zero = sr.run_probe(self._count_reader(0), "MUPLocalDb", name, "DEMO")[0]
+            self.assertEqual(zero["status"], sr.STATUS_READY, name)
+            bad = sr.run_probe(self._count_reader(3), "MUPLocalDb", name, "DEMO")[0]
+            self.assertEqual(bad["status"], sr.STATUS_MISSING, name)
+            self.assertEqual(bad["count"], 3)
+            self.assertTrue(bad["soft"], name)
+
+    def test_synthesis_cfd_links_probe_shape(self):
+        sql = sr._render_sql(sr.PROBES["synthesis_cfd_links_rows"], "DEMO")
+        self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"))
+        self.assertIn("dbo.WRAAnalysis_CFDs", sql)
+        self.assertIn("NOT EXISTS", sql)
+        self.assertIn("dbo.WRAAnalysis w", sql)
+
+    def test_synthesis_mapping_input_probe_shape(self):
+        sql = sr._render_sql(sr.PROBES["synthesis_mapping_input_rows"], "DEMO")
+        self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"))
+        self.assertIn("Wake_MappingComputation=1", sql)
+        self.assertIn("MTDElementMapping", sql)
+        self.assertIn("dbo.WRAAnalysisElements", sql)
+
+    def test_element_pcm_probe_shape_and_semantics(self):
+        spec = sr.PROBES["element_pcm_rows"]
+        self.assertEqual(spec["owner"], "element")
+        self.assertTrue(spec["soft"])
+        # 默认 ready/missing（不配 check_counter）
+        self.assertIsNone(spec["check_counter"])
+        sql = sr._render_sql(spec, "DEMO")
+        self.assertIn("PersistentComputationModel IS NOT NULL", sql)
+        self.assertIn("MTDElementMast", sql)
+        self.assertIn("MTDElementWindTurbine", sql)
+        ready = sr.run_probe(self._count_reader(5), "MUPLocalDb",
+                             "element_pcm_rows", "DEMO")[0]
+        self.assertEqual(ready["status"], sr.STATUS_READY)
+        missing = sr.run_probe(self._count_reader(0), "MUPLocalDb",
+                               "element_pcm_rows", "DEMO")[0]
+        self.assertEqual(missing["status"], sr.STATUS_MISSING)
+
+    def test_composites_are_wired(self):
+        self.assertEqual(sr.COMPOSITE_PROBES["cfd_outputs"],
+                         ["cfd_object_rows", "cfd_outputs_rows", "cfd_computed_objects"])
+        self.assertEqual(sr.COMPOSITE_PROBES["synthesis_outputs"],
+                         ["synthesis_seed_rows", "synthesis_cfd_links_rows",
+                          "synthesis_mapping_input_rows"])
+        pre = sr.COMPOSITE_PROBES["synthesis_preconditions"]
+        self.assertIn("cfd_results_ready", pre)
+        self.assertIn("element_pcm_rows", pre)
+        for name in ("cfd_results_ready", "element_pcm_rows"):
+            self.assertTrue(sr.PROBES[name]["soft"],
+                            "{} 是追加的链外前置，必须 soft 不阻断".format(name))
+
+    def test_terrain_geodata_probe_is_retired(self):
+        """terrain_geodata_rows（全局目录表口径）已删除：terrain 步改用 terrain_mounted。"""
+        self.assertNotIn("terrain_geodata_rows", sr.PROBES)
+
+    def test_bad_count_missing_message_does_not_say_not_found(self):
+        """坏计数探针报缺块时不能说「在库中查不到」——对象是在的，是它不合判据。"""
+        hit = sr.run_probe(self._count_reader(2), "MUPLocalDb",
+                           "synthesis_cfd_links_rows", "DEMO")[0]
+        message = sr._message(hit, "板块「新建综合计算对象（不发送计算）」的输入前置")
+        self.assertIn("不合判据", message)
+        self.assertNotIn("在库中查不到", message)
 
 
 class TestProbeLedgerIsStillTrue(unittest.TestCase):

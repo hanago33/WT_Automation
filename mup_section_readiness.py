@@ -34,6 +34,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import mup_vault_names
+
 __all__ = [
     "STATUS_READY", "STATUS_MISSING", "STATUS_UNKNOWN",
     "PROBES", "COMPOSITE_PROBES", "probe_spec", "resolve_site_id", "run_probe",
@@ -68,9 +70,19 @@ _DISC_CLIMATOLOGY = "MTDClimatologyMast"
 _DISC_CFD_OBJECT = "DASCFDObject"
 _DISC_WRA_OBJECT = "MTDWRAAnalysisObject"
 
+# CFD 结果族的判别值：**唯一口径是 mup_vault_names.CFD_RESULT_DISCRIMINATORS**
+# （9 族 = CFDResultFiles×Files.Discriminator 的具名族；金样实测每 CFD 恰 9 行）。
+# 这里只引用、不手抄第二套表——判据表与写者 mup_cfd_import 共用同一份常量，
+# 两处漂移时不会出现「探针说齐套、写者说不齐套」的第二套真相。
+_CFD_RESULT_DISCRIMINATORS = tuple(mup_vault_names.CFD_RESULT_DISCRIMINATORS)
+_CFD_RESULT_FAMILY_COUNT = int(mup_vault_names.CFD_RESULT_FAMILY_COUNT)
+_CFD_RESULT_DISCRIMINATOR_LIST = ",".join(
+    "'" + str(item).replace("'", "''") + "'" for item in _CFD_RESULT_DISCRIMINATORS)
+
 
 def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft=False,
-            kind="db", check=None, params_required=(), check_counter=None):
+            kind="db", check=None, params_required=(), check_counter=None,
+            count_is_bad=False):
     """探针定义。`soft=True`：查到 0 只告警不拦（判据本身不是接口自己的硬闸门）。
 
     `gui_only=True` 只有一条判据：**数据层到底有没有写者**。写了它 = 缺块永不按「更早板块会产它」
@@ -90,12 +102,18 @@ def _atomic(label, owner, sql, scope="global", boundary="", gui_only=False, soft
 
     `check_counter`（P0-1）：单条 DB 探针需要在通用 count→status 映射之外解释特殊计数；
     仅做只读结果的语义分类，不追加查询、不写库。
+
+    `count_is_bad`（2026-11-19 顺序依赖波新增）：标记「这条 SQL 数的是**坏行**」
+    （不合判据的对象），不是好行。这类探针的语义必须反转（bad==0 才算通过），
+    所以它们一律配 `check_counter`；这个标记只影响**报文措辞**（缺块时说「存在 N 个
+    不合判据的对象」而不是「在库中查不到」），不改闸门语义。
     """
     return {"label": label, "owner": owner, "sql": sql, "scope": scope,
             "boundary": boundary, "gui_only": gui_only, "soft": soft,
             "kind": kind, "check": check,
             "params_required": tuple(params_required or ()),
-            "check_counter": check_counter}
+            "check_counter": check_counter,
+            "count_is_bad": bool(count_is_bad)}
 
 
 def _check_export_result_outputs(params):
@@ -225,6 +243,38 @@ def _curtailment_enabled_status(count, spec, sql):
                             + boundary, sql=sql)
 
 
+def _always_ready_counter(probe_name):
+    """恒 ready 的**信息性**探针（cfd_computed_objects）。
+
+    这类探针的计数不是闸门判据，而是「把运行期形态显式暴露出来」的读数：
+    无论查到 0 还是 16，链的行为都不变（soft=True 且恒 ready），所以不能让它
+    参与任何 fail/missing 判定——否则「库里还没有已算 CFD」这种正常形态会被
+    当成缺块拦下。
+    """
+    def _check(count, spec, sql):
+        return _result(probe_name, spec, STATUS_READY, count=count,
+                       boundary=spec.get("boundary") or "", sql=sql)
+    return _check
+
+
+def _bad_count_inverted(probe_name):
+    """「坏计数」探针：SQL 数的是**不合判据的对象**，所以语义要反转。
+
+    bad==0 → ready（没有坏对象）；bad>0 → missing（可断言的缺块）。
+    没有这层反转，通用映射会把「查出 3 张坏卡」当成 ready——那正好把探针要
+    抓的形态放过去。
+    """
+    def _check(count, spec, sql):
+        boundary = spec.get("boundary") or ""
+        if count == 0:
+            return _result(probe_name, spec, STATUS_READY, count=count,
+                           boundary=boundary, sql=sql)
+        return _result(probe_name, spec, STATUS_MISSING, count=count,
+                       boundary="探针数的是不合判据的对象：{} 个。".format(count)
+                                + boundary, sql=sql)
+    return _check
+
+
 # scope："global" 不依赖站点；"site" 需要 {site} 字面量；"none" 恒 ready。
 PROBES = {
     "none": _atomic("无需 DB 前置", None, None, scope="none"),
@@ -252,9 +302,10 @@ PROBES = {
         "WHERE c.Parent_Id=({site_sub});",
         scope="site"),
 
-    "terrain_geodata_rows": _atomic(
-        "地形库（dbo.GeoData 行）", "terrain",
-        "SELECT COUNT(*) FROM dbo.GeoData;"),
+    # 2026-11-19（顺序依赖波 T3）：`terrain_geodata_rows` 已删除。理由：它数的是
+    # **全局目录表** dbo.GeoData（无站点外键），而 terrain 步在 --mount-stream 路径下
+    # 根本不写 GeoData（只写挂载三行）⇒ 该探针对新站恒判「有」却与本步产物无关。
+    # terrain 步的写后探针改成站点作用域的 `terrain_mounted`（manifest + CHAIN 同步）。
 
     "weather_climatology_rows": _atomic(
         "气象对象（dbo.Climatologies 行，全局表）", "weather",
@@ -331,18 +382,22 @@ PROBES = {
         + _DISC_CFD_OBJECT + "';",
         scope="site"),
 
-    # Outputs 不变量探针（2026-11-08 CFD UI 复盘 §4.2）：MUP 实体构造函数创建任一 CFD
-    # 容器时硬编码带 CFDOutputs/PostCFDOutputs 行（ExecutionStatus=0=Unknown），GUI 的
-    # CFD 页面加载对 Outputs.ExecutionStatus 无 null 防护，缺行 = NRE = 列表全空（弹窗
-    # 归因 UNKNOWN，见 2026-11-08 复审 §1.4）。写者= mup_cfd_import（同事务占位行，
-    # 2026-11-08 起每个对象四行组）。
+    # Outputs 行覆盖不变量探针（2026-11-08 CFD UI 复盘 §4.2）：MUP 实体构造函数创建任一
+    # CFD 容器时硬编码带 CFDOutputs/PostCFDOutputs 行，GUI 的 CFD 页面加载对
+    # Outputs.ExecutionStatus 无 null 防护，缺行 = NRE = 列表全空（弹窗归因 UNKNOWN，
+    # 见 2026-11-08 复审 §1.4）。写者= mup_cfd_import（同事务占位行，2026-11-08 起
+    # 每个对象四行组）。
     # 计数语义（与既有「count>0=ready」映射相容的全有全无指示位）：
-    #   count=1 → 站点有 CFD 对象，且每一个都满足不变量（恰 1+1 行、ExecutionStatus=0）；
-    #   count=0 → 站点无 CFD 对象，或有任一对象缺行/多行/ExecutionStatus≠0 → fail-closed。
-    # 注意「ExecutionStatus≠0」包含站点里已被真实计算过的对象（=2 Executed）：自动化
-    # 管线的站点内不该出现（红线不实跑计算），出现即是信号，不是误报。
+    #   count=1 → 站点有 CFD 对象，且每一个都满足不变量（恰 1 行 CFDOutputs + 1 行
+    #              PostCFDOutputs）；
+    #   count=0 → 站点无 CFD 对象，或有任一对象缺行/多行 → fail-closed。
+    # 2026-11-19（顺序依赖波 T2）**删掉 ExecutionStatus=0 条件**：旧判据把
+    # 「已真实算过的对象（=2 Executed）」当成违规，但已算站点是合法形态（DEMO 实测
+    # 16 个 CFD 的 ExecutionStatus=2），接进链级写后探针会把「跑到已有产物的站」判失败。
+    # 状态分布另由 `cfd_computed_objects` 单独报（信息性），两件事不混在一条判据里。
     "cfd_outputs_rows": _atomic(
-        "CFD Outputs 不变量（每对象恰 1+1 行占位且 ExecutionStatus=0；全有全无）", "cfd",
+        "CFD Outputs 行覆盖不变量（每对象恰 1 行 CFDOutputs + 1 行 PostCFDOutputs；全有全无）",
+        "cfd",
         "SELECT COUNT(*) FROM (SELECT 1 AS invariant_ok WHERE EXISTS ("
         "SELECT 1 FROM dbo.ComputationObject co JOIN dbo.Cases c ON c.Id=co.Parent_Id "
         "WHERE c.Parent_Id=({site_sub}) AND co.Discriminator='" + _DISC_CFD_OBJECT + "') "
@@ -350,17 +405,50 @@ PROBES = {
         "JOIN dbo.Cases c ON c.Id=co.Parent_Id JOIN dbo.CFD cf ON cf.Id=co.CFD_Id "
         "WHERE c.Parent_Id=({site_sub}) AND co.Discriminator='" + _DISC_CFD_OBJECT + "' "
         "AND ((SELECT COUNT(*) FROM dbo.CFDOutputs o WHERE o.CFD_Id=cf.Id)<>1 "
-        "OR (SELECT COUNT(*) FROM dbo.PostCFDOutputs p WHERE p.CFD_Id=cf.Id)<>1 "
-        "OR ISNULL((SELECT TOP 1 o.ExecutionStatus FROM dbo.CFDOutputs o "
-        "WHERE o.CFD_Id=cf.Id),-1)<>0 "
-        "OR ISNULL((SELECT TOP 1 p.ExecutionStatus FROM dbo.PostCFDOutputs p "
-        "WHERE p.CFD_Id=cf.Id),-1)<>0))) t;",
+        "OR (SELECT COUNT(*) FROM dbo.PostCFDOutputs p WHERE p.CFD_Id=cf.Id)<>1))) t;",
         scope="site",
         boundary="写者= mup_cfd_import（创建期占位行与 CFD/ComputationObject 同事务；"
-                 "绝写 0=Unknown，绝不写 1/2 或 Mesh/Duration 等计算结果）。count=1 表示"
-                 "该站点全部 CFD 对象满足 Outputs 不变量；count=0 = 无 CFD 对象或存在"
-                 "缺行/多行/ExecutionStatus≠0 的对象（fail-closed）。逐对象的精确写后"
-                 "校验在 mup_cfd_import._verify（缺行/多行/非 0 都会自动回滚）。"),
+                 "创建期只写占位行，绝不写 Mesh/Duration 等计算结果）。count=1 表示"
+                 "该站点全部 CFD 对象满足 Outputs 行覆盖不变量；count=0 = 无 CFD 对象"
+                 "或存在缺行/多行的对象（fail-closed）。本判据**不含 ExecutionStatus**："
+                 "状态分布另见 cfd_computed_objects（已算对象计数）。逐对象的精确写后"
+                 "校验在 mup_cfd_import._verify（缺行/多行都会自动回滚）。"),
+
+    # --- 2026-11-19 顺序依赖波：cfd 侧三条新只读探针 -----------------------------
+    # cfd_computed_objects：**信息性**读数（恒 ready），把「本 Case 已算 CFD」这个形态
+    # 显式暴露出来。它对应 MUP 侧 PrepareCFDBase 的条件 A 短路：已算过的站点再次发送
+    # 会跳过高程作业（父作业号=-1），首次发送才会现场触发高程作业——而高程状态在库面
+    # 没有可落库的列，所以只把「已算/未算」这一半做成读数，另一半进 boundary 说明。
+    "cfd_computed_objects": _atomic(
+        "本 Case 已算 CFD 对象数（CFDOutputs.ExecutionStatus=2）", "cfd",
+        "SELECT COUNT(*) FROM dbo.ComputationObject co "
+        "JOIN dbo.Cases c ON c.Id=co.Parent_Id JOIN dbo.CFD cf ON cf.Id=co.CFD_Id "
+        "WHERE c.Parent_Id=({site_sub}) AND co.Discriminator='" + _DISC_CFD_OBJECT + "' "
+        "AND EXISTS (SELECT 1 FROM dbo.CFDOutputs o WHERE o.CFD_Id=cf.Id "
+        "AND o.ExecutionStatus=2);",
+        scope="site", soft=True,
+        check_counter=_always_ready_counter("cfd_computed_objects"),
+        boundary="本 Case 已算 CFD 计数：>0 ⇒ 运行期发送将跳过高程（PrepareCFDBase 条件 A "
+                 "短路，父作业号=-1，见 docs/04-调研与对标/业务流顺序依赖审计_20261119.md）；"
+                 "0 ⇒ 首次发送会现场触发高程作业（高程状态库面不可观测）。"),
+
+    # cfd_results_ready：综合写者门禁（9 族齐套）的**库面代理**。判据族取
+    # mup_vault_names.CFD_RESULT_DISCRIMINATORS（唯一口径，不手抄第二套表）。
+    # soft=True：它不是链级硬闸门（链只到数据层），但必须把「本步依赖链外运行期动作」
+    # 这件事显式写出来（见 DECISIONS §二·1）。
+    "cfd_results_ready": _atomic(
+        "齐套 CFD 结果（9 族齐备的 CFD 对象数）", "cfd",
+        "SELECT COUNT(*) FROM dbo.ComputationObject co "
+        "JOIN dbo.Cases c ON c.Id=co.Parent_Id JOIN dbo.CFD cf ON cf.Id=co.CFD_Id "
+        "WHERE c.Parent_Id=({site_sub}) AND co.Discriminator='" + _DISC_CFD_OBJECT + "' "
+        "AND (SELECT COUNT(DISTINCT f.Discriminator) FROM dbo.CFDResultFiles crf "
+        "JOIN dbo.Files f ON f.Id=crf.FileId WHERE crf.CFDId=cf.Id "
+        "AND f.Discriminator IN (" + _CFD_RESULT_DISCRIMINATOR_LIST + "))="
+        + str(_CFD_RESULT_FAMILY_COUNT) + ";",
+        scope="site", soft=True,
+        boundary="0 = 无齐套 CFD 结果；综合写者门禁据此 fail-closed（可 --allow-no-cfd-result "
+                 "豁免，仅占位）。写者口径只看库行，与运行期 ExecutionStatus==2 / 磁盘文件"
+                 "非等价（三口径，见台账 §3.2）。"),
 
     "synthesis_seed_rows": _atomic(
         "同 Case 既有综合卡（WRAAnalysis≥1，克隆源/编号基线）", "comprehensive",
@@ -376,6 +464,57 @@ PROBES = {
                  "2026-11-05 seed 报告），但 --seed 自身也要本 case 既有 ≥1 张综合供 "
                  "ComputationId 键映射（零综合 → PRECONDITION），故全新 case 的首张卡仍是"
                  "硬前置；克隆路径同理要吃 --clone-from 源。"),
+
+    # --- 2026-11-19 顺序依赖波：综合侧两条「坏计数」探针 ----------------------------
+    # 这两条的 SQL 数的是**不合判据的卡**（不是好卡），所以语义必须反转
+    # （bad==0 → ready；bad>0 → missing），否则通用映射会把「查出 3 张坏卡」当 ready。
+    # 两条都 soft=True：链级只到数据层，它们是「把运行期崩溃形态提前暴露」的读数，
+    # 不拦链（真正的硬闸门仍在写者自己的 PRECONDITION 里）。
+
+    # synthesis_cfd_links_rows：WRAAnalysis_CFDs 0 链接的综合卡数。运行期 Add 在
+    # getMemoryEstimation 对空 AllCfds 求 Max() 会抛 InvalidOperationException ⇒ 发送必失败。
+    "synthesis_cfd_links_rows": _atomic(
+        "综合卡 CFD 链接（0 条 WRAAnalysis_CFDs 链接的卡数）", "comprehensive",
+        "SELECT COUNT(*) FROM dbo.WRAAnalysis w "
+        "JOIN dbo.ComputationObject co ON co.Id=w.ComputationObject_Id "
+        "JOIN dbo.Cases c ON c.Id=co.Parent_Id WHERE c.Parent_Id=({site_sub}) "
+        "AND NOT EXISTS (SELECT 1 FROM dbo.WRAAnalysis_CFDs l "
+        "WHERE l.WRAAnalysis_Id=w.Id);",
+        scope="site", soft=True, count_is_bad=True,
+        check_counter=_bad_count_inverted("synthesis_cfd_links_rows"),
+        boundary="N 张综合卡 0 条 CFD 链接 ⇒ 运行期 Add 在 getMemoryEstimation 对空 "
+                 "AllCfds 求 Max() 抛 InvalidOperationException（发送必失败）。"),
+
+    # synthesis_mapping_input_rows：要算绘图尾流（Wake_MappingComputation=1）但该卡的
+    # 元素快照里没有绘图元素（Elements.Discriminator=MTDElementMapping）的卡数。
+    # 这是**跨配置断点**：配置选择在 synthesis 行的 configuration 列，链不校验它。
+    "synthesis_mapping_input_rows": _atomic(
+        "要绘图尾流但元素集无绘图的综合卡（Wake_MappingComputation=1）", "comprehensive",
+        "SELECT COUNT(*) FROM dbo.WRAAnalysis w "
+        "JOIN dbo.ComputationObject co ON co.Id=w.ComputationObject_Id "
+        "JOIN dbo.Cases c ON c.Id=co.Parent_Id WHERE c.Parent_Id=({site_sub}) "
+        "AND EXISTS (SELECT 1 FROM dbo.WRAAnalysisParameters p "
+        "WHERE p.WRAAnalysis_Id=w.Id AND p.Wake_MappingComputation=1) "
+        "AND NOT EXISTS (SELECT 1 FROM dbo.WRAAnalysisElements e "
+        "JOIN dbo.Elements el ON el.Id=e.Element_Id WHERE e.WRAAnalysis_Id=w.Id "
+        "AND el.Discriminator='" + _DISC_MAPPING + "');",
+        scope="site", soft=True, count_is_bad=True,
+        check_counter=_bad_count_inverted("synthesis_mapping_input_rows"),
+        boundary="要绘图尾流但综合元素集无绘图 ⇒ 绘图计算无输入（跨配置断点；配置选择在 "
+                 "synthesis 行 configuration 列，链不校验）。"),
+
+    # element_pcm_rows：站点元素里 PCM（PersistentComputationModel）非空的 mast/turbine
+    # 计数。它回答的是「PCM 写进去了没有」，**不回答**「键可读且唯一」——后者要
+    # mup_pcm.read_key_map（依赖 MUP 程序集 + PowerShell），库面做不到。
+    "element_pcm_rows": _atomic(
+        "站点 PCM 键源（Elements.PersistentComputationModel 非空的 mast/turbine 数）",
+        "element",
+        "SELECT COUNT(*) FROM dbo.Elements e WHERE e.Parent_Id=({site_sub}) AND "
+        "e.Discriminator IN ('" + _DISC_MAST + "','" + _DISC_TURBINE + "') AND "
+        "e.PersistentComputationModel IS NOT NULL;",
+        scope="site", soft=True,
+        boundary="0 = 本站无 PCM；仅“零综合卡 case 的首张 seed 卡”需要 PCM 键源"
+                 "（写者届时 PRECONDITION）。blob 非空只是代理，不回答键可读/唯一。"),
 
     # --- 综合作用域的两条写后探针（2026-11-10 限功率 / 大风场并进 Excel 编排器） -------
     # 这两个板块按**综合名**写库（CurtailmentConstraints / WRAAnalysisParameters 都挂在
@@ -454,7 +593,18 @@ COMPOSITE_PROBES = {
     "cfd_preconditions": ["terrain_mounted", "mapping_element_rows",
                           "element_point_rows", "weather_sector_linkage_rows"],
     "synthesis_preconditions": ["configuration_elements_rows",
-                                "synthesis_seed_rows", "cfd_object_rows"],
+                                "synthesis_seed_rows", "cfd_object_rows",
+                                # 2026-11-19（顺序依赖波 T3）：综合步的链外前置两项，
+                                # 两者都是 soft（不阻断）：「库内 CFD 结果是否 9 族齐套」
+                                # 与「本站有没有 PCM 键源」。它们的作用是把「本步依赖链外
+                                # 运行期动作 / 零综合 seed 的键源」写清楚，不是链级闸门。
+                                "cfd_results_ready", "element_pcm_rows"],
+    # cfd 步的写后复合探针（2026-11-19 T2）：对象行 + Outputs 行覆盖不变量 +
+    # 已算对象读数。cfd_outputs_rows 此前是「已注册但未接线」的死探针。
+    "cfd_outputs": ["cfd_object_rows", "cfd_outputs_rows", "cfd_computed_objects"],
+    # 综合步的写后复合探针（2026-11-19 T3）：既有综合卡 + CFD 链接行 + 绘图输入齐备性。
+    "synthesis_outputs": ["synthesis_seed_rows", "synthesis_cfd_links_rows",
+                          "synthesis_mapping_input_rows"],
     # 大风场的「=1 且 Files 有大风场行」是两问，用复合探针逐项报（不是首个即停）：
     # 开关项硬判（写后应当为 1），Files 项 soft（多边形可选，见该探针 boundary）。
     "largepark_wake_rows": ["largepark_parameters_rows", "largepark_file_rows"],
@@ -534,6 +684,9 @@ def _result(probe, spec, status, count=None, boundary="", sql=None):
     return {"probe": probe, "label": (spec or {}).get("label", probe),
             "owner": (spec or {}).get("owner"), "gui_only": bool((spec or {}).get("gui_only")),
             "soft": bool((spec or {}).get("soft")),
+            # 「坏计数」标记：SQL 数的是不合判据的对象，报文措辞要跟着换
+            # （见 _message）。
+            "count_is_bad": bool((spec or {}).get("count_is_bad")),
             "status": status, "count": count, "boundary": boundary, "sql": sql}
 
 
@@ -631,7 +784,12 @@ def _title(titles, key):
 def _message(res, prefix):
     text = "{}：{}（探针 {}）".format(prefix, res["label"], res["probe"])
     if res["status"] == STATUS_MISSING:
-        text += " 在库中查不到"
+        if res.get("count_is_bad"):
+            # 坏计数探针：缺的不是「对象」，是「对象不合判据」——写成「查不到」会
+            # 把方向说反（现场会照着去找一个其实在库里的对象）。
+            text += " 存在 {} 个不合判据的对象".format(res.get("count"))
+        else:
+            text += " 在库中查不到"
     elif res["status"] == STATUS_UNKNOWN:
         return text + " 无法判定（{}）".format(res["boundary"] or "只读探针返回 unknown")
     if res.get("boundary"):

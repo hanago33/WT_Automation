@@ -836,14 +836,27 @@ class TestG5SampleCarriesCfdAndSynthesisRows(unittest.TestCase):
         self.assertIn("mup_cfd_import.py", scripts)
         self.assertIn("mup_synthesis_import.py", scripts)
         status = {s["sheet"]: s for s in report["steps"]}
-        for sheet, probe in (("cfd", "cfd_object_rows"),
-                             ("synthesis", "synthesis_seed_rows")):
+        # 2026-11-19（顺序依赖波 T2/T3）：cfd 步写后探针接成复合 cfd_outputs、
+        # synthesis 步接成复合 synthesis_outputs（成员见 mup_section_readiness.
+        # COMPOSITE_PROBES）。此前 cfd_outputs_rows 是「已注册但未接线」的死探针。
+        for sheet, probes in (("cfd", {"cfd_object_rows", "cfd_outputs_rows",
+                                       "cfd_computed_objects"}),
+                              ("synthesis", {"synthesis_seed_rows",
+                                             "synthesis_cfd_links_rows",
+                                             "synthesis_mapping_input_rows"})):
             step = status[sheet]
             self.assertEqual(step["status"], "ok", step)
             outputs = step["probes"]["output"]
             self.assertTrue(outputs, sheet)
-            self.assertEqual({o["probe"] for o in outputs}, {probe})
-            self.assertTrue(all(o["status"] == "ready" for o in outputs), outputs)
+            self.assertEqual({o["probe"] for o in outputs}, probes)
+            # 两条综合侧新探针的 SQL 数的是**不合判据的卡**（坏计数），假读通道恒回 1
+            # ⇒ 语义反转后是 soft missing（不拦，步仍 ok）。其余成员必须 ready。
+            for o in outputs:
+                if o["probe"] in ("synthesis_cfd_links_rows",
+                                  "synthesis_mapping_input_rows"):
+                    self.assertEqual(o["status"], "missing", o)
+                    continue
+                self.assertEqual(o["status"], "ready", o)
         # 十三步都在链上（2026-11-11 起 roughness 插在 terrain 与 weather 之间；
         # 样例没有 roughness 行、也没有 curtailment/large-park/export-result 行 → skipped 是合法语义，
         # 既有九个 sheet 全有行全 ok）
@@ -912,6 +925,96 @@ class TestG5PreflightSiteRetarget(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("全链预检 blocking", report["stopped"])
         self.assertEqual(calls, [], "被拦住了却还起了接口")
+
+
+class TestOrderDependencyWaveWiring(unittest.TestCase):
+    """2026-11-19 顺序依赖波（codex 工作区）：标题 / 探针接线 / 静态校验文案。
+
+    这三条都是**文案与接线**级别的收口，不改任何闸门的 fail 语义：
+      · cfd / comprehensive 板块标题从「发送…」改成「新建…（不发送计算）」——
+        Excel 链只建对象，发送是链外运行期动作；
+      · 写后探针接成复合（cfd_outputs / synthesis_outputs），terrain 换成站点作用域；
+      · validate_tables 把「本步依赖库内已算 CFD」「气象同名纽带」两条写清楚。
+    """
+
+    def _row(self, sheet: str, values: dict) -> list:
+        headers = HEADERS[sheet]
+        cells = [None] * len(headers)
+        for key, value in values.items():
+            cells[headers.index(key)] = value
+        return cells
+
+    def _validate(self, sheets: dict):
+        book = _write_book(sheets)
+        tables, _, base_dirs = eb.parse_workbook(book)
+        return eb.validate_tables(tables, base_dirs, query_rows=_fake_rows(5),
+                                 db="MUPLocalDb_x_verify")
+
+    def test_manifest_titles_say_build_only(self):
+        manifest = eb._load_manifest()
+        self.assertEqual(manifest["sections"]["cfd"]["title"],
+                         "新建 CFD 计算对象（不发送计算）")
+        self.assertEqual(manifest["sections"]["comprehensive"]["title"],
+                         "新建综合计算对象（不发送计算）")
+        # 板块键不变（GUI 绑定契约靠它）
+        self.assertIn("cfd", manifest["sections"])
+        self.assertIn("comprehensive", manifest["sections"])
+
+    def test_manifest_and_chain_output_probes_are_wired(self):
+        manifest = eb._load_manifest()
+        self.assertEqual(manifest["sections"]["terrain"]["outputProbe"],
+                         "terrain_mounted")
+        self.assertEqual(manifest["sections"]["cfd"]["outputProbe"], "cfd_outputs")
+        self.assertEqual(manifest["sections"]["comprehensive"]["outputProbe"],
+                         "synthesis_outputs")
+        chain = {item[0]: item[2] for item in eb.CHAIN}
+        self.assertEqual(chain["terrain"], "terrain_mounted")
+        self.assertEqual(chain["cfd"], "cfd_outputs")
+        self.assertEqual(chain["synthesis"], "synthesis_outputs")
+        # manifest 与 CHAIN 两处必须一致（探针名是这两处唯一的对接面）
+        for sheet, section in (("terrain", "terrain"), ("cfd", "cfd"),
+                               ("synthesis", "comprehensive")):
+            self.assertEqual(chain[sheet],
+                             manifest["sections"][section]["outputProbe"], sheet)
+
+    def test_synthesis_without_exemption_warns_about_cfd_result_precondition(self):
+        errors, warnings = self._validate({"synthesis": [self._row("synthesis", {
+            "site": "样例站", "case": "WT", "name": "综合A",
+            "clone-from": "综合1", "configuration": "不带绘图"})]})
+        self.assertEqual(errors, [], errors)
+        hit = [item for item in warnings if "9 族齐套 CFD 结果" in item]
+        self.assertTrue(hit, warnings)
+        self.assertIn("exit 7", hit[0])
+        self.assertIn("allow-no-cfd-result=true", hit[0])
+
+    def test_synthesis_with_exemption_warns_that_placeholder_is_unusable(self):
+        errors, warnings = self._validate({"synthesis": [self._row("synthesis", {
+            "site": "样例站", "case": "WT", "name": "综合A",
+            "clone-from": "综合1", "configuration": "不带绘图",
+            "allow-no-cfd-result": True})]})
+        self.assertEqual(errors, [], errors)
+        hit = [item for item in warnings if "刻意建占位综合" in item]
+        self.assertTrue(hit, warnings)
+        self.assertIn("运行期发送/计算不可用", hit[0])
+        # 豁免行不再重复「本步要求库内已有 9 族齐套」那条
+        self.assertFalse([item for item in warnings if "9 族齐套 CFD 结果" in item],
+                         warnings)
+
+    def test_cfd_row_without_directions_and_climatology_warns_about_same_name_rule(self):
+        errors, warnings = self._validate({"cfd": [self._row("cfd", {
+            "site": "样例站", "case": "WT"})]})
+        self.assertEqual(errors, [], errors)
+        hit = [item for item in warnings if "测风塔 label 相同" in item]
+        self.assertTrue(hit, warnings)
+        self.assertIn("exit 7", hit[0])
+
+    def test_cfd_row_with_foreign_climatology_mentions_mast_label_rule(self):
+        errors, warnings = self._validate({"cfd": [self._row("cfd", {
+            "site": "样例站", "case": "WT", "climatology": "不在本表的气象"})]})
+        self.assertEqual(errors, [], errors)
+        hit = [item for item in warnings if "不在 weather sheet" in item]
+        self.assertTrue(hit, warnings)
+        self.assertIn("名称还须与某座测风塔 label 相同", hit[0])
 
 
 class TestInterruptRecovery(unittest.TestCase):
