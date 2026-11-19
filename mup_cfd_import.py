@@ -1211,6 +1211,16 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
         elem_rows = mw._query_rows(
             db, "SELECT COUNT(*) FROM dbo.Elements WHERE Parent_Id=" + lit(site["id"])
                 + " AND Discriminator IN ('MTDElementMast','MTDElementWindTurbine');")
+        # C-05（写者侧闸门，2026-11-19）：Case 的默认配置行必须存在。
+        # dbo.Configurations.Name='CaseElementConfiguration' 是 GUI「默认配置」行，
+        # 运行期 case.Elements 从它取元素快照；行不在 ⇒ MUP 侧取配置时抛
+        # 「序列不包含任何匹配元素」（Sequence contains no elements），CFD 计算/预计算
+        # 直接失败。写者此前只查 Site 作用域的 Elements，看不见这条 Case 级前置条件。
+        # 只读 COUNT，不写库；查询失败走本段既有的 DB_GUARD 兜底（不吞异常）。
+        config_rows = mw._query_rows(
+            db, "SELECT COUNT(*) FROM dbo.Configurations WHERE Case_Id="
+                + lit(site["case_id"]) + " AND Name=" + mw._sql_text(DEFAULT_CONFIG_NAME)
+                + ";")
         existing = mw._query_rows(
             db, "SELECT COUNT(*) FROM dbo.ComputationObject co "
                 "JOIN dbo.CFD c ON c.Id=co.CFD_Id WHERE co.Parent_Id=" + lit(site["case_id"]) + ";")
@@ -1229,6 +1239,15 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
     if spec.require_element and int((elem_rows[0] or ["0"])[0] or 0) == 0:
         return mw.ImportResult(False, mw.ImportCode.PRECONDITION,
                                "站点没有测风塔/风机元素，无气象参考点可用（或 --allow-no-element）")
+    if int((config_rows[0] or ["0"])[0] or 0) == 0:
+        # fail-closed：不是「建对象失败」，是「建成了运行期必炸的对象」。
+        # 补救路径按任务书口径点名：先用 mup_site_import.py 建站/补配置行。
+        return mw.ImportResult(False, mw.ImportCode.PRECONDITION,
+                               "该 Case 缺少默认配置行（dbo.Configurations.Name=%s）；"
+                               "运行期 case.Elements 取元素会抛「序列不包含任何匹配元素」，"
+                               "CFD 计算/预计算随之失败；"
+                               "先用 mup_site_import.py 建站/补配置行"
+                               % DEFAULT_CONFIG_NAME)
     if int((existing[0] or ["0"])[0] or 0):
         notes.append("该 Case 已有 %s 个计算对象，本计划在其后追加" % existing[0][0])
     if "MTDSiteRoughnessDataWithDatabase" not in discs:
@@ -1254,7 +1273,9 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
             return mw.ImportResult(
                 False, mw.ImportCode.PRECONDITION,
                 "未能从站点测风塔关联的气象对象解出风向扇区（风频矩阵为空或缺失）；"
-                "请显式 --directions 22,45,...（或 --climatology NAME）")
+                "自动风向按 Climatologies.Name == 测风塔 Elements.Label 关联"
+                "（库内无 FK，这是唯一的纽带）；"
+                "请先核对两者名字一致，或显式 --directions 22,45,...（或 --climatology NAME）")
         chosen = usable[0]
         if len({c["climatology_name"] for c in usable}) > 1:
             notes.append("多个气象对象可用，取 %s-%sm" % (
