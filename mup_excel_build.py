@@ -1530,8 +1530,15 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                             .format(where, row["turbulence-model"]))
         if row.get("climatology") and row["climatology"] not in \
                 [r.get("name") for r in weather_rows]:
-            warnings.append("{} climatology={!r} 不在 weather sheet（若库内已有该对象可忽略本告警）"
+            warnings.append("{} climatology={!r} 不在 weather sheet（若库内已有该对象可忽略本告警；"
+                            "名称还须与某座测风塔 label 相同）"
                             .format(where, row["climatology"]))
+        # 2026-11-19（顺序依赖波 T4 / DECISIONS §二·4）：自动风向靠「气象对象名 == 测风塔
+        # label」这条纽带（mup_cfd_import 的同名解析）。两个都没填 ⇒ 只能走这条纽带，
+        # 对不上时写者会 exit 7，而报错文案不点名这条规则 ⇒ 这里提前点名。
+        if not row.get("directions") and not row.get("climatology"):
+            warnings.append("{} 未填 directions 也未填 climatology：自动风向要求库内气象对象名与"
+                            "测风塔 label 相同（D4）；对不上将 exit 7".format(where))
 
     for row in tables.get("synthesis", []):
         where = "synthesis 第 {} 行".format(row["_row"])
@@ -1556,6 +1563,20 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("wind-turbine-type") and row["wind-turbine-type"] not in turbine_names:
             warnings.append("{} wind-turbine-type={!r} 不在 turbine sheet（库内已有该机型可忽略）"
                             .format(where, row["wind-turbine-type"]))
+        # 2026-11-19（顺序依赖波 T4 / DECISIONS §二·1·§五）：Excel 链只到数据层——
+        # cfd 步只建对象、不发送计算，所以本步需要的「9 族齐套 CFD 结果」在链内**产不出来**，
+        # 只能来自库内已算完的 CFD（或链外运行期发送）。这里把两种形态都点名：
+        #   · 不豁免 → 若库内尚无已算完 CFD，写者会 exit 7（PRECONDITION）；
+        #   · 豁免   → 刻意建占位卡，运行期发送/计算不可用。
+        if row.get("allow-no-cfd-result"):
+            warnings.append("{} 刻意建占位综合：该卡关联 CFD 未算完，运行期发送/计算不可用"
+                            .format(where))
+        else:
+            warnings.append("{} 本步要求库内已有 9 族齐套 CFD 结果；Excel 链自身不发送计算"
+                            "（cfd 步只建对象）⇒ 若库内尚无已算完 CFD，本步将 exit 7"
+                            "（PRECONDITION）。仅为占位建卡请显式 allow-no-cfd-result=true"
+                            .format(where))
+
     # --- 综合作用域的两张 sheet（2026-11-10） -------------------------------------
     # 规则/参数语义（模式与 power_value 的搭配、Between 要 value_max、GeoJSON 的 Polygon
     # 形状与坐标系）owner 全在写者侧（mup_turbine_import.CurtailmentRule.validate、

@@ -151,7 +151,12 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
         # 静态校验零报错
         errors, v_warnings = meb.validate_tables(tables, base_dirs=base_dirs)
         self.assertEqual(errors, [])
-        self.assertEqual(v_warnings, [])
+        # 2026-11-19（顺序依赖波 T4）：综合步新增一条**预期内**的静态告警——Excel 链
+        # 只建对象、不发送计算，所以本步需要的「9 族齐套 CFD 结果」只能来自库内已算完
+        # 的 CFD；夹具的 synthesis 行没豁免 ⇒ 这条告警必须在（豁免行是另一条文案）。
+        self.assertEqual(len(v_warnings), 1, v_warnings)
+        self.assertIn("9 族齐套 CFD 结果", v_warnings[0])
+        self.assertIn("exit 7", v_warnings[0])
 
     def test_element_pcm_argv_forwarding(self):
         """测试 element sheet 的 PCM 与地面高程参数转发及校验拦截。"""

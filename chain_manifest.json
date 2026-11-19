@@ -71,22 +71,24 @@
       "outputProbe": "element_point_rows"
     },
     "cfd": {
-      "title": "发送 CFD 计算",
+      "title": "新建 CFD 计算对象（不发送计算）",
       "flow": "flow_packages/flow_definition_发送CFD计算.json",
       "flowPackageId": "发送CFD计算",
       "requiresRuntime": [],
       "dependsOn": ["project", "terrain", "weather", "turbine", "element"],
       "readyProbe": "cfd_preconditions",
-      "outputProbe": "cfd_outputs"
+      "outputProbe": "cfd_outputs",
+      "note": "2026-11-19（顺序依赖波）：标题从「发送 CFD 计算」改为「新建 CFD 计算对象（不发送计算）」——Excel 链只建对象（mup_cfd_import 只写创建期占位行，绝不写 CFDOutputs 结果、绝不启动求解），发送是链外运行期动作。板块键 cfd 不变（GUI 绑定契约仍指向 flow_definition_发送CFD计算.json，那是 GUI 侧的流程包）。outputProbe=cfd_outputs（复合：cfd_object_rows + cfd_outputs_rows + cfd_computed_objects）。"
     },
     "comprehensive": {
-      "title": "发送综合计算",
+      "title": "新建综合计算对象（不发送计算）",
       "flow": "flow_packages/flow_definition_发送综合计算.json",
       "flowPackageId": "发送综合计算",
       "requiresRuntime": [],
       "dependsOn": ["cfd", "element"],
       "readyProbe": "synthesis_preconditions",
-      "outputProbe": "synthesis_outputs"
+      "outputProbe": "synthesis_outputs",
+      "note": "2026-11-19（顺序依赖波）：标题从「发送综合计算」改为「新建综合计算对象（不发送计算）」——同 cfd 板块，Excel 链只建对象。readyProbe=synthesis_preconditions 追加两条 soft 项（cfd_results_ready / element_pcm_rows），它们把「本步依赖链外运行期动作」「零综合 seed 的 PCM 键源」显式写出来，但不阻断。outputProbe=synthesis_outputs（复合：synthesis_seed_rows + synthesis_cfd_links_rows + synthesis_mapping_input_rows）。"
     },
     "export_result": {
       "title": "导出计算结果",
