@@ -127,14 +127,25 @@ CHAIN: list[tuple[str, Optional[str], str]] = [
     # 新建模」会话里的两件独立库事——project 步串最前先建容器，site 步照旧建站点。
     ("project", "project", "project_rows"),
     ("site", "project", "site_case_rows"),
-    ("terrain", "terrain", "terrain_geodata_rows"),
+    # 2026-11-19（顺序依赖波 T3）：terrain 步的写后探针从全局目录表口径
+    # （terrain_geodata_rows = dbo.GeoData 行数）换成站点作用域的 terrain_mounted
+    # （Case_EnvironmentDatas→EnvironmentData→MTDSiteOrographyData）。
+    # 旧口径在 --mount-stream 路径下恒判「有」却与本步产物无关（该路径根本不写
+    # GeoData），且 dbo.GeoData 是无站点外键的全局目录表。terrain_geodata_rows 探针
+    # 已随之删除（无剩余引用）。
+    ("terrain", "terrain", "terrain_mounted"),
     ("roughness", "roughness", "roughness_mounted"),
     ("weather", "weather", "weather_climatology_rows"),
     ("turbine", "turbine", "turbine_type_rows"),
     ("element", "element", "element_point_rows"),
     ("mapping", "mapping", "mapping_element_rows"),
-    ("cfd", "cfd", "cfd_object_rows"),
-    ("synthesis", "comprehensive", "synthesis_seed_rows"),
+    # 2026-11-19（顺序依赖波 T2/T3）：cfd 步写后探针接成复合 cfd_outputs
+    # （cfd_object_rows + cfd_outputs_rows + cfd_computed_objects）——此前
+    # cfd_outputs_rows 是「已注册但未接线」的死探针；comprehensive 步接成复合
+    # synthesis_outputs（synthesis_seed_rows + synthesis_cfd_links_rows +
+    # synthesis_mapping_input_rows）。
+    ("cfd", "cfd", "cfd_outputs"),
+    ("synthesis", "comprehensive", "synthesis_outputs"),
     # 2026-11-10 接入：两个**综合作用域**步（挂站点上的综合，不挂站点本身）。
     #   · section=None：chain_manifest 是数据文件，本轮不改它；这两个板块没有 GUI 绑定
     #     键（GUI 的 section 白名单里没有它们，写进 sections 会被 mup_input_contract 判
@@ -1545,7 +1556,6 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("wind-turbine-type") and row["wind-turbine-type"] not in turbine_names:
             warnings.append("{} wind-turbine-type={!r} 不在 turbine sheet（库内已有该机型可忽略）"
                             .format(where, row["wind-turbine-type"]))
-
     # --- 综合作用域的两张 sheet（2026-11-10） -------------------------------------
     # 规则/参数语义（模式与 power_value 的搭配、Between 要 value_max、GeoJSON 的 Polygon
     # 形状与坐标系）owner 全在写者侧（mup_turbine_import.CurtailmentRule.validate、

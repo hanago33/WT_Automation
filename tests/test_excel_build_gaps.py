@@ -836,14 +836,27 @@ class TestG5SampleCarriesCfdAndSynthesisRows(unittest.TestCase):
         self.assertIn("mup_cfd_import.py", scripts)
         self.assertIn("mup_synthesis_import.py", scripts)
         status = {s["sheet"]: s for s in report["steps"]}
-        for sheet, probe in (("cfd", "cfd_object_rows"),
-                             ("synthesis", "synthesis_seed_rows")):
+        # 2026-11-19（顺序依赖波 T2/T3）：cfd 步写后探针接成复合 cfd_outputs、
+        # synthesis 步接成复合 synthesis_outputs（成员见 mup_section_readiness.
+        # COMPOSITE_PROBES）。此前 cfd_outputs_rows 是「已注册但未接线」的死探针。
+        for sheet, probes in (("cfd", {"cfd_object_rows", "cfd_outputs_rows",
+                                       "cfd_computed_objects"}),
+                              ("synthesis", {"synthesis_seed_rows",
+                                             "synthesis_cfd_links_rows",
+                                             "synthesis_mapping_input_rows"})):
             step = status[sheet]
             self.assertEqual(step["status"], "ok", step)
             outputs = step["probes"]["output"]
             self.assertTrue(outputs, sheet)
-            self.assertEqual({o["probe"] for o in outputs}, {probe})
-            self.assertTrue(all(o["status"] == "ready" for o in outputs), outputs)
+            self.assertEqual({o["probe"] for o in outputs}, probes)
+            # 两条综合侧新探针的 SQL 数的是**不合判据的卡**（坏计数），假读通道恒回 1
+            # ⇒ 语义反转后是 soft missing（不拦，步仍 ok）。其余成员必须 ready。
+            for o in outputs:
+                if o["probe"] in ("synthesis_cfd_links_rows",
+                                  "synthesis_mapping_input_rows"):
+                    self.assertEqual(o["status"], "missing", o)
+                    continue
+                self.assertEqual(o["status"], "ready", o)
         # 十三步都在链上（2026-11-11 起 roughness 插在 terrain 与 weather 之间；
         # 样例没有 roughness 行、也没有 curtailment/large-park/export-result 行 → skipped 是合法语义，
         # 既有九个 sheet 全有行全 ok）

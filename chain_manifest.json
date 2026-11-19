@@ -29,7 +29,7 @@
       "terrainCrsGate": true,
       "dependsOn": [],
       "readyProbe": "none",
-      "outputProbe": "terrain_geodata_rows"
+      "outputProbe": "terrain_mounted"
     },
     "project": {
       "title": "新建工程项目",
@@ -77,7 +77,7 @@
       "requiresRuntime": [],
       "dependsOn": ["project", "terrain", "weather", "turbine", "element"],
       "readyProbe": "cfd_preconditions",
-      "outputProbe": "cfd_object_rows"
+      "outputProbe": "cfd_outputs"
     },
     "comprehensive": {
       "title": "发送综合计算",
@@ -86,7 +86,7 @@
       "requiresRuntime": [],
       "dependsOn": ["cfd", "element"],
       "readyProbe": "synthesis_preconditions",
-      "outputProbe": "synthesis_seed_rows"
+      "outputProbe": "synthesis_outputs"
     },
     "export_result": {
       "title": "导出计算结果",
