@@ -2,6 +2,8 @@
 
 > 适用版本：WT_Automation `ai/session-5`（2026-11-16）。
 > 入口：`mup_excel_build.py`。样例工作簿：`samples/e2e_fullchain_sample.xlsx`。
+> 2026-11-19 增补：链外前置 / 高程盲区 / 三口径边界（§2、§5.3、§5.5、§5.9、§5.10、§7.1），
+> 依据当日的顺序依赖审计波（`docs/04-调研与对标/业务流顺序依赖审计_20261119.md`）。
 
 ## 1. 它是什么、不是什么
 
@@ -46,8 +48,8 @@
 | 6 | `turbine` | `mup_turbine_import` | `.wtg` → blob → 12 行 |
 | 7 | `element` | `mup_element_import` | mast / turbine / result 点位 |
 | 8 | `mapping` | `mup_mapping_import` | `Quad_*` 绘图区域 |
-| 9 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照（不发送计算） |
-| 10 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆 |
+| 9 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照：**只建对象、不发送计算**（发送/起算与高程都在链外，见 §5.9） |
+| 10 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆；要求库内**已有 9 族 CFD 结果**（链内无产出者，见 §5.10） |
 | 11 | `curtailment` | `mup_turbine_import` | `--curtailment-json` 分支；一行=一条规则 |
 | 12 | `large-park` | `mup_largepark_import` | 一行=一座综合的大风场配置 |
 | 13 | `export-result` | `mup_offline_export` | 离线导出（只读 Vault，无库写） |
@@ -55,6 +57,20 @@
 空 sheet 或缺 sheet ⇒ 该步 skipped（不是错误）。**例外**：`project` / `site` 只要
 sheet 在场且列头合法，就必须有数据行，否则静态校验直接报错停链——拦的是
 「半声明的意图」，也避免下游在接口里才崩。
+
+> **链序与运行期顺序是两条时间轴（必读）**：上面 13 步只覆盖**数据层**。
+> 运行期还有一串动作——登录身份 → 运行时装配 → **高程作业** → 提交并起算 → 算完回写
+> → 9 族结果落 vault——它们全部在链外，链既不触发也无法验证。因此
+> **链跑绿 ≠ 运行期可发送**。链内明确不可达的三处前置：
+>
+> | 前置 | 卡在哪一步 | 链内有没有产出者 |
+> |---|---|---|
+> | CFD 结果 9 族齐套 | 第 10 步 `synthesis` | **没有**（第 9 步只建对象，绝不发送计算） |
+> | 高程作业已跑、父作业号已回填 | 第 9 步（运行期发送时才用到） | **没有**（无步骤、无探针、库面无列） |
+> | Vault 的 `{CaseGUID}_synthesis_{n}.wrp` | 第 13 步 `export-result` | **没有**（导出只读，不计算） |
+>
+> 完整判据、只读自检 SQL 与「三口径」说明见
+> `docs/04-调研与对标/业务流顺序依赖审计_20261119.md`。
 
 ## 3. 安全与 fail-closed
 
@@ -272,6 +288,13 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `tile-deg` | int | | 分幅边长（度）；留空 = 5（地形口径）。只在填了 `tiles` 时生效 |
 | `area-latlon` | str | | 计算区域地理范围 `minLat,minLon,maxLat,maxLon`（如 `23.5,98.5,27.5,102.5`）。留空 = 覆盖判定 `unknown` |
 
+> **`require-peer` 在一条龙模式下请留空（链序与判据成环，不是 bug）**：terrain 写后校验会看
+> 「同一 Case 下是否已有粗糙度挂载」，`require-peer=true` 时**硬失败**
+> （`mup_terrain_import.py:1655-1663`），而链序是 terrain(3) → roughness(4) ⇒ 新站第 3 步
+> 必然还没有粗糙度挂载 ⇒ **填 true 会让链停在第 3 步**。默认留空只告警。
+> 把 roughness 提到 terrain 之前虽然能让该判据成立，但会改链序与静态校验，本波裁决
+> 「只改文档、不动链序」；只有已在站点上手工挂过粗糙度、或单步调用 terrain 时才按需开启。
+
 > **中心只由 site 决定。** terrain 行不再有 `center-x` / `center-y`：站点与工况的中心
 > 由 `mup_site_import` 按项目范围推导，是绘图/风机/CFD 的共同参照原点，挂载地形不得
 > 重定位它（2026-11-16「WT 坐标偏差」即旧实现用 DEM 四角中心覆盖站点中心所致）。
@@ -416,7 +439,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `name` | str | ✔ | 气象对象名；建议与 `element` 的 mast label 同名（自动风向纽带） |
+| `name` | str | ✔ | 气象对象名。**命名规则 = 测风塔 label**（D4 纽带）：`cfd.directions` 留空时靠 `Climatologies.Name == Elements.Label` 解风向，对不上则 cfd 步 `exit 7` |
 | `tim` | path | | 内部 `.tim`（单高度）；与 `mast-txt` 互斥 |
 | `tim-from` | str | | 按库内气象对象名反查内部 `.tim`（单高度）；与 `mast-txt` 互斥 |
 | `mast-txt` | path | | Windographer `*-tim.txt`；自动转内部 `.tim`，**多高度时序的唯一来源** |
@@ -432,6 +455,17 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `elev` | float | | |
 | `access-level` | enum | | |
 | `owner-id` / `require-freq` | str/bool | | |
+
+> **命名规则（D4：自动风向的唯一耦合点，必读）**：`cfd` 行留空 `directions` 时，
+> 写者按 `Climatologies.Name == Elements.Label` 到站点测风塔上找气象对象、再解风向扇区
+> （`mup_cfd_import.py:1245-1258`）。名字对不上 ⇒ 第 9 步 fail-closed（`exit 7`），
+> 而报文只说「未能从站点测风塔关联的气象对象解出风向扇区」，**不会**提示「名字对不上」。
+>
+> - 链上 `weather_sector_linkage_rows` 是 **soft** 探针（`mup_section_readiness.py:266-276`），
+>   只告警不拦；写后探针 `weather_climatology_rows` 只数全局气象对象个数，不核名字。
+> - 兜底：给 `cfd.directions` 显式填风向集合，就不再依赖同名纽带。
+> - `mup_project_excel_fill` 入口按 `<塔>_<轮毂高>_Auto` 命名（与 label 必然不同名），
+>   已改为显式推导风向，见 §7.0。
 
 **多高度**：`height` 是主高度，`extra-heights` 逐层追加；`ti-height`/`tisd-height`
 可分别指向任意一层（写者校验必须是 `--height` 之一）。多高度**时序**必须来自
@@ -580,6 +614,24 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 > 之外的值）。键在白名单内但值是集合外枚举 ⇒ 要开 `allow-unknown-enum`；键本身不在
 > 白名单 ⇒ 要开 `allow-unknown-params`。两者互不替代。
 
+> **本步只建对象：发送、起算与高程都在链外（必读）**
+>
+> - 写者只写 `CFD` 容器 + `ComputationObject(DASCFDObject)` + `CFDOutputs` / `PostCFDOutputs`
+>   占位行（`ExecutionStatus=0`），**不发计算、不写 `CFDResultFiles`**。板块标题因此定为
+>   「新建 CFD 计算对象（不发送计算）」——同一板块、同一写者，只是名字不再暗示已发送。
+> - 运行期真实顺序是：高程作业 → 回填父作业号 → CFD 块 `Start` → 算完回写。
+>   MUP 侧 `Add` 只把块登记进执行器（`autostart=false`），真正起算靠
+>   `MTDComputationControllerObject.Start(forced, priority)`——链上没有对应步骤。
+> - **高程状态在库面不可观测**：高程对象只在 MUP 进程内存里；库里没有高程表，也没有
+>   `HPCJobId` 类列（全库 `sys.columns LIKE '%Elev%'` 只命中 `Climatologies.GroundElevation`）。
+>   不要试图用 SELECT 判断「高程跑没跑」。
+> - **条件 A 短路**：本 Case 里**任一** CFD 已有结果文件时，`PrepareCFDBase` 会整条跳过高程、
+>   把父作业号传 `-1`（`DASController::PrepareCFDBase` 偏移 31–83 / 405–429）。
+>   副本库 DEMO 站即此形态（17 个 CFD，16 已算）⇒ 之后发任何 CFD 都不带高程。
+>   排查先跑 §6 的 J8（本 Case 已算 CFD 数）。
+> - 高程终态 ≠ 9 会**连带取消**其 CFD 子任务，客户端只看到 `1000#Cancelled`
+>   （该字符串不含原因），见 §7.1。
+
 ### 5.10 synthesis
 
 | 列 | 类型 | 必填 | 说明 |
@@ -628,6 +680,14 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 未写库）」）。这一列只放行「探针读得到、但确认没有 CFD 具备完整结果族」的前置门禁
 （豁免时写者记一条 note：「已显式豁免：工况无完整 CFD 结果」）；**不放行写后校验**，
 也不改变「部分齐套 ⇒ 放行并告警」的口径。
+
+**链外前置（必读）**：未豁免时，本步要求库内**已有**「9 族结果齐套」的 CFD
+（写者门禁 `_judge_cfd_results`，`mup_synthesis_import.py:2309-2366`），而链内没有任何
+一步能产出结果（第 9 步只建对象）⇒ **一条龙模式下本步必然 `exit 7`**，除非该 Case 的
+CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这道判定：建出的综合卡其
+`WRAAnalysis_CFDs` 指向未算完的 CFD，**运行期不可用**（发送后要么读不到结果、要么在资源
+估算处失败）。该列只用于「刻意建占位综合」；正式建站请先发 CFD、算完、再跑第 10 步。
+判据见 §6 的 J3 / ⑦ / ⑦b，背景见 `docs/04-调研与对标/业务流顺序依赖审计_20261119.md`。
 
 #### 5.10.1 高级参数覆盖（`params` / `--param`）
 
@@ -908,6 +968,49 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 前两者本应**一致**（不一致时 MUP 综合配置会提醒），不一致即告警要求核对。
 `synthesis.height` 的模板值是 80（示例数值，实际业务随项目变），本入口会覆盖成
 真实测量高度，避免删掉 `element-height` 后 80 静默顶上。
+
+### 7.1 运行期边界（2026-11-19 增补）
+
+**a. `1000#Cancelled` 多半是父终态联动，不是超时**
+
+`1000#Cancelled` 是 MUP 客户端字面量（`DASCFDController.dll` 的 `#US` 偏移 0x145），
+写在 `ExecutionEndedCallback` 与 `UpdateInfo` 两处，**不含原因**。最高概率的上游是：
+高程控制器终态 ≠ 9（Ok）时，`MTDComputationControllerObject::Finished` 走 `CancelChilds()`
+把名下 CFD 子任务全部取消（谓词只挑 `Status ∈ {0,2,4}` 的子对象）。也就是说——
+**高程失败 ⇒ CFD 被连带取消 ⇒ 客户端只看到 `1000#Cancelled`**。
+另外两种：本地显式 `Cancel()`、集群侧取消（客户端链路无任何身份校验层）。
+
+排查顺序（只读/日志面）：①高程控制器终态瞬间的 `Status/FinalStatus/HPCJobId`；
+②`Cancel`/`CancelChilds` 进入记录；③CFD 控制器第一次离开 4(Running) 时的值；
+④HPC `JobStateChanged` 原始值（512=取消、256=失败、128=成功）；
+⑤集群三元组「高程作业号 / CFD 作业号 / 父作业号」——父作业号 = `-1` 即高程没先跑；
+⑥`CFDOutputs.ErrorCode` 原文（失败分支会写真实消息，不是取消）。
+库面只能查 `CFDOutputs.ExecutionStatus / ErrorCode`，**查不到高程**。
+
+**b. PostCFD 早退导致 `Add` 抛 `KeyNotFoundException`（MUP 侧缺陷）**
+
+`RunPostCFD` 有三条硬校验（工况已装载 / 工况 CFD 全装载 / 工况元素全装载），任一不过就
+返回 null **且不写 `postcfd` 字典**；而 `Add` 在随后无条件取 `postcfd[caseTopo].HPCJobId`
+⇒ `KeyNotFoundException`（不是干净的拒绝）。本仓写者恒写 `Elements.IsFromPostCFD=0`，
+PostCFD 分支**结构性不触发**，所以链产物踩不到；**外来数据**（别处导入的
+`IsFromPostCFD=1` 元素）才可能触发。遇到时先查 §6 判据 ⑥：非空即说明会走 PostCFD 分支，
+须先确认工况已跑完 PostCFD 并具备线程身份/集群凭据。
+
+**c. 链跑绿 ≠ 运行期可发送；「算完」有三个口径**
+
+链的探针只数数据层行数，运行期状态（高程、起算、结果回写）零覆盖。判「这个 CFD 算完了没有」
+时注意三个口径**不等价**：
+
+| 口径 | 判据 | 谁在用 |
+|---|---|---|
+| 写者门禁 | `CFDResultFiles × Files` 凑齐 **9 族** | `mup_synthesis_import._judge_cfd_results`（唯一发送前拦截点） |
+| 运行期 | `CFDOutputs.ExecutionStatus == 2` | MUP PostCFD 的 CFD 过滤 |
+| 磁盘 | vault 里结果文件真实存在且可读 | 综合作业读结果文件 |
+
+金样上三者恰好吻合，差异因此长期不暴露；一旦「库行齐套但状态非 2」「状态 2 但族不齐」
+「族齐但文件缺失」三者出现其一，就会出现「写者放行、运行期失败」。内网自检请用
+`docs/04-调研与对标/业务流顺序依赖审计_20261119.md` §4 的 ⑦ + ⑦b 双查，
+不要只看 `PostCFDOutputs`（33 行全为 `ExecutionStatus=0`，拿它当「算完」判据必然误判）。
 
 ### 其他坑
 
