@@ -463,6 +463,17 @@ SYNTHESIS_COLUMNS = {
     "allow-no-cfd-result": _col(
         "bool", note="豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合"
                      "做占位才用；结果登记探针读不到仍 fail-closed"),
+    # 2026-11-19（计算完成等待，DB 状态面）：两步之间的**可选**运行期等待列。
+    # 只有正数才生效；apply 时阻塞等待，dry-run 只记 skipped（不空等）。判据 owner 是
+    # mup_compute_wait（只读 SELECT：CFDOutputs/ExecutionStatus/ErrorCode +
+    # CFDResultFiles×Files 族数），与 Vault 文件面的 mup_completion_watch 分工见该模块
+    # docstring。目标集合与综合写者链接 CFD 的口径一致（同 Case 的 DASCFDObject，
+    # 可按本行 stability 过滤），避免把占位对象算进「等不完」的集合。
+    "wait-cfd-timeout-min": _col(
+        "float", note="apply 时在跑本步前等待该 Case 的 CFD 全部算完，最长 N 分钟"
+                      "（留空=不等，沿用写者 9 族门禁）；超时/失败/取消均停链并给出逐对象状态"),
+    "wait-cfd-poll-seconds": _col(
+        "int", note="等待 CFD 的轮询间隔秒（默认 30，最小 1；只读 SELECT）"),
 }
 
 # 这 5 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
@@ -557,6 +568,14 @@ EXPORT_COLUMNS = {
     # 列值透传给 verify_artifact，格式（ISO-8601 / epoch）由其判定，给错值即 failed。
     "sent-at": _col("str", note="综合发送时间（ISO-8601 或 epoch 秒）；给了才评估 freshness 门，"
                                 "留空=不评估（manifest 记 freshness gate not evaluated）"),
+    # 2026-11-19（计算完成等待，DB 状态面）：导出前等待目标综合算完。留空=不等
+    # （沿用既有导出校验：.wrp 发现不到即 failed）；正数才生效，dry-run 只记 skipped。
+    "wait-synthesis-timeout-min": _col(
+        "float", note="apply 时在导出前等待该 Case 下 synthesis 号对应的综合算完，"
+                      "最长 N 分钟（留空=不等）；判据=WROutputs.ExecutionStatus=2 且 "
+                      "ErrorCode 为空；超时/失败/取消均停链"),
+    "wait-synthesis-poll-seconds": _col(
+        "int", note="等待综合的轮询间隔秒（默认 30，最小 1；只读 SELECT）"),
 }
 
 SHEET_COLUMNS: dict[str, dict[str, dict]] = {
@@ -1338,6 +1357,68 @@ def _validate_tile_columns(row: dict, where: str, default_deg: int,
                 "请补分幅或修正 area-latlon".format(where, len(missing), shown, tail))
 
 
+def _validate_wait_columns(row: dict, where: str, timeout_col: str, poll_col: str,
+                           errors: list[str]) -> None:
+    """等待列的行内校验（只判值域；等待本身是只读动作，不碰库）。"""
+    timeout = row.get(timeout_col)
+    if timeout is not None and float(timeout) < 0:
+        errors.append("{} {}={} 不能为负（留空=不等待）".format(where, timeout_col, timeout))
+    poll = row.get(poll_col)
+    if poll is not None and int(poll) < 1:
+        errors.append("{} {}={} 必须 ≥1 秒".format(where, poll_col, poll))
+
+
+def _wait_timeout_seconds(minutes) -> Optional[float]:
+    """列值（分钟）→ 秒；None/非正数 = 不等待。类型已由 _coerce 保证，这里只兜底。"""
+    if minutes is None:
+        return None
+    try:
+        value = float(minutes)
+    except (TypeError, ValueError):
+        return None
+    return value * 60.0 if value > 0 else None
+
+
+def _synthesis_wait_specs(rows: list[dict], default_site: Optional[str]) -> list[dict]:
+    """synthesis 行 → 去重后的 CFD 等待规格（同 case+stability 取最长超时）。
+
+    case 列优先（GUID 或站点名，解析归 mup_compute_wait.resolve_case_id）；缺省用
+    站点名（行 site 或 default_site）。目标无法确定的行在 validate_tables 已报错，
+    这里静默跳过，不制造第二套判据。
+    """
+    specs: dict[tuple, dict] = {}
+    for row in rows:
+        timeout = _wait_timeout_seconds(row.get("wait-cfd-timeout-min"))
+        if timeout is None:
+            continue
+        token = str(row.get("case") or row.get("site") or default_site or "").strip()
+        if not token:
+            continue
+        key = (token, row.get("stability"))
+        spec = specs.setdefault(key, {
+            "case_token": token, "stability": row.get("stability"),
+            "timeout_seconds": 0.0, "poll_seconds": None})
+        spec["timeout_seconds"] = max(spec["timeout_seconds"], timeout)
+        poll = row.get("wait-cfd-poll-seconds")
+        if poll is not None:
+            spec["poll_seconds"] = max(spec["poll_seconds"] or 0.0, float(poll))
+    return list(specs.values())
+
+
+def _default_wait_runner(**kwargs):
+    """等待执行通道（延迟 import：mup_compute_wait 只被真正等待的行拉进来）。"""
+    import mup_compute_wait as cw
+    return cw.run_wait(**kwargs)
+
+
+def _wait_summary(frame: dict) -> dict:
+    """等待 frame → manifest 可序列化摘要（保留逐对象证据，内网排障靠它）。"""
+    keys = ("ok", "kind", "status", "reason", "db", "caseToken", "caseId",
+            "stability", "synthesis", "elapsedSeconds", "pollCount", "counts",
+            "targets", "problems")
+    return {key: frame.get(key) for key in keys if key in frame}
+
+
 def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                     query_rows: Optional[Callable] = None,
                     db: Optional[str] = None,
@@ -1576,6 +1657,14 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                             "（cfd 步只建对象）⇒ 若库内尚无已算完 CFD，本步将 exit 7"
                             "（PRECONDITION）。仅为占位建卡请显式 allow-no-cfd-result=true"
                             .format(where))
+        # 2026-11-19：等待列（可选）。设了超时就必须能确定目标 Case，否则等到超时才报
+        # 「解析不到」是白等几小时。
+        _validate_wait_columns(row, where, "wait-cfd-timeout-min",
+                               "wait-cfd-poll-seconds", errors)
+        if _wait_timeout_seconds(row.get("wait-cfd-timeout-min")) is not None \
+                and not (row.get("case") or row.get("site") or default_site):
+            errors.append("{} 设置了 wait-cfd-timeout-min 但目标 Case 无法确定："
+                          "case/site 都为空且 site sheet 不是恰好一个站点".format(where))
 
     # --- 综合作用域的两张 sheet（2026-11-10） -------------------------------------
     # 规则/参数语义（模式与 power_value 的搭配、Between 要 value_max、GeoJSON 的 Polygon
@@ -1635,6 +1724,8 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             if resolved.exists() and not resolved.is_dir():
                 errors.append("{} output-dir={} 已存在且不是目录（五件套落盘目录被文件占用）"
                               .format(where, resolved))
+        _validate_wait_columns(row, where, "wait-synthesis-timeout-min",
+                               "wait-synthesis-poll-seconds", errors)
 
     # --- 命名唯一性 ---
     # turbine 的行键是 (name, air-density)：同名多行 = 同一机型的多套密度曲线（P1-11），
@@ -2835,6 +2926,9 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
         "production_kind": production_kind,
         "overwrite": bool(row.get("overwrite")),
         "sent_at": sent_at,
+        # 2026-11-19：导出前的综合完成等待（可选；None/非正数=不等）。
+        "wait_synthesis_timeout_min": row.get("wait-synthesis-timeout-min"),
+        "wait_synthesis_poll_seconds": row.get("wait-synthesis-poll-seconds"),
         "row": row["_row"],
     }, None
 
@@ -2851,6 +2945,7 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                             file_journals: Optional[list[Path]] = None,
                             rollback_plan_sink: Optional[list[dict]] = None,
                             in_flight_box: Optional[dict] = None,
+                            wait_runner: Optional[Callable] = None,
                             manifest_callback: Optional[Callable[[Optional[dict]], None]] = None) -> list[dict]:
     """export_result 步的专用执行分支：填好 step，返回 rollback_plan 追加段。
 
@@ -2910,6 +3005,37 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
         # 与 CLI 帮助“export_result 的 .wrp 发现同源”相悖——副本 vault 场景会静默导错源。
         job["vault_root"] = vault_root
         job["dry_run"] = not apply
+        # 2026-11-19（计算完成等待，DB 状态面）：导出前等目标综合算完（可选的
+        # wait-synthesis-timeout-min 列）。等待是只读 SELECT，不是本链的「发送」——
+        # 判据 owner = mup_compute_wait（WROutputs.ExecutionStatus=2 且 ErrorCode 空）。
+        # dry-run 不空等：只记 skipped，保持「dry-run 快速判可执行性」的既有语义。
+        wait_seconds = _wait_timeout_seconds(job.get("wait_synthesis_timeout_min"))
+        if wait_seconds is not None:
+            wait_record = {
+                "kind": "synthesis", "caseToken": job["case"],
+                "synthesis": job["synthesis"], "timeoutSeconds": wait_seconds,
+            }
+            if not apply:
+                wait_record["skipped"] = "dry-run（等待只在 apply 生效）"
+                step.setdefault("waits", []).append(wait_record)
+            else:
+                runner_wait = wait_runner or _default_wait_runner
+                try:
+                    frame = runner_wait(
+                        db=db, kind="synthesis", case_token=job["case"],
+                        synthesis=job["synthesis"], timeout_seconds=wait_seconds,
+                        poll_seconds=job.get("wait_synthesis_poll_seconds"))
+                except Exception as exc:  # noqa: BLE001 —— 等待通道失败=本步失败
+                    step["status"] = "failed"
+                    step["reason"] = "{}：等待综合计算完成失败——{}".format(where, exc)
+                    return rollback_entries
+                wait_record.update(_wait_summary(frame))
+                step.setdefault("waits", []).append(wait_record)
+                if not frame.get("ok"):
+                    step["status"] = "failed"
+                    step["reason"] = "{}：等待综合计算完成未通过——{}".format(
+                        where, frame.get("reason") or frame.get("status"))
+                    return rollback_entries
         # P0-4：export-result 是零库写的纯文件段。每次导出派生独立 journal，
         # 五件套+manifest 逐条记录；rollback_sequence 允许「无 SQL 的纯文件段」，
         # 失败时由 run_chain 的自动回滚只跑文件撤销。
@@ -3306,6 +3432,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               mup_vault_root: Optional[str] = None,
               assume_curtailment_enabled: bool = False,
               sql_runner: Optional[Callable] = None,
+              wait_runner: Optional[Callable] = None,
               recover_stale: bool = False) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
@@ -3315,6 +3442,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     sql_runner：回滚 SQL 执行通道（测试注入；缺省 default_sql_runner）。
     export_runner / case_resolver（2026-11-08）：export_result 步的执行与解析通道，
     生产实现见 _default_export_runner / _default_case_resolver，测试可注入替身。
+    wait_runner（2026-11-19）：计算完成等待通道（只读 SELECT，DB 状态面）。synthesis 行
+    设了 wait-cfd-timeout-min 时在本步前等 CFD 全部算完；export-result 行设了
+    wait-synthesis-timeout-min 时在导出前等综合算完。生产实现 =
+    mup_compute_wait.run_wait；测试注入替身。dry-run 一律不空等（只记 skipped）。
     allow_production_vault_readonly（P3-9）：显式允许 export 步的 --vault-root 指向
     生产 vault（只读导出；缺省拒，fail-closed）。
     mup_vault_root（`--mup-vault-root`）：MUP 用户工作区，只转发给 large-park 步的
@@ -3820,6 +3951,50 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     stopped = "步骤 {} 就绪预检未过".format(sheet)
                     break
 
+            # 2026-11-19（计算完成等待，DB 状态面）：synthesis 行可声明
+            # wait-cfd-timeout-min，先等该 Case 的 CFD 全部算完再跑写者。等待失败/
+            # 超时/取消 → 停链，并把逐对象状态留在 step.waits（内网排障不靠猜）。
+            # dry-run 只记 skipped（保持「快速判可执行性」语义）。
+            if sheet == "synthesis":
+                wait_specs = _synthesis_wait_specs(rows, default_site)
+                if wait_specs:
+                    step["waits"] = []
+                    wait_failed = False
+                    runner_wait = wait_runner or _default_wait_runner
+                    for spec in wait_specs:
+                        record = {"kind": "cfd", **spec}
+                        if not apply:
+                            record["skipped"] = "dry-run（等待只在 apply 生效）"
+                            step["waits"].append(record)
+                            continue
+                        try:
+                            frame = runner_wait(
+                                db=db, kind="cfd", case_token=spec["case_token"],
+                                stability=spec["stability"],
+                                timeout_seconds=spec["timeout_seconds"],
+                                poll_seconds=spec["poll_seconds"])
+                        except Exception as exc:  # noqa: BLE001
+                            step["status"] = "failed"
+                            step["reason"] = "等待 CFD 计算完成失败：{}".format(exc)
+                            steps.append(step)
+                            _save_manifest("running", in_flight_val=None)
+                            stopped = "步骤 {} 等待 CFD 计算完成失败".format(sheet)
+                            wait_failed = True
+                            break
+                        record.update(_wait_summary(frame))
+                        step["waits"].append(record)
+                        if not frame.get("ok"):
+                            step["status"] = "failed"
+                            step["reason"] = "等待 CFD 计算完成未通过：{}".format(
+                                frame.get("reason") or frame.get("status"))
+                            steps.append(step)
+                            _save_manifest("running", in_flight_val=None)
+                            stopped = "步骤 {} 等待 CFD 计算完成未通过".format(sheet)
+                            wait_failed = True
+                            break
+                    if wait_failed:
+                        break
+
             if sheet == "export-result":
                 # 专用分支（不走 build_argv/_run_interface，理由见 CHAIN 注释与本文件头）。
                 # 终末步：call_index 推进只为 rollback_plan 的 order 可读，不再有后续调用。
@@ -3831,6 +4006,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     allow_production_vault_readonly=allow_production_vault_readonly,
                     out_dir=out_dir_path, run_id=run_id, file_journals=file_journals,
                     rollback_plan_sink=rollback_plan, in_flight_box=in_flight_box,
+                    wait_runner=wait_runner,
                     manifest_callback=lambda inf: _save_manifest("running", in_flight_val=inf, current_step=step))
                 call_index += len(rows)
                 steps.append(step)

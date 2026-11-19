@@ -1078,5 +1078,158 @@ class TestExportResultSentAt(unittest.TestCase):
         self.assertIsNone(mock_export.call_args.kwargs.get("sent_at"))
 
 
+class TestExportSynthesisWaitGate(unittest.TestCase):
+    """2026-11-19（计算完成等待，DB 状态面）：导出前的综合完成等待。
+
+    等待是只读 SELECT，判据 owner = mup_compute_wait（WROutputs.ExecutionStatus=2
+    且 ErrorCode 空）。本类锁四件事：
+      · apply 时等待发生在导出通道之前，并把 frame 逐对象证据记进 step.waits；
+      · 等待未通过/通道异常 → 步 failed 停链，导出通道一次都不被调；
+      · dry-run 只记 skipped，不空等（保持「快速判可执行性」语义）；
+      · 不填等待列 = 旧路径零变化（不出 waits 键、不调等待通道）。
+    """
+
+    def _book(self, **kw):
+        values = {"case": GUID, "synthesis": 2,
+                  "output-dir": str(Path(tempfile.mkdtemp()) / "04-WT输出")}
+        values.update(kw)
+        return _write_book({"site": [SAMPLE_SITE],
+                            "export_result": [_export_row(**values)]})
+
+    def _export_runner(self, events):
+        def _runner(job):
+            events.append(("export", dict(job)))
+            _write_deliverables(Path(job["output_dir"]), job["name"],
+                                int(job["synthesis"]),
+                                case=str(job.get("case") or ""))
+            return {"ok": True, "exit_code": 0, "code": "export",
+                    "message": "五件套+manifest 已生成（桩）", "files": {}}
+        return _runner
+
+    def _run(self, path, events, wait_runner, apply=True):
+        return eb.run_chain(path, "MUPLocalDb_x_verify", apply=apply,
+                            out_dir=Path(tempfile.mkdtemp()),
+                            query_rows=_fake_rows(1),
+                            runner=_interface_runner([]),
+                            export_runner=self._export_runner(events),
+                            case_resolver=_fixed_resolver(),
+                            sql_runner=_ok_sql, wait_runner=wait_runner)
+
+    def test_wait_precedes_export_and_records_evidence(self):
+        events = []
+
+        def wait_runner(**kwargs):
+            events.append(("wait", kwargs))
+            return {"ok": True, "kind": kwargs["kind"], "status": "completed",
+                    "reason": "综合：全部完成 1/1（0s）",
+                    "counts": {"total": 1, "done": 1}, "targets": [],
+                    "problems": []}
+
+        path = self._book(**{"wait-synthesis-timeout-min": 15,
+                             "wait-synthesis-poll-seconds": 7})
+        report = self._run(path, events, wait_runner)
+        self.assertTrue(report["ok"], report["stopped"])
+        waits = [kw for kind, kw in events if kind == "wait"]
+        self.assertEqual(len(waits), 1)
+        self.assertEqual(waits[0]["db"], "MUPLocalDb_x_verify")
+        self.assertEqual(waits[0]["kind"], "synthesis")
+        self.assertEqual(waits[0]["case_token"], GUID)
+        self.assertEqual(waits[0]["synthesis"], 2)
+        self.assertEqual(waits[0]["timeout_seconds"], 15 * 60.0)
+        self.assertEqual(waits[0]["poll_seconds"], 7.0)
+        first_wait = next(i for i, item in enumerate(events) if item[0] == "wait")
+        first_export = next(i for i, item in enumerate(events) if item[0] == "export")
+        self.assertLess(first_wait, first_export, "先等综合算完，再导出")
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "ok", step.get("reason"))
+        self.assertEqual(len(step["waits"]), 1)
+        self.assertEqual(step["waits"][0]["status"], "completed")
+        self.assertEqual(step["waits"][0]["caseToken"], GUID)
+
+    def test_wait_failure_blocks_export(self):
+        events = []
+
+        def wait_runner(**kwargs):
+            return {"ok": False, "kind": kwargs["kind"], "status": "cancelled",
+                    "reason": "综合：被取消——综合1", "counts": {"total": 1},
+                    "targets": [], "problems": []}
+
+        path = self._book(**{"wait-synthesis-timeout-min": 15})
+        report = self._run(path, events, wait_runner)
+        self.assertFalse(report["ok"])
+        self.assertIn("停链", report["stopped"])
+        self.assertEqual([item for item in events if item[0] == "export"], [],
+                         "等待未通过不得碰导出通道")
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("等待综合计算完成未通过", step["reason"])
+        self.assertIn("被取消", step["reason"])
+        self.assertEqual(step["waits"][0]["status"], "cancelled")
+
+    def test_wait_channel_exception_blocks_export(self):
+        events = []
+
+        def wait_runner(**kwargs):
+            raise RuntimeError("读库超时")
+
+        path = self._book(**{"wait-synthesis-timeout-min": 15})
+        report = self._run(path, events, wait_runner)
+        self.assertFalse(report["ok"])
+        self.assertEqual([item for item in events if item[0] == "export"], [])
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("等待综合计算完成失败", step["reason"])
+        self.assertIn("读库超时", step["reason"])
+
+    def test_dry_run_skips_wait_but_records_it(self):
+        events = []
+
+        def wait_runner(**kwargs):
+            events.append(("wait", kwargs))
+            return {"ok": True, "status": "completed"}
+
+        path = self._book(**{"wait-synthesis-timeout-min": 15})
+        report = self._run(path, events, wait_runner, apply=False)
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertEqual([item for item in events if item[0] == "wait"], [],
+                         "dry-run 不空等")
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["waits"][0]["skipped"], "dry-run（等待只在 apply 生效）")
+        self.assertEqual(step["status"], "ok")
+
+    def test_blank_columns_leave_legacy_path_untouched(self):
+        events = []
+        path = self._book()
+
+        def wait_runner(**kwargs):
+            events.append(("wait", kwargs))
+            return {"ok": True, "status": "completed"}
+
+        report = self._run(path, events, wait_runner)
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertEqual([item for item in events if item[0] == "wait"], [],
+                         "没填等待列就不该调用等待通道")
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertNotIn("waits", step)
+
+    def test_job_maps_wait_columns_and_blank_means_none(self):
+        base_dirs = [Path(tempfile.mkdtemp())]
+        base = {"case": GUID, "synthesis": 2,
+                "output-dir": str(Path(tempfile.mkdtemp()) / "out"), "_row": 2}
+        job, err = eb._export_job_from_row(
+            dict(base, **{"wait-synthesis-timeout-min": 12.5,
+                          "wait-synthesis-poll-seconds": 4}), None, base_dirs)
+        self.assertIsNone(err)
+        self.assertEqual(job["wait_synthesis_timeout_min"], 12.5)
+        self.assertEqual(job["wait_synthesis_poll_seconds"], 4)
+        job, err = eb._export_job_from_row(dict(base), None, base_dirs)
+        self.assertIsNone(err)
+        self.assertIsNone(job["wait_synthesis_timeout_min"])
+        self.assertIsNone(job["wait_synthesis_poll_seconds"])
+        for minutes in (None, 0, -3, "abc"):
+            self.assertIsNone(eb._wait_timeout_seconds(minutes), minutes)
+        self.assertEqual(eb._wait_timeout_seconds(1.5), 90.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -71,6 +71,11 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 >
 > 完整判据、只读自检 SQL 与「三口径」说明见
 > `docs/04-调研与对标/业务流顺序依赖审计_20261119.md`。
+>
+> 2026-11-19 起，第 10 / 13 步各有一个**可选的运行期等待门**（`wait-cfd-*` /
+> `wait-synthesis-*`）：apply 时先只读轮询库面状态，算完才继续；留空则与旧行为一致。
+> 它把「发送后等算完」变成链内可编排动作，但**不产生计算**，也不改变「数据层写者」的
+> 定位——见 §5.10「计算完成等待」与 §5.13。
 
 ## 3. 安全与 fail-closed
 
@@ -674,6 +679,8 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `weighting-zone-weights` | str | | 信任系数权重 `塔=权重`，逗号/分号分隔（如 `M1=1,M2=0`）；重复/非数值/负值归写者判 |
 | `weighting-zone-elements` | str | | 划入该信任系数组的元素，逗号/分号分隔（如 `WT1,WT2`）；存在性/重复归写者判 |
 | `allow-no-cfd-result` | bool | | 豁免「工况必须有完整 CFD 结果」门禁（默认 false）。只用于刻意建空综合做占位 |
+| `wait-cfd-timeout-min` | float | | apply 时在跑本步前等待该 Case 的 CFD **全部算完**，最长 N 分钟；留空/非正数 = 不等（旧行为）。超时/失败/取消均停链，并在 `step.waits` 给出逐对象状态 |
+| `wait-cfd-poll-seconds` | int | | 等待 CFD 的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
 
 **`allow-no-cfd-result` 的限定**：开了它，**结果登记探针读不到仍 fail-closed**（写者
 `PRECONDITION`，报文「无法确认 CFD 结果状态：…（只读探针未给出判定；fail-closed，
@@ -688,6 +695,28 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 `WRAAnalysis_CFDs` 指向未算完的 CFD，**运行期不可用**（发送后要么读不到结果、要么在资源
 估算处失败）。该列只用于「刻意建占位综合」；正式建站请先发 CFD、算完、再跑第 10 步。
 判据见 §6 的 J3 / ⑦ / ⑦b，背景见 `docs/04-调研与对标/业务流顺序依赖审计_20261119.md`。
+
+**计算完成等待（`wait-cfd-*`，可选，仅 apply）**：填了 `wait-cfd-timeout-min`
+（正数）时，本步在写者之前先**只读轮询**目标 Case 的 CFD 状态，全部算完才继续；留空 =
+完全旧行为（直接进写者门禁）。实现与判据 owner 是 `mup_compute_wait`（DB 状态面）：
+
+- 目标集合 = 同一 Case 下 `ComputationObject.Discriminator='DASCFDObject'` 的**全部**
+  CFD；本行给了 `stability` 时只等该热稳定度——与综合写者链接 CFD 的口径一致
+  （`mup_synthesis_import` 的 `WRAAnalysis_CFDs` 来源），避免把不会入链的占位对象
+  算进「等不完」的集合。
+- 逐对象判据：`CFDOutputs.ErrorCode` 非空 → 失败/取消（**错误列优先于状态列**：实库
+  里取消可以是 `ExecutionStatus=2` + `1000#Cancelled`）；`ExecutionStatus=2` 且
+  `CFDResultFiles×Files` 凑齐 9 族 → 算完；状态 2 但族不齐 → 继续等到超时；
+  `CFDOutputs` 0/多行 → 坏对象 fail-closed。
+- 等待结果逐对象写进 manifest 的 `step.waits`（`status` / `ExecutionStatus` /
+  `families` / `ErrorCode` / `state`），超时/失败停链即可直接看证据。
+- **只对真实计算库有意义**：MUP 只会把计算写回它实际连接的库。对副本库填等待列，
+  等的是永远不会变化的行——要么超时，要么（若副本恰好带着已算状态）立刻放行。
+  生产用法是「等服务器库」；`--db` 指哪就查哪。
+- dry-run 不空等：只记 `skipped`，保持「快速判可执行性」的语义。
+
+口径提醒：这里是**状态+库行**判据，不等价于 GUI 简单串链的 Vault 文件面完成门
+（`mup_completion_watch`：logout 新鲜稳定 + 结果文件族）。两个面会不一致，见 §7.1 c。
 
 #### 5.10.1 高级参数覆盖（`params` / `--param`）
 
@@ -837,9 +866,19 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 | `overwrite` | bool | | 输出已存在时是否覆盖（缺省拒） |
 | `production-kind` | enum | | 发电量口径：`with_wake` / `with_curtailment` / `with_wake_and_curtailment` / `without_wake_and_curtailment`；留空=写者默认 `with_wake`。**写者没有 `without_wake` 别名**，只能用规范词汇 |
 | `sent-at` | str | | 综合发送时间（ISO-8601 或 epoch 秒）。给了才评估 freshness 门（.wrp 太旧即 failed）；留空=不评估，manifest 记 `freshness gate not evaluated` |
+| `wait-synthesis-timeout-min` | float | | apply 时在**导出前**等待该 Case 下 `synthesis` 号对应的综合算完，最长 N 分钟；留空/非正数 = 不等（旧行为）。超时/失败/取消均停链，并在 `step.waits` 给出状态与 ErrorCode |
+| `wait-synthesis-poll-seconds` | int | | 等待综合的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
 
 行语义：只能指向 Vault 里**已有真实计算产物**的工程。数据层永不实跑综合，
 本链新建站点不会有 `.wrp`，给它们配导出行只会得到 failed 停链。
+
+**导出前等待（`wait-synthesis-*`，可选，仅 apply）**：填了正数的超时后，本行先只读
+轮询 `WROutputs.ExecutionStatus / ErrorCode`（列名真实拼写 `WRAnalysis_Id`），
+`ExecutionStatus=2` 且 `ErrorCode` 为空才进导出通道；判据 owner 同为
+`mup_compute_wait`（`kind=synthesis`，按综合名称 / `SynthesisNumber` / Id 选中目标，
+重名多义即 fail-closed）。超时/失败/取消停链且**不触导出通道**；dry-run 只记 `skipped`。
+它回答的是「综合算完了没有」，**不**替代 freshness 门（`sent-at`）与 `.wrp` 存在性：
+未算完就导出时，`mup_offline_export` 仍会因找不到新 `.wrp` 而 failed。
 
 ## 6. 验证建议
 
@@ -1011,6 +1050,14 @@ PostCFD 分支**结构性不触发**，所以链产物踩不到；**外来数据
 「族齐但文件缺失」三者出现其一，就会出现「写者放行、运行期失败」。内网自检请用
 `docs/04-调研与对标/业务流顺序依赖审计_20261119.md` §4 的 ⑦ + ⑦b 双查，
 不要只看 `PostCFDOutputs`（33 行全为 `ExecutionStatus=0`，拿它当「算完」判据必然误判）。
+
+2026-11-19 起链内的可选等待门（§5.10 / §5.13）用的是**第四种组合口径**：
+「`ExecutionStatus` + 错误列 + 族数」三列同查（错误列优先）。它面向内网模式 B：
+服务器 Vault 不共享、客户端 Vault 为空时，Vault 文件面的 `mup_completion_watch`
+判不了，只有 SQL 可达。它与前三者**都不等价**：等待门放行 ≠ 写者 9 族门禁放行
+（门禁是写者自己的 SQL，链不再判第二遍），也不保证综合读文件时磁盘可读。
+出现分歧时以生产证据为准：等待门只负责「什么时候可以进下一个业务步」，
+写者门禁仍是「能不能建这张卡」的唯一拦截点。
 
 ### 其他坑
 

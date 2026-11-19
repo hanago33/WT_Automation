@@ -208,6 +208,8 @@ synthesis,55,weighting-zone-name,str,,,信任系数/权重区组名（一期单�
 synthesis,56,weighting-zone-weights,str,,,"信任系数权重 塔=权重，逗号/分号分隔（如 M1=1,M2=0）；文本原样转发，重复/非数值/负值归写者判"
 synthesis,57,weighting-zone-elements,str,,,"划入该信任系数组的元素，逗号/分号分隔（如 WT1,WT2）；文本原样转发，存在性/重复归写者判"
 synthesis,58,allow-no-cfd-result,bool,,,豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合做占位才用；结果登记探针读不到仍 fail-closed
+synthesis,59,wait-cfd-timeout-min,float,,,apply 时在跑本步前等待该 Case 的 CFD 全部算完，最长 N 分钟（留空=不等，沿用写者 9 族门禁）；超时/失败/取消均停链并给出逐对象状态
+synthesis,60,wait-cfd-poll-seconds,int,,,等待 CFD 的轮询间隔秒（默认 30，最小 1；只读 SELECT）
 curtailment,1,analysis,str,Y,,目标综合名/序号/Id（写者按 WRAAnalysis.Name 解析）；同名的连续行=同一份规则集
 curtailment,2,bind,str,,,组级默认绑定：机型名或 all；留空=all（同综合多行共享这一份 bind_elements，组内不一致则强拒；逐规则覆盖用 rule-bind）
 curtailment,3,rule-bind,str,,,规则级绑定（P1-1）：机型名或 all，只作用于本行这条规则；留空=继承组级 bind。同组不同规则可以各绑各的机型
@@ -245,3 +247,5 @@ export-result,6,context,path,,,ExportContext JSON（工作簿元数据）；缺�
 export-result,7,overwrite,bool,,,输出已存在时是否覆盖（缺省拒，fail-closed）
 export-result,8,production-kind,enum,,with_curtailment|with_wake|with_wake_and_curtailment|without_wake_and_curtailment,发电量口径：with_wake / with_curtailment / with_wake_and_curtailment / without_wake_and_curtailment；留空=写者默认 with_wake
 export-result,9,sent-at,str,,,综合发送时间（ISO-8601 或 epoch 秒）；给了才评估 freshness 门，留空=不评估（manifest 记 freshness gate not evaluated）
+export-result,10,wait-synthesis-timeout-min,float,,,apply 时在导出前等待该 Case 下 synthesis 号对应的综合算完，最长 N 分钟（留空=不等）；判据=WROutputs.ExecutionStatus=2 且 ErrorCode 为空；超时/失败/取消均停链
+export-result,11,wait-synthesis-poll-seconds,int,,,等待综合的轮询间隔秒（默认 30，最小 1；只读 SELECT）

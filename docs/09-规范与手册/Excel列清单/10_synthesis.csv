@@ -57,3 +57,5 @@ synthesis,55,weighting-zone-name,str,,,信任系数/权重区组名（一期单�
 synthesis,56,weighting-zone-weights,str,,,"信任系数权重 塔=权重，逗号/分号分隔（如 M1=1,M2=0）；文本原样转发，重复/非数值/负值归写者判"
 synthesis,57,weighting-zone-elements,str,,,"划入该信任系数组的元素，逗号/分号分隔（如 WT1,WT2）；文本原样转发，存在性/重复归写者判"
 synthesis,58,allow-no-cfd-result,bool,,,豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合做占位才用；结果登记探针读不到仍 fail-closed
+synthesis,59,wait-cfd-timeout-min,float,,,apply 时在跑本步前等待该 Case 的 CFD 全部算完，最长 N 分钟（留空=不等，沿用写者 9 族门禁）；超时/失败/取消均停链并给出逐对象状态
+synthesis,60,wait-cfd-poll-seconds,int,,,等待 CFD 的轮询间隔秒（默认 30，最小 1；只读 SELECT）

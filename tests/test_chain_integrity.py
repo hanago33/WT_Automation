@@ -109,14 +109,18 @@ class TestSampleWorkbookHeaders(unittest.TestCase):
             self.assertNotIn("--" + column, argv)
 
     def test_sample_synthesis_carries_allow_no_cfd_result_empty(self):
-        """2026-11-16：结果文件门禁逃生口已进样例表头末尾，值留空 → 不发 flag。"""
+        """2026-11-16：结果文件门禁逃生口已进样例表头，值留空 → 不发 flag。
+
+        2026-11-19：等待列（wait-cfd-*）按 schema 顺序追加在它之后，原「末列」
+        断言改为「仍在表头中」；值留空与不发 flag 的语义不变。
+        """
         book = openpyxl.load_workbook(SAMPLE, read_only=True, data_only=True)
         try:
             headers = [eb._norm_header(cell) for cell in
                        next(book["synthesis"].iter_rows(values_only=True))]
         finally:
             book.close()
-        self.assertEqual(headers[-1], "allow-no-cfd-result")
+        self.assertIn("allow-no-cfd-result", headers)
         tables, warnings, base_dirs = eb.parse_workbook(SAMPLE)
         self.assertEqual(warnings, [])
         row = tables["synthesis"][0]

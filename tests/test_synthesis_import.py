@@ -1276,7 +1276,7 @@ class TestCfdResultGate(unittest.TestCase):
 
 
 class TestSynthesisCfdResultExcelWiring(unittest.TestCase):
-    """Excel 列 allow-no-cfd-result：schema 末尾追加 + true/false 透传成 CLI flag。"""
+    """Excel 列 allow-no-cfd-result：schema 声明 + true/false 透传成 CLI flag。"""
 
     @staticmethod
     def _argv(value):
@@ -1284,8 +1284,11 @@ class TestSynthesisCfdResultExcelWiring(unittest.TestCase):
         return eb.build_argv("synthesis", [row], "MUPLocalDb_x_verify", False,
                              None, [], None, None)[0]
 
-    def test_column_declared_last_as_bool(self):
-        self.assertEqual(list(eb.SYNTHESIS_COLUMNS)[-1], "allow-no-cfd-result")
+    def test_column_declared_as_bool_in_schema(self):
+        """2026-11-19：等待列（wait-cfd-*）按「新列只追加在末尾」的约定排在它之后，
+        原「必须是最后一列」的位置断言随之失效；列名与 bool 类型才是长期契约，
+        改判「仍在 schema 中且类型不变」。"""
+        self.assertIn("allow-no-cfd-result", eb.SYNTHESIS_COLUMNS)
         self.assertEqual(eb.SYNTHESIS_COLUMNS["allow-no-cfd-result"]["type"], "bool")
 
     def test_true_forwards_flag_and_false_or_blank_does_not(self):
