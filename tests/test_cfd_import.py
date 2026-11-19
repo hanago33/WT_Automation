@@ -79,7 +79,7 @@ for _key in cf.GOLDEN_SNAPSHOT_CONSTANTS:
 
 def db_rows(env_rows=None, mapping_rows=None, element_rows=None, existing_rows=None,
             site_rows=None, case_rows=None, clim_rows=None, params=None, cfd_rows=None,
-            taken_rows=None):
+            taken_rows=None, config_rows=None):
     """按 SQL 语义返回行的 mock；显式传 [] 表示查不到，None 表示用金样默认。
 
     形参收 **_kw：读通道现在带 timeout/var_width（P1-A 定宽通道），mock 不参与那些细节。
@@ -107,6 +107,10 @@ def db_rows(env_rows=None, mapping_rows=None, element_rows=None, existing_rows=N
             return [["MTDSiteOrographyData"], ["MTDSiteRoughnessDataWithDatabase"]]
         if "dbo.ComputationObject" in sql:
             return [["0"]] if existing_rows is None else existing_rows
+        if "FROM dbo.Configurations" in sql:
+            # C-05 闸门：Case 的默认配置行（GUI「默认配置」= CaseElementConfiguration）。
+            # 金样库里三个 Case 都有这行（W1 J4），默认按「有」回答。
+            return [["1"]] if config_rows is None else config_rows
         if "FROM dbo.Climatologies" in sql:
             return [] if clim_rows == [] else (clim_rows or [[
                 CLIM_ID, "C1831", CLIM_ID, "125", CLIM_ID, "-1", "100", CLIM_ID]])
@@ -268,7 +272,8 @@ def offline(build=None, **row_kwargs):
 def plan_for(**kwargs) -> mw.ImportResult:
     row_kwargs = {key: kwargs.pop(key) for key in
                   ("env_rows", "mapping_rows", "element_rows", "existing_rows", "site_rows",
-                   "case_rows", "clim_rows", "params", "cfd_rows", "taken_rows") if key in kwargs}
+                   "case_rows", "clim_rows", "params", "cfd_rows", "taken_rows",
+                   "config_rows") if key in kwargs}
     target = cf.CfdSpec(**kwargs)
     with offline(**row_kwargs):
         return cf.build_plan(target, COPY_DB)
@@ -710,6 +715,35 @@ class TestPreconditionGates(unittest.TestCase):
         self.assertEqual(plan_for(site="test", directions=[22], element_rows=[["0"]]).code,
                          mw.ImportCode.PRECONDITION)
 
+    def test_missing_default_config_blocks_and_names_runtime_consequence(self):
+        """C-05：Case 缺默认配置行 ⇒ 运行期 case.Elements 抛「序列不包含任何匹配元素」。"""
+        res = plan_for(site="test", directions=[22], config_rows=[["0"]])
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertEqual(res.exit_code(), 7)
+        self.assertIn("CaseElementConfiguration", res.message)
+        self.assertIn("序列不包含任何匹配元素", res.message)
+        self.assertIn("mup_site_import.py", res.message)
+
+    def test_default_config_present_does_not_block(self):
+        """金样库三个 Case 都有该行（W1 J4）：这条闸门不得误伤现网形态。"""
+        res = plan_for(site="test", directions=[22])
+        self.assertTrue(res.ok, res.message)
+
+    def test_default_config_query_failure_is_db_guard(self):
+        """查询失败按既有 DB_GUARD 风格处理，不吞异常、也不当成「没有配置行」。"""
+        base = db_rows()
+
+        def inner(db, sql, **kw):
+            if "FROM dbo.Configurations" in sql:
+                raise RuntimeError("sqlcmd 超时")
+            return base(db, sql, **kw)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=inner), \
+                unittest.mock.patch.object(cf, "build_blob", side_effect=blob_default):
+            res = cf.build_plan(cf.CfdSpec(site="test", directions=[22]), COPY_DB)
+        self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
+        self.assertIn("读取前置数据失败", res.message)
+
     def test_allow_flags_downgrade_the_gates(self):
         self.assertFalse(plan_for(site="test", directions=[22], env_rows=[]).ok)
         res = plan_for(site="test", directions=[22], env_rows=[], require_environment=False)
@@ -723,6 +757,14 @@ class TestPreconditionGates(unittest.TestCase):
         res = plan_for(site="test", clim_rows=[])
         self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
         self.assertIn("--directions", res.message)
+
+    def test_wind_direction_error_names_the_same_name_rule(self):
+        """G-04 文案：自动风向靠 Climatologies.Name == 测风塔 Elements.Label 关联。"""
+        res = plan_for(site="test", clim_rows=[])
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("Climatologies.Name", res.message)
+        self.assertIn("Elements.Label", res.message)
+        self.assertIn("--climatology", res.message)
 
     def test_climatology_filter_can_empty_the_candidates(self):
         res = plan_for(site="test", climatology="NOT_THERE")

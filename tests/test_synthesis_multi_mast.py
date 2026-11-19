@@ -363,6 +363,8 @@ class TestMultiMastVerify(unittest.TestCase):
             ("ISNULL(SUM(ComputationId),0), COUNT(DISTINCT ComputationId)", [["2315", "1"]]),
             ("ISNULL(SUM(ComputationId),0), COUNT(DISTINCT ComputationId)", [["2315", "1"]]),
             ("FROM dbo.WRAAnalysisElements s", [[str(plan.element_count)]]),
+            # G5：克隆源 Element_Id 悬空扫描（0 = 无悬空）
+            ("NOT EXISTS (SELECT 1 FROM dbo.Elements el", [["0"]]),
             ("FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN (", new_rows),
             ("JOIN dbo.WRAAnalysisClimatologyConfiguration c", src_rows),
             ("AND a.ReferenceClimatology_Id=", [[ref_hits]]),

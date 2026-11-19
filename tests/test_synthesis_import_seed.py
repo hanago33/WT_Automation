@@ -1020,6 +1020,15 @@ class TestSeedCfdResultGate(unittest.TestCase):
         self.assertTrue(result.ok, result.message)
         self.assertIn("已显式豁免：工况无完整 CFD 结果", result.data["plan"]["notes"][0])
 
+    def test_allow_no_cfd_result_note_states_the_runtime_consequence(self):
+        """seed 路径同样走 _judge_cfd_results：豁免输出必须点名运行期后果。"""
+        result, _ = build(seed_spec(allow_no_cfd_result=True),
+                          probe=_probe_result(complete_count=0, cfd_total=0))
+        self.assertTrue(result.ok, result.message)
+        joined = "\n".join(str(n) for n in result.data["plan"]["notes"])
+        self.assertIn("已按 --allow-no-cfd-result 豁免", joined)
+        self.assertIn("运行期发送/计算将失败（仅占位用途）", joined)
+
 
 class TestUnreadableDbIsTyped(unittest.TestCase):
     """库读不到（不存在/登录失败/sqlcmd 故障）必须是 typed DB_GUARD，不能裸异常。

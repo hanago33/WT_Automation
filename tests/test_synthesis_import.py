@@ -1241,6 +1241,15 @@ class TestCfdResultGate(unittest.TestCase):
         self.assertTrue(res.ok, res.message)
         self.assertIn("已显式豁免：工况无完整 CFD 结果", res.data["plan"]["notes"][0])
 
+    def test_allow_no_cfd_result_note_states_the_runtime_consequence(self):
+        """豁免仍然放行，但输出必须点名「运行期发送/计算会失败（仅占位用途）」。"""
+        res = self._build(_probe_result(complete_count=0, cfd_total=0),
+                          allow_no_cfd_result=True)
+        self.assertTrue(res.ok, res.message)
+        joined = "\n".join(str(n) for n in res.data["plan"]["notes"])
+        self.assertIn("已按 --allow-no-cfd-result 豁免", joined)
+        self.assertIn("运行期发送/计算将失败（仅占位用途）", joined)
+
     def test_allow_hatch_does_not_mask_unknown(self):
         """逃生口只跳过「至少一个完整结果」；探针读不到仍 fail-closed。"""
         res = self._build(_probe_result(ok=False, message="sqlcmd 超时"),
@@ -1409,6 +1418,8 @@ class TestVerify(unittest.TestCase):
             ("ISNULL(SUM(ComputationId),0), COUNT(DISTINCT ComputationId)",
              [["2315", "2"]]),
             ("FROM dbo.WRAAnalysisElements s", [["2"]]),
+            # G5：克隆源 Element_Id 悬空扫描（新综合自己的元素引用必须都能解析到 dbo.Elements）
+            ("NOT EXISTS (SELECT 1 FROM dbo.Elements el", [["0"]]),
             ("FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN (",
              [[plan.climato_config_id, "0", "80.0", "CLIM-1", "EL-1", "5"]]),
             ("JOIN dbo.WRAAnalysisClimatologyConfiguration c",
@@ -1634,6 +1645,29 @@ class TestVerify(unittest.TestCase):
             result = si._verify(DB_OK, plan)
         self.assertFalse(result.ok)
         self.assertIn("elements_wt_internal", result.data["failed"])
+
+
+    def test_verify_passes_when_no_dangling_element_reference(self):
+        """G5 正例：新综合的元素引用都能解析到 dbo.Elements ⇒ 校验通过。"""
+        plan = TestBuildPlan()._build_plan()
+        with mock.patch.object(si, "_rows",
+                               side_effect=_fake_rows(self._verify_expectations(plan))):
+            result = si._verify(DB_OK, plan)
+        self.assertTrue(result.ok, result.message)
+        self.assertTrue(result.data["checks"]["elements_resolve"])
+
+    def test_verify_rejects_dangling_element_reference(self):
+        """G5 负例：克隆源 Element_Id 悬空 ⇒ VERIFY 失败（apply_plan 随即自动回滚）。"""
+        plan = TestBuildPlan()._build_plan()
+        dangling_needle = "NOT EXISTS (SELECT 1 FROM dbo.Elements el"
+        exp = [(needle, [["3"]] if needle.startswith(dangling_needle) else rows)
+               for needle, rows in self._verify_expectations(plan)]
+        with mock.patch.object(si, "_rows", side_effect=_fake_rows(exp)):
+            result = si._verify(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.VERIFY)
+        self.assertIn("elements_resolve", result.data["failed"])
+        self.assertFalse(result.data["checks"]["elements_resolve"])
 
 
 class TestRunAndApplyGuards(unittest.TestCase):
