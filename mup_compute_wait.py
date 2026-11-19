@@ -33,11 +33,13 @@ CFD（目标 = Case 下 `ComputationObject.Discriminator='DASCFDObject'`，可�
         status=2 且 families>=9 → `done`；status=2 且 families<9 → `gaps`（继续等，
         `--allow-gaps` 可提前接受）；status=1 → `running`；status=0 → `pending`；
         其余 → `unknown`（继续等，超时定论）。
-综合（目标 = Case 下按 Name/SynthesisNumber/Id 选中的 WRAAnalysis）：
+综合（目标 = Case 下按 Name/SynthesisNumber/Id 选中，或一组 SynthesisNumber）：
   outputsRows  = `WROutputs` 行数（0/多行 → fail-closed）
   status/error = 同上；status=2 且 error 空 → `done`。
   注意实库中「取消」可以是 status=2 + ErrorCode='1000#Cancelled'（DEMO 综合1 实测），
   所以**错误列优先于状态列**，不能只看 ExecutionStatus。
+  按一组综合号等待时，**尚未建卡**的号是 `pending`（继续等），不是 error：
+  发送进程退出与建卡落库之间可能有秒级先后，过早定论会把正常发送判死。
 
 聚合：cancelled > failed > error > waiting > completed_with_gaps > completed；
 有任一 failed/cancelled/error → 立即返回（不再空等）；全部 done → 完成；
@@ -171,22 +173,34 @@ def _cfd_targets(query, db, case_id, stability=None, cfd_ids=None):
     return query(db, sql)
 
 
-def _synthesis_targets(query, db, case_id, selector):
-    """Case 下按名称/序号/Id 选中综合，返回 (Id, Name, Number, outputs 行数, status, error)。"""
-    selector = str(selector or "").strip()
-    if not selector:
-        raise WaitInputError("综合等待必须给目标综合（名称/序号/Id）")
-    cond_column = None
-    condition = None
-    if mup_vault_names.is_guid(selector):
-        condition = "a.Id={}".format(_lit(selector))
-        cond_column = "Id"
-    elif selector.isdigit():
-        condition = "a.SynthesisNumber={}".format(int(selector))
+def _synthesis_targets(query, db, case_id, selector=None, numbers=None):
+    """Case 下按名称/序号/Id（或一组序号）选中综合。
+
+    返回 (Id, Name, Number, outputs 行数, status, error)。`numbers` 非 None 时按集合
+    查询；未建卡的号不出现在结果里，由调用方补 `pending` 目标（不是 error）。
+    """
+    if numbers is not None:
+        nums = sorted({int(n) for n in numbers})
+        if not nums:
+            raise WaitInputError("综合等待必须给至少一个综合号")
+        condition = "a.SynthesisNumber IN ({})".format(
+            ",".join(str(n) for n in nums))
         cond_column = "SynthesisNumber"
     else:
-        condition = "a.Name={}".format(_text(selector))
-        cond_column = "Name"
+        selector = str(selector or "").strip()
+        if not selector:
+            raise WaitInputError("综合等待必须给目标综合（名称/序号/Id）")
+        cond_column = None
+        condition = None
+        if mup_vault_names.is_guid(selector):
+            condition = "a.Id={}".format(_lit(selector))
+            cond_column = "Id"
+        elif selector.isdigit():
+            condition = "a.SynthesisNumber={}".format(int(selector))
+            cond_column = "SynthesisNumber"
+        else:
+            condition = "a.Name={}".format(_text(selector))
+            cond_column = "Name"
     sql = (
         "SELECT a.Id, a.Name, a.SynthesisNumber, "
         "(SELECT COUNT(*) FROM dbo.WROutputs o WHERE o.WRAnalysis_Id=a.Id), "
@@ -199,7 +213,7 @@ def _synthesis_targets(query, db, case_id, selector):
         "WHERE co.Parent_Id={} AND {} "
         "ORDER BY a.SynthesisNumber;".format(_lit(case_id), condition))
     rows = query(db, sql)
-    if not rows:
+    if not rows and numbers is None:
         raise WaitInputError(
             "在 Case {} 下按 {}={!r} 找不到综合对象".format(case_id, cond_column, selector))
     return rows
@@ -356,13 +370,20 @@ class ComputeWaiter(object):
         self._sleep = sleep if sleep is not None else time.sleep
 
     def snapshot(self, db, kind, case_token, stability=None, synthesis=None,
-                 cfd_ids=None, allow_gaps=False):
+                 synthesis_numbers=None, cfd_ids=None, allow_gaps=False):
         """单次只读盘点（不等待）。读库失败返回 status='error' 的 frame，不抛。"""
+        if synthesis and synthesis_numbers is not None:
+            raise WaitInputError("synthesis 与 synthesis_numbers 只能二选一")
+        if synthesis_numbers is not None:
+            # 归一成一次性列表：后续查询与缺失比对都会再迭代，不接受一次性迭代器。
+            synthesis_numbers = [int(n) for n in synthesis_numbers]
         started = self._clock()
         frame = {
             "ok": False, "kind": kind, "status": "waiting", "reason": "",
             "db": db, "caseToken": str(case_token or ""), "caseId": None,
             "stability": stability, "synthesis": synthesis,
+            "synthesisNumbers": (list(synthesis_numbers)
+                                 if synthesis_numbers is not None else None),
             "elapsedSeconds": 0.0, "pollCount": 0,
             "counts": {}, "targets": [], "problems": [],
         }
@@ -380,13 +401,24 @@ class ComputeWaiter(object):
                             if stability is not None else ""))
                 targets = _targets_frame(rows, KIND_CFD, allow_gaps)
             else:
-                rows = _synthesis_targets(self.query, db, case_id, synthesis)
-                if len(rows) > 1:
+                rows = _synthesis_targets(self.query, db, case_id, synthesis,
+                                          numbers=synthesis_numbers)
+                if synthesis_numbers is None and len(rows) > 1:
                     names = ", ".join(str(r[1]) for r in rows)
                     raise WaitInputError(
                         "按 {!r} 选中了多个综合（{}）；请用综合 Id 精确指定".format(
                             synthesis, names))
                 targets = _targets_frame(rows, KIND_SYNTHESIS, allow_gaps)
+                if synthesis_numbers is not None:
+                    # 尚未建卡的号 = 还在路上，不是错误；补齐 pending 目标继续等。
+                    found = {_int_or_none(r[2]) for r in rows}
+                    for number in sorted({int(n) for n in synthesis_numbers} - found):
+                        targets.append({
+                            "id": "", "label": "综合号 {}（尚未建卡）".format(number),
+                            "synthesisNumber": number, "outputsRows": 0,
+                            "executionStatus": None, "errorCode": "",
+                            "state": "pending",
+                        })
         except WaitInputError as exc:
             frame.update(status="error", reason=str(exc))
             return frame
@@ -401,7 +433,8 @@ class ComputeWaiter(object):
         return frame
 
     def wait(self, db, kind, case_token, stability=None, synthesis=None,
-             cfd_ids=None, timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
+             synthesis_numbers=None, cfd_ids=None,
+             timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
              poll_seconds=DEFAULT_POLL_SECONDS, allow_gaps=False,
              once=False, on_event=None):
         """轮询直到终态/超时。
@@ -416,8 +449,9 @@ class ComputeWaiter(object):
         last_sig = None
         while True:
             frame = self.snapshot(db, kind, case_token, stability=stability,
-                                  synthesis=synthesis, cfd_ids=cfd_ids,
-                                  allow_gaps=allow_gaps)
+                                  synthesis=synthesis,
+                                  synthesis_numbers=synthesis_numbers,
+                                  cfd_ids=cfd_ids, allow_gaps=allow_gaps)
             elapsed = self._clock() - started
             frame["elapsedSeconds"] = round(elapsed, 1)
             frame["pollCount"] = polls
@@ -458,14 +492,16 @@ class ComputeWaiter(object):
             polls += 1
 
 
-def run_wait(db, kind, case_token, stability=None, synthesis=None, cfd_ids=None,
+def run_wait(db, kind, case_token, stability=None, synthesis=None,
+             synthesis_numbers=None, cfd_ids=None,
              timeout_seconds=DEFAULT_TIMEOUT_SECONDS, poll_seconds=None,
              allow_gaps=False, once=False, on_event=None, waiter=None):
     """编排层入口：Excel 链 / 其它自动化按这个签名注入（测试可传 waiter 替身）。"""
     waiter = waiter if waiter is not None else ComputeWaiter()
     return waiter.wait(
         db=db, kind=kind, case_token=case_token, stability=stability,
-        synthesis=synthesis, cfd_ids=cfd_ids,
+        synthesis=synthesis, synthesis_numbers=synthesis_numbers,
+        cfd_ids=cfd_ids,
         timeout_seconds=timeout_seconds,
         poll_seconds=(DEFAULT_POLL_SECONDS if poll_seconds is None
                       else float(poll_seconds)),
@@ -515,14 +551,20 @@ def _build_parser():
 
     syn = sub.add_parser("synthesis", help="等待指定综合计算完成")
     _common(syn)
-    syn.add_argument("--synthesis", required=True,
+    syn.add_argument("--synthesis", default=None,
                      help="目标综合：名称 / SynthesisNumber / Id")
+    syn.add_argument("--synthesis-number", action="append", type=int, default=None,
+                     help="目标综合号（可重复；多卡批量等待时用，未建卡的号继续等）")
     return parser
 
 
 def main(argv=None):
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
     kind = args.kind
+    if kind == KIND_SYNTHESIS:
+        if bool(args.synthesis) == (args.synthesis_number is not None):
+            parser.error("synthesis 子命令需要 --synthesis 或 --synthesis-number（二选一）")
     on_event = None if args.json else _print_event
     if not args.json:
         print("[wait-{}] db={} case={!r} timeout={}min poll={}s{}".format(
@@ -533,6 +575,7 @@ def main(argv=None):
             db=args.db, kind=kind, case_token=args.case,
             stability=getattr(args, "stability", None),
             synthesis=getattr(args, "synthesis", None),
+            synthesis_numbers=getattr(args, "synthesis_number", None),
             cfd_ids=getattr(args, "cfd_id", None),
             timeout_seconds=max(0.0, float(args.timeout_min)) * 60.0,
             poll_seconds=args.poll_seconds,

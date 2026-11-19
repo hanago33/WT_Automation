@@ -395,6 +395,47 @@ class TestWaitSynthesis(unittest.TestCase):
         self.assertEqual(frame["status"], "error")
         self.assertIn("找不到综合对象", frame["reason"])
 
+    def test_multi_numbers_all_done(self):
+        db = FakeDB(synthesis_rows=[_syn_row(wid="w" * 36, number="2"),
+                                    _syn_row(wid="x" * 36, number="3")])
+        waiter, _clock = _waiter(db)
+        frame = waiter.wait("DB", cw.KIND_SYNTHESIS, CASE_ID,
+                            synthesis_numbers=[2, 3], once=True)
+        self.assertTrue(frame["ok"])
+        self.assertEqual(frame["status"], "completed")
+        self.assertEqual(frame["counts"]["total"], 2)
+        self.assertIn("a.SynthesisNumber IN (2,3)", db.sqls[-1])
+
+    def test_multi_numbers_missing_card_is_pending_not_error(self):
+        """发送进程退出与建卡落库有秒级先后；未建卡 = 继续等，不是 error。"""
+        db = FakeDB(synthesis_rows=[_syn_row(wid="w" * 36, number="2")])
+        waiter, _clock = _waiter(db)
+        frame = waiter.wait("DB", cw.KIND_SYNTHESIS, CASE_ID,
+                            synthesis_numbers=[2, 3], once=True)
+        self.assertEqual(frame["status"], "waiting")
+        self.assertFalse(frame["ok"])
+        missing = [t for t in frame["targets"] if t["synthesisNumber"] == 3]
+        self.assertEqual(missing[0]["state"], "pending")
+
+    def test_multi_numbers_wait_until_card_appears(self):
+        rows = iter([[], [_syn_row(wid="w" * 36, number="2"),
+                          _syn_row(wid="x" * 36, number="3")]])
+        db = FakeDB(synthesis_rows=lambda: next(rows))
+        waiter, clock = _waiter(db)
+        frame = waiter.wait("DB", cw.KIND_SYNTHESIS, CASE_ID,
+                            synthesis_numbers=[2, 3],
+                            timeout_seconds=60, poll_seconds=30)
+        self.assertTrue(frame["ok"])
+        self.assertEqual(frame["status"], "completed")
+        self.assertEqual(clock.sleeps, [30.0])
+
+    def test_selector_and_numbers_are_mutually_exclusive(self):
+        db = FakeDB(synthesis_rows=[_syn_row()])
+        waiter, _clock = _waiter(db)
+        with self.assertRaises(cw.WaitInputError):
+            waiter.wait("DB", cw.KIND_SYNTHESIS, CASE_ID,
+                        synthesis="综合1", synthesis_numbers=[1], once=True)
+
 
 # ---------------------------------------------------------------------------
 # run_wait 默认值 / CLI
@@ -462,6 +503,20 @@ class TestRunWaitAndCli(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload["status"], "completed")
         self.assertEqual(payload["caseId"], CASE_ID)
+
+    def test_cli_synthesis_numbers_are_forwarded(self):
+        stub = _RecordingWaiter()
+        with mock.patch.object(cw, "ComputeWaiter", lambda: stub):
+            with contextlib.redirect_stdout(io.StringIO()):
+                cw.main(["synthesis", "--db", "DB", "--case", CASE_ID,
+                         "--synthesis-number", "2", "--synthesis-number", "3"])
+        self.assertEqual(stub.kwargs["synthesis_numbers"], [2, 3])
+        self.assertIsNone(stub.kwargs["synthesis"])
+
+    def test_cli_synthesis_needs_a_target(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cw.main(["synthesis", "--db", "DB", "--case", CASE_ID])
 
 
 # ---------------------------------------------------------------------------

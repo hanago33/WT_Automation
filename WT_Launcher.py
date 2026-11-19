@@ -118,6 +118,12 @@ def _completion_gate_module():
     return mup_completion
 
 
+def _compute_wait_module():
+    """DB 状态面等待器（惰性导入；单测可替换此函数注入脚本化等待器）。"""
+    import mup_compute_wait
+    return mup_compute_wait
+
+
 def _weather_source_db() -> str:
     """数据层录入的时序来源库（tim_from 的内部 .tim 从哪个库取，见
     mup_weather_import.resolve_internal_tim）：MUP_SOURCE_DB 显式指定（内网生产库
@@ -140,34 +146,43 @@ _SIMPLE_DB_TIMEOUT_SECONDS = 5
 def _simple_run_db_query(sql, column_sep=None, timeout=_SIMPLE_DB_TIMEOUT_SECONDS):
     """综合门 LocalDB 只读查询的最小执行器（模块级，便于单测与接线层复用）。
 
-    返回 (stdout, error)：error == "" 表示成功；失败时 error 以原因词表 token 开头，
-    后缀带人读上下文。密码只经 SQLCMDPASSWORD 环境变量传递，不出现在 argv 与返回值里。
+    唯一 SQL 出口 = `mup_sql.run_sql`：尊重 `MUP_SQL_BACKEND=sqlcmd|dotnet`，
+    内网无 sqlcmd 时走 .NET SqlClient（PowerShell）后端。`column_sep` 仅为调用方
+    契约保留（`run_sql` 固定 `|` 分列），传其它值说明调用方越界，直接报错。
+
+    返回 (stdout, error)：error == "" 表示成功；失败时 error 以原因词表 token 开头
+    （sqlcmd_missing / sql_config_error / timeout / exit_code），后缀带人读上下文。
+    密码只经环境变量/凭据文件传递，不出现在 argv 与返回值里。
     """
+    if column_sep not in (None, "|"):
+        raise ValueError("column_sep 仅支持 '|'（mup_sql.run_sql 的固定契约）")
     try:
-        exe = mup_sql.sqlcmd_path()
-    except RuntimeError as exc:
-        # MUP_SQLCMD 显式配置坏了 → 配置错误；未配置且到处找不到 → 缺失。
-        configured = os.environ.get("MUP_SQLCMD", "").strip()
-        return "", "%s: %s" % ("sql_config_error" if configured else "sqlcmd_missing", exc)
-    try:
-        env = mup_sql.subprocess_env()
-        auth_args = mup_sql.auth_args()
+        backend = mup_sql.sql_backend()
     except RuntimeError as exc:
         return "", "sql_config_error: %s" % exc
-    cmd = ([exe, "-S", mup_sql.sql_server(), "-d", mup_sql.default_db_name(),
-            "-h", "-1", "-W"]
-           + (["-s", column_sep] if column_sep else [])
-           + auth_args
-           + ["-Q", sql])
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-    except (FileNotFoundError, OSError) as exc:
-        return "", "sqlcmd_missing: %s" % exc
-    except subprocess.TimeoutExpired:
-        return "", "timeout: sqlcmd not finished within %ss" % timeout
-    if proc.returncode != 0:
-        return "", "exit_code: %s" % proc.returncode
-    return proc.stdout or "", ""
+        ok, stdout, stderr = mup_sql.run_sql(
+            mup_sql.default_db_name(), sql, timeout=int(timeout))
+    except RuntimeError as exc:
+        # MUP_SQLCMD 显式配置坏了 → 配置错误；未配置且到处找不到 → 缺失。
+        # dotnet 后端没有 sqlcmd 可谈，配置/脚本问题一律算配置错误。
+        configured = os.environ.get("MUP_SQLCMD", "").strip()
+        token = ("sql_config_error"
+                 if (configured or backend == mup_sql.SQL_BACKEND_DOTNET)
+                 else "sqlcmd_missing")
+        return "", "%s: %s" % (token, exc)
+    if ok:
+        return stdout or "", ""
+    detail = str(stderr or "").strip()
+    low = detail.lower()
+    if "timed out" in low:
+        return "", "timeout: %s" % (detail or "SQL execution timed out")
+    if ("winerror" in low or "no such file" in low or "cannot find" in low
+            or "not recognized" in low):
+        token = ("sql_config_error"
+                 if backend == mup_sql.SQL_BACKEND_DOTNET else "sqlcmd_missing")
+        return "", "%s: %s" % (token, detail)
+    return "", "exit_code: %s" % (detail or "SQL execution failed")
 
 
 def _inject_mast_config_xml_override(flow_path, text_ovr, rc, log_fn=None):
@@ -2979,6 +2994,10 @@ class LauncherApp:
         raw_history_urls = launcher_state.get("historyServerUrls") or []
         self.history_server_urls = [str(u).strip() for u in raw_history_urls if str(u).strip()]
         self.simple_remote_var = tk.BooleanVar(value=bool(launcher_state.get("simpleModeRemote", False)))
+        # 段间完成门判据面：False=本地 Vault 文件面（默认，行为不变）；
+        # True=数据库状态面（内网模式 B：服务器 Vault 不可见，只有 SQL 可达）。
+        self.simple_gate_db_var = tk.BooleanVar(
+            value=bool(launcher_state.get("simpleGateDbFace", False)))
         # Simple 远程队列共享状态：轮询线程与主线程都会读写，用可重入锁保护
         self._simple_remote_lock = threading.RLock()
         self._simple_remote_task_ids = {}
@@ -3647,6 +3666,20 @@ class LauncherApp:
             activebackground=theme["danger_active"], state=tk.DISABLED,
         )
         self.btn_simple_stop.pack(side=tk.LEFT, padx=(8, 0))
+
+        # 完成门判据面：勾选后 cfd/comprehensive 段间门改查库（内网 Vault 不可见时用）。
+        # 默认不勾 = 沿用本地 Vault 文件面，现有行为零变化。
+        # UI 测试替身用 object.__new__ 建实例、不走 __init__，这里惰性补齐变量。
+        if not hasattr(self, "simple_gate_db_var"):
+            self.simple_gate_db_var = tk.BooleanVar(value=False)
+        self.simple_gate_db_check = tk.Checkbutton(
+            toolbar_bottom, text="内网：库面完成门",
+            variable=self.simple_gate_db_var, bg=theme["toolbar"], fg=theme["text"],
+            selectcolor=theme["toolbar"], activebackground=theme["toolbar"],
+            activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
+            cursor="hand2",
+        )
+        self.simple_gate_db_check.pack(side=tk.LEFT, padx=(12, 0))
 
         self.btn_simple_submit_remote = tk.Button(
             toolbar_bottom, text="提交所选板块到远程队列",
@@ -7653,6 +7686,8 @@ class LauncherApp:
         ctx = ctx or {}
         if ctx.get("build_error"):
             return False, "完成门上下文构建失败：{}".format(ctx["build_error"])
+        if self._simple_gate_db_face_enabled():
+            return self._simple_gate_wait_section_db(key, ctx)
         try:
             import mup_paths
             completion = _completion_gate_module()
@@ -7704,47 +7739,10 @@ class LauncherApp:
         site = str(ctx.get("site") or "")
         site_label = str(ctx.get("site_label") or site)
         case_prefix = str(ctx.get("case_prefix") or "")
-        expected_ns = list(ctx.get("expected_ns") or [])
-        expected_source = str(ctx.get("expected_ns_source") or "param-table")
-
-        # 发送后：以 LocalDB 实际新增卡号为准（U-6 n 漂移 / U-10 DEMO 综合1 Cancel）。
-        cancelled = list(ctx.get("cancelled_ns") or [])
-        created_ns = ctx.get("created_ns")
-        if case_prefix and self._simple_is_case_guid(case_prefix):
-            current_rows = self._simple_query_synthesis_numbers(case_prefix)
-            baseline = ctx.get("baseline_synthesis")
-            if isinstance(current_rows, list) and isinstance(baseline, list):
-                import export_s7_wiring as wiring
-                new_ns, db_source, cancelled = wiring.db_expected_numbers(
-                    current_rows, baseline)
-                if db_source == "db-new":
-                    expected_ns = new_ns
-                    expected_source = "db-new"
-                    created_ns = sorted(set(new_ns) | set(cancelled))
-                elif db_source == "db-new-all-cancelled":
-                    return False, (
-                        "综合完成门：发送后新建综合卡均被取消（{}），无产物可等".format(
-                            cancelled))
-                else:
-                    baseline_max = max([int(n) for n in baseline] or [0])
-                    expected_ns = wiring.actual_card_numbers(
-                        ctx.get("param_rows") or [], baseline_max=baseline_max,
-                        excluded_ns=cancelled)
-                    expected_source = "param-table-minus-cancelled"
-                    created_ns = sorted(set(expected_ns) | set(cancelled))
-                self._simple_gate_log(
-                    "综合完成门：实际建卡号={}（来源={}；基线={}；取消={}）".format(
-                        expected_ns or "-", expected_source,
-                        sorted(int(n) for n in baseline) or "-",
-                        cancelled or "-"))
-            elif current_rows is None:
-                self._simple_gate_log(
-                    "综合完成门：LocalDB 不可用，沿用 paramTable 期望号 {}".format(
-                        expected_ns or "自动发现"), "warning")
-        ctx["expected_ns"] = list(expected_ns)
-        ctx["expected_ns_source"] = expected_source
-        ctx["cancelled_ns"] = list(cancelled)
-        ctx["created_ns"] = created_ns
+        expected_ns, expected_source, created_ns, cancelled, ns_error = (
+            self._simple_resolve_expected_ns(ctx))
+        if ns_error:
+            return False, ns_error
 
         # 取消归因基线：发送前那次查询的执行记录指纹（ctx 里是发送前快照）。
         # DB 当时不可用 → None → 本轮不做取消采信（宁可晚报，不误判）。
@@ -7784,6 +7782,175 @@ class LauncherApp:
             frame.get("casePrefix") or frame.get("targetSite") or case_prefix,
             frame.get("expectedNs") or expected_ns or frame.get("targetN"),
             export_detail)
+
+    # ── 库面完成门（内网模式 B：服务器 Vault 不可见，只有 SQL 可达）──────────
+    def _simple_gate_db_face_enabled(self):
+        var = getattr(self, "simple_gate_db_var", None)
+        try:
+            return bool(var is not None and var.get())
+        except Exception:  # noqa: BLE001 —— 界面变量异常时保持旧行为（Vault 面）
+            return False
+
+    def _simple_gate_db_case_token(self, ctx):
+        """库面判据的 Case 令牌：优先产物前缀 GUID；否则退回站点名（由等待器验唯一）。"""
+        token = str(ctx.get("case_prefix") or "").strip()
+        if token and self._simple_is_case_guid(token):
+            return token
+        site = str(ctx.get("site") or "").strip()
+        if not site:
+            return ""
+        try:
+            identity = self._simple_resolve_case_identity(site)
+            prefix = str(identity.case_prefix or "")
+            if prefix and self._simple_is_case_guid(prefix):
+                ctx["case_prefix"] = prefix
+                ctx["case_source"] = identity.source
+                return prefix
+        except Exception as exc:  # noqa: BLE001 —— 解析失败退回站点名，等待器会明确报错
+            self._simple_gate_log(
+                "库面完成门：Case 身份解析失败（{}），退回按站点名唯一匹配".format(exc),
+                "warning")
+        return site
+
+    def _simple_resolve_expected_ns(self, ctx):
+        """发送后确定「本次要等的综合号」集合（Vault 面与库面共用，唯一 owner）。
+
+        返回 `(expected_ns, source, created_ns, cancelled, error)`；`error` 非空表示
+        本次发送没有可等的产物（如新建卡全被取消），调用方按失败处理。
+        以 LocalDB 实际新增卡号为准（U-6 n 漂移 / U-10 DEMO 综合1 Cancel）。
+        """
+        expected_ns = list(ctx.get("expected_ns") or [])
+        expected_source = str(ctx.get("expected_ns_source") or "param-table")
+        cancelled = list(ctx.get("cancelled_ns") or [])
+        created_ns = ctx.get("created_ns")
+        case_prefix = str(ctx.get("case_prefix") or "")
+        if case_prefix and self._simple_is_case_guid(case_prefix):
+            current_rows = self._simple_query_synthesis_numbers(case_prefix)
+            baseline = ctx.get("baseline_synthesis")
+            if isinstance(current_rows, list) and isinstance(baseline, list):
+                import export_s7_wiring as wiring
+                new_ns, db_source, cancelled = wiring.db_expected_numbers(
+                    current_rows, baseline)
+                if db_source == "db-new":
+                    expected_ns = new_ns
+                    expected_source = "db-new"
+                    created_ns = sorted(set(new_ns) | set(cancelled))
+                elif db_source == "db-new-all-cancelled":
+                    return [], expected_source, None, cancelled, (
+                        "综合完成门：发送后新建综合卡均被取消（{}），无产物可等".format(
+                            cancelled))
+                else:
+                    baseline_max = max([int(n) for n in baseline] or [0])
+                    expected_ns = wiring.actual_card_numbers(
+                        ctx.get("param_rows") or [], baseline_max=baseline_max,
+                        excluded_ns=cancelled)
+                    expected_source = "param-table-minus-cancelled"
+                    created_ns = sorted(set(expected_ns) | set(cancelled))
+                self._simple_gate_log(
+                    "综合完成门：实际建卡号={}（来源={}；基线={}；取消={}）".format(
+                        expected_ns or "-", expected_source,
+                        sorted(int(n) for n in baseline) or "-",
+                        cancelled or "-"))
+            elif current_rows is None:
+                self._simple_gate_log(
+                    "综合完成门：LocalDB 不可用，沿用 paramTable 期望号 {}".format(
+                        expected_ns or "自动发现"), "warning")
+        ctx["expected_ns"] = list(expected_ns)
+        ctx["expected_ns_source"] = expected_source
+        ctx["cancelled_ns"] = list(cancelled)
+        ctx["created_ns"] = created_ns
+        return expected_ns, expected_source, created_ns, cancelled, ""
+
+    def _simple_gate_wait_section_db(self, key, ctx):
+        """库面完成门：只读轮询 DB 状态，不依赖本地 Vault。
+
+        判据 owner = `mup_compute_wait`（与 Vault 文件面不等价，见其模块 docstring）：
+          · CFD：Case 下 DASCFDObject 的 ExecutionStatus/ErrorCode + 9 族；
+          · 综合：按 `_simple_resolve_expected_ns` 得到的综合号集合等待。
+        综合门通过后**不做 Vault 直取**：内网客户端看不到服务器 Vault，
+        直取必然失败；只放行到下一段，导出由 export_result 板块/可访问 Vault 的环境负责。
+        """
+        try:
+            wait_mod = _compute_wait_module()
+            import mup_sql
+        except Exception as exc:  # noqa: BLE001
+            return False, "库面完成门模块不可用：{}".format(exc, _import_error_hint(exc))
+        db = mup_sql.default_db_name()
+        token = self._simple_gate_db_case_token(ctx)
+        if not token:
+            return False, "库面完成门：无法确定 Case（项目文件夹/站点名为空，且无产物前缀）"
+        timeout_seconds = (self._GATE_CFD_TIMEOUT_SECONDS if key == "cfd"
+                           else self._GATE_COMPREHENSIVE_TIMEOUT_SECONDS)
+        if db.lower().endswith(self.COPY_DB_SUFFIXES):
+            self._simple_gate_log(
+                "库面完成门：目标库 {} 是副本库；真实计算不会写回副本，等待可能永不完成"
+                "（内网主库测试请把 MUP_LOCALDB_NAME 指向实际计算库）".format(db),
+                "warning")
+
+        def _on_event(frame):
+            self._simple_gate_log("库面完成门[{}]：{}".format(
+                key, frame.get("reason") or ""))
+            try:
+                self._simple_gate_progress_snapshot = {
+                    "stage": key,
+                    "status": frame.get("status"),
+                    "target": {"casePrefix": frame.get("caseId") or token},
+                    "progress": {"states": {
+                        str(t.get("id") or t.get("label")): t.get("state")
+                        for t in frame.get("targets") or []}},
+                    "evidence": {"db": db, "counts": frame.get("counts"),
+                                 "targets": frame.get("targets")},
+                }
+                self._simple_publish_gate_state("waiting", key, ctx)
+            except Exception:  # noqa: BLE001 —— 观察面失败不改变判定
+                pass
+
+        poll_seconds = float(getattr(wait_mod, "DEFAULT_POLL_SECONDS", 30.0))
+        self._simple_gate_log(
+            "库面完成门[{}]：db={} case={} timeout={:.0f}s poll={:.0f}s（只读 SELECT）".format(
+                key, db, token, timeout_seconds, poll_seconds))
+        waiter = wait_mod.ComputeWaiter(sleep=self._simple_gate_sleep)
+        try:
+            if key == "cfd":
+                frame = waiter.wait(
+                    db=db, kind=wait_mod.KIND_CFD, case_token=token,
+                    timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
+                    on_event=_on_event)
+            else:
+                expected_ns, source, _created, cancelled, ns_error = (
+                    self._simple_resolve_expected_ns(ctx))
+                if ns_error:
+                    return False, ns_error
+                if not expected_ns:
+                    return False, (
+                        "库面完成门：没有可等待的综合号（来源={}）；"
+                        "若发送未建卡请检查综合板块".format(source))
+                self._simple_gate_log(
+                    "库面完成门：等待综合号 {}（来源={}；取消={}）".format(
+                        expected_ns, source, cancelled or "-"))
+                frame = waiter.wait(
+                    db=db, kind=wait_mod.KIND_SYNTHESIS, case_token=token,
+                    synthesis_numbers=[int(n) for n in expected_ns],
+                    timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
+                    on_event=_on_event)
+        except _SimpleGateCancelled:
+            raise
+        except _SimpleGateAborted as exc:
+            return False, "库面完成门提前终止：{}".format(
+                exc.reason or "外部证据判定不可完成")
+        except Exception as exc:  # noqa: BLE001 —— 门自身异常一律 fail-closed
+            return False, "库面完成门异常：{}".format(exc)
+        self._simple_gate_log("库面完成门[{}] → {}｜{}".format(
+            key, frame.get("status"), frame.get("reason")))
+        if not frame.get("ok"):
+            return False, "库面完成门未通过：{} {}".format(
+                frame.get("status"), frame.get("reason"))
+        if key == "comprehensive":
+            self._simple_gate_log(
+                "库面完成门：跳过 Vault 直取（客户端不可见服务器 Vault）；"
+                "导出请走 export_result 板块，或把结果目录同步到本机后离线导出",
+                "warning")
+        return True, "库面完成门通过：{}（db={}）".format(frame.get("reason"), db)
 
     def _simple_weather_data_layer(self):
         """数据层录入气象对象（模式 B）：MUP C# 服务算矩阵 → 副本 LocalDB。
@@ -13140,6 +13307,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "simpleModeFlows": simple_flows,
                 "simpleModeEnabled": self._simple_enabled_state() if hasattr(self, "simple_section_vars") else {},
                 "simpleModeRemote": bool(getattr(self, "simple_remote_var", tk.BooleanVar(value=False)).get()),
+                "simpleGateDbFace": bool(getattr(self, "simple_gate_db_var", tk.BooleanVar(value=False)).get()),
                 "projectWorkDir": getattr(self, "project_work_dir", ""),
                 "projectParams": getattr(self, "project_params", {}),
                 "cpVersionOptions": getattr(self, "cp_version_options", []),

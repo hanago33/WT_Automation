@@ -452,7 +452,7 @@ def test_cfd_id_discovery_uses_cancellable_gate_sleep(tmp_path):
 # 原因词表：sqlcmd_missing / sql_config_error / timeout / exit_code（+ 调用方契约不变）。
 
 _MUP_SQL_ENV_KEYS = ("MUP_SQLCMD", "MUP_SQL_USER", "MUP_SQL_PASSWORD_FILE",
-                     "MUP_LOCALDB_SERVER", "MUP_LOCALDB_NAME")
+                     "MUP_LOCALDB_SERVER", "MUP_LOCALDB_NAME", "MUP_SQL_BACKEND")
 
 _CASE_GUID = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
 
@@ -482,7 +482,11 @@ def _capture_run(monkeypatch, returncode=0, stdout="", stderr=""):
     def fake_run(cmd, **kwargs):
         captured["cmd"] = list(cmd)
         captured["kwargs"] = dict(kwargs)
-        return _FakeProcResult(returncode, stdout, stderr)
+        # mup_sql.run_sql 按字节解控制台输出（UTF-8→GB18030），替身也交字节。
+        return _FakeProcResult(
+            returncode,
+            stdout.encode("utf-8") if isinstance(stdout, str) else stdout,
+            stderr.encode("utf-8") if isinstance(stderr, str) else stderr)
 
     monkeypatch.setattr(WT_Launcher.subprocess, "run", fake_run)
     return captured
@@ -499,13 +503,32 @@ def test_simple_run_db_query_uses_mup_sql_env_overrides(monkeypatch, tmp_path):
 
     stdout, error = WT_Launcher._simple_run_db_query("SELECT 1;")
 
-    assert (stdout, error) == ("guid-1\n", "")
+    assert (stdout, error) == ("guid-1", ""), "run_sql 契约：去首尾空白后原样返回"
     cmd = captured["cmd"]
     assert cmd[0] == fake_exe, "可执行文件必须来自 mup_sql.sqlcmd_path()"
     assert cmd[cmd.index("-S") + 1] == "10.1.2.3,1433"
     assert cmd[cmd.index("-d") + 1] == "OtherDb"
-    assert "-W" in cmd and cmd[-2] == "-Q" and cmd[-1] == "SELECT 1;"
+    assert "-W" in cmd and "-b" in cmd and cmd[cmd.index("-s") + 1] == "|"
+    assert captured["kwargs"]["input"] == b"SELECT 1;", \
+        "SQL 走 stdin（不再拼 -Q，避免超长命令行）"
     assert "env" in captured["kwargs"], "子进程必须显式传 env"
+
+
+def test_simple_run_db_query_uses_dotnet_backend_without_sqlcmd(monkeypatch):
+    """内网无 sqlcmd：MUP_SQL_BACKEND=dotnet 走 PowerShell + .NET SqlClient。"""
+    _clear_mup_sql_env(monkeypatch)
+    monkeypatch.setenv("MUP_SQL_BACKEND", "dotnet")
+    monkeypatch.setattr(WT_Launcher.mup_sql, "sqlcmd_path",
+                        lambda: pytest.fail("dotnet 后端不得解析 sqlcmd"))
+    captured = _capture_run(monkeypatch, stdout="1\n")
+
+    stdout, error = WT_Launcher._simple_run_db_query("SELECT 1;")
+
+    assert (stdout, error) == ("1", "")
+    cmd = captured["cmd"]
+    assert cmd[0].lower().endswith(("powershell.exe", "powershell"))
+    assert "-File" in cmd and cmd[cmd.index("-File") + 1].endswith("sqlclient_exec.ps1")
+    assert cmd[cmd.index("-Database") + 1] == "MUPLocalDb"
 
 
 def test_simple_query_config_error_keeps_contract_and_logs_once(monkeypatch, tmp_path):
@@ -556,7 +579,8 @@ def test_simple_run_db_query_timeout_and_exit_code_reasons(monkeypatch, tmp_path
 
     _capture_run(monkeypatch, returncode=1, stderr="boom")
     stdout, error = WT_Launcher._simple_run_db_query("SELECT 1;")
-    assert (stdout, error) == ("", "exit_code: 1")
+    assert stdout == "" and error.startswith("exit_code:"), error
+    assert "boom" in error, "非零退出必须把库侧错误文本带上"
 
     def fake_timeout(cmd, **kwargs):
         raise _subprocess.TimeoutExpired(cmd=cmd, timeout=5)
@@ -566,7 +590,7 @@ def test_simple_run_db_query_timeout_and_exit_code_reasons(monkeypatch, tmp_path
     assert stdout == "" and error.startswith("timeout:"), error
 
     def fake_missing(cmd, **kwargs):
-        raise FileNotFoundError("exe vanished")
+        raise FileNotFoundError("[WinError 2] exe vanished")
 
     monkeypatch.setattr(WT_Launcher.subprocess, "run", fake_missing)
     stdout, error = WT_Launcher._simple_run_db_query("SELECT 1;")
@@ -613,3 +637,153 @@ def test_simple_query_synthesis_numbers_success_rows(monkeypatch, tmp_path):
     cmd = captured["cmd"]
     assert "-s" in cmd and cmd[cmd.index("-s") + 1] == "|", "综合号查询保持 | 分列"
     assert _captured_logs(app) == []
+
+
+# ── 库面完成门（内网模式 B）：不依赖本地 Vault，只读轮询 DB 状态 ──
+
+class _GateVar(object):
+    def __init__(self, value):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+
+class _StubWaitModule(object):
+    """脚本化 mup_compute_wait：记录构造/入参，返回预置 frame。"""
+
+    def __init__(self, frames, raise_cancel=False):
+        self.frames = list(frames)
+        self.calls = []
+        self.init_kwargs = []
+        self.raise_cancel = raise_cancel
+
+    def module(self):
+        outer = self
+
+        class _Waiter(object):
+            def __init__(self, **kwargs):
+                outer.init_kwargs.append(kwargs)
+
+            def wait(self, **kwargs):
+                outer.calls.append(kwargs)
+                if outer.raise_cancel:
+                    raise WT_Launcher._SimpleGateCancelled()
+                if len(outer.frames) > 1:
+                    return dict(outer.frames.pop(0))
+                return dict(outer.frames[0])
+
+        import types
+        return types.SimpleNamespace(
+            ComputeWaiter=_Waiter, KIND_CFD="cfd", KIND_SYNTHESIS="synthesis",
+            WaitInputError=ValueError)
+
+
+def _db_face_app(key="cfd", monkeypatch=None, frames=None, raise_cancel=False):
+    app = _make_app(key, None)
+    app.simple_gate_db_var = _GateVar(True)
+    module = _StubWaitModule(frames or [], raise_cancel=raise_cancel)
+    monkeypatch.setattr(WT_Launcher, "_compute_wait_module", module.module)
+    monkeypatch.setattr(WT_Launcher.mup_sql, "default_db_name", lambda: "MUPDB")
+    return app, module
+
+
+def test_db_face_cfd_waits_case_and_passes(monkeypatch):
+    """勾选库面后：不读本地 Vault，按 Case GUID 只读轮询 DB 状态。"""
+    app, module = _db_face_app("cfd", monkeypatch, frames=[{
+        "ok": True, "kind": "cfd", "status": "completed",
+        "reason": "CFD：全部完成 1/1（1s）", "caseId": _CASE_GUID,
+        "counts": {"total": 1, "done": 1}, "targets": [],
+    }])
+    ctx = {"site": "DEMO", "site_label": "DEMO", "case_prefix": _CASE_GUID,
+           "build_error": ""}
+
+    ok, reason = WT_Launcher.LauncherApp._simple_gate_wait_section_impl(
+        app, "cfd", ctx)
+
+    assert ok, reason
+    assert "全部完成" in reason
+    call = module.calls[0]
+    assert call["db"] == "MUPDB"
+    assert call["kind"] == "cfd"
+    assert call["case_token"] == _CASE_GUID
+    assert call["timeout_seconds"] == WT_Launcher.LauncherApp._GATE_CFD_TIMEOUT_SECONDS
+
+
+def test_db_face_synthesis_waits_expected_numbers_and_skips_vault_export(monkeypatch):
+    """综合门按本次建卡号集合等待；库面模式不做 Vault 直取（客户端看不到服务器 Vault）。"""
+    app, module = _db_face_app("comprehensive", monkeypatch, frames=[{
+        "ok": True, "kind": "synthesis", "status": "completed",
+        "reason": "综合：全部完成 2/2（1s）", "caseId": _CASE_GUID,
+        "counts": {"total": 2, "done": 2}, "targets": [],
+    }])
+    app._simple_resolve_expected_ns = lambda ctx: (
+        [2, 3], "db-new", [2, 3], [], "")
+
+    def _must_not_export(*_args, **_kwargs):
+        raise AssertionError("库面模式不得调用 Vault 直取")
+
+    app._simple_export_after_gate = _must_not_export
+    ctx = {"site": "DEMO", "site_label": "DEMO", "case_prefix": _CASE_GUID,
+           "build_error": ""}
+
+    ok, reason = WT_Launcher.LauncherApp._simple_gate_wait_section_impl(
+        app, "comprehensive", ctx)
+
+    assert ok, reason
+    call = module.calls[0]
+    assert call["kind"] == "synthesis"
+    assert call["synthesis_numbers"] == [2, 3]
+    logs = _captured_logs(app)
+    assert any("跳过 Vault 直取" in line for line in logs), logs
+
+
+def test_db_face_failure_is_fail_closed(monkeypatch):
+    app, _module = _db_face_app("cfd", monkeypatch, frames=[{
+        "ok": False, "kind": "cfd", "status": "cancelled",
+        "reason": "CFD：被取消——Direction=0", "caseId": _CASE_GUID,
+        "counts": {"total": 1, "cancelled": 1}, "targets": [],
+    }])
+    ctx = {"site": "DEMO", "case_prefix": _CASE_GUID, "build_error": ""}
+
+    ok, reason = WT_Launcher.LauncherApp._simple_gate_wait_section_impl(
+        app, "cfd", ctx)
+
+    assert not ok
+    assert "取消" in reason, reason
+
+
+def test_db_face_synthesis_without_expected_numbers_fails_closed(monkeypatch):
+    app, module = _db_face_app("comprehensive", monkeypatch, frames=[])
+    app._simple_resolve_expected_ns = lambda ctx: (
+        [], "param-table", None, [], "")
+    ctx = {"site": "DEMO", "case_prefix": _CASE_GUID, "build_error": ""}
+
+    ok, reason = WT_Launcher.LauncherApp._simple_gate_wait_section_impl(
+        app, "comprehensive", ctx)
+
+    assert not ok
+    assert "没有可等待的综合号" in reason, reason
+    assert module.calls == []
+
+
+def test_db_face_user_stop_propagates_cancellation(monkeypatch):
+    """「停止排队」必须能打断库面等待（与 Vault 面同一控制流信号）。"""
+    app, _module = _db_face_app("cfd", monkeypatch, raise_cancel=True)
+    ctx = {"site": "DEMO", "case_prefix": _CASE_GUID, "build_error": ""}
+
+    with pytest.raises(WT_Launcher._SimpleGateCancelled):
+        WT_Launcher.LauncherApp._simple_gate_wait_section_impl(app, "cfd", ctx)
+
+
+def test_blank_gate_face_keeps_vault_path(monkeypatch):
+    """未勾选/无界面变量：仍走 Vault 面（本次接线不改变默认行为）。"""
+    app = _make_app("cfd", None)
+    monkeypatch.setattr(mup_paths, "vault_root", lambda: "")
+    ctx = {"site": "DEMO", "case_prefix": _CASE_GUID, "build_error": ""}
+
+    ok, reason = WT_Launcher.LauncherApp._simple_gate_wait_section_impl(
+        app, "cfd", ctx)
+
+    assert not ok
+    assert "vault" in reason.lower() or "Vault" in reason, reason
