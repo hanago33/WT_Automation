@@ -444,6 +444,13 @@ namespace MupSendHost
             return v == 9 || v == 6 || v == 7 || v == 8;
         }
 
+        // True while the computation is Queued / Repairing / Running / Finishing.
+        // Used to distinguish "still working" from "was never submitted".
+        public bool IsActive()
+        {
+            return Status == 2 || Status == 3 || Status == 4 || Status == 5;
+        }
+
         public void Refresh()
         {
             Status = Reflect.IntProp(Controller, "Status");
@@ -981,8 +988,15 @@ namespace MupSendHost
                 }
                 else
                 {
-                    EmitStart("elevation", false, -1, "no elevation parent found in SafeParentsToList()");
-                    _log.Line("WARNING no elevation parent found; the CFD may have to be submitted standalone");
+                    // The verified intranet flow depends on the elevation parent:
+                    // its HPC job id callback is what submits the CFD child. Without
+                    // that parent nothing would ever be submitted, so fail closed
+                    // instead of keeping the caller blocked for the whole timeout.
+                    EmitStart("elevation", false, -1, "no elevation parent found in SafeParentsToList(); failing closed");
+                    _log.Line("ERROR no elevation parent found; the CFD would never be submitted. "
+                        + "Inspect the object graph (MUP_SEND_DIAG=graph) before retrying.");
+                    EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                    return ExitCodes.ConfigError;
                 }
             }
             else
@@ -1968,6 +1982,18 @@ namespace MupSendHost
                 {
                     _log.Line("terminal state reached after " + elapsed + "s: target status=" + target.Status
                         + " finalStatus=" + target.FinalStatus + (target.Fallback ? " (status fallback)" : ""));
+                    break;
+                }
+
+                // Elevation is the CFD's required parent. If it has terminally
+                // failed while the CFD was never submitted, waiting for the full
+                // timeout would just repeat the old "spin until 240 minutes"
+                // failure mode. A CFD that is already active is still awaited.
+                if (elevation != null && elevation.Terminal && !elevation.Ok && !target.IsActive())
+                {
+                    _log.Line("elevation terminally failed before the CFD was submitted; "
+                        + "elevation status=" + elevation.Status + " finalStatus=" + elevation.FinalStatus
+                        + " hpcJobId=" + elevation.HpcJobId);
                     break;
                 }
 

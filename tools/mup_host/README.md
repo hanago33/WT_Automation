@@ -63,7 +63,7 @@ build_host.bat
 | `MUP_SEND_LOG` | 否 | — | 人类可读日志路径 |
 
 **脱敏**：连接串中的 `Password=` / `Pwd=`、HPC 口令、以及 vault URI 中的 userinfo
-（`ftp://user:pass@host`）在日志和事件里一律替换为 `<REDACTED>`。
+（`ftp://user:<PASSWORD>@host`）在日志和事件里一律替换为 `<REDACTED>`。
 
 ---
 
@@ -103,6 +103,11 @@ build_host.bat
   2. 旧宿主在目标已失败的情况下仍然返回 `rc=0`。
 * CFD 模式：高程父与 CFD 都要终态；**只有 CFD 成功才 `rc=0`**；高程失败且 CFD 未成功 → `rc=8`。
   CFD 目标进入失败终态时**立即**结束保活，不再等待高程父。
+* CFD 的高程父已进入失败终态、而 CFD 尚未被提交（`Status ∈ {0,1}`）时，**立即**以 `rc=8`
+  结束，不再空等到超时；若 CFD 已在队列/运行中，则继续等它自己的终态。
+* CFD 的 `SafeParentsToList()` 里找不到高程父时，宿主无法触发 `OnElevationHPCIdReceived`，
+  该 CFD 永远不会被提交；此时以 `rc=2` fail-closed 并提示先看 `MUP_SEND_DIAG=graph`，
+  不再静默等待 240 分钟。
 * WRA 模式：综合控制器终态成功 → `rc=0`；失败/取消/停止 → `rc=8`。
 * 超时 → `rc=7`，并输出最后的 `Status` / `FinalStatus` / `HPCJobId`。
 
@@ -251,6 +256,9 @@ bin\MupSendHost.exe
   （`OnElevationHPCIdReceived`）。二次 Add 会产生重复 CFD 作业并污染结果。
 * **宿主必须保持存活**。高程作业号回填与 CFD 自动提交都靠控制器自身轮询驱动，
   宿主提前退出 → CFD 永远不会被提交。所以保活轮询是必须的。
+* **没有高程父的 CFD 会被拒绝**（`rc=2`）。已核实的发送流程依赖高程父的
+  `OnElevationHPCIdReceived` 回调来提交 CFD 子对象；没有父对象时宿主不会去猜
+  “standalone” 分支，而是 fail-closed 让调用方先检查对象图。
 * **红线**：不要对**已有结果**的 CFD 调用 `Add`（MUP 的准备阶段会清理结果文件）。
   宿主不做这个判断，请由调用方保证。
 * **PostCFD 入口元素**（`dbo.Elements.IsFromPostCFD=1`）会让 WRA 走 PostCFD 分支
