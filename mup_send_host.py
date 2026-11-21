@@ -348,8 +348,11 @@ def cfd_preflight(query, db, case_token, subject_token, apply):
         token = str(subject_token or "").strip()
         if mup_vault_names.is_guid(token):
             try:
+                # 注意列名：dbo.ComputationObject 没有 Name 列（实库 INFORMATION_SCHEMA
+                # 实测，2026-11-22），对象说明用 dbo.CFD.Description。
                 rows = query(db, (
-                    "SELECT ISNULL(CONVERT(nvarchar(36), co.Id),''), ISNULL(co.Name,''), "
+                    "SELECT ISNULL(CONVERT(nvarchar(36), co.Id),''), "
+                    "ISNULL(CONVERT(nvarchar(4000), cfd.Description),''), "
                     "ISNULL(CONVERT(nvarchar(20), cfd.Direction),''), "
                     "ISNULL(CONVERT(nvarchar(20), cfd.Stability),''), "
                     "ISNULL(CONVERT(nvarchar(36), co.CFD_Id),'') "

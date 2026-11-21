@@ -402,6 +402,14 @@ class TestCfdPreflight(unittest.TestCase):
                          else False)
         self.assertEqual(receipt["subject"]["direction"], 45)
         # 预检 SQL 全是 SELECT（FakeDB 自身会拒绝写语句）。
+        # 回归（2026-11-22 真库实测）：dbo.ComputationObject 没有 Name 列，
+        # 对象说明必须取 dbo.CFD.Description —— SQL 形状在此固化防回退。
+        subject_sqls = [sql for sql in db.sqls
+                        if "FROM dbo.ComputationObject co JOIN dbo.CFD cfd" in sql
+                        and "co.Id=" in sql]
+        self.assertEqual(len(subject_sqls), 1)
+        self.assertNotIn("co.Name", subject_sqls[0])
+        self.assertIn("cfd.Description", subject_sqls[0])
 
 
 # ---------------------------------------------------------------------------
