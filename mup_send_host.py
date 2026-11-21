@@ -886,7 +886,9 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
     ) if not value]
     cmd = list(host_cmd) if host_cmd else [host_exe]
     if not host_cmd and not Path(host_exe).is_file():
-        missing.append("宿主可执行: {}（C# 宿主合入前用 --host-exe 或测试注入）".format(host_exe))
+        missing.append(
+            "宿主可执行: {}（先运行 tools/mup_host/build_host.bat 编译，"
+            "或用 --host-exe 指定）".format(host_exe))
     if missing:
         receipt["exitCode"] = 2
         receipt["reason"] = "config_error"
