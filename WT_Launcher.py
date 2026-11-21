@@ -11760,6 +11760,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 ("启动 pywinauto recorder", self.open_pywinauto_recorder, True),
                 ("同步录制脚本(增量·最新)", self.sync_recorded_scripts),
                 ("打开流程链路编辑", self.open_flow_editor, True),
+                ("发送 CFD/综合计算（数据层宿主）", self.open_mup_send_console, True),
                 ("📑 文本与数据处理工作台", self.open_text_data_tools, True),
                 ("相对区域取点", self.open_relative_region_helper),
                 ("📐 测风塔按需排队向导 (高级)", self.open_batch_mast_queue),
@@ -15860,6 +15861,32 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             extra_args,
             banner=f"========== 启动流程包测试：{package_name} ({package_id}) ==========",
         )
+
+    def open_mup_send_console(self):
+        """打开 MUP 发送控制台（CFD 重算 / 综合发送的 GUI 入口）。
+
+        用当前解释器起独立进程（与总控台同一 Python，依赖一致），
+        无窗口启动，不阻塞总控台。控制台自身的默认模式是 dry-run。
+        """
+        script = os.path.join(BASE_DIR, "mup_send_console.py")
+        if not os.path.exists(script):
+            messagebox.showerror(
+                "打开失败",
+                f"未找到 MUP 发送控制台脚本：\n{script}",
+            )
+            return
+        try:
+            subprocess.Popen(
+                [sys.executable, script],
+                cwd=BASE_DIR,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self._append_log("已打开 MUP 发送控制台。", tag="success")
+            self.status_var.set("状态：MUP 发送控制台已启动")
+            self.current_step_var.set("当前步骤：在发送控制台里选择 CFD / 综合并先做 dry-run")
+        except Exception as exc:
+            messagebox.showerror("打开失败", f"启动 MUP 发送控制台失败：\n{exc}")
+            self._append_log(f"启动 MUP 发送控制台失败：{exc}", tag="error")
 
     def open_template_builder(self):
         existing = getattr(self, "_template_builder_process", None)
