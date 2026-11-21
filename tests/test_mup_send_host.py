@@ -806,6 +806,27 @@ class TestCli(unittest.TestCase):
             saved = json.loads(receipt_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["exitCode"], 0)
 
+    def test_main_receipt_write_failure_keeps_send_exit_code(self):
+        # receipt 落盘失败不能改变发送结果；只提示 stderr，退出码仍是宿主/预检的。
+        db = FakeDB(_cfd_rows())
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "blocker"
+            blocker.write_text("x", encoding="utf-8")
+            receipt_path = blocker / "receipt.json"
+            buf = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.object(msh, "_default_query", db.query), \
+                    mock.patch.dict(os.environ, HOST_ENV, clear=False), \
+                    contextlib.redirect_stdout(buf), \
+                    contextlib.redirect_stderr(err):
+                code = msh.main(["cfd", "--db", DB_NAME, "--case", CASE_ID,
+                                 "--subject", COMP_ID, "--login", "admin",
+                                 "--dry-run", "--json",
+                                 "--receipt", str(receipt_path)])
+            self.assertEqual(code, 0)
+            self.assertIn("receipt 写入失败", err.getvalue())
+            self.assertEqual(json.loads(buf.getvalue())["exitCode"], 0)
+
     def test_main_wra_human_report(self):
         db = FakeDB(_wra_rows())
         buf = io.StringIO()

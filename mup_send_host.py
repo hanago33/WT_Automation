@@ -1058,13 +1058,20 @@ def main(argv=None):
     _print_report(receipt, bool(args.json))
     receipt_path = getattr(args, "receipt", None)
     if receipt_path:
-        path = Path(receipt_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
-        # --json 模式 stdout 必须是纯 JSON；落盘提示改走 stderr。
-        print("receipt 已写入: {}".format(path),
-              file=sys.stderr if args.json else sys.stdout)
+        try:
+            path = Path(receipt_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+        except OSError as exc:
+            # 落盘失败不能改变发送本身的结果；用 stderr 报告并保留退出码。
+            print("receipt 写入失败: {}（{}）".format(receipt_path, exc),
+                  file=sys.stderr)
+        else:
+            # --json 模式 stdout 必须是纯 JSON；落盘提示改走 stderr。
+            print("receipt 已写入: {}".format(path),
+                  file=sys.stderr if args.json else sys.stdout)
     return receipt["exitCode"]
 
 
