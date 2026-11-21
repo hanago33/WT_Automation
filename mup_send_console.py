@@ -52,6 +52,7 @@ __all__ = [
     "build_request",
     "run_kwargs",
     "format_report",
+    "result_status_text",
     "write_receipt",
     "_execute",
     "_confirm_apply",
@@ -227,6 +228,18 @@ def format_report(receipt):
     if receipt.get("redacted"):
         lines.append("（receipt 已脱敏：不含口令与连接串）")
     return "\n".join(lines)
+
+
+def result_status_text(receipt, mode):
+    """把「ok + 模式」翻译成操作员能直读的状态（避免把 nosubmit 当已发送）。"""
+    ok = bool(receipt.get("ok")) if isinstance(receipt, dict) else False
+    if not ok:
+        return "未通过 / 失败"
+    if mode == msh.MODE_DRY_RUN:
+        return "预检通过（未发送）"
+    if mode == msh.MODE_NOSUBMIT:
+        return "装配完成（未提交）"
+    return "发送完成"
 
 
 def write_receipt(receipt, path):
@@ -518,9 +531,8 @@ class MupSendConsole(object):
                 messagebox.showwarning("receipt 未保存", str(exc), parent=self.root)
         self._write_text("\n".join(lines) + "\n")
 
-        ok = bool(receipt.get("ok")) if isinstance(receipt, dict) else False
         self.status_var.set("状态：{}（exitCode={}）".format(
-            "完成" if ok else "未通过 / 失败",
+            result_status_text(receipt, request.get("mode")),
             receipt.get("exitCode") if isinstance(receipt, dict) else "?"))
         log_path = ((receipt.get("host") or {}).get("logPath")
                     if isinstance(receipt, dict) else None) or request.get("log_path")

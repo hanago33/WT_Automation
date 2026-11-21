@@ -169,6 +169,23 @@ class FormatReportTests(unittest.TestCase):
         self.assertIn("exitCode=None", text)
 
 
+class ResultStatusTests(unittest.TestCase):
+    def test_mode_aware_success_text(self):
+        receipt = {"ok": True, "exitCode": 0}
+        self.assertEqual(console.result_status_text(receipt, "dry-run"),
+                         "预检通过（未发送）")
+        self.assertEqual(console.result_status_text(receipt, "nosubmit"),
+                         "装配完成（未提交）")
+        self.assertEqual(console.result_status_text(receipt, "apply"),
+                         "发送完成")
+
+    def test_failure_and_garbage(self):
+        self.assertEqual(console.result_status_text({"ok": False}, "apply"),
+                         "未通过 / 失败")
+        self.assertEqual(console.result_status_text(None, "dry-run"),
+                         "未通过 / 失败")
+
+
 class ExecuteTests(unittest.TestCase):
     def _request(self):
         return console.build_request(
