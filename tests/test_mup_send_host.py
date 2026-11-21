@@ -1,0 +1,776 @@
+# encoding: utf-8
+"""mup_send_host（MUP 发送宿主 Python 封装）契约测试。
+
+全程零真实库、零真实 MUP、零真实宿主：预检 SQL 走按形状路由的假读通道，
+宿主用 ``tests/fixtures/mup_send_host/fake_host.py``（经
+``host_cmd=[sys.executable, fake_host.py]`` 注入）按环境变量输出 EVT 行并返回
+指定退出码。生产 SQL 形状只在假读通道里断言字符串，不连 LocalDB。
+
+覆盖：
+  · 事件解析：EVT JSONL、最后一条 result 为准、坏 JSON/非 EVT 行降级为 warning；
+  · 退出码映射（0/1/2/3/4/5/7/8）与 reason/ok 判定；进程超时 → 7 + timeout；
+  · 事件与退出码不一致 → 以退出码为准并写 warning；
+  · receipt 结构（固定键名）与脱敏（Password= / vault URI userinfo / 口令字面量，
+    包括宿主事件里被"回显"的口令）；
+  · WRA 预检失败族（缺参数行、ParallelCore=0、IEC NULL、CFD 链接空/坏、
+    限功率无规则、综合号重复、元素悬空、PostCFD 入口、WROutputs 缺行、
+    综合已有结果）→ exitCode 2 + 不调用宿主；
+  · CFD --apply 已有结果 → 拒绝（红线 10d）；--nosubmit 允许已有结果；
+  · --dry-run 不调用宿主；--nosubmit 注入 MUP_SEND_NOSUBMIT=1；
+  · 等 CFD 的 waiter 超时 → fail-closed 不调宿主；完成 → 正常调用；
+    waiter 收到的 cfd_ids 与预算断言；
+  · 中文综合名走 CONVERT hex（代码页无关），不产生裸 N'中文'；
+  · CLI：--json 输出 receipt、--receipt 落盘、生产库醒目警告。
+"""
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import mup_send_host as msh  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+FAKE_HOST = REPO / "tests" / "fixtures" / "mup_send_host" / "fake_host.py"
+
+CASE_ID = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+COMP_ID = "11111111-2222-3333-4444-555555555555"
+CFD_SUB_ID = "22222222-3333-4444-5555-666666666666"
+ANALYSIS_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+ANALYSIS_COMP_ID = "cccccccc-dddd-eeee-ffff-000000000001"
+DB_NAME = "MUPLocalDb_verify"
+SECRET = "fake-hpc-pw-9x2vd6pw"
+
+HOST_ENV = {
+    "MUP_SEND_VAULT_URI": "https://vault.example.com/air",
+    "MUP_SEND_HPC_URL": "https://hpc.example.com",
+    "MUP_SEND_HPC_LOGIN": "hpcadmin",
+    "MUP_HPC_PW": SECRET,
+}
+
+
+# ---------------------------------------------------------------------------
+# 测试替身：假库 / 假等待器
+# ---------------------------------------------------------------------------
+_SELECT_ONLY = re.compile(r"\b(insert|update|delete|merge|grant|alter|drop)\b",
+                          re.IGNORECASE)
+
+
+class FakeDB(object):
+    """按 SQL 形状路由的只读假库。行格式与 mup_weather_import._query_rows 一致。"""
+
+    def __init__(self, rows=None):
+        self.rows = dict(rows or {})
+        self.sqls = []
+
+    def query(self, db, sql):
+        self.sqls.append(sql)
+        if _SELECT_ONLY.search(sql):
+            raise AssertionError("假库只接受只读 SELECT，收到了写语句: {}".format(sql))
+        for key, rows in self.rows.items():
+            if key in sql:
+                return [list(r) for r in rows]
+        raise AssertionError("未预期的 SQL：{}".format(sql[:200]))
+
+
+def _wra_rows(over=None):
+    """综合 happy-path 的假库行。键 = SQL 形状路由子串。"""
+    rows = {
+        # 查重 SQL 与综合解析 SQL 都含 "FROM dbo.WRAAnalysis a JOIN ..."，必须先路由
+        "a.Id<>": [["0"]],
+        "ISNULL(Name,'') FROM dbo.Cases": [["复现站甲"]],
+        "SELECT Id FROM dbo.Cases": [[CASE_ID]],
+        "FROM dbo.WRAAnalysis a JOIN dbo.ComputationObject": [
+            [ANALYSIS_ID, "综合1", "1", ANALYSIS_COMP_ID]],
+        "dbo.WRAAnalysisParameters": [["1", "8", "0", "0"]],
+        "dbo.WRAAnalysis_CFDs": [[COMP_ID, "1", "DASCFDObject", "1"]],
+        # 默认等待器（ComputeWaiter）的 CFD 盘点 SQL：一行已完成（9 族齐套）
+        "FROM dbo.ComputationObject co JOIN dbo.CFD cfd": [
+            [COMP_ID, "45", "2", "1", "2", "", "9"]],
+        "dbo.CurtailmentConstraints": [["0"]],
+        "LEFT JOIN dbo.Elements el": [["0"]],
+        "IsFromPostCFD=1": [["0"]],
+        "dbo.WROutputs": [["1", "0"]],
+    }
+    rows.update(over or {})
+    return rows
+
+
+def _cfd_rows(over=None):
+    """CFD happy-path 的假库行。"""
+    rows = {
+        "ISNULL(Name,'') FROM dbo.Cases": [["测试站"]],
+        "SELECT Id FROM dbo.Cases": [[CASE_ID]],
+        "FROM dbo.ComputationObject co JOIN dbo.CFD cfd": [
+            [COMP_ID, "CFD 45度", "45", "2", CFD_SUB_ID]],
+        "FROM dbo.CFD WHERE Id=": [["1"]],
+        "FROM dbo.CFDOutputs": [["1", "0"]],
+    }
+    rows.update(over or {})
+    return rows
+
+
+def _fake_waiter(status="completed", capture=None):
+    def _wait(**kwargs):
+        if capture is not None:
+            capture.update(kwargs)
+        ok = status in ("completed", "completed_with_gaps")
+        return {"status": status,
+                "reason": "全部完成" if ok else "等待超时",
+                "counts": {}}
+    return _wait
+
+
+def _run(kind, rows, *, mode=msh.MODE_APPLY, waiter=None, host_cmd=None,
+         env_extra=None, subject=None, timeout_min=msh.DEFAULT_TIMEOUT_MIN,
+         process_grace_sec=msh.PROCESS_GRACE_SECONDS, **kwargs):
+    db = FakeDB(rows)
+    host_cmd = host_cmd if host_cmd is not None else \
+        [sys.executable, str(FAKE_HOST)]
+    # WRA 一律注入假等待器：绝不让测试走真实 DB 读通道（dry-run 也一样）。
+    if kind == msh.KIND_WRA and waiter is None:
+        waiter = _fake_waiter()
+    merged_env = dict(HOST_ENV)
+    merged_env.update(env_extra or {})
+    receipt = msh.run_send(
+        kind, db=DB_NAME, case=CASE_ID,
+        subject=subject or (COMP_ID if kind == msh.KIND_CFD else "综合1"),
+        login="admin", mode=mode, query=db.query, waiter=waiter,
+        host_cmd=host_cmd, env_extra=merged_env,
+        timeout_min=timeout_min, process_grace_sec=process_grace_sec, **kwargs)
+    return receipt, db
+
+
+def _check(receipt, name):
+    for entry in receipt["preflight"]["checks"]:
+        if entry["name"] == name:
+            return entry
+    raise AssertionError("缺检查项: {}".format(name))
+
+
+class _HostCalled(Exception):
+    """哨兵宿主：真被拉起就说明 fail-closed 失效。"""
+
+
+# ---------------------------------------------------------------------------
+# 事件解析
+# ---------------------------------------------------------------------------
+class TestEventParsing(unittest.TestCase):
+    def test_parse_and_last_result_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            events = [
+                {"event": "stage", "ok": True},
+                {"event": "start", "ok": True, "hpcJobId": "j1"},
+                {"event": "result", "ok": True, "exitCode": 0, "finalStatus": "Completed"},
+                {"event": "result", "ok": False, "exitCode": 8,
+                 "finalStatus": "Failed", "reason": "cancelled"},
+            ]
+            path.write_text(
+                "not an evt line\n"
+                + "\n".join("EVT " + json.dumps(e) for e in events)
+                + "\nEVT {bad json}\n",
+                encoding="utf-8")
+            parsed, warnings = msh.parse_events_file(path)
+            self.assertEqual(len(parsed), 4)
+            result = msh.extract_result(parsed)
+            self.assertEqual(result["exitCode"], 8)      # 最后一条 result 为准
+            self.assertFalse(result["ok"])
+            self.assertEqual(len(warnings), 1)           # 坏 JSON 行降级为 warning
+            self.assertIn("不是合法 JSON", warnings[0])
+
+    def test_missing_file_degrades(self):
+        parsed, warnings = msh.parse_events_file(
+            Path(tempfile.gettempdir()) / "mup_send_host_no_such_file.jsonl")
+        self.assertEqual(parsed, [])
+        self.assertEqual(len(warnings), 1)
+
+
+# ---------------------------------------------------------------------------
+# 退出码映射 / 超时 / 事件冲突
+# ---------------------------------------------------------------------------
+class TestExitCodeMapping(unittest.TestCase):
+    CASES = (
+        (0, "success", True),
+        (1, "host_error", False),
+        (2, "config_error", False),
+        (3, "no_controller", False),
+        (4, "add_threw", False),
+        (5, "nosubmit", True),
+        (8, "terminal_failure", False),
+    )
+
+    def test_exit_codes(self):
+        for code, reason, ok in self.CASES:
+            with self.subTest(code=code):
+                env_extra = {
+                    "FAKE_EXIT": str(code),
+                    "FAKE_RESULT": json.dumps(
+                        {"exitCode": code, "ok": code in msh.OK_EXITS}),
+                }
+                receipt, _ = _run(msh.KIND_CFD, _cfd_rows(),
+                                  env_extra=env_extra)
+                self.assertEqual(receipt["exitCode"], code)
+                self.assertEqual(receipt["reason"], reason)
+                self.assertEqual(receipt["ok"], ok)
+                self.assertEqual(receipt["kind"], msh.KIND_CFD)
+
+    def test_process_timeout_marks_timeout(self):
+        # FAKE_SLEEP 5s > 预算 0.6+0.2s → 进程被杀 → exitCode 7 / timeout。
+        receipt, _ = _run(msh.KIND_CFD, _cfd_rows(),
+                          env_extra={"FAKE_SLEEP": "5"},
+                          timeout_min=0.01, process_grace_sec=0.2)
+        self.assertEqual(receipt["exitCode"], 7)
+        self.assertEqual(receipt["reason"], "timeout")
+        self.assertFalse(receipt["ok"])
+        self.assertTrue(any("已终止" in w for w in receipt["warnings"]))
+        # result 事件仍解析得到（假宿主先发事件再睡）→ 与退出码不一致告警在。
+        self.assertTrue(any("以退出码为准" in w for w in receipt["warnings"]))
+
+    def test_event_exit_mismatch_exit_wins(self):
+        # 假宿主自称成功（result ok/exitCode=0）但进程退出码 8 → 以退出码为准。
+        receipt, _ = _run(msh.KIND_CFD, _cfd_rows(),
+                          env_extra={"FAKE_EXIT": "8",
+                                     "FAKE_RESULT": json.dumps({"ok": True,
+                                                                "exitCode": 0})})
+        self.assertEqual(receipt["exitCode"], 8)
+        self.assertEqual(receipt["reason"], "terminal_failure")
+        self.assertFalse(receipt["ok"])
+        self.assertTrue(any("不一致，以退出码为准" in w for w in receipt["warnings"]))
+
+
+# ---------------------------------------------------------------------------
+# receipt 结构与脱敏
+# ---------------------------------------------------------------------------
+class TestReceiptAndRedaction(unittest.TestCase):
+    def test_receipt_structure_and_no_secret_leak(self):
+        # 宿主事件里故意"回显"口令与带 userinfo 的 vault URI：receipt 必须脱敏。
+        leaked = {"event": "poll", "ok": True,
+                  "detail": "auth token {} used".format(SECRET),
+                  "uri": "https://alice:fake-vault-pw-1vqrs8ky@vault.example.com/air"}
+        receipt, _ = _run(msh.KIND_CFD, _cfd_rows(),
+                          env_extra={"FAKE_EVENTS": json.dumps([leaked])})
+        expected_keys = {"schema", "kind", "ok", "exitCode", "reason", "db",
+                         "case", "subject", "preflight", "host", "jobs",
+                         "events", "warnings", "redacted"}
+        self.assertEqual(set(receipt.keys()), expected_keys)
+        self.assertEqual(receipt["schema"], "mup-send-receipt/1")
+        self.assertTrue(receipt["redacted"])
+        self.assertEqual(receipt["case"]["id"], CASE_ID)
+        self.assertEqual(receipt["case"]["name"], "测试站")
+        self.assertEqual(receipt["subject"]["compId"], COMP_ID)
+        self.assertEqual(receipt["subject"]["direction"], 45)
+        self.assertEqual(receipt["subject"]["stability"], 2)
+        self.assertEqual(receipt["jobs"], {"elevation": None, "target": None})
+        dump = json.dumps(receipt, ensure_ascii=False)
+        self.assertNotIn(SECRET, dump)
+        self.assertNotIn("alice:fake-vault-pw-1vqrs8ky", dump)
+        self.assertIn("token {} used".format(msh.REDACTED), dump)
+        self.assertIn("https://{}:{}@vault.example.com/air".format(
+            msh.REDACTED, msh.REDACTED), dump)
+
+    def test_redact_text_patterns(self):
+        conn = "Server=s;Database=d;User ID=u;Password=abc123!;Other=1"
+        self.assertEqual(msh.redact_text(conn),
+                         "Server=s;Database=d;User ID=u;Password={};Other=1".format(
+                             msh.REDACTED))
+        self.assertEqual(
+            msh.redact_text("https://alice:fake-vault-pw-1vqrs8ky@vault.example.com/air"),
+            "https://{}:{}@vault.example.com/air".format(msh.REDACTED, msh.REDACTED))
+        self.assertEqual(msh.redact_text("token SuperSecret99 here",
+                                         secrets=("SuperSecret99",)),
+                         "token {} here".format(msh.REDACTED))
+        # 过短口令不做字面量替换（避免误伤普通文本）
+        self.assertEqual(msh.redact_text("ab cd", secrets=("ab",)), "ab cd")
+
+    def test_redact_value_recursive(self):
+        value = {"a": "Password=x1", "b": ["https://u:p@h", 3, None],
+                 "c": {"d": "pwd=zz"}}
+        out = msh.redact_value(value, secrets=())
+        self.assertEqual(out["a"], "Password={}".format(msh.REDACTED))
+        self.assertEqual(out["b"][0], "https://{}:{}@h".format(msh.REDACTED, msh.REDACTED))
+        self.assertEqual(out["b"][1], 3)
+        self.assertIsNone(out["b"][2])
+        self.assertEqual(out["c"]["d"], "pwd={}".format(msh.REDACTED))
+
+
+# ---------------------------------------------------------------------------
+# 模式语义：dry-run / nosubmit / apply 红线
+# ---------------------------------------------------------------------------
+class TestModes(unittest.TestCase):
+    def test_dry_run_does_not_call_host(self):
+        sentinel = [sys.executable, "-c", "raise SystemExit(99)"]
+        receipt, db = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_DRY_RUN,
+                           host_cmd=sentinel)
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertEqual(receipt["reason"], "success")
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["events"], [])          # 宿主没被调用
+        self.assertIsNone(receipt["host"]["startedAt"])
+
+    def test_cfd_apply_with_existing_results_rejected(self):
+        # 红线 10d：已有结果的 CFD，--apply 拒绝，且绝不调宿主。
+        sentinel = [sys.executable, "-c", "raise SystemExit(99)"]
+        receipt, db = _run(msh.KIND_CFD, _cfd_rows({"FROM dbo.CFDOutputs": [["1", "3"]]}),
+                           mode=msh.MODE_APPLY, host_cmd=sentinel)
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["reason"], msh.REASON_PREFLIGHT_FAILED)
+        self.assertEqual(receipt["events"], [])
+        check = _check(receipt, "cfd_result_files")
+        self.assertFalse(check["ok"])
+        self.assertIn("红线 10d", check["detail"])
+        self.assertTrue(receipt["subject"]["compId"])    # 预检链路走到了
+
+    def test_cfd_nosubmit_allows_existing_results(self):
+        receipt, db = _run(msh.KIND_CFD,
+                           _cfd_rows({"FROM dbo.CFDOutputs": [["1", "3"]]}),
+                           mode=msh.MODE_NOSUBMIT,
+                           env_extra={"FAKE_EXIT": "5"})
+        self.assertEqual(receipt["exitCode"], 5)
+        self.assertEqual(receipt["reason"], "nosubmit")
+        self.assertTrue(receipt["ok"])
+        check = _check(receipt, "cfd_result_files")
+        self.assertTrue(check["ok"])
+        self.assertIn("已有结果", check["detail"])
+
+    def test_nosubmit_env_injected_and_argv_clean(self):
+        receipt, _ = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_NOSUBMIT,
+                          env_extra={"FAKE_EXIT": "5"})
+        stage = receipt["events"][0]
+        self.assertTrue(stage["envSeen"]["MUP_SEND_NOSUBMIT"])
+        self.assertTrue(stage["envSeen"]["MUP_SEND_HPC_PASSWORD"])
+        self.assertTrue(stage["envSeen"]["MUP_SEND_VAULT_URI"])
+        self.assertFalse(stage["envSeen"].get("MUP_SEND_INSECURE_TLS", False))
+        # 口令不进 argv：假宿主回显的 argv 里不得出现口令。
+        self.assertNotIn(SECRET, " ".join(stage["argv"]))
+
+    def test_apply_no_nosubmit_env(self):
+        receipt, _ = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_APPLY)
+        stage = receipt["events"][0]
+        self.assertFalse(stage["envSeen"]["MUP_SEND_NOSUBMIT"])
+
+    def test_insecure_tls_flag_passthrough(self):
+        receipt, _ = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_NOSUBMIT,
+                          insecure_tls=True)
+        self.assertTrue(receipt["events"][0]["envSeen"]["MUP_SEND_INSECURE_TLS"])
+
+
+# ---------------------------------------------------------------------------
+# CFD 预检
+# ---------------------------------------------------------------------------
+class TestCfdPreflight(unittest.TestCase):
+    def test_subject_must_be_guid(self):
+        sentinel = [sys.executable, "-c", "raise SystemExit(99)"]
+        receipt, db = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_APPLY,
+                           host_cmd=sentinel, subject="45")
+        self.assertEqual(receipt["exitCode"], 2)
+        check = _check(receipt, "subject_resolve")
+        self.assertFalse(check["ok"])
+        self.assertIn("ComputationObject.Id", check["detail"])
+
+    def test_subject_not_in_case_fails(self):
+        sentinel = [sys.executable, "-c", "raise SystemExit(99)"]
+        receipt, db = _run(msh.KIND_CFD, _cfd_rows(
+            {"FROM dbo.ComputationObject co JOIN dbo.CFD cfd": []}),
+            mode=msh.MODE_APPLY, host_cmd=sentinel)
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertFalse(_check(receipt, "subject_resolve")["ok"])
+
+    def test_missing_outputs_row_fails(self):
+        sentinel = [sys.executable, "-c", "raise SystemExit(99)"]
+        receipt, db = _run(msh.KIND_CFD,
+                           _cfd_rows({"FROM dbo.CFDOutputs": [["0", "0"]]}),
+                           mode=msh.MODE_APPLY, host_cmd=sentinel)
+        self.assertEqual(receipt["exitCode"], 2)
+        check = _check(receipt, "cfd_outputs_row")
+        self.assertFalse(check["ok"])
+        self.assertIn("恰 1 行", check["detail"])
+
+    def test_happy_path_report_values(self):
+        receipt, db = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_DRY_RUN)
+        self.assertTrue(receipt["preflight"]["ok"])
+        self.assertEqual(_check(receipt, "cfd_datacontainer")["value"], CFD_SUB_ID)
+        self.assertEqual(_check(receipt, "cfd_result_files")["value"], "0")
+        self.assertFalse(receipt["alreadyHasResults"] if "alreadyHasResults" in receipt
+                         else False)
+        self.assertEqual(receipt["subject"]["direction"], 45)
+        # 预检 SQL 全是 SELECT（FakeDB 自身会拒绝写语句）。
+
+
+# ---------------------------------------------------------------------------
+# WRA 预检失败族 → 不调用宿主
+# ---------------------------------------------------------------------------
+class TestWraPreflightFailures(unittest.TestCase):
+    SENTINEL = [sys.executable, "-c", "raise SystemExit(99)"]
+
+    def _assert_no_host(self, receipt):
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["reason"], msh.REASON_PREFLIGHT_FAILED)
+        self.assertEqual(receipt["events"], [])
+
+    def test_params_row_missing(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"dbo.WRAAnalysisParameters": [["0", "NO_ROW", "NO_ROW", "NO_ROW"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertFalse(_check(receipt, "params_row")["ok"])
+
+    def test_parallel_core_zero(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"dbo.WRAAnalysisParameters": [["1", "0", "0", "0"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertFalse(_check(receipt, "parallel_core")["ok"])
+
+    def test_compute_iec_null(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"dbo.WRAAnalysisParameters": [["1", "8", "NULL", "0"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertFalse(_check(receipt, "compute_iec")["ok"])
+
+    def test_cfd_links_empty(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"dbo.WRAAnalysis_CFDs": []}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        check = _check(receipt, "cfd_links")
+        self.assertFalse(check["ok"])
+        self.assertIn("0", check["detail"])
+
+    def test_cfd_link_wrong_discriminator(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"dbo.WRAAnalysis_CFDs": [[COMP_ID, "1", "MTDManifestObject", "1"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertFalse(_check(receipt, "cfd_links")["ok"])
+
+    def test_cfd_link_second_hop_missing(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"dbo.WRAAnalysis_CFDs": [[COMP_ID, "1", "DASCFDObject", "0"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertIn("未指向 dbo.CFD", _check(receipt, "cfd_links")["detail"])
+
+    def test_curtailment_on_without_rules(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"dbo.WRAAnalysisParameters": [["1", "8", "0", "1"]],
+             "dbo.CurtailmentConstraints": [["0"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        check = _check(receipt, "curtailment_rules")
+        self.assertFalse(check["ok"])
+        self.assertIn("规则行", check["detail"])
+
+    def test_synthesis_number_duplicated(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows({"a.Id<>": [["2"]]}),
+                          mode=msh.MODE_APPLY, host_cmd=self.SENTINEL,
+                          waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertFalse(_check(receipt, "synthesis_number_unique")["ok"])
+
+    def test_dangling_elements(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows({"LEFT JOIN dbo.Elements el": [["3"]]}),
+                          mode=msh.MODE_APPLY, host_cmd=self.SENTINEL,
+                          waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertFalse(_check(receipt, "elements_no_dangling")["ok"])
+
+    def test_postcfd_entry_elements(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows({"IsFromPostCFD=1": [["1"]]}),
+                          mode=msh.MODE_APPLY, host_cmd=self.SENTINEL,
+                          waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertFalse(_check(receipt, "no_postcfd_entry_elements")["ok"])
+
+    def test_wr_outputs_row_missing(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows({"dbo.WROutputs": [["0", "NO_ROW"]]}),
+                          mode=msh.MODE_APPLY, host_cmd=self.SENTINEL,
+                          waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertFalse(_check(receipt, "wr_outputs_row")["ok"])
+
+    def test_wra_apply_with_existing_results(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows({"dbo.WROutputs": [["1", "2"]]}),
+                          mode=msh.MODE_APPLY, host_cmd=self.SENTINEL,
+                          waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        check = _check(receipt, "synthesis_results_empty")
+        self.assertFalse(check["ok"])
+        self.assertIn("ExecutionStatus=2", check["detail"])
+
+    def test_subject_multi_match_fails(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"FROM dbo.WRAAnalysis a JOIN dbo.ComputationObject": [
+                [ANALYSIS_ID, "综合1", "1", ANALYSIS_COMP_ID],
+                ["bbbbbbbb-1111-2222-3333-444444444444", "综合1b", "2",
+                 ANALYSIS_COMP_ID]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertIn("唯一定位", _check(receipt, "subject_resolve")["detail"])
+
+
+# ---------------------------------------------------------------------------
+# WRA：等 CFD 算完（fail-closed）→ 正常发送
+# ---------------------------------------------------------------------------
+class TestWraWait(unittest.TestCase):
+    def test_wait_timeout_fail_closed(self):
+        sentinel = [sys.executable, "-c", "raise SystemExit(99)"]
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_APPLY,
+                           host_cmd=sentinel, waiter=_fake_waiter("timeout"))
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["events"], [])
+        check = _check(receipt, "cfd_wait")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["value"], "timeout")
+
+    def test_wait_completed_then_host_called(self):
+        capture = {}
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_APPLY,
+                           waiter=_fake_waiter("completed", capture))
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertEqual(receipt["reason"], "success")
+        self.assertTrue(receipt["ok"])
+        # 传给等待器的 cfd_ids = WRAAnalysis_CFDs 链接（ComputationObject.Id）。
+        self.assertEqual(capture["cfd_ids"], [COMP_ID])
+        self.assertEqual(capture["kind"], "cfd")
+        self.assertEqual(capture["case_token"], CASE_ID)
+        # 综合路径传给宿主的 subject = ComputationObject_Id（先解析成 compId）。
+        self.assertEqual(receipt["subject"]["compId"], ANALYSIS_COMP_ID)
+        stage = receipt["events"][0]
+        self.assertEqual(stage["envSeen"]["MUP_SEND_KIND"], True)
+
+    def test_wait_gaps_accepted_with_flag(self):
+        capture = {}
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_APPLY,
+                           waiter=_fake_waiter("completed_with_gaps", capture),
+                           allow_gaps=True)
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertTrue(capture["allow_gaps"])
+
+    def test_allow_gaps_false_by_default(self):
+        capture = {}
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_APPLY,
+                           waiter=_fake_waiter("completed", capture))
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertFalse(capture["allow_gaps"])
+
+    def test_waiter_receives_timeout_budget(self):
+        capture = {}
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_APPLY,
+                           waiter=_fake_waiter("completed", capture),
+                           timeout_min=2.0, poll_seconds=7)
+        self.assertEqual(capture["timeout_seconds"], 120.0)
+        self.assertEqual(capture["poll_seconds"], 7)
+
+
+# ---------------------------------------------------------------------------
+# 中文综合名解析（代码页无关）
+# ---------------------------------------------------------------------------
+class TestSubjectResolution(unittest.TestCase):
+    def test_chinese_name_uses_hex_literal(self):
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_DRY_RUN,
+                           subject="综合甲")
+        self.assertTrue(receipt["preflight"]["ok"])
+        subject_sqls = [s for s in db.sqls
+                        if "FROM dbo.WRAAnalysis a JOIN" in s
+                        and "CONVERT(nvarchar(36), a.ComputationObject_Id)" in s]
+        self.assertEqual(len(subject_sqls), 1)
+        self.assertIn("CONVERT(nvarchar(max), 0x", subject_sqls[0])
+        self.assertNotIn("N'综合甲'", subject_sqls[0])
+
+    def test_analysis_id_selector(self):
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_DRY_RUN,
+                           subject=ANALYSIS_ID)
+        self.assertTrue(receipt["preflight"]["ok"])
+        self.assertEqual(receipt["subject"]["analysisId"], ANALYSIS_ID)
+        self.assertEqual(receipt["subject"]["synthesisNumber"], 1)
+
+
+# ---------------------------------------------------------------------------
+# 凭据解析（口令不进 argv）
+# ---------------------------------------------------------------------------
+class TestCredentialResolution(unittest.TestCase):
+    def test_conn_override_wins(self):
+        conn, secrets = msh.resolve_db_conn(DB_NAME, {"MUP_SEND_CONN": "Server=x;Database=y;"})
+        self.assertEqual(conn, "Server=x;Database=y;")
+        self.assertEqual(secrets, [])
+
+    def test_sb_conn_fallback(self):
+        conn, _ = msh.resolve_db_conn(DB_NAME, {"MUP_SB_CONN": "Server=sb;"})
+        self.assertEqual(conn, "Server=sb;")
+
+    def test_assembled_with_user_and_password_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pwd_file = Path(tmp) / "pw.txt"
+            file_pw = "fake-file-pw-2k7hmq1z"
+            pwd_file.write_text(file_pw + chr(10), encoding="utf-8")
+            env = {"MUP_SQL_USER": "mup_login",
+                   "MUP_SQL_PASSWORD_FILE": str(pwd_file)}
+            conn, secrets = msh.resolve_db_conn(DB_NAME, env)
+            self.assertIn("User ID=mup_login;", conn)
+            self.assertIn("Password=" + file_pw + ";", conn)
+            self.assertIn("Server=", conn)
+            self.assertIn("Database=" + DB_NAME + ";", conn)
+            self.assertEqual(secrets, [file_pw])
+            # 组装出的连接串必须能被脱敏到无明文。
+            self.assertNotIn(file_pw, msh.redact_text(conn, secrets))
+    def test_assembled_integrated_security_without_user(self):
+        env = {"MUP_SQL_USER": "", "MUP_SQL_PASSWORD_FILE": ""}
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("MUP_SQL_USER", None)
+            os.environ.pop("MUP_SQL_PASSWORD_FILE", None)
+            conn, secrets = msh.resolve_db_conn(DB_NAME, {})
+            self.assertIn("Integrated Security=True;", conn)
+            self.assertEqual(secrets, [])
+
+    def test_user_without_password_file_fails_closed(self):
+        with mock.patch.dict(os.environ, {"MUP_SQL_USER": "u"}, clear=False):
+            os.environ.pop("MUP_SQL_PASSWORD_FILE", None)
+            with self.assertRaises(RuntimeError):
+                msh.resolve_db_conn(DB_NAME)
+
+    def test_hpc_password_inline_then_file(self):
+        env = {"MUP_HPC_PW": "inline-secret-9"}
+        self.assertEqual(msh.resolve_hpc_password(env), "inline-secret-9")
+        with tempfile.TemporaryDirectory() as tmp:
+            pwd_file = Path(tmp) / "hpcpw.txt"
+            file_pw = "fake-file-pw-2k7hmq1z"
+            pwd_file.write_text(file_pw + chr(10), encoding="utf-8")
+            env = {"MUP_HPC_PW": "", "MUP_HPC_PW_FILE": str(pwd_file)}
+            self.assertEqual(msh.resolve_hpc_password(env), file_pw)
+        self.assertEqual(msh.resolve_hpc_password({}), "")
+    def test_vault_uri_sources(self):
+        self.assertEqual(msh.resolve_vault_uri({"MUP_SEND_VAULT_URI": "v1"}), "v1")
+        self.assertEqual(msh.resolve_vault_uri({"MUP_VAULT_URI": "v2"}), "v2")
+        self.assertEqual(msh.resolve_vault_uri(
+            {"MUP_SEND_VAULT_URI": "v1", "MUP_VAULT_URI": "v2"}), "v1")
+        self.assertEqual(msh.resolve_vault_uri({}), "")
+
+    def test_build_host_env_contract(self):
+        env = msh.build_host_env(
+            {"KEEP": "1"}, kind="wra", db_conn="Server=s;", case_id=CASE_ID,
+            subject_id=ANALYSIS_COMP_ID, login="admin", mode=msh.MODE_NOSUBMIT,
+            vault_uri="https://v", hpc_url="https://h", hpc_login="hl",
+            hpc_password=SECRET, timeout_min=30, poll_seconds=15,
+            events_path="e.jsonl", log_path="h.log", mup_dir="C:\\MUP",
+            settings="C:\\MUP\\PROD_MUPSmartClient.ini", insecure_tls=True)
+        self.assertEqual(env["KEEP"], "1")
+        self.assertEqual(env["MUP_SEND_KIND"], "wra")
+        self.assertEqual(env["MUP_SEND_DB_CONN"], "Server=s;")
+        self.assertEqual(env["MUP_SEND_CASE"], CASE_ID)
+        self.assertEqual(env["MUP_SEND_SUBJECT"], ANALYSIS_COMP_ID)
+        self.assertEqual(env["MUP_SEND_LOGIN"], "admin")
+        self.assertEqual(env["MUP_SEND_VAULT_URI"], "https://v")
+        self.assertEqual(env["MUP_SEND_HPC_PASSWORD"], SECRET)
+        self.assertEqual(env["MUP_SEND_NOSUBMIT"], "1")
+        self.assertEqual(env["MUP_SEND_INSECURE_TLS"], "1")
+        self.assertEqual(env["MUP_SEND_TIMEOUT_MIN"], "30")
+        self.assertEqual(env["MUP_SEND_POLL_SEC"], "15")
+        self.assertEqual(env["MUP_SEND_HPC_TEMPLATE"], "MTDJobs")
+        self.assertEqual(env["MUP_SEND_HPC_VERSION"], "HPC_2019")
+        self.assertEqual(env["MUP_SEND_HPC_API_MODE"], "MICROSOFT")
+        apply_env = msh.build_host_env(
+            {}, kind="cfd", db_conn="", case_id="", subject_id="", login="",
+            mode=msh.MODE_APPLY, vault_uri="", hpc_url="", hpc_login="",
+            hpc_password="", timeout_min=240, poll_seconds=20,
+            events_path="", log_path="")
+        self.assertNotIn("MUP_SEND_NOSUBMIT", apply_env)
+        self.assertNotIn("MUP_SEND_INSECURE_TLS", apply_env)
+        self.assertEqual(apply_env["MUP_SEND_TIMEOUT_MIN"], "240")
+
+
+# ---------------------------------------------------------------------------
+# 配置缺失 → config_error，不调宿主
+# ---------------------------------------------------------------------------
+class TestConfigErrors(unittest.TestCase):
+    def test_missing_host_exe(self):
+        db = FakeDB(_cfd_rows())
+        receipt = msh.run_send(
+            msh.KIND_CFD, db=DB_NAME, case=CASE_ID, subject=COMP_ID,
+            login="admin", mode=msh.MODE_APPLY, query=db.query,
+            host_cmd=None, host_exe="Z:/no/such/MupSendHost.exe",
+            env_extra=HOST_ENV)
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["reason"], "config_error")
+        self.assertEqual(receipt["events"], [])
+        self.assertTrue(any("缺少必填配置" in w for w in receipt["warnings"]))
+
+    def test_missing_hpc_and_vault(self):
+        receipt, db = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_APPLY,
+                           host_cmd=[sys.executable, str(FAKE_HOST)],
+                           env_extra={"MUP_SEND_VAULT_URI": "",
+                                      "MUP_SEND_HPC_URL": "",
+                                      "MUP_SEND_HPC_LOGIN": "",
+                                      "MUP_HPC_PW": ""})
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["reason"], "config_error")
+        joined = "; ".join(receipt["warnings"])
+        self.assertIn("MUP_SEND_VAULT_URI", joined)
+        self.assertIn("MUP_HPC_PW", joined)
+
+    def test_prod_db_warning(self):
+        receipt, db = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_DRY_RUN,
+                           env_extra={}, subject=COMP_ID)
+        receipt["db"] = "MUPLocalDb"  # 默认生产库名单必含
+        # 直接走 run_send 再验证一次真实命中路径：
+        db2 = FakeDB(_cfd_rows())
+        receipt2 = msh.run_send(
+            msh.KIND_CFD, db="MUPLocalDb", case=CASE_ID, subject=COMP_ID,
+            login="admin", mode=msh.MODE_DRY_RUN, query=db2.query)
+        self.assertTrue(any("生产库名单" in w for w in receipt2["warnings"]))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            msh._print_report(receipt2, json_mode=False)
+        out = buf.getvalue()
+        self.assertIn("!!", out)
+        self.assertIn("生产库名单", out)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+class TestCli(unittest.TestCase):
+    def test_main_dry_run_json_and_receipt_file(self):
+        db = FakeDB(_cfd_rows())
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt_path = Path(tmp) / "nested" / "receipt.json"
+            buf = io.StringIO()
+            with mock.patch.object(msh, "_default_query", db.query), \
+                    mock.patch.dict(os.environ, HOST_ENV, clear=False), \
+                    contextlib.redirect_stdout(buf):
+                code = msh.main(["cfd", "--db", DB_NAME, "--case", CASE_ID,
+                                 "--subject", COMP_ID, "--login", "admin",
+                                 "--dry-run", "--json",
+                                 "--receipt", str(receipt_path)])
+            self.assertEqual(code, 0)
+            out = json.JSONDecoder().raw_decode(buf.getvalue())[0]
+            self.assertEqual(out["schema"], "mup-send-receipt/1")
+            self.assertTrue(out["preflight"]["ok"])
+            saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["exitCode"], 0)
+
+    def test_main_wra_human_report(self):
+        db = FakeDB(_wra_rows())
+        buf = io.StringIO()
+        with mock.patch.object(msh, "_default_query", db.query), \
+                contextlib.redirect_stdout(buf):
+            code = msh.main(["wra", "--db", DB_NAME, "--case", CASE_ID,
+                             "--subject", "综合1", "--login", "admin",
+                             "--dry-run"])
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("[send-wra]", out)
+        self.assertIn("[OK] case_resolve", out)
+        self.assertIn("[OK] cfd_wait", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

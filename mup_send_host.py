@@ -1,0 +1,1047 @@
+# encoding: utf-8
+"""MUP 发送宿主 Python 封装 —— CFD 重算 / 综合发送的预检、装配与调用层。
+
+定位
+----
+  · 真正的装配/提交由 C# 宿主 ``tools/mup_host/bin/MupSendHost.exe``（并行开发中）
+    完成；本模块只做三件事：**只读预检 → 组装环境变量 → 拉起宿主并解析事件**。
+  · 默认 ``--dry-run`` 只跑预检（全 SELECT、不调宿主）；``--nosubmit`` 调宿主但
+    ``MUP_SEND_NOSUBMIT=1``（只装配/注册，不提交）；显式 ``--apply`` 才真发，
+    不能由任何配置文件默认打开。
+
+模式与退出码
+------------
+  CLI 退出码 = receipt 的 ``exitCode``：预检/配置失败恒为 2；调宿主时透传宿主
+  退出码（超时被杀记 7）。
+
+  宿主契约退出码（固定）：0 成功；1 装配/运行异常；2 配置/输入校验失败；
+  3 Add 返回 null；4 Add 抛异常；5 NOSUBMIT 完成；6 DIAG 完成；7 超时；
+  8 终态失败/取消。``reason`` 映射见 ``REASON_BY_EXIT``；本地预检失败用
+  ``preflight_failed``（Python 侧补充值，宿主不会产生）。
+
+事件契约
+--------
+  宿主经 ``MUP_SEND_EVENTS``（JSONL）输出 ``EVT {json}`` 行；Python 只依赖
+  ``event``/``ok``/``status``/``finalStatus``/``hpcJobId``/``elapsedSec``/
+  ``reason``/``exitCode`` 字段，最后一条 ``result`` 为准。事件与进程退出码
+  不一致时**以退出码为准**并写 warning。
+
+红线
+----
+  · 口令绝不进 argv / 日志 / receipt 明文：HPC 口令只从 ``MUP_HPC_PW`` 或
+    ``MUP_HPC_PW_FILE``（首行）读；SQL 连接串按 ``mup_sql`` 约定组装
+    （``MUP_SQL_USER`` + ``MUP_SQL_PASSWORD_FILE`` → ``Integrated Security``
+    或 ``User ID/Password``），全程只经环境变量传给宿主。所有输出统一脱敏
+    （``Password=``、URI userinfo、已知口令字面量）。
+  · ``--apply`` 红线（10d）：CFD 已有结果（``CFDResultFiles`` 行数 > 0）拒绝
+    重发；综合已有结果（``WROutputs.ExecutionStatus=2``，**不用**
+    ``PostCFDOutputs.ExecutionStatus``）拒绝重发。
+  · WRA 发送前必须等 CFD 算完（``mup_compute_wait``，DB 状态面），未
+    ``completed``/``completed_with_gaps`` 一律 fail-closed，绝不调用宿主。
+  · ``--db`` 允许任何库名（发送不写业务对象），命中 ``mup_sql.prod_db_names``
+    时打印醒目警告；真正的业务对象写守卫仍由其他写者负责。
+  · 预检全只读 SELECT；本模块不写库。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import mup_assets
+import mup_compute_wait
+import mup_sql
+import mup_vault_names
+import mup_weather_import as mw
+
+__all__ = [
+    "RECEIPT_SCHEMA",
+    "KIND_CFD",
+    "KIND_WRA",
+    "MODE_DRY_RUN",
+    "MODE_NOSUBMIT",
+    "MODE_APPLY",
+    "DEFAULT_HOST_EXE",
+    "DEFAULT_TIMEOUT_MIN",
+    "DEFAULT_POLL_SECONDS",
+    "PROCESS_GRACE_SECONDS",
+    "REASON_BY_EXIT",
+    "REASON_PREFLIGHT_FAILED",
+    "OK_EXITS",
+    "REDACTED",
+    "redact_text",
+    "redact_value",
+    "parse_events_file",
+    "extract_result",
+    "resolve_db_conn",
+    "resolve_vault_uri",
+    "resolve_hpc_password",
+    "build_host_env",
+    "cfd_preflight",
+    "wra_preflight",
+    "run_send",
+    "main",
+]
+
+# ---------------------------------------------------------------------------
+# 常量
+# ---------------------------------------------------------------------------
+RECEIPT_SCHEMA = "mup-send-receipt/1"
+
+KIND_CFD = "cfd"
+KIND_WRA = "wra"
+
+MODE_DRY_RUN = "dry-run"
+MODE_NOSUBMIT = "nosubmit"
+MODE_APPLY = "apply"
+
+DEFAULT_HOST_EXE = "tools/mup_host/bin/MupSendHost.exe"
+HOST_SETTINGS_FILE = "PROD_MUPSmartClient.ini"
+
+DEFAULT_TIMEOUT_MIN = 240.0
+DEFAULT_POLL_SECONDS = 20.0
+# 进程级兜底 = 宿主 timeout + 10 分钟：宿主自己有 MUP_SEND_TIMEOUT_MIN 闸门，
+# Python 只防宿主卡死不退出。
+PROCESS_GRACE_SECONDS = 600.0
+
+DEFAULT_HPC_TEMPLATE = "MTDJobs"
+DEFAULT_HPC_VERSION = "HPC_2019"
+DEFAULT_HPC_API_MODE = "MICROSOFT"
+
+REASON_PREFLIGHT_FAILED = "preflight_failed"
+REASON_BY_EXIT = {
+    0: "success",
+    1: "host_error",
+    2: "config_error",
+    3: "no_controller",
+    4: "add_threw",
+    5: "nosubmit",
+    6: "diag",
+    7: "timeout",
+    8: "terminal_failure",
+}
+# 0/5/6 都是"按请求完成"（真发成功 / NOSUBMIT 完成 / DIAG 完成）。
+OK_EXITS = (0, 5, 6)
+
+REDACTED = "***"
+DISC_CFD_OBJECT = mup_compute_wait.DISC_CFD_OBJECT
+DISC_CURTAILMENT = "MTDCurtailmentConstraint"
+
+_RE_PASSWORD = re.compile(r"(?i)\b(password|pwd)\s*=\s*[^;\n]+")
+_RE_URI_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s:]+:[^@\s\n]+@")
+# 字面量口令替换的最小长度：更短的口令全串替换会误伤普通文本，只能依赖
+# Password=/userinfo 形态规则兜底。
+_MIN_SECRET_LITERAL = 4
+
+
+class SendInputError(ValueError):
+    """预检内的身份解析失败（case / subject 找不到或不唯一）。"""
+
+
+# ---------------------------------------------------------------------------
+# 脱敏
+# ---------------------------------------------------------------------------
+def redact_text(text, secrets=()):
+    """把 ``Password=``、URI userinfo 与已知口令字面量替换成 ``***``。
+
+    ``secrets`` 是调用方收集到的真实口令值（HPC 口令、SQL 口令）；长度
+    ``>= _MIN_SECRET_LITERAL`` 才做字面量替换（过短的全串替换会误伤普通文本）。
+    """
+    out = str(text or "")
+    out = _RE_PASSWORD.sub(lambda m: m.group(1) + "=" + REDACTED, out)
+    out = _RE_URI_USERINFO.sub(lambda m: m.group(1) + REDACTED + ":" + REDACTED + "@", out)
+    for secret in secrets or ():
+        if secret and len(str(secret)) >= _MIN_SECRET_LITERAL:
+            out = out.replace(str(secret), REDACTED)
+    return out
+
+
+def redact_value(value, secrets=()):
+    """递归脱敏：dict/list/tuple/str 逐值过 ``redact_text``，其余原样。"""
+    if isinstance(value, str):
+        return redact_text(value, secrets)
+    if isinstance(value, dict):
+        return {k: redact_value(v, secrets) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_value(v, secrets) for v in value]
+    return value
+
+
+def _chk(name, ok, value="", detail=""):
+    return {"name": name, "ok": bool(ok), "value": str(value), "detail": str(detail or "")}
+
+
+# ---------------------------------------------------------------------------
+# 读通道（只读 SELECT）
+# ---------------------------------------------------------------------------
+def _default_query(db, sql):
+    """读通道：委托 mup_weather_import._query_rows（底层 = mup_sql.run_sql，
+    尊重 MUP_SQL_BACKEND=dotnet）。与 mup_compute_wait._default_query 同口径。"""
+    return mw._query_rows(db, sql)
+
+
+def _case_name(query, db, case_id):
+    """Case 名称（receipt 审阅用，纯外观）；查询失败只降级为空串。"""
+    try:
+        rows = query(db, "SELECT ISNULL(Name,'') FROM dbo.Cases WHERE Id={};".format(
+            mup_compute_wait._lit(case_id)))
+        return str(rows[0][0]).strip() if rows else ""
+    except Exception:  # noqa: BLE001 —— 名称拿不到不影响判定
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# 凭据 / 连接串 / 配置解析（全部从 env 读取，值不进 argv）
+# ---------------------------------------------------------------------------
+def _first_env(env, names):
+    """按序取第一个非空环境变量值（URL/登录名等普通配置，可安全 strip）。"""
+    for name in names:
+        raw = env.get(name)
+        if raw is not None and raw.strip() != "":
+            return raw.strip()
+    return ""
+
+
+def resolve_db_conn(db, env=None):
+    """MUP_SEND_DB_CONN 的来源（固定优先级）：
+
+    1. ``MUP_SEND_CONN``（显式整串覆盖，原样透传）；
+    2. ``MUP_SB_CONN``（同上，次选）；
+    3. 按 ``mup_sql`` 现有约定组装：``mup_sql.sql_server()`` + ``--db`` +
+       认证段（``MUP_SQL_USER`` + ``MUP_SQL_PASSWORD_FILE`` → User ID/Password，
+       口令文件用 ``mup_sql`` 的 fail-closed 读取；未设 → Integrated Security=True）。
+
+    返回 ``(连接串, secret 值列表)``；口令只出现在连接串内（交给宿主环境变量），
+    绝不进 argv，输出侧由 ``redact_text`` 统一脱敏。凭据配置非法直接抛
+    RuntimeError（fail-closed，不吞）。
+    """
+    env = os.environ if env is None else env
+    override = _first_env(env, ("MUP_SEND_CONN", "MUP_SB_CONN"))
+    if override:
+        return override, []
+    conn = "Server={};Database={};".format(mup_sql.sql_server(), str(db or "").strip())
+    user = _first_env(env, ("MUP_SQL_USER",))
+    pwd_file = _first_env(env, ("MUP_SQL_PASSWORD_FILE",))
+    if bool(user) != bool(pwd_file):
+        # 与 mup_sql._get_auth_config 同一条 fail-closed 语义。
+        raise RuntimeError(
+            "MUP_SQL_USER 与 MUP_SQL_PASSWORD_FILE 必须成对设置"
+            + ("" if user else "（当前只设了口令文件）"))
+    if user:
+        password = mup_sql._read_password_from_file(pwd_file)
+        conn += "User ID={};Password={};".format(user, password)
+        return conn, [password] if password else []
+    conn += "Integrated Security=True;"
+    return conn, []
+
+
+def resolve_vault_uri(env=None):
+    """vault URI：``MUP_SEND_VAULT_URI`` 优先，其次 ``MUP_VAULT_URI``。"""
+    return _first_env(os.environ if env is None else env,
+                      ("MUP_SEND_VAULT_URI", "MUP_VAULT_URI"))
+
+
+def _read_password_file(path):
+    """口令文件首行读取；与 mup_sql._read_password_from_file 同口径（fail-closed）。"""
+    return mup_sql._read_password_from_file(str(path))
+
+
+def resolve_hpc_password(env=None):
+    """HPC 口令：``MUP_HPC_PW`` 内联优先，其次 ``MUP_HPC_PW_FILE`` 首行。
+
+    都未设置返回空串（由调用方判定缺失）。口令值不做 strip（口令可能含空白），
+    只用于"是否为空"判断。
+    """
+    env = os.environ if env is None else env
+    inline = env.get("MUP_HPC_PW")
+    if inline:
+        return inline
+    path = _first_env(env, ("MUP_HPC_PW_FILE",))
+    if path:
+        return _read_password_file(path)
+    return ""
+
+
+def _num_text(value):
+    # 兼容扫描器要求显式 float 守卫（tests/test_python311_compat.py）。
+    f = float(value)
+    return str(int(f)) if float(f).is_integer() else repr(f)
+
+
+def build_host_env(base_env, *, kind, db_conn, case_id, subject_id, login, mode,
+                   vault_uri, hpc_url, hpc_login, hpc_password,
+                   timeout_min, poll_seconds, events_path, log_path,
+                   mup_dir=None, settings=None, insecure_tls=False):
+    """按 C# 宿主契约注入 MUP_SEND_* 环境变量（os.environ 副本 + 覆盖）。
+
+    口令只经本函数写进环境变量副本；调用方必须把 ``Popen`` 的 argv 限制为
+    ``[host_exe]``（测试注入的假宿主除外），保证口令不进 argv。
+    """
+    env = dict(base_env)
+    env["MUP_SEND_KIND"] = kind
+    env["MUP_SEND_DB_CONN"] = db_conn
+    env["MUP_SEND_CASE"] = str(case_id)
+    env["MUP_SEND_SUBJECT"] = str(subject_id)
+    env["MUP_SEND_LOGIN"] = str(login or "")
+    env["MUP_SEND_MUP_DIR"] = str(mup_dir or "")
+    env["MUP_SEND_SETTINGS"] = str(settings or "")
+    env["MUP_SEND_VAULT_URI"] = str(vault_uri or "")
+    env["MUP_SEND_HPC_URL"] = str(hpc_url or "")
+    env["MUP_SEND_HPC_LOGIN"] = str(hpc_login or "")
+    env["MUP_SEND_HPC_PASSWORD"] = str(hpc_password or "")
+    env.setdefault("MUP_SEND_HPC_TEMPLATE", DEFAULT_HPC_TEMPLATE)
+    env.setdefault("MUP_SEND_HPC_VERSION", DEFAULT_HPC_VERSION)
+    env.setdefault("MUP_SEND_HPC_API_MODE", DEFAULT_HPC_API_MODE)
+    env["MUP_SEND_TIMEOUT_MIN"] = _num_text(timeout_min)
+    env["MUP_SEND_POLL_SEC"] = _num_text(poll_seconds)
+    env["MUP_SEND_EVENTS"] = str(events_path or "")
+    env["MUP_SEND_LOG"] = str(log_path or "")
+    if mode == MODE_NOSUBMIT:
+        env["MUP_SEND_NOSUBMIT"] = "1"
+    else:
+        env.pop("MUP_SEND_NOSUBMIT", None)
+    if insecure_tls:
+        env["MUP_SEND_INSECURE_TLS"] = "1"
+    else:
+        env.pop("MUP_SEND_INSECURE_TLS", None)
+    return env
+
+
+def default_host_exe():
+    """默认宿主路径（仓库内相对位置，随仓库分发）。"""
+    return str(Path(__file__).resolve().parent / DEFAULT_HOST_EXE)
+
+
+# ---------------------------------------------------------------------------
+# CFD 预检（全只读）
+# ---------------------------------------------------------------------------
+def cfd_preflight(query, db, case_token, subject_token, apply):
+    """CFD 重算发送前置：subject 必须是本 Case 的 DASCFDObject、DataContainer
+    存在、CFDOutputs 恰 1 行；``--apply`` 时 ``CFDResultFiles`` 必须为 0
+    （红线 10d）。返回 frame：
+
+    ``{"ok", "checks", "warnings", "case", "subject", "alreadyHasResults"}``
+    """
+    checks = []
+    warnings = []
+    case_info = {"id": None, "name": ""}
+    subject_info = {"analysisId": None, "compId": None, "name": "",
+                    "synthesisNumber": None, "direction": None, "stability": None}
+    already = None
+    case_id = None
+    try:
+        case_id = mup_compute_wait.resolve_case_id(query, db, case_token)
+        checks.append(_chk("case_resolve", True, case_id))
+    except Exception as exc:  # noqa: BLE001 —— 解析失败即止，后续检查没有意义
+        checks.append(_chk("case_resolve", False, "", str(exc)))
+
+    if case_id:
+        case_info["id"] = case_id
+        case_info["name"] = _case_name(query, db, case_id)
+        token = str(subject_token or "").strip()
+        if mup_vault_names.is_guid(token):
+            try:
+                rows = query(db, (
+                    "SELECT ISNULL(CONVERT(nvarchar(36), co.Id),''), ISNULL(co.Name,''), "
+                    "ISNULL(CONVERT(nvarchar(20), cfd.Direction),''), "
+                    "ISNULL(CONVERT(nvarchar(20), cfd.Stability),''), "
+                    "ISNULL(CONVERT(nvarchar(36), co.CFD_Id),'') "
+                    "FROM dbo.ComputationObject co JOIN dbo.CFD cfd ON cfd.Id=co.CFD_Id "
+                    "WHERE co.Parent_Id={case} AND co.Discriminator={disc} AND co.Id={subject};"
+                ).format(case=mup_compute_wait._lit(case_id),
+                         disc=mup_compute_wait._lit(DISC_CFD_OBJECT),
+                         subject=mup_compute_wait._lit(token)))
+            except Exception as exc:  # noqa: BLE001
+                checks.append(_chk("subject_resolve", False, token,
+                                   "读库失败: {}".format(exc)))
+                rows = []
+            if len(rows) == 1:
+                row = rows[0]
+                comp_id, name, direction, stability, cfd_id = (
+                    str(row[i]).strip() for i in range(5))
+                checks.append(_chk("subject_resolve", True, comp_id))
+                subject_info.update(compId=comp_id or None, name=name,
+                                    direction=_int_or_none(direction),
+                                    stability=_int_or_none(stability))
+                # 3. ComputationObject.CFD_Id -> dbo.CFD.Id 必须存在（DataContainer）
+                if cfd_id:
+                    try:
+                        cnt = query(db, "SELECT COUNT(*) FROM dbo.CFD WHERE Id={};".format(
+                            mup_compute_wait._lit(cfd_id)))
+                        checks.append(_chk("cfd_datacontainer",
+                                           bool(cnt) and int(cnt[0][0]) == 1, cfd_id,
+                                           "" if cnt and int(cnt[0][0]) == 1
+                                           else "CFD DataContainer 行不存在"))
+                    except Exception as exc:  # noqa: BLE001
+                        checks.append(_chk("cfd_datacontainer", False, cfd_id,
+                                           "读库失败: {}".format(exc)))
+                    # 4/5. CFDOutputs 恰 1 行；CFDResultFiles 行数（apply 必须为 0）
+                    try:
+                        counts = query(db, (
+                            "SELECT "
+                            "(SELECT COUNT(*) FROM dbo.CFDOutputs WHERE CFD_Id={cfd}), "
+                            "(SELECT COUNT(*) FROM dbo.CFDResultFiles WHERE CFDId={cfd});"
+                        ).format(cfd=mup_compute_wait._lit(cfd_id)))
+                        outputs = int(counts[0][0]) if counts else -1
+                        files = int(counts[0][1]) if counts else -1
+                        checks.append(_chk(
+                            "cfd_outputs_row", outputs == 1, outputs,
+                            "" if outputs == 1 else
+                            "CFDOutputs 应恰 1 行（0 行=GUI 载入 NRE 形态，多行=归属不明）"))
+                        already = files > 0
+                        if apply and already:
+                            checks.append(_chk(
+                                "cfd_result_files", False, files,
+                                "已有 {} 行结果（红线 10d：已有结果的 CFD 不允许重发）".format(files)))
+                        else:
+                            checks.append(_chk("cfd_result_files", True, files,
+                                               "已有结果" if already else ""))
+                    except Exception as exc:  # noqa: BLE001
+                        checks.append(_chk("cfd_outputs_row", False, "",
+                                           "读库失败: {}".format(exc)))
+                else:
+                    checks.append(_chk("cfd_datacontainer", False, "",
+                                       "ComputationObject.CFD_Id 为空"))
+            elif len(rows) == 0:
+                checks.append(_chk(
+                    "subject_resolve", False, token,
+                    "本 Case 下找不到该 ComputationObject.Id（或不是 {}）".format(DISC_CFD_OBJECT)))
+            else:
+                checks.append(_chk("subject_resolve", False, token,
+                                   "命中 {} 行，无法唯一定位".format(len(rows))))
+        else:
+            checks.append(_chk(
+                "subject_resolve", False, token,
+                "CFD 的 --subject 必须是 ComputationObject.Id（GUID）；"
+                "方向等业务键不在本模块解析范围"))
+
+    ok = bool(checks) and all(c["ok"] for c in checks)
+    return {"ok": ok, "checks": checks, "warnings": warnings,
+            "case": case_info, "subject": subject_info,
+            "alreadyHasResults": already}
+
+
+def _int_or_none(token):
+    try:
+        return int(str(token).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# WRA（综合）预检（全只读）
+# ---------------------------------------------------------------------------
+def _wra_subject_where(subject_token):
+    """--subject 的 WHERE 片段：Id（analysis/comp）或 Name（中文走 _sql_text）。"""
+    text = str(subject_token or "").strip()
+    clauses = []
+    if mup_vault_names.is_guid(text):
+        lit = mup_compute_wait._lit(text)
+        clauses.append("a.Id={}".format(lit))
+        clauses.append("a.ComputationObject_Id={}".format(lit))
+    clauses.append("a.Name={}".format(mw._sql_text(text)))
+    return " OR ".join(clauses)
+
+
+def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
+                  timeout_seconds=mup_compute_wait.DEFAULT_TIMEOUT_SECONDS,
+                  poll_seconds=mup_compute_wait.DEFAULT_POLL_SECONDS,
+                  allow_gaps=False):
+    """综合发送前置：解析 case/subject → 六条只读检查 → WROutputs 恰 1 行 +
+    apply 结果为空 → 等 CFD 算完（fail-closed）。
+
+    返回 frame 同 ``cfd_preflight``，另含 ``cfdIds``（WRAAnalysis_CFDs 链接，
+    即 ComputationObject.Id 身份，供等待器与 receipt）。
+    """
+    checks = []
+    warnings = []
+    case_info = {"id": None, "name": ""}
+    subject_info = {"analysisId": None, "compId": None, "name": "",
+                    "synthesisNumber": None, "direction": None, "stability": None}
+    already = None
+    cfd_ids = []
+    case_id = None
+
+    def _fail(name, value="", detail=""):
+        checks.append(_chk(name, False, value, detail))
+
+    try:
+        case_id = mup_compute_wait.resolve_case_id(query, db, case_token)
+        checks.append(_chk("case_resolve", True, case_id))
+    except Exception as exc:  # noqa: BLE001
+        _fail("case_resolve", "", str(exc))
+
+    analysis_id = None
+    comp_id = None
+    if case_id:
+        case_info["id"] = case_id
+        case_info["name"] = _case_name(query, db, case_id)
+        try:
+            rows = query(db, (
+                "SELECT ISNULL(CONVERT(nvarchar(36), a.Id),''), ISNULL(a.Name,''), "
+                "ISNULL(CONVERT(nvarchar(20), a.SynthesisNumber),''), "
+                "ISNULL(CONVERT(nvarchar(36), a.ComputationObject_Id),'') "
+                "FROM dbo.WRAAnalysis a JOIN dbo.ComputationObject co ON co.Id=a.ComputationObject_Id "
+                "WHERE co.Parent_Id={case} AND ({where});"
+            ).format(case=mup_compute_wait._lit(case_id),
+                     where=_wra_subject_where(subject_token)))
+        except Exception as exc:  # noqa: BLE001
+            rows = []
+            _fail("subject_resolve", subject_token or "", "读库失败: {}".format(exc))
+        if len(rows) == 1:
+            row = rows[0]
+            analysis_id, name, number, comp_id = (str(row[i]).strip() for i in range(4))
+            checks.append(_chk("subject_resolve", True, analysis_id))
+            subject_info.update(analysisId=analysis_id or None, name=name,
+                                synthesisNumber=_int_or_none(number),
+                                compId=comp_id or None)
+        elif len(rows) == 0:
+            _fail("subject_resolve", subject_token or "",
+                  "本 Case 下按 Id/ComputationObject_Id/Name 都找不到综合")
+        else:
+            _fail("subject_resolve", subject_token or "",
+                  "命中 {} 个综合，无法唯一定位；请用综合 Id 精确指定".format(len(rows)))
+
+    if analysis_id:
+        lit_a = mup_compute_wait._lit(analysis_id)
+        lit_case = mup_compute_wait._lit(case_id)
+        # ---- 六条前置 ----
+        # 1. 参数行恰 1 + 并行核数 + IEC 开关
+        try:
+            params = query(db, (
+                "SELECT "
+                "(SELECT COUNT(*) FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), "
+                "COALESCE((SELECT CASE WHEN Global_ParallelCore IS NULL THEN 'NULL' "
+                "ELSE CONVERT(nvarchar(20), Global_ParallelCore) END "
+                "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), 'NO_ROW'), "
+                "COALESCE((SELECT CASE WHEN Global_ComputeIec IS NULL THEN 'NULL' "
+                "ELSE CONVERT(nvarchar(4), Global_ComputeIec) END "
+                "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), 'NO_ROW'), "
+                "COALESCE((SELECT CASE WHEN Global_ComputeCurtailment IS NULL THEN 'NULL' "
+                "ELSE CONVERT(nvarchar(4), Global_ComputeCurtailment) END "
+                "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), 'NO_ROW');"
+            ).format(a=lit_a))
+            p = params[0] if params else ["0", "NO_ROW", "NO_ROW", "NO_ROW"]
+            p_count, p_core, p_iec, p_curt = (str(p[i]).strip() for i in range(4))
+            checks.append(_chk("params_row", p_count == "1", p_count,
+                               "" if p_count == "1" else
+                               "WRAAnalysisParameters 应恰 1 行"))
+            core = _int_or_none(p_core)
+            checks.append(_chk("parallel_core",
+                               core is not None and core >= 1, p_core,
+                               "" if core is not None and core >= 1 else
+                               "Global_ParallelCore 必须 >= 1（缺行/NULL 也算失败）"))
+            checks.append(_chk("compute_iec", p_iec in ("0", "1"), p_iec,
+                               "" if p_iec in ("0", "1") else
+                               "Global_ComputeIec 必须是 0/1 且非 NULL"))
+        except Exception as exc:  # noqa: BLE001
+            p_curt = "UNKNOWN"
+            _fail("params_row", "", "读库失败: {}".format(exc))
+        # 2. CFD 链接数 > 0；每个 CFD_Id 命中本 Case 的 DASCFDObject 且 CFD_Id 非空（两跳）
+        links_ok = False
+        try:
+            link_rows = query(db, (
+                "SELECT ISNULL(CONVERT(nvarchar(36), l.CFD_Id),''), "
+                "CASE WHEN co.Id IS NULL THEN 0 ELSE 1 END, "
+                "ISNULL(co.Discriminator,''), "
+                "CASE WHEN cfd.Id IS NULL THEN 0 ELSE 1 END "
+                "FROM dbo.WRAAnalysis_CFDs l "
+                "LEFT JOIN dbo.ComputationObject co "
+                " ON co.Id=l.CFD_Id AND co.Parent_Id={case} AND co.Discriminator={disc} "
+                "LEFT JOIN dbo.CFD cfd ON cfd.Id=co.CFD_Id "
+                "WHERE l.WRAAnalysis_Id={a} ORDER BY l.CFD_Id;"
+            ).format(case=lit_case, disc=mup_compute_wait._lit(DISC_CFD_OBJECT), a=lit_a))
+            links_ok = len(link_rows) > 0
+            bad = []
+            for lr in link_rows:
+                cid, in_case, disc, has_cfd = (str(lr[i]).strip() for i in range(4))
+                if not cid:
+                    bad.append("(CFD_Id 为空)")
+                    continue
+                cfd_ids.append(cid)
+                if in_case != "1":
+                    bad.append("{}: 不在本 Case 的 DASCFDObject 里".format(cid))
+                elif disc != DISC_CFD_OBJECT:
+                    bad.append("{}: Discriminator={}".format(cid, disc or "空"))
+                elif has_cfd != "1":
+                    bad.append("{}: CFD_Id 未指向 dbo.CFD 行".format(cid))
+            checks.append(_chk(
+                "cfd_links", links_ok and not bad, len(link_rows),
+                "" if (links_ok and not bad) else
+                ("CFD 链接数为 0" if not link_rows else "; ".join(bad[:5]))))
+        except Exception as exc:  # noqa: BLE001
+            _fail("cfd_links", "", "读库失败: {}".format(exc))
+        # 3. 限功率：开关 1 时必须有 MTDCurtailmentConstraint 规则行；0 时无要求
+        try:
+            if p_curt == "1":
+                rules = query(db, (
+                    "SELECT COUNT(*) FROM dbo.CurtailmentConstraints "
+                    "WHERE Discriminator={disc} AND WRAAnalysis_Id={a};"
+                ).format(disc=mup_compute_wait._lit(DISC_CURTAILMENT), a=lit_a))
+                n = int(rules[0][0]) if rules else 0
+                checks.append(_chk("curtailment_rules", n > 0, n,
+                                   "" if n > 0 else
+                                   "Global_ComputeCurtailment=1 但无规则行"))
+            elif p_curt == "0":
+                checks.append(_chk("curtailment_rules", True, "0",
+                                   "开关=0，无要求"))
+            else:
+                checks.append(_chk("curtailment_rules", False, p_curt,
+                                   "开关值异常（{}），无法评估限功率前置".format(p_curt)))
+        except Exception as exc:  # noqa: BLE001
+            _fail("curtailment_rules", "", "读库失败: {}".format(exc))
+        # 4. 同 Case 内 SynthesisNumber 不重复（排除自身）
+        if subject_info["synthesisNumber"] is None:
+            _fail("synthesis_number_unique", "", "综合号缺失，无法查重")
+        else:
+            try:
+                dup = query(db, (
+                    "SELECT COUNT(*) FROM dbo.WRAAnalysis a "
+                    "JOIN dbo.ComputationObject co ON co.Id=a.ComputationObject_Id "
+                    "WHERE co.Parent_Id={case} AND a.SynthesisNumber={num} AND a.Id<>{a};"
+                ).format(case=lit_case, num=int(subject_info["synthesisNumber"]),
+                         a=lit_a))
+                n = int(dup[0][0]) if dup else -1
+                checks.append(_chk("synthesis_number_unique", n == 0, n,
+                                   "" if n == 0 else
+                                   "同 Case 内已有 {} 个同号综合".format(n)))
+            except Exception as exc:  # noqa: BLE001
+                _fail("synthesis_number_unique", "", "读库失败: {}".format(exc))
+        # 5. WRAAnalysisElements 无悬空 Element_Id
+        try:
+            dangling = query(db, (
+                "SELECT COUNT(*) FROM dbo.WRAAnalysisElements e "
+                "LEFT JOIN dbo.Elements el ON el.Id=e.Element_Id "
+                "WHERE e.WRAAnalysis_Id={a} AND e.Element_Id IS NOT NULL "
+                "AND el.Id IS NULL;"
+            ).format(a=lit_a))
+            n = int(dangling[0][0]) if dangling else -1
+            checks.append(_chk("elements_no_dangling", n == 0, n,
+                               "" if n == 0 else "有 {} 个悬空 Element_Id".format(n)))
+        except Exception as exc:  # noqa: BLE001
+            _fail("elements_no_dangling", "", "读库失败: {}".format(exc))
+        # 6. 没有 IsFromPostCFD=1 的入口元素
+        try:
+            postcfd = query(db, (
+                "SELECT COUNT(*) FROM dbo.WRAAnalysisElements e "
+                "JOIN dbo.Elements el ON el.Id=e.Element_Id "
+                "WHERE e.WRAAnalysis_Id={a} AND el.IsFromPostCFD=1;"
+            ).format(a=lit_a))
+            n = int(postcfd[0][0]) if postcfd else -1
+            checks.append(_chk("no_postcfd_entry_elements", n == 0, n,
+                               "" if n == 0 else
+                               "有 {} 个 IsFromPostCFD=1 的入口元素".format(n)))
+        except Exception as exc:  # noqa: BLE001
+            _fail("no_postcfd_entry_elements", "", "读库失败: {}".format(exc))
+        # ---- WROutputs 恰 1 行；apply 时综合结果为空 ----
+        # 判据只用 WROutputs.ExecutionStatus（不用 PostCFDOutputs.ExecutionStatus）。
+        try:
+            outs = query(db, (
+                "SELECT "
+                "(SELECT COUNT(*) FROM dbo.WROutputs WHERE WRAnalysis_Id={a}), "
+                "ISNULL((SELECT CASE WHEN ExecutionStatus IS NULL THEN 'NULL' "
+                "ELSE CONVERT(nvarchar(4), ExecutionStatus) END "
+                "FROM dbo.WROutputs WHERE WRAnalysis_Id={a}), 'NO_ROW');"
+            ).format(a=lit_a))
+            o_count, o_status = (str(outs[0][i]).strip() for i in range(2)) if outs \
+                else ("0", "NO_ROW")
+            checks.append(_chk("wr_outputs_row", o_count == "1", o_count,
+                               "" if o_count == "1" else
+                               "WROutputs 应恰 1 行"))
+            already = o_status == "2"
+            if apply and already:
+                checks.append(_chk("synthesis_results_empty", False, o_status,
+                                   "ExecutionStatus=2：已有综合结果，不允许重发"))
+            else:
+                checks.append(_chk("synthesis_results_empty", True, o_status,
+                                   "已有结果" if already else ""))
+        except Exception as exc:  # noqa: BLE001
+            _fail("wr_outputs_row", "", "读库失败: {}".format(exc))
+        # ---- 等 CFD 算完（全部前置过了才等；未完成 fail-closed，不调宿主）----
+        if links_ok and cfd_ids and all(c["ok"] for c in checks):
+            wait_kwargs = dict(db=db, kind=mup_compute_wait.KIND_CFD,
+                               case_token=case_id, cfd_ids=cfd_ids,
+                               timeout_seconds=float(timeout_seconds),
+                               poll_seconds=float(poll_seconds),
+                               allow_gaps=bool(allow_gaps))
+            if waiter is not None:
+                try:
+                    frame = waiter(**wait_kwargs)
+                except Exception as exc:  # noqa: BLE001
+                    frame = {"status": "error", "reason": "等待器异常: {}".format(exc)}
+            else:
+                # 默认等待器沿用注入的读通道（测试零真实库；生产 = mup_sql.run_sql）。
+                try:
+                    frame = mup_compute_wait.ComputeWaiter(query=query).wait(**wait_kwargs)
+                except Exception as exc:  # noqa: BLE001
+                    frame = {"status": "error", "reason": "等待器异常: {}".format(exc)}
+            status = str(frame.get("status") or "")
+            passed = status in ("completed", "completed_with_gaps")
+            checks.append(_chk("cfd_wait", passed, status,
+                               "" if passed else str(frame.get("reason") or status)))
+
+    ok = bool(checks) and all(c["ok"] for c in checks)
+    return {"ok": ok, "checks": checks, "warnings": warnings,
+            "case": case_info, "subject": subject_info,
+            "alreadyHasResults": already, "cfdIds": cfd_ids}
+
+
+# ---------------------------------------------------------------------------
+# 事件解析
+# ---------------------------------------------------------------------------
+def parse_events_file(path):
+    """解析宿主 JSONL 事件文件：``EVT {json}``。
+
+    返回 ``(events, warnings)``：非 EVT 行忽略；坏 JSON 行记 warning 并跳过
+    （事件通道坏了不能反过来炸掉主流程）。
+    """
+    events = []
+    warnings = []
+    p = Path(path)
+    if not p.is_file():
+        warnings.append("事件文件不存在: {}".format(path))
+        return events, warnings
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return [], ["事件文件读取失败: {}".format(exc)]
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        if not line.startswith("EVT "):
+            continue
+        try:
+            obj = json.loads(line[4:])
+        except ValueError as exc:
+            warnings.append("第 {} 行事件不是合法 JSON（{}），已跳过".format(lineno, exc))
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+        else:
+            warnings.append("第 {} 行事件不是对象，已跳过".format(lineno))
+    return events, warnings
+
+
+def extract_result(events):
+    """最后一条 ``result`` 事件；没有则 None。"""
+    found = None
+    for event in events:
+        if isinstance(event, dict) and event.get("event") == "result":
+            found = event
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 宿主调用
+# ---------------------------------------------------------------------------
+def _utcnow_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _spawn_host(cmd, env, log_path, timeout_sec):
+    """拉起宿主：stdout/stderr 写日志文件（不全部读进内存）。
+
+    返回 ``(exit_code, timed_out)``；超时先 terminate、再 kill 兜底，进程退出码
+    不可信，调用方按 timed_out 定论。
+    """
+    log_fh = open(log_path, "a", encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.Popen(
+            list(cmd), stdout=log_fh, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    finally:
+        log_fh.close()
+    try:
+        exit_code = proc.wait(timeout=max(0.1, float(timeout_sec)))
+        return exit_code, False
+    except subprocess.TimeoutExpired:
+        pass
+    for sig in ("terminate", "kill"):
+        try:
+            getattr(proc, sig)()
+            proc.wait(timeout=10)
+            break
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None, True
+
+
+def _fresh_temp_path(prefix, suffix):
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+    os.close(fd)
+    return path
+
+
+def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
+             query=None, waiter=None, host_cmd=None, host_exe=None,
+             env_extra=None, timeout_min=DEFAULT_TIMEOUT_MIN,
+             poll_seconds=DEFAULT_POLL_SECONDS, allow_gaps=False,
+             process_grace_sec=PROCESS_GRACE_SECONDS, insecure_tls=False,
+             mup_dir=None, settings=None, log_path=None, events_path=None):
+    """完整发送流程：预检 →（模式允许且预检过）装配环境 → 拉起宿主 → receipt。
+
+    返回脱敏后的 receipt dict（键名固定，见模块 docstring）。本函数不写库、
+    不打印（CLI 层负责输出与 receipt 落盘）。
+    """
+    if kind not in (KIND_CFD, KIND_WRA):
+        raise ValueError("kind 必须是 {} / {}".format(KIND_CFD, KIND_WRA))
+    if mode not in (MODE_DRY_RUN, MODE_NOSUBMIT, MODE_APPLY):
+        raise ValueError("mode 必须是 dry-run / nosubmit / apply")
+    query = query if query is not None else _default_query
+    warnings = []
+    if mup_sql.is_prod_db(db):
+        warnings.append(
+            "目标库 {!r} 命中生产库名单（MUP_PROD_DBS）；发送是真实写操作，请再次确认".format(db))
+
+    apply_mode = mode == MODE_APPLY
+    if kind == KIND_CFD:
+        pre = cfd_preflight(query, db, case, subject, apply=apply_mode)
+    else:
+        pre = wra_preflight(
+            query, db, case, subject, apply=apply_mode, waiter=waiter,
+            timeout_seconds=max(0.0, float(timeout_min)) * 60.0,
+            poll_seconds=poll_seconds, allow_gaps=allow_gaps)
+    warnings.extend(pre["warnings"])
+
+    host_exe = str(host_exe) if host_exe else default_host_exe()
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "kind": kind,
+        "ok": False,
+        "exitCode": None,
+        "reason": REASON_PREFLIGHT_FAILED,
+        "db": db,
+        "case": pre["case"],
+        "subject": pre["subject"],
+        "preflight": {"ok": pre["ok"], "checks": pre["checks"]},
+        "host": {"exe": host_exe, "logPath": None, "eventsPath": None,
+                 "startedAt": None, "endedAt": None, "elapsedSec": None},
+        "jobs": {"elevation": None, "target": None},
+        "events": [],
+        "warnings": warnings,
+        "redacted": True,
+    }
+    secrets = []
+
+    if mode == MODE_DRY_RUN:
+        # 只读预检：报告本身是产物；预检失败按配置/输入校验失败给 2。
+        receipt["exitCode"] = 0 if pre["ok"] else 2
+        receipt["reason"] = "success" if pre["ok"] else REASON_PREFLIGHT_FAILED
+        receipt["ok"] = bool(pre["ok"])
+        return redact_value(receipt, secrets)
+    if not pre["ok"]:
+        # fail-closed：预检不过绝不调宿主。
+        receipt["exitCode"] = 2
+        receipt["reason"] = REASON_PREFLIGHT_FAILED
+        return redact_value(receipt, secrets)
+
+    # ---- 装配宿主环境 ----
+    base_env = dict(os.environ)
+    base_env.update(env_extra or {})
+    try:
+        db_conn, conn_secrets = resolve_db_conn(db, base_env)
+        secrets.extend(conn_secrets)
+    except Exception as exc:  # noqa: BLE001
+        receipt["exitCode"] = 2
+        receipt["reason"] = "config_error"
+        receipt["warnings"].append("连接串组装失败: {}".format(redact_text(str(exc), secrets)))
+        return redact_value(receipt, secrets)
+    vault_uri = resolve_vault_uri(base_env)
+    hpc_url = _first_env(base_env, ("MUP_SEND_HPC_URL", "MUP_HPC_URL"))
+    hpc_login = _first_env(base_env, ("MUP_SEND_HPC_LOGIN", "MUP_HPC_LOGIN"))
+    hpc_password = resolve_hpc_password(base_env)
+    if hpc_password:
+        secrets.append(hpc_password)
+    missing = [name for name, value in (
+        ("MUP_SEND_VAULT_URI/MUP_VAULT_URI", vault_uri),
+        ("MUP_SEND_HPC_URL/MUP_HPC_URL", hpc_url),
+        ("MUP_SEND_HPC_LOGIN/MUP_HPC_LOGIN", hpc_login),
+        ("MUP_HPC_PW/MUP_HPC_PW_FILE", hpc_password),
+    ) if not value]
+    cmd = list(host_cmd) if host_cmd else [host_exe]
+    if not host_cmd and not Path(host_exe).is_file():
+        missing.append("宿主可执行: {}（C# 宿主合入前用 --host-exe 或测试注入）".format(host_exe))
+    if missing:
+        receipt["exitCode"] = 2
+        receipt["reason"] = "config_error"
+        receipt["warnings"].append("缺少必填配置: {}".format("; ".join(missing)))
+        return redact_value(receipt, secrets)
+
+    log_path = log_path or os.path.join(
+        tempfile.gettempdir(), "mup_send_host_{}.log".format(time.strftime("%Y%m%d_%H%M%S")))
+    events_path = events_path or _fresh_temp_path("mup_send_host_", ".jsonl")
+    resolved_mup_dir = (mup_dir or _first_env(base_env, ("MUP_SEND_MUP_DIR", "MUP_INSTALL_DIR"))
+                        or mup_assets.install_dir() or mup_assets.MUP_DEFAULT_DIR)
+    resolved_settings = settings or os.path.join(resolved_mup_dir, HOST_SETTINGS_FILE)
+    host_env = build_host_env(
+        base_env, kind=kind, db_conn=db_conn, case_id=pre["case"]["id"],
+        subject_id=(pre["subject"].get("compId") or pre["subject"].get("analysisId") or ""),
+        login=login, mode=mode, vault_uri=vault_uri, hpc_url=hpc_url,
+        hpc_login=hpc_login, hpc_password=hpc_password,
+        timeout_min=timeout_min, poll_seconds=poll_seconds,
+        events_path=events_path, log_path=log_path,
+        mup_dir=resolved_mup_dir, settings=resolved_settings,
+        insecure_tls=insecure_tls)
+
+    # ---- 拉起宿主 ----
+    started = time.monotonic()
+    started_at = _utcnow_iso()
+    budget = max(0.1, float(timeout_min) * 60.0 + float(process_grace_sec))
+    receipt["host"].update(logPath=log_path, eventsPath=events_path,
+                           startedAt=started_at)
+    try:
+        exit_code, timed_out = _spawn_host(cmd, host_env, log_path, budget)
+    except OSError as exc:
+        ended_at = _utcnow_iso()
+        receipt["host"].update(endedAt=ended_at,
+                               elapsedSec=round(time.monotonic() - started, 1))
+        receipt["exitCode"] = 1
+        receipt["reason"] = "host_error"
+        receipt["warnings"].append("宿主启动失败: {}".format(exc))
+        return redact_value(receipt, secrets)
+    ended_at = _utcnow_iso()
+    elapsed = round(time.monotonic() - started, 1)
+    receipt["host"].update(endedAt=ended_at, elapsedSec=elapsed)
+
+    events, ev_warnings = parse_events_file(events_path)
+    warnings.extend(ev_warnings)
+    receipt["events"] = events
+    if timed_out:
+        receipt["exitCode"] = 7
+        receipt["reason"] = "timeout"
+        receipt["warnings"].append(
+            "宿主超进程预算（{:.0f}s = timeout + 宽限 {:.0f}s），已终止".format(
+                elapsed, float(process_grace_sec)))
+    else:
+        if exit_code not in REASON_BY_EXIT:
+            warnings.append("宿主退出码 {} 不在契约 0-8 内，按装配/运行异常处理".format(exit_code))
+        receipt["exitCode"] = int(exit_code)
+        receipt["reason"] = REASON_BY_EXIT.get(exit_code, "host_error")
+
+    # 事件与退出码不一致：以退出码为准并写 warning。
+    exit_ok = receipt["exitCode"] in OK_EXITS
+    result = extract_result(events)
+    if result is not None:
+        event_code = result.get("exitCode")
+        try:
+            event_code = int(event_code) if event_code is not None else None
+        except (TypeError, ValueError):
+            event_code = None
+            warnings.append("result 事件 exitCode 不是整数: {!r}".format(result.get("exitCode")))
+        if event_code is not None and event_code != receipt["exitCode"]:
+            warnings.append(
+                "result 事件 exitCode={} 与进程退出码 {} 不一致，以退出码为准".format(
+                    event_code, receipt["exitCode"]))
+        if bool(result.get("ok")) != exit_ok:
+            warnings.append("result 事件 ok 与进程退出码判定不一致，以退出码为准")
+
+    receipt["ok"] = exit_ok
+    return redact_value(receipt, secrets)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def _build_parser():
+    parser = argparse.ArgumentParser(
+        description="MUP 发送宿主 Python 封装：只读预检 + 组装环境变量 + 拉起 "
+                    "MupSendHost.exe。默认 --dry-run（不调宿主）；--nosubmit 只装配；"
+                    "--apply 真发。口令只经环境变量（MUP_HPC_PW / MUP_HPC_PW_FILE），"
+                    "绝不进 argv。")
+    sub = parser.add_subparsers(dest="kind", required=True)
+
+    def _common(p):
+        p.add_argument("--db", required=True, help="目标数据库名")
+        p.add_argument("--case", required=True, help="Case GUID 或站点名")
+        p.add_argument("--subject", required=True,
+                       help="CFD: ComputationObject.Id；WRA: 综合 Id / ComputationObject_Id / 名称")
+        p.add_argument("--login", required=True, help="MUP 登录名")
+        group = p.add_mutually_exclusive_group()
+        group.add_argument("--dry-run", dest="mode", action="store_const",
+                           const=MODE_DRY_RUN, help="只读预检（默认）")
+        group.add_argument("--nosubmit", dest="mode", action="store_const",
+                           const=MODE_NOSUBMIT, help="调宿主但只装配/注册，不提交")
+        group.add_argument("--apply", dest="mode", action="store_const",
+                           const=MODE_APPLY, help="真发（必须显式给出）")
+        p.set_defaults(mode=MODE_DRY_RUN)
+        p.add_argument("--receipt", default=None, help="receipt JSON 落盘路径")
+        p.add_argument("--log", default=None,
+                       help="宿主 stdout/stderr 日志路径（默认系统临时目录）")
+        p.add_argument("--json", action="store_true", help="stdout 输出 receipt JSON")
+        p.add_argument("--timeout-min", type=float, default=DEFAULT_TIMEOUT_MIN,
+                       help="透传宿主的超时分钟数（默认 240；等待/进程兜底共用该预算）")
+        p.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_SECONDS,
+                       help="透传宿主/等待器的轮询秒数（默认 20）")
+        p.add_argument("--host-exe", default=None,
+                       help="宿主可执行路径（默认 {}）".format(DEFAULT_HOST_EXE))
+        p.add_argument("--insecure-tls", action="store_true",
+                       help="接受自签证书（透传 MUP_SEND_INSECURE_TLS=1，仅显式使用）")
+
+    cfd = sub.add_parser("cfd", help="CFD 重算发送")
+    _common(cfd)
+    wra = sub.add_parser("wra", help="综合发送（发送前等 CFD 算完）")
+    _common(wra)
+    wra.add_argument("--allow-gaps", action="store_true",
+                     help="等 CFD 时接受结果族不齐（默认 False，fail-closed）")
+    return parser
+
+
+def _print_report(receipt, json_mode):
+    if json_mode:
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return
+    db = receipt.get("db", "")
+    if any("生产库名单" in w for w in receipt.get("warnings", [])):
+        print("!!" * 20)
+        print("!! 警告：目标库 {} 命中生产库名单 —— 发送是真实写操作".format(db))
+        print("!!" * 20)
+    print("[send-{}] db={} case={}/{} subject={}/{}".format(
+        receipt.get("kind"), db,
+        receipt["case"].get("id"), receipt["case"].get("name"),
+        receipt["subject"].get("compId") or receipt["subject"].get("analysisId"),
+        receipt["subject"].get("name")))
+    for check in receipt["preflight"]["checks"]:
+        print("  [{}] {} = {}{}".format(
+            "OK" if check["ok"] else "NG", check["name"], check["value"],
+            " —— " + check["detail"] if check["detail"] else ""))
+    print("[send-{}] ok={} exitCode={} reason={}".format(
+        receipt.get("kind"), receipt.get("ok"), receipt.get("exitCode"),
+        receipt.get("reason")))
+    host = receipt.get("host") or {}
+    if host.get("startedAt"):
+        print("  host exe={} elapsed={}s".format(host.get("exe"), host.get("elapsedSec")))
+        print("  log={} events={}".format(host.get("logPath"), host.get("eventsPath")))
+    for warning in receipt.get("warnings", []):
+        print("  [WARN] {}".format(warning))
+
+
+def main(argv=None):
+    args = _build_parser().parse_args(argv)
+    receipt = run_send(
+        args.kind, db=args.db, case=args.case, subject=args.subject,
+        login=args.login, mode=args.mode, timeout_min=args.timeout_min,
+        poll_seconds=args.poll_seconds, allow_gaps=bool(getattr(args, "allow_gaps", False)),
+        insecure_tls=bool(args.insecure_tls),
+        host_exe=args.host_exe, log_path=args.log)
+    _print_report(receipt, bool(args.json))
+    receipt_path = getattr(args, "receipt", None)
+    if receipt_path:
+        path = Path(receipt_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8")
+        print("receipt 已写入: {}".format(path))
+    return receipt["exitCode"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
