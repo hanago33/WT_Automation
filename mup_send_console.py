@@ -206,7 +206,9 @@ def format_report(receipt):
         receipt.get("ok"), receipt.get("exitCode"), receipt.get("reason")))
 
     host = receipt.get("host") or {}
-    if host.get("exe") or host.get("logPath") or host.get("eventsPath"):
+    # dry-run 不调宿主：exe 只是默认路径，没有 startedAt/log/events 时整块不显示，
+    # 避免出现「宿主 exe=… 用时=-s」这种让人误以为已经调过宿主的行。
+    if host.get("startedAt") or host.get("logPath") or host.get("eventsPath"):
         elapsed = host.get("elapsedSec")
         lines.append("宿主：exe={} 用时={}s".format(
             host.get("exe") or "-",

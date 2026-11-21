@@ -155,6 +155,13 @@ class FormatReportTests(unittest.TestCase):
         self.assertIn("[WARN] 高程作业失败", text)
         self.assertIn("不一致", text)
 
+    def test_dry_run_does_not_print_empty_host_block(self):
+        # dry-run 只带默认 exe、没有 startedAt/log/events，不能显示「宿主…用时=-s」。
+        text = console.format_report(_receipt(
+            host={"exe": "MupSendHost.exe", "logPath": None, "eventsPath": None,
+                  "startedAt": None, "elapsedSec": None}))
+        self.assertNotIn("宿主：", text)
+
     def test_tolerant_of_missing_keys(self):
         self.assertIsInstance(console.format_report(None), str)
         text = console.format_report({"kind": "wra"})
