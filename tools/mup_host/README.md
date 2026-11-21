@@ -1,0 +1,275 @@
+# MUP 发送宿主（CFD / 综合 WRA）
+
+一个**统一的、可参数化**的 MUP 发送宿主：把 MUP 的「CFD 计算」和「综合计算」
+发送到 HPC 集群，**不依赖 MUP GUI**。
+
+宿主是**反射宿主**：运行时从 MUP 安装目录加载程序集，不需要编译期引用 MUP 的 DLL，
+因此可以用 .NET 4.0 自带的 `csc.exe` 编译，源码保持 C# 5 语法。
+
+```
+tools/mup_host/
+  MupSendHost.cs    # 宿主源码（唯一实现文件）
+  build_host.bat    # 可复现编译脚本 -> tools/mup_host/bin/MupSendHost.exe
+  README.md         # 本文件
+```
+
+> `bin/` 是编译产物目录，**不提交**（已由 `tools/mup_host/.gitignore` 忽略）。
+> 源码里**不含**任何服务器地址、账号、口令或连接串；这些全部由调用方（Python 层）
+> 通过环境变量注入。
+
+---
+
+## 1. 编译
+
+```bat
+cd tools\mup_host
+build_host.bat
+```
+
+脚本使用 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`（找不到时回退到
+32 位 `Framework\v4.0.30319`），引用 `System.dll` / `System.Data.dll` / `System.Core.dll`，
+输出 `bin\MupSendHost.exe`。编译无警告通过即视为成功。
+
+> 源码禁止使用 C# 6+ 语法（`$"..."`、`?.`、`nameof`、表达式体成员、元组、`using static`）。
+
+---
+
+## 2. 环境变量
+
+全部由调用方注入。**没有默认值的高危项**故意不提供默认值，避免误连。
+
+| 变量 | 必填 | 默认 | 说明 |
+|---|---|---|---|
+| `MUP_SEND_KIND` | 是 | — | `cfd` 或 `wra` |
+| `MUP_SEND_DB_CONN` | 是 | — | MUP 数据库连接串；兼容回退 `MUP_SB_CONN` |
+| `MUP_SEND_CASE` | 是 | — | Case GUID；兼容回退 `MUP_SB_CASE` |
+| `MUP_SEND_SUBJECT` | 是 | — | CFD：`ComputationObject.Id`；WRA：`WRAAnalysis.Id` 或 `ComputationObject_Id`（宿主自行解析）；CFD 兼容 `MUP_SB_COMP` |
+| `MUP_SEND_LOGIN` | 是 | — | `dbo.Identities.Login`；兼容回退 `MUP_SB_LOGIN` |
+| `MUP_SEND_MUP_DIR` | 否 | `H:\Program Files\Meteodyn\MeteodynUniverse` → `C:\Program Files\Meteodyn\MeteodynUniverse` → `MUP_INSTALL_DIR` | MUP 安装目录（宿主从这里加载 DLL） |
+| `MUP_SEND_SETTINGS` | 否 | `<MUP_DIR>\PROD_MUPSmartClient.ini` | 套件配置文件；兼容回退 `MUP_SETTINGS` |
+| `MUP_SEND_VAULT_URI` | 是 | **无默认值** | 远端文件库 URI，例如 `ftp://user@host:21`；兼容回退 `MUP_SB_VAULT` |
+| `MUP_SEND_HPC_URL` | 是 | — | 集群地址，例如 `https://host` |
+| `MUP_SEND_HPC_LOGIN` | 是 | — | 集群登录名 |
+| `MUP_SEND_HPC_PASSWORD` | 是 | — | 集群口令（**明文**）。宿主内部用 `MUPConfigurationHPCSettings.SetPassword` 加密后使用；**绝不打印、绝不落盘**；兼容回退 `MUP_HPC_PW` |
+| `MUP_SEND_HPC_TEMPLATE` | 否 | `MTDJobs` | 作业模板名 |
+| `MUP_SEND_HPC_VERSION` | 否 | `HPC_2019` | 枚举名必须存在（本机 MUP 1.10.1 有 `HPC_2012` / `HPC_2016` / `HPC_2019`） |
+| `MUP_SEND_HPC_API_MODE` | 否 | `MICROSOFT` | 枚举名必须存在（`MICROSOFT` / `METEODYN`） |
+| `MUP_SEND_INSECURE_TLS` | 否 | `0` | `1` 才接受自签证书，并打印警告；默认 `0` |
+| `MUP_SEND_TIMEOUT_MIN` | 否 | `240` | 保活超时（分钟） |
+| `MUP_SEND_POLL_SEC` | 否 | `20` | 保活轮询间隔（秒），最小 1 |
+| `MUP_SEND_NOSUBMIT` | 否 | `0` | `1`：装配并注册 controller，但**不 Add**；退出码 5 |
+| `MUP_SEND_DIAG` | 否 | — | `graph`：打印对象图后退出 6（不 Add） |
+| `MUP_SEND_EVENTS` | 否 | — | JSONL 事件文件路径（同时写 stdout） |
+| `MUP_SEND_LOG` | 否 | — | 人类可读日志路径 |
+
+**脱敏**：连接串中的 `Password=` / `Pwd=`、HPC 口令、以及 vault URI 中的 userinfo
+（`ftp://user:pass@host`）在日志和事件里一律替换为 `<REDACTED>`。
+
+---
+
+## 3. 退出码
+
+| 码 | 含义 |
+|---|---|
+| `0` | 成功（目标进入终态成功） |
+| `1` | 装配/运行异常 |
+| `2` | 配置或输入校验失败（含 WRA 前置检查不通过、目标对象找不到） |
+| `3` | `dispatcher.Add` 返回 null（没有 controller 命中；WRA 已算过也会走这里） |
+| `4` | `dispatcher.Add` 抛异常 |
+| `5` | `MUP_SEND_NOSUBMIT=1` 装配完成 |
+| `6` | `MUP_SEND_DIAG=graph` 对象图输出完成 |
+| `7` | 保活超时 |
+| `8` | 终态失败 / 取消 / 停止 |
+
+---
+
+## 4. 状态判定（本次任务修复的核心）
+
+`MTDComputationService.ComputationStatus` 数值语义：
+
+```
+0 Configuring  1 NotLaunched  2 Queued  3 Repairing  4 Running
+5 Finishing    6 Failed       7 Cancelled  8 Stopped  9 Ok
+```
+
+判定规则：
+
+* 终态成功：目标 `FinalStatus == 9`；
+  若 `FinalStatus` 尚未回填而 `Status == 9`，也接受，但事件里标 `statusFallback=true`。
+* 终态失败：`FinalStatus ∈ {6,7,8}`；`FinalStatus` 未回填时回退看 `Status ∈ {6,7,8}`。
+* **`FinalStatus` 优先于 `Status`**。
+* **一旦观察到终态立刻结束保活**。这一点修掉了内网旧宿主的两个真缺陷：
+  1. 旧宿主在 `Status=Finishing` 且 `FinalStatus=Failed` 时继续空转 240 分钟；
+  2. 旧宿主在目标已失败的情况下仍然返回 `rc=0`。
+* CFD 模式：高程父与 CFD 都要终态；**只有 CFD 成功才 `rc=0`**；高程失败且 CFD 未成功 → `rc=8`。
+  CFD 目标进入失败终态时**立即**结束保活，不再等待高程父。
+* WRA 模式：综合控制器终态成功 → `rc=0`；失败/取消/停止 → `rc=8`。
+* 超时 → `rc=7`，并输出最后的 `Status` / `FinalStatus` / `HPCJobId`。
+
+---
+
+## 5. 事件格式（JSONL）
+
+每一行是 `EVT {json}`，同时写 stdout 和 `MUP_SEND_EVENTS` 文件；写入后立即 flush。
+所有字符串都做 JSON 转义，**不含任何口令**。
+
+```jsonc
+{"event":"stage","stage":"principal|suite|provider|container|vault|hpc|login|subject|register","ok":true}
+{"event":"subject","kind":"cfd|wra","id":"...","name":"...","compId":"...","synthesisNumber":1}
+{"event":"add","returned":"MTDComputationControllerObject|NULL","errorCount":0}
+{"event":"start","target":"elevation|cfd|wra","ok":true,"hpcJobId":0}
+{"event":"poll","elapsedSec":0,"scope":"elevation|cfd|wra","status":4,"finalStatus":0,"hpcJobId":0,"progress":12}
+{"event":"result","ok":true,"exitCode":0,"reason":"success|terminal_failure|timeout|nosubmit|diag|config_error|error","status":9,"finalStatus":9,"hpcJobId":0,"elapsedSec":0}
+```
+
+附加（非必需但稳定）的字段：
+
+* `stage` 带 `note`；
+* `subject` 带 `origin`（`case.Results` / `provider`）、WRA 额外带
+  `wraAnalysisId` / `allCfds` / `parametersOk` / `resultsFiles` / `outputsOk` /
+  `dataContainerOk` / `isLoaded`；
+* `poll` 带 `terminal` / `statusFallback`；
+* `preflight` 事件（WRA）：`wraAnalysisId` / `linkedCfds` / `unfinishedCfds` / `ok`；
+* `graph` 事件（`MUP_SEND_DIAG=graph`）：对象图摘要。
+
+---
+
+## 6. 两种模式
+
+### 6.1 `cfd`
+
+复刻内网已验证的「一次 Add + 保活」流程：
+
+1. 取 Case（`provider.FirstOrDefault<MTDCTSCaseObject>`）；
+2. 从 `case.Results` 取 `DASCFDObject` 目标（**不自己 new、不 reparent**）；
+3. `DataContainer` 只从 **provider-known 实例**复制，**绝不 new**；
+   并对工况内其余 CFD 补同样的 NULL 容器（MUP 准备阶段会遍历它们）；
+4. 强制 `IsLoaded = true`；
+5. 注册 `MUP.Module.DAS.MUPDASController`，条件 `o is DASCFDObject`
+   （用 `Expression.TypeIs` 构造 `Func<MTDComputationObject,bool>`，**不用 `o => true`**）；
+6. `dispatcher.Add(cfd, true, false, out errors)` **只调用一次**；
+7. 从返回的 controller 用 `SafeParentsToList()` 取高程父，**只** `Start(false, 0)` 高程父；
+   CFD 子由框架的 `OnElevationHPCIdReceived` 自动提交（宿主不手动 Start CFD、不二次 Add）；
+8. 保活轮询，直到高程 + CFD 都终态。
+
+### 6.2 `wra`
+
+1. 目标对象 `MTD.WRAAnalysis.Model.MTDWRAAnalysisObject`；
+2. 解析顺序：
+   1. `provider.FirstOrDefault<MTDWRAAnalysisObject>(x => x.Id == subject)`；
+   2. 枚举 `case.Results` 中的 `MTDWRAAnalysisObject`，匹配 `Id == subject`；
+   3. 仍为 null 时，用只读 SQL 把 subject 当作 `WRAAnalysis.Id`（或 `ComputationObject_Id`）
+      解析出 `ComputationObject_Id`，再重试 1 / 2；
+   4. 全部失败 → `rc=2`，并打印 subject 与 case。
+3. 采用 `case.Results` 里的实例（它带已载入的 Case 父对象，正是 `Add` 需要的 `caseTopo`），
+   并通过 `IMTDDataProvider.Load` 载入对象图；`DataContainer` 只从 provider-known 实例补，
+   **绝不 new**；强制 `IsLoaded = true`；
+4. 校验：`AllCfds` 非空、`Parameters` 非空、`ResultsFiles` 为空、`Outputs` 非空；
+5. **Add 之前**做只读 SQL 前置检查（见 §7），不通过 → `rc=2`，不 Add；
+6. 注册 `WRAAnalysis.Controller.WRAAnalysisController`，条件 `o is MTDWRAAnalysisObject`；
+7. `dispatcher.Add(wra, true, false, out errors)` 只调用一次；
+8. **没有高程父链**：对返回的 `MTDComputationControllerObject` 直接 `Start(false, 0)`；
+9. 保活轮询直到综合到终态。
+
+---
+
+## 7. WRA 发送前的只读检查（fail-closed）
+
+宿主内用 `System.Data.SqlClient` 执行，**只 SELECT，不写库**：
+
+```sql
+-- ① 关联 CFD 数必须 > 0
+SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id=@id;
+
+-- ② 未算完的关联 CFD 必须为 0（两跳：CFD_Id -> ComputationObject.Id -> ComputationObject.CFD_Id -> CFDOutputs.CFD_Id）
+SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs r
+JOIN dbo.ComputationObject co ON co.Id=r.CFD_Id
+LEFT JOIN dbo.CFDOutputs o ON o.CFD_Id=co.CFD_Id
+WHERE r.WRAAnalysis_Id=@id
+  AND (o.CFD_Id IS NULL OR o.ExecutionStatus<>2 OR o.ErrorCode IS NOT NULL);
+```
+
+`@id` 用 **`WRAAnalysis.Id`**（不是 comp id）。任何一条不满足 → `rc=2`，不 Add。
+`MUP_SEND_NOSUBMIT=1` / `MUP_SEND_DIAG=graph` 是干跑模式：检查结果照常输出为
+`preflight` 事件，但不阻断（不发送就没有风险）。
+
+---
+
+## 8. 运行示例
+
+### 8.1 内网真发（综合计算）
+
+```bat
+set MUP_SEND_KIND=wra
+set MUP_SEND_DB_CONN=<内网 MUP 库连接串>
+set MUP_SEND_CASE=<Case GUID>
+set MUP_SEND_SUBJECT=<WRAAnalysis.Id 或 ComputationObject_Id>
+set MUP_SEND_LOGIN=<内网账号>
+set MUP_SEND_MUP_DIR=C:\Program Files\Meteodyn\MeteodynUniverse
+set MUP_SEND_SETTINGS=C:\Program Files\Meteodyn\MeteodynUniverse\PROD_MUPSmartClient.ini
+set MUP_SEND_VAULT_URI=ftp://<vault 账号>@<vault 主机>:21
+set MUP_SEND_HPC_URL=https://<集群地址>
+set MUP_SEND_HPC_LOGIN=<集群账号>
+set MUP_SEND_HPC_PASSWORD=<集群口令>
+rem 可选：
+rem set MUP_SEND_INSECURE_TLS=1     （集群用自签证书时才加）
+rem set MUP_SEND_TIMEOUT_MIN=240
+rem set MUP_SEND_EVENTS=%TEMP%\mup_send_events.jsonl
+rem set MUP_SEND_LOG=%TEMP%\mup_send.log
+
+bin\MupSendHost.exe
+echo exit code = %ERRORLEVEL%
+```
+
+### 8.2 干跑（只装配，不提交，不连集群）
+
+在上面的环境里再加：
+
+```bat
+set MUP_SEND_NOSUBMIT=1
+bin\MupSendHost.exe
+```
+
+预期退出码 `5`，事件里能看到 `principal / suite / provider / vault / container / hpc /
+login / subject / register` 各阶段 `ok=true`、一条 `subject` 事件、以及一条 `result`
+（`reason=nosubmit`）；**不会有 `add` 事件**。
+
+### 8.3 对象图诊断
+
+```bat
+set MUP_SEND_DIAG=graph
+bin\MupSendHost.exe
+```
+
+预期退出码 `6`，多一条 `graph` 事件，**不 Add**。
+
+---
+
+## 9. 已知边界与注意事项
+
+* **只发一次 Add**。`Add` 之后不要再调 `Add`；CFD 由框架在高程作业号回填时自动提交
+  （`OnElevationHPCIdReceived`）。二次 Add 会产生重复 CFD 作业并污染结果。
+* **宿主必须保持存活**。高程作业号回填与 CFD 自动提交都靠控制器自身轮询驱动，
+  宿主提前退出 → CFD 永远不会被提交。所以保活轮询是必须的。
+* **红线**：不要对**已有结果**的 CFD 调用 `Add`（MUP 的准备阶段会清理结果文件）。
+  宿主不做这个判断，请由调用方保证。
+* **PostCFD 入口元素**（`dbo.Elements.IsFromPostCFD=1`）会让 WRA 走 PostCFD 分支
+  （先算 PostCFD 再综合）。本宿主不额外处理该分支。
+* **HPC 口令**：宿主用 `MUPConfigurationHPCSettings.SetPassword` 加密后交给 MUP；
+  直接给 `Password` 属性赋明文会让 `GetUserParam()` 抛 base64 异常。
+* **`WRAAnalysisController.dll` 不匹配 `MTD/MUP/DAS/MBA/MeteodynTasks` 前缀**，
+  宿主显式加载它；缺它就没有 `WRAAnalysis.Controller.WRAAnalysisController`。
+* `MTDManagerContainer.Add` 必须传强类型 `IMTDManagerBase[]`，宿主用
+  `Array.CreateInstance(elementType, 2)` 构造。
+* 自签证书：`MUP_SEND_INSECURE_TLS=1` 才会放开校验，默认关闭。
+* 本地/离线环境：`MUP_SEND_MUP_DIR` 指向的 MUP 安装目录必须存在且包含
+  `PROD_MUPSmartClient.ini`；套件适配器构造失败时宿主以 `rc=1` 退出并在日志里给出精确原因。
+
+---
+
+## 10. 安全边界
+
+* 宿主**只 SELECT**，不 INSERT / UPDATE / DELETE 任何业务表；
+* 不启动 MUP 客户端 / GUI；
+* 不把口令、连接串、IP、vault 账号写进源码、文档或提交；
+* 事件与日志统一脱敏。

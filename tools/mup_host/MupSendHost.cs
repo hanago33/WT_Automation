@@ -1,0 +1,2049 @@
+// ==========================================================================
+//  MupSendHost.cs
+//  Unified MUP send host: CFD compute + WRA (synthesis) compute.
+//
+//  Design notes (see README.md for the full contract):
+//   * Every parameter comes from environment variables. Nothing about a
+//     server, an account, a password or a path is hard coded in this file.
+//   * The host is a *reflection* host: it loads the MUP assemblies from the
+//     install directory at runtime, so it does not need compile time
+//     references to MUP and it can be rebuilt with the .NET 4.0 compiler.
+//   * The host never writes to the MUP database. The only SQL it issues are
+//     SELECT statements used for fail-closed pre-flight checks.
+//   * "Add" is called exactly once per run. The keep alive loop stops as
+//     soon as a terminal status is observed (this is the fix for the old
+//     intranet host that kept polling for 240 minutes after the CFD had
+//     already reported FinalStatus=Failed and still returned rc=0).
+//
+//  Build: tools\mup_host\build_host.bat   (csc 4.0, C# 5 syntax only)
+// ==========================================================================
+
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.SqlClient;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Linq.Expressions;
+using System.Net;
+using System.Reflection;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace MupSendHost
+{
+    internal static class ExitCodes
+    {
+        public const int Success = 0;
+        public const int RuntimeError = 1;
+        public const int ConfigError = 2;
+        public const int AddReturnedNull = 3;
+        public const int AddThrew = 4;
+        public const int NoSubmit = 5;
+        public const int Diag = 6;
+        public const int Timeout = 7;
+        public const int TerminalFailure = 8;
+    }
+
+    internal static class Env
+    {
+        public static string Get(string name)
+        {
+            string v = Environment.GetEnvironmentVariable(name);
+            if (v == null) return null;
+            v = v.Trim();
+            if (v.Length == 0) return null;
+            return v;
+        }
+
+        public static string GetAny(params string[] names)
+        {
+            for (int i = 0; i < names.Length; i++)
+            {
+                string v = Get(names[i]);
+                if (v != null) return v;
+            }
+            return null;
+        }
+
+        public static bool Flag(string name)
+        {
+            string v = Get(name);
+            if (v == null) return false;
+            v = v.ToLowerInvariant();
+            return v == "1" || v == "true" || v == "yes" || v == "on";
+        }
+
+        public static int Int(string name, int fallback, int minimum)
+        {
+            string v = Get(name);
+            int parsed;
+            if (v == null) return fallback;
+            if (!Int32.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed)) return fallback;
+            if (parsed < minimum) return minimum;
+            return parsed;
+        }
+    }
+
+    internal static class Json
+    {
+        public static string Str(string s)
+        {
+            if (s == null) return "null";
+            StringBuilder sb = new StringBuilder();
+            sb.Append('"');
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '"') sb.Append("\\\"");
+                else if (c == '\\') sb.Append("\\\\");
+                else if (c == '\n') sb.Append("\\n");
+                else if (c == '\r') sb.Append("\\r");
+                else if (c == '\t') sb.Append("\\t");
+                else if (c == '\b') sb.Append("\\b");
+                else if (c == '\f') sb.Append("\\f");
+                else if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                else sb.Append(c);
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        public static string Num(long v)
+        {
+            return v.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public static string Bool(bool v)
+        {
+            return v ? "true" : "false";
+        }
+    }
+
+    internal static class Redact
+    {
+        private static readonly Regex PasswordRx = new Regex("(?i)(password|pwd)\\s*=\\s*[^;]*", RegexOptions.Compiled);
+        private static readonly Regex UserInfoRx = new Regex("(?<=://)[^/@]*@", RegexOptions.Compiled);
+
+        public static string ConnectionString(string cs)
+        {
+            if (cs == null) return null;
+            return PasswordRx.Replace(cs, "$1=<REDACTED>");
+        }
+
+        public static string VaultUri(string uri)
+        {
+            if (uri == null) return null;
+            return UserInfoRx.Replace(uri, "<REDACTED>@");
+        }
+
+        public static string Secret()
+        {
+            return "<REDACTED>";
+        }
+    }
+
+    internal sealed class EventWriter
+    {
+        private readonly object _lock = new object();
+        private StreamWriter _file;
+
+        public EventWriter(string path)
+        {
+            if (String.IsNullOrEmpty(path)) return;
+            try
+            {
+                string full = Path.GetFullPath(path);
+                string dir = Path.GetDirectoryName(full);
+                if (!String.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                _file = new StreamWriter(full, true, new UTF8Encoding(false));
+            }
+            catch (Exception)
+            {
+                _file = null;
+            }
+        }
+
+        public void Emit(string json)
+        {
+            string line = "EVT " + json;
+            lock (_lock)
+            {
+                try { Console.Out.WriteLine(line); Console.Out.Flush(); } catch (Exception) { }
+                if (_file != null)
+                {
+                    try { _file.WriteLine(line); _file.Flush(); } catch (Exception) { }
+                }
+            }
+        }
+
+        public void Close()
+        {
+            lock (_lock)
+            {
+                if (_file == null) return;
+                try { _file.Flush(); _file.Close(); } catch (Exception) { }
+                _file = null;
+            }
+        }
+    }
+
+    internal sealed class HostLog
+    {
+        private readonly object _lock = new object();
+        private StreamWriter _file;
+
+        public HostLog(string path)
+        {
+            if (String.IsNullOrEmpty(path)) return;
+            try
+            {
+                string full = Path.GetFullPath(path);
+                string dir = Path.GetDirectoryName(full);
+                if (!String.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                _file = new StreamWriter(full, true, new UTF8Encoding(false));
+            }
+            catch (Exception)
+            {
+                _file = null;
+            }
+        }
+
+        public void Line(string message)
+        {
+            string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "] " + message;
+            lock (_lock)
+            {
+                try { Console.Out.WriteLine(line); Console.Out.Flush(); } catch (Exception) { }
+                if (_file != null)
+                {
+                    try { _file.WriteLine(line); _file.Flush(); } catch (Exception) { }
+                }
+            }
+        }
+
+        public void Close()
+        {
+            lock (_lock)
+            {
+                if (_file == null) return;
+                try { _file.Flush(); _file.Close(); } catch (Exception) { }
+                _file = null;
+            }
+        }
+    }
+    internal static class Reflect
+    {
+        public static Type FindType(List<Type> all, string name)
+        {
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (all[i].Name == name || all[i].FullName == name) return all[i];
+            }
+            return null;
+        }
+
+        // Returns the constructed object, or the Exception that prevented it.
+        public static object New(Type type, object[] args)
+        {
+            try
+            {
+                return Activator.CreateInstance(type, args);
+            }
+            catch (TargetInvocationException e)
+            {
+                if (e.InnerException != null) return e.InnerException;
+                return e;
+            }
+            catch (Exception e)
+            {
+                return e;
+            }
+        }
+
+        public static object GetProp(object o, string name)
+        {
+            if (o == null) return null;
+            try
+            {
+                Type t = o.GetType();
+                while (t != null && t != typeof(object))
+                {
+                    PropertyInfo p = t.GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (p != null)
+                    {
+                        if (p.GetIndexParameters().Length > 0) return null;
+                        return p.GetValue(o, null);
+                    }
+                    t = t.BaseType;
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        public static bool SetProp(object o, string name, object value)
+        {
+            if (o == null) return false;
+            try
+            {
+                Type t = o.GetType();
+                while (t != null && t != typeof(object))
+                {
+                    PropertyInfo p = t.GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (p != null)
+                    {
+                        MethodInfo setter = p.GetSetMethod(true);
+                        if (setter == null) return false;
+                        setter.Invoke(o, new object[] { value });
+                        return true;
+                    }
+                    t = t.BaseType;
+                }
+            }
+            catch (Exception) { }
+            return false;
+        }
+
+        public static int IntProp(object o, string name)
+        {
+            object v = GetProp(o, name);
+            if (v == null) return -1;
+            try { return Convert.ToInt32(v, CultureInfo.InvariantCulture); }
+            catch (Exception) { return -1; }
+        }
+
+        public static int CountOf(object coll)
+        {
+            if (coll == null) return -1;
+            try
+            {
+                PropertyInfo p = coll.GetType().GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
+                if (p != null && p.GetIndexParameters().Length == 0)
+                {
+                    return Convert.ToInt32(p.GetValue(coll, null), CultureInfo.InvariantCulture);
+                }
+            }
+            catch (Exception) { }
+            try
+            {
+                MethodInfo m = coll.GetType().GetMethod("Count", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (m != null) return Convert.ToInt32(m.Invoke(coll, null), CultureInfo.InvariantCulture);
+            }
+            catch (Exception) { }
+            return CountEnumerable(coll);
+        }
+
+        public static int CountEnumerable(object coll)
+        {
+            if (coll == null) return -1;
+            try
+            {
+                MethodInfo getEnum = coll.GetType().GetMethod("GetEnumerator", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (getEnum == null) return -1;
+                object en = getEnum.Invoke(coll, null);
+                MethodInfo moveNext = en.GetType().GetMethod("MoveNext", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                PropertyInfo current = en.GetType().GetProperty("Current", BindingFlags.Public | BindingFlags.Instance);
+                if (moveNext == null || current == null) return -1;
+                int n = 0;
+                while ((bool)moveNext.Invoke(en, null))
+                {
+                    n++;
+                    current.GetValue(en, null);
+                }
+                return n;
+            }
+            catch (Exception)
+            {
+                return -1;
+            }
+        }
+
+        public static List<object> ToList(object coll)
+        {
+            List<object> result = new List<object>();
+            if (coll == null) return result;
+            try
+            {
+                MethodInfo getEnum = coll.GetType().GetMethod("GetEnumerator", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (getEnum == null) return result;
+                object en = getEnum.Invoke(coll, null);
+                MethodInfo moveNext = en.GetType().GetMethod("MoveNext", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                PropertyInfo current = en.GetType().GetProperty("Current", BindingFlags.Public | BindingFlags.Instance);
+                if (moveNext == null || current == null) return result;
+                while ((bool)moveNext.Invoke(en, null))
+                {
+                    result.Add(current.GetValue(en, null));
+                }
+            }
+            catch (Exception) { }
+            return result;
+        }
+
+        public static MethodInfo FindMethod(object o, string name)
+        {
+            if (o == null) return null;
+            Type t = o.GetType();
+            while (t != null && t != typeof(object))
+            {
+                MethodInfo m = t.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (m != null) return m;
+                t = t.BaseType;
+            }
+            return null;
+        }
+
+        public static string ErrorText(Exception e)
+        {
+            if (e == null) return "unknown error";
+            Exception root = e;
+            while (root.InnerException != null) root = root.InnerException;
+            string msg = root.Message;
+            if (String.IsNullOrEmpty(msg)) msg = root.GetType().FullName;
+            return root.GetType().FullName + ": " + msg;
+        }
+
+        public static string Flatten(Exception e)
+        {
+            if (e == null) return "unknown error";
+            StringBuilder sb = new StringBuilder();
+            Exception cur = e;
+            int depth = 0;
+            while (cur != null && depth < 8)
+            {
+                if (depth > 0) sb.Append(" <- ");
+                sb.Append(cur.GetType().FullName).Append(": ").Append(cur.Message);
+                cur = cur.InnerException;
+                depth++;
+            }
+            return sb.ToString();
+        }
+    }
+
+    internal sealed class CtlState
+    {
+        public object Controller;
+        public string Scope = "";
+        public int Status = -1;
+        public int FinalStatus = -1;
+        public int HpcJobId = -1;
+        public int Progress = -1;
+        public bool Terminal;
+        public bool Ok;
+        public bool Fallback;
+
+        // MTDComputationService.ComputationStatus:
+        //   0 Configuring 1 NotLaunched 2 Queued 3 Repairing 4 Running
+        //   5 Finishing 6 Failed 7 Cancelled 8 Stopped 9 Ok
+        private static bool IsTerminalValue(int v)
+        {
+            return v == 9 || v == 6 || v == 7 || v == 8;
+        }
+
+        public void Refresh()
+        {
+            Status = Reflect.IntProp(Controller, "Status");
+            FinalStatus = Reflect.IntProp(Controller, "FinalStatus");
+            HpcJobId = Reflect.IntProp(Controller, "HPCJobId");
+            Progress = Reflect.IntProp(Controller, "Progress");
+            Terminal = false;
+            Ok = false;
+            Fallback = false;
+            // FinalStatus wins; Status is only consulted when FinalStatus has
+            // not been written back yet (statusFallback = true).
+            if (IsTerminalValue(FinalStatus))
+            {
+                Terminal = true;
+                Ok = FinalStatus == 9;
+            }
+            else if (IsTerminalValue(Status))
+            {
+                Terminal = true;
+                Ok = Status == 9;
+                Fallback = true;
+            }
+        }
+    }
+
+    internal sealed class HostOptions
+    {
+        public string Kind = "";
+        public string ConnectionString = "";
+        public string CaseId = "";
+        public string Subject = "";
+        public string Login = "";
+        public string MupDir = "";
+        public string SettingsFile = "";
+        public string VaultUri = "";
+        public string HpcUrl = "";
+        public string HpcLogin = "";
+        public string HpcPassword = "";
+        public string HpcTemplate = "";
+        public string HpcVersion = "";
+        public string HpcApiMode = "";
+        public bool InsecureTls;
+        public int TimeoutMinutes = 240;
+        public int PollSeconds = 20;
+        public bool NoSubmit;
+        public bool DiagGraph;
+        public string EventsPath = "";
+        public string LogPath = "";
+    }
+    internal sealed class HostRunner
+    {
+        private HostOptions _o;
+        private EventWriter _ev;
+        private HostLog _log;
+        private readonly List<Type> _types = new List<Type>();
+        private object _provider;
+        private object _caseObj;
+        private DateTime _started;
+
+        public int Run(string[] args)
+        {
+            _started = DateTime.Now;
+            try { Console.OutputEncoding = new UTF8Encoding(false); } catch (Exception) { }
+
+            string eventsPath = Env.Get("MUP_SEND_EVENTS");
+            string logPath = Env.Get("MUP_SEND_LOG");
+            _ev = new EventWriter(eventsPath);
+            _log = new HostLog(logPath);
+
+            List<string> problems = new List<string>();
+            _o = new HostOptions();
+            try
+            {
+                LoadOptions(problems);
+            }
+            catch (Exception ex)
+            {
+                problems.Add("environment: " + Reflect.Flatten(ex));
+            }
+
+            if (problems.Count > 0)
+            {
+                foreach (string p in problems) _log.Line("CONFIG ERROR: " + p);
+                EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                _ev.Close();
+                _log.Close();
+                return ExitCodes.ConfigError;
+            }
+
+            _log.Line("kind=" + _o.Kind + " case=" + _o.CaseId + " subject=" + _o.Subject
+                + " login=" + _o.Login + " mupDir=" + _o.MupDir
+                + " settings=" + _o.SettingsFile
+                + " vault=" + Redact.VaultUri(_o.VaultUri)
+                + " hpc=" + _o.HpcUrl + " hpcLogin=" + _o.HpcLogin
+                + " template=" + _o.HpcTemplate + " version=" + _o.HpcVersion + " apiMode=" + _o.HpcApiMode
+                + " timeoutMin=" + _o.TimeoutMinutes + " pollSec=" + _o.PollSeconds
+                + " nosubmit=" + _o.NoSubmit + " diag=" + _o.DiagGraph
+                + " insecureTls=" + _o.InsecureTls);
+            _log.Line("db=" + Redact.ConnectionString(_o.ConnectionString));
+
+            int rc = ExitCodes.RuntimeError;
+            try
+            {
+                rc = Execute();
+            }
+            catch (Exception ex)
+            {
+                _log.Line("FATAL " + Reflect.Flatten(ex));
+                EmitResult(false, ExitCodes.RuntimeError, "error", -1, -1, -1);
+                rc = ExitCodes.RuntimeError;
+            }
+
+            _ev.Close();
+            _log.Close();
+            return rc;
+        }
+
+        // ------------------------------------------------------------------
+        // configuration
+        // ------------------------------------------------------------------
+        private void LoadOptions(List<string> problems)
+        {
+            _o.Kind = Env.GetAny(new string[] { "MUP_SEND_KIND" });
+            _o.ConnectionString = Env.GetAny(new string[] { "MUP_SEND_DB_CONN", "MUP_SB_CONN" });
+            _o.CaseId = Env.GetAny(new string[] { "MUP_SEND_CASE", "MUP_SB_CASE" });
+            _o.Subject = Env.GetAny(new string[] { "MUP_SEND_SUBJECT", "MUP_SB_COMP" });
+            _o.Login = Env.GetAny(new string[] { "MUP_SEND_LOGIN", "MUP_SB_LOGIN" });
+            _o.VaultUri = Env.GetAny(new string[] { "MUP_SEND_VAULT_URI", "MUP_SB_VAULT" });
+            _o.HpcUrl = Env.Get("MUP_SEND_HPC_URL");
+            _o.HpcLogin = Env.Get("MUP_SEND_HPC_LOGIN");
+            _o.HpcPassword = Env.GetAny(new string[] { "MUP_SEND_HPC_PASSWORD", "MUP_HPC_PW" });
+            _o.HpcTemplate = Env.Get("MUP_SEND_HPC_TEMPLATE");
+            _o.HpcVersion = Env.Get("MUP_SEND_HPC_VERSION");
+            _o.HpcApiMode = Env.Get("MUP_SEND_HPC_API_MODE");
+            _o.EventsPath = Env.Get("MUP_SEND_EVENTS");
+            _o.LogPath = Env.Get("MUP_SEND_LOG");
+            _o.InsecureTls = Env.Flag("MUP_SEND_INSECURE_TLS");
+            _o.NoSubmit = Env.Flag("MUP_SEND_NOSUBMIT");
+            _o.TimeoutMinutes = Env.Int("MUP_SEND_TIMEOUT_MIN", 240, 1);
+            _o.PollSeconds = Env.Int("MUP_SEND_POLL_SEC", 20, 1);
+
+            string diag = Env.Get("MUP_SEND_DIAG");
+            _o.DiagGraph = diag != null && diag.ToLowerInvariant() == "graph";
+
+            if (_o.Kind == null) problems.Add("MUP_SEND_KIND is required (cfd|wra)");
+            else if (_o.Kind != "cfd" && _o.Kind != "wra") problems.Add("MUP_SEND_KIND must be 'cfd' or 'wra'");
+            if (_o.ConnectionString == null) problems.Add("MUP_SEND_DB_CONN (or MUP_SB_CONN) is required");
+            if (_o.CaseId == null) problems.Add("MUP_SEND_CASE (or MUP_SB_CASE) is required");
+            if (_o.Subject == null) problems.Add("MUP_SEND_SUBJECT (or MUP_SB_COMP) is required");
+            if (_o.Login == null) problems.Add("MUP_SEND_LOGIN (or MUP_SB_LOGIN) is required");
+            if (_o.VaultUri == null) problems.Add("MUP_SEND_VAULT_URI (or MUP_SB_VAULT) is required and has no default");
+            if (_o.HpcUrl == null) problems.Add("MUP_SEND_HPC_URL is required");
+            if (_o.HpcLogin == null) problems.Add("MUP_SEND_HPC_LOGIN is required");
+            if (_o.HpcPassword == null) problems.Add("MUP_SEND_HPC_PASSWORD (or MUP_HPC_PW) is required");
+
+            if (_o.HpcTemplate == null) _o.HpcTemplate = "MTDJobs";
+            if (_o.HpcVersion == null) _o.HpcVersion = "HPC_2019";
+            if (_o.HpcApiMode == null) _o.HpcApiMode = "MICROSOFT";
+
+            _o.MupDir = ResolveMupDir();
+            if (_o.MupDir == null) problems.Add("MUP_SEND_MUP_DIR could not be resolved (set it explicitly)");
+
+            string settings = Env.GetAny(new string[] { "MUP_SEND_SETTINGS", "MUP_SETTINGS" });
+            if (settings == null && _o.MupDir != null) settings = Path.Combine(_o.MupDir, "PROD_MUPSmartClient.ini");
+            _o.SettingsFile = settings;
+            if (_o.SettingsFile == null) problems.Add("MUP_SEND_SETTINGS (or MUP_SETTINGS) is required");
+            else if (!File.Exists(_o.SettingsFile)) problems.Add("settings file not found: " + _o.SettingsFile);
+
+            if (_o.MupDir != null && !Directory.Exists(_o.MupDir)) problems.Add("MUP directory not found: " + _o.MupDir);
+
+            try
+            {
+                Uri v = new Uri(_o.VaultUri);
+                if (!String.IsNullOrEmpty(v.UserInfo))
+                {
+                    _log.Line("vault URI carries user info; it will never be printed or stored verbatim");
+                }
+            }
+            catch (Exception ex)
+            {
+                problems.Add("MUP_SEND_VAULT_URI is not a valid URI: " + ex.Message);
+            }
+        }
+
+        private string ResolveMupDir()
+        {
+            string explicitDir = Env.Get("MUP_SEND_MUP_DIR");
+            if (explicitDir != null) return explicitDir;
+
+            string hDrive = "H:\\Program Files\\Meteodyn\\MeteodynUniverse";
+            string cDrive = "C:\\Program Files\\Meteodyn\\MeteodynUniverse";
+            if (Directory.Exists(hDrive)) return hDrive;
+            if (Directory.Exists(cDrive)) return cDrive;
+
+            string install = Env.Get("MUP_INSTALL_DIR");
+            if (install != null) return install;
+            return hDrive;
+        }
+
+        // ------------------------------------------------------------------
+        // events
+        // ------------------------------------------------------------------
+        private void EmitStage(string stage, bool ok, string note)
+        {
+            string json = "{\"event\":\"stage\",\"stage\":" + Json.Str(stage)
+                + ",\"ok\":" + Json.Bool(ok);
+            if (note != null) json += ",\"note\":" + Json.Str(note);
+            json += "}";
+            _ev.Emit(json);
+            _log.Line("stage " + stage + " ok=" + ok + (note == null ? "" : " (" + note + ")"));
+        }
+
+        private void EmitSubject(string kind, string id, string name, string compId, int synthesisNumber, string origin, string extra)
+        {
+            string json = "{\"event\":\"subject\",\"kind\":" + Json.Str(kind)
+                + ",\"id\":" + Json.Str(id)
+                + ",\"name\":" + Json.Str(name)
+                + ",\"compId\":" + Json.Str(compId)
+                + ",\"synthesisNumber\":" + Json.Num(synthesisNumber)
+                + ",\"origin\":" + Json.Str(origin);
+            if (extra != null) json += "," + extra;
+            json += "}";
+            _ev.Emit(json);
+            _log.Line("subject kind=" + kind + " id=" + id + " name=" + name + " compId=" + compId
+                + " synthesisNumber=" + synthesisNumber + " origin=" + origin);
+        }
+
+        private void EmitAdd(string returned, List<string> errors)
+        {
+            int count = errors == null ? 0 : errors.Count;
+            string json = "{\"event\":\"add\",\"returned\":" + Json.Str(returned)
+                + ",\"errorCount\":" + Json.Num(count);
+            if (count > 0)
+            {
+                json += ",\"errors\":[";
+                for (int i = 0; i < errors.Count; i++)
+                {
+                    if (i > 0) json += ",";
+                    json += Json.Str(errors[i]);
+                }
+                json += "]";
+            }
+            json += "}";
+            _ev.Emit(json);
+            _log.Line("add returned=" + returned + " errorCount=" + count);
+        }
+
+        private void EmitStart(string target, bool ok, int hpcJobId, string note)
+        {
+            string json = "{\"event\":\"start\",\"target\":" + Json.Str(target)
+                + ",\"ok\":" + Json.Bool(ok)
+                + ",\"hpcJobId\":" + Json.Num(hpcJobId);
+            if (note != null) json += ",\"note\":" + Json.Str(note);
+            json += "}";
+            _ev.Emit(json);
+            _log.Line("start target=" + target + " ok=" + ok + " hpcJobId=" + hpcJobId + (note == null ? "" : " (" + note + ")"));
+        }
+
+        private void EmitPoll(int elapsedSec, CtlState state)
+        {
+            string json = "{\"event\":\"poll\",\"elapsedSec\":" + Json.Num(elapsedSec)
+                + ",\"scope\":" + Json.Str(state.Scope)
+                + ",\"status\":" + Json.Num(state.Status)
+                + ",\"finalStatus\":" + Json.Num(state.FinalStatus)
+                + ",\"hpcJobId\":" + Json.Num(state.HpcJobId)
+                + ",\"progress\":" + Json.Num(state.Progress)
+                + ",\"terminal\":" + Json.Bool(state.Terminal)
+                + ",\"statusFallback\":" + Json.Bool(state.Fallback);
+            json += "}";
+            _ev.Emit(json);
+        }
+
+        private void EmitResult(bool ok, int exitCode, string reason, int status, int finalStatus, int hpcJobId)
+        {
+            int elapsed = (int)(DateTime.Now - _started).TotalSeconds;
+            string json = "{\"event\":\"result\",\"ok\":" + Json.Bool(ok)
+                + ",\"exitCode\":" + Json.Num(exitCode)
+                + ",\"reason\":" + Json.Str(reason)
+                + ",\"status\":" + Json.Num(status)
+                + ",\"finalStatus\":" + Json.Num(finalStatus)
+                + ",\"hpcJobId\":" + Json.Num(hpcJobId)
+                + ",\"elapsedSec\":" + Json.Num(elapsed);
+            json += "}";
+            _ev.Emit(json);
+            _log.Line("result ok=" + ok + " exitCode=" + exitCode + " reason=" + reason
+                + " status=" + status + " finalStatus=" + finalStatus + " hpcJobId=" + hpcJobId
+                + " elapsedSec=" + elapsed);
+        }
+
+        private void EmitGraph(string kind, string id, string extra)
+        {
+            string json = "{\"event\":\"graph\",\"kind\":" + Json.Str(kind)
+                + ",\"id\":" + Json.Str(id);
+            if (extra != null) json += "," + extra;
+            json += "}";
+            _ev.Emit(json);
+        }
+        // ------------------------------------------------------------------
+        // main flow
+        // ------------------------------------------------------------------
+        private int Execute()
+        {
+            bool isCfd = _o.Kind == "cfd";
+
+            if (_o.InsecureTls)
+            {
+                _log.Line("WARNING MUP_SEND_INSECURE_TLS=1: self signed certificates are accepted. Never use this against a production cluster.");
+                ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
+            }
+
+            LoadAssemblies();
+
+            // ---- principal -------------------------------------------------
+            object principal = CreatePrincipal();
+            if (principal == null) return ExitCodes.RuntimeError;
+            EmitStage("principal", true, "thread principal installed");
+
+            // ---- application suite ----------------------------------------
+            object suite = BuildSuite();
+            if (suite == null) return ExitCodes.RuntimeError;
+            EmitStage("suite", true, Path.GetFileName(_o.SettingsFile));
+
+            // ---- database provider ----------------------------------------
+            object provider = BuildProvider();
+            if (provider == null) return ExitCodes.RuntimeError;
+            EmitStage("provider", true, provider.GetType().FullName);
+
+            // ---- vault ------------------------------------------------------
+            object vault = BuildVault();
+            if (vault == null) return ExitCodes.RuntimeError;
+            EmitStage("vault", true, Redact.VaultUri(_o.VaultUri));
+
+            // ---- container + managers ---------------------------------------
+            object container = BuildContainer(provider, vault);
+            if (container == null) return ExitCodes.RuntimeError;
+            EmitStage("container", true, "MTDManagerContainer with a strongly typed manager array");
+
+            // ---- HPC settings ------------------------------------------------
+            object[] hpc = BuildHpc();
+            if (hpc == null) return ExitCodes.RuntimeError;
+            EmitStage("hpc", true, "url=" + _o.HpcUrl + " template=" + _o.HpcTemplate + " version=" + _o.HpcVersion + " apiMode=" + _o.HpcApiMode);
+
+            // ---- login identity ------------------------------------------------
+            if (!RegisterLogin(provider)) return ExitCodes.RuntimeError;
+            EmitStage("login", true, _o.Login);
+
+            // ---- case ------------------------------------------------------------
+            _caseObj = FetchCase(provider);
+            if (_caseObj == null)
+            {
+                _log.Line("case not found: " + _o.CaseId);
+                EmitStage("subject", false, "case not found: " + _o.CaseId);
+                EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                return ExitCodes.ConfigError;
+            }
+
+            // ---- subject ----------------------------------------------------------
+            object subject = null;
+            string subjectId = "";
+            string subjectName = "";
+            string subjectCompId = "";
+            int synthesisNumber = -1;
+            string origin = "";
+            string extra = null;
+
+            if (isCfd)
+            {
+                subject = ResolveCfdSubject(provider, out subjectId, out subjectName, out subjectCompId, out origin);
+                if (subject == null)
+                {
+                    EmitStage("subject", false, "CFD object not found for subject " + _o.Subject);
+                    EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                    return ExitCodes.ConfigError;
+                }
+                EmitStage("subject", true, origin);
+                EmitSubject("cfd", subjectId, subjectName, subjectCompId, synthesisNumber, origin, null);
+            }
+            else
+            {
+                string wraAnalysisId = "";
+                subject = ResolveWraSubject(provider, out subjectId, out subjectName, out subjectCompId,
+                    out synthesisNumber, out origin, out wraAnalysisId);
+                if (subject == null)
+                {
+                    EmitStage("subject", false, "WRA object not found for subject " + _o.Subject + " (case " + _o.CaseId + ")");
+                    EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                    return ExitCodes.ConfigError;
+                }
+                extra = "\"wraAnalysisId\":" + Json.Str(wraAnalysisId)
+                    + ",\"allCfds\":" + Json.Num(Reflect.CountOf(Reflect.GetProp(subject, "AllCfds")))
+                    + ",\"parametersOk\":" + Json.Bool(Reflect.GetProp(subject, "Parameters") != null)
+                    + ",\"resultsFiles\":" + Json.Num(Reflect.CountOf(Reflect.GetProp(subject, "ResultsFiles")))
+                    + ",\"outputsOk\":" + Json.Bool(Reflect.GetProp(subject, "Outputs") != null)
+                    + ",\"dataContainerOk\":" + Json.Bool(Reflect.GetProp(subject, "DataContainer") != null)
+                    + ",\"isLoaded\":" + Json.Bool(IsTrue(Reflect.GetProp(subject, "IsLoaded")));
+                EmitStage("subject", true, origin);
+                EmitSubject("wra", subjectId, subjectName, subjectCompId, synthesisNumber, origin, extra);
+            }
+
+            // ---- WRA pre-flight (read only, fail closed) -------------------------
+            if (!isCfd)
+            {
+                string wraId = ResolveWraAnalysisId(subject, subjectCompId, subjectId);
+                int check = CheckWraCfdReady(wraId);
+                if (check != 0)
+                {
+                    bool strict = !_o.NoSubmit && !_o.DiagGraph;
+                    if (strict)
+                    {
+                        EmitStage("subject", false, "WRA CFD pre-flight check failed for WRAAnalysis.Id=" + wraId);
+                        EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                        return ExitCodes.ConfigError;
+                    }
+                    _log.Line("WARNING WRA CFD pre-flight check failed for WRAAnalysis.Id=" + wraId
+                        + " (dry run mode: not blocking)");
+                }
+                else
+                {
+                    EmitStage("subject", true, "WRA CFD pre-flight check passed for WRAAnalysis.Id=" + wraId);
+                }
+            }
+
+            // ---- controller + dispatcher ------------------------------------------
+            object dispatcher = BuildDispatcher();
+            if (dispatcher == null) return ExitCodes.RuntimeError;
+
+            Type controllerType = Reflect.FindType(_types, isCfd ? "MUPDASController" : "WRAAnalysisController");
+            if (controllerType == null)
+            {
+                _log.Line("controller type not found: " + (isCfd ? "MUPDASController" : "WRAAnalysisController"));
+                EmitStage("register", false, "controller type missing");
+                EmitResult(false, ExitCodes.RuntimeError, "error", -1, -1, -1);
+                return ExitCodes.RuntimeError;
+            }
+
+            object controller = Reflect.New(controllerType, new object[] { container, hpc[0], hpc[1] });
+            if (controller is Exception)
+            {
+                _log.Line("controller construction failed: " + Reflect.Flatten((Exception)controller));
+                EmitStage("register", false, "controller construction failed");
+                EmitResult(false, ExitCodes.RuntimeError, "error", -1, -1, -1);
+                return ExitCodes.RuntimeError;
+            }
+
+            if (!RegisterController(dispatcher, controller, isCfd))
+            {
+                EmitStage("register", false, "RegisterController returned false");
+                EmitResult(false, ExitCodes.RuntimeError, "error", -1, -1, -1);
+                return ExitCodes.RuntimeError;
+            }
+            EmitStage("register", true, controllerType.FullName);
+
+            // ---- diagnostic graph ---------------------------------------------------
+            if (_o.DiagGraph)
+            {
+                EmitGraph(isCfd ? "cfd" : "wra", subjectId, GraphExtra(subject, isCfd));
+                _log.Line("diag mode: object graph dumped, no Add performed");
+                EmitResult(true, ExitCodes.Diag, "diag", -1, -1, -1);
+                return ExitCodes.Diag;
+            }
+
+            // ---- dry run --------------------------------------------------------------
+            if (_o.NoSubmit)
+            {
+                _log.Line("nosubmit mode: assembly chain verified, Add is NOT called");
+                EmitResult(true, ExitCodes.NoSubmit, "nosubmit", -1, -1, -1);
+                return ExitCodes.NoSubmit;
+            }
+
+            // ---- single Add -------------------------------------------------------------
+            object controllerResult = null;
+            List<string> addErrors = null;
+            MethodInfo addMethod = null;
+            try
+            {
+                Type dispatcherType = dispatcher.GetType();
+                MethodInfo[] adds = dispatcherType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                for (int i = 0; i < adds.Length; i++)
+                {
+                    if (adds[i].Name == "Add" && adds[i].GetParameters().Length == 4)
+                    {
+                        addMethod = adds[i];
+                        break;
+                    }
+                }
+                if (addMethod == null) throw new InvalidOperationException("dispatcher.Add(object, bool, bool, out errors) not found");
+
+                object[] addArgs = new object[] { subject, true, false, null };
+                _log.Line("calling dispatcher.Add(subject, hpc=true, ignoreMemory=false, out errors) - single call");
+                controllerResult = addMethod.Invoke(dispatcher, addArgs);
+                addErrors = addArgs[3] as List<string>;
+            }
+            catch (TargetInvocationException tie)
+            {
+                Exception inner = tie.InnerException ?? tie;
+                _log.Line("dispatcher.Add threw: " + Reflect.Flatten(inner));
+                EmitAdd("EXCEPTION", addErrors);
+                EmitResult(false, ExitCodes.AddThrew, "error", -1, -1, -1);
+                return ExitCodes.AddThrew;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("dispatcher.Add failed: " + Reflect.Flatten(ex));
+                EmitAdd("EXCEPTION", addErrors);
+                EmitResult(false, ExitCodes.AddThrew, "error", -1, -1, -1);
+                return ExitCodes.AddThrew;
+            }
+
+            if (controllerResult == null)
+            {
+                EmitAdd("NULL", addErrors);
+                _log.Line("dispatcher.Add returned null: no controller matched the object");
+                EmitResult(false, ExitCodes.AddReturnedNull, "error", -1, -1, -1);
+                return ExitCodes.AddReturnedNull;
+            }
+            EmitAdd("MTDComputationControllerObject", addErrors);
+
+            // ---- start ------------------------------------------------------------------
+            CtlState target = new CtlState();
+            target.Controller = controllerResult;
+            target.Scope = isCfd ? "cfd" : "wra";
+
+            CtlState elevation = null;
+            if (isCfd)
+            {
+                object elevationController = FindElevationParent(controllerResult);
+                if (elevationController != null)
+                {
+                    elevation = new CtlState();
+                    elevation.Controller = elevationController;
+                    elevation.Scope = "elevation";
+                    bool started = StartController(elevationController);
+                    EmitStart("elevation", started, Reflect.IntProp(elevationController, "HPCJobId"),
+                        "only the elevation parent is started; the CFD child is submitted by the framework");
+                }
+                else
+                {
+                    EmitStart("elevation", false, -1, "no elevation parent found in SafeParentsToList()");
+                    _log.Line("WARNING no elevation parent found; the CFD may have to be submitted standalone");
+                }
+            }
+            else
+            {
+                // A WRA synthesis has no elevation parent chain: start it directly.
+                bool started = StartController(controllerResult);
+                EmitStart("wra", started, Reflect.IntProp(controllerResult, "HPCJobId"), null);
+            }
+
+            // ---- keep alive ----------------------------------------------------------------
+            return KeepAlive(target, elevation);
+        }
+        // ------------------------------------------------------------------
+        // assembly pieces
+        // ------------------------------------------------------------------
+        // Note: an anonymous delegate is used on purpose. The delegate type of
+        // ServicePointManager.ServerCertificateValidationCallback does not live in
+        // the reference set that the legacy .NET 4.0 compiler exposes, so the
+        // parameter types cannot be named here.
+
+        private void LoadAssemblies()
+        {
+            try { AppDomain.CurrentDomain.SetData("APPBASE", _o.MupDir); } catch (Exception) { }
+
+            string[] files;
+            try { files = Directory.GetFiles(_o.MupDir, "*.dll"); }
+            catch (Exception ex)
+            {
+                _log.Line("cannot enumerate the MUP directory: " + Reflect.Flatten(ex));
+                return;
+            }
+
+            List<string> prefixes = new List<string>();
+            prefixes.Add("MTD");
+            prefixes.Add("MUP");
+            prefixes.Add("DAS");
+            prefixes.Add("MBA");
+            prefixes.Add("MeteodynTasks");
+
+            int loaded = 0;
+            int failed = 0;
+            for (int i = 0; i < files.Length; i++)
+            {
+                string fn = Path.GetFileName(files[i]);
+                bool wanted = false;
+                for (int p = 0; p < prefixes.Count; p++)
+                {
+                    if (fn.StartsWith(prefixes[p], StringComparison.OrdinalIgnoreCase)) { wanted = true; break; }
+                }
+                if (!wanted) continue;
+                try { Assembly.LoadFrom(files[i]); loaded++; }
+                catch (Exception) { failed++; }
+            }
+
+            // WRAAnalysisController.dll does not match any of the prefixes above
+            // but it carries WRAAnalysis.Controller.WRAAnalysisController.
+            string wraController = Path.Combine(_o.MupDir, "WRAAnalysisController.dll");
+            if (File.Exists(wraController))
+            {
+                try { Assembly.LoadFrom(wraController); loaded++; }
+                catch (Exception ex)
+                {
+                    failed++;
+                    _log.Line("failed to load WRAAnalysisController.dll: " + Reflect.Flatten(ex));
+                }
+            }
+            else
+            {
+                _log.Line("WRAAnalysisController.dll not found in " + _o.MupDir);
+            }
+
+            Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            for (int a = 0; a < assemblies.Length; a++)
+            {
+                Type[] types = null;
+                try { types = assemblies[a].GetTypes(); }
+                catch (ReflectionTypeLoadException ex) { types = ex.Types; }
+                catch (Exception) { continue; }
+                if (types == null) continue;
+                for (int t = 0; t < types.Length; t++)
+                {
+                    if (types[t] != null) _types.Add(types[t]);
+                }
+            }
+            _log.Line("assemblies loaded=" + loaded + " failed=" + failed + " types=" + _types.Count);
+        }
+
+        private object CreatePrincipal()
+        {
+            Type principalType = Reflect.FindType(_types, "MTDAuthPrincipal");
+            if (principalType == null)
+            {
+                _log.Line("MTDAuthPrincipal not found");
+                return null;
+            }
+            object principal = Reflect.New(principalType, new object[0]);
+            if (principal is Exception)
+            {
+                _log.Line("principal construction failed: " + Reflect.Flatten((Exception)principal));
+                return null;
+            }
+            try { Thread.CurrentPrincipal = principal as IPrincipal; }
+            catch (Exception ex) { _log.Line("cannot set Thread.CurrentPrincipal: " + ex.Message); }
+            return principal;
+        }
+
+        private object BuildSuite()
+        {
+            Type managerType = Reflect.FindType(_types, "ApplicationSuiteManager");
+            Type adapterType = Reflect.FindType(_types, "ApplicationSuiteAdapter");
+            if (managerType == null || adapterType == null)
+            {
+                _log.Line("ApplicationSuiteManager / ApplicationSuiteAdapter not found");
+                return null;
+            }
+            object suite = Reflect.New(adapterType, new object[] { _o.SettingsFile });
+            if (suite is Exception)
+            {
+                _log.Line("ApplicationSuiteAdapter failed for " + _o.SettingsFile + ": " + Reflect.Flatten((Exception)suite));
+                return null;
+            }
+            try
+            {
+                managerType.GetMethod("SetApplicationSuite").Invoke(null, new object[] { suite });
+            }
+            catch (TargetInvocationException tie)
+            {
+                _log.Line("SetApplicationSuite failed: " + Reflect.Flatten(tie.InnerException ?? tie));
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("SetApplicationSuite failed: " + Reflect.Flatten(ex));
+                return null;
+            }
+            return suite;
+        }
+
+        private object BuildProvider()
+        {
+            Type factoryType = Reflect.FindType(_types, "MUPDbProviderFactory");
+            Type connectionType = Reflect.FindType(_types, "MTDDbConnection");
+            if (factoryType == null || connectionType == null)
+            {
+                _log.Line("MUPDbProviderFactory / MTDDbConnection not found");
+                return null;
+            }
+            object factory = Reflect.New(factoryType, new object[0]);
+            if (factory is Exception)
+            {
+                _log.Line("provider factory construction failed: " + Reflect.Flatten((Exception)factory));
+                return null;
+            }
+            object connection = Reflect.New(connectionType, new object[] { _o.ConnectionString, "System.Data.SqlClient" });
+            if (connection is Exception)
+            {
+                _log.Line("MTDDbConnection failed: " + Reflect.Flatten((Exception)connection));
+                return null;
+            }
+            try
+            {
+                MethodInfo create = factoryType.GetMethod("CreateProvider");
+                object provider = create.Invoke(factory, new object[] { connection });
+                if (provider == null)
+                {
+                    _log.Line("CreateProvider returned null");
+                    return null;
+                }
+                _provider = provider;
+                return provider;
+            }
+            catch (TargetInvocationException tie)
+            {
+                _log.Line("CreateProvider failed: " + Reflect.Flatten(tie.InnerException ?? tie));
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("CreateProvider failed: " + Reflect.Flatten(ex));
+                return null;
+            }
+        }
+
+        private object BuildVault()
+        {
+            Type vaultType = Reflect.FindType(_types, "MTDRemoteFileVault");
+            if (vaultType == null)
+            {
+                _log.Line("MTDRemoteFileVault not found");
+                return null;
+            }
+            object vault = Reflect.New(vaultType, new object[] { new Uri(_o.VaultUri) });
+            if (vault is Exception)
+            {
+                _log.Line("MTDRemoteFileVault failed: " + Reflect.Flatten((Exception)vault));
+                return null;
+            }
+            return vault;
+        }
+
+        private object BuildContainer(object provider, object vault)
+        {
+            Type containerType = Reflect.FindType(_types, "MTDManagerContainer");
+            Type computationType = Reflect.FindType(_types, "MTDManagerComputationObjects");
+            Type filesType = Reflect.FindType(_types, "MTDManagerFiles");
+            if (containerType == null || computationType == null || filesType == null)
+            {
+                _log.Line("MTDManagerContainer / MTDManagerComputationObjects / MTDManagerFiles not found");
+                return null;
+            }
+            object container = Reflect.New(containerType, new object[] { provider });
+            if (container is Exception)
+            {
+                _log.Line("MTDManagerContainer failed: " + Reflect.Flatten((Exception)container));
+                return null;
+            }
+            object computationManager = Reflect.New(computationType, new object[] { provider });
+            if (computationManager is Exception)
+            {
+                _log.Line("MTDManagerComputationObjects failed: " + Reflect.Flatten((Exception)computationManager));
+                return null;
+            }
+            object filesManager = Reflect.New(filesType, new object[] { provider, vault, null });
+            if (filesManager is Exception)
+            {
+                _log.Line("MTDManagerFiles failed: " + Reflect.Flatten((Exception)filesManager));
+                return null;
+            }
+
+            try
+            {
+                MethodInfo add = null;
+                MethodInfo[] methods = containerType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    if (methods[i].Name != "Add") continue;
+                    ParameterInfo[] ps = methods[i].GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType.IsArray)
+                    {
+                        add = methods[i];
+                        break;
+                    }
+                }
+                if (add == null) throw new InvalidOperationException("MTDManagerContainer.Add(array) not found");
+                Type elementType = add.GetParameters()[0].ParameterType.GetElementType();
+                // The manager array MUST be a strongly typed IMTDManagerBase[].
+                Array managers = Array.CreateInstance(elementType, 2);
+                managers.SetValue(computationManager, 0);
+                managers.SetValue(filesManager, 1);
+                add.Invoke(container, new object[] { managers });
+            }
+            catch (TargetInvocationException tie)
+            {
+                _log.Line("MTDManagerContainer.Add failed: " + Reflect.Flatten(tie.InnerException ?? tie));
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("MTDManagerContainer.Add failed: " + Reflect.Flatten(ex));
+                return null;
+            }
+            return container;
+        }
+
+        private object[] BuildHpc()
+        {
+            Type settingsType = Reflect.FindType(_types, "MUPConfigurationHPCSettings");
+            Type versionType = Reflect.FindType(_types, "HPCVersion");
+            Type apiModeType = Reflect.FindType(_types, "HPCAPIMode");
+            Type factoryType = Reflect.FindType(_types, "HPCJobProviderFactory");
+            if (settingsType == null || versionType == null || apiModeType == null || factoryType == null)
+            {
+                _log.Line("HPC types not found (MUPConfigurationHPCSettings / HPCVersion / HPCAPIMode / HPCJobProviderFactory)");
+                return null;
+            }
+
+            object version = ParseEnum(versionType, _o.HpcVersion);
+            if (version == null) return null;
+            object apiMode = ParseEnum(apiModeType, _o.HpcApiMode);
+            if (apiMode == null) return null;
+
+            object settings = Reflect.New(settingsType, new object[0]);
+            if (settings is Exception)
+            {
+                _log.Line("MUPConfigurationHPCSettings failed: " + Reflect.Flatten((Exception)settings));
+                return null;
+            }
+
+            try
+            {
+                SetIfPresent(settingsType, settings, "IsLocal", false);
+                SetIfPresent(settingsType, settings, "Url", _o.HpcUrl);
+                SetIfPresent(settingsType, settings, "WebSocketPort", 0);
+                SetIfPresent(settingsType, settings, "ExePath", "%MUPHPCRUNNERPATH%\\MUPHPCRunner.exe");
+                SetIfPresent(settingsType, settings, "JobTemplate", _o.HpcTemplate);
+                SetIfPresent(settingsType, settings, "Login", _o.HpcLogin);
+                // The Password property stores the encrypted form. SetPassword
+                // takes the plain text and encrypts it; assigning the property
+                // directly makes GetUserParam fail with a base64 error.
+                MethodInfo setPassword = settingsType.GetMethod("SetPassword", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string) }, null);
+                if (setPassword != null) setPassword.Invoke(settings, new object[] { _o.HpcPassword });
+                else SetIfPresent(settingsType, settings, "Password", _o.HpcPassword);
+                SetIfPresent(settingsType, settings, "Version", version);
+                SetIfPresent(settingsType, settings, "APIMode", apiMode);
+            }
+            catch (Exception ex)
+            {
+                _log.Line("cannot apply the HPC settings: " + Reflect.Flatten(ex));
+                return null;
+            }
+
+            object parameter = null;
+            try
+            {
+                parameter = settingsType.GetMethod("GetUserParam").Invoke(settings, null);
+            }
+            catch (TargetInvocationException tie)
+            {
+                _log.Line("GetUserParam failed: " + Reflect.Flatten(tie.InnerException ?? tie));
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("GetUserParam failed: " + Reflect.Flatten(ex));
+                return null;
+            }
+            if (parameter == null)
+            {
+                _log.Line("GetUserParam returned null");
+                return null;
+            }
+
+            object factory = Reflect.New(factoryType, new object[] { parameter });
+            if (factory is Exception)
+            {
+                _log.Line("HPCJobProviderFactory failed: " + Reflect.Flatten((Exception)factory));
+                return null;
+            }
+            return new object[] { parameter, factory };
+        }
+
+        private object ParseEnum(Type enumType, string name)
+        {
+            try
+            {
+                string[] names = Enum.GetNames(enumType);
+                for (int i = 0; i < names.Length; i++)
+                {
+                    if (String.Equals(names[i], name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Enum.Parse(enumType, names[i]);
+                    }
+                }
+                _log.Line("enum " + enumType.FullName + " has no member '" + name + "' (known: " + String.Join(", ", names) + ")");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("enum " + enumType.FullName + " parse failed: " + ex.Message);
+                return null;
+            }
+        }
+
+        private void SetIfPresent(Type type, object instance, string property, object value)
+        {
+            PropertyInfo p = type.GetProperty(property, BindingFlags.Public | BindingFlags.Instance);
+            if (p == null || !p.CanWrite) return;
+            p.SetValue(instance, value, null);
+        }
+
+        private bool RegisterLogin(object provider)
+        {
+            Type userType = Reflect.FindType(_types, "MUPUserObject");
+            Type identityType = Reflect.FindType(_types, "MTDUserAuthIdentity");
+            Type principalType = Reflect.FindType(_types, "MTDAuthPrincipal");
+            Type currentUserType = Reflect.FindType(_types, "MTDApplicationAuthenticatedUser");
+            if (userType == null || identityType == null || principalType == null)
+            {
+                _log.Line("identity types not found (MUPUserObject / MTDUserAuthIdentity / MTDAuthPrincipal)");
+                return false;
+            }
+
+            object user = null;
+            try
+            {
+                MethodInfo first = FirstOrDefaultMethod();
+                if (first == null) throw new InvalidOperationException("IMTDDataProvider.FirstOrDefault not found");
+                MethodInfo generic = first.MakeGenericMethod(new Type[] { userType });
+                ParameterExpression parameter = Expression.Parameter(userType, "x");
+                LambdaExpression predicate = Expression.Lambda(
+                    Expression.Equal(Expression.Property(parameter, "Login"), Expression.Constant(_o.Login, typeof(string))),
+                    new ParameterExpression[] { parameter });
+                user = generic.Invoke(provider, new object[] { predicate });
+            }
+            catch (TargetInvocationException tie)
+            {
+                _log.Line("user lookup failed: " + Reflect.Flatten(tie.InnerException ?? tie));
+                return false;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("user lookup failed: " + Reflect.Flatten(ex));
+                return false;
+            }
+            if (user == null)
+            {
+                _log.Line("user not found for login: " + _o.Login);
+                return false;
+            }
+
+            object identity = Reflect.New(identityType, new object[] { user });
+            if (identity is Exception)
+            {
+                _log.Line("identity construction failed: " + Reflect.Flatten((Exception)identity));
+                return false;
+            }
+            object principal = Reflect.New(principalType, new object[0]);
+            if (principal is Exception)
+            {
+                _log.Line("principal construction failed: " + Reflect.Flatten((Exception)principal));
+                return false;
+            }
+            try
+            {
+                principalType.GetMethod("RegisterIdentity").Invoke(principal, new object[] { identity });
+                Thread.CurrentPrincipal = principal as IPrincipal;
+            }
+            catch (TargetInvocationException tie)
+            {
+                _log.Line("RegisterIdentity failed: " + Reflect.Flatten(tie.InnerException ?? tie));
+                return false;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("RegisterIdentity failed: " + Reflect.Flatten(ex));
+                return false;
+            }
+
+            if (currentUserType != null)
+            {
+                try
+                {
+                    object current = currentUserType.GetMethod("GetCurrentUser").Invoke(null, null);
+                    if (current == null)
+                    {
+                        _log.Line("MTDApplicationAuthenticatedUser.GetCurrentUser() returned null");
+                        return false;
+                    }
+                    _log.Line("authenticated user: " + Reflect.GetProp(current, "Name"));
+                }
+                catch (Exception ex)
+                {
+                    _log.Line("GetCurrentUser check failed: " + Reflect.Flatten(ex));
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private object FetchCase(object provider)
+        {
+            Type caseType = Reflect.FindType(_types, "MTDCTSCaseObject");
+            if (caseType == null) return null;
+            try
+            {
+                MethodInfo first = FirstOrDefaultMethod();
+                if (first == null) return null;
+                MethodInfo generic = first.MakeGenericMethod(new Type[] { caseType });
+                ParameterExpression parameter = Expression.Parameter(caseType, "x");
+                LambdaExpression predicate = Expression.Lambda(
+                    Expression.Equal(Expression.Property(parameter, "Id"), Expression.Constant(_o.CaseId, typeof(string))),
+                    new ParameterExpression[] { parameter });
+                return generic.Invoke(provider, new object[] { predicate });
+            }
+            catch (Exception ex)
+            {
+                _log.Line("case lookup failed: " + Reflect.Flatten(ex));
+                return null;
+            }
+        }
+
+        private MethodInfo FirstOrDefaultMethod()
+        {
+            Type providerInterface = Reflect.FindType(_types, "IMTDDataProvider");
+            if (providerInterface == null) return null;
+            MethodInfo[] methods = providerInterface.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                if (methods[i].Name == "FirstOrDefault" && methods[i].IsGenericMethodDefinition) return methods[i];
+            }
+            return null;
+        }
+
+        private object ProviderFirstOrDefault(object provider, Type entityType, string id)
+        {
+            try
+            {
+                MethodInfo first = FirstOrDefaultMethod();
+                if (first == null) return null;
+                MethodInfo generic = first.MakeGenericMethod(new Type[] { entityType });
+                ParameterExpression parameter = Expression.Parameter(entityType, "x");
+                LambdaExpression predicate = Expression.Lambda(
+                    Expression.Equal(Expression.Property(parameter, "Id"), Expression.Constant(id, typeof(string))),
+                    new ParameterExpression[] { parameter });
+                return generic.Invoke(provider, new object[] { predicate });
+            }
+            catch (Exception ex)
+            {
+                _log.Line("provider lookup for " + entityType.Name + " failed: " + Reflect.Flatten(ex));
+                return null;
+            }
+        }
+
+        private object FindInCaseResults(Type entityType, string id)
+        {
+            if (_caseObj == null) return null;
+            List<object> items = Reflect.ToList(Reflect.GetProp(_caseObj, "Results"));
+            for (int i = 0; i < items.Count; i++)
+            {
+                object item = items[i];
+                if (item == null) continue;
+                if (!entityType.IsInstanceOfType(item)) continue;
+                object itemId = Reflect.GetProp(item, "Id");
+                if (itemId != null && String.Equals(itemId.ToString(), id, StringComparison.OrdinalIgnoreCase)) return item;
+            }
+            return null;
+        }
+        // ------------------------------------------------------------------
+        // subject resolution
+        // ------------------------------------------------------------------
+        private object ResolveCfdSubject(object provider, out string id, out string name, out string compId, out string origin)
+        {
+            id = "";
+            name = "";
+            compId = "";
+            origin = "";
+
+            Type cfdType = Reflect.FindType(_types, "DASCFDObject");
+            if (cfdType == null)
+            {
+                _log.Line("DASCFDObject not found");
+                return null;
+            }
+
+            object providerKnown = ProviderFirstOrDefault(provider, cfdType, _o.Subject);
+            object fromCase = FindInCaseResults(cfdType, _o.Subject);
+
+            object subject = fromCase;
+            origin = fromCase != null ? "case.Results" : (providerKnown != null ? "provider" : "none");
+
+            if (subject == null && providerKnown != null)
+            {
+                subject = providerKnown;
+                origin = "provider";
+            }
+            if (subject == null)
+            {
+                _log.Line("CFD object not found. subject=" + _o.Subject + " case=" + _o.CaseId);
+                return null;
+            }
+
+            // The DataContainer may only be copied from a provider known
+            // instance. It is never created here.
+            object container = Reflect.GetProp(subject, "DataContainer");
+            if (container == null && providerKnown != null)
+            {
+                object known = Reflect.GetProp(providerKnown, "DataContainer");
+                if (known != null)
+                {
+                    Reflect.SetProp(subject, "DataContainer", known);
+                    _log.Line("patched DataContainer on the CFD subject from the provider known instance");
+                }
+            }
+
+            // Safety net: the MUP preparation code walks every CFD of the case
+            // and dereferences their DataContainer. Fill the remaining NULL
+            // containers with the very same provider known instance.
+            if (providerKnown != null)
+            {
+                object known = Reflect.GetProp(providerKnown, "DataContainer");
+                if (known != null)
+                {
+                    int patched = 0;
+                    List<object> items = Reflect.ToList(Reflect.GetProp(_caseObj, "Results"));
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        object item = items[i];
+                        if (item == null || !cfdType.IsInstanceOfType(item)) continue;
+                        if (Reflect.GetProp(item, "DataContainer") == null)
+                        {
+                            if (Reflect.SetProp(item, "DataContainer", known)) patched++;
+                        }
+                    }
+                    if (patched > 0) _log.Line("patched DataContainer on " + patched + " additional CFD object(s) of the case");
+                }
+            }
+
+            Reflect.SetProp(subject, "IsLoaded", true);
+
+            id = String.Concat(Reflect.GetProp(subject, "Id"));
+            compId = id;
+            object n = Reflect.GetProp(subject, "Name");
+            name = n == null ? "" : n.ToString();
+            return subject;
+        }
+
+        private object ResolveWraSubject(object provider, out string id, out string name, out string compId,
+            out int synthesisNumber, out string origin, out string wraAnalysisId)
+        {
+            id = "";
+            name = "";
+            compId = "";
+            synthesisNumber = -1;
+            origin = "";
+            wraAnalysisId = "";
+
+            Type wraType = Reflect.FindType(_types, "MTDWRAAnalysisObject");
+            if (wraType == null)
+            {
+                _log.Line("MTDWRAAnalysisObject not found");
+                return null;
+            }
+
+            string lookupId = _o.Subject;
+            object providerKnown = ProviderFirstOrDefault(provider, wraType, lookupId);
+            object fromCase = FindInCaseResults(wraType, lookupId);
+
+            if (providerKnown == null && fromCase == null)
+            {
+                // The subject may be a WRAAnalysis.Id instead of the
+                // ComputationObject.Id. Resolve it with a read only query.
+                string[] resolved = ResolveWraBySql(lookupId);
+                if (resolved != null)
+                {
+                    lookupId = resolved[0];
+                    providerKnown = ProviderFirstOrDefault(provider, wraType, lookupId);
+                    fromCase = FindInCaseResults(wraType, lookupId);
+                    _log.Line("resolved the subject through the database: computationObjectId=" + resolved[1]);
+                }
+            }
+
+            if (providerKnown == null && fromCase == null)
+            {
+                _log.Line("WRA object not found. subject=" + _o.Subject + " case=" + _o.CaseId);
+                return null;
+            }
+
+            // The instance that lives in case.Results carries the loaded case
+            // as its parent, which is what WRAAnalysisController.Add needs
+            // (caseTopo). It has to be loaded through the provider first.
+            object subject = fromCase;
+            origin = "case.Results";
+            if (subject != null) LoadEntity(subject);
+
+            if (subject == null)
+            {
+                subject = providerKnown;
+                origin = "provider";
+            }
+
+            object container = Reflect.GetProp(subject, "DataContainer");
+            if (container == null && providerKnown != null)
+            {
+                object known = Reflect.GetProp(providerKnown, "DataContainer");
+                if (known != null)
+                {
+                    Reflect.SetProp(subject, "DataContainer", known);
+                    _log.Line("patched DataContainer on the WRA subject from the provider known instance");
+                }
+            }
+
+            Reflect.SetProp(subject, "IsLoaded", true);
+
+            id = String.Concat(Reflect.GetProp(subject, "Id"));
+            compId = id;
+            object n = Reflect.GetProp(subject, "Name");
+            name = n == null ? "" : n.ToString();
+            synthesisNumber = Reflect.IntProp(subject, "SynthesisNumber");
+
+            string[] sqlIds = ResolveWraBySql(id);
+            if (sqlIds != null) wraAnalysisId = sqlIds[1];
+
+            // Fail closed on the WRA preconditions that MUP itself relies on.
+            int allCfds = Reflect.CountOf(Reflect.GetProp(subject, "AllCfds"));
+            bool parametersOk = Reflect.GetProp(subject, "Parameters") != null;
+            int resultFiles = Reflect.CountOf(Reflect.GetProp(subject, "ResultsFiles"));
+            bool outputsOk = Reflect.GetProp(subject, "Outputs") != null;
+            if (allCfds <= 0)
+            {
+                _log.Line("WRA precondition failed: AllCfds is empty");
+                return null;
+            }
+            if (!parametersOk)
+            {
+                _log.Line("WRA precondition failed: Parameters is null");
+                return null;
+            }
+            if (!outputsOk)
+            {
+                _log.Line("WRA precondition failed: Outputs is null");
+                return null;
+            }
+            if (resultFiles > 0)
+            {
+                _log.Line("WRA precondition failed: ResultsFiles already holds " + resultFiles + " entry/entries (already computed?)");
+                return null;
+            }
+            return subject;
+        }
+
+        private void LoadEntity(object entity)
+        {
+            if (_provider == null || entity == null) return;
+            try
+            {
+                Type providerInterface = Reflect.FindType(_types, "IMTDDataProvider");
+                if (providerInterface == null) return;
+                MethodInfo[] methods = providerInterface.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo load = null;
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    if (methods[i].Name == "Load" && methods[i].IsGenericMethodDefinition) { load = methods[i]; break; }
+                }
+                if (load == null) return;
+                MethodInfo generic = load.MakeGenericMethod(new Type[] { entity.GetType() });
+                generic.Invoke(_provider, new object[] { entity });
+                _log.Line("loaded the entity graph through the provider (" + entity.GetType().Name + ")");
+            }
+            catch (Exception ex)
+            {
+                _log.Line("provider.Load failed: " + Reflect.Flatten(ex));
+            }
+        }
+
+        // Returns { computationObjectId, wraAnalysisId } or null.
+        private string[] ResolveWraBySql(string value)
+        {
+            if (String.IsNullOrEmpty(value)) return null;
+            const string sql = "SELECT TOP 1 Id, ComputationObject_Id FROM dbo.WRAAnalysis WHERE Id=@v OR ComputationObject_Id=@v";
+            try
+            {
+                using (SqlConnection connection = new SqlConnection(_o.ConnectionString))
+                {
+                    connection.Open();
+                    using (SqlCommand command = new SqlCommand(sql, connection))
+                    {
+                        command.Parameters.Add("@v", SqlDbType.NVarChar, 64);
+                        command.Parameters["@v"].Value = value;
+                        using (SqlDataReader reader = command.ExecuteReader())
+                        {
+                            if (!reader.Read()) return null;
+                            string wraId = reader.IsDBNull(0) ? null : reader.GetValue(0).ToString();
+                            string compId = reader.IsDBNull(1) ? null : reader.GetValue(1).ToString();
+                            if (wraId == null && compId == null) return null;
+                            return new string[] { compId == null ? "" : compId, wraId == null ? "" : wraId };
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Line("WRA id resolution query failed: " + Reflect.Flatten(ex));
+                return null;
+            }
+        }
+
+        private string ResolveWraAnalysisId(object subject, string compId, string subjectId)
+        {
+            string[] resolved = ResolveWraBySql(compId);
+            if (resolved != null && resolved[1].Length > 0) return resolved[1];
+            resolved = ResolveWraBySql(subjectId);
+            if (resolved != null && resolved[1].Length > 0) return resolved[1];
+            return "";
+        }
+
+        // ------------------------------------------------------------------
+        // WRA pre-flight check (read only)
+        // ------------------------------------------------------------------
+        private int CheckWraCfdReady(string wraAnalysisId)
+        {
+            if (String.IsNullOrEmpty(wraAnalysisId))
+            {
+                _log.Line("pre-flight check skipped: the WRAAnalysis.Id could not be resolved");
+                return -1;
+            }
+            const string sqlLinks = "SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id=@id";
+            const string sqlUnfinished =
+                "SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs r " +
+                "JOIN dbo.ComputationObject co ON co.Id=r.CFD_Id " +
+                "LEFT JOIN dbo.CFDOutputs o ON o.CFD_Id=co.CFD_Id " +
+                "WHERE r.WRAAnalysis_Id=@id " +
+                "AND (o.CFD_Id IS NULL OR o.ExecutionStatus<>2 OR o.ErrorCode IS NOT NULL)";
+
+            try
+            {
+                int links;
+                int unfinished;
+                using (SqlConnection connection = new SqlConnection(_o.ConnectionString))
+                {
+                    connection.Open();
+                    links = ScalarInt(connection, sqlLinks, wraAnalysisId);
+                    unfinished = ScalarInt(connection, sqlUnfinished, wraAnalysisId);
+                }
+                _log.Line("WRA pre-flight: WRAAnalysis.Id=" + wraAnalysisId + " linkedCfds=" + links + " unfinishedCfds=" + unfinished);
+                _ev.Emit("{\"event\":\"preflight\",\"kind\":\"wra\",\"wraAnalysisId\":" + Json.Str(wraAnalysisId)
+                    + ",\"linkedCfds\":" + Json.Num(links)
+                    + ",\"unfinishedCfds\":" + Json.Num(unfinished)
+                    + ",\"ok\":" + Json.Bool(links > 0 && unfinished == 0) + "}");
+                if (links <= 0)
+                {
+                    _log.Line("pre-flight failed: the synthesis has no linked CFD");
+                    return 1;
+                }
+                if (unfinished != 0)
+                {
+                    _log.Line("pre-flight failed: " + unfinished + " linked CFD(s) are not computed yet");
+                    return 2;
+                }
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("pre-flight check failed: " + Reflect.Flatten(ex));
+                _ev.Emit("{\"event\":\"preflight\",\"kind\":\"wra\",\"wraAnalysisId\":" + Json.Str(wraAnalysisId)
+                    + ",\"ok\":false,\"error\":" + Json.Str(ex.Message) + "}");
+                return -1;
+            }
+        }
+
+        private int ScalarInt(SqlConnection connection, string sql, string id)
+        {
+            using (SqlCommand command = new SqlCommand(sql, connection))
+            {
+                command.Parameters.Add("@id", SqlDbType.NVarChar, 64);
+                command.Parameters["@id"].Value = id;
+                object value = command.ExecuteScalar();
+                if (value == null || value == DBNull.Value) return 0;
+                return Convert.ToInt32(value, CultureInfo.InvariantCulture);
+            }
+        }
+        // ------------------------------------------------------------------
+        // controller helpers
+        // ------------------------------------------------------------------
+        private object BuildDispatcher()
+        {
+            Type dispatcherType = Reflect.FindType(_types, "MTDDispatcherController");
+            if (dispatcherType == null)
+            {
+                _log.Line("MTDDispatcherController not found");
+                return null;
+            }
+            object dispatcher = Reflect.New(dispatcherType, new object[] { TaskScheduler.Default, null });
+            if (dispatcher is Exception)
+            {
+                _log.Line("MTDDispatcherController failed: " + Reflect.Flatten((Exception)dispatcher));
+                return null;
+            }
+            return dispatcher;
+        }
+
+        private bool RegisterController(object dispatcher, object controller, bool isCfd)
+        {
+            Type computationType = Reflect.FindType(_types, "MTDComputationObject");
+            Type targetType = Reflect.FindType(_types, isCfd ? "DASCFDObject" : "MTDWRAAnalysisObject");
+            if (computationType == null || targetType == null)
+            {
+                _log.Line("controller registration types not found");
+                return false;
+            }
+            try
+            {
+                MethodInfo register = null;
+                MethodInfo[] methods = dispatcher.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    if (methods[i].Name == "RegisterController") { register = methods[i]; break; }
+                }
+                if (register == null) throw new InvalidOperationException("MTDDispatcherController.RegisterController not found");
+
+                // The condition must be exactly Func<MTDComputationObject, bool>.
+                ParameterExpression parameter = Expression.Parameter(computationType, "o");
+                Expression body = Expression.TypeIs(parameter, targetType);
+                LambdaExpression predicate = Expression.Lambda(body, new ParameterExpression[] { parameter });
+                object condition = predicate.Compile();
+
+                object result = register.Invoke(dispatcher, new object[] { controller, condition });
+                bool ok = result is bool && (bool)result;
+                _log.Line("RegisterController(" + controller.GetType().FullName + ", o is " + targetType.FullName + ") -> " + ok);
+                return ok;
+            }
+            catch (TargetInvocationException tie)
+            {
+                _log.Line("RegisterController failed: " + Reflect.Flatten(tie.InnerException ?? tie));
+                return false;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("RegisterController failed: " + Reflect.Flatten(ex));
+                return false;
+            }
+        }
+
+        private object FindElevationParent(object controller)
+        {
+            try
+            {
+                MethodInfo method = Reflect.FindMethod(controller, "SafeParentsToList");
+                if (method == null) return null;
+                object list = method.Invoke(controller, null);
+                List<object> parents = Reflect.ToList(list);
+                _log.Line("SafeParentsToList() returned " + parents.Count + " parent controller(s)");
+                object fallback = null;
+                for (int i = 0; i < parents.Count; i++)
+                {
+                    object parent = parents[i];
+                    if (parent == null) continue;
+                    if (fallback == null) fallback = parent;
+                    object computation = Reflect.GetProp(parent, "ComputationObject");
+                    string typeName = computation == null ? parent.GetType().Name : computation.GetType().Name;
+                    _log.Line("  parent[" + i + "] type=" + typeName + " status=" + Reflect.IntProp(parent, "Status")
+                        + " finalStatus=" + Reflect.IntProp(parent, "FinalStatus")
+                        + " hpcJobId=" + Reflect.IntProp(parent, "HPCJobId"));
+                    if (typeName.IndexOf("Elevation", StringComparison.OrdinalIgnoreCase) >= 0) return parent;
+                }
+                return fallback;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("SafeParentsToList failed: " + Reflect.Flatten(ex));
+                return null;
+            }
+        }
+
+        private bool StartController(object controller)
+        {
+            try
+            {
+                MethodInfo start = Reflect.FindMethod(controller, "Start");
+                if (start == null)
+                {
+                    _log.Line("the controller has no Start(bool, priority) method");
+                    return false;
+                }
+                ParameterInfo[] ps = start.GetParameters();
+                if (ps.Length != 2)
+                {
+                    _log.Line("unexpected Start signature with " + ps.Length + " parameter(s)");
+                    return false;
+                }
+                object priority = Enum.ToObject(ps[1].ParameterType, 0);
+                object result = start.Invoke(controller, new object[] { false, priority });
+                return result is bool && (bool)result;
+            }
+            catch (TargetInvocationException tie)
+            {
+                _log.Line("Start failed: " + Reflect.Flatten(tie.InnerException ?? tie));
+                return false;
+            }
+            catch (Exception ex)
+            {
+                _log.Line("Start failed: " + Reflect.Flatten(ex));
+                return false;
+            }
+        }
+
+        private int KeepAlive(CtlState target, CtlState elevation)
+        {
+            DateTime begin = DateTime.Now;
+            int timeoutSeconds = _o.TimeoutMinutes * 60;
+            bool timedOut = false;
+
+            while (true)
+            {
+                target.Refresh();
+                if (elevation != null) elevation.Refresh();
+
+                int elapsed = (int)(DateTime.Now - begin).TotalSeconds;
+                EmitPoll(elapsed, target);
+                if (elevation != null) EmitPoll(elapsed, elevation);
+
+                bool elevationDone = elevation == null || elevation.Terminal;
+                if (target.Terminal && (elevationDone || !target.Ok))
+                {
+                    _log.Line("terminal state reached after " + elapsed + "s: target status=" + target.Status
+                        + " finalStatus=" + target.FinalStatus + (target.Fallback ? " (status fallback)" : ""));
+                    break;
+                }
+
+                if (elapsed >= timeoutSeconds)
+                {
+                    timedOut = true;
+                    _log.Line("keep alive timed out after " + elapsed + "s");
+                    break;
+                }
+
+                Thread.Sleep(_o.PollSeconds * 1000);
+            }
+
+            int elapsedFinal = (int)(DateTime.Now - begin).TotalSeconds;
+            if (timedOut)
+            {
+                _log.Line("TIMEOUT: target status=" + target.Status + " finalStatus=" + target.FinalStatus
+                    + " hpcJobId=" + target.HpcJobId + " elapsedSec=" + elapsedFinal);
+                EmitResult(false, ExitCodes.Timeout, "timeout", target.Status, target.FinalStatus, target.HpcJobId);
+                return ExitCodes.Timeout;
+            }
+
+            if (target.Ok)
+            {
+                EmitResult(true, ExitCodes.Success, "success", target.Status, target.FinalStatus, target.HpcJobId);
+                return ExitCodes.Success;
+            }
+
+            _log.Line("TERMINAL FAILURE: target status=" + target.Status + " finalStatus=" + target.FinalStatus
+                + " hpcJobId=" + target.HpcJobId);
+            if (elevation != null)
+            {
+                _log.Line("elevation status=" + elevation.Status + " finalStatus=" + elevation.FinalStatus
+                    + " hpcJobId=" + elevation.HpcJobId);
+            }
+            EmitResult(false, ExitCodes.TerminalFailure, "terminal_failure", target.Status, target.FinalStatus, target.HpcJobId);
+            return ExitCodes.TerminalFailure;
+        }
+
+        private string GraphExtra(object subject, bool isCfd)
+        {
+            StringBuilder sb = new StringBuilder();
+            object parent = Reflect.GetProp(subject, "Parent");
+            sb.Append("\"parentId\":").Append(Json.Str(parent == null ? null : String.Concat(Reflect.GetProp(parent, "Id"))));
+            sb.Append(",\"parentType\":").Append(Json.Str(parent == null ? null : parent.GetType().FullName));
+            sb.Append(",\"parentIsLoaded\":").Append(Json.Bool(parent != null && IsTrue(Reflect.GetProp(parent, "IsLoaded"))));
+            sb.Append(",\"isLoaded\":").Append(Json.Bool(IsTrue(Reflect.GetProp(subject, "IsLoaded"))));
+            sb.Append(",\"dataContainerOk\":").Append(Json.Bool(Reflect.GetProp(subject, "DataContainer") != null));
+            if (isCfd)
+            {
+                sb.Append(",\"parametersOk\":").Append(Json.Bool(Reflect.GetProp(subject, "Parameters") != null));
+            }
+            else
+            {
+                sb.Append(",\"allCfds\":").Append(Json.Num(Reflect.CountOf(Reflect.GetProp(subject, "AllCfds"))));
+                sb.Append(",\"parametersOk\":").Append(Json.Bool(Reflect.GetProp(subject, "Parameters") != null));
+                sb.Append(",\"resultsFiles\":").Append(Json.Num(Reflect.CountOf(Reflect.GetProp(subject, "ResultsFiles"))));
+                sb.Append(",\"outputsOk\":").Append(Json.Bool(Reflect.GetProp(subject, "Outputs") != null));
+                sb.Append(",\"synthesisNumber\":").Append(Json.Num(Reflect.IntProp(subject, "SynthesisNumber")));
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsTrue(object value)
+        {
+            if (value == null) return false;
+            try { return Convert.ToBoolean(value, CultureInfo.InvariantCulture); }
+            catch (Exception) { return false; }
+        }
+    }
+
+    public static class Program
+    {
+        public static int Main(string[] args)
+        {
+            return new HostRunner().Run(args);
+        }
+    }
+}
