@@ -3,8 +3,9 @@
 
 定位
 ----
-  · 真正的装配/提交由 C# 宿主 ``tools/mup_host/bin/MupSendHost.exe``（并行开发中）
-    完成；本模块只做三件事：**只读预检 → 组装环境变量 → 拉起宿主并解析事件**。
+  · 真正的装配/提交由 C# 宿主 ``tools/mup_host/bin/MupSendHost.exe``（源码在
+    ``tools/mup_host/``，随仓库提交、用 ``build_host.bat`` 编译）完成；本模块只做
+    三件事：**只读预检 → 组装环境变量 → 拉起宿主并解析事件**。
   · 默认 ``--dry-run`` 只跑预检（全 SELECT、不调宿主）；``--nosubmit`` 调宿主但
     ``MUP_SEND_NOSUBMIT=1``（只装配/注册，不提交）；显式 ``--apply`` 才真发，
     不能由任何配置文件默认打开。
@@ -456,9 +457,12 @@ def _wra_subject_where(subject_token):
 def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                   timeout_seconds=mup_compute_wait.DEFAULT_TIMEOUT_SECONDS,
                   poll_seconds=mup_compute_wait.DEFAULT_POLL_SECONDS,
-                  allow_gaps=False):
+                  allow_gaps=False, wait_once=False):
     """综合发送前置：解析 case/subject → 六条只读检查 → WROutputs 恰 1 行 +
     apply 结果为空 → 等 CFD 算完（fail-closed）。
+
+    ``wait_once=True``：CFD 等待只做一次快照盘点、不轮询。dry-run/nosubmit
+    默认用它（不让只读检查卡住几小时）；apply 必须完整等待。
 
     返回 frame 同 ``cfd_preflight``，另含 ``cfdIds``（WRAAnalysis_CFDs 链接，
     即 ComputationObject.Id 身份，供等待器与 receipt）。
@@ -673,7 +677,8 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                                case_token=case_id, cfd_ids=cfd_ids,
                                timeout_seconds=float(timeout_seconds),
                                poll_seconds=float(poll_seconds),
-                               allow_gaps=bool(allow_gaps))
+                               allow_gaps=bool(allow_gaps),
+                               once=bool(wait_once))
             if waiter is not None:
                 try:
                     frame = waiter(**wait_kwargs)
@@ -687,8 +692,12 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                     frame = {"status": "error", "reason": "等待器异常: {}".format(exc)}
             status = str(frame.get("status") or "")
             passed = status in ("completed", "completed_with_gaps")
-            checks.append(_chk("cfd_wait", passed, status,
-                               "" if passed else str(frame.get("reason") or status)))
+            detail = "" if passed else str(frame.get("reason") or status)
+            if wait_once and not passed and status not in (
+                    "failed", "cancelled", "timeout", "error"):
+                detail = (detail + "；" if detail else "") + \
+                    "快照：dry-run/nosubmit 不等待；加 --wait-cfds 或 --apply 才轮询到全部完成"
+            checks.append(_chk("cfd_wait", passed, status, detail))
 
     ok = bool(checks) and all(c["ok"] for c in checks)
     return {"ok": ok, "checks": checks, "warnings": warnings,
@@ -788,6 +797,7 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
              query=None, waiter=None, host_cmd=None, host_exe=None,
              env_extra=None, timeout_min=DEFAULT_TIMEOUT_MIN,
              poll_seconds=DEFAULT_POLL_SECONDS, allow_gaps=False,
+             wait_cfds=None,
              process_grace_sec=PROCESS_GRACE_SECONDS, insecure_tls=False,
              mup_dir=None, settings=None, log_path=None, events_path=None):
     """完整发送流程：预检 →（模式允许且预检过）装配环境 → 拉起宿主 → receipt。
@@ -809,10 +819,14 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
     if kind == KIND_CFD:
         pre = cfd_preflight(query, db, case, subject, apply=apply_mode)
     else:
+        # dry-run/nosubmit 默认只快照盘点 CFD 状态，不阻塞；apply 必须完整等待。
+        wait_once = False if apply_mode else (
+            True if wait_cfds is None else not bool(wait_cfds))
         pre = wra_preflight(
             query, db, case, subject, apply=apply_mode, waiter=waiter,
             timeout_seconds=max(0.0, float(timeout_min)) * 60.0,
-            poll_seconds=poll_seconds, allow_gaps=allow_gaps)
+            poll_seconds=poll_seconds, allow_gaps=allow_gaps,
+            wait_once=wait_once)
     warnings.extend(pre["warnings"])
 
     host_exe = str(host_exe) if host_exe else default_host_exe()
@@ -995,6 +1009,9 @@ def _build_parser():
     _common(wra)
     wra.add_argument("--allow-gaps", action="store_true",
                      help="等 CFD 时接受结果族不齐（默认 False，fail-closed）")
+    wra.add_argument("--wait-cfds", action="store_true",
+                     help="dry-run/nosubmit 下也轮询到 CFD 全部算完（默认只快照盘点，"
+                          "不阻塞；--apply 始终完整等待）")
     return parser
 
 
@@ -1033,6 +1050,7 @@ def main(argv=None):
         args.kind, db=args.db, case=args.case, subject=args.subject,
         login=args.login, mode=args.mode, timeout_min=args.timeout_min,
         poll_seconds=args.poll_seconds, allow_gaps=bool(getattr(args, "allow_gaps", False)),
+        wait_cfds=True if getattr(args, "wait_cfds", False) else None,
         insecure_tls=bool(args.insecure_tls),
         host_exe=args.host_exe, log_path=args.log)
     _print_report(receipt, bool(args.json))
@@ -1042,7 +1060,9 @@ def main(argv=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
                         encoding="utf-8")
-        print("receipt 已写入: {}".format(path))
+        # --json 模式 stdout 必须是纯 JSON；落盘提示改走 stderr。
+        print("receipt 已写入: {}".format(path),
+              file=sys.stderr if args.json else sys.stdout)
     return receipt["exitCode"]
 
 

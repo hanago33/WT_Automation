@@ -578,6 +578,43 @@ class TestWraWait(unittest.TestCase):
         self.assertEqual(capture["timeout_seconds"], 120.0)
         self.assertEqual(capture["poll_seconds"], 7)
 
+    def test_dry_run_snapshots_cfd_state_without_blocking(self):
+        capture = {}
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_DRY_RUN,
+                           waiter=_fake_waiter("completed", capture))
+        self.assertTrue(capture["once"])
+        self.assertEqual(receipt["exitCode"], 0)
+
+    def test_nosubmit_snapshots_cfd_state_by_default(self):
+        capture = {}
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_NOSUBMIT,
+                           waiter=_fake_waiter("completed", capture),
+                           env_extra={"FAKE_EXIT": "5"})
+        self.assertTrue(capture["once"])
+        self.assertEqual(receipt["exitCode"], 5)
+
+    def test_apply_always_fully_waits(self):
+        capture = {}
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_APPLY,
+                           waiter=_fake_waiter("completed", capture))
+        self.assertFalse(capture["once"])
+
+    def test_wait_cfds_opt_in_for_non_apply(self):
+        capture = {}
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_DRY_RUN,
+                           waiter=_fake_waiter("completed", capture),
+                           wait_cfds=True)
+        self.assertFalse(capture["once"])
+        self.assertEqual(receipt["exitCode"], 0)
+
+    def test_dry_run_pending_cfd_fails_closed_with_snapshot_note(self):
+        receipt, db = _run(msh.KIND_WRA, _wra_rows(), mode=msh.MODE_DRY_RUN,
+                           waiter=_fake_waiter("pending"))
+        self.assertEqual(receipt["exitCode"], 2)
+        check = _check(receipt, "cfd_wait")
+        self.assertFalse(check["ok"])
+        self.assertIn("快照", check["detail"])
+
 
 # ---------------------------------------------------------------------------
 # 中文综合名解析（代码页无关）
@@ -751,16 +788,20 @@ class TestCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             receipt_path = Path(tmp) / "nested" / "receipt.json"
             buf = io.StringIO()
+            err = io.StringIO()
             with mock.patch.object(msh, "_default_query", db.query), \
                     mock.patch.dict(os.environ, HOST_ENV, clear=False), \
-                    contextlib.redirect_stdout(buf):
+                    contextlib.redirect_stdout(buf), \
+                    contextlib.redirect_stderr(err):
                 code = msh.main(["cfd", "--db", DB_NAME, "--case", CASE_ID,
                                  "--subject", COMP_ID, "--login", "admin",
                                  "--dry-run", "--json",
                                  "--receipt", str(receipt_path)])
             self.assertEqual(code, 0)
-            out = json.JSONDecoder().raw_decode(buf.getvalue())[0]
+            # --json 的 stdout 必须是纯 JSON（落盘提示已改走 stderr）。
+            out = json.loads(buf.getvalue())
             self.assertEqual(out["schema"], "mup-send-receipt/1")
+            self.assertIn("receipt 已写入", err.getvalue())
             self.assertTrue(out["preflight"]["ok"])
             saved = json.loads(receipt_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["exitCode"], 0)
