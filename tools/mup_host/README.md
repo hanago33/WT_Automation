@@ -134,6 +134,8 @@ build_host.bat
   `wraAnalysisId` / `allCfds` / `parametersOk` / `resultsFiles` / `outputsOk` /
   `dataContainerOk` / `isLoaded`；
 * `poll` 带 `terminal` / `statusFallback`；
+* `preflight` 事件（CFD）：`compId` / `cfdId` / `outputsRows` / `resultFiles` /
+  `alreadyHasResults` / `ok`；
 * `preflight` 事件（WRA）：`wraAnalysisId` / `linkedCfds` / `unfinishedCfds` / `ok`；
 * `graph` 事件（`MUP_SEND_DIAG=graph`）：对象图摘要。
 
@@ -150,7 +152,10 @@ build_host.bat
 3. `DataContainer` 只从 **provider-known 实例**复制，**绝不 new**；
    并对工况内其余 CFD 补同样的 NULL 容器（MUP 准备阶段会遍历它们）；
 4. 强制 `IsLoaded = true`；
-5. 注册 `MUP.Module.DAS.MUPDASController`，条件 `o is DASCFDObject`
+5. Add 之前做只读 SQL 预检：`ComputationObject.CFD_Id` 非空，
+   `CFDOutputs` 恰 1 行；非 NOSUBMIT/DIAG 时 `CFDResultFiles` 必须为 0
+   （红线 10d，宿主自己也守，不依赖调用方）；
+6. 注册 `MUP.Module.DAS.MUPDASController`，条件 `o is DASCFDObject`
    （用 `Expression.TypeIs` 构造 `Func<MTDComputationObject,bool>`，**不用 `o => true`**）；
 6. `dispatcher.Add(cfd, true, false, out errors)` **只调用一次**；
 7. 从返回的 controller 用 `SafeParentsToList()` 取高程父，**只** `Start(false, 0)` 高程父；
@@ -178,9 +183,18 @@ build_host.bat
 
 ---
 
-## 7. WRA 发送前的只读检查（fail-closed）
+## 7. 发送前的只读检查（fail-closed）
 
-宿主内用 `System.Data.SqlClient` 执行，**只 SELECT，不写库**：
+宿主内用 `System.Data.SqlClient` 执行，**只 SELECT，不写库**。
+
+### 7.1 CFD
+
+- `ComputationObject.CFD_Id` 必须非空；
+- `CFDOutputs` 恰 1 行（缺失会在后处理 NRE）；
+- 非 `NOSUBMIT` / `DIAG` 模式：`CFDResultFiles` 必须为 0（红线 10d）；
+- 查询失败 → `rc=2`，不 Add。
+
+### 7.2 综合（WRA）
 
 ```sql
 -- ① 关联 CFD 数必须 > 0
@@ -260,7 +274,9 @@ bin\MupSendHost.exe
   `OnElevationHPCIdReceived` 回调来提交 CFD 子对象；没有父对象时宿主不会去猜
   “standalone” 分支，而是 fail-closed 让调用方先检查对象图。
 * **红线**：不要对**已有结果**的 CFD 调用 `Add`（MUP 的准备阶段会清理结果文件）。
-  宿主不做这个判断，请由调用方保证。
+  宿主在非 NOSUBMIT/DIAG 模式下会自己查 `CFDResultFiles` 并以 `rc=2` 拒绝；
+  NOSUBMIT/DIAG 只读盘点时允许已有结果，并在 `preflight` 事件里标
+  `alreadyHasResults=true`。
 * **PostCFD 入口元素**（`dbo.Elements.IsFromPostCFD=1`）会让 WRA 走 PostCFD 分支
   （先算 PostCFD 再综合）。本宿主不额外处理该分支。
 * **HPC 口令**：宿主用 `MUPConfigurationHPCSettings.SetPassword` 加密后交给 MUP；

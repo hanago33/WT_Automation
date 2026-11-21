@@ -838,7 +838,8 @@ namespace MupSendHost
                 subject = ResolveCfdSubject(provider, out subjectId, out subjectName, out subjectCompId, out origin);
                 if (subject == null)
                 {
-                    EmitStage("subject", false, "CFD object not found for subject " + _o.Subject);
+                    EmitStage("subject", false,
+                        "CFD object not found or its read-only preconditions failed for subject " + _o.Subject);
                     EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
                     return ExitCodes.ConfigError;
                 }
@@ -1617,7 +1618,75 @@ namespace MupSendHost
             compId = id;
             object n = Reflect.GetProp(subject, "Name");
             name = n == null ? "" : n.ToString();
+
+            // Fail closed on the same CFD preconditions the Python layer checks.
+            // The host is also used directly (README section 8), so it must not
+            // rely on the caller for red line 10d.
+            if (!CheckCfdReady(subject, compId)) return null;
             return subject;
+        }
+
+        // Read-only CFD precondition check. Emits a preflight event for audit.
+        private bool CheckCfdReady(object subject, string compId)
+        {
+            string cfdId = null;
+            object v = Reflect.GetProp(subject, "CFD_Id");
+            if (v != null) cfdId = v.ToString();
+
+            int outputs = -1;
+            int files = -1;
+            bool ok = false;
+            string note = "";
+            try
+            {
+                using (SqlConnection connection = new SqlConnection(_o.ConnectionString))
+                {
+                    connection.Open();
+                    if (String.IsNullOrEmpty(cfdId))
+                    {
+                        cfdId = ScalarText(connection,
+                            "SELECT TOP 1 CONVERT(nvarchar(36), CFD_Id) FROM dbo.ComputationObject WHERE Id=@id",
+                            compId);
+                    }
+                    if (String.IsNullOrEmpty(cfdId))
+                    {
+                        note = "ComputationObject.CFD_Id is null";
+                    }
+                    else
+                    {
+                        outputs = ScalarInt(connection,
+                            "SELECT COUNT(*) FROM dbo.CFDOutputs WHERE CFD_Id=@id", cfdId);
+                        files = ScalarInt(connection,
+                            "SELECT COUNT(*) FROM dbo.CFDResultFiles WHERE CFDId=@id", cfdId);
+                        bool strict = !_o.NoSubmit && !_o.DiagGraph;
+                        ok = outputs == 1 && (!strict || files == 0);
+                        if (outputs != 1)
+                        {
+                            note = "CFDOutputs must have exactly 1 row (got " + outputs + ")";
+                        }
+                        else if (strict && files > 0)
+                        {
+                            note = "CFD already has " + files
+                                + " result file(s); refusing to re-send (red line 10d)";
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                note = "read-only preflight failed: " + Reflect.Flatten(ex);
+            }
+
+            _ev.Emit("{\"event\":\"preflight\",\"kind\":\"cfd\",\"compId\":" + Json.Str(compId)
+                + ",\"cfdId\":" + Json.Str(cfdId)
+                + ",\"outputsRows\":" + Json.Num(outputs)
+                + ",\"resultFiles\":" + Json.Num(files)
+                + ",\"alreadyHasResults\":" + Json.Bool(files > 0)
+                + ",\"ok\":" + Json.Bool(ok) + "}");
+            _log.Line("CFD pre-flight: compId=" + compId + " cfdId=" + cfdId
+                + " outputsRows=" + outputs + " resultFiles=" + files + " ok=" + ok);
+            if (!ok) _log.Line("CFD precondition failed: " + note);
+            return ok;
         }
 
         private object ResolveWraSubject(object provider, out string id, out string name, out string compId,
@@ -1852,6 +1921,18 @@ namespace MupSendHost
                 object value = command.ExecuteScalar();
                 if (value == null || value == DBNull.Value) return 0;
                 return Convert.ToInt32(value, CultureInfo.InvariantCulture);
+            }
+        }
+
+        private string ScalarText(SqlConnection connection, string sql, string id)
+        {
+            using (SqlCommand command = new SqlCommand(sql, connection))
+            {
+                command.Parameters.Add("@id", SqlDbType.NVarChar, 64);
+                command.Parameters["@id"].Value = id;
+                object value = command.ExecuteScalar();
+                if (value == null || value == DBNull.Value) return null;
+                return value.ToString();
             }
         }
         // ------------------------------------------------------------------
