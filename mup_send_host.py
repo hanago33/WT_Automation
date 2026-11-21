@@ -136,7 +136,8 @@ DISC_CFD_OBJECT = mup_compute_wait.DISC_CFD_OBJECT
 DISC_CURTAILMENT = "MTDCurtailmentConstraint"
 
 _RE_PASSWORD = re.compile(r"(?i)\b(password|pwd)\s*=\s*[^;\n]+")
-_RE_URI_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s:]+:[^@\s\n]+@")
+# 任意 userinfo（带不带内嵌口令都算）：与 C# 宿主 Redact.UserInfoRx 同口径。
+_RE_URI_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s]+@")
 # 字面量口令替换的最小长度：更短的口令全串替换会误伤普通文本，只能依赖
 # Password=/userinfo 形态规则兜底。
 _MIN_SECRET_LITERAL = 4
@@ -157,7 +158,7 @@ def redact_text(text, secrets=()):
     """
     out = str(text or "")
     out = _RE_PASSWORD.sub(lambda m: m.group(1) + "=" + REDACTED, out)
-    out = _RE_URI_USERINFO.sub(lambda m: m.group(1) + REDACTED + ":" + REDACTED + "@", out)
+    out = _RE_URI_USERINFO.sub(lambda m: m.group(1) + REDACTED + "@", out)
     for secret in secrets or ():
         if secret and len(str(secret)) >= _MIN_SECRET_LITERAL:
             out = out.replace(str(secret), REDACTED)
@@ -839,7 +840,8 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
         "db": db,
         "case": pre["case"],
         "subject": pre["subject"],
-        "preflight": {"ok": pre["ok"], "checks": pre["checks"]},
+        "preflight": {"ok": pre["ok"], "checks": pre["checks"],
+                      "alreadyHasResults": pre.get("alreadyHasResults")},
         "host": {"exe": host_exe, "logPath": None, "eventsPath": None,
                  "startedAt": None, "endedAt": None, "elapsedSec": None},
         "jobs": {"elevation": None, "target": None},

@@ -273,8 +273,7 @@ class TestReceiptAndRedaction(unittest.TestCase):
         self.assertNotIn(SECRET, dump)
         self.assertNotIn("alice:fake-vault-pw-1vqrs8ky", dump)
         self.assertIn("token {} used".format(msh.REDACTED), dump)
-        self.assertIn("https://{}:{}@vault.example.com/air".format(
-            msh.REDACTED, msh.REDACTED), dump)
+        self.assertIn("https://{}@vault.example.com/air".format(msh.REDACTED), dump)
 
     def test_redact_text_patterns(self):
         conn = "Server=s;Database=d;User ID=u;Password=abc123!;Other=1"
@@ -283,7 +282,10 @@ class TestReceiptAndRedaction(unittest.TestCase):
                              msh.REDACTED))
         self.assertEqual(
             msh.redact_text("https://alice:fake-vault-pw-1vqrs8ky@vault.example.com/air"),
-            "https://{}:{}@vault.example.com/air".format(msh.REDACTED, msh.REDACTED))
+            "https://{}@vault.example.com/air".format(msh.REDACTED))
+        # 无内嵌口令的 userinfo 也要脱（与 C# Redact.UserInfoRx 同口径）。
+        self.assertEqual(msh.redact_text("ftp://user@host:21"),
+                         "ftp://{}@host:21".format(msh.REDACTED))
         self.assertEqual(msh.redact_text("token SuperSecret99 here",
                                          secrets=("SuperSecret99",)),
                          "token {} here".format(msh.REDACTED))
@@ -295,7 +297,7 @@ class TestReceiptAndRedaction(unittest.TestCase):
                  "c": {"d": "pwd=zz"}}
         out = msh.redact_value(value, secrets=())
         self.assertEqual(out["a"], "Password={}".format(msh.REDACTED))
-        self.assertEqual(out["b"][0], "https://{}:{}@h".format(msh.REDACTED, msh.REDACTED))
+        self.assertEqual(out["b"][0], "https://{}@h".format(msh.REDACTED))
         self.assertEqual(out["b"][1], 3)
         self.assertIsNone(out["b"][2])
         self.assertEqual(out["c"]["d"], "pwd={}".format(msh.REDACTED))
@@ -398,8 +400,7 @@ class TestCfdPreflight(unittest.TestCase):
         self.assertTrue(receipt["preflight"]["ok"])
         self.assertEqual(_check(receipt, "cfd_datacontainer")["value"], CFD_SUB_ID)
         self.assertEqual(_check(receipt, "cfd_result_files")["value"], "0")
-        self.assertFalse(receipt["alreadyHasResults"] if "alreadyHasResults" in receipt
-                         else False)
+        self.assertFalse(receipt["preflight"]["alreadyHasResults"])
         self.assertEqual(receipt["subject"]["direction"], 45)
         # 预检 SQL 全是 SELECT（FakeDB 自身会拒绝写语句）。
         # 回归（2026-11-22 真库实测）：dbo.ComputationObject 没有 Name 列，
@@ -410,6 +411,15 @@ class TestCfdPreflight(unittest.TestCase):
         self.assertEqual(len(subject_sqls), 1)
         self.assertNotIn("co.Name", subject_sqls[0])
         self.assertIn("cfd.Description", subject_sqls[0])
+
+    def test_dry_run_reports_already_has_results(self):
+        # receipt.preflight.alreadyHasResults 是机器可判定字段（手册 §0 口径）。
+        receipt, db = _run(msh.KIND_CFD,
+                           _cfd_rows({"FROM dbo.CFDOutputs": [["1", "9"]]}),
+                           mode=msh.MODE_DRY_RUN)
+        self.assertTrue(receipt["preflight"]["ok"])
+        self.assertTrue(receipt["preflight"]["alreadyHasResults"])
+        self.assertEqual(_check(receipt, "cfd_result_files")["value"], "9")
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +523,7 @@ class TestWraPreflightFailures(unittest.TestCase):
         check = _check(receipt, "synthesis_results_empty")
         self.assertFalse(check["ok"])
         self.assertIn("ExecutionStatus=2", check["detail"])
+        self.assertTrue(receipt["preflight"]["alreadyHasResults"])
 
     def test_subject_multi_match_fails(self):
         receipt, _ = _run(msh.KIND_WRA, _wra_rows(
@@ -546,6 +557,7 @@ class TestWraWait(unittest.TestCase):
         self.assertEqual(receipt["exitCode"], 0)
         self.assertEqual(receipt["reason"], "success")
         self.assertTrue(receipt["ok"])
+        self.assertFalse(receipt["preflight"]["alreadyHasResults"])
         # 传给等待器的 cfd_ids = WRAAnalysis_CFDs 链接（ComputationObject.Id）。
         self.assertEqual(capture["cfd_ids"], [COMP_ID])
         self.assertEqual(capture["kind"], "cfd")

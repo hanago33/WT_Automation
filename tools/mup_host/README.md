@@ -210,7 +210,9 @@ WHERE r.WRAAnalysis_Id=@id
 
 `@id` 用 **`WRAAnalysis.Id`**（不是 comp id）。任何一条不满足 → `rc=2`，不 Add。
 `MUP_SEND_NOSUBMIT=1` / `MUP_SEND_DIAG=graph` 是干跑模式：检查结果照常输出为
-`preflight` 事件，但不阻断（不发送就没有风险）。
+`preflight` 事件，但不阻断（不发送就没有风险）。同样的干跑口径也适用于
+`ResolveWraSubject` 的 `ResultsFiles>0` 检查：已算过的综合在 NOSUBMIT/DIAG 下
+只写 warning，不再拒绝装配演练；严格发送仍会 fail-closed。
 
 ---
 
@@ -273,6 +275,8 @@ bin\MupSendHost.exe
 * **没有高程父的 CFD 会被拒绝**（`rc=2`）。已核实的发送流程依赖高程父的
   `OnElevationHPCIdReceived` 回调来提交 CFD 子对象；没有父对象时宿主不会去猜
   “standalone” 分支，而是 fail-closed 让调用方先检查对象图。
+  父链里没有类型名含 `Elevation` 的控制器时，只有**恰好 1 个父**才会被当作
+  高程候选（日志会说明）；0 个或多个父一律 `rc=2`，不在多父里猜测。
 * **红线**：不要对**已有结果**的 CFD 调用 `Add`（MUP 的准备阶段会清理结果文件）。
   宿主在非 NOSUBMIT/DIAG 模式下会自己查 `CFDResultFiles` 并以 `rc=2` 拒绝；
   NOSUBMIT/DIAG 只读盘点时允许已有结果，并在 `preflight` 事件里标

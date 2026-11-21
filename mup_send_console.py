@@ -531,7 +531,7 @@ class MupSendConsole(object):
                 messagebox.showwarning("receipt 未保存", str(exc), parent=self.root)
         self._write_text("\n".join(lines) + "\n")
 
-        self.status_var.set("状态：{}（exitCode={}）".format(
+        self.status_var.set("状态：{} ｜ exitCode={}".format(
             result_status_text(receipt, request.get("mode")),
             receipt.get("exitCode") if isinstance(receipt, dict) else "?"))
         log_path = ((receipt.get("host") or {}).get("logPath")

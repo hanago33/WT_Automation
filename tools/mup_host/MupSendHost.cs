@@ -168,6 +168,10 @@ namespace MupSendHost
             }
         }
 
+        // True only when the requested JSONL file was really opened. The caller
+        // logs an explicit ERROR otherwise (stdout still carries every event).
+        public bool FileAvailable { get { return _file != null; } }
+
         public void Emit(string json)
         {
             string line = "EVT " + json;
@@ -519,6 +523,12 @@ namespace MupSendHost
             string logPath = Env.Get("MUP_SEND_LOG");
             _ev = new EventWriter(eventsPath);
             _log = new HostLog(logPath);
+            if (!String.IsNullOrEmpty(eventsPath) && !_ev.FileAvailable)
+            {
+                // stdout still carries every EVT line; make the loss visible in
+                // the human log instead of silently downgrading.
+                _log.Line("ERROR cannot open the events file: " + eventsPath);
+            }
 
             List<string> problems = new List<string>();
             _o = new HostOptions();
@@ -1787,8 +1797,16 @@ namespace MupSendHost
             }
             if (resultFiles > 0)
             {
-                _log.Line("WRA precondition failed: ResultsFiles already holds " + resultFiles + " entry/entries (already computed?)");
-                return null;
+                bool strict = !_o.NoSubmit && !_o.DiagGraph;
+                if (strict)
+                {
+                    _log.Line("WRA precondition failed: ResultsFiles already holds " + resultFiles + " entry/entries (already computed?)");
+                    return null;
+                }
+                // Same dry-run semantics as the CFD path: report it in the
+                // subject event, but do not block a read-only assembly probe.
+                _log.Line("WARNING WRA already has " + resultFiles
+                    + " result file(s) (NOSUBMIT/DIAG: not blocking)");
             }
             return subject;
         }
@@ -2007,10 +2025,12 @@ namespace MupSendHost
                 List<object> parents = Reflect.ToList(list);
                 _log.Line("SafeParentsToList() returned " + parents.Count + " parent controller(s)");
                 object fallback = null;
+                int usable = 0;
                 for (int i = 0; i < parents.Count; i++)
                 {
                     object parent = parents[i];
                     if (parent == null) continue;
+                    usable++;
                     if (fallback == null) fallback = parent;
                     object computation = Reflect.GetProp(parent, "ComputationObject");
                     string typeName = computation == null ? parent.GetType().Name : computation.GetType().Name;
@@ -2019,7 +2039,20 @@ namespace MupSendHost
                         + " hpcJobId=" + Reflect.IntProp(parent, "HPCJobId"));
                     if (typeName.IndexOf("Elevation", StringComparison.OrdinalIgnoreCase) >= 0) return parent;
                 }
-                return fallback;
+                // No type name says "Elevation". Guessing among several parents
+                // could start the wrong computation, so only accept the
+                // unambiguous single-parent case; otherwise fail closed.
+                if (fallback != null && usable == 1)
+                {
+                    _log.Line("no parent type name contains 'Elevation'; using the single parent as the elevation candidate");
+                    return fallback;
+                }
+                if (fallback != null)
+                {
+                    _log.Line("no parent type name contains 'Elevation' and there are "
+                        + usable + " parents; refusing to guess which one submits the CFD");
+                }
+                return null;
             }
             catch (Exception ex)
             {
