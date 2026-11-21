@@ -755,6 +755,23 @@ namespace MupSendHost
         {
             bool isCfd = _o.Kind == "cfd";
 
+            // The intranet cluster (HPC 2019 / Microsoft API mode) needs TLS 1.2.
+            // The .NET 4.0 default may only offer TLS 1.0, which makes the job POST
+            // fail with "could not create SSL/TLS secure channel". The numeric
+            // values keep this compilable against the legacy reference assemblies.
+            try
+            {
+                ServicePointManager.SecurityProtocol =
+                    SecurityProtocolType.Tls
+                    | (SecurityProtocolType)768   // Tls11
+                    | (SecurityProtocolType)3072; // Tls12
+                _log.Line("TLS protocols enabled: TLS 1.0 / 1.1 / 1.2");
+            }
+            catch (Exception ex)
+            {
+                _log.Line("cannot extend the TLS protocol set: " + ex.Message);
+            }
+
             if (_o.InsecureTls)
             {
                 _log.Line("WARNING MUP_SEND_INSECURE_TLS=1: self signed certificates are accepted. Never use this against a production cluster.");

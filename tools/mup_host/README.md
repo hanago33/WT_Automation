@@ -269,7 +269,11 @@ bin\MupSendHost.exe
   宿主显式加载它；缺它就没有 `WRAAnalysis.Controller.WRAAnalysisController`。
 * `MTDManagerContainer.Add` 必须传强类型 `IMTDManagerBase[]`，宿主用
   `Array.CreateInstance(elementType, 2)` 构造。
-* 自签证书：`MUP_SEND_INSECURE_TLS=1` 才会放开校验，默认关闭。
+* **TLS**：宿主启动时把 `ServicePointManager.SecurityProtocol` 设为
+  TLS 1.0 / 1.1 / 1.2（用数值枚举，兼容 .NET 4.0 参考程序集）。内网 HPC 2019
+  的作业 POST 通常要求 TLS 1.2；不设会出现 `could not create SSL/TLS secure channel`。
+* 自签证书：`MUP_SEND_INSECURE_TLS=1` 才会放开校验，默认关闭；它只关闭证书校验，
+  不改变上面的 TLS 版本设置。
 * 本地/离线环境：`MUP_SEND_MUP_DIR` 指向的 MUP 安装目录必须存在且包含
   `PROD_MUPSmartClient.ini`；套件适配器构造失败时宿主以 `rc=1` 退出并在日志里给出精确原因。
 
