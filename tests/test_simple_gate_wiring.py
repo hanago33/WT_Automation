@@ -776,6 +776,121 @@ def test_db_face_user_stop_propagates_cancellation(monkeypatch):
         WT_Launcher.LauncherApp._simple_gate_wait_section_impl(app, "cfd", ctx)
 
 
+class _NarrowingWaitModule(object):
+    """库面 CFD 收窄替身：list_case_cfd_ids 给预置集合，wait 记录入参。"""
+
+    def __init__(self, current_ids):
+        self.current_ids = list(current_ids)
+        self.calls = []
+
+    def module(self):
+        outer = self
+
+        class _Waiter(object):
+            def __init__(self, **kwargs):
+                pass
+
+            def wait(self, **kwargs):
+                outer.calls.append(kwargs)
+                return {
+                    "ok": True, "kind": "cfd", "status": "completed",
+                    "reason": "CFD：全部完成 1/1（1s）", "caseId": _CASE_GUID,
+                    "counts": {"total": 1, "done": 1}, "targets": [],
+                }
+
+        import types
+        return types.SimpleNamespace(
+            ComputeWaiter=_Waiter, KIND_CFD="cfd", KIND_SYNTHESIS="synthesis",
+            WaitInputError=ValueError,
+            list_case_cfd_ids=lambda db, token: list(outer.current_ids))
+
+
+def test_db_face_cfd_waits_only_objects_created_this_run(monkeypatch):
+    """审计 U3：发送前基线之外的新 CFD 才进等待集合，历史对象不再拖门。"""
+    app = _make_app("cfd", None)
+    app.simple_gate_db_var = _GateVar(True)
+    old_id = "11111111-1111-1111-1111-111111111111"
+    new_id = "22222222-2222-2222-2222-222222222222"
+    module = _NarrowingWaitModule([old_id, new_id])
+    monkeypatch.setattr(WT_Launcher, "_compute_wait_module", module.module)
+    monkeypatch.setattr(WT_Launcher.mup_sql, "default_db_name", lambda: "MUPDB")
+    ctx = {"site": "DEMO", "case_prefix": _CASE_GUID, "build_error": "",
+           "cfd_ids_baseline": [old_id]}
+
+    ok, reason = WT_Launcher.LauncherApp._simple_gate_wait_section_impl(
+        app, "cfd", ctx)
+
+    assert ok, reason
+    assert module.calls[0]["cfd_ids"] == [new_id]
+
+
+def test_db_face_cfd_without_new_objects_fails_closed(monkeypatch):
+    """有基线但发送后没有新增 CFD → 不放行（不是「全都算完了」）。"""
+    app = _make_app("cfd", None)
+    app.simple_gate_db_var = _GateVar(True)
+    old_id = "11111111-1111-1111-1111-111111111111"
+    module = _NarrowingWaitModule([old_id])
+    monkeypatch.setattr(WT_Launcher, "_compute_wait_module", module.module)
+    monkeypatch.setattr(WT_Launcher.mup_sql, "default_db_name", lambda: "MUPDB")
+    ctx = {"site": "DEMO", "case_prefix": _CASE_GUID, "build_error": "",
+           "cfd_ids_baseline": [old_id]}
+
+    ok, reason = WT_Launcher.LauncherApp._simple_gate_wait_section_impl(
+        app, "cfd", ctx)
+
+    assert not ok
+    assert "未发现新的 CFD" in reason, reason
+    assert module.calls == []
+
+
+def test_db_face_synthesis_progress_uses_number_keys_and_expected_ns(monkeypatch):
+    """审计 U4：库面进度键 = 综合号，target 带 expectedNs（取消覆盖与 Vault 面一致）。"""
+    app = _make_app("comprehensive", None)
+    app.simple_gate_db_var = _GateVar(True)
+    app._simple_gate_cancelled_ns = [3]
+    app._simple_publish_gate_state = lambda *args, **kwargs: None
+    app._simple_resolve_expected_ns = lambda ctx: ([2, 3], "db-new", [2, 3], [], "")
+    captured = {}
+
+    class _Waiter(object):
+        def __init__(self, **kwargs):
+            pass
+
+        def wait(self, **kwargs):
+            captured.update(kwargs)
+            kwargs["on_event"]({
+                "kind": "synthesis", "status": "running", "reason": "综合运行中",
+                "caseId": _CASE_GUID, "counts": {"total": 2, "done": 1},
+                "targets": [
+                    {"id": "a1", "synthesisNumber": 2, "state": "done"},
+                    {"id": "a2", "synthesisNumber": 3, "state": "running"},
+                ],
+            })
+            return {"ok": True, "kind": "synthesis", "status": "completed",
+                    "reason": "综合：全部完成", "caseId": _CASE_GUID,
+                    "counts": {"total": 2, "done": 2}, "targets": []}
+
+    import types
+    module = types.SimpleNamespace(ComputeWaiter=_Waiter, KIND_CFD="cfd",
+                                   KIND_SYNTHESIS="synthesis",
+                                   WaitInputError=ValueError)
+    monkeypatch.setattr(WT_Launcher, "_compute_wait_module", lambda: module)
+    monkeypatch.setattr(WT_Launcher.mup_sql, "default_db_name", lambda: "MUPDB")
+    ctx = {"site": "DEMO", "case_prefix": _CASE_GUID, "build_error": ""}
+
+    ok, reason = WT_Launcher.LauncherApp._simple_gate_wait_section_impl(
+        app, "comprehensive", ctx)
+
+    assert ok, reason
+    assert captured["synthesis_numbers"] == [2, 3]
+    snapshot = app._simple_gate_progress_snapshot
+    assert snapshot["target"]["expectedNs"] == [2, 3]
+    assert snapshot["progress"]["states"] == {"2": "done", "3": "running"}
+    merged = app._simple_apply_cancel_states(snapshot)
+    assert merged["progress"]["states"]["3"] == "cancelled"
+    assert merged["progress"]["states"]["2"] == "done"
+
+
 def test_blank_gate_face_keeps_vault_path(monkeypatch):
     """未勾选/无界面变量：仍走 Vault 面（本次接线不改变默认行为）。"""
     app = _make_app("cfd", None)

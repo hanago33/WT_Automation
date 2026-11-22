@@ -3746,6 +3746,7 @@ class LauncherApp:
         except Exception as exc:  # noqa: BLE001 —— 展示面坏了不卡业务
             self._append_log("进度卡未启用：{}".format(exc), tag="warning")
         self._simple_started_at = None
+        self._simple_last_completed = None
         self._simple_update_profile_label()
         try:
             self.root.after(1000, self._poll_compute_progress)
@@ -7013,6 +7014,7 @@ class LauncherApp:
         self._simple_run_queue = list(keys)
         self._simple_run_index = 0
         self._simple_started_at = time.time()
+        self._simple_last_completed = None
         self._simple_run_next()
         return True
 
@@ -7032,6 +7034,7 @@ class LauncherApp:
         self._simple_run_queue = []
         self._simple_run_index = 0
         self._simple_started_at = None
+        self._simple_last_completed = None
         # 联动：多塔串行队列运行中时一并请求停止
         mast_active = bool(getattr(self, "_mast_queue_active", False))
         if mast_active:
@@ -7085,6 +7088,7 @@ class LauncherApp:
         if not getattr(self, "_simple_run_queue", None):
             return
         if self._simple_run_index >= len(self._simple_run_queue):
+            self._simple_last_completed = len(self._simple_run_queue)
             self._simple_run_queue = []
             self._simple_run_index = 0
             self._simple_started_at = None
@@ -7285,6 +7289,25 @@ class LauncherApp:
         except Exception:
             return {}
 
+    def _simple_gate_snapshot_case_cfds(self, ctx):
+        """发送前库面基线：Case 下已有 CFD 对象 Id 列表（库不可达 → None）。
+
+        库面 CFD 门发送后取差集，只等本轮新建的 CFD；基线缺失时门退回
+        「等 Case 下全部对象」的旧行为（不放宽也不新增拦阻）。
+        """
+        try:
+            wait_mod = _compute_wait_module()
+            import mup_sql
+            token = self._simple_gate_db_case_token(ctx)
+            if not token:
+                return None
+            return wait_mod.list_case_cfd_ids(mup_sql.default_db_name(), token)
+        except Exception as exc:  # noqa: BLE001 —— 基线不可得只降级
+            self._simple_gate_log(
+                "库面完成门：CFD 基线快照失败（{}），本次退回等 Case 下全部 CFD".format(exc),
+                "warning")
+            return None
+
     def _simple_read_param_rows(self, flow_path):
         """读取综合流程 paramTable（委托 export_s7_wiring → mup_vault_export）。"""
         try:
@@ -7433,6 +7456,7 @@ class LauncherApp:
             "baseline_synthesis_rows": None,
             "flow_path": flow_path,
             "bin_baseline": {},
+            "cfd_ids_baseline": None,
             "launch_wall": time.time(),
             "build_error": "",
         }
@@ -7444,6 +7468,10 @@ class LauncherApp:
                 ctx["site_label"] = ctx["site"]
             if key == "cfd":
                 ctx["bin_baseline"] = self._simple_gate_snapshot_bin()
+                if self._simple_gate_db_face_enabled():
+                    # 库面 CFD 门只等「本轮新建」的对象：发送前拍 Case 下 CFD Id 基线，
+                    # 发送后取差集（审计 U3；基线不可得时门退回等全部，不新增拦阻）。
+                    ctx["cfd_ids_baseline"] = self._simple_gate_snapshot_case_cfds(ctx)
             else:
                 # 先解析身份（产物前缀），再按该前缀查基线；顺序不能反。
                 if ctx["site"]:
@@ -7919,7 +7947,8 @@ class LauncherApp:
         """库面完成门：只读轮询 DB 状态，不依赖本地 Vault。
 
         判据 owner = `mup_compute_wait`（与 Vault 文件面不等价，见其模块 docstring）：
-          · CFD：Case 下 DASCFDObject 的 ExecutionStatus/ErrorCode + 9 族；
+          · CFD：**本轮新建** DASCFDObject 的 ExecutionStatus/ErrorCode + 9 族
+            （发送前拍 Id 基线、发送后取差集；基线不可得才退回等 Case 下全部）；
           · 综合：按 `_simple_resolve_expected_ns` 得到的综合号集合等待。
         综合门通过后**不做 Vault 直取**：内网客户端看不到服务器 Vault，
         直取必然失败；只放行到下一段，导出由 export_result 板块/可访问 Vault 的环境负责。
@@ -7941,23 +7970,80 @@ class LauncherApp:
                 "（内网主库测试请把 MUP_LOCALDB_NAME 指向实际计算库）".format(db),
                 "warning")
 
+        expected_ns = []
+        source = ""
+        cancelled = []
+        if key != "cfd":
+            try:
+                expected_ns, source, _created, cancelled, ns_error = (
+                    self._simple_resolve_expected_ns(ctx))
+            except Exception as exc:  # noqa: BLE001 —— 判定面异常一律 fail-closed
+                return False, "库面完成门异常：{}".format(exc)
+            if ns_error:
+                return False, ns_error
+            if not expected_ns:
+                return False, (
+                    "库面完成门：没有可等待的综合号（来源={}）；"
+                    "若发送未建卡请检查综合板块".format(source))
+            self._simple_gate_log(
+                "库面完成门：等待综合号 {}（来源={}；取消={}）".format(
+                    expected_ns, source, cancelled or "-"))
+
         def _on_event(frame):
             self._simple_gate_log("库面完成门[{}]：{}".format(
                 key, frame.get("reason") or ""))
             try:
+                target = {"casePrefix": frame.get("caseId") or token}
+                if key == "cfd":
+                    states = {
+                        str(t.get("id") or t.get("label")): t.get("state")
+                        for t in frame.get("targets") or []}
+                else:
+                    # 与 Vault 面共用键空间：键必须是综合号，取消覆盖
+                    # （`_simple_apply_cancel_states` 按 int(key) 匹配）才生效。
+                    target["expectedNs"] = [int(n) for n in expected_ns]
+                    states = {}
+                    for t in frame.get("targets") or []:
+                        number = t.get("synthesisNumber")
+                        label = (str(number) if number is not None
+                                 else str(t.get("id") or t.get("label") or ""))
+                        states[label] = t.get("state")
                 self._simple_gate_progress_snapshot = {
                     "stage": key,
                     "status": frame.get("status"),
-                    "target": {"casePrefix": frame.get("caseId") or token},
-                    "progress": {"states": {
-                        str(t.get("id") or t.get("label")): t.get("state")
-                        for t in frame.get("targets") or []}},
+                    "target": target,
+                    "progress": {"states": states},
                     "evidence": {"db": db, "counts": frame.get("counts"),
                                  "targets": frame.get("targets")},
                 }
                 self._simple_publish_gate_state("waiting", key, ctx)
             except Exception:  # noqa: BLE001 —— 观察面失败不改变判定
                 pass
+
+        # 审计 U3：只等「本轮新建」的 CFD，而不是 Case 下全部 CFD 对象。
+        # 基线由发送前 `_simple_gate_build_context` 拍摄；拍不到 → 退回旧行为。
+        cfd_ids = None
+        if key == "cfd":
+            baseline = ctx.get("cfd_ids_baseline")
+            if isinstance(baseline, (list, tuple, set)):
+                try:
+                    current = wait_mod.list_case_cfd_ids(db, token)
+                except Exception as exc:  # noqa: BLE001 —— 拿不到本轮目标就不能放行
+                    return False, "库面完成门：读取本轮新建 CFD 失败：{}".format(exc)
+                known = {str(x) for x in baseline}
+                cfd_ids = [x for x in current if str(x) not in known]
+                if not cfd_ids:
+                    return False, (
+                        "库面完成门：发送后未发现新的 CFD 对象（基线 {} 个）；"
+                        "创建/发送可能未发生".format(len(known)))
+                self._simple_gate_log(
+                    "库面完成门：发送前基线 {} 个 CFD，发送后新增 {} 个，"
+                    "本轮只等新增对象".format(len(known), len(cfd_ids)))
+            else:
+                self._simple_gate_log(
+                    "库面完成门：无发送前 CFD 基线（库不可达或旧流程），"
+                    "退回等 Case 下全部 CFD（历史 pending 对象会拖到超时）",
+                    "warning")
 
         poll_seconds = float(getattr(wait_mod, "DEFAULT_POLL_SECONDS", 30.0))
         self._simple_gate_log(
@@ -7968,20 +8054,10 @@ class LauncherApp:
             if key == "cfd":
                 frame = waiter.wait(
                     db=db, kind=wait_mod.KIND_CFD, case_token=token,
+                    cfd_ids=cfd_ids,
                     timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
                     on_event=_on_event)
             else:
-                expected_ns, source, _created, cancelled, ns_error = (
-                    self._simple_resolve_expected_ns(ctx))
-                if ns_error:
-                    return False, ns_error
-                if not expected_ns:
-                    return False, (
-                        "库面完成门：没有可等待的综合号（来源={}）；"
-                        "若发送未建卡请检查综合板块".format(source))
-                self._simple_gate_log(
-                    "库面完成门：等待综合号 {}（来源={}；取消={}）".format(
-                        expected_ns, source, cancelled or "-"))
                 frame = waiter.wait(
                     db=db, kind=wait_mod.KIND_SYNTHESIS, case_token=token,
                     synthesis_numbers=[int(n) for n in expected_ns],
@@ -10790,6 +10866,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._simple_run_queue = []
         self._simple_run_index = 0
         self._simple_started_at = None
+        self._simple_last_completed = None
         self.btn_simple_run.config(state=tk.NORMAL)
         self.btn_simple_stop.config(state=tk.DISABLED)
         if reason:
@@ -10962,6 +11039,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         running = bool(queue)
         index = int(getattr(self, "_simple_run_index", 0) or 0)
         total = len(queue)
+        # 队列刚跑完：保留一次「全部板块完成 100%」，下一批启动时清空。
+        if not running and int(getattr(self, "_simple_last_completed", 0) or 0) > 0:
+            total = int(self._simple_last_completed)
+            index = total
         title = ""
         if running and 1 <= index <= total:
             key = queue[index - 1]

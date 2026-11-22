@@ -142,6 +142,28 @@ def resolve_case_id(query, db, token):
     return str(rows[0][0]).strip()
 
 
+def list_case_cfd_ids(db, case_token, query=None):
+    """只读列出 Case 下全部 CFD 对象 Id（`ComputationObject.Id`）。
+
+    用途：库面完成门在发送前拍基线、发送后取差集，只等**本轮新建**的 CFD，
+    避免 Case 里历史遗留的 pending/坏对象把门拖到超时（审计 U3）。
+    `query` 可注入（测试零真实库）；读库失败照常上抛，由调用方决定是否降级。
+    """
+    q = query if query is not None else _default_query
+    case_id = resolve_case_id(q, db, case_token)
+    rows = q(
+        db,
+        "SELECT co.Id FROM dbo.ComputationObject co "
+        "WHERE co.Parent_Id={} AND co.Discriminator={} "
+        "ORDER BY co.Id;".format(_lit(case_id), _lit(DISC_CFD_OBJECT)))
+    ids = []
+    for row in rows or ():
+        value = str(row[0]).strip() if row and row[0] is not None else ""
+        if value:
+            ids.append(value)
+    return ids
+
+
 def _cfd_targets(query, db, case_id, stability=None, cfd_ids=None):
     """Case 下 CFD 对象的库面状态（逐对象一行）。
 

@@ -44,16 +44,20 @@ SYN_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 class FakeDB(object):
     """按 SQL 形状路由的只读假库。行格式与 mup_weather_import._query_rows 一致（list[str]）。"""
 
-    def __init__(self, case_rows=None, cfd_rows=None, synthesis_rows=None):
+    def __init__(self, case_rows=None, cfd_rows=None, synthesis_rows=None,
+                 cfd_id_rows=None):
         self.case_rows = [[CASE_ID]] if case_rows is None else case_rows
         self.cfd_rows = [] if cfd_rows is None else cfd_rows
         self.synthesis_rows = [] if synthesis_rows is None else synthesis_rows
+        self.cfd_id_rows = [] if cfd_id_rows is None else cfd_id_rows
         self.sqls = []
 
     def query(self, db, sql):
         self.sqls.append(sql)
         if "dbo.Sites" in sql or "FROM dbo.Cases WHERE Id=" in sql:
             rows = self.case_rows
+        elif "SELECT co.Id FROM dbo.ComputationObject" in sql:
+            rows = self.cfd_id_rows
         elif "JOIN dbo.CFD cfd" in sql:
             rows = self.cfd_rows
         elif "FROM dbo.WRAAnalysis a" in sql:
@@ -173,6 +177,23 @@ class TestTargetResolution(unittest.TestCase):
     def test_blank_token_is_input_error(self):
         with self.assertRaises(cw.WaitInputError):
             cw.resolve_case_id(FakeDB().query, "DB", "   ")
+
+    def test_list_case_cfd_ids_is_case_and_discriminator_scoped(self):
+        """审计 U3 的基线接口：只列本 Case 的 DASCFDObject Id，空行剔除。"""
+        other = "99999999-9999-9999-9999-999999999999"
+        db = FakeDB(cfd_id_rows=[[CFD_ID], [""], [None], [other]])
+        ids = cw.list_case_cfd_ids("DB", CASE_ID, query=db.query)
+        self.assertEqual(ids, [CFD_ID, other])
+        sql = db.sqls[-1]
+        self.assertIn("co.Parent_Id=N'{}'".format(CASE_ID), sql)
+        self.assertIn("co.Discriminator=N'DASCFDObject'", sql)
+
+    def test_list_case_cfd_ids_read_failure_propagates(self):
+        """读库失败不得伪装成空集合（空集合会被当成「本轮无新增」）。"""
+        def _boom(_db, _sql):
+            raise RuntimeError("network down")
+        with self.assertRaises(RuntimeError):
+            cw.list_case_cfd_ids("DB", CASE_ID, query=_boom)
 
     def test_cfd_sql_matches_writer_link_scope(self):
         db = FakeDB(cfd_rows=[_cfd_row()])
