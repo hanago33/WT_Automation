@@ -3595,6 +3595,14 @@ class LauncherApp:
         )
         self.btn_task_monitor.pack(side=tk.RIGHT, padx=(4, 0))
 
+        self.btn_independent_tools = tk.Button(
+            toolbar_top, text="🧰 独立工具", command=self.open_independent_tools,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        )
+        self.btn_independent_tools.pack(side=tk.RIGHT, padx=(4, 0))
+
         # MUP 连接配置：数据库 / Vault / HPC 一处切换。
         # 与右边“测试连接”（测远程任务队列）区分开，这里管的是 MUP 自己那套连接。
         self.btn_mup_profile = tk.Button(
@@ -10817,6 +10825,34 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 fg=self.theme["warning_text"] if not supported else self.theme["muted"])
         except Exception:  # noqa: BLE001
             pass
+
+    def open_independent_tools(self):
+        """打开独立工具窗（气象/地形/机型录入 + 活站点综合结果导出）。
+
+        单例：重复点击只把已有窗口提到前面；窗口关闭后再次点击可重建。
+        工具窗自己读当前连接配置，切换配置后点它的「刷新配置」即可。
+        """
+        existing = getattr(self, "_independent_tools_window", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            import wt_independent_tools
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("独立工具窗", "模块不可用：{}".format(exc))
+            return
+        try:
+            window = tk.Toplevel(self.root)
+            wt_independent_tools.IndependentToolsApp(window)
+            self._independent_tools_window = window
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("独立工具窗", "打开失败：{}".format(exc))
 
     def open_mup_profile_dialog(self):
         try:

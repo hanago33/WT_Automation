@@ -233,20 +233,59 @@ _PROFILE_VAULT_KEYS = ("vault_root", "vault", "vault_uri", "data_root")
 _PROFILE_LOGIN_KEYS = ("login", "login_name", "user", "username", "mup_login", "account")
 
 
+def _flat_text(value) -> str:
+    """只接受标量；dict/list 一律当“没有”，避免把整个配置块 str() 到界面上。"""
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return ""
+    return str(value).strip()
+
+
 def profile_to_info(prof) -> dict[str, str]:
-    """连接配置对象/字典 → 状态条信息。绝不读取 password / 连接串字段。"""
-    def pick(keys):
+    """连接配置对象/字典 → 状态条信息。绝不读取 password / 连接串字段。
+
+    兼容两种形状：
+      · ``mup_profiles`` 的嵌套结构 ``{name, db:{database...}, vault:{root,uri},
+        mup:{login}}``（首选）；
+      · 旧的扁平结构 ``{name, db, vault_root, login}``（对象属性也算）。
+    """
+    if isinstance(prof, dict):
+        source = prof
+    elif prof is None:
+        source = {}
+    else:
+        source = {key: getattr(prof, key, None) for key in (
+            "name", "profile_name", "config_name", "db", "database", "db_name",
+            "localdb_name", "target_db", "vault_root", "vault_uri", "vault",
+            "data_root", "login", "login_name", "user", "username", "mup_login",
+            "account")}
+    db_section = source.get("db") if isinstance(source.get("db"), dict) else {}
+    vault_section = source.get("vault") if isinstance(source.get("vault"), dict) else {}
+    mup_section = source.get("mup") if isinstance(source.get("mup"), dict) else {}
+
+    def pick_section(section, keys):
         for key in keys:
-            value = prof.get(key) if isinstance(prof, dict) else getattr(prof, key, None)
-            if value:
-                return str(value)
+            text = _flat_text(section.get(key))
+            if text:
+                return text
+        return ""
+
+    def pick_flat(keys):
+        for key in keys:
+            text = _flat_text(source.get(key))
+            if text:
+                return text
         return ""
 
     return {
-        "name": pick(_PROFILE_NAME_KEYS) or "(未配置)",
-        "db": pick(_PROFILE_DB_KEYS),
-        "vault_root": pick(_PROFILE_VAULT_KEYS),
-        "login": pick(_PROFILE_LOGIN_KEYS),
+        "name": (pick_flat(_PROFILE_NAME_KEYS) or "(未配置)"),
+        "db": (pick_section(db_section, ("database", "db_name"))
+               or pick_flat(_PROFILE_DB_KEYS)),
+        "vault_root": (pick_section(vault_section, ("root",))
+                       or pick_flat(_PROFILE_VAULT_KEYS)),
+        "vault_uri": (pick_section(vault_section, ("uri",))
+                      or pick_flat(("vault_uri",))),
+        "login": (pick_section(mup_section, ("login",))
+                  or pick_flat(_PROFILE_LOGIN_KEYS)),
     }
 
 
@@ -272,6 +311,8 @@ def load_connection_info(env=None) -> dict[str, str]:
         "name": "(未配置)",
         "db": str(env.get("MUP_LOCALDB_NAME", "") or ""),
         "vault_root": str(env.get("MUP_VAULT_ROOT", "") or ""),
+        "vault_uri": str(env.get("MUP_VAULT_URI", "")
+                         or env.get("MUP_SEND_VAULT_URI", "") or ""),
         "login": "",
     }
 
@@ -478,7 +519,11 @@ class IndependentToolsApp:
         self._conn_info = load_connection_info()
         self.var_profile_name.set(self._conn_info.get("name", "") or "(未配置)")
         self.var_profile_db.set(self._conn_info.get("db", "") or "(空)")
-        self.var_profile_vault.set(self._conn_info.get("vault_root", "") or "(空)")
+        vault_display = self._conn_info.get("vault_root", "")
+        if not vault_display:
+            uri = self._conn_info.get("vault_uri", "")
+            vault_display = "FTP " + uri if uri else "(空)"
+        self.var_profile_vault.set(vault_display)
         self.var_profile_login.set(self._conn_info.get("login", "") or "(空)")
         # 录入页目标库默认跟随连接配置（已有手工值不覆盖）
         db = self._conn_info.get("db", "")

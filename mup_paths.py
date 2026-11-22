@@ -114,6 +114,33 @@ def newest_local(base=None):
     return found[0] if found else ""
 
 
+def _has_case_artifacts(root):
+    """vault 根下是否已有综合/CFD 产物（.wrp/.wri/.wrm）。
+
+    只决定**默认**选哪个 local_*：新装 MUP 会新建一个空 vault，目录 mtime
+    最新但没有任何工程产物；按 mtime 选会把导出/回读引到空目录。
+    读取失败视为无产物，不抛。
+    """
+    synthesis = os.path.join(root, "SYNTHESIS_FILES")
+    try:
+        with os.scandir(synthesis) as entries:
+            for entry in entries:
+                if entry.is_file() and entry.name.lower().endswith(
+                        (".wrp", ".wri", ".wrm")):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _vault_candidates(base):
+    """默认 vault 候选：先有产物的（按 mtime 新→旧），再空目录（新→旧）。"""
+    dirs = local_dirs(base)
+    with_data = [path for path in dirs if _has_case_artifacts(path)]
+    without = [path for path in dirs if path not in with_data]
+    return with_data + without
+
+
 def _env_vault():
     """MUP_VAULT_ROOT 指定的 vault 根（存在才返回；不参与 data_root 解析）。"""
     for key in VAULT_ENV_KEYS:
@@ -135,20 +162,20 @@ def vault_root(explicit=None):
         if root and os.path.isdir(root):
             if os.path.isdir(os.path.join(root, "SYNTHESIS_FILES")):
                 return root
-            local = newest_local(root)
-            return local or root
+            candidates = _vault_candidates(root)
+            return candidates[0] if candidates else root
         return ""
     env_root = _env_vault()
     if env_root:
         if os.path.isdir(os.path.join(env_root, "SYNTHESIS_FILES")):
             return env_root
-        local = newest_local(env_root)
-        return local or env_root
+        candidates = _vault_candidates(env_root)
+        return candidates[0] if candidates else env_root
     base = data_root()
     if not base or not os.path.isdir(base):
         return ""
-    local = newest_local(base)
-    if local:
-        return local
+    candidates = _vault_candidates(base)
+    if candidates:
+        return candidates[0]
     # base 根自身即数据目录（无 local_* 的部署形态）也接受
     return base if os.path.isdir(os.path.join(base, "SYNTHESIS_FILES")) else ""

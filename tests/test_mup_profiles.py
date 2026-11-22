@@ -460,3 +460,44 @@ class TestMupPathsSemantics:
         monkeypatch.setenv("MUP_VAULT_ROOT", str(explicit))
         assert Path(mup_paths.vault_root()) == explicit
         assert Path(mup_paths.vault_root(str(explicit))) == explicit
+
+    def test_vault_root_prefers_data_bearing_local(self, tmp_path, monkeypatch):
+        import time
+        base = tmp_path / "data"
+        empty = base / "local_u_new"
+        with_data = base / "local_u_old"
+        (empty / "SYNTHESIS_FILES").mkdir(parents=True)
+        (with_data / "SYNTHESIS_FILES").mkdir(parents=True)
+        (with_data / "SYNTHESIS_FILES" / "x_synthesis_1.wrp").write_bytes(b"x")
+        now = time.time()
+        # 空 vault 目录更新；有产物的更旧 —— 默认仍应选有产物的
+        os.utime(str(empty), (now, now))
+        os.utime(str(with_data), (now - 100, now - 100))
+        monkeypatch.setenv("MUP_DATA_DIR", str(base))
+        monkeypatch.delenv("MUP_VAULT_ROOT", raising=False)
+        assert Path(mup_paths.vault_root()) == with_data
+
+    def test_vault_root_falls_back_to_newest_without_artifacts(self, tmp_path, monkeypatch):
+        import time
+        base = tmp_path / "data"
+        older = base / "local_u_older"
+        newer = base / "local_u_newer"
+        for path in (older, newer):
+            (path / "SYNTHESIS_FILES").mkdir(parents=True)
+        now = time.time()
+        os.utime(str(older), (now - 100, now - 100))
+        os.utime(str(newer), (now, now))
+        monkeypatch.setenv("MUP_DATA_DIR", str(base))
+        monkeypatch.delenv("MUP_VAULT_ROOT", raising=False)
+        assert Path(mup_paths.vault_root()) == newer
+
+    def test_explicit_empty_vault_root_is_respected(self, tmp_path, monkeypatch):
+        base = tmp_path / "data"
+        explicit = base / "local_u_empty"
+        (explicit / "SYNTHESIS_FILES").mkdir(parents=True)
+        other = base / "local_u_data"
+        (other / "SYNTHESIS_FILES").mkdir(parents=True)
+        (other / "SYNTHESIS_FILES" / "a.wrp").write_bytes(b"x")
+        monkeypatch.setenv("MUP_DATA_DIR", str(base))
+        monkeypatch.delenv("MUP_VAULT_ROOT", raising=False)
+        assert Path(mup_paths.vault_root(str(explicit))) == explicit

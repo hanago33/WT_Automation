@@ -211,6 +211,7 @@ def test_profile_fallback_to_env_when_module_missing(monkeypatch):
         "name": "(未配置)",
         "db": "MUPLocalDb_test",
         "vault_root": "X:/vault",
+        "vault_uri": "",
         "login": "",
     }
 
@@ -235,6 +236,23 @@ def test_profile_module_used_when_available(monkeypatch):
     # 绝不显示口令/连接串
     assert "SECRET-PW" not in json.dumps(info)
     assert "secret-host" not in json.dumps(info)
+
+
+def test_profile_to_info_reads_mup_profiles_nested_shape():
+    prof = {
+        "name": "Sandbox SQL Server",
+        "db": {"database": "MUPDB_sandbox", "server": "srv", "login": "sa"},
+        "vault": {"kind": "ftp", "root": "", "uri": "ftp://u@host:21"},
+        "hpc": {"url": "https://hpc"},
+        "mup": {"login": "admin"},
+    }
+    info = it.profile_to_info(prof)
+    assert info["name"] == "Sandbox SQL Server"
+    assert info["db"] == "MUPDB_sandbox"
+    assert info["vault_root"] == ""
+    assert info["vault_uri"] == "ftp://u@host:21"
+    assert info["login"] == "admin"
+    assert not any(str(value).startswith("{") for value in info.values())
 
 
 def test_profile_to_info_supports_object_profile():
