@@ -327,8 +327,12 @@ class MupProfileDialog(tk.Toplevel):
         self.refresh_profiles()
 
         self.update_idletasks()
-        width = max(980, min(1180, self.winfo_reqwidth()))
-        height = max(680, min(820, self.winfo_reqheight()))
+        # 默认尺寸必须容纳表单实际宽度（125% DPI 下 reqwidth≈1280；旧上限 1180
+        # 会把右侧输入框切掉）。上限取屏幕可用区域，小屏再退化为 980/680。
+        width = max(980, min(self.winfo_reqwidth(),
+                             max(980, self.winfo_screenwidth() - 80)))
+        height = max(680, min(self.winfo_reqheight(),
+                              max(680, self.winfo_screenheight() - 120)))
         self.geometry("{}x{}".format(width, height))
 
     # ── 构建 ──────────────────────────────────────────────────────────
