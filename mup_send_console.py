@@ -49,6 +49,7 @@ __all__ = [
     "ENV_HELP_LINES",
     "default_receipt_path",
     "default_log_path",
+    "profile_defaults",
     "build_request",
     "run_kwargs",
     "format_report",
@@ -104,6 +105,28 @@ def default_log_path(stamp=None):
     """默认宿主日志路径：系统临时目录下的 `mup_send_host_<时间戳>.log`。"""
     return os.path.join(tempfile.gettempdir(),
                         "mup_send_host_{}.log".format(stamp or _stamp()))
+
+
+def profile_defaults():
+    """当前 MUP 连接配置的界面默认值：库名 / MUP 登录名 / 显示标签。
+
+    只读 `mup_profiles`（其本身不读 Password 节点）；模块不可用时返回空值，
+    控制台仍可手工填写。口令不会出现在这里。
+    """
+    empty = {"name": "", "db": "", "login": "", "supported": True}
+    try:
+        import mup_profiles
+        profile = mup_profiles.active_profile()
+    except Exception:  # noqa: BLE001
+        return empty
+    db = profile.get("db") or {}
+    mup = profile.get("mup") or {}
+    return {
+        "name": str(profile.get("name") or ""),
+        "db": str(db.get("database") or ""),
+        "login": str(mup.get("login") or ""),
+        "supported": bool(db.get("supported", True)),
+    }
 
 
 def _positive_float(value, name):
@@ -314,12 +337,15 @@ class MupSendConsole(object):
         self.case_var = tk.StringVar()
         self.subject_var = tk.StringVar()
         self.login_var = tk.StringVar()
+        self.profile_var = tk.StringVar(value="")
         self.timeout_var = tk.StringVar(value=str(int(msh.DEFAULT_TIMEOUT_MIN)))
         self.poll_var = tk.StringVar(value=str(int(msh.DEFAULT_POLL_SECONDS)))
         self.receipt_var = tk.StringVar(value=default_receipt_path())
         self.log_var = tk.StringVar(value=default_log_path())
         self.status_var = tk.StringVar(value="状态：就绪（默认 dry-run，只读预检）")
 
+        self._refresh_profile_label()
+        self._prefill_from_profile()
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -358,6 +384,12 @@ class MupSendConsole(object):
         tk.Label(form, text="MUP 登录名").grid(row=row[0] - 1, column=2, sticky="w", padx=(12, 4))
         tk.Entry(form, textvariable=self.login_var).grid(
             row=row[0] - 1, column=3, sticky="ew", pady=2)
+
+        tk.Label(form, text="连接配置").grid(row=next_row(), column=0, sticky="w", pady=2)
+        tk.Label(form, textvariable=self.profile_var, anchor="w", fg="#1e40af").grid(
+            row=row[0] - 1, column=1, sticky="w", pady=2)
+        tk.Button(form, text="连接配置…", command=self._open_profile_dialog).grid(
+            row=row[0] - 1, column=2, columnspan=2, sticky="w", padx=(12, 0))
 
         tk.Label(form, text="数据库名").grid(row=next_row(), column=0, sticky="w", pady=2)
         tk.Entry(form, textvariable=self.db_var).grid(
@@ -579,6 +611,56 @@ class MupSendConsole(object):
         path = (self._last_request or {}).get("receipt_path")
         self._open_path(path)
 
+    # ---- 连接配置（与启动器共用同一份 mup_profiles）----------------------
+    def _refresh_profile_label(self):
+        info = profile_defaults()
+        if not info.get("name"):
+            self.profile_var.set("(未配置，可手工填库名)")
+            return
+        text = "{} · {}".format(info["name"], info.get("db") or "?")
+        self.profile_var.set(("⚠ 不支持 · " if not info.get("supported", True) else "") + text)
+
+    def _prefill_from_profile(self, overwrite=False):
+        info = profile_defaults()
+        if info.get("db") and (overwrite or not self.db_var.get().strip()):
+            self.db_var.set(info["db"])
+        if info.get("login") and (overwrite or not self.login_var.get().strip()):
+            self.login_var.set(info["login"])
+
+    def _open_profile_dialog(self):
+        try:
+            from wt_mup_profile_dialog import open_dialog
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("连接配置", "对话框模块不可用：{}".format(exc),
+                                 parent=self.root)
+            return
+
+        def on_applied(info):
+            self._refresh_profile_label()
+            self._prefill_from_profile(overwrite=True)
+            info = info or {}
+            self.status_var.set("已切换连接配置：{}（库：{}）".format(
+                info.get("name") or "?", (info.get("db") or {}).get("database") or "?"))
+
+        open_dialog(self.root, on_applied=on_applied,
+                    can_apply=lambda: not self._running, theme=None)
+
+    def show_startup_note(self, result):
+        """main() 加载配置后的提示：状态栏一行，不弹窗。"""
+        result = result or {}
+        error = str(result.get("error") or "").strip()
+        if error:
+            self.status_var.set("⚠ 连接配置未加载：{}".format(error))
+            return
+        if not result.get("name"):
+            return
+        text = "连接配置：{}（库：{}）".format(
+            result.get("name"), (result.get("db") or {}).get("database") or "?")
+        note = str(result.get("note") or "").strip()
+        if note:
+            text = note + "；" + text
+        self.status_var.set(text)
+
     def _on_close(self):
         if self._running:
             if not messagebox.askyesno(
@@ -595,8 +677,18 @@ def main():
     if tk is None:
         sys.stderr.write("tkinter 不可用，无法启动 MUP 发送控制台。\n")
         return 2
+    startup = {}
+    try:
+        import mup_profiles
+        startup = mup_profiles.apply_startup_profile()
+    except Exception as exc:  # noqa: BLE001 —— 配置加载失败不阻断控制台
+        startup = {"error": str(exc)}
     root = tk.Tk()
-    MupSendConsole(root)
+    console = MupSendConsole(root)
+    try:
+        console.show_startup_note(startup)
+    except Exception:  # noqa: BLE001
+        pass
     root.mainloop()
     return 0
 

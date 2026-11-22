@@ -3595,6 +3595,22 @@ class LauncherApp:
         )
         self.btn_task_monitor.pack(side=tk.RIGHT, padx=(4, 0))
 
+        # MUP 连接配置：数据库 / Vault / HPC 一处切换。
+        # 与右边“测试连接”（测远程任务队列）区分开，这里管的是 MUP 自己那套连接。
+        self.btn_mup_profile = tk.Button(
+            toolbar_top, text="🔌 连接配置", command=self.open_mup_profile_dialog,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["secondary_active"],
+        )
+        self.btn_mup_profile.pack(side=tk.RIGHT, padx=(4, 0))
+        self.mup_profile_var = tk.StringVar(value="")
+        self.mup_profile_label = tk.Label(
+            toolbar_top, textvariable=self.mup_profile_var, bg=theme["toolbar"],
+            fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="e",
+        )
+        self.mup_profile_label.pack(side=tk.RIGHT, padx=(4, 8))
+
         def _toggle_simple_remote_mode():
             new_val = not self.simple_remote_var.get()
             self.simple_remote_var.set(new_val)
@@ -3700,6 +3716,21 @@ class LauncherApp:
         # 先绑 trace 再手动触发一次，让启动时按钮与状态栏都与已保存的模式一致。
         self.simple_remote_var.trace_add("write", self._on_simple_remote_mode_changed)
         self._on_simple_remote_mode_changed()
+
+        # ── 运行/计算进度卡（只展示，不参与判据）──
+        self.compute_progress_card = None
+        try:
+            from wt_progress_card import ComputeProgressCard
+            self.compute_progress_card = ComputeProgressCard(parent, theme=theme)
+            self.compute_progress_card.pack(fill=tk.X, pady=(0, 10))
+        except Exception as exc:  # noqa: BLE001 —— 展示面坏了不卡业务
+            self._append_log("进度卡未启用：{}".format(exc), tag="warning")
+        self._simple_started_at = None
+        self._simple_update_profile_label()
+        try:
+            self.root.after(1000, self._poll_compute_progress)
+        except Exception:  # noqa: BLE001
+            pass
 
         # ── 卡片滚动容器 ──
         canvas_frame = tk.Frame(parent, bg=theme["bg"])
@@ -6961,6 +6992,7 @@ class LauncherApp:
         self._simple_gate_cancel = False
         self._simple_run_queue = list(keys)
         self._simple_run_index = 0
+        self._simple_started_at = time.time()
         self._simple_run_next()
         return True
 
@@ -6979,6 +7011,7 @@ class LauncherApp:
         self._simple_gate_cancel = True
         self._simple_run_queue = []
         self._simple_run_index = 0
+        self._simple_started_at = None
         # 联动：多塔串行队列运行中时一并请求停止
         mast_active = bool(getattr(self, "_mast_queue_active", False))
         if mast_active:
@@ -7034,6 +7067,7 @@ class LauncherApp:
         if self._simple_run_index >= len(self._simple_run_queue):
             self._simple_run_queue = []
             self._simple_run_index = 0
+            self._simple_started_at = None
             self.btn_simple_run.config(state=tk.NORMAL)
             self.btn_simple_stop.config(state=tk.DISABLED)
             self._simple_set_status(
@@ -10735,6 +10769,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._simple_gate_cancel = True
         self._simple_run_queue = []
         self._simple_run_index = 0
+        self._simple_started_at = None
         self.btn_simple_run.config(state=tk.NORMAL)
         self.btn_simple_stop.config(state=tk.DISABLED)
         if reason:
@@ -10742,6 +10777,150 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._append_log("Simple 排队已中止：{}".format(reason), tag="warning")
         else:
             self._simple_set_status("已中止排队：输入就绪预检未通过", "warning")
+
+
+    # ── MUP 连接配置（数据库 / Vault / HPC 一处切换）─────────────────
+    def _simple_busy(self):
+        """是否有任何写库/计算批次在跑：运行中禁止切连接配置。"""
+        if getattr(self, "_simple_run_queue", None):
+            return True
+        if getattr(self, "_mast_queue_active", False):
+            return True
+        proc = getattr(self, "process", None)
+        try:
+            return bool(proc) and proc.poll() is None
+        except Exception:  # noqa: BLE001
+            return bool(proc)
+
+    def _simple_update_profile_label(self):
+        """工具条右侧的连接配置摘要（只读；读不到就显示未配置）。"""
+        try:
+            import mup_profiles as _mup_profiles
+            profile = _mup_profiles.active_profile()
+        except Exception:  # noqa: BLE001
+            try:
+                self.mup_profile_var.set("连接：未配置")
+                self.mup_profile_label.configure(fg=self.theme["danger"])
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        db = profile.get("db") or {}
+        name = str(profile.get("name") or "?")
+        db_name = str(db.get("database") or "?")
+        supported = bool(db.get("supported", True))
+        text = "连接：{} · {}".format(name, db_name)
+        if len(text) > 40:
+            text = text[:39] + "…"
+        try:
+            self.mup_profile_var.set(("⚠ " if not supported else "") + text)
+            self.mup_profile_label.configure(
+                fg=self.theme["warning_text"] if not supported else self.theme["muted"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    def open_mup_profile_dialog(self):
+        try:
+            from wt_mup_profile_dialog import open_dialog
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("连接配置", "对话框模块不可用：{}".format(exc))
+            return
+        open_dialog(
+            self.root,
+            on_applied=self._on_mup_profile_applied,
+            can_apply=lambda: not self._simple_busy(),
+            theme=self.theme,
+        )
+
+    def _on_mup_profile_applied(self, info):
+        self._simple_update_profile_label()
+        info = info or {}
+        name = str(info.get("name") or "")
+        database = str((info.get("db") or {}).get("database") or "")
+        warning = str(info.get("warning") or "").strip()
+        message = "已切换连接配置：{}（库：{}）".format(name, database)
+        if warning:
+            message += "；" + warning
+        self._simple_set_status_safe(message, "warning" if warning else "success")
+        self._append_log(message, tag="warning" if warning else "system")
+
+    def show_startup_profile_note(self, result):
+        """main() 启动加载配置后的提示：不弹窗，只进状态栏与日志。"""
+        if not isinstance(result, dict):
+            return
+        error = str(result.get("error") or "").strip()
+        if error:
+            self._simple_set_status_safe("⚠ 连接配置未加载：{}".format(error), "warning")
+            self._append_log(
+                "连接配置未加载：{}（沿用环境变量/默认值）".format(error), tag="warning")
+            return
+        name = str(result.get("name") or "")
+        database = str((result.get("db") or {}).get("database") or "")
+        note = str(result.get("note") or "").strip()
+        text = "连接配置：{}（库：{}）".format(name, database)
+        if note:
+            text = note + "；" + text
+        self._simple_set_status_safe(text, "warning" if note else "success")
+        self._append_log(text, tag="warning" if note else "system")
+        warning = str(result.get("warning") or "").strip()
+        if warning:
+            self._append_log("连接配置提示：" + warning, tag="warning")
+
+    # ── 进度卡轮询（只读；异常只影响展示）───────────────────────────
+    def _poll_compute_progress(self):
+        try:
+            self._update_compute_progress()
+        except Exception:  # noqa: BLE001 —— 展示面不卡业务
+            pass
+        try:
+            self.root.after(1000, self._poll_compute_progress)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _gate_matches_current_run(self, gate):
+        """只展示「本次队列」的门状态，避免把上一次运行的 passed/failed 当当前。"""
+        started = getattr(self, "_simple_started_at", None)
+        if not started:
+            return False
+        stamp = str(gate.get("startedAt") or gate.get("updatedAt") or "").strip()
+        if not stamp:
+            return False
+        try:
+            from datetime import datetime as _dt
+            return _dt.fromisoformat(stamp).timestamp() >= float(started) - 5.0
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _update_compute_progress(self):
+        card = getattr(self, "compute_progress_card", None)
+        if card is None:
+            return
+        queue = list(getattr(self, "_simple_run_queue", None) or [])
+        running = bool(queue)
+        index = int(getattr(self, "_simple_run_index", 0) or 0)
+        total = len(queue)
+        title = ""
+        if running and 1 <= index <= total:
+            key = queue[index - 1]
+            title = next(
+                (str(section.get("title") or key) for section in self.SIMPLE_SECTIONS
+                 if section.get("key") == key), str(key))
+        gate = None
+        if running:
+            try:
+                import wt_gate_state
+                snapshot = wt_gate_state.load()
+                if (isinstance(snapshot, dict) and snapshot.get("available")
+                        and self._gate_matches_current_run(snapshot)):
+                    gate = snapshot
+            except Exception:  # noqa: BLE001
+                gate = None
+        elapsed = None
+        if running and getattr(self, "_simple_started_at", None):
+            elapsed = time.time() - self._simple_started_at
+        from wt_progress_card import build_progress_view
+        card.update_view(build_progress_view(
+            section_total=total, section_index=index, section_title=title,
+            running=running, elapsed_seconds=elapsed, gate=gate))
 
 
     def _simple_import_flow(self, section_key):
@@ -17505,15 +17684,33 @@ def _check_python_version():
     return True
 
 
+def _apply_mup_profile_on_startup():
+    """启动时把 MUP 命名连接灌进环境变量（数据库 / Vault / HPC 一处默认）。
+
+    唯一实现在 ``mup_profiles.apply_startup_profile``（发送控制台共用）；
+    这里只做导入失败的降级，不阻断启动。
+    """
+    try:
+        import mup_profiles
+        return mup_profiles.apply_startup_profile()
+    except Exception as exc:  # noqa: BLE001
+        return {"error": "连接配置模块不可用：{}".format(exc)}
+
+
 def main():
     if not _check_python_version():
         return
     if _maybe_relaunch_elevated():
         return
+    profile_result = _apply_mup_profile_on_startup()
     wt_dpi.enable_process_dpi_awareness()
     root = tk.Tk()
     wt_dpi.compute_scale(root)
-    LauncherApp(root)
+    app = LauncherApp(root)
+    try:
+        app.show_startup_profile_note(profile_result)
+    except Exception:  # noqa: BLE001 —— 提示失败不阻断启动
+        pass
     root.mainloop()
 
 

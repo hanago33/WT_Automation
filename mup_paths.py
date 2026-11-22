@@ -9,17 +9,23 @@
 C: 不存在 ⇒ 上面两处副本永远返回空、落盘证据静默失效。本模块把三处收敛为单一 owner。
 
 解析优先级（每次调用重新解析，**不缓存**；运行期改 env 立即生效）：
-  1. 环境变量 `MUP_VAULT_ROOT` / `MUP_DATA_DIR`（允许直接给 base 根或 local_* 目录）
+  1. 环境变量 `MUP_DATA_DIR`（只作数据根；base 根或 local_* 目录都接受）
   2. 已安装 MUP 的 `PROD_MUPSmartClient.ini` → `[data] path`（官方真实解析链）
   3. 常见盘符物理存在性探测（H:, C:, D:, E:）
   4. 官方默认 `C:\\ProgramData\\Meteodyn\\MUP`（可能不存在，由调用方降级）
+
+`MUP_VAULT_ROOT` 只影响 ``vault_root()``，不再改写 ``data_root()``：
+数据根下还有 user.config / DATA / 粗糙度等资产，切 Vault 根不能把它们一起搬走
+（否则 `mup_switch_db` 会在 vault 目录里找 user.config）。
 """
 import os
 import glob
 import configparser
 
-# 环境变量键：两套历史命名并存，按优先级顺序解析
-ENV_KEYS = ("MUP_VAULT_ROOT", "MUP_DATA_DIR")
+# 数据根环境变量（只此一个）：保持 user.config / 资产目录语义。
+ENV_KEYS = ("MUP_DATA_DIR",)
+# Vault 根环境变量：显式指定 local_* 或 vault 根，不改变数据根。
+VAULT_ENV_KEYS = ("MUP_VAULT_ROOT",)
 
 # 盘符探测顺序：本机真实数据根在 H:（官方 ini 也在 H:）
 DEFAULT_DRIVES = ("H:", "C:", "D:", "E:")
@@ -108,11 +114,21 @@ def newest_local(base=None):
     return found[0] if found else ""
 
 
+def _env_vault():
+    """MUP_VAULT_ROOT 指定的 vault 根（存在才返回；不参与 data_root 解析）。"""
+    for key in VAULT_ENV_KEYS:
+        value = os.environ.get(key)
+        if value and os.path.isdir(value):
+            return value
+    return ""
+
+
 def vault_root(explicit=None):
     """返回 vault 根（`local_<用户>_<GUID>`）。
 
-    显式参数优先：既接受 vault 根（含 SYNTHESIS_FILES），也接受 base 根（自动补最新 local_*）。
-    不可用返回空串（调用方降级为空，不崩）。
+    优先级：显式参数 → MUP_VAULT_ROOT → 数据根下的最新 local_*。
+    显式参数与 MUP_VAULT_ROOT 都既接受 vault 根（含 SYNTHESIS_FILES），
+    也接受 base 根（自动补最新 local_*）。不可用返回空串（调用方降级为空，不崩）。
     """
     if explicit:
         root = str(explicit).strip()
@@ -122,6 +138,12 @@ def vault_root(explicit=None):
             local = newest_local(root)
             return local or root
         return ""
+    env_root = _env_vault()
+    if env_root:
+        if os.path.isdir(os.path.join(env_root, "SYNTHESIS_FILES")):
+            return env_root
+        local = newest_local(env_root)
+        return local or env_root
     base = data_root()
     if not base or not os.path.isdir(base):
         return ""
