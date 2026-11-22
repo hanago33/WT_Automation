@@ -127,12 +127,16 @@ CHAIN: list[tuple[str, Optional[str], str]] = [
     # 新建模」会话里的两件独立库事——project 步串最前先建容器，site 步照旧建站点。
     ("project", "project", "project_rows"),
     ("site", "project", "site_case_rows"),
-    # 2026-11-19（顺序依赖波 T3）：terrain 步的写后探针从全局目录表口径
+    # 2026-11-19（顺序依赖波 T3）：terrain 步的**缺省**写后探针从全局目录表口径
     # （terrain_geodata_rows = dbo.GeoData 行数）换成站点作用域的 terrain_mounted
     # （Case_EnvironmentDatas→EnvironmentData→MTDSiteOrographyData）。
-    # 旧口径在 --mount-stream 路径下恒判「有」却与本步产物无关（该路径根本不写
-    # GeoData），且 dbo.GeoData 是无站点外键的全局目录表。terrain_geodata_rows 探针
-    # 已随之删除（无剩余引用）。
+    # 但 terrain_geodata_rows 探针保留，按**行上的来源**分流（见 _terrain_row_probe）：
+    #   · --mount-stream 只写挂载三行，不写 dbo.GeoData / dbo.Files
+    #     → terrain_mounted（本行缺省值）；
+    #   · --tif 一定写 dbo.Files + dbo.GeoData，site 只是可选附加挂载
+    #     → terrain_geodata_rows（只数用户 tif 行，不数随软件发行的 OGC 目录行）。
+    # 只挂一种口径会造成两类假失败：Geodata 被清空的库里 mount-stream 成功却判 failed；
+    # 不带 site 的 --tif 全局导入被 terrain_mounted 判 failed。
     ("terrain", "terrain", "terrain_mounted"),
     ("roughness", "roughness", "roughness_mounted"),
     ("weather", "weather", "weather_climatology_rows"),
@@ -2502,19 +2506,65 @@ def _probe_sites(output_probe: str, sheet: str, rows: list[dict],
 ANALYSIS_SCOPED_SHEETS = ("curtailment", "large-park")
 
 
+def _terrain_row_probe(row: dict) -> Optional[str]:
+    """terrain 行按**声明的来源**决定「写后该在库里看到什么」（P1 #3）。
+
+    这是 terrain 独有的分模式判据，理由在两条写者通路上：
+
+    · `--mount-stream` 只写站点挂载三行（EnvironmentData + DataSource +
+      Case_EnvironmentDatas），**不写 dbo.GeoData / dbo.Files**（见
+      mup_terrain_import.StreamMountSpec）→ 断言 `terrain_mounted`；
+    · `--tif` 一定写全局库两行（Files + GeoData），带 `--site`/`--mount-site` 时
+      追加挂载行 → 断言 `terrain_geodata_rows`（挂载行是附加产物，不是该模式的
+      成功判据：不带 site 的全局库导入本来就没有挂载行）；
+    · 只声明分幅的行本轮不产出调用（build_argv 直接 continue），没有写后断言可做
+      → 返回 None，不跑探针（否则等于用一个必然 missing 的探针把延期判成失败）。
+    """
+    if row.get("mount-stream"):
+        return "terrain_mounted"
+    if row.get("tif"):
+        return "terrain_geodata_rows"
+    return None
+
+
 def _probe_targets(output_probe: str, sheet: str, rows: list[dict],
-                   default_site: Optional[str]) -> list[tuple[Optional[str], Optional[dict]]]:
-    """写后探针的 (站点, params) 目标清单。
+                   default_site: Optional[str]
+                   ) -> list[tuple[str, Optional[str], Optional[dict]]]:
+    """写后探针的 (探针名, 站点, params) 目标清单。
 
     · 综合作用域 sheet（curtailment / large-park）→ 每座综合一条 (None, {"analysis": 名})，
       序=首次出现序（与调用序同构，报告读起来按行序）；
-    · 其余 → 沿用 G1 的站点口径（_probe_sites），params=None。
+    · terrain → 逐行按来源分模式取探针名（`_terrain_row_probe`）：mount-stream 与 tif
+      两种模式在库里留下的对象不同，用同一个探针名必然把其中一种模式判成假失败；
+    · 其余 → 沿用 G1 的站点口径（_probe_sites），探针名就是板块声明的 outputProbe。
+
+    同一 (探针, 站点, params) 只留一条：多行指向同一站点时重复跑同一 SQL 只会
+    把同一计数在报告里写两遍。
     """
+    targets: list[tuple[str, Optional[str], Optional[dict]]] = []
     if sheet in ANALYSIS_SCOPED_SHEETS:
         names = list(dict.fromkeys(str(row.get("analysis") or "").strip()
                                    for row in rows if row.get("analysis")))
-        return [(None, {"analysis": name}) for name in names]
-    return [(site, None) for site in _probe_sites(output_probe, sheet, rows, default_site)]
+        targets = [(output_probe, None, {"analysis": name}) for name in names]
+    elif sheet == "terrain":
+        for row in rows:
+            probe = _terrain_row_probe(row)
+            if probe is None:
+                continue
+            for site in _probe_sites(probe, sheet, [row], default_site):
+                targets.append((probe, site, None))
+    else:
+        targets = [(output_probe, site, None)
+                   for site in _probe_sites(output_probe, sheet, rows, default_site)]
+    seen: set[tuple] = set()
+    unique: list[tuple[str, Optional[str], Optional[dict]]] = []
+    for probe, site, params in targets:
+        key = (probe, site, tuple(sorted((params or {}).items())))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append((probe, site, params))
+    return unique
 
 
 def _probe_label(site: Optional[str], params: Optional[dict]) -> str:
@@ -2802,17 +2852,23 @@ def _default_case_resolver(case_token: str,
 
 
 def _production_vault_root() -> Optional[Path]:
-    """生产 vault 根（只读解析，mup_weather_import._prod_vault_root 同款链）。
+    """生产 vault 根（只读解析，与 mup_weather_import._prod_vault_root 同一口径）。
 
     仅供 export 通道「--vault-root 不得指向生产 vault」守卫做路径比对，不做任何写
-    动作；解析不出（未装 MUP / 无 local_*）返回 None，守卫随之不拦——没有生产 vault
-    就不存在「指到它」这回事。
+    动作。解析口径归 mup_paths.production_vault_root()：按「有项目产物」识别并排除
+    当前在用 vault，**不**按 mtime 取最新（换库首次登录会新建空 local_*，比生产 vault
+    还新；按 mtime 会挑中它，守卫就永远不触发）。
+
+    返回 None **只表示「认不出」**，不等于「没有生产 vault」。旧注释把两者当同一件事，
+    于是守卫写成 `same = bool(prod_root) and ...`：认不出就静默放行（fail-open），
+    客户端正指着生产 vault、本机只有这一个有产物的 vault 时，这条只读通道照样读生产源。
+    判定统一走 mup_paths.copy_vault_verdict()（三态），认不出即 UNKNOWN 由调用方拒。
     """
     try:
-        import mup_paths  # 复用既有解析链（env → ini → 盘符探测），不缓存
-        base = mup_paths.vault_root(None) or mup_paths.newest_local(mup_paths.data_root())
+        import mup_paths  # 复用唯一解析器，不缓存
+        base = mup_paths.production_vault_root()
         return Path(base) if base else None
-    except Exception:  # noqa: BLE001 — 解析失败按「无生产 vault」处理，不拦正常导出
+    except Exception:  # noqa: BLE001 — 解析失败按「认不出」处理（调用方 fail-closed）
         return None
 
 
@@ -2986,21 +3042,30 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
     rollback_entries: list[dict] = []
     # P3-9（2026-11-08 复审）：--vault-root 的帮助文案写着「不得指向生产 vault」，但
     # 此前只有 weather 的写通道有同款守卫（mup_weather_import 内），export 只读通道
-    # 无任何代码兜——副本 vault 场景会把「读错源」静默落到生产 vault。与 weather 同款
-    # resolve 后比对；命中即 fail-closed 拒跑本步（dry-run 同拒），确需只读导出时
-    # 显式给 --allow-production-vault-readonly。
+    # 无任何代码兜——副本 vault 场景会把「读错源」静默落到生产 vault。
+    # 2026-11-17：判定收口到 mup_paths.copy_vault_verdict（三态）。旧写法
+    # `same = bool(prod_root) and ...` 把「认不出生产参照」当成「不是生产 vault」，
+    # 客户端正指着生产 vault 时守卫失效。export 是**只读**通道，这里不用
+    # mw.copy_vault_guard（那个对生产库直接放行，是写者口径）：生产库导出本来就要读
+    # 生产 vault，本守卫管的是「声明了副本却指到生产源」。
     if vault_root and not allow_production_vault_readonly:
-        prod_root = _production_vault_root()
-        try:
-            same = bool(prod_root) and Path(vault_root).resolve() == prod_root.resolve()
-        except OSError:  # pragma: no cover — 路径非法/盘不可达，按「不是生产 vault」放行
-            same = False
-        if same:
+        import mup_paths
+        verdict, detail = mup_paths.copy_vault_verdict(
+            vault_root, _production_vault_root())
+        if verdict == mup_paths.VERDICT_IS_PROD:
             step["status"] = "failed"
             step["reason"] = (
                 "--vault-root={!r} 指向生产 vault（{}）：export 通道拒绝读生产源；"
                 "如确需只读导出，请显式加 --allow-production-vault-readonly".format(
-                    vault_root, prod_root))
+                    vault_root, detail))
+            return rollback_entries
+        if verdict == mup_paths.VERDICT_UNKNOWN:
+            step["status"] = "failed"
+            step["reason"] = (
+                "--vault-root={!r} 无法确认不是生产 vault（客户端数据根 {}）："
+                "export 通道拒绝读生产源。请显式声明生产 vault：环境变量 "
+                "MUP_PROD_VAULT_ROOT=<生产 vault 根>；如确需只读导出生产源，"
+                "请显式加 --allow-production-vault-readonly".format(vault_root, detail))
             return rollback_entries
     for offset, row in enumerate(rows):
         order = call_index + offset + 1
@@ -3805,6 +3870,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         default_site)
     blocking, advisories = _downgrade_seed_pcm_blocking(
         tables, blocking, advisories, default_site=default_site, probe_site=default_site)
+    # blocking 是**失败原因**，必须同时进 errors：只看 errors 的调用方（Excel 驱动脚本、
+    # 监控、人工排障）此前拿到的是 {ok:false, steps:[], errors:[]} —— 报了失败却没说为什么。
+    # warnings 保留同样的逐条文本（既有报告/测试按 warnings 读，不能删）。
+    blocking_errors = [item["message"] for item in blocking]
     for item in blocking:
         warnings.append("[预检-blocking] " + item["message"])
     for item in advisories:
@@ -3815,13 +3884,21 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "status": "failed", "started_at": started_at,
                 "finished_at": _now_iso(),
                 "in_flight": None,
-                "errors": [], "warnings": warnings, "steps": [],
-                "stopped": "全链预检 blocking（{} 项）——见 warnings 逐条边界".format(len(blocking)),
+                "errors": blocking_errors, "warnings": warnings, "steps": [],
+                "stopped": "全链预检 blocking（{} 项）——见 errors/warnings 逐条边界".format(len(blocking)),
+                # errors 非空不再等于「Excel 输入有问题」：预检拦的是库内前置缺失，
+                # 退出码仍按 EXIT_CHAIN（常量注释：预检或某一步失败）。failure_stage 只
+                # 供 main() 区分这两种失败，不是新的错误载体。
+                "failure_stage": "chain",
                 "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
                 "tile_plan": tile_plan}
 
     steps: list[dict] = []
     stopped: Optional[str] = None
+    # P1 #5：队列级失败原因。此前 steps 为空时报告是 {ok:false, steps:[], errors:[]}
+    # ——报了失败却没有任何诊断（_skel_apply2.json 就是这样一次无诊断中止）。
+    # 步级失败的原因在 steps[].reason；队列级（循环本身抛异常）没有步可挂，只能进这里。
+    queue_errors: list[str] = []
     call_index = 0
     # G3：按执行顺序记录每一次调用留下的 rollback.sql（级联回滚吃这个序列，逆序跑）。
     rollback_plan: list[dict] = []
@@ -3933,6 +4010,107 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     "recovery_hint": "确认 out_dir 可写/磁盘有空间后重跑",
                 },
             }
+
+    def _absorb_aborted_call(*, step_message: str, call_code: str,
+                             label: str, state: str) -> None:
+        """把「已发起、未拿到结果」的那次调用补进撤销面（中断与队列级异常共用）。
+
+        导出通道用 in_flight_box 登记（返回后才清空）；接口通道两者同值。兜底读局部
+        in_flight：万一异常落在 _run_interface 返回后的结果加工窗口，这次调用的
+        journal 也还在撤销面里。
+
+        label/state 只是文案：中断说「被中断」，队列级异常说「异常中止」，撤销面的
+        记账口径（rollback_plan / rollback_gaps / file_journals / steps）完全一致。
+        """
+        nonlocal in_flight
+        in_flight = in_flight_box["current"] or in_flight
+        if not (apply and in_flight is not None):
+            return
+        # 打断可能落在「撤销面已登记、in_flight 尚未清空」的窗口：同一次调用
+        # 已在 rollback_plan 里就不再重复登记。
+        already_registered = any(
+            item.get("order") == in_flight["order"]
+            and item.get("sheet") == in_flight["sheet"]
+            for item in rollback_plan)
+        # P0-2：export-result 走专用分支，没有 rollback.sql（零库写），撤销面只有
+        # 本次派生的文件 journal；接口调用则从写者日志/已落盘 rollback.sql 恢复。
+        export_only = bool(in_flight.get("export_journal_only"))
+        if export_only:
+            sql_path, file_path, file_created = None, None, None
+        else:
+            # 被打断的这次调用没有结果 JSON：从写者日志/已落盘 rollback.sql 恢复撤销面。
+            sql_path, file_path, file_created = _recover_interrupted_artifact(in_flight)
+        rollback_item = {"order": in_flight["order"], "sheet": in_flight["sheet"],
+                         "section": in_flight["section"], "mode": mode, "db": db,
+                         "sql_path": sql_path, "exists": bool(sql_path),
+                         "interface_ok": False, "auto_rollback": None,
+                         "interrupted": True}
+        if export_only:
+            rollback_item["no_db_writes"] = True
+        if file_path:
+            rollback_item["file_path"] = file_path
+            if file_created is not None:
+                rollback_item["file_created"] = file_created
+        # P0-2：本次调用派生的 journal 必须同时进 rollback_item / rollback_plan
+        # 与 file_journals——否则中断后自动回滚只知道库面，文件面会成孤儿，
+        # 而报告仍会写「无遗留」。
+        journal_path = in_flight.get("file_journal")
+        journal_exists = False
+        if journal_path:
+            journal_exists = Path(journal_path).is_file()
+            rollback_item["file_journal"] = str(journal_path)
+            rollback_item["file_journal_exists"] = journal_exists
+            if journal_exists and Path(journal_path) not in file_journals:
+                file_journals.append(Path(journal_path))
+        if not already_registered:
+            rollback_plan.append(rollback_item)
+        if sql_path is None:
+            if export_only:
+                if journal_path and journal_exists:
+                    warnings.append(
+                        "[{}] 第 {} 次调用（sheet={}）的导出 journal 已记录，"
+                        "按它撤销本次已写文件: {}"
+                        .format(label, in_flight["order"], in_flight["sheet"], journal_path))
+                else:
+                    warnings.append(
+                        "[{}] 第 {} 次调用（sheet={}）未生成导出 journal："
+                        "该次调用没有已记录的文件写盘（导出零库写）"
+                        .format(label, in_flight["order"], in_flight["sheet"]))
+            else:
+                gap = ("[{}] 第 {} 次调用（sheet={}）{}且没有可恢复的 rollback.sql："
+                       "若接口已写库，本工具无法自动清理，请人工核对"
+                       .format(label, in_flight["order"], in_flight["sheet"], state))
+                if journal_path and journal_exists:
+                    gap += "；文件面按 journal 撤销（{}）".format(journal_path)
+                warnings.append(gap)
+                # 必须进 gap：否则 rollback_sequence 跳过该段、run_rollback 仍报 ok，
+                # 中断后 main 会误打「无遗留文件」。
+                rollback_gaps.append(gap)
+        else:
+            warnings.append(
+                "[{}] 已从第 {} 次调用（sheet={}）恢复撤销面: {}"
+                .format(label, in_flight["order"], in_flight["sheet"], sql_path))
+        step_ref = in_flight.get("step")
+        if isinstance(step_ref, dict):
+            existing_calls = step_ref.get("calls") or []
+            duplicate_call = any(
+                call.get("interrupted")
+                or (journal_path
+                    and call.get("file_journal") == str(journal_path))
+                for call in existing_calls)
+            if not duplicate_call:
+                call_entry = {
+                    "argv": in_flight["argv"], "exit_code": None, "ok": False,
+                    "message": step_message,
+                    "code": call_code, "rollback": sql_path,
+                    "interrupted": True}
+                if journal_path:
+                    call_entry["file_journal"] = str(journal_path)
+                step_ref["calls"].append(call_entry)
+            step_ref["status"] = "failed"
+            step_ref["reason"] = step_message
+            if step_ref not in steps:
+                steps.append(step_ref)
 
     try:
         for sheet, section, output_probe in CHAIN:
@@ -4182,10 +4360,13 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 # 不再静默 ok。
                 # 2026-11-10：作用域不再只有「站点」这一种——curtailment/large-park 的探针按
                 # 行上的综合名问（探针自己声明 params_required，见 _probe_targets）。
+                # 2026-11-17 P1 #3：terrain 的目标还带**探针名**——`--mount-stream` 与 `--tif`
+                # 在库里留下的对象不同（挂载三行 vs GeoData+Files），探针名随行上的来源走，
+                # 不再由板块声明的单一 outputProbe 决定。
                 probe_hits: list[tuple[Optional[str], Optional[dict], dict]] = []
-                for probe_site, probe_params in _probe_targets(output_probe, sheet, rows,
-                                                               default_site):
-                    for result_row in sr.run_probe(reader, db, output_probe, probe_site,
+                for probe_name, probe_site, probe_params in _probe_targets(
+                        output_probe, sheet, rows, default_site):
+                    for result_row in sr.run_probe(reader, db, probe_name, probe_site,
                                                    params=probe_params):
                         probe_hits.append((probe_site, probe_params, result_row))
                 step["probes"]["output"] = []
@@ -4247,96 +4428,22 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         interrupted = True
         stopped = "全链 Apply 被用户中断 (KeyboardInterrupt)"
         warnings.append("[中断] 用户触发 KeyboardInterrupt，已中断后续步骤执行；已执行步骤记入 rollback_plan")
-        # 导出通道用 in_flight_box 登记（返回后才清空）；接口通道两者同值。
-        # 兜底读局部 in_flight：万一打断落在 _run_interface 返回后的结果加工窗口，
-        # 这次调用的 journal 也还在撤销面里。
-        in_flight = in_flight_box["current"] or in_flight
-        if apply and in_flight is not None:
-            # 打断可能落在「撤销面已登记、in_flight 尚未清空」的窗口：同一次调用
-            # 已在 rollback_plan 里就不再重复登记。
-            already_registered = any(
-                item.get("order") == in_flight["order"]
-                and item.get("sheet") == in_flight["sheet"]
-                for item in rollback_plan)
-            # P0-2：export-result 走专用分支，没有 rollback.sql（零库写），撤销面只有
-            # 本次派生的文件 journal；接口调用则从写者日志/已落盘 rollback.sql 恢复。
-            export_only = bool(in_flight.get("export_journal_only"))
-            if export_only:
-                sql_path, file_path, file_created = None, None, None
-            else:
-                # 被打断的这次调用没有结果 JSON：从写者日志/已落盘 rollback.sql 恢复撤销面。
-                sql_path, file_path, file_created = _recover_interrupted_artifact(in_flight)
-            rollback_item = {"order": in_flight["order"], "sheet": in_flight["sheet"],
-                             "section": in_flight["section"], "mode": mode, "db": db,
-                             "sql_path": sql_path, "exists": bool(sql_path),
-                             "interface_ok": False, "auto_rollback": None,
-                             "interrupted": True}
-            if export_only:
-                rollback_item["no_db_writes"] = True
-            if file_path:
-                rollback_item["file_path"] = file_path
-                if file_created is not None:
-                    rollback_item["file_created"] = file_created
-            # P0-2：本次调用派生的 journal 必须同时进 rollback_item / rollback_plan
-            # 与 file_journals——否则中断后自动回滚只知道库面，文件面会成孤儿，
-            # 而报告仍会写「无遗留」。
-            journal_path = in_flight.get("file_journal")
-            journal_exists = False
-            if journal_path:
-                journal_exists = Path(journal_path).is_file()
-                rollback_item["file_journal"] = str(journal_path)
-                rollback_item["file_journal_exists"] = journal_exists
-                if journal_exists and Path(journal_path) not in file_journals:
-                    file_journals.append(Path(journal_path))
-            if not already_registered:
-                rollback_plan.append(rollback_item)
-            if sql_path is None:
-                if export_only:
-                    if journal_path and journal_exists:
-                        warnings.append(
-                            "[中断] 第 {} 次调用（sheet={}）的导出 journal 已记录，"
-                            "按它撤销本次已写文件: {}"
-                            .format(in_flight["order"], in_flight["sheet"], journal_path))
-                    else:
-                        warnings.append(
-                            "[中断] 第 {} 次调用（sheet={}）未生成导出 journal："
-                            "该次调用没有已记录的文件写盘（导出零库写）"
-                            .format(in_flight["order"], in_flight["sheet"]))
-                else:
-                    gap = ("[中断] 第 {} 次调用（sheet={}）被中断且没有可恢复的 rollback.sql："
-                           "若接口已写库，本工具无法自动清理，请人工核对"
-                           .format(in_flight["order"], in_flight["sheet"]))
-                    if journal_path and journal_exists:
-                        gap += "；文件面按 journal 撤销（{}）".format(journal_path)
-                    warnings.append(gap)
-                    # 必须进 gap：否则 rollback_sequence 跳过该段、run_rollback 仍报 ok，
-                    # 中断后 main 会误打「无遗留文件」。
-                    rollback_gaps.append(gap)
-            else:
-                warnings.append(
-                    "[中断] 已从第 {} 次调用（sheet={}）恢复撤销面: {}"
-                    .format(in_flight["order"], in_flight["sheet"], sql_path))
-            step_ref = in_flight.get("step")
-            if isinstance(step_ref, dict):
-                existing_calls = step_ref.get("calls") or []
-                duplicate_call = any(
-                    call.get("interrupted")
-                    or (journal_path
-                        and call.get("file_journal") == str(journal_path))
-                    for call in existing_calls)
-                if not duplicate_call:
-                    call_entry = {
-                        "argv": in_flight["argv"], "exit_code": None, "ok": False,
-                        "message": "用户中断：接口未返回结果",
-                        "code": "interrupted", "rollback": sql_path,
-                        "interrupted": True}
-                    if journal_path:
-                        call_entry["file_journal"] = str(journal_path)
-                    step_ref["calls"].append(call_entry)
-                step_ref["status"] = "failed"
-                step_ref["reason"] = "用户中断：接口未返回结果"
-                if step_ref not in steps:
-                    steps.append(step_ref)
+        _absorb_aborted_call(step_message="用户中断：接口未返回结果",
+                             call_code="interrupted", label="中断", state="被中断")
+    except Exception as exc:  # noqa: BLE001 — 队列级异常同样要留下撤销面与失败原因
+        # P1 #5：队列级异常（build_argv/预检/写盘/接口通道自身抛错）此前会直接冒到
+        # main()，落盘的 manifest 停在 running、报告里没有任何原因（_skel_apply2.json
+        # 的 ok=false/steps=[]/errors=[] 就是这样一次无诊断中止）。这里把异常收敛成
+        # 一次「失败的运行」：原因进 errors，已发起未返回的那次调用按中断同口径补进
+        # 撤销面，随后照常走自动回滚与终态 manifest 落盘。
+        # 注意 BaseException（SystemExit / 模拟 SIGKILL 的测试异常）不在此列，仍会穿透。
+        detail = str(exc).strip().splitlines()
+        reason = "{}: {}".format(type(exc).__name__, detail[0] if detail else "")
+        queue_errors.append(reason)
+        stopped = "队列级异常中止——见 errors：{}".format(reason)
+        warnings.append("[异常] 全链执行中止：{}".format(reason))
+        _absorb_aborted_call(step_message="队列级异常：接口未返回结果（{}）".format(type(exc).__name__),
+                             call_code="exception", label="异常", state="异常中止")
     if not apply:
         genuine = [s for s in steps if s.get("status") == "failed"]
         if genuine:
@@ -4380,7 +4487,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               "status": final_status,
               "started_at": started_at,
               "finished_at": finished_at,
-              "errors": [], "warnings": warnings, "steps": steps,
+              # P1 #5：errors 是**失败原因**清单。此前这里恒为 []，队列级异常时报告是
+              # {ok:false, steps:[], errors:[]}——调用方无从知道为什么失败。预检 blocking
+              # 的原因在下方早退分支进 errors；步级失败的原因在 steps[].reason；只有
+              # 「队列本身抛异常」没有步可挂，落到 queue_errors。
+              "errors": queue_errors, "warnings": warnings, "steps": steps,
+              # 失败阶段（不是新的错误载体，只给退出码用）：队列级异常属运行期失败，
+              # 按 EXIT_CHAIN；None=沿用「errors 非空 ⇒ 输入/校验失败」的既有判据。
+              "failure_stage": "chain" if queue_errors else None,
               # 分幅解析结果（2026-11-16）：只解析+校验+报告，不挂载（见 build_tile_plan）。
               "tile_plan": tile_plan,
               "stopped": stopped, "interrupted": interrupted,
@@ -5045,8 +5159,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         elif report["ok"]:
             print("[OK] 全链{}完成；manifest: {}".format(
                 "写库" if args.apply else "dry-run", manifest_file))
-    return EXIT_OK if report["ok"] else \
-        (EXIT_INPUT if report["errors"] else EXIT_CHAIN)
+    if report["ok"]:
+        return EXIT_OK
+    # P1 #5：errors 非空不再单义地表示「Excel 输入/校验失败」。预检 blocking 与队列级
+    # 异常同样是「报了失败」，但它们属于运行期停链（EXIT_CHAIN=3），不是输入错误（2）。
+    # 由报告里的 failure_stage 显式区分，不再靠「errors 空不空」猜。
+    if report.get("failure_stage") == "chain":
+        return EXIT_CHAIN
+    return EXIT_INPUT if report["errors"] else EXIT_CHAIN
 
 
 if __name__ == "__main__":

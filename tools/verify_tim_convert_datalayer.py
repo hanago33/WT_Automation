@@ -389,7 +389,8 @@ def main(argv: list[str] | None = None) -> int:
             base = unpack_samples(Path(args.zip), tmp_samples)
         out_dir = Path(args.out_dir) if args.out_dir else \
             Path(args.bak_dir) / "tim_convert_verify_out"
-        golden = Path(args.golden) if args.golden else mw._prod_vault_root()
+        # 金样要「有数据的那个 vault」，不是守卫参照：用 _data_vault_root。
+        golden = Path(args.golden) if args.golden else mw._data_vault_root()
         if golden and golden.is_dir():
             # 生产 Vault 只读反查金样（与 mup_weather_import.resolve_internal_tim 同口径）
             try:

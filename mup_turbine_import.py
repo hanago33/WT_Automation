@@ -87,8 +87,6 @@ __all__ = [
 ]
 
 SQLCMD_DEFAULT = mup_sql.DEFAULT_SQLCMD
-DEFAULT_DB = "MUPLocalDb"
-PROD_DB_NAMES = {"MUPLocalDb"}  # 兼容常量，不再参与判定；真实生产库名单由 MUP_PROD_DBS 在调用期决定（见 mup_sql）
 DEFAULT_LOCALE_LCID = 30724  # GUI SelectedCulture='zh'；blob byte-exact 的关键②
 
 DISC_POWER_COLL = "MTDWindTurbineTypeAirDensityTurbulenceIntensityCurveCollection"

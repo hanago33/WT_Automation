@@ -924,6 +924,10 @@ class TestG5PreflightSiteRetarget(unittest.TestCase):
                               query_rows=self._rows(), runner=_rollback_runner(calls))
         self.assertFalse(report["ok"])
         self.assertIn("全链预检 blocking", report["stopped"])
+        # P1 #5：预检拦截是**失败原因**，errors 必须非空——此前只有 warnings 有文本，
+        # 调用方读到 {ok:false, steps:[], errors:[]} 无从知道为什么没起跑。
+        self.assertTrue(report["errors"], "预检 blocking 却 errors 为空，失败原因丢了")
+        self.assertIn("synthesis_seed_rows", " ".join(report["errors"]))
         self.assertEqual(calls, [], "被拦住了却还起了接口")
 
 
@@ -1294,6 +1298,146 @@ class TestExcelFlagWiringP2(unittest.TestCase):
         argv = eb.build_argv("roughness", [row], "MUPLocalDb_x_verify", False, "s",
                              [Path.cwd()], None, None)[0]
         self.assertNotIn("--allow-info-mismatch", argv)
+
+
+class TestTerrainProbePerSourceMode(unittest.TestCase):
+    """P1 #3（2026-11-17）：terrain 写后探针必须按**行上声明的来源**取判据。
+
+    两种模式在库里留下的对象不是同一批：
+      · `--mount-stream` 只写挂载三行（EnvironmentData + DataSource +
+        Case_EnvironmentDatas），**不写** dbo.GeoData / dbo.Files；
+      · `--tif` 一定写全局库两行（Files + GeoData），不带 site/mount-site 时没有挂载行。
+
+    此前 terrain 的 outputProbe 恒为 `terrain_mounted`：tif 全局导入必被记
+    「写后探针 missing」判失败。反过来若统一改成 `terrain_geodata_rows`，
+    mount-stream 又会被同样误杀。两个方向各钉一条，缺一不可。
+    """
+
+    def _run(self, sheets, marker_rows):
+        calls = []
+        path = _write_book(sheets)
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows_by_marker(marker_rows),
+                              runner=_rollback_runner(calls), sql_runner=_ok_sql)
+        step = next(s for s in report["steps"] if s["sheet"] == "terrain")
+        return report, step, calls
+
+    def test_mount_stream_row_asserts_mount_not_geodata(self):
+        """mount-stream 行：GeoData=0（本来就该是 0）不得判失败，判据是挂载行。"""
+        report, step, calls = self._run(
+            {"site": [SAMPLE_SITE], "terrain": [SAMPLE_TERRAIN]},
+            {"MTDSiteOrographyData": 1, "dbo.GeoData": 0})
+
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertEqual(step["status"], "ok", step.get("reason"))
+        probes = [item["probe"] for item in step["probes"]["output"]]
+        self.assertEqual(probes, ["terrain_mounted"], probes)
+        self.assertIn("--mount-stream", next(c for c in calls if "terrain" in c[0])[1])
+
+    def test_tif_row_asserts_geodata_not_mount(self):
+        """tif 全局行：没有挂载行（MTDSiteOrographyData=0）不得判失败，判据是 GeoData。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tif = Path(tmp) / "dem.tif"
+            tif.write_bytes(b"II*\x00")
+            # 列序见 TERRAIN_COLUMNS：site, mount-stream, tif, terrain-name, ...
+            row = [None, None, str(tif), "地形A", None, None, None, None, None,
+                   None, None, None, None, None, None]
+            report, step, calls = self._run(
+                {"site": [SAMPLE_SITE], "terrain": [row]},
+                {"MTDSiteOrographyData": 0, "dbo.GeoData": 1})
+
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertEqual(step["status"], "ok", step.get("reason"))
+        probes = [item["probe"] for item in step["probes"]["output"]]
+        self.assertEqual(probes, ["terrain_geodata_rows"], probes)
+        self.assertIn("--tif", next(c for c in calls if "terrain" in c[0])[1])
+
+    def test_tiles_only_row_runs_no_output_probe(self):
+        """只声明分幅的行本轮不产出调用 ⇒ 也没有写后断言可做（不是「必然 missing」）。"""
+        row = [None, None, None, None, None, None, None, None, None,
+               None, None, None, None, None, None, None, None, "N39E116", None, None]
+        calls = []
+        path = _write_book({"terrain": [row]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows_by_marker({}), runner=_rollback_runner(calls),
+                              sql_runner=_ok_sql)
+        step = next(s for s in report["steps"] if s["sheet"] == "terrain")
+        self.assertEqual(step["status"], "ok", step.get("reason"))
+        self.assertEqual(step["calls"], [])
+        # 闸门照跑，但目标清单为空 ⇒ 一条断言都没发（不是发了一条必然 missing 的）。
+        self.assertEqual(step["probes"]["output"], [])
+        self.assertIn("deferred", step)
+
+
+class TestQueueLevelExceptionDiagnostics(unittest.TestCase):
+    """P1 #5（2026-11-17）：队列级异常不得留下「报了失败却没有原因」的报告。
+
+    事故原路径：接口通道/预检/build_argv 自身抛错时异常直接冒到 main，落盘 manifest
+    停在 running，报告是 {ok:false, steps:[], errors:[]}——调用方无从知道为什么失败，
+    也看不到那次已发起调用的撤销面。修法：异常收敛成一次失败运行（原因进 errors、
+    在飞调用按中断同口径补进 rollback_plan），随后照常自动回滚 + 落终态 manifest。
+    """
+
+    def test_exception_mid_call_is_reported_and_rolled_back(self):
+        def exploding_runner(script, command, work_dir):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (work_dir / "rollback.sql").write_text("-- rollback project\nDELETE x;\n",
+                                                   encoding="utf-8")
+            raise RuntimeError("通道炸了\n第二行细节")
+
+        sql_seen = []
+
+        def _sql(db, sql):
+            sql_seen.append(sql)
+            return {"ok": True, "exit_code": 0, "message": ""}
+
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_fake_rows(1), runner=exploding_runner,
+                              sql_runner=_sql)
+
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["interrupted"], "队列级异常不是用户中断，两者不能混记")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["failure_stage"], "chain")
+        self.assertEqual(report["errors"], ["RuntimeError: 通道炸了"], report["errors"])
+        self.assertIn("队列级异常中止", report["stopped"])
+        # 已发起未返回的那次调用必须在撤销面里，且撤销面真跑过。
+        item = next(i for i in report["rollback_plan"] if i["sheet"] == "project")
+        self.assertTrue(item["interrupted"])
+        self.assertFalse(item["interface_ok"])
+        self.assertTrue(item["sql_path"] and Path(item["sql_path"]).is_file())
+        self.assertEqual(len(sql_seen), 1, sql_seen)
+        self.assertIn("rollback project", sql_seen[0])
+        self.assertTrue(report["rollback_summary"]["ok"], report["rollback_summary"])
+        calls = [c for step in report["steps"] for c in (step.get("calls") or [])]
+        self.assertEqual([c["code"] for c in calls], ["exception"])
+
+    def test_main_returns_chain_exit_and_persists_the_reason(self):
+        """main 必须把这类失败当运行期失败（EXIT_CHAIN），并把原因写进 manifest。"""
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        report = {
+            "ok": False, "mode": "apply", "db": "MUPLocalDb_x_verify",
+            "errors": ["RuntimeError: 通道炸了"], "warnings": [], "steps": [],
+            "stopped": "队列级异常中止", "interrupted": False,
+            "failure_stage": "chain", "rollback_gaps": [], "rollback_plan": [],
+            "rollback_summary": {"ok": True, "mode": "rollback", "segments": [],
+                                 "errors": [], "gaps": [], "stopped": None},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            with patch.object(eb, "run_chain", return_value=report), \
+                    redirect_stdout(StringIO()):
+                rc = eb.main(["--excel", str(path), "--db", "MUPLocalDb_x_verify",
+                              "--apply", "--out-dir", str(out_dir), "--json"])
+            self.assertEqual(rc, eb.EXIT_CHAIN)
+            manifest = json.loads(
+                (out_dir / "excel_build_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["errors"], ["RuntimeError: 通道炸了"])
+            self.assertEqual(manifest["failure_stage"], "chain")
 
 
 if __name__ == "__main__":

@@ -68,6 +68,29 @@ class _App:
         return [self._window]
 
 
+class _TypeKeysRaises(_Window):
+    """模拟冷启动竞态：控件矩形已能取到，但 type_keys 时元素还不可见。
+
+    ``exc`` 为 None 表示"第 fail_times 次之后恢复正常"，用于验证重试路径；
+    给异常实例则每次都抛，用于验证超时后 fail-closed 而不是崩出去。
+    """
+
+    def __init__(self, elements, exc, fail_times=None):
+        super().__init__(elements)
+        self._exc = exc
+        self._fail_times = fail_times
+        self.type_keys_calls = 0
+
+    def set_focus(self):
+        return self
+
+    def type_keys(self, *args, **kwargs):
+        self.type_keys_calls += 1
+        if self._fail_times is not None and self.type_keys_calls > self._fail_times:
+            return None
+        raise self._exc
+
+
 WT_RECT = _Rect(1200, 560, 1260, 620)
 
 
@@ -336,6 +359,60 @@ class LoginSuccessCriterionTests(unittest.TestCase):
     def test_success_requires_main_window(self):
         self.assertTrue(self._login(
             _Window([_Element("MainPage_Button_Microscale")])))
+
+
+class ColdStartNotReadyRetryTests(unittest.TestCase):
+    """2026-11-17 实测回归：登录页控件已在 UIA 树里但还没翻成可操作。
+
+    ``type_keys`` 的 ``verify_actionable()`` 会抛 ``ElementNotVisible`` 等，
+    它们是 ``RuntimeError`` 子类且 ``str()`` 为空——旧实现直接上抛，切库工具打印出
+    ``[FAIL] 启动/登录失败: `` 后面一片空白，看起来像未知故障，实际登录是成功的。
+    现在必须在 deadline 内重试；真超时则返回 False（fail-closed），不是崩出去。
+    """
+
+    LOGIN_PAGE = [_Element(text="用户名"), _Element(text="密码"), _Element(text="登录")]
+
+    def _login(self, window, timeout=5):
+        app = _App(window)
+        fake_app = mock.Mock()
+        fake_app.connect.return_value = app
+        with mock.patch.object(mla, "Application", return_value=fake_app), \
+                mock.patch.object(mla, "_mup_pids", return_value=[1234]), \
+                mock.patch.object(mla, "mouse"), \
+                mock.patch.object(mla.time, "time", side_effect=_fake_clock()), \
+                mock.patch.object(mla.time, "sleep", lambda _s: None):
+            return mla.login(timeout=timeout, password="pw", dashboard=False)
+
+    def test_not_visible_is_retried_until_ready(self):
+        # 第一轮 type_keys 抛 ElementNotVisible()，第二轮恢复正常 -> 登录应当成功。
+        w = _TypeKeysRaises(
+            self.LOGIN_PAGE + [_Element("MainPage_Button_Microscale")],
+            mla.ElementNotVisible(), fail_times=1)
+        self.assertTrue(self._login(w))
+        self.assertGreater(w.type_keys_calls, 1)
+
+    def test_not_enabled_is_retried_until_ready(self):
+        w = _TypeKeysRaises(
+            self.LOGIN_PAGE + [_Element("MainPage_Button_Microscale")],
+            mla.ElementNotEnabled(), fail_times=1)
+        self.assertTrue(self._login(w))
+
+    def test_persistent_not_ready_fails_closed_after_deadline(self):
+        # 一直不可操作：必须耗尽 deadline 后返回 False，而不是把空消息异常抛给调用方。
+        w = _TypeKeysRaises(
+            self.LOGIN_PAGE + [_Element("MainPage_Button_Microscale")],
+            mla.ElementNotVisible())
+        self.assertFalse(self._login(w, timeout=5))
+        self.assertGreater(w.type_keys_calls, 1)
+
+    def test_other_errors_are_not_swallowed(self):
+        # 只吞「元素还没就绪」这三类；其它异常照常上抛，不掩盖真缺陷。
+        w = _TypeKeysRaises(
+            self.LOGIN_PAGE + [_Element("MainPage_Button_Microscale")],
+            RuntimeError("boom"), fail_times=1)
+        with self.assertRaises(RuntimeError):
+            self._login(w)
+        self.assertEqual(w.type_keys_calls, 1)
 
 
 if __name__ == "__main__":

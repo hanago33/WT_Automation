@@ -78,8 +78,6 @@ __all__ = [
 
 MUP_DIR_DEFAULT = r"H:\Program Files\Meteodyn\MeteodynUniverse"
 SQLCMD_DEFAULT = mup_sql.DEFAULT_SQLCMD
-DEFAULT_DB = "MUPLocalDb"
-PROD_DB_NAMES = {"MUPLocalDb"}  # 兼容常量，不再参与判定；真实生产库名单由 MUP_PROD_DBS 在调用期决定（见 mup_sql）
 
 
 def is_prod_db(db: str) -> bool:
@@ -440,10 +438,53 @@ def hex_length_reason(hex_token: str, data_length_token: str,
 
 
 def _prod_vault_root() -> Optional[Path]:
-    # 生产 Vault 根（只读解析）：仅用于读取源 .tim 与「副本库不得配对生产 vault」比对。
+    # 生产 Vault 根（只读解析）：**只**用于「副本库不得配对生产 vault」比对。
+    # 口径归 mup_paths.production_vault_root() 独有：它按「有项目产物」识别生产 vault
+    # 并排除当前在用 vault，而不是按 mtime 取最新——换库首次登录会新建一个空 local_*，
+    # 比生产 vault 还新，按 mtime 必然选错，守卫就形同虚设（fail-open）。
+    # 返回 None 只表示「认不出」，**不等于**「没有生产 vault」：三态判定统一走
+    # copy_vault_guard() → mup_paths.copy_vault_verdict()，认不出即 fail-closed。
     try:
-        import mup_paths  # 复用既有解析（env -> ini -> 盘符探测）
-        base = mup_paths.vault_root(None) or mup_paths.newest_local(mup_paths.data_root())
+        import mup_paths
+        base = mup_paths.production_vault_root()
+        return Path(base) if base else None
+    except Exception:
+        return None
+
+
+def copy_vault_guard(db: str, vault_root, prod_vault_root=None) -> Optional[ImportResult]:
+    """「副本库不得配对生产 vault」守卫（weather/terrain 写者与 export 通道共用）。
+
+    返回 None 表示放行；返回 ImportResult 表示必须拒。
+    与旧写法的关键差别：**认不出生产参照也拒**（fail-closed）。旧写法
+    `if prod_vault_root and <相等>` 把「认不出」当成「没有生产 vault」，客户端正指着
+    生产 vault 时守卫直接失效，.tim/.tif 就落进生产 vault——而 rollback.sql 只删库行、
+    不清理文件，孤儿文件只能人工找。
+    """
+    if is_prod_db(db):
+        return None  # 生产库有自己的 --danger-write-prod 门禁，与本守卫无关
+    import mup_paths
+    verdict, detail = mup_paths.copy_vault_verdict(vault_root, prod_vault_root)
+    if verdict == mup_paths.VERDICT_IS_PROD:
+        return ImportResult(
+            False, ImportCode.DB_GUARD,
+            f"副本库 {db} 需配对副本 vault：--vault-root 不得指向生产 vault（{detail}）；"
+            "文件只允许复制到副本/沙盒 vault")
+    if verdict == mup_paths.VERDICT_UNKNOWN:
+        return ImportResult(
+            False, ImportCode.DB_GUARD,
+            f"副本库 {db} 无法确认 --vault-root（{vault_root}）不是生产 vault"
+            f"（客户端数据根 {detail}）；文件只允许复制到副本/沙盒 vault。"
+            "请显式声明生产 vault：环境变量 MUP_PROD_VAULT_ROOT=<生产 vault 根>")
+    return None
+
+
+def _data_vault_root() -> Optional[Path]:
+    # 真实数据所在的 Vault 根（只读）：用于 --tim-from 按名反查源 .tim。
+    # 与 _prod_vault_root 分开：读源要「有文件的那个」，守卫参照要「生产那个」。
+    try:
+        import mup_paths
+        base = mup_paths.data_vault_root()
         return Path(base) if base else None
     except Exception:
         return None
@@ -1544,12 +1585,9 @@ def apply_plan(db: str, plan: WritePlan | MultiWritePlan, vault_root: Optional[P
                                 "缺少 vault 根：文件只允许写入显式指定的沙盒/副本 vault")
         if prod_vault_root is None:
             prod_vault_root = _prod_vault_root()
-        if not is_prod_db(db) and prod_vault_root and \
-                Path(vault_root).resolve() == Path(prod_vault_root).resolve():
-            return ImportResult(
-                False, ImportCode.DB_GUARD,
-                f"副本库 {db} 需配对副本 vault：--vault-root 不得指向生产 vault（{prod_vault_root}）；"
-                "文件只允许复制到副本/沙盒 vault")
+        refused = copy_vault_guard(db, vault_root, prod_vault_root)
+        if refused is not None:
+            return refused
         try:
             journal = mup_file_journal.as_journal(file_journal)
         except mup_file_journal.FileJournalError as exc:
@@ -1949,11 +1987,14 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
 
     if files.tim is None and tim_from:
         try:
-            # 源文件永远从真实 Vault 反查；vault_root 只决定写入落点
-            src_root = _prod_vault_root()
+            # 源文件永远从「真实数据所在」的 Vault 反查；vault_root 只决定写入落点。
+            # 这里不能用 _prod_vault_root（它排除当前 vault）：生产机上客户端就指着生产
+            # vault，排除后反而找不到源。
+            src_root = _data_vault_root()
             if src_root is None:
                 return ImportResult(False, ImportCode.DB_GUARD,
-                                    "无法定位生产 Vault（只读源）：请检查 mup_paths 解析")
+                                    "无法定位数据 Vault（只读源）：请检查 mup_paths 解析"
+                                    "或显式设置 MUP_PROD_VAULT_ROOT")
             found = resolve_internal_tim(source_db, tim_from, src_root)
         except Exception as exc:
             return ImportResult(False, ImportCode.DB_GUARD, f"无法按名反查 .tim: {exc}")
