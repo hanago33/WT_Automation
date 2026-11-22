@@ -513,3 +513,37 @@ def test_boolean_and_enum_coercion_align_with_excel(tmp_path):
     project_file_bad = _write_project(tmp_path / "project_bad_enum", data)
     manifest_bad = scan.scan_folder(project_file_bad.parent)
     assert "INVALID_VALUE" in _errors(manifest_bad)
+
+
+def test_pcm_requires_ground_elevation_like_excel_path(tmp_path):
+    """pcm=true 的 ground-elevation 判据与 Excel 路径共用 element_pcm_gap。
+
+    以前这里是 `"ground-elevation" not in row`（键缺席），而 Excel 路径是
+    `row.get(...) is None`（值缺席）；同一规则两种写法，空值行在两条路径上
+    判得不一样。现在两处都问 mup_excel_build.element_pcm_gap。
+    """
+    data = deepcopy(BASE_PROJECT)
+    data["overrides"]["element"] = [
+        {"kind": "mast", "label": "M1", "x": 38561500, "y": 3165100, "z": 80,
+         "pcm": True, "ground-elevation": 101},
+    ]
+    project_file = _write_project(tmp_path / "project_ok", data)
+    assert scan.scan_folder(project_file.parent)["errors"] == []
+
+    data["overrides"]["element"][0]["ground-elevation"] = None
+    project_file_bad = _write_project(tmp_path / "project_missing", data)
+    manifest_bad = scan.scan_folder(project_file_bad.parent)
+    assert "MISSING_METADATA" in _errors(manifest_bad)
+    assert any("pcm=true requires ground-elevation" in item["message"]
+               for item in manifest_bad["errors"])
+
+
+def test_element_pcm_gap_is_the_single_rule():
+    """三条分支：未声明 pcm / result / mast-turbine 缺地面高程。"""
+    assert eb.element_pcm_gap({"kind": "mast"}) is None
+    assert eb.element_pcm_gap({"kind": "result", "pcm": True}) == "result"
+    assert eb.element_pcm_gap({"kind": "mast", "pcm": True}) == "missing-ground-elevation"
+    assert eb.element_pcm_gap({"kind": "mast", "pcm": True, "ground-elevation": None}) \
+        == "missing-ground-elevation"
+    assert eb.element_pcm_gap({"kind": "mast", "pcm": True, "ground-elevation": 101.0}) is None
+    assert eb.element_pcm_gap({"kind": "turbine", "pcm": True, "ground-elevation": 0.0}) is None

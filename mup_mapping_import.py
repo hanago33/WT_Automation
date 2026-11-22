@@ -45,8 +45,10 @@ H:\\Rea\\rea-main\\99_synthesis\\mup-form-modules-uipath-codebuddy.md）
   · 跨度必须是步长的整数倍，否则计划期 input_invalid 硬拒（不 note+取整，见 MappingSpec.validate）。
   · 「站点没有 Case」「站点没有 0-9000 m 测风/风机元素」属前置条件缺失
     → precondition_missing(exit 7)，与「同名已存在」name_exists(exit 6) 分开（P4）。
-  · 站点合理性闸门：网格框必须与站点中心/半径同量级（"别天上地下"），
-    且站点的测风塔/风机元素高度须落在 0-9000 m（复刻 GUI 的前置门）。
+  · 站点合理性闸门：绘图框四个角点必须全部落在 `Sites.Radius` 内 —— R 是 GUI
+    标定的「正方形外接圆」半径（R=(√2/2)·L），所以这是 MUP 自己的几何不变式，
+    不是自造启发式；Radius 缺失时退回粗粒度中心偏移检查。另有前置门：
+    站点的测风塔/风机元素高度须落在 0-9000 m（复刻 GUI）。
 """
 from __future__ import annotations
 
@@ -71,6 +73,9 @@ DEFAULT_CONFIG_NAME = "CaseElementConfiguration"
 DEFAULT_HZ_COORD_TYPE = 1
 ELEMENT_HEIGHT_MIN = 0.0
 ELEMENT_HEIGHT_MAX = 9000.0
+# 站点中心/半径是用户既有数据，四舍五入到米（site_import 会把 R 取整）时
+# 正方形外接圆与角点可能差零点几米；1 m 容差只吸收取整，不放过真错位。
+CORNER_RADIUS_TOLERANCE_M = 1.0
 
 
 def _sql_float(value: float) -> str:
@@ -90,7 +95,6 @@ class MappingSpec:
     label: str = ""
     hz_coord_type: int = DEFAULT_HZ_COORD_TYPE
     config_name: str = DEFAULT_CONFIG_NAME
-    max_center_offset_factor: float = 3.0
     require_reference_element: bool = True
 
     @property
@@ -185,25 +189,64 @@ class MappingSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "Quad_HZCoordType 必须是整数 0/1/2"))
         return issues
 
+    def corners(self) -> list[tuple[float, float]]:
+        """四个角点（西北、东北、西南、东南）。"""
+        return [(self.nw_x, self.nw_y), (self.se_x, self.nw_y),
+                (self.nw_x, self.se_y), (self.se_x, self.se_y)]
+
+    def max_corner_distance(self, center_x: float, center_y: float) -> float:
+        """四个角点里离站点中心最远的那个的距离。"""
+        return max(math.hypot(x - float(center_x), y - float(center_y))
+                   for x, y in self.corners())
+
     def sanity_issues(self, center_x: float, center_y: float, radius: float) -> list[mw.ImportIssue]:
-        """「别天上地下」闸门：网格框必须与站点中心同量级，否则判为投影/坐标系填错。"""
+        """站点合理性闸门：绘图框必须落在站点计算域里，否则判为投影/坐标系/中心填错。
+
+        主规则（Radius > 0）：四个角点全部落在 `Sites.Radius` 以内。
+        这不是本脚本自造的启发式，而是 MUP 自己的几何不变式 —— GUI 把 R 标成
+        「WT 内圆半径 (R) … (正方形外接圆)」（WT_Launcher 属性行），
+        `wt_spatial_domain_calc` 里 R = (√2/2)·L 正是同一正方形的外接圆，
+        所以「正方形四角都在 R 内」等价于「绘图框就是那个计算域」。
+        2026-11-17 对生产库实测：DEMO 最远角 7637.8 m / R 8000 ✅，
+        test 最远角 21685.5 m / R 22185.5 ✅，202608_Test 21235.8 m / R 19237 ❌
+        （超 1998.8 m —— 该站 Sites 中心取自 DEM 包围盒中心，与绘图框中心差 2180 m，
+        旧闸门 radius×3=57.7 km 完全放行）。
+
+        兜底规则（Radius 缺失/非正）：退回粗粒度中心偏移闸门，
+        至少让带号/投影填错（几十~几百 km）仍然失败。
+        """
         issues: list[mw.ImportIssue] = []
         cx = (self.nw_x + self.se_x) / 2.0
         cy = (self.nw_y + self.se_y) / 2.0
-        offset = math.hypot(cx - float(center_x), cy - float(center_y))
-        limit = max(abs(float(radius)) * float(self.max_center_offset_factor), 5000.0)
-        if offset > limit:
+        try:
+            r = float(radius)
+        except (TypeError, ValueError):
+            r = 0.0
+        if not math.isfinite(r) or r <= 0:
+            offset = math.hypot(cx - float(center_x), cy - float(center_y))
+            limit = max(abs(r) * 3.0, 5000.0) if math.isfinite(r) else 5000.0
+            if offset > limit:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    "绘图框中心 (%.1f, %.1f) 距站点中心 (%s, %s) = %.1f m，超过 %.1f m 上限；"
+                    "多半是坐标系/带号填错（坐标必须与 Sites.Projection 同投影）" % (
+                        cx, cy, center_x, center_y, offset, limit),
+                    {"grid_center": [cx, cy], "offset_m": offset, "limit_m": limit,
+                     "radius": r}))
+            return issues
+
+        far = self.max_corner_distance(center_x, center_y)
+        if far > r + CORNER_RADIUS_TOLERANCE_M:
             issues.append(mw.ImportIssue(
                 mw.ImportCode.INPUT,
-                "绘图框中心 (%.1f, %.1f) 距站点中心 (%s, %s) = %.1f m，超过 %.1f m 上限；"
-                "多半是坐标系/带号填错（坐标必须与 Sites.Projection 同投影）" % (
-                    cx, cy, center_x, center_y, offset, limit),
-                {"grid_center": [cx, cy], "offset_m": offset, "limit_m": limit}))
-        span = max(abs(self.width), abs(self.north_south))
-        if float(radius) > 0 and span > float(radius) * 40.0:
-            issues.append(mw.ImportIssue(
-                mw.ImportCode.INPUT,
-                "绘图框跨度 %.0f m 远大于站点半径 %.0f m，疑似单位或坐标填错" % (span, radius)))
+                "绘图框超出站点计算域：最远角点距站点中心 %.1f m，而 Sites.Radius=%.1f m"
+                "（R 是绘图正方形的外接圆，四角都必须在圆内），超出 %.1f m。"
+                "两种成因：绘图框中心 (%.1f, %.1f) 与站点中心 (%s, %s) 不在同一点，"
+                "或该站 Radius 是旧值；请对齐两者后重试" % (
+                    far, r, far - r, cx, cy, center_x, center_y),
+                {"max_corner_m": far, "radius_m": r, "over_m": far - r,
+                 "grid_center": [cx, cy], "site_center": [float(center_x), float(center_y)],
+                 "corners": [list(p) for p in self.corners()]}))
         return issues
 
 

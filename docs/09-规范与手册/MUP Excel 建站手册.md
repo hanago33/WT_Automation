@@ -1001,6 +1001,7 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 |---|---|---|
 | `weather.height` | 气象数据的**测量高度** | tim 风速通道表头 |
 | `element.z` | 测风点相对地表高度（= 轮毂高） | CFT信息.txt |
+| `element.ground-elevation` | 点位**地面高程**（绝对海拔），不是轮毂高 | 测风塔取 `CFT信息.txt` 的 `elev`；风机项目不给，留空 |
 | `synthesis.element-height` | 综合选用的**气象高度** | 同 `weather.height` |
 | `synthesis.height` | 单塔且无 `element-height` 时的兜底标量 | 本入口显式写参考塔测量高度 |
 
@@ -1058,6 +1059,21 @@ PostCFD 分支**结构性不触发**，所以链产物踩不到；**外来数据
 （门禁是写者自己的 SQL，链不再判第二遍），也不保证综合读文件时磁盘可读。
 出现分歧时以生产证据为准：等待门只负责「什么时候可以进下一个业务步」，
 写者门禁仍是「能不能建这张卡」的唯一拦截点。
+
+### 7.2 地面高程 ≠ 轮毂高（PCM 点整体偏移）
+
+`element.ground-elevation` 与 `element.z` 是**两个概念**：PCM 点的绝对高度 =
+地面高程 + 相对高度（`mup_pcm.build_element_points` 返回 `z = ground_z + h`），
+所以地面高程错多少，该元素所有 PCM 点就整体偏多少。JWD 坐标文件只有
+name/x/y/轮毂高，**项目没有机位点海拔来源**；测风塔取 `CFT信息.txt` 的 `elev`
+（该栏也可能是空的）。本入口**逐行显式写 `pcm=None`**，不靠模板第 2 行兜底：
+模板那一格是 `true`，而 `_write_workbook` 用 `merged = dict(defaults)` 补键，
+行里不写就会静默继承——带着 `pcm=true` 却缺 `ground-elevation` 会被
+`validate_tables` 整表拒绝，更糟的是带着编出来的 `50` 去写 PCM 点。
+缺高程时同时在 `missing` 里点名（风机整批、测风塔按塔名），非致命。
+零综合首种子要走 PCM 键源时，必须在工作簿里补齐**全站** mast/turbine 的
+地面高程并把 `pcm` 置 true（只有部分元素声明凑不出完整键源，
+`_downgrade_seed_pcm_blocking` 会保持 blocking）。
 
 ### 其他坑
 

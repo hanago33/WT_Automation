@@ -972,6 +972,24 @@ def _cell_str(value: Any) -> str:
     return "" if text.lower() in {"none", "null"} else text
 
 
+def element_pcm_gap(row: dict) -> Optional[str]:
+    """element 行「pcm=true」的违规原因；None 表示合规。
+
+    单一判据，Excel 路径（validate_tables）与项目文件夹路径（mup_folder_scan）共用：
+      "result"                   —— 结果点没有计算点模型，不支持 pcm；
+      "missing-ground-elevation" —— mast/turbine 声明了 pcm 却没给地面高程。
+    只判「值在不在」，不判「值是不是本项目的实测值」——后者归生成侧（
+    mup_project_excel_fill.build_rows 对无来源的风机显式清空），不在这里猜。
+    """
+    if not row.get("pcm"):
+        return None
+    if row.get("kind") == "result":
+        return "result"
+    if not _cell_str(row.get("ground-elevation")):
+        return "missing-ground-elevation"
+    return None
+
+
 def _coerce(column: str, spec: dict, raw: Any, where: str) -> Any:
     """单格取值 + 类型转换；空值返回 None（走接口默认）。非法即抛 BuildError。"""
     if spec["type"] == "bool":
@@ -1573,11 +1591,11 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("kind") == "result" and not row.get("allow-unverified-result-point"):
             errors.append("{} kind=result 需要 allow-unverified-result-point=true"
                           "（结果点判别值 MTDElementPoint 属推断，显式确认后才可写）".format(where))
-        if row.get("pcm"):
-            if row.get("kind") == "result":
-                errors.append("{} kind=result 不支持 pcm=true（结果点无计算点模型）".format(where))
-            elif row.get("ground-elevation") is None:
-                errors.append("{} pcm=true 时每个 mast/turbine 必须填写 ground-elevation（地面高程）".format(where))
+        pcm_gap = element_pcm_gap(row)
+        if pcm_gap == "result":
+            errors.append("{} kind=result 不支持 pcm=true（结果点无计算点模型）".format(where))
+        elif pcm_gap == "missing-ground-elevation":
+            errors.append("{} pcm=true 时每个 mast/turbine 必须填写 ground-elevation（地面高程）".format(where))
         # 2026-11-16：顺带建配置。配置组成必须显式列出（没有任何推导规则），Excel 面
         # 也不允许留空——「建个空配置」只能从 CLI 用 --allow-empty 显式表达。
         if row.get("config-create"):
