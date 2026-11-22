@@ -204,17 +204,12 @@ def clear(path=None):
     return payload
 
 
-def format_wait_hint(minutes, snapshot=None):
-    """门等待期状态栏文案（纯函数，可单测；UI 每 30s 调一次）。
+def format_gate_detail(snapshot=None):
+    """只描述「在等谁、算到几成」，不含等待时长（状态栏与进度卡共用）。
 
-    `snapshot` = 门 `on_progress` 回调给的那份字典（stage/target/progress/...）。
-    没有百分比时绝不编数字：只报"在等谁 + 等了多久"。
+    两套状态词表（Vault 面 / DB 面）都认并把认不出的词记为「状态未知」；
+    没有百分比时绝不编数字。
     """
-    try:
-        waited = max(0, int(minutes or 0))
-    except (TypeError, ValueError):
-        waited = 0
-    text = "⏳ 完成门等待中，已等待 {} 分钟".format(waited)
     snap = snapshot if isinstance(snapshot, dict) else {}
     stage = str(snap.get("stage") or snap.get("section") or "").strip().lower()
     target = snap.get("target") if isinstance(snap.get("target"), dict) else {}
@@ -244,8 +239,11 @@ def format_wait_hint(minutes, snapshot=None):
         total = sum(state_counts.values())
         if total:
             bits.append("完成 {}/{}".format(state_counts.get("计算完成", 0), total))
-        detail = "CFD " + state_label + ("，" + "，".join(bits) if bits else "")
-        return text + " · " + detail
+            unknown = state_counts.get("状态未知", 0)
+            if unknown:
+                # 认不出的词必须显式亮出来：未知不能装成“还在算”。
+                bits.append("状态未知 {}".format(unknown))
+        return "CFD " + state_label + ("，" + "，".join(bits) if bits else "")
     if stage == "comprehensive":
         numbers = target.get("expectedNs") or []
         try:
@@ -269,8 +267,23 @@ def format_wait_hint(minutes, snapshot=None):
                 detail += "，完成 {}/{} 号".format(int(done or 0), total)
         if numbers:
             detail += "，综合号={}".format(",".join(str(n) for n in numbers))
-        return text + " · " + detail
-    return text
+        return detail
+    return ""
+
+
+def format_wait_hint(minutes, snapshot=None):
+    """门等待期状态栏文案（纯函数，可单测；UI 每 30s 调一次）。
+
+    `snapshot` = 门 `on_progress` 回调给的那份字典（stage/target/progress/...）。
+    没有百分比时绝不编数字：只报"在等谁 + 等了多久"。
+    """
+    try:
+        waited = max(0, int(minutes or 0))
+    except (TypeError, ValueError):
+        waited = 0
+    text = "⏳ 完成门等待中，已等待 {} 分钟".format(waited)
+    detail = format_gate_detail(snapshot)
+    return text + (" · " + detail if detail else "")
 
 
 def _state_label(value):

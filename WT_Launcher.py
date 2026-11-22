@@ -2996,8 +2996,20 @@ class LauncherApp:
         self.simple_remote_var = tk.BooleanVar(value=bool(launcher_state.get("simpleModeRemote", False)))
         # 段间完成门判据面：False=本地 Vault 文件面（默认，行为不变）；
         # True=数据库状态面（内网模式 B：服务器 Vault 不可见，只有 SQL 可达）。
+        # 首次运行且当前配置的 Vault 本机不可达时，默认勾选库面门，避免
+        # “文件面永远等不到产物、看起来像卡死”；用户显式保存过的选择始终优先。
+        _gate_db_default = False
+        try:
+            import mup_profiles as _mup_profiles
+            _vault = (_mup_profiles.active_profile() or {}).get("vault") or {}
+            _vault_kind = str(_vault.get("kind") or "").lower()
+            _vault_root = str(_vault.get("root") or "").strip()
+            if _vault_kind == "ftp" or (_vault_root and not os.path.isdir(_vault_root)):
+                _gate_db_default = True
+        except Exception:  # noqa: BLE001 —— 探测失败沿用旧默认
+            pass
         self.simple_gate_db_var = tk.BooleanVar(
-            value=bool(launcher_state.get("simpleGateDbFace", False)))
+            value=bool(launcher_state.get("simpleGateDbFace", _gate_db_default)))
         # Simple 远程队列共享状态：轮询线程与主线程都会读写，用可重入锁保护
         self._simple_remote_lock = threading.RLock()
         self._simple_remote_task_ids = {}
@@ -10878,6 +10890,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             message += "；" + warning
         self._simple_set_status_safe(message, "warning" if warning else "success")
         self._append_log(message, tag="warning" if warning else "system")
+        self._warn_if_vault_unreachable()
 
     def show_startup_profile_note(self, result):
         """main() 启动加载配置后的提示：不弹窗，只进状态栏与日志。"""
@@ -10900,6 +10913,21 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         warning = str(result.get("warning") or "").strip()
         if warning:
             self._append_log("连接配置提示：" + warning, tag="warning")
+        self._warn_if_vault_unreachable()
+
+    def _warn_if_vault_unreachable(self):
+        """Vault 本机不可达且未勾库面门时，明确提示（否则文件面像卡死）。"""
+        try:
+            if self.simple_gate_db_var.get():
+                return
+            import mup_paths
+            if mup_paths.vault_root():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        self._append_log(
+            "当前 Vault 本机不可达；内网请在「快捷运行」勾选「内网：库面完成门」，"
+            "否则 CFD/综合段间门会一直等不到文件产物。", tag="warning")
 
     # ── 进度卡轮询（只读；异常只影响展示）───────────────────────────
     def _poll_compute_progress(self):

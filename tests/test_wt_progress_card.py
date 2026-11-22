@@ -71,7 +71,23 @@ class TestFormatGateDetail(unittest.TestCase):
     def test_comprehensive_fallback_counts(self):
         gate = {"state": "waiting", "stage": "comprehensive",
                 "progress": {"casesTotal": 5, "casesDone": 2}}
-        self.assertIn("已完成 2/5 号", card.format_gate_detail(gate))
+        self.assertIn("完成 2/5 号", card.format_gate_detail(gate))
+
+    def test_cfd_db_face_states_are_aggregated(self):
+        gate = {"state": "waiting", "stage": "cfd",
+                "progress": {"states": {"1": "running", "2": "done"}},
+                "target": {"cfdId": 7}}
+        text = card.format_gate_detail(gate)
+        self.assertIn("CFD 计算中", text)
+        self.assertIn("cfdId=7", text)
+        self.assertIn("完成 1/2", text)
+
+    def test_unknown_db_face_state_is_not_reported_as_complete(self):
+        gate = {"state": "waiting", "stage": "cfd",
+                "progress": {"states": {"1": "mystery"}}, "target": {"cfdId": 3}}
+        text = card.format_gate_detail(gate)
+        self.assertIn("状态未知", text)
+        self.assertNotIn("计算完成", text)
 
     def test_waiting_without_stage(self):
         self.assertEqual(card.format_gate_detail({"state": "waiting"}), "等待计算完成")

@@ -27,20 +27,6 @@ __all__ = [
     "ComputeProgressCard",
 ]
 
-_STATE_LABELS = {
-    "setting": "设置中",
-    "computing": "计算中",
-    "running": "计算中",
-    "completed": "计算完成",
-    "completed_with_gaps": "完成（结果族有缺件）",
-    "cancelled": "已取消",
-    "failed": "计算失败",
-    "pending": "排队/待开始",
-    "waiting": "等待中",
-    "idle": "空闲",
-}
-
-
 def format_elapsed(seconds: Any) -> str:
     """秒 → 人话时长：<1h 用 mm:ss，≥1h 用「1小时02分」。非法值返回空串。"""
     try:
@@ -54,23 +40,18 @@ def format_elapsed(seconds: Any) -> str:
     return "{}小时{:02d}分".format(hours, minutes)
 
 
-def _int_or_none(value: Any) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def format_gate_detail(gate: dict[str, Any] | None) -> str:
-    """把 gate_state 翻译成一句可读的「在等谁、算到几成」。"""
+    """把 gate_state 翻译成一句可读的「在等谁、算到几成」。
+
+    终态（passed/failed/cancelled）由本模块给业务结论；计算过程的措辞
+    统一走 `wt_gate_state.format_gate_detail`（两套状态词表的唯一 owner），
+    避免状态栏与进度卡对同一份门状态说两种话。
+    """
     if not isinstance(gate, dict):
         return ""
     state = str(gate.get("state") or "").strip().lower()
     stage = str(gate.get("stage") or "").strip().lower()
-    status = str(gate.get("status") or "").strip().lower()
     reason = str(gate.get("reason") or "").strip()
-    progress = gate.get("progress") if isinstance(gate.get("progress"), dict) else {}
-    target = gate.get("target") if isinstance(gate.get("target"), dict) else {}
 
     if state == "passed":
         return "计算完成，已放行下一板块"
@@ -80,46 +61,13 @@ def format_gate_detail(gate: dict[str, Any] | None) -> str:
     if state not in ("waiting", "running") and not stage:
         return ""
 
-    if stage == "cfd":
-        cfd_state = str(progress.get("state") or status or "waiting").lower()
-        label = _STATE_LABELS.get(cfd_state, cfd_state or "等待中")
-        bits = []
-        cfd_id = target.get("cfdId")
-        if cfd_id is not None:
-            bits.append("cfdId={}".format(cfd_id))
-        percent = progress.get("percent")
-        if isinstance(percent, int):
-            bits.append("{}%".format(percent))
-        time_passed = progress.get("timePassed")
-        if time_passed:
-            bits.append("已跑 {}".format(time_passed))
-        return "CFD " + label + ("，" + "，".join(bits) if bits else "")
-
-    if stage == "comprehensive":
-        numbers = target.get("expectedNs") or []
-        states = progress.get("states")
-        parts = []
-        if isinstance(states, dict) and states:
-            counts: dict[str, int] = {}
-            for value in states.values():
-                counts[str(value)] = counts.get(str(value), 0) + 1
-            for key in ("setting", "computing", "completed", "cancelled", "failed"):
-                if counts.get(key):
-                    parts.append("{} {}".format(_STATE_LABELS.get(key, key), counts[key]))
-        else:
-            total = _int_or_none(progress.get("casesTotal"))
-            done = _int_or_none(progress.get("casesDone"))
-            if total:
-                parts.append("已完成 {}/{} 号".format(done or 0, total))
-        text = "综合" + ("：" + "，".join(parts) if parts else "计算中")
-        try:
-            nums = [str(int(n)) for n in numbers]
-        except (TypeError, ValueError):
-            nums = []
-        if nums:
-            text += "，综合号={}".format(",".join(nums))
-        return text
-
+    try:
+        import wt_gate_state
+        detail = wt_gate_state.format_gate_detail(gate)
+        if detail:
+            return detail
+    except Exception:  # noqa: BLE001 —— 展示面降级，不影响业务门
+        pass
     return "等待计算完成" if state in ("waiting", "running") else ""
 
 
