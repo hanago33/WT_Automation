@@ -12,6 +12,7 @@ profile；只验证纯逻辑与脱敏。
     按真实 SQL 形状（外键拼写、列顺序）核对；
   · CLI：退出码 2（Case 不存在）、证据 JSON 落盘且脱敏。
 """
+import contextlib
 import json
 import os
 import sys
@@ -308,6 +309,39 @@ class TestCli(unittest.TestCase):
                 mock.patch.object(mfp, "_default_query", query):
             rc = mfp.main(["case", "SITE-A", "--db", "MUPDB_sandbox"])
         self.assertEqual(rc, 0)
+
+    def test_cli_case_resolves_vault_root_inside_profile_env(self):
+        """Vault 根必须在 temporary_env 内解析（--profile 的 MUP_VAULT_ROOT 才生效）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "SYNTHESIS_FILES"))
+
+            @contextlib.contextmanager
+            def fake_temporary_env(profile=None):
+                saved = os.environ.get("MUP_VAULT_ROOT")
+                os.environ["MUP_VAULT_ROOT"] = tmp
+                try:
+                    yield
+                finally:
+                    if saved is None:
+                        os.environ.pop("MUP_VAULT_ROOT", None)
+                    else:
+                        os.environ["MUP_VAULT_ROOT"] = saved
+
+            query = _fake_query_factory(
+                case_rows=[[CASE_ID]], cfd_rows=TestCaseProbe.CFD_ROWS,
+                syn_rows=TestCaseProbe.SYN_ROWS)
+            with self._patched_profile(), \
+                    mock.patch.object(mfp, "_default_query", query), \
+                    mock.patch.object(mfp.mup_profiles, "temporary_env",
+                                      fake_temporary_env):
+                with mock.patch("sys.stdout") as out:
+                    rc = mfp.main(["case", "SITE-A", "--db", "MUPDB_sandbox",
+                                   "--json"])
+            printed = "".join(call.args[0] for call in out.write.call_args_list)
+            payload = json.loads(printed)
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["vault"]["root"], tmp)
+        self.assertTrue(payload["vault"]["reachable"])
 
     def test_cli_unknown_profile_returns_exit_code_two(self):
         with mock.patch.object(mfp.mup_profiles, "get_profile", return_value=None):

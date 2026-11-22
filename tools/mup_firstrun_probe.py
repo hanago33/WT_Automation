@@ -719,9 +719,10 @@ def main(argv=None) -> int:
             return EXIT_OK
 
         if args.command == "db":
-            db_name = _target_db(profile, getattr(args, "db", None))
             server = str((profile.get("db") or {}).get("server") or "")
-            info = _run(lambda: probe_db(db=db_name, server=server))
+            info = _run(lambda: probe_db(
+                db=_target_db(profile, getattr(args, "db", None)),
+                server=server))
             if as_json:
                 print(json.dumps(info, ensure_ascii=False, indent=2))
             else:
@@ -729,10 +730,11 @@ def main(argv=None) -> int:
             return EXIT_OK
 
         if args.command == "case":
-            db_name = _target_db(profile, getattr(args, "db", None))
-            root = mup_paths.vault_root()
-            info = _run(lambda: probe_case(db=db_name, token=args.token,
-                                          vault_root=root))
+            # 库名与 Vault 根都必须在 temporary_env 内解析：--profile 选的配置
+            # 只有应用后才会进入 MUP_LOCALDB_NAME / MUP_VAULT_ROOT。
+            info = _run(lambda: probe_case(
+                db=_target_db(profile, getattr(args, "db", None)),
+                token=args.token, vault_root=mup_paths.vault_root()))
             if as_json:
                 print(json.dumps(info, ensure_ascii=False, indent=2))
             else:
@@ -740,25 +742,32 @@ def main(argv=None) -> int:
             return EXIT_OK
 
         if args.command == "evidence":
-            db_name = _target_db(profile, getattr(args, "db", None))
             server = str((profile.get("db") or {}).get("server") or "")
-            root = mup_paths.vault_root()
             errors = []
-            env_summary = build_env_summary(
-                profile, vault_root=root,
-                launcher_state={"simpleGateDbFace": _read_launcher_db_face_switch()},
-                profile_applied=not no_apply)
+
+            def _collect_env():
+                # 同 case 子命令：先应用配置，再解析 Vault 根。
+                root = mup_paths.vault_root()
+                return root, build_env_summary(
+                    profile, vault_root=root,
+                    launcher_state={"simpleGateDbFace":
+                                    _read_launcher_db_face_switch()},
+                    profile_applied=not no_apply)
+
+            root, env_summary = _run(_collect_env)
             db_info = None
             case_info = None
             try:
-                db_info = _run(lambda: probe_db(db=db_name, server=server))
+                db_info = _run(lambda: probe_db(
+                    db=_target_db(profile, getattr(args, "db", None)),
+                    server=server))
             except ProbeError as exc:
                 errors.append(str(exc))
             if getattr(args, "case", None):
                 try:
-                    case_info = _run(
-                        lambda: probe_case(db=db_name, token=args.case,
-                                           vault_root=root))
+                    case_info = _run(lambda: probe_case(
+                        db=_target_db(profile, getattr(args, "db", None)),
+                        token=args.case, vault_root=root))
                 except ProbeError as exc:
                     errors.append(str(exc))
             payload = build_evidence(env_summary, db_info, case_info, errors)
