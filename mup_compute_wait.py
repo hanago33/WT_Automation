@@ -481,14 +481,19 @@ class ComputeWaiter(object):
                 return frame
             if once:
                 return frame
-            if self._clock() >= deadline:
+            now = self._clock()
+            if now >= deadline:
                 frame["status"] = "timeout"
                 frame["ok"] = False
                 frame["reason"] = _reason_text("timeout", kind, frame["counts"],
                                                frame["targets"], allow_gaps,
                                                self._clock() - started)
                 return frame
-            self._sleep(max(1.0, float(poll_seconds)))
+            # 超时上限是**硬上限**：轮询间隔比剩余时间还长时，不能再多等一整个
+            # 周期（否则 --timeout-min 会被 --poll-seconds 放大到 3 倍）。
+            sleep_for = min(max(1.0, float(poll_seconds)),
+                            max(0.0, deadline - now))
+            self._sleep(sleep_for)
             polls += 1
 
 

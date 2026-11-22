@@ -53,6 +53,32 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE_DIR, "logs", "gate_state.json")
 DEFAULT_SOURCE = "wt_gate_state"
 
+# ── 状态词表归一 ────────────────────────────────────────────────────────────
+# 接线层有**两个面**在往 `progress.states` 里写状态词，词表不同：
+#   · Vault 面 —— `mup_completion.CompletionGate._computation_state` 输出
+#     `setting|computing|completed|cancelled|failed`（单值语义，CFD 放 progress.state）；
+#   · DB 面   —— `mup_compute_wait` 的逐对象状态
+#     `done|gaps|pending|running|unknown|failed|cancelled|bad_outputs`
+#     （WT_Launcher 库面完成门原样塞进 progress.states）。
+# 只认一套词表，另一面就会把**已知事实**显示成「状态未知 / 计算中」——
+# 状态栏说假话比不说更坏。这里两套都认，并归一到同一组显示标签。
+_STATE_LABEL_BY_RAW = {
+    # Vault 面
+    "setting": "设置中",
+    "computing": "计算中",
+    "completed": "计算完成",
+    "cancelled": "已取消",
+    "failed": "计算失败",
+    # DB 面（mup_compute_wait 逐对象状态）
+    "pending": "设置中",        # 卡/对象已建，尚未起算
+    "running": "计算中",
+    "done": "计算完成",
+    "gaps": "计算中",           # 已执行但结果族不齐：仍在等齐套
+    "unknown": "状态未知",      # 库面看不到进程信号，只能继续等
+    "bad_outputs": "计算失败",  # Outputs 行数不变量被破坏（fail-closed）
+}
+_STATE_LABEL_ORDER = ("设置中", "计算中", "计算完成", "已取消", "计算失败", "状态未知")
+
 
 def _now_iso():
     # 毫秒：门状态是 10s 级刷新的等待时间线，秒级会在快速重启时看不出换段
@@ -196,9 +222,15 @@ def format_wait_hint(minutes, snapshot=None):
 
     if stage == "cfd":
         state = str(progress.get("state") or "")
-        state_label = {"setting": "设置中", "computing": "计算中",
-                       "completed": "计算完成", "cancelled": "已取消",
-                       "failed": "计算失败"}.get(state, "计算中")
+        states = progress.get("states")
+        state_counts = {}
+        if isinstance(states, dict) and states:
+            # DB 面（库面完成门）只给逐对象 states，没有单值 state：
+            # 由对象状态归纳出总体状态，**不编百分比**。
+            state_counts = _state_label_counts(states.values())
+            if not state:
+                state = _aggregate_state_word(states.values())
+        state_label = _STATE_LABEL_BY_RAW.get(state.strip().lower(), "计算中")
         bits = []
         cfd_id = target.get("cfdId")
         if cfd_id is not None:
@@ -209,6 +241,9 @@ def format_wait_hint(minutes, snapshot=None):
         time_passed = progress.get("timePassed")
         if time_passed:
             bits.append("已跑 {}".format(time_passed))
+        total = sum(state_counts.values())
+        if total:
+            bits.append("完成 {}/{}".format(state_counts.get("计算完成", 0), total))
         detail = "CFD " + state_label + ("，" + "，".join(bits) if bits else "")
         return text + " · " + detail
     if stage == "comprehensive":
@@ -219,17 +254,10 @@ def format_wait_hint(minutes, snapshot=None):
             numbers = []
         states = progress.get("states")
         if isinstance(states, dict) and states:
-            # 对外状态词表（判据见 mup_completion.CompletionGate._computation_state）：
-            # setting=卡已建未出料 / computing / completed / cancelled / failed。
-            labels = (("setting", "设置中"), ("computing", "计算中"),
-                      ("completed", "计算完成"), ("cancelled", "已取消"),
-                      ("failed", "计算失败"))
-            counts = {}
-            for value in states.values():
-                counts[str(value)] = counts.get(str(value), 0) + 1
-            parts = ["{} {}".format(name, counts[key])
-                     for key, name in labels if counts.get(key)]
-            detail = "综合：" + ("，".join(parts) if parts else "状态未知")
+            # 两套词表都认（Vault 面 / DB 面）；认不出的词计入「状态未知」，
+            # 绝不把未知说成完成，也绝不编百分比。
+            counts = _state_label_counts(states.values())
+            detail = "综合：" + (_state_label_text(counts) or "状态未知")
         else:
             detail = "综合计算中"
             total = progress.get("casesTotal")
@@ -243,6 +271,40 @@ def format_wait_hint(minutes, snapshot=None):
             detail += "，综合号={}".format(",".join(str(n) for n in numbers))
         return text + " · " + detail
     return text
+
+
+def _state_label(value):
+    """状态词 → 显示标签（两套词表归一）；认不出的返回空串。"""
+    return _STATE_LABEL_BY_RAW.get(str(value or "").strip().lower(), "")
+
+
+def _state_label_counts(values):
+    """状态词序列 → {显示标签: 数量}。认不出的词计入「状态未知」（不丢弃、不编造）。"""
+    counts = {}
+    for value in values:
+        label = _state_label(value) or "状态未知"
+        counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
+def _state_label_text(counts):
+    """{显示标签: 数量} → 「设置中 1，计算中 2」；顺序固定，便于扫读。"""
+    return "，".join("{} {}".format(label, counts[label])
+                     for label in _STATE_LABEL_ORDER if counts.get(label))
+
+
+def _aggregate_state_word(values):
+    """逐对象状态 → 总体状态词（DB 面 CFD 归纳用；坏结果优先于完成）。"""
+    words = {str(value or "").strip().lower() for value in values}
+    if not words:
+        return ""
+    if words & {"failed", "bad_outputs"}:
+        return "failed"
+    if "cancelled" in words:
+        return "cancelled"
+    if words <= {"done"}:
+        return "completed"
+    return "computing"
 
 
 def _atomic_write(file_path, payload):
