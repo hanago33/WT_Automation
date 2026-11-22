@@ -282,6 +282,14 @@ def test_profile_broken_module_still_falls_back(monkeypatch):
 # --------------------------------------------------------------------------
 
 
+def test_resolve_export_vault_normalizes_base_root(tmp_path):
+    base = tmp_path / "mupdata"
+    vault = base / "local_user_x"
+    (vault / "SYNTHESIS_FILES").mkdir(parents=True)
+    (vault / "SYNTHESIS_FILES" / "a_synthesis_1.wrp").write_bytes(b"x")
+    assert it.resolve_export_vault(str(base)) == str(vault)
+
+
 def test_resolve_export_vault_prefers_configured(monkeypatch):
     def _must_not_call():
         raise AssertionError("配置给了本地根时不得再问 mup_vault_export")

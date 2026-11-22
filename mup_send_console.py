@@ -73,6 +73,7 @@ MODE_LABELS = {
 }
 
 ENV_HELP_LINES = (
+    "连接配置：点「连接配置…」切换数据库/Vault/HPC；库名与 MUP 登录名会自动预填",
     "数据库凭据：MUP_SEND_CONN / MUP_SB_CONN，或 MUP_SQL_USER + MUP_SQL_PASSWORD_FILE",
     "HPC 口令：MUP_HPC_PW / MUP_HPC_PW_FILE",
     "vault：MUP_SEND_VAULT_URI / MUP_VAULT_URI",

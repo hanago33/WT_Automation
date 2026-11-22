@@ -319,9 +319,20 @@ def load_connection_info(env=None) -> dict[str, str]:
 
 def resolve_export_vault(configured="") -> str:
     """导出用 vault 根：配置给了本地/UNC 根则优先，否则问 mup_vault_export。
-    解析不出返回空串（导出侧会得到明确的「Vault 不可达」报错，不假装成功）。"""
+
+    配置给的是数据根（其下有 `local_*`）时交给 `mup_paths.vault_root` 归一，
+    避免把 base 根直接当 vault、在 `SYNTHESIS_FILES` 下找不到 `.wrp`。
+    解析不出返回空串（导出侧会得到明确的「Vault 不可达」报错，不假装成功）。
+    """
     configured = str(configured or "").strip()
     if configured:
+        try:
+            import mup_paths
+            resolved = mup_paths.vault_root(configured)
+            if resolved:
+                return resolved
+        except Exception:  # noqa: BLE001 —— 归一失败就用原值，由导出侧报错
+            pass
         return configured
     try:
         import mup_vault_export
