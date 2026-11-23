@@ -165,23 +165,40 @@ def _rows(db: str, sql: str) -> list[list[str]]:
     return mw._query_rows(db, sql)
 
 
+def _text_expr(column: str) -> str:
+    """sqlcmd 以 `|` 分列：文本列必须先净化，否则值里的 `|` 会让整行错列。
+
+    只影响展示与按名匹配；按 Id 匹配不受影响。换行折成空格，避免折行被当成新行。
+    """
+    return ("REPLACE(REPLACE(REPLACE(ISNULL({0},N''),N'|',N'¦'),CHAR(13),N' '),"
+            "CHAR(10),N' ')").format(column)
+
+
 def scan_db(db: str, nature: int) -> list[LibraryEntry]:
     """扫描 `dbo.GeoData` 目录（只读）。失败抛 LibraryError(DB_GUARD)。"""
     if nature not in KIND_LABEL:
         raise LibraryError(mw.ImportCode.INPUT, f"未知资料类别编号 {nature}")
+    # 不读 g.Description：长文本走默认显示宽会被 sqlcmd 裁剪，本扫描也不需要它。
     sql = (
-        "SELECT g.Id, ISNULL(g.Title,''), ISNULL(CAST(g.Nature AS varchar(10)),''), "
-        "ISNULL(g.FileName,''), ISNULL(CAST(g.FileExtension AS varchar(10)),''), "
+        "SELECT g.Id, {title}, ISNULL(CAST(g.Nature AS varchar(10)),''), "
+        "{file_name}, ISNULL(CAST(g.FileExtension AS varchar(10)),''), "
         "ISNULL(CAST(g.Epsg AS varchar(20)),'0'), ISNULL(g.Discriminator,''), "
         "ISNULL(g.File_Id,''), ISNULL(g.OGCStream_Id,''), "
-        "ISNULL(f.Path,''), ISNULL(f.DisplayName,''), ISNULL(f.Discriminator,''), "
-        "ISNULL(o.IdOgcData,''), ISNULL(o.DisplayName,''), "
-        "ISNULL(CAST(g.Size AS varchar(30)),'0'), ISNULL(g.Description,'') "
+        "{path}, {file_display}, ISNULL(f.Discriminator,''), "
+        "{idogc}, {ogc_display}, "
+        "ISNULL(CAST(g.Size AS varchar(30)),'0') "
         "FROM dbo.GeoData g "
         "LEFT JOIN dbo.Files f ON f.Id = g.File_Id "
         "LEFT JOIN dbo.OgcStream o ON o.Id = g.OGCStream_Id "
         f"WHERE g.Nature = {int(nature)} "
         "ORDER BY g.Title, g.Id;"
+    ).format(
+        title=_text_expr("g.Title"),
+        file_name=_text_expr("g.FileName"),
+        path=_text_expr("f.Path"),
+        file_display=_text_expr("f.DisplayName"),
+        idogc=_text_expr("o.IdOgcData"),
+        ogc_display=_text_expr("o.DisplayName"),
     )
     try:
         rows = _rows(db, sql)
@@ -190,7 +207,7 @@ def scan_db(db: str, nature: int) -> list[LibraryEntry]:
 
     entries: list[LibraryEntry] = []
     for row in rows:
-        row = list(row) + [""] * (16 - len(row))
+        row = list(row) + [""] * (15 - len(row))
         file_id = _text(row[7])
         stream_id = _text(row[8])
         if stream_id:

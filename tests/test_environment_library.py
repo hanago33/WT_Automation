@@ -17,22 +17,22 @@ import mup_weather_import as mw  # noqa: E402
 
 DB = "MUPLocalDb_envlib_verify"
 
-# GeoData 扫描 SELECT 的列序（16 列）：
+# GeoData 扫描 SELECT 的列序（15 列；Description 不读，避免 sqlcmd 默认宽裁剪）：
 # Id, Title, Nature, FileName, FileExtension, Epsg, Discriminator, File_Id, OGCStream_Id,
 # Files.Path, Files.DisplayName, Files.Discriminator, OgcStream.IdOgcData,
-# OgcStream.DisplayName, Size, Description
+# OgcStream.DisplayName, Size
 GEO_ORO_OGC = ["g-oro-ogc", "NASADEM30m", "1", "", "", "0", "MTDGeoDataOGC", "",
-               "s-oro-1", "", "", "", "oro:NASADEM", "NASADEM30m", "0", ""]
+               "s-oro-1", "", "", "", "oro:NASADEM", "NASADEM30m", "0"]
 GEO_ORO_FILE = ["g-oro-file", "TILE_A", "1", "tile_a.tif", "5", "4531", "MTDGeoDataFile",
                 "f-oro-1", "", r"DATAFILES\OROGRAPHY\tile_a.tif", "tile_a.tif",
-                "MTDFileOrography", "", "", "123456", "分幅 A"]
+                "MTDFileOrography", "", "", "123456"]
 GEO_ORO_BROKEN = ["g-oro-broken", "BROKEN", "1", "", "", "0", "MTDGeoDataFile", "", "",
-                  "", "", "", "", "", "0", ""]
+                  "", "", "", "", "", "0"]
 GEO_ROUGH_OGC = ["g-rough-ogc", "ESA10m_2020", "2", "", "", "0", "MTDGeoDataOGC", "",
-                 "s-rough-1", "", "", "", "rough:WC10_2020", "ESA10m_2020", "0", ""]
+                 "s-rough-1", "", "", "", "rough:WC10_2020", "ESA10m_2020", "0"]
 GEO_ROUGH_FILE = ["g-rough-file", "ROUGH_TILE_1", "2", "rough1.tif", "5", "0",
                   "MTDGeoDataFile", "f-rough-1", "", r"DATAFILES\ROUGHNESS\rough1.tif",
-                  "rough1.tif", "MTDFileRoughness", "", "", "100", ""]
+                  "rough1.tif", "MTDFileRoughness", "", "", "100"]
 
 
 def fake_db(rows):
@@ -83,6 +83,20 @@ class TestScanDb(unittest.TestCase):
         with self.assertRaises(mel.LibraryError) as ctx:
             mel.scan_db(DB, 9)
         self.assertEqual(ctx.exception.code, mw.ImportCode.INPUT)
+
+    def test_scan_select_sanitizes_pipe_and_skips_description(self):
+        """文本列必须净化 `|`/换行（sqlcmd 分列），且不读长文本 Description。"""
+        captured = {}
+
+        def _fake(db, sql, timeout=120, var_width=None):
+            captured["sql"] = sql
+            return []
+
+        with mock.patch.object(mw, "_query_rows", side_effect=_fake):
+            mel.scan_db(DB, mel.NATURE_TERRAIN)
+        sql = captured["sql"]
+        self.assertGreaterEqual(sql.count("REPLACE("), 6)
+        self.assertNotIn("g.Description", sql)
 
 
 class TestResolveEntry(unittest.TestCase):
