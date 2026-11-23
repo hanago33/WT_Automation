@@ -687,6 +687,35 @@ class TestGeodataMount(unittest.TestCase):
         self.assertEqual(payload["plan"]["source_kind"], "file")
         self.assertEqual(payload["plan"]["data_file_id"], "file-oro-1")
 
+    def test_payload_note_follows_source_kind(self):
+        """回归 F1：plan.json 的 note 必须**按来源分支**，不许把文件型来源写成 OGC 流。
+
+        2026-11-23 W2 e2e 发现：--mount-geodata 指向已登记文件条目（source_kind=file）
+        时，载荷 note 仍写「地形数据来自 Geoserver OGC 流」——文件在 dbo.Files 里，
+        不在 Geoserver 侧，说明与事实不符（写库本身正确，仅文案错）。
+        """
+        cases = (
+            ("g-oro-ogc", "ogc", "Geoserver OGC 流", "已登记的 GeoData 文件条目"),
+            ("TILE_A", "file", "已登记的 GeoData 文件条目", "Geoserver OGC 流"),
+        )
+        for geodata, kind, expect, forbid in cases:
+            with self.subTest(geodata=geodata):
+                with tempfile.TemporaryDirectory() as tmp:
+                    args = t._build_parser().parse_args(
+                        ["--db", DB, "--site", "DEMO", "--mount-geodata", geodata,
+                         "--out-dir", str(Path(tmp) / "out")])
+                    with mock.patch.object(mw, "_query_rows",
+                                           side_effect=fake_db(BASE_ROWS)), \
+                            mock.patch.object(mw, "_run_sql",
+                                              side_effect=AssertionError("dry-run 不能写库")):
+                        out = t.dispatch(args)
+                    self.assertTrue(out.ok, out.message)
+                    work = Path(out.data["out_dir"])
+                    payload = json.loads((work / "plan.json").read_text(encoding="utf-8"))
+                self.assertEqual(payload["plan"]["source_kind"], kind)
+                self.assertIn(expect, payload["note"])
+                self.assertNotIn(forbid, payload["note"])
+
 
 def _load_tif_helper():
     """复用 tests/test_terrain_import.py 的合成 GeoTIFF 生成器（不重复发明）。"""

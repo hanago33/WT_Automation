@@ -141,6 +141,13 @@ UNIT_METER = 10000            # MeteodynUtils.Tools.LengthUnit.Meter（金样唯
 STREAM_SOURCE_PREFIX = "oro:"  # OgcStream.IdOgcData 前缀（oro:NASADEM / oro:SRTM_1arcSec …）
 # 快照哨兵：sqlcmd 把 SQL NULL 打成文本 'NULL'，与 mup_roughness_import 同口径
 NULL_SENTINEL = "~NULL~"
+# 挂载载荷（plan.json）的来源说明：**按来源分支**，不许把文件型来源说成 OGC 流。
+# 旧写法只有一句「地形数据来自 Geoserver OGC 流」，--mount-geodata 指向已登记文件
+# 条目（source_kind=file）时与事实不符——文件在 dbo.Files 里，不在 Geoserver 侧。
+NOTE_ZERO_VAULT_OGC = ("零 Vault/零文件写入：地形数据来自 Geoserver OGC 流"
+                       "（create-terrain 表单直复刻）")
+NOTE_ZERO_VAULT_FILE = ("零 Vault/零文件写入：地形数据来自资料库里已登记的 GeoData 文件条目"
+                        "（挂接 dbo.Files 行，不复制数据文件）")
 # 挂载行列清单（金样 DEMO 378c4759 / test 43b59b0d 实测，与粗糙度写者同一张表同一列集）
 ENV_MOUNT_COLS = ("Id", "Unit", "ParentName", "Tags_SerializedValue", "FileOrderIndex",
                   "AttributName", "Density", "ValueInformation", "Discriminator",
@@ -1792,7 +1799,9 @@ def run_stream_mount(spec: StreamMountSpec, db: str, apply: bool = False,
         "spec": dict(spec.__dict__),
         "db": db,
         "plan": plan.to_dict(),
-        "note": "零 Vault/零文件写入：地形数据来自 Geoserver OGC 流（create-terrain 表单直复刻）",
+        # 说明必须跟着来源走：OGC 流 vs 资料库里已登记的文件条目（见 NOTE_ZERO_VAULT_*）。
+        "note": (NOTE_ZERO_VAULT_FILE if plan.source_kind == "file"
+                 else NOTE_ZERO_VAULT_OGC),
     }
     (work / "plan.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2,
                                               default=str), encoding="utf-8")
