@@ -4,6 +4,7 @@
 > 入口：`mup_excel_build.py`。样例工作簿：`samples/e2e_fullchain_sample.xlsx`。
 > 2026-11-19 增补：链外前置 / 高程盲区 / 三口径边界（§2、§5.3、§5.5、§5.9、§5.10、§7.1），
 > 依据当日的顺序依赖审计波（`docs/04-调研与对标/业务流顺序依赖审计_20261119.md`）。
+> 2026-11-23 增补：资料库扫描 + 多分幅 `geodata`/`stack`、vault 文件登记（§5.3、§5.4、§5.4.1）。
 
 ## 1. 它是什么、不是什么
 
@@ -299,7 +300,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `tiles` | str | | 分幅名清单（`,` `，` `;` `；` 分隔，如 `n25_e085;n25_e090`）。与 `mount-stream` / `tif` / `geodata` **四选一**。按名声明，不产出调用（见 §5.3.2） |
 | `tile-deg` | int | | 分幅边长（度）；留空 = 5（地形口径）。只在填了 `tiles` 时生效 |
 | `area-latlon` | str | | 计算区域地理范围 `minLat,minLon,maxLat,maxLon`（如 `23.5,98.5,27.5,102.5`）。留空 = 覆盖判定 `unknown` |
-| `geodata` | str | | 资料库条目（`dbo.GeoData` 的 Id 或 Title，`Nature=1`）→ `--mount-geodata`。OGC 条目走流、已登记文件走 `Files`；与 `mount-stream` / `tif` / `tiles` **四选一**。多分幅覆盖不全时写多行，并配 `file-order-index` / `stack` |
+| `geodata` | str | | 资料库条目（`dbo.GeoData` 的 Id 或 Title，`Nature=1`）→ `--mount-geodata`。OGC 条目走流、已登记文件走 `Files`；与 `mount-stream` / `tif` / `tiles` **四选一**。多分幅覆盖不全时写多行，并配 `file-order-index` / `stack`。条目还没登记进 `dbo.GeoData` 的，先按 §5.4.1 登记 |
 
 > **`require-peer` 在一条龙模式下请留空（链序与判据成环，不是 bug）**：terrain 写后校验会看
 > 「同一 Case 下是否已有粗糙度挂载」，`require-peer=true` 时**硬失败**
@@ -446,7 +447,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `tiles` | str | | 分幅名清单（`,` `，` `;` `；` 分隔，如 `N24E099;N24E100`）。**不产生 CLI 参数**，只解析+校验+进报告 |
 | `tile-deg` | int | | 分幅边长（度）；留空 = 3（粗糙度口径）。只在填了 `tiles` 时生效 |
 | `area-latlon` | str | | 计算区域地理范围 `minLat,minLon,maxLat,maxLon`。留空 = 覆盖判定 `unknown` |
-| `geodata` | str | | 资料库条目（`dbo.GeoData` 的 Id 或 Title，`Nature=2`）→ `--geodata`。与 `source` 二选一；文件型条目 + Index/Code/RGB（`info-type` 2/3/4）必须给 `index-file`。多分幅写多行并配 `stack` |
+| `geodata` | str | | 资料库条目（`dbo.GeoData` 的 Id 或 Title，`Nature=2`）→ `--geodata`。与 `source` 二选一；文件型条目 + Index/Code/RGB（`info-type` 2/3/4）必须给 `index-file`。多分幅写多行并配 `stack`。条目还没登记进 `dbo.GeoData` 的，先按 §5.4.1 登记 |
 | `stack` | bool | | 在既有粗糙度挂载之外再挂一层（不删既有行）；分幅叠加用 |
 
 判据：`site` 与 `default_site` 至少要有一个（`validate_tables` 里 fail-closed）；
@@ -463,6 +464,60 @@ CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
 **完全同一套**（缺省边长 3° 而非 5°），详见 §5.3.2；区别只在于粗糙度侧 `tiles` 连调用
 都不产生，分幅清单只进报告 `tile_plan.roughness`。真正挂载用 `geodata` + `stack`
 （文件型条目现由 `mup_roughness_import` 的 `MTDSiteEnvironmentFileDataSource` 通路支持）。
+
+> **验证状态（必读）**：文件型粗糙度（`geodata` 指向 `MTDFileRoughness` 条目）在 MUP
+> 1.10.1 生产库**零金样**；基类行 `MTDSiteRoughnessData` + `Density/ValueInformation`
+> 的组合是**程序集推断**。2026-11-23 已在副本库跑通 adopt → `--geodata` → apply →
+> 回滚（`EnvironmentData`/`DataSource`/`Case_EnvironmentDatas` 三行齐、回滚零残留），
+> 但这只证明写者与库结构一致，**未经 MUP GUI 验收**；上生产前应在副本库用 GUI 建一条
+> 同类挂载逐列 diff。
+
+#### 5.4.1 把 vault 里的 tif 登记进资料库（链外前置）
+
+`geodata` 列只认 `dbo.GeoData` 里**已有**的条目。分幅 tif 可能已在副本 vault、但库
+里没有对应行——此时先用写者登记。登记的核心是写 `Files` + `GeoData` 两行；不带
+`--site` 时不挂站（地形 `--tif` 带 `--site` 可在同一事务里顺带挂载）：
+
+| 模式 | 粗糙度 | 地形 | 文件动作 | 失败/回滚 |
+|---|---|---|---|---|
+| 复制登记 | `--register-file <tif>` | `--tif <tif>`（不带 `--site` 即纯登记） | 复制进副本 vault（`DATAFILES\ROUGHNESS` / `DATAFILES\OROGRAPHY`），写文件 journal | 撤库 + 撤刚复制的那一个文件；源文件不动 |
+| 采用登记 | `--adopt-vault-file <tif>` | `--adopt-vault-file <tif>` | **不复制、不写 journal** | 只撤库里的两行；**原文件绝不动** |
+
+两种模式写出的列值完全一致（`Files.Path` 用相对 vault 根的路径，含子目录；
+粗糙度 `Discriminator=MTDFileRoughness`、地形 `MTDFileOrography`；`GeoData` 一律
+`MTDGeoDataFile`）。硬约束：
+
+- 目标库必须是副本库（`MUPLocalDb` 硬拒，`--db` 必填）；
+- `--vault-root` 必须显式给出；采用文件必须落在该根之下（组件级比较，`..`/软链/
+  不同盘越界一律 `INPUT` 拒绝）；
+- `--target-epsg` 必须与 tif GeoKeys 一致（user-defined 32767 可任选）；
+- 同名 Title 或同 Path 已存在 ⇒ `CONFLICT` 拒绝；默认 dry-run，`--apply` 才写；
+- 写后校验：两行计数、`Hash`=16 字节 MD5、`Size`、`RemoteStatus=0`、扩展名
+  （`.tif`→5、`.tiff`→6）、Title/Path、vault 文件 MD5。
+
+> **采用模式**是「就地登记」：不搬文件、不校验目录归属；粗糙度文件不在
+> `DATAFILES\ROUGHNESS` 下只给 warning（MUP 自身的粗糙度解析路径只覆盖该目录）；
+> 地形侧在 `copy_vault_guard` 有提示时降级为告警留痕。Launcher 预览② 的
+> 「登记选中到资料库」按钮就是它的界面封装（D2 §2.1）。
+>
+> **子目录路径的验证状态**：登记会保留文件在 vault 里的相对子目录
+> （如 `DATAFILES\ROUGHNESS\组A\tile.tif`），而 MUP 1.10.1 的地形/粗糙度解析路径
+> 按「目录 + 文件名」扁平口径（程序集证据）。保留子目录的可用性**未经 GUI 验收**，
+> 写者会对嵌套路径给 warning；首验建议把分幅直接放在 `DATAFILES\OROGRAPHY` /
+> `DATAFILES\ROUGHNESS` 根下。登记用的 vault 根必须与 MUP 连接实际使用的 vault 一致。
+
+```bat
+:: 粗糙度：采用副本 vault 里已有的分幅（不复制、不删原文件）
+py -3.11 mup_roughness_import.py --adopt-vault-file "<vault>\DATAFILES\ROUGHNESS\分幅A\n25_e085.tif" ^
+  --db MUPLocalDb_x_verify --vault-root "<vault>" --target-epsg 4531 ^
+  --title "ROUGH_N25E085" --apply --json
+
+:: 地形：把 vault 外的 tif 复制登记进副本 vault
+py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERRAIN_N25E085" ^
+  --db MUPLocalDb_x_verify --vault-root "<vault>" --target-epsg 4531 --apply --json
+```
+
+登记后用 `--mount-geodata <Id 或 Title>`（或 Excel `geodata` 列）挂到站点。
 
 ### 5.5 weather
 
