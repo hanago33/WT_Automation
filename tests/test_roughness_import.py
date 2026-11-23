@@ -276,6 +276,55 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(out.code, r.ImportCode.INPUT)
         self.assertIn("无法安全让位还原", out.message)
 
+    def test_replace_retires_all_data_sources_of_one_env(self):
+        """一个 ENV 挂 2+ 条 DataSource：快照/删除/回滚都必须覆盖全部子行。"""
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.EnvironmentData WHERE Parent_Id"] = [[ENV_EXISTING, FILE_ESA2021,
+                                                            r.DISC_ENV_ROUGHNESS_DB]]
+        snap = [ENV_EXISTING, "10000", r.NULL_SENTINEL, "", "0", r.NULL_SENTINEL, "2", "3",
+                r.DISC_ENV_ROUGHNESS_DB, FILE_ESA2021, SITE_DEMO, "0", "0", "0", "0", "0"]
+        rows["ISNULL(CAST([Id] AS nvarchar(max))"] = [snap]
+        ds_a, ds_b = "ds-old-a", "ds-old-b"
+        rows["FROM dbo.DataSource WHERE EnvironmentData_Id"] = [
+            [ds_a, r.DISC_DS_OGC, "", STREAM_WC10_2021],
+            [ds_b, r.DISC_DS_FILE, "file-old", ""],
+        ]
+        rows["FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId"] = [[CASE_DEMO]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.build_plan(spec(replace=True), "MUPLocalDb_roughness_qoder_verify")
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan_obj"]
+        self.assertEqual(len(plan.retired[0]["data_sources"]), 2)
+        self.assertIn(ds_a, plan.sql)
+        self.assertIn(ds_b, plan.sql)
+        self.assertEqual(plan.sql.count("DELETE FROM dbo.DataSource"), 2)
+        rb = plan.rollback_sql
+        self.assertEqual(rb.count("INSERT INTO dbo.DataSource"), 2)
+        self.assertLess(rb.index("INSERT INTO dbo.EnvironmentData"),
+                        rb.index("INSERT INTO dbo.DataSource"))
+        self.assertLess(rb.index(ds_b), rb.index(ds_a))
+        self.assertLess(rb.index(ds_a), rb.index("INSERT INTO dbo.Case_EnvironmentDatas"))
+        self.assertIn("N'file-old'", rb)
+        self.assertNotIn("N'NULL'", rb)
+
+    def test_replace_fails_closed_when_retired_env_has_no_data_source(self):
+        """0 条 DataSource 属异常形态：不猜缺失子行，明确失败并指出该 ENV。"""
+        rows = dict(BASE_ROWS)
+        rows["FROM dbo.EnvironmentData WHERE Parent_Id"] = [[ENV_EXISTING, FILE_ESA2021,
+                                                            r.DISC_ENV_ROUGHNESS_DB]]
+        snap = [ENV_EXISTING, "10000", r.NULL_SENTINEL, "", "0", r.NULL_SENTINEL, "2", "3",
+                r.DISC_ENV_ROUGHNESS_DB, FILE_ESA2021, SITE_DEMO, "0", "0", "0", "0", "0"]
+        rows["ISNULL(CAST([Id] AS nvarchar(max))"] = [snap]
+        rows["FROM dbo.DataSource WHERE EnvironmentData_Id"] = []
+        rows["FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId"] = [[CASE_DEMO]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.build_plan(spec(replace=True), "MUPLocalDb_roughness_qoder_verify")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, r.ImportCode.INPUT)
+        self.assertIn(ENV_EXISTING, out.message)
+        self.assertIn("没有 DataSource", out.message)
+        self.assertIn("人工检查", out.message)
+
     def test_missing_index_file_row_is_precondition(self):
         rows = dict(BASE_ROWS)
         rows["FROM dbo.Files WHERE DisplayName"] = []
@@ -448,6 +497,25 @@ class TestVerify(unittest.TestCase):
                                        [r.DISC_ENV_OROGRAPHY, "1"]],
         }
 
+    def test_verify_uses_shared_sql_null_sentinel(self):
+        """P2-C：TopographyStream_Id 的 NULL 在 SELECT 内收敛到 SQL_NULL_SENTINEL。"""
+        rows = self._good_rows()
+        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0", "0", "0"]]
+        captured: list[str] = []
+        routed = fake_db(rows)
+
+        def recording(db, sql, timeout=120, var_width=None):
+            captured.append(sql)
+            return routed(db, sql, timeout, var_width)
+
+        with mock.patch.object(mw, "_query_rows", side_effect=recording):
+            out = r._verify("MUPLocalDb_roughness_qoder_verify", self._plan())
+        self.assertTrue(out.ok, out.data)
+        ds_sql = next(sql for sql in captured if "FROM dbo.DataSource WHERE Id" in sql)
+        self.assertIn("ISNULL(DataSource.TopographyStream_Id,'"
+                      + r.SQL_NULL_SENTINEL + "')", ds_sql)
+        self.assertEqual(r.SQL_NULL_SENTINEL, "NULL")
+
     def test_verify_passes_on_golden_shape(self):
         rows = self._good_rows()
         # 把 ORPHAN 占位换成真实 SQL 片段标记
@@ -511,7 +579,8 @@ class TestVerify(unittest.TestCase):
                 "10000", "2", "0", r.DISC_ENV_ROUGHNESS, SITE_DEMO, "",
                 "0", "0.000000000000000e+000", "0.000000000000000e+000",
                 "0.000000000000000e+000", "0", "0", "NULL", "NULL"]],
-            "FROM dbo.DataSource WHERE Id": [[r.DISC_DS_FILE, "f-rough-source", "", "new-env"]],
+            "FROM dbo.DataSource WHERE Id": [[r.DISC_DS_FILE, "f-rough-source",
+                                              r.SQL_NULL_SENTINEL, "new-env"]],
             "FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId": [[CASE_DEMO]],
             "SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE": [["0", "0", "0", "0", "0"]],
             "GROUP BY Discriminator": [[r.DISC_ENV_ROUGHNESS, "1"],

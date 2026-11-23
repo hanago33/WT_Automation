@@ -150,6 +150,10 @@ UNIT_METER = 10000            # MeteodynUtils.Tools.LengthUnit.Meter（金样唯
 STREAM_SOURCE_PREFIX = "oro:"  # OgcStream.IdOgcData 前缀（oro:NASADEM / oro:SRTM_1arcSec …）
 # 快照哨兵：sqlcmd 把 SQL NULL 打成文本 'NULL'，与 mup_roughness_import 同口径
 NULL_SENTINEL = "~NULL~"
+# DataSource.TopographyStream_Id 的 SQL NULL 哨兵（写后校验 SELECT 的 ISNULL 口径）。
+# 与上面的快照哨兵是两回事：快照哨兵必须选一个不可能出现在真值里的串，
+# 这里则刻意用 sqlcmd 对 SQL NULL 的原生渲染文本 "NULL"，两写者同一常量。
+SQL_NULL_SENTINEL = "NULL"
 # 挂载载荷（plan.json）的来源说明：**按来源分支**，不许把文件型来源说成 OGC 流。
 # 旧写法只有一句「地形数据来自 Geoserver OGC 流」，--mount-geodata 指向已登记文件
 # 条目（source_kind=file）时与事实不符——文件在 dbo.Files 里，不在 Geoserver 侧。
@@ -786,6 +790,25 @@ def _lit_or_null(value: Optional[str]) -> str:
 
 def _sql_hex(data: bytes) -> str:
     return "0x" + data.hex().upper()
+
+
+MD5_CHUNK_BYTES = 1024 * 1024
+
+
+def _md5_file_chunked(path: Path) -> bytes:
+    """分块读文件算 16 字节 MD5（写后校验用，避免大 tif 再次整文件进内存）。
+
+    计划阶段 parse_geotiff 已整读一次算元数据与 MD5；校验阶段只需确认 vault 字节
+    与计划 MD5 相同，按固定 1 MiB 块流式读取即可，判据（16 字节 MD5 等值）不变。
+    """
+    h = hashlib.md5()
+    with Path(path).open("rb") as fh:
+        while True:
+            chunk = fh.read(MD5_CHUNK_BYTES)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.digest()
 
 
 def _resolve_vault(explicit: Optional[Path]) -> tuple[Path, Optional[Path]]:
@@ -1612,18 +1635,37 @@ def build_stream_mount_plan(spec: StreamMountSpec, db: str) -> mw.ImportResult:
             try:
                 ds = _rows(db, "SELECT Id, Discriminator, ISNULL(File_Id,''), "
                                 "ISNULL(TopographyStream_Id,'') "
-                                "FROM dbo.DataSource WHERE EnvironmentData_Id=" + _lit(row[0]) + ";")
+                                "FROM dbo.DataSource WHERE EnvironmentData_Id=" + _lit(row[0]) +
+                                " ORDER BY Id;")
                 mounts = _rows(db, "SELECT CaseId FROM dbo.Case_EnvironmentDatas "
                                     "WHERE EnvironmentDataId=" + _lit(row[0]) + ";")
             except Exception as exc:
                 return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                         f"无法快照旧挂载子行: {exc}")
+            if not ds:
+                # 0 条 DataSource 是异常形态：删 ENV 可能触发 FK，且回滚无从还原子行。
+                # 不猜、不补行，交人工检查。
+                return mw.ImportResult(
+                    False, mw.ImportCode.INPUT,
+                    f"旧地形挂载行 {row[0]} 没有 DataSource 子行，无法安全执行 --replace"
+                    "（不猜测缺失子行；请人工检查该 EnvironmentData 后重试）")
+            data_sources = [
+                {
+                    "id": r[0],
+                    "discriminator": r[1] if len(r) > 1 else "",
+                    "file_id": r[2] if len(r) > 2 else "",
+                    "stream_id": r[3] if len(r) > 3 else "",
+                }
+                for r in ds
+            ]
             retired.append({
                 "environment_data_id": row[0],
-                "data_source_id": ds[0][0] if ds else "",
-                "data_source_discriminator": ds[0][1] if ds and len(ds[0]) > 1 else "",
-                "data_source_file_id": ds[0][2] if ds and len(ds[0]) > 2 else "",
-                "ogc_stream_id": ds[0][3] if ds and len(ds[0]) > 3 else "",
+                "data_sources": data_sources,
+                # 兼容字段：只描述第一条子行；删除/回滚一律走 data_sources。
+                "data_source_id": data_sources[0]["id"],
+                "data_source_discriminator": data_sources[0]["discriminator"],
+                "data_source_file_id": data_sources[0]["file_id"],
+                "ogc_stream_id": data_sources[0]["stream_id"],
                 "cases": [m[0] for m in mounts],
                 "env_columns": snap["columns"],
                 "env_literals": snap["literals"],
@@ -1637,8 +1679,8 @@ def build_stream_mount_plan(spec: StreamMountSpec, db: str) -> mw.ImportResult:
         for cid in old["cases"]:
             stmts.append("DELETE FROM dbo.Case_EnvironmentDatas WHERE CaseId=" + _lit(cid) +
                          " AND EnvironmentDataId=" + _lit(old["environment_data_id"]) + ";")
-        if old["data_source_id"]:
-            stmts.append("DELETE FROM dbo.DataSource WHERE Id=" + _lit(old["data_source_id"]) + ";")
+        for ds in old["data_sources"]:
+            stmts.append("DELETE FROM dbo.DataSource WHERE Id=" + _lit(ds["id"]) + ";")
         stmts.append("DELETE FROM dbo.EnvironmentData WHERE Id="
                      + _lit(old["environment_data_id"]) + ";")
 
@@ -1663,17 +1705,17 @@ def build_stream_mount_plan(spec: StreamMountSpec, db: str) -> mw.ImportResult:
                 " AND EnvironmentDataId=" + _lit(env_id) + ";")
     roll.append("DELETE FROM dbo.DataSource WHERE Id=" + _lit(ds_id) + ";")
     roll.append("DELETE FROM dbo.EnvironmentData WHERE Id=" + _lit(env_id) + ";")
-    for old in retired:
+    for old in reversed(retired):
         if old.get("env_columns") and old.get("env_literals"):
             roll.append("INSERT INTO dbo.EnvironmentData (" + ",".join(old["env_columns"]) +
                         ") VALUES (" + ",".join(old["env_literals"]) + ");")
-        if old["data_source_id"]:
+        for ds in reversed(old["data_sources"]):
             roll.append(
                 "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
-                "EnvironmentData_Id) VALUES (" + _lit(old["data_source_id"]) + "," +
-                _lit(old["data_source_discriminator"] or DISC_DS_OGC) + "," +
-                (_lit(old["data_source_file_id"]) if old["data_source_file_id"] else "NULL") +
-                "," + (_lit(old["ogc_stream_id"]) if old["ogc_stream_id"] else "NULL") +
+                "EnvironmentData_Id) VALUES (" + _lit(ds["id"]) + "," +
+                _lit(ds["discriminator"] or DISC_DS_OGC) + "," +
+                (_lit(ds["file_id"]) if ds["file_id"] else "NULL") +
+                "," + (_lit(ds["stream_id"]) if ds["stream_id"] else "NULL") +
                 "," + _lit(old["environment_data_id"]) + ");")
         for cid in old["cases"]:
             roll.append("INSERT INTO dbo.Case_EnvironmentDatas (CaseId,EnvironmentDataId) VALUES ("
@@ -1714,7 +1756,8 @@ def _verify_stream(db: str, plan: StreamMountPlan) -> mw.ImportResult:
                         "XOffset, YOffset, ZOffset, UseRasterization, "
                         "ISNULL(DATALENGTH(Tags_SerializedValue),-1) "
                         "FROM dbo.EnvironmentData WHERE Id=" + _lit(plan.env_id) + ";")
-        ds = _rows(db, "SELECT Discriminator, ISNULL(File_Id,'NULL'), TopographyStream_Id, "
+        ds = _rows(db, "SELECT Discriminator, ISNULL(File_Id,'NULL'), "
+                       "ISNULL(DataSource.TopographyStream_Id,'" + SQL_NULL_SENTINEL + "'), "
                        "EnvironmentData_Id FROM dbo.DataSource WHERE Id="
                        + _lit(plan.ds_id) + ";")
         ceds = _rows(db, "SELECT CaseId FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId=" +
@@ -1778,8 +1821,7 @@ def _verify_stream(db: str, plan: StreamMountPlan) -> mw.ImportResult:
 
     if plan.source_kind == "file":
         # 文件型来源：Files 行 + MTDSiteEnvironmentFileDataSource，不写流行 Id
-        # （这一列在 _verify_stream 的 SELECT 里没有 ISNULL，NULL 读回就是 "NULL"）。
-        want_ds = [DISC_DS_FILE, plan.data_file_id, "NULL", plan.env_id]
+        want_ds = [DISC_DS_FILE, plan.data_file_id, SQL_NULL_SENTINEL, plan.env_id]
     else:
         want_ds = [DISC_DS_OGC, "NULL", plan.ogc_stream_id, plan.env_id]
     ds_names = ("Discriminator", "File_Id", "TopographyStream_Id", "EnvironmentData_Id")
@@ -2009,7 +2051,7 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
     target = vault_root / plan.vault_rel_path
     if not target.is_file():
         return mw.ImportResult(False, mw.ImportCode.VERIFY, f"vault 文件缺失: {target}")
-    digest = hashlib.md5(target.read_bytes()).digest()
+    digest = _md5_file_chunked(target)
     if digest != plan.meta.md5:
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "vault 文件 MD5 与源不一致")
 

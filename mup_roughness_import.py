@@ -644,19 +644,42 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
             snap, serr = _snapshot_env_row(db, row[0])
             if serr:
                 return serr
-            # sqlcmd 把 NULL 打成字面量 "NULL"，所以这里显式归零成空串再判
-            ds = _rows(db, "SELECT Id, Discriminator, ISNULL(File_Id,''), "
-                            "ISNULL(TopographyStream_Id,'') "
-                            "FROM dbo.DataSource WHERE EnvironmentData_Id=" + _lit(row[0]) + ";")
-            mounts = _rows(db, "SELECT CaseId FROM dbo.Case_EnvironmentDatas "
-                            "WHERE EnvironmentDataId=" + _lit(row[0]) + ";")
+            try:
+                # sqlcmd 把 NULL 打成字面量 "NULL"，所以这里显式归零成空串再判
+                ds = _rows(db, "SELECT Id, Discriminator, ISNULL(File_Id,''), "
+                                "ISNULL(TopographyStream_Id,'') "
+                                "FROM dbo.DataSource WHERE EnvironmentData_Id=" + _lit(row[0]) +
+                                " ORDER BY Id;")
+                mounts = _rows(db, "SELECT CaseId FROM dbo.Case_EnvironmentDatas "
+                                "WHERE EnvironmentDataId=" + _lit(row[0]) + ";")
+            except Exception as exc:
+                return ImportResult(False, ImportCode.DB_GUARD,
+                                    f"无法快照旧挂载子行: {exc}")
+            if not ds:
+                # 0 条 DataSource 是异常形态：删 ENV 可能触发 FK，且回滚无从还原子行。
+                # 不猜、不补行，交人工检查。
+                return ImportResult(
+                    False, ImportCode.INPUT,
+                    f"旧粗糙度挂载行 {row[0]} 没有 DataSource 子行，无法安全执行 --replace"
+                    "（不猜测缺失子行；请人工检查该 EnvironmentData 后重试）")
+            data_sources = [
+                {
+                    "id": r[0],
+                    "discriminator": r[1] if len(r) > 1 else "",
+                    "file_id": r[2] if len(r) > 2 else "",
+                    "stream_id": r[3] if len(r) > 3 else "",
+                }
+                for r in ds
+            ]
             retired.append({
                 "environment_data_id": row[0],
                 "correspondence_file_id": row[1] if len(row) > 1 else "",
-                "data_source_id": ds[0][0] if ds else "",
-                "data_source_discriminator": ds[0][1] if ds and len(ds[0]) > 1 else "",
-                "data_source_file_id": ds[0][2] if ds and len(ds[0]) > 2 else "",
-                "ogc_stream_id": ds[0][3] if ds and len(ds[0]) > 3 else "",
+                "data_sources": data_sources,
+                # 兼容字段：只描述第一条子行；删除/回滚一律走 data_sources。
+                "data_source_id": data_sources[0]["id"],
+                "data_source_discriminator": data_sources[0]["discriminator"],
+                "data_source_file_id": data_sources[0]["file_id"],
+                "ogc_stream_id": data_sources[0]["stream_id"],
                 "cases": [m[0] for m in mounts],
                 "env_columns": snap["columns"],
                 "env_literals": snap["literals"],
@@ -685,8 +708,8 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
         for cid in old["cases"]:
             stmts.append("DELETE FROM dbo.Case_EnvironmentDatas WHERE CaseId=" + _lit(cid) +
                          " AND EnvironmentDataId=" + _lit(old["environment_data_id"]) + ";")
-        if old["data_source_id"]:
-            stmts.append("DELETE FROM dbo.DataSource WHERE Id=" + _lit(old["data_source_id"]) + ";")
+        for ds in old["data_sources"]:
+            stmts.append("DELETE FROM dbo.DataSource WHERE Id=" + _lit(ds["id"]) + ";")
         stmts.append("DELETE FROM dbo.EnvironmentData WHERE Id=" + _lit(old["environment_data_id"]) + ";")
 
     stmts.append(
@@ -720,16 +743,16 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
                 " AND EnvironmentDataId=" + _lit(env_id) + ";")
     roll.append("DELETE FROM dbo.DataSource WHERE Id=" + _lit(ds_id) + ";")
     roll.append("DELETE FROM dbo.EnvironmentData WHERE Id=" + _lit(env_id) + ";")
-    for old in retired:
+    for old in reversed(retired):
         if old.get("env_columns") and old.get("env_literals"):
             roll.append("INSERT INTO dbo.EnvironmentData (" + ",".join(old["env_columns"]) +
                         ") VALUES (" + ",".join(old["env_literals"]) + ");")
-        if old["data_source_id"]:
+        for ds in reversed(old["data_sources"]):
             roll.append("INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
-                        "EnvironmentData_Id) VALUES (" + _lit(old["data_source_id"]) + "," +
-                        _lit(old["data_source_discriminator"] or DISC_DS_OGC) + "," +
-                        (_lit(old["data_source_file_id"]) if old["data_source_file_id"] else "NULL") +
-                        "," + (_lit(old["ogc_stream_id"]) if old["ogc_stream_id"] else "NULL") +
+                        "EnvironmentData_Id) VALUES (" + _lit(ds["id"]) + "," +
+                        _lit(ds["discriminator"] or DISC_DS_OGC) + "," +
+                        (_lit(ds["file_id"]) if ds["file_id"] else "NULL") +
+                        "," + (_lit(ds["stream_id"]) if ds["stream_id"] else "NULL") +
                         "," + _lit(old["environment_data_id"]) + ");")
         for cid in old["cases"]:
             roll.append("INSERT INTO dbo.Case_EnvironmentDatas (CaseId,EnvironmentDataId) VALUES ("
@@ -762,6 +785,9 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
 
 # --- 写后校验 ---------------------------------------------------------------
 NULL_SENTINEL = "~NULL~"
+# DataSource.TopographyStream_Id 的 SQL NULL 哨兵（与 mup_terrain_import 同一口径）。
+# 上面 NULL_SENTINEL 是快照回读哨兵（必须选真值不可能出现的串），两者用途不同。
+SQL_NULL_SENTINEL = "NULL"
 
 # 让位行快照要还原的全部列（金样粗糙度行只有这些列非 NULL，其余列必须为空才可还原）
 ENV_SNAP_COLS = ("Id", "Unit", "ParentName", "Tags_SerializedValue", "FileOrderIndex",
@@ -842,7 +868,8 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
                         "ISNULL(CAST(AttributName AS varchar(50)),'NULL') "
                         "FROM dbo.EnvironmentData WHERE Id=" + _lit(plan.env_id) + ";")
         ds = _rows(db, "SELECT Discriminator, ISNULL(File_Id,'NULL'), "
-                       "ISNULL(TopographyStream_Id,''), EnvironmentData_Id "
+                       "ISNULL(DataSource.TopographyStream_Id,'" + SQL_NULL_SENTINEL + "'), "
+                       "EnvironmentData_Id "
                        "FROM dbo.DataSource WHERE Id=" + _lit(plan.ds_id) + ";")
         ceds = _rows(db, "SELECT CaseId FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId=" +
                      _lit(plan.env_id) + ";")
@@ -906,7 +933,7 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
             _mismatch(name, want, got_env[idx])
 
     if plan.source_kind == "file":
-        want_ds = [DISC_DS_FILE, plan.data_file_id, "", plan.env_id]
+        want_ds = [DISC_DS_FILE, plan.data_file_id, SQL_NULL_SENTINEL, plan.env_id]
     else:
         want_ds = [DISC_DS_OGC, "NULL", plan.ogc_stream_id, plan.env_id]
     ds_names = ("Discriminator", "File_Id", "TopographyStream_Id", "EnvironmentData_Id")
@@ -1480,7 +1507,8 @@ def _verify_register(db: str, plan: RegisterPlan, vault_root: Path) -> mw.Import
     target = vault_root / plan.vault_rel_path
     if not target.is_file():
         return mw.ImportResult(False, mw.ImportCode.VERIFY, f"vault 文件缺失: {target}")
-    digest = hashlib.md5(target.read_bytes()).digest()
+    import mup_terrain_import as mt   # 分块 MD5 helper 的唯一实现（避免重复整读）
+    digest = mt._md5_file_chunked(target)
     if digest != plan.md5:
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "vault 文件 MD5 与源不一致")
 
