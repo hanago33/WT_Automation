@@ -73,8 +73,10 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
             "info-type", "file-order-index", "use-rasterization", "replace",
             # 2026-11-15 P2 收口：新列一律追加在末尾，保持既有列序稳定。
             "allow-info-mismatch",
-            # 2026-11-16 分幅（tile）：只解析+校验+进报告，不挂载（写者无文件型通路）。
-            "tiles", "tile-deg", "area-latlon"
+            # 2026-11-16 分幅（tile）：tiles 列是按名声明；要挂载走 geodata。
+            "tiles", "tile-deg", "area-latlon",
+            # 2026-11-23 资料库扫描/选择：GeoData 条目 + 多层叠加。
+            "geodata", "stack",
         ]
         self.assertEqual(list(eb.ROUGHNESS_COLUMNS.keys()), expected_cols)
         self.assertEqual(eb.SHEET_COLUMNS.get("roughness"), eb.ROUGHNESS_COLUMNS)
@@ -82,7 +84,9 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
         # 必填项：site 不做列级必填（单站点由 default_site 兜底，多站点在
         # validate_tables 里按「site 或 default_site 缺一不可」fail-closed）
         self.assertFalse(eb.ROUGHNESS_COLUMNS["site"]["required"])
-        self.assertTrue(eb.ROUGHNESS_COLUMNS["source"]["required"])
+        # source 与 geodata 二选一：列级都不强制，由 validate_tables 做 XOR 闸门。
+        self.assertFalse(eb.ROUGHNESS_COLUMNS["source"]["required"])
+        self.assertFalse(eb.ROUGHNESS_COLUMNS["geodata"]["required"])
         self.assertFalse(eb.ROUGHNESS_COLUMNS["case"]["required"])
         self.assertFalse(eb.ROUGHNESS_COLUMNS["index-file"]["required"])
 
@@ -267,15 +271,42 @@ class TestRoughnessWorkbookValidation(unittest.TestCase):
             path.unlink(missing_ok=True)
 
     def test_missing_required_source_fails_closed(self):
-        """缺少必填 source 时报 EXIT_INPUT。"""
+        """source 与 geodata 都没给 → EXIT_INPUT（二选一闸门）。"""
         row = ["SiteA", None, "", None, None, None, None, None, None, None]
         path = _write_book({"roughness": [row]})
         try:
             tables, warnings, base_dirs = eb.parse_workbook(path)
             errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
-            self.assertTrue(any("必填列「source」为空" in e for e in errors), errors)
+            self.assertTrue(any("必须二选一" in e for e in errors), errors)
         finally:
             path.unlink(missing_ok=True)
+
+    def _rough_row(self, **values):
+        columns = list(eb.ROUGHNESS_COLUMNS)
+        row = [None] * len(columns)
+        for key, value in values.items():
+            row[columns.index(key)] = value
+        return row
+
+    def test_source_xor_geodata(self):
+        cases = (
+            ({"site": "SiteA", "source": "ESA10m_2020", "geodata": "ROUGH_TILE_1"},
+             True),
+            ({"site": "SiteA", "geodata": "ROUGH_TILE_1"}, False),
+            ({"site": "SiteA", "source": "ESA10m_2020"}, False),
+        )
+        for values, should_fail in cases:
+            path = _write_book({"roughness": [self._rough_row(**values)]})
+            try:
+                tables, warnings, base_dirs = eb.parse_workbook(path)
+                errors, _ = eb.validate_tables(tables, base_dirs,
+                                               query_rows=None, db=None)
+            finally:
+                path.unlink(missing_ok=True)
+            hit = any("必须二选一" in e for e in errors)
+            self.assertEqual(hit, should_fail, (values, errors))
+            if not should_fail:
+                self.assertEqual(errors, [], values)
 
     def test_sheet_name_normalization(self):
         """sheet 名字大小写与空白归一。"""

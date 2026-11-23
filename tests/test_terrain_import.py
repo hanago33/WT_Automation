@@ -399,12 +399,12 @@ class TestTerrainExcelStackWiring(unittest.TestCase):
         finally:
             book.close()
         schema = list(eb.TERRAIN_COLUMNS)
-        # 2026-11-16 分幅三列追加在末尾（只解析+校验，不挂载），file-order 三列退到 -6..-4。
+        # 2026-11-16 分幅三列 + 2026-11-23 资料库条目列按批追加在末尾（列序保持稳定）。
         stack_columns = ("file-order-index", "stack", "allow-duplicate-order")
-        new_columns = ("tiles", "tile-deg", "area-latlon")
+        new_columns = ("tiles", "tile-deg", "area-latlon", "geodata")
         self.assertEqual(headers, schema)                 # 样例表头与 schema 同序同全集
-        self.assertEqual(tuple(headers[-3:]), new_columns)
-        self.assertEqual(tuple(headers[-6:-3]), stack_columns)
+        self.assertEqual(tuple(headers[-4:]), new_columns)
+        self.assertEqual(tuple(headers[-7:-4]), stack_columns)
         tables, warnings, base_dirs = eb.parse_workbook(sample)
         self.assertEqual(warnings, [])
         row = tables["terrain"][0]

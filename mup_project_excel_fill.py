@@ -245,6 +245,48 @@ def _basename(path: Any) -> str:
     return os.path.basename(text) if text else ""
 
 
+def _selection_selector(item: Any) -> str:
+    """资料库选择项 → GeoData 选择器（Id 优先，其次 Title）。
+
+    UI 存的是 `mup_environment_library.LibraryEntry.to_dict()`（也允许裸字符串），
+    写者 `--mount-geodata` / `--geodata` 按 Id 或 Title 精确解析。
+    """
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("selector", "id", "title", "label"):
+            value = _text(item.get(key))
+            if value:
+                return value
+    return ""
+
+
+def _selection_list(overrides: dict, key: str) -> list[str]:
+    """读取并去重（保序）一份资料库选择清单；空/非法项直接忽略。"""
+    raw = overrides.get(key) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    result: list[str] = []
+    for item in raw:
+        selector = _selection_selector(item)
+        if selector and selector not in result:
+            result.append(selector)
+    return result
+
+
+def _file_list(overrides: dict, key: str) -> list[str]:
+    """读取并去重（保序）一份本地文件路径清单（多分幅 tif 输入用）。"""
+    raw = overrides.get(key) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    result: list[str] = []
+    for item in raw:
+        path = _text(item)
+        if path and path not in result:
+            result.append(path)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # 映射（纯函数：summary + points → 各 sheet 的行）
 # ---------------------------------------------------------------------------
@@ -260,6 +302,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
       · cfd_threads —— CFD 计算核数（写者 --threads → DAS_NumberThreads）；
       · synthesis_parallel_core —— 综合并行核数（synthesis sheet 的 parallel-core）；
       · roughness_source / roughness_index —— 粗糙度库内源名与索引文件；
+      · terrain_selections / roughness_selections —— 资料库扫描/选择结果
+        （GeoData 条目列表；多选=多层挂载，第 2 层起 stack=True）；
+      · terrain_files —— 项目文件夹里的多份地形 tif（多选=多层挂载）；
       · mapping_step —— 绘图步长（角点跨度按它取整）。
     不读文件、不写盘，纯映射——单测直接喂合成 dict 即可。
     """
@@ -312,55 +357,108 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         site_row["radius"] = int(round(radius))
     rows["site"] = [site_row]
 
-    # --- terrain：tif 全局库模式 + 挂站点 -----------------------------------
+    # --- terrain：资料库选择优先；否则 tif 全局库模式 + 挂站点 -------------
+    # 用户口径（2026-11-23）：内网仓库里有分幅地形/粗糙度时不必再输入本地文件；
+    # 资料库扫描/选择的结果直接挂库内 GeoData 条目（已登记文件或 OGC 都行）。
+    # 多分幅 = 多行：第 2 层起 stack=True，FileOrderIndex 按选择顺序 0,1,2…
+    terrain_selections = _selection_list(overrides, "terrain_selections")
+    terrain_files = _file_list(overrides, "terrain_files")
     terrain_file = _text(summary.get("terrain_file"))
-    if not terrain_file:
-        errors.append("缺地形文件：03-WT输入/02-地形图 下没有可用 .tif")
-    epsg = _epsg_from_selection(summary.get("terrain_selection"))
-    if epsg is None:
-        warnings.append("terrain target-epsg 留空：terrain_selection={!r} 解析不出 EPSG 号"
-                        .format(_text(summary.get("terrain_selection"))))
-    rows["terrain"] = [{
-        "site": site_name,
-        # 模板行是 mount-stream（OGC 流目录名）模式；这里走 tif，必须清掉它
-        # （validate_tables 判「--mount-stream 与 --tif 必须二选一」）。
-        "mount-stream": None,
-        "tif": terrain_file or None,
-        "terrain-name": _text(summary.get("terrain_name")) or _basename(terrain_file),
-        "target-epsg": epsg,
-        "mount-site": True,
-        "access-level": 2,
-    }]
+    terrain_epsg = _epsg_from_selection(summary.get("terrain_selection"))
+    if terrain_selections:
+        if terrain_file:
+            warnings.append("地形：已选择资料库条目 {} 个，项目文件夹里的 .tif 不再使用"
+                            .format(len(terrain_selections)))
+        rows["terrain"] = [{
+            "site": site_name,
+            "mount-stream": None,
+            "geodata": selector,
+            "file-order-index": index,
+            "stack": True if index else None,
+        } for index, selector in enumerate(terrain_selections)]
+    elif terrain_files:
+        # 项目文件夹多分幅：每份 tif 一行，各自导入全局库并挂到同一站点。
+        # 第 2 份起 stack=True（不删既有层）；顺序按用户在预览/参数里的勾选顺序。
+        warnings.append("地形：使用项目文件夹里的 {} 份 .tif（多分幅按顺序叠加）"
+                        .format(len(terrain_files)))
+        if terrain_epsg is None:
+            warnings.append("terrain target-epsg 留空：terrain_selection={!r} 解析不出 EPSG 号"
+                            .format(_text(summary.get("terrain_selection"))))
+        rows["terrain"] = [{
+            "site": site_name,
+            "mount-stream": None,
+            "tif": path,
+            "terrain-name": os.path.splitext(_basename(path))[0] or _basename(path),
+            "target-epsg": terrain_epsg,
+            "mount-site": True,
+            "access-level": 2,
+            "file-order-index": index,
+            "stack": True if index else None,
+        } for index, path in enumerate(terrain_files)]
+    else:
+        if not terrain_file:
+            errors.append("缺地形来源：03-WT输入/02-地形图 下没有可用 .tif，"
+                          "且「项目参数预览」里没有选择资料库地形条目")
+        if terrain_epsg is None:
+            warnings.append("terrain target-epsg 留空：terrain_selection={!r} 解析不出 EPSG 号"
+                            .format(_text(summary.get("terrain_selection"))))
+        rows["terrain"] = [{
+            "site": site_name,
+            # 模板行是 mount-stream（OGC 流目录名）模式；这里走 tif，必须清掉它
+            # （validate_tables 判「--mount-stream 与 --tif 必须四选一」）。
+            "mount-stream": None,
+            "tif": terrain_file or None,
+            "terrain-name": _text(summary.get("terrain_name")) or _basename(terrain_file),
+            "target-epsg": terrain_epsg,
+            "mount-site": True,
+            "access-level": 2,
+        }]
 
-    # --- roughness：site + source + index-file ------------------------------
+    # --- roughness：资料库选择优先；否则 site + source + index-file ----------
     # 默认口径：无项目文件时用库内 Geoserver 内置源（GUI 默认项），项目不需要
     # 单独准备「粗糙度输入文件夹」。人工在「项目参数预览」里显式指定 source/index
-    # 时以人工值为准——这是项目自带索引文件唯一能被正确挂载的通路。
+    # 或选择资料库条目时以人工值为准。
     rough_kind = _text(summary.get("roughness_source")).lower()
     rough_override_source = _text(overrides.get("roughness_source"))
     rough_override_index = _text(overrides.get("roughness_index"))
     rough_index = rough_override_index or _text(summary.get("roughness_index"))
     rough_source = rough_override_source or DEFAULT_ROUGHNESS_SOURCE
-    if not rough_kind or rough_kind == "none":
-        missing.append("粗糙度：项目无索引文件且未指定内置源")
-        warnings.append("roughness.source 用内置默认 {}（解析结果为 none）"
-                        .format(rough_source))
-    elif rough_kind != "builtin":
-        # project / explicit：项目自带索引文件，但「索引文件 → 库内源名」的配对归写者
-        # 的官方配置（mup_roughness_import.official_pairs），本入口不解析安装目录。
-        if rough_override_source:
-            warnings.append("粗糙度来自项目索引文件（{}）：source 使用人工指定 {}，"
-                            "运行前请核对它对应的库内索引文件族"
-                            .format(rough_index or "(未命名)", rough_source))
-        else:
-            warnings.append("粗糙度来自项目索引文件（{}）：本入口不解析「索引文件 → 库内源名」"
-                            "配对，source 暂写内置默认 {}；可在「项目参数预览」里改"
-                            .format(rough_index or "(未命名)", rough_source))
-    rows["roughness"] = [{
-        "site": site_name,
-        "source": rough_source,
-        "index-file": rough_index or None,
-    }]
+    roughness_selections = _selection_list(overrides, "roughness_selections")
+    if roughness_selections:
+        rows["roughness"] = []
+        for index, selector in enumerate(roughness_selections):
+            row: dict = {
+                "site": site_name,
+                "geodata": selector,
+                "file-order-index": index,
+                "stack": True if index else None,
+            }
+            # 文件型条目 + Index/Code/RGB 数值信息时写者要求显式对照表；
+            # 人工给的索引文件对所有选中层共用（与 MUP 逐层选同一份对照表同构）。
+            if rough_index:
+                row["index-file"] = rough_index
+            rows["roughness"].append(row)
+    else:
+        if not rough_kind or rough_kind == "none":
+            missing.append("粗糙度：项目无索引文件且未指定内置源")
+            warnings.append("roughness.source 用内置默认 {}（解析结果为 none）"
+                            .format(rough_source))
+        elif rough_kind != "builtin":
+            # project / explicit：项目自带索引文件，但「索引文件 → 库内源名」的配对归写者
+            # 的官方配置（mup_roughness_import.official_pairs），本入口不解析安装目录。
+            if rough_override_source:
+                warnings.append("粗糙度来自项目索引文件（{}）：source 使用人工指定 {}，"
+                                "运行前请核对它对应的库内索引文件族"
+                                .format(rough_index or "(未命名)", rough_source))
+            else:
+                warnings.append("粗糙度来自项目索引文件（{}）：本入口不解析「索引文件 → 库内源名」"
+                                "配对，source 暂写内置默认 {}；可在「项目参数预览」里改"
+                                .format(rough_index or "(未命名)", rough_source))
+        rows["roughness"] = [{
+            "site": site_name,
+            "source": rough_source,
+            "index-file": rough_index or None,
+        }]
 
     # --- weather：每塔一行 --------------------------------------------------
     # weather.height 是**气象数据对象的测量高度**（厂商口径：导入气象数据时设置的数据高度，
@@ -889,6 +987,7 @@ def build_workbook(work_dir: str, out_xlsx: Path, *, template: Optional[Path] = 
 
     overrides 支持：
       · site_name / synthesis_name —— Launcher 的「站点名 / 综合名覆盖」；
+      · terrain_selections / roughness_selections —— 资料库扫描/选择结果；
       · mapping_step —— 绘图步长（缺省从模板 mapping 行读）；角点跨度按它取整。
     """
     result = FillResult()
@@ -925,10 +1024,20 @@ def build_workbook(work_dir: str, out_xlsx: Path, *, template: Optional[Path] = 
         return result
     # 输入文件本体在不在是「材料」问题：build_rows 只管映射（保持纯函数可单测），
     # 落盘前在这里统一核一次，报错信息带上真实路径（早于写盘，不留半成品）。
-    for label, path in (("地形", _text(summary.get("terrain_file"))),
-                        ("机型功率曲线", _text(summary.get("turbine_curve")))):
-        if path and not os.path.isfile(path):
-            result.errors.append("{}文件不存在：{}".format(label, path))
+    # 已选资料库地形条目时，项目里的 .tif 不再参与，不能拿它的存在性拦链。
+    terrain_selected = bool(_selection_list(merged_overrides, "terrain_selections"))
+    if terrain_selected:
+        terrain_inputs: list[str] = []
+    else:
+        terrain_inputs = _file_list(merged_overrides, "terrain_files") \
+            or ([_text(summary.get("terrain_file"))]
+                if _text(summary.get("terrain_file")) else [])
+    for path in terrain_inputs:
+        if not os.path.isfile(path):
+            result.errors.append("地形文件不存在：{}".format(path))
+    curve_path = _text(summary.get("turbine_curve"))
+    if curve_path and not os.path.isfile(curve_path):
+        result.errors.append("机型功率曲线文件不存在：{}".format(curve_path))
     if result.errors:
         return result
 

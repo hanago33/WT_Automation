@@ -42,8 +42,10 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
   project   → mup_project_import    （project 板块：dbo.Projects 单行工程容器；
                                      P3-3 板块归属裁定，串最前）
   site      → mup_site_import       （project 板块：Sites+Cases+Configurations）
-  terrain   → mup_terrain_import    （--mount-stream 站点挂载 或 --tif 全局库）
-  roughness → mup_roughness_import    （站点粗糙度挂载 EnvironmentData+DataSource 三行；
+  terrain   → mup_terrain_import    （--mount-stream / --mount-geodata 站点挂载
+                                     或 --tif 全局库）
+  roughness → mup_roughness_import    （--source / --geodata 站点粗糙度挂载
+                                       EnvironmentData+DataSource 三行；
                                        契约在 excelOnlySections.roughness）
   weather   → mup_weather_import    （tim/tim-from/TI/TISD）
   turbine   → mup_turbine_import    （.wtg → blob → 12 行）
@@ -262,21 +264,25 @@ TERRAIN_COLUMNS = {
     "file-order-index": _col("int", note="FileOrderIndex：实测在上=较小、在线在下=较大（现网金样全 0）"),
     "stack": _col("bool", note="在既有地形挂载之外再挂一层（不删既有行；inference，未经 GUI 验收）"),
     "allow-duplicate-order": _col("bool", note="允许与既有行 FileOrderIndex 相同"),
-    # 2026-11-16 分幅（tile）：新列一律**追加在末尾**。本轮只解析+校验+进报告，
-    # **不挂载**：地形写者要真实文件路径（--tif + --vault-root），分幅名此刻还没有
-    # 路径——要等内网读库按名检索后才有。与 roughness 同名列刻意同名（语义相同、
-    # 校验函数复用、文档一张表讲清）。
+    # 2026-11-16 分幅（tile）：新列一律**追加在末尾**。tiles 列本身仍是「按名声明」，
+    # 不产出调用；要把分幅真正挂上站点，先用资料库扫描（mup_environment_library）确认
+    # 它已登记到 dbo.GeoData，再在 geodata 列写条目名（多分幅=多行 + stack）。
     "tiles": _col("str", note="分幅名清单（逗号/中文逗号/分号分隔，如 n25_e085;n25_e090）；"
-                              "内网按名检索用；本轮只解析+校验，不挂载"),
+                              "按名声明，不产出调用；要挂载请先把条目写进 geodata 列"),
     "tile-deg": _col("int", note="分幅边长（度）；留空=5（地形口径）"),
     "area-latlon": _col("str", note="计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；"
                                     "留空=分幅覆盖判定为 unknown"),
+    # 2026-11-23 资料库扫描/选择：直接挂 dbo.GeoData 已有条目（OGC 或已登记文件）。
+    # 与 mount-stream / tif / tiles 四选一；多分幅覆盖不全时多行并用 file-order-index。
+    "geodata": _col("str", note="资料库条目（GeoData Id 或 Title，Nature=地形）；"
+                                "与 mount-stream / tif / tiles 四选一，多分幅=多行"),
 }
 
 ROUGHNESS_COLUMNS = {
     "site": _col("str", note="挂载目标站点名（Sites.Name 或 Id）；单站点工作簿可留空，由 default_site 兜底"),
     "case": _col("str", note="Case Name 或 Cases.Id（站点下有多个 Case 时必填）"),
-    "source": _col("str", required=True, note="粗糙度源名（如 ESA10m_2020 / rough:WC10_2020）"),
+    "source": _col("str", note="粗糙度源名（如 ESA10m_2020 / rough:WC10_2020）；"
+                               "与 geodata 二选一"),
     "index-file": _col("str", note="索引文件名（默认按官方 ini 的源↔文件配对解析）"),
     "unit": _col("str", note="单位：meter/feet/inch/mile 或 LengthUnit 数值（默认米=10000）"),
     "density": _col("str", note="森林密度：low/normal/high 或 1/2/3（默认中=2）"),
@@ -287,15 +293,18 @@ ROUGHNESS_COLUMNS = {
     # 2026-11-15：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
     "allow-info-mismatch": _col("bool", note="豁免「数值信息 ↔ 索引文件族」一致性检查"
                                              "（粗糙度信息与站点不一致时放行；默认 false）"),
-    # 2026-11-16 分幅（tile）：新列一律**追加在末尾**。本轮只解析+校验+进报告，
-    # **不挂载**：粗糙度写者没有文件型通路（mup_roughness_import 的 File_Id=NULL，
-    # 只解析 dbo.OgcStream；DISC_DS_FILE 在该文件出现 0 次）。与 terrain 同名列
-    # 刻意同名（语义相同、校验函数复用、文档一张表讲清）。
+    # 2026-11-16 分幅（tile）：新列一律**追加在末尾**。tiles 列本身仍是「按名声明」，
+    # 不产出调用；多分幅挂载走 geodata + stack（每层一行 EnvironmentData）。
     "tiles": _col("str", note="分幅名清单（逗号/中文逗号/分号分隔，如 N24E099;N24E100）；"
-                              "内网按名检索用；本轮只解析+校验，不挂载"),
+                              "按名声明，不产出调用；要挂载请先把条目写进 geodata 列"),
     "tile-deg": _col("int", note="分幅边长（度）；留空=3（粗糙度口径）"),
     "area-latlon": _col("str", note="计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；"
                                     "留空=分幅覆盖判定为 unknown"),
+    # 2026-11-23 资料库扫描/选择：直接挂 dbo.GeoData 已有条目（Nature=粗糙度）。
+    # 文件型条目（MTDFileRoughness）＋ Index/Code/RGB 数值信息时必须给 index-file。
+    "geodata": _col("str", note="资料库条目（GeoData Id 或 Title，Nature=粗糙度）；"
+                                "与 source 二选一，多分幅=多行 + stack"),
+    "stack": _col("bool", note="在既有粗糙度挂载之外再挂一层（不删既有行；分幅叠加用）"),
 }
 
 WEATHER_COLUMNS = {
@@ -1192,10 +1201,11 @@ def _row_containers(sheet: str, row: dict) -> tuple[str, ...]:
     """
     containers = tuple(CONTAINER_CONSUMERS.get(sheet, ()))
     if sheet == "terrain" and row.get("tiles") \
-            and not row.get("mount-stream") and not row.get("tif"):
+            and not row.get("mount-stream") and not row.get("tif") \
+            and not row.get("geodata"):
         containers = tuple(item for item in containers if item != "site")
     elif sheet == "terrain" and "site" in containers \
-            and not row.get("mount-stream") \
+            and not row.get("mount-stream") and not row.get("geodata") \
             and not row.get("site") and not row.get("mount-site"):
         containers = tuple(item for item in containers if item != "site")
     return containers
@@ -1505,27 +1515,28 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         has_stream = bool(row.get("mount-stream"))
         has_tif = bool(row.get("tif"))
         has_tiles = bool(row.get("tiles"))
-        # 2026-11-16 三选一（口径照 mup_folder_scan：sum(...) > 1）：分幅清单是一份
-        # 「声明」而不是一份可挂的文件，但同一行同时给两样会让人以为两样都生效。
-        declared = sum(1 for flag in (has_stream, has_tif, has_tiles) if flag)
+        has_geodata = bool(row.get("geodata"))
+        # 2026-11-16 三选一 → 2026-11-23 四选一：geodata 是「库内已登记条目」，
+        # 与 mount-stream（按流名）/ tif（本地文件导入）/ tiles（只声明）互斥。
+        declared = sum(1 for flag in (has_stream, has_tif, has_tiles, has_geodata) if flag)
         if declared > 1:
-            errors.append("{} --mount-stream / --tif / tiles 必须三选一"
-                          "（同一行只能声明一种地形来源）".format(where))
+            errors.append("{} --mount-stream / --tif / --mount-geodata(geodata 列) / tiles "
+                          "必须四选一（同一行只能声明一种地形来源）".format(where))
             continue
         if declared == 0:
-            errors.append("{} 缺地形来源：--mount-stream / --tif / tiles 必须给一个"
+            errors.append("{} 缺地形来源：--mount-stream / --tif / geodata / tiles 必须给一个"
                           .format(where))
             continue
         if has_tiles:
-            # 显式延期，不静默丢：地形写者要真实文件路径（--tif + --vault-root），
-            # 分幅名此刻**还没有路径**（要等内网读库按名检索）。本行不产出调用，
-            # 但清单进报告 tile_plan——用户靠它确认「我填的分幅被读到了」。
-            warnings.append("{} 只声明了分幅，本轮不挂载（缺文件路径；待内网读库按名解析）"
-                            .format(where))
-        if has_stream and not row.get("site") and not default_site:
-            errors.append("{} mount-stream 模式需要 site 列（site sheet 非单站点时不可省）".format(where))
-        if has_stream and row.get("access-level") is not None:
-            warnings.append("{} mount-stream 模式不支持 access-level 列（已忽略）".format(where))
+            # 显式延期，不静默丢：分幅名此刻**还没有路径**。要把分幅真正挂上站点，
+            # 请先用资料库扫描确认它已登记到 dbo.GeoData，再把条目名写进 geodata 列。
+            warnings.append("{} 只声明了分幅，本轮不挂载（tiles 是按名声明；要挂载请把"
+                            "已登记的条目名写进 geodata 列）".format(where))
+        if (has_stream or has_geodata) and not row.get("site") and not default_site:
+            errors.append("{} 库内条目/流挂载模式需要 site 列（site sheet 非单站点时不可省）"
+                          .format(where))
+        if (has_stream or has_geodata) and row.get("access-level") is not None:
+            warnings.append("{} 库内条目/流挂载模式不支持 access-level 列（已忽略）".format(where))
         if has_tif:
             _resolve_check_path("tif", row["tif"], row, base_dirs, errors, where)
             if row.get("footprint-json"):
@@ -1539,10 +1550,12 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         where = "roughness 第 {} 行".format(row["_row"])
         if not (row.get("site") or default_site):
             errors.append("{} 必填列「site」为空".format(where))
-        if not row.get("source"):
-            errors.append("{} 必填列「source」为空".format(where))
-        # 分幅只解析+校验+进报告：粗糙度写者没有文件型通路（File_Id=NULL），
-        # 所以 tiles 不产生 flag，但列内容照样按同一套判据校验。
+        has_source = bool(row.get("source"))
+        has_geodata = bool(row.get("geodata"))
+        if has_source == has_geodata:
+            errors.append("{} 「source」（OGC 源名）与「geodata」（资料库条目）必须二选一"
+                          .format(where))
+        # 分幅只解析+校验+进报告：tiles 是按名声明；要挂载请用 geodata + stack 多行。
         _validate_tile_columns(row, where, ROUGHNESS_TILE_DEG, errors, warnings)
 
     weather_rows = tables.get("weather", [])
@@ -1770,7 +1783,8 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             if not name:
                 continue  # 缺省走 default_site / 接口自身解析，此处不管
             if sheet == "terrain" and row.get("tiles") \
-                    and not row.get("mount-stream") and not row.get("tif"):
+                    and not row.get("mount-stream") and not row.get("tif") \
+                    and not row.get("geodata"):
                 # 只声明分幅的行本轮不挂站点（不产出调用）：site 是「这些分幅属于
                 # 哪个站」的备忘，不能拿站点解析闸去拦它——那会把一份合法的分幅
                 # 声明判死。下轮读库按名检索时才真正需要站点身份。
@@ -1790,7 +1804,8 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     for sheet in ("terrain", "roughness", "mapping"):
         for row in tables.get(sheet, []):
             if sheet == "terrain" and row.get("tiles") \
-                    and not row.get("mount-stream") and not row.get("tif"):
+                    and not row.get("mount-stream") and not row.get("tif") \
+                    and not row.get("geodata"):
                 # 只声明分幅的行本轮不产出任何调用（见 validate 的延期告警），
                 # 也就不需要 site 缺省——否则多站点工作簿会被一条「无法缺省」
                 # 拦死，而它根本没有要挂的目标。
@@ -2010,8 +2025,11 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
 
     elif sheet == "terrain":
         for row in rows:
-            if row.get("mount-stream"):
-                argv = ["--mount-stream", str(row["mount-stream"])]
+            if row.get("mount-stream") or row.get("geodata"):
+                if row.get("geodata"):
+                    argv = ["--mount-geodata", str(row["geodata"])]
+                else:
+                    argv = ["--mount-stream", str(row["mount-stream"])]
                 _flag(argv, "site", _site_of(row))
                 _flag(argv, "case", row.get("case"))
                 _flag(argv, "wkt-file", _path(row, "wkt-file"))
@@ -2052,7 +2070,10 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             argv: list[str] = []
             _flag(argv, "site", _site_of(row))
             _flag(argv, "case", row.get("case"))
-            _flag(argv, "source", row.get("source"))
+            if row.get("geodata"):
+                _flag(argv, "geodata", row.get("geodata"))
+            else:
+                _flag(argv, "source", row.get("source"))
             _flag(argv, "index-file", row.get("index-file"))
             _flag(argv, "unit", row.get("unit"))
             _flag(argv, "density", row.get("density"))
@@ -2061,6 +2082,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag_bool(argv, "use-rasterization", row.get("use-rasterization"))
             _flag_bool(argv, "replace", row.get("replace"))
             _flag_bool(argv, "allow-info-mismatch", row.get("allow-info-mismatch"))
+            _flag_bool(argv, "stack", row.get("stack"))
             calls.append(argv)
 
     elif sheet == "weather":
@@ -2526,16 +2548,17 @@ def _terrain_row_probe(row: dict) -> Optional[str]:
 
     这是 terrain 独有的分模式判据，理由在两条写者通路上：
 
-    · `--mount-stream` 只写站点挂载三行（EnvironmentData + DataSource +
-      Case_EnvironmentDatas），**不写 dbo.GeoData / dbo.Files**（见
-      mup_terrain_import.StreamMountSpec）→ 断言 `terrain_mounted`；
+    · `--mount-stream` / `--mount-geodata` 只写站点挂载三行（EnvironmentData +
+      DataSource + Case_EnvironmentDatas）；geodata 即使指向已登记文件也不写
+      dbo.GeoData / dbo.Files（见 mup_terrain_import.StreamMountSpec）→ 断言
+      `terrain_mounted`；
     · `--tif` 一定写全局库两行（Files + GeoData），带 `--site`/`--mount-site` 时
       追加挂载行 → 断言 `terrain_geodata_rows`（挂载行是附加产物，不是该模式的
       成功判据：不带 site 的全局库导入本来就没有挂载行）；
     · 只声明分幅的行本轮不产出调用（build_argv 直接 continue），没有写后断言可做
       → 返回 None，不跑探针（否则等于用一个必然 missing 的探针把延期判成失败）。
     """
-    if row.get("mount-stream"):
+    if row.get("mount-stream") or row.get("geodata"):
         return "terrain_mounted"
     if row.get("tif"):
         return "terrain_geodata_rows"

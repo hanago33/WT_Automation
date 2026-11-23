@@ -334,6 +334,21 @@ class WizardPanelHarness(unittest.TestCase):
                 {"cfdThreads": " ", "roughnessSource": None}), {})
         self.assertEqual(WT_Launcher.LauncherApp._wizard_param_overrides(None), {})
 
+    def test_param_overrides_pass_library_selections_as_lists(self):
+        overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
+            "terrainSelections": ["g-tile-a", {"id": "g-tile-b"}],
+            "roughnessSelections": ["ROUGH_TILE_1"],
+            "libraryVaultRoot": r"D:\MUPSQLFTP",
+        })
+        self.assertEqual(overrides["terrain_selections"],
+                         ["g-tile-a", {"id": "g-tile-b"}])
+        self.assertEqual(overrides["roughness_selections"], ["ROUGH_TILE_1"])
+        self.assertNotIn("libraryVaultRoot", overrides)
+        # 空列表不传，避免覆盖下层默认
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_param_overrides(
+                {"terrainSelections": []}), {})
+
     def test_launch_chain_passes_saved_overrides(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)

@@ -1787,8 +1787,16 @@ def save_project_params_to_work_dir(work_dir, project_params):
     if isinstance(project_params, dict):
         for key, value in project_params.items():
             key_text = str(key or "").strip()
+            if not key_text:
+                continue
+            if isinstance(value, (list, dict)):
+                # 资料库选择等多值参数必须保结构（字符串化后再写盘就变回不去了）。
+                # 标量仍按原口径转字符串：project.params.json 的既有消费方按文本读。
+                if value:
+                    payload[key_text] = value
+                continue
             value_text = str(value or "").strip()
-            if key_text and value_text:
+            if value_text:
                 payload[key_text] = value_text
     params_path = os.path.join(work_dir, "project.params.json")
     tmp_path = params_path + ".tmp"

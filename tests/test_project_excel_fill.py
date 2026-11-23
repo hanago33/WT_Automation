@@ -459,6 +459,79 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertNotIn("粗糙度", joined)
 
 
+class TestLibrarySelections(unittest.TestCase):
+    """资料库扫描/选择：多分幅 → 多行 + stack；覆盖本地文件缺失。"""
+
+    def test_terrain_selections_mount_multiple_tiles(self):
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(terrain_file=""), SYNTH_POINTS,
+            {"terrain_selections": [
+                {"id": "g-tile-a", "title": "TILE_A"},
+                {"id": "g-tile-b", "title": "TILE_B"},
+            ]})
+        self.assertEqual(errors, [])
+        terrain = rows["terrain"]
+        self.assertEqual([row["geodata"] for row in terrain],
+                         ["g-tile-a", "g-tile-b"])
+        self.assertEqual([row["file-order-index"] for row in terrain], [0, 1])
+        self.assertIsNone(terrain[0].get("stack"))
+        self.assertTrue(terrain[1]["stack"])
+        self.assertTrue(all(not row.get("tif") for row in terrain))
+
+    def test_terrain_selection_overrides_existing_local_tif(self):
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"terrain_selections": ["g-tile-a"]})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["terrain"],
+                         [{"site": "SYNTH", "mount-stream": None,
+                           "geodata": "g-tile-a", "file-order-index": 0,
+                           "stack": None}])
+        self.assertTrue(any("资料库条目 1 个" in w for w in warnings))
+
+    def test_missing_terrain_without_selection_still_errors(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(terrain_file=""), SYNTH_POINTS)
+        self.assertTrue(any("资料库地形条目" in e for e in errors), errors)
+
+    def test_roughness_selections_use_geodata_and_shared_index(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"roughness_selections": ["ROUGH_TILE_1",
+                                      {"id": "g-rough-2", "title": "ROUGH_TILE_2"}],
+             "roughness_index": "ESA2020.txt"})
+        self.assertEqual(errors, [])
+        rough = rows["roughness"]
+        self.assertEqual([row["geodata"] for row in rough],
+                         ["ROUGH_TILE_1", "g-rough-2"])
+        self.assertEqual([row["file-order-index"] for row in rough], [0, 1])
+        self.assertIsNone(rough[0].get("stack"))
+        self.assertTrue(rough[1]["stack"])
+        self.assertTrue(all(row.get("index-file") == "ESA2020.txt" for row in rough))
+        self.assertTrue(all("source" not in row for row in rough))
+
+    def test_terrain_files_override_builds_multiple_tif_rows(self):
+        files = [r"C:\tiles\n25_e085.tif", r"C:\tiles\n25_e090.tif"]
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(terrain_file=""), SYNTH_POINTS,
+            {"terrain_files": files})
+        self.assertEqual(errors, [])
+        terrain = rows["terrain"]
+        self.assertEqual([row["tif"] for row in terrain], files)
+        self.assertEqual([row["terrain-name"] for row in terrain],
+                         ["n25_e085", "n25_e090"])
+        self.assertEqual([row["file-order-index"] for row in terrain], [0, 1])
+        self.assertIsNone(terrain[0].get("stack"))
+        self.assertTrue(terrain[1]["stack"])
+        self.assertTrue(all(row["mount-site"] for row in terrain))
+        self.assertTrue(any("2 份 .tif" in w for w in warnings))
+
+    def test_selection_list_dedupes_and_ignores_blanks(self):
+        self.assertEqual(
+            fill._selection_list({"x": ["A", {"id": "A"}, "", {"title": "B"}, None]}, "x"),
+            ["A", "B"])
+
+
 class TestBuildWorkbookNoFiles(unittest.TestCase):
     """目录/模板缺失时不抛异常、不写文件。"""
 

@@ -48,6 +48,13 @@ ORO_STREAMS = [
 ]
 ROUGH_STREAMS = [[ROUGH_STREAM, "rough:WC10_2021", "ESA10m_2021"]]
 
+# dbo.GeoData 目录条目（列序同 mup_environment_library.scan_db 的 SELECT）
+GEO_ORO_OGC = ["g-oro-ogc", "NASADEM30m", "1", "", "", "0", "MTDGeoDataOGC", "",
+               STREAM_NASADEM, "", "", "", "oro:NASADEM", "NASADEM30m", "0", ""]
+GEO_ORO_FILE = ["g-oro-file", "TILE_A", "1", "tile_a.tif", "5", "4531", "MTDGeoDataFile",
+                "file-oro-1", "", r"DATAFILES\OROGRAPHY\tile_a.tif", "tile_a.tif",
+                "MTDFileOrography", "", "", "999", ""]
+
 # _verify_stream 读回的骨架行（列序必须与该函数的 SELECT 列序一致）
 GOLD_ENV_ROW = ["10000", t.DISC_ENV_OROGRAPHY, SITE_DEMO, "0",
                 "NULL", "NULL", "NULL", "NULL", "NULL", ZERO, ZERO, ZERO, "0", "0"]
@@ -66,6 +73,7 @@ M_SITES = "FROM dbo.Sites WHERE Name"
 M_CASES = "FROM dbo.Cases WHERE Parent_Id"
 M_ORO = "FROM dbo.OgcStream WHERE Discriminator=" + t._lit(t.DISC_OGC_OROGRAPHY)
 M_ROUGH = "FROM dbo.OgcStream WHERE Discriminator=" + t._lit(t.DISC_OGC_ROUGHNESS)
+M_GEODATA = "FROM dbo.GeoData g"
 
 
 def fake_db(rows_by_marker):
@@ -90,12 +98,13 @@ def cases_rows(all_rows):
 BASE_ROWS = {
     M_ENV_ROW: [GOLD_ENV_ROW],
     M_DS_ROW: [[t.DISC_DS_OGC, "NULL", STREAM_NASADEM, "new-env"]],
-    M_ORPHAN: [["0", "0", "0", "0"]],
+    M_ORPHAN: [["0", "0", "0", "0", "0"]],
     M_PEER: [[t.DISC_ENV_OROGRAPHY, "1"], [t.DISC_ENV_ROUGHNESS_DB, "1"]],
     M_SITES: [[SITE_DEMO, "DEMO"]],
     M_CASES: [[CASE_DEMO, "WT"]],
     M_ORO: ORO_STREAMS,
     M_ROUGH: ROUGH_STREAMS,
+    M_GEODATA: [GEO_ORO_OGC, GEO_ORO_FILE],
     M_EXIST: [],                                    # 默认：站点还没有地形挂载
     M_RET_DS: [],
     M_CED: [[CASE_DEMO]],
@@ -457,7 +466,7 @@ class TestStreamMountVerify(unittest.TestCase):
 
     def test_verify_catches_fk_orphan(self):
         rows = self._rows()
-        rows[M_ORPHAN] = [["1", "0", "0", "0"]]     # DataSource -> OgcStream 孤儿
+        rows[M_ORPHAN] = [["1", "0", "0", "0", "0"]]     # DataSource -> OgcStream 孤儿
         with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
             out = t._verify_stream(DB, gold_plan())
         self.assertFalse(out.ok)
@@ -529,7 +538,7 @@ class TestStreamMountApplyAndGuards(unittest.TestCase):
             payload = json.loads((work / "plan.json").read_text(encoding="utf-8"))
             self.assertEqual(payload["plan"]["ogc_display_name"], "NASADEM30m")
             self.assertIn("零 Vault", payload["note"])
-            self.assertEqual(len(payload["spec"]), 10)    # StreamMountSpec 字段全集（含 stack 三项）
+            self.assertEqual(len(payload["spec"]), 11)   # StreamMountSpec 字段全集（含 geodata/stack）
 
     def test_apply_writes_single_transaction_then_verifies(self):
         calls = []
@@ -556,7 +565,7 @@ class TestStreamMountApplyAndGuards(unittest.TestCase):
             calls.append(sql)
             return True, "", ""
         rows = dict(BASE_ROWS)
-        rows[M_ORPHAN] = [["0", "1", "0", "0"]]
+        rows[M_ORPHAN] = [["0", "1", "0", "0", "0"]]
         with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)), \
                 mock.patch.object(mw, "_run_sql", side_effect=fake_run_sql):
             out = t.run_stream_mount(sspec(), DB, apply=True,
@@ -586,6 +595,97 @@ class TestStreamMountApplyAndGuards(unittest.TestCase):
             self.assertNotIn(forbidden, src, forbidden)
         self.assertIn("零 Vault", src)
         self.assertIn("零 Vault", src)
+
+
+class TestGeodataMount(unittest.TestCase):
+    """资料库扫描/选择：--mount-geodata 指向 dbo.GeoData（OGC 或已登记文件）。"""
+
+    def _build(self, **kw):
+        base = dict(site="DEMO", stream="")
+        base.update(kw)
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):
+            return t.build_stream_mount_plan(t.StreamMountSpec(**base), DB)
+
+    def test_mount_geodata_ogc_entry_uses_stream_data_source(self):
+        out = self._build(geodata="g-oro-ogc")
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan"]
+        self.assertEqual(plan["source_kind"], "ogc")
+        self.assertEqual(plan["ogc_stream_id"], STREAM_NASADEM)
+        self.assertEqual(plan["geodata_title"], "NASADEM30m")
+        sql = out.data["plan_obj"].sql
+        self.assertIn(t.DISC_DS_OGC, sql)
+        self.assertNotIn(t.DISC_DS_FILE, sql)
+
+    def test_mount_geodata_file_entry_uses_file_data_source(self):
+        out = self._build(geodata="TILE_A")
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan"]
+        self.assertEqual(plan["source_kind"], "file")
+        self.assertEqual(plan["data_file_id"], "file-oro-1")
+        self.assertEqual(plan["data_file_discriminator"], "MTDFileOrography")
+        self.assertEqual(plan["ogc_stream_id"], "")
+        sql = out.data["plan_obj"].sql
+        self.assertIn(t.DISC_DS_FILE, sql)
+        self.assertIn("file-oro-1", sql)
+        self.assertNotIn(t.DISC_DS_OGC, sql)
+        # 文件型 DataSource：File_Id 有值、TopographyStream_Id 必须 NULL
+        self.assertIn(f"{t._lit(t.DISC_DS_FILE)},{t._lit('file-oro-1')},NULL", sql)
+
+    def test_verify_accepts_file_data_source(self):
+        out = self._build(geodata="TILE_A")
+        plan = out.data["plan_obj"]
+        rows = dict(BASE_ROWS)
+        rows[M_DS_ROW] = [[t.DISC_DS_FILE, "file-oro-1", "NULL", plan.env_id]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            ver = t._verify_stream(DB, plan)
+        self.assertTrue(ver.ok, ver.data)
+
+    def test_verify_rejects_stream_data_source_for_file_plan(self):
+        out = self._build(geodata="TILE_A")
+        plan = out.data["plan_obj"]
+        rows = dict(BASE_ROWS)
+        rows[M_DS_ROW] = [[t.DISC_DS_OGC, "NULL", STREAM_NASADEM, plan.env_id]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            ver = t._verify_stream(DB, plan)
+        self.assertFalse(ver.ok)
+        self.assertIn("DataSource.Discriminator", str(ver.data["checks"]))
+
+    def test_mount_geodata_unknown_title_is_precondition(self):
+        out = self._build(geodata="NO_SUCH_TILE")
+        self.assertEqual(out.code, t.ImportCode.PRECONDITION)
+        self.assertIn("TILE_A", out.message)
+
+    def test_cli_rejects_stream_and_geodata_together(self):
+        args = t._build_parser().parse_args(
+            ["--db", DB, "--site", "DEMO",
+             "--mount-stream", "NASADEM30m", "--mount-geodata", "TILE_A"])
+        out = t.dispatch(args)
+        self.assertEqual(out.code, t.ImportCode.INPUT)
+        self.assertIn("互斥", out.message)
+
+    def test_cli_rejects_file_import_flags_with_mount_geodata(self):
+        args = t._build_parser().parse_args(
+            ["--db", DB, "--site", "DEMO", "--mount-geodata", "TILE_A",
+             "--tif", "x.tif"])
+        out = t.dispatch(args)
+        self.assertEqual(out.code, t.ImportCode.INPUT)
+        self.assertIn("--tif", out.message)
+
+    def test_cli_dry_run_writes_plan_and_never_touches_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = t._build_parser().parse_args(
+                ["--db", DB, "--site", "DEMO", "--mount-geodata", "TILE_A",
+                 "--out-dir", str(Path(tmp) / "out")])
+            with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)), \
+                    mock.patch.object(mw, "_run_sql",
+                                      side_effect=AssertionError("dry-run 不能写库")):
+                out = t.dispatch(args)
+            self.assertTrue(out.ok, out.message)
+            work = Path(out.data["out_dir"])
+            payload = json.loads((work / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["plan"]["source_kind"], "file")
+        self.assertEqual(payload["plan"]["data_file_id"], "file-oro-1")
 
 
 def _load_tif_helper():

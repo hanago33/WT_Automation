@@ -310,18 +310,33 @@ class TestTileValidationErrors(_WorkbookCase):
         self.assertIn("…共 24 个", hits[0])
         self.assertEqual(hits[0].count("("), 8, hits[0])
 
-    def test_terrain_three_way_conflict_is_error(self):
+    def test_terrain_source_conflict_is_error(self):
         sheets = {"site": [["E2E站"]],
                   "terrain": [_row("terrain", site="E2E站",
                                    mount_stream="NASADEM30m",
                                    tiles="n25_e085_nasadem")]}
         errors, _ = self._validate(sheets)
-        self.assertTrue(any("必须三选一" in e for e in errors), errors)
+        self.assertTrue(any("必须四选一" in e for e in errors), errors)
+
+    def test_terrain_geodata_conflicts_with_other_sources(self):
+        for extra in ({"mount_stream": "NASADEM30m"},
+                      {"tiles": "n25_e085_nasadem"}):
+            sheets = {"site": [["E2E站"]],
+                      "terrain": [_row("terrain", site="E2E站",
+                                       geodata="TILE_A", **extra)]}
+            errors, _ = self._validate(sheets)
+            self.assertTrue(any("必须四选一" in e for e in errors), (extra, errors))
 
     def test_terrain_without_any_source_is_error(self):
         errors, _ = self._validate({"site": [["E2E站"]],
                                     "terrain": [_row("terrain", site="E2E站")]})
         self.assertTrue(any("缺地形来源" in e for e in errors), errors)
+
+    def test_terrain_geodata_only_row_passes(self):
+        errors, _warnings = self._validate(
+            {"site": [["E2E站"]],
+             "terrain": [_row("terrain", site="E2E站", geodata="TILE_A")]})
+        self.assertEqual(errors, [], errors)
 
     def test_covered_area_passes_clean(self):
         errors, warnings = self._validate(self._rough(
@@ -385,11 +400,14 @@ class TestTileValidationWarnings(_WorkbookCase):
 
 
 class TestTileColumnsRegistered(unittest.TestCase):
-    def test_both_sheets_carry_same_three_columns_at_tail(self):
+    def test_both_sheets_carry_same_tile_columns_in_order(self):
         for name, columns in (("roughness", eb.ROUGHNESS_COLUMNS),
                               ("terrain", eb.TERRAIN_COLUMNS)):
             with self.subTest(sheet=name):
-                self.assertEqual(list(columns)[-3:], ["tiles", "tile-deg", "area-latlon"])
+                keys = list(columns)
+                tile_at = keys.index("tiles")
+                self.assertEqual(keys[tile_at:tile_at + 3],
+                                 ["tiles", "tile-deg", "area-latlon"])
                 self.assertEqual(columns["tiles"]["type"], "str")
                 self.assertEqual(columns["tile-deg"]["type"], "int")
                 self.assertEqual(columns["area-latlon"]["type"], "str")
@@ -404,7 +422,7 @@ class TestTileColumnsRegistered(unittest.TestCase):
             for sheet in ("roughness", "terrain"):
                 rows = list(book[sheet].iter_rows(values_only=True))
                 headers = [eb._norm_header(cell) for cell in rows[0]]
-                self.assertEqual(headers[-3:], ["tiles", "tile-deg", "area-latlon"], sheet)
+                self.assertIn("tiles", headers, sheet)
                 for row in rows[1:]:
                     padded = list(row) + [None] * (len(headers) - len(row))
                     for column in ("tiles", "tile-deg", "area-latlon"):
@@ -431,6 +449,17 @@ class TestTileBuildArgv(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][:2], ["--mount-stream", "NASADEM30m"])
 
+    def test_terrain_geodata_row_uses_mount_geodata(self):
+        row = _row_dict("terrain", site="E2E站", geodata="TILE_A",
+                        file_order_index=1, stack=True)
+        calls = self._argv("terrain", row)
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertEqual(argv[:2], ["--mount-geodata", "TILE_A"])
+        self.assertIn("--file-order-index", argv)
+        self.assertIn("--stack", argv)
+        self.assertNotIn("--mount-stream", argv)
+
     def test_terrain_tif_row_is_unaffected(self):
         row = _row_dict("terrain", site="E2E站", tif="a.tif")
         calls = self._argv("terrain", row)
@@ -449,6 +478,15 @@ class TestTileBuildArgv(unittest.TestCase):
         for token in argv:
             self.assertNotIn("tile", token.lower())
             self.assertNotIn("area-latlon", token)
+
+    def test_roughness_geodata_and_stack_flags(self):
+        row = _row_dict("roughness", site="E2E站", geodata="ROUGH_TILE_1",
+                        stack=True, file_order_index=1)
+        argv = self._argv("roughness", row)[0]
+        self.assertIn("--geodata", argv)
+        self.assertNotIn("--source", argv)
+        self.assertIn("--stack", argv)
+        self.assertIn("--file-order-index", argv)
 
     def test_build_tile_plan_shape(self):
         tables = {

@@ -42,7 +42,7 @@
 |---|---|---|---|
 | 1 | `project` | `mup_project_import` | 工程容器（`dbo.Projects`），串最前 |
 | 2 | `site` | `mup_site_import` | 站点 + Case + Configuration |
-| 3 | `terrain` | `mup_terrain_import` | `--mount-stream` 站点挂载 或 `--tif` 全局库 |
+| 3 | `terrain` | `mup_terrain_import` | `--mount-stream` / `--mount-geodata` 站点挂载 或 `--tif` 全局库 |
 | 4 | `roughness` | `mup_roughness_import` | 站点粗糙度挂载（`EnvironmentData` → `TopographyStream`） |
 | 5 | `weather` | `mup_weather_import` | TIM/TI/TISD |
 | 6 | `turbine` | `mup_turbine_import` | `.wtg` → blob → 12 行 |
@@ -283,9 +283,9 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `site` | str | | 挂载目标；`mount-stream` 行必填 |
+| `site` | str | | 挂载目标；`mount-stream` / `geodata` 行必填 |
 | `mount-stream` | str | | OGC 流目录名（`NASADEM30m` / `oro:NASADEM` / `SRTM30m` / `SRTM90m_Meteodyn`） |
-| `tif` | path | | 全局库模式，与 `mount-stream` 二选一（与 `tiles` 合计三选一） |
+| `tif` | path | | 全局库模式，与 `mount-stream` / `geodata` / `tiles` 合计四选一 |
 | `terrain-name` / `target-epsg` | str/int | | |
 | `access-level` | int | | 仅 tif 模式（0/1/2） |
 | `description` / `footprint-json` | str/path | | |
@@ -296,9 +296,10 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `file-order-index` | int | | `FileOrderIndex`：实测地形在上=较小、在线地形在下=较大。现网金样全 0（单层） |
 | `stack` | bool | | 在既有挂载之外**再叠一层**（新建地形骨架行，不删既有行）。`--tif` 路径必须同时给 `mount-site` |
 | `allow-duplicate-order` | bool | | 允许本层 `FileOrderIndex` 与站点既有层相同；默认拒绝 |
-| `tiles` | str | | 分幅名清单（`,` `，` `;` `；` 分隔，如 `n25_e085;n25_e090`）。与 `mount-stream` / `tif` **三选一**。本轮只解析+校验，不挂载（见 §5.3.2） |
+| `tiles` | str | | 分幅名清单（`,` `，` `;` `；` 分隔，如 `n25_e085;n25_e090`）。与 `mount-stream` / `tif` / `geodata` **四选一**。按名声明，不产出调用（见 §5.3.2） |
 | `tile-deg` | int | | 分幅边长（度）；留空 = 5（地形口径）。只在填了 `tiles` 时生效 |
 | `area-latlon` | str | | 计算区域地理范围 `minLat,minLon,maxLat,maxLon`（如 `23.5,98.5,27.5,102.5`）。留空 = 覆盖判定 `unknown` |
+| `geodata` | str | | 资料库条目（`dbo.GeoData` 的 Id 或 Title，`Nature=1`）→ `--mount-geodata`。OGC 条目走流、已登记文件走 `Files`；与 `mount-stream` / `tif` / `tiles` **四选一**。多分幅覆盖不全时写多行，并配 `file-order-index` / `stack` |
 
 > **`require-peer` 在一条龙模式下请留空（链序与判据成环，不是 bug）**：terrain 写后校验会看
 > 「同一 Case 下是否已有粗糙度挂载」，`require-peer=true` 时**硬失败**
@@ -343,12 +344,13 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 
 #### 5.3.2 分幅声明（`tiles` / `tile-deg` / `area-latlon`）
 
-**本轮定位（必读）**：分幅三列只做**填写 → 解析 → 校验 → 进报告**，**不挂载**。
-地形写者要真实文件路径（`--tif` + `--vault-root`），分幅名此刻还没有路径——要等
-内网读库按名检索后才有。也**不做**「按计算区域自动挑选分幅」。
+**定位**：`tiles` 三列做**填写 → 解析 → 校验 → 进报告**，**本身不挂载**；要把分幅
+真正挂到站点，先用资料库扫描确认它已登记到 `dbo.GeoData`，再把条目名写进 `geodata`
+列（`--mount-geodata`）。多分幅 = 多行 terrain，第 2 行起 `stack=true` + 递增
+`file-order-index`。也**不做**「按计算区域自动挑选分幅」。
 
-**三选一**：同一 terrain 行只能声明一种地形来源——`mount-stream` / `tif` / `tiles`，
-同时给两种以上 ⇒ `validate_tables` 报错停链；三样全不给 ⇒ 报「缺地形来源」。
+**四选一**：同一 terrain 行只能声明一种地形来源——`mount-stream` / `tif` / `geodata` /
+`tiles`，同时给两种以上 ⇒ `validate_tables` 报错停链；四样全不给 ⇒ 报「缺地形来源」。
 
 **命名族与角点约定**：只认两种形状——
 
@@ -389,8 +391,8 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 
 **实际行为**：
 
-- **roughness**：`tiles` 不产生任何 CLI 参数（粗糙度写者没有文件型通路，
-  `File_Id=NULL`），行照常产出调用（`source` 仍必填），分幅只进报告。
+- **roughness**：`tiles` 不产生任何 CLI 参数；行照常产出调用（`source` 或 `geodata`
+  二选一），分幅只进报告。要挂分幅请用 `geodata` + `stack` 多行。
 - **terrain**：只有 `tiles` 的行**不产出调用**；该步在 `steps[]` 里记 `deferred`
   （「只声明了分幅（第 N 行），本轮不挂载…」），不会静默标成「ok 但什么都没做」。
   校验期另发一条 warning。
@@ -424,7 +426,7 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 |---|---|---|---|
 | `site` | str | | 挂载目标站点；单站点工作簿可留空（`default_site` 兜底），多站点时必填 |
 | `case` | str | | Case Name 或 `Cases.Id`（站点下有多个 Case 时必填） |
-| `source` | str | ✔ | 粗糙度源名（如 `ESA10m_2020` / `rough:WC10_2020`） |
+| `source` | str | | 粗糙度源名（如 `ESA10m_2020` / `rough:WC10_2020`）；与 `geodata` 二选一 |
 | `index-file` | str | | 索引文件名；缺省按官方 ini 的源↔文件配对解析 |
 | `unit` | str | | `meter/feet/inch/mile` 或 LengthUnit 数值（默认米） |
 | `density` | str | | 森林密度 `low/normal/high` 或 `1/2/3`（默认 normal） |
@@ -436,16 +438,20 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `tiles` | str | | 分幅名清单（`,` `，` `;` `；` 分隔，如 `N24E099;N24E100`）。**不产生 CLI 参数**，只解析+校验+进报告 |
 | `tile-deg` | int | | 分幅边长（度）；留空 = 3（粗糙度口径）。只在填了 `tiles` 时生效 |
 | `area-latlon` | str | | 计算区域地理范围 `minLat,minLon,maxLat,maxLon`。留空 = 覆盖判定 `unknown` |
+| `geodata` | str | | 资料库条目（`dbo.GeoData` 的 Id 或 Title，`Nature=2`）→ `--geodata`。与 `source` 二选一；文件型条目 + Index/Code/RGB（`info-type` 2/3/4）必须给 `index-file`。多分幅写多行并配 `stack` |
+| `stack` | bool | | 在既有粗糙度挂载之外再挂一层（不删既有行）；分幅叠加用 |
 
 判据：`site` 与 `default_site` 至少要有一个（`validate_tables` 里 fail-closed）；
-写后探针 `roughness_mounted` 核对 `MTDSiteRoughnessDataWithDatabase` 判别值计数。
+`source` 与 `geodata` 必须恰好给一个；写后探针 `roughness_mounted` 核对
+`MTDSiteRoughnessData*` 判别值计数（`stack` 时按「既有行 + 1」核对）。
 `info-type` 与索引文件族对不上时写者默认拒绝（`ImportCode.INPUT`，如
 「数值信息=3 期望索引文件族 …，实际 …」），报文会提示加 `--allow-info-mismatch`；
 这是逃生口，不是默认路径。
 
 `tiles` / `tile-deg` / `area-latlon` 三列的命名族、覆盖三态与校验判据与 terrain
-**完全同一套**（缺省边长 3° 而非 5°），详见 §5.3.2；区别只在于粗糙度侧连调用都不产生
-（写者无文件型通路），分幅清单只进报告 `tile_plan.roughness`。
+**完全同一套**（缺省边长 3° 而非 5°），详见 §5.3.2；区别只在于粗糙度侧 `tiles` 连调用
+都不产生，分幅清单只进报告 `tile_plan.roughness`。真正挂载用 `geodata` + `stack`
+（文件型条目现由 `mup_roughness_import` 的 `MTDSiteEnvironmentFileDataSource` 通路支持）。
 
 ### 5.5 weather
 

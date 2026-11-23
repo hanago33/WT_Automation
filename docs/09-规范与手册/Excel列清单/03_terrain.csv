@@ -16,6 +16,7 @@ terrain,14,allow-projection-overwrite,bool,,,
 terrain,15,file-order-index,int,,,FileOrderIndex：实测在上=较小、在线在下=较大（现网金样全 0）
 terrain,16,stack,bool,,,在既有地形挂载之外再挂一层（不删既有行；inference，未经 GUI 验收）
 terrain,17,allow-duplicate-order,bool,,,允许与既有行 FileOrderIndex 相同
-terrain,18,tiles,str,,,分幅名清单（逗号/中文逗号/分号分隔，如 n25_e085;n25_e090）；内网按名检索用；本轮只解析+校验，不挂载
+terrain,18,tiles,str,,,分幅名清单（逗号/中文逗号/分号分隔，如 n25_e085;n25_e090）；按名声明，不产出调用；要挂载请先把条目写进 geodata 列
 terrain,19,tile-deg,int,,,分幅边长（度）；留空=5（地形口径）
 terrain,20,area-latlon,str,,,"计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；留空=分幅覆盖判定为 unknown"
+terrain,21,geodata,str,,,资料库条目（GeoData Id 或 Title，Nature=地形）；与 mount-stream / tif / tiles 四选一，多分幅=多行

@@ -30,12 +30,13 @@ terrain,14,allow-projection-overwrite,bool,,,
 terrain,15,file-order-index,int,,,FileOrderIndex：实测在上=较小、在线在下=较大（现网金样全 0）
 terrain,16,stack,bool,,,在既有地形挂载之外再挂一层（不删既有行；inference，未经 GUI 验收）
 terrain,17,allow-duplicate-order,bool,,,允许与既有行 FileOrderIndex 相同
-terrain,18,tiles,str,,,分幅名清单（逗号/中文逗号/分号分隔，如 n25_e085;n25_e090）；内网按名检索用；本轮只解析+校验，不挂载
+terrain,18,tiles,str,,,分幅名清单（逗号/中文逗号/分号分隔，如 n25_e085;n25_e090）；按名声明，不产出调用；要挂载请先把条目写进 geodata 列
 terrain,19,tile-deg,int,,,分幅边长（度）；留空=5（地形口径）
 terrain,20,area-latlon,str,,,"计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；留空=分幅覆盖判定为 unknown"
+terrain,21,geodata,str,,,资料库条目（GeoData Id 或 Title，Nature=地形）；与 mount-stream / tif / tiles 四选一，多分幅=多行
 roughness,1,site,str,,,挂载目标站点名（Sites.Name 或 Id）；单站点工作簿可留空，由 default_site 兜底
 roughness,2,case,str,,,Case Name 或 Cases.Id（站点下有多个 Case 时必填）
-roughness,3,source,str,Y,,粗糙度源名（如 ESA10m_2020 / rough:WC10_2020）
+roughness,3,source,str,,,粗糙度源名（如 ESA10m_2020 / rough:WC10_2020）；与 geodata 二选一
 roughness,4,index-file,str,,,索引文件名（默认按官方 ini 的源↔文件配对解析）
 roughness,5,unit,str,,,单位：meter/feet/inch/mile 或 LengthUnit 数值（默认米=10000）
 roughness,6,density,str,,,森林密度：low/normal/high 或 1/2/3（默认中=2）
@@ -44,9 +45,11 @@ roughness,8,file-order-index,int,,,FileOrderIndex（金样=0）
 roughness,9,use-rasterization,bool,,,写 UseRasterization=1（金样=0）
 roughness,10,replace,bool,,,站点已有粗糙度挂载时让位（旧三行删除，回滚脚本可还原）
 roughness,11,allow-info-mismatch,bool,,,豁免「数值信息 ↔ 索引文件族」一致性检查（粗糙度信息与站点不一致时放行；默认 false）
-roughness,12,tiles,str,,,分幅名清单（逗号/中文逗号/分号分隔，如 N24E099;N24E100）；内网按名检索用；本轮只解析+校验，不挂载
+roughness,12,tiles,str,,,分幅名清单（逗号/中文逗号/分号分隔，如 N24E099;N24E100）；按名声明，不产出调用；要挂载请先把条目写进 geodata 列
 roughness,13,tile-deg,int,,,分幅边长（度）；留空=3（粗糙度口径）
 roughness,14,area-latlon,str,,,"计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；留空=分幅覆盖判定为 unknown"
+roughness,15,geodata,str,,,资料库条目（GeoData Id 或 Title，Nature=粗糙度）；与 source 二选一，多分幅=多行 + stack
+roughness,16,stack,bool,,,在既有粗糙度挂载之外再挂一层（不删既有行；分幅叠加用）
 weather,1,name,str,Y,,气象对象名；建议与 element sheet 的 mast label 同名（自动风向纽带）
 weather,2,tim,path,,,
 weather,3,tim-from,str,,,

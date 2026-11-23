@@ -19,6 +19,10 @@ GeoTIFF 元数据解析 + WGS84 footprint + GeoData 全局库两行落库（可�
       EnvironmentData(MTDSiteOrographyData, Unit=10000=米) +
       DataSource(MTDSiteEnvironmentOgcStreamDataSource → OgcStream) +
       Case_EnvironmentDatas。无 tif、无 vault、无投影联动（与粗糙度写者同构）。
+  --mount-geodata（2026-11-23 资料库扫描/选择）：直接选 dbo.GeoData 里已有的地形条目
+      （Nature=1；OGC 条目走 OgcStream，已登记文件走 Files + MTDSiteEnvironmentFileDataSource）
+      → 同样是 3 行、零 vault 写入。分幅覆盖不全时对第二幅重复调用并配
+      --file-order-index（+ --stack）：每层一行 EnvironmentData，既有行不动。
   --mount-site：既有 --site 的「首挂解锁」——站点没有地形 EnvironmentData 骨架行时，
       在同一事务里先自建骨架（EnvironmentData + Case_EnvironmentDatas），再写文件
       DataSource + 投影；骨架行已存在时行为与今天逐字一致（不改语义）。
@@ -60,7 +64,8 @@ GeoTIFF 元数据解析 + WGS84 footprint + GeoData 全局库两行落库（可�
 ----
   · 默认 dry-run；写库必须 --apply 且 --db 显式；默认拒绝 MUPLocalDb（--danger-write-prod 才放行）。
   · 副本库写库必须配对副本 vault：--vault-root 显式且不得指向生产 vault（文件只进副本/沙盒 vault）。
-  · 流挂载（--mount-stream）路径零 Vault、零文件写入：产物只落 --out-dir（默认系统临时目录）。
+  · 流挂载（--mount-stream）与库内条目挂载（--mount-geodata 且来源已登记）零 Vault、
+    零文件写入：产物只落 --out-dir（默认系统临时目录）。
   · 单事务 + 回滚脚本（站点挂载部分为快照回滚）+ 写后校验（行数 + Hash 二进制等值
     + vault 文件 MD5 + 与金样模板逐字段比对）。
   · 同名拒绝（Files.Path / GeoData.Title / vault 目标文件已存在）；不启动 MUP、不触 HASP/GUI。
@@ -79,6 +84,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_environment_library as mel
 import mup_file_journal
 import mup_weather_import as mw  # 错误代数 / SQL 工具 / vault 白名单（与 mup_site_import 同款复用）
 
@@ -1275,13 +1281,14 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
 # --- 流挂载（--mount-stream）：「创建新的地形数据」表单直复刻 ----------------
 @dataclass
 class StreamMountSpec:
-    """站点地形挂载的表单值（选内置 OGC 流目录，不是文件导入）。
+    """站点地形挂载的表单值（选内置 OGC 流目录或 GeoData 目录条目）。
 
     与 TerrainSpec 是两条独立入口：TerrainSpec+--tif 写全局库两行（Files/GeoData）并
     可选挂到站点；StreamMountSpec 只写站点挂载三行，无 tif、无 vault、无投影联动。
     """
     site: str                        # 站点 Name 或 Sites.Id
-    stream: str                      # OgcStream.DisplayName（NASADEM30m）或 IdOgcData（oro:NASADEM）
+    stream: str = ""                 # OgcStream.DisplayName（NASADEM30m）或 IdOgcData（oro:NASADEM）
+    geodata: Optional[str] = None    # dbo.GeoData 的 Id/Title（Nature=地形；OGC 或已登记文件）
     case: Optional[str] = None       # 工况 Name 或 Cases.Id（站点多工况时必填）
     unit: int = UNIT_METER           # 金样唯一观测值=10000（LengthUnit.Meter=米），不开 CLI 旗
     file_order_index: int = 0
@@ -1296,8 +1303,12 @@ class StreamMountSpec:
         issues: list[mw.ImportIssue] = []
         if not str(self.site or "").strip():
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--site 不能为空"))
-        if not str(self.stream or "").strip():
-            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--mount-stream 不能为空"))
+        has_stream = bool(str(self.stream or "").strip())
+        has_geodata = bool(str(self.geodata or "").strip())
+        if has_stream == has_geodata:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                "地形来源必须二选一：--mount-stream（OGC 流名）或 --mount-geodata（GeoData 条目）"))
         if int(self.unit) != UNIT_METER:
             issues.append(mw.ImportIssue(
                 mw.ImportCode.INPUT,
@@ -1326,6 +1337,12 @@ class StreamMountPlan:
     ogc_stream_id: str
     ogc_idogc: str
     ogc_display_name: str
+    source_kind: str = "ogc"          # ogc | file
+    geodata_id: str = ""
+    geodata_title: str = ""
+    data_file_id: str = ""
+    data_file_display_name: str = ""
+    data_file_discriminator: str = ""
     retired: list[dict[str, Any]] = field(default_factory=list)   # --replace 让位的旧三行快照
     sql: str = ""
     rollback_sql: str = ""
@@ -1336,8 +1353,14 @@ class StreamMountPlan:
             "data_source_id": self.ds_id,
             "site_id": self.site_id, "site_name": self.site_name,
             "case_id": self.case_id, "case_name": self.case_name,
+            "source_kind": self.source_kind,
+            "geodata_id": self.geodata_id,
+            "geodata_title": self.geodata_title,
             "ogc_stream_id": self.ogc_stream_id,
             "ogc_idogc": self.ogc_idogc, "ogc_display_name": self.ogc_display_name,
+            "data_file_id": self.data_file_id,
+            "data_file": self.data_file_display_name,
+            "data_file_discriminator": self.data_file_discriminator,
             "form_values": {
                 "Unit": int(self.spec.unit),                 # 10000 = 米
                 "FileOrderIndex": int(self.spec.file_order_index),
@@ -1441,10 +1464,29 @@ def build_stream_mount_plan(spec: StreamMountSpec, db: str) -> mw.ImportResult:
         return cerr
     case_id, case_name = case_row[0], case_row[1] if len(case_row) > 1 else ""
 
-    resolved = resolve_ogc_stream(db, spec.stream)
-    if not resolved.ok:
-        return resolved
-    ogc = resolved.data
+    source_kind = "ogc"
+    ogc = {"ogc_stream_id": "", "idogc": "", "display_name": ""}
+    entry = None
+    data_file_id = data_file_display_name = data_file_discriminator = ""
+    if spec.geodata:
+        try:
+            entry = mel.resolve_entry(db, spec.geodata, mel.NATURE_TERRAIN)
+        except mel.LibraryError as exc:
+            return mw.ImportResult(False, exc.code, exc.message)
+        if entry.kind == "file":
+            source_kind = "file"
+            data_file_id = entry.file_id
+            data_file_display_name = entry.file_name or entry.title
+            data_file_discriminator = "MTDFileOrography"
+        else:
+            ogc = {"ogc_stream_id": entry.ogc_stream_id,
+                   "idogc": entry.idogc,
+                   "display_name": entry.ogc_display_name or entry.title}
+    else:
+        resolved = resolve_ogc_stream(db, spec.stream)
+        if not resolved.ok:
+            return resolved
+        ogc = resolved.data
 
     # 冲突闸门：站点已有地形挂载行 → 拒（对齐 mup_roughness_import 的口径）；
     # --replace 才对旧行让位（删旧挂新），--stack 则在既有行之外**再挂一层**（不删旧行）。
@@ -1510,10 +1552,16 @@ def build_stream_mount_plan(spec: StreamMountSpec, db: str) -> mw.ImportResult:
 
     stmts.append(_env_skeleton_insert(env_id, site_id, int(spec.unit),
                                       int(spec.file_order_index), int(spec.use_rasterization)))
-    stmts.append(
-        "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
-        "EnvironmentData_Id) VALUES ("
-        f"{_lit(ds_id)},{_lit(DISC_DS_OGC)},NULL,{_lit(ogc['ogc_stream_id'])},{_lit(env_id)});")
+    if source_kind == "file":
+        stmts.append(
+            "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
+            "EnvironmentData_Id) VALUES ("
+            f"{_lit(ds_id)},{_lit(DISC_DS_FILE)},{_lit(data_file_id)},NULL,{_lit(env_id)});")
+    else:
+        stmts.append(
+            "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
+            "EnvironmentData_Id) VALUES ("
+            f"{_lit(ds_id)},{_lit(DISC_DS_OGC)},NULL,{_lit(ogc['ogc_stream_id'])},{_lit(env_id)});")
     stmts.append(
         "INSERT INTO dbo.Case_EnvironmentDatas (CaseId,EnvironmentDataId) VALUES ("
         f"{_lit(case_id)},{_lit(env_id)});")
@@ -1545,10 +1593,18 @@ def build_stream_mount_plan(spec: StreamMountSpec, db: str) -> mw.ImportResult:
                     + "\n".join(roll) + "\nCOMMIT;\n")
     plan = StreamMountPlan(
         spec=spec, env_id=env_id, ds_id=ds_id, site_id=site_id, site_name=site_name,
-        case_id=case_id, case_name=case_name, ogc_stream_id=ogc["ogc_stream_id"],
-        ogc_idogc=ogc["idogc"], ogc_display_name=ogc["display_name"], retired=retired,
-        sql=plan_sql, rollback_sql=rollback_sql)
-    return mw.ImportResult(True, mw.ImportCode.OK, "地形流挂载计划已生成（3 行）",
+        case_id=case_id, case_name=case_name,
+        ogc_stream_id=ogc.get("ogc_stream_id", ""),
+        ogc_idogc=ogc.get("idogc", ""),
+        ogc_display_name=ogc.get("display_name", ""),
+        source_kind=source_kind,
+        geodata_id=entry.id if entry else "",
+        geodata_title=entry.title if entry else "",
+        data_file_id=data_file_id,
+        data_file_display_name=data_file_display_name,
+        data_file_discriminator=data_file_discriminator,
+        retired=retired, sql=plan_sql, rollback_sql=rollback_sql)
+    return mw.ImportResult(True, mw.ImportCode.OK, "地形挂载计划已生成（3 行）",
                            data={"plan": plan.to_dict(), "plan_obj": plan})
 
 
@@ -1575,6 +1631,9 @@ def _verify_stream(db: str, plan: StreamMountPlan) -> mw.ImportResult:
                             + _lit(plan.ds_id)
                             + " AND d.TopographyStream_Id IS NOT NULL AND NOT EXISTS "
                             "(SELECT 1 FROM dbo.OgcStream o WHERE o.Id=d.TopographyStream_Id)), "
+                            "(SELECT COUNT(*) FROM dbo.DataSource d WHERE d.Id=" + _lit(plan.ds_id) +
+                            " AND d.File_Id IS NOT NULL AND NOT EXISTS "
+                            "(SELECT 1 FROM dbo.Files f WHERE f.Id=d.File_Id)), "
                             "(SELECT COUNT(*) FROM dbo.DataSource d WHERE d.Id=" + _lit(plan.ds_id) +
                             " AND NOT EXISTS (SELECT 1 FROM dbo.EnvironmentData e WHERE "
                             "e.Id=d.EnvironmentData_Id)), "
@@ -1624,7 +1683,12 @@ def _verify_stream(db: str, plan: StreamMountPlan) -> mw.ImportResult:
         for idx, (name, want) in enumerate(want_env):
             _mismatch("EnvironmentData." + name, want, got_env[idx])
 
-    want_ds = [DISC_DS_OGC, "NULL", plan.ogc_stream_id, plan.env_id]
+    if plan.source_kind == "file":
+        # 文件型来源：Files 行 + MTDSiteEnvironmentFileDataSource，不写流行 Id
+        # （这一列在 _verify_stream 的 SELECT 里没有 ISNULL，NULL 读回就是 "NULL"）。
+        want_ds = [DISC_DS_FILE, plan.data_file_id, "NULL", plan.env_id]
+    else:
+        want_ds = [DISC_DS_OGC, "NULL", plan.ogc_stream_id, plan.env_id]
     ds_names = ("Discriminator", "File_Id", "TopographyStream_Id", "EnvironmentData_Id")
     checks.append({"target": "DataSource", "got": ds[0] if ds else None, "want": want_ds})
     if not ds or len(ds[0]) < len(want_ds):
@@ -1640,11 +1704,12 @@ def _verify_stream(db: str, plan: StreamMountPlan) -> mw.ImportResult:
         ok = False
         checks.append({"mismatch": "Case_EnvironmentDatas", "want": plan.case_id, "got": case_list})
 
-    got_orph = [v.strip() for v in (orphans[0][:4] if orphans else [])]
-    checks.append({"target": "FK_orphans", "got": got_orph, "want": ["0", "0", "0", "0"]})
-    if got_orph != ["0", "0", "0", "0"]:
+    want_orph = ["0", "0", "0", "0", "0"]
+    got_orph = [v.strip() for v in (orphans[0][:5] if orphans else [])]
+    checks.append({"target": "FK_orphans", "got": got_orph, "want": want_orph})
+    if got_orph != want_orph:
         ok = False
-        checks.append({"mismatch": "FK_orphans", "want": ["0", "0", "0", "0"], "got": got_orph})
+        checks.append({"mismatch": "FK_orphans", "want": want_orph, "got": got_orph})
 
     # 与粗糙度挂载并列（同站点两类兄弟行并存，互不覆盖）。
     # 地形行数 >= 1 即可：多层叠加（实测在上 / 在线在下）会让同站点出现 2+ 行
@@ -1705,9 +1770,10 @@ def apply_stream_plan(db: str, plan: StreamMountPlan,
 def run_stream_mount(spec: StreamMountSpec, db: str, apply: bool = False,
                      allow_prod: bool = False,
                      out_dir: Optional[Path] = None) -> mw.ImportResult:
-    """流挂载编排：闸门 → 计划 → 产物（plan/apply/rollback）→（可选）写库 + 逐列校验。
+    """站点地形挂载编排：闸门 → 计划 → 产物（plan/apply/rollback）→（可选）写库 + 逐列校验。
 
-    零 Vault、零文件写入：地形数据来自 Meteodyn Geoserver 的 OGC 流，本地不落数据文件。
+    零 Vault、零文件写入：来源要么是 Meteodyn Geoserver 的 OGC 流，要么是资料库里
+    已登记的 GeoData 文件条目；两条路都只往库里挂三行，不在本地落数据文件。
     """
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
@@ -2119,8 +2185,9 @@ def _finalize_journal(file_journal) -> Optional[dict]:
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="地形图导入（模式 B）：GeoTIFF 元数据 + footprint + GeoData 两行落库；"
-                    "--mount-stream 走站点地形挂载三行（create-terrain 表单直复刻）")
-    p.add_argument("--tif", help="GeoTIFF 路径（原样字节复制进 vault）；与 --mount-stream 二选一")
+                    "--mount-stream/--mount-geodata 走站点地形挂载三行（create-terrain 表单直复刻）")
+    p.add_argument("--tif", help="GeoTIFF 路径（原样字节复制进 vault）；"
+                                 "与 --mount-stream / --mount-geodata 二选一")
     p.add_argument("--terrain-name", help="GeoData.Title（默认取 tif 主名）")
     p.add_argument("--target-epsg", type=int, default=DEFAULT_TARGET_EPSG,
                    help=f"目标投影（默认 {DEFAULT_TARGET_EPSG}；必须与 tif GeoKeys 一致）")
@@ -2135,6 +2202,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="站点地形挂载（「创建新的地形数据」表单直复刻）：内置 OGC 地形流目录名"
                         "（NASADEM30m / oro:NASADEM / SRTM30m / SRTM90m_Meteodyn）；"
                         "只写 3 行，无 tif、无 vault、无投影联动")
+    p.add_argument("--mount-geodata", dest="mount_geodata",
+                   help="站点地形挂载：直接选资料库里已有的 GeoData 条目（Id 或 Title，"
+                        "Nature=地形）。OGC 条目走流行、已登记文件走 Files；与 --mount-stream 二选一。"
+                        "多分幅叠加时重复调用并配 --file-order-index/--stack")
     p.add_argument("--mount-site", dest="mount_site", action="store_true",
                    help="与 --tif + --site 连用：站点缺地形 EnvironmentData 骨架行时同事务自建"
                         "（首挂解锁）；骨架行已存在时行为不变")
@@ -2176,8 +2247,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(("[OK] " if result.ok else "[FAIL] ") + result.message)
         plan = result.data.get("plan")
         if plan:
-            if "environment_data_id" in plan:      # 流挂载计划（3 行）
-                for k in ("site_name", "case_name", "ogc_display_name", "ogc_idogc",
+            if "environment_data_id" in plan:      # 站点挂载计划（3 行）
+                for k in ("site_name", "case_name", "source_kind",
+                          "ogc_display_name", "ogc_idogc",
+                          "geodata_title", "data_file",
                           "environment_data_id", "data_source_id"):
                     print(f"  {k}={plan.get(k, '')}")
             else:                                   # 文件导入计划（2 行 + 可选站点挂载）
@@ -2199,7 +2272,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 def dispatch(args: argparse.Namespace) -> mw.ImportResult:
     """CLI 参数 → 两条入口之一（纯三行流挂载 / GeoTIFF 文件导入）。"""
     out_dir = Path(args.out_dir) if args.out_dir else None
-    if getattr(args, "mount_stream", None):
+    mount_stream = getattr(args, "mount_stream", None)
+    mount_geodata = getattr(args, "mount_geodata", None)
+    if mount_stream and mount_geodata:
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               "--mount-stream 与 --mount-geodata 互斥，请只给一个地形来源")
+    if mount_stream or mount_geodata:
         file_only = [name for name, val in (
             ("--tif", args.tif), ("--vault-root", args.vault_root),
             ("--footprint-json", args.footprint_json), ("--wkt-file", args.wkt_file),
@@ -2210,13 +2288,14 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         if file_only:
             return mw.ImportResult(
                 False, mw.ImportCode.INPUT,
-                "--mount-stream 是纯三行流挂载（无 tif/无 vault/无投影联动），"
+                "站点挂载是纯三行（无 tif/无 vault/无投影联动），"
                 "不能与文件导入参数同用: " + ", ".join(file_only))
         if not args.site:
             return mw.ImportResult(False, mw.ImportCode.INPUT,
-                                   "--mount-stream 需要 --site <站点 Name 或 Id>")
+                                   "站点地形挂载需要 --site <站点 Name 或 Id>")
         spec = StreamMountSpec(
-            site=args.site, stream=args.mount_stream, case=args.case,
+            site=args.site, stream=(mount_stream or ""),
+            geodata=mount_geodata, case=args.case,
             file_order_index=args.file_order_index,
             replace=bool(args.replace), require_peer=bool(args.require_peer),
             stack=bool(args.stack),
@@ -2227,8 +2306,8 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
     if not args.tif:
         return mw.ImportResult(
             False, mw.ImportCode.INPUT,
-            "必须给 --tif <GeoTIFF>（文件导入 + 可选站点挂载）"
-            "或 --mount-stream <地形流名>（站点地形挂载三行）之一")
+            "必须给 --tif <GeoTIFF>（文件导入 + 可选站点挂载）、"
+            "--mount-stream <地形流名> 或 --mount-geodata <资料库条目>（站点地形挂载三行）之一")
     if args.mount_site and not args.site:
         return mw.ImportResult(False, mw.ImportCode.INPUT,
                                "--mount-site 是站点首挂自建骨架，必须与 --tif + --site 同用")

@@ -12,6 +12,12 @@
          MTDSiteGeoServer[Config_N]_RoughnessSourceName ↔ _CorrespondanceFileName
          配对（或 --index-file 显式给），在 dbo.Files(MTDFileRoughnessCorrespondence*) 取行
       -> 三行落库（与地形挂载行同构，见下）
+  --site + --geodata（dbo.GeoData 条目 Id/Title，Nature=2；2026-11-23）
+      -> OGC 条目：与 --source 同一条流行通路；
+      -> 已登记文件条目（MTDFileRoughness）：DataSource 写
+         MTDSiteEnvironmentFileDataSource + File_Id；有对照表时 EnvironmentData 用
+         MTDSiteRoughnessDataWithDatabase，否则用基类 MTDSiteRoughnessData。
+  --stack：在既有粗糙度挂载之外再挂一层（多分幅），层序靠 FileOrderIndex；不删既有行。
 
 挂载行形态（2026-11-05 生产库只读取证，两站点各一组，逐列还原见报告）
 --------------------------------------------------------------------
@@ -24,11 +30,14 @@
       Tags_SerializedValue=N''（空串，非 NULL）
       ParentName / AttributName / MesoMicro_* / StabilityClassesCollection_* = NULL
   dbo.DataSource       1 行
-      Discriminator='MTDSiteEnvironmentOgcStreamDataSource'
+      Discriminator='MTDSiteEnvironmentOgcStreamDataSource'（OGC 源）
       EnvironmentData_Id=<上面 ENV.Id>（FK）
       TopographyStream_Id=<OgcStream.Id>（FK；列名叫 Topography 但指向任意 OgcStream，
                                   粗糙度行也用它 —— 生产两行均如此）
-      File_Id=NULL（文件型源才用 MTDSiteEnvironmentFileDataSource，本接口不写）
+      File_Id=NULL
+      —— 或 ——
+      Discriminator='MTDSiteEnvironmentFileDataSource'（--geodata 文件型条目）
+      File_Id=<Files.Id>，TopographyStream_Id=NULL
   dbo.Case_EnvironmentDatas  1 行
       (CaseId, EnvironmentDataId) = (<Cases.Id>, <ENV.Id>)；CaseId→Cases.Id、
       EnvironmentDataId→EnvironmentData.Id，复合主键，级联=NoAction
@@ -49,8 +58,8 @@
   · 默认 dry-run：只产 plan.json / apply.sql / rollback.sql，不写库。
   · 写库必须 --apply，且 --db 显式；库名必须命中 *_verify/_test/_sandbox 白名单
     （复用 mup_weather_import.apply_ok / is_prod_db），--danger-write-prod 才放行生产库。
-  · **零 Vault 写入、零文件写入**：粗糙度数据来自 Geoserver OGC 流，本地不落任何数据文件；
-    产物只落在 --out-dir（默认系统临时目录），不污染仓库。
+  · **零 Vault 写入、零文件写入**：来源要么是 Geoserver OGC 流，要么是资料库里已登记的
+    文件条目；本地不落任何数据文件，产物只落在 --out-dir（默认系统临时目录）。
   · 不启动 MUP、不触 HASP/GUI、不触发 CFD/综合/WRA 计算。
   · 单事务（XACT_ABORT）+ 回滚脚本 + 写后逐列校验；站点已有粗糙度挂载默认拒绝（fail-closed），
     --replace 才让位（让位行做快照回滚）。
@@ -65,6 +74,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_environment_library as mel
 import mup_weather_import as mw  # 错误代数 / sqlcmd 通道 / 库名闸门（与 terrain/turbine 同款复用）
 
 # 错误代数重导出：调用方从本模块取，语义与气象/地形/站点接口完全一致
@@ -88,9 +98,11 @@ __all__ = [
 ]
 
 # --- 判别值（生产库 + 程序集双向确证）--------------------------------------
-DISC_ENV_ROUGHNESS_DB = "MTDSiteRoughnessDataWithDatabase"
+DISC_ENV_ROUGHNESS = "MTDSiteRoughnessData"                 # 文件型源、无对照表
+DISC_ENV_ROUGHNESS_DB = "MTDSiteRoughnessDataWithDatabase"  # 带对照表（OGC/Index 口径）
 DISC_ENV_OROGRAPHY = "MTDSiteOrographyData"
 DISC_DS_OGC = "MTDSiteEnvironmentOgcStreamDataSource"
+DISC_DS_FILE = "MTDSiteEnvironmentFileDataSource"
 DISC_OGC_ROUGHNESS = "MTDOGCStreamRoughness"
 DISC_FILE_INDEX = "MTDFileRoughnessCorrespondenceIndex"
 DISC_FILE_RGB = "MTDFileRoughnessCorrespondenceRGB"
@@ -134,9 +146,17 @@ def _rows(db: str, sql: str) -> list[list[str]]:
 # --- 输入模型 ---------------------------------------------------------------
 @dataclass
 class RoughnessSpec:
-    """一次粗糙度挂载的表单值。"""
+    """一次粗糙度挂载的表单值。
+
+    两种来源二选一：
+      · source   —— 库内 OGC 粗糙度源（rough:WC10_2020 / ESA10m_2020）；
+      · geodata  —— dbo.GeoData 目录条目（Id 或 Title），可指向 OGC 流或已入库文件。
+    文件型 GeoData 会写成 `MTDSiteRoughnessData`（无对照表）或
+    `MTDSiteRoughnessDataWithDatabase`（有对照表），DataSource 指向 dbo.Files。
+    """
     site: str
-    source: str
+    source: str = ""
+    geodata: Optional[str] = None
     case: Optional[str] = None
     index_file: Optional[str] = None
     unit: int = 10000            # 米
@@ -146,13 +166,21 @@ class RoughnessSpec:
     use_rasterization: int = 0
     allow_info_mismatch: bool = False
     replace: bool = False
+    # 2026-11-23 多层/多分幅：在既有粗糙度挂载之外再挂一层（不删既有行）。
+    # 层序靠 FileOrderIndex（与地形同口径：实测在上=较小值、在线在下=较大值）。
+    stack: bool = False
+    allow_duplicate_order: bool = False
 
     def validate(self) -> list[ImportIssue]:
         issues: list[ImportIssue] = []
         if not str(self.site or "").strip():
             issues.append(ImportIssue(ImportCode.INPUT, "--site 不能为空"))
-        if not str(self.source or "").strip():
-            issues.append(ImportIssue(ImportCode.INPUT, "--source 不能为空"))
+        has_source = bool(str(self.source or "").strip())
+        has_geodata = bool(str(self.geodata or "").strip())
+        if has_source == has_geodata:
+            issues.append(ImportIssue(
+                ImportCode.INPUT,
+                "粗糙度来源必须二选一：--source（库内 OGC 源）或 --geodata（GeoData 目录条目）"))
         if int(self.unit) not in set(LENGTH_UNITS.values()):
             issues.append(ImportIssue(ImportCode.INPUT, f"未知单位 {self.unit}；"
                                                         f"可用 {sorted(set(LENGTH_UNITS.values()))}"))
@@ -160,6 +188,12 @@ class RoughnessSpec:
             issues.append(ImportIssue(ImportCode.INPUT, f"森林密度只能是 1/2/3，收到 {self.density}"))
         if int(self.info_type) not in (0, 1, 2, 3, 4):
             issues.append(ImportIssue(ImportCode.INPUT, f"数值信息只能是 0..4，收到 {self.info_type}"))
+        if self.replace and self.stack:
+            issues.append(ImportIssue(
+                ImportCode.INPUT,
+                "--replace（删旧挂新）与 --stack（在既有行之外叠加一层）互斥，请二选一"))
+        if int(self.file_order_index) < 0:
+            issues.append(ImportIssue(ImportCode.INPUT, "FileOrderIndex 必须 >= 0"))
         return issues
 
 
@@ -175,9 +209,17 @@ class WritePlan:
     ogc_stream_id: str
     ogc_id_data: str
     ogc_display_name: str
-    file_id: str
+    file_id: str                  # 对照表文件（CorrespondenceFile_Id），无则空
     file_display_name: str
     file_discriminator: str
+    source_kind: str = "ogc"      # ogc | file
+    env_discriminator: str = DISC_ENV_ROUGHNESS_DB
+    geodata_id: str = ""
+    geodata_title: str = ""
+    data_file_id: str = ""        # 文件型源的 dbo.Files.Id
+    data_file_display_name: str = ""
+    data_file_discriminator: str = ""
+    expected_roughness_rows: int = 1
     retired: list[dict[str, Any]] = field(default_factory=list)  # --replace 让位的旧挂载三行快照
     sql: str = ""
     rollback_sql: str = ""
@@ -190,9 +232,16 @@ class WritePlan:
             "site_name": self.site_name,
             "case_id": self.case_id,
             "case_name": self.case_name,
+            "source_kind": self.source_kind,
+            "env_discriminator": self.env_discriminator,
+            "geodata_id": self.geodata_id,
+            "geodata_title": self.geodata_title,
             "ogc_stream_id": self.ogc_stream_id,
             "ogc_id_data": self.ogc_id_data,
             "ogc_display_name": self.ogc_display_name,
+            "data_file_id": self.data_file_id,
+            "data_file": self.data_file_display_name,
+            "data_file_discriminator": self.data_file_discriminator,
             "correspondence_file_id": self.file_id,
             "correspondence_file": self.file_display_name,
             "correspondence_discriminator": self.file_discriminator,
@@ -203,7 +252,11 @@ class WritePlan:
                 "FileOrderIndex": int(self.spec.file_order_index),
                 "UseRasterization": int(self.spec.use_rasterization),
             },
+            "stack": bool(self.spec.stack),
+            "allow_duplicate_order": bool(self.spec.allow_duplicate_order),
+            "expected_roughness_rows": int(self.expected_roughness_rows),
             "replaced": list(self.retired),
+            "verification_status": "db_verified_gui_pending",
         }
 
 
@@ -396,6 +449,34 @@ def _resolve_index_file(db: str, source_idogc: str, explicit: Optional[str]
 
 
 # --- 计划 -------------------------------------------------------------------
+def _existing_orders(db: str, site_id: str) -> tuple[set[str], Optional[ImportResult]]:
+    """站点既有粗糙度行的 FileOrderIndex 集合（只读；stack 判序冲突用）。"""
+    try:
+        rows = _rows(db, "SELECT Id, ISNULL(FileOrderIndex,0) FROM dbo.EnvironmentData "
+                          "WHERE Parent_Id=" + _lit(site_id) +
+                          " AND Discriminator IN ("
+                          + _lit(DISC_ENV_ROUGHNESS) + "," + _lit(DISC_ENV_ROUGHNESS_DB) +
+                          ");")
+    except Exception as exc:
+        return set(), ImportResult(False, ImportCode.DB_GUARD,
+                                   f"无法读取既有粗糙度行的 FileOrderIndex: {exc}")
+    return {_num(r[1]) for r in rows if len(r) > 1}, None
+
+
+def _check_order_available(used: set[str], file_order_index: int,
+                           allow_duplicate_order: bool,
+                           site_label: str) -> Optional[ImportResult]:
+    if allow_duplicate_order:
+        return None
+    if _num(str(int(file_order_index))) in used:
+        return ImportResult(
+            False, ImportCode.INPUT,
+            f"站点 {site_label} 已有粗糙度行使用 FileOrderIndex={int(file_order_index)}；"
+            "顺序相同的叠加无意义。请换一个序号（实测在上=较小值、在线在下=较大值），"
+            "或显式加 --allow-duplicate-order")
+    return None
+
+
 def _pick_case(db: str, site_id: str, selector: Optional[str],
                site_label: str = ""
                ) -> tuple[Optional[list[str]], Optional[ImportResult]]:
@@ -454,37 +535,83 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
         return err
     case_id, case_name = case_row[0], case_row[1] if len(case_row) > 1 else ""
 
-    resolved = resolve_source(db, spec.source)
-    if not resolved.ok:
-        return resolved
-    ogc = resolved.data
+    # 来源：OGC 源名或 GeoData 目录条目（后者可指向 OGC 流或已入库文件）
+    source_kind = "ogc"
+    ogc = {"ogc_stream_id": "", "idogc": "", "display_name": ""}
+    entry = None
+    if spec.geodata:
+        try:
+            entry = mel.resolve_entry(db, spec.geodata, mel.NATURE_ROUGHNESS)
+        except mel.LibraryError as exc:
+            return ImportResult(False, exc.code, exc.message)
+        if entry.kind == "file":
+            source_kind = "file"
+            data_file_id = entry.file_id
+            data_file_display_name = entry.file_name or entry.title
+            data_file_discriminator = "MTDFileRoughness"
+        else:
+            ogc = {"ogc_stream_id": entry.ogc_stream_id,
+                   "idogc": entry.idogc,
+                   "display_name": entry.ogc_display_name or entry.title}
+            data_file_id = data_file_display_name = data_file_discriminator = ""
+    else:
+        resolved = resolve_source(db, spec.source)
+        if not resolved.ok:
+            return resolved
+        ogc = resolved.data
+        data_file_id = data_file_display_name = data_file_discriminator = ""
 
-    file_row, ferr, ini_notes = _resolve_index_file(db, ogc["idogc"], spec.index_file)
-    if ferr:
-        return ferr
-
-    # 一致性：数值信息与索引文件族必须同族（生产两行观测 + 类型名同族）
     want_family = INFO_TO_FILE_FAMILY.get(int(spec.info_type))
-    if want_family and file_row["discriminator"] != want_family:
-        msg = (f"数值信息={spec.info_type} 期望索引文件族 {want_family}，"
-               f"实际 {file_row['discriminator']}（{file_row['display_name']}）")
-        if not spec.allow_info_mismatch:
-            return ImportResult(False, ImportCode.INPUT, msg + "；确认无误可加 --allow-info-mismatch")
+    file_row = {"id": "", "discriminator": "", "display_name": "", "path": "", "size": ""}
+    ini_notes: list[str] = []
+    if want_family:
+        if source_kind == "file" and not str(spec.index_file or "").strip():
+            return ImportResult(
+                False, ImportCode.INPUT,
+                "文件型粗糙度使用 Index/Code/RGB 数值信息时必须显式给 --index-file"
+                "（库内没有与文件源自动配对的官方 ini 条目）")
+        file_row, ferr, ini_notes = _resolve_index_file(
+            db, ogc.get("idogc", ""), spec.index_file)
+        if ferr:
+            return ferr
+        # 一致性：数值信息与索引文件族必须同族（生产两行观测 + 类型名同族）
+        if file_row["discriminator"] != want_family:
+            msg = (f"数值信息={spec.info_type} 期望索引文件族 {want_family}，"
+                   f"实际 {file_row['discriminator']}（{file_row['display_name']}）")
+            if not spec.allow_info_mismatch:
+                return ImportResult(False, ImportCode.INPUT,
+                                    msg + "；确认无误可加 --allow-info-mismatch")
+    elif str(spec.index_file or "").strip():
+        # 文件型 RoughValue/CanopyHeight 可无对照表；用户显式给索引文件时仍校验存在性。
+        file_row, ferr, ini_notes = _resolve_index_file(db, "", spec.index_file)
+        if ferr:
+            return ferr
 
-    # 冲突：站点已有粗糙度挂载则拒绝（同 mup_terrain_import 的口径）
+    # 冲突：站点已有粗糙度挂载则拒绝；--replace 让位，--stack 在既有行之外叠加。
     try:
         existing = _rows(db, "SELECT Id, ISNULL(CorrespondenceFile_Id,''), Discriminator "
                              "FROM dbo.EnvironmentData WHERE Parent_Id=" + _lit(site_id) +
-                         " AND Discriminator=" + _lit(DISC_ENV_ROUGHNESS_DB) + ";")
+                         " AND Discriminator IN ("
+                         + _lit(DISC_ENV_ROUGHNESS) + "," + _lit(DISC_ENV_ROUGHNESS_DB) +
+                         ") ORDER BY FileOrderIndex, Id;")
     except Exception as exc:
         return ImportResult(False, ImportCode.DB_GUARD, f"无法读取 dbo.EnvironmentData: {exc}")
     retired: list[dict[str, Any]] = []
-    if existing and not spec.replace:
+    if existing and not spec.replace and not spec.stack:
         return ImportResult(False, ImportCode.CONFLICT,
                             f"站点 {site_name} 已有 {len(existing)} 行粗糙度挂载"
-                            f"（EnvironmentData={existing[0][0]}）；换源请加 --replace",
+                            f"（EnvironmentData={existing[0][0]}）；换源请加 --replace，"
+                            "如需在既有挂载之外叠加一层（分幅/多层）请加 --stack",
                             data={"existing": [r[0] for r in existing]})
-    if existing:
+    if existing and spec.stack:
+        used_orders, oerr = _existing_orders(db, site_id)
+        if oerr:
+            return oerr
+        conflict = _check_order_available(used_orders, spec.file_order_index,
+                                          spec.allow_duplicate_order, site_name)
+        if conflict:
+            return conflict
+    if existing and spec.replace:
         for row in existing:
             snap, serr = _snapshot_env_row(db, row[0])
             if serr:
@@ -507,8 +634,16 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
                 "env_literals": snap["literals"],
             })
 
-    warn_list = [w for w in ([_prod_config_crosscheck(ogc["idogc"], file_row["display_name"])]
-                             + list(ini_notes or [])) if w]
+    warn_list = [w for w in (
+        [_prod_config_crosscheck(ogc["idogc"], file_row["display_name"])]
+        if ogc.get("idogc") else [])
+        + list(ini_notes or []) if w]
+
+    # 无对照表（RoughValue/CanopyHeight）→ 基础类型 MTDSiteRoughnessData；
+    # 有对照表 → MTDSiteRoughnessDataWithDatabase。程序集 `ApplyToModel`
+    # 在设置/清空 CorrespondenceFile 时正是这两种模型互相升降。
+    env_discriminator = (DISC_ENV_ROUGHNESS_DB if file_row.get("id") else DISC_ENV_ROUGHNESS)
+    expected_rows = (len(existing) + 1) if spec.stack else 1
 
     env_id = str(uuid.uuid4())
     ds_id = str(uuid.uuid4())
@@ -529,14 +664,22 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
         "AttributName,Density,ValueInformation,Discriminator,CorrespondenceFile_Id,Parent_Id,"
         "XOffset,YOffset,ZOffset,UseRasterization) VALUES ("
         f"{_lit(env_id)},{int(spec.unit)},NULL,{_lit('')},{int(spec.file_order_index)},NULL,"
-        f"{int(spec.density)},{int(spec.info_type)},{_lit(DISC_ENV_ROUGHNESS_DB)},"
-        f"{_lit(file_row['id'])},{_lit(site_id)},0,0,0,{int(spec.use_rasterization)});"
+        f"{int(spec.density)},{int(spec.info_type)},{_lit(env_discriminator)},"
+        + (f"{_lit(file_row['id'])},{_lit(site_id)},0,0,0,{int(spec.use_rasterization)});"
+           if file_row.get("id") else
+           f"NULL,{_lit(site_id)},0,0,0,{int(spec.use_rasterization)});")
     )
-    stmts.append(
-        "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
-        "EnvironmentData_Id) VALUES ("
-        f"{_lit(ds_id)},{_lit(DISC_DS_OGC)},NULL,{_lit(ogc['ogc_stream_id'])},{_lit(env_id)});"
-    )
+    if source_kind == "file":
+        stmts.append(
+            "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
+            "EnvironmentData_Id) VALUES ("
+            f"{_lit(ds_id)},{_lit(DISC_DS_FILE)},{_lit(data_file_id)},NULL,{_lit(env_id)});")
+    else:
+        stmts.append(
+            "INSERT INTO dbo.DataSource (Id,Discriminator,File_Id,TopographyStream_Id,"
+            "EnvironmentData_Id) VALUES ("
+            f"{_lit(ds_id)},{_lit(DISC_DS_OGC)},NULL,{_lit(ogc['ogc_stream_id'])},{_lit(env_id)});"
+        )
     stmts.append(
         "INSERT INTO dbo.Case_EnvironmentDatas (CaseId,EnvironmentDataId) VALUES ("
         f"{_lit(case_id)},{_lit(env_id)});"
@@ -569,11 +712,20 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
 
     plan = WritePlan(spec=spec, env_id=env_id, ds_id=ds_id, site_id=site_id, site_name=site_name,
                      case_id=case_id, case_name=case_name,
-                     ogc_stream_id=ogc["ogc_stream_id"], ogc_id_data=ogc["idogc"],
-                     ogc_display_name=ogc["display_name"],
-                     file_id=file_row["id"], file_display_name=file_row["display_name"],
-                     file_discriminator=file_row["discriminator"], retired=retired,
-                     sql=plan_sql, rollback_sql=rollback_sql)
+                     ogc_stream_id=ogc.get("ogc_stream_id", ""),
+                     ogc_id_data=ogc.get("idogc", ""),
+                     ogc_display_name=ogc.get("display_name", ""),
+                     file_id=file_row.get("id", ""),
+                     file_display_name=file_row.get("display_name", ""),
+                     file_discriminator=file_row.get("discriminator", ""),
+                     source_kind=source_kind, env_discriminator=env_discriminator,
+                     geodata_id=entry.id if entry else "",
+                     geodata_title=entry.title if entry else "",
+                     data_file_id=data_file_id,
+                     data_file_display_name=data_file_display_name,
+                     data_file_discriminator=data_file_discriminator,
+                     expected_roughness_rows=expected_rows,
+                     retired=retired, sql=plan_sql, rollback_sql=rollback_sql)
     return ImportResult(True, ImportCode.OK, "写入计划已生成",
                         data={"plan": plan.to_dict(), "plan_obj": plan, "warnings": warn_list})
 
@@ -668,15 +820,24 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
                             "d.EnvironmentData_Id=" + _lit(plan.env_id) +
                             " AND d.TopographyStream_Id IS NOT NULL AND NOT EXISTS "
                             "(SELECT 1 FROM dbo.OgcStream o WHERE o.Id=d.TopographyStream_Id)), "
+                            "(SELECT COUNT(*) FROM dbo.DataSource d WHERE "
+                            "d.EnvironmentData_Id=" + _lit(plan.env_id) +
+                            " AND d.File_Id IS NOT NULL AND NOT EXISTS "
+                            "(SELECT 1 FROM dbo.Files f WHERE f.Id=d.File_Id)), "
                             "(SELECT COUNT(*) FROM dbo.EnvironmentData e WHERE e.Id="
-                            + _lit(plan.env_id) + " AND NOT EXISTS (SELECT 1 FROM dbo.Files f "
+                            + _lit(plan.env_id) + " AND e.CorrespondenceFile_Id IS NOT NULL "
+                            "AND NOT EXISTS (SELECT 1 FROM dbo.Files f "
                             "WHERE f.Id=e.CorrespondenceFile_Id)), "
+                            "(SELECT COUNT(*) FROM dbo.EnvironmentData e WHERE e.Id="
+                            + _lit(plan.env_id) +
+                            " AND NOT EXISTS (SELECT 1 FROM dbo.Sites s WHERE s.Id=e.Parent_Id)), "
                             "(SELECT COUNT(*) FROM dbo.Case_EnvironmentDatas c WHERE "
                             "c.EnvironmentDataId=" + _lit(plan.env_id) +
                             " AND NOT EXISTS (SELECT 1 FROM dbo.Cases k WHERE k.Id=c.CaseId));")
         peer = _rows(db, "SELECT Discriminator, COUNT(*) FROM dbo.EnvironmentData WHERE Parent_Id="
                          + _lit(plan.site_id) + " AND Discriminator IN ("
-                         + _lit(DISC_ENV_ROUGHNESS_DB) + "," + _lit(DISC_ENV_OROGRAPHY) +
+                         + _lit(DISC_ENV_ROUGHNESS) + "," + _lit(DISC_ENV_ROUGHNESS_DB) +
+                         "," + _lit(DISC_ENV_OROGRAPHY) +
                          ") GROUP BY Discriminator;")
     except Exception as exc:
         return ImportResult(False, ImportCode.VERIFY, "写后校验读库失败: %s" % exc)
@@ -693,9 +854,9 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
         ("Unit", str(int(plan.spec.unit))),
         ("Density", str(int(plan.spec.density))),
         ("ValueInformation", str(int(plan.spec.info_type))),
-        ("Discriminator", DISC_ENV_ROUGHNESS_DB),
+        ("Discriminator", plan.env_discriminator),
         ("Parent_Id", plan.site_id),
-        ("CorrespondenceFile_Id", plan.file_id),
+        ("CorrespondenceFile_Id", plan.file_id or ""),
         ("FileOrderIndex", str(int(plan.spec.file_order_index))),
         ("XOffset", "0"), ("YOffset", "0"), ("ZOffset", "0"),
         ("UseRasterization", str(int(plan.spec.use_rasterization))),
@@ -714,7 +875,10 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
         for idx, (name, want) in enumerate(want_env):
             _mismatch(name, want, got_env[idx])
 
-    want_ds = [DISC_DS_OGC, "NULL", plan.ogc_stream_id, plan.env_id]
+    if plan.source_kind == "file":
+        want_ds = [DISC_DS_FILE, plan.data_file_id, "", plan.env_id]
+    else:
+        want_ds = [DISC_DS_OGC, "NULL", plan.ogc_stream_id, plan.env_id]
     ds_names = ("Discriminator", "File_Id", "TopographyStream_Id", "EnvironmentData_Id")
     checks.append({"target": "DataSource", "got": ds[0] if ds else None, "want": want_ds})
     if not ds or len(ds[0]) < len(want_ds):
@@ -730,19 +894,29 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
         ok = False
         checks.append({"mismatch": "Case_EnvironmentDatas", "want": plan.case_id, "got": case_list})
 
-    got_orph = [v.strip() for v in (orphans[0][:3] if orphans else [])]
-    checks.append({"target": "FK_orphans", "got": got_orph, "want": ["0", "0", "0"]})
-    if got_orph != ["0", "0", "0"]:
+    got_orph = [v.strip() for v in (orphans[0][:5] if orphans else [])]
+    checks.append({"target": "FK_orphans", "got": got_orph, "want": ["0"] * 5})
+    if got_orph != ["0"] * 5:
         ok = False
-        checks.append({"mismatch": "FK_orphans", "want": ["0", "0", "0"], "got": got_orph})
+        checks.append({"mismatch": "FK_orphans", "want": ["0"] * 5, "got": got_orph})
 
-    # 与地形挂载行必须并列（同站点两类行并存，互不覆盖）
+    # 同站点粗糙度行数：非 stack 期望 1；stack 期望「既有行 + 1」。
+    # 与地形行并列（同站点两类行互不覆盖）仍保留为提示，不把地形缺失当粗糙度失败。
     got_peer = {r[0]: r[1] for r in peer}
-    checks.append({"target": "peer_with_orography", "got": got_peer})
-    if got_peer.get(DISC_ENV_ROUGHNESS_DB) != "1":
+    roughness_rows = (int(_num(got_peer.get(DISC_ENV_ROUGHNESS, "0")) or 0)
+                      + int(_num(got_peer.get(DISC_ENV_ROUGHNESS_DB, "0")) or 0))
+    checks.append({"target": "peer_with_orography", "got": got_peer,
+                   "roughness_rows": roughness_rows,
+                   "want_roughness_rows": int(plan.expected_roughness_rows)})
+    if roughness_rows < int(plan.expected_roughness_rows):
         ok = False
-        checks.append({"mismatch": "peer_with_orography",
-                       "want": {DISC_ENV_ROUGHNESS_DB: "1"}, "got": got_peer})
+        checks.append({"mismatch": "roughness_rows",
+                       "want": ">=" + str(int(plan.expected_roughness_rows)),
+                       "got": str(roughness_rows)})
+    if int(_num(got_peer.get(DISC_ENV_OROGRAPHY, "0")) or 0) < 1:
+        # 粗糙度可以先于地形挂载；只记录不失败（与旧行为一致：地形不是粗糙度的前置）。
+        checks.append({"warning": "site_has_no_orography",
+                       "message": "站点尚无地形挂载行；粗糙度行本身合法"})
 
     message = "挂载行落库校验通过"
     if not ok:
@@ -817,7 +991,7 @@ def run(spec: RoughnessSpec, db: str, apply: bool = False, allow_prod: bool = Fa
         "db": db,
         "plan": plan.to_dict(),
         "warnings": planned.data.get("warnings") or [],
-        "note": "零 Vault/零文件写入：粗糙度数据来自 Geoserver OGC 流",
+        "note": "零 Vault/零文件写入：只挂接库内已有来源（OGC 流或已登记 GeoData 文件）",
     }
     (work / "plan.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                                     encoding="utf-8")
@@ -855,9 +1029,14 @@ def _build_parser() -> argparse.ArgumentParser:
         description="站点粗糙度挂载导入（模式 B）：EnvironmentData + DataSource + Case_EnvironmentDatas 三行")
     p.add_argument("--site", required=True, help="站点 Name 或 Sites.Id")
     p.add_argument("--case", help="Case Name 或 Cases.Id（站点下有多个 Case 时必填）")
-    p.add_argument("--source", required=True,
-                   help="粗糙度源：rough:WC10_2020 / WC10_2020 / ESA10m_2020 任一写法")
-    p.add_argument("--index-file", help="索引文件名（默认按官方 ini 的源↔文件配对解析）")
+    p.add_argument("--source",
+                   help="粗糙度源：rough:WC10_2020 / WC10_2020 / ESA10m_2020 任一写法"
+                        "（与 --geodata 二选一）")
+    p.add_argument("--geodata",
+                   help="资料库条目：dbo.GeoData 的 Id 或 Title（Nature=粗糙度）；"
+                        "可指向在线 OGC 流或已入库文件（与 --source 二选一）")
+    p.add_argument("--index-file", help="索引/对照表文件名（OGC 源默认按官方 ini 配对；"
+                                        "文件型的 Index/Code/RGB 数值信息必须显式给）")
     p.add_argument("--unit", default="meter", help="单位：meter/feet/inch/mile 或 LengthUnit 数值（默认米=10000）")
     p.add_argument("--density", default="normal", help="森林密度：low/normal/high 或 1/2/3（默认中=2）")
     p.add_argument("--info-type", default="index",
@@ -866,6 +1045,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--use-rasterization", action="store_true", help="写 UseRasterization=1（金样=0）")
     p.add_argument("--replace", action="store_true",
                    help="站点已有粗糙度挂载时让位（旧三行删除，回滚脚本可还原）")
+    p.add_argument("--stack", action="store_true",
+                   help="在既有粗糙度挂载之外再挂一层（分幅/多层；不删既有行）")
+    p.add_argument("--allow-duplicate-order", dest="allow_duplicate_order",
+                   action="store_true",
+                   help="允许与既有行 FileOrderIndex 相同（默认拒绝：同序叠加无意义）")
     p.add_argument("--allow-info-mismatch", action="store_true",
                    help="豁免「数值信息 ↔ 索引文件族」一致性检查")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
@@ -879,7 +1063,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     spec = RoughnessSpec(
-        site=args.site, case=args.case, source=args.source, index_file=args.index_file,
+        site=args.site, case=args.case, source=args.source or "",
+        geodata=args.geodata, index_file=args.index_file,
         unit=_alias_int(args.unit, LENGTH_UNITS, "单位"),
         density=_alias_int(args.density, FOREST_DENSITIES, "森林密度"),
         info_type=_alias_int(args.info_type, VALUE_INFORMATION, "数值信息"),
@@ -887,6 +1072,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         use_rasterization=1 if args.use_rasterization else 0,
         allow_info_mismatch=args.allow_info_mismatch,
         replace=bool(args.replace),
+        stack=bool(args.stack),
+        allow_duplicate_order=bool(args.allow_duplicate_order),
     )
     result = run(spec, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
                  out_dir=Path(args.out_dir) if args.out_dir else None)
@@ -896,7 +1083,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(("[OK] " if result.ok else "[FAIL] ") + result.message)
         if result.data.get("plan"):
             plan = result.data["plan"]
-            for k in ("site_name", "case_name", "ogc_display_name", "ogc_id_data",
+            for k in ("site_name", "case_name", "source_kind", "env_discriminator",
+                      "ogc_display_name", "ogc_id_data",
+                      "geodata_title", "data_file",
                       "correspondence_file", "environment_data_id", "data_source_id"):
                 print(f"  {k}={plan.get(k, '')}")
         for w in result.data.get("warnings") or []:

@@ -45,6 +45,19 @@ class SaveProjectParamsTests(unittest.TestCase):
                 "Cp0.425",
             )
 
+    def test_list_values_keep_structure(self):
+        selections = ["g-tile-a", {"id": "g-tile-b", "title": "TILE_B"}]
+        with tempfile.TemporaryDirectory() as work_dir:
+            ok, info = wt_project_workdir_parser.save_project_params_to_work_dir(
+                work_dir, {"cpVersion": "Cp0.425",
+                           "terrainSelections": selections,
+                           "roughnessSelections": []})
+            self.assertTrue(ok, info)
+            loaded = wt_project_workdir_parser.load_project_params_from_work_dir(work_dir)
+        self.assertEqual(loaded["terrainSelections"], selections)
+        self.assertNotIn("roughnessSelections", loaded, "空列表不写入")
+        self.assertEqual(loaded["cpVersion"], "Cp0.425")
+
     def test_empty_params_removes_stale_file(self):
         with tempfile.TemporaryDirectory() as work_dir:
             wt_project_workdir_parser.save_project_params_to_work_dir(work_dir, {"cpVersion": "Cp0.425"})

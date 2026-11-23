@@ -42,6 +42,17 @@ def cases_rows(all_rows):
     return _select
 
 
+# dbo.GeoData 目录条目（列序同 mup_environment_library.scan_db 的 SELECT）：
+# Id, Title, Nature, FileName, FileExtension, Epsg, Discriminator, File_Id, OGCStream_Id,
+# Files.Path, Files.DisplayName, Files.Discriminator, OgcStream.IdOgcData,
+# OgcStream.DisplayName, Size, Description
+GEO_ROUGH_OGC = ["g-rough-ogc", "ESA10m_2020", "2", "", "", "0", "MTDGeoDataOGC", "",
+                 "stream-esa-2020", "", "", "", "rough:WC10_2020", "ESA10m_2020", "0", ""]
+GEO_ROUGH_FILE = ["g-rough-file", "ROUGH_TILE_1", "2", "rough1.tif", "5", "0",
+                  "MTDGeoDataFile", "f-rough-source", "",
+                  r"DATAFILES\ROUGHNESS\rough1.tif", "rough1.tif", "MTDFileRoughness",
+                  "", "", "100", ""]
+
 BASE_ROWS = {
     "FROM dbo.Sites": [[SITE_DEMO, "DEMO"]],
     "FROM dbo.Cases WHERE Parent_Id": [[CASE_DEMO, "WT"]],
@@ -52,6 +63,7 @@ BASE_ROWS = {
     "FROM dbo.Files WHERE DisplayName": [[FILE_ESA2021,
                                          r.DISC_FILE_INDEX, "ESA2021.txt",
                                          r"DATA\TOPOGRAPHY_CORRESPONDENCE\ESA2021.txt", "98"]],
+    "FROM dbo.GeoData g": [GEO_ROUGH_OGC, GEO_ROUGH_FILE],
     "FROM dbo.EnvironmentData WHERE Parent_Id": [],   # 默认：站点还没有粗糙度挂载
 }
 
@@ -292,6 +304,82 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(out.exit_code(), 4)
 
 
+class TestGeodataLibrarySource(unittest.TestCase):
+    """资料库扫描/选择：GeoData 条目（OGC 或已登记文件）→ 站点三行挂载。"""
+
+    DBV = "MUPLocalDb_roughness_qoder_verify"
+
+    def _build(self, rows=None, **kw):
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows or BASE_ROWS)):
+            return r.build_plan(spec(**kw), self.DBV)
+
+    def test_geodata_ogc_entry_mounts_stream(self):
+        out = self._build(source="", geodata="ESA10m_2020", index_file="ESA2021.txt")
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan"]
+        self.assertEqual(plan["source_kind"], "ogc")
+        self.assertEqual(plan["ogc_stream_id"], "stream-esa-2020")
+        self.assertEqual(plan["geodata_id"], "g-rough-ogc")
+        self.assertEqual(plan["geodata_title"], "ESA10m_2020")
+        sql = out.data["plan_obj"].sql
+        self.assertIn(r.DISC_DS_OGC, sql)
+        self.assertNotIn(r.DISC_DS_FILE, sql)
+
+    def test_geodata_file_roughvalue_uses_base_type_and_file_data_source(self):
+        out = self._build(source="", geodata="ROUGH_TILE_1", info_type=0)
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan"]
+        self.assertEqual(plan["source_kind"], "file")
+        self.assertEqual(plan["env_discriminator"], r.DISC_ENV_ROUGHNESS)
+        self.assertEqual(plan["data_file_id"], "f-rough-source")
+        self.assertEqual(plan["data_file_discriminator"], "MTDFileRoughness")
+        self.assertEqual(plan["correspondence_file_id"], "")   # 无对照表
+        sql = out.data["plan_obj"].sql
+        self.assertIn(r.DISC_DS_FILE, sql)
+        self.assertIn("f-rough-source", sql)
+        self.assertNotIn(r.DISC_DS_OGC, sql)
+        self.assertIn("N'MTDSiteRoughnessData'", sql)
+        self.assertNotIn("MTDSiteRoughnessDataWithDatabase", sql)
+
+    def test_geodata_file_index_value_requires_explicit_correspondence(self):
+        out = self._build(source="", geodata="ROUGH_TILE_1")     # info_type 默认 3
+        self.assertEqual(out.code, r.ImportCode.INPUT)
+        self.assertIn("--index-file", out.message)
+
+    def test_geodata_file_with_correspondence_upgrades_to_withdatabase(self):
+        out = self._build(source="", geodata="ROUGH_TILE_1", index_file="ESA2021.txt")
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan"]
+        self.assertEqual(plan["env_discriminator"], r.DISC_ENV_ROUGHNESS_DB)
+        self.assertEqual(plan["correspondence_file_id"], FILE_ESA2021)
+        self.assertEqual(plan["source_kind"], "file")
+        sql = out.data["plan_obj"].sql
+        self.assertIn("N'MTDSiteRoughnessDataWithDatabase'", sql)
+        self.assertIn(FILE_ESA2021, sql)
+
+    def test_geodata_unknown_title_is_precondition(self):
+        out = self._build(source="", geodata="NO_SUCH_TILE", info_type=0)
+        self.assertEqual(out.code, r.ImportCode.PRECONDITION)
+        self.assertIn("ROUGH_TILE_1", out.message)
+
+    def test_stack_requires_free_order_and_expects_existing_plus_one(self):
+        rows = {k: v for k, v in BASE_ROWS.items()
+                if k != "FROM dbo.EnvironmentData WHERE Parent_Id"}
+        rows["SELECT Id, ISNULL(FileOrderIndex,0) FROM dbo.EnvironmentData WHERE Parent_Id"] = [
+            [ENV_EXISTING, "0"]]
+        rows["FROM dbo.EnvironmentData WHERE Parent_Id"] = [
+            [ENV_EXISTING, FILE_ESA2021, r.DISC_ENV_ROUGHNESS_DB]]
+        dup = self._build(rows=rows, stack=True, file_order_index=0)
+        self.assertEqual(dup.code, r.ImportCode.INPUT)
+        self.assertIn("FileOrderIndex=0", dup.message)
+        ok = self._build(rows=rows, stack=True, file_order_index=1)
+        self.assertTrue(ok.ok, ok.message)
+        self.assertEqual(ok.data["plan"]["expected_roughness_rows"], 2)
+        self.assertEqual(ok.data["plan"]["form_values"]["FileOrderIndex"], 1)
+        # stack 不删既有行
+        self.assertEqual(ok.data["plan_obj"].sql.count("DELETE FROM"), 0)
+
+
 class TestGuards(unittest.TestCase):
     def test_run_refuses_prod_db_without_flag(self):
         out = r.run(spec(), "MUPLocalDb", apply=True)
@@ -342,7 +430,7 @@ class TestVerify(unittest.TestCase):
                 "0.000000000000000e+000", "0", "0", "NULL", "NULL"]],
             "FROM dbo.DataSource WHERE Id": [[r.DISC_DS_OGC, "NULL", STREAM_WC10_2021, "new-env"]],
             "FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId": [[CASE_DEMO]],
-            "ORPHAN": [["0", "0", "0"]],
+            "ORPHAN": [["0", "0", "0", "0", "0"]],
             "GROUP BY Discriminator": [[r.DISC_ENV_ROUGHNESS_DB, "1"],
                                        [r.DISC_ENV_OROGRAPHY, "1"]],
         }
@@ -354,7 +442,7 @@ class TestVerify(unittest.TestCase):
         rows["NOT EXISTS (SELECT 1 FROM dbo.Files f"] = [["0"]]
         rows["NOT EXISTS (SELECT 1 FROM dbo.Cases k"] = [["0"]]
         # 单条 SELECT 里三个子查询：整行返回 "0|0|0"
-        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0"]]
+        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0", "0", "0"]]
         for k in ("NOT EXISTS (SELECT 1 FROM dbo.OgcStream o",
                   "NOT EXISTS (SELECT 1 FROM dbo.Files f",
                   "NOT EXISTS (SELECT 1 FROM dbo.Cases k"):
@@ -365,7 +453,7 @@ class TestVerify(unittest.TestCase):
 
     def test_verify_catches_wrong_density(self):
         rows = self._good_rows()
-        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0"]]
+        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0", "0", "0"]]
         env = list(rows["FROM dbo.EnvironmentData WHERE Id"][0])
         env[1] = "3"      # Density 被写错
         rows["FROM dbo.EnvironmentData WHERE Id"] = [env]
@@ -381,7 +469,7 @@ class TestVerify(unittest.TestCase):
 
     def test_verify_catches_missing_case_mount(self):
         rows = self._good_rows()
-        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0"]]
+        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["0", "0", "0", "0", "0"]]
         rows["FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId"] = []
         with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
             out = r._verify("MUPLocalDb_roughness_qoder_verify", self._plan())
@@ -390,11 +478,35 @@ class TestVerify(unittest.TestCase):
 
     def test_verify_catches_orphan_data_source(self):
         rows = self._good_rows()
-        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["1", "0", "0"]]
+        rows["SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE"] = [["1", "0", "0", "0", "0"]]
         with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
             out = r._verify("MUPLocalDb_roughness_qoder_verify", self._plan())
         self.assertFalse(out.ok)
         self.assertIn("FK_orphans", str(out.data["checks"]))
+
+    def test_verify_accepts_file_data_source_without_correspondence(self):
+        plan = r.WritePlan(
+            spec=spec(source="", geodata="ROUGH_TILE_1", info_type=0),
+            env_id="new-env", ds_id="new-ds", site_id=SITE_DEMO,
+            site_name="DEMO", case_id=CASE_DEMO, case_name="WT",
+            ogc_stream_id="", ogc_id_data="", ogc_display_name="",
+            file_id="", file_display_name="", file_discriminator="",
+            source_kind="file", env_discriminator=r.DISC_ENV_ROUGHNESS,
+            data_file_id="f-rough-source", expected_roughness_rows=1)
+        rows = {
+            "FROM dbo.EnvironmentData WHERE Id": [[
+                "10000", "2", "0", r.DISC_ENV_ROUGHNESS, SITE_DEMO, "",
+                "0", "0.000000000000000e+000", "0.000000000000000e+000",
+                "0.000000000000000e+000", "0", "0", "NULL", "NULL"]],
+            "FROM dbo.DataSource WHERE Id": [[r.DISC_DS_FILE, "f-rough-source", "", "new-env"]],
+            "FROM dbo.Case_EnvironmentDatas WHERE EnvironmentDataId": [[CASE_DEMO]],
+            "SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE": [["0", "0", "0", "0", "0"]],
+            "GROUP BY Discriminator": [[r.DISC_ENV_ROUGHNESS, "1"],
+                                       [r.DISC_ENV_OROGRAPHY, "1"]],
+        }
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r._verify("MUPLocalDb_roughness_qoder_verify", plan)
+        self.assertTrue(out.ok, out.data)
 
 
 class TestSqlTextRoughnessBatchB(unittest.TestCase):
