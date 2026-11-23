@@ -18,6 +18,11 @@
          MTDSiteEnvironmentFileDataSource + File_Id；有对照表时 EnvironmentData 用
          MTDSiteRoughnessDataWithDatabase，否则用基类 MTDSiteRoughnessData。
   --stack：在既有粗糙度挂载之外再挂一层（多分幅），层序靠 FileOrderIndex；不删既有行。
+  --register-file <分幅文件>（+ --title/--description/--vault-root）
+      -> **资料库登记**（把 vault 里未登记的分幅文件登记进资料库，两步走的第一步）
+      -> 文件原样复制进 vault 的 DATAFILES\\ROUGHNESS
+      -> Files(MTDFileRoughness) 一行 + GeoData(MTDGeoDataFile, Nature=2) 一行
+      -> **不做挂载**：挂载仍走既有 --geodata 通路
 
 挂载行形态（2026-11-05 生产库只读取证，两站点各一组，逐列还原见报告）
 --------------------------------------------------------------------
@@ -58,8 +63,12 @@
   · 默认 dry-run：只产 plan.json / apply.sql / rollback.sql，不写库。
   · 写库必须 --apply，且 --db 显式；库名必须命中 *_verify/_test/_sandbox 白名单
     （复用 mup_weather_import.apply_ok / is_prod_db），--danger-write-prod 才放行生产库。
-  · **零 Vault 写入、零文件写入**：来源要么是 Geoserver OGC 流，要么是资料库里已登记的
-    文件条目；本地不落任何数据文件，产物只落在 --out-dir（默认系统临时目录）。
+  · **挂载通路零 Vault 写入、零文件写入**：来源要么是 Geoserver OGC 流，要么是
+    资料库里已登记的文件条目；本地不落任何数据文件，产物只落在 --out-dir
+    （默认系统临时目录）。
+  · **登记通路**（--register-file）会写文件：只写**显式指定**的副本 vault 根，
+     落点 DATAFILES\\ROUGHNESS\\<文件名>；缺 --vault-root 一律报错（绝不回退生产
+    Vault），副本库配生产 vault 由 copy_vault_guard 拒绝（fail-closed）。
   · 不启动 MUP、不触 HASP/GUI、不触发 CFD/综合/WRA 计算。
   · 单事务（XACT_ABORT）+ 回滚脚本 + 写后逐列校验；站点已有粗糙度挂载默认拒绝（fail-closed），
     --replace 才让位（让位行做快照回滚）。
@@ -67,7 +76,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -75,6 +86,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import mup_environment_library as mel
+import mup_file_journal
 import mup_weather_import as mw  # 错误代数 / sqlcmd 通道 / 库名闸门（与 terrain/turbine 同款复用）
 
 # 错误代数重导出：调用方从本模块取，语义与气象/地形/站点接口完全一致
@@ -88,11 +100,16 @@ __all__ = [
     "ImportResult",
     "RoughnessSpec",
     "WritePlan",
+    "RegisterSpec",
+    "RegisterPlan",
     "official_pairs",
     "resolve_source",
     "build_plan",
     "apply_plan",
     "run",
+    "build_register_plan",
+    "apply_register_plan",
+    "run_register",
     "apply_ok",
     "main",
 ]
@@ -1013,6 +1030,504 @@ def run(spec: RoughnessSpec, db: str, apply: bool = False, allow_prod: bool = Fa
     return ImportResult(True, ImportCode.OK, applied.message, data=data)
 
 
+# --- 资料库登记写者（文件型粗糙度分幅 → Files + GeoData 两行）----------------
+# 证据来源（2026-11-23，MUP 1.10.1 程序集 IL 反编译 + 生产库只读取证；
+# 完整取证记录见 _dispatch/wave-2026-11-23/w1_evidence.md，IL 片段同目录 IL/）：
+#   · MTD.File.Model.NatureType：Orography=1 / Roughness=2
+#   · MTD.File.Model.ExtensionType：XYZ=2 / MAP=7 / SHP=9 / CHM=10 / TIF=5 / TIFF=6
+#   · MTDFileEnvironmentBase::InitializeNatureTopography：
+#       MTDFileRoughness → NatureType=2、IsInputByUser=true、
+#       PathResolver=MTDPath.RoughnessFile、允许扩展名 {XYZ,MAP,SHP,CHM,TIFF,TIF}
+#   · MTDPath.RoughnessFolder = ["DATAFILES","ROUGHNESS"]
+#     ⇒ vault 子目录 DATAFILES\ROUGHNESS（与 mup_environment_library 的
+#       NATURE_ROUGHNESS 目录口径一致）
+#   · MTD.GeoData.Services.MTDGeoDataService::CreateNewGeoDataFor（文件重载）：
+#       GetFileTypeForNatureType(2) 必须恰好命中 1 个类型 → GetNewPath(fileType)
+#       → fileService.CreateNewLocalFile(path, fileType, 0, sourceFullName, 1)
+#         （原样复制字节进 vault；路径已占用抛 MTDFilePathAlreadyTakenException）
+#       → new MTDGeoDataFile(file, nature)：File(=File_Id) / FileName /
+#         FileExtension / Size / Nature
+#       → CreatorId / OwnerId / CreationDate / AccessLevel
+#       → 给定 EPSG 才 ComputeFootprint（FootprintJSON + Epsg=Int32.Parse(epsg)）
+#       ※ Title **不在**这里赋值（由创建表单提供）→ 本写者从 --title 取，
+#         默认取文件名去扩展名
+#   · MTD.File.Model.RemoteFileState.Alive = 0 ⇒ Files.RemoteStatus=0
+#   · Files.Hash = 文件字节的 16 字节 MD5（生产金样 CB_POC_TERRAIN_20261104
+#     实测：vault 文件 MD5 == Files.Hash），Files.Size = 字节长度
+ROUGHNESS_REL = "DATAFILES\\ROUGHNESS"
+DISC_FILE_ROUGHNESS = "MTDFileRoughness"
+DISC_GEODATA_FILE = "MTDGeoDataFile"
+NATURE_ROUGHNESS = 2
+FILE_EXTENSION_TIF = 5
+FILE_EXTENSION_TIFF = 6
+EPSG_USER_DEFINED = 32767
+DEFAULT_TARGET_EPSG = 4531
+# ExtensionType 枚举值（MTD.File.Model.ExtensionType 反射）
+EXTENSION_BY_SUFFIX = {"xyz": 2, "map": 7, "shp": 9, "chm": 10, "tif": 5, "tiff": 6}
+# MUP 允许的粗糙度文件扩展名全集（IL：InitializeNatureTopography 的 6 种）
+ROUGHNESS_ALLOWED_SUFFIXES = ("xyz", "map", "shp", "chm", "tiff", "tif")
+# 本写者**只**落地 GeoTIFF：XYZ/MAP/SHP/CHM 的 WGS84 footprint 口径只存在于
+# 程序集内的 MTDGisFileHelper.getBoundingBoxInWGS84，本仓无等价实现 →
+# fail-closed 拒绝登记，不猜（见 w1_evidence.md「缺口」一节）。
+GEOTIFF_SUFFIXES = ("tif", "tiff")
+
+
+@dataclass
+class RegisterSpec:
+    """「把一个粗糙度分幅文件登记进资料库」的表单值。
+
+    对应 MUP GUI「资料库 → 粗糙度 → 新建」的文件型导入（IL：
+    MTDGeoDataService::CreateNewGeoDataFor 的文件重载）。**不含挂载**——
+    登记与挂载是两步：登记只写 Files + GeoData 两行；把条目挂到站点仍走
+    既有 --geodata 通路（本写者不做「登记时顺便挂载」）。
+    """
+    file_path: Path
+    title: str = ""                 # GeoData.Title（默认取文件名去扩展名）
+    description: str = ""           # GeoData.Description（默认空串 N''）
+    access_level: int = 2           # 金样=2（Private）
+    owner_id: Optional[str] = None
+    target_epsg: int = DEFAULT_TARGET_EPSG
+
+    def validate(self) -> list[mw.ImportIssue]:
+        issues: list[mw.ImportIssue] = []
+        if int(self.access_level) not in (0, 1, 2):
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "访问级别只能是 0/1/2"))
+        if int(self.target_epsg) <= 0:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "EPSG 必须为正整数"))
+        p = Path(self.file_path)
+        if not p.is_file():
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, f"源文件不存在: {p}"))
+            return issues
+        suffix = p.suffix.lower().lstrip(".")
+        if suffix not in ROUGHNESS_ALLOWED_SUFFIXES:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"扩展名 .{suffix} 不在 MUP 允许的粗糙度文件扩展名集合 "
+                f"{list(ROUGHNESS_ALLOWED_SUFFIXES)}"
+                "（IL: MTDFileEnvironmentBase.InitializeNatureTopography）"))
+        elif suffix not in GEOTIFF_SUFFIXES:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                f"本写者只实现 GeoTIFF（.tif/.tiff）登记；.{suffix} 的 WGS84 "
+                "footprint 口径只在 MUP 程序集内"
+                "（MTDGisFileHelper.getBoundingBoxInWGS84），本仓无等价实现，"
+                "拒绝登记（fail-closed）"))
+        return issues
+
+
+@dataclass
+class RegisterPlan:
+    """登记计划：Files 一行 + GeoData 一行（同一事务）。"""
+    spec: RegisterSpec
+    file_id: str
+    geodata_id: str
+    display_name: str
+    title: str
+    vault_rel_path: str
+    footprint: str
+    epsg: int
+    file_extension: int
+    owner_id: str
+    size_bytes: int
+    md5: bytes
+    source_path: Path
+    sql: str = ""
+    rollback_sql: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "file_id": self.file_id,
+            "geodata_id": self.geodata_id,
+            "display_name": self.display_name,
+            "title": self.title,
+            "vault_rel_path": self.vault_rel_path,
+            "epsg": self.epsg,
+            "file_extension": self.file_extension,
+            "nature": NATURE_ROUGHNESS,
+            "size_bytes": self.size_bytes,
+            "md5": self.md5.hex().upper(),
+            "owner_id": self.owner_id,
+            "source_path": str(self.source_path),
+            "footprint_len": len(self.footprint),
+            "discriminator_file": DISC_FILE_ROUGHNESS,
+            "discriminator_geodata": DISC_GEODATA_FILE,
+            "access_level": int(self.spec.access_level),
+            "description": self.spec.description or "",
+        }
+
+
+def _sql_hex(data: bytes) -> str:
+    """二进制列字面量（Files.Hash 为 16 字节 MD5）。"""
+    return "0x" + data.hex().upper()
+
+
+def _resolve_register_vault(explicit: Optional[Path]) -> tuple[Path, Optional[Path]]:
+    """返回 (写入用 vault 根, 生产 vault 根或 None)。
+
+    写入根**必须**显式给（--vault-root）：缺省一律报错，绝不静默回退生产
+    Vault——副本库写入把 .tif 落进生产 Vault 时，rollback.sql 只删库行、
+    不清理文件，孤儿文件只能人工找（与 mup_terrain_import 同口径）。
+    """
+    import mup_paths  # 唯一解析器（env -> ini -> 盘符）
+    prod = mup_paths.production_vault_root()
+    if not explicit:
+        raise RuntimeError("必须显式 --vault-root（副本 vault）；缺省不回退生产 Vault")
+    root = mup_paths.vault_root(str(explicit))
+    if not root:
+        raise RuntimeError(f"vault root 不存在: {explicit}")
+    return Path(root), Path(prod) if prod else None
+
+
+def _register_conflicts(db: str, title: str, rel_path: str) -> list[mw.ImportIssue]:
+    """同名/同路径冲突拒绝（fail-closed）。"""
+    issues: list[mw.ImportIssue] = []
+    try:
+        if mw._query_rows(db, f"SELECT TOP 1 Id FROM dbo.Files WHERE Path={mw._sql_text(rel_path)};"):
+            issues.append(mw.ImportIssue(mw.ImportCode.CONFLICT,
+                                         f"Files.Path 已存在: {rel_path}"))
+        if mw._query_rows(db, f"SELECT TOP 1 Id FROM dbo.GeoData WHERE Title={mw._sql_text(title)};"):
+            issues.append(mw.ImportIssue(mw.ImportCode.CONFLICT,
+                                         f"GeoData.Title 已存在: {title}"))
+    except Exception as exc:
+        issues.append(mw.ImportIssue(mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}"))
+    return issues
+
+
+def build_register_plan(spec: RegisterSpec, db: str,
+                        owner_id: Optional[str] = None) -> mw.ImportResult:
+    """登记计划：逐列按 IL 证据还原 Files + GeoData 两行（不写库）。"""
+    issues = spec.validate()
+    if issues:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
+
+    import mup_terrain_import as mt   # GeoTIFF 解析/footprint（纯 stdlib，只读）
+
+    src = Path(spec.file_path)
+    suffix = src.suffix.lower().lstrip(".")
+    file_extension = EXTENSION_BY_SUFFIX[suffix]
+    title = str(spec.title or "").strip() or src.stem
+
+    parsed = mt.parse_geotiff(src)
+    if not parsed.ok:
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               f"GeoTIFF 解析失败: {parsed.message}")
+    meta = parsed.data["meta_obj"]
+
+    epsg = int(spec.target_epsg)
+    file_epsg = meta.epsg
+    if file_epsg is not None and file_epsg not in (0, EPSG_USER_DEFINED) \
+            and int(file_epsg) != epsg:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"--target-epsg({epsg}) 与 tif GeoKeys({file_epsg}) 不一致；"
+            "请传与文件一致的投影（user-defined CRS 32767 可任选目录内 EPSG）")
+
+    fp = mt.footprint_corners(meta, epsg)
+    if not fp.ok:
+        return fp
+    corners = fp.data["corners"]
+    footprint = mt.footprint_json(corners)
+
+    rel = f"{ROUGHNESS_REL}\\{src.name}"
+    conflicts = _register_conflicts(db, title, rel)
+    if conflicts:
+        return mw.ImportResult(False, conflicts[0].code,
+                               "同名/冲突拒绝（fail-closed）: " + conflicts[0].message,
+                               issues=conflicts)
+
+    resolved_owner, owner_err = mw._pick_owner(db, owner_id or spec.owner_id)
+    if not resolved_owner:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "无法确定 OwnerId: " + (owner_err or "unknown"))
+
+    file_id, geodata_id = str(uuid.uuid4()), str(uuid.uuid4())
+    size = int(meta.size_bytes)
+    # 文本列（Path / DisplayName / Title / Description / FileName）走 _sql_text
+    # （用户可输中文 → hex 通道）；GUID / Discriminator / 生成的 ASCII
+    # FootprintJSON 维持 _lit。
+    stmts: list[str] = [
+        "INSERT INTO dbo.Files (Id,Path,RemoteStatus,Hash,Size,Discriminator,DisplayName) VALUES ("
+        f"{_lit(file_id)},{mw._sql_text(rel)},0,{_sql_hex(meta.md5)},{size},"
+        f"{_lit(DISC_FILE_ROUGHNESS)},{mw._sql_text(src.name)});",
+        "INSERT INTO dbo.GeoData (Id,Title,Description,FileName,FileExtension,Size,Nature,"
+        "Longitude,Latitude,FootprintJSON,Epsg,Discriminator,File_Id,OGCStream_Id,"
+        "CreatorId,CreationDate,OwnerId,AccessLevel) VALUES ("
+        f"{_lit(geodata_id)},{mw._sql_text(title)},{mw._sql_text(spec.description or '')},"
+        f"{mw._sql_text(src.name)},{file_extension},{size},{NATURE_ROUGHNESS},"
+        f"0.0,0.0,{_lit(footprint)},{epsg},{_lit(DISC_GEODATA_FILE)},{_lit(file_id)},NULL,"
+        f"{_lit(resolved_owner)},SYSDATETIME(),{_lit(resolved_owner)},"
+        f"{int(spec.access_level)});",
+    ]
+    # 回滚逆序（子 → 父）：GeoData 引用 Files，先删引用行再删被引用行。
+    rollback: list[str] = [
+        f"DELETE FROM dbo.GeoData WHERE Id={_lit(geodata_id)};",
+        f"DELETE FROM dbo.Files WHERE Id={_lit(file_id)};",
+    ]
+    sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n" + "\n".join(stmts)
+           + "\nCOMMIT;\n")
+    rollback_sql = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                    + "\n".join(rollback) + "\nCOMMIT;\n")
+    plan = RegisterPlan(
+        spec=spec, file_id=file_id, geodata_id=geodata_id, display_name=src.name,
+        title=title, vault_rel_path=rel, footprint=footprint, epsg=epsg,
+        file_extension=file_extension, owner_id=resolved_owner, size_bytes=size,
+        md5=meta.md5, source_path=src, sql=sql, rollback_sql=rollback_sql)
+    return mw.ImportResult(True, mw.ImportCode.OK, "登记计划已生成",
+                           data={"plan": plan.to_dict(), "plan_obj": plan,
+                                 "footprint_corners": corners})
+
+
+def _verify_register(db: str, plan: RegisterPlan, vault_root: Path) -> mw.ImportResult:
+    """写后校验：行数 + Hash 二进制等值 + 金样模板逐字段 + vault 文件 MD5。"""
+    lit = _lit
+    try:
+        # 文本列（Path/DisplayName/Title/FileName）只在库内判等后回 0/1：读回的
+        # 文本本身要走 sqlcmd 输出通道，CP936 下可能被二次改写，不足以当证据。
+        rows = mw._query_rows(
+            db,
+            "SELECT "
+            f"(SELECT COUNT(*) FROM dbo.Files WHERE Id={lit(plan.file_id)}),"
+            f"(SELECT COUNT(*) FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)}),"
+            f"(SELECT COUNT(*) FROM dbo.GeoData WHERE File_Id={lit(plan.file_id)} "
+            f"AND Discriminator={lit(DISC_GEODATA_FILE)}),"
+            f"ISNULL((SELECT DATALENGTH(Hash) FROM dbo.Files WHERE Id={lit(plan.file_id)}),0),"
+            f"(SELECT CASE WHEN Hash={_sql_hex(plan.md5)} THEN 1 ELSE 0 END "
+            f"FROM dbo.Files WHERE Id={lit(plan.file_id)}),"
+            f"ISNULL((SELECT Size FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)}),0),"
+            f"(SELECT COUNT(*) FROM dbo.Files WHERE Path={mw._sql_text(plan.vault_rel_path)}),"
+            f"(SELECT {mw._sql_text_eq('Path', plan.vault_rel_path)} "
+            f"FROM dbo.Files WHERE Id={lit(plan.file_id)}),"
+            f"(SELECT {mw._sql_text_eq('DisplayName', plan.display_name)} "
+            f"FROM dbo.Files WHERE Id={lit(plan.file_id)}),"
+            f"(SELECT {mw._sql_text_eq('Title', plan.title)} "
+            f"FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)}),"
+            f"(SELECT {mw._sql_text_eq('FileName', plan.display_name)} "
+            f"FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)});")
+        if not rows:
+            return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验无返回")
+        expected = [1, 1, 1, 16, 1, int(plan.size_bytes), 1, 1, 1, 1, 1]
+        got = [int(v) for v in rows[0]]
+        if got != expected:
+            return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                                   f"写后校验不一致: got={got} expected={expected}")
+        text_eq = got[7:11]   # [Path, DisplayName, Title, FileName] 库内判等结果
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, f"写后校验查询失败: {exc}")
+
+    # 金样模板逐字段（Files 22 列的审计列全 NULL + GeoData 关键字段）
+    try:
+        # 用户可输文本不得以裸列形式进 `|` 分列输出通道：Path/DisplayName/
+        # Title/FileName/Description 的判等证据已由第一条查询的 0/1 列给出，
+        # 含 `|` 时会把读回行拆错位 → 逐字段校验全体偏移 → 误报 verify 失败。
+        frow = mw._query_rows(
+            db,
+            "SELECT RemoteStatus, Size, TimeStampStr, OfflineTimeStampStr, "
+            "WktProjection, IsFromPostCFD, Discriminator, CustomLocation_Id, ParentFile_Id, "
+            "OPTWTLInput_Id, ClimatologyTimeSeries_Id, LargeParkFile_Id, WindResourceMap_Id, "
+            "ProjectDocument_Id, ClimatoMultiMesoAssociation_File_Id, "
+            "ClimatoMultiMesoData_File_Id, Category_Id, IsEncrypted "
+            f"FROM dbo.Files WHERE Id={lit(plan.file_id)};")
+        grow = mw._query_rows(
+            db,
+            "SELECT FileExtension, Nature, Longitude, Latitude, Epsg, "
+            "Discriminator, File_Id, OGCStream_Id, AccessLevel, FootprintJSON, "
+            f"CreatorId, OwnerId FROM dbo.GeoData WHERE Id={lit(plan.geodata_id)};")
+        checks: dict[str, bool] = {}
+        if frow:
+            f = frow[0]
+            checks["files_path"] = text_eq[0] == 1
+            checks["files_remote_status"] = int(f[0]) == 0
+            checks["files_size"] = int(f[1]) == int(plan.size_bytes)
+            checks["files_display"] = text_eq[1] == 1
+            checks["files_disc"] = f[6] == DISC_FILE_ROUGHNESS
+            checks["files_audit_null"] = all(v == "NULL" for v in (f[2], f[3], f[4], f[5],
+                                                                    f[7], f[8], f[9], f[10],
+                                                                    f[11], f[12], f[13], f[14],
+                                                                    f[15], f[16], f[17]))
+        if grow:
+            g = grow[0]
+            checks["geodata_title"] = text_eq[2] == 1
+            checks["geodata_filename"] = text_eq[3] == 1
+            checks["geodata_ext_nature"] = (int(g[0]) == int(plan.file_extension)
+                                             and int(g[1]) == NATURE_ROUGHNESS)
+            checks["geodata_lonlat_zero"] = float(g[2]) == 0.0 and float(g[3]) == 0.0
+            checks["geodata_epsg"] = int(g[4]) == int(plan.epsg)
+            checks["geodata_disc_fileid"] = (g[5] == DISC_GEODATA_FILE
+                                             and g[6] == plan.file_id)
+            checks["geodata_stream_null"] = g[7] == "NULL"
+            checks["geodata_access"] = int(g[8]) == int(plan.spec.access_level)
+            checks["geodata_footprint"] = g[9] == plan.footprint
+            checks["geodata_owner"] = g[10] == plan.owner_id and g[11] == plan.owner_id
+        bad = [k for k, v in checks.items() if not v]
+        if not frow or not grow or bad:
+            return mw.ImportResult(False, mw.ImportCode.VERIFY, "金样模板逐字段校验不一致",
+                                   data={"failed": bad, "checks": checks})
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, f"金样模板校验失败: {exc}")
+
+    # vault 文件字节校验（登记的字节必须与源一致）
+    target = vault_root / plan.vault_rel_path
+    if not target.is_file():
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, f"vault 文件缺失: {target}")
+    digest = hashlib.md5(target.read_bytes()).digest()
+    if digest != plan.md5:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, "vault 文件 MD5 与源不一致")
+
+    return mw.ImportResult(True, mw.ImportCode.OK, "写后校验通过",
+                           data={"counts": expected})
+
+
+def apply_register_plan(db: str, plan: RegisterPlan, vault_root: Path,
+                        allow_prod: bool = False, file_journal=None) -> mw.ImportResult:
+    """落地登记：复制文件进 vault + 单事务写两行 + 写后校验（失败自动回滚）。"""
+    if mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if not mw.is_prod_db(db) and not apply_ok(db):
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    target = vault_root / plan.vault_rel_path
+    if target.exists():
+        return mw.ImportResult(False, mw.ImportCode.CONFLICT, f"vault 目标文件已存在: {target}")
+    try:
+        journal = mup_file_journal.as_journal(file_journal)
+    except mup_file_journal.FileJournalError as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"文件 journal 不可用: {exc}")
+    if journal is not None:
+        # copyfile 之前先落记录：目标按本接口约定必须不存在（上面已判 CONFLICT），
+        # 所以是 record_create；digest 取源文件字节，撤销时校验「确实还是我写的这份」。
+        try:
+            journal.record_create(target, owner="roughness-register", root=vault_root,
+                                  digest=mup_file_journal.sha256_file(plan.source_path))
+        except (OSError, mup_file_journal.FileJournalError) as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   f"文件 journal 记录失败: {exc}")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(plan.source_path, target)
+    except OSError as exc:
+        cleanup = _rollback_file_journal(journal)
+        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"Vault 复制失败: {exc}",
+                               data={"file_journal": cleanup})
+    ok, out, err = mw._run_sql(db, plan.sql)
+    if not ok:
+        if journal is not None:
+            cleanup = _rollback_file_journal(journal)
+        else:
+            try:
+                target.unlink(missing_ok=True)
+                cleanup = {"ok": True, "removed": [str(target)]}
+            except OSError as exc:
+                cleanup = {"ok": False, "failed": [{"path": str(target), "detail": str(exc)}]}
+        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"写库失败: {err or out}",
+                               data={"file_journal": cleanup})
+    verified = _verify_register(db, plan, vault_root)
+    if not verified.ok:
+        # 写后校验失败 → 先撤库，再撤文件；两者结果都进 payload。
+        db_rollback = mw._rollback_db(db, plan.rollback_sql)
+        cleanup = _rollback_file_journal(journal)
+        if journal is None:
+            try:
+                target.unlink(missing_ok=True)
+                cleanup = {"ok": True, "removed": [str(target)]}
+            except OSError as exc:
+                cleanup = {"ok": False,
+                           "failed": [{"path": str(target), "detail": str(exc)}]}
+        data = dict(verified.data or {})
+        data["db_rollback"] = db_rollback
+        data["file_journal"] = cleanup
+        data["auto_rollback"] = db_rollback
+        failures = []
+        if not db_rollback["ok"]:
+            failures.append("DB 回滚失败: %s" % (
+                db_rollback.get("stderr") or db_rollback.get("stdout")
+                or db_rollback.get("skipped") or "未知错误"))
+        if not cleanup.get("ok"):
+            failures.append("文件回滚未完成: %s" % (
+                cleanup.get("error") or cleanup.get("conflicts")
+                or cleanup.get("failed") or "未知错误"))
+        message = verified.message
+        if failures:
+            message = "%s；%s" % (message, "；".join(failures))
+        return mw.ImportResult(False, verified.code, message, data=data,
+                               issues=verified.issues)
+    return verified
+
+
+def _rollback_file_journal(journal) -> dict:
+    """撤销 journal；失败只报告、不吞（保留 ownership）。"""
+    if journal is None:
+        return {"ok": True, "skipped": "未启用文件 journal"}
+    try:
+        return journal.rollback()
+    except (mup_file_journal.FileJournalError, OSError) as exc:
+        return {"ok": False, "error": "文件 journal 回滚失败: %s" % exc}
+
+
+def run_register(spec: RegisterSpec, db: str, apply: bool = False,
+                 allow_prod: bool = False, out_dir: Optional[Path] = None,
+                 vault_root: Optional[Path] = None, file_journal=None) -> mw.ImportResult:
+    """登记编排：默认 dry-run（只产 plan.json / apply.sql / rollback.sql）。"""
+    if apply and mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if apply and not apply_ok(db):
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+
+    issues = spec.validate()
+    if issues:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
+
+    work = Path(out_dir) if out_dir else Path(tempfile.gettempdir()) / "roughness_register_out"
+    work.mkdir(parents=True, exist_ok=True)
+
+    planned = build_register_plan(spec, db)
+    if not planned.ok:
+        return planned
+    plan: RegisterPlan = planned.data["plan_obj"]
+
+    # 写入根在**任何模式**下都先定死：解析失败/dry-run 都不得放行。
+    try:
+        write_root, prod_root = _resolve_register_vault(vault_root)
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc),
+                               data={"vault": {"error": str(exc)}})
+    vault_note = {"write_root": str(write_root),
+                  "production_root": str(prod_root) if prod_root else None}
+
+    # 「副本库不得配对生产 vault」守卫：认不出生产参照也拒（fail-closed）。
+    refused = mw.copy_vault_guard(db, write_root, prod_root)
+    if refused is not None:
+        return mw.ImportResult(False, refused.code, refused.message,
+                               data={"vault": vault_note})
+
+    (work / "plan.json").write_text(json.dumps({
+        "spec": {k: str(v) for k, v in spec.__dict__.items()},
+        "plan": plan.to_dict(),
+        "vault": vault_note,
+    }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
+    (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
+
+    if not apply:
+        return mw.ImportResult(True, mw.ImportCode.OK, "dry-run 完成（未写库、未复制文件）",
+                               data={"plan": plan.to_dict(), "out_dir": str(work),
+                                     "vault": vault_note,
+                                     "footprint_corners": planned.data.get("footprint_corners")})
+
+    applied = apply_register_plan(db, plan, write_root, allow_prod=allow_prod,
+                                  file_journal=file_journal)
+    if not applied.ok:
+        return mw.ImportResult(False, applied.code, applied.message, data={
+            "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
+            "out_dir": str(work), "vault": vault_note, "verify": applied.data,
+            "file_journal": applied.data.get("file_journal"),
+            "db_rollback": applied.data.get("db_rollback"),
+            "auto_rollback": applied.data.get("auto_rollback")})
+    return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
+        "plan": plan.to_dict(), "verify": applied.data, "out_dir": str(work),
+        "vault_file": str(write_root / plan.vault_rel_path), "vault": vault_note,
+        "file_journal": applied.data.get("file_journal")})
+
 # --- CLI --------------------------------------------------------------------
 def _alias_int(text: str, table: dict[str, int], label: str) -> int:
     key = str(text).strip().lower()
@@ -1026,8 +1541,10 @@ def _alias_int(text: str, table: dict[str, int], label: str) -> int:
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="站点粗糙度挂载导入（模式 B）：EnvironmentData + DataSource + Case_EnvironmentDatas 三行")
-    p.add_argument("--site", required=True, help="站点 Name 或 Sites.Id")
+        description="站点粗糙度挂载导入（模式 B）：EnvironmentData + DataSource + "
+                    "Case_EnvironmentDatas 三行；--register-file 则是资料库登记"
+                    "（Files + GeoData 两行，不挂载）")
+    p.add_argument("--site", help="站点 Name 或 Sites.Id（挂载必需；--register-file 时不用）")
     p.add_argument("--case", help="Case Name 或 Cases.Id（站点下有多个 Case 时必填）")
     p.add_argument("--source",
                    help="粗糙度源：rough:WC10_2020 / WC10_2020 / ESA10m_2020 任一写法"
@@ -1053,6 +1570,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-info-mismatch", action="store_true",
                    help="豁免「数值信息 ↔ 索引文件族」一致性检查")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
+    p.add_argument("--register-file", dest="register_file",
+                   help="资料库登记：把一个粗糙度分幅文件登记进资料库"
+                        "（Files + GeoData 两行，文件复制进 vault 的 DATAFILES\\ROUGHNESS）；"
+                        "**不做挂载**（挂载另走 --geodata）")
+    p.add_argument("--title", help="登记条目标题 GeoData.Title（默认取文件名去扩展名）")
+    p.add_argument("--description", help="登记条目描述 GeoData.Description（默认空串）")
+    p.add_argument("--access-level", type=int, default=2, choices=(0, 1, 2),
+                   help="登记条目访问级别：0=Public / 1=Group / 2=Private（金样=2）")
+    p.add_argument("--target-epsg", type=int, default=DEFAULT_TARGET_EPSG,
+                   help=f"登记条目的投影（默认 {DEFAULT_TARGET_EPSG}；必须与 tif GeoKeys 一致）")
+    p.add_argument("--owner-id", help="登记条目的 OwnerId/CreatorId（缺省取库内 MUPUserObject）")
+    p.add_argument("--vault-root",
+                   help="登记写入用 vault 根（副本 vault 必填且不得指向生产 vault）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb（需人工授权）")
     p.add_argument("--out-dir", help="产物目录（默认系统临时目录/roughness_import_out）")
@@ -1062,8 +1592,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.register_file:
+        return _main_register(args)
     spec = RoughnessSpec(
-        site=args.site, case=args.case, source=args.source or "",
+        site=args.site or "", case=args.case, source=args.source or "",
         geodata=args.geodata, index_file=args.index_file,
         unit=_alias_int(args.unit, LENGTH_UNITS, "单位"),
         density=_alias_int(args.density, FOREST_DENSITIES, "森林密度"),
@@ -1088,6 +1620,39 @@ def main(argv: Optional[list[str]] = None) -> int:
                       "geodata_title", "data_file",
                       "correspondence_file", "environment_data_id", "data_source_id"):
                 print(f"  {k}={plan.get(k, '')}")
+        for w in result.data.get("warnings") or []:
+            print("  warn: " + str(w))
+        for issue in result.issues:
+            print("  issue: " + issue.code + " " + issue.message)
+    return result.exit_code()
+
+
+def _main_register(args: argparse.Namespace) -> int:
+    """--register-file 入口：资料库登记（Files + GeoData 两行），不做挂载。"""
+    spec = RegisterSpec(
+        file_path=Path(args.register_file),
+        title=(args.title or "").strip(),
+        description=args.description or "",
+        access_level=args.access_level,
+        owner_id=args.owner_id,
+        target_epsg=args.target_epsg,
+    )
+    result = run_register(
+        spec, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
+        out_dir=Path(args.out_dir) if args.out_dir else None,
+        vault_root=Path(args.vault_root) if args.vault_root else None)
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
+    else:
+        print(("[OK] " if result.ok else "[FAIL] ") + result.message)
+        plan = result.data.get("plan")
+        if plan:
+            for k in ("title", "display_name", "vault_rel_path", "epsg",
+                      "file_extension", "nature", "size_bytes",
+                      "file_id", "geodata_id"):
+                print(f"  {k}={plan.get(k, '')}")
+        if result.data.get("vault_file"):
+            print("  vault_file=" + str(result.data["vault_file"]))
         for w in result.data.get("warnings") or []:
             print("  warn: " + str(w))
         for issue in result.issues:

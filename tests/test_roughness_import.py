@@ -405,12 +405,25 @@ class TestGuards(unittest.TestCase):
         self.assertEqual(r.apply_plan("MUPLocalDb", plan).code, r.ImportCode.DB_GUARD)
         self.assertEqual(r.apply_plan("randomdb", plan).code, r.ImportCode.DB_GUARD)
 
-    def test_no_vault_or_file_writes_in_apply_path(self):
-        """红线：本接口零 Vault 写入。apply 只允许调 SQL 通道，不碰文件 API。"""
+    def test_mount_path_has_no_vault_or_file_writes(self):
+        """红线：挂载通路零 Vault 写入。apply_plan 只调 SQL 通道，不碰文件 API。"""
         src = Path(r.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("shutil.copy", src)
-        self.assertNotIn("DATAFILES", src.split('"""')[2])   # 文档串之后不含 vault 目录
+        mount = src.split("def apply_plan(")[1].split("\ndef ")[0]
+        self.assertNotIn("shutil", mount)
+        self.assertNotIn("DATAFILES", mount)
+        self.assertNotIn("copyfile", mount)
         self.assertIn("零 Vault", src)
+
+    def test_register_path_is_the_only_one_writing_files(self):
+        """登记通路（--register-file）才允许写文件，且只写进显式给的 vault 根。"""
+        src = Path(r.__file__).read_text(encoding="utf-8")
+        register = src.split("def apply_register_plan(")[1].split("\ndef ")[0]
+        self.assertIn("shutil.copyfile", register)
+        self.assertIn("vault_root", register)
+        # 挂载通路的 run() 不得碰文件
+        mount_run = src.split("def run(spec: RoughnessSpec")[1].split("\ndef ")[0]
+        self.assertNotIn("shutil", mount_run)
+        self.assertNotIn("copyfile", mount_run)
 
 
 class TestVerify(unittest.TestCase):
