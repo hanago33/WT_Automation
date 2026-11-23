@@ -760,6 +760,7 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 | `allow-no-cfd-result` | bool | | 豁免「工况必须有完整 CFD 结果」门禁（默认 false）。只用于刻意建空综合做占位 |
 | `wait-cfd-timeout-min` | float | | apply 时在跑本步前等待该 Case 的 CFD **全部算完**，最长 N 分钟；留空/非正数 = 不等（旧行为）。超时/失败/取消均停链，并在 `step.waits` 给出逐对象状态 |
 | `wait-cfd-poll-seconds` | int | | 等待 CFD 的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
+| `mapping-types` | str | | 每绘图元素挂哪个默认机型：`绘图=机型;绘图=机型`（如 `Mapping(1)=WT_A`）→ 逐项发 `--mapping-type`；仅 `--seed` 生效。单机型配置可留空（写者自动挂唯一机型），多机型未给全写者 fail-closed。2026-11-24 追加，按「新列一律追加在末尾」位于本表末行 |
 
 **`allow-no-cfd-result` 的限定**：开了它，**结果登记探针读不到仍 fail-closed**（写者
 `PRECONDITION`，报文「无法确认 CFD 结果状态：…（只读探针未给出判定；fail-closed，
@@ -819,22 +820,40 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 - 只在显式给出时覆写：clone 路径未给的列保持克隆源值，seed 路径未给的列保持 `dbo.Parameters` 默认值。
 - **高级参数的业务语义由使用者负责**，写者只保证类型/白名单/重复校验；不作为 GUI 等价能力宣传。
 
-#### 5.10.2 每塔映射列（`element-types` 等 5 列）
+#### 5.10.2 seed-only 映射列（`element-types` 等 6 列）
 
 与写者 seed 侧的 `--element-type` / `--element-climatology` / `--element-height` /
-`--element-use-turbulence` / `--temporal-element` 一一对应（多塔/多机型的编排层接线，
-2026-11-13）。共同规则：
+`--element-use-turbulence` / `--temporal-element` / `--mapping-type` 一一对应（多塔/
+多机型/绘图默认机型的编排层接线，2026-11-13；`mapping-types` 为 2026-11-24 追加）。
+共同规则：
 
-- 多条映射用 `;` 分隔，argv 按单元格从左到右的顺序发重复 flag，不重排。
+- 多条映射用 `;` 分隔，argv 按单元格从左到右的顺序发重复 flag，不重排
+  （`mapping-types=Mapping(1)=WT_A;Mapping(2)=WT_B` → 两条 `--mapping-type`）。
 - 空单元格 → 不传任何 flag（走写者缺省：克隆继承源行、seed 走写者自动判定）。
 - 拆分/trim 后出现空项（如 `W1=WT_A;;W2=WT_B`）→ `BuildError` 拦整条链（不静默跳过）。
-- 选择器两侧接受 label 或 Id；重复指定、元素/气象/机型不存在、高度不在集合里等
+- 选择器两侧接受 label 或 Id；重复指定、元素/气象/机型/绘图元素不存在、高度不在集合里等
   合法性判定归写者 `SynthesisSpec.validate` 与 build 阶段，编排器不复制第二套判定。
-- 五列全部只在 `--seed` 路径生效（写者侧约束）；`element-types` 与 `wind-turbine-type`
+- 六列全部只在 `--seed` 路径生效（写者侧约束）；`element-types` 与 `wind-turbine-type`
   同时给 = 写者 INPUT 拒绝。
-- **克隆行（seed 留空/false）不能填这 5 列**：`validate_tables` 在静态校验阶段即报错
+- **克隆行（seed 留空/false）不能填这 6 列**：`validate_tables` 在静态校验阶段即报错
   （synthesis 第 N 行填了只在 seed 行有效的列：…），不会拖到写者 `parse_args` 才出现。
-  要用每塔映射必须把该行 `seed` 置 true 并给 `reference-climatology`（2026-11-13 P2-2）。
+  要用这些映射必须把该行 `seed` 置 true 并给 `reference-climatology`（2026-11-13 P2-2）。
+
+`mapping-types`（绘图默认机型，2026-11-24）额外语义：
+
+- **单机型配置可留空**：写者自动把唯一机型挂到绘图元素上（`WindTurbineType_Id` 指向
+  本综合独立的机型快照）；**多机型配置必须给全**每个绘图元素，未给全由写者 fail-closed。
+- 编排层只搬运文本，**不判**「绘图元素是否存在/重复」「机型是否存在」——那是写者的
+  DB 守卫（`PRECONDITION`/集合校验）；链内不做第二套判定。
+- 跨 sheet 静态**告警**（不拦链）：synthesis 行的 `configuration`（空=默认配置
+  `CaseElementConfiguration`）与同站点 mapping 行的 `config-name` 对不上时，提示
+  「绘图不会进入本综合元素快照；若所选配置在库内另已有绘图可忽略，否则写者会在配置
+  无绘图时 fail-closed」。站点可解析的 synthesis 行若 `wake-mapping-computation=1`
+  而本工作簿没有该站点的 mapping 行，也会提示「库内该配置若也无绘图，写者会
+  `PRECONDITION` 停链」。`no-link=true` 的 mapping 行不算承载绘图；多站点工作簿按
+  站点分组对账，不交叉。
+- 写后核验：新增软探针 `synthesis_mapping_type_rows`（`synthesis_outputs` 复合末项）
+  数「有绘图元素但默认机型为空」的综合卡，只管 NULL 机型这一件事。
 
 #### 5.10.3 极风忽略方向与信任系数/权重区列（P1-5 / P1-4）
 
@@ -1190,7 +1209,8 @@ name/x/y/轮毂高，**项目没有机位点海拔来源**；测风塔取 `CFT�
    既有工作簿错列。代码里 `2026-11-15` / `2026-11-16` 的注释已把这条定为约定。
 5. **样例工作簿表头要跟着补**：`samples/e2e_fullchain_sample.xlsx` 的表头由
    `tests/test_chain_integrity.py` 的 `TestSampleWorkbookHeaders` 与 `SHEET_COLUMNS`
-   对账，漏补必红（`SEED_ONLY_MAPPING_COLUMNS` 里那 5 列是唯一豁免）。
+   对账，漏补必红（`SEED_ONLY_MAPPING_COLUMNS` 里那 6 列是唯一豁免，样例 xlsx 仍保留
+   原形状、不含这 6 列）。
 
 然后补测试：有值转发、空值不传、非法值 fail-closed、样例解析；再在副本库上跑一次
 非默认值全链并用 SELECT 独立复核。参数语义未经 GUI 验证的，不要写成「已验证等价」。

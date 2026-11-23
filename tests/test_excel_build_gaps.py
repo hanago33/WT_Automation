@@ -843,17 +843,19 @@ class TestG5SampleCarriesCfdAndSynthesisRows(unittest.TestCase):
                                        "cfd_computed_objects"}),
                               ("synthesis", {"synthesis_seed_rows",
                                              "synthesis_cfd_links_rows",
-                                             "synthesis_mapping_input_rows"})):
+                                             "synthesis_mapping_input_rows",
+                                             "synthesis_mapping_type_rows"})):
             step = status[sheet]
             self.assertEqual(step["status"], "ok", step)
             outputs = step["probes"]["output"]
             self.assertTrue(outputs, sheet)
             self.assertEqual({o["probe"] for o in outputs}, probes)
-            # 两条综合侧新探针的 SQL 数的是**不合判据的卡**（坏计数），假读通道恒回 1
+            # 三条综合侧新探针的 SQL 数的是**不合判据的卡**（坏计数），假读通道恒回 1
             # ⇒ 语义反转后是 soft missing（不拦，步仍 ok）。其余成员必须 ready。
             for o in outputs:
                 if o["probe"] in ("synthesis_cfd_links_rows",
-                                  "synthesis_mapping_input_rows"):
+                                  "synthesis_mapping_input_rows",
+                                  "synthesis_mapping_type_rows"):
                     self.assertEqual(o["status"], "missing", o)
                     continue
                 self.assertEqual(o["status"], "ready", o)

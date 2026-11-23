@@ -285,3 +285,65 @@ def test_clone_mode_ignore_dirs_prompt_forwarded_when_given():
     kwargs = WT_Launcher.build_synthesis_spec_kwargs(
         "clone", clone_from="综合5", ignore_dirs_text="22.5,45")
     assert kwargs["extreme_wind_ignore_dirs"] == "22.5,45"
+
+
+# --- 2026-11-24（W12 综合绘图默认机型）：mapping-types 高级映射键 ----------------
+
+def test_parse_mapping_types_into_mapping_type_kwarg():
+    """`mapping-types=Mapping(1)=WT_A;Mapping(2)=WT_B` → mapping_type 两项（顺序保留）。"""
+    kwargs = WT_Launcher.parse_synthesis_advanced_mapping(
+        "mapping-types=Mapping(1)=WT_A;Mapping(2)=WT_B")
+    assert kwargs == {"mapping_type": ["Mapping(1)=WT_A", "Mapping(2)=WT_B"]}
+
+
+def test_mapping_types_key_is_seed_only_and_registered():
+    assert WT_Launcher.SYNTHESIS_ADVANCED_MAPPING_KEYS["mapping-types"] == "mapping_type"
+    assert "mapping_type" in WT_Launcher.SYNTHESIS_SEED_ONLY_MAPPING_KWARGS
+    assert "mapping_type" in WT_Launcher.SYNTHESIS_MAPPING_KWARGS
+
+
+@pytest.mark.parametrize("bad", [
+    "mapping-types=",                        # 值为空
+    "mapping-types=Mapping(1)=WT_A;;x=WT_B",  # 值内空项
+    "mapping-types=Mapping(1)=WT_A | mapping-types=Mapping(2)=WT_B",  # 重复段键
+])
+def test_mapping_types_illegal_forms_raise(bad):
+    with pytest.raises(ValueError):
+        WT_Launcher.parse_synthesis_advanced_mapping(bad)
+
+
+def test_seed_mode_forwards_mapping_type_list():
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed", reference_climatology="testMESO",
+        mapping_text="mapping-types=Mapping(1)=WT_A;Mapping(2)=WT_B")
+    assert kwargs["mapping_type"] == ["Mapping(1)=WT_A", "Mapping(2)=WT_B"]
+    # 单机型可留空：不给键 = 不传，写者自动挂唯一机型
+    minimal = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed", reference_climatology="testMESO")
+    assert "mapping_type" not in minimal
+
+
+def test_clone_mode_rejects_mapping_types():
+    """克隆通道给 mapping-types → ValueError（写者克隆路径也 INPUT 拒）。"""
+    with pytest.raises(ValueError, match="克隆通道不支持高级映射键"):
+        WT_Launcher.build_synthesis_spec_kwargs(
+            "clone", clone_from="综合5",
+            mapping_text="mapping-types=Mapping(1)=WT_A")
+
+
+def test_mapping_type_kwarg_matches_writer_signature_contract():
+    """契约假设（W11 落写者 flag）：`mapping_type` 是 SynthesisSpec 的 list[str] 参数。
+
+    本波（W12）只接线、不改写者，所以写者签名未落地时跳过——合并 W11 后本测试生效，
+    防止两侧参数名漂移（Excel 列 mapping-types / Launcher 键 mapping-types /
+    写者 flag --mapping-type 三处同名契约）。
+    """
+    import inspect
+    parameters = inspect.signature(msi.SynthesisSpec.__init__).parameters
+    if "mapping_type" not in parameters:
+        pytest.skip("W11 尚未落地写者 --mapping-type（本测试在其合并后自动生效）")
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed", reference_climatology="testMESO",
+        mapping_text="mapping-types=Mapping(1)=WT_A")
+    spec = msi.SynthesisSpec(site="DEMO", case="WT", name="绘图机型", **kwargs)
+    assert list(spec.mapping_type) == ["Mapping(1)=WT_A"]

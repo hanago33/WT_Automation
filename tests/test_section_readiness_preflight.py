@@ -622,8 +622,9 @@ class TestOrderDependencyWaveProbes(unittest.TestCase):
         self.assertIn("fail-closed", missing["boundary"])
 
     def test_bad_count_probes_invert_the_semantics(self):
-        """两条坏计数探针：bad==0 → ready；bad>0 → missing（soft）。"""
-        for name in ("synthesis_cfd_links_rows", "synthesis_mapping_input_rows"):
+        """三条坏计数探针：bad==0 → ready；bad>0 → missing（soft）。"""
+        for name in ("synthesis_cfd_links_rows", "synthesis_mapping_input_rows",
+                     "synthesis_mapping_type_rows"):
             spec = sr.PROBES[name]
             self.assertEqual(spec["scope"], "site")
             self.assertTrue(spec["soft"], name)
@@ -634,6 +635,35 @@ class TestOrderDependencyWaveProbes(unittest.TestCase):
             self.assertEqual(bad["status"], sr.STATUS_MISSING, name)
             self.assertEqual(bad["count"], 3)
             self.assertTrue(bad["soft"], name)
+
+    def test_synthesis_mapping_type_probe_shape_and_semantics(self):
+        """2026-11-24（W12）：有绘图元素但绘图默认机型（WindTurbineType_Id）为空的卡数。
+
+        软判据边界：只回答 NULL 机型，不回答「绘图是否被综合使用 / 是否多机型未匹配」。
+        """
+        spec = sr.PROBES["synthesis_mapping_type_rows"]
+        self.assertEqual(spec["owner"], "comprehensive")
+        self.assertEqual(spec["scope"], "site")
+        self.assertTrue(spec["soft"])
+        self.assertTrue(spec["count_is_bad"])
+        self.assertIsNotNone(spec["check_counter"])
+        raw = spec["sql"]
+        self.assertIn("WindTurbineType_Id IS NULL", raw)
+        self.assertIn(sr._DISC_MAPPING, raw)
+        self.assertIn("{site_sub}", raw)
+        self.assertIn("dbo.WRAAnalysisElements", raw)
+        sql = sr._render_sql(spec, "DEMO")
+        self.assertNotIn("{site_sub}", sql)
+        self.assertTrue(sql.upper().startswith("SELECT COUNT(*)"))
+        # 反向映射：bad==0 是 ready；boundary 写清「克隆复制源的 NULL」与软边界
+        ready = sr.run_probe(self._count_reader(0), "MUPLocalDb",
+                             "synthesis_mapping_type_rows", "DEMO")[0]
+        self.assertEqual(ready["status"], sr.STATUS_READY)
+        bad = sr.run_probe(self._count_reader(2), "MUPLocalDb",
+                           "synthesis_mapping_type_rows", "DEMO")[0]
+        self.assertEqual(bad["status"], sr.STATUS_MISSING)
+        self.assertTrue(bad["soft"])
+        self.assertIn("克隆会原样复制源的 NULL", spec["boundary"])
 
     def test_synthesis_cfd_links_probe_shape(self):
         sql = sr._render_sql(sr.PROBES["synthesis_cfd_links_rows"], "DEMO")
@@ -671,7 +701,8 @@ class TestOrderDependencyWaveProbes(unittest.TestCase):
                          ["cfd_object_rows", "cfd_outputs_rows", "cfd_computed_objects"])
         self.assertEqual(sr.COMPOSITE_PROBES["synthesis_outputs"],
                          ["synthesis_seed_rows", "synthesis_cfd_links_rows",
-                          "synthesis_mapping_input_rows"])
+                          "synthesis_mapping_input_rows",
+                          "synthesis_mapping_type_rows"])
         pre = sr.COMPOSITE_PROBES["synthesis_preconditions"]
         self.assertIn("cfd_results_ready", pre)
         self.assertIn("element_pcm_rows", pre)

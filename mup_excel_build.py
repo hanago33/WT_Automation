@@ -149,7 +149,8 @@ CHAIN: list[tuple[str, Optional[str], str]] = [
     # （cfd_object_rows + cfd_outputs_rows + cfd_computed_objects）——此前
     # cfd_outputs_rows 是「已注册但未接线」的死探针；comprehensive 步接成复合
     # synthesis_outputs（synthesis_seed_rows + synthesis_cfd_links_rows +
-    # synthesis_mapping_input_rows）。
+    # synthesis_mapping_input_rows + synthesis_mapping_type_rows，2026-11-24 追加绘图
+    # 默认机型软探针）。
     ("cfd", "cfd", "cfd_outputs"),
     ("synthesis", "comprehensive", "synthesis_outputs"),
     # 2026-11-10 接入：两个**综合作用域**步（挂站点上的综合，不挂站点本身）。
@@ -487,13 +488,22 @@ SYNTHESIS_COLUMNS = {
                       "（留空=不等，沿用写者 9 族门禁）；超时/失败/取消均停链并给出逐对象状态"),
     "wait-cfd-poll-seconds": _col(
         "int", note="等待 CFD 的轮询间隔秒（默认 30，最小 1；只读 SELECT）"),
+    # 2026-11-24（综合绘图默认机型，W12）：列名复数、写者 flag 名单数
+    # （mapping-types → --mapping-type，可重复）。与 element-types 同一套搬运口径：
+    # 编排器只拆项/trim/空项 fail-closed，绘图元素是否存在、重复、机型是否存在、
+    # 多机型是否给全全归写者 SynthesisSpec.validate 与 build 阶段。仅 --seed 生效。
+    "mapping-types": _col(
+        "str", note="每绘图元素挂哪个默认机型，格式 绘图=机型;绘图=机型"
+                    "（如 Mapping(1)=WT_A）；仅 --seed 生效；"
+                    "单机型配置可留空由写者自动挂，多机型未给全写者 fail-closed"),
 }
 
-# 这 5 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
+# 这 6 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
 # tests/test_chain_integrity.py 按它豁免样例表头对齐——样例 xlsx 保留原形状，不含这
-# 5 列；P1-5/P1-4 的 4 列不是 seed-only，样例表头照常带齐（值留空）。
+# 6 列；P1-5/P1-4 的 4 列不是 seed-only，样例表头照常带齐（值留空）。
 SEED_ONLY_MAPPING_COLUMNS = ("element-types", "element-climatology", "element-height",
-                             "element-use-turbulence", "temporal-elements")
+                             "element-use-turbulence", "temporal-elements",
+                             "mapping-types")
 
 # curtailment（2026-11-10 接入）：一行=一条限功率规则。列名照抄 --curtailment-json
 # 的 payload 键（analysis/bind_elements/rules[].*），condition 子对象的四个键平铺成
@@ -1630,6 +1640,74 @@ def _validate_stack_rows(rows: list[dict], sheet: str, default_site: Optional[st
                 where, site or "（未指定）", counters[site], kind))
 
 
+# 综合配置默认名（与写者 mup_synthesis_import.DEFAULT_CONFIGURATION 同值）。
+# 跨 sheet 提示只做**名字对账**，不导入写者模块（编排器不持有写者的配置解析）；
+# 两处字面量一旦漂移，本提示会把「默认配置」误报成不一致——所以它只是提示，不拦链，
+# 真正的判定（配置无绘图时 PRECONDITION）在写者。
+SYNTHESIS_DEFAULT_CONFIGURATION = "CaseElementConfiguration"
+
+
+def _effective_config_name(raw: Any) -> str:
+    """配置名单元格 → 写者口径的有效配置名（空 = GUI「默认配置」）。"""
+    return str(raw or "").strip() or SYNTHESIS_DEFAULT_CONFIGURATION
+
+
+def _synthesis_mapping_config_warnings(tables: dict[str, list[dict]],
+                                       default_site: Optional[str],
+                                       warnings: list) -> None:
+    """跨 sheet 静态提示（2026-11-24 W12）：本工作簿的绘图行是否承载本综合的配置。
+
+    只回答「同一站点里，synthesis 行所选配置名下有没有 mapping 绘图行」这一件编排层
+    事实；**不回答**「库里这个配置有没有绘图元素」「绘图元素是否存在/重复」「机型是否
+    存在」「多机型映射是否给全」——那些判据归写者（mup_synthesis_import 的
+    PRECONDITION / 集合校验）。所以这里只发**告警不拦链**：库内可能早就有同配置的
+    绘图，编排器不能替写者下结论。
+
+    归属口径：
+      · mapping 行的站点 = site 列或工作簿唯一站点；解析不出站点（多站点且未填 site）
+        的行整行跳过——不猜归属，免得把 A 站的绘图行算到 B 站头上。
+      · no-link=true 的行是「这次不把绘图挂进配置元素」的显式声明，不算承载绘图。
+      · 配置名 = 单元格原值 trim；空 = 写者默认配置（CaseElementConfiguration）。
+    """
+    mapping_by_site: dict[str, list[tuple[Any, str]]] = {}
+    for row in tables.get("mapping", []) or []:
+        if row.get("no-link"):
+            continue
+        site = str(row.get("site") or default_site or "").strip()
+        if not site:
+            continue
+        mapping_by_site.setdefault(site, []).append(
+            (row.get("_row", "?"), _effective_config_name(row.get("config-name"))))
+
+    for row in tables.get("synthesis", []) or []:
+        if not row.get("seed"):
+            continue
+        site = str(row.get("site") or default_site or "").strip()
+        if not site:
+            continue
+        config = _effective_config_name(row.get("configuration"))
+        where = "synthesis 第 {} 行".format(row.get("_row", "?"))
+        site_mapping = mapping_by_site.get(site) or []
+        if not site_mapping:
+            # 只有显式要算绘图尾流时才提醒：留空/0 时不发噪声（写者自会按开关走）。
+            if row.get("wake-mapping-computation") == 1:
+                warnings.append(
+                    "{}（站点 {}，配置 {}）：本工作簿没有该站点的 mapping 绘图行，"
+                    "但 wake-mapping-computation=1——若所选配置库内也没有绘图元素，"
+                    "写者会以 PRECONDITION 停链；请补 mapping 行，或确认库内该配置"
+                    "已有绘图".format(where, site, config))
+            continue
+        if any(mapping_config == config for _row_no, mapping_config in site_mapping):
+            continue
+        warnings.append(
+            "{}（站点 {}，配置 {}）与 mapping 行的配置对不上（mapping 行 {}）——"
+            "绘图不会进入本综合元素快照；若所选配置在库内另已有绘图可忽略本告警，"
+            "否则写者会在配置无绘图时 fail-closed".format(
+                where, site, config,
+                "、".join("第 {} 行（配置 {}）".format(row_no, mapping_config)
+                          for row_no, mapping_config in site_mapping)))
+
+
 def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                     query_rows: Optional[Callable] = None,
                     db: Optional[str] = None,
@@ -1873,7 +1951,7 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             errors.append("{} 非 seed 行必须给 clone-from（克隆通道）".format(where))
         if not row.get("seed"):
             # 结构性判据（2026-11-13 P2-2，owner 是编排器持有的 seed 列）：克隆行填了
-            # 5 个每塔映射列之一时写者必 INPUT 拒，这里提前到 validate 阶段报行号。
+            # 6 个 seed-only 映射列之一时写者必 INPUT 拒，这里提前到 validate 阶段报行号。
             # 只判「列归属」，不复制写者的重复/存在性/高度校验。错误语义沿用
             # mup_folder_scan 的 INVALID_METADATA（值存在但对该行种属无效），
             # 不是 MISSING_METADATA（那指必填值缺失）。
@@ -1908,6 +1986,10 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                 and not (row.get("case") or row.get("site") or default_site):
             errors.append("{} 设置了 wait-cfd-timeout-min 但目标 Case 无法确定："
                           "case/site 都为空且 site sheet 不是恰好一个站点".format(where))
+
+    # 2026-11-24（W12 综合绘图默认机型）：跨 sheet 静态提示——本工作簿的 mapping
+    # 绘图行是否落在本行所选配置名下。只提示（库内可能已有绘图），判据归写者。
+    _synthesis_mapping_config_warnings(tables, default_site, warnings)
 
     # --- 综合作用域的两张 sheet（2026-11-10） -------------------------------------
     # 规则/参数语义（模式与 power_value 的搭配、Between 要 value_max、GeoJSON 的 Polygon
@@ -2523,6 +2605,10 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             where = "synthesis 第 {} 行".format(row.get("_row", "?"))
             _flag_map(argv, "element-type", row.get("element-types"),
                       where, "element-types")
+            # 2026-11-24（W12 综合绘图默认机型）：列名复数 → 写者 flag 单数可重复。
+            # 与 element-types 同一口径：编排器只做空项 fail-closed 与顺序搬运。
+            _flag_map(argv, "mapping-type", row.get("mapping-types"),
+                      where, "mapping-types")
             for column in ("element-climatology", "element-height",
                            "element-use-turbulence"):
                 _flag_map(argv, column, row.get(column), where, column)

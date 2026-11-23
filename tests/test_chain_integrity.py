@@ -86,6 +86,19 @@ class TestSampleWorkbookHeaders(unittest.TestCase):
             self.assertEqual(set(known) - set(headers) - exempt, set(),
                              "{} 表头落后于 schema".format(sheet))
 
+    def test_sample_synthesis_lacks_seed_only_columns(self):
+        """样例 xlsx 保留原形状：6 个 seed-only 映射列（含 2026-11-24 的 mapping-types）
+        都不在表头里，靠 `SEED_ONLY_MAPPING_COLUMNS` 豁免对齐而不是静默放宽成子集。"""
+        self.assertIn("mapping-types", eb.SEED_ONLY_MAPPING_COLUMNS)
+        book = openpyxl.load_workbook(SAMPLE, read_only=True, data_only=True)
+        try:
+            headers = [eb._norm_header(cell) for cell in
+                       next(book["synthesis"].iter_rows(values_only=True))]
+        finally:
+            book.close()
+        for column in eb.SEED_ONLY_MAPPING_COLUMNS:
+            self.assertNotIn(column, headers, column)
+
     def test_sample_synthesis_carries_new_wiring_columns_empty(self):
         """P1-5/P1-4 的 4 列已进样例表头且值留空 → argv 不含对应 flag（payload 不变）。"""
         book = openpyxl.load_workbook(SAMPLE, read_only=True, data_only=True)

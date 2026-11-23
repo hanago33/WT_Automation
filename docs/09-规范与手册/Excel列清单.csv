@@ -213,6 +213,7 @@ synthesis,57,weighting-zone-elements,str,,,"划入该信任系数组的元素，
 synthesis,58,allow-no-cfd-result,bool,,,豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合做占位才用；结果登记探针读不到仍 fail-closed
 synthesis,59,wait-cfd-timeout-min,float,,,apply 时在跑本步前等待该 Case 的 CFD 全部算完，最长 N 分钟（留空=不等，沿用写者 9 族门禁）；超时/失败/取消均停链并给出逐对象状态
 synthesis,60,wait-cfd-poll-seconds,int,,,等待 CFD 的轮询间隔秒（默认 30，最小 1；只读 SELECT）
+synthesis,61,mapping-types,str,,,每绘图元素挂哪个默认机型，格式 绘图=机型;绘图=机型（如 Mapping(1)=WT_A）；仅 --seed 生效；单机型配置可留空由写者自动挂，多机型未给全写者 fail-closed
 curtailment,1,analysis,str,Y,,目标综合名/序号/Id（写者按 WRAAnalysis.Name 解析）；同名的连续行=同一份规则集
 curtailment,2,bind,str,,,组级默认绑定：机型名或 all；留空=all（同综合多行共享这一份 bind_elements，组内不一致则强拒；逐规则覆盖用 rule-bind）
 curtailment,3,rule-bind,str,,,规则级绑定（P1-1）：机型名或 all，只作用于本行这条规则；留空=继承组级 bind。同组不同规则可以各绑各的机型
