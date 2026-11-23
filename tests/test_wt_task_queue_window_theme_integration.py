@@ -125,7 +125,7 @@ class TestLauncherSimpleToolbarPhase1(unittest.TestCase):
         app._on_simple_remote_mode_changed()
 
         # 本地模式断言
-        self.assertEqual(app.btn_simple_run.cget("text"), "▶ 运行所选板块")
+        self.assertEqual(app.btn_simple_run.cget("text"), "▶ 执行所选环节")
         self.assertEqual(app.btn_simple_run.cget("bg"), "#059669")
         self.assertFalse(bool(app.btn_simple_submit_remote.winfo_ismapped()))
 
@@ -137,7 +137,7 @@ class TestLauncherSimpleToolbarPhase1(unittest.TestCase):
 
         # 再次切回本地模式
         app.simple_remote_var.set(False)
-        self.assertEqual(app.btn_simple_run.cget("text"), "▶ 运行所选板块")
+        self.assertEqual(app.btn_simple_run.cget("text"), "▶ 执行所选环节")
         self.assertEqual(app.btn_simple_run.cget("bg"), "#059669")
         self.assertFalse(bool(app.btn_simple_submit_remote.winfo_ismapped()))
 

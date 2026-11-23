@@ -96,7 +96,7 @@ def _datalayer_button_blocks(src):
     """抽出数据层按钮板块：[{key, start, end, commands}]，按源码顺序。
 
     板块 = `if key == "x":` 行 + 其后直到第一个回到同缩进（或更浅）的非空行。只保留块内
-    同时出现 create_flat_button 与「数据层录入」的板块：源码里另有两处 `if key == "cfd":`
+    同时出现 create_flat_button 与「数据层」的板块：源码里另有两处 `if key == "cfd":`
     属于别的逻辑，用这个条件天然排除，不必把断言绑到某个函数名上。
     """
     lines = src.splitlines(keepends=True)
@@ -879,8 +879,8 @@ class TestLauncherWiring(unittest.TestCase):
 
     def test_button_labels_and_interfaces_imported(self):
         # 元素/绘图两个按钮共用 element 板块，靠文案区分；四个接口都要在总控台可导入。
-        self.assertIn('text="⚡ 元素数据层"', self.src)
-        self.assertIn('text="⚡ 绘图数据层"', self.src)
+        self.assertIn('text="⚡ 元素数据层写入"', self.src)
+        self.assertIn('text="⚡ 绘图数据层写入"', self.src)
         for name in ("mup_element_import", "mup_mapping_import",
                      "mup_cfd_import", "mup_synthesis_import"):
             self.assertIn("import {}".format(name), self.src)

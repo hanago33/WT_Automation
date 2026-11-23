@@ -115,8 +115,8 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
                 if isinstance(child, self.tk.Label)
             ]
             self.assertTrue(
-                any("数据层接口" in t for t in header_texts),
-                "板块 {} 的数据层区未找到「数据层接口」标签，实际内容: {}".format(key, header_texts),
+                any("数据层写入" in t for t in header_texts),
+                "板块 {} 的数据层区未找到「数据层写入」标签，实际内容: {}".format(key, header_texts),
             )
             # 校验包含作用域说明（例如包含 副本库 或 拒绝生产）
             self.assertTrue(
@@ -127,16 +127,16 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
     def test_button_counts_and_texts_and_tones(self):
         """2. 按钮文案与 tone 符合规范（元素 2 个、导出 1 个离线导出，通用 1 个，共 9 个）。"""
         expected_spec = {
-            "terrain": [("⚡ 数据层录入", "primary")],
-            "project": [("⚡ 数据层录入", "primary")],
-            "weather": [("⚡ 数据层录入", "primary")],
-            "turbine": [("⚡ 数据层录入", "primary")],
+            "terrain": [("⚡ 数据层写入", "primary")],
+            "project": [("⚡ 数据层写入", "primary")],
+            "weather": [("⚡ 数据层写入", "primary")],
+            "turbine": [("⚡ 数据层写入", "primary")],
             "element": [
-                ("⚡ 元素数据层", "primary"),
-                ("⚡ 绘图数据层", "secondary"),
+                ("⚡ 元素数据层写入", "primary"),
+                ("⚡ 绘图数据层写入", "secondary"),
             ],
-            "cfd": [("⚡ 数据层录入", "primary")],
-            "comprehensive": [("⚡ 数据层录入", "primary")],
+            "cfd": [("⚡ 数据层写入", "primary")],
+            "comprehensive": [("⚡ 数据层写入", "primary")],
             "export_result": [("⚡ 离线导出", "primary")],
         }
 
@@ -378,7 +378,7 @@ class TestCopyDbDefaultAndProbe(unittest.TestCase):
                 patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=0):
             self.assertFalse(app._copy_db_prepare("t", "MUPLocalDb_empty_verify"))
         self.assertEqual(seen[0][0], "showerror")
-        self.assertIn("空壳", seen[0][1])
+        self.assertIn("空结构副本库", seen[0][1])
         self.assertIn("MUPUserObject", seen[0][1])
         self.assertIn("换一个副本库名", seen[0][1])
 

@@ -682,7 +682,7 @@ DEFAULT_PROJECT_PARAMS = {
     # 综合计算设置：海拔/空气密度依项目而定，人工确认（海拔预留 0，空气密度按需人工填）
     "elevation": "0",
     "airDensity": "1.220",
-    # 风机类型（板块4 新建风机类型）：人工定义
+    # 风机类型（环节4 新建风机类型）：人工定义
     "turbineType": "",
     # 空间计算域与绘图范围（若选择项目文件夹，将根据测风塔与机位坐标自动计算并填入，亦支持人工直接编辑）
     "domainCenterX": "",
@@ -2976,7 +2976,7 @@ class LauncherApp:
         simple_enabled = launcher_state.get("simpleModeEnabled", {})
         if isinstance(simple_enabled, dict):
             self.simple_mode_enabled.update(simple_enabled)
-        # 板块绑定契约（P0-A1）：state 里没有绑定时用 chain_manifest 的默认流程，
+        # 环节绑定契约（P0-A1）：state 里没有绑定时用 chain_manifest 的默认流程，
         # 有绑定但文件/流程包/占位符不匹配时启动即 fail-closed。
         self.chain_manifest, self._chain_manifest_error = mup_input_contract.load_chain_manifest(BASE_DIR)
         self._chain_manifest_problems = []
@@ -3019,7 +3019,7 @@ class LauncherApp:
         self._simple_gate_cancel = False
         self._simple_remote_outcomes = {}
         self._simple_remote_total = 0
-        # 市场项目工作文件夹（自动解析键入值，仅在选择后对 Simple 板块运行生效；未指定不影响现有流程）
+        # 市场项目工作文件夹（自动解析键入值，仅在选择后对 Simple 环节运行生效；未指定不影响现有流程）
         self.project_work_dir = str(launcher_state.get("projectWorkDir") or "").strip()
         self.project_params = launcher_state.get("projectParams") or {}
         if not isinstance(self.project_params, dict):
@@ -3051,8 +3051,8 @@ class LauncherApp:
                 self.parsed_diag = {"error": str(exc)}
             if self.parsed_project_info is None and self.parsed_diag is None:
                 self.parsed_diag = wt_project_workdir_parser.diagnose_project_work_dir(self.project_work_dir)
-        # 顶层模式：wizard=开始建站（默认）、simple=分步操作、advanced=专家界面。
-        # 2026-11-23 改版：老的“simple”用户一次性迁到“开始建站”，之后完全尊重用户选择。
+        # 顶层模式：wizard=全链构建（默认）、simple=分步执行、advanced=专家模式。
+        # 2026-11-23 改版：老的“simple”用户一次性迁到“全链构建”，之后完全尊重用户选择。
         saved_mode = str(launcher_state.get("uiMode") or "").strip().lower()
         if saved_mode == "advanced":
             self._initial_ui_mode = "advanced"
@@ -3121,7 +3121,7 @@ class LauncherApp:
         self.run_report_step_items = []
         self._refresh_run_report_view()
         self._refresh_flow_steps()
-        # 启动即校验板块绑定（A1）：绑错文件/流程包/占位符不匹配 → 日志报错并阻止运行。
+        # 启动即校验环节绑定（A1）：绑错文件/流程包/占位符不匹配 → 日志报错并阻止运行。
         self._chain_validate(log=True)
         if self.ui_mode_var.get() == "wizard":
             # 进主循环后再刷新，避免启动时同步解析项目/查库拖慢首屏
@@ -3168,7 +3168,7 @@ class LauncherApp:
 
         self.btn_wizard_mode = tk.Button(
             mode_frame,
-            text="🚀 开始建站",
+            text="🚀 全链构建",
             font=("Microsoft YaHei UI", 10, "bold"),
             command=lambda: self._switch_ui_mode("wizard"),
             relief=tk.FLAT,
@@ -3181,7 +3181,7 @@ class LauncherApp:
 
         self.btn_simple_mode = tk.Button(
             mode_frame,
-            text="🧩 分步操作",
+            text="🧩 分步执行",
             font=("Microsoft YaHei UI", 10, "bold"),
             command=lambda: self._switch_ui_mode("simple"),
             relief=tk.FLAT,
@@ -3194,7 +3194,7 @@ class LauncherApp:
 
         self.btn_advanced_mode = tk.Button(
             mode_frame,
-            text="⚙ 高级",
+            text="⚙ 专家模式",
             font=("Microsoft YaHei UI", 10, "bold"),
             command=lambda: self._switch_ui_mode("advanced"),
             relief=tk.FLAT,
@@ -3206,18 +3206,22 @@ class LauncherApp:
         self.btn_advanced_mode.pack(side=tk.LEFT)
         self._update_mode_button_styles()
 
+        # ── 跨模式共享上下文条：三种模式共用同一个项目文件夹与目标副本库 ──
+        # 只读展示向导里的值（数据库不新增第二个可编辑源），避免切模式后上下文丢失。
+        self._build_shared_context_bar(container)
+
         # ── 模式内容主容器（使用 grid 空间复用，避免 pack_forget 造成全量重排与黑闪） ──
         self.content_box = tk.Frame(container, bg=self.theme["bg"])
         self.content_box.pack(fill=tk.BOTH, expand=True, pady=(12, 0))
         self.content_box.grid_rowconfigure(0, weight=1)
         self.content_box.grid_columnconfigure(0, weight=1)
 
-        # ── 开始建站（默认）内容区：面向现场人员的三步向导 ──
+        # ── 全链构建（默认）内容区：面向现场人员的三步向导 ──
         self.wizard_frame = tk.Frame(self.content_box, bg=self.theme["bg"])
         self.wizard_frame.grid(row=0, column=0, sticky="nsew")
         self._build_wizard_panel(self.wizard_frame)
 
-        # ── Simple/分步操作内容区 ──
+        # ── Simple/分步执行内容区 ──
         self.simple_frame = tk.Frame(self.content_box, bg=self.theme["bg"])
         self.simple_frame.grid(row=0, column=0, sticky="nsew")
         self._build_simple_panel(self.simple_frame)
@@ -3289,6 +3293,69 @@ class LauncherApp:
                 fg=active_fg if mode == key else inactive_fg,
             )
 
+    def _build_shared_context_bar(self, parent):
+        """三种模式共用的只读上下文条：项目文件夹 / 目标副本库 / 当前模式说明。"""
+        theme = self.theme
+        bar = tk.Frame(
+            parent, bg=theme["panel_soft"], padx=14, pady=6,
+            highlightthickness=1, highlightbackground=theme["border"],
+        )
+        bar.pack(fill=tk.X, pady=(10, 0))
+        self.ctx_workdir_var = tk.StringVar(value="项目文件夹：未选择")
+        self.ctx_db_var = tk.StringVar(value="目标副本库：未选择")
+        self.ctx_mode_var = tk.StringVar(value="")
+
+        tk.Label(
+            bar, textvariable=self.ctx_workdir_var, bg=theme["panel_soft"],
+            fg=theme["text"], font=("Microsoft YaHei UI", 9), anchor="w",
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            bar, text="选择…", command=self._simple_select_work_dir,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=8, pady=2, cursor="hand2", font=("Microsoft YaHei UI", 8),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.LEFT, padx=(6, 14))
+        tk.Label(
+            bar, textvariable=self.ctx_db_var, bg=theme["panel_soft"],
+            fg=theme["text"], font=("Microsoft YaHei UI", 9), anchor="w",
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            bar, text="去全链构建 →", command=lambda: self._switch_ui_mode("wizard"),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=9, pady=2, cursor="hand2", font=("Microsoft YaHei UI", 8),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.LEFT, padx=(6, 14))
+        tk.Label(
+            bar, textvariable=self.ctx_mode_var, bg=theme["panel_soft"],
+            fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="e",
+        ).pack(side=tk.RIGHT)
+        self._ctx_sync()
+
+    def _ctx_sync(self):
+        """把共享上下文刷新到上下文条；控件不存在时静默（单测直接建面板）。"""
+        try:
+            work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+            if hasattr(self, "ctx_workdir_var"):
+                self.ctx_workdir_var.set(
+                    "📁 项目文件夹：{}".format(work_dir or "未选择"))
+            db_var = getattr(self, "wizard_db_var", None)
+            db = str(db_var.get() or "").strip() if db_var is not None else ""
+            if hasattr(self, "ctx_db_var"):
+                self.ctx_db_var.set("🗄 目标副本库：{}".format(db or "未选择"))
+        except Exception:  # noqa: BLE001 —— 展示面不阻断业务
+            pass
+
+    def _update_mode_hint(self, mode):
+        hints = {
+            "wizard": "全链构建：一次执行全部环节（直接写副本库，不操作 MUP 界面）",
+            "simple": "分步执行：按环节运行 GUI 流程；⚡ 单步写入仅用于修复与验证",
+            "advanced": "专家模式：原生流程运行界面（逐流程调试与排障）",
+        }
+        try:
+            self.ctx_mode_var.set(hints.get(mode, ""))
+        except Exception:  # noqa: BLE001
+            pass
+
     def _show_ui_mode(self, mode):
         """只显示指定顶层模式；另外两个 grid_remove（保留布局与状态）。"""
         if mode not in ("wizard", "simple", "advanced"):
@@ -3304,8 +3371,10 @@ class LauncherApp:
                 frame.grid()
             else:
                 frame.grid_remove()
+        self._update_mode_hint(mode)
+        self._ctx_sync()
 
-    def _switch_ui_mode(self, mode):
+    def _switch_ui_mode(self, mode, focus_section=None):
         if mode not in ("wizard", "simple", "advanced"):
             return
         self.ui_mode_var.set(mode)
@@ -3334,13 +3403,55 @@ class LauncherApp:
                 self.root.tk.call("tk", "busy", "forget", self.root)
             except Exception:
                 pass
+        if mode == "simple" and focus_section:
+            try:
+                self.root.after(120, lambda: self._simple_focus_section(focus_section))
+            except Exception:  # noqa: BLE001 —— 跳转失败不影响模式切换
+                pass
+
+    # 报告里的工作表键 → 分步执行卡片键（失败后“到分步执行修复”按此定位）
+    SHEET_TO_SIMPLE_SECTION = {
+        "project": "project", "site": "project",
+        "terrain": "terrain", "roughness": "terrain",
+        "weather": "weather", "turbine": "turbine",
+        "element": "element", "mapping": "element",
+        "cfd": "cfd",
+        "synthesis": "comprehensive", "curtailment": "comprehensive",
+        "large-park": "comprehensive",
+        "export-result": "export_result",
+    }
+
+    def _simple_focus_section(self, section_key):
+        """把分步执行页滚动到指定环节并短暂高亮，用于从全链构建失败处继续。"""
+        if not section_key:
+            return
+        widgets = getattr(self, "_simple_section_widgets", {}) or {}
+        entry = widgets.get(section_key)
+        canvas = getattr(self, "_simple_canvas", None)
+        scrollable = getattr(self, "_simple_scrollable", None)
+        if not entry or canvas is None or scrollable is None:
+            return
+        frame = entry.get("frame")
+        if frame is None:
+            return
+        try:
+            self.root.update_idletasks()
+            total = max(1, int(scrollable.winfo_height()))
+            fraction = max(0.0, min(0.98, float(frame.winfo_y()) / float(total)))
+            canvas.yview_moveto(fraction)
+            original = frame.cget("highlightbackground")
+            frame.config(highlightbackground=self.theme["primary"], highlightthickness=2)
+            self.root.after(
+                1600, lambda: frame.config(highlightbackground=original, highlightthickness=1))
+        except Exception:  # noqa: BLE001 —— 定位失败不影响使用
+            pass
 
     # ── Simple 模式界面 ──────────────────────────────────────────────────────
 
-    # ── Simple 模式板块执行序（列表即执行序驱动点，见 _run_simple_mode/_start_simple_queue）──
-    # 冷启动"全勾"时按下方依赖拓扑顺序执行：每个板块依赖上一步落盘/驻留于 MUP 库的产物，
+    # ── Simple 模式环节执行序（列表即执行序驱动点，见 _run_simple_mode/_start_simple_queue）──
+    # 冷启动"全勾"时按下方依赖拓扑顺序执行：每个环节依赖上一步落盘/驻留于 MUP 库的产物，
     # 若前序未完成（站点未建、投影未设、元素未挂），后续标签页在界面中根本不存在，会停在错误现场。
-    # 调整某板块顺序 = 调整此列表位置；勾选由 simple_section_vars 单独控制，互不影响。
+    # 调整某环节顺序 = 调整此列表位置；勾选由 simple_section_vars 单独控制，互不影响。
     #
     #  · terrain(新建地形信息数据) 必须最先：新项目库中尚无地形对象，project 检索需要它，
     #    地形对象是后续 project/weather/turbine/element 共同的地图基座。
@@ -3379,7 +3490,7 @@ class LauncherApp:
     ]
     WIZARD_STAGE_LABELS = dict(WIZARD_STAGES)
 
-    # ── 板块绑定契约与输入闸（P0 A1/A2/A4/A5/粗糙度）──────────────────────
+    # ── 环节绑定契约与输入闸（P0 A1/A2/A4/A5/粗糙度）──────────────────────
 
     def _chain_default_flow(self, section_key):
         """manifest 声明的默认流程（state 未绑定时使用）。"""
@@ -3400,10 +3511,10 @@ class LauncherApp:
         return flows
 
     def _chain_validate(self, log=True):
-        """校验板块绑定契约；结果缓存到 self._chain_manifest_problems。"""
+        """校验环节绑定契约；结果缓存到 self._chain_manifest_problems。"""
         problems = []
         if self.chain_manifest is None:
-            problems.append(self._chain_manifest_error or "板块绑定清单不可用")
+            problems.append(self._chain_manifest_error or "环节绑定清单不可用")
         else:
             problems = mup_input_contract.validate_chain_manifest(
                 self.chain_manifest,
@@ -3414,10 +3525,10 @@ class LauncherApp:
         self._chain_manifest_problems = problems
         if log:
             for problem in problems:
-                self._append_log("板块绑定校验失败：" + problem, tag="error")
+                self._append_log("环节绑定校验失败：" + problem, tag="error")
             if problems:
                 self._simple_set_status_safe(
-                    "板块绑定校验失败（{} 项），已阻止运行".format(len(problems)), "error"
+                    "环节绑定校验失败（{} 项），已阻止运行".format(len(problems)), "error"
                 )
         return problems
 
@@ -3426,7 +3537,7 @@ class LauncherApp:
         """区分契约校验致命问题 vs 可降级问题。
 
         致命（真绑定错误，必须阻止运行）：
-          · 绑定清单不可用 / 板块未声明 / 未知板块 / 未配置流程
+          · 绑定清单不可用 / 环节未声明 / 未知环节 / 未配置流程
           · 流程文件不存在 / 非法 JSON —— 文件层面缺漏，运行必挂
         可降级（manifest 与 flow 契约不一致，多半是 flow 被还原或 manifest 待更新）：
           · flowPackageId 不匹配（"不含 flowPackages.id="）
@@ -3436,7 +3547,7 @@ class LauncherApp:
         """
         return (
             "无法读取" in problem or "不可用" in problem
-            or "未在" in problem or "未知板块" in problem
+            or "未在" in problem or "未知环节" in problem
             or "未配置流程" in problem or "文件不存在" in problem
             or "不是合法 JSON" in problem
         )
@@ -3445,7 +3556,7 @@ class LauncherApp:
         """运行/提交前拦截：致命绑定问题阻止运行（fail-closed），契约不一致仅告警。
 
         设计（2026-11-03 修订）：flow 文件可能被还原/回滚，或 chain_manifest.json 仍
-        声明旧 id/旧 runtime 键，这种情况下「板块与实际流程文件不一致」若一味硬断会让
+        声明旧 id/旧 runtime 键，这种情况下「环节与实际流程文件不一致」若一味硬断会让
         自动化无法启动。故分为两层：
           · 致命（文件/清单缺漏）→ 仍 messagebox 硬断，禁止继续；
           · 可降级（flowPackageId / runtime 键错位）→ 仅写入日志 + 状态提示，不阻断，
@@ -3459,18 +3570,18 @@ class LauncherApp:
         # 可降级问题先记录，但不断言（它们不影响文件存在性与合法性）
         if degraded:
             self._append_log(
-                "板块绑定契约警告（不阻断）：{}".format("；".join(degraded[:10])), tag="warning"
+                "环节绑定契约警告（不阻断）：{}".format("；".join(degraded[:10])), tag="warning"
             )
         if not fatal:
             # 只有契约元数据不一致，不阻断运行；校验精确性仍由 _chain_validate 保留。
             self._simple_set_status_safe(
-                "板块绑定契约存在 {} 项警告（不阻断运行）".format(len(degraded)), "warning"
+                "环节绑定契约存在 {} 项警告（不阻断运行）".format(len(degraded)), "warning"
             )
             return False
         messagebox.showerror(
-            "板块绑定校验未通过",
-            "以下板块绑定存在致命问题，已阻止运行：\n\n{}\n\n"
-            "请在对应板块重新选择正确的流程文件（或修正 chain_manifest.json）。".format(
+            "环节绑定校验未通过",
+            "以下环节绑定存在致命问题，已阻止运行：\n\n{}\n\n"
+            "请在对应环节重新选择正确的流程文件（或修正 chain_manifest.json）。".format(
                 "\n".join("· " + p for p in fatal[:10])
             ),
         )
@@ -3494,7 +3605,7 @@ class LauncherApp:
             if index_file:
                 verdict = mup_input_contract.roughness_asset_status(index_file)
                 if verdict.get("checked") and not verdict.get("found"):
-                    problems.append("板块 {}：{}".format(key, verdict.get("message")))
+                    problems.append("环节 {}：{}".format(key, verdict.get("message")))
                 elif verdict.get("message"):
                     self._append_log("粗糙度索引校验：" + verdict["message"], tag="warning")
         return problems
@@ -3515,7 +3626,7 @@ class LauncherApp:
         sibling = stem.replace("_配置导入", "") + ext
         if sibling != flow_path and os.path.isfile(sibling):
             self._append_log(
-                "板块 {} config_source=none：跳过配置导入，改用基础流程 {}".format(
+                "环节 {} config_source=none：跳过配置导入，改用基础流程 {}".format(
                     section_key, os.path.basename(sibling)
                 ),
                 tag="system",
@@ -3526,12 +3637,12 @@ class LauncherApp:
         )
         if not fallback or not os.path.isfile(fallback):
             self._append_log(
-                "板块 {} 无配置且未找到基础流程，仍按配置导入流程启动（可能失败）".format(section_key),
+                "环节 {} 无配置且未找到基础流程，仍按配置导入流程启动（可能失败）".format(section_key),
                 tag="warning",
             )
             return flow_path
         self._append_log(
-            "板块 {} config_source=none：跳过配置导入，改用基础流程 {}".format(
+            "环节 {} config_source=none：跳过配置导入，改用基础流程 {}".format(
                 section_key, os.path.basename(fallback)
             ),
             tag="system",
@@ -3598,7 +3709,7 @@ class LauncherApp:
         toolbar_top.pack(fill=tk.X, pady=(0, 6))
 
         tk.Label(
-            toolbar_top, text="📁 项目工程:", font=("Microsoft YaHei UI", 9, "bold"),
+            toolbar_top, text="📁 项目文件夹:", font=("Microsoft YaHei UI", 9, "bold"),
             bg=theme["toolbar"], fg=theme["text"],
         ).pack(side=tk.LEFT, padx=(0, 6))
 
@@ -3629,11 +3740,10 @@ class LauncherApp:
         )
         self.btn_simple_clear_workdir.pack(side=tk.LEFT, padx=(0, 4))
 
-        # ⚡ Excel 全链：读项目文件夹 → 注入工作簿 → 调 mup_excel_build 跑整链。
-        # 与「数据层录入」同一条红线（只写副本库、默认 dry-run），入口在工具条因为它
-        # 消费的是整个项目的参数，不属于某一个板块。
+        # 全链构建（高级参数）：与顶部「全链构建」同一执行体，这里保留完整参数面，
+        # 供专家核对模板/工作簿/产物目录；常规整站构建走顶部入口即可。
         self.btn_simple_excel_chain = tk.Button(
-            toolbar_top, text="⚡ Excel 全链", command=self._simple_excel_chain,
+            toolbar_top, text="⚡ 全链构建（高级参数）…", command=self._simple_excel_chain,
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
             padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
             activebackground=theme["secondary_active"],
@@ -3730,13 +3840,17 @@ class LauncherApp:
         toolbar_sep = tk.Frame(toolbar, height=1, bg=theme["border"])
         toolbar_sep.pack(fill=tk.X, pady=4)
 
-        # ── 第二行：板块运行主控台 ──
+        # ── 第二行：环节运行主控台 ──
         toolbar_bottom = tk.Frame(toolbar, bg=theme["toolbar"])
         toolbar_bottom.pack(fill=tk.X, pady=(2, 0))
 
         tk.Label(
-            toolbar_bottom, text="快捷运行", font=("Microsoft YaHei UI", 12, "bold"),
+            toolbar_bottom, text="运行控制", font=("Microsoft YaHei UI", 12, "bold"),
             bg=theme["toolbar"], fg=theme["text"],
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(
+            toolbar_bottom, text="按环节执行 GUI 流程；⚡ 单步写入仅用于修复",
+            font=("Microsoft YaHei UI", 8), bg=theme["toolbar"], fg=theme["muted"],
         ).pack(side=tk.LEFT, padx=(0, 10))
 
         tk.Button(
@@ -3757,7 +3871,7 @@ class LauncherApp:
         sep2.pack(side=tk.LEFT, fill=tk.Y, padx=10)
 
         self.btn_simple_run = tk.Button(
-            toolbar_bottom, text="▶ 运行所选板块", command=self._run_simple_mode,
+            toolbar_bottom, text="▶ 执行所选环节", command=self._run_simple_mode,
             bg="#059669", fg="white", font=("Microsoft YaHei UI", 11, "bold"),
             relief=tk.FLAT, padx=24, pady=6, cursor="hand2",
             activebackground="#047857",
@@ -3787,7 +3901,7 @@ class LauncherApp:
         self.simple_gate_db_check.pack(side=tk.LEFT, padx=(12, 0))
 
         self.btn_simple_submit_remote = tk.Button(
-            toolbar_bottom, text="提交所选板块到远程队列",
+            toolbar_bottom, text="提交所选环节到远程队列",
             command=self._submit_simple_to_remote_queue,
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
             padx=16, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
@@ -3866,13 +3980,15 @@ class LauncherApp:
 
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         h_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self._simple_canvas = canvas
+        self._simple_scrollable = scrollable
 
         # 注册进统一滚轮路由器（root 上一次绑定，按指针位置分发，
         # 不再各自 bind_all 互相覆盖；详见模块级 _WheelRouter 注释）
         _WHEEL_ROUTER.register(canvas)
         _WHEEL_ROUTER.bind_root(self.root)
 
-        # ── 板块卡片 ──
+        # ── 环节卡片 ──
         self.simple_section_vars = {}
         section_widgets = {}
         self._simple_cards = []
@@ -4019,7 +4135,7 @@ class LauncherApp:
                 return lambda: self._simple_run_one(k)
 
             wt_theme.create_flat_button(
-                btn_row, text="▶ 运行此板块", command=_make_run_one(),
+                btn_row, text="▶ 执行此环节", command=_make_run_one(),
                 tone="success", font=("Microsoft YaHei UI", 9, "bold"), padx=16, pady=4
             ).pack(side=tk.LEFT, padx=(0, 6))
             wt_theme.create_flat_button(
@@ -4049,10 +4165,10 @@ class LauncherApp:
             # 先给一条明确的折叠开关，默认不展开，避免 8 张卡片各挂一排按钮。
             dl_toggle_row = tk.Frame(card, bg=theme["card"])
             dl_toggle_row.pack(fill=tk.X, anchor="w", pady=(8, 0))
-            toggle_scope = "离线导出" if key == "export_result" else "直接写副本库"
+            toggle_scope = "离线导出" if key == "export_result" else "数据层写入 · 写副本库"
             dl_toggle = wt_theme.create_flat_button(
                 dl_toggle_row,
-                text="▸ 高级 / 单步修复（{}）".format(toggle_scope),
+                text="▸ 单步修复（{}）".format(toggle_scope),
                 command=lambda k=key: self._toggle_datalayer_section(k),
                 tone="subtle", font=("Microsoft YaHei UI", 8), padx=8, pady=3,
             )
@@ -4071,7 +4187,7 @@ class LauncherApp:
             _bind_card_hover(dl_header)
 
             tk.Label(
-                dl_header, text="数据层接口",
+                dl_header, text="数据层写入",
                 font=("Microsoft YaHei UI", 9, "bold"),
                 bg=dl_card["bg"], fg=theme["primary"],
             ).pack(side=tk.LEFT)
@@ -4106,7 +4222,7 @@ class LauncherApp:
             if key == "weather":
                 # 数据层录入：C# 服务算矩阵 + 写副本库；默认拒绝生产库。
                 btn = wt_theme.create_flat_button(
-                    dl_actions, text="⚡ 数据层录入", command=self._simple_weather_data_layer,
+                    dl_actions, text="⚡ 数据层写入", command=self._simple_weather_data_layer,
                     tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
                 )
                 btn.pack(side=tk.LEFT)
@@ -4115,7 +4231,7 @@ class LauncherApp:
             if key == "turbine":
                 # 数据层录入：.wtg 解析 + blob 重建（byte-exact）+ 12 行落库；默认拒绝生产库。
                 btn = wt_theme.create_flat_button(
-                    dl_actions, text="⚡ 数据层录入", command=self._simple_turbine_data_layer,
+                    dl_actions, text="⚡ 数据层写入", command=self._simple_turbine_data_layer,
                     tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
                 )
                 btn.pack(side=tk.LEFT)
@@ -4124,7 +4240,7 @@ class LauncherApp:
             if key == "terrain":
                 # 数据层录入：GeoTIFF 元数据 + footprint + GeoData/Files 两行落库；默认拒绝生产库。
                 btn = wt_theme.create_flat_button(
-                    dl_actions, text="⚡ 数据层录入", command=self._simple_terrain_data_layer,
+                    dl_actions, text="⚡ 数据层写入", command=self._simple_terrain_data_layer,
                     tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
                 )
                 btn.pack(side=tk.LEFT)
@@ -4134,7 +4250,7 @@ class LauncherApp:
                 # 数据层录入：新建建模站点（Sites+Cases+Configurations 三表落库）；默认拒绝生产库。
                 # 地形挂载/粗糙度挂载不在本接口范围（见方法确认框与预检的 D2/粗糙度边界）。
                 btn = wt_theme.create_flat_button(
-                    dl_actions, text="⚡ 数据层录入", command=self._simple_site_data_layer,
+                    dl_actions, text="⚡ 数据层写入", command=self._simple_site_data_layer,
                     tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
                 )
                 btn.pack(side=tk.LEFT)
@@ -4142,10 +4258,10 @@ class LauncherApp:
                 self._wrap_datalayer_button(key, btn, "_simple_site_data_layer")
             if key == "element":
                 # 数据层录入：测风点/风机/结果点元素走 mup_element_import。
-                # 绘图（Mapping）是元素模块里的一个元素类别，不是独立 tab，故同在本板块；
+                # 绘图（Mapping）是元素模块里的一个元素类别，不是独立 tab，故同在本环节；
                 # 但它是独立接口 mup_mapping_import（Quad_* 几何），所以另给一个并列按钮。
                 btn_elem = wt_theme.create_flat_button(
-                    dl_actions, text="⚡ 元素数据层", command=self._simple_element_data_layer,
+                    dl_actions, text="⚡ 元素数据层写入", command=self._simple_element_data_layer,
                     tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
                 )
                 btn_elem.pack(side=tk.LEFT, padx=(0, 6))
@@ -4153,7 +4269,7 @@ class LauncherApp:
                 self._wrap_datalayer_button(key, btn_elem, "_simple_element_data_layer")
 
                 btn_map = wt_theme.create_flat_button(
-                    dl_actions, text="⚡ 绘图数据层", command=self._simple_mapping_data_layer,
+                    dl_actions, text="⚡ 绘图数据层写入", command=self._simple_mapping_data_layer,
                     tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
                 )
                 btn_map.pack(side=tk.LEFT)
@@ -4162,7 +4278,7 @@ class LauncherApp:
             if key == "cfd":
                 # 数据层录入：只建 CFD 计算对象与参数快照，绝不触发求解器/HPC。
                 btn = wt_theme.create_flat_button(
-                    dl_actions, text="⚡ 数据层录入", command=self._simple_cfd_data_layer,
+                    dl_actions, text="⚡ 数据层写入", command=self._simple_cfd_data_layer,
                     tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
                 )
                 btn.pack(side=tk.LEFT)
@@ -4171,7 +4287,7 @@ class LauncherApp:
             if key == "comprehensive":
                 # 数据层录入：只建综合对象与 CFD 扇区引用，绝不提交计算、不写 vault 产物。
                 btn = wt_theme.create_flat_button(
-                    dl_actions, text="⚡ 数据层录入", command=self._simple_comprehensive_data_layer,
+                    dl_actions, text="⚡ 数据层写入", command=self._simple_comprehensive_data_layer,
                     tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
                 )
                 btn.pack(side=tk.LEFT)
@@ -4207,8 +4323,15 @@ class LauncherApp:
         self.simple_summary_var = tk.StringVar(value="")
         tk.Label(footer, textvariable=self.simple_summary_var, bg=theme["bg"],
                  fg=theme["muted"], font=("Microsoft YaHei UI", 9)).pack(side=tk.LEFT)
-        tk.Label(footer, text="滚轮滚动板块列表", bg=theme["bg"],
-                 fg=theme["muted"], font=("Microsoft YaHei UI", 9)).pack(side=tk.RIGHT)
+        tk.Button(
+            footer, text="整站构建 →", command=lambda: self._switch_ui_mode("wizard"),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 8, "bold"),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Label(footer, text="本页只执行所选环节；整站请用顶部「全链构建」",
+                 bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8)).pack(side=tk.RIGHT)
 
         self._simple_grid_columns = 0
         self._simple_refresh_summary()
@@ -4216,7 +4339,7 @@ class LauncherApp:
 
     # ── 开始建站向导（数据层全链）────────────────────────────────────────────
     # 设计目标（2026-11-23）：现场人员只看到“选项目文件夹 → 确认副本库 → 开始”，
-    # 不再面对 8 个板块卡片和一堆 ⚡ 单步按钮。单步入口仍在“分步操作”页，且默认折叠。
+    # 不再面对 8 个环节卡片和一堆 ⚡ 单步按钮。单步入口仍在“分步操作”页，且默认折叠。
     # 底层复用 mup_excel_build.run_chain（与「⚡ Excel 全链」同一条链、同一套守卫）。
 
     _WIZARD_STEP_RE = re.compile(r"^\[STEP\]\s+(\S+)\s+rows=(\d+)\s+(.*)$")
@@ -4314,12 +4437,12 @@ class LauncherApp:
         left = tk.Frame(top, bg=theme["bg"])
         left.pack(side=tk.LEFT, fill=tk.X, expand=True)
         tk.Label(
-            left, text="🚀 开始建站", font=("Microsoft YaHei UI", 18, "bold"),
+            left, text="🚀 全链构建", font=("Microsoft YaHei UI", 18, "bold"),
             bg=theme["bg"], fg=theme["text"],
         ).pack(anchor="w")
         tk.Label(
             left,
-            text="三步完成：选项目文件夹 → 确认副本库 → 开始。程序直接写数据库，不操作 MUP 界面。",
+            text="一次执行：项目文件夹 → 校验副本库 → 运行全部环节（直接写数据库，不操作 MUP 界面）。",
             font=("Microsoft YaHei UI", 9), bg=theme["bg"], fg=theme["muted"],
         ).pack(anchor="w", pady=(2, 0))
         right = tk.Frame(top, bg=theme["bg"])
@@ -4403,19 +4526,27 @@ class LauncherApp:
 
         # ── 3. 运行 ──
         self._wizard_step3_card, step3 = self._wizard_card(
-            outer, "3", "开始建站",
-            "一次跑完整链；需要先看演练结果时勾选“只演练”。")
+            outer, "3", "执行全链构建",
+            "一次执行完整数据链；仅需校验工作簿时勾选“试运行”。")
         row3 = tk.Frame(step3, bg=theme["card"])
         row3.pack(fill=tk.X)
         self.wizard_dry_run_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
-            row3, text="只演练，不写库（dry-run）", variable=self.wizard_dry_run_var,
+            row3, text="试运行（dry-run，不写库）", variable=self.wizard_dry_run_var,
+            bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
+            activebackground=theme["card"], activeforeground=theme["text"],
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 12))
+        self.wizard_skip_synthesis_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            row3, text="跳过综合分析（新站点无既有综合卡）",
+            variable=self.wizard_skip_synthesis_var,
             bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
             activebackground=theme["card"], activeforeground=theme["text"],
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side=tk.LEFT, padx=(0, 12))
         self.btn_wizard_start = tk.Button(
-            row3, text="🚀 开始建站（全链）", command=self._wizard_start,
+            row3, text="🚀 开始全链构建", command=self._wizard_start,
             bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=24, pady=6,
             cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
             activebackground=theme["success_hover"],
@@ -4427,6 +4558,13 @@ class LauncherApp:
             cursor="hand2", font=("Microsoft YaHei UI", 9),
             activebackground=theme["secondary_active"],
         ).pack(side=tk.LEFT, padx=(8, 0))
+        tk.Label(
+            step3,
+            text="说明：综合分析需要库里已有同 Case 的综合卡作为编号/克隆基线，"
+                 "新站点从零建时该步会 fail-closed。先完成 CFD 计算，之后再单独补建综合。",
+            bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+            anchor="w", justify="left", wraplength=980,
+        ).pack(fill=tk.X, pady=(4, 0))
         self.wizard_run_status_var = tk.StringVar(value="等待开始。")
         self.wizard_run_status_label = tk.Label(
             step3, textvariable=self.wizard_run_status_var, bg=theme["card"],
@@ -4440,7 +4578,7 @@ class LauncherApp:
         )
         self.wizard_progress.pack(fill=tk.X, pady=(6, 0))
 
-        # 进度行：13 个板块，3 列。工作簿没有的页显示“未执行”，不谎报成功。
+        # 进度行：13 个环节，3 列。工作簿没有的页显示“未执行”，不谎报成功。
         stage_wrap = tk.Frame(step3, bg=theme["panel_soft"],
                               highlightthickness=1, highlightbackground=theme["border"])
         stage_wrap.pack(fill=tk.X, pady=(8, 0))
@@ -4473,6 +4611,24 @@ class LauncherApp:
             wraplength=980,
         )
         self.wizard_result_label.pack(fill=tk.X)
+        # 结果动作行：失败时直接跳到分步执行对应环节，或打开运行日志
+        self.wizard_actions_frame = tk.Frame(
+            self.wizard_result_frame, bg=theme["success_soft"])
+        self.wizard_actions_frame.pack(fill=tk.X, pady=(7, 0))
+        self.btn_wizard_goto_fix = tk.Button(
+            self.wizard_actions_frame, text="🛠 到分步执行修复",
+            command=self._wizard_goto_fix, bg=theme["secondary"], fg=theme["text"],
+            relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["secondary_active"],
+        )
+        tk.Button(
+            self.wizard_actions_frame, text="📋 打开运行日志",
+            command=self.open_log_file, bg=theme["secondary"], fg=theme["text"],
+            relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.LEFT, padx=(6, 0))
 
         # 高级选项：默认折叠，避免主流程被参数淹没
         adv_toggle_row = tk.Frame(outer, bg=theme["bg"])
@@ -4502,11 +4658,11 @@ class LauncherApp:
         footer = tk.Frame(outer, bg=theme["bg"])
         footer.pack(fill=tk.X, pady=(6, 0))
         tk.Label(
-            footer, text="需要只补某一步，去「分步操作」；需要原界面，去「高级」。",
+            footer, text="需要只补某一环节，去「分步执行」；需要原生流程界面，去「专家模式」。",
             bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
         ).pack(side=tk.LEFT)
         tk.Button(
-            footer, text="🧩 分步操作", command=lambda: self._switch_ui_mode("simple"),
+            footer, text="🧩 分步执行", command=lambda: self._switch_ui_mode("simple"),
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=4,
             cursor="hand2", font=("Microsoft YaHei UI", 8),
             activebackground=theme["secondary_active"],
@@ -4612,6 +4768,7 @@ class LauncherApp:
             self.wizard_db_status_var.set("尚未检查。")
             self.wizard_db_status_label.config(fg=self.theme["muted"])
         self._wizard_refresh_db_list_async()
+        self._ctx_sync()
 
     def _wizard_project_summary_text(self, work_dir):
         if not work_dir or not os.path.isdir(work_dir):
@@ -4646,6 +4803,7 @@ class LauncherApp:
             self.wizard_db_status_label.config(fg=self.theme["muted"])
         except Exception:
             pass
+        self._ctx_sync()
 
     def _wizard_check_db(self):
         """后台检查目标库（SQL 可能慢/超时），回主线程更新状态。"""
@@ -4691,7 +4849,7 @@ class LauncherApp:
         if not exists:
             return {
                 "state": "missing", "exists": False, "identity_count": None,
-                "message": "副本库 {} 不存在；点「开始建站」会自动创建一份含现有数据的副本。生产库只读，不会被修改。".format(text),
+                "message": "副本库 {} 不存在；点「开始全链构建」会自动创建一份含现有数据的副本。生产库只读，不会被修改。".format(text),
             }
         count = self._copy_db_identity_count(text)
         if count is None:
@@ -4702,7 +4860,7 @@ class LauncherApp:
         if count <= 0:
             return {
                 "state": "empty", "exists": True, "identity_count": 0,
-                "message": "副本库 {} 是空壳（MUPUserObject 0 条），跑不了全链。\n"
+                "message": "副本库 {} 是空结构副本库（缺 MUP 身份行：MUPUserObject 0 条），跑不了全链。\n"
                            "请换一个库名（推荐），或删掉它后重建为含数据副本。".format(text),
             }
         return {
@@ -4711,7 +4869,7 @@ class LauncherApp:
         }
 
     def _wizard_start(self):
-        label = "开始建站"
+        label = "全链构建"
         if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
             return
         work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
@@ -4725,7 +4883,8 @@ class LauncherApp:
         if getattr(self, "_excel_chain_running", False):
             self._datalayer_dlg(
                 "showinfo", label,
-                "已有一条 Excel 全链在运行（可能来自「分步操作」），请等它结束再开始建站。")
+                "已有一条全链构建在运行（入口可能是「全链构建」或「专家模式 → 高级参数」），"
+                "请等它结束再开始。")
             return
         # SQL 检查放到后台：实例停着时一次检查可能等几十秒，不能冻住窗口
         self._wizard_preparing = True
@@ -4750,7 +4909,7 @@ class LauncherApp:
         state = health.get("state")
         if state in ("invalid", "unknown", "empty"):
             self._wizard_set_busy(False)
-            self._datalayer_dlg("showerror", "开始建站",
+            self._datalayer_dlg("showerror", "全链构建",
                                 health.get("message") or "目标库不可用。")
             return
         if state == "missing":
@@ -4760,9 +4919,9 @@ class LauncherApp:
                 "  · 生产库只做只读备份（COPY_ONLY），不会被修改；\n"
                 "  · 副本里会有生产库现有的站点/工程数据，验收时注意区分；\n"
                 "  · 首次建库可能需要几分钟。\n\n"
-                "现在创建副本并开始建站？"
+                "现在创建副本并开始全链构建？"
             ).format(db, self._copy_db_copy_source())
-            if not self._datalayer_dlg("askyesno", "开始建站", message):
+            if not self._datalayer_dlg("askyesno", "全链构建", message):
                 self._wizard_set_busy(False)
                 self._wizard_set_status("已取消建库，没有写任何东西。", "muted")
                 return
@@ -4771,13 +4930,13 @@ class LauncherApp:
         if getattr(self, "_excel_chain_running", False):
             self._wizard_set_busy(False)
             self._datalayer_dlg(
-                "showinfo", "开始建站",
-                "已有一条 Excel 全链在运行，请等它结束再开始建站。")
+                "showinfo", "全链构建",
+                "已有一条全链构建在运行，请等它结束再开始。")
             return
         self._wizard_launch_chain(db)
 
     def _wizard_create_then_start(self, db):
-        label = "开始建站"
+        label = "全链构建"
         self._wizard_preparing = True
         self._wizard_set_busy(True)
         self._wizard_set_status("正在创建副本库 {}（首次可能需要几分钟）…".format(db), "info")
@@ -4798,11 +4957,11 @@ class LauncherApp:
         if not ok:
             self._wizard_set_busy(False)
             self._wizard_set_status("创建副本库失败：{}".format(message), "danger")
-            self._datalayer_dlg("showerror", "开始建站",
+            self._datalayer_dlg("showerror", "全链构建",
                                 "创建副本库失败：\n{}".format(message))
             return
         self._append_log("副本库创建完成：{}".format(db), tag="success")
-        self._wizard_set_status("副本库已创建，正在开始建站…", "info")
+        self._wizard_set_status("副本库已创建，正在开始全链构建…", "info")
         self._wizard_launch_chain(db)
 
     def _wizard_launch_chain(self, db):
@@ -4813,7 +4972,7 @@ class LauncherApp:
         template = os.path.join(BASE_DIR, "samples", "e2e_fullchain_sample.xlsx")
         if not os.path.isfile(template):
             self._wizard_set_busy(False)
-            self._datalayer_dlg("showerror", "开始建站",
+            self._datalayer_dlg("showerror", "全链构建",
                                 "模板工作簿不存在：{}".format(template))
             return
         out_dir = str(self.wizard_out_var.get() or "").strip() or \
@@ -4830,6 +4989,7 @@ class LauncherApp:
             "vault_root": vault_root,
             "site_name": site_name if str(self.wizard_site_var.get() or "").strip() else "",
             "synthesis_name": "",
+            "skip_synthesis": bool(self.wizard_skip_synthesis_var.get()),
             "apply": not bool(self.wizard_dry_run_var.get()),
         }
         self._wizard_last_out_dir = out_dir
@@ -4837,6 +4997,8 @@ class LauncherApp:
         self._wizard_last_db = db
         self._wizard_last_site = site_name
         self._wizard_last_apply = bool(params["apply"])
+        self._wizard_last_skip_synthesis = bool(params.get("skip_synthesis"))
+        self._wizard_last_blocker = ""
         self._wizard_done_steps = 0
         self._wizard_reset_stages()
         self.wizard_result_frame.pack_forget()
@@ -4844,11 +5006,11 @@ class LauncherApp:
         self.wizard_progress.config(maximum=len(self.WIZARD_STAGES), value=0)
         # 链在后台跑，报告要等结束才有：先转圈表示“在干活”，结束再按 13 行落定
         self._wizard_set_progress_indeterminate(True)
-        mode_text = "只演练（不写库）" if not params["apply"] else "写入副本库"
+        mode_text = "试运行（不写库）" if not params["apply"] else "写入副本库"
         self._wizard_set_status(
             "正在生成工作簿并{}：{}\n站点：{}".format(mode_text, db, site_name), "info")
         started = self._excel_chain_start(
-            "开始建站", params,
+            "全链构建", params,
             on_log=self._wizard_on_log,
             on_finish=self._wizard_on_finish,
         )
@@ -4862,7 +5024,7 @@ class LauncherApp:
         try:
             self.btn_wizard_start.config(
                 state=tk.DISABLED if busy else tk.NORMAL,
-                text="建站进行中…" if busy else "🚀 开始建站（全链）",
+                text="全链构建进行中…" if busy else "🚀 开始全链构建",
                 bg=self.theme["text_disabled"] if busy else self.theme["success"],
             )
         except Exception:
@@ -4939,14 +5101,14 @@ class LauncherApp:
         rows = int(rows or 0)
         if status == "ok":
             if dry_run:
-                return "演练 · {} 行".format(rows), "info"
+                return "试运行 · {} 行".format(rows), "info"
             return "完成 · {} 行".format(rows), "success"
         if status == "failed":
             return "失败", "danger"
         if status == "skipped":
             return "跳过", "muted"
         if status == "expected-dry-run":
-            return "演练", "info"
+            return "试运行", "info"
         return status or "未执行", "muted"
 
     def _wizard_on_log(self, message, tag):
@@ -4961,9 +5123,13 @@ class LauncherApp:
             return
         if text.startswith("[OK] 工作簿已生成"):
             if self._wizard_is_dry_run():
-                self._wizard_set_status("工作簿已生成，正在按演练模式校验（不写库）…", "info")
+                self._wizard_set_status("工作簿已生成，正在按试运行模式校验（不写库）…", "info")
             else:
                 self._wizard_set_status("工作簿已生成，正在写入副本库…", "info")
+        elif text.startswith("[WARN] [预检-blocking]"):
+            # 预检在写任何行之前跑；把真正卡住的原因留给失败总结，别只显示 exit code
+            self._wizard_last_blocker = text
+            self._wizard_set_status("预检发现阻断项，正在停止…", "danger")
         elif text.startswith("[FAIL]"):
             self._wizard_last_error = text
             self._wizard_set_status(text, "danger")
@@ -4993,16 +5159,22 @@ class LauncherApp:
             self.wizard_progress.config(value=min(len(self.WIZARD_STAGES), self._wizard_done_steps))
         except Exception:
             pass
+        failed_sheet = ""
+        for step in steps:
+            if str(step.get("status") or "").lower() == "failed":
+                failed_sheet = str(step.get("sheet") or "")
+                break
+        self._wizard_last_failed_sheet = failed_sheet
         text = self._wizard_plain_summary(code, report)
         self.wizard_result_var.set(text)
         if code == 0:
             if dry_run:
                 status_text, soft, strong, strong_text, tag = (
-                    "演练完成（本次没有写库）。", self.theme["info_soft"],
+                    "试运行完成（本次没有写库）。", self.theme["info_soft"],
                     self.theme["info"], self.theme["info_text"], "info")
             else:
                 status_text, soft, strong, strong_text, tag = (
-                    "建站完成。", self.theme["success_soft"],
+                    "全链构建完成。", self.theme["success_soft"],
                     self.theme["success"], self.theme["success_text"], "success")
             self._wizard_set_status(status_text, tag)
             self.wizard_result_frame.config(bg=soft, highlightbackground=strong)
@@ -5012,11 +5184,16 @@ class LauncherApp:
                     label_widget.config(bg=soft, fg=strong_text)
                 except Exception:
                     pass
+            try:
+                self.wizard_actions_frame.config(bg=soft)
+                self.btn_wizard_goto_fix.pack_forget()
+            except Exception:
+                pass
             self.wizard_result_frame.pack(fill=tk.X, pady=(8, 0), before=self.btn_wizard_advanced.master)
-            self._append_log("开始建站完成：{}".format(text.splitlines()[0] if text else ""), tag=tag)
-            self._datalayer_dlg("showinfo", "开始建站", text)
+            self._append_log("全链构建完成：{}".format(text.splitlines()[0] if text else ""), tag=tag)
+            self._datalayer_dlg("showinfo", "全链构建", text)
         else:
-            self._wizard_set_status("建站没有完成。", "danger")
+            self._wizard_set_status("全链构建没有完成。", "danger")
             self.wizard_result_frame.config(
                 bg=self.theme["danger_soft"],
                 highlightbackground=self.theme["danger"])
@@ -5027,9 +5204,14 @@ class LauncherApp:
                                         fg=self.theme["danger_text"])
                 except Exception:
                     pass
+            try:
+                self.wizard_actions_frame.config(bg=self.theme["danger_soft"])
+                self.btn_wizard_goto_fix.pack(side=tk.LEFT, padx=(0, 6))
+            except Exception:
+                pass
             self.wizard_result_frame.pack(fill=tk.X, pady=(8, 0), before=self.btn_wizard_advanced.master)
-            self._append_log("开始建站失败：{}".format(self._wizard_last_error or text), tag="error")
-            self._datalayer_dlg("showerror", "开始建站", text)
+            self._append_log("全链构建失败：{}".format(self._wizard_last_error or text), tag="error")
+            self._datalayer_dlg("showerror", "全链构建", text)
 
     def _wizard_plain_summary(self, code, report):
         """退出码 + 报告 → 人话总结（不堆 exit code / manifest 路径）。
@@ -5057,14 +5239,14 @@ class LauncherApp:
         if code == 0:
             if dry_run:
                 lines = [
-                    "演练完成：本次只生成并校验了工作簿，没有写副本库，MUP 里看不到新站点。",
-                    "确认没问题后，取消勾选「只演练」再点一次「开始建站」才会真正写入。",
+                    "试运行完成：本次只生成并校验了工作簿，没有写副本库，MUP 里看不到新站点。",
+                    "确认没问题后，取消勾选「试运行」再点一次「开始全链构建」才会真正写入。",
                 ]
             else:
                 if wrote_db:
-                    lines = ["建站完成：已写入副本库 {}。".format(db or "（目标库）")]
+                    lines = ["全链构建完成：已写入副本库 {}。".format(db or "（目标库）")]
                 else:
-                    lines = ["建站完成：本次没有写数据库（工作簿里只有离线导出页或为空）。"]
+                    lines = ["全链构建完成：本次没有写数据库（工作簿里只有离线导出页或为空）。"]
                 if site_ok:
                     lines.append(
                         "站点「{}」已写入副本库。把 MUP 切到该库并重开后，"
@@ -5089,13 +5271,17 @@ class LauncherApp:
                 if details:
                     lines.append("主要产物：")
                     lines.extend(details)
+                if getattr(self, "_wizard_last_skip_synthesis", False):
+                    lines.append(
+                        "综合分析：按设置跳过（新站点没有既有综合卡）。"
+                        "先发送 CFD 计算，算完后再单独补建综合分析。")
             lines.extend([
                 "",
-                "本次完成 {} 个板块{}。".format(
+                "本次完成 {} 个环节{}。".format(
                     len(ok_steps),
-                    "，{} 个板块未执行（工作簿里没有该页或页为空）".format(len(skipped))
+                    "，{} 个环节未执行（工作簿里没有该页或页为空）".format(len(skipped))
                     if skipped else ""),
-                "每个板块的{}行数见上面的进度列表。".format(
+                "每个环节的{}行数见上面的进度列表。".format(
                     "校验" if dry_run else "写入"),
             ])
             warnings = (report or {}).get("warnings") or []
@@ -5107,7 +5293,7 @@ class LauncherApp:
             if str(step.get("status") or "").lower() == "failed":
                 failed = step
                 break
-        head_prefix = "演练没有完成（本次没有写库）" if dry_run else "建站没有完成"
+        head_prefix = "试运行没有完成（本次没有写库）" if dry_run else "全链构建没有完成"
         if failed is not None:
             sheet = str(failed.get("sheet") or "")
             label = self.WIZARD_STAGE_LABELS.get(sheet, sheet or "某一步")
@@ -5122,27 +5308,44 @@ class LauncherApp:
                 getattr(self, "_wizard_last_error", "") or
                 (report or {}).get("stopped") or "链在准备阶段停下，具体原因见运行日志")
         lines = [head]
+        blocker = str(getattr(self, "_wizard_last_blocker", "") or "").strip()
+        if blocker:
+            text_body = blocker.replace("[WARN] [预检-blocking]", "").strip()
+            first_sentence = text_body.split("。")[0].strip()
+            if first_sentence:
+                lines.append("卡住的预检项：{}。".format(first_sentence))
+            if "综合" in text_body:
+                lines.append(
+                    "这是已知边界：新站点没有既有综合卡，综合分析无法从零创建。"
+                    "可勾选「跳过综合分析」先完成其余环节，算完 CFD 后再补建。")
         summary = (report or {}).get("rollback_summary")
         if not dry_run and isinstance(summary, dict) and summary:
             if summary.get("ok"):
                 lines.append("本次已写入的内容已自动回滚，副本库回到开始前的状态。")
             else:
                 lines.append("自动回滚没有完全成功，需要人工检查副本库；详见运行日志。")
-        lines.append("修好上面的问题后，可以直接再点一次「开始建站」。")
+        lines.append("修好上面的问题后，可以直接再点一次「开始全链构建」；"
+                     "也可以点「到分步执行修复」只补失败的那个环节。")
         return "\n".join(lines)
+
+    def _wizard_goto_fix(self):
+        """失败后跳到分步执行的对应环节，带上上下文继续修。"""
+        sheet = str(getattr(self, "_wizard_last_failed_sheet", "") or "")
+        section = self.SHEET_TO_SIMPLE_SECTION.get(sheet)
+        self._switch_ui_mode("simple", focus_section=section)
 
     def _wizard_open_out_dir(self):
         path = str(getattr(self, "_wizard_last_out_dir", "") or "").strip()
         if not path or not os.path.isdir(path):
-            self._datalayer_dlg("showinfo", "开始建站", "还没有输出目录；先跑一次建站。")
+            self._datalayer_dlg("showinfo", "全链构建", "还没有输出目录；先执行一次全链构建。")
             return
         try:
             os.startfile(path)
         except Exception as exc:  # noqa: BLE001
-            self._datalayer_dlg("showerror", "开始建站", "打不开输出目录：{}".format(exc))
+            self._datalayer_dlg("showerror", "全链构建", "打不开输出目录：{}".format(exc))
 
     def _toggle_datalayer_section(self, section_key):
-        """展开/收起某板块的“高级 / 单步修复”数据层区（默认收起，不持久化）。"""
+        """展开/收起某环节的“高级 / 单步修复”数据层区（默认收起，不持久化）。"""
         widgets = getattr(self, "_simple_section_widgets", {}).get(section_key)
         if not widgets:
             return
@@ -5218,7 +5421,7 @@ class LauncherApp:
 
         button.configure(command=_on_click)
 
-    # 低频数据层入口（板块 key → (方法名, 按钮文案)）：默认折叠进「更多」，点开才显示。
+    # 低频数据层入口（环节 key → (方法名, 按钮文案)）：默认折叠进「更多」，点开才显示。
     # 收进字典而不是 if key == 分支：每张卡片的 if 链保持「一个主入口」的原样语义，
     # 主入口按钮金样（datalayer_buttons 计数与接线断言）不因加按钮而变。
     EXTRA_DATALAYER_BUTTONS = {
@@ -5247,11 +5450,11 @@ class LauncherApp:
 
         折叠交互（默认收起、不持久化，每次启动都收起）：extra_frame 创建后不 pack
         （收起态在布局里根本不存在，不是 disabled 假折叠）；点「更多 ▾」pack 到
-        dl_actions 之下并显示本板块的额外按钮，文案变「收起 ▴」，再点 pack_forget 收起。
+        dl_actions 之下并显示本环节的额外按钮，文案变「收起 ▴」，再点 pack_forget 收起。
         低频按钮不进 datalayer_buttons（主入口按钮计数金样不变），但同样包
-        _wrap_datalayer_button，让板块徽标照常反映执行状态。
+        _wrap_datalayer_button，让环节徽标照常反映执行状态。
 
-        返回 (extra_frame, more_btn)，无额外入口的板块返回 None。
+        返回 (extra_frame, more_btn)，无额外入口的环节返回 None。
         """
         extras = self.EXTRA_DATALAYER_BUTTONS.get(section_key)
         if not extras:
@@ -5466,6 +5669,7 @@ class LauncherApp:
             self.simple_workdir_label.config(text="未指定（按原配置运行）", fg=self.theme["muted"])
             self.btn_simple_params.config(state=tk.DISABLED)
             self.btn_simple_clear_workdir.config(state=tk.DISABLED)
+        self._ctx_sync()
 
     def _simple_clear_work_dir(self):
         """取消选择项目工作文件夹，回到「未指定（按原配置运行）」状态。"""
@@ -5486,7 +5690,7 @@ class LauncherApp:
         self._simple_set_status("已清除项目文件夹，恢复按原配置运行", "idle")
 
     def _open_flow_graph(self):
-        """打开流程链路可视化窗口（只读），默认示范「发送综合计算」板块。"""
+        """打开流程链路可视化窗口（只读），默认示范「发送综合计算」环节。"""
         FlowGraphWindow(self.root, BASE_DIR, default_section="comprehensive",
                         theme=self.theme)
 
@@ -5827,7 +6031,7 @@ class LauncherApp:
         if not str(getattr(self, "project_work_dir", "") or "").strip():
             messagebox.showinfo("提示", "请先选择项目工作文件夹。")
             return
-        # 按板块分组，便于辨识：(标题, 字段列表, 说明文字)
+        # 按环节分组，便于辨识：(标题, 字段列表, 说明文字)
         sections = [
             ("空间计算域与建模范围（自动推导 / 支持人工修改）", [
                 ("domainCenterX", "建模中心 X"),
@@ -5933,7 +6137,7 @@ class LauncherApp:
             bg=self.theme["bg"], fg=self.theme["text"],
         ).pack(pady=(10, 2))
         tk.Label(
-            form_wrapper, text="按业务板块卡片化排布；空间计算域自动推导并预填，支持人工直接微调后保存",
+            form_wrapper, text="按业务环节卡片化排布；空间计算域自动推导并预填，支持人工直接微调后保存",
             font=("Microsoft YaHei UI", 9), bg=self.theme["bg"], fg=self.theme["muted"],
         ).pack(pady=(0, 6))
         form = tk.Frame(form_wrapper, bg=self.theme["bg"])
@@ -7066,7 +7270,7 @@ class LauncherApp:
         """当「远程模式」状态变化时，动态更新 Simple 远程切换按钮、主运行按钮文案与主题，并消除冗余按钮。"""
         is_remote = bool(self.simple_remote_var.get())
         prev_mode = getattr(self, "_simple_remote_mode_applied", None)
-        # 远程任务在飞时不切换连接目标：中途改地址会把后续板块发到另一台机器（甚至本机）
+        # 远程任务在飞时不切换连接目标：中途改地址会把后续环节发到另一台机器（甚至本机）
         if (
             prev_mode is not None
             and prev_mode != is_remote
@@ -7116,7 +7320,7 @@ class LauncherApp:
                 )
             else:
                 self.btn_simple_run.config(
-                    text="▶ 运行所选板块",
+                    text="▶ 执行所选环节",
                     bg="#059669",
                     activebackground="#047857",
                 )
@@ -7273,7 +7477,7 @@ class LauncherApp:
                 pass
 
     def _run_simple_mode(self):
-        """运行 Simple 模式中勾选的板块（顺序执行，线程安全）。"""
+        """运行 Simple 模式中勾选的环节（顺序执行，线程安全）。"""
         selected = []
         missing = []
         for sec in self.SIMPLE_SECTIONS:
@@ -7290,15 +7494,15 @@ class LauncherApp:
             selected.append(key)
 
         if not selected:
-            hint = "请先勾选要运行的板块，并确保每个板块已设置流程文件。"
+            hint = "请先勾选要运行的环节，并确保每个环节已设置流程文件。"
             if missing:
                 hint += "\n\n未就绪：" + "、".join(missing[:5])
             messagebox.showinfo("提示", hint)
             return
         if missing:
             skip = messagebox.askyesno(
-                "部分板块未就绪",
-                "以下板块缺少流程文件，将跳过：\n- {}\n\n是否继续运行其余板块？".format("\n- ".join(missing[:8])),
+                "部分环节未就绪",
+                "以下环节缺少流程文件，将跳过：\n- {}\n\n是否继续运行其余环节？".format("\n- ".join(missing[:8])),
             )
             if not skip:
                 return
@@ -7412,7 +7616,7 @@ class LauncherApp:
         )
 
     def _validate_sections_for_remote(self, sections):
-        """提交前校验流程定义，返回问题列表 [(板块标题, 原因), ...]。"""
+        """提交前校验流程定义，返回问题列表 [(环节标题, 原因), ...]。"""
         problems = []
         for sec in sections or []:
             path = sec.get("path") or ""
@@ -7433,12 +7637,12 @@ class LauncherApp:
         return problems
 
     def _drop_invalid_sections(self, sections, problems):
-        """提示存在校验问题的板块，确认后剔除；返回剔除后的列表，None 表示用户取消。"""
+        """提示存在校验问题的环节，确认后剔除；返回剔除后的列表，None 表示用户取消。"""
         detail = "\n".join("- {}：{}".format(title, reason) for title, reason in problems[:8])
         if not messagebox.askyesno(
             "流程校验未通过",
-            "以下板块的流程定义存在问题，提交后很可能直接在服务器上失败：\n\n{}\n\n"
-            "是否跳过这些板块，仅提交其余板块？".format(detail),
+            "以下环节的流程定义存在问题，提交后很可能直接在服务器上失败：\n\n{}\n\n"
+            "是否跳过这些环节，仅提交其余环节？".format(detail),
         ):
             return None
         bad_titles = {title for title, _ in problems}
@@ -7451,12 +7655,12 @@ class LauncherApp:
         重复排队任务；每成功入队一个任务经 on_task_submitted 增量登记，使"停止排队"
         在提交进行中也能终止已提交的任务（避免孤儿任务）。
         """
-        # 板块绑定契约：绑错流程文件不允许提交（fail-closed）
+        # 环节绑定契约：绑错流程文件不允许提交（fail-closed）
         if self._chain_block_if_invalid():
             return False
         # 项目解析注入（对齐本地 Simple 运行）：应用覆盖、按塔展开、附带 runtimeConfig
         sections = self._prepare_remote_sections(sections)
-        # 为每个板块注入客户端幂等标记，防止快速重复提交或网络重试导致任务重复创建
+        # 为每个环节注入客户端幂等标记，防止快速重复提交或网络重试导致任务重复创建
         batch_prefix = "bat_{}".format(uuid.uuid4().hex[:8])
         for idx, sec in enumerate(sections or []):
             if isinstance(sec, dict) and not sec.get("clientToken"):
@@ -7484,7 +7688,7 @@ class LauncherApp:
         self.btn_simple_run.config(state=tk.DISABLED)
         self.btn_simple_submit_remote.config(state=tk.DISABLED)
         self.btn_simple_stop.config(state=tk.NORMAL)
-        self._simple_set_status("正在提交 {} 个板块到远程队列".format(len(sections)), "running")
+        self._simple_set_status("正在提交 {} 个环节到远程队列".format(len(sections)), "running")
         callback = lambda ids, results: self._simple_remote_submitted(ids, results)
 
         def on_task_submitted(task_id):
@@ -7492,7 +7696,7 @@ class LauncherApp:
                 self._simple_remote_task_ids[str(task_id)] = True
 
         if use_dialog:
-            # 弹窗可勾选板块、追加链路文件、设置"跳过内容未变化的流程"等选项
+            # 弹窗可勾选环节、追加链路文件、设置"跳过内容未变化的流程"等选项
             window.submit_simple_sections_dialog(
                 sections,
                 completed_callback=callback,
@@ -7507,7 +7711,7 @@ class LauncherApp:
         return True
 
     def _submit_simple_to_remote_queue(self):
-        """把 Simple 界面勾选且已配置流程文件的板块提交到远程任务队列。"""
+        """把 Simple 界面勾选且已配置流程文件的环节提交到远程任务队列。"""
         selected = []
         missing = []
         for sec in self.SIMPLE_SECTIONS:
@@ -7525,15 +7729,15 @@ class LauncherApp:
                 {"key": key, "title": sec["title"], "path": path}
             )
         if not selected:
-            hint = "请先勾选要提交的板块，并确保每个板块已设置流程文件。"
+            hint = "请先勾选要提交的环节，并确保每个环节已设置流程文件。"
             if missing:
                 hint += "\n\n未配置：" + "、".join(missing[:5])
             messagebox.showinfo("提示", hint)
             return
         if missing:
             skip = messagebox.askyesno(
-                "部分板块未配置",
-                "以下板块缺少流程文件，将跳过：\n- {}\n\n是否继续提交其余板块？".format(
+                "部分环节未配置",
+                "以下环节缺少流程文件，将跳过：\n- {}\n\n是否继续提交其余环节？".format(
                     "\n- ".join(missing[:8])
                 ),
             )
@@ -7547,9 +7751,9 @@ class LauncherApp:
             if selected is None:
                 return
         if not selected:
-            messagebox.showinfo("提示", "没有可提交的板块（校验通过的板块为空）。")
+            messagebox.showinfo("提示", "没有可提交的环节（校验通过的环节为空）。")
             return
-        # 直接提交（不弹板块勾选对话框）：Simple 界面已勾选即视为确认，
+        # 直接提交（不弹环节勾选对话框）：Simple 界面已勾选即视为确认，
         # 一次点击即提交；提交完成后会弹窗反馈并刷新队列窗口。
         self._submit_sections_to_remote(selected, use_dialog=False)
 
@@ -7582,7 +7786,7 @@ class LauncherApp:
             if sections is None:
                 return False
         if not sections:
-            messagebox.showinfo("提示", "没有可提交的板块（校验通过的板块为空）。")
+            messagebox.showinfo("提示", "没有可提交的环节（校验通过的环节为空）。")
             return False
         return self._submit_sections_to_remote(sections, use_dialog=False)
 
@@ -7614,7 +7818,7 @@ class LauncherApp:
             else:
                 failed += 1
         if not task_ids:
-            # results 为空说明是对话框取消/未选板块，属正常中止而非错误
+            # results 为空说明是对话框取消/未选环节，属正常中止而非错误
             note = "已取消提交" if not results else "远程提交失败，未获取到任务 ID"
             self._simple_finish_remote_run(note)
             return
@@ -7960,7 +8164,7 @@ class LauncherApp:
         info = self.simple_section_vars.get(section_key, {})
         path = info.get("path", "")
         if not path or not os.path.isfile(path):
-            messagebox.showinfo("提示", "该板块尚未设置可用的流程文件，请先导入流程或 Excel。")
+            messagebox.showinfo("提示", "该环节尚未设置可用的流程文件，请先导入流程或 Excel。")
             return
         self._start_simple_queue([section_key])
 
@@ -7976,7 +8180,7 @@ class LauncherApp:
         when="segment"：段间复查剩余切片，弹窗提示"已中止排队（当前段未启动）"。
 
         为什么要它（链审计断点 D6）：`_simple_wait_for_next` 只认「子进程退出码 0 +
-        报告无 failed 步」，前一个板块流程跑绿但库没写对时，要跑到 cfd 才由接口闸门
+        报告无 failed 步」，前一个环节流程跑绿但库没写对时，要跑到 cfd 才由接口闸门
         抛 exit 7，且一次只炸一个。本预检把「谁缺谁的哪个 DB 对象」一次报清。
 
         边界（诚实声明）：
@@ -8017,9 +8221,9 @@ class LauncherApp:
         self._simple_set_status("预检未通过：{} 项缺块".format(len(blocking)), "warning")
         title = "输入就绪预检未通过（段间复查）" if when == "segment" else "输入就绪预检未通过"
         lead = (
-            "以下板块的前置 DB 对象缺失，已中止排队（当前段未启动）："
+            "以下环节的前置 DB 对象缺失，已中止排队（当前段未启动）："
             if when == "segment"
-            else "以下板块的前置 DB 对象缺失，已拒绝起跑（一次报全，不跑到 CFD 才 exit 7）："
+            else "以下环节的前置 DB 对象缺失，已拒绝起跑（一次报全，不跑到 CFD 才 exit 7）："
         )
         messagebox.showerror(
             title,
@@ -8043,7 +8247,7 @@ class LauncherApp:
             return False
         self.btn_simple_run.config(state=tk.DISABLED)
         self.btn_simple_stop.config(state=tk.NORMAL)
-        self._simple_set_status("准备运行 {} 个板块".format(len(keys)), "running")
+        self._simple_set_status("准备运行 {} 个环节".format(len(keys)), "running")
         self._simple_gate_cancel = False
         self._simple_run_queue = list(keys)
         self._simple_run_index = 0
@@ -8057,7 +8261,7 @@ class LauncherApp:
 
         除清空待跑队列外，还终止正在运行的本地子进程（多塔串行队列则置停止标志并
         终止当前塔）与已提交的远程任务。按钮在进程真正退出后才恢复，避免"点了停止
-        但当前板块仍在后台运行、且按钮已置灰无法再次停止"的问题。
+        但当前环节仍在后台运行、且按钮已置灰无法再次停止"的问题。
         """
         with self._simple_remote_lock:
             task_ids = list(self._simple_remote_task_ids or [])
@@ -8077,7 +8281,7 @@ class LauncherApp:
         # 本地子进程 / 多塔当前塔：复用与"停止流程"一致的终止逻辑（terminate → kill）
         local_running = bool(self.process) and self.process.poll() is None
         if local_running or mast_active:
-            self._simple_set_status("正在停止当前板块...", "warning")
+            self._simple_set_status("正在停止当前环节...", "warning")
             threading.Thread(target=self._stop_process_worker, daemon=True).start()
             threading.Thread(target=self._simple_wait_stopped, daemon=True).start()
         else:
@@ -8118,7 +8322,7 @@ class LauncherApp:
             self._simple_set_status("已停止排队", "idle")
 
     def _simple_run_next(self):
-        """启动下一个待运行板块（由 after 在主线程中调度，线程安全）。"""
+        """启动下一个待运行环节（由 after 在主线程中调度，线程安全）。"""
         if not getattr(self, "_simple_run_queue", None):
             return
         if self._simple_run_index >= len(self._simple_run_queue):
@@ -8162,7 +8366,7 @@ class LauncherApp:
         # 写入侧进程与判据侧 gate 共用同一份「本次运行」事实。
         gate_ctx = self._simple_gate_build_context(key, flow_path)
         original_path = self._get_flow_definition_path()
-        # 板块身份：运行前输入契约（地形 CRS / 曲线 / 粗糙度 / 配置导入分支）按它取 manifest 契约。
+        # 环节身份：运行前输入契约（地形 CRS / 曲线 / 粗糙度 / 配置导入分支）按它取 manifest 契约。
         self._active_simple_section_key = key
         self.flow_definition_path_var.set(flow_path)
         # 仅当指定了项目工作文件夹时，本次运行启用自动解析注入；未指定则完全保持原逻辑
@@ -8187,7 +8391,7 @@ class LauncherApp:
         ).start()
 
     # ── Simple 段间完成门（P0-1/P0-2）────────────────────────────────────
-    # 语义：RPA 子进程退出 ≠ 计算完成。cfd/comprehensive 板块退出后必须过完成门，
+    # 语义：RPA 子进程退出 ≠ 计算完成。cfd/comprehensive 环节退出后必须过完成门，
     # 门不过（含子进程失败/报告失败步骤）→ 中止排队，绝不把下一段跑在空结果上。
     _GATE_SECTIONS = ("cfd", "comprehensive")
     _GATE_ID_DISCOVERY_SECONDS = 600.0        # 等"发送后新 logout"出现的窗口
@@ -8466,7 +8670,7 @@ class LauncherApp:
     def _simple_gate_build_context(self, key, flow_path):
         """构建完成门上下文（发送前调用；构建失败不阻塞启动，门在等待期 fail-closed）。
 
-        综合板块额外解析**产物前缀** `case_prefix`（`Cases.Id`）：真实 Vault 的综合
+        综合环节额外解析**产物前缀** `case_prefix`（`Cases.Id`）：真实 Vault 的综合
         产物叫 `{CaseGUID}_synthesis_{n}.wri/.wrp`，人类站点名只作 `site_label`
         （2026-11-02 蓝图 §5.5-b-7）。解析必须在发送前完成，否则首轮 watcher 会用错前缀。
 
@@ -8985,7 +9189,7 @@ class LauncherApp:
             （发送前拍 Id 基线、发送后取差集；基线不可得才退回等 Case 下全部）；
           · 综合：按 `_simple_resolve_expected_ns` 得到的综合号集合等待。
         综合门通过后**不做 Vault 直取**：内网客户端看不到服务器 Vault，
-        直取必然失败；只放行到下一段，导出由 export_result 板块/可访问 Vault 的环境负责。
+        直取必然失败；只放行到下一段，导出由 export_result 环节/可访问 Vault 的环境负责。
         """
         try:
             wait_mod = _compute_wait_module()
@@ -9018,7 +9222,7 @@ class LauncherApp:
             if not expected_ns:
                 return False, (
                     "库面完成门：没有可等待的综合号（来源={}）；"
-                    "若发送未建卡请检查综合板块".format(source))
+                    "若发送未建卡请检查综合环节".format(source))
             self._simple_gate_log(
                 "库面完成门：等待综合号 {}（来源={}；取消={}）".format(
                     expected_ns, source, cancelled or "-"))
@@ -9112,7 +9316,7 @@ class LauncherApp:
         if key == "comprehensive":
             self._simple_gate_log(
                 "库面完成门：跳过 Vault 直取（客户端不可见服务器 Vault）；"
-                "导出请走 export_result 板块，或把结果目录同步到本机后离线导出",
+                "导出请走 export_result 环节，或把结果目录同步到本机后离线导出",
                 "warning")
         return True, "库面完成门通过：{}（db={}）".format(frame.get("reason"), db)
 
@@ -9666,8 +9870,8 @@ class LauncherApp:
             if count <= 0:
                 self._datalayer_dlg(
                     "showerror", label,
-                    "副本库 {} 存在，但是空壳库：dbo.Identities 里 MUPUserObject 是 0 行。\n\n"
-                    "空壳库跑不了全链：MUP 每个写者都要读这行身份，缺了它每一步都会报\n"
+                    "副本库 {} 存在，但是空结构副本库：dbo.Identities 里 MUPUserObject 是 0 行。\n\n"
+                    "空结构副本库跑不了全链：MUP 每个写者都要读这行身份，缺了它每一步都会报\n"
                     "「无法确定 OwnerId: no MUPUserObject in Identities」。\n\n"
                     "请换一个副本库名（推荐），或删掉 {} 后重建为含数据的副本库。".format(db, db))
                 return False
@@ -9700,7 +9904,7 @@ class LauncherApp:
             "请选择建库方式（两个按钮在下方）：\n\n"
             "· 带现有数据（推荐）：复制生产库的表结构和现有数据。\n"
             "  MUP 写者需要的身份行也在，能跑通全链。\n\n"
-            "· 只要空结构（高级）：只有表结构，没有 MUP 身份行。\n"
+            "· 只要空结构（仅表结构，不能构建）：没有 MUP 身份行。\n"
             "  跑不了全链；本次不会创建它。"
         ).format(db, cls._copy_db_copy_source())
 
@@ -9764,7 +9968,7 @@ class LauncherApp:
             activebackground=theme["secondary_active"],
         ).pack(side=tk.RIGHT, padx=(6, 0))
         tk.Button(
-            buttons, text="只要空结构（高级，跑不了全链）",
+            buttons, text="只要空结构（仅表结构，不能构建）",
             command=lambda: messagebox.showwarning(
                 "空结构副本跑不了全链",
                 self._copy_db_schema_warning_text(db),
@@ -10097,7 +10301,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
     # ── ⚡ Excel 全链：项目文件夹 → 注入工作簿 → mup_excel_build.run_chain ─────────
     # 与「数据层录入」共享同一条红线（只写 *_verify/_test/_sandbox 副本库、默认 dry-run、
-    # 生产库一律拒），但入口放在顶部工具条：它吃的是整个项目的参数，不属于某一个板块。
+    # 生产库一律拒），但入口放在顶部工具条：它吃的是整个项目的参数，不属于某一个环节。
     # 退出码 → 用户下一步。注意 dry-run 与 apply 的产物不同：**manifest 只在 apply
     # 模式写**（dry-run 不落 manifest），所以 dry-run 失败时让用户「看 manifest」
     # 是空指向——2026-11-15 用户实测就被这条文案带到空目录。
@@ -10154,8 +10358,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return text
 
     def _simple_excel_chain(self):
-        """⚡ Excel 全链：按项目文件夹生成工作簿并跑整链（默认 dry-run）。"""
-        label = "Excel 全链"
+        """全链构建（高级参数）：按项目文件夹生成工作簿并跑整链。"""
+        label = "全链构建（高级参数）"
         try:
             import mup_excel_build  # noqa: F401
             import mup_project_excel_fill  # noqa: F401
@@ -10168,7 +10372,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if getattr(self, "_wizard_preparing", False):
             self._datalayer_dlg(
                 "showinfo", label,
-                "「开始建站」正在检查/创建副本库，请等它进入建站再启动另一条链。")
+                "「全链构建」正在检查/创建副本库，请等它进入构建再启动另一条链。")
             return
         params = self._excel_chain_ask(label)
         if not params:
@@ -10194,7 +10398,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         project_name = os.path.basename(work_dir.rstrip("\\/"))
         stamp = self._excel_chain_stamp()
         dialog = tk.Toplevel(self.root)
-        dialog.title("⚡ Excel 全链（项目文件夹 → 工作簿 → 全链）")
+        dialog.title("⚡ 全链构建（高级参数：项目文件夹 → 工作簿 → 全链）")
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.configure(bg=theme["bg"])
@@ -10209,7 +10413,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         template_var = tk.StringVar(
             value=str(_Path(__file__).resolve().parent / "samples" / "e2e_fullchain_sample.xlsx"))
         xlsx_var = tk.StringVar(value=self._excel_chain_default_xlsx(work_dir, project_name, stamp))
-        db_var = tk.StringVar(value="MUPLocalDb_verify")
+        wizard_db_var = getattr(self, "wizard_db_var", None)
+        default_db = str(wizard_db_var.get() or "").strip() if wizard_db_var is not None else ""
+        db_var = tk.StringVar(value=default_db or "MUPLocalDb_verify")
         out_var = tk.StringVar(value=self._excel_chain_default_out_dir(work_dir, stamp))
         site_var = tk.StringVar(value="")
         synth_var = tk.StringVar(value="")
@@ -10295,7 +10501,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         _field("综合名覆盖（可空）", synth_var)
 
         tk.Checkbutton(
-            form, text="apply（勾选 = 真正建站写库｜取消勾选 = 演练，只出 plan/rollback 不写库）",
+            form, text="apply（勾选 = 真正写库｜取消勾选 = 试运行，只出 plan/rollback 不写库）",
             variable=apply_var, bg=theme["bg"], fg=theme["text"],
             selectcolor=theme["card"], activebackground=theme["bg"],
             activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
@@ -10412,6 +10618,25 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         else:
             self._excel_chain_finish(label, code, manifest)
 
+    @staticmethod
+    def _drop_workbook_sheet(xlsx_path, sheet_name):
+        """从生成的工作簿里删掉一页（只用于“按设置跳过某阶段”）。返回 (是否删除, 错误)。"""
+        try:
+            import openpyxl
+            workbook = openpyxl.load_workbook(str(xlsx_path))
+            target = None
+            for name in workbook.sheetnames:
+                if str(name).strip().lower() == str(sheet_name).strip().lower():
+                    target = name
+                    break
+            if target is None:
+                return False, ""
+            del workbook[target]
+            workbook.save(str(xlsx_path))
+            return True, ""
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+
     def _excel_chain_worker(self, params, log):
         """后台执行体：模式 1 先注入工作簿，再 run_chain。返回 (退出码, manifest 路径)。"""
         from pathlib import Path as _Path
@@ -10435,8 +10660,17 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     log("[FAIL] {}".format(message), "error")
                 self._excel_chain_last_report = {}
                 return 2, ""
-            log("[OK] 工作簿已生成：{}（{} 个板块）".format(
+            log("[OK] 工作簿已生成：{}（{} 个环节）".format(
                 result.workbook_path, len(result.rows)), "success")
+            if params.get("skip_synthesis"):
+                dropped, drop_error = self._drop_workbook_sheet(xlsx, "synthesis")
+                if drop_error:
+                    log("[FAIL] 无法跳过综合分析页：{}".format(drop_error), "error")
+                    self._excel_chain_last_report = {}
+                    return 2, ""
+                if dropped:
+                    log("[WARN] 已按设置删除综合分析页：新站点没有既有综合卡，"
+                        "本次不创建综合；先算 CFD，之后再单独补建。", "warning")
         elif not xlsx.is_file():
             log("[FAIL] 工作簿不存在：{}".format(xlsx), "error")
             self._excel_chain_last_report = {}
@@ -10798,7 +11032,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         绘图不是独立 tab，是「元素」模块里的 Mapping 类别（见
         99_synthesis/2026-11-04-calibration-for-form-agents.md），所以按钮放在 element
-        板块；但它是独立接口 mup_mapping_import（Quad_* 几何），所以单独一个入口。
+        环节；但它是独立接口 mup_mapping_import（Quad_* 几何），所以单独一个入口。
 
         默认范围取项目已解析的计算域角点（与站点同投影同带号），并吸附到步长整倍数：
         跨度不是步长整数倍现在会在计划期就硬拒（exit 2），不会再「照给定角点写库、
@@ -12054,32 +12288,32 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
     def _simple_eval_section_result(self, key, ctx, exit_code, since_wall):
         """段间放行判定：进程退出码 + 运行报告失败步骤 + 完成门（fail-closed）。"""
         if exit_code is None:
-            return False, "{} 板块未启动子进程（启动被拒绝或提前返回），判定失败".format(key)
+            return False, "{} 环节未启动子进程（启动被拒绝或提前返回），判定失败".format(key)
         if exit_code != 0:
-            return False, "{} 板块进程退出码 {}，判定失败".format(key, exit_code)
+            return False, "{} 环节进程退出码 {}，判定失败".format(key, exit_code)
         failed, report_error = self._simple_report_failed_steps(since_wall)
         if report_error:
             self._simple_gate_log(
                 "段间门：无法核对运行报告失败步骤（{}），仅凭退出码/完成门判定".format(report_error),
                 "warning")
         if failed:
-            return False, "{} 板块运行报告含失败步骤：{}".format(key, "；".join(failed))
+            return False, "{} 环节运行报告含失败步骤：{}".format(key, "；".join(failed))
         return self._simple_gate_wait_section(key, ctx)
 
     def _simple_wait_for_next(self, idx, total, title, timeout=14400.0,
                               section_key=None, gate_ctx=None):
-        """等待当前板块/多塔队列完成，然后调度下一个板块（后台线程）。
+        """等待当前环节/多塔队列完成，然后调度下一个环节（后台线程）。
 
         多塔串行队列需等待队列整体完成（_mast_queue_active 置 False），而非单个塔退出，
-        否则 Simple 队列会在第一塔结束时提前推进下一个板块，与后续塔并发运行。
+        否则 Simple 队列会在第一塔结束时提前推进下一个环节，与后续塔并发运行。
         等待期间周期性回写"已等待时长"，避免长时间无提示被误判为卡死；
         timeout 用于兜底（默认 4 小时），超时则中止排队并明确提示。
 
         退出后依次做段间判定（P0-1/P0-2，全部 fail-closed）：
           1) 子进程退出码非 0 → 中止排队；
           2) 本次运行报告含 failed 步骤 → 中止排队；
-          3) cfd/comprehensive 板块跑完成门（mup_completion），门不过 → 中止排队。
-        只有全部通过才调度下一板块——不再"点完发送就当完成"。
+          3) cfd/comprehensive 环节跑完成门（mup_completion），门不过 → 中止排队。
+        只有全部通过才调度下一环节——不再"点完发送就当完成"。
         """
         deadline = time.time() + max(1.0, float(timeout))
         started = time.time()
@@ -12134,7 +12368,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             )
             return
         if not ok:
-            reason_full = "{} 未完成，已停止后续板块：{}".format(title, reason)
+            reason_full = "{} 未完成，已停止后续环节：{}".format(title, reason)
             self._simple_gate_log("❌ " + reason_full, "error")
             self._post_ui(
                 lambda r=reason_full: self._simple_abort_queue(r)
@@ -12323,7 +12557,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         running = bool(queue)
         index = int(getattr(self, "_simple_run_index", 0) or 0)
         total = len(queue)
-        # 队列刚跑完：保留一次「全部板块完成 100%」，下一批启动时清空。
+        # 队列刚跑完：保留一次「全部环节完成 100%」，下一批启动时清空。
         if not running and int(getattr(self, "_simple_last_completed", 0) or 0) > 0:
             total = int(self._simple_last_completed)
             index = total
@@ -12353,7 +12587,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
 
     def _simple_import_flow(self, section_key):
-        """为某个板块导入流程链路文件（JSON）。"""
+        """为某个环节导入流程链路文件（JSON）。"""
         path = filedialog.askopenfilename(
             title="导入流程链路文件 - {}".format(section_key),
             filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
@@ -12367,7 +12601,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._simple_save_state()
 
     def _simple_import_excel(self, section_key):
-        """为某个板块导入 Excel 流程定义，自动转换为流程文件并设为默认。"""
+        """为某个环节导入 Excel 流程定义，自动转换为流程文件并设为默认。"""
         path = filedialog.askopenfilename(
             title="导入流程 Excel - {}".format(section_key),
             filetypes=[("Excel 文件", "*.xlsx"), ("所有文件", "*.*")],
@@ -12397,10 +12631,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             messagebox.showerror("导入失败", "导入 Excel 时出错:\n{}".format(exc))
 
     def _simple_export_flow(self, section_key):
-        """导出某个板块的默认流程文件。"""
+        """导出某个环节的默认流程文件。"""
         flow_path = self.simple_section_vars.get(section_key, {}).get("path", "")
         if not flow_path:
-            messagebox.showinfo("提示", "该板块尚未设置默认流程，无法导出。")
+            messagebox.showinfo("提示", "该环节尚未设置默认流程，无法导出。")
             return
         out_path = filedialog.asksaveasfilename(
             title="导出流程 - {}".format(section_key),
@@ -12419,7 +12653,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
     def _simple_edit_flow(self, section_key):
         flow_path = self.simple_section_vars.get(section_key, {}).get("path", "")
         if not flow_path or not os.path.isfile(flow_path):
-            messagebox.showinfo("提示", "该板块尚未设置可用的流程文件，请先导入流程或 Excel。")
+            messagebox.showinfo("提示", "该环节尚未设置可用的流程文件，请先导入流程或 Excel。")
             return
         self.flow_definition_path_var.set(flow_path)
         try:
@@ -12432,7 +12666,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         info = self.simple_section_vars.get(section_key, {})
         path = info.get("path", "")
         if not path:
-            self._simple_set_status("该板块尚未配置流程", "idle")
+            self._simple_set_status("该环节尚未配置流程", "idle")
             return
         sec = next(s for s in self.SIMPLE_SECTIONS if s["key"] == section_key)
         if not messagebox.askyesno(
@@ -15269,14 +15503,14 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return None
 
     def _prepare_remote_sections(self, sections):
-        """远程提交前的板块准备：对齐本地 Simple 运行的项目解析注入。
+        """远程提交前的环节准备：对齐本地 Simple 运行的项目解析注入。
 
-        - 指定项目工作文件夹时，逐板块解析项目并应用覆盖（文本/路径前缀），写远程
+        - 指定项目工作文件夹时，逐环节解析项目并应用覆盖（文本/路径前缀），写远程
           临时流程文件（paramTable 保持相对路径——上传后由服务器 worker 按
           flow_packages 目录解析）；未指定项目文件夹时原样返回（行为与旧版一致）。
-        - 逐塔录入类流程（如新建气象数据）按 CFT 全量塔展开为多个板块任务
+        - 逐塔录入类流程（如新建气象数据）按 CFT 全量塔展开为多个环节任务
           （towerMode=single），与本地多塔串行队列语义一致；缺数据塔跳过。
-        - 每个板块附带 runtimeConfig（业务参数/塔信息），随任务提交、由服务端
+        - 每个环节附带 runtimeConfig（业务参数/塔信息），随任务提交、由服务端
           worker 启动时注入，使远程执行拿到与本地相同的项目参数。
         """
         project_work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
@@ -15295,14 +15529,14 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 )
             except Exception as exc:
                 self._append_log(
-                    "板块 {} 项目解析失败，按原流程提交：{}".format(sec.get("title"), exc),
+                    "环节 {} 项目解析失败，按原流程提交：{}".format(sec.get("title"), exc),
                     tag="warning",
                 )
                 prepared.append(sec)
         return prepared
 
     def _prepare_remote_section(self, sec, flow_path, project_work_dir, project_params):
-        """单个板块的远程准备；返回板块列表（多塔展开时多于一个）。"""
+        """单个环节的远程准备；返回环节列表（多塔展开时多于一个）。"""
         payload, _err = load_json_file(flow_path)
         payload_text = json.dumps(payload, ensure_ascii=False) if isinstance(payload, dict) else ""
         payload_rc = (payload or {}).get("runtimeConfig") if isinstance(payload, dict) else {}
@@ -15346,7 +15580,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             parsed_rc = parsed.get("runtime_config") or {}
             if isinstance(parsed_rc, dict):
                 runtime_config.update(parsed_rc)
-            # 配置导入分支（A5）+ 输入契约（A2/A4/粗糙度）：不通过则不提交该板块。
+            # 配置导入分支（A5）+ 输入契约（A2/A4/粗糙度）：不通过则不提交该环节。
             flow_path = self._config_import_fallback_flow(sec.get("key"), flow_path, runtime_config)
             if flow_path != str(sec.get("path") or ""):
                 _base_runtime = load_flow_runtime_config(flow_path)
@@ -15358,7 +15592,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             )
             if contract_problems:
                 self._append_log(
-                    "板块 {} 输入契约未通过，已从远程提交中剔除：{}".format(
+                    "环节 {} 输入契约未通过，已从远程提交中剔除：{}".format(
                         sec.get("title") or sec.get("key"), "；".join(contract_problems[:4])
                     ),
                     tag="error",
@@ -15386,9 +15620,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return [out]
 
     def _expand_remote_mast_sections(self, sec, flow_path, mast_parsed_list):
-        """逐塔录入流程的多塔展开：每塔一个板块任务（towerMode=single）。"""
+        """逐塔录入流程的多塔展开：每塔一个环节任务（towerMode=single）。"""
         out = []
-        title = str(sec.get("title") or sec.get("key") or "板块")
+        title = str(sec.get("title") or sec.get("key") or "环节")
         for idx, parsed in enumerate(mast_parsed_list, 1):
             if not parsed:
                 continue
@@ -15399,7 +15633,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             missing = rc_parsed.get("missingMastFiles") or []
             if missing:
                 self._append_log(
-                    "板块 {} 塔 {} 缺少气象数据文件({})，跳过该塔".format(
+                    "环节 {} 塔 {} 缺少气象数据文件({})，跳过该塔".format(
                         title, mast, ", ".join(missing)
                     ),
                     tag="warning",
@@ -15417,7 +15651,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             )
             if _mast_contract:
                 self._append_log(
-                    "板块 {} 塔 {} 输入契约未通过，跳过该塔：{}".format(
+                    "环节 {} 塔 {} 输入契约未通过，跳过该塔：{}".format(
                         title, mast, "；".join(_mast_contract[:4])
                     ),
                     tag="error",
@@ -15443,7 +15677,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             out.append(item)
         if not out:
             self._append_log(
-                "板块 {} 所有塔均缺数据，按原流程提交单任务兜底".format(title), tag="warning"
+                "环节 {} 所有塔均缺数据，按原流程提交单任务兜底".format(title), tag="warning"
             )
             return [sec]
         return out
@@ -15623,7 +15857,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         threading.Thread(target=_run_queue, daemon=True).start()
 
     def _launch_automation(self, extra_args, banner="========== 启动新的自动化流程 =========="):
-        # Simple 板块运行前设置的一次性注入标志：读取后立即清除，避免残留影响后续运行
+        # Simple 环节运行前设置的一次性注入标志：读取后立即清除，避免残留影响后续运行
         self._simple_run_project_inject = bool(getattr(self, "_simple_run_project_inject", False))
         if getattr(self, "_mast_queue_active", False):
             messagebox.showinfo("提示", "多塔串行队列正在运行中，请先停止或等待完成。")
@@ -15737,7 +15971,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         process_env = self._apply_model_env(os.environ.copy())
         runtime_config = load_flow_runtime_config(flow_definition_path)
         effective_flow_path = flow_definition_path
-        # ── 项目工作文件夹自动解析（仅 Simple 板块运行且指定了项目文件夹时启用，未指定不影响现有流程）──
+        # ── 项目工作文件夹自动解析（仅 Simple 环节运行且指定了项目文件夹时启用，未指定不影响现有流程）──
         if getattr(self, "_simple_run_project_inject", False):
             self._simple_run_project_inject = False
             project_work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
@@ -15810,7 +16044,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     parsed_rc = parsed.get("runtime_config", {}) or {}
                     if isinstance(parsed_rc, dict):
                         runtime_config.update(parsed_rc)
-                    # ── 板块输入契约（A2 CRS 闸 / A4 曲线 / 粗糙度 / A5 配置分支）──
+                    # ── 环节输入契约（A2 CRS 闸 / A4 曲线 / 粗糙度 / A5 配置分支）──
                     _sec_key = str(getattr(self, "_active_simple_section_key", "") or "").strip()
                     if not _sec_key:
                         _sec_key = mup_input_contract.find_section_key_for_flow(

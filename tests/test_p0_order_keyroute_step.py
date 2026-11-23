@@ -53,7 +53,7 @@ def test_section_order_is_dependency_topology():
 def test_section_order_has_explanatory_comments():
     """A) 段序四周须有中文注释说明依赖依据（防止后续被无注释重排回错乱序）。"""
     launcher_src = open(os.path.join(PROJECT_DIR, "WT_Launcher.py"), encoding="utf-8").read()
-    block_start = launcher_src.index("# ── Simple 模式板块执行序")
+    block_start = launcher_src.index("# ── Simple 模式环节执行序")
     block_end = launcher_src.index("]", block_start)
     comment_block = launcher_src[block_start:block_end]
     for kw in ("terrain", "project", "weather", "element", "cfd"):

@@ -112,7 +112,7 @@ class WizardPanelHarness(unittest.TestCase):
                 patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=0):
             health = app._wizard_db_health("MUPLocalDb_x_verify")
             self.assertEqual(health["state"], "empty")
-            self.assertIn("空壳", health["message"])
+            self.assertIn("空结构副本库", health["message"])
         with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True), \
                 patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=2):
             health = app._wizard_db_health("MUPLocalDb_x_verify")
@@ -143,12 +143,12 @@ class WizardPanelHarness(unittest.TestCase):
             "rollback_summary": None,
         }
         text = self.app._wizard_plain_summary(0, report)
-        self.assertIn("建站完成", text)
+        self.assertIn("全链构建完成", text)
         self.assertIn("MUPLocalDb_demo_verify", text)
         self.assertIn("DEMO", text)
         self.assertIn("MUP", text)
         self.assertIn("切到该库", text)
-        self.assertIn("2 个板块", text)
+        self.assertIn("2 个环节", text)
         self.assertIn("CFD 对象：1 个", text)
 
     def test_plain_summary_failure_names_step_reason_and_rollback(self):
@@ -166,7 +166,7 @@ class WizardPanelHarness(unittest.TestCase):
             "stopped": None,
         }
         text = self.app._wizard_plain_summary(3, report)
-        self.assertIn("建站没有完成", text)
+        self.assertIn("全链构建没有完成", text)
         self.assertIn("元素", text)
         self.assertIn("找不到站点 DEMO", text)
         self.assertIn("自动回滚", text)
@@ -183,7 +183,7 @@ class WizardPanelHarness(unittest.TestCase):
             "warnings": [],
         }
         text = self.app._wizard_plain_summary(0, report)
-        self.assertIn("演练完成", text)
+        self.assertIn("试运行完成", text)
         self.assertIn("没有写副本库", text)
         self.assertIn("校验行数", text)
         self.assertNotIn("已写入副本库", text)
@@ -191,7 +191,7 @@ class WizardPanelHarness(unittest.TestCase):
 
     def test_stage_text_never_marks_dry_run_ok_as_written(self):
         label, tone = WT_Launcher.LauncherApp._wizard_stage_text("ok", 5, True)
-        self.assertIn("演练", label)
+        self.assertIn("试运行", label)
         self.assertEqual(tone, "info")
         label, tone = WT_Launcher.LauncherApp._wizard_stage_text("ok", 5, False)
         self.assertIn("完成", label)
@@ -220,7 +220,7 @@ class WizardPanelHarness(unittest.TestCase):
             "warnings": [],
         }
         text = self.app._wizard_plain_summary(0, report)
-        self.assertIn("建站完成", text)
+        self.assertIn("全链构建完成", text)
         self.assertIn("不会出现新站点", text)
         self.assertNotIn("现在在 MUP 里可见", text)
 
@@ -242,6 +242,65 @@ class WizardPanelHarness(unittest.TestCase):
         self.app.project_work_dir = r"D:\项目\DEMO"
         self.app._wizard_refresh()
         self.assertEqual(self.app.wizard_db_var.get(), "MY_DB_sandbox")
+
+    def test_drop_workbook_sheet_removes_named_sheet(self):
+        import openpyxl
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "w.xlsx")
+        wb = openpyxl.Workbook()
+        wb.active.title = "site"
+        wb.create_sheet("synthesis")
+        wb.save(path)
+        dropped, error = WT_Launcher.LauncherApp._drop_workbook_sheet(path, "synthesis")
+        self.assertTrue(dropped)
+        self.assertEqual(error, "")
+        names = openpyxl.load_workbook(path).sheetnames
+        self.assertIn("site", names)
+        self.assertNotIn("synthesis", names)
+        # 没有该页时是“无需删除”，不是错误
+        self.assertEqual(
+            WT_Launcher.LauncherApp._drop_workbook_sheet(path, "synthesis"),
+            (False, ""))
+
+    def test_plain_summary_names_precheck_blocker_and_next_step(self):
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
+        self.app._wizard_last_blocker = (
+            "[WARN] [预检-blocking] 板块「新建综合计算对象（不发送计算）」的输入前置："
+            "同 Case 既有综合卡在库中查不到。已知边界：断点 D1。")
+        report = {"mode": "apply", "steps": [],
+                  "stopped": "全链预检 blocking（1 项）——见 errors/warnings 逐条边界",
+                  "warnings": [], "errors": ["x"]}
+        text = self.app._wizard_plain_summary(3, report)
+        self.assertIn("卡住的预检项", text)
+        self.assertIn("已知边界", text)
+        self.assertIn("先完成其余环节", text)
+
+    def test_plain_summary_notes_synthesis_skipped(self):
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
+        self.app._wizard_last_skip_synthesis = True
+        report = {"mode": "apply",
+                  "steps": [{"sheet": "site", "status": "ok", "rows": 1}],
+                  "warnings": []}
+        text = self.app._wizard_plain_summary(0, report)
+        self.assertIn("综合分析：按设置跳过", text)
+
+    def test_ctx_sync_shares_project_and_db(self):
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
+        self.app.ctx_workdir_var = tk.StringVar(value="")
+        self.app.ctx_db_var = tk.StringVar(value="")
+        self.app._ctx_sync()
+        self.assertIn("DEMO", self.app.ctx_workdir_var.get())
+        self.assertIn("MUPLocalDb_demo_verify", self.app.ctx_db_var.get())
+
+    def test_wizard_goto_fix_maps_sheet_to_simple_section(self):
+        self.app._wizard_last_failed_sheet = "roughness"
+        self.app._wizard_goto_fix()
+        self.app._switch_ui_mode.assert_called_once_with(
+            "simple", focus_section="terrain")
 
     def test_after_health_empty_db_never_starts(self):
         self.app._wizard_create_then_start = MagicMock()
