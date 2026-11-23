@@ -38,6 +38,7 @@ import mup_turbine_import as tb
 import mup_cfd_import as cfd
 import mup_terrain_import as tn
 import mup_synthesis_import as sy
+import mup_excel_build as eb
 
 
 DB = "MUPLocalDb_verify_shape"
@@ -110,6 +111,13 @@ def bare_user_text_columns(sql: str) -> list[str]:
         residue = _strip_parenthesized(item).strip()
         m = re.fullmatch(r"(?:\w+\.)?(\w+)", residue, re.I)
         if m and m.group(1).lower() in USER_TEXT_COLUMNS:
+            flagged.append(" ".join(item.split()))
+        # ISNULL/COALESCE(col, …) 同样是**裸文本列**（只是套了个函数壳）：
+        # 值里的 `|` 照样会把 sqlcmd 的输出行拆成多段 → 后续列全体错位。
+        # 只有经过 REPLACE(…,'|','¦') 净化通道的列项才安全（净化后不再按 `|` 分列）。
+        m2 = re.match(r"^\s*(?:ISNULL|COALESCE)\s*\(\s*(?:\w+\.)?(\w+)\s*,",
+                      item, re.I)
+        if m2 and m2.group(1).lower() in USER_TEXT_COLUMNS:
             flagged.append(" ".join(item.split()))
         # CAST/CONVERT 转回文本类型仍要过输出文本通道（P0-5 同族）：hex 通道只允许
         # CONVERT(varbinary(max), col)，其余文本类型转换里出现用户文本列也算裸列。
@@ -357,6 +365,71 @@ class TestRegisteredVerifiesSelectNoBareTextColumns(unittest.TestCase):
         for col in ("Path", "DisplayName", "Title", "FileName", "Description"):
             self.assertNotIn("SELECT %s, " % col, cap[1])
             self.assertNotIn("SELECT %s, " % col, cap[2])
+
+
+class TestGeodataCatalogSql(unittest.TestCase):
+    """资料库目录校验 SQL（W6 复审 P2-2）：Title 是用户可输文本，必须走净化通道。
+
+    旧形状 `SELECT ..., ISNULL(g.Title,''), ...` 走 sqlcmd 的 `|` 分列通道：
+    标题里的 `|` 会把一行拆成多段 → 后续列全体错位 → 目录条目解析成
+    「标题只剩前半截 + 来源列串位」。净化口径与 mup_environment_library
+    .sql_text_expr 同源（`|` → `¦`、去 CR/LF）。
+    """
+
+    TITLE = "TILE|A"
+
+    def _fake_sqlcmd(self, captured, title):
+        """模拟 sqlcmd 的 `|` 分列：净化过的 SQL 才会把 `|` 换成 `¦`。"""
+
+        def _query(db, sql, *args, **kwargs):
+            captured.append(sql)
+            value = title.replace("|", "¦") if "N'|'" in sql else title
+            return [["g-tile-a", value, "s-oro-1", ""]]
+
+        return _query
+
+    def test_catalog_sql_has_no_bare_text_column(self):
+        sql = eb._geodata_catalog_sql(eb.GEODATA_NATURE_TERRAIN)
+        self.assertEqual(bare_user_text_columns(sql), [], sql)
+        # 旧形状（裸 ISNULL(g.Title,'')）必须被检测器抓住
+        self.assertTrue(bare_user_text_columns(
+            "SELECT ISNULL(g.Title,'') FROM dbo.GeoData g;"))
+
+    def test_catalog_entry_with_pipe_in_title_keeps_whole_title(self):
+        captured: list[str] = []
+        catalog = eb.geodata_catalog(
+            self._fake_sqlcmd(captured, self.TITLE),
+            "MUPLocalDb_verify_shape", eb.GEODATA_NATURE_TERRAIN)
+        self.assertEqual(len(catalog), 1)
+        entry = catalog[0]
+        self.assertEqual(entry["id"], "g-tile-a")
+        # 标题被净化成 `¦`，但**整条标题仍是一个整体**（没被 `|` 拆列）
+        self.assertEqual(entry["title"], "TILE¦A")
+        self.assertEqual(entry["ogc_stream_id"], "s-oro-1")
+        self.assertEqual(entry["file_id"], "")
+        status, hit, count = eb.resolve_geodata_selector(catalog, "TILE¦A")
+        self.assertEqual(status, "ok")
+        self.assertEqual(count, 1)
+        self.assertEqual(hit["id"], "g-tile-a")
+        # 人工在 Excel 里写原始标题（含 `|`）也要命中同一条目录条目
+        status, hit, count = eb.resolve_geodata_selector(catalog, "TILE|A")
+        self.assertEqual(status, "ok")
+        self.assertEqual(count, 1)
+        self.assertEqual(hit["id"], "g-tile-a")
+
+    def test_unsanitized_row_shape_would_break_the_catalog(self):
+        """反证：未净化时 sqlcmd 把标题拆列 → 目录条目解析成错值。"""
+        raw = [["g-tile-a", "TILE", "A", ""]]
+        catalog = []
+        for row in raw:
+            cells = [eb._geodata_text(cell) for cell in list(row)]
+            cells += [""] * (4 - len(cells))
+            catalog.append({"id": cells[0], "title": cells[1],
+                            "ogc_stream_id": cells[2], "file_id": cells[3]})
+        self.assertEqual(catalog[0]["title"], "TILE")
+        self.assertEqual(catalog[0]["ogc_stream_id"], "A")
+        status, _hit, _count = eb.resolve_geodata_selector(catalog, "TILE¦A")
+        self.assertEqual(status, "missing")
 
 
 if __name__ == "__main__":

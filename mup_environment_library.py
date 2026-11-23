@@ -37,6 +37,7 @@ __all__ = [
     "NATURES",
     "LibraryError",
     "LibraryEntry",
+    "sql_text_expr",
     "scan_db",
     "scan_vault",
     "scan",
@@ -185,13 +186,21 @@ def _rows(db: str, sql: str) -> list[list[str]]:
     return mw._query_rows(db, sql)
 
 
-def _text_expr(column: str) -> str:
+def sql_text_expr(column: str) -> str:
     """sqlcmd 以 `|` 分列：文本列必须先净化，否则值里的 `|` 会让整行错列。
 
     只影响展示与按名匹配；按 Id 匹配不受影响。换行折成空格，避免折行被当成新行。
+
+    本函数是**全库唯一的文本列净化口径**：任何走 sqlcmd 输出通道的
+    `SELECT <用户可输文本列>` 都必须套它，否则标题里的 `|` 会把一行拆成多段、
+    后续列全体错位（W6 已在资料库目录校验 SQL 上复现）。
     """
     return ("REPLACE(REPLACE(REPLACE(ISNULL({0},N''),N'|',N'¦'),CHAR(13),N' '),"
             "CHAR(10),N' ')").format(column)
+
+
+# 旧私有名保留为别名（历史调用点与测试仍按 _text_expr 引用）。
+_text_expr = sql_text_expr
 
 
 def scan_db(db: str, nature: int) -> list[LibraryEntry]:
