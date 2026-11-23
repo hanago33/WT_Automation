@@ -430,5 +430,236 @@ class TestRegisterCli(RegisterTestBase):
         self.assertNotEqual(code, 0)
 
 
+
+class TestAdoptMode(RegisterTestBase):
+    """采用模式（--adopt-vault-file）：文件已在 vault 里 ⇒ 只登记，不复制、不删。"""
+
+    def _vault_tile(self, subdir="", name="tile1.tif"):
+        """在 vault 里造一个分幅文件（可选子目录），返回绝对路径。"""
+        rel = Path("DATAFILES") / "ROUGHNESS"
+        if subdir:
+            rel = rel / subdir
+        target = self.vault / rel / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(self.tif.read_bytes())
+        return target
+
+    def _adopt_plan(self, path=None, db=VERIFY_DB):
+        path = path or self._vault_tile()
+        with patched_db():
+            out = r.build_adopt_plan(r.RegisterSpec(file_path=path), db, self.vault)
+        self.assertTrue(out.ok, out.message)
+        return out.data["plan_obj"]
+
+    # --- 计划 ---------------------------------------------------------------
+    def test_adopt_keeps_current_vault_relative_path(self):
+        """采用模式保留文件**当前**的 vault 相对路径（含子目录）。"""
+        path = self._vault_tile(subdir="分幅组A")
+        plan = self._adopt_plan(path)
+        self.assertEqual(plan.vault_rel_path,
+                         "DATAFILES" + chr(92) + "ROUGHNESS" + chr(92)
+                         + "分幅组A" + chr(92) + "tile1.tif")
+        self.assertEqual(plan.mode, "adopt")
+        self.assertFalse(plan.copy_file)
+
+    def test_adopt_plan_fields_match_register_shape(self):
+        """两行口径与 --register-file 一致：判别值/Hash/Size/RemoteStatus/…"""
+        path = self._vault_tile()
+        plan = self._adopt_plan(path)
+        sql = plan.sql
+        self.assertEqual(sql.count("INSERT INTO"), 2)
+        self.assertIn("N'MTDFileRoughness'", sql)
+        self.assertIn("N'MTDGeoDataFile'", sql)
+        self.assertIn("0x" + plan.md5.hex().upper(), sql)
+        self.assertEqual(plan.size_bytes, path.stat().st_size)
+        self.assertIn(",0,0x", sql)          # RemoteStatus=0
+        self.assertIn("DATAFILES", sql)
+        self.assertEqual(plan.to_dict()["nature"], r.NATURE_ROUGHNESS)
+
+    def test_adopt_out_of_vault_rejected(self):
+        """越界拒绝：待采用文件不在 --vault-root 内。"""
+        outside = self.tmp / "outside.tif"
+        outside.write_bytes(self.tif.read_bytes())
+        with patched_db():
+            out = r.build_adopt_plan(r.RegisterSpec(file_path=outside), VERIFY_DB,
+                                      self.vault)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, r.ImportCode.INPUT)
+        self.assertIn("越界", out.message)
+
+    def test_adopt_missing_file_rejected(self):
+        with patched_db():
+            out = r.build_adopt_plan(
+                r.RegisterSpec(file_path=self.vault / "DATAFILES" / "ROUGHNESS" / "no.tif"),
+                VERIFY_DB, self.vault)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, r.ImportCode.INPUT)
+        self.assertIn("不存在", out.message)
+
+    def test_adopt_conflict_path_rejected(self):
+        path = self._vault_tile()
+        with patched_db(rows={"FROM dbo.Files WHERE Path": [["x"]],
+                              "FROM dbo.GeoData WHERE Title": []}):
+            out = r.build_adopt_plan(r.RegisterSpec(file_path=path), VERIFY_DB, self.vault)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, r.ImportCode.CONFLICT)
+
+    def test_adopt_conflict_title_rejected(self):
+        path = self._vault_tile()
+        with patched_db(rows={"FROM dbo.Files WHERE Path": [],
+                              "FROM dbo.GeoData WHERE Title": [["x"]]}):
+            out = r.build_adopt_plan(r.RegisterSpec(file_path=path), VERIFY_DB, self.vault)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, r.ImportCode.CONFLICT)
+
+    # --- 落地 ---------------------------------------------------------------
+    def test_adopt_never_copies_the_file(self):
+        """采用模式：apply 全程不调用 shutil.copyfile。"""
+        path = self._vault_tile()
+        plan = self._adopt_plan(path)
+        with mock.patch.object(r.shutil, "copyfile") as copier, \
+                mock.patch.object(mw, "_run_sql", return_value=(True, "", "")), \
+                mock.patch.object(mw, "_query_rows", side_effect=fake_db(_rows_ok(plan))):
+            out = r.apply_register_plan(VERIFY_DB, plan, self.vault)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual(copier.call_count, 0)
+        # 原文件字节没变
+        self.assertEqual(path.read_bytes(), self.tif.read_bytes())
+
+    def test_adopt_never_writes_file_journal(self):
+        path = self._vault_tile()
+        plan = self._adopt_plan(path)
+        with mock.patch.object(r.mup_file_journal, "as_journal") as as_journal, \
+                mock.patch.object(mw, "_run_sql", return_value=(True, "", "")), \
+                mock.patch.object(mw, "_query_rows", side_effect=fake_db(_rows_ok(plan))):
+            out = r.apply_register_plan(VERIFY_DB, plan, self.vault)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual(as_journal.call_count, 0)
+
+    def test_adopt_write_failure_keeps_original_file(self):
+        """写库失败：撤库行，**绝不**删原文件。"""
+        path = self._vault_tile()
+        plan = self._adopt_plan(path)
+        with mock.patch.object(r.shutil, "copyfile") as copier, \
+                mock.patch.object(mw, "_run_sql", return_value=(False, "", "boom")), \
+                mock.patch.object(mw, "_rollback_db", return_value={"executed": True,
+                                                                    "ok": True,
+                                                                    "stdout": "",
+                                                                    "stderr": "",
+                                                                    "skipped": ""}):
+            out = r.apply_register_plan(VERIFY_DB, plan, self.vault)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, r.ImportCode.DB_WRITE)
+        self.assertEqual(copier.call_count, 0)
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_bytes(), self.tif.read_bytes())
+
+    def test_adopt_verify_failure_keeps_original_file(self):
+        """写后校验失败：撤库行，**绝不**删原文件。"""
+        path = self._vault_tile()
+        plan = self._adopt_plan(path)
+        rows = _rows_ok(plan)
+        rows["ISNULL((SELECT DATALENGTH(Hash)"] = [
+            ["1", "1", "1", "16", "0", str(plan.size_bytes), "1", "1", "1", "1", "1"]]
+        with mock.patch.object(r.shutil, "copyfile") as copier, \
+                mock.patch.object(mw, "_run_sql", return_value=(True, "", "")), \
+                mock.patch.object(mw, "_rollback_db", return_value={"executed": True,
+                                                                    "ok": True,
+                                                                    "stdout": "",
+                                                                    "stderr": "",
+                                                                    "skipped": ""}), \
+                mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = r.apply_register_plan(VERIFY_DB, plan, self.vault)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, r.ImportCode.VERIFY)
+        self.assertEqual(copier.call_count, 0)
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_bytes(), self.tif.read_bytes())
+
+    def test_adopt_rollback_sql_only_deletes_the_two_rows(self):
+        """rollback 只删两行（库行），不含任何文件删除。"""
+        path = self._vault_tile()
+        plan = self._adopt_plan(path)
+        rb = plan.rollback_sql
+        self.assertEqual(rb.count("DELETE FROM dbo.GeoData"), 1)
+        self.assertEqual(rb.count("DELETE FROM dbo.Files"), 1)
+        self.assertEqual(rb.count("DELETE"), 2)
+        # 文件删除相关的关键字一个都不该出现
+        for token in ("unlink", "remove", "shutil", "os.remove", "DELETE_FILE"):
+            self.assertNotIn(token, rb)
+
+    def test_adopt_apply_refuses_prod_db(self):
+        plan = self._adopt_plan()
+        self.assertEqual(
+            r.apply_register_plan("MUPLocalDb", plan, self.vault).code,
+            r.ImportCode.DB_GUARD)
+        self.assertEqual(
+            r.apply_register_plan("randomdb", plan, self.vault).code,
+            r.ImportCode.DB_GUARD)
+
+    # --- 编排 / CLI ---------------------------------------------------------
+    def test_run_adopt_dry_run_keeps_vault_untouched(self):
+        path = self._vault_tile()
+        before = path.read_bytes()
+        with patched_db():
+            out = r.run_adopt(r.RegisterSpec(file_path=path), VERIFY_DB, apply=False,
+                              vault_root=self.vault, out_dir=self.tmp / "out")
+        self.assertTrue(out.ok, out.message)
+        self.assertTrue((self.tmp / "out" / "plan.json").is_file())
+        self.assertTrue((self.tmp / "out" / "apply.sql").is_file())
+        self.assertTrue((self.tmp / "out" / "rollback.sql").is_file())
+        self.assertEqual(path.read_bytes(), before)
+        # 计划里没有多出第二个文件
+        self.assertEqual(len(list((self.vault / "DATAFILES" / "ROUGHNESS").rglob("*.tif"))), 1)
+
+    def test_run_adopt_requires_vault_root(self):
+        path = self._vault_tile()
+        with patched_db():
+            out = r.run_adopt(r.RegisterSpec(file_path=path), VERIFY_DB, apply=False,
+                              vault_root=None)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, r.ImportCode.DB_GUARD)
+
+    def test_cli_adopt_dry_run(self):
+        path = self._vault_tile(subdir="组1")
+        out = self.tmp / "cli_out"
+        with patched_db():
+            code = r.main([
+                "--adopt-vault-file", str(path),
+                "--db", VERIFY_DB,
+                "--vault-root", str(self.vault),
+                "--out-dir", str(out),
+                "--json",
+            ])
+        self.assertEqual(code, 0)
+        self.assertTrue((out / "plan.json").is_file())
+        import json as _json
+        payload = _json.loads((out / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["plan"]["mode"], "adopt")
+        self.assertFalse(payload["plan"]["copy_file"])
+        self.assertIn("组1", payload["plan"]["vault_rel_path"])
+
+    def test_cli_register_and_adopt_are_mutually_exclusive(self):
+        code = r.main([
+            "--register-file", str(self.tif),
+            "--adopt-vault-file", str(self._vault_tile()),
+            "--db", VERIFY_DB,
+            "--vault-root", str(self.vault),
+        ])
+        self.assertEqual(code, 2)
+
+    def test_cli_adopt_out_of_vault_rejected(self):
+        outside = self.tmp / "outside.tif"
+        outside.write_bytes(self.tif.read_bytes())
+        with patched_db():
+            code = r.main([
+                "--adopt-vault-file", str(outside),
+                "--db", VERIFY_DB,
+                "--vault-root", str(self.vault),
+                "--out-dir", str(self.tmp / "o2"),
+            ])
+        self.assertEqual(code, 2)      # INPUT
+
+
 if __name__ == "__main__":
     unittest.main()

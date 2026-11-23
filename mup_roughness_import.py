@@ -23,6 +23,11 @@
       -> 文件原样复制进 vault 的 DATAFILES\\ROUGHNESS
       -> Files(MTDFileRoughness) 一行 + GeoData(MTDGeoDataFile, Nature=2) 一行
       -> **不做挂载**：挂载仍走既有 --geodata 通路
+  --adopt-vault-file <vault 内绝对路径>（+ --vault-root / --title / ...）
+      -> **资料库登记（采用模式）**：分幅文件**已经在** vault 里（内网形态），
+         只登记、不复制、不写 journal、失败回滚**绝不**删原文件
+      -> vault 相对路径取文件**当前**的相对路径（含子目录），不做目录归并
+      -> 文件必须 resolve 后落在 --vault-root 内（越界拒绝）
 
 挂载行形态（2026-11-05 生产库只读取证，两站点各一组，逐列还原见报告）
 --------------------------------------------------------------------
@@ -69,6 +74,9 @@
   · **登记通路**（--register-file）会写文件：只写**显式指定**的副本 vault 根，
      落点 DATAFILES\\ROUGHNESS\\<文件名>；缺 --vault-root 一律报错（绝不回退生产
     Vault），副本库配生产 vault 由 copy_vault_guard 拒绝（fail-closed）。
+  · **采用通路**（--adopt-vault-file）**一个字节都不写**：文件已在 vault 里，
+    只写库里的两行；不复制、不写文件 journal、任何失败路径都不删原文件；
+    守卫换成「待采用文件必须落在 --vault-root 内」（越界拒绝）。
   · 不启动 MUP、不触 HASP/GUI、不触发 CFD/综合/WRA 计算。
   · 单事务（XACT_ABORT）+ 回滚脚本 + 写后逐列校验；站点已有粗糙度挂载默认拒绝（fail-closed），
     --replace 才让位（让位行做快照回滚）。
@@ -78,6 +86,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 import uuid
@@ -110,6 +119,8 @@ __all__ = [
     "build_register_plan",
     "apply_register_plan",
     "run_register",
+    "build_adopt_plan",
+    "run_adopt",
     "apply_ok",
     "main",
 ]
@@ -1117,7 +1128,13 @@ class RegisterSpec:
 
 @dataclass
 class RegisterPlan:
-    """登记计划：Files 一行 + GeoData 一行（同一事务）。"""
+    """登记计划：Files 一行 + GeoData 一行（同一事务）。
+
+    `copy_file=True` = 复制模式（--register-file）：源文件在 vault 外，
+    apply 时把它复制进 vault 的 vault_rel_path；
+    `copy_file=False` = 采用模式（--adopt-vault-file）：文件**已经在** vault 里，
+    不复制、不写 journal、失败回滚**绝不**删原文件。
+    """
     spec: RegisterSpec
     file_id: str
     geodata_id: str
@@ -1133,6 +1150,11 @@ class RegisterPlan:
     source_path: Path
     sql: str = ""
     rollback_sql: str = ""
+    copy_file: bool = True
+
+    @property
+    def mode(self) -> str:
+        return "register" if self.copy_file else "adopt"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1153,6 +1175,8 @@ class RegisterPlan:
             "discriminator_geodata": DISC_GEODATA_FILE,
             "access_level": int(self.spec.access_level),
             "description": self.spec.description or "",
+            "mode": self.mode,
+            "copy_file": bool(self.copy_file),
         }
 
 
@@ -1195,14 +1219,91 @@ def _register_conflicts(db: str, title: str, rel_path: str) -> list[mw.ImportIss
 
 def build_register_plan(spec: RegisterSpec, db: str,
                         owner_id: Optional[str] = None) -> mw.ImportResult:
-    """登记计划：逐列按 IL 证据还原 Files + GeoData 两行（不写库）。"""
+    """复制登记计划：逐列按 IL 证据还原 Files + GeoData 两行（不写库）。
+
+    源文件在 vault 外 ⇒ apply 时复制进 vault 的 DATAFILES\\ROUGHNESS\\<文件名>。
+    """
+    src = Path(spec.file_path)
+    return _build_registration_plan(
+        spec, db, rel_path=f"{ROUGHNESS_REL}\\{src.name}", source_path=src,
+        copy_file=True, owner_id=owner_id)
+
+
+def build_adopt_plan(spec: RegisterSpec, db: str, vault_root: Path,
+                     owner_id: Optional[str] = None) -> mw.ImportResult:
+    """采用登记计划：文件**已经在** vault 内 → 不复制，rel 路径取当前相对路径。
+
+    与 build_register_plan 的两处差异：
+      · `vault_rel_path` = 文件相对 vault 根的当前相对路径（**含子目录**，
+        如 `DATAFILES\\ROUGHNESS\\分幅组\\tile.tif`），不再拼固定目录；
+      · `copy_file=False` ⇒ apply 不复制、不写 journal、失败回滚不删原文件。
+    Files/GeoData 两行的列值口径与复制模式**完全一致**（Hash/Size 读该文件）。
+    """
+    import mup_paths
+    raw = Path(spec.file_path)
+    resolved = Path(os.path.realpath(str(raw)))
+    root = Path(os.path.realpath(str(vault_root)))
+    if not resolved.is_file():
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               f"待采用文件不存在: {raw}")
+    # 越界拒绝：文件必须落在显式给出的 vault 根内（组件级比较，同 mup_paths.is_under）
+    if not mup_paths.is_under(resolved, root):
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"待采用文件不在 --vault-root 内（越界拒绝）: {resolved} 不在 {root} 下")
+    rel = _vault_rel_path(resolved, root)
+    if not rel:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"无法确定待采用文件相对 vault 的路径（越界拒绝）: {resolved} / {root}")
+    planned = _build_registration_plan(
+        spec, db, rel_path=rel, source_path=resolved,
+        copy_file=False, owner_id=owner_id)
+    if not planned.ok:
+        return planned
+    # 采用模式：MUP 自身的粗糙度解析路径只覆盖 DATAFILES\ROUGHNESS
+    # （MTDPath.RoughnessFolder）；登记到别处仍可写，但不告警就等于放任错登记。
+    warnings: list[str] = []
+    if not rel.startswith(ROUGHNESS_REL + "\\"):
+        warnings.append(
+            f"采用文件不在 {ROUGHNESS_REL} 下（当前 {rel}）："
+            "MUP 自身的粗糙度解析路径只覆盖该目录，请确认这是粗糙度分幅")
+    data = dict(planned.data)
+    if warnings:
+        data["warnings"] = warnings
+    return mw.ImportResult(True, planned.code, planned.message, data=data)
+
+
+def _vault_rel_path(file_path: Path, vault_root: Path) -> Optional[str]:
+    """文件相对 vault 根的相对路径（Windows 反斜杠分隔，含子目录）。
+
+    组件级比较（大小写不敏感），与 `mup_paths.is_under` 同口径但**前缀不匹配
+    就返回 None**（不做 `..` 相对化：越界必须拒绝，不能拼出 `..\\` 的路径）。
+    """
+    fparts = [p.lower() for p in file_path.parts]
+    rparts = [p.lower() for p in vault_root.parts]
+    n = 0
+    while n < len(fparts) and n < len(rparts) and fparts[n] == rparts[n]:
+        n += 1
+    if n != len(rparts):
+        return None
+    rest = file_path.parts[len(rparts):]
+    if not rest:
+        return None
+    return "\\".join(rest)
+
+
+def _build_registration_plan(spec: RegisterSpec, db: str, *,
+                             rel_path: str, source_path: Path, copy_file: bool,
+                             owner_id: Optional[str] = None) -> mw.ImportResult:
+    """登记计划内核（复制 / 采用共用）：逐列还原 Files + GeoData 两行。"""
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
 
     import mup_terrain_import as mt   # GeoTIFF 解析/footprint（纯 stdlib，只读）
 
-    src = Path(spec.file_path)
+    src = Path(source_path)
     suffix = src.suffix.lower().lstrip(".")
     file_extension = EXTENSION_BY_SUFFIX[suffix]
     title = str(spec.title or "").strip() or src.stem
@@ -1228,7 +1329,7 @@ def build_register_plan(spec: RegisterSpec, db: str,
     corners = fp.data["corners"]
     footprint = mt.footprint_json(corners)
 
-    rel = f"{ROUGHNESS_REL}\\{src.name}"
+    rel = rel_path
     conflicts = _register_conflicts(db, title, rel)
     if conflicts:
         return mw.ImportResult(False, conflicts[0].code,
@@ -1271,7 +1372,8 @@ def build_register_plan(spec: RegisterSpec, db: str,
         spec=spec, file_id=file_id, geodata_id=geodata_id, display_name=src.name,
         title=title, vault_rel_path=rel, footprint=footprint, epsg=epsg,
         file_extension=file_extension, owner_id=resolved_owner, size_bytes=size,
-        md5=meta.md5, source_path=src, sql=sql, rollback_sql=rollback_sql)
+        md5=meta.md5, source_path=src, sql=sql, rollback_sql=rollback_sql,
+        copy_file=copy_file)
     return mw.ImportResult(True, mw.ImportCode.OK, "登记计划已生成",
                            data={"plan": plan.to_dict(), "plan_obj": plan,
                                  "footprint_corners": corners})
@@ -1379,59 +1481,63 @@ def _verify_register(db: str, plan: RegisterPlan, vault_root: Path) -> mw.Import
 
 def apply_register_plan(db: str, plan: RegisterPlan, vault_root: Path,
                         allow_prod: bool = False, file_journal=None) -> mw.ImportResult:
-    """落地登记：复制文件进 vault + 单事务写两行 + 写后校验（失败自动回滚）。"""
+    """落地登记：单事务写两行 + 写后校验（失败自动回滚）。
+
+    两种模式（由 plan.copy_file 决定）：
+      · 复制模式（--register-file）：先把源文件复制进 vault 的 vault_rel_path；
+        写库失败/校验失败 → 撤库 **并** 撤掉刚复制的那个文件（journal 优先）。
+      · 采用模式（--adopt-vault-file）：文件**已经在** vault 里 ⇒ 不复制、
+        **不写 journal**、失败回滚**绝不**碰原文件（只撤库里的两行）。
+    """
     if mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if not mw.is_prod_db(db) and not apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     target = vault_root / plan.vault_rel_path
-    if target.exists():
-        return mw.ImportResult(False, mw.ImportCode.CONFLICT, f"vault 目标文件已存在: {target}")
-    try:
-        journal = mup_file_journal.as_journal(file_journal)
-    except mup_file_journal.FileJournalError as exc:
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"文件 journal 不可用: {exc}")
-    if journal is not None:
-        # copyfile 之前先落记录：目标按本接口约定必须不存在（上面已判 CONFLICT），
-        # 所以是 record_create；digest 取源文件字节，撤销时校验「确实还是我写的这份」。
+    journal = None
+    if plan.copy_file:
+        if target.exists():
+            return mw.ImportResult(False, mw.ImportCode.CONFLICT,
+                                   f"vault 目标文件已存在: {target}")
         try:
-            journal.record_create(target, owner="roughness-register", root=vault_root,
-                                  digest=mup_file_journal.sha256_file(plan.source_path))
-        except (OSError, mup_file_journal.FileJournalError) as exc:
+            journal = mup_file_journal.as_journal(file_journal)
+        except mup_file_journal.FileJournalError as exc:
             return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
-                                   f"文件 journal 记录失败: {exc}")
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(plan.source_path, target)
-    except OSError as exc:
-        cleanup = _rollback_file_journal(journal)
-        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"Vault 复制失败: {exc}",
-                               data={"file_journal": cleanup})
+                                   f"文件 journal 不可用: {exc}")
+        if journal is not None:
+            # copyfile 之前先落记录：目标按本接口约定必须不存在（上面已判 CONFLICT），
+            # 所以是 record_create；digest 取源文件字节，撤销时校验「确实还是我写的这份」。
+            try:
+                journal.record_create(target, owner="roughness-register", root=vault_root,
+                                      digest=mup_file_journal.sha256_file(plan.source_path))
+            except (OSError, mup_file_journal.FileJournalError) as exc:
+                return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                       f"文件 journal 记录失败: {exc}")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(plan.source_path, target)
+        except OSError as exc:
+            cleanup = _rollback_file_journal(journal)
+            return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"Vault 复制失败: {exc}",
+                                   data={"file_journal": cleanup})
+    else:
+        # 采用模式：目标就是**既有**文件（原样保留，含子目录）。
+        # 不复制、不写 journal、任何失败路径都不删它。
+        if not target.is_file():
+            return mw.ImportResult(False, mw.ImportCode.CONFLICT,
+                                   f"待采用的 vault 文件不存在: {target}")
     ok, out, err = mw._run_sql(db, plan.sql)
     if not ok:
-        if journal is not None:
-            cleanup = _rollback_file_journal(journal)
-        else:
-            try:
-                target.unlink(missing_ok=True)
-                cleanup = {"ok": True, "removed": [str(target)]}
-            except OSError as exc:
-                cleanup = {"ok": False, "failed": [{"path": str(target), "detail": str(exc)}]}
+        cleanup = _cleanup_after_failure(plan, target, journal)
         return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"写库失败: {err or out}",
                                data={"file_journal": cleanup})
     verified = _verify_register(db, plan, vault_root)
     if not verified.ok:
         # 写后校验失败 → 先撤库，再撤文件；两者结果都进 payload。
+        # 采用模式**只**撤库里的两行：原文件是既有的，绝不能删。
         db_rollback = mw._rollback_db(db, plan.rollback_sql)
-        cleanup = _rollback_file_journal(journal)
-        if journal is None:
-            try:
-                target.unlink(missing_ok=True)
-                cleanup = {"ok": True, "removed": [str(target)]}
-            except OSError as exc:
-                cleanup = {"ok": False,
-                           "failed": [{"path": str(target), "detail": str(exc)}]}
+        cleanup = _cleanup_after_failure(plan, target, journal)
         data = dict(verified.data or {})
         data["db_rollback"] = db_rollback
         data["file_journal"] = cleanup
@@ -1451,6 +1557,24 @@ def apply_register_plan(db: str, plan: RegisterPlan, vault_root: Path,
         return mw.ImportResult(False, verified.code, message, data=data,
                                issues=verified.issues)
     return verified
+
+
+def _cleanup_after_failure(plan: RegisterPlan, target: Path, journal) -> dict:
+    """登记失败后的文件处置。
+
+    采用模式（copy_file=False）：**一律不动** vault 里的原文件——它是既有的，
+    不是本次写出来的，删它等于毁掉用户的分幅数据。
+    复制模式：撤销 journal；没有 journal 就删掉刚复制的那个文件。
+    """
+    if not plan.copy_file:
+        return {"ok": True, "skipped": "采用模式：原文件在 vault 内，失败不删"}
+    if journal is not None:
+        return _rollback_file_journal(journal)
+    try:
+        target.unlink(missing_ok=True)
+        return {"ok": True, "removed": [str(target)]}
+    except OSError as exc:
+        return {"ok": False, "failed": [{"path": str(target), "detail": str(exc)}]}
 
 
 def _rollback_file_journal(journal) -> dict:
@@ -1528,6 +1652,81 @@ def run_register(spec: RegisterSpec, db: str, apply: bool = False,
         "vault_file": str(write_root / plan.vault_rel_path), "vault": vault_note,
         "file_journal": applied.data.get("file_journal")})
 
+
+def run_adopt(spec: RegisterSpec, db: str, apply: bool = False,
+              allow_prod: bool = False, out_dir: Optional[Path] = None,
+              vault_root: Optional[Path] = None) -> mw.ImportResult:
+    """采用编排：把 vault 里**已有**的粗糙度分幅登记进资料库（不复制、不删）。
+
+    与 run_register 的差异：
+      · 源文件必须在 --vault-root 内（越界拒绝），rel 路径取它当前的相对路径
+        （含子目录）；
+      · **不写文件**：不复制、不写 journal、失败回滚绝不删原文件；
+      · 不做「副本库不得配对生产 vault」守卫：该守卫防的是「把文件落进生产
+        vault」造成孤儿文件，而采用模式一个字节都不写；这里的守卫换成
+        「待采用文件必须落在显式给出的 --vault-root 内」。
+    """
+    if apply and mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if apply and not apply_ok(db):
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+
+    issues = spec.validate()
+    if issues:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
+
+    work = Path(out_dir) if out_dir else Path(tempfile.gettempdir()) / "roughness_adopt_out"
+    work.mkdir(parents=True, exist_ok=True)
+
+    # 写入根在**任何模式**下都先定死：解析失败/dry-run 都不得放行。
+    try:
+        write_root, prod_root = _resolve_register_vault(vault_root)
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc),
+                               data={"vault": {"error": str(exc)}})
+    vault_note = {"write_root": str(write_root),
+                  "production_root": str(prod_root) if prod_root else None}
+
+    planned = build_adopt_plan(spec, db, write_root)
+    if not planned.ok:
+        return planned
+    plan: RegisterPlan = planned.data["plan_obj"]
+    warnings = planned.data.get("warnings") or []
+
+    (work / "plan.json").write_text(json.dumps({
+        "spec": {k: str(v) for k, v in spec.__dict__.items()},
+        "plan": plan.to_dict(),
+        "vault": vault_note,
+        "warnings": warnings,
+    }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
+    (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
+
+    if not apply:
+        return mw.ImportResult(True, mw.ImportCode.OK,
+                               "dry-run 完成（未写库、未复制、未改动 vault）",
+                               data={"plan": plan.to_dict(), "out_dir": str(work),
+                                     "vault": vault_note, "warnings": warnings,
+                                     "footprint_corners": planned.data.get("footprint_corners")})
+
+    # 不传 file_journal：采用模式**不写** journal（也没有需要撤销的写入）。
+    applied = apply_register_plan(db, plan, write_root, allow_prod=allow_prod,
+                                  file_journal=None)
+    if not applied.ok:
+        return mw.ImportResult(False, applied.code, applied.message, data={
+            "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
+            "out_dir": str(work), "vault": vault_note, "verify": applied.data,
+            "file_journal": applied.data.get("file_journal"),
+            "db_rollback": applied.data.get("db_rollback"),
+            "auto_rollback": applied.data.get("auto_rollback"),
+            "warnings": warnings})
+    return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过（原文件未被改动）",
+                           data={
+        "plan": plan.to_dict(), "verify": applied.data, "out_dir": str(work),
+        "vault_file": str(write_root / plan.vault_rel_path), "vault": vault_note,
+        "file_journal": applied.data.get("file_journal"), "warnings": warnings})
+
 # --- CLI --------------------------------------------------------------------
 def _alias_int(text: str, table: dict[str, int], label: str) -> int:
     key = str(text).strip().lower()
@@ -1542,8 +1741,9 @@ def _alias_int(text: str, table: dict[str, int], label: str) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="站点粗糙度挂载导入（模式 B）：EnvironmentData + DataSource + "
-                    "Case_EnvironmentDatas 三行；--register-file 则是资料库登记"
-                    "（Files + GeoData 两行，不挂载）")
+                    "Case_EnvironmentDatas 三行；--register-file / --adopt-vault-file "
+                    "则是资料库登记（Files + GeoData 两行，不挂载）：前者复制进 vault，"
+                    "后者采用 vault 里已有的文件（不复制、不删）")
     p.add_argument("--site", help="站点 Name 或 Sites.Id（挂载必需；--register-file 时不用）")
     p.add_argument("--case", help="Case Name 或 Cases.Id（站点下有多个 Case 时必填）")
     p.add_argument("--source",
@@ -1570,6 +1770,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-info-mismatch", action="store_true",
                    help="豁免「数值信息 ↔ 索引文件族」一致性检查")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
+    p.add_argument("--adopt-vault-file", dest="adopt_vault_file",
+                   help="资料库登记（采用模式）：分幅文件**已经在** vault 里，"
+                        "只登记不复制（保留它当前的 vault 相对路径，含子目录）；"
+                        "文件必须落在 --vault-root 内，且**绝不**被删除")
     p.add_argument("--register-file", dest="register_file",
                    help="资料库登记：把一个粗糙度分幅文件登记进资料库"
                         "（Files + GeoData 两行，文件复制进 vault 的 DATAFILES\\ROUGHNESS）；"
@@ -1582,7 +1786,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help=f"登记条目的投影（默认 {DEFAULT_TARGET_EPSG}；必须与 tif GeoKeys 一致）")
     p.add_argument("--owner-id", help="登记条目的 OwnerId/CreatorId（缺省取库内 MUPUserObject）")
     p.add_argument("--vault-root",
-                   help="登记写入用 vault 根（副本 vault 必填且不得指向生产 vault）")
+                   help="vault 根：--register-file 是写入用（副本 vault 必填且不得指向"
+                        "生产 vault）；--adopt-vault-file 是待采用文件所在 vault 根"
+                        "（待采用文件必须落在它内）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb（需人工授权）")
     p.add_argument("--out-dir", help="产物目录（默认系统临时目录/roughness_import_out）")
@@ -1592,6 +1798,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.register_file and args.adopt_vault_file:
+        print("[FAIL] --register-file 与 --adopt-vault-file 互斥："
+              "前者把文件复制进 vault，后者登记 vault 里已有的文件")
+        return 2
+    if args.adopt_vault_file:
+        return _main_adopt(args)
     if args.register_file:
         return _main_register(args)
     spec = RoughnessSpec(
@@ -1648,6 +1860,39 @@ def _main_register(args: argparse.Namespace) -> int:
         plan = result.data.get("plan")
         if plan:
             for k in ("title", "display_name", "vault_rel_path", "epsg",
+                      "file_extension", "nature", "size_bytes",
+                      "file_id", "geodata_id"):
+                print(f"  {k}={plan.get(k, '')}")
+        if result.data.get("vault_file"):
+            print("  vault_file=" + str(result.data["vault_file"]))
+        for w in result.data.get("warnings") or []:
+            print("  warn: " + str(w))
+        for issue in result.issues:
+            print("  issue: " + issue.code + " " + issue.message)
+    return result.exit_code()
+
+
+def _main_adopt(args: argparse.Namespace) -> int:
+    """--adopt-vault-file 入口：采用 vault 里已有的分幅文件登记（不复制、不删）。"""
+    spec = RegisterSpec(
+        file_path=Path(args.adopt_vault_file),
+        title=(args.title or "").strip(),
+        description=args.description or "",
+        access_level=args.access_level,
+        owner_id=args.owner_id,
+        target_epsg=args.target_epsg,
+    )
+    result = run_adopt(
+        spec, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
+        out_dir=Path(args.out_dir) if args.out_dir else None,
+        vault_root=Path(args.vault_root) if args.vault_root else None)
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
+    else:
+        print(("[OK] " if result.ok else "[FAIL] ") + result.message)
+        plan = result.data.get("plan")
+        if plan:
+            for k in ("mode", "title", "display_name", "vault_rel_path", "epsg",
                       "file_extension", "nature", "size_bytes",
                       "file_id", "geodata_id"):
                 print(f"  {k}={plan.get(k, '')}")
