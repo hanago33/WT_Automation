@@ -476,6 +476,27 @@ class TestAdoptMode(RegisterTestBase):
         self.assertIn("DATAFILES", sql)
         self.assertEqual(plan.to_dict()["nature"], r.NATURE_ROUGHNESS)
 
+    def test_adopt_nested_subdir_warns_flat_parse_path(self):
+        """P1-3：保留子目录 → 告警「MUP 解析路径是扁平口径、未经 GUI 验收」。"""
+        path = self._vault_tile(subdir="分幅组A")
+        with patched_db():
+            out = r.build_adopt_plan(r.RegisterSpec(file_path=path), VERIFY_DB,
+                                     self.vault)
+        self.assertTrue(out.ok, out.message)
+        warnings = out.data.get("warnings") or []
+        self.assertTrue(any("扁平口径" in w and "子目录" in w for w in warnings),
+                        warnings)
+
+    def test_adopt_flat_file_has_no_nested_warning(self):
+        r"""平坦目录（DATAFILES\ROUGHNESS\x.tif）不触发嵌套告警。"""
+        path = self._vault_tile()
+        with patched_db():
+            out = r.build_adopt_plan(r.RegisterSpec(file_path=path), VERIFY_DB,
+                                     self.vault)
+        self.assertTrue(out.ok, out.message)
+        warnings = out.data.get("warnings") or []
+        self.assertFalse(any("子目录" in w for w in warnings), warnings)
+
     def test_adopt_out_of_vault_rejected(self):
         """越界拒绝：待采用文件不在 --vault-root 内。"""
         outside = self.tmp / "outside.tif"
@@ -611,6 +632,29 @@ class TestAdoptMode(RegisterTestBase):
         self.assertEqual(path.read_bytes(), before)
         # 计划里没有多出第二个文件
         self.assertEqual(len(list((self.vault / "DATAFILES" / "ROUGHNESS").rglob("*.tif"))), 1)
+
+    def test_run_adopt_degrades_copy_guard_to_warning(self):
+        """P2-12：copy_vault_guard 拒绝时 adopt 仍成功，但 payload 留痕告警。"""
+        path = self._vault_tile()
+        refused = mw.ImportResult(False, mw.ImportCode.DB_GUARD, "副本库不得配对生产 vault")
+        with patched_db(), mock.patch.object(mw, "copy_vault_guard", return_value=refused):
+            out = r.run_adopt(r.RegisterSpec(file_path=path), VERIFY_DB, apply=False,
+                              vault_root=self.vault, out_dir=self.tmp / "out_guard")
+        self.assertTrue(out.ok, out.message)
+        warnings = out.data.get("warnings") or []
+        self.assertTrue(any("只读登记" in w and "复制守卫" in w for w in warnings),
+                        warnings)
+        self.assertTrue(any("不得配对生产 vault" in w for w in warnings), warnings)
+
+    def test_run_register_still_refuses_copy_guard(self):
+        """P2-12：复制/登记模式（run_register）仍**硬拒**，不降级。"""
+        refused = mw.ImportResult(False, mw.ImportCode.DB_GUARD, "副本库不得配对生产 vault")
+        with patched_db(), mock.patch.object(mw, "copy_vault_guard", return_value=refused):
+            out = r.run_register(self.spec(), VERIFY_DB, apply=False,
+                                 vault_root=self.vault, out_dir=self.tmp / "out_reg")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, mw.ImportCode.DB_GUARD)
+        self.assertIn("不得配对生产 vault", out.message)
 
     def test_run_adopt_requires_vault_root(self):
         path = self._vault_tile()
