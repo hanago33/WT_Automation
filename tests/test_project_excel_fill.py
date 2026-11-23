@@ -161,6 +161,34 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(row["source"], fill.DEFAULT_ROUGHNESS_SOURCE)
         self.assertEqual(row["index-file"], "ESA2020.txt")
 
+    def test_roughness_override_uses_manual_source_and_index(self):
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(roughness_source="project",
+                     roughness_file=r"C:\projects\SYNTH\03-WT输入\05-粗糙度\MYROUGH.txt",
+                     roughness_index="MYROUGH.txt"),
+            SYNTH_POINTS,
+            {"roughness_source": "WC10_2020", "roughness_index": "MYROUGH.txt"})
+        self.assertEqual(errors, [])
+        row = rows["roughness"][0]
+        self.assertEqual(row["source"], "WC10_2020")
+        self.assertEqual(row["index-file"], "MYROUGH.txt")
+        self.assertTrue(any("人工指定 WC10_2020" in text for text in warnings), warnings)
+
+    def test_cfd_threads_and_synthesis_parallel_core_overrides(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"cfd_threads": "8", "synthesis_parallel_core": "4"})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["cfd"][0]["threads"], "8")
+        self.assertEqual(rows["synthesis"][0]["parallel-core"], 4)
+
+    def test_nonpositive_core_overrides_are_errors(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"cfd_threads": "0", "synthesis_parallel_core": "-1"})
+        self.assertTrue(any("CFD 计算核数" in text for text in errors), errors)
+        self.assertTrue(any("综合并行核数" in text for text in errors), errors)
+
     def test_weather_rows_per_mast(self):
         rows = self.rows["weather"]
         self.assertEqual([row["name"] for row in rows], ["M1_125_Auto", "M2_120_Auto"])
@@ -426,7 +454,9 @@ class TestBuildRowsMapping(unittest.TestCase):
         joined = "\n".join(missing)
         self.assertIn("推力曲线", joined)
         self.assertIn("配置 XML", joined)
-        self.assertIn("粗糙度", joined)
+        # 内置粗糙度源是受支持的默认路径，不属于“缺失材料”：
+        # 项目文件夹不需要额外的粗糙度输入文件夹。
+        self.assertNotIn("粗糙度", joined)
 
 
 class TestBuildWorkbookNoFiles(unittest.TestCase):

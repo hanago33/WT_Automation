@@ -3206,10 +3206,6 @@ class LauncherApp:
         self.btn_advanced_mode.pack(side=tk.LEFT)
         self._update_mode_button_styles()
 
-        # ── 跨模式共享上下文条：三种模式共用同一个项目文件夹与目标副本库 ──
-        # 只读展示向导里的值（数据库不新增第二个可编辑源），避免切模式后上下文丢失。
-        self._build_shared_context_bar(container)
-
         # ── 模式内容主容器（使用 grid 空间复用，避免 pack_forget 造成全量重排与黑闪） ──
         self.content_box = tk.Frame(container, bg=self.theme["bg"])
         self.content_box.pack(fill=tk.BOTH, expand=True, pady=(12, 0))
@@ -3293,72 +3289,6 @@ class LauncherApp:
                 fg=active_fg if mode == key else inactive_fg,
             )
 
-    def _build_shared_context_bar(self, parent):
-        """三种模式共用的只读上下文条：项目文件夹 / 目标副本库 / 当前模式说明。"""
-        theme = self.theme
-        bar = tk.Frame(
-            parent, bg=theme["panel_soft"], padx=14, pady=6,
-            highlightthickness=1, highlightbackground=theme["border"],
-        )
-        bar.pack(fill=tk.X, pady=(10, 0))
-        self.ctx_workdir_var = tk.StringVar(value="项目文件夹：未选择")
-        self.ctx_db_var = tk.StringVar(value="目标副本库：未选择")
-        self.ctx_mode_var = tk.StringVar(value="")
-
-        tk.Label(
-            bar, textvariable=self.ctx_workdir_var, bg=theme["panel_soft"],
-            fg=theme["text"], font=("Microsoft YaHei UI", 9), anchor="w",
-        ).pack(side=tk.LEFT)
-        tk.Button(
-            bar, text="选择…", command=self._simple_select_work_dir,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=8, pady=2, cursor="hand2", font=("Microsoft YaHei UI", 8),
-            activebackground=theme["secondary_active"],
-        ).pack(side=tk.LEFT, padx=(6, 14))
-        tk.Label(
-            bar, textvariable=self.ctx_db_var, bg=theme["panel_soft"],
-            fg=theme["text"], font=("Microsoft YaHei UI", 9), anchor="w",
-        ).pack(side=tk.LEFT)
-        tk.Button(
-            bar, text="去全链构建 →", command=lambda: self._switch_ui_mode("wizard"),
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=9, pady=2, cursor="hand2", font=("Microsoft YaHei UI", 8),
-            activebackground=theme["secondary_active"],
-        ).pack(side=tk.LEFT, padx=(6, 14))
-        tk.Label(
-            bar, textvariable=self.ctx_mode_var, bg=theme["panel_soft"],
-            fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="e",
-        ).pack(side=tk.RIGHT)
-        self._ctx_sync()
-
-    def _ctx_sync(self):
-        """把共享上下文刷新到上下文条；控件不存在时静默（单测直接建面板）。"""
-        try:
-            work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
-            shown = work_dir
-            if len(shown) > 72:
-                shown = shown[:20] + "…" + shown[-48:]
-            if hasattr(self, "ctx_workdir_var"):
-                self.ctx_workdir_var.set(
-                    "📁 项目文件夹：{}".format(shown or "未选择"))
-            db_var = getattr(self, "wizard_db_var", None)
-            db = str(db_var.get() or "").strip() if db_var is not None else ""
-            if hasattr(self, "ctx_db_var"):
-                self.ctx_db_var.set("🗄 目标副本库：{}".format(db or "未选择"))
-        except Exception:  # noqa: BLE001 —— 展示面不阻断业务
-            pass
-
-    def _update_mode_hint(self, mode):
-        hints = {
-            "wizard": "全链：一次执行全部环节（直接写副本库）",
-            "simple": "分步：按环节执行 GUI 流程；⚡ 仅用于修复",
-            "advanced": "专家：原生流程运行界面",
-        }
-        try:
-            self.ctx_mode_var.set(hints.get(mode, ""))
-        except Exception:  # noqa: BLE001
-            pass
-
     def _show_ui_mode(self, mode):
         """只显示指定顶层模式；另外两个 grid_remove（保留布局与状态）。"""
         if mode not in ("wizard", "simple", "advanced"):
@@ -3374,8 +3304,6 @@ class LauncherApp:
                 frame.grid()
             else:
                 frame.grid_remove()
-        self._update_mode_hint(mode)
-        self._ctx_sync()
 
     def _switch_ui_mode(self, mode, focus_section=None):
         if mode not in ("wizard", "simple", "advanced"):
@@ -4482,6 +4410,28 @@ class LauncherApp:
             row1, textvariable=self.wizard_workdir_var, bg=theme["card"],
             fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
         ).pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+        row1b = tk.Frame(step1, bg=theme["card"])
+        row1b.pack(fill=tk.X, pady=(7, 0))
+        self.btn_wizard_preview = tk.Button(
+            row1b, text="🔎 项目参数预览（默认值可改）",
+            command=self._wizard_open_project_preview,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["secondary_active"], state=tk.DISABLED,
+        )
+        self.btn_wizard_preview.pack(side=tk.LEFT)
+        self.btn_wizard_clear = tk.Button(
+            row1b, text="🗑 清除项目选择", command=self._wizard_clear_project_selection,
+            bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+            padx=10, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"], state=tk.DISABLED,
+        )
+        self.btn_wizard_clear.pack(side=tk.LEFT, padx=(8, 0))
+        tk.Label(
+            row1b, text="预览会列出输入材料、解析值、产物位置；CFD 计算核数等参数可在此修改。",
+            bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+            anchor="w",
+        ).pack(side=tk.LEFT, padx=(10, 0))
         self.wizard_project_summary_var = tk.StringVar(value="尚未选择项目文件夹。")
         tk.Label(
             step1, textvariable=self.wizard_project_summary_var, bg=theme["panel_soft"],
@@ -4712,6 +4662,335 @@ class LauncherApp:
         self._simple_select_work_dir()
         self._wizard_refresh()
 
+    @staticmethod
+    def _wizard_param_overrides(project_params):
+        """project.params.json 键 → build_workbook overrides 键。
+
+        只传用户显式保存过的值；缺省时由工作簿生成器/写者使用各自的默认值，
+        不在界面里伪造一套“默认值”写进项目文件。
+        """
+        params = project_params if isinstance(project_params, dict) else {}
+        mapping = (
+            ("cfdThreads", "cfd_threads"),
+            ("synthesisParallelCore", "synthesis_parallel_core"),
+            ("roughnessSource", "roughness_source"),
+            ("roughnessIndexFile", "roughness_index"),
+            ("mappingStep", "mapping_step"),
+        )
+        overrides = {}
+        for source_key, override_key in mapping:
+            value = str(params.get(source_key) or "").strip()
+            if value:
+                overrides[override_key] = value
+        return overrides
+
+    def _reset_project_selection(self):
+        """清空项目选择及其全部派生状态（两种模式共用同一份归属）。"""
+        self.project_work_dir = ""
+        self.project_params = {}
+        self.project_mast_ids = []
+        self.parsed_project_info = None
+        self.parsed_diag = None
+
+    def _wizard_clear_project_selection(self):
+        """清除向导里的项目文件夹选择；目标副本库由第 2 步单独管理，不被连带清空。"""
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir:
+            return
+        if not messagebox.askyesno(
+            "清除项目选择",
+            "确定清除当前项目选择吗？\n"
+            "项目文件夹、已解析的测风塔/机位点参数、以及“项目参数预览”里的覆盖值都会清空。\n"
+            "目标副本库不会被删除，第 2 步的库名保持不变。",
+        ):
+            return
+        self._reset_project_selection()
+        self._wizard_refresh()
+        self._wizard_set_status("已清除项目选择。请重新选择项目文件夹后再开始构建。", "muted")
+
+    def _wizard_project_summary_or_none(self, work_dir):
+        try:
+            return wt_project_workdir_parser.summarize_project_work_dir(
+                work_dir, getattr(self, "project_params", {}) or {})
+        except Exception:  # noqa: BLE001 —— 解析失败在预览里给出人话原因
+            return None
+
+    def _wizard_open_project_preview(self):
+        """项目参数预览：输入材料 / 解析结果 / 输出去向 + 可修改的运行参数。
+
+        这里的“默认值”来自解析器与写者默认口径，不是界面另造的一套：
+        · CFD 计算核数 = CFD sheet 的 threads（写者 --threads → DAS_NumberThreads）；
+        · 综合并行核数 = synthesis sheet 的 parallel-core；
+        · 粗糙度默认使用库内 Geoserver 源 ESA10m_2020 + ESA2020.txt，无需项目输入文件夹。
+        """
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir or not os.path.isdir(work_dir):
+            self._datalayer_dlg("showinfo", "项目参数预览",
+                                "请先在第 1 步选择项目文件夹。")
+            return
+        summary = self._wizard_project_summary_or_none(work_dir)
+        if not summary:
+            diag = {}
+            try:
+                diag = wt_project_workdir_parser.diagnose_project_work_dir(work_dir) or {}
+            except Exception:  # noqa: BLE001
+                diag = {}
+            hints = "；".join(diag.get("hints") or []) or "缺少 03-WT输入 或文件名不符合命名规则"
+            self._datalayer_dlg(
+                "showerror", "项目参数预览",
+                "无法解析项目文件夹：\n{}\n\n{}".format(work_dir, hints))
+            return
+
+        theme = self.theme
+        project_name = str(summary.get("project_name") or "").strip() or \
+            os.path.basename(work_dir.rstrip("\\/"))
+        params = dict(getattr(self, "project_params", {}) or {})
+        site_name = str(self.wizard_site_var.get() or "").strip() or \
+            self._wizard_default_site_name(work_dir)
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("项目参数预览 — {}".format(project_name))
+        dialog.transient(self.root)
+        try:
+            dialog.geometry("1000x760")
+            dialog.minsize(820, 560)
+        except Exception:  # noqa: BLE001
+            pass
+        dialog.configure(bg=theme["bg"])
+
+        header = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
+        header.pack(fill=tk.X)
+        tk.Label(header, text="🔎 项目参数预览", bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w")
+        tk.Label(header, text=work_dir, bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8), anchor="w",
+                 wraplength=940, justify="left").pack(anchor="w", pady=(2, 0))
+        tk.Label(
+            header,
+            text="上半部分是只读预览；最下方“可修改参数”保存后会写入 "
+                 "<项目文件夹>/project.params.json，并用于本次及以后的全链构建。",
+            bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+            anchor="w", justify="left", wraplength=940,
+        ).pack(anchor="w", pady=(4, 0))
+
+        body = tk.Frame(dialog, bg=theme["bg"])
+        body.pack(fill=tk.BOTH, expand=True, padx=10)
+        canvas = tk.Canvas(body, bg=theme["bg"], highlightthickness=0)
+        vbar = tk.Scrollbar(body, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        inner = tk.Frame(canvas, bg=theme["bg"], padx=8, pady=4)
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(window_id, width=max(1, e.width)))
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        try:
+            _WHEEL_ROUTER.register(canvas)
+        except Exception:  # noqa: BLE001
+            pass
+
+        def _section(title, subtitle=""):
+            box = tk.LabelFrame(
+                inner, text=title, bg=theme["bg"], fg=theme["text"],
+                font=("Microsoft YaHei UI", 10, "bold"), padx=12, pady=8,
+                labelanchor="nw", bd=1, relief=tk.GROOVE,
+            )
+            box.pack(fill=tk.X, pady=(0, 8))
+            if subtitle:
+                tk.Label(box, text=subtitle, bg=theme["bg"], fg=theme["muted"],
+                         font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
+                         wraplength=900).pack(fill=tk.X, pady=(0, 5))
+            return box
+
+        def _kv(parent, key, value):
+            row = tk.Frame(parent, bg=theme["bg"])
+            row.pack(fill=tk.X, pady=1)
+            tk.Label(row, text=key, width=16, anchor="w", bg=theme["bg"],
+                     fg=theme["muted"], font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT)
+            tk.Label(row, text=str(value if value not in (None, "") else "—"), anchor="w",
+                     bg=theme["bg"], fg=theme["text"], font=("Microsoft YaHei UI", 8),
+                     justify="left", wraplength=760).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # ── ① 输入 ──
+        inputs = _section(
+            "① 输入：项目文件夹里识别到的材料",
+            "扫描范围：<项目文件夹>/03-WT输入。粗糙度不需要单独输入文件夹；"
+            "默认走库内 Geoserver 源，只有项目自带索引文件时才会显示在下面。")
+        input_root = os.path.join(work_dir, "03-WT输入")
+        _kv(inputs, "03-WT输入", input_root if os.path.isdir(input_root) else
+            "{}（不存在）".format(input_root))
+        terrain = str(summary.get("terrain_file") or "").strip()
+        terrain_line = os.path.basename(terrain) if terrain else "未识别"
+        if summary.get("terrain_selection"):
+            terrain_line += "（选择：{}）".format(summary.get("terrain_selection"))
+        if summary.get("terrain_ambiguous"):
+            terrain_line += "；发现 {} 个候选，需人工确认".format(
+                len(summary.get("terrain_candidates") or []))
+        _kv(inputs, "地形图", terrain_line)
+        cft = str(summary.get("cft_info_file") or "").strip()
+        _kv(inputs, "测风塔清单", os.path.basename(cft) if cft else "未识别（CFT信息.txt）")
+        masts = list(summary.get("masts") or [])
+        mast_names = [str(m.get("mastName") or "").strip() for m in masts]
+        mast_names = [m for m in mast_names if m]
+        _kv(inputs, "测风塔", "{} 个：{}".format(len(mast_names), "、".join(mast_names) or "—"))
+        for entry in (summary.get("mast_data") or []):
+            _kv(inputs, "· {}".format(entry.get("mastName") or "?"),
+                "主数据={}   TI={}   TISD={}   配置={}".format(
+                    os.path.basename(str(entry.get("tim") or "")) or "—",
+                    os.path.basename(str(entry.get("ti") or "")) or "—",
+                    os.path.basename(str(entry.get("tis") or "")) or "—",
+                    os.path.basename(str(entry.get("config_xml") or "")) or "—"))
+        turbines = [str(t.get("name") or "").strip() for t in (summary.get("turbines") or [])]
+        turbines = [t for t in turbines if t]
+        shown = "、".join(turbines[:10]) + ("…" if len(turbines) > 10 else "")
+        _kv(inputs, "机位坐标", "{} 个：{}".format(len(turbines), shown or "—"))
+        _kv(inputs, "功率曲线", os.path.basename(str(summary.get("turbine_curve") or "")) or "未识别")
+        _kv(inputs, "推力曲线", os.path.basename(str(summary.get("thrust_curve") or "")) or "—")
+        rough_source_kind = str(summary.get("roughness_source") or "").lower()
+        rough_file = str(summary.get("roughness_file") or "").strip()
+        rough_index = str(summary.get("roughness_index") or "").strip()
+        if rough_source_kind == "project" and rough_file:
+            rough_line = "项目文件 {}（索引：{}）；库内源名请在下方确认".format(
+                os.path.basename(rough_file), rough_index or "—")
+        elif rough_source_kind == "explicit":
+            rough_line = "项目无文件；手工索引 {}".format(rough_index or "—")
+        else:
+            rough_line = "内置默认 {}（无需项目输入文件夹）".format(
+                rough_index or "ESA2020.txt")
+        _kv(inputs, "粗糙度", rough_line)
+
+        # ── ② 解析 ──
+        parsed = _section("② 解析：将写入工作簿的关键值")
+        _kv(parsed, "工程名", summary.get("project_name") or project_name)
+        _kv(parsed, "站点名", site_name)
+        _kv(parsed, "工况", "WT")
+        _kv(parsed, "中心 X / Y", "{} / {}".format(
+            summary.get("utm_x") or "?", summary.get("utm_y") or "?"))
+        _kv(parsed, "内圆半径 R", summary.get("domain_radius_r") or "?")
+        _kv(parsed, "外圆半径", summary.get("domain_outer_radius") or "—")
+        _kv(parsed, "绘图角点 NW / SE", "({}, {}) / ({}, {})".format(
+            summary.get("domain_nw_x") or "?", summary.get("domain_nw_y") or "?",
+            summary.get("domain_se_x") or "?", summary.get("domain_se_y") or "?"))
+        _kv(parsed, "地形名称", summary.get("terrain_name") or "—")
+        _kv(parsed, "目标 EPSG", summary.get("terrain_selection") or "—")
+        _kv(parsed, "机型 / Cp 版本", "{} / {}".format(
+            summary.get("turbine_type") or "—", summary.get("cp_version") or "—"))
+        _kv(parsed, "粗糙度源", str(params.get("roughnessSource") or "ESA10m_2020（默认）"))
+        _kv(parsed, "粗糙度索引", rough_index or "ESA2020.txt（默认）")
+        _kv(parsed, "CFD / 综合核数", "{} / {}".format(
+            params.get("cfdThreads") or "1（默认）",
+            params.get("synthesisParallelCore") or "1（默认）"))
+
+        # ── ③ 输出 ──
+        outputs = _section("③ 输出：本次构建的产物与目标")
+        stamp = self._excel_chain_stamp()
+        workbook = self._excel_chain_default_xlsx(work_dir, project_name, stamp)
+        out_dir = str(self.wizard_out_var.get() or "").strip() or \
+            self._excel_chain_default_out_dir(work_dir, stamp)
+        vault_root = str(self.wizard_vault_var.get() or "").strip() or \
+            self._excel_chain_default_vault(out_dir)
+        target_db = str(self.wizard_db_var.get() or "").strip()
+        dry_run = "是（不写库）" if bool(self.wizard_dry_run_var.get()) else "否（写入副本库）"
+        skip_syn = "是（新站点不建综合卡）" if bool(self.wizard_skip_synthesis_var.get()) else "否"
+        _kv(outputs, "工作簿", workbook)
+        _kv(outputs, "产物目录", out_dir)
+        _kv(outputs, "副本 vault", vault_root)
+        _kv(outputs, "目标副本库", target_db or "未填写（第 2 步）")
+        _kv(outputs, "试运行 / 跳过综合", "{} / {}".format(dry_run, skip_syn))
+
+        # ── ④ 可修改参数 ──
+        editable = _section(
+            "④ 可修改参数（保存后写入 project.params.json）",
+            "留空 = 使用默认值。CFD 计算核数写入 CFD 参数 DAS_NumberThreads；"
+            "综合并行核数写入 synthesis 的 parallel-core。")
+        defaults = {
+            "cfdThreads": ("CFD 计算核数", "1"),
+            "synthesisParallelCore": ("综合并行核数", "1"),
+            "roughnessSource": ("粗糙度源（库内显示名）", "ESA10m_2020"),
+            "roughnessIndexFile": ("粗糙度索引文件", rough_index or "ESA2020.txt"),
+            "mappingStep": ("绘图步长（米）", ""),
+        }
+        entries = {}
+        for key, (label, default) in defaults.items():
+            row = tk.Frame(editable, bg=theme["bg"])
+            row.pack(fill=tk.X, pady=2)
+            tk.Label(row, text=label, width=22, anchor="w", bg=theme["bg"],
+                     fg=theme["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+            var = tk.StringVar(value=str(params.get(key) or default).strip())
+            entry = tk.Entry(row, textvariable=var, width=28,
+                             font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
+                             highlightthickness=1, highlightbackground=theme["border"])
+            entry.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
+            tk.Label(row, text="默认：{}".format(default or "按模板"), bg=theme["bg"],
+                     fg=theme["muted"], font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+            entries[key] = var
+
+        actions = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
+        actions.pack(fill=tk.X)
+
+        def _save_and_close():
+            current = dict(getattr(self, "project_params", {}) or {})
+            for key in defaults:
+                value = str(entries[key].get() or "").strip()
+                if value:
+                    current[key] = value
+                else:
+                    current.pop(key, None)
+            for key, label in (("cfdThreads", "CFD 计算核数"),
+                               ("synthesisParallelCore", "综合并行核数")):
+                value = str(current.get(key) or "").strip()
+                if value:
+                    try:
+                        number = int(value)
+                    except ValueError:
+                        number = 0
+                    if number <= 0:
+                        self._datalayer_dlg("showerror", "项目参数预览",
+                                            "{}必须是正整数：{}".format(label, value))
+                        return
+            step = str(current.get("mappingStep") or "").strip()
+            if step:
+                try:
+                    step_value = float(step)
+                except ValueError:
+                    step_value = 0.0
+                if step_value <= 0:
+                    self._datalayer_dlg("showerror", "项目参数预览",
+                                        "绘图步长必须是正数：{}".format(step))
+                    return
+            ok, message = wt_project_workdir_parser.save_project_params_to_work_dir(
+                work_dir, current)
+            if not ok:
+                self._datalayer_dlg("showerror", "项目参数预览",
+                                    "保存 project.params.json 失败：{}".format(message))
+                return
+            self.project_params = current
+            self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
+            self._wizard_set_status("项目参数已保存，本次构建将使用这些值。", "info")
+            dialog.destroy()
+
+        tk.Button(actions, text="保存并用于构建", command=_save_and_close,
+                  bg=theme["primary"], fg="#ffffff", relief=tk.FLAT, padx=18, pady=5,
+                  cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+                  activebackground=theme["primary_hover"]).pack(side=tk.RIGHT)
+        tk.Button(actions, text="关闭", command=dialog.destroy,
+                  bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=14, pady=5,
+                  cursor="hand2", font=("Microsoft YaHei UI", 9),
+                  activebackground=theme["secondary_active"]).pack(side=tk.RIGHT, padx=(0, 8))
+        tk.Button(actions, text="恢复默认值",
+                  command=lambda: [entries[key].set(defaults[key][1])
+                                   for key in defaults],
+                  bg=theme["card"], fg=theme["muted"], relief=tk.FLAT, padx=12, pady=5,
+                  cursor="hand2", font=("Microsoft YaHei UI", 9),
+                  activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
+
+        try:
+            dialog.grab_set()
+        except Exception:  # noqa: BLE001 —— 非模态也可用
+            pass
+
     def _wizard_refresh_db_list(self):
         names = []
         try:
@@ -4761,6 +5040,14 @@ class LauncherApp:
         else:
             self.wizard_workdir_var.set("尚未选择（点左边的按钮）")
         self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
+        has_project = bool(work_dir) and os.path.isdir(work_dir)
+        for button in (getattr(self, "btn_wizard_preview", None),
+                       getattr(self, "btn_wizard_clear", None)):
+            if button is not None:
+                try:
+                    button.config(state=tk.NORMAL if has_project else tk.DISABLED)
+                except Exception:  # noqa: BLE001 —— 按钮状态不阻断解析
+                    pass
         derived = self._wizard_default_db(work_dir) if work_dir else self._copy_db_default_name()
         current = self.wizard_db_var.get().strip()
         auto_value = getattr(self, "_wizard_db_auto_value", None)
@@ -4771,7 +5058,6 @@ class LauncherApp:
             self.wizard_db_status_var.set("尚未检查。")
             self.wizard_db_status_label.config(fg=self.theme["muted"])
         self._wizard_refresh_db_list_async()
-        self._ctx_sync()
 
     def _wizard_project_summary_text(self, work_dir):
         if not work_dir or not os.path.isdir(work_dir):
@@ -4806,7 +5092,6 @@ class LauncherApp:
             self.wizard_db_status_label.config(fg=self.theme["muted"])
         except Exception:
             pass
-        self._ctx_sync()
 
     def _wizard_check_db(self):
         """后台检查目标库（SQL 可能慢/超时），回主线程更新状态。"""
@@ -4995,6 +5280,9 @@ class LauncherApp:
             "skip_synthesis": bool(self.wizard_skip_synthesis_var.get()),
             "apply": not bool(self.wizard_dry_run_var.get()),
         }
+        # 项目参数预览里保存的覆盖值（CFD 核数 / 综合并行核数 / 粗糙度源与索引 / 绘图步长）
+        params.update(self._wizard_param_overrides(
+            getattr(self, "project_params", {}) or {}))
         self._wizard_last_out_dir = out_dir
         self._wizard_last_error = ""
         self._wizard_last_db = db
@@ -5672,7 +5960,6 @@ class LauncherApp:
             self.simple_workdir_label.config(text="未指定（按原配置运行）", fg=self.theme["muted"])
             self.btn_simple_params.config(state=tk.DISABLED)
             self.btn_simple_clear_workdir.config(state=tk.DISABLED)
-        self._ctx_sync()
 
     def _simple_clear_work_dir(self):
         """取消选择项目工作文件夹，回到「未指定（按原配置运行）」状态。"""
@@ -5683,11 +5970,7 @@ class LauncherApp:
             "确定取消选择当前项目文件夹吗？\n清除后运行将恢复为按原流程配置执行，\n同时清除已解析的项目参数信息（测风塔/机位点等）。",
         ):
             return
-        self.project_work_dir = ""
-        self.project_params = {}
-        self.project_mast_ids = []
-        self.parsed_project_info = None
-        self.parsed_diag = None
+        self._reset_project_selection()
         self._simple_update_work_dir_label()
         self._simple_save_state()
         self._simple_set_status("已清除项目文件夹，恢复按原配置运行", "idle")
@@ -10649,11 +10932,19 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         xlsx = _Path(params["xlsx"])
         if params.get("mode") == "build":
+            overrides = {
+                "site_name": params.get("site_name", ""),
+                "synthesis_name": params.get("synthesis_name", ""),
+            }
+            # 项目参数预览的可修改值：未保存的键不传，交给生成器/写者的默认口径。
+            for key in ("cfd_threads", "synthesis_parallel_core",
+                        "roughness_source", "roughness_index", "mapping_step"):
+                if str(params.get(key) or "").strip():
+                    overrides[key] = params.get(key)
             result = mup_project_excel_fill.build_workbook(
                 params["work_dir"], xlsx,
                 template=_Path(params["template"]) if params.get("template") else None,
-                overrides={"site_name": params.get("site_name", ""),
-                           "synthesis_name": params.get("synthesis_name", "")})
+                overrides=overrides)
             for message in result.warnings:
                 log("[WARN] {}".format(message), "warning")
             for message in result.missing:

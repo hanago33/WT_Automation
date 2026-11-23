@@ -1440,5 +1440,28 @@ class TestQueueLevelExceptionDiagnostics(unittest.TestCase):
             self.assertEqual(manifest["failure_stage"], "chain")
 
 
+class TestVerifyEntryPayload(unittest.TestCase):
+    """写后校验证据进 manifest：成功留 verify，失败留 verify_checks。"""
+
+    def test_success_keeps_verify_detail(self):
+        payload = eb._verify_entry_payload({
+            "ok": True, "data": {"verify": {"checks": [{"target": "EnvironmentData"}]}},
+        })
+        self.assertIn("verify", payload)
+        self.assertNotIn("verify_checks", payload)
+
+    def test_failure_keeps_checks_for_postmortem(self):
+        checks = [{"mismatch": "Density", "want": "2", "got": "3"}]
+        payload = eb._verify_entry_payload({
+            "ok": False, "data": {"checks": checks,
+                                 "auto_rollback": {"ok": True, "executed": True}},
+        })
+        self.assertEqual(payload["verify_checks"], checks)
+        self.assertNotIn("verify", payload)
+
+    def test_empty_data_is_silent(self):
+        self.assertEqual(eb._verify_entry_payload({"ok": True, "data": {}}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

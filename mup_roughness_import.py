@@ -744,9 +744,27 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
         checks.append({"mismatch": "peer_with_orography",
                        "want": {DISC_ENV_ROUGHNESS_DB: "1"}, "got": got_peer})
 
+    message = "挂载行落库校验通过"
+    if not ok:
+        # 失败时必须把「哪一项、期望什么、实际什么」带进 message：链路/界面只显示
+        # message，checks 留在 data 里给日志与复核用，不能让人只看到一句“未通过”。
+        detail = ""
+        for check in checks:
+            name = str(check.get("mismatch") or "").strip()
+            if not name:
+                continue
+            if "want" in check and "got" in check:
+                detail = "{}：期望 {}，实际 {}".format(name, check["want"], check["got"])
+            elif check.get("reason"):
+                detail = "{}：{}".format(name, check["reason"])
+            else:
+                detail = name
+            break
+        message = "挂载行落库校验未通过"
+        if detail:
+            message += "（{}）".format(detail[:400])
     return ImportResult(ok, ImportCode.OK if ok else ImportCode.VERIFY,
-                        "挂载行落库校验通过" if ok else "挂载行落库校验未通过",
-                        data={"checks": checks})
+                        message, data={"checks": checks})
 
 # --- 落库 -------------------------------------------------------------------
 def apply_plan(db: str, plan: WritePlan, allow_prod: bool = False) -> ImportResult:

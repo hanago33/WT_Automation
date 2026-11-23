@@ -255,7 +255,12 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
 
     summary = wt_project_workdir_parser.summarize_project_work_dir 的返回值；
     points  = wt_project_workdir_parser.collect_points 的返回值；
-    overrides 支持 site_name / synthesis_name（Launcher 的「站点名 / 综合名覆盖」）。
+    overrides 支持：
+      · site_name / synthesis_name —— Launcher 的「站点名 / 综合名覆盖」；
+      · cfd_threads —— CFD 计算核数（写者 --threads → DAS_NumberThreads）；
+      · synthesis_parallel_core —— 综合并行核数（synthesis sheet 的 parallel-core）；
+      · roughness_source / roughness_index —— 粗糙度库内源名与索引文件；
+      · mapping_step —— 绘图步长（角点跨度按它取整）。
     不读文件、不写盘，纯映射——单测直接喂合成 dict 即可。
     """
     summary = summary or {}
@@ -328,26 +333,34 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     }]
 
     # --- roughness：site + source + index-file ------------------------------
+    # 默认口径：无项目文件时用库内 Geoserver 内置源（GUI 默认项），项目不需要
+    # 单独准备「粗糙度输入文件夹」。人工在「项目参数预览」里显式指定 source/index
+    # 时以人工值为准——这是项目自带索引文件唯一能被正确挂载的通路。
     rough_kind = _text(summary.get("roughness_source")).lower()
-    rough_index = _text(summary.get("roughness_index"))
+    rough_override_source = _text(overrides.get("roughness_source"))
+    rough_override_index = _text(overrides.get("roughness_index"))
+    rough_index = rough_override_index or _text(summary.get("roughness_index"))
+    rough_source = rough_override_source or DEFAULT_ROUGHNESS_SOURCE
     if not rough_kind or rough_kind == "none":
         missing.append("粗糙度：项目无索引文件且未指定内置源")
         warnings.append("roughness.source 用内置默认 {}（解析结果为 none）"
-                        .format(DEFAULT_ROUGHNESS_SOURCE))
+                        .format(rough_source))
     elif rough_kind != "builtin":
         # project / explicit：项目自带索引文件，但「索引文件 → 库内源名」的配对归写者
         # 的官方配置（mup_roughness_import.official_pairs），本入口不解析安装目录。
-        warnings.append("粗糙度来自项目索引文件（{}）：本入口不解析「索引文件 → 库内源名」"
-                        "配对，source 暂写内置默认 {}，运行前请核对"
-                        .format(rough_index or "(未命名)", DEFAULT_ROUGHNESS_SOURCE))
+        if rough_override_source:
+            warnings.append("粗糙度来自项目索引文件（{}）：source 使用人工指定 {}，"
+                            "运行前请核对它对应的库内索引文件族"
+                            .format(rough_index or "(未命名)", rough_source))
+        else:
+            warnings.append("粗糙度来自项目索引文件（{}）：本入口不解析「索引文件 → 库内源名」"
+                            "配对，source 暂写内置默认 {}；可在「项目参数预览」里改"
+                            .format(rough_index or "(未命名)", rough_source))
     rows["roughness"] = [{
         "site": site_name,
-        "source": DEFAULT_ROUGHNESS_SOURCE,
+        "source": rough_source,
         "index-file": rough_index or None,
     }]
-    if rough_kind == "builtin":
-        missing.append("粗糙度：仅内置源（index={}），无项目自带粗糙度文件"
-                       .format(rough_index or "(空)"))
 
     # --- weather：每塔一行 --------------------------------------------------
     # weather.height 是**气象数据对象的测量高度**（厂商口径：导入气象数据时设置的数据高度，
@@ -534,6 +547,18 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     reference_dirs = _tim_sector_directions(reference_tim) if reference_tim else None
     cfd_row = {"site": site_name, "stability": 2,
                "climatology": reference_meteo or None}
+    cfd_threads = _text(overrides.get("cfd_threads"))
+    if cfd_threads:
+        try:
+            threads_value = int(cfd_threads)
+        except ValueError:
+            threads_value = 0
+        if threads_value <= 0:
+            errors.append("CFD 计算核数必须是正整数：{!r}".format(cfd_threads))
+        else:
+            cfd_row["threads"] = str(threads_value)
+            warnings.append("cfd.threads 由「项目参数预览」指定为 {}（写者 --threads → "
+                            "DAS_NumberThreads）".format(threads_value))
     if reference_dirs:
         cfd_row["directions"] = ",".join(str(item) for item in reference_dirs)
         warnings.append(
@@ -554,6 +579,18 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                            "description": "{}（项目文件夹自动生成）".format(project_name),
                            "seed": True,
                            "reference-climatology": reference_meteo or None}
+    parallel_core = _text(overrides.get("synthesis_parallel_core"))
+    if parallel_core:
+        try:
+            parallel_value = int(parallel_core)
+        except ValueError:
+            parallel_value = 0
+        if parallel_value <= 0:
+            errors.append("综合并行核数必须是正整数：{!r}".format(parallel_core))
+        else:
+            synthesis_row["parallel-core"] = parallel_value
+            warnings.append("synthesis.parallel-core 由「项目参数预览」指定为 {}"
+                            .format(parallel_value))
     turbine_points = [p for p in (points or [])
                       if _text(p.get("category")).upper() != "CFT"
                       and _text(p.get("name"))]

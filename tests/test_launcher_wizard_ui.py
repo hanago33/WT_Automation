@@ -287,14 +287,98 @@ class WizardPanelHarness(unittest.TestCase):
         text = self.app._wizard_plain_summary(0, report)
         self.assertIn("综合分析：按设置跳过", text)
 
-    def test_ctx_sync_shares_project_and_db(self):
+    def test_project_actions_require_a_selected_folder(self):
+        """未选项目时两个按钮禁用；选中真实目录后启用（清除按钮只在有选择时可用）。"""
+        self.assertEqual(str(self.app.btn_wizard_preview.cget("state")), "disabled")
+        self.assertEqual(str(self.app.btn_wizard_clear.cget("state")), "disabled")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app._wizard_refresh()
+        self.assertEqual(str(self.app.btn_wizard_preview.cget("state")), "normal")
+        self.assertEqual(str(self.app.btn_wizard_clear.cget("state")), "normal")
+
+    def test_reset_project_selection_clears_all_derived_state(self):
         self.app.project_work_dir = r"D:\项目\DEMO"
-        self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
-        self.app.ctx_workdir_var = tk.StringVar(value="")
-        self.app.ctx_db_var = tk.StringVar(value="")
-        self.app._ctx_sync()
-        self.assertIn("DEMO", self.app.ctx_workdir_var.get())
-        self.assertIn("MUPLocalDb_demo_verify", self.app.ctx_db_var.get())
+        self.app.project_params = {"cfdThreads": "8"}
+        self.app.project_mast_ids = ["M1"]
+        self.app.parsed_project_info = {"x": 1}
+        self.app.parsed_diag = {"hints": ["x"]}
+        self.app._reset_project_selection()
+        self.assertEqual(self.app.project_work_dir, "")
+        self.assertEqual(self.app.project_params, {})
+        self.assertEqual(self.app.project_mast_ids, [])
+        self.assertIsNone(self.app.parsed_project_info)
+        self.assertIsNone(self.app.parsed_diag)
+
+    def test_param_overrides_map_saved_values(self):
+        overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
+            "cfdThreads": "8",
+            "synthesisParallelCore": "4",
+            "roughnessSource": "WC10_2020",
+            "roughnessIndexFile": "ESA2020.txt",
+            "mappingStep": "100",
+            "unrelated": "x",
+        })
+        self.assertEqual(overrides, {
+            "cfd_threads": "8",
+            "synthesis_parallel_core": "4",
+            "roughness_source": "WC10_2020",
+            "roughness_index": "ESA2020.txt",
+            "mapping_step": "100",
+        })
+
+    def test_param_overrides_ignores_blank_values(self):
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_param_overrides(
+                {"cfdThreads": " ", "roughnessSource": None}), {})
+        self.assertEqual(WT_Launcher.LauncherApp._wizard_param_overrides(None), {})
+
+    def test_launch_chain_passes_saved_overrides(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {"cfdThreads": "8", "synthesisParallelCore": "4"}
+        self.app.wizard_site_var.set("")
+        self.app.wizard_dry_run_var.set(False)
+        self.app.wizard_skip_synthesis_var.set(True)
+        self.app._wizard_launch_chain("MUPLocalDb_demo_verify")
+        params = self.app._excel_chain_start.call_args[0][1]
+        self.assertEqual(params["cfd_threads"], "8")
+        self.assertEqual(params["synthesis_parallel_core"], "4")
+
+    def test_preview_dialog_builds_from_summary(self):
+        """预览窗口能真实建起来（Tk 选项/布局错误在这一层就暴露）。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        summary = {
+            "project_name": "DEMO",
+            "work_dir": tmp,
+            "terrain_file": os.path.join(tmp, "terrain.tif"),
+            "terrain_selection": "crs_4531",
+            "cft_info_file": os.path.join(tmp, "CFT信息.txt"),
+            "masts": [{"mastName": "M1"}],
+            "mast_data": [{"mastName": "M1", "tim": "m1-tim.txt"}],
+            "turbines": [{"name": "J1"}],
+            "turbine_curve": "wtg.wtg",
+            "roughness_source": "builtin",
+            "roughness_index": "ESA2020.txt",
+            "utm_x": "1", "utm_y": "2", "domain_radius_r": "3",
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(return_value=summary)
+        self.app._wizard_open_project_preview()
+        dialogs = [w for w in self.root.winfo_children()
+                   if isinstance(w, tk.Toplevel)]
+        self.assertTrue(dialogs)
+        for dialog in dialogs:
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            # 守卫测试禁止字面量销毁调用（防误销毁共享根）；这里销毁的是本用例自己
+            # 创建的 Toplevel，仍按既有约定用 getattr 取方法。
+            getattr(dialog, "destroy")()
 
     def test_wizard_goto_fix_maps_sheet_to_simple_section(self):
         self.app._wizard_last_failed_sheet = "roughness"

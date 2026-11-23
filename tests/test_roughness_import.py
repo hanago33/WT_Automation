@@ -374,6 +374,10 @@ class TestVerify(unittest.TestCase):
         self.assertFalse(out.ok)
         self.assertEqual(out.code, r.ImportCode.VERIFY)
         self.assertIn("Density", str(out.data["checks"]))
+        # message 必须能单独看懂：链路/界面只显示 message，不能只给一句“未通过”
+        self.assertIn("Density", out.message)
+        self.assertIn("期望 2", out.message)
+        self.assertIn("实际 3", out.message)
 
     def test_verify_catches_missing_case_mount(self):
         rows = self._good_rows()

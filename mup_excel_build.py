@@ -2457,6 +2457,21 @@ def _run_interface(script: str, argv: list[str], work_dir: Path,
             "stderr": completed.stderr.decode("utf-8", errors="replace")[-2000:]}
 
 
+def _verify_entry_payload(result: dict) -> dict:
+    """把接口的写后校验证据收进 manifest 的调用条目。
+
+    成功时保留 verify 明细；失败时保留 checks（逐项期望/实际）。链路与界面只显示
+    message，完整证据必须落盘，否则“校验未通过”无法复核。
+    """
+    data = result.get("data") or {}
+    payload = {}
+    if isinstance(data.get("verify"), dict):
+        payload["verify"] = data["verify"]
+    if not result.get("ok") and data.get("checks"):
+        payload["verify_checks"] = data["checks"]
+    return payload
+
+
 def _looks_dependency_shaped(result: dict) -> bool:
     """接口失败是否「前置对象不在」形状（PRECONDITION=7 或报文指名不存在/找不到）。
 
@@ -4271,16 +4286,19 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     result = _run_interface(INTERFACE_SCRIPTS[sheet], argv_full, work_dir,
                                             runner=runner)
                     in_flight_box["current"] = None
+                    result_data = result.get("data") or {}
                     entry = {"argv": argv_full, "exit_code": result["exit_code"],
                              "ok": result["ok"], "message": result["message"],
                              "code": result["code"]}
                     if result.get("issues"):
                         entry["issues"] = result["issues"]
+                    # 写后校验是“写成功但落库形状不对”的唯一证据：成功的 verify 明细
+                    # 与失败的 checks 都进 manifest，避免只剩一句“校验未通过”。
+                    entry.update(_verify_entry_payload(result))
                     # P1-1/P2-1：写者 verify 失败会自己执行 DB 回滚，结果在
                     # data.db_rollback（兼容字段 auto_rollback）。这里原样保留——
                     # 既让链级回滚知道「SQL 已经跑过、别再来一次」，也不再把它丢成
                     # 一句 message。executed=true ⇒ rollback_item 记 sql_already_rolled_back。
-                    result_data = result.get("data") or {}
                     db_rollback = result_data.get("db_rollback")
                     if not isinstance(db_rollback, dict):
                         db_rollback = result_data.get("auto_rollback")
