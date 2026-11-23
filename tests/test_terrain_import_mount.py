@@ -597,6 +597,73 @@ class TestStreamMountApplyAndGuards(unittest.TestCase):
         self.assertIn("零 Vault", src)
 
 
+class TestRoughnessPeerFamily(unittest.TestCase):
+    """P1-2：--require-peer 的「并列粗糙度」判定必须两族一起认。
+
+    粗糙度挂载行有两族（族表唯一口径 = mup_environment_library.ROUGHNESS_ENV_DISCRIMINATORS）：
+    基类 MTDSiteRoughnessData（文件型源、无对照表）+ 带对照表子类
+    MTDSiteRoughnessDataWithDatabase（OGC/Index 口径）。旧判据只认子类且要求「恰好 1 行」：
+    文件型基类行 ⇒ 假失败（--require-peer 把已写好的地形行自动回滚）；
+    多层叠加的 2 行 ⇒ 同样假失败。
+    """
+
+    def _verify(self, peer_rows, **spec_kw):
+        """peer 假库按 SQL 里**真的**判别值列表过滤（模拟 DB 的过滤语义）：
+
+        旧口径的 peer SQL 只列了带对照表子类 ⇒ 文件型基类行根本不会出现在结果里，
+        假库必须跟着 SQL 过滤，才能如实复现旧缺陷。
+        """
+        rows = dict(BASE_ROWS)
+        rows[M_PEER] = lambda sql: [[d, c] for d, c in peer_rows if t._lit(d) in sql]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            return t._verify_stream(DB, gold_plan(spec=sspec(**spec_kw)))
+
+    def _peer_check(self, out):
+        return [c for c in out.data["checks"]
+                if c.get("target") == "peer_with_roughness"][0]
+
+    def test_base_class_roughness_row_counts_as_peer(self):
+        out = self._verify([[t.DISC_ENV_OROGRAPHY, "1"], [t.DISC_ENV_ROUGHNESS, "1"]])
+        self.assertTrue(out.ok, out.data)
+        self.assertEqual(out.data["warnings"], [])
+        self.assertEqual(self._peer_check(out)["roughness_rows"], 1)
+
+    def test_require_peer_accepts_base_class_row(self):
+        """基类行在库里时 --require-peer 必须放行（旧口径在这里假失败并自动回滚）。"""
+        out = self._verify([[t.DISC_ENV_OROGRAPHY, "1"], [t.DISC_ENV_ROUGHNESS, "1"]],
+                           require_peer=True)
+        self.assertTrue(out.ok, out.data)
+        self.assertEqual(out.data["warnings"], [])
+
+    def test_require_peer_still_fails_without_any_roughness_row(self):
+        out = self._verify([[t.DISC_ENV_OROGRAPHY, "1"]], require_peer=True)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, t.ImportCode.VERIFY)
+        self.assertTrue(any(c.get("reason") == "--require-peer"
+                            for c in out.data["checks"]))
+
+    def test_stacked_roughness_rows_still_count_as_peer(self):
+        """多层叠加（stack）后站点有 2 行粗糙度：旧口径「恰好 1 行」会假失败。"""
+        out = self._verify([[t.DISC_ENV_OROGRAPHY, "1"], [t.DISC_ENV_ROUGHNESS_DB, "2"]])
+        self.assertTrue(out.ok, out.data)
+        self.assertEqual(out.data["warnings"], [])
+        self.assertEqual(self._peer_check(out)["roughness_rows"], 2)
+
+    def test_peer_query_covers_both_roughness_discriminators(self):
+        captured = []
+        base_fake = fake_db(BASE_ROWS)
+
+        def _fake(db, sql, timeout=120, var_width=None):
+            captured.append(sql)
+            return base_fake(db, sql, timeout=timeout, var_width=var_width)
+
+        with mock.patch.object(mw, "_query_rows", side_effect=_fake):
+            t._verify_stream(DB, gold_plan())
+        peer_sql = next(s for s in captured if "GROUP BY Discriminator" in s)
+        self.assertIn(t._lit(t.DISC_ENV_ROUGHNESS) + ",", peer_sql)
+        self.assertIn(t._lit(t.DISC_ENV_ROUGHNESS_DB), peer_sql)
+
+
 class TestGeodataMount(unittest.TestCase):
     """资料库扫描/选择：--mount-geodata 指向 dbo.GeoData（OGC 或已登记文件）。"""
 
@@ -686,6 +753,35 @@ class TestGeodataMount(unittest.TestCase):
             payload = json.loads((work / "plan.json").read_text(encoding="utf-8"))
         self.assertEqual(payload["plan"]["source_kind"], "file")
         self.assertEqual(payload["plan"]["data_file_id"], "file-oro-1")
+
+    def test_payload_note_follows_source_kind(self):
+        """回归 F1：plan.json 的 note 必须**按来源分支**，不许把文件型来源写成 OGC 流。
+
+        2026-11-23 W2 e2e 发现：--mount-geodata 指向已登记文件条目（source_kind=file）
+        时，载荷 note 仍写「地形数据来自 Geoserver OGC 流」——文件在 dbo.Files 里，
+        不在 Geoserver 侧，说明与事实不符（写库本身正确，仅文案错）。
+        """
+        cases = (
+            ("g-oro-ogc", "ogc", "Geoserver OGC 流", "已登记的 GeoData 文件条目"),
+            ("TILE_A", "file", "已登记的 GeoData 文件条目", "Geoserver OGC 流"),
+        )
+        for geodata, kind, expect, forbid in cases:
+            with self.subTest(geodata=geodata):
+                with tempfile.TemporaryDirectory() as tmp:
+                    args = t._build_parser().parse_args(
+                        ["--db", DB, "--site", "DEMO", "--mount-geodata", geodata,
+                         "--out-dir", str(Path(tmp) / "out")])
+                    with mock.patch.object(mw, "_query_rows",
+                                           side_effect=fake_db(BASE_ROWS)), \
+                            mock.patch.object(mw, "_run_sql",
+                                              side_effect=AssertionError("dry-run 不能写库")):
+                        out = t.dispatch(args)
+                    self.assertTrue(out.ok, out.message)
+                    work = Path(out.data["out_dir"])
+                    payload = json.loads((work / "plan.json").read_text(encoding="utf-8"))
+                self.assertEqual(payload["plan"]["source_kind"], kind)
+                self.assertIn(expect, payload["note"])
+                self.assertNotIn(forbid, payload["note"])
 
 
 def _load_tif_helper():

@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import mup_environment_library as mel
 import mup_vault_names
 
 __all__ = [
@@ -66,10 +67,17 @@ _DISC_TURBINE = "MTDElementWindTurbine"
 _DISC_MAPPING = "MTDElementMapping"
 _DISC_OROGRAPHY = "MTDSiteOrographyData"
 _DISC_GEODATA_FILE = "MTDGeoDataFile"
-_DISC_ROUGHNESS = "MTDSiteRoughnessDataWithDatabase"
 _DISC_CLIMATOLOGY = "MTDClimatologyMast"
 _DISC_CFD_OBJECT = "DASCFDObject"
 _DISC_WRA_OBJECT = "MTDWRAAnalysisObject"
+
+# 粗糙度挂载行族（判别值唯一口径 = mup_environment_library.ROUGHNESS_ENV_DISCRIMINATORS）：
+# 基类 MTDSiteRoughnessData（文件型源、无对照表）+ 带对照表子类
+# MTDSiteRoughnessDataWithDatabase（OGC/Index 口径）。
+# 只认子类时，文件型基类行会被判成「站点没挂粗糙度」⇒ 探针假 missing、链步骤假失败
+# （2026-11-23 codebuddy P1-1）。探针与 mup_terrain_import 的 --require-peer 并列检查
+# 共用这一份族表，不各抄一份。
+_ROUGHNESS_ENV_DISCRIMINATOR_LIST = mel.ROUGHNESS_ENV_DISCRIMINATOR_LIST
 
 # CFD 结果族的判别值：**唯一口径是 mup_vault_names.CFD_RESULT_DISCRIMINATORS**
 # （9 族 = CFDResultFiles×Files.Discriminator 的具名族；金样实测每 CFD 恰 9 行）。
@@ -370,16 +378,19 @@ PROBES = {
                  "「新建工程项目」（GUI 创建一个新建模 11-14 步）也会产它。"),
 
     "roughness_mounted": _atomic(
-        "站点粗糙度挂载（EnvironmentData→MTDSiteRoughnessDataWithDatabase）", "project",
+        "站点粗糙度挂载（EnvironmentData→MTDSiteRoughnessData/MTDSiteRoughnessDataWithDatabase）",
+        "project",
         # EnvironmentData.Parent_Id 直接指向 Sites.Id（mup_terrain_import:741 同口径），
         # 不是 Cases.Id：站点级对象，Case_EnvironmentDatas 才做 Case 侧关联。
+        # 判别值两族一起认：文件型基类行 MTDSiteRoughnessData（无对照表）也是挂载行，
+        # 只认 WithDatabase 会把它判成 missing（2026-11-23 codebuddy P1-1）。
         "SELECT COUNT(*) FROM dbo.EnvironmentData e WHERE e.Parent_Id=({site_sub}) AND "
-        "e.Discriminator='"
-        + _DISC_ROUGHNESS + "';",
+        "e.Discriminator IN (" + _ROUGHNESS_ENV_DISCRIMINATOR_LIST + ");",
         scope="site",
         # 链上真空白已填：mup_roughness_import（2026-11-05 落地）按表单直复刻粗糙度挂载行。
         boundary="已有写者 mup_roughness_import（2026-11-05 落地，站点粗糙度挂载 EnvironmentData"
-                 "+DataSource 行按表单直复刻）；队列里更早的板块「新建工程项目」"
+                 "+DataSource 行按表单直复刻；判别值含基类 MTDSiteRoughnessData 与带对照表"
+                 "子类 MTDSiteRoughnessDataWithDatabase 两族）；队列里更早的板块「新建工程项目」"
                  "（GUI 创建一个新建模 15-20 步）是既有产出者。"),
 
     "cfd_object_rows": _atomic(

@@ -622,6 +622,19 @@ class TestPlanShape(unittest.TestCase):
         self.assertTrue(any("粗糙度" in n for n in res.data["plan"]["notes"]),
                         res.data["plan"]["notes"])
 
+    def test_base_class_roughness_row_is_not_reported_missing(self):
+        """文件型基类行 MTDSiteRoughnessData 也是粗糙度数据，不该被报成「未挂粗糙度」。
+
+        旧判据只认带对照表子类 MTDSiteRoughnessDataWithDatabase ⇒ 挂了文件型基类行的
+        Case 会拿到一条假的「未挂粗糙度，CFD 地面粗糙度将走默认」备注
+        （2026-11-23 codebuddy P1-2 相邻项）。
+        """
+        res = plan_for(site="test", directions=[22],
+                       env_rows=[["MTDSiteOrographyData"], ["MTDSiteRoughnessData"]])
+        self.assertTrue(res.ok, res.message)
+        self.assertFalse(any("未挂粗糙度" in n for n in res.data["plan"]["notes"]),
+                         res.data["plan"]["notes"])
+
 
 class TestInputGuards(unittest.TestCase):
     def test_convergence_threshold_must_be_a_percentage(self):

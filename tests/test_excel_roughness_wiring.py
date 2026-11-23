@@ -11,6 +11,7 @@
 """
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mup_excel_build as eb  # noqa: E402
+import mup_environment_library as mel  # noqa: E402
 import mup_input_contract as nic  # noqa: E402
 import mup_section_readiness as sr  # noqa: E402
 
@@ -118,6 +120,25 @@ class TestManifestContract(unittest.TestCase):
         self.assertEqual(spec["readyProbe"], "site_case_rows")
         self.assertEqual(spec["outputProbe"], "roughness_mounted")
         self.assertEqual(spec["interface"], "mup_roughness_import.py")
+
+    def test_manifest_note_uses_the_same_roughness_family_as_the_probe(self):
+        """manifest 的 outputProbe 说明必须与探针口径一致：两族判别值都算挂载。
+
+        旧说明只写「即 MTDSiteRoughnessDataWithDatabase 判别值计数」，而探针已改成
+        基类 + 带对照表子类两族一起数（2026-11-23 codebuddy P1-1）：文案与判据漂移会
+        让人以为「只有带对照表的才算挂了粗糙度」。
+        """
+        raw = json.loads(eb.MANIFEST_PATH.read_text(encoding="utf-8"))
+        note = raw["excelOnlySections"]["roughness"]["note"]
+        for disc in mel.ROUGHNESS_ENV_DISCRIMINATORS:
+            # 判别值名互为前缀（MTDSiteRoughnessData ⊂ MTDSiteRoughnessDataWithDatabase），
+            # 所以要判「独立出现」：后面不接字母，否则基类名会被子类名顺带满足。
+            self.assertIsNotNone(re.search(r"%s(?![A-Za-z])" % disc, note),
+                                 "说明里没独立提到判别值 %s：%s" % (disc, note))
+        # 探针的 SQL 与说明同源：两族都在 IN 列表里
+        sql = sr._render_sql(sr.PROBES["roughness_mounted"], "DEMO")
+        for disc in mel.ROUGHNESS_ENV_DISCRIMINATORS:
+            self.assertIn("'" + disc + "'", sql)
 
     def test_gui_contract_validation_clean(self):
         """GUI 契约校验（validate_chain_manifest）不能报任何问题。"""
