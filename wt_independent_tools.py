@@ -548,6 +548,16 @@ class IndependentToolsApp:
                     getattr(self, "var_terrain_vault", None)):
             if var is not None and not var.get().strip() and vault:
                 var.set(vault)
+        # 服务器库形态（只有 FTP vault URI、没有本地 vault 根）默认勾选
+        # 「服务器结果」；本地库形态默认不勾选，仍走原来的本地路径导出。
+        # 用户手工改过勾选后，刷新配置不再覆盖（下次自动值变化时才重新应用）。
+        server_mode = (not vault) and bool(self._conn_info.get("vault_uri", ""))
+        var = getattr(self, "var_server_mode", None)
+        if var is not None:
+            prev_auto = getattr(self, "_server_mode_auto", None)
+            if prev_auto is None or bool(var.get()) == bool(prev_auto):
+                var.set(server_mode)
+            self._server_mode_auto = server_mode
         self._set_status("连接配置已刷新")
 
     # ---- 页签 1：综合结果导出 ----
@@ -576,6 +586,21 @@ class IndependentToolsApp:
         self.tree_cases = self._tree(
             case_box, ("综合号", "状态", "Case 名", "CaseGUID"), (70, 70, 220, 280),
             height=6)
+
+        mode = ttk.Frame(frame)
+        mode.pack(fill="x", pady=(0, 2))
+        self.var_server_mode = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            mode, text="服务器结果（FTP vault → 本地后解析）",
+            variable=self.var_server_mode).pack(side="left")
+        self.var_server_overwrite = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            mode, text="覆盖已有文件",
+            variable=self.var_server_overwrite).pack(side="left", padx=(10, 0))
+        ttk.Label(
+            mode, foreground="#8a5a00",
+            text="勾选后走 MupSendHost fetch：先 Save 到本地，再离线导出五件套"
+        ).pack(side="left", padx=(8, 0))
 
         out = ttk.Frame(frame)
         out.pack(fill="x", pady=(2, 6))
@@ -675,8 +700,15 @@ class IndependentToolsApp:
             messagebox.showerror("综合结果导出", "该行 CaseGUID 为空，无法导出。", parent=self.root)
             return
         out_dir = self.var_export_dir.get().strip() or str(default_export_dir())
-        vault = resolve_export_vault(self._conn_info.get("vault_root", ""))
         site_name = site.get("name", "")
+
+        # 服务器库形态：文件字节在 FTP vault，必须先 Save 到本地再解析。
+        # 走 MupSendHost 的 fetch 模式（只读，不建对象、不登录 HPC）。
+        if self.var_server_mode.get():
+            self._export_from_server(row, site_name, synthesis, out_dir)
+            return
+
+        vault = resolve_export_vault(self._conn_info.get("vault_root", ""))
         preview = ""
         try:
             names = export_name_preview(site_name, synthesis)
@@ -717,6 +749,119 @@ class IndependentToolsApp:
                 "综合结果导出",
                 "导出完成，共 {} 个文件：\n\n  {}\n\nmanifest：{}".format(
                     len(names), "\n  ".join(names), payload.manifest_path),
+                parent=self.root)
+
+        self._run_bg(work, done)
+
+    def _export_from_server(self, row, site_name, synthesis, out_dir):
+        """服务器库导出：vault Save 到本地 → 离线导出五件套（只读链）。"""
+        wra_id = str(row.get("wra_id", "") or "").strip()
+        if not wra_id:
+            messagebox.showerror(
+                "综合结果导出",
+                "该综合卡没有 WRAAnalysis.Id，无法定位服务器结果文件。\n"
+                "请先在「综合卡」里重新检索（查询会带出 WraId）。",
+                parent=self.root)
+            return
+        db = self._require_db(self._conn_info.get("db", ""), "服务器结果导出")
+        if not db:
+            return
+        vault_uri = (self._conn_info.get("vault_uri", "")
+                     or os.environ.get("MUP_SEND_VAULT_URI", "")
+                     or os.environ.get("MUP_VAULT_URI", "")).strip()
+        if not vault_uri:
+            messagebox.showerror(
+                "综合结果导出",
+                "连接配置没有 vault_uri，环境里也没有 MUP_SEND_VAULT_URI / "
+                "MUP_VAULT_URI。\n服务器库的结果文件必须先通过 vault 拉到本地。",
+                parent=self.root)
+            return
+        try:
+            from mup_send_host import redact_text
+            vault_display = redact_text(vault_uri)
+        except Exception:  # noqa: BLE001 —— 仅展示用
+            vault_display = vault_uri
+
+        overwrite = bool(getattr(self, "var_server_overwrite", None)
+                         and self.var_server_overwrite.get())
+        preview = ""
+        try:
+            names = export_name_preview(site_name, synthesis)
+            preview = "\n  ".join(
+                names[key] for key in ("frequency", "turbulence", "production",
+                                       "synthesis", "iec", "manifest"))
+        except Exception:  # noqa: BLE001 —— 预览失败不挡导出
+            preview = "(命名规则解析失败)"
+        if not messagebox.askyesno(
+                "综合结果导出",
+                "将从服务器库 + FTP vault 下载结果，再在本地解析：\n\n"
+                "  目标库：{}\n  站点：{}\n  综合：S{}\n  WRA：{}\n"
+                "  Vault：{}\n  输出目录：{}\n\n"
+                "将写出：\n  {}\n\n"
+                "只读（SELECT + vault 下载），不执行写库 SQL；"
+                "框架 Save 的副作用未观测。\n"
+                "覆盖已有文件：{}。继续？".format(
+                    db, site_name or "(未知)", synthesis, wra_id,
+                    vault_display, out_dir, preview,
+                    "是" if overwrite else "否（同名文件会失败）"),
+                parent=self.root):
+            return
+
+        self.btn_export.config(state="disabled")
+        self._set_status("服务器下载中…")
+
+        def work():
+            import mup_result_fetch
+
+            return mup_result_fetch.fetch_results(
+                wra_id, db=db, out_dir=out_dir, wrp_only=True, parse=True,
+                name=site_name, vault_uri=vault_uri, overwrite=overwrite,
+                env_extra={"MUP_SEND_VAULT_URI": vault_uri})
+
+        def done(ok, payload):
+            self.btn_export.config(state="normal")
+            if not ok:
+                self._set_status("服务器导出失败")
+                messagebox.showerror(
+                    "综合结果导出", export_error_message(payload), parent=self.root)
+                return
+            if not payload.get("ok"):
+                self._set_status("服务器导出失败：{}".format(payload.get("reason")))
+                warnings = "\n".join(
+                    "  " + str(item) for item in (payload.get("warnings") or []))
+                # 逐文件/逐解析项错误单独列出，避免只剩一个 reason。
+                details = []
+                for item in (payload.get("files") or []):
+                    if item.get("status") != "ok":
+                        details.append("  - {}（{}）：{}".format(
+                            item.get("displayName") or "(无文件名)",
+                            item.get("fileId") or "?",
+                            item.get("error") or "失败"))
+                for item in ((payload.get("parse") or {}).get("items") or []):
+                    if not item.get("ok"):
+                        details.append("  - 解析 {}：{}".format(
+                            Path(str(item.get("source") or "")).name or "?",
+                            item.get("error") or "失败"))
+                messagebox.showerror(
+                    "综合结果导出",
+                    "服务器结果导出失败（{}）。\n\n文件：{}\n{}{}{}".format(
+                        payload.get("reason"),
+                        len(payload.get("files") or []),
+                        "\n".join(details),
+                        "\n\n" if details and warnings else "",
+                        warnings),
+                    parent=self.root)
+                return
+            parsed = (payload.get("parse") or {}).get("items") or []
+            files = payload.get("files") or []
+            self._set_status("服务器导出完成：{} 个下载 / {} 份解析".format(
+                len(files), len(parsed)))
+            messagebox.showinfo(
+                "综合结果导出",
+                "服务器结果下载并解析完成。\n\n"
+                "  下载：{} 个文件 → {}\n  解析：{} 份 → {}".format(
+                    len(files), payload.get("outDir"),
+                    len(parsed), payload.get("parseOutDir") or payload.get("outDir")),
                 parent=self.root)
 
         self._run_bg(work, done)
