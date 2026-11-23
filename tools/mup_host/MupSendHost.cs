@@ -1,6 +1,6 @@
 // ==========================================================================
 //  MupSendHost.cs
-//  Unified MUP send host: CFD compute + WRA (synthesis) compute.
+//  Unified MUP host: CFD compute + WRA (synthesis) compute + result file fetch.
 //
 //  Design notes (see README.md for the full contract):
 //   * Every parameter comes from environment variables. Nothing about a
@@ -10,6 +10,10 @@
 //     references to MUP and it can be rebuilt with the .NET 4.0 compiler.
 //   * The host never writes to the MUP database. The only SQL it issues are
 //     SELECT statements used for fail-closed pre-flight checks.
+//   * kind=fetch only reads: it asks the vault-backed MTDFileObject to pull
+//     each requested file into the local MUP cache, then copies those bytes
+//     to a caller-owned directory. It never touches compute objects and never
+//     sends anything to the HPC.
 //   * "Add" is called exactly once per run. The keep alive loop stops as
 //     soon as a terminal status is observed (this is the fix for the old
 //     intranet host that kept polling for 240 minutes after the CFD had
@@ -129,10 +133,16 @@ namespace MupSendHost
         private static readonly Regex PasswordRx = new Regex("(?i)(password|pwd)\\s*=\\s*[^;]*", RegexOptions.Compiled);
         private static readonly Regex UserInfoRx = new Regex("(?<=://)[^/@]*@", RegexOptions.Compiled);
 
+        public static string Text(string text)
+        {
+            if (text == null) return null;
+            string result = PasswordRx.Replace(text, "$1=<REDACTED>");
+            return UserInfoRx.Replace(result, "<REDACTED>@");
+        }
+
         public static string ConnectionString(string cs)
         {
-            if (cs == null) return null;
-            return PasswordRx.Replace(cs, "$1=<REDACTED>");
+            return Text(cs);
         }
 
         public static string VaultUri(string uri)
@@ -174,7 +184,10 @@ namespace MupSendHost
 
         public void Emit(string json)
         {
-            string line = "EVT " + json;
+            // All events pass through the same redaction boundary as the log:
+            // exception messages from MUP/FTP can contain a vault URI or a
+            // connection-string fragment. See Redact.Text.
+            string line = "EVT " + Redact.Text(json);
             lock (_lock)
             {
                 try { Console.Out.WriteLine(line); Console.Out.Flush(); } catch (Exception) { }
@@ -219,7 +232,8 @@ namespace MupSendHost
 
         public void Line(string message)
         {
-            string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "] " + message;
+            string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                + "] " + Redact.Text(message);
             lock (_lock)
             {
                 try { Console.Out.WriteLine(line); Console.Out.Flush(); } catch (Exception) { }
@@ -524,6 +538,12 @@ namespace MupSendHost
         public bool DiagGraph;
         public string EventsPath = "";
         public string LogPath = "";
+
+        // kind=fetch only. FetchFiles is a semicolon/comma separated list of
+        // Files.Id values, or "@<path>" to read one id per line.
+        public string FetchFiles = "";
+        public string FetchOutDir = "";
+        public bool FetchOverwrite;
     }
     internal sealed class HostRunner
     {
@@ -579,7 +599,10 @@ namespace MupSendHost
                 + " template=" + _o.HpcTemplate + " version=" + _o.HpcVersion + " apiMode=" + _o.HpcApiMode
                 + " timeoutMin=" + _o.TimeoutMinutes + " pollSec=" + _o.PollSeconds
                 + " nosubmit=" + _o.NoSubmit + " diag=" + _o.DiagGraph
-                + " insecureTls=" + _o.InsecureTls);
+                + " insecureTls=" + _o.InsecureTls
+                + " fetchFiles=" + (_o.FetchFiles == null ? "" : _o.FetchFiles.Length.ToString(CultureInfo.InvariantCulture) + " chars")
+                + " fetchOut=" + _o.FetchOutDir
+                + " fetchOverwrite=" + _o.FetchOverwrite);
             _log.Line("db=" + Redact.ConnectionString(_o.ConnectionString));
 
             int rc = ExitCodes.RuntimeError;
@@ -622,20 +645,32 @@ namespace MupSendHost
             _o.NoSubmit = Env.Flag("MUP_SEND_NOSUBMIT");
             _o.TimeoutMinutes = Env.Int("MUP_SEND_TIMEOUT_MIN", 240, 1);
             _o.PollSeconds = Env.Int("MUP_SEND_POLL_SEC", 20, 1);
+            _o.FetchFiles = Env.Get("MUP_SEND_FETCH_FILES");
+            _o.FetchOutDir = Env.Get("MUP_SEND_FETCH_OUT");
+            _o.FetchOverwrite = Env.Flag("MUP_SEND_FETCH_OVERWRITE");
 
             string diag = Env.Get("MUP_SEND_DIAG");
             _o.DiagGraph = diag != null && diag.ToLowerInvariant() == "graph";
 
-            if (_o.Kind == null) problems.Add("MUP_SEND_KIND is required (cfd|wra)");
-            else if (_o.Kind != "cfd" && _o.Kind != "wra") problems.Add("MUP_SEND_KIND must be 'cfd' or 'wra'");
+            bool isFetch = String.Equals(_o.Kind, "fetch", StringComparison.OrdinalIgnoreCase);
+            if (_o.Kind == null) problems.Add("MUP_SEND_KIND is required (cfd|wra|fetch)");
+            else if (_o.Kind != "cfd" && _o.Kind != "wra" && !isFetch) problems.Add("MUP_SEND_KIND must be 'cfd', 'wra' or 'fetch'");
             if (_o.ConnectionString == null) problems.Add("MUP_SEND_DB_CONN (or MUP_SB_CONN) is required");
-            if (_o.CaseId == null) problems.Add("MUP_SEND_CASE (or MUP_SB_CASE) is required");
-            if (_o.Subject == null) problems.Add("MUP_SEND_SUBJECT (or MUP_SB_COMP) is required");
-            if (_o.Login == null) problems.Add("MUP_SEND_LOGIN (or MUP_SB_LOGIN) is required");
+            if (isFetch)
+            {
+                if (_o.FetchFiles == null) problems.Add("MUP_SEND_FETCH_FILES is required for kind=fetch");
+                if (_o.FetchOutDir == null) problems.Add("MUP_SEND_FETCH_OUT is required for kind=fetch");
+            }
+            else
+            {
+                if (_o.CaseId == null) problems.Add("MUP_SEND_CASE (or MUP_SB_CASE) is required");
+                if (_o.Subject == null) problems.Add("MUP_SEND_SUBJECT (or MUP_SB_COMP) is required");
+                if (_o.Login == null) problems.Add("MUP_SEND_LOGIN (or MUP_SB_LOGIN) is required");
+                if (_o.HpcUrl == null) problems.Add("MUP_SEND_HPC_URL is required");
+                if (_o.HpcLogin == null) problems.Add("MUP_SEND_HPC_LOGIN is required");
+                if (_o.HpcPassword == null) problems.Add("MUP_SEND_HPC_PASSWORD (or MUP_HPC_PW) is required");
+            }
             if (_o.VaultUri == null) problems.Add("MUP_SEND_VAULT_URI (or MUP_SB_VAULT) is required and has no default");
-            if (_o.HpcUrl == null) problems.Add("MUP_SEND_HPC_URL is required");
-            if (_o.HpcLogin == null) problems.Add("MUP_SEND_HPC_LOGIN is required");
-            if (_o.HpcPassword == null) problems.Add("MUP_SEND_HPC_PASSWORD (or MUP_HPC_PW) is required");
 
             if (_o.HpcTemplate == null) _o.HpcTemplate = "MTDJobs";
             if (_o.HpcVersion == null) _o.HpcVersion = "HPC_2019";
@@ -779,6 +814,39 @@ namespace MupSendHost
             json += "}";
             _ev.Emit(json);
         }
+
+        private void EmitFetch(string id, string name, string path, long localSize,
+            long expectedSize, int remoteStatus, bool sizeOk, string error)
+        {
+            string json = "{\"event\":\"fetch\",\"id\":" + Json.Str(id);
+            if (name != null) json += ",\"name\":" + Json.Str(name);
+            if (path != null) json += ",\"path\":" + Json.Str(path);
+            json += ",\"size\":" + Json.Num(localSize)
+                + ",\"expectedSize\":" + Json.Num(expectedSize)
+                + ",\"remoteStatus\":" + Json.Num(remoteStatus)
+                + ",\"sizeOk\":" + Json.Bool(sizeOk);
+            if (error != null) json += ",\"error\":" + Json.Str(error);
+            json += "}";
+            _ev.Emit(json);
+            _log.Line("fetch " + (error == null ? "ok" : "FAILED")
+                + " id=" + id
+                + " name=" + (name == null ? "" : name)
+                + " size=" + localSize + "/" + expectedSize
+                + " remoteStatus=" + remoteStatus
+                + (error == null ? "" : " error=" + error));
+        }
+
+        private void EmitFetchSummary(int requested, int ok, int failed, string outDir)
+        {
+            string json = "{\"event\":\"fetch_summary\",\"requested\":" + Json.Num(requested)
+                + ",\"ok\":" + Json.Num(ok)
+                + ",\"failed\":" + Json.Num(failed)
+                + ",\"outDir\":" + Json.Str(outDir)
+                + "}";
+            _ev.Emit(json);
+            _log.Line("fetch_summary requested=" + requested + " ok=" + ok
+                + " failed=" + failed + " outDir=" + outDir);
+        }
         // ------------------------------------------------------------------
         // main flow
         // ------------------------------------------------------------------
@@ -830,6 +898,14 @@ namespace MupSendHost
             object vault = BuildVault();
             if (vault == null) return ExitCodes.RuntimeError;
             EmitStage("vault", true, Redact.VaultUri(_o.VaultUri));
+
+            // ---- fetch mode -------------------------------------------------
+            // No compute object, no controller, no HPC login: the fetch path is
+            // deliberately separate so a result pull can never submit a job.
+            if (String.Equals(_o.Kind, "fetch", StringComparison.OrdinalIgnoreCase))
+            {
+                return RunFetch(provider, vault);
+            }
 
             // ---- container + managers ---------------------------------------
             object container = BuildContainer(provider, vault);
@@ -1268,6 +1344,379 @@ namespace MupSendHost
                 return null;
             }
             return vault;
+        }
+
+        // ------------------------------------------------------------------
+        // fetch mode: vault-backed MTDFileObject -> local caller directory
+        // ------------------------------------------------------------------
+        private int RunFetch(object provider, object vault)
+        {
+            Type fileType = Reflect.FindType(_types, "MTDFileObject");
+            if (fileType == null)
+            {
+                _log.Line("MTDFileObject not found");
+                EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                return ExitCodes.ConfigError;
+            }
+            MethodInfo save = FindFileSaveMethod(fileType, vault);
+            if (save == null)
+            {
+                _log.Line("MTDFileObject.Save(IMTDFileVault, IProgress, CancellationToken, long) not found");
+                EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                return ExitCodes.ConfigError;
+            }
+            MethodInfo openRead = FindFileOpenReadMethod(fileType);
+
+            string outDir;
+            try
+            {
+                outDir = Path.GetFullPath(_o.FetchOutDir);
+                Directory.CreateDirectory(outDir);
+            }
+            catch (Exception ex)
+            {
+                _log.Line("fetch output directory failed: " + Reflect.Flatten(ex));
+                EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                return ExitCodes.ConfigError;
+            }
+
+            List<string> ids;
+            try
+            {
+                ids = ReadFetchIds(_o.FetchFiles);
+            }
+            catch (Exception ex)
+            {
+                _log.Line("cannot read MUP_SEND_FETCH_FILES: " + Reflect.Flatten(ex));
+                EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                return ExitCodes.ConfigError;
+            }
+            if (ids.Count == 0)
+            {
+                _log.Line("fetch requested no file ids");
+                EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                return ExitCodes.ConfigError;
+            }
+
+            EmitStage("fetch", true, "requested " + ids.Count + " file(s); output " + outDir);
+            int okCount = 0;
+            int failCount = 0;
+            HashSet<string> usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < ids.Count; i++)
+            {
+                string id = ids[i];
+                object file = ProviderFirstOrDefault(provider, fileType, id);
+                if (file == null)
+                {
+                    EmitFetch(id, null, null, -1, -1, -1, false,
+                        "file row not found in the MUP database");
+                    failCount++;
+                    continue;
+                }
+
+                string displayName = AsString(Reflect.GetProp(file, "DisplayName"));
+                string remotePath = AsString(Reflect.GetProp(file, "Path"));
+                long expectedSize = AsLong(Reflect.GetProp(file, "Size"));
+                int remoteStatus = AsInt(Reflect.GetProp(file, "RemoteStatus"));
+
+                string baseName = SafeFileName(displayName);
+                if (baseName == null) baseName = SafeFileName(remotePath);
+                if (baseName == null) baseName = "result_" + SafeId(id) + ".bin";
+                string name = UniqueName(baseName, id, usedNames);
+                string target = Path.Combine(outDir, name);
+
+                if (remoteStatus != 0)
+                {
+                    EmitFetch(id, name, null, -1, expectedSize, remoteStatus, false,
+                        "remote status " + remoteStatus + " is not Alive(0); the vault copy is not available");
+                    failCount++;
+                    continue;
+                }
+                if (File.Exists(target) && !_o.FetchOverwrite)
+                {
+                    EmitFetch(id, name, target, -1, expectedSize, remoteStatus, false,
+                        "local file already exists (set MUP_SEND_FETCH_OVERWRITE=1 to replace it)");
+                    failCount++;
+                    continue;
+                }
+
+                string copyError = null;
+                long localSize = -1;
+                string temp = target + ".part";
+                try
+                {
+                    // Save() is what pulls the bytes from the remote vault into the
+                    // MUP cache; OpenRead() alone only sees an existing local cache.
+                    object saved = save.Invoke(file, new object[] { vault, null, CancellationToken.None, (long)0 });
+                    if (saved is bool && !(bool)saved)
+                    {
+                        copyError = "MTDFileObject.Save(vault) returned false";
+                    }
+                    else
+                    {
+                        Stream source = null;
+                        if (openRead != null)
+                        {
+                            source = openRead.Invoke(file, null) as Stream;
+                        }
+                        if (source != null)
+                        {
+                            using (source)
+                            using (FileStream fs = new FileStream(temp, FileMode.Create, FileAccess.Write))
+                            {
+                                source.CopyTo(fs);
+                            }
+                        }
+                        else
+                        {
+                            string cached = TryLocalCachePath(vault, remotePath);
+                            if (cached == null)
+                            {
+                                copyError = "OpenRead returned no stream and the local cache path for the vault copy does not exist";
+                            }
+                            else
+                            {
+                                File.Copy(cached, temp, true);
+                            }
+                        }
+                        if (copyError == null)
+                        {
+                            localSize = new FileInfo(temp).Length;
+                            if (expectedSize >= 0 && localSize != expectedSize)
+                            {
+                                // Validate the temp copy BEFORE touching target:
+                                // overwrite mode must never lose the old good file
+                                // because the vault served a truncated copy.
+                                copyError = "size mismatch: downloaded " + localSize
+                                    + " bytes, database says " + expectedSize;
+                            }
+                            else if (File.Exists(target))
+                            {
+                                // Replace atomically on the same volume. If it
+                                // fails, target is left unchanged and the temp
+                                // file is removed in finally.
+                                File.Replace(temp, target, null);
+                            }
+                            else
+                            {
+                                File.Move(temp, target);
+                            }
+                        }
+                    }
+                }
+                catch (TargetInvocationException tie)
+                {
+                    copyError = Reflect.Flatten(tie.InnerException ?? tie);
+                }
+                catch (Exception ex)
+                {
+                    copyError = Reflect.Flatten(ex);
+                }
+                finally
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); }
+                    catch (Exception) { }
+                }
+
+                bool sizeOk = copyError == null;
+                if (copyError != null)
+                {
+                    EmitFetch(id, name, null, localSize, expectedSize, remoteStatus, false, copyError);
+                    failCount++;
+                    continue;
+                }
+
+                EmitFetch(id, name, target, localSize, expectedSize, remoteStatus, sizeOk, null);
+                okCount++;
+            }
+
+            EmitFetchSummary(ids.Count, okCount, failCount, outDir);
+            if (failCount == 0)
+            {
+                EmitResult(true, ExitCodes.Success, "success", -1, -1, -1);
+                return ExitCodes.Success;
+            }
+            EmitResult(false, ExitCodes.RuntimeError, "fetch_failed", -1, -1, -1);
+            return ExitCodes.RuntimeError;
+        }
+
+        private static MethodInfo FindFileSaveMethod(Type fileType, object vault)
+        {
+            MethodInfo[] methods = fileType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                if (methods[i].Name != "Save") continue;
+                ParameterInfo[] ps = methods[i].GetParameters();
+                if (ps.Length != 4) continue;
+                if (!ps[0].ParameterType.IsInstanceOfType(vault)) continue;
+                if (ps[2].ParameterType != typeof(CancellationToken)) continue;
+                if (ps[3].ParameterType != typeof(long)) continue;
+                return methods[i];
+            }
+            return null;
+        }
+
+        private static MethodInfo FindFileOpenReadMethod(Type fileType)
+        {
+            MethodInfo[] methods = fileType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                if (methods[i].Name != "OpenRead") continue;
+                if (methods[i].GetParameters().Length != 0) continue;
+                if (!typeof(Stream).IsAssignableFrom(methods[i].ReturnType)) continue;
+                return methods[i];
+            }
+            return null;
+        }
+
+        private static List<string> ReadFetchIds(string spec)
+        {
+            List<string> ids = new List<string>();
+            string text = spec;
+            if (text.StartsWith("@", StringComparison.Ordinal))
+            {
+                text = File.ReadAllText(text.Substring(1));
+            }
+            string[] parts = text.Split(
+                new char[] { ';', ',', '\r', '\n', '\t' },
+                StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string id = parts[i].Trim();
+                if (id.Length == 0) continue;
+                bool seen = false;
+                for (int j = 0; j < ids.Count; j++)
+                {
+                    if (String.Equals(ids[j], id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) ids.Add(id);
+            }
+            return ids;
+        }
+
+        private static string SafeFileName(string raw)
+        {
+            if (String.IsNullOrEmpty(raw)) return null;
+            string leaf = Path.GetFileName(raw);
+            if (String.IsNullOrEmpty(leaf)) return null;
+            char[] invalid = Path.GetInvalidFileNameChars();
+            StringBuilder sb = new StringBuilder(leaf.Length);
+            for (int i = 0; i < leaf.Length; i++)
+            {
+                char c = leaf[i];
+                bool bad = false;
+                for (int j = 0; j < invalid.Length; j++)
+                {
+                    if (invalid[j] == c)
+                    {
+                        bad = true;
+                        break;
+                    }
+                }
+                sb.Append(bad ? '_' : c);
+            }
+            string clean = sb.ToString().Trim().TrimEnd('.');
+            if (clean.Length == 0 || clean == "." || clean == "..") return null;
+            return clean;
+        }
+
+        private static string SafeId(string raw)
+        {
+            if (String.IsNullOrEmpty(raw)) return "file";
+            StringBuilder sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                bool ok = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || c == '-';
+                if (ok) sb.Append(c);
+            }
+            string clean = sb.ToString();
+            return clean.Length == 0 ? "file" : clean;
+        }
+
+        private static string UniqueName(string name, string id, HashSet<string> used)
+        {
+            string candidate = name;
+            if (used.Contains(candidate))
+            {
+                string suffix = SafeId(id);
+                if (suffix.Length > 8) suffix = suffix.Substring(0, 8);
+                candidate = Path.GetFileNameWithoutExtension(name) + "_" + suffix
+                    + Path.GetExtension(name);
+            }
+            string stem = Path.GetFileNameWithoutExtension(candidate);
+            string ext = Path.GetExtension(candidate);
+            int n = 2;
+            while (used.Contains(candidate))
+            {
+                candidate = stem + "_" + n.ToString(CultureInfo.InvariantCulture) + ext;
+                n++;
+            }
+            used.Add(candidate);
+            return candidate;
+        }
+
+        private static string TryLocalCachePath(object vault, string remotePath)
+        {
+            if (String.IsNullOrEmpty(remotePath)) return null;
+            object raw = Reflect.GetProp(vault, "Local");
+            // Local may be a string or a DirectoryInfo; ToString() covers both.
+            string root = AsString(raw);
+            if (String.IsNullOrEmpty(root)) return null;
+            string relative = remotePath.Replace('/', Path.DirectorySeparatorChar)
+                .TrimStart(Path.DirectorySeparatorChar);
+            // Files.Path is data from the database; never let an absolute path
+            // or a .. segment read outside the vault cache root.
+            if (Path.IsPathRooted(relative)) return null;
+            string[] parts = relative.Split(Path.DirectorySeparatorChar);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (parts[i] == "..") return null;
+            }
+            try
+            {
+                string rootFull = Path.GetFullPath(root);
+                string candidate = Path.GetFullPath(Path.Combine(rootFull, relative));
+                string prefix = rootFull.TrimEnd(Path.DirectorySeparatorChar)
+                    + Path.DirectorySeparatorChar;
+                if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return null;
+                return File.Exists(candidate) ? candidate : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static string AsString(object value)
+        {
+            if (value == null) return null;
+            string s = value as string;
+            if (s != null) return s;
+            return Convert.ToString(value, CultureInfo.InvariantCulture);
+        }
+
+        private static long AsLong(object value)
+        {
+            if (value == null) return -1;
+            try { return Convert.ToInt64(value, CultureInfo.InvariantCulture); }
+            catch (Exception) { return -1; }
+        }
+
+        private static int AsInt(object value)
+        {
+            if (value == null) return -1;
+            try { return Convert.ToInt32(value, CultureInfo.InvariantCulture); }
+            catch (Exception) { return -1; }
         }
 
         private object BuildContainer(object provider, object vault)

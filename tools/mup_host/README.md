@@ -1,7 +1,11 @@
-# MUP 发送宿主（CFD / 综合 WRA）
+# MUP 宿主（CFD / 综合发送 + 结果文件下载）
 
-一个**统一的、可参数化**的 MUP 发送宿主：把 MUP 的「CFD 计算」和「综合计算」
-发送到 HPC 集群，**不依赖 MUP GUI**。
+一个**统一的、可参数化**的 MUP 宿主：
+
+* `cfd` / `wra`：把「CFD 计算」和「综合计算」发送到 HPC 集群；
+* `fetch`：把服务器库的结果文件从 FTP vault 拉到本地目录，供离线解析。
+
+全部**不依赖 MUP GUI**。
 
 宿主是**反射宿主**：运行时从 MUP 安装目录加载程序集，不需要编译期引用 MUP 的 DLL，
 因此可以用 .NET 4.0 自带的 `csc.exe` 编译，源码保持 C# 5 语法。
@@ -40,17 +44,20 @@ build_host.bat
 
 | 变量 | 必填 | 默认 | 说明 |
 |---|---|---|---|
-| `MUP_SEND_KIND` | 是 | — | `cfd` 或 `wra` |
+| `MUP_SEND_KIND` | 是 | — | `cfd`、`wra` 或 `fetch` |
 | `MUP_SEND_DB_CONN` | 是 | — | MUP 数据库连接串；兼容回退 `MUP_SB_CONN` |
-| `MUP_SEND_CASE` | 是 | — | Case GUID；兼容回退 `MUP_SB_CASE` |
-| `MUP_SEND_SUBJECT` | 是 | — | CFD：`ComputationObject.Id`；WRA：`WRAAnalysis.Id` 或 `ComputationObject_Id`（宿主自行解析）；CFD 兼容 `MUP_SB_COMP` |
-| `MUP_SEND_LOGIN` | 是 | — | `dbo.Identities.Login`；兼容回退 `MUP_SB_LOGIN` |
+| `MUP_SEND_CASE` | `cfd`/`wra` | — | Case GUID；兼容回退 `MUP_SB_CASE` |
+| `MUP_SEND_SUBJECT` | `cfd`/`wra` | — | CFD：`ComputationObject.Id`；WRA：`WRAAnalysis.Id` 或 `ComputationObject_Id`（宿主自行解析）；CFD 兼容 `MUP_SB_COMP` |
+| `MUP_SEND_LOGIN` | `cfd`/`wra` | — | `dbo.Identities.Login`；兼容回退 `MUP_SB_LOGIN` |
 | `MUP_SEND_MUP_DIR` | 否 | `H:\Program Files\Meteodyn\MeteodynUniverse` → `C:\Program Files\Meteodyn\MeteodynUniverse` → `MUP_INSTALL_DIR` | MUP 安装目录（宿主从这里加载 DLL） |
 | `MUP_SEND_SETTINGS` | 否 | `<MUP_DIR>\PROD_MUPSmartClient.ini` | 套件配置文件；兼容回退 `MUP_SETTINGS` |
 | `MUP_SEND_VAULT_URI` | 是 | **无默认值** | 远端文件库 URI，例如 `ftp://user@host:21`；兼容回退 `MUP_SB_VAULT` |
-| `MUP_SEND_HPC_URL` | 是 | — | 集群地址，例如 `https://host` |
-| `MUP_SEND_HPC_LOGIN` | 是 | — | 集群登录名 |
-| `MUP_SEND_HPC_PASSWORD` | 是 | — | 集群口令（**明文**）。宿主内部用 `MUPConfigurationHPCSettings.SetPassword` 加密后使用；**绝不打印、绝不落盘**；兼容回退 `MUP_HPC_PW` |
+| `MUP_SEND_HPC_URL` | `cfd`/`wra` | — | 集群地址，例如 `https://host` |
+| `MUP_SEND_HPC_LOGIN` | `cfd`/`wra` | — | 集群登录名 |
+| `MUP_SEND_HPC_PASSWORD` | `cfd`/`wra` | — | 集群口令（**明文**）。宿主内部用 `MUPConfigurationHPCSettings.SetPassword` 加密后使用；**绝不打印、绝不落盘**；兼容回退 `MUP_HPC_PW` |
+| `MUP_SEND_FETCH_FILES` | `fetch` | — | 要下载的 `Files.Id`；分号/逗号分隔，或 `@<文件>`（每行一个） |
+| `MUP_SEND_FETCH_OUT` | `fetch` | — | 本地输出目录（宿主会创建）；文件按 `DisplayName` 落盘 |
+| `MUP_SEND_FETCH_OVERWRITE` | 否 | `0` | `1` 允许覆盖已存在的同名本地文件 |
 | `MUP_SEND_HPC_TEMPLATE` | 否 | `MTDJobs` | 作业模板名 |
 | `MUP_SEND_HPC_VERSION` | 否 | `HPC_2019` | 枚举名必须存在（本机 MUP 1.10.1 有 `HPC_2012` / `HPC_2016` / `HPC_2019`） |
 | `MUP_SEND_HPC_API_MODE` | 否 | `MICROSOFT` | 枚举名必须存在（`MICROSOFT` / `METEODYN`） |
@@ -65,14 +72,17 @@ build_host.bat
 **脱敏**：连接串中的 `Password=` / `Pwd=`、HPC 口令、以及 vault URI 中的 userinfo
 （`ftp://user:<PASSWORD>@host`）在日志和事件里一律替换为 `<REDACTED>`。
 
+`fetch` 模式**不读** `MUP_SEND_CASE` / `MUP_SEND_SUBJECT` / `MUP_SEND_LOGIN` /
+`MUP_SEND_HPC_*`：它只连数据库读元数据、连 vault 拉字节，不建计算对象、不提交作业。
+
 ---
 
 ## 3. 退出码
 
 | 码 | 含义 |
 |---|---|
-| `0` | 成功（目标进入终态成功） |
-| `1` | 装配/运行异常 |
+| `0` | 成功（目标进入终态成功；`fetch` 全部文件下载并复核通过） |
+| `1` | 装配/运行异常；`fetch` 有文件下载失败或大小不符 |
 | `2` | 配置或输入校验失败（含 WRA 前置检查不通过、目标对象找不到） |
 | `3` | `dispatcher.Add` 返回 null（没有 controller 命中；WRA 已算过也会走这里） |
 | `4` | `dispatcher.Add` 抛异常 |
@@ -119,12 +129,14 @@ build_host.bat
 所有字符串都做 JSON 转义，**不含任何口令**。
 
 ```jsonc
-{"event":"stage","stage":"principal|suite|provider|container|vault|hpc|login|subject|register","ok":true}
+{"event":"stage","stage":"principal|suite|provider|container|vault|fetch|hpc|login|subject|register","ok":true}
 {"event":"subject","kind":"cfd|wra","id":"...","name":"...","compId":"...","synthesisNumber":1}
 {"event":"add","returned":"MTDComputationControllerObject|NULL","errorCount":0}
 {"event":"start","target":"elevation|cfd|wra","ok":true,"hpcJobId":0}
 {"event":"poll","elapsedSec":0,"scope":"elevation|cfd|wra","status":4,"finalStatus":0,"hpcJobId":0,"progress":12}
-{"event":"result","ok":true,"exitCode":0,"reason":"success|terminal_failure|timeout|nosubmit|diag|config_error|error","status":9,"finalStatus":9,"hpcJobId":0,"elapsedSec":0}
+{"event":"fetch","id":"<Files.Id>","name":"x.wrp","path":"D:\\out\\x.wrp","size":668556,"expectedSize":668556,"remoteStatus":0,"sizeOk":true}
+{"event":"fetch_summary","requested":1,"ok":1,"failed":0,"outDir":"D:\\out"}
+{"event":"result","ok":true,"exitCode":0,"reason":"success|fetch_failed|terminal_failure|timeout|nosubmit|diag|config_error|error","status":9,"finalStatus":9,"hpcJobId":0,"elapsedSec":0}
 ```
 
 附加（非必需但稳定）的字段：
@@ -141,7 +153,7 @@ build_host.bat
 
 ---
 
-## 6. 两种模式
+## 6. 三种模式
 
 ### 6.1 `cfd`
 
@@ -187,6 +199,23 @@ build_host.bat
 7. `dispatcher.Add(wra, true, false, out errors)` 只调用一次；
 8. **没有高程父链**：对返回的 `MTDComputationControllerObject` 直接 `Start(false, 0)`；
 9. 保活轮询直到综合到终态。
+
+### 6.3 `fetch`（服务器库结果文件 → 本地）
+
+内网服务器库的 `Files` 表只有元数据，真实字节在 FTP vault。流程：
+
+1. `provider.FirstOrDefault<MTDFileObject>(x => x.Id == <FileId>)` 逐个取文件行；
+2. 读 `DisplayName` / `Path` / `Size` / `RemoteStatus`（`0` = Alive）；
+3. `file.Save(vault, null, CancellationToken.None, 0L)` 把 vault 字节拉到 MUP 本地缓存；
+4. 用 `file.OpenRead()` 读缓存流，复制到 `MUP_SEND_FETCH_OUT\<DisplayName>`；
+   若 `OpenRead()` 不可用，回退到 `<vault.Local>\<Path>`；
+5. 复核落盘字节数 = `Files.Size`；不等即该文件失败；
+6. 全部成功 `rc=0`，任一失败 `rc=1`（事件里逐文件给 `error`）。
+
+> `OpenRead()` **只读本地缓存**；本地没有该文件会 `DirectoryNotFound`。必须先 `Save(vault)`。
+> 该模式不注册 controller、不建对象、不登录 HPC、不调用 `Add`，宿主自身只发 SELECT。
+> `Save` 是 MUP 框架实现，是否顺带更新 `Files` 元数据（如 `RemoteStatus`）
+> 未单独核验。
 
 ---
 
@@ -271,6 +300,23 @@ bin\MupSendHost.exe
 
 预期退出码 `6`，多一条 `graph` 事件，**不 Add**。
 
+### 8.4 下载服务器结果文件（`fetch`）
+
+```bat
+set MUP_SEND_KIND=fetch
+set MUP_SEND_DB_CONN=<内网 MUP 库连接串>
+set MUP_SEND_VAULT_URI=ftp://<vault 账号>@<vault 主机>:21
+set MUP_SEND_FETCH_FILES=<Files.Id>;<Files.Id>
+set MUP_SEND_FETCH_OUT=D:\out\synthesis_1
+rem 可选：set MUP_SEND_FETCH_OVERWRITE=1
+bin\MupSendHost.exe
+echo exit code = %ERRORLEVEL%
+```
+
+预期：`stage fetch` → 每个文件一条 `fetch` → `fetch_summary` → `result`。
+之后用 `py -3.11 mup_result_fetch.py --parse` 或
+`mup_offline_export.export_case(wrp_path=...)` 在本地导出五件套。
+
 ---
 
 ## 9. 已知边界与注意事项
@@ -304,6 +350,10 @@ bin\MupSendHost.exe
   不改变上面的 TLS 版本设置。
 * 本地/离线环境：`MUP_SEND_MUP_DIR` 指向的 MUP 安装目录必须存在且包含
   `PROD_MUPSmartClient.ini`；套件适配器构造失败时宿主以 `rc=1` 退出并在日志里给出精确原因。
+* `fetch` 的本地缓存落在 MUP 自己的 `D:\ProgramData\Meteodyn\MUP\tmp_*\` 下，
+  `MUP_SEND_FETCH_OUT` 是**另一次复制**（由宿主完成），源文件保留；清理缓存不是
+  宿主的职责。宿主自身只发 SELECT；框架 `MTDFileObject.Save` 是否更新 `Files`
+  元数据（如 `RemoteStatus`）**未单独核验**，首验可在 Save 前后对比该行。
 
 ---
 
