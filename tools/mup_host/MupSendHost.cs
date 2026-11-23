@@ -1331,13 +1331,61 @@ namespace MupSendHost
 
         private object BuildVault()
         {
+            Uri uri;
+            if (!Uri.TryCreate(_o.VaultUri, UriKind.Absolute, out uri))
+            {
+                _log.Line("vault URI is not an absolute URI");
+                return null;
+            }
+            // A local MUP configuration (FTP IsLocal=true) stores the vault as a
+            // directory (local_<user>_<guid>). The shipped local vault type takes
+            // that root as a string, while the remote type takes a Uri. Supporting
+            // both lets the same fetch path run against a local vault (offline
+            // verification) and against the intranet FTP vault.
+            if (uri.IsFile)
+            {
+                Type localType = Reflect.FindType(_types, "MTDLocalFileVault");
+                if (localType == null)
+                {
+                    _log.Line("MTDLocalFileVault not found");
+                    return null;
+                }
+                // MTDLocalFileVault is a singleton with a private ctor; point the
+                // singleton at the caller's vault root through RootPath.
+                object local = null;
+                try
+                {
+                    PropertyInfo instanceProp = localType.GetProperty(
+                        "Instance", BindingFlags.Public | BindingFlags.Static);
+                    if (instanceProp != null) local = instanceProp.GetValue(null, null);
+                    PropertyInfo rootProp = localType.GetProperty(
+                        "RootPath", BindingFlags.Public | BindingFlags.Instance);
+                    if (local != null && rootProp != null
+                        && rootProp.GetSetMethod() != null)
+                    {
+                        rootProp.SetValue(local, uri.LocalPath, null);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _log.Line("MTDLocalFileVault failed: " + Reflect.Flatten(ex));
+                    return null;
+                }
+                if (local == null)
+                {
+                    _log.Line("MTDLocalFileVault.Instance not found");
+                    return null;
+                }
+                _log.Line("vault kind=local root=" + uri.LocalPath);
+                return local;
+            }
             Type vaultType = Reflect.FindType(_types, "MTDRemoteFileVault");
             if (vaultType == null)
             {
                 _log.Line("MTDRemoteFileVault not found");
                 return null;
             }
-            object vault = Reflect.New(vaultType, new object[] { new Uri(_o.VaultUri) });
+            object vault = Reflect.New(vaultType, new object[] { uri });
             if (vault is Exception)
             {
                 _log.Line("MTDRemoteFileVault failed: " + Reflect.Flatten((Exception)vault));
@@ -1358,13 +1406,19 @@ namespace MupSendHost
                 EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
                 return ExitCodes.ConfigError;
             }
-            MethodInfo save = FindFileSaveMethod(fileType, vault);
+            MethodInfo save = FindFileResolveMethod(fileType, vault);
             if (save == null)
             {
-                _log.Line("MTDFileObject.Save(IMTDFileVault, IProgress, CancellationToken, long) not found");
+                // Older builds may expose only Save(IMTDFileVault, ...).
+                save = FindFileSaveMethod(fileType, vault);
+            }
+            if (save == null)
+            {
+                _log.Line("MTDFileObject.Resolve/Save(IMTDFileVault, IProgress, CancellationToken, long) not found");
                 EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
                 return ExitCodes.ConfigError;
             }
+            _log.Line("fetch download method=" + save.Name);
             MethodInfo openRead = FindFileOpenReadMethod(fileType);
 
             string outDir;
@@ -1446,12 +1500,20 @@ namespace MupSendHost
                 string temp = target + ".part";
                 try
                 {
-                    // Save() is what pulls the bytes from the remote vault into the
-                    // MUP cache; OpenRead() alone only sees an existing local cache.
+                    // Resolve() is the framework's download primitive (Save() is
+                    // the upload primitive and returned true without fetching in
+                    // our local verification). OpenRead() alone only sees an
+                    // existing local cache.
                     object saved = save.Invoke(file, new object[] { vault, null, CancellationToken.None, (long)0 });
                     if (saved is bool && !(bool)saved)
                     {
-                        copyError = "MTDFileObject.Save(vault) returned false";
+                        copyError = "MTDFileObject." + save.Name + "(vault) returned false";
+                    }
+                    else if (String.Equals(save.Name, "Resolve", StringComparison.OrdinalIgnoreCase)
+                             && StillNeedsDownload(file))
+                    {
+                        copyError = "MTDFileObject.Resolve(vault) did not fetch the file "
+                            + "(vault source missing or download rejected); see fetch_host.log";
                     }
                     else
                     {
@@ -1539,6 +1601,35 @@ namespace MupSendHost
             }
             EmitResult(false, ExitCodes.RuntimeError, "fetch_failed", -1, -1, -1);
             return ExitCodes.RuntimeError;
+        }
+
+        private static MethodInfo FindFileResolveMethod(Type fileType, object vault)
+        {
+            MethodInfo[] methods = fileType.GetMethods(BindingFlags.Public | BindingFlags.Instance);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                if (methods[i].Name != "Resolve") continue;
+                ParameterInfo[] ps = methods[i].GetParameters();
+                if (ps.Length != 4) continue;
+                if (!ps[0].ParameterType.IsInstanceOfType(vault)) continue;
+                if (ps[2].ParameterType != typeof(CancellationToken)) continue;
+                if (ps[3].ParameterType != typeof(long)) continue;
+                return methods[i];
+            }
+            return null;
+        }
+
+        private static bool StillNeedsDownload(object file)
+        {
+            try
+            {
+                object value = Reflect.GetProp(file, "NeedsDownload");
+                return value is bool && (bool)value;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         private static MethodInfo FindFileSaveMethod(Type fileType, object vault)
@@ -1668,8 +1759,16 @@ namespace MupSendHost
         {
             if (String.IsNullOrEmpty(remotePath)) return null;
             object raw = Reflect.GetProp(vault, "Local");
-            // Local may be a string or a DirectoryInfo; ToString() covers both.
-            string root = AsString(raw);
+            // Local is a bool flag on both shipped vault types; the cache root is
+            // a string or a DirectoryInfo when the vault exposes one. Never turn
+            // the flag's "True"/"False" into a path.
+            if (raw == null || raw is bool) return null;
+            string root = raw as string;
+            if (root == null)
+            {
+                FileSystemInfo info = raw as FileSystemInfo;
+                if (info != null) root = info.FullName;
+            }
             if (String.IsNullOrEmpty(root)) return null;
             string relative = remotePath.Replace('/', Path.DirectorySeparatorChar)
                 .TrimStart(Path.DirectorySeparatorChar);

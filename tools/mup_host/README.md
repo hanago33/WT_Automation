@@ -206,16 +206,29 @@ build_host.bat
 
 1. `provider.FirstOrDefault<MTDFileObject>(x => x.Id == <FileId>)` 逐个取文件行；
 2. 读 `DisplayName` / `Path` / `Size` / `RemoteStatus`（`0` = Alive）；
-3. `file.Save(vault, null, CancellationToken.None, 0L)` 把 vault 字节拉到 MUP 本地缓存；
+3. `file.Resolve(vault, null, CancellationToken.None, 0L)` 是框架的**下载**原语：
+   它先 `NeedsDownload()` 判缓存新鲜度，再经 vault 的 DownloadFunc 把字节拉到
+   MUP 本地缓存（`MTDFileHandle.Resolve` 的 IL 依据）；只有旧版对象没有 Resolve
+   时才回退 `Save(vault, ...)`（`Save` 是上传语义）；
 4. 用 `file.OpenRead()` 读缓存流，复制到 `MUP_SEND_FETCH_OUT\<DisplayName>`；
-   若 `OpenRead()` 不可用，回退到 `<vault.Local>\<Path>`；
+   若 `OpenRead()` 不可用，回退到 `<vault.Local>\<Path>`（仅当 `Local` 是路径，
+   两个随包 vault 类型的 `Local` 是 bool 标志，不会当路径用）；
 5. 复核落盘字节数 = `Files.Size`；不等即该文件失败；
 6. 全部成功 `rc=0`，任一失败 `rc=1`（事件里逐文件给 `error`）。
 
-> `OpenRead()` **只读本地缓存**；本地没有该文件会 `DirectoryNotFound`。必须先 `Save(vault)`。
+> `OpenRead()` **只读本地缓存**；本地没有该文件会 `DirectoryNotFound`。
+> 2026-11-23 本机真库验证：`Save(vault)` 在缺缓存时返回 true 却不拉字节
+> （`NeedsUpload` 为假），随后 `OpenRead()` 抛 `DirectoryNotFoundException`；
+> 改调 `Resolve(vault)` 后同一文件下载成功（887278 B、MD5 与库一致）。
 > 该模式不注册 controller、不建对象、不登录 HPC、不调用 `Add`，宿主自身只发 SELECT。
-> `Save` 是 MUP 框架实现，是否顺带更新 `Files` 元数据（如 `RemoteStatus`）
+> `Resolve/Save` 是 MUP 框架实现，是否顺带更新 `Files` 元数据（如 `RemoteStatus`）
 > 未单独核验。
+
+**本地 vault（离线验证）**：`MUP_SEND_VAULT_URI` 是 `file:///...` 时宿主用随包的
+`MTDLocalFileVault`（单例，经 `RootPath` 指向该目录），其余流程相同。这样同一套
+fetch 命令能在没有 FTP 的机器上用本地库 + 本地 `local_*` vault 做真实字节下载和
+后续 `.wrp` 解析验证；本地库的 `MUP_SEND_DB_CONN` 为
+`Server=(localdb)\Meteodyn;Database=MUPLocalDb;Integrated Security=True;`。
 
 ---
 
@@ -314,6 +327,18 @@ echo exit code = %ERRORLEVEL%
 ```
 
 预期：`stage fetch` → 每个文件一条 `fetch` → `fetch_summary` → `result`。
+
+本机离线同款（file:// 本地 vault；2026-11-23 已实测下载 887278 B 与库 MD5 一致）：
+
+```bat
+set MUP_SEND_KIND=fetch
+set MUP_SEND_DB_CONN=Server=(localdb)\Meteodyn;Database=MUPLocalDb;Integrated Security=True;
+set MUP_SEND_VAULT_URI=file:///H:/ProgramData/Meteodyn/MUP/local_<用户>_<GUID>
+set MUP_SEND_FETCH_FILES=<Files.Id>
+set MUP_SEND_FETCH_OUT=%TEMP%\mup_fetch
+set MUP_SEND_SETTINGS=H:\Program Files\Meteodyn\MeteodynUniverse\PROD_MUPSmartClient.ini
+bin\MupSendHost.exe
+```
 之后用 `py -3.11 mup_result_fetch.py --parse` 或
 `mup_offline_export.export_case(wrp_path=...)` 在本地导出五件套。
 
@@ -350,10 +375,12 @@ echo exit code = %ERRORLEVEL%
   不改变上面的 TLS 版本设置。
 * 本地/离线环境：`MUP_SEND_MUP_DIR` 指向的 MUP 安装目录必须存在且包含
   `PROD_MUPSmartClient.ini`；套件适配器构造失败时宿主以 `rc=1` 退出并在日志里给出精确原因。
-* `fetch` 的本地缓存落在 MUP 自己的 `D:\ProgramData\Meteodyn\MUP\tmp_*\` 下，
-  `MUP_SEND_FETCH_OUT` 是**另一次复制**（由宿主完成），源文件保留；清理缓存不是
-  宿主的职责。宿主自身只发 SELECT；框架 `MTDFileObject.Save` 是否更新 `Files`
-  元数据（如 `RemoteStatus`）**未单独核验**，首验可在 Save 前后对比该行。
+* `fetch` 的本地缓存由 MUP 框架决定（本机实测是数据根 + `Files.Path`，如
+  `H:\ProgramData\Meteodyn\MUP\SYNTHESIS_FILES\<名字>.wrp`；不同配置可能落在
+  `tmp_*` 下），`MUP_SEND_FETCH_OUT` 是**另一次复制**（由宿主完成），源缓存保留；
+  清理缓存不是宿主的职责。宿主自身只发 SELECT；框架 `MTDFileObject.Resolve`
+  是否更新 `Files` 元数据（如 `RemoteStatus`）**未单独核验**，首验可在调用前后
+  对比该行。
 
 ---
 
