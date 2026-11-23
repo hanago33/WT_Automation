@@ -3335,9 +3335,12 @@ class LauncherApp:
         """把共享上下文刷新到上下文条；控件不存在时静默（单测直接建面板）。"""
         try:
             work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+            shown = work_dir
+            if len(shown) > 72:
+                shown = shown[:20] + "…" + shown[-48:]
             if hasattr(self, "ctx_workdir_var"):
                 self.ctx_workdir_var.set(
-                    "📁 项目文件夹：{}".format(work_dir or "未选择"))
+                    "📁 项目文件夹：{}".format(shown or "未选择"))
             db_var = getattr(self, "wizard_db_var", None)
             db = str(db_var.get() or "").strip() if db_var is not None else ""
             if hasattr(self, "ctx_db_var"):
@@ -3347,9 +3350,9 @@ class LauncherApp:
 
     def _update_mode_hint(self, mode):
         hints = {
-            "wizard": "全链构建：一次执行全部环节（直接写副本库，不操作 MUP 界面）",
-            "simple": "分步执行：按环节运行 GUI 流程；⚡ 单步写入仅用于修复与验证",
-            "advanced": "专家模式：原生流程运行界面（逐流程调试与排障）",
+            "wizard": "全链：一次执行全部环节（直接写副本库）",
+            "simple": "分步：按环节执行 GUI 流程；⚡ 仅用于修复",
+            "advanced": "专家：原生流程运行界面",
         }
         try:
             self.ctx_mode_var.set(hints.get(mode, ""))
