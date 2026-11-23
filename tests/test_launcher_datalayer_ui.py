@@ -356,15 +356,44 @@ class TestCopyDbDefaultAndProbe(unittest.TestCase):
             self.assertIs(app._copy_db_exists("x_verify"), False)
 
     def test_prepare_skips_when_db_exists(self):
-        """库已存在时不弹建库询问，直接放行。"""
+        """库已存在且含 MUP 身份行时不弹建库询问，直接放行。"""
         from unittest.mock import patch
         app = object.__new__(WT_Launcher.LauncherApp)
         app.root = None
         asked = []
         app._datalayer_dlg = lambda kind, *a, **k: asked.append(kind) or True
-        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True):
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=1):
             self.assertTrue(app._copy_db_prepare("t", "x_verify"))
-        self.assertEqual(asked, [], "库存在时不该弹任何对话框")
+        self.assertEqual(asked, [], "库可用时不该弹任何对话框")
+
+    def test_prepare_rejects_existing_empty_identity_db(self):
+        """库存在但 MUPUserObject 为 0：空壳库跑不了全链，必须拒绝并说清换名。"""
+        from unittest.mock import patch
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = None
+        seen = []
+        app._datalayer_dlg = lambda kind, label, message, **k: seen.append((kind, message)) or True
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=0):
+            self.assertFalse(app._copy_db_prepare("t", "MUPLocalDb_empty_verify"))
+        self.assertEqual(seen[0][0], "showerror")
+        self.assertIn("空壳", seen[0][1])
+        self.assertIn("MUPUserObject", seen[0][1])
+        self.assertIn("换一个副本库名", seen[0][1])
+
+    def test_prepare_rejects_unreadable_identity(self):
+        """读不到身份行（不是 0）不能猜成可用，也不能猜成空库。"""
+        from unittest.mock import patch
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = None
+        seen = []
+        app._datalayer_dlg = lambda kind, label, message, **k: seen.append((kind, message)) or True
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=None):
+            self.assertFalse(app._copy_db_prepare("t", "x_verify"))
+        self.assertEqual(seen[0][0], "showerror")
+        self.assertIn("读不到 MUP 身份行", seen[0][1])
 
     def test_prepare_declines_when_user_cancels(self):
         """取消建库（askyesnocancel 返回 None）→ 不建库、返回 False。
@@ -391,53 +420,49 @@ class TestCopyDbDefaultAndProbe(unittest.TestCase):
 
 
 class TestCopyDbModeChoice(unittest.TestCase):
-    """建库方式询问的语义（2026-11-15 空库实测后调整）。
+    """建库方式选择（2026-11-23 改版）。
 
-    实测事实：空库（100 表 0 行）跑全链时 10 个步骤全部失败，根因是 MUP 写者
-    要从 Identities 表读 MUPUserObject 身份行，空库没有。因此：
-      · 默认/推荐必须是「含数据」；
-      · 「空库」仍可选，但弹框必须把后果写清楚，建完还要再告警一次。
+    实测事实：空库（100 表 0 行）跑全链时每一步都报
+    「无法确定 OwnerId: no MUPUserObject in Identities」。
+    改版后 GUI 只提供「带现有数据（推荐）」；「只要空结构」只告警并留在对话框，
+    不再创建任何东西。
     """
 
-    def _ask(self, answer):
+    def test_headless_default_is_data(self):
+        """无 Tk 环境（测试/纯逻辑）默认走含数据，绝不默认空库。"""
         app = object.__new__(WT_Launcher.LauncherApp)
         app.root = None
-        seen = {}
+        app._datalayer_dlg = lambda *a, **k: True
+        self.assertEqual(app._copy_db_ask_mode("t", "x_verify"), "data")
 
-        def dlg(kind, label, message, **kwargs):
-            seen["kind"] = kind
-            seen["message"] = message
-            return answer
+    def test_mode_text_names_both_dbs_and_both_choices(self):
+        text = WT_Launcher.LauncherApp._copy_db_mode_text("x_verify")
+        self.assertIn("x_verify", text)
+        self.assertIn(WT_Launcher.LauncherApp._prod_db_name(), text)
+        self.assertIn("带现有数据", text)
+        self.assertIn("只要空结构", text)
+        self.assertIn("跑不了全链", text)
+        self.assertIn("严格只读", text)
 
-        app._datalayer_dlg = dlg
-        return app._copy_db_ask_mode("t", "MUPLocalDb_verify"), seen
+    def test_schema_warning_explains_real_root_cause(self):
+        text = WT_Launcher.LauncherApp._copy_db_schema_warning_text("x_verify")
+        self.assertIn("MUPUserObject", text, "必须写明缺身份行这个真实根因")
+        self.assertIn("无法确定 OwnerId", text)
+        self.assertIn("不会创建", text, "必须明确本次不会创建空库")
 
-    def test_yes_means_data_mode(self):
-        """「是」= 含数据（默认推荐项，因为这是唯一跑得通的）。"""
-        self.assertEqual(self._ask(True)[0], "data")
-
-    def test_no_means_schema_mode(self):
-        self.assertEqual(self._ask(False)[0], "schema")
-
-    def test_cancel_returns_empty(self):
-        self.assertEqual(self._ask(None)[0], "")
-
-    def test_dialog_warns_empty_db_cannot_run_chain(self):
-        """空库选项必须写明「跑不通全链」及根因，不能只说「结构干净」。"""
-        _, seen = self._ask(None)
-        msg = seen["message"]
-        self.assertEqual(seen["kind"], "askyesnocancel")
-        self.assertIn("MUPUserObject", msg, "必须写明缺身份行这个真实根因")
-        self.assertIn("跑不通", msg, "必须直说空库目前跑不通")
-        self.assertIn("推荐", msg, "必须标出推荐项")
-        # 推荐项应指向含数据
-        rec = msg.split("推荐")[0].rsplit("【", 1)[-1]
-        self.assertIn("含现有数据", rec, "推荐项必须是含数据，不是空库")
-
-    def test_dialog_names_both_databases(self):
-        _, seen = self._ask(None)
-        self.assertIn("MUPLocalDb_verify", seen["message"])
-        self.assertIn(WT_Launcher.LauncherApp._prod_db_name(), seen["message"])
+    def test_schema_choice_warns_and_does_not_create(self):
+        """即使调用方传回 schema，prepare 也只告警，不调用建库。"""
+        from unittest.mock import patch
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = None
+        app._copy_db_ask_mode = lambda label, db: "schema"
+        app._copy_db_create = MagicMock(return_value=True)
+        app._datalayer_dlg = MagicMock()
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=False), \
+                patch.object(WT_Launcher.messagebox, "showwarning") as warning:
+            self.assertFalse(app._copy_db_prepare("t", "x_verify"))
+        warning.assert_called_once()
+        app._copy_db_create.assert_not_called()
 
 
 class TestCopyDbCreateDispatch(unittest.TestCase):

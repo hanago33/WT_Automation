@@ -114,6 +114,9 @@ class MissingButtonsHarness(unittest.TestCase):
             # 副本库存在性探测会真连 LocalDB（子进程），本文件只测表单/守卫，
             # 直接声明「库已存在」放行；建库流程见 test_launcher_datalayer_ui.py。
             patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True),
+            # 2026-11-23：prepare 现在还会查 MUPUserObject 身份行；本文件只测
+            # 表单/守卫，声明身份行存在放行（空壳判定见 test_launcher_datalayer_ui）。
+            patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=1),
         ]
         for patcher in self.patchers:
             patcher.start()

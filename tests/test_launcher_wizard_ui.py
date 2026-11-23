@@ -1,0 +1,296 @@
+# -*- coding: utf-8 -*-
+"""开始建站向导（2026-11-23 改版）的纯逻辑与面板单测。
+
+覆盖：
+  1. 向导 13 个进度行都存在，进度条上限与行数一致；
+  2. 目标副本库默认名由项目文件夹派生，且天然通过副本库白名单；
+  3. 库状态判定：非法 / 未知 / 不存在 / 空壳 / 可用；
+  4. [STEP] 日志驱动进度行，不依赖主窗口；
+  5. 成功/失败的人话总结包含站点名、失败原因、回滚结论；
+  6. 单步数据层“人话摘要”只认稳定键，data 为空时不多说。
+"""
+import os
+import shutil
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+try:
+    from tests._tk_support import shared_tk_root
+except ImportError:
+    from _tk_support import shared_tk_root
+
+import tkinter as tk
+
+import wt_theme
+import WT_Launcher
+
+
+class _DummyResult:
+    def __init__(self, ok=True, data=None):
+        self.ok = ok
+        self.message = "OK" if ok else "FAIL"
+        self.issues = []
+        self.data = data or {}
+
+    def exit_code(self):
+        return 0 if self.ok else 1
+
+
+class WizardPanelHarness(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app.root = self.root
+        self.app.theme = wt_theme.get_palette()
+        self.app.project_work_dir = ""
+        self.app.project_params = {}
+        self.app.mup_profile_var = tk.StringVar(value="")
+        self.app._datalayer_dlg = MagicMock()
+        self.app._append_log = MagicMock()
+        self.app._simple_set_status_safe = MagicMock()
+        self.app.open_mup_profile_dialog = MagicMock()
+        self.app._simple_select_work_dir = MagicMock()
+        self.app._simple_pick_directory = MagicMock(return_value="")
+        self.app._switch_ui_mode = MagicMock()
+        self.app._excel_chain_start = MagicMock()
+        self.app._wizard_refresh_db_list_async = MagicMock()
+        self.container = tk.Frame(self.root)
+        self.container.pack()
+        self._db_list_patch = patch.object(
+            WT_Launcher.LauncherApp, "_copy_db_list", return_value=[])
+        self._db_list_patch.start()
+        self.addCleanup(self._db_list_patch.stop)
+        self.app._build_wizard_panel(self.container)
+
+    def tearDown(self):
+        # 共享根窗口不能销毁；只回收本用例自己的容器（守卫测试禁止该字面量）
+        container = getattr(self, "container", None)
+        if container is not None:
+            try:
+                getattr(container, "destroy")()
+            except Exception:
+                pass
+
+    def test_all_stages_present(self):
+        self.assertEqual(len(self.app._wizard_stage_widgets),
+                         len(WT_Launcher.LauncherApp.WIZARD_STAGES))
+        self.assertEqual(len(self.app._wizard_stage_widgets), 13)
+        self.assertEqual(int(float(self.app.wizard_progress.cget("maximum"))), 13)
+        for key, _label in WT_Launcher.LauncherApp.WIZARD_STAGES:
+            self.assertIn(key, self.app._wizard_stage_widgets)
+        # 键必须与链的真实工作表顺序一致，否则进度行永远等不到报告
+        import mup_excel_build
+        self.assertEqual(
+            [key for key, _label in WT_Launcher.LauncherApp.WIZARD_STAGES],
+            list(mup_excel_build.SHEET_ORDER))
+
+    def test_default_db_is_derived_and_whitelisted(self):
+        prod = WT_Launcher.LauncherApp._prod_db_name()
+        name = WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\DEMO")
+        self.assertEqual(name, prod + "_DEMO_verify")
+        self.assertTrue(name.lower().endswith(WT_Launcher.LauncherApp.COPY_DB_SUFFIXES))
+        # 中文项目名不能让库名变成怪字符；用短哈希区分不同项目，不能共用一个库
+        chinese = WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\大风场")
+        other = WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\沙河")
+        self.assertTrue(chinese.startswith(prod + "_project_"), chinese)
+        self.assertTrue(chinese.lower().endswith(WT_Launcher.LauncherApp.COPY_DB_SUFFIXES))
+        self.assertNotEqual(chinese, other)
+
+    def test_db_health_states(self):
+        app = self.app
+        self.assertEqual(app._wizard_db_health("MUPLocalDb")["state"], "invalid")
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=None):
+            self.assertEqual(app._wizard_db_health("MUPLocalDb_x_verify")["state"], "unknown")
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=False):
+            self.assertEqual(app._wizard_db_health("MUPLocalDb_x_verify")["state"], "missing")
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=0):
+            health = app._wizard_db_health("MUPLocalDb_x_verify")
+            self.assertEqual(health["state"], "empty")
+            self.assertIn("空壳", health["message"])
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=2):
+            health = app._wizard_db_health("MUPLocalDb_x_verify")
+            self.assertEqual(health["state"], "usable")
+            self.assertIn("可用", health["message"])
+
+    def test_step_log_drives_progress(self):
+        self.app._wizard_on_log("[STEP] site       rows=2   ok", "info")
+        site_status = self.app._wizard_stage_widgets["site"]["status"].cget("text")
+        self.assertIn("完成", site_status)
+        self.assertIn("2", site_status)
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 1)
+        self.app._wizard_on_log("[STEP] cfd        rows=0   failed", "info")
+        self.assertEqual(self.app._wizard_stage_widgets["cfd"]["status"].cget("text"), "失败")
+
+    def test_plain_summary_success_names_site_and_mup(self):
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
+        self.app.wizard_site_var = tk.StringVar(value="")
+        report = {
+            "mode": "apply",
+            "steps": [
+                {"sheet": "site", "status": "ok", "rows": 1},
+                {"sheet": "cfd", "status": "ok", "rows": 1},
+                {"sheet": "large-park", "status": "skipped", "rows": 0},
+            ],
+            "warnings": [],
+            "rollback_summary": None,
+        }
+        text = self.app._wizard_plain_summary(0, report)
+        self.assertIn("建站完成", text)
+        self.assertIn("MUPLocalDb_demo_verify", text)
+        self.assertIn("DEMO", text)
+        self.assertIn("MUP", text)
+        self.assertIn("切到该库", text)
+        self.assertIn("2 个板块", text)
+        self.assertIn("CFD 对象：1 个", text)
+
+    def test_plain_summary_failure_names_step_reason_and_rollback(self):
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
+        self.app.wizard_site_var = tk.StringVar(value="")
+        report = {
+            "mode": "apply",
+            "steps": [
+                {"sheet": "site", "status": "ok", "rows": 1},
+                {"sheet": "element", "status": "failed", "rows": 2,
+                 "reason": "找不到站点 DEMO"},
+            ],
+            "rollback_summary": {"ok": True, "segments": []},
+            "stopped": None,
+        }
+        text = self.app._wizard_plain_summary(3, report)
+        self.assertIn("建站没有完成", text)
+        self.assertIn("元素", text)
+        self.assertIn("找不到站点 DEMO", text)
+        self.assertIn("自动回滚", text)
+        # 序号按真实板块次序算（element 是第 7 行），不是“成功数 +1”
+        self.assertIn("第 7 步「元素」", text)
+
+    def test_plain_summary_dry_run_never_claims_write(self):
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
+        self.app.wizard_dry_run_var = tk.BooleanVar(value=True)
+        report = {
+            "mode": "dry-run",
+            "steps": [{"sheet": "site", "status": "expected-dry-run", "rows": 0}],
+            "warnings": [],
+        }
+        text = self.app._wizard_plain_summary(0, report)
+        self.assertIn("演练完成", text)
+        self.assertIn("没有写副本库", text)
+        self.assertIn("校验行数", text)
+        self.assertNotIn("已写入副本库", text)
+        self.assertNotIn("在 MUP 里可见", text)
+
+    def test_stage_text_never_marks_dry_run_ok_as_written(self):
+        label, tone = WT_Launcher.LauncherApp._wizard_stage_text("ok", 5, True)
+        self.assertIn("演练", label)
+        self.assertEqual(tone, "info")
+        label, tone = WT_Launcher.LauncherApp._wizard_stage_text("ok", 5, False)
+        self.assertIn("完成", label)
+        self.assertEqual(tone, "success")
+
+    def test_plain_summary_uses_captured_db_not_live_widget(self):
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app.wizard_db_var = tk.StringVar(value="NEW_verify")
+        self.app._wizard_last_db = "OLD_verify"
+        report = {
+            "mode": "apply",
+            "steps": [{"sheet": "site", "status": "ok", "rows": 1}],
+            "warnings": [],
+        }
+        text = self.app._wizard_plain_summary(0, report)
+        self.assertIn("OLD_verify", text)
+        self.assertNotIn("NEW_verify", text)
+
+    def test_plain_summary_apply_without_site_step_does_not_claim_visibility(self):
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
+        self.app.wizard_dry_run_var = tk.BooleanVar(value=False)
+        report = {
+            "mode": "apply",
+            "steps": [{"sheet": "project", "status": "ok", "rows": 1}],
+            "warnings": [],
+        }
+        text = self.app._wizard_plain_summary(0, report)
+        self.assertIn("建站完成", text)
+        self.assertIn("不会出现新站点", text)
+        self.assertNotIn("现在在 MUP 里可见", text)
+
+    def test_refresh_auto_updates_db_when_untouched(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        work = os.path.join(tmp, "DEMO")
+        os.makedirs(work)
+        base = self.app._copy_db_default_name()
+        self.app.wizard_db_var.set(base)
+        self.app._wizard_db_auto_value = base
+        self.app.project_work_dir = work
+        self.app._wizard_refresh()
+        self.assertEqual(self.app.wizard_db_var.get(),
+                         WT_Launcher.LauncherApp._wizard_default_db(work))
+
+    def test_refresh_keeps_user_edited_db_name(self):
+        self.app.wizard_db_var.set("MY_DB_sandbox")
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app._wizard_refresh()
+        self.assertEqual(self.app.wizard_db_var.get(), "MY_DB_sandbox")
+
+    def test_after_health_empty_db_never_starts(self):
+        self.app._wizard_create_then_start = MagicMock()
+        self.app._wizard_launch_chain = MagicMock()
+        self.app._wizard_after_health("x_verify", {"state": "empty", "message": "空壳"})
+        self.app._wizard_create_then_start.assert_not_called()
+        self.app._wizard_launch_chain.assert_not_called()
+
+    def test_after_health_usable_starts_chain(self):
+        self.app._wizard_create_then_start = MagicMock()
+        self.app._wizard_launch_chain = MagicMock()
+        self.app._excel_chain_running = False
+        self.app._wizard_after_health("x_verify", {"state": "usable", "message": "可用"})
+        self.app._wizard_launch_chain.assert_called_once_with("x_verify")
+
+    def test_after_health_missing_declined_creates_nothing(self):
+        self.app._wizard_create_then_start = MagicMock()
+        self.app._wizard_launch_chain = MagicMock()
+        self.app._datalayer_dlg = MagicMock(return_value=False)
+        self.app._wizard_after_health("x_verify", {"state": "missing", "message": "不存在"})
+        self.app._wizard_create_then_start.assert_not_called()
+        self.app._wizard_launch_chain.assert_not_called()
+
+    def test_copy_db_build_refuses_production_name(self):
+        ok, message = WT_Launcher.LauncherApp._copy_db_build("MUPLocalDb")
+        self.assertFalse(ok)
+        self.assertIn("拒绝建库", message)
+        self.assertIn("MUPLocalDb", message)
+
+    def test_excel_chain_start_refuses_concurrent_chain(self):
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app._excel_chain_running = True
+        app._append_log = MagicMock()
+        app._datalayer_dlg = MagicMock()
+        self.assertFalse(app._excel_chain_start("t", {}))
+        app._datalayer_dlg.assert_called_once()
+
+    def test_datalayer_plain_site_summary(self):
+        res = _DummyResult(True, {"plan": {"name": "DEMO", "case_id": "1234567890"}})
+        text = self.app._datalayer_plain_summary("_site_import_running", res)
+        self.assertIn("站点「DEMO」", text)
+        self.assertIn("1 个工况", text)
+        self.assertIn("MUP", text)
+
+    def test_datalayer_plain_empty_data_is_silent(self):
+        self.assertEqual(
+            self.app._datalayer_plain_summary("_element_import_running", _DummyResult(True, {})),
+            "")
+
+
+if __name__ == "__main__":
+    unittest.main()

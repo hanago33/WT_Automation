@@ -2,6 +2,7 @@
 
 import json
 import glob
+import hashlib
 import importlib.util
 import os
 import queue
@@ -3050,7 +3051,18 @@ class LauncherApp:
                 self.parsed_diag = {"error": str(exc)}
             if self.parsed_project_info is None and self.parsed_diag is None:
                 self.parsed_diag = wt_project_workdir_parser.diagnose_project_work_dir(self.project_work_dir)
-        self._initial_ui_mode = "simple" if launcher_state.get("uiMode") == "simple" else "advanced"
+        # 顶层模式：wizard=开始建站（默认）、simple=分步操作、advanced=专家界面。
+        # 2026-11-23 改版：老的“simple”用户一次性迁到“开始建站”，之后完全尊重用户选择。
+        saved_mode = str(launcher_state.get("uiMode") or "").strip().lower()
+        if saved_mode == "advanced":
+            self._initial_ui_mode = "advanced"
+        elif saved_mode in ("wizard", "simple"):
+            if saved_mode == "simple" and launcher_state.get("uiModeV2") is not True:
+                self._initial_ui_mode = "wizard"
+            else:
+                self._initial_ui_mode = saved_mode
+        else:
+            self._initial_ui_mode = "wizard"
         self.enable_ai_intervention_var = tk.BooleanVar(value=bool(launcher_state.get("enableAiIntervention", False)))
         # 执行中自动更新控件模板开关：勾选后每次运行截图并与上次模板对比、不一致才替换，
         # 自动关联步骤兜底；不勾选则完全不采集/不更新模板（默认关闭，防止假成功污染模板库）
@@ -3111,6 +3123,9 @@ class LauncherApp:
         self._refresh_flow_steps()
         # 启动即校验板块绑定（A1）：绑错文件/流程包/占位符不匹配 → 日志报错并阻止运行。
         self._chain_validate(log=True)
+        if self.ui_mode_var.get() == "wizard":
+            # 进主循环后再刷新，避免启动时同步解析项目/查库拖慢首屏
+            self.root.after(150, self._wizard_refresh)
         self.root.after(120, self._poll_output_queue)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -3151,14 +3166,27 @@ class LauncherApp:
         mode_frame.grid(row=0, column=1, sticky="e", padx=(20, 0))
         self.ui_mode_var = tk.StringVar(value=self._initial_ui_mode)
 
+        self.btn_wizard_mode = tk.Button(
+            mode_frame,
+            text="🚀 开始建站",
+            font=("Microsoft YaHei UI", 10, "bold"),
+            command=lambda: self._switch_ui_mode("wizard"),
+            relief=tk.FLAT,
+            bd=0,
+            padx=14,
+            pady=5,
+            cursor="hand2",
+        )
+        self.btn_wizard_mode.pack(side=tk.LEFT, padx=(0, 2))
+
         self.btn_simple_mode = tk.Button(
             mode_frame,
-            text="▸ Simple",
+            text="🧩 分步操作",
             font=("Microsoft YaHei UI", 10, "bold"),
             command=lambda: self._switch_ui_mode("simple"),
             relief=tk.FLAT,
             bd=0,
-            padx=16,
+            padx=14,
             pady=5,
             cursor="hand2",
         )
@@ -3166,12 +3194,12 @@ class LauncherApp:
 
         self.btn_advanced_mode = tk.Button(
             mode_frame,
-            text="Advanced ◂",
+            text="⚙ 高级",
             font=("Microsoft YaHei UI", 10, "bold"),
             command=lambda: self._switch_ui_mode("advanced"),
             relief=tk.FLAT,
             bd=0,
-            padx=16,
+            padx=14,
             pady=5,
             cursor="hand2",
         )
@@ -3184,7 +3212,12 @@ class LauncherApp:
         self.content_box.grid_rowconfigure(0, weight=1)
         self.content_box.grid_columnconfigure(0, weight=1)
 
-        # ── Simple 模式内容区 ──
+        # ── 开始建站（默认）内容区：面向现场人员的三步向导 ──
+        self.wizard_frame = tk.Frame(self.content_box, bg=self.theme["bg"])
+        self.wizard_frame.grid(row=0, column=0, sticky="nsew")
+        self._build_wizard_panel(self.wizard_frame)
+
+        # ── Simple/分步操作内容区 ──
         self.simple_frame = tk.Frame(self.content_box, bg=self.theme["bg"])
         self.simple_frame.grid(row=0, column=0, sticky="nsew")
         self._build_simple_panel(self.simple_frame)
@@ -3234,12 +3267,7 @@ class LauncherApp:
         self._build_right_panel(right_frame)
 
         # 初始模式显示与隐藏设置（使用 grid_remove 保留几何计算与底层资源，不占主窗 resize 计算）
-        if self.ui_mode_var.get() == "simple":
-            self.advanced_frame.grid_remove()
-            self.simple_frame.grid()
-        else:
-            self.simple_frame.grid_remove()
-            self.advanced_frame.grid()
+        self._show_ui_mode(self.ui_mode_var.get())
 
     # ── 模式切换 ──────────────────────────────────────────────────────────────
 
@@ -3249,16 +3277,37 @@ class LauncherApp:
         active_fg = self.theme["primary"]
         inactive_fg = "#bfdbfe"
         mode = self.ui_mode_var.get()
-        self.btn_simple_mode.config(
-            bg=active_bg if mode == "simple" else inactive_bg,
-            fg=active_fg if mode == "simple" else inactive_fg,
-        )
-        self.btn_advanced_mode.config(
-            bg=active_bg if mode == "advanced" else inactive_bg,
-            fg=active_fg if mode == "advanced" else inactive_fg,
-        )
+        for button, key in (
+            (getattr(self, "btn_wizard_mode", None), "wizard"),
+            (self.btn_simple_mode, "simple"),
+            (self.btn_advanced_mode, "advanced"),
+        ):
+            if button is None:
+                continue
+            button.config(
+                bg=active_bg if mode == key else inactive_bg,
+                fg=active_fg if mode == key else inactive_fg,
+            )
+
+    def _show_ui_mode(self, mode):
+        """只显示指定顶层模式；另外两个 grid_remove（保留布局与状态）。"""
+        if mode not in ("wizard", "simple", "advanced"):
+            mode = "wizard"
+        for key, frame in (
+            ("wizard", getattr(self, "wizard_frame", None)),
+            ("simple", getattr(self, "simple_frame", None)),
+            ("advanced", getattr(self, "advanced_frame", None)),
+        ):
+            if frame is None:
+                continue
+            if key == mode:
+                frame.grid()
+            else:
+                frame.grid_remove()
 
     def _switch_ui_mode(self, mode):
+        if mode not in ("wizard", "simple", "advanced"):
+            return
         self.ui_mode_var.set(mode)
         self._update_mode_button_styles()
 
@@ -3269,12 +3318,12 @@ class LauncherApp:
             pass
 
         try:
-            if mode == "simple":
-                self.advanced_frame.grid_remove()
-                self.simple_frame.grid()
-            else:
-                self.simple_frame.grid_remove()
-                self.advanced_frame.grid()
+            self._show_ui_mode(mode)
+            if mode == "wizard":
+                try:
+                    self._wizard_refresh()
+                except Exception:  # noqa: BLE001 —— 刷新失败不阻断切换
+                    pass
             self.root.update_idletasks()
             try:
                 self._simple_save_state()
@@ -3310,6 +3359,25 @@ class LauncherApp:
         {"key": "comprehensive", "title": "发送综合计算", "icon": "📊"},
         {"key": "export_result", "title": "导出计算结果", "icon": "📤"},
     ]
+
+    # 开始建站向导的进度行：键必须与 mup_excel_build.SHEET_ORDER 一致（连字符不做归一）。
+    # 工作簿里没有的页不会出现在报告 steps 里，行会显示“未执行”，不会被误报为成功。
+    WIZARD_STAGES = [
+        ("project", "工程项目"),
+        ("site", "站点"),
+        ("terrain", "地形"),
+        ("roughness", "粗糙度"),
+        ("weather", "气象"),
+        ("turbine", "风机"),
+        ("element", "元素"),
+        ("mapping", "绘图 / 计算域"),
+        ("cfd", "CFD 对象"),
+        ("synthesis", "综合分析"),
+        ("curtailment", "限功率"),
+        ("large-park", "大风场"),
+        ("export-result", "导出结果"),
+    ]
+    WIZARD_STAGE_LABELS = dict(WIZARD_STAGES)
 
     # ── 板块绑定契约与输入闸（P0 A1/A2/A4/A5/粗糙度）──────────────────────
 
@@ -3624,7 +3692,8 @@ class LauncherApp:
             activebackground=theme["secondary_active"],
         )
         self.btn_mup_profile.pack(side=tk.RIGHT, padx=(4, 0))
-        self.mup_profile_var = tk.StringVar(value="")
+        if not hasattr(self, "mup_profile_var"):
+            self.mup_profile_var = tk.StringVar(value="")
         self.mup_profile_label = tk.Label(
             toolbar_top, textvariable=self.mup_profile_var, bg=theme["toolbar"],
             fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="e",
@@ -3975,13 +4044,25 @@ class LauncherApp:
                 tone="subtle", font=("Microsoft YaHei UI", 8), padx=9, pady=3
             ).pack(side=tk.LEFT, padx=3)
 
-            # ── 操作区 3：数据层接口（统一呈现独立区域、统一交互反馈） ──
+            # ── 操作区 3：单步数据层入口（默认折叠） ──
+            # 这一页的主路径是 GUI 流程；⚡ 数据层是“修某一步”的高级工具。
+            # 先给一条明确的折叠开关，默认不展开，避免 8 张卡片各挂一排按钮。
+            dl_toggle_row = tk.Frame(card, bg=theme["card"])
+            dl_toggle_row.pack(fill=tk.X, anchor="w", pady=(8, 0))
+            toggle_scope = "离线导出" if key == "export_result" else "直接写副本库"
+            dl_toggle = wt_theme.create_flat_button(
+                dl_toggle_row,
+                text="▸ 高级 / 单步修复（{}）".format(toggle_scope),
+                command=lambda k=key: self._toggle_datalayer_section(k),
+                tone="subtle", font=("Microsoft YaHei UI", 8), padx=8, pady=3,
+            )
+            dl_toggle.pack(side=tk.LEFT)
+
             dl_card = tk.Frame(
                 card, bg=theme.get("panel_soft", "#f8fafc"),
                 padx=10, pady=8,
                 highlightthickness=1, highlightbackground=theme["border"],
             )
-            dl_card.pack(fill=tk.X, anchor="w", pady=(8, 0))
             _bind_card_hover(dl_card)
 
             # 数据层信息行：标题强调条 + 作用域说明 + 状态徽标
@@ -4111,6 +4192,8 @@ class LauncherApp:
                 "datalayer_badge": dl_badge,
                 "datalayer_buttons": dl_buttons,
                 "datalayer_extra": extra,
+                "datalayer_toggle": dl_toggle,
+                "datalayer_visible": False,
             }
             self._simple_cards.append((sec, card))
 
@@ -4130,6 +4213,957 @@ class LauncherApp:
         self._simple_grid_columns = 0
         self._simple_refresh_summary()
         self.root.after(80, lambda: self._simple_relayout_cards(scrollable))
+
+    # ── 开始建站向导（数据层全链）────────────────────────────────────────────
+    # 设计目标（2026-11-23）：现场人员只看到“选项目文件夹 → 确认副本库 → 开始”，
+    # 不再面对 8 个板块卡片和一堆 ⚡ 单步按钮。单步入口仍在“分步操作”页，且默认折叠。
+    # 底层复用 mup_excel_build.run_chain（与「⚡ Excel 全链」同一条链、同一套守卫）。
+
+    _WIZARD_STEP_RE = re.compile(r"^\[STEP\]\s+(\S+)\s+rows=(\d+)\s+(.*)$")
+
+    @staticmethod
+    def _wizard_safe_tag(value):
+        """项目文件夹名 → 可放进 SQL 库名的 ASCII 段。
+
+        纯中文名没有可保留的 ASCII 字符；用短哈希区分不同项目，避免所有中文项目
+        静默共用同一个副本库（否则 A 项目的“可用”状态会误导 B 项目）。
+        """
+        raw = str(value or "").strip()
+        text = re.sub(r"[^0-9A-Za-z_]+", "_", raw).strip("_")
+        if text:
+            return text[:32]
+        digest = hashlib.md5(raw.encode("utf-8", "replace")).hexdigest()[:6]
+        return "project_" + digest
+
+    @classmethod
+    def _wizard_default_db(cls, work_dir):
+        base = os.path.basename(str(work_dir or "").rstrip("\\/"))
+        return cls._copy_db_default_name(cls._wizard_safe_tag(base))
+
+    @classmethod
+    def _wizard_default_site_name(cls, work_dir):
+        return os.path.basename(str(work_dir or "").rstrip("\\/")).strip()
+
+    def _wizard_card(self, parent, number, title, subtitle):
+        theme = self.theme
+        card = tk.Frame(
+            parent, bg=theme["card"], padx=16, pady=12,
+            highlightthickness=1, highlightbackground=theme.get("border_dark", "#cbd5e1"),
+        )
+        card.pack(fill=tk.X, pady=(0, 10))
+        head = tk.Frame(card, bg=theme["card"])
+        head.pack(fill=tk.X, anchor="w")
+        tk.Label(
+            head, text=str(number), font=("Microsoft YaHei UI", 10, "bold"),
+            bg=theme["primary_soft"], fg=theme["primary_text"], padx=8, pady=2,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(
+            head, text=title, font=("Microsoft YaHei UI", 12, "bold"),
+            bg=theme["card"], fg=theme["text"],
+        ).pack(side=tk.LEFT)
+        if subtitle:
+            tk.Label(
+                head, text=subtitle, font=("Microsoft YaHei UI", 8),
+                bg=theme["card"], fg=theme["muted"],
+            ).pack(side=tk.LEFT, padx=(10, 0))
+        body = tk.Frame(card, bg=theme["card"])
+        body.pack(fill=tk.X, anchor="w", pady=(8, 0))
+        return card, body
+
+    def _build_wizard_panel(self, parent):
+        """开始建站页：三步向导 + 进度行 + 人话结果。
+
+        内容比窗口高时用 Canvas 纵向滚动（与“分步操作”页同一套滚轮路由），
+        这样 125% DPI / 小窗口下不会把“开始”按钮裁到屏幕外。
+        """
+        theme = self.theme
+        canvas = tk.Canvas(parent, bg=theme["bg"], highlightthickness=0)
+        vbar = tk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        inner = tk.Frame(canvas, bg=theme["bg"], padx=18, pady=14)
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw", tags="wizard_inner")
+
+        def _on_inner_configure(_event):
+            try:
+                canvas.configure(scrollregion=canvas.bbox("all"))
+            except Exception:
+                pass
+
+        def _on_canvas_configure(event):
+            try:
+                canvas.itemconfigure(window_id, width=max(1, event.width))
+            except Exception:
+                pass
+
+        inner.bind("<Configure>", _on_inner_configure)
+        canvas.bind("<Configure>", _on_canvas_configure)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        try:
+            _WHEEL_ROUTER.register(canvas)
+            _WHEEL_ROUTER.bind_root(self.root)
+        except Exception:  # noqa: BLE001 —— 滚轮路由失败不阻断页面
+            pass
+        self._wizard_canvas = canvas
+        self._wizard_inner = inner
+        outer = inner
+
+        # 顶部标题 + 连接配置入口
+        top = tk.Frame(outer, bg=theme["bg"])
+        top.pack(fill=tk.X, pady=(0, 12))
+        left = tk.Frame(top, bg=theme["bg"])
+        left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(
+            left, text="🚀 开始建站", font=("Microsoft YaHei UI", 18, "bold"),
+            bg=theme["bg"], fg=theme["text"],
+        ).pack(anchor="w")
+        tk.Label(
+            left,
+            text="三步完成：选项目文件夹 → 确认副本库 → 开始。程序直接写数据库，不操作 MUP 界面。",
+            font=("Microsoft YaHei UI", 9), bg=theme["bg"], fg=theme["muted"],
+        ).pack(anchor="w", pady=(2, 0))
+        right = tk.Frame(top, bg=theme["bg"])
+        right.pack(side=tk.RIGHT)
+        if not hasattr(self, "mup_profile_var"):
+            self.mup_profile_var = tk.StringVar(value="")
+        self.wizard_profile_label = tk.Label(
+            right, textvariable=self.mup_profile_var, bg=theme["bg"],
+            fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="e",
+        )
+        self.wizard_profile_label.pack(side=tk.RIGHT, padx=(8, 0))
+        self.btn_wizard_profile = tk.Button(
+            right, text="🔌 连接配置", command=self.open_mup_profile_dialog,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["secondary_active"],
+        )
+        self.btn_wizard_profile.pack(side=tk.RIGHT)
+
+        # ── 1. 项目文件夹 ──
+        self._wizard_step1_card, step1 = self._wizard_card(
+            outer, "1", "选择项目文件夹",
+            "程序读取 03-WT输入 里的地形 / 气象 / 机位文件；站点名默认取文件夹名。")
+        row1 = tk.Frame(step1, bg=theme["card"])
+        row1.pack(fill=tk.X)
+        tk.Button(
+            row1, text="📁 选择项目文件夹…", command=self._wizard_pick_work_dir,
+            bg=theme["primary"], fg="#ffffff", relief=tk.FLAT, padx=16, pady=5,
+            cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["primary_hover"],
+        ).pack(side=tk.LEFT)
+        self.wizard_workdir_var = tk.StringVar(value="")
+        tk.Label(
+            row1, textvariable=self.wizard_workdir_var, bg=theme["card"],
+            fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
+        ).pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+        self.wizard_project_summary_var = tk.StringVar(value="尚未选择项目文件夹。")
+        tk.Label(
+            step1, textvariable=self.wizard_project_summary_var, bg=theme["panel_soft"],
+            fg=theme["text_secondary"], font=("Microsoft YaHei UI", 8),
+            anchor="w", justify="left", padx=10, pady=6, wraplength=980,
+            highlightthickness=1, highlightbackground=theme["border"],
+        ).pack(fill=tk.X, pady=(8, 0))
+
+        # ── 2. 目标副本库 ──
+        self._wizard_step2_card, step2 = self._wizard_card(
+            outer, "2", "确认目标副本库",
+            "只允许 *_verify / *_test / *_sandbox；不存在会自动建“含现有数据”副本。生产库只读。")
+        row2 = tk.Frame(step2, bg=theme["card"])
+        row2.pack(fill=tk.X)
+        tk.Label(
+            row2, text="目标库：", bg=theme["card"], fg=theme["text"],
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        self.wizard_db_var = tk.StringVar(value="")
+        self.wizard_db_var.trace_add("write", self._wizard_db_text_changed)
+        self.wizard_db_combo = ttk.Combobox(
+            row2, textvariable=self.wizard_db_var, width=42,
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.wizard_db_combo.pack(side=tk.LEFT, padx=(4, 6))
+        tk.Button(
+            row2, text="检查", command=self._wizard_check_db,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=4,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Button(
+            row2, text="刷新列表", command=self._wizard_refresh_db_list,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=10, pady=4,
+            cursor="hand2", font=("Microsoft YaHei UI", 8),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.LEFT)
+        self.wizard_db_status_var = tk.StringVar(value="尚未检查。")
+        self.wizard_db_status_label = tk.Label(
+            step2, textvariable=self.wizard_db_status_var, bg=theme["card"],
+            fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
+            justify="left", wraplength=980,
+        )
+        self.wizard_db_status_label.pack(fill=tk.X, pady=(7, 0))
+
+        # ── 3. 运行 ──
+        self._wizard_step3_card, step3 = self._wizard_card(
+            outer, "3", "开始建站",
+            "一次跑完整链；需要先看演练结果时勾选“只演练”。")
+        row3 = tk.Frame(step3, bg=theme["card"])
+        row3.pack(fill=tk.X)
+        self.wizard_dry_run_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            row3, text="只演练，不写库（dry-run）", variable=self.wizard_dry_run_var,
+            bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
+            activebackground=theme["card"], activeforeground=theme["text"],
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 12))
+        self.btn_wizard_start = tk.Button(
+            row3, text="🚀 开始建站（全链）", command=self._wizard_start,
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=24, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme["success_hover"],
+        )
+        self.btn_wizard_start.pack(side=tk.LEFT)
+        tk.Button(
+            row3, text="打开输出目录", command=self._wizard_open_out_dir,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=5,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        self.wizard_run_status_var = tk.StringVar(value="等待开始。")
+        self.wizard_run_status_label = tk.Label(
+            step3, textvariable=self.wizard_run_status_var, bg=theme["card"],
+            fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
+            justify="left", wraplength=980,
+        )
+        self.wizard_run_status_label.pack(fill=tk.X, pady=(7, 0))
+        self.wizard_progress = ttk.Progressbar(
+            step3, orient=tk.HORIZONTAL, length=420, mode="determinate",
+            maximum=len(self.WIZARD_STAGES), value=0,
+        )
+        self.wizard_progress.pack(fill=tk.X, pady=(6, 0))
+
+        # 进度行：13 个板块，3 列。工作簿没有的页显示“未执行”，不谎报成功。
+        stage_wrap = tk.Frame(step3, bg=theme["panel_soft"],
+                              highlightthickness=1, highlightbackground=theme["border"])
+        stage_wrap.pack(fill=tk.X, pady=(8, 0))
+        self._wizard_stage_widgets = {}
+        for idx, (key, label) in enumerate(self.WIZARD_STAGES):
+            row, col = divmod(idx, 3)
+            cell = tk.Frame(stage_wrap, bg=theme["panel_soft"])
+            cell.grid(row=row, column=col, sticky="ew", padx=8, pady=3)
+            stage_wrap.columnconfigure(col, weight=1)
+            dot = tk.Label(cell, text="●", bg=theme["panel_soft"],
+                           fg=theme["border_dark"], font=("Microsoft YaHei UI", 8))
+            dot.pack(side=tk.LEFT)
+            tk.Label(cell, text=label, bg=theme["panel_soft"], fg=theme["text"],
+                     font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT, padx=(4, 0))
+            status = tk.Label(cell, text="等待", bg=theme["panel_soft"], fg=theme["muted"],
+                              font=("Microsoft YaHei UI", 8))
+            status.pack(side=tk.RIGHT)
+            self._wizard_stage_widgets[key] = {"dot": dot, "status": status}
+
+        # 结果（成功后展开）
+        self.wizard_result_var = tk.StringVar(value="")
+        self.wizard_result_frame = tk.Frame(
+            outer, bg=theme["success_soft"], padx=14, pady=10,
+            highlightthickness=1, highlightbackground=theme["success"],
+        )
+        self.wizard_result_label = tk.Label(
+            self.wizard_result_frame, textvariable=self.wizard_result_var,
+            bg=theme["success_soft"], fg=theme["success_text"],
+            font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
+            wraplength=980,
+        )
+        self.wizard_result_label.pack(fill=tk.X)
+
+        # 高级选项：默认折叠，避免主流程被参数淹没
+        adv_toggle_row = tk.Frame(outer, bg=theme["bg"])
+        adv_toggle_row.pack(fill=tk.X, pady=(4, 0))
+        self._wizard_adv_visible = False
+        self.btn_wizard_advanced = tk.Button(
+            adv_toggle_row, text="▸ 高级选项（站点名 / 输出目录 / 副本 vault）",
+            command=self._wizard_toggle_advanced, bg=theme["bg"], fg=theme["muted"],
+            relief=tk.FLAT, padx=0, pady=2, cursor="hand2",
+            font=("Microsoft YaHei UI", 8), activebackground=theme["bg"],
+            activeforeground=theme["text"], anchor="w",
+        )
+        self.btn_wizard_advanced.pack(side=tk.LEFT)
+        self.wizard_advanced_frame = tk.Frame(
+            outer, bg=theme["card"], padx=14, pady=10,
+            highlightthickness=1, highlightbackground=theme["border"],
+        )
+        self.wizard_advanced_frame.columnconfigure(1, weight=1)
+        self.wizard_site_var = tk.StringVar(value="")
+        self.wizard_out_var = tk.StringVar(value="")
+        self.wizard_vault_var = tk.StringVar(value="")
+        self._wizard_adv_entry(self.wizard_advanced_frame, 0, "站点名覆盖（可空）", self.wizard_site_var)
+        self._wizard_adv_entry(self.wizard_advanced_frame, 1, "输出目录（可空）", self.wizard_out_var, browse=True)
+        self._wizard_adv_entry(self.wizard_advanced_frame, 2, "副本 vault（可空）", self.wizard_vault_var, browse=True)
+
+        # 底部导航：让用户知道单步和专家入口在哪
+        footer = tk.Frame(outer, bg=theme["bg"])
+        footer.pack(fill=tk.X, pady=(6, 0))
+        tk.Label(
+            footer, text="需要只补某一步，去「分步操作」；需要原界面，去「高级」。",
+            bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            footer, text="🧩 分步操作", command=lambda: self._switch_ui_mode("simple"),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=4,
+            cursor="hand2", font=("Microsoft YaHei UI", 8),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT)
+
+        self._wizard_running = False
+        self._wizard_preparing = False
+        self._wizard_last_out_dir = ""
+        self._wizard_last_error = ""
+        self._wizard_done_steps = 0
+        self.root.after(120, self._wizard_refresh)
+
+    def _wizard_adv_entry(self, parent, row, label, variable, browse=False):
+        theme = self.theme
+        tk.Label(parent, text=label, bg=theme["card"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 8, "bold"), anchor="w").grid(
+            row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+        entry = tk.Entry(parent, textvariable=variable, font=("Microsoft YaHei UI", 9),
+                         bg=theme["card"], fg=theme["text"], relief=tk.FLAT,
+                         highlightthickness=1, highlightbackground=theme["border"])
+        entry.grid(row=row, column=1, sticky="ew", pady=3, ipady=2)
+        if browse:
+            tk.Button(parent, text="浏览…", command=lambda v=variable: self._wizard_pick_dir(v),
+                      bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                      padx=8, pady=2, cursor="hand2", font=("Microsoft YaHei UI", 8),
+                      activebackground=theme["secondary_active"]).grid(
+                row=row, column=2, padx=(6, 0))
+
+    def _wizard_toggle_advanced(self):
+        self._wizard_adv_visible = not getattr(self, "_wizard_adv_visible", False)
+        if self._wizard_adv_visible:
+            self.wizard_advanced_frame.pack(fill=tk.X, pady=(4, 0))
+            self.btn_wizard_advanced.config(text="▾ 高级选项（站点名 / 输出目录 / 副本 vault）")
+        else:
+            self.wizard_advanced_frame.pack_forget()
+            self.btn_wizard_advanced.config(text="▸ 高级选项（站点名 / 输出目录 / 副本 vault）")
+
+    def _wizard_pick_dir(self, variable):
+        chosen = self._simple_pick_directory()
+        if chosen:
+            variable.set(chosen)
+
+    def _wizard_pick_work_dir(self):
+        self._simple_select_work_dir()
+        self._wizard_refresh()
+
+    def _wizard_refresh_db_list(self):
+        names = []
+        try:
+            names = self._copy_db_list()
+        except Exception:  # noqa: BLE001 —— 列表拿不到不影响手输
+            names = []
+        try:
+            self.wizard_db_combo.config(values=names)
+        except Exception:
+            pass
+
+    def _wizard_refresh_db_list_async(self):
+        """后台读副本库列表，避免启动时同步查 SQL 卡住界面（自动只跑一次）。"""
+        if getattr(self, "_wizard_db_list_loading", False) or \
+                getattr(self, "_wizard_db_list_loaded", False):
+            return
+        self._wizard_db_list_loading = True
+
+        def _work():
+            names = []
+            try:
+                names = self._copy_db_list()
+            except Exception:  # noqa: BLE001
+                names = []
+
+            def _apply():
+                self._wizard_db_list_loading = False
+                self._wizard_db_list_loaded = True
+                try:
+                    self.wizard_db_combo.config(values=names)
+                except Exception:
+                    pass
+
+            try:
+                self.root.after(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _wizard_refresh(self):
+        if not hasattr(self, "wizard_workdir_var"):
+            return
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if work_dir and os.path.isdir(work_dir):
+            self.wizard_workdir_var.set(work_dir)
+        else:
+            self.wizard_workdir_var.set("尚未选择（点左边的按钮）")
+        self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
+        derived = self._wizard_default_db(work_dir) if work_dir else self._copy_db_default_name()
+        current = self.wizard_db_var.get().strip()
+        auto_value = getattr(self, "_wizard_db_auto_value", None)
+        if not current or current == auto_value:
+            # 用户没动过库名时，跟着项目文件夹自动更新；用户改过就保持原值
+            self.wizard_db_var.set(derived)
+            self._wizard_db_auto_value = derived
+            self.wizard_db_status_var.set("尚未检查。")
+            self.wizard_db_status_label.config(fg=self.theme["muted"])
+        self._wizard_refresh_db_list_async()
+
+    def _wizard_project_summary_text(self, work_dir):
+        if not work_dir or not os.path.isdir(work_dir):
+            return "尚未选择项目文件夹。站点名、中心 X/Y、半径 R 会自动从项目文件夹解析。"
+        summary = None
+        try:
+            summary = wt_project_workdir_parser.summarize_project_work_dir(
+                work_dir, getattr(self, "project_params", {}) or {})
+        except Exception:
+            summary = None
+        if not summary:
+            return ("未识别到项目输入（可能缺少 03-WT输入 或参数文件）。\n"
+                    "仍可继续，但生成工作簿时可能因缺少输入文件而停下。")
+        project = str(summary.get("project_name") or "").strip() or os.path.basename(work_dir.rstrip("\\/"))
+        site = self._wizard_default_site_name(work_dir)
+        x = str(summary.get("utm_x") or "?").strip()
+        y = str(summary.get("utm_y") or "?").strip()
+        r = str(summary.get("domain_radius_r") or "?").strip()
+        terrain = os.path.basename(str(summary.get("terrain_file") or "").strip()) or "未识别"
+        mast_count = len(summary.get("mast_ids") or [])
+        turbine_count = len(summary.get("turbines") or [])
+        return ("项目：{}    站点：{}\n中心：X={}  Y={}    半径 R={}\n"
+                "地形：{}    测风塔：{} 个    机位：{} 个").format(
+            project, site, x, y, r, terrain, mast_count, turbine_count)
+
+    def _wizard_db_text_changed(self, *_args):
+        """库名一改，旧的“可用”结论立刻作废，避免把 A 库的绿字挂在 B 库上。"""
+        if not hasattr(self, "wizard_db_status_label"):
+            return
+        try:
+            self.wizard_db_status_var.set("尚未检查。")
+            self.wizard_db_status_label.config(fg=self.theme["muted"])
+        except Exception:
+            pass
+
+    def _wizard_check_db(self):
+        """后台检查目标库（SQL 可能慢/超时），回主线程更新状态。"""
+        db = str(self.wizard_db_var.get() or "").strip()
+        self.wizard_db_status_var.set("正在检查 {}…".format(db or "（空库名）"))
+        self.wizard_db_status_label.config(fg=self.theme["muted"])
+
+        def _work():
+            health = self._wizard_db_health(db)
+            try:
+                self.root.after(0, lambda: self._wizard_apply_db_health(health))
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _wizard_apply_db_health(self, health):
+        state = health.get("state")
+        colors = {
+            "usable": self.theme["success"],
+            "missing": self.theme["info"],
+            "empty": self.theme["danger"],
+            "unknown": self.theme["danger"],
+            "invalid": self.theme["danger"],
+        }
+        self.wizard_db_status_var.set(health.get("message") or "")
+        self.wizard_db_status_label.config(fg=colors.get(state, self.theme["muted"]))
+
+    def _wizard_db_health(self, db):
+        """只读检查目标副本库。state: usable / missing / empty / unknown / invalid。"""
+        text = str(db or "").strip()
+        if not text or not text.lower().endswith(self.COPY_DB_SUFFIXES):
+            return {
+                "state": "invalid", "exists": None, "identity_count": None,
+                "message": "库名不合法：只允许副本库（以 _verify / _test / _sandbox 结尾）。",
+            }
+        exists = self._copy_db_exists(text)
+        if exists is None:
+            return {
+                "state": "unknown", "exists": None, "identity_count": None,
+                "message": "连不上数据库，无法确认 {} 是否存在。请先点右上角「连接配置」检查数据库连接。".format(text),
+            }
+        if not exists:
+            return {
+                "state": "missing", "exists": False, "identity_count": None,
+                "message": "副本库 {} 不存在；点「开始建站」会自动创建一份含现有数据的副本。生产库只读，不会被修改。".format(text),
+            }
+        count = self._copy_db_identity_count(text)
+        if count is None:
+            return {
+                "state": "unknown", "exists": True, "identity_count": None,
+                "message": "副本库 {} 存在，但读不到 MUP 身份行。请确认这是 MUP 库，且当前账号有查询权限。".format(text),
+            }
+        if count <= 0:
+            return {
+                "state": "empty", "exists": True, "identity_count": 0,
+                "message": "副本库 {} 是空壳（MUPUserObject 0 条），跑不了全链。\n"
+                           "请换一个库名（推荐），或删掉它后重建为含数据副本。".format(text),
+            }
+        return {
+            "state": "usable", "exists": True, "identity_count": count,
+            "message": "副本库 {} 可用（已含 MUP 身份行 {} 条）。".format(text, count),
+        }
+
+    def _wizard_start(self):
+        label = "开始建站"
+        if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
+            return
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir or not os.path.isdir(work_dir):
+            self._datalayer_dlg("showinfo", label, "请先在第 1 步选择项目文件夹。")
+            return
+        db = str(self.wizard_db_var.get() or "").strip()
+        if not db:
+            self._datalayer_dlg("showinfo", label, "请在第 2 步填写目标副本库名。")
+            return
+        if getattr(self, "_excel_chain_running", False):
+            self._datalayer_dlg(
+                "showinfo", label,
+                "已有一条 Excel 全链在运行（可能来自「分步操作」），请等它结束再开始建站。")
+            return
+        # SQL 检查放到后台：实例停着时一次检查可能等几十秒，不能冻住窗口
+        self._wizard_preparing = True
+        self._wizard_set_busy(True)
+        self._wizard_set_status("正在检查目标副本库 {}…".format(db), "info")
+        self._wizard_set_progress_indeterminate(True)
+
+        def _worker():
+            health = self._wizard_db_health(db)
+            try:
+                self.root.after(0, lambda: self._wizard_after_health(db, health))
+            except Exception:  # noqa: BLE001 —— 主窗口已关闭
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _wizard_after_health(self, db, health):
+        """后台库检查回到主线程后的分流：拒绝 / 建库后起链 / 直接起链。"""
+        self._wizard_preparing = False
+        self._wizard_set_progress_indeterminate(False)
+        self._wizard_apply_db_health(health)
+        state = health.get("state")
+        if state in ("invalid", "unknown", "empty"):
+            self._wizard_set_busy(False)
+            self._datalayer_dlg("showerror", "开始建站",
+                                health.get("message") or "目标库不可用。")
+            return
+        if state == "missing":
+            message = (
+                "目标副本库 {} 还不存在。\n\n"
+                "程序会从生产库 {} 复制一份“含现有数据”的副本：\n"
+                "  · 生产库只做只读备份（COPY_ONLY），不会被修改；\n"
+                "  · 副本里会有生产库现有的站点/工程数据，验收时注意区分；\n"
+                "  · 首次建库可能需要几分钟。\n\n"
+                "现在创建副本并开始建站？"
+            ).format(db, self._copy_db_copy_source())
+            if not self._datalayer_dlg("askyesno", "开始建站", message):
+                self._wizard_set_busy(False)
+                self._wizard_set_status("已取消建库，没有写任何东西。", "muted")
+                return
+            self._wizard_create_then_start(db)
+            return
+        if getattr(self, "_excel_chain_running", False):
+            self._wizard_set_busy(False)
+            self._datalayer_dlg(
+                "showinfo", "开始建站",
+                "已有一条 Excel 全链在运行，请等它结束再开始建站。")
+            return
+        self._wizard_launch_chain(db)
+
+    def _wizard_create_then_start(self, db):
+        label = "开始建站"
+        self._wizard_preparing = True
+        self._wizard_set_busy(True)
+        self._wizard_set_status("正在创建副本库 {}（首次可能需要几分钟）…".format(db), "info")
+        self._wizard_set_progress_indeterminate(True)
+
+        def _worker():
+            ok, message = self._copy_db_build(db)
+            try:
+                self.root.after(0, lambda: self._wizard_after_create(db, ok, message))
+            except Exception:  # noqa: BLE001 —— 主窗口已关闭
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _wizard_after_create(self, db, ok, message):
+        self._wizard_preparing = False
+        self._wizard_set_progress_indeterminate(False)
+        if not ok:
+            self._wizard_set_busy(False)
+            self._wizard_set_status("创建副本库失败：{}".format(message), "danger")
+            self._datalayer_dlg("showerror", "开始建站",
+                                "创建副本库失败：\n{}".format(message))
+            return
+        self._append_log("副本库创建完成：{}".format(db), tag="success")
+        self._wizard_set_status("副本库已创建，正在开始建站…", "info")
+        self._wizard_launch_chain(db)
+
+    def _wizard_launch_chain(self, db):
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        project_name = os.path.basename(work_dir.rstrip("\\/")) or "项目"
+        site_name = str(self.wizard_site_var.get() or "").strip() or self._wizard_default_site_name(work_dir)
+        stamp = self._excel_chain_stamp()
+        template = os.path.join(BASE_DIR, "samples", "e2e_fullchain_sample.xlsx")
+        if not os.path.isfile(template):
+            self._wizard_set_busy(False)
+            self._datalayer_dlg("showerror", "开始建站",
+                                "模板工作簿不存在：{}".format(template))
+            return
+        out_dir = str(self.wizard_out_var.get() or "").strip() or \
+            self._excel_chain_default_out_dir(work_dir, stamp)
+        vault_root = str(self.wizard_vault_var.get() or "").strip() or \
+            self._excel_chain_default_vault(out_dir)
+        params = {
+            "work_dir": work_dir,
+            "mode": "build",
+            "template": template,
+            "xlsx": self._excel_chain_default_xlsx(work_dir, project_name, stamp),
+            "db": db,
+            "out_dir": out_dir,
+            "vault_root": vault_root,
+            "site_name": site_name if str(self.wizard_site_var.get() or "").strip() else "",
+            "synthesis_name": "",
+            "apply": not bool(self.wizard_dry_run_var.get()),
+        }
+        self._wizard_last_out_dir = out_dir
+        self._wizard_last_error = ""
+        self._wizard_last_db = db
+        self._wizard_last_site = site_name
+        self._wizard_last_apply = bool(params["apply"])
+        self._wizard_done_steps = 0
+        self._wizard_reset_stages()
+        self.wizard_result_frame.pack_forget()
+        self._wizard_set_busy(True)
+        self.wizard_progress.config(maximum=len(self.WIZARD_STAGES), value=0)
+        # 链在后台跑，报告要等结束才有：先转圈表示“在干活”，结束再按 13 行落定
+        self._wizard_set_progress_indeterminate(True)
+        mode_text = "只演练（不写库）" if not params["apply"] else "写入副本库"
+        self._wizard_set_status(
+            "正在生成工作簿并{}：{}\n站点：{}".format(mode_text, db, site_name), "info")
+        started = self._excel_chain_start(
+            "开始建站", params,
+            on_log=self._wizard_on_log,
+            on_finish=self._wizard_on_finish,
+        )
+        if started is False:
+            self._wizard_set_busy(False)
+            self._wizard_set_progress_indeterminate(False)
+            self._wizard_set_status("已有一条全链在运行，本次没有启动。", "warning")
+
+    def _wizard_set_busy(self, busy):
+        self._wizard_running = bool(busy)
+        try:
+            self.btn_wizard_start.config(
+                state=tk.DISABLED if busy else tk.NORMAL,
+                text="建站进行中…" if busy else "🚀 开始建站（全链）",
+                bg=self.theme["text_disabled"] if busy else self.theme["success"],
+            )
+        except Exception:
+            pass
+
+    def _wizard_set_status(self, text, tone="muted"):
+        colors = {
+            "success": self.theme["success"], "danger": self.theme["danger"],
+            "warning": self.theme["warning"], "info": self.theme["info"],
+            "muted": self.theme["muted"],
+        }
+        self.wizard_run_status_var.set(str(text))
+        self.wizard_run_status_label.config(fg=colors.get(tone, self.theme["muted"]))
+
+    def _wizard_set_progress_indeterminate(self, on):
+        try:
+            if on:
+                self.wizard_progress.config(mode="indeterminate")
+                self.wizard_progress.start(12)
+            else:
+                self.wizard_progress.stop()
+                self.wizard_progress.config(mode="determinate")
+        except Exception:
+            pass
+
+    def _wizard_reset_stages(self):
+        for key, _label in self.WIZARD_STAGES:
+            self._wizard_set_stage(key, "等待", "muted")
+
+    def _wizard_set_stage(self, sheet, text, tone="muted"):
+        widget = getattr(self, "_wizard_stage_widgets", {}).get(sheet)
+        if not widget:
+            return
+        colors = {
+            "success": self.theme["success"], "danger": self.theme["danger"],
+            "warning": self.theme["warning"], "info": self.theme["info"],
+            "muted": self.theme["muted"],
+        }
+        color = colors.get(tone, self.theme["muted"])
+        try:
+            widget["status"].config(text=str(text), fg=color)
+            widget["dot"].config(fg=color if tone != "muted" else self.theme["border_dark"])
+        except Exception:
+            pass
+
+    def _wizard_advance_progress(self):
+        self._wizard_done_steps = min(
+            len(self.WIZARD_STAGES), getattr(self, "_wizard_done_steps", 0) + 1)
+        try:
+            self.wizard_progress.config(value=self._wizard_done_steps)
+        except Exception:
+            pass
+
+    def _wizard_is_dry_run(self, report=None):
+        """本次是否 dry-run：报告 mode 优先；否则用启动时捕获的勾选值。"""
+        if isinstance(report, dict):
+            if str(report.get("mode") or "").strip().lower() == "dry-run":
+                return True
+            if str(report.get("mode") or "").strip().lower() == "apply":
+                return False
+        last_apply = getattr(self, "_wizard_last_apply", None)
+        if isinstance(last_apply, bool):
+            return not last_apply
+        dry_var = getattr(self, "wizard_dry_run_var", None)
+        try:
+            return bool(dry_var is not None and dry_var.get())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _wizard_stage_text(status, rows, dry_run):
+        """(文字, 色调)。dry-run 的 ok 不是“写入”，不能标成绿色完成。"""
+        status = str(status or "").strip().lower()
+        rows = int(rows or 0)
+        if status == "ok":
+            if dry_run:
+                return "演练 · {} 行".format(rows), "info"
+            return "完成 · {} 行".format(rows), "success"
+        if status == "failed":
+            return "失败", "danger"
+        if status == "skipped":
+            return "跳过", "muted"
+        if status == "expected-dry-run":
+            return "演练", "info"
+        return status or "未执行", "muted"
+
+    def _wizard_on_log(self, message, tag):
+        """主线程日志回调（_excel_chain_start 已用 after 派发）。"""
+        text = str(message or "")
+        match = self._WIZARD_STEP_RE.match(text)
+        if match:
+            sheet, rows, status = match.group(1), int(match.group(2)), match.group(3).strip()
+            label, tone = self._wizard_stage_text(status, rows, self._wizard_is_dry_run())
+            self._wizard_set_stage(sheet, label, tone)
+            self._wizard_advance_progress()
+            return
+        if text.startswith("[OK] 工作簿已生成"):
+            if self._wizard_is_dry_run():
+                self._wizard_set_status("工作簿已生成，正在按演练模式校验（不写库）…", "info")
+            else:
+                self._wizard_set_status("工作簿已生成，正在写入副本库…", "info")
+        elif text.startswith("[FAIL]"):
+            self._wizard_last_error = text
+            self._wizard_set_status(text, "danger")
+
+    def _wizard_on_finish(self, label, code, manifest):
+        self._wizard_running = False
+        self._wizard_preparing = False
+        self._wizard_set_busy(False)
+        self._wizard_set_progress_indeterminate(False)
+        report = getattr(self, "_excel_chain_last_report", None) or {}
+        steps = report.get("steps") or []
+        dry_run = self._wizard_is_dry_run(report)
+        self._wizard_reset_stages()
+        self._wizard_done_steps = 0
+        seen = set()
+        for step in steps:
+            sheet = str(step.get("sheet") or "")
+            seen.add(sheet)
+            label, tone = self._wizard_stage_text(
+                step.get("status"), step.get("rows"), dry_run)
+            self._wizard_set_stage(sheet, label, tone)
+            self._wizard_done_steps += 1
+        for key, _label in self.WIZARD_STAGES:
+            if key not in seen:
+                self._wizard_set_stage(key, "未执行", "muted")
+        try:
+            self.wizard_progress.config(value=min(len(self.WIZARD_STAGES), self._wizard_done_steps))
+        except Exception:
+            pass
+        text = self._wizard_plain_summary(code, report)
+        self.wizard_result_var.set(text)
+        if code == 0:
+            if dry_run:
+                status_text, soft, strong, strong_text, tag = (
+                    "演练完成（本次没有写库）。", self.theme["info_soft"],
+                    self.theme["info"], self.theme["info_text"], "info")
+            else:
+                status_text, soft, strong, strong_text, tag = (
+                    "建站完成。", self.theme["success_soft"],
+                    self.theme["success"], self.theme["success_text"], "success")
+            self._wizard_set_status(status_text, tag)
+            self.wizard_result_frame.config(bg=soft, highlightbackground=strong)
+            label_widget = getattr(self, "wizard_result_label", None)
+            if label_widget is not None:
+                try:
+                    label_widget.config(bg=soft, fg=strong_text)
+                except Exception:
+                    pass
+            self.wizard_result_frame.pack(fill=tk.X, pady=(8, 0), before=self.btn_wizard_advanced.master)
+            self._append_log("开始建站完成：{}".format(text.splitlines()[0] if text else ""), tag=tag)
+            self._datalayer_dlg("showinfo", "开始建站", text)
+        else:
+            self._wizard_set_status("建站没有完成。", "danger")
+            self.wizard_result_frame.config(
+                bg=self.theme["danger_soft"],
+                highlightbackground=self.theme["danger"])
+            label_widget = getattr(self, "wizard_result_label", None)
+            if label_widget is not None:
+                try:
+                    label_widget.config(bg=self.theme["danger_soft"],
+                                        fg=self.theme["danger_text"])
+                except Exception:
+                    pass
+            self.wizard_result_frame.pack(fill=tk.X, pady=(8, 0), before=self.btn_wizard_advanced.master)
+            self._append_log("开始建站失败：{}".format(self._wizard_last_error or text), tag="error")
+            self._datalayer_dlg("showerror", "开始建站", text)
+
+    def _wizard_plain_summary(self, code, report):
+        """退出码 + 报告 → 人话总结（不堆 exit code / manifest 路径）。
+
+        只用本次启动时捕获的库名/站点名/是否演练，不读运行中可被改动的控件；
+        报告里有 mode（apply/dry-run）时以报告为准。
+        """
+        db_var = getattr(self, "wizard_db_var", None)
+        db = str(getattr(self, "_wizard_last_db", "") or "").strip() or \
+            (str(db_var.get() or "").strip() if db_var is not None else "")
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        project_name = os.path.basename(work_dir.rstrip("\\/")) or "项目"
+        site_var = getattr(self, "wizard_site_var", None)
+        site = str(getattr(self, "_wizard_last_site", "") or "").strip() or \
+            (str(site_var.get() or "").strip() if site_var is not None else "")
+        site = site or self._wizard_default_site_name(work_dir) or project_name
+        steps = (report or {}).get("steps") or []
+        ok_steps = [s for s in steps if str(s.get("status") or "").lower() == "ok"]
+        skipped = [s for s in steps if str(s.get("status") or "").lower() == "skipped"]
+        dry_run = self._wizard_is_dry_run(report)
+        site_ok = any(str(s.get("sheet") or "") == "site" and
+                      str(s.get("status") or "").lower() == "ok" for s in steps)
+        db_write_sheets = {key for key, _label in self.WIZARD_STAGES if key != "export-result"}
+        wrote_db = any(str(s.get("sheet") or "") in db_write_sheets for s in ok_steps)
+        if code == 0:
+            if dry_run:
+                lines = [
+                    "演练完成：本次只生成并校验了工作簿，没有写副本库，MUP 里看不到新站点。",
+                    "确认没问题后，取消勾选「只演练」再点一次「开始建站」才会真正写入。",
+                ]
+            else:
+                if wrote_db:
+                    lines = ["建站完成：已写入副本库 {}。".format(db or "（目标库）")]
+                else:
+                    lines = ["建站完成：本次没有写数据库（工作簿里只有离线导出页或为空）。"]
+                if site_ok:
+                    lines.append(
+                        "站点「{}」已写入副本库。把 MUP 切到该库并重开后，"
+                        "在站点列表/站点编辑器里能看到它。".format(site))
+                else:
+                    lines.append(
+                        "本次没有执行站点写入（工作簿里没有站点页或该页为空），"
+                        "所以该库里不会出现新站点「{}」。".format(site))
+                ok_rows = {str(s.get("sheet") or ""): int(s.get("rows") or 0)
+                           for s in ok_steps}
+                details = []
+                if "element" in ok_rows:
+                    details.append(
+                        "· 元素：{} 个 —— 写入副本库；MUP 切到该库后可在站点编辑器看到".format(
+                            ok_rows["element"]))
+                if "cfd" in ok_rows:
+                    details.append("· CFD 对象：{} 个 —— 还没有提交计算".format(
+                        ok_rows["cfd"]))
+                if "synthesis" in ok_rows:
+                    details.append("· 综合分析：{} 个 —— 还没有提交计算".format(
+                        ok_rows["synthesis"]))
+                if details:
+                    lines.append("主要产物：")
+                    lines.extend(details)
+            lines.extend([
+                "",
+                "本次完成 {} 个板块{}。".format(
+                    len(ok_steps),
+                    "，{} 个板块未执行（工作簿里没有该页或页为空）".format(len(skipped))
+                    if skipped else ""),
+                "每个板块的{}行数见上面的进度列表。".format(
+                    "校验" if dry_run else "写入"),
+            ])
+            warnings = (report or {}).get("warnings") or []
+            if warnings:
+                lines.append("有 {} 条提醒，需要时看主窗口「运行日志」。".format(len(warnings)))
+            return "\n".join(lines)
+        failed = None
+        for step in steps:
+            if str(step.get("status") or "").lower() == "failed":
+                failed = step
+                break
+        head_prefix = "演练没有完成（本次没有写库）" if dry_run else "建站没有完成"
+        if failed is not None:
+            sheet = str(failed.get("sheet") or "")
+            label = self.WIZARD_STAGE_LABELS.get(sheet, sheet or "某一步")
+            reason = str(failed.get("reason") or "").strip() or "接口没有给出原因"
+            stage_keys = [key for key, _label in self.WIZARD_STAGES]
+            ordinal = stage_keys.index(sheet) + 1 if sheet in stage_keys else len(ok_steps) + 1
+            head = "{}：第 {} 步「{}」失败。\n原因：{}".format(
+                head_prefix, ordinal, label, reason)
+        else:
+            head = "{}：{}".format(
+                head_prefix,
+                getattr(self, "_wizard_last_error", "") or
+                (report or {}).get("stopped") or "链在准备阶段停下，具体原因见运行日志")
+        lines = [head]
+        summary = (report or {}).get("rollback_summary")
+        if not dry_run and isinstance(summary, dict) and summary:
+            if summary.get("ok"):
+                lines.append("本次已写入的内容已自动回滚，副本库回到开始前的状态。")
+            else:
+                lines.append("自动回滚没有完全成功，需要人工检查副本库；详见运行日志。")
+        lines.append("修好上面的问题后，可以直接再点一次「开始建站」。")
+        return "\n".join(lines)
+
+    def _wizard_open_out_dir(self):
+        path = str(getattr(self, "_wizard_last_out_dir", "") or "").strip()
+        if not path or not os.path.isdir(path):
+            self._datalayer_dlg("showinfo", "开始建站", "还没有输出目录；先跑一次建站。")
+            return
+        try:
+            os.startfile(path)
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", "开始建站", "打不开输出目录：{}".format(exc))
+
+    def _toggle_datalayer_section(self, section_key):
+        """展开/收起某板块的“高级 / 单步修复”数据层区（默认收起，不持久化）。"""
+        widgets = getattr(self, "_simple_section_widgets", {}).get(section_key)
+        if not widgets:
+            return
+        frame = widgets.get("datalayer_frame")
+        toggle = widgets.get("datalayer_toggle")
+        if frame is None:
+            return
+        visible = not bool(widgets.get("datalayer_visible", False))
+        if visible:
+            frame.pack(fill=tk.X, anchor="w", pady=(8, 0))
+        else:
+            frame.pack_forget()
+        widgets["datalayer_visible"] = visible
+        if toggle is not None:
+            text = str(toggle.cget("text") or "")
+            if text.startswith("▸") or text.startswith("▾"):
+                text = text[1:]
+            try:
+                toggle.config(text=("▾" if visible else "▸") + text)
+            except Exception:
+                pass
 
     def _set_datalayer_status(self, section_key, text, tone):
         w = getattr(self, "_simple_section_widgets", {}).get(section_key)
@@ -8527,26 +9561,116 @@ class LauncherApp:
             return None
         return value[-1].strip() == "1"
 
-    def _copy_db_prepare(self, label, db):
-        """不存在就让用户选建库方式并创建。返回 True=可用。
+    @classmethod
+    def _copy_db_identity_count(cls, db):
+        """只读：副本库里 MUPUserObject 身份行数量。None = 无法确认。
 
-        为什么需要这一步：数据层入口一律只写副本库（保护生产库，这是对的），
-        但副本库本身**不会凭空存在**。以前界面直接甩一个不存在的默认名，
-        用户点开始只会拿到 `Cannot open database`，且不知道要做什么。
+        空库/空壳库的判定依据（2026-11-15 实测）：MUP 写者启动时从 dbo.Identities
+        读 Discriminator='MUPUserObject' 的身份行；0 行时每个写者都报
+        「无法确定 OwnerId」，全链 10 个步骤全部失败。存在性检查不够，必须查身份行。
+        """
+        name = str(db or "").strip()
+        if not name:
+            return None
+        try:
+            import mup_sql
+            ok, out, _err = mup_sql.run_sql(
+                name,
+                "SET NOCOUNT ON; SELECT CAST(COUNT(*) AS VARCHAR(20)) "
+                "FROM dbo.Identities WHERE Discriminator = N'MUPUserObject';",
+                timeout=30)
+        except Exception:  # noqa: BLE001
+            return None
+        if not ok:
+            return None
+        lines = [line.strip() for line in (out or "").strip().splitlines() if line.strip()]
+        if not lines:
+            return None
+        try:
+            return int(lines[-1])
+        except (TypeError, ValueError):
+            return None
 
-        两种建法（用户选，默认含数据）：
-          · **含数据**（build_copy_db：BACKUP ... WITH COPY_ONLY + RESTORE）：
-            表结构 + 现有数据都在。**实测这是唯一能跑通全链的一种**：MUP 每个写者
-            启动时都要从 Identities 表读 `MUPUserObject` 身份行，空库没有这一行，
-            10 个步骤会全部以「无法确定 OwnerId: no MUPUserObject in Identities」
-            失败（2026-11-15 在 MUPLocalDb_emptytest2_verify 上实测）。
-          · **空库**（还原后清空数据行，保留结构）：库里只有结构，写进去的每一行
-            都来自本项目，验收时不会把旧项目的残留行误当成本次结果。**但目前跑不通**，
-            除非先补齐 MUP 的身份行；作为显式选项保留，并在选中时明确告警。
-        生产库在两种方式下都严格只读。
+    @classmethod
+    def _copy_db_list(cls):
+        """列出本机现有的副本库（只读 sys.databases），供向导下拉选择。"""
+        try:
+            import mup_sql
+            ok, out, _err = mup_sql.run_sql(
+                "master",
+                "SET NOCOUNT ON; SELECT name FROM sys.databases "
+                "WHERE name LIKE N'%[_]verify' OR name LIKE N'%[_]test' "
+                "OR name LIKE N'%[_]sandbox' ORDER BY name;",
+                timeout=30)
+        except Exception:  # noqa: BLE001
+            return []
+        if not ok:
+            return []
+        names = []
+        for line in (out or "").splitlines():
+            text = line.strip()
+            if text and text.lower().endswith(cls.COPY_DB_SUFFIXES):
+                names.append(text)
+        return names
+
+    @classmethod
+    def _copy_db_copy_source(cls):
+        """副本的实际来源库（建库工具里的常量；拿不到时退回环境配置名）。"""
+        try:
+            from tools.verify_form_fill_datalayer import PROD_DB
+            return str(PROD_DB or "MUPLocalDb")
+        except Exception:  # noqa: BLE001
+            return cls._prod_db_name()
+
+    @classmethod
+    def _copy_db_build(cls, db):
+        """仅执行“含数据副本”的复制，不碰 Tk 控件；供向导后台线程使用。
+
+        建库工具本身不做库名白名单；这里 fail-closed 再挡一次，防止任何调用方
+        把生产库名传进来导致 RESTORE ... REPLACE 覆盖生产库。
+        """
+        name = str(db or "").strip()
+        if not name or not name.lower().endswith(cls.COPY_DB_SUFFIXES):
+            return False, "拒绝建库：{} 不是副本库名（必须以 _verify / _test / _sandbox 结尾）。".format(
+                name or "（空库名）")
+        try:
+            from tools.verify_form_fill_datalayer import build_copy_db
+        except Exception as exc:  # noqa: BLE001
+            return False, "建库工具不可用：{}{}".format(exc, _import_error_hint(exc))
+        import tempfile
+        bak_dir = os.path.join(tempfile.gettempdir(), "mup_copy_db_bak")
+        try:
+            return build_copy_db(name, __import__("pathlib").Path(bak_dir))
+        except Exception as exc:  # noqa: BLE001
+            return False, "建库失败（异常）：{}".format(exc)
+
+    def _copy_db_prepare(self, label, db, auto_data=False):
+        """确认副本库可用；不存在时按用户选择创建。返回 True=可用。
+
+        语义（2026-11-23 改版）：
+          · 库已存在：必须查 MUPUserObject 身份行；0 行 = 空壳库，直接拒绝并让用户
+            换名/删除。旧行为只看“库存在”就放行，结果用户把空壳库一路带到全链，
+            10 个步骤全报「无法确定 OwnerId」。
+          · 库不存在：默认只提供「带现有数据（推荐）」；「只要空结构」只告警、不创建。
+            auto_data=True 时（向导已在上一步确认过）直接建含数据副本。
         """
         exists = self._copy_db_exists(db)
         if exists is True:
+            count = self._copy_db_identity_count(db)
+            if count is None:
+                self._datalayer_dlg(
+                    "showerror", label,
+                    "副本库 {} 存在，但读不到 MUP 身份行。\n"
+                    "请确认：① 这是 MUP 库；② 当前账号有查询权限；③ 库没有处于恢复中。".format(db))
+                return False
+            if count <= 0:
+                self._datalayer_dlg(
+                    "showerror", label,
+                    "副本库 {} 存在，但是空壳库：dbo.Identities 里 MUPUserObject 是 0 行。\n\n"
+                    "空壳库跑不了全链：MUP 每个写者都要读这行身份，缺了它每一步都会报\n"
+                    "「无法确定 OwnerId: no MUPUserObject in Identities」。\n\n"
+                    "请换一个副本库名（推荐），或删掉 {} 后重建为含数据的副本库。".format(db, db))
+                return False
             return True
         if exists is None:
             self._datalayer_dlg(
@@ -8554,60 +9678,120 @@ class LauncherApp:
                 "无法确认副本库 {} 是否存在（连不上库或读不到 master）。\n"
                 "请确认 MUP 的 LocalDB 实例已启动后再试。".format(db))
             return False
+        if auto_data:
+            return self._copy_db_create(label, db, "data")
         choice = self._copy_db_ask_mode(label, db)
         if not choice:
             return False
+        if choice == "schema":
+            # 兼容旧的调用方/测试：空结构不再由 GUI 创建，只告警并退回。
+            messagebox.showwarning(
+                "空结构副本跑不了全链",
+                self._copy_db_schema_warning_text(db),
+                parent=getattr(self, "root", None))
+            return False
         return self._copy_db_create(label, db, choice)
 
+    @classmethod
+    def _copy_db_mode_text(cls, db):
+        return (
+            "副本库 {} 还不存在。\n\n"
+            "数据层写入只允许落在副本库；生产库 {} 严格只读，不会被修改。\n\n"
+            "请选择建库方式（两个按钮在下方）：\n\n"
+            "· 带现有数据（推荐）：复制生产库的表结构和现有数据。\n"
+            "  MUP 写者需要的身份行也在，能跑通全链。\n\n"
+            "· 只要空结构（高级）：只有表结构，没有 MUP 身份行。\n"
+            "  跑不了全链；本次不会创建它。"
+        ).format(db, cls._copy_db_copy_source())
+
+    @classmethod
+    def _copy_db_schema_warning_text(cls, db):
+        return (
+            "空结构副本 {} 没有 MUP 身份行（dbo.Identities 里的 MUPUserObject 是 0 条），\n"
+            "全链的每一步都会失败，报「无法确定 OwnerId」。\n\n"
+            "本次不会创建空库。\n"
+            "如果只是检查表结构，请使用命令行工具；\n"
+            "要建站，请返回选择「带现有数据（推荐）」。".format(db)
+        )
+
     def _copy_db_ask_mode(self, label, db):
-        """询问建库方式：返回 "data"（含数据）/ "schema"（空库）/ ""（取消）。
+        """询问建库方式。只返回 "data"（含数据）或 ""（取消）。
 
-        用三段式对话框而不是 askyesno：两种建法语义差别大（一个空一个有旧数据），
-        必须让用户看见区别再选，不能用一个「是否创建」把语义糊过去。
-
-        默认推荐「含数据」，是因为实测空库跑不通全链：MUP 每个写者都要从
-        Identities 表读 MUPUserObject 身份行，空库没有它，全部步骤会失败。
-        「空库」保留为显式选项，但必须让用户看到这个后果。
+        2026-11-23：不再用 askyesnocancel（“是/否”没人看得懂，且“否”会真建出一个
+        跑不通的空库）。这里改成两个明确按钮；点“空结构”只弹告警并留在对话框，
+        不创建任何东西。
         """
-        message = (
-            "副本库 {} 还不存在，需要先建一个。\n\n"
-            "数据层写入只允许落在副本库；生产库 {} 严格只读，两种方式都不写它。\n\n"
-            "请选择建库方式：\n\n"
-            "【是】含现有数据（推荐，目前唯一能跑通全链）\n"
-            "    备份并还原整个生产库：表结构 + 现有站点/工程数据都在。\n"
-            "    MUP 写者需要库里的身份行（MUPUserObject），空库没有它会直接失败。\n"
-            "    代价：库里混着别的项目的数据，验收时注意别把旧行当成本次结果。\n\n"
-            "【否】空库（结构干净，但目前跑不通）\n"
-            "    只保留表结构，不含任何数据。写进去的每一行都来自本项目，\n"
-            "    验收最干净——但实测 10 个步骤会全部报\n"
-            "    「无法确定 OwnerId: no MUPUserObject in Identities」，\n"
-            "    除非你先手工补齐 MUP 身份行，否则这个库只能用于结构检查。"
-        ).format(db, self._prod_db_name())
-        answer = self._datalayer_dlg("askyesnocancel", label, message)
-        if answer is None:
-            return ""
-        return "data" if answer else "schema"
+        message = self._copy_db_mode_text(db)
+        if getattr(self, "root", None) is None:
+            # 无 Tk 环境（测试/纯逻辑调用）保留一个可预测的默认：含数据。
+            answer = self._datalayer_dlg("askyesno", label, message)
+            return "data" if answer else ""
+        theme = self.theme
+        dialog = tk.Toplevel(self.root)
+        dialog.title(label)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 760, 430)
+
+        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text="副本库不存在", font=("Microsoft YaHei UI", 14, "bold"),
+            bg=theme["bg"], fg=theme["text"], anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            body, text=message, font=("Microsoft YaHei UI", 9), bg=theme["bg"],
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=700,
+        ).pack(fill=tk.X, pady=(8, 12))
+
+        result = {"value": ""}
+
+        def _choose(value):
+            result["value"] = value
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM)
+        tk.Button(
+            buttons, text="取消", command=lambda: _choose(""),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=16, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            buttons, text="只要空结构（高级，跑不了全链）",
+            command=lambda: messagebox.showwarning(
+                "空结构副本跑不了全链",
+                self._copy_db_schema_warning_text(db),
+                parent=dialog),
+            bg=theme["secondary"], fg=theme["warning_text"], relief=tk.FLAT,
+            padx=14, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["warning_soft"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            buttons, text="带现有数据（推荐）", command=lambda: _choose("data"),
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme["success_hover"],
+        ).pack(side=tk.RIGHT)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: _choose(""))
+        dialog.bind("<Escape>", lambda _event: _choose(""))
+        self.root.wait_window(dialog)
+        return result["value"]
 
     def _copy_db_create(self, label, db, mode="data"):
         """建库。mode="data" 走 COPY_ONLY 还原；"schema" 还原后清空数据行。"""
         if mode == "schema":
             return self._copy_db_create_schema_only(label, db)
-        try:
-            from tools.verify_form_fill_datalayer import build_copy_db
-        except Exception as exc:  # noqa: BLE001
-            self._datalayer_dlg("showerror", label,
-                                "建库工具不可用：{}{}".format(exc, _import_error_hint(exc)))
-            return False
-        import tempfile
-        bak_dir = os.path.join(tempfile.gettempdir(), "mup_copy_db_bak")
-        try:
-            ok, message = build_copy_db(db, __import__("pathlib").Path(bak_dir))
-        except Exception as exc:  # noqa: BLE001
-            self._datalayer_dlg("showerror", label,
-                                "建库失败（异常）：{}".format(exc))
-            return False
+        ok, message = self._copy_db_build(db)
         if not ok:
-            self._datalayer_dlg("showerror", label, "建库失败：{}".format(message))
+            self._datalayer_dlg("showerror", label,
+                                "建库失败：{}".format(message))
             return False
         self._datalayer_dlg("showinfo", label, message)
         return True
@@ -8821,6 +10005,61 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _datalayer_plain_summary(self, lock_attr, res):
+        """把接口结果翻译成一句人话（不重复 exit code / 字段名）。
+
+        每个写者的 data 形状不同，这里只认几个稳定键（plan / verify / cfd_id /
+        element_count）；认不出就返回空串，绝不编造数量。
+        """
+        if not res or not getattr(res, "ok", False):
+            return ""
+        data = getattr(res, "data", None) or {}
+        if not isinstance(data, dict) or not data:
+            return ""
+        verify = data.get("verify") if isinstance(data.get("verify"), dict) else {}
+        plan = data.get("plan") if isinstance(data.get("plan"), dict) else {}
+
+        def _first(*values):
+            for value in values:
+                if value not in (None, ""):
+                    return value
+            return ""
+
+        if lock_attr in ("_site_import_running", "_project_import_running"):
+            site = _first(plan.get("name"), verify.get("site_name"), data.get("site_name"))
+            case_id = _first(plan.get("case_id"), verify.get("case_id"), data.get("case_id"))
+            if lock_attr == "_project_import_running":
+                name = _first(plan.get("name"), data.get("project_name"), data.get("name"))
+                return ("已写入工程项目{}；MUP 切到该副本库并重开后，在工程列表里能看到。".format(
+                    "「{}」".format(name) if name else ""))
+            return ("已写入站点{}和 1 个工况{}；MUP 切到该副本库并重开后，在站点列表里能看到它。".format(
+                "「{}」".format(site) if site else "",
+                "（{}）".format(str(case_id)[:8]) if case_id else ""))
+        if lock_attr == "_element_import_running":
+            count = _first(verify.get("element_count"), plan.get("element_count"),
+                           len(plan.get("elements") or []) or None)
+            return "已写入 {} 个元素；MUP 切到该副本库并重开后，在站点编辑器里能看到。".format(
+                count or "?")
+        if lock_attr == "_mapping_import_running":
+            return "已写入绘图 / 计算域；MUP 切到该副本库并重开后，在绘图视图里能看到。"
+        if lock_attr == "_cfd_import_running":
+            cfd_id = _first(data.get("cfd_id"), verify.get("cfd_id"), plan.get("cfd_id"))
+            return ("已创建 1 个 CFD 计算对象{}；还没有提交计算，"
+                    "需要计算请用「发送 CFD 计算」。".format(
+                        "（{}）".format(str(cfd_id)[:8]) if cfd_id else ""))
+        if lock_attr == "_synthesis_import_running":
+            name = _first(plan.get("name"), plan.get("analysis_name"),
+                          verify.get("analysis_name"), data.get("name"))
+            return "已创建综合分析{}；还没有提交计算。".format(
+                "「{}」".format(name) if name else "")
+        if lock_attr == "_roughness_import_running":
+            return "已写入地表粗糙度；MUP 切到该副本库并重开后，在站点环境数据里能看到。"
+        if lock_attr == "_curtailment_import_running":
+            return "已写入限功率配置；MUP 切到该副本库并重开后，在综合设置里能看到。"
+        if lock_attr == "_largepark_import_running":
+            return "已写入大风场配置；MUP 切到该副本库并重开后，在综合设置里能看到。"
+        return ""
+
     def _datalayer_finish(self, lock_attr, label, res, crash):
         setattr(self, lock_attr, False)
         lock_to_sec = {
@@ -8849,6 +10088,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                          tag="success" if res.ok else "error")
         text = self._datalayer_result_text(res)
         if res.ok:
+            plain = self._datalayer_plain_summary(lock_attr, res)
+            if plain:
+                text = plain + "\n\n" + text
             self._datalayer_dlg("showinfo", label, "{}完成\n\n{}".format(label, text))
         else:
             self._datalayer_dlg("showerror", label, "{}失败\n\n{}".format(label, text))
@@ -8923,8 +10165,16 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return
         if self._datalayer_busy("_excel_chain_running", label):
             return
+        if getattr(self, "_wizard_preparing", False):
+            self._datalayer_dlg(
+                "showinfo", label,
+                "「开始建站」正在检查/创建副本库，请等它进入建站再启动另一条链。")
+            return
         params = self._excel_chain_ask(label)
         if not params:
+            return
+        # 目标库不存在时在这里建（含数据），存在时也复核身份行；空壳库直接拒绝。
+        if not self._copy_db_prepare(label, params["db"]):
             return
         self._excel_chain_start(label, params)
 
@@ -9108,9 +10358,21 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self.root.wait_window(dialog)
         return result["value"]
 
-    def _excel_chain_start(self, label, params):
-        """起后台线程（不阻塞 Tk 主线程），日志按行回主线程追加。"""
+    def _excel_chain_start(self, label, params, on_log=None, on_finish=None):
+        """起后台线程（不阻塞 Tk 主线程），日志按行回主线程追加。
+
+        on_log/on_finish 供「开始建站」向导复用同一条链（不复制执行体）。
+        两者都只在主线程调用；worker 线程里只做 after 派发。
+        返回 False = 已有另一条链在跑，本次没有启动。
+        """
+        if getattr(self, "_excel_chain_running", False):
+            message = "已有一条 Excel 全链在运行，请等它结束再启动新的链。"
+            self._append_log("{}：{}".format(label, message), tag="warning")
+            self._datalayer_dlg("showinfo", label, message)
+            return False
         setattr(self, "_excel_chain_running", True)
+        self._excel_chain_last_report = None
+        self._excel_chain_first_failure = ""
         self._append_log(
             "{}开始：mode={} db={} apply={} 工作簿={}".format(
                 label, params.get("mode"), params.get("db"),
@@ -9121,7 +10383,14 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         def _flush(message, tag):
             pending.append(message)
-            self._append_log(message, tag=tag)
+            # Tk 控件只能在主线程改：worker 里发 after，主线程统一落日志/进度。
+            try:
+                self.root.after(0, lambda m=message, t=tag: self._append_log(m, tag=t))
+                if on_log is not None:
+                    self.root.after(0, lambda m=message, t=tag: on_log(m, t))
+            except Exception:
+                # 主线程已退出/窗口已销毁：日志丢失可以接受，不能让后台线程崩。
+                pass
 
         def _worker():
             code, manifest = 3, ""
@@ -9130,9 +10399,18 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             except Exception as exc:  # noqa: BLE001 - 线程里任何异常都要变成可见失败
                 _flush("[FAIL] 异常：{}".format(exc), "error")
                 code = 3
-            self.root.after(0, lambda: self._excel_chain_finish(label, code, manifest))
+            self.root.after(0, lambda: self._excel_chain_finished(label, code, manifest, on_finish))
 
         threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def _excel_chain_finished(self, label, code, manifest, on_finish=None):
+        """主线程统一收尾：先释放运行标志，再交给对话框或向导回调。"""
+        setattr(self, "_excel_chain_running", False)
+        if on_finish is not None:
+            on_finish(label, code, manifest)
+        else:
+            self._excel_chain_finish(label, code, manifest)
 
     def _excel_chain_worker(self, params, log):
         """后台执行体：模式 1 先注入工作簿，再 run_chain。返回 (退出码, manifest 路径)。"""
@@ -9155,11 +10433,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             if not result.ok:
                 for message in result.errors:
                     log("[FAIL] {}".format(message), "error")
+                self._excel_chain_last_report = {}
                 return 2, ""
             log("[OK] 工作簿已生成：{}（{} 个板块）".format(
                 result.workbook_path, len(result.rows)), "success")
         elif not xlsx.is_file():
             log("[FAIL] 工作簿不存在：{}".format(xlsx), "error")
+            self._excel_chain_last_report = {}
             return 2, ""
 
         out_dir = _Path(params["out_dir"])
@@ -9172,6 +10452,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 _Path(vault_root).mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 log("[FAIL] 副本 vault 目录不可用：{}（{}）".format(vault_root, exc), "error")
+                self._excel_chain_last_report = {}
                 return 2, str(manifest)
         try:
             report = mup_excel_build.run_chain(
@@ -9179,11 +10460,14 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 vault_root=vault_root or None)
         except mup_excel_build.BuildError as exc:
             log("[FAIL] 输入/校验失败：{}".format(exc), "error")
+            self._excel_chain_last_report = {}
             return 2, str(manifest)
         except Exception as exc:  # noqa: BLE001
             log("[FAIL] 全链异常：{}".format(exc), "error")
+            self._excel_chain_last_report = {}
             return 3, str(manifest)
 
+        self._excel_chain_last_report = report
         for message in report.get("warnings") or []:
             log("[WARN] {}".format(message), "warning")
         for step in report.get("steps") or []:
@@ -13643,7 +14927,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "taskQueueToken": getattr(self, "task_queue_token", ""),
                 "historyServerUrls": getattr(self, "history_server_urls", []),
                 "simpleRemoteTaskUrl": getattr(self, "simple_remote_task_url", ""),
-                "uiMode": self.ui_mode_var.get() if hasattr(self, "ui_mode_var") else "advanced",
+                "uiMode": self.ui_mode_var.get() if hasattr(self, "ui_mode_var") else "wizard",
+                "uiModeV2": True,
                 "updatedAt": datetime.now().isoformat(timespec="seconds"),
             },
         )

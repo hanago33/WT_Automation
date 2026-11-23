@@ -226,6 +226,10 @@ class LauncherFormHarness(unittest.TestCase):
                 # TestCopyDbModeChoice / TestCopyDbCreateDispatch 覆盖。
                 patch.object(WT_Launcher.LauncherApp, "_copy_db_exists",
                              return_value=True),
+                # 2026-11-23：库存在还不够，prepare 会查 MUPUserObject 身份行；
+                # 这些用例不测建库/空壳判定，声明「身份行在」放行。
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count",
+                             return_value=1),
             ]
             for patcher in patchers:
                 patcher.start()
@@ -785,7 +789,9 @@ class TestComprehensiveDataLayer(LauncherFormHarness):
                 seen["initial"] = initialvalue
                 return None
             return ""
-        with patch.object(WT_Launcher.simpledialog, "askstring", side_effect=_inner), \
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=1), \
+                patch.object(WT_Launcher.simpledialog, "askstring", side_effect=_inner), \
                 patch.object(WT_Launcher.messagebox, "showerror"), \
                 patch.object(WT_Launcher.messagebox, "showinfo"), \
                 patch("mup_synthesis_import.run") as run_mock:
