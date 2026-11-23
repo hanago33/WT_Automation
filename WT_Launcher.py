@@ -727,13 +727,14 @@ def _match_saved_selection_indices(rows, wanted):
 def _build_library_rows(entries, saved_selectors):
     """扫描结果 → 列表行 [(selector, label)]。
 
-    vault 里未入库的文件不给选（kind='vault' 跳过）；已保存但本次没扫到的
-    选择补一行占位，避免用户以为自己的选择丢了。
+    **只收 kind in (ogc, file)**：vault 里未入库的文件没有 GeoData 行（不可挂载），
+    unknown 行既无 OGCStream_Id 也无 File_Id（没有可挂载的来源）——两者都不可选。
+    已保存但本次没扫到的选择补一行占位，避免用户以为自己的选择丢了。
     """
     rows = []
     known = set()
     for entry in entries or []:
-        if str(getattr(entry, "kind", "") or "") == "vault":
+        if str(getattr(entry, "kind", "") or "") not in ("ogc", "file"):
             continue
         selector = str(getattr(entry, "id", "") or "").strip()
         if not selector:
@@ -748,6 +749,31 @@ def _build_library_rows(entries, saved_selectors):
         known.add(text.lower())
         rows.append((text, "[已保存] {}（当前扫描未找到）".format(text)))
     return rows
+
+
+def _library_scan_notes(terrain_entries, roughness_entries):
+    """扫描结果 → 状态栏一句话（可选条数 / vault 未入库数 / 扫描上限提示）。"""
+    terrain_entries = list(terrain_entries or [])
+    roughness_entries = list(roughness_entries or [])
+    vault_entries = [entry for entry in (terrain_entries + roughness_entries)
+                     if str(getattr(entry, "kind", "") or "") == "vault"]
+    text = "已扫描：地形 {} 条、粗糙度 {} 条可选{}".format(
+        sum(1 for entry in terrain_entries
+            if str(getattr(entry, "kind", "") or "") != "vault"),
+        sum(1 for entry in roughness_entries
+            if str(getattr(entry, "kind", "") or "") != "vault"),
+        "；vault 另有 {} 个未入库文件（需先在 MUP 导入）".format(len(vault_entries))
+        if vault_entries else "")
+    # vault 扫描有上限：达到上限时明确说「只显示前 N 个」，别让用户把
+    # 「只看到这些」误读成「库里就这些」。
+    for entry in vault_entries:
+        match = re.search(r"只显示前\s*(\d+)\s*个",
+                           str(getattr(entry, "note", "") or ""))
+        if match:
+            text += ("；vault 扫描达到上限，仅显示前 {} 个文件（其余未列出）"
+                     .format(match.group(1)))
+            break
+    return text
 
 
 def _merge_local_paths(existing, added):
@@ -5218,14 +5244,8 @@ class LauncherApp:
                                 ("roughness", roughness_entries, "roughnessSelections")):
                             _set_rows(key, _build_library_rows(
                                 entries, _saved_selectors(params_key)))
-                        vault_count = sum(1 for e in (terrain_entries + roughness_entries)
-                                          if e.kind == "vault")
-                        notes_var.set(
-                            "已扫描：地形 {} 条、粗糙度 {} 条可选{}".format(
-                                sum(1 for e in terrain_entries if e.kind != "vault"),
-                                sum(1 for e in roughness_entries if e.kind != "vault"),
-                                "；vault 另有 {} 个未入库文件（需先在 MUP 导入）"
-                                .format(vault_count) if vault_count else ""))
+                        notes_var.set(_library_scan_notes(
+                            terrain_entries, roughness_entries))
                     except Exception as exc:  # noqa: BLE001
                         notes_var.set("资料库扫描结果回填失败。")
                         self._datalayer_dlg("showerror", "资料库扫描失败",
@@ -11426,6 +11446,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                         "roughness_source", "roughness_index", "mapping_step"):
                 if str(params.get(key) or "").strip():
                     overrides[key] = params.get(key)
+            # 资料库选择 / 本地分幅清单：**原样转发**（列表不清空、不字符串化）。
+            # 漏掉这三个键的后果很隐蔽：预览②勾了库内分幅，工作簿却静默走本地 tif。
+            for key in ("terrain_selections", "roughness_selections", "terrain_files"):
+                value = params.get(key)
+                if isinstance(value, list) and value:
+                    overrides[key] = list(value)
             result = mup_project_excel_fill.build_workbook(
                 params["work_dir"], xlsx,
                 template=_Path(params["template"]) if params.get("template") else None,

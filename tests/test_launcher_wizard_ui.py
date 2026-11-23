@@ -606,6 +606,92 @@ class LibrarySelectionHelperTests(unittest.TestCase):
         self.assertEqual(selectors, ["G1", "旧条目"])
         self.assertIn("当前扫描未找到", rows[1][1])
 
+    def test_build_library_rows_only_takes_ogc_and_file(self):
+        """可选列表只收 kind in (ogc, file)：vault 未入库、unknown 无来源都不可选。"""
+        entries = [self._entry("G1", "实测地形", "file"),
+                   self._entry("G2", "在线地形", "ogc"),
+                   self._entry("V1", "仓库里的文件", "vault"),
+                   self._entry("U1", "无来源条目", "unknown")]
+        rows = WT_Launcher._build_library_rows(entries, [])
+        self.assertEqual([selector for selector, _label in rows], ["G1", "G2"])
+
+    def test_scan_notes_report_vault_limit(self):
+        """vault 扫描达到上限时，状态栏必须说「只显示前 N 个」。"""
+
+        class _Vault:
+            kind = "vault"
+            note = "vault 中已存在但 GeoData 目录未登记（需先在 MUP 资料库导入）；" \
+                   "扫描只显示前 500 个文件"
+
+        class _Plain:
+            kind = "file"
+            note = ""
+
+        text = WT_Launcher._library_scan_notes([_Plain()], [_Vault()])
+        self.assertIn("仅显示前 500 个文件", text)
+        self.assertIn("其余未列出", text)
+        # 没达到上限时不说这句
+        text = WT_Launcher._library_scan_notes([_Plain()], [])
+        self.assertNotIn("仅显示前", text)
+
+    def test_excel_chain_worker_forwards_library_selection_lists(self):
+        """P0：预览②勾的库内分幅/本地分幅必须原样进 build_workbook 的 overrides。
+
+        漏掉这三个键的后果很隐蔽：工作簿静默走本地 tif，用户以为挂的是库内分幅。
+        """
+        import mup_excel_build
+        import mup_project_excel_fill
+
+        captured = {}
+
+        class _FakeResult:
+            ok = True
+            warnings = []
+            missing = []
+            errors = []
+            workbook_path = "fake.xlsx"
+            rows = {}
+
+        def _fake_build_workbook(work_dir, out_xlsx, template=None, overrides=None):
+            captured["overrides"] = overrides
+            return _FakeResult()
+
+        app = object.__new__(WT_Launcher.LauncherApp)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        params = {
+            "work_dir": tmp,
+            "mode": "build",
+            "template": "",
+            "xlsx": os.path.join(tmp, "out.xlsx"),
+            "db": "MUPLocalDb_demo_verify",
+            "out_dir": os.path.join(tmp, "out"),
+            "vault_root": "",
+            "site_name": "S",
+            "synthesis_name": "",
+            "skip_synthesis": False,
+            "apply": False,
+            "terrain_selections": ["g-tile-a", {"id": "g-tile-b"}],
+            "roughness_selections": ["ROUGH_1"],
+            "terrain_files": [r"D:\tiles\1.tif"],
+        }
+        with patch.object(mup_project_excel_fill, "build_workbook",
+                          _fake_build_workbook), \
+                patch.object(mup_excel_build, "run_chain", return_value={
+                    "ok": True, "warnings": [], "steps": [], "errors": [],
+                    "stopped": None, "rollback_summary": None}):
+            code, _manifest = app._excel_chain_worker(
+                params, lambda *args, **kwargs: None)
+        self.assertEqual(code, 0)
+        overrides = captured["overrides"]
+        self.assertEqual(overrides["terrain_selections"],
+                         ["g-tile-a", {"id": "g-tile-b"}])
+        self.assertEqual(overrides["roughness_selections"], ["ROUGH_1"])
+        self.assertEqual(overrides["terrain_files"], [r"D:\tiles\1.tif"])
+        # 原样转发：不能被字符串化、不能被清空
+        self.assertIsInstance(overrides["terrain_selections"], list)
+        self.assertIsInstance(overrides["terrain_files"], list)
+
     def test_merge_local_paths_dedupes_and_keeps_order(self):
         merged = WT_Launcher._merge_local_paths(
             [r"D:\a\1.tif"], [r"D:\a\1.tif", r"D:\a\2.tif"])
