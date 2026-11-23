@@ -4340,7 +4340,7 @@ class LauncherApp:
     # ── 全链构建向导（数据层全链）────────────────────────────────────────────
     # 设计目标（2026-11-23）：现场人员只看到“选项目文件夹 → 确认副本库 → 开始”，
     # 不再面对 8 个环节卡片和一堆 ⚡ 单步按钮。单步入口仍在“分步执行”页，且默认折叠。
-    # 底层复用 mup_excel_build.run_chain（与「⚡ Excel 全链」同一条链、同一套守卫）。
+    # 底层复用 mup_excel_build.run_chain（与「⚡ 全链构建（高级参数）」同一条链、同一套守卫）。
 
     _WIZARD_STEP_RE = re.compile(r"^\[STEP\]\s+(\S+)\s+rows=(\d+)\s+(.*)$")
 
@@ -10299,7 +10299,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         else:
             self._datalayer_dlg("showerror", label, "{}失败\n\n{}".format(label, text))
 
-    # ── ⚡ Excel 全链：项目文件夹 → 注入工作簿 → mup_excel_build.run_chain ─────────
+    # ── ⚡ 全链构建（高级参数）：项目文件夹 → 注入工作簿 → mup_excel_build.run_chain ──
     # 与「数据层录入」共享同一条红线（只写 *_verify/_test/_sandbox 副本库、默认 dry-run、
     # 生产库一律拒），但入口放在顶部工具条：它吃的是整个项目的参数，不属于某一个环节。
     # 退出码 → 用户下一步。注意 dry-run 与 apply 的产物不同：**manifest 只在 apply
@@ -10352,7 +10352,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
     def _excel_chain_status_text(cls, code, manifest_path=None):
         """退出码 → 状态栏/日志文案（0 成功 / 2 输入校验失败 / 3 链中失败）。"""
         hint = cls.EXCEL_CHAIN_EXIT_HINTS.get(code, "未知退出码")
-        text = "Excel 全链 exit={}：{}".format(code, hint)
+        text = "全链构建 exit={}：{}".format(code, hint)
         if manifest_path:
             text += "；manifest={}".format(manifest_path)
         return text
@@ -10572,7 +10572,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         返回 False = 已有另一条链在跑，本次没有启动。
         """
         if getattr(self, "_excel_chain_running", False):
-            message = "已有一条 Excel 全链在运行，请等它结束再启动新的链。"
+            message = "已有一条全链构建在执行，请等它结束再启动新的链。"
             self._append_log("{}：{}".format(label, message), tag="warning")
             self._datalayer_dlg("showinfo", label, message)
             return False
@@ -10584,7 +10584,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 label, params.get("mode"), params.get("db"),
                 bool(params.get("apply")), params.get("xlsx")),
             tag="system")
-        self._simple_set_status_safe("Excel 全链执行中…", "running")
+        self._simple_set_status_safe("全链构建执行中…", "running")
         pending = []
 
         def _flush(message, tag):
@@ -10739,10 +10739,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._append_log(text, tag="success" if code == 0 else "error")
         self._simple_set_status_safe(text, "success" if code == 0 else "error")
         if code == 0:
-            self._datalayer_dlg("showinfo", label, "Excel 全链完成\n\n" + text)
+            self._datalayer_dlg("showinfo", label, "全链构建完成\n\n" + text)
             return
         detail = str(getattr(self, "_excel_chain_first_failure", "") or "").strip()
-        lines = ["Excel 全链失败", "", text]
+        lines = ["全链构建失败", "", text]
         if detail:
             lines += ["", "第一个失败的步骤：", detail]
         lines += ["", "完整的逐步骤日志见主窗口「运行日志」。"]
