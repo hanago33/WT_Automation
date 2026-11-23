@@ -755,5 +755,94 @@ class TestGeodataSelectorValidation(unittest.TestCase):
         self.assertTrue(report["ok"], report["errors"])
 
 
+class TestStackAndExclusiveColumns(unittest.TestCase):
+    """同一站点的第 2+ 行挂载必须 stack=true；mount-stream/geodata 与 tif 专属列互斥。
+
+    stack 这条是 W2 真副本库实测补出来的：第二层挂载不置 stack 时，链要到
+    写库阶段才以 name_exists 失败（EnvironmentData 撞名），用户在写库日志里
+    看不到「这行少填了一个 stack」。
+    """
+
+    def _validate(self, terrain=None, roughness=None, sites=("E2E站",)):
+        tables = {"site": [{"name": name, "_row": index + 2}
+                           for index, name in enumerate(sites)]}
+        if terrain is not None:
+            tables["terrain"] = terrain
+        if roughness is not None:
+            tables["roughness"] = roughness
+        errors, warnings = eb.validate_tables(
+            tables, [Path(tempfile.gettempdir())], query_rows=None, db=None)
+        return errors, warnings
+
+    def _stack_errors(self, errors):
+        return [message for message in errors if "stack=true" in message]
+
+    def test_second_terrain_mount_without_stack_is_error(self):
+        terrain = [
+            {"_row": 2, "site": "E2E站", "mount-stream": "NASADEM30m"},
+            {"_row": 3, "site": "E2E站", "geodata": "TILE_A"},
+        ]
+        errors, _warnings = self._validate(terrain=terrain)
+        messages = self._stack_errors(errors)
+        self.assertEqual(len(messages), 1, errors)
+        self.assertIn("第 2 行", messages[0])
+        self.assertIn("E2E站", messages[0])
+        self.assertIn("name_exists", messages[0])
+
+    def test_second_terrain_mount_with_stack_passes(self):
+        terrain = [
+            {"_row": 2, "site": "E2E站", "mount-stream": "NASADEM30m"},
+            {"_row": 3, "site": "E2E站", "geodata": "TILE_A", "stack": True},
+        ]
+        errors, _warnings = self._validate(terrain=terrain)
+        self.assertEqual(self._stack_errors(errors), [])
+
+    def test_second_roughness_mount_without_stack_is_error(self):
+        roughness = [
+            {"_row": 2, "site": "E2E站", "source": "ESA10m_2020"},
+            {"_row": 3, "site": "E2E站", "geodata": "ROUGH_1"},
+        ]
+        errors, _warnings = self._validate(roughness=roughness)
+        self.assertEqual(len(self._stack_errors(errors)), 1, errors)
+
+    def test_mounts_of_different_sites_need_no_stack(self):
+        terrain = [
+            {"_row": 2, "site": "E2E站", "mount-stream": "NASADEM30m"},
+            {"_row": 3, "site": "别站", "geodata": "TILE_A"},
+        ]
+        errors, _warnings = self._validate(terrain=terrain,
+                                           sites=("E2E站", "别站"))
+        self.assertEqual(self._stack_errors(errors), [])
+
+    def test_tiles_only_row_does_not_count_as_mount(self):
+        """只声明分幅的行本轮不挂载，不该把「第 2 行」计数顶起来。"""
+        terrain = [
+            {"_row": 2, "site": "E2E站", "mount-stream": "NASADEM30m"},
+            {"_row": 3, "site": "E2E站", "tiles": "N24E099"},
+            {"_row": 4, "site": "E2E站", "geodata": "TILE_A", "stack": True},
+        ]
+        errors, _warnings = self._validate(terrain=terrain)
+        self.assertEqual(self._stack_errors(errors), [])
+
+    def test_mount_stream_with_mount_site_is_error(self):
+        terrain = [{"_row": 2, "site": "E2E站", "mount-stream": "NASADEM30m",
+                    "mount-site": True}]
+        errors, _warnings = self._validate(terrain=terrain)
+        self.assertTrue(any("mount-site" in message for message in errors), errors)
+
+    def test_geodata_with_wkt_file_is_error(self):
+        terrain = [{"_row": 2, "site": "E2E站", "geodata": "TILE_A",
+                    "wkt-file": "site.wkt"}]
+        errors, _warnings = self._validate(terrain=terrain)
+        self.assertTrue(any("wkt-file" in message for message in errors), errors)
+
+    def test_tif_mode_still_allows_mount_site(self):
+        """tif 模式带 mount-site 是正路（建站点骨架 + 挂载），不能被新判据误伤。"""
+        terrain = [{"_row": 2, "site": "E2E站", "tif": "terrain.tif",
+                    "mount-site": True}]
+        errors, _warnings = self._validate(terrain=terrain)
+        self.assertFalse(any("mount-site" in message for message in errors), errors)
+
+
 if __name__ == "__main__":
     unittest.main()

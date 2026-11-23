@@ -1569,6 +1569,44 @@ def validate_geodata_selectors(rows: list[dict], sheet: str, nature: int,
                           .format(where, selector))
 
 
+def _is_true(value: Any) -> bool:
+    """布尔列的真值判定（解析层给 True/False/None，字符串也兼容）。"""
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "是")
+    return False
+
+
+def _validate_stack_rows(rows: list[dict], sheet: str, default_site: Optional[str],
+                          is_mount_row, errors: list) -> None:
+    """同一站点的第 2+ 行挂载必须 stack=true。
+
+    不置 stack 的第二层挂载会与既有挂载**撞名**（EnvironmentData 名字相同），
+    链要到写库阶段才以 name_exists 失败——用户看到的是写库失败，不是「这行少填了
+    一个 stack」。这里提前拦，并给出修法：给本行加 stack=true（叠加一层），
+    或把两行合并成一行。
+    """
+    counters: dict[str, int] = {}
+    kind = "地形" if sheet == "terrain" else "粗糙度"
+    for row in rows or []:
+        if not is_mount_row(row):
+            continue
+        site = str(row.get("site") or default_site or "").strip()
+        counters[site] = counters.get(site, 0) + 1
+        if counters[site] < 2:
+            continue
+        if _is_true(row.get("stack")):
+            continue
+        where = "{} 第 {} 行".format(sheet, row.get("_row"))
+        errors.append(
+            "{} 是站点 {} 的第 {} 行{}挂载：必须置 stack=true（stack 列填 true，"
+            "表示在既有挂载之外再挂一层）——不叠加就会与既有挂载撞名，"
+            "链要到写库阶段才以 name_exists 失败；修法：给本行加 stack=true，"
+            "或把两行合并成一行".format(
+                where, site or "（未指定）", counters[site], kind))
+
+
 def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                     query_rows: Optional[Callable] = None,
                     db: Optional[str] = None,
@@ -1634,6 +1672,16 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         has_tif = bool(row.get("tif"))
         has_tiles = bool(row.get("tiles"))
         has_geodata = bool(row.get("geodata"))
+        # 库内条目/流挂载与 tif 专属列互斥：mount-site 与 wkt-file 只属于 tif 模式，
+        # 与 mount-stream / geodata 同给会让「谁来挂载」变成两套说法。
+        if has_stream or has_geodata:
+            if row.get("mount-site"):
+                errors.append("{} mount-stream/geodata 模式不支持 mount-site 列"
+                              "（该列只属于 tif 模式；库内条目的挂载由接口自己处理）"
+                              .format(where))
+            if row.get("wkt-file"):
+                errors.append("{} mount-stream/geodata 模式不支持 wkt-file 列"
+                              "（该列只属于 tif 模式）".format(where))
         # 2026-11-16 三选一 → 2026-11-23 四选一：geodata 是「库内已登记条目」，
         # 与 mount-stream（按流名）/ tif（本地文件导入）/ tiles（只声明）互斥。
         declared = sum(1 for flag in (has_stream, has_tif, has_tiles, has_geodata) if flag)
@@ -1683,6 +1731,17 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     # 资料库条目校验（2026-11-23）：roughness 用 Nature=2，同样只查一次库。
     validate_geodata_selectors(roughness_rows, "roughness", GEODATA_NATURE_ROUGHNESS,
                                query_rows, db, errors, warnings)
+
+    # 同一站点的第 2+ 行挂载必须 stack=true（否则写库阶段才以 name_exists 失败）。
+    _validate_stack_rows(
+        terrain_rows, "terrain", default_site,
+        lambda row: (bool(row.get("mount-stream")) or bool(row.get("geodata"))
+                     or (bool(row.get("tif")) and _is_true(row.get("mount-site")))),
+        errors)
+    _validate_stack_rows(
+        roughness_rows, "roughness", default_site,
+        lambda row: bool(row.get("source")) or bool(row.get("geodata")),
+        errors)
 
     weather_rows = tables.get("weather", [])
     for row in weather_rows:
