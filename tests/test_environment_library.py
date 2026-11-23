@@ -172,7 +172,13 @@ class TestScanVault(unittest.TestCase):
         self.assertEqual(mel.scan_vault(r"Z:\no\such\dir", mel.NATURE_TERRAIN), [])
         self.assertEqual(mel.scan_vault(None, mel.NATURE_TERRAIN), [])
 
-    def test_scan_dedupes_registered_file_by_basename(self):
+    def test_scan_dedupes_registered_file_by_relative_path(self):
+        """已登记文件（同一相对路径）只保留 GeoData 条目：vault 里不再重复列出。
+
+        去重键是 **vault 相对路径**（反斜杠 + normcase），不是 basename：
+        不同子目录的同名文件是不同文件，按 basename 去重会把未登记的那个藏起来
+        （W6 复审 P2-1）。
+        """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._make_vault(root)
@@ -185,6 +191,40 @@ class TestScanVault(unittest.TestCase):
         by_name = {e.file_name: e for e in entries}
         self.assertEqual(by_name["tile_a.tif"].kind, "file")
         self.assertEqual(by_name["tile_b.tiff"].kind, "vault")
+        # 已登记的那个路径只出现一次（库内条目），没有第二份 vault 条目
+        same = [e for e in entries
+                if e.file_name == "tile_a.tif" and e.kind == "vault"]
+        self.assertEqual(same, [])
+
+    def test_scan_keeps_same_name_files_in_different_subdirs(self):
+        """不同子目录的同名文件都要出现在列表里（basename 相同不再互相隐藏）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "DATAFILES" / "OROGRAPHY"
+            (base / "tileA").mkdir(parents=True)
+            (base / "tileB").mkdir(parents=True)
+            (base / "tileA" / "same.tif").write_bytes(b"a")
+            (base / "tileB" / "same.tif").write_bytes(b"b")
+            entries = mel.scan(None, mel.NATURE_TERRAIN, vault_root=str(root))
+        rels = sorted(e.file_path for e in entries)
+        self.assertEqual(rels, [r"DATAFILES\OROGRAPHY\tileA\same.tif",
+                                r"DATAFILES\OROGRAPHY\tileB\same.tif"])
+        self.assertTrue(all(e.kind == "vault" for e in entries))
+
+    def test_scan_hides_vault_entry_already_registered_at_same_path(self):
+        """同相对路径已登记 → vault 条目不再重复出现（登记态仍显示库内条目）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_vault(root)
+            with mock.patch.object(mw, "_query_rows",
+                                   side_effect=fake_db([GEO_ORO_FILE])):
+                entries = mel.scan(DB, mel.NATURE_TERRAIN, vault_root=str(root))
+        paths = [e.file_path for e in entries if e.kind == "vault"]
+        self.assertNotIn(r"DATAFILES\OROGRAPHY\tile_a.tif", paths)
+        registered = [e for e in entries
+                      if e.kind == "file" and e.file_name == "tile_a.tif"]
+        self.assertEqual(len(registered), 1)
+        self.assertEqual(registered[0].file_path, r"DATAFILES\OROGRAPHY\tile_a.tif")
 
     def test_scan_without_db_scans_vault_only(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -333,20 +333,22 @@ def scan_vault(vault_root: Optional[str], nature: int,
 def _dedupe_db_and_vault(db_entries: Iterable[LibraryEntry],
                          vault_entries: Iterable[LibraryEntry],
                          vault_root: Optional[str]) -> list[LibraryEntry]:
-    """按绝对路径去重：已登记文件只保留 GeoData 条目，vault 条目不再重复列出。"""
+    """按 vault 相对路径去重：已登记文件只保留 GeoData 条目，vault 同路径条目不重复列出。
+
+    去重键**只按相对路径**（反斜杠 + normcase）：不同子目录的同名文件是不同文件，
+    按 basename 去重会把「未登记的另一子目录同名文件」藏起来（W6 复审 P2-1），
+    用户因此看不到自己 vault 里确实存在的分幅。
+    """
     merged = list(db_entries)
-    root = _normalise_vault_root(vault_root)
     known: set[str] = set()
     for entry in merged:
         if entry.kind == "file" and entry.file_path:
+            # dbo.Files.Path 是 vault 相对路径（与 vault 条目的 rel 同一口径）。
             rel = entry.file_path.replace("/", "\\").strip("\\")
-            # dbo.Files.Path 是 vault 相对路径；用 basename 也兜一层（内网路径层级
-            # 可能与本机不同），避免同一文件在列表里出现两次。
             known.add(os.path.normcase(rel))
-            known.add(os.path.normcase(os.path.basename(rel)))
     for entry in vault_entries:
         rel = os.path.normcase((entry.file_path or "").replace("/", "\\").strip("\\"))
-        if rel in known or os.path.normcase(entry.file_name) in known:
+        if rel and rel in known:
             continue
         merged.append(entry)
     return merged
