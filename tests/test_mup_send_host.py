@@ -13,9 +13,13 @@
   · receipt 结构（固定键名）与脱敏（Password= / vault URI userinfo / 口令字面量，
     包括宿主事件里被"回显"的口令）；
   · WRA 预检失败族（缺参数行、ParallelCore=0、IEC NULL、CFD 链接空/坏、
-    限功率无规则、综合号重复、元素悬空、PostCFD 入口、WROutputs 缺行、
-    综合已有结果）→ exitCode 2 + 不调用宿主；
+    限功率无规则、综合号重复、元素悬空、参考气象配置非元素级/不在链接集合、
+    链接集合有无元素配置/元素级配置缺 CPM 计算点行/SelectedHeight 不命中气象高度、
+    链接配置缺 Climatology_Id/UseTurbulence=1 但无 TI-TISD、PostCFD 入口、
+    WROutputs 缺行、综合已有结果）→ exitCode 2 + 不调用宿主；
   · CFD --apply 已有结果 → 拒绝（红线 10d）；--nosubmit 允许已有结果；
+  · CFD 无结果但有 CFDInputFiles 关联行（复位残留）→ 拒绝重发；
+    已算完的 CFD 带输入行不判残留；
   · --dry-run 不调用宿主；--nosubmit 注入 MUP_SEND_NOSUBMIT=1；
   · 等 CFD 的 waiter 超时 → fail-closed 不调宿主；完成 → 正常调用；
     waiter 收到的 cfd_ids 与预算断言；
@@ -91,6 +95,12 @@ def _wra_rows(over=None):
             [ANALYSIS_ID, "综合1", "1", ANALYSIS_COMP_ID]],
         "dbo.WRAAnalysisParameters": [["1", "8", "0", "0"]],
         "dbo.WRAAnalysis_CFDs": [[COMP_ID, "1", "DASCFDObject", "1"]],
+        # 参考气象配置形状：存在 / Element_Id 非空 / 在链接集合
+        "c.Id=a.ReferenceClimatology_Id": [["1", "1", "1"]],
+        # 链接集合装配：0 行无元素链接 / 0 行元素级配置缺 CPM 计算点
+        "m.ComputationId=c.ComputationId": [["0", "0"]],
+        # 高度/湍流装配：0 行缺 Climatology_Id / 0 行高度不命中 / 0 行缺 TI-TISD
+        "AS null_clim": [["0", "0", "0"]],
         # 默认等待器（ComputeWaiter）的 CFD 盘点 SQL：一行已完成（9 族齐套）
         "FROM dbo.ComputationObject co JOIN dbo.CFD cfd": [
             [COMP_ID, "45", "2", "1", "2", "", "9"]],
@@ -112,6 +122,7 @@ def _cfd_rows(over=None):
             [COMP_ID, "CFD 45度", "45", "2", CFD_SUB_ID]],
         "FROM dbo.CFD WHERE Id=": [["1"]],
         "FROM dbo.CFDOutputs": [["1", "0"]],
+        "FROM dbo.CFDInputFiles": [["0"]],
     }
     rows.update(over or {})
     return rows
@@ -395,6 +406,29 @@ class TestCfdPreflight(unittest.TestCase):
         self.assertFalse(check["ok"])
         self.assertIn("恰 1 行", check["detail"])
 
+    def test_input_files_residual_blocks_resend(self):
+        # 内网待办A 59157 前根因：复位只清 Outputs，CFDInputFiles 残留 3 行，
+        # 重发时 EF Attach 重复主键。无结果 + 有输入关联 = 残留形态，fail-closed。
+        sentinel = [sys.executable, "-c", "raise SystemExit(99)"]
+        receipt, _ = _run(msh.KIND_CFD,
+                          _cfd_rows({"FROM dbo.CFDInputFiles": [["3"]]}),
+                          mode=msh.MODE_APPLY, host_cmd=sentinel)
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["events"], [])
+        check = _check(receipt, "cfd_input_files_residual")
+        self.assertFalse(check["ok"])
+        self.assertIn("CFDInputFiles", check["detail"])
+
+    def test_completed_cfd_inputs_are_not_residual(self):
+        # 已算完的 CFD 正常带输入文件关联行（59157：结果 10 + 输入 3），不判残留。
+        receipt, _ = _run(msh.KIND_CFD,
+                          _cfd_rows({"FROM dbo.CFDOutputs": [["1", "10"]],
+                                     "FROM dbo.CFDInputFiles": [["3"]]}),
+                          mode=msh.MODE_NOSUBMIT,
+                          env_extra={"FAKE_EXIT": "5"})
+        self.assertEqual(receipt["exitCode"], 5)
+        self.assertTrue(_check(receipt, "cfd_input_files_residual")["ok"])
+
     def test_happy_path_report_values(self):
         receipt, db = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_DRY_RUN)
         self.assertTrue(receipt["preflight"]["ok"])
@@ -500,6 +534,72 @@ class TestWraPreflightFailures(unittest.TestCase):
                           waiter=_fake_waiter())
         self._assert_no_host(receipt)
         self.assertFalse(_check(receipt, "elements_no_dangling")["ok"])
+
+    def test_reference_config_null_element(self):
+        # 内网 59313 形态：Element_Id=NULL 的综合级参考行（外网真库 0 例）。
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"c.Id=a.ReferenceClimatology_Id": [["1", "0", "1"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        check = _check(receipt, "synthesis_reference_element")
+        self.assertFalse(check["ok"])
+        self.assertIn("Element_Id", check["detail"])
+
+    def test_reference_config_not_linked(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"c.Id=a.ReferenceClimatology_Id": [["1", "1", "0"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        self.assertFalse(_check(receipt, "synthesis_reference_in_links")["ok"])
+
+    def test_climatology_link_without_element(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"m.ComputationId=c.ComputationId": [["1", "0"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        check = _check(receipt, "synthesis_climatology_links_element")
+        self.assertFalse(check["ok"])
+        self.assertIn("链接", check["detail"])
+
+    def test_climatology_config_without_cpm(self):
+        # 内网测试综合只补了元素级气象配置、未见 CPM 计算点行（待回传核实）。
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"m.ComputationId=c.ComputationId": [["0", "2"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        check = _check(receipt, "synthesis_climatology_cpm")
+        self.assertFalse(check["ok"])
+        self.assertIn("CPM", check["detail"])
+
+    def test_climatology_height_not_in_climatology(self):
+        # 内网参考行是 seed 探针盲设的 100m（气象名 ..._120m）；SelectedHeight
+        # 取不到对应高度时 get_Item 返回 null → HasTurbulence NRE（推导）。
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"AS null_clim": [["0", "1", "0"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        check = _check(receipt, "synthesis_height_matches_climatology")
+        self.assertFalse(check["ok"])
+        self.assertIn("ClimatologyHeights", check["detail"])
+
+    def test_climatology_config_without_climatology_id(self):
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"AS null_clim": [["1", "0", "0"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        check = _check(receipt, "synthesis_climatology_climatology_id")
+        self.assertFalse(check["ok"])
+        self.assertIn("Climatology_Id", check["detail"])
+
+    def test_turbulence_without_ti_tisd(self):
+        # 内网参考行 UseTurbulence=True 也是盲设；该高度无 TI/TISD 时不应勾选。
+        receipt, _ = _run(msh.KIND_WRA, _wra_rows(
+            {"AS null_clim": [["0", "0", "1"]]}),
+            mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
+        self._assert_no_host(receipt)
+        check = _check(receipt, "synthesis_turbulence_data")
+        self.assertFalse(check["ok"])
+        self.assertIn("TI/TISD", check["detail"])
 
     def test_postcfd_entry_elements(self):
         receipt, _ = _run(msh.KIND_WRA, _wra_rows({"IsFromPostCFD=1": [["1"]]}),

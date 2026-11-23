@@ -37,6 +37,15 @@
   · ``--apply`` 红线（10d）：CFD 已有结果（``CFDResultFiles`` 行数 > 0）拒绝
     重发；综合已有结果（``WROutputs.ExecutionStatus=2``，**不用**
     ``PostCFDOutputs.ExecutionStatus``）拒绝重发。
+  · CFD 复位残留：无结果（``CFDResultFiles=0``）但有 ``CFDInputFiles`` 关联行
+    ⇒ 判定为“只清了 Outputs、没清输入关联”，拒绝重发（内网 2026-11-23 作业
+    59157 前的 EF Attach 重复主键根因）。
+  · WRA 气象装配形状（内网 2026-11-23 `WRClimatologies` NRE 教训）：参考配置必须
+    是元素级配置（``Element_Id`` 非空）且在链接集合里；每个元素级配置必须有同元素
+    同 ``ComputationId`` 的 ``WRAAnalysisComputationPointConfidenceMethod`` 行；
+    每个链接配置必须有 ``Climatology_Id``；``SelectedHeight`` 必须精确命中其气象的
+    ``ClimatologyHeights.Meter``（1e-6）；``UseTurbulence=1`` 时该高度必须有 TI/TISD
+    行（外网样本库均满足）。
   · WRA 发送前必须等 CFD 算完（``mup_compute_wait``，DB 状态面），未
     ``completed``/``completed_with_gaps`` 一律 fail-closed，绝不调用宿主。
   · ``--db`` 允许任何库名（发送不写业务对象），命中 ``mup_sql.prod_db_names``
@@ -327,7 +336,8 @@ def default_host_exe():
 def cfd_preflight(query, db, case_token, subject_token, apply):
     """CFD 重算发送前置：subject 必须是本 Case 的 DASCFDObject、DataContainer
     存在、CFDOutputs 恰 1 行；``--apply`` 时 ``CFDResultFiles`` 必须为 0
-    （红线 10d）。返回 frame：
+    （红线 10d）；无结果但有 ``CFDInputFiles`` 关联行 ⇒ 复位残留，拒绝重发。
+    返回 frame：
 
     ``{"ok", "checks", "warnings", "case", "subject", "alreadyHasResults"}``
     """
@@ -411,6 +421,25 @@ def cfd_preflight(query, db, case_token, subject_token, apply):
                     except Exception as exc:  # noqa: BLE001
                         checks.append(_chk("cfd_outputs_row", False, "",
                                            "读库失败: {}".format(exc)))
+                    # 4b. CFDInputFiles 残留（内网待办A 根因，2026-11-23 作业 59157 前）：
+                    # 复位只清 CFDOutputs 时输入文件关联行会留下；重发时框架写回同一批
+                    # 输入文件 → EF Attach 重复主键。已有结果的 CFD 正常带输入行，不判。
+                    if already is not None:
+                        try:
+                            ins = query(db, (
+                                "SELECT COUNT(*) FROM dbo.CFDInputFiles WHERE CFDId={cfd};"
+                            ).format(cfd=mup_compute_wait._lit(cfd_id)))
+                            input_files = int(ins[0][0]) if ins else -1
+                            residual = (not already) and input_files > 0
+                            checks.append(_chk(
+                                "cfd_input_files_residual", not residual, input_files,
+                                ("存在 {} 行 CFDInputFiles 残留（输出已复位但输入关联未清）；"
+                                 "重发会 EF Attach 重复主键（内网待办A 59157 前根因）。"
+                                 "先按红线清理该 CFD 的输入文件关联行").format(input_files)
+                                if residual else ""))
+                        except Exception as exc:  # noqa: BLE001
+                            checks.append(_chk("cfd_input_files_residual", False, "",
+                                               "读库失败: {}".format(exc)))
                 else:
                     checks.append(_chk("cfd_datacontainer", False, "",
                                        "ComputationObject.CFD_Id 为空"))
@@ -459,8 +488,9 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                   timeout_seconds=mup_compute_wait.DEFAULT_TIMEOUT_SECONDS,
                   poll_seconds=mup_compute_wait.DEFAULT_POLL_SECONDS,
                   allow_gaps=False, wait_once=False):
-    """综合发送前置：解析 case/subject → 六条只读检查 → WROutputs 恰 1 行 +
-    apply 结果为空 → 等 CFD 算完（fail-closed）。
+    """综合发送前置：解析 case/subject → 只读检查（参数/CFD 链接/限功率/
+    综合号/元素/气象装配/输出行）→ WROutputs 恰 1 行 + apply 结果为空
+    → 等 CFD 算完（fail-closed）。
 
     ``wait_once=True``：CFD 等待只做一次快照盘点、不轮询。dry-run/nosubmit
     默认用它（不让只读检查卡住几小时）；apply 必须完整等待。
@@ -635,6 +665,138 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                                "" if n == 0 else "有 {} 个悬空 Element_Id".format(n)))
         except Exception as exc:  # noqa: BLE001
             _fail("elements_no_dangling", "", "读库失败: {}".format(exc))
+        # 5b. 参考气象配置的形状：必须存在、必须是元素级（Element_Id 非空）、
+        #     必须在链接集合里。外网真库 5/5（MUPLocalDb，2026-11-23 只读）全部满足；
+        #     内网 59313 的失败对象是一条 Element_Id=NULL 的综合级参考行——
+        #     块遍历 ClimatologyCollection 时该行没有元素/计算点绑定（待内网回传核实）。
+        try:
+            ref = query(db, (
+                "SELECT "
+                "(SELECT COUNT(*) FROM dbo.WRAAnalysisClimatologyConfiguration c "
+                " WHERE c.Id=a.ReferenceClimatology_Id), "
+                "(SELECT COUNT(*) FROM dbo.WRAAnalysisClimatologyConfiguration c "
+                " WHERE c.Id=a.ReferenceClimatology_Id "
+                " AND c.Element_Id IS NOT NULL AND LTRIM(RTRIM(c.Element_Id))<>''), "
+                "(SELECT COUNT(*) FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+                " WHERE l.WRAAnalysis_Id=a.Id "
+                " AND l.WRAAnalysisClimatologyConfiguration_Id=a.ReferenceClimatology_Id) "
+                "FROM dbo.WRAAnalysis a WHERE a.Id={a};"
+            ).format(a=lit_a))
+            ref_exists, ref_elem, ref_link = (
+                int(ref[0][i]) if ref else -1 for i in range(3))
+            checks.append(_chk(
+                "synthesis_reference_config", ref_exists == 1, ref_exists,
+                "" if ref_exists == 1 else
+                "ReferenceClimatology_Id 解析不到唯一气象配置行"))
+            checks.append(_chk(
+                "synthesis_reference_element", ref_elem == 1, ref_elem,
+                "" if ref_elem == 1 else
+                "参考气象配置必须指向元素级配置（Element_Id 非空）；"
+                "Element_Id=NULL 的综合级参考行在真库 0 例"))
+            checks.append(_chk(
+                "synthesis_reference_in_links", ref_link == 1, ref_link,
+                "" if ref_link == 1 else
+                "参考气象配置不在本综合的链接集合里（ReferenceClimatology_Id 不在 "
+                "WRAAnalysis_ClimatologyConfiguration）"))
+        except Exception as exc:  # noqa: BLE001
+            _fail("synthesis_reference_config", "", "读库失败: {}".format(exc))
+        # 5c. 链接集合的气象装配：链接行不得指向无元素的配置；每个元素级配置必须有
+        #     同元素同 ComputationId 的 CPM 计算点行（外网真库 5/5 满足，2026-11-23 只读）。
+        #     CPM = WRAAnalysisComputationPointConfidenceMethod，块
+        #     CreateWRComputationPoints 按元素计算点装配。
+        try:
+            shape = query(db, (
+                "SELECT "
+                "(SELECT COUNT(*) FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+                " JOIN dbo.WRAAnalysisClimatologyConfiguration c "
+                " ON c.Id=l.WRAAnalysisClimatologyConfiguration_Id "
+                " WHERE l.WRAAnalysis_Id=a.Id AND (c.Element_Id IS NULL "
+                " OR LTRIM(RTRIM(c.Element_Id))='')), "
+                "(SELECT COUNT(*) FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+                " JOIN dbo.WRAAnalysisClimatologyConfiguration c "
+                " ON c.Id=l.WRAAnalysisClimatologyConfiguration_Id "
+                " WHERE l.WRAAnalysis_Id=a.Id AND c.Element_Id IS NOT NULL "
+                " AND LTRIM(RTRIM(c.Element_Id))<>'' AND NOT EXISTS ("
+                "  SELECT 1 FROM dbo.WRAAnalysisElements e "
+                "  JOIN dbo.WRAAnalysisComputationPointConfidenceMethod m "
+                "  ON m.WRAAnalysisElement_Id=e.Id "
+                "  WHERE e.WRAAnalysis_Id=a.Id AND e.Element_Id=c.Element_Id "
+                "  AND m.ComputationId=c.ComputationId)) "
+                "FROM dbo.WRAAnalysis a WHERE a.Id={a};"
+            ).format(a=lit_a))
+            null_links, missing_cpm = (
+                int(shape[0][i]) if shape else -1 for i in range(2))
+            checks.append(_chk(
+                "synthesis_climatology_links_element", null_links == 0, null_links,
+                "" if null_links == 0 else
+                "有 {} 行链接指向 Element_Id 为空的配置；块按集合遍历时该行没有"
+                "元素/计算点绑定".format(null_links)))
+            checks.append(_chk(
+                "synthesis_climatology_cpm", missing_cpm == 0, missing_cpm,
+                "" if missing_cpm == 0 else
+                "有 {} 行元素级气象配置找不到同元素同 ComputationId 的 CPM 计算点行；"
+                "CreateWRComputationPoints 按元素计算点装配（真库 0 例）".format(
+                    missing_cpm)))
+        except Exception as exc:  # noqa: BLE001
+            _fail("synthesis_climatology_links_element", "", "读库失败: {}".format(exc))
+        # 5d. 高度/湍流装配：每个链接配置必须有 Climatology_Id；SelectedHeight 必须
+        #     精确命中其气象的 ClimatologyHeights.Meter（1e-6，与写者 height 成员校验
+        #     一致）；UseTurbulence=1 时该高度必须有 TI/TISD 行（0.001，复用写者
+        #     _has_ti_tisd 口径）。外网 36 个可读副本库共 193 行（含重复对象）全部
+        #     命中高度；"=1 但无 TI/TISD" 0 例；本机 MUPLocalDb 5/5 亦命中。
+        #     内网 2026-11-23 的失败对象参考行是 seed 探针盲设的 100m/True（气象名
+        #     ..._120m），若 100m 不存在或无 TI/TISD，get_Item(SelectedHeight) 得
+        #     null，随后取 HasTurbulence 即 NRE（【推导】，待内网 Step 0 核实）。
+        try:
+            shape3 = query(db, (
+                "SELECT "
+                "(SELECT COUNT(*) FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+                " JOIN dbo.WRAAnalysisClimatologyConfiguration c "
+                " ON c.Id=l.WRAAnalysisClimatologyConfiguration_Id "
+                " WHERE l.WRAAnalysis_Id={a} AND c.Climatology_Id IS NULL) AS null_clim, "
+                "(SELECT COUNT(*) FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+                " JOIN dbo.WRAAnalysisClimatologyConfiguration c "
+                " ON c.Id=l.WRAAnalysisClimatologyConfiguration_Id "
+                " WHERE l.WRAAnalysis_Id={a} AND c.Climatology_Id IS NOT NULL "
+                " AND NOT EXISTS ("
+                "  SELECT 1 FROM dbo.ClimatologyHeights h "
+                "  WHERE h.Climatology_Id=c.Climatology_Id "
+                "  AND ABS(h.Meter-c.SelectedHeight)<0.000001)) AS bad_heights, "
+                "(SELECT COUNT(*) FROM dbo.WRAAnalysis_ClimatologyConfiguration l "
+                " JOIN dbo.WRAAnalysisClimatologyConfiguration c "
+                " ON c.Id=l.WRAAnalysisClimatologyConfiguration_Id "
+                " WHERE l.WRAAnalysis_Id={a} AND c.UseTurbulence=1 AND NOT EXISTS ("
+                "  SELECT 1 FROM dbo.ClimatologyHeights h "
+                "  WHERE h.Climatology_Id=c.Climatology_Id "
+                "  AND ABS(h.Meter-c.SelectedHeight)<0.001 AND ("
+                "   EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulences t "
+                "   WHERE t.ClimatologyHeight_Id=h.Id) OR "
+                "   EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulenceStandardDeviations d "
+                "   WHERE d.ClimatologyHeight_Id=h.Id)))) AS missing_turb "
+                "FROM dbo.WRAAnalysis a WHERE a.Id={a};"
+            ).format(a=lit_a))
+            null_clim, missing_height, missing_turb = (
+                int(shape3[0][i]) if shape3 else -1 for i in range(3))
+            checks.append(_chk(
+                "synthesis_climatology_climatology_id", null_clim == 0, null_clim,
+                "" if null_clim == 0 else
+                "有 {} 行链接配置没有 Climatology_Id，无法装配高度".format(null_clim)))
+            checks.append(_chk(
+                "synthesis_height_matches_climatology", missing_height == 0,
+                missing_height,
+                "" if missing_height == 0 else
+                "有 {} 行链接配置的 SelectedHeight 在所属气象的 ClimatologyHeights."
+                "Meter 里找不到精确匹配（1e-6；外网样本综合全部命中）；块按 "
+                "get_Item(SelectedHeight) 取高度，取不到会得到 null".format(
+                    missing_height)))
+            checks.append(_chk(
+                "synthesis_turbulence_data", missing_turb == 0, missing_turb,
+                "" if missing_turb == 0 else
+                "有 {} 行链接配置 UseTurbulence=1，但其高度没有 TI/TISD 行"
+                "（ClimatologyTurbulences / StandardDeviations；写者口径：无数据"
+                "不应勾选湍流；样本库 0 例）".format(missing_turb)))
+        except Exception as exc:  # noqa: BLE001
+            _fail("synthesis_height_matches_climatology", "", "读库失败: {}".format(exc))
         # 6. 没有 IsFromPostCFD=1 的入口元素
         try:
             postcfd = query(db, (
