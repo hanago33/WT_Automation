@@ -499,6 +499,17 @@ class TestRunSqlBackends:
 class TestRunSqlOutputContract:
     """run_sql 输出契约：原始透传（CRLF 保留、仅去首尾空白），行内解析归调用方。"""
 
+    def test_dotnet_backend_script_renders_bit_like_sqlcmd(self):
+        """bit 必须渲染成 sqlcmd 的 0/1，而不是 .NET Boolean.ToString() 的 True/False。
+
+        2026-11-23 粗糙度全链失败的真因：dotnet 后端把 UseRasterization=0 读成
+        "False"，写后校验按 "0" 比较 → 正确写入被误判 → 整步回滚。
+        真实渲染由副本库链路验证（单测不连库）；这里锁住脚本里的转换分支。
+        """
+        script = Path(mup_sql.sqlclient_exec_script()).read_text(encoding="utf-8-sig")
+        assert "$value -is [bool]" in script
+        assert "{ '1' } else { '0' }" in script
+
     def test_stdout_passthrough_keeps_crlf_and_empty_fields(self, monkeypatch):
         proc = _FakeProc()
         proc.stdout = "a||b\r\n|x|\r\n".encode("utf-8")

@@ -14750,9 +14750,21 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return
 
         # 载入行数由 15 提到 300：过滤条要能筛「一次运行的完整上下文」才有意义，
-        # 15 行连一个步骤都装不下。
+        # 15 行连一个步骤都装不下。日志文件是追加写的，300 行可能跨多天/多次运行；
+        # 头部必须给出真实时间范围，否则用户会把历史记录当成"刚才那次运行"。
         lines = wt_log_query.read_log_lines(LOG_FILE, tail=max_lines)
-        self._append_log("已载入最近一次流程日志片段：", tag="system")
+        stamps = []
+        for line in lines:
+            match = re.match(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+            if match:
+                stamps.append(match.group(1))
+        if stamps:
+            header = ("已载入历史日志最后 {} 行（{} → {}；可能跨多次运行，"
+                      "随后才是本次会话输出）：".format(len(lines), stamps[0], stamps[-1]))
+        else:
+            header = ("已载入历史日志最后 {} 行（无时间戳；随后才是本次会话输出）："
+                      .format(len(lines)))
+        self._append_log(header, tag="system")
         for line in lines:
             self._append_log(line, tag=self._tag_for_line(line))
 

@@ -67,6 +67,13 @@ try {
                         $cells.Add(([System.BitConverter]::ToString($value)).Replace('-', ''))
                         continue
                     }
+                    if ($value -is [bool]) {
+                        # bit 列：sqlcmd 渲染 0/1，而 Boolean.ToString() 是 True/False。
+                        # 写后校验按 "0"/"1" 比较（如粗糙度 UseRasterization），
+                        # True/False 会把正确写入误判成不一致并触发整步回滚。
+                        $cells.Add($(if ($value) { '1' } else { '0' }))
+                        continue
+                    }
                     $text = [System.Convert]::ToString($value, [System.Globalization.CultureInfo]::InvariantCulture)
                     $cells.Add($text.TrimEnd())
                 }

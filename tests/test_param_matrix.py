@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(TESTS_DIR)
@@ -745,6 +746,61 @@ class MultiMastLoopTests(unittest.TestCase):
         # 确认未展开第 3 塔步骤
         step_ids = [s.get("id", "") for s in out["steps"]]
         self.assertFalse(any("tower3" in sid for sid in step_ids))
+
+    def _capture_logs(self, runtime):
+        messages = []
+        with patch.object(WT_AUT_recorded, "log_step", side_effect=messages.append):
+            out = self._run_with_template(runtime, self._make_base_multimast_steps())
+        return out, "\n".join(messages)
+
+    def test_cap_drop_message_names_tower_and_reason(self):
+        """丢弃日志必须说清「哪座塔、为什么」：maxTowers 上限，不能只报一个数字。"""
+        runtime = {
+            "mastIds": ["W2512960", "C2536", "C1832"],
+            "mastName": "W2512960",
+            "maxTowers": 2,
+            "mastEntries": [
+                {"mastName": "W2512960", "hubHeight": "140", "meteoName": "W2512960_140_Auto"},
+                {"mastName": "C2536", "hubHeight": "140", "meteoName": "C2536_140_Auto"},
+                {"mastName": "C1832", "hubHeight": "120", "meteoName": "C1832_120_Auto"},
+            ],
+        }
+        out, logs = self._capture_logs(runtime)
+        self.assertEqual(out["towers_dropped"], 1)
+        self.assertIn("未使用 1（C1832）", logs)
+        self.assertIn("maxTowers=2 上限", logs)
+        self.assertNotIn("超过当前流程支持上限", logs)
+
+    def test_single_mode_drop_message_explains_mode(self):
+        """towerMode=single 造成的丢弃要归因到模式，而不是暗示系统只支持 1 座塔。"""
+        runtime = {
+            "towerMode": "single",
+            "mastIds": ["A", "B"],
+            "mastName": "A",
+            "mastEntries": [
+                {"mastName": "A", "hubHeight": "100", "meteoName": "A_100_Auto"},
+                {"mastName": "B", "hubHeight": "100", "meteoName": "B_100_Auto"},
+            ],
+        }
+        out, logs = self._capture_logs(runtime)
+        self.assertEqual(out["towers_used"], 1)
+        self.assertEqual(out["towers_dropped"], 1)
+        self.assertIn("未使用 1（B）", logs)
+        self.assertIn("towerMode=single", logs)
+
+    def test_missing_entry_drop_message_points_to_parser(self):
+        """mastIds 有 2 个但 mastEntries 只有主塔：归因到项目解析，避免误判为硬上限。"""
+        runtime = {
+            "mastIds": ["A", "B"],
+            "mastName": "A",
+            "mastEntries": [
+                {"mastName": "A", "hubHeight": "100", "meteoName": "A_100_Auto"},
+            ],
+        }
+        out, logs = self._capture_logs(runtime)
+        self.assertEqual(out["towers_used"], 1)
+        self.assertEqual(out["towers_dropped"], 1)
+        self.assertIn("项目只解析出 0 个可展开的附加塔名", logs)
 
     def test_single_mast_stats_and_no_regression(self):
         """单塔：towers_used=1, towers_dropped=0，多塔步骤被过滤。"""

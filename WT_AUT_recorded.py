@@ -1070,9 +1070,31 @@ def _apply_param_table_expansion(merged_payload, target_payload):
 
 	log_step(f"[paramTable] 测风塔多塔统计：towers_used={towers_used}, towers_dropped={towers_dropped}（真实塔数={real_towers}）")
 	if towers_dropped > 0:
+		# 说清「为什么不是全部塔」：单塔模式 / 显式 maxTowers / 项目没有可展开的附加塔记录。
+		# 只报一句「超过支持上限(N)」会让人误以为系统硬性只允许 N 座塔。
+		if tower_mode_override == "single":
+			_used_tower_names = [_rt_ref_primary] if _rt_ref_primary else []
+			_drop_reason = "towerMode=single（项目/参数表按单塔流程运行）"
+		else:
+			_used_tower_names = ([_rt_ref_primary] if _rt_ref_primary else []) + list(expanded_extra_towers)
+			if (max_towers_cfg is not None
+					and len(expanded_extra_towers) < len(available_extra_towers)):
+				_drop_reason = "maxTowers={} 上限".format(max_towers_cfg)
+			elif len(available_extra_towers) < max(0, real_towers - 1):
+				_drop_reason = (
+					"项目只解析出 {} 个可展开的附加塔名（mastEntries/mastIds 不含其余塔）"
+					.format(len(available_extra_towers))
+				)
+			else:
+				_drop_reason = "可用附加塔位不足"
+		_dropped_names = [m for m in _ordered_mast_names if m not in _used_tower_names]
+		# 塔名与数量对不上（如主塔名不在 mastEntries 里）时宁可不点名，避免点错塔。
+		_dropped_detail = ("（{}）".format("、".join(_dropped_names))
+						   if len(_dropped_names) == towers_dropped else "")
 		log_step(
-			f"[paramTable] ⚠️ 测风塔丢弃警告：CFT 真实塔数={real_towers} 超过当前流程支持上限({towers_used})，"
-			f"towers_dropped={towers_dropped}（已显式记录，非静默丢弃）"
+			f"[paramTable] ⚠️ 测风塔未全部展开：真实塔数={real_towers}，实际使用 {towers_used}，"
+			f"未使用 {towers_dropped}{_dropped_detail}。原因：{_drop_reason}。"
+			f"towers_dropped={towers_dropped} 已显式记录（非静默丢弃）。"
 		)
 
 	# ── 多塔循环展开：把 step_mt_add + step_mt_refpoint/refclim_* 按实际附加塔数展开 ──

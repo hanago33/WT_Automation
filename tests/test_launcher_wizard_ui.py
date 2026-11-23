@@ -435,5 +435,33 @@ class WizardPanelHarness(unittest.TestCase):
             "")
 
 
+class RecentLogHeaderTests(unittest.TestCase):
+    """启动时载入历史日志的头部必须给出真实时间范围，不能谎称「最近一次」。"""
+
+    def test_header_reports_time_range_and_does_not_claim_last_run(self):
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app._log_all_lines = []
+        captured = []
+        app._append_log = lambda message, tag="info": captured.append(str(message))
+        fd, path = tempfile.mkstemp(suffix=".log", text=True)
+        os.close(fd)
+        try:
+            with open(path, "w", encoding="utf-8") as fobj:
+                fobj.write("[2026-11-15 14:34:29.117] [INFO ] old-line\n")
+                fobj.write("[2026-11-16 12:47:24.714] [INFO ] newer-line\n")
+            with patch.object(WT_Launcher, "LOG_FILE", path):
+                WT_Launcher.LauncherApp._load_recent_log(app)
+        finally:
+            os.remove(path)
+        self.assertTrue(captured)
+        header = captured[0]
+        self.assertIn("2026-11-15 14:34:29", header)
+        self.assertIn("2026-11-16 12:47:24", header)
+        self.assertIn("2 行", header)
+        self.assertNotIn("最近一次", header)
+        self.assertIn("old-line", captured[1])
+        self.assertIn("newer-line", captured[2])
+
+
 if __name__ == "__main__":
     unittest.main()

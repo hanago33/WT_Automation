@@ -262,6 +262,8 @@ def run_sql(db: str, sql: str, timeout: int = 120,
 
     已知限制：datetime/decimal/float 等非字符串类型的渲染**未逐类型对照**——sqlcmd 与
     本 .NET 后端可能不同；调用方应继续在 SQL 侧用 CONVERT 成字符串（现有调用方如此）。
+    bit 已按 sqlcmd 口径对齐为 0/1（此前 .NET 的 Boolean.ToString() 输出 True/False，
+    会让写后校验把正确的 0 误判成不一致）。
 
     配置类错误（后端非法、sqlcmd 缺失、凭据配置非法、脚本缺失）抛 RuntimeError；
     执行类失败（进程异常/超时/退出码非 0）返回 (False, ...)。
