@@ -608,5 +608,152 @@ class TestTilePlanInRunChain(_WorkbookCase):
                         report["warnings"])
 
 
+def _geodata_query(catalog, unreachable=False):
+    """假 query_rows：只认 dbo.GeoData 查询，其余 SQL 一律回一个计数。"""
+    import re
+    calls = []
+
+    def _query_rows(db, sql):
+        if "dbo.GeoData" in sql:
+            if unreachable:
+                raise RuntimeError("Login failed for user 'mup': Password=secret")
+            match = re.search(r"Nature\s*=\s*(\d+)", sql)
+            nature = int(match.group(1)) if match else 0
+            calls.append(nature)
+            return [list(row) for row in catalog.get(nature, [])]
+        return [["1"]]
+
+    _query_rows.calls = calls
+    return _query_rows
+
+
+class TestGeodataSelectorValidation(unittest.TestCase):
+    """geodata 列的资料库校验（2026-11-23）。
+
+    口径与 mup_environment_library.resolve_entry 同源：按 Id 精确匹配，
+    匹配不到再按 Title；多义 / 无可挂载来源 / 库里没有 → 硬错误；
+    离线（无 query_rows 或无 db）→ 整段跳过，dry-run 仍可用。
+    """
+
+    def _tables(self, terrain=None, roughness=None):
+        tables = {"site": [{"name": "E2E站", "_row": 2}]}
+        if terrain is not None:
+            tables["terrain"] = terrain
+        if roughness is not None:
+            tables["roughness"] = roughness
+        return tables
+
+    def _validate(self, tables, query_rows, db="MUPLocalDb_x_verify"):
+        errors, warnings = eb.validate_tables(tables, [], query_rows=query_rows, db=db)
+        return errors, warnings
+
+    def _geodata_errors(self, errors):
+        return [message for message in errors if "geodata" in message]
+
+    def test_hit_by_title_or_id_passes(self):
+        catalog = {1: [("G1", "实测地形", "", "F1"), ("G2", "在线地形", "S1", "")]}
+        rows = [{"_row": 2, "site": "E2E站", "geodata": "实测地形"},
+                {"_row": 3, "site": "E2E站", "geodata": "g2"}]
+        errors, _warnings = self._validate(
+            self._tables(terrain=rows), _geodata_query(catalog))
+        self.assertEqual(self._geodata_errors(errors), [])
+
+    def test_missing_entry_is_hard_error(self):
+        catalog = {1: [("G1", "实测地形", "", "F1")]}
+        rows = [{"_row": 2, "site": "E2E站", "geodata": "不存在的条目"}]
+        errors, _warnings = self._validate(
+            self._tables(terrain=rows), _geodata_query(catalog))
+        messages = self._geodata_errors(errors)
+        self.assertEqual(len(messages), 1, errors)
+        self.assertIn("资料库没有该条目", messages[0])
+        self.assertIn("请先扫描/导入", messages[0])
+
+    def test_entry_without_source_is_hard_error(self):
+        catalog = {1: [("G1", "空条目", "", "")]}
+        rows = [{"_row": 2, "site": "E2E站", "geodata": "空条目"}]
+        errors, _warnings = self._validate(
+            self._tables(terrain=rows), _geodata_query(catalog))
+        messages = self._geodata_errors(errors)
+        self.assertEqual(len(messages), 1, errors)
+        self.assertIn("OGCStream_Id", messages[0])
+        self.assertIn("File_Id", messages[0])
+
+    def test_ambiguous_title_is_hard_error(self):
+        catalog = {1: [("G1", "同名", "", "F1"), ("G2", "同名", "", "F2")]}
+        rows = [{"_row": 2, "site": "E2E站", "geodata": "同名"}]
+        errors, _warnings = self._validate(
+            self._tables(terrain=rows), _geodata_query(catalog))
+        messages = self._geodata_errors(errors)
+        self.assertEqual(len(messages), 1, errors)
+        self.assertIn("同名条目", messages[0])
+        self.assertIn("GeoData.Id", messages[0])
+
+    def test_offline_skips_validation(self):
+        rows = [{"_row": 2, "site": "E2E站", "geodata": "库里没有也行"}]
+        errors, _warnings = self._validate(self._tables(terrain=rows), None)
+        self.assertEqual(self._geodata_errors(errors), [])
+        errors, _warnings = self._validate(
+            self._tables(terrain=rows), _geodata_query({}), db=None)
+        self.assertEqual(self._geodata_errors(errors), [])
+
+    def test_unreachable_db_warns_but_does_not_block(self):
+        rows = [{"_row": 2, "site": "E2E站", "geodata": "任意条目"}]
+        errors, warnings = self._validate(
+            self._tables(terrain=rows), _geodata_query({}, unreachable=True))
+        self.assertEqual(self._geodata_errors(errors), [])
+        self.assertTrue(any("资料库校验跳过" in w for w in warnings), warnings)
+        # 提示里不能带凭据
+        self.assertFalse(any("secret" in w for w in warnings), warnings)
+
+    def test_one_query_per_sheet_and_nature(self):
+        catalog = {1: [("G1", "实测地形", "", "F1")],
+                   2: [("R1", "实测粗糙度", "", "F2")]}
+        query = _geodata_query(catalog)
+        terrain = [{"_row": 2, "site": "E2E站", "geodata": "实测地形"},
+                   {"_row": 3, "site": "E2E站", "geodata": "G1"}]
+        roughness = [{"_row": 2, "site": "E2E站", "geodata": "实测粗糙度"},
+                     {"_row": 3, "site": "E2E站", "geodata": "R1"}]
+        errors, _warnings = self._validate(
+            self._tables(terrain=terrain, roughness=roughness), query)
+        self.assertEqual(self._geodata_errors(errors), [])
+        # 每个 sheet 只查一次（N+1 会变成 4 次）
+        self.assertEqual(sorted(query.calls), [1, 2])
+
+    def test_roughness_uses_nature_two(self):
+        catalog = {2: [("R1", "实测粗糙度", "", "F2")]}
+        rows = [{"_row": 2, "site": "E2E站", "geodata": "实测粗糙度"}]
+        query = _geodata_query(catalog)
+        errors, _warnings = self._validate(self._tables(roughness=rows), query)
+        self.assertEqual(self._geodata_errors(errors), [])
+        self.assertEqual(query.calls, [2])
+
+    def _run_chain(self, sheets, query_rows):
+        path = _book(sheets)
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        out_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
+        return eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                            out_dir=out_dir, query_rows=query_rows,
+                            runner=_ok_runner)
+
+    def test_run_chain_fails_when_geodata_entry_missing(self):
+        """run_chain 的真实校验通道：geodata 查不到 → fail-closed（不调任何接口）。"""
+        report = self._run_chain(
+            {"site": [["E2E站"]],
+             "terrain": [_row("terrain", site="E2E站", geodata="TILE_A")]},
+            _geodata_query({1: [("G1", "别的条目", "", "F1")]}))
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any("geodata" in message and "资料库没有该条目" in message
+                for message in report["errors"]), report["errors"])
+
+    def test_run_chain_accepts_registered_geodata_entry(self):
+        report = self._run_chain(
+            {"site": [["E2E站"]],
+             "terrain": [_row("terrain", site="E2E站", geodata="TILE_A")]},
+            _geodata_query({1: [("G1", "TILE_A", "", "F1")]}))
+        self.assertTrue(report["ok"], report["errors"])
+
+
 if __name__ == "__main__":
     unittest.main()
