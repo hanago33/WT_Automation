@@ -1,0 +1,472 @@
+# -*- coding: utf-8 -*-
+"""预览②「vault 未入库文件」一键登记：纯逻辑与面板单测。
+
+覆盖：
+  1. 命令构建：地形 / 粗糙度两条写者 argv（--adopt-vault-file --apply --json）；
+  2. 扫描结果分类：库内条目 vs vault 未入库条目；
+  3. 登记批次：假 subprocess（不连库、不起窗口），成功/失败汇总与脱敏；
+  4. EPSG 缺省（项目解析 → 4531）；
+  5. 面板：第三个列表与「登记选中到资料库」按钮存在，且与资料库列表分开。
+
+测试里不出现任何密码/连接串（凭据只从环境继承，界面与日志一律脱敏）。
+"""
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+try:
+    from tests._tk_support import shared_tk_root
+except ImportError:
+    from _tk_support import shared_tk_root
+
+import tkinter as tk
+
+import wt_theme
+import WT_Launcher
+
+
+def _entry(kind="vault", title="tile", file_name="tile.tif",
+           rel="terrain\\tile.tif",
+           absolute=None, note=""):
+    """合成一条扫描条目（字段与 mup_environment_library.LibraryEntry 对齐）。"""
+    if absolute is None:
+        absolute = "D:\\vault\\" + rel
+    return SimpleNamespace(
+        id="vault:" + rel, title=title, nature=1, kind=kind, source="vault",
+        ogc_stream_id="", idogc="", ogc_display_name="", file_id="",
+        file_name=file_name, file_extension="tif", file_path=rel,
+        absolute_path=absolute, epsg=4531, size=1, discriminator="",
+        registered=False, note=note, label=lambda: "[仓库]地形 " + title)
+
+
+class RegisterCommandTests(unittest.TestCase):
+    """命令构建（纯函数）。"""
+
+    def test_terrain_command_shape(self):
+        argv = WT_Launcher._build_register_command(
+            WT_Launcher.REGISTER_CATEGORY_TERRAIN,
+            r"D:\vault\terrain\tile.tif", "MUPLocalDb_demo_verify",
+            r"D:\vault", 4531)
+        self.assertTrue(argv[1].endswith("mup_terrain_import.py"), argv)
+        self.assertIn("--adopt-vault-file", argv)
+        self.assertEqual(argv[argv.index("--adopt-vault-file") + 1],
+                         r"D:\vault\terrain\tile.tif")
+        self.assertEqual(argv[argv.index("--db") + 1], "MUPLocalDb_demo_verify")
+        self.assertEqual(argv[argv.index("--vault-root") + 1], r"D:\vault")
+        self.assertEqual(argv[argv.index("--target-epsg") + 1], "4531")
+        self.assertIn("--apply", argv)
+        self.assertIn("--json", argv)
+        # 名称默认用文件主名 → 不传 --terrain-name
+        self.assertNotIn("--terrain-name", argv)
+
+    def test_roughness_command_shape(self):
+        argv = WT_Launcher._build_register_command(
+            WT_Launcher.REGISTER_CATEGORY_ROUGHNESS,
+            r"D:\vault\rough\r.tif", "MUPLocalDb_demo_verify", r"D:\vault", 4547)
+        self.assertTrue(argv[1].endswith("mup_roughness_import.py"), argv)
+        self.assertEqual(argv[argv.index("--target-epsg") + 1], "4547")
+        self.assertNotIn("--title", argv)
+
+    def test_optional_name_flags(self):
+        terrain = WT_Launcher._build_register_command(
+            WT_Launcher.REGISTER_CATEGORY_TERRAIN, "a.tif", "db", "root", 4531,
+            name="我的地形")
+        self.assertEqual(terrain[terrain.index("--terrain-name") + 1], "我的地形")
+        rough = WT_Launcher._build_register_command(
+            WT_Launcher.REGISTER_CATEGORY_ROUGHNESS, "a.tif", "db", "root", 4531,
+            name="我的粗糙度")
+        self.assertEqual(rough[rough.index("--title") + 1], "我的粗糙度")
+
+    def test_unknown_category_rejected(self):
+        with self.assertRaises(ValueError):
+            WT_Launcher._build_register_command(
+                "windspeed", "a.tif", "db", "root", 4531)
+
+    def test_command_has_no_credentials(self):
+        argv = WT_Launcher._build_register_command(
+            WT_Launcher.REGISTER_CATEGORY_TERRAIN, "a.tif",
+            "MUPLocalDb_demo_verify", r"D:\vault", 4531)
+        joined = " ".join(argv).lower()
+        for token in ("password", "pwd=", "user id=", "uid=", "server="):
+            self.assertNotIn(token, joined)
+
+
+class ScanClassificationTests(unittest.TestCase):
+    """扫描结果分类（库内条目 vs vault 未入库条目）。"""
+
+    def test_split_scan_entries(self):
+        db_entry = _entry(kind="file")
+        db_entry.id = "g-1"
+        vault_entry = _entry(kind="vault")
+        ogc_entry = _entry(kind="ogc")
+        ogc_entry.id = "g-2"
+        db_entries, vault_entries = WT_Launcher._split_scan_entries(
+            [db_entry, vault_entry, ogc_entry])
+        self.assertEqual([e.id for e in db_entries], ["g-1", "g-2"])
+        self.assertEqual([e.id for e in vault_entries],
+                         ["vault:terrain\\tile.tif"])
+
+    def test_split_scan_entries_handles_empty(self):
+        self.assertEqual(WT_Launcher._split_scan_entries(None), ([], []))
+
+    def test_vault_rows_grouped_by_category(self):
+        rows = WT_Launcher._vault_rows_for_scan(
+            [_entry(kind="vault", file_name="t.tif", rel="terrain\\t.tif")],
+            [_entry(kind="vault", file_name="r.tif", rel="rough\\r.tif")])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([row["category"] for row in rows],
+                         ["terrain", "roughness"])
+        self.assertIn("[地形]", rows[0]["label"])
+        self.assertIn("t.tif", rows[0]["label"])
+        self.assertIn("terrain", rows[0]["label"])
+        self.assertIn("[粗糙度]", rows[1]["label"])
+        self.assertEqual(rows[0]["title"], "t")
+        self.assertEqual(rows[0]["absolute_path"],
+                         "D:\\vault\\terrain\\t.tif")
+
+    def test_vault_rows_skip_db_entries(self):
+        rows = WT_Launcher._vault_rows_for_scan(
+            [_entry(kind="file")], [_entry(kind="ogc")])
+        self.assertEqual(rows, [])
+
+    def test_rows_from_fake_scan(self):
+        """假 scan 的返回（按类别分好的条目）→ 列表行。"""
+
+        def fake_scan(nature):
+            if nature == 1:
+                return [_entry(kind="vault", file_name="t.tif",
+                               rel="DATAFILES\\OROGRAPHY\\t.tif")]
+            return [_entry(kind="vault", file_name="r.tif",
+                           rel="DATAFILES\\ROUGHNESS\\r.tif")]
+
+        rows = WT_Launcher._vault_rows_for_scan(fake_scan(1), fake_scan(2))
+        self.assertEqual([row["category"] for row in rows],
+                         ["terrain", "roughness"])
+        self.assertIn("DATAFILES\\OROGRAPHY", rows[0]["label"])
+        self.assertIn("DATAFILES\\ROUGHNESS", rows[1]["label"])
+
+    def test_non_geotiff_row_is_flagged(self):
+        """非 GeoTIFF 的 vault 文件要先标出来（写者只收 GeoTIFF）。"""
+        rows = WT_Launcher._vault_rows_for_scan(
+            [_entry(kind="vault", file_name="t.asc", rel="terrain\\t.asc")], [])
+        self.assertIn("非 GeoTIFF", rows[0]["label"])
+        rows = WT_Launcher._vault_rows_for_scan(
+            [_entry(kind="vault", file_name="t.tif", rel="terrain\\t.tif")], [])
+        self.assertNotIn("非 GeoTIFF", rows[0]["label"])
+
+    def test_vault_note_copy_replaced(self):
+        """库里的「需先在 MUP 资料库导入」换成本仓口径，截断提示原样保留。"""
+        note = WT_Launcher._vault_entry_note(_entry(
+            note="vault 中已存在但 GeoData 目录未登记（需先在 MUP 资料库导入）"
+                 "；扫描只显示前 500 个文件"))
+        self.assertNotIn("需先在 MUP 资料库导入", note)
+        self.assertIn("可在这里登记", note)
+        self.assertIn("扫描只显示前 500 个文件", note)
+        self.assertIn("不复制", note)
+        self.assertIn("不删除", note)
+
+    def test_scan_notes_mention_register(self):
+        notes = WT_Launcher._library_scan_notes([_entry(kind="vault")], [])
+        self.assertIn("可在这里登记", notes)
+        self.assertIn("不复制", notes)
+
+
+class RegisterBatchTests(unittest.TestCase):
+    """登记批次（假 subprocess，不连库）。"""
+
+    def _rows(self):
+        return WT_Launcher._vault_rows_for_scan(
+            [_entry(kind="vault", file_name="t.tif", rel="terrain\\t.tif")],
+            [_entry(kind="vault", file_name="r.tif", rel="rough\\r.tif")])
+
+    def test_batch_runs_each_file_and_summarizes(self):
+        seen = []
+        fail = {"ok": False, "code": "input", "message": "不是 GeoTIFF"}
+        good = {"ok": True, "code": "ok", "message": "写后校验通过"}
+
+        def runner(argv):
+            seen.append(list(argv))
+            if "r.tif" in " ".join(argv):
+                return 2, json.dumps(fail, ensure_ascii=False)
+            return 0, json.dumps(good, ensure_ascii=False)
+
+        progress = []
+        results = WT_Launcher._register_vault_files(
+            self._rows(), "MUPLocalDb_demo_verify", r"D:\vault", 4531,
+            runner=runner,
+            on_progress=lambda done, total, row, record: progress.append(
+                (done, total)))
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(seen[0][1].endswith("mup_terrain_import.py"))
+        self.assertTrue(seen[1][1].endswith("mup_roughness_import.py"))
+        self.assertEqual(progress, [(1, 2), (2, 2)])
+
+        summary = WT_Launcher._summarize_register_results(results)
+        self.assertEqual(summary["total"], 2)
+        self.assertEqual(summary["ok_count"], 1)
+        self.assertEqual(summary["fail_count"], 1)
+        self.assertEqual(summary["ok"][0]["title"], "t")
+        self.assertEqual(summary["failed"][0]["code"], "input")
+        self.assertIn("不是 GeoTIFF", summary["failed"][0]["message"])
+
+    def test_failure_does_not_stop_rest(self):
+        bad = {"ok": False, "code": "db_guard", "message": "拒绝写生产库"}
+        good = {"ok": True, "code": "ok", "message": "好"}
+
+        def runner(argv):
+            if "t.tif" in " ".join(argv):
+                return 1, json.dumps(bad, ensure_ascii=False)
+            return 0, json.dumps(good, ensure_ascii=False)
+
+        results = WT_Launcher._register_vault_files(
+            self._rows(), "MUPLocalDb_demo_verify", r"D:\vault", 4531,
+            runner=runner)
+        self.assertEqual(len(results), 2)
+        self.assertFalse(results[0]["ok"])
+        self.assertTrue(results[1]["ok"])
+
+    def test_message_redacted(self):
+        secret = {"ok": False, "code": "db_write",
+                  "message": "写库失败 password=SECRET; user id=admin"}
+
+        def runner(argv):
+            return 1, json.dumps(secret, ensure_ascii=False)
+
+        results = WT_Launcher._register_vault_files(
+            self._rows(), "MUPLocalDb_demo_verify", r"D:\vault", 4531,
+            runner=runner)
+        for record in results:
+            self.assertNotIn("SECRET", record["message"])
+            self.assertIn("<REDACTED>", record["message"])
+
+    def test_run_writer_json_parses_payload(self):
+        payload = '{"ok": true, "code": "ok"}'
+        result = WT_Launcher._run_writer_json(
+            ["py", "-c", "pass"], runner=lambda argv: (0, payload))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["code"], "ok")
+        self.assertEqual(result["exit_code"], 0)
+
+    def test_run_writer_json_handles_noise(self):
+        payload = 'warning...\n{"ok": false, "code": "input"}\n'
+        result = WT_Launcher._run_writer_json(
+            ["py"], runner=lambda argv: (1, payload))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "input")
+
+    def test_run_writer_json_survives_runner_error(self):
+        def runner(argv):
+            raise OSError("boom")
+
+        result = WT_Launcher._run_writer_json(["py"], runner=runner)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "launcher")
+
+    def test_confirm_message_mentions_everything(self):
+        text = WT_Launcher._register_confirm_message(
+            self._rows(), "MUPLocalDb_demo_verify", r"D:\vault", 4531)
+        self.assertIn("2", text)
+        self.assertIn("地形", text)
+        self.assertIn("粗糙度", text)
+        self.assertIn("MUPLocalDb_demo_verify", text)
+        self.assertIn(r"D:\vault", text)
+        self.assertIn("4531", text)
+        self.assertIn("不复制", text)
+        self.assertIn("不删除", text)
+
+    def test_only_copy_db_allowed(self):
+        """写库白名单：_verify / _test / _sandbox，生产库直接拒。"""
+        self.assertTrue(
+            WT_Launcher._register_db_allowed("MUPLocalDb_demo_verify"))
+        self.assertTrue(WT_Launcher._register_db_allowed("demo_test"))
+        self.assertTrue(WT_Launcher._register_db_allowed("demo_sandbox"))
+        self.assertFalse(WT_Launcher._register_db_allowed("MUPLocalDb"))
+        self.assertFalse(WT_Launcher._register_db_allowed(""))
+
+
+class TargetEpsgTests(unittest.TestCase):
+    """EPSG 缺省：项目解析 → 4531。"""
+
+    def test_from_summary(self):
+        self.assertEqual(
+            WT_Launcher._project_target_epsg({"target_epsg": 4547}), 4547)
+        self.assertEqual(
+            WT_Launcher._project_target_epsg({"terrain_epsg": 4547}), 4547)
+
+    def test_from_crs_reader(self):
+        epsg = WT_Launcher._project_target_epsg(
+            {"terrain_file": "x.tif"}, crs_reader=lambda path: {"epsg": 4490})
+        self.assertEqual(epsg, 4490)
+
+    def test_user_defined_falls_back(self):
+        epsg = WT_Launcher._project_target_epsg(
+            {"terrain_file": "x.tif"}, crs_reader=lambda path: {"epsg": 32767})
+        self.assertEqual(epsg, 4531)
+
+    def test_default_when_unknown(self):
+        self.assertEqual(WT_Launcher._project_target_epsg({}), 4531)
+        self.assertEqual(WT_Launcher._project_target_epsg(None), 4531)
+
+
+class PreviewRegisterPanelTests(unittest.TestCase):
+    """预览②面板：第三个列表 + 登记按钮（不连库、不起 MUP）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app.root = self.root
+        self.app.theme = wt_theme.get_palette()
+        self.app.project_work_dir = ""
+        self.app.project_params = {}
+        self.app.mup_profile_var = tk.StringVar(value="")
+        self.app._datalayer_dlg = MagicMock()
+        self.app._append_log = MagicMock()
+        self.app._simple_set_status_safe = MagicMock()
+        self.app.open_mup_profile_dialog = MagicMock()
+        self.app._simple_select_work_dir = MagicMock()
+        self.app._simple_pick_directory = MagicMock(return_value="")
+        self.app._switch_ui_mode = MagicMock()
+        self.app._excel_chain_start = MagicMock()
+        self.app._wizard_refresh_db_list_async = MagicMock()
+        self.container = tk.Frame(self.root)
+        self.container.pack()
+        self.app._build_wizard_panel(self.container)
+
+    def tearDown(self):
+        container = getattr(self, "container", None)
+        if container is not None:
+            try:
+                getattr(container, "destroy")()
+            except Exception:
+                pass
+
+    def _summary(self, tmp):
+        return {
+            "project_name": "DEMO",
+            "work_dir": tmp,
+            "terrain_file": os.path.join(tmp, "terrain.tif"),
+            "terrain_selection": "crs_4531",
+            "cft_info_file": os.path.join(tmp, "CFT信息.txt"),
+            "masts": [{"mastName": "M1"}],
+            "mast_data": [{"mastName": "M1", "tim": "m1-tim.txt"}],
+            "turbines": [{"name": "J1"}],
+            "turbine_curve": "wtg.wtg",
+            "roughness_source": "builtin",
+            "roughness_index": "ESA2020.txt",
+            "utm_x": "1", "utm_y": "2", "domain_radius_r": "3",
+        }
+
+    def _open_preview(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary(tmp))
+        self.app._wizard_open_project_preview()
+        dialogs = [w for w in self.root.winfo_children()
+                   if isinstance(w, tk.Toplevel)]
+        self.assertTrue(dialogs)
+        return dialogs[-1]
+
+    def _close(self, dialog):
+        try:
+            dialog.grab_release()
+        except Exception:
+            pass
+        getattr(dialog, "destroy")()
+
+    def _walk(self, widget):
+        for child in widget.winfo_children():
+            yield child
+            for sub in self._walk(child):
+                yield sub
+
+    def _messages(self):
+        parts = []
+        for call in self.app._datalayer_dlg.call_args_list:
+            if len(call.args) > 2:
+                parts.append(str(call.args[2]))
+        return " ".join(parts)
+
+    def test_vault_list_and_register_button_exist(self):
+        dialog = self._open_preview()
+        widgets = list(self._walk(dialog))
+        labels = [str(w.cget("text")) for w in widgets
+                  if isinstance(w, tk.Label)]
+        self.assertTrue(any("vault 未入库文件" in text for text in labels),
+                        labels)
+        buttons = [str(w.cget("text")) for w in widgets
+                   if isinstance(w, tk.Button)]
+        self.assertTrue(any("登记选中到资料库" in text for text in buttons),
+                        buttons)
+        # 四个列表彼此独立：地形 / 粗糙度 / 本地地形 / vault 未入库
+        listboxes = [w for w in widgets if isinstance(w, tk.Listbox)]
+        self.assertGreaterEqual(len(listboxes), 4)
+        self._close(dialog)
+
+    def test_vault_list_is_separate_from_library_lists(self):
+        """vault 列表挂在自己的标题下，不与资料库多选列表共用控件。"""
+        dialog = self._open_preview()
+        widgets = list(self._walk(dialog))
+        titles = [w for w in widgets if isinstance(w, tk.Label)
+                  and str(w.cget("text")) == "vault 未入库文件（地形/粗糙度）"]
+        self.assertTrue(titles)
+        owned = [w for w in self._walk(titles[0].master)
+                 if isinstance(w, tk.Listbox)]
+        self.assertEqual(len(owned), 1)
+        listboxes = [w for w in widgets if isinstance(w, tk.Listbox)]
+        self.assertIn(owned[0], listboxes)
+        self._close(dialog)
+
+    def test_register_epsg_defaults_to_project_epsg(self):
+        dialog = self._open_preview()
+        widgets = list(self._walk(dialog))
+        epsg_labels = [w for w in widgets if isinstance(w, tk.Label)
+                       and str(w.cget("text")) == "登记 EPSG"]
+        self.assertTrue(epsg_labels)
+        entries = [w for w in self._walk(epsg_labels[0].master)
+                   if isinstance(w, tk.Entry)]
+        self.assertTrue(entries)
+        self.assertEqual(str(entries[0].get()).strip(), "4531")
+        self._close(dialog)
+
+    def test_register_without_db_prompts_step2(self):
+        """没填目标库时点登记：只提示去第 2 步，不起子进程。"""
+        dialog = self._open_preview()
+        self.app.wizard_db_var.set("")
+        widgets = list(self._walk(dialog))
+        buttons = [w for w in widgets if isinstance(w, tk.Button)
+                   and "登记选中到资料库" in str(w.cget("text"))]
+        self.assertTrue(buttons)
+        buttons[0].invoke()
+        kinds = [call.args[0] for call in self.app._datalayer_dlg.call_args_list]
+        self.assertIn("showinfo", kinds)
+        self.assertIn("第 2 步", self._messages())
+        self._close(dialog)
+
+    def test_register_without_vault_root_prompts(self):
+        """没填 vault 根时点登记：提示先填 vault 根。"""
+        dialog = self._open_preview()
+        self.app.wizard_db_var.set("MUPLocalDb_demo_verify")
+        widgets = list(self._walk(dialog))
+        entries = [w for w in widgets if isinstance(w, tk.Entry)]
+        # 扫描栏的 vault 根输入框（宽 58）
+        vault_entries = [w for w in entries if str(w.cget("width")) == "58"]
+        self.assertTrue(vault_entries)
+        vault_entries[0].delete(0, tk.END)
+        buttons = [w for w in widgets if isinstance(w, tk.Button)
+                   and "登记选中到资料库" in str(w.cget("text"))]
+        buttons[0].invoke()
+        self.assertIn("vault 根", self._messages())
+        self._close(dialog)
+
+
+if __name__ == "__main__":
+    unittest.main()

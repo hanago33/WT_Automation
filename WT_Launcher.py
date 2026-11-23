@@ -762,7 +762,8 @@ def _library_scan_notes(terrain_entries, roughness_entries):
             if str(getattr(entry, "kind", "") or "") != "vault"),
         sum(1 for entry in roughness_entries
             if str(getattr(entry, "kind", "") or "") != "vault"),
-        "；vault 另有 {} 个未入库文件（需先在 MUP 导入）".format(len(vault_entries))
+        "；vault 另有 {} 个未入库文件（可在这里登记：只写副本库，"
+        "原文件不复制、不删除）".format(len(vault_entries))
         if vault_entries else "")
     # vault 扫描有上限：达到上限时明确说「只显示前 N 个」，别让用户把
     # 「只看到这些」误读成「库里就这些」。
@@ -825,6 +826,320 @@ def _validate_selection_rows(picked, resolve, db_guard_code=None):
                 errors.append(
                     "资料库条目 {!r} 不存在（请先扫描/导入后再选）".format(text))
     return errors, warnings
+
+
+# --- 预览②「vault 未入库文件」一键登记（纯逻辑 helper）------------------------
+# 背景：扫描后 vault 里存在、但 GeoData 目录没有登记的文件（kind="vault"）
+# 以前只能提示「需先在 MUP 导入」，用户拿它没办法。现在预览②多一个专门列表，
+# 可以把选中的文件直接登记进副本库：写者走 --adopt-vault-file（采用模式），
+# **只写 Files + GeoData 两行，不复制、不删除原文件**。
+
+REGISTER_CATEGORY_TERRAIN = "terrain"
+REGISTER_CATEGORY_ROUGHNESS = "roughness"
+REGISTER_CATEGORY_LABEL = {
+    REGISTER_CATEGORY_TERRAIN: "地形",
+    REGISTER_CATEGORY_ROUGHNESS: "粗糙度",
+}
+# 类别 → 写者 CLI + 登记名参数（地形叫 --terrain-name，粗糙度叫 --title）。
+REGISTER_WRITER_SCRIPT = {
+    REGISTER_CATEGORY_TERRAIN: "mup_terrain_import.py",
+    REGISTER_CATEGORY_ROUGHNESS: "mup_roughness_import.py",
+}
+REGISTER_NAME_OPTION = {
+    REGISTER_CATEGORY_TERRAIN: "--terrain-name",
+    REGISTER_CATEGORY_ROUGHNESS: "--title",
+}
+# 两个写者的登记通路都只落地 GeoTIFF（其它扩展名的 footprint 口径只在 MUP
+# 程序集内，本仓无等价实现 → 写者 fail-closed 拒绝）。这里只做**提示**，
+# 真正能不能登记仍以写者返回的 code/message 为准。
+REGISTER_GEOTIFF_SUFFIXES = (".tif", ".tiff")
+DEFAULT_REGISTER_EPSG = 4531
+# vault 未入库条目的**本仓口径**提示语：库里的 note 写的是「需先在 MUP 资料库
+# 导入」，在预览②里已经能直接登记，口径要跟着改（只写副本库、不复制不删）。
+REGISTER_VAULT_NOTE = (
+    "vault 中已存在但 GeoData 目录未登记"
+    "（可在这里登记：只写副本库，原文件不复制、不删除）")
+
+
+def _vault_entry_note(entry):
+    """vault 未入库条目的提示语（把库口径「需先在 MUP 资料库导入」换成本仓口径）。
+
+    库里的 note 形如「……（需先在 MUP 资料库导入）」，扫描被截断时还会追加
+    「；扫描只显示前 N 个文件」——只换前半句，后半句原样保留。
+    """
+    note = str(getattr(entry, "note", "") or "").strip()
+    if not note:
+        return REGISTER_VAULT_NOTE
+    head, sep, tail = note.partition("；")
+    return REGISTER_VAULT_NOTE + (sep + tail if sep else "")
+
+
+def _split_scan_entries(entries):
+    """扫描结果 → (库内条目, vault 未入库条目)。
+
+    kind=="vault" = vault 里已有、GeoData 目录未登记（**可登记**）；
+    其余 = 库里已登记的条目（可选、可挂载）。
+    """
+    db_entries = []
+    vault_entries = []
+    for entry in entries or []:
+        if str(getattr(entry, "kind", "") or "") == "vault":
+            vault_entries.append(entry)
+        else:
+            db_entries.append(entry)
+    return db_entries, vault_entries
+
+
+def _vault_row(entry, category):
+    """vault 未入库条目 → 列表行（显示标签 + 登记所需字段）。"""
+    file_name = str(getattr(entry, "file_name", "") or "")
+    rel_path = str(getattr(entry, "file_path", "") or "")
+    absolute_path = str(getattr(entry, "absolute_path", "") or "")
+    sub_dir = os.path.dirname(rel_path.replace("/", "\\"))
+    title = os.path.splitext(file_name)[0] or str(getattr(entry, "title", "") or "")
+    suffix = os.path.splitext(file_name)[1].lower()
+    # vault 里混着 .asc/.shp 等非 GeoTIFF；两个写者的登记通路只落地 GeoTIFF，
+    # 这类文件点了会被写者拒（code=input）——列表里先标出来，别让用户白点。
+    hint = "" if suffix in REGISTER_GEOTIFF_SUFFIXES else " · 非 GeoTIFF（写者只收 GeoTIFF）"
+    label = "[{}] {} · {}".format(
+        REGISTER_CATEGORY_LABEL.get(str(category), str(category)),
+        file_name or title,
+        sub_dir or "（vault 根目录）") + hint
+    return {
+        "category": str(category),
+        "label": label,
+        "file_name": file_name,
+        "title": title,
+        "rel_path": rel_path,
+        "absolute_path": absolute_path,
+        "note": _vault_entry_note(entry),
+    }
+
+
+def _vault_rows_for_scan(terrain_entries, roughness_entries):
+    """扫描结果 → vault 未入库文件列表行（按类别：地形 / 粗糙度）。"""
+    rows = []
+    for category, entries in ((REGISTER_CATEGORY_TERRAIN, terrain_entries),
+                              (REGISTER_CATEGORY_ROUGHNESS, roughness_entries)):
+        _db_entries, vault_entries = _split_scan_entries(entries)
+        for entry in vault_entries:
+            rows.append(_vault_row(entry, category))
+    return rows
+
+
+def _build_register_command(category, file_path, db, vault_root, epsg, name=None,
+                            python_executable=None, script_dir=None):
+    """→ 写者「采用 vault 内既有文件」的 argv（纯函数，可测）。
+
+    地形：mup_terrain_import.py --adopt-vault-file … --terrain-name（可选）
+    粗糙度：mup_roughness_import.py --adopt-vault-file … --title（可选）
+    两条都带 --db / --vault-root / --apply / --target-epsg / --json。
+    """
+    key = str(category or "")
+    script = REGISTER_WRITER_SCRIPT.get(key)
+    if not script:
+        raise ValueError("未知登记类别: {!r}".format(category))
+    base = str(script_dir or BASE_DIR)
+    argv = [
+        str(python_executable or sys.executable),
+        os.path.join(base, script),
+        "--adopt-vault-file", str(file_path),
+        "--db", str(db),
+        "--vault-root", str(vault_root),
+        "--apply",
+        "--target-epsg", str(int(epsg)),
+    ]
+    title = str(name or "").strip()
+    if title:
+        argv += [REGISTER_NAME_OPTION[key], title]
+    argv.append("--json")
+    return argv
+
+
+def _parse_writer_json(text):
+    """写者 --json 出口 → dict（容错：前后有杂音时截取第一段 {...}）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = {}
+        start, end = raw.find("{"), raw.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                data = json.loads(raw[start:end + 1])
+            except ValueError:
+                data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _run_writer_json(argv, runner=None, timeout=1800, work_dir=None):
+    """跑一个写者 CLI（--json 出口）→ 结果 dict。
+
+    runner 可注入（测试用假 subprocess）：runner(argv) → (exit_code, stdout)。
+    凭据只从环境继承，命令行与返回值都不含密码/连接串。
+    """
+    command = [str(item) for item in (argv or [])]
+    try:
+        if runner is not None:
+            exit_code, stdout = runner(command)
+        else:
+            child_env = os.environ.copy()
+            child_env["PYTHONIOENCODING"] = "utf-8"
+            child_env["PYTHONUTF8"] = "1"
+            completed = subprocess.run(
+                command, capture_output=True,
+                cwd=str(work_dir or BASE_DIR), timeout=timeout, check=False,
+                env=child_env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            raw = completed.stdout
+            stdout = (raw.decode("utf-8", "replace")
+                      if isinstance(raw, bytes) else (raw or ""))
+            exit_code = completed.returncode
+    except Exception as exc:  # noqa: BLE001 —— 写者起不来也算一条失败结果
+        return {"ok": False, "code": "launcher", "message": _redact_credentials(exc),
+                "issues": [], "data": {}, "exit_code": -1}
+    payload = _parse_writer_json(stdout)
+    ok = bool(payload.get("ok")) and exit_code == 0
+    return {
+        "ok": ok,
+        "code": str(payload.get("code") or ""),
+        "message": _redact_credentials(payload.get("message") or ""),
+        "issues": payload.get("issues") or [],
+        "data": payload.get("data") or {},
+        "exit_code": exit_code,
+    }
+
+
+def _summarize_register_results(results):
+    """逐文件登记结果 → 汇总（成功清单 / 失败清单；失败带写者 code+message）。"""
+    ok_items = []
+    failed_items = []
+    for item in results or []:
+        record = {
+            "name": str(item.get("name") or ""),
+            "title": str(item.get("title") or ""),
+            "category": str(item.get("category") or ""),
+        }
+        if item.get("ok"):
+            ok_items.append(record)
+        else:
+            record["code"] = str(item.get("code") or "")
+            record["message"] = _redact_credentials(item.get("message") or "")
+            failed_items.append(record)
+    return {
+        "total": len(results or []),
+        "ok_count": len(ok_items),
+        "fail_count": len(failed_items),
+        "ok": ok_items,
+        "failed": failed_items,
+    }
+
+
+def _register_confirm_message(rows, db, vault_root, epsg):
+    """登记前的确认文案（类别 / 数量 / 目标库 / vault 根 / EPSG）。"""
+    counts = {}
+    for row in rows or []:
+        category = str(row.get("category") or "")
+        counts[category] = counts.get(category, 0) + 1
+    categories = "、".join(
+        "{} {} 个".format(REGISTER_CATEGORY_LABEL.get(key, key), count)
+        for key, count in sorted(counts.items()))
+    return (
+        "即将把 {} 个 vault 未入库文件登记到资料库：\n"
+        "类别：{}\n"
+        "目标库：{}\n"
+        "vault 根：{}\n"
+        "登记 EPSG：{}\n\n"
+        "登记只往副本库写 Files + GeoData 两行；"
+        "vault 原文件不复制、不删除。\n"
+        "继续？".format(len(rows or []), categories or "—", db, vault_root, epsg))
+
+
+def _register_db_allowed(db):
+    """目标库是否在写库白名单（_verify / _test / _sandbox 结尾）。
+
+    与写者的守门口径一致（mup_weather_import.apply_ok）：这里先拦一道，
+    免得逐个文件跑子进程再全部被 DB_GUARD 拒。
+    """
+    name = str(db or "").strip().lower()
+    try:
+        import mup_weather_import as mw
+        return bool(mw.apply_ok(name))
+    except Exception:  # noqa: BLE001 —— 读不到就按同一口径自己判
+        return name.endswith(("_verify", "_test", "_sandbox"))
+
+
+def _register_vault_files(rows, db, vault_root, epsg, runner=None, name=None,
+                          on_progress=None):
+    """逐个登记 vault 未入库文件（串行）→ 每文件结果列表。
+
+    rows   = [_vault_row(...), ...]
+    runner = 注入的假 subprocess（测试用）：runner(argv) → (exit_code, stdout)
+    on_progress(done, total, row, record) —— 进度回调（后台线程里调用）。
+    单个文件失败不打断其余文件：写者返回的 code/message 原样带出（脱敏）。
+    """
+    results = []
+    total = len(rows or [])
+    for index, row in enumerate(rows or []):
+        category = str(row.get("category") or "")
+        file_path = str(row.get("absolute_path") or "")
+        record = {
+            "name": str(row.get("file_name") or ""),
+            "title": str(row.get("title") or ""),
+            "category": category,
+            "ok": False,
+            "code": "",
+            "message": "",
+        }
+        try:
+            argv = _build_register_command(category, file_path, db, vault_root,
+                                           epsg, name=name)
+            outcome = _run_writer_json(argv, runner=runner)
+        except Exception as exc:  # noqa: BLE001 —— 命令构建失败也算一条失败
+            outcome = {"ok": False, "code": "launcher",
+                       "message": _redact_credentials(exc)}
+        record["ok"] = bool(outcome.get("ok"))
+        record["code"] = str(outcome.get("code") or "")
+        record["message"] = _redact_credentials(outcome.get("message") or "")
+        results.append(record)
+        if on_progress is not None:
+            try:
+                on_progress(index + 1, total, row, record)
+            except Exception:  # noqa: BLE001 —— 进度回调不该拖垮登记
+                pass
+    return results
+
+
+def _project_target_epsg(summary=None, crs_reader=None, default=DEFAULT_REGISTER_EPSG):
+    """项目解析出的目标 EPSG（取不到就用 default=4531）。
+
+    crs_reader 可注入（测试用假实现）：crs_reader(path) → {"epsg": int|None}。
+    """
+    data = summary or {}
+    for key in ("target_epsg", "terrain_epsg"):
+        value = data.get(key)
+        try:
+            if value not in (None, ""):
+                return int(value)
+        except (TypeError, ValueError):
+            pass
+    path = str(data.get("terrain_file") or "").strip()
+    if path and crs_reader is not None:
+        try:
+            info = crs_reader(path) or {}
+        except Exception:  # noqa: BLE001 —— 读不到投影就按默认走
+            info = {}
+        epsg = info.get("epsg")
+        try:
+            epsg = int(epsg)
+        except (TypeError, ValueError):
+            epsg = 0
+        # user-defined（32767）不是可用的目标投影，按「取不到」处理。
+        if epsg > 0 and epsg != 32767:
+            return epsg
+    return int(default)
 
 
 PROJECT_SETTINGS = load_project_settings()
@@ -5050,7 +5365,7 @@ class LauncherApp:
             "② 资料库：库扫描 + 选择（可替代本地地形文件；多分幅请全选）",
             "扫描目标副本库的 dbo.GeoData 目录（只读）。多选=按选择顺序挂多层，"
             "第 2 层起自动叠加（不删既有层）。vault 里尚未入库的文件只提示、不可选；"
-            "请先在 MUP 资料库导入后再扫描。扫描在后台线程跑，界面不卡；"
+            "可在这里登记（见下方「vault 未入库文件」列表）。扫描在后台线程跑，界面不卡；"
             "保存时会逐条核对所选条目，库里没有会拦住不让存。")
 
         def _saved_selectors(key):
@@ -5132,6 +5447,79 @@ class LauncherApp:
         lib_state["terrain"]["listbox"] = terrain_box
         lib_state["roughness"]["listbox"] = roughness_box
 
+        # ── vault 未入库文件（第三个列表）：可在这里登记到资料库 ──
+        # 与上面两个「资料库条目」多选列表**分开**：这里只列 kind=="vault"
+        # 的文件（vault 里已有、GeoData 目录没登记），登记动作由按钮驱动。
+        vault_row = tk.Frame(library, bg=theme["bg"])
+        vault_row.pack(fill=tk.X, pady=(8, 0))
+        vault_left = tk.Frame(vault_row, bg=theme["bg"])
+        vault_left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tk.Label(vault_left, text="vault 未入库文件（地形/粗糙度）",
+                 bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(fill=tk.X)
+        tk.Label(vault_left,
+                 text="vault 里已有、但资料库目录还没登记的文件；"
+                      "可在这里登记（只往副本库写登记行，原文件不复制、不删除）",
+                 bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                 anchor="w").pack(fill=tk.X)
+        vault_holder = tk.Frame(vault_left, bg=theme["bg"])
+        vault_holder.pack(fill=tk.BOTH, expand=True)
+        vault_box = tk.Listbox(vault_holder, selectmode=tk.EXTENDED, height=5,
+                               font=("Microsoft YaHei UI", 8), activestyle="none",
+                               exportselection=False, bg=theme["card"],
+                               fg=theme["text"], highlightthickness=1,
+                               highlightbackground=theme["border"])
+        vault_bar = tk.Scrollbar(vault_holder, orient=tk.VERTICAL,
+                                  command=vault_box.yview)
+        vault_box.configure(yscrollcommand=vault_bar.set)
+        vault_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vault_bar.pack(side=tk.RIGHT, fill=tk.Y)
+        # vault_state["rows"] 与列表行一一对应（登记时按行号取路径/类别）。
+        vault_state = {"rows": []}
+        vault_note_var = tk.StringVar(value=REGISTER_VAULT_NOTE)
+        tk.Label(vault_left, textvariable=vault_note_var, bg=theme["bg"],
+                 fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
+                 justify="left", wraplength=520).pack(fill=tk.X, pady=(3, 0))
+
+        register_ctrl = tk.Frame(vault_row, bg=theme["bg"])
+        register_ctrl.pack(side=tk.RIGHT, fill=tk.Y, padx=(10, 0))
+        try:
+            import mup_input_contract as _mic
+            _crs_reader = _mic.read_geotiff_crs
+        except Exception:  # noqa: BLE001 —— 读不到投影就按默认 EPSG 走
+            _crs_reader = None
+        epsg_var = tk.StringVar(
+            value=str(_project_target_epsg(summary, _crs_reader)))
+        tk.Label(register_ctrl, text="登记 EPSG", bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8, "bold"), anchor="w").pack(fill=tk.X)
+        tk.Entry(register_ctrl, textvariable=epsg_var, width=12,
+                 font=("Microsoft YaHei UI", 8), relief=tk.FLAT, highlightthickness=1,
+                 highlightbackground=theme["border"]).pack(fill=tk.X, pady=(2, 6))
+        register_status = tk.StringVar(value="")
+        tk.Label(register_ctrl, textvariable=register_status, bg=theme["bg"],
+                 fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
+                 justify="left", wraplength=220).pack(fill=tk.X, pady=(0, 4))
+
+        def _refresh_vault_rows(terrain_entries, roughness_entries):
+            """扫描结果 → 「vault 未入库文件」列表（与资料库条目列表分开）。"""
+            rows = _vault_rows_for_scan(terrain_entries, roughness_entries)
+            vault_state["rows"] = rows
+            vault_box.delete(0, tk.END)
+            for row in rows:
+                vault_box.insert(tk.END, row["label"])
+            vault_note_var.set(REGISTER_VAULT_NOTE)
+            return rows
+
+        def _on_vault_select(_event=None):
+            """选中 vault 未入库文件 → 下方显示该条目的提示语（notes）。"""
+            rows = vault_state.get("rows") or []
+            indices = [int(i) for i in vault_box.curselection()]
+            notes = [str(rows[i].get("note") or "") for i in indices
+                     if 0 <= i < len(rows)]
+            vault_note_var.set("；".join(notes) if notes else REGISTER_VAULT_NOTE)
+
+        vault_box.bind("<<ListboxSelect>>", _on_vault_select)
+
         local_row = tk.Frame(library, bg=theme["bg"])
         local_row.pack(fill=tk.X, pady=(6, 0))
 
@@ -5187,8 +5575,12 @@ class LauncherApp:
             if os.path.normcase(os.path.abspath(path)) in saved_local:
                 local_box.selection_set(index)
 
-        def _set_rows(key, rows):
-            """rows = [(selector, label)]；按保存的选择勾回。"""
+        def _set_rows(key, rows, extra_titles=None):
+            """rows = [(selector, label)]；按保存的选择勾回。
+
+            extra_titles：额外要勾的行（按 GeoData.Title 匹配）——「一键登记」
+            成功后重新扫描时，用它把刚登记进去的条目勾到对应资料库列表里。
+            """
             box = lib_state[key]["listbox"]
             box.delete(0, tk.END)
             lib_state[key]["selectors"] = [selector for selector, _ in rows]
@@ -5198,6 +5590,8 @@ class LauncherApp:
                 "terrainSelections" if key == "terrain" else "roughnessSelections")
             for index in _match_saved_selection_indices(rows, wanted):
                 box.selection_set(index)
+            for index in _match_saved_selection_indices(rows, extra_titles or []):
+                box.selection_set(index)
 
         # 打开时先把已保存的选择显示出来（没扫描也不丢）。
         for key in ("terrain", "roughness"):
@@ -5205,7 +5599,12 @@ class LauncherApp:
                 "terrainSelections" if key == "terrain" else "roughnessSelections")
             _set_rows(key, [(s, "[已保存] {}".format(s)) for s in saved])
 
-        def _scan_library():
+        def _scan_library(extra_titles=None):
+            """扫描资料库（后台线程）。
+
+            extra_titles = {"terrain": [标题...], "roughness": [标题...]}：
+            「一键登记」成功后重新扫描时用它把刚登记的条目勾回对应列表。
+            """
             db_name = str(self.wizard_db_var.get() or "").strip()
             if not db_name:
                 self._datalayer_dlg("showinfo", "资料库扫描",
@@ -5243,7 +5642,9 @@ class LauncherApp:
                                 ("terrain", terrain_entries, "terrainSelections"),
                                 ("roughness", roughness_entries, "roughnessSelections")):
                             _set_rows(key, _build_library_rows(
-                                entries, _saved_selectors(params_key)))
+                                entries, _saved_selectors(params_key)),
+                                extra_titles=(extra_titles or {}).get(key))
+                        _refresh_vault_rows(terrain_entries, roughness_entries)
                         notes_var.set(_library_scan_notes(
                             terrain_entries, roughness_entries))
                     except Exception as exc:  # noqa: BLE001
@@ -5272,6 +5673,117 @@ class LauncherApp:
                   padx=8, pady=2, cursor="hand2",
                   font=("Microsoft YaHei UI", 8),
                   activebackground=theme["secondary_active"]).pack(side=tk.LEFT, padx=(6, 0))
+
+        # ── 一键登记：把 vault 未入库文件登记进资料库（副本库）────────────
+        # 写者走 --adopt-vault-file（采用模式）：只写 Files + GeoData 两行，
+        # vault 原文件不复制、不删除。生产库由写者自己拒（这里也只提示副本库）。
+        def _register_vault_selected():
+            """把「vault 未入库文件」里选中的文件登记到资料库副本库。"""
+            db_name = str(self.wizard_db_var.get() or "").strip()
+            if not db_name:
+                self._datalayer_dlg(
+                    "showinfo", "登记到资料库",
+                    "请先在第 2 步选择目标副本库（登记只写副本库）。")
+                return
+            if not _register_db_allowed(db_name):
+                self._datalayer_dlg(
+                    "showerror", "登记到资料库",
+                    "登记只允许写副本库（库名以 _verify / _test / _sandbox 结尾）；"
+                    "当前目标库：{}".format(db_name))
+                return
+            vault_root = str(vault_var.get() or "").strip()
+            if not vault_root:
+                self._datalayer_dlg(
+                    "showinfo", "登记到资料库",
+                    "请先在上方填写 vault 根目录（扫描资料库用的那个 vault 根）。")
+                return
+            rows_all = vault_state.get("rows") or []
+            indices = [int(i) for i in vault_box.curselection()]
+            rows = [rows_all[i] for i in indices if 0 <= i < len(rows_all)]
+            if not rows:
+                self._datalayer_dlg(
+                    "showinfo", "登记到资料库",
+                    "请先扫描资料库，并在「vault 未入库文件」列表里选中要登记的文件。")
+                return
+            try:
+                epsg = int(str(epsg_var.get() or "").strip())
+            except (TypeError, ValueError):
+                epsg = DEFAULT_REGISTER_EPSG
+            if not self._datalayer_dlg(
+                    "askyesno", "登记到资料库",
+                    _register_confirm_message(rows, db_name, vault_root, epsg)):
+                return
+
+            register_button.config(state=tk.DISABLED, text="登记中…")
+            register_status.set("正在登记 0/{} …".format(len(rows)))
+
+            def _work():
+                def _progress(done, total, row, record):
+                    def _apply():
+                        try:
+                            register_status.set(
+                                "已处理 {}/{}（{} {}）".format(
+                                    done, total,
+                                    "成功" if record.get("ok") else "失败",
+                                    row.get("file_name") or ""))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        self.root.after(0, _apply)
+                    except Exception:  # noqa: BLE001 —— 窗口已关就放弃回填
+                        pass
+
+                results = _register_vault_files(
+                    rows, db_name, vault_root, epsg, on_progress=_progress)
+                summary = _summarize_register_results(results)
+
+                def _apply():
+                    try:
+                        register_button.config(state=tk.NORMAL,
+                                               text="➕ 登记选中到资料库")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    register_status.set("登记完成：成功 {} 个，失败 {} 个".format(
+                        summary["ok_count"], summary["fail_count"]))
+                    lines = ["共 {} 个，成功 {} 个，失败 {} 个。".format(
+                        summary["total"], summary["ok_count"], summary["fail_count"])]
+                    for item in summary["ok"]:
+                        lines.append("  ✓ [{}] {}".format(
+                            REGISTER_CATEGORY_LABEL.get(item["category"],
+                                                        item["category"]),
+                            item["name"] or item["title"]))
+                    for item in summary["failed"]:
+                        lines.append("  ✗ [{}] {}（{}：{}）".format(
+                            REGISTER_CATEGORY_LABEL.get(item["category"],
+                                                        item["category"]),
+                            item["name"] or item["title"],
+                            item["code"] or "-", item["message"] or "无说明"))
+                    self._datalayer_dlg(
+                        "showerror" if (summary["failed"] and not summary["ok"])
+                        else "showinfo",
+                        "登记到资料库", "\n".join(lines))
+                    # 重新扫描，并把刚登记成功的条目按标题勾回对应资料库列表。
+                    extra = {}
+                    for item in summary["ok"]:
+                        extra.setdefault(item["category"], []).append(
+                            item["title"] or item["name"])
+                    _scan_library(extra_titles=extra)
+
+                try:
+                    self.root.after(0, _apply)
+                except Exception:  # noqa: BLE001 —— 窗口已关就放弃回填
+                    pass
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        register_button = tk.Button(
+            register_ctrl, text="➕ 登记选中到资料库",
+            command=_register_vault_selected,
+            bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
+            padx=10, pady=4, cursor="hand2",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            activebackground=theme["primary_hover"])
+        register_button.pack(fill=tk.X, pady=(0, 4))
 
         # ── ③ 解析 ──
         parsed = _section("③ 解析：将写入工作簿的关键值")
