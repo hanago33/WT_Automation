@@ -6,9 +6,20 @@
 > 口径：内网观测为【观测】；外网只读复核为【实测】；由两者推出的为【推导】；未验证为【未知】。
 > 外网未连接内网库、未启动 MUP、未真发；本文的 SQL 均需内网按红线 R3 执行。
 
+> **2026-11-23 晚内网回传：本卡点已闭环。** 作业 **59314 Final=Ok**、
+> `WROutputs.ExecutionStatus=2`、ErrorCode 空；根因正是 §0 的头号候选
+> （参考配置行 `87c02c43` 的 `SelectedHeight=100` 指向仅 120m 的气象）。
+> 修复 = 参考换 `825BD809` + 删空元素参考链接 + 补 4 行 CPM；内网 4 组等价 SQL
+> 检查通过，随后作业成功（外网 `wra_preflight` 的 8 项**未**在内网实跑）。
+> 闭环证据与结果文件下载/解析见
+> [《内网待办B闭环与结果文件下载解析_20261123》](内网待办B闭环与结果文件下载解析_20261123.md)。
+
 ---
 
 ## 0. 一句话
+
+> **状态更新（2026-11-23 晚）**：本节记录的是修复前快照；内网 59314 已成功，
+> 下面的分析和建议保留作为根因证据与后续排查参照。
 
 内网已把综合 `Zhatluote_WRA_Test` 的 `ClimatologyCollection` 从 1 补到 5，但集群仍在
 `MTDWRAAnalysisBlockMainCreateWRComputationPoints.CreateWRClimatologies` 抛 NRE。
@@ -212,8 +223,9 @@ IL 摘要的循环不碰方向结果，关系未知；先记录为结构差异�
   若有 100，再看该层 TI/TISD payload 是否非空（§5.1 第三段）；
 - **现状值（修复前，回传实测）**：`ref_elem_rows` 可能为 0（59313 观测 `Element_Id=NULL`）、
   `null_elem_links` 可能为 1（旧参考行无元素）、`cfg_without_cpm` 可能为 4（没有 CPM 行）、
-  `bad_heights` 可能为 1（若 100 不在 `..._120m` 的高度集）、`missing_turb` 可能为 1
-  （100m 无 TI/TISD 但 `UseTurbulence=1`）；`ref_in_links` 预期 1；`cpm_rows` 预期 0。
+  `bad_heights` 可能为 1（若 100 不在 `..._120m` 的高度集）、`missing_turb` 可能 ≥1
+  （审计统计**全部链接配置**中 100m/其他高度无 TI/TISD 但 `UseTurbulence=1` 的行）；
+  `ref_in_links` 预期 1；`cpm_rows` 预期 0。
 - **修复后目标值**（Step 1/2 复核时用）：`ref_elem_rows=1`、`ref_in_links=1`、
   `null_elem_links=0`、`bad_heights=0`、`null_clim=0`、`missing_turb=0`；
   `cfg_without_cpm=0` 仅在执行 §5.3 后成立；`cpm_rows` = distinct（元素, `ComputationId`）
@@ -238,7 +250,8 @@ IL 摘要的循环不碰方向结果，关系未知；先记录为结构差异�
    **若 H-A 成立，这里一并消除**；
 2. 从链接集合删除无元素参考行 `87c02c43`（配置行可留，先不删）；
 3. 复核新参考行：`SelectedHeight=140` 必须命中 `0526f88a` 的 `ClimatologyHeights.Meter`；
-   脚本 0b 会在该高度无 TI/TISD 时自动把 `UseTurbulence` 置 0（校验 0/1 行）；
+   脚本 0b 会把**所有链接配置**中“无 TI/TISD 却勾了湍流”的行置 0（期望行数 =
+   Step 0 的 `missing_turb`）；
 4. 移除测试权重区（行数以 Step 0 的 `wz_rows`/`wzw_rows` 为准；真库 0 行；
    也避免权重指向已出链接的 87c02c43）。
    **先查 `WRAAnalysisComputationPointConfidenceMethod` 是否有 `Zone_Id` 指向该区**；
@@ -425,10 +438,13 @@ DECLARE @oldref nvarchar(256)='87c02c43-613f-4fc3-9feb-306049e4859a'; -- Element
 DECLARE @cpm_zone_expected int = 0;  -- 填 Step 0 的 cpm_zone_rows 实测值
 DECLARE @wz_expected       int = 0;  -- 填 Step 0 的 wz_rows 实测值
 DECLARE @wzw_expected      int = 0;  -- 填 Step 0 的 wzw_rows 实测值
+DECLARE @turb_expected     int = 0;  -- 填 Step 0 的 missing_turb 实测值
 
 -- 写前备份（每段结果集都另存；回滚模板要用）
 SELECT * FROM dbo.WRAAnalysis WHERE Id=@wra;
-SELECT * FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN (@oldref,@newref);
+SELECT * FROM dbo.WRAAnalysisClimatologyConfiguration
+ WHERE Id IN (SELECT WRAAnalysisClimatologyConfiguration_Id
+              FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id=@wra);
 SELECT * FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id=@wra;
 SELECT * FROM dbo.WRAAnalysisWeightingZone WHERE WRAAnalysis_Id=@wra;
 SELECT * FROM dbo.WRAAnalysisWeightingZoneClimatologyWeight
@@ -454,10 +470,13 @@ IF NOT EXISTS (
                   AND ABS(h.Meter-c.SelectedHeight)<0.000001))
 BEGIN ROLLBACK; THROW 51010,'newref 不是本综合的元素级链接配置或高度不命中',1; END
 
--- 0b) 若 @newref 勾了湍流但该高度没有 TI/TISD：按写者口径关湍流（期望 0/1 行）
+-- 0b) 所有链接配置里“勾了湍流但该高度没有 TI/TISD”的行，按写者口径关湍流
+--     （期望行数 = Step 0 的 missing_turb）
 UPDATE c SET UseTurbulence=0
 FROM dbo.WRAAnalysisClimatologyConfiguration c
-WHERE c.Id=@newref AND c.UseTurbulence=1
+JOIN dbo.WRAAnalysis_ClimatologyConfiguration l
+  ON l.WRAAnalysisClimatologyConfiguration_Id=c.Id
+WHERE l.WRAAnalysis_Id=@wra AND c.UseTurbulence=1
   AND NOT EXISTS (
     SELECT 1 FROM dbo.ClimatologyHeights h
     WHERE h.Climatology_Id=c.Climatology_Id
@@ -466,8 +485,8 @@ WHERE c.Id=@newref AND c.UseTurbulence=1
                    WHERE t.ClimatologyHeight_Id=h.Id)
         OR EXISTS (SELECT 1 FROM dbo.ClimatologyTurbulenceStandardDeviations d
                    WHERE d.ClimatologyHeight_Id=h.Id)));
-IF @@ROWCOUNT NOT IN (0,1)
-  BEGIN ROLLBACK; THROW 51017,'turbulence flag update expected 0/1',1; END
+IF @@ROWCOUNT<>@turb_expected
+  BEGIN ROLLBACK; THROW 51017,'turbulence flag update != Step 0 missing_turb',1; END
 
 -- 1) 参考 -> 元素级配置
 UPDATE dbo.WRAAnalysis SET ReferenceClimatology_Id=@newref WHERE Id=@wra;
@@ -495,26 +514,41 @@ IF @@ROWCOUNT<>@wz_expected
   BEGIN ROLLBACK; THROW 51015,'zone delete != Step 0 count',1; END
 
 COMMIT;
--- 回滚模板（自带 DECLARE；先把上面的备份结果集导入对应的 <备份表>）：
+-- 回滚模板（先把上面的备份结果集导入对应的 <备份表>；变量按 Step 0/备份行数填）：
+-- SET NOCOUNT ON; SET XACT_ABORT ON;
+-- BEGIN TRAN;
 -- DECLARE @wra nvarchar(256)='8891298d-3418-480f-97c0-7841fb547209';
 -- DECLARE @oldref nvarchar(256)='87c02c43-613f-4fc3-9feb-306049e4859a';
 -- DECLARE @newref nvarchar(256)='825BD809-33DB-43DF-9D0A-E803BED9AAE5';
+-- DECLARE @zone_expected   int = 0;  -- <Zone备份表> 行数
+-- DECLARE @weight_expected int = 0;  -- <Weight备份表> 行数
+-- DECLARE @cpm_expected    int = 0;  -- <CPM备份表> 行数
 -- UPDATE dbo.WRAAnalysis SET ReferenceClimatology_Id=@oldref WHERE Id=@wra;
+-- IF @@ROWCOUNT<>1 BEGIN ROLLBACK; THROW 51021,'rollback ref expected 1',1; END
 -- INSERT INTO dbo.WRAAnalysis_ClimatologyConfiguration
 --   (WRAAnalysis_Id, WRAAnalysisClimatologyConfiguration_Id) VALUES (@wra,@oldref);
--- 若 0b 改过 UseTurbulence：按配置行备份值还原
--- UPDATE dbo.WRAAnalysisClimatologyConfiguration SET UseTurbulence=<备份值> WHERE Id=@newref;
+-- IF @@ROWCOUNT<>1 BEGIN ROLLBACK; THROW 51022,'rollback link expected 1',1; END
+-- 若 0b 改过 UseTurbulence：按 <Config备份表> 还原所有链接配置
+-- UPDATE c SET UseTurbulence=b.UseTurbulence
+-- FROM dbo.WRAAnalysisClimatologyConfiguration c
+-- JOIN <Config备份表> b ON b.Id=c.Id
+-- WHERE c.Id IN (SELECT WRAAnalysisClimatologyConfiguration_Id
+--                FROM dbo.WRAAnalysis_ClimatologyConfiguration WHERE WRAAnalysis_Id=@wra);
 -- 若 3b 删过权重区：先 Zone 后 Weight
 -- INSERT INTO dbo.WRAAnalysisWeightingZone (Id, Name, WRAAnalysis_Id)
 -- SELECT Id, Name, WRAAnalysis_Id FROM <Zone备份表>;
+-- IF @@ROWCOUNT<>@zone_expected BEGIN ROLLBACK; THROW 51023,'rollback zone count',1; END
 -- INSERT INTO dbo.WRAAnalysisWeightingZoneClimatologyWeight
 --   (Id, Weight, ClimatologyConfiguration_Id, Zone_Id)
 -- SELECT Id, Weight, ClimatologyConfiguration_Id, Zone_Id FROM <Weight备份表>;
+-- IF @@ROWCOUNT<>@weight_expected BEGIN ROLLBACK; THROW 51024,'rollback weight count',1; END
 -- 若 3a 删过 CPM：在 Zone 恢复之后重插
 -- INSERT INTO dbo.WRAAnalysisComputationPointConfidenceMethod
 --   (Id, ComputationId, IsNearest, Zone_Id, WRAAnalysisElement_Id, IsRadius)
 -- SELECT Id, ComputationId, IsNearest, Zone_Id, WRAAnalysisElement_Id, IsRadius
 -- FROM <CPM备份表>;
+-- IF @@ROWCOUNT<>@cpm_expected BEGIN ROLLBACK; THROW 51025,'rollback cpm count',1; END
+-- COMMIT;
 ```
 
 > 若 0) 硬门失败、但确认 `@newref` 确是本综合的元素级配置、只是**没进链接集合**：
@@ -525,13 +559,30 @@ COMMIT;
 保留权重区的替代（不执行上面的 3a/3b；自带 DECLARE，可单独执行）：
 
 ```sql
+SET NOCOUNT ON; SET XACT_ABORT ON;
+BEGIN TRAN;
 DECLARE @wra    nvarchar(256)='8891298d-3418-480f-97c0-7841fb547209';
 DECLARE @newref nvarchar(256)='825BD809-33DB-43DF-9D0A-E803BED9AAE5';
 DECLARE @oldref nvarchar(256)='87c02c43-613f-4fc3-9feb-306049e4859a';
+-- 只统计指向 @oldref 的权重；Step 0 的 wzw_rows 若还包含指向其他配置的
+-- 权重，会大于本值（两者不可混用）。
+DECLARE @wzw_expected int = (
+  SELECT COUNT(*) FROM dbo.WRAAnalysisWeightingZoneClimatologyWeight w
+  JOIN dbo.WRAAnalysisWeightingZone z ON z.Id=w.Zone_Id
+  WHERE z.WRAAnalysis_Id=@wra
+    AND w.ClimatologyConfiguration_Id=@oldref);
 UPDATE dbo.WRAAnalysisWeightingZoneClimatologyWeight
    SET ClimatologyConfiguration_Id=@newref
  WHERE ClimatologyConfiguration_Id=@oldref
    AND Zone_Id IN (SELECT Id FROM dbo.WRAAnalysisWeightingZone WHERE WRAAnalysis_Id=@wra);
+IF @@ROWCOUNT<>@wzw_expected
+  BEGIN ROLLBACK; THROW 51018,'weight rewire != Step 0 wzw_rows',1; END
+COMMIT;
+-- 回滚（在参考回滚之后执行，把权重指回 @oldref）：
+-- UPDATE dbo.WRAAnalysisWeightingZoneClimatologyWeight
+--    SET ClimatologyConfiguration_Id=@oldref
+--  WHERE ClimatologyConfiguration_Id=@newref
+--    AND Zone_Id IN (SELECT Id FROM dbo.WRAAnalysisWeightingZone WHERE WRAAnalysis_Id=@wra);
 ```
 
 ### 5.3 补 CPM 计算点行（期望 = distinct (元素, ComputationId) 组合数；当前 4）
@@ -581,7 +632,7 @@ COMMIT;
 
 ### 5.4 复核
 
-重跑 §5.1。期望：
+重跑 §5.1（按下文 3a/3b 主路径执行时）。期望：
 
 ```
 links=4  ref_rows=1  ref_elem_rows=1  ref_in_links=1
@@ -592,9 +643,12 @@ wz_rows=0  wzw_rows=0  cpm_zone_rows=0
 `cpm_rows` 不以绝对 4 为判据：该列统计本综合全部 CPM 行。若 Step 0 已有旧 CPM 行，
 应以「执行前后增量 = distinct (元素, ComputationId) 组合数」或 `cfg_without_cpm=0`
 为主判据。`cfg_without_cpm=0` 仅在执行 §5.3 后成立；`missing_turb=0` 依赖 §5.2 的
-0b 条件更新（若 140m 无 TI/TISD 且原 `UseTurbulence=1`，0b 会置 0）。
+0b 条件更新（对所有链接配置中“勾了湍流但该高度无 TI/TISD”的行置 0，期望行数 =
+Step 0 的 `missing_turb`）。
 
-> 若选择保留权重区（§5.2 的替代语句），`wz_rows` 期望 1；其余不变。
+> 若选择保留权重区（§5.2 的替代语句），`wz_rows`/`wzw_rows`/`cpm_zone_rows`
+> 按 Step 0 实测（通常 1/1；若 `cpm_zone_rows>0` 且未执行 3a，则仍 >0），不是 0。
+> 若走了“newref 未进链接集合”的补链接 workaround，`links` 为 5（不是 4）。
 
 `largepark_rows` 真库为 1；本测试若为 0，先记录，不作为本轮 NRE 的阻塞项。
 
