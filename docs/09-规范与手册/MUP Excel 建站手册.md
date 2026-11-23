@@ -328,8 +328,10 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 `--stack`（在既有行之外叠加一层）互斥，请二选一」）。
 
 **验证状态（必读）**：现网零多层金样（2 行 orography / 2 行 roughness，`FileOrderIndex`
-全 0）⇒「实测在上 / 在线在下」的**顺序语义属 inference，未经 MUP GUI 验收**。
-写进库不报错**不等于** MUP 计算时按这个顺序取数——它只保证 `FileOrderIndex` 落库。
+全 0）。2026-11-23 对 MUP 1.10.1 程序集反编译（`AddDatasInternal` / `ComputeRoughness` /
+`ReturnElevation`）确认：`FileOrderIndex` **升序**消费，多层时较小值先被 `IsInside` 命中，
+即计算优先级更高、覆盖层在上——与上文「实测在上=较小值」一致。这仍是**程序集证据，
+未经 MUP GUI 人工验收**；写进库不报错只保证 `FileOrderIndex` 落库。
 
 **失败语义**：
 
