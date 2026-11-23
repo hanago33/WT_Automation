@@ -547,6 +547,26 @@ class TestTerrainAdoptVaultFile(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(rel, ADOPT_REL)
 
+    def test_rel_accepts_vault_root_with_different_case(self):
+        """P2-14：vault 根大小写不同也能解析（Windows 路径大小写不敏感）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, target = self._make_vault(tmp)
+            upper = Path(str(vault).replace("vault", "VAULT"))
+            rel, err = t._adopt_vault_rel(target, upper)
+            self.assertIsNone(err, getattr(err, "message", ""))
+            self.assertEqual(rel, ADOPT_REL)
+
+    def test_rel_rejects_dotdot_traversal(self):
+        """P2-14：`..` 穿越到 vault 外 → 越界拒绝（resolve 后比较）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, _target = self._make_vault(tmp)
+            outside = Path(tmp) / "outside.tif"
+            _write_tif(outside, width=4, height=4)
+            sneaky = vault / "DATAFILES" / ".." / ".." / "outside.tif"
+            rel, err = t._adopt_vault_rel(sneaky, vault)
+            self.assertIsNone(rel)
+            self.assertEqual(err.code, t.ImportCode.DB_GUARD)
+
     def test_rel_rejects_path_outside_vault(self):
         """越界拒绝：resolve 后不在 --vault-root 内的文件一律不收养（DB_GUARD）。"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -656,6 +676,64 @@ class TestTerrainAdoptVaultFile(unittest.TestCase):
                         vault_root=vault, out_dir=Path(tmp) / "out", adopt=True)
             self.assertFalse(res.ok)
             self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+
+    @mock.patch.object(t.mw, "copy_vault_guard", return_value=None)
+    @mock.patch.object(t.mw, "_pick_owner", return_value=("owner-1", ""))
+    @mock.patch.object(t.mw, "_query_rows", side_effect=_adopt_fake_db)
+    def test_run_adopt_nested_subdir_warns_flat_parse(self, query, owner, guard):
+        """P1-3：保留子目录 → warnings 里明确「扁平口径、未经 GUI 验收」。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, target = self._make_vault(tmp)
+            spec = t.TerrainSpec(terrain_name="TILE_A")
+            res = t.run(spec, target, self.DB, apply=False,
+                        vault_root=vault, out_dir=Path(tmp) / "out", adopt=True)
+            self.assertTrue(res.ok, res.message)
+            messages = [w.get("message", "") for w in (res.data.get("warnings") or [])]
+            self.assertTrue(any("扁平口径" in m and "子目录" in m for m in messages),
+                            messages)
+
+    @mock.patch.object(t.mw, "copy_vault_guard", return_value=None)
+    @mock.patch.object(t.mw, "_pick_owner", return_value=("owner-1", ""))
+    @mock.patch.object(t.mw, "_query_rows", side_effect=_adopt_fake_db)
+    def test_run_adopt_flat_file_has_no_nested_warning(self, query, owner, guard):
+        r"""平坦落点（DATAFILES\OROGRAPHY\x.tif）不触发嵌套告警。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            target = vault / "DATAFILES" / "OROGRAPHY" / "tile_flat.tif"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _write_tif(target, width=4, height=4)
+            spec = t.TerrainSpec(terrain_name="TILE_FLAT")
+            res = t.run(spec, target, self.DB, apply=False,
+                        vault_root=vault, out_dir=Path(tmp) / "out", adopt=True)
+            self.assertTrue(res.ok, res.message)
+            messages = [w.get("message", "") for w in (res.data.get("warnings") or [])]
+            self.assertFalse(any("子目录" in m for m in messages), messages)
+
+    def test_apply_verify_failure_rolls_back_db_rows_only(self):
+        """P2-14：写后校验失败 → 只回滚库行，原文件字节不变、不复制、不写 journal。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, target = self._make_vault(tmp)
+            before = target.read_bytes()
+            plan = self._plan(target)
+            failed = t.mw.ImportResult(False, t.ImportCode.VERIFY, "写后校验：行数不符")
+            with mock.patch.object(t.shutil, "copyfile",
+                                   side_effect=AssertionError("收养模式不得复制文件")), \
+                    mock.patch.object(t.mup_file_journal, "as_journal",
+                                      side_effect=AssertionError("收养模式不得写 journal")), \
+                    mock.patch.object(t.mw, "_run_sql", return_value=(True, "", "")), \
+                    mock.patch.object(t, "_verify", return_value=failed), \
+                    mock.patch.object(t.mw, "_rollback_db",
+                                      return_value={"executed": True, "ok": True,
+                                                    "stdout": "", "stderr": "",
+                                                    "skipped": ""}) as rollback:
+                res = t.apply_plan(self.DB, plan, vault)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, t.ImportCode.VERIFY)
+            self.assertEqual(rollback.call_count, 1)
+            self.assertTrue(res.data["db_rollback"]["ok"])
+            self.assertIn("不删原文件", res.data["file_journal"]["skipped"])
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_bytes(), before)
 
     def test_cli_adopt_wiring_and_guards(self):
         """CLI：--adopt-vault-file 走收养分支（无 journal），且与 --tif/无 vault-root 互斥。"""

@@ -828,6 +828,27 @@ def _same_name_conflicts(db: str, spec: TerrainSpec, display_name: str,
     return issues
 
 
+def _adopt_rel_warnings(rel: Optional[str]) -> list[str]:
+    r"""收养模式的落点告警（P1-3）：不在 DATAFILES\OROGRAPHY 下 / 嵌套子目录。
+
+    MUP 的 `MTDPath.OrographyFile` 是「目录+文件名」的扁平口径（IL 证据），
+    嵌套路径的解析口径**未经 MUP GUI 验收**。这里不拦登记（adopt 保留文件原位置），
+    但必须把「可能解析不到」这件事写进 warnings，别让用户以为错落点没问题。
+    """
+    if not rel:
+        return []
+    text = str(rel).replace("/", PATH_SEP)
+    prefix = OROGRAPHY_REL + PATH_SEP
+    if not text.lower().startswith(prefix.lower()):
+        return ["采用文件不在 %s 下（当前 %s）：MUP 自身的地形解析路径只覆盖该目录，"
+                "请确认这是地形分幅" % (OROGRAPHY_REL, text)]
+    rest = text[len(prefix):]
+    if PATH_SEP in rest:
+        return ["采用文件保留了子目录（当前 %s）：MUP 自身解析路径是扁平口径，"
+                "保留子目录未经 MUP GUI 验收，建议放到平坦目录或验收后再用" % text]
+    return []
+
+
 def _adopt_vault_rel(src: Path, vault_root: Path) -> tuple[Optional[str], Optional[mw.ImportResult]]:
     """收养模式：算出源文件在 vault 里的相对路径（含子目录），并做存在性/越界把关。
 
@@ -2225,6 +2246,8 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
             err_data["vault"] = vault_note
             return mw.ImportResult(False, adopt_err.code, adopt_err.message,
                                    data=err_data, issues=adopt_err.issues)
+        # P1-3：不在 OROGRAPHY 下 / 嵌套子目录一律告警（不拦），挂进 adopt_warnings。
+        adopt_warnings.extend(_adopt_rel_warnings(adopt_rel))
 
     work = Path(out_dir or (Path.cwd() / "terrain_import_out"))
     work.mkdir(parents=True, exist_ok=True)

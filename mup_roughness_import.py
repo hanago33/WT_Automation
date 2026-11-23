@@ -670,6 +670,8 @@ def build_plan(spec: RoughnessSpec, db: str) -> ImportResult:
     # 无对照表（RoughValue/CanopyHeight）→ 基础类型 MTDSiteRoughnessData；
     # 有对照表 → MTDSiteRoughnessDataWithDatabase。程序集 `ApplyToModel`
     # 在设置/清空 CorrespondenceFile 时正是这两种模型互相升降。
+    # P1-2（只加注，不改行为）：文件型粗糙度基类行 `MTDSiteRoughnessData` 与
+    # Density/ValueInformation 的组合为 IL 推断，生产库零金样，未经 MUP GUI 验收。
     env_discriminator = (DISC_ENV_ROUGHNESS_DB if file_row.get("id") else DISC_ENV_ROUGHNESS)
     expected_rows = (len(existing) + 1) if spec.stack else 1
 
@@ -1264,10 +1266,17 @@ def build_adopt_plan(spec: RegisterSpec, db: str, vault_root: Path,
     # 采用模式：MUP 自身的粗糙度解析路径只覆盖 DATAFILES\ROUGHNESS
     # （MTDPath.RoughnessFolder）；登记到别处仍可写，但不告警就等于放任错登记。
     warnings: list[str] = []
-    if not rel.startswith(ROUGHNESS_REL + "\\"):
+    prefix = ROUGHNESS_REL + "\\"
+    if not rel.lower().startswith(prefix.lower()):
         warnings.append(
             f"采用文件不在 {ROUGHNESS_REL} 下（当前 {rel}）："
             "MUP 自身的粗糙度解析路径只覆盖该目录，请确认这是粗糙度分幅")
+    elif "\\" in rel[len(prefix):]:
+        # P1-3：MTDPath.RoughnessFile 是「目录+文件名」的扁平口径（IL 证据）；
+        # 保留子目录后 MUP 如何解析**未经 GUI 验收**，登记仍可写，但必须告警。
+        warnings.append(
+            f"采用文件保留了子目录（当前 {rel}）：MUP 自身解析路径是扁平口径，"
+            "保留子目录未经 MUP GUI 验收，建议放到平坦目录或验收后再用")
     data = dict(planned.data)
     if warnings:
         data["warnings"] = warnings
@@ -1688,11 +1697,21 @@ def run_adopt(spec: RegisterSpec, db: str, apply: bool = False,
     vault_note = {"write_root": str(write_root),
                   "production_root": str(prod_root) if prod_root else None}
 
+    # P2-12：与地形 adopt 对齐——「副本库不得把文件复制进生产 vault」守卫在这里
+    # 没有适用对象（本模式一个字节都不写 vault），故降级为告警并在 payload 留痕；
+    # 复制/登记模式（run_register）仍硬拒。
+    adopt_warnings: list[str] = []
+    refused = mw.copy_vault_guard(db, write_root, prod_root)
+    if refused is not None:
+        adopt_warnings.append(
+            "收养模式不写 vault 文件（只读登记）；vault 复制守卫提示："
+            + refused.message)
+
     planned = build_adopt_plan(spec, db, write_root)
     if not planned.ok:
         return planned
     plan: RegisterPlan = planned.data["plan_obj"]
-    warnings = planned.data.get("warnings") or []
+    warnings = list(planned.data.get("warnings") or []) + adopt_warnings
 
     (work / "plan.json").write_text(json.dumps({
         "spec": {k: str(v) for k, v in spec.__dict__.items()},
