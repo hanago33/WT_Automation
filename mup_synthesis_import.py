@@ -113,10 +113,18 @@ clone 路径与 seed 路径**同构**，19 张一致）：
     SetElement(element, computationId)/GetElementComputationPoint CIL）；风机 11 点
     （轮毂+VertProfiles 20..200@20 十档）、塔 1 点；同一物理元素跨综合复用同一 ComputationId
     （综合1/3 逐点相等已实证）。克隆源快照原样携带，故无需重算。
-  · WRAWTType 是分析侧机型快照。快照行 WRAAnalysis_Id 绑定拥有者综合（综合1~4 各自
-    1 行），跨综合引用是克隆路径的产物；表单直建（--seed）按综合5 的真实 GUI 形状自建
-    1 行/机型，并同事务深拷贝机型的 Certification/Design/PowerCurves/ThrustCurves 子树
-    （综合5 的这 4 个引用都指向它自己那份拷贝，不是库内共享行）。
+  · WRAWTType 是分析侧机型快照。快照行 WRAAnalysis_Id 绑定拥有者综合；生产金样
+    综合1/3 各有 **2 行**：1 行被 144 个风机元素引用、1 行只被绘图元素引用（两行可指向
+    同一库机型，但 WRAWTType.Id 不同；程序集工厂 CreateFromSelectedWttParameters 每次
+    从库机型深拷贝）。综合2/4 没有绘图元素。跨综合引用是克隆路径的产物；表单直建
+    （--seed）按综合5 的真实 GUI 形状每机型自建 1 行 + 每个绘图元素各 1 行独立快照，
+    并同事务深拷贝机型的 Certification/Design/PowerCurves/ThrustCurves 子树。
+  · 绘图默认机型（2026-11-24）：`--mapping-type <绘图元素 label|Id>=<机型 名|Id>`
+    （仅 seed，可重复）为每个绘图元素（MTDElementMapping）建独立 WRAWTType 快照并挂到
+    WRAAnalysisElements.WindTurbineType_Id（此列过去被写成 NULL，与 GUI 金样不符）。
+    单机型配置（风机元素机型 ∪ 显式绘图机型恰 1 个）自动挂唯一机型；多机型配置必须
+    给全，否则 fail-closed 并列出未指定的绘图元素。`Wake_MappingComputation=1` 而配置
+    没有绘图元素 = 绘图计算无输入，seed 报 PRECONDITION；克隆源同形状报 INPUT。
   · 多机型 seed（P1-2，2026-11-12）：`--element-type <风机元素 label|Id>=<机型 名|Id>`
     可重复，按元素指定机型；每个不同 WTG 各建一套 WRAWTType 子树，风机元素按映射挂
     WindTurbineType_Id。未映射的风机元素即 fail-closed 并列出元素名；与
@@ -1457,7 +1465,9 @@ class SynthesisSpec:
                  weighting_zone_weights: Optional[list[str] | dict[str, Any]] = None,
                  weighting_zone_elements: Optional[list[str]] = None,
                  # P2-7 继续有效：新参数仍追加在签名末尾（本次 --allow-no-cfd-result）。
-                 allow_no_cfd_result: bool = False) -> None:
+                 allow_no_cfd_result: bool = False,
+                 # P2-7（2026-11-24）：--mapping-type（仅 seed），<绘图元素>=<机型>。
+                 mapping_type: Optional[list[str]] = None) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -1562,6 +1572,12 @@ class SynthesisSpec:
         # --allow-no-cfd-result：刻意建空综合做占位时的显式逃生口。只跳过「至少一个
         # 完整结果」这条判定；探针读不到（DB_GUARD/unknown）依旧 fail-closed。
         self.allow_no_cfd_result = bool(allow_no_cfd_result)
+        # --mapping-type（仅 seed，可重复）：<绘图元素 label|Id>=<机型 名|Id>。
+        # 每个绘图元素（MTDElementMapping）在本综合内建一套**独立**的 WRAWTType 快照，
+        # 并挂为该绘图的默认机型（生产金样 综合1/3 形状）。未给时只有单机型配置才
+        # 自动挂唯一机型；多机型未指定即 fail-closed（不猜）。
+        self.mapping_type: list[str] = [str(x) for x in (mapping_type or [])]
+        self.mapping_type_map: dict[str, str] = {}
 
     @staticmethod
     def _parse_seed_pairs(items: list[str], flag: str,
@@ -1657,6 +1673,7 @@ class SynthesisSpec:
                      ("extreme_wind_reference", self.extreme_wind_reference),
                      ("wind_turbine_type", self.wind_turbine_type),
                      ("element_type", self.element_type),
+                     ("mapping_type", self.mapping_type),
                      ("element_climatology", self.element_climatology),
                      ("element_height", self.element_height),
                      ("element_use_turbulence", self.element_use_turbulence),
@@ -1699,6 +1716,30 @@ class SynthesisSpec:
                         f"--element-type 重复指定同一元素 {elem_sel}（不允许后写覆盖先写）"))
                     continue
                 self.element_type_map[elem_sel] = wt_sel
+
+        # --mapping-type（仅 seed）：<绘图元素 label|Id>=<机型 名|Id>。
+        # 绘图元素是否存在、两个选择器是否指向同一绘图要等 build 阶段才知道；这里只做
+        # 格式/重复校验。可与 --element-type/--wind-turbine-type 同时出现：映射的是
+        # 绘图默认机型，与风机元素机型是两套快照（生产金样 1:1）。
+        self.mapping_type_map = {}
+        if self.mapping_type:
+            for item in self.mapping_type:
+                if "=" not in item:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT, f"--mapping-type 格式错误（必须为 绘图=机型）: {item}"))
+                    continue
+                map_sel, _, wt_sel = item.partition("=")
+                map_sel, wt_sel = map_sel.strip(), wt_sel.strip()
+                if not map_sel or not wt_sel:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT, f"--mapping-type 两侧都不能为空: {item}"))
+                    continue
+                if map_sel in self.mapping_type_map:
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT,
+                        f"--mapping-type 重复指定同一绘图元素 {map_sel}（不允许后写覆盖先写）"))
+                    continue
+                self.mapping_type_map[map_sel] = wt_sel
 
         # --element-climatology / --element-height / --element-use-turbulence /
         # --temporal-element（P1-3 seed 侧，仅 --seed）：格式、重复、取值合法性在这里
@@ -1933,7 +1974,13 @@ class WritePlan:
     climatology_rows: list = field(default_factory=list)
     # 风机元素 → 本综合自己的 WRAWTType 新 Id（写后逐元素回读比对，抓「全挂第一个」）。
     wt_type_map: dict = field(default_factory=dict)
+    # 绘图元素 → 本综合自己的 WRAWTType 新 Id（绘图默认机型）。seed 每个绘图元素建一套
+    # 独立快照；克隆路径保持空（源形状原样复制）。写后逐元素回读比对。
+    mapping_type_map: dict = field(default_factory=dict)
+    # 绘图元素 → 机型库 Id（报告/诊断用；不参与写后映射比对）。
+    mapping_type_library_map: dict = field(default_factory=dict)
     # seed 多机型（P1-2）：(新 WRAWTType Id, 机型库 Id) 成对，供写后校验逐机型比子树。
+    # 2026-11-24 起覆盖全部快照槽位（风机元素每机型一套 + 每个绘图元素一套）。
     wt_type_pairs: list = field(default_factory=list)
     # P1-4：单组信任系数/权重区（空闲态 = 空串/空集合，既有计划形态不变）。
     weighting_zone_id: str = ""
@@ -2764,6 +2811,31 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     guard = _guard_parameter_semantics(params_lit, "克隆源 WRAAnalysisParameters")
     if guard:
         return guard
+    # 绘图默认机型一致性（2026-11-24）：克隆只复制源形状，源绘图元素为空/机型为空时
+    # 开关=1 就是自相矛盾，复制过去只会得到没有输入的绘图计算（fail-closed）。
+    src_mapping_rows = [r for r in elements_rows
+                        if (r[1] or "").strip() == "MTDWRAAnalysisMappingConfiguration"]
+    null_mapping_rows = [r for r in src_mapping_rows
+                         if not r[3] or r[3].strip().upper() == "NULL"]
+    effective_wake_mapping = _int_token(params_lit.get("Wake_MappingComputation"))
+    if effective_wake_mapping == 1 and not src_mapping_rows:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"克隆源 {source['name']} 的绘图计算开关 Wake_MappingComputation=1，"
+            "但元素快照里没有绘图元素（MTDWRAAnalysisMappingConfiguration）："
+            "绘图计算没有输入，克隆会复制坏形状（fail-closed，未写库）")
+    if effective_wake_mapping == 1 and null_mapping_rows:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            f"克隆源 {source['name']} 有 {len(null_mapping_rows)} 个绘图元素没有默认机型"
+            "（WindTurbineType_Id 为空）且绘图计算开关=1：克隆会复制坏形状。"
+            "请先用 --seed 重建或在 GUI 设置绘图默认机型（fail-closed，未写库）")
+    if null_mapping_rows:
+        warnings.append({"message":
+                         f"克隆源 {source['name']} 的 {len(null_mapping_rows)} 个绘图元素"
+                         "没有默认机型（WindTurbineType_Id 为空），克隆原样保留。"
+                         "GUI 金样（综合1/3）的绘图元素都有默认机型；如需修复请用 --seed "
+                         "重建或在 GUI 设置"})
     effective_parallel_core = _int_token(params_lit["Global_ParallelCore"])
     effective_compute_iec = _int_token(params_lit["Global_ComputeIec"])
     compute_extreme_wind = _extreme_wind_enabled(
@@ -3357,6 +3429,94 @@ def _resolve_seed_element_types(db: str, turbine_elements: list[dict],
     return wt_by_element, list(wts.values())
 
 
+def _resolve_seed_mapping_types(db: str, mapping_elements: list[dict],
+                                mapping: dict[str, str],
+                                wts: list[dict]) -> tuple[dict[str, str], dict[str, dict], list[dict]]:
+    """--mapping-type：把「绘图元素 → 绘图默认机型」解析成库内机型（fail-closed）。
+
+    返回 (绘图 element_id → 机型库 Id, 机型库 Id → 机型描述, warnings)。
+    生产金样（综合1/3）：每张综合 2 行 WRAWTType —— 1 行给风机元素、1 行只给绘图；
+    两行可指向同一库机型。故绘图机型不复用元素快照，由调用方按槽位各建独立快照。
+
+    规则（不猜）：
+      · 显式选择器按绘图元素 label/Id 解析；未知/同一绘图被指定两次 → LookupError；
+      · 给了映射但配置没有绘图元素 → LookupError；
+      · 未被显式覆盖的绘图：仅当「风机元素机型集合 ∪ 显式绘图机型集合」恰 1 个时
+        自动挂它（单机型配置常用路径），否则 fail-closed 并列出待指定的绘图元素；
+      · 显式绘图机型不在风机元素集合内 → 不拒绝，记 warning（可能刻意如此）。
+    """
+    if not mapping_elements:
+        if mapping:
+            raise LookupError(
+                "--mapping-type 给了映射，但所选配置没有绘图元素（MTDElementMapping）；"
+                "去掉该参数或换含绘图的配置（fail-closed）")
+        return {}, {}, []
+
+    by_selector: dict[str, dict] = {}
+    for e in mapping_elements:
+        by_selector.setdefault(e["label"], e)
+        by_selector.setdefault(e["element_id"], e)
+
+    wt_cache: dict[str, dict] = {}
+    libs: dict[str, dict] = {}
+    chosen: dict[str, str] = {}
+    unknown: list[str] = []
+    duplicates: list[str] = []
+    for elem_sel, wt_sel in mapping.items():
+        elem = by_selector.get(elem_sel)
+        if elem is None:
+            unknown.append(elem_sel)
+            continue
+        if elem["element_id"] in chosen:
+            duplicates.append(elem_sel)
+            continue
+        resolved = wt_cache.get(wt_sel)
+        if resolved is None:
+            resolved = _seed_wt_type(db, wt_sel)
+            wt_cache[wt_sel] = resolved
+        libs.setdefault(resolved["id"], resolved)
+        chosen[elem["element_id"]] = resolved["id"]
+
+    if unknown:
+        names = ", ".join(f"{e['label']}({e['element_id']})" for e in mapping_elements)
+        raise LookupError(
+            f"--mapping-type 里的 {', '.join(unknown)} 不是本配置的绘图元素；可用: {names}")
+    if duplicates:
+        raise LookupError(
+            f"--mapping-type 里同一绘图元素被指定了多次: {', '.join(duplicates)}（fail-closed）")
+
+    element_libs = {wt["id"] for wt in wts}
+    union = element_libs | set(libs)
+    missing = [e for e in mapping_elements if e["element_id"] not in chosen]
+    if missing:
+        if len(union) != 1:
+            names = ", ".join(f"{e['label']}({e['element_id']})" for e in missing)
+            avail = ", ".join(f"{w['name']}({w['id']})" for w in wts)
+            raise LookupError(
+                f"配置有 {len(mapping_elements)} 个绘图元素，本综合用了 {len(union)} 个机型，"
+                f"--mapping-type 未指定: {names}；风机元素机型: {avail}。"
+                "请用 --mapping-type <绘图>=<机型> 逐个指定"
+                "（Excel mapping-types / Launcher 高级映射；不猜默认机型，fail-closed）")
+        only = next(iter(union))
+        if only in libs:
+            auto_wt = libs[only]
+        else:
+            auto_wt = next(w for w in wts if w["id"] == only)
+            libs[only] = auto_wt
+        for e in missing:
+            chosen[e["element_id"]] = only
+
+    warnings: list[dict] = []
+    for e in mapping_elements:
+        lib = chosen[e["element_id"]]
+        if lib not in element_libs:
+            wt = libs[lib]
+            warnings.append({"message":
+                             f"绘图 {e['label']} 的默认机型 {wt['name']}({lib}) "
+                             "没有被任何风机元素使用，请确认这是有意的"})
+    return chosen, libs, warnings
+
+
 def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                      case_id: str, case_name: str, config_id: str, config_name: str,
                      config_size: int) -> mw.ImportResult:
@@ -3693,6 +3853,19 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                              f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 "
                              f"{WRA_WT_VERSION_FALLBACK}"})
 
+    # 6b) 绘图默认机型：生产金样 综合1/3 的每个绘图元素都挂本综合独立的 WRAWTType
+    #     快照（即使与风机元素同一库机型，也是两行）。单机型配置未显式给映射时自动
+    #     挂唯一机型；多机型未给全即 fail-closed（不猜）。
+    mapping_by_element, mapping_libs, mapping_warnings = _resolve_seed_mapping_types(
+        db, mapping_elements, spec.mapping_type_map, wts)
+    warnings.extend(mapping_warnings)
+    element_wt_ids = {w["id"] for w in wts}
+    for lib_id, wt in mapping_libs.items():
+        if lib_id not in element_wt_ids and wt["version_source"] == "fallback":
+            warnings.append({"message":
+                             f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 "
+                             f"{WRA_WT_VERSION_FALLBACK}"})
+
     # 7) 同名/同序号冲突（与克隆路径同口径）
     new_number = max([a["number"] for a in analyses] + [0]) + 1
     new_name = spec.name or f"综合{new_number}"
@@ -3713,11 +3886,20 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     cc_id = ref_row["cc_id"]
     param_id = str(uuid.uuid4())
     lp_id = str(uuid.uuid4())
-    wt_type_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
-    wt_cert_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
-    wt_design_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
-    wt_power_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
-    wt_thrust_ids = {wt["id"]: str(uuid.uuid4()) for wt in wts}
+    # 快照槽位：每个不同机型库 Id 一个「元素槽位」；每个绘图元素再各一个「绘图槽位」
+    # （即使机型库 Id 相同也独立一套，复刻生产金样 1:1）。
+    snapshot_slots: list[dict] = (
+        [{"key": "element:" + wt["id"], "library": wt, "role": "element"}
+         for wt in wts]
+        + [{"key": "mapping:" + e["element_id"],
+            "library": mapping_libs[mapping_by_element[e["element_id"]]],
+            "role": "mapping"}
+           for e in mapping_elements])
+    wt_type_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
+    wt_cert_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
+    wt_design_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
+    wt_power_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
+    wt_thrust_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
     new_element_ids = {e["element_id"]: str(uuid.uuid4()) for e in elements}
     surface_ids = [str(uuid.uuid4()) for _ in mapping_elements]
     surface_of = {e["element_id"]: sid for e, sid in zip(mapping_elements, surface_ids)}
@@ -3802,6 +3984,17 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     guard = _guard_parameter_semantics(param_lit, "本综合参数（dbo.Parameters 默认键 + 表单旗）")
     if guard:
         return guard
+    # 9b) 绘图计算开关必须有输入：开关=1 而配置没有绘图元素 = 绘图计算无输入，
+    #     MUP 侧行为未定义（生产金样 综合1/3 的开关=0、但绘图默认机型仍非空）。
+    effective_wake_mapping = _int_token(param_lit.get("Wake_MappingComputation"))
+    if effective_wake_mapping == 1 and not mapping_elements:
+        origin = ("--wake-mapping-computation 1"
+                  if spec.wake_mapping_computation == 1 else
+                  "dbo.Parameters 默认键 WRAAnalysisWakeParameters_MappingComputation=1")
+        raise PreconditionError(
+            f"配置 {config_name} 没有绘图元素（MTDElementMapping），但绘图计算开关=1"
+            f"（来源: {origin}）：绘图计算没有输入。请改用含绘图元素的配置，或显式 "
+            "--wake-mapping-computation 0（fail-closed，未写库）")
     effective_parallel_core = _int_token(param_lit["Global_ParallelCore"])
     effective_compute_iec = _int_token(param_lit["Global_ComputeIec"])
     seed_compute_extreme_wind = _extreme_wind_enabled(
@@ -3884,14 +4077,16 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         "Computation_Duration": "NULL", "ErrorCode": "NULL",
         "WRAnalysis_Id": a_lit,
     }))
-    # 机型子树：每个不同机型一套「认证/设计/两条曲线集与曲线」，全部落自己的 Id
-    # （综合5 的真实 GUI 形状；P1-2 多机型时每个 WTG 各一套）。
-    for wt in wts:
+    # 机型子树：每个快照槽位一套「认证/设计/两条曲线集与曲线」，全部落自己的 Id
+    # （综合5 的真实 GUI 形状；P1-2 多机型时每个 WTG 各一套；绘图元素各一套独立快照）。
+    for slot in snapshot_slots:
+        wt = slot["library"]
+        key = slot["key"]
         lib_id = wt["id"]
-        new_cert_id = wt_cert_ids[lib_id]
-        new_design_id = wt_design_ids[lib_id]
-        new_power_id = wt_power_ids[lib_id]
-        new_thrust_id = wt_thrust_ids[lib_id]
+        new_cert_id = wt_cert_ids[key]
+        new_design_id = wt_design_ids[key]
+        new_power_id = wt_power_ids[key]
+        new_thrust_id = wt_thrust_ids[key]
         stmts.append(_copy_wt_row("WTTypeCertification", new_cert_id, wt["cert"]))
         stmts.append(_copy_wt_row("WTTypeDesign", new_design_id, wt["design"]))
         stmts.append(_copy_wt_row("WTTypeCurveCollection", new_power_id, wt["power"]))
@@ -3899,7 +4094,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         stmts.append(_copy_wt_row("WTTypeCurveCollection", new_thrust_id, wt["thrust"]))
         stmts.append(_copy_curves(new_thrust_id, wt["thrust"]))
         stmts.append(_insert("WRAWTType", {
-            "Id": _lit(wt_type_ids[lib_id]), "IsRews": _num(0),
+            "Id": _lit(wt_type_ids[key]), "IsRews": _num(0),
             "Version": _sql_text(wt["version"]),
             "Name": _sql_text(wt["name"]), "WindTurbineTypeId": _lit(lib_id),
             "Certification_Id": _lit(new_cert_id), "Design_Id": _lit(new_design_id),
@@ -3910,10 +4105,13 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         stmts.append(_insert("WRAAnalysisComputationPointConfidenceMethod", {
             "Id": _lit(sid), "ComputationId": _num(0), "IsNearest": _num(0),
             "Zone_Id": "NULL", "WRAAnalysisElement_Id": "NULL", "IsRadius": _num(0)}))
-    # 元素快照（判别映射：风机/塔/绘图）；风机元素按 --element-type 映射挂各自机型快照
+    # 元素快照（判别映射：风机/塔/绘图）；风机元素按 --element-type 映射挂各自机型快照，
+    # 绘图元素挂自己的独立快照（绘图默认机型），测风塔保持 NULL。
     for e in elements:
         if e["discriminator"] == "MTDElementWindTurbine":
-            wt_type_lit = _lit(wt_type_ids[wt_by_element[e["element_id"]]])
+            wt_type_lit = _lit(wt_type_ids["element:" + wt_by_element[e["element_id"]]])
+        elif e["discriminator"] == "MTDElementMapping":
+            wt_type_lit = _lit(wt_type_ids["mapping:" + e["element_id"]])
         else:
             wt_type_lit = "NULL"
         stmts.append(_insert("WRAAnalysisElements", {
@@ -4099,6 +4297,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         weibull_method_points=3 if spec.weibull_method_points is None else spec.weibull_method_points,
         param=spec.param,
         element_type=list(spec.element_type),
+        mapping_type=list(spec.mapping_type),
         extreme_wind_ignore_dirs=list(spec.extreme_wind_ignore_dirs),
         weighting_zone_name=spec.weighting_zone_name,
         weighting_zone_weights=dict(spec.weighting_zone_weights),
@@ -4109,6 +4308,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     plan_spec.extreme_wind_ignore_dirs = list(spec.extreme_wind_ignore_dirs)
     # P2-2：元素→机型映射冻结在 plan 上（下游从 plan 读，不解析 SQL）。
     plan_spec.element_type_map = dict(spec.element_type_map)
+    plan_spec.mapping_type_map = dict(spec.mapping_type_map)
     plan_spec.weighting_zone_weights = dict(spec.weighting_zone_weights)
     plan_spec.weighting_zone_elements = list(spec.weighting_zone_elements)
 
@@ -4138,9 +4338,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         mode="seed", key_source_name=key_src["name"], key_source_id=key_src["id"],
         pcm_key_map=pcm_key_map,
         surface_zone_ids=list(surface_ids), surface_count=len(surface_ids),
-        wt_type_id=wt_type_ids[wts[0]["id"]], wt_type_count=len(wts),
+        wt_type_id=wt_type_ids["element:" + wts[0]["id"]],
+        wt_type_count=len(snapshot_slots),
         wt_type_library_id=wts[0]["id"],
-        wt_type_pairs=[(wt_type_ids[wt["id"]], wt["id"]) for wt in wts],
+        wt_type_pairs=[(wt_type_ids[s["key"]], s["library"]["id"])
+                       for s in snapshot_slots],
         reference_element_id=ref_element["element_id"],
         reference_element_label=ref_element["label"],
         extreme_wind_reference_element_id=(ewr_row["element_id"]
@@ -4154,7 +4356,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         temporal_config_ids=[r["cc_id"] for r in temporal_rows],
         temporal_element_ids=[r["element_id"] for r in temporal_rows],
         extreme_wind_ignore_cfd_ids=list(ignored_cfd_ids),
-        wt_type_map={eid: wt_type_ids[lib] for eid, lib in wt_by_element.items()},
+        wt_type_map={eid: wt_type_ids["element:" + lib]
+                     for eid, lib in wt_by_element.items()},
+        mapping_type_map={eid: wt_type_ids["mapping:" + eid]
+                          for eid in mapping_by_element},
+        mapping_type_library_map=dict(mapping_by_element),
         weighting_zone_id=(zone or {}).get("zone_id", ""),
         weighting_zone_name=(zone or {}).get("name") or "",
         weighting_zone_name_literal=(zone or {}).get("name_literal", ""),
@@ -4779,6 +4985,21 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
                 "AND (WindTurbineType_Id IS NULL OR WindTurbineType_Id NOT IN "
                 f"(SELECT Id FROM dbo.WRAWTType WHERE WRAAnalysis_Id={a}));"))[0][0]) == 0
 
+        # 每个绘图元素必须挂在**计划冻结的**那个独立快照上，且不能回退成 NULL
+        # （生产金样 综合1/3：绘图默认机型非空；surface_count = 绘图元素数）。
+        expected_mapping = dict(getattr(plan, "mapping_type_map", {}) or {})
+        if expected_mapping or plan.surface_count:
+            got_mapping = {r[0]: r[1] for r in _rows(db, (
+                "SELECT e.Element_Id, "
+                "ISNULL(CONVERT(nvarchar(64), e.WindTurbineType_Id), N'NULL') "
+                "FROM dbo.WRAAnalysisElements e "
+                f"WHERE e.WRAAnalysis_Id={a} AND "
+                "e.Discriminator=N'MTDWRAAnalysisMappingConfiguration';"))}
+            checks["elements_mapping_map"] = (
+                bool(expected_mapping)
+                and len(got_mapping) == plan.surface_count
+                and got_mapping == expected_mapping)
+
         # 表面区行：全零、Element_Id 为空
         sp = _rows(db, (
             "SELECT COUNT(*), ISNULL(SUM(ComputationId),0),"
@@ -5005,6 +5226,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="--seed 可选（可重复）：按风机元素指定机型 "
                         "<风机元素 label|Id>=<机型 名|Id>；与 --wind-turbine-type 互斥。"
                         "每个风机元素都必须映射到机型（未映射即 fail-closed）")
+    p.add_argument("--mapping-type", action="append", default=None, metavar="MAPPING=WTG",
+                   help="--seed 可选（可重复）：按绘图元素指定默认机型 "
+                        "<绘图元素 label|Id>=<机型 名|Id>。每个绘图元素建一套独立的 "
+                        "WRAWTType 快照（生产金样 综合1/3 形状）。单机型配置可省略（自动挂 "
+                        "唯一机型）；多机型配置未给全即 fail-closed")
     p.add_argument("--element-climatology", action="append", default=None,
                    metavar="ELEMENT=CLIMATOLOGY",
                    help="--seed 可选（可重复）：按测风塔元素指定气象 "
@@ -5089,6 +5315,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         weibull_method_points=args.weibull_method_points,
         param=args.param,
         element_type=args.element_type,
+        mapping_type=args.mapping_type,
         element_climatology=args.element_climatology,
         element_height=args.element_height,
         element_use_turbulence=args.element_use_turbulence,

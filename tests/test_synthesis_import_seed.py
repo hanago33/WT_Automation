@@ -440,6 +440,10 @@ class TestSeedPlan(unittest.TestCase):
         self.assertEqual(by_el["EL-MAP"]["Discriminator"], "N'MTDWRAAnalysisMappingConfiguration'")
         self.assertEqual(by_el["EL-M1"]["WindTurbineType_Id"], "NULL")
         self.assertNotEqual(by_el["EL-W1"]["WindTurbineType_Id"], "NULL")
+        # 绘图元素挂自己的独立快照（单机型配置自动挂唯一机型），且不等于风机元素快照。
+        self.assertNotEqual(by_el["EL-MAP"]["WindTurbineType_Id"], "NULL")
+        self.assertNotEqual(by_el["EL-MAP"]["WindTurbineType_Id"],
+                            by_el["EL-W1"]["WindTurbineType_Id"])
         # 绘图元素指向自建表面区行
         self.assertNotEqual(by_el["EL-MAP"]["SurfaceZone_Id"], "NULL")
         self.assertEqual(by_el["EL-W1"]["SurfaceZone_Id"], "NULL")
@@ -465,12 +469,15 @@ class TestSeedPlan(unittest.TestCase):
         result, _ = build()
         sql = result.data["plan_obj"].sql
         rows = insert_of(sql, "WRAWTType")
-        self.assertEqual(len(rows), 1)
+        # 生产金样 综合1/3：风机元素快照 + 绘图默认机型快照 = 2 行（同一库机型也各一行）。
+        self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["Name"], "N'WT-test'")
         self.assertEqual(rows[0]["Version"], "N'Cp0.429'")
         self.assertEqual(rows[0]["WindTurbineTypeId"], "N'%s'" % WT_ID)
         self.assertEqual(rows[0]["IsRews"], "0")
         self.assertEqual(rows[0]["TurbulenceIntensity"], "-100.0")
+        self.assertEqual(rows[1]["WindTurbineTypeId"], "N'%s'" % WT_ID)
+        self.assertNotEqual(rows[0]["Id"], rows[1]["Id"])
         # 认证/设计/曲线集与曲线都落自己的 Id（服务端 SELECT 深拷贝）
         self.assertIn("INSERT INTO dbo.WTTypeCertification", sql)
         self.assertIn("INSERT INTO dbo.WTTypeDesign", sql)
@@ -942,6 +949,8 @@ class TestSeedCliAndRun(unittest.TestCase):
             calls.append(" ".join(sql.split()))
             if "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId)" in sql:
                 return rows
+            if "CONVERT(nvarchar(64), e.WindTurbineType_Id)" in sql:
+                return [[eid, sid] for eid, sid in plan.mapping_type_map.items()]
             if "SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections WHERE" in sql:
                 return []
             return [[str(sum(expected)), "1"]]
@@ -962,6 +971,8 @@ class TestSeedCliAndRun(unittest.TestCase):
         def fake_rows(_db, sql, timeout=600):
             if "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId)" in sql:
                 return rows
+            if "CONVERT(nvarchar(64), e.WindTurbineType_Id)" in sql:
+                return [[eid, sid] for eid, sid in plan.mapping_type_map.items()]
             if "SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections WHERE" in sql:
                 return []
             return [[str(len(rows)), "1"]]

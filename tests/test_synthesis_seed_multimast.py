@@ -571,6 +571,8 @@ class TestSeedMultiMastVerify(unittest.TestCase):
                 mapping = (element_wt_map if element_wt_map is not None
                            else dict(plan.wt_type_map))
                 return [[eid, sid] for eid, sid in mapping.items()]
+            if "CONVERT(nvarchar(64), e.WindTurbineType_Id)" in s:
+                return [[eid, sid] for eid, sid in plan.mapping_type_map.items()]
             if "FROM dbo.WRAAnalysisComputationPointConfidenceMethod WHERE Id IN (" in s:
                 return [[str(plan.surface_count), "0", "0", "0",
                          str(plan.surface_count), str(plan.surface_count)]]

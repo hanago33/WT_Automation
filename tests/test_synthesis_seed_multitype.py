@@ -23,6 +23,7 @@ import mup_weather_import as mw
 from tests.test_synthesis_import import _split_top
 from tests.test_synthesis_import_seed import (
     DB_OK, FakeSeedDb, seed_spec,
+    MAST_KEY, TURBINE_KEYS, TURBINE2_KEYS,
     WT_ID, CERT_ID, DESIGN_ID, POWER_ID, THRUST_ID,
 )
 
@@ -70,6 +71,49 @@ class MultiTypeSeedDb(FakeSeedDb):
         if "SELECT TOP 1 Name FROM dbo.WTTypeVersion" in s:
             self.calls.append(s)
             return [[WT_NAMES[_last_id_token(s)] + "-v1"]]
+        return super().__call__(db, sql, timeout=timeout)
+
+
+class TwoDrawingSeedDb(MultiTypeSeedDb):
+    """配置里 2 个绘图元素（Mapping(1)/Mapping(2)），用于多绘图映射测试。"""
+
+    def __call__(self, db, sql, timeout=600):
+        s = " ".join(sql.split())
+        if "FROM dbo.Configuration_Element WHERE ConfigurationId=" in s:
+            self.calls.append(s)
+            return [["5"]]
+        if "FROM dbo.Configuration_Element ce JOIN dbo.Elements" in s:
+            self.calls.append(s)
+            return [["EL-M1", "M1", "MTDElementMast"],
+                    ["EL-MAP", "Mapping(1)", "MTDElementMapping"],
+                    ["EL-MAP2", "Mapping(2)", "MTDElementMapping"],
+                    ["EL-W1", "W1", "MTDElementWindTurbine"],
+                    ["EL-W2", "W2", "MTDElementWindTurbine"]]
+        if "CONVERT(varchar(20), c.ComputationId)" in s:
+            self.calls.append(s)
+            rows = []
+            for el, keys in (("EL-W1", TURBINE_KEYS), ("EL-W2", TURBINE2_KEYS),
+                             ("EL-M1", [MAST_KEY]), ("EL-MAP", [None]),
+                             ("EL-MAP2", [None])):
+                for k in keys:
+                    rows.append([el, "NULL" if k is None else k])
+            return rows
+        return super().__call__(db, sql, timeout=timeout)
+
+
+class NoDrawingSeedDb(MultiTypeSeedDb):
+    """配置里没有绘图元素（MTDElementMapping）。"""
+
+    def __call__(self, db, sql, timeout=600):
+        s = " ".join(sql.split())
+        if "FROM dbo.Configuration_Element WHERE ConfigurationId=" in s:
+            self.calls.append(s)
+            return [["3"]]
+        if "FROM dbo.Configuration_Element ce JOIN dbo.Elements" in s:
+            self.calls.append(s)
+            return [["EL-M1", "M1", "MTDElementMast"],
+                    ["EL-W1", "W1", "MTDElementWindTurbine"],
+                    ["EL-W2", "W2", "MTDElementWindTurbine"]]
         return super().__call__(db, sql, timeout=timeout)
 
 
@@ -143,40 +187,83 @@ class TestElementTypeValidation(unittest.TestCase):
         self.assertEqual(spec.element_type_map, {"W1": "WTG-A", "W2": "WTG-B"})
 
 
+class TestMappingTypeValidation(unittest.TestCase):
+    """--mapping-type（2026-11-24）：格式/重复/仅 seed。"""
+
+    def test_parser_accepts_repeatable_mapping_type(self):
+        p = si._build_parser()
+        args = p.parse_args(["--site", "DEMO", "--db", DB_OK, "--seed",
+                             "--reference-climatology", "testMESO",
+                             "--mapping-type", "Mapping(1)=WTG-A",
+                             "--mapping-type", "Mapping(2)=WTG-B"])
+        self.assertEqual(args.mapping_type,
+                         ["Mapping(1)=WTG-A", "Mapping(2)=WTG-B"])
+
+    def test_mapping_type_requires_seed(self):
+        spec = si.SynthesisSpec(site="DEMO", clone_from="综合1",
+                                mapping_type=["Mapping(1)=WTG-A"])
+        issues = spec.validate()
+        self.assertTrue(any("--mapping-type 只在 --seed 下有效" in i.message
+                            for i in issues))
+
+    def test_bad_format_empty_and_duplicates(self):
+        spec = si.SynthesisSpec(site="DEMO", seed=True, reference_climatology="testMESO",
+                                mapping_type=["Mapping(1)", "=WTG-A"])
+        messages = [i.message for i in spec.validate()]
+        self.assertTrue(any("--mapping-type 格式错误" in m for m in messages))
+        self.assertTrue(any("--mapping-type 两侧都不能为空" in m for m in messages))
+
+        dup = si.SynthesisSpec(site="DEMO", seed=True, reference_climatology="testMESO",
+                               mapping_type=["Mapping(1)=WTG-A", "Mapping(1)=WTG-B"])
+        self.assertTrue(any("--mapping-type 重复指定同一绘图元素" in i.message
+                            for i in dup.validate()))
+
+    def test_map_parsed_on_validate(self):
+        spec = si.SynthesisSpec(site="DEMO", seed=True, reference_climatology="testMESO",
+                                mapping_type=["Mapping(1)=WTG-A"])
+        self.assertEqual(spec.validate(), [])
+        self.assertEqual(spec.mapping_type_map, {"Mapping(1)": "WTG-A"})
+
+
 class TestMultiTypeSeedPlan(unittest.TestCase):
-    def _spec(self, mapping):
+    def _spec(self, mapping, mapping_types=None):
+        # 多机型配置必须给绘图映射（2026-11-24）：夹具配置含 EL-MAP 绘图元素。
         return si.SynthesisSpec(site="DEMO", seed=True, reference_climatology="testMESO",
-                                element_type=mapping)
+                                element_type=mapping, mapping_type=mapping_types)
 
     def test_two_wtg_build_two_snapshot_subtrees(self):
-        spec = self._spec(["W1=WTG-A", "W2=WTG-B"])
+        spec = self._spec(["W1=WTG-A", "W2=WTG-B"],
+                          mapping_types=["Mapping(1)=WTG-A"])
         with MultiTypeSeedDb() as fake:
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
         plan = result.data["plan_obj"]
 
         wtt = _inserts(plan.sql, "WRAWTType")
-        self.assertEqual(len(wtt), 2)
+        # 2 个风机元素机型 + 1 个绘图元素独立快照（同机型也单独一行）。
+        self.assertEqual(len(wtt), 3)
         self.assertEqual({_unlit(r["WindTurbineTypeId"]) for r in wtt}, {WT_A, WT_B})
-        self.assertEqual(len({_unlit(r["Id"]) for r in wtt}), 2)
-        self.assertEqual(plan.wt_type_count, 2)
-        self.assertEqual([lib for _new, lib in plan.wt_type_pairs], [WT_A, WT_B])
+        self.assertEqual(len({_unlit(r["Id"]) for r in wtt}), 3)
+        self.assertEqual(plan.wt_type_count, 3)
+        self.assertEqual([lib for _new, lib in plan.wt_type_pairs], [WT_A, WT_B, WT_A])
 
-        # 每个机型各一套认证/设计/两条曲线集：共 2 认证 + 2 设计 + 4 曲线集
-        self.assertEqual(len(_inserted_rows(plan.sql, "WTTypeCertification")), 2)
-        self.assertEqual(len(_inserted_rows(plan.sql, "WTTypeDesign")), 2)
+        # 每个槽位各一套认证/设计/两条曲线集：共 3 认证 + 3 设计 + 6 曲线集
+        self.assertEqual(len(_inserted_rows(plan.sql, "WTTypeCertification")), 3)
+        self.assertEqual(len(_inserted_rows(plan.sql, "WTTypeDesign")), 3)
         collections = _inserted_rows(plan.sql, "WTTypeCurveCollection")
-        self.assertEqual(len(collections), 4)
-        # 曲线集 Id 互不相同
-        self.assertEqual(len(collections), 4)
+        self.assertEqual(len(collections), 6)
 
-        # 元素各自挂自己的机型快照
+        # 元素各自挂自己的机型快照；绘图挂自己的独立快照（不与风机元素共用）
         els = {_unlit(r["Element_Id"]): _unlit(r["WindTurbineType_Id"])
                for r in _inserts(plan.sql, "WRAAnalysisElements")
                if r["WindTurbineType_Id"] != "NULL"}
         snap_of = {_unlit(r["Id"]): _unlit(r["WindTurbineTypeId"]) for r in wtt}
         self.assertEqual(snap_of[els["EL-W1"]], WT_A)
         self.assertEqual(snap_of[els["EL-W2"]], WT_B)
+        self.assertEqual(snap_of[els["EL-MAP"]], WT_A)
+        self.assertNotEqual(els["EL-MAP"], els["EL-W1"])
+        self.assertEqual(plan.mapping_type_map, {"EL-MAP": els["EL-MAP"]})
+        self.assertEqual(plan.mapping_type_library_map, {"EL-MAP": WT_A})
         # 测风塔元素不挂机型
         masts = [r for r in _inserts(plan.sql, "WRAAnalysisElements")
                  if _unlit(r["Element_Id"]) == "EL-M1"]
@@ -184,11 +271,12 @@ class TestMultiTypeSeedPlan(unittest.TestCase):
 
     def test_element_selector_by_element_id(self):
         """选择器也可以直接写元素 Id。"""
-        spec = self._spec(["EL-W1=WTG-A", "EL-W2=WTG-B"])
+        spec = self._spec(["EL-W1=WTG-A", "EL-W2=WTG-B"],
+                          mapping_types=["EL-MAP=WTG-B"])
         with MultiTypeSeedDb():
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(result.data["plan_obj"].wt_type_count, 2)
+        self.assertEqual(result.data["plan_obj"].wt_type_count, 3)
 
     def test_unmapped_turbine_element_fails_closed(self):
         spec = self._spec(["W1=WTG-A"])
@@ -216,18 +304,22 @@ class TestMultiTypeSeedPlan(unittest.TestCase):
         self.assertIn("不存在", result.message)
 
     def test_same_wtg_for_both_elements_builds_one_subtree(self):
-        """两个元素映射到同一机型 -> 只建一套子树，但仍算 1 个机型。"""
+        """两个元素映射到同一机型 -> 元素侧只建一套子树；绘图仍各自一套独立快照。"""
         spec = self._spec(["W1=WTG-A", "W2=WTG-A"])
         with MultiTypeSeedDb(wt_ids=[WT_A]):
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
         plan = result.data["plan_obj"]
-        self.assertEqual(plan.wt_type_count, 1)
-        self.assertEqual(len(_inserts(plan.sql, "WRAWTType")), 1)
-        self.assertEqual(len(_inserted_rows(plan.sql, "WTTypeCertification")), 1)
+        # 单机型配置 + 1 个绘图：元素槽位 1 + 绘图槽位 1 = 2 个快照。
+        self.assertEqual(plan.wt_type_count, 2)
+        self.assertEqual(len(_inserts(plan.sql, "WRAWTType")), 2)
+        self.assertEqual(len(_inserted_rows(plan.sql, "WTTypeCertification")), 2)
+        self.assertEqual([lib for _new, lib in plan.wt_type_pairs], [WT_A, WT_A])
+        self.assertNotEqual(plan.wt_type_pairs[0][0], plan.wt_type_pairs[1][0])
 
     def test_rollback_deletes_every_subtree(self):
-        spec = self._spec(["W1=WTG-A", "W2=WTG-B"])
+        spec = self._spec(["W1=WTG-A", "W2=WTG-B"],
+                          mapping_types=["Mapping(1)=WTG-A"])
         with MultiTypeSeedDb():
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
@@ -237,9 +329,10 @@ class TestMultiTypeSeedPlan(unittest.TestCase):
         design_ids = {_unlit(r["Design_Id"]) for r in wtt}
         coll_ids = ({_unlit(r["PowerCurves_Id"]) for r in wtt}
                     | {_unlit(r["ThrustCurves_Id"]) for r in wtt})
-        self.assertEqual(len(cert_ids), 2)
-        self.assertEqual(len(design_ids), 2)
-        self.assertEqual(len(coll_ids), 4)
+        # 2 个元素机型 + 1 个绘图槽位：3 认证 / 3 设计 / 6 曲线集，全部进回滚。
+        self.assertEqual(len(cert_ids), 3)
+        self.assertEqual(len(design_ids), 3)
+        self.assertEqual(len(coll_ids), 6)
         for new_id in cert_ids | design_ids | coll_ids:
             self.assertIn(new_id, plan.rollback_sql)
         self.assertIn("DELETE FROM dbo.WTTypeCertification WHERE Id IN (", plan.rollback_sql)
@@ -247,31 +340,120 @@ class TestMultiTypeSeedPlan(unittest.TestCase):
         self.assertIn("DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN (", plan.rollback_sql)
         self.assertIn("DELETE FROM dbo.WRAWTType WHERE WRAAnalysis_Id=", plan.rollback_sql)
 
-    def test_single_type_path_unchanged_without_element_type(self):
-        """未提供 --element-type 时仍走单机型路径（wt_type_pairs 只有 1 对）。"""
+    def test_single_type_path_auto_assigns_drawing_type(self):
+        """未提供 --element-type/--mapping-type：单机型自动挂，绘图也有独立快照。"""
         with FakeSeedDb():
             result = si.build_plan(seed_spec(), DB_OK)
         self.assertTrue(result.ok, result.message)
         plan = result.data["plan_obj"]
-        self.assertEqual(plan.wt_type_count, 1)
-        self.assertEqual(len(plan.wt_type_pairs), 1)
-        self.assertEqual(plan.wt_type_pairs[0][1], WT_ID)
-        self.assertEqual(len(_inserts(plan.sql, "WRAWTType")), 1)
-        self.assertEqual(len(_inserted_rows(plan.sql, "WTTypeCertification")), 1)
+        self.assertEqual(plan.wt_type_count, 2)
+        self.assertEqual(len(plan.wt_type_pairs), 2)
+        self.assertEqual([lib for _new, lib in plan.wt_type_pairs], [WT_ID, WT_ID])
+        self.assertEqual(len(_inserts(plan.sql, "WRAWTType")), 2)
+        self.assertEqual(len(_inserted_rows(plan.sql, "WTTypeCertification")), 2)
+        self.assertEqual(plan.mapping_type_library_map, {"EL-MAP": WT_ID})
+        self.assertIn("EL-MAP", plan.mapping_type_map)
+
+    def test_multi_type_without_mapping_type_fails_closed(self):
+        """多机型 + 有绘图但没给 --mapping-type：不猜，fail-closed 并列出绘图元素。"""
+        spec = self._spec(["W1=WTG-A", "W2=WTG-B"])
+        with MultiTypeSeedDb():
+            result = si.build_plan(spec, DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("Mapping(1)", result.message)
+        self.assertIn("--mapping-type", result.message)
+
+    def test_multiple_drawings_partial_mapping_fails_closed(self):
+        """2 个绘图只映射 1 个：不自动猜第二个，fail-closed 并点名缺失绘图。"""
+        spec = self._spec(["W1=WTG-A", "W2=WTG-B"],
+                          mapping_types=["Mapping(1)=WTG-A"])
+        with TwoDrawingSeedDb():
+            result = si.build_plan(spec, DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("Mapping(2)", result.message)
+        self.assertIn("--mapping-type", result.message)
+
+    def test_multiple_drawings_full_mapping(self):
+        """2 个绘图各挂指定机型，各建一套独立快照（元素 2 + 绘图 2 = 4 槽位）。"""
+        spec = self._spec(["W1=WTG-A", "W2=WTG-B"],
+                          mapping_types=["Mapping(1)=WTG-A", "Mapping(2)=WTG-B"])
+        with TwoDrawingSeedDb():
+            result = si.build_plan(spec, DB_OK)
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertEqual(plan.wt_type_count, 4)
+        self.assertEqual(len({new for new, _lib in plan.wt_type_pairs}), 4)
+        self.assertEqual(plan.mapping_type_library_map,
+                         {"EL-MAP": WT_A, "EL-MAP2": WT_B})
+        self.assertEqual(len(set(plan.mapping_type_map.values())), 2)
+        # 同为 WTG-A 库机型，但绘图快照与风机元素快照必须是两行（生产金样形状）。
+        self.assertNotEqual(plan.mapping_type_map["EL-MAP"],
+                            plan.wt_type_map["EL-W1"])
+
+    def test_unknown_drawing_selector_fails_closed(self):
+        spec = self._spec(["W1=WTG-A", "W2=WTG-B"],
+                          mapping_types=["Mapping(9)=WTG-A"])
+        with MultiTypeSeedDb():
+            result = si.build_plan(spec, DB_OK)
+        self.assertFalse(result.ok)
+        self.assertIn("Mapping(9)", result.message)
+        self.assertIn("可用", result.message)
+
+    def test_explicit_drawing_type_unused_by_turbines_warns(self):
+        """绘图显式机型不在风机元素集合内：允许，但要 warning 提醒确认。"""
+        spec = self._spec(["W1=WTG-A", "W2=WTG-A"],
+                          mapping_types=["Mapping(1)=WTG-B"])
+        with MultiTypeSeedDb():
+            result = si.build_plan(spec, DB_OK)
+        self.assertTrue(result.ok, result.message)
+        msgs = [w["message"] for w in result.data["warnings"]]
+        self.assertTrue(any("没有被任何风机元素使用" in m for m in msgs), msgs)
+
+    def test_mapping_type_on_config_without_drawing_is_input(self):
+        spec = self._spec(["W1=WTG-A", "W2=WTG-A"],
+                          mapping_types=["Mapping(1)=WTG-A"])
+        with NoDrawingSeedDb():
+            result = si.build_plan(spec, DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("没有绘图元素", result.message)
+
+    def test_no_drawing_config_switch_one_is_precondition(self):
+        """配置无绘图 + 绘图计算开关=1（显式或默认）→ PRECONDITION；默认 0 正常。"""
+        ok = si.SynthesisSpec(site="DEMO", seed=True, reference_climatology="testMESO",
+                              element_type=["W1=WTG-A", "W2=WTG-A"])
+        with NoDrawingSeedDb():
+            result = si.build_plan(ok, DB_OK)
+        self.assertTrue(result.ok, result.message)
+        params = _inserts(result.data["plan_obj"].sql, "WRAAnalysisParameters")[0]
+        self.assertEqual(params["Wake_MappingComputation"], "0")
+
+        bad = si.SynthesisSpec(site="DEMO", seed=True, reference_climatology="testMESO",
+                               element_type=["W1=WTG-A", "W2=WTG-A"],
+                               wake_mapping_computation=1)
+        with NoDrawingSeedDb():
+            result = si.build_plan(bad, DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("没有绘图元素", result.message)
+        self.assertIn("--wake-mapping-computation 0", result.message)
 
 
 class TestMultiTypeSeedVerify(unittest.TestCase):
     def _plan(self):
         spec = si.SynthesisSpec(site="DEMO", seed=True, reference_climatology="testMESO",
-                                element_type=["W1=WTG-A", "W2=WTG-B"])
+                                element_type=["W1=WTG-A", "W2=WTG-B"],
+                                mapping_type=["Mapping(1)=WTG-A"])
         with MultiTypeSeedDb():
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
         return result.data["plan_obj"]
 
     @staticmethod
-    def _fake(plan, subtree=None, element_wt_map=None):
-        """按 _verify_seed 的查询形状回假数据；wt 子树/元素→机型映射可覆盖。"""
+    def _fake(plan, subtree=None, element_wt_map=None, mapping_wt_map=None):
+        """按 _verify_seed 的查询形状回假数据；wt 子树/元素/绘图映射可覆盖。"""
         subtree = list(subtree or [])
         spec = plan.spec
 
@@ -329,6 +511,10 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
                 mapping = (element_wt_map if element_wt_map is not None
                            else {eid: sid for eid, sid in plan.wt_type_map.items()})
                 return [[eid, sid] for eid, sid in mapping.items()]
+            if "CONVERT(nvarchar(64), e.WindTurbineType_Id)" in s:
+                mapping = (mapping_wt_map if mapping_wt_map is not None
+                           else dict(plan.mapping_type_map))
+                return [[eid, sid] for eid, sid in mapping.items()]
             if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WRAWTType WHERE Id="):
                 if subtree:
                     return [subtree.pop(0)]
@@ -380,6 +566,17 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
         self.assertTrue(result.ok, result.message)
         self.assertTrue(result.data["checks"]["wt_type_snapshot"])
         self.assertTrue(result.data["checks"]["elements_wt_map"])
+        self.assertTrue(result.data["checks"]["elements_mapping_map"])
+
+    def test_verify_detects_null_or_wrong_mapping_snapshot(self):
+        """绘图行回读成 NULL（或挂错快照）必须被抓到并触发回滚。"""
+        plan = self._plan()
+        eid = next(iter(plan.mapping_type_map))
+        with mock.patch.object(si, "_rows",
+                               side_effect=self._fake(plan, mapping_wt_map={eid: "NULL"})):
+            result = si._verify_seed(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertIn("elements_mapping_map", result.data["failed"])
 
     def test_verify_detects_missing_thrust_curves_on_second_type(self):
         """第二套机型的推力曲线行数与库侧不一致（3 -> 2）必须被抓到。"""

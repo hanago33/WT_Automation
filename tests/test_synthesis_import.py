@@ -654,7 +654,8 @@ class TestExtremeWindIgnoreDirs(unittest.TestCase):
 class TestBuildPlan(unittest.TestCase):
     def _expectations(self, ewr_token=EWR_GUID, wtt_values=None,
                       extra_rules=None, one_wtt=False, cfd_rows=None,
-                      cpm_rows=None, source_zone_rows=None, param_row=None):
+                      cpm_rows=None, source_zone_rows=None, param_row=None,
+                      elements_rows=None):
         exp = [
             ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
             ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
@@ -720,10 +721,11 @@ class TestBuildPlan(unittest.TestCase):
                           "WRAAnalysis_Id": SRC_A,
                           "LargeParkParameters_Name": "场区 1"})]),
             ("SELECT Id, Discriminator, Element_Id, WindTurbineType_Id, SurfaceZone_Id",
-              ([["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"]]
-               if one_wtt else
-               [["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"],
-                ["E2", "MTDWRAAnalysisElementsTurbine", "EL-2", "WT-2", "NULL"]])),
+              (elements_rows if elements_rows is not None else
+               ([["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"]]
+                if one_wtt else
+                [["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"],
+                 ["E2", "MTDWRAAnalysisElementsTurbine", "EL-2", "WT-2", "NULL"]]))),
             ("FROM dbo.WRAWTType WHERE WRAAnalysis_Id=",
              _wtt_rows(_default_wtt_values() if wtt_values is None else wtt_values)),
             ("FROM dbo.WRAAnalysisComputationPointConfidenceMethod",
@@ -739,23 +741,25 @@ class TestBuildPlan(unittest.TestCase):
         return _add_source_ignore_dir_rule(exp)
 
     def _build_plan(self, clear_ewr=False, wtt_values=None, extra_rules=None,
-                    one_wtt=False, param_row=None, **spec_kwargs):
+                    one_wtt=False, param_row=None, elements_rows=None, **spec_kwargs):
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1",
                                 clear_extreme_wind_reference=clear_ewr, **spec_kwargs)
         with ReadChannels(self._expectations(wtt_values=wtt_values,
                                              extra_rules=extra_rules, one_wtt=one_wtt,
-                                             param_row=param_row)):
+                                             param_row=param_row,
+                                             elements_rows=elements_rows)):
             result = si.build_plan(spec, DB_OK)
         self.assertTrue(result.ok, result.message)
         return result.data["plan_obj"]
 
     def _try_build_plan(self, cfd_rows=None, extra_rules=None, probe=None,
-                        param_row=None, **spec_kwargs):
+                        param_row=None, elements_rows=None, **spec_kwargs):
         """负例用：不预设 result.ok，由调用方断言失败码/消息。"""
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1", **spec_kwargs)
         with ReadChannels(self._expectations(cfd_rows=cfd_rows,
                                              extra_rules=extra_rules,
-                                             param_row=param_row),
+                                             param_row=param_row,
+                                             elements_rows=elements_rows),
                           probe=probe):
             return si.build_plan(spec, DB_OK)
 
@@ -925,6 +929,13 @@ class TestBuildPlan(unittest.TestCase):
     def test_build_plan_overrides_new_synthesis_parameters(self):
         """测试 21 个新增标量参数在克隆路径上被正确覆盖到 WRAAnalysisParameters。"""
         plan = self._build_plan(
+            # 2026-11-24：绘图计算开关=1 要求克隆源有绘图元素 + 非空默认机型，
+            # 故本用例的源元素快照补一行绘图（挂 WT-1 快照）。
+            elements_rows=[
+                ["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"],
+                ["E2", "MTDWRAAnalysisElementsTurbine", "EL-2", "WT-2", "NULL"],
+                ["E3", "MTDWRAAnalysisMappingConfiguration", "EL-3", "WT-1", "NULL"],
+            ],
             parallel_core=3,
             wake_mapping_computation=1,
             wake_large_park_computation=1,
@@ -973,6 +984,45 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(m["MatrixDimensions_SpeedStep"], "0.2")
         self.assertEqual(m["Weibull_MethodMapping"], "1")
         self.assertEqual(m["Weibull_MethodPoints"], "2")
+
+    def test_clone_switch_one_without_drawing_is_input(self):
+        """源开关=1 但源元素快照没有绘图元素：复制过去只会是坏形状，fail-closed。"""
+        result = self._try_build_plan(wake_mapping_computation=1)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("没有绘图元素", result.message)
+        self.assertIn("fail-closed", result.message)
+
+    def test_clone_switch_one_with_null_drawing_type_is_input(self):
+        result = self._try_build_plan(
+            wake_mapping_computation=1,
+            elements_rows=[
+                ["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"],
+                ["E2", "MTDWRAAnalysisElementsTurbine", "EL-2", "WT-2", "NULL"],
+                ["E3", "MTDWRAAnalysisMappingConfiguration", "EL-3", "NULL", "NULL"],
+            ])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("没有默认机型", result.message)
+
+    def test_clone_null_drawing_type_with_switch_off_warns_and_keeps_null(self):
+        result = self._try_build_plan(
+            elements_rows=[
+                ["E1", "MTDWRAAnalysisElementsTurbine", "EL-1", "WT-1", "NULL"],
+                ["E2", "MTDWRAAnalysisElementsTurbine", "EL-2", "WT-2", "NULL"],
+                ["E3", "MTDWRAAnalysisMappingConfiguration", "EL-3", "NULL", "NULL"],
+            ])
+        self.assertTrue(result.ok, result.message)
+        msgs = [w["message"] for w in result.data["warnings"]]
+        self.assertTrue(any("没有默认机型" in m for m in msgs), msgs)
+        el_lines = [ln for ln in result.data["plan_obj"].sql.splitlines()
+                    if ln.startswith("INSERT INTO dbo.WRAAnalysisElements ")]
+        drawing = [ln for ln in el_lines if "MTDWRAAnalysisMappingConfiguration" in ln][0]
+        # 精确断言：绘图行的 WindTurbineType_Id 仍为 SQL NULL
+        names = _split_top(drawing[drawing.index("(") + 1:drawing.index(") VALUES")])
+        vals = _split_top(drawing[drawing.index("VALUES (") + len("VALUES ("):
+                                  drawing.rindex(");")])
+        self.assertEqual(dict(zip(names, vals))["WindTurbineType_Id"], "NULL")
 
     def test_build_plan_never_writes_half_cleared_extreme_wind_shape(self):
         """P3-F 形状锁：两列只能是 (NULL,0) 或 (非空,非0)，不许出现 (NULL,1157)。"""
