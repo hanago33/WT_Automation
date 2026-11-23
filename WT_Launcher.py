@@ -658,6 +658,175 @@ def build_synthesis_spec_kwargs(mode, *, clone_from="", reference_climatology=""
     return kwargs
 
 
+# --- 资料库选择（项目参数预览②）的纯逻辑 helper -------------------------------
+# 这些函数刻意做成**模块级纯函数**：UI 只负责画控件，判定逻辑在这里，
+# 单测不需要真窗口（tests/test_launcher_wizard_ui.py 直接喂合成数据）。
+
+_CREDENTIAL_RE = re.compile(
+    r"(?i)\b(password|pwd|user\s*id|uid|username)\s*=\s*[^;,\s\"']+")
+
+
+def _redact_credentials(text, limit: int = 300) -> str:
+    """异常文本 → 可安全展示的一行（脱敏凭据 + 截断，不回显完整 SQL）。"""
+    value = str(text if text is not None else "").strip()
+    value = _CREDENTIAL_RE.sub(
+        lambda match: "{}={}".format(match.group(1), "<REDACTED>"), value)
+    value = value.replace("\r", " ").replace("\n", " ")
+    if len(value) > limit:
+        value = value[:limit] + "…"
+    return value
+
+
+def _library_label_title(label) -> str:
+    """从列表标签里取出「标题」部分。
+
+    标签形状：`[文件]地形 名称 · file.tif · EPSG:4321`。这里去掉前缀标记、
+    类别词与 ` · ` 之后的补充信息，剩下的才是 GeoData.Title。
+    """
+    text = str(label or "").strip()
+    if not text:
+        return ""
+    if text.startswith("["):
+        end = text.find("]")
+        if end >= 0:
+            text = text[end + 1:].strip()
+    for word in ("地形", "粗糙度"):
+        if text.startswith(word):
+            text = text[len(word):].strip()
+            break
+    return text.split(" · ")[0].strip()
+
+
+def _match_saved_selection_indices(rows, wanted):
+    """已保存选择 → 需要勾选的行号集合。
+
+    rows   = [(selector, label)] 或 [(selector, label, title)]
+    wanted = 已保存的选择器/标题列表（大小写不敏感比较）
+    命中口径：**id 与标题都算**——旧参数里存的是标题式选择时也要能勾回来。
+    """
+    wanted_keys = set()
+    for item in wanted or []:
+        text = str(item or "").strip().lower()
+        if text:
+            wanted_keys.add(text)
+    matched = set()
+    for index, row in enumerate(rows or []):
+        selector = row[0] if len(row) > 0 else ""
+        label = row[1] if len(row) > 1 else ""
+        title = row[2] if len(row) > 2 else ""
+        keys = set()
+        for value in (selector, title, _library_label_title(label)):
+            text = str(value or "").strip().lower()
+            if text:
+                keys.add(text)
+        if keys & wanted_keys:
+            matched.add(index)
+    return matched
+
+
+def _build_library_rows(entries, saved_selectors):
+    """扫描结果 → 列表行 [(selector, label)]。
+
+    **只收 kind in (ogc, file)**：vault 里未入库的文件没有 GeoData 行（不可挂载），
+    unknown 行既无 OGCStream_Id 也无 File_Id（没有可挂载的来源）——两者都不可选。
+    已保存但本次没扫到的选择补一行占位，避免用户以为自己的选择丢了。
+    """
+    rows = []
+    known = set()
+    for entry in entries or []:
+        if str(getattr(entry, "kind", "") or "") not in ("ogc", "file"):
+            continue
+        selector = str(getattr(entry, "id", "") or "").strip()
+        if not selector:
+            continue
+        label = entry.label() if hasattr(entry, "label") else selector
+        known.add(selector.lower())
+        rows.append((selector, label))
+    for selector in saved_selectors or []:
+        text = str(selector or "").strip()
+        if not text or text.lower() in known:
+            continue
+        known.add(text.lower())
+        rows.append((text, "[已保存] {}（当前扫描未找到）".format(text)))
+    return rows
+
+
+def _library_scan_notes(terrain_entries, roughness_entries):
+    """扫描结果 → 状态栏一句话（可选条数 / vault 未入库数 / 扫描上限提示）。"""
+    terrain_entries = list(terrain_entries or [])
+    roughness_entries = list(roughness_entries or [])
+    vault_entries = [entry for entry in (terrain_entries + roughness_entries)
+                     if str(getattr(entry, "kind", "") or "") == "vault"]
+    text = "已扫描：地形 {} 条、粗糙度 {} 条可选{}".format(
+        sum(1 for entry in terrain_entries
+            if str(getattr(entry, "kind", "") or "") != "vault"),
+        sum(1 for entry in roughness_entries
+            if str(getattr(entry, "kind", "") or "") != "vault"),
+        "；vault 另有 {} 个未入库文件（需先在 MUP 导入）".format(len(vault_entries))
+        if vault_entries else "")
+    # vault 扫描有上限：达到上限时明确说「只显示前 N 个」，别让用户把
+    # 「只看到这些」误读成「库里就这些」。
+    for entry in vault_entries:
+        match = re.search(r"只显示前\s*(\d+)\s*个",
+                           str(getattr(entry, "note", "") or ""))
+        if match:
+            text += ("；vault 扫描达到上限，仅显示前 {} 个文件（其余未列出）"
+                     .format(match.group(1)))
+            break
+    return text
+
+
+def _merge_local_paths(existing, added):
+    """本地地形路径合并：按规范化绝对路径去重，保持原顺序，新加的排在后面。"""
+    merged = []
+    seen = set()
+    for path in list(existing or []) + list(added or []):
+        text = str(path or "").strip()
+        if not text:
+            continue
+        try:
+            key = os.path.normcase(os.path.abspath(text))
+        except Exception:  # noqa: BLE001 —— 路径异常就按原样去重
+            key = os.path.normcase(text)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(text)
+    return merged
+
+
+def _validate_selection_rows(picked, resolve, db_guard_code=None):
+    """逐条解析已选资料库条目 → (errors, warnings)。
+
+    picked  = {"terrain": [selector, ...], "roughness": [selector, ...]}
+    resolve = resolve(kind, selector) → 条目（拿不到就抛异常）
+    errors   = 条目不可用（库里没有 / 多义 / 没有可挂载的来源）：阻止保存
+    warnings = 库不可达（异常 code == db_guard_code）：提示但允许保存（离线场景）
+    """
+    errors = []
+    warnings = []
+    for kind, selectors in (picked or {}).items():
+        for selector in selectors or []:
+            text = str(selector or "").strip()
+            if not text:
+                continue
+            try:
+                entry = resolve(kind, text)
+            except Exception as exc:  # noqa: BLE001
+                code = getattr(exc, "code", None)
+                message = _redact_credentials(exc)
+                if db_guard_code is not None and code == db_guard_code:
+                    warnings.append(
+                        "资料库不可达，跳过校验：{}（{}）".format(text, message))
+                else:
+                    errors.append("资料库条目 {!r} 不可用：{}".format(text, message))
+                continue
+            if entry is None:
+                errors.append(
+                    "资料库条目 {!r} 不存在（请先扫描/导入后再选）".format(text))
+    return errors, warnings
+
+
 PROJECT_SETTINGS = load_project_settings()
 DEFAULT_GM_EXE = PROJECT_SETTINGS.get("GM_EXE", "")
 DEFAULT_SOURCE_FILE_PATH = PROJECT_SETTINGS.get("SOURCE_FILE_PATH", "")
@@ -4881,7 +5050,8 @@ class LauncherApp:
             "② 资料库：库扫描 + 选择（可替代本地地形文件；多分幅请全选）",
             "扫描目标副本库的 dbo.GeoData 目录（只读）。多选=按选择顺序挂多层，"
             "第 2 层起自动叠加（不删既有层）。vault 里尚未入库的文件只提示、不可选；"
-            "请先在 MUP 资料库导入后再扫描。")
+            "请先在 MUP 资料库导入后再扫描。扫描在后台线程跑，界面不卡；"
+            "保存时会逐条核对所选条目，库里没有会拦住不让存。")
 
         def _saved_selectors(key):
             out = []
@@ -4893,6 +5063,22 @@ class LauncherApp:
                 if selector and selector not in out:
                     out.append(selector)
             return out
+
+        def _saved_selector_keys(key):
+            """已保存选择的**全部候选键**（id 与 title），大小写不敏感。
+
+            旧参数里可能是标题式选择（只有 Title 没有 Id），勾回时按 id 匹配
+            会落空——这里把两种键都收进来，匹配时任一命中即算命中。
+            """
+            keys = []
+            for item in (params.get(key) or []):
+                values = ([item.get("id"), item.get("title")]
+                          if isinstance(item, dict) else [item])
+                for value in values:
+                    text = str(value or "").strip().lower()
+                    if text and text not in keys:
+                        keys.append(text)
+            return keys
 
         vault_default = ""
         try:
@@ -4948,9 +5134,44 @@ class LauncherApp:
 
         local_row = tk.Frame(library, bg=theme["bg"])
         local_row.pack(fill=tk.X, pady=(6, 0))
+
+        def _add_local_files():
+            """浏览添加本地 .tif/.tiff（追加到列表并勾选新增项）。"""
+            try:
+                chosen = filedialog.askopenfilenames(
+                    parent=dialog, title="选择本地地形文件（.tif / .tiff）",
+                    filetypes=[("地形栅格", "*.tif *.tiff"), ("所有文件", "*.*")])
+            except Exception as exc:  # noqa: BLE001
+                self._datalayer_dlg("showerror", "添加本地地形失败",
+                                    _redact_credentials(exc))
+                return
+            paths = [str(p) for p in (chosen or []) if str(p or "").strip()]
+            if not paths:
+                return
+            before = {os.path.normcase(os.path.abspath(p)) for p in local_paths}
+            merged = _merge_local_paths(local_paths, paths)
+            local_box.delete(0, tk.END)
+            for path in merged:
+                local_box.insert(tk.END, "{}  ({})".format(os.path.basename(path), path))
+            local_paths[:] = merged
+            added = 0
+            for index, path in enumerate(merged):
+                if os.path.normcase(os.path.abspath(path)) not in before:
+                    added += 1
+                    local_box.selection_set(index)
+            notes_var.set("已添加 {} 个本地地形文件（当前共 {} 个；与资料库地形二选一）"
+                          .format(added, len(merged)))
+
+        tk.Button(local_row, text="➕ 添加文件…", command=_add_local_files,
+                  bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+                  padx=8, pady=2, cursor="hand2",
+                  font=("Microsoft YaHei UI", 8),
+                  activebackground=theme["secondary_active"]).pack(
+                      side=tk.LEFT, padx=(0, 8))
         local_box = _make_list(
             local_row, "项目文件夹本地地形（.tif，多选）",
-            "与上方资料库地形二选一；多选按顺序叠加（第 2 份起自动 stack）")
+            "与上方资料库地形二选一；多选按顺序叠加（第 2 份起自动 stack）；"
+            "左侧「添加文件…」可浏览添加其它 .tif")
         local_paths = [str(p) for p in (summary.get("terrain_candidates") or [])
                        if str(p or "").strip()]
         if not local_paths:
@@ -4973,11 +5194,10 @@ class LauncherApp:
             lib_state[key]["selectors"] = [selector for selector, _ in rows]
             for _selector, label in rows:
                 box.insert(tk.END, label)
-            wanted = {s.lower() for s in _saved_selectors(
-                "terrainSelections" if key == "terrain" else "roughnessSelections")}
-            for index, (selector, _label) in enumerate(rows):
-                if selector.lower() in wanted:
-                    box.selection_set(index)
+            wanted = _saved_selector_keys(
+                "terrainSelections" if key == "terrain" else "roughnessSelections")
+            for index in _match_saved_selection_indices(rows, wanted):
+                box.selection_set(index)
 
         # 打开时先把已保存的选择显示出来（没扫描也不丢）。
         for key in ("terrain", "roughness"):
@@ -4992,40 +5212,58 @@ class LauncherApp:
                                     "请先在第 2 步选择目标副本库。")
                 return
             root = str(vault_var.get() or "").strip() or None
-            try:
-                import mup_environment_library as mel
-                terrain_entries = mel.scan(db_name, mel.NATURE_TERRAIN,
-                                           vault_root=root)
-                roughness_entries = mel.scan(db_name, mel.NATURE_ROUGHNESS,
-                                             vault_root=root)
-            except Exception as exc:  # noqa: BLE001
-                self._datalayer_dlg("showerror", "资料库扫描失败", str(exc))
-                return
-            for key, entries, params_key in (
-                    ("terrain", terrain_entries, "terrainSelections"),
-                    ("roughness", roughness_entries, "roughnessSelections")):
-                selectable = [e for e in entries if e.kind != "vault"]
-                rows = [(e.id, e.label()) for e in selectable]
-                known = {selector.lower() for selector, _ in rows}
-                for selector in _saved_selectors(params_key):
-                    if selector.lower() not in known:
-                        rows.append((selector,
-                                     "[已保存] {}（当前扫描未找到）".format(selector)))
-                _set_rows(key, rows)
-            vault_count = sum(1 for e in (terrain_entries + roughness_entries)
-                              if e.kind == "vault")
-            notes_var.set(
-                "已扫描：地形 {} 条、粗糙度 {} 条可选{}".format(
-                    sum(1 for e in terrain_entries if e.kind != "vault"),
-                    sum(1 for e in roughness_entries if e.kind != "vault"),
-                    "；vault 另有 {} 个未入库文件（需先在 MUP 导入）".format(vault_count)
-                    if vault_count else ""))
+            # 扫描 = DB 查询 + vault 目录遍历，耗时不可控：放后台线程，界面不卡。
+            scan_button.config(state=tk.DISABLED, text="扫描中…")
+            notes_var.set("正在扫描资料库（后台线程，界面不卡）…")
 
-        tk.Button(scan_row, text="🔎 扫描资料库", command=_scan_library,
-                  bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-                  padx=10, pady=2, cursor="hand2",
-                  font=("Microsoft YaHei UI", 8),
-                  activebackground=theme["secondary_active"]).pack(side=tk.LEFT, padx=(8, 0))
+            def _work():
+                try:
+                    import mup_environment_library as mel
+                    terrain_entries = mel.scan(db_name, mel.NATURE_TERRAIN,
+                                               vault_root=root)
+                    roughness_entries = mel.scan(db_name, mel.NATURE_ROUGHNESS,
+                                                 vault_root=root)
+                    payload = {"ok": True, "terrain": terrain_entries,
+                               "roughness": roughness_entries}
+                except Exception as exc:  # noqa: BLE001
+                    payload = {"ok": False, "error": exc}
+
+                def _apply():
+                    try:
+                        scan_button.config(state=tk.NORMAL, text="🔎 扫描资料库")
+                        if not payload.get("ok"):
+                            notes_var.set("资料库扫描失败。")
+                            self._datalayer_dlg(
+                                "showerror", "资料库扫描失败",
+                                _redact_credentials(payload.get("error")))
+                            return
+                        terrain_entries = payload.get("terrain") or []
+                        roughness_entries = payload.get("roughness") or []
+                        for key, entries, params_key in (
+                                ("terrain", terrain_entries, "terrainSelections"),
+                                ("roughness", roughness_entries, "roughnessSelections")):
+                            _set_rows(key, _build_library_rows(
+                                entries, _saved_selectors(params_key)))
+                        notes_var.set(_library_scan_notes(
+                            terrain_entries, roughness_entries))
+                    except Exception as exc:  # noqa: BLE001
+                        notes_var.set("资料库扫描结果回填失败。")
+                        self._datalayer_dlg("showerror", "资料库扫描失败",
+                                            _redact_credentials(exc))
+
+                try:
+                    self.root.after(0, _apply)
+                except Exception:  # noqa: BLE001 —— 窗口已关就放弃回填
+                    pass
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        scan_button = tk.Button(scan_row, text="🔎 扫描资料库", command=_scan_library,
+                                bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                                padx=10, pady=2, cursor="hand2",
+                                font=("Microsoft YaHei UI", 8),
+                                activebackground=theme["secondary_active"])
+        scan_button.pack(side=tk.LEFT, padx=(8, 0))
         tk.Button(scan_row, text="清空选择",
                   command=lambda: [terrain_box.selection_clear(0, tk.END),
                                    roughness_box.selection_clear(0, tk.END),
@@ -5151,6 +5389,9 @@ class LauncherApp:
             terrain_picked = [lib_state["terrain"]["selectors"][i]
                               for i in terrain_box.curselection()
                               if 0 <= i < len(lib_state["terrain"]["selectors"])]
+            rough_picked = [lib_state["roughness"]["selectors"][i]
+                            for i in roughness_box.curselection()
+                            if 0 <= i < len(lib_state["roughness"]["selectors"])]
             local_picked = [local_paths[i] for i in local_box.curselection()
                             if 0 <= i < len(local_paths)]
             if terrain_picked and local_picked:
@@ -5159,16 +5400,60 @@ class LauncherApp:
                     "地形来源只能选一种：要么上方「资料库地形」，要么下方本地 "
                     ".tif；请取消其中一边的选择。")
                 return
-            for key, box, params_key in (
-                    ("terrain", terrain_box, "terrainSelections"),
-                    ("roughness", roughness_box, "roughnessSelections")):
-                selectors = lib_state[key]["selectors"]
-                picked = [selectors[i] for i in box.curselection()
-                          if 0 <= i < len(selectors)]
-                if picked:
-                    current[params_key] = picked
-                else:
-                    current.pop(params_key, None)
+            # 保存前校验资料库选择：库可达时逐条 resolve（找不到就拦住不让存），
+            # 库不可达（DB_GUARD）只提示，允许保存（离线场景）。
+            db_name = str(self.wizard_db_var.get() or "").strip()
+            picked = {"terrain": terrain_picked, "roughness": rough_picked}
+            if db_name and (terrain_picked or rough_picked):
+                save_button.config(state=tk.DISABLED, text="校验中…")
+
+                def _work():
+                    import mup_environment_library as mel
+                    import mup_weather_import as mw
+
+                    def resolve(kind, selector):
+                        nature = (mel.NATURE_ROUGHNESS if kind == "roughness"
+                                  else mel.NATURE_TERRAIN)
+                        return mel.resolve_entry(db_name, selector, nature)
+
+                    errors, warnings = _validate_selection_rows(
+                        picked, resolve, db_guard_code=mw.ImportCode.DB_GUARD)
+
+                    def _apply():
+                        try:
+                            save_button.config(state=tk.NORMAL,
+                                               text="保存并用于构建")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if errors:
+                            self._datalayer_dlg("showerror", "资料库选择无效",
+                                                "\n".join(errors))
+                            return
+                        if warnings:
+                            self._datalayer_dlg("showinfo", "资料库不可达（已跳过校验）",
+                                                "\n".join(warnings))
+                        _write_params(current, terrain_picked, rough_picked,
+                                      local_picked)
+
+                    try:
+                        self.root.after(0, _apply)
+                    except Exception:  # noqa: BLE001 —— 窗口已关就放弃回填
+                        pass
+
+                threading.Thread(target=_work, daemon=True).start()
+                return
+            _write_params(current, terrain_picked, rough_picked, local_picked)
+
+        def _write_params(current, terrain_picked, rough_picked, local_picked):
+            """把勾选结果写进 project.params.json 并收口（保存按钮路径共用）。"""
+            if terrain_picked:
+                current["terrainSelections"] = terrain_picked
+            else:
+                current.pop("terrainSelections", None)
+            if rough_picked:
+                current["roughnessSelections"] = rough_picked
+            else:
+                current.pop("roughnessSelections", None)
             if local_picked:
                 current["terrainFiles"] = local_picked
             else:
@@ -5189,10 +5474,12 @@ class LauncherApp:
             self._wizard_set_status("项目参数已保存，本次构建将使用这些值。", "info")
             dialog.destroy()
 
-        tk.Button(actions, text="保存并用于构建", command=_save_and_close,
-                  bg=theme["primary"], fg="#ffffff", relief=tk.FLAT, padx=18, pady=5,
-                  cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
-                  activebackground=theme["primary_hover"]).pack(side=tk.RIGHT)
+        save_button = tk.Button(actions, text="保存并用于构建", command=_save_and_close,
+                                bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
+                                padx=18, pady=5,
+                                cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+                                activebackground=theme["primary_hover"])
+        save_button.pack(side=tk.RIGHT)
         tk.Button(actions, text="关闭", command=dialog.destroy,
                   bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=14, pady=5,
                   cursor="hand2", font=("Microsoft YaHei UI", 9),
@@ -11159,6 +11446,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                         "roughness_source", "roughness_index", "mapping_step"):
                 if str(params.get(key) or "").strip():
                     overrides[key] = params.get(key)
+            # 资料库选择 / 本地分幅清单：**原样转发**（列表不清空、不字符串化）。
+            # 漏掉这三个键的后果很隐蔽：预览②勾了库内分幅，工作簿却静默走本地 tif。
+            for key in ("terrain_selections", "roughness_selections", "terrain_files"):
+                value = params.get(key)
+                if isinstance(value, list) and value:
+                    overrides[key] = list(value)
             result = mup_project_excel_fill.build_workbook(
                 params["work_dir"], xlsx,
                 template=_Path(params["template"]) if params.get("template") else None,

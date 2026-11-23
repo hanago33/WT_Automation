@@ -395,6 +395,77 @@ class WizardPanelHarness(unittest.TestCase):
             # 创建的 Toplevel，仍按既有约定用 getattr 取方法。
             getattr(dialog, "destroy")()
 
+    def _preview_summary(self, tmp):
+        return {
+            "project_name": "DEMO",
+            "work_dir": tmp,
+            "terrain_file": os.path.join(tmp, "terrain.tif"),
+            "terrain_selection": "crs_4531",
+            "cft_info_file": os.path.join(tmp, "CFT信息.txt"),
+            "masts": [{"mastName": "M1"}],
+            "mast_data": [{"mastName": "M1", "tim": "m1-tim.txt"}],
+            "turbines": [{"name": "J1"}],
+            "turbine_curve": "wtg.wtg",
+            "roughness_source": "builtin",
+            "roughness_index": "ESA2020.txt",
+            "utm_x": "1", "utm_y": "2", "domain_radius_r": "3",
+        }
+
+    def _preview_buttons(self):
+        buttons = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Button):
+                    buttons.append(child)
+                walk(child)
+
+        for widget in self.root.winfo_children():
+            if isinstance(widget, tk.Toplevel):
+                walk(widget)
+        return buttons
+
+    def test_preview_has_add_local_files_button(self):
+        """本地地形列表旁必须有「添加文件…」按钮（浏览 .tif/.tiff）。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+        labels = [str(button.cget("text")) for button in self._preview_buttons()]
+        self.assertTrue(any("添加文件" in text for text in labels), labels)
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            getattr(dialog, "destroy")()
+
+    def test_preview_scan_without_db_only_prompts(self):
+        """没填目标库时点扫描：只提示，不起扫描线程、不碰库。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app.wizard_db_var.set("")
+        self.app._wizard_open_project_preview()
+        scan = [button for button in self._preview_buttons()
+                if "扫描资料库" in str(button.cget("text"))]
+        self.assertTrue(scan)
+        scan[0].invoke()
+        kinds = [call.args[0] for call in self.app._datalayer_dlg.call_args_list]
+        self.assertIn("showinfo", kinds)
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            getattr(dialog, "destroy")()
+
     def test_wizard_goto_fix_maps_sheet_to_simple_section(self):
         self.app._wizard_last_failed_sheet = "roughness"
         self.app._wizard_goto_fix()
@@ -476,6 +547,212 @@ class RecentLogHeaderTests(unittest.TestCase):
         self.assertNotIn("最近一次", header)
         self.assertIn("old-line", captured[1])
         self.assertIn("newer-line", captured[2])
+
+
+class LibrarySelectionHelperTests(unittest.TestCase):
+    """项目参数预览②的资料库选择 helper（纯逻辑，不开真窗口）。
+
+    覆盖：id/标题两种匹配、旧参数标题式选择能勾回、vault 条目不可选、
+    已保存但没扫到的选择补占位行、本地路径去重、保存前逐条解析的
+    「拦住 / 只提示」分流。
+    """
+
+    def _entry(self, entry_id, title, kind="file"):
+        class _Entry:
+            def __init__(self, entry_id, title, kind):
+                self.id = entry_id
+                self.title = title
+                self.kind = kind
+
+            def label(self):
+                return "[{}]地形 {} · x.tif".format(
+                    {"file": "文件", "ogc": "在线", "vault": "仓库"}.get(
+                        self.kind, "未知"), self.title)
+        return _Entry(entry_id, title, kind)
+
+    def test_match_by_id_case_insensitive(self):
+        rows = [("G1", "[文件]地形 实测地形 · a.tif"),
+                ("G2", "[在线]地形 ESA · b")]
+        self.assertEqual(WT_Launcher._match_saved_selection_indices(rows, ["g1"]), {0})
+
+    def test_match_by_title_from_label(self):
+        rows = [("G1", "[文件]地形 实测地形 · a.tif"),
+                ("G2", "[在线]地形 ESA · b")]
+        self.assertEqual(
+            WT_Launcher._match_saved_selection_indices(rows, ["实测地形"]), {0})
+
+    def test_match_by_explicit_title_column(self):
+        rows = [("G1", "任意标签", "实测地形")]
+        self.assertEqual(
+            WT_Launcher._match_saved_selection_indices(rows, ["实测地形"]), {0})
+
+    def test_no_match_returns_empty(self):
+        rows = [("G1", "[文件]地形 实测地形 · a.tif")]
+        self.assertEqual(WT_Launcher._match_saved_selection_indices(rows, ["别的"]), set())
+
+    def test_label_title_extraction(self):
+        self.assertEqual(
+            WT_Launcher._library_label_title("[文件]地形 实测地形 · a.tif · EPSG:4321"),
+            "实测地形")
+        self.assertEqual(
+            WT_Launcher._library_label_title("[已保存] 旧选择"), "旧选择")
+        self.assertEqual(WT_Launcher._library_label_title(""), "")
+
+    def test_build_library_rows_skips_vault_and_keeps_saved(self):
+        entries = [self._entry("G1", "实测地形", "file"),
+                   self._entry("V1", "仓库里的文件", "vault")]
+        rows = WT_Launcher._build_library_rows(entries, ["G1", "旧条目"])
+        selectors = [selector for selector, _label in rows]
+        self.assertEqual(selectors, ["G1", "旧条目"])
+        self.assertIn("当前扫描未找到", rows[1][1])
+
+    def test_build_library_rows_only_takes_ogc_and_file(self):
+        """可选列表只收 kind in (ogc, file)：vault 未入库、unknown 无来源都不可选。"""
+        entries = [self._entry("G1", "实测地形", "file"),
+                   self._entry("G2", "在线地形", "ogc"),
+                   self._entry("V1", "仓库里的文件", "vault"),
+                   self._entry("U1", "无来源条目", "unknown")]
+        rows = WT_Launcher._build_library_rows(entries, [])
+        self.assertEqual([selector for selector, _label in rows], ["G1", "G2"])
+
+    def test_scan_notes_report_vault_limit(self):
+        """vault 扫描达到上限时，状态栏必须说「只显示前 N 个」。"""
+
+        class _Vault:
+            kind = "vault"
+            note = "vault 中已存在但 GeoData 目录未登记（需先在 MUP 资料库导入）；" \
+                   "扫描只显示前 500 个文件"
+
+        class _Plain:
+            kind = "file"
+            note = ""
+
+        text = WT_Launcher._library_scan_notes([_Plain()], [_Vault()])
+        self.assertIn("仅显示前 500 个文件", text)
+        self.assertIn("其余未列出", text)
+        # 没达到上限时不说这句
+        text = WT_Launcher._library_scan_notes([_Plain()], [])
+        self.assertNotIn("仅显示前", text)
+
+    def test_excel_chain_worker_forwards_library_selection_lists(self):
+        """P0：预览②勾的库内分幅/本地分幅必须原样进 build_workbook 的 overrides。
+
+        漏掉这三个键的后果很隐蔽：工作簿静默走本地 tif，用户以为挂的是库内分幅。
+        """
+        import mup_excel_build
+        import mup_project_excel_fill
+
+        captured = {}
+
+        class _FakeResult:
+            ok = True
+            warnings = []
+            missing = []
+            errors = []
+            workbook_path = "fake.xlsx"
+            rows = {}
+
+        def _fake_build_workbook(work_dir, out_xlsx, template=None, overrides=None):
+            captured["overrides"] = overrides
+            return _FakeResult()
+
+        app = object.__new__(WT_Launcher.LauncherApp)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        params = {
+            "work_dir": tmp,
+            "mode": "build",
+            "template": "",
+            "xlsx": os.path.join(tmp, "out.xlsx"),
+            "db": "MUPLocalDb_demo_verify",
+            "out_dir": os.path.join(tmp, "out"),
+            "vault_root": "",
+            "site_name": "S",
+            "synthesis_name": "",
+            "skip_synthesis": False,
+            "apply": False,
+            "terrain_selections": ["g-tile-a", {"id": "g-tile-b"}],
+            "roughness_selections": ["ROUGH_1"],
+            "terrain_files": [r"D:\tiles\1.tif"],
+        }
+        with patch.object(mup_project_excel_fill, "build_workbook",
+                          _fake_build_workbook), \
+                patch.object(mup_excel_build, "run_chain", return_value={
+                    "ok": True, "warnings": [], "steps": [], "errors": [],
+                    "stopped": None, "rollback_summary": None}):
+            code, _manifest = app._excel_chain_worker(
+                params, lambda *args, **kwargs: None)
+        self.assertEqual(code, 0)
+        overrides = captured["overrides"]
+        self.assertEqual(overrides["terrain_selections"],
+                         ["g-tile-a", {"id": "g-tile-b"}])
+        self.assertEqual(overrides["roughness_selections"], ["ROUGH_1"])
+        self.assertEqual(overrides["terrain_files"], [r"D:\tiles\1.tif"])
+        # 原样转发：不能被字符串化、不能被清空
+        self.assertIsInstance(overrides["terrain_selections"], list)
+        self.assertIsInstance(overrides["terrain_files"], list)
+
+    def test_merge_local_paths_dedupes_and_keeps_order(self):
+        merged = WT_Launcher._merge_local_paths(
+            [r"D:\a\1.tif"], [r"D:\a\1.tif", r"D:\a\2.tif"])
+        self.assertEqual(merged, [r"D:\a\1.tif", r"D:\a\2.tif"])
+
+    def test_validate_selection_rows_ok(self):
+        errors, warnings = WT_Launcher._validate_selection_rows(
+            {"terrain": ["G1"]}, lambda kind, selector: {"id": selector})
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+
+    def test_validate_selection_rows_blocks_missing_entry(self):
+        import mup_environment_library as mel
+        import mup_weather_import as mw
+
+        def resolve(kind, selector):
+            raise mel.LibraryError(
+                mw.ImportCode.PRECONDITION, "库内没有地形条目 {}".format(selector))
+
+        errors, warnings = WT_Launcher._validate_selection_rows(
+            {"terrain": ["G1"]}, resolve,
+            db_guard_code=mw.ImportCode.DB_GUARD)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("库内没有地形条目", errors[0])
+        self.assertEqual(warnings, [])
+
+    def test_validate_selection_rows_warns_when_db_unreachable(self):
+        import mup_environment_library as mel
+        import mup_weather_import as mw
+
+        def resolve(kind, selector):
+            raise mel.LibraryError(
+                mw.ImportCode.DB_GUARD,
+                "无法读取 MUPLocalDb_x_verify.dbo.GeoData: "
+                "Login failed for user 'mup': Password=secret")
+
+        errors, warnings = WT_Launcher._validate_selection_rows(
+            {"terrain": ["G1"]}, resolve,
+            db_guard_code=mw.ImportCode.DB_GUARD)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("资料库不可达", warnings[0])
+        self.assertNotIn("secret", warnings[0])
+        self.assertIn("<REDACTED>", warnings[0])
+
+    def test_validate_selection_rows_reports_each_selector(self):
+        def resolve(kind, selector):
+            if selector == "bad":
+                raise RuntimeError("条目不可用")
+            return {"id": selector}
+
+        errors, _warnings = WT_Launcher._validate_selection_rows(
+            {"terrain": ["G1", "bad"], "roughness": ["R1"]}, resolve)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("bad", errors[0])
+
+    def test_redact_credentials_masks_password(self):
+        text = WT_Launcher._redact_credentials(
+            "Login failed: Password=hunter2; Server=db01")
+        self.assertNotIn("hunter2", text)
+        self.assertIn("<REDACTED>", text)
 
 
 if __name__ == "__main__":

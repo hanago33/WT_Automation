@@ -1451,6 +1451,162 @@ def _wait_summary(frame: dict) -> dict:
     return {key: frame.get(key) for key in keys if key in frame}
 
 
+# --- 资料库 geodata 选择器校验（2026-11-23） ---------------------------------
+# geodata 列写的是「资料库条目」：GeoData.Id 或 GeoData.Title。校验口径与
+# mup_environment_library.resolve_entry 一致（同一份判据，不在这里另造一套）：
+#   · 先按 Id 精确匹配（大小写不敏感）；匹配不到再按 Title 匹配；
+#   · 命中多行 = 多义：硬错误，不静默取第一条；
+#   · 命中的行既无 OGCStream_Id 也无 File_Id = 没有可挂载的来源：硬错误；
+#   · 一条都匹配不到：硬错误，提示先扫描/导入。
+#
+# 读通道纪律：**每个 sheet 最多查一次**（terrain 一次 Nature=1、roughness 一次
+# Nature=2），行内解析在内存里做，避免 N+1 打库。query_rows 为空（离线 dry-run）
+# 或 db 为空：整段跳过，保持离线可用。
+
+GEODATA_NATURE_TERRAIN = 1
+GEODATA_NATURE_ROUGHNESS = 2
+GEODATA_NATURE_LABEL = {GEODATA_NATURE_TERRAIN: "地形",
+                        GEODATA_NATURE_ROUGHNESS: "粗糙度"}
+
+
+def _geodata_catalog_sql(nature: int) -> str:
+    """一次性拉某个类别的 GeoData 目录（Id / Title / 两个来源列）。"""
+    return ("SELECT ISNULL(CAST(g.Id AS varchar(80)),''), ISNULL(g.Title,''), "
+            "ISNULL(CAST(g.OGCStream_Id AS varchar(80)),''), "
+            "ISNULL(CAST(g.File_Id AS varchar(80)),'') "
+            "FROM dbo.GeoData g WHERE g.Nature = {} ORDER BY g.Title, g.Id;".format(
+                int(nature)))
+
+
+def _geodata_text(value: Any) -> str:
+    """SQL 文本列归一：sqlcmd 的 NULL 字面量与真 NULL 都当空串。"""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return "" if text.upper() == "NULL" else text
+
+
+def geodata_catalog(query_rows: Callable, db: str, nature: int) -> list[dict]:
+    """一次查询 → 该类别的 GeoData 目录条目列表（纯逻辑，可注入假 query_rows 测）。"""
+    rows = query_rows(db, _geodata_catalog_sql(nature))
+    catalog: list[dict] = []
+    for row in rows or []:
+        cells = [_geodata_text(cell) for cell in list(row)]
+        cells += [""] * (4 - len(cells))
+        catalog.append({"id": cells[0], "title": cells[1],
+                        "ogc_stream_id": cells[2], "file_id": cells[3]})
+    return catalog
+
+
+def resolve_geodata_selector(catalog: list[dict], selector: str) -> tuple[str, dict, int]:
+    """按 Id/Title 解析一条目录条目 → (状态, 条目, 命中行数)。
+
+    状态：ok（命中且有可挂载来源）/ missing（库里没有）/ ambiguous（多义）/
+    no-source（命中但既无 OGCStream_Id 也无 File_Id）。
+    """
+    want = str(selector or "").strip().lower()
+    if not want:
+        return "missing", {}, 0
+    exact = [e for e in catalog if str(e.get("id") or "").strip().lower() == want]
+    if not exact:
+        exact = [e for e in catalog
+                 if str(e.get("title") or "").strip().lower() == want]
+    if len(exact) > 1:
+        return "ambiguous", exact[0], len(exact)
+    if not exact:
+        return "missing", {}, 0
+    entry = exact[0]
+    if not (entry.get("ogc_stream_id") or entry.get("file_id")):
+        return "no-source", entry, 1
+    return "ok", entry, 1
+
+
+_CREDENTIAL_RE = re.compile(
+    r"(?i)\b(password|pwd|user\s*id|uid|username)\s*=\s*[^;,\s\"']+")
+
+
+def _safe_error_text(exc: Any, limit: int = 300) -> str:
+    """异常文本 → 可安全展示的一行（脱敏凭据 + 截断，不回显完整 SQL）。"""
+    text = str(exc if exc is not None else "").strip()
+    text = _CREDENTIAL_RE.sub(lambda m: "{}={}".format(m.group(1), "<REDACTED>"), text)
+    text = text.replace("\r", " ").replace("\n", " ")
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return text
+
+
+def validate_geodata_selectors(rows: list[dict], sheet: str, nature: int,
+                               query_rows: Optional[Callable], db: Optional[str],
+                               errors: list, warnings: list) -> None:
+    """校验某 sheet 的 geodata 列（硬错误写进 errors，库不可达写进 warnings）。"""
+    if query_rows is None or not db:
+        return
+    wanted = [(row, str(row.get("geodata") or "").strip()) for row in rows or []]
+    wanted = [(row, text) for row, text in wanted if text]
+    if not wanted:
+        return
+    label = GEODATA_NATURE_LABEL.get(int(nature), "资料")
+    try:
+        catalog = geodata_catalog(query_rows, db, nature)
+    except Exception as exc:  # noqa: BLE001 —— 读不到库不等于条目不存在，不硬拦
+        warnings.append("{} 资料库校验跳过：读不到 {} 的 GeoData 目录（{}）".format(
+            sheet, label, _safe_error_text(exc)))
+        return
+    for row, selector in wanted:
+        where = "{} 第 {} 行".format(sheet, row.get("_row"))
+        status, _entry, count = resolve_geodata_selector(catalog, selector)
+        if status == "ok":
+            continue
+        if status == "missing":
+            errors.append("{} geodata={!r}：资料库没有该条目，请先扫描/导入"
+                          "（把已登记的条目名写进 geodata 列）".format(where, selector))
+        elif status == "ambiguous":
+            errors.append("{} geodata={!r}：资料库里有 {} 条同名条目，无法唯一解析，"
+                          "请改用 GeoData.Id".format(where, selector, count))
+        else:
+            errors.append("{} geodata={!r}：命中的资料库行既无 OGCStream_Id 也无 "
+                          "File_Id，没有可挂载的来源，请改选已登记的条目"
+                          .format(where, selector))
+
+
+def _is_true(value: Any) -> bool:
+    """布尔列的真值判定（解析层给 True/False/None，字符串也兼容）。"""
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "是")
+    return False
+
+
+def _validate_stack_rows(rows: list[dict], sheet: str, default_site: Optional[str],
+                          is_mount_row, errors: list) -> None:
+    """同一站点的第 2+ 行挂载必须 stack=true。
+
+    不置 stack 的第二层挂载会与既有挂载**撞名**（EnvironmentData 名字相同），
+    链要到写库阶段才以 name_exists 失败——用户看到的是写库失败，不是「这行少填了
+    一个 stack」。这里提前拦，并给出修法：给本行加 stack=true（叠加一层），
+    或把两行合并成一行。
+    """
+    counters: dict[str, int] = {}
+    kind = "地形" if sheet == "terrain" else "粗糙度"
+    for row in rows or []:
+        if not is_mount_row(row):
+            continue
+        site = str(row.get("site") or default_site or "").strip()
+        counters[site] = counters.get(site, 0) + 1
+        if counters[site] < 2:
+            continue
+        if _is_true(row.get("stack")):
+            continue
+        where = "{} 第 {} 行".format(sheet, row.get("_row"))
+        errors.append(
+            "{} 是站点 {} 的第 {} 行{}挂载：必须置 stack=true（stack 列填 true，"
+            "表示在既有挂载之外再挂一层）——不叠加就会与既有挂载撞名，"
+            "链要到写库阶段才以 name_exists 失败；修法：给本行加 stack=true，"
+            "或把两行合并成一行".format(
+                where, site or "（未指定）", counters[site], kind))
+
+
 def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                     query_rows: Optional[Callable] = None,
                     db: Optional[str] = None,
@@ -1516,6 +1672,16 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         has_tif = bool(row.get("tif"))
         has_tiles = bool(row.get("tiles"))
         has_geodata = bool(row.get("geodata"))
+        # 库内条目/流挂载与 tif 专属列互斥：mount-site 与 wkt-file 只属于 tif 模式，
+        # 与 mount-stream / geodata 同给会让「谁来挂载」变成两套说法。
+        if has_stream or has_geodata:
+            if row.get("mount-site"):
+                errors.append("{} mount-stream/geodata 模式不支持 mount-site 列"
+                              "（该列只属于 tif 模式；库内条目的挂载由接口自己处理）"
+                              .format(where))
+            if row.get("wkt-file"):
+                errors.append("{} mount-stream/geodata 模式不支持 wkt-file 列"
+                              "（该列只属于 tif 模式）".format(where))
         # 2026-11-16 三选一 → 2026-11-23 四选一：geodata 是「库内已登记条目」，
         # 与 mount-stream（按流名）/ tif（本地文件导入）/ tiles（只声明）互斥。
         declared = sum(1 for flag in (has_stream, has_tif, has_tiles, has_geodata) if flag)
@@ -1545,6 +1711,10 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             if row.get("mount-site") and not (row.get("site") or default_site):
                 errors.append("{} tif+mount-site 需要 site 列".format(where))
 
+    # 资料库条目校验（2026-11-23）：terrain 用 Nature=1，每个 sheet 只查一次库。
+    validate_geodata_selectors(terrain_rows, "terrain", GEODATA_NATURE_TERRAIN,
+                               query_rows, db, errors, warnings)
+
     roughness_rows = tables.get("roughness", [])
     for row in roughness_rows:
         where = "roughness 第 {} 行".format(row["_row"])
@@ -1557,6 +1727,21 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                           .format(where))
         # 分幅只解析+校验+进报告：tiles 是按名声明；要挂载请用 geodata + stack 多行。
         _validate_tile_columns(row, where, ROUGHNESS_TILE_DEG, errors, warnings)
+
+    # 资料库条目校验（2026-11-23）：roughness 用 Nature=2，同样只查一次库。
+    validate_geodata_selectors(roughness_rows, "roughness", GEODATA_NATURE_ROUGHNESS,
+                               query_rows, db, errors, warnings)
+
+    # 同一站点的第 2+ 行挂载必须 stack=true（否则写库阶段才以 name_exists 失败）。
+    _validate_stack_rows(
+        terrain_rows, "terrain", default_site,
+        lambda row: (bool(row.get("mount-stream")) or bool(row.get("geodata"))
+                     or (bool(row.get("tif")) and _is_true(row.get("mount-site")))),
+        errors)
+    _validate_stack_rows(
+        roughness_rows, "roughness", default_site,
+        lambda row: bool(row.get("source")) or bool(row.get("geodata")),
+        errors)
 
     weather_rows = tables.get("weather", [])
     for row in weather_rows:

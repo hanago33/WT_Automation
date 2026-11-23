@@ -249,12 +249,14 @@ def _selection_selector(item: Any) -> str:
     """资料库选择项 → GeoData 选择器（Id 优先，其次 Title）。
 
     UI 存的是 `mup_environment_library.LibraryEntry.to_dict()`（也允许裸字符串），
-    写者 `--mount-geodata` / `--geodata` 按 Id 或 Title 精确解析。
+    写者 `--mount-geodata` / `--geodata` 按 Id 或 Title 精确解析。**不回退到
+    label**：label 是给人看的展示串（带 `[文件]`/`[在线]` 前缀与 EPSG 后缀），
+    写者按它精确匹配必然查不到——回退到 label 会把「看着有值」变成「写库失败」。
     """
     if isinstance(item, str):
         return item.strip()
     if isinstance(item, dict):
-        for key in ("selector", "id", "title", "label"):
+        for key in ("selector", "id", "title"):
             value = _text(item.get(key))
             if value:
                 return value
@@ -429,6 +431,13 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         for index, selector in enumerate(roughness_selections):
             row: dict = {
                 "site": site_name,
+                # 模板第 2 行的默认 source/replace 会经 _write_workbook 的
+                # merged=dict(defaults) 合并进每一行：source 与 geodata 互斥
+                # （validate_tables 必报「二选一」）、replace 与 stack 互斥
+                # （写者 exit INPUT）。选择行必须显式清掉（照 terrain 行清
+                # mount-stream 的形状）。
+                "source": None,
+                "replace": False,
                 "geodata": selector,
                 "file-order-index": index,
                 "stack": True if index else None,
