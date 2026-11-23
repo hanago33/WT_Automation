@@ -129,6 +129,9 @@ DEFAULT_TARGET_EPSG = 4531
 OFFICIAL_WKT_4531 = 'PROJCS["CGCS2000 / 3-degree Gauss-Kruger zone 43", GEOGCS["China Geodetic Coordinate System 2000", DATUM["China 2000", SPHEROID["CGCS2000", 6378137, 298.257222101, AUTHORITY["EPSG", "1024"]], AUTHORITY["EPSG", "1043"]], PRIMEM["Greenwich", 0, AUTHORITY["EPSG", "8901"]], UNIT["degree", 0.0174532925199433], AXIS["Geodetic longitude", EAST], AXIS["Geodetic latitude", NORTH], AUTHORITY["EPSG", "4490"]], UNIT["m", 1], PROJECTION["Transverse_Mercator", AUTHORITY["EPSG", "9807"]], PARAMETER["central_meridian", 129], PARAMETER["latitude_of_origin", 0], PARAMETER["scale_factor", 1], PARAMETER["false_easting", 43500000], PARAMETER["false_northing", 0], AUTHORITY["EPSG", "4531"], AXIS["Easting", EAST], AXIS["Northing", NORTH]]'
 DEFAULT_WKT_PATH = Path(__file__).with_name("wkt_4531_official.txt")
 OROGRAPHY_REL = "DATAFILES\\OROGRAPHY"
+# dbo.Files.Path 的分隔符口径（库内是反斜杠路径，与 OROGRAPHY_REL 一致）。
+# 收养模式要把「文件当前在 vault 里的相对路径」写进 Path，跨平台都得用反斜杠。
+PATH_SEP = "\\"
 DISC_FILE_OROGRAPHY = "MTDFileOrography"
 DISC_GEODATA_FILE = "MTDGeoDataFile"
 DISC_DS_FILE = "MTDSiteEnvironmentFileDataSource"
@@ -754,6 +757,9 @@ class WritePlan:
     site: Optional[SiteMount] = None
     sql: str = ""
     rollback_sql: str = ""
+    # 收养模式（--adopt-vault-file）：源 GeoTIFF **已在 vault 内**，本次只登记
+    # Files + GeoData 两行——不复制、不写文件 journal、失败也不删原文件。
+    adopt: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -762,6 +768,7 @@ class WritePlan:
             "epsg": self.epsg, "footprint_len": len(self.footprint),
             "owner_id": self.owner_id, "tif": self.meta.to_dict(),
             "site_mount": self.site.to_dict() if self.site else None,
+            "adopt": self.adopt,
         }
 
 
@@ -800,9 +807,17 @@ def _resolve_vault(explicit: Optional[Path]) -> tuple[Path, Optional[Path]]:
     return Path(root), Path(prod) if prod else None
 
 
-def _same_name_conflicts(db: str, spec: TerrainSpec, display_name: str) -> list[mw.ImportIssue]:
+def _same_name_conflicts(db: str, spec: TerrainSpec, display_name: str,
+                         rel: Optional[str] = None) -> list[mw.ImportIssue]:
+    """同名/同路径冲突（fail-closed）。
+
+    rel 缺省是「复制进 vault 的目标相对路径」（DATAFILES\\OROGRAPHY\\<名>）；
+    收养模式传**文件当前在 vault 里的相对路径**（含子目录），冲突判据才是
+    「这条 Files.Path 已被登记过」，而不是「磁盘上已有这个文件」——
+    收养的文件本来就在磁盘上。
+    """
     issues: list[mw.ImportIssue] = []
-    rel = f"{OROGRAPHY_REL}\\{display_name}"
+    rel = rel or f"{OROGRAPHY_REL}\\{display_name}"
     try:
         if mw._query_rows(db, f"SELECT TOP 1 Id FROM dbo.Files WHERE Path={mw._sql_text(rel)};"):
             issues.append(mw.ImportIssue(mw.ImportCode.CONFLICT, f"Files.Path 已存在: {rel}"))
@@ -811,6 +826,37 @@ def _same_name_conflicts(db: str, spec: TerrainSpec, display_name: str) -> list[
     except Exception as exc:
         issues.append(mw.ImportIssue(mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}"))
     return issues
+
+
+def _adopt_vault_rel(src: Path, vault_root: Path) -> tuple[Optional[str], Optional[mw.ImportResult]]:
+    """收养模式：算出源文件在 vault 里的相对路径（含子目录），并做存在性/越界把关。
+
+    口径：
+    - 先 resolve()（软链接一并解开）——用户给的是绝对路径，符号链接指向 vault 外的
+      文件必须拒，否则「登记 vault 内文件」就变成登记 vault 外的任意文件。
+    - 相对路径保留**文件当前在 vault 里的位置**（含子目录），不搬到
+      DATAFILES/OROGRAPHY：内网分幅 tif 本来躺在哪个目录，登记的 Path 就是哪个。
+    - 越界用 DB_GUARD（不是 INPUT）：这是「写库守卫」层的红线，与生产库守卫同族。
+    """
+    try:
+        resolved = Path(src).resolve()
+        root = Path(vault_root).resolve()
+    except OSError as exc:
+        msg = "路径解析失败: %s" % exc
+        return None, mw.ImportResult(False, mw.ImportCode.INPUT, msg)
+    if not resolved.is_file():
+        msg = "待收养文件不存在: %s" % resolved
+        return None, mw.ImportResult(False, mw.ImportCode.INPUT, msg)
+    try:
+        rel = resolved.relative_to(root)
+    except ValueError:
+        msg = "待收养文件不在 --vault-root 内（越界拒绝）: %s 不属于 %s" % (resolved, root)
+        return None, mw.ImportResult(False, mw.ImportCode.DB_GUARD, msg)
+    text = str(rel).replace("/", PATH_SEP)
+    if not text:
+        msg = "待收养路径无效: %s" % resolved
+        return None, mw.ImportResult(False, mw.ImportCode.INPUT, msg)
+    return text, None
 
 
 # --- 挂载行公用件（流挂载与文件首挂共用，口径同 mup_roughness_import）------
@@ -1140,7 +1186,17 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
                site: Optional[str] = None, wkt_file: Optional[Path] = None,
                allow_projection_overwrite: bool = False,
                mount_site: bool = False,
-               case_selector: Optional[str] = None) -> mw.ImportResult:
+               case_selector: Optional[str] = None,
+               vault_rel_path: Optional[str] = None,
+               adopt: bool = False) -> mw.ImportResult:
+    """落库计划（Files + GeoData 两行，可选站点挂载三行）。
+
+    vault_rel_path / adopt 是收养模式（--adopt-vault-file）的入口参数：
+    - vault_rel_path：写进 dbo.Files.Path 的相对路径（收养模式=文件当前在 vault
+      里的相对位置，含子目录；缺省=复制目标 DATAFILES/OROGRAPHY/<名>）。
+    - adopt：标记「源文件已在 vault 内」，落库阶段不复制、不写文件 journal、
+      失败也不删原文件。
+    """
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
@@ -1182,7 +1238,10 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
         corners = fp.data["corners"]
     fp_text = footprint_json(corners)
 
-    conflicts = _same_name_conflicts(db, spec, meta.path.name)
+    display_name = meta.path.name
+    # 收养模式：rel = 文件当前在 vault 里的相对路径（含子目录）；复制模式：默认落点。
+    rel = vault_rel_path or f"{OROGRAPHY_REL}\\{display_name}"
+    conflicts = _same_name_conflicts(db, spec, display_name, rel=rel)
     if conflicts:
         return mw.ImportResult(False, conflicts[0].code, "同名/冲突拒绝（fail-closed）",
                                issues=conflicts)
@@ -1205,8 +1264,6 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
             return mount_result
 
     file_id, geodata_id = str(uuid.uuid4()), str(uuid.uuid4())
-    display_name = meta.path.name
-    rel = f"{OROGRAPHY_REL}\\{display_name}"
     # 用户/Excel 可输中文的文本列（Path 内含文件名、DisplayName、Title、Description、
     # FileName）走 _sql_text；GUID/Discriminator/生成的 ASCII FootprintJSON 维持 _lit。
     stmts: list[str] = [
@@ -1284,7 +1341,8 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
     plan = WritePlan(
         spec=spec, meta=meta, file_id=file_id, geodata_id=geodata_id,
         display_name=display_name, vault_rel_path=rel, footprint=fp_text, epsg=epsg,
-        owner_id=resolved_owner, site=mount_obj, sql=sql, rollback_sql=rollback_sql)
+        owner_id=resolved_owner, site=mount_obj, sql=sql, rollback_sql=rollback_sql,
+        adopt=adopt)
     result_data = {"plan": plan.to_dict(), "plan_obj": plan, "footprint_corners": corners}
     if mount_result is not None and mount_result.issues:
         result_data["warnings"] = [i.to_dict() for i in mount_result.issues]
@@ -1987,6 +2045,40 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
     return mw.ImportResult(True, mw.ImportCode.OK, "写后校验通过", data={"counts": expected})
 
 
+def _apply_adopt_plan(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
+    """收养模式落库：只登记 Files + GeoData 两行（原文件原地不动）。
+
+    与 --tif 的关键差别（这三点是本模式的全部安全承诺）：
+    1. 不复制：源文件本来就在 vault 内，copyfile 一次都不调用；
+    2. 不写文件 journal：没有「我写的文件」可撤销，也就没有误删别人文件的可能；
+    3. 失败不删原文件：写库失败只报错，写后校验失败只回滚库行
+       （plan.rollback_sql 只有两条 DELETE），原文件字节不变。
+    """
+    ok, out, err = mw._run_sql(db, plan.sql)
+    if not ok:
+        msg = "写库失败: %s" % (err or out)
+        data = {"file_journal": {"ok": True, "skipped": "收养模式不写文件 journal"}}
+        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, msg, data=data)
+    verified = _verify(db, plan, vault_root)
+    if verified.ok:
+        return verified
+    # 写后校验失败：只撤库行，不碰原文件。
+    db_rollback = mw._rollback_db(db, plan.rollback_sql)
+    data = dict(verified.data or {})
+    data["db_rollback"] = db_rollback
+    data["auto_rollback"] = db_rollback
+    data["file_journal"] = {"ok": True, "skipped": "收养模式不删原文件"}
+    failures = []
+    if not db_rollback.get("ok"):
+        detail = db_rollback.get("stderr") or db_rollback.get("stdout") or "未知错误"
+        failures.append("DB 回滚失败: %s" % detail)
+    message = verified.message
+    if failures:
+        message = "%s；%s" % (message, "；".join(failures))
+    return mw.ImportResult(False, verified.code, message, data=data,
+                           issues=verified.issues)
+
+
 def apply_plan(db: str, plan: WritePlan, vault_root: Path,
                allow_prod: bool = False, file_journal=None) -> mw.ImportResult:
     if mw.is_prod_db(db) and not allow_prod:
@@ -1994,6 +2086,9 @@ def apply_plan(db: str, plan: WritePlan, vault_root: Path,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if not mw.is_prod_db(db) and not apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    if plan.adopt:
+        # 收养模式：源文件已在 vault 内，一个字节都不写 vault（不复制/不删）。
+        return _apply_adopt_plan(db, plan, vault_root)
     target = vault_root / plan.vault_rel_path
     if target.exists():
         return mw.ImportResult(False, mw.ImportCode.CONFLICT, f"vault 目标文件已存在: {target}")
@@ -2085,7 +2180,13 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         target_epsg: int = DEFAULT_TARGET_EPSG,
         mount_site: bool = False,
         case_selector: Optional[str] = None,
-        file_journal=None) -> mw.ImportResult:
+        file_journal=None,
+        adopt: bool = False) -> mw.ImportResult:
+    """地形落库主流程（复制模式 / 收养模式）。
+
+    adopt=True 时（--adopt-vault-file）：tif_path 指向**已在 vault 内**的源文件，
+    本流程只登记 Files + GeoData 两行——不复制、不写文件 journal、失败不删原文件。
+    """
     # 生产库判定一律走 mw.is_prod_db（大小写归一）：SQL Server 库名不分大小写，
     # 直接比常量集合会让 muplocaldb 这类变体旁路门禁（P1，与粗糙度写者同口径）。
     if apply and mw.is_prod_db(db) and not allow_prod:
@@ -2103,6 +2204,28 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         return parsed
     meta: GeoTiffMeta = parsed.data["meta_obj"]
 
+    write_root: Optional[Path] = None
+    prod_root: Optional[Path] = None
+    vault_note: dict = {}
+    adopt_rel: Optional[str] = None
+    adopt_warnings: list[str] = []
+    if adopt:
+        # 收养模式要先把 vault 根定死：Files.Path 写的是「文件当前在 vault 里的
+        # 相对路径」，没有根就无从算起（复制模式的根在计划之后定，见下）。
+        try:
+            write_root, prod_root = _resolve_vault(vault_root)
+        except Exception as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc),
+                                   data={"vault": {"error": str(exc)}})
+        vault_note = {"write_root": str(write_root),
+                      "production_root": str(prod_root) if prod_root else None}
+        adopt_rel, adopt_err = _adopt_vault_rel(Path(tif_path), write_root)
+        if adopt_err is not None:
+            err_data = dict(adopt_err.data or {})
+            err_data["vault"] = vault_note
+            return mw.ImportResult(False, adopt_err.code, adopt_err.message,
+                                   data=err_data, issues=adopt_err.issues)
+
     work = Path(out_dir or (Path.cwd() / "terrain_import_out"))
     work.mkdir(parents=True, exist_ok=True)
 
@@ -2110,7 +2233,8 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         spec, meta, db, owner_id=spec.owner_id, target_epsg=target_epsg,
         footprint_override=footprint_override, site=site, wkt_file=wkt_file,
         allow_projection_overwrite=allow_projection_overwrite,
-        mount_site=mount_site, case_selector=case_selector)
+        mount_site=mount_site, case_selector=case_selector,
+        vault_rel_path=adopt_rel, adopt=adopt)
     if not planned.ok:
         return planned
     plan: WritePlan = planned.data["plan_obj"]
@@ -2119,21 +2243,28 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
     # `--vault-root` 缺失/无效吞成 plan.json 里的 `vault.error` 再 `return OK`，
     # 编排器只看到一条绿，等 --apply 时才炸；更糟的是「dry-run 通过」被当成
     # 「这条链可以跑」，掩盖了落点还没定这件事。
-    try:
-        write_root, prod_root = _resolve_vault(vault_root)
-    except Exception as exc:
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc),
-                               data={"vault": {"error": str(exc)}})
-    vault_note = {"write_root": str(write_root),
-                  "production_root": str(prod_root) if prod_root else None}
+    if write_root is None:
+        try:
+            write_root, prod_root = _resolve_vault(vault_root)
+        except Exception as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc),
+                                   data={"vault": {"error": str(exc)}})
+        vault_note = {"write_root": str(write_root),
+                      "production_root": str(prod_root) if prod_root else None}
 
     # 守卫口径归 mw.copy_vault_guard（weather/terrain/export 共用）：认不出生产参照
     # 也拒（fail-closed），旧写法 `if prod_root and ...` 会把「认不出」当成「没有」。
     # dry-run 同样要过：否则预览报绿、--apply 才拒，链级预检等于没做。
     refused = mw.copy_vault_guard(db, write_root, prod_root)
     if refused is not None:
-        return mw.ImportResult(False, refused.code, refused.message,
-                               data={"vault": vault_note})
+        if not adopt:
+            return mw.ImportResult(False, refused.code, refused.message,
+                                   data={"vault": vault_note})
+        # 收养模式一个字节都不写 vault（不复制、不删），copy_vault_guard 管的
+        # 「副本库不得把文件复制进生产 vault」在这里没有适用对象：源文件本来就在
+        # vault 里，我们只读它、把行登记进目标库。故降级为告警并在 payload 留痕。
+        adopt_warnings.append("收养模式不写 vault 文件（只读登记）；vault 复制守卫提示："
+                               + refused.message)
 
     (work / "plan.json").write_text(json.dumps({
         "spec": spec.__dict__, "tif": meta.to_dict(), "plan": plan.to_dict(),
@@ -2143,13 +2274,19 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
     (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
 
     if not apply:
-        return mw.ImportResult(True, mw.ImportCode.OK, "dry-run 完成（未写库、未复制文件）",
+        dry_msg = "dry-run 完成（未写库、未复制文件）"
+        if adopt:
+            dry_msg = "dry-run 完成（未写库；收养模式不复制、不删原文件）"
+        return mw.ImportResult(True, mw.ImportCode.OK, dry_msg,
                                data={"plan": plan.to_dict(), "out_dir": str(work),
                                      "vault": vault_note,
-                                     "warnings": planned.data.get("warnings")})
+                                     "warnings": _merge_warnings(
+                                         planned.data.get("warnings"), adopt_warnings)})
 
+    # 收养模式不碰文件 journal：没有「我写的文件」可撤销，也就没有误删原文件的可能。
+    journal_arg = None if adopt else file_journal
     applied = apply_plan(db, plan, write_root, allow_prod=allow_prod,
-                         file_journal=file_journal)
+                         file_journal=journal_arg)
     if not applied.ok:
         # P2-1/P1-1：回滚负载提升到顶层，编排器才能识别「写者已自行执行 DB 回滚」；
         # 只嵌在 verify 里会被链级回滚当成未执行，二次跑还原 INSERT 会主键冲突。
@@ -2157,17 +2294,27 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
             "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
             "out_dir": str(work), "vault": vault_note, "verify": applied.data,
             "file_journal": applied.data.get("file_journal"),
-            "journal_path": _journal_path_text(file_journal),
+            "journal_path": _journal_path_text(journal_arg),
             "db_rollback": applied.data.get("db_rollback"),
             "auto_rollback": applied.data.get("auto_rollback"),
-            "warnings": planned.data.get("warnings")})
+            "warnings": _merge_warnings(planned.data.get("warnings"), adopt_warnings)})
     # journal 收口在 dispatch（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
     return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
         "plan": plan.to_dict(), "verify": applied.data, "out_dir": str(work),
         "vault_file": str(write_root / plan.vault_rel_path), "vault": vault_note,
         "file_journal": applied.data.get("file_journal"),
-        "journal_path": _journal_path_text(file_journal),
-        "warnings": planned.data.get("warnings")})
+        "journal_path": _journal_path_text(journal_arg),
+        "warnings": _merge_warnings(planned.data.get("warnings"), adopt_warnings)})
+
+
+def _merge_warnings(issues, extra) -> list:
+    """把计划阶段的告警与本阶段补充告警合成一份列表（结构一致：dict）。"""
+    out = []
+    for item in issues or []:
+        out.append(item.to_dict() if hasattr(item, "to_dict") else item)
+    for text in extra or []:
+        out.append({"code": mw.ImportCode.INPUT, "message": text})
+    return out
 
 
 def _journal_path_text(file_journal) -> Optional[str]:
@@ -2211,6 +2358,10 @@ def _build_parser() -> argparse.ArgumentParser:
                     "--mount-stream/--mount-geodata 走站点地形挂载三行（create-terrain 表单直复刻）")
     p.add_argument("--tif", help="GeoTIFF 路径（原样字节复制进 vault）；"
                                  "与 --mount-stream / --mount-geodata 二选一")
+    p.add_argument("--adopt-vault-file", dest="adopt_vault_file",
+                   help="收养 vault 内既有 GeoTIFF（内网分幅）：按它在 --vault-root 下的"
+                        "相对路径（含子目录）登记 Files+GeoData 两行，不复制、不写文件"
+                        " journal、失败不删原文件；必须配 --vault-root，与 --tif 二选一")
     p.add_argument("--terrain-name", help="GeoData.Title（默认取 tif 主名）")
     p.add_argument("--target-epsg", type=int, default=DEFAULT_TARGET_EPSG,
                    help=f"目标投影（默认 {DEFAULT_TARGET_EPSG}；必须与 tif GeoKeys 一致）")
@@ -2297,9 +2448,18 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
     out_dir = Path(args.out_dir) if args.out_dir else None
     mount_stream = getattr(args, "mount_stream", None)
     mount_geodata = getattr(args, "mount_geodata", None)
+    adopt_file = getattr(args, "adopt_vault_file", None)
     if mount_stream and mount_geodata:
         return mw.ImportResult(False, mw.ImportCode.INPUT,
                                "--mount-stream 与 --mount-geodata 互斥，请只给一个地形来源")
+    if adopt_file and (mount_stream or mount_geodata):
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               "--adopt-vault-file 与 --mount-stream/--mount-geodata 互斥，"
+                               "请只给一个地形来源")
+    if adopt_file and args.tif:
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               "--adopt-vault-file 与 --tif 二选一："
+                               "收养的文件已在 vault 内，不需要也不允许再复制一份")
     if mount_stream or mount_geodata:
         file_only = [name for name, val in (
             ("--tif", args.tif), ("--vault-root", args.vault_root),
@@ -2307,7 +2467,8 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
             ("--terrain-name", args.terrain_name), ("--target-epsg",
                                                     args.target_epsg if args.target_epsg
                                                     != DEFAULT_TARGET_EPSG else None),
-            ("--mount-site", args.mount_site)) if val]
+            ("--mount-site", args.mount_site),
+            ("--adopt-vault-file", adopt_file)) if val]
         if file_only:
             return mw.ImportResult(
                 False, mw.ImportCode.INPUT,
@@ -2326,14 +2487,40 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         return run_stream_mount(spec, args.db, apply=args.apply,
                                 allow_prod=args.danger_write_prod, out_dir=out_dir)
 
-    if not args.tif:
+    if not args.tif and not adopt_file:
         return mw.ImportResult(
             False, mw.ImportCode.INPUT,
             "必须给 --tif <GeoTIFF>（文件导入 + 可选站点挂载）、"
+            "--adopt-vault-file <vault 内既有 GeoTIFF>、"
             "--mount-stream <地形流名> 或 --mount-geodata <资料库条目>（站点地形挂载三行）之一")
     if args.mount_site and not args.site:
         return mw.ImportResult(False, mw.ImportCode.INPUT,
                                "--mount-site 是站点首挂自建骨架，必须与 --tif + --site 同用")
+    if adopt_file:
+        # 收养模式：源文件已在 vault 内，只登记两行；不派生文件 journal
+        # （没有「我写的文件」可撤销，也就没有误删原文件的可能）。
+        if not args.vault_root:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                "--adopt-vault-file 必须配 --vault-root（要算文件在 vault 里的相对路径）")
+        adopt_path = Path(args.adopt_vault_file)
+        adopt_spec = TerrainSpec(
+            terrain_name=(args.terrain_name or adopt_path.stem).strip(),
+            access_level=args.access_level, owner_id=args.owner_id,
+            description=args.description,
+            file_order_index=args.file_order_index,
+            stack=bool(args.stack),
+            allow_duplicate_order=bool(args.allow_duplicate_order))
+        return run(
+            adopt_spec, adopt_path, args.db, apply=args.apply,
+            allow_prod=args.danger_write_prod, out_dir=out_dir,
+            vault_root=Path(args.vault_root), site=args.site,
+            footprint_override=args.footprint_json,
+            wkt_file=Path(args.wkt_file) if args.wkt_file else None,
+            allow_projection_overwrite=args.allow_projection_overwrite,
+            target_epsg=args.target_epsg,
+            mount_site=bool(args.mount_site), case_selector=args.case,
+            file_journal=None, adopt=True)
     tif_path = Path(args.tif)
     spec = TerrainSpec(
         terrain_name=(args.terrain_name or tif_path.stem).strip(),

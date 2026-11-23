@@ -495,5 +495,203 @@ class TestSqlTextTerrainBatchB(unittest.TestCase):
             self.assertIn("THEN 1 ELSE 0 END", first_sql)
 
 
+def _adopt_fake_db(db, sql, timeout=120, var_width=None):
+    """收养测试用的假库：只有冲突查询与 Owner 查询会命中。"""
+    s = sql.upper()
+    if "FROM DBO.FILES WHERE PATH" in s:
+        return []
+    if "FROM DBO.GEODATA WHERE TITLE" in s:
+        return []
+    if "MUPUSEROBJECT" in s:
+        return [["owner-1"]]
+    raise AssertionError("未预期的查询: " + sql)
+
+
+ADOPT_SUB = Path("DATAFILES") / "OROGRAPHY" / "tiles"
+ADOPT_REL = t.PATH_SEP.join(["DATAFILES", "OROGRAPHY", "tiles", "tile_a.tif"])
+
+
+class TestTerrainAdoptVaultFile(unittest.TestCase):
+    """--adopt-vault-file：收养 vault 内既有 GeoTIFF（内网分幅）。
+
+    三条安全承诺各有测试钉住：
+    1. 不复制（copyfile 一次都不调用）、不写文件 journal；
+    2. 失败只回滚库行，原文件字节不变（收养的文件不是我们写的，不能删）；
+    3. 路径越界（resolve 后不在 --vault-root 内）一律拒绝。
+    """
+
+    DB = "MUPLocalDb_adopt_verify"
+
+    def _make_vault(self, tmp):
+        vault = Path(tmp) / "vault"
+        target = vault / ADOPT_SUB / "tile_a.tif"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _write_tif(target, width=4, height=4)
+        return vault, target
+
+    def _plan(self, target):
+        meta = t.parse_geotiff(target).data["meta_obj"]
+        spec = t.TerrainSpec(terrain_name="TILE_A")
+        extra = {"owner_id": "owner-1", "vault_rel_path": ADOPT_REL, "adopt": True}
+        with mock.patch.object(t.mw, "_query_rows", side_effect=_adopt_fake_db):
+            with mock.patch.object(t.mw, "_pick_owner", return_value=("owner-1", "")):
+                res = t.build_plan(spec, meta, self.DB, **extra)
+        self.assertTrue(res.ok, res.message)
+        return res.data["plan_obj"]
+
+    def test_rel_keeps_nested_subdirectory(self):
+        """相对路径保留文件当前在 vault 里的位置（含子目录），不搬到 DATAFILES/OROGRAPHY。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, target = self._make_vault(tmp)
+            rel, err = t._adopt_vault_rel(target, vault)
+            self.assertIsNone(err)
+            self.assertEqual(rel, ADOPT_REL)
+
+    def test_rel_rejects_path_outside_vault(self):
+        """越界拒绝：resolve 后不在 --vault-root 内的文件一律不收养（DB_GUARD）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, _target = self._make_vault(tmp)
+            outside = Path(tmp) / "outside" / "tile_b.tif"
+            outside.parent.mkdir(parents=True, exist_ok=True)
+            _write_tif(outside, width=4, height=4)
+            rel, err = t._adopt_vault_rel(outside, vault)
+            self.assertIsNone(rel)
+            self.assertIsNotNone(err)
+            self.assertEqual(err.code, t.ImportCode.DB_GUARD)
+            self.assertIn("越界", err.message)
+
+    def test_rel_rejects_missing_file(self):
+        """文件必须真实存在。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir(parents=True, exist_ok=True)
+            rel, err = t._adopt_vault_rel(vault / "nope.tif", vault)
+            self.assertIsNone(rel)
+            self.assertIsNotNone(err)
+            self.assertEqual(err.code, t.ImportCode.INPUT)
+
+    def test_plan_uses_existing_rel_and_rollback_deletes_two_rows_only(self):
+        """收养计划的 Files.Path = 文件当前相对路径；rollback 只删两行，不碰物理文件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            _vault, target = self._make_vault(tmp)
+            plan = self._plan(target)
+            self.assertTrue(plan.adopt)
+            self.assertEqual(plan.vault_rel_path, ADOPT_REL)
+            self.assertIn("INSERT INTO dbo.Files", plan.sql)
+            self.assertIn("INSERT INTO dbo.GeoData", plan.sql)
+            self.assertIn(ADOPT_REL, plan.sql)
+            deletes = [ln for ln in plan.rollback_sql.splitlines()
+                       if ln.strip().upper().startswith("DELETE")]
+            self.assertEqual(len(deletes), 2)
+            self.assertTrue(any("dbo.GeoData" in d for d in deletes))
+            self.assertTrue(any("dbo.Files" in d for d in deletes))
+            # rollback 不含任何文件删除动作（物理文件路径一个都不该出现）
+            self.assertNotIn(".tif", plan.rollback_sql)
+            for banned in ("unlink", "os.remove", "shutil"):
+                self.assertNotIn(banned, plan.rollback_sql)
+
+    @mock.patch.object(t.shutil, "copyfile",
+                       side_effect=AssertionError("收养模式不得复制文件"))
+    @mock.patch.object(t.mup_file_journal, "as_journal",
+                       side_effect=AssertionError("收养模式不得写 journal"))
+    @mock.patch.object(t.mw, "_run_sql", return_value=(False, "", "boom"))
+    def test_apply_failure_keeps_original_file_and_never_copies(self, run_sql, journal, copyfile):
+        """写库失败：只报错，不复制、不写 journal、不删原文件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, target = self._make_vault(tmp)
+            before = target.read_bytes()
+            plan = self._plan(target)
+            res = t.apply_plan(self.DB, plan, vault)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, t.ImportCode.DB_WRITE)
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_bytes(), before)
+
+    @mock.patch.object(t.shutil, "copyfile",
+                       side_effect=AssertionError("收养模式不得复制文件"))
+    @mock.patch.object(t.mup_file_journal, "as_journal",
+                       side_effect=AssertionError("收养模式不得写 journal"))
+    @mock.patch.object(t.mw, "_run_sql", return_value=(True, "", ""))
+    @mock.patch.object(t, "_verify", return_value=t.mw.ImportResult(
+        True, t.ImportCode.OK, "写后校验通过"))
+    def test_apply_success_does_not_copy_or_touch_original(self, verify, run_sql, journal, copyfile):
+        """写库成功：copyfile 不调用、journal 不写、原文件字节不变。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, target = self._make_vault(tmp)
+            before = target.read_bytes()
+            plan = self._plan(target)
+            res = t.apply_plan(self.DB, plan, vault)
+            self.assertTrue(res.ok, res.message)
+            self.assertEqual(target.read_bytes(), before)
+            files = [p for p in vault.rglob("*") if p.is_file()]
+            self.assertEqual(files, [target])
+
+    @mock.patch.object(t.mw, "copy_vault_guard", return_value=None)
+    @mock.patch.object(t.mw, "_pick_owner", return_value=("owner-1", ""))
+    @mock.patch.object(t.mw, "_query_rows", side_effect=_adopt_fake_db)
+    def test_run_dry_run_keeps_vault_untouched(self, query, owner, guard):
+        """dry-run：计划里的相对路径含子目录，vault 里一个字节都没多。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, target = self._make_vault(tmp)
+            out = Path(tmp) / "out"
+            spec = t.TerrainSpec(terrain_name="TILE_A")
+            res = t.run(spec, target, self.DB, apply=False,
+                        vault_root=vault, out_dir=out, adopt=True)
+            self.assertTrue(res.ok, res.message)
+            plan = res.data["plan"]
+            self.assertTrue(plan["adopt"])
+            self.assertEqual(plan["vault_rel_path"], ADOPT_REL)
+            files = [p for p in vault.rglob("*") if p.is_file()]
+            self.assertEqual(files, [target])
+
+    @mock.patch.object(t.mw, "copy_vault_guard", return_value=None)
+    def test_run_adopt_rejects_path_outside_vault(self, guard):
+        """run() 层同样把关越界路径（不写库、不写文件）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, _target = self._make_vault(tmp)
+            outside = Path(tmp) / "outside.tif"
+            _write_tif(outside, width=4, height=4)
+            spec = t.TerrainSpec(terrain_name="TILE_A")
+            res = t.run(spec, outside, self.DB, apply=False,
+                        vault_root=vault, out_dir=Path(tmp) / "out", adopt=True)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+
+    def test_cli_adopt_wiring_and_guards(self):
+        """CLI：--adopt-vault-file 走收养分支（无 journal），且与 --tif/无 vault-root 互斥。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault, target = self._make_vault(tmp)
+            parser = t._build_parser()
+            argv = ["--adopt-vault-file", str(target), "--vault-root", str(vault),
+                    "--db", self.DB, "--terrain-name", "TILE_A"]
+            args = parser.parse_args(argv)
+            captured = {}
+
+            def fake_run(spec, tif_path, db, **kw):
+                captured["spec"] = spec
+                captured["path"] = Path(tif_path)
+                captured["kw"] = kw
+                return t.mw.ImportResult(True, t.ImportCode.OK, "ok")
+
+            with mock.patch.object(t, "run", side_effect=fake_run):
+                res = t.dispatch(args)
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(captured["kw"]["adopt"])
+            self.assertIsNone(captured["kw"]["file_journal"])
+            self.assertEqual(captured["path"], target)
+            self.assertEqual(captured["spec"].terrain_name, "TILE_A")
+
+            both_argv = ["--adopt-vault-file", str(target), "--tif", str(target),
+                         "--vault-root", str(vault), "--db", self.DB]
+            res2 = t.dispatch(parser.parse_args(both_argv))
+            self.assertFalse(res2.ok)
+            self.assertEqual(res2.code, t.ImportCode.INPUT)
+
+            no_vault_argv = ["--adopt-vault-file", str(target), "--db", self.DB]
+            res3 = t.dispatch(parser.parse_args(no_vault_argv))
+            self.assertFalse(res3.ok)
+            self.assertEqual(res3.code, t.ImportCode.INPUT)
+
+
 if __name__ == "__main__":
     unittest.main()
