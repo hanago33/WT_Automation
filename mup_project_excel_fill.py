@@ -374,6 +374,15 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         rows["terrain"] = [{
             "site": site_name,
             "mount-stream": None,
+            # 库内条目（geodata）模式：tif 专属列必须显式清空，否则模板第 2 行的
+            # 默认值会经 merged=dict(defaults) 合并进来 → validate_tables 判
+            # 「mount-stream / tif / tiles / geodata 必须四选一」。
+            # mount-site / wkt-file 同属 tif 模式（库内条目不支持这两列）；
+            # access-level 在库内条目模式下只会被判「不支持」并忽略 → 一并清掉。
+            "tif": None,
+            "mount-site": None,
+            "wkt-file": None,
+            "access-level": None,
             "geodata": selector,
             "file-order-index": index,
             "stack": True if index else None,
@@ -444,8 +453,11 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             }
             # 文件型条目 + Index/Code/RGB 数值信息时写者要求显式对照表；
             # 人工给的索引文件对所有选中层共用（与 MUP 逐层选同一份对照表同构）。
-            if rough_index:
-                row["index-file"] = rough_index
+            # 只认**人工显式指定**的对照表：summary["roughness_index"] 是解析器
+            # 默认值/项目文件推断值（典型 ESA2020.txt），套到库内条目（如
+            # CLC100m_2018）上会让写者按错表解码数值（W6 复审 P1-1）。
+            if rough_override_index:
+                row["index-file"] = rough_override_index
             rows["roughness"].append(row)
     else:
         if not rough_kind or rough_kind == "none":
@@ -922,6 +934,36 @@ def _template_mapping_step(template: Path) -> Optional[float]:
     return _num(rows[1][index])
 
 
+# 库内条目模式（geodata）下必须压空的「文件导入专属列」：
+#   terrain  —— tif 专属（mount-site / wkt-file / access-level 同属 tif 模式）；
+#   roughness —— index-file 专属（对照表只属于 source 口径或人工显式指定的条目）。
+# 模板第 2 行的默认值会经 merged=dict(defaults) 合并进每一行，这些列若不在行里
+# 显式给值，就会被继承（模板可能是「上一轮生成的工作簿」）→ 详见 _write_workbook。
+_TEMPLATE_SHADOW_COLUMNS = {
+    "terrain": ("tif", "mount-site", "wkt-file", "access-level"),
+    "roughness": ("index-file",),
+}
+
+
+def _shadow_template_defaults(sheet: str, row: dict) -> dict:
+    """库内条目模式（geodata）：把「不该继承模板默认值」的列显式压空。
+
+    模板第 2 行的默认值会经 merged=dict(defaults) 合并进每一行；模板可能是
+    「上一轮生成的工作簿」，上一轮的 tif / index-file 就在那一行里 → 继承进
+    选择行 → validate 判「四选一」失败，或写者拿到错的对照表按错表解码
+    （W6 复审 P1-1 / P2-6）。行里显式给的值（含 None）优先，这里不覆盖。
+
+    返回新 dict：调用方的行字典不被改写（build_rows 的输出保持干净）。
+    """
+    if not row.get("geodata"):
+        return row
+    shadowed = dict(row)
+    for key in _TEMPLATE_SHADOW_COLUMNS.get(sheet, ()):
+        if key not in row:
+            shadowed[key] = None
+    return shadowed
+
+
 def _write_workbook(template: Path, target: Path, rows: dict, warnings: list) -> None:
     """把 rows 写进模板副本；未出现在 rows 里的列/单元格保留模板原值。"""
     import openpyxl
@@ -962,14 +1004,16 @@ def _write_workbook(template: Path, target: Path, rows: dict, warnings: list) ->
                 ws.delete_rows(2, ws.max_row - 1)
             for index, value in enumerate(originals, start=1):
                 ws.cell(row=1, column=index, value=value)
-            for offset, row in enumerate(sheet_rows, start=2):
+            effective_rows = [_shadow_template_defaults(sheet, row)
+                              for row in sheet_rows]
+            for offset, row in enumerate(effective_rows, start=2):
                 merged = dict(defaults)
                 merged.update(row)
                 for index, key in enumerate(header, start=1):
                     ws.cell(row=offset, column=index, value=_cell_value(merged.get(key)))
             # 排版在值写完、且必须发生在回读校验之前之外——它只加样式/批注/列宽，
             # 不碰单元格值，parse_workbook(values_only) 看不到任何差异。
-            _style_sheet(ws, sheet, header, originals, sheet_rows, defaults)
+            _style_sheet(ws, sheet, header, originals, effective_rows, defaults)
         # 图例写进文档属性（不能新建 sheet：未知 sheet 会被 parse_workbook 记警告，
         # build_workbook 把它当硬错误）。
         book.properties.description = _LEGEND

@@ -485,9 +485,28 @@ class TestLibrarySelections(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(rows["terrain"],
                          [{"site": "SYNTH", "mount-stream": None,
+                           "tif": None, "mount-site": None,
+                           "wkt-file": None, "access-level": None,
                            "geodata": "g-tile-a", "file-order-index": 0,
                            "stack": None}])
         self.assertTrue(any("资料库条目 1 个" in w for w in warnings))
+
+    def test_terrain_selection_clears_file_import_only_columns(self):
+        """选择行（库内条目模式）必须显式清掉 tif 专属列。
+
+        模板第 2 行的默认值会经 merged=dict(defaults) 合并进每行：
+        tif 残留 → validate_tables 判「四选一」失败；
+        mount-site / wkt-file 残留 → 判「库内条目模式不支持」；
+        access-level 残留 → 只会被判「不支持（已忽略）」并留一条假告警。
+        """
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"terrain_selections": ["g-tile-a", "g-tile-b"]})
+        self.assertEqual(errors, [])
+        for row in rows["terrain"]:
+            for key in ("tif", "mount-site", "wkt-file", "access-level"):
+                self.assertIn(key, row)
+                self.assertIsNone(row[key])
 
     def test_missing_terrain_without_selection_still_errors(self):
         _rows, _warnings, _missing, errors = fill.build_rows(
@@ -513,6 +532,40 @@ class TestLibrarySelections(unittest.TestCase):
         # 显式清掉（显式 None/False，不是「不写」）。
         self.assertTrue(all(row.get("source") is None for row in rough))
         self.assertTrue(all(row.get("replace") is False for row in rough))
+
+    def test_roughness_selection_never_inherits_default_index_file(self):
+        """选择行不得套用全局默认索引文件（W6 复审 P1-1）。
+
+        summary["roughness_index"] 是解析器默认/项目文件推断值（典型 ESA2020.txt）；
+        把它硬套到库内条目（如 CLC100m_2018）上，写者会按错表解码数值 →
+        只告警不报错 → 粗糙度数值静默错。所以没有人工显式 override 时，
+        选择行里根本不该出现 index-file 列。
+        """
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(roughness_index="ESA2020.txt"), SYNTH_POINTS,
+            {"roughness_selections": ["CLC100m_2018"]})
+        self.assertEqual(errors, [])
+        rough = rows["roughness"]
+        self.assertEqual(len(rough), 1)
+        self.assertNotIn("index-file", rough[0])
+        self.assertEqual(rough[0]["geodata"], "CLC100m_2018")
+
+    def test_roughness_selection_uses_explicit_index_override(self):
+        """人工显式给了对照表（overrides）才写 index-file。"""
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(roughness_index="ESA2020.txt"), SYNTH_POINTS,
+            {"roughness_selections": ["CLC100m_2018"],
+             "roughness_index": "CLC2018.txt"})
+        self.assertEqual(errors, [])
+        rough = rows["roughness"]
+        self.assertEqual([row.get("index-file") for row in rough], ["CLC2018.txt"])
+
+    def test_non_selection_roughness_row_keeps_default_index_file(self):
+        """非选择分支行为不变：默认索引文件照旧写进 index-file。"""
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(roughness_index="ESA2020.txt"), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["roughness"][0]["index-file"], "ESA2020.txt")
 
     def test_selection_rows_pass_real_template_validation(self):
         """端到端：选择行写进**真模板**后，回读校验必须零错误。
@@ -552,6 +605,65 @@ class TestLibrarySelections(unittest.TestCase):
         errors, _warnings = eb.validate_tables(
             tables, base_dirs, query_rows=None, db=None)
         self.assertEqual(errors, [])
+
+    def test_selection_rows_survive_previous_workbook_as_template(self):
+        """「上一轮生成的工作簿」当模板：选择行不得继承上一轮的文件导入列。
+
+        模板第 2 行 = 上一轮写出来的行：地形是 tif 模式（tif/mount-site/
+        access-level 有值）、粗糙度是 source 模式（index-file=ESA2020.txt）。
+        写新工作簿时这些默认值会经 merged=dict(defaults) 合并进每一行 ⇒
+          · 地形选择行继承 tif → validate 判「四选一」失败；
+          · 粗糙度选择行继承 index-file → 写者拿到错的对照表按错表解码。
+        本轮修复：库内条目模式（geodata）下这些列显式压空。
+        """
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(work, ignore_errors=True))
+        made = {}
+        for name in ("m1-TI.txt", "m1-TISD.txt", "m2-TI.txt", "m2-TISD.txt",
+                     "WT6250D220_A.4.wtg", "terrain.tif"):
+            path = work / name
+            path.write_text("fixture", encoding="utf-8")
+            made[name] = str(path)
+        summary = _summary(terrain_file=made["terrain.tif"])
+        summary["mast_data"] = [
+            {"mastName": "M1", "tim": _tim_file("m1-tim.txt"),
+             "ti": made["m1-TI.txt"], "tis": made["m1-TISD.txt"]},
+            {"mastName": "M2", "tim": _tim_file("m2-tim.txt"),
+             "ti": made["m2-TI.txt"], "tis": made["m2-TISD.txt"]},
+        ]
+        summary["turbine_curve"] = made["WT6250D220_A.4.wtg"]
+
+        out_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
+        # 第一轮：tif 模式 + source 模式（写出带 tif / index-file 的工作簿）
+        first_rows, _w, _m, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        first_book = out_dir / "first.xlsx"
+        fill._write_workbook(fill.DEFAULT_TEMPLATE, first_book, first_rows, [])
+
+        # 第二轮：改用资料库条目，并把第一轮的工作簿当模板
+        second_rows, _w, _m, errors = fill.build_rows(
+            summary, SYNTH_POINTS,
+            {"terrain_selections": ["g-tile-a"],
+             "roughness_selections": ["CLC100m_2018"]})
+        self.assertEqual(errors, [])
+        second_book = out_dir / "second.xlsx"
+        fill._write_workbook(first_book, second_book, second_rows, [])
+
+        tables, _parse_warnings, base_dirs = eb.parse_workbook(second_book)
+        errors, _warnings = eb.validate_tables(
+            tables, base_dirs, query_rows=None, db=None)
+        self.assertEqual(errors, [])
+        terrain_row = tables["terrain"][0]
+        for key in ("tif", "mount-site", "wkt-file", "access-level"):
+            self.assertFalse(terrain_row.get(key),
+                             "地形选择行继承了上一轮的 %s：%r" % (key, terrain_row.get(key)))
+        self.assertEqual(terrain_row.get("geodata"), "g-tile-a")
+        rough_row = tables["roughness"][0]
+        self.assertFalse(rough_row.get("index-file"),
+                         "粗糙度选择行继承了上一轮的对照表：%r" % rough_row.get("index-file"))
+        self.assertFalse(rough_row.get("source"))
+        self.assertEqual(rough_row.get("geodata"), "CLC100m_2018")
 
     def test_terrain_files_override_builds_multiple_tif_rows(self):
         files = [r"C:\tiles\n25_e085.tif", r"C:\tiles\n25_e090.tif"]
