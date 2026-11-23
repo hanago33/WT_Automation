@@ -17,7 +17,7 @@
       "readyProbe": "site_case_rows",
       "outputProbe": "roughness_mounted",
       "interface": "mup_roughness_import.py",
-      "note": "Excel 链中位于 terrain 之后、weather 之前（步号随 CHAIN 演进，以 CHAIN 为准）。dependsOn 取链上实际依赖：粗糙度挂载需要站点容器（project 板块的 Sites/Cases）。readyProbe=site_case_rows：确保站点与工况已在库中。outputProbe=roughness_mounted（探针注册表 owner=project，即 MTDSiteRoughnessDataWithDatabase 判别值计数）。"
+      "note": "Excel 链中位于 terrain 之后、weather 之前（步号随 CHAIN 演进，以 CHAIN 为准）。dependsOn 取链上实际依赖：粗糙度挂载需要站点容器（project 板块的 Sites/Cases）。readyProbe=site_case_rows：确保站点与工况已在库中。outputProbe=roughness_mounted（探针注册表 owner=project，即 MTDSiteRoughnessData/MTDSiteRoughnessDataWithDatabase 两族判别值计数——文件型基类行也算挂载）。"
     }
   },
   "sections": {

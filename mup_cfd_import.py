@@ -70,6 +70,7 @@ from pathlib import Path
 from typing import Optional
 
 import mup_weather_import as mw
+import mup_environment_library as mel
 import mup_sql
 import mup_vault_names
 
@@ -1250,8 +1251,13 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
                                % DEFAULT_CONFIG_NAME)
     if int((existing[0] or ["0"])[0] or 0):
         notes.append("该 Case 已有 %s 个计算对象，本计划在其后追加" % existing[0][0])
-    if "MTDSiteRoughnessDataWithDatabase" not in discs:
-        notes.append("该 Case 未挂粗糙度数据（金样有），CFD 地面粗糙度将走默认")
+    # 粗糙度挂载行有两族（族表唯一口径 = mup_environment_library.ROUGHNESS_ENV_DISCRIMINATORS）：
+    # 基类 MTDSiteRoughnessData（文件型源、无对照表）+ 带对照表子类
+    # MTDSiteRoughnessDataWithDatabase（OGC/Index 口径）。只认子类时，挂了文件型基类行的
+    # Case 会被误报「未挂粗糙度」（2026-11-23 codebuddy P1-2 相邻项）。
+    if not discs.intersection(mel.ROUGHNESS_ENV_DISCRIMINATORS):
+        notes.append("该 Case 未挂粗糙度数据（%s 两族均无；金样有），CFD 地面粗糙度将走默认"
+                     % "/".join(mel.ROUGHNESS_ENV_DISCRIMINATORS))
 
     got_defaults = _default_parameters(db)
     if not got_defaults.ok:
