@@ -494,6 +494,59 @@ class TestSqlTextTerrainBatchB(unittest.TestCase):
                 self.assertIn("CASE WHEN %s = " % column, first_sql, column)
             self.assertIn("THEN 1 ELSE 0 END", first_sql)
 
+    def test_verify_reuses_md5_without_whole_file_read(self):
+        """P2-B：计划阶段整读一次算 MD5，写后校验只分块 hash，不再 read_bytes。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            target = vault / "DATAFILES" / "OROGRAPHY" / "a.tif"
+            target.parent.mkdir(parents=True)
+            _write_tif(target, width=4, height=4)
+            data = target.read_bytes()
+            digest = hashlib.md5(data).digest()
+            reads: list[Path] = []
+            real_read_bytes = Path.read_bytes
+
+            def counting_read_bytes(self):
+                reads.append(Path(self))
+                return real_read_bytes(self)
+
+            with mock.patch.object(Path, "read_bytes", counting_read_bytes):
+                parsed = t.parse_geotiff(target)
+            self.assertTrue(parsed.ok, parsed.message)
+            meta = parsed.data["meta_obj"]
+            plan = t.WritePlan(
+                spec=t.TerrainSpec(terrain_name="S"), meta=meta, file_id="f-1",
+                geodata_id="g-1", display_name="a.tif",
+                vault_rel_path=t.PATH_SEP.join(["DATAFILES", "OROGRAPHY", "a.tif"]),
+                footprint="{}", epsg=4531, owner_id="o", site=None)
+            routes = {
+                "DATALENGTH(Hash)": [[1, 1, 1, 16, 1, len(data), 1, 1, 1, 1, 1]],
+                "SELECT RemoteStatus, Size": [[
+                    "0", str(len(data)), "NULL", "NULL", "NULL", "NULL",
+                    t.DISC_FILE_OROGRAPHY] + ["NULL"] * 11],
+                "SELECT FileExtension, Nature": [[
+                    str(t.FILE_EXTENSION_TIF), str(t.NATURE_OROGRAPHY), "0.0", "0.0",
+                    "4531", t.DISC_GEODATA_FILE, "f-1", "NULL", "2", "{}", "o", "o"]],
+            }
+
+            def fake_db(sql):
+                for marker, rows in routes.items():
+                    if marker in sql:
+                        return rows
+                raise AssertionError("未预期的校验查询:\n" + sql)
+
+            with mock.patch.object(t.mw, "_query_rows",
+                                   side_effect=lambda db, sql, **kw: fake_db(sql)), \
+                    mock.patch.object(Path, "read_bytes", counting_read_bytes):
+                out = t._verify("MUPLocalDb_terrain_md5_verify", plan, vault)
+            chunked = t._md5_file_chunked(target)
+        self.assertTrue(out.ok, out.data)
+        self.assertEqual(reads, [target])           # 计划阶段整读一次，校验不再整读
+        self.assertEqual(meta.md5, digest)          # Hash 仍与已知 MD5 一致
+        self.assertEqual(chunked, digest)
+        self.assertEqual(len(digest), 16)           # Files.Hash 口径不变
+        self.assertEqual(t.SQL_NULL_SENTINEL, "NULL")
+
 
 def _adopt_fake_db(db, sql, timeout=120, var_width=None):
     """收养测试用的假库：只有冲突查询与 Owner 查询会命中。"""

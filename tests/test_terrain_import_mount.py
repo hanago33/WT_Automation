@@ -61,7 +61,8 @@ GOLD_ENV_ROW = ["10000", t.DISC_ENV_OROGRAPHY, SITE_DEMO, "0",
 
 # 假库路由标记（取各函数 SQL 里的唯一片段，_verify_stream 的在前）
 M_ENV_ROW = "SELECT Unit, Discriminator, Parent_Id, FileOrderIndex"
-M_DS_ROW = "SELECT Discriminator, ISNULL(File_Id,'NULL'), TopographyStream_Id"
+M_DS_ROW = ("SELECT Discriminator, ISNULL(File_Id,'NULL'), "
+            "ISNULL(DataSource.TopographyStream_Id,'NULL')")
 M_ORPHAN = "SELECT (SELECT COUNT(*) FROM dbo.DataSource d WHERE d.Id"
 M_PEER = "GROUP BY Discriminator"
 M_SNAP = "ISNULL(CAST([Id] AS nvarchar(max))"
@@ -394,6 +395,52 @@ class TestStreamMountPlan(unittest.TestCase):
         self.assertEqual(out.code, t.ImportCode.INPUT)
         self.assertIn("无法安全让位还原", out.message)
 
+    def test_replace_retires_all_data_sources_of_one_env(self):
+        """一个 ENV 挂 2+ 条 DataSource：快照/删除/回滚都必须覆盖全部子行。
+
+        旧缺陷只取 ds[0]，第二条既不删也不进回滚 → 删 ENV 触发 FK，整事务失败。
+        """
+        rows = dict(BASE_ROWS)
+        rows[M_EXIST] = [[ENV_GOLDEN]]
+        rows[M_SNAP] = [[ENV_GOLDEN, "10000", NULL, "", "0", NULL, NULL, NULL,
+                         t.DISC_ENV_OROGRAPHY, NULL, SITE_DEMO, "0", "0", "0", "0", "0"]]
+        ds_a, ds_b = "ds-old-a", "ds-old-b"
+        rows[M_RET_DS] = [[ds_a, t.DISC_DS_OGC, "", STREAM_NASADEM],
+                          [ds_b, t.DISC_DS_FILE, "file-old", ""]]
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(replace=True), DB)
+        self.assertTrue(out.ok, out.message)
+        plan = out.data["plan_obj"]
+        self.assertEqual(len(plan.retired[0]["data_sources"]), 2)
+        self.assertIn(ds_a, plan.sql)
+        self.assertIn(ds_b, plan.sql)
+        self.assertEqual(plan.sql.count("DELETE FROM dbo.DataSource"), 2)
+        # 回滚按逆序恢复：ENV 先、两条 DS 逆序（b → a）、最后 CED
+        rb = plan.rollback_sql
+        self.assertEqual(rb.count("INSERT INTO dbo.DataSource"), 2)
+        self.assertLess(rb.index("INSERT INTO dbo.EnvironmentData"),
+                        rb.index("INSERT INTO dbo.DataSource"))
+        self.assertLess(rb.index(ds_b), rb.index(ds_a))
+        self.assertLess(rb.index(ds_a), rb.index("INSERT INTO dbo.Case_EnvironmentDatas"))
+        # 第二条是文件型子行：File_Id 保留、TopographyStream_Id 还原成 NULL 关键字
+        self.assertIn("N'file-old'", rb)
+        self.assertNotIn("N'NULL'", rb)
+
+    def test_replace_fails_closed_when_retired_env_has_no_data_source(self):
+        """0 条 DataSource 属异常形态：不猜缺失子行，明确失败并指出该 ENV。"""
+        rows = dict(BASE_ROWS)
+        rows[M_EXIST] = [[ENV_GOLDEN]]
+        rows[M_SNAP] = [[ENV_GOLDEN, "10000", NULL, "", "0", NULL, NULL, NULL,
+                         t.DISC_ENV_OROGRAPHY, NULL, SITE_DEMO, "0", "0", "0", "0", "0"]]
+        rows[M_RET_DS] = []
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            out = t.build_stream_mount_plan(sspec(replace=True), DB)
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, t.ImportCode.INPUT)
+        self.assertIn(ENV_GOLDEN, out.message)
+        self.assertIn("没有 DataSource", out.message)
+        self.assertIn("人工检查", out.message)
+
     def test_snapshot_column_count_must_match(self):
         rows = dict(BASE_ROWS)
         rows[M_SNAP] = [[ENV_GOLDEN, "10000"]]
@@ -416,6 +463,23 @@ class TestStreamMountPlan(unittest.TestCase):
 class TestStreamMountVerify(unittest.TestCase):
     def _rows(self):
         return dict(BASE_ROWS)
+
+    def test_verify_uses_shared_sql_null_sentinel(self):
+        """P2-C：TopographyStream_Id 的 NULL 在 SELECT 内收敛到 SQL_NULL_SENTINEL。"""
+        captured: list[str] = []
+        routed = fake_db(self._rows())
+
+        def recording(db, sql, timeout=120, var_width=None):
+            captured.append(sql)
+            return routed(db, sql, timeout, var_width)
+
+        with mock.patch.object(mw, "_query_rows", side_effect=recording):
+            out = t._verify_stream(DB, gold_plan())
+        self.assertTrue(out.ok, out.data)
+        ds_sql = next(sql for sql in captured if "FROM dbo.DataSource WHERE Id" in sql)
+        self.assertIn("ISNULL(DataSource.TopographyStream_Id,'"
+                      + t.SQL_NULL_SENTINEL + "')", ds_sql)
+        self.assertEqual(t.SQL_NULL_SENTINEL, "NULL")
 
     def test_verify_passes_on_golden_shape(self):
         with mock.patch.object(mw, "_query_rows", side_effect=fake_db(self._rows())):

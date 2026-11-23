@@ -6,6 +6,7 @@ vault 落在系统临时目录。字段口径取自 2026-11-23 的 IL 反编译 
 生产库只读取证（见 _dispatch/wave-2026-11-23/w1_evidence.md）。
 """
 import contextlib
+import hashlib
 import os
 import struct
 import sys
@@ -397,6 +398,31 @@ class TestRegisterVerify(RegisterTestBase):
             out = r._verify_register(VERIFY_DB, plan, self.vault)
         self.assertFalse(out.ok)
         self.assertEqual(out.code, r.ImportCode.VERIFY)
+
+    def test_verify_uses_chunked_md5_without_whole_file_read(self):
+        """P2-B：写后校验只分块 hash vault 文件，不再 read_bytes 整读；MD5 口径不变。"""
+        calls: list[Path] = []
+        real_read_bytes = Path.read_bytes
+
+        def counting_read_bytes(self):
+            calls.append(Path(self))
+            return real_read_bytes(self)
+
+        with mock.patch.object(Path, "read_bytes", counting_read_bytes):
+            plan = self._plan()
+        self.assertEqual(calls, [self.tif])          # 计划阶段整读一次
+        target = self._copy_to_vault(plan)
+        digest = hashlib.md5(target.read_bytes()).digest()
+        self.assertEqual(digest, plan.md5)
+
+        calls.clear()
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(_rows_ok(plan))), \
+                mock.patch.object(Path, "read_bytes", counting_read_bytes):
+            out = r._verify_register(VERIFY_DB, plan, self.vault)
+        self.assertTrue(out.ok, out.data)
+        self.assertNotIn(target, calls)
+        self.assertEqual(len(plan.md5), 16)
+        self.assertEqual(r.SQL_NULL_SENTINEL, "NULL")
 
 
 class TestRegisterCli(RegisterTestBase):
