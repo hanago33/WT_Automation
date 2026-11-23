@@ -7,6 +7,11 @@
    值保留原样文本；编排器不复制写者的重复/存在性校验；
 3. 克隆行填 seed-only 列 → validate_tables 静态即报（P2-2，2026-11-13），不拖到写者。
 
+2026-11-24（W12 综合绘图默认机型）追加：
+4. `mapping-types` 列（→ 逐项 `--mapping-type`）、seed-only 归属、末列约定；
+5. 跨 sheet 配置名对账**告警**（不拦链）：一致不报、不一致点名两行两配置、跨站点不误报、
+   no-link 行不计入、wake-mapping-computation=1 且无 mapping 行提示、fill 生成物不触发。
+
 全程 mock：不起子进程、不连库、不触 GUI/HASP、不实跑计算；工作簿用 openpyxl 现造。
 """
 import os
@@ -303,3 +308,186 @@ def test_clone_row_with_new_columns_passes_seed_only_gate():
 
 # Launcher 侧「高级映射」解析与「新建方式→kwargs」的测试
 # 见 tests/test_launcher_synth_mapping.py（§6.3）。
+
+
+# --- 2026-11-24（W12）：mapping-types 列 ---------------------------------------
+
+def test_mapping_types_repeats_mapping_type_flag_in_cell_order():
+    argv = _synth_argv({"mapping-types": "Mapping(1)=WT_A;Mapping(2)=WT_B"})
+    first = argv.index("--mapping-type")
+    assert argv[first + 1] == "Mapping(1)=WT_A"
+    assert argv[first + 2] == "--mapping-type"
+    assert argv[first + 3] == "Mapping(2)=WT_B"
+    assert argv.count("--mapping-type") == 2
+
+
+def test_empty_mapping_types_sends_no_flag():
+    argv = _synth_argv({"site": "DEMO", "name": "空绘图映射"})
+    assert "--mapping-type" not in argv
+
+
+@pytest.mark.parametrize("raw", ["Mapping(1)=WT_A;;Mapping(2)=WT_B", ";", " ;; "])
+def test_mapping_types_blank_item_is_build_error(raw):
+    with pytest.raises(eb.BuildError, match="mapping-types"):
+        _synth_argv({"mapping-types": raw})
+
+
+def test_mapping_types_declared_seed_only_and_appended_last():
+    """列名=复数（写者 flag 单数）、仅 seed 生效、「新列只追加不回退」= 末列。"""
+    assert eb.SYNTHESIS_COLUMNS["mapping-types"]["type"] == "str"
+    assert "mapping-types" in eb.SEED_ONLY_MAPPING_COLUMNS
+    assert list(eb.SYNTHESIS_COLUMNS)[-1] == "mapping-types"
+
+
+def test_default_configuration_constant_matches_writer():
+    """跨 sheet 对账用的默认配置名必须与写者 DEFAULT_CONFIGURATION 同值（防漂移）。"""
+    import mup_synthesis_import as msi
+
+    assert eb.SYNTHESIS_DEFAULT_CONFIGURATION == msi.DEFAULT_CONFIGURATION
+
+
+def test_mapping_types_forwarded_verbatim_writer_owns_semantics():
+    """绘图元素/机型是否存在、多机型是否给全都是写者 owner：编排器原样搬运。"""
+    argv = _synth_argv({"mapping-types": "Mapping(1)=NotExist;Mapping(1)=WT_A"})
+    assert argv.count("--mapping-type") == 2
+    assert "Mapping(1)=NotExist" in argv
+
+
+# --- 2026-11-24（W12）：跨 sheet 配置名对账（告警，不拦链） ---------------------
+
+MAPPING_MISMATCH_MARK = "对不上"
+MAPPING_ABSENT_MARK = "没有该站点的 mapping 绘图行"
+
+
+def _validate_with_mapping(synthesis_rows, mapping_rows):
+    return eb.validate_tables({"synthesis": synthesis_rows,
+                               "mapping": mapping_rows}, [Path(".")])
+
+
+def _seed_row(**extra):
+    row = {"_row": 2, "site": "DEMO", "seed": True,
+           "reference-climatology": "testMESO"}
+    row.update(extra)
+    return row
+
+
+def test_matching_config_produces_no_mapping_warning():
+    _errors, warnings = _validate_with_mapping(
+        [_seed_row(configuration="CaseElementConfiguration")],
+        [{"_row": 3, "site": "DEMO", "config-name": "CaseElementConfiguration",
+          "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
+    assert not any(MAPPING_MISMATCH_MARK in item or MAPPING_ABSENT_MARK in item
+                   for item in warnings), warnings
+
+
+def test_matching_default_config_both_sides_produces_no_warning():
+    """两侧都留空 = 都落到写者默认配置 CaseElementConfiguration。"""
+    _errors, warnings = _validate_with_mapping(
+        [_seed_row()],
+        [{"_row": 3, "site": "DEMO", "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
+    assert not any(MAPPING_MISMATCH_MARK in item for item in warnings), warnings
+
+
+def test_config_mismatch_names_both_rows_and_both_configs():
+    _errors, warnings = _validate_with_mapping(
+        [_seed_row(configuration="Config_B")],
+        [{"_row": 5, "site": "DEMO", "config-name": "Config_A",
+          "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
+    hits = [item for item in warnings if MAPPING_MISMATCH_MARK in item]
+    assert len(hits) == 1, warnings
+    message = hits[0]
+    assert "synthesis 第 2 行" in message
+    assert "第 5 行" in message
+    assert "Config_B" in message and "Config_A" in message
+    assert "fail-closed" in message
+    # 是告警：errors 里没有它（编排器不替写者判定库内是否已有绘图）
+    errors, _warnings = _validate_with_mapping(
+        [_seed_row(configuration="Config_B")],
+        [{"_row": 5, "site": "DEMO", "config-name": "Config_A",
+          "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
+    assert not any(MAPPING_MISMATCH_MARK in item for item in errors), errors
+
+
+def test_cross_site_mapping_rows_do_not_false_positive():
+    """A 站的绘图行不能算到 B 站头上：B 站有自己的同配置行时不该报不一致。"""
+    _errors, warnings = _validate_with_mapping(
+        [{"_row": 2, "site": "SITE_B", "seed": True,
+          "reference-climatology": "testMESO", "configuration": "Config_A"}],
+        [{"_row": 3, "site": "SITE_A", "config-name": "Config_B",
+          "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0},
+         {"_row": 4, "site": "SITE_B", "config-name": "Config_A",
+          "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
+    assert not any(MAPPING_MISMATCH_MARK in item for item in warnings), warnings
+
+
+def test_no_link_mapping_rows_are_not_counted():
+    """no-link=true = 这次不把绘图挂进配置元素，不算承载绘图。"""
+    _errors, warnings = _validate_with_mapping(
+        [_seed_row(configuration="Config_A")],
+        [{"_row": 3, "site": "DEMO", "config-name": "Config_A", "no-link": True,
+          "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
+    # 该行被排除后等同「本工作簿没有绘图行」；未开绘图尾流 ⇒ 静默
+    assert not any(MAPPING_MISMATCH_MARK in item or MAPPING_ABSENT_MARK in item
+                   for item in warnings), warnings
+
+    # 打开绘图尾流时转为「本工作簿没有绘图行」提示（仍不是错误）
+    errors, warnings = _validate_with_mapping(
+        [_seed_row(configuration="Config_A", **{"wake-mapping-computation": 1})],
+        [{"_row": 3, "site": "DEMO", "config-name": "Config_A", "no-link": True,
+          "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
+    assert any(MAPPING_ABSENT_MARK in item for item in warnings), warnings
+    assert not any(MAPPING_ABSENT_MARK in item for item in errors), errors
+
+
+def test_wake_mapping_without_any_mapping_row_warns_when_site_resolves():
+    _errors, warnings = _validate_with_mapping(
+        [_seed_row(**{"wake-mapping-computation": 1})], [])
+    hits = [item for item in warnings if MAPPING_ABSENT_MARK in item]
+    assert len(hits) == 1, warnings
+    assert "synthesis 第 2 行" in hits[0] and "DEMO" in hits[0]
+    assert "PRECONDITION" in hits[0]
+
+
+def test_wake_mapping_without_mapping_row_silent_when_site_unresolvable():
+    """多站点且行未填 site ⇒ 站点解析不出，不猜归属也不提示。"""
+    _errors, warnings = _validate_with_mapping(
+        [{"_row": 2, "seed": True, "reference-climatology": "testMESO",
+          "wake-mapping-computation": 1}], [])
+    assert not any(MAPPING_ABSENT_MARK in item for item in warnings), warnings
+
+
+def test_clone_row_skips_cross_sheet_mapping_check():
+    """克隆通道不吃本工作簿的绘图行（源综合自带元素快照），不产生该提示。"""
+    _errors, warnings = _validate_with_mapping(
+        [{"_row": 2, "site": "DEMO", "clone-from": "综合5",
+          "wake-mapping-computation": 1}], [])
+    assert not any(MAPPING_ABSENT_MARK in item for item in warnings), warnings
+
+
+def test_project_excel_fill_default_config_does_not_trigger_warning():
+    """`mup_project_excel_fill` 生成的 mapping/synthesis 行都用默认配置名 → 不触发。"""
+    import mup_project_excel_fill as fill
+
+    summary = {
+        "project_name": "SYNTH",
+        "masts": [{"mastName": "M1", "hubHeight": "125",
+                   "meteoName": "M1_125_Auto"}],
+        "mast_data": [{"mastName": "M1", "tim": ""}],
+        "domain_center_x": "0", "domain_center_y": "0", "domain_radius_r": "100",
+        "domain_nw_x": "0", "domain_nw_y": "100",
+        "domain_se_x": "100", "domain_se_y": "0",
+        "turbine_type": "WT_A",
+    }
+    points = [{"name": "M1", "category": "CFT", "x": 0.0, "y": 0.0, "z": 125.0},
+              {"name": "T1", "category": "JWD", "x": 1.0, "y": 1.0, "z": 125.0}]
+    rows, _warnings, _missing, _errors = fill.build_rows(summary, points)
+    # 这里只关心 mapping/synthesis 两行；fill 对缺失输入报的 errors 与本判据无关。
+    # `_row` 由 parse_workbook 在解析时补（这里手工补成落盘后的行号，等价于真通道）。
+    def _numbered(items):
+        return [dict(item, _row=index + 2) for index, item in enumerate(items)]
+
+    errors, warnings = eb.validate_tables(
+        {"synthesis": _numbered(rows["synthesis"]),
+         "mapping": _numbered(rows["mapping"])}, [Path(".")])
+    assert not any(MAPPING_MISMATCH_MARK in item or MAPPING_ABSENT_MARK in item
+                   for item in warnings), warnings
