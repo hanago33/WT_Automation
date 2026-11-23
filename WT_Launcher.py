@@ -859,6 +859,8 @@ REGISTER_NAME_OPTION = {
     REGISTER_CATEGORY_TERRAIN: "--terrain-name",
     REGISTER_CATEGORY_ROUGHNESS: "--title",
 }
+# 登记结果对话框里每个文件最多展示的 warnings 条数（其余折成「…共 N 条」）。
+REGISTER_WARNING_DISPLAY_LIMIT = 3
 # 两个写者的登记通路都只落地 GeoTIFF（其它扩展名的 footprint 口径只在 MUP
 # 程序集内，本仓无等价实现 → 写者 fail-closed 拒绝）。这里只做**提示**，
 # 真正能不能登记仍以写者返回的 code/message 为准。
@@ -1022,27 +1024,81 @@ def _run_writer_json(argv, runner=None, timeout=1800, work_dir=None):
     }
 
 
+def _register_warning_texts(warnings):
+    """写者 data.warnings → 可展示文本行（脱敏 + 单条截断）。
+
+    兼容两种 payload 口径：
+      - 粗糙度/天气：list[str]；
+      - 地形 rebuild：list[dict]（ImportIssue.to_dict()，取 message）；
+      - 也接受 data dict（取 data["warnings"]）或单个 str/dict，方便复用。
+    空 message 的 dict 直接丢弃，不拿 code/detail 糊在用户眼前。
+    """
+    if isinstance(warnings, dict):
+        if "warnings" in warnings:
+            warnings = warnings.get("warnings")
+            if warnings is None:
+                return []
+        else:
+            warnings = [warnings]
+    elif isinstance(warnings, (str, bytes)):
+        warnings = [warnings]
+    if not isinstance(warnings, (list, tuple)):
+        return []
+    texts = []
+    for item in warnings:
+        if isinstance(item, dict):
+            text = item.get("message") or ""
+        else:
+            text = item
+        text = _redact_credentials(text)
+        if text:
+            texts.append(text)
+    return texts
+
+
+def _register_warning_lines(warnings, indent="    ",
+                            limit=REGISTER_WARNING_DISPLAY_LIMIT):
+    """warnings → 结果对话框的缩进行：最多前 N 条 +「…共 M 条」。"""
+    texts = _register_warning_texts(warnings)
+    lines = ["{}- {}".format(indent, text) for text in texts[:limit]]
+    if len(texts) > limit:
+        lines.append("{}…共 {} 条".format(indent, len(texts)))
+    return lines
+
+
 def _summarize_register_results(results):
-    """逐文件登记结果 → 汇总（成功清单 / 失败清单；失败带写者 code+message）。"""
+    """逐文件登记结果 → 汇总（成功 / 成功有告警 / 失败；失败带 code+message）。
+
+    成功但带写者 warnings 的条目单列 `ok_warn`，既保留「登记成功」的事实，
+    又让对话框能把它和「干净成功」分开显示。`ok_count` 仍是成功总数（含告警），
+    无 warnings 时结构与旧版一致（`ok_warn` 为空）。
+    """
     ok_items = []
+    warn_items = []
     failed_items = []
     for item in results or []:
         record = {
             "name": str(item.get("name") or ""),
             "title": str(item.get("title") or ""),
             "category": str(item.get("category") or ""),
+            "warnings": _register_warning_texts(item.get("warnings")),
         }
         if item.get("ok"):
-            ok_items.append(record)
+            if record["warnings"]:
+                warn_items.append(record)
+            else:
+                ok_items.append(record)
         else:
             record["code"] = str(item.get("code") or "")
             record["message"] = _redact_credentials(item.get("message") or "")
             failed_items.append(record)
     return {
         "total": len(results or []),
-        "ok_count": len(ok_items),
+        "ok_count": len(ok_items) + len(warn_items),
+        "ok_warn_count": len(warn_items),
         "fail_count": len(failed_items),
         "ok": ok_items,
+        "ok_warn": warn_items,
         "failed": failed_items,
     }
 
@@ -1102,6 +1158,7 @@ def _register_vault_files(rows, db, vault_root, epsg, runner=None, name=None,
             "ok": False,
             "code": "",
             "message": "",
+            "warnings": [],
         }
         try:
             argv = _build_register_command(category, file_path, db, vault_root,
@@ -1113,6 +1170,9 @@ def _register_vault_files(rows, db, vault_root, epsg, runner=None, name=None,
         record["ok"] = bool(outcome.get("ok"))
         record["code"] = str(outcome.get("code") or "")
         record["message"] = _redact_credentials(outcome.get("message") or "")
+        # 写者的重要提示（子目录扁平解析口径、vault 复制守卫降级等）在
+        # data.warnings；只留 ok/code/message 会让用户看不到这些边界。
+        record["warnings"] = _register_warning_texts(outcome.get("data"))
         results.append(record)
         if on_progress is not None:
             try:
@@ -5765,28 +5825,44 @@ class LauncherApp:
                                                text="➕ 登记选中到资料库")
                     except Exception:  # noqa: BLE001
                         pass
-                    register_status.set("登记完成：成功 {} 个，失败 {} 个".format(
-                        summary["ok_count"], summary["fail_count"]))
-                    lines = ["共 {} 个，成功 {} 个，失败 {} 个。".format(
-                        summary["total"], summary["ok_count"], summary["fail_count"])]
+                    warn_items = summary.get("ok_warn") or []
+                    warn_count = len(warn_items)
+                    status_text = "登记完成：成功 {} 个，失败 {} 个".format(
+                        summary["ok_count"], summary["fail_count"])
+                    if warn_count:
+                        status_text += "（其中 {} 个有告警）".format(warn_count)
+                    register_status.set(status_text)
+                    head = "共 {} 个，成功 {} 个，失败 {} 个。".format(
+                        summary["total"], summary["ok_count"], summary["fail_count"])
+                    if warn_count:
+                        head += "成功中有 {} 个带告警（见下方）。".format(warn_count)
+                    lines = [head]
                     for item in summary["ok"]:
                         lines.append("  ✓ [{}] {}".format(
                             REGISTER_CATEGORY_LABEL.get(item["category"],
                                                         item["category"]),
                             item["name"] or item["title"]))
+                    for item in warn_items:
+                        lines.append("  ⚠ [{}] {}（成功，有告警）".format(
+                            REGISTER_CATEGORY_LABEL.get(item["category"],
+                                                        item["category"]),
+                            item["name"] or item["title"]))
+                        lines.extend(_register_warning_lines(item.get("warnings")))
                     for item in summary["failed"]:
                         lines.append("  ✗ [{}] {}（{}：{}）".format(
                             REGISTER_CATEGORY_LABEL.get(item["category"],
                                                         item["category"]),
                             item["name"] or item["title"],
                             item["code"] or "-", item["message"] or "无说明"))
+                        lines.extend(_register_warning_lines(item.get("warnings")))
                     self._datalayer_dlg(
-                        "showerror" if (summary["failed"] and not summary["ok"])
+                        "showerror" if (summary["failed"]
+                                        and not (summary["ok"] or warn_items))
                         else "showinfo",
                         "登记到资料库", "\n".join(lines))
-                    # 重新扫描，并把刚登记成功的条目按标题勾回对应资料库列表。
+                    # 重新扫描，并把刚登记成功的条目（含带告警的）按标题勾回对应列表。
                     extra = {}
-                    for item in summary["ok"]:
+                    for item in list(summary["ok"]) + list(warn_items):
                         extra.setdefault(item["category"], []).append(
                             item["title"] or item["name"])
                     _scan_library(extra_titles=extra)
