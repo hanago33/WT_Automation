@@ -490,19 +490,23 @@ SYNTHESIS_ADVANCED_MAPPING_KEYS = {
     "element-height": "element_height",
     "element-use-turbulence": "element_use_turbulence",
     "temporal-elements": "temporal_element",
+    # 2026-11-24（W12 综合绘图默认机型）：每绘图元素挂哪个默认机型。列名/键名与
+    # Excel synthesis sheet 同名、写者 flag 名单数（--mapping-type，可重复）；
+    # 单机型配置可留空由写者自动挂，多机型未给全由写者 fail-closed。
+    "mapping-types": "mapping_type",
     "ignore-dirs": "extreme_wind_ignore_dirs",
     "zone-name": "weighting_zone_name",
     "zone-weights": "weighting_zone_weights",
     "zone-elements": "weighting_zone_elements",
 }
 
-# 前 5 个键是 seed-only（写者在克隆路径以 INPUT 拒）；克隆分支必须拒绝它们，
+# 前 6 个键是 seed-only（写者在克隆路径以 INPUT 拒）；克隆分支必须拒绝它们，
 # 但后 4 个键不是 seed-only：ignore-dirs 在 clone 与源忽略行取并集，weighting
 # 三列在 clone 源无组时可新建一组（源有组时写者 INPUT）。clone 流程不主动询问
 # 这 4 个键，但显式给出时照常转发，语义由写者处理。
 SYNTHESIS_SEED_ONLY_MAPPING_KWARGS = frozenset({
     "element_type", "element_climatology", "element_height",
-    "element_use_turbulence", "temporal_element",
+    "element_use_turbulence", "temporal_element", "mapping_type",
 })
 # zone-name 是组名（单值字符串），其余键的值是 list[str]；分号只对其余键是分隔符。
 SYNTHESIS_SCALAR_MAPPING_KWARGS = frozenset({"weighting_zone_name"})
@@ -513,10 +517,13 @@ def parse_synthesis_advanced_mapping(text):
 
     格式（段间 | 分隔，值内多条映射 ; 分隔）：
       element-types=W1=WT_A;W2=WT_B | element-climatology=M1=M1_80m | temporal-elements=W1;W2
+      | mapping-types=Mapping(1)=WT_A;Mapping(2)=WT_B
       | ignore-dirs=22.5;45 | zone-name=第一组 | zone-weights=M1=1;M2=0 | zone-elements=WT1;WT2
     整体留空 → {}（全部不传：未填 = 继承写者语义，不为新增参数发明默认值）。
     拆分后按原文本顺序保留；element-use-turbulence 的 true/false 与 P1-5/P1-4 的
     方向/权重/元素文本都原样转发，由写者解释（Launcher 不解析数值或做三参数同给判定）。
+    mapping-types 的绘图元素是否存在/重复、机型是否存在、多机型是否给全同样归写者
+    fail-closed——Launcher 只按 `;` 分段搬运原文，不解析绘图存在性。
     除 zone-name 是单值字符串外，其余键的值为 list[str]；zone-name 的分号不是分隔符
     （组名按整段原样保留）。空段 / 缺 = / 拆分后空项 / 未知键 / 同一键出现第二次 →
     ValueError（GUI 在 spec.validate() 之前弹出该错误，不进入写库路径）。
@@ -580,8 +587,8 @@ def build_synthesis_spec_kwargs(mode, *, clone_from="", reference_climatology=""
                                 ignore_dirs_text=""):
     """「新建方式 + GUI 输入」→ SynthesisSpec 其余关键字实参（模块级纯函数，2026-11-13 P1-1）。
 
-    mode="clone"（克隆既有综合）：传 clone_from（可空 = 写者自动选源）；5 个
-    每塔映射参数在克隆路径会被写者 spec.validate() 以「只在 --seed 下有效」INPUT
+    mode="clone"（克隆既有综合）：传 clone_from（可空 = 写者自动选源）；6 个
+    每塔/每绘图映射参数在克隆路径会被写者 spec.validate() 以「只在 --seed 下有效」INPUT
     拒绝，所以克隆分支不询问、也拒绝转发任何 seed-only 映射键（非空即 ValueError）。
     非 seed-only 的映射键（ignore-dirs / zone-name / zone-weights / zone-elements）
     与 compute_temporal 一样接受并转发，但 GUI 克隆路径不主动询问（留空 = 写者按
@@ -597,6 +604,9 @@ def build_synthesis_spec_kwargs(mode, *, clone_from="", reference_climatology=""
     这里提前以同一口径 ValueError，免得 GUI 问了必然被拒的一组输入。
     `ignore_dirs_text` 与高级映射的 `ignore-dirs` 同时给出 → ValueError（不静默
     后写覆盖先写）。
+    `mapping-types`（2026-11-24 W12）只在 seed 下有效、作为 list[str] 原样转发给
+    写者 `--mapping-type`：单机型配置可留空（写者自动挂唯一机型），多机型配置未给全
+    由写者 fail-closed。Launcher 不解析绘图元素存在性/重复/机型存在性，只搬运行文本。
     全部格式错误（缺参考气象 / 高度非数值 / 开关非 y/n / 映射段非法）统一
     ValueError，GUI 在 spec.validate() 之前弹 showerror，不进入写库路径。
     """
@@ -12791,7 +12801,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             initialvalue="", parent=getattr(self, "root", None))
         if case is None:
             return
-        # 新建方式（2026-11-13 P1-1）：高级映射 5 参数只在 --seed 下有效，写者会把
+        # 新建方式（2026-11-13 P1-1）：高级映射 6 参数（2026-11-24 加 mapping-types）
+        # 只在 --seed 下有效，写者会把
         # 克隆 + 非空映射直接 INPUT 拒掉，所以克隆分支不再询问映射；seed 分支补
         # 参考气象三件套后仍走同一套 spec.validate() 前置拦截与红线文案。
         mode_text = simpledialog.askstring(
@@ -12851,9 +12862,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                        "| element-height=塔=米\n"
                        "| element-use-turbulence=塔=true 或 false\n"
                        "| temporal-elements=塔1;塔2（需上面「时序合成」回答 y）\n"
+                       "| mapping-types=Mapping(1)=WT_A;Mapping(2)=WT_B（多机型时必须给全）\n"
                        "| ignore-dirs=22.5;45（也可用上面专用提示）\n"
                        "| zone-name=组名 | zone-weights=塔=权重 | zone-elements=元素1;元素2\n"
-                       "（信任系数三键必须同时给；每塔映射 5 键只在 seed 下生效）",
+                       "（信任系数三键必须同时给；每塔/每绘图映射 6 键只在 seed 下生效；"
+                       "mapping-types 单机型可留空由写者自动挂）",
                 initialvalue="", parent=getattr(self, "root", None))
             if mapping_text is None:
                 return
