@@ -88,7 +88,7 @@
       "dependsOn": ["cfd", "element"],
       "readyProbe": "synthesis_preconditions",
       "outputProbe": "synthesis_outputs",
-      "note": "2026-11-19（顺序依赖波）：标题从「发送综合计算」改为「新建综合计算对象（不发送计算）」——同 cfd 板块，Excel 链只建对象。readyProbe=synthesis_preconditions 追加两条 soft 项（cfd_results_ready / element_pcm_rows），它们把「本步依赖链外运行期动作」「零综合 seed 的 PCM 键源」显式写出来，但不阻断。outputProbe=synthesis_outputs（复合：synthesis_seed_rows + synthesis_cfd_links_rows + synthesis_mapping_input_rows）。"
+      "note": "2026-11-19（顺序依赖波）：标题从「发送综合计算」改为「新建综合计算对象（不发送计算）」——同 cfd 板块，Excel 链只建对象。readyProbe=synthesis_preconditions 追加两条 soft 项（cfd_results_ready / element_pcm_rows），它们把「本步依赖链外运行期动作」「零综合 seed 的 PCM 键源」显式写出来，但不阻断。outputProbe=synthesis_outputs（复合：synthesis_seed_rows + synthesis_cfd_links_rows + synthesis_mapping_input_rows + synthesis_mapping_type_rows，末项 2026-11-24 追加：有绘图元素但绘图默认机型 WindTurbineType_Id 为空的综合卡数，soft/坏计数，与 Excel synthesis 的 mapping-types 列同批接线）。"
     },
     "export_result": {
       "title": "导出计算结果",

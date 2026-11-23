@@ -521,6 +521,29 @@ PROBES = {
         boundary="要绘图尾流但综合元素集无绘图 ⇒ 绘图计算无输入（跨配置断点；配置选择在 "
                  "synthesis 行 configuration 列，链不校验）。"),
 
+    # synthesis_mapping_type_rows（2026-11-24 W12）：有绘图元素、但该绘图元素行的
+    # WindTurbineType_Id 为 NULL 的综合卡数——即「绘图默认机型缺失」。
+    # 这也是**坏计数**探针（数的是不合判据的卡）：bad==0 → ready。
+    # 软判据边界（写清，免得被当成更强的结论）：它**不回答**「绘图是否被综合使用」
+    # 「是否多机型未匹配」「绘图元素是否重复」，只回答 NULL 机型这一件事。生产金样
+    # 综合1/3 的 2/2 绘图元素均非空；seed 已改为自动/显式写独立快照（W11），克隆会
+    # 原样复制源的 NULL。
+    "synthesis_mapping_type_rows": _atomic(
+        "有绘图元素但绘图默认机型为空的综合卡", "comprehensive",
+        # 站内、按综合卡计数；Discriminator 用 _DISC_MAPPING 常量
+        "SELECT COUNT(*) FROM dbo.WRAAnalysis w "
+        "JOIN dbo.ComputationObject co ON co.Id=w.ComputationObject_Id "
+        "JOIN dbo.Cases c ON c.Id=co.Parent_Id WHERE c.Parent_Id=({site_sub}) "
+        "AND EXISTS (SELECT 1 FROM dbo.WRAAnalysisElements e "
+        "JOIN dbo.Elements el ON el.Id=e.Element_Id "
+        "WHERE e.WRAAnalysis_Id=w.Id AND el.Discriminator='" + _DISC_MAPPING + "' "
+        "AND e.WindTurbineType_Id IS NULL);",
+        scope="site", soft=True, count_is_bad=True,
+        check_counter=_bad_count_inverted("synthesis_mapping_type_rows"),
+        boundary="有绘图元素但 WindTurbineType_Id 为空：绘图默认机型缺失。生产金样 "
+                 "综合1/3 的 2/2 个绘图元素均非空；seed 已改为自动/显式写独立快照，"
+                 "克隆会原样复制源的 NULL。"),
+
     # element_pcm_rows：站点元素里 PCM（PersistentComputationModel）非空的 mast/turbine
     # 计数。它回答的是「PCM 写进去了没有」，**不回答**「键可读且唯一」——后者要
     # mup_pcm.read_key_map（依赖 MUP 程序集 + PowerShell），库面做不到。
@@ -620,9 +643,11 @@ COMPOSITE_PROBES = {
     # cfd 步的写后复合探针（2026-11-19 T2）：对象行 + Outputs 行覆盖不变量 +
     # 已算对象读数。cfd_outputs_rows 此前是「已注册但未接线」的死探针。
     "cfd_outputs": ["cfd_object_rows", "cfd_outputs_rows", "cfd_computed_objects"],
-    # 综合步的写后复合探针（2026-11-19 T3）：既有综合卡 + CFD 链接行 + 绘图输入齐备性。
+    # 综合步的写后复合探针（2026-11-19 T3）：既有综合卡 + CFD 链接行 + 绘图输入齐备性；
+    # 2026-11-24（W12）追加 synthesis_mapping_type_rows：绘图有元素但默认机型 NULL 的卡数。
     "synthesis_outputs": ["synthesis_seed_rows", "synthesis_cfd_links_rows",
-                          "synthesis_mapping_input_rows"],
+                          "synthesis_mapping_input_rows",
+                          "synthesis_mapping_type_rows"],
     # 大风场的「=1 且 Files 有大风场行」是两问，用复合探针逐项报（不是首个即停）：
     # 开关项硬判（写后应当为 1），Files 项 soft（多边形可选，见该探针 boundary）。
     "largepark_wake_rows": ["largepark_parameters_rows", "largepark_file_rows"],
