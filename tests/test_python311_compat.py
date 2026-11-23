@@ -29,14 +29,26 @@ SKIP_DIRS = {
     "_recon_4a", "archive", "release_out",
 }
 
+# 内网交付包是 build_package_*.py 逐文件复制出来的仓库源码副本（未入库），
+# 内容与真实源码相同：再扫一遍只是重复检查，且 int 方法白名单按相对路径锚定，
+# 副本路径必然不匹配而被误报为「新增无守卫调用」。真实源码路径仍会被检查。
+_GENERATED_COPY_DIR_PREFIXES = ("内网交付_",)
+
 # 3.12+ 才存在的 int 方法（3.11 下调用即 AttributeError）。
 _PY312_INT_METHODS = {"is_integer"}
 
 
+def _is_generated_copy(parts):
+    """parts 为相对路径分段（含文件名）；只看目录段。"""
+    return any(part.startswith(_GENERATED_COPY_DIR_PREFIXES) for part in parts[:-1])
+
+
 def _iter_sources():
     for path in BASE_DIR.rglob("*.py"):
-        parts = set(path.relative_to(BASE_DIR).parts)
-        if parts & SKIP_DIRS:
+        parts = path.relative_to(BASE_DIR).parts
+        if set(parts) & SKIP_DIRS:
+            continue
+        if _is_generated_copy(parts):
             continue
         yield path
 
@@ -220,6 +232,13 @@ class TestPython311Compat(unittest.TestCase):
             # f 来自 float 解析
             ("mup_vault_export.py", "if f.is_integer():"),
         }
+
+    def test_generated_delivery_copies_are_skipped(self):
+        """交付包内的源码副本不参与兼容扫描（真实源码路径照常扫描）。"""
+        self.assertTrue(_is_generated_copy(
+            ("docs", "04-调研与对标", "内网交付_20261123", "files", "mup_excel_build.py")))
+        self.assertFalse(_is_generated_copy(("内网交付_20261123_结果下载.py",)))
+        self.assertFalse(_is_generated_copy(("tests", "test_python311_compat.py")))
 
     def test_launcher_declares_min_python(self):
         """启动器必须声明兼容基线，且在启动早期校验。"""
