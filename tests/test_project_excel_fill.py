@@ -508,7 +508,50 @@ class TestLibrarySelections(unittest.TestCase):
         self.assertIsNone(rough[0].get("stack"))
         self.assertTrue(rough[1]["stack"])
         self.assertTrue(all(row.get("index-file") == "ESA2020.txt" for row in rough))
-        self.assertTrue(all("source" not in row for row in rough))
+        # 模板第 2 行的 source=ESA10m_2020 / replace=True 会经 merged=dict(defaults)
+        # 合并进每行：source 与 geodata 互斥、replace 与 stack 互斥 ⇒ 选择行必须
+        # 显式清掉（显式 None/False，不是「不写」）。
+        self.assertTrue(all(row.get("source") is None for row in rough))
+        self.assertTrue(all(row.get("replace") is False for row in rough))
+
+    def test_selection_rows_pass_real_template_validation(self):
+        """端到端：选择行写进**真模板**后，回读校验必须零错误。
+
+        模板第 2 行的默认 source=ESA10m_2020 / replace=True 会经
+        merged=dict(defaults) 合并进每行：source 与 geodata 二选一、
+        replace 与 stack 互斥 ⇒ 之前这条路径必报。走真模板才能验到这层合并。
+        """
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(work, ignore_errors=True))
+        made = {}
+        for name in ("m1-TI.txt", "m1-TISD.txt", "m2-TI.txt", "m2-TISD.txt",
+                     "WT6250D220_A.4.wtg"):
+            path = work / name
+            path.write_text("fixture", encoding="utf-8")
+            made[name] = str(path)
+        summary = _summary()
+        # summary 里的路径是合成的（文件不存在）→ 校验会报「文件不存在」；
+        # 这里给它们真文件，让断言聚焦在选择行本身的校验结论上。
+        summary["mast_data"] = [
+            {"mastName": "M1", "tim": _tim_file("m1-tim.txt"),
+             "ti": made["m1-TI.txt"], "tis": made["m1-TISD.txt"]},
+            {"mastName": "M2", "tim": _tim_file("m2-tim.txt"),
+             "ti": made["m2-TI.txt"], "tis": made["m2-TISD.txt"]},
+        ]
+        summary["turbine_curve"] = made["WT6250D220_A.4.wtg"]
+        rows, _warnings, _missing, errors = fill.build_rows(
+            summary, SYNTH_POINTS,
+            {"terrain_selections": ["g-tile-a", "g-tile-b"],
+             "roughness_selections": ["ROUGH_TILE_1", "ROUGH_TILE_2"]})
+        self.assertEqual(errors, [])
+        out_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
+        target = out_dir / "filled.xlsx"
+        fill._write_workbook(fill.DEFAULT_TEMPLATE, target, rows, [])
+        tables, _parse_warnings, base_dirs = eb.parse_workbook(target)
+        errors, _warnings = eb.validate_tables(
+            tables, base_dirs, query_rows=None, db=None)
+        self.assertEqual(errors, [])
 
     def test_terrain_files_override_builds_multiple_tif_rows(self):
         files = [r"C:\tiles\n25_e085.tif", r"C:\tiles\n25_e090.tif"]
@@ -530,6 +573,14 @@ class TestLibrarySelections(unittest.TestCase):
         self.assertEqual(
             fill._selection_list({"x": ["A", {"id": "A"}, "", {"title": "B"}, None]}, "x"),
             ["A", "B"])
+
+    def test_selection_selector_ignores_label_fallback(self):
+        """label 是给人看的展示串，回退到它会让写者按展示串精确匹配必然查不到。"""
+        self.assertEqual(fill._selection_selector({"label": "[文件]地形 X · a.tif"}), "")
+        self.assertEqual(fill._selection_selector({"id": "G1", "label": "x"}), "G1")
+        self.assertEqual(fill._selection_selector({"title": "T1"}), "T1")
+        self.assertEqual(fill._selection_list(
+            {"x": [{"label": "[文件]地形 X"}]}, "x"), [])
 
 
 class TestBuildWorkbookNoFiles(unittest.TestCase):
