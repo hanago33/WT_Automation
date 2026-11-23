@@ -17,11 +17,17 @@
 
 红线：只读 Vault 与 LocalDB，不写 Vault，不调用 MUP，不触 HASP/licence，不跑 HPC。
 
+服务器库（FTP vault）场景：文件字节不在 SQL Server 里，先用
+``mup_result_fetch.py`` 的宿主 fetch 模式把 ``.wrp`` Save 到本地，再对本模块
+``--wrp <本地路径>`` 解析；本模块不负责远端下载。
+
 用法::
 
     python mup_offline_export.py --case <CaseGUID或站点名> --synthesis 2 --out-dir 04-WT输出
     python mup_offline_export.py --wrp <x.wrp> --name "DEMO (1)" --synthesis 2 --out-dir out \
         --context ctx.json
+    python mup_result_fetch.py --db MUPDB --wra <WRAAnalysis.Id> --out D:\\out ^
+        --wrp-only --parse --name "站点名"
 """
 
 from __future__ import annotations
