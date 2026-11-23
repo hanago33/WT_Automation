@@ -106,6 +106,29 @@ class FillRuntimeFromProjectParamsTests(unittest.TestCase):
                 filled = WT_AUT_recorded._fill_runtime_from_project_params(runtime)
             self.assertNotIn("cpVersion", filled)
 
+    def test_list_and_dict_values_are_skipped(self):
+        """多值参数保持结构：运行期补齐不得把 list/dict 字符串化成垃圾键。
+
+        project.params.json 里资料库选择清单是 list/dict（save_project_params_
+        to_work_dir 保持结构）；若这里 str() 化，runtime 里会凭空多出
+        "['g-tile-a']" 这种无用键。
+        """
+        selections = ["g-tile-a", {"id": "g-tile-b", "title": "TILE_B"}]
+        with tempfile.TemporaryDirectory() as work_dir:
+            self._prepare(work_dir, {"cpVersion": "Cp0.425",
+                                     "terrainSelections": selections,
+                                     "terrainMeta": {"id": "g-tile-a"}})
+            runtime = {"projectWorkDir": work_dir}
+            with patch.object(WT_AUT_recorded, "log_step"):
+                filled = WT_AUT_recorded._fill_runtime_from_project_params(runtime)
+        self.assertEqual(filled.get("cpVersion"), "Cp0.425")
+        self.assertNotIn("terrainSelections", filled)
+        self.assertNotIn("terrainMeta", filled)
+        self.assertFalse([key for key in filled
+                          if key.startswith("terrainSelections")
+                          or key.startswith("terrainMeta")],
+                         "多值参数被字符串化成了垃圾键：%r" % sorted(filled))
+
 
 if __name__ == "__main__":
     unittest.main()

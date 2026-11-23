@@ -1470,12 +1470,22 @@ GEODATA_NATURE_LABEL = {GEODATA_NATURE_TERRAIN: "地形",
 
 
 def _geodata_catalog_sql(nature: int) -> str:
-    """一次性拉某个类别的 GeoData 目录（Id / Title / 两个来源列）。"""
-    return ("SELECT ISNULL(CAST(g.Id AS varchar(80)),''), ISNULL(g.Title,''), "
+    """一次性拉某个类别的 GeoData 目录（Id / Title / 两个来源列）。
+
+    Title 是用户可输文本，必须走 sqlcmd 的文本净化口径（`|` → `¦`、去 CR/LF）：
+    否则标题里的 `|` 会被 sqlcmd 当成分列符 → 整行错列 → 目录条目解析成错值
+    （W6 已复现）。净化 helper 与 mup_environment_library.sql_text_expr 同源。
+
+    惰性导入：mup_environment_library 在导入链上位于 mup_section_readiness 之后，
+    本模块顶层再导入它会把「Excel 构建 → 资料库扫描」的依赖方向拉成环，
+    故此处在函数体内导入（每次调用一次，模块已被缓存，成本可忽略）。
+    """
+    from mup_environment_library import sql_text_expr
+    return ("SELECT ISNULL(CAST(g.Id AS varchar(80)),''), {title}, "
             "ISNULL(CAST(g.OGCStream_Id AS varchar(80)),''), "
             "ISNULL(CAST(g.File_Id AS varchar(80)),'') "
-            "FROM dbo.GeoData g WHERE g.Nature = {} ORDER BY g.Title, g.Id;".format(
-                int(nature)))
+            "FROM dbo.GeoData g WHERE g.Nature = {nature} ORDER BY g.Title, g.Id;".format(
+                title=sql_text_expr("g.Title"), nature=int(nature)))
 
 
 def _geodata_text(value: Any) -> str:
@@ -1484,6 +1494,11 @@ def _geodata_text(value: Any) -> str:
         return ""
     text = str(value).strip()
     return "" if text.upper() == "NULL" else text
+
+
+def _geodata_selector_key(value: Any) -> str:
+    """选择器归一：与目录 SQL 的净化口径一致（`|` → `¦`），忽略大小写与首尾空白。"""
+    return str(value or "").strip().lower().replace("|", "¦")
 
 
 def geodata_catalog(query_rows: Callable, db: str, nature: int) -> list[dict]:
@@ -1503,14 +1518,16 @@ def resolve_geodata_selector(catalog: list[dict], selector: str) -> tuple[str, d
 
     状态：ok（命中且有可挂载来源）/ missing（库里没有）/ ambiguous（多义）/
     no-source（命中但既无 OGCStream_Id 也无 File_Id）。
+
+    标题比较走**净化口径**（`|` → `¦`）：目录 SQL 走 sqlcmd 时必须净化，
+    库里带 `|` 的标题在目录里是 `¦` 形态；人工在 Excel 里写原始标题也要能命中。
     """
-    want = str(selector or "").strip().lower()
+    want = _geodata_selector_key(selector)
     if not want:
         return "missing", {}, 0
-    exact = [e for e in catalog if str(e.get("id") or "").strip().lower() == want]
+    exact = [e for e in catalog if _geodata_selector_key(e.get("id")) == want]
     if not exact:
-        exact = [e for e in catalog
-                 if str(e.get("title") or "").strip().lower() == want]
+        exact = [e for e in catalog if _geodata_selector_key(e.get("title")) == want]
     if len(exact) > 1:
         return "ambiguous", exact[0], len(exact)
     if not exact:

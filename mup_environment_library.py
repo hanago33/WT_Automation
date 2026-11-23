@@ -37,6 +37,7 @@ __all__ = [
     "NATURES",
     "LibraryError",
     "LibraryEntry",
+    "sql_text_expr",
     "scan_db",
     "scan_vault",
     "scan",
@@ -185,13 +186,21 @@ def _rows(db: str, sql: str) -> list[list[str]]:
     return mw._query_rows(db, sql)
 
 
-def _text_expr(column: str) -> str:
+def sql_text_expr(column: str) -> str:
     """sqlcmd 以 `|` 分列：文本列必须先净化，否则值里的 `|` 会让整行错列。
 
     只影响展示与按名匹配；按 Id 匹配不受影响。换行折成空格，避免折行被当成新行。
+
+    本函数是**全库唯一的文本列净化口径**：任何走 sqlcmd 输出通道的
+    `SELECT <用户可输文本列>` 都必须套它，否则标题里的 `|` 会把一行拆成多段、
+    后续列全体错位（W6 已在资料库目录校验 SQL 上复现）。
     """
     return ("REPLACE(REPLACE(REPLACE(ISNULL({0},N''),N'|',N'¦'),CHAR(13),N' '),"
             "CHAR(10),N' ')").format(column)
+
+
+# 旧私有名保留为别名（历史调用点与测试仍按 _text_expr 引用）。
+_text_expr = sql_text_expr
 
 
 def scan_db(db: str, nature: int) -> list[LibraryEntry]:
@@ -333,20 +342,22 @@ def scan_vault(vault_root: Optional[str], nature: int,
 def _dedupe_db_and_vault(db_entries: Iterable[LibraryEntry],
                          vault_entries: Iterable[LibraryEntry],
                          vault_root: Optional[str]) -> list[LibraryEntry]:
-    """按绝对路径去重：已登记文件只保留 GeoData 条目，vault 条目不再重复列出。"""
+    """按 vault 相对路径去重：已登记文件只保留 GeoData 条目，vault 同路径条目不重复列出。
+
+    去重键**只按相对路径**（反斜杠 + normcase）：不同子目录的同名文件是不同文件，
+    按 basename 去重会把「未登记的另一子目录同名文件」藏起来（W6 复审 P2-1），
+    用户因此看不到自己 vault 里确实存在的分幅。
+    """
     merged = list(db_entries)
-    root = _normalise_vault_root(vault_root)
     known: set[str] = set()
     for entry in merged:
         if entry.kind == "file" and entry.file_path:
+            # dbo.Files.Path 是 vault 相对路径（与 vault 条目的 rel 同一口径）。
             rel = entry.file_path.replace("/", "\\").strip("\\")
-            # dbo.Files.Path 是 vault 相对路径；用 basename 也兜一层（内网路径层级
-            # 可能与本机不同），避免同一文件在列表里出现两次。
             known.add(os.path.normcase(rel))
-            known.add(os.path.normcase(os.path.basename(rel)))
     for entry in vault_entries:
         rel = os.path.normcase((entry.file_path or "").replace("/", "\\").strip("\\"))
-        if rel in known or os.path.normcase(entry.file_name) in known:
+        if rel and rel in known:
             continue
         merged.append(entry)
     return merged

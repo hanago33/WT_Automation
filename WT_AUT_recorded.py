@@ -858,6 +858,12 @@ def _fill_runtime_from_project_params(runtime_config):
 		params = {}
 	filled = []
 	for key, value in (params.items() if isinstance(params, dict) else []):
+		if isinstance(value, (list, dict)):
+			# 多值参数（资料库选择清单等）在 project.params.json 里保持结构
+			#（见 wt_project_workdir_parser.save_project_params_to_work_dir）。
+			# 这里若 str() 化，会把 ['g-tile-a', ...] 变成一个垃圾键
+			#（"['g-tile-a']"），runtime 里凭空多出无用字段 → 跳过。
+			continue
 		text = str(value or "").strip()
 		if not text:
 			continue
