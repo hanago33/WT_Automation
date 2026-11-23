@@ -149,8 +149,11 @@ build_host.bat
 
 1. 取 Case（`provider.FirstOrDefault<MTDCTSCaseObject>`）；
 2. 从 `case.Results` 取 `DASCFDObject` 目标（**不自己 new、不 reparent**）；
-3. `DataContainer` 只从 **provider-known 实例**复制，**绝不 new**；
-   并对工况内其余 CFD 补同样的 NULL 容器（MUP 准备阶段会遍历它们）；
+3. `DataContainer` 必须来自该 CFD **自己的** `dbo.CFD` 行
+   （`ComputationObject.CFD_Id` → `provider.FirstOrDefault<DASCFDObjectDataContainer>`），
+   **绝不 new、绝不复用别的 CFD 的实例**；工况内其余 CFD 的 NULL 容器同样按各自的
+   `CFD_Id` 解析；解析不到就 fail-closed（`rc=2`）。EF 关系是 1:0..1，共享实例会在
+   回写时触发 `MTDCFDObject_DataContainer` 多重性错误；
 4. 强制 `IsLoaded = true`；
 5. Add 之前做只读 SQL 预检：`ComputationObject.CFD_Id` 非空，
    `CFDOutputs` 恰 1 行；非 NOSUBMIT/DIAG 时 `CFDResultFiles` 必须为 0
@@ -158,8 +161,12 @@ build_host.bat
 6. 注册 `MUP.Module.DAS.MUPDASController`，条件 `o is DASCFDObject`
    （用 `Expression.TypeIs` 构造 `Func<MTDComputationObject,bool>`，**不用 `o => true`**）；
 6. `dispatcher.Add(cfd, true, false, out errors)` **只调用一次**；
-7. 从返回的 controller 用 `SafeParentsToList()` 取高程父，**只** `Start(false, 0)` 高程父；
-   CFD 子由框架的 `OnElevationHPCIdReceived` 自动提交（宿主不手动 Start CFD、不二次 Add）；
+7. 从返回的 controller 用 `SafeParentsToList()` 取高程父：
+   * 有高程父：**只** `Start(false, 0)` 高程父；CFD 子由框架的
+     `OnElevationHPCIdReceived` 自动提交（宿主不手动 Start CFD、不二次 Add）；
+   * 0 个父：按 `PrepareCFDBase` 条件 A 的 standalone 分支，直接
+     `Start(false, 0)` CFD 控制器（`start` 事件 `target=cfd`）；
+   * 多个父但没有一个类型名含 `Elevation`：仍 fail-closed（不猜）；
 8. 保活轮询，直到高程 + CFD 都终态。
 
 ### 6.2 `wra`
@@ -272,11 +279,12 @@ bin\MupSendHost.exe
   （`OnElevationHPCIdReceived`）。二次 Add 会产生重复 CFD 作业并污染结果。
 * **宿主必须保持存活**。高程作业号回填与 CFD 自动提交都靠控制器自身轮询驱动，
   宿主提前退出 → CFD 永远不会被提交。所以保活轮询是必须的。
-* **没有高程父的 CFD 会被拒绝**（`rc=2`）。已核实的发送流程依赖高程父的
-  `OnElevationHPCIdReceived` 回调来提交 CFD 子对象；没有父对象时宿主不会去猜
-  “standalone” 分支，而是 fail-closed 让调用方先检查对象图。
-  父链里没有类型名含 `Elevation` 的控制器时，只有**恰好 1 个父**才会被当作
-  高程候选（日志会说明）；0 个或多个父一律 `rc=2`，不在多父里猜测。
+* **没有高程父的 CFD 走 standalone 分支**。MUP 的 `PrepareCFDBase` 在
+  Case 里已有任一 CFD 带结果文件（条件 A）时会跳过高程、把父作业号传 `-1`，
+  此时由 CFD 控制器自己提交。宿主对 0 个父调用 `Start(false, 0)`（`start` 事件
+  `target=cfd`）；多父但没有一个类型名含 `Elevation` 时仍 `rc=2`，不在多父里猜。
+  该分支需内网真机验证：HPC 是否接受无父作业、`Start` 返回 false 但 Status=4
+  （已在运行）按成功处理、Status=1（未启动）则快速失败。
 * **红线**：不要对**已有结果**的 CFD 调用 `Add`（MUP 的准备阶段会清理结果文件）。
   宿主在非 NOSUBMIT/DIAG 模式下会自己查 `CFDResultFiles` 并以 `rc=2` 拒绝；
   NOSUBMIT/DIAG 只读盘点时允许已有结果，并在 `preflight` 事件里标

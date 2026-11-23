@@ -401,6 +401,27 @@ namespace MupSendHost
             return null;
         }
 
+        // Overload-aware lookup: Start(bool, TaskPriority) is the only start entry,
+        // so the parameterless FindMethod above can never find it.
+        public static MethodInfo FindMethodWithParams(object o, string name, int parameterCount)
+        {
+            if (o == null) return null;
+            Type t = o.GetType();
+            while (t != null && t != typeof(object))
+            {
+                MethodInfo[] methods = t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    if (methods[i].Name == name && methods[i].GetParameters().Length == parameterCount)
+                    {
+                        return methods[i];
+                    }
+                }
+                t = t.BaseType;
+            }
+            return null;
+        }
+
         public static string ErrorText(Exception e)
         {
             if (e == null) return "unknown error";
@@ -1004,7 +1025,8 @@ namespace MupSendHost
             CtlState elevation = null;
             if (isCfd)
             {
-                object elevationController = FindElevationParent(controllerResult);
+                int parentCount = 0;
+                object elevationController = FindElevationParent(controllerResult, out parentCount);
                 if (elevationController != null)
                 {
                     elevation = new CtlState();
@@ -1014,14 +1036,37 @@ namespace MupSendHost
                     EmitStart("elevation", started, Reflect.IntProp(elevationController, "HPCJobId"),
                         "only the elevation parent is started; the CFD child is submitted by the framework");
                 }
+                else if (parentCount == 0)
+                {
+                    // PrepareCFDBase condition A: some CFD of the case already has
+                    // results, so MUP passes the elevation job id as -1 and the CFD
+                    // controller submits itself. There is no parent to start; start
+                    // the target controller directly. Start(false) returning false
+                    // can mean "already running" (Status=4), so only fail fast when
+                    // the controller is still NotLaunched (Status=1).
+                    _log.Line("no elevation parent: treating this CFD as standalone"
+                        + " (PrepareCFDBase condition A)");
+                    _log.Line("standalone controller: status=" + Reflect.IntProp(controllerResult, "Status")
+                        + " hpcJobId=" + Reflect.IntProp(controllerResult, "HPCJobId")
+                        + " isHpc=" + Json.Bool(IsTrue(Reflect.GetProp(controllerResult, "IsHPC"))));
+                    bool started = StartController(controllerResult);
+                    EmitStart("cfd", started, Reflect.IntProp(controllerResult, "HPCJobId"),
+                        "standalone CFD: no elevation parent; the CFD controller was started directly");
+                    if (!started && Reflect.IntProp(controllerResult, "Status") == 1)
+                    {
+                        _log.Line("ERROR standalone Start returned false while Status is still NotLaunched(1)");
+                        EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                        return ExitCodes.ConfigError;
+                    }
+                }
                 else
                 {
-                    // The verified intranet flow depends on the elevation parent:
-                    // its HPC job id callback is what submits the CFD child. Without
-                    // that parent nothing would ever be submitted, so fail closed
-                    // instead of keeping the caller blocked for the whole timeout.
-                    EmitStart("elevation", false, -1, "no elevation parent found in SafeParentsToList(); failing closed");
-                    _log.Line("ERROR no elevation parent found; the CFD would never be submitted. "
+                    // Several parents but none identifies itself as elevation.
+                    // Starting the wrong computation would submit the wrong job,
+                    // so fail closed instead of guessing.
+                    EmitStart("elevation", false, -1, "ambiguous parents in SafeParentsToList(); failing closed");
+                    _log.Line("ERROR " + parentCount + " parents but none is identifiable as elevation; "
+                        + "the CFD would be submitted by the wrong parent. "
                         + "Inspect the object graph (MUP_SEND_DIAG=graph) before retrying.");
                     EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
                     return ExitCodes.ConfigError;
@@ -1586,39 +1631,81 @@ namespace MupSendHost
                 return null;
             }
 
-            // The DataContainer may only be copied from a provider known
-            // instance. It is never created here.
+            // The DataContainer must be the CFD's own dbo.CFD row. Never share one
+            // instance between CFDs: the model declares 1:0..1 and the final EF
+            // save fails with a MTDCFDObject_DataContainer multiplicity violation.
+            bool strict = !_o.NoSubmit && !_o.DiagGraph;
             object container = Reflect.GetProp(subject, "DataContainer");
-            if (container == null && providerKnown != null)
+            if (container == null)
             {
-                object known = Reflect.GetProp(providerKnown, "DataContainer");
-                if (known != null)
+                object own = ResolveOwnCfdContainer(provider, subject);
+                if (own != null)
                 {
-                    Reflect.SetProp(subject, "DataContainer", known);
-                    _log.Line("patched DataContainer on the CFD subject from the provider known instance");
+                    Reflect.SetProp(subject, "DataContainer", own);
+                    _log.Line("loaded DataContainer for the CFD subject from its own dbo.CFD row");
+                }
+                else if (strict)
+                {
+                    _log.Line("ERROR CFD subject " + String.Concat(Reflect.GetProp(subject, "Id"))
+                        + " has no DataContainer and its own dbo.CFD row could not be resolved");
+                    return null;
                 }
             }
 
-            // Safety net: the MUP preparation code walks every CFD of the case
-            // and dereferences their DataContainer. Fill the remaining NULL
-            // containers with the very same provider known instance.
-            if (providerKnown != null)
+            // Safety net: PrepareCFDBase reads DataContainer.ResultsFiles for every
+            // CFD of the case; a null container makes Enumerable.Any throw. Fill each
+            // CFD with its OWN row (never a shared instance), and fail closed in send
+            // mode if any row cannot be resolved.
+            int patched = 0;
+            int unresolved = 0;
+            string firstUnresolved = "";
+            List<object> sharedCheck = new List<object>();
+            List<object> items = Reflect.ToList(Reflect.GetProp(_caseObj, "Results"));
+            for (int i = 0; i < items.Count; i++)
             {
-                object known = Reflect.GetProp(providerKnown, "DataContainer");
-                if (known != null)
+                object item = items[i];
+                if (item == null || !cfdType.IsInstanceOfType(item)) continue;
+                object itemContainer = Reflect.GetProp(item, "DataContainer");
+                if (itemContainer == null)
                 {
-                    int patched = 0;
-                    List<object> items = Reflect.ToList(Reflect.GetProp(_caseObj, "Results"));
-                    for (int i = 0; i < items.Count; i++)
+                    object own = ResolveOwnCfdContainer(provider, item);
+                    if (own != null && Reflect.SetProp(item, "DataContainer", own))
                     {
-                        object item = items[i];
-                        if (item == null || !cfdType.IsInstanceOfType(item)) continue;
-                        if (Reflect.GetProp(item, "DataContainer") == null)
+                        patched++;
+                        itemContainer = own;
+                    }
+                    else
+                    {
+                        unresolved++;
+                        if (firstUnresolved.Length == 0)
                         {
-                            if (Reflect.SetProp(item, "DataContainer", known)) patched++;
+                            firstUnresolved = String.Concat(Reflect.GetProp(item, "Id"));
                         }
                     }
-                    if (patched > 0) _log.Line("patched DataContainer on " + patched + " additional CFD object(s) of the case");
+                }
+                if (itemContainer != null) sharedCheck.Add(itemContainer);
+            }
+            if (patched > 0)
+            {
+                _log.Line("loaded own DataContainer for " + patched + " additional CFD object(s) of the case");
+            }
+            if (unresolved > 0)
+            {
+                _log.Line((strict ? "ERROR " : "WARN ") + unresolved
+                    + " CFD object(s) still have no DataContainer (first: " + firstUnresolved
+                    + "); their dbo.ComputationObject.CFD_Id is missing or points to no dbo.CFD row");
+                if (strict) return null;
+            }
+            for (int i = 0; i < sharedCheck.Count; i++)
+            {
+                for (int j = i + 1; j < sharedCheck.Count; j++)
+                {
+                    if (Object.ReferenceEquals(sharedCheck[i], sharedCheck[j]))
+                    {
+                        _log.Line("ERROR two CFD objects of the case share one DataContainer instance; "
+                            + "refusing to Add (EF 1:0..1 multiplicity violation)");
+                        return null;
+                    }
                 }
             }
 
@@ -1634,6 +1721,44 @@ namespace MupSendHost
             // rely on the caller for red line 10d.
             if (!CheckCfdReady(subject, compId)) return null;
             return subject;
+        }
+
+        // Resolve the CFD's own container row: dbo.ComputationObject.CFD_Id -> dbo.CFD.
+        // Read-only. Returns null when the FK is missing or the row cannot be loaded;
+        // callers must never substitute another CFD's container (EF 1:0..1).
+        private object ResolveOwnCfdContainer(object provider, object cfd)
+        {
+            string compId = String.Concat(Reflect.GetProp(cfd, "Id"));
+            if (String.IsNullOrEmpty(compId)) return null;
+            Type containerType = Reflect.FindType(_types, "DASCFDObjectDataContainer");
+            if (containerType == null)
+            {
+                _log.Line("DASCFDObjectDataContainer type not found; cannot resolve DataContainer for " + compId);
+                return null;
+            }
+            string containerId = null;
+            try
+            {
+                using (SqlConnection connection = new SqlConnection(_o.ConnectionString))
+                {
+                    connection.Open();
+                    containerId = ScalarText(connection,
+                        "SELECT TOP 1 CONVERT(nvarchar(36), CFD_Id) FROM dbo.ComputationObject WHERE Id=@id",
+                        compId);
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Line("DataContainer lookup failed for " + compId + ": " + Reflect.Flatten(ex));
+                return null;
+            }
+            if (String.IsNullOrEmpty(containerId)) return null;
+            object container = ProviderFirstOrDefault(provider, containerType, containerId);
+            if (container == null)
+            {
+                _log.Line("dbo.CFD row " + containerId + " referenced by " + compId + " could not be loaded");
+            }
+            return container;
         }
 
         // Read-only CFD precondition check. Emits a preflight event for audit.
@@ -2015,8 +2140,9 @@ namespace MupSendHost
             }
         }
 
-        private object FindElevationParent(object controller)
+        private object FindElevationParent(object controller, out int parentCount)
         {
+            parentCount = 0;
             try
             {
                 MethodInfo method = Reflect.FindMethod(controller, "SafeParentsToList");
@@ -2037,8 +2163,13 @@ namespace MupSendHost
                     _log.Line("  parent[" + i + "] type=" + typeName + " status=" + Reflect.IntProp(parent, "Status")
                         + " finalStatus=" + Reflect.IntProp(parent, "FinalStatus")
                         + " hpcJobId=" + Reflect.IntProp(parent, "HPCJobId"));
-                    if (typeName.IndexOf("Elevation", StringComparison.OrdinalIgnoreCase) >= 0) return parent;
+                    if (typeName.IndexOf("Elevation", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        parentCount = usable;
+                        return parent;
+                    }
                 }
+                parentCount = usable;
                 // No type name says "Elevation". Guessing among several parents
                 // could start the wrong computation, so only accept the
                 // unambiguous single-parent case; otherwise fail closed.
@@ -2065,7 +2196,7 @@ namespace MupSendHost
         {
             try
             {
-                MethodInfo start = Reflect.FindMethod(controller, "Start");
+                MethodInfo start = Reflect.FindMethodWithParams(controller, "Start", 2);
                 if (start == null)
                 {
                     _log.Line("the controller has no Start(bool, priority) method");
