@@ -3471,7 +3471,7 @@ class LauncherApp:
         {"key": "export_result", "title": "导出计算结果", "icon": "📤"},
     ]
 
-    # 开始建站向导的进度行：键必须与 mup_excel_build.SHEET_ORDER 一致（连字符不做归一）。
+    # 全链构建向导的进度行：键必须与 mup_excel_build.SHEET_ORDER 一致（连字符不做归一）。
     # 工作簿里没有的页不会出现在报告 steps 里，行会显示“未执行”，不会被误报为成功。
     WIZARD_STAGES = [
         ("project", "工程项目"),
@@ -4337,9 +4337,9 @@ class LauncherApp:
         self._simple_refresh_summary()
         self.root.after(80, lambda: self._simple_relayout_cards(scrollable))
 
-    # ── 开始建站向导（数据层全链）────────────────────────────────────────────
+    # ── 全链构建向导（数据层全链）────────────────────────────────────────────
     # 设计目标（2026-11-23）：现场人员只看到“选项目文件夹 → 确认副本库 → 开始”，
-    # 不再面对 8 个环节卡片和一堆 ⚡ 单步按钮。单步入口仍在“分步操作”页，且默认折叠。
+    # 不再面对 8 个环节卡片和一堆 ⚡ 单步按钮。单步入口仍在“分步执行”页，且默认折叠。
     # 底层复用 mup_excel_build.run_chain（与「⚡ Excel 全链」同一条链、同一套守卫）。
 
     _WIZARD_STEP_RE = re.compile(r"^\[STEP\]\s+(\S+)\s+rows=(\d+)\s+(.*)$")
@@ -4394,9 +4394,9 @@ class LauncherApp:
         return card, body
 
     def _build_wizard_panel(self, parent):
-        """开始建站页：三步向导 + 进度行 + 人话结果。
+        """全链构建页：三步向导 + 进度行 + 人话结果。
 
-        内容比窗口高时用 Canvas 纵向滚动（与“分步操作”页同一套滚轮路由），
+        内容比窗口高时用 Canvas 纵向滚动（与“分步执行”页同一套滚轮路由），
         这样 125% DPI / 小窗口下不会把“开始”按钮裁到屏幕外。
         """
         theme = self.theme
@@ -10567,7 +10567,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
     def _excel_chain_start(self, label, params, on_log=None, on_finish=None):
         """起后台线程（不阻塞 Tk 主线程），日志按行回主线程追加。
 
-        on_log/on_finish 供「开始建站」向导复用同一条链（不复制执行体）。
+        on_log/on_finish 供「全链构建」向导复用同一条链（不复制执行体）。
         两者都只在主线程调用；worker 线程里只做 after 派发。
         返回 False = 已有另一条链在跑，本次没有启动。
         """
