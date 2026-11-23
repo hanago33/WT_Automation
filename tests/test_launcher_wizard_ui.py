@@ -586,6 +586,17 @@ class LibrarySelectionHelperTests(unittest.TestCase):
         self.assertEqual(
             WT_Launcher._match_saved_selection_indices(rows, ["实测地形"]), {0})
 
+    def test_exact_title_with_separator_is_matched(self):
+        """P2-5：Title 里带 ` · ` 的条目必须按精确 title 勾中（标签反推会被截断）。"""
+        rows = [("G1", "[文件]地形 地形分幅A · 组B · a.tif · EPSG:4531",
+                 "地形分幅A · 组B")]
+        self.assertEqual(
+            WT_Launcher._match_saved_selection_indices(rows, ["地形分幅A · 组B"]),
+            {0})
+        # 旧兜底（从标签里切）确实会截断——这正是不能拿它做新登记回勾的原因。
+        self.assertEqual(
+            WT_Launcher._library_label_title(rows[0][1]), "地形分幅A")  # 截掉 " · 组B"
+
     def test_no_match_returns_empty(self):
         rows = [("G1", "[文件]地形 实测地形 · a.tif")]
         self.assertEqual(WT_Launcher._match_saved_selection_indices(rows, ["别的"]), set())
@@ -602,9 +613,11 @@ class LibrarySelectionHelperTests(unittest.TestCase):
         entries = [self._entry("G1", "实测地形", "file"),
                    self._entry("V1", "仓库里的文件", "vault")]
         rows = WT_Launcher._build_library_rows(entries, ["G1", "旧条目"])
-        selectors = [selector for selector, _label in rows]
+        selectors = [row[0] for row in rows]
         self.assertEqual(selectors, ["G1", "旧条目"])
         self.assertIn("当前扫描未找到", rows[1][1])
+        # 新扫到的行带精确 title（第三列）；占位行没有 title（旧数据走标签兜底）。
+        self.assertEqual(rows[0][2], "实测地形")
 
     def test_build_library_rows_only_takes_ogc_and_file(self):
         """可选列表只收 kind in (ogc, file)：vault 未入库、unknown 无来源都不可选。"""
@@ -613,7 +626,7 @@ class LibrarySelectionHelperTests(unittest.TestCase):
                    self._entry("V1", "仓库里的文件", "vault"),
                    self._entry("U1", "无来源条目", "unknown")]
         rows = WT_Launcher._build_library_rows(entries, [])
-        self.assertEqual([selector for selector, _label in rows], ["G1", "G2"])
+        self.assertEqual([row[0] for row in rows], ["G1", "G2"])
 
     def test_scan_notes_report_vault_limit(self):
         """vault 扫描达到上限时，状态栏必须说「只显示前 N 个」。"""

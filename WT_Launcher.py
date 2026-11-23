@@ -714,8 +714,15 @@ def _match_saved_selection_indices(rows, wanted):
         selector = row[0] if len(row) > 0 else ""
         label = row[1] if len(row) > 1 else ""
         title = row[2] if len(row) > 2 else ""
+        # 有精确 title 就只认 id/精确 title；`_library_label_title` 会切掉
+        # 「地形/粗糙度」前缀与 ` · ` 之后内容（Title 本身可能就含 ` · `），
+        # 仅作旧数据（两元组行）的兜底，不参与新登记回勾。
+        if str(title or "").strip():
+            values = (selector, title)
+        else:
+            values = (selector, _library_label_title(label))
         keys = set()
-        for value in (selector, title, _library_label_title(label)):
+        for value in values:
             text = str(value or "").strip().lower()
             if text:
                 keys.add(text)
@@ -725,8 +732,11 @@ def _match_saved_selection_indices(rows, wanted):
 
 
 def _build_library_rows(entries, saved_selectors):
-    """扫描结果 → 列表行 [(selector, label)]。
+    """扫描结果 → 列表行 [(selector, label, title)]。
 
+    第三列是 **精确 GeoData.Title**：勾选只认 id/精确 title，避免从标签文本
+    反推标题（`_library_label_title` 会切掉「地形/粗糙度」前缀与 ` · ` 之后
+    内容，Title 里本身就带 ` · ` 的条目会漏勾）。
     **只收 kind in (ogc, file)**：vault 里未入库的文件没有 GeoData 行（不可挂载），
     unknown 行既无 OGCStream_Id 也无 File_Id（没有可挂载的来源）——两者都不可选。
     已保存但本次没扫到的选择补一行占位，避免用户以为自己的选择丢了。
@@ -741,7 +751,7 @@ def _build_library_rows(entries, saved_selectors):
             continue
         label = entry.label() if hasattr(entry, "label") else selector
         known.add(selector.lower())
-        rows.append((selector, label))
+        rows.append((selector, label, str(getattr(entry, "title", "") or "")))
     for selector in saved_selectors or []:
         text = str(selector or "").strip()
         if not text or text.lower() in known:
@@ -5576,16 +5586,18 @@ class LauncherApp:
                 local_box.selection_set(index)
 
         def _set_rows(key, rows, extra_titles=None):
-            """rows = [(selector, label)]；按保存的选择勾回。
+            """rows = [(selector, label)] 或 [(selector, label, title)]；按保存的选择勾回。
 
+            第三列是精确 Title（新登记回勾只认它）；两元组是旧/占位数据，仍走
+            `_match_saved_selection_indices` 的标签兜底。
             extra_titles：额外要勾的行（按 GeoData.Title 匹配）——「一键登记」
             成功后重新扫描时，用它把刚登记进去的条目勾到对应资料库列表里。
             """
             box = lib_state[key]["listbox"]
             box.delete(0, tk.END)
-            lib_state[key]["selectors"] = [selector for selector, _ in rows]
-            for _selector, label in rows:
-                box.insert(tk.END, label)
+            lib_state[key]["selectors"] = [row[0] for row in rows]
+            for row in rows:
+                box.insert(tk.END, row[1])
             wanted = _saved_selector_keys(
                 "terrainSelections" if key == "terrain" else "roughnessSelections")
             for index in _match_saved_selection_indices(rows, wanted):
@@ -5705,9 +5717,19 @@ class LauncherApp:
                     "showinfo", "登记到资料库",
                     "请先扫描资料库，并在「vault 未入库文件」列表里选中要登记的文件。")
                 return
-            try:
-                epsg = int(str(epsg_var.get() or "").strip())
-            except (TypeError, ValueError):
+            # EPSG 非法不得静默回落：非空且解析不出来的输入一定是用户笔误，
+            # 悄悄换成 4531 会让「登记进去的投影」与用户以为的不一致。留空才用默认。
+            epsg_text = str(epsg_var.get() or "").strip()
+            if epsg_text:
+                try:
+                    epsg = int(epsg_text)
+                except (TypeError, ValueError):
+                    self._datalayer_dlg(
+                        "showerror", "登记到资料库",
+                        "登记 EPSG 必须是整数（当前输入：{}）；"
+                        "留空则使用默认 {}。".format(epsg_text, DEFAULT_REGISTER_EPSG))
+                    return
+            else:
                 epsg = DEFAULT_REGISTER_EPSG
             if not self._datalayer_dlg(
                     "askyesno", "登记到资料库",

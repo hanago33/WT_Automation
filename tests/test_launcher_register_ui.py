@@ -16,6 +16,7 @@ import shutil
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import MagicMock
 
 try:
@@ -312,6 +313,17 @@ class TargetEpsgTests(unittest.TestCase):
         self.assertEqual(WT_Launcher._project_target_epsg(None), 4531)
 
 
+class _SyncThread:
+    """把 threading.Thread(...).start() 变成同步执行（测试里不启真线程）。"""
+
+    def __init__(self, target=None, daemon=None, **kwargs):
+        self._target = target
+
+    def start(self):
+        if self._target is not None:
+            self._target()
+
+
 class PreviewRegisterPanelTests(unittest.TestCase):
     """预览②面板：第三个列表 + 登记按钮（不连库、不起 MUP）。"""
 
@@ -449,6 +461,95 @@ class PreviewRegisterPanelTests(unittest.TestCase):
         kinds = [call.args[0] for call in self.app._datalayer_dlg.call_args_list]
         self.assertIn("showinfo", kinds)
         self.assertIn("第 2 步", self._messages())
+        self._close(dialog)
+
+    def _vault_listbox(self, dialog):
+        widgets = list(self._walk(dialog))
+        titles = [w for w in widgets if isinstance(w, tk.Label)
+                  and str(w.cget("text")) == "vault 未入库文件（地形/粗糙度）"]
+        self.assertTrue(titles)
+        boxes = [w for w in self._walk(titles[0].master)
+                 if isinstance(w, tk.Listbox)]
+        self.assertEqual(len(boxes), 1)
+        return boxes[0]
+
+    def _seed_vault_rows(self, dialog):
+        """模拟一次「扫描资料库」把 vault 未入库条目填进列表（不连真库）。
+
+        `Thread` 换成同步执行：`_work` 在测试线程里跑完，`after(0, _apply)`
+        由随后的 `update()` 派发——不起真线程也就不需要 mainloop。
+        """
+        import mup_environment_library as mel
+
+        self.app.wizard_db_var.set("MUPLocalDb_demo_verify")
+        widgets = list(self._walk(dialog))
+        vault_entries = [w for w in widgets if isinstance(w, tk.Entry)
+                         and str(w.cget("width")) == "58"]
+        self.assertTrue(vault_entries)
+        vault_entries[0].delete(0, tk.END)
+        vault_entries[0].insert(0, r"D:\vault")
+        terrain = [_entry(kind="vault", title="tile", file_name="tile.tif",
+                          rel="terrain\\tile.tif")]
+
+        def fake_scan(db, nature, vault_root=None):
+            return terrain if int(nature) == 1 else []
+
+        scan_buttons = [w for w in widgets if isinstance(w, tk.Button)
+                        and "扫描资料库" in str(w.cget("text"))]
+        self.assertTrue(scan_buttons)
+        with mock.patch.object(mel, "scan", side_effect=fake_scan), \
+                mock.patch.object(WT_Launcher.threading, "Thread", _SyncThread):
+            scan_buttons[0].invoke()
+            self.root.update()
+        self.assertTrue(self._vault_listbox(dialog).size(), "扫描结果没有回填列表")
+        return self._vault_listbox(dialog)
+
+    def _epsg_entry(self, dialog):
+        widgets = list(self._walk(dialog))
+        labels = [w for w in widgets if isinstance(w, tk.Label)
+                  and str(w.cget("text")) == "登记 EPSG"]
+        self.assertTrue(labels)
+        entries = [w for w in self._walk(labels[0].master)
+                   if isinstance(w, tk.Entry)]
+        self.assertTrue(entries)
+        return entries[0]
+
+    def _register_button(self, dialog):
+        buttons = [w for w in self._walk(dialog) if isinstance(w, tk.Button)
+                   and "登记选中到资料库" in str(w.cget("text"))]
+        self.assertTrue(buttons)
+        return buttons[0]
+
+    def test_register_invalid_epsg_aborts_with_error_and_no_subprocess(self):
+        """P2-4：EPSG 非空且非法 → showerror 并中止，绝不起写者子进程。"""
+        dialog = self._open_preview()
+        box = self._seed_vault_rows(dialog)
+        box.selection_set(0)
+        entry = self._epsg_entry(dialog)
+        entry.delete(0, tk.END)
+        entry.insert(0, "abc")
+        with mock.patch.object(WT_Launcher, "_register_vault_files") as register:
+            self._register_button(dialog).invoke()
+        kinds = [call.args[0] for call in self.app._datalayer_dlg.call_args_list]
+        self.assertIn("showerror", kinds)
+        self.assertIn("EPSG", self._messages())
+        self.assertEqual(register.call_count, 0)
+        self._close(dialog)
+
+    def test_register_empty_epsg_uses_default(self):
+        """P2-4：EPSG 留空 → 用默认 4531（保持现状）。"""
+        dialog = self._open_preview()
+        box = self._seed_vault_rows(dialog)
+        box.selection_set(0)
+        entry = self._epsg_entry(dialog)
+        entry.delete(0, tk.END)
+        with mock.patch.object(WT_Launcher, "_register_vault_files",
+                               return_value=[]) as register, \
+                mock.patch.object(WT_Launcher.threading, "Thread", _SyncThread):
+            self._register_button(dialog).invoke()
+            self.root.update()
+        self.assertEqual(register.call_count, 1)
+        self.assertEqual(register.call_args.args[3], WT_Launcher.DEFAULT_REGISTER_EPSG)
         self._close(dialog)
 
     def test_register_without_vault_root_prompts(self):
