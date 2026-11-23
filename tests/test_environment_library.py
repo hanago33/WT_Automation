@@ -111,6 +111,15 @@ class TestResolveEntry(unittest.TestCase):
         self.assertEqual(self._resolve("g-oro-ogc").ogc_stream_id, "s-oro-1")
         self.assertEqual(self._resolve("tile_a").file_id, "f-oro-1")   # 大小写无关
 
+    def test_raw_pipe_title_matches_sanitized_catalog_entry(self):
+        """目录 SQL 把标题里的 `|` 净化为 `¦`；手输原始标题要能命中同一条目。"""
+        rows = self.ROWS + [GEO_ORO_FILE[:1] + ["T1¦T2"] + GEO_ORO_FILE[2:]]
+        rows[-1][0] = "g-oro-pipe"
+        rows[-1][7] = "f-oro-pipe"
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(rows)):
+            entry = mel.resolve_entry(DB, "T1|T2", mel.NATURE_TERRAIN)
+        self.assertEqual(entry.file_id, "f-oro-pipe")
+
     def test_unknown_selector_is_precondition_with_available_titles(self):
         with self.assertRaises(mel.LibraryError) as ctx:
             self._resolve("NOPE")

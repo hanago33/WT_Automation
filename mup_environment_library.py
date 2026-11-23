@@ -386,13 +386,17 @@ def resolve_entry(db: str, selector: str, nature: int) -> LibraryEntry:
     want = str(selector or "").strip()
     if not want:
         raise LibraryError(mw.ImportCode.INPUT, "资料条目不能为空")
+    # 目录 SQL 走 sqlcmd 时必须把标题里的 `|` 净化为 `¦`（sql_text_expr）；
+    # 人工在 Excel/Launcher 里手输原始标题时也要命中同一条目 → 比较键同口径归一。
+    want_key = want.lower().replace("|", "¦")
     entries = scan_db(db, nature)
     if not entries:
         raise LibraryError(mw.ImportCode.PRECONDITION,
                            f"{db} 里没有{kind_label(nature)} GeoData 目录条目")
-    exact = [e for e in entries if e.id.lower() == want.lower()]
+    exact = [e for e in entries if e.id.lower() == want_key]
     if not exact:
-        exact = [e for e in entries if e.title.strip().lower() == want.lower()]
+        exact = [e for e in entries
+                 if e.title.strip().lower().replace("|", "¦") == want_key]
     if len(exact) > 1:
         raise LibraryError(mw.ImportCode.INPUT,
                            f"{kind_label(nature)}条目 {want} 命中 {len(exact)} 行，请改用 GeoData.Id")
