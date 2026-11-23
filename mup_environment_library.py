@@ -42,6 +42,10 @@ __all__ = [
     "scan",
     "resolve_entry",
     "nature_from_kind",
+    "ROUGHNESS_ENV_BASE",
+    "ROUGHNESS_ENV_WITH_DB",
+    "ROUGHNESS_ENV_DISCRIMINATORS",
+    "ROUGHNESS_ENV_DISCRIMINATOR_LIST",
     "main",
 ]
 
@@ -49,6 +53,22 @@ NATURE_TERRAIN = 1
 NATURE_ROUGHNESS = 2
 NATURES = {"terrain": NATURE_TERRAIN, "roughness": NATURE_ROUGHNESS}
 KIND_LABEL = {NATURE_TERRAIN: "地形", NATURE_ROUGHNESS: "粗糙度"}
+
+# dbo.EnvironmentData 里「站点粗糙度挂载行」的判别值族（**唯一口径 owner**）。
+#
+# 写者 mup_roughness_import 落两种行：基类 MTDSiteRoughnessData（文件型源、无对照表）
+# 与带对照表子类 MTDSiteRoughnessDataWithDatabase（OGC/Index 口径）。**读者必须两族一起认**：
+# 只认子类的读者（队列预检 roughness_mounted 探针、地形 --require-peer 并列检查）会把
+# 文件型基类行判成「没挂粗糙度」——探针假 missing、--require-peer 假失败并触发自动回滚
+# （2026-11-23 codebuddy P1-1 / P1-2）。
+#
+# 写者自己的常量（mup_roughness_import.DISC_ENV_ROUGHNESS*）是更上游的 owner；本模块
+# 只做「读者侧的唯一口径」，避免探针与写者各抄一份、各认一半。
+ROUGHNESS_ENV_BASE = "MTDSiteRoughnessData"                 # 基类：文件型源、无对照表
+ROUGHNESS_ENV_WITH_DB = "MTDSiteRoughnessDataWithDatabase"  # 带对照表：OGC/Index 口径
+ROUGHNESS_ENV_DISCRIMINATORS = (ROUGHNESS_ENV_BASE, ROUGHNESS_ENV_WITH_DB)
+ROUGHNESS_ENV_DISCRIMINATOR_LIST = ",".join(
+    "'" + str(item).replace("'", "''") + "'" for item in ROUGHNESS_ENV_DISCRIMINATORS)
 
 # 与 MUP `MTDFileEnvironmentBase.InitializeNatureTopography` 的扩展名集合对齐
 # （程序集静态数组：roughness = XYZ/MAP/SHP/CHM/TIFF/TIF；orography 同时接受这些

@@ -150,6 +150,35 @@ class TestProbeRegistry(unittest.TestCase):
         self.assertIn("e.Parent_Id=(SELECT Id FROM dbo.Sites", sql)
         self.assertNotIn("JOIN dbo.Cases c ON c.Id=e.Parent_Id", sql)
 
+    def test_roughness_mounted_probe_counts_base_class_rows(self):
+        """P1-1：文件型基类行 MTDSiteRoughnessData 也是挂载行，探针不能只认 WithDatabase。
+
+        旧口径 `e.Discriminator='MTDSiteRoughnessDataWithDatabase'` 会把文件型源落下的
+        基类行判成 missing（链步骤假失败）。判据必须两族一起数
+        （族表唯一口径 = mup_environment_library.ROUGHNESS_ENV_DISCRIMINATORS）。
+        """
+        spec = sr.PROBES["roughness_mounted"]
+        sql = sr._render_sql(spec, "DEMO")
+        self.assertIn("Discriminator IN (", sql)
+        self.assertIn("'MTDSiteRoughnessData'", sql)
+        self.assertIn("'MTDSiteRoughnessDataWithDatabase'", sql)
+        self.assertNotIn("Discriminator='MTDSiteRoughnessDataWithDatabase'", sql)
+        # 标题同步：只写子类会误导人
+        self.assertIn("MTDSiteRoughnessData", spec["label"])
+
+    def test_roughness_mounted_ready_when_only_base_class_row_exists(self):
+        """库里只有一行 MTDSiteRoughnessData（文件型基类）时，探针判 ready 而不是 missing。"""
+        def _rows(db, sql):
+            if ("Discriminator IN ('MTDSiteRoughnessData',"
+                    "'MTDSiteRoughnessDataWithDatabase')") in sql:
+                return [["1"]]
+            # 旧口径（只认带对照表子类）：基类行查不到 ⇒ 假 missing
+            if "MTDSiteRoughnessDataWithDatabase" in sql:
+                return [["0"]]
+            return [["1"]]
+        results = sr.run_probe(_rows, "MUPLocalDb", "roughness_mounted", "DEMO")
+        self.assertEqual(results[0]["status"], sr.STATUS_READY)
+
     def test_cfd_outputs_invariant_probe_shape(self):
         """cfd_outputs_rows（2026-11-08 CFD UI 复盘 §4.2）：全有全无指示位的只读 SQL 形状。
 
