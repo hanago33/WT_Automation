@@ -342,6 +342,12 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
   「有 N 行地形 EnvironmentData，拒绝挂载」；`mount-stream` 路径是 `CONFLICT`
   「已有 N 行地形挂载」），两条报文都提示「换源用 `--replace`，叠一层用 `--stack`」。
 
+**向导预览的“多选”按“新建站一次挂多层”设计**：第 1 层不置 `stack`，第 2 层起自动
+`stack=true` + 递增 `file-order-index`。对**已有**挂载的站点追加分幅时，预览会因为第 1 层
+撞上既有挂载而失败；请改用写者 CLI 追加：地形 `--mount-geodata … --stack
+--file-order-index <下一个序号>`、粗糙度 `--geodata … --stack --file-order-index …`，
+或在工作簿里只写**新增层**并置 `stack=true`。
+
 #### 5.3.2 分幅声明（`tiles` / `tile-deg` / `area-latlon`）
 
 **定位**：`tiles` 三列做**填写 → 解析 → 校验 → 进报告**，**本身不挂载**；要把分幅
@@ -442,11 +448,14 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `stack` | bool | | 在既有粗糙度挂载之外再挂一层（不删既有行）；分幅叠加用 |
 
 判据：`site` 与 `default_site` 至少要有一个（`validate_tables` 里 fail-closed）；
-`source` 与 `geodata` 必须恰好给一个；写后探针 `roughness_mounted` 核对
-`MTDSiteRoughnessData*` 判别值计数（`stack` 时按「既有行 + 1」核对）。
+`source` 与 `geodata` 必须恰好给一个；链探针 `roughness_mounted` 只要求站点上
+**至少 1 行**粗糙度（判别值族 `MTDSiteRoughnessData` / `MTDSiteRoughnessDataWithDatabase`
+都算）；写者自己的写后校验才按「既有行 + 1」（`stack` 时）核对本次新增。
 `info-type` 与索引文件族对不上时写者默认拒绝（`ImportCode.INPUT`，如
 「数值信息=3 期望索引文件族 …，实际 …」），报文会提示加 `--allow-info-mismatch`；
-这是逃生口，不是默认路径。
+这是逃生口，不是默认路径。官方 ini 未收录「源名 ↔ 索引文件」配对时（如
+`rough:CLC2018`）写者不会自动猜，必须显式给 `index-file`（实测：`--geodata
+CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
 
 `tiles` / `tile-deg` / `area-latlon` 三列的命名族、覆盖三态与校验判据与 terrain
 **完全同一套**（缺省边长 3° 而非 5°），详见 §5.3.2；区别只在于粗糙度侧 `tiles` 连调用
