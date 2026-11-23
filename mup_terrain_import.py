@@ -134,7 +134,13 @@ DISC_GEODATA_FILE = "MTDGeoDataFile"
 DISC_DS_FILE = "MTDSiteEnvironmentFileDataSource"
 DISC_DS_OGC = "MTDSiteEnvironmentOgcStreamDataSource"
 DISC_ENV_OROGRAPHY = "MTDSiteOrographyData"
-DISC_ENV_ROUGHNESS_DB = "MTDSiteRoughnessDataWithDatabase"   # 并列检查用（不属本入口）
+# 粗糙度挂载行族（并列检查用，不属本入口）：判别值唯一口径 =
+# mup_environment_library.ROUGHNESS_ENV_DISCRIMINATORS（读者侧只此一份）。
+# 旧写法只认 WithDatabase ⇒ 文件型基类行 MTDSiteRoughnessData 被当成「站点没有粗糙度
+# 挂载」：--require-peer 假失败并把已写好的地形行自动回滚（2026-11-23 codebuddy P1-2）。
+DISC_ENV_ROUGHNESS = mel.ROUGHNESS_ENV_BASE            # 基类：文件型源、无对照表
+DISC_ENV_ROUGHNESS_DB = mel.ROUGHNESS_ENV_WITH_DB       # 带对照表：OGC/Index 口径
+ROUGHNESS_ENV_DISCRIMINATORS = tuple(mel.ROUGHNESS_ENV_DISCRIMINATORS)
 DISC_OGC_OROGRAPHY = "MTDOGCStreamOrography"     # 地形流目录（生产 3 条）
 DISC_OGC_ROUGHNESS = "MTDOGCStreamRoughness"     # 粗糙度流目录（8 条）——只用于拒绝
 UNIT_METER = 10000            # MeteodynUtils.Tools.LengthUnit.Meter（金样唯一观测值=米）
@@ -1652,7 +1658,8 @@ def _verify_stream(db: str, plan: StreamMountPlan) -> mw.ImportResult:
                             " AND NOT EXISTS (SELECT 1 FROM dbo.Cases k WHERE k.Id=c.CaseId));")
         peer = _rows(db, "SELECT Discriminator, COUNT(*) FROM dbo.EnvironmentData WHERE Parent_Id="
                          + _lit(plan.site_id) + " AND Discriminator IN ("
-                         + _lit(DISC_ENV_OROGRAPHY) + "," + _lit(DISC_ENV_ROUGHNESS_DB) +
+                         + _lit(DISC_ENV_OROGRAPHY) + ","
+                         + ",".join(_lit(d) for d in ROUGHNESS_ENV_DISCRIMINATORS) +
                          ") GROUP BY Discriminator;")
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.VERIFY, "写后校验读库失败: %s" % exc)
@@ -1721,20 +1728,27 @@ def _verify_stream(db: str, plan: StreamMountPlan) -> mw.ImportResult:
     # 与粗糙度挂载并列（同站点两类兄弟行并存，互不覆盖）。
     # 地形行数 >= 1 即可：多层叠加（实测在上 / 在线在下）会让同站点出现 2+ 行
     # MTDSiteOrographyData，所以这里数的是「至少有一行地形」，不是「恰好一行」。
+    # 粗糙度同理：两族判别值（基类 MTDSiteRoughnessData + 带对照表子类
+    # MTDSiteRoughnessDataWithDatabase）合计 >= 1 行即算「站点挂了粗糙度」。
+    # 旧判据只认 WithDatabase 且要求「恰好 1 行」：文件型基类行 → 假失败（--require-peer
+    # 会把已写好的地形行自动回滚）；多层叠加的 2 行 → 同样假失败（2026-11-23 codebuddy P1-2）。
     got_peer = {x[0]: x[1] for x in peer}
     oro_rows = int(_num(got_peer.get(DISC_ENV_OROGRAPHY, "0")) or 0)
+    rough_rows = sum(int(_num(got_peer.get(d, "0")) or 0)
+                      for d in ROUGHNESS_ENV_DISCRIMINATORS)
     checks.append({"target": "peer_with_roughness", "got": got_peer,
-                   "orography_rows": oro_rows})
+                   "orography_rows": oro_rows, "roughness_rows": rough_rows})
     if oro_rows < 1:
         ok = False
         checks.append({"mismatch": "peer_with_roughness",
                        "want": {DISC_ENV_OROGRAPHY: ">=1"}, "got": got_peer})
-    if got_peer.get(DISC_ENV_ROUGHNESS_DB) != "1":
-        msg = ("站点 %s 没有粗糙度挂载行（%s=%s）：地形行本身合法，但「地形/粗糙度」并列不成立"
-               % (plan.site_name, DISC_ENV_ROUGHNESS_DB, got_peer.get(DISC_ENV_ROUGHNESS_DB, "0")))
+    if rough_rows < 1:
+        msg = ("站点 %s 没有粗糙度挂载行（%s 族计数=0）：地形行本身合法，"
+               "但「地形/粗糙度」并列不成立"
+               % (plan.site_name, "/".join(ROUGHNESS_ENV_DISCRIMINATORS)))
         if plan.spec.require_peer:
             ok = False
-            checks.append({"mismatch": "peer_with_roughness", "want": "1", "got": got_peer,
+            checks.append({"mismatch": "peer_with_roughness", "want": ">=1", "got": got_peer,
                            "reason": "--require-peer"})
         else:
             warnings.append(msg + "（只告警；要 fail-closed 请加 --require-peer）")
