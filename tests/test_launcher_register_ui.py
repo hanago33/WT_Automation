@@ -288,6 +288,113 @@ class RegisterBatchTests(unittest.TestCase):
         self.assertFalse(WT_Launcher._register_db_allowed("MUPLocalDb"))
         self.assertFalse(WT_Launcher._register_db_allowed(""))
 
+    def test_warnings_from_string_list(self):
+        """粗糙度写者口径：data.warnings = list[str] → record/summary 保留。"""
+        payload = {
+            "ok": True, "code": "ok", "message": "写入并校验通过",
+            "data": {"warnings": [
+                "采用文件保留了子目录，MUP 扁平解析口径未经 GUI 验收",
+                "vault 复制守卫提示：password=SECRET; user id=admin",
+            ]},
+        }
+
+        def runner(argv):
+            return 0, json.dumps(payload, ensure_ascii=False)
+
+        results = WT_Launcher._register_vault_files(
+            self._rows(), "MUPLocalDb_demo_verify", r"D:\vault", 4531,
+            runner=runner)
+        self.assertTrue(results)
+        warnings = results[0]["warnings"]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("扁平解析口径", warnings[0])
+        self.assertIn("<REDACTED>", warnings[1])
+        self.assertNotIn("SECRET", " ".join(warnings))
+
+        summary = WT_Launcher._summarize_register_results(results)
+        self.assertEqual(summary["ok_warn_count"], len(results))
+        self.assertEqual(len(summary["ok"]), 0)
+        self.assertEqual(len(summary["ok_warn"]), len(results))
+        self.assertIn("扁平解析口径",
+                      " ".join(summary["ok_warn"][0]["warnings"]))
+
+    def test_warnings_from_dict_list_and_truncated(self):
+        """地形写者口径：list[dict]（取 message），单条截断、空 message 丢弃。"""
+        long_text = "子目录" * 200
+        payload = {
+            "ok": True, "code": "ok", "message": "写入并校验通过",
+            "data": {"warnings": [
+                {"code": "input", "message": "采用文件保留了子目录"},
+                {"code": "input", "message": long_text},
+                {"code": "input", "message": ""},
+            ]},
+        }
+
+        def runner(argv):
+            return 0, json.dumps(payload, ensure_ascii=False)
+
+        results = WT_Launcher._register_vault_files(
+            self._rows()[:1], "MUPLocalDb_demo_verify", r"D:\vault", 4531,
+            runner=runner)
+        warnings = results[0]["warnings"]
+        self.assertEqual(len(warnings), 2)
+        self.assertEqual(warnings[0], "采用文件保留了子目录")
+        self.assertTrue(warnings[1].endswith("…"))
+        self.assertLessEqual(len(warnings[1]), 301)
+
+    def test_no_warnings_keeps_old_shape(self):
+        """无 warnings：record 为空列表，summary 不产生 ok_warn。"""
+        good = {"ok": True, "code": "ok", "message": "好"}
+
+        def runner(argv):
+            return 0, json.dumps(good, ensure_ascii=False)
+
+        results = WT_Launcher._register_vault_files(
+            self._rows()[:1], "MUPLocalDb_demo_verify", r"D:\vault", 4531,
+            runner=runner)
+        self.assertEqual(results[0]["warnings"], [])
+        summary = WT_Launcher._summarize_register_results(results)
+        self.assertEqual(summary["ok_count"], 1)
+        self.assertEqual(summary["ok_warn_count"], 0)
+        self.assertEqual(len(summary["ok"]), 1)
+        self.assertEqual(summary["ok_warn"], [])
+
+    def test_summary_separates_success_with_warnings(self):
+        """成功有告警与干净成功分列；失败仍带 code/message（含其 warnings）。"""
+        results = [
+            {"name": "clean.tif", "title": "clean", "category": "terrain",
+             "ok": True, "code": "ok", "message": "", "warnings": []},
+            {"name": "warn.tif", "title": "warn", "category": "roughness",
+             "ok": True, "code": "ok", "message": "",
+             "warnings": ["采用文件保留了子目录"]},
+            {"name": "bad.tif", "title": "bad", "category": "terrain",
+             "ok": False, "code": "input", "message": "不是 GeoTIFF",
+             "warnings": [{"code": "input", "message": "附带提示"}]},
+        ]
+        summary = WT_Launcher._summarize_register_results(results)
+        self.assertEqual(summary["total"], 3)
+        self.assertEqual(summary["ok_count"], 2)
+        self.assertEqual(summary["ok_warn_count"], 1)
+        self.assertEqual(summary["fail_count"], 1)
+        self.assertEqual([item["name"] for item in summary["ok"]], ["clean.tif"])
+        self.assertEqual([item["name"] for item in summary["ok_warn"]],
+                         ["warn.tif"])
+        self.assertIn("保留了子目录", " ".join(
+            summary["ok_warn"][0]["warnings"]))
+        self.assertEqual(summary["failed"][0]["code"], "input")
+        self.assertIn("不是 GeoTIFF", summary["failed"][0]["message"])
+        self.assertEqual(summary["failed"][0]["warnings"], ["附带提示"])
+
+    def test_warning_display_limits_three(self):
+        """对话框每文件最多 3 条，其余折成「…共 N 条」。"""
+        warnings = ["提示{}".format(i) for i in range(1, 6)]
+        lines = WT_Launcher._register_warning_lines(warnings)
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn("提示1", lines[0])
+        self.assertIn("提示3", lines[2])
+        self.assertNotIn("提示4", " ".join(lines))
+        self.assertIn("…共 5 条", lines[3])
+
 
 class TargetEpsgTests(unittest.TestCase):
     """EPSG 缺省：项目解析 → 4531。"""
@@ -550,6 +657,66 @@ class PreviewRegisterPanelTests(unittest.TestCase):
             self.root.update()
         self.assertEqual(register.call_count, 1)
         self.assertEqual(register.call_args.args[3], WT_Launcher.DEFAULT_REGISTER_EPSG)
+        self._close(dialog)
+
+    def _register_result_calls(self):
+        """「登记到资料库」标题下的对话框调用（确认 + 结果）。"""
+        return [call for call in self.app._datalayer_dlg.call_args_list
+                if len(call.args) > 2
+                and str(call.args[1]) == "登记到资料库"]
+
+    def _invoke_register_with_result(self, dialog, record):
+        """选中一条 vault 行 → 用给定 record 跑完登记（不连库）。"""
+        import mup_environment_library as mel
+
+        box = self._seed_vault_rows(dialog)
+        box.selection_set(0)
+
+        def fake_scan(db, nature, vault_root=None):
+            entries = [_entry(kind="vault", title="tile", file_name="tile.tif",
+                              rel="terrain\\tile.tif")]
+            return entries if int(nature) == 1 else []
+
+        with mock.patch.object(mel, "scan", side_effect=fake_scan), \
+                mock.patch.object(WT_Launcher, "_register_vault_files",
+                                  return_value=[record]), \
+                mock.patch.object(WT_Launcher.threading, "Thread", _SyncThread):
+            self._register_button(dialog).invoke()
+            self.root.update()
+        return self._register_result_calls()
+
+    def test_register_result_dialog_shows_warnings(self):
+        """成功带 warning：结果对话框直接展示（不是只进日志），并标明有告警。"""
+        dialog = self._open_preview()
+        record = {
+            "name": "tile.tif", "title": "tile", "category": "terrain",
+            "ok": True, "code": "ok", "message": "",
+            "warnings": ["采用文件保留了子目录，MUP 扁平解析口径未经 GUI 验收"],
+        }
+        calls = self._invoke_register_with_result(dialog, record)
+        self.assertTrue(calls)
+        result = calls[-1]
+        self.assertEqual(result.args[0], "showinfo")
+        text = str(result.args[2])
+        self.assertIn("有告警", text)
+        self.assertIn("扁平解析口径", text)
+        self.assertIn("tile.tif", text)
+        self._close(dialog)
+
+    def test_register_result_dialog_without_warnings_unchanged(self):
+        """无 warnings：结果文案保持旧格式（不多出告警行/后缀）。"""
+        dialog = self._open_preview()
+        record = {
+            "name": "tile.tif", "title": "tile", "category": "terrain",
+            "ok": True, "code": "ok", "message": "", "warnings": [],
+        }
+        calls = self._invoke_register_with_result(dialog, record)
+        self.assertTrue(calls)
+        result = calls[-1]
+        self.assertEqual(result.args[0], "showinfo")
+        self.assertEqual(
+            str(result.args[2]),
+            "共 1 个，成功 1 个，失败 0 个。\n  ✓ [地形] tile.tif")
         self._close(dialog)
 
     def test_register_without_vault_root_prompts(self):
