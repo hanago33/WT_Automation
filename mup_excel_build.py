@@ -589,6 +589,12 @@ EXPORT_COLUMNS = {
                       "ErrorCode 为空；超时/失败/取消均停链"),
     "wait-synthesis-poll-seconds": _col(
         "int", note="等待综合的轮询间隔秒（默认 30，最小 1；只读 SELECT）"),
+    # 2026-11-23：新列一律追加在末尾（既定约定），保持既有模板/位置型调用方的列序稳定。
+    "server-result": _col("bool", note="true=综合结果字节只在服务器库的 FTP vault 里：导出前先"
+                                       "用 mup_result_fetch 的宿主 fetch 模式下载该综合的 .wrp 到 "
+                                       "<output-dir>/_server_fetch（只读；不发写库 SQL），再按 "
+                                       "wrp_path 解析五件套；缺省 false=读本地 vault。"
+                                       "vault 地址/凭据走连接配置环境变量，不写进工作簿"),
 }
 
 SHEET_COLUMNS: dict[str, dict[str, dict]] = {
@@ -3112,8 +3118,117 @@ def _production_vault_root() -> Optional[Path]:
         return None
 
 
-def _dry_run_export_check(job: dict) -> dict:
-    """dry-run 的可导出性判据：.wrp 在场 + 命名/覆盖无冲突。只读 Vault，不落盘、不建目录。"""
+def _default_fetch_runner(job: dict, fetch_dir: Path) -> dict:
+    """服务器结果执行通道：dry-run 只读元数据；apply 走宿主 fetch + 大小/MD5 复核。
+
+    返回 ``mup_result_fetch`` 同形状的 receipt 摘要（ok/exitCode/reason/
+    files/warnings），apply 时另落 ``fetch_receipt.json`` 供审阅。FTP 地址与
+    凭据只从连接配置的环境变量读（``MUP_SEND_VAULT_URI`` 等），不进工作簿。
+    """
+    import mup_result_fetch as mrf
+
+    query = job.get("reader") or mrf._default_query
+    db = job.get("db") or ""
+    try:
+        wra = mrf.resolve_wra(query, db, job["case"], int(job["synthesis"]))
+    except Exception as exc:  # noqa: BLE001 — 只读查询失败 = 本步失败
+        return {"ok": False, "exitCode": 2, "reason": "config_error",
+                "warnings": ["服务器结果身份解析失败：{}".format(exc)], "files": []}
+    if not wra:
+        return {"ok": False, "exitCode": 2, "reason": "config_error",
+                "warnings": ["case={!r} synthesis={} 在库里找不到 WRAAnalysis"
+                             "（综合未发送/未落库，或库不对）".format(
+                                 job["case"], job["synthesis"])],
+                "files": []}
+
+    if job.get("dry_run"):
+        try:
+            files = mrf.list_result_files(query, db, wra)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "exitCode": 2, "reason": "config_error",
+                    "warnings": ["服务器结果元数据查询失败：{}".format(exc)],
+                    "files": []}
+        wrps = [item for item in files
+                if item.display_name.lower().endswith(".wrp")
+                or item.remote_path.lower().endswith(".wrp")]
+        if not wrps:
+            return {"ok": False, "exitCode": 2, "reason": "config_error",
+                    "warnings": ["WRAAnalysisResultFiles 里没有 .wrp：确认综合计算已完成"
+                                 "（WROutputs.ExecutionStatus=2）或换 synthesis"],
+                    "files": []}
+        dead = [item for item in wrps if item.remote_status != 0]
+        if dead:
+            return {"ok": False, "exitCode": 2, "reason": "config_error",
+                    "warnings": ["以下 .wrp 的 vault RemoteStatus 不是 Alive(0)：{}"
+                                 .format("、".join("{}={}".format(
+                                     item.display_name or item.file_id,
+                                     item.remote_status) for item in dead))],
+                    "files": [item.to_dict() for item in wrps]}
+        return {"ok": True, "exitCode": 0, "reason": "ready", "wra": wra,
+                "files": [item.to_dict() for item in wrps], "warnings": [],
+                "dryRun": True}
+
+    receipt = mrf.fetch_results(
+        wra, db=db, out_dir=str(fetch_dir), wrp_only=True, overwrite=True,
+        query=query)
+    try:
+        Path(fetch_dir).mkdir(parents=True, exist_ok=True)
+        receipt_path = Path(fetch_dir) / "fetch_receipt.json"
+        receipt_path.write_text(
+            json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+        receipt["receiptPath"] = str(receipt_path)
+    except OSError as exc:
+        receipt.setdefault("warnings", []).append(
+            "fetch receipt 落盘失败：{}".format(exc))
+    return receipt
+
+
+def _fetch_entry_summary(fetch: dict) -> dict:
+    """fetch receipt → manifest 可序列化摘要（保留逐文件证据，路径/尺寸/哈希态）。"""
+    files = []
+    for record in fetch.get("files") or []:
+        files.append({key: record.get(key) for key in
+                      ("fileId", "displayName", "remoteStatus", "expectedSize",
+                       "localPath", "localSize", "sizeStatus", "hashStatus",
+                       "status", "error")})
+    return {
+        "ok": bool(fetch.get("ok")),
+        "dryRun": bool(fetch.get("dryRun")),
+        "reason": fetch.get("reason"),
+        "wra": fetch.get("wra") or "",
+        "receiptPath": fetch.get("receiptPath"),
+        "files": files,
+        "warnings": list(fetch.get("warnings") or []),
+    }
+
+
+def _pick_fetched_wrp(receipt: dict, synthesis: int) -> Path:
+    """从 fetch receipt 的唯一 .wrp 里挑本次 synthesis 的那份（多份=拒绝）。"""
+    candidates = []
+    for record in receipt.get("files") or []:
+        path = str(record.get("localPath") or "")
+        if record.get("status") == "ok" and path.lower().endswith(".wrp"):
+            candidates.append(Path(path))
+    if len(candidates) > 1:
+        suffix = "_synthesis_{}.wrp".format(int(synthesis)).lower()
+        candidates = [path for path in candidates
+                      if path.name.lower().endswith(suffix)]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        raise ValueError(
+            "下载成功但没有 .wrp 可解析（结果文件只有 .wri？确认综合结果已回写）")
+    raise ValueError(
+        "下载到多份 .wrp，无法按 synthesis={} 唯一选择：{}".format(
+            synthesis, "、".join(path.name for path in candidates)))
+
+
+def _dry_run_export_check(job: dict, fetch: Optional[dict] = None) -> dict:
+    """dry-run 的可导出性判据：.wrp 在场 + 命名/覆盖无冲突。只读，不落盘、不建目录。
+
+    ``server_result`` 行的 .wrp 在服务器 vault：``fetch`` 是
+    ``_default_fetch_runner`` 的只读元数据结果，此时不再探本地 vault。
+    """
     import mup_offline_export
 
     production_kind = job.get("production_kind") or "with_wake"
@@ -3121,6 +3236,28 @@ def _dry_run_export_check(job: dict) -> dict:
         return {"ok": False, "exit_code": 2, "code": "export",
                 "message": "production_kind={!r} 非法：必须是 {} 之一"
                            .format(production_kind, sorted(expander.PRODUCTION_KINDS))}
+
+    if job.get("server_result"):
+        names = mup_offline_export.build_output_names(
+            job["name"], int(job["synthesis"]))
+        out = Path(job["output_dir"])
+        try:
+            conflicts = [value for value in names.values() if (out / value).exists()]
+        except OSError as exc:
+            return {"ok": False, "exit_code": 2, "code": "export",
+                    "message": "输出目录不可判定：{}".format(exc)}
+        if conflicts and not job.get("overwrite"):
+            return {"ok": False, "exit_code": 2, "code": "export",
+                    "message": "apply 将被拒绝：输出目录已有同名文件 {}（给 overwrite=true 或换目录）"
+                               .format("、".join(conflicts[:3]))}
+        examples = "、".join(
+            (item.get("displayName") or item.get("fileId") or "?")
+            for item in (fetch or {}).get("files") or [])
+        return {"ok": True, "exit_code": 0, "code": "export",
+                "message": "dry-run：服务器结果可下载（{} 个 .wrp：{}；未下载），"
+                           "命名/覆盖无冲突".format(
+                               len((fetch or {}).get("files") or []), examples),
+                "warnings": list((fetch or {}).get("warnings") or [])}
 
     try:
         wrp_path = expander.discover_wrp(
@@ -3153,8 +3290,31 @@ def _default_export_runner(job: dict) -> dict:
     """
     import mup_offline_export
 
+    fetch = job.get("fetch")
+    wrp_path = None
+    if job.get("server_result"):
+        # 下载/预检由编排步（_run_export_result_step）先走 fetch 通道并挂到
+        # job["fetch"]；执行通道只消费结果。缺结果 = 内部接线错误，fail-closed。
+        if not fetch:
+            return {"ok": False, "exit_code": 2, "code": "export",
+                    "message": "server-result 行缺少 fetch 结果（编排步未执行下载通道）"}
+        if not fetch.get("ok"):
+            detail = "；".join(str(item) for item in
+                              (fetch.get("warnings") or [])[:3])
+            return {"ok": False, "exit_code": 2, "code": "export",
+                    "message": "服务器结果{}：{}".format(
+                        "预检未通过" if job.get("dry_run") else "下载/复核失败",
+                        detail or fetch.get("reason") or fetch.get("exitCode")),
+                    "warnings": list(fetch.get("warnings") or [])}
+        if not job.get("dry_run"):
+            try:
+                wrp_path = _pick_fetched_wrp(fetch, int(job["synthesis"]))
+            except ValueError as exc:
+                return {"ok": False, "exit_code": 2, "code": "export",
+                        "message": str(exc)}
+
     if job.get("dry_run"):
-        return _dry_run_export_check(job)
+        return _dry_run_export_check(job, fetch=fetch)
 
     context = job.get("context_path")
     context_note = ""
@@ -3171,7 +3331,11 @@ def _default_export_runner(job: dict) -> dict:
             context_note = "；LocalDB 元数据不可用（{}）".format(exc)
     try:
         result = mup_offline_export.export_case(
-            job["output_dir"], case=job["case"], synthesis=int(job["synthesis"]),
+            job["output_dir"],
+            # 服务器结果行：wrp 已由宿主 fetch 落到 _server_fetch；本地行交给
+            # export_case 按 case/vault 自行发现（wrp_path=None）。
+            wrp_path=wrp_path,
+            case=job["case"], synthesis=int(job["synthesis"]),
             name=job["name"], context=context,
             production_kind=job.get("production_kind") or "with_wake",
             # 2026-11-14：Excel 的 sent-at 列透传到 freshness 门（None=不评估）。
@@ -3183,11 +3347,30 @@ def _default_export_runner(job: dict) -> dict:
             journal_root=job.get("journal_root") or job["output_dir"])
     except Exception as exc:  # noqa: BLE001 — OfflineExportError/MatrixExpandError/ExportError/OSError 一律不明成功
         return {"ok": False, "exit_code": 2, "code": "export", "message": str(exc)}
-    return {"ok": True, "exit_code": 0, "code": "export",
-            "message": "五件套+manifest 已生成（{} 个文件）→ {}{}".format(
-                len(result.files), job["output_dir"], context_note),
-            "files": {key: str(path) for key, path in result.files.items()},
-            "warnings": list(result.warnings)}
+    warnings = list(result.warnings)
+    message = "五件套+manifest 已生成（{} 个文件）→ {}{}".format(
+        len(result.files), job["output_dir"], context_note)
+    fetch_info = None
+    if job.get("server_result") and fetch:
+        record = next((item for item in fetch.get("files") or []
+                       if item.get("status") == "ok"
+                       and str(item.get("localPath") or "") == str(wrp_path)), None)
+        if record is None:  # 多份 .wrp 时上面的路径匹配可能落空：退回首个成功项
+            record = next((item for item in fetch.get("files") or []
+                           if item.get("status") == "ok"), {})
+        warnings.extend(fetch.get("warnings") or [])
+        fetch_info = _fetch_entry_summary(fetch)
+        message += "；服务器结果 {} → {}（{}B，hash={}）".format(
+            fetch_info["wra"] or "?",
+            record.get("displayName") or (Path(wrp_path).name if wrp_path else "?"),
+            record.get("localSize"), record.get("hashStatus"))
+    payload = {"ok": True, "exit_code": 0, "code": "export",
+               "message": message,
+               "files": {key: str(path) for key, path in result.files.items()},
+               "warnings": warnings}
+    if fetch_info is not None:
+        payload["fetch"] = fetch_info
+    return payload
 
 
 def _export_job_from_row(row: dict, default_site: Optional[str],
@@ -3239,6 +3422,9 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
         "context_path": str(_resolve_path(str(context), base_dirs)) if context else None,
         "production_kind": production_kind,
         "overwrite": bool(row.get("overwrite")),
+        # 2026-11-23：服务器库路径。true 时导出通道先下载 .wrp（宿主 fetch），
+        # 再以 wrp_path 解析；false 时维持本地 vault 的既有发现逻辑。
+        "server_result": bool(row.get("server-result")),
         "sent_at": sent_at,
         # 2026-11-19：导出前的综合完成等待（可选；None/非正数=不等）。
         "wait_synthesis_timeout_min": row.get("wait-synthesis-timeout-min"),
@@ -3260,6 +3446,7 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                             rollback_plan_sink: Optional[list[dict]] = None,
                             in_flight_box: Optional[dict] = None,
                             wait_runner: Optional[Callable] = None,
+                            fetch_runner: Optional[Callable] = None,
                             manifest_callback: Optional[Callable[[Optional[dict]], None]] = None) -> list[dict]:
     """export_result 步的专用执行分支：填好 step，返回 rollback_plan 追加段。
 
@@ -3328,6 +3515,11 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
         # 与 CLI 帮助“export_result 的 .wrp 发现同源”相悖——副本 vault 场景会静默导错源。
         job["vault_root"] = vault_root
         job["dry_run"] = not apply
+        # server-result 行：读通道与数据库随 job 进执行通道（dry-run 只读元数据，
+        # apply 走 fetch；测试经 fetch_runner 注入假通道）。
+        job["db"] = db
+        job["reader"] = reader
+        job["fetch_runner"] = fetch_runner
         # 2026-11-19（计算完成等待，DB 状态面）：导出前等目标综合算完（可选的
         # wait-synthesis-timeout-min 列）。等待是只读 SELECT，不是本链的「发送」——
         # 判据 owner = mup_compute_wait（WROutputs.ExecutionStatus=2 且 ErrorCode 空）。
@@ -3359,6 +3551,31 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                     step["reason"] = "{}：等待综合计算完成未通过——{}".format(
                         where, frame.get("reason") or frame.get("status"))
                     return rollback_entries
+        # 2026-11-23：server-result 行先走 fetch 通道（dry-run 只读元数据；
+        # apply 下载+复核）。通道失败在 runner 之前就停——不给自定义执行通道
+        # 「没下到 wrp 也报成功」的机会。
+        fetch_result: Optional[dict] = None
+        if job.get("server_result"):
+            runner_fetch = fetch_runner or _default_fetch_runner
+            fetch_dir = Path(job["output_dir"]) / "_server_fetch"
+            try:
+                fetch_result = runner_fetch(job, fetch_dir)
+            except Exception as exc:  # noqa: BLE001 —— 通道异常=本步失败
+                fetch_result = {"ok": False, "exitCode": 2,
+                                "reason": "config_error",
+                                "warnings": ["服务器结果通道异常：{}".format(exc)],
+                                "files": []}
+            job["fetch"] = fetch_result
+            if not fetch_result.get("ok"):
+                detail = "；".join(str(item) for item in
+                                  (fetch_result.get("warnings") or [])[:3])
+                step["status"] = "failed"
+                step["reason"] = "{}：服务器结果{}——{}".format(
+                    where,
+                    "预检未通过" if not apply else "下载/复核失败",
+                    detail or fetch_result.get("reason")
+                    or fetch_result.get("exitCode"))
+                return rollback_entries
         # P0-4：export-result 是零库写的纯文件段。每次导出派生独立 journal，
         # 五件套+manifest 逐条记录；rollback_sequence 允许「无 SQL 的纯文件段」，
         # 失败时由 run_chain 的自动回滚只跑文件撤销。
@@ -3395,11 +3612,13 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
         entry = {"job": {key: job[key] for key in
                          ("case_token", "case", "synthesis", "name", "output_dir",
                           "context_path", "production_kind", "overwrite", "dry_run",
-                          "vault_root", "sent_at")},
+                          "vault_root", "sent_at", "server_result")},
                  "exit_code": result.get("exit_code", 0 if result.get("ok") else 2),
                  "ok": bool(result.get("ok")), "code": "export",
                  "message": str(result.get("message") or ""),
                  "rollback": None}  # 导出无库写：没有 rollback.sql，undo=删输出文件
+        if job.get("server_result") and fetch_result:
+            entry["fetch"] = result.get("fetch") or _fetch_entry_summary(fetch_result)
         if call_journal is not None:
             entry["file_journal"] = str(call_journal)
         if result.get("warnings"):
@@ -3756,6 +3975,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               assume_curtailment_enabled: bool = False,
               sql_runner: Optional[Callable] = None,
               wait_runner: Optional[Callable] = None,
+              fetch_runner: Optional[Callable] = None,
               recover_stale: bool = False) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
@@ -3769,6 +3989,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     设了 wait-cfd-timeout-min 时在本步前等 CFD 全部算完；export-result 行设了
     wait-synthesis-timeout-min 时在导出前等综合算完。生产实现 =
     mup_compute_wait.run_wait；测试注入替身。dry-run 一律不空等（只记 skipped）。
+    fetch_runner（2026-11-23）：export-result 的 server-result 行下载通道。生产实现 =
+    _default_fetch_runner（dry-run 只查 WRAnalysisResultFiles 元数据；apply 拉起
+    MupSendHost.exe fetch 模式把 vault 字节拉到 <output-dir>/_server_fetch 并复核
+    大小/MD5）；测试注入替身，签名 (job, fetch_dir) -> receipt。
     allow_production_vault_readonly（P3-9）：显式允许 export 步的 --vault-root 指向
     生产 vault（只读导出；缺省拒，fail-closed）。
     mup_vault_root（`--mup-vault-root`）：MUP 用户工作区，只转发给 large-park 步的
@@ -4442,7 +4666,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     allow_production_vault_readonly=allow_production_vault_readonly,
                     out_dir=out_dir_path, run_id=run_id, file_journals=file_journals,
                     rollback_plan_sink=rollback_plan, in_flight_box=in_flight_box,
-                    wait_runner=wait_runner,
+                    wait_runner=wait_runner, fetch_runner=fetch_runner,
                     manifest_callback=lambda inf: _save_manifest("running", in_flight_val=inf, current_step=step))
                 call_index += len(rows)
                 steps.append(step)

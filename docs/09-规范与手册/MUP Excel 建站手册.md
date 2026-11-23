@@ -947,9 +947,20 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 | `sent-at` | str | | 综合发送时间（ISO-8601 或 epoch 秒）。给了才评估 freshness 门（.wrp 太旧即 failed）；留空=不评估，manifest 记 `freshness gate not evaluated` |
 | `wait-synthesis-timeout-min` | float | | apply 时在**导出前**等待该 Case 下 `synthesis` 号对应的综合算完，最长 N 分钟；留空/非正数 = 不等（旧行为）。超时/失败/取消均停链，并在 `step.waits` 给出状态与 ErrorCode |
 | `wait-synthesis-poll-seconds` | int | | 等待综合的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
+| `server-result` | bool | | `true`=综合结果字节只在服务器库的 FTP vault：导出前先用宿主 fetch 模式把该综合的 `.wrp` 下载到 `<output-dir>/_server_fetch`（只读；大小/MD5 复核）再解析；缺省 `false`=读本地 vault。vault 地址/凭据只走连接配置环境变量，不写进工作簿 |
 
 行语义：只能指向 Vault 里**已有真实计算产物**的工程。数据层永不实跑综合，
 本链新建站点不会有 `.wrp`，给它们配导出行只会得到 failed 停链。
+
+**服务器结果（`server-result=true`，内网）**：结果字节在服务器库的 FTP vault 时，
+导出通道按 `case`（CaseGUID）+ `synthesis` 只读解析 `WRAAnalysis.Id`，再查
+`WRAnalysisResultFiles × Files`；apply 时拉起 `MupSendHost.exe` 的 `MUP_SEND_KIND=fetch`
+把 `.wrp` 落到 `<output-dir>/_server_fetch`（下载目录是缓存，通道内部 `overwrite=True`），
+逐文件复核大小与 `Files.Hash`（16 字节 MD5）后才调用 `export_case(wrp_path=...)`。
+`_server_fetch/fetch_receipt.json` 保留逐文件证据，manifest 的 `calls[].fetch` 记摘要。
+dry-run **只读元数据**（有 `.wrp` 且 `RemoteStatus=Alive(0)`；不下载、不建目录），
+所以 dry-run 通过仍不等于字节可拉；harness 覆盖了通道与选择，真实 FTP 首验仍需内网。
+FTP 地址、认证只在 `MUP_SEND_VAULT_URI` 等环境变量/连接配置里，绝不进工作簿。
 
 **导出前等待（`wait-synthesis-*`，可选，仅 apply）**：填了正数的超时后，本行先只读
 轮询 `WROutputs.ExecutionStatus / ErrorCode`（列名真实拼写 `WRAnalysis_Id`），

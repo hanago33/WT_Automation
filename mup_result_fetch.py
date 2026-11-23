@@ -4,8 +4,10 @@
 目的
 ----
 外网本地库里 ``Files.Path`` 直接指向本机磁盘，导出器读路径即可。内网是服务器
-库：``Files`` 只有元数据，真实字节在 FTP vault。宿主实测 ``MTDFileObject.Save(vault)``
-会把字节拉到 MUP 本地缓存，之后 ``OpenRead()`` 才能读。本模块补上这条链路：
+库：``Files`` 只有元数据，真实字节在 FTP vault。宿主用 ``MTDFileObject.Resolve(vault)``
+（旧版对象回退 ``Save(vault)``）把字节拉到 MUP 本地缓存，之后 ``OpenRead()`` 才能读。
+``Save`` 先查 ``NeedsUpload``，冷缓存时可能返回 true 却不下载（2026-11-23 本机观测）。
+本模块补上这条链路：
 
     ① 只读查 ``WRAnalysisResultFiles`` × ``Files``（元数据：Path/Size/Hash/RemoteStatus）
     ② 组装 ``MUP_SEND_FETCH_*`` 环境变量，拉起 ``MupSendHost.exe`` 的
@@ -17,8 +19,8 @@
 口径
 ----
   · 本模块不执行任何显式写库 SQL；宿主 fetch 模式不建计算对象、不登录 HPC、
-    不 Add、不提交任何作业。``MTDFileObject.Save`` 是 MUP 框架实现，其内部是否
-    顺带更新 ``Files`` 元数据（如缓存/RemoteStatus）未单独观测。
+    不 Add、不提交任何作业。``MTDFileObject.Resolve``/``Save`` 是 MUP 框架实现，
+    其内部是否顺带更新 ``Files`` 元数据（如缓存/RemoteStatus）未单独观测。
   · 输出目录、宿主日志、事件 JSONL 都由调用方指定；manifest 里不落连接串/
     vault userinfo/口令。
   · 下载后复核失败即 fail-closed，不进入解析；部分成功也会在 receipt 里逐文件
@@ -65,6 +67,7 @@ __all__ = [
     "EXIT_CONFIG",
     "EXIT_TIMEOUT",
     "ResultFile",
+    "resolve_wra",
     "list_result_files",
     "fetch_results",
     "main",
@@ -121,6 +124,37 @@ def _parse_int(text, default=-1):
         return int(str(text).strip())
     except (TypeError, ValueError):
         return default
+
+
+def resolve_wra(query, db, case, synthesis):
+    """CaseGUID（或站点名）+ 综合号 → ``WRAAnalysis.Id``（只读 SELECT）。
+
+    与 ``mup_context_db.build_context`` 的身份链同一个 join，但只取 Id：导出编排
+    在拿到 CaseGUID 后只需要结果文件 owner，不构建整份 ExportContext。
+    字面量走 ``mup_compute_wait._text``（ASCII → N'...'，非 ASCII → UTF-16LE
+    hex），与站点写者同口径，不依赖读通道补 N 前缀。找不到返回 ``""``。
+    """
+    case_text = str(case or "").strip()
+    if not case_text:
+        return ""
+    number = _parse_int(synthesis, None)
+    if number is None:
+        return ""
+    sql = (
+        "SELECT TOP 1 w.Id "
+        "FROM dbo.WRAAnalysis w "
+        "JOIN dbo.ComputationObject co ON co.Id = w.ComputationObject_Id "
+        "JOIN dbo.Cases c ON c.Id = co.Parent_Id "
+        "JOIN dbo.Sites s ON s.Id = c.Parent_Id "
+        "WHERE w.SynthesisNumber = {} AND (c.Id = {} OR s.Name = {}) "
+        "ORDER BY w.Id;".format(
+            number, mup_compute_wait._text(case_text),
+            mup_compute_wait._text(case_text))
+    )
+    rows = query(db, sql)
+    if not rows or not rows[0]:
+        return ""
+    return str(rows[0][0] or "").strip()
 
 
 def list_result_files(query, db, wra):
