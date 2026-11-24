@@ -126,6 +126,18 @@ def _split_top(text):
     return parts
 
 
+def _insert_rows(sql, table):
+    """取某表全部 INSERT 的 {列: SQL 字面量}（与 seed 测试的 insert_of 同口径）。"""
+    rows = []
+    for stmt in sql.splitlines():
+        if not stmt.startswith("INSERT INTO dbo." + table + " "):
+            continue
+        names = _split_top(stmt[stmt.index("(") + 1:stmt.index(") VALUES")])
+        vals = _split_top(stmt[stmt.index("VALUES (") + len("VALUES ("):stmt.rindex(");")])
+        rows.append(dict(zip(names, vals)))
+    return rows
+
+
 def _sized_row(schema, values):
     """按 `_clone_literals` 的列序造一行：每个 t 列后面紧跟它的 DATALENGTH。
 
@@ -802,6 +814,62 @@ class TestBuildPlan(unittest.TestCase):
                    if ln.startswith("INSERT INTO dbo.WRAAnalysisLargeParkConfiguration")][0]
         self.assertIn(_hex_lit("场区 1"), lp_stmt)
         self.assertNotIn("N'场区 1'", lp_stmt)
+
+    # --- 2026-11-24（综合细节波）：--wohler-exponent ---------------------------
+
+    def test_wohler_exponent_touches_only_element_snapshot_cert(self):
+        """只改「风机元素」挂的快照认证行；绘图元素快照保持源值（生产 综合4 形状）。"""
+        plan = self._build_plan(
+            wohler_exponent=4,
+            elements_rows=[
+                ["E1", "MTDWRAAnalysisWTConfiguration", "EL-1", "WT-1", "NULL"],
+                ["E2", "MTDWRAAnalysisMappingConfiguration", "EL-2", "WT-2", "NULL"]])
+        self.assertEqual(len(plan.wohler_cert_ids), 1)
+        updates = [line for line in plan.sql.splitlines()
+                   if line.startswith("UPDATE dbo.WTTypeCertification")]
+        self.assertEqual(len(updates), 1)
+        self.assertIn("WohlerExponent=4", updates[0])
+        wtt_rows = _insert_rows(plan.sql, "WRAWTType")
+        self.assertEqual(len(wtt_rows), 2)
+        element_cert = wtt_rows[0]["Certification_Id"]     # WT-1 = 风机元素
+        mapping_cert = wtt_rows[1]["Certification_Id"]     # WT-2 = 绘图元素
+        self.assertIn(plan.wohler_cert_ids[0], updates[0])
+        self.assertIn(element_cert, updates[0])
+        self.assertNotIn(mapping_cert, updates[0])
+        # 计划冻结的 Id 就是回读校验用的 Id（防止 UPDATE 静默落空）
+        self.assertEqual(plan.wohler_cert_ids[0].strip("N'"), element_cert.strip("N'"))
+
+    def test_wohler_exponent_no_element_snapshot_is_fail_closed(self):
+        """克隆源只有绘图元素时没有可改的认证行 ⇒ INPUT，一个字节都不写。"""
+        result = self._try_build_plan(
+            wohler_exponent=10,
+            elements_rows=[
+                ["E1", "MTDWRAAnalysisMappingConfiguration", "EL-1", "WT-1", "NULL"]])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("--wohler-exponent", result.message)
+        self.assertIn("fail-closed", result.message)
+
+    def test_wohler_exponent_nonpositive_rejected_before_db(self):
+        spec = si.SynthesisSpec(site="DEMO", clone_from="综合1", wohler_exponent=0)
+        issues = spec.validate()
+        self.assertTrue(any("--wohler-exponent" in issue.message for issue in issues))
+
+    def test_verify_wohler_exponent_reads_back_planned_cert_ids(self):
+        """写后校验：冻结的认证行必须全部等于目标值；没指定时不出这项检查。"""
+        plan = build_seed_plan()
+        plan.wohler_cert_ids = ["C1", "C2"]
+        plan.spec.wohler_exponent = 4.0
+        with mock.patch.object(si, "_rows", return_value=[["2"]]) as fake:
+            self.assertTrue(si._verify_wohler_exponent(DB_OK, plan))
+        sql = fake.call_args[0][1]
+        self.assertIn("WohlerExponent IS NOT NULL", sql)
+        self.assertIn("N'C1'", sql)
+        self.assertIn("N'C2'", sql)
+        with mock.patch.object(si, "_rows", return_value=[["1"]]):
+            self.assertFalse(si._verify_wohler_exponent(DB_OK, plan))
+        plan.wohler_cert_ids = []
+        self.assertIsNone(si._verify_wohler_exponent(DB_OK, plan))
 
     def test_build_plan_clear_extreme_wind_reference_switch(self):
         """P3-F：清空开关必须成对 (_Id=NULL, PointId=0)。

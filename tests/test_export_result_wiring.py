@@ -323,10 +323,11 @@ class TestChainWiring(unittest.TestCase):
         self.assertEqual(eb.CHAIN[-1],
                          ("export-result", "export_result", "export_result_outputs"))
         # 2026-11-10：curtailment / large-park 是数据层独有的两步，section=None 是显式
-        # 契约（manifest 是数据文件、本轮不改，GUI 也没有它们的板块键）；其余都必须有
-        # 板块归属——export_result 仍在链尾，导出步的语义没被新步挤掉。
+        # 契约（manifest 是数据文件、本轮不改，GUI 也没有它们的板块键）；2026-11-24
+        # 的 config 步同理（只建用户自定义元素配置）。其余都必须有板块归属——
+        # export_result 仍在链尾，导出步的语义没被新步挤掉。
         self.assertTrue(all(item[1] for item in eb.CHAIN
-                            if item[0] not in {"curtailment", "large-park"}),
+                            if item[0] not in {"config", "curtailment", "large-park"}),
                         "所有 sheet 都有板块归属")
         self.assertEqual(eb.SHEET_ORDER[-1], "export-result")
 

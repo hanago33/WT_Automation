@@ -109,6 +109,11 @@ element,14,pcm,bool,,,为 mast/turbine 写入 Elements.PersistentComputationMode
 element,15,ground-elevation,float,,,地面高程 m（pcm=true 时每个 mast/turbine 必填）
 element,16,config-create,bool,,,该行（或该组）是否顺带创建 config 指定的配置（额外一条「只建配置」调用，排在组内元素调用之后）
 element,17,config-elements,str,,,逗号分隔的元素 label 清单（同名跨类型时填元素 Id）；仅 config-create=true 生效，组内多行取并集、去重保序
+config,1,site,str,,,站点名（多站点工作簿必填）
+config,2,case,str,,,计算案例名（缺省 WT）
+config,3,name,str,Y,,配置名（如 Nomapping / Mapping）
+config,4,elements,str,Y,,元素 label 清单（逗号/分号分隔；同名跨类型时填元素 Id）；每个元素都必须已由 element sheet 建好
+config,5,replace,bool,,,同名配置已存在时先删后建（旧行快照进回滚脚本）
 mapping,1,site,str,,,
 mapping,2,nw-x,float,,,
 mapping,3,nw-y,float,,,
@@ -214,6 +219,7 @@ synthesis,58,allow-no-cfd-result,bool,,,豁免「工况必须有完整 CFD 结�
 synthesis,59,wait-cfd-timeout-min,float,,,apply 时在跑本步前等待该 Case 的 CFD 全部算完，最长 N 分钟（留空=不等，沿用写者 9 族门禁）；超时/失败/取消均停链并给出逐对象状态
 synthesis,60,wait-cfd-poll-seconds,int,,,等待 CFD 的轮询间隔秒（默认 30，最小 1；只读 SELECT）
 synthesis,61,mapping-types,str,,,每绘图元素挂哪个默认机型，格式 绘图=机型;绘图=机型（如 Mapping(1)=WT_A）；仅 --seed 生效；单机型配置可留空由写者自动挂，多机型未给全写者 fail-closed
+synthesis,62,wohler-exponent,float,,,风机元素机型快照的 Wohler 指数（正数；seed/clone 都有效）。生产口径：综合1=m1 自建，综合2/3 克隆后分别改成 4/10
 curtailment,1,analysis,str,Y,,目标综合名/序号/Id（写者按 WRAAnalysis.Name 解析）；同名的连续行=同一份规则集
 curtailment,2,bind,str,,,组级默认绑定：机型名或 all；留空=all（同综合多行共享这一份 bind_elements，组内不一致则强拒；逐规则覆盖用 rule-bind）
 curtailment,3,rule-bind,str,,,规则级绑定（P1-1）：机型名或 all，只作用于本行这条规则；留空=继承组级 bind。同组不同规则可以各绑各的机型

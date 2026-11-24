@@ -60,3 +60,4 @@ synthesis,58,allow-no-cfd-result,bool,,,豁免「工况必须有完整 CFD 结�
 synthesis,59,wait-cfd-timeout-min,float,,,apply 时在跑本步前等待该 Case 的 CFD 全部算完，最长 N 分钟（留空=不等，沿用写者 9 族门禁）；超时/失败/取消均停链并给出逐对象状态
 synthesis,60,wait-cfd-poll-seconds,int,,,等待 CFD 的轮询间隔秒（默认 30，最小 1；只读 SELECT）
 synthesis,61,mapping-types,str,,,每绘图元素挂哪个默认机型，格式 绘图=机型;绘图=机型（如 Mapping(1)=WT_A）；仅 --seed 生效；单机型配置可留空由写者自动挂，多机型未给全写者 fail-closed
+synthesis,62,wohler-exponent,float,,,风机元素机型快照的 Wohler 指数（正数；seed/clone 都有效）。生产口径：综合1=m1 自建，综合2/3 克隆后分别改成 4/10

@@ -33,13 +33,15 @@ DEFAULT_DIR = BASE_DIR / "docs" / "09-规范与手册" / "Excel列清单"
 
 HEADER = ["sheet", "order", "column", "type", "required", "choices", "note"]
 
-# 按 sheet 拆分的文件名前缀：01_project.csv … 13_export_result.csv
+# 按 sheet 拆分的文件名前缀：01_project.csv … 14_export_result.csv
+# 编号 = SHEET_ORDER（链上的执行顺序）；2026-11-24 插入 config 后整组后移，
+# 旧的 08_mapping…13_export_result 文件由同一波删除，避免两套编号并存。
 SHEET_FILE_PREFIX = {
     "project": "01_project", "site": "02_site", "terrain": "03_terrain",
     "roughness": "04_roughness", "weather": "05_weather", "turbine": "06_turbine",
-    "element": "07_element", "mapping": "08_mapping", "cfd": "09_cfd",
-    "synthesis": "10_synthesis", "curtailment": "11_curtailment",
-    "large-park": "12_large_park", "export-result": "13_export_result",
+    "element": "07_element", "config": "08_config", "mapping": "09_mapping",
+    "cfd": "10_cfd", "synthesis": "11_synthesis", "curtailment": "12_curtailment",
+    "large-park": "13_large_park", "export-result": "14_export_result",
 }
 
 

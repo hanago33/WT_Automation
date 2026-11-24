@@ -716,10 +716,11 @@ class TestG4MappingSectionContract(unittest.TestCase):
         self.assertEqual(entry[2], "mapping_element_rows")
         # 2026-11-10：curtailment / large-park 两步是数据层独有（GUI 没有对应板块键、
         # chain_manifest 是数据文件本轮不改）⇒ section=None 是**显式契约**，不是 G4 说的
-        # 那种悬空。除这两步外每一步都必须有板块归属，且第三列探针名必须真在注册表里
-        # （不许 None、不许编名字）。
+        # 那种悬空。2026-11-24：config 步同理（元素页的「配置」按钮产出的用户自定义
+        # 配置，不是独立板块）。除这三步外每一步都必须有板块归属，且第三列探针名必须
+        # 真在注册表里（不许 None、不许编名字）。
         data_layer_only = {item[0] for item in eb.CHAIN if item[1] is None}
-        self.assertEqual(data_layer_only, {"curtailment", "large-park"})
+        self.assertEqual(data_layer_only, {"config", "curtailment", "large-park"})
         for sheet, section, probe in eb.CHAIN:
             if sheet not in data_layer_only:
                 self.assertTrue(section, sheet)
@@ -859,11 +860,14 @@ class TestG5SampleCarriesCfdAndSynthesisRows(unittest.TestCase):
                     self.assertEqual(o["status"], "missing", o)
                     continue
                 self.assertEqual(o["status"], "ready", o)
-        # 十三步都在链上（2026-11-11 起 roughness 插在 terrain 与 weather 之间；
-        # 样例没有 roughness 行、也没有 curtailment/large-park/export-result 行 → skipped 是合法语义，
-        # 既有九个 sheet 全有行全 ok）
+        # 十四步都在链上（2026-11-11 roughness 插在 terrain 与 weather 之间；
+        # 2026-11-24 综合细节波把 config 插在 element 与 mapping 之间——样例没有
+        # config/roughness 行、也没有 curtailment/large-park/export-result 行 →
+        # skipped 是合法语义，既有九个 sheet 全有行全 ok）
         self.assertEqual([s["status"] for s in report["steps"]],
-                         ["ok", "ok", "ok", "skipped"] + ["ok"] * 6 + ["skipped"] * 3)
+                         ["ok", "ok", "ok", "skipped",
+                          "ok", "ok", "ok", "skipped",
+                          "ok", "ok", "ok"] + ["skipped"] * 3)
         self.assertEqual([s["sheet"] for s in report["steps"]][-3:],
                          ["curtailment", "large-park", "export-result"])
         # G3：九步的 rollback.sql 路径也全记下了（清理入口拿得到完整序列；

@@ -2,7 +2,7 @@
 """开始建站向导（2026-11-23 改版）的纯逻辑与面板单测。
 
 覆盖：
-  1. 向导 13 个进度行都存在，进度条上限与行数一致；
+  1. 向导 14 个进度行都存在，进度条上限与行数一致；
   2. 目标副本库默认名由项目文件夹派生，且天然通过副本库白名单；
   3. 库状态判定：非法 / 未知 / 不存在 / 空壳 / 可用；
   4. [STEP] 日志驱动进度行，不依赖主窗口；
@@ -79,8 +79,8 @@ class WizardPanelHarness(unittest.TestCase):
     def test_all_stages_present(self):
         self.assertEqual(len(self.app._wizard_stage_widgets),
                          len(WT_Launcher.LauncherApp.WIZARD_STAGES))
-        self.assertEqual(len(self.app._wizard_stage_widgets), 13)
-        self.assertEqual(int(float(self.app.wizard_progress.cget("maximum"))), 13)
+        self.assertEqual(len(self.app._wizard_stage_widgets), 14)
+        self.assertEqual(int(float(self.app.wizard_progress.cget("maximum"))), 14)
         for key, _label in WT_Launcher.LauncherApp.WIZARD_STAGES:
             self.assertIn(key, self.app._wizard_stage_widgets)
         # 键必须与链的真实工作表顺序一致，否则进度行永远等不到报告
@@ -350,6 +350,41 @@ class WizardPanelHarness(unittest.TestCase):
             "cp_version": "A.4-Cp0.409",
         })
 
+    def test_param_overrides_map_detailed_cfd_synthesis_and_extreme_wind(self):
+        """详细设置子弹窗的键必须逐项映射到工作簿生成器的 snake_case overrides。"""
+        overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
+            "cfdDirections": "22,45",
+            "cfdStability": "4",
+            "cfdMinHRes": "25",
+            "cfdExpCoefV": "1.2",
+            "cfdSet": "DAS_ZSkyMax=8000",
+            "synthesisLayoutStandard": "true",
+            "synthesisNomappingConfig": "Nomapping",
+            "synthesisMappingConfig": "Mapping",
+            "synthesisMappingLabel": "Mapping(1)",
+            "synthesisWohlerList": "1,4,10",
+            "synthesisMappingWohler": "1",
+            "synthesisExtremeWindReference": "M1",
+            "synthesisExtremeWindType": "0",
+            "synthesisExtremeWindSpeed": "37.5",
+            "synthesisExtremeWindSpeed100": "42",
+        })
+        self.assertEqual(overrides["cfd_directions"], "22,45")
+        self.assertEqual(overrides["cfd_stability"], "4")
+        self.assertEqual(overrides["cfd_min_h_res"], "25")
+        self.assertEqual(overrides["cfd_exp_coef_v"], "1.2")
+        self.assertEqual(overrides["cfd_set"], "DAS_ZSkyMax=8000")
+        self.assertEqual(overrides["synthesis_layout_standard"], "true")
+        self.assertEqual(overrides["synthesis_nomapping_config"], "Nomapping")
+        self.assertEqual(overrides["synthesis_mapping_config"], "Mapping")
+        self.assertEqual(overrides["synthesis_mapping_label"], "Mapping(1)")
+        self.assertEqual(overrides["synthesis_wohler_list"], "1,4,10")
+        self.assertEqual(overrides["synthesis_mapping_wohler"], "1")
+        self.assertEqual(overrides["synthesis_extreme_wind_reference"], "M1")
+        self.assertEqual(overrides["synthesis_extreme_wind_type"], "0")
+        self.assertEqual(overrides["synthesis_extreme_wind_speed"], "37.5")
+        self.assertEqual(overrides["synthesis_extreme_wind_speed_100"], "42")
+
     def test_param_overrides_pass_library_selections_as_lists(self):
         overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
             "terrainSelections": ["g-tile-a", {"id": "g-tile-b"}],
@@ -451,6 +486,55 @@ class WizardPanelHarness(unittest.TestCase):
         self.app._wizard_open_project_preview()
         labels = [str(button.cget("text")) for button in self._preview_buttons()]
         self.assertTrue(any("添加文件" in text for text in labels), labels)
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            getattr(dialog, "destroy")()
+
+    def test_preview_detailed_settings_dialog_saves_project_params(self):
+        """预览⑤的详细设置：三页 Notebook 能真实建起来，保存后落 project.params.json。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        self.assertTrue(advanced, "预览⑤必须提供「详细设置」入口")
+        advanced[0].invoke()
+
+        notebooks = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if "Notebook" in child.winfo_class():
+                    notebooks.append(child)
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        self.assertTrue(notebooks, "详细设置必须是 Notebook 多页布局")
+        tabs = [notebooks[0].tab(index, "text")
+                for index in range(notebooks[0].index("end"))]
+        self.assertEqual(tabs, ["CFD 设置", "综合设置", "极风设置"])
+
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        self.assertTrue(save)
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params["cfdStability"], "2")
+        self.assertEqual(params["synthesisLayoutStandard"], "true")
+        self.assertEqual(params["synthesisWohlerList"], "1,4,10")
+        self.assertEqual(self.app.project_params["cfdStability"], "2")
         for dialog in [w for w in self.root.winfo_children()
                        if isinstance(w, tk.Toplevel)]:
             try:

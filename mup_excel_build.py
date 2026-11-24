@@ -3,7 +3,7 @@
 
 定位（2026-11-05 config-form survey §3.2①②③⑤ + zcode 蓝图 §3.2/§3.3）
 --------------------------------------------------------------
-用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有接口 CLI**（12 步：10 个
+用户给一份多 sheet Excel，本模块解析 → 校验 → **按序调既有接口 CLI**（14 步：11 个
 接口步 + curtailment/large-park 两个综合作用域步，末步 export_result 走离线导出专用
 通道，见下方 sheet 映射说明）→ 每步用 chain_manifest 的 readyProbe/outputProbe 做
 就绪闸 → 汇总 manifest。
@@ -53,6 +53,11 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
   weather   → mup_weather_import    （tim/tim-from/TI/TISD）
   turbine   → mup_turbine_import    （.wtg → blob → 12 行）
   element   → mup_element_import    （mast/turbine/result，按调用参数分组合并）
+  config    → mup_element_import    （--config-name + 逐项 --element：按显式清单建
+                                     用户自定义配置，如 Nomapping/Mapping；2026-11-24
+                                     起独立一步，排在 element 之后、mapping 之前——
+                                     绘图元素由 mapping 步建出后再用 --config-name
+                                     挂进配置，解决「配置要引用尚不存在的绘图元素」）
   mapping   → mup_mapping_import    （Quad_* 绘图。G4 起在 chain_manifest 的
                                      excelOnlySections.mapping 有板块契约：
                                      dependsOn=[project,element] + readyProbe +
@@ -147,6 +152,10 @@ CHAIN: list[tuple[str, Optional[str], str]] = [
     ("weather", "weather", "weather_climatology_rows"),
     ("turbine", "turbine", "turbine_type_rows"),
     ("element", "element", "element_point_rows"),
+    # 2026-11-24（综合细节波）：元素配置独立一步。section=None：它不是 GUI 队列里的
+    # 独立板块（配置由元素页的「配置」按钮产），只为数据层建 Nomapping/Mapping 这类
+    # 用户自定义配置；写后探针只证明「本案例有配置挂元素」，逐配置名单由写者校验。
+    ("config", None, "configuration_elements_rows"),
     ("mapping", "mapping", "mapping_element_rows"),
     # 2026-11-19（顺序依赖波 T2/T3）：cfd 步写后探针接成复合 cfd_outputs
     # （cfd_object_rows + cfd_outputs_rows + cfd_computed_objects）——此前
@@ -203,6 +212,7 @@ CONTAINER_CONSUMERS: dict[str, tuple[str, ...]] = {
     "weather": (),
     "turbine": (),
     "element": ("site",),
+    "config": ("site",),
     "mapping": ("site",),
     "cfd": ("site",),
     "synthesis": ("site",),
@@ -382,6 +392,20 @@ MAPPING_COLUMNS = {
     "no-link": _col("bool"), "allow-no-reference-element": _col("bool"),
 }
 
+# 2026-11-24（综合细节波）：元素配置独立成步（element → config → mapping → …）。
+# 为什么不能塞进 element sheet 的 config-create：那条通路要求元素先存在，而一份配置
+# 想包含绘图元素时绘图步还没跑；本步排在 mapping 之前、只建「点元素」配置，绘图由
+# mapping 步的 --config-name 挂进来（Configuration_Element 多对多，不是归属）。
+CONFIG_COLUMNS = {
+    "site": _col("str", note="站点名（多站点工作簿必填）"),
+    "case": _col("str", note="计算案例名（缺省 WT）"),
+    "name": _col("str", required=True, note="配置名（如 Nomapping / Mapping）"),
+    "elements": _col("str", required=True,
+                     note="元素 label 清单（逗号/分号分隔；同名跨类型时填元素 Id）；"
+                          "每个元素都必须已由 element sheet 建好"),
+    "replace": _col("bool", note="同名配置已存在时先删后建（旧行快照进回滚脚本）"),
+}
+
 CFD_COLUMNS = {
     "site": _col("str"), "case": _col("str"),
     "directions": _col("str", note="如 0,22,45（整数；写者只收 list[int]，小数会被拒。或留空 + climatology 自动解析）"),
@@ -499,6 +523,11 @@ SYNTHESIS_COLUMNS = {
         "str", note="每绘图元素挂哪个默认机型，格式 绘图=机型;绘图=机型"
                     "（如 Mapping(1)=WT_A）；仅 --seed 生效；"
                     "单机型配置可留空由写者自动挂，多机型未给全写者 fail-closed"),
+    # 2026-11-24（综合细节波）：风机元素机型快照的 S-N 曲线斜率。seed/clone 都有效，
+    # 只改风机元素快照的认证行（绘图元素快照保持原值）；正数，写者 fail-closed。
+    "wohler-exponent": _col(
+        "float", note="风机元素机型快照的 Wohler 指数（正数；seed/clone 都有效）。"
+                      "生产口径：综合1=m1 自建，综合2/3 克隆后分别改成 4/10"),
 }
 
 # 这 6 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
@@ -614,6 +643,7 @@ SHEET_COLUMNS: dict[str, dict[str, dict]] = {
     "project": PROJECT_COLUMNS, "site": SITE_COLUMNS, "terrain": TERRAIN_COLUMNS,
     "roughness": ROUGHNESS_COLUMNS,
     "weather": WEATHER_COLUMNS, "turbine": TURBINE_COLUMNS, "element": ELEMENT_COLUMNS,
+    "config": CONFIG_COLUMNS,
     "mapping": MAPPING_COLUMNS, "cfd": CFD_COLUMNS, "synthesis": SYNTHESIS_COLUMNS,
     # sheet 键带连字符：Excel 里叫 large_park / large-park 都归一到 "large-park"
     # （_norm_header 下划线→连字符；curtailment 无分隔符，两种写法本就同一个键）。
@@ -1690,15 +1720,18 @@ def _synthesis_mapping_config_warnings(tables: dict[str, list[dict]],
             continue
         config = _effective_config_name(row.get("configuration"))
         where = "synthesis 第 {} 行".format(row.get("_row", "?"))
+        # 只有显式要算绘图尾流（wake-mapping-computation=1）时，配置里「有没有绘图」
+        # 才是写者会 fail-closed 的依赖；Nomapping 这类配置本来就不含绘图，开关=0
+        # 时配置名不一致不是问题——不发噪声告警。
+        if row.get("wake-mapping-computation") != 1:
+            continue
         site_mapping = mapping_by_site.get(site) or []
         if not site_mapping:
-            # 只有显式要算绘图尾流时才提醒：留空/0 时不发噪声（写者自会按开关走）。
-            if row.get("wake-mapping-computation") == 1:
-                warnings.append(
-                    "{}（站点 {}，配置 {}）：本工作簿没有该站点的 mapping 绘图行，"
-                    "但 wake-mapping-computation=1——若所选配置库内也没有绘图元素，"
-                    "写者会以 PRECONDITION 停链；请补 mapping 行，或确认库内该配置"
-                    "已有绘图".format(where, site, config))
+            warnings.append(
+                "{}（站点 {}，配置 {}）：本工作簿没有该站点的 mapping 绘图行，"
+                "但 wake-mapping-computation=1——若所选配置库内也没有绘图元素，"
+                "写者会以 PRECONDITION 停链；请补 mapping 行，或确认库内该配置"
+                "已有绘图".format(where, site, config))
             continue
         if any(mapping_config == config for _row_no, mapping_config in site_mapping):
             continue
@@ -2528,6 +2561,25 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag(config_argv, "element", item)
             calls.append(config_argv)
 
+    elif sheet == "config":
+        # 一行 = 一个用户自定义元素配置（Configurations + Configuration_Element）。
+        # 走 mup_element_import 的 --config-name 分支（与写元素互斥）；元素清单必须由
+        # Excel 显式给出，编排器不按类型推断。
+        for row in rows:
+            argv: list[str] = []
+            _flag(argv, "site", _site_of(row))
+            _flag(argv, "case", row.get("case"))
+            _flag(argv, "config-name", row.get("name"))
+            items = _split_element_list(row.get("elements"))
+            if not items:
+                raise BuildError(
+                    "config 第 {} 行 elements 为空：配置组成必须显式列出"
+                    .format(row.get("_row", "?")))
+            for item in items:
+                _flag(argv, "element", item)
+            _flag_bool(argv, "replace", row.get("replace"))
+            calls.append(argv)
+
     elif sheet == "mapping":
         for row in rows:
             argv: list[str] = []
@@ -2631,7 +2683,8 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                            "turbulence-min-coeff", "turbulence-power-density-threshold",
                            "matrix-dir-max", "matrix-dir-step", "matrix-speed-max",
                            "matrix-speed-min", "matrix-speed-step",
-                           "weibull-method-mapping", "weibull-method-points"):
+                           "weibull-method-mapping", "weibull-method-points",
+                           "wohler-exponent"):
                 _flag(argv, column, row.get(column))
             raw_params = row.get("params")
             if raw_params is not None and str(raw_params).strip():
@@ -2686,6 +2739,7 @@ INTERFACE_SCRIPTS = {
     "weather": "mup_weather_import.py",
     "turbine": "mup_turbine_import.py",
     "element": "mup_element_import.py",
+    "config": "mup_element_import.py",
     "mapping": "mup_mapping_import.py",
     "cfd": "mup_cfd_import.py",
     "synthesis": "mup_synthesis_import.py",

@@ -502,6 +502,60 @@ class TestExcelWiring(unittest.TestCase):
         self.assertEqual(eb._split_element_list("C1831 塔,风塔甲"), ["C1831 塔", "风塔甲"])
 
 
+class TestConfigSheet(unittest.TestCase):
+    """config sheet（2026-11-24 综合细节波）：元素建好之后、绘图之前建用户自定义配置。
+
+    与 element sheet 的 config-create 列的区别：
+      · config-create 是元素行上的附加调用，元素清单必须已存在（含绘图元素则不可用）；
+      · config sheet 是独立一步，按 label 清单建 Nomapping/Mapping，绘图元素由随后的
+        mapping 步用 --config-name 挂进来。
+    """
+
+    def _argv(self, rows, site=SITE_NAME):
+        return eb.build_argv("config", rows, DB, False, site, [Path(".")], None, None)
+
+    def _row(self, **over):
+        row = {name: None for name in eb.CONFIG_COLUMNS}
+        row.update({"site": SITE_NAME, "name": "Nomapping",
+                    "elements": "M1,W1", "_row": 2})
+        row.update(over)
+        return row
+
+    def test_chain_places_config_between_element_and_mapping(self):
+        sheets = [item[0] for item in eb.CHAIN]
+        self.assertLess(sheets.index("element"), sheets.index("config"))
+        self.assertLess(sheets.index("config"), sheets.index("mapping"))
+        entry = next(item for item in eb.CHAIN if item[0] == "config")
+        self.assertIsNone(entry[1], "config 不是 GUI 独立板块，section=None 是显式契约")
+        self.assertEqual(entry[2], "configuration_elements_rows")
+        self.assertEqual(eb.INTERFACE_SCRIPTS["config"], "mup_element_import.py")
+        self.assertEqual(eb.CONTAINER_CONSUMERS["config"], ("site",))
+
+    def test_builds_one_config_call_with_repeated_elements(self):
+        self.assertEqual(self._argv([self._row(elements="M1, W1；C1831 塔")]), [[
+            "--site", SITE_NAME, "--config-name", "Nomapping",
+            "--element", "M1", "--element", "W1", "--element", "C1831 塔"]])
+
+    def test_case_and_replace_forwarded(self):
+        argv = self._argv([self._row(case="WT", **{"replace": True})])[0]
+        self.assertEqual(argv[argv.index("--case") + 1], "WT")
+        self.assertIn("--replace", argv)
+        argv = self._argv([self._row(**{"replace": False})])[0]
+        self.assertNotIn("--replace", argv)
+
+    def test_empty_element_list_is_build_error(self):
+        with self.assertRaises(eb.BuildError):
+            self._argv([self._row(elements=" , ；")])
+
+    def test_name_and_elements_are_required(self):
+        self.assertTrue(eb.CONFIG_COLUMNS["name"]["required"])
+        self.assertTrue(eb.CONFIG_COLUMNS["elements"]["required"])
+        for column in ("name", "elements"):
+            with self.assertRaises(eb.BuildError):
+                eb._coerce(column, eb.CONFIG_COLUMNS[column], None,
+                           "sheet「config」第 2 行")
+
+
 class TestStaticValidation(unittest.TestCase):
     def _errors(self, rows):
         tables = {"element": [dict(r, _row=i + 2) for i, r in enumerate(rows)]}

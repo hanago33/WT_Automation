@@ -333,10 +333,15 @@ def test_mapping_types_blank_item_is_build_error(raw):
 
 
 def test_mapping_types_declared_seed_only_and_appended_last():
-    """列名=复数（写者 flag 单数）、仅 seed 生效、「新列只追加不回退」= 末列。"""
+    """列名=复数（写者 flag 单数）、仅 seed 生效、「新列只追加不回退」= 末段。
+
+    2026-11-24 综合细节波在其后追加了 wohler-exponent（seed/clone 都生效），
+    所以 mapping-types 不再是绝对末列，但两者都在表尾、谁也没被插回前面。
+    """
     assert eb.SYNTHESIS_COLUMNS["mapping-types"]["type"] == "str"
     assert "mapping-types" in eb.SEED_ONLY_MAPPING_COLUMNS
-    assert list(eb.SYNTHESIS_COLUMNS)[-1] == "mapping-types"
+    assert list(eb.SYNTHESIS_COLUMNS)[-2:] == ["mapping-types", "wohler-exponent"]
+    assert "wohler-exponent" not in eb.SEED_ONLY_MAPPING_COLUMNS
 
 
 def test_default_configuration_constant_matches_writer():
@@ -373,7 +378,8 @@ def _seed_row(**extra):
 
 def test_matching_config_produces_no_mapping_warning():
     _errors, warnings = _validate_with_mapping(
-        [_seed_row(configuration="CaseElementConfiguration")],
+        [_seed_row(configuration="CaseElementConfiguration",
+                   **{"wake-mapping-computation": 1})],
         [{"_row": 3, "site": "DEMO", "config-name": "CaseElementConfiguration",
           "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
     assert not any(MAPPING_MISMATCH_MARK in item or MAPPING_ABSENT_MARK in item
@@ -383,14 +389,15 @@ def test_matching_config_produces_no_mapping_warning():
 def test_matching_default_config_both_sides_produces_no_warning():
     """两侧都留空 = 都落到写者默认配置 CaseElementConfiguration。"""
     _errors, warnings = _validate_with_mapping(
-        [_seed_row()],
+        [_seed_row(**{"wake-mapping-computation": 1})],
         [{"_row": 3, "site": "DEMO", "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
     assert not any(MAPPING_MISMATCH_MARK in item for item in warnings), warnings
 
 
 def test_config_mismatch_names_both_rows_and_both_configs():
     _errors, warnings = _validate_with_mapping(
-        [_seed_row(configuration="Config_B")],
+        [_seed_row(configuration="Config_B",
+                   **{"wake-mapping-computation": 1})],
         [{"_row": 5, "site": "DEMO", "config-name": "Config_A",
           "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
     hits = [item for item in warnings if MAPPING_MISMATCH_MARK in item]
@@ -402,17 +409,33 @@ def test_config_mismatch_names_both_rows_and_both_configs():
     assert "fail-closed" in message
     # 是告警：errors 里没有它（编排器不替写者判定库内是否已有绘图）
     errors, _warnings = _validate_with_mapping(
-        [_seed_row(configuration="Config_B")],
+        [_seed_row(configuration="Config_B",
+                   **{"wake-mapping-computation": 1})],
         [{"_row": 5, "site": "DEMO", "config-name": "Config_A",
           "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
     assert not any(MAPPING_MISMATCH_MARK in item for item in errors), errors
+
+
+def test_nomapping_row_without_wake_is_silent_even_if_config_differs():
+    """Nomapping 行的配置本来就不含绘图：wake=0 时配置名不同不该报噪声。
+
+    这条对齐生产版式：3×Nomapping（wake=0）与 1×Mapping（wake=1）共用同一张
+    mapping 行；若对 wake=0 也做对账，Nomapping 会各报一条假告警。
+    """
+    _errors, warnings = _validate_with_mapping(
+        [_seed_row(name="综合-m4", configuration="Nomapping")],
+        [{"_row": 5, "site": "DEMO", "config-name": "Mapping",
+          "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}])
+    assert not any(MAPPING_MISMATCH_MARK in item or MAPPING_ABSENT_MARK in item
+                   for item in warnings), warnings
 
 
 def test_cross_site_mapping_rows_do_not_false_positive():
     """A 站的绘图行不能算到 B 站头上：B 站有自己的同配置行时不该报不一致。"""
     _errors, warnings = _validate_with_mapping(
         [{"_row": 2, "site": "SITE_B", "seed": True,
-          "reference-climatology": "testMESO", "configuration": "Config_A"}],
+          "reference-climatology": "testMESO", "configuration": "Config_A",
+          "wake-mapping-computation": 1}],
         [{"_row": 3, "site": "SITE_A", "config-name": "Config_B",
           "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0},
          {"_row": 4, "site": "SITE_B", "config-name": "Config_A",

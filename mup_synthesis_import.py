@@ -125,6 +125,12 @@ clone 路径与 seed 路径**同构**，19 张一致）：
     单机型配置（风机元素机型 ∪ 显式绘图机型恰 1 个）自动挂唯一机型；多机型配置必须
     给全，否则 fail-closed 并列出未指定的绘图元素。`Wake_MappingComputation=1` 而配置
     没有绘图元素 = 绘图计算无输入，seed 报 PRECONDITION；克隆源同形状报 INPUT。
+  · Wohler 指数（2026-11-24）：`--wohler-exponent <正数>`（seed/clone 都有效）只改
+    **风机元素**挂的机型快照认证行 `WTTypeCertification.WohlerExponent`；绘图元素
+    快照保持机型库原值（生产 综合4 形状）。seed 按快照槽位角色区分，clone 按克隆源
+    `WRAAnalysisElements.Discriminator=MTDWRAAnalysisWTConfiguration` 区分；没有可改
+    的认证行即 INPUT（fail-closed，未写库）。写后回读计划冻结的认证行逐行判等
+    （`checks.wohler_exponent`）。生产口径：综合1 自建 m=1，综合2/3 克隆后改成 4/10。
   · 多机型 seed（P1-2，2026-11-12）：`--element-type <风机元素 label|Id>=<机型 名|Id>`
     可重复，按元素指定机型；每个不同 WTG 各建一套 WRAWTType 子树，风机元素按映射挂
     WindTurbineType_Id。未映射的风机元素即 fail-closed 并列出元素名；与
@@ -1407,6 +1413,24 @@ def _verify_weighting_zone(db: str, plan: "WritePlan",
     return checks, sum(got_counts.values())
 
 
+def _verify_wohler_exponent(db: str, plan: "WritePlan") -> Optional[bool]:
+    """--wohler-exponent 的写后回读：计划冻结的认证行必须逐行等于目标值。
+
+    返回 None = 本次未指定（不产生检查项）；False = 有行缺失/不等于目标值。
+    """
+    ids = list(getattr(plan, "wohler_cert_ids", []) or [])
+    if not ids:
+        return None
+    expected = getattr(plan.spec, "wohler_exponent", None)
+    if expected is None:
+        return False
+    got = _rows(db, (
+        "SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id IN ("
+        + ",".join(_lit(i) for i in ids) + ") AND WohlerExponent IS NOT NULL "
+        "AND ABS(CONVERT(float, WohlerExponent) - " + _num(expected) + ") < 0.000001;"))
+    return int(got[0][0]) == len(ids)
+
+
 class SynthesisSpec:
     """综合对象输入参数（综合6 表单口径；未显式给定的表单字段用表单默认）。"""
 
@@ -1468,7 +1492,10 @@ class SynthesisSpec:
                  # P2-7 继续有效：新参数仍追加在签名末尾（本次 --allow-no-cfd-result）。
                  allow_no_cfd_result: bool = False,
                  # P2-7（2026-11-24）：--mapping-type（仅 seed），<绘图元素>=<机型>。
-                 mapping_type: Optional[list[str]] = None) -> None:
+                 mapping_type: Optional[list[str]] = None,
+                 # 2026-11-24（综合细节波）：--wohler-exponent 只改「风机元素」快照的
+                 # WTTypeCertification.WohlerExponent（绘图元素快照原样不动）。
+                 wohler_exponent: Optional[float] = None) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -1579,6 +1606,10 @@ class SynthesisSpec:
         # 自动挂唯一机型；多机型未指定即 fail-closed（不猜）。
         self.mapping_type: list[str] = [str(x) for x in (mapping_type or [])]
         self.mapping_type_map: dict[str, str] = {}
+        # --wohler-exponent：仅在显式给定时改写风机元素快照的认证行；克隆/首种子
+        # 都支持（生产口径：综合2/3 复制综合1 后只改这一列）。
+        self.wohler_exponent = (None if wohler_exponent is None
+                                else float(wohler_exponent))
 
     @staticmethod
     def _parse_seed_pairs(items: list[str], flag: str,
@@ -1668,6 +1699,9 @@ class SynthesisSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--weibull-method-mapping 必须为非负整数"))
         if self.weibull_method_points is not None and self.weibull_method_points < 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--weibull-method-points 必须为非负整数"))
+        if self.wohler_exponent is not None and self.wohler_exponent <= 0:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT, "--wohler-exponent 必须为正数（S-N 曲线斜率参数）"))
         seed_only = (("reference_climatology", self.reference_climatology),
                      ("reference_element", self.reference_element),
                      ("computation_id_from", self.computation_id_from),
@@ -1983,6 +2017,9 @@ class WritePlan:
     # seed 多机型（P1-2）：(新 WRAWTType Id, 机型库 Id) 成对，供写后校验逐机型比子树。
     # 2026-11-24 起覆盖全部快照槽位（风机元素每机型一套 + 每个绘图元素一套）。
     wt_type_pairs: list = field(default_factory=list)
+    # --wohler-exponent 实际改写的认证行 Id（风机元素快照；绘图快照不在内）：
+    # 写后逐行回读 WohlerExponent 判等，防止 UPDATE 静默落空。
+    wohler_cert_ids: list = field(default_factory=list)
     # P1-4：单组信任系数/权重区（空闲态 = 空串/空集合，既有计划形态不变）。
     weighting_zone_id: str = ""
     weighting_zone_name: str = ""
@@ -2687,6 +2724,12 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     new_wtt_curve_coll_ids: list[str] = []
     wtt_copy_pairs: list[tuple[str, str]] = []
     wtt_stmts: list[str] = []
+    # --wohler-exponent：只改「风机元素」挂的快照认证行；绘图元素快照保持源值。
+    # 元素判别值来自克隆源 WRAAnalysisElements（r[1]=Discriminator, r[3]=WindTurbineType_Id）。
+    element_wtt_ids = {r[3] for r in elements_rows
+                       if (r[1] or "").strip() == "MTDWRAAnalysisWTConfiguration"
+                       and r[3] and r[3].strip().upper() != "NULL"}
+    wohler_cert_ids: list[str] = []
 
     for r in wtt_rows:
         guard = _guard_wtt_subtree(db, r)
@@ -2710,6 +2753,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         wtt_copy_pairs.extend([(new_pow_id, pow_id), (new_thr_id, thr_id)])
 
         wtt_stmts.append(_copy_wt_row("WTTypeCertification", new_cert_id, cert_id))
+        if spec.wohler_exponent is not None and old_wtt_id in element_wtt_ids:
+            wohler_cert_ids.append(new_cert_id)
         wtt_stmts.append(_copy_wt_row("WTTypeDesign", new_des_id, des_id))
         wtt_stmts.append(_copy_wt_row("WTTypeCurveCollection", new_pow_id, pow_id))
         wtt_stmts.append(_copy_curves(new_pow_id, pow_id))
@@ -2736,6 +2781,17 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
             return mw.ImportResult(
                 False, mw.ImportCode.INPUT,
                 f"克隆源元素 {r[0]} 引用的机型快照 {r[3]} 不在克隆源的 WRAWTType 中（fail-closed）")
+    if spec.wohler_exponent is not None:
+        if not wohler_cert_ids:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                f"克隆源 {source['name']} 没有挂机型快照的风机元素，"
+                "--wohler-exponent 没有可修改的认证行（fail-closed，未写库）")
+        # 只改风机元素快照的认证行；绘图元素快照保持源值（生产 综合4 形状）。
+        wtt_stmts.append(
+            "UPDATE dbo.WTTypeCertification SET WohlerExponent=%s WHERE Id IN (%s);"
+            % (_num(spec.wohler_exponent),
+               ",".join(_lit(i) for i in wohler_cert_ids)))
 
     params_overrides: dict[str, Any] = {}
     if spec.compute_profiles is not None:
@@ -3227,6 +3283,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         weighting_zone_name=spec.weighting_zone_name,
         weighting_zone_weights=dict(spec.weighting_zone_weights),
         weighting_zone_elements=list(spec.weighting_zone_elements),
+        wohler_exponent=spec.wohler_exponent,
     )
     plan_spec.param_overrides = dict(spec.param_overrides)
     # 构造器只存 raw（validate 才解析）；plan JSON 冻结的是**用户输入**方向。
@@ -3259,6 +3316,7 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         },
         sql=sql, rollback_sql=rollback_sql,
         wt_type_count=len(wtt_rows), wtt_copy_pairs=wtt_copy_pairs,
+        wohler_cert_ids=list(wohler_cert_ids),
         climato_config_ids=list(new_cc_ids.values()),
         climato_source_ids=list(src_cc_ids),
         reference_climatology_source_id=src_ref_cc_id,
@@ -3898,6 +3956,15 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
            for e in mapping_elements])
     wt_type_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
     wt_cert_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
+    # --wohler-exponent（seed）：只收集「元素槽位」（风机元素机型）的认证行；
+    # 绘图槽位保持机型库原值（生产 综合4 的绘图默认机型认证不跟着改）。
+    wohler_cert_ids = [wt_cert_ids[s["key"]] for s in snapshot_slots
+                       if s["role"] == "element"] if spec.wohler_exponent is not None else []
+    if spec.wohler_exponent is not None and not wohler_cert_ids:
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "本综合没有风机元素机型快照，--wohler-exponent 没有可修改的认证行"
+            "（fail-closed，未写库）")
     wt_design_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
     wt_power_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
     wt_thrust_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
@@ -4089,6 +4156,10 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         new_power_id = wt_power_ids[key]
         new_thrust_id = wt_thrust_ids[key]
         stmts.append(_copy_wt_row("WTTypeCertification", new_cert_id, wt["cert"]))
+        if spec.wohler_exponent is not None and slot["role"] == "element":
+            stmts.append(
+                "UPDATE dbo.WTTypeCertification SET WohlerExponent=%s WHERE Id=%s;"
+                % (_num(spec.wohler_exponent), _lit(new_cert_id)))
         stmts.append(_copy_wt_row("WTTypeDesign", new_design_id, wt["design"]))
         stmts.append(_copy_wt_row("WTTypeCurveCollection", new_power_id, wt["power"]))
         stmts.append(_copy_curves(new_power_id, wt["power"]))
@@ -4303,6 +4374,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         weighting_zone_name=spec.weighting_zone_name,
         weighting_zone_weights=dict(spec.weighting_zone_weights),
         weighting_zone_elements=list(spec.weighting_zone_elements),
+        wohler_exponent=spec.wohler_exponent,
     )
     plan_spec.param_overrides = dict(spec.param_overrides)
     # 构造器只存 raw（validate 才解析）；plan JSON 要冻结「实际写入的方向集合」。
@@ -4344,6 +4416,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         wt_type_library_id=wts[0]["id"],
         wt_type_pairs=[(wt_type_ids[s["key"]], s["library"]["id"])
                        for s in snapshot_slots],
+        wohler_cert_ids=list(wohler_cert_ids),
         reference_element_id=ref_element["element_id"],
         reference_element_label=ref_element["label"],
         extreme_wind_reference_element_id=(ewr_row["element_id"]
@@ -4487,6 +4560,11 @@ def _verify(db: str, plan: WritePlan) -> mw.ImportResult:
                           "WHERE WTTypeCurveCollection_Id=" + _lit(source_collection) + ";")
             checks["wt_curve_count_%s" % new_collection] = (
                 int(n_new[0][0]) == int(n_src[0][0]))
+
+        # --wohler-exponent：风机元素快照认证行逐行等于目标值（未指定则无此项）。
+        wohler_ok = _verify_wohler_exponent(db, plan)
+        if wohler_ok is not None:
+            checks["wohler_exponent"] = wohler_ok
 
         # CFD 链接必须是工况现役 DASCFDObject
         cfd_ok = _rows(db, (
@@ -4968,6 +5046,11 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
                 checks["wt_type_snapshot"] = False
                 break
 
+        # --wohler-exponent：风机元素快照认证行逐行等于目标值（未指定则无此项）。
+        wohler_ok = _verify_wohler_exponent(db, plan)
+        if wohler_ok is not None:
+            checks["wohler_exponent"] = wohler_ok
+
         # 每个风机元素必须挂在**计划冻结的那一个**机型快照上（P2-3）：
         # 不是「挂在本综合任一快照上」——那种断言抓不到「所有风机元素全挂第一个」。
         expected_wt = dict(getattr(plan, "wt_type_map", {}) or {})
@@ -5268,6 +5351,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合"
                         "做占位时才用；结果登记探针读不到（unknown）仍 fail-closed，"
                         "plan.notes 会记「已显式豁免」")
+    p.add_argument("--wohler-exponent", type=float, default=None,
+                   help="改写风机元素机型快照的 WTTypeCertification.WohlerExponent"
+                        "（seed 与 clone 都有效；绘图元素快照不动）。生产口径：复制综合1 后"
+                        "分别改成 4/10 得到 m=4/m=10 的综合")
     p.add_argument("--db", required=True,
                    help="目标数据库名（生产库 MUPLocalDb 默认拒绝；"
                         "--danger-write-prod 才放行）")
@@ -5332,7 +5419,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         weighting_zone_name=args.weighting_zone_name,
         weighting_zone_weights=args.weighting_zone_weights,
         weighting_zone_elements=args.weighting_zone_elements,
-        allow_no_cfd_result=args.allow_no_cfd_result)
+        allow_no_cfd_result=args.allow_no_cfd_result,
+        wohler_exponent=args.wohler_exponent)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None,
                  allow_prod=args.danger_write_prod)

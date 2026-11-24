@@ -486,6 +486,27 @@ class TestSeedPlan(unittest.TestCase):
         cert_ids = [r["Certification_Id"] for r in rows]
         self.assertNotIn("N'%s'" % CERT_ID, cert_ids)   # 不是直接引用库行
 
+    def test_wohler_exponent_updates_only_element_snapshot(self):
+        """--wohler-exponent 只改风机元素快照的认证行；绘图槽位保持库原值。"""
+        result, _ = build(seed_spec(wohler_exponent=4))
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        self.assertEqual(len(plan.wohler_cert_ids), 1)   # 单机型 = 1 个元素槽位
+        updates = [stmt for stmt in plan.sql.splitlines()
+                   if stmt.startswith("UPDATE dbo.WTTypeCertification")]
+        self.assertEqual(len(updates), 1)
+        self.assertIn("WohlerExponent=4", updates[0])
+        self.assertIn(plan.wohler_cert_ids[0], updates[0])
+        wtt_rows = insert_of(plan.sql, "WRAWTType")
+        # 生产金样形状：风机元素快照 + 绘图默认机型快照 = 2 行
+        self.assertEqual(len(wtt_rows), 2)
+        self.assertIn(wtt_rows[0]["Certification_Id"], updates[0])
+        self.assertNotIn(wtt_rows[1]["Certification_Id"], updates[0])
+
+    def test_wohler_exponent_rejects_nonpositive(self):
+        issues = seed_spec(wohler_exponent=0).validate()
+        self.assertTrue(any("--wohler-exponent" in issue.message for issue in issues))
+
     def test_large_park_defaults_and_climatology_config(self):
         result, _ = build()
         plan = result.data["plan_obj"]

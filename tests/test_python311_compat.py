@@ -29,10 +29,11 @@ SKIP_DIRS = {
     "_recon_4a", "archive", "release_out",
 }
 
-# 内网交付包是 build_package_*.py 逐文件复制出来的仓库源码副本（未入库），
+# 内网交付/修复包是打包脚本逐文件复制出来的仓库源码副本（未入库），
 # 内容与真实源码相同：再扫一遍只是重复检查，且 int 方法白名单按相对路径锚定，
 # 副本路径必然不匹配而被误报为「新增无守卫调用」。真实源码路径仍会被检查。
-_GENERATED_COPY_DIR_PREFIXES = ("内网交付_",)
+# 「内网修复_」是同一类补丁包（2026-11-24 首次出现），按同一规则跳过。
+_GENERATED_COPY_DIR_PREFIXES = ("内网交付_", "内网修复_")
 
 # 3.12+ 才存在的 int 方法（3.11 下调用即 AttributeError）。
 _PY312_INT_METHODS = {"is_integer"}
@@ -237,6 +238,9 @@ class TestPython311Compat(unittest.TestCase):
         """交付包内的源码副本不参与兼容扫描（真实源码路径照常扫描）。"""
         self.assertTrue(_is_generated_copy(
             ("docs", "04-调研与对标", "内网交付_20261123", "files", "mup_excel_build.py")))
+        self.assertTrue(_is_generated_copy(
+            ("docs", "04-调研与对标", "内网修复_20261124_综合键源回退",
+             "files", "mup_synthesis_import.py")))
         self.assertFalse(_is_generated_copy(("内网交付_20261123_结果下载.py",)))
         self.assertFalse(_is_generated_copy(("tests", "test_python311_compat.py")))
 

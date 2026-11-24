@@ -48,32 +48,33 @@
 | 5 | `weather` | `mup_weather_import` | TIM/TI/TISD |
 | 6 | `turbine` | `mup_turbine_import` | `.wtg` → blob → 12 行 |
 | 7 | `element` | `mup_element_import` | mast / turbine / result 点位 |
-| 8 | `mapping` | `mup_mapping_import` | `Quad_*` 绘图区域 |
-| 9 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照：**只建对象、不发送计算**（发送/起算与高程都在链外，见 §5.9） |
-| 10 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆；要求库内**已有 9 族 CFD 结果**（链内无产出者，见 §5.10） |
-| 11 | `curtailment` | `mup_turbine_import` | `--curtailment-json` 分支；一行=一条规则 |
-| 12 | `large-park` | `mup_largepark_import` | 一行=一座综合的大风场配置 |
-| 13 | `export-result` | `mup_offline_export` | 离线导出（只读 Vault，无库写） |
+| 8 | `config` | `mup_element_import` | 用户自定义元素配置（`--config-name`/`--element`）：Nomapping / Mapping 等；2026-11-24 起独立一步，排在绘图之前（见 §5.7.2） |
+| 9 | `mapping` | `mup_mapping_import` | `Quad_*` 绘图区域；`config-name` 把绘图元素挂进配置 |
+| 10 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照：**只建对象、不发送计算**（发送/起算与高程都在链外，见 §5.9） |
+| 11 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆；要求库内**已有 9 族 CFD 结果**（链内无产出者，见 §5.10） |
+| 12 | `curtailment` | `mup_turbine_import` | `--curtailment-json` 分支；一行=一条规则 |
+| 13 | `large-park` | `mup_largepark_import` | 一行=一座综合的大风场配置 |
+| 14 | `export-result` | `mup_offline_export` | 离线导出（只读 Vault，无库写） |
 
 空 sheet 或缺 sheet ⇒ 该步 skipped（不是错误）。**例外**：`project` / `site` 只要
 sheet 在场且列头合法，就必须有数据行，否则静态校验直接报错停链——拦的是
 「半声明的意图」，也避免下游在接口里才崩。
 
-> **链序与运行期顺序是两条时间轴（必读）**：上面 13 步只覆盖**数据层**。
+> **链序与运行期顺序是两条时间轴（必读）**：上面 14 步只覆盖**数据层**。
 > 运行期还有一串动作——登录身份 → 运行时装配 → **高程作业** → 提交并起算 → 算完回写
 > → 9 族结果落 vault——它们全部在链外，链既不触发也无法验证。因此
 > **链跑绿 ≠ 运行期可发送**。链内明确不可达的三处前置：
 >
 > | 前置 | 卡在哪一步 | 链内有没有产出者 |
 > |---|---|---|
-> | CFD 结果 9 族齐套 | 第 10 步 `synthesis` | **没有**（第 9 步只建对象，绝不发送计算） |
-> | 高程作业已跑、父作业号已回填 | 第 9 步（运行期发送时才用到） | **没有**（无步骤、无探针、库面无列） |
-> | Vault 的 `{CaseGUID}_synthesis_{n}.wrp` | 第 13 步 `export-result` | **没有**（导出只读，不计算） |
+> | CFD 结果 9 族齐套 | 第 11 步 `synthesis` | **没有**（第 10 步只建对象，绝不发送计算） |
+> | 高程作业已跑、父作业号已回填 | 第 10 步（运行期发送时才用到） | **没有**（无步骤、无探针、库面无列） |
+> | Vault 的 `{CaseGUID}_synthesis_{n}.wrp` | 第 14 步 `export-result` | **没有**（导出只读，不计算） |
 >
 > 完整判据、只读自检 SQL 与「三口径」说明见
 > `docs/04-调研与对标/业务流顺序依赖审计_20261119.md`。
 >
-> 2026-11-19 起，第 10 / 13 步各有一个**可选的运行期等待门**（`wait-cfd-*` /
+> 2026-11-19 起，第 11 / 14 步各有一个**可选的运行期等待门**（`wait-cfd-*` /
 > `wait-synthesis-*`）：apply 时先只读轮询库面状态，算完才继续；留空则与旧行为一致。
 > 它把「发送后等算完」变成链内可编排动作，但**不产生计算**，也不改变「数据层写者」的
 > 定位——见 §5.10「计算完成等待」与 §5.13。
@@ -542,7 +543,7 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 
 > **命名规则（D4：自动风向的唯一耦合点，必读）**：`cfd` 行留空 `directions` 时，
 > 写者按 `Climatologies.Name == Elements.Label` 到站点测风塔上找气象对象、再解风向扇区
-> （`mup_cfd_import.py:1245-1258`）。名字对不上 ⇒ 第 9 步 fail-closed（`exit 7`），
+> （`mup_cfd_import.py:1245-1258`）。名字对不上 ⇒ 第 10 步 fail-closed（`exit 7`），
 > 而报文只说「未能从站点测风塔关联的气象对象解出风向扇区」，**不会**提示「名字对不上」。
 >
 > - 链上 `weather_sector_linkage_rows` 是 **soft** 探针（`mup_section_readiness.py:266-276`），
@@ -655,10 +656,43 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 - **元素标识**：label 优先、元素 Id 兜底。解析不到 ⇒ 写者 `PRECONDITION`，报文列出
   全部缺失标识与该站点现有元素；同名跨类型导致不唯一 ⇒ `PRECONDITION`，报文提示改用
   元素 Id。**不静默跳过任何一项**（清单里重复的同一标识 ⇒ `INPUT`）。
-- **同名配置已存在** ⇒ 写者 `CONFLICT`（退出码 6），报文提示重建（先删后建）请加
-  `--replace`。**注意**：`--replace` 是**写者 CLI 上的开关，Excel 侧没有对应的 replace
-  列**——Excel 走不了「重建同名配置」这条路，只能改配置名或先在 MUP/GUI 侧清理。
+- **同名配置已存在** ⇒ 写者 `CONFLICT`（退出码 6）。element sheet 的 `config-create`
+  路径**没有** `replace` 列，只能改配置名或先在 MUP/GUI 侧清理；要「先删后建」请改用
+  下面的 `config` sheet（它有 `replace` 列）。
 - **验证状态**：该能力在副本库验证过，**未经 GUI 验收**（GUI 建配置的等价性未逐项比对）。
+
+#### 5.7.2 config sheet（独立一步：Nomapping / Mapping 等用户自定义配置）
+
+2026-11-24 起，元素配置可以（也推荐）用**独立一张 `config` sheet** 声明，链上位于
+`element` 与 `mapping` 之间：
+
+```text
+element（建点元素） → config（建 Nomapping / Mapping 配置） → mapping（建绘图并挂进 Mapping）
+```
+
+这样解决了 `config-create` 列解决不了的循环依赖：**绘图元素要先由 mapping 步建出来**，
+而 `config-create` 只能引用已存在的元素。独立步的顺序是：
+
+1. `element` 步按默认配置建好所有 CFT/JWD 点元素；
+2. `config` 步按 label 清单建 `Nomapping` / `Mapping` 两个配置（只含点元素）；
+3. `mapping` 步建绘图元素，并用 `config-name=Mapping` 把它挂进 Mapping 配置
+   （不再需要 `--no-link`）。
+
+| 列 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `site` | str | | 站点名（多站点工作簿必填） |
+| `case` | str | | 计算案例名（缺省 `WT`） |
+| `name` | str | ✔ | 配置名（如 `Nomapping` / `Mapping`） |
+| `elements` | str | ✔ | 元素 label 清单（逗号/分号分隔；同名跨类型时填元素 Id）；每个元素都必须已由 element sheet 建好 |
+| `replace` | bool | | 同名配置已存在时先删后建（旧行快照进回滚脚本）；默认 false = 写者 `CONFLICT` |
+
+> `config` 不是 GUI 里的独立板块（配置由元素页的「配置」按钮产出），所以它在
+> `CHAIN` 里的 section 是 `None`：不做板块预检，写后只保留一条「本案例有配置挂元素」
+> 的探针（`configuration_elements_rows`）。逐配置名单由写者校验。
+>
+> `mup_project_excel_fill` 的标准版式会自动生成这一页（两行：`Nomapping` / `Mapping`，
+> 元素清单 = 全部点元素 label）；`synthesis_layout_standard=false` 时不生成，
+> 走旧的 `CaseElementConfiguration` 单综合行为。
 
 ### 5.8 mapping
 
@@ -760,7 +794,8 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 | `allow-no-cfd-result` | bool | | 豁免「工况必须有完整 CFD 结果」门禁（默认 false）。只用于刻意建空综合做占位 |
 | `wait-cfd-timeout-min` | float | | apply 时在跑本步前等待该 Case 的 CFD **全部算完**，最长 N 分钟；留空/非正数 = 不等（旧行为）。超时/失败/取消均停链，并在 `step.waits` 给出逐对象状态 |
 | `wait-cfd-poll-seconds` | int | | 等待 CFD 的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
-| `mapping-types` | str | | 每绘图元素挂哪个默认机型：`绘图=机型;绘图=机型`（如 `Mapping(1)=WT_A`）→ 逐项发 `--mapping-type`；仅 `--seed` 生效。单机型配置可留空（写者自动挂唯一机型），多机型未给全写者 fail-closed。2026-11-24 追加，按「新列一律追加在末尾」位于本表末行 |
+| `mapping-types` | str | | 每绘图元素挂哪个默认机型：`绘图=机型;绘图=机型`（如 `Mapping(1)=WT_A`）→ 逐项发 `--mapping-type`；仅 `--seed` 生效。单机型配置可留空（写者自动挂唯一机型），多机型未给全写者 fail-closed。2026-11-24 追加 |
+| `wohler-exponent` | float | | 风机元素机型快照的 Wohler 指数（正数；seed/clone 都有效）→ `--wohler-exponent`。只改**风机元素**挂的 `WTTypeCertification.WohlerExponent`，绘图元素快照保持库原值；写后逐行回读判等。生产口径：综合1 自建 m=1，综合2/3 克隆后分别改成 4/10。见 §5.10.4 |
 
 **`allow-no-cfd-result` 的限定**：开了它，**结果登记探针读不到仍 fail-closed**（写者
 `PRECONDITION`，报文「无法确认 CFD 结果状态：…（只读探针未给出判定；fail-closed，
@@ -770,10 +805,10 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 
 **链外前置（必读）**：未豁免时，本步要求库内**已有**「9 族结果齐套」的 CFD
 （写者门禁 `_judge_cfd_results`，`mup_synthesis_import.py:2309-2366`），而链内没有任何
-一步能产出结果（第 9 步只建对象）⇒ **一条龙模式下本步必然 `exit 7`**，除非该 Case 的
+一步能产出结果（第 10 步只建对象）⇒ **一条龙模式下本步必然 `exit 7`**，除非该 Case 的
 CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这道判定：建出的综合卡其
 `WRAAnalysis_CFDs` 指向未算完的 CFD，**运行期不可用**（发送后要么读不到结果、要么在资源
-估算处失败）。该列只用于「刻意建占位综合」；正式建站请先发 CFD、算完、再跑第 10 步。
+估算处失败）。该列只用于「刻意建占位综合」；正式建站请先发 CFD、算完、再跑第 11 步。
 判据见 §6 的 J3 / ⑦ / ⑦b，背景见 `docs/04-调研与对标/业务流顺序依赖审计_20261119.md`。
 
 **计算完成等待（`wait-cfd-*`，可选，仅 apply）**：填了 `wait-cfd-timeout-min`
@@ -865,6 +900,45 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 - 这 4 列**不是 seed-only**：`extreme-wind-ignore-dirs` 在克隆通道与源忽略行取并集；
   `weighting-zone-*` 在克隆源没有组时可新建一组，源已有组时由写者 INPUT 拒绝
   （语义含糊，不猜覆盖还是叠加）。
+
+#### 5.10.4 风机元素快照的 Wohler 指数（`wohler-exponent`，2026-11-24）
+
+生产综合口径（参数矩阵 / vault 导出实测）：
+
+| 综合 | 通道 | Wohler 指数（m） | 绘图 |
+|---|---|---|---|
+| 综合1（Nomapping） | `--seed` 自建 | 1 | 无 |
+| 综合2 / 综合3 | `--clone-from 综合1`，只改 Wohler | 4 / 10 | 无 |
+| 综合4（Mapping） | `--seed` 自建 | 1（可省略） | 有，需配「绘图上的默认风机类型」 |
+
+写者语义：
+
+- **只改风机元素挂的快照认证行**：`WRAAnalysisElements.Discriminator=
+  MTDWRAAnalysisWTConfiguration` 的元素所引用 `WRAWTType.Certification_Id` 指向的
+  `WTTypeCertification`；绘图元素快照（`MTDWRAAnalysisMappingConfiguration`）保持
+  机型库原值——生产 综合4 形状。
+- seed 路径按「元素槽位 / 绘图槽位」区分；绘图槽位永不改。
+- clone 路径按克隆源 `WRAAnalysisElements` 的 Discriminator 区分；源里没有风机元素
+  ⇒ `INPUT`（fail-closed，未写库）。
+- 写后回读：计划冻结的每条认证行 `ABS(WohlerExponent - 目标值) < 1e-6` 才判通过
+  （`checks.wohler_exponent`），防止 UPDATE 静默落空。
+- 值必须为正数；非正数在 `SynthesisSpec.validate` 即 `INPUT`。
+
+**与 turbine sheet 的 `wohler-exponent` 不是同一件事**：turbine sheet 那列写的是
+**机型库本体**的 `WTTypeCertification`（`mup_turbine_import` 建机型时落库，会影响
+今后所有引用它的综合）；synthesis sheet 这列只改**本综合复制的快照**。
+
+`mup_project_excel_fill` 的标准版式按上表自动生成 4 行综合：
+
+```text
+SNYTH            seed   configuration=Nomapping  wohler=1   wake-mapping-computation=0
+SNYTH-m4         clone  (from SNYTH)             wohler=4
+SNYTH-m10        clone  (from SNYTH)             wohler=10
+SNYTH-Mapping    seed   configuration=Mapping    wohler=1   wake-mapping-computation=1
+                        mapping-types=Mapping(1)=<风机机型或综合绘图默认机型>
+```
+
+（名称前缀 = 综合名；`synthesis_wohler_list` / `synthesis_mapping_wohler` 可改。）
 
 ### 5.11 curtailment
 
@@ -1063,11 +1137,17 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 （`mup_project_excel_fill.build_rows`）注入模板副本，再交给 `run_chain`。
 这张映射表是「项目文件夹 → Excel」的唯一解释权所在，改它等于改业务口径。
 
-**生成的 10 个板块**：`project` / `site` / `terrain` / `roughness` / `weather` /
-`turbine` / `element` / `mapping` / `cfd` / `synthesis`。
+**生成的 11 个板块**：`project` / `site` / `terrain` / `roughness` / `weather` /
+`turbine` / `element` / `config` / `mapping` / `cfd` / `synthesis`。
 模板里的 `curtailment` / `large-park` / `export-result` 三张 sheet 会被**删掉**
 （不是留空表头）：留一张零数据行的空 sheet 等于声明了这一步却产不出东西，
 `run_chain` 会当 skipped 的空声明记一笔，而模板里那些行还指向本项目不存在的对象。
+
+**综合按生产版式生成 4 行**（`synthesis_layout_standard=true`，默认）：
+3×Nomapping（`m=1` 自建 + 两个克隆改 Wohler 为 4/10）+ 1×Mapping（自建，带绘图）；
+`config` 页同时生成 `Nomapping` / `Mapping` 两个配置。详见 §5.7.2 与 §5.10.4。
+置 `synthesis_layout_standard=false` 回到旧的单张 `CaseElementConfiguration` 行为
+（不生成 config 页、不改 Wohler）。
 
 **工作簿排版**（2026-11-15 加，只加样式不改值）：
 
@@ -1099,10 +1179,16 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 `cfd.directions` 留空时 CFD 步在真库上直接 fail-closed（实测 exit 7：
 「未能从站点测风塔关联的气象对象解出风向扇区」）。
 
-本入口改为**从参考塔 tim 的风向通道实测推导** 16 扇区（口径与写者
-`_sector_directions` 一致：`floor(扇区起点 + 22.5)`，只取有数据的扇区）。
-校验方式：算出的集合与库内 `ClimatologyFrequenciesContainers` 的风频矩阵逐项相同。
-没有风向通道时留空 + 告警，不编造。
+本入口的取向（按优先级）：
+
+1. **人工值**：预览⑤「详细设置 → CFD 设置」里填的 `cfd_directions`（逗号/分号分隔）；
+2. **参考塔实测**：从 tim 的风向通道推导 16 扇区（口径与写者 `_sector_directions`
+   一致：`floor(扇区起点 + 22.5)`，只取有数据的扇区）。校验方式：算出的集合与库内
+   `ClimatologyFrequenciesContainers` 的风频矩阵逐项相同；
+3. **默认 16 风向**（2026-11-24 起）：没有风向通道时写
+   `22,45,67,90,112,135,157,180,202,225,247,270,292,315,337,360`（22.5° 间隔，与 GUI
+   默认口径一致）+ 告警。**不再留空**——留空在真库上必然 fail-closed，而 16 风向是
+   日常业务的默认场景。
 
 **高度语义**（最容易写错的一处）：
 

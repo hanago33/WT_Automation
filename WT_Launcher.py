@@ -3976,6 +3976,9 @@ class LauncherApp:
         ("weather", "气象"),
         ("turbine", "风机"),
         ("element", "元素"),
+        # 2026-11-24（综合细节波）：元素配置独立一步（Nomapping/Mapping 等
+        # 用户自定义配置），排在绘图之前——绘图步把绘图元素挂进 Mapping 配置。
+        ("config", "元素配置"),
         ("mapping", "绘图 / 计算域"),
         ("cfd", "CFD 对象"),
         ("synthesis", "综合分析"),
@@ -5274,6 +5277,43 @@ class LauncherApp:
             ("targetEpsg", "target_epsg"),
             ("turbineType", "turbine_type"),
             ("cpVersion", "cp_version"),
+            # 详细设置（预览⑤ → 子弹窗）：CFD 业务参数。
+            ("cfdDirections", "cfd_directions"),
+            ("cfdStability", "cfd_stability"),
+            ("cfdMinHRes", "cfd_min_h_res"),
+            ("cfdMinVRes", "cfd_min_v_res"),
+            ("cfdExpCoefH", "cfd_exp_coef_h"),
+            ("cfdExpCoefV", "cfd_exp_coef_v"),
+            ("cfdCellsPerAxis", "cfd_cells_per_axis"),
+            ("cfdSkyMax", "cfd_sky_max"),
+            ("cfdConvergenceThreshold", "cfd_convergence_threshold"),
+            ("cfdIterations", "cfd_iterations"),
+            ("cfdTurbulenceModel", "cfd_turbulence_model"),
+            ("cfdMesoMicroCoupling", "cfd_meso_micro_coupling"),
+            ("cfdSet", "cfd_set"),
+            # 综合：配置联动 + 生产口径的 3 Nomapping / 1 Mapping 版式。
+            ("synthesisLayoutStandard", "synthesis_layout_standard"),
+            ("synthesisNomappingConfig", "synthesis_nomapping_config"),
+            ("synthesisMappingConfig", "synthesis_mapping_config"),
+            ("synthesisMappingLabel", "synthesis_mapping_label"),
+            ("synthesisWohlerList", "synthesis_wohler_list"),
+            ("synthesisMappingWohler", "synthesis_mapping_wohler"),
+            ("synthesisDrawingType", "synthesis_drawing_type"),
+            ("synthesisStability", "synthesis_stability"),
+            ("synthesisDensity", "synthesis_density"),
+            ("synthesisAltitude", "synthesis_altitude"),
+            ("synthesisSectorStep", "synthesis_sector_step"),
+            ("synthesisComputeProfiles", "synthesis_compute_profiles"),
+            ("synthesisComputeWake", "synthesis_compute_wake"),
+            ("synthesisComputeCurtailment", "synthesis_compute_curtailment"),
+            ("synthesisComputeTemporal", "synthesis_compute_temporal"),
+            ("synthesisComputeIec", "synthesis_compute_iec"),
+            ("synthesisComputeExtremeWind", "synthesis_compute_extreme_wind"),
+            # 极风：参照测风对象 + 平均风速（10 分钟）+ 50/100 年回归风速。
+            ("synthesisExtremeWindReference", "synthesis_extreme_wind_reference"),
+            ("synthesisExtremeWindType", "synthesis_extreme_wind_type"),
+            ("synthesisExtremeWindSpeed", "synthesis_extreme_wind_speed"),
+            ("synthesisExtremeWindSpeed100", "synthesis_extreme_wind_speed_100"),
         )
         overrides = {}
         for source_key, override_key in mapping:
@@ -6043,6 +6083,49 @@ class LauncherApp:
                      fg=theme["muted"], font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
             entries[key] = var
 
+        # 详细设置入口：CFD 风向/稳定度/建模区域、综合标准版式与 Wohler、极风参照对象。
+        # 独立弹窗（Notebook 三页）而不是继续往本页堆字段：预览页已有四段材料摘要，
+        # 再塞 30 个输入框会把「保存」按钮挤出屏幕。
+        def _advanced_summary():
+            advanced = dict(getattr(self, "project_params", {}) or {})
+            directions = str(advanced.get("cfdDirections") or "").strip()
+            direction_text = "{} 个风向".format(len(
+                [item for item in directions.replace("，", ",").split(",") if item.strip()])) \
+                if directions else "按参考塔实测/默认 16 风向"
+            layout = "3 Nomapping + 1 Mapping" \
+                if str(advanced.get("synthesisLayoutStandard") or "true").lower() \
+                not in ("false", "0", "no", "否") else "单张首种子"
+            extreme_ref = str(advanced.get("synthesisExtremeWindReference") or "").strip()
+            extreme_speed = str(advanced.get("synthesisExtremeWindSpeed") or "").strip()
+            extreme_text = "{} / {} m/s".format(extreme_ref or "未选参照", extreme_speed or "未填风速") \
+                if (extreme_ref or extreme_speed) else "未设置"
+            return "CFD：{}；稳定度 {}；综合：{}；Wohler {}；极风：{}".format(
+                direction_text,
+                str(advanced.get("cfdStability") or "2（中性）"),
+                layout,
+                str(advanced.get("synthesisWohlerList") or "1,4,10"),
+                extreme_text)
+
+        advanced_hint_var = tk.StringVar(value=_advanced_summary())
+
+        def _refresh_advanced_hint():
+            advanced_hint_var.set(_advanced_summary())
+
+        advanced_row = tk.Frame(editable, bg=theme["bg"])
+        advanced_row.pack(fill=tk.X, pady=(8, 2))
+        tk.Button(
+            advanced_row, text="详细设置：CFD / 综合 / 极风…",
+            command=lambda: self._wizard_open_advanced_settings(
+                work_dir, summary, dict(getattr(self, "project_params", {}) or {}),
+                _refresh_advanced_hint),
+            bg=theme["card"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=4,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
+        tk.Label(advanced_row, textvariable=advanced_hint_var, bg=theme["bg"],
+                 fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                 anchor="w", justify="left").pack(side=tk.LEFT, padx=(10, 0), fill=tk.X,
+                                                 expand=True)
+
         actions = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
         actions.pack(fill=tk.X)
 
@@ -6191,6 +6274,261 @@ class LauncherApp:
                   bg=theme["card"], fg=theme["muted"], relief=tk.FLAT, padx=12, pady=5,
                   cursor="hand2", font=("Microsoft YaHei UI", 9),
                   activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
+
+        try:
+            dialog.grab_set()
+        except Exception:  # noqa: BLE001 —— 非模态也可用
+            pass
+
+    def _wizard_open_advanced_settings(self, work_dir, summary, params, on_saved=None):
+        """详细设置弹窗：CFD / 综合 / 极风三页，保存进 project.params.json。
+
+        只写「用户显式保存过的键」；空值从项目文件里删除（回到工作簿模板/写者默认），
+        不在界面里伪造默认值。数值合法性只做界面级粗校验（挡明显手误），
+        真正的枚举/键集合/业务判据仍归写者（mup_cfd_import / mup_synthesis_import）。
+        """
+        theme = self.theme
+        current = dict(params or {})
+        mast_names = [str(item.get("mastName") or "").strip()
+                      for item in (summary.get("masts") or [])]
+        mast_names = [name for name in mast_names if name]
+
+        try:
+            import mup_project_excel_fill as _fill
+            default_directions = getattr(_fill, "DEFAULT_CFD_DIRECTIONS", "")
+        except Exception:  # noqa: BLE001 —— 读不到就用空（写者/workbook 自会兜底）
+            default_directions = ""
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("详细设置 — CFD / 综合 / 极风")
+        dialog.transient(self.root)
+        try:
+            dialog.geometry("1000x660")
+            dialog.minsize(860, 560)
+        except Exception:  # noqa: BLE001
+            pass
+
+        notebook = ttk.Notebook(dialog)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=12, pady=(10, 0))
+        entries: dict = {}
+
+        def _tab(title):
+            frame = tk.Frame(notebook, bg=theme["bg"])
+            notebook.add(frame, text=title)
+            return frame
+
+        def _field(parent, key, label, kind, default, hint, choices=None):
+            row = tk.Frame(parent, bg=theme["bg"])
+            row.pack(fill=tk.X, pady=2)
+            tk.Label(row, text=label, width=26, anchor="w", bg=theme["bg"],
+                     fg=theme["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+            value = str(current.get(key) or default or "").strip()
+            var = tk.StringVar(value=value)
+            if kind == "combo":
+                widget = ttk.Combobox(row, textvariable=var, values=list(choices or []),
+                                      width=25, font=("Microsoft YaHei UI", 9))
+            else:
+                widget = tk.Entry(row, textvariable=var, width=27,
+                                  font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
+                                  highlightthickness=1, highlightbackground=theme["border"])
+            widget.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
+            tk.Label(row, text=hint, bg=theme["bg"], fg=theme["muted"],
+                     font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
+                     wraplength=560).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            entries[key] = var
+
+        # ── CFD ──
+        cfd_tab = _tab("CFD 设置")
+        _field(cfd_tab, "cfdDirections", "风向（度，逗号分隔）", "entry",
+               default_directions,
+               "默认 16 风向（22.5° 间隔，22…360）；清空 = 按参考塔实测扇区，"
+               "再缺省才用 16 风向")
+        _field(cfd_tab, "cfdStability", "热稳定度", "combo", "2",
+               "2=中性（默认）；-1=全部；0=不稳定；4=近稳定；6=稳定；7-9=强稳定三层",
+               [str(value) for value in range(-1, 10)])
+        _field(cfd_tab, "cfdMinHRes", "最小水平分辨率", "entry", "",
+               "写 DAS_InitialResolution_Horizontal（建模区域水平分辨率）")
+        _field(cfd_tab, "cfdMinVRes", "最小垂直分辨率", "entry", "",
+               "写 DAS_InitialResolution_Vertical")
+        _field(cfd_tab, "cfdExpCoefH", "水平扩展系数", "entry", "",
+               "写 DAS_ExpansionCoefficient_Horizontal")
+        _field(cfd_tab, "cfdExpCoefV", "垂直扩展系数", "entry", "",
+               "走 --set DAS_ExpansionCoefficient_Vertical（建模区域垂直网格扩展）")
+        _field(cfd_tab, "cfdCellsPerAxis", "每轴默认网格数", "entry", "",
+               "走 --set DAS_DefaultNbCellsPerAxis")
+        _field(cfd_tab, "cfdSkyMax", "天空顶高度 ZSkyMax", "entry", "",
+               "走 --set DAS_ZSkyMax（计算域顶部）")
+        _field(cfd_tab, "cfdConvergenceThreshold", "收敛阈值（%）", "entry", "",
+               "DAS_ConvergenceThreshold，MUP 默认表 95")
+        _field(cfd_tab, "cfdIterations", "最大迭代次数", "entry", "",
+               "DAS_NumberIterations")
+        _field(cfd_tab, "cfdTurbulenceModel", "湍流模型", "combo", "",
+               "KL / KEPS（留空=模板默认；白名单外值需工作簿 allow-unknown-enum）",
+               ["", "KL", "KEPS"])
+        _field(cfd_tab, "cfdMesoMicroCoupling", "中微尺度耦合模式", "entry", "",
+               "DAS_MesoMicroCouplingMode（留空=模板默认）")
+        _field(cfd_tab, "cfdSet", "额外 CFD 参数", "entry", "",
+               "键=值，分号分隔（如 NSParameters_nfirst=10;DAS_NumberIterations=30）；"
+               "键须在写者金样键集合里")
+
+        # ── 综合 ──
+        syn_tab = _tab("综合设置")
+        _field(syn_tab, "synthesisLayoutStandard", "标准版式", "combo", "true",
+               "true=3×Nomapping（m=1/4/10）+1×Mapping；false=单张首种子",
+               ["true", "false"])
+        _field(syn_tab, "synthesisNomappingConfig", "Nomapping 配置名", "entry",
+               "Nomapping", "元素配置名（由 config sheet 创建；只含点元素）")
+        _field(syn_tab, "synthesisMappingConfig", "Mapping 配置名", "entry",
+               "Mapping", "元素配置名（config sheet 创建后，绘图步把绘图元素挂进来）")
+        _field(syn_tab, "synthesisMappingLabel", "绘图元素 label", "entry",
+               "Mapping(1)", "生产金样命名；综合的「绘图上的默认机型」按它映射")
+        _field(syn_tab, "synthesisWohlerList", "Nomapping Wohler 指数", "entry",
+               "1,4,10",
+               "3 个，逗号分隔；首个自建（m=1），其余两个克隆首个后只改这一列")
+        _field(syn_tab, "synthesisMappingWohler", "Mapping Wohler 指数", "entry",
+               "1", "Mapping 综合自建，默认 m=1")
+        _field(syn_tab, "synthesisDrawingType", "绘图上的默认风机类型", "entry", "",
+               "Mapping 综合的绘图机型；留空 = 与风机元素相同")
+        _field(syn_tab, "synthesisStability", "综合热稳定度", "entry", "",
+               "留空 = 写者默认")
+        _field(syn_tab, "synthesisDensity", "参考空气密度", "entry", "",
+               "留空 = 写者默认")
+        _field(syn_tab, "synthesisAltitude", "参考密度海拔", "entry", "",
+               "留空 = 写者默认")
+        _field(syn_tab, "synthesisSectorStep", "扇区步长（度）", "entry", "",
+               "留空 = 写者默认")
+        for key, label in (
+                ("synthesisComputeProfiles", "计算风廓线"),
+                ("synthesisComputeWake", "计算尾流"),
+                ("synthesisComputeCurtailment", "计算限功率"),
+                ("synthesisComputeTemporal", "时序合成")):
+            _field(syn_tab, key, label, "combo", "",
+                   "true / false / 留空（留空 = 写者默认）", ["", "true", "false"])
+        _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "",
+               "0 / 1 / 留空（留空 = 写者默认）", ["", "0", "1"])
+
+        # ── 极风 ──
+        extreme_tab = _tab("极风设置")
+        _field(extreme_tab, "synthesisExtremeWindReference", "参照测风对象", "combo", "",
+               "一般选一座测风塔；留空 = 写者保持 (NULL,0) 形状",
+               [""] + mast_names)
+        _field(extreme_tab, "synthesisExtremeWindType", "极风类型", "combo", "0",
+               "0=平均风速（10 分钟，常用）；1=阵风（3 秒）", ["0", "1"])
+        _field(extreme_tab, "synthesisExtremeWindSpeed", "50 年回归风速（m/s）",
+               "entry", "", "输入后默认打开「计算极风」；写者列 ExtremeWind_ReferenceSpeed")
+        _field(extreme_tab, "synthesisExtremeWindSpeed100", "100 年回归风速（m/s）",
+               "entry", "", "可留空；写者列 ExtremeWind_ReferenceSpeed100Years")
+        _field(extreme_tab, "synthesisComputeExtremeWind", "计算极风", "combo", "",
+               "0 / 1 / 留空（留空 = 填了 50 年风速就自动打开）", ["", "0", "1"])
+
+        actions = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
+        actions.pack(fill=tk.X)
+
+        def _save():
+            values = {key: str(var.get() or "").strip()
+                      for key, var in entries.items()}
+            problems: list = []
+
+            def _number(key, label, minimum=None, maximum=None):
+                text = values.get(key) or ""
+                if not text:
+                    return None
+                try:
+                    number = float(text)
+                except ValueError:
+                    problems.append("{}必须是数值：{!r}".format(label, text))
+                    return None
+                if minimum is not None and number < minimum:
+                    problems.append("{}不能小于 {}：{}".format(label, minimum, text))
+                if maximum is not None and number > maximum:
+                    problems.append("{}不能大于 {}：{}".format(label, maximum, text))
+                return number
+
+            stability = _number("cfdStability", "CFD 热稳定度", -1, 9)
+            if stability is not None and int(stability) != stability:
+                problems.append("CFD 热稳定度必须是整数：{}".format(stability))
+            directions = values.get("cfdDirections") or ""
+            for token in [t for t in re.split(r"[,，;；\s]+", directions) if t]:
+                try:
+                    number = int(float(token))
+                except ValueError:
+                    problems.append("CFD 风向必须是整数（度）：{!r}".format(token))
+                    break
+                if not 0 <= number <= 360:
+                    problems.append("CFD 风向超出 0..360：{}".format(number))
+                    break
+            for key, label, minimum in (
+                    ("cfdMinHRes", "最小水平分辨率", 0),
+                    ("cfdMinVRes", "最小垂直分辨率", 0),
+                    ("cfdExpCoefH", "水平扩展系数", 0),
+                    ("cfdExpCoefV", "垂直扩展系数", 0),
+                    ("cfdCellsPerAxis", "每轴默认网格数", 1),
+                    ("cfdSkyMax", "天空顶高度", 0),
+                    ("cfdConvergenceThreshold", "收敛阈值", 0),
+                    ("cfdIterations", "最大迭代次数", 1),
+                    ("synthesisDensity", "参考空气密度", 0),
+                    ("synthesisAltitude", "参考密度海拔", 0),
+                    ("synthesisSectorStep", "扇区步长", 0)):
+                _number(key, label, minimum)
+            wohler_values = []
+            for token in [t for t in re.split(
+                    r"[,，;；\s]+", values.get("synthesisWohlerList") or "") if t]:
+                try:
+                    number = float(token)
+                except ValueError:
+                    problems.append("Wohler 指数必须是数值：{!r}".format(token))
+                    continue
+                if number <= 0:
+                    problems.append("Wohler 指数必须为正数：{}".format(token))
+                else:
+                    wohler_values.append(number)
+            standard = str(values.get("synthesisLayoutStandard") or "true").lower() \
+                not in ("false", "0", "no", "否")
+            if standard and len(wohler_values) != 3:
+                problems.append(
+                    "标准版式需要 3 个 Nomapping Wohler 指数（当前 {} 个）"
+                    .format(len(wohler_values)))
+            _number("synthesisMappingWohler", "Mapping Wohler 指数", 0.000001)
+            _number("synthesisExtremeWindSpeed", "50 年回归风速", -1)
+            _number("synthesisExtremeWindSpeed100", "100 年回归风速", -1)
+            for token in re.split(r"[;；]+", values.get("cfdSet") or ""):
+                token = token.strip()
+                if token and "=" not in token:
+                    problems.append("额外 CFD 参数必须是 键=值：{!r}".format(token))
+            if problems:
+                self._datalayer_dlg("showerror", "详细设置", "\n".join(problems))
+                return
+            for key, value in values.items():
+                if value:
+                    current[key] = value
+                else:
+                    current.pop(key, None)
+            ok, message = wt_project_workdir_parser.save_project_params_to_work_dir(
+                work_dir, current)
+            if not ok:
+                self._datalayer_dlg("showerror", "详细设置",
+                                    "保存 project.params.json 失败：{}".format(message))
+                return
+            self.project_params = current
+            if on_saved is not None:
+                try:
+                    on_saved()
+                except Exception:  # noqa: BLE001 —— 刷新只影响提示文本
+                    pass
+            self._wizard_set_status("详细设置已保存，本次构建将使用这些值。", "info")
+            dialog.destroy()
+
+        tk.Button(actions, text="保存详细设置", command=_save,
+                  bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
+                  padx=18, pady=5, cursor="hand2",
+                  font=("Microsoft YaHei UI", 9, "bold"),
+                  activebackground=theme["primary_hover"]).pack(side=tk.RIGHT)
+        tk.Button(actions, text="关闭", command=dialog.destroy,
+                  bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                  padx=14, pady=5, cursor="hand2",
+                  font=("Microsoft YaHei UI", 9),
+                  activebackground=theme["secondary_active"]).pack(
+                      side=tk.RIGHT, padx=(0, 8))
 
         try:
             dialog.grab_set()
@@ -12281,7 +12619,25 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             # 项目参数预览的可修改值：未保存的键不传，交给生成器/写者的默认口径。
             for key in ("cfd_threads", "synthesis_parallel_core",
                         "roughness_source", "roughness_index", "mapping_step",
-                        "terrain_name", "target_epsg", "turbine_type", "cp_version"):
+                        "terrain_name", "target_epsg", "turbine_type", "cp_version",
+                        # 详细设置（子弹窗）→ 工作簿生成器；空值不传 = 走默认口径。
+                        "cfd_directions", "cfd_stability", "cfd_min_h_res",
+                        "cfd_min_v_res", "cfd_exp_coef_h", "cfd_exp_coef_v",
+                        "cfd_cells_per_axis", "cfd_sky_max",
+                        "cfd_convergence_threshold", "cfd_iterations",
+                        "cfd_turbulence_model", "cfd_meso_micro_coupling", "cfd_set",
+                        "synthesis_layout_standard", "synthesis_nomapping_config",
+                        "synthesis_mapping_config", "synthesis_mapping_label",
+                        "synthesis_wohler_list", "synthesis_mapping_wohler",
+                        "synthesis_drawing_type", "synthesis_stability",
+                        "synthesis_density", "synthesis_altitude",
+                        "synthesis_sector_step", "synthesis_compute_profiles",
+                        "synthesis_compute_wake", "synthesis_compute_curtailment",
+                        "synthesis_compute_temporal", "synthesis_compute_iec",
+                        "synthesis_compute_extreme_wind",
+                        "synthesis_extreme_wind_reference",
+                        "synthesis_extreme_wind_type", "synthesis_extreme_wind_speed",
+                        "synthesis_extreme_wind_speed_100"):
                 if str(params.get(key) or "").strip():
                     overrides[key] = params.get(key)
             # 资料库选择 / 本地分幅清单：**原样转发**（列表不清空、不字符串化）。

@@ -377,8 +377,13 @@ class TestBuildRowsMapping(unittest.TestCase):
         # 200°→扇区 8（终点 202）；口径 = floor(扇区起点 + 22.5)，与写者一致。
         self.assertEqual(row["directions"], "22,45,202")
 
-    def test_cfd_directions_absent_when_no_vane_channel(self):
-        """没有风向通道时留空 + 告警（不编造），由写者 fail-closed。"""
+    def test_cfd_directions_default_to_16_sectors_without_vane_channel(self):
+        """没有风向通道时用 16 风向默认（22.5° 间隔，GUI 口径）+ 告警。
+
+        2026-11-24（综合细节波）改口径：以前留空让写者 fail-closed，但用户日常
+        业务就是 16 风向；写者的自动风向仍依赖「气象名 == 塔 label」同名纽带，
+        留空在真库上必失败，所以默认值必须由本入口显式给出。
+        """
         handle = tempfile.NamedTemporaryFile(suffix="-tim.txt", delete=False)
         handle.write(b"Date/Time\tCh2_Anem_125.00m_SE_Avg_m/s [m/s]\t\n")
         handle.close()
@@ -388,8 +393,9 @@ class TestBuildRowsMapping(unittest.TestCase):
             {"mastName": "M2", "tim": handle.name, "ti": "", "tis": ""},
         ])
         rows, warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
-        self.assertNotIn("directions", rows["cfd"][0])
-        self.assertTrue(any("没有可识别的风向通道" in text for text in warnings), warnings)
+        self.assertEqual(rows["cfd"][0]["directions"], fill.DEFAULT_CFD_DIRECTIONS)
+        self.assertEqual(len(fill.DEFAULT_CFD_DIRECTIONS.split(",")), 16)
+        self.assertTrue(any("默认 16 风向" in text for text in warnings), warnings)
 
     def test_synthesis_row(self):
         row = self.rows["synthesis"][0]
@@ -533,6 +539,140 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(row["name"], "WT5000D220")
         self.assertEqual(row["model"], "WT5000D220")
         self.assertEqual(row["version-name"], "A.4-Cp0.409")
+
+
+class TestStandardSynthesisLayout(unittest.TestCase):
+    """2026-11-24 综合细节波：生产口径 3×Nomapping（m=1/4/10）+ 1×Mapping。"""
+
+    def test_standard_layout_builds_four_syntheses_and_two_configs(self):
+        rows, _warnings, _missing, errors = fill.build_rows(_summary(), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual([row["name"] for row in rows["synthesis"]],
+                         ["SYNTH", "SYNTH-m4", "SYNTH-m10", "SYNTH-Mapping"])
+        configs = {row["name"]: row["elements"] for row in rows["config"]}
+        self.assertEqual(set(configs), {"Nomapping", "Mapping"})
+        self.assertEqual(configs["Nomapping"], "M1,M2,JWD1,JWD2")
+        self.assertEqual(rows["mapping"][0]["label"], "Mapping(1)")
+        self.assertEqual(rows["mapping"][0]["config-name"], "Mapping")
+        seed, clone4, clone10, mapping = rows["synthesis"]
+        self.assertTrue(seed["seed"])
+        self.assertEqual(seed["configuration"], "Nomapping")
+        self.assertEqual(seed["wohler-exponent"], 1)
+        self.assertEqual(seed["wake-mapping-computation"], 0)
+        for row, wohler in ((clone4, 4), (clone10, 10)):
+            self.assertNotIn("seed", row)
+            self.assertEqual(row["clone-from"], "SYNTH")
+            self.assertEqual(row["wohler-exponent"], wohler)
+        self.assertEqual(mapping["configuration"], "Mapping")
+        self.assertEqual(mapping["wake-mapping-computation"], 1)
+        self.assertEqual(mapping["mapping-types"], "Mapping(1)=WT6250D220_A.4")
+
+    def test_layout_can_be_disabled_for_compat(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"synthesis_layout_standard": "false"})
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows["synthesis"]), 1)
+        self.assertEqual(rows["synthesis"][0]["configuration"],
+                         "CaseElementConfiguration")
+        self.assertNotIn("wohler-exponent", rows["synthesis"][0])
+        self.assertEqual(rows["config"], [])
+        self.assertNotIn("config-name", rows["mapping"][0])
+
+    def test_config_names_label_and_drawing_type_overridable(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {
+                "synthesis_nomapping_config": "NoMap",
+                "synthesis_mapping_config": "Map",
+                "synthesis_mapping_label": "WRA-1",
+                "synthesis_drawing_type": "WT5000D220",
+                "synthesis_wohler_list": "1,4,10",
+                "synthesis_mapping_wohler": "2",
+            })
+        self.assertEqual(errors, [])
+        self.assertEqual([row["name"] for row in rows["config"]], ["NoMap", "Map"])
+        self.assertEqual(rows["mapping"][0]["config-name"], "Map")
+        self.assertEqual(rows["mapping"][0]["label"], "WRA-1")
+        self.assertEqual(rows["synthesis"][3]["wohler-exponent"], 2)
+        self.assertEqual(rows["synthesis"][3]["mapping-types"], "WRA-1=WT5000D220")
+
+    def test_bad_wohler_list_is_an_error(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"synthesis_wohler_list": "1,4"})
+        self.assertTrue(any("Wohler" in error for error in errors), errors)
+
+
+class TestCfdDetailOverrides(unittest.TestCase):
+    """CFD 业务细节：风向 / 热稳定度 / 建模区域参数。"""
+
+    def test_directions_stability_and_modeling_area(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {
+                "cfd_directions": "0, 90;180",
+                "cfd_stability": "4",
+                "cfd_min_h_res": "25",
+                "cfd_min_v_res": "10",
+                "cfd_exp_coef_h": "1.2",
+                "cfd_exp_coef_v": "1.3",
+                "cfd_cells_per_axis": "40",
+                "cfd_sky_max": "8000",
+                "cfd_convergence_threshold": "98",
+                "cfd_iterations": "25",
+                "cfd_turbulence_model": "KEPS",
+                "cfd_meso_micro_coupling": "1",
+                "cfd_set": "NSParameters_nfirst=10",
+            })
+        self.assertEqual(errors, [])
+        row = rows["cfd"][0]
+        self.assertEqual(row["directions"], "0,90,180")
+        self.assertEqual(row["stability"], 4)
+        self.assertEqual(row["min-h-res"], "25")
+        self.assertEqual(row["min-v-res"], "10")
+        self.assertEqual(row["exp-coef-h"], "1.2")
+        self.assertEqual(row["convergence-threshold"], "98")
+        self.assertEqual(row["iterations"], "25")
+        self.assertEqual(row["turbulence-model"], "KEPS")
+        self.assertEqual(row["meso-micro-coupling"], "1")
+        self.assertEqual(
+            row["set"],
+            "DAS_ExpansionCoefficient_Vertical=1.3;"
+            "DAS_DefaultNbCellsPerAxis=40;DAS_ZSkyMax=8000;"
+            "NSParameters_nfirst=10")
+
+    def test_invalid_values_are_errors(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"cfd_directions": "abc", "cfd_stability": "12"})
+        self.assertTrue(any("风向" in error for error in errors), errors)
+        self.assertTrue(any("热稳定度" in error for error in errors), errors)
+
+
+class TestExtremeWindOverrides(unittest.TestCase):
+    """极风：参照测风对象 + 平均风速（10 分钟）+ 50/100 年回归风速。"""
+
+    def test_reference_type_and_return_speed(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {
+                "synthesis_extreme_wind_reference": "M1",
+                "synthesis_extreme_wind_type": "0",
+                "synthesis_extreme_wind_speed": "37.5",
+                "synthesis_extreme_wind_speed_100": "42",
+            })
+        self.assertEqual(errors, [])
+        for row in rows["synthesis"]:
+            self.assertEqual(row["extreme-wind-type"], 0)
+            self.assertEqual(row["extreme-wind-speed"], 37.5)
+            self.assertEqual(row["extreme-wind-speed-100-years"], 42)
+            self.assertEqual(row["compute-extreme-wind"], 1)
+        # 参照对象是 seed-only：两个首种子行（Nomapping/Mapping）都带，克隆行不带
+        self.assertEqual(rows["synthesis"][0]["extreme-wind-reference"], "M1")
+        self.assertEqual(rows["synthesis"][3]["extreme-wind-reference"], "M1")
+        self.assertNotIn("extreme-wind-reference", rows["synthesis"][1])
+        self.assertNotIn("extreme-wind-reference", rows["synthesis"][2])
+
+    def test_reference_without_speed_warns(self):
+        _rows, warnings, _missing, _errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"synthesis_extreme_wind_reference": "M2"})
+        self.assertTrue(any("50 年回归风速留空" in text for text in warnings), warnings)
 
 
 class TestLibrarySelections(unittest.TestCase):
@@ -809,9 +949,11 @@ class TestExampleProjectWorkbook(unittest.TestCase):
         self.assertEqual(self.result.workbook_path, self.target)
 
     def test_every_sheet_has_rows(self):
+        # 2026-11-24：标准版式 = 2 行元素配置（Nomapping/Mapping）+ 4 张综合
+        # （3×Nomapping m=1/4/10 + 1×Mapping）。
         expected = {"project": 1, "site": 1, "terrain": 1, "roughness": 1,
-                    "weather": 2, "turbine": 1, "element": 5, "mapping": 1,
-                    "cfd": 1, "synthesis": 1}
+                    "weather": 2, "turbine": 1, "element": 5, "config": 2,
+                    "mapping": 1, "cfd": 1, "synthesis": 4}
         actual = {sheet: len(self.result.rows.get(sheet) or []) for sheet in expected}
         self.assertEqual(actual, expected)
 

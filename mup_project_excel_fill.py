@@ -35,7 +35,7 @@ DEFAULT_TEMPLATE = ROOT / "samples" / "e2e_fullchain_sample.xlsx"
 
 # 本入口生成的板块（其余板块不生成行，见 DROPPED_SHEETS）。
 GENERATED_SHEETS = ("project", "site", "terrain", "roughness", "weather", "turbine",
-                    "element", "mapping", "cfd", "synthesis")
+                    "element", "config", "mapping", "cfd", "synthesis")
 # 模板里有、但本入口不生成行的板块：整张 sheet 删掉。
 # 留一张「有表头零数据行」的空 sheet 等于声明了这一步却产不出东西（run_chain 会当
 # skipped 的空声明记一笔）；模板里的行又指向 E2E_SYNTHESIS 等本项目不存在的对象，
@@ -302,6 +302,41 @@ def _file_list(overrides: dict, key: str) -> list[str]:
 # 映射（纯函数：summary + points → 各 sheet 的行）
 # ---------------------------------------------------------------------------
 
+# CFD 16 扇区默认风向：扇区起角 0/22.5/…/337.5 + 22.5 = 22/45/…/360
+# （与写者 mup_cfd_import 的 22.5° 扇区口径一致；GUI 默认也是 16 风向）。
+DEFAULT_CFD_DIRECTIONS = "22,45,67,90,112,135,157,180,202,225,247,270,292,315,337,360"
+
+
+def _bool_override(value: Any, default: bool) -> bool:
+    """override 里的布尔开关：空 = 默认；true/1/是 = True；其余 = False。"""
+    text = _text(value).lower()
+    if not text:
+        return default
+    return text in ("true", "1", "yes", "y", "是")
+
+
+def _parse_directions(text: str) -> tuple[Optional[list], Optional[str]]:
+    """人工风向文本 → 整数列表；逗号/中文逗号/分号/空白都当分隔符。
+
+    写者只收 0..360 的 int（小数会被拒），所以这里先按同一判据给出行级错误，
+    不把脏值带到接口的 exit 2。返回 (directions, error)。
+    """
+    parts = [p for p in re.split(r"[,，;；\s]+", _text(text)) if p]
+    if not parts:
+        return None, None
+    values: list = []
+    for part in parts:
+        try:
+            number = int(float(part))
+        except ValueError:
+            return None, "CFD 风向必须是整数（度）：{!r}".format(part)
+        if not 0 <= number <= 360:
+            return None, "CFD 风向超出 [0,360]：{}".format(number)
+        if number not in values:
+            values.append(number)
+    return values, None
+
+
 def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                ) -> tuple[dict, list, list, list]:
     """按映射表生成各 sheet 的行：返回 (rows, warnings, missing, errors)。
@@ -317,6 +352,26 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         （GeoData 条目列表；多选=多层挂载，第 2 层起 stack=True）；
       · terrain_files —— 项目文件夹里的多份地形 tif（多选=多层挂载）；
       · mapping_step —— 绘图步长（角点跨度按它取整）。
+
+    CFD 细节（预览⑤ → 详细设置子弹窗）：
+      · cfd_directions —— 风向（度，逗号/分号分隔；空=按 TIM 实测扇区，再缺省 16 风向）；
+      · cfd_stability —— 热稳定度 -1..9（2=中性；-1=全部）；
+      · cfd_min_h_res / cfd_min_v_res / cfd_exp_coef_h —— 建模区域分辨率与水平扩展；
+      · cfd_exp_coef_v / cfd_cells_per_axis / cfd_sky_max —— 走 --set 的 blob 键；
+      · cfd_convergence_threshold / cfd_iterations / cfd_turbulence_model /
+        cfd_meso_micro_coupling —— 写者具名参数；
+      · cfd_set —— 额外 键=值;…（写者白名单校验）。
+
+    综合细节：
+      · synthesis_layout_standard —— true=3×Nomapping（m=1/4/10）+1×Mapping；false=单张；
+      · synthesis_nomapping_config / synthesis_mapping_config / synthesis_mapping_label
+        —— 与 config sheet / mapping sheet 联动的配置名与绘图元素 label；
+      · synthesis_wohler_list（默认 "1,4,10"）/ synthesis_mapping_wohler —— Wohler 指数；
+      · synthesis_drawing_type —— Mapping 综合「绘图上的默认风机类型」；
+      · synthesis_stability / synthesis_density / synthesis_altitude /
+        synthesis_sector_step / synthesis_compute_* —— 综合运算参数；
+      · synthesis_extreme_wind_reference / _type（0=平均风速10分钟,1=阵风3秒）/
+        _speed（50年）/ _speed_100 —— 极风参照与回归风速。
     不读文件、不写盘，纯映射——单测直接喂合成 dict 即可。
     """
     summary = summary or {}
@@ -333,6 +388,11 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         return rows, warnings, missing, errors
     site_name = _text(overrides.get("site_name")) or project_name
     synthesis_name = _text(overrides.get("synthesis_name")) or project_name
+    # 综合标准版式（3×Nomapping + 1×Mapping）与元素配置名：生产项目口径。
+    standard_layout = _bool_override(overrides.get("synthesis_layout_standard"), True)
+    nomapping_config = _text(overrides.get("synthesis_nomapping_config")) or "Nomapping"
+    mapping_config = _text(overrides.get("synthesis_mapping_config")) or "Mapping"
+    mapping_label = _text(overrides.get("synthesis_mapping_label")) or "Mapping(1)"
 
     masts = [item for item in (summary.get("masts") or [])
              if _text(item.get("mastName"))]
@@ -706,17 +766,72 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     else:
         nw_x, nw_y, se_x, se_y = _snap_corners(
             nw_x, nw_y, se_x, se_y, _num(overrides.get("mapping_step")), warnings)
-    rows["mapping"] = [{"site": site_name, "nw-x": nw_x, "nw-y": nw_y,
-                        "se-x": se_x, "se-y": se_y}]
+    mapping_row = {"site": site_name, "nw-x": nw_x, "nw-y": nw_y,
+                   "se-x": se_x, "se-y": se_y}
+    if standard_layout:
+        # 绘图元素显式命名（生产金样 Mapping(1)），并挂进 Mapping 配置；配置由前一步
+        # （config sheet）建好，所以这里不需要 --no-link。
+        mapping_row["label"] = mapping_label
+        mapping_row["config-name"] = mapping_config
+    rows["mapping"] = [mapping_row]
 
-    # --- cfd：stability=2，风向由参考塔的实测风向推导 ----------------------
-    # 不能留空：写者的自动风向靠「Climatologies.Name == Elements.Label」同名纽带
+    # --- config：用户自定义元素配置（Nomapping / Mapping） ---------------------
+    # 配置是「元素清单」，不是元素归属：点元素先由 element 步建好，本步再按清单建配置；
+    # 绘图元素由 mapping 步的 --config-name 追加进 Mapping 配置（config 步在 mapping 前）。
+    point_labels = [row["label"] for row in rows["element"]]
+    if standard_layout and point_labels:
+        if len(set(point_labels)) != len(point_labels):
+            errors.append("元素 label 重复，无法生成唯一配置清单: "
+                          + "、".join(point_labels))
+        rows["config"] = [
+            {"site": site_name, "name": nomapping_config,
+             "elements": ",".join(point_labels)},
+            {"site": site_name, "name": mapping_config,
+             "elements": ",".join(point_labels)},
+        ]
+
+    # --- cfd：稳定性 / 风向 / 建模区域参数（可人工覆盖） --------------------
+    # 风向不能留空：写者的自动风向靠「Climatologies.Name == Elements.Label」同名纽带
     # （D4 断点），而本入口按既有规则把气象命名为 <塔>_<轮毂高>_Auto，必然不同名，
-    # 留空会让 CFD 步在真库上 fail-closed（全链 E2E 实测：exit 7）。
+    # 留空会让 CFD 步在真库上 fail-closed（全链 E2E 实测：exit 7）。人工填了就用人工值；
+    # 否则沿用参考塔实测扇区；再否则用 16 风向默认（22.5° 间隔，GUI 默认口径）。
     reference_tim = _text((mast_data.get(reference_mast) or {}).get("tim"))
     reference_dirs = _tim_sector_directions(reference_tim) if reference_tim else None
     cfd_row = {"site": site_name, "stability": 2,
                "climatology": reference_meteo or None}
+    stability_text = _text(overrides.get("cfd_stability"))
+    if stability_text:
+        try:
+            stability_value = int(float(stability_text))
+        except ValueError:
+            stability_value = None
+            errors.append("CFD 热稳定度必须是整数 -1..9：{!r}".format(stability_text))
+        if stability_value is not None:
+            if -1 <= stability_value <= 9:
+                cfd_row["stability"] = stability_value
+            else:
+                errors.append("CFD 热稳定度超出 -1..9：{}".format(stability_value))
+    directions_text = _text(overrides.get("cfd_directions"))
+    if directions_text:
+        parsed_dirs, direction_error = _parse_directions(directions_text)
+        if direction_error:
+            errors.append(direction_error)
+        elif parsed_dirs:
+            cfd_row["directions"] = ",".join(str(value) for value in parsed_dirs)
+            warnings.append("cfd.directions 由「项目参数预览」指定（{} 个风向）"
+                            .format(len(parsed_dirs)))
+    elif reference_dirs:
+        cfd_row["directions"] = ",".join(str(item) for item in reference_dirs)
+        warnings.append(
+            "cfd.directions 由参考塔 {} 的实测风向推导（{} 个非零扇区）；"
+            "climatology={}，其余 CFD 参数沿用模板".format(
+                reference_mast, len(reference_dirs), reference_meteo))
+    else:
+        cfd_row["directions"] = DEFAULT_CFD_DIRECTIONS
+        warnings.append(
+            "cfd.directions 使用默认 16 风向（22.5° 间隔，22…360）：参考塔 {} 的时序文件"
+            "里没有可识别的风向通道；climatology={}".format(
+                reference_mast, reference_meteo))
     cfd_threads = _text(overrides.get("cfd_threads"))
     if cfd_threads:
         try:
@@ -729,80 +844,254 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             cfd_row["threads"] = str(threads_value)
             warnings.append("cfd.threads 由「项目参数预览」指定为 {}（写者 --threads → "
                             "DAS_NumberThreads）".format(threads_value))
-    if reference_dirs:
-        cfd_row["directions"] = ",".join(str(item) for item in reference_dirs)
-        warnings.append(
-            "cfd.directions 由参考塔 {} 的实测风向推导（{} 个非零扇区）；"
-            "climatology={}，其余 CFD 参数沿用模板".format(
-                reference_mast, len(reference_dirs), reference_meteo))
-    else:
-        warnings.append(
-            "cfd.directions 留空：参考塔 {} 的时序文件里没有可识别的风向通道。"
-            "写者的自动风向依赖「气象名 == 塔 label」同名纽带，而本入口按命名规则"
-            "生成 {}，两者不同名 ⇒ CFD 步会在真库上 fail-closed；"
-            "请手工填 directions（16 扇区，如 22,45,...,360）".format(
-                reference_mast, reference_meteo))
+    # 有专用 flag 的 CFD 字段：文本原样落单元格，数值/枚举判据归写者。
+    for override_key, column in (
+            ("cfd_convergence_threshold", "convergence-threshold"),
+            ("cfd_min_h_res", "min-h-res"),
+            ("cfd_min_v_res", "min-v-res"),
+            ("cfd_exp_coef_h", "exp-coef-h"),
+            ("cfd_iterations", "iterations"),
+            ("cfd_convergence_monitoring", "convergence-monitoring"),
+            ("cfd_meso_micro_coupling", "meso-micro-coupling"),
+            ("cfd_turbulence_model", "turbulence-model")):
+        value = _text(overrides.get(override_key))
+        if value:
+            cfd_row[column] = value
+    # 建模区域里没有专用 flag 的参数走 --set（键必须在写者金样快照键集合内）。
+    set_pairs = []
+    for override_key, key in (
+            ("cfd_exp_coef_v", "DAS_ExpansionCoefficient_Vertical"),
+            ("cfd_cells_per_axis", "DAS_DefaultNbCellsPerAxis"),
+            ("cfd_sky_max", "DAS_ZSkyMax")):
+        value = _text(overrides.get(override_key))
+        if value:
+            set_pairs.append("{}={}".format(key, value))
+    extra_set = _text(overrides.get("cfd_set"))
+    if extra_set:
+        for token in re.split(r"[;；]+", extra_set):
+            token = token.strip()
+            if token:
+                set_pairs.append(token)
+    if set_pairs:
+        cfd_row["set"] = ";".join(set_pairs)
     rows["cfd"] = [cfd_row]
 
-    # --- synthesis：首种子 + 每元素映射 -------------------------------------
-    synthesis_row: dict = {"site": site_name, "name": synthesis_name,
-                           "description": "{}（项目文件夹自动生成）".format(project_name),
-                           "seed": True,
-                           "reference-climatology": reference_meteo or None}
-    parallel_core = _text(overrides.get("synthesis_parallel_core"))
-    if parallel_core:
-        try:
-            parallel_value = int(parallel_core)
-        except ValueError:
-            parallel_value = 0
-        if parallel_value <= 0:
-            errors.append("综合并行核数必须是正整数：{!r}".format(parallel_core))
-        else:
-            synthesis_row["parallel-core"] = parallel_value
-            warnings.append("synthesis.parallel-core 由「项目参数预览」指定为 {}"
-                            .format(parallel_value))
+    # --- synthesis：标准版式（3×Nomapping + 1×Mapping）与每元素映射 ----------
+    # 综合的「设置」拆成两路：
+    #   · 写者已有的专用列（stability/density/altitude/sector-step/开关/极风/机型映射）；
+    #   · Wohler 指数（--wohler-exponent）：首个 Nomapping 用 m=1 自建，其余两个克隆
+    #     首个后只改这一列；Mapping 综合自建并同时配绘图/风机两套默认机型。
     turbine_points = [p for p in (points or [])
                       if _text(p.get("category")).upper() != "CFT"
                       and _text(p.get("name"))]
-    if turbine_points:
-        synthesis_row["element-types"] = ";".join(
-            "{}={}".format(_text(p.get("name")), turbine_type) for p in turbine_points)
-        # 模板默认机型名（示例机型）必须清掉：不清就会与 element-types 同时出现
-        synthesis_row["wind-turbine-type"] = None
-        # 写者 --element-type 与 --wind-turbine-type 互斥（同时给两套会 INPUT 拒绝），
-        # 所以这一行只走 element-types，wind-turbine-type 必须留空。
-        warnings.append("synthesis.wind-turbine-type 留空：写者与 element-types 互斥，"
-                        "机型已按元素写入 element-types")
+    drawing_type = _text(overrides.get("synthesis_drawing_type")) or turbine_type
+
+    def _apply_common(row: dict) -> None:
+        """所有综合行共用的可修改项（seed/clone 写者都接受）。"""
+        parallel_core = _text(overrides.get("synthesis_parallel_core"))
+        if parallel_core:
+            try:
+                parallel_value = int(parallel_core)
+            except ValueError:
+                parallel_value = 0
+            if parallel_value <= 0:
+                errors.append("综合并行核数必须是正整数：{!r}".format(parallel_core))
+            else:
+                row["parallel-core"] = parallel_value
+                warnings.append("synthesis.parallel-core 由「项目参数预览」指定为 {}"
+                                .format(parallel_value))
+        stability_override = _text(overrides.get("synthesis_stability"))
+        if stability_override:
+            try:
+                stability_value = int(float(stability_override))
+            except ValueError:
+                errors.append("综合热稳定度必须是整数：{!r}".format(stability_override))
+            else:
+                if stability_value < 0:
+                    errors.append("综合热稳定度必须为非负整数：{}".format(stability_value))
+                else:
+                    row["stability"] = stability_value
+        for override_key, column in (("synthesis_density", "density"),
+                                     ("synthesis_altitude", "altitude"),
+                                     ("synthesis_sector_step", "sector-step")):
+            raw = _text(overrides.get(override_key))
+            if not raw:
+                continue
+            value = _num(raw)
+            if value is None:
+                errors.append("综合 {} 必须是数值：{!r}".format(column, raw))
+            else:
+                row[column] = value
+        for override_key, column in (
+                ("synthesis_compute_profiles", "compute-profiles"),
+                ("synthesis_compute_wake", "compute-wake"),
+                ("synthesis_compute_curtailment", "compute-curtailment"),
+                ("synthesis_compute_temporal", "compute-temporal")):
+            raw = _text(overrides.get(override_key)).lower()
+            if not raw:
+                continue
+            if raw in ("true", "1", "yes", "y", "是"):
+                row[column] = True
+            elif raw in ("false", "0", "no", "n", "否"):
+                row[column] = False
+            else:
+                errors.append("综合 {} 必须是 true/false：{!r}".format(column, raw))
+        for override_key, column in (("synthesis_compute_iec", "compute-iec"),
+                                     ("synthesis_compute_extreme_wind",
+                                      "compute-extreme-wind")):
+            raw = _text(overrides.get(override_key))
+            if not raw:
+                continue
+            try:
+                value = int(float(raw))
+            except ValueError:
+                value = -1
+            if value not in (0, 1):
+                errors.append("综合 {} 只能是 0 或 1：{!r}".format(column, raw))
+            else:
+                row[column] = value
+        # 极风：类型/50 年/100 年回归风速对所有行有效（克隆行也接受）。
+        for override_key, column in (
+                ("synthesis_extreme_wind_speed", "extreme-wind-speed"),
+                ("synthesis_extreme_wind_speed_100", "extreme-wind-speed-100-years")):
+            raw = _text(overrides.get(override_key))
+            if not raw:
+                continue
+            value = _num(raw)
+            if value is None:
+                errors.append("综合 {} 必须是数值：{!r}".format(column, raw))
+            else:
+                row[column] = value
+        extreme_type = _text(overrides.get("synthesis_extreme_wind_type"))
+        if extreme_type:
+            try:
+                type_value = int(float(extreme_type))
+            except ValueError:
+                type_value = -1
+            if type_value not in (0, 1):
+                errors.append("极风类型只能是 0（平均风速 10 分钟）或 1（阵风 3 秒）：{!r}"
+                              .format(extreme_type))
+            else:
+                row["extreme-wind-type"] = type_value
+        # 输入了 50 年回归风速就默认打开极风计算（用户仍可显式覆盖开关）。
+        if row.get("extreme-wind-speed") is not None \
+                and "compute-extreme-wind" not in row:
+            row["compute-extreme-wind"] = 1
+
+    def _apply_seed_mappings(row: dict, seed: bool) -> None:
+        """首种子行：机型/气象/高度/参考塔 + 极风参照对象（写者 seed-only）。"""
+        if turbine_points:
+            row["element-types"] = ";".join(
+                "{}={}".format(_text(p.get("name")), turbine_type)
+                for p in turbine_points)
+            # 模板默认机型名（示例机型）必须清掉：不清就会与 element-types 同时出现。
+            row["wind-turbine-type"] = None
+            warnings.append("synthesis.wind-turbine-type 留空：写者与 element-types 互斥，"
+                            "机型已按元素写入 element-types")
+        else:
+            row["wind-turbine-type"] = turbine_type or None
+        if masts:
+            # 气象按塔：写者只给测风塔建气象行（turbine 元素没有气象映射），
+            # 所以这里只列 CFT；参考塔同时用 reference-element 显式钉住，不靠「省略谁」猜。
+            # element-height 选的是**气象高度**（写者按 ClimatologyHeights 校验），与
+            # weather.height 同源；它不是轮毂高——两者不同时写轮毂高会被写者 LookupError。
+            height_pairs = ["{}={:g}".format(_text(item.get("mastName")),
+                                             mast_measure_heights[_text(item.get("mastName"))])
+                            for item in masts
+                            if _text(item.get("mastName")) in mast_measure_heights]
+            if height_pairs:
+                row["element-height"] = ";".join(height_pairs)
+                # synthesis.height 是「单塔且不给 element-height」时才生效的兜底标量。
+                # 模板里它是 80（示例数值，实际业务必然不同），本入口显式覆盖成参考塔的
+                # 气象高度：这样即便有人删掉 element-height 单元格，也不会让 80 这个
+                # 测试数字静默顶上（写者会按 ClimatologyHeights 校验，80 不在层位表里
+                # 直接 LookupError——错得响，而不是错得安静）。
+                if reference_mast in mast_measure_heights:
+                    row["height"] = mast_measure_heights[reference_mast]
+            row["element-climatology"] = ";".join(
+                "{}={}".format(_text(item.get("mastName")),
+                               _text(item.get("meteoName")) or _text(item.get("mastName")))
+                for item in masts)
+            if reference_mast:
+                row["reference-element"] = reference_mast
+            if len(masts) > 1:
+                warnings.append(
+                    "synthesis.element-climatology 只覆盖测风塔（写者只对测风塔建气象行）；"
+                    "映射表里的「JWD→参考塔」没有对应列可写，风机元素按配置继承参考塔气象")
+        if seed:
+            extreme_reference = _text(overrides.get("synthesis_extreme_wind_reference"))
+            if extreme_reference:
+                row["extreme-wind-reference"] = extreme_reference
+                if not _text(overrides.get("synthesis_extreme_wind_speed")):
+                    warnings.append(
+                        "极风参照测风对象选了 {}，但 50 年回归风速留空——写者仍会写入"
+                        "参照对象；风速请在工作簿里补".format(extreme_reference))
+            else:
+                warnings.append(
+                    "极风参照测风对象留空：写者保持 (NULL, 0) 形状（综合1/3 口径）；"
+                    "业务上一般要选一座测风塔 + 平均风速（10 分钟）再填 50 年回归风速")
+
+    def _make_seed_row(name: str, config: str, purpose: str) -> dict:
+        row: dict = {"site": site_name, "name": name,
+                     "description": "{}（项目文件夹自动生成；{}）".format(
+                         project_name, purpose),
+                     "seed": True, "configuration": config,
+                     "reference-climatology": reference_meteo or None}
+        _apply_common(row)
+        _apply_seed_mappings(row, seed=True)
+        return row
+
+    if not standard_layout:
+        # 兼容旧行为：单张首种子，不建元素配置、不改 Wohler。
+        synthesis_row = _make_seed_row(synthesis_name, "CaseElementConfiguration",
+                                       "单综合")
+        rows["synthesis"] = [synthesis_row]
     else:
-        synthesis_row["wind-turbine-type"] = turbine_type or None
-    if masts:
-        # 气象按塔：写者只给测风塔建气象行（turbine 元素没有气象映射），
-        # 所以这里只列 CFT；参考塔同时用 reference-element 显式钉住，不靠「省略谁」猜。
-        # element-height 选的是**气象高度**（写者按 ClimatologyHeights 校验），与
-        # weather.height 同源；它不是轮毂高——两者不同时写轮毂高会被写者 LookupError。
-        height_pairs = ["{}={:g}".format(_text(item.get("mastName")),
-                                         mast_measure_heights[_text(item.get("mastName"))])
-                        for item in masts
-                        if _text(item.get("mastName")) in mast_measure_heights]
-        if height_pairs:
-            synthesis_row["element-height"] = ";".join(height_pairs)
-            # synthesis.height 是「单塔且不给 element-height」时才生效的兜底标量。
-            # 模板里它是 80（示例数值，实际业务必然不同），本入口显式覆盖成参考塔的
-            # 气象高度：这样即便有人删掉 element-height 单元格，也不会让 80 这个
-            # 测试数字静默顶上（写者会按 ClimatologyHeights 校验，80 不在层位表里
-            # 直接 LookupError——错得响，而不是错得安静）。
-            if reference_mast in mast_measure_heights:
-                synthesis_row["height"] = mast_measure_heights[reference_mast]
-        synthesis_row["element-climatology"] = ";".join(
-            "{}={}".format(_text(item.get("mastName")),
-                           _text(item.get("meteoName")) or _text(item.get("mastName")))
-            for item in masts)
-        if reference_mast:
-            synthesis_row["reference-element"] = reference_mast
-        if len(masts) > 1:
-            warnings.append("synthesis.element-climatology 只覆盖测风塔（写者只对测风塔建气象行）；"
-                            "映射表里的「JWD→参考塔」没有对应列可写，风机元素按配置继承参考塔气象")
-    rows["synthesis"] = [synthesis_row]
+        wohler_raw = _text(overrides.get("synthesis_wohler_list")) or "1,4,10"
+        wohler_values: list = []
+        for part in re.split(r"[,，;；\s]+", wohler_raw):
+            if not part:
+                continue
+            value = _num(part)
+            if value is None or value <= 0:
+                errors.append("综合 Wohler 指数必须是正数：{!r}".format(part))
+            else:
+                wohler_values.append(value)
+        if len(wohler_values) < 3:
+            errors.append(
+                "综合标准版式需要 3 个 Nomapping Wohler 指数（默认 1,4,10），"
+                "当前只解析出 {} 个：{!r}".format(len(wohler_values), wohler_raw))
+            wohler_values = (wohler_values + [1.0, 4.0, 10.0])[:3]
+        else:
+            wohler_values = wohler_values[:3]
+        names = [synthesis_name] + [
+            "{}-m{:g}".format(synthesis_name, value) for value in wohler_values[1:]]
+        mapping_name = "{}-Mapping".format(synthesis_name)
+        if len(set(names + [mapping_name])) != 4:
+            errors.append("综合名称重复（Wohler 指数不能相同）：" + "、".join(names))
+        mapping_wohler = _num(_text(overrides.get("synthesis_mapping_wohler")) or "1")
+        if mapping_wohler is None or mapping_wohler <= 0:
+            errors.append("Mapping 综合的 Wohler 指数必须是正数")
+            mapping_wohler = 1.0
+        nomapping_seed = _make_seed_row(names[0], nomapping_config, "Nomapping m=1")
+        nomapping_seed["wohler-exponent"] = wohler_values[0]
+        # Nomapping 配置没有绘图元素：绘图计算开关必须显式 0（否则写者 PRECONDITION）。
+        nomapping_seed["wake-mapping-computation"] = 0
+        rows["synthesis"] = [nomapping_seed]
+        for index, wohler in enumerate(wohler_values[1:], start=1):
+            clone_row: dict = {"site": site_name, "name": names[index],
+                               "description": "{}（克隆 {}，只改 Wohler 指数）".format(
+                                   project_name, names[0]),
+                               "clone-from": names[0], "wohler-exponent": wohler}
+            _apply_common(clone_row)
+            rows["synthesis"].append(clone_row)
+        mapping_seed = _make_seed_row(mapping_name, mapping_config, "Mapping")
+        mapping_seed["wohler-exponent"] = mapping_wohler
+        # 绘图计算开关=1：配置里有绘图元素（mapping 步挂进来的），可算绘图尾流。
+        mapping_seed["wake-mapping-computation"] = 1
+        if drawing_type:
+            mapping_seed["mapping-types"] = "{}={}".format(mapping_label, drawing_type)
+        rows["synthesis"].append(mapping_seed)
 
     return rows, warnings, missing, errors
 
@@ -1092,7 +1381,9 @@ def build_workbook(work_dir: str, out_xlsx: Path, *, template: Optional[Path] = 
     overrides 支持：
       · site_name / synthesis_name —— Launcher 的「站点名 / 综合名覆盖」；
       · terrain_selections / roughness_selections —— 资料库扫描/选择结果；
-      · mapping_step —— 绘图步长（缺省从模板 mapping 行读）；角点跨度按它取整。
+      · mapping_step —— 绘图步长（缺省从模板 mapping 行读）；角点跨度按它取整；
+      · 其余键与 `build_rows` 的文档一致（CFD 细节 / 综合标准版式 / 极风），
+        空值表示「不覆盖」，由生成器与写者按各自默认口径兜底。
     """
     result = FillResult()
     work = _text(work_dir)
