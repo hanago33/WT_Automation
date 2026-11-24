@@ -368,6 +368,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         —— 与 config sheet / mapping sheet 联动的配置名与绘图元素 label；
       · synthesis_wohler_list（默认 "1,4,10"）/ synthesis_mapping_wohler —— Wohler 指数；
       · synthesis_drawing_type —— Mapping 综合「绘图上的默认风机类型」；
+      · synthesis_wt_type_version —— seed 的机型版本（WTTypeVersion Name/Id，可空）；
       · synthesis_stability / synthesis_density / synthesis_altitude /
         synthesis_sector_step / synthesis_compute_* —— 综合运算参数；
       · synthesis_extreme_wind_reference / _type（0=平均风速10分钟,1=阵风3秒）/
@@ -393,6 +394,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     nomapping_config = _text(overrides.get("synthesis_nomapping_config")) or "Nomapping"
     mapping_config = _text(overrides.get("synthesis_mapping_config")) or "Mapping"
     mapping_label = _text(overrides.get("synthesis_mapping_label")) or "Mapping(1)"
+    wt_type_version = _text(overrides.get("synthesis_wt_type_version"))
 
     masts = [item for item in (summary.get("masts") or [])
              if _text(item.get("mastName"))]
@@ -980,6 +982,8 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
 
     def _apply_seed_mappings(row: dict, seed: bool) -> None:
         """首种子行：机型/气象/高度/参考塔 + 极风参照对象（写者 seed-only）。"""
+        if wt_type_version:
+            row["wt-type-version"] = wt_type_version
         if turbine_points:
             row["element-types"] = ";".join(
                 "{}={}".format(_text(p.get("name")), turbine_type)

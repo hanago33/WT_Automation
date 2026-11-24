@@ -528,14 +528,18 @@ SYNTHESIS_COLUMNS = {
     "wohler-exponent": _col(
         "float", note="风机元素机型快照的 Wohler 指数（正数；seed/clone 都有效）。"
                       "生产口径：综合1=m1 自建，综合2/3 克隆后分别改成 4/10"),
+    # 2026-11-24（W14）：显式选择 seed 的 WRAWTType.Version。克隆行的版本来自克隆源，
+    # 填了会被写者拒；留空保持 Name TOP1，多版本时写者 warning。
+    "wt-type-version": _col(
+        "str", note="seed 的机型版本（dbo.WTTypeVersion.Name 或 Id）；仅 --seed 有效。"
+                    "留空=按 Name TOP1（多版本时告警）；clone 行不可填（版本来自克隆源）"),
 }
 
-# 这 6 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
-# tests/test_chain_integrity.py 按它豁免样例表头对齐——样例 xlsx 保留原形状，不含这
-# 6 列；P1-5/P1-4 的 4 列不是 seed-only，样例表头照常带齐（值留空）。
+# 这 7 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
+# P1-5/P1-4 的 4 列不是 seed-only，样例表头照常带齐（值留空）。
 SEED_ONLY_MAPPING_COLUMNS = ("element-types", "element-climatology", "element-height",
                              "element-use-turbulence", "temporal-elements",
-                             "mapping-types")
+                             "mapping-types", "wt-type-version")
 
 # curtailment（2026-11-10 接入）：一行=一条限功率规则。列名照抄 --curtailment-json
 # 的 payload 键（analysis/bind_elements/rules[].*），condition 子对象的四个键平铺成
@@ -1987,7 +1991,7 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             errors.append("{} 非 seed 行必须给 clone-from（克隆通道）".format(where))
         if not row.get("seed"):
             # 结构性判据（2026-11-13 P2-2，owner 是编排器持有的 seed 列）：克隆行填了
-            # 6 个 seed-only 映射列之一时写者必 INPUT 拒，这里提前到 validate 阶段报行号。
+            # 7 个 seed-only 映射列之一时写者必 INPUT 拒，这里提前到 validate 阶段报行号。
             # 只判「列归属」，不复制写者的重复/存在性/高度校验。错误语义沿用
             # mup_folder_scan 的 INVALID_METADATA（值存在但对该行种属无效），
             # 不是 MISSING_METADATA（那指必填值缺失）。
@@ -2651,6 +2655,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "computation-id-from", row.get("computation-id-from"))
             _flag(argv, "extreme-wind-reference", row.get("extreme-wind-reference"))
             _flag(argv, "wind-turbine-type", row.get("wind-turbine-type"))
+            _flag(argv, "wt-type-version", row.get("wt-type-version"))
             _flag_bool(argv, "clear-extreme-wind-reference", row.get("clear-extreme-wind-reference"))
             # 2026-11-16：结果文件门禁逃生口（列名=flag 名；false/空都不传）。
             _flag_bool(argv, "allow-no-cfd-result", row.get("allow-no-cfd-result"))

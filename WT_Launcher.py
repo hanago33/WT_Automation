@@ -5299,6 +5299,7 @@ class LauncherApp:
             ("synthesisWohlerList", "synthesis_wohler_list"),
             ("synthesisMappingWohler", "synthesis_mapping_wohler"),
             ("synthesisDrawingType", "synthesis_drawing_type"),
+            ("synthesisWtTypeVersion", "synthesis_wt_type_version"),
             ("synthesisStability", "synthesis_stability"),
             ("synthesisDensity", "synthesis_density"),
             ("synthesisAltitude", "synthesis_altitude"),
@@ -6389,6 +6390,9 @@ class LauncherApp:
                "1", "Mapping 综合自建，默认 m=1")
         _field(syn_tab, "synthesisDrawingType", "绘图上的默认风机类型", "entry", "",
                "Mapping 综合的绘图机型；留空 = 与风机元素相同")
+        _field(syn_tab, "synthesisWtTypeVersion", "机型版本", "entry", "",
+               "可选：WTTypeVersion Name/Id；仅首种子有效。留空=按 Name TOP1，"
+               "多版本时告警；克隆行不可填（版本来自克隆源）")
         _field(syn_tab, "synthesisStability", "综合热稳定度", "entry", "",
                "留空 = 写者默认")
         _field(syn_tab, "synthesisDensity", "参考空气密度", "entry", "",
@@ -12629,7 +12633,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                         "synthesis_layout_standard", "synthesis_nomapping_config",
                         "synthesis_mapping_config", "synthesis_mapping_label",
                         "synthesis_wohler_list", "synthesis_mapping_wohler",
-                        "synthesis_drawing_type", "synthesis_stability",
+                        "synthesis_drawing_type", "synthesis_wt_type_version",
+                        "synthesis_stability",
                         "synthesis_density", "synthesis_altitude",
                         "synthesis_sector_step", "synthesis_compute_profiles",
                         "synthesis_compute_wake", "synthesis_compute_curtailment",

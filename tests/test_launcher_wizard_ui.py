@@ -364,6 +364,7 @@ class WizardPanelHarness(unittest.TestCase):
             "synthesisMappingLabel": "Mapping(1)",
             "synthesisWohlerList": "1,4,10",
             "synthesisMappingWohler": "1",
+            "synthesisWtTypeVersion": "华润-0.429",
             "synthesisExtremeWindReference": "M1",
             "synthesisExtremeWindType": "0",
             "synthesisExtremeWindSpeed": "37.5",
@@ -380,6 +381,7 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(overrides["synthesis_mapping_label"], "Mapping(1)")
         self.assertEqual(overrides["synthesis_wohler_list"], "1,4,10")
         self.assertEqual(overrides["synthesis_mapping_wohler"], "1")
+        self.assertEqual(overrides["synthesis_wt_type_version"], "华润-0.429")
         self.assertEqual(overrides["synthesis_extreme_wind_reference"], "M1")
         self.assertEqual(overrides["synthesis_extreme_wind_type"], "0")
         self.assertEqual(overrides["synthesis_extreme_wind_speed"], "37.5")
@@ -912,6 +914,47 @@ class LibrarySelectionHelperTests(unittest.TestCase):
         merged = WT_Launcher._merge_local_paths(
             [r"D:\a\1.tif"], [r"D:\a\1.tif", r"D:\a\2.tif"])
         self.assertEqual(merged, [r"D:\a\1.tif", r"D:\a\2.tif"])
+
+    def test_excel_chain_worker_forwards_synthesis_wt_type_version(self):
+        """W14：「详细设置 → 综合设置 → 机型版本」必须原样进 build_workbook overrides。"""
+        import mup_excel_build
+        import mup_project_excel_fill
+
+        captured = {}
+
+        class _FakeResult:
+            ok = True
+            warnings = []
+            missing = []
+            errors = []
+            workbook_path = "fake.xlsx"
+            rows = {}
+
+        def _fake_build_workbook(work_dir, out_xlsx, template=None, overrides=None):
+            captured["overrides"] = overrides
+            return _FakeResult()
+
+        app = object.__new__(WT_Launcher.LauncherApp)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        params = {
+            "work_dir": tmp, "mode": "build", "template": "",
+            "xlsx": os.path.join(tmp, "out.xlsx"),
+            "db": "MUPLocalDb_demo_verify", "out_dir": os.path.join(tmp, "out"),
+            "vault_root": "", "site_name": "S", "synthesis_name": "",
+            "skip_synthesis": False, "apply": False,
+            "synthesis_wt_type_version": "华润-0.429",
+        }
+        with patch.object(mup_project_excel_fill, "build_workbook",
+                          _fake_build_workbook), \
+                patch.object(mup_excel_build, "run_chain", return_value={
+                    "ok": True, "warnings": [], "steps": [], "errors": [],
+                    "stopped": None, "rollback_summary": None}):
+            code, _manifest = app._excel_chain_worker(
+                params, lambda *args, **kwargs: None)
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["overrides"]["synthesis_wt_type_version"],
+                         "华润-0.429")
 
     def test_validate_selection_rows_ok(self):
         errors, warnings = WT_Launcher._validate_selection_rows(

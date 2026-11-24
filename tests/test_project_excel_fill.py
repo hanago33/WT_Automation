@@ -601,6 +601,41 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         self.assertTrue(any("Wohler" in error for error in errors), errors)
 
 
+class TestSynthesisWtTypeVersionOverride(unittest.TestCase):
+    """W14：总控台「机型版本」→ 综合 seed 行的 wt-type-version 列。"""
+
+    def test_standard_layout_writes_version_on_both_seed_rows_only(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"synthesis_wt_type_version": "华润-0.429"})
+        self.assertEqual(errors, [])
+        seed, clone4, clone10, mapping = rows["synthesis"]
+        self.assertEqual(seed["wt-type-version"], "华润-0.429")
+        self.assertEqual(mapping["wt-type-version"], "华润-0.429")
+        # 克隆行的版本来自克隆源：不写该列（写了会被写者/编排器拒）
+        for row in (clone4, clone10):
+            self.assertNotIn("wt-type-version", row)
+
+    def test_empty_override_writes_no_column(self):
+        rows, _warnings, _missing, errors = fill.build_rows(_summary(), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        for row in rows["synthesis"]:
+            self.assertNotIn("wt-type-version", row)
+        rows, _warnings, _missing, _errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"synthesis_wt_type_version": "   "})
+        for row in rows["synthesis"]:
+            self.assertNotIn("wt-type-version", row)
+
+    def test_nonstandard_single_seed_row_carries_version(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"synthesis_layout_standard": "false",
+             "synthesis_wt_type_version": "Cp0.429"})
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows["synthesis"]), 1)
+        self.assertEqual(rows["synthesis"][0]["wt-type-version"], "Cp0.429")
+
+
 class TestCfdDetailOverrides(unittest.TestCase):
     """CFD 业务细节：风向 / 热稳定度 / 建模区域参数。"""
 
