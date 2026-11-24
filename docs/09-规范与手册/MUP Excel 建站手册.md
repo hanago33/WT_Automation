@@ -1269,6 +1269,9 @@ name/x/y/轮毂高，**项目没有机位点海拔来源**；测风塔取 `CFT�
 零综合首种子要走 PCM 键源时，必须在工作簿里补齐**全站** mast/turbine 的
 地面高程并把 `pcm` 置 true（只有部分元素声明凑不出完整键源，
 `_downgrade_seed_pcm_blocking` 会保持 blocking）。
+Case 里已有旧综合、但旧综合未覆盖新加的风机/测风塔时，seed 会**按元素回退 PCM**
+（PCM 是 ComputationId 权威母体）；PCM 也缺才 blocking，并点名缺键元素、提示
+`mup_element_import --pcm`（见《综合写者三态与多塔》§3.2.2）。
 
 ### 其他坑
 

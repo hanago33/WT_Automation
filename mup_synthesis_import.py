@@ -1973,7 +1973,11 @@ class WritePlan:
     mode: str = "clone"
     key_source_name: str = ""     # ComputationId 键映射来源综合（只读键，不读参数/快照）
     key_source_id: str = ""
+    # 写后校验用的冻结键映射。零综合时 = PCM 全量；混合来源时 = 借键 + PCM 回退后的
+    # 完整期望值（见 build_plan 键映射段）。空 = 按 key_source_id 做 SQL 集合比较。
     pcm_key_map: dict = field(default_factory=dict)
+    # 键源综合未覆盖、由 Elements.PersistentComputationModel 回退补键的元素标签（可审计）。
+    pcm_fallback_elements: list = field(default_factory=list)
     surface_zone_ids: list = field(default_factory=list)
     surface_count: int = 0
     wt_type_id: str = ""
@@ -3654,6 +3658,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     analyses = _analyses_of_case(db, case_id)
     key_map: dict[str, list[str]] = {}
     pcm_key_map: dict[str, list[int]] = {}
+    pcm_fallback_elements: list[str] = []
     if not analyses:
         needed = [e["element_id"] for e in elements
                   if e["discriminator"] != "MTDElementMapping"]
@@ -3717,10 +3722,53 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         missing = [e for e in elements
                    if e["discriminator"] != "MTDElementMapping" and not key_map.get(e["element_id"])]
         if missing:
-            labels = ", ".join(e["label"] for e in missing[:10]) + (" …" if len(missing) > 10 else "")
+            # 2026-11-24：既有综合只快照它创建时的元素；常见「先有 1 个旧综合，后来
+            # 加风机/测风塔」——新元素在键源里没有 CPM 行。PCM 是 ComputationId 的
+            # 权威母体（零综合分支同源），因此只对缺失元素回退 PCM；PCM 也缺才
+            # fail-closed。借键 + PCM 混用时，最终键集合必须全库唯一。
+            src_name = key_src["name"]
+            need_ids = [e["element_id"] for e in missing]
+            try:
+                pcm_keys = mup_pcm.read_key_map(db, need_ids)
+            except mup_pcm.PcmError as exc:
+                labels = ", ".join(e["label"] for e in missing[:10]) + (
+                    " …" if len(missing) > 10 else "")
+                raise PreconditionError(
+                    f"键映射源 {src_name} 未覆盖 {len(missing)} 个元素（{labels}），"
+                    "且回退读取 Elements.PersistentComputationModel 失败（fail-closed）: "
+                    f"{exc}；先运行 mup_element_import --pcm --ground-elevation "
+                    "<label>=<地面高程> 补写 PCM，或在 MUP GUI 中观测/生成计算模型，或"
+                    "用 --computation-id-from 指定覆盖更全的既有综合；未写库")
+            still = [e for e in missing if not pcm_keys.get(e["element_id"])]
+            if still:
+                labels = ", ".join(e["label"] for e in still[:10]) + (
+                    " …" if len(still) > 10 else "")
+                raise PreconditionError(
+                    f"键映射源 {src_name} 未覆盖 {len(missing)} 个元素，且其中 "
+                    f"{len(still)} 个在 Elements.PersistentComputationModel 里也没有键"
+                    f"（{labels}）：先运行 mup_element_import --pcm --ground-elevation "
+                    "<label>=<地面高程> 补写 PCM，或在 MUP GUI 中观测/生成计算模型，或"
+                    "用 --computation-id-from 指定覆盖更全的既有综合；"
+                    "本接口不分配新键、未写库")
+            for element in missing:
+                eid = element["element_id"]
+                key_map[eid] = [str(cid) for cid in pcm_keys[eid]]
+            # 冻结完整期望键映射：写后校验逐对比较（不再看键源综合的 SQL 集合）。
+            pcm_key_map = {eid: [int(cid) for cid in ids]
+                           for eid, ids in key_map.items()}
+            pcm_fallback_elements = [e["label"] for e in missing]
+            key_src["name"] = src_name + " + PCM({} 元素)".format(len(missing))
+            warnings.append({"message":
+                             f"键映射源 {src_name} 未覆盖 {len(missing)} 个元素"
+                             f"（{', '.join(pcm_fallback_elements[:10])}"
+                             f"{' …' if len(pcm_fallback_elements) > 10 else ''}）；"
+                             "这些元素的 ComputationId 已从 "
+                             "Elements.PersistentComputationModel（PCM）回退补齐"})
+        all_keys = [cid for ids in key_map.values() for cid in ids]
+        if len(all_keys) != len(set(all_keys)):
             raise PreconditionError(
-                f"键映射源 {key_src['name']} 未覆盖 {len(missing)} 个元素（{labels}）："
-                "同一物理元素必须有 ComputationId 键；请换 --computation-id-from（未写库）")
+                "目标元素的 ComputationId 键存在重复（借键 + PCM 混合后必须全库唯一）；"
+                "请修复键源/PCM 后重试（fail-closed，未写库）")
 
     # 4) 测风塔气象：一塔一气象（用户口径）。参考塔的气象来自 --reference-climatology；
     #    其余塔必须用 --element-climatology 显式指定（气象名可能很长、包含元素名，但不猜）。
@@ -4409,7 +4457,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         },
         sql=sql, rollback_sql=rollback_sql,
         mode="seed", key_source_name=key_src["name"], key_source_id=key_src["id"],
-        pcm_key_map=pcm_key_map,
+        pcm_key_map=pcm_key_map, pcm_fallback_elements=list(pcm_fallback_elements),
         surface_zone_ids=list(surface_ids), surface_count=len(surface_ids),
         wt_type_id=wt_type_ids["element:" + wts[0]["id"]],
         wt_type_count=len(snapshot_slots),
@@ -5296,13 +5344,15 @@ def _build_parser() -> argparse.ArgumentParser:
     # --seed：首种子表单直建（不克隆）
     p.add_argument("--seed", action="store_true",
                    help="表单直建（首种子）：参数取 dbo.Parameters 默认键 + 表单旗，"
-                        "有既有综合时借键；零综合时读取 Elements.PersistentComputationModel（不克隆）")
+                        "有既有综合时借键（键源未覆盖的元素回退 Elements.PersistentComputationModel）；"
+                        "零综合时全部读 PCM（不克隆）")
     p.add_argument("--reference-climatology",
                    help="--seed 必填：气象参考名（dbo.Climatologies.Name，如 testMESO）")
     p.add_argument("--reference-element",
                    help="--seed 可选：气象参考塔元素名/Id（配置多塔时指定；缺省沿用键映射源的参考塔）")
     p.add_argument("--computation-id-from",
-                   help="--seed 可选：键映射来源综合（名称/序号/Id；缺省取元素覆盖最全的）")
+                   help="--seed 可选：键映射来源综合（名称/序号/Id；缺省取元素覆盖最全的）；"
+                        "键源未覆盖的元素回退 Elements.PersistentComputationModel")
     p.add_argument("--large-park-z0", type=float, default=DEFAULT_LARGE_PARK_Z0,
                    help=f"--seed 大型风电场 Z0（默认 {DEFAULT_LARGE_PARK_Z0}，双金样观测）")
     p.add_argument("--extreme-wind-reference",
