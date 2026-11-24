@@ -824,13 +824,94 @@ class TestSeedFailClosed(unittest.TestCase):
         self.assertTrue(res.ok, res.message)
         self.assertEqual(res.data["plan_obj"].key_source_name, "综合1")
         self.assertEqual(res.data["plan_obj"].pcm_key_map, {})
+        self.assertEqual(res.data["plan_obj"].pcm_fallback_elements, [])
 
-    def test_missing_key_for_element_is_precondition(self):
-        rows = [r for r in _key_rows() if r[0] != "EL-W2"]
-        res, _ = build(rules={"CONVERT(varchar(20), c.ComputationId)": rows})
+    def _partial_key_rows(self):
+        """键源只覆盖 M1/W1（模拟「旧综合创建后又加了 W2」）。"""
+        return [r for r in _key_rows() if r[0] != "EL-W2"]
+
+    def test_missing_key_falls_back_to_pcm(self):
+        """键源未覆盖的新元素按元素回退 PCM（PCM 是 ComputationId 权威母体）。"""
+        fallback = {"EL-W2": [300 + i for i in range(11)]}
+        with mock.patch.object(si.mup_pcm, "read_key_map",
+                               return_value=fallback) as read_pcm:
+            res, _ = build(rules={"CONVERT(varchar(20), c.ComputationId)":
+                                  self._partial_key_rows()})
+        self.assertTrue(res.ok, res.message)
+        read_pcm.assert_called_once()
+        self.assertEqual(read_pcm.call_args[0][1], ["EL-W2"])
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.pcm_fallback_elements, ["W2"])
+        self.assertEqual(plan.key_source_name, "综合1 + PCM(1 元素)")
+        self.assertEqual(sorted(plan.pcm_key_map),
+                         ["EL-M1", "EL-W1", "EL-W2"],
+                         "冻结映射必须是借键 + PCM 的完整期望值")
+        self.assertEqual(plan.pcm_key_map["EL-W2"], fallback["EL-W2"])
+        rows = insert_of(plan.sql, "WRAAnalysisComputationPointConfidenceMethod")
+        got = sorted(int(r["ComputationId"]) for r in rows
+                     if r["WRAAnalysisElement_Id"] != "NULL")
+        expected = sorted(sum(([int(v) for v in TURBINE_KEYS],
+                               [int(v) for v in fallback["EL-W2"]],
+                               [int(MAST_KEY)]), []))
+        self.assertEqual(got, expected)
+        self.assertTrue(any("PCM" in w["message"] and "未覆盖" in w["message"]
+                            for w in res.data["warnings"]), res.data["warnings"])
+
+    def test_missing_key_without_pcm_key_is_precondition(self):
+        """键源和 PCM 都没有键 → fail-closed，并指出两种修复路径。"""
+        with mock.patch.object(si.mup_pcm, "read_key_map", return_value={}):
+            res, _ = build(rules={"CONVERT(varchar(20), c.ComputationId)":
+                                  self._partial_key_rows()})
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
         self.assertIn("W2", res.message)
+        self.assertIn("PersistentComputationModel", res.message)
+        self.assertIn("mup_element_import --pcm", res.message)
+        self.assertIn("未写库", res.message)
+
+    def test_missing_key_pcm_read_failure_is_precondition(self):
+        with mock.patch.object(si.mup_pcm, "read_key_map",
+                               side_effect=si.mup_pcm.PcmError("PCM read failed")):
+            res, _ = build(rules={"CONVERT(varchar(20), c.ComputationId)":
+                                  self._partial_key_rows()})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("PCM read failed", res.message)
+        self.assertIn("未写库", res.message)
+
+    def test_mixed_key_sources_with_duplicate_id_is_precondition(self):
+        """借键 + PCM 混用后 ComputationId 必须全库唯一。"""
+        duplicated = {"EL-W2": [int(TURBINE_KEYS[0])] + [300 + i for i in range(10)]}
+        with mock.patch.object(si.mup_pcm, "read_key_map", return_value=duplicated):
+            res, _ = build(rules={"CONVERT(varchar(20), c.ComputationId)":
+                                  self._partial_key_rows()})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("重复", res.message)
+        self.assertIn("未写库", res.message)
+
+    def test_mixed_key_sources_verify_uses_frozen_map(self):
+        """混合来源的写后校验按冻结的完整键映射逐对比较。"""
+        fallback = {"EL-W2": [300 + i for i in range(11)]}
+        with mock.patch.object(si.mup_pcm, "read_key_map", return_value=fallback):
+            res, _ = build(rules={"CONVERT(varchar(20), c.ComputationId)":
+                                  self._partial_key_rows()})
+        plan = res.data["plan_obj"]
+        rows = [[eid, str(cid)] for eid, ids in plan.pcm_key_map.items() for cid in ids]
+
+        def fake_rows(_db, sql, timeout=600):
+            if "SELECT e.Element_Id, CONVERT(varchar(20), c.ComputationId)" in sql:
+                return rows
+            if "CONVERT(nvarchar(64), e.WindTurbineType_Id)" in sql:
+                return [[eid, sid] for eid, sid in plan.mapping_type_map.items()]
+            if "SELECT CFD_Id FROM dbo.WRAAnalysis_ExtremeWindIgnoredDirections WHERE" in sql:
+                return []
+            return [[str(sum(len(v) for v in plan.pcm_key_map.values())), "1"]]
+
+        with mock.patch.object(si, "_rows", side_effect=fake_rows):
+            verified = si._verify_seed(DB_OK, plan)
+        self.assertTrue(verified.data["checks"]["cpm_keys_match_source"],
+                        verified.message)
 
     def test_unknown_computation_id_from_is_input(self):
         res, _ = build(seed_spec(computation_id_from="综合99"))
