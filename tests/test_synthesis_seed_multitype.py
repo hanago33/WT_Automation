@@ -68,9 +68,10 @@ class MultiTypeSeedDb(FakeSeedDb):
                 or "SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id=" in s):
             self.calls.append(s)
             return [["1"]]
-        if "SELECT TOP 1 Name FROM dbo.WTTypeVersion" in s:
+        if "SELECT Name, Id FROM dbo.WTTypeVersion" in s:
             self.calls.append(s)
-            return [[WT_NAMES[_last_id_token(s)] + "-v1"]]
+            wt_id = _last_id_token(s)
+            return [[WT_NAMES[wt_id] + "-v1", wt_id + "-VER"]]
         return super().__call__(db, sql, timeout=timeout)
 
 
@@ -139,6 +140,15 @@ def _unlit(literal: str) -> str:
     text = literal.strip()
     assert text.startswith("N'") and text.endswith("'"), text
     return text[2:-1].replace("''", "'")
+
+
+def _decode_version(literal: str) -> str:
+    """WRAWTType.Version 走定宽 hex 通道（CONVERT(nvarchar(max), 0x..)）。"""
+    text = literal.strip()
+    if text.startswith("N'"):
+        return _unlit(text)
+    hexed = text.split("0x", 1)[1].split(")", 1)[0]
+    return bytes.fromhex(hexed).decode("utf-16-le")
 
 
 class TestElementTypeValidation(unittest.TestCase):
@@ -439,6 +449,77 @@ class TestMultiTypeSeedPlan(unittest.TestCase):
         self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
         self.assertIn("没有绘图元素", result.message)
         self.assertIn("--wake-mapping-computation 0", result.message)
+
+
+class TestVersionSelectorAcrossLibraries(unittest.TestCase):
+    """--wt-type-version 对每个机型库分别校验（元素机型 + 仅绘图机型）。"""
+
+    def _spec(self, **kw):
+        return si.SynthesisSpec(site="DEMO", seed=True,
+                                reference_climatology="testMESO", **kw)
+
+    def test_version_checked_for_every_element_library(self):
+        # 只有 WTG-B 有目标版本：WTG-A 缺版本必须 fail-closed，不得静默回退。
+        spec = self._spec(element_type=["W1=WTG-A", "W2=WTG-B"],
+                          mapping_type=["Mapping(1)=WTG-A"],
+                          wt_type_version="v-special")
+        with MultiTypeSeedDb() as fake:
+            result = si.build_plan(spec, DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("WTG-A", result.message)
+        self.assertIn("v-special", result.message)
+
+    def test_version_validated_for_drawing_only_library(self):
+        """绘图默认机型只出现在 --mapping-type（不在风机元素里）也要校验版本。"""
+        class _DrawingMissing(MultiTypeSeedDb):
+            """WTG-A 有目标版本；WTG-B 只有别的版本 -> 绘图侧必须报错。"""
+
+            def __call__(self, db, sql, timeout=600):
+                s = " ".join(sql.split())
+                if "SELECT Name, Id FROM dbo.WTTypeVersion" in s:
+                    self.calls.append(s)
+                    wt_id = _last_id_token(s)
+                    name = "v-special" if wt_id == WT_A else "v-other"
+                    return [[name, wt_id + "-VER"]]
+                return super().__call__(db, sql, timeout=timeout)
+
+        spec = self._spec(element_type=["W1=WTG-A", "W2=WTG-A"],
+                          mapping_type=["Mapping(1)=WTG-B"],
+                          wt_type_version="v-special")
+        with _DrawingMissing() as fake:
+            result = si.build_plan(spec, DB_OK)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("WTG-B", result.message)
+        self.assertIn("v-other", result.message)
+        # 绘图机型确实被解析过（请求到达了它的 WTTypeVersion 查询）
+        self.assertTrue(any(WT_B in c for c in fake.calls
+                            if "WTTypeVersion" in c))
+
+    def test_explicit_version_applied_to_every_snapshot(self):
+        # 两个机型都提供 v-special -> 元素 2 + 绘图 1 = 3 套快照都用它
+        class _AllSpecial(MultiTypeSeedDb):
+            def __call__(self, db, sql, timeout=600):
+                s = " ".join(sql.split())
+                if "SELECT Name, Id FROM dbo.WTTypeVersion" in s:
+                    self.calls.append(s)
+                    wt_id = _last_id_token(s)
+                    return [["v-special", wt_id + "-SPECIAL"]]
+                return super().__call__(db, sql, timeout=timeout)
+
+        spec = self._spec(element_type=["W1=WTG-A", "W2=WTG-B"],
+                          mapping_type=["Mapping(1)=WTG-A"],
+                          wt_type_version="v-special")
+        with _AllSpecial():
+            result = si.build_plan(spec, DB_OK)
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        versions = [_decode_version(r["Version"])
+                    for r in _inserts(plan.sql, "WRAWTType")]
+        self.assertEqual(versions, ["v-special"] * 3)
+        self.assertEqual({v["source"] for v in plan.wt_type_versions}, {"explicit"})
+        self.assertEqual(len(plan.wt_type_versions), 2)   # 按机型库去重
 
 
 class TestMultiTypeSeedVerify(unittest.TestCase):

@@ -336,12 +336,48 @@ def test_mapping_types_declared_seed_only_and_appended_last():
     """列名=复数（写者 flag 单数）、仅 seed 生效、「新列只追加不回退」= 末段。
 
     2026-11-24 综合细节波在其后追加了 wohler-exponent（seed/clone 都生效），
-    所以 mapping-types 不再是绝对末列，但两者都在表尾、谁也没被插回前面。
+    W14 又追加了 wt-type-version（seed-only），三列都在表尾、谁也没被插回前面。
     """
     assert eb.SYNTHESIS_COLUMNS["mapping-types"]["type"] == "str"
     assert "mapping-types" in eb.SEED_ONLY_MAPPING_COLUMNS
-    assert list(eb.SYNTHESIS_COLUMNS)[-2:] == ["mapping-types", "wohler-exponent"]
+    assert list(eb.SYNTHESIS_COLUMNS)[-2:] == ["wohler-exponent", "wt-type-version"]
     assert "wohler-exponent" not in eb.SEED_ONLY_MAPPING_COLUMNS
+
+
+# --- 2026-11-24（W14）：wt-type-version 列 ------------------------------------
+
+def test_wt_type_version_declared_optional_str_and_seed_only():
+    spec = eb.SYNTHESIS_COLUMNS["wt-type-version"]
+    assert spec["type"] == "str"
+    assert "wt-type-version" in eb.SEED_ONLY_MAPPING_COLUMNS
+    note = spec["note"]
+    assert "TOP1" in note and "--seed" in note
+    assert "clone" in note
+    # 不是必填列（validate_tables 不新增必填）
+    assert spec["required"] is False
+
+
+def test_wt_type_version_forwards_single_flag():
+    argv = _synth_argv({"site": "DEMO", "name": "版本", "seed": True,
+                        "wt-type-version": "华润-0.429"})
+    assert argv[argv.index("--wt-type-version") + 1] == "华润-0.429"
+    assert argv.count("--wt-type-version") == 1
+
+
+def test_empty_wt_type_version_sends_no_flag():
+    argv = _synth_argv({"site": "DEMO", "name": "空版本", "seed": True})
+    assert "--wt-type-version" not in argv
+    argv = _synth_argv({"site": "DEMO", "name": "空串", "seed": True,
+                        "wt-type-version": ""})
+    assert "--wt-type-version" not in argv
+
+
+def test_clone_row_with_wt_type_version_is_static_error():
+    row = {"_row": 4, "site": "DEMO", "clone-from": "综合5",
+           "wt-type-version": "华润-0.429"}
+    errors = _validate_synthesis_row(row)
+    assert any("wt-type-version" in e and "只在 seed 行有效" in e
+               for e in errors), errors
 
 
 def test_default_configuration_constant_matches_writer():

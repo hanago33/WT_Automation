@@ -79,16 +79,20 @@ class TestSampleWorkbookHeaders(unittest.TestCase):
                        if spec["required"] and column not in headers]
             self.assertEqual(missing, [], "{} 缺必填列".format(sheet))
             # 新增列不得静默丢失：样例显式带齐当前 schema 的全部表头。
-            # 例外：synthesis 的 5 个每塔映射列（2026-11-13 接线）只在 --seed 路径被写者
-            # 消费，样例的 synthesis 行走克隆通道用不到；样例 xlsx 本轮约定不动，
-            # 显式豁免而不是悄悄放宽成「子集即过」。
-            exempt = set() if sheet != "synthesis" else set(eb.SEED_ONLY_MAPPING_COLUMNS)
+            # 例外：synthesis 的每塔映射列（2026-11-13 接线）只在 --seed 路径被写者
+            # 消费，样例的 synthesis 行走克隆通道用不到，样例 xlsx 不带它们；
+            # 显式豁免而不是悄悄放宽成「子集即过」。W14 的 wt-type-version 也属
+            # seed-only，但样例表头已按新 schema 补齐（值留空），不豁免。
+            exempt = (set() if sheet != "synthesis"
+                      else set(eb.SEED_ONLY_MAPPING_COLUMNS) - {"wt-type-version"})
             self.assertEqual(set(known) - set(headers) - exempt, set(),
                              "{} 表头落后于 schema".format(sheet))
 
     def test_sample_synthesis_lacks_seed_only_columns(self):
-        """样例 xlsx 保留原形状：6 个 seed-only 映射列（含 2026-11-24 的 mapping-types）
-        都不在表头里，靠 `SEED_ONLY_MAPPING_COLUMNS` 豁免对齐而不是静默放宽成子集。"""
+        """样例 xlsx 保留原形状：每塔 seed-only 映射列（含 mapping-types）都不在表头，
+        靠 `SEED_ONLY_MAPPING_COLUMNS` 豁免对齐而不是静默放宽成子集。
+
+        W14 的 wt-type-version 例外：它已进样例表头（值留空），见下一测试。"""
         self.assertIn("mapping-types", eb.SEED_ONLY_MAPPING_COLUMNS)
         book = openpyxl.load_workbook(SAMPLE, read_only=True, data_only=True)
         try:
@@ -96,8 +100,25 @@ class TestSampleWorkbookHeaders(unittest.TestCase):
                        next(book["synthesis"].iter_rows(values_only=True))]
         finally:
             book.close()
-        for column in eb.SEED_ONLY_MAPPING_COLUMNS:
+        for column in set(eb.SEED_ONLY_MAPPING_COLUMNS) - {"wt-type-version"}:
             self.assertNotIn(column, headers, column)
+
+    def test_sample_synthesis_carries_wt_type_version_empty(self):
+        """W14：wt-type-version 进样例表头、值留空 → argv 不发 flag（payload 不变）。"""
+        book = openpyxl.load_workbook(SAMPLE, read_only=True, data_only=True)
+        try:
+            headers = [eb._norm_header(cell) for cell in
+                       next(book["synthesis"].iter_rows(values_only=True))]
+        finally:
+            book.close()
+        self.assertIn("wt-type-version", headers)
+        tables, warnings, base_dirs = eb.parse_workbook(SAMPLE)
+        self.assertEqual(warnings, [])
+        row = tables["synthesis"][0]
+        self.assertIsNone(row["wt-type-version"])
+        argv = eb.build_argv("synthesis", [row], "MUPLocalDb_x_verify", False, "E2E站",
+                             base_dirs, None, None)[0]
+        self.assertNotIn("--wt-type-version", argv)
 
     def test_sample_synthesis_carries_new_wiring_columns_empty(self):
         """P1-5/P1-4 的 4 列已进样例表头且值留空 → argv 不含对应 flag（payload 不变）。"""

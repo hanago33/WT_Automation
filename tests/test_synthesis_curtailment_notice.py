@@ -436,7 +436,7 @@ class FakeSeedDb:
             ("SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=", [["1"]]),
             ("SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=", [["1"]]),
             ("SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id=", [["1"]]),
-            ("SELECT TOP 1 Name FROM dbo.WTTypeVersion", [["Cp0.429"]]),
+            ("SELECT Name, Id FROM dbo.WTTypeVersion", [["Cp0.429", "VER-CP0429"]]),
             ("OR a.SynthesisNumber=", [["0"]]),
             ("WRAAnalysisLargeParkParameters_DMean",
              [["WRAAnalysisLargeParkParameters_HMean", "100"],

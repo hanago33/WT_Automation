@@ -1495,7 +1495,10 @@ class SynthesisSpec:
                  mapping_type: Optional[list[str]] = None,
                  # 2026-11-24（综合细节波）：--wohler-exponent 只改「风机元素」快照的
                  # WTTypeCertification.WohlerExponent（绘图元素快照原样不动）。
-                 wohler_exponent: Optional[float] = None) -> None:
+                 wohler_exponent: Optional[float] = None,
+                 # 2026-11-24（W14）：--wt-type-version 只对 --seed 的 WRAWTType 快照
+                 # 生效；Name/Id 精确匹配 dbo.WTTypeVersion。未给时保持 Name TOP1。
+                 wt_type_version: Optional[str] = None) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -1610,6 +1613,7 @@ class SynthesisSpec:
         # 都支持（生产口径：综合2/3 复制综合1 后只改这一列）。
         self.wohler_exponent = (None if wohler_exponent is None
                                 else float(wohler_exponent))
+        self.wt_type_version = (wt_type_version or "").strip() or None
 
     @staticmethod
     def _parse_seed_pairs(items: list[str], flag: str,
@@ -1702,6 +1706,17 @@ class SynthesisSpec:
         if self.wohler_exponent is not None and self.wohler_exponent <= 0:
             issues.append(mw.ImportIssue(
                 mw.ImportCode.INPUT, "--wohler-exponent 必须为正数（S-N 曲线斜率参数）"))
+        # --wt-type-version 只对 seed 新建的 WRAWTType 快照有效。克隆路径的版本
+        # 来自克隆源，不能在这里替换；用独立错误，避免落入泛化的「仅 seed」提示。
+        if self.wt_type_version and self.clone_from:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                "--wt-type-version 与 --clone-from 不能同时使用：克隆综合的 "
+                "WRAWTType.Version 来自克隆源；换版本请走 --seed"))
+        elif self.wt_type_version and not self.seed:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                "--wt-type-version 只在 --seed 下有效（克隆路径的版本来自克隆源）"))
         seed_only = (("reference_climatology", self.reference_climatology),
                      ("reference_element", self.reference_element),
                      ("computation_id_from", self.computation_id_from),
@@ -2024,6 +2039,9 @@ class WritePlan:
     # --wohler-exponent 实际改写的认证行 Id（风机元素快照；绘图快照不在内）：
     # 写后逐行回读 WohlerExponent 判等，防止 UPDATE 静默落空。
     wohler_cert_ids: list = field(default_factory=list)
+    # seed 每个机型库 Id 的版本选择审计：所选版本、来源（explicit / first-by-name /
+    # fallback）、可选版本及多版本告警。同一机型在元素/绘图槽位复用同一份记录。
+    wt_type_versions: list = field(default_factory=list)
     # P1-4：单组信任系数/权重区（空闲态 = 空串/空集合，既有计划形态不变）。
     weighting_zone_id: str = ""
     weighting_zone_name: str = ""
@@ -3390,10 +3408,12 @@ def _seed_no_pcm_message(case_name: str, missing: list[str]) -> str:
             "补写 PCM，或在 MUP GUI 中观测/生成计算模型后再重试；本接口不分配新键、未写库。")
 
 
-def _seed_wt_type(db: str, selector: Optional[str] = None) -> dict:
+def _seed_wt_type(db: str, selector: Optional[str] = None,
+                  version_selector: Optional[str] = None) -> dict:
     """解析机型（库 WTType）并校验存量：快照要引用的 4 个子对象必须现存。
 
     selector：机型名或 Id；None 时要求库内唯一机型（P1-2 之前的行为）。
+    version_selector：WTTypeVersion.Name 或 Id；None 时保持 Name TOP1。
     """
     lib = _rows(db, "SELECT Id, Name FROM dbo.WTType ORDER BY Name;")
     if not lib:
@@ -3434,16 +3454,54 @@ def _seed_wt_type(db: str, selector: Optional[str] = None) -> dict:
         if int(n[0][0]) != 1:
             raise PreconditionError(
                 f"机型 {wt_name} 的{label}行 {token} 在 dbo.{table} 不存在（dangling），fail-closed")
-    ver = _rows(db, "SELECT TOP 1 Name FROM dbo.WTTypeVersion WHERE WTType_Id=" +
-                _lit(wt_id) + " ORDER BY Name;")
-    return {"id": wt_id, "name": wt_name,
-            "version": ver[0][0] if ver else WRA_WT_VERSION_FALLBACK,
-            "cert": cert, "design": design, "power": power, "thrust": thrust,
-            "version_source": "WTTypeVersion" if ver else "fallback"}
+    versions = _rows(
+        db, "SELECT Name, Id FROM dbo.WTTypeVersion WHERE WTType_Id="
+        + _lit(wt_id) + " ORDER BY Name, Id;")
+    available = [f"{r[0]}({r[1]})" for r in versions]
+    warning = None
+    if version_selector:
+        hit = [r for r in versions
+               if r[0] == version_selector or r[1] == version_selector]
+        if not hit:
+            raise LookupError(
+                f"机型 {wt_name}({wt_id}) 没有版本 {version_selector}；可用版本: "
+                + (", ".join(available) if available else "（无 WTTypeVersion 行）")
+                + "（--wt-type-version 可用 Name 或 Id；fail-closed，不回退 TOP1）")
+        if len(hit) > 1:
+            raise LookupError(
+                f"机型 {wt_name}({wt_id}) 的版本 {version_selector} 命中 "
+                f"{len(hit)} 行，Name 不唯一；请改用版本 Id: "
+                + ", ".join(f"{r[0]}({r[1]})" for r in hit))
+        selected = hit[0]
+        version_source = "explicit"
+    elif versions:
+        selected = versions[0]
+        version_source = "first-by-name"
+        if len(versions) > 1:
+            warning = (
+                f"机型 {wt_name}({wt_id}) 有 {len(versions)} 个版本，未指定 "
+                f"--wt-type-version，按 Name 排序取首项 {selected[0]}({selected[1]})；"
+                "可用版本: " + ", ".join(available)
+                + "。如不是目标版本，请显式指定 --wt-type-version（Name 或 Id）")
+    else:
+        selected = None
+        version_source = "fallback"
+    return {
+        "id": wt_id, "name": wt_name,
+        "version": selected[0] if selected else WRA_WT_VERSION_FALLBACK,
+        "version_id": selected[1] if selected else "",
+        "version_source": version_source,
+        "version_count": len(versions),
+        "available_versions": available,
+        "version_warning": warning,
+        "cert": cert, "design": design, "power": power, "thrust": thrust,
+    }
 
 
 def _resolve_seed_element_types(db: str, turbine_elements: list[dict],
-                                mapping: dict[str, str]) -> tuple[dict[str, str], list[dict]]:
+                                mapping: dict[str, str],
+                                version_selector: Optional[str] = None
+                                ) -> tuple[dict[str, str], list[dict]]:
     """--element-type：把「风机元素 → 机型」映射解析成库内机型快照来源。
 
     返回 (element_id → 机型库 Id, 去重后的机型描述列表（按首现顺序）)。
@@ -3470,7 +3528,7 @@ def _resolve_seed_element_types(db: str, turbine_elements: list[dict],
             continue
         resolved = wt_cache.get(wt_sel)
         if resolved is None:
-            resolved = _seed_wt_type(db, wt_sel)
+            resolved = _seed_wt_type(db, wt_sel, version_selector)
             wt_cache[wt_sel] = resolved
         wts.setdefault(resolved["id"], resolved)
         wt_by_element[elem["element_id"]] = resolved["id"]
@@ -3494,7 +3552,9 @@ def _resolve_seed_element_types(db: str, turbine_elements: list[dict],
 
 def _resolve_seed_mapping_types(db: str, mapping_elements: list[dict],
                                 mapping: dict[str, str],
-                                wts: list[dict]) -> tuple[dict[str, str], dict[str, dict], list[dict]]:
+                                wts: list[dict],
+                                version_selector: Optional[str] = None
+                                ) -> tuple[dict[str, str], dict[str, dict], list[dict]]:
     """--mapping-type：把「绘图元素 → 绘图默认机型」解析成库内机型（fail-closed）。
 
     返回 (绘图 element_id → 机型库 Id, 机型库 Id → 机型描述, warnings)。
@@ -3535,7 +3595,7 @@ def _resolve_seed_mapping_types(db: str, mapping_elements: list[dict],
             continue
         resolved = wt_cache.get(wt_sel)
         if resolved is None:
-            resolved = _seed_wt_type(db, wt_sel)
+            resolved = _seed_wt_type(db, wt_sel, version_selector)
             wt_cache[wt_sel] = resolved
         libs.setdefault(resolved["id"], resolved)
         chosen[elem["element_id"]] = resolved["id"]
@@ -3949,26 +4009,27 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     #    给了 --element-type 则按元素映射到多个机型，各自建一套快照子树（P1-2）。
     if spec.element_type_map:
         wt_by_element, wts = _resolve_seed_element_types(db, turbine_elements,
-                                                         spec.element_type_map)
+                                                         spec.element_type_map,
+                                                         spec.wt_type_version)
     else:
-        wt = _seed_wt_type(db, spec.wind_turbine_type)
+        wt = _seed_wt_type(db, spec.wind_turbine_type, spec.wt_type_version)
         wts = [wt]
         wt_by_element = {e["element_id"]: wt["id"] for e in turbine_elements}
-    for wt in wts:
-        if wt["version_source"] == "fallback":
-            warnings.append({"message":
-                             f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 "
-                             f"{WRA_WT_VERSION_FALLBACK}"})
 
     # 6b) 绘图默认机型：生产金样 综合1/3 的每个绘图元素都挂本综合独立的 WRAWTType
     #     快照（即使与风机元素同一库机型，也是两行）。单机型配置未显式给映射时自动
     #     挂唯一机型；多机型未给全即 fail-closed（不猜）。
     mapping_by_element, mapping_libs, mapping_warnings = _resolve_seed_mapping_types(
-        db, mapping_elements, spec.mapping_type_map, wts)
+        db, mapping_elements, spec.mapping_type_map, wts, spec.wt_type_version)
     warnings.extend(mapping_warnings)
-    element_wt_ids = {w["id"] for w in wts}
-    for lib_id, wt in mapping_libs.items():
-        if lib_id not in element_wt_ids and wt["version_source"] == "fallback":
+    # 版本审计按机型库 Id 去重；同一机型用于元素/绘图槽位时只告警一次。
+    all_libs: dict[str, dict] = {}
+    for wt in list(wts) + list(mapping_libs.values()):
+        all_libs.setdefault(wt["id"], wt)
+    for wt in all_libs.values():
+        if wt.get("version_warning"):
+            warnings.append({"message": wt["version_warning"]})
+        if wt["version_source"] == "fallback":
             warnings.append({"message":
                              f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 "
                              f"{WRA_WT_VERSION_FALLBACK}"})
@@ -4423,6 +4484,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         weighting_zone_weights=dict(spec.weighting_zone_weights),
         weighting_zone_elements=list(spec.weighting_zone_elements),
         wohler_exponent=spec.wohler_exponent,
+        wt_type_version=spec.wt_type_version,
     )
     plan_spec.param_overrides = dict(spec.param_overrides)
     # 构造器只存 raw（validate 才解析）；plan JSON 要冻结「实际写入的方向集合」。
@@ -4464,6 +4526,15 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         wt_type_library_id=wts[0]["id"],
         wt_type_pairs=[(wt_type_ids[s["key"]], s["library"]["id"])
                        for s in snapshot_slots],
+        wt_type_versions=[
+            {"library_id": wt["id"], "library_name": wt["name"],
+             "version": wt["version"], "version_id": wt.get("version_id", ""),
+             "source": wt["version_source"],
+             "version_count": wt.get("version_count", 0),
+             "available_versions": list(wt.get("available_versions") or []),
+             "warning": wt.get("version_warning")}
+            for wt in all_libs.values()
+        ],
         wohler_cert_ids=list(wohler_cert_ids),
         reference_element_id=ref_element["element_id"],
         reference_element_label=ref_element["label"],
@@ -5405,6 +5476,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="改写风机元素机型快照的 WTTypeCertification.WohlerExponent"
                         "（seed 与 clone 都有效；绘图元素快照不动）。生产口径：复制综合1 后"
                         "分别改成 4/10 得到 m=4/m=10 的综合")
+    p.add_argument("--wt-type-version",
+                   help="--seed 可选：WRAWTType 快照版本（dbo.WTTypeVersion.Name 或 Id）。"
+                        "对本次 seed 用到的每个机型精确匹配；未给时保持按 Name TOP1，"
+                        "多版本会告警。clone 路径拒绝（版本来自克隆源）")
     p.add_argument("--db", required=True,
                    help="目标数据库名（生产库 MUPLocalDb 默认拒绝；"
                         "--danger-write-prod 才放行）")
@@ -5470,7 +5545,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         weighting_zone_weights=args.weighting_zone_weights,
         weighting_zone_elements=args.weighting_zone_elements,
         allow_no_cfd_result=args.allow_no_cfd_result,
-        wohler_exponent=args.wohler_exponent)
+        wohler_exponent=args.wohler_exponent,
+        wt_type_version=args.wt_type_version)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None,
                  allow_prod=args.danger_write_prod)

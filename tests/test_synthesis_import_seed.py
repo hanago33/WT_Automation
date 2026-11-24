@@ -194,7 +194,7 @@ class FakeSeedDb:
             ("SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=", [["1"]]),
             ("SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=", [["1"]]),
             ("SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id=", [["1"]]),
-            ("SELECT TOP 1 Name FROM dbo.WTTypeVersion", [["Cp0.429"]]),
+            ("SELECT Name, Id FROM dbo.WTTypeVersion", [["Cp0.429", "VER-CP0429"]]),
             ("OR a.SynthesisNumber=", [["0"]]),
             ("WRAAnalysisLargeParkParameters_DMean",
              [["WRAAnalysisLargeParkParameters_HMean", "100"],
@@ -983,6 +983,123 @@ class TestSeedFailClosed(unittest.TestCase):
     def test_seed_only_flags_rejected_on_clone_path(self):
         issues = si.SynthesisSpec(site="DEMO", computation_id_from="综合1").validate()
         self.assertTrue(any("只在 --seed 下有效" in i.message for i in issues))
+
+
+class TestSeedWtTypeVersion(unittest.TestCase):
+    """W14：--wt-type-version 显式选择 seed 快照的 WRAWTType.Version。"""
+
+    def _versions(self, *rows):
+        return {"SELECT Name, Id FROM dbo.WTTypeVersion": [list(r) for r in rows]}
+
+    def _wtt_versions(self, result):
+        return [r["Version"] for r in insert_of(result.data["plan_obj"].sql, "WRAWTType")]
+
+    @staticmethod
+    def _decode(literal):
+        """定宽 hex 通道（CONVERT(nvarchar(max), 0x..)）解回文本；N'..' 原样去引号。"""
+        if literal.startswith("N'"):
+            return literal[2:-1]
+        hexed = literal.split("0x", 1)[1].split(")", 1)[0]
+        raw = bytes.fromhex(hexed)
+        return raw.decode("utf-16-le")
+
+    def test_explicit_version_by_name_applies_to_all_snapshots(self):
+        result, _ = build(seed_spec(wt_type_version="Cp0.429"))
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        # 风机元素槽位 + 绘图槽位都使用显式版本
+        self.assertEqual(self._wtt_versions(result), ["N'Cp0.429'", "N'Cp0.429'"])
+        self.assertEqual(len(plan.wt_type_versions), 1)
+        audit = plan.wt_type_versions[0]
+        self.assertEqual(audit["version"], "Cp0.429")
+        self.assertEqual(audit["version_id"], "VER-CP0429")
+        self.assertEqual(audit["source"], "explicit")
+        self.assertIsNone(audit["warning"])
+        self.assertEqual(plan.spec.wt_type_version, "Cp0.429")
+
+    def test_explicit_version_by_id(self):
+        result, _ = build(seed_spec(wt_type_version="VER-CP0429"))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(self._wtt_versions(result), ["N'Cp0.429'", "N'Cp0.429'"])
+        self.assertEqual(result.data["plan_obj"].wt_type_versions[0]["source"],
+                         "explicit")
+
+    def test_missing_explicit_version_fails_closed_with_available_list(self):
+        result, fake = build(seed_spec(wt_type_version="华润-0.429"),
+                             rules=self._versions(("Cp0.429", "VER-CP0429"),
+                                                  ("国家电投-0.469", "VER-SPIC")))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("华润-0.429", result.message)
+        self.assertIn("Cp0.429(VER-CP0429)", result.message)
+        self.assertIn("国家电投-0.469(VER-SPIC)", result.message)
+        self.assertIn("不回退 TOP1", result.message)
+        # fail-closed：未生成任何 WRAWTType 写入计划
+        self.assertFalse(any("INSERT INTO dbo.WRAWTType" in c for c in fake.calls))
+
+    def test_multiple_versions_without_selector_warns_and_picks_first_by_name(self):
+        result, _ = build(seed_spec(), rules=self._versions(
+            ("Cp0.429", "VER-CP0429"), ("国家电投-0.469", "VER-SPIC")))
+        self.assertTrue(result.ok, result.message)
+        msgs = [w["message"] for w in result.data["warnings"]]
+        warning = [m for m in msgs if "--wt-type-version" in m]
+        self.assertEqual(len(warning), 1, msgs)   # 元素/绘图同机型只告警一次
+        self.assertIn("Cp0.429(VER-CP0429)", warning[0])
+        self.assertIn("国家电投-0.469(VER-SPIC)", warning[0])
+        self.assertIn("按 Name 排序取首项", warning[0])
+        audit = result.data["plan_obj"].wt_type_versions[0]
+        self.assertEqual(audit["source"], "first-by-name")
+        self.assertEqual(audit["version_count"], 2)
+        self.assertIn("Cp0.429", audit["warning"])
+
+    def test_single_version_without_selector_does_not_warn(self):
+        result, _ = build(seed_spec())
+        self.assertTrue(result.ok, result.message)
+        msgs = [w["message"] for w in result.data["warnings"]]
+        self.assertFalse(any("--wt-type-version" in m for m in msgs), msgs)
+        self.assertEqual(result.data["plan_obj"].wt_type_versions[0]["source"],
+                         "first-by-name")
+        self.assertEqual(result.data["plan_obj"].wt_type_versions[0]["version_count"], 1)
+
+    def test_no_version_rows_falls_back_with_audit_source(self):
+        result, _ = build(seed_spec(), rules=self._versions())
+        self.assertTrue(result.ok, result.message)
+        audit = result.data["plan_obj"].wt_type_versions[0]
+        self.assertEqual(audit["source"], "fallback")
+        self.assertEqual(audit["version"], si.WRA_WT_VERSION_FALLBACK)
+        self.assertEqual(audit["version_count"], 0)
+        msgs = [w["message"] for w in result.data["warnings"]]
+        self.assertTrue(any("兜底" in m for m in msgs), msgs)
+        self.assertEqual([self._decode(v) for v in self._wtt_versions(result)],
+                         [si.WRA_WT_VERSION_FALLBACK] * 2)
+
+    def test_explicit_version_without_seed_is_input(self):
+        spec = si.SynthesisSpec(site="DEMO", clone_from="综合1",
+                                wt_type_version="Cp0.429")
+        issues = spec.validate()
+        self.assertTrue(any("--wt-type-version" in i.message for i in issues))
+        self.assertTrue(any("克隆源" in i.message for i in issues))
+
+    def test_clone_plus_version_is_input_at_build_plan(self):
+        res = si.build_plan(si.SynthesisSpec(site="DEMO", clone_from="综合1",
+                                             wt_type_version="Cp0.429"), DB_OK)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        text = " ".join(issue.message for issue in res.issues)
+        self.assertIn("--wt-type-version", text)
+        self.assertIn("克隆源", text)
+
+    def test_blank_version_is_treated_as_unspecified(self):
+        spec = seed_spec(wt_type_version="   ")
+        self.assertIsNone(spec.wt_type_version)
+        self.assertEqual(spec.validate(), [])
+
+    def test_parser_accepts_wt_type_version(self):
+        args = si._build_parser().parse_args(
+            ["--site", "DEMO", "--db", DB_OK, "--seed",
+             "--reference-climatology", "testMESO",
+             "--wt-type-version", "华润-0.429"])
+        self.assertEqual(args.wt_type_version, "华润-0.429")
 
 
 class TestSeedCliAndRun(unittest.TestCase):

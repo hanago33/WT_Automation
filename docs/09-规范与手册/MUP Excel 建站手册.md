@@ -796,6 +796,7 @@ element（建点元素） → config（建 Nomapping / Mapping 配置） → map
 | `wait-cfd-poll-seconds` | int | | 等待 CFD 的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
 | `mapping-types` | str | | 每绘图元素挂哪个默认机型：`绘图=机型;绘图=机型`（如 `Mapping(1)=WT_A`）→ 逐项发 `--mapping-type`；仅 `--seed` 生效。单机型配置可留空（写者自动挂唯一机型），多机型未给全写者 fail-closed。2026-11-24 追加 |
 | `wohler-exponent` | float | | 风机元素机型快照的 Wohler 指数（正数；seed/clone 都有效）→ `--wohler-exponent`。只改**风机元素**挂的 `WTTypeCertification.WohlerExponent`，绘图元素快照保持库原值；写后逐行回读判等。生产口径：综合1 自建 m=1，综合2/3 克隆后分别改成 4/10。见 §5.10.4 |
+| `wt-type-version` | str | | seed 新建的 `WRAWTType.Version` 显式选择（`dbo.WTTypeVersion.Name` 或 `Id`）→ `--wt-type-version`；**仅 `--seed` 有效**，克隆行不可填（版本来自克隆源，填了写者 INPUT 拒）。留空 = 保持按 Name TOP1；某机型有多个版本时写者 warning 列出可用版本与所选版本。生产示例：`华润-0.429`。见 §5.10.5 |
 
 **`allow-no-cfd-result` 的限定**：开了它，**结果登记探针读不到仍 fail-closed**（写者
 `PRECONDITION`，报文「无法确认 CFD 结果状态：…（只读探针未给出判定；fail-closed，
@@ -939,6 +940,40 @@ SNYTH-Mapping    seed   configuration=Mapping    wohler=1   wake-mapping-computa
 ```
 
 （名称前缀 = 综合名；`synthesis_wohler_list` / `synthesis_mapping_wohler` 可改。）
+
+#### 5.10.5 机型版本显式选择（`wt-type-version`，2026-11-24 W14）
+
+**问题**：seed 自建 `WRAWTType` 快照时，版本名原先固定取
+`dbo.WTTypeVersion WHERE WTType_Id=<机型>` 按 `Name` 排序的 TOP1。机型库内同时存在
+多个版本时（内网实测：`华润-0.429` 与 `国家电投-0.469` 并存），中文按 Name 排序常
+选中**不是用户要的**那个，只能建库后手工 SQL 改 `WRAWTType.Version`。
+
+**语义**：
+
+- `--wt-type-version <Name|Id>` 精确匹配 `dbo.WTTypeVersion` 的 `Name` 或 `Id`。
+- 校验范围 = 本次 seed 用到的**每个机型库**：`--wind-turbine-type` / `--element-types`
+  指定的风机机型，以及 `--mapping-type` 指定的绘图默认机型（绘图机型只出现在绘图侧
+  时也会校验）。
+- 某机型没有该版本 ⇒ `INPUT` 失败并列出该机型**可用版本**；**绝不静默退回 TOP1**。
+- 未指定：保持既有行为（按 Name TOP1）。某机型版本数 > 1 时输出 warning，列出可用
+  版本与所选版本，提示改用 `--wt-type-version`；版本数 ≤ 1 不警告。
+- 机型没有 `WTTypeVersion` 行时沿用兜底版本名（与旧行为一致），计划审计记
+  `source=fallback`。
+- 与 `--clone-from` 同时使用 ⇒ `INPUT` 失败：克隆综合的 `WRAWTType.Version` 来自
+  克隆源，换版本只能走 `--seed`。
+- 所有 seed 快照（元素槽位 + 绘图槽位）都用解析出的版本；写入仍走既有定宽 hex 通道，
+  字段编码不变。
+
+**计划审计**：`WritePlan.wt_type_versions` 按机型库 Id 去重，逐机型记录所选版本/Id、
+来源（`explicit` / `first-by-name` / `fallback`）、版本数、可用版本与多版本警告。
+
+**生产示例**：`--seed ... --wt-type-version 华润-0.429`（内网 Zhatluote_WRA_Full，
+HPC 59616）。也可传版本 `Id`；Name 重复命中多行时写者会报错并要求改用 Id。
+
+**Excel / 总控台**：synthesis sheet 的 `wt-type-version` 列（仅 seed 行）→
+`mup_excel_build` 原样转发 `--wt-type-version`；总控台「详细设置 → 综合设置 →
+机型版本」映射为 `synthesis_wt_type_version`，由 `mup_project_excel_fill` 写到两张
+seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 
 ### 5.11 curtailment
 
