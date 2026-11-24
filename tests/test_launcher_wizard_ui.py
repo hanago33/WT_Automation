@@ -21,8 +21,10 @@ except ImportError:
     from _tk_support import shared_tk_root
 
 import tkinter as tk
+from tkinter import ttk
 
 import wt_theme
+import wt_wizard_defaults as wwd
 import WT_Launcher
 
 
@@ -724,6 +726,379 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(
             self.app._datalayer_plain_summary("_element_import_running", _DummyResult(True, {})),
             "")
+
+    # ── W15-B：预览⑤有效值 / 详细设置默认值 / 风向步长 ──────────────
+    def _dialog_widgets(self, widget_type):
+        found = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, widget_type):
+                    found.append(child)
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        return found
+
+    def _close_dialogs(self):
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            getattr(dialog, "destroy")()
+
+    def _summary_with_turbine(self, tmp, **extra):
+        summary = self._preview_summary(tmp)
+        summary.update(extra)
+        return summary
+
+    def test_preview_editable_defaults_are_effective_values(self):
+        """预览⑤输入框直接填解析值/默认值；保存只落操作项，解析值保持动态。
+
+        解析值（粗糙度 source/索引、地形名、EPSG、机型、Cp）预填只是展示：
+        写进 project.params.json 会冻结本次解析，换 tif/补放本地粗糙度栅格后
+        旧值会压住新识别结果。
+        """
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summary = self._summary_with_turbine(
+            tmp, roughness_index="ROUGH_IDX.txt", terrain_name="北区地形",
+            terrain_epsg="4532", turbine_type="WT5000D220",
+            cp_version="A.4-Cp0.409")
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(return_value=summary)
+        self.app._wizard_open_project_preview()
+        shown = [str(entry.get() or "") for entry in self._dialog_widgets(tk.Entry)]
+        for expected in ("4", "1", "100", "ROUGH_IDX.txt", "北区地形",
+                         "4532", "WT5000D220", "A.4-Cp0.409"):
+            self.assertIn(expected, shown)
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        self.assertTrue(save)
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("cfdThreads"), "4")
+        self.assertEqual(params.get("synthesisParallelCore"), "1")
+        self.assertEqual(params.get("mappingStep"), "100")
+        for key in ("roughnessSource", "roughnessIndexFile", "terrainName",
+                    "targetEpsg", "turbineType", "cpVersion"):
+            self.assertNotIn(key, params)
+        self._close_dialogs()
+
+    def test_preview_edited_parsed_value_persists(self):
+        """人工改解析值字段才写覆盖；清空则删键回到解析。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summary = self._summary_with_turbine(tmp, terrain_name="北区地形")
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(return_value=summary)
+        self.app._wizard_open_project_preview()
+        entries = [entry for entry in self._dialog_widgets(tk.Entry)
+                   if str(entry.get() or "").strip() == "北区地形"]
+        self.assertTrue(entries, "地形名称输入框应预填解析值")
+        entries[0].delete(0, tk.END)
+        entries[0].insert(0, "人工地形")
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("terrainName"), "人工地形")
+        self._close_dialogs()
+
+    def test_preview_blank_entry_save_deletes_override(self):
+        """清空某格再保存 = 删除该覆盖，回到解析值/默认值。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {"cfdThreads": "8", "turbineType": "OVERRIDE"}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        self.app._wizard_open_project_preview()
+        entries = [entry for entry in self._dialog_widgets(tk.Entry)
+                   if str(entry.get() or "").strip() == "8"]
+        self.assertTrue(entries, "CFD 核数输入框应预填已保存的 8")
+        entries[0].delete(0, tk.END)
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertNotIn("cfdThreads", params)
+        self.assertEqual(params.get("turbineType"), "OVERRIDE")
+        self._close_dialogs()
+
+    def test_advanced_defaults_prefill_mup_values(self):
+        """详细设置不再留空：CFD/综合/极风的 MUP 默认值全部预填并可保存。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp, turbine_type="WT5000D220"))
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        self.assertTrue(advanced)
+        advanced[0].invoke()
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        self.assertTrue(save)
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        expected = {
+            "cfdStability": "2",
+            "cfdMinHRes": "25",
+            "cfdMinVRes": "4",
+            "cfdExpCoefH": "1.1",
+            "cfdExpCoefV": "1.2",
+            "cfdCellsPerAxis": "0",
+            "cfdSkyMax": "230",
+            "cfdConvergenceThreshold": "95",
+            "cfdIterations": "25",
+            "cfdTurbulenceModel": "KL",
+            "cfdMesoMicroCoupling": "None",
+            "synthesisStability": "2",
+            "synthesisDensity": "1.225",
+            "synthesisAltitude": "0",
+            "synthesisSectorStep": "22.5",
+            "synthesisComputeProfiles": "false",
+            "synthesisComputeWake": "false",
+            "synthesisComputeCurtailment": "false",
+            "synthesisComputeTemporal": "false",
+            "synthesisComputeIec": "0",
+            "synthesisComputeExtremeWind": "0",
+            "synthesisExtremeWindReference": "M1",
+            "synthesisExtremeWindType": "0",
+            "synthesisDrawingType": "WT5000D220",
+            "synthesisLayoutStandard": "true",
+            "synthesisWohlerList": "1,4,10",
+        }
+        for key, value in expected.items():
+            self.assertEqual(params.get(key), value, key)
+        # cfdCellsPerAxis=0 不再被界面校验拦下（保存成功本身就是证明）
+        self.assertEqual(
+            params.get("cfdDirections"),
+            wwd.format_sector_directions(wwd.generate_sector_directions(22.5)))
+        self._close_dialogs()
+
+    def test_advanced_measured_sectors_fill_directions(self):
+        """参考塔 tim 能解析出扇区时，默认选「参考塔实测」并填实测列表。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        with patch("mup_project_excel_fill.tim_sector_directions",
+                   return_value=[22, 45, 90]):
+            self.app._wizard_open_project_preview()
+            advanced = [button for button in self._preview_buttons()
+                        if "详细设置" in str(button.cget("text"))]
+            advanced[0].invoke()
+            modes = [combo for combo in self._dialog_widgets(ttk.Combobox)
+                     if wwd.WIND_MODE_MEASURED in tuple(combo.cget("values") or ())]
+            self.assertTrue(modes)
+            self.assertEqual(modes[0].get(), wwd.WIND_MODE_MEASURED)
+            directions = [entry for entry in self._dialog_widgets(tk.Entry)
+                          if str(entry.get() or "").strip() == "22,45,90"]
+            self.assertTrue(directions)
+            save = [button for button in self._preview_buttons()
+                    if "保存详细设置" in str(button.cget("text"))]
+            save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("cfdDirections"), "22,45,90")
+        self._close_dialogs()
+
+    def test_advanced_step_change_regenerates_directions(self):
+        """步长改 30° → 立即重算为 12 个整数方向并保存。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        advanced[0].invoke()
+        steps = [combo for combo in self._dialog_widgets(ttk.Combobox)
+                 if tuple(combo.cget("values") or ()) == wwd.SECTOR_STEP_CHOICES]
+        self.assertTrue(steps)
+        steps[0].set("30")
+        self.root.update_idletasks()
+        expected = wwd.format_sector_directions(wwd.generate_sector_directions(30))
+        directions = [entry for entry in self._dialog_widgets(tk.Entry)
+                      if str(entry.get() or "").strip() == expected]
+        self.assertTrue(directions, expected)
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("cfdDirections"), expected)
+        self.assertEqual(len(expected.split(",")), 12)
+        self._close_dialogs()
+
+    # ── W15-B：目标库 / vault 候选与门禁 ───────────────────────────
+    def test_db_candidates_show_main_first_and_hint(self):
+        rows = [
+            {"name": "MUPLocalDb", "kind": "main"},
+            {"name": "A_verify", "kind": "copy"},
+            {"name": "OtherDB", "kind": "user"},
+        ]
+        with patch.object(WT_Launcher.LauncherApp, "_target_db_rows",
+                          return_value=rows):
+            self.app._wizard_refresh_db_list()
+        self.assertEqual(list(self.app.wizard_db_combo.cget("values")),
+                         ["MUPLocalDb", "A_verify", "OtherDB"])
+        self.assertIn("主库 MUPLocalDb", self.app.wizard_db_hint_var.get())
+
+    def test_profile_switch_refreshes_db_and_vault_candidates(self):
+        self.app._wizard_refresh_db_list_async = MagicMock()
+        self.app._wizard_refresh_vault_candidates = MagicMock()
+        self.app._on_mup_profile_applied(
+            {"name": "内网", "db": {"database": "MUPLocalDb"}})
+        self.app._wizard_refresh_db_list_async.assert_called_once_with(force=True)
+        self.app._wizard_refresh_vault_candidates.assert_called_once()
+
+    def test_db_health_treats_profile_declared_main_as_main(self):
+        profile = {"name": "内网", "db": {"database": "PROD_PARK",
+                                          "prodDbNames": ["PROD_PARK"]},
+                   "vault": {}}
+        with patch("mup_profiles.active_profile", return_value=profile), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_exists",
+                             return_value=True), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count",
+                             return_value=3):
+            blocked = self.app._wizard_db_health("PROD_PARK")
+            allowed = self.app._wizard_db_health("PROD_PARK", allow_prod=True)
+        self.assertEqual(blocked["state"], "invalid")
+        self.assertTrue(blocked["prod"])
+        self.assertIn("允许写入主库", blocked["message"])
+        self.assertEqual(allowed["state"], "usable")
+        self.assertIn("主库（连接配置）", allowed["message"])
+
+    def test_db_health_treats_active_database_as_main_even_unlisted(self):
+        profile = {"name": "内网", "db": {"database": "PARK_MAIN",
+                                          "prodDbNames": ["OTHER"]},
+                   "vault": {}}
+        with patch("mup_profiles.active_profile", return_value=profile), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_exists",
+                             return_value=True), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count",
+                             return_value=2):
+            health = self.app._wizard_db_health("PARK_MAIN", allow_prod=True)
+        self.assertEqual(health["state"], "usable")
+        self.assertTrue(health["prod"])
+        self.assertIn("主库（连接配置）", health["message"])
+
+    def test_vault_candidates_fill_combo(self):
+        rows = [
+            {"value": r"D:\vaults\prod", "label": "当前连接配置（内网）", "ftp": False},
+            {"value": r"D:\fallback", "label": "生产 vault（主库用）", "ftp": False},
+        ]
+        with patch.object(WT_Launcher.LauncherApp, "_wizard_vault_rows",
+                          return_value=rows), \
+                patch.object(WT_Launcher.LauncherApp, "_wizard_apply_vault_for_db",
+                             MagicMock()):
+            self.app._wizard_refresh_vault_candidates()
+        self.assertEqual(list(self.app.wizard_vault_combo.cget("values")),
+                         [r"D:\vaults\prod", r"D:\fallback"])
+
+    def test_vault_auto_follows_target_db(self):
+        profile = {"name": "P", "db": {"database": "MUPLocalDb",
+                                       "prodDbNames": ["MUPLocalDb"]},
+                   "vault": {"kind": "local", "root": r"D:\vaults\prod"}}
+        self.app._wizard_profiles_cache = [profile]
+        self.app._wizard_prod_vault_root = r"D:\prod-fallback"
+        with patch.object(WT_Launcher.LauncherApp, "_wizard_active_profile",
+                          return_value=profile), \
+                patch.object(WT_Launcher.LauncherApp, "_wizard_db_is_prod",
+                             return_value=True):
+            self.app._wizard_apply_vault_for_db("MUPLocalDb")
+        self.assertEqual(self.app.wizard_vault_var.get(), r"D:\vaults\prod")
+
+        # 副本库：用户手选的 vault 保留
+        self.app._wizard_set_vault(r"D:\manual", auto=False)
+        with patch.object(WT_Launcher.LauncherApp, "_wizard_db_is_prod",
+                          return_value=False):
+            self.app._wizard_apply_vault_for_db("DEMO_verify")
+        self.assertEqual(self.app.wizard_vault_var.get(), r"D:\manual")
+
+        # 副本库：上一次是自动值（主库来的）则清空，回到副本默认
+        self.app._wizard_set_vault(r"D:\auto", auto=True)
+        with patch.object(WT_Launcher.LauncherApp, "_wizard_db_is_prod",
+                          return_value=False):
+            self.app._wizard_apply_vault_for_db("DEMO_verify")
+        self.assertEqual(self.app.wizard_vault_var.get(), "")
+
+    def test_vault_auto_uses_prod_root_when_profile_has_none(self):
+        profile = {"name": "E", "db": {"database": "PROD_PARK",
+                                       "prodDbNames": []}, "vault": {}}
+        self.app._wizard_profiles_cache = [profile]
+        self.app._wizard_prod_vault_root = r"D:\prod-fallback"
+        with patch.object(WT_Launcher.LauncherApp, "_wizard_active_profile",
+                          return_value=profile), \
+                patch.object(WT_Launcher.LauncherApp, "_wizard_db_is_prod",
+                             return_value=True):
+            self.app._wizard_apply_vault_for_db("PROD_PARK")
+        self.assertEqual(self.app.wizard_vault_var.get(), r"D:\prod-fallback")
+
+    def test_launch_chain_prod_rejects_ftp_vault_with_typed_error(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._prep_prod_launch(tmp)
+        self.app._wizard_prod_confirmed_for = "MUPLocalDb"
+        self.app.wizard_vault_var.set("ftp://server/MUP")
+        self.app._wizard_launch_chain("MUPLocalDb", allow_prod=True)
+        self.app._excel_chain_start.assert_not_called()
+        messages = [call.args[2] for call in self.app._datalayer_dlg.call_args_list
+                    if call.args and call.args[0] == "showerror"]
+        self.assertTrue(any("FTP vault 写入尚未实现" in text for text in messages),
+                        messages)
+
+    def test_chain_worker_rejects_ftp_vault(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        xlsx = os.path.join(tmp, "book.xlsx")
+        with open(xlsx, "wb") as stream:
+            stream.write(b"x")
+        logs = []
+        with patch("mup_excel_build.run_chain") as run:
+            code, _manifest = self.app._excel_chain_worker(
+                {"xlsx": xlsx, "mode": "run", "db": "MUPLocalDb",
+                 "out_dir": os.path.join(tmp, "out"), "apply": True,
+                 "allow_prod": True, "vault_root": "ftp://server/MUP"},
+                lambda message, tag=None: logs.append((message, tag)))
+        run.assert_not_called()
+        self.assertEqual(code, 2)
+        self.assertTrue(any("FTP" in message for message, _tag in logs), logs)
+
+    def test_prod_db_env_scope_adds_and_restores(self):
+        with patch.dict(os.environ, {"MUP_PROD_DBS": "MUPLocalDb"}, clear=False):
+            with WT_Launcher.LauncherApp._prod_db_env_scope("PROD_PARK", True) as changed:
+                self.assertTrue(changed)
+                self.assertIn("PROD_PARK", os.environ["MUP_PROD_DBS"])
+            self.assertEqual(os.environ["MUP_PROD_DBS"], "MUPLocalDb")
+            # 副本库不并入生产名单
+            with WT_Launcher.LauncherApp._prod_db_env_scope("X_verify", True) as changed:
+                self.assertFalse(changed)
 
 
 class RecentLogHeaderTests(unittest.TestCase):

@@ -208,6 +208,15 @@ def _tim_sector_directions(path: Any) -> Optional[list]:
             for index, count in enumerate(counts) if count > 0]
 
 
+def tim_sector_directions(path: Any) -> Optional[list]:
+    """公开包装：参考塔 tim → 实测扇区方向（详细设置 CFD 页复用同一解析逻辑）。
+
+    详细设置的「参考塔实测扇区」必须与工作簿生成用的是同一份解析，否则界面显示
+    12 个扇区、写者却按 16 个跑。这里只转发，不复制解析实现。
+    """
+    return _tim_sector_directions(path)
+
+
 def _is_internal_tim(path: Any) -> bool:
     """内部 .tim 首行是 VERSION2.0；Windographer *-tim.txt 是文本导出。"""
     text = _text(path)
