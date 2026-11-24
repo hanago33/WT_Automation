@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import mup_excel_build as eb
 import mup_project_excel_fill as fill
@@ -944,6 +945,190 @@ class TestLibrarySelections(unittest.TestCase):
         self.assertEqual(fill._selection_selector({"title": "T1"}), "T1")
         self.assertEqual(fill._selection_list(
             {"x": [{"label": "[文件]地形 X"}]}, "x"), [])
+
+
+class TestLayerPlan(unittest.TestCase):
+    """preview② 有序挂载计划（terrain_layers / roughness_layers）的产行契约。
+
+    列表顺序 = 挂载顺序（项目实测层在前、库内补充在后）；第 1 层不叠加栈。
+    """
+
+    def test_terrain_layers_mixed_local_and_library_in_list_order(self):
+        plan = [
+            {"kind": "local", "path": r"C:\tiles\measured.tif", "title": "实测地形"},
+            {"kind": "library", "selector": "G-TILE-1", "title": "库内分幅"},
+            {"kind": "local", "path": r"C:\tiles\supplement.tif"},
+            # 同路径重复项在 _layer_list 里被去重，不许多出挂载行
+            {"kind": "local", "path": r"C:\tiles\measured.tif", "title": "重复"},
+        ]
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"terrain_layers": plan})
+        self.assertEqual(errors, [])
+        terrain = rows["terrain"]
+        self.assertEqual(len(terrain), 3)
+        self.assertEqual([row["file-order-index"] for row in terrain], [0, 1, 2])
+        self.assertIsNone(terrain[0].get("stack"))
+        self.assertTrue(all(row["stack"] for row in terrain[1:]))
+
+        measured, library, supplement = terrain
+        # 本地层（项目实测）：tif 模式 + 层标题当库内地形名
+        self.assertEqual(measured["tif"], r"C:\tiles\measured.tif")
+        self.assertEqual(measured["terrain-name"], "实测地形")
+        self.assertTrue(measured["mount-site"])
+        self.assertEqual(measured["access-level"], 2)
+        self.assertEqual(measured["target-epsg"], 4531)
+        self.assertIsNone(measured.get("geodata"))
+        # 库内层（补充分幅）：geodata 模式，tif 专属列全部压空
+        self.assertEqual(library["geodata"], "G-TILE-1")
+        self.assertIsNone(library["tif"])
+        self.assertIsNone(library["mount-site"])
+        self.assertIsNone(library["wkt-file"])
+        self.assertIsNone(library["access-level"])
+        # 第二份本地层名称回退到文件名去扩展名
+        self.assertEqual(supplement["tif"], r"C:\tiles\supplement.tif")
+        self.assertEqual(supplement["terrain-name"], "supplement")
+        self.assertTrue(any("不再使用" in w for w in warnings), warnings)
+
+    def test_terrain_layers_single_local_keeps_manual_name(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"terrain_layers": [{"kind": "local", "path": r"C:\t\a.tif"}],
+             "terrain_name": "北区地形", "target_epsg": "4547"})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["terrain"][0]["terrain-name"], "北区地形")
+        self.assertEqual(rows["terrain"][0]["target-epsg"], 4547)
+
+    def test_terrain_layers_multi_local_ignores_manual_name(self):
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"terrain_layers": [{"kind": "local", "path": r"C:\t\a.tif"},
+                                {"kind": "local", "path": r"C:\t\b.tif"}],
+             "terrain_name": "统一名"})
+        self.assertEqual(errors, [])
+        self.assertEqual([row["terrain-name"] for row in rows["terrain"]],
+                         ["a", "b"])
+        self.assertTrue(any("忽略人工地形名称" in w for w in warnings), warnings)
+
+    def test_roughness_layers_local_writes_tif_row(self):
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"roughness_layers": [
+                {"kind": "local", "path": r"C:\proj\03-WT输入\粗糙度\rough1.tif",
+                 "title": "实测粗糙度"},
+                {"kind": "library", "selector": "ROUGH-TILE-1",
+                 "title": "库内粗糙度分幅"},
+            ],
+             "roughness_index": "CLC2018.txt",
+             "target_epsg": "4547"})
+        self.assertEqual(errors, [])
+        local, library = rows["roughness"]
+        # 本地层：登记+挂载一步（写者 --tif），默认 RoughValue，不强制对照表
+        self.assertEqual(local["site"], "SYNTH")
+        self.assertIsNone(local["source"])
+        self.assertIsNone(local["geodata"])
+        self.assertEqual(local["tif"], r"C:\proj\03-WT输入\粗糙度\rough1.tif")
+        self.assertEqual(local["title"], "实测粗糙度")
+        self.assertEqual(local["target-epsg"], 4547)
+        self.assertEqual(local["info-type"], "roughvalue")
+        self.assertEqual(local["file-order-index"], 0)
+        self.assertIsNone(local.get("stack"))
+        self.assertIs(local["replace"], False)
+        self.assertNotIn("index-file", local)
+        # 库内层：geodata 形状 + 只认人工显式对照表
+        self.assertEqual(library["geodata"], "ROUGH-TILE-1")
+        self.assertIsNone(library["source"])
+        self.assertIs(library["replace"], False)
+        self.assertTrue(library["stack"])
+        self.assertEqual(library["index-file"], "CLC2018.txt")
+        self.assertTrue(any("项目本地 .tif" in w for w in warnings), warnings)
+        # 已人工指定目标 EPSG：不应再提示默认 4531
+        self.assertFalse([w for w in warnings if "EPSG:4531" in w], warnings)
+
+    def test_roughness_layers_local_without_target_epsg_warns_default(self):
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"roughness_layers": [
+                {"kind": "local", "path": r"C:\proj\rough1.tif"}]})
+        self.assertEqual(errors, [])
+        self.assertIsNone(rows["roughness"][0]["target-epsg"])
+        self.assertTrue(any("4531" in w for w in warnings), warnings)
+
+    def test_new_layer_keys_win_over_legacy_selections(self):
+        """新旧键同时存在时以有序计划为准（Launcher 迁移期会同时带上旧键）。"""
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"terrain_layers": [{"kind": "library", "selector": "NEW-T"}],
+             "terrain_selections": ["LEGACY-T"],
+             "roughness_layers": [{"kind": "library", "selector": "NEW-R"}],
+             "roughness_selections": ["LEGACY-R"]})
+        self.assertEqual(errors, [])
+        self.assertEqual([row["geodata"] for row in rows["terrain"]], ["NEW-T"])
+        self.assertEqual([row["geodata"] for row in rows["roughness"]], ["NEW-R"])
+
+    def test_layer_list_normalizes_and_dedupes(self):
+        plan = fill._layer_list({"k": [
+            {"kind": "LOCAL", "path": r"C:\t\a.tif"},
+            {"kind": "local", "path": r"C:\T\A.TIF"},
+            "bad",
+            {"kind": "local"},
+            {"kind": "library", "selector": "G1"},
+            {"kind": "library", "selector": "g1"},
+            {"kind": "stream", "x": 1},
+        ]}, "k")
+        self.assertEqual(plan, [
+            {"kind": "local", "path": r"C:\t\a.tif", "title": "a"},
+            {"kind": "library", "selector": "G1", "title": "G1"},
+        ])
+
+
+class TestBuildWorkbookLayerInputs(unittest.TestCase):
+    """build_workbook 的层输入存在性核验（落盘前报错，不留半成品）。"""
+
+    def test_missing_local_layer_paths_are_errors(self):
+        work = Path(tempfile.mkdtemp(prefix="layer_inputs_"))
+        self.addCleanup(lambda: shutil.rmtree(work, ignore_errors=True))
+        curve = work / "WT6250D220_A.4.wtg"
+        curve.write_text("fixture", encoding="utf-8")
+        summary = _summary(turbine_curve=str(curve))
+        overrides = {
+            "terrain_layers": [{"kind": "local", "path": r"C:\nope\terrain.tif"}],
+            "roughness_layers": [{"kind": "local", "path": r"C:\nope\rough.tif"}],
+        }
+        target = work / "out.xlsx"
+        # 项目解析走真实解析器；这里只替换它的产物，聚焦层输入核验。
+        with mock.patch.object(fill.wp, "summarize_project_work_dir",
+                               return_value=summary), \
+                mock.patch.object(fill.wp, "collect_points",
+                                  return_value=SYNTH_POINTS):
+            result = fill.build_workbook(str(work), target, overrides=overrides)
+        self.assertFalse(result.ok)
+        self.assertIn("地形文件不存在：{}".format(r"C:\nope\terrain.tif"), result.errors)
+        self.assertIn("粗糙度文件不存在：{}".format(r"C:\nope\rough.tif"), result.errors)
+        self.assertFalse(target.exists())
+
+    def test_missing_roughness_local_path_errors_even_without_terrain_plan(self):
+        """旧口径（单份项目 tif）下，粗糙度计划里的本地文件也必须核存在。"""
+        work = Path(tempfile.mkdtemp(prefix="layer_inputs_"))
+        self.addCleanup(lambda: shutil.rmtree(work, ignore_errors=True))
+        terrain = work / "terrain.tif"
+        terrain.write_text("fixture", encoding="utf-8")
+        curve = work / "WT6250D220_A.4.wtg"
+        curve.write_text("fixture", encoding="utf-8")
+        summary = _summary(terrain_file=str(terrain), turbine_curve=str(curve))
+        target = work / "out.xlsx"
+        with mock.patch.object(fill.wp, "summarize_project_work_dir",
+                               return_value=summary), \
+                mock.patch.object(fill.wp, "collect_points",
+                                  return_value=SYNTH_POINTS):
+            result = fill.build_workbook(
+                str(work), target,
+                overrides={"roughness_layers": [
+                    {"kind": "local", "path": str(work / "gone.tif")}]})
+        self.assertFalse(result.ok)
+        self.assertIn("粗糙度文件不存在：{}".format(str(work / "gone.tif")),
+                      result.errors)
+        self.assertFalse([e for e in result.errors if "地形文件不存在" in e])
+        self.assertFalse(target.exists())
 
 
 class TestBuildWorkbookNoFiles(unittest.TestCase):

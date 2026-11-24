@@ -66,6 +66,41 @@ def _is_roughness(name):
     return any(k in name.lower() for k in _ROUGHNESS_KEYWORDS)
 
 
+_INPUT_ROOT_NAME = "03-WT输入"
+_OUTPUT_ROOT_NAME = "04-WT输出"
+
+
+def _natural_key(text):
+    """自然排序键：`分幅2` 排在 `分幅10` 前，避免字符串序把 10 排到 2 前面。"""
+    return [int(part) if part.isdigit() else str(part).lower()
+            for part in re.split(r"(\d+)", str(text or ""))]
+
+
+def resolve_input_root(work_dir):
+    """项目输入根：优先 `03-WT输入`，兼容 `03-WT输入文件` 等前缀变体。
+
+    返回 `(path, is_alias)`。找不到时返回规范路径（供诊断明确写出「缺少哪个目录」），
+    `is_alias=False`。别名只在规范目录不存在时启用，绝不覆盖规范目录的既有行为。
+    """
+    work_dir = (work_dir or "").strip().rstrip("\\/")
+    canonical = os.path.join(work_dir, _INPUT_ROOT_NAME) if work_dir else _INPUT_ROOT_NAME
+    if not work_dir:
+        return canonical, False
+    if os.path.isdir(canonical):
+        return canonical, False
+    try:
+        names = sorted(os.listdir(work_dir), key=_natural_key)
+    except OSError:
+        names = []
+    for name in names:
+        if not str(name).startswith(_INPUT_ROOT_NAME):
+            continue
+        candidate = os.path.join(work_dir, name)
+        if os.path.isdir(candidate):
+            return candidate, True
+    return canonical, False
+
+
 # ── 风机曲线槽位（A4：功率曲线 ≠ 推力曲线，禁止互相顶替）──
 # 推力曲线：文件名含「推力」/thrust，或独立的 ct 词元（避免 project 里误命中 ct）。
 _THRUST_CURVE_RE = re.compile(r"(^|[_\-\s.])ct([_\-\s.]|$)", re.IGNORECASE)
@@ -615,8 +650,8 @@ def _parse_work_dir(work_dir, project_params=None):
         return None
 
     project_name = os.path.basename(work_dir) or ""
-    input_root = os.path.join(work_dir, "03-WT输入")
-    output_root = os.path.join(work_dir, "04-WT输出")
+    input_root, input_root_alias = resolve_input_root(work_dir)
+    output_root = os.path.join(work_dir, _OUTPUT_ROOT_NAME)
     if not os.path.isdir(input_root):
         # 允许个别项目无输入目录，但输出目录必须有意义的处理见调用方；这里仅置标志
         pass
@@ -626,6 +661,8 @@ def _parse_work_dir(work_dir, project_params=None):
     rc = {
         "projectWorkDir": work_dir,
         "projectName": project_name,
+        "inputRoot": input_root,
+        "inputRootAlias": bool(input_root_alias),
     }
     text_ovr = {}
     path_prefix_ovr = {}
@@ -636,11 +673,13 @@ def _parse_work_dir(work_dir, project_params=None):
     # 就会把地形判成 ambiguous（2026-11-24 内网实测）。
     raster_files = _scan_files(input_root, (".tif", ".asc", ".tiff"))
     roughness_rasters = sorted(
-        p for p in raster_files
-        if _is_roughness(os.path.relpath(p, input_root)))
+        (p for p in raster_files
+         if _is_roughness(os.path.relpath(p, input_root))),
+        key=lambda p: _natural_key(os.path.relpath(p, input_root)))
     terrain_files = sorted(
-        p for p in raster_files
-        if not _is_roughness(os.path.relpath(p, input_root)))
+        (p for p in raster_files
+         if not _is_roughness(os.path.relpath(p, input_root))),
+        key=lambda p: _natural_key(os.path.relpath(p, input_root)))
     if roughness_rasters:
         rc["roughnessRasterFiles"] = list(roughness_rasters)
     power_curve_files, thrust_curve_files = _scan_curve_files(input_root)
@@ -1015,8 +1054,11 @@ def _parse_work_dir(work_dir, project_params=None):
     elif _rc_mast_id:
         rc["mastName"] = _rc_mast_id
 
-    if not any(v for v in (terrain_files, tim_files, wtg_files, coord_txts)) and not project_params:
-        # 既无输入文件也无人工参数时，视为未解析
+    if not any(v for v in (terrain_files, roughness_rasters, tim_files,
+                           wtg_files, coord_txts)) and not project_params:
+        # 既无输入文件也无人工参数时，视为未解析。
+        # 手工放进「粗糙度」子目录的栅格是合法输入（W15-A 首层挂载），不能把
+        # 整个项目判成「未解析」。
         return None
 
     return {
@@ -1060,7 +1102,7 @@ def list_mast_entries(work_dir):
     work_dir = (work_dir or "").strip().rstrip("\\/")
     if not work_dir or not os.path.isdir(work_dir):
         return []
-    input_root = os.path.join(work_dir, "03-WT输入")
+    input_root, _alias = resolve_input_root(work_dir)
     cft_path = _find_cft_info_file(input_root)
     return _parse_cft_info_file(cft_path)
 
@@ -1079,7 +1121,7 @@ def collect_points(work_dir):
     work_dir = (work_dir or "").strip().rstrip("\\/")
     if not work_dir or not os.path.isdir(work_dir):
         return []
-    input_root = os.path.join(work_dir, "03-WT输入")
+    input_root, _alias = resolve_input_root(work_dir)
     if not os.path.isdir(input_root):
         return []
 
@@ -1162,6 +1204,10 @@ def summarize_project_work_dir(work_dir, project_params=None):
     summary = {
         "project_name": rc.get("projectName", ""),
         "work_dir": rc.get("projectWorkDir", ""),
+        # 实际使用的输入根（标准 03-WT输入 或其前缀变体）；UI/诊断要显示真名，
+        # 不能把别名项目静默当成「没有文件」。
+        "input_root": rc.get("inputRoot", ""),
+        "input_root_alias": bool(rc.get("inputRootAlias")),
         "projection_abbrev": rc.get("projectionAbbrev", ""),
         "utm_x": rc.get("utmX", ""),
         "utm_y": rc.get("utmY", ""),
@@ -1238,7 +1284,8 @@ def _collect_mast_data_files(work_dir, summary):
         mast_names = [str(n) for n in summary.get("mast_ids") or []]
     if not mast_names:
         return []
-    input_root = os.path.join(summary.get("work_dir", ""), "03-WT输入")
+    input_root = str(summary.get("input_root") or "").strip() or resolve_input_root(
+        summary.get("work_dir", ""))[0]
     if not os.path.isdir(input_root):
         return []
     all_txt = _scan_files(input_root, (".txt",))
@@ -1286,10 +1333,15 @@ def diagnose_project_work_dir(work_dir):
     if not diag["exists"]:
         diag["hints"].append("目录不存在或无法访问：{}".format(work_dir))
         return diag
-    input_root = os.path.join(work_dir, "03-WT输入")
-    output_root = os.path.join(work_dir, "04-WT输出")
+    input_root, input_alias = resolve_input_root(work_dir)
+    output_root = os.path.join(work_dir, _OUTPUT_ROOT_NAME)
+    diag["input_root"] = input_root
+    diag["input_root_alias"] = bool(input_alias)
     diag["input_root_exists"] = os.path.isdir(input_root)
     diag["output_root_exists"] = os.path.isdir(output_root)
+    if input_alias:
+        diag["hints"].append(
+            "未找到标准 03-WT输入，使用目录别名：{}".format(input_root))
     if not diag["input_root_exists"]:
         diag["hints"].append("缺少 03-WT输入 目录（{0}）".format(input_root))
     if not diag["output_root_exists"]:

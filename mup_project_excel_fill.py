@@ -47,6 +47,8 @@ DEFAULT_AIR_DENSITY = 1.225
 # 所以映射表里的 builtin/file 语义要落成**真实源名**：内置索引恒为 ESA2020.txt
 # （wt_project_workdir_parser.DEFAULT_ROUGHNESS_INDEX_FILE），其 GUI 默认源名是 ESA10m_2020。
 DEFAULT_ROUGHNESS_SOURCE = "ESA10m_2020"
+# 与 mup_roughness_import.DEFAULT_TARGET_EPSG 同一口径（tif 登记的缺省投影）。
+DEFAULT_ROUGHNESS_EPSG = 4531
 
 _PROJECT_SOURCE_NOTE = "（映射表未定义取值来源）"
 
@@ -307,6 +309,45 @@ def _file_list(overrides: dict, key: str) -> list[str]:
     return result
 
 
+def _layer_list(overrides: dict, key: str) -> list[dict]:
+    """读取有序挂载计划（Launcher 的 terrainLayers / roughnessLayers）。
+
+    列表顺序 = 挂载顺序（preview② 的唯一真相）；每层只保留
+    kind=local(path) / kind=library(selector) + title。
+    """
+    raw = overrides.get(key) or []
+    if not isinstance(raw, list):
+        return []
+    result: list[dict] = []
+    seen: set = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        kind = _text(item.get("kind")).lower()
+        title = _text(item.get("title"))
+        if kind == "local":
+            path = _text(item.get("path"))
+            if not path:
+                continue
+            layer = {"kind": "local", "path": path,
+                     "title": title or os.path.splitext(_basename(path))[0]}
+            dedupe = ("local", os.path.normcase(os.path.abspath(path)))
+        elif kind == "library":
+            selector = _text(item.get("selector"))
+            if not selector:
+                continue
+            layer = {"kind": "library", "selector": selector,
+                     "title": title or selector}
+            dedupe = ("library", selector.lower())
+        else:
+            continue
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        result.append(layer)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # 映射（纯函数：summary + points → 各 sheet 的行）
 # ---------------------------------------------------------------------------
@@ -357,8 +398,10 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
       · cfd_threads —— CFD 计算核数（写者 --threads → DAS_NumberThreads）；
       · synthesis_parallel_core —— 综合并行核数（synthesis sheet 的 parallel-core）；
       · roughness_source / roughness_index —— 粗糙度库内源名与索引文件；
+      · terrain_layers / roughness_layers —— 有序挂载计划（preview②）；
+        列表顺序=挂载顺序，local 层在前（项目实测）、库内补充在后；
       · terrain_selections / roughness_selections —— 资料库扫描/选择结果
-        （GeoData 条目列表；多选=多层挂载，第 2 层起 stack=True）；
+        （GeoData 条目列表；旧键兼容，新键缺席时生效）；
       · terrain_files —— 项目文件夹里的多份地形 tif（多选=多层挂载）；
       · mapping_step —— 绘图步长（角点跨度按它取整）。
 
@@ -443,6 +486,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     # 用户口径（2026-11-23）：内网仓库里有分幅地形/粗糙度时不必再输入本地文件；
     # 资料库扫描/选择的结果直接挂库内 GeoData 条目（已登记文件或 OGC 都行）。
     # 多分幅 = 多行：第 2 层起 stack=True，FileOrderIndex 按选择顺序 0,1,2…
+    # 有序挂载计划（preview②）：列表顺序 = 挂载顺序，项目实测层在前。
+    # 新键优先；缺席时才回落到 2026-11-23 的 selections/files 旧口径。
+    terrain_layers = _layer_list(overrides, "terrain_layers")
     terrain_selections = _selection_list(overrides, "terrain_selections")
     terrain_files = _file_list(overrides, "terrain_files")
     terrain_file = _text(summary.get("terrain_file"))
@@ -456,14 +502,62 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                     or _epsg_from_selection(summary.get("terrain_selection")))
     # 写者要求 target-epsg 与 tif GeoKeys 一致（user-defined 除外）：提前拦住，
     # 别等写完工作簿到 apply 阶段才被拒。
-    if (not terrain_selections and target_epsg_override and parsed_terrain_epsg
+    terrain_plan_has_local = any(layer["kind"] == "local" for layer in terrain_layers)
+    uses_project_tif = (terrain_plan_has_local
+                        if terrain_layers else not terrain_selections)
+    if (uses_project_tif and target_epsg_override and parsed_terrain_epsg
             and target_epsg_override != parsed_terrain_epsg):
         errors.append(
             "地形：人工目标 EPSG({}) 与 tif GeoKeys({}) 不一致，写者会拒绝；"
             "请改正（tif 无可用 EPSG 时才会用人工值）".format(
                 target_epsg_override, parsed_terrain_epsg))
     terrain_name_override = _text(overrides.get("terrain_name"))
-    if terrain_selections:
+    if terrain_layers:
+        # 挂载计划：逐层产行，列表顺序即 FileOrderIndex；第 1 层不叠加。
+        # 本地层走 tif 模式（项目实测），库内条目走 geodata 模式（补充分幅）。
+        if terrain_file and any(layer["kind"] == "library" for layer in terrain_layers):
+            warnings.append("地形：已按挂载计划选择资料库条目，项目文件夹里的 .tif 不再使用")
+        local_total = sum(1 for layer in terrain_layers
+                          if layer["kind"] == "local")
+        if local_total:
+            warnings.append("地形：使用挂载计划里的 {} 份项目本地 .tif（项目实测层）"
+                            .format(local_total))
+            if terrain_epsg is None:
+                warnings.append("terrain target-epsg 留空：terrain_selection={!r} 解析不出 EPSG 号"
+                                .format(_text(summary.get("terrain_selection"))))
+            if terrain_name_override and local_total > 1:
+                warnings.append("地形：多分幅时忽略人工地形名称（{}），各幅用文件名".format(
+                    terrain_name_override))
+        rows["terrain"] = []
+        for index, layer in enumerate(terrain_layers):
+            if layer["kind"] == "library":
+                rows["terrain"].append({
+                    "site": site_name,
+                    "mount-stream": None,
+                    "tif": None,
+                    "mount-site": None,
+                    "wkt-file": None,
+                    "access-level": None,
+                    "geodata": layer["selector"],
+                    "file-order-index": index,
+                    "stack": True if index else None,
+                })
+                continue
+            name = layer["title"]
+            if local_total == 1 and terrain_name_override:
+                name = terrain_name_override
+            rows["terrain"].append({
+                "site": site_name,
+                "mount-stream": None,
+                "tif": layer["path"],
+                "terrain-name": name,
+                "target-epsg": terrain_epsg,
+                "mount-site": True,
+                "access-level": 2,
+                "file-order-index": index,
+                "stack": True if index else None,
+            })
+    elif terrain_selections:
         if terrain_file:
             warnings.append("地形：已选择资料库条目 {} 个，项目文件夹里的 .tif 不再使用"
                             .format(len(terrain_selections)))
@@ -537,8 +631,54 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     rough_override_index = _text(overrides.get("roughness_index"))
     rough_index = rough_override_index or _text(summary.get("roughness_index"))
     rough_source = rough_override_source or DEFAULT_ROUGHNESS_SOURCE
+    # 有序挂载计划（preview②）：本地 tif 层在前（项目实测），库内分幅只是补充。
+    roughness_layers = _layer_list(overrides, "roughness_layers")
     roughness_selections = _selection_list(overrides, "roughness_selections")
-    if roughness_selections:
+    if roughness_layers:
+        # 本地层 → rough-sheet 的 tif 行（写者 --tif：登记进副本 vault + 挂载，
+        # 一步完成；默认 RoughValue，不强制索引对照表）。
+        # 库内层 → geodata 行（与旧 selections 分支同列形状）。
+        local_total = sum(1 for layer in roughness_layers
+                          if layer["kind"] == "local")
+        if local_total:
+            warnings.append("粗糙度：使用挂载计划里的 {} 份项目本地 .tif"
+                            "（登记进副本 vault 并挂载）".format(local_total))
+            if not target_epsg_override:
+                warnings.append(
+                    "粗糙度：本地 tif 登记按写者默认 EPSG:{}；若 tif GeoKeys 不同，"
+                    "请在预览⑤填目标 EPSG 或在工作簿 target-epsg 列改正（写者会拒绝"
+                    "不一致的投影）".format(DEFAULT_ROUGHNESS_EPSG))
+        rows["roughness"] = []
+        for index, layer in enumerate(roughness_layers):
+            if layer["kind"] == "local":
+                rows["roughness"].append({
+                    "site": site_name,
+                    "source": None,
+                    "geodata": None,
+                    "tif": layer["path"],
+                    "title": layer["title"],
+                    "target-epsg": target_epsg_override,
+                    "info-type": "roughvalue",
+                    "file-order-index": index,
+                    "stack": True if index else None,
+                    "replace": False,
+                })
+                continue
+            row: dict = {
+                "site": site_name,
+                # 模板第 2 行的默认 source/replace 会经 merged 合并进每一行：
+                # source 与 geodata 互斥、replace 与 stack 互斥，必须显式清掉。
+                "source": None,
+                "replace": False,
+                "geodata": layer["selector"],
+                "file-order-index": index,
+                "stack": True if index else None,
+            }
+            # 只认人工显式指定的对照表（summary 的默认索引名不能套到库内条目上）。
+            if rough_override_index:
+                row["index-file"] = rough_override_index
+            rows["roughness"].append(row)
+    elif roughness_selections:
         rows["roughness"] = []
         for index, selector in enumerate(roughness_selections):
             row: dict = {
@@ -1393,7 +1533,9 @@ def build_workbook(work_dir: str, out_xlsx: Path, *, template: Optional[Path] = 
 
     overrides 支持：
       · site_name / synthesis_name —— Launcher 的「站点名 / 综合名覆盖」；
-      · terrain_selections / roughness_selections —— 资料库扫描/选择结果；
+      · terrain_layers / roughness_layers —— 有序挂载计划（preview② 的新键；
+        列表顺序=挂载顺序，local 层在前/库内补充层在后；优先于下面的旧键）；
+      · terrain_selections / roughness_selections —— 资料库扫描/选择结果（旧键兼容）；
       · mapping_step —— 绘图步长（缺省从模板 mapping 行读）；角点跨度按它取整；
       · 其余键与 `build_rows` 的文档一致（CFD 细节 / 综合标准版式 / 极风），
         空值表示「不覆盖」，由生成器与写者按各自默认口径兜底。
@@ -1433,9 +1575,15 @@ def build_workbook(work_dir: str, out_xlsx: Path, *, template: Optional[Path] = 
     # 输入文件本体在不在是「材料」问题：build_rows 只管映射（保持纯函数可单测），
     # 落盘前在这里统一核一次，报错信息带上真实路径（早于写盘，不留半成品）。
     # 已选资料库地形条目时，项目里的 .tif 不再参与，不能拿它的存在性拦链。
-    terrain_selected = bool(_selection_list(merged_overrides, "terrain_selections"))
-    if terrain_selected:
-        terrain_inputs: list[str] = []
+    terrain_layers_ov = _layer_list(merged_overrides, "terrain_layers")
+    roughness_layers_ov = _layer_list(merged_overrides, "roughness_layers")
+    # 有挂载计划时按层核对本地文件（库内条目只查库，不查文件）；
+    # 完全没有新键时才走旧口径（selections/files/单份 summary tif）。
+    if terrain_layers_ov:
+        terrain_inputs = [layer["path"] for layer in terrain_layers_ov
+                          if layer["kind"] == "local"]
+    elif _selection_list(merged_overrides, "terrain_selections"):
+        terrain_inputs = []
     else:
         terrain_inputs = _file_list(merged_overrides, "terrain_files") \
             or ([_text(summary.get("terrain_file"))]
@@ -1443,6 +1591,9 @@ def build_workbook(work_dir: str, out_xlsx: Path, *, template: Optional[Path] = 
     for path in terrain_inputs:
         if not os.path.isfile(path):
             result.errors.append("地形文件不存在：{}".format(path))
+    for layer in roughness_layers_ov:
+        if layer["kind"] == "local" and not os.path.isfile(layer["path"]):
+            result.errors.append("粗糙度文件不存在：{}".format(layer["path"]))
     curve_path = _text(summary.get("turbine_curve"))
     if curve_path and not os.path.isfile(curve_path):
         result.errors.append("机型功率曲线文件不存在：{}".format(curve_path))

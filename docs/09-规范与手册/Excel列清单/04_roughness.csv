@@ -15,3 +15,6 @@ roughness,13,tile-deg,int,,,分幅边长（度）；留空=3（粗糙度口径�
 roughness,14,area-latlon,str,,,"计算区域地理范围 minLat,minLon,maxLat,maxLon（用户填）；留空=分幅覆盖判定为 unknown"
 roughness,15,geodata,str,,,资料库条目（GeoData Id 或 Title，Nature=粗糙度）；与 source 二选一，多分幅=多行 + stack
 roughness,16,stack,bool,,,在既有粗糙度挂载之外再挂一层（不删既有行；分幅叠加用）
+roughness,17,tif,path,,,项目本地粗糙度 GeoTIFF（--tif：登记进副本 vault 并挂载；与 source / geodata 三选一；必须配 site）
+roughness,18,title,str,,,tif 模式登记到 dbo.GeoData 的标题（默认=文件名去扩展名）
+roughness,19,target-epsg,int,,,tif 模式的登记投影（必须与 tif GeoKeys 一致；留空=4531，写者会拒绝不一致的投影）

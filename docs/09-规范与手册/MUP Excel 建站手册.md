@@ -448,11 +448,15 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 | `tiles` | str | | 分幅名清单（`,` `，` `;` `；` 分隔，如 `N24E099;N24E100`）。**不产生 CLI 参数**，只解析+校验+进报告 |
 | `tile-deg` | int | | 分幅边长（度）；留空 = 3（粗糙度口径）。只在填了 `tiles` 时生效 |
 | `area-latlon` | str | | 计算区域地理范围 `minLat,minLon,maxLat,maxLon`。留空 = 覆盖判定 `unknown` |
-| `geodata` | str | | 资料库条目（`dbo.GeoData` 的 Id 或 Title，`Nature=2`）→ `--geodata`。与 `source` 二选一；文件型条目 + Index/Code/RGB（`info-type` 2/3/4）必须给 `index-file`。多分幅写多行并配 `stack`。条目还没登记进 `dbo.GeoData` 的，先按 §5.4.1 登记 |
+| `geodata` | str | | 资料库条目（`dbo.GeoData` 的 Id 或 Title，`Nature=2`）→ `--geodata`。与 `source` / `tif` 三选一；文件型条目 + Index/Code/RGB（`info-type` 2/3/4）必须给 `index-file`。多分幅写多行并配 `stack`。条目还没登记进 `dbo.GeoData` 的，先按 §5.4.1 登记 |
 | `stack` | bool | | 在既有粗糙度挂载之外再挂一层（不删既有行）；分幅叠加用 |
+| `tif` | path | | 项目本地粗糙度 GeoTIFF → `--tif`：**一步完成登记进副本 vault + 挂到 `site`**（默认 `info-type=roughvalue`，不强制对照表；写者会拒绝与 tif GeoKeys 不一致的 `target-epsg`）。与 `source` / `geodata` 三选一；tif 行必须能解析出 `site`；需要 `--vault-root`（编排器按连接配置的副本 vault 传入） |
+| `title` | str | | 仅 tif 模式：登记到 `dbo.GeoData` 的 `Title`（默认=文件名去扩展名）；同名已存在 ⇒ `CONFLICT`，不会静默复用 |
+| `target-epsg` | int | | 仅 tif 模式：登记投影；留空=4531。必须与 tif GeoKeys 一致（user-defined 32767 除外） |
 
 判据：`site` 与 `default_site` 至少要有一个（`validate_tables` 里 fail-closed）；
-`source` 与 `geodata` 必须恰好给一个；链探针 `roughness_mounted` 只要求站点上
+`source` / `geodata` / `tif` 必须**恰好给一个**（三选一，混填直接 `EXIT_INPUT`）；
+链探针 `roughness_mounted` 只要求站点上
 **至少 1 行**粗糙度（判别值族 `MTDSiteRoughnessData` / `MTDSiteRoughnessDataWithDatabase`
 都算）；写者自己的写后校验才按「既有行 + 1」（`stack` 时）核对本次新增。
 `info-type` 与索引文件族对不上时写者默认拒绝（`ImportCode.INPUT`，如
@@ -466,6 +470,21 @@ CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
 都不产生，分幅清单只进报告 `tile_plan.roughness`。真正挂载用 `geodata` + `stack`
 （文件型条目现由 `mup_roughness_import` 的 `MTDSiteEnvironmentFileDataSource` 通路支持）。
 
+**项目本地 tif 一步登记+挂载（2026-11-25）**：`tif` 行由写者 `--tif` 处理——先按
+§5.4.1 的复制登记写 `Files` + `GeoData` 两行（文件复制进副本 vault 的
+`DATAFILES\ROUGHNESS`），再用新条目 Id 走 `--geodata` 挂载。任一步失败会撤掉本次写入：
+登记失败 → 不进入挂载；挂载失败 → 撤登记两行 + 撤刚复制的文件（外部 `--file-journal`
+存在时文件撤销权交给编排器）。因此 roughness 与 terrain 一样在文件 journal 集合里——
+编排器会给**每一行**粗糙度调用追加 `--file-journal`（`source`/`geodata` 挂载行忽略它，
+只接受不报错）。tif 行的合并回滚写在该步 `rollback.sql`（挂载回滚 + 登记回滚，逆序），
+链级级联回滚只认这一份。
+
+**总控台预览②的挂载计划**按列表顺序产出上述行：项目本地层在前（`tif` 行），库内
+补充层在后（`geodata` 行）；第 1 层不填 `stack`，其余 `stack=true`，`file-order-index`
+按 0,1,2… 递增。完整计划存 `project.params.json` 的 `terrainLayers` / `roughnessLayers`，
+由 Launcher 翻译成 `terrain_layers` / `roughness_layers` 覆盖项；旧键
+`terrain_selections` / `roughness_selections` / `terrain_files` 只在新键缺席时生效。
+
 > **验证状态（必读）**：文件型粗糙度（`geodata` 指向 `MTDFileRoughness` 条目）在 MUP
 > 1.10.1 生产库**零金样**；基类行 `MTDSiteRoughnessData` + `Density/ValueInformation`
 > 的组合是**程序集推断**。2026-11-23 已在副本库跑通 adopt → `--geodata` → apply →
@@ -477,12 +496,14 @@ CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
 
 `geodata` 列只认 `dbo.GeoData` 里**已有**的条目。分幅 tif 可能已在副本 vault、但库
 里没有对应行——此时先用写者登记。登记的核心是写 `Files` + `GeoData` 两行；不带
-`--site` 时不挂站（地形 `--tif` 带 `--site` 可在同一事务里顺带挂载）：
+`--site` 时不挂站；带 `--site` 的 `--tif` 在登记成功后紧接着挂载（地形、粗糙度同构；
+粗糙度 Excel 侧见 §5.4 的 `tif` 列）：
 
 | 模式 | 粗糙度 | 地形 | 文件动作 | 失败/回滚 |
 |---|---|---|---|---|
 | 复制登记 | `--register-file <tif>` | `--tif <tif>`（不带 `--site` 即纯登记） | 复制进副本 vault（`DATAFILES\ROUGHNESS` / `DATAFILES\OROGRAPHY`），写文件 journal | 撤库 + 撤刚复制的那一个文件；源文件不动 |
 | 采用登记 | `--adopt-vault-file <tif>` | `--adopt-vault-file <tif>` | **不复制、不写 journal** | 只撤库里的两行；**原文件绝不动** |
+| 登记+挂载 | `--tif <tif> --site <站点>` | `--tif <tif> --site <站点>`（Excel `mount-site`） | 同复制登记 | 登记失败→不挂载；挂载失败→撤登记两行 + 撤文件；合并回滚写该步 `rollback.sql` |
 
 两种模式写出的列值完全一致（`Files.Path` 用相对 vault 根的路径，含子目录；
 粗糙度 `Discriminator=MTDFileRoughness`、地形 `MTDFileOrography`；`GeoData` 一律

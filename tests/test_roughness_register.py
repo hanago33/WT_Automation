@@ -457,6 +457,301 @@ class TestRegisterCli(RegisterTestBase):
 
 
 
+class TestTifMode(RegisterTestBase):
+    """--tif：项目本地粗糙度 tif 一步「登记进副本 vault + 挂载」（W15-A）。
+
+    登记与挂载各自已有独立测试；这里钉的是合并编排的契约：
+      · mount_spec.geodata 必须取登记结果的 geodata_id；
+      · 一份 out_dir/rollback.sql = 挂载回滚 + 登记回滚（逆序）；
+      · 挂载失败 → 撤登记 DB 行；vault 文件归外部 journal 或本调用撤；
+      · dry-run 不做挂载（新条目还不在库里）。
+    """
+
+    def mount_spec(self, **kw):
+        base = dict(site="DEMO", source="", geodata="",
+                    info_type=r.VALUE_INFORMATION["roughvalue"])
+        base.update(kw)
+        return r.RoughnessSpec(**base)
+
+    def test_dry_run_reports_mount_pending(self):
+        registered = mw.ImportResult(True, mw.ImportCode.OK, "dry-run 完成", data={
+            "plan": {"geodata_id": "G-NEW", "title": "rough1"},
+            "vault": {"write_root": "V"}})
+        with mock.patch.object(r, "run_register", return_value=registered) as reg, \
+                mock.patch.object(r, "run") as mount:
+            out = r.run_tif_mount(self.spec(), self.mount_spec(), VERIFY_DB,
+                                  apply=False, vault_root=self.vault,
+                                  out_dir=self.tmp / "tif_out")
+        self.assertTrue(out.ok, out.message)
+        self.assertTrue(out.data["mount_pending"])
+        self.assertEqual(out.data["plan"]["geodata_id"], "G-NEW")
+        self.assertEqual(out.data["register_plan"], out.data["plan"])
+        self.assertTrue(out.data["mount_out_dir"].endswith("mount"))
+        self.assertEqual(mount.call_count, 0)
+        self.assertFalse(reg.call_args.kwargs["apply"])
+
+    def test_register_failure_stops_before_mount(self):
+        failed = mw.ImportResult(False, mw.ImportCode.CONFLICT, "Files.Path 已存在")
+        with mock.patch.object(r, "run_register", return_value=failed), \
+                mock.patch.object(r, "run") as mount:
+            out = r.run_tif_mount(self.spec(), self.mount_spec(), VERIFY_DB,
+                                  apply=True, vault_root=self.vault,
+                                  out_dir=self.tmp / "tif_out")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, mw.ImportCode.CONFLICT)
+        self.assertEqual(mount.call_count, 0)
+
+    def test_register_without_geodata_id_is_verify_failure(self):
+        registered = mw.ImportResult(True, mw.ImportCode.OK, "ok",
+                                     data={"plan": {"title": "rough1"}})
+        with mock.patch.object(r, "run_register", return_value=registered), \
+                mock.patch.object(r, "run") as mount:
+            out = r.run_tif_mount(self.spec(), self.mount_spec(), VERIFY_DB,
+                                  apply=True, vault_root=self.vault,
+                                  out_dir=self.tmp / "tif_out")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, mw.ImportCode.VERIFY)
+        self.assertIn("geodata_id", out.message)
+        self.assertEqual(mount.call_count, 0)
+
+    def test_apply_registers_then_mounts_new_geodata(self):
+        """登记真实落地（假库写 SQL）：vault 文件复制 → 挂载用新 geodata_id。"""
+        mount_rb = "-- mount rollback\nDELETE FROM dbo.Case_EnvironmentDatas;"
+        calls: list = []
+
+        def fake_mount(spec, db, apply=False, allow_prod=False, out_dir=None):
+            calls.append({"spec": spec, "apply": apply})
+            path = Path(out_dir) / "rollback.sql"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(mount_rb, encoding="utf-8")
+            return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过",
+                                   data={"plan": {"rollback_sql": mount_rb,
+                                                  "env_id": "E1"}})
+
+        with patched_db(), \
+                mock.patch.object(mw, "_run_sql", return_value=(True, "", "")), \
+                mock.patch.object(r, "_verify_register",
+                                  return_value=mw.ImportResult(
+                                      True, mw.ImportCode.OK, "ok",
+                                      data={"checks": {}})), \
+                mock.patch.object(r, "run", side_effect=fake_mount):
+            out = r.run_tif_mount(self.spec(), self.mount_spec(), VERIFY_DB,
+                                  apply=True, vault_root=self.vault,
+                                  out_dir=self.tmp / "tif_out")
+        self.assertTrue(out.ok, out.message)
+        vault_file = Path(out.data["vault_file"])
+        self.assertTrue(vault_file.is_file())
+        self.assertEqual(vault_file.read_bytes(), self.tif.read_bytes())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["spec"].geodata,
+                         out.data["register"]["geodata_id"])
+        self.assertTrue(calls[0]["apply"])
+        register_rb = (self.tmp / "tif_out" / "register" / "rollback.sql") \
+            .read_text(encoding="utf-8").strip()
+        combined = (self.tmp / "tif_out" / "rollback.sql") \
+            .read_text(encoding="utf-8")
+        self.assertEqual(combined, mount_rb + "\n" + register_rb)
+        self.assertEqual(out.data["plan"]["rollback_sql"], combined)
+        self.assertTrue((self.tmp / "tif_out" / "register" / "plan.json").is_file())
+
+    def test_registration_conflict_does_not_mount(self):
+        """登记冲突（同路径已存在）→ fail-closed，不进入挂载。"""
+        rows = {"FROM dbo.Files WHERE Path": [["existing-file-id"]],
+                "FROM dbo.GeoData WHERE Title": []}
+        with patched_db(rows), mock.patch.object(r, "run") as mount:
+            out = r.run_tif_mount(self.spec(), self.mount_spec(), VERIFY_DB,
+                                  apply=True, vault_root=self.vault,
+                                  out_dir=self.tmp / "tif_out")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, mw.ImportCode.CONFLICT)
+        self.assertEqual(mount.call_count, 0)
+
+    def _vault_file(self):
+        target = self.vault / "DATAFILES" / "ROUGHNESS" / "rough1.tif"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(self.tif.read_bytes())
+        return target
+
+    def _fake_register(self, vault_file, register_rb):
+        def fake(spec, db, apply=False, allow_prod=False, out_dir=None,
+                 vault_root=None, file_journal=None):
+            path = Path(out_dir) / "rollback.sql"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(register_rb, encoding="utf-8")
+            return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
+                "plan": {"geodata_id": "G-NEW"}, "vault_file": str(vault_file)})
+        return fake
+
+    def test_mount_failure_rolls_back_registration_and_removes_file(self):
+        register_rb = ("-- register rollback\nDELETE FROM dbo.GeoData WHERE Id='g';\n"
+                       "DELETE FROM dbo.Files WHERE Id='f';")
+        mount_rb = "-- mount rollback\nDELETE FROM dbo.Case_EnvironmentDatas;"
+        vault_file = self._vault_file()
+        seen = {}
+
+        def fake_mount(spec, db, apply=False, allow_prod=False, out_dir=None):
+            path = Path(out_dir) / "rollback.sql"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(mount_rb, encoding="utf-8")
+            return mw.ImportResult(False, mw.ImportCode.DB_WRITE, "boom")
+
+        def fake_rollback(db, sql):
+            seen["db"] = db
+            seen["sql"] = sql
+            return {"executed": True, "ok": True, "stdout": "", "stderr": "",
+                    "skipped": ""}
+
+        with mock.patch.object(r, "run_register",
+                               side_effect=self._fake_register(vault_file,
+                                                               register_rb)), \
+                mock.patch.object(r, "run", side_effect=fake_mount), \
+                mock.patch.object(mw, "_rollback_db", side_effect=fake_rollback):
+            out = r.run_tif_mount(self.spec(), self.mount_spec(), VERIFY_DB,
+                                  apply=True, vault_root=self.vault,
+                                  out_dir=self.tmp / "tif_out")
+        self.assertFalse(out.ok)
+        self.assertEqual(out.code, mw.ImportCode.DB_WRITE)
+        self.assertIn("登记已回滚", out.message)
+        self.assertIn("已撤", out.message)
+        self.assertEqual(seen["sql"], register_rb)
+        self.assertFalse(vault_file.exists())
+        self.assertEqual(out.data["file_cleanup"]["removed"], str(vault_file))
+        combined = (self.tmp / "tif_out" / "rollback.sql") \
+            .read_text(encoding="utf-8")
+        self.assertEqual(combined, mount_rb + "\n" + register_rb)
+        self.assertEqual(out.data["plan"]["rollback_sql"], combined)
+
+    def test_mount_failure_with_journal_leaves_file_to_orchestrator(self):
+        register_rb = "-- register rollback\nDELETE FROM dbo.GeoData WHERE Id='g';"
+        vault_file = self._vault_file()
+        journal = str(self.tmp / "journal.json")
+        captured = {}
+
+        def fake_mount(spec, db, apply=False, allow_prod=False, out_dir=None):
+            return mw.ImportResult(False, mw.ImportCode.DB_WRITE, "boom")
+
+        fake_reg = self._fake_register(vault_file, register_rb)
+
+        def recording_register(spec, db, apply=False, allow_prod=False,
+                               out_dir=None, vault_root=None, file_journal=None):
+            captured["file_journal"] = file_journal
+            return fake_reg(spec, db, apply=apply, allow_prod=allow_prod,
+                            out_dir=out_dir, vault_root=vault_root,
+                            file_journal=file_journal)
+
+        with mock.patch.object(r, "run_register",
+                               side_effect=recording_register), \
+                mock.patch.object(r, "run", side_effect=fake_mount), \
+                mock.patch.object(mw, "_rollback_db",
+                                  return_value={"executed": True, "ok": True}):
+            out = r.run_tif_mount(self.spec(), self.mount_spec(), VERIFY_DB,
+                                  apply=True, vault_root=self.vault,
+                                  out_dir=self.tmp / "tif_out",
+                                  file_journal=journal)
+        self.assertFalse(out.ok)
+        self.assertEqual(captured["file_journal"], journal)
+        # 外部 journal 是文件撤销面的 owner：本调用不得删文件
+        self.assertTrue(vault_file.is_file())
+        self.assertNotIn("file_cleanup", out.data)
+        self.assertIn("journal", out.message)
+
+    def test_mount_failure_keeps_file_when_registration_rollback_fails(self):
+        """登记行没撤掉时保留 vault 文件：删了会留下指向缺失文件的坏条目。"""
+        register_rb = "-- register rollback\nDELETE FROM dbo.GeoData WHERE Id='g';"
+        vault_file = self._vault_file()
+
+        def fake_mount(spec, db, apply=False, allow_prod=False, out_dir=None):
+            return mw.ImportResult(False, mw.ImportCode.DB_WRITE, "boom")
+
+        with mock.patch.object(r, "run_register",
+                               side_effect=self._fake_register(vault_file,
+                                                               register_rb)), \
+                mock.patch.object(r, "run", side_effect=fake_mount), \
+                mock.patch.object(mw, "_rollback_db",
+                                  return_value={"executed": True, "ok": False,
+                                                "stdout": "", "stderr": "denied",
+                                                "skipped": ""}):
+            out = r.run_tif_mount(self.spec(), self.mount_spec(), VERIFY_DB,
+                                  apply=True, vault_root=self.vault,
+                                  out_dir=self.tmp / "tif_out")
+        self.assertFalse(out.ok)
+        self.assertTrue(vault_file.is_file())
+        self.assertEqual(out.data["file_cleanup"]["kept"], str(vault_file))
+        self.assertIn("登记回滚未成功", out.message)
+        # 回滚失败也要留合并回滚脚本，编排器/人工可重试
+        combined = (self.tmp / "tif_out" / "rollback.sql") \
+            .read_text(encoding="utf-8")
+        self.assertIn(register_rb.splitlines()[-1], combined)
+
+
+class TestTifCli(RegisterTestBase):
+    """--tif 的 CLI 入口：必填项、互斥、默认值与产物。"""
+
+    def test_cli_tif_requires_site(self):
+        self.assertEqual(r.main(["--tif", str(self.tif), "--db", VERIFY_DB,
+                                 "--vault-root", str(self.vault)]), 2)
+
+    def test_cli_tif_requires_vault_root(self):
+        self.assertEqual(r.main(["--tif", str(self.tif), "--site", "DEMO",
+                                 "--db", VERIFY_DB]), 2)
+
+    def test_cli_tif_conflicts_with_other_sources(self):
+        for flag, value in (("--source", "rough:WC10_2020"),
+                            ("--geodata", "G1"),
+                            ("--register-file", str(self.tif)),
+                            ("--adopt-vault-file", str(self.tif))):
+            code = r.main(["--tif", str(self.tif), flag, value, "--site", "DEMO",
+                           "--vault-root", str(self.vault), "--db", VERIFY_DB])
+            self.assertEqual(code, 2, flag)
+
+    def test_cli_tif_forwards_specs_and_defaults(self):
+        captured = {}
+
+        def fake(register_spec, mount_spec, db, **kw):
+            captured.update(reg=register_spec, mount=mount_spec, kw=kw)
+            return mw.ImportResult(True, mw.ImportCode.OK, "dry-run", data={})
+
+        with mock.patch.object(r, "run_tif_mount", side_effect=fake):
+            code = r.main(["--tif", str(self.tif), "--site", "DEMO",
+                           "--vault-root", str(self.vault), "--db", VERIFY_DB,
+                           "--file-journal", str(self.tmp / "j.json"),
+                           "--file-order-index", "1", "--stack", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["reg"].file_path, self.tif)
+        self.assertEqual(captured["mount"].site, "DEMO")
+        self.assertEqual(captured["mount"].info_type,
+                         r.VALUE_INFORMATION["roughvalue"])
+        self.assertEqual(captured["mount"].file_order_index, 1)
+        self.assertTrue(captured["mount"].stack)
+        self.assertEqual(captured["kw"]["file_journal"], str(self.tmp / "j.json"))
+        self.assertEqual(captured["kw"]["vault_root"], self.vault)
+
+    def test_cli_tif_dry_run_writes_register_artifacts(self):
+        out = self.tmp / "tif_cli_out"
+        with patched_db():
+            code = r.main(["--tif", str(self.tif), "--site", "DEMO",
+                           "--vault-root", str(self.vault), "--db", VERIFY_DB,
+                           "--out-dir", str(out), "--json"])
+        self.assertEqual(code, 0)
+        self.assertTrue((out / "register" / "plan.json").is_file())
+        self.assertTrue((out / "register" / "apply.sql").is_file())
+        self.assertTrue((out / "register" / "rollback.sql").is_file())
+        # dry-run 不复制 vault 文件
+        self.assertFalse((self.vault / r.ROUGHNESS_REL / self.tif.name).exists())
+
+    def test_all_modes_accept_file_journal_flag(self):
+        """编排器给 roughness 每一行都追加 --file-journal ⇒ 所有模式都必须接受。"""
+        parser = r._build_parser()
+        for mode_args in (["--source", "rough:WC10_2020", "--site", "DEMO"],
+                          ["--geodata", "G1", "--site", "DEMO"],
+                          ["--register-file", str(self.tif)],
+                          ["--adopt-vault-file", str(self.tif)],
+                          ["--tif", str(self.tif), "--site", "DEMO"]):
+            args = parser.parse_args(mode_args + ["--db", VERIFY_DB,
+                                                  "--file-journal", "j.json"])
+            self.assertEqual(args.file_journal, "j.json", mode_args)
+
+
 class TestAdoptMode(RegisterTestBase):
     """采用模式（--adopt-vault-file）：文件已在 vault 里 ⇒ 只登记，不复制、不删。"""
 

@@ -68,6 +68,21 @@ class WizardPanelHarness(unittest.TestCase):
         self._db_list_patch.start()
         self.addCleanup(self._db_list_patch.stop)
         self.app._build_wizard_panel(self.container)
+        # 预览对话框是共享根下的 Toplevel：断言失败时后面的内联销毁不会执行，
+        # 残留窗口会把后续用例的 _preview_buttons() 混入旧按钮（级联失败）。
+        self.addCleanup(self._destroy_preview_toplevels)
+
+    def _destroy_preview_toplevels(self):
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                getattr(dialog, "destroy")()
+            except Exception:  # noqa: BLE001
+                pass
 
     def tearDown(self):
         # 共享根窗口不能销毁；只回收本用例自己的容器（守卫测试禁止该字面量）
@@ -481,7 +496,7 @@ class WizardPanelHarness(unittest.TestCase):
         return buttons
 
     def test_preview_has_add_local_files_button(self):
-        """本地地形列表旁必须有「添加文件…」按钮（浏览 .tif/.tiff）。"""
+        """挂载计划旁必须有「添加本地文件…」按钮（浏览 .tif/.tiff）。"""
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         self.app.project_work_dir = tmp
@@ -489,7 +504,7 @@ class WizardPanelHarness(unittest.TestCase):
             return_value=self._preview_summary(tmp))
         self.app._wizard_open_project_preview()
         labels = [str(button.cget("text")) for button in self._preview_buttons()]
-        self.assertTrue(any("添加文件" in text for text in labels), labels)
+        self.assertTrue(any("添加本地文件" in text for text in labels), labels)
         for dialog in [w for w in self.root.winfo_children()
                        if isinstance(w, tk.Toplevel)]:
             try:

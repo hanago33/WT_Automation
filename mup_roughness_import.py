@@ -1774,6 +1774,137 @@ def run_adopt(spec: RegisterSpec, db: str, apply: bool = False,
         "vault_file": str(write_root / plan.vault_rel_path), "vault": vault_note,
         "file_journal": applied.data.get("file_journal"), "warnings": warnings})
 
+def run_tif_mount(register_spec: RegisterSpec, mount_spec: RoughnessSpec,
+                  db: str, apply: bool = False, allow_prod: bool = False,
+                  out_dir: Optional[Path] = None,
+                  vault_root: Optional[Path] = None,
+                  file_journal=None) -> mw.ImportResult:
+    """项目本地 tif：登记进副本 vault（Files+GeoData）→ 同一次调用挂到站点。
+
+    为什么合并：粗糙度挂载只认 `dbo.GeoData` 里已登记的条目；分两步调用时，
+    第一步成功、第二步失败会在库里留下「已登记未挂载」的孤儿条目，链级回滚也
+    看不到第一步的文件写入。合并后：
+      · 登记失败 → 不挂载，直接返回；
+      · 挂载失败 → 撤登记的两行（DB）；vault 文件归 `--file-journal`（编排器）
+        或本调用删除（独立 CLI 没有外部 journal 时），两段结论都进 data；
+      · `out_dir/rollback.sql` = 挂载回滚 + 登记回滚（逆序），编排器级联回滚只认
+        这一份；`register/` 与 `mount/` 子目录各自保留 plan/apply/rollback 审计面。
+    """
+    work = Path(out_dir) if out_dir else Path(tempfile.gettempdir()) / "roughness_tif_out"
+    work.mkdir(parents=True, exist_ok=True)
+    register_work = work / "register"
+    mount_work = work / "mount"
+
+    registered = run_register(register_spec, db, apply=apply, allow_prod=allow_prod,
+                              out_dir=register_work, vault_root=vault_root,
+                              file_journal=file_journal)
+    if not registered.ok:
+        return registered
+    register_plan = registered.data.get("plan") or {}
+    geodata_id = str(register_plan.get("geodata_id") or "").strip()
+    if not geodata_id:
+        return mw.ImportResult(
+            False, mw.ImportCode.VERIFY,
+            "登记结果缺少 geodata_id，无法继续挂载",
+            data={"register": register_plan,
+                  "register_out_dir": str(register_work)})
+
+    if not apply:
+        # dry-run 时新条目还不在库里，挂载计划无法按真实行生成（owner 仍是
+        # build_plan）；如实标注 pending，不伪造 environment_data_id。
+        return mw.ImportResult(
+            True, mw.ImportCode.OK,
+            "dry-run 完成（未写库、未复制文件；挂载计划在 apply 时基于新 geodata_id 生成）",
+            data={"plan": register_plan, "register_plan": register_plan,
+                  "register_out_dir": str(register_work),
+                  "mount_out_dir": str(mount_work), "mount_pending": True,
+                  "vault": registered.data.get("vault")})
+
+    mount_spec.geodata = geodata_id
+    mounted = run(mount_spec, db, apply=True, allow_prod=allow_prod,
+                  out_dir=mount_work)
+
+    def _read_rollback(path: Path) -> str:
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    register_rollback = _read_rollback(register_work / "rollback.sql")
+    mount_plan = mounted.data.get("plan") if isinstance(mounted.data, dict) else None
+    mount_rollback = (str(mount_plan.get("rollback_sql") or "").strip()
+                      if isinstance(mount_plan, dict) else
+                      _read_rollback(mount_work / "rollback.sql"))
+    combined_rollback = "\n".join(
+        part for part in (mount_rollback, register_rollback) if part).strip()
+
+    def _write_combined_rollback(data: dict) -> dict:
+        if combined_rollback:
+            try:
+                (work / "rollback.sql").write_text(combined_rollback, encoding="utf-8")
+            except OSError:
+                pass
+            if isinstance(data.get("plan"), dict):
+                data["plan"] = dict(data["plan"], rollback_sql=combined_rollback)
+            else:
+                data["plan"] = {"rollback_sql": combined_rollback}
+        return data
+
+    if not mounted.ok:
+        data = dict(mounted.data or {})
+        data["register"] = register_plan
+        data["register_out_dir"] = str(register_work)
+        data["mount_out_dir"] = str(mount_work)
+        db_rollback = None
+        if register_rollback:
+            db_rollback = mw._rollback_db(db, register_rollback)
+            data["register_db_rollback"] = db_rollback
+        # 外部 journal（编排器）是文件撤销面的 owner；没有它时本调用自己删除
+        # 刚复制进来的 vault 文件，避免留下孤儿。若登记行没撤掉（DB 回滚失败），
+        # 保留文件更安全：删掉会让「已登记」条目指向缺失文件，坏数据更难修。
+        if file_journal is not None:
+            file_note = "；vault 文件已交给编排器 journal"
+        elif db_rollback is not None and not db_rollback.get("ok"):
+            vault_file = str(registered.data.get("vault_file") or "").strip()
+            data["file_cleanup"] = {"ok": False, "kept": vault_file,
+                                    "reason": "登记 DB 回滚未成功，保留文件"}
+            file_note = "；登记回滚未成功，vault 文件保留（见 data.file_cleanup）"
+        else:
+            vault_file = str(registered.data.get("vault_file") or "").strip()
+            if vault_file and os.path.isfile(vault_file):
+                try:
+                    os.remove(vault_file)
+                    data["file_cleanup"] = {"ok": True, "removed": vault_file}
+                except OSError as exc:  # noqa: BLE001
+                    data["file_cleanup"] = {"ok": False, "error": str(exc)}
+            cleanup = data.get("file_cleanup") or {}
+            if cleanup.get("ok"):
+                file_note = "，vault 文件已撤"
+            elif cleanup:
+                file_note = "，vault 文件撤销失败（见 data.file_cleanup）"
+            else:
+                file_note = "，vault 文件不在磁盘上（无需撤销）"
+        if db_rollback is None:
+            db_note = "登记未产回滚脚本"
+        elif db_rollback.get("ok"):
+            db_note = "登记已回滚"
+        else:
+            db_note = "登记回滚未成功（见 data.register_db_rollback）"
+        _write_combined_rollback(data)
+        return mw.ImportResult(
+            False, mounted.code,
+            "登记成功但挂载失败：{}（{}{}）".format(mounted.message, db_note, file_note),
+            issues=list(mounted.issues or []), data=data)
+
+    data = dict(mounted.data or {})
+    data["register"] = register_plan
+    data["register_out_dir"] = str(register_work)
+    data["mount_out_dir"] = str(mount_work)
+    data["vault_file"] = registered.data.get("vault_file")
+    _write_combined_rollback(data)
+    return mw.ImportResult(True, mw.ImportCode.OK, "登记并挂载成功", data=data)
+
+
 # --- CLI --------------------------------------------------------------------
 def _alias_int(text: str, table: dict[str, int], label: str) -> int:
     key = str(text).strip().lower()
@@ -1803,8 +1934,9 @@ def _build_parser() -> argparse.ArgumentParser:
                                         "文件型的 Index/Code/RGB 数值信息必须显式给）")
     p.add_argument("--unit", default="meter", help="单位：meter/feet/inch/mile 或 LengthUnit 数值（默认米=10000）")
     p.add_argument("--density", default="normal", help="森林密度：low/normal/high 或 1/2/3（默认中=2）")
-    p.add_argument("--info-type", default="index",
-                   help="数值信息：roughvalue/canopyheightvalue/code/index/rgb 或 0..4（默认 Index=3）")
+    p.add_argument("--info-type", default=None,
+                   help="数值信息：roughvalue/canopyheightvalue/code/index/rgb 或 0..4"
+                        "（缺省：挂载=index；--tif=roughvalue，避免强制对照表）")
     p.add_argument("--file-order-index", type=int, default=0, help="FileOrderIndex（金样=0）")
     p.add_argument("--use-rasterization", action="store_true", help="写 UseRasterization=1（金样=0）")
     p.add_argument("--replace", action="store_true",
@@ -1825,6 +1957,14 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="资料库登记：把一个粗糙度分幅文件登记进资料库"
                         "（Files + GeoData 两行，文件复制进 vault 的 DATAFILES\\ROUGHNESS）；"
                         "**不做挂载**（挂载另走 --geodata）")
+    p.add_argument("--tif",
+                   help="项目本地粗糙度 GeoTIFF：一步完成「登记进副本 vault（Files+GeoData）"
+                        "→ 挂到 --site」。必须配 --site 与 --vault-root；"
+                        "与 --source/--geodata/--register-file/--adopt-vault-file 互斥；"
+                        "缺省 info-type=roughvalue")
+    p.add_argument("--file-journal",
+                   help="文件 journal 路径（编排器传入）：--tif/--register-file 把新建的 "
+                        "vault 文件记录进去，链级回滚按它撤文件；挂载模式忽略")
     p.add_argument("--title", help="登记条目标题 GeoData.Title（默认取文件名去扩展名）")
     p.add_argument("--description", help="登记条目描述 GeoData.Description（默认空串）")
     p.add_argument("--access-level", type=int, default=2, choices=(0, 1, 2),
@@ -1845,6 +1985,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.tif:
+        conflicts = [flag for flag, value in (
+            ("--source", args.source), ("--geodata", args.geodata),
+            ("--register-file", args.register_file),
+            ("--adopt-vault-file", args.adopt_vault_file)) if value]
+        if conflicts:
+            print("[FAIL] --tif 与 {} 互斥：--tif 一步完成「登记进副本 vault + 挂载」，"
+                  "来源只能有一个".format(" / ".join(conflicts)))
+            return 2
+        return _main_tif(args)
     if args.register_file and args.adopt_vault_file:
         print("[FAIL] --register-file 与 --adopt-vault-file 互斥："
               "前者把文件复制进 vault，后者登记 vault 里已有的文件")
@@ -1858,7 +2008,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         geodata=args.geodata, index_file=args.index_file,
         unit=_alias_int(args.unit, LENGTH_UNITS, "单位"),
         density=_alias_int(args.density, FOREST_DENSITIES, "森林密度"),
-        info_type=_alias_int(args.info_type, VALUE_INFORMATION, "数值信息"),
+        info_type=_alias_int(args.info_type or "index", VALUE_INFORMATION, "数值信息"),
         file_order_index=args.file_order_index,
         use_rasterization=1 if args.use_rasterization else 0,
         allow_info_mismatch=args.allow_info_mismatch,
@@ -1899,7 +2049,8 @@ def _main_register(args: argparse.Namespace) -> int:
     result = run_register(
         spec, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
         out_dir=Path(args.out_dir) if args.out_dir else None,
-        vault_root=Path(args.vault_root) if args.vault_root else None)
+        vault_root=Path(args.vault_root) if args.vault_root else None,
+        file_journal=args.file_journal)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
     else:
@@ -1912,6 +2063,67 @@ def _main_register(args: argparse.Namespace) -> int:
                 print(f"  {k}={plan.get(k, '')}")
         if result.data.get("vault_file"):
             print("  vault_file=" + str(result.data["vault_file"]))
+        for w in result.data.get("warnings") or []:
+            print("  warn: " + str(w))
+        for issue in result.issues:
+            print("  issue: " + issue.code + " " + issue.message)
+    return result.exit_code()
+
+
+def _main_tif(args: argparse.Namespace) -> int:
+    """--tif 入口：项目本地 tif 一步登记+挂载（写入副本 vault）。"""
+    if not str(args.site or "").strip():
+        print("[FAIL] --tif 必须配 --site（登记+挂载的目标站点）；"
+              "只登记不挂载请用 --register-file")
+        return 2
+    if not args.vault_root:
+        print("[FAIL] --tif 会把文件复制进副本 vault，必须显式 --vault-root")
+        return 2
+    register_spec = RegisterSpec(
+        file_path=Path(args.tif),
+        title=(args.title or "").strip(),
+        description=args.description or "",
+        access_level=args.access_level,
+        owner_id=args.owner_id,
+        target_epsg=args.target_epsg,
+    )
+    mount_spec = RoughnessSpec(
+        site=args.site or "", case=args.case, source="", geodata="",
+        index_file=args.index_file,
+        unit=_alias_int(args.unit, LENGTH_UNITS, "单位"),
+        density=_alias_int(args.density, FOREST_DENSITIES, "森林密度"),
+        info_type=_alias_int(args.info_type or "roughvalue", VALUE_INFORMATION,
+                             "数值信息"),
+        file_order_index=args.file_order_index,
+        use_rasterization=1 if args.use_rasterization else 0,
+        allow_info_mismatch=args.allow_info_mismatch,
+        replace=bool(args.replace),
+        stack=bool(args.stack),
+        allow_duplicate_order=bool(args.allow_duplicate_order),
+    )
+    result = run_tif_mount(
+        register_spec, mount_spec, args.db, apply=args.apply,
+        allow_prod=args.danger_write_prod,
+        out_dir=Path(args.out_dir) if args.out_dir else None,
+        vault_root=Path(args.vault_root), file_journal=args.file_journal)
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
+    else:
+        print(("[OK] " if result.ok else "[FAIL] ") + result.message)
+        plan = result.data.get("plan") or {}
+        if isinstance(plan, dict):
+            for k in ("title", "vault_rel_path", "epsg", "geodata_id",
+                      "site_name", "environment_data_id", "data_source_id",
+                      "correspondence_file"):
+                if plan.get(k):
+                    print(f"  {k}={plan.get(k)}")
+        register_plan = result.data.get("register") or {}
+        if isinstance(register_plan, dict) and register_plan.get("title"):
+            print("  register.title=" + str(register_plan["title"]))
+            print("  register.vault_rel_path=" + str(
+                register_plan.get("vault_rel_path") or ""))
+        if result.data.get("mount_pending"):
+            print("  mount_pending=true（dry-run 未生成挂载计划）")
         for w in result.data.get("warnings") or []:
             print("  warn: " + str(w))
         for issue in result.issues:

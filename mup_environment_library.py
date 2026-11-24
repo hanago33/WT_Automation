@@ -38,6 +38,7 @@ __all__ = [
     "LibraryError",
     "LibraryEntry",
     "sql_text_expr",
+    "parse_wgs84_bounds",
     "scan_db",
     "scan_vault",
     "scan",
@@ -141,6 +142,9 @@ class LibraryEntry:
     file_path: str = ""       # dbo.Files.Path（vault 相对）
     absolute_path: str = ""   # vault 扫描的绝对路径
     epsg: int = 0
+    # dbo.GeoData.FootprintJSON 解析出的 WGS84 外包框：
+    # {"west","south","east","north"}；没有/解析不了 = None（覆盖结论必须是 unknown）。
+    bounds_wgs84: Optional[dict] = None
     size: int = 0
     discriminator: str = ""
     registered: bool = True
@@ -174,6 +178,7 @@ class LibraryEntry:
             "file_path": self.file_path,
             "absolute_path": self.absolute_path,
             "epsg": int(self.epsg),
+            "bounds_wgs84": dict(self.bounds_wgs84) if self.bounds_wgs84 else None,
             "size": int(self.size),
             "discriminator": self.discriminator,
             "registered": bool(self.registered),
@@ -203,6 +208,57 @@ def sql_text_expr(column: str) -> str:
 _text_expr = sql_text_expr
 
 
+def parse_wgs84_bounds(text: Any) -> Optional[dict]:
+    """`dbo.GeoData.FootprintJSON`（WGS84 闭合 GeoJSON）→ 外包框。
+
+    本机实测（2026-11-24 只读）：地形 Nature=1 / 粗糙度 Nature=2 的 13 行全部有
+    FootprintJSON，Polygon 坐标即经纬度（全球源 west=-180/east=180）。
+    `OgcStream.MinXEnvelop…` 列存在但实测恒为 0，单位/口径未确认，**不参与推断**——
+    没有可用 footprint 就是 unknown，不能当「已覆盖」或「场区外」。
+    """
+    raw = _text(text)
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(payload, dict) and str(payload.get("type")) == "Feature":
+        payload = payload.get("geometry") or {}
+    kind = str((payload or {}).get("type") or "")
+    coords = (payload or {}).get("coordinates")
+    rings = []
+    if kind == "Polygon" and isinstance(coords, list):
+        rings = [coords]
+    elif kind == "MultiPolygon" and isinstance(coords, list):
+        rings = coords
+    else:
+        return None
+    lons, lats = [], []
+    for polygon in rings:
+        if not isinstance(polygon, list):
+            return None
+        for ring in polygon:
+            if not isinstance(ring, list):
+                return None
+            for point in ring:
+                if not isinstance(point, (list, tuple)) or len(point) < 2:
+                    return None
+                try:
+                    lon, lat = float(point[0]), float(point[1])
+                except (TypeError, ValueError):
+                    return None
+                if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+                    # 投影坐标（米）不是经纬度：宁可 unknown，也不当覆盖依据。
+                    return None
+                lons.append(lon)
+                lats.append(lat)
+    if not lons or not lats:
+        return None
+    return {"west": min(lons), "south": min(lats),
+            "east": max(lons), "north": max(lats)}
+
+
 def scan_db(db: str, nature: int) -> list[LibraryEntry]:
     """扫描 `dbo.GeoData` 目录（只读）。失败抛 LibraryError(DB_GUARD)。"""
     if nature not in KIND_LABEL:
@@ -215,7 +271,7 @@ def scan_db(db: str, nature: int) -> list[LibraryEntry]:
         "ISNULL(g.File_Id,''), ISNULL(g.OGCStream_Id,''), "
         "{path}, {file_display}, ISNULL(f.Discriminator,''), "
         "{idogc}, {ogc_display}, "
-        "ISNULL(CAST(g.Size AS varchar(30)),'0') "
+        "ISNULL(CAST(g.Size AS varchar(30)),'0'), {footprint} "
         "FROM dbo.GeoData g "
         "LEFT JOIN dbo.Files f ON f.Id = g.File_Id "
         "LEFT JOIN dbo.OgcStream o ON o.Id = g.OGCStream_Id "
@@ -228,6 +284,9 @@ def scan_db(db: str, nature: int) -> list[LibraryEntry]:
         file_display=_text_expr("f.DisplayName"),
         idogc=_text_expr("o.IdOgcData"),
         ogc_display=_text_expr("o.DisplayName"),
+        # 覆盖判定用的 WGS84 外包框（本机实测最大 242 B）：净化后整段带回，
+        # Python 侧统一解析（见 parse_wgs84_bounds）。
+        footprint=_text_expr("g.FootprintJSON"),
     )
     try:
         rows = _rows(db, sql)
@@ -236,7 +295,7 @@ def scan_db(db: str, nature: int) -> list[LibraryEntry]:
 
     entries: list[LibraryEntry] = []
     for row in rows:
-        row = list(row) + [""] * (15 - len(row))
+        row = list(row) + [""] * (16 - len(row))
         file_id = _text(row[7])
         stream_id = _text(row[8])
         if stream_id:
@@ -245,6 +304,7 @@ def scan_db(db: str, nature: int) -> list[LibraryEntry]:
             kind = "file"
         else:
             kind = "unknown"
+        bounds = parse_wgs84_bounds(row[15])
         entries.append(LibraryEntry(
             id=_text(row[0]),
             title=_text(row[1]) or _text(row[3]) or _text(row[0]),
@@ -260,6 +320,7 @@ def scan_db(db: str, nature: int) -> list[LibraryEntry]:
             ogc_stream_id=stream_id,
             idogc=_text(row[12]),
             ogc_display_name=_text(row[13]),
+            bounds_wgs84=bounds,
             size=_int(row[14]),
             registered=True,
             note="" if kind != "unknown" else "GeoData 行既无 OGCStream_Id 也无 File_Id",

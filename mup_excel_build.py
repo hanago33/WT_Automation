@@ -319,6 +319,13 @@ ROUGHNESS_COLUMNS = {
     "geodata": _col("str", note="资料库条目（GeoData Id 或 Title，Nature=粗糙度）；"
                                 "与 source 二选一，多分幅=多行 + stack"),
     "stack": _col("bool", note="在既有粗糙度挂载之外再挂一层（不删既有行；分幅叠加用）"),
+    # 2026-11-25 W15-A：项目本地粗糙度 tif 一次完成「登记进副本 vault + 挂载」。
+    # 新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
+    "tif": _col("path", note="项目本地粗糙度 GeoTIFF（--tif：登记进副本 vault 并挂载；"
+                             "与 source / geodata 三选一；必须配 site）"),
+    "title": _col("str", note="tif 模式登记到 dbo.GeoData 的标题（默认=文件名去扩展名）"),
+    "target-epsg": _col("int", note="tif 模式的登记投影（必须与 tif GeoKeys 一致；"
+                                    "留空=4531，写者会拒绝不一致的投影）"),
 }
 
 WEATHER_COLUMNS = {
@@ -1863,9 +1870,24 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             errors.append("{} 必填列「site」为空".format(where))
         has_source = bool(row.get("source"))
         has_geodata = bool(row.get("geodata"))
-        if has_source == has_geodata:
-            errors.append("{} 「source」（OGC 源名）与「geodata」（资料库条目）必须二选一"
-                          .format(where))
+        has_tif = bool(row.get("tif"))
+        if sum((bool(has_source), bool(has_geodata), bool(has_tif))) != 1:
+            errors.append("{} 「source」（OGC 源名）/「geodata」（资料库条目）/「tif」"
+                          "（项目本地 GeoTIFF）必须三选一（恰好给一个）".format(where))
+        if has_tif:
+            _resolve_check_path("tif", row["tif"], row, base_dirs, errors, where)
+            if not (row.get("site") or default_site):
+                errors.append("{} tif 模式需要 site 列（登记+挂载的目标站点）".format(where))
+            if row.get("target-epsg") is not None and row["target-epsg"] <= 0:
+                errors.append("{} target-epsg 必须为正整数".format(where))
+            # 文件型 + Index/Code/RGB 数值信息必须给对照表（写者同款硬约束，
+            # 提前到工作簿校验，别等 apply 才拒）。
+            info = str(row.get("info-type") or "").strip().lower()
+            if info in ("2", "3", "4", "code", "index", "rgb", "代码", "索引") \
+                    and not row.get("index-file"):
+                errors.append("{} tif 模式 info-type={} 时必须给 index-file"
+                              "（或改用 info-type=roughvalue/canopyheightvalue）".format(
+                                  where, info))
         # 分幅只解析+校验+进报告：tiles 是按名声明；要挂载请用 geodata + stack 多行。
         _validate_tile_columns(row, where, ROUGHNESS_TILE_DEG, errors, warnings)
 
@@ -1881,7 +1903,8 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         errors)
     _validate_stack_rows(
         roughness_rows, "roughness", default_site,
-        lambda row: bool(row.get("source")) or bool(row.get("geodata")),
+        lambda row: (bool(row.get("source")) or bool(row.get("geodata"))
+                     or bool(row.get("tif"))),
         errors)
 
     weather_rows = tables.get("weather", [])
@@ -2400,7 +2423,15 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             argv: list[str] = []
             _flag(argv, "site", _site_of(row))
             _flag(argv, "case", row.get("case"))
-            if row.get("geodata"):
+            if row.get("tif"):
+                # 本地 tif：写者 --tif 一步完成登记+挂载（登记要写副本 vault，
+                # 所以必须带 --vault-root；rollback.sql 覆盖登记与挂载两段）。
+                _flag(argv, "tif", str(_resolve_path(str(row["tif"]), base_dirs)))
+                _flag(argv, "title", row.get("title"))
+                _flag(argv, "target-epsg", row.get("target-epsg"))
+                if vault_root:
+                    _flag(argv, "vault-root", vault_root)
+            elif row.get("geodata"):
                 _flag(argv, "geodata", row.get("geodata"))
             else:
                 _flag(argv, "source", row.get("source"))
@@ -2765,7 +2796,7 @@ NO_OUT_DIR_SHEETS = {"large-park"}
 # 写后校验失败时写者自己按 journal 撤；整条链失败时编排器（run_rollback）按同一份
 # journal 撤前面已成功步骤写下的文件——这正是过去「回滚后留下 .tim/.tif/largePark.json
 # 孤儿」的缺口。dry-run 不写盘，不传。
-FILE_JOURNAL_SHEETS = ("terrain", "weather", "large-park")
+FILE_JOURNAL_SHEETS = ("terrain", "weather", "roughness", "large-park")
 
 
 # 探针 SQL 里的非 ASCII 无 N 前缀字面量（sqlcmd 通道 varchar 丢码，见 _n_prefix_literals）

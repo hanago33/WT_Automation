@@ -79,6 +79,8 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
             "tiles", "tile-deg", "area-latlon",
             # 2026-11-23 资料库扫描/选择：GeoData 条目 + 多层叠加。
             "geodata", "stack",
+            # 2026-11-25 W15-A：项目本地粗糙度 tif（登记+挂载一步完成）。
+            "tif", "title", "target-epsg",
         ]
         self.assertEqual(list(eb.ROUGHNESS_COLUMNS.keys()), expected_cols)
         self.assertEqual(eb.SHEET_COLUMNS.get("roughness"), eb.ROUGHNESS_COLUMNS)
@@ -86,7 +88,7 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
         # 必填项：site 不做列级必填（单站点由 default_site 兜底，多站点在
         # validate_tables 里按「site 或 default_site 缺一不可」fail-closed）
         self.assertFalse(eb.ROUGHNESS_COLUMNS["site"]["required"])
-        # source 与 geodata 二选一：列级都不强制，由 validate_tables 做 XOR 闸门。
+        # source / geodata / tif 三选一：列级都不强制，由 validate_tables 做 XOR 闸门。
         self.assertFalse(eb.ROUGHNESS_COLUMNS["source"]["required"])
         self.assertFalse(eb.ROUGHNESS_COLUMNS["geodata"]["required"])
         self.assertFalse(eb.ROUGHNESS_COLUMNS["case"]["required"])
@@ -102,6 +104,9 @@ class TestRoughnessSchemaAndOrder(unittest.TestCase):
         self.assertEqual(eb.ROUGHNESS_COLUMNS["tiles"]["type"], "str")
         self.assertEqual(eb.ROUGHNESS_COLUMNS["tile-deg"]["type"], "int")
         self.assertEqual(eb.ROUGHNESS_COLUMNS["area-latlon"]["type"], "str")
+        self.assertEqual(eb.ROUGHNESS_COLUMNS["tif"]["type"], "path")
+        self.assertEqual(eb.ROUGHNESS_COLUMNS["title"]["type"], "str")
+        self.assertEqual(eb.ROUGHNESS_COLUMNS["target-epsg"]["type"], "int")
 
 
 class TestManifestContract(unittest.TestCase):
@@ -236,6 +241,40 @@ class TestRoughnessArgvAssembly(unittest.TestCase):
         self.assertIn("--use-rasterization", argv)
         self.assertIn("--replace", argv)
 
+    def test_build_argv_tif_mode(self):
+        """tif 行 → --tif + --vault-root（登记+挂载一步）；不得再带 source/geodata。"""
+        row = {
+            "_row": 2,
+            "site": "TestSite",
+            "tif": r"D:\proj\03-WT输入\粗糙度\rough1.tif",
+            "title": "ROUGH_LOCAL",
+            "target-epsg": 4531,
+            "info-type": "roughvalue",
+            "file-order-index": 1,
+            "stack": True,
+        }
+        argv_list = eb.build_argv(
+            "roughness", [row], db="MUPLocalDb_verify", apply=True,
+            default_site=None, base_dirs=[Path(".")],
+            vault_root=r"D:\copy_vault", mup_dir=None
+        )
+        self.assertEqual(len(argv_list), 1)
+        argv = argv_list[0]
+        self.assertIn("--tif", argv)
+        self.assertTrue(argv[argv.index("--tif") + 1].endswith("rough1.tif"))
+        self.assertEqual(argv[argv.index("--vault-root") + 1], r"D:\copy_vault")
+        self.assertEqual(argv[argv.index("--title") + 1], "ROUGH_LOCAL")
+        self.assertEqual(argv[argv.index("--target-epsg") + 1], "4531")
+        self.assertEqual(argv[argv.index("--info-type") + 1], "roughvalue")
+        self.assertEqual(argv[argv.index("--file-order-index") + 1], "1")
+        self.assertIn("--stack", argv)
+        self.assertNotIn("--source", argv)
+        self.assertNotIn("--geodata", argv)
+
+    def test_roughness_uses_file_journal(self):
+        """tif 模式会复制 vault 文件：roughness 必须在文件 journal 集合里。"""
+        self.assertIn("roughness", eb.FILE_JOURNAL_SHEETS)
+
     def test_build_argv_empty_cells_omitted(self):
         """空单元格不传对应 flag，缺省值交由写者自身兜底。"""
         row = {
@@ -292,13 +331,13 @@ class TestRoughnessWorkbookValidation(unittest.TestCase):
             path.unlink(missing_ok=True)
 
     def test_missing_required_source_fails_closed(self):
-        """source 与 geodata 都没给 → EXIT_INPUT（二选一闸门）。"""
+        """source / geodata / tif 都没给 → EXIT_INPUT（三选一闸门）。"""
         row = ["SiteA", None, "", None, None, None, None, None, None, None]
         path = _write_book({"roughness": [row]})
         try:
             tables, warnings, base_dirs = eb.parse_workbook(path)
             errors, _ = eb.validate_tables(tables, base_dirs, query_rows=None, db=None)
-            self.assertTrue(any("必须二选一" in e for e in errors), errors)
+            self.assertTrue(any("必须三选一" in e for e in errors), errors)
         finally:
             path.unlink(missing_ok=True)
 
@@ -315,6 +354,7 @@ class TestRoughnessWorkbookValidation(unittest.TestCase):
              True),
             ({"site": "SiteA", "geodata": "ROUGH_TILE_1"}, False),
             ({"site": "SiteA", "source": "ESA10m_2020"}, False),
+            ({"site": "SiteA", "tif": r"D:\x\a.tif", "source": "ESA10m_2020"}, True),
         )
         for values, should_fail in cases:
             path = _write_book({"roughness": [self._rough_row(**values)]})
@@ -324,7 +364,7 @@ class TestRoughnessWorkbookValidation(unittest.TestCase):
                                                query_rows=None, db=None)
             finally:
                 path.unlink(missing_ok=True)
-            hit = any("必须二选一" in e for e in errors)
+            hit = any("必须三选一" in e for e in errors)
             self.assertEqual(hit, should_fail, (values, errors))
             if not should_fail:
                 self.assertEqual(errors, [], values)

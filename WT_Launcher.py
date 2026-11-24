@@ -43,6 +43,7 @@ import wt_task_queue_window
 import wt_queue_selfcheck
 import wt_project_workdir_parser
 import wt_wizard_defaults as wwd
+import mup_environment_plan as mep
 import mup_input_contract
 import mup_section_readiness
 import mup_sql
@@ -5353,21 +5354,34 @@ class LauncherApp:
             value = str(params.get(source_key) or "").strip()
             if value:
                 overrides[override_key] = value
-        # 资料库扫描/选择结果：列表整体传给工作簿生成器（多分幅=多行 + stack）。
-        for source_key, override_key in (("terrainSelections", "terrain_selections"),
-                                         ("roughnessSelections", "roughness_selections")):
+        # 有序挂载计划（新键）：列表顺序 = 挂载顺序，层里附带 file-order-index/stack，
+        # 写者/工作簿按行消费（本地层已排在最前，fill 不再重排）。
+        for source_key, override_key in (("terrainLayers", "terrain_layers"),
+                                         ("roughnessLayers", "roughness_layers")):
             value = params.get(source_key)
+            if isinstance(value, list):
+                cleaned = mep.ordered_layers(value)
+                if cleaned:
+                    overrides[override_key] = cleaned
+        # 旧键兼容：没有新计划时仍按旧选择/本地文件列表传递（脚本与旧项目文件）。
+        if "terrain_layers" not in overrides:
+            value = params.get("terrainSelections")
             if isinstance(value, list):
                 cleaned = [item for item in value if item]
                 if cleaned:
-                    overrides[override_key] = cleaned
-        # 项目文件夹里的多份地形 tif（多选=多层挂载）。
-        value = params.get("terrainFiles")
-        if isinstance(value, list):
-            cleaned = [str(item).strip() for item in value
-                       if str(item or "").strip()]
-            if cleaned:
-                overrides["terrain_files"] = cleaned
+                    overrides["terrain_selections"] = cleaned
+            value = params.get("terrainFiles")
+            if isinstance(value, list):
+                cleaned = [str(item).strip() for item in value
+                           if str(item or "").strip()]
+                if cleaned:
+                    overrides["terrain_files"] = cleaned
+        if "roughness_layers" not in overrides:
+            value = params.get("roughnessSelections")
+            if isinstance(value, list):
+                cleaned = [item for item in value if item]
+                if cleaned:
+                    overrides["roughness_selections"] = cleaned
         return overrides
 
     def _reset_project_selection(self):
@@ -5502,10 +5516,15 @@ class LauncherApp:
         # ── ① 输入 ──
         inputs = _section(
             "① 输入：项目文件夹里识别到的材料",
-            "扫描范围：<项目文件夹>/03-WT输入。粗糙度不需要单独输入文件夹；"
-            "默认走库内 Geoserver 源，只有项目自带索引文件时才会显示在下面。")
-        input_root = os.path.join(work_dir, "03-WT输入")
-        _kv(inputs, "03-WT输入", input_root if os.path.isdir(input_root) else
+            "扫描范围：<项目文件夹>/03-WT输入（兼容 03-WT输入文件 等前缀变体）。"
+            "项目里的地形/粗糙度 .tif 会作为挂载计划的第一层；库内源只做补充。")
+        input_root = str(summary.get("input_root") or "").strip()
+        if not input_root:
+            input_root = wt_project_workdir_parser.resolve_input_root(work_dir)[0]
+        input_label = os.path.basename(os.path.normpath(input_root)) or "03-WT输入"
+        if summary.get("input_root_alias"):
+            input_label += "（目录别名）"
+        _kv(inputs, input_label, input_root if os.path.isdir(input_root) else
             "{}（不存在）".format(input_root))
         terrain = str(summary.get("terrain_file") or "").strip()
         terrain_line = os.path.basename(terrain) if terrain else "未识别"
@@ -5541,54 +5560,30 @@ class LauncherApp:
         rough_source_kind = str(summary.get("roughness_source") or "").lower()
         rough_file = str(summary.get("roughness_file") or "").strip()
         rough_index = str(summary.get("roughness_index") or "").strip()
-        if rough_source_kind == "project" and rough_file:
-            rough_line = "项目文件 {}（索引：{}）；库内源名请在下方确认".format(
-                os.path.basename(rough_file), rough_index or "—")
-        elif rough_source_kind == "explicit":
-            rough_line = "项目无文件；手工索引 {}".format(rough_index or "—")
-        else:
-            rough_line = "内置默认 {}（无需项目输入文件夹）".format(
-                rough_index or "ESA2020.txt")
         rough_rasters = list(summary.get("roughness_raster_files") or [])
+        rough_parts = []
         if rough_rasters:
-            rough_line += "；另发现 {} 份本地栅格未挂载（本地 tif 需先放入 vault 再登记到资料库）".format(
-                len(rough_rasters))
-        _kv(inputs, "粗糙度", rough_line)
+            names = "、".join(os.path.basename(str(path)) for path in rough_rasters[:5])
+            rough_parts.append("项目本地栅格 {} 份（挂载计划第一层）：{}{}".format(
+                len(rough_rasters), names,
+                "…" if len(rough_rasters) > 5 else ""))
+        if rough_source_kind == "project" and rough_file:
+            rough_parts.append("项目索引文件 {}（索引：{}）；库内源名请在下方确认".format(
+                os.path.basename(rough_file), rough_index or "—"))
+        elif rough_source_kind == "explicit":
+            rough_parts.append("手工索引 {}".format(rough_index or "—"))
+        elif not rough_rasters:
+            rough_parts.append("内置默认 {}（无需项目输入文件夹）".format(
+                rough_index or "ESA2020.txt"))
+        _kv(inputs, "粗糙度", "；".join(rough_parts) or "—")
 
-        # ── ② 资料库扫描与选择（地形/粗糙度；多分幅多选） ──
+        # ── ② 地形/粗糙度挂载计划：扫描 → 选分幅 → 排序 ──
         library = _section(
-            "② 资料库：库扫描 + 选择（可替代本地地形文件；多分幅请全选）",
-            "扫描目标副本库的 dbo.GeoData 目录（只读）。多选=按选择顺序挂多层，"
-            "第 2 层起自动叠加（不删既有层）。vault 里尚未入库的文件只提示、不可选；"
-            "可在这里登记（见下方「vault 未入库文件」列表）。扫描在后台线程跑，界面不卡；"
-            "保存时会逐条核对所选条目，库里没有会拦住不让存。")
-
-        def _saved_selectors(key):
-            out = []
-            for item in (params.get(key) or []):
-                if isinstance(item, dict):
-                    selector = str(item.get("id") or item.get("title") or "").strip()
-                else:
-                    selector = str(item or "").strip()
-                if selector and selector not in out:
-                    out.append(selector)
-            return out
-
-        def _saved_selector_keys(key):
-            """已保存选择的**全部候选键**（id 与 title），大小写不敏感。
-
-            旧参数里可能是标题式选择（只有 Title 没有 Id），勾回时按 id 匹配
-            会落空——这里把两种键都收进来，匹配时任一命中即算命中。
-            """
-            keys = []
-            for item in (params.get(key) or []):
-                values = ([item.get("id"), item.get("title")]
-                          if isinstance(item, dict) else [item])
-                for value in values:
-                    text = str(value or "").strip().lower()
-                    if text and text not in keys:
-                        keys.append(text)
-            return keys
+            "② 地形 / 粗糙度：扫描资料库 → 选分幅 → 排挂载顺序",
+            "计算域按 MUP 建站口径（外圆 Router=1.2√2·R+2000 m）。项目本地文件自动"
+            "排在最前（项目实测）；库内分幅只补计算域缺口。左栏「可用资料库」选分幅 →"
+            "「加入选中」；右侧「挂载顺序」用 ↑/↓ 调顺序（第 1 层不叠加）。"
+            "扫描在后台线程跑；保存时逐条核对资料库条目，库里没有会拦住不让存。")
 
         vault_default = ""
         try:
@@ -5604,43 +5599,411 @@ class LauncherApp:
         tk.Entry(scan_row, textvariable=vault_var, width=58,
                  font=("Microsoft YaHei UI", 8), relief=tk.FLAT, highlightthickness=1,
                  highlightbackground=theme["border"]).pack(side=tk.LEFT, padx=(6, 8), ipady=2)
-        lib_state = {
-            "terrain": {"selectors": [], "listbox": None},
-            "roughness": {"selectors": [], "listbox": None},
-        }
         notes_var = tk.StringVar(value="尚未扫描。")
         tk.Label(scan_row, textvariable=notes_var, bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8), anchor="w", justify="left").pack(
                      side=tk.LEFT, fill=tk.X, expand=True)
 
-        lists_row = tk.Frame(library, bg=theme["bg"])
-        lists_row.pack(fill=tk.X)
+        # 覆盖判定用的目标 EPSG（与③同口径：人工覆盖 > tif GeoKeys > 默认 4531）。
+        try:
+            import mup_input_contract as _mic_epsg
+            _crs_reader_for_plan = _mic_epsg.read_geotiff_crs
+        except Exception:  # noqa: BLE001 —— 读不到投影就按默认 EPSG 走
+            _crs_reader_for_plan = None
+        _epsg_text = str(params.get("targetEpsg") or "").strip()
+        if _epsg_text.isdigit() and int(_epsg_text) > 0:
+            plan_epsg = int(_epsg_text)
+        else:
+            plan_epsg = _project_target_epsg(summary, _crs_reader_for_plan)
 
-        def _make_list(parent, title, hint):
-            column = tk.Frame(parent, bg=theme["bg"])
-            column.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
-            tk.Label(column, text=title, bg=theme["bg"], fg=theme["text"],
-                     font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(fill=tk.X)
-            tk.Label(column, text=hint, bg=theme["bg"], fg=theme["muted"],
+        # ── 两栏：左=可用资料库（扫描结果），右=挂载顺序（上=先）────────────
+        # 地形/粗糙度各一组。项目本地文件自动进右栏最上方（项目实测）；库内分幅
+        # 只补缺口。顺序就是挂载顺序，保存为 terrainLayers / roughnessLayers。
+        plan_state = {"terrain": [], "roughness": []}
+        plan_boxes: dict = {}
+        lib_boxes: dict = {}
+        # 左栏「当前显示出来的行」与扫描结果一一对应（过滤后索引会变）。
+        lib_visible: dict = {"terrain": [], "roughness": []}
+        lib_rows_state: dict = {"terrain": [], "roughness": []}
+        lib_filter_vars = {"terrain": tk.BooleanVar(value=True),
+                           "roughness": tk.BooleanVar(value=True)}
+        coverage_vars = {"terrain": tk.StringVar(value="地形覆盖：计算中…"),
+                         "roughness": tk.StringVar(value="粗糙度覆盖：计算中…")}
+        plan_domain = mep.domain_bbox(summary, plan_epsg)
+        domain_text = "计算域：中心 X={} Y={}；内圆 R={}；外圆 Router={}；EPSG:{}".format(
+            summary.get("domain_center_x") or "?",
+            summary.get("domain_center_y") or "?",
+            summary.get("domain_radius_r") or "?",
+            summary.get("domain_outer_radius") or "?",
+            plan_epsg)
+        if plan_domain.get("bbox_wgs84") is None:
+            domain_text += "（{}）".format(plan_domain.get("note") or "覆盖结论未知")
+        tk.Label(library, text=domain_text, bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8), anchor="w",
+                 justify="left", wraplength=980).pack(fill=tk.X, pady=(2, 4))
+
+        def _plan_keys(nature):
+            return {mep.layer_key(layer) for layer in plan_state[nature]}
+
+        def _coverage_state_for(layer):
+            bounds = layer.get("bounds_wgs84")
+            if not bounds:
+                return "unknown"
+            return mep.coverage_state(
+                plan_domain.get("bbox_wgs84"), [bounds])["state"]
+
+        def _coverage_tag(state):
+            return {"covers": "覆盖计算域", "partial": "部分覆盖",
+                    "outside": "计算域外", "unknown": "覆盖未知"}.get(state, "覆盖未知")
+
+        def _render_plan(nature):
+            box = plan_boxes[nature]
+            box.delete(0, tk.END)
+            for index, layer in enumerate(plan_state[nature]):
+                tag = "项目实测" if layer.get("kind") == "local" else "库内补充"
+                state = _coverage_state_for(layer)
+                missing = ""
+                if layer.get("kind") == "local" and layer.get("path") \
+                        and not os.path.isfile(str(layer.get("path"))):
+                    missing = " · 文件不存在"
+                box.insert(tk.END, "{:>2}. [{}] {} · {}{}".format(
+                    index + 1, tag, layer.get("title") or "",
+                    _coverage_tag(state), missing))
+            if not plan_state[nature]:
+                coverage_vars[nature].set(
+                    "地形：未设置挂载层（构建时按自动识别的 .tif 处理）"
+                    if nature == "terrain" else
+                    "粗糙度：未设置本地层（构建时使用库内默认源）")
+            else:
+                boxes = [layer.get("bounds_wgs84") for layer in plan_state[nature]]
+                label = "地形" if nature == "terrain" else "粗糙度"
+                coverage_vars[nature].set(mep.coverage_text(
+                    label, plan_domain.get("bbox_wgs84"), boxes))
+            _render_lib(nature)
+
+        def _render_lib(nature):
+            box = lib_boxes[nature]
+            box.delete(0, tk.END)
+            rows = lib_rows_state[nature]
+            only_hit = bool(lib_filter_vars[nature].get())
+            visible = []
+            for row in rows:
+                if only_hit and row.get("state") == "outside":
+                    continue
+                visible.append(row)
+                box.insert(tk.END, row["label"])
+            lib_visible[nature] = visible
+
+        def _scan_rows(nature, entries):
+            rows = []
+            planned = _plan_keys(nature)
+            scanned_bounds = {}
+            for entry in entries or []:
+                if getattr(entry, "kind", "") == "vault":
+                    continue   # 未入库文件走下方「登记」流程，不进可用列表
+                bounds = getattr(entry, "bounds_wgs84", None)
+                scanned_bounds["library:" + str(entry.id).lower()] = bounds
+                state = ("unknown" if not bounds else
+                         mep.coverage_state(plan_domain.get("bbox_wgs84"),
+                                            [bounds])["state"])
+                label = entry.label() + " · " + _coverage_tag(state)
+                if ("library:" + str(entry.id).lower()) in planned:
+                    label += "（已加入）"
+                rows.append({"selector": str(entry.id), "title": str(entry.title),
+                             "label": label, "state": state,
+                             "bounds": bounds, "entry": entry})
+            # 已保存的计划层不带边界（params 只存 kind/path/selector/title）；
+            # 扫描后按 selector 回填，覆盖结论才能从「未知」变成真实判定。
+            for layer in plan_state[nature]:
+                if layer.get("kind") != "library" or layer.get("bounds_wgs84"):
+                    continue
+                key = mep.layer_key(layer)
+                if key in scanned_bounds:
+                    layer["bounds_wgs84"] = scanned_bounds[key]
+            scanned = {row["selector"].lower() for row in rows}
+            for layer in plan_state[nature]:
+                if layer.get("kind") != "library":
+                    continue
+                selector = str(layer.get("selector") or "")
+                if selector.lower() in scanned:
+                    continue
+                rows.append({"selector": selector,
+                             "title": str(layer.get("title") or selector),
+                             "label": "[已保存] {}（本次扫描未找到）".format(
+                                 layer.get("title") or selector),
+                             "state": "unknown", "bounds": None, "entry": None})
+            lib_rows_state[nature] = rows
+            _render_plan(nature)
+
+        def _add_library_selected(nature):
+            visible = lib_visible.get(nature) or []
+            picked = [visible[i] for i in lib_boxes[nature].curselection()
+                      if 0 <= i < len(visible)]
+            if not picked:
+                notes_var.set("请先在左侧「可用资料库」里选中要加入的分幅。")
+                return
+            added = 0
+            keys = _plan_keys(nature)
+            for row in picked:
+                key = "library:" + row["selector"].lower()
+                if key in keys:
+                    continue
+                plan_state[nature].append({
+                    "kind": "library", "selector": row["selector"],
+                    "title": row["title"], "origin": "library",
+                    "bounds_wgs84": row.get("bounds"),
+                })
+                keys.add(key)
+                added += 1
+            _render_plan(nature)
+            notes_var.set("已加入 {} 层；右侧顺序即挂载顺序（第 1 层不叠加）。".format(added))
+
+        def _auto_recommend(nature):
+            if plan_domain.get("bbox_wgs84") is None:
+                notes_var.set("覆盖未知（缺少计算域投影参数），不做自动推荐；"
+                              "可在左侧手工选择分幅。")
+                return
+            candidates = []
+            for row in lib_rows_state[nature]:
+                if row.get("entry") is None or not row.get("bounds"):
+                    continue
+                candidates.append({"selector": row["selector"],
+                                   "title": row["title"],
+                                   "bounds_wgs84": row["bounds"]})
+            picked = mep.recommend_layers(
+                candidates, plan_domain.get("bbox_wgs84"),
+                existing_keys=_plan_keys(nature))
+            if not picked:
+                notes_var.set("没有能新增覆盖的库内分幅（缺口可能已被现有层覆盖）。")
+                return
+            for item in picked:
+                plan_state[nature].append({
+                    "kind": "library", "selector": item["selector"],
+                    "title": item["title"], "origin": "library",
+                    "bounds_wgs84": item.get("bounds_wgs84"),
+                })
+            _render_plan(nature)
+            notes_var.set("已自动加入 {} 个分幅（按新增覆盖比例排序）。".format(len(picked)))
+
+        def _add_local_files(nature):
+            title = "选择本地地形文件（.tif / .tiff）" if nature == "terrain" \
+                else "选择本地粗糙度文件（.tif / .tiff）"
+            try:
+                chosen = filedialog.askopenfilenames(
+                    parent=dialog, title=title,
+                    filetypes=[("栅格", "*.tif *.tiff"), ("所有文件", "*.*")])
+            except Exception as exc:  # noqa: BLE001
+                self._datalayer_dlg("showerror", "添加本地文件失败",
+                                    _redact_credentials(exc))
+                return
+            paths = [str(p) for p in (chosen or []) if str(p or "").strip()]
+            if not paths:
+                return
+            before = len(mep.dedupe_layers(plan_state[nature]))
+            # 项目实测层必须在库内补充层之前（MUP 建站口径）；插到最前，
+            # 用户仍可用 ↑/↓ 调整。
+            plan_state[nature][:] = mep.add_local_layers(plan_state[nature], paths)
+            added = len(mep.dedupe_layers(plan_state[nature])) - before
+            _render_plan(nature)
+            _refresh_local_bounds_async(nature)
+            notes_var.set("已添加 {} 个本地文件到挂载清单最前（项目实测）。".format(added))
+
+        def _make_group(parent, nature, title, hint):
+            group = tk.Frame(parent, bg=theme["bg"])
+            group.pack(fill=tk.X, pady=(4, 2))
+            head = tk.Frame(group, bg=theme["bg"])
+            head.pack(fill=tk.X)
+            tk.Label(head, text=title, bg=theme["bg"], fg=theme["text"],
+                     font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(side=tk.LEFT)
+            tk.Label(head, textvariable=coverage_vars[nature], bg=theme["bg"],
+                     fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                     anchor="w").pack(side=tk.LEFT, padx=(10, 0))
+            tk.Label(group, text=hint, bg=theme["bg"], fg=theme["muted"],
                      font=("Microsoft YaHei UI", 8), anchor="w").pack(fill=tk.X)
-            holder = tk.Frame(column, bg=theme["bg"])
-            holder.pack(fill=tk.BOTH, expand=True)
-            box = tk.Listbox(holder, selectmode=tk.EXTENDED, height=6,
-                             font=("Microsoft YaHei UI", 8), activestyle="none",
-                             exportselection=False, bg=theme["card"], fg=theme["text"],
-                             highlightthickness=1, highlightbackground=theme["border"])
-            bar = tk.Scrollbar(holder, orient=tk.VERTICAL, command=box.yview)
-            box.configure(yscrollcommand=bar.set)
-            box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-            bar.pack(side=tk.RIGHT, fill=tk.Y)
-            return box
 
-        terrain_box = _make_list(lists_row, "地形（Nature=1）",
-                                 "示例：实测地形在上选小序号；在线地形在后")
-        roughness_box = _make_list(lists_row, "粗糙度（Nature=2）",
-                                   "文件型条目若用 Index/Code/RGB，需在下方填索引文件")
-        lib_state["terrain"]["listbox"] = terrain_box
-        lib_state["roughness"]["listbox"] = roughness_box
+            body = tk.Frame(group, bg=theme["bg"])
+            body.pack(fill=tk.X)
+            left = tk.Frame(body, bg=theme["bg"])
+            left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
+            tk.Label(left, text="可用资料库（扫描后；可多选）", bg=theme["bg"],
+                     fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                     anchor="w").pack(fill=tk.X)
+            left_holder = tk.Frame(left, bg=theme["bg"])
+            left_holder.pack(fill=tk.BOTH, expand=True)
+            lib_box = tk.Listbox(left_holder, selectmode=tk.EXTENDED, height=6,
+                                 font=("Microsoft YaHei UI", 8), activestyle="none",
+                                 exportselection=False, bg=theme["card"],
+                                 fg=theme["text"], highlightthickness=1,
+                                 highlightbackground=theme["border"])
+            lib_bar = tk.Scrollbar(left_holder, orient=tk.VERTICAL,
+                                   command=lib_box.yview)
+            lib_box.configure(yscrollcommand=lib_bar.set)
+            lib_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            lib_bar.pack(side=tk.RIGHT, fill=tk.Y)
+            lib_boxes[nature] = lib_box
+            left_ctrl = tk.Frame(left, bg=theme["bg"])
+            left_ctrl.pack(fill=tk.X, pady=(3, 0))
+            tk.Button(left_ctrl, text="加入选中 →",
+                      command=lambda: _add_library_selected(nature),
+                      bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                      padx=8, pady=2, cursor="hand2",
+                      font=("Microsoft YaHei UI", 8),
+                      activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
+            tk.Button(left_ctrl, text="自动推荐缺口",
+                      command=lambda: _auto_recommend(nature),
+                      bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                      padx=8, pady=2, cursor="hand2",
+                      font=("Microsoft YaHei UI", 8),
+                      activebackground=theme["secondary_active"]).pack(
+                          side=tk.LEFT, padx=(6, 0))
+            tk.Checkbutton(left_ctrl, text="只显示与计算域相交",
+                           variable=lib_filter_vars[nature],
+                           command=lambda: _render_lib(nature),
+                           bg=theme["bg"], fg=theme["muted"], selectcolor=theme["card"],
+                           activebackground=theme["bg"], activeforeground=theme["text"],
+                           font=("Microsoft YaHei UI", 8),
+                           highlightthickness=0).pack(side=tk.LEFT, padx=(8, 0))
+
+            right = tk.Frame(body, bg=theme["bg"])
+            right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            tk.Label(right, text="挂载顺序（上=先；第 1 层不叠加）", bg=theme["bg"],
+                     fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                     anchor="w").pack(fill=tk.X)
+            right_holder = tk.Frame(right, bg=theme["bg"])
+            right_holder.pack(fill=tk.BOTH, expand=True)
+            plan_box = tk.Listbox(right_holder, selectmode=tk.EXTENDED, height=6,
+                                  font=("Microsoft YaHei UI", 8), activestyle="none",
+                                  exportselection=False, bg=theme["card"],
+                                  fg=theme["text"], highlightthickness=1,
+                                  highlightbackground=theme["border"])
+            plan_bar = tk.Scrollbar(right_holder, orient=tk.VERTICAL,
+                                    command=plan_box.yview)
+            plan_box.configure(yscrollcommand=plan_bar.set)
+            plan_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            plan_bar.pack(side=tk.RIGHT, fill=tk.Y)
+            plan_boxes[nature] = plan_box
+            right_ctrl = tk.Frame(right, bg=theme["bg"])
+            right_ctrl.pack(fill=tk.X, pady=(3, 0))
+
+            def _selected_plan_index():
+                picked = plan_box.curselection()
+                return int(picked[0]) if picked else -1
+
+            def _move(delta):
+                index = _selected_plan_index()
+                if index < 0:
+                    notes_var.set("请先在右侧选中要调整的层。")
+                    return
+                plan_state[nature][:] = mep.move_layer(
+                    plan_state[nature], index, delta)
+                _render_plan(nature)
+                if 0 <= index + delta < len(plan_state[nature]):
+                    plan_box.selection_set(index + delta)
+
+            def _remove():
+                indices = sorted((int(i) for i in plan_box.curselection()), reverse=True)
+                if not indices:
+                    notes_var.set("请先在右侧选中要移除的层。")
+                    return
+                for index in indices:
+                    plan_state[nature][:] = mep.remove_layer(plan_state[nature], index)
+                _render_plan(nature)
+
+            def _clear():
+                plan_state[nature][:] = []
+                _render_plan(nature)
+
+            for text, command in (("↑ 上移", lambda: _move(-1)),
+                                  ("↓ 下移", lambda: _move(1)),
+                                  ("移除", _remove),
+                                  ("清空", _clear)):
+                tk.Button(right_ctrl, text=text, command=command,
+                          bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+                          padx=8, pady=2, cursor="hand2",
+                          font=("Microsoft YaHei UI", 8),
+                          activebackground=theme["secondary_active"]).pack(
+                              side=tk.LEFT, padx=(0, 5))
+            tk.Button(right_ctrl, text="添加本地文件…",
+                      command=lambda: _add_local_files(nature),
+                      bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+                      padx=8, pady=2, cursor="hand2",
+                      font=("Microsoft YaHei UI", 8),
+                      activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
+
+        def _refresh_local_bounds_async(nature):
+            """本地 tif 边界解析要读 tif 头/整文件，放后台线程；完成后刷新覆盖结论。"""
+            targets = [layer for layer in plan_state[nature]
+                       if layer.get("kind") == "local"
+                       and "bounds_wgs84" not in layer]
+            if not targets:
+                return
+
+            def _work():
+                results = []
+                for layer in targets:
+                    try:
+                        bounds = mep.local_raster_bounds(layer.get("path"), plan_epsg)
+                    except Exception:  # noqa: BLE001
+                        bounds = None
+                    results.append((layer, bounds))
+
+                def _apply():
+                    for layer, bounds in results:
+                        layer["bounds_wgs84"] = bounds
+                    _render_plan(nature)
+
+                try:
+                    self.root.after(0, _apply)
+                except Exception:  # noqa: BLE001 —— 窗口已关就放弃回填
+                    pass
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        def _initial_layers(nature):
+            """初始挂载计划：已保存层 > 旧键兼容 > 项目本地文件自动预填。"""
+            saved_key = "terrainLayers" if nature == "terrain" else "roughnessLayers"
+            layers = mep.dedupe_layers(params.get(saved_key) or [])
+            if layers:
+                return layers
+            local_paths_ = []
+            legacy = []
+            if nature == "terrain":
+                local_paths_ = [str(p) for p in (params.get("terrainFiles") or [])
+                                if str(p or "").strip()]
+                if not local_paths_:
+                    local_paths_ = [str(p) for p in
+                                    (summary.get("terrain_candidates") or [])
+                                    if str(p or "").strip()]
+                if not local_paths_:
+                    single = str(summary.get("terrain_file") or "").strip()
+                    if single:
+                        local_paths_ = [single]
+                legacy = list(params.get("terrainSelections") or [])
+            else:
+                local_paths_ = [str(p) for p in
+                                (summary.get("roughness_raster_files") or [])
+                                if str(p or "").strip()]
+                legacy = list(params.get("roughnessSelections") or [])
+            plan = [mep.normalize_layer({"kind": "local", "path": path})
+                    for path in local_paths_]
+            plan += [mep.normalize_layer(item) for item in legacy]
+            return [layer for layer in plan if layer]
+
+        for nature, title, hint in (
+                ("terrain", "地形（Nature=1）",
+                 "项目本地地形自动排最前（项目实测）；库内分幅只补计算域缺口。"
+                 "左栏选分幅 →「加入选中」；右侧 ↑/↓ 调顺序。"),
+                ("roughness", "粗糙度（Nature=2）",
+                 "项目「03-WT输入/粗糙度」里的 tif 自动排最前；本地层优先，"
+                 "库内源只做补充。没有本地层时留空 = 走库内默认源。"),
+        ):
+            plan_state[nature] = _initial_layers(nature)
+            _make_group(library, nature, title, hint)
+            _render_plan(nature)
+            _refresh_local_bounds_async(nature)
+
+        def _scan_lib_rows(nature, entries):
+            _scan_rows(nature, entries)
 
         # ── vault 未入库文件（第三个列表）：可在这里登记到资料库 ──
         # 与上面两个「资料库条目」多选列表**分开**：这里只列 kind=="vault"
@@ -5715,87 +6078,6 @@ class LauncherApp:
 
         vault_box.bind("<<ListboxSelect>>", _on_vault_select)
 
-        local_row = tk.Frame(library, bg=theme["bg"])
-        local_row.pack(fill=tk.X, pady=(6, 0))
-
-        def _add_local_files():
-            """浏览添加本地 .tif/.tiff（追加到列表并勾选新增项）。"""
-            try:
-                chosen = filedialog.askopenfilenames(
-                    parent=dialog, title="选择本地地形文件（.tif / .tiff）",
-                    filetypes=[("地形栅格", "*.tif *.tiff"), ("所有文件", "*.*")])
-            except Exception as exc:  # noqa: BLE001
-                self._datalayer_dlg("showerror", "添加本地地形失败",
-                                    _redact_credentials(exc))
-                return
-            paths = [str(p) for p in (chosen or []) if str(p or "").strip()]
-            if not paths:
-                return
-            before = {os.path.normcase(os.path.abspath(p)) for p in local_paths}
-            merged = _merge_local_paths(local_paths, paths)
-            local_box.delete(0, tk.END)
-            for path in merged:
-                local_box.insert(tk.END, "{}  ({})".format(os.path.basename(path), path))
-            local_paths[:] = merged
-            added = 0
-            for index, path in enumerate(merged):
-                if os.path.normcase(os.path.abspath(path)) not in before:
-                    added += 1
-                    local_box.selection_set(index)
-            notes_var.set("已添加 {} 个本地地形文件（当前共 {} 个；与资料库地形二选一）"
-                          .format(added, len(merged)))
-
-        tk.Button(local_row, text="➕ 添加文件…", command=_add_local_files,
-                  bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
-                  padx=8, pady=2, cursor="hand2",
-                  font=("Microsoft YaHei UI", 8),
-                  activebackground=theme["secondary_active"]).pack(
-                      side=tk.LEFT, padx=(0, 8))
-        local_box = _make_list(
-            local_row, "项目文件夹本地地形（.tif，多选）",
-            "与上方资料库地形二选一；多选按顺序叠加（第 2 份起自动 stack）；"
-            "左侧「添加文件…」可浏览添加其它 .tif")
-        local_paths = [str(p) for p in (summary.get("terrain_candidates") or [])
-                       if str(p or "").strip()]
-        if not local_paths:
-            single = str(summary.get("terrain_file") or "").strip()
-            if single:
-                local_paths = [single]
-        for path in local_paths:
-            local_box.insert(tk.END, "{}  ({})".format(os.path.basename(path), path))
-        saved_local = {os.path.normcase(os.path.abspath(str(p)))
-                       for p in (params.get("terrainFiles") or [])
-                       if str(p or "").strip()}
-        for index, path in enumerate(local_paths):
-            if os.path.normcase(os.path.abspath(path)) in saved_local:
-                local_box.selection_set(index)
-
-        def _set_rows(key, rows, extra_titles=None):
-            """rows = [(selector, label)] 或 [(selector, label, title)]；按保存的选择勾回。
-
-            第三列是精确 Title（新登记回勾只认它）；两元组是旧/占位数据，仍走
-            `_match_saved_selection_indices` 的标签兜底。
-            extra_titles：额外要勾的行（按 GeoData.Title 匹配）——「一键登记」
-            成功后重新扫描时，用它把刚登记进去的条目勾到对应资料库列表里。
-            """
-            box = lib_state[key]["listbox"]
-            box.delete(0, tk.END)
-            lib_state[key]["selectors"] = [row[0] for row in rows]
-            for row in rows:
-                box.insert(tk.END, row[1])
-            wanted = _saved_selector_keys(
-                "terrainSelections" if key == "terrain" else "roughnessSelections")
-            for index in _match_saved_selection_indices(rows, wanted):
-                box.selection_set(index)
-            for index in _match_saved_selection_indices(rows, extra_titles or []):
-                box.selection_set(index)
-
-        # 打开时先把已保存的选择显示出来（没扫描也不丢）。
-        for key in ("terrain", "roughness"):
-            saved = _saved_selectors(
-                "terrainSelections" if key == "terrain" else "roughnessSelections")
-            _set_rows(key, [(s, "[已保存] {}".format(s)) for s in saved])
-
         def _scan_library(extra_titles=None):
             """扫描资料库（后台线程）。
 
@@ -5840,12 +6122,17 @@ class LauncherApp:
                             return
                         terrain_entries = payload.get("terrain") or []
                         roughness_entries = payload.get("roughness") or []
-                        for key, entries, params_key in (
-                                ("terrain", terrain_entries, "terrainSelections"),
-                                ("roughness", roughness_entries, "roughnessSelections")):
-                            _set_rows(key, _build_library_rows(
-                                entries, _saved_selectors(params_key)),
-                                extra_titles=(extra_titles or {}).get(key))
+                        for key, entries in (("terrain", terrain_entries),
+                                             ("roughness", roughness_entries)):
+                            _scan_rows(key, entries)
+                            wanted = {str(title).lower() for title in
+                                      (extra_titles or {}).get(key) or []}
+                            if not wanted:
+                                continue
+                            box = lib_boxes[key]
+                            for index, row in enumerate(lib_visible.get(key) or []):
+                                if str(row.get("title") or "").lower() in wanted:
+                                    box.selection_set(index)
                         _refresh_vault_rows(terrain_entries, roughness_entries)
                         notes_var.set(_library_scan_notes(
                             terrain_entries, roughness_entries))
@@ -5867,10 +6154,9 @@ class LauncherApp:
                                 font=("Microsoft YaHei UI", 8),
                                 activebackground=theme["secondary_active"])
         scan_button.pack(side=tk.LEFT, padx=(8, 0))
-        tk.Button(scan_row, text="清空选择",
-                  command=lambda: [terrain_box.selection_clear(0, tk.END),
-                                   roughness_box.selection_clear(0, tk.END),
-                                   local_box.selection_clear(0, tk.END)],
+        tk.Button(scan_row, text="清空左侧勾选",
+                  command=lambda: [lib_boxes["terrain"].selection_clear(0, tk.END),
+                                   lib_boxes["roughness"].selection_clear(0, tk.END)],
                   bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
                   padx=8, pady=2, cursor="hand2",
                   font=("Microsoft YaHei UI", 8),
@@ -6045,19 +6331,8 @@ class LauncherApp:
             summary.get("turbine_type") or "—", summary.get("cp_version") or "—"))
         _kv(parsed, "粗糙度源", str(params.get("roughnessSource") or "ESA10m_2020（默认）"))
         _kv(parsed, "粗糙度索引", rough_index or "ESA2020.txt（默认）")
-        _saved_terrain = _saved_selectors("terrainSelections")
-        _saved_rough = _saved_selectors("roughnessSelections")
-        _kv(parsed, "资料库地形", "{} 个：{}".format(
-            len(_saved_terrain), "、".join(_saved_terrain))
-            if _saved_terrain else "未选择（按本地 .tif 或库内流名）")
-        _saved_files = [str(p) for p in (params.get("terrainFiles") or [])
-                        if str(p or "").strip()]
-        _kv(parsed, "本地地形分幅", "{} 份：{}".format(
-            len(_saved_files), "、".join(os.path.basename(p) for p in _saved_files))
-            if _saved_files else "未选择（单幅时用自动识别的 .tif）")
-        _kv(parsed, "资料库粗糙度", "{} 个：{}".format(
-            len(_saved_rough), "、".join(_saved_rough))
-            if _saved_rough else "未选择（按粗糙度源名）")
+        _kv(parsed, "地形挂载计划", mep.plan_summary(plan_state["terrain"]))
+        _kv(parsed, "粗糙度挂载计划", mep.plan_summary(plan_state["roughness"]))
         _kv(parsed, "CFD / 综合核数", "{} / {}".format(
             params.get("cfdThreads") or "4（默认）",
             params.get("synthesisParallelCore") or "1（默认）"))
@@ -6229,26 +6504,33 @@ class LauncherApp:
                     self._datalayer_dlg("showerror", "项目参数预览",
                                         "目标 EPSG 必须是正整数：{}".format(epsg_text))
                     return
-            # 资料库选择：按用户当前勾选保存（多选=多层挂载；空=按本地 tif/源名）。
-            terrain_picked = [lib_state["terrain"]["selectors"][i]
-                              for i in terrain_box.curselection()
-                              if 0 <= i < len(lib_state["terrain"]["selectors"])]
-            rough_picked = [lib_state["roughness"]["selectors"][i]
-                            for i in roughness_box.curselection()
-                            if 0 <= i < len(lib_state["roughness"]["selectors"])]
-            local_picked = [local_paths[i] for i in local_box.curselection()
-                            if 0 <= i < len(local_paths)]
-            if terrain_picked and local_picked:
-                self._datalayer_dlg(
-                    "showerror", "项目参数预览",
-                    "地形来源只能选一种：要么上方「资料库地形」，要么下方本地 "
-                    ".tif；请取消其中一边的选择。")
+            # 挂载计划：右侧列表顺序即挂载顺序（本地层在前，库内分幅补充在后）。
+            # 资料库条目在保存前逐条 resolve；本地 tif 只做路径存在性提示，不拦保存
+            # （离线/换机场景仍允许把计划带走）。
+            plan_layers = {
+                nature: mep.dedupe_layers(plan_state[nature])
+                for nature in ("terrain", "roughness")
+            }
+            picked = {
+                nature: [layer["selector"] for layer in plan_layers[nature]
+                         if layer.get("kind") == "library"]
+                for nature in ("terrain", "roughness")
+            }
+            missing_local = [
+                layer.get("path") for nature in ("terrain", "roughness")
+                for layer in plan_layers[nature]
+                if layer.get("kind") == "local"
+                and not os.path.isfile(str(layer.get("path") or ""))
+            ]
+            if missing_local and not self._datalayer_dlg(
+                    "askyesno", "项目参数预览",
+                    "以下本地文件当前不存在，仍要保存计划吗？\n{}".format(
+                        "\n".join(str(path) for path in missing_local[:8]))):
                 return
             # 保存前校验资料库选择：库可达时逐条 resolve（找不到就拦住不让存），
             # 库不可达（DB_GUARD）只提示，允许保存（离线场景）。
             db_name = str(self.wizard_db_var.get() or "").strip()
-            picked = {"terrain": terrain_picked, "roughness": rough_picked}
-            if db_name and (terrain_picked or rough_picked):
+            if db_name and (picked["terrain"] or picked["roughness"]):
                 save_button.config(state=tk.DISABLED, text="校验中…")
 
                 def _work():
@@ -6276,8 +6558,7 @@ class LauncherApp:
                         if warnings:
                             self._datalayer_dlg("showinfo", "资料库不可达（已跳过校验）",
                                                 "\n".join(warnings))
-                        _write_params(current, terrain_picked, rough_picked,
-                                      local_picked)
+                        _write_params(current, plan_layers)
 
                     try:
                         self.root.after(0, _apply)
@@ -6286,22 +6567,31 @@ class LauncherApp:
 
                 threading.Thread(target=_work, daemon=True).start()
                 return
-            _write_params(current, terrain_picked, rough_picked, local_picked)
+            _write_params(current, plan_layers)
 
-        def _write_params(current, terrain_picked, rough_picked, local_picked):
-            """把勾选结果写进 project.params.json 并收口（保存按钮路径共用）。"""
-            if terrain_picked:
-                current["terrainSelections"] = terrain_picked
-            else:
-                current.pop("terrainSelections", None)
-            if rough_picked:
-                current["roughnessSelections"] = rough_picked
-            else:
-                current.pop("roughnessSelections", None)
-            if local_picked:
-                current["terrainFiles"] = local_picked
-            else:
-                current.pop("terrainFiles", None)
+        def _write_params(current, plan_layers):
+            """把挂载计划写进 project.params.json 并收口（保存按钮路径共用）。"""
+            for nature, key in (("terrain", "terrainLayers"),
+                                ("roughness", "roughnessLayers")):
+                cleaned = []
+                for layer in mep.dedupe_layers(plan_layers.get(nature) or []):
+                    if layer.get("kind") == "local":
+                        cleaned.append({"kind": "local",
+                                        "path": layer.get("path") or "",
+                                        "title": layer.get("title") or ""})
+                    else:
+                        cleaned.append({"kind": "library",
+                                        "selector": layer.get("selector") or "",
+                                        "title": layer.get("title") or ""})
+                if cleaned:
+                    current[key] = cleaned
+                else:
+                    current.pop(key, None)
+            # 旧键迁移：计划已经是唯一真相，旧键继续留着会让 fill 看到两套选择。
+            # 旧项目第一次保存时自动升级（读取端仍兼容旧键，见 _wizard_param_overrides）。
+            for legacy_key in ("terrainSelections", "roughnessSelections",
+                               "terrainFiles"):
+                current.pop(legacy_key, None)
             vault_text = str(vault_var.get() or "").strip()
             if vault_text:
                 current["libraryVaultRoot"] = vault_text
