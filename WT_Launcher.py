@@ -4162,13 +4162,21 @@ class LauncherApp:
                 tag="warning",
             )
         elif summary.get("terrain_file") == "":
-            self._append_log("未解析到地形文件（02-地形图/*.tif）", tag="warning")
+            self._append_log("未解析到地形文件（输入目录下未发现地形 tif）", tag="warning")
         missing = list(summary.get("missing_turbine_files") or [])
         if missing:
             labels = {"power": "功率曲线", "thrust": "推力曲线"}
             self._append_log(
                 "风机曲线槽位缺失：" + "、".join(labels.get(m, m) for m in missing),
                 tag="warning",
+            )
+        if summary.get("thrust_curve_from_wtg") and not str(
+                summary.get("thrust_curve") or "").strip():
+            # 数据层「新建风机类型」从同一份 .wtg 解析功率 + 推力两条曲线；
+            # 旧 GUI 流程的推力导入步骤仍要独立文件，这里把差异说清楚。
+            self._append_log(
+                "推力曲线：随功率曲线 .wtg 内置（数据层直接使用；旧 GUI 分步流程仍需独立推力文件）",
+                tag="system",
             )
         config_source = str(summary.get("config_source") or "").strip()
         if config_source:
@@ -4186,6 +4194,16 @@ class LauncherApp:
                     roughness_source, summary.get("roughness_index") or "(空)"
                 ),
                 tag="system",
+            )
+        roughness_rasters = list(summary.get("roughness_raster_files") or [])
+        if roughness_rasters:
+            # 数据层只能挂资料库里已登记的粗糙度（vault/GeoData）；本地 tif
+            # 不会被自动上传，这里明确提示，避免「放了文件却没生效」的误解。
+            self._append_log(
+                "发现 {} 份本地粗糙度栅格，但未挂载：本地 tif 不能直接使用，"
+                "需先放入 vault 再在②登记到资料库，或继续使用内置粗糙度源。".format(
+                    len(roughness_rasters)),
+                tag="warning",
             )
 
     def _build_simple_panel(self, parent):
@@ -5426,7 +5444,11 @@ class LauncherApp:
         shown = "、".join(turbines[:10]) + ("…" if len(turbines) > 10 else "")
         _kv(inputs, "机位坐标", "{} 个：{}".format(len(turbines), shown or "—"))
         _kv(inputs, "功率曲线", os.path.basename(str(summary.get("turbine_curve") or "")) or "未识别")
-        _kv(inputs, "推力曲线", os.path.basename(str(summary.get("thrust_curve") or "")) or "—")
+        thrust_line = os.path.basename(str(summary.get("thrust_curve") or "")).strip()
+        if not thrust_line:
+            thrust_line = ("随功率曲线 .wtg（文件内含 ThrustCoEfficient，数据层直接使用）"
+                           if summary.get("thrust_curve_from_wtg") else "—")
+        _kv(inputs, "推力曲线", thrust_line)
         rough_source_kind = str(summary.get("roughness_source") or "").lower()
         rough_file = str(summary.get("roughness_file") or "").strip()
         rough_index = str(summary.get("roughness_index") or "").strip()
@@ -5438,6 +5460,10 @@ class LauncherApp:
         else:
             rough_line = "内置默认 {}（无需项目输入文件夹）".format(
                 rough_index or "ESA2020.txt")
+        rough_rasters = list(summary.get("roughness_raster_files") or [])
+        if rough_rasters:
+            rough_line += "；另发现 {} 份本地栅格未挂载（本地 tif 需先放入 vault 再登记到资料库）".format(
+                len(rough_rasters))
         _kv(inputs, "粗糙度", rough_line)
 
         # ── ② 资料库扫描与选择（地形/粗糙度；多分幅多选） ──
@@ -5713,7 +5739,12 @@ class LauncherApp:
                     try:
                         scan_button.config(state=tk.NORMAL, text="🔎 扫描资料库")
                         if not payload.get("ok"):
-                            notes_var.set("资料库扫描失败。")
+                            # 只显示一行原因（脱敏+截断），完整信息仍在弹窗里；
+                            # 之前只写「资料库扫描失败。」，用户看不出是连不上库、
+                            # vault 路径不对还是没权限。
+                            detail = _redact_credentials(payload.get("error"))
+                            notes_var.set("资料库扫描失败：{}".format(
+                                detail or "未知原因"))
                             self._datalayer_dlg(
                                 "showerror", "资料库扫描失败",
                                 _redact_credentials(payload.get("error")))

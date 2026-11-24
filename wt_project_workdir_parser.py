@@ -160,7 +160,10 @@ def _basename_without_ext(path):
     return os.path.splitext(os.path.basename(path))[0]
 
 
-_MAST_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,15}$")
+# 元素编号：允许数字开头（真实项目常见 140_F01 / 140_BX4），但必须含至少一个
+# ASCII 字母——这样纯数字（坐标值/表头）和带小数点/括号的表头仍被剔除。
+_MAST_TOKEN_RE = re.compile(
+    r"^(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_-]{0,15}$")
 # 坐标文件按前缀区分：CFT* = 测风塔坐标，JWD* = 机位点坐标（JWD 不属于测风塔对象编号）
 _MAST_COORD_KEYWORDS = ("cft", "测风塔", "mast")
 _TURBINE_COORD_KEYWORDS = ("jwd", "机位", "turbine")
@@ -171,6 +174,12 @@ _CFT_INFO_KEYWORDS = ("cft信息", "cft_info", "cftinfo")
 _TIM_HEADER_RE_LAT = re.compile(r"Latitude\s*=\s*[Nn]\s*([+-]?\d+(?:\.\d+)?)")
 _TIM_HEADER_RE_LON = re.compile(r"Longitude\s*=\s*[Ee]\s*([+-]?\d+(?:\.\d+)?)")
 _TIM_HEADER_RE_ELEV = re.compile(r"Elevation\s*=\s*([+-]?\d+(?:\.\d+)?)")
+
+
+def _is_cft_info(path):
+    """CFT信息.txt 是「塔名 + 经纬度 + 轮毂高」清单，不是坐标点文件。"""
+    return any(k in os.path.basename(str(path or "")).lower()
+               for k in _CFT_INFO_KEYWORDS)
 
 
 def _find_cft_info_file(input_root):
@@ -327,6 +336,25 @@ def _parse_wtg_meta(wtg_path):
     return out
 
 
+def _wtg_has_thrust(wtg_path):
+    """`.wtg` 的 DataPoint 是否带 ThrustCoEfficient。
+
+    MUP 的 .wtg 同一份文件同时含功率与推力系数；数据层「新建风机类型」写者
+    （mup_turbine_import）也从这一份文件解析两条曲线。因此有 Ct 的 .wtg 无需
+    再单独给推力曲线文件。注意属性名的真实拼写是 `ThrustCoEfficient`（大写 E），
+    这里大小写不敏感匹配，属性值必须带数字，避免只命中空标签。
+    """
+    if not wtg_path or not os.path.isfile(wtg_path):
+        return False
+    try:
+        with open(wtg_path, "r", encoding="utf-8", errors="ignore") as fobj:
+            txt = fobj.read()
+    except OSError:
+        return False
+    return re.search(r"thrustcoefficient\s*=\s*[\"']?[+-]?\d", txt,
+                     re.IGNORECASE) is not None
+
+
 _PATH_HEIGHT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:m|米|mtr|meter)", re.IGNORECASE)
 
 
@@ -379,6 +407,11 @@ def _pick_mast_file(all_files, mast_name, input_root):
 def _is_mast_coord(path):
     base = os.path.basename(path).lower()
     return any(k in base for k in _MAST_COORD_KEYWORDS)
+
+
+def _is_turbine_coord(path):
+    base = os.path.basename(path).lower()
+    return any(k in base for k in _TURBINE_COORD_KEYWORDS)
 
 
 def _collect_name_tokens(txt_path):
@@ -576,7 +609,18 @@ def _parse_work_dir(work_dir, project_params=None):
     path_prefix_ovr = {}
 
     # ── 03-WT输入 文件分类扫描 ──
-    terrain_files = _scan_files(input_root, (".tif", ".asc", ".tiff"))
+    # 栅格按「相对 03-WT输入 的路径」分类：项目常在 03-WT输入 下同时放
+    # 「地形图」和「粗糙度」两个子目录。粗糙度栅格不是地形候选，否则多一份 tif
+    # 就会把地形判成 ambiguous（2026-11-24 内网实测）。
+    raster_files = _scan_files(input_root, (".tif", ".asc", ".tiff"))
+    roughness_rasters = sorted(
+        p for p in raster_files
+        if _is_roughness(os.path.relpath(p, input_root)))
+    terrain_files = sorted(
+        p for p in raster_files
+        if not _is_roughness(os.path.relpath(p, input_root)))
+    if roughness_rasters:
+        rc["roughnessRasterFiles"] = list(roughness_rasters)
     power_curve_files, thrust_curve_files = _scan_curve_files(input_root)
     wtg_files = power_curve_files
     tim_files = _scan_files(input_root, (".txt",))
@@ -593,9 +637,18 @@ def _parse_work_dir(work_dir, project_params=None):
         and not _is_thrust_curve(p)
         and not _is_roughness(p)
     ]
-    # 测风塔坐标文件（CFT*）与机位点坐标文件（JWD*）区分
-    mast_coords = [p for p in coord_txts if _is_mast_coord(p)]
-    turbine_coords = [p for p in coord_txts if not _is_mast_coord(p)]
+    # 测风塔坐标文件（CFT*）与机位点坐标文件（JWD*）区分。
+    # CFT信息.txt 是塔清单（lon/lat/hub/utm 七列），不是坐标点文件，必须排除，
+    # 否则 mastCoordFilePath 可能指向它、把经纬度当平面坐标送进元素导入。
+    mast_coords = [p for p in coord_txts
+                   if _is_mast_coord(p) and not _is_cft_info(p)]
+    mast_coords.sort()
+    turbine_coords = [p for p in coord_txts if _is_turbine_coord(p)]
+    if not turbine_coords:
+        # 兼容旧项目：坐标文件不带 JWD/机位前缀时，沿用「非测风塔坐标 txt」旧口径。
+        turbine_coords = [p for p in coord_txts
+                          if not _is_mast_coord(p) and not _is_cft_info(p)]
+    turbine_coords.sort()
 
     # ── 机位/测风塔坐标文件（元素导入槽，S4）──
     # 注意区分三个语义不同的键：
@@ -820,13 +873,18 @@ def _parse_work_dir(work_dir, project_params=None):
             rc["turbineType"] = meta["description"].split(" ")[0]
         if not str(rc.get("hubHeight", "")).strip() and meta.get("hubHeight"):
             rc["hubHeight"] = meta["hubHeight"]
+        # 同一份 .wtg 含 ThrustCoEfficient 时，数据层写者已能从它解析推力曲线。
+        # 注意：旧 GUI 流程（新建风机类型）的推力导入步骤仍由
+        # thrustCurveFilePath 驱动；这里只标记来源，不改那个槽位。
+        if _wtg_has_thrust(wtg_path):
+            rc["thrustCurveFromWtg"] = True
     if thrust_curve_files:
         rc["thrustCurveFilePath"] = thrust_curve_files[0]
         rc["thrustCurveCandidates"] = list(thrust_curve_files)
     missing_turbine = []
     if not wtg_files:
         missing_turbine.append("power")
-    if not thrust_curve_files:
+    if not thrust_curve_files and not rc.get("thrustCurveFromWtg"):
         missing_turbine.append("thrust")
     if missing_turbine:
         rc["missingTurbineFiles"] = missing_turbine
@@ -1082,12 +1140,18 @@ def summarize_project_work_dir(work_dir, project_params=None):
         "mast_tis": rc.get("tisFilePath", ""),
         "turbine_curve": rc.get("turbineImportFilePath", ""),
         "thrust_curve": rc.get("thrustCurveFilePath", ""),
+        # .wtg 自带 ThrustCoEfficient：数据层写者一份文件即可写两条曲线，
+        # 预览/Excel 不应再报「缺推力曲线」。
+        "thrust_curve_from_wtg": bool(rc.get("thrustCurveFromWtg")),
         "missing_turbine_files": list(rc.get("missingTurbineFiles") or []),
         "config_file": rc.get("configFilePath", ""),
         "config_source": rc.get("configSource", ""),
         "roughness_file": rc.get("roughnessFilePath", ""),
         "roughness_index": rc.get("roughnessIndexFile", ""),
         "roughness_source": rc.get("roughnessSource", ""),
+        # 本地粗糙度栅格：数据层不能直接挂载，需先登记进资料库（vault）。
+        # 单独列出，供预览提示「发现了但未使用」，不再混入地形图候选。
+        "roughness_raster_files": list(rc.get("roughnessRasterFiles") or []),
         # 风机类型 / 性能曲线版本（从 04-功率曲线 文件名与 wtg 元信息解析）
         "turbine_type": rc.get("turbineType", ""),
         "cp_version": rc.get("cpVersion", ""),

@@ -352,5 +352,206 @@ class FlowFamilyScopedOverrideTests(unittest.TestCase):
         self.assertEqual(audit["zero_hit"], [])
 
 
+def _make_project():
+    """建一个与内网真实项目同形的临时工程（03-WT输入/...）。"""
+    tmp = tempfile.mkdtemp(prefix="mup_workdir_")
+    input_dir = os.path.join(tmp, "03-WT输入")
+    for sub in ("01-测风塔及机位点坐标", "功率曲线", "地形图", "粗糙度"):
+        os.makedirs(os.path.join(input_dir, sub), exist_ok=True)
+    return tmp, input_dir
+
+
+def _write(path, text):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+class DigitLeadingElementNameTests(unittest.TestCase):
+    """2026-11-24 内网实测：机位编号 `140_F01` 以数字开头时曾整体解析不到。
+
+    旧 `_MAST_TOKEN_RE` 要求首字符必须是字母，真实项目 12 个机位全部被丢弃，
+    预览显示「机位坐标 0 个」。
+    """
+
+    def test_digit_leading_names_collected(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        _write(os.path.join(input_dir, "01-测风塔及机位点坐标",
+                            "JWD_CGCS2000 40.txt"),
+               "140_F01 40531472.003122 4970291.071674 140\n"
+               "140_F02 40531500.000000 4970300.000000 140\n")
+        tokens = P._collect_name_tokens(
+            os.path.join(input_dir, "01-测风塔及机位点坐标",
+                         "JWD_CGCS2000 40.txt"))
+        self.assertEqual(tokens, ["140_F01", "140_F02"])
+
+    def test_pure_numeric_and_header_tokens_still_rejected(self):
+        # 放宽首字符后仍必须挡住纯数字（坐标值/表头），否则会把坐标当编号。
+        self.assertIsNone(P._MAST_TOKEN_RE.match("40531472.003122"))
+        self.assertIsNone(P._MAST_TOKEN_RE.match("140"))
+        self.assertIsNone(P._MAST_TOKEN_RE.match("0.964"))
+        self.assertIsNotNone(P._MAST_TOKEN_RE.match("140_F01"))
+        self.assertIsNotNone(P._MAST_TOKEN_RE.match("W2512960"))
+
+    def test_summarize_reports_turbines_and_points(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        coords = os.path.join(input_dir, "01-测风塔及机位点坐标")
+        _write(os.path.join(coords, "CFT_CGCS2000 40.txt"),
+               "C2536 40531049.198592 4972410.594349 140\n"
+               "W2512960 40533346.060 4972836.031 140\n")
+        _write(os.path.join(coords, "JWD_CGCS2000 40.txt"),
+               "140_F01 40531472.003122 4970291.071674 140\n"
+               "140_F02 40531500.000000 4970300.000000 140\n")
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertIsNotNone(summary)
+        self.assertEqual([t["name"] for t in summary["turbines"]],
+                         ["140_F01", "140_F02"])
+        self.assertEqual(os.path.basename(summary["turbine_pos_file"]),
+                         "JWD_CGCS2000 40.txt")
+        names = [p["name"] for p in P.collect_points(tmp)]
+        for expected in ("C2536", "W2512960", "140_F01", "140_F02"):
+            self.assertIn(expected, names)
+
+
+class CftInfoNotCoordinateFileTests(unittest.TestCase):
+    """CFT信息.txt 是塔清单（lon/lat/hub 多列），不是坐标点文件。
+
+    它曾同时命中 `_is_mast_coord`（文件名含 cft），若被选成 mastCoordFilePath，
+    经纬度会被当平面坐标送进元素导入。
+    """
+
+    def test_cft_info_excluded_from_mast_coord_slot(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        coords = os.path.join(input_dir, "01-测风塔及机位点坐标")
+        _write(os.path.join(coords, "CFT信息.txt"),
+               "C2536 121.50 39.20 1250 140 40531049.198592 4972410.594349\n")
+        _write(os.path.join(coords, "CFT_CGCS2000 40.txt"),
+               "C2536 40531049.198592 4972410.594349 140\n")
+        _write(os.path.join(coords, "JWD_CGCS2000 40.txt"),
+               "140_F01 40531472.003122 4970291.071674 140\n")
+        res = P.parse_project_work_dir(tmp)
+        rc = res["runtime_config"]
+        self.assertEqual(os.path.basename(rc.get("mastCoordFilePath") or ""),
+                         "CFT_CGCS2000 40.txt")
+        self.assertEqual(os.path.basename(rc.get("cftInfoPath") or ""),
+                         "CFT信息.txt")
+        # 经纬度不能成为 UTM 坐标来源
+        self.assertEqual(rc.get("utmX"), "40531049.198592")
+        self.assertEqual(rc.get("utmY"), "4972410.594349")
+
+    def test_only_cft_info_present_is_not_a_coordinate_file(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        coords = os.path.join(input_dir, "01-测风塔及机位点坐标")
+        _write(os.path.join(coords, "CFT信息.txt"),
+               "C2536 121.50 39.20 1250 140 40531049.198592 4972410.594349\n")
+        _write(os.path.join(coords, "JWD_CGCS2000 40.txt"),
+               "140_F01 40531472.003122 4970291.071674 140\n")
+        res = P.parse_project_work_dir(tmp)
+        rc = res["runtime_config"]
+        self.assertFalse((rc.get("mastCoordFilePath") or "").endswith("CFT信息.txt"))
+        self.assertEqual(os.path.basename(rc.get("turbineCoordFilePath") or ""),
+                         "JWD_CGCS2000 40.txt")
+
+
+class TerrainRoughnessRasterClassificationTests(unittest.TestCase):
+    """地形 tif 与粗糙度 tif 分目录时，粗糙度不得混进地形候选（否则误报歧义）。
+
+    2026-11-24 内网实测：项目同时放了
+    `地形图/20260410_HD_zhaluoteqi_CGCS2000 40.tif` 与
+    `粗糙度/test_ESA_WorldCover_10m_2020_v100_N39E120_Map.tif`，
+    预览显示「地形图 未识别，发现 2 个候选」。
+    """
+
+    def test_roughness_raster_not_a_terrain_candidate(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        terrain = os.path.join(input_dir, "地形图",
+                               "20260410_HD_zhaluoteqi_CGCS2000 40.tif")
+        rough = os.path.join(input_dir, "粗糙度",
+                             "test_ESA_WorldCover_10m_2020_v100_N39E120_Map.tif")
+        for path in (terrain, rough):
+            with open(path, "wb") as f:
+                f.write(b"II*\x00")
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertIsNotNone(summary)
+        self.assertEqual(os.path.basename(summary["terrain_file"]),
+                         os.path.basename(terrain))
+        self.assertFalse(summary["terrain_ambiguous"])
+        self.assertEqual(
+            [os.path.basename(p) for p in summary["terrain_candidates"]],
+            [os.path.basename(terrain)])
+        self.assertEqual(
+            [os.path.basename(p) for p in summary["roughness_raster_files"]],
+            [os.path.basename(rough)])
+        # 本地粗糙度栅格不改变槽位来源：数据层仍走库内 source（未登记就不能挂）
+        self.assertEqual(summary["roughness_source"], "builtin")
+
+
+class WtgThrustDetectionTests(unittest.TestCase):
+    """.wtg 内含 ThrustCoEfficient 时不应再报「缺推力曲线」。
+
+    数据层「新建风机类型」（mup_turbine_import）从同一份 .wtg 解析功率+推力；
+    预览/Excel 的推力槽曾只认独立推力文件，导致真实项目误报缺失。
+    """
+
+    _WTG_WITH_THRUST = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<WindTurbineType Name="WT6250D220_A.4-Cp0.429">\n'
+        '  <DataPoint WindSpeed="3.0" PowerOutput="98.0" ThrustCoEfficient="0.964" />\n'
+        '  <DataPoint WindSpeed="4.0" PowerOutput="210.0" ThrustCoEfficient="0.921" />\n'
+        '</WindTurbineType>\n')
+
+    _WTG_POWER_ONLY = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<WindTurbineType Name="WT6250D220_A.4-Cp0.429">\n'
+        '  <DataPoint WindSpeed="3.0" PowerOutput="98.0" />\n'
+        '</WindTurbineType>\n')
+
+    def _project_with_wtg(self, payload):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        _write(os.path.join(input_dir, "功率曲线",
+                            "WT6250D220_A.4-Cp0.429.wtg"), payload)
+        return tmp
+
+    def test_thrust_from_wtg_clears_missing_warning(self):
+        tmp = self._project_with_wtg(self._WTG_WITH_THRUST)
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertTrue(summary["thrust_curve_from_wtg"])
+        self.assertEqual(summary["thrust_curve"], "")
+        self.assertEqual(summary["missing_turbine_files"], [])
+
+    def test_power_only_wtg_still_reports_missing_thrust(self):
+        tmp = self._project_with_wtg(self._WTG_POWER_ONLY)
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertFalse(summary["thrust_curve_from_wtg"])
+        self.assertEqual(summary["missing_turbine_files"], ["thrust"])
+
+    def test_separate_thrust_file_kept_as_slot(self):
+        tmp = self._project_with_wtg(self._WTG_WITH_THRUST)
+        input_dir = os.path.join(tmp, "03-WT输入")
+        _write(os.path.join(input_dir, "功率曲线", "推力曲线.txt"),
+               "3.0 0.964\n4.0 0.921\n")
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertTrue(summary["thrust_curve_from_wtg"])
+        self.assertEqual(os.path.basename(summary["thrust_curve"]),
+                         "推力曲线.txt")
+        self.assertEqual(summary["missing_turbine_files"], [])
+
+    def test_wtg_has_thrust_spelling_and_guard(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        path = os.path.join(input_dir, "功率曲线", "a.wtg")
+        _write(path, self._WTG_WITH_THRUST)
+        self.assertTrue(P._wtg_has_thrust(path))
+        # 空标签（无数字）不得误判
+        _write(path, '<DataPoint WindSpeed="3.0" ThrustCoEfficient="" />\n')
+        self.assertFalse(P._wtg_has_thrust(path))
+        self.assertFalse(P._wtg_has_thrust(""))
+
+
 if __name__ == "__main__":
     unittest.main()

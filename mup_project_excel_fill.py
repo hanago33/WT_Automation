@@ -480,6 +480,16 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             "source": rough_source,
             "index-file": rough_index or None,
         }]
+        # 本地粗糙度 tif 不能直接挂载（数据层只认资料库已登记的 GeoData）；
+        # 发现文件却没登记是最常见的「放了却没生效」，明确提示。
+        rough_rasters = list(summary.get("roughness_raster_files") or [])
+        if rough_rasters:
+            warnings.append(
+                "粗糙度：发现 {} 份本地栅格但未挂载（{}）：本地 tif 不能直接使用，"
+                "需先放入 vault 再登记进资料库（②一键登记），之后在资料库列表选择；"
+                "本次仍用 source={}".format(
+                    len(rough_rasters),
+                    _basename(str(rough_rasters[0])), rough_source))
 
     # --- weather：每塔一行 --------------------------------------------------
     # weather.height 是**气象数据对象的测量高度**（厂商口径：导入气象数据时设置的数据高度，
@@ -579,7 +589,13 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     if not cp_version:
         errors.append("缺 Cp 版本名（--version-name 必填）")
     if not _text(summary.get("thrust_curve")):
-        missing.append("推力曲线：项目无独立推力曲线文件（.wtg 内含推力曲线时无影响）")
+        if summary.get("thrust_curve_from_wtg"):
+            # 数据层「新建风机类型」从同一份 .wtg 解析功率 + 推力两条曲线
+            # （mup_turbine_import），没有独立推力文件不影响本入口。
+            warnings.append("推力曲线：无独立文件，随功率曲线 .wtg 内置 "
+                            "ThrustCoEfficient（数据层直接使用；旧 GUI 分步流程仍需独立文件）")
+        else:
+            missing.append("推力曲线：项目无独立推力曲线文件（.wtg 内含推力曲线时无影响）")
     turbine_row = {
         "wtg": turbine_curve or None,
         "name": turbine_type or None,

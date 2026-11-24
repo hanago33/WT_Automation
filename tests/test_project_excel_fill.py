@@ -458,6 +458,36 @@ class TestBuildRowsMapping(unittest.TestCase):
         # 项目文件夹不需要额外的粗糙度输入文件夹。
         self.assertNotIn("粗糙度", joined)
 
+    def test_thrust_from_wtg_is_warning_not_missing(self):
+        # 数据层「新建风机类型」从同一份 .wtg 解析功率+推力；不该再报缺推力文件。
+        rows, warnings, missing, errors = fill.build_rows(
+            _summary(thrust_curve_from_wtg=True), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertNotIn("推力曲线", "\n".join(missing))
+        self.assertIn("ThrustCoEfficient", "\n".join(warnings))
+        self.assertEqual(rows["turbine"][0]["wtg"],
+                         _summary()["turbine_curve"])
+
+    def test_local_roughness_raster_unused_warns(self):
+        # 本地粗糙度 tif 不能直接挂载：发现文件但未登记 → 明确提示，不能静默忽略。
+        raster = r"C:\projects\SYNTH\03-WT输入\粗糙度\lc.tif"
+        _rows, warnings, missing, errors = fill.build_rows(
+            _summary(roughness_raster_files=[raster]), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertNotIn("粗糙度", "\n".join(missing))
+        joined = "\n".join(warnings)
+        self.assertIn("本地栅格", joined)
+        self.assertIn("登记进资料库", joined)
+        self.assertIn("lc.tif", joined)
+
+    def test_roughness_selection_does_not_warn_about_unused_local_raster(self):
+        # 已显式选择库内粗糙度条目时，本地 tif 本来就不该用，不再提示。
+        _rows, warnings, _missing, errors = fill.build_rows(
+            _summary(roughness_raster_files=[r"X:\lc.tif"]), SYNTH_POINTS,
+            {"roughness_selections": [{"id": "g-1", "title": "TILE"}]})
+        self.assertEqual(errors, [])
+        self.assertNotIn("本地栅格", "\n".join(warnings))
+
 
 class TestLibrarySelections(unittest.TestCase):
     """资料库扫描/选择：多分幅 → 多行 + stack；覆盖本地文件缺失。"""
