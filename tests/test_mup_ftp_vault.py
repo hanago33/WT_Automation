@@ -32,7 +32,7 @@ class FakeFtpFactory:
                  perm_errors=None, retr_error=None, login_error=None,
                  connect_unicode_errors=False, connect_os_error=False,
                  size_unicode_errors=False, list_unicode_errors=False,
-                 retr_unicode_errors=False):
+                 retr_unicode_errors=False, type_i_error=None):
         self.files = dict(files or {})
         self.payloads = dict(payloads or {})
         self.listing = list(listing or [])
@@ -45,6 +45,7 @@ class FakeFtpFactory:
         self.size_unicode_errors = size_unicode_errors
         self.list_unicode_errors = list_unicode_errors
         self.retr_unicode_errors = retr_unicode_errors
+        self.type_i_error = type_i_error
         self.instances = []
 
     def __call__(self, timeout=None, encoding="utf-8"):
@@ -78,6 +79,12 @@ class FakeFtp:
 
     def set_pasv(self, flag):
         self.passive = bool(flag)
+
+    def voidcmd(self, command):
+        self.commands.append(("voidcmd", command))
+        if self.factory.type_i_error:
+            raise ftplib.error_perm(self.factory.type_i_error)
+        return "200 Type set to I"
 
     def size(self, name):
         self.commands.append(("SIZE", name))
@@ -302,8 +309,36 @@ class ReadPrimitiveTest(unittest.TestCase):
             self.assertEqual(fake.encoding, "utf-8")
             self.assertEqual(vault.encoding, "utf-8")
             self.assertEqual(fake.timeout, mv.DEFAULT_TIMEOUT_SECONDS)
+            self.assertIn(("voidcmd", "TYPE I"), fake.commands)
         finally:
             vault.close()
+        self.assertTrue(factory.instances[0].quit_called)
+
+    def test_type_i_sent_before_size_and_mdtm(self):
+        factory = FakeFtpFactory(files={"A_b.wrp": 3})
+        vault = _make_vault(factory)
+        try:
+            vault.size(r"A\b.wrp")
+            vault.mtime(r"A\b.wrp")
+        finally:
+            vault.close()
+        commands = factory.instances[0].commands
+        type_index = commands.index(("voidcmd", "TYPE I"))
+        size_index = commands.index(("SIZE", "A_b.wrp"))
+        mdtm_index = commands.index(("sendcmd", "MDTM A_b.wrp"))
+        self.assertLess(type_index, size_index)
+        self.assertLess(type_index, mdtm_index)
+
+    def test_type_i_failure_is_typed_and_closes(self):
+        factory = FakeFtpFactory(
+            files={"A_b.wrp": 3},
+            type_i_error="504 ASCII mode only")
+        vault = _make_vault(factory)
+        with self.assertRaises(mv.FtpVaultError) as ctx:
+            vault.connect()
+        self.assertNotIsInstance(ctx.exception, mv.FtpVaultNotFound)
+        self.assertIn("TYPE I", str(ctx.exception))
+        self.assertFalse(vault.is_open)
         self.assertTrue(factory.instances[0].quit_called)
 
     def test_exists(self):
@@ -608,6 +643,20 @@ class ProbeTest(unittest.TestCase):
         self.assertFalse(receipt["ok"])
         self.assertEqual(receipt["exitCode"], mv.EXIT_RUNTIME)
         self.assertEqual(receipt["error"]["type"], "runtime_error")
+
+    def test_probe_type_i_failure_stops_before_size(self):
+        factory = FakeFtpFactory(
+            files={"A_b.wrp": 3},
+            type_i_error="550 SIZE not allowed in ASCII mode")
+        receipt = mv.probe(
+            files=[r"A\b.wrp"], env={"MUP_FTP_URI": URI},
+            ftp_factory=factory)
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["exitCode"], mv.EXIT_RUNTIME)
+        self.assertEqual(receipt["error"]["type"], "runtime_error")
+        self.assertIn("TYPE I", receipt["error"]["message"])
+        self.assertNotIn(("SIZE", "A_b.wrp"),
+                         factory.instances[0].commands)
 
     def test_probe_redacts_password_in_errors(self):
         factory = FakeFtpFactory(

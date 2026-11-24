@@ -13,9 +13,16 @@
 
 只读红线
 --------
-本模块只发 ``SIZE`` / ``MDTM`` / ``NLST`` / ``RETR`` 四类命令。不提供
+本模块只发 ``TYPE I``（登录后立即切二进制传输类型；只设传输模式，不是写操作）
+与 ``SIZE`` / ``MDTM`` / ``NLST`` / ``RETR`` 四类只读命令。不提供
 ``STOR``/``APPE``/``DELE``/``MKD``/``RMD``/``RNFR`` 等任何写命令，CLI 不暴露
-上传/删除/改名入口。连接只登录、设被动模式，不执行站点级管理命令。
+上传/删除/改名入口。连接只登录、设被动模式、设二进制传输类型，不执行站点级
+管理命令。
+
+> FileZilla Server 在 ASCII 传输模式下会拒绝 ``SIZE``（550
+> ``SIZE not allowed in ASCII mode``），而 probe/download 都先发 ``SIZE``；
+> 因此登录并 ``set_pasv`` 之后必须立刻 ``TYPE I``，失败按 ``FtpVaultError``
+> 处理，不继续探针。
 
 拍平规则（vault 是纯扁平根）
 ---------------------------
@@ -373,7 +380,7 @@ class _StopListing(Exception):
 
 
 class FtpVault:
-    """MUP vault 的只读 FTP 客户端（SIZE/MDTM/NLST/RETR）。
+    """MUP vault 的只读 FTP 客户端（TYPE I / SIZE / MDTM / NLST / RETR）。
 
     连接懒建立；``with FtpVault(...) as vault:`` 进入即连接、退出即关闭。
     ``ftp_factory`` 仅用于测试注入（默认 ``ftplib.FTP``），签名须接受
@@ -429,6 +436,18 @@ class FtpVault:
                 else:
                     ftp.login()
                 ftp.set_pasv(self.passive)
+                # FileZilla Server 在 ASCII 传输模式下会拒绝 SIZE
+                # （550 'SIZE not allowed in ASCII mode'），而 probe/download
+                # 都先发 SIZE。登录后立刻切二进制传输类型（只改传输类型，
+                # 不写服务器内容），再标记连接可用。
+                try:
+                    ftp.voidcmd("TYPE I")
+                except ftplib.all_errors as exc:
+                    self._safe_close(ftp)
+                    raise FtpVaultError(
+                        self._message(
+                            "连接 vault 失败（{}）：TYPE I 被拒绝".format(
+                                self.target.public_uri), exc))
                 self._ftp = ftp
                 self.encoding = encoding
                 self.encoding_used = encoding
@@ -854,7 +873,7 @@ def probe(files=(), list_prefixes=(), expect_size=None, *, uri=None,
 def _build_parser():
     parser = argparse.ArgumentParser(
         prog="mup_ftp_vault.py",
-        description="MUP FTP vault 只读探针（SIZE/MDTM/NLST；无任何写命令）")
+        description="MUP FTP vault 只读探针（TYPE I/SIZE/MDTM/NLST；无任何写命令）")
     sub = parser.add_subparsers(dest="command", required=True)
     probe_parser = sub.add_parser(
         "probe", help="只读校验文件存在性/字节数，或按显式前缀枚举")

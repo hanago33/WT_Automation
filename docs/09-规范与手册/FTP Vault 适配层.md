@@ -4,9 +4,10 @@
 2026-11-23 起；原 `.59` 已废弃），SQL Server 的 `Files` 只有元数据。本文对应
 `mup_ftp_vault.py` —— 纯 stdlib 的 FTP 只读适配层，当前波次**只做能力与诊断探针**。
 
-> 只读红线：本模块只发 `SIZE` / `MDTM` / `NLST` / `RETR`。没有上传、删除、改名、
-> 建目录入口，CLI 也不暴露任何写操作。结果文件读取仍由 `mup_result_fetch.py`
-> 走宿主 `Resolve`/`Save` 完成，本模块不替代它。
+> 只读红线：本模块只发 `TYPE I`（登录后切二进制传输类型；只设传输模式，不是写操作）
+> 与 `SIZE` / `MDTM` / `NLST` / `RETR`。没有上传、删除、改名、建目录入口，CLI 也不
+> 暴露任何写操作。结果文件读取仍由 `mup_result_fetch.py` 走宿主 `Resolve`/`Save`
+> 完成，本模块不替代它。
 
 ---
 
@@ -28,6 +29,8 @@ URI 优先级（前者优先）：
   - 都未设 → 匿名/空口令；配置了口令却无用户名 → 直接拒绝。
 - 固定被动模式 + UTF-8；服务器编码不兼容时关闭后按 `latin-1` 安全回退，
   实际使用的 encoding 写进 receipt（不猜、不静默）。
+- 登录并设被动模式后立即 `TYPE I`（二进制传输）；FileZilla Server 的 ASCII
+  模式会拒绝 `SIZE`（550 `SIZE not allowed in ASCII mode`），失败即终止探针。
 
 ## 2. 拍平规则
 
