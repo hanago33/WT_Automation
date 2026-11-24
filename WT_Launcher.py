@@ -5258,6 +5258,11 @@ class LauncherApp:
             ("roughnessSource", "roughness_source"),
             ("roughnessIndexFile", "roughness_index"),
             ("mappingStep", "mapping_step"),
+            # 解析值的人工覆盖（预览⑤）：文件名/tif 投影不符合约定时使用。
+            ("terrainName", "terrain_name"),
+            ("targetEpsg", "target_epsg"),
+            ("turbineType", "turbine_type"),
+            ("cpVersion", "cp_version"),
         )
         overrides = {}
         for source_key, override_key in mapping:
@@ -5926,6 +5931,19 @@ class LauncherApp:
 
         # ── ③ 解析 ──
         parsed = _section("③ 解析：将写入工作簿的关键值")
+        # 目标 EPSG 的判定口径与写者一致：人工覆盖 > tif GeoKeys > 默认 4531。
+        epsg_override = str(params.get("targetEpsg") or "").strip()
+        if epsg_override.isdigit() and int(epsg_override) > 0:
+            resolved_epsg = int(epsg_override)
+            epsg_source = "（人工指定）"
+        else:
+            resolved_epsg = _project_target_epsg(summary, _crs_reader)
+            epsg_source = ("（tif GeoKeys）"
+                           if str(summary.get("terrain_epsg") or "").strip().isdigit()
+                           else "（默认 {}）".format(DEFAULT_REGISTER_EPSG))
+        terrain_name_override = str(params.get("terrainName") or "").strip()
+        resolved_terrain_name = terrain_name_override or str(
+            summary.get("terrain_name") or "").strip()
         _kv(parsed, "工程名", summary.get("project_name") or project_name)
         _kv(parsed, "站点名", site_name)
         _kv(parsed, "工况", "WT")
@@ -5936,8 +5954,9 @@ class LauncherApp:
         _kv(parsed, "绘图角点 NW / SE", "({}, {}) / ({}, {})".format(
             summary.get("domain_nw_x") or "?", summary.get("domain_nw_y") or "?",
             summary.get("domain_se_x") or "?", summary.get("domain_se_y") or "?"))
-        _kv(parsed, "地形名称", summary.get("terrain_name") or "—")
-        _kv(parsed, "目标 EPSG", summary.get("terrain_selection") or "—")
+        _kv(parsed, "地形名称", "{}（人工指定）".format(resolved_terrain_name)
+            if terrain_name_override else (resolved_terrain_name or "—"))
+        _kv(parsed, "目标 EPSG", "EPSG:{}{}".format(resolved_epsg, epsg_source))
         _kv(parsed, "机型 / Cp 版本", "{} / {}".format(
             summary.get("turbine_type") or "—", summary.get("cp_version") or "—"))
         _kv(parsed, "粗糙度源", str(params.get("roughnessSource") or "ESA10m_2020（默认）"))
@@ -5979,17 +5998,27 @@ class LauncherApp:
         # ── ⑤ 可修改参数 ──
         editable = _section(
             "⑤ 可修改参数（保存后写入 project.params.json）",
-            "留空 = 使用默认值。CFD 计算核数写入 CFD 参数 DAS_NumberThreads；"
-            "综合并行核数写入 synthesis 的 parallel-core。")
+            "留空 = 使用解析值/默认值。CFD 计算核数写入 CFD 参数 DAS_NumberThreads；"
+            "综合并行核数写入 synthesis 的 parallel-core；地形名称/EPSG/机型/Cp 版本"
+            "用于覆盖解析结果（文件名或 tif 投影不符合约定时）。")
         defaults = {
-            "cfdThreads": ("CFD 计算核数", "1"),
-            "synthesisParallelCore": ("综合并行核数", "1"),
-            "roughnessSource": ("粗糙度源（库内显示名）", "ESA10m_2020"),
-            "roughnessIndexFile": ("粗糙度索引文件", rough_index or "ESA2020.txt"),
-            "mappingStep": ("绘图步长（米）", ""),
+            "cfdThreads": ("CFD 计算核数", "1", "默认：1"),
+            "synthesisParallelCore": ("综合并行核数", "1", "默认：1"),
+            "roughnessSource": ("粗糙度源（库内显示名）", "ESA10m_2020", "默认：ESA10m_2020"),
+            "roughnessIndexFile": ("粗糙度索引文件", rough_index or "ESA2020.txt",
+                                   "解析：{}".format(rough_index or "ESA2020.txt")),
+            "mappingStep": ("绘图步长（米）", "", "默认：按模板"),
+            "terrainName": ("地形名称", "", "当前：{}".format(resolved_terrain_name or "—")),
+            "targetEpsg": ("目标 EPSG", "", "当前：EPSG:{}".format(resolved_epsg)),
+            "turbineType": ("机型名称", "", "解析：{}".format(
+                summary.get("turbine_type") or "—")),
+            "cpVersion": ("Cp 版本名", "", "解析：{}".format(
+                summary.get("cp_version") or "—")),
         }
         entries = {}
-        for key, (label, default) in defaults.items():
+        for key, spec in defaults.items():
+            label, default = spec[0], spec[1]
+            hint = spec[2] if len(spec) > 2 else "默认：{}".format(default or "按模板")
             row = tk.Frame(editable, bg=theme["bg"])
             row.pack(fill=tk.X, pady=2)
             tk.Label(row, text=label, width=22, anchor="w", bg=theme["bg"],
@@ -5999,7 +6028,7 @@ class LauncherApp:
                              font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
                              highlightthickness=1, highlightbackground=theme["border"])
             entry.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
-            tk.Label(row, text="默认：{}".format(default or "按模板"), bg=theme["bg"],
+            tk.Label(row, text=hint, bg=theme["bg"],
                      fg=theme["muted"], font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
             entries[key] = var
 
@@ -6035,6 +6064,16 @@ class LauncherApp:
                 if step_value <= 0:
                     self._datalayer_dlg("showerror", "项目参数预览",
                                         "绘图步长必须是正数：{}".format(step))
+                    return
+            epsg_text = str(current.get("targetEpsg") or "").strip()
+            if epsg_text:
+                try:
+                    epsg_ok = int(epsg_text) > 0
+                except ValueError:
+                    epsg_ok = False
+                if not epsg_ok:
+                    self._datalayer_dlg("showerror", "项目参数预览",
+                                        "目标 EPSG 必须是正整数：{}".format(epsg_text))
                     return
             # 资料库选择：按用户当前勾选保存（多选=多层挂载；空=按本地 tif/源名）。
             terrain_picked = [lib_state["terrain"]["selectors"][i]
@@ -12094,7 +12133,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             }
             # 项目参数预览的可修改值：未保存的键不传，交给生成器/写者的默认口径。
             for key in ("cfd_threads", "synthesis_parallel_core",
-                        "roughness_source", "roughness_index", "mapping_step"):
+                        "roughness_source", "roughness_index", "mapping_step",
+                        "terrain_name", "target_epsg", "turbine_type", "cp_version"):
                 if str(params.get(key) or "").strip():
                     overrides[key] = params.get(key)
             # 资料库选择 / 本地分幅清单：**原样转发**（列表不清空、不字符串化）。

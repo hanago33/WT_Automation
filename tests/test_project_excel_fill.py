@@ -488,6 +488,52 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertNotIn("本地栅格", "\n".join(warnings))
 
+    def test_manual_terrain_name_and_epsg_overrides(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"terrain_name": "北区地形", "target_epsg": "4547"})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["terrain"][0]["terrain-name"], "北区地形")
+        self.assertEqual(rows["terrain"][0]["target-epsg"], 4547)
+
+    def test_parsed_terrain_epsg_used_when_selection_has_no_number(self):
+        # 单份 tif 的 selection 是 "unique"：EPSG 必须取 summary["terrain_epsg"]，
+        # 不能留空让写者回落默认。
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(terrain_selection="unique", terrain_epsg="4547"), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["terrain"][0]["target-epsg"], 4547)
+        self.assertFalse([w for w in warnings if "target-epsg 留空" in w])
+
+    def test_multi_file_ignores_manual_terrain_name(self):
+        # 多分幅的 terrain-name 是各幅的库内标题，人工单值只对单幅有意义。
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"terrain_files": [r"X:\a.tif", r"X:\b.tif"], "terrain_name": "统一名"})
+        self.assertEqual(errors, [])
+        self.assertEqual([row["terrain-name"] for row in rows["terrain"]],
+                         ["a", "b"])
+        self.assertTrue([w for w in warnings if "忽略人工地形名称" in w], warnings)
+
+    def test_manual_epsg_conflicting_with_tif_geokeys_is_error(self):
+        # 写者会以「target-epsg 与 GeoKeys 不一致」拒绝；预览阶段就拦下。
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(terrain_epsg="4531"), SYNTH_POINTS,
+            {"target_epsg": "4547"})
+        self.assertTrue([e for e in errors if "不一致" in e], errors)
+
+    def test_manual_turbine_name_and_cp_version_overrides(self):
+        # 文件名解析不出版本时，预览⑤的人工值必须能落进工作簿。
+        rows, _warnings, missing, errors = fill.build_rows(
+            _summary(turbine_type="", cp_version=""), SYNTH_POINTS,
+            {"turbine_type": "WT5000D220", "cp_version": "A.4-Cp0.409"})
+        self.assertEqual(errors, [])
+        self.assertNotIn("Cp 版本", "\n".join(missing))
+        row = rows["turbine"][0]
+        self.assertEqual(row["name"], "WT5000D220")
+        self.assertEqual(row["model"], "WT5000D220")
+        self.assertEqual(row["version-name"], "A.4-Cp0.409")
+
 
 class TestLibrarySelections(unittest.TestCase):
     """资料库扫描/选择：多分幅 → 多行 + stack；覆盖本地文件缺失。"""

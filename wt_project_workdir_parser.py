@@ -292,21 +292,43 @@ def _parse_wtg_height(wtg_path):
 _TURBINE_FILENAME_RE = re.compile(
     r"^(?P<model>[^（(【\[]+?)\s*[（(【]\s*(?P<version>[^）)】]*?)\s*[）)】]"
 )
+# 无括号格式（内网/数据层常见）：`WT5000D220_A.4-Cp0.409.wtg` → 机型 `WT5000D220`，
+# 版本 `A.4-Cp0.409`。判据：第一个「其后含 Cp<数字>」的 _/- 分隔符即机型/版本分界。
+_CP_VALUE_RE = re.compile(r"cp\s*\d", re.IGNORECASE)
+
+
+def _split_bare_model_version(base):
+    """无括号文件名 → (机型, 版本)；没有 Cp 版本标记时返回 None（保持旧口径）。"""
+    for index, char in enumerate(base):
+        if char not in "_-":
+            continue
+        if not _CP_VALUE_RE.search(base[index + 1:]):
+            continue
+        model = base[:index].strip("_- ")
+        version = base[index + 1:].strip("_- ")
+        if model and version:
+            return model, version
+    return None
 
 
 def _parse_wtg_filename(wtg_path):
     """
     从 wtg 文件名解析机型与性能曲线版本。
         'WT6250D220_A.4（华润Ⅰ类-0.429）.wtg' → ('WT6250D220_A.4', '华润Ⅰ类-0.429')
-    无括号格式则返回 (文件主体, '')。失败返回 ('', '')。
+        'WT5000D220_A.4-Cp0.409.wtg'          → ('WT5000D220', 'A.4-Cp0.409')
+    无括号且无 Cp 标记时返回 (文件主体, '')（保持旧行为，缺版本由调用方报错）。
+    失败返回 ('', '')。
     """
     if not wtg_path:
         return ("", "")
     base = os.path.splitext(os.path.basename(wtg_path))[0]
     m = _TURBINE_FILENAME_RE.search(base)
-    if not m:
-        return (base.strip(), "")
-    return (m.group("model").strip(), m.group("version").strip())
+    if m:
+        return (m.group("model").strip(), m.group("version").strip())
+    split = _split_bare_model_version(base)
+    if split:
+        return split
+    return (base.strip(), "")
 
 
 def _parse_wtg_meta(wtg_path):
@@ -678,6 +700,15 @@ def _parse_work_dir(work_dir, project_params=None):
         terrain_name = _basename_without_ext(terrain_path)
         rc["terrainName"] = terrain_name
         rc["terrainSelection"] = terrain_info.get("selection") or "unique"
+        # 目标 EPSG：读 tif GeoKeys（数据层 target-epsg 必须与文件投影一致）。
+        # user-defined(32767) 不是可用的目标投影，留空让调用方按默认 4531。
+        try:
+            import mup_input_contract as _mic
+            _epsg = _mic.describe_terrain_crs(terrain_path).get("epsg")
+            if _epsg and int(_epsg) not in (0, 32767):
+                rc["terrainEpsg"] = str(int(_epsg))
+        except Exception:  # noqa: BLE001 —— 读不到投影不是解析失败，交给上层默认
+            pass
         abbrev = _extract_projection_abbrev(terrain_path)
         if abbrev:
             rc["projectionAbbrev"] = abbrev
@@ -958,7 +989,8 @@ def _parse_work_dir(work_dir, project_params=None):
     calc_keys = ("radius", "cfdHRes", "cfdBuf", "cfdMax", "cfdMin",
                  "cpVersion", "mastId", "wind50", "elevation", "airDensity",
                  "turbineType", "mastName", "latitude", "longitude", "hubHeight",
-                 "utmX", "utmY", "mastImportFilePath", "tiFilePath", "tisFilePath",
+                 "terrainName", "utmX", "utmY",
+                 "mastImportFilePath", "tiFilePath", "tisFilePath",
                  "domainCenterX", "domainCenterY", "domainNwX", "domainNwY",
                  "domainSeX", "domainSeY", "domainOuterRadius")
     for key in calc_keys:
@@ -969,6 +1001,10 @@ def _parse_work_dir(work_dir, project_params=None):
             ph_key = "${runtime." + key + "}"
             if ph_key in text_ovr:
                 text_ovr[ph_key] = value
+    # 人工指定的目标 EPSG（预览⑤覆盖解析值）；非法/空值不覆盖自动识别结果。
+    _target_epsg = str(project_params.get("targetEpsg", "")).strip()
+    if _target_epsg.isdigit() and int(_target_epsg) > 0:
+        rc["terrainEpsg"] = _target_epsg
 
     # mastId 与 mastName 互为别名：以解析出的选中塔为准，
     # 避免用户传入的 mastId 不在 CFT 列表时与解析塔不一致。
@@ -1131,6 +1167,7 @@ def summarize_project_work_dir(work_dir, project_params=None):
         "utm_y": rc.get("utmY", ""),
         "terrain_file": rc.get("sourceFilePath", ""),
         "terrain_name": rc.get("terrainName", ""),
+        "terrain_epsg": rc.get("terrainEpsg", ""),
         "terrain_selection": rc.get("terrainSelection", ""),
         "terrain_ambiguous": bool(rc.get("terrainAmbiguous")),
         "terrain_candidates": list(rc.get("terrainCandidates") or []),

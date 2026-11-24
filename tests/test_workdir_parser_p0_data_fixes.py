@@ -490,6 +490,49 @@ class TerrainRoughnessRasterClassificationTests(unittest.TestCase):
         self.assertEqual(summary["roughness_source"], "builtin")
 
 
+class WtgFilenameConventionTests(unittest.TestCase):
+    """性能曲线文件名两种约定：括号版（旧 GUI）与 `机型_版本-Cp值`（数据层/内网）。
+
+    2026-11-24 实测：`WT5000D220_A.4-Cp0.409.wtg` 解析不出版本，预览/Excel
+    报「缺 Cp 版本名」。
+    """
+
+    def test_bare_cp_filename_splits_model_and_version(self):
+        self.assertEqual(
+            P._parse_wtg_filename(r"C:\x\WT5000D220_A.4-Cp0.409.wtg"),
+            ("WT5000D220", "A.4-Cp0.409"))
+        self.assertEqual(
+            P._parse_wtg_filename(r"C:\x\WT6250D220_A.4-Cp0.429.wtg"),
+            ("WT6250D220", "A.4-Cp0.429"))
+
+    def test_cp_only_version(self):
+        self.assertEqual(
+            P._parse_wtg_filename(r"C:\x\WT5000D220-Cp0.409.wtg"),
+            ("WT5000D220", "Cp0.409"))
+
+    def test_bracket_convention_unchanged(self):
+        self.assertEqual(
+            P._parse_wtg_filename(r"C:\x\WT6250D220_A.4（华润Ⅰ类-0.429）.wtg"),
+            ("WT6250D220_A.4", "华润Ⅰ类-0.429"))
+
+    def test_bare_without_cp_keeps_old_behavior(self):
+        # 无 Cp 标记不猜版本：仍返回整名 + 空版本，让调用方按缺失报错。
+        self.assertEqual(
+            P._parse_wtg_filename(r"C:\x\WT6250D220_A.4.wtg"),
+            ("WT6250D220_A.4", ""))
+
+    def test_summary_exposes_cp_version(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        _write(os.path.join(input_dir, "功率曲线",
+                            "WT5000D220_A.4-Cp0.409.wtg"),
+               '<WindTurbineGenerator Description="WT5000D220 (5000 kW)" />\n')
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertEqual(summary["turbine_type"], "WT5000D220")
+        self.assertEqual(summary["cp_version"], "A.4-Cp0.409")
+        self.assertEqual(summary["missing_turbine_files"], ["thrust"])
+
+
 class WtgThrustDetectionTests(unittest.TestCase):
     """.wtg 内含 ThrustCoEfficient 时不应再报「缺推力曲线」。
 

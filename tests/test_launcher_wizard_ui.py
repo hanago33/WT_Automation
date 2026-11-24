@@ -334,6 +334,21 @@ class WizardPanelHarness(unittest.TestCase):
                 {"cfdThreads": " ", "roughnessSource": None}), {})
         self.assertEqual(WT_Launcher.LauncherApp._wizard_param_overrides(None), {})
 
+    def test_param_overrides_map_parsed_value_overrides(self):
+        # 预览⑤：地形名称/EPSG/机型/Cp 版本的人工覆盖必须转发给工作簿生成器。
+        overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
+            "terrainName": "北区地形",
+            "targetEpsg": "4531",
+            "turbineType": "WT5000D220",
+            "cpVersion": "A.4-Cp0.409",
+        })
+        self.assertEqual(overrides, {
+            "terrain_name": "北区地形",
+            "target_epsg": "4531",
+            "turbine_type": "WT5000D220",
+            "cp_version": "A.4-Cp0.409",
+        })
+
     def test_param_overrides_pass_library_selections_as_lists(self):
         overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
             "terrainSelections": ["g-tile-a", {"id": "g-tile-b"}],

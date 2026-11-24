@@ -95,6 +95,15 @@ def _epsg_from_selection(selection: Any) -> Optional[int]:
     return int(digits) if digits else None
 
 
+def _epsg_value(value: Any) -> Optional[int]:
+    """人工/解析出的 EPSG 值 → 正整数；空值或脏值返回 None。"""
+    text = _text(value)
+    if not text.isdigit():
+        return None
+    number = int(text)
+    return number if number > 0 else None
+
+
 _HEIGHT_CHANNEL_RE = re.compile(r"_(\d+(?:\.\d+)?)m_")
 
 
@@ -366,7 +375,23 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     terrain_selections = _selection_list(overrides, "terrain_selections")
     terrain_files = _file_list(overrides, "terrain_files")
     terrain_file = _text(summary.get("terrain_file"))
-    terrain_epsg = _epsg_from_selection(summary.get("terrain_selection"))
+    # 人工覆盖（预览⑤）> 解析出的 tif GeoKeys EPSG > terrain_selection 里的 crs_xxxx。
+    # 只有后两者时，单份 tif 的 selection 是 "unique"（不含数字），以前会留空 target-epsg，
+    # 写者只能回落到 4531，和文件真实投影不一致时被拒或静默错投影。
+    target_epsg_override = _epsg_value(overrides.get("target_epsg"))
+    parsed_terrain_epsg = _epsg_value(summary.get("terrain_epsg"))
+    terrain_epsg = (target_epsg_override
+                    or parsed_terrain_epsg
+                    or _epsg_from_selection(summary.get("terrain_selection")))
+    # 写者要求 target-epsg 与 tif GeoKeys 一致（user-defined 除外）：提前拦住，
+    # 别等写完工作簿到 apply 阶段才被拒。
+    if (not terrain_selections and target_epsg_override and parsed_terrain_epsg
+            and target_epsg_override != parsed_terrain_epsg):
+        errors.append(
+            "地形：人工目标 EPSG({}) 与 tif GeoKeys({}) 不一致，写者会拒绝；"
+            "请改正（tif 无可用 EPSG 时才会用人工值）".format(
+                target_epsg_override, parsed_terrain_epsg))
+    terrain_name_override = _text(overrides.get("terrain_name"))
     if terrain_selections:
         if terrain_file:
             warnings.append("地形：已选择资料库条目 {} 个，项目文件夹里的 .tif 不再使用"
@@ -395,11 +420,16 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if terrain_epsg is None:
             warnings.append("terrain target-epsg 留空：terrain_selection={!r} 解析不出 EPSG 号"
                             .format(_text(summary.get("terrain_selection"))))
+        if terrain_name_override and len(terrain_files) > 1:
+            warnings.append("地形：多分幅时忽略人工地形名称（{}），各幅用文件名".format(
+                terrain_name_override))
+            terrain_name_override = ""
         rows["terrain"] = [{
             "site": site_name,
             "mount-stream": None,
             "tif": path,
-            "terrain-name": os.path.splitext(_basename(path))[0] or _basename(path),
+            "terrain-name": (terrain_name_override
+                             or os.path.splitext(_basename(path))[0] or _basename(path)),
             "target-epsg": terrain_epsg,
             "mount-site": True,
             "access-level": 2,
@@ -419,7 +449,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             # （validate_tables 判「--mount-stream 与 --tif 必须四选一」）。
             "mount-stream": None,
             "tif": terrain_file or None,
-            "terrain-name": _text(summary.get("terrain_name")) or _basename(terrain_file),
+            "terrain-name": (terrain_name_override
+                             or _text(summary.get("terrain_name"))
+                             or _basename(terrain_file)),
             "target-epsg": terrain_epsg,
             "mount-site": True,
             "access-level": 2,
@@ -582,12 +614,15 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     turbine_curve = _text(summary.get("turbine_curve"))
     if not turbine_curve:
         errors.append("缺机型功率曲线（.wtg）：04-功率曲线 下没有 .wtg")
-    turbine_type = _text(summary.get("turbine_type"))
+    # 机型/Cp 版本允许人工覆盖（预览⑤）：文件名不符合约定时仍可继续。
+    turbine_type = (_text(overrides.get("turbine_type"))
+                    or _text(summary.get("turbine_type")))
     if not turbine_type:
-        errors.append("缺机型名：.wtg 文件名解析不出机型")
-    cp_version = _text(summary.get("cp_version"))
+        errors.append("缺机型名：.wtg 文件名解析不出机型，且没有人工指定")
+    cp_version = (_text(overrides.get("cp_version"))
+                  or _text(summary.get("cp_version")))
     if not cp_version:
-        errors.append("缺 Cp 版本名（--version-name 必填）")
+        errors.append("缺 Cp 版本名（--version-name 必填；可在预览⑤人工指定）")
     if not _text(summary.get("thrust_curve")):
         if summary.get("thrust_curve_from_wtg"):
             # 数据层「新建风机类型」从同一份 .wtg 解析功率 + 推力两条曲线

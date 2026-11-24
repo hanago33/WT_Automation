@@ -275,5 +275,36 @@ class FlowContractTests(unittest.TestCase):
         self.assertNotIn("value", steps["step_19"]["actionConfig"])
 
 
+class SummaryTerrainEpsgTests(unittest.TestCase):
+    """单份 tif（selection=unique）也要给出目标 EPSG，供预览/Excel target-epsg 使用。
+
+    旧实现只从 terrain_selection 的 `crs_xxxx` 提取编号，单份 tif 的 "unique"
+    提取不到 → 预览显示未解析、Excel target-epsg 留空（写者只能回落默认）。
+    """
+
+    def _project_with_tif(self, epsg):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        terrain_dir = os.path.join(tmp, "03-WT输入", "地形图")
+        os.makedirs(terrain_dir, exist_ok=True)
+        tif = os.path.join(terrain_dir, "DEMO_CGCS2000 40.tif")
+        _write_geotiff(tif, epsg)
+        return tmp
+
+    def test_unique_tif_epsg_reaches_summary(self):
+        summary = P.summarize_project_work_dir(self._project_with_tif(4531))
+        self.assertEqual(summary["terrain_selection"], "unique")
+        self.assertEqual(summary["terrain_epsg"], "4531")
+
+    def test_manual_target_epsg_overrides_parsed_value(self):
+        tmp = self._project_with_tif(4531)
+        summary = P.summarize_project_work_dir(tmp, {"targetEpsg": "4526"})
+        self.assertEqual(summary["terrain_epsg"], "4526")
+
+    def test_user_defined_32767_not_used_as_target_epsg(self):
+        summary = P.summarize_project_work_dir(self._project_with_tif(32767))
+        self.assertEqual(summary["terrain_epsg"], "")
+
+
 if __name__ == "__main__":
     unittest.main()
