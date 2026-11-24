@@ -42,6 +42,7 @@ from wt_flow_editor_utils import normalize_control_window_title
 import wt_task_queue_window
 import wt_queue_selfcheck
 import wt_project_workdir_parser
+import wt_wizard_defaults as wwd
 import mup_input_contract
 import mup_section_readiness
 import mup_sql
@@ -5025,11 +5026,13 @@ class LauncherApp:
             highlightthickness=1, highlightbackground=theme["border"],
         ).pack(fill=tk.X, pady=(8, 0))
 
-        # ── 2. 目标副本库 ──
+        # ── 2. 目标库 / 目标 vault ──
         self._wizard_step2_card, step2 = self._wizard_card(
             outer, "2", "确认目标库",
-            "默认只允许 *_verify / *_test / *_sandbox；不存在会自动建“含现有数据”副本。"
-            "主库默认只读；确需写入（CFD/综合发送依赖主库）时勾选下方「允许写入主库」并逐次确认。")
+            "副本库（*_verify / *_test / *_sandbox）不存在会自动建“含现有数据”副本；"
+            "主库（当前连接配置的 db.database）在下拉里置顶，默认只读——确需写入"
+            "（CFD/综合发送依赖主库）时勾选下方「允许写入主库」并逐次确认。"
+            "目标 vault 与目标库配对：主库用生产 vault，副本库留空即用产物目录下的 vault。")
         row2 = tk.Frame(step2, bg=theme["card"])
         row2.pack(fill=tk.X)
         tk.Label(
@@ -5055,6 +5058,39 @@ class LauncherApp:
             cursor="hand2", font=("Microsoft YaHei UI", 8),
             activebackground=theme["secondary_active"],
         ).pack(side=tk.LEFT)
+        self.wizard_db_hint_var = tk.StringVar(value="候选加载中…")
+        tk.Label(
+            step2, textvariable=self.wizard_db_hint_var, bg=theme["card"],
+            fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
+            justify="left", wraplength=980,
+        ).pack(fill=tk.X, pady=(5, 0))
+
+        row2b = tk.Frame(step2, bg=theme["card"])
+        row2b.pack(fill=tk.X, pady=(7, 0))
+        tk.Label(
+            row2b, text="目标 vault：", bg=theme["card"], fg=theme["text"],
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        self.wizard_vault_var = tk.StringVar(value="")
+        self.wizard_vault_var.trace_add("write", self._wizard_vault_text_changed)
+        self.wizard_vault_combo = ttk.Combobox(
+            row2b, textvariable=self.wizard_vault_var, width=58,
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.wizard_vault_combo.pack(side=tk.LEFT, padx=(4, 6))
+        tk.Button(
+            row2b, text="浏览…",
+            command=lambda: self._wizard_pick_dir(self.wizard_vault_var),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=10, pady=4,
+            cursor="hand2", font=("Microsoft YaHei UI", 8),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.LEFT)
+        self.wizard_vault_hint_var = tk.StringVar(value="")
+        tk.Label(
+            step2, textvariable=self.wizard_vault_hint_var, bg=theme["card"],
+            fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
+            justify="left", wraplength=980,
+        ).pack(fill=tk.X, pady=(4, 0))
         self.wizard_prod_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
             step2, text="允许写入主库（危险：每次执行前须输入库名确认）",
@@ -5182,7 +5218,7 @@ class LauncherApp:
         adv_toggle_row.pack(fill=tk.X, pady=(4, 0))
         self._wizard_adv_visible = False
         self.btn_wizard_advanced = tk.Button(
-            adv_toggle_row, text="▸ 高级选项（站点名 / 输出目录 / 副本 vault）",
+            adv_toggle_row, text="▸ 高级选项（站点名 / 输出目录）",
             command=self._wizard_toggle_advanced, bg=theme["bg"], fg=theme["muted"],
             relief=tk.FLAT, padx=0, pady=2, cursor="hand2",
             font=("Microsoft YaHei UI", 8), activebackground=theme["bg"],
@@ -5196,12 +5232,8 @@ class LauncherApp:
         self.wizard_advanced_frame.columnconfigure(1, weight=1)
         self.wizard_site_var = tk.StringVar(value="")
         self.wizard_out_var = tk.StringVar(value="")
-        self.wizard_vault_var = tk.StringVar(value="")
         self._wizard_adv_entry(self.wizard_advanced_frame, 0, "站点名覆盖（可空）", self.wizard_site_var)
         self._wizard_adv_entry(self.wizard_advanced_frame, 1, "输出目录（可空）", self.wizard_out_var, browse=True)
-        self._wizard_adv_entry(self.wizard_advanced_frame, 2,
-                               "vault 根（副本库可空；主库必填生产 vault）",
-                               self.wizard_vault_var, browse=True)
 
         # 底部导航：让用户知道单步和专家入口在哪
         footer = tk.Frame(outer, bg=theme["bg"])
@@ -5244,10 +5276,10 @@ class LauncherApp:
         self._wizard_adv_visible = not getattr(self, "_wizard_adv_visible", False)
         if self._wizard_adv_visible:
             self.wizard_advanced_frame.pack(fill=tk.X, pady=(4, 0))
-            self.btn_wizard_advanced.config(text="▾ 高级选项（站点名 / 输出目录 / 副本 vault）")
+            self.btn_wizard_advanced.config(text="▾ 高级选项（站点名 / 输出目录）")
         else:
             self.wizard_advanced_frame.pack_forget()
-            self.btn_wizard_advanced.config(text="▸ 高级选项（站点名 / 输出目录 / 副本 vault）")
+            self.btn_wizard_advanced.config(text="▸ 高级选项（站点名 / 输出目录）")
 
     def _wizard_pick_dir(self, variable):
         chosen = self._simple_pick_directory()
@@ -6027,7 +6059,7 @@ class LauncherApp:
             len(_saved_rough), "、".join(_saved_rough))
             if _saved_rough else "未选择（按粗糙度源名）")
         _kv(parsed, "CFD / 综合核数", "{} / {}".format(
-            params.get("cfdThreads") or "1（默认）",
+            params.get("cfdThreads") or "4（默认）",
             params.get("synthesisParallelCore") or "1（默认）"))
 
         # ── ④ 输出 ──
@@ -6039,43 +6071,65 @@ class LauncherApp:
         vault_root = str(self.wizard_vault_var.get() or "").strip() or \
             self._excel_chain_default_vault(out_dir)
         target_db = str(self.wizard_db_var.get() or "").strip()
-        dry_run = "是（不写库）" if bool(self.wizard_dry_run_var.get()) else "否（写入副本库）"
+        target_is_main = bool(target_db) and self._wizard_db_is_prod(target_db)
+        if target_is_main:
+            vault_text = str(self.wizard_vault_var.get() or "").strip() or \
+                "未填写（启动时按 MUP_PROD_VAULT_ROOT/内容启发式解析；必须是本地/共享）"
+        else:
+            vault_text = vault_root
+        if bool(self.wizard_dry_run_var.get()):
+            dry_run = "是（不写库）"
+        elif target_is_main:
+            dry_run = "否（写入主库）"
+        else:
+            dry_run = "否（写入副本库）"
         skip_syn = "是（新站点不建综合卡）" if bool(self.wizard_skip_synthesis_var.get()) else "否"
         _kv(outputs, "工作簿", workbook)
         _kv(outputs, "产物目录", out_dir)
-        _kv(outputs, "副本 vault", vault_root)
-        _kv(outputs, "目标副本库", target_db or "未填写（第 2 步）")
+        _kv(outputs, "目标 vault", vault_text)
+        _kv(outputs, "目标库", target_db or "未填写（第 2 步）")
         _kv(outputs, "试运行 / 跳过综合", "{} / {}".format(dry_run, skip_syn))
 
         # ── ⑤ 可修改参数 ──
+        # 输入框直接填「本次有效值」（params > 解析值 > MUP/写者默认），不再用空框 +
+        # 右侧 hint 暗示默认：用户要求默认值/解析值一眼可见；清空才回到自动口径。
         editable = _section(
             "⑤ 可修改参数（保存后写入 project.params.json）",
-            "留空 = 使用解析值/默认值。CFD 计算核数写入 CFD 参数 DAS_NumberThreads；"
-            "综合并行核数写入 synthesis 的 parallel-core；地形名称/EPSG/机型/Cp 版本"
-            "用于覆盖解析结果（文件名或 tif 投影不符合约定时）。")
+            "已填入本次有效值；可直接修改；清空 = 回到解析值/默认值。CFD 计算核数写入 "
+            "CFD 参数 DAS_NumberThreads；综合并行核数写入 synthesis 的 parallel-core；"
+            "地形名称/EPSG/机型/Cp 版本用于覆盖解析结果（文件名或 tif 投影不符合约定时）。")
+        # 预览⑤ 的 EPSG 取「解析值」而不是已保存的人工覆盖：helper 自己按
+        # params > 解析值 > 默认 的顺序填值，已保存覆盖由它给出「清空回到…」提示。
+        parsed_epsg = _project_target_epsg(summary, _crs_reader)
+        parsed_epsg_source = (
+            "tif GeoKeys"
+            if str(summary.get("terrain_epsg") or "").strip().isdigit()
+            else "默认 {}".format(DEFAULT_REGISTER_EPSG))
+        resolved = wwd.preview_param_defaults(
+            summary, params, epsg=parsed_epsg, epsg_source=parsed_epsg_source)
+        labels = {
+            "cfdThreads": "CFD 计算核数",
+            "synthesisParallelCore": "综合并行核数",
+            "roughnessSource": "粗糙度源（库内显示名）",
+            "roughnessIndexFile": "粗糙度索引文件",
+            "mappingStep": "绘图步长（米）",
+            "terrainName": "地形名称",
+            "targetEpsg": "目标 EPSG",
+            "turbineType": "机型名称",
+            "cpVersion": "Cp 版本名",
+        }
         defaults = {
-            "cfdThreads": ("CFD 计算核数", "1", "默认：1"),
-            "synthesisParallelCore": ("综合并行核数", "1", "默认：1"),
-            "roughnessSource": ("粗糙度源（库内显示名）", "ESA10m_2020", "默认：ESA10m_2020"),
-            "roughnessIndexFile": ("粗糙度索引文件", rough_index or "ESA2020.txt",
-                                   "解析：{}".format(rough_index or "ESA2020.txt")),
-            "mappingStep": ("绘图步长（米）", "", "默认：按模板"),
-            "terrainName": ("地形名称", "", "当前：{}".format(resolved_terrain_name or "—")),
-            "targetEpsg": ("目标 EPSG", "", "当前：EPSG:{}".format(resolved_epsg)),
-            "turbineType": ("机型名称", "", "解析：{}".format(
-                summary.get("turbine_type") or "—")),
-            "cpVersion": ("Cp 版本名", "", "解析：{}".format(
-                summary.get("cp_version") or "—")),
+            key: (label, resolved[key]["value"], resolved[key]["hint"])
+            for key, label in labels.items()
         }
         entries = {}
         for key, spec in defaults.items():
-            label, default = spec[0], spec[1]
-            hint = spec[2] if len(spec) > 2 else "默认：{}".format(default or "按模板")
+            label, default, hint = spec
             row = tk.Frame(editable, bg=theme["bg"])
             row.pack(fill=tk.X, pady=2)
             tk.Label(row, text=label, width=22, anchor="w", bg=theme["bg"],
                      fg=theme["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
-            var = tk.StringVar(value=str(params.get(key) or default).strip())
+            var = tk.StringVar(value=default)
             entry = tk.Entry(row, textvariable=var, width=28,
                              font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
                              highlightthickness=1, highlightbackground=theme["border"])
@@ -6132,12 +6186,8 @@ class LauncherApp:
 
         def _save_and_close():
             current = dict(getattr(self, "project_params", {}) or {})
-            for key in defaults:
-                value = str(entries[key].get() or "").strip()
-                if value:
-                    current[key] = value
-                else:
-                    current.pop(key, None)
+            current = wwd.merge_param_values(
+                current, {key: entries[key].get() for key in defaults})
             for key, label in (("cfdThreads", "CFD 计算核数"),
                                ("synthesisParallelCore", "综合并行核数")):
                 value = str(current.get(key) or "").strip()
@@ -6284,21 +6334,32 @@ class LauncherApp:
     def _wizard_open_advanced_settings(self, work_dir, summary, params, on_saved=None):
         """详细设置弹窗：CFD / 综合 / 极风三页，保存进 project.params.json。
 
-        只写「用户显式保存过的键」；空值从项目文件里删除（回到工作簿模板/写者默认），
-        不在界面里伪造默认值。数值合法性只做界面级粗校验（挡明显手误），
-        真正的枚举/键集合/业务判据仍归写者（mup_cfd_import / mup_synthesis_import）。
+        输入框预填 MUP/写者默认值（DAS_* 快照与写者常量），`current` 里已有的人工值
+        优先。保存仍只写非空值，清空 = 删除该覆盖、回到模板/写者默认。数值合法性只做
+        界面级粗校验（挡明显手误），真正的枚举/键集合/业务判据仍归写者
+        （mup_cfd_import / mup_synthesis_import）。
         """
         theme = self.theme
+        summary = summary or {}
         current = dict(params or {})
-        mast_names = [str(item.get("mastName") or "").strip()
-                      for item in (summary.get("masts") or [])]
-        mast_names = [name for name in mast_names if name]
-
+        mast_entries = [item for item in (summary.get("masts") or [])
+                        if str(item.get("mastName") or "").strip()]
+        mast_names = [str(item.get("mastName") or "").strip() for item in mast_entries]
+        # 写者/workbook 的参考塔是 CFT 表第一座；实测扇区必须与它同源同解析。
+        reference_mast = mast_names[0] if mast_names else ""
+        mast_data = {str(item.get("mastName") or "").strip(): item
+                     for item in (summary.get("mast_data") or [])
+                     if str(item.get("mastName") or "").strip()}
+        reference_tim = str((mast_data.get(reference_mast) or {}).get("tim") or "").strip()
+        reference_directions = None
         try:
             import mup_project_excel_fill as _fill
-            default_directions = getattr(_fill, "DEFAULT_CFD_DIRECTIONS", "")
-        except Exception:  # noqa: BLE001 —— 读不到就用空（写者/workbook 自会兜底）
-            default_directions = ""
+            if reference_tim:
+                reference_directions = _fill.tim_sector_directions(reference_tim)
+        except Exception:  # noqa: BLE001 —— 解析不到就回退到步长模式，不拦保存
+            reference_directions = None
+        direction_state = wwd.direction_defaults(
+            current.get("cfdDirections") or "", reference_directions)
 
         dialog = tk.Toplevel(self.root)
         dialog.title("详细设置 — CFD / 综合 / 极风")
@@ -6340,34 +6401,146 @@ class LauncherApp:
 
         # ── CFD ──
         cfd_tab = _tab("CFD 设置")
-        _field(cfd_tab, "cfdDirections", "风向（度，逗号分隔）", "entry",
-               default_directions,
-               "默认 16 风向（22.5° 间隔，22…360）；清空 = 按参考塔实测扇区，"
-               "再缺省才用 16 风向")
+        # 风向来源：仿 MUP 输入步长（22.5° = 16 扇区），不再只给一个自由文本框。
+        # 三种模式共用同一个 cfdDirections 变量/键，project.params.json 只有一套真相。
+        wind_row = tk.Frame(cfd_tab, bg=theme["bg"])
+        wind_row.pack(fill=tk.X, pady=2)
+        tk.Label(wind_row, text="风向来源", width=26, anchor="w", bg=theme["bg"],
+                 fg=theme["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        wind_mode_var = tk.StringVar(value=direction_state["mode"])
+        mode_choices = [wwd.WIND_MODE_STEP, wwd.WIND_MODE_MANUAL]
+        if direction_state["reference_directions"]:
+            mode_choices.insert(0, wwd.WIND_MODE_MEASURED)
+        mode_combo = ttk.Combobox(wind_row, textvariable=wind_mode_var,
+                                  values=mode_choices, width=22, state="readonly",
+                                  font=("Microsoft YaHei UI", 9))
+        mode_combo.pack(side=tk.LEFT, padx=(6, 8))
+        tk.Label(wind_row, text="参考塔：{}".format(reference_mast or "未识别"),
+                 bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+
+        step_row = tk.Frame(cfd_tab, bg=theme["bg"])
+        step_row.pack(fill=tk.X, pady=2)
+        tk.Label(step_row, text="步长（°）", width=26, anchor="w", bg=theme["bg"],
+                 fg=theme["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        step_var = tk.StringVar(value="{:g}".format(float(direction_state["step"])))
+        step_combo = ttk.Combobox(step_row, textvariable=step_var,
+                                  values=list(wwd.SECTOR_STEP_CHOICES), width=10,
+                                  font=("Microsoft YaHei UI", 9))
+        step_combo.pack(side=tk.LEFT, padx=(6, 8))
+        count_var = tk.StringVar()
+        tk.Label(step_row, textvariable=count_var, bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+
+        dir_row = tk.Frame(cfd_tab, bg=theme["bg"])
+        dir_row.pack(fill=tk.X, pady=2)
+        tk.Label(dir_row, text="风向（度，逗号分隔）", width=26, anchor="w",
+                 bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        directions_var = tk.StringVar(value=direction_state["directions"])
+        directions_entry = tk.Entry(dir_row, textvariable=directions_var, width=47,
+                                    font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
+                                    highlightthickness=1, highlightbackground=theme["border"])
+        directions_entry.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
+        wind_hint_var = tk.StringVar()
+        tk.Label(dir_row, textvariable=wind_hint_var, bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
+                 wraplength=420).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        entries["cfdDirections"] = directions_var
+        wind_setting = {"busy": False}
+
+        def _set_wind_hint():
+            tokens = [token for token in re.split(
+                r"[,，;；\s]+", directions_var.get() or "") if token]
+            mode = wind_mode_var.get()
+            if mode == wwd.WIND_MODE_MEASURED:
+                wind_hint_var.set("{} 个实测扇区（参考塔 {}）；保存时写入该列表".format(
+                    len(tokens), reference_mast or "—"))
+            elif mode == wwd.WIND_MODE_STEP:
+                wind_hint_var.set("按 {}° 步长生成 {} 个扇区；保存时写入该列表".format(
+                    step_var.get(), len(tokens)))
+            elif tokens:
+                wind_hint_var.set("手工输入；整数度 0..360，逗号分隔")
+            else:
+                # 空文本框 = 保存时删键，回到写者的「实测扇区 → 16 风向」自动口径。
+                wind_hint_var.set("留空 = 按参考塔实测扇区；解析不到再用 16 风向默认")
+            count_var.set("{} 个扇区{}".format(
+                len(tokens), "" if tokens else "（留空=自动）"))
+
+        def _apply_directions(text):
+            wind_setting["busy"] = True
+            try:
+                directions_var.set(text)
+            finally:
+                wind_setting["busy"] = False
+            _set_wind_hint()
+
+        def _apply_step(*_args):
+            if wind_mode_var.get() != wwd.WIND_MODE_STEP:
+                return
+            try:
+                generated = wwd.generate_sector_directions(step_var.get())
+            except ValueError as exc:
+                count_var.set("步长非法：{}".format(exc))
+                return
+            _apply_directions(wwd.format_sector_directions(generated))
+
+        def _apply_mode(*_args):
+            mode = wind_mode_var.get()
+            if mode == wwd.WIND_MODE_STEP:
+                step_combo.config(state="readonly")
+                _apply_step()
+            else:
+                step_combo.config(state="disabled")
+                if mode == wwd.WIND_MODE_MEASURED:
+                    _apply_directions(direction_state["reference_directions"])
+            _set_wind_hint()
+
+        def _directions_edited(*_args):
+            if wind_setting["busy"]:
+                return
+            # 用户手改方向：切到「手工输入」，避免步长/实测标签与文本框内容不一致。
+            if wind_mode_var.get() != wwd.WIND_MODE_MANUAL:
+                wind_setting["busy"] = True
+                try:
+                    wind_mode_var.set(wwd.WIND_MODE_MANUAL)
+                    step_combo.config(state="disabled")
+                finally:
+                    wind_setting["busy"] = False
+            _set_wind_hint()
+
+        wind_mode_var.trace_add("write", _apply_mode)
+        step_var.trace_add("write", _apply_step)
+        directions_var.trace_add("write", _directions_edited)
+        step_combo.config(state="readonly"
+                          if direction_state["mode"] == wwd.WIND_MODE_STEP
+                          else "disabled")
+        _set_wind_hint()
+
         _field(cfd_tab, "cfdStability", "热稳定度", "combo", "2",
-               "2=中性（默认）；-1=全部；0=不稳定；4=近稳定；6=稳定；7-9=强稳定三层",
+               "2=中性（MUP 默认）；-1=全部；0=不稳定；4=近稳定；6=稳定；7-9=强稳定三层",
                [str(value) for value in range(-1, 10)])
-        _field(cfd_tab, "cfdMinHRes", "最小水平分辨率", "entry", "",
-               "写 DAS_InitialResolution_Horizontal（建模区域水平分辨率）")
-        _field(cfd_tab, "cfdMinVRes", "最小垂直分辨率", "entry", "",
-               "写 DAS_InitialResolution_Vertical")
-        _field(cfd_tab, "cfdExpCoefH", "水平扩展系数", "entry", "",
-               "写 DAS_ExpansionCoefficient_Horizontal")
-        _field(cfd_tab, "cfdExpCoefV", "垂直扩展系数", "entry", "",
-               "走 --set DAS_ExpansionCoefficient_Vertical（建模区域垂直网格扩展）")
-        _field(cfd_tab, "cfdCellsPerAxis", "每轴默认网格数", "entry", "",
-               "走 --set DAS_DefaultNbCellsPerAxis")
-        _field(cfd_tab, "cfdSkyMax", "天空顶高度 ZSkyMax", "entry", "",
-               "走 --set DAS_ZSkyMax（计算域顶部）")
-        _field(cfd_tab, "cfdConvergenceThreshold", "收敛阈值（%）", "entry", "",
-               "DAS_ConvergenceThreshold，MUP 默认表 95")
-        _field(cfd_tab, "cfdIterations", "最大迭代次数", "entry", "",
-               "DAS_NumberIterations")
-        _field(cfd_tab, "cfdTurbulenceModel", "湍流模型", "combo", "",
-               "KL / KEPS（留空=模板默认；白名单外值需工作簿 allow-unknown-enum）",
+        _field(cfd_tab, "cfdMinHRes", "最小水平分辨率", "entry", "25",
+               "写 DAS_InitialResolution_Horizontal；MUP 默认 25")
+        _field(cfd_tab, "cfdMinVRes", "最小垂直分辨率", "entry", "4",
+               "写 DAS_InitialResolution_Vertical；MUP 默认 4")
+        _field(cfd_tab, "cfdExpCoefH", "水平扩展系数", "entry", "1.1",
+               "写 DAS_ExpansionCoefficient_Horizontal；MUP 默认 1.1")
+        _field(cfd_tab, "cfdExpCoefV", "垂直扩展系数", "entry", "1.2",
+               "走 --set DAS_ExpansionCoefficient_Vertical；MUP 默认 1.2")
+        _field(cfd_tab, "cfdCellsPerAxis", "每轴默认网格数", "entry", "0",
+               "走 --set DAS_DefaultNbCellsPerAxis；MUP 默认 0（0=按自动网格）")
+        _field(cfd_tab, "cfdSkyMax", "天空顶高度 ZSkyMax", "entry", "230",
+               "走 --set DAS_ZSkyMax（计算域顶部）；MUP 默认 230")
+        _field(cfd_tab, "cfdConvergenceThreshold", "收敛阈值（%）", "entry", "95",
+               "DAS_ConvergenceThreshold；MUP 默认 95（应用下限 90，区间 (0,100]）")
+        _field(cfd_tab, "cfdIterations", "最大迭代次数", "entry", "25",
+               "DAS_NumberIterations；MUP 默认 25")
+        _field(cfd_tab, "cfdTurbulenceModel", "湍流模型", "combo", "KL",
+               "MUP 生产库实测只有 KL；留空=模板默认；KEPS 需工作簿 allow-unknown-enum",
                ["", "KL", "KEPS"])
-        _field(cfd_tab, "cfdMesoMicroCoupling", "中微尺度耦合模式", "entry", "",
-               "DAS_MesoMicroCouplingMode（留空=模板默认）")
+        _field(cfd_tab, "cfdMesoMicroCoupling", "中微尺度耦合模式", "entry", "None",
+               "DAS_MesoMicroCouplingMode；MUP 默认 None=不勾")
         _field(cfd_tab, "cfdSet", "额外 CFD 参数", "entry", "",
                "键=值，分号分隔（如 NSParameters_nfirst=10;DAS_NumberIterations=30）；"
                "键须在写者金样键集合里")
@@ -6388,42 +6561,56 @@ class LauncherApp:
                "3 个，逗号分隔；首个自建（m=1），其余两个克隆首个后只改这一列")
         _field(syn_tab, "synthesisMappingWohler", "Mapping Wohler 指数", "entry",
                "1", "Mapping 综合自建，默认 m=1")
-        _field(syn_tab, "synthesisDrawingType", "绘图上的默认风机类型", "entry", "",
-               "Mapping 综合的绘图机型；留空 = 与风机元素相同")
+        _field(syn_tab, "synthesisDrawingType", "绘图上的默认风机类型", "entry",
+               str(summary.get("turbine_type") or "").strip(),
+               "解析出的机型（summary.turbine_type）；留空 = 与风机元素相同")
         _field(syn_tab, "synthesisWtTypeVersion", "机型版本", "entry", "",
                "可选：WTTypeVersion Name/Id；仅首种子有效。留空=按 Name TOP1，"
                "多版本时告警；克隆行不可填（版本来自克隆源）")
-        _field(syn_tab, "synthesisStability", "综合热稳定度", "entry", "",
-               "留空 = 写者默认")
-        _field(syn_tab, "synthesisDensity", "参考空气密度", "entry", "",
-               "留空 = 写者默认")
-        _field(syn_tab, "synthesisAltitude", "参考密度海拔", "entry", "",
-               "留空 = 写者默认")
-        _field(syn_tab, "synthesisSectorStep", "扇区步长（度）", "entry", "",
-               "留空 = 写者默认")
+        _field(syn_tab, "synthesisStability", "综合热稳定度", "entry", "2",
+               "2=中性（MUP 默认）；留空 = 写者默认")
+        _field(syn_tab, "synthesisDensity", "参考空气密度", "entry", "1.225",
+               "MUP 默认 1.225（dbo.Parameters ReferenceAirDensity）；留空 = 写者默认")
+        _field(syn_tab, "synthesisAltitude", "参考密度海拔", "entry", "0",
+               "MUP 默认 0；留空 = 写者默认")
+        _field(syn_tab, "synthesisSectorStep", "扇区步长（度）", "entry", "22.5",
+               "MUP 默认 22.5°（16 扇区）；留空 = 写者默认")
         for key, label in (
                 ("synthesisComputeProfiles", "计算风廓线"),
                 ("synthesisComputeWake", "计算尾流"),
                 ("synthesisComputeCurtailment", "计算限功率"),
                 ("synthesisComputeTemporal", "时序合成")):
-            _field(syn_tab, key, label, "combo", "",
-                   "true / false / 留空（留空 = 写者默认）", ["", "true", "false"])
-        _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "",
-               "0 / 1 / 留空（留空 = 写者默认）", ["", "0", "1"])
+            _field(syn_tab, key, label, "combo", "false",
+                   "MUP seed 默认 false；true / false；留空 = 写者默认",
+                   ["", "true", "false"])
+        _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "0",
+               "发送前置要求非 NULL；MUP seed 默认 0（0 / 1 / 留空）", ["", "0", "1"])
 
         # ── 极风 ──
         extreme_tab = _tab("极风设置")
-        _field(extreme_tab, "synthesisExtremeWindReference", "参照测风对象", "combo", "",
-               "一般选一座测风塔；留空 = 写者保持 (NULL,0) 形状",
+        _field(extreme_tab, "synthesisExtremeWindReference", "参照测风对象", "combo",
+               reference_mast,
+               "默认第一座测风塔；留空 = 写者保持 (NULL,0) 形状",
                [""] + mast_names)
         _field(extreme_tab, "synthesisExtremeWindType", "极风类型", "combo", "0",
                "0=平均风速（10 分钟，常用）；1=阵风（3 秒）", ["0", "1"])
         _field(extreme_tab, "synthesisExtremeWindSpeed", "50 年回归风速（m/s）",
-               "entry", "", "输入后默认打开「计算极风」；写者列 ExtremeWind_ReferenceSpeed")
+               "entry", "",
+               "填了风速会自动把「计算极风」改为 1；写者列 ExtremeWind_ReferenceSpeed")
         _field(extreme_tab, "synthesisExtremeWindSpeed100", "100 年回归风速（m/s）",
                "entry", "", "可留空；写者列 ExtremeWind_ReferenceSpeed100Years")
-        _field(extreme_tab, "synthesisComputeExtremeWind", "计算极风", "combo", "",
-               "0 / 1 / 留空（留空 = 填了 50 年风速就自动打开）", ["", "0", "1"])
+        _field(extreme_tab, "synthesisComputeExtremeWind", "计算极风", "combo", "0",
+               "0=关闭（默认）；1=打开；留空 = 填了 50 年风速就由写者自动打开",
+               ["", "0", "1"])
+
+        def _extreme_speed_edited(*_args):
+            speed = str(entries["synthesisExtremeWindSpeed"].get() or "").strip()
+            compute = str(entries["synthesisComputeExtremeWind"].get() or "").strip()
+            if speed and compute in ("", "0"):
+                entries["synthesisComputeExtremeWind"].set("1")
+
+        entries["synthesisExtremeWindSpeed"].trace_add(
+            "write", _extreme_speed_edited)
 
         actions = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=10)
         actions.pack(fill=tk.X)
@@ -6431,6 +6618,9 @@ class LauncherApp:
         def _save():
             values = {key: str(var.get() or "").strip()
                       for key, var in entries.items()}
+            # 写者约定字面 None（大小写敏感）；用户手输 none/NONE 也归一成它。
+            if values.get("cfdMesoMicroCoupling", "").lower() == "none":
+                values["cfdMesoMicroCoupling"] = "None"
             problems: list = []
 
             def _number(key, label, minimum=None, maximum=None):
@@ -6466,7 +6656,7 @@ class LauncherApp:
                     ("cfdMinVRes", "最小垂直分辨率", 0),
                     ("cfdExpCoefH", "水平扩展系数", 0),
                     ("cfdExpCoefV", "垂直扩展系数", 0),
-                    ("cfdCellsPerAxis", "每轴默认网格数", 1),
+                    ("cfdCellsPerAxis", "每轴默认网格数", 0),
                     ("cfdSkyMax", "天空顶高度", 0),
                     ("cfdConvergenceThreshold", "收敛阈值", 0),
                     ("cfdIterations", "最大迭代次数", 1),
@@ -6539,38 +6729,53 @@ class LauncherApp:
         except Exception:  # noqa: BLE001 —— 非模态也可用
             pass
 
-    def _wizard_refresh_db_list(self):
-        names = []
+    def _wizard_apply_db_rows(self, rows):
+        """候选行 → 下拉值 + 状态提示；空列表不清空用户已手输的库名。"""
         try:
-            names = self._copy_db_list()
-        except Exception:  # noqa: BLE001 —— 列表拿不到不影响手输
-            names = []
-        try:
-            self.wizard_db_combo.config(values=names)
+            self.wizard_db_combo.config(values=[row["name"] for row in (rows or [])])
         except Exception:
             pass
+        hint_var = getattr(self, "wizard_db_hint_var", None)
+        if hint_var is not None:
+            try:
+                hint_var.set(wwd.target_db_hint(rows))
+            except Exception:
+                pass
 
-    def _wizard_refresh_db_list_async(self):
-        """后台读副本库列表，避免启动时同步查 SQL 卡住界面（自动只跑一次）。"""
-        if getattr(self, "_wizard_db_list_loading", False) or \
-                getattr(self, "_wizard_db_list_loaded", False):
+    def _wizard_refresh_db_list(self):
+        try:
+            rows = self._target_db_rows()
+        except Exception:  # noqa: BLE001 —— 列表拿不到不影响手输
+            rows = []
+        self._wizard_apply_db_rows(rows)
+
+    def _wizard_refresh_db_list_async(self, force=False):
+        """后台读目标库候选，避免启动/切换配置时同步查 SQL 卡住界面。
+
+        force=True 用于连接配置切换后强制重读；启动时只自动跑一次。
+        """
+        if getattr(self, "_wizard_db_list_loading", False):
+            if force:
+                self._wizard_db_list_pending = True
+            return
+        if not force and getattr(self, "_wizard_db_list_loaded", False):
             return
         self._wizard_db_list_loading = True
 
         def _work():
-            names = []
+            rows = []
             try:
-                names = self._copy_db_list()
+                rows = self._target_db_rows()
             except Exception:  # noqa: BLE001
-                names = []
+                rows = []
 
             def _apply():
                 self._wizard_db_list_loading = False
                 self._wizard_db_list_loaded = True
-                try:
-                    self.wizard_db_combo.config(values=names)
-                except Exception:
-                    pass
+                self._wizard_apply_db_rows(rows)
+                if getattr(self, "_wizard_db_list_pending", False):
+                    self._wizard_db_list_pending = False
+                    self._wizard_refresh_db_list_async(force=True)
 
             try:
                 self.root.after(0, _apply)
@@ -6578,6 +6783,136 @@ class LauncherApp:
                 pass
 
         threading.Thread(target=_work, daemon=True).start()
+
+    # ── 目标 vault 候选与配对 ────────────────────────────────────────
+    def _wizard_current_out_dir(self):
+        """本次产物目录（与启动逻辑同口径）；未选项目时返回空串。"""
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir:
+            return ""
+        out_var = getattr(self, "wizard_out_var", None)
+        value = str(out_var.get() or "").strip() if out_var is not None else ""
+        return value or self._excel_chain_default_out_dir(
+            work_dir, self._excel_chain_stamp())
+
+    def _wizard_vault_rows(self):
+        """vault 候选：当前配置 → 其他配置 → 生产 vault → 副本默认值。
+
+        生产 vault 的解析（physical base + 内容启发式）可能扫目录，这里连同配置
+        列表一起缓存；连接配置切换/刷新列表时重算，不在每次敲库名时重扫。
+        """
+        profiles = []
+        try:
+            import mup_profiles
+            profiles = mup_profiles.effective_profiles()
+        except Exception:  # noqa: BLE001 —— 读不到就只剩生产/副本候选
+            profiles = []
+        profile = self._wizard_active_profile()
+        prod_root = ""
+        try:
+            import mup_paths
+            prod_root = str(mup_paths.production_vault_root() or "").strip()
+        except Exception:  # noqa: BLE001
+            prod_root = ""
+        out_dir = self._wizard_current_out_dir()
+        copy_default = self._excel_chain_default_vault(out_dir) if out_dir else ""
+        self._wizard_profiles_cache = profiles
+        self._wizard_prod_vault_root = prod_root
+        return wwd.vault_candidates(profiles, profile, prod_root, copy_default)
+
+    def _wizard_refresh_vault_candidates(self):
+        """重读 vault 候选、刷新下拉，并按当前目标库重算配对 vault。"""
+        if not hasattr(self, "wizard_vault_combo"):
+            return
+        try:
+            rows = self._wizard_vault_rows()
+        except Exception:  # noqa: BLE001
+            rows = []
+        self._wizard_vault_rows_cache = rows
+        try:
+            self.wizard_vault_combo.config(
+                values=[row["value"] for row in rows])
+        except Exception:
+            pass
+        db_var = getattr(self, "wizard_db_var", None)
+        db = str(db_var.get() or "").strip() if db_var is not None else ""
+        try:
+            self._wizard_apply_vault_for_db(db)
+        except Exception:  # noqa: BLE001 —— 自动配对失败不阻断候选展示
+            pass
+        self._wizard_update_vault_hint()
+
+    def _wizard_set_vault(self, value, auto):
+        """程序化设置 vault（auto=True 表示可被下次目标库切换覆盖）。"""
+        vault_var = getattr(self, "wizard_vault_var", None)
+        if vault_var is None:
+            return
+        text = str(value or "").strip()
+        self._wizard_vault_setting = True
+        try:
+            vault_var.set(text)
+        finally:
+            self._wizard_vault_setting = False
+        self._wizard_vault_auto_active = bool(auto)
+        self._wizard_vault_auto_value = text if auto else ""
+        self._wizard_update_vault_hint()
+
+    def _wizard_vault_text_changed(self, *_args):
+        """用户手输/手选 vault：记为手动值，目标库切到副本库时不再清掉它。"""
+        if getattr(self, "_wizard_vault_setting", False):
+            return
+        self._wizard_vault_auto_active = False
+        self._wizard_vault_auto_value = ""
+        self._wizard_update_vault_hint()
+
+    def _wizard_update_vault_hint(self):
+        hint_var = getattr(self, "wizard_vault_hint_var", None)
+        vault_var = getattr(self, "wizard_vault_var", None)
+        if hint_var is None or vault_var is None:
+            return
+        value = str(vault_var.get() or "").strip()
+        if wwd.is_ftp_vault(value):
+            hint_var.set("FTP vault（只读展示）；FTP 写入尚未实现，主库/副本库执行都会 "
+                         "fail-closed。请改选本地/共享目录。")
+            return
+        if not value:
+            hint_var.set("留空：副本库自动用产物目录下 vault/；主库按生产 vault"
+                         "（MUP_PROD_VAULT_ROOT / 内容启发式）解析。")
+            return
+        label = wwd.vault_candidate_label(
+            getattr(self, "_wizard_vault_rows_cache", []), value)
+        text = label or "手工路径"
+        if "生产" in text:
+            text += "；执行前必须真实存在（不会自动创建）"
+        hint_var.set("目标 vault：{}".format(text))
+
+    def _wizard_apply_vault_for_db(self, db):
+        """目标库 → vault 自动配对。
+
+        主库：配置声明了 vault 就用它，否则用生产 vault（覆盖旧值，避免把副本
+        vault 配给主库）；副本库/未知库：不自动改，只有当前值本身是自动选中的
+        时候才清空（回到留空 = 副本默认），用户手选值保留。
+        """
+        vault_var = getattr(self, "wizard_vault_var", None)
+        if vault_var is None:
+            return
+        profiles = list(getattr(self, "_wizard_profiles_cache", []) or [])
+        profile = self._wizard_active_profile()
+        if profile:
+            name = str(profile.get("name") or "").strip().lower()
+            profiles = [profile] + [
+                item for item in profiles
+                if str((item or {}).get("name") or "").strip().lower() != name]
+        prod_root = str(getattr(self, "_wizard_prod_vault_root", "") or "").strip()
+        value = wwd.vault_for_target_db(
+            db, profiles, prod_root=prod_root, is_main=self._wizard_db_is_prod(db))
+        if value is None:
+            if getattr(self, "_wizard_vault_auto_active", False):
+                self._wizard_set_vault("", auto=True)
+            else:
+                self._wizard_update_vault_hint()
+            return
+        self._wizard_set_vault(value, auto=True)
 
     def _wizard_refresh(self):
         if not hasattr(self, "wizard_workdir_var"):
@@ -6606,6 +6941,7 @@ class LauncherApp:
             self.wizard_db_status_var.set("尚未检查。")
             self.wizard_db_status_label.config(fg=self.theme["muted"])
         self._wizard_refresh_db_list_async()
+        self._wizard_refresh_vault_candidates()
 
     def _wizard_project_summary_text(self, work_dir):
         if not work_dir or not os.path.isdir(work_dir):
@@ -6642,6 +6978,12 @@ class LauncherApp:
             self.wizard_db_status_label.config(fg=self.theme["muted"])
         except Exception:
             pass
+        # 主库/配置库变化时配对 vault；副本库不动用户手选值（见 _wizard_apply_vault_for_db）。
+        try:
+            self._wizard_apply_vault_for_db(
+                str(self.wizard_db_var.get() or "").strip())
+        except Exception:  # noqa: BLE001 —— 候选联动失败不阻断库名编辑
+            pass
 
     def _wizard_check_db(self):
         """后台检查目标库（SQL 可能慢/超时），回主线程更新状态。"""
@@ -6675,8 +7017,10 @@ class LauncherApp:
     def _wizard_db_health(self, db, allow_prod=False):
         """只读检查目标库。state: usable / missing / empty / unknown / invalid。
 
-        allow_prod：勾选「允许写入主库」后，生产库 MUPLocalDb 也按目标库检查（探测本身
-        仍只读）。真正写入还要过 _wizard_start 的逐次库名确认；主库缺失绝不自动创建。
+        allow_prod：勾选「允许写入主库」后，生产库也按目标库检查（探测本身仍只读）。
+        主库判定同时看当前连接配置与写者生产名单（_wizard_db_identity）：配置声明的
+        主库即使不在默认名单里，也按主库门禁处理，不会「下拉能看到、检查判非法」。
+        真正写入还要过 _wizard_start 的逐次库名确认；主库缺失绝不自动创建。
         """
         text = str(db or "").strip()
         if not text:
@@ -6685,39 +7029,41 @@ class LauncherApp:
                 "prod": False,
                 "message": "库名不合法：请在第 2 步填写目标库名。",
             }
-        try:
-            import mup_weather_import as mw
-            prod = bool(mw.is_prod_db(text))
-        except Exception:  # noqa: BLE001 —— 判定不可用时按副本库口径处理
-            prod = False
+        prod, basis = self._wizard_db_identity(text)
+        basis_text = "连接配置" if basis == "profile" else "生产名单"
         if prod:
             if not allow_prod:
                 return {
                     "state": "invalid", "exists": None, "identity_count": None,
-                    "prod": True,
-                    "message": "生产库 {} 默认只读。确需对主库执行全链构建（CFD/综合发送"
+                    "prod": True, "prod_basis": basis,
+                    "message": "主库 {}（{}）默认只读。确需对主库执行全链构建（CFD/综合发送"
                                "依赖主库）时，请勾选下方「允许写入主库」，执行前还会要求"
-                               "输入库名确认。".format(text),
+                               "输入库名确认。".format(text, basis_text),
                 }
         elif not text.lower().endswith(self.COPY_DB_SUFFIXES):
             return {
                 "state": "invalid", "exists": None, "identity_count": None,
                 "prod": False,
-                "message": "库名不合法：只允许副本库（以 _verify / _test / _sandbox 结尾）；"
-                           "要写生产库 {} 请先勾选「允许写入主库」。".format(self._prod_db_name()),
+                "message": "库 {} 既不是当前连接配置的主库，也不是副本库名"
+                           "（必须以 _verify / _test / _sandbox 结尾）。为避免误写，"
+                           "不允许作为目标；请用副本库名，或把「连接配置」指向该主库"
+                           "并勾选「允许写入主库」。".format(text),
             }
-        label = "主库" if prod else "副本库"
+        label = "主库（{}）".format(basis_text) if prod else "副本库"
         exists = self._copy_db_exists(text)
         if exists is None:
             return {
                 "state": "unknown", "exists": None, "identity_count": None, "prod": prod,
+                "prod_basis": basis,
                 "message": "连不上数据库，无法确认 {} 是否存在。请先点右上角「连接配置」检查数据库连接。".format(text),
             }
         if not exists:
             return {
                 "state": "missing", "exists": False, "identity_count": None, "prod": prod,
+                "prod_basis": basis,
                 "message": (
-                    "主库 {} 不存在：不会自动创建主库，请核对库名与连接配置。".format(text)
+                    "{} {} 不存在：不会自动创建主库，请核对库名与连接配置。".format(
+                        label, text)
                     if prod else
                     "副本库 {} 不存在；点「开始全链构建」会自动创建一份含现有数据的副本。"
                     "生产库只读，不会被修改。".format(text)),
@@ -6731,6 +7077,7 @@ class LauncherApp:
         if count <= 0:
             return {
                 "state": "empty", "exists": True, "identity_count": 0, "prod": prod,
+                "prod_basis": basis,
                 "message": "{} {} 是空结构库（缺 MUP 身份行：MUPUserObject 0 条），跑不了全链。\n"
                            "{}".format(label, text,
                                        "请核对生产库名。" if prod else
@@ -6738,6 +7085,7 @@ class LauncherApp:
             }
         return {
             "state": "usable", "exists": True, "identity_count": count, "prod": prod,
+            "prod_basis": basis,
             "message": "{} {} 可用（已含 MUP 身份行 {} 条）。{}".format(
                 label, text, count, "⚠ 本次将写入主库。" if prod else ""),
         }
@@ -6774,11 +7122,7 @@ class LauncherApp:
             return
         allow_prod = bool(self.wizard_prod_var.get()) \
             if hasattr(self, "wizard_prod_var") else False
-        try:
-            import mup_weather_import as mw
-            prod_target = bool(mw.is_prod_db(db))
-        except Exception:  # noqa: BLE001
-            prod_target = False
+        prod_target = self._wizard_db_is_prod(db)
         # 主库 apply 前先做逐次确认（dry-run 不写库，只勾选开关即可）；确认早于任何
         # SQL 探测，用户取消时连只读检查都不发生。
         if prod_target and allow_prod and not bool(self.wizard_dry_run_var.get()):
@@ -6883,11 +7227,7 @@ class LauncherApp:
         self._wizard_launch_chain(db)
 
     def _wizard_launch_chain(self, db, allow_prod=False):
-        try:
-            import mup_weather_import as mw
-            prod_target = bool(mw.is_prod_db(db))
-        except Exception:  # noqa: BLE001
-            prod_target = False
+        prod_target = self._wizard_db_is_prod(db)
         allow_prod = bool(allow_prod and prod_target)
         apply = not bool(self.wizard_dry_run_var.get())
         if allow_prod and apply and \
@@ -6919,6 +7259,20 @@ class LauncherApp:
                     vault_root = str(mup_paths.production_vault_root() or "").strip()
                 except Exception:  # noqa: BLE001
                     vault_root = ""
+            if wwd.is_ftp_vault(vault_root):
+                # FTP vault 写入未实现；不要落到 os.path.isdir("ftp://…") 的含糊错误。
+                self._wizard_set_busy(False)
+                self._wizard_set_progress_indeterminate(False)
+                self._wizard_set_status(
+                    "主库写入的 vault 是 FTP 地址：FTP vault 写入尚未实现。", "danger")
+                self._datalayer_dlg(
+                    "showerror", "全链构建",
+                    "目标库 {} 是主库，但当前 vault 是 FTP 地址：\n{}\n\n"
+                    "FTP vault 写入尚未实现；请在第 2 步「目标 vault」改选 MUP 可访问的"
+                    "本地/共享生产 vault（内网为服务器上的 MUPSQLFTP 共享），或等后续波。\n\n"
+                    "即使是试运行，链也会把 vault 路径传给地形/气象文件步，无法保证完全不碰 "
+                    "vault，因此同样拒绝。本次没有写任何东西。".format(db, vault_root))
+                return
             if not vault_root or not os.path.isdir(vault_root):
                 self._wizard_set_busy(False)
                 self._wizard_set_progress_indeterminate(False)
@@ -6926,7 +7280,7 @@ class LauncherApp:
                 self._datalayer_dlg(
                     "showerror", "全链构建",
                     ("主库写入必须指定 MUP 实际使用的生产 vault（地形/气象文件落点，"
-                     "导出也从这里读 .wrp）。\n\n请展开「高级选项」，在 vault 根里填写"
+                     "导出也从这里读 .wrp）。\n\n请在第 2 步「目标 vault」选择/填写"
                      "生产 vault 路径（内网为服务器上的 MUPSQLFTP 共享），或设置环境变量 "
                      "MUP_PROD_VAULT_ROOT 后重启总控台。\n\n本次没有写任何东西。")
                     + ("\n\n当前路径不可访问：{}".format(vault_root) if vault_root else ""))
@@ -6934,6 +7288,18 @@ class LauncherApp:
         else:
             vault_root = str(self.wizard_vault_var.get() or "").strip() or \
                 self._excel_chain_default_vault(out_dir)
+            if wwd.is_ftp_vault(vault_root):
+                self._wizard_set_busy(False)
+                self._wizard_set_progress_indeterminate(False)
+                self._wizard_set_status(
+                    "副本库的 vault 是 FTP 地址：FTP vault 写入尚未实现。", "danger")
+                self._datalayer_dlg(
+                    "showerror", "全链构建",
+                    "副本库写入的 vault 必须是本地/共享目录，当前是 FTP 地址：\n{}\n\n"
+                    "FTP vault 写入尚未实现；请在第 2 步「目标 vault」改选本地目录，"
+                    "或留空使用产物目录下的副本 vault。本次没有写任何东西。".format(
+                        vault_root))
+                return
         params = {
             "work_dir": work_dir,
             "mode": "build",
@@ -11764,26 +12130,86 @@ class LauncherApp:
             return None
 
     @classmethod
-    def _copy_db_list(cls):
-        """列出本机现有的副本库（只读 sys.databases），供向导下拉选择。"""
+    def _wizard_active_profile(cls):
+        """当前连接的配置；读不到返回 None（界面/检查都按不可用降级，不崩）。"""
+        try:
+            import mup_profiles
+            return mup_profiles.active_profile()
+        except Exception:  # noqa: BLE001
+            return None
+
+    @classmethod
+    def _target_db_rows(cls):
+        """目标库候选：本机在线用户库（排除系统库），主库置顶、副本库其次。
+
+        主库（当前连接配置的 db.database）**即使连不上 SQL 也出现在第一位**：
+        用户先看到别人告诉他/她在用的库，才谈得上选择；副本库/其他用户库来自
+        sys.databases 的只读枚举，失败时退化为「只有主库」或空列表。
+        """
+        names = []
         try:
             import mup_sql
             ok, out, _err = mup_sql.run_sql(
                 "master",
                 "SET NOCOUNT ON; SELECT name FROM sys.databases "
-                "WHERE name LIKE N'%[_]verify' OR name LIKE N'%[_]test' "
-                "OR name LIKE N'%[_]sandbox' ORDER BY name;",
+                "WHERE state_desc = N'ONLINE' AND database_id > 4 "
+                "AND name NOT IN (N'master', N'model', N'msdb', N'tempdb', "
+                "N'distribution') ORDER BY name;",
                 timeout=30)
+            if ok:
+                names = [line.strip() for line in (out or "").splitlines()
+                         if line.strip()]
+        except Exception:  # noqa: BLE001 —— SQL 不可用不能把主库一起丢掉
+            names = []
+        profile = cls._wizard_active_profile()
+        active_db = str(((profile or {}).get("db") or {}).get("database") or "").strip()
+        return wwd.target_db_candidates(
+            names, active_db=active_db,
+            copy_suffixes=cls.COPY_DB_SUFFIXES,
+            system_databases=wwd.SYSTEM_DATABASES)
+
+    @classmethod
+    def _copy_db_list(cls):
+        """目标库候选名（保持旧调用方签名）：主库置顶 + 副本库 + 其他用户库。"""
+        return [row["name"] for row in cls._target_db_rows()]
+
+    @classmethod
+    def _wizard_db_identity(cls, db):
+        """返回 (是否主库, 依据)。依据：profile=连接配置，default=写者生产名单。
+
+        主库判定必须同时看两处：`mup_weather_import.is_prod_db()`（写者门禁口径）
+        与当前配置的 `mup_profiles.is_prod_database()`。只看一边会出现「界面放行、
+        写者拒绝」或反过来。副本后缀永不按主库处理（避免配置误指副本库时放宽门禁）。
+        """
+        text = str(db or "").strip()
+        if not text:
+            return False, ""
+        if text.lower().endswith(tuple(str(item).lower()
+                                      for item in cls.COPY_DB_SUFFIXES)):
+            return False, "copy"
+        profile = cls._wizard_active_profile()
+        if profile:
+            try:
+                import mup_profiles
+                if mup_profiles.is_prod_database(profile, text):
+                    return True, "profile"
+            except Exception:  # noqa: BLE001 —— 配置判定不可用仍可走写者口径
+                pass
+            active = str((profile.get("db") or {}).get("database") or "").strip()
+            if active and active.lower() == text.lower():
+                return True, "profile"
+        try:
+            import mup_weather_import as mw
+            if mw.is_prod_db(text):
+                return True, "default"
         except Exception:  # noqa: BLE001
-            return []
-        if not ok:
-            return []
-        names = []
-        for line in (out or "").splitlines():
-            text = line.strip()
-            if text and text.lower().endswith(cls.COPY_DB_SUFFIXES):
-                names.append(text)
-        return names
+            pass
+        return False, ""
+
+    @classmethod
+    def _wizard_db_is_prod(cls, db):
+        """主库判定（界面检查/启动/链执行共用同一个口径）。"""
+        return bool(cls._wizard_db_identity(db)[0])
 
     @classmethod
     def _copy_db_copy_source(cls):
@@ -12607,6 +13033,34 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         except Exception as exc:  # noqa: BLE001
             return False, str(exc)
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _prod_db_env_scope(db, allow_prod):
+        """主库执行期间把目标库并入 MUP_PROD_DBS，让写者的生产库门禁认得它。
+
+        连接配置声明的主库可能不在 DEFAULT_PROD_DBS / MUP_PROD_DBS 里：界面已按主库
+        门禁确认过，但写者的 `is_prod_db` 只认环境变量清单。只在显式 allow_prod 且
+        目标不是副本库时追加；运行结束恢复原值（同一进程只允许一条链）。
+        """
+        import os
+        original = os.environ.get("MUP_PROD_DBS")
+        changed = False
+        try:
+            text = str(db or "").strip()
+            if allow_prod and text and not text.lower().endswith(
+                    tuple(str(item).lower() for item in wwd.COPY_DB_SUFFIXES)):
+                updated = wwd.prod_db_env_append(original, text)
+                if updated != str(original or ""):
+                    os.environ["MUP_PROD_DBS"] = updated
+                    changed = True
+            yield changed
+        finally:
+            if changed:
+                if original is None:
+                    os.environ.pop("MUP_PROD_DBS", None)
+                else:
+                    os.environ["MUP_PROD_DBS"] = original
+
     def _excel_chain_worker(self, params, log):
         """后台执行体：模式 1 先注入工作簿，再 run_chain。返回 (退出码, manifest 路径)。"""
         from pathlib import Path as _Path
@@ -12688,6 +13142,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         # 主库场景：vault 必须是已存在的生产 vault——不自动 mkdir（打错路径时创建空目录
         # 只会让人误以为配置成功，文件却仍然进不了 MUP 的读取面）。
         vault_root = params.get("vault_root") or ""
+        if wwd.is_ftp_vault(vault_root):
+            # FTP vault 写入未实现：不能把它当 Windows 路径 mkdir/isdir，直接 fail-closed。
+            log("[FAIL] vault 根是 FTP 地址，FTP 写入尚未实现：{}".format(vault_root),
+                "error")
+            self._excel_chain_last_report = {}
+            return 2, str(manifest)
         if vault_root:
             if allow_prod:
                 if not _Path(vault_root).is_dir():
@@ -12702,18 +13162,23 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     log("[FAIL] 副本 vault 目录不可用：{}（{}）".format(vault_root, exc), "error")
                     self._excel_chain_last_report = {}
                     return 2, str(manifest)
-        try:
-            report = mup_excel_build.run_chain(
-                xlsx, params["db"], bool(params.get("apply")), out_dir,
-                vault_root=vault_root or None, allow_prod=allow_prod)
-        except mup_excel_build.BuildError as exc:
-            log("[FAIL] 输入/校验失败：{}".format(exc), "error")
-            self._excel_chain_last_report = {}
-            return 2, str(manifest)
-        except Exception as exc:  # noqa: BLE001
-            log("[FAIL] 全链异常：{}".format(exc), "error")
-            self._excel_chain_last_report = {}
-            return 3, str(manifest)
+        with self._prod_db_env_scope(params["db"], allow_prod) as prod_scope:
+            if prod_scope:
+                log("[INFO] 目标库 {} 由连接配置声明为主库；本次运行临时并入 "
+                    "MUP_PROD_DBS（写者门禁口径），结束后恢复。".format(params["db"]),
+                    "system")
+            try:
+                report = mup_excel_build.run_chain(
+                    xlsx, params["db"], bool(params.get("apply")), out_dir,
+                    vault_root=vault_root or None, allow_prod=allow_prod)
+            except mup_excel_build.BuildError as exc:
+                log("[FAIL] 输入/校验失败：{}".format(exc), "error")
+                self._excel_chain_last_report = {}
+                return 2, str(manifest)
+            except Exception as exc:  # noqa: BLE001
+                log("[FAIL] 全链异常：{}".format(exc), "error")
+                self._excel_chain_last_report = {}
+                return 3, str(manifest)
 
         self._excel_chain_last_report = report
         for message in report.get("warnings") or []:
@@ -14502,6 +14967,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             message += "；" + warning
         self._simple_set_status_safe(message, "warning" if warning else "success")
         self._append_log(message, tag="warning" if warning else "system")
+        # 配置切换后目标库/vault 候选必须跟着换：主库名、副本库列表、生产 vault
+        # 都可能随连接配置变化，只在窗口启动时刷一次会把旧候选挂在新配置上。
+        try:
+            self._wizard_refresh_db_list_async(force=True)
+            self._wizard_refresh_vault_candidates()
+        except Exception:  # noqa: BLE001 —— 候选刷新失败不阻断已切换的配置
+            pass
         self._warn_if_vault_unreachable()
 
     def show_startup_profile_note(self, result):
