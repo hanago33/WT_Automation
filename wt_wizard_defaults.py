@@ -39,6 +39,14 @@ DEFAULT_SECTOR_STEP = 22.5
 # 解析值缺失时，粗糙度「源类型」这些值不是库内显示名，不能当作 roughnessSource。
 _ROUGHNESS_SOURCE_KINDS = ("", "none", "project", "explicit", "builtin")
 
+# 预览⑤里「解析值/默认值」类字段：预填只是展示，未编辑不写 project.params.json。
+# 一旦冻结成显式覆盖，后续换 tif/改文件名/补放本地粗糙度栅格都会被旧值压住
+# （典型：粗糙度 source 被冻结成内置源，本地栅格层就再也进不了挂载计划）。
+TRANSIENT_PREVIEW_KEYS = (
+    "roughnessSource", "roughnessIndexFile", "terrainName",
+    "targetEpsg", "turbineType", "cpVersion",
+)
+
 
 def generate_sector_directions(step) -> list[int]:
     """按步长生成整数度风向列表（MUP 口径，floor 到整数）。
@@ -266,6 +274,29 @@ def merge_param_values(current, values) -> dict:
         else:
             merged.pop(key, None)
     return merged
+
+
+def preview_override_values(entered, initial, baseline,
+                            transient_keys=TRANSIENT_PREVIEW_KEYS) -> dict:
+    """预览⑤保存时要写入/删除的覆盖（未列出的键保持原样）。
+
+    · 未编辑 + 解析值类字段：不写（保持动态解析，避免冻结旧值、压住后续自动识别）；
+    · 未编辑 + 操作项（CFD/综合核数、绘图步长）：写入当前显示值（所见即所用）；
+    · 编辑后等于本次解析值/默认值：写空串（调用方删键，回到动态解析）；
+    · 其它编辑：写入输入值。
+    """
+    changed = {}
+    for key, text in (entered or {}).items():
+        value = _text(text)
+        shown = _text((initial or {}).get(key))
+        base = _text((baseline or {}).get(key))
+        if value == shown:
+            if key in transient_keys:
+                continue
+            changed[key] = value
+            continue
+        changed[key] = "" if value == base else value
+    return changed
 
 
 def target_db_candidates(names, active_db="", copy_suffixes=COPY_DB_SUFFIXES,

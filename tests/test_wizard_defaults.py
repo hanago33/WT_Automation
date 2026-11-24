@@ -125,6 +125,48 @@ class PreviewDefaultTests(unittest.TestCase):
             {"cfdThreads": " ", "turbineType": "", "mappingStep": "100"})
         self.assertEqual(merged, {"keep": "1", "mappingStep": "100"})
 
+    def test_untouched_parsed_values_are_not_frozen(self):
+        """预填的解析值不落 project.params.json：换文件后必须能重新解析。"""
+        entered = {"cfdThreads": "4", "roughnessSource": "ESA10m_2020",
+                   "roughnessIndexFile": "ESA2020.txt", "terrainName": "北区地形",
+                   "targetEpsg": "4531", "turbineType": "WT5000D220",
+                   "cpVersion": "Cp0.4", "mappingStep": "100"}
+        initial = dict(entered)
+        baseline = dict(entered)
+        changed = wwd.preview_override_values(entered, initial, baseline)
+        # 操作项（核数/步长）所见即所用；解析值字段不冻结。
+        self.assertEqual(changed, {"cfdThreads": "4", "mappingStep": "100"})
+
+    def test_edited_parsed_value_persists_and_clear_deletes(self):
+        entered = {"terrainName": "人工地形", "turbineType": "",
+                   "roughnessSource": ""}
+        initial = {"terrainName": "北区地形", "turbineType": "WT5000D220",
+                   "roughnessSource": "ESA10m_2020"}
+        baseline = dict(initial)
+        changed = wwd.preview_override_values(entered, initial, baseline)
+        self.assertEqual(changed, {"terrainName": "人工地形",
+                                   "turbineType": "", "roughnessSource": ""})
+        merged = wwd.merge_param_values(
+            {"turbineType": "WT5000D220", "terrainName": "北区地形"},
+            changed)
+        self.assertEqual(merged, {"terrainName": "人工地形"})
+
+    def test_untouched_saved_override_survives_save(self):
+        """输入框显示的是已保存覆盖且用户没动：保持原值，不因等于解析值被删。"""
+        entered = {"turbineType": "SAVED"}
+        initial = {"turbineType": "SAVED"}
+        baseline = {"turbineType": "PARSED"}
+        self.assertEqual(
+            wwd.preview_override_values(entered, initial, baseline), {})
+
+    def test_edited_to_exact_default_deletes_override(self):
+        entered = {"terrainName": "北区地形"}
+        initial = {"terrainName": "人工地形"}
+        baseline = {"terrainName": "北区地形"}
+        self.assertEqual(
+            wwd.preview_override_values(entered, initial, baseline),
+            {"terrainName": ""})
+
 
 class TargetDbTests(unittest.TestCase):
 

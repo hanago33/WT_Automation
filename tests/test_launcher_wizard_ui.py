@@ -757,7 +757,12 @@ class WizardPanelHarness(unittest.TestCase):
         return summary
 
     def test_preview_editable_defaults_are_effective_values(self):
-        """预览⑤输入框直接填解析值/默认值；保存后全部落 project.params.json。"""
+        """预览⑤输入框直接填解析值/默认值；保存只落操作项，解析值保持动态。
+
+        解析值（粗糙度 source/索引、地形名、EPSG、机型、Cp）预填只是展示：
+        写进 project.params.json 会冻结本次解析，换 tif/补放本地粗糙度栅格后
+        旧值会压住新识别结果。
+        """
         import wt_project_workdir_parser as wp
 
         tmp = tempfile.mkdtemp()
@@ -770,24 +775,44 @@ class WizardPanelHarness(unittest.TestCase):
         self.app.project_params = {}
         self.app._wizard_project_summary_or_none = MagicMock(return_value=summary)
         self.app._wizard_open_project_preview()
+        shown = [str(entry.get() or "") for entry in self._dialog_widgets(tk.Entry)]
+        for expected in ("4", "1", "100", "ROUGH_IDX.txt", "北区地形",
+                         "4532", "WT5000D220", "A.4-Cp0.409"):
+            self.assertIn(expected, shown)
         save = [button for button in self._preview_buttons()
                 if "保存并用于构建" in str(button.cget("text"))]
         self.assertTrue(save)
         save[0].invoke()
         params = wp.load_project_params_from_work_dir(tmp)
-        expected = {
-            "cfdThreads": "4",
-            "synthesisParallelCore": "1",
-            "mappingStep": "100",
-            "roughnessSource": "ESA10m_2020",
-            "roughnessIndexFile": "ROUGH_IDX.txt",
-            "terrainName": "北区地形",
-            "targetEpsg": "4532",
-            "turbineType": "WT5000D220",
-            "cpVersion": "A.4-Cp0.409",
-        }
-        for key, value in expected.items():
-            self.assertEqual(params.get(key), value, key)
+        self.assertEqual(params.get("cfdThreads"), "4")
+        self.assertEqual(params.get("synthesisParallelCore"), "1")
+        self.assertEqual(params.get("mappingStep"), "100")
+        for key in ("roughnessSource", "roughnessIndexFile", "terrainName",
+                    "targetEpsg", "turbineType", "cpVersion"):
+            self.assertNotIn(key, params)
+        self._close_dialogs()
+
+    def test_preview_edited_parsed_value_persists(self):
+        """人工改解析值字段才写覆盖；清空则删键回到解析。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summary = self._summary_with_turbine(tmp, terrain_name="北区地形")
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(return_value=summary)
+        self.app._wizard_open_project_preview()
+        entries = [entry for entry in self._dialog_widgets(tk.Entry)
+                   if str(entry.get() or "").strip() == "北区地形"]
+        self.assertTrue(entries, "地形名称输入框应预填解析值")
+        entries[0].delete(0, tk.END)
+        entries[0].insert(0, "人工地形")
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("terrainName"), "人工地形")
         self._close_dialogs()
 
     def test_preview_blank_entry_save_deletes_override(self):

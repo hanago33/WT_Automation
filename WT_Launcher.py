@@ -6107,6 +6107,11 @@ class LauncherApp:
             else "默认 {}".format(DEFAULT_REGISTER_EPSG))
         resolved = wwd.preview_param_defaults(
             summary, params, epsg=parsed_epsg, epsg_source=parsed_epsg_source)
+        # 未编辑时与「本次解析值/默认值」对比用：预填值不落 project.params.json，
+        # 否则会把解析结果冻结成人工覆盖（换 tif 后 EPSG/机型不跟随；粗糙度 source
+        # 被冻结还会压住本地的粗糙度栅格层）。
+        baseline = wwd.preview_param_defaults(
+            summary, {}, epsg=parsed_epsg, epsg_source=parsed_epsg_source)
         labels = {
             "cfdThreads": "CFD 计算核数",
             "synthesisParallelCore": "综合并行核数",
@@ -6186,8 +6191,12 @@ class LauncherApp:
 
         def _save_and_close():
             current = dict(getattr(self, "project_params", {}) or {})
+            initial_values = {key: defaults[key][1] for key in defaults}
+            baseline_values = {key: baseline[key]["value"] for key in defaults}
             current = wwd.merge_param_values(
-                current, {key: entries[key].get() for key in defaults})
+                current, wwd.preview_override_values(
+                    {key: entries[key].get() for key in defaults},
+                    initial_values, baseline_values))
             for key, label in (("cfdThreads", "CFD 计算核数"),
                                ("synthesisParallelCore", "综合并行核数")):
                 value = str(current.get(key) or "").strip()
