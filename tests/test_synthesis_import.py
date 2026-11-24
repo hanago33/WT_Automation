@@ -394,11 +394,17 @@ class TestSynthesisImportUnit(unittest.TestCase):
         self.assertIsNone(args.compute_iec)
         self.assertFalse(args.clear_extreme_wind_reference)
 
-    def test_danger_write_prod_flag_removed(self):
-        """S-P2-1：假开关 --danger-write-prod 已删除（argparse 直接报错）。"""
+    def test_danger_write_prod_flag_is_real(self):
+        """S-P2-1 的反向修订：开关恢复，但必须是真开关（默认关，显式开）。
+
+        历史 S-P2-1 删掉过一个“只改报文、永不生效”的假开关；现在 run/apply_plan
+        把它一路传到 _run_sql（见 tests/test_prod_write_opt_in.py），这里守住 CLI 面。
+        """
         p = si._build_parser()
-        with self.assertRaises(SystemExit):
-            p.parse_args(["--site", "x", "--db", "y", "--danger-write-prod"])
+        args = p.parse_args(["--site", "x", "--db", "y"])
+        self.assertFalse(args.danger_write_prod)
+        args = p.parse_args(["--site", "x", "--db", "y", "--danger-write-prod"])
+        self.assertTrue(args.danger_write_prod)
 
 
 class TestCloneLiterals(unittest.TestCase):

@@ -180,9 +180,10 @@ clone 路径与 seed 路径**同构**，19 张一致）：
 
 红线
 ----
-  · 默认 dry-run；写库必须 --apply 且 --db 显式；生产库 MUPLocalDb 一律拒绝、无放行开关
-    （侧审 S-P2-1：删除永不生效且给 apply_plan 开旁路的假开关 --danger-write-prod）；
-    副本库白名单 *_verify / *_test / *_sandbox（复用气象接口口径）。
+  · 默认 dry-run；写库必须 --apply 且 --db 显式；生产库 MUPLocalDb 默认拒绝，只有显式
+    --danger-write-prod 才放行（同一开关贯穿 run/apply_plan；主库发送综合计算是业务
+    必需，2026-11-24 起支持）；副本库白名单 *_verify / *_test / *_sandbox（复用气象
+    接口口径）。
   · 单事务 + rollback.sql（FK 逆序删除）+ 写后校验 fail-closed；校验失败自动执行
     rollback.sql 并把回滚结果写进返回负载（侧审 S-P2-5：回滚成功=失败态可解释，
     回滚失败=升级为需人工介入）。
@@ -5063,11 +5064,12 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
                                  "weighting_zone_rows_updated": wz_rows_updated})
 
 
-def apply_plan(db: str, plan: WritePlan) -> mw.ImportResult:
-    if mw.is_prod_db(db):
+def apply_plan(db: str, plan: WritePlan,
+               allow_prod: bool = False) -> mw.ImportResult:
+    if mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
-                               f"拒绝写生产库 {db}；请用副本库")
-    if not apply_ok(db):
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if not mw.is_prod_db(db) and not apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     ok, out, err = mw._run_sql(db, plan.sql, timeout=600)  # 1755 行级 INSERT，LocalDB 冷启可能 >120s
     if not ok:
@@ -5092,12 +5094,14 @@ def apply_plan(db: str, plan: WritePlan) -> mw.ImportResult:
 # --- 编排 ----------------------------------------------------------------------
 
 def run(spec: SynthesisSpec, db: str, apply: bool = False,
-        out_dir: Optional[Path] = None) -> mw.ImportResult:
-    # 生产库一律拒绝（无放行开关，侧审 S-P2-1）；公开 API 与 CLI 走同一守卫。
-    if apply and mw.is_prod_db(db):
+        out_dir: Optional[Path] = None,
+        allow_prod: bool = False) -> mw.ImportResult:
+    # 生产库默认拒绝；主库发送综合计算是业务必需，只有显式 --danger-write-prod 才放行。
+    # 公开 API 与 CLI 走同一守卫。
+    if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
-                               f"拒绝写生产库 {db}；请用副本库")
-    if apply and not apply_ok(db):
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if apply and not mw.is_prod_db(db) and not apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
 
     # S-P3-1：默认产物目录改系统临时目录，不再落仓库工作区。
@@ -5120,7 +5124,7 @@ def run(spec: SynthesisSpec, db: str, apply: bool = False,
                                      "cfd_sectors": planned.data["cfd_sectors"],
                                      "warnings": planned.data.get("warnings")})
 
-    applied = apply_plan(db, plan)
+    applied = apply_plan(db, plan, allow_prod=allow_prod)
     if not applied.ok:
         return mw.ImportResult(False, applied.code, applied.message, data={
             "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
@@ -5264,8 +5268,12 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="豁免「工况必须有完整 CFD 结果」门禁（默认 false）：刻意建空综合"
                         "做占位时才用；结果登记探针读不到（unknown）仍 fail-closed，"
                         "plan.notes 会记「已显式豁免」")
-    p.add_argument("--db", required=True, help="目标数据库名（生产库 MUPLocalDb 一律拒绝）")
+    p.add_argument("--db", required=True,
+                   help="目标数据库名（生产库 MUPLocalDb 默认拒绝；"
+                        "--danger-write-prod 才放行）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
+    p.add_argument("--danger-write-prod", action="store_true",
+                   help="允许写生产库 MUPLocalDb（需人工授权；主库发送综合计算时用）")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true", help="输出 JSON")
     return p
@@ -5326,7 +5334,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         weighting_zone_elements=args.weighting_zone_elements,
         allow_no_cfd_result=args.allow_no_cfd_result)
     result = run(spec, args.db, apply=args.apply,
-                 out_dir=Path(args.out_dir) if args.out_dir else None)
+                 out_dir=Path(args.out_dir) if args.out_dir else None,
+                 allow_prod=args.danger_write_prod)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
     else:

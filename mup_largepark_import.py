@@ -1266,7 +1266,8 @@ def _rollback_file(target: Path, prior_bytes: Optional[bytes]) -> Optional[str]:
 
 def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
                journal_path: Optional[Path] = None,
-               file_journal=None) -> mw.ImportResult:
+               file_journal=None,
+               allow_prod: bool = False) -> mw.ImportResult:
     """执行计划：写入多边形文件 + 提交 SQL 事务 + 写后校验 + 失败自动回滚。
 
     journal_path（P2 收口）：在**任何写盘/写库之前**把计划（含 rollback_sql 与
@@ -1286,9 +1287,10 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
             data={"plan": plan.to_dict()},
         )
 
-    if mw.is_prod_db(db):
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"拒绝写生产库 {db}；请用副本库")
-    if not mw.apply_ok(db):
+    if mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if not mw.is_prod_db(db) and not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许写库白名单列表: {db}")
 
     try:
@@ -1426,14 +1428,15 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
 
 def run(spec: LargeParkSpec, dry_run: bool = True,
         journal_path: Optional[Path] = None,
-        file_journal=None) -> mw.ImportResult:
+        file_journal=None,
+        allow_prod: bool = False) -> mw.ImportResult:
     """高层执行入口。"""
     res = build_plan(spec)
     if not res.ok:
         return res
     plan: LargeParkPlan = res.data["plan_obj"]
     return apply_plan(spec.db, plan, dry_run=dry_run, journal_path=journal_path,
-                      file_journal=file_journal)
+                      file_journal=file_journal, allow_prod=allow_prod)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -1459,6 +1462,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         "不给则要求 --data-root 下只有一个 local_* 候选，不做 mtime 猜测")
     p.add_argument("--apply", action="store_true", default=False,
                    help="真正提交数据库事务与写盘（默认 dry-run）")
+    p.add_argument("--danger-write-prod", action="store_true", default=False,
+                   help="允许写生产库 MUPLocalDb（需人工授权）")
     p.add_argument("--journal-path", type=Path, default=None,
                    help="apply 前把计划（含 rollback_sql 与目标文件路径）原子落盘到该文件；"
                         "供调用方在进程被中断时恢复撤销面。日志写失败则拒绝开始写库")
@@ -1500,7 +1505,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 else Path.cwd())
         journal_path = mup_file_journal.default_journal_path(base)
     res = run(spec, dry_run=dry_run, journal_path=args.journal_path,
-              file_journal=journal_path)
+              file_journal=journal_path, allow_prod=args.danger_write_prod)
     if args.file_journal is None and res.ok:
         # 只有 CLI 自己派生的 journal 由 CLI 收口（标记 completed，留作审计面）；
         # 编排器 --file-journal 传进来的那份归编排器，写者越权收口会让后续步骤失败时

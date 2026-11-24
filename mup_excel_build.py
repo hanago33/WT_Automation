@@ -14,13 +14,16 @@
     唯一写通道例外是 `--rollback-manifest`（G3 级联回滚）：它把**接口自己落盘的
     rollback.sql 原文**喂给接口同款执行通道（mup_weather_import._run_sql）逆序执行，
     编排器逐字转发、不拼一条业务 SQL、不改一个字节。
-  · **生产库硬拒**：`--db` 命中生产库 MUPLocalDb（大小写不敏感）一律拒绝，连
-    dry-run 也拒（规划用途请对副本库做）；`--apply` 还要求库名落在
-    *_verify/_test/_sandbox 白名单。守卫函数复用 mup_weather_import 的
-    is_prod_db / apply_ok（mup_site_import 同款引用），不改语义、不放宽。
-    `--rollback-manifest` 同样吃这两道守卫（回滚是写操作，不因「只是清理」而放宽）。
-  · **不触发计算**：argv 组装面只覆盖各接口「建对象/挂载」参数；`--danger-write-prod`
-    与任何发送计算面不存在于本模块。synthesis 固定走 --seed（表单直建首种子，
+  · **生产库默认硬拒**：`--db` 命中生产库 MUPLocalDb（大小写不敏感）一律拒绝，连
+    dry-run 也拒（规划用途请对副本库做）。确需对主库执行（CFD/综合发送只依赖主库，
+    副本库走不通整链时）必须**显式**加 `--danger-write-prod`：同一授权透传给每一步
+    写者，并允许链失败时自动回滚；不加时行为与以前逐字一致。`--apply` 对非生产库仍
+    要求库名落在 *_verify/_test/_sandbox 白名单。守卫函数复用 mup_weather_import 的
+    is_prod_db / apply_ok（mup_site_import 同款引用）。
+    `--rollback-manifest` 同样吃这两道守卫（回滚是写操作，不因「只是清理」而放宽；
+    对主库回滚也必须显式带 `--danger-write-prod`）。
+  · **不触发计算**：argv 组装面只覆盖各接口「建对象/挂载」参数；发送计算面不存在于
+    本模块，`--danger-write-prod` 只放行主库写入、不引入发送面。synthesis 固定走 --seed（表单直建首种子，
     建对象不发送；同 case 无既有综合时按接口自身的 D1 边界 fail-closed）或
     --clone-from（克隆本 case 既有综合）——两条通道都只建对象，发送计算面在
     本模块不存在。样例工作簿的 synthesis 行走克隆通道，原因见 D1：零综合的新
@@ -3879,21 +3882,73 @@ def _finalize_file_journals(journals: list[Path], ok: bool,
     return report
 
 
+def _db_guard_error(db: str, apply: bool, allow_prod: bool) -> Optional[str]:
+    """全链目标库守卫（main 与 run_chain 共用的唯一口径）。
+
+    · 生产库：默认拒绝（含 dry-run）；只有显式 allow_prod（--danger-write-prod）才放行。
+    · 非生产库：--apply 仍要求 *_verify/_test/_sandbox 白名单。
+    返回 None=放行；返回字符串=拒绝原因。
+    """
+    if is_prod_db(db):
+        if not allow_prod:
+            return ("生产库 {} 默认硬拒（含 dry-run）：请先复制副本库；确需对主库执行时"
+                    "显式加 --danger-write-prod（全链/回滚同一个开关）".format(db))
+        return None
+    if apply and not apply_ok(db):
+        return "--apply 目标库 {} 不在白名单（须以 _verify/_test/_sandbox 结尾）".format(db)
+    return None
+
+
+def _prod_vault_guard(db: str, vault_root: Optional[str], out_dir: Path) -> Optional[str]:
+    """主库写入时的 vault 配对检查：副本 vault 不能配生产库。
+
+    MUP 只从它实际使用的生产 vault 读 Files.Path；把文件写进本次产物目录下的副本
+    vault 会让站点在 MUP 里报文件不存在。能证明指错的两类直接拒：
+      · vault 落在本次 --out-dir 之内（几乎一定是自动派生的副本 vault）；
+      · 显式声明了 MUP_PROD_VAULT_ROOT 且与给定路径不同。
+    路径不在本机数据根内（如内网 UNC/D: 共享）时放行——那正是生产 vault 的常见形态。
+    """
+    if not is_prod_db(db) or not vault_root:
+        return None
+    import mup_paths
+
+    def _norm(value) -> str:
+        try:
+            return os.path.normcase(os.path.realpath(str(value)))
+        except OSError:
+            return os.path.normcase(str(value))
+
+    root = _norm(vault_root)
+    out = _norm(out_dir)
+    if mup_paths.is_under(root, out):
+        return ("主库写入时 --vault-root={!r} 指向本次产物目录下的副本 vault，MUP 读不到"
+                "那里的文件；请填 MUP 实际使用的生产 vault 根".format(str(vault_root)))
+    prod_ref = os.environ.get(mup_paths.PROD_VAULT_ENV, "").strip()
+    if prod_ref and _norm(prod_ref) != root:
+        return ("主库写入时 --vault-root={!r} 与 {}={!r} 不一致；请填 MUP 实际使用的"
+                "生产 vault 根，或修正该环境变量".format(
+                    str(vault_root), mup_paths.PROD_VAULT_ENV, prod_ref))
+    return None
+
+
 def _auto_rollback_chain(report: dict, db: str,
-                         sql_runner: Optional[Callable] = None) -> dict:
+                         sql_runner: Optional[Callable] = None,
+                         allow_prod: bool = False) -> dict:
     """P0-2：链失败时按 rollback_plan 逆序执行既有回滚机制（先库后文件）。
 
     与 `run_rollback` 同一条实现（`_run_rollback_report`），只是不经过 manifest 文件：
-    失败 report 还没落盘，却必须先把库/文件退回去。生产库/非白名单库一律不自动回滚
-    （回滚是写操作，守卫不放宽），结果仍然结构化返回，由调用方置 ok=false。
+    失败 report 还没落盘，却必须先把库/文件退回去。
+    生产库只在显式 allow_prod（--danger-write-prod）下自动回滚；非白名单副本库一律
+    不自动回滚（回滚是写操作，守卫不放宽），结果仍然结构化返回，由调用方置 ok=false。
     """
     base = {"mode": "rollback", "db": db, "manifest": "", "segments": [],
             "errors": [], "gaps": list(report.get("rollback_gaps") or []), "stopped": None}
-    if is_prod_db(db):
+    if is_prod_db(db) and not allow_prod:
         return dict(base, ok=False,
-                    errors=["生产库 {} 硬拒：拒绝自动回滚".format(db)],
+                    errors=["生产库 {} 默认拒绝自动回滚；如本次是显式主库执行，"
+                            "重跑时带 --danger-write-prod".format(db)],
                     stopped="生产库拒绝")
-    if not apply_ok(db):
+    if not is_prod_db(db) and not apply_ok(db):
         return dict(base, ok=False,
                     errors=["目标库 {} 不在白名单（须以 _verify/_test/_sandbox 结尾）："
                             "拒绝自动回滚".format(db)],
@@ -4062,9 +4117,16 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               sql_runner: Optional[Callable] = None,
               wait_runner: Optional[Callable] = None,
               fetch_runner: Optional[Callable] = None,
-              recover_stale: bool = False) -> dict:
+              recover_stale: bool = False,
+              allow_prod: bool = False) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
+    allow_prod（`--danger-write-prod`）：显式允许目标库是生产库 MUPLocalDb。缺省
+    连 dry-run 都拒；显式给出后同一授权会透传给每一步写者（--danger-write-prod）、
+    允许链失败时自动回滚，并自动允许 export 步读取生产 vault（主库场景下它就是源）。
+    对非生产库仍要求 _verify/_test/_sandbox 白名单（--apply 时）。
+    `--vault-root` 在主库场景必须指向 MUP 实际使用的生产 vault：落在本次产物目录里
+    的副本 vault 会被应用前拒（`_prod_vault_guard`）。
     链失败（任一步失败/写后探针 missing/中断）时，按本次 rollback_plan 逆序自动执行
     既有回滚机制（P0-2：先 DB rollback.sql，再文件 journal），结果写入
     `rollback_summary`；未撤销项在 `file_journals` 里 ok=false。
@@ -4109,12 +4171,40 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     out_dir_path = Path(out_dir)
     manifest_path = out_dir_path / "excel_build_manifest.json"
 
+    # 目标库守卫先于一切读/写：CLI（main）与 Launcher 都走 run_chain，守卫必须在
+    # owner 这一层，不能只靠某个调用方先跑一遍。
+    guard_error = _db_guard_error(db, apply, allow_prod)
+    if guard_error:
+        return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
+                "out_dir": str(out_dir_path), "run_id": run_id,
+                "status": "failed", "started_at": started_at,
+                "finished_at": _now_iso(), "in_flight": None,
+                "errors": [guard_error], "warnings": [], "steps": [],
+                "stopped": guard_error, "failure_stage": "input",
+                "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                "tile_plan": _empty_tile_plan()}
+
     # P1-9：残留检测——在任何接口调用与任何 DB 写之前
     stale_data = _detect_stale_manifest(manifest_path, run_id)
     # P2-5：不可解析的旧 manifest 不静默 fail-open：加 warning（归档前请人工确认），
     # 仍按归档流程处理——apply 模式在初始写入前先改名归档（见下方 apply 分支），
     # 不会写 running 覆盖之前的证据。
     early_warnings: list[str] = []
+    # 主库写入的 vault 配对（副本 vault 配生产库 = 文件写进 MUP 读不到的地方）。
+    # dry-run 只告警不拦：试运行不写文件，用户可能只是还没改 vault 字段。
+    vault_problem = _prod_vault_guard(db, vault_root, out_dir_path) if allow_prod else None
+    if vault_problem:
+        if apply:
+            return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
+                    "out_dir": str(out_dir_path), "run_id": run_id,
+                    "status": "failed", "started_at": started_at,
+                    "finished_at": _now_iso(), "in_flight": None,
+                    "errors": [vault_problem], "warnings": [], "steps": [],
+                    "stopped": vault_problem, "failure_stage": "input",
+                    "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                    "tile_plan": _empty_tile_plan()}
+        early_warnings.append(
+            "[WARN] " + vault_problem + "（dry-run 不写文件；--apply 会被拒绝）")
     if isinstance(stale_data, dict) and stale_data.get("unparseable"):
         early_warnings.append(
             "[WARN] 旧 manifest 不可解析，归档前请人工确认：{}（{}）；"
@@ -4205,7 +4295,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             # P1-12 方案 C：四道前置门全过 → 按旧 manifest 的同一份 rollback_plan 执行
             # 既有回滚（复用 _auto_rollback_chain：与链失败自动回滚、--rollback-manifest
             # 同一条实现），成功后置 rolled_back、归档旧 manifest，再开始本次运行。
-            stale_recovery = _auto_rollback_chain(stale_data, db, sql_runner=sql_runner)
+            stale_recovery = _auto_rollback_chain(
+                stale_data, db, sql_runner=sql_runner, allow_prod=allow_prod)
             if not stale_recovery.get("ok"):
                 # 回滚失败 → fail-closed：manifest 保持 running，本次一个接口都不调。
                 stopped_msg = (
@@ -4749,7 +4840,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     base_dirs=base_dirs, vault_root=vault_root, reader=reader,
                     output_probe=output_probe, call_index=call_index,
                     export_runner=export_runner, case_resolver=case_resolver,
-                    allow_production_vault_readonly=allow_production_vault_readonly,
+                    # 主库场景：生产 vault 就是导出源，与 allow_prod 同一授权。
+                    allow_production_vault_readonly=(
+                        allow_production_vault_readonly
+                        or (allow_prod and is_prod_db(db))),
                     out_dir=out_dir_path, run_id=run_id, file_journals=file_journals,
                     rollback_plan_sink=rollback_plan, in_flight_box=in_flight_box,
                     wait_runner=wait_runner, fetch_runner=fetch_runner,
@@ -4784,6 +4878,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     work_dir = out_dir / mode / "{}-{}".format(sheet, call_index)
                     # --out-dir 只给 argparse 面真有的接口（NO_OUT_DIR_SHEETS 见上方说明）。
                     argv_full = [*argv, "--db", db]
+                    if allow_prod and is_prod_db(db):
+                        # 主库显式授权：把同一开关透传给写者。副本库 argv 逐字不变。
+                        argv_full.append("--danger-write-prod")
                     if sheet not in NO_OUT_DIR_SHEETS:
                         argv_full += ["--out-dir", str(work_dir)]
                     if sheet == "large-park" and apply:
@@ -5016,7 +5113,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         rollback_summary = _auto_rollback_chain(
             {"mode": mode, "db": db, "rollback_plan": rollback_plan,
              "rollback_gaps": rollback_gaps},
-            db=db, sql_runner=sql_runner)
+            db=db, sql_runner=sql_runner, allow_prod=allow_prod)
         if not rollback_summary.get("ok"):
             warnings.append(
                 "[自动回滚] 未完全成功：{}；未撤销项见 rollback_summary / file_journals".format(
@@ -5161,12 +5258,13 @@ def rollback_sequence(manifest_report: dict) -> tuple[list[dict], list[str]]:
 
 
 def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
-                 db: Optional[str] = None) -> dict:
+                 db: Optional[str] = None, allow_prod: bool = False) -> dict:
     """按 excel_build_manifest.json **逆序**执行各步 rollback.sql（G3 一键清理）。
 
     语义与红线：
-      · 目标库取 manifest 里的 `db`（可 --db 覆盖），必须过生产库硬拒 + 白名单两道
-        守卫——回滚是写操作，不因「只是清理」放宽；
+      · 目标库取 manifest 里的 `db`（可 --db 覆盖），必须过生产库默认拒绝 + 白名单
+        两道守卫——回滚是写操作，不因「只是清理」放宽；主库回滚同样要求显式
+        allow_prod（--danger-write-prod）与本次待清理的运行是同一授权；
       · 段落 = rollback_sequence()，按 order **倒着**跑（FK 逆序：后建的先撤）；
       · 编排器逐字转发接口自产的 rollback.sql，不拼一条业务 SQL、不改一个字节；
       · 不假装原子：首个失败/缺文件即停，剩下的段落如实标 `not-run` 交人工；
@@ -5190,12 +5288,13 @@ def run_rollback(manifest_path: Path, sql_runner: Optional[Callable] = None,
         return {"ok": False, "mode": "rollback", "db": "", "manifest": str(manifest_path),
                 "segments": [], "errors": ["manifest 里没有目标库名，且没给 --db"],
                 "stopped": "目标库未知——拒绝回滚"}
-    if is_prod_db(target_db):
+    if is_prod_db(target_db) and not allow_prod:
         return {"ok": False, "mode": "rollback", "db": target_db,
                 "manifest": str(manifest_path), "segments": [],
-                "errors": ["生产库 {} 硬拒：回滚是写操作，只允许白名单副本库".format(target_db)],
+                "errors": ["生产库 {} 默认拒绝回滚；如这是本次显式主库执行的清理，"
+                           "请带 --danger-write-prod".format(target_db)],
                 "stopped": "生产库拒绝"}
-    if not apply_ok(target_db):
+    if not is_prod_db(target_db) and not apply_ok(target_db):
         return {"ok": False, "mode": "rollback", "db": target_db,
                 "manifest": str(manifest_path), "segments": [],
                 "errors": ["目标库 {} 不在白名单（须以 _verify/_test/_sandbox 结尾）".format(target_db)],
@@ -5356,11 +5455,13 @@ def default_sql_runner(db: str, sql: str) -> dict:
 
 def _rollback_entry(manifest_path: Path, apply: bool, db: Optional[str],
                     as_json: bool = False,
-                    sql_runner: Optional[Callable] = None) -> int:
+                    sql_runner: Optional[Callable] = None,
+                    allow_prod: bool = False) -> int:
     """`--rollback-manifest`：默认只列逆序序列（不写库），加 --apply 才真执行。
 
     与主链同口径：默认干跑、--apply 才动库。这里「动库」= 按逆序执行接口自产的
-    rollback.sql（DELETE 段），所以同样吃生产库硬拒 + 白名单两道守卫。
+    rollback.sql（DELETE 段），所以同样吃生产库默认拒绝 + 白名单两道守卫；对主库
+    回滚必须显式 `--danger-write-prod`（与产生该 manifest 的那次运行同一授权）。
     `--json` 同样与主链同口径：成功路径的 stdout 只有一个 JSON 负载（脚本化调用用）。
     """
     if not manifest_path.is_file():
@@ -5378,10 +5479,11 @@ def _rollback_entry(manifest_path: Path, apply: bool, db: Optional[str],
     if not target_db:
         print("[FAIL] manifest 里没有目标库名，且没给 --db：拒绝回滚（不知道要清哪个库）")
         return EXIT_INPUT
-    if is_prod_db(target_db):
-        print("[FAIL] 生产库 {} 硬拒：回滚是写操作，只允许白名单副本库".format(target_db))
+    if is_prod_db(target_db) and not allow_prod:
+        print("[FAIL] 生产库 {} 默认拒绝回滚；如这是本次显式主库执行的清理，"
+              "请带 --danger-write-prod".format(target_db))
         return EXIT_INPUT
-    if not apply_ok(target_db):
+    if not is_prod_db(target_db) and not apply_ok(target_db):
         print("[FAIL] 目标库 {} 不在白名单（须以 _verify/_test/_sandbox 结尾）".format(target_db))
         return EXIT_INPUT
 
@@ -5419,7 +5521,8 @@ def _rollback_entry(manifest_path: Path, apply: bool, db: Optional[str],
             print("[INFO] 未执行：加 --apply 才真按上面的序列跑 rollback.sql（写操作）")
         return EXIT_OK
 
-    result = run_rollback(manifest_path, db=target_db, sql_runner=sql_runner)
+    result = run_rollback(manifest_path, db=target_db, sql_runner=sql_runner,
+                          allow_prod=allow_prod)
     out_file = manifest_path.parent / "rollback_report.json"
     result["report_path"] = str(out_file)  # 落盘负载与 stdout JSON 同形状
 
@@ -5500,19 +5603,28 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Excel 驱动建站薄编排层：解析多 sheet Excel → 按序调既有 9 接口 CLI "
                     "+ export_result 离线导出。默认 dry-run；--apply 才落库且只接受 "
-                    "*_verify/_test/_sandbox 副本库。")
+                    "*_verify/_test/_sandbox 副本库。主库 MUPLocalDb 默认硬拒（含 dry-run），"
+                    "确需对主库执行时显式加 --danger-write-prod。")
     parser.add_argument("--excel", help="多 sheet 工作簿路径（跑链时必填）")
-    parser.add_argument("--db", help="目标副本库（生产库 MUPLocalDb 硬拒；跑链时必填）")
+    parser.add_argument("--db", help="目标库（默认只接受 *_verify/_test/_sandbox；"
+                                     "生产库 MUPLocalDb 须配合 --danger-write-prod；跑链时必填）")
+    parser.add_argument("--danger-write-prod", action="store_true",
+                        help="显式允许对生产库 MUPLocalDb 执行全链（含 dry-run）：同一授权"
+                             "透传给每一步写者，并允许链失败时自动回滚。缺省硬拒。"
+                             "对主库回滚（--rollback-manifest --apply）也必须带本开关")
     parser.add_argument("--apply", action="store_true",
                         help="真正按序写库（默认 dry-run：各接口只产 plan/rollback）。"
                              "被 Ctrl-C 中断时自动按已落盘 manifest 级联回滚；再按一次 Ctrl-C 中止回滚并列出遗留")
     parser.add_argument("--rollback-manifest", metavar="MANIFEST.json",
                         help="G3 级联回滚：按 excel_build_manifest.json 的 rollback_plan "
                              "逆序执行各步 rollback.sql（默认只列序列，加 --apply 才执行）。"
-                             "同样吃生产库硬拒 + 白名单守卫")
-    parser.add_argument("--vault-root", help="副本 vault 根（weather/terrain-tif 与 "
-                                             "export_result 的 .wrp 发现同源；不得指向生产 vault）。"
-                                             "这不是 MUP 用户工作区，后者见 --mup-vault-root")
+                             "同样吃生产库默认拒绝 + 白名单守卫；对主库回滚须加 --danger-write-prod")
+    parser.add_argument("--vault-root", help="vault 根（weather/terrain-tif 的文件落点与 "
+                                             "export_result 的 .wrp 发现同源）。副本库必须配对副本 "
+                                             "vault（不得指向生产 vault）；--danger-write-prod 的主库"
+                                             "场景必须填 MUP 实际使用的生产 vault（填本次产物目录下的"
+                                             "副本 vault 会被拒绝）。这不是 MUP 用户工作区，"
+                                             "后者见 --mup-vault-root")
     parser.add_argument("--mup-vault-root", metavar="LOCAL_DIR",
                         help="MUP 用户工作区 local_<用户>_<GUID>（MUP 运行日志里 "
                              "FileNotFoundException 指向的那个目录）：只作为 large-park 步的 "
@@ -5543,17 +5655,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.rollback_manifest:
         return _rollback_entry(Path(args.rollback_manifest), apply=args.apply,
                                db=str(args.db).strip() if args.db else None,
-                               as_json=args.json)
+                               as_json=args.json,
+                               allow_prod=args.danger_write_prod)
 
     if not args.excel or not args.db:
         parser.error("跑全链必须给 --excel 与 --db；只想清理半途中断的副本库请用 "
                      "--rollback-manifest <excel_build_manifest.json>")
     db = str(args.db).strip()
-    if is_prod_db(db):
-        print("[FAIL] 生产库 {} 硬拒（含 dry-run）：请先复制副本库，编排器只对副本操作".format(db))
-        return EXIT_INPUT
-    if args.apply and not apply_ok(db):
-        print("[FAIL] --apply 目标库 {} 不在白名单（须以 _verify/_test/_sandbox 结尾）".format(db))
+    guard_error = _db_guard_error(db, args.apply, args.danger_write_prod)
+    if guard_error:
+        print("[FAIL] {}".format(guard_error))
         return EXIT_INPUT
 
     excel_path = Path(args.excel)
@@ -5585,7 +5696,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                            allow_production_vault_readonly=args.allow_production_vault_readonly,
                            mup_vault_root=mup_vault_root,
                            assume_curtailment_enabled=args.assume_curtailment_enabled,
-                           recover_stale=args.recover_stale)
+                           recover_stale=args.recover_stale,
+                           allow_prod=args.danger_write_prod)
     except KeyboardInterrupt:
         print("[WARN] 全链执行被用户中断 (KeyboardInterrupt)")
         return EXIT_CHAIN
@@ -5632,7 +5744,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             else:
                 print("[WARN] 检测到中断：按已落盘 manifest 自动执行级联回滚...")
                 try:
-                    interrupt_rollback = run_rollback(manifest_file, db=db)
+                    interrupt_rollback = run_rollback(
+                        manifest_file, db=db, allow_prod=args.danger_write_prod)
                 except KeyboardInterrupt:
                     interrupt_rollback = {
                         "ok": False, "mode": "rollback", "db": db,

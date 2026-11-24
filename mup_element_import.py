@@ -608,11 +608,12 @@ def _verify(db: str, plan: ElementPlan) -> mw.ImportResult:
                            data={"checks": checks, "element_count": len(plan.elements)})
 
 
-def apply_plan(db: str, plan: ElementPlan) -> mw.ImportResult:
-    if mw.is_prod_db(db):
+def apply_plan(db: str, plan: ElementPlan,
+               allow_prod: bool = False) -> mw.ImportResult:
+    if mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
-                               f"拒绝写生产库 {db}；请用副本库")
-    if not mw.apply_ok(db):
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if not mw.is_prod_db(db) and not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     ok, out, err = mw._run_sql(db, plan.sql)
     if not ok:
@@ -1026,10 +1027,12 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
         allow_unverified_result: bool = False, pcm: bool = False,
         ground_elevations: Optional[dict[str, float]] = None,
         pcm_id_start: Optional[int] = None,
-        allow_id_overlap: bool = False) -> mw.ImportResult:
-    if apply and mw.is_prod_db(db):
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"拒绝写生产库 {db}")
-    if apply and not mw.apply_ok(db):
+        allow_id_overlap: bool = False,
+        allow_prod: bool = False) -> mw.ImportResult:
+    if apply and mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
+    if apply and not mw.is_prod_db(db) and not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     work = Path(out_dir or (Path(tempfile.gettempdir()) / "mup_element_import"))
     work.mkdir(parents=True, exist_ok=True)
@@ -1077,7 +1080,7 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                                      "wtg_checks": planned.data["wtg_checks"],
                                      "out_dir": str(work),
                                      "rollback": str(work / "rollback.sql")})
-    applied = apply_plan(db, plan)
+    applied = apply_plan(db, plan, allow_prod=allow_prod)
     if not applied.ok:
         return mw.ImportResult(False, applied.code, applied.message,
                                data={"plan": plan.to_dict(), "out_dir": str(work),
@@ -1203,10 +1206,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.element:
         issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
                                      "--element 只能与 --config-name 一起用（建配置路径）"))
-    if args.danger_write_prod:
-        issues.append(mw.ImportIssue(
-            mw.ImportCode.INPUT,
-            "--danger-write-prod 只对 --config-name（建配置）生效；元素写入路径永不写生产库"))
     for kind, values in (("mast", args.mast), ("turbine", args.turbine), ("result", args.result)):
         for text in values:
             spec, err = parse_element_arg(kind, text)
@@ -1237,7 +1236,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                  allow_unverified_result=args.allow_unverified_result,
                  pcm=args.pcm, ground_elevations=grounds,
                  pcm_id_start=args.pcm_id_start,
-                 allow_id_overlap=args.allow_id_overlap)
+                 allow_id_overlap=args.allow_id_overlap,
+                 allow_prod=args.danger_write_prod)
     _print_result(result, args.json)
     return result.exit_code()
 

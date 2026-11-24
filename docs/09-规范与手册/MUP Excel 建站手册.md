@@ -82,9 +82,9 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 
 | 规则 | 行为 |
 |---|---|
-| 生产库 `MUPLocalDb` | 硬拒，连 dry-run 也拒（提示先复制副本库） |
-| `--apply` 目标库 | 必须以 `_verify` / `_test` / `_sandbox` 结尾 |
-| `--rollback-manifest` | 同吃上面两道守卫（回滚也是写操作） |
+| 生产库 `MUPLocalDb` | 默认硬拒，连 dry-run 也拒（提示先复制副本库）；确需对主库执行（CFD/综合发送只依赖主库）时显式 `--danger-write-prod`：同一授权透传给每一步写者，并允许链失败时自动回滚。主库场景的 `--vault-root` 必须指向 MUP 实际使用的生产 vault（指向本次产物目录下的副本 vault 会被拒绝） |
+| `--apply` 目标库 | 非生产库必须以 `_verify` / `_test` / `_sandbox` 结尾 |
+| `--rollback-manifest` | 同吃上面两道守卫（回滚也是写操作）；对主库回滚须显式 `--danger-write-prod` |
 | 运行中旧 manifest 残留（`--apply` 前置） | 目标目录发现 `status=="running"` 时 fail-closed 拦截；先判别「可能已成功、仅终态未落盘」（`likely_completed=true`：steps 全部 ok/skipped、无 in_flight、stopped 为空）——此时指引**不要回滚**，核对 steps 与交付产物、确认成功后手工改名归档再重跑；存在 failed/中断 steps 或 in_flight 非空时仍指引先 `--rollback-manifest` 清理 |
 | 残留 in_flight（`--apply` 前置） | in_flight 的那次调用**不在自动回滚范围**（`run_rollback` 只消费 `rollback_plan`）：`stale_manifest.in_flight_recovery` 给出 work_dir/journal，文本模式补 `[ALERT]` 一行；文件面可手工 `mup_file_journal.rollback_journal(<journal 路径>)` 撤销（不自动执行） |
 | `--recover-stale`（P1-12 方案 C） | 带 `--apply` 重跑同一 `--out-dir` 时，若上次 running 残留被旧 manifest 证明是**本链自己没跑完的半成品**，先按既有回滚机制清理再重跑。四道前置门（任一不满足即照旧 fail-closed，由人处理）：① `likely_completed=false`（疑似已交付的链带开关也**拒绝**，提示先人工核对）；② 无残留 in_flight（该次调用不在自动回滚范围）；③ 旧 manifest 的 `db` 与本次 `--db` 一致；④ `rollback_sequence` 无 gaps——**自动恢复只覆盖有 rollback 条目的步骤**，某段写了库而没有回滚条目时拒绝自动恢复并把 gap 逐条写进日志与报告。四门全过：按同一份 `rollback_plan` 逆序执行既有回滚（`_auto_rollback_chain`）→ 旧 manifest 置 `rolled_back` → 按 run_id 归档 → 本次运行继续；结果在 `stale_manifest_recovery` 与 `[recover-stale]` warning。回滚失败 fail-closed：旧 manifest 保持 running，一个接口都不调。dry-run + 开关只**预告**将撤销什么，不执行任何回滚。所有权只来自旧 manifest 的 `rollback_plan`/`file_journals`/`in_flight`，不按名字猜 |
@@ -487,7 +487,7 @@ CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
 粗糙度 `Discriminator=MTDFileRoughness`、地形 `MTDFileOrography`；`GeoData` 一律
 `MTDGeoDataFile`）。硬约束：
 
-- 目标库必须是副本库（`MUPLocalDb` 硬拒，`--db` 必填）；
+- 目标库默认必须是副本库（`MUPLocalDb` 默认拒绝）；只有显式 `--danger-write-prod` 才写主库，且主库场景的 `--vault-root` 必须与 MUP 实际使用的生产 vault 一致（`--db` 必填）；
 - `--vault-root` 必须显式给出；采用文件必须落在该根之下（组件级比较，`..`/软链/
   不同盘越界一律 `INPUT` 拒绝）；
 - `--target-epsg` 必须与 tif GeoKeys 一致（user-defined 32767 可任选）；

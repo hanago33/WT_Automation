@@ -383,10 +383,14 @@ class TestCli(unittest.TestCase):
                         "--site", SITE_NAME])
         self.assertEqual(code, 2)
 
-    def test_danger_write_prod_only_for_config_path(self):
-        code = el.main(["--db", DB, "--mast", "M1,1,2,3", "--site", SITE_NAME,
-                        "--danger-write-prod"])
-        self.assertEqual(code, 2)
+    def test_danger_write_prod_forwarded_for_element_path(self):
+        """元素写入路径现在与建配置路径一样吃同一开关（旧版这里直接 INPUT 拒绝）。"""
+        ok = mw.ImportResult(True, mw.ImportCode.OK, "ok", data={})
+        with mock.patch.object(el, "run", return_value=ok) as run:
+            code = el.main(["--db", DB, "--mast", "M1,1,2,3", "--site", SITE_NAME,
+                            "--danger-write-prod"])
+        self.assertEqual(code, 0)
+        self.assertTrue(run.call_args.kwargs["allow_prod"])
 
     def test_config_mode_dry_run_json(self):
         work = Path(tempfile.mkdtemp(prefix="cfg_cli_"))

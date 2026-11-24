@@ -112,7 +112,7 @@ class WizardPanelHarness(unittest.TestCase):
                 patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=0):
             health = app._wizard_db_health("MUPLocalDb_x_verify")
             self.assertEqual(health["state"], "empty")
-            self.assertIn("空结构副本库", health["message"])
+            self.assertIn("空结构库", health["message"])
         with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True), \
                 patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=2):
             health = app._wizard_db_health("MUPLocalDb_x_verify")
@@ -184,9 +184,10 @@ class WizardPanelHarness(unittest.TestCase):
         }
         text = self.app._wizard_plain_summary(0, report)
         self.assertIn("试运行完成", text)
-        self.assertIn("没有写副本库", text)
+        self.assertIn("没有写目标库", text)
         self.assertIn("校验行数", text)
         self.assertNotIn("已写入副本库", text)
+        self.assertNotIn("已写入主库", text)
         self.assertNotIn("在 MUP 里可见", text)
 
     def test_stage_text_never_marks_dry_run_ok_as_written(self):
@@ -508,6 +509,109 @@ class WizardPanelHarness(unittest.TestCase):
         self.app._wizard_after_health("x_verify", {"state": "missing", "message": "不存在"})
         self.app._wizard_create_then_start.assert_not_called()
         self.app._wizard_launch_chain.assert_not_called()
+
+    def test_db_health_prod_requires_explicit_switch(self):
+        app = self.app
+        with patch.object(WT_Launcher.LauncherApp, "_copy_db_exists", return_value=True), \
+                patch.object(WT_Launcher.LauncherApp, "_copy_db_identity_count", return_value=3):
+            blocked = app._wizard_db_health("MUPLocalDb")
+            allowed = app._wizard_db_health("MUPLocalDb", allow_prod=True)
+        self.assertEqual(blocked["state"], "invalid")
+        self.assertTrue(blocked["prod"])
+        self.assertIn("允许写入主库", blocked["message"])
+        self.assertEqual(allowed["state"], "usable")
+        self.assertTrue(allowed["prod"])
+        self.assertIn("主库", allowed["message"])
+
+    def test_after_health_prod_missing_never_creates(self):
+        self.app._wizard_create_then_start = MagicMock()
+        self.app._wizard_launch_chain = MagicMock()
+        self.app._excel_chain_running = False
+        self.app._wizard_after_health(
+            "MUPLocalDb", {"state": "missing", "message": "不存在", "prod": True},
+            allow_prod=True)
+        self.app._wizard_create_then_start.assert_not_called()
+        self.app._wizard_launch_chain.assert_not_called()
+
+    def _prep_prod_launch(self, tmp):
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app.wizard_site_var.set("")
+        self.app.wizard_out_var.set("")
+        self.app.wizard_vault_var.set("")
+        self.app.wizard_dry_run_var.set(False)
+        self.app.wizard_skip_synthesis_var.set(True)
+        self.app._wizard_prod_confirmed_for = ""
+
+    def test_launch_chain_prod_requires_confirmation_token(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._prep_prod_launch(tmp)
+        self.app.wizard_vault_var.set(tmp)
+        self.app._wizard_launch_chain("MUPLocalDb", allow_prod=True)
+        self.app._excel_chain_start.assert_not_called()
+        self.assertTrue(any(call.args[0] == "showerror"
+                            for call in self.app._datalayer_dlg.call_args_list))
+
+    def test_launch_chain_prod_requires_existing_vault(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._prep_prod_launch(tmp)
+        self.app._wizard_prod_confirmed_for = "MUPLocalDb"
+        missing_vault = os.path.join(tmp, "missing-vault")
+        self.app.wizard_vault_var.set(missing_vault)
+        with patch("mup_paths.production_vault_root", return_value=""):
+            self.app._wizard_launch_chain("MUPLocalDb", allow_prod=True)
+        self.app._excel_chain_start.assert_not_called()
+        self.assertFalse(os.path.isdir(missing_vault))
+
+    def test_launch_chain_prod_passes_allow_prod_and_vault(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._prep_prod_launch(tmp)
+        self.app._wizard_prod_confirmed_for = "MUPLocalDb"
+        self.app.wizard_vault_var.set(tmp)
+        self.app._wizard_launch_chain("MUPLocalDb", allow_prod=True)
+        self.app._excel_chain_start.assert_called_once()
+        params = self.app._excel_chain_start.call_args[0][1]
+        self.assertTrue(params["allow_prod"])
+        self.assertTrue(params["apply"])
+        self.assertEqual(params["vault_root"], tmp)
+
+    def test_chain_worker_prod_never_creates_vault(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        xlsx = os.path.join(tmp, "book.xlsx")
+        with open(xlsx, "wb") as stream:
+            stream.write(b"x")
+        missing_vault = os.path.join(tmp, "vault")
+        logs = []
+        with patch("mup_excel_build.run_chain") as run:
+            code, _manifest = self.app._excel_chain_worker(
+                {"xlsx": xlsx, "mode": "run", "db": "MUPLocalDb",
+                 "out_dir": os.path.join(tmp, "out"), "apply": True,
+                 "allow_prod": True, "vault_root": missing_vault},
+                lambda message, tag=None: logs.append((message, tag)))
+        run.assert_not_called()
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.isdir(missing_vault))
+        self.assertTrue(any("不会自动创建" in message for message, _ in logs), logs)
+
+    def test_chain_worker_passes_allow_prod(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        xlsx = os.path.join(tmp, "book.xlsx")
+        with open(xlsx, "wb") as stream:
+            stream.write(b"x")
+        with patch("mup_excel_build.run_chain",
+                   return_value={"ok": True, "steps": []}) as run:
+            code, _manifest = self.app._excel_chain_worker(
+                {"xlsx": xlsx, "mode": "run", "db": "MUPLocalDb",
+                 "out_dir": os.path.join(tmp, "out"), "apply": True,
+                 "allow_prod": True, "vault_root": tmp},
+                lambda message, tag=None: None)
+        self.assertEqual(code, 0)
+        self.assertTrue(run.call_args.kwargs["allow_prod"])
 
     def test_copy_db_build_refuses_production_name(self):
         ok, message = WT_Launcher.LauncherApp._copy_db_build("MUPLocalDb")

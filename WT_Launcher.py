@@ -5024,8 +5024,9 @@ class LauncherApp:
 
         # ── 2. 目标副本库 ──
         self._wizard_step2_card, step2 = self._wizard_card(
-            outer, "2", "确认目标副本库",
-            "只允许 *_verify / *_test / *_sandbox；不存在会自动建“含现有数据”副本。生产库只读。")
+            outer, "2", "确认目标库",
+            "默认只允许 *_verify / *_test / *_sandbox；不存在会自动建“含现有数据”副本。"
+            "主库默认只读；确需写入（CFD/综合发送依赖主库）时勾选下方「允许写入主库」并逐次确认。")
         row2 = tk.Frame(step2, bg=theme["card"])
         row2.pack(fill=tk.X)
         tk.Label(
@@ -5051,6 +5052,14 @@ class LauncherApp:
             cursor="hand2", font=("Microsoft YaHei UI", 8),
             activebackground=theme["secondary_active"],
         ).pack(side=tk.LEFT)
+        self.wizard_prod_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            step2, text="允许写入主库（危险：每次执行前须输入库名确认）",
+            variable=self.wizard_prod_var, command=self._wizard_db_text_changed,
+            bg=theme["card"], fg=theme["danger"], selectcolor=theme["card"],
+            activebackground=theme["card"], activeforeground=theme["danger"],
+            font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
+        ).pack(anchor="w", pady=(7, 0))
         self.wizard_db_status_var = tk.StringVar(value="尚未检查。")
         self.wizard_db_status_label = tk.Label(
             step2, textvariable=self.wizard_db_status_var, bg=theme["card"],
@@ -5187,7 +5196,9 @@ class LauncherApp:
         self.wizard_vault_var = tk.StringVar(value="")
         self._wizard_adv_entry(self.wizard_advanced_frame, 0, "站点名覆盖（可空）", self.wizard_site_var)
         self._wizard_adv_entry(self.wizard_advanced_frame, 1, "输出目录（可空）", self.wizard_out_var, browse=True)
-        self._wizard_adv_entry(self.wizard_advanced_frame, 2, "副本 vault（可空）", self.wizard_vault_var, browse=True)
+        self._wizard_adv_entry(self.wizard_advanced_frame, 2,
+                               "vault 根（副本库可空；主库必填生产 vault）",
+                               self.wizard_vault_var, browse=True)
 
         # 底部导航：让用户知道单步和专家入口在哪
         footer = tk.Frame(outer, bg=theme["bg"])
@@ -6282,6 +6293,8 @@ class LauncherApp:
         """库名一改，旧的“可用”结论立刻作废，避免把 A 库的绿字挂在 B 库上。"""
         if not hasattr(self, "wizard_db_status_label"):
             return
+        # 目标库或主库开关一变，上次的主库确认立即作废（确认只对当次执行有效）。
+        self._wizard_prod_confirmed_for = ""
         try:
             self.wizard_db_status_var.set("尚未检查。")
             self.wizard_db_status_label.config(fg=self.theme["muted"])
@@ -6291,11 +6304,13 @@ class LauncherApp:
     def _wizard_check_db(self):
         """后台检查目标库（SQL 可能慢/超时），回主线程更新状态。"""
         db = str(self.wizard_db_var.get() or "").strip()
+        allow_prod = bool(self.wizard_prod_var.get()) \
+            if hasattr(self, "wizard_prod_var") else False
         self.wizard_db_status_var.set("正在检查 {}…".format(db or "（空库名）"))
         self.wizard_db_status_label.config(fg=self.theme["muted"])
 
         def _work():
-            health = self._wizard_db_health(db)
+            health = self._wizard_db_health(db, allow_prod=allow_prod)
             try:
                 self.root.after(0, lambda: self._wizard_apply_db_health(health))
             except Exception:
@@ -6315,41 +6330,93 @@ class LauncherApp:
         self.wizard_db_status_var.set(health.get("message") or "")
         self.wizard_db_status_label.config(fg=colors.get(state, self.theme["muted"]))
 
-    def _wizard_db_health(self, db):
-        """只读检查目标副本库。state: usable / missing / empty / unknown / invalid。"""
+    def _wizard_db_health(self, db, allow_prod=False):
+        """只读检查目标库。state: usable / missing / empty / unknown / invalid。
+
+        allow_prod：勾选「允许写入主库」后，生产库 MUPLocalDb 也按目标库检查（探测本身
+        仍只读）。真正写入还要过 _wizard_start 的逐次库名确认；主库缺失绝不自动创建。
+        """
         text = str(db or "").strip()
-        if not text or not text.lower().endswith(self.COPY_DB_SUFFIXES):
+        if not text:
             return {
                 "state": "invalid", "exists": None, "identity_count": None,
-                "message": "库名不合法：只允许副本库（以 _verify / _test / _sandbox 结尾）。",
+                "prod": False,
+                "message": "库名不合法：请在第 2 步填写目标库名。",
             }
+        try:
+            import mup_weather_import as mw
+            prod = bool(mw.is_prod_db(text))
+        except Exception:  # noqa: BLE001 —— 判定不可用时按副本库口径处理
+            prod = False
+        if prod:
+            if not allow_prod:
+                return {
+                    "state": "invalid", "exists": None, "identity_count": None,
+                    "prod": True,
+                    "message": "生产库 {} 默认只读。确需对主库执行全链构建（CFD/综合发送"
+                               "依赖主库）时，请勾选下方「允许写入主库」，执行前还会要求"
+                               "输入库名确认。".format(text),
+                }
+        elif not text.lower().endswith(self.COPY_DB_SUFFIXES):
+            return {
+                "state": "invalid", "exists": None, "identity_count": None,
+                "prod": False,
+                "message": "库名不合法：只允许副本库（以 _verify / _test / _sandbox 结尾）；"
+                           "要写生产库 {} 请先勾选「允许写入主库」。".format(self._prod_db_name()),
+            }
+        label = "主库" if prod else "副本库"
         exists = self._copy_db_exists(text)
         if exists is None:
             return {
-                "state": "unknown", "exists": None, "identity_count": None,
+                "state": "unknown", "exists": None, "identity_count": None, "prod": prod,
                 "message": "连不上数据库，无法确认 {} 是否存在。请先点右上角「连接配置」检查数据库连接。".format(text),
             }
         if not exists:
             return {
-                "state": "missing", "exists": False, "identity_count": None,
-                "message": "副本库 {} 不存在；点「开始全链构建」会自动创建一份含现有数据的副本。生产库只读，不会被修改。".format(text),
+                "state": "missing", "exists": False, "identity_count": None, "prod": prod,
+                "message": (
+                    "主库 {} 不存在：不会自动创建主库，请核对库名与连接配置。".format(text)
+                    if prod else
+                    "副本库 {} 不存在；点「开始全链构建」会自动创建一份含现有数据的副本。"
+                    "生产库只读，不会被修改。".format(text)),
             }
         count = self._copy_db_identity_count(text)
         if count is None:
             return {
-                "state": "unknown", "exists": True, "identity_count": None,
-                "message": "副本库 {} 存在，但读不到 MUP 身份行。请确认这是 MUP 库，且当前账号有查询权限。".format(text),
+                "state": "unknown", "exists": True, "identity_count": None, "prod": prod,
+                "message": "{} {} 存在，但读不到 MUP 身份行。请确认这是 MUP 库，且当前账号有查询权限。".format(label, text),
             }
         if count <= 0:
             return {
-                "state": "empty", "exists": True, "identity_count": 0,
-                "message": "副本库 {} 是空结构副本库（缺 MUP 身份行：MUPUserObject 0 条），跑不了全链。\n"
-                           "请换一个库名（推荐），或删掉它后重建为含数据副本。".format(text),
+                "state": "empty", "exists": True, "identity_count": 0, "prod": prod,
+                "message": "{} {} 是空结构库（缺 MUP 身份行：MUPUserObject 0 条），跑不了全链。\n"
+                           "{}".format(label, text,
+                                       "请核对生产库名。" if prod else
+                                       "请换一个库名（推荐），或删掉它后重建为含数据副本。"),
             }
         return {
-            "state": "usable", "exists": True, "identity_count": count,
-            "message": "副本库 {} 可用（已含 MUP 身份行 {} 条）。".format(text, count),
+            "state": "usable", "exists": True, "identity_count": count, "prod": prod,
+            "message": "{} {} 可用（已含 MUP 身份行 {} 条）。{}".format(
+                label, text, count, "⚠ 本次将写入主库。" if prod else ""),
         }
+
+    def _wizard_confirm_prod_write(self, db):
+        """主库写入的逐次确认：必须原样输入库名。返回 True=确认执行。"""
+        typed = simpledialog.askstring(
+            "确认写入主库",
+            "⚠ 目标库 {} 是 MUP 主库（生产库）。\n"
+            "本次全链构建会直接写主库：新建的站点/元素/绘图/CFD/综合都进主库；"
+            "链失败时自动回滚只撤本次运行写入的对象。\n\n"
+            "确认请输入库名 {}（取消=不执行）：".format(db, db),
+            parent=getattr(self, "root", None))
+        if typed is None:
+            return False
+        if str(typed).strip().lower() != str(db).strip().lower():
+            self._datalayer_dlg(
+                "showwarning", "全链构建",
+                "输入的库名与目标库不一致，已取消：没有写任何东西。")
+            return False
+        return True
 
     def _wizard_start(self):
         label = "全链构建"
@@ -6361,8 +6428,22 @@ class LauncherApp:
             return
         db = str(self.wizard_db_var.get() or "").strip()
         if not db:
-            self._datalayer_dlg("showinfo", label, "请在第 2 步填写目标副本库名。")
+            self._datalayer_dlg("showinfo", label, "请在第 2 步填写目标库名。")
             return
+        allow_prod = bool(self.wizard_prod_var.get()) \
+            if hasattr(self, "wizard_prod_var") else False
+        try:
+            import mup_weather_import as mw
+            prod_target = bool(mw.is_prod_db(db))
+        except Exception:  # noqa: BLE001
+            prod_target = False
+        # 主库 apply 前先做逐次确认（dry-run 不写库，只勾选开关即可）；确认早于任何
+        # SQL 探测，用户取消时连只读检查都不发生。
+        if prod_target and allow_prod and not bool(self.wizard_dry_run_var.get()):
+            if not self._wizard_confirm_prod_write(db):
+                self._wizard_set_status("已取消：没有写任何东西。", "muted")
+                return
+            self._wizard_prod_confirmed_for = db
         if getattr(self, "_excel_chain_running", False):
             self._datalayer_dlg(
                 "showinfo", label,
@@ -6372,19 +6453,19 @@ class LauncherApp:
         # SQL 检查放到后台：实例停着时一次检查可能等几十秒，不能冻住窗口
         self._wizard_preparing = True
         self._wizard_set_busy(True)
-        self._wizard_set_status("正在检查目标副本库 {}…".format(db), "info")
+        self._wizard_set_status("正在检查目标库 {}…".format(db), "info")
         self._wizard_set_progress_indeterminate(True)
 
         def _worker():
-            health = self._wizard_db_health(db)
+            health = self._wizard_db_health(db, allow_prod=allow_prod)
             try:
-                self.root.after(0, lambda: self._wizard_after_health(db, health))
+                self.root.after(0, lambda: self._wizard_after_health(db, health, allow_prod))
             except Exception:  # noqa: BLE001 —— 主窗口已关闭
                 pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _wizard_after_health(self, db, health):
+    def _wizard_after_health(self, db, health, allow_prod=False):
         """后台库检查回到主线程后的分流：拒绝 / 建库后起链 / 直接起链。"""
         self._wizard_preparing = False
         self._wizard_set_progress_indeterminate(False)
@@ -6396,6 +6477,15 @@ class LauncherApp:
                                 health.get("message") or "目标库不可用。")
             return
         if state == "missing":
+            if health.get("prod"):
+                # 主库缺失绝不自动创建：复制来源就是它自己，且创建主库超出授权范围。
+                self._wizard_set_busy(False)
+                self._wizard_set_status("主库不存在：未做任何操作。", "danger")
+                self._datalayer_dlg(
+                    "showerror", "全链构建",
+                    "主库 {} 不存在。\n不会自动创建主库；请核对库名与「连接配置」里的"
+                    "服务器/实例。".format(db))
+                return
             message = (
                 "目标副本库 {} 还不存在。\n\n"
                 "程序会从生产库 {} 复制一份“含现有数据”的副本：\n"
@@ -6416,7 +6506,10 @@ class LauncherApp:
                 "showinfo", "全链构建",
                 "已有一条全链构建在运行，请等它结束再开始。")
             return
-        self._wizard_launch_chain(db)
+        if allow_prod:
+            self._wizard_launch_chain(db, allow_prod=True)
+        else:
+            self._wizard_launch_chain(db)
 
     def _wizard_create_then_start(self, db):
         label = "全链构建"
@@ -6447,7 +6540,21 @@ class LauncherApp:
         self._wizard_set_status("副本库已创建，正在开始全链构建…", "info")
         self._wizard_launch_chain(db)
 
-    def _wizard_launch_chain(self, db):
+    def _wizard_launch_chain(self, db, allow_prod=False):
+        try:
+            import mup_weather_import as mw
+            prod_target = bool(mw.is_prod_db(db))
+        except Exception:  # noqa: BLE001
+            prod_target = False
+        allow_prod = bool(allow_prod and prod_target)
+        apply = not bool(self.wizard_dry_run_var.get())
+        if allow_prod and apply and \
+                getattr(self, "_wizard_prod_confirmed_for", "") != db:
+            self._wizard_set_busy(False)
+            self._datalayer_dlg(
+                "showerror", "全链构建",
+                "主库写入未经过本次库名确认，已拒绝启动；请重新点「开始全链构建」。")
+            return
         work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
         project_name = os.path.basename(work_dir.rstrip("\\/")) or "项目"
         site_name = str(self.wizard_site_var.get() or "").strip() or self._wizard_default_site_name(work_dir)
@@ -6460,8 +6567,31 @@ class LauncherApp:
             return
         out_dir = str(self.wizard_out_var.get() or "").strip() or \
             self._excel_chain_default_out_dir(work_dir, stamp)
-        vault_root = str(self.wizard_vault_var.get() or "").strip() or \
-            self._excel_chain_default_vault(out_dir)
+        if allow_prod:
+            # 主库场景：文件必须落在 MUP 实际读取的生产 vault；产物目录下的副本 vault
+            # 是错的（MUP 读不到）。留空时用 MUP_PROD_VAULT_ROOT / 内容启发式解析。
+            vault_root = str(self.wizard_vault_var.get() or "").strip()
+            if not vault_root:
+                try:
+                    import mup_paths
+                    vault_root = str(mup_paths.production_vault_root() or "").strip()
+                except Exception:  # noqa: BLE001
+                    vault_root = ""
+            if not vault_root or not os.path.isdir(vault_root):
+                self._wizard_set_busy(False)
+                self._wizard_set_progress_indeterminate(False)
+                self._wizard_set_status("主库写入缺少可用的生产 vault 路径。", "danger")
+                self._datalayer_dlg(
+                    "showerror", "全链构建",
+                    ("主库写入必须指定 MUP 实际使用的生产 vault（地形/气象文件落点，"
+                     "导出也从这里读 .wrp）。\n\n请展开「高级选项」，在 vault 根里填写"
+                     "生产 vault 路径（内网为服务器上的 MUPSQLFTP 共享），或设置环境变量 "
+                     "MUP_PROD_VAULT_ROOT 后重启总控台。\n\n本次没有写任何东西。")
+                    + ("\n\n当前路径不可访问：{}".format(vault_root) if vault_root else ""))
+                return
+        else:
+            vault_root = str(self.wizard_vault_var.get() or "").strip() or \
+                self._excel_chain_default_vault(out_dir)
         params = {
             "work_dir": work_dir,
             "mode": "build",
@@ -6473,7 +6603,8 @@ class LauncherApp:
             "site_name": site_name if str(self.wizard_site_var.get() or "").strip() else "",
             "synthesis_name": "",
             "skip_synthesis": bool(self.wizard_skip_synthesis_var.get()),
-            "apply": not bool(self.wizard_dry_run_var.get()),
+            "apply": apply,
+            "allow_prod": allow_prod,
         }
         # 项目参数预览里保存的覆盖值（CFD 核数 / 综合并行核数 / 粗糙度源与索引 / 绘图步长）
         params.update(self._wizard_param_overrides(
@@ -6483,6 +6614,7 @@ class LauncherApp:
         self._wizard_last_db = db
         self._wizard_last_site = site_name
         self._wizard_last_apply = bool(params["apply"])
+        self._wizard_last_allow_prod = bool(params.get("allow_prod"))
         self._wizard_last_skip_synthesis = bool(params.get("skip_synthesis"))
         self._wizard_last_blocker = ""
         self._wizard_done_steps = 0
@@ -6492,7 +6624,12 @@ class LauncherApp:
         self.wizard_progress.config(maximum=len(self.WIZARD_STAGES), value=0)
         # 链在后台跑，报告要等结束才有：先转圈表示“在干活”，结束再按 13 行落定
         self._wizard_set_progress_indeterminate(True)
-        mode_text = "试运行（不写库）" if not params["apply"] else "写入副本库"
+        if not params["apply"]:
+            mode_text = "试运行（不写库）"
+        elif params.get("allow_prod"):
+            mode_text = "写入主库（危险）"
+        else:
+            mode_text = "写入副本库"
         self._wizard_set_status(
             "正在生成工作簿并{}：{}\n站点：{}".format(mode_text, db, site_name), "info")
         started = self._excel_chain_start(
@@ -6708,6 +6845,7 @@ class LauncherApp:
         db_var = getattr(self, "wizard_db_var", None)
         db = str(getattr(self, "_wizard_last_db", "") or "").strip() or \
             (str(db_var.get() or "").strip() if db_var is not None else "")
+        prod = bool(getattr(self, "_wizard_last_allow_prod", False))
         work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
         project_name = os.path.basename(work_dir.rstrip("\\/")) or "项目"
         site_var = getattr(self, "wizard_site_var", None)
@@ -6725,18 +6863,22 @@ class LauncherApp:
         if code == 0:
             if dry_run:
                 lines = [
-                    "试运行完成：本次只生成并校验了工作簿，没有写副本库，MUP 里看不到新站点。",
+                    "试运行完成：本次只生成并校验了工作簿，没有写目标库，MUP 里看不到新站点。",
                     "确认没问题后，取消勾选「试运行」再点一次「开始全链构建」才会真正写入。",
                 ]
             else:
                 if wrote_db:
-                    lines = ["全链构建完成：已写入副本库 {}。".format(db or "（目标库）")]
+                    lines = ["全链构建完成：已写入{} {}。".format(
+                        "主库" if prod else "副本库", db or "（目标库）")]
                 else:
                     lines = ["全链构建完成：本次没有写数据库（工作簿里只有离线导出页或为空）。"]
                 if site_ok:
                     lines.append(
-                        "站点「{}」已写入副本库。把 MUP 切到该库并重开后，"
-                        "在站点列表/站点编辑器里能看到它。".format(site))
+                        ("站点「{}」已写入主库。MUP 连接的就是这个库，重开后"
+                         "在站点列表/站点编辑器里能看到它。".format(site))
+                        if prod else
+                        ("站点「{}」已写入副本库。把 MUP 切到该库并重开后，"
+                         "在站点列表/站点编辑器里能看到它。".format(site)))
                 else:
                     lines.append(
                         "本次没有执行站点写入（工作簿里没有站点页或该页为空），"
@@ -6746,8 +6888,11 @@ class LauncherApp:
                 details = []
                 if "element" in ok_rows:
                     details.append(
-                        "· 元素：{} 个 —— 写入副本库；MUP 切到该库后可在站点编辑器看到".format(
-                            ok_rows["element"]))
+                        "· 元素：{} 个 —— 写入{}；{}".format(
+                            ok_rows["element"],
+                            "主库" if prod else "副本库",
+                            "重开后可在站点编辑器看到" if prod
+                            else "MUP 切到该库后可在站点编辑器看到"))
                 if "cfd" in ok_rows:
                     details.append("· CFD 对象：{} 个 —— 还没有提交计算".format(
                         ok_rows["cfd"]))
@@ -6807,9 +6952,9 @@ class LauncherApp:
         summary = (report or {}).get("rollback_summary")
         if not dry_run and isinstance(summary, dict) and summary:
             if summary.get("ok"):
-                lines.append("本次已写入的内容已自动回滚，副本库回到开始前的状态。")
+                lines.append("本次已写入的内容已自动回滚，目标库回到开始前的状态。")
             else:
-                lines.append("自动回滚没有完全成功，需要人工检查副本库；详见运行日志。")
+                lines.append("自动回滚没有完全成功，需要人工检查目标库；详见运行日志。")
         lines.append("修好上面的问题后，可以直接再点一次「开始全链构建」；"
                      "也可以点「到分步执行修复」只补失败的那个环节。")
         return "\n".join(lines)
@@ -12006,8 +12151,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             if not self._excel_chain_copy_db_ok(db):
                 self._datalayer_dlg(
                     "showerror", label,
-                    "拒绝写入 {}：只允许副本库（*_verify/_test/_sandbox）。\n"
-                    "总控台不支持写生产库。".format(db or "(空)"))
+                    "拒绝写入 {}：本对话框只支持副本库（*_verify/_test/_sandbox）。\n"
+                    "确需写主库请用「🚀 全链构建」向导：勾选「允许写入主库」并逐次"
+                    "输入库名确认。".format(db or "(空)"))
                 return
             if mode_var.get() == "build":
                 if not os.path.isfile(template_var.get().strip()):
@@ -12061,9 +12207,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._excel_chain_last_report = None
         self._excel_chain_first_failure = ""
         self._append_log(
-            "{}开始：mode={} db={} apply={} 工作簿={}".format(
+            "{}开始：mode={} db={} apply={} allow_prod={} 工作簿={}".format(
                 label, params.get("mode"), params.get("db"),
-                bool(params.get("apply")), params.get("xlsx")),
+                bool(params.get("apply")), bool(params.get("allow_prod")),
+                params.get("xlsx")),
             tag="system")
         self._simple_set_status_safe("全链构建执行中…", "running")
         pending = []
@@ -12174,20 +12321,30 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         out_dir = _Path(params["out_dir"])
         manifest = out_dir / "excel_build_manifest.json"
+        allow_prod = bool(params.get("allow_prod"))
         # 副本 vault：apply 时 terrain(tif) 与 weather(mast-txt) 必填，且不得指向生产
         # vault（写者 fail-closed）。给不出就不传，让写者按自己的口径报错，不伪造路径。
+        # 主库场景：vault 必须是已存在的生产 vault——不自动 mkdir（打错路径时创建空目录
+        # 只会让人误以为配置成功，文件却仍然进不了 MUP 的读取面）。
         vault_root = params.get("vault_root") or ""
         if vault_root:
-            try:
-                _Path(vault_root).mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                log("[FAIL] 副本 vault 目录不可用：{}（{}）".format(vault_root, exc), "error")
-                self._excel_chain_last_report = {}
-                return 2, str(manifest)
+            if allow_prod:
+                if not _Path(vault_root).is_dir():
+                    log("[FAIL] 主库写入的 vault 根不存在：{}（不会自动创建）".format(
+                        vault_root), "error")
+                    self._excel_chain_last_report = {}
+                    return 2, str(manifest)
+            else:
+                try:
+                    _Path(vault_root).mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    log("[FAIL] 副本 vault 目录不可用：{}（{}）".format(vault_root, exc), "error")
+                    self._excel_chain_last_report = {}
+                    return 2, str(manifest)
         try:
             report = mup_excel_build.run_chain(
                 xlsx, params["db"], bool(params.get("apply")), out_dir,
-                vault_root=vault_root or None)
+                vault_root=vault_root or None, allow_prod=allow_prod)
         except mup_excel_build.BuildError as exc:
             log("[FAIL] 输入/校验失败：{}".format(exc), "error")
             self._excel_chain_last_report = {}

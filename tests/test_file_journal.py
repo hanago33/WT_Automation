@@ -1135,7 +1135,9 @@ class TestExcelChainAutoRollback(unittest.TestCase):
         written = Path(weather_journal["journal"]).parent / "written.json"
         self.assertFalse(written.exists(), "失败步骤本次写的文件必须按 journal 撤掉")
 
-    def test_auto_rollback_refuses_prod_db(self):
+    def test_prod_db_refused_before_any_write_and_never_rolls_back(self):
+        """主库缺省硬拒（含自动回滚）：接口不起、SQL 不发。显式授权路径见
+        tests/test_excel_build_prod.py::test_prod_failure_auto_rolls_back_under_same_authorization。"""
         book = _write_chain_book({"site": [_SAMPLE_SITE],
                                   "weather": [_SAMPLE_WEATHER]})
         calls = []
@@ -1144,11 +1146,11 @@ class TestExcelChainAutoRollback(unittest.TestCase):
             out_dir=Path(tempfile.mkdtemp()), query_rows=_chain_rows,
             runner=_chain_runner(calls, fail_sheet="weather"),
             sql_runner=lambda db, sql: (_ for _ in ()).throw(
-                AssertionError("生产库不得自动回滚")))
+                AssertionError("生产库默认拒绝时不得发任何 SQL")))
         self.assertFalse(report["ok"])
-        summary = report["rollback_summary"]
-        self.assertFalse(summary["ok"])
-        self.assertIn("生产库", "；".join(summary["errors"]))
+        self.assertEqual(report["failure_stage"], "input")
+        self.assertIn("--danger-write-prod", report["stopped"])
+        self.assertEqual(calls, [], "默认拒绝却执行了接口")
 
 
 # --- P1-6：空 rollback.sql / 纯文件段 ---------------------------------------

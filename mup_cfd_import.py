@@ -1716,16 +1716,18 @@ def _verify(db: str, plan: CfdPlan) -> mw.ImportResult:
                                  "asserted_form_keys": sorted(plan.expected_pairs)})
 
 
-def apply_plan(db: str, plan: CfdPlan) -> mw.ImportResult:
+def apply_plan(db: str, plan: CfdPlan,
+               allow_prod: bool = False) -> mw.ImportResult:
     """写库 + 写后校验；校验失败立刻执行 rollback.sql 并把回滚结果写进负载（P2-C）。
 
     与 mup_synthesis_import 的 S-P2-5 / mup_element_import 的 E-P2-2 同范式。以前这里直接
     `return _verify(db, plan)`：事务内失败确实整批回滚，但「已提交又与计划漂移」的校验失败
     只会留下残留行，rollback.sql 落盘却没人执行（实测 3→4 行，负载里没有 rollback 字段）。
     """
-    if mw.is_prod_db(db):
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "拒绝写生产库 " + db + "；请用副本库")
-    if not mw.apply_ok(db):
+    if mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "拒绝写生产库 " + db + "；请用副本库，或显式 --danger-write-prod")
+    if not mw.is_prod_db(db) and not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "目标库不在允许列表: " + db)
     ok, out, err = mw._run_sql(db, plan.sql, timeout=180)
     if not ok:
@@ -1748,8 +1750,12 @@ def apply_plan(db: str, plan: CfdPlan) -> mw.ImportResult:
 
 
 def run(spec: CfdSpec, db: str, apply: bool = False,
-        out_dir: Optional[Path] = None) -> mw.ImportResult:
-    if apply and (mw.is_prod_db(db) or not mw.apply_ok(db)):
+        out_dir: Optional[Path] = None,
+        allow_prod: bool = False) -> mw.ImportResult:
+    if apply and mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "拒绝写目标库 " + db + "（生产库；需显式 --danger-write-prod）")
+    if apply and not mw.is_prod_db(db) and not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "拒绝写目标库: " + db)
     planned = build_plan(spec, db, out_dir=out_dir)
     if not planned.ok:
@@ -1773,7 +1779,7 @@ def run(spec: CfdSpec, db: str, apply: bool = False,
                                data={"plan": plan.to_dict(), "out_dir": str(work),
                                      "work_dir": str(work), "blob": str(work / "cfd_params.bin"),
                                      "rollback": str(work / "rollback.sql")})
-    applied = apply_plan(db, plan)
+    applied = apply_plan(db, plan, allow_prod=allow_prod)
     if not applied.ok:
         return mw.ImportResult(False, applied.code, applied.message,
                                data={"plan": plan.to_dict(), "out_dir": str(work),
@@ -1843,6 +1849,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-no-element", action="store_true")
     p.add_argument("--db", required=True)
     p.add_argument("--apply", action="store_true")
+    p.add_argument("--danger-write-prod", action="store_true",
+                   help="允许写生产库 MUPLocalDb（需人工授权）")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true")
     return p
@@ -1915,7 +1923,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         require_environment=not args.allow_missing_environment,
         require_element=not args.allow_no_element)
     result = run(spec, args.db, apply=args.apply,
-                 out_dir=Path(args.out_dir) if args.out_dir else None)
+                 out_dir=Path(args.out_dir) if args.out_dir else None,
+                 allow_prod=args.danger_write_prod)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     else:

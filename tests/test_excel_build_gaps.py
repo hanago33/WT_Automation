@@ -1129,8 +1129,8 @@ class TestInterruptRecovery(unittest.TestCase):
             }
             rollback_calls = []
 
-            def fake_rollback(manifest_path, db=None):
-                rollback_calls.append((Path(manifest_path), db))
+            def fake_rollback(manifest_path, db=None, allow_prod=False):
+                rollback_calls.append((Path(manifest_path), db, allow_prod))
                 return {"ok": True, "mode": "rollback", "segments": [],
                         "errors": [], "gaps": [], "stopped": None}
 

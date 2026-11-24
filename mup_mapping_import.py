@@ -507,10 +507,12 @@ def _check_row(plan: MappingPlan, r: list) -> mw.ImportResult:
                            data={"checks": checks, "element_id": plan.element_id})
 
 
-def apply_plan(db: str, plan: MappingPlan) -> mw.ImportResult:
-    if mw.is_prod_db(db):
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "拒绝写生产库 " + db + "；请用副本库")
-    if not mw.apply_ok(db):
+def apply_plan(db: str, plan: MappingPlan,
+               allow_prod: bool = False) -> mw.ImportResult:
+    if mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "拒绝写生产库 " + db + "；请用副本库，或显式 --danger-write-prod")
+    if not mw.is_prod_db(db) and not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "目标库不在允许列表: " + db)
     ok, out, err = mw._run_sql(db, plan.sql)
     if not ok:
@@ -535,8 +537,12 @@ def apply_plan(db: str, plan: MappingPlan) -> mw.ImportResult:
 
 
 def run(spec: MappingSpec, db: str, apply: bool = False, link_configuration: bool = True,
-        out_dir: Optional[Path] = None) -> mw.ImportResult:
-    if apply and (mw.is_prod_db(db) or not mw.apply_ok(db)):
+        out_dir: Optional[Path] = None,
+        allow_prod: bool = False) -> mw.ImportResult:
+    if apply and mw.is_prod_db(db) and not allow_prod:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "拒绝写目标库 " + db + "（生产库；需显式 --danger-write-prod）")
+    if apply and not mw.is_prod_db(db) and not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "拒绝写目标库: " + db)
     work = Path(out_dir or (Path(tempfile.gettempdir()) / "mup_mapping_import"))
     work.mkdir(parents=True, exist_ok=True)
@@ -552,7 +558,7 @@ def run(spec: MappingSpec, db: str, apply: bool = False, link_configuration: boo
         return mw.ImportResult(True, mw.ImportCode.OK, "dry-run 完成（未写库）",
                                data={"plan": plan.to_dict(), "out_dir": str(work),
                                      "rollback": str(work / "rollback.sql")})
-    applied = apply_plan(db, plan)
+    applied = apply_plan(db, plan, allow_prod=allow_prod)
     if not applied.ok:
         return mw.ImportResult(False, applied.code, applied.message,
                                data={"plan": plan.to_dict(), "out_dir": str(work),
@@ -587,6 +593,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="跳过「站点须有 0-9000 m 测风/风机元素」的 GUI 前置门")
     p.add_argument("--db", required=True)
     p.add_argument("--apply", action="store_true")
+    p.add_argument("--danger-write-prod", action="store_true",
+                   help="允许写生产库 MUPLocalDb（需人工授权）")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true")
     return p
@@ -624,7 +632,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if warning:
         print("[WARN] " + warning)
     result = run(spec, args.db, apply=args.apply, link_configuration=not args.no_link,
-                 out_dir=Path(args.out_dir) if args.out_dir else None)
+                 out_dir=Path(args.out_dir) if args.out_dir else None,
+                 allow_prod=args.danger_write_prod)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     else:
