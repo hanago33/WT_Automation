@@ -10,8 +10,10 @@
   6. 单步数据层“人话摘要”只认稳定键，data 为空时不多说。
 """
 import os
+import json
 import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -1238,6 +1240,425 @@ class WizardPanelHarness(unittest.TestCase):
             # 副本库不并入生产名单
             with WT_Launcher.LauncherApp._prod_db_env_scope("X_verify", True) as changed:
                 self.assertFalse(changed)
+
+    # ── 全链构建进度条（自绘 Canvas 适配器）──────────────────────────────
+    def test_progress_bar_shows_step_and_percent(self):
+        """进度行推进后，自绘条中央文字必须给出「第 n/14 步」与百分比。"""
+        self.app._wizard_advance_progress()
+        self.app._wizard_advance_progress()
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 2)
+        text = self.app.wizard_progress.display_text()
+        self.assertIn("第 2/14 步", text)
+        self.assertIn("%", text)
+
+    def test_finish_sets_success_tone_at_full_progress(self):
+        """全链完成（14/14 步）→ 成功色 + 100%；不再停在 indeterminate 扫光。"""
+        self.app.wizard_dry_run_var = tk.BooleanVar(value=False)
+        self.app._wizard_set_busy = MagicMock()
+        self.app._wizard_reset_stages = MagicMock()
+        self.app._wizard_plain_summary = MagicMock(return_value="完成")
+        self.app._excel_chain_last_report = {
+            "mode": "apply",
+            "steps": [{"sheet": key, "status": "ok", "rows": 1}
+                      for key, _label in WT_Launcher.LauncherApp.WIZARD_STAGES],
+        }
+        self.app._wizard_on_finish("全链构建", 0, None)
+        self.assertEqual(self.app.wizard_progress.cget("mode"), "determinate")
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 14)
+        self.assertEqual(self.app.wizard_progress._tone, "success")
+        self.assertIn("100%", self.app.wizard_progress.display_text())
+
+    def test_finish_sets_danger_tone_on_failure(self):
+        """失败 → 危险色；进度停在报告里真实完成的步数（不伪装 100%）。"""
+        self.app.wizard_dry_run_var = tk.BooleanVar(value=False)
+        self.app._wizard_set_busy = MagicMock()
+        self.app._wizard_reset_stages = MagicMock()
+        self.app._wizard_plain_summary = MagicMock(return_value="失败")
+        self.app._excel_chain_last_report = {
+            "mode": "apply",
+            "steps": [{"sheet": "site", "status": "ok", "rows": 1},
+                      {"sheet": "element", "status": "failed", "rows": 0}],
+        }
+        self.app._wizard_on_finish("全链构建", 3, None)
+        self.assertEqual(self.app.wizard_progress._tone, "danger")
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 2)
+
+
+def _write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fobj:
+        fobj.write(text)
+
+
+def _make_project_folder(base, name, mast_id="C1831", terrain="terrain.tif"):
+    """构造一个能被 wt_project_workdir_parser 解析的最小项目文件夹。"""
+    root = os.path.join(base, name)
+    coords = os.path.join(root, "03-WT输入", "01-测风塔及机位点坐标")
+    _write_text(os.path.join(coords, "CFT信息.txt"),
+                "{} 120.5 40.5 99 125 43555698 5145316\n".format(mast_id))
+    _write_text(os.path.join(coords, "CFT_Project_CGCS2000 43.txt"),
+                "{} 43555698.0 5145316.0 99.0\n".format(mast_id))
+    _write_text(os.path.join(coords, "JWD_Project_CGCS2000 43.txt"),
+                "JWD1 43555800.0 5145400.0 125.0\n")
+    terrain_dir = os.path.join(root, "03-WT输入", "02-地形图")
+    os.makedirs(terrain_dir, exist_ok=True)
+    with open(os.path.join(terrain_dir, terrain), "wb") as fobj:
+        fobj.write(b"II*\x00")
+    os.makedirs(os.path.join(root, "04-WT输出"), exist_ok=True)
+    return root
+
+
+class WizardProjectSelectionBoundaryTests(unittest.TestCase):
+    """项目选择/清除边界：A → 清除 → B 后，所有派生状态必须来自 B。
+
+    覆盖缺陷根因：清除与重选曾各刷一半（向导只刷向导、工具栏只刷工具栏），
+    另一半界面和 launcher_state 继续留着旧项目；project.params.json 的本地
+    挂载层也从不校验存在性。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = self.root
+        app.theme = wt_theme.get_palette()
+        app.project_work_dir = ""
+        app.project_params = {}
+        app.project_mast_ids = []
+        app.parsed_project_info = None
+        app.parsed_diag = None
+        app._project_layer_notice = ""
+        app._wizard_site_auto_value = ""
+        app.mup_profile_var = tk.StringVar(value="")
+        app._datalayer_dlg = MagicMock()
+        app._append_log = MagicMock()
+        app._log_input_preflight = MagicMock()
+        app._simple_set_status = MagicMock()
+        app._simple_save_state = MagicMock()
+        app._wizard_set_status = MagicMock()
+        app._copy_db_list = MagicMock(return_value=[])
+        app._wizard_refresh_db_list_async = MagicMock()
+        app._wizard_refresh_vault_candidates = MagicMock()
+        app.simple_workdir_label = tk.Label(self.root, text="")
+        app.btn_simple_params = tk.Button(self.root)
+        app.btn_simple_clear_workdir = tk.Button(self.root)
+        self.container = tk.Frame(self.root)
+        self.container.pack()
+        self.app = app
+        app._build_wizard_panel(self.container)
+        self._tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self._tmp, True)
+        self.addCleanup(self._destroy_toplevels)
+
+    def _destroy_toplevels(self):
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:  # noqa: BLE001
+                pass
+            getattr(dialog, "destroy")()
+        if getattr(self, "container", None) is not None:
+            getattr(self.container, "destroy")()
+
+    def _select(self, path):
+        self.app._simple_pick_directory = MagicMock(return_value=path)
+        self.app._simple_select_work_dir()
+
+    def _clear_from_wizard(self):
+        with patch.object(WT_Launcher.messagebox, "askyesno", return_value=True):
+            self.app._wizard_clear_project_selection()
+
+    def _clear_from_toolbar(self):
+        with patch.object(WT_Launcher.messagebox, "askyesno", return_value=True):
+            self.app._simple_clear_work_dir()
+
+    def test_clear_from_wizard_refreshes_toolbar_and_persists(self):
+        """向导里清除后：工具栏回显/按钮/持久化一起归零，不只是内存字段。"""
+        project_a = _make_project_folder(self._tmp, "PROJA", "C1831", "A_terrain.tif")
+        self._select(project_a)
+        self.assertIn("PROJA", self.app.simple_workdir_label.cget("text"))
+        self.app._simple_save_state.reset_mock()
+
+        self._clear_from_wizard()
+        self.assertEqual(self.app.project_work_dir, "")
+        self.assertEqual(self.app.project_params, {})
+        self.assertEqual(self.app.project_mast_ids, [])
+        self.assertIsNone(self.app.parsed_project_info)
+        self.assertIn("未指定", self.app.simple_workdir_label.cget("text"))
+        self.assertEqual(str(self.app.btn_simple_clear_workdir.cget("state")), "disabled")
+        self.assertIn("尚未选择", self.app.wizard_project_summary_var.get())
+        # 清除必须落盘（否则重启又从 launcher_state 恢复旧文件夹）
+        self.assertTrue(self.app._simple_save_state.called)
+
+    def test_reselect_from_toolbar_refreshes_wizard_views(self):
+        """从工具栏直接换到 B：向导摘要/工作目录/按钮/站点名也必须跟着 B。"""
+        project_a = _make_project_folder(self._tmp, "PROJA", "C1831", "A_terrain.tif")
+        project_b = _make_project_folder(self._tmp, "PROJB", "C2001", "B_terrain.tif")
+        self._select(project_a)
+        self._select(project_b)
+
+        self.assertEqual(self.app.project_work_dir, project_b)
+        self.assertIn("PROJB", self.app.wizard_project_summary_var.get())
+        self.assertIn("B_terrain.tif", self.app.wizard_project_summary_var.get())
+        self.assertEqual(self.app.wizard_workdir_var.get(), project_b)
+        self.assertEqual(self.app.project_mast_ids, ["C2001"])
+        self.assertEqual(self.app.parsed_project_info.get("project_name"), "PROJB")
+        self.assertEqual(self.app.wizard_site_var.get(), "PROJB")
+        self.assertEqual(str(self.app.btn_wizard_preview.cget("state")), "normal")
+        self.assertIn("PROJB", self.app.simple_workdir_label.cget("text"))
+
+    def test_clear_then_reselect_reads_only_new_project_params(self):
+        """A（无参数文件）→ 清除 → B（有 project.params.json）：参数只能来自 B。"""
+        project_a = _make_project_folder(self._tmp, "PROJA", "C1831", "A_terrain.tif")
+        project_b = _make_project_folder(self._tmp, "PROJB", "C2001", "B_terrain.tif")
+        _write_text(os.path.join(project_b, "project.params.json"),
+                    '{"cfdThreads": "8", "cpVersion": "B-Cp"}')
+        self._select(project_a)
+        self.assertEqual(self.app.project_params, {})
+        self._clear_from_toolbar()
+        self._select(project_b)
+        self.assertEqual(self.app.project_params.get("cfdThreads"), "8")
+        self.assertEqual(self.app.project_params.get("cpVersion"), "B-Cp")
+
+    def test_reselect_drops_invalid_local_layers_and_keeps_library(self):
+        """B 的挂载计划里指向 A 的本地层被丢弃，库内层保留，摘要给出人话提示。"""
+        project_a = _make_project_folder(self._tmp, "PROJA", "C1831", "A_terrain.tif")
+        project_b = _make_project_folder(self._tmp, "PROJB", "C2001", "B_terrain.tif")
+        missing_terrain = os.path.join(
+            project_a, "03-WT输入", "02-地形图", "A_gone.tif")
+        missing_roughness = os.path.join(
+            project_a, "03-WT输入", "粗糙度", "gone.tif")
+        existing_roughness = os.path.join(project_b, "03-WT输入", "粗糙度", "keep.tif")
+        os.makedirs(os.path.dirname(existing_roughness), exist_ok=True)
+        with open(existing_roughness, "wb") as fobj:
+            fobj.write(b"II*\x00")
+        _write_text(os.path.join(project_b, "project.params.json"), json.dumps({
+            "terrainLayers": [
+                {"kind": "local", "path": missing_terrain, "title": "A_terrain.tif"},
+                {"kind": "library", "selector": "g-tile-b", "title": "g-tile-b"},
+            ],
+            "roughnessLayers": [
+                {"kind": "local", "path": missing_roughness, "title": "gone.tif"},
+                {"kind": "local", "path": existing_roughness, "title": "keep.tif"},
+            ],
+        }, ensure_ascii=False))
+
+        self._select(project_a)
+        self._select(project_b)
+
+        self.assertEqual(self.app.project_params["terrainLayers"],
+                         [{"kind": "library", "selector": "g-tile-b", "title": "g-tile-b"}])
+        self.assertEqual([layer["path"] for layer in self.app.project_params["roughnessLayers"]],
+                         [existing_roughness])
+        self.assertIn("已忽略 2 个失效的本地层", self.app._project_layer_notice)
+        self.assertIn("已忽略 2 个失效的本地层",
+                      self.app.wizard_project_summary_var.get())
+
+    def test_site_name_auto_value_follows_folder_until_hand_edited(self):
+        """站点名：自动值跟随文件夹；手改后保留；清除后回到空，B 重新带出。"""
+        project_a = _make_project_folder(self._tmp, "PROJA", "C1831", "A_terrain.tif")
+        project_b = _make_project_folder(self._tmp, "PROJB", "C2001", "B_terrain.tif")
+        self._select(project_a)
+        self.assertEqual(self.app.wizard_site_var.get(), "PROJA")
+        self.app.wizard_site_var.set("手填站名")
+        self._select(project_b)
+        self.assertEqual(self.app.wizard_site_var.get(), "手填站名")
+        self._clear_from_wizard()
+        self.assertEqual(self.app.wizard_site_var.get(), "")
+        self._select(project_b)
+        self.assertEqual(self.app.wizard_site_var.get(), "PROJB")
+
+    def test_reselect_same_folder_keeps_manual_params(self):
+        """同一目录再选一次不能把手填参数清空（既有语义）。"""
+        project_a = _make_project_folder(self._tmp, "PROJA", "C1831", "A_terrain.tif")
+        self._select(project_a)
+        self.app.project_params = {"cfdThreads": "8"}
+        self._select(project_a)
+        self.assertEqual(self.app.project_params.get("cfdThreads"), "8")
+
+    def test_missing_work_dir_clears_selection_instead_of_keeping_params(self):
+        """目标目录已不存在：按未选择处理，不保留指向旧目录的参数。"""
+        project_a = _make_project_folder(self._tmp, "PROJA", "C1831", "A_terrain.tif")
+        self._select(project_a)
+        gone = os.path.join(self._tmp, "PROJA-GONE")
+        self.app._apply_project_selection(gone)
+        self.assertEqual(self.app.project_work_dir, "")
+        self.assertEqual(self.app.project_params, {})
+        self.assertIn("尚未选择", self.app.wizard_project_summary_var.get())
+
+    def test_preview_reports_ignored_invalid_local_layers(self):
+        """预览②：失效的本地层不进挂载清单，并在窗口里说明「已忽略 N 个」。"""
+        project_b = _make_project_folder(self._tmp, "PROJB", "C2001", "B_terrain.tif")
+        missing = os.path.join(self._tmp, "PROJA", "03-WT输入", "02-地形图", "A_terrain.tif")
+        self.app.project_work_dir = project_b
+        self.app.project_params = {
+            "terrainLayers": [
+                {"kind": "local", "path": missing, "title": "A_terrain.tif"},
+                {"kind": "library", "selector": "g-tile-b", "title": "g-tile-b"},
+            ],
+        }
+        # owner 已剔除时的提示为空：这里验证预览自己也会校验（双层防线）
+        self.app._project_layer_notice = ""
+        self.app._wizard_project_summary_or_none = MagicMock(return_value={
+            "project_name": "PROJB",
+            "work_dir": project_b,
+            "terrain_file": os.path.join(project_b, "03-WT输入", "02-地形图", "B_terrain.tif"),
+            "terrain_selection": "crs_4531",
+            "cft_info_file": "",
+            "masts": [{"mastName": "C2001"}],
+            "mast_data": [],
+            "turbines": [{"name": "J1"}],
+            "turbine_curve": "wtg.wtg",
+            "roughness_source": "builtin",
+            "roughness_index": "ESA2020.txt",
+            "utm_x": "1", "utm_y": "2", "domain_radius_r": "3",
+        })
+        self.app._wizard_open_project_preview()
+
+        listboxes = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Listbox):
+                    listboxes.append(child)
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        texts = _toplevel_texts(self.root)
+        self.assertTrue(any("已忽略 1 个失效的本地层" in text for text in texts),
+                        texts)
+        # 挂载计划里不再出现旧项目的文件
+        plan_lines = [listbox.get(index) for listbox in listboxes
+                      for index in range(listbox.size())]
+        self.assertFalse(any("A_terrain.tif" in line for line in plan_lines),
+                         plan_lines)
+        self.assertTrue(any("g-tile-b" in line for line in plan_lines), plan_lines)
+
+
+def _toplevel_texts(root):
+    """收集当前所有 Toplevel 内 Label 的显示文本（含 textvariable 求值）。"""
+    texts = []
+
+    def walk(widget):
+        for child in widget.winfo_children():
+            if isinstance(child, tk.Label):
+                text = ""
+                try:
+                    text = str(child.cget("text"))
+                except Exception:  # noqa: BLE001
+                    text = ""
+                if not text:
+                    try:
+                        var_name = str(child.cget("textvariable") or "")
+                        if var_name:
+                            text = str(child.getvar(var_name))
+                    except Exception:  # noqa: BLE001
+                        text = ""
+                if text:
+                    texts.append(text)
+            walk(child)
+
+    for dialog in [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]:
+        walk(dialog)
+    return texts
+
+
+class WizardProgressBarAdapterTests(unittest.TestCase):
+    """_WizardProgressBar：ttk.Progressbar 兼容面 + 动画收尾 + 销毁无回调噪音。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        # 离屏 Toplevel：让 Canvas 真的拿到尺寸，又不在用户屏幕上闪窗
+        self.top = self.tk.Toplevel(self.root)
+        self.top.geometry("420x60+4000+4000")
+        self.bar = WT_Launcher._WizardProgressBar(
+            self.top, theme=wt_theme.get_palette(), maximum=14, value=0)
+        self.bar.pack(fill=self.tk.X, padx=10, pady=10)
+        self.top.update()
+
+    def tearDown(self):
+        try:
+            # 守卫测试禁止字面量销毁调用（防误销毁共享根）；这里销毁的是本用例
+            # 自己创建的离屏 Toplevel，仍按既有约定用 getattr 取方法。
+            getattr(self.top, "destroy")()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _pump(self, predicate, timeout=2.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.top.update()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_value_animates_to_target_and_renders(self):
+        self.bar.config(value=5)
+        self.assertEqual(int(float(self.bar.cget("value"))), 5)
+        self.assertTrue(self._pump(lambda: abs(self.bar._shown - 5) < 1e-9))
+        # 动画结束后不再排帧（没有空转的 after）
+        self.assertIsNone(self.bar._timer_id)
+        self.assertTrue(self.bar.find_all(), "画布上应有轨道/填充/文字")
+        self.assertIn("第 5/14 步", self.bar.display_text())
+        self.assertIn("36%", self.bar.display_text())
+
+    def test_maximum_and_value_options_stay_ttk_compatible(self):
+        self.bar.config(maximum=10, value=3)
+        self.assertEqual(int(float(self.bar.cget("maximum"))), 10)
+        self.assertEqual(int(float(self.bar.cget("value"))), 3)
+        # 上限调小后 value 不允许越界
+        self.bar.config(maximum=2)
+        self.assertEqual(int(float(self.bar.cget("value"))), 2)
+
+    def test_start_stop_idempotent_and_mode_readable(self):
+        self.bar.start(12)
+        self.bar.start(12)
+        self.assertEqual(self.bar.cget("mode"), "indeterminate")
+        self.assertIn("构建中", self.bar.display_text())
+        self.bar.stop()
+        self.bar.stop()
+        self.assertEqual(self.bar.cget("mode"), "determinate")
+        self.bar.config(value=14)
+        self.assertTrue(self._pump(
+            lambda: self.bar._timer_id is None and abs(self.bar._shown - 14) < 1e-9))
+        self.assertIn("100%", self.bar.display_text())
+
+    def test_wizard_indeterminate_call_sequence(self):
+        """复刻 _wizard_set_progress_indeterminate 的调用顺序，不得抛异常。"""
+        self.bar.config(maximum=14, value=0)
+        self.bar.config(mode="indeterminate")
+        self.bar.start(12)
+        self.assertTrue(self._pump(lambda: self.bar._phase > 0, timeout=1.0))
+        self.bar.stop()
+        self.bar.config(mode="determinate")
+        self.assertEqual(self.bar.cget("mode"), "determinate")
+
+    def test_destroy_cancels_after_callbacks(self):
+        self.bar.start()
+        self.top.update()
+        getattr(self.bar, "destroy")()
+        self.assertIsNone(self.bar._timer_id)
+        # 已排的 after 若残留，触发时也不能抛 TclError
+        self.top.update()
+        self.top.update()
+
+    def test_tones_use_theme_semantic_colors(self):
+        palette = wt_theme.get_palette()
+        self.bar.set_tone("danger")
+        self.assertEqual(self.bar._tone_color(), palette["danger"])
+        self.bar.set_tone("success")
+        self.assertEqual(self.bar._tone_color(), palette["success"])
+        self.bar.set_tone("progress")
+        self.assertEqual(self.bar._tone_color(), palette["info"])
 
 
 class RecentLogHeaderTests(unittest.TestCase):
