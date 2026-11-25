@@ -118,6 +118,11 @@ def _config_elements():
     ]
 
 
+def _vhex(text):
+    """曲线 Version 的 hex 通道（与 mup_turbine_import._version_hex_expr 同形）。"""
+    return str(text).encode("utf-16-le").hex().upper()
+
+
 def _key_rows():
     rows = []
     for el, keys in (("EL-W1", TURBINE_KEYS), ("EL-W2", TURBINE2_KEYS),
@@ -194,7 +199,12 @@ class FakeSeedDb:
             ("SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=", [["1"]]),
             ("SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=", [["1"]]),
             ("SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id=", [["1"]]),
-            ("SELECT Name, Id FROM dbo.WTTypeVersion", [["Cp0.429", "VER-CP0429"]]),
+            ("SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion",
+             [["Cp0.429", "VER-CP0429", "0"]]),
+            # 曲线侧版本事实（owner = mup_turbine_import.curve_version_counts）：
+            # 默认只有一套 Cp0.429；需要多版本的负例在 overrides 里给多行。
+            ("FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=",
+             [[_vhex("Cp0.429"), "1"]]),
             ("OR a.SynthesisNumber=", [["0"]]),
             ("WRAAnalysisLargeParkParameters_DMean",
              [["WRAAnalysisLargeParkParameters_HMean", "100"],
@@ -989,7 +999,8 @@ class TestSeedWtTypeVersion(unittest.TestCase):
     """W14：--wt-type-version 显式选择 seed 快照的 WRAWTType.Version。"""
 
     def _versions(self, *rows):
-        return {"SELECT Name, Id FROM dbo.WTTypeVersion": [list(r) for r in rows]}
+        return {"SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion":
+                [list(r) + ["0"] for r in rows]}
 
     def _wtt_versions(self, result):
         return [r["Version"] for r in insert_of(result.data["plan_obj"].sql, "WRAWTType")]
@@ -1060,6 +1071,109 @@ class TestSeedWtTypeVersion(unittest.TestCase):
         self.assertEqual(result.data["plan_obj"].wt_type_versions[0]["source"],
                          "first-by-name")
         self.assertEqual(result.data["plan_obj"].wt_type_versions[0]["version_count"], 1)
+
+    # --- W19 三档：快照按 WTTypeCurve.Version 过滤曲线（owner=turbine_io）-------
+    def test_curve_side_single_version_filters_snapshot_copy(self):
+        """曲线侧恰好一套版本：功率/推力快照都只拷该版本的行。"""
+        result, _ = build(seed_spec(wt_type_version="Cp0.429"))
+        self.assertTrue(result.ok, result.message)
+        sql = result.data["plan_obj"].sql
+        # 2 个快照槽位（风机元素 + 绘图）× 功率/推力 = 4 条带版本的拷贝
+        self.assertEqual(sql.count("AND Version=N'Cp0.429'"), 4)
+        audit = result.data["plan_obj"].wt_type_versions[0]
+        self.assertEqual(audit["snapshot_version"], "Cp0.429")
+        self.assertEqual(audit["curve_versions"],
+                         {"power": ["Cp0.429"], "thrust": ["Cp0.429"]})
+        self.assertIsNone(audit["curve_warning"])
+
+    def _curve_rules(self, power_rows, thrust_rows):
+        return {
+            "SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion":
+                [["Cp0.429", "VER-CP0429", "0"]],
+            "WTTypeCurveCollection_Id=N'" + POWER_ID: power_rows,
+            "WTTypeCurveCollection_Id=N'" + THRUST_ID: thrust_rows,
+        }
+
+    def test_multi_version_curves_filter_selected_version(self):
+        """曲线侧多套版本：所选版本在功率侧有行 -> 只拷该版本，其他版本不进快照。"""
+        result, _ = build(
+            seed_spec(wt_type_version="Cp0.429"),
+            rules=self._curve_rules(
+                [[_vhex("Cp0.429"), "1"], [_vhex("Cp0.500"), "2"]],
+                [[_vhex("Cp0.429"), "1"], [_vhex("Cp0.500"), "2"]]))
+        self.assertTrue(result.ok, result.message)
+        sql = result.data["plan_obj"].sql
+        self.assertEqual(sql.count("AND Version=N'Cp0.429'"), 4)
+        self.assertNotIn("Cp0.500", sql)
+        audit = result.data["plan_obj"].wt_type_versions[0]
+        self.assertEqual(audit["curve_versions"]["power"], ["Cp0.429", "Cp0.500"])
+        self.assertEqual(audit["snapshot_version"], "Cp0.429")
+
+    def test_multi_version_curves_require_selected_version_on_power_side(self):
+        """多套版本时所选版本必须在功率曲线里出现，否则 fail-closed（不静默拷错）。"""
+        result, fake = build(
+            seed_spec(wt_type_version="Cp0.429"),
+            rules=self._curve_rules(
+                [[_vhex("Cp0.500"), "2"]],
+                [[_vhex("Cp0.429"), "1"], [_vhex("Cp0.500"), "2"]]))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("0 条", result.message)
+        self.assertIn("Cp0.500", result.message)
+        self.assertFalse(any("INSERT INTO dbo.WRAWTType" in c for c in fake.calls))
+
+    def test_curve_version_mismatch_keeps_whole_collection_with_warning(self):
+        """曲线侧只有别的版本：维持旧行为整集合拷贝，但必须警告（不静默按版本） 。"""
+        result, _ = build(
+            seed_spec(wt_type_version="Cp0.429"),
+            rules=self._curve_rules([[_vhex("Cp0.500"), "1"]],
+                                    [[_vhex("Cp0.500"), "1"]]))
+        self.assertTrue(result.ok, result.message)
+        sql = result.data["plan_obj"].sql
+        self.assertNotIn("AND Version=", sql)
+        audit = result.data["plan_obj"].wt_type_versions[0]
+        self.assertIsNone(audit["snapshot_version"])
+        self.assertIn("不一致", audit["curve_warning"])
+        msgs = [w["message"] for w in result.data["warnings"]]
+        self.assertTrue(any("不一致" in m for m in msgs), msgs)
+
+    def test_curves_without_version_annotation_keep_whole_collection(self):
+        """老数据曲线没有 Version 标注：整集合拷贝 + 警告（与旧行为一致）。"""
+        result, _ = build(
+            seed_spec(wt_type_version="Cp0.429"),
+            rules=self._curve_rules([[_vhex(""), "1"]], [[_vhex(""), "1"]]))
+        self.assertTrue(result.ok, result.message)
+        sql = result.data["plan_obj"].sql
+        self.assertNotIn("AND Version=", sql)
+        audit = result.data["plan_obj"].wt_type_versions[0]
+        self.assertIn("没有 Version 标注", audit["curve_warning"])
+
+    def test_curve_text_case_variant_becomes_snapshot_version(self):
+        """版本行名与曲线侧仅大小写不同：快照版本用曲线侧原文，保证能选中曲线。"""
+        rules = self._curve_rules([[_vhex("Cp0.429"), "1"]],
+                                  [[_vhex("Cp0.429"), "1"]])
+        rules["SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion"] = [
+            ["CP0.429", "VER-CP0429", "0"]]
+        result, _ = build(seed_spec(wt_type_version="CP0.429"), rules=rules)
+        self.assertTrue(result.ok, result.message)
+        audit = result.data["plan_obj"].wt_type_versions[0]
+        self.assertEqual(audit["version_row_name"], "CP0.429")
+        self.assertEqual(audit["version"], "Cp0.429")
+        self.assertEqual(audit["snapshot_version"], "Cp0.429")
+        self.assertIn("曲线侧原文", audit["curve_warning"])
+        self.assertEqual([self._decode(v) for v in self._wtt_versions(result)],
+                         ["Cp0.429"] * 2)
+
+    def test_noise_version_row_cannot_be_selected(self):
+        """Type=1 噪声版本不能当性能曲线版本（Type 门与机型写者同口径）。"""
+        rules = self._versions(("Noise-A", "VER-NOISE"))
+        rules["SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion"] = [
+            ["Noise-A", "VER-NOISE", "1"]]
+        result, fake = build(seed_spec(wt_type_version="Noise-A"), rules=rules)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("噪声版本", result.message)
+        self.assertFalse(any("INSERT INTO dbo.WRAWTType" in c for c in fake.calls))
 
     def test_no_version_rows_falls_back_with_audit_source(self):
         result, _ = build(seed_spec(), rules=self._versions())

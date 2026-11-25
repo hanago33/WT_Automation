@@ -212,6 +212,7 @@ from typing import Any, Optional
 import mup_cfd_import  # 只读复用结果登记探针（mup_cfd_import 不 import 本模块，反向导入不成环）
 import mup_weather_import as mw  # 错误代数 / SQL 工具 / 白名单（与站点/地形接口同款复用）
 import mup_pcm
+import mup_turbine_import as turbine_io  # 机型版本事实的 owner（曲线 Version→行数只有一份口径）
 
 ImportCode = mw.ImportCode
 ImportIssue = mw.ImportIssue
@@ -726,15 +727,24 @@ def _copy_wt_row(table: str, new_id: str, source_id: str) -> str:
         table, _lit(source_id)))
 
 
-def _copy_curves(collection_id: str, source_collection: str) -> str:
-    """服务端深拷贝曲线集下的所有曲线行（NEWID、绑新集合）。"""
+def _copy_curves(collection_id: str, source_collection: str,
+                 version: Optional[str] = None) -> str:
+    """服务端深拷贝曲线集下的曲线行（NEWID、绑新集合）。
+
+    `version` 非空时只拷 `Version=<version>` 的行：MUP 的 WRAWTType 快照读取按
+    `WRAWTType.Version` 过滤曲线（GetPowerCurves/GetThrustCurves 同款比较），
+    把整个集合的所有版本都拷进快照会把别的版本混进本综合。None/空 = 维持旧行为
+    （整集合拷贝，供没有版本标注的老数据使用）。
+    """
     cols = T_WT_COPY_COLS["WTTypeCurve"]
     vals = [("NEWID()" if c == "Id" else
              (_lit(collection_id) if c == "WTTypeCurveCollection_Id" else c))
             for c in cols]
+    where = _sql_text(version) if str(version or "").strip() else ""
     return ("INSERT INTO dbo.WTTypeCurve (%s) SELECT %s FROM dbo.WTTypeCurve "
-            "WHERE WTTypeCurveCollection_Id=%s;" % (
-                ", ".join(cols), ", ".join(vals), _lit(source_collection)))
+            "WHERE WTTypeCurveCollection_Id=%s%s;" % (
+                ", ".join(cols), ", ".join(vals), _lit(source_collection),
+                " AND Version=" + where if where else ""))
 
 
 def _is_zero_number(token: Any) -> bool:
@@ -3454,15 +3464,26 @@ def _seed_wt_type(db: str, selector: Optional[str] = None,
         if int(n[0][0]) != 1:
             raise PreconditionError(
                 f"机型 {wt_name} 的{label}行 {token} 在 dbo.{table} 不存在（dangling），fail-closed")
-    versions = _rows(
-        db, "SELECT Name, Id FROM dbo.WTTypeVersion WHERE WTType_Id="
+    version_rows = _rows(
+        db, "SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion WHERE WTType_Id="
         + _lit(wt_id) + " ORDER BY Name, Id;")
+    # WTTypeVersion.Type（0=性能、1=噪声）：性能曲线快照只认性能版本；噪声版本
+    # 只用于给出更准确的报错（同 mup_turbine_import 的 Type 门）。
+    versions = [r for r in version_rows if _int_token(r[2]) in (None, 0)]
+    noise_versions = [r for r in version_rows if _int_token(r[2]) == 1]
     available = [f"{r[0]}({r[1]})" for r in versions]
     warning = None
     if version_selector:
         hit = [r for r in versions
                if r[0] == version_selector or r[1] == version_selector]
         if not hit:
+            noise_hit = [r for r in noise_versions
+                         if r[0] == version_selector or r[1] == version_selector]
+            if noise_hit:
+                raise LookupError(
+                    f"机型 {wt_name}({wt_id}) 的版本 {version_selector} 是噪声版本行"
+                    "（Type=1），不能作为性能曲线版本；可用性能版本: "
+                    + (", ".join(available) if available else "（无性能版本行）"))
             raise LookupError(
                 f"机型 {wt_name}({wt_id}) 没有版本 {version_selector}；可用版本: "
                 + (", ".join(available) if available else "（无 WTTypeVersion 行）")
@@ -3486,14 +3507,73 @@ def _seed_wt_type(db: str, selector: Optional[str] = None,
     else:
         selected = None
         version_source = "fallback"
+
+    # 曲线侧事实（owner = mup_turbine_import.curve_version_counts）：快照实际拷贝
+    # 哪些曲线行由 WTTypeCurve.Version 决定。三档（fail-closed 优先）：
+    #   ① 曲线侧多套版本：所选版本必须在功率曲线里有行，快照只拷该版本；
+    #   ② 曲线侧恰好一套且与所选一致：只拷该版本（结果与整集合相同，但显式）；
+    #   ③ 曲线侧无版本标注 / 与所选不一致：维持旧行为整集合拷贝 + 警告。
+    snapshot_version: Optional[str] = None
+    curve_warning = None
+    version_text = selected[0] if selected else WRA_WT_VERSION_FALLBACK
+    curve_versions: dict[str, list[str]] = {}
+    if selected is not None:
+        try:
+            power_counts = turbine_io.curve_version_counts(db, power, query_rows=_rows)
+            thrust_counts = turbine_io.curve_version_counts(db, thrust, query_rows=_rows)
+        except Exception as exc:  # noqa: BLE001 —— 版本事实读不到就 fail-closed
+            raise PreconditionError(
+                f"无法读取机型 {wt_name} 的曲线版本事实: {exc}（fail-closed）")
+        curve_versions = {"power": sorted(power_counts),
+                          "thrust": sorted(thrust_counts)}
+        distinct = sorted({text for text in set(power_counts) | set(thrust_counts)
+                           if str(text or "").strip()})
+        wanted = str(selected[0] or "").strip().casefold()
+
+        def _matching(counts: dict) -> list[str]:
+            return [text for text in counts
+                    if str(text).strip().casefold() == wanted]
+
+        matches = [text for text in distinct if str(text).strip().casefold() == wanted]
+        power_rows = sum(count for text, count in power_counts.items()
+                         if str(text).strip().casefold() == wanted)
+        if len(distinct) > 1:
+            if not power_rows:
+                raise PreconditionError(
+                    f"机型 {wt_name}({wt_id}) 的曲线侧有 {len(distinct)} 套版本"
+                    f"（{', '.join(distinct)}），所选 {selected[0]!r} 在功率曲线里 0 条："
+                    "综合快照会拷进别的版本曲线或写出 0 曲线版本（fail-closed；"
+                    "请用 --wt-type-version 选曲线侧存在的版本）")
+            snapshot_version = (_matching(power_counts)
+                                or _matching(thrust_counts))[0]
+        elif len(distinct) == 1 and matches:
+            snapshot_version = matches[0]
+        elif len(distinct) == 1:
+            curve_warning = (
+                f"机型 {wt_name} 的曲线侧只有版本 {distinct[0]!r}，与所选 "
+                f"{selected[0]!r} 不一致：快照仍按整集合拷贝（与旧行为一致）；"
+                "请核对曲线 Version 与 --wt-type-version")
+        else:
+            curve_warning = (
+                f"机型 {wt_name} 的功率/推力曲线没有 Version 标注：快照按整集合拷贝"
+                "（无法按版本过滤）")
+        if snapshot_version is not None and snapshot_version != selected[0]:
+            curve_warning = (
+                f"版本行名 {selected[0]!r} 与曲线侧原文 {snapshot_version!r} 不一致："
+                "WRAWTType.Version 与快照曲线都使用曲线侧原文")
+            version_text = snapshot_version
     return {
         "id": wt_id, "name": wt_name,
-        "version": selected[0] if selected else WRA_WT_VERSION_FALLBACK,
+        "version": version_text,
+        "version_row_name": selected[0] if selected else "",
         "version_id": selected[1] if selected else "",
         "version_source": version_source,
         "version_count": len(versions),
         "available_versions": available,
         "version_warning": warning,
+        "snapshot_version": snapshot_version,
+        "curve_versions": curve_versions,
+        "curve_warning": curve_warning,
         "cert": cert, "design": design, "power": power, "thrust": thrust,
     }
 
@@ -4029,6 +4109,8 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     for wt in all_libs.values():
         if wt.get("version_warning"):
             warnings.append({"message": wt["version_warning"]})
+        if wt.get("curve_warning"):
+            warnings.append({"message": wt["curve_warning"]})
         if wt["version_source"] == "fallback":
             warnings.append({"message":
                              f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 "
@@ -4271,9 +4353,11 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                 % (_num(spec.wohler_exponent), _lit(new_cert_id)))
         stmts.append(_copy_wt_row("WTTypeDesign", new_design_id, wt["design"]))
         stmts.append(_copy_wt_row("WTTypeCurveCollection", new_power_id, wt["power"]))
-        stmts.append(_copy_curves(new_power_id, wt["power"]))
+        stmts.append(_copy_curves(new_power_id, wt["power"],
+                                  wt.get("snapshot_version")))
         stmts.append(_copy_wt_row("WTTypeCurveCollection", new_thrust_id, wt["thrust"]))
-        stmts.append(_copy_curves(new_thrust_id, wt["thrust"]))
+        stmts.append(_copy_curves(new_thrust_id, wt["thrust"],
+                                  wt.get("snapshot_version")))
         stmts.append(_insert("WRAWTType", {
             "Id": _lit(wt_type_ids[key]), "IsRews": _num(0),
             "Version": _sql_text(wt["version"]),
@@ -4529,10 +4613,14 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         wt_type_versions=[
             {"library_id": wt["id"], "library_name": wt["name"],
              "version": wt["version"], "version_id": wt.get("version_id", ""),
+             "version_row_name": wt.get("version_row_name", ""),
+             "snapshot_version": wt.get("snapshot_version"),
+             "curve_versions": dict(wt.get("curve_versions") or {}),
              "source": wt["version_source"],
              "version_count": wt.get("version_count", 0),
              "available_versions": list(wt.get("available_versions") or []),
-             "warning": wt.get("version_warning")}
+             "warning": wt.get("version_warning"),
+             "curve_warning": wt.get("curve_warning")}
             for wt in all_libs.values()
         ],
         wohler_cert_ids=list(wohler_cert_ids),

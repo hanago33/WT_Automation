@@ -68,10 +68,10 @@ class MultiTypeSeedDb(FakeSeedDb):
                 or "SELECT COUNT(*) FROM dbo.WTTypeCurveCollection WHERE Id=" in s):
             self.calls.append(s)
             return [["1"]]
-        if "SELECT Name, Id FROM dbo.WTTypeVersion" in s:
+        if "SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion" in s:
             self.calls.append(s)
             wt_id = _last_id_token(s)
-            return [[WT_NAMES[wt_id] + "-v1", wt_id + "-VER"]]
+            return [[WT_NAMES[wt_id] + "-v1", wt_id + "-VER", "0"]]
         return super().__call__(db, sql, timeout=timeout)
 
 
@@ -477,11 +477,11 @@ class TestVersionSelectorAcrossLibraries(unittest.TestCase):
 
             def __call__(self, db, sql, timeout=600):
                 s = " ".join(sql.split())
-                if "SELECT Name, Id FROM dbo.WTTypeVersion" in s:
+                if "SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion" in s:
                     self.calls.append(s)
                     wt_id = _last_id_token(s)
                     name = "v-special" if wt_id == WT_A else "v-other"
-                    return [[name, wt_id + "-VER"]]
+                    return [[name, wt_id + "-VER", "0"]]
                 return super().__call__(db, sql, timeout=timeout)
 
         spec = self._spec(element_type=["W1=WTG-A", "W2=WTG-A"],
@@ -502,10 +502,10 @@ class TestVersionSelectorAcrossLibraries(unittest.TestCase):
         class _AllSpecial(MultiTypeSeedDb):
             def __call__(self, db, sql, timeout=600):
                 s = " ".join(sql.split())
-                if "SELECT Name, Id FROM dbo.WTTypeVersion" in s:
+                if "SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion" in s:
                     self.calls.append(s)
                     wt_id = _last_id_token(s)
-                    return [["v-special", wt_id + "-SPECIAL"]]
+                    return [["v-special", wt_id + "-SPECIAL", "0"]]
                 return super().__call__(db, sql, timeout=timeout)
 
         spec = self._spec(element_type=["W1=WTG-A", "W2=WTG-B"],
