@@ -856,63 +856,150 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         missing.append("测风塔配置 XML：未找到「<塔>配置信息.xml」（多高度时序缺少高度权威口径）")
 
     # --- turbine：机型本体 --------------------------------------------------
-    turbine_curve = _text(summary.get("turbine_curve"))
-    if not turbine_curve:
-        errors.append("缺机型功率曲线（.wtg）：04-功率曲线 下没有 .wtg")
+    # W19：项目文件夹里的**每一份** .wtg 都进 turbine sheet；同一机型的多份 = 同名多行
+    # （行序 = 版本建立顺序，链侧首行建型/归档重建、后续行自动 add-version；
+    #   同版本多行 = 多密度，一次 --curves-json 写完）。
+    # 引用模式（预览⑤机型库选择）：不给 .wtg，改用 existing-type/version 只校验存在。
+    turbine_entries = [dict(item) for item in (summary.get("turbine_curves") or [])
+                       if _text(item.get("wtg"))]
+    if not turbine_entries:
+        turbine_curve = _text(summary.get("turbine_curve"))
+        if turbine_curve:
+            turbine_entries = [{
+                "wtg": turbine_curve,
+                "model": _text(summary.get("turbine_type")),
+                "version": _text(summary.get("cp_version")),
+                "air_density": _text(summary.get("turbine_air_density")),
+                "description": _text(summary.get("turbine_description")),
+            }]
+    summary_density = _num(summary.get("turbine_air_density"))
     # 机型/Cp 版本允许人工覆盖（预览⑤）：文件名不符合约定时仍可继续。
-    turbine_type = (_text(overrides.get("turbine_type"))
-                    or _text(summary.get("turbine_type")))
-    if not turbine_type:
-        errors.append("缺机型名：.wtg 文件名解析不出机型，且没有人工指定")
-    cp_version = (_text(overrides.get("cp_version"))
-                  or _text(summary.get("cp_version")))
-    if not cp_version:
-        errors.append("缺 Cp 版本名（--version-name 必填；可在预览⑤人工指定）")
-    if not _text(summary.get("thrust_curve")):
-        if summary.get("thrust_curve_from_wtg"):
-            # 数据层「新建风机类型」从同一份 .wtg 解析功率 + 推力两条曲线
-            # （mup_turbine_import），没有独立推力文件不影响本入口。
-            warnings.append("推力曲线：无独立文件，随功率曲线 .wtg 内置 "
-                            "ThrustCoEfficient（数据层直接使用；旧 GUI 分步流程仍需独立文件）")
-        else:
-            missing.append("推力曲线：项目无独立推力曲线文件（.wtg 内含推力曲线时无影响）")
-    turbine_row = {
-        "wtg": turbine_curve or None,
-        "name": turbine_type or None,
-        "version-name": cp_version or None,
-        "model": turbine_type or None,
-        "description": _text(summary.get("turbine_description")) or turbine_type or None,
-        # 机型本体「必填」项：模板第 2 行这些列是 NULL，不显式给值就会带着空列进链
-        # （写者虽各有缺省，但 GUI 机型对话框要求用户填；工作簿不能靠写者隐式兜底）。
-        # 取值与 mup_turbine_import 的 DESIGN_DEFAULTS / CERT_DEFAULTS / TurbineSpec
-        # 默认同源，保证「工作簿生成 → 直接落库」两条入口给出同一套值。
-        "blades": 3,
-        "power-control": 1,
-        "cert-norm": 3,
-        "wohler-exponent": 1,
-        "speed-class": 1,
-        "turbulence-class": 1,
-        "access-level": 2,
-        "currency": "EUR",
-        "cost-by-kw": 0.0,
+    override_type = _text(overrides.get("turbine_type"))
+    override_cp = _text(overrides.get("cp_version"))
+    library_mode = _text(overrides.get("turbine_source")).lower() == "library"
+
+    # 机型本体「必填」项：模板第 2 行这些列是 NULL，不显式给值就会带着空列进链
+    # （写者虽各有缺省，但 GUI 机型对话框要求用户填；工作簿不能靠写者隐式兜底）。
+    # 取值与 mup_turbine_import 的 DESIGN_DEFAULTS / CERT_DEFAULTS / TurbineSpec
+    # 默认同源，保证「工作簿生成 → 直接落库」两条入口给出同一套值。
+    turbine_base = {
+        "blades": 3, "power-control": 1, "cert-norm": 3, "wohler-exponent": 1,
+        "speed-class": 1, "turbulence-class": 1, "access-level": 2,
+        "currency": "EUR", "cost-by-kw": 0.0,
     }
-    # 曲线空气密度：优先 .wtg 的 PerformanceTable@AirDensity（内网真值），缺才回落
-    # 既有默认 1.225（不静默改变老项目行为）。
-    wtg_density = _num(summary.get("turbine_air_density"))
-    if wtg_density is not None and wtg_density > 0:
-        turbine_row["air-density"] = wtg_density
+
+    if library_mode:
+        if not override_type or not override_cp:
+            errors.append("机型库引用模式需要机型名与版本名（请在预览⑤机型库选择后保存）")
+        else:
+            reference_row = dict(turbine_base)
+            reference_row.update({
+                "name": override_type,
+                "version-name": override_cp,
+                "model": override_type,
+                "description": _text(overrides.get("turbine_description")) or override_type,
+                "existing-type": override_type,
+                "existing-version": override_cp,
+            })
+            type_id = _text(overrides.get("turbine_type_id"))
+            version_id = _text(overrides.get("turbine_version_id"))
+            if type_id:
+                reference_row["existing-type-id"] = type_id
+            if version_id:
+                reference_row["existing-version-id"] = version_id
+            rows["turbine"] = [reference_row]
+            warned_db = _text(overrides.get("turbine_source_db"))
+            warnings.append(
+                "机型直接引用库内既有类型/版本（{} / {}{}）：turbine 行走 --verify-existing，"
+                "只校验存在、不写库；项目文件夹里的 .wtg 本次不导入".format(
+                    override_type, override_cp,
+                    "（库 {}）".format(warned_db) if warned_db else ""))
     else:
-        turbine_row["air-density"] = DEFAULT_AIR_DENSITY
-    # 轮毂高：CFT信息.txt 的 reference_hub 优先，其次 .wtg SuggestedHeights（masts 为空
-    # 时 reference_hub 为 None，此前会误报「CFT 与 .wtg 都没给」）。
-    turbine_hub = reference_hub
-    if turbine_hub is None:
-        turbine_hub = _num(summary.get("turbine_hub_height"))
-    if turbine_hub is not None:
-        turbine_row["hub-height"] = turbine_hub
-    else:
-        missing.append("机型轮毂高：CFT信息.txt 与 .wtg 都没给（turbine.hub-height 留空）")
-    rows["turbine"] = [turbine_row]
+        if not turbine_entries:
+            errors.append("缺机型功率曲线（.wtg）：04-功率曲线 下没有 .wtg")
+        model_keys = {_text(item.get("model")).casefold() for item in turbine_entries}
+        version_keys = {_text(item.get("version")).casefold() for item in turbine_entries}
+        if override_type and len(model_keys) > 1:
+            warnings.append(
+                "项目里有 {} 个不同机型（{}）：预览⑤的机型覆盖只对单机型项目生效，"
+                "已按各 .wtg 解析出的机型名生成行".format(
+                    len(model_keys),
+                    "、".join(sorted(_text(item.get("model")) or "（未解析）"
+                                    for item in turbine_entries))))
+            override_type = ""
+        if override_cp and len(version_keys) > 1:
+            warnings.append(
+                "项目里有 {} 个不同性能曲线版本（{}）：预览⑤的 Cp 版本覆盖只对单版本项目"
+                "生效，已按多版本生成行（行序 = 版本建立顺序）".format(
+                    len(version_keys),
+                    "、".join(sorted(_text(item.get("version")) or "（未解析）"
+                                    for item in turbine_entries))))
+            override_cp = ""
+        # 轮毂高：CFT信息.txt 的 reference_hub 优先，其次 .wtg SuggestedHeights（masts 为空
+        # 时 reference_hub 为 None，此前会误报「CFT 与 .wtg 都没给」）。
+        turbine_hub = reference_hub
+        if turbine_hub is None:
+            turbine_hub = _num(summary.get("turbine_hub_height"))
+        turbine_rows: list[dict] = []
+        for entry in turbine_entries:
+            wtg_name = _basename(entry.get("wtg")) or "（未命名 .wtg）"
+            model_name = (override_type or _text(entry.get("model"))
+                          or _text(summary.get("turbine_type")))
+            if not model_name:
+                errors.append("缺机型名：{} 解析不出机型，且没有人工指定".format(wtg_name))
+                continue
+            version_name = (override_cp or _text(entry.get("version"))
+                            or _text(summary.get("cp_version")))
+            if not version_name:
+                errors.append("缺 Cp 版本名（{}）：--version-name 必填；可在预览⑤人工"
+                              "指定或按「机型_版本.wtg」命名".format(wtg_name))
+                continue
+            row = dict(turbine_base)
+            row.update({
+                "wtg": _text(entry.get("wtg")) or None,
+                "name": model_name,
+                "version-name": version_name,
+                "model": model_name,
+                "description": (_text(entry.get("description"))
+                                or _text(summary.get("turbine_description"))
+                                or model_name),
+            })
+            # 曲线空气密度：优先该份 .wtg 的 PerformanceTable@AirDensity（内网真值），
+            # 缺才回落项目级解析值与既有默认 1.225（不静默改变老项目行为）。
+            wtg_density = _num(entry.get("air_density"))
+            if (wtg_density is None or wtg_density <= 0) and summary_density:
+                wtg_density = summary_density
+            row["air-density"] = (wtg_density if wtg_density is not None
+                                  and wtg_density > 0 else DEFAULT_AIR_DENSITY)
+            if turbine_hub is not None:
+                row["hub-height"] = turbine_hub
+            turbine_rows.append(row)
+        if turbine_hub is None and turbine_rows:
+            missing.append("机型轮毂高：CFT信息.txt 与 .wtg 都没给（turbine.hub-height 留空）")
+        if len(turbine_rows) > 1:
+            versions = []
+            for row in turbine_rows:
+                if row["version-name"] not in versions:
+                    versions.append(row["version-name"])
+            warnings.append(
+                "turbine 行 {} 行 / {} 个机型 / 版本 {}（行序 = 版本建立顺序）：链侧首个"
+                "版本按 on-existing 策略建型或归档重建，第 2 个版本起自动 add-version"
+                "（同版本多行 = 多密度，一次写完）".format(
+                    len(turbine_rows), len({row["name"] for row in turbine_rows}),
+                    "、".join(versions)))
+        rows["turbine"] = turbine_rows
+        if not _text(summary.get("thrust_curve")):
+            if summary.get("thrust_curve_from_wtg") or any(
+                    item.get("has_thrust") for item in turbine_entries):
+                # 数据层「新建风机类型」从同一份 .wtg 解析功率 + 推力两条曲线
+                # （mup_turbine_import），没有独立推力文件不影响本入口。
+                warnings.append("推力曲线：无独立文件，随功率曲线 .wtg 内置 "
+                                "ThrustCoEfficient（数据层直接使用；旧 GUI 分步流程仍需独立文件）")
+            elif turbine_entries:
+                missing.append("推力曲线：项目无独立推力曲线文件（.wtg 内含推力曲线时无影响）")
+    # 下游（mapping 的默认绘图风机类型 / synthesis 绘图默认）统一取 turbine 首行的机型名：
+    # 多机型项目里「默认绘图类型」只能有一个，取行序第一个与链侧建型顺序一致。
+    turbine_type = _text((rows["turbine"] or [{}])[0].get("name"))
 
     # --- element：每个 CFT / JWD 点一行 -------------------------------------
     if not points:
@@ -1568,20 +1655,25 @@ def _template_mapping_step(template: Path) -> Optional[float]:
 _TEMPLATE_SHADOW_COLUMNS = {
     "terrain": ("tif", "mount-site", "wkt-file", "access-level"),
     "roughness": ("index-file",),
+    # W19：机型库引用模式（existing-type）不导入 .wtg——模板第 2 行的 wtg/密度/金样
+    # 不能被继承（否则「引用 + 又给曲线文件」自相矛盾，validate 会直接拦）。
+    "turbine": ("wtg", "air-density", "golden-power", "golden-thrust"),
 }
 
 
 def _shadow_template_defaults(sheet: str, row: dict) -> dict:
-    """库内条目模式（geodata）：把「不该继承模板默认值」的列显式压空。
+    """库内条目/引用模式：把「不该继承模板默认值」的列显式压空。
 
     模板第 2 行的默认值会经 merged=dict(defaults) 合并进每一行；模板可能是
-    「上一轮生成的工作簿」，上一轮的 tif / index-file 就在那一行里 → 继承进
-    选择行 → validate 判「四选一」失败，或写者拿到错的对照表按错表解码
+    「上一轮生成的工作簿」，上一轮的 tif / index-file / wtg 就在那一行里 →
+    继承进选择行 → validate 判「四选一」失败，或写者拿到错的对照表按错表解码
     （W6 复审 P1-1 / P2-6）。行里显式给的值（含 None）优先，这里不覆盖。
 
     返回新 dict：调用方的行字典不被改写（build_rows 的输出保持干净）。
     """
-    if not row.get("geodata"):
+    library_row = bool(row.get("geodata")) or bool(
+        row.get("existing-type") or row.get("existing-type-id"))
+    if not library_row:
         return row
     shadowed = dict(row)
     for key in _TEMPLATE_SHADOW_COLUMNS.get(sheet, ()):
@@ -1727,9 +1819,19 @@ def build_workbook(work_dir: str, out_xlsx: Path, *, template: Optional[Path] = 
     for layer in roughness_layers_ov:
         if layer["kind"] == "local" and not os.path.isfile(layer["path"]):
             result.errors.append("粗糙度文件不存在：{}".format(layer["path"]))
-    curve_path = _text(summary.get("turbine_curve"))
-    if curve_path and not os.path.isfile(curve_path):
-        result.errors.append("机型功率曲线文件不存在：{}".format(curve_path))
+    # 机型曲线文件本体核存在：多 .wtg 时逐份核（同机型多版本/多密度）；引用库内机型
+    # 时不导入 .wtg，也就不核它的存在性。
+    library_mode = _text(merged_overrides.get("turbine_source")).lower() == "library"
+    curve_paths = [] if library_mode else [
+        _text(item.get("wtg")) for item in (summary.get("turbine_curves") or [])
+        if _text(item.get("wtg"))]
+    if not curve_paths and not library_mode:
+        curve_path = _text(summary.get("turbine_curve"))
+        if curve_path:
+            curve_paths = [curve_path]
+    for curve_path in curve_paths:
+        if not os.path.isfile(curve_path):
+            result.errors.append("机型功率曲线文件不存在：{}".format(curve_path))
     if result.errors:
         return result
 

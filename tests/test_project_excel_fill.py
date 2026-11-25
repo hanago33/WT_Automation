@@ -672,6 +672,181 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(row["version-name"], "A.4-Cp0.409")
 
 
+class TestMultiVersionTurbineRows(unittest.TestCase):
+    """W19：多 .wtg → turbine 同名多行（多版本/多密度）；库内引用模式不写 .wtg 行。"""
+
+    def _curve(self, name, model="WT6250D220", version="Cp0.429", density="1.225"):
+        return {"wtg": r"C:\projects\SYNTH\04-功率曲线\{}".format(name),
+                "model": model, "version": version, "air_density": density,
+                "description": "{} (6250 kW)".format(model), "has_thrust": True}
+
+    def test_multiple_wtg_files_become_ordered_rows(self):
+        summary = _summary(turbine_curves=[
+            self._curve("WT6250D220_A.4-Cp0.429.wtg", version="Cp0.429"),
+            self._curve("WT6250D220_A.4-Cp0.500.wtg", version="Cp0.500"),
+            self._curve("WT6250D220_A.4-Cp0.500-d110.wtg", version="Cp0.500",
+                        density="1.100"),
+        ])
+        rows, warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        turbine_rows = rows["turbine"]
+        self.assertEqual([row["version-name"] for row in turbine_rows],
+                         ["Cp0.429", "Cp0.500", "Cp0.500"])
+        self.assertEqual({row["name"] for row in turbine_rows}, {"WT6250D220"})
+        self.assertEqual([row["air-density"] for row in turbine_rows],
+                         [1.225, 1.225, 1.1])
+        self.assertEqual(turbine_rows[1]["wtg"], self._curve(
+            "WT6250D220_A.4-Cp0.500.wtg")["wtg"])
+        self.assertTrue(any("行序 = 版本建立顺序" in text for text in warnings), warnings)
+        for row in turbine_rows:
+            self.assertEqual(row["blades"], 3)
+            self.assertEqual(row["cert-norm"], 3)
+
+    def test_multiple_models_ignore_single_model_override_with_warning(self):
+        summary = _summary(turbine_curves=[
+            self._curve("a.wtg", model="WT6250D220", version="v1"),
+            self._curve("b.wtg", model="WT5000D180", version="v1"),
+        ])
+        rows, warnings, _missing, _errors = fill.build_rows(
+            summary, SYNTH_POINTS, {"turbine_type": "覆盖机型"})
+        self.assertEqual([row["name"] for row in rows["turbine"]],
+                         ["WT6250D220", "WT5000D180"])
+        self.assertTrue(any("只对单机型项目生效" in text for text in warnings), warnings)
+
+    def test_multiple_versions_ignore_single_version_override_with_warning(self):
+        summary = _summary(turbine_curves=[
+            self._curve("a.wtg", version="v1"), self._curve("b.wtg", version="v2")])
+        rows, warnings, _missing, _errors = fill.build_rows(
+            summary, SYNTH_POINTS, {"cp_version": "覆盖版本"})
+        self.assertEqual([row["version-name"] for row in rows["turbine"]],
+                         ["v1", "v2"])
+        self.assertTrue(any("只对单版本项目生效" in text for text in warnings), warnings)
+
+    def test_row_without_version_is_error_naming_file(self):
+        summary = _summary(cp_version="", turbine_curves=[
+            self._curve("a.wtg", version=""), self._curve("b.wtg", version="v2")])
+        _rows, _warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertTrue([e for e in errors if "缺 Cp 版本名" in e and "a.wtg" in e],
+                        errors)
+
+    def test_library_reference_mode_writes_existing_columns_without_wtg(self):
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(turbine_curve="", turbine_curves=[]), SYNTH_POINTS,
+            {"turbine_source": "library", "turbine_type": "WT6250D220-Test",
+             "cp_version": "Cp0.429", "turbine_type_id": "type-1",
+             "turbine_version_id": "ver-1",
+             "turbine_source_db": "MUPLocalDb_turbine_versions_verify"})
+        self.assertEqual(errors, [])
+        row = rows["turbine"][0]
+        self.assertFalse(row.get("wtg"))
+        self.assertEqual(row["name"], "WT6250D220-Test")
+        self.assertEqual(row["version-name"], "Cp0.429")
+        self.assertEqual(row["existing-type"], "WT6250D220-Test")
+        self.assertEqual(row["existing-version"], "Cp0.429")
+        self.assertEqual(row["existing-type-id"], "type-1")
+        self.assertEqual(row["existing-version-id"], "ver-1")
+        self.assertTrue(any("--verify-existing" in text and "不写库" in text
+                            for text in warnings), warnings)
+        self.assertIn("MUPLocalDb_turbine_versions_verify", " ".join(warnings))
+
+    def test_library_reference_mode_requires_type_and_version(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(turbine_curve="", turbine_curves=[]), SYNTH_POINTS,
+            {"turbine_source": "library", "turbine_type": "WT1"})
+        self.assertTrue([e for e in errors if "机型库引用模式" in e], errors)
+
+
+class TestMultiVersionWorkbookRoundTrip(unittest.TestCase):
+    """多版本行写进工作簿 → 回读 → 链 argv 拆成「建型 + add-version」两次调用。"""
+
+    @staticmethod
+    def _mast_data(work):
+        """tim 用真实表头夹具（含测量高度），ti/tisd 落空文件：
+        build_workbook 会逐列核文件存在性，weather.height 也必须有可识别高度。"""
+        rows = []
+        for mast, height in (("M1", "125.00"), ("M2", "120.00")):
+            paths = {"tim": _tim_file("{}-tim.txt".format(mast.lower()), height=height)}
+            for suffix in ("ti", "tisd"):
+                path = Path(work) / "{}-{}.txt".format(mast, suffix)
+                path.write_text("Date/Time\tValue\n", encoding="utf-8")
+                paths[suffix] = str(path)
+            rows.append({"mastName": mast, **paths})
+        return rows
+
+    def test_rows_survive_workbook_write_and_parse(self):
+        import mup_excel_build as eb
+        work = Path(tempfile.mkdtemp(prefix="multiversion_"))
+        self.addCleanup(lambda: shutil.rmtree(work, ignore_errors=True))
+        terrain = work / "terrain.tif"
+        terrain.write_text("fixture", encoding="utf-8")
+        curves = []
+        for name, version in (("WT6250D220_A.4-Cp0.429.wtg", "Cp0.429"),
+                              ("WT6250D220_A.4-Cp0.500.wtg", "Cp0.500")):
+            path = work / name
+            path.write_text("fixture", encoding="utf-8")
+            curves.append({"wtg": str(path), "model": "WT6250D220",
+                           "version": version, "air_density": "1.225",
+                           "has_thrust": True})
+        summary = _summary(terrain_file=str(terrain), turbine_curve=curves[0]["wtg"],
+                           turbine_curves=curves,
+                           mast_data=self._mast_data(work))
+        target = work / "out.xlsx"
+        with mock.patch.object(fill.wp, "summarize_project_work_dir",
+                               return_value=summary), \
+                mock.patch.object(fill.wp, "collect_points",
+                                  return_value=SYNTH_POINTS):
+            result = fill.build_workbook(
+                str(work), target,
+                overrides={"terrain_files": [str(terrain)],
+                           "site_name": "SYNTH", "synthesis_name": "SYNTH"})
+        self.assertTrue(result.ok, result.errors)
+        tables, warnings, _base = eb.parse_workbook(target)
+        self.assertFalse([text for text in warnings if "未知列" in text], warnings)
+        turbine_rows = tables["turbine"]
+        self.assertEqual([row["version-name"] for row in turbine_rows],
+                         ["Cp0.429", "Cp0.500"])
+        calls = eb.build_argv("turbine", turbine_rows, "db_verify", False, None,
+                              [work], None, None, payload_dir=work,
+                              turbine_on_existing="replace")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][calls[0].index("--version-name") + 1], "Cp0.429")
+        self.assertEqual(calls[0][calls[0].index("--on-existing") + 1], "replace")
+        self.assertEqual(calls[1][calls[1].index("--version-name") + 1], "Cp0.500")
+        self.assertEqual(calls[1][calls[1].index("--on-existing") + 1], "add-version")
+
+    def test_library_reference_row_round_trips_to_verify_existing(self):
+        import mup_excel_build as eb
+        work = Path(tempfile.mkdtemp(prefix="libref_"))
+        self.addCleanup(lambda: shutil.rmtree(work, ignore_errors=True))
+        terrain = work / "terrain.tif"
+        terrain.write_text("fixture", encoding="utf-8")
+        summary = _summary(terrain_file=str(terrain), turbine_curve="",
+                           turbine_curves=[], mast_data=self._mast_data(work))
+        target = work / "out.xlsx"
+        with mock.patch.object(fill.wp, "summarize_project_work_dir",
+                               return_value=summary), \
+                mock.patch.object(fill.wp, "collect_points",
+                                  return_value=SYNTH_POINTS):
+            result = fill.build_workbook(
+                str(work), target,
+                overrides={"terrain_files": [str(terrain)],
+                           "site_name": "SYNTH", "synthesis_name": "SYNTH",
+                           "turbine_source": "library",
+                           "turbine_type": "WT6250D220-Test",
+                           "cp_version": "Cp0.429",
+                           "turbine_type_id": "type-1",
+                           "turbine_version_id": "ver-1"})
+        self.assertTrue(result.ok, result.errors)
+        tables, _warnings, _base = eb.parse_workbook(target)
+        calls = eb.build_argv("turbine", tables["turbine"], "db_verify", True, None,
+                              [work], None, None)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--verify-existing", calls[0])
+        self.assertNotIn("--wtg", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--existing-type-id") + 1], "type-1")
+        self.assertEqual(calls[0][calls[0].index("--existing-version-id") + 1], "ver-1")
+
+
 class TestStandardSynthesisLayout(unittest.TestCase):
     """2026-11-24 综合细节波：生产口径 3×Nomapping（m=1/4/10）+ 1×Mapping。"""
 

@@ -1272,9 +1272,10 @@ class TestExcelFlagWiringP2(unittest.TestCase):
         self.assertNotIn("--owner-id", argv)
 
     def test_turbine_group_takes_owner_id_from_first_row(self):
+        """同版本多行（多密度）= 一次 --curves-json；机型本体列取首行。"""
         rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
                  "air-density": 1.225, "owner-id": "OWN-1", "_row": 2},
-                {"wtg": "b.wtg", "name": "WT1", "version-name": "v2",
+                {"wtg": "b.wtg", "name": "WT1", "version-name": "v1",
                  "air-density": 1.15, "owner-id": "OWN-1", "_row": 3}]
         argv = eb.build_argv("turbine", rows, "MUPLocalDb_x_verify", False, "s",
                              [Path.cwd()], None, None,
@@ -1282,6 +1283,82 @@ class TestExcelFlagWiringP2(unittest.TestCase):
         self.assertIn("--curves-json", argv)
         self.assertIn("--owner-id", argv)
         self.assertEqual(argv[argv.index("--owner-id") + 1], "OWN-1")
+
+    def test_turbine_multi_version_rows_split_into_create_then_add_version(self):
+        """W19：同名不同版本 = 行序建型后逐版本 add-version（每行一次调用）。"""
+        rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
+                 "air-density": 1.225, "_row": 2},
+                {"wtg": "b.wtg", "name": "WT1", "version-name": "v2",
+                 "air-density": 1.15, "_row": 3},
+                {"wtg": "c.wtg", "name": "WT1", "version-name": "v2",
+                 "air-density": 1.10, "_row": 4}]
+        calls = eb.build_argv("turbine", rows, "MUPLocalDb_x_verify", False, "s",
+                              [Path.cwd()], None, None,
+                              payload_dir=Path(self.tmpd.name),
+                              turbine_on_existing="replace")
+        self.assertEqual(len(calls), 2)
+        first, second = calls
+        self.assertEqual(first[first.index("--version-name") + 1], "v1")
+        self.assertEqual(first[first.index("--on-existing") + 1], "replace")
+        self.assertIn("--wtg", first)
+        self.assertEqual(second[second.index("--version-name") + 1], "v2")
+        self.assertEqual(second[second.index("--on-existing") + 1], "add-version")
+        self.assertIn("--curves-json", second)   # 同版本两行密度
+
+    def test_turbine_row_on_existing_column_wins_over_chain_policy(self):
+        rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
+                 "on-existing": "add-version", "_row": 2}]
+        argv = eb.build_argv("turbine", rows, "db", True, None,
+                             [Path.cwd()], None, None,
+                             turbine_on_existing="replace")[0]
+        self.assertEqual(argv[argv.index("--on-existing") + 1], "add-version")
+
+    def test_turbine_second_version_cannot_override_policy(self):
+        rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1", "_row": 2},
+                {"wtg": "b.wtg", "name": "WT1", "version-name": "v2",
+                 "on-existing": "replace", "_row": 3}]
+        with self.assertRaises(eb.BuildError):
+            eb.build_argv("turbine", rows, "db", True, None, [Path.cwd()], None, None,
+                          payload_dir=Path(self.tmpd.name))
+
+    def test_turbine_first_version_policy_column_alone_is_not_a_conflict(self):
+        """W19：on-existing 只写在首版本行是合法版式（它不属于机型本体一致性列）。"""
+        rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
+                 "on-existing": "replace", "_row": 2},
+                {"wtg": "b.wtg", "name": "WT1", "version-name": "v2", "_row": 3}]
+        self.assertEqual(eb._turbine_group_conflicts("WT1", rows), [])
+        calls = eb.build_argv("turbine", rows, "db", True, None, [Path.cwd()], None,
+                              None, payload_dir=Path(self.tmpd.name))
+        self.assertEqual(calls[0][calls[0].index("--on-existing") + 1], "replace")
+        self.assertEqual(calls[1][calls[1].index("--on-existing") + 1], "add-version")
+
+    def test_turbine_first_version_policy_conflict_is_build_error(self):
+        rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
+                 "on-existing": "replace", "_row": 2},
+                {"wtg": "b.wtg", "name": "WT1", "version-name": "v1",
+                 "air-density": 1.1, "on-existing": "skip", "_row": 3}]
+        with self.assertRaises(eb.BuildError):
+            eb.build_argv("turbine", rows, "db", True, None, [Path.cwd()], None, None,
+                          payload_dir=Path(self.tmpd.name))
+
+    def test_turbine_reference_row_emits_verify_existing_only(self):
+        row = {"name": "WT1", "version-name": "v1", "existing-type": "WT-Lib",
+               "existing-version": "v9", "existing-type-id": "type-9",
+               "_row": 2}
+        argv = eb.build_argv("turbine", [row], "db", True, None,
+                             [Path.cwd()], None, None)[0]
+        self.assertIn("--verify-existing", argv)
+        self.assertNotIn("--wtg", argv)
+        self.assertNotIn("--on-existing", argv)
+        self.assertEqual(argv[argv.index("--existing-type") + 1], "WT-Lib")
+        self.assertEqual(argv[argv.index("--existing-version") + 1], "v9")
+        self.assertEqual(argv[argv.index("--existing-type-id") + 1], "type-9")
+
+    def test_turbine_row_requires_wtg_or_existing_type(self):
+        rows = [{"name": "WT1", "version-name": "v1", "_row": 2}]
+        errors, _warnings = eb.validate_tables({"turbine": rows}, [Path.cwd()])
+        joined = "；".join(errors)
+        self.assertIn("缺 wtg", joined)
 
     def test_turbine_group_owner_id_conflict_is_build_error(self):
         rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
@@ -1726,6 +1803,56 @@ class TestTurbinePreflight(unittest.TestCase):
 
         blocking, _ = eb._evaluate_turbine_preflight(report, "bogus")
         self.assertTrue(any("turbine-on-existing" in e for e in blocking))
+
+    # ── W19：多版本 / 机型库引用 的预检口径 ──
+
+    def test_preflight_report_collects_planned_versions_and_curve_facts(self):
+        rows = [{"_row": 2, "wtg": "a.wtg", "name": "WT1", "version-name": "v1"},
+                {"_row": 3, "wtg": "b.wtg", "name": "WT1", "version-name": "v2"}]
+        with patch.object(eb.turbine_io, "probe_existing_type",
+                          return_value=self._facts(name="WT1", power="p-1",
+                                                   thrust="t-1")), \
+                patch.object(eb.turbine_io, "probe_curve_versions",
+                             return_value={"versions": ["v1"]}) as probe:
+            report = eb._preflight_turbine_targets({"turbine": rows}, "db")
+        target = report["targets"][0]
+        self.assertEqual([item["version"] for item in target["planned_versions"]],
+                         ["v1", "v2"])
+        self.assertEqual(target["curve_versions"], ["v1"])
+        probe.assert_called_once_with("db", "p-1", "t-1")
+
+    def test_multi_version_add_version_is_not_blocked_but_warns_clash(self):
+        report = {"targets": [self._facts(
+            planned_versions=[{"version": "Cp0.429", "reference": False, "rows": [2]},
+                              {"version": "Cp0.500", "reference": False, "rows": [3]}],
+            curve_versions=["Cp0.429"])]}
+        blocking, warnings = eb._evaluate_turbine_preflight(report, "add-version")
+        self.assertEqual(blocking, [])
+        self.assertTrue(any("追加版本 Cp0.429、Cp0.500" in w for w in warnings), warnings)
+        self.assertTrue(any("已存在同名曲线版本（Cp0.429）" in w for w in warnings), warnings)
+
+    def test_reference_mode_passes_when_version_has_curves(self):
+        report = {"targets": [self._facts(
+            planned_versions=[{"version": "Cp0.429", "reference": True, "rows": [2]}],
+            curve_versions=["Cp0.429"])]}
+        blocking, warnings = eb._evaluate_turbine_preflight(report, "fail")
+        self.assertEqual(blocking, [])
+        self.assertTrue(any("直接选用库内机型" in w for w in warnings), warnings)
+
+    def test_reference_mode_blocks_when_type_missing(self):
+        report = {"targets": [self._facts(
+            exists=False, skip_ok=False,
+            planned_versions=[{"version": "Cp0.429", "reference": True, "rows": [2]}],
+            curve_versions=[])]}
+        blocking, _ = eb._evaluate_turbine_preflight(report, "fail")
+        self.assertTrue(any("引用模式要求库内已有" in e for e in blocking), blocking)
+
+    def test_reference_mode_blocks_when_version_lacks_curves(self):
+        report = {"targets": [self._facts(
+            planned_versions=[{"version": "Cp0.500", "reference": True, "rows": [2]}],
+            curve_versions=["Cp0.429"])]}
+        blocking, _ = eb._evaluate_turbine_preflight(report, "fail")
+        self.assertTrue(any("在曲线侧不存在" in e for e in blocking), blocking)
 
 
 if __name__ == "__main__":

@@ -616,48 +616,71 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `wtg` | path | ✔ | `.wtg` 文件；一张 `PerformanceTable` = 一个空气密度的一套功率+推力（根下多张 = 多密度，P1-11） |
-| `name` / `version-name` | str | ✔ | `name` 是行键：**同名多行 = 同一机型的多套密度曲线**；`version-name` 是曲线 Version 文本标签（多套可用同一文本，区分靠 `air-density`） |
+| `wtg` | path | | `.wtg` 文件；一张 `PerformanceTable` = 一个空气密度的一套功率+推力（根下多张 = 多密度，P1-11）。**引用库内机型（`existing-type`）时留空**（无 `.wtg` 也能生成工作簿） |
+| `name` / `version-name` | str | ✔ | `name` 是机型行键；**同名同 `version-name` 多行 = 同一版本的多套密度曲线**；同名不同 `version-name` = 同一机型多性能曲线版本（行序 = 版本建立顺序） |
 | `model` / `country` / `description` | str | | |
 | `cost-by-kw` / `currency` | float/str | | |
 | `blades` / `power-control` / `cert-norm` / `wohler-exponent` / `speed-class` / `turbulence-class` | int | | |
 | `access-level` | int | | 0/1/2 |
-| `air-density` / `hub-height` / `elevation` | float | | `air-density`：单行可留空（取 .wtg）；**同名多行每行必填**，同密度重复直接拒绝 |
+| `air-density` / `hub-height` / `elevation` | float | | `air-density`：单行可留空（取 .wtg）；**同版本多行每行必填**，同版本内密度重复直接拒绝 |
 | `golden-power` / `golden-thrust` | path | | 金样功率/推力曲线 |
 | `owner-id` | str | | 库内所有权 Id；留空 = 写者自动取 `dbo.Identities` 里 `Discriminator='MUPUserObject'` 的 `TOP 1 Id`（按 `Id` 排序）；填了就原样写入，**不查 `Ownership` 表、不按同名解析、也不校验库内是否存在** |
+| `on-existing` | enum | | 本组**首版本行**的同名策略（缺省取链级 `--turbine-on-existing`）：`fail`/`skip`/`replace`/`add-version`；第 2 个版本起一律自动 `add-version`（该列只能留空或写 `add-version`） |
+| `version-on-existing` | enum | | `add-version` 时该版本名已有曲线行：`fail`（缺省，拒绝）/`skip`（什么都不写） |
+| `version-description` | str | | 版本级 `WTTypeVersion.Description`（与机型级 `description` 不同；复用既有版本行时不改写） |
+| `existing-type` / `existing-version` | str | | **直接选用库内机型/版本**：turbine 行走 `--verify-existing`，只校验存在、不写库；`wtg` 必须留空 |
+| `existing-type-id` / `existing-version-id` | str | | 库内 `WTType.Id`/`WTTypeVersion.Id`（优先于名字，避免同名歧义） |
 
-**turbine 行形状（P1-11，2026-11-14）**：行键 = `name`。同名多行 = **同一机型的多套
-不同密度曲线**（每行一个 `.wtg`、一个 `air-density`、一个 `version-name`），编排器按
-`name` 分组后**一次调用**写完（内部走 `mup_turbine_import --curves-json`）；单行输入
-仍与旧样例逐字兼容（`--wtg` + 各 flag，形状零变化）。
+**turbine 行形状（W19，2026-11-26 更新）**：机型本体行键 = `name`，版本行键 =
+`(name, version-name)`。同一 `name` 的行按**首次出现序**分两级：先按 `version-name`
+分组（每组 = 一个版本），第 1 组按 `on-existing` 策略建型/归档重建/沿用，**第 2 组起
+自动 `add-version`**；组内多行 = 该版本的多套密度曲线，**一次调用**写完（内部走
+`mup_turbine_import --curves-json`）。单行输入仍与旧样例逐字兼容（`--wtg` + 各 flag，
+形状零变化）。
 
-**turbine 行为边界（P1-11，2026-11-14）**：
+**为什么「一个版本」必须带曲线行（IL 证据，MUP 1.10.1）**：`MTDWindTurbineType.Model`
+的 `MTDWindTurbineTypeQueryProvider` 里 `GetPowerCurves(string wttId, string version)` /
+`GetThrustCurves` / `GetCurves` 都用 `curve.Version == version`（`String.op_Equality`）
+过滤曲线；`GetAvailableVersions(wttId)` 从**功率曲线的 `WTTypeCurve.Version` 去重**得到
+可选版本（不是从 `WTTypeVersion` 表枚举）；`GetAvailableAirDensities(wttId, version, …)`
+也按版本过滤。因此「追加一个版本」= 既有 `PowerCurves_Id`/`ThrustCurves_Id` 集合里写
+`Version=<版本名>` 的 2×N 条曲线行 + 一条 `WTTypeVersion`（`Type=0`）元数据行；**只插
+版本行不搬曲线 = MUP 里该版本 0 条曲线**（370e290 的旧 `replace-version` 即这种伪成功，
+已移除；需要换曲线请换版本名）。同一版本内多密度仍按 §1.19.6 拒绝，**跨版本同密度允许**。
+
+**turbine 行为边界（P1-11 + W19）**：
 
 - **多密度 = 支持（一个集合装 N 条）**：一个机型只有一个 `WTType`，`PowerCurves_Id` /
   `ThrustCurves_Id` 各指向**一个** collection，collection 内每条曲线一行
-  `WTTypeCurve`，靠 `AirDensity` 区分。〔观测〕本机 `MUPLocalDb` 的 `WRAWTType`
-  样本集合内有 23 条功率 + 23 条推力曲线（密度 0.805–1.245），`Version` 全是
-  `版本 (1)` —— 即 GUI 的区分列是密度，不是 Version。
+  `WTTypeCurve`，靠 `(Version, AirDensity)` 区分。〔观测〕本机 `MUPLocalDb` 的
+  `WRAWTType` 样本集合内有 23 条功率 + 23 条推力曲线（密度 0.805–1.245），`Version`
+  全是 `版本 (1)` —— GUI 同一版本内靠密度区分。
   - `.wtg`：**一张 `PerformanceTable` = 一个密度下「功率+推力」成对的一套数据**；
     根下 N（≥1）张表 → N 套曲线，全部写进同一个集合。
-  - Excel：同名多行（见上），组内机型本体列（model/country/description/currency/
-    cost-by-kw/blades/power-control/cert-*/hub-height/elevation/golden-*/owner-id）必须一致，
-    不一致直接拒绝（不会静默取第一行）；同名多行**每行都要填 `air-density`**。
-- **同密度多套曲线 = 拒绝（厂商口径）**：〔原文〕手册 en p.71 §1.19.6：
+  - Excel：组内机型本体列（model/country/description/currency/cost-by-kw/blades/
+    power-control/cert-*/hub-height/elevation/golden-*/owner-id/on-existing/
+    existing-type*）必须一致，不一致直接拒绝（不会静默取第一行）；同版本多行**每行都要
+    填 `air-density`**（否则编排期无法判断是否撞密度）。
+- **同版本内同密度多套曲线 = 拒绝（厂商口径）**：〔原文〕手册 en p.71 §1.19.6：
   *"It is not possible to import multiple power/thrust curves for the same air density."*
-  写者（`parse_wtg` / `build_plan` / `run`）与编排器（`validate_tables`）都 fail-closed，
-  报错点名密度值与出现次数。DB 层**没有**唯一约束（〔观测〕`sys.foreign_keys` /
-  索引里只有非唯一 `IX_WTTypeCurveCollection_Id`）——写入不会被数据库拦住，所以这层
-  守卫只能在写者/编排器里。
+  写者（`parse_wtg` / `build_plan` / `run` / `build_version_precheck`）与编排器
+  （`validate_tables`）都 fail-closed，报错点名密度值与出现次数。DB 层**没有**唯一约束
+  （〔观测〕`sys.foreign_keys` / 索引里只有非唯一 `IX_WTTypeCurveCollection_Id`）——
+  写入不会被数据库拦住，所以这层守卫只能在写者/编排器里。
   - 同一张 `PerformanceTable` 内多张 `DataTable` 同样拒绝（同密度另一套数据）。
 - **`air-density` 列**：单行时留空取 `.wtg` 的 `PerformanceTable@AirDensity`（缺失按
   1.225 落库）；填了则覆盖该套曲线（功率+推力同值）。**多表 `.wtg` 禁止与覆盖同用**
   （覆盖无从定位到某一张 → INPUT），此时密度必须写在各表 `AirDensity` 上。
-- **`version-name` 只是文本标签**：写进曲线行 `WTTypeCurve.Version` 与
-  `WTTypeVersion.Name`；多套曲线用同一文本是合法的（GUI 的 23 条样本就是这样），
-  **不参与**曲线区分。〔推断〕同 collection 内两条曲线靠 `(AirDensity,
-  TurbulenceIntensity, Version)` 组合区分，但没有任何库级约束；计算端按密度取哪条
-  不可见（schema 只有 `OPTWTLTypeConfiguration.SelectedPowerCurve_Id` 这类单选结果列）。
+- **`version-name` 是版本选择的过滤键（W19 修正）**：写进曲线行 `WTTypeCurve.Version`
+  与 `WTTypeVersion.Name`；MUP `GetPowerCurves/GetThrustCurves/GetCurves` 按
+  `curve.Version == version` 过滤（IL 证据见上），`GetAvailableVersions` 从曲线 Version
+  去重。同一版本内多套曲线用同一文本是合法的（GUI 的 23 条样本就是这样），版本内靠
+  `AirDensity` 区分；**不同版本可以同密度**（过滤先按版本，再按密度）。选版本/密度
+  的落点仍是单选结果列（`OPTWTLTypeConfiguration.SelectedPowerCurve_Id` 一类）。
+- **直接选用库内机型（引用模式）**：`existing-type`/`existing-version` 让 turbine 行走
+  `--verify-existing`——只校验「版本行存在 **且** 功率/推力集合里 `Version=<名字>` 的
+  曲线行都非空」，**不写任何行**。两侧不一致（只有版本行、没有曲线）拒绝并提示先
+  `--on-existing add-version` 补曲线；引用模式不读 `.wtg`。
 - **曲线 TI（湍流强度）无输入口**：功率曲线 `TurbulenceIntensity` 固定落
   `-100` 哨兵（=未指定）、推力曲线落 `NULL`（与 GUI 金样一致）；
   Excel 无 `element-ti` 列、CLI 无对应参数。综合 sheet 的 `element-use-turbulence`
@@ -686,7 +709,7 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
   在当前库为空壳，GUI 从 `.wtg` 建型也不填）；`.wtg` 的 `ManufacturerName` /
   `SuggestedHeights` 只记入 `plan.json` 的 `not_persisted`。计算轮毂高度取元素 `z`。
 
-**同名机型处置（`--on-existing`，2026-11-25）**：缺省 `fail` = 同名即拒（退出码 6）。
+**同名机型处置（`--on-existing`，W19 更新）**：缺省 `fail` = 同名即拒（退出码 6）。
 运行前全面预检（总控台默认勾选）会在写任何库行/文件之前检查 turbine sheet 的每个
 `name`，命中即停链并返回 `turbine_collisions`，由对话框一次性选择：
 
@@ -696,6 +719,18 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 - `replace`：在同一事务里把旧同名行改名归档为 `<name>~old-<8hex>`（保留旧 Id 与
   其他站点/快照的既有引用），再用本次 `.wtg` 重建同名机型；写后校验同时核「旧行
   已归档 + 原名唯一」，失败自动回滚会把旧名还原。同名行不唯一时拒绝自动覆盖。
+  多版本版式下 `replace` 只作用于**首版本行**（旧行归档 → 重建 v1），v2..vN 再
+  `add-version` 追加。
+- `add-version`：在既有机型下追加一个版本（既有 power/thrust 集合里写
+  `Version=<版本名>` 的 2×N 条曲线行 + 缺失的 `WTTypeVersion` 行），类型级
+  Design/Certification/Hub/Document 不动。版本名已有曲线行 → 按
+  `version-on-existing`：`fail`（缺省，退出码 6）/`skip`（不写任何行）；
+  版本行存在但无曲线 → 复用该行并追加曲线（`plan.json` 里有 warning 说明）；
+  同版本同密度 → 拒绝，跨版本同密度允许。写后校验：类型行未变、版本行恰 1、
+  每集合 `Version=<名字>` 行数 = N、其他版本曲线数未变、blob 逐字节一致；
+  `rollback.sql` 只删本次新增的曲线行（按新 Id）与本次新增的版本行。
+- 预检对 `add-version` **不误报同名阻断**：只校验类型级子树齐全，并把
+  「本次版本名已在曲线侧存在」作为提示（最终判定归写者）。
 
 ### 5.7 element
 
