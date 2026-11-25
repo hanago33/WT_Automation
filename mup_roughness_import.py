@@ -1263,6 +1263,44 @@ def _register_conflicts(db: str, title: str, rel_path: str) -> list[mw.ImportIss
     return issues
 
 
+ON_EXISTING_CHOICES = ("fail", "skip", "replace")
+
+
+def _normalize_on_existing(value) -> str:
+    text = str(value or "fail").strip().lower()
+    if text not in ON_EXISTING_CHOICES:
+        raise ValueError("--on-existing 只能是 %s（收到 %r）"
+                         % ("/".join(ON_EXISTING_CHOICES), value))
+    return text
+
+
+def copy_vault_rel(src_path) -> str:
+    """复制模式的目标相对路径（vault 文件落点的唯一口径）。"""
+    return f"{ROUGHNESS_REL}\\{Path(src_path).name}"
+
+
+def probe_copy_target(db: str, src_path, title: Optional[str], backend) -> dict:
+    """运行前预检：vault 是否已有同名文件 + 库内同名/同路径冲突（只读）。
+
+    不解析 GeoTIFF、不写库、不碰 vault；skip_ok 只代表大小一致，内容核对
+    仍由 apply 时写后校验同口径（本地/深校验含 MD5）执行。
+    """
+    src = Path(src_path)
+    rel = copy_vault_rel(src)
+    probe = mvw.probe_file(backend, rel, src)
+    name = str(title or "").strip() or src.stem
+    issues = _register_conflicts(db, name, rel)
+    probe["kind"] = "roughness"
+    probe["title"] = name
+    probe["checked"] = True
+    probe["db_conflicts"] = [i.message for i in issues
+                             if i.code == mw.ImportCode.CONFLICT]
+    probe["db_check_error"] = [i.message for i in issues
+                               if i.code == mw.ImportCode.DB_GUARD]
+    probe["skip_ok"] = bool(probe.get("exists") and probe.get("size_matches"))
+    return probe
+
+
 def build_register_plan(spec: RegisterSpec, db: str,
                         owner_id: Optional[str] = None) -> mw.ImportResult:
     """复制登记计划：逐列按 IL 证据还原 Files + GeoData 两行（不写库）。
@@ -1538,7 +1576,7 @@ def _verify_register(db: str, plan: RegisterPlan, vault_root: Path) -> mw.Import
 
 def apply_register_plan(db: str, plan: RegisterPlan, vault_root=None,
                         allow_prod: bool = False, file_journal=None,
-                        vault_backend=None) -> mw.ImportResult:
+                        vault_backend=None, on_existing: str = "fail") -> mw.ImportResult:
     """落地登记：单事务写两行 + 写后校验（失败自动回滚）。
 
     两种模式（由 plan.copy_file 决定）：
@@ -1546,12 +1584,20 @@ def apply_register_plan(db: str, plan: RegisterPlan, vault_root=None,
         写库失败/校验失败 → 撤库 **并** 撤掉刚复制的那个文件（journal 优先）。
       · 采用模式（--adopt-vault-file）：文件**已经在** vault 里 ⇒ 不复制、
         **不写 journal**、失败回滚**绝不**碰原文件（只撤库里的两行）。仅本地 vault。
+
+    on_existing（只影响复制模式）：fail=目标已存在即拒绝（缺省）；
+    skip=不上传、沿用既有文件（要求与本次源文件在写后校验同口径下一致）；
+    replace=journaled 覆盖（没有 journal 一律拒绝，旧字节会被备份）。
     """
     if mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if not mw.is_prod_db(db) and not apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    try:
+        on_existing = _normalize_on_existing(on_existing)
+    except ValueError as exc:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
     backend = vault_backend
     own_backend = False
     if backend is None:
@@ -1563,28 +1609,48 @@ def apply_register_plan(db: str, plan: RegisterPlan, vault_root=None,
         own_backend = True
     rel = plan.vault_rel_path
     journal = None
+    skip_upload = False
     try:
         if plan.copy_file:
             if backend.exists(rel):
-                return mw.ImportResult(
-                    False, mw.ImportCode.CONFLICT,
-                    f"vault 目标文件已存在: {backend.uri_for(rel)}")
+                if on_existing == "fail":
+                    return mw.ImportResult(
+                        False, mw.ImportCode.CONFLICT,
+                        f"vault 目标文件已存在: {backend.uri_for(rel)}")
+                if on_existing == "skip":
+                    try:
+                        backend.verify(rel, expect_size=plan.size_bytes,
+                                       expect_md5=plan.md5,
+                                       deep=mvw.verify_bytes_enabled())
+                    except mvw.VaultError as exc:
+                        return mw.ImportResult(
+                            False, mw.ImportCode.CONFLICT,
+                            "不能跳过上传：既有 vault 文件与本次粗糙度源文件不一致"
+                            f"（{backend.uri_for(rel)}）：{exc}；"
+                            "请改选「覆盖」或取消本次写入")
+                    skip_upload = True
             try:
                 journal = mup_file_journal.as_journal(file_journal)
             except mup_file_journal.FileJournalError as exc:
                 return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                        f"文件 journal 不可用: {exc}")
-            try:
-                # 复制/上传之前先落记录：目标按本接口约定必须不存在（上面已判
-                # CONFLICT），digest 取源文件字节，撤销时校验「确实还是我写的这份」。
-                mvw.journaled_write_file(
-                    backend, rel, plan.source_path, journal=journal,
-                    owner="roughness-register")
-            except (mvw.VaultError, mup_file_journal.FileJournalError, OSError) as exc:
-                cleanup = _rollback_file_journal(journal)
-                return mw.ImportResult(False, mw.ImportCode.DB_WRITE,
-                                       f"Vault 写入失败: {exc}",
-                                       data={"file_journal": cleanup})
+            if on_existing == "replace" and not skip_upload and journal is None:
+                return mw.ImportResult(
+                    False, mw.ImportCode.DB_GUARD,
+                    "覆盖既有 vault 文件需要文件 journal（本地备份旧字节 / FTP 下载旧字节"
+                    "留底）；本次没有可用 journal，拒绝覆盖。请在编排器里启用文件 journal，"
+                    "或改选「跳过上传」")
+            if not skip_upload:
+                try:
+                    # 复制/上传之前先落记录；replace 时 journal 先备份/下载旧字节。
+                    mvw.journaled_write_file(
+                        backend, rel, plan.source_path, journal=journal,
+                        owner="roughness-register")
+                except (mvw.VaultError, mup_file_journal.FileJournalError, OSError) as exc:
+                    cleanup = _rollback_file_journal(journal)
+                    return mw.ImportResult(False, mw.ImportCode.DB_WRITE,
+                                           f"Vault 写入失败: {exc}",
+                                           data={"file_journal": cleanup})
         else:
             # 采用模式：目标就是**既有**本地文件（原样保留，含子目录）。
             # 不复制、不写 journal、任何失败路径都不删它。
@@ -1599,7 +1665,9 @@ def apply_register_plan(db: str, plan: RegisterPlan, vault_root=None,
                     f"待采用的 vault 文件不存在: {backend.uri_for(rel)}")
         ok, out, err = mw._run_sql(db, plan.sql)
         if not ok:
-            cleanup = _cleanup_after_failure(plan, backend, rel, journal)
+            cleanup = ({"ok": True, "skipped": "跳过上传：保留既有 vault 文件"}
+                       if skip_upload
+                       else _cleanup_after_failure(plan, backend, rel, journal))
             return mw.ImportResult(False, mw.ImportCode.DB_WRITE,
                                    f"写库失败: {err or out}",
                                    data={"file_journal": cleanup})
@@ -1608,11 +1676,15 @@ def apply_register_plan(db: str, plan: RegisterPlan, vault_root=None,
             # 写后校验失败 → 先撤库，再撤文件；两者结果都进 payload。
             # 采用模式**只**撤库里的两行：原文件是既有的，绝不能删。
             db_rollback = mw._rollback_db(db, plan.rollback_sql)
-            cleanup = _cleanup_after_failure(plan, backend, rel, journal)
+            cleanup = ({"ok": True, "skipped": "跳过上传：保留既有 vault 文件"}
+                       if skip_upload
+                       else _cleanup_after_failure(plan, backend, rel, journal))
             data = dict(verified.data or {})
             data["db_rollback"] = db_rollback
             data["file_journal"] = cleanup
             data["auto_rollback"] = db_rollback
+            if skip_upload:
+                data["upload_skipped"] = True
             failures = []
             if not db_rollback["ok"]:
                 failures.append("DB 回滚失败: %s" % (
@@ -1627,6 +1699,13 @@ def apply_register_plan(db: str, plan: RegisterPlan, vault_root=None,
                 message = "%s；%s" % (message, "；".join(failures))
             return mw.ImportResult(False, verified.code, message, data=data,
                                    issues=verified.issues)
+        if skip_upload:
+            return mw.ImportResult(
+                True, verified.code,
+                "写入并校验通过（vault 文件已存在，按预检选择跳过上传）",
+                data={**(verified.data or {}), "upload_skipped": True,
+                      "file_journal": {"ok": True,
+                                       "skipped": "跳过上传：沿用既有 vault 文件"}})
         return verified
     finally:
         if own_backend and backend is not None:
@@ -1664,13 +1743,21 @@ def _rollback_file_journal(journal) -> dict:
 
 def run_register(spec: RegisterSpec, db: str, apply: bool = False,
                  allow_prod: bool = False, out_dir: Optional[Path] = None,
-                 vault_root: Optional[Path] = None, file_journal=None) -> mw.ImportResult:
-    """登记编排：默认 dry-run（只产 plan.json / apply.sql / rollback.sql）。"""
+                 vault_root: Optional[Path] = None, file_journal=None,
+                 on_existing: str = "fail") -> mw.ImportResult:
+    """登记编排：默认 dry-run（只产 plan.json / apply.sql / rollback.sql）。
+
+    on_existing：vault 目标同名文件的处置（fail/skip/replace，语义见 apply_register_plan）。
+    """
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if apply and not apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    try:
+        on_existing = _normalize_on_existing(on_existing)
+    except ValueError as exc:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
 
     issues = spec.validate()
     if issues:
@@ -1709,25 +1796,50 @@ def run_register(spec: RegisterSpec, db: str, apply: bool = False,
     (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
     (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
 
+    vault_target = None
+    dry_warnings: list[str] = []
+    if plan.copy_file:
+        vault_target = probe_copy_target(db, plan.source_path, spec.title, write_root)
+        if vault_target.get("exists"):
+            state = "与本次源文件大小一致" if vault_target.get("size_matches") \
+                else "与本次源文件大小不一致"
+            dry_warnings.append(
+                "vault 目标文件已存在（%s，%s）；按当前 --on-existing=%s，"
+                "--apply 时%s" % (
+                    vault_target.get("uri"), state, on_existing,
+                    "会跳过上传并沿用既有文件" if on_existing == "skip"
+                    else ("会用本次源文件覆盖（journal 备份旧字节）"
+                          if on_existing == "replace"
+                          else "会被拒绝（选择 skip/replace 或取消本次写入）")))
+
     if not apply:
         return mw.ImportResult(True, mw.ImportCode.OK, "dry-run 完成（未写库、未复制文件）",
                                data={"plan": plan.to_dict(), "out_dir": str(work),
-                                     "vault": vault_note,
+                                     "vault": vault_note, "vault_target": vault_target,
+                                     "warnings": dry_warnings,
                                      "footprint_corners": planned.data.get("footprint_corners")})
 
     applied = apply_register_plan(db, plan, write_root, allow_prod=allow_prod,
-                                  file_journal=file_journal)
+                                  file_journal=file_journal, on_existing=on_existing)
     if not applied.ok:
         return mw.ImportResult(False, applied.code, applied.message, data={
             "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
             "out_dir": str(work), "vault": vault_note, "verify": applied.data,
+            "vault_target": vault_target,
             "file_journal": applied.data.get("file_journal"),
             "db_rollback": applied.data.get("db_rollback"),
-            "auto_rollback": applied.data.get("auto_rollback")})
-    return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
+            "auto_rollback": applied.data.get("auto_rollback"),
+            "upload_skipped": bool(applied.data.get("upload_skipped")),
+            "warnings": dry_warnings})
+    return mw.ImportResult(True, mw.ImportCode.OK,
+                           applied.message if applied.data.get("upload_skipped")
+                           else "写入并校验通过", data={
         "plan": plan.to_dict(), "verify": applied.data, "out_dir": str(work),
         "vault_file": write_root.uri_for(plan.vault_rel_path), "vault": vault_note,
-        "file_journal": applied.data.get("file_journal")})
+        "vault_target": vault_target,
+        "upload_skipped": bool(applied.data.get("upload_skipped")),
+        "file_journal": applied.data.get("file_journal"),
+        "warnings": dry_warnings})
 
 
 def run_adopt(spec: RegisterSpec, db: str, apply: bool = False,
@@ -1822,7 +1934,8 @@ def run_tif_mount(register_spec: RegisterSpec, mount_spec: RoughnessSpec,
                   db: str, apply: bool = False, allow_prod: bool = False,
                   out_dir: Optional[Path] = None,
                   vault_root: Optional[Path] = None,
-                  file_journal=None) -> mw.ImportResult:
+                  file_journal=None,
+                  on_existing: str = "fail") -> mw.ImportResult:
     """项目本地 tif：登记进副本 vault（Files+GeoData）→ 同一次调用挂到站点。
 
     为什么合并：粗糙度挂载只认 `dbo.GeoData` 里已登记的条目；分两步调用时，
@@ -1841,7 +1954,7 @@ def run_tif_mount(register_spec: RegisterSpec, mount_spec: RoughnessSpec,
 
     registered = run_register(register_spec, db, apply=apply, allow_prod=allow_prod,
                               out_dir=register_work, vault_root=vault_root,
-                              file_journal=file_journal)
+                              file_journal=file_journal, on_existing=on_existing)
     if not registered.ok:
         return registered
     register_plan = registered.data.get("plan") or {}
@@ -2022,6 +2135,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file-journal",
                    help="文件 journal 路径（编排器传入）：--tif/--register-file 把新建的 "
                         "vault 文件记录进去，链级回滚按它撤文件；挂载模式忽略")
+    p.add_argument("--on-existing", dest="on_existing", default="fail",
+                   choices=ON_EXISTING_CHOICES,
+                   help="vault 目标同名文件已存在时的处置（只对 --tif/--register-file "
+                        "复制模式生效）：fail=拒绝（缺省）；skip=不上传、沿用既有文件"
+                        "（要求与本次源文件大小一致，本地/深校验时还要求 MD5 一致）；"
+                        "replace=journaled 覆盖（需要 --file-journal 备份旧字节）")
     p.add_argument("--title", help="登记条目标题 GeoData.Title（默认取文件名去扩展名）")
     p.add_argument("--description", help="登记条目描述 GeoData.Description（默认空串）")
     p.add_argument("--access-level", type=int, default=2, choices=(0, 1, 2),
@@ -2058,9 +2177,17 @@ def main(argv: Optional[list[str]] = None) -> int:
               "前者把文件复制进 vault，后者登记 vault 里已有的文件")
         return 2
     if args.adopt_vault_file:
+        if args.on_existing != "fail":
+            print("[FAIL] --on-existing 只对 --tif/--register-file 复制模式生效："
+                  "采用模式不复制文件，既有文件必须保留")
+            return 2
         return _main_adopt(args)
     if args.register_file:
         return _main_register(args)
+    if args.on_existing != "fail":
+        print("[FAIL] --on-existing 只对 --tif/--register-file 复制模式生效："
+              "站点挂载不写 vault 文件")
+        return 2
     spec = RoughnessSpec(
         site=args.site or "", case=args.case, source=args.source or "",
         geodata=args.geodata, index_file=args.index_file,
@@ -2108,7 +2235,7 @@ def _main_register(args: argparse.Namespace) -> int:
         spec, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
         out_dir=Path(args.out_dir) if args.out_dir else None,
         vault_root=args.vault_root or None,  # 不 Path()：FTP URI 交给后端解析
-        file_journal=args.file_journal)
+        file_journal=args.file_journal, on_existing=args.on_existing)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
     else:
@@ -2163,7 +2290,8 @@ def _main_tif(args: argparse.Namespace) -> int:
         register_spec, mount_spec, args.db, apply=args.apply,
         allow_prod=args.danger_write_prod,
         out_dir=Path(args.out_dir) if args.out_dir else None,
-        vault_root=args.vault_root, file_journal=args.file_journal)
+        vault_root=args.vault_root, file_journal=args.file_journal,
+        on_existing=args.on_existing)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
     else:

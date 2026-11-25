@@ -824,5 +824,76 @@ class TestTerrainAdoptVaultFile(unittest.TestCase):
             self.assertEqual(res3.code, t.ImportCode.INPUT)
 
 
+class TestGroundElevationSampling(unittest.TestCase):
+    """sample_ground_elevations：最近邻像元、EPSG 闸、NoData、多分幅顺序。"""
+
+    def _dem(self, path, *, values, origin=(100.0, 200.0), scale=10.0,
+             epsg=None, nodata=None):
+        try:
+            from PIL import Image
+            import numpy as np
+        except ImportError:
+            self.skipTest("Pillow/numpy 不可用")
+        info = {
+            33550: (float(scale), float(scale), 0.0),
+            33922: (0.0, 0.0, 0.0, float(origin[0]), float(origin[1]), 0.0),
+        }
+        if epsg is not None:
+            info[34735] = (1, 1, 0, 1, 3072, 0, 1, int(epsg))
+        if nodata is not None:
+            info[42113] = str(nodata)
+        array = np.asarray(values, dtype="float32")
+        Image.fromarray(array, mode="F").save(str(path), tiffinfo=info)
+        return array
+
+    def test_nearest_pixel_uses_mup_center_convention(self):
+        """MUP 把 tiepoint 当 (0,0) 像元中心：坐标=中心时取第 0 像元。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.tif"
+            self._dem(path, values=[[10.0, 20.0], [30.0, 40.0]])
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 100.0, "y": 200.0}])
+            self.assertEqual(res["values"]["A"]["value"], 10.0)
+            res2 = t.sample_ground_elevations(
+                [path], [{"label": "B", "x": 110.0, "y": 190.0}])
+            self.assertEqual(res2["values"]["B"]["value"], 40.0)
+
+    def test_epsg_mismatch_is_skipped_with_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.tif"
+            self._dem(path, values=[[1.0]], epsg=4531)
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 100.0, "y": 200.0}],
+                target_epsg=4528)
+            self.assertEqual(res["values"], {})
+            self.assertTrue(any("EPSG:4531" in text and "4528" in text
+                                for text in res["problems"]), res["problems"])
+
+    def test_nodata_and_out_of_range_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.tif"
+            self._dem(path, values=[[-9999.0, 5.0]], nodata=-9999)
+            res = t.sample_ground_elevations(
+                [path],
+                [{"label": "A", "x": 100.0, "y": 200.0},     # NoData 像元
+                 {"label": "B", "x": 500.0, "y": 200.0}])    # 范围外
+            self.assertEqual(res["values"], {})
+            self.assertTrue(any("NoData" in text or "覆盖范围" in text
+                                for text in res["problems"]), res["problems"])
+
+    def test_first_tile_in_plan_order_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "first.tif"
+            second = Path(tmp) / "second.tif"
+            self._dem(first, values=[[11.0]], origin=(100.0, 200.0))
+            self._dem(second, values=[[22.0]], origin=(100.0, 200.0))
+            res = t.sample_ground_elevations(
+                [first, second], [{"label": "A", "x": 100.0, "y": 200.0}])
+            self.assertEqual(res["values"]["A"]["value"], 11.0)
+            res_rev = t.sample_ground_elevations(
+                [second, first], [{"label": "A", "x": 100.0, "y": 200.0}])
+            self.assertEqual(res_rev["values"]["A"]["value"], 22.0)
+
+
 if __name__ == "__main__":
     unittest.main()

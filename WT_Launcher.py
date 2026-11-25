@@ -5140,9 +5140,19 @@ class LauncherApp:
             activebackground=theme["card"], activeforeground=theme["text"],
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side=tk.LEFT, padx=(0, 12))
-        self.wizard_skip_synthesis_var = tk.BooleanVar(value=True)
+        # 运行前全面预检（用户 2026-11-25 第 2 条）：写任何库行/文件之前，检查目标库
+        # 同名与 vault 既有文件；命中时停下让用户选「跳过上传/覆盖」，不静默覆盖。
+        self.wizard_vault_preflight_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            row3, text="跳过综合分析（新站点无既有综合卡）",
+            row3, text="运行前全面预检（库/vault 同名检查）",
+            variable=self.wizard_vault_preflight_var,
+            bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
+            activebackground=theme["card"], activeforeground=theme["text"],
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 12))
+        self.wizard_skip_synthesis_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            row3, text="跳过综合分析（只建 CFD，之后单独补综合）",
             variable=self.wizard_skip_synthesis_var,
             bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
             activebackground=theme["card"], activeforeground=theme["text"],
@@ -5163,8 +5173,12 @@ class LauncherApp:
         ).pack(side=tk.LEFT, padx=(8, 0))
         tk.Label(
             step3,
-            text="说明：综合分析需要库里已有同 Case 的综合卡作为编号/克隆基线，"
-                 "新站点从零建时该步会 fail-closed。先完成 CFD 计算，之后再单独补建综合。",
+            text="说明：新站点从零建综合走「首种子 + PCM 键源」，不需要库里已有综合卡。"
+                 "生成工作簿时会用项目地形 tif 采样每个机位/测风点的地面高程并自动开启 "
+                 "element.pcm；采样不到的元素会在预检里列出，按提示补齐后重试即可。"
+                 "「运行前全面预检」会在写任何东西之前检查目标库同名记录与 vault 既有文件，"
+                 "发现同名时停下来让你选「跳过上传/覆盖」，不会静默覆盖；不想检查可取消勾选。"
+                 "只有想先算 CFD、稍后单独补建综合时才勾选「跳过综合分析」。",
             bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w", justify="left", wraplength=980,
         ).pack(fill=tk.X, pady=(4, 0))
@@ -6422,7 +6436,7 @@ class LauncherApp:
             dry_run = "否（写入主库）"
         else:
             dry_run = "否（写入副本库）"
-        skip_syn = "是（新站点不建综合卡）" if bool(self.wizard_skip_synthesis_var.get()) else "否"
+        skip_syn = "是（本次不建综合）" if bool(self.wizard_skip_synthesis_var.get()) else "否"
         _kv(outputs, "工作簿", workbook)
         _kv(outputs, "产物目录", out_dir)
         _kv(outputs, "目标 vault", vault_text)
@@ -7702,7 +7716,7 @@ class LauncherApp:
         self._wizard_set_status("副本库已创建，正在开始全链构建…", "info")
         self._wizard_launch_chain(db)
 
-    def _wizard_launch_chain(self, db, allow_prod=False):
+    def _wizard_launch_chain(self, db, allow_prod=False, vault_on_existing=""):
         prod_target = self._wizard_db_is_prod(db)
         allow_prod = bool(allow_prod and prod_target)
         apply = not bool(self.wizard_dry_run_var.get())
@@ -7769,6 +7783,10 @@ class LauncherApp:
             "skip_synthesis": bool(self.wizard_skip_synthesis_var.get()),
             "apply": apply,
             "allow_prod": allow_prod,
+            "vault_preflight": bool(
+                getattr(self, "wizard_vault_preflight_var", None)
+                and self.wizard_vault_preflight_var.get()),
+            "vault_on_existing": str(vault_on_existing or "fail"),
         }
         # 项目参数预览里保存的覆盖值（CFD 核数 / 综合并行核数 / 粗糙度源与索引 / 绘图步长）
         params.update(self._wizard_param_overrides(
@@ -7927,6 +7945,31 @@ class LauncherApp:
         self._wizard_set_busy(False)
         self._wizard_set_progress_indeterminate(False)
         report = getattr(self, "_excel_chain_last_report", None) or {}
+        # 运行前预检命中（且只有 vault 文件冲突、不是库内同名）：先让用户决断，
+        # 再按同一目标/同一库名重跑；此时链还没写任何库行/文件。
+        if isinstance(report, dict) and report.get("failure_stage") == "preflight" \
+                and self._wizard_vault_choice_possible(report):
+            db = str(getattr(self, "_wizard_last_db", "") or report.get("db") or "")
+            policy = self._wizard_ask_vault_policy(
+                "全链构建", db, report.get("vault_collisions") or {},
+                allow_prod=bool(getattr(self, "_wizard_last_allow_prod", False)),
+                dry_run=not bool(getattr(self, "_wizard_last_apply", True)))
+            if policy:
+                self._append_log(
+                    "预检处置：{}；按同一目标重跑…".format(
+                        "覆盖既有 vault 文件（journal 备份旧字节）"
+                        if policy == "replace" else "跳过上传、沿用既有 vault 文件"),
+                    tag="warning")
+                self._wizard_launch_chain(
+                    db, allow_prod=bool(getattr(self, "_wizard_last_allow_prod", False)),
+                    vault_on_existing=policy)
+                return
+            self._wizard_set_status("已取消：没有写任何东西。", "muted")
+            self._datalayer_dlg(
+                "showinfo", "全链构建",
+                "已取消：运行前预检发现 vault 已有同名文件，本次没有写入任何库行/文件。\n"
+                "如需继续，可重新点「开始全链构建」并在预检提示里选择跳过或覆盖。")
+            return
         steps = report.get("steps") or []
         dry_run = self._wizard_is_dry_run(report)
         self._wizard_reset_stages()
@@ -8000,6 +8043,113 @@ class LauncherApp:
             self._append_log("全链构建失败：{}".format(self._wizard_last_error or text), tag="error")
             self._datalayer_dlg("showerror", "全链构建", text)
 
+    @staticmethod
+    def _wizard_vault_choice_possible(report):
+        """预检失败是否属于「可用跳过/覆盖解决」的 vault 文件冲突。
+
+        库内同名（Files.Path/GeoData.Title 已存在）换文件策略也解决不了——
+        那种情况直接照旧展示失败原因，由人清理库内旧记录或换名称。
+        """
+        collisions = (report or {}).get("vault_collisions") or {}
+        targets = collisions.get("targets") or []
+        if not any(t.get("exists") for t in targets):
+            return False
+        return not any(t.get("db_conflicts") or t.get("db_check_error")
+                       for t in targets)
+
+    def _wizard_ask_vault_policy(self, label, db, collisions, allow_prod=False,
+                                 dry_run=False):
+        """运行前预检对话框：skip / replace / 取消（缺省取消，绝不静默覆盖）。"""
+        targets = [t for t in (collisions.get("targets") or []) if t.get("exists")]
+        lines = []
+        for target in targets:
+            kind = {"terrain": "地形", "roughness": "粗糙度",
+                    "weather": "气象"}.get(str(target.get("kind")), str(target.get("kind")))
+            state = "大小与本次源文件一致" if target.get("size_matches") \
+                else "大小与本次源文件不一致"
+            lines.append("· {}「{}」：{}\n  （{}）".format(
+                kind, target.get("title") or "", target.get("uri") or "",
+                state))
+        skip_ok = all(t.get("skip_ok") for t in targets)
+        target_db = "主库" if allow_prod else "副本库"
+        if dry_run:
+            intro = ("本次是试运行（不写库）。检查到 vault 里已有下列同名文件；"
+                     "选择处置方式后会用同一设置再跑一遍试运行：\n\n")
+        else:
+            intro = ("本次准备写入{} {}。写任何东西之前检查到 vault 里已有下列同名文件：\n\n"
+                     .format(target_db, db or "（目标库）"))
+        message = intro + (
+            "{}\n\n请选择处置方式：\n"
+            "· 跳过上传：不重传，库记录仍指向既有文件（要求大小/内容一致）；\n"
+            "· 覆盖：用本次文件覆盖，旧字节先备份进 journal，失败可还原；\n"
+            "· 取消：本次什么都不写。"
+        ).format("\n".join(lines))
+        if getattr(self, "root", None) is None:
+            answer = self._datalayer_dlg("askyesno", label, message)
+            return ("skip" if skip_ok else "replace") if answer else ""
+        theme = self.theme
+        dialog = tk.Toplevel(self.root)
+        dialog.title(label)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 820, 470)
+        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text="运行前预检：vault 已有同名文件",
+            font=("Microsoft YaHei UI", 14, "bold"),
+            bg=theme["bg"], fg=theme["text"], anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            body, text=message, font=("Microsoft YaHei UI", 9), bg=theme["bg"],
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=760,
+        ).pack(fill=tk.X, pady=(8, 12))
+        result = {"value": ""}
+
+        def _choose(value):
+            result["value"] = value
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM)
+        tk.Button(
+            buttons, text="取消（什么都不写）", command=lambda: _choose(""),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=16, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            buttons, text="覆盖（备份旧字节）", command=lambda: _choose("replace"),
+            bg=theme["warning_soft"], fg=theme["warning_text"], relief=tk.FLAT,
+            padx=14, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["warning_soft"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        skip_button = tk.Button(
+            buttons, text="跳过上传（沿用既有文件）", command=lambda: _choose("skip"),
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme["success_hover"],
+        )
+        skip_button.pack(side=tk.RIGHT)
+        if not skip_ok:
+            skip_button.config(
+                state=tk.DISABLED, bg=theme["text_disabled"], cursor="arrow")
+            tk.Label(
+                body, text="提示：既有文件与本次源文件大小不一致，不能跳过上传；"
+                           "只能覆盖，或取消后自行核对文件。",
+                font=("Microsoft YaHei UI", 8), bg=theme["bg"],
+                fg=theme["warning_text"], anchor="w", justify="left", wraplength=760,
+            ).pack(fill=tk.X, pady=(6, 0))
+        dialog.protocol("WM_DELETE_WINDOW", lambda: _choose(""))
+        dialog.bind("<Escape>", lambda _event: _choose(""))
+        self.root.wait_window(dialog)
+        return result["value"]
+
     def _wizard_plain_summary(self, code, report):
         """退出码 + 报告 → 人话总结（不堆 exit code / manifest 路径）。
 
@@ -8068,8 +8218,7 @@ class LauncherApp:
                     lines.extend(details)
                 if getattr(self, "_wizard_last_skip_synthesis", False):
                     lines.append(
-                        "综合分析：按设置跳过（新站点没有既有综合卡）。"
-                        "先发送 CFD 计算，算完后再单独补建综合分析。")
+                        "综合分析：按设置跳过。先发送 CFD 计算，算完后再单独补建综合分析。")
             lines.extend([
                 "",
                 "本次完成 {} 个环节{}。".format(
@@ -8103,6 +8252,11 @@ class LauncherApp:
                 getattr(self, "_wizard_last_error", "") or
                 (report or {}).get("stopped") or "链在准备阶段停下，具体原因见运行日志")
         lines = [head]
+        if str((report or {}).get("failure_stage") or "") == "preflight":
+            preflight_errors = [str(e) for e in (report or {}).get("errors") or []]
+            if preflight_errors:
+                lines.append("运行前预检发现（未写任何库行/文件）：")
+                lines.extend("· " + item for item in preflight_errors[:8])
         blocker = str(getattr(self, "_wizard_last_blocker", "") or "").strip()
         if blocker:
             text_body = blocker.replace("[WARN] [预检-blocking]", "").strip()
@@ -8111,8 +8265,10 @@ class LauncherApp:
                 lines.append("卡住的预检项：{}。".format(first_sentence))
             if "综合" in text_body:
                 lines.append(
-                    "这是已知边界：新站点没有既有综合卡，综合分析无法从零创建。"
-                    "可勾选「跳过综合分析」先完成其余环节，算完 CFD 后再补建。")
+                    "零综合首种子需要 PCM 键源：element 行必须全部有地面高程且 pcm=true。"
+                    "生成工作簿时会用地形 tif 自动采样；如果仍有元素缺高程，按运行日志里的"
+                    "「地面高程采样」提示补齐后重试。也可以勾选「跳过综合分析」先完成其余"
+                    "环节，算完 CFD 后再补建。")
         summary = (report or {}).get("rollback_summary")
         if not dry_run and isinstance(summary, dict) and summary:
             if summary.get("ok"):
@@ -13583,8 +13739,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     self._excel_chain_last_report = {}
                     return 2, ""
                 if dropped:
-                    log("[WARN] 已按设置删除综合分析页：新站点没有既有综合卡，"
-                        "本次不创建综合；先算 CFD，之后再单独补建。", "warning")
+                    log("[WARN] 已按设置删除综合分析页：本次不创建综合；"
+                        "先算 CFD，之后再单独补建。", "warning")
         elif not xlsx.is_file():
             log("[FAIL] 工作簿不存在：{}".format(xlsx), "error")
             self._excel_chain_last_report = {}
@@ -13625,7 +13781,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             try:
                 report = mup_excel_build.run_chain(
                     xlsx, params["db"], bool(params.get("apply")), out_dir,
-                    vault_root=vault_root or None, allow_prod=allow_prod)
+                    vault_root=vault_root or None, allow_prod=allow_prod,
+                    vault_preflight=bool(params.get("vault_preflight")),
+                    vault_on_existing=str(
+                        params.get("vault_on_existing") or "fail"))
             except mup_excel_build.BuildError as exc:
                 log("[FAIL] 输入/校验失败：{}".format(exc), "error")
                 self._excel_chain_last_report = {}

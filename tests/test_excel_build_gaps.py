@@ -1469,5 +1469,126 @@ class TestVerifyEntryPayload(unittest.TestCase):
         self.assertEqual(eb._verify_entry_payload({"ok": True, "data": {}}), {})
 
 
+class TestVaultPreflight(unittest.TestCase):
+    """运行前 vault 预检：命中即停链（不调任何接口），policy 由调用方决定后重跑。"""
+
+    SITE = ["样例站", "描述", "WT", "private", 1.0, 2.0, 3.0, "", None]
+
+    def _book(self, tmp: Path, tif: Path) -> Path:
+        terrain = ["样例站", None, str(tif), "地形A", 4531, None, None, None,
+                   None, None, None, None, None, None, 0, None, None, None,
+                   None, None, None]
+        return _write_book({"site": [self.SITE], "terrain": [terrain]})
+
+    def _vault_with(self, tmp: Path, name: str, payload: bytes) -> Path:
+        vault = tmp / "vault"
+        target = vault / "DATAFILES" / "OROGRAPHY" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        return vault
+
+    def test_existing_target_blocks_before_any_call(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tif = tmp / "dem.tif"
+            tif.write_bytes(b"TIFFDATA")
+            vault = self._vault_with(tmp, "dem.tif", b"TIFFDATA")
+            calls = []
+
+            def _runner(script, command, work_dir):
+                calls.append(command)
+                return {"exit_code": 0, "ok": True, "message": "ok",
+                        "code": "ok", "issues": [], "data": {}}
+
+            with patch.object(eb.mw, "_query_rows", return_value=[]):
+                report = eb.run_chain(
+                    self._book(tmp, tif), "MUPLocalDb_x_verify", apply=True,
+                    out_dir=tmp / "out", vault_root=str(vault),
+                    query_rows=_fake_rows(1), runner=_runner,
+                    vault_preflight=True)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["failure_stage"], "preflight")
+            self.assertEqual(calls, [])
+            self.assertEqual(report["steps"], [])
+            target = report["vault_collisions"]["targets"][0]
+            self.assertTrue(target["exists"])
+            self.assertTrue(target["skip_ok"])
+            self.assertTrue(any("已有同名文件" in e for e in report["errors"]))
+
+    def test_skip_policy_forwards_on_existing_to_writer(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tif = tmp / "dem.tif"
+            tif.write_bytes(b"TIFFDATA")
+            vault = self._vault_with(tmp, "dem.tif", b"TIFFDATA")
+            calls = []
+
+            def _runner(script, command, work_dir):
+                calls.append(command)
+                return {"exit_code": 0, "ok": True, "message": "ok",
+                        "code": "ok", "issues": [], "data": {}}
+
+            with patch.object(eb.mw, "_query_rows", return_value=[]):
+                report = eb.run_chain(
+                    self._book(tmp, tif), "MUPLocalDb_x_verify", apply=True,
+                    out_dir=tmp / "out", vault_root=str(vault),
+                    query_rows=_fake_rows(1), runner=_runner,
+                    vault_preflight=True, vault_on_existing="skip")
+            self.assertTrue(report["ok"], report["stopped"])
+            terrain_calls = [c for c in calls if "mup_terrain_import.py" in str(c)]
+            self.assertEqual(len(terrain_calls), 1)
+            command = terrain_calls[0]
+            idx = command.index("--on-existing")
+            self.assertEqual(command[idx + 1], "skip")
+            self.assertTrue(any("跳过上传" in w for w in report["warnings"]))
+            self.assertTrue(report["vault_preflight"]["checked"])
+
+    def test_skip_policy_blocks_when_size_differs(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tif = tmp / "dem.tif"
+            tif.write_bytes(b"TIFFDATA")
+            vault = self._vault_with(tmp, "dem.tif", b"OTHER-SIZE")
+            with patch.object(eb.mw, "_query_rows", return_value=[]):
+                report = eb.run_chain(
+                    self._book(tmp, tif), "MUPLocalDb_x_verify", apply=True,
+                    out_dir=tmp / "out", vault_root=str(vault),
+                    query_rows=_fake_rows(1),
+                    runner=lambda *a: self.fail("不得调接口"),
+                    vault_preflight=True, vault_on_existing="skip")
+            self.assertFalse(report["ok"])
+            self.assertTrue(any("大小不一致" in e for e in report["errors"]))
+
+    def test_db_conflict_blocks_even_with_replace(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tif = tmp / "dem.tif"
+            tif.write_bytes(b"TIFFDATA")
+            vault = self._vault_with(tmp, "dem.tif", b"TIFFDATA")
+            with patch.object(eb.mw, "_query_rows", return_value=[["row"]]):
+                report = eb.run_chain(
+                    self._book(tmp, tif), "MUPLocalDb_x_verify", apply=True,
+                    out_dir=tmp / "out", vault_root=str(vault),
+                    query_rows=_fake_rows(1),
+                    runner=lambda *a: self.fail("不得调接口"),
+                    vault_preflight=True, vault_on_existing="replace")
+            self.assertFalse(report["ok"])
+            self.assertTrue(any("库内已有同名/同路径记录" in e for e in report["errors"]))
+
+    def test_weather_is_reported_as_non_colliding_note(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault = tmp / "vault"
+            vault.mkdir()
+            tables = {"weather": [{"name": "M1"}]}
+            report = eb._preflight_vault_targets(tables, "MUPLocalDb_x_verify", vault, [tmp])
+            target = report["targets"][0]
+            self.assertEqual(target["kind"], "weather")
+            self.assertFalse(target["checked"])
+            self.assertIn("GUID", target["reason"])
+            blocking, _warnings = eb._evaluate_vault_preflight(report, "fail")
+            self.assertEqual(blocking, [])
+
+
 if __name__ == "__main__":
     unittest.main()

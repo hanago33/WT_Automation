@@ -33,8 +33,10 @@ import mup_file_journal as fj
 import mup_excel_build as eb
 import mup_largepark_import as lp
 import mup_offline_export as moe
+import mup_roughness_import as r
 import mup_terrain_import as t
 import mup_vault_export as ve
+import mup_vault_write as mvw
 import mup_weather_import as w
 import export_s7
 
@@ -506,6 +508,76 @@ class TestTerrainWriterJournal(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), b"KEEP")
             self.assertFalse(journal_path.exists(), "没写盘就不该落 journal")
 
+    def test_skip_existing_uses_identical_file_without_upload(self):
+        """on_existing=skip：内容一致时不上传、不写 journal，仍登记并校验。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+            plan, tif = self._plan(Path(tmp))
+            existing = _write(vault / plan.vault_rel_path, tif.read_bytes())
+            before = existing.stat().st_mtime_ns
+            ok = w.ImportResult(True, w.ImportCode.OK, "verify ok")
+            with mock.patch.object(t.shutil, "copyfile",
+                                   side_effect=AssertionError("skip 不得上传")), \
+                    mock.patch.object(w, "_run_sql", return_value=(True, "", "")) as run_sql, \
+                    mock.patch.object(t, "_verify", return_value=ok):
+                res = t.apply_plan(FAKE_DB, plan, vault, on_existing="skip")
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(res.data.get("upload_skipped"))
+            run_sql.assert_called_once()
+            self.assertEqual(existing.read_bytes(), tif.read_bytes())
+            self.assertEqual(existing.stat().st_mtime_ns, before)
+
+    def test_skip_existing_rejects_size_mismatch_before_sql(self):
+        """skip 不是无条件放行：既有文件与源大小不一致 → CONFLICT，不写库不删文件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+            plan, _tif = self._plan(Path(tmp))
+            existing = _write(vault / plan.vault_rel_path, b"DIFFERENT-BYTES")
+            with mock.patch.object(w, "_run_sql") as run_sql:
+                res = t.apply_plan(FAKE_DB, plan, vault, on_existing="skip")
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, w.ImportCode.CONFLICT)
+            self.assertIn("不能跳过上传", res.message)
+            run_sql.assert_not_called()
+            self.assertEqual(existing.read_bytes(), b"DIFFERENT-BYTES")
+
+    def test_replace_existing_requires_journal(self):
+        """replace 没有 journal 一律拒绝：否则旧字节无法还原。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+            plan, _tif = self._plan(Path(tmp))
+            existing = _write(vault / plan.vault_rel_path, b"KEEP")
+            with mock.patch.object(w, "_run_sql") as run_sql:
+                res = t.apply_plan(FAKE_DB, plan, vault, on_existing="replace")
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, w.ImportCode.DB_GUARD)
+            self.assertIn("文件 journal", res.message)
+            run_sql.assert_not_called()
+            self.assertEqual(existing.read_bytes(), b"KEEP")
+
+    def test_replace_existing_restores_prior_bytes_on_sql_failure(self):
+        """replace + journal：写库失败 → journal 撤销把旧字节原样放回。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+            journal_path = Path(tmp) / "files_journal.json"
+            plan, tif = self._plan(Path(tmp))
+            existing = _write(vault / plan.vault_rel_path, b"OLD-BYTES")
+            with mock.patch.object(w, "_run_sql", return_value=(False, "", "boom")):
+                res = t.apply_plan(FAKE_DB, plan, vault,
+                                   file_journal=journal_path, on_existing="replace")
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, w.ImportCode.DB_WRITE)
+            self.assertEqual(existing.read_bytes(), b"OLD-BYTES")
+            cleanup = res.data["file_journal"]
+            self.assertTrue(cleanup["ok"], cleanup)
+            payload = _read_journal(journal_path)
+            self.assertEqual(payload["entries"][0]["action"], "replace")
+            self.assertEqual(payload["entries"][0]["digest"], _digest(tif.read_bytes()))
+
     def test_externally_modified_tif_is_kept_on_rollback(self):
         """校验函数把文件改掉再报失败：回滚必须报冲突、保留文件，不静默删。"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -527,6 +599,97 @@ class TestTerrainWriterJournal(unittest.TestCase):
             self.assertFalse(cleanup["ok"])
             self.assertEqual(len(cleanup["conflicts"]), 1)
             self.assertEqual(target.read_bytes(), b"EDITED")
+
+
+class TestRoughnessRegisterOnExisting(unittest.TestCase):
+    """粗糙度登记（复制模式）：on_existing 与 terrain 同口径。"""
+
+    @staticmethod
+    def _plan(tmp: Path, payload=b"TIF8"):
+        src = _write(tmp / "src" / "rough.tif", payload)
+        return r.RegisterPlan(
+            spec=r.RegisterSpec(file_path=src), file_id="f", geodata_id="g",
+            display_name="rough.tif", title="粗糙度A",
+            vault_rel_path="DATAFILES\\ROUGHNESS\\rough.tif", footprint="{}",
+            epsg=4531, file_extension=3, owner_id="o",
+            size_bytes=len(payload), md5=hashlib.md5(payload).digest(),
+            source_path=src, sql="-- rough", rollback_sql="-- rb",
+            copy_file=True), src
+
+    def test_skip_existing_identical_file_no_upload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+            plan, src = self._plan(Path(tmp))
+            existing = _write(vault / plan.vault_rel_path, src.read_bytes())
+            ok = w.ImportResult(True, w.ImportCode.OK, "verify ok")
+            with mock.patch.object(r.shutil, "copyfile",
+                                   side_effect=AssertionError("skip 不得上传")), \
+                    mock.patch.object(w, "_run_sql", return_value=(True, "", "")) as run_sql, \
+                    mock.patch.object(r, "_verify_register", return_value=ok):
+                res = r.apply_register_plan(FAKE_DB, plan, vault, on_existing="skip")
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(res.data.get("upload_skipped"))
+            run_sql.assert_called_once()
+            self.assertEqual(existing.read_bytes(), src.read_bytes())
+
+    def test_skip_existing_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+            plan, _src = self._plan(Path(tmp))
+            existing = _write(vault / plan.vault_rel_path, b"OTHER")
+            with mock.patch.object(w, "_run_sql") as run_sql:
+                res = r.apply_register_plan(FAKE_DB, plan, vault, on_existing="skip")
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, w.ImportCode.CONFLICT)
+            run_sql.assert_not_called()
+            self.assertEqual(existing.read_bytes(), b"OTHER")
+
+    def test_replace_restores_prior_bytes_on_sql_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            vault.mkdir()
+            journal_path = Path(tmp) / "files_journal.json"
+            plan, _src = self._plan(Path(tmp))
+            existing = _write(vault / plan.vault_rel_path, b"PRIOR")
+            with mock.patch.object(w, "_run_sql", return_value=(False, "", "boom")):
+                res = r.apply_register_plan(
+                    FAKE_DB, plan, vault, file_journal=journal_path,
+                    on_existing="replace")
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, w.ImportCode.DB_WRITE)
+            self.assertEqual(existing.read_bytes(), b"PRIOR")
+
+
+class TestVaultProbeFile(unittest.TestCase):
+    """mvw.probe_file：预检唯一口径（只读、不读内容、大小可比）。"""
+
+    def test_absent_and_present_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "vault"
+            root.mkdir()
+            backend = mvw.LocalVault(root)
+            src = _write(Path(tmp) / "src" / "dem.tif", b"ABCD")
+            rel = "DATAFILES\\OROGRAPHY\\dem.tif"
+            absent = mvw.probe_file(backend, rel, src)
+            self.assertFalse(absent["exists"])
+            self.assertEqual(absent["source_size"], 4)
+            self.assertIsNone(absent["size_matches"])
+            _write(root / rel, b"ABCD")
+            same = mvw.probe_file(backend, rel, src)
+            self.assertTrue(same["exists"])
+            self.assertTrue(same["size_matches"])
+            _write(root / rel, b"ABCDE")
+            different = mvw.probe_file(backend, rel, src)
+            self.assertTrue(different["exists"])
+            self.assertFalse(different["size_matches"])
+
+    def test_missing_source_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = mvw.LocalVault(Path(tmp))
+            with self.assertRaises(mvw.VaultWriteError):
+                mvw.probe_file(backend, "x.tif", Path(tmp) / "nope.tif")
 
 
 class TestVaultExportJournal(unittest.TestCase):

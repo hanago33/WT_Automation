@@ -115,7 +115,10 @@ from typing import Any, Callable, Optional
 import mup_file_journal  # P0-3：写盘 journal（编排器按调用派生、链尾统一收口/撤销）
 import mup_largepark_import as lp  # --mup-vault-root 判据的 owner 是写者的 looks_like_workspace
 import mup_matrix_expander as expander
+import mup_roughness_import as roughness_io  # 运行前预检：vault 落点/同名冲突的 owner
 import mup_section_readiness as sr
+import mup_terrain_import as terrain_io
+import mup_vault_write as mvw  # 预检的只读 vault 探针（probe_file）
 import mup_weather_import as mw  # G3 回滚执行通道：接口自己也用 mw._run_sql 跑 rollback.sql
 from mup_weather_import import apply_ok, is_prod_db  # 生产库/白名单守卫的唯一口径
 
@@ -2331,7 +2334,8 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                default_site: Optional[str], base_dirs: list[Path],
                vault_root: Optional[str], mup_dir: Optional[str],
                payload_dir: Optional[Path] = None,
-               mup_vault_root: Optional[str] = None) -> list[list[str]]:
+               mup_vault_root: Optional[str] = None,
+               vault_on_existing: Optional[str] = None) -> list[list[str]]:
     """sheet 数据行 → 若干条 CLI argv（element 按调用参数分组，其余每行一条）。
 
     `payload_dir`：只给「接口吃文件而不是 flag」的 sheet（今天= curtailment）用；临时
@@ -2410,6 +2414,8 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag_bool(argv, "allow-duplicate-order", row.get("allow-duplicate-order"))
                 if vault_root:
                     _flag(argv, "vault-root", vault_root)
+                if vault_on_existing and vault_on_existing != "fail":
+                    _flag(argv, "on-existing", vault_on_existing)
             else:
                 # 只声明了分幅（或三列全空——validate_tables 已 fail-closed）⇒ 本轮
                 # **不产出调用**。显式延期，不静默丢：地形写者要真实文件路径
@@ -2431,6 +2437,8 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag(argv, "target-epsg", row.get("target-epsg"))
                 if vault_root:
                     _flag(argv, "vault-root", vault_root)
+                if vault_on_existing and vault_on_existing != "fail":
+                    _flag(argv, "on-existing", vault_on_existing)
             elif row.get("geodata"):
                 _flag(argv, "geodata", row.get("geodata"))
             else:
@@ -4234,6 +4242,124 @@ def _mark_manifest_rolled_back(manifest_path: Path) -> bool:
         return False
 
 
+VAULT_ON_EXISTING_CHOICES = ("fail", "skip", "replace")
+
+_VAULT_MOUNT_REASON = (
+    "站点挂载/资料库条目：本步不复制 vault 文件（源已在库内或为在线流），无同名覆盖面")
+_WEATHER_REASON = (
+    "气象 .tim 落点名由时间序列 GUID 生成（DATAFILES\\TIMESERIES\\<tsid>.tim），"
+    "正常运行时不会与既有 vault 文件同名；库内重名由写者冲突检查拦截")
+
+
+def _preflight_vault_targets(tables: dict, db: str, vault_root, base_dirs) -> dict:
+    """运行前预检（只读）：本次会写进 vault 的文件是否已存在 + 库内同名冲突。
+
+    落点与冲突判据全部来自写者 owner 的 probe_copy_target（不在这里重写
+    DATAFILES 目录/标题口径）。返回值原样进报告，供 UI/人工决定 fail/skip/replace。
+    """
+    targets: list[dict] = []
+    requires_vault = False
+    error = None
+    backend = None
+    if not vault_root:
+        error = "未提供目标 vault 根（--vault-root）：无法检查 vault 既有文件"
+    else:
+        try:
+            backend = mvw.build(vault_root, require_dir=False)
+        except mvw.VaultConfigError as exc:
+            error = str(exc)
+
+    def _probe(owner_module, path_text, title):
+        path = _resolve_path(str(path_text), base_dirs)
+        try:
+            return owner_module.probe_copy_target(db, path, title, backend)
+        except (mvw.VaultError, OSError, ValueError) as exc:
+            return {"kind": owner_module.__name__, "title": title or str(path),
+                    "checked": False, "error": str(exc), "exists": False}
+
+    try:
+        for row in tables.get("terrain") or []:
+            if row.get("tif"):
+                requires_vault = True
+                if backend is None:
+                    targets.append({"kind": "terrain", "checked": False,
+                                    "title": row.get("terrain-name") or row.get("tif"),
+                                    "reason": error, "exists": False})
+                    continue
+                targets.append(_probe(terrain_io, row["tif"], row.get("terrain-name")))
+            else:
+                targets.append({"kind": "terrain", "mode": "mount", "checked": False,
+                                "title": row.get("terrain-name")
+                                or row.get("geodata") or row.get("mount-stream") or "",
+                                "reason": _VAULT_MOUNT_REASON, "exists": False})
+        for row in tables.get("roughness") or []:
+            if row.get("tif"):
+                requires_vault = True
+                if backend is None:
+                    targets.append({"kind": "roughness", "checked": False,
+                                    "title": row.get("title") or row.get("tif"),
+                                    "reason": error, "exists": False})
+                    continue
+                targets.append(_probe(roughness_io, row["tif"], row.get("title")))
+            else:
+                targets.append({"kind": "roughness", "mode": "mount", "checked": False,
+                                "title": row.get("title")
+                                or row.get("geodata") or row.get("source") or "",
+                                "reason": _VAULT_MOUNT_REASON, "exists": False})
+        for row in tables.get("weather") or []:
+            requires_vault = True
+            targets.append({"kind": "weather", "mode": "timeseries", "checked": False,
+                            "title": row.get("name") or "", "reason": _WEATHER_REASON,
+                            "exists": False})
+    finally:
+        if backend is not None:
+            backend.close()
+    return {"checked": bool(error is None), "vault_root": str(vault_root or ""),
+            "requires_vault": requires_vault, "targets": targets, "error": error}
+
+
+def _evaluate_vault_preflight(report: dict, policy: str) -> tuple[list[str], list[str]]:
+    """把预检事实按 policy 折成 (blocking, warnings)。
+
+    DB 冲突（Files.Path / GeoData.Title 已存在）与 skip 的大小不符一律 blocking：
+    它们不是「换一种文件处置」能解决的，硬闯只会在写者那里再失败一次。
+    """
+    blocking: list[str] = []
+    warnings_out: list[str] = []
+    if report.get("error") and report.get("requires_vault"):
+        blocking.append("无法完成 vault 预检：{}".format(report["error"]))
+        return blocking, warnings_out
+    for target in report.get("targets") or []:
+        label = "{}「{}」".format(target.get("kind"), target.get("title") or "")
+        for message in target.get("db_conflicts") or []:
+            blocking.append(
+                "{}：库内已有同名/同路径记录（{}）——跳过上传/覆盖都不能解决，"
+                "请先清理库内旧记录或改用其它名称".format(label, message))
+        for message in target.get("db_check_error") or []:
+            blocking.append("{}：库内冲突检查失败（{}）".format(label, message))
+        if target.get("error") and target.get("checked", True):
+            blocking.append("{}：探测失败（{}）".format(label, target["error"]))
+        if target.get("exists"):
+            uri = target.get("uri") or target.get("rel") or ""
+            if policy == "fail":
+                blocking.append(
+                    "{}：vault 已有同名文件 {}——请选择「跳过上传」或「覆盖」后重跑，"
+                    "或取消本次写入".format(label, uri))
+            elif policy == "skip":
+                if not target.get("skip_ok"):
+                    blocking.append(
+                        "{}：既有 vault 文件 {} 与本次源文件大小不一致，不能跳过上传；"
+                        "请选择「覆盖」或取消本次写入".format(label, uri))
+                else:
+                    warnings_out.append(
+                        "预检：{} 跳过上传，沿用既有 vault 文件 {}".format(label, uri))
+            else:
+                warnings_out.append(
+                    "预检：{} 将覆盖既有 vault 文件 {}（journal 备份旧字节，"
+                    "失败可还原）".format(label, uri))
+    return blocking, warnings_out
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -4247,7 +4373,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               wait_runner: Optional[Callable] = None,
               fetch_runner: Optional[Callable] = None,
               recover_stale: bool = False,
-              allow_prod: bool = False) -> dict:
+              allow_prod: bool = False,
+              vault_preflight: bool = False,
+              vault_on_existing: str = "fail") -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     allow_prod（`--danger-write-prod`）：显式允许目标库是生产库 MUPLocalDb。缺省
@@ -4272,6 +4400,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     大小/MD5）；测试注入替身，签名 (job, fetch_dir) -> receipt。
     allow_production_vault_readonly（P3-9）：显式允许 export 步的 --vault-root 指向
     生产 vault（只读导出；缺省拒，fail-closed）。
+    vault_preflight（运行前预检，缺省关；总控台缺省勾选）：在任何写库/写文件之前，
+    用写者 owner 的 probe_copy_target 检查本次 terrain/roughness 要复制进 vault 的
+    文件是否已存在、库内 Files.Path/GeoData.Title 是否同名；weather 的 .tim 落点名
+    由 GUID 生成，只作说明项。命中的处置由 vault_on_existing 决定：
+    fail（缺省）= 提前停链并返回 vault_collisions，不写任何东西；
+    skip = 不上传、沿用既有文件（大小须一致，本地/深校验含 MD5）；
+    replace = journaled 覆盖（journal 备份旧字节）。库内同名冲突不受 skip/replace
+    影响，一律提前停链（写者本来也会 fail-closed）。
     mup_vault_root（`--mup-vault-root`）：MUP 用户工作区，只转发给 large-park 步的
     `--vault-root`；None = 不转发（写者自行推断）。与副本 `vault_root` 是两件事。
     assume_curtailment_enabled（`--assume-curtailment-enabled`）：curtailment 指向
@@ -4663,6 +4799,39 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
                 "tile_plan": tile_plan}
 
+    # 运行前预检（用户第 2 条）：在写任何库行/文件之前，把「vault 已存在同名文件」
+    # 与「库内同名」一次报清。处置策略由调用方（总控台对话框）决定后带 policy 重跑。
+    vault_preflight_report = None
+    if vault_preflight:
+        if vault_on_existing not in VAULT_ON_EXISTING_CHOICES:
+            msg = ("--vault-on-existing 只能是 {}（收到 {!r}）".format(
+                "/".join(VAULT_ON_EXISTING_CHOICES), vault_on_existing))
+            return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
+                    "out_dir": str(out_dir_path), "run_id": run_id,
+                    "status": "failed", "started_at": started_at,
+                    "finished_at": _now_iso(), "in_flight": None,
+                    "errors": [msg], "warnings": warnings, "steps": [],
+                    "stopped": msg, "failure_stage": "input",
+                    "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                    "tile_plan": tile_plan}
+        vault_preflight_report = _preflight_vault_targets(
+            tables, db, vault_root, base_dirs)
+        vault_blocking, vault_warnings = _evaluate_vault_preflight(
+            vault_preflight_report, vault_on_existing)
+        warnings.extend(vault_warnings)
+        if vault_blocking:
+            stopped_msg = ("运行前预检发现 {} 个需要先决断的问题（未写任何库行/文件）"
+                           "——见 vault_collisions 与 errors".format(len(vault_blocking)))
+            return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
+                    "out_dir": str(out_dir_path), "run_id": run_id,
+                    "status": "failed", "started_at": started_at,
+                    "finished_at": _now_iso(), "in_flight": None,
+                    "errors": vault_blocking, "warnings": warnings, "steps": [],
+                    "stopped": stopped_msg, "failure_stage": "preflight",
+                    "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                    "tile_plan": tile_plan,
+                    "vault_collisions": vault_preflight_report}
+
     steps: list[dict] = []
     stopped: Optional[str] = None
     # P1 #5：队列级失败原因。此前 steps 为空时报告是 {ok:false, steps:[], errors:[]}
@@ -5001,7 +5170,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             try:
                 argv_sets = build_argv(sheet, rows, db, apply, default_site, base_dirs,
                                        vault_root, mup_dir, payload_dir,
-                                       mup_vault_root=mup_vault_root)
+                                       mup_vault_root=mup_vault_root,
+                                       vault_on_existing=vault_on_existing)
                 for argv in argv_sets:
                     call_index += 1
                     work_dir = out_dir / mode / "{}-{}".format(sheet, call_index)
@@ -5287,6 +5457,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     if stale_recovery_report is not None:
         # P1-12 方案 C：本次运行开头对旧 running 残留做过的自动恢复（回滚+归档）。
         result["stale_manifest_recovery"] = stale_recovery_report
+    if vault_preflight_report is not None:
+        # 运行前预检事实原样回给调用方（含每个目标 exists/size/db_conflicts）。
+        result["vault_preflight"] = vault_preflight_report
 
     if apply:
         _save_manifest(final_status, in_flight_val=None, finished=True,
@@ -5777,6 +5950,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "无 in_flight、目标库一致、每段写库调用都有 rollback 条目），先按既有"
                              "回滚机制清掉再重跑；其余同名残留一律照旧 fail-closed 由人处理。"
                              "dry-run 只预告将撤销什么，不执行回滚")
+    parser.add_argument("--vault-preflight", action="store_true",
+                        help="运行前预检：写任何库行/文件之前，检查本次要复制进 vault 的"
+                             "terrain/roughness 文件是否已存在、库内 Files.Path/GeoData.Title "
+                             "是否同名；命中时提前停链并返回 vault_collisions（总控台缺省勾选）")
+    parser.add_argument("--vault-on-existing", dest="vault_on_existing", default="fail",
+                        choices=VAULT_ON_EXISTING_CHOICES,
+                        help="预检命中 vault 同名文件后的处置：fail=停链报告（缺省）；"
+                             "skip=不上传、沿用既有文件（大小/内容须一致）；"
+                             "replace=journaled 覆盖（journal 备份旧字节）")
     parser.add_argument("--json", action="store_true",
                         help="stdout 只输出完整 JSON 负载（跑链=excel_build_manifest；"
                              "--rollback-manifest=回滚序列/回滚报告）")
@@ -5827,7 +6009,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                            mup_vault_root=mup_vault_root,
                            assume_curtailment_enabled=args.assume_curtailment_enabled,
                            recover_stale=args.recover_stale,
-                           allow_prod=args.danger_write_prod)
+                           allow_prod=args.danger_write_prod,
+                           vault_preflight=args.vault_preflight,
+                           vault_on_existing=args.vault_on_existing)
     except KeyboardInterrupt:
         print("[WARN] 全链执行被用户中断 (KeyboardInterrupt)")
         return EXIT_CHAIN
@@ -5960,7 +6144,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     # P1 #5：errors 非空不再单义地表示「Excel 输入/校验失败」。预检 blocking 与队列级
     # 异常同样是「报了失败」，但它们属于运行期停链（EXIT_CHAIN=3），不是输入错误（2）。
     # 由报告里的 failure_stage 显式区分，不再靠「errors 空不空」猜。
-    if report.get("failure_stage") == "chain":
+    if report.get("failure_stage") in ("chain", "preflight"):
         return EXIT_CHAIN
     return EXIT_INPUT if report["errors"] else EXIT_CHAIN
 

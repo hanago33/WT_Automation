@@ -76,6 +76,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import shutil
 import struct
 import tempfile
@@ -103,6 +104,8 @@ __all__ = [
     "SiteMount",
     "WritePlan",
     "parse_geotiff",
+    "ElevationSamplingError",
+    "sample_ground_elevations",
     "footprint_corners",
     "footprint_json",
     "tm_forward",
@@ -112,6 +115,9 @@ __all__ = [
     "build_plan",
     "apply_plan",
     "apply_ok",
+    "copy_vault_rel",
+    "probe_copy_target",
+    "ON_EXISTING_CHOICES",
     "run",
     "StreamMountSpec",
     "StreamMountPlan",
@@ -416,6 +422,194 @@ def parse_geotiff(path: Path) -> mw.ImportResult:
     )
     return mw.ImportResult(True, mw.ImportCode.OK, "GeoTIFF 元数据解析完成",
                            data={"meta_obj": meta, "meta": meta.to_dict()})
+
+
+# --- 地面高程采样（项目地形 tif → 元素地面高程） -----------------------------
+class ElevationSamplingError(RuntimeError):
+    """地形像元采样失败（格式/依赖/定位不支持）；调用方保留显式缺值，不猜。"""
+
+
+def _declared_epsg(meta: GeoTiffMeta) -> Optional[int]:
+    """tif 的投影 EPSG；32767=user-defined 与空值都按「未声明」处理。"""
+    epsg = meta.epsg
+    if epsg in (None, 32767):
+        return None
+    try:
+        return int(epsg)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pixel_coords(meta: GeoTiffMeta, x: float, y: float) -> Optional[tuple[int, int]]:
+    """(x, y) → 最近邻像元 (row, col)；不在栅格命名范围内返回 None。
+
+    约定跟随 MUP 自身：金样观测（见本模块文件头「本轮新观测」第 2 条）表明 MUP 把
+    ModelTiepoint 当 (0,0) 像元**中心**（footprint 整体西移 sx/2、北移 sy/2），
+    不论 GeoKey 写的是 PixelIsArea 还是 PixelIsPoint。这里用同一约定取最近像元，
+    使采样值尽量等于 MUP 在同一坐标上会用的地形值。
+    """
+    sx, sy = float(meta.pixel_scale_x), float(meta.pixel_scale_y)
+    if sx <= 0 or sy <= 0:
+        return None
+    bbox = meta.bbox
+    if not (bbox["xmin"] <= x <= bbox["xmax"] and bbox["ymin"] <= y <= bbox["ymax"]):
+        return None
+    # floor(v+0.5) 而非 round()：后者是 banker's rounding（0.5→0），边界像元会漂。
+    col = int(math.floor((x - bbox["xmin"]) / sx + 0.5))
+    row = int(math.floor((bbox["ymax"] - y) / sy + 0.5))
+    if not (0 <= row < meta.height and 0 <= col < meta.width):
+        return None
+    return row, col
+
+
+def _load_elevation_band(meta: GeoTiffMeta):
+    """读单波段像元为 float64（懒加载；Pillow 解码压缩 TIFF）。"""
+    try:
+        from PIL import Image
+        import numpy as np
+    except ImportError as exc:  # pragma: no cover —— 运行环境缺依赖
+        raise ElevationSamplingError(
+            "采样地面高程需要 Pillow + numpy（当前不可用：{}）".format(exc))
+    try:
+        image = Image.open(str(meta.path))
+    except Exception as exc:  # noqa: BLE001 —— PIL 的异常类型随格式变化
+        raise ElevationSamplingError("tif 像元打开失败: {}: {}".format(meta.path, exc))
+    try:
+        if tuple(image.size) != (int(meta.width), int(meta.height)):
+            raise ElevationSamplingError(
+                "tif 像元尺寸与元数据不一致: {}={} vs 元数据 {}x{}".format(
+                    meta.path, image.size, meta.width, meta.height))
+        if image.mode not in ("F", "I", "I;16", "I;16S", "L"):
+            raise ElevationSamplingError(
+                "tif 像元类型 {} 不受支持（DEM 应为单波段数值栅格）: {}".format(
+                    image.mode, meta.path))
+        array = np.asarray(image)
+    finally:
+        image.close()
+    if getattr(array, "ndim", None) != 2:
+        raise ElevationSamplingError("tif 不是单波段栅格: {}".format(meta.path))
+    return array.astype("float64", copy=False)
+
+
+def _is_nodata(value: float, nodata: Optional[float]) -> bool:
+    if not math.isfinite(value):
+        return True
+    if nodata is None:
+        return False
+    try:
+        return abs(float(value) - float(nodata)) <= max(1e-6, abs(float(nodata)) * 1e-9)
+    except (TypeError, ValueError):
+        return False
+
+
+def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
+    """从项目地形 tif 采样每个 (label, x, y) 的地面高程（只读，不写任何文件）。
+
+    多分幅时按 tif_paths 顺序取第一个覆盖该点的分幅（调用方把项目实测层放前）。
+    EPSG 闸：tif 声明了 EPSG 且与 target_epsg 不同 → 该分幅被拒绝并记录原因；
+    tif 未声明 EPSG → 按「与元素同一投影」假定并记录提示（不静默）。
+    返回 {"values": {label: {"value": float, "tif": basename}},
+          "notes": [...], "problems": [...], "used_tifs": [...]}；
+    调用方负责把 problems 变成可见告警，并只在 values 命中时填高程。
+    """
+    values: dict[str, dict] = {}
+    notes: list[str] = []
+    problems: list[str] = []
+    used_tifs: set[str] = set()
+
+    normalized: list[tuple[str, float, float]] = []
+    for item in points or []:
+        if isinstance(item, dict):
+            label = str(item.get("label") or "").strip()
+            x_raw, y_raw = item.get("x"), item.get("y")
+        else:
+            label, x_raw, y_raw = (list(item) + [None, None, None])[:3]
+            label = str(label or "").strip()
+        try:
+            x, y = float(x_raw), float(y_raw)
+        except (TypeError, ValueError):
+            problems.append("点 {} 坐标不是数值: ({!r}, {!r})".format(label, x_raw, y_raw))
+            continue
+        if not label:
+            problems.append("存在空 label 的点，跳过采样")
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            problems.append("点 {} 坐标不是有限数值".format(label))
+            continue
+        normalized.append((label, x, y))
+
+    target = None
+    if target_epsg not in (None, ""):
+        try:
+            target = int(target_epsg)
+        except (TypeError, ValueError):
+            problems.append("目标 EPSG 不是整数: {!r}".format(target_epsg))
+
+    seen_paths: set[str] = set()
+    tiles: list[GeoTiffMeta] = []
+    for path in tif_paths or []:
+        text = str(path or "").strip()
+        if not text:
+            continue
+        key = os.path.normcase(os.path.abspath(text))
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        candidate = Path(text)
+        if not candidate.is_file():
+            problems.append("地形候选不存在: {}".format(text))
+            continue
+        parsed = parse_geotiff(candidate)
+        if not parsed.ok:
+            problems.append("地形元数据无法解析（{}）: {}".format(parsed.message, candidate.name))
+            continue
+        meta = parsed.data["meta_obj"]
+        tif_epsg = _declared_epsg(meta)
+        if target is not None and tif_epsg is not None and tif_epsg != target:
+            problems.append(
+                "地形 {} 的 EPSG:{} 与目标 EPSG:{} 不一致（不做无投影换算），已跳过该分幅"
+                .format(candidate.name, tif_epsg, target))
+            continue
+        if tif_epsg is None:
+            notes.append(
+                "地形 {} 未声明 EPSG：按与元素坐标同一投影假定采样（请人工确认）"
+                .format(candidate.name))
+        tiles.append(meta)
+
+    pending = list(normalized)
+    for meta in tiles:
+        if not pending:
+            break
+        try:
+            band = _load_elevation_band(meta)
+        except ElevationSamplingError as exc:
+            problems.append(str(exc))
+            continue
+        still_pending = []
+        for label, x, y in pending:
+            coords = _pixel_coords(meta, x, y)
+            if coords is None:
+                still_pending.append((label, x, y))
+                continue
+            row, col = coords
+            value = float(band[row, col])
+            if _is_nodata(value, meta.nodata):
+                still_pending.append((label, x, y))
+                continue
+            values[label] = {"value": value, "tif": meta.path.name}
+            used_tifs.add(meta.path.name)
+        pending = still_pending
+
+    for label, x, y in pending:
+        problems.append(
+            "点 {} ({:.3f}, {:.3f}) 不在任何候选地形 tif 的覆盖范围或落在 NoData".format(
+                label, x, y))
+    if used_tifs:
+        notes.append(
+            "使用地形分幅：{}（最近邻像元；假定 DEM 垂直基准与 MUP 地面高程一致）"
+            .format("、".join(sorted(used_tifs))))
+    return {"values": values, "notes": notes, "problems": problems,
+            "used_tifs": sorted(used_tifs)}
 
 
 # --- 投影参数表（横轴墨卡托）与 WGS84 footprint -------------------------------
@@ -2167,12 +2361,26 @@ def _apply_adopt_plan(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportRe
 
 def apply_plan(db: str, plan: WritePlan, vault_root=None,
                allow_prod: bool = False, file_journal=None,
-               vault_backend=None) -> mw.ImportResult:
+               vault_backend=None, on_existing: str = "fail") -> mw.ImportResult:
+    """落库 + vault 文件写入。
+
+    on_existing：vault 目标文件已存在时的处置（运行前预检的决策结果）
+      · fail（缺省）—— 拒绝，什么都不写；
+      · skip —— **不上传**，沿用既有文件；要求既有文件与本次源文件在写后
+        校验同口径下一致（大小 + 本地/深校验时的 MD5），否则拒绝（不能把
+        另一份同名文件当成这次的地形）；
+      · replace —— journaled 覆盖（本地备份旧字节 / FTP 先下载旧字节留底），
+        撤销时恢复原文件；没有 journal 一律拒绝（否则会毁掉既有字节）。
+    """
     if mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if not mw.is_prod_db(db) and not apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
+    try:
+        on_existing = _normalize_on_existing(on_existing)
+    except ValueError as exc:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
     backend = vault_backend
     own_backend = False
     if backend is None:
@@ -2192,29 +2400,57 @@ def apply_plan(db: str, plan: WritePlan, vault_root=None,
                     "收养模式需要本地 vault（文件必须在本机 --vault-root 内）；"
                     "FTP vault 的文件不走收养")
             return _apply_adopt_plan(db, plan, backend)
+        skip_upload = False
         if backend.exists(plan.vault_rel_path):
-            return mw.ImportResult(
-                False, mw.ImportCode.CONFLICT,
-                f"vault 目标文件已存在: {backend.uri_for(plan.vault_rel_path)}")
+            if on_existing == "fail":
+                return mw.ImportResult(
+                    False, mw.ImportCode.CONFLICT,
+                    f"vault 目标文件已存在: {backend.uri_for(plan.vault_rel_path)}")
+            if on_existing == "skip":
+                try:
+                    backend.verify(plan.vault_rel_path,
+                                   expect_size=plan.meta.size_bytes,
+                                   expect_md5=plan.meta.md5,
+                                   deep=mvw.verify_bytes_enabled())
+                except mvw.VaultError as exc:
+                    return mw.ImportResult(
+                        False, mw.ImportCode.CONFLICT,
+                        "不能跳过上传：既有 vault 文件与本次地形源文件不一致"
+                        f"（{backend.uri_for(plan.vault_rel_path)}）：{exc}；"
+                        "请改选「覆盖」或取消本次写入")
+                skip_upload = True
         try:
             journal = mup_file_journal.as_journal(file_journal)
         except mup_file_journal.FileJournalError as exc:
             return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                    f"文件 journal 不可用: {exc}")
-        try:
-            # P0-3：复制/上传之前先落记录。目标按本接口约定必须不存在（上面已判
-            # CONFLICT），digest 取源 tif 字节，撤销时校验「确实还是我写的这份」。
-            mvw.journaled_write_file(
-                backend, plan.vault_rel_path, plan.meta.path, journal=journal,
-                owner="terrain")
-        except (mvw.VaultError, mup_file_journal.FileJournalError, OSError) as exc:
-            cleanup = _rollback_file_journal(journal)
-            return mw.ImportResult(False, mw.ImportCode.DB_WRITE,
-                                   f"Vault 写入失败: {exc}",
-                                   data={"file_journal": cleanup})
+        if on_existing == "replace" and not skip_upload and journal is None:
+            return mw.ImportResult(
+                False, mw.ImportCode.DB_GUARD,
+                "覆盖既有 vault 文件需要文件 journal（本地备份旧字节 / FTP 下载旧字节"
+                "留底）；本次没有可用 journal，拒绝覆盖。请在编排器里启用文件 journal，"
+                "或改选「跳过上传」")
+        if skip_upload:
+            file_note = {"ok": True, "skipped": "跳过上传：沿用既有 vault 文件",
+                         "path": backend.uri_for(plan.vault_rel_path)}
+        else:
+            try:
+                # P0-3：复制/上传之前先落记录。on_existing=replace 时目标可能已
+                # 存在，journal 会先备份旧字节（本地）或先下载留底（FTP）。
+                mvw.journaled_write_file(
+                    backend, plan.vault_rel_path, plan.meta.path, journal=journal,
+                    owner="terrain")
+            except (mvw.VaultError, mup_file_journal.FileJournalError, OSError) as exc:
+                cleanup = _rollback_file_journal(journal)
+                return mw.ImportResult(False, mw.ImportCode.DB_WRITE,
+                                       f"Vault 写入失败: {exc}",
+                                       data={"file_journal": cleanup})
+            file_note = None
         ok, out, err = mw._run_sql(db, plan.sql)
         if not ok:
-            if journal is not None:
+            if skip_upload:
+                cleanup = {"ok": True, "skipped": "跳过上传：保留既有 vault 文件"}
+            elif journal is not None:
                 cleanup = _rollback_file_journal(journal)
             else:
                 cleanup = _delete_vault_file(backend, plan.vault_rel_path)
@@ -2224,13 +2460,18 @@ def apply_plan(db: str, plan: WritePlan, vault_root=None,
         if not verified.ok:
             # P0-1：写后校验失败 → 先撤库，再撤文件；两者结果都进 payload。
             db_rollback = mw._rollback_db(db, plan.rollback_sql)
-            cleanup = _rollback_file_journal(journal)
-            if journal is None:
+            if skip_upload:
+                cleanup = {"ok": True, "skipped": "跳过上传：保留既有 vault 文件"}
+            elif journal is None:
                 cleanup = _delete_vault_file(backend, plan.vault_rel_path)
+            else:
+                cleanup = _rollback_file_journal(journal)
             data = dict(verified.data or {})
             data["db_rollback"] = db_rollback
             data["file_journal"] = cleanup
             data["auto_rollback"] = db_rollback
+            if skip_upload:
+                data["upload_skipped"] = True
             failures = []
             if not db_rollback["ok"]:
                 failures.append("DB 回滚失败: %s" % (
@@ -2245,6 +2486,11 @@ def apply_plan(db: str, plan: WritePlan, vault_root=None,
                 message = "%s；%s" % (message, "；".join(failures))
             return mw.ImportResult(False, verified.code, message, data=data,
                                    issues=verified.issues)
+        if skip_upload:
+            return mw.ImportResult(
+                True, verified.code, "写入并校验通过（vault 文件已存在，按预检选择跳过上传）",
+                data={**(verified.data or {}), "file_journal": file_note,
+                      "upload_skipped": True})
         return verified
     finally:
         if own_backend and backend is not None:
@@ -2276,6 +2522,46 @@ def apply_ok(db: str) -> bool:
     return mw.apply_ok(db)
 
 
+ON_EXISTING_CHOICES = ("fail", "skip", "replace")
+
+
+def _normalize_on_existing(value) -> str:
+    text = str(value or "fail").strip().lower()
+    if text not in ON_EXISTING_CHOICES:
+        raise ValueError("--on-existing 只能是 %s（收到 %r）"
+                         % ("/".join(ON_EXISTING_CHOICES), value))
+    return text
+
+
+def copy_vault_rel(tif_path) -> str:
+    """复制模式的目标相对路径（vault 文件落点的唯一口径）。"""
+    return f"{OROGRAPHY_REL}\\{Path(tif_path).name}"
+
+
+def probe_copy_target(db: str, tif_path, terrain_name: Optional[str],
+                      backend) -> dict:
+    """运行前预检：vault 是否已有同名文件 + 库内同名/同路径冲突。
+
+    只读：不解析 tif、不写库、不碰 vault。返回值由调用方（全链预检）原样
+    呈现给用户；``skip_ok`` 为真只代表**大小**一致，内容核对仍由 apply 时的
+    写后校验同口径（本地/深校验含 MD5）执行。
+    """
+    src = Path(tif_path)
+    rel = copy_vault_rel(src)
+    probe = mvw.probe_file(backend, rel, src)
+    name = str(terrain_name or "").strip() or src.stem
+    issues = _same_name_conflicts(db, TerrainSpec(terrain_name=name), src.name, rel=rel)
+    probe["kind"] = "terrain"
+    probe["title"] = name
+    probe["checked"] = True
+    probe["db_conflicts"] = [i.message for i in issues
+                             if i.code == mw.ImportCode.CONFLICT]
+    probe["db_check_error"] = [i.message for i in issues
+                               if i.code == mw.ImportCode.DB_GUARD]
+    probe["skip_ok"] = bool(probe.get("exists") and probe.get("size_matches"))
+    return probe
+
+
 # --- 编排 --------------------------------------------------------------------
 def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         allow_prod: bool = False, out_dir: Optional[Path] = None,
@@ -2286,12 +2572,18 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         mount_site: bool = False,
         case_selector: Optional[str] = None,
         file_journal=None,
-        adopt: bool = False) -> mw.ImportResult:
+        adopt: bool = False,
+        on_existing: str = "fail") -> mw.ImportResult:
     """地形落库主流程（复制模式 / 收养模式）。
 
     adopt=True 时（--adopt-vault-file）：tif_path 指向**已在 vault 内**的源文件，
     本流程只登记 Files + GeoData 两行——不复制、不写文件 journal、失败不删原文件。
+    on_existing：vault 目标同名文件的处置（fail/skip/replace，语义见 apply_plan）。
     """
+    try:
+        on_existing = _normalize_on_existing(on_existing)
+    except ValueError as exc:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
     # 生产库判定一律走 mw.is_prod_db（大小写归一）：SQL Server 库名不分大小写，
     # 直接比常量集合会让 muplocaldb 这类变体旁路门禁（P1，与粗糙度写者同口径）。
     if apply and mw.is_prod_db(db) and not allow_prod:
@@ -2387,6 +2679,22 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
     (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
     (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
 
+    vault_target = None
+    dry_warnings = list(adopt_warnings)
+    if not adopt:
+        vault_target = probe_copy_target(db, tif_path, spec.terrain_name, write_root)
+        if vault_target.get("exists"):
+            state = "与本次源文件大小一致" if vault_target.get("size_matches") \
+                else "与本次源文件大小不一致"
+            dry_warnings.append(
+                "vault 目标文件已存在（%s，%s）；按当前 --on-existing=%s，"
+                "--apply 时%s" % (
+                    vault_target.get("uri"), state, on_existing,
+                    "会跳过上传并沿用既有文件" if on_existing == "skip"
+                    else ("会用本次源文件覆盖（journal 备份旧字节）"
+                          if on_existing == "replace"
+                          else "会被拒绝（选择 skip/replace 或取消本次写入）")))
+
     if not apply:
         dry_msg = "dry-run 完成（未写库、未复制文件）"
         if adopt:
@@ -2394,13 +2702,14 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         return mw.ImportResult(True, mw.ImportCode.OK, dry_msg,
                                data={"plan": plan.to_dict(), "out_dir": str(work),
                                      "vault": vault_note,
+                                     "vault_target": vault_target,
                                      "warnings": _merge_warnings(
-                                         planned.data.get("warnings"), adopt_warnings)})
+                                         planned.data.get("warnings"), dry_warnings)})
 
     # 收养模式不碰文件 journal：没有「我写的文件」可撤销，也就没有误删原文件的可能。
     journal_arg = None if adopt else file_journal
     applied = apply_plan(db, plan, write_root, allow_prod=allow_prod,
-                         file_journal=journal_arg)
+                         file_journal=journal_arg, on_existing=on_existing)
     if not applied.ok:
         # P2-1/P1-1：回滚负载提升到顶层，编排器才能识别「写者已自行执行 DB 回滚」；
         # 只嵌在 verify 里会被链级回滚当成未执行，二次跑还原 INSERT 会主键冲突。
@@ -2411,14 +2720,18 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
             "journal_path": _journal_path_text(journal_arg),
             "db_rollback": applied.data.get("db_rollback"),
             "auto_rollback": applied.data.get("auto_rollback"),
-            "warnings": _merge_warnings(planned.data.get("warnings"), adopt_warnings)})
+            "upload_skipped": bool(applied.data.get("upload_skipped")),
+            "warnings": _merge_warnings(planned.data.get("warnings"), dry_warnings)})
     # journal 收口在 dispatch（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
-    return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
+    return mw.ImportResult(True, mw.ImportCode.OK, applied.message if
+                           applied.data.get("upload_skipped") else "写入并校验通过", data={
         "plan": plan.to_dict(), "verify": applied.data, "out_dir": str(work),
         "vault_file": write_root.uri_for(plan.vault_rel_path), "vault": vault_note,
+        "vault_target": vault_target,
+        "upload_skipped": bool(applied.data.get("upload_skipped")),
         "file_journal": applied.data.get("file_journal"),
         "journal_path": _journal_path_text(journal_arg),
-        "warnings": _merge_warnings(planned.data.get("warnings"), adopt_warnings)})
+        "warnings": _merge_warnings(planned.data.get("warnings"), dry_warnings)})
 
 
 def _merge_warnings(issues, extra) -> list:
@@ -2520,6 +2833,12 @@ def _build_parser() -> argparse.ArgumentParser:
                                         "（路线 C 直接上传并做 SIZE 校核）；副本库必填且不得"
                                         "指向生产 vault，主库须指向 MUP 实际使用的生产 vault/FTP")
     p.add_argument("--out-dir")
+    p.add_argument("--on-existing", dest="on_existing", default="fail",
+                   choices=ON_EXISTING_CHOICES,
+                   help="vault 目标同名文件已存在时的处置（只对 --tif 复制模式生效）："
+                        "fail=拒绝（缺省）；skip=不上传、沿用既有文件（要求与本次源文件"
+                        "大小一致，本地/深校验时还要求 MD5 一致）；replace=journaled 覆盖"
+                        "（需要 --file-journal 备份旧字节）")
     p.add_argument("--file-journal",
                    help="写盘文件 journal 路径（缺省 %s，落在 --out-dir 同目录）；"
                         "记录本次复制的 vault .tif，校验失败时据此撤销"
@@ -2576,6 +2895,10 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         return mw.ImportResult(False, mw.ImportCode.INPUT,
                                "--adopt-vault-file 与 --tif 二选一："
                                "收养的文件已在 vault 内，不需要也不允许再复制一份")
+    if (mount_stream or mount_geodata or adopt_file) and args.on_existing != "fail":
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               "--on-existing 只对 --tif 复制模式生效："
+                               "站点挂载不写 vault 文件，收养模式不复制文件")
     if mount_stream or mount_geodata:
         file_only = [name for name, val in (
             ("--tif", args.tif), ("--vault-root", args.vault_root),
@@ -2660,7 +2983,7 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         allow_projection_overwrite=args.allow_projection_overwrite,
         target_epsg=args.target_epsg,
         mount_site=bool(args.mount_site), case_selector=args.case,
-        file_journal=journal_path)
+        file_journal=journal_path, on_existing=args.on_existing)
     if args.file_journal is None and result.ok:
         # 只有 CLI 自己派生的 journal 由 CLI 收口（标记 completed，留作审计面）；
         # 编排器 --file-journal 传进来的那份归编排器，写者越权收口会让后续步骤失败时

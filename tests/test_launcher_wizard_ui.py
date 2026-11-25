@@ -292,8 +292,50 @@ class WizardPanelHarness(unittest.TestCase):
                   "warnings": [], "errors": ["x"]}
         text = self.app._wizard_plain_summary(3, report)
         self.assertIn("卡住的预检项", text)
-        self.assertIn("已知边界", text)
+        # 2026-11-25：零综合从零建已是支持路径（首种子 + PCM 键源），总结不再说
+        # 「这是已知边界/无法从零创建」，而是给出补齐高程/键源与替代路径。
+        self.assertIn("零综合首种子需要 PCM 键源", text)
         self.assertIn("先完成其余环节", text)
+
+    def test_vault_choice_possible_only_for_pure_vault_conflicts(self):
+        app = WT_Launcher.LauncherApp
+        report = {"failure_stage": "preflight", "vault_collisions": {"targets": [
+            {"kind": "terrain", "exists": True, "skip_ok": True,
+             "db_conflicts": []}]}}
+        self.assertTrue(app._wizard_vault_choice_possible(report))
+        report["vault_collisions"]["targets"][0]["db_conflicts"] = [
+            "Files.Path 已存在"]
+        self.assertFalse(app._wizard_vault_choice_possible(report))
+        self.assertFalse(app._wizard_vault_choice_possible(
+            {"vault_collisions": {"targets": []}}))
+
+    def test_vault_policy_dialog_offers_skip_and_returns_choice(self):
+        collisions = {"targets": [{
+            "kind": "terrain", "title": "地形A", "uri": r"C:\vault\dem.tif",
+            "exists": True, "skip_ok": True, "size_matches": True}]}
+
+        def _drive():
+            for dialog in [w for w in self.root.winfo_children()
+                           if isinstance(w, tk.Toplevel) and w.winfo_exists()]:
+                buttons = []
+
+                def _walk(widget):
+                    for child in widget.winfo_children():
+                        if isinstance(child, tk.Button):
+                            buttons.append(child)
+                        _walk(child)
+
+                _walk(dialog)
+                for button in buttons:
+                    if str(button.cget("text")).startswith("跳过上传"):
+                        button.invoke()
+                        return
+            self.root.after(30, _drive)
+
+        self.root.after(30, _drive)
+        policy = self.app._wizard_ask_vault_policy(
+            "全链构建", "MUPLocalDb_demo_verify", collisions)
+        self.assertEqual(policy, "skip")
 
     def test_plain_summary_notes_synthesis_skipped(self):
         self.app.project_work_dir = r"D:\项目\DEMO"

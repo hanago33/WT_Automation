@@ -384,6 +384,34 @@ def journaled_write_file(backend, rel, source_path, *, journal=None,
     return note
 
 
+def probe_file(backend, rel, source_path) -> dict:
+    """只读探测「目标相对路径是否已有文件」——运行前预检的唯一口径。
+
+    不读文件内容（FTP 只发 SIZE），只回报结构化事实，由调用方决定
+    fail / skip / replace。``size_matches`` 为 None 表示拿不到目标大小
+    （存在但读不到），此时不能据此接受「跳过上传」。
+    """
+    source = Path(str(source_path))
+    try:
+        source_size = int(source.stat().st_size)
+    except OSError as exc:
+        raise VaultWriteError(f"待写入文件不可读: {source}: {exc}") from exc
+    note = {"rel": str(rel), "uri": backend.uri_for(rel), "kind": backend.kind,
+            "exists": bool(backend.exists(rel)), "size": None,
+            "source_size": source_size, "size_matches": None}
+    if not note["exists"]:
+        return note
+    try:
+        verified = backend.verify(rel, deep=False)
+        raw = verified.get("size")
+        note["size"] = int(raw) if raw is not None else None
+    except VaultVerifyError as exc:
+        note["error"] = str(exc)
+    if note["size"] is not None:
+        note["size_matches"] = note["size"] == source_size
+    return note
+
+
 __all__ = [
     "KIND_LOCAL",
     "KIND_FTP",
@@ -401,4 +429,5 @@ __all__ = [
     "build",
     "journaled_write",
     "journaled_write_file",
+    "probe_file",
 ]
