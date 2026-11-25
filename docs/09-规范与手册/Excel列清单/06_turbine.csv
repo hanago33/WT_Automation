@@ -1,5 +1,5 @@
 ﻿sheet,order,column,type,required,choices,note
-turbine,1,wtg,path,Y,,
+turbine,1,wtg,path,,,"Windographer .wtg；同一 (name, version-name) 多行 = 同版本多密度（一次 --curves-json 写完）。引用库内机型（existing-type）时留空"
 turbine,2,name,str,Y,,
 turbine,3,version-name,str,Y,,
 turbine,4,model,str,,,
@@ -20,3 +20,10 @@ turbine,18,elevation,float,,,
 turbine,19,golden-power,path,,,
 turbine,20,golden-thrust,path,,,
 turbine,21,owner-id,str,,,库内所有权 Id（dbo.Identities.Id）；缺省取 Discriminator='MUPUserObject' 的 TOP 1，不查 Ownership 表
+turbine,22,on-existing,enum,,fail|skip|replace|add-version,同名机型已存在时本组首版本行的策略（缺省取--turbine-on-existing）：fail=拒绝 / skip=沿用 / replace=旧行改名归档后重建 / add-version=追加版本；同名多行的第 2 个版本起自动 add-version
+turbine,23,version-on-existing,enum,,fail|skip,add-version 时该版本名已有曲线行：fail=拒绝（缺省）/ skip=什么都不写
+turbine,24,version-description,str,,,版本级 Description（WTTypeVersion.Description）
+turbine,25,existing-type,str,,,直接选用库内机型名（此时 wtg 留空，只校验存在不写库）
+turbine,26,existing-version,str,,,直接选用库内版本名（缺省=version-name）
+turbine,27,existing-type-id,str,,,库内 WTType.Id（优先于名字，避免同名歧义）
+turbine,28,existing-version-id,str,,,库内 WTTypeVersion.Id（优先于名字）

@@ -74,7 +74,7 @@ weather,18,missing,enum,,fail|skip-record,mast-txt 缺测策略（默认 fail；
 weather,19,encoding,str,,,mast-txt 源文件编码（如 utf-8 / gb18030；留空=BOM/UTF-8/GB18030 自动识别；仅 mast-txt 行有效）
 weather,20,date-format,str,,,mast-txt 日期格式（strptime 句法；缺省自动识别；仅 mast-txt 行有效）
 weather,21,extra-heights,heights,,,额外测量高度（分号/逗号分隔，如 100;120）；主高度仍填 height，多高度时序必须配合 mast-txt
-turbine,1,wtg,path,Y,,
+turbine,1,wtg,path,,,"Windographer .wtg；同一 (name, version-name) 多行 = 同版本多密度（一次 --curves-json 写完）。引用库内机型（existing-type）时留空"
 turbine,2,name,str,Y,,
 turbine,3,version-name,str,Y,,
 turbine,4,model,str,,,
@@ -95,6 +95,13 @@ turbine,18,elevation,float,,,
 turbine,19,golden-power,path,,,
 turbine,20,golden-thrust,path,,,
 turbine,21,owner-id,str,,,库内所有权 Id（dbo.Identities.Id）；缺省取 Discriminator='MUPUserObject' 的 TOP 1，不查 Ownership 表
+turbine,22,on-existing,enum,,fail|skip|replace|add-version,同名机型已存在时本组首版本行的策略（缺省取--turbine-on-existing）：fail=拒绝 / skip=沿用 / replace=旧行改名归档后重建 / add-version=追加版本；同名多行的第 2 个版本起自动 add-version
+turbine,23,version-on-existing,enum,,fail|skip,add-version 时该版本名已有曲线行：fail=拒绝（缺省）/ skip=什么都不写
+turbine,24,version-description,str,,,版本级 Description（WTTypeVersion.Description）
+turbine,25,existing-type,str,,,直接选用库内机型名（此时 wtg 留空，只校验存在不写库）
+turbine,26,existing-version,str,,,直接选用库内版本名（缺省=version-name）
+turbine,27,existing-type-id,str,,,库内 WTType.Id（优先于名字，避免同名歧义）
+turbine,28,existing-version-id,str,,,库内 WTTypeVersion.Id（优先于名字）
 element,1,kind,enum,Y,mast|turbine|result,决定进 --mast / --turbine / --result
 element,2,label,str,Y,,
 element,3,x,float,Y,,

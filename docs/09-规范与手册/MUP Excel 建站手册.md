@@ -648,6 +648,18 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 版本行不搬曲线 = MUP 里该版本 0 条曲线**（370e290 的旧 `replace-version` 即这种伪成功，
 已移除；需要换曲线请换版本名）。同一版本内多密度仍按 §1.19.6 拒绝，**跨版本同密度允许**。
 
+**Type 门（W19 收口，2026-11-26）**：版本行 `WTTypeVersion.Type` 区分性能版本（0）
+与噪声版本（1）。`add-version` / `--verify-existing` / 综合 seed 的版本选择都只认
+`Type=0`（列可空，`NULL` 按 0 兼容老库）；同名版本只命中噪声行时 fail-closed 并
+提示换版本名。DB 层没有 `(WTType_Id, Name)` 唯一约束（〔观测〕只有 PK 与
+`IX_WTType_Id`），这层判定同样只在代码里。
+
+**机型库扫描（预览⑤「直接选用」）**：`mup_turbine_library.scan` 固定 3 条 SQL
+（机型 / 全部版本行含 Type / 功率+推力曲线按 `Version`×密度分组）建「机型 → 版本」
+两级视图，不随机型数做 N+1；`Type=1` 噪声版本显示但标「噪声版本（不参与性能曲线
+选择）」，只有版本行没有曲线的伪版本标「不可用」。选中后工作簿只写
+`existing-type/version`（只校验存在、不写库）。
+
 **turbine 行为边界（P1-11 + W19）**：
 
 - **多密度 = 支持（一个集合装 N 条）**：一个机型只有一个 `WTType`，`PowerCurves_Id` /
