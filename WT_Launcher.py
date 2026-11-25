@@ -3609,6 +3609,16 @@ class LauncherApp:
         self.project_params = launcher_state.get("projectParams") or {}
         if not isinstance(self.project_params, dict):
             self.project_params = {}
+        # 恢复时校验「路径 + 参数」是一对：目录已不存在（删除/改名/换机）或根本没选
+        # 项目文件夹时，参数一并作废，否则旧文件夹的解析结果与挂载层会在重启后继续
+        # 显示、继续参与构建。
+        if not self.project_work_dir or not os.path.isdir(self.project_work_dir):
+            self.project_work_dir = ""
+            self.project_params = {}
+        # 参数里的本地挂载层若已失效（旧路径/换机），内存里先剔除；向导刷新时摘要会带
+        # 「已忽略 N 个失效的本地层」，预览②也只展示真实存在的层。
+        self._project_layer_notice = self._project_layer_notice_text(
+            self._drop_invalid_project_layers(self.project_params))
         # 下拉选项列表（Cp 版本 / 风机类型型号）：固定种子 + 用户自行新建/删除，持久化到 launcher_state。
         # 加载语义见 wt_simple_options.load_options：仅「键缺失」时播种默认项；
         # 已存在显式列表（含用户主动删空后的空列表）即完全尊重，避免删掉又被默认值复活。
@@ -3636,6 +3646,10 @@ class LauncherApp:
                 self.parsed_diag = {"error": str(exc)}
             if self.parsed_project_info is None and self.parsed_diag is None:
                 self.parsed_diag = wt_project_workdir_parser.diagnose_project_work_dir(self.project_work_dir)
+            # 摘要里已带 mast_ids：顺手恢复「测风塔对象编号」下拉，不必等用户重选文件夹
+            if isinstance(self.parsed_project_info, dict):
+                self.project_mast_ids = [
+                    str(item) for item in (self.parsed_project_info.get("mast_ids") or [])]
         # 顶层模式：wizard=全链构建（默认）、simple=分步执行、advanced=专家模式。
         # 2026-11-23 改版：老的“simple”用户一次性迁到“全链构建”，之后完全尊重用户选择。
         saved_mode = str(launcher_state.get("uiMode") or "").strip().lower()
@@ -5307,8 +5321,9 @@ class LauncherApp:
             variable.set(chosen)
 
     def _wizard_pick_work_dir(self):
+        # 选择/解析/全部派生状态刷新都在 _simple_select_work_dir → _apply_project_selection
+        # 一个 owner 里完成；这里不再补第二次 _wizard_refresh（会重复触发库列表刷新）。
         self._simple_select_work_dir()
-        self._wizard_refresh()
 
     @staticmethod
     def _wizard_param_overrides(project_params):
@@ -5404,12 +5419,179 @@ class LauncherApp:
         return overrides
 
     def _reset_project_selection(self):
-        """清空项目选择及其全部派生状态（两种模式共用同一份归属）。"""
+        """清空项目选择的内存字段（低层原语；UI/持久化刷新由 _apply_project_selection 负责）。
+
+        只被 _apply_project_selection 调用。历史上两个清除入口各自调用它再各自补一半
+        刷新（向导只刷向导、工具栏只刷工具栏），导致另一半界面与 launcher_state.json
+        继续留着旧项目，所以这里不再直接挂任何 UI 动作。
+        """
         self.project_work_dir = ""
         self.project_params = {}
         self.project_mast_ids = []
         self.parsed_project_info = None
         self.parsed_diag = None
+        self._project_layer_notice = ""
+
+    def _apply_project_selection(self, work_dir, project_params=None):
+        """项目选择的唯一归属点：设置/清除 + 一次性刷新全部派生状态。
+
+        work_dir 为空 = 清除；非空 = 选择/重选。所有派生状态都在这里收口：
+        project_work_dir / project_params / project_mast_ids / parsed_project_info /
+        parsed_diag / 失效本地层提示 / 站点自动值 / 向导摘要 / 工具栏回显 /
+        launcher_state 持久化。两个清除入口、两个选择入口都只调它，不允许各清一半。
+
+        project_params=None：按项目文件夹重新读取 project.params.json；
+        传 dict：调用方已确定参数（启动恢复等）。
+        重选同一目录且没有参数文件时保留手填值（既有语义：再点一次不丢 Cp 版本）。
+        """
+        target = str(work_dir or "").strip()
+        previous = str(getattr(self, "project_work_dir", "") or "").strip()
+        previous_params = getattr(self, "project_params", None)
+        # 目录已不存在（删除/改名/恢复的旧路径）：按清除处理，避免把旧项目的解析
+        # 结果和挂载层继续挂在一个不存在的文件夹上。
+        if target and not os.path.isdir(target):
+            target = ""
+
+        if not target:
+            # 清除 = 连手填站点名一起归零（它只属于被清掉的那个项目），
+            # 否则紧接着选 B 会继承 A 的站点名。
+            self._reset_project_selection()
+            self._reset_wizard_site_name()
+            self._refresh_project_selection_views()
+            return
+
+        if project_params is not None:
+            selected = dict(project_params)
+        else:
+            loaded = wt_project_workdir_parser.load_project_params_from_work_dir(target)
+            if loaded:
+                selected = dict(loaded)
+            elif os.path.normcase(previous) == os.path.normcase(target):
+                selected = dict(previous_params or {})
+            else:
+                selected = {}
+        # 换项目时旧参数不能继承（新目录没有 project.params.json 时尤其重要）；
+        # 同一目录重选保留手填值，见上方 loaded 分支。
+        self.project_work_dir = target
+        self.project_params = selected
+        self.project_mast_ids = []
+        self.parsed_project_info = None
+        self.parsed_diag = None
+        dropped = self._drop_invalid_project_layers(self.project_params)
+        self._project_layer_notice = self._project_layer_notice_text(dropped)
+        try:
+            parsed = wt_project_workdir_parser.parse_project_work_dir(
+                target, self.project_params)
+            if parsed:
+                mast_ids = parsed.get("runtime_config", {}).get("mastIds") or []
+                if isinstance(mast_ids, list):
+                    self.project_mast_ids = [str(item) for item in mast_ids]
+        except Exception:  # noqa: BLE001 —— 解析失败不阻断选择，摘要里会提示
+            self.project_mast_ids = []
+        try:
+            self.parsed_project_info = wt_project_workdir_parser.summarize_project_work_dir(
+                target, self.project_params)
+        except Exception as exc:  # noqa: BLE001
+            self.parsed_project_info = None
+            self.parsed_diag = {"error": str(exc)}
+        if self.parsed_project_info is None and self.parsed_diag is None:
+            self.parsed_diag = wt_project_workdir_parser.diagnose_project_work_dir(target)
+        self._log_input_preflight(self.parsed_project_info)
+        self._refresh_project_selection_views()
+
+    def _refresh_project_selection_views(self):
+        """项目选择变化后的统一刷新面（owner 专用；各入口不要再自己补一半）。"""
+        self._simple_update_work_dir_label()
+        self._wizard_refresh()
+        self._simple_save_state()
+
+    @staticmethod
+    def _local_layer_usable(path):
+        """本地挂载层可用性：文件存在且可读（不可读按失效处理，不静默保留）。"""
+        path = str(path or "").strip()
+        if not path:
+            return False
+        try:
+            return os.path.isfile(path) and os.access(path, os.R_OK)
+        except OSError:
+            return False
+
+    def _drop_invalid_project_layers(self, project_params):
+        """剔除 project.params.json 里指向不存在/不可读文件的本地挂载层。
+
+        只清参数里的引用（不删用户文件）；库内层原样保留（存在性由库校验）。
+        返回被剔除的路径列表，供预览/摘要给人话提示。
+        """
+        dropped = []
+        if not isinstance(project_params, dict):
+            return dropped
+        for key in ("terrainLayers", "roughnessLayers"):
+            layers = project_params.get(key)
+            if not isinstance(layers, list) or not layers:
+                continue
+            kept = []
+            changed = False
+            for item in layers:
+                layer = mep.normalize_layer(item)
+                if layer is None:
+                    changed = True   # 坏条目（缺 path/selector）没有引用价值
+                    continue
+                if layer.get("kind") == "local" and not self._local_layer_usable(
+                        layer.get("path")):
+                    dropped.append(str(layer.get("path") or "").strip())
+                    changed = True
+                    continue
+                kept.append(item)
+            if changed:
+                if kept:
+                    project_params[key] = kept
+                else:
+                    project_params.pop(key, None)
+        return dropped
+
+    @staticmethod
+    def _project_layer_notice_text(dropped):
+        """失效本地层 → 人话提示（空列表返回空串：不占界面）。"""
+        dropped = [str(item).strip() for item in (dropped or []) if str(item).strip()]
+        if not dropped:
+            return ""
+        names = "、".join(os.path.basename(path) or path for path in dropped[:3])
+        if len(dropped) > 3:
+            names += " 等 {} 个".format(len(dropped))
+        return "已忽略 {} 个失效的本地层（文件不存在或不可读）：{}".format(
+            len(dropped), names)
+
+    def _refresh_wizard_site_name(self):
+        """站点名自动值：用户没手改时跟随项目文件夹（与库名 _wizard_db_auto_value 同思路）。
+
+        手改值（!= 自动值）保留；清除项目时由 _apply_project_selection 一并清掉，
+        避免 B 项目继承 A 项目手填的站点名。
+        """
+        site_var = getattr(self, "wizard_site_var", None)
+        if site_var is None:
+            return
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        derived = self._wizard_default_site_name(work_dir) if work_dir else ""
+        try:
+            current = str(site_var.get() or "").strip()
+        except Exception:  # noqa: BLE001
+            return
+        auto_value = getattr(self, "_wizard_site_auto_value", None)
+        if not current or current == auto_value:
+            if current != derived:
+                site_var.set(derived)
+            self._wizard_site_auto_value = derived
+
+    def _reset_wizard_site_name(self):
+        """清除项目时把站点名（含手填值）归零；自动值记录同时作废。"""
+        self._wizard_site_auto_value = ""
+        site_var = getattr(self, "wizard_site_var", None)
+        if site_var is None:
+            return
+        try:
+            site_var.set("")
+        except Exception:  # noqa: BLE001 —— 变量已销毁不阻断清除流程
+            pass
 
     def _wizard_clear_project_selection(self):
         """清除向导里的项目文件夹选择；目标副本库由第 2 步单独管理，不被连带清空。"""
@@ -5423,8 +5605,7 @@ class LauncherApp:
             "目标副本库不会被删除，第 2 步的库名保持不变。",
         ):
             return
-        self._reset_project_selection()
-        self._wizard_refresh()
+        self._apply_project_selection("")
         self._wizard_set_status("已清除项目选择。请重新选择项目文件夹后再开始构建。", "muted")
 
     def _wizard_project_summary_or_none(self, work_dir):
@@ -5650,6 +5831,8 @@ class LauncherApp:
         # 只补缺口。顺序就是挂载顺序，保存为 terrainLayers / roughnessLayers。
         plan_state = {"terrain": [], "roughness": []}
         plan_boxes: dict = {}
+        # 每类被丢弃的失效本地层（文件不存在/不可读）：只在预览里提示，不动用户文件
+        ignored_layers: dict = {"terrain": [], "roughness": []}
         lib_boxes: dict = {}
         # 左栏「当前显示出来的行」与扫描结果一一对应（过滤后索引会变）。
         lib_visible: dict = {"terrain": [], "roughness": []}
@@ -5670,6 +5853,33 @@ class LauncherApp:
         tk.Label(library, text=domain_text, bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8), anchor="w",
                  justify="left", wraplength=980).pack(fill=tk.X, pady=(2, 4))
+
+        # 失效本地层提示：有内容才占位（插在第一组之前），不静默吞掉
+        layer_notice_var = tk.StringVar(
+            value=str(getattr(self, "_project_layer_notice", "") or "").strip())
+        layer_notice_label = tk.Label(
+            library, textvariable=layer_notice_var, bg=theme["bg"],
+            fg=theme["warning"], font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w", justify="left", wraplength=980)
+        first_group = {"frame": None}
+
+        def _set_layer_notice(text):
+            text = str(text or "").strip()
+            layer_notice_var.set(text)
+            if not text:
+                if layer_notice_label.winfo_manager():
+                    layer_notice_label.pack_forget()
+                return
+            if layer_notice_label.winfo_manager():
+                return
+            try:
+                anchor = first_group.get("frame")
+                if anchor is not None:
+                    layer_notice_label.pack(fill=tk.X, pady=(2, 4), before=anchor)
+                else:
+                    layer_notice_label.pack(fill=tk.X, pady=(2, 4))
+            except Exception:  # noqa: BLE001 —— 布局异常不阻断预览
+                pass
 
         def _plan_keys(nature):
             return {mep.layer_key(layer) for layer in plan_state[nature]}
@@ -5693,21 +5903,24 @@ class LauncherApp:
                 state = _coverage_state_for(layer)
                 missing = ""
                 if layer.get("kind") == "local" and layer.get("path") \
-                        and not os.path.isfile(str(layer.get("path"))):
-                    missing = " · 文件不存在"
+                        and not self._local_layer_usable(layer.get("path")):
+                    missing = " · 文件不可用"
                 box.insert(tk.END, "{:>2}. [{}] {} · {}{}".format(
                     index + 1, tag, layer.get("title") or "",
                     _coverage_tag(state), missing))
+            dropped_n = len(ignored_layers.get(nature) or [])
+            dropped_text = ("；已忽略 {} 个失效的本地层".format(dropped_n)
+                            if dropped_n else "")
             if not plan_state[nature]:
                 coverage_vars[nature].set(
-                    "地形：未设置挂载层（构建时按自动识别的 .tif 处理）"
-                    if nature == "terrain" else
-                    "粗糙度：未设置本地层（构建时使用库内默认源）")
+                    ("地形：未设置挂载层（构建时按自动识别的 .tif 处理）"
+                     if nature == "terrain" else
+                     "粗糙度：未设置本地层（构建时使用库内默认源）") + dropped_text)
             else:
                 boxes = [layer.get("bounds_wgs84") for layer in plan_state[nature]]
                 label = "地形" if nature == "terrain" else "粗糙度"
                 coverage_vars[nature].set(mep.coverage_text(
-                    label, plan_domain.get("bbox_wgs84"), boxes))
+                    label, plan_domain.get("bbox_wgs84"), boxes) + dropped_text)
             _render_lib(nature)
 
         def _render_lib(nature):
@@ -5958,6 +6171,7 @@ class LauncherApp:
                       padx=8, pady=2, cursor="hand2",
                       font=("Microsoft YaHei UI", 8),
                       activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
+            return group
 
         def _refresh_local_bounds_async(nature):
             """本地 tif 边界解析要读 tif 头/整文件，放后台线程；完成后刷新覆盖结论。"""
@@ -5989,11 +6203,23 @@ class LauncherApp:
             threading.Thread(target=_work, daemon=True).start()
 
         def _initial_layers(nature):
-            """初始挂载计划：已保存层 > 旧键兼容 > 项目本地文件自动预填。"""
+            """初始挂载计划：已保存层 > 旧键兼容 > 项目本地文件自动预填。
+
+            kind=local 的层在展示前校验文件存在/可读：旧文件夹（或换机/改名后）
+            留下的路径直接丢弃并计数，不静默保留；库内层保留（存在性由库校验）。
+            """
             saved_key = "terrainLayers" if nature == "terrain" else "roughnessLayers"
             layers = mep.dedupe_layers(params.get(saved_key) or [])
             if layers:
-                return layers
+                kept = []
+                for layer in layers:
+                    if layer.get("kind") == "local" \
+                            and not self._local_layer_usable(layer.get("path")):
+                        ignored_layers[nature].append(
+                            str(layer.get("path") or "").strip())
+                        continue
+                    kept.append(layer)
+                return kept
             local_paths_ = []
             legacy = []
             if nature == "terrain":
@@ -6027,9 +6253,21 @@ class LauncherApp:
                  "库内源只做补充。没有本地层时留空 = 走库内默认源。"),
         ):
             plan_state[nature] = _initial_layers(nature)
-            _make_group(library, nature, title, hint)
+            group = _make_group(library, nature, title, hint)
+            if first_group["frame"] is None:
+                first_group["frame"] = group
             _render_plan(nature)
             _refresh_local_bounds_async(nature)
+
+        # ② 组头显式说明被丢弃的失效本地层（owner 已剔除；这里给最终人话结论）
+        dropped_all = []
+        for nature in ("terrain", "roughness"):
+            dropped_all.extend(ignored_layers.get(nature) or [])
+        notice = self._project_layer_notice_text(dropped_all) \
+            or str(getattr(self, "_project_layer_notice", "") or "").strip()
+        _set_layer_notice(notice)
+        if notice:
+            notes_var.set(notice)
 
         def _scan_lib_rows(nature, entries):
             _scan_rows(nature, entries)
@@ -6668,6 +6906,9 @@ class LauncherApp:
                                     "保存 project.params.json 失败：{}".format(message))
                 return
             self.project_params = current
+            # 计划已落盘：失效层提示完成使命（用户若明确选择“仍要保存”缺失文件，
+            # 这里也不重复警告——那是他知情的决定）。
+            self._project_layer_notice = ""
             self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
             self._wizard_set_status("项目参数已保存，本次构建将使用这些值。", "info")
             dialog.destroy()
@@ -7379,6 +7620,8 @@ class LauncherApp:
             self.wizard_workdir_var.set(work_dir)
         else:
             self.wizard_workdir_var.set("尚未选择（点左边的按钮）")
+        # 站点名自动值：用户没手改时跟随项目文件夹（清除/重选都走这里收敛）
+        self._refresh_wizard_site_name()
         self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
         has_project = bool(work_dir) and os.path.isdir(work_dir)
         for button in (getattr(self, "btn_wizard_preview", None),
@@ -7420,9 +7663,14 @@ class LauncherApp:
         terrain = os.path.basename(str(summary.get("terrain_file") or "").strip()) or "未识别"
         mast_count = len(summary.get("mast_ids") or [])
         turbine_count = len(summary.get("turbines") or [])
-        return ("项目：{}    站点：{}\n中心：X={}  Y={}    半径 R={}\n"
+        text = ("项目：{}    站点：{}\n中心：X={}  Y={}    半径 R={}\n"
                 "地形：{}    测风塔：{} 个    机位：{} 个").format(
             project, site, x, y, r, terrain, mast_count, turbine_count)
+        # 失效本地挂载层的提示（owner 在重选/恢复时剔除，见 _drop_invalid_project_layers）
+        notice = str(getattr(self, "_project_layer_notice", "") or "").strip()
+        if notice:
+            text += "\n⚠ " + notice
+        return text
 
     def _wizard_db_text_changed(self, *_args):
         """库名一改，旧的“可用”结论立刻作废，避免把 A 库的绿字挂在 B 库上。"""
@@ -8474,9 +8722,7 @@ class LauncherApp:
             "确定取消选择当前项目文件夹吗？\n清除后运行将恢复为按原流程配置执行，\n同时清除已解析的项目参数信息（测风塔/机位点等）。",
         ):
             return
-        self._reset_project_selection()
-        self._simple_update_work_dir_label()
-        self._simple_save_state()
+        self._apply_project_selection("")
         self._simple_set_status("已清除项目文件夹，恢复按原配置运行", "idle")
 
     def _open_flow_graph(self):
@@ -8489,39 +8735,9 @@ class LauncherApp:
         path = self._simple_pick_directory()
         if not path:
             return
-        previous_dir = str(getattr(self, "project_work_dir", "") or "").strip()
-        self.project_work_dir = path
-        # 自动读取项目内可选的 project.params.json（人工确认的项目计算参数）。
-        # 文件缺失时：同一目录再选一次保留手填值（此前会被清成 {}，表现为"明明设了
-        # Cp 版本，重选一次文件夹就失效"）；换到别的项目才清空，避免参数串项目。
-        loaded_params = wt_project_workdir_parser.load_project_params_from_work_dir(path)
-        if loaded_params:
-            self.project_params = loaded_params
-        elif os.path.normcase(previous_dir) != os.path.normcase(path):
-            self.project_params = {}
-        # 识别项目中的测风塔编号，供「测风塔对象编号」下拉选择
-        self.project_mast_ids = []
-        self.parsed_project_info = None
-        try:
-            parsed = wt_project_workdir_parser.parse_project_work_dir(path, self.project_params)
-            if parsed:
-                mast_ids = parsed.get("runtime_config", {}).get("mastIds") or []
-                if isinstance(mast_ids, list):
-                    self.project_mast_ids = [str(item) for item in mast_ids]
-        except Exception:
-            self.project_mast_ids = []
-        # 解析「解析参数」摘要（测风塔信息 / 机位点信息 / 文件路径等），供项目参数对话框查看
-        self.parsed_diag = None
-        try:
-            self.parsed_project_info = wt_project_workdir_parser.summarize_project_work_dir(path, self.project_params)
-        except Exception as exc:
-            self.parsed_project_info = None
-            self.parsed_diag = {"error": str(exc)}
-        if self.parsed_project_info is None and self.parsed_diag is None:
-            self.parsed_diag = wt_project_workdir_parser.diagnose_project_work_dir(path)
-        self._log_input_preflight(self.parsed_project_info)
-        self._simple_update_work_dir_label()
-        self._simple_save_state()
+        # 选择/解析/参数读取/全部派生状态刷新都收敛到 _apply_project_selection；
+        # 任何入口（工具栏、向导、启动恢复）都不再各写一套。
+        self._apply_project_selection(path)
         self._simple_set_status("已选择项目文件夹：{}".format(path), "idle")
 
     def _simple_pick_directory(self):
