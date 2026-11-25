@@ -7927,7 +7927,8 @@ class LauncherApp:
                              "vault 是 FTP（{}），本地空壳会被写者拒绝——请在候选里选择"
                              "该 FTP。".format(profile_ftp))
                 return
-            hint_var.set("留空：副本库自动用产物目录下 vault/；主库按生产 vault"
+            hint_var.set("留空：副本库自动用产物目录下 vault/（生产 vault 是共享 FTP 时"
+                         "主副库共用该 FTP）；主库按生产 vault"
                          "（MUP_PROD_VAULT_ROOT / 内容启发式）解析。")
             return
         label = wwd.vault_candidate_label(
@@ -7941,8 +7942,9 @@ class LauncherApp:
         """目标库 → vault 自动配对。
 
         主库：配置声明了 vault 就用它，否则用生产 vault（覆盖旧值，避免把副本
-        vault 配给主库）；副本库/未知库：不自动改，只有当前值本身是自动选中的
-        时候才清空（回到留空 = 副本默认），用户手选值保留。
+        vault 配给主库）；副本库：生产 vault 是共享 FTP 时也自动用它（内网主副库
+        共用一个 .50 vault），否则不自动改，只有当前值本身是自动选中的时候才清空
+        （回到留空 = 副本默认），用户手选值保留；未知库不自动改。
         """
         vault_var = getattr(self, "wizard_vault_var", None)
         if vault_var is None:
@@ -7956,7 +7958,8 @@ class LauncherApp:
                 if str((item or {}).get("name") or "").strip().lower() != name]
         prod_root = str(getattr(self, "_wizard_prod_vault_root", "") or "").strip()
         value = wwd.vault_for_target_db(
-            db, profiles, prod_root=prod_root, is_main=self._wizard_db_is_prod(db))
+            db, profiles, prod_root=prod_root, is_main=self._wizard_db_is_prod(db),
+            active_profile=profile)
         if value is None:
             if getattr(self, "_wizard_vault_auto_active", False):
                 self._wizard_set_vault("", auto=True)
@@ -8039,7 +8042,8 @@ class LauncherApp:
             self.wizard_db_status_label.config(fg=self.theme["muted"])
         except Exception:
             pass
-        # 主库/配置库变化时配对 vault；副本库不动用户手选值（见 _wizard_apply_vault_for_db）。
+        # 主库/配置库变化时配对 vault；副本库只在生产 vault 是共享 FTP 时才自动配对，
+        # 否则不动用户手选值（见 _wizard_apply_vault_for_db）。
         try:
             self._wizard_apply_vault_for_db(
                 str(self.wizard_db_var.get() or "").strip())
@@ -8625,7 +8629,12 @@ class LauncherApp:
             if self._wizard_is_dry_run():
                 self._wizard_set_status("工作簿已生成，正在按试运行模式校验（不写库）…", "info")
             else:
-                self._wizard_set_status("工作簿已生成，正在写入副本库…", "info")
+                # 写库口径必须跟本次启动捕获的授权一致：选了主库却在状态栏写
+                # 「副本库」会让用户以为链真的往副本库写（2026-11-26 用户反馈）。
+                write_mode = "主库（危险）" if getattr(
+                    self, "_wizard_last_allow_prod", False) else "副本库"
+                self._wizard_set_status(
+                    "工作簿已生成，正在写入{}…".format(write_mode), "info")
         elif text.startswith("[WARN] [预检-blocking]"):
             # 预检在写任何行之前跑；把真正卡住的原因留给失败总结，别只显示 exit code
             self._wizard_last_blocker = text

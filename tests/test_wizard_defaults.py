@@ -244,10 +244,26 @@ class VaultTests(unittest.TestCase):
                                     is_main=True),
             r"D:\prod")
 
-    def test_copy_db_never_auto_picks_prod_vault(self):
+    def test_copy_db_shares_ftp_prod_vault_but_not_local_prod(self):
+        profiles = self._profiles()
+        ftp_profile = next(p for p in profiles
+                           if wwd.profile_vault_value(p).startswith("ftp://"))
+        # 2026-11-26 用户口径：内网只有一个共享 .50 FTP vault，主副库共用。
+        self.assertEqual(
+            wwd.vault_for_target_db("DEMO_verify", profiles, prod_root=r"D:\prod",
+                                    is_main=False, active_profile=ftp_profile),
+            "ftp://server/MUP")
+        # 当前连接 vault 是本地/UNC、生产 vault 也是本地时，副本库仍不自动配对。
+        local_only = [{"name": "A", "vault": {"kind": "local", "root": r"D:\vaults"}}]
         self.assertIsNone(
-            wwd.vault_for_target_db("DEMO_verify", self._profiles(),
-                                    prod_root=r"D:\prod", is_main=False))
+            wwd.vault_for_target_db("DEMO_verify", local_only, prod_root=r"D:\prod",
+                                    is_main=False, active_profile=local_only[0]))
+        # 当前连接没有 FTP 时，生产 vault 本身是 FTP 也可共用（内网
+        # MUP_PROD_VAULT_ROOT 指向 .50 的形态）。
+        self.assertEqual(
+            wwd.vault_for_target_db("DEMO_verify", [], prod_root="ftp://server/MUP",
+                                    is_main=False, active_profile=None),
+            "ftp://server/MUP")
 
     def test_ftp_detection(self):
         self.assertTrue(wwd.is_ftp_vault("ftp://server/MUP"))

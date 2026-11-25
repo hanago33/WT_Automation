@@ -167,6 +167,27 @@ class WizardPanelHarness(unittest.TestCase):
         self.app._wizard_on_log("[STEP-START] unknown-sheet order=1 total=14", "info")
         self.assertIn("unknown-sheet", self.app.wizard_run_status_var.get())
 
+    def test_book_generated_status_uses_actual_write_target(self):
+        # 2026-11-26 用户反馈：选了主库运行，状态栏仍显示「正在写入副本库…」。
+        # 写库口径必须跟本次启动捕获的授权一致，不能写死副本库。
+        app = self.app
+        app._wizard_last_apply = True
+        app._wizard_last_allow_prod = True
+        app._wizard_on_log("[OK] 工作簿已生成：x.xlsx（14 个环节）", "info")
+        status = app.wizard_run_status_var.get()
+        self.assertIn("主库", status)
+        self.assertNotIn("副本库", status)
+
+        app._wizard_last_allow_prod = False
+        app._wizard_on_log("[OK] 工作簿已生成：x.xlsx（14 个环节）", "info")
+        status = app.wizard_run_status_var.get()
+        self.assertIn("副本库", status)
+        self.assertNotIn("主库", status)
+
+        app._wizard_last_apply = False
+        app._wizard_on_log("[OK] 工作簿已生成：x.xlsx（14 个环节）", "info")
+        self.assertIn("试运行", app.wizard_run_status_var.get())
+
     def test_step_start_then_step_advances_during_chain(self):
         # 逐事件回调下进度应当在链执行过程中推进：start 不计数，终态计 1 步。
         self.app._wizard_on_log("[STEP-START] project order=1 total=14", "info")

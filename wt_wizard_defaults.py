@@ -434,17 +434,25 @@ def vault_candidate_label(rows, value) -> str:
 
 
 def vault_for_target_db(target_db, profiles, prod_root="", is_main=False,
-                        copy_suffixes=COPY_DB_SUFFIXES):
+                        copy_suffixes=COPY_DB_SUFFIXES, active_profile=None):
     """目标库 → 自动选中的 vault。
 
-    返回 None = 副本库/未知库，不自动改（保留用户手选或留空走副本默认）；
-    返回 ""/路径/URI = 应自动选中（主库；配置声明了就用配置的 vault，否则生产 vault）。
+    返回 None = 不自动改（保留用户手选或留空走副本默认）；
+    返回 ""/路径/URI = 应自动选中。
+
+    主库：配置声明了就用配置的 vault，否则生产 vault。
+    副本库：**生产 vault 是共享 FTP 时主副库共用同一个**（2026-11-26 用户口径：
+    内网只有一个 .50 vault，副本库测试也写它）；本地/UNC 生产 vault 仍不自动
+    配给副本库，避免副本写入落进生产本地目录。
     """
     text = _text(target_db)
     if not text:
         return None
     if text.lower().endswith(tuple(str(item).lower() for item in copy_suffixes)):
-        return None
+        value = profile_vault_value(active_profile) if active_profile else ""
+        if not is_ftp_vault(value):
+            value = _text(prod_root)
+        return value if is_ftp_vault(value) else None
     for profile in profiles or []:
         database = _text(((profile or {}).get("db") or {}).get("database"))
         if database and database.lower() == text.lower():
