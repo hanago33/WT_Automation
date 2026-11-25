@@ -882,10 +882,34 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         "version-name": cp_version or None,
         "model": turbine_type or None,
         "description": _text(summary.get("turbine_description")) or turbine_type or None,
-        "air-density": DEFAULT_AIR_DENSITY,
+        # 机型本体「必填」项：模板第 2 行这些列是 NULL，不显式给值就会带着空列进链
+        # （写者虽各有缺省，但 GUI 机型对话框要求用户填；工作簿不能靠写者隐式兜底）。
+        # 取值与 mup_turbine_import 的 DESIGN_DEFAULTS / CERT_DEFAULTS / TurbineSpec
+        # 默认同源，保证「工作簿生成 → 直接落库」两条入口给出同一套值。
+        "blades": 3,
+        "power-control": 1,
+        "cert-norm": 3,
+        "wohler-exponent": 1,
+        "speed-class": 1,
+        "turbulence-class": 1,
+        "access-level": 2,
+        "currency": "EUR",
+        "cost-by-kw": 0.0,
     }
-    if reference_hub is not None:
-        turbine_row["hub-height"] = reference_hub
+    # 曲线空气密度：优先 .wtg 的 PerformanceTable@AirDensity（内网真值），缺才回落
+    # 既有默认 1.225（不静默改变老项目行为）。
+    wtg_density = _num(summary.get("turbine_air_density"))
+    if wtg_density is not None and wtg_density > 0:
+        turbine_row["air-density"] = wtg_density
+    else:
+        turbine_row["air-density"] = DEFAULT_AIR_DENSITY
+    # 轮毂高：CFT信息.txt 的 reference_hub 优先，其次 .wtg SuggestedHeights（masts 为空
+    # 时 reference_hub 为 None，此前会误报「CFT 与 .wtg 都没给」）。
+    turbine_hub = reference_hub
+    if turbine_hub is None:
+        turbine_hub = _num(summary.get("turbine_hub_height"))
+    if turbine_hub is not None:
+        turbine_row["hub-height"] = turbine_hub
     else:
         missing.append("机型轮毂高：CFT信息.txt 与 .wtg 都没给（turbine.hub-height 留空）")
     rows["turbine"] = [turbine_row]
