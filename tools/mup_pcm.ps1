@@ -125,8 +125,22 @@ try {
     } else {
       if (-not $Server -or -not $Database) { throw 'read 必须给 -Server/-Database（或 -InputDir）' }
       if ($Database -notmatch '^[A-Za-z0-9_]{1,64}$') { throw "库名不合法: $Database" }
-      $connection = New-Object System.Data.SqlClient.SqlConnection(
-        "Server=$Server;Database=$Database;Integrated Security=True;")
+      # 认证与 mup_sql 同口径：设了 MUP_SQL_USER 时用 SQL 认证（口令只在
+      # $env:SQLCMDPASSWORD，绝不进 argv/日志）；未设则保持 Integrated Security。
+      # 连接串经 SqlConnectionStringBuilder 拼装，账号/口令里的 ; 等字符不会破坏语法。
+      $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+      $builder['Data Source'] = $Server
+      $builder['Initial Catalog'] = $Database
+      if ($env:MUP_SQL_USER) {
+        if (-not $env:SQLCMDPASSWORD) {
+          throw 'MUP_SQL_USER 已设置但子进程缺少 SQLCMDPASSWORD（口令文件未生效）'
+        }
+        $builder['User ID'] = $env:MUP_SQL_USER
+        $builder['Password'] = $env:SQLCMDPASSWORD
+      } else {
+        $builder['Integrated Security'] = $true
+      }
+      $connection = New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString)
       $connection.Open()
       try {
         $command = $connection.CreateCommand()

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import tempfile
@@ -63,6 +64,27 @@ def _tim_file(name, height="180.00"):
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
     return path
+
+
+def _write_dem_tif(path, *, origin_x, origin_y, sx=100.0, sy=100.0,
+                   width=120, height=112, nodata=None):
+    """合成单波段 float32 GeoTIFF（tiepoint=左上角像元中心，值=1000+row+col*0.01）。
+
+    返回 numpy 数组，供测试按同一约定复算期望值。
+    """
+    from PIL import Image
+    import numpy as np
+
+    values = (1000.0 + np.arange(height)[:, None]
+              + np.arange(width)[None, :] * 0.01).astype("float32")
+    info = {
+        33550: (float(sx), float(sy), 0.0),
+        33922: (0.0, 0.0, 0.0, float(origin_x), float(origin_y), 0.0),
+    }
+    if nodata is not None:
+        info[42113] = str(nodata)
+    Image.fromarray(values, mode="F").save(path, tiffinfo=info)
+    return values
 
 
 def _summary(**overrides):
@@ -324,7 +346,8 @@ class TestBuildRowsMapping(unittest.TestCase):
         # 的半套声明去碰 PCM 键源（风机行必然缺高程，凑不出完整键源）。
         for row in rows[:2]:
             self.assertIsNone(row["pcm"])
-        self.assertTrue(any("机位点地面高程" in text for text in self.missing), self.missing)
+        self.assertTrue(any("地面高程：以下元素没有高程来源" in text
+                            and "JWD1" in text for text in self.missing), self.missing)
 
     def test_mast_without_cft_elevation_clears_both_fields(self):
         """CFT信息.txt 的 elev 为空时，测风塔行不能吃模板的 50.0 / pcm=true。"""
@@ -336,7 +359,48 @@ class TestBuildRowsMapping(unittest.TestCase):
         for row in rows["element"]:
             self.assertIsNone(row["ground-elevation"], row)
             self.assertIsNone(row["pcm"], row)
-        self.assertTrue(any("测风塔地面高程" in text and "M1" in text for text in missing), missing)
+        self.assertTrue(any("地面高程：以下元素没有高程来源" in text
+                            and "M1" in text for text in missing), missing)
+
+    def test_turbine_ground_elevation_sampled_from_project_terrain(self):
+        """项目地形 tif 覆盖元素时：采样地面高程并自动开启 pcm（零综合首种子键源）。"""
+        try:
+            import PIL  # noqa: F401
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow/numpy 不可用")
+        tmp = tempfile.mkdtemp(prefix="excel_chain_dem_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tif = os.path.join(tmp, "dem.tif")
+        origin_x, origin_y, scale = 43547000.0, 5145000.0, 100.0
+        values = _write_dem_tif(tif, origin_x=origin_x, origin_y=origin_y,
+                                sx=scale, sy=scale)
+        summary = _summary(terrain_file=tif, terrain_candidates=[tif])
+        rows, warnings, missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        by_label = {row["label"]: row for row in rows["element"]}
+        for label, x, y in (("JWD1", 43557986.525, 5136125.583),
+                            ("JWD2", 43547911.351, 5144931.285)):
+            col = int(math.floor((x - origin_x) / scale + 0.5))
+            row_index = int(math.floor((origin_y - y) / scale + 0.5))
+            self.assertAlmostEqual(
+                by_label[label]["ground-elevation"],
+                round(float(values[row_index, col]), 2), places=2)
+        # CFT 自带 elev 优先，不被地形采样覆盖；但全组仍可开启 pcm。
+        self.assertEqual(by_label["M1"]["ground-elevation"], 101.0)
+        for row in rows["element"]:
+            self.assertIs(row["pcm"], True, row)
+        self.assertTrue(any("地面高程采样" in text for text in warnings), warnings)
+        self.assertFalse(any("地面高程：以下元素没有高程来源" in text
+                             for text in missing), missing)
+        # 端到端契约：这批行足以让全链预检把「同 Case 既有综合卡」降级为提示。
+        blocking = [{"section": "comprehensive", "kind": "blocking",
+                     "probe": "synthesis_seed_rows", "message": "查不到"}]
+        kept, advisories = eb._downgrade_seed_pcm_blocking(
+            rows, blocking, [], default_site="SYNTH")
+        self.assertEqual(kept, [])
+        self.assertTrue(any(item.get("kind") == "seed_pcm_downgrade"
+                            for item in advisories), advisories)
 
     def test_mapping_row_corners(self):
         row = self.rows["mapping"][0]

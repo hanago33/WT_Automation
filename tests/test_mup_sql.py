@@ -187,6 +187,21 @@ class TestAuthAndCredentialChannel:
         env = mup_sql.subprocess_env()
         assert "SQLCMDPASSWORD" not in env or env.get("SQLCMDPASSWORD") == os.environ.get("SQLCMDPASSWORD")
 
+    def test_auth_env_overrides_is_empty_when_unset(self, monkeypatch):
+        """最小环境子进程（PCM .NET 宿主）未配置认证时不应拿到任何认证增量。"""
+        monkeypatch.delenv("MUP_SQL_USER", raising=False)
+        monkeypatch.delenv("MUP_SQL_PASSWORD_FILE", raising=False)
+        assert mup_sql.auth_env_overrides() == {}
+
+    def test_auth_env_overrides_injects_password_only_via_env(self, monkeypatch, tmp_path):
+        secret_pwd = "{{SECRET_2snj3u4h}}"
+        pwd_file = tmp_path / "sql_pass.txt"
+        pwd_file.write_text(secret_pwd + "\n", encoding="utf-8-sig")
+        monkeypatch.setenv("MUP_SQL_USER", "sa")
+        monkeypatch.setenv("MUP_SQL_PASSWORD_FILE", str(pwd_file))
+        overrides = mup_sql.auth_env_overrides()
+        assert overrides == {"MUP_SQL_USER": "sa", "SQLCMDPASSWORD": secret_pwd}
+
     def test_sql_auth_user_and_password_file(self, monkeypatch, tmp_path):
         """5. MUP_SQL_USER + 密码文件 → argv 只有 -U <user>，密码只在 env["SQLCMDPASSWORD"]。"""
         secret_pwd = "P@ssw0rd!_Test_456"

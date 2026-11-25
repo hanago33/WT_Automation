@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import mup_excel_build as eb
+import mup_terrain_import as terrain_io
 import wt_project_workdir_parser as wp
 
 ROOT = Path(__file__).resolve().parent
@@ -893,19 +894,94 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     if points and not any(_text(item.get("category")).upper() != "CFT" for item in points):
         missing.append("机位点：坐标文件里没有 JWD（风机）行，元素表只有测风点")
 
-    # 风机元素的地面高程项目不给（JWD 坐标文件只有 name/x/y/轮毂高），而
+    # --- 地面高程补齐：项目地形 tif 采样 ---------------------------------------
     # ground-elevation 与 z（轮毂高）是两个概念：PCM 点的绝对高度 = 地面高程 + 相对高度。
-    # 编一个值比缺值更糟，所以这里走 missing（非致命），由工程师在运行前补。
-    if any(row["kind"] == "turbine" for row in rows["element"]):
-        missing.append("机位点地面高程：项目文件夹没有风机海拔来源（JWD 坐标文件只有 "
-                       "name/x/y 与轮毂高），element 表风机行的 ground-elevation 与 pcm "
-                       "已置空——零综合首种子（pcm 键源）需要运行前逐台填写地面高程")
-    no_elev_masts = [row["label"] for row in rows["element"]
-                     if row["kind"] == "mast" and row.get("ground-elevation") is None]
-    if no_elev_masts:
-        missing.append("测风塔地面高程：CFT信息.txt 的 elev 为空（{}），element 表对应行的 "
-                       "ground-elevation 与 pcm 已置空——零综合首种子（pcm 键源）需要运行前"
-                       "填写地面高程".format("、".join(no_elev_masts)))
+    # JWD 坐标文件只有 name/x/y/轮毂高，风机没有海拔来源；零综合首种子需要 PCM 键源，
+    # 而 PCM 必须逐元素给地面高程。项目地形 tif 是本项目自己的 DEM，是唯一有据的来源：
+    # 采样值 + 可见 provenance（分幅/最近邻/垂直基准假定），采样不到的元素保持缺值，
+    # 绝不编造 0 或轮毂高。
+    element_mast_turbine = [row for row in rows["element"]
+                            if row["kind"] in ("mast", "turbine")]
+    terrain_tifs: list[str] = []
+    seen_tifs: set[str] = set()
+
+    def _add_terrain_tif(value):
+        path_text = _text(value)
+        if not path_text or not path_text.lower().endswith((".tif", ".tiff")):
+            return
+        if not os.path.isfile(path_text):
+            return
+        key = os.path.normcase(os.path.abspath(path_text))
+        if key in seen_tifs:
+            return
+        seen_tifs.add(key)
+        terrain_tifs.append(path_text)
+
+    # 采样源优先级 = 实际挂载顺序里的本地层（预览②计划，项目实测层在前）；
+    # 没有本地层时才回落到项目文件夹解析出的 tif。库内地形（GeoData/OGC）
+    # 在离线生成工作簿时拿不到像元 → 不采样（由缺失告警兜底，绝不猜）。
+    planned_local = [layer.get("path") for layer in terrain_layers
+                     if layer.get("kind") == "local" and layer.get("path")]
+    for candidate in planned_local:
+        _add_terrain_tif(candidate)
+    if not terrain_tifs and uses_project_tif and not terrain_selections:
+        for candidate in ([summary.get("terrain_file")]
+                          + list(summary.get("terrain_candidates") or [])):
+            _add_terrain_tif(candidate)
+
+    missing_ground = [row for row in element_mast_turbine
+                      if row.get("ground-elevation") is None]
+    if missing_ground and terrain_tifs:
+        try:
+            sampled = terrain_io.sample_ground_elevations(
+                terrain_tifs,
+                [{"label": row["label"], "x": row["x"], "y": row["y"]}
+                 for row in missing_ground],
+                target_epsg=terrain_epsg)
+        except Exception as exc:  # noqa: BLE001 —— 采样失败只降级为「缺值 + 告警」
+            sampled = {"values": {}, "notes": [], "problems": [str(exc)],
+                       "used_tifs": []}
+        filled = 0
+        for row in missing_ground:
+            hit = (sampled.get("values") or {}).get(row["label"])
+            if not hit:
+                continue
+            row["ground-elevation"] = round(float(hit["value"]), 2)
+            filled += 1
+        for note in sampled.get("notes") or []:
+            warnings.append("地面高程采样：" + note)
+        for problem in sampled.get("problems") or []:
+            warnings.append("地面高程采样：" + problem)
+        if filled:
+            warnings.append(
+                "地面高程采样：{} 个元素的地面高程由项目地形 tif 采样并写入 element 表"
+                "（最近邻像元；假定 DEM 垂直基准与 MUP 地面高程一致）——"
+                "请在项目参数预览/工作簿里复核异常值".format(filled))
+    elif missing_ground and not terrain_tifs:
+        warnings.append(
+            "地面高程采样：项目没有可读的本地地形 tif，{} 个元素的地面高程无自动来源"
+            .format(len(missing_ground)))
+
+    # 全部 mast/turbine 都有地面高程时，自动开启 PCM（零综合首种子键源）。
+    # pcm=true 才让 element 写者生成 PersistentComputationModel；缺任一元素高程则
+    # 整组保持关闭（写者会拒绝只写一部分的键源），并给出可执行的补法。
+    still_missing = [row["label"] for row in element_mast_turbine
+                     if row.get("ground-elevation") is None]
+    if element_mast_turbine and not still_missing:
+        for row in element_mast_turbine:
+            row["pcm"] = True
+        warnings.append(
+            "零综合首种子：element 全部 mast/turbine 都有地面高程，已自动开启 pcm=true"
+            "（element 步骤将写入 PCM 键源；综合分析据此从零建卡，不需要既有综合卡）")
+    else:
+        for row in rows["element"]:
+            row["pcm"] = None
+        if still_missing:
+            missing.append(
+                "地面高程：以下元素没有高程来源（CFT信息.txt 的 elev 为空，且项目地形 "
+                "tif 未覆盖/采样失败）：{}。零综合首种子需要 PCM 键源，element.pcm 保持"
+                "关闭——请补 CFT信息.txt 高程，或换用覆盖这些点的地形 tif 后重新生成工作簿"
+                .format("、".join(still_missing)))
 
     # --- mapping：角点式（nw/se） -------------------------------------------
     nw_x = _num(summary.get("domain_nw_x"))

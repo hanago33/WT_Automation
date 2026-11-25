@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 from urllib.parse import unquote
 
+import mup_sql
 import mup_weather_import as mw
 
 __all__ = [
@@ -187,6 +188,20 @@ def _minimal_env() -> dict[str, str]:
     return {k: os.environ[k] for k in keys if k in os.environ}
 
 
+def _pcm_env() -> dict[str, str]:
+    """最小环境 + SQL 认证增量（口令只经子进程环境，不进 argv/日志）。
+
+    内网是远端 SQL Server + SQL 账号：.NET 宿主的 Integrated Security 走不通，
+    必须与 mup_sql 用同一份 MUP_SQL_USER/MUP_SQL_PASSWORD_FILE 口径。
+    """
+    env = _minimal_env()
+    try:
+        env.update(mup_sql.auth_env_overrides())
+    except RuntimeError as exc:
+        raise PcmError("SQL 认证配置不合法: {}".format(exc), mw.ImportCode.DB_GUARD) from exc
+    return env
+
+
 def _powershell() -> str:
     executable = shutil.which("powershell")
     if not executable:
@@ -214,7 +229,7 @@ def _run_powershell(args: list[str], timeout: int = 600) -> str:
     cmd = [_powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
            "-File", str(PCM_SCRIPT)] + args
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_minimal_env(),
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_pcm_env(),
                               cwd=str(PCM_SCRIPT.parent),
                               # GUI（pythonw）下不弹控制台窗口
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

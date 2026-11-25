@@ -84,6 +84,39 @@ class TestPointRules(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_POWERSHELL, "Windows PowerShell/.NET DataSet host unavailable")
+class TestPcmSqlAuthEnv(unittest.TestCase):
+    """PCM .NET 宿主的 SQL 认证：与 mup_sql 同口径，口令只进子进程环境。"""
+
+    def test_env_includes_auth_without_ambient_environment(self):
+        secret = "{{SECRET_g7hd2k1m}}"
+        with tempfile.TemporaryDirectory() as tmp:
+            pwd_file = Path(tmp) / "pass.txt"
+            pwd_file.write_text(secret + "\n", encoding="utf-8-sig")
+            with mock.patch.dict(os.environ, {
+                    "MUP_SQL_USER": "sa", "MUP_SQL_PASSWORD_FILE": str(pwd_file),
+                    "AMBIENT_SECRET": "should-not-leak"}, clear=False):
+                env = pcm._pcm_env()
+        self.assertEqual(env.get("MUP_SQL_USER"), "sa")
+        self.assertEqual(env.get("SQLCMDPASSWORD"), secret)
+        self.assertNotIn("AMBIENT_SECRET", env)
+
+    def test_env_integrated_when_auth_unset(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUP_SQL_USER", None)
+            os.environ.pop("MUP_SQL_PASSWORD_FILE", None)
+            env = pcm._pcm_env()
+        self.assertNotIn("MUP_SQL_USER", env)
+        self.assertNotIn("SQLCMDPASSWORD", env)
+
+    def test_invalid_auth_pair_fails_closed(self):
+        with mock.patch.dict(os.environ, {"MUP_SQL_USER": "sa"}, clear=False):
+            os.environ.pop("MUP_SQL_PASSWORD_FILE", None)
+            with self.assertRaises(pcm.PcmError) as ctx:
+                pcm._pcm_env()
+        self.assertEqual(ctx.exception.code, mw.ImportCode.DB_GUARD)
+        self.assertNotIn("sa", str(ctx.exception))
+
+
 class TestPowerShellIntegration(unittest.TestCase):
     def test_mast_gold_blob_is_byte_exact(self):
         if GOLD_M1 is None or not GOLD_M1.is_file():

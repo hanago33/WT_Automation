@@ -174,6 +174,18 @@ def subprocess_env() -> dict[str, str]:
     return env
 
 
+def auth_env_overrides() -> dict[str, str]:
+    """认证相关的子进程环境增量（未配置 SQL 认证时返回 {}）。
+
+    给「故意不继承 ambient env」的子进程用（如 PCM 的 .NET 宿主）：
+    口令只在调用期从文件读取、只进子进程环境，不进 argv/日志。
+    """
+    user, pwd_file = _get_auth_config()
+    if not user or not pwd_file:
+        return {}
+    return {"MUP_SQL_USER": user, "SQLCMDPASSWORD": _read_password_from_file(pwd_file)}
+
+
 # PS 侧连接串认证片段（$cs 已含 "Server=...;Database=...;" 前缀，此处追加认证段）。
 # 未设 MUP_SQL_USER → Integrated Security=True（本机默认行为不变）；
 # 设了 MUP_SQL_USER → User ID/Password 从 $env:MUP_SQL_USER / $env:SQLCMDPASSWORD 拼。
