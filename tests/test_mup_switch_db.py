@@ -175,7 +175,7 @@ class TestMultiConfigAndVault(unittest.TestCase):
                              ["MUPLocalDb", "MUPLocalDb_copy_verify"])
             self.assertEqual([row["active"] for row in rows], [False, True])
 
-    def test_vault_rewrite_preserves_password_and_other_connections(self):
+    def test_vault_rewrite_keeps_wind_credentials_and_other_connections(self):
         with tempfile.TemporaryDirectory() as td:
             config = Path(td) / "user.config"
             config.write_bytes(_multi_config_text())
