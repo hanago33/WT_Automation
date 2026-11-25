@@ -1764,7 +1764,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true",
-                   help="允许写 MUPLocalDb（需人工授权）。"
+                   help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）。"
                         "注：该开关只放过「生产库判断」，仍受 apply_ok 副本库白名单约束；"
                         "对 turbine 子命令当前无实际效果，须同时确保目标库在 apply_ok 白名单中。")
     p.add_argument("--out-dir")
@@ -1791,7 +1791,7 @@ def _build_curtailment_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true",
-                   help="允许写 MUPLocalDb（需人工授权）。"
+                   help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）。"
                         "注：该开关只放过「生产库判断」，仍受 apply_ok 副本库白名单约束；"
                         "对 curtailment 子命令当前无实际效果，须同时确保目标库在 apply_ok 白名单中。")
     p.add_argument("--out-dir")

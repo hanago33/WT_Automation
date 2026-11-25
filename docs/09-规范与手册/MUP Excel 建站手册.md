@@ -83,7 +83,7 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 
 | 规则 | 行为 |
 |---|---|
-| 生产库 `MUPLocalDb` | 默认硬拒，连 dry-run 也拒（提示先复制副本库）；确需对主库执行（CFD/综合发送只依赖主库）时显式 `--danger-write-prod`：同一授权透传给每一步写者，并允许链失败时自动回滚。主库场景的 `--vault-root` 必须指向 MUP 实际使用的生产 vault（指向本次产物目录下的副本 vault 会被拒绝） |
+| 生产库 `MUPLocalDb` / `MUPDB` | 默认硬拒，连 dry-run 也拒（提示先复制副本库）；确需对主库执行（CFD/综合发送只依赖主库）时显式 `--danger-write-prod`：同一授权透传给每一步写者，并允许链失败时自动回滚。主库场景的 `--vault-root` 必须指向 MUP 实际使用的生产 vault（本地根或 `ftp://` URI；指向本次产物目录下的副本 vault 会被拒绝，FTP 按 host/port/user 与连接配置比对） |
 | `--apply` 目标库 | 非生产库必须以 `_verify` / `_test` / `_sandbox` 结尾 |
 | `--rollback-manifest` | 同吃上面两道守卫（回滚也是写操作）；对主库回滚须显式 `--danger-write-prod` |
 | 运行中旧 manifest 残留（`--apply` 前置） | 目标目录发现 `status=="running"` 时 fail-closed 拦截；先判别「可能已成功、仅终态未落盘」（`likely_completed=true`：steps 全部 ok/skipped、无 in_flight、stopped 为空）——此时指引**不要回滚**，核对 steps 与交付产物、确认成功后手工改名归档再重跑；存在 failed/中断 steps 或 in_flight 非空时仍指引先 `--rollback-manifest` 清理 |
@@ -233,7 +233,10 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
 
 参数要点：
 
-- `--vault-root`：**副本 vault**（weather/terrain-tif/export-result 的输入源），不得指向生产 vault。
+- `--vault-root`：vault 根（weather/terrain-tif/roughness 的写入落点，export-result 的读取源）。
+  副本库默认用副本 vault，不得指向生产 vault；主库必须指 MUP 实际读的生产 vault。
+  本地目录/共享与 `ftp://user@host:21` 都接受——FTP 下写者按拍平名直接上传并做 SIZE 校核
+  （路线 C），不再要求本机存在同名目录。
 - `--mup-vault-root`：**MUP 用户工作区** `local_<用户>_<GUID>`，只转发给 `large-park` 步。
   两者名字相近但语义不同，不要混用；不给则写者自行推断，多工作区时 fail-closed。
 - `--out-dir`：manifest 与各步 plan/rollback 的落盘目录；缺省在系统临时目录。
@@ -529,7 +532,8 @@ CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
 - `--target-epsg` 必须与 tif GeoKeys 一致（user-defined 32767 可任选）；
 - 同名 Title 或同 Path 已存在 ⇒ `CONFLICT` 拒绝；默认 dry-run，`--apply` 才写；
 - 写后校验：两行计数、`Hash`=16 字节 MD5、`Size`、`RemoteStatus=0`、扩展名
-  （`.tif`→5、`.tiff`→6）、Title/Path、vault 文件 MD5。
+  （`.tif`→5、`.tiff`→6）、Title/Path、vault 文件 MD5（FTP vault 默认按 `SIZE`
+  对账；`MUP_FTP_VERIFY=bytes` 才 RETR 回来算 MD5，65 万文件的大 tif 全量回读太贵）。
 
 > **采用模式**是「就地登记」：不搬文件、不校验目录归属；粗糙度文件不在
 > `DATAFILES\ROUGHNESS` 下只给 warning（MUP 自身的粗糙度解析路径只覆盖该目录）；

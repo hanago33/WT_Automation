@@ -7746,7 +7746,8 @@ class LauncherApp:
                     "showerror", "全链构建",
                     ("主库写入必须指定 MUP 实际使用的生产 vault（地形/气象文件落点，"
                      "导出也从这里读 .wrp）。\n\n请在第 2 步「目标 vault」选择/填写"
-                     "生产 vault 路径（内网为服务器上的 MUPSQLFTP 共享），或设置环境变量 "
+                     "生产 vault 路径（内网为 FTP 地址，形如 "
+                     "ftp://<用户>@<主机>:21），或设置环境变量 "
                      "MUP_PROD_VAULT_ROOT 后重启总控台。\n\n本次没有写任何东西。")
                     + ("\n\n当前路径不可访问：{}".format(vault_root) if vault_root else ""))
                 return

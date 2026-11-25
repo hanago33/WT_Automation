@@ -2515,8 +2515,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="允许覆盖站点已有投影（默认拒绝）")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
     p.add_argument("--apply", action="store_true", help="真正写库+复制文件（默认 dry-run）")
-    p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb（需人工授权）")
-    p.add_argument("--vault-root", help="vault 根（副本库必填且不得指向生产 vault）")
+    p.add_argument("--danger-write-prod", action="store_true", help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）")
+    p.add_argument("--vault-root", help="vault 根：本地/共享目录或 ftp://user@host:21"
+                                        "（路线 C 直接上传并做 SIZE 校核）；副本库必填且不得"
+                                        "指向生产 vault，主库须指向 MUP 实际使用的生产 vault/FTP")
     p.add_argument("--out-dir")
     p.add_argument("--file-journal",
                    help="写盘文件 journal 路径（缺省 %s，落在 --out-dir 同目录）；"

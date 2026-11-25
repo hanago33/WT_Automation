@@ -2190,7 +2190,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--owner-id")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
-    p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb（需人工授权）")
+    p.add_argument("--danger-write-prod", action="store_true", help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）")
     p.add_argument("--vault-root")
     p.add_argument("--out-dir")
     p.add_argument("--file-journal",

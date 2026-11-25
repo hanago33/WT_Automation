@@ -2030,11 +2030,12 @@ def _build_parser() -> argparse.ArgumentParser:
                    help=f"登记条目的投影（默认 {DEFAULT_TARGET_EPSG}；必须与 tif GeoKeys 一致）")
     p.add_argument("--owner-id", help="登记条目的 OwnerId/CreatorId（缺省取库内 MUPUserObject）")
     p.add_argument("--vault-root",
-                   help="vault 根：--register-file 是写入用（副本 vault 必填且不得指向"
-                        "生产 vault）；--adopt-vault-file 是待采用文件所在 vault 根"
-                        "（待采用文件必须落在它内）")
+                   help="vault 根：--register-file/挂载写入用（本地/共享目录或 "
+                        "ftp://user@host:21，路线 C 直接上传并做 SIZE 校核；副本库必填且"
+                        "不得指向生产 vault）；--adopt-vault-file 是待采用文件所在本地 "
+                        "vault 根（待采用文件必须落在它内；FTP 不支持收养）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
-    p.add_argument("--danger-write-prod", action="store_true", help="允许写 MUPLocalDb（需人工授权）")
+    p.add_argument("--danger-write-prod", action="store_true", help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）")
     p.add_argument("--out-dir", help="产物目录（默认系统临时目录/roughness_import_out）")
     p.add_argument("--json", action="store_true", help="输出 JSON")
     return p
