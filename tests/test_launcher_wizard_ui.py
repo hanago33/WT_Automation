@@ -1435,6 +1435,21 @@ class WizardPanelHarness(unittest.TestCase):
             self.app._wizard_apply_vault_for_db("DEMO_verify")
         self.assertEqual(self.app.wizard_vault_var.get(), "")
 
+    def test_vault_auto_pairs_copy_db_with_shared_ftp_vault(self):
+        """主副库共用：生产 vault 是 FTP 时副本库也自动选它（2026-11-26 口径）。"""
+        profile = {"name": "内网", "db": {"database": "MUPDB"},
+                   "vault": {"kind": "ftp", "uri": "ftp://svc@10.102.96.50:21"}}
+        self.app._wizard_profiles_cache = [profile]
+        self.app._wizard_prod_vault_root = "ftp://svc@10.102.96.50:21"
+        self.app._wizard_set_vault(r"D:\manual", auto=False)   # 手选值也要被共享 FTP 覆盖
+        with patch.object(WT_Launcher.LauncherApp, "_wizard_active_profile",
+                          return_value=profile), \
+                patch.object(WT_Launcher.LauncherApp, "_wizard_db_is_prod",
+                             return_value=False):
+            self.app._wizard_apply_vault_for_db("DEMO_verify")
+        self.assertEqual(self.app.wizard_vault_var.get(),
+                         "ftp://svc@10.102.96.50:21")
+
     def test_vault_auto_uses_prod_root_when_profile_has_none(self):
         profile = {"name": "E", "db": {"database": "PROD_PARK",
                                        "prodDbNames": []}, "vault": {}}
