@@ -697,36 +697,76 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 row["index-file"] = rough_override_index
             rows["roughness"].append(row)
     else:
-        if not rough_kind or rough_kind == "none":
-            missing.append("粗糙度：项目无索引文件且未指定内置源")
-            warnings.append("roughness.source 用内置默认 {}（解析结果为 none）"
-                            .format(rough_source))
-        elif rough_kind != "builtin":
-            # project / explicit：项目自带索引文件，但「索引文件 → 库内源名」的配对归写者
-            # 的官方配置（mup_roughness_import.official_pairs），本入口不解析安装目录。
-            if rough_override_source:
-                warnings.append("粗糙度来自项目索引文件（{}）：source 使用人工指定 {}，"
-                                "运行前请核对它对应的库内索引文件族"
-                                .format(rough_index or "(未命名)", rough_source))
-            else:
-                warnings.append("粗糙度来自项目索引文件（{}）：本入口不解析「索引文件 → 库内源名」"
-                                "配对，source 暂写内置默认 {}；可在「项目参数预览」里改"
-                                .format(rough_index or "(未命名)", rough_source))
-        rows["roughness"] = [{
-            "site": site_name,
-            "source": rough_source,
-            "index-file": rough_index or None,
-        }]
-        # 本地粗糙度 tif 不能直接挂载（数据层只认资料库已登记的 GeoData）；
-        # 发现文件却没登记是最常见的「放了却没生效」，明确提示。
-        rough_rasters = list(summary.get("roughness_raster_files") or [])
-        if rough_rasters:
+        # 项目自带栅格就是本次的粗糙度输入：写者 --tif 一步完成「登记进副本 vault +
+        # 挂载」，不依赖库内官方 Geoserver 目录。此前这里发现文件却只写内置源，内网
+        # MUPDB 的 MTDOGCStreamRoughness 为空时第 4 步 precondition 失败并整链回滚
+        # （2026-11-25）。写者只实现 GeoTIFF 登记（.asc 等 fail-closed），所以这里
+        # 只把 .tif/.tiff 变成 tif 行，其余仍留在提示里。
+        rough_rasters = [str(p) for p in (summary.get("roughness_raster_files") or [])
+                         if _text(p)]
+        tif_rasters = [p for p in rough_rasters
+                       if os.path.splitext(p)[1].lower() in (".tif", ".tiff")]
+        skipped_rasters = [p for p in rough_rasters if p not in tif_rasters]
+        if tif_rasters and not rough_override_source:
+            rows["roughness"] = []
+            for index, path in enumerate(tif_rasters):
+                rows["roughness"].append({
+                    "site": site_name,
+                    "source": None,
+                    "geodata": None,
+                    "tif": path,
+                    "title": os.path.splitext(_basename(path))[0],
+                    "target-epsg": target_epsg_override,
+                    "info-type": "roughvalue",
+                    "file-order-index": index,
+                    "stack": True if index else None,
+                    "replace": False,
+                })
             warnings.append(
-                "粗糙度：发现 {} 份本地栅格但未挂载（{}）：本地 tif 不能直接使用，"
-                "需先放入 vault 再登记进资料库（②一键登记），之后在资料库列表选择；"
-                "本次仍用 source={}".format(
-                    len(rough_rasters),
-                    _basename(str(rough_rasters[0])), rough_source))
+                "粗糙度：使用项目自带的 {} 份 tif（逐份登记进副本 vault 并挂载，"
+                "不依赖库内官方源）；如需叠加坡度更粗的库内补充层，请在预览②选择"
+                .format(len(tif_rasters)))
+            if not target_epsg_override:
+                warnings.append(
+                    "粗糙度：本地 tif 登记按写者默认 EPSG:{}；若 tif GeoKeys 不同，"
+                    "请在预览⑤填目标 EPSG 或在工作簿 target-epsg 列改正"
+                    .format(DEFAULT_ROUGHNESS_EPSG))
+            if skipped_rasters:
+                warnings.append(
+                    "粗糙度：{} 份非 GeoTIFF 栅格未自动登记（写者只实现 .tif/.tiff）：{}"
+                    .format(len(skipped_rasters),
+                            "、".join(_basename(p) for p in skipped_rasters[:3])))
+        else:
+            if not rough_kind or rough_kind == "none":
+                missing.append("粗糙度：项目无索引文件且未指定内置源")
+                warnings.append("roughness.source 用内置默认 {}（解析结果为 none）"
+                                .format(rough_source))
+            elif rough_kind != "builtin":
+                # project / explicit：项目自带索引文件，但「索引文件 → 库内源名」的配对归写者
+                # 的官方配置（mup_roughness_import.official_pairs），本入口不解析安装目录。
+                if rough_override_source:
+                    warnings.append("粗糙度来自项目索引文件（{}）：source 使用人工指定 {}，"
+                                    "运行前请核对它对应的库内索引文件族"
+                                    .format(rough_index or "(未命名)", rough_source))
+                else:
+                    warnings.append("粗糙度来自项目索引文件（{}）：本入口不解析「索引文件 → 库内源名」"
+                                    "配对，source 暂写内置默认 {}；可在「项目参数预览」里改"
+                                    .format(rough_index or "(未命名)", rough_source))
+            rows["roughness"] = [{
+                "site": site_name,
+                "source": rough_source,
+                "index-file": rough_index or None,
+            }]
+            # 本地粗糙度 tif 不能直接挂载（数据层只认资料库已登记的 GeoData）；
+            # 走到这里说明有人显式指定了 source 或没有可自动登记的 GeoTIFF。
+            if rough_rasters:
+                unsupported = ("；其中 {} 份不是 GeoTIFF（写者只实现 .tif/.tiff 登记）"
+                               .format(len(skipped_rasters)) if skipped_rasters else "")
+                warnings.append(
+                    "粗糙度：发现 {} 份本地栅格但未挂载（{}）{}：本地栅格需登记进资料库"
+                    "后才能挂载；本次仍用 source={}".format(
+                        len(rough_rasters),
+                        _basename(rough_rasters[0]), unsupported, rough_source))
 
     # --- weather：每塔一行 --------------------------------------------------
     # weather.height 是**气象数据对象的测量高度**（厂商口径：导入气象数据时设置的数据高度，

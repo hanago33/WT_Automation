@@ -539,17 +539,60 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(rows["turbine"][0]["wtg"],
                          _summary()["turbine_curve"])
 
-    def test_local_roughness_raster_unused_warns(self):
-        # 本地粗糙度 tif 不能直接挂载：发现文件但未登记 → 明确提示，不能静默忽略。
+    def test_local_roughness_raster_tif_rows_are_used_directly(self):
+        """项目自带粗糙度 tif → 直接写 tif 行（登记+挂载），不再退回内置源。
+
+        回归（2026-11-25 内网）：此分支曾只写 source=ESA10m_2020 并在警告里说
+        「本地栅格不能直接使用」；MUPDB 的官方 Geoserver 目录为空时第 4 步
+        precondition 失败、整条链回滚。写者 --tif 本来就一步完成登记+挂载。
+        """
         raster = r"C:\projects\SYNTH\03-WT输入\粗糙度\lc.tif"
-        _rows, warnings, missing, errors = fill.build_rows(
+        rows, warnings, missing, errors = fill.build_rows(
             _summary(roughness_raster_files=[raster]), SYNTH_POINTS)
         self.assertEqual(errors, [])
         self.assertNotIn("粗糙度", "\n".join(missing))
+        row = rows["roughness"][0]
+        self.assertEqual(row["tif"], raster)
+        self.assertIsNone(row["source"])
+        self.assertEqual(row["title"], "lc")
+        self.assertEqual(row["info-type"], "roughvalue")
+        self.assertIs(row["replace"], False)
         joined = "\n".join(warnings)
-        self.assertIn("本地栅格", joined)
-        self.assertIn("登记进资料库", joined)
-        self.assertIn("lc.tif", joined)
+        self.assertIn("使用项目自带的 1 份 tif", joined)
+        self.assertNotIn("本地栅格", joined)
+
+    def test_local_roughness_multiple_tifs_stack_in_order(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(roughness_raster_files=[
+                r"C:\p\03-WT输入\粗糙度\a.tif",
+                r"C:\p\03-WT输入\粗糙度\b.TIFF"]), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        rough = rows["roughness"]
+        self.assertEqual([row["title"] for row in rough], ["a", "b"])
+        self.assertEqual([row["file-order-index"] for row in rough], [0, 1])
+        self.assertIsNone(rough[0].get("stack"))
+        self.assertTrue(rough[1]["stack"])
+
+    def test_local_roughness_non_geotiff_falls_back_to_source(self):
+        """写者只实现 GeoTIFF 登记：.asc 不自动变 tif 行，退回内置源并点名提示。"""
+        asc = r"C:\p\03-WT输入\粗糙度\lc.asc"
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(roughness_raster_files=[asc]), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["roughness"][0]["source"],
+                         fill.DEFAULT_ROUGHNESS_SOURCE)
+        joined = "\n".join(warnings)
+        self.assertIn("不是 GeoTIFF", joined)
+        self.assertIn("lc.asc", joined)
+
+    def test_local_roughness_tif_with_explicit_source_keeps_source(self):
+        """人工显式指定库内源时以人工值为准；本地 tif 不覆盖，仍给未挂载提示。"""
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(roughness_raster_files=[r"X:\lc.tif"]), SYNTH_POINTS,
+            {"roughness_source": "CLC100m_2018"})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["roughness"][0]["source"], "CLC100m_2018")
+        self.assertIn("发现 1 份本地栅格但未挂载", "\n".join(warnings))
 
     def test_roughness_selection_does_not_warn_about_unused_local_raster(self):
         # 已显式选择库内粗糙度条目时，本地 tif 本来就不该用，不再提示。

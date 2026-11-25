@@ -14351,9 +14351,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                         "synthesis_extreme_wind_speed_100"):
                 if str(params.get(key) or "").strip():
                     overrides[key] = params.get(key)
-            # 资料库选择 / 本地分幅清单：**原样转发**（列表不清空、不字符串化）。
-            # 漏掉这三个键的后果很隐蔽：预览②勾了库内分幅，工作簿却静默走本地 tif。
-            for key in ("terrain_selections", "roughness_selections", "terrain_files"):
+            # 有序挂载计划 / 资料库选择 / 本地分幅清单：**原样转发**（列表不清空、不字符串化）。
+            # terrain_layers/roughness_layers 是预览② 的唯一真相：漏转发时 fill 会退化到
+            # 「内置源」分支（本地 tif 与库内分幅都丢），内网 2026-11-25 粗糙度第 4 步
+            # 正是因此拿 --source ESA10m_2020 去查空目录，整链写完再回滚。
+            for key in ("terrain_layers", "roughness_layers",
+                        "terrain_selections", "roughness_selections", "terrain_files"):
                 value = params.get(key)
                 if isinstance(value, list) and value:
                     overrides[key] = list(value)

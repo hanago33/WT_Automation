@@ -134,5 +134,93 @@ class ExcelChainWorkerProgressTest(unittest.TestCase):
         self.assertIn("资料库不可达", app._excel_chain_first_failure)
 
 
+class ExcelChainWorkerOverrideForwardingTest(unittest.TestCase):
+    """build 模式必须把预览② 的有序挂载计划原样交给工作簿生成器。
+
+    回归（2026-11-25 内网）：`_excel_chain_worker` 只转发
+    terrain_selections/roughness_selections/terrain_files，漏了
+    terrain_layers/roughness_layers；于是 launcher_state 里明明有本地粗糙度 tif，
+    生成的工作簿却退化到内置源 ESA10m_2020，第 4 步在空目录上 precondition 失败。
+    """
+
+    def _run_build(self, params_extra):
+        import mup_project_excel_fill
+
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app._excel_chain_last_report = {}
+        captured = {}
+
+        class _Result:
+            ok = True
+            warnings = []
+            missing = []
+            errors = []
+            rows = []
+            workbook_path = "book.xlsx"
+
+        def fake_build(work_dir, xlsx, template=None, overrides=None):
+            captured["overrides"] = dict(overrides or {})
+            return _Result()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            params = {
+                "mode": "build",
+                "work_dir": tmp,
+                "template": "",
+                "xlsx": str(Path(tmp) / "book.xlsx"),
+                "db": "MUPLocalDb_demo_verify",
+                "apply": False,
+                "out_dir": str(Path(tmp) / "out"),
+                "vault_root": "",
+                "allow_prod": False,
+                "vault_preflight": False,
+                "vault_on_existing": "fail",
+                "turbine_on_existing": "fail",
+            }
+            params.update(params_extra)
+            with patch.object(mup_project_excel_fill, "build_workbook", fake_build), \
+                 patch.object(mup_excel_build, "run_chain",
+                              lambda *a, **k: {"ok": True, "steps": [],
+                                               "warnings": []}):
+                code, _manifest = app._excel_chain_worker(
+                    params, lambda *a, **k: None)
+        return code, captured
+
+    def test_build_mode_forwards_saved_layer_plans(self):
+        layers = [
+            {"kind": "local", "path": r"D:\p\03-WT输入\粗糙度\lc.tif",
+             "title": "lc"},
+            {"kind": "library", "selector": "g-rough-1", "title": "TILE"},
+        ]
+        terrain_layers = [{"kind": "local", "path": r"D:\p\t.tif", "title": "t"}]
+        code, captured = self._run_build({
+            "terrain_layers": terrain_layers,
+            "roughness_layers": layers,
+        })
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["overrides"]["roughness_layers"], layers)
+        self.assertEqual(captured["overrides"]["terrain_layers"], terrain_layers)
+
+    def test_build_mode_still_forwards_legacy_selections(self):
+        code, captured = self._run_build({
+            "roughness_selections": ["ROUGH_TILE_1"],
+            "terrain_selections": ["g-tile-a"],
+        })
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["overrides"]["roughness_selections"],
+                         ["ROUGH_TILE_1"])
+        self.assertEqual(captured["overrides"]["terrain_selections"],
+                         ["g-tile-a"])
+
+    def test_build_mode_skips_empty_plans_without_overwriting_defaults(self):
+        code, captured = self._run_build({
+            "roughness_layers": [],
+            "roughness_selections": [],
+        })
+        self.assertEqual(code, 0)
+        self.assertNotIn("roughness_layers", captured["overrides"])
+        self.assertNotIn("roughness_selections", captured["overrides"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -600,6 +600,30 @@ class WizardPanelHarness(unittest.TestCase):
             WT_Launcher.LauncherApp._wizard_param_overrides(
                 {"terrainSelections": []}), {})
 
+    def test_param_overrides_pass_ordered_layer_plans(self):
+        """预览② 的有序挂载计划（terrainLayers/roughnessLayers）必须映射到 overrides。"""
+        rough = [
+            {"kind": "local", "path": r"D:\p\03-WT输入\粗糙度\lc.tif", "title": "lc"},
+            {"kind": "library", "selector": "g-rough-1", "title": "TILE"},
+        ]
+        terrain = [{"kind": "local", "path": r"D:\p\t.tif", "title": "t"}]
+        overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
+            "roughnessLayers": rough,
+            "terrainLayers": terrain,
+        })
+        # ordered_layers 会追加 file-order-index/stack（顺序即挂载顺序）
+        got = overrides["roughness_layers"]
+        self.assertEqual([layer["kind"] for layer in got], ["local", "library"])
+        self.assertEqual(got[0]["path"], rough[0]["path"])
+        self.assertEqual(got[1]["selector"], "g-rough-1")
+        self.assertEqual([layer["file-order-index"] for layer in got], [0, 1])
+        self.assertEqual([layer["stack"] for layer in got], [False, True])
+        self.assertEqual([layer["kind"] for layer in overrides["terrain_layers"]],
+                         ["local"])
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_param_overrides(
+                {"roughnessLayers": []}), {})
+
     def test_launch_chain_passes_saved_overrides(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
