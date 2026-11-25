@@ -3,6 +3,7 @@
 import json
 import glob
 import hashlib
+import math
 import importlib.util
 import os
 import queue
@@ -3505,6 +3506,259 @@ class StepTimelineBar(tk.Frame):
             self.canvas.xview_moveto(fraction)
 
 
+class _WizardProgressBar(tk.Canvas):
+    """全链构建自绘进度条（纯 Canvas，无新依赖）。
+
+    为什么不用 ttk.Progressbar：Windows 的 indeterminate 是默认「方块来回跑」，
+    与总控台自绘卡片的视觉不搭。这里用一条圆角轨道 + 语义色填充：
+
+      · determinate：填充缓动到目标值（30~50ms 一帧，到点自动吸附），
+        完成后停在 100%；
+      · indeterminate：低亮「扫光 + 呼吸」的收敛动效，链在后台跑、还没有逐步
+        结果时使用（不再是方块撞墙）；
+      · 中央药丸显示「第 n/14 步 · p%」，深浅底都可读；
+      · 失败态由 set_tone("danger") 显式给出，不靠隐式规则自己变红。
+
+    调用面与 ttk.Progressbar 保持兼容（既有调用点不用改）：
+    config(value=…, maximum=…, mode=…)、start(interval)、stop()、
+    pack/pack_forget（继承 Canvas）、cget("value"/"maximum")。
+    """
+
+    FRAME_MS = 33        # ≈30fps：肉眼平滑、CPU 占用可忽略
+    EASE = 0.28          # 每帧向目标逼近比例（收尾吸附到整值）
+    SWEEP_STEP = 0.022   # 扫光相位增量；相位走满一圈约 1.5s
+
+    def __init__(self, master, theme=None, maximum=1, value=0, height=None, **kwargs):
+        self._theme = dict(theme or {})
+        px_height = height if height is not None else max(20, wt_dpi.scale(20))
+        kwargs.setdefault("bg", self._theme.get("bg", "#f8fafc"))
+        kwargs.setdefault("highlightthickness", 0)
+        kwargs.setdefault("bd", 0)
+        super().__init__(master, height=px_height, **kwargs)
+        self._maximum = max(1.0, float(maximum or 1))
+        self._value = min(self._maximum, max(0.0, float(value or 0)))
+        self._target = self._value
+        self._shown = self._value
+        self._indeterminate = False
+        self._phase = 0.0
+        self._tone = "progress"
+        self._timer_id = None
+        self._destroyed = False
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+    # ── ttk.Progressbar 兼容调用面 ────────────────────────────────────────
+    def configure(self, cnf=None, **kwargs):
+        options = dict(cnf or {})
+        options.update(kwargs)
+        maximum = options.pop("maximum", None)
+        if maximum is not None:
+            self._maximum = max(1.0, float(maximum))
+            self._value = min(self._value, self._maximum)
+            self._target = min(self._target, self._maximum)
+            self._shown = min(self._shown, self._maximum)
+        mode = options.pop("mode", None)
+        value = options.pop("value", None)
+        if value is not None:
+            self._value = min(self._maximum, max(0.0, float(value)))
+            self._target = self._value
+            self._ensure_animating()
+        if mode is not None:
+            if str(mode).strip().lower() == "indeterminate":
+                self.start()
+            else:
+                self.stop()
+        if options:
+            super().configure(**options)
+        self._redraw()
+
+    config = configure
+
+    def cget(self, key):
+        name = str(key or "").strip().lower()
+        if name == "value":
+            return self._value
+        if name == "maximum":
+            return self._maximum
+        if name == "mode":
+            return "indeterminate" if self._indeterminate else "determinate"
+        return super().cget(key)
+
+    def start(self, interval=None):
+        """进入 indeterminate 扫光态（interval 仅为兼容 ttk 调用面，节奏由本类定）。"""
+        self._indeterminate = True
+        self._tone = "progress"
+        self._ensure_animating()
+
+    def stop(self):
+        """退出扫光态，填充缓动收敛到当前 value（重复调用幂等）。"""
+        self._indeterminate = False
+        self._target = self._value
+        self._ensure_animating()
+
+    def set_tone(self, tone):
+        """显式设置语义色：progress / success / danger / warning / info。"""
+        tone = str(tone or "").strip().lower()
+        if tone in ("progress", "success", "danger", "warning", "info"):
+            self._tone = tone
+            self._redraw()
+
+    # ── 动画 ──────────────────────────────────────────────────────────────
+    def _ensure_animating(self):
+        if self._destroyed or self._timer_id is not None:
+            return
+        try:
+            self._timer_id = self.after(self.FRAME_MS, self._tick)
+        except tk.TclError:  # 窗口已销毁：不再排帧
+            self._timer_id = None
+            self._destroyed = True
+
+    def _cancel_timer(self):
+        if self._timer_id is not None:
+            try:
+                self.after_cancel(self._timer_id)
+            except Exception:  # noqa: BLE001 —— 已销毁的 after id 取消失败无需上报
+                pass
+            self._timer_id = None
+
+    def _tick(self):
+        self._timer_id = None
+        if self._destroyed:
+            return
+        changed = False
+        if self._indeterminate:
+            self._phase = (self._phase + self.SWEEP_STEP) % 1.0
+            changed = True
+        delta = self._target - self._shown
+        if abs(delta) <= 0.004:
+            if self._shown != self._target:
+                self._shown = self._target
+                changed = True
+        else:
+            self._shown += delta * self.EASE
+            changed = True
+        if changed:
+            self._redraw()
+        if self._indeterminate or abs(self._target - self._shown) > 1e-9:
+            self._ensure_animating()
+
+    def _on_configure(self, _event=None):
+        self._redraw()
+
+    def _on_destroy(self, event=None):
+        # <Destroy> 也会派发给子控件；只认自己的销毁，避免父窗口还在时误停
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._destroyed = True
+        self._cancel_timer()
+
+    def destroy(self):
+        self._destroyed = True
+        self._cancel_timer()
+        super().destroy()
+
+    @staticmethod
+    def _round_rect_points(x0, y0, x1, y1, radius):
+        """Canvas 圆角矩形：smoothed polygon 的经典取点法。"""
+        x0, y0, x1, y1 = min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+        r = max(0.0, min(float(radius), (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+        return [
+            x0 + r, y0, x1 - r, y0, x1, y0,
+            x1, y0 + r, x1, y1 - r, x1, y1,
+            x1 - r, y1, x0 + r, y1, x0, y1,
+            x0, y1 - r, x0, y0 + r, x0, y0,
+        ]
+
+    def _tone_color(self):
+        key = {"progress": "info", "success": "success", "danger": "danger",
+               "warning": "warning", "info": "info"}.get(self._tone, "info")
+        return self._theme.get(key, "#0284c7")
+
+    def display_text(self):
+        """当前中央文字（测试与可访问性共用；不读 Tk item）。"""
+        steps = int(round(self._value))
+        total = int(round(self._maximum))
+        steps = max(0, min(total, steps))
+        if self._indeterminate:
+            return "第 {}/{} 步 · 构建中…".format(steps, total)
+        pct = int(round(100.0 * self._value / self._maximum)) if self._maximum else 0
+        return "第 {}/{} 步 · {}%".format(steps, total, max(0, min(100, pct)))
+
+    def _redraw(self):
+        if self._destroyed:
+            return
+        try:
+            self.delete("all")
+            width = max(1, int(self.winfo_width()))
+            height = max(1, int(self.winfo_height()))
+            if width <= 4 or height <= 6:
+                return  # 还没完成布局；<Configure> 会再来一次
+            theme = self._theme
+            track = theme.get("border", "#e2e8f0")
+            pad = 1
+            x0, y0, x1, y1 = pad, pad, width - pad, height - pad
+            radius = (y1 - y0) / 2.0
+            self.create_polygon(
+                self._round_rect_points(x0, y0, x1, y1, radius),
+                smooth=True, splinesteps=24,
+                fill=track, outline=theme.get("border_dark", track))
+            fill = self._tone_color()
+            if self._indeterminate:
+                self._draw_sweep(x0, x1, y0, y1, radius, fill, theme)
+            else:
+                span = (x1 - x0) * max(0.0, min(1.0, self._shown / self._maximum))
+                if span >= 2.0:
+                    self.create_polygon(
+                        self._round_rect_points(x0, y0, x0 + span, y1,
+                                                min(radius, span / 2.0)),
+                        smooth=True, splinesteps=24, fill=fill, outline="")
+            self._draw_caption(width, height, theme)
+        except tk.TclError:  # 窗口正在销毁：本帧丢弃
+            self._destroyed = True
+
+    def _draw_sweep(self, x0, x1, y0, y1, radius, fill, theme):
+        """低亮扫光：宽软带 + 窄亮芯，cosine 缓入缓出，不做方块撞墙。"""
+        total = max(1.0, x1 - x0)
+        band = total * (0.18 + 0.05 * math.sin(4 * math.pi * self._phase))
+        band = max(total * 0.12, min(total * 0.30, band))
+        travel = max(0.0, total - band)
+        pos = 0.5 - 0.5 * math.cos(2 * math.pi * self._phase)
+        left = x0 + travel * pos
+        right = left + band
+        soft = theme.get("info_soft", fill)
+        self.create_polygon(
+            self._round_rect_points(left, y0, right, y1, min(radius, band / 2.0)),
+            smooth=True, splinesteps=16, fill=soft, outline="")
+        core_w = band * 0.45
+        core_left = left + (band - core_w) / 2.0
+        self.create_polygon(
+            self._round_rect_points(core_left, y0 + 1, core_left + core_w, y1 - 1,
+                                    min(radius, core_w / 2.0)),
+            smooth=True, splinesteps=16, fill=fill, outline="")
+
+    def _draw_caption(self, width, height, theme):
+        """中央药丸：先落文字再按 bbox 垫底，浅/深底都可读。"""
+        text_id = self.create_text(
+            width / 2.0, height / 2.0, text=self.display_text(),
+            fill=theme.get("text", "#0f172a"),
+            font=("Microsoft YaHei UI", 8, "bold"))
+        box = self.bbox(text_id)
+        if not box:
+            return
+        pad_x, pad_y = 7, 2
+        px0 = max(2, box[0] - pad_x)
+        py0 = max(2, box[1] - pad_y)
+        px1 = min(width - 2, box[2] + pad_x)
+        py1 = min(height - 2, box[3] + pad_y)
+        pill_h = max(2.0, float(py1 - py0))
+        self.create_polygon(
+            self._round_rect_points(px0, py0, px1, py1, min(pill_h / 2.0, 8.0)),
+            smooth=True, splinesteps=16,
+            fill=theme.get("card", "#ffffff"),
+            outline=theme.get("border", "#e2e8f0"), width=1)
+        self.tag_raise(text_id)
+
+
 class LauncherApp:
     def __init__(self, root):
         self.root = root
@@ -5189,9 +5443,10 @@ class LauncherApp:
             justify="left", wraplength=980,
         )
         self.wizard_run_status_label.pack(fill=tk.X, pady=(7, 0))
-        self.wizard_progress = ttk.Progressbar(
-            step3, orient=tk.HORIZONTAL, length=420, mode="determinate",
-            maximum=len(self.WIZARD_STAGES), value=0,
+        # 自绘进度条（Canvas）：圆角轨道 + 语义色填充 + 「第 n/14 步 · p%」文字。
+        # 兼容 ttk.Progressbar 调用面（config/start/stop/pack/cget），见 _WizardProgressBar。
+        self.wizard_progress = _WizardProgressBar(
+            step3, theme=theme, maximum=len(self.WIZARD_STAGES), value=0,
         )
         self.wizard_progress.pack(fill=tk.X, pady=(6, 0))
 
@@ -8191,7 +8446,14 @@ class LauncherApp:
             if key not in seen:
                 self._wizard_set_stage(key, "未执行", "muted")
         try:
-            self.wizard_progress.config(value=min(len(self.WIZARD_STAGES), self._wizard_done_steps))
+            self.wizard_progress.config(
+                value=min(len(self.WIZARD_STAGES), self._wizard_done_steps))
+            # 语义色：完成=成功色、试运行=信息色、失败=危险色；值仍是报告里真实
+            # 完成的步数（失败不伪装 100%，停在 0/部分进度以免谎报）。
+            set_tone = getattr(self.wizard_progress, "set_tone", None)
+            if callable(set_tone):
+                set_tone("success" if code == 0 and not dry_run else
+                         ("info" if code == 0 else "danger"))
         except Exception:
             pass
         failed_sheet = ""

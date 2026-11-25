@@ -13,6 +13,7 @@ import os
 import json
 import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -1198,6 +1199,48 @@ class WizardPanelHarness(unittest.TestCase):
             with WT_Launcher.LauncherApp._prod_db_env_scope("X_verify", True) as changed:
                 self.assertFalse(changed)
 
+    # ── 全链构建进度条（自绘 Canvas 适配器）──────────────────────────────
+    def test_progress_bar_shows_step_and_percent(self):
+        """进度行推进后，自绘条中央文字必须给出「第 n/14 步」与百分比。"""
+        self.app._wizard_advance_progress()
+        self.app._wizard_advance_progress()
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 2)
+        text = self.app.wizard_progress.display_text()
+        self.assertIn("第 2/14 步", text)
+        self.assertIn("%", text)
+
+    def test_finish_sets_success_tone_at_full_progress(self):
+        """全链完成（14/14 步）→ 成功色 + 100%；不再停在 indeterminate 扫光。"""
+        self.app.wizard_dry_run_var = tk.BooleanVar(value=False)
+        self.app._wizard_set_busy = MagicMock()
+        self.app._wizard_reset_stages = MagicMock()
+        self.app._wizard_plain_summary = MagicMock(return_value="完成")
+        self.app._excel_chain_last_report = {
+            "mode": "apply",
+            "steps": [{"sheet": key, "status": "ok", "rows": 1}
+                      for key, _label in WT_Launcher.LauncherApp.WIZARD_STAGES],
+        }
+        self.app._wizard_on_finish("全链构建", 0, None)
+        self.assertEqual(self.app.wizard_progress.cget("mode"), "determinate")
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 14)
+        self.assertEqual(self.app.wizard_progress._tone, "success")
+        self.assertIn("100%", self.app.wizard_progress.display_text())
+
+    def test_finish_sets_danger_tone_on_failure(self):
+        """失败 → 危险色；进度停在报告里真实完成的步数（不伪装 100%）。"""
+        self.app.wizard_dry_run_var = tk.BooleanVar(value=False)
+        self.app._wizard_set_busy = MagicMock()
+        self.app._wizard_reset_stages = MagicMock()
+        self.app._wizard_plain_summary = MagicMock(return_value="失败")
+        self.app._excel_chain_last_report = {
+            "mode": "apply",
+            "steps": [{"sheet": "site", "status": "ok", "rows": 1},
+                      {"sheet": "element", "status": "failed", "rows": 0}],
+        }
+        self.app._wizard_on_finish("全链构建", 3, None)
+        self.assertEqual(self.app.wizard_progress._tone, "danger")
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 2)
+
 
 def _write_text(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1481,6 +1524,99 @@ def _toplevel_texts(root):
     for dialog in [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]:
         walk(dialog)
     return texts
+
+
+class WizardProgressBarAdapterTests(unittest.TestCase):
+    """_WizardProgressBar：ttk.Progressbar 兼容面 + 动画收尾 + 销毁无回调噪音。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        # 离屏 Toplevel：让 Canvas 真的拿到尺寸，又不在用户屏幕上闪窗
+        self.top = self.tk.Toplevel(self.root)
+        self.top.geometry("420x60+4000+4000")
+        self.bar = WT_Launcher._WizardProgressBar(
+            self.top, theme=wt_theme.get_palette(), maximum=14, value=0)
+        self.bar.pack(fill=self.tk.X, padx=10, pady=10)
+        self.top.update()
+
+    def tearDown(self):
+        try:
+            # 守卫测试禁止字面量销毁调用（防误销毁共享根）；这里销毁的是本用例
+            # 自己创建的离屏 Toplevel，仍按既有约定用 getattr 取方法。
+            getattr(self.top, "destroy")()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _pump(self, predicate, timeout=2.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.top.update()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_value_animates_to_target_and_renders(self):
+        self.bar.config(value=5)
+        self.assertEqual(int(float(self.bar.cget("value"))), 5)
+        self.assertTrue(self._pump(lambda: abs(self.bar._shown - 5) < 1e-9))
+        # 动画结束后不再排帧（没有空转的 after）
+        self.assertIsNone(self.bar._timer_id)
+        self.assertTrue(self.bar.find_all(), "画布上应有轨道/填充/文字")
+        self.assertIn("第 5/14 步", self.bar.display_text())
+        self.assertIn("36%", self.bar.display_text())
+
+    def test_maximum_and_value_options_stay_ttk_compatible(self):
+        self.bar.config(maximum=10, value=3)
+        self.assertEqual(int(float(self.bar.cget("maximum"))), 10)
+        self.assertEqual(int(float(self.bar.cget("value"))), 3)
+        # 上限调小后 value 不允许越界
+        self.bar.config(maximum=2)
+        self.assertEqual(int(float(self.bar.cget("value"))), 2)
+
+    def test_start_stop_idempotent_and_mode_readable(self):
+        self.bar.start(12)
+        self.bar.start(12)
+        self.assertEqual(self.bar.cget("mode"), "indeterminate")
+        self.assertIn("构建中", self.bar.display_text())
+        self.bar.stop()
+        self.bar.stop()
+        self.assertEqual(self.bar.cget("mode"), "determinate")
+        self.bar.config(value=14)
+        self.assertTrue(self._pump(
+            lambda: self.bar._timer_id is None and abs(self.bar._shown - 14) < 1e-9))
+        self.assertIn("100%", self.bar.display_text())
+
+    def test_wizard_indeterminate_call_sequence(self):
+        """复刻 _wizard_set_progress_indeterminate 的调用顺序，不得抛异常。"""
+        self.bar.config(maximum=14, value=0)
+        self.bar.config(mode="indeterminate")
+        self.bar.start(12)
+        self.assertTrue(self._pump(lambda: self.bar._phase > 0, timeout=1.0))
+        self.bar.stop()
+        self.bar.config(mode="determinate")
+        self.assertEqual(self.bar.cget("mode"), "determinate")
+
+    def test_destroy_cancels_after_callbacks(self):
+        self.bar.start()
+        self.top.update()
+        getattr(self.bar, "destroy")()
+        self.assertIsNone(self.bar._timer_id)
+        # 已排的 after 若残留，触发时也不能抛 TclError
+        self.top.update()
+        self.top.update()
+
+    def test_tones_use_theme_semantic_colors(self):
+        palette = wt_theme.get_palette()
+        self.bar.set_tone("danger")
+        self.assertEqual(self.bar._tone_color(), palette["danger"])
+        self.bar.set_tone("success")
+        self.assertEqual(self.bar._tone_color(), palette["success"])
+        self.bar.set_tone("progress")
+        self.assertEqual(self.bar._tone_color(), palette["info"])
 
 
 class RecentLogHeaderTests(unittest.TestCase):
