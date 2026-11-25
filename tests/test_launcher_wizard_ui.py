@@ -2110,5 +2110,204 @@ class LibrarySelectionHelperTests(unittest.TestCase):
         self.assertIn("<REDACTED>", text)
 
 
+class _SyncStartThread:
+    """把 threading.Thread(...).start() 变成同步执行（测试里不启真线程）。"""
+
+    def __init__(self, target=None, daemon=None, **kwargs):
+        self._target = target
+
+    def start(self):
+        if self._target is not None:
+            self._target()
+
+
+class WizardProdSessionGrantTests(unittest.TestCase):
+    """主库写入确认：本会话同库只问一次。
+
+    用户反馈（2026-11-25）：每次点「开始全链构建」都要手输 MUPDB。现在首次确认
+    成功后，授权只留在进程内存；换目标库 / 切换「允许写入主库」/ 重启都重新询问。
+    覆盖：
+      a) 首次确认 → 第二次同库不再弹窗且直接进入执行；
+      b) 目标库变化后重新要求确认；
+      c) 切换「允许写入主库」后重新要求确认；
+      d) dry-run 从不弹窗，也不留会话授权；
+      e) 未确认时 _wizard_launch_chain 的启动守卫仍拒绝；
+      f) 跳过弹窗时状态栏有可见提示（不静默）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app.root = self.root
+        self.app.theme = wt_theme.get_palette()
+        self.app.project_work_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.app.project_work_dir, True)
+        self.app.project_params = {}
+        self.app.mup_profile_var = tk.StringVar(value="")
+        self.app._datalayer_dlg = MagicMock()
+        self.app._append_log = MagicMock()
+        self.app._simple_set_status_safe = MagicMock()
+        self.app.open_mup_profile_dialog = MagicMock()
+        self.app._simple_select_work_dir = MagicMock()
+        self.app._simple_pick_directory = MagicMock(return_value="")
+        self.app._switch_ui_mode = MagicMock()
+        self.app._excel_chain_start = MagicMock()
+        self.app._wizard_refresh_db_list_async = MagicMock()
+        # 起链本身另有用例覆盖；这里只验证「确认门 + 是否放行到起链」。
+        self.app._wizard_launch_chain = MagicMock()
+        self.app._wizard_db_health = MagicMock(return_value={
+            "state": "usable", "exists": True, "identity_count": 1, "prod": True,
+            "message": "主库可用。",
+        })
+        self._db_list_patch = patch.object(
+            WT_Launcher.LauncherApp, "_copy_db_list", return_value=[])
+        self._db_list_patch.start()
+        self.addCleanup(self._db_list_patch.stop)
+        self.container = tk.Frame(self.root)
+        self.container.pack()
+        self.addCleanup(self.container.destroy)
+        self.app._build_wizard_panel(self.container)
+        self.app.wizard_site_var.set("")
+        self.app.wizard_out_var.set("")
+        self.app.wizard_vault_var.set("")
+        self.app.wizard_skip_synthesis_var.set(True)
+        self.app.wizard_dry_run_var.set(False)
+
+    def _select_prod_db(self, db="MUPLocalDb", allow_prod=True):
+        # set() 会同步触发 wizard_db_var 的 trace → _wizard_db_text_changed。
+        self.app.wizard_db_var.set(db)
+        self.app.wizard_prod_var.set(bool(allow_prod))
+
+    def _start(self, ask, typed="MUPLocalDb"):
+        """点一次「开始全链构建」：对话桩 + 同步线程（库检查不连 SQL）。"""
+        ask.return_value = typed
+        with patch.object(WT_Launcher.simpledialog, "askstring", ask), \
+                patch.object(WT_Launcher.threading, "Thread", _SyncStartThread):
+            self.app._wizard_start()
+            self.root.update()
+            # 真实运行里链结束才会重新开放按钮；桩里起链是 no-op，这里显式复位，
+            # 否则第二次 _wizard_start 会被「正在运行」守卫挡掉。
+            self.app._wizard_set_busy(False)
+
+    def test_same_db_asks_once_per_session(self):
+        """a) 首次手输库名，第二次同库直接执行，只弹一次。"""
+        self._select_prod_db()
+        ask = MagicMock()
+        self._start(ask)
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(self.app._wizard_launch_chain.call_count, 1)
+        prompt = ask.call_args.args[1]
+        self.assertIn("本会话内对同一目标库不再重复询问", prompt)
+        self._start(ask)
+        self.assertEqual(ask.call_count, 1)          # 第二次不再弹窗
+        self.assertEqual(self.app._wizard_launch_chain.call_count, 2)
+        self.assertEqual(self.app._wizard_prod_confirmed_for, "MUPLocalDb")
+
+    def test_db_change_asks_again(self):
+        """b) 换目标库 → 旧授权作废，重新手输库名。"""
+        self._select_prod_db()
+        ask = MagicMock()
+        self._start(ask)
+        self.assertEqual(ask.call_count, 1)
+        self._select_prod_db("MUPDB")
+        self.assertIsNone(self.app._wizard_prod_session_grant_for("MUPDB"))
+        self._start(ask, typed="MUPDB")
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(self.app._wizard_prod_confirmed_for, "MUPDB")
+        self.assertEqual(self.app._wizard_launch_chain.call_args.args[0], "MUPDB")
+
+    def test_toggling_prod_write_asks_again(self):
+        """c) 取消再重新勾选「允许写入主库」→ 授权作废，重新手输库名。"""
+        self._select_prod_db()
+        ask = MagicMock()
+        self._start(ask)
+        self.assertEqual(ask.call_count, 1)
+        # 取消勾选：控件 command 回调（与用户点击同一入口）
+        self.app.wizard_prod_var.set(False)
+        self.app._wizard_db_text_changed()
+        self.assertIsNone(self.app._wizard_prod_session_grant_for("MUPLocalDb"))
+        # 重新勾选
+        self.app.wizard_prod_var.set(True)
+        self.app._wizard_db_text_changed()
+        self._start(ask)
+        self.assertEqual(ask.call_count, 2)
+
+    def test_dry_run_never_prompts_and_keeps_no_grant(self):
+        """d) dry-run 不弹窗，也不留下会话授权（之后真实写入仍要确认）。"""
+        self._select_prod_db()
+        self.app.wizard_dry_run_var.set(True)
+        ask = MagicMock()
+        self._start(ask)
+        self.assertEqual(ask.call_count, 0)
+        self.assertIsNone(self.app._wizard_prod_session_grant_for("MUPLocalDb"))
+        self.app.wizard_dry_run_var.set(False)
+        self._start(ask)
+        self.assertEqual(ask.call_count, 1)
+
+    def test_unconfirmed_prod_launch_is_still_refused(self):
+        """e) 取消确认后不带「本次已确认」直接启动 → 守卫拒绝，不起链。"""
+        self._select_prod_db()
+        ask = MagicMock()
+        self._start(ask, typed=None)                 # 用户在弹窗里取消
+        self.assertEqual(ask.call_count, 1)
+        self.app._wizard_launch_chain.assert_not_called()
+        self.assertEqual(self.app._wizard_prod_confirmed_for, "")
+        self.assertIsNone(self.app._wizard_prod_session_grant_for("MUPLocalDb"))
+        # 即使内存里留着该库的会话授权，没有本次确认的启动一律拒绝
+        del self.app._wizard_launch_chain
+        self.app._wizard_prod_session_grant = {"db": "muplocaldb", "at": "10:00"}
+        self.app._wizard_launch_chain("MUPLocalDb", allow_prod=True)
+        self.app._excel_chain_start.assert_not_called()
+        self.assertTrue(any(
+            call.args[0] == "showerror" and "未经过本次库名确认" in str(call.args[2])
+            for call in self.app._datalayer_dlg.call_args_list))
+
+    def test_skipped_prompt_leaves_visible_status_note(self):
+        """f) 跳过弹窗不静默：状态栏出现「本会话已确认写入（HH:MM）」。"""
+        self._select_prod_db()
+        ask = MagicMock()
+        self._start(ask)
+        self._start(ask)
+        status = self.app.wizard_run_status_var.get()
+        self.assertIn("本会话已确认写入", status)
+        self.assertIn("本次不再询问", status)
+        self.assertRegex(status, r"\d{2}:\d{2}")
+
+    def test_launch_status_keeps_session_note_visible(self):
+        """起链状态栏也带「本会话已确认写入」：整条链运行期间都看得见。"""
+        self._select_prod_db()
+        self._start(MagicMock())              # 首次手输确认，留下会话授权
+        del self.app._wizard_launch_chain     # 用真实起链方法（_excel_chain_start 仍是桩）
+        self.app._wizard_prod_confirmed_for = "MUPLocalDb"
+        self.app.wizard_vault_var.set(self.app.project_work_dir)
+        self.app._wizard_launch_chain("MUPLocalDb", allow_prod=True)
+        self.app._excel_chain_start.assert_called_once()
+        status = self.app.wizard_run_status_var.get()
+        self.assertIn("写入主库（危险）", status)
+        self.assertIn("本会话已确认写入", status)
+
+    def test_grant_matches_db_name_case_insensitively(self):
+        self.app._wizard_prod_session_grant = {"db": "muplocaldb", "at": "09:05"}
+        self.assertIsNotNone(
+            self.app._wizard_prod_session_grant_for("  MUPLocalDb "))
+        self.assertIsNone(self.app._wizard_prod_session_grant_for("MUPDB"))
+
+    def test_register_gate_keeps_its_own_prompt(self):
+        """资料库登记复用同一道门，但不享受会话授权、文案也不带免问承诺。"""
+        self._select_prod_db()
+        ask = MagicMock(return_value="MUPLocalDb")
+        with patch.object(WT_Launcher.simpledialog, "askstring", ask):
+            ok = self.app._wizard_confirm_prod_write(
+                "MUPLocalDb", detail="本次会把选中的 vault 文件登记行写入主库。")
+        self.assertTrue(ok)
+        prompt = ask.call_args.args[1]
+        self.assertIn("登记行写入主库", prompt)
+        self.assertNotIn("本会话内对同一目标库不再重复询问", prompt)
+        self.assertIsNone(self.app._wizard_prod_session_grant_for("MUPLocalDb"))
+
+
 if __name__ == "__main__":
     unittest.main()
