@@ -140,6 +140,7 @@ class DomainTests(unittest.TestCase):
                    "domain_outer_radius": "3000"}
         domain = mep.domain_bbox(summary, 99999)
         self.assertIsNone(domain["bbox_wgs84"])
+        self.assertIsNone(domain["center_wgs84"])
         self.assertIn("未知", domain["note"])
 
     def test_cgcs2000_domain_converts_to_wgs84(self):
@@ -148,6 +149,9 @@ class DomainTests(unittest.TestCase):
         domain = mep.domain_bbox(summary, 4531)
         bounds = domain["bbox_wgs84"]
         self.assertIsNotNone(bounds)
+        self.assertIsNotNone(domain["center_wgs84"])
+        self.assertTrue(bounds["west"] <= domain["center_wgs84"]["lon"] <= bounds["east"])
+        self.assertTrue(bounds["south"] <= domain["center_wgs84"]["lat"] <= bounds["north"])
         self.assertTrue(125 <= bounds["west"] <= 135, bounds)
         self.assertTrue(40 <= bounds["south"] <= 50, bounds)
 
@@ -248,6 +252,160 @@ class FootprintParseTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].bounds_wgs84["east"], 120.1)
         self.assertIn("bounds_wgs84", entries[0].to_dict())
+        # 真实几何也要保留（MUP 用 Contains，不是外包框相交）。
+        self.assertEqual(len(entries[0].footprint_wgs84), 1)
+        self.assertEqual(len(entries[0].footprint_wgs84[0]["exterior"]), 4)
+        self.assertIn("footprint_wgs84", entries[0].to_dict())
+
+    def test_parse_footprint_keeps_holes_and_multipolygon(self):
+        donut = {"type": "Polygon", "coordinates": [
+            [[0, 0], [4, 0], [4, 4], [0, 4], [0, 0]],
+            [[1, 1], [3, 1], [3, 3], [1, 3], [1, 1]],
+        ]}
+        footprint = mel.parse_wgs84_footprint(json.dumps(donut))
+        self.assertEqual(len(footprint), 1)
+        self.assertEqual(len(footprint[0]["exterior"]), 5)
+        self.assertEqual(len(footprint[0]["holes"]), 1)
+        multi = {"type": "MultiPolygon", "coordinates": [
+            [[[0, 0], [1, 0], [1, 1], [0, 0]]],
+            [[[5, 5], [6, 5], [6, 6], [5, 5]]],
+        ]}
+        self.assertEqual(len(mel.parse_wgs84_footprint(json.dumps(multi))), 2)
+        self.assertIsNone(mel.parse_wgs84_footprint("not json"))
+        self.assertIsNone(mel.parse_wgs84_footprint(json.dumps(
+            {"type": "Point", "coordinates": [1, 2]})))
+        self.assertIsNone(mel.parse_wgs84_footprint(json.dumps(
+            {"type": "Polygon", "coordinates": [[
+                [43500000, 5150000], [43501000, 5150000],
+                [43501000, 5151000], [43500000, 5151000]]]})))
+
+
+def _polygon(exterior, holes=()):
+    return [{"exterior": list(exterior),
+             "holes": [list(hole) for hole in holes]}]
+
+
+class FootprintContainsTests(unittest.TestCase):
+    """对齐 MUP `Footprint.Contains(case center)` 的纯几何谓词。"""
+
+    SQUARE = _polygon([(120.0, 30.0), (120.2, 30.0),
+                       (120.2, 30.2), (120.0, 30.2), (120.0, 30.0)])
+
+    def test_inside_outside_and_boundary(self):
+        self.assertTrue(mep.footprint_contains(self.SQUARE, 120.1, 30.1))
+        self.assertFalse(mep.footprint_contains(self.SQUARE, 121.0, 31.0))
+        # NetTopologySuite Contains 是边界排除：边上的点不算包含。
+        self.assertFalse(mep.footprint_contains(self.SQUARE, 120.0, 30.1))
+        self.assertFalse(mep.footprint_contains(self.SQUARE, 120.1, 30.2))
+
+    def test_concave_polygon_and_hole(self):
+        concave = _polygon([(0.0, 0.0), (2.0, 0.0), (2.0, 2.0),
+                            (1.0, 0.5), (0.0, 2.0), (0.0, 0.0)])
+        # 凹口正中的点在多边形外，外包框判断会误判为内。
+        self.assertFalse(mep.footprint_contains(concave, 1.0, 1.8))
+        self.assertTrue(mep.footprint_contains(concave, 0.5, 0.5))
+        donut = _polygon([(0.0, 0.0), (4.0, 0.0), (4.0, 4.0),
+                          (0.0, 4.0), (0.0, 0.0)],
+                         holes=[[(1.0, 1.0), (3.0, 1.0), (3.0, 3.0),
+                                 (1.0, 3.0), (1.0, 1.0)]])
+        self.assertFalse(mep.footprint_contains(donut, 2.0, 2.0))
+        self.assertTrue(mep.footprint_contains(donut, 0.5, 0.5))
+
+    def test_multipolygon_any_part_contains(self):
+        multi = (_polygon([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)])
+                 + _polygon([(5.0, 5.0), (6.0, 5.0), (6.0, 6.0), (5.0, 5.0)]))
+        # (5.2, 5.2) 正好落在三角形斜边上（边界不算包含），取内部点。
+        self.assertTrue(mep.footprint_contains(multi, 5.7, 5.2))
+        self.assertFalse(mep.footprint_contains(multi, 3.0, 3.0))
+        self.assertFalse(mep.footprint_contains(None, 0.5, 0.5))
+        self.assertFalse(mep.footprint_contains([], 0.5, 0.5))
+
+    def test_sliver_crossing_domain_but_not_center(self):
+        """MUP 用中心点包含，不用外包框相交：跨过计算域但不含中心点的分幅不算可用。"""
+        sliver = _polygon([(119.99, 30.09), (120.21, 30.09),
+                           (120.21, 30.11), (119.99, 30.09)])
+        center = {"lon": 120.1, "lat": 30.1}
+        self.assertTrue(mep.point_in_bounds(
+            center["lon"], center["lat"],
+            {"west": 119.99, "south": 30.09, "east": 120.21, "north": 30.11}))
+        self.assertFalse(mep.footprint_contains(sliver, center["lon"], center["lat"]))
+        self.assertFalse(mep.library_row_hit(center, sliver))
+
+    def test_library_row_hit_unknown_cases(self):
+        center = {"lon": 120.1, "lat": 30.1}
+        self.assertTrue(mep.library_row_hit(center, self.SQUARE))
+        # 缺中心点或缺 footprint → None（未知，调用方不能当成场外）
+        self.assertIsNone(mep.library_row_hit(None, self.SQUARE))
+        self.assertIsNone(mep.library_row_hit(center, None))
+
+
+class LibraryRowFilterTests(unittest.TestCase):
+    """预览②左栏候选过滤：文本子串 + 中心点命中，保持插入顺序。"""
+
+    ROWS = [
+        {"selector": "G1", "label": "[文件]地形 Alpha · a.tif", "hit": True},
+        {"selector": "G2", "label": "[文件]地形 beta · B.TIF", "hit": False},
+        {"selector": "G3", "label": "[在线]地形 Gamma", "hit": None},
+    ]
+
+    def test_empty_text_matches_all(self):
+        for text in ("", "   ", None):
+            self.assertEqual(
+                [row["selector"] for row in mep.filter_library_rows(self.ROWS, text)],
+                ["G1", "G2", "G3"])
+
+    def test_case_insensitive_substring(self):
+        for text in ("alpha", "ALPHA", "a.tif", ".TIF"):
+            got = [row["selector"] for row in
+                   mep.filter_library_rows(self.ROWS, text)]
+            self.assertTrue(got, text)
+        self.assertEqual(
+            [row["selector"] for row in mep.filter_library_rows(self.ROWS, "gamma")],
+            ["G3"])
+        self.assertEqual(
+            [row["selector"] for row in mep.filter_library_rows(self.ROWS, "地形 beta")],
+            ["G2"])
+
+    def test_combined_with_only_hit(self):
+        self.assertEqual(
+            [row["selector"] for row in
+             mep.filter_library_rows(self.ROWS, "", only_hit=True)],
+            ["G1"])
+        self.assertEqual(
+            [row["selector"] for row in
+             mep.filter_library_rows(self.ROWS, "beta", only_hit=True)],
+            [])
+        # 计算域中心/投影未知时不做空间过滤，文本过滤照常生效。
+        self.assertEqual(
+            [row["selector"] for row in
+             mep.filter_library_rows(self.ROWS, "", only_hit=True,
+                                     center_known=False)],
+            ["G1", "G2", "G3"])
+
+    def test_empty_result_preserves_order_and_does_not_mutate(self):
+        original = [dict(row) for row in self.ROWS]
+        self.assertEqual(mep.filter_library_rows(self.ROWS, "不存在"), [])
+        self.assertEqual(self.ROWS, original)
+        got = mep.filter_library_rows(self.ROWS, "地形")
+        self.assertEqual([row["selector"] for row in got], ["G1", "G2", "G3"])
+        self.assertIs(got[0], self.ROWS[0])
+
+    def test_legacy_rows_without_hit_use_state(self):
+        rows = [{"label": "A", "state": "covers"},
+                {"label": "B", "state": "partial"},
+                {"label": "C", "state": "outside"},
+                {"label": "D", "state": "unknown"}]
+        self.assertEqual(
+            [row["label"] for row in
+             mep.filter_library_rows(rows, "", only_hit=True)],
+            ["A", "B"])
+
+    def test_visible_mapping_matches_listbox_rows(self):
+        """lib_visible 必须与 Listbox 插入行一一对应（加入选中按同一索引取行）。"""
+        rendered = mep.filter_library_rows(self.ROWS, "地形", only_hit=True)
+        self.assertEqual([row["label"] for row in rendered],
+                         ["[文件]地形 Alpha · a.tif"])
+        self.assertEqual(len(rendered), 1)
 
 
 class InputRootAliasTests(unittest.TestCase):

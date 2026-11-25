@@ -39,6 +39,7 @@ __all__ = [
     "LibraryEntry",
     "sql_text_expr",
     "parse_wgs84_bounds",
+    "parse_wgs84_footprint",
     "scan_db",
     "scan_vault",
     "scan",
@@ -145,6 +146,10 @@ class LibraryEntry:
     # dbo.GeoData.FootprintJSON 解析出的 WGS84 外包框：
     # {"west","south","east","north"}；没有/解析不了 = None（覆盖结论必须是 unknown）。
     bounds_wgs84: Optional[dict] = None
+    # 同一 FootprintJSON 的真实多边形（WGS84），用于对齐 MUP 的
+    # `Footprint.Contains(计算域中心点)` 候选过滤：
+    # [{"exterior": [(lon,lat),...], "holes": [[(lon,lat),...], ...]}, ...]
+    footprint_wgs84: Optional[list] = None
     size: int = 0
     discriminator: str = ""
     registered: bool = True
@@ -179,6 +184,7 @@ class LibraryEntry:
             "absolute_path": self.absolute_path,
             "epsg": int(self.epsg),
             "bounds_wgs84": dict(self.bounds_wgs84) if self.bounds_wgs84 else None,
+            "footprint_wgs84": _copy_footprint(self.footprint_wgs84),
             "size": int(self.size),
             "discriminator": self.discriminator,
             "registered": bool(self.registered),
@@ -259,6 +265,74 @@ def parse_wgs84_bounds(text: Any) -> Optional[dict]:
             "east": max(lons), "north": max(lats)}
 
 
+def _copy_footprint(footprint: Any) -> Optional[list]:
+    """深拷贝 footprint 列表（to_dict 不能把内部可变结构泄露给调用方）。"""
+    if not isinstance(footprint, list):
+        return None
+    out = []
+    for polygon in footprint:
+        if not isinstance(polygon, dict):
+            return None
+        exterior = [tuple(point) for point in (polygon.get("exterior") or [])]
+        holes = [[tuple(point) for point in (hole or [])]
+                 for hole in (polygon.get("holes") or [])]
+        out.append({"exterior": exterior, "holes": holes})
+    return out
+
+
+def parse_wgs84_footprint(text: Any) -> Optional[list]:
+    """`dbo.GeoData.FootprintJSON` → WGS84 多边形（保留真实几何，不降成外包框）。
+
+    MUP `MTDGeoDataBase.Footprint` 用 NetTopologySuite `GeoJsonReader` 读同一列，
+    挂载候选过滤调用 `Footprint.Contains(case 中心点)`。因此这里必须保留
+    Polygon/MultiPolygon 的外环与内环；只取外包框会把凹多边形/洞判错。
+
+    解析失败、非 Polygon/MultiPolygon、或坐标不像经纬度（投影米值）→ None。
+    返回结构：
+        [{"exterior": [(lon, lat), ...], "holes": [[(lon, lat), ...], ...]}, ...]
+    """
+    raw = _text(text)
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(payload, dict) and str(payload.get("type")) == "Feature":
+        payload = payload.get("geometry") or {}
+    kind = str((payload or {}).get("type") or "")
+    coords = (payload or {}).get("coordinates")
+    polygons = []
+    if kind == "Polygon" and isinstance(coords, list):
+        polygons = [coords]
+    elif kind == "MultiPolygon" and isinstance(coords, list):
+        polygons = coords
+    else:
+        return None
+    out = []
+    for polygon in polygons:
+        if not isinstance(polygon, list) or not polygon:
+            return None
+        rings = []
+        for ring in polygon:
+            if not isinstance(ring, list) or len(ring) < 3:
+                return None
+            points = []
+            for point in ring:
+                if not isinstance(point, (list, tuple)) or len(point) < 2:
+                    return None
+                try:
+                    lon, lat = float(point[0]), float(point[1])
+                except (TypeError, ValueError):
+                    return None
+                if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+                    return None
+                points.append((lon, lat))
+            rings.append(points)
+        out.append({"exterior": rings[0], "holes": rings[1:]})
+    return out or None
+
+
 def scan_db(db: str, nature: int) -> list[LibraryEntry]:
     """扫描 `dbo.GeoData` 目录（只读）。失败抛 LibraryError(DB_GUARD)。"""
     if nature not in KIND_LABEL:
@@ -304,7 +378,9 @@ def scan_db(db: str, nature: int) -> list[LibraryEntry]:
             kind = "file"
         else:
             kind = "unknown"
-        bounds = parse_wgs84_bounds(row[15])
+        raw_footprint = row[15]
+        bounds = parse_wgs84_bounds(raw_footprint)
+        footprint = parse_wgs84_footprint(raw_footprint)
         entries.append(LibraryEntry(
             id=_text(row[0]),
             title=_text(row[1]) or _text(row[3]) or _text(row[0]),
@@ -321,6 +397,7 @@ def scan_db(db: str, nature: int) -> list[LibraryEntry]:
             idogc=_text(row[12]),
             ogc_display_name=_text(row[13]),
             bounds_wgs84=bounds,
+            footprint_wgs84=footprint,
             size=_int(row[14]),
             registered=True,
             note="" if kind != "unknown" else "GeoData 行既无 OGCStream_Id 也无 File_Id",

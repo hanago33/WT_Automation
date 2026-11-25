@@ -710,6 +710,36 @@ def _library_label_title(label) -> str:
     return text.split(" · ")[0].strip()
 
 
+def _render_library_candidates(box, rows, text="", only_hit=False,
+                               center_known=True, count_var=None):
+    """把过滤后的候选行写入 Listbox，返回与插入行一一对应的 visible 列表。
+
+    `lib_visible` 必须严格等于本函数的返回值（「加入选中」按 Listbox 索引
+    取行）；空结果插入一条占位行，占位行**不进** visible。
+    """
+    box.delete(0, tk.END)
+    total = len(rows or [])
+    visible = mep.filter_library_rows(
+        rows, text, only_hit, center_known=center_known)
+    for row in visible:
+        box.insert(tk.END, row["label"])
+    if count_var is not None:
+        count_text = "显示 {} / 共 {} 条".format(len(visible), total)
+        # 中心/投影未知时故意不按 MUP 清空整表，但必须让用户看见
+        # 「空间过滤没有生效」，不能只在空结果里提示。
+        if only_hit and not center_known:
+            count_text += " · 区域过滤未启用（中心/投影未知）"
+        count_var.set(count_text)
+    if not visible:
+        if not total:
+            hint = "尚未扫描资料库（先点上方「扫描资料库」）"
+        else:
+            hint = "无匹配（共 {} 条，已隐藏 {} 条）".format(
+                total, total - len(visible))
+        box.insert(tk.END, hint)
+    return visible
+
+
 def _match_saved_selection_indices(rows, wanted):
     """已保存选择 → 需要勾选的行号集合。
 
@@ -6125,8 +6155,14 @@ class LauncherApp:
         # 左栏「当前显示出来的行」与扫描结果一一对应（过滤后索引会变）。
         lib_visible: dict = {"terrain": [], "roughness": []}
         lib_rows_state: dict = {"terrain": [], "roughness": []}
-        lib_filter_vars = {"terrain": tk.BooleanVar(value=True),
-                           "roughness": tk.BooleanVar(value=True)}
+        # MUP 的「定义半径内可用的数据」开关默认未勾选（CaseFilter 仅在勾选时生效），
+        # 这里默认跟随 MUP；用户勾选后按中心点是否落在 footprint 内过滤。
+        lib_filter_vars = {"terrain": tk.BooleanVar(value=False),
+                           "roughness": tk.BooleanVar(value=False)}
+        lib_text_vars = {"terrain": tk.StringVar(value=""),
+                         "roughness": tk.StringVar(value="")}
+        lib_count_vars = {"terrain": tk.StringVar(value="显示 0 / 共 0 条"),
+                          "roughness": tk.StringVar(value="显示 0 / 共 0 条")}
         coverage_vars = {"terrain": tk.StringVar(value="地形覆盖：计算中…"),
                          "roughness": tk.StringVar(value="粗糙度覆盖：计算中…")}
         plan_domain = mep.domain_bbox(summary, plan_epsg)
@@ -6212,26 +6248,24 @@ class LauncherApp:
             _render_lib(nature)
 
         def _render_lib(nature):
-            box = lib_boxes[nature]
-            box.delete(0, tk.END)
-            rows = lib_rows_state[nature]
-            only_hit = bool(lib_filter_vars[nature].get())
-            visible = []
-            for row in rows:
-                if only_hit and row.get("state") == "outside":
-                    continue
-                visible.append(row)
-                box.insert(tk.END, row["label"])
-            lib_visible[nature] = visible
+            lib_visible[nature] = _render_library_candidates(
+                lib_boxes[nature], lib_rows_state[nature],
+                lib_text_vars[nature].get(),
+                bool(lib_filter_vars[nature].get()),
+                center_known=plan_domain.get("center_wgs84") is not None,
+                count_var=lib_count_vars[nature])
 
         def _scan_rows(nature, entries):
             rows = []
             planned = _plan_keys(nature)
             scanned_bounds = {}
+            center = plan_domain.get("center_wgs84")
             for entry in entries or []:
                 if getattr(entry, "kind", "") == "vault":
                     continue   # 未入库文件走下方「登记」流程，不进可用列表
                 bounds = getattr(entry, "bounds_wgs84", None)
+                footprint = getattr(entry, "footprint_wgs84", None)
+                hit = mep.library_row_hit(center, footprint)
                 scanned_bounds["library:" + str(entry.id).lower()] = bounds
                 state = ("unknown" if not bounds else
                          mep.coverage_state(plan_domain.get("bbox_wgs84"),
@@ -6241,7 +6275,8 @@ class LauncherApp:
                     label += "（已加入）"
                 rows.append({"selector": str(entry.id), "title": str(entry.title),
                              "label": label, "state": state,
-                             "bounds": bounds, "entry": entry})
+                             "bounds": bounds, "footprint": footprint,
+                             "hit": hit, "entry": entry})
             # 已保存的计划层不带边界（params 只存 kind/path/selector/title）；
             # 扫描后按 selector 回填，覆盖结论才能从「未知」变成真实判定。
             for layer in plan_state[nature]:
@@ -6261,7 +6296,8 @@ class LauncherApp:
                              "title": str(layer.get("title") or selector),
                              "label": "[已保存] {}（本次扫描未找到）".format(
                                  layer.get("title") or selector),
-                             "state": "unknown", "bounds": None, "entry": None})
+                             "state": "unknown", "bounds": None, "footprint": None,
+                             "hit": None, "entry": None})
             lib_rows_state[nature] = rows
             _render_plan(nature)
 
@@ -6355,9 +6391,31 @@ class LauncherApp:
             body.pack(fill=tk.X)
             left = tk.Frame(body, bg=theme["bg"])
             left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
-            tk.Label(left, text="可用资料库（扫描后；可多选）", bg=theme["bg"],
+            left_head = tk.Frame(left, bg=theme["bg"])
+            left_head.pack(fill=tk.X)
+            tk.Label(left_head, text="可用资料库（扫描后；可多选）", bg=theme["bg"],
                      fg=theme["muted"], font=("Microsoft YaHei UI", 8),
-                     anchor="w").pack(fill=tk.X)
+                     anchor="w").pack(side=tk.LEFT)
+            tk.Label(left_head, textvariable=lib_count_vars[nature],
+                     bg=theme["bg"], fg=theme["muted"],
+                     font=("Microsoft YaHei UI", 8), anchor="e").pack(
+                         side=tk.RIGHT)
+            search_row = tk.Frame(left, bg=theme["bg"])
+            search_row.pack(fill=tk.X, pady=(2, 2))
+            tk.Label(search_row, text="检索", bg=theme["bg"], fg=theme["muted"],
+                     font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT)
+            search_entry = tk.Entry(
+                search_row, textvariable=lib_text_vars[nature],
+                font=("Microsoft YaHei UI", 8), relief=tk.FLAT,
+                highlightthickness=1, highlightbackground=theme["border"])
+            search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
+                              padx=(6, 4), ipady=1)
+            tk.Button(search_row, text="清空",
+                      command=lambda: lib_text_vars[nature].set(""),
+                      bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+                      padx=6, pady=1, cursor="hand2",
+                      font=("Microsoft YaHei UI", 8),
+                      activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
             left_holder = tk.Frame(left, bg=theme["bg"])
             left_holder.pack(fill=tk.BOTH, expand=True)
             lib_box = tk.Listbox(left_holder, selectmode=tk.EXTENDED, height=6,
@@ -6371,6 +6429,11 @@ class LauncherApp:
             lib_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
             lib_bar.pack(side=tk.RIGHT, fill=tk.Y)
             lib_boxes[nature] = lib_box
+            # 输入即重绘：trace_add 在用户每次键入时重建 Listbox，保证
+            # lib_visible 与显示行严格一一对应（不能按旧索引取选中项）。
+            # 必须在 lib_boxes 就绪后注册，避免构造期回调拿不到控件。
+            lib_text_vars[nature].trace_add(
+                "write", lambda *_args, n=nature: _render_lib(n))
             left_ctrl = tk.Frame(left, bg=theme["bg"])
             left_ctrl.pack(fill=tk.X, pady=(3, 0))
             tk.Button(left_ctrl, text="加入选中 →",
@@ -6386,7 +6449,9 @@ class LauncherApp:
                       font=("Microsoft YaHei UI", 8),
                       activebackground=theme["secondary_active"]).pack(
                           side=tk.LEFT, padx=(6, 0))
-            tk.Checkbutton(left_ctrl, text="只显示与计算域相交",
+            # MUP 的 CaseFilter 实际判定的是「计算域中心点是否在 footprint
+            # 内」，不是绘图框/外包框相交；文案跟随 MUP 的「定义半径内」。
+            tk.Checkbutton(left_ctrl, text="只显示定义半径内可用的数据",
                            variable=lib_filter_vars[nature],
                            command=lambda: _render_lib(nature),
                            bg=theme["bg"], fg=theme["muted"], selectcolor=theme["card"],

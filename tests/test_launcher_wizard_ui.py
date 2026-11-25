@@ -718,6 +718,87 @@ class WizardPanelHarness(unittest.TestCase):
                 pass
             getattr(dialog, "destroy")()
 
+    def test_preview_has_search_box_per_nature(self):
+        """预览②地形/粗糙度各一个检索框（含清空按钮），并在标题显示计数。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+        labels = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Label):
+                    labels.append(str(child.cget("text")))
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        # 「清空」按钮由 _preview_buttons 覆盖；这里断言检索标签与计数标签。
+        self.assertGreaterEqual(labels.count("检索"), 2, labels)
+        clear = [str(button.cget("text")) for button in self._preview_buttons()]
+        self.assertGreaterEqual(clear.count("清空"), 2, clear)
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            getattr(dialog, "destroy")()
+
+    def test_preview_search_filters_rows_and_keeps_mapping(self):
+        """Listbox 渲染 helper：可见行与索引一一对应，空结果给占位行。"""
+        box = tk.Listbox(self.container)
+        rows = [
+            {"selector": "G1", "label": "[文件]地形 Alpha · a.tif", "hit": True},
+            {"selector": "G2", "label": "[文件]地形 Beta · b.tif", "hit": False},
+        ]
+        count = tk.StringVar(value="")
+        visible = WT_Launcher._render_library_candidates(
+            box, rows, "alpha", False, center_known=True, count_var=count)
+        self.assertEqual([row["selector"] for row in visible], ["G1"])
+        self.assertEqual(list(box.get(0, tk.END)),
+                         ["[文件]地形 Alpha · a.tif"])
+        self.assertEqual(count.get(), "显示 1 / 共 2 条")
+
+        visible = WT_Launcher._render_library_candidates(
+            box, rows, "", True, center_known=True, count_var=count)
+        self.assertEqual([row["selector"] for row in visible], ["G1"])
+        self.assertEqual(list(box.get(0, tk.END)),
+                         ["[文件]地形 Alpha · a.tif"])
+
+        visible = WT_Launcher._render_library_candidates(
+            box, rows, "zzz-不存在", False, center_known=True, count_var=count)
+        self.assertEqual(visible, [])
+        self.assertEqual(len(box.get(0, tk.END)), 1)
+        self.assertIn("无匹配（共 2 条，已隐藏 2 条）", str(box.get(0)))
+        self.assertEqual(count.get(), "显示 0 / 共 2 条")
+
+        visible = WT_Launcher._render_library_candidates(
+            box, [], "", False, center_known=True, count_var=count)
+        self.assertEqual(visible, [])
+        self.assertIn("尚未扫描", str(box.get(0)))
+
+    def test_preview_unknown_center_warns_even_with_visible_rows(self):
+        """中心/投影未知时保留候选，但计数必须常显「空间过滤未启用」。"""
+        box = tk.Listbox(self.container)
+        rows = [
+            {"selector": "G1", "label": "[文件]地形 Alpha · a.tif", "hit": None},
+            {"selector": "G2", "label": "[文件]地形 Beta · b.tif", "hit": None},
+        ]
+        count = tk.StringVar(value="")
+        visible = WT_Launcher._render_library_candidates(
+            box, rows, "", True, center_known=False, count_var=count)
+        self.assertEqual([row["selector"] for row in visible], ["G1", "G2"])
+        self.assertEqual(list(box.get(0, tk.END)),
+                         [row["label"] for row in rows])
+        self.assertEqual(
+            count.get(),
+            "显示 2 / 共 2 条 · 区域过滤未启用（中心/投影未知）")
+
     def test_preview_detailed_settings_dialog_saves_project_params(self):
         """预览⑤的详细设置：三页 Notebook 能真实建起来，保存后落 project.params.json。"""
         import wt_project_workdir_parser as wp
