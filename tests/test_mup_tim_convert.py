@@ -356,6 +356,82 @@ class TestXmlMapping(unittest.TestCase):
         self.assertEqual(recs[0][1], [(44, "1.23"), (92, "45.6"), (104, "0.2")])
         self.assertTrue(any("'_'" in w and "DataSens=0" in w for w in rep["warnings"]))
 
+    # --- 2026-11-25 内网回归：XML 与 tim.txt 表头的「同列不同写法」----------------
+    # 内网 W2512960 配置信息.xml 由 Windographer 插件写出风向列 ``[°]``，而同一塔
+    # 的 tim.txt 文本表头写 ``[]``（Windographer 的“无单位”写法）；转换器此前要求
+    # 原文严格同名，第 5 步报「配置 XML 激活列 ...Rivesed [°] 在文件表头里找不到」，
+    # 整链回滚。归一化/去单位基名对映即为该回归的修复口径（两侧原文仍写进 warning）。
+    INTRANET_XML = """<?xml version="1.0"?>
+<XMLSettings>
+  <Separator>4</Separator> <HeaderLineNumber>3</HeaderLineNumber> <FirstDataLineNumber>4</FirstDataLineNumber>
+  <SelectedEncoding>US-ASCII</SelectedEncoding> <DoesDateAndTimeShareColumn>true</DoesDateAndTimeShareColumn>
+  <DefaultHeight>140</DefaultHeight> <DateTimeFormat>yyyy/MM/dd HH:mm</DateTimeFormat>
+  <Columns>
+    <ColumnsSettings><Header>Date/Time</Header><DataSens>107</DataSens><Height /></ColumnsSettings>
+    <ColumnsSettings><Header>Ch1_Anem_140m_Avg_Rivesed [m/s]</Header><DataSens>44</DataSens><Height /></ColumnsSettings>
+    <ColumnsSettings><Header>Ch13_Vane_138m_N_Avg_Rivesed [°]</Header><DataSens>92</DataSens><Height /></ColumnsSettings>
+    <ColumnsSettings><Header>_</Header><DataSens>0</DataSens><Height /></ColumnsSettings>
+  </Columns>
+</XMLSettings>"""
+
+    @staticmethod
+    def _intranet_case(tmp, direction_unit):
+        body = ("Created\r\n\r\n"
+                "Date/Time\tCh1_Anem_140m_Avg_Rivesed [m/s]"
+                "\tCh13_Vane_138m_N_Avg_Rivesed " + direction_unit + "\t\r\n"
+                "2023/04/02 00:00\t1.234\t45.6\t\r\n")
+        src = _write(tmp, "w.txt", body, encoding="utf-8")
+        xml = _write(tmp, "w.xml", TestXmlMapping.INTRANET_XML, "utf-8")
+        return src, xml
+
+    def test_intranet_degree_unit_vs_empty_brackets_maps_by_base_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, xml = self._intranet_case(tmp, "[]")
+            rep = tc.convert(src, Path(tmp) / "w.tim", config_xml=xml)
+            recs = tc.parse_tim((Path(tmp) / "w.tim").read_bytes())
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
+        self.assertEqual([c["height"] for c in rep["columns"]], [140.0, 140.0])
+        self.assertEqual(recs[0][1], [(44, "1.23"), (92, "45.6")])
+        self.assertTrue(
+            any("Ch13_Vane_138m_N_Avg_Rivesed [°]" in w and "单位" in w
+                for w in rep["warnings"]), rep["warnings"])
+
+    def test_quoted_empty_unit_maps_by_base_name(self):
+        # 内网日志里出现过 ``['']`` 形状的单位串（与 XML 的 [°] 同列不同写法）
+        with tempfile.TemporaryDirectory() as tmp:
+            src, xml = self._intranet_case(tmp, "['']")
+            rep = tc.convert(src, Path(tmp) / "w.tim", config_xml=xml, dry_run=True)
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
+        self.assertTrue(any("基名" in w for w in rep["warnings"]), rep["warnings"])
+
+    def test_degree_variants_and_fullwidth_brackets_map_by_normalized_key(self):
+        # º（U+00BA）、全角 ［］/Ｍ／Ｓ：NFKC + 度符号归一后是同一列
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "k.txt",
+                         "Created\r\n\r\n"
+                         "Date/Time\tCh1_Anem_140m_Avg_Rivesed ［Ｍ／Ｓ］"
+                         "\tCh13_Vane_138m_N_Avg_Rivesed [º]\t\r\n"
+                         "2023/04/02 00:00\t1.234\t45.6\t\r\n", encoding="utf-8")
+            xml = _write(tmp, "k.xml", self.INTRANET_XML, "utf-8")
+            rep = tc.convert(src, Path(tmp) / "k.tim", config_xml=xml, dry_run=True)
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
+        self.assertTrue(any("归一化" in w for w in rep["warnings"]), rep["warnings"])
+
+    def test_ambiguous_base_name_fails_closed(self):
+        # 文件里两列去掉单位后同名（[] 与 [°]）→ 不静默二选一
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt",
+                         "Created\r\n\r\n"
+                         "Date/Time\tCh1_Anem_140m_Avg_Rivesed [m/s]"
+                         "\tCh13_Vane_138m_N_Avg_Rivesed []"
+                         "\tCh13_Vane_138m_N_Avg_Rivesed [°]\t\r\n"
+                         "2023/04/02 00:00\t1.234\t45.6\t90.1\t\r\n", encoding="utf-8")
+            xml = _write(tmp, "a.xml", self.INTRANET_XML.replace(
+                "Ch13_Vane_138m_N_Avg_Rivesed [°]", "Ch13_Vane_138m_N_Avg_Rivesed [deg]"), "utf-8")
+            with self.assertRaises(tc.ConvertError) as ctx:
+                tc.convert(src, Path(tmp) / "a.tim", config_xml=xml)
+        self.assertIn("无法无歧义", str(ctx.exception))
+
     def test_dotnet_fraction_format_fails_closed(self):
         # 复审 P3-6：.NET f 记号（定宽秒小数）与 strptime %f（变宽）语义有歧义 → fail-closed
         with self.assertRaises(tc.ConvertError) as ctx:

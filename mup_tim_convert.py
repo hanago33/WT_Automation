@@ -38,6 +38,7 @@ import hashlib
 import json
 import re
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -411,31 +412,118 @@ def _auto_columns(headers: list[str], header_idx: int) -> tuple[int, list[tuple[
     return date_col, columns, warnings
 
 
-def _xml_columns(settings: XmlSettings, headers: list[str]) -> tuple[int, list[tuple[int, int, float]], list[str]]:
-    """有 XML：按表头原文严格对映；0=忽略、107=日期时间、其余透传并归到列高度。
+def _header_key(text: str) -> str:
+    """表头归一化键：全角/大小写/空白/度符号/括号样式统一后再比较。
 
-    对映规则（按 C1832 市场样本实测校准）：激活列（DataSens≠0）必须在文件表头里
-    找到同名列，找不到 = 配置错位，fail-closed；DataSens=0 的忽略项允许在文件里
-    没有对应列（样本 XML 用 ``_`` 占位，文件实际是空表头尾列）；文件里**空名**的
+    2026-11-25 内网回归：配置 XML 由 Windographer 插件按**单位**写出风向列的
+    ``[°]``（U+00B0），而同一塔的 tim.txt 文本表头写的是 ``[]``（或 ``[º]``、
+    ``[deg]``）；两者在 Windographer 里是同一列，严格原文对映却 fail-closed。
+    归一化只抹平「看起来同一个符号」的差异，不做任何语义猜测。
+    """
+    s = unicodedata.normalize("NFKC", text or "")
+    for ch in ("º", "˚", "∘"):      # º ˚ ∘ → °
+        s = s.replace(ch, "°")
+    for open_ch, close_ch in (("（", "）"), ("【", "】"), ("〔", "〕"),
+                              ("〈", "〉"), ("《", "》")):
+        s = s.replace(open_ch, "[").replace(close_ch, "]")
+    s = s.casefold()
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def _header_base_key(text: str) -> str:
+    """去掉末尾单位括号组后的基名键（``XX []`` 与 ``XX [°]`` 视为同一列）。"""
+    key = _header_key(text)
+    while True:
+        stripped = re.sub(r"\[[^\[\]]*\]$", "", key)
+        if stripped == key or not stripped:
+            return key
+        key = stripped
+
+
+def _xml_columns(settings: XmlSettings, headers: list[str]) -> tuple[int, list[tuple[int, int, float]], list[str]]:
+    """有 XML：按表头对映；0=忽略、107=日期时间、其余透传并归到列高度。
+
+    对映规则（按 C1832 市场样本实测校准）：
+    1. **原文同名**优先（唯一才绑定）；
+    2. 原文不中时按归一化键（全角/大小写/空白/度符号/括号样式）对映；
+    3. 仍不中时按「去单位基名」对映（``X [°]`` ↔ ``X []``，唯一才绑定）。
+    第 2/3 级都会写 warning 并点名两侧原文，绝不静默。激活列（DataSens≠0）
+    三级都找不到 = 配置错位，fail-closed；DataSens=0 的忽略项允许在文件里没有
+    对应列（样本 XML 用 ``_`` 占位，文件实际是空表头尾列）；文件里**空名**的
     表头列（如行尾多余 Tab 产生的 ``''``）直接跳过并告警——金样 .tim 只含 44+92，
     证明该列确实不进时序；文件里**非空**且 XML 没写的列 fail-closed。
     """
-    header_index = {h: i for i, h in enumerate(headers)}
-    active_map = {header: (sens, height) for header, sens, height in settings.columns if sens != 0}
-    matched = set()
+    entries = list(settings.columns)
+    exact_index: dict[str, list[int]] = {}
+    key_index: dict[str, list[int]] = {}
+    base_index: dict[str, list[int]] = {}
+    for i, header in enumerate(headers):
+        if header == "":
+            continue
+        exact_index.setdefault(header, []).append(i)
+        key_index.setdefault(_header_key(header), []).append(i)
+        base_index.setdefault(_header_base_key(header), []).append(i)
+
+    seen_keys: dict[str, str] = {}
+    for header, sens, _height in entries:
+        if sens == 0:
+            continue
+        key = _header_key(header)
+        if key in seen_keys:
+            raise ConvertError("配置 XML 里表头重复（含大小写/空白/单位符号归一）: %r 与 %r"
+                               % (seen_keys[key], header))
+        seen_keys[key] = header
+
+    used: set[int] = set()
+    bound: list[tuple[int, int, Optional[float], str]] = []
+    warnings: list[str] = []
+    unresolved: Optional[str] = None
+    for header, sens, height in entries:
+        if sens == 0:
+            continue
+        idx: Optional[int] = None
+        direct = exact_index.get(header, [])
+        if len(direct) == 1 and direct[0] not in used:
+            idx = direct[0]
+        if idx is None:
+            cands = [i for i in key_index.get(_header_key(header), []) if i not in used]
+            if len(cands) > 1:
+                raise ConvertError(
+                    "配置 XML 列 %r 在文件表头里有多列归一化同名（第 %s 列），无法无歧义对映（fail-closed）"
+                    % (header, "、".join(str(i + 1) for i in cands)), headers=headers[:12])
+            if len(cands) == 1:
+                idx = cands[0]
+                warnings.append(
+                    "配置 XML 列 %r 与文件表头 %r 仅大小写/空白/全半角/度符号/括号样式不同，"
+                    "已按归一化名称对映" % (header, headers[idx]))
+        if idx is None:
+            cands = [i for i in base_index.get(_header_base_key(header), []) if i not in used]
+            if len(cands) > 1:
+                raise ConvertError(
+                    "配置 XML 列 %r 在文件表头里有多列去单位后同名（第 %s 列），无法无歧义对映（fail-closed）"
+                    % (header, "、".join(str(i + 1) for i in cands)), headers=headers[:12])
+            if len(cands) == 1:
+                idx = cands[0]
+                warnings.append(
+                    "配置 XML 列 %r 与文件表头 %r 仅单位括号不同，已按去单位基名对映"
+                    % (header, headers[idx]))
+        if idx is None:
+            if unresolved is None:
+                unresolved = header
+            continue
+        used.add(idx)
+        bound.append((idx, sens, height, header))
+    if unresolved is not None:
+        raise ConvertError(
+            "配置 XML 激活列 %r 在文件表头里找不到（配置错位，fail-closed）；"
+            "文件表头（前 12 列）: %s"
+            % (unresolved, ", ".join(repr(h) for h in headers[:12])),
+            headers=headers[:12])
+
     date_col = None
     columns = []
-    warnings: list[str] = []
-    for header, sens, height in settings.columns:
-        if header in active_map:
-            if header in matched:
-                raise ConvertError("配置 XML 里表头重复: %r" % header)
-            matched.add(header)
-    for header, (sens, height) in active_map.items():
-        idx = header_index.get(header)
-        if idx is None:
-            raise ConvertError("配置 XML 激活列 %r 在文件表头里找不到（配置错位，fail-closed）"
-                               % header, headers=headers[:12])
+    for idx, sens, height, header in bound:
         if sens == 107:
             if date_col is not None:
                 raise ConvertError("配置 XML 里有多个 107（日期时间）列")
@@ -450,15 +538,16 @@ def _xml_columns(settings: XmlSettings, headers: list[str]) -> tuple[int, list[t
         raise ConvertError("配置 XML 里没有 107（日期时间）列")
     # 复审 P3-3：DataSens=0（忽略）列若真实存在于文件表头 → 允许但跳过（0 的语义就是
     # 不进时序），不再报「没有对映」fail-closed。
-    ignore_map = {header for header, sens, _height in settings.columns if sens == 0}
+    ignore_exact = {header for header, sens, _height in entries if sens == 0}
+    ignore_keys = {_header_key(header) for header in ignore_exact}
     for i, header in enumerate(headers):
         if header == "":
             warnings.append("文件表头第 %d 列是空名（行尾多余分隔符），已跳过（金样证明该列不进时序）"
                             % (i + 1))
             continue
-        if header in active_map:
+        if i in used:
             continue
-        if header in ignore_map:
+        if header in ignore_exact or _header_key(header) in ignore_keys:
             warnings.append("文件表头列 %r 在配置 XML 里 DataSens=0（忽略），跳过不进时序" % header)
             continue
         raise ConvertError("文件表头列 %r 在配置 XML 里没有对映（fail-closed）"
