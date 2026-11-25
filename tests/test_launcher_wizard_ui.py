@@ -147,6 +147,104 @@ class WizardPanelHarness(unittest.TestCase):
         self.app._wizard_on_log("[STEP] cfd        rows=0   failed", "info")
         self.assertEqual(self.app._wizard_stage_widgets["cfd"]["status"].cget("text"), "失败")
 
+    def test_step_start_does_not_count_but_switches_to_determinate(self):
+        # 链里「某一步刚开始跑」时，进度条必须切回确定态并停在已完成步数上，
+        # 否则整条链跑完之前进度条一直空转（W18-2 的原始现象）。
+        self.app._wizard_done_steps = 2
+        self.app._wizard_set_progress_indeterminate(True)
+        self.app._wizard_on_log("[STEP-START] mapping order=9 total=14", "info")
+        self.assertEqual(self.app._wizard_done_steps, 2)
+        self.assertFalse(self.app._wizard_progress_indeterminate)
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 2)
+        self.assertEqual(
+            str(self.app.wizard_progress.cget("mode")), "determinate")
+        status = self.app.wizard_run_status_var.get()
+        self.assertIn("第 9/14 步", status)
+        self.assertIn("绘图 / 计算域", status)
+        self.assertIn("已完成 2 步", status)
+
+    def test_step_start_unknown_sheet_falls_back_to_key(self):
+        self.app._wizard_on_log("[STEP-START] unknown-sheet order=1 total=14", "info")
+        self.assertIn("unknown-sheet", self.app.wizard_run_status_var.get())
+
+    def test_step_start_then_step_advances_during_chain(self):
+        # 逐事件回调下进度应当在链执行过程中推进：start 不计数，终态计 1 步。
+        self.app._wizard_on_log("[STEP-START] project order=1 total=14", "info")
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 0)
+        self.app._wizard_on_log("[STEP] project    rows=1   ok", "info")
+        self.assertEqual(self.app._wizard_done_steps, 1)
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 1)
+
+    def test_skipped_step_counts_without_step_start(self):
+        # 跳过步没有 [STEP-START]，只有终态事件；它也必须计步并把进度条
+        # 从不确定态拉回确定态。
+        self.app._wizard_set_progress_indeterminate(True)
+        self.app._wizard_on_log("[STEP] terrain    rows=0   skipped", "info")
+        self.assertEqual(self.app._wizard_done_steps, 1)
+        self.assertFalse(self.app._wizard_progress_indeterminate)
+        self.assertEqual(int(float(self.app.wizard_progress.cget("value"))), 1)
+        self.assertEqual(
+            self.app._wizard_stage_widgets["terrain"]["status"].cget("text"), "跳过")
+
+    def test_compute_card_is_embedded_in_wizard_panel(self):
+        # 计算状态卡嵌在向导面板里（不另开窗口）：控件存在且已布局。
+        card = getattr(self.app, "wizard_compute_card", None)
+        self.assertIsNotNone(card)
+        self.assertTrue(card.winfo_ismapped() or card.winfo_manager())
+        self.assertIn(card, self.app.wizard_progress.master.winfo_children())
+
+    def test_compute_card_shows_gate_while_wizard_running(self):
+        import wt_gate_state
+        card = getattr(self.app, "wizard_compute_card", None)
+        self.assertIsNotNone(card)
+        self.app._wizard_running = True
+        self.app._wizard_started_at = time.time()
+        gate = {
+            "available": True,
+            "state": "running",
+            "stage": "cfd",
+            "startedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "elapsedSeconds": 742,
+            "progress": {"percent": 42},
+        }
+        with patch.object(wt_gate_state, "load", return_value=gate):
+            self.app._update_compute_progress()
+        self.assertIn("CFD", card.headline_var.get())
+        self.assertIn("已等待 12:22", card.detail_var.get())
+        self.assertEqual(card.percent_var.get(), "42%")
+
+    def test_stale_gate_is_not_shown_for_new_run(self):
+        import wt_gate_state
+        card = getattr(self.app, "wizard_compute_card", None)
+        self.app._wizard_running = True
+        self.app._wizard_started_at = time.time()
+        gate = {
+            "available": True,
+            "state": "passed",
+            "stage": "cfd",
+            # 上一轮留下的快照：早于本次启动时刻，不能当成「本次已完成」。
+            "startedAt": "2020-01-01T00:00:00",
+            "elapsedSeconds": 10,
+            "progress": {"percent": 100},
+        }
+        with patch.object(wt_gate_state, "load", return_value=gate):
+            self.app._update_compute_progress()
+        self.assertNotIn("CFD", card.headline_var.get())
+        self.assertEqual(card.percent_var.get(), "")
+
+    def test_compute_card_falls_back_to_run_activity_without_gate(self):
+        import wt_gate_state
+        import wt_run_status
+        card = getattr(self.app, "wizard_compute_card", None)
+        self.app._wizard_running = True
+        self.app._wizard_started_at = time.time()
+        with patch.object(wt_gate_state, "load",
+                          return_value={"available": False}), \
+                patch.object(wt_run_status, "load_status",
+                             return_value={"activity": "正在写入 CFD 对象"}):
+            self.app._update_compute_progress()
+        self.assertIn("正在写入 CFD 对象", card.detail_var.get())
+
     def test_plain_summary_success_names_site_and_mup(self):
         self.app.project_work_dir = r"D:\项目\DEMO"
         self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
