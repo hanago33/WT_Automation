@@ -164,10 +164,12 @@ def remove_layer(layers: list, index: int) -> list:
 
 # ── 计算域与边界 ────────────────────────────────────────────────────────────
 def domain_bbox(summary: dict, epsg: int = 0) -> dict:
-    """MUP 计算域 → {center_x, center_y, outer_radius, bbox_wgs84|None, note}。
+    """MUP 计算域 → {center_x, center_y, outer_radius, center_wgs84, bbox_wgs84, note}。
 
     计算域外圆口径与建站一致：summary["domain_outer_radius"]（Router=1.2√2·R+2000 m）。
     外接正方形优先用 summary 的 NW/SE 角点（真实绘图框），缺角点时退回 中心±Router。
+    center_wgs84 是**中心点**的 WGS84 坐标；MUP 挂载候选过滤只用这个点
+    （见 `filter_library_rows` / `footprint_contains`），与 bbox/覆盖判定分开。
     投影不支持 / 坐标缺失 → bbox_wgs84=None（覆盖结论必须是 unknown，不能静默
     当成「已覆盖」或「场区外」）。
     """
@@ -178,10 +180,15 @@ def domain_bbox(summary: dict, epsg: int = 0) -> dict:
     se_x, se_y = _num(summary.get("domain_se_x")), _num(summary.get("domain_se_y"))
     out = {
         "center_x": center_x, "center_y": center_y,
-        "outer_radius": radius, "bbox_wgs84": None, "note": "",
+        "outer_radius": radius, "center_wgs84": None,
+        "bbox_wgs84": None, "note": "",
     }
-    if None in (center_x, center_y) or radius is None:
-        out["note"] = "缺少计算域中心/外圆半径（建站计算参数），无法判断覆盖"
+    if center_x is None or center_y is None:
+        out["note"] = "缺少计算域中心（建站计算参数），无法判断覆盖"
+        return out
+    out["center_wgs84"] = projected_point_to_wgs84(center_x, center_y, epsg)
+    if radius is None:
+        out["note"] = "缺少计算域外圆半径（建站计算参数），无法判断覆盖"
         return out
     if nw_x is not None and nw_y is not None and se_x is not None and se_y is not None:
         xs, ys = (nw_x, se_x), (nw_y, se_y)
@@ -195,6 +202,34 @@ def domain_bbox(summary: dict, epsg: int = 0) -> dict:
         return out
     out["bbox_wgs84"] = bounds
     return out
+
+
+def projected_point_to_wgs84(x: float, y: float,
+                             epsg: int) -> Optional[dict]:
+    """投影坐标点 → WGS84 经纬度；投影不支持/坐标越界返回 None。
+
+    MUP 的候选过滤把 `case.CenterX/CenterY` 直接转成一个 WGS84 点，
+    再判断该点是否被数据 footprint 包含；这里保持同一口径。
+    """
+    epsg = int(epsg or 0)
+    if epsg in (4326, 4490):
+        if -180.0 <= float(x) <= 180.0 and -90.0 <= float(y) <= 90.0:
+            return {"lon": float(x), "lat": float(y)}
+        return None
+    try:
+        import mup_terrain_import as mti
+    except Exception:  # noqa: BLE001 —— 纯逻辑模块被单独引用时保持可用
+        return None
+    params = mti.resolve_epsg_params(epsg)
+    if params is None:
+        return None
+    try:
+        lat, lon = mti.tm_inverse(float(x), float(y), params)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+        return None
+    return {"lon": float(lon), "lat": float(lat)}
 
 
 def projected_bbox_to_wgs84(min_x: float, min_y: float, max_x: float, max_y: float,
@@ -271,6 +306,108 @@ def bounds_area(bounds: Optional[dict]) -> float:
 def point_in_bounds(lon: float, lat: float, bounds: dict) -> bool:
     return (float(bounds["west"]) <= lon <= float(bounds["east"])
             and float(bounds["south"]) <= lat <= float(bounds["north"]))
+
+
+_POINT_EPS = 1e-12
+
+
+def _point_on_segment(px: float, py: float, ax: float, ay: float,
+                      bx: float, by: float) -> bool:
+    """点是否落在线段上（含端点）；经纬度单位，容差只防浮点噪声。"""
+    cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+    scale = max(1.0, abs(bx - ax), abs(by - ay))
+    if abs(cross) > _POINT_EPS * scale:
+        return False
+    return (min(ax, bx) - _POINT_EPS <= px <= max(ax, bx) + _POINT_EPS
+            and min(ay, by) - _POINT_EPS <= py <= max(ay, by) + _POINT_EPS)
+
+
+def _ring_relation(lon: float, lat: float, ring: list) -> int:
+    """环与点的关系：1=内部，0=外部，2=边界。"""
+    if not ring or len(ring) < 3:
+        return 0
+    inside = False
+    prev_x, prev_y = ring[-1]
+    for cur_x, cur_y in ring:
+        if _point_on_segment(lon, lat, prev_x, prev_y, cur_x, cur_y):
+            return 2
+        # 射线法：只统计跨越该纬度、且交点在点右侧的边。
+        if (cur_y > lat) != (prev_y > lat):
+            cross_x = cur_x + (lat - cur_y) * (prev_x - cur_x) / (prev_y - cur_y)
+            if lon < cross_x:
+                inside = not inside
+        prev_x, prev_y = cur_x, cur_y
+    return 1 if inside else 0
+
+
+def footprint_contains(footprint: Any, lon: float, lat: float) -> bool:
+    """WGS84 footprint（Polygon/MultiPolygon）是否**包含**该点。
+
+    footprint 结构由 `mup_environment_library.parse_wgs84_footprint` 产生：
+        [{"exterior": [(lon, lat), ...], "holes": [[(lon, lat), ...], ...]}, ...]
+    与 MUP 的 `NetTopologySuite.Geometries.Geometry.Contains(Point)` 对齐：
+    边界上的点不算包含（Contains 是边界排除的），洞内/洞边界也不算包含。
+    """
+    if not footprint:
+        return False
+    for polygon in footprint:
+        exterior = (polygon or {}).get("exterior") or []
+        if _ring_relation(lon, lat, exterior) != 1:
+            continue
+        if any(_ring_relation(lon, lat, hole) != 0
+               for hole in ((polygon or {}).get("holes") or [])):
+            continue
+        return True
+    return False
+
+
+def library_row_hit(center_wgs84: Optional[dict],
+                    footprint: Any) -> Optional[bool]:
+    """候选行是否命中 MUP「计算域中心点在 footprint 内」谓词。
+
+    None = 无法判定（缺中心点或缺 footprint）；调用方必须把 None 当未知，
+    不能静默当成场外/已命中。
+    """
+    if not center_wgs84 or not footprint:
+        return None
+    return footprint_contains(footprint, float(center_wgs84["lon"]),
+                              float(center_wgs84["lat"]))
+
+
+def _row_hit(row: dict) -> Optional[bool]:
+    if "hit" in row:
+        value = row.get("hit")
+        return value if isinstance(value, bool) else None
+    # 兼容只有覆盖 state 的旧行：covers/partial 视为命中，outside/unknown 不是。
+    state = row.get("state")
+    if state is None:
+        return None
+    return state in ("covers", "partial")
+
+
+def filter_library_rows(rows: Iterable[dict], text: Any = "",
+                        only_hit: bool = False,
+                        center_known: bool = True) -> list[dict]:
+    """左栏候选过滤：大小写不敏感子串 + MUP 中心点命中。
+
+    · text 只匹配 `row["label"]`（已包含覆盖标签/标题），空串=不过滤；
+    · only_hit=True 时只保留 `hit is True` 的行；footprint 缺失（hit=None）
+      按 MUP 行为隐藏——MUP `CaseFilter` 对 Footprint==null 返回 false；
+    · center_known=False（计算域中心/投影未知）时不启用空间过滤，保留全部
+      文本匹配行。这是相对 MUP 的安全偏差：MUP 此时会把整表清空，用户无法
+      从界面看出原因；这里显式保留并在 UI 计数里提示。
+    · 保持输入顺序；返回新列表，行对象仍是原 dict（UI 的 lib_visible 一一对应）。
+    """
+    needle = str(text if text is not None else "").strip().casefold()
+    visible: list[dict] = []
+    for row in rows or []:
+        label = str(row.get("label") or "")
+        if needle and needle not in label.casefold():
+            continue
+        if only_hit and center_known and _row_hit(row) is not True:
+            continue
+        visible.append(row)
+    return visible
 
 
 def coverage_ratio(target: Optional[dict], covers: Iterable[Optional[dict]],
