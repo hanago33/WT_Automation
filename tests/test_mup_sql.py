@@ -17,13 +17,16 @@ class TestProdDbConfig:
     """生产库名单配置与门禁（对应清单 A 部分）。"""
 
     def test_default_prod_dbs_when_unset(self, monkeypatch):
-        """1. MUP_PROD_DBS 未设置 → 默认 MUPLocalDb。"""
+        """1. MUP_PROD_DBS 未设置 → 默认 MUPLocalDb + MUPDB（内网主库）。"""
         monkeypatch.delenv("MUP_PROD_DBS", raising=False)
-        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
+        assert mup_sql.prod_db_names() == {"MUPLocalDb", "MUPDB"}
         assert mup_sql.is_prod_db("MUPLocalDb")
         assert mup_sql.is_prod_db("muplocaldb")
         assert mup_sql.is_prod_db("  MUPLocalDb  ")
+        assert mup_sql.is_prod_db("MUPDB")
+        assert mup_sql.is_prod_db(" mupdb ")
         assert not mup_sql.is_prod_db("MUPLocalDb_verify")
+        assert not mup_sql.is_prod_db("MUPDB_intranet_verify")
         assert not mup_sql.is_prod_db("OtherDb")
         assert not mup_sql.is_prod_db("")
         assert not mup_sql.is_prod_db(None)
@@ -66,14 +69,14 @@ class TestProdDbConfig:
 
         # 3. 环境变量为空或未设置时只有默认值
         monkeypatch.setenv("MUP_PROD_DBS", "")
-        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
+        assert mup_sql.prod_db_names() == {"MUPLocalDb", "MUPDB"}
         monkeypatch.delenv("MUP_PROD_DBS", raising=False)
-        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
+        assert mup_sql.prod_db_names() == {"MUPLocalDb", "MUPDB"}
 
     def test_whitespace_only_falls_back_to_default(self, monkeypatch):
         """MUP_PROD_DBS 为全空白或连续分号时回退默认。"""
         monkeypatch.setenv("MUP_PROD_DBS", "   ; ; ")
-        assert mup_sql.prod_db_names() == {"MUPLocalDb"}
+        assert mup_sql.prod_db_names() == {"MUPLocalDb", "MUPDB"}
 
     def test_call_time_resolution_after_import(self, monkeypatch):
         """3. 导入后再改环境变量也生效（证明调用期解析，不被导入期固化）。"""

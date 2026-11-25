@@ -44,6 +44,7 @@ from typing import Any, Iterable
 from urllib.parse import urlparse
 
 import mup_paths
+from mup_sql import DEFAULT_PROD_DBS
 
 __all__ = [
     "ProfileError",
@@ -76,10 +77,8 @@ APP_NAME = "WT_Automation"
 OVERRIDE_ENV = "WT_MUP_PROFILES"
 STORE_VERSION = 1
 
-# 生产库默认名单：本机 LocalDB 与内网主库都覆盖。副本库必须以
-# _verify / _test / _sandbox 结尾（各写者自己的白名单），所以把主库名
-# 显式列进来不会误伤副本库；反过来，未列名的远端生产库应由用户在配置里补。
-DEFAULT_PROD_DBS = ("MUPLocalDb", "MUPDB")
+# 生产库默认名单的 owner 是 mup_sql（唯一一份，见其 DEFAULT_PROD_DBS）；
+# 本模块 re-export 同一常量供配置默认值 / prodDbNames / is_prod_database 复用。
 
 _SUPPORTED_ACCESS = {"local", "sqlserver"}
 _SECRET_KEY_HINTS = ("password", "secret", "token", "credential", "connectionstring")

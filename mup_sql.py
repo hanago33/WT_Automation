@@ -34,7 +34,11 @@ __all__ = [
 
 DEFAULT_SQLCMD = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
 DEFAULT_SERVER = r"(localdb)\Meteodyn"
-DEFAULT_PROD_DBS = ("MUPLocalDb",)
+# 生产库默认名单的**唯一 owner**（mup_profiles 直接复用本常量，不再各写一份）：
+# 本机 LocalDB 与内网主库都覆盖。副本库必须以 _verify / _test / _sandbox 结尾
+# （各写者自己的白名单），所以把主库名显式列进来不会误伤副本库；未列名的远端
+# 生产库应由用户在连接配置的 prodDbNames 里补。
+DEFAULT_PROD_DBS = ("MUPLocalDb", "MUPDB")
 DEFAULT_DB_NAME = "MUPLocalDb"
 
 SQL_BACKEND_SQLCMD = "sqlcmd"

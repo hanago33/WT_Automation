@@ -1158,14 +1158,19 @@ def _register_db_allowed(db, allow_prod=False):
         return False
     try:
         import mup_weather_import as mw
-        import mup_sql
-        if mup_sql.is_prod_db(name):
-            return bool(allow_prod)
-        return bool(mw.apply_ok(name))
-    except Exception:  # noqa: BLE001 —— 读不到就按同一口径自己判
-        if name == "muplocaldb":   # DEFAULT_PROD_DBS 的默认项
-            return bool(allow_prod)
-        return name.endswith(("_verify", "_test", "_sandbox"))
+        prod = bool(mw.is_prod_db(name))
+        copy_ok = bool(mw.apply_ok(name))
+    except Exception:  # noqa: BLE001 —— 写者模块读不到就按同一口径自己判
+        try:
+            import mup_sql
+            prod = name in {str(item).strip().lower()
+                            for item in mup_sql.prod_db_names()}
+        except Exception:  # noqa: BLE001 —— 生产名单也不可用：不把任何库认成主库
+            prod = False
+        copy_ok = name.endswith(("_verify", "_test", "_sandbox"))
+    if prod:
+        return bool(allow_prod)
+    return copy_ok
 
 
 def _register_vault_files(rows, db, vault_root, epsg, runner=None, name=None,
@@ -8220,8 +8225,16 @@ class LauncherApp:
         self._wizard_launch_chain(db)
 
     def _wizard_launch_chain(self, db, allow_prod=False, vault_on_existing=""):
+        requested = bool(allow_prod)          # 用户是否勾选「允许写入主库」
         prod_target = self._wizard_db_is_prod(db)
-        allow_prod = bool(allow_prod and prod_target)
+        refusal = self._wizard_prod_grant_refusal(db, requested)
+        if refusal:
+            # 勾选了授权但目标不是主库：明确拒绝，不再静默降级让写者报
+            # 误导性的「目标库不在允许列表」。
+            self._wizard_set_busy(False)
+            self._datalayer_dlg("showerror", "全链构建", refusal)
+            return
+        allow_prod = bool(requested and prod_target)
         apply = not bool(self.wizard_dry_run_var.get())
         if allow_prod and apply and \
                 getattr(self, "_wizard_prod_confirmed_for", "") != db:
@@ -13307,6 +13320,27 @@ class LauncherApp:
     def _wizard_db_is_prod(cls, db):
         """主库判定（界面检查/启动/链执行共用同一个口径）。"""
         return bool(cls._wizard_db_identity(db)[0])
+
+    @classmethod
+    def _wizard_prod_grant_refusal(cls, db, requested):
+        """勾选「允许写入主库」时的启动前判定：返回拒绝文案，None=可继续。
+
+        勾选授权但目标既不是主库、也不是副本库后缀时，旧实现把 allow_prod 静默降成
+        False，最后由写者报一个误导性的「目标库不在允许列表」。这里提前拒绝并说清
+        两条出路（把库名加进连接配置的 prodDbNames，或改用副本库），不启动任何步骤。
+        """
+        text = str(db or "").strip()
+        if not requested:
+            return None
+        if cls._wizard_db_is_prod(text):
+            return None
+        if text.lower().endswith(tuple(str(item).lower()
+                                      for item in cls.COPY_DB_SUFFIXES)):
+            return None
+        shown = text or "（空库名）"
+        return ("目标库 {} 未被识别为主库，无法按主库授权写入；请在连接配置的生产库"
+                "名单（prodDbNames）里加入 {}，或改用 _verify/_test/_sandbox 副本库。"
+                "本次没有写任何东西。".format(shown, shown))
 
     @classmethod
     def _copy_db_copy_source(cls):
