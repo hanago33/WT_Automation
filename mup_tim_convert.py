@@ -45,6 +45,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_text_decode as mtd
+
 __all__ = [
     "ConvertError",
     "DATASENS_WIND_SPEED",
@@ -184,11 +186,27 @@ class XmlSettings:
 
 
 def parse_config_xml(path: Path) -> XmlSettings:
-    """解析按塔配置 XML（schema 见 C1832配置信息.xml，2026-11-05 报告 §3 Q4）。"""
+    """解析按塔配置 XML（schema 见 C1832配置信息.xml，2026-11-05 报告 §3 Q4）。
+
+    先按 XML 声明解析（声明是 XML 的权威口径）；声明缺失或与实际字节不符
+    （中文 Windows 下的 GBK 配置）时，按项目文本编码识别口径解码后去掉声明
+    再解析——否则同一个项目里「tim 是 GBK、XML 也是 GBK」会在 XML 这一步失败。
+    """
     try:
-        root = ET.parse(str(path)).getroot()
+        root = ET.fromstring(path.read_bytes())
     except ET.ParseError as exc:
-        raise ConvertError("配置 XML 解析失败: %s" % exc, path=str(path)) from exc
+        try:
+            text = mtd.read_text_auto(path)[0]
+        except mtd.TextDecodeError as decode_exc:
+            raise ConvertError("配置 XML 解析失败: %s；%s" % (exc, decode_exc.message),
+                               path=str(path)) from decode_exc
+        # ElementTree 不接受带 encoding 声明的 str；声明已由上面的解码替换
+        text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text, count=1, flags=re.IGNORECASE)
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError as retry_exc:
+            raise ConvertError("配置 XML 解析失败: %s" % retry_exc,
+                               path=str(path)) from retry_exc
 
     def _text(tag: str) -> Optional[str]:
         node = root.find(tag)
@@ -241,6 +259,7 @@ def parse_config_xml(path: Path) -> XmlSettings:
 @dataclass
 class SourceLayout:
     encoding: str
+    text: str                        # 已解码正文（只读一次，convert 复用，避免二次解码漂移）
     separator: str
     header_idx: int                  # 0-based
     first_data_idx: int              # 0-based
@@ -274,19 +293,18 @@ _HEIGHT_TOKEN_RE = re.compile(r"(?i)(?<![\d.])(\d+(?:\.\d+)?)\s*m(?![a-z])")
 _PLAIN_DECIMAL_RE = re.compile(r"^-?\d+(\.\d+)?$")
 
 
-def _decode_input(path: Path, encoding: Optional[str]) -> str:
-    raw = path.read_bytes()
-    if raw.startswith(b"\xef\xbb\xbf"):
-        raw = raw[3:]
-        if encoding in (None, "ascii"):
-            encoding = "utf-8"
-    chosen = encoding or "utf-8"
+def _decode_input(path: Path, encoding: Optional[str]) -> tuple[str, str, Optional[str]]:
+    """读取输入文本，返回 (text, 实际编码, 提示)；识别口径统一归 mup_text_decode。
+
+    显式 encoding 仍是权威口径（失败即报错，不回退）；未指定时 BOM → 严格
+    UTF-8 → 严格 GB18030，按 GB18030 解码会返回提示，调用方写入报告 warnings。
+    """
     try:
-        return raw.decode(chosen)
-    except (UnicodeDecodeError, LookupError) as exc:
+        return mtd.read_text_auto(path, encoding)
+    except mtd.TextDecodeError as exc:
         raise ConvertError(
-            "输入无法按 %s 解码: %s；请用 --encoding 显式指定（如 utf-8 / gb18030）"
-            % (chosen, exc), path=str(path)) from exc
+            "%s；可用 --encoding 显式指定（如 utf-8 / gb18030）" % exc.message,
+            path=str(path)) from exc
 
 
 def _detect_separator(header_line: str) -> str:
@@ -552,13 +570,37 @@ def _dotnet_dateformat_to_strptime(fmt: str) -> str:
 
 def _layout(path: Path, config_xml: Optional[Path], encoding: Optional[str],
             date_format: Optional[str]) -> SourceLayout:
-    text = _decode_input(path, encoding)
-    lines = text.splitlines()
     warnings: list[str] = []
+    settings = parse_config_xml(config_xml) if config_xml is not None else None
+    xml_encoding = settings.encoding if settings is not None else None
+
+    if encoding:
+        # 显式 --encoding 权威：失败即报错，不回退。
+        text, decoded_encoding, _ = _decode_input(path, encoding)
+    elif xml_encoding:
+        try:
+            text, decoded_encoding, _ = _decode_input(path, xml_encoding)
+        except ConvertError:
+            # 生成的按塔 XML 把 SelectedEncoding 固定成模板值（US-ASCII），中文
+            # Windows 导出的 GBK 文本会被它拒绝。此时按文件实际字节识别（BOM →
+            # UTF-8 → GB18030），并把「XML 声明与文件不符」写进 warnings，不静默。
+            text, decoded_encoding, auto_warning = _decode_input(path, None)
+            warnings.append(
+                "源文件无法按 XML SelectedEncoding=%s 解码，已按实际编码 %s 读取；"
+                "请核对该塔配置 XML 是否与 tim 导出口径一致"
+                % (xml_encoding, decoded_encoding))
+            if auto_warning:
+                warnings.append(auto_warning)
+    else:
+        text, decoded_encoding, auto_warning = _decode_input(path, None)
+        if auto_warning:
+            warnings.append(auto_warning)
+    lines = text.splitlines()
 
     if config_xml is not None:
-        settings = parse_config_xml(config_xml)
-        enc = encoding or settings.encoding or "utf-8"
+        # 编码口径已在上面的解码阶段定稿（显式 > XML 声明 > 自动识别）；
+        # layout.encoding 只记录**实际**使用的编码，供第二遍解码复用。
+        enc = encoding or decoded_encoding
         if enc.lower().replace("-", "") == "usascii":
             enc = "ascii"
         if encoding and settings.encoding and \
@@ -580,7 +622,7 @@ def _layout(path: Path, config_xml: Optional[Path], encoding: Optional[str],
         fmt = date_format or (
             _dotnet_dateformat_to_strptime(settings.date_time_format)
             if settings.date_time_format else "")
-        layout = SourceLayout(enc, sep, header_idx, first_data_idx, headers,
+        layout = SourceLayout(enc, text, sep, header_idx, first_data_idx, headers,
                               date_col, columns, fmt or "", warnings)
         if not fmt:
             # XML 没给格式时退回内建候选识别（与无 XML 同口径）
@@ -590,7 +632,7 @@ def _layout(path: Path, config_xml: Optional[Path], encoding: Optional[str],
         return layout
 
     # 无 XML：自动识别
-    enc = encoding or "utf-8"
+    enc = encoding or decoded_encoding
     header_idx, header_line = _find_header(lines)
     sep = _detect_separator(header_line)
     headers = [f.strip() for f in header_line.split(sep)]
@@ -598,7 +640,7 @@ def _layout(path: Path, config_xml: Optional[Path], encoding: Optional[str],
     warnings.extend(auto_warnings)
     data_rows = [[f.strip() for f in ln.split(sep)] for ln in lines[header_idx + 1:] if ln.strip()]
     fmt = _choose_date_format(data_rows, date_col, date_format)
-    return SourceLayout(enc, sep, header_idx, header_idx + 1, headers,
+    return SourceLayout(enc, text, sep, header_idx, header_idx + 1, headers,
                         date_col, columns, fmt, warnings)
 
 
@@ -625,7 +667,7 @@ def convert(input_path, output_path, config_xml=None, encoding=None,
     layout = _layout(input_path, Path(config_xml) if config_xml else None,
                      encoding, date_format)
 
-    text_lines = _decode_input(input_path, layout.encoding).splitlines()
+    text_lines = layout.text.splitlines()
     sep = layout.separator
     groups: dict[float, list[tuple[int, list[tuple[int, str]]]]] = {}
     group_sens: dict[float, list[tuple[int, str]]] = {}
@@ -774,7 +816,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output", help="输出 .tim（单高度组）")
     p.add_argument("--out-dir", help="输出目录（多高度组时每组一个 <stem>_h<height>.tim）")
     p.add_argument("--height", type=float, help="只转换指定高度的组（写 --output）")
-    p.add_argument("--encoding", help="输入编码（默认 utf-8 / XML SelectedEncoding）")
+    p.add_argument("--encoding",
+                   help="输入编码（缺省按 BOM / UTF-8 / GB18030 自动识别；"
+                        "显式值优先于 XML SelectedEncoding，失败不回退）")
     p.add_argument("--date-format", help="日期格式（strptime 句法；默认自动识别）")
     p.add_argument("--missing", default="fail", choices=["fail", "skip-record"],
                    help="缺测策略：fail（默认，报错） / skip-record（整行丢弃并计数）")

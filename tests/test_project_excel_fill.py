@@ -1425,5 +1425,40 @@ class TestLauncherHelpers(unittest.TestCase):
             self.assertIn("exit={}".format(code), self.app._excel_chain_status_text(code))
 
 
+class TestTimSectorEncoding(unittest.TestCase):
+    """参考塔 tim 是 GBK 时，中文「风向」列名也能识别。
+
+    旧实现 `errors="replace"` 把 GBK 字节改成 U+FFFD，_DIR_CHANNEL_HINTS 里的
+    中文线索永远匹配不到 → 扇区解析返回 None（CFD 步随后 fail-closed）。
+    """
+
+    def _write(self, tmp, encoding):
+        lines = ["Created by Windographer"] + [""] * 11 + [
+            "Date/Time\tCh2_Anem_100.00m_SE_Avg_m/s [m/s]\t"
+            "Ch3_风向_100.00m_Avg [Deg]\t",
+            "2023/04/02 00:00\t3.9\t0.0\t",
+            "2023/04/02 00:10\t4.0\t30.0\t",
+            "2023/04/02 00:20\t4.1\t200.0\t",
+        ]
+        path = os.path.join(tmp, "mast-tim.txt")
+        with open(path, "wb") as fh:
+            fh.write(("\n".join(lines) + "\n").encode(encoding))
+        return path
+
+    def test_gbk_chinese_direction_header_is_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, "gb18030")
+            sectors = fill.tim_sector_directions(path)
+        self.assertIsNotNone(sectors)
+        self.assertEqual(len(sectors), 3)
+
+    def test_utf8_direction_header_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, "utf-8")
+            sectors = fill.tim_sector_directions(path)
+        self.assertIsNotNone(sectors)
+        self.assertEqual(len(sectors), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

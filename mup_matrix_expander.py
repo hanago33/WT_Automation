@@ -36,6 +36,8 @@ from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from typing import Iterable, Sequence
 
+import mup_text_decode as mtd
+
 __all__ = [
     "DIRECTIONS",
     "SPEED_BINS",
@@ -325,20 +327,14 @@ def _write_text(path: Path, text: str) -> None:
 
 
 def _read_text(path: Path) -> str:
-    """Read a MUP text export, tolerating UTF-8 BOM and legacy CJK ANSI."""
+    """Read a MUP text export; 编码口径统一归 mup_text_decode（BOM/UTF-8/GB18030）。"""
 
     try:
-        data = path.read_bytes()
+        return mtd.read_text_auto(path)[0]
     except OSError as exc:
         raise MatrixExpandError(f"cannot read {path}: {exc}") from exc
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return data.decode("utf-16")
-    for encoding in ("utf-8-sig", "gb18030"):
-        try:
-            return data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    raise MatrixExpandError(f"{path}: text is neither UTF-8 nor GB18030")
+    except mtd.TextDecodeError as exc:
+        raise MatrixExpandError(f"{path}: {exc.message}") from exc
 
 
 def parse_wri(path: str | Path) -> WriFile:

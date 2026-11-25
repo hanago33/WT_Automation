@@ -596,5 +596,38 @@ class WtgThrustDetectionTests(unittest.TestCase):
         self.assertFalse(P._wtg_has_thrust(""))
 
 
+class LegacyEncodingToleranceTests(unittest.TestCase):
+    """项目文本可能是中文 Windows 的 GBK：按实际编码读取，不能静默吞字。
+
+    旧实现统一 `encoding="utf-8", errors="ignore"`：GBK 中文被吞成空/半截，
+    既不报错也读不对（例如 .wtg 的 Description、CFT 信息里的中文）。
+    """
+
+    def test_cft_info_gbk_is_decoded(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        path = os.path.join(tmp, "CFT信息.txt")
+        with open(path, "wb") as f:
+            f.write("# 测风塔坐标\r\nC1831 129.7 46.3 101 125\r\n".encode("gb18030"))
+        entries = P._parse_cft_info_file(path)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["mastName"], "C1831")
+        self.assertEqual(entries[0]["hubHeight"], "125")
+
+    def test_wtg_meta_gbk_description_is_decoded(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        path = os.path.join(tmp, "a.wtg")
+        with open(path, "wb") as f:
+            f.write(('<?xml version="1.0"?>\n'
+                     '<WindTurbineGenerator Description="华润Ⅰ类" '
+                     'ManufacturerName="某厂商" RotorDiameter="220" />\n')
+                    .encode("gb18030"))
+        meta = P._parse_wtg_meta(path)
+        self.assertEqual(meta.get("description"), "华润Ⅰ类")
+        self.assertEqual(meta.get("manufacturer"), "某厂商")
+        self.assertEqual(meta.get("rotorDiameter"), "220")
+
+
 if __name__ == "__main__":
     unittest.main()

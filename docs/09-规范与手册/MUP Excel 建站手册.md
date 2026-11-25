@@ -598,6 +598,13 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 `tools/verify_weather_ti_db.py`（合成夹具，TI→200、TISD→137）与
 `tools/verify_weather_real_db.py`（C1831 真实材料：单高度 Excel 链 + 双高度路由）。
 
+> **源文件编码自动识别（2026-11-25）**：`mast-txt`、TI/TISD 表等用户文本统一按
+> BOM → UTF-8 → GB18030 识别（唯一 owner `mup_text_decode`）。中文 Windows 导出的
+> GBK 文件不再报 `'utf-8' codec can't decode byte 0xb0`，也不会被 `errors="ignore"`
+> 静默吞字。转换回执写明实际编码；按塔 XML 的 `SelectedEncoding` 与文件实际编码不符时
+> （模板固定写 US-ASCII）按实际编码读取并给出提示。`encoding` 列只在需要钉死口径时填：
+> 显式值权威，不回退，失败即报错。
+
 > **`config-xml` 按塔自动注入（2026-11-15 补齐）**：`mup_project_excel_fill` 会为每个
 > mast-txt 行填该塔自己的 `<塔>配置信息.xml`（解析器 `_find_mast_config_xml` 按塔定位，
 > 禁止串用他塔配置）。某塔有 mast-txt 却没有配置 XML 时**不会静默留空**，而是告警说明

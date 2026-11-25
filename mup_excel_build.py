@@ -348,7 +348,8 @@ WEATHER_COLUMNS = {
     "config-xml": _col("path", note="mast-txt 的按塔配置 XML（高度权威口径；仅 mast-txt 行有效）"),
     "missing": _col("enum", choices=("fail", "skip-record"),
                     note="mast-txt 缺测策略（默认 fail；仅 mast-txt 行有效）"),
-    "encoding": _col("str", note="mast-txt 源文件编码（如 utf-8 / gb18030；仅 mast-txt 行有效）"),
+    "encoding": _col("str", note="mast-txt 源文件编码（如 utf-8 / gb18030；留空=BOM/UTF-8/"
+                                 "GB18030 自动识别；仅 mast-txt 行有效）"),
     "date-format": _col("str", note="mast-txt 日期格式（strptime 句法；缺省自动识别；仅 mast-txt 行有效）"),
     "extra-heights": _col("heights", note="额外测量高度（分号/逗号分隔，如 100;120）；"
                                           "主高度仍填 height，多高度时序必须配合 mast-txt"),
@@ -2889,6 +2890,21 @@ def _verify_entry_payload(result: dict) -> dict:
     return payload
 
 
+def _writer_call_warnings(data: dict) -> list:
+    """写者 data 里「成功路径上也该让用户看见」的提示。
+
+    目前唯一来源是 weather 的 mast-txt 转换报告：自动按 GB18030 识别、
+    XML SelectedEncoding 与文件实际编码不符等。这些不改变成败，但丢了用户就
+    不知道「这个源文件不是 UTF-8，是按 GBK 读的」。
+    """
+    if not isinstance(data, dict):
+        return []
+    conv = data.get("mast_txt_conversion")
+    if not isinstance(conv, dict):
+        return []
+    return [str(w).strip() for w in (conv.get("warnings") or []) if str(w).strip()]
+
+
 def _looks_dependency_shaped(result: dict) -> bool:
     """接口失败是否「前置对象不在」形状（PRECONDITION=7 或报文指名不存在/找不到）。
 
@@ -5226,6 +5242,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     # 写后校验是“写成功但落库形状不对”的唯一证据：成功的 verify 明细
                     # 与失败的 checks 都进 manifest，避免只剩一句“校验未通过”。
                     entry.update(_verify_entry_payload(result))
+                    call_warnings = _writer_call_warnings(result_data)
+                    if call_warnings:
+                        entry["warnings"] = call_warnings
+                        warnings.extend(
+                            "第 {} 次调用（{}）：{}".format(call_index, sheet, w)
+                            for w in call_warnings)
                     # P1-1/P2-1：写者 verify 失败会自己执行 DB 回滚，结果在
                     # data.db_rollback（兼容字段 auto_rollback）。这里原样保留——
                     # 既让链级回滚知道「SQL 已经跑过、别再来一次」，也不再把它丢成

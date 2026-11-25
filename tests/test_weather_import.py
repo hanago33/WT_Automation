@@ -40,6 +40,16 @@ class TestWeatherImportUnit(unittest.TestCase):
             self.assertEqual(rows[1], ("1", "22.5", "0.1"))
             self.assertEqual(rows[16], ("2", "0", "0.2"))
 
+    def test_parse_stat_table_accepts_gbk_source(self):
+        # 中文 Windows 导出的 TI/TISD 表可能是 GBK；旧实现严格按 UTF-8-sig 读会抛错
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "TI.txt"
+            p.write_bytes(("湍流强度表\n2\n1 " + " ".join(["0.1"] * 16)
+                           + "\n2 " + " ".join(["0.2"] * 16) + "\n").encode("gb18030"))
+            rows = w._parse_stat_table(p)
+            self.assertEqual(len(rows), 32)
+            self.assertEqual(rows[0], ("1", "0", "0.1"))
+
     def test_sql_literal_escapes_quotes(self):
         self.assertEqual(w._sql_literal("a'b"), "N'a''b'")
         self.assertEqual(w._sql_literal(None), "NULL")

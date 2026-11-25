@@ -96,6 +96,7 @@ from typing import Any, Optional
 
 import mup_environment_library as mel
 import mup_file_journal
+import mup_text_decode as mtd
 import mup_vault_write as mvw
 import mup_weather_import as mw  # 错误代数 / sqlcmd 通道 / 库名闸门（与 terrain/turbine 同款复用）
 
@@ -301,8 +302,8 @@ def _ini_lines(path: Path) -> list[tuple[str, str]]:
     if not path or not path.is_file():
         return out
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text = mtd.read_text_auto(path)[0]
+    except (OSError, mtd.TextDecodeError):
         return []
     for raw in text.splitlines():
         line = raw.strip()

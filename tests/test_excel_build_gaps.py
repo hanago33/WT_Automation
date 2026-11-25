@@ -1469,6 +1469,47 @@ class TestVerifyEntryPayload(unittest.TestCase):
         self.assertEqual(eb._verify_entry_payload({"ok": True, "data": {}}), {})
 
 
+class TestWriterCallWarnings(unittest.TestCase):
+    """weather 的 mast-txt 转换提示要进链级 warnings 与调用条目（成功路径也不静默）。"""
+
+    def test_extracts_and_filters_conversion_warnings(self):
+        self.assertEqual(
+            eb._writer_call_warnings({"mast_txt_conversion": {
+                "warnings": ["不是 UTF-8", "  ", "按 gb18030 解码"]}}),
+            ["不是 UTF-8", "按 gb18030 解码"])
+        self.assertEqual(eb._writer_call_warnings({}), [])
+        self.assertEqual(eb._writer_call_warnings(None), [])
+
+    def test_chain_report_surfaces_weather_conversion_warning(self):
+        calls = []
+        base = _rollback_runner(calls)
+
+        def runner(script, command, work_dir):
+            result = base(script, command, work_dir)
+            if script == "mup_weather_import.py":
+                result = dict(result)
+                result["data"] = {"mast_txt_conversion": {
+                    "warnings": ["文件不是 UTF-8，已按 gb18030 解码"]}}
+            return result
+
+        mapping_row = dict(zip(HEADERS["mapping"],
+                               ["样例站", 1.0, 2.0, 3.0, 4.0, None, None, None, None,
+                                125.0, 100.0, "Map1", None, None, None, None]))
+        path = _write_book({"project": [SAMPLE_PROJECT], "site": [SAMPLE_SITE],
+                            "terrain": [SAMPLE_TERRAIN], "weather": [SAMPLE_WEATHER],
+                            "element": [list(SAMPLE_ELEMENT_MAST)],
+                            "mapping": [list(mapping_row.values())]})
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=False,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              query_rows=_rows_by_marker({"dbo.Configurations": 0}),
+                              runner=runner)
+        self.assertTrue(report["ok"], report["stopped"])
+        hits = [w for w in report["warnings"] if "gb18030" in w]
+        self.assertTrue(hits, report["warnings"])
+        weather_step = next(s for s in report["steps"] if s["sheet"] == "weather")
+        self.assertTrue(weather_step["calls"][0]["warnings"])
+
+
 class TestVaultPreflight(unittest.TestCase):
     """运行前 vault 预检：命中即停链（不调任何接口），policy 由调用方决定后重跑。"""
 

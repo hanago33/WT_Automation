@@ -111,6 +111,28 @@ class TestValueFormatting(unittest.TestCase):
         self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
         self.assertEqual(recs[0][1], [(44, "3.99"), (92, "122.6")])
 
+    def test_auto_detects_gb18030_without_explicit_encoding(self):
+        # 用户 dry-run 报错场景：中文 Windows 导出的 GBK 文本，未给 --encoding
+        header = "Date/Time\t风速_50m_Avg\t风向_50m_Avg\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "gbk.txt", _txt(["2023/04/02 00:00\t3.991\t122.6"], header),
+                         encoding="gb18030")
+            rep = tc.convert(src, None, dry_run=True)
+        self.assertEqual(rep["encoding"], "gb18030")
+        self.assertTrue(any("gb18030" in w for w in rep["warnings"]), rep["warnings"])
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
+
+    def test_explicit_utf8_still_rejects_gb18030_input(self):
+        # 显式编码是权威口径：不能悄悄回退，否则用户指定的口径被无视
+        header = "Date/Time\t风速_50m_Avg\t风向_50m_Avg\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "gbk.txt", _txt(["2023/04/02 00:00\t3.991\t122.6"], header),
+                         encoding="gb18030")
+            with self.assertRaises(tc.ConvertError) as ctx:
+                tc.convert(src, Path(tmp) / "a.tim", encoding="utf-8", dry_run=True)
+        self.assertIn("utf-8", ctx.exception.message)
+        self.assertIn("gb18030", ctx.exception.message)
+
 
 def _write(tmp, name, text, encoding="ascii"):
     p = Path(tmp) / name
@@ -246,6 +268,45 @@ class TestXmlMapping(unittest.TestCase):
         self.assertEqual(by_sens[104]["height"], 50.0)    # 未知码透传
         self.assertEqual(recs[0][1], [(44, "1.23"), (92, "45.6"), (104, "0.2")])
         self.assertEqual(rep["date_format"], "%Y/%m/%d %H:%M")
+
+    def test_gbk_config_xml_without_declaration_is_decoded(self):
+        # 按塔 XML 也可能是 GBK（中文列名）：声明缺失时不能直接判「配置 XML 解析失败」
+        xml_text = """<XMLSettings>
+  <Separator>4</Separator> <HeaderLineNumber>3</HeaderLineNumber> <FirstDataLineNumber>4</FirstDataLineNumber>
+  <SelectedEncoding>GBK</SelectedEncoding> <DoesDateAndTimeShareColumn>true</DoesDateAndTimeShareColumn>
+  <DefaultHeight>50</DefaultHeight> <DateTimeFormat>yyyy/MM/dd HH:mm</DateTimeFormat>
+  <Columns>
+    <ColumnsSettings><Header>Date/Time</Header><DataSens>107</DataSens><Height /></ColumnsSettings>
+    <ColumnsSettings><Header>风速_50m</Header><DataSens>44</DataSens><Height>50</Height></ColumnsSettings>
+    <ColumnsSettings><Header>风向_50m</Header><DataSens>92</DataSens><Height /></ColumnsSettings>
+  </Columns>
+</XMLSettings>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "g.txt",
+                         "Created\r\n\r\nDate/Time\t风速_50m\t风向_50m\t\r\n"
+                         "2023/04/02 00:00\t1.234\t45.6\t\r\n",
+                         encoding="gb18030")
+            xml = Path(tmp) / "g.xml"
+            xml.write_bytes(xml_text.encode("gb18030"))
+            rep = tc.convert(src, Path(tmp) / "g.tim", config_xml=xml)
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
+        self.assertEqual(rep["encoding"], "GBK")
+
+    def test_xml_us_ascii_falls_back_to_actual_encoding(self):
+        # 生成的按塔 XML 固定 SelectedEncoding=US-ASCII；GBK 文本（含中文元信息行）
+        # 不能被这个模板值卡死：按文件实际编码读取，并在 warnings 写明 XML 声明不符。
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "g.txt",
+                         "创建：Windographer 导出\r\n\r\n"
+                         "Date/Time\tSpd [m/s]\tDir [Deg]\tSig []\t\r\n"
+                         "2023/04/02 00:00\t1.234\t45.6\t0.2\t\r\n",
+                         encoding="gb18030")
+            xml = _write(tmp, "x.xml", self.XML, "utf-8")
+            rep = tc.convert(src, None, config_xml=xml, dry_run=True)
+        self.assertEqual(rep["encoding"], "gb18030")
+        self.assertTrue(any("SelectedEncoding" in w for w in rep["warnings"]),
+                        rep["warnings"])
+        self.assertEqual(rep["columns"][0]["data_sens"], 44)
 
     def test_unknown_separator_code_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

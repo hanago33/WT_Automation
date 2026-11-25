@@ -29,6 +29,7 @@ from typing import Any, Optional
 
 import mup_excel_build as eb
 import mup_terrain_import as terrain_io
+import mup_text_decode as mtd
 import wt_project_workdir_parser as wp
 
 ROOT = Path(__file__).resolve().parent
@@ -125,9 +126,8 @@ def _tim_measure_height(path: Any) -> Optional[float]:
     if not text or not os.path.isfile(text):
         return None
     try:
-        with open(text, "r", encoding="utf-8", errors="ignore") as handle:
-            head = handle.read(65536)
-    except OSError:
+        head = mtd.read_text_auto(text, max_bytes=65536)[0]
+    except (OSError, mtd.TextDecodeError):
         return None
     if not head:
         return None
@@ -167,14 +167,11 @@ def _tim_sector_directions(path: Any) -> Optional[list]:
     text = _text(path)
     if not text or not os.path.isfile(text):
         return None
+    # 编码识别统一归 mup_text_decode：中文列名（如「风向」）在 GBK 源里此前会被
+    # errors="replace" 改成 U+FFFD，_DIR_CHANNEL_HINTS 永远匹配不到。
     try:
-        with open(text, "r", encoding="utf-8-sig", errors="replace") as handle:
-            lines = []
-            for index, line in enumerate(handle):
-                lines.append(line.rstrip("\r\n"))
-                if index >= _HEADER_LINE:
-                    break
-    except OSError:
+        lines = mtd.read_text_auto(text)[0].splitlines()
+    except (OSError, mtd.TextDecodeError):
         return None
     if len(lines) < _HEADER_LINE:
         return None
@@ -189,23 +186,19 @@ def _tim_sector_directions(path: Any) -> Optional[list]:
         return None
 
     counts = [0] * _SECTOR_COUNT
-    try:
-        with open(text, "r", encoding="utf-8-sig", errors="replace") as handle:
-            for index, line in enumerate(handle):
-                if index < _HEADER_LINE:
-                    continue
-                parts = line.rstrip("\r\n").split("\t")
-                if len(parts) <= dir_index:
-                    continue
-                try:
-                    degree = float(parts[dir_index])
-                except ValueError:
-                    continue
-                if not (0.0 <= degree <= 360.0):
-                    continue
-                counts[int(degree % 360.0 // 22.5)] += 1
-    except OSError:
-        return None
+    for index, line in enumerate(lines):
+        if index < _HEADER_LINE:
+            continue
+        parts = line.split("\t")
+        if len(parts) <= dir_index:
+            continue
+        try:
+            degree = float(parts[dir_index])
+        except ValueError:
+            continue
+        if not (0.0 <= degree <= 360.0):
+            continue
+        counts[int(degree % 360.0 // 22.5)] += 1
     step = 360.0 / _SECTOR_COUNT
     return [int(math.floor(index * step + step + 1e-6))
             for index, count in enumerate(counts) if count > 0]

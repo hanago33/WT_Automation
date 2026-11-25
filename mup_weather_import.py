@@ -50,6 +50,7 @@ from typing import Any, Iterable, Optional
 from mup_freq_offline import FreqOfflineError, compute_frequency, serialize_offline_frequency
 import mup_file_journal
 import mup_sql
+import mup_text_decode as mtd
 import mup_vault_write as mvw
 from mup_tim_convert import (
     ConvertError,
@@ -711,7 +712,11 @@ def _parse_kv(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path.is_file():
         return out
-    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+    try:
+        text = mtd.read_text_auto(path)[0]
+    except mtd.TextDecodeError:
+        return out
+    for line in text.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
             out[k.strip()] = v.strip()
@@ -1757,8 +1762,16 @@ def _read_tsv(path: Path) -> list[tuple[str, str, str]]:
 
 
 def _parse_stat_table(path: Path) -> list[tuple[str, str, str]]:
-    """解析 TI/TISD 文本：首行仓数，随后每行 'bin v0..v15'。"""
-    lines = [ln.strip() for ln in path.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
+    """解析 TI/TISD 文本：首行仓数，随后每行 'bin v0..v15'。
+
+    源表是用户导出的文本，编码不一定是 UTF-8（中文 Windows 下常为 GBK）；
+    统一走 mup_text_decode 识别，不静默替换字节（错值会混进自检）。
+    """
+    try:
+        text = mtd.read_text_auto(path)[0]
+    except (OSError, mtd.TextDecodeError):
+        return []
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return []
     rows = []
@@ -1860,6 +1873,7 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
             conversion_report = {
                 "input": conv["input"], "records_total": conv["records_total"],
                 "heights": conv["heights"], "provenance": conv["provenance"],
+                "encoding": conv.get("encoding"),
                 "warnings": conv["warnings"], "missing": conv["missing"],
                 "outputs": [{"height": o["height"], "records": o["records"],
                              "sha256": o["sha256"]} for o in conv["outputs"]],
@@ -2171,7 +2185,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--missing", default="fail", choices=["fail", "skip-record"],
                    help="转换缺测策略（默认 fail）")
     p.add_argument("--encoding", help="--mast-txt 源文件编码（如 utf-8 / gb18030；"
-                                      "缺省 utf-8 / XML SelectedEncoding），透传 mup_tim_convert")
+                                      "缺省按 BOM / UTF-8 / GB18030 自动识别），"
+                                      "透传 mup_tim_convert")
     p.add_argument("--date-format", help="--mast-txt 日期格式（strptime 句法；缺省自动识别），"
                                          "透传 mup_tim_convert")
     p.add_argument("--tim-from", help="按库内气象对象名反查其内部 .tim")

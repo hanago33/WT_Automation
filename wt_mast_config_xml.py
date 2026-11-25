@@ -22,6 +22,8 @@ import os
 import re
 import sys
 
+import mup_text_decode as mtd
+
 # ── 固定模板：C1831配置信息1.xml（用户手工导出正确版，勿改结构/常量）──
 # 列名里的 125.00m 只是**占位锚点**：生成时一律被 tim 第 13 行的实际列名替换
 # （见 build_mast_config_xml 第 3 步）。2026-11-15 起示例项目已对齐为 125 m，
@@ -81,19 +83,18 @@ DEFAULT_MAST_CONFIG_XML_TEXT = (
 
 
 def _read_text_head(tim_path, max_bytes=65536):
-    """读取 tim 文件头部文本。优先严格编码，失败逐级回退；返回 (text, encoding)。"""
+    """读取 tim 文件头部文本，返回 (text, encoding)。
+
+    编码识别统一归 mup_text_decode（BOM → UTF-8 → GB18030）。旧实现在 utf-8 失败后
+    先试 cp1252：它会「成功」解出 GBK 中文的乱码，列名被写成乱码还不报错。
+    """
     if not tim_path or not os.path.isfile(tim_path):
         return "", ""
     try:
-        raw = open(tim_path, "rb").read(max_bytes)
-    except OSError:
+        text, encoding, _warning = mtd.read_text_auto(tim_path, max_bytes=max_bytes)
+    except (OSError, mtd.TextDecodeError):
         return "", ""
-    for enc in ("utf-8-sig", "utf-8", "cp1252", "gbk", "latin-1"):
-        try:
-            return raw.decode(enc), enc
-        except (UnicodeDecodeError, LookupError):
-            continue
-    return raw.decode("latin-1", errors="replace"), "latin-1"
+    return text, encoding
 
 
 def probe_tim_column_headers(tim_path):

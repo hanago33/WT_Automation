@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import mup_sql
+import mup_text_decode as mtd
 import mup_weather_import as mw  # _sql_text（用户可输中文文本字面量，批次B 公共实现）
 
 __all__ = [
@@ -695,7 +696,11 @@ def _parse_kv(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path.is_file():
         return out
-    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+    try:
+        text = mtd.read_text_auto(path)[0]
+    except mtd.TextDecodeError:
+        return out
+    for line in text.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
             out[k.strip()] = v.strip()
@@ -1806,8 +1811,8 @@ def main_curtailment(argv: Optional[list[str]] = None) -> int:
         print("[FAIL] 规则 JSON 不存在: " + str(path))
         return 2
     try:
-        payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = json.loads(mtd.read_text_auto(path)[0])
+    except (OSError, ValueError, mtd.TextDecodeError) as exc:
         print("[FAIL] 规则 JSON 读取失败: " + str(exc))
         return 2
     result = run_curtailment(payload, args.db, apply=args.apply,
@@ -1847,8 +1852,8 @@ def load_curve_sources(path: Path) -> ImportResult:
     if not path.is_file():
         return ImportResult(False, ImportCode.INPUT, f"曲线来源 JSON 不存在: {path}")
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        raw = json.loads(mtd.read_text_auto(path)[0])
+    except (OSError, ValueError, mtd.TextDecodeError) as exc:
         return ImportResult(False, ImportCode.INPUT, f"曲线来源 JSON 解析失败: {exc}")
     items = raw.get("curves") if isinstance(raw, dict) else raw
     if not isinstance(items, list) or not items:

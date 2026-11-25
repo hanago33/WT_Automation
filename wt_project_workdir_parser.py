@@ -29,6 +29,8 @@ import os
 import re
 import glob as _glob
 
+import mup_text_decode as mtd
+
 # 03-WT输入 下按编号前缀 + 关键字划分的子目录（按关键字分类，不硬编码编号）
 _TERRAIN_KEYWORDS = ("地形", "tif", "terrain")
 _COORDS_KEYWORDS = ("坐标", "机位", "测风塔及", "coord")
@@ -158,27 +160,38 @@ def _is_plausible_utm(x, y):
     return x >= 100000.0 and y >= 1000000.0
 
 
+def _read_text_best_effort(path, max_bytes=None):
+    """项目选择阶段的容错读取：编码按 mup_text_decode 识别（UTF-8 → GB18030）。
+
+    旧的 ``errors="ignore"`` 会把 GBK 中文名称静默吞掉半截；这里返回 None 表示
+    文件不可读或不是文本，调用方保持「当作没有」的既有语义。
+    """
+    try:
+        return mtd.read_text_auto(path, max_bytes=max_bytes)[0]
+    except (OSError, mtd.TextDecodeError):
+        return None
+
+
 def _read_utm_pair(txt_path):
     """从坐标 txt 中读取首个「合理 UTM X/Y」数对。成功返回 (x, y)，失败返回 None。"""
-    try:
-        with open(txt_path, "r", encoding="utf-8", errors="ignore") as fobj:
-            for raw_line in fobj:
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                for m in _COORD_PAIR_RE.finditer(line):
-                    parts = _FIELD_SEP_RE.split(m.group(0))
-                    parts = [p for p in parts if p != ""]
-                    if len(parts) >= 2:
-                        try:
-                            x = float(parts[0])
-                            y = float(parts[1])
-                        except ValueError:
-                            continue
-                        if _is_plausible_utm(x, y):
-                            return (x, y)
-    except OSError:
+    text = _read_text_best_effort(txt_path)
+    if text is None:
         return None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for m in _COORD_PAIR_RE.finditer(line):
+            parts = _FIELD_SEP_RE.split(m.group(0))
+            parts = [p for p in parts if p != ""]
+            if len(parts) >= 2:
+                try:
+                    x = float(parts[0])
+                    y = float(parts[1])
+                except ValueError:
+                    continue
+                if _is_plausible_utm(x, y):
+                    return (x, y)
     return None
 
 
@@ -242,48 +255,47 @@ def _parse_cft_info_file(info_path):
     entries = []
     if not info_path or not os.path.isfile(info_path):
         return entries
-    try:
-        with open(info_path, "r", encoding="utf-8", errors="ignore") as fobj:
-            for raw in fobj:
-                line = raw.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = _FIELD_SEP_RE.split(line)
-                parts = [p.strip() for p in parts if p.strip() != ""]
-                if len(parts) < 2:
-                    continue
-                mast = parts[0]
-                if not _MAST_TOKEN_RE.match(mast):
-                    continue
-                # 7列：mast lon lat elev hub utmX utmY（后3列可缺）
-                lon = parts[1] if len(parts) > 1 else ""
-                lat = parts[2] if len(parts) > 2 else ""
-                elev = parts[3] if len(parts) > 3 else ""
-                hub = parts[4] if len(parts) > 4 else ""
-                utmX = parts[5] if len(parts) > 5 else ""
-                utmY = parts[6] if len(parts) > 6 else ""
-                # 兼容部分用户把 lat/lon 顺序写反（通过数值范围粗判：lat 通常 15~55，lon 70~135）
-                # 若 lon 看起来像 lat（<60 且 lat>70），则交换
-                try:
-                    lon_f = float(lon) if lon else None
-                    lat_f = float(lat) if lat else None
-                    if lon_f is not None and lat_f is not None:
-                        if 15 <= lon_f <= 60 and 70 <= lat_f <= 135:
-                            lon, lat = lat, lon
-                except (TypeError, ValueError):
-                    pass
-                entries.append({
-                    "mastName": mast,
-                    "longitude": lon,
-                    "latitude": lat,
-                    "elevation": elev,
-                    "hubHeight": hub,
-                    "utmX": utmX,
-                    "utmY": utmY,
-                    "source": info_path,
-                })
-    except OSError:
+    text = _read_text_best_effort(info_path)
+    if text is None:
         return entries
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = _FIELD_SEP_RE.split(line)
+        parts = [p.strip() for p in parts if p.strip() != ""]
+        if len(parts) < 2:
+            continue
+        mast = parts[0]
+        if not _MAST_TOKEN_RE.match(mast):
+            continue
+        # 7列：mast lon lat elev hub utmX utmY（后3列可缺）
+        lon = parts[1] if len(parts) > 1 else ""
+        lat = parts[2] if len(parts) > 2 else ""
+        elev = parts[3] if len(parts) > 3 else ""
+        hub = parts[4] if len(parts) > 4 else ""
+        utmX = parts[5] if len(parts) > 5 else ""
+        utmY = parts[6] if len(parts) > 6 else ""
+        # 兼容部分用户把 lat/lon 顺序写反（通过数值范围粗判：lat 通常 15~55，lon 70~135）
+        # 若 lon 看起来像 lat（<60 且 lat>70），则交换
+        try:
+            lon_f = float(lon) if lon else None
+            lat_f = float(lat) if lat else None
+            if lon_f is not None and lat_f is not None:
+                if 15 <= lon_f <= 60 and 70 <= lat_f <= 135:
+                    lon, lat = lat, lon
+        except (TypeError, ValueError):
+            pass
+        entries.append({
+            "mastName": mast,
+            "longitude": lon,
+            "latitude": lat,
+            "elevation": elev,
+            "hubHeight": hub,
+            "utmX": utmX,
+            "utmY": utmY,
+            "source": info_path,
+        })
     return entries
 
 
@@ -292,20 +304,18 @@ def _parse_tim_header(tim_path):
     out = {}
     if not tim_path or not os.path.isfile(tim_path):
         return out
-    try:
-        with open(tim_path, "r", encoding="utf-8", errors="ignore") as fobj:
-            head = fobj.read(4096)
-            m = _TIM_HEADER_RE_LAT.search(head)
-            if m:
-                out["latitude"] = m.group(1)
-            m = _TIM_HEADER_RE_LON.search(head)
-            if m:
-                out["longitude"] = m.group(1)
-            m = _TIM_HEADER_RE_ELEV.search(head)
-            if m:
-                out["elevation"] = m.group(1)
-    except OSError:
-        pass
+    head = _read_text_best_effort(tim_path, max_bytes=4096)
+    if not head:
+        return out
+    m = _TIM_HEADER_RE_LAT.search(head)
+    if m:
+        out["latitude"] = m.group(1)
+    m = _TIM_HEADER_RE_LON.search(head)
+    if m:
+        out["longitude"] = m.group(1)
+    m = _TIM_HEADER_RE_ELEV.search(head)
+    if m:
+        out["elevation"] = m.group(1)
     return out
 
 
@@ -313,13 +323,11 @@ def _parse_wtg_height(wtg_path):
     """从 wtg xml 解析 SuggestedHeights/Height，返回字符串高度。"""
     if not wtg_path or not os.path.isfile(wtg_path):
         return ""
-    try:
-        txt = open(wtg_path, "r", encoding="utf-8", errors="ignore").read()
+    txt = _read_text_best_effort(wtg_path)
+    if txt:
         m = re.search(r"<Height>\s*([0-9]+(?:\.[0-9]+)?)\s*</Height>", txt)
         if m:
             return m.group(1)
-    except OSError:
-        pass
     return ""
 
 
@@ -374,9 +382,8 @@ def _parse_wtg_meta(wtg_path):
     out = {}
     if not wtg_path or not os.path.isfile(wtg_path):
         return out
-    try:
-        txt = open(wtg_path, "r", encoding="utf-8", errors="ignore").read(8192)
-    except OSError:
+    txt = _read_text_best_effort(wtg_path, max_bytes=8192)
+    if txt is None:
         return out
     m = re.search(r'<WindTurbineGenerator[^>]*Description="([^"]*)"', txt)
     if m:
@@ -403,10 +410,8 @@ def _wtg_has_thrust(wtg_path):
     """
     if not wtg_path or not os.path.isfile(wtg_path):
         return False
-    try:
-        with open(wtg_path, "r", encoding="utf-8", errors="ignore") as fobj:
-            txt = fobj.read()
-    except OSError:
+    txt = _read_text_best_effort(wtg_path)
+    if not txt:
         return False
     return re.search(r"thrustcoefficient\s*=\s*[\"']?[+-]?\d", txt,
                      re.IGNORECASE) is not None
@@ -477,20 +482,19 @@ def _collect_name_tokens(txt_path):
     表头（如“风速(m/s)”、纯数字、含括号/斜杠等）不满足编号规则时自动剔除。
     """
     tokens = []
-    try:
-        with open(txt_path, "r", encoding="utf-8", errors="ignore") as fobj:
-            for raw_line in fobj:
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                tokens_cells = [p for p in _FIELD_SEP_RE.split(line) if p != ""]
-                if not tokens_cells:
-                    continue
-                token = tokens_cells[0]
-                if _MAST_TOKEN_RE.match(token):
-                    tokens.append(token)
-    except OSError:
+    text = _read_text_best_effort(txt_path)
+    if text is None:
         return tokens
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens_cells = [p for p in _FIELD_SEP_RE.split(line) if p != ""]
+        if not tokens_cells:
+            continue
+        token = tokens_cells[0]
+        if _MAST_TOKEN_RE.match(token):
+            tokens.append(token)
     return tokens
 
 
@@ -880,17 +884,17 @@ def _parse_work_dir(work_dir, project_params=None):
 
             _hub = ""
             for p in mast_coords:
-                try:
-                    line = open(p, "r", encoding="utf-8", errors="ignore").readline()
-                    parts = line.strip().split()
-                    for cand in (parts[4] if len(parts) > 4 else "", parts[3] if len(parts) > 3 else ""):
-                        if _looks_like_hub(cand):
-                            _hub = cand
-                            break
-                    if _hub:
-                        break
-                except OSError:
+                text = _read_text_best_effort(p, max_bytes=4096)
+                lines = text.splitlines() if text else []
+                if not lines:
                     continue
+                parts = lines[0].strip().split()
+                for cand in (parts[4] if len(parts) > 4 else "", parts[3] if len(parts) > 3 else ""):
+                    if _looks_like_hub(cand):
+                        _hub = cand
+                        break
+                if _hub:
+                    break
             if not _hub and wtg_files:
                 _hub = _parse_wtg_height(wtg_files[0])
             if _hub:
@@ -1141,41 +1145,40 @@ def collect_points(work_dir):
     points = []
     seen = set()
     for path, category in coord_files:
-        try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as fobj:
-                for raw_line in fobj:
-                    line = raw_line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    cells = [p for p in _FIELD_SEP_RE.split(line) if p != ""]
-                    if not cells:
-                        continue
-                    name = cells[0]
-                    if not _MAST_TOKEN_RE.match(name):
-                        continue
-                    if (name, category) in seen:
-                        continue
-                    values = []
-                    for cell in cells[1:]:
-                        try:
-                            values.append(float(cell))
-                        except ValueError:
-                            values.append(None)
-                    x = y = z = None
-                    for index in range(len(values) - 1):
-                        if values[index] is None or values[index + 1] is None:
-                            continue
-                        if _is_plausible_utm(values[index], values[index + 1]):
-                            x, y = values[index], values[index + 1]
-                            z = values[index + 2] if len(values) > index + 2 else None
-                            break
-                    if x is None or y is None:
-                        continue
-                    seen.add((name, category))
-                    points.append({"name": name, "category": category,
-                                   "x": x, "y": y, "z": z})
-        except OSError:
+        text = _read_text_best_effort(path)
+        if text is None:
             continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            cells = [p for p in _FIELD_SEP_RE.split(line) if p != ""]
+            if not cells:
+                continue
+            name = cells[0]
+            if not _MAST_TOKEN_RE.match(name):
+                continue
+            if (name, category) in seen:
+                continue
+            values = []
+            for cell in cells[1:]:
+                try:
+                    values.append(float(cell))
+                except ValueError:
+                    values.append(None)
+            x = y = z = None
+            for index in range(len(values) - 1):
+                if values[index] is None or values[index + 1] is None:
+                    continue
+                if _is_plausible_utm(values[index], values[index + 1]):
+                    x, y = values[index], values[index + 1]
+                    z = values[index + 2] if len(values) > index + 2 else None
+                    break
+            if x is None or y is None:
+                continue
+            seen.add((name, category))
+            points.append({"name": name, "category": category,
+                           "x": x, "y": y, "z": z})
     return points
 
 

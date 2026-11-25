@@ -574,7 +574,7 @@ class TestTifMode(RegisterTestBase):
 
     def _fake_register(self, vault_file, register_rb):
         def fake(spec, db, apply=False, allow_prod=False, out_dir=None,
-                 vault_root=None, file_journal=None):
+                 vault_root=None, file_journal=None, on_existing="fail"):
             path = Path(out_dir) / "rollback.sql"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(register_rb, encoding="utf-8")
@@ -636,11 +636,12 @@ class TestTifMode(RegisterTestBase):
         fake_reg = self._fake_register(vault_file, register_rb)
 
         def recording_register(spec, db, apply=False, allow_prod=False,
-                               out_dir=None, vault_root=None, file_journal=None):
+                               out_dir=None, vault_root=None, file_journal=None,
+                               on_existing="fail"):
             captured["file_journal"] = file_journal
             return fake_reg(spec, db, apply=apply, allow_prod=allow_prod,
                             out_dir=out_dir, vault_root=vault_root,
-                            file_journal=file_journal)
+                            file_journal=file_journal, on_existing=on_existing)
 
         with mock.patch.object(r, "run_register",
                                side_effect=recording_register), \
