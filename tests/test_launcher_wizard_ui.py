@@ -909,6 +909,71 @@ class WizardPanelHarness(unittest.TestCase):
             wwd.format_sector_directions(wwd.generate_sector_directions(22.5)))
         self._close_dialogs()
 
+    def test_advanced_numeric_enums_are_labeled_and_decimal_speed_saves(self):
+        """数值枚举显示中文标签（不摆 0/1）；50 年风速接受小数 38.7。
+
+        旧项目里保存的是裸数值（"4"/"1"/"false"），打开时映射成标签显示，
+        保存时映射回写者数值——界面只出现业务含义，落盘口径不变。
+        """
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "cfdStability": "4",
+            "synthesisExtremeWindType": "1",
+            "synthesisLayoutStandard": "false",
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp, turbine_type="WT5000D220"))
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        advanced[0].invoke()
+
+        def field_widget(label_text):
+            def walk(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Frame):
+                        kids = child.winfo_children()
+                        if (len(kids) >= 2 and isinstance(kids[0], tk.Label)
+                                and str(kids[0].cget("text")) == label_text):
+                            return kids[1]
+                    found = walk(child)
+                    if found is not None:
+                        return found
+                return None
+            for dialog in [w for w in self.root.winfo_children()
+                           if isinstance(w, tk.Toplevel)]:
+                found = walk(dialog)
+                if found is not None:
+                    return found
+            return None
+
+        stability = field_widget("热稳定度")
+        self.assertIsInstance(stability, ttk.Combobox)
+        self.assertEqual(stability.get(), "近稳定（4）")
+        self.assertIn("近稳定（4）", tuple(stability.cget("values")))
+        self.assertEqual(field_widget("极风类型").get(), "阵风（3 秒）")
+        self.assertEqual(field_widget("标准版式").get(), "单张首种子")
+
+        speed = field_widget("50 年回归风速（m/s）")
+        self.assertIsInstance(speed, tk.Entry)
+        speed.insert(0, "38.7")
+        self.assertEqual(field_widget("计算极风").get(), "计算（1）")
+
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("synthesisExtremeWindSpeed"), "38.7")
+        self.assertEqual(params.get("synthesisComputeExtremeWind"), "1")
+        self.assertEqual(params.get("cfdStability"), "4")
+        self.assertEqual(params.get("synthesisExtremeWindType"), "1")
+        self.assertEqual(params.get("synthesisLayoutStandard"), "false")
+        self._close_dialogs()
+
     def test_advanced_measured_sectors_fill_directions(self):
         """参考塔 tim 能解析出扇区时，默认选「参考塔实测」并填实测列表。"""
         import wt_project_workdir_parser as wp

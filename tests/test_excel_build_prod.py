@@ -169,6 +169,15 @@ class ProdChainGuardTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("MUP_PROD_VAULT_ROOT", report["stopped"])
 
+    def test_prod_vault_guard_without_out_dir_skips_copy_vault_check(self):
+        """登记面板没有产物目录：out_dir=None 时仍做 MUP_PROD_VAULT_ROOT 比对。"""
+        vault = tempfile.mkdtemp()
+        with patch.dict(os.environ, {mup_paths.PROD_VAULT_ENV: ""}):
+            self.assertIsNone(eb._prod_vault_guard(PROD, vault, None))
+        with patch.dict(os.environ, {mup_paths.PROD_VAULT_ENV: r"D:\MUPSQLFTP"}):
+            message = eb._prod_vault_guard(PROD, vault, None)
+        self.assertIn("MUP_PROD_VAULT_ROOT", message)
+
     def test_main_requires_the_explicit_flag(self):
         path = _write_book({"project": [SAMPLE_PROJECT], "site": [SAMPLE_SITE]})
         out = StringIO()

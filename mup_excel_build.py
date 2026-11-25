@@ -4013,12 +4013,14 @@ def _configured_ftp_vault() -> str:
     return ""
 
 
-def _prod_vault_guard(db: str, vault_root: Optional[str], out_dir: Path) -> Optional[str]:
+def _prod_vault_guard(db: str, vault_root: Optional[str],
+                      out_dir: Optional[Path] = None) -> Optional[str]:
     """主库写入时的 vault 配对检查：副本 vault 不能配生产库。
 
     MUP 只从它实际使用的生产 vault 读 Files.Path；把文件写进本次产物目录下的副本
     vault 会让站点在 MUP 里报文件不存在。能证明指错的两类直接拒：
-      · vault 落在本次 --out-dir 之内（几乎一定是自动派生的副本 vault）；
+      · vault 落在本次 --out-dir 之内（几乎一定是自动派生的副本 vault；调用方
+        没有产物目录概念时 out_dir=None，跳过这一条）；
       · 显式声明了 MUP_PROD_VAULT_ROOT 且与给定路径不同。
     路径不在本机数据根内（如内网 UNC/D: 共享）时放行——那正是生产 vault 的常见形态。
 
@@ -4046,8 +4048,8 @@ def _prod_vault_guard(db: str, vault_root: Optional[str], out_dir: Path) -> Opti
             return os.path.normcase(str(value))
 
     root = _norm(vault_root)
-    out = _norm(out_dir)
-    if mup_paths.is_under(root, out):
+    out = _norm(out_dir) if out_dir else ""
+    if out and mup_paths.is_under(root, out):
         return ("主库写入时 --vault-root={!r} 指向本次产物目录下的副本 vault，MUP 读不到"
                 "那里的文件；请填 MUP 实际使用的生产 vault 根".format(str(vault_root)))
     prod_ref = os.environ.get(mup_paths.PROD_VAULT_ENV, "").strip()

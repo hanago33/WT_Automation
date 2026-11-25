@@ -214,6 +214,19 @@ class RegisterBatchTests(unittest.TestCase):
         self.assertEqual(summary["failed"][0]["code"], "input")
         self.assertIn("不是 GeoTIFF", summary["failed"][0]["message"])
 
+    def test_prod_batch_passes_danger_flag_to_writer(self):
+        """批次里 allow_prod=True → 每条写者 argv 都带 --danger-write-prod。"""
+        seen = []
+
+        def runner(argv):
+            seen.append(list(argv))
+            return 0, json.dumps({"ok": True, "code": "ok"}, ensure_ascii=False)
+
+        WT_Launcher._register_vault_files(
+            self._rows()[:1], "MUPLocalDb", r"D:\vault", 4531, runner=runner,
+            allow_prod=True)
+        self.assertIn("--danger-write-prod", seen[0])
+
     def test_failure_does_not_stop_rest(self):
         bad = {"ok": False, "code": "db_guard", "message": "拒绝写生产库"}
         good = {"ok": True, "code": "ok", "message": "好"}
@@ -279,14 +292,36 @@ class RegisterBatchTests(unittest.TestCase):
         self.assertIn("不复制", text)
         self.assertIn("不删除", text)
 
-    def test_only_copy_db_allowed(self):
-        """写库白名单：_verify / _test / _sandbox，生产库直接拒。"""
+    def test_copy_db_allowed_and_prod_requires_opt_in(self):
+        """写库白名单：副本库直接放行；主库只在显式授权（allow_prod）时放行。"""
         self.assertTrue(
             WT_Launcher._register_db_allowed("MUPLocalDb_demo_verify"))
         self.assertTrue(WT_Launcher._register_db_allowed("demo_test"))
         self.assertTrue(WT_Launcher._register_db_allowed("demo_sandbox"))
         self.assertFalse(WT_Launcher._register_db_allowed("MUPLocalDb"))
         self.assertFalse(WT_Launcher._register_db_allowed(""))
+        self.assertTrue(
+            WT_Launcher._register_db_allowed("MUPLocalDb", allow_prod=True))
+        self.assertFalse(WT_Launcher._register_db_allowed(
+            "some_random_db", allow_prod=True))
+
+    def test_prod_opt_in_adds_danger_flag(self):
+        """主库授权后才把 --danger-write-prod 传给写者；默认绝不带。"""
+        argv = WT_Launcher._build_register_command(
+            WT_Launcher.REGISTER_CATEGORY_TERRAIN, "a.tif", "MUPLocalDb",
+            r"D:\vault", 4531, allow_prod=True)
+        self.assertIn("--danger-write-prod", argv)
+        self.assertEqual(argv[-1], "--json")
+        default = WT_Launcher._build_register_command(
+            WT_Launcher.REGISTER_CATEGORY_TERRAIN, "a.tif", "MUPLocalDb",
+            r"D:\vault", 4531)
+        self.assertNotIn("--danger-write-prod", default)
+
+    def test_prod_confirm_message_flags_main_db(self):
+        text = WT_Launcher._register_confirm_message(
+            self._rows(), "MUPLocalDb", r"D:\vault", 4531, allow_prod=True)
+        self.assertIn("主库", text)
+        self.assertIn("MUPLocalDb", text)
 
     def test_warnings_from_string_list(self):
         """粗糙度写者口径：data.warnings = list[str] → record/summary 保留。"""
@@ -556,6 +591,17 @@ class PreviewRegisterPanelTests(unittest.TestCase):
         self.assertEqual(str(entries[0].get()).strip(), "4531")
         self._close(dialog)
 
+    def test_register_vault_follows_wizard_selection(self):
+        """资料库扫描的 vault 跟随第 2 步选择（含 FTP URI），不是本机默认根。"""
+        self.app.wizard_vault_var.set("ftp://svc@ftp.example:21")
+        dialog = self._open_preview()
+        entries = [w for w in self._walk(dialog) if isinstance(w, tk.Entry)
+                   and str(w.cget("width")) == "58"]
+        self.assertTrue(entries)
+        self.assertEqual(str(entries[0].get()).strip(),
+                         "ftp://svc@ftp.example:21")
+        self._close(dialog)
+
     def test_register_without_db_prompts_step2(self):
         """没填目标库时点登记：只提示去第 2 步，不起子进程。"""
         dialog = self._open_preview()
@@ -657,6 +703,56 @@ class PreviewRegisterPanelTests(unittest.TestCase):
             self.root.update()
         self.assertEqual(register.call_count, 1)
         self.assertEqual(register.call_args.args[3], WT_Launcher.DEFAULT_REGISTER_EPSG)
+        self._close(dialog)
+
+    def test_register_main_db_requires_prod_opt_in(self):
+        """主库未勾选「允许写入主库」：只提示，不起写者。"""
+        dialog = self._open_preview()
+        box = self._seed_vault_rows(dialog)
+        self.app.wizard_db_var.set("MUPLocalDb")
+        box.selection_set(0)
+        with mock.patch.object(WT_Launcher, "_register_vault_files") as register:
+            self._register_button(dialog).invoke()
+        self.assertEqual(register.call_count, 0)
+        self.assertIn("允许写入主库", self._messages())
+        self._close(dialog)
+
+    def test_register_main_db_opted_in_and_confirmed_writes(self):
+        """勾选授权 + 输入库名确认后，主库登记按 allow_prod 跑写者。"""
+        dialog = self._open_preview()
+        box = self._seed_vault_rows(dialog)
+        self.app.wizard_db_var.set("MUPLocalDb")
+        self.app.wizard_prod_var.set(True)
+        box.selection_set(0)
+        with mock.patch.object(WT_Launcher, "_register_vault_files",
+                               return_value=[]) as register, \
+                mock.patch.object(WT_Launcher.LauncherApp,
+                                  "_register_vault_pairing_problem",
+                                  return_value=None), \
+                mock.patch.object(WT_Launcher.simpledialog, "askstring",
+                                  return_value="MUPLocalDb") as ask, \
+                mock.patch.object(WT_Launcher.threading, "Thread", _SyncThread):
+            self._register_button(dialog).invoke()
+            self.root.update()
+        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(register.call_count, 1)
+        self.assertTrue(register.call_args.kwargs.get("allow_prod"))
+        self._close(dialog)
+
+    def test_register_main_db_vault_mismatch_aborts(self):
+        """主库 + 不匹配的 vault（配对守卫）→ 中止，不起写者。"""
+        dialog = self._open_preview()
+        box = self._seed_vault_rows(dialog)
+        self.app.wizard_db_var.set("MUPLocalDb")
+        self.app.wizard_prod_var.set(True)
+        box.selection_set(0)
+        with mock.patch.object(WT_Launcher, "_register_vault_files") as register, \
+                mock.patch.object(WT_Launcher.LauncherApp,
+                                  "_register_vault_pairing_problem",
+                                  return_value="vault 不是生产 vault"):
+            self._register_button(dialog).invoke()
+        self.assertEqual(register.call_count, 0)
+        self.assertIn("vault 不匹配", self._messages())
         self._close(dialog)
 
     def _register_result_calls(self):

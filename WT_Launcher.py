@@ -853,8 +853,10 @@ def _validate_selection_rows(picked, resolve, db_guard_code=None):
 # --- 预览②「vault 未入库文件」一键登记（纯逻辑 helper）------------------------
 # 背景：扫描后 vault 里存在、但 GeoData 目录没有登记的文件（kind="vault"）
 # 以前只能提示「需先在 MUP 导入」，用户拿它没办法。现在预览②多一个专门列表，
-# 可以把选中的文件直接登记进副本库：写者走 --adopt-vault-file（采用模式），
+# 可以把选中的文件登记进**当前目标库**：写者走 --adopt-vault-file（采用模式），
 # **只写 Files + GeoData 两行，不复制、不删除原文件**。
+# 目标库就是第 2 步选的那个：副本库直接写；主库须勾选「允许写入主库」并逐次
+# 输入库名确认（与全链构建同一道门），写者仍要求 --danger-write-prod。
 
 REGISTER_CATEGORY_TERRAIN = "terrain"
 REGISTER_CATEGORY_ROUGHNESS = "roughness"
@@ -881,8 +883,8 @@ DEFAULT_REGISTER_EPSG = 4531
 # vault 未入库条目的**本仓口径**提示语：库里的 note 写的是「需先在 MUP 资料库
 # 导入」，在预览②里已经能直接登记，口径要跟着改（只写副本库、不复制不删）。
 REGISTER_VAULT_NOTE = (
-    "vault 中已存在但 GeoData 目录未登记"
-    "（可在这里登记：只写副本库，原文件不复制、不删除）")
+    "vault 中已存在但 GeoData 目录未登记（可在这里登记：写当前目标库；"
+    "主库需勾选「允许写入主库」并输入库名确认；原文件不复制、不删除）")
 
 
 def _vault_entry_note(entry):
@@ -952,12 +954,14 @@ def _vault_rows_for_scan(terrain_entries, roughness_entries):
 
 
 def _build_register_command(category, file_path, db, vault_root, epsg, name=None,
-                            python_executable=None, script_dir=None):
+                            python_executable=None, script_dir=None,
+                            allow_prod=False):
     """→ 写者「采用 vault 内既有文件」的 argv（纯函数，可测）。
 
     地形：mup_terrain_import.py --adopt-vault-file … --terrain-name（可选）
     粗糙度：mup_roughness_import.py --adopt-vault-file … --title（可选）
-    两条都带 --db / --vault-root / --apply / --target-epsg / --json。
+    两条都带 --db / --vault-root / --apply / --target-epsg / --json；
+    主库还要 --danger-write-prod（界面侧的授权/逐次确认由调用方先行完成）。
     """
     key = str(category or "")
     script = REGISTER_WRITER_SCRIPT.get(key)
@@ -976,6 +980,8 @@ def _build_register_command(category, file_path, db, vault_root, epsg, name=None
     title = str(name or "").strip()
     if title:
         argv += [REGISTER_NAME_OPTION[key], title]
+    if allow_prod:
+        argv.append("--danger-write-prod")
     argv.append("--json")
     return argv
 
@@ -1115,7 +1121,7 @@ def _summarize_register_results(results):
     }
 
 
-def _register_confirm_message(rows, db, vault_root, epsg):
+def _register_confirm_message(rows, db, vault_root, epsg, allow_prod=False):
     """登记前的确认文案（类别 / 数量 / 目标库 / vault 根 / EPSG）。"""
     counts = {}
     for row in rows or []:
@@ -1124,33 +1130,45 @@ def _register_confirm_message(rows, db, vault_root, epsg):
     categories = "、".join(
         "{} {} 个".format(REGISTER_CATEGORY_LABEL.get(key, key), count)
         for key, count in sorted(counts.items()))
+    target_line = "目标库：{}".format(db)
+    if allow_prod:
+        target_line += "（⚠ 主库/生产库：本次会直接写入）"
     return (
         "即将把 {} 个 vault 未入库文件登记到资料库：\n"
         "类别：{}\n"
-        "目标库：{}\n"
+        "{}\n"
         "vault 根：{}\n"
         "登记 EPSG：{}\n\n"
-        "登记只往副本库写 Files + GeoData 两行；"
+        "登记只往目标库写 Files + GeoData 两行；"
         "vault 原文件不复制、不删除。\n"
-        "继续？".format(len(rows or []), categories or "—", db, vault_root, epsg))
+        "继续？".format(len(rows or []), categories or "—", target_line,
+                       vault_root, epsg))
 
 
-def _register_db_allowed(db):
-    """目标库是否在写库白名单（_verify / _test / _sandbox 结尾）。
+def _register_db_allowed(db, allow_prod=False):
+    """目标库是否可以登记：副本库白名单，或显式授权的主库。
 
-    与写者的守门口径一致（mup_weather_import.apply_ok）：这里先拦一道，
-    免得逐个文件跑子进程再全部被 DB_GUARD 拒。
+    与写者的守门口径一致（mup_weather_import.apply_ok / mup_sql.is_prod_db）：
+    这里先拦一道，免得逐个文件跑子进程再全部被 DB_GUARD 拒。主库只认显式
+    allow_prod（界面「允许写入主库」+ 逐次库名确认）；其它未知库名一律拒绝。
     """
     name = str(db or "").strip().lower()
+    if not name:
+        return False
     try:
         import mup_weather_import as mw
+        import mup_sql
+        if mup_sql.is_prod_db(name):
+            return bool(allow_prod)
         return bool(mw.apply_ok(name))
     except Exception:  # noqa: BLE001 —— 读不到就按同一口径自己判
+        if name == "muplocaldb":   # DEFAULT_PROD_DBS 的默认项
+            return bool(allow_prod)
         return name.endswith(("_verify", "_test", "_sandbox"))
 
 
 def _register_vault_files(rows, db, vault_root, epsg, runner=None, name=None,
-                          on_progress=None):
+                          on_progress=None, allow_prod=False):
     """逐个登记 vault 未入库文件（串行）→ 每文件结果列表。
 
     rows   = [_vault_row(...), ...]
@@ -1174,7 +1192,8 @@ def _register_vault_files(rows, db, vault_root, epsg, runner=None, name=None,
         }
         try:
             argv = _build_register_command(category, file_path, db, vault_root,
-                                           epsg, name=name)
+                                           epsg, name=name,
+                                           allow_prod=allow_prod)
             outcome = _run_writer_json(argv, runner=runner)
         except Exception as exc:  # noqa: BLE001 —— 命令构建失败也算一条失败
             outcome = {"ok": False, "code": "launcher",
@@ -5591,7 +5610,17 @@ class LauncherApp:
             vault_default = _mp.vault_root() or ""
         except Exception:  # noqa: BLE001 — 读不到就只扫库
             vault_default = ""
-        vault_var = tk.StringVar(value=str(params.get("libraryVaultRoot") or vault_default))
+        # 优先跟随第 2 步选的 vault（含 FTP URI）：登记进哪个库，就核对哪个库
+        # 实际读的那个 vault；没有选过才退回本机解析的 vault 根。
+        wizard_vault = ""
+        _wizard_vault_var = getattr(self, "wizard_vault_var", None)
+        if _wizard_vault_var is not None:
+            try:
+                wizard_vault = str(_wizard_vault_var.get() or "").strip()
+            except Exception:  # noqa: BLE001
+                wizard_vault = ""
+        vault_var = tk.StringVar(value=str(
+            wizard_vault or params.get("libraryVaultRoot") or vault_default))
         scan_row = tk.Frame(library, bg=theme["bg"])
         scan_row.pack(fill=tk.X, pady=(0, 4))
         tk.Label(scan_row, text="vault 根（只读；留空=只扫库）", bg=theme["bg"],
@@ -6017,7 +6046,8 @@ class LauncherApp:
                  font=("Microsoft YaHei UI", 9, "bold"), anchor="w").pack(fill=tk.X)
         tk.Label(vault_left,
                  text="vault 里已有、但资料库目录还没登记的文件；"
-                      "可在这里登记（只往副本库写登记行，原文件不复制、不删除）",
+                      "可在这里登记（写当前目标库的登记行；主库需授权确认；"
+                      "原文件不复制、不删除）",
                  bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
                  anchor="w").pack(fill=tk.X)
         vault_holder = tk.Frame(vault_left, bg=theme["bg"])
@@ -6087,9 +6117,13 @@ class LauncherApp:
             db_name = str(self.wizard_db_var.get() or "").strip()
             if not db_name:
                 self._datalayer_dlg("showinfo", "资料库扫描",
-                                    "请先在第 2 步选择目标副本库。")
+                                    "请先在第 2 步选择目标库。")
                 return
             root = str(vault_var.get() or "").strip() or None
+            ftp_note = ""
+            if root and wwd.is_ftp_vault(root):
+                ftp_note = ("；当前 vault 是 FTP 扁平根：未入库文件列表暂不扫描"
+                            "（拍平名无法唯一反解），全链写入的文件由写者自行登记")
             # 扫描 = DB 查询 + vault 目录遍历，耗时不可控：放后台线程，界面不卡。
             scan_button.config(state=tk.DISABLED, text="扫描中…")
             notes_var.set("正在扫描资料库（后台线程，界面不卡）…")
@@ -6135,7 +6169,7 @@ class LauncherApp:
                                     box.selection_set(index)
                         _refresh_vault_rows(terrain_entries, roughness_entries)
                         notes_var.set(_library_scan_notes(
-                            terrain_entries, roughness_entries))
+                            terrain_entries, roughness_entries) + ftp_note)
                     except Exception as exc:  # noqa: BLE001
                         notes_var.set("资料库扫描结果回填失败。")
                         self._datalayer_dlg("showerror", "资料库扫描失败",
@@ -6162,22 +6196,34 @@ class LauncherApp:
                   font=("Microsoft YaHei UI", 8),
                   activebackground=theme["secondary_active"]).pack(side=tk.LEFT, padx=(6, 0))
 
-        # ── 一键登记：把 vault 未入库文件登记进资料库（副本库）────────────
+        # ── 一键登记：把 vault 未入库文件登记进资料库（当前目标库）──────────
         # 写者走 --adopt-vault-file（采用模式）：只写 Files + GeoData 两行，
-        # vault 原文件不复制、不删除。生产库由写者自己拒（这里也只提示副本库）。
+        # vault 原文件不复制、不删除。主库须先勾选「允许写入主库」并逐次确认，
+        # 且扫描的 vault 必须与主库配对（_register_vault_pairing_problem）。
         def _register_vault_selected():
-            """把「vault 未入库文件」里选中的文件登记到资料库副本库。"""
+            """把「vault 未入库文件」里选中的文件登记到当前目标库。"""
             db_name = str(self.wizard_db_var.get() or "").strip()
             if not db_name:
                 self._datalayer_dlg(
                     "showinfo", "登记到资料库",
-                    "请先在第 2 步选择目标副本库（登记只写副本库）。")
+                    "请先在第 2 步选择目标库（副本库，或授权后的主库）。")
                 return
-            if not _register_db_allowed(db_name):
-                self._datalayer_dlg(
-                    "showerror", "登记到资料库",
-                    "登记只允许写副本库（库名以 _verify / _test / _sandbox 结尾）；"
-                    "当前目标库：{}".format(db_name))
+            prod_target = self._wizard_db_is_prod(db_name)
+            allow_prod = bool(self.wizard_prod_var.get()) \
+                if hasattr(self, "wizard_prod_var") else False
+            if not _register_db_allowed(db_name, allow_prod=allow_prod):
+                if prod_target:
+                    self._datalayer_dlg(
+                        "showinfo", "登记到资料库",
+                        "目标库 {} 是 MUP 主库（生产库）：请先在第 2 步勾选"
+                        "「允许写入主库」，登记前还会要求输入库名确认。"
+                        .format(db_name))
+                else:
+                    self._datalayer_dlg(
+                        "showerror", "登记到资料库",
+                        "目标库不在允许列表：副本库库名须以 _verify / _test / "
+                        "_sandbox 结尾；主库须勾选「允许写入主库」。"
+                        "当前目标库：{}".format(db_name))
                 return
             vault_root = str(vault_var.get() or "").strip()
             if not vault_root:
@@ -6207,9 +6253,26 @@ class LauncherApp:
                     return
             else:
                 epsg = DEFAULT_REGISTER_EPSG
+            if prod_target:
+                # 主库登记必须扫的是 MUP 实际读的那个 vault；副本 vault 的登记行
+                # 在主库站点里会变成「文件不存在」。
+                problem = self._register_vault_pairing_problem(
+                    db_name, vault_root, work_dir)
+                if problem:
+                    self._datalayer_dlg(
+                        "showerror", "登记到资料库",
+                        "主库登记的 vault 不匹配：\n{}".format(problem))
+                    return
+                if not self._wizard_confirm_prod_write(
+                        db_name,
+                        detail="本次会把选中的 vault 文件登记行写入主库 "
+                               "Files + GeoData 两行；原文件不复制、不删除。"
+                               "单个文件登记失败只回滚该文件本次写入的库行。"):
+                    return
             if not self._datalayer_dlg(
                     "askyesno", "登记到资料库",
-                    _register_confirm_message(rows, db_name, vault_root, epsg)):
+                    _register_confirm_message(rows, db_name, vault_root, epsg,
+                                              allow_prod=allow_prod)):
                 return
 
             register_button.config(state=tk.DISABLED, text="登记中…")
@@ -6232,7 +6295,8 @@ class LauncherApp:
                         pass
 
                 results = _register_vault_files(
-                    rows, db_name, vault_root, epsg, on_progress=_progress)
+                    rows, db_name, vault_root, epsg, on_progress=_progress,
+                    allow_prod=allow_prod)
                 summary = _summarize_register_results(results)
 
                 def _apply():
@@ -6678,7 +6742,8 @@ class LauncherApp:
             notebook.add(frame, text=title)
             return frame
 
-        def _field(parent, key, label, kind, default, hint, choices=None):
+        def _field(parent, key, label, kind, default, hint, choices=None,
+                   readonly=False):
             row = tk.Frame(parent, bg=theme["bg"])
             row.pack(fill=tk.X, pady=2)
             tk.Label(row, text=label, width=26, anchor="w", bg=theme["bg"],
@@ -6687,7 +6752,8 @@ class LauncherApp:
             var = tk.StringVar(value=value)
             if kind == "combo":
                 widget = ttk.Combobox(row, textvariable=var, values=list(choices or []),
-                                      width=25, font=("Microsoft YaHei UI", 9))
+                                      width=25, font=("Microsoft YaHei UI", 9),
+                                      state="readonly" if readonly else "normal")
             else:
                 widget = tk.Entry(row, textvariable=var, width=27,
                                   font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
@@ -6697,6 +6763,69 @@ class LauncherApp:
                      font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
                      wraplength=560).pack(side=tk.LEFT, fill=tk.X, expand=True)
             entries[key] = var
+
+        # ── 数值枚举 → 带中文标签的下拉 ──
+        # 用户口径：不要在界面上摆 0/1 让操作员自己对照，直接显示业务含义；
+        # 保存时再映射回写者认识的数值（手输的旧数值/别名原样保留）。
+        label_maps: dict = {}
+
+        def _labels(key, pairs):
+            mapping = {}
+            choices = []
+            for value, label in pairs:
+                mapping[label] = value
+                choices.append(label)
+            label_maps[key] = mapping
+            return choices
+
+        STABILITY_CHOICES = _labels("cfdStability", [
+            ("-1", "全部层（-1）"),
+            ("0", "不稳定（0）"),
+            ("2", "中性（2）"),
+            ("4", "近稳定（4）"),
+            ("6", "稳定（6）"),
+            ("7", "强稳定第 1 层（7）"),
+            ("8", "强稳定第 2 层（8）"),
+            ("9", "强稳定第 3 层（9）"),
+        ])
+        SYN_STABILITY_CHOICES = _labels("synthesisStability", [
+            ("0", "不稳定（0）"),
+            ("2", "中性（2）"),
+            ("4", "近稳定（4）"),
+            ("6", "稳定（6）"),
+            ("7", "强稳定第 1 层（7）"),
+            ("8", "强稳定第 2 层（8）"),
+            ("9", "强稳定第 3 层（9）"),
+        ])
+        LAYOUT_CHOICES = _labels("synthesisLayoutStandard", [
+            ("true", "标准：3×Nomapping + 1×Mapping"),
+            ("false", "单张首种子"),
+        ])
+        COMPUTE_CHOICES = {}
+        for _key, _prefix in (
+                ("synthesisComputeProfiles", "计算风廓线"),
+                ("synthesisComputeWake", "计算尾流"),
+                ("synthesisComputeCurtailment", "计算限功率"),
+                ("synthesisComputeTemporal", "时序合成")):
+            COMPUTE_CHOICES[_key] = _labels(
+                _key, [("", "留空（写者默认）"),
+                       ("true", "{}：计算".format(_prefix)),
+                       ("false", "{}：不计算".format(_prefix))])
+        IEC_CHOICES = _labels("synthesisComputeIec", [
+            ("", "留空（写者默认）"), ("0", "不计算（0）"), ("1", "计算（1）")])
+        EXTREME_COMPUTE_CHOICES = _labels("synthesisComputeExtremeWind", [
+            ("", "留空（由 50 年风速自动决定）"), ("0", "不计算（0）"), ("1", "计算（1）")])
+        EXTREME_TYPE_CHOICES = _labels("synthesisExtremeWindType", [
+            ("0", "平均风速（10 分钟）"), ("1", "阵风（3 秒）")])
+        # 已保存的旧值（"2"/"true"）→ 对应标签；认不出的值保持原样（不猜）。
+        for _key, _mapping in label_maps.items():
+            _raw = str(current.get(_key) or "").strip()
+            if not _raw:
+                continue
+            for _label, _value in _mapping.items():
+                if _value == _raw:
+                    current[_key] = _label
+                    break
 
         # ── CFD ──
         cfd_tab = _tab("CFD 设置")
@@ -6816,9 +6945,9 @@ class LauncherApp:
                           else "disabled")
         _set_wind_hint()
 
-        _field(cfd_tab, "cfdStability", "热稳定度", "combo", "2",
-               "2=中性（MUP 默认）；-1=全部；0=不稳定；4=近稳定；6=稳定；7-9=强稳定三层",
-               [str(value) for value in range(-1, 10)])
+        _field(cfd_tab, "cfdStability", "热稳定度", "combo", "中性（2）",
+               "MUP 默认中性（2）；-1 表示全部类别；7-9 是强稳定三层",
+               STABILITY_CHOICES, readonly=True)
         _field(cfd_tab, "cfdMinHRes", "最小水平分辨率", "entry", "25",
                "写 DAS_InitialResolution_Horizontal；MUP 默认 25")
         _field(cfd_tab, "cfdMinVRes", "最小垂直分辨率", "entry", "4",
@@ -6846,9 +6975,10 @@ class LauncherApp:
 
         # ── 综合 ──
         syn_tab = _tab("综合设置")
-        _field(syn_tab, "synthesisLayoutStandard", "标准版式", "combo", "true",
-               "true=3×Nomapping（m=1/4/10）+1×Mapping；false=单张首种子",
-               ["true", "false"])
+        _field(syn_tab, "synthesisLayoutStandard", "标准版式", "combo",
+               "标准：3×Nomapping + 1×Mapping",
+               "标准版式=3 张 Nomapping（m=1/4/10）+1 张 Mapping；单张首种子=只建一张",
+               LAYOUT_CHOICES, readonly=True)
         _field(syn_tab, "synthesisNomappingConfig", "Nomapping 配置名", "entry",
                "Nomapping", "元素配置名（由 config sheet 创建；只含点元素）")
         _field(syn_tab, "synthesisMappingConfig", "Mapping 配置名", "entry",
@@ -6866,8 +6996,9 @@ class LauncherApp:
         _field(syn_tab, "synthesisWtTypeVersion", "机型版本", "entry", "",
                "可选：WTTypeVersion Name/Id；仅首种子有效。留空=按 Name TOP1，"
                "多版本时告警；克隆行不可填（版本来自克隆源）")
-        _field(syn_tab, "synthesisStability", "综合热稳定度", "entry", "2",
-               "2=中性（MUP 默认）；留空 = 写者默认")
+        _field(syn_tab, "synthesisStability", "综合热稳定度", "combo", "中性（2）",
+               "MUP 默认中性（2）；留空 = 写者默认",
+               SYN_STABILITY_CHOICES, readonly=True)
         _field(syn_tab, "synthesisDensity", "参考空气密度", "entry", "1.225",
                "MUP 默认 1.225（dbo.Parameters ReferenceAirDensity）；留空 = 写者默认")
         _field(syn_tab, "synthesisAltitude", "参考密度海拔", "entry", "0",
@@ -6879,11 +7010,13 @@ class LauncherApp:
                 ("synthesisComputeWake", "计算尾流"),
                 ("synthesisComputeCurtailment", "计算限功率"),
                 ("synthesisComputeTemporal", "时序合成")):
-            _field(syn_tab, key, label, "combo", "false",
-                   "MUP seed 默认 false；true / false；留空 = 写者默认",
-                   ["", "true", "false"])
-        _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "0",
-               "发送前置要求非 NULL；MUP seed 默认 0（0 / 1 / 留空）", ["", "0", "1"])
+            _field(syn_tab, key, label, "combo",
+                   "{}：不计算".format(label),
+                   "MUP seed 默认不计算；留空 = 写者默认",
+                   COMPUTE_CHOICES[key], readonly=True)
+        _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "不计算（0）",
+               "发送前置要求非 NULL；MUP seed 默认不计算；留空 = 写者默认",
+               IEC_CHOICES, readonly=True)
 
         # ── 极风 ──
         extreme_tab = _tab("极风设置")
@@ -6891,22 +7024,28 @@ class LauncherApp:
                reference_mast,
                "默认第一座测风塔；留空 = 写者保持 (NULL,0) 形状",
                [""] + mast_names)
-        _field(extreme_tab, "synthesisExtremeWindType", "极风类型", "combo", "0",
-               "0=平均风速（10 分钟，常用）；1=阵风（3 秒）", ["0", "1"])
+        _field(extreme_tab, "synthesisExtremeWindType", "极风类型", "combo",
+               "平均风速（10 分钟）",
+               "平均风速=10 分钟平均（常用）；阵风=3 秒阵风",
+               EXTREME_TYPE_CHOICES, readonly=True)
         _field(extreme_tab, "synthesisExtremeWindSpeed", "50 年回归风速（m/s）",
                "entry", "",
-               "填了风速会自动把「计算极风」改为 1；写者列 ExtremeWind_ReferenceSpeed")
+               "支持小数（如 38.7）；填了会自动把「计算极风」改为计算；"
+               "写者列 ExtremeWind_ReferenceSpeed")
         _field(extreme_tab, "synthesisExtremeWindSpeed100", "100 年回归风速（m/s）",
-               "entry", "", "可留空；写者列 ExtremeWind_ReferenceSpeed100Years")
-        _field(extreme_tab, "synthesisComputeExtremeWind", "计算极风", "combo", "0",
-               "0=关闭（默认）；1=打开；留空 = 填了 50 年风速就由写者自动打开",
-               ["", "0", "1"])
+               "entry", "",
+               "支持小数（如 42.3），可留空；写者列 ExtremeWind_ReferenceSpeed100Years")
+        _field(extreme_tab, "synthesisComputeExtremeWind", "计算极风", "combo",
+               "不计算（0）",
+               "默认关闭；填了 50 年风速会自动改为计算（仍可在这里显式改回）",
+               EXTREME_COMPUTE_CHOICES, readonly=True)
 
         def _extreme_speed_edited(*_args):
             speed = str(entries["synthesisExtremeWindSpeed"].get() or "").strip()
             compute = str(entries["synthesisComputeExtremeWind"].get() or "").strip()
-            if speed and compute in ("", "0"):
-                entries["synthesisComputeExtremeWind"].set("1")
+            # readonly 下拉里存的是标签；兼容旧项目里可能残留的裸数值。
+            if speed and compute in ("", "0", "不计算（0）"):
+                entries["synthesisComputeExtremeWind"].set("计算（1）")
 
         entries["synthesisExtremeWindSpeed"].trace_add(
             "write", _extreme_speed_edited)
@@ -6917,6 +7056,11 @@ class LauncherApp:
         def _save():
             values = {key: str(var.get() or "").strip()
                       for key, var in entries.items()}
+            # 标签 → 写者数值（readonly 下拉；手输的旧数值/别名原样保留）。
+            for _key, _mapping in label_maps.items():
+                _chosen = values.get(_key, "")
+                if _chosen in _mapping:
+                    values[_key] = _mapping[_chosen]
             # 写者约定字面 None（大小写敏感）；用户手输 none/NONE 也归一成它。
             if values.get("cfdMesoMicroCoupling", "").lower() == "none":
                 values["cfdMesoMicroCoupling"] = "None"
@@ -7403,23 +7547,42 @@ class LauncherApp:
                 label, text, count, "⚠ 本次将写入主库。" if prod else ""),
         }
 
-    def _wizard_confirm_prod_write(self, db):
-        """主库写入的逐次确认：必须原样输入库名。返回 True=确认执行。"""
+    def _wizard_confirm_prod_write(self, db, detail=None):
+        """主库写入的逐次确认：必须原样输入库名。返回 True=确认执行。
+
+        detail 只替换中间的业务说明（全链构建与资料库登记共用同一道门）。
+        """
+        detail = detail or (
+            "本次全链构建会直接写主库：新建的站点/元素/绘图/CFD/综合都进主库；"
+            "链失败时自动回滚只撤本次运行写入的对象。")
         typed = simpledialog.askstring(
             "确认写入主库",
-            "⚠ 目标库 {} 是 MUP 主库（生产库）。\n"
-            "本次全链构建会直接写主库：新建的站点/元素/绘图/CFD/综合都进主库；"
-            "链失败时自动回滚只撤本次运行写入的对象。\n\n"
-            "确认请输入库名 {}（取消=不执行）：".format(db, db),
+            "⚠ 目标库 {} 是 MUP 主库（生产库）。\n{}\n\n"
+            "确认请输入库名 {}（取消=不执行）：".format(db, detail, db),
             parent=getattr(self, "root", None))
         if typed is None:
             return False
         if str(typed).strip().lower() != str(db).strip().lower():
             self._datalayer_dlg(
-                "showwarning", "全链构建",
+                "showwarning", "确认写入主库",
                 "输入的库名与目标库不一致，已取消：没有写任何东西。")
             return False
         return True
+
+    @classmethod
+    def _register_vault_pairing_problem(cls, db, vault_root, work_dir=""):
+        """主库登记的 vault 配对检查（通过返回 None，否则返回可读原因）。
+
+        与全链构建设置 `_prod_vault_guard` 同一 owner：FTP 比 host/port/user，
+        本地比 MUP_PROD_VAULT_ROOT，且不得落在本项目产物目录内。
+        """
+        try:
+            import mup_excel_build as mb
+            from pathlib import Path as _Path
+            return mb._prod_vault_guard(
+                db, vault_root, _Path(work_dir) if work_dir else None)
+        except Exception as exc:  # noqa: BLE001 —— 检查不可用按失败处理
+            return "配对检查不可用：{}".format(exc)
 
     def _wizard_start(self):
         label = "全链构建"
