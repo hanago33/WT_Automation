@@ -659,20 +659,53 @@ class TestMastTxtOrchestration(unittest.TestCase):
         self.assertEqual(res.code, w.ImportCode.DB_GUARD)
         self.assertIn("--vault-root", res.message)
 
-    def test_mast_txt_temp_column_fails_closed_end_to_end(self):
-        # 复审 P1-1 端到端回归：Temp_50m_Avg [Deg C] 不得再被当风向 92 静默写库
+    def test_mast_txt_unknown_column_fails_closed_end_to_end(self):
+        # 复审 P1-1 端到端回归：认不出的列（Sig=风速标准差，无 DataSens 证据）
+        # 不得被静默跳过或写错物理含义，必须在转换阶段就 fail-closed。
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "mast-tim.txt"
+            txt.write_bytes(("Created by Windographer\r\n\r\nLatitude = N 46.3\r\n\r\n"
+                             "Date/Time\tAnem_50m_Avg [m/s]\tSig_50m_Avg []\t\r\n"
+                             "2023/04/02 00:00\t3.991\t0.42\t\r\n").encode("ascii"))
+            spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50)
+            res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=False,
+                        out_dir=Path(tmp) / "out", mast_txt=str(txt))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, w.ImportCode.INPUT)
+        self.assertIn("Sig_50m_Avg", res.message)
+        self.assertIn("mast-txt 转换失败", res.message)
+
+    def test_mast_txt_temp_column_is_ignored_not_written_as_direction(self):
+        """无 XML：温度列按「忽略(0)」处理并告警，绝不写成风向 92（端到端）。
+
+        本机没有可读副本库，所以用 spy 包住真实 convert 取报告，再用 mock 在矩阵
+        计算处截停——只验证转换层的列映射，不写任何库。
+        """
+        real_convert = mup_tim_convert.convert
+        seen = {}
+
+        def _spy(*args, **kwargs):
+            report = real_convert(*args, **kwargs)
+            seen.update(report)
+            return report
+
         with tempfile.TemporaryDirectory() as tmp:
             txt = Path(tmp) / "mast-tim.txt"
             txt.write_bytes(("Created by Windographer\r\n\r\nLatitude = N 46.3\r\n\r\n"
                              "Date/Time\tAnem_50m_Avg [m/s]\tTemp_50m_Avg [Deg C]\t\r\n"
                              "2023/04/02 00:00\t3.991\t-12.3\t\r\n").encode("ascii"))
             spec = w.MastSpec(name="x", latitude=0, longitude=0, elevation=0, height=50)
-            res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=False,
-                        out_dir=Path(tmp) / "out", mast_txt=str(txt))
-        self.assertFalse(res.ok)
-        self.assertEqual(res.code, w.ImportCode.INPUT)
-        self.assertIn("Temp_50m_Avg", res.message)
-        self.assertIn("mast-txt 转换失败", res.message)
+            with unittest.mock.patch.object(mup_tim_convert, "convert", _spy), \
+                    unittest.mock.patch.object(
+                        w, "compute_matrices_multi",
+                        return_value=w.ImportResult(False, w.ImportCode.COMPUTE, "stop-here")):
+                res = w.run(spec, w.SourceFiles(), "MUPLocalDb_zh_verify", apply=False,
+                            out_dir=Path(tmp) / "out", mast_txt=str(txt))
+        self.assertEqual(res.code, w.ImportCode.COMPUTE)      # 已越过转换，被 mock 截停
+        self.assertEqual([c["data_sens"] for c in seen["columns"]], [44])
+        self.assertEqual([c["family"] for c in seen["ignored_columns"]], ["温度"])
+        self.assertTrue(any("Temp_50m_Avg" in text and "忽略" in text
+                            for text in seen["warnings"]), seen["warnings"])
 
     def test_multi_height_rejects_tim_from(self):
         # 复审 P2-1：多高度分支对 --tim-from 与 --tim 同口径显式拒绝，不得静默丢弃

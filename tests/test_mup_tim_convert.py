@@ -180,30 +180,125 @@ class TestAutoDetection(unittest.TestCase):
 
 
 class TestAutoFailClosed(unittest.TestCase):
-    """复审 P1-1：无 XML 自动识别把非风速/风向列错归类 → 改为 fail-closed。"""
+    """复审 P1-1：无 XML 自动识别把非风速/风向列错归类 → 明确识别的不进时序、其余 fail-closed。"""
 
-    def test_temp_deg_c_column_fails_closed_and_lists_resolution(self):
-        # 复审实测复现：[Deg C] 命中旧 _DIR_RE 的 \bdeg → 温度被当成风向 92
+    def test_temp_deg_c_column_is_ignored_with_per_column_warning(self):
+        # 复审实测复现：[Deg C] 曾命中旧 _DIR_RE 的 \bdeg → 温度被当成风向 92。
+        # 现在改为「识别为温度 → 忽略(0) + 逐列告警」，但绝不能变成 92。
         header = "Date/Time\tAnem_50m_Avg [m/s]\tTemp_50m_Avg [Deg C]\t"
         with tempfile.TemporaryDirectory() as tmp:
             src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t-12.3"], header))
-            with self.assertRaises(tc.ConvertError) as ctx:
-                tc.convert(src, Path(tmp) / "a.tim")
-        msg = str(ctx.exception)
-        self.assertIn("Temp_50m_Avg", msg)
-        self.assertIn("--config-xml", msg)          # 解决方式 1：XML 人工列映射
-        self.assertIn("列名", msg)                   # 解决方式 2：修正源文件列名
+            out = Path(tmp) / "a.tim"
+            rep = tc.convert(src, out)
+            recs = tc.parse_tim(out.read_bytes())
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44])
+        self.assertEqual([c["header"] for c in rep["columns"]], ["Anem_50m_Avg [m/s]"])
+        self.assertEqual(recs[0][1], [(44, "3.99")])       # 温度列不在时序里，更不是 92
+        self.assertEqual(rep["ignored_columns"],
+                         [{"position": 3, "header": "Temp_50m_Avg [Deg C]",
+                           "family": "温度"}])
+        self.assertTrue(any("Temp_50m_Avg" in text and "忽略" in text
+                            for text in rep["warnings"]), rep["warnings"])
 
     def test_temp_2m_column_creates_no_fake_height_group(self):
-        # 复审实测：Temp_2m_Avg 的 2m 命中高度记号 → 造出假高度组、错误指向数量不一致
+        # 复审实测：Temp_2m_Avg 的 2m 曾命中高度记号 → 造出假高度组、错误指向数量不一致。
+        # 忽略列不参与高度分组，所以 2m 不会再变成一个层。
         header = "Date/Time\tAnem_50m_Avg [m/s]\tTemp_2m_Avg [Deg C]\t"
         with tempfile.TemporaryDirectory() as tmp:
             src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t-12.3"], header))
+            rep = tc.convert(src, Path(tmp) / "a.tim")
+        self.assertEqual(rep["heights"], [50.0])            # 没有 2m 假层
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44])
+
+    def test_known_non_wind_families_are_all_ignored(self):
+        # 内网「测风数据」常把温度/气压/湿度/降水/电池/TI 一起导出：逐列识别 → 忽略 + 告警
+        header = ("Date/Time\tAnem_50m_Avg [m/s]\tVane_50m_Avg [Deg]"
+                  "\tTemp_2m_Avg [Deg C]\tBarometric_Avg [hPa]\tRH_2m_Avg [%]"
+                  "\tPrecip_Sum [mm]\tBatt_Avg [V]\tTI_50m_Avg []\t")
+        row = ("2023/04/02 00:00\t3.991\t122.6\t-12.3\t980.5\t61\t0.2\t12.8\t0.11\t")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt([row], header))
+            rep = tc.convert(src, Path(tmp) / "a.tim")
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
+        self.assertEqual([c["family"] for c in rep["ignored_columns"]],
+                         ["温度", "气压", "湿度", "降水", "电池/电压", "湍流强度"])
+        # 逐列一条告警（不是一条笼统告警）
+        for header_text in ("Temp_2m_Avg", "Barometric_Avg", "RH_2m_Avg",
+                            "Precip_Sum", "Batt_Avg", "TI_50m_Avg"):
+            self.assertTrue(any(header_text in text and "忽略" in text
+                                for text in rep["warnings"]), header_text)
+
+    def test_unknown_column_still_fails_closed(self):
+        # 识别不出的列（Sig=风速标准差，无 DataSens 证据）必须继续 fail-closed
+        header = "Date/Time\tAnem_50m_Avg [m/s]\tSig_50m_Avg []\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t0.42"], header))
             with self.assertRaises(tc.ConvertError) as ctx:
                 tc.convert(src, Path(tmp) / "a.tim")
         msg = str(ctx.exception)
-        self.assertIn("Temp_2m_Avg", msg)
-        self.assertNotIn("个高度组", msg)   # 报错指向无法归类，不是造出 2m 假高度组的数量错位
+        self.assertIn("Sig_50m_Avg", msg)
+        self.assertIn("--config-xml", msg)
+
+    def test_self_contradictory_wind_unit_with_temp_name_fails_closed(self):
+        # 「Temp_50m [m/s]」同时含非风族名与风速单位：不静默丢数据，交给人判
+        header = "Date/Time\tAnem_50m_Avg [m/s]\tTemp_50m [m/s]\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t9.9"], header))
+            with self.assertRaises(tc.ConvertError) as ctx:
+                tc.convert(src, Path(tmp) / "a.tim")
+        self.assertIn("Temp_50m", str(ctx.exception))
+
+    def test_ws_wd_naming_is_recognized(self):
+        # 内网 C2536 实测列名口径：WS_140m_... [m/s] / WD_138m_... [°]（见该塔配置 XML）
+        header = "Date/Time\tWS_140m_Avg_Revised [m/s]\tWD_138m_Avg_Revised [°]\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t122.6"], header),
+                         encoding="utf-8")
+            rep = tc.convert(src, Path(tmp) / "a.tim", dry_run=True)
+        self.assertEqual([(c["data_sens"], c["height"]) for c in rep["columns"]],
+                         [(44, 140.0), (92, 140.0)])
+        self.assertEqual(rep["heights"], [140.0])
+
+    def test_single_speed_single_dir_mismatched_token_attaches_to_speed_layer(self):
+        # 内网 C2536 形状：表头风速 140m、风向 138m，而配置 XML 把风向 Height 定成 140。
+        # 单风速单风向时只有一个层位可挂 → 按风速层归组，但必须响亮告警（不许静默）。
+        header = "Date/Time\tWS_140m_Avg_Revised [m/s]\tWD_138m_Avg_Revised [°]\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t122.6"], header),
+                         encoding="utf-8")
+            rep = tc.convert(src, Path(tmp) / "a.tim", dry_run=True)
+        warn = [t for t in rep["warnings"] if "138" in t and "140" in t]
+        self.assertEqual(len(warn), 1, rep["warnings"])
+        self.assertIn("不一致", warn[0])
+        self.assertIn("传感器物理高度", warn[0])
+        self.assertIn("--config-xml", warn[0])
+
+    def test_dir_token_without_speed_token_keeps_single_layer(self):
+        # 反向形状：风速列没高度记号、风向列有 → 也不能拆出「只有风向」的层
+        header = "Date/Time\tAnem_Avg [m/s]\tWD_140m_Avg [°]\t"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t3.991\t122.6"], header),
+                         encoding="utf-8")
+            rep = tc.convert(src, Path(tmp) / "a.tim", dry_run=True)
+        self.assertEqual(rep["heights"], [0.0])              # 单层，高度由 --height 定
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
+        self.assertTrue(any("风速列没有" in text for text in rep["warnings"]),
+                        rep["warnings"])
+
+    def test_multi_channel_dir_only_layer_fails_closed_and_points_at_xml(self):
+        # 真歧义：两个风速层 + 一个 55m 的风向（谁也不对应）→ 55m 层没有风速，
+        # 无法计算风频，无 XML 时不许猜它属于哪层。
+        header = ("Date/Time\tAnem_40m_Avg [m/s]\tAnem_60m_Avg [m/s]"
+                  "\tWD_55m_Avg [°]\t")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = _write(tmp, "a.txt", _txt(["2023/04/02 00:00\t1.5\t2.5\t110"], header),
+                         encoding="utf-8")
+            with self.assertRaises(tc.ConvertError) as ctx:
+                tc.convert(src, Path(tmp) / "a.tim")
+        msg = str(ctx.exception)
+        self.assertIn("55", msg)
+        self.assertIn("--config-xml", msg)
+        self.assertIn("WD_55m_Avg", msg)
 
     def test_gust_same_height_duplicate_sens_fails_closed(self):
         # 复审 P3-4：Gust_50m [m/s] 与 Anem_50m 同高 → 组内两个 44 → fail-closed
