@@ -442,13 +442,22 @@ def vault_for_target_db(target_db, profiles, prod_root="", is_main=False,
 
     主库：配置声明了就用配置的 vault，否则生产 vault。
     副本库：**生产 vault 是共享 FTP 时主副库共用同一个**（2026-11-26 用户口径：
-    内网只有一个 .50 vault，副本库测试也写它）；本地/UNC 生产 vault 仍不自动
-    配给副本库，避免副本写入落进生产本地目录。
+    内网只有一个 .50 vault，副本库测试也写它）；副本库自己的连接条目声明了 FTP
+    vault 时优先用它。本地/UNC 生产 vault 仍不自动配给副本库，避免副本写入落进
+    生产本地目录。
     """
     text = _text(target_db)
     if not text:
         return None
     if text.lower().endswith(tuple(str(item).lower() for item in copy_suffixes)):
+        # 副本库自己也有连接配置时，优先用它声明的 FTP vault（内网
+        # 「Sandbox SQL Server」这类条目）；其次当前连接的 FTP、生产 vault。
+        for profile in profiles or []:
+            database = _text(((profile or {}).get("db") or {}).get("database"))
+            if database and database.lower() == text.lower():
+                value = profile_vault_value(profile)
+                if is_ftp_vault(value):
+                    return value
         value = profile_vault_value(active_profile) if active_profile else ""
         if not is_ftp_vault(value):
             value = _text(prod_root)

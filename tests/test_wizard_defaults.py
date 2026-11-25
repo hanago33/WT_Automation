@@ -253,8 +253,17 @@ class VaultTests(unittest.TestCase):
             wwd.vault_for_target_db("DEMO_verify", profiles, prod_root=r"D:\prod",
                                     is_main=False, active_profile=ftp_profile),
             "ftp://server/MUP")
-        # 当前连接 vault 是本地/UNC、生产 vault 也是本地时，副本库仍不自动配对。
+        # 副本库自己的连接条目（内网「Sandbox SQL Server」）声明了 FTP vault：
+        # 即使当前连接是本地库，也按该条目自动配对。
         local_only = [{"name": "A", "vault": {"kind": "local", "root": r"D:\vaults"}}]
+        sandbox = {"name": "Sandbox SQL Server", "db": {"database": "MUPDB_sandbox"},
+                   "vault": {"kind": "ftp", "uri": "ftp://newftpuser@10.102.96.50:21"}}
+        self.assertEqual(
+            wwd.vault_for_target_db("MUPDB_sandbox", [local_only[0], sandbox],
+                                    prod_root="", is_main=False,
+                                    active_profile=local_only[0]),
+            "ftp://newftpuser@10.102.96.50:21")
+        # 当前连接 vault 是本地/UNC、生产 vault 也是本地时，副本库仍不自动配对。
         self.assertIsNone(
             wwd.vault_for_target_db("DEMO_verify", local_only, prod_root=r"D:\prod",
                                     is_main=False, active_profile=local_only[0]))
