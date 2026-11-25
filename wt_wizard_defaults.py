@@ -47,6 +47,59 @@ TRANSIENT_PREVIEW_KEYS = (
     "targetEpsg", "turbineType", "cpVersion",
 )
 
+# 机型库直接选用（预览⑤ → 目标库扫描到的 WTType/版本）。
+# 与 .wtg 解析是互斥的两种来源：turbineSource=library 时工作簿写现有类型/版本引用
+# （existing-type/existing-version，只校验存在不写行），清除后回到 .wtg 解析。
+TURBINE_SOURCE_LIBRARY = "library"
+TURBINE_SOURCE_WTG = "wtg"
+TURBINE_LIBRARY_KEYS = (
+    "turbineSource", "turbineType", "cpVersion",
+    "turbineTypeId", "turbineVersionId", "turbineSourceDb",
+)
+
+
+def library_selection_active(params) -> bool:
+    """project.params.json 里是否已保存「机型库直接选用」。"""
+    return _text((params or {}).get("turbineSource")).lower() == TURBINE_SOURCE_LIBRARY
+
+
+def _object_name(obj) -> str:
+    """名字取值：字符串原样，库对象取 .name（未知类型按字符串化，不静默变空）。"""
+    if obj is None:
+        return ""
+    if isinstance(obj, str):
+        return _text(obj)
+    return _text(getattr(obj, "name", "")) or _text(obj)
+
+
+def library_selection_params(entry, version, db="", type_id="", version_id="") -> dict:
+    """一次机型库选择 → project.params.json 键值（界面与 fill 共用同一份口径）。
+
+    `entry`/`version` 可以给名字字符串，也可以给 `mup_turbine_library` 的
+    TurbineEntry/TurbineVersion 对象（按属性取名字与 Id）。
+    """
+    return {
+        "turbineSource": TURBINE_SOURCE_LIBRARY,
+        "turbineType": _object_name(entry),
+        "cpVersion": _object_name(version),
+        "turbineTypeId": _text(type_id) or _text(getattr(entry, "id", "")),
+        "turbineVersionId": _text(version_id) or _text(getattr(version, "id", "")),
+        "turbineSourceDb": _text(db) or _text(getattr(entry, "source_db", "")),
+    }
+
+
+def library_selection_label(params) -> str:
+    """状态栏/预览提示用一句话（空串 = 当前不是库内选择）。"""
+    params = params or {}
+    if not library_selection_active(params):
+        return ""
+    type_name = _text(params.get("turbineType"))
+    version = _text(params.get("cpVersion"))
+    db_name = _text(params.get("turbineSourceDb"))
+    return "库内机型 {}{}（{}）".format(
+        type_name or "（未命名）", " / " + version if version else "",
+        "库 " + db_name if db_name else "目标库")
+
 
 def generate_sector_directions(step) -> list[int]:
     """按步长生成整数度风向列表（MUP 口径，floor 到整数）。
@@ -248,18 +301,21 @@ def preview_param_defaults(summary=None, params=None, epsg=None,
         "{}；人工值必须与 tif GeoKeys 一致，否则工作簿生成阶段会拒绝".format(epsg_hint))
 
     parsed_turbine = _text(summary.get("turbine_type"))
+    library_selected = library_selection_active(params)
     value = saved("turbineType")
     rows["turbineType"] = entry(
         value or parsed_turbine,
-        saved_hint("解析值") if value else
-        ("解析值" if parsed_turbine else "未解析到；可手工填写"))
+        "库内选择（清空 = 回到 .wtg 解析）" if library_selected else
+        (saved_hint("解析值") if value else
+         ("解析值" if parsed_turbine else "未解析到；可手工填写或从机型库选用")))
 
     parsed_cp = _text(summary.get("cp_version"))
     value = saved("cpVersion")
     rows["cpVersion"] = entry(
         value or parsed_cp,
-        saved_hint("解析值") if value else
-        ("解析值" if parsed_cp else "未解析到；可手工填写"))
+        "库内选择（清空 = 回到 .wtg 解析）" if library_selected else
+        (saved_hint("解析值") if value else
+         ("解析值" if parsed_cp else "未解析到；可手工填写或从机型库选用")))
 
     return rows
 

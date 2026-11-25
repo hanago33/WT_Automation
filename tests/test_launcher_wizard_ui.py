@@ -1139,6 +1139,109 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(params.get("turbineType"), "OVERRIDE")
         self._close_dialogs()
 
+    def test_preview_has_turbine_library_picker(self):
+        """W19：预览⑤机型库是「机型 → 版本」两级列表 + 检索 + 清除选择。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        self.app._wizard_open_project_preview()
+        listboxes = self._dialog_widgets(tk.Listbox)
+        self.assertGreaterEqual(len(listboxes), 2, "机型/版本两级列表都应存在")
+        button_texts = [str(button.cget("text")) for button in self._preview_buttons()]
+        self.assertTrue(any("清除选择（回到 .wtg）" in text for text in button_texts),
+                        button_texts)
+        self.assertTrue(any(text.strip() == "检索" for text in button_texts), button_texts)
+        self._close_dialogs()
+
+    def test_preview_library_selection_persists_source_and_ids(self):
+        """W19：机型库两级列表选定后保存 → 机型/版本名 + 来源标记与 Id 一起落盘。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(
+                tmp, turbine_type="WT5000D220", cp_version="A.4-Cp0.409"))
+        self.app._wizard_open_project_preview()
+        # 真实路径是 Listbox 回调调用 wwd.library_selection_params；这里直接给同一份产物
+        # （回调本身只做「写状态 + 填两个输入框 + 提示」）。
+        self.app._wizard_library_selection = wwd.library_selection_params(
+            "WT6250D220-Test", "Cp0.429", db="MUPLocalDb_verify",
+            type_id="type-1", version_id="ver-1")
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("turbineSource"), "library")
+        self.assertEqual(params.get("turbineType"), "WT6250D220-Test")
+        self.assertEqual(params.get("cpVersion"), "Cp0.429")
+        self.assertEqual(params.get("turbineTypeId"), "type-1")
+        self.assertEqual(params.get("turbineVersionId"), "ver-1")
+        self.assertEqual(params.get("turbineSourceDb"), "MUPLocalDb_verify")
+        overrides = WT_Launcher.LauncherApp._wizard_param_overrides(params)
+        self.assertEqual(overrides["turbine_source"], "library")
+        self.assertEqual(overrides["turbine_type_id"], "type-1")
+        self.assertEqual(overrides["turbine_version_id"], "ver-1")
+        self._close_dialogs()
+
+    def test_preview_clear_library_selection_removes_whole_group(self):
+        """清除库内选择 → 整组键删除（含机型/版本名），回到 .wtg 解析。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "turbineSource": "library", "turbineType": "LIB-T",
+            "cpVersion": "v1", "turbineTypeId": "t-1",
+            "turbineVersionId": "ver-1", "turbineSourceDb": "db_verify",
+        }
+        self.assertTrue(wwd.library_selection_active(self.app.project_params))
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(
+                tmp, turbine_type="WT5000D220", cp_version="A.4-Cp0.409"))
+        self.app._wizard_open_project_preview()
+        # 预览打开时已记住库内选择（保存不动它就必须原样保留）
+        self.assertIsNotNone(getattr(self.app, "_wizard_library_selection", None))
+        # 模拟「清除选择（回到 .wtg）」按钮：清状态（真实按钮还会把输入框复位）
+        self.app._wizard_library_selection = None
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        for key in wwd.TURBINE_LIBRARY_KEYS:
+            self.assertNotIn(key, params, key)
+        self._close_dialogs()
+
+    def test_preview_library_selection_survives_save_without_touching(self):
+        """打开预览后直接保存：已保存的库内选择不能被当成「未编辑」而丢掉。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "turbineSource": "library", "turbineType": "LIB-T",
+            "cpVersion": "v1", "turbineTypeId": "t-1",
+            "turbineVersionId": "ver-1", "turbineSourceDb": "db_verify",
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        self.app._wizard_open_project_preview()
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("turbineSource"), "library")
+        self.assertEqual(params.get("turbineType"), "LIB-T")
+        self.assertEqual(params.get("cpVersion"), "v1")
+        self.assertEqual(params.get("turbineVersionId"), "ver-1")
+        self._close_dialogs()
+
     def test_advanced_defaults_prefill_mup_values(self):
         """详细设置不再留空：CFD/综合/极风的 MUP 默认值全部预填并可保存。"""
         import wt_project_workdir_parser as wp
