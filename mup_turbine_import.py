@@ -29,6 +29,15 @@
     `--on-existing skip` 可跳过导入、沿用库内既有机型（要求认证/设计/功率/推力齐全），
     `--on-existing replace` 把旧行改名归档（<name>~old-<8hex>，保留旧 Id 与既有引用）
     后用本次 .wtg 重建同名机型；全链预检命中时由总控台一次性选择跳过/覆盖。
+  · W19 `--on-existing add-version`：在**既有机型**下追加一个性能曲线版本。按
+    MTDWindTurbineType.Model 的 IL 证据（MUP 1.10.1 `MTDWindTurbineTypeQueryProvider`）：
+      `GetPowerCurves/GetThrustCurves/GetCurves` 用 `curve.Version == version` 过滤曲线，
+      `GetAvailableVersions(wttId)` 从**功率曲线的 `WTTypeCurve.Version` 去重**取版本。
+    所以一个版本 = 既有 `PowerCurves_Id`/`ThrustCurves_Id` 集合里 `Version=<版本名>` 的
+    2×N 条曲线行 + 一条 `WTTypeVersion`（Type=0）元数据行；只插版本行而不搬曲线会让
+    MUP 过滤出 0 条曲线（370e290 的旧实现就是这种伪成功，已移除 replace-version）。
+    Design/Certification/Hub/Document 是类型级共享，本路径不动；同密度只在**同一版本内**
+    冲突，跨版本允许同密度（`GetAvailableAirDensities` 也带版本）。
   · .wtg 原文不留存（与 GUI 一致：Vault WTTYPEDOCUMENTS 为空）；轮毂高度/海拔无库级落点，
     仅记录进 plan.json（GUI 建型后 WTTypeHubCollection 也为空）。
 
@@ -86,6 +95,8 @@ __all__ = [
     "description_prefix",
     "build_blobs",
     "build_plan",
+    "build_version_precheck",
+    "probe_curve_versions",
     "build_version_plan",
     "build_existing_reference_plan",
     "apply_plan",
@@ -126,9 +137,12 @@ DESIGN_DEFAULTS = {"number_of_blades": 3, "power_control": 1,
 
 # 同名机型处置：fail=拒绝（缺省，兼容既有行为）；skip=沿用库内既有机型；
 # replace=把旧行改名归档后用本次 .wtg 重建同名机型（旧行与既有引用都保留）；
-# add-version=机型已存在时只追加 WTTypeVersion 元数据行。
+# add-version=在既有机型下追加一个性能曲线版本（2×N 条曲线行 + 1 条版本元数据行）。
 TURBINE_ON_EXISTING_CHOICES = ("fail", "skip", "replace", "add-version")
-VERSION_ON_EXISTING_CHOICES = ("fail", "skip", "replace-version")
+# add-version 时版本名已有曲线行：fail=拒绝（缺省）；skip=什么都不写。
+# replace-version（370e290 的「只归档版本行」假实现）已移除：它不搬曲线，
+# MUP 按 Version 过滤得到 0 条曲线，属于伪造成功；需要换曲线请换版本名。
+VERSION_ON_EXISTING_CHOICES = ("fail", "skip")
 # WTType.Name / WTTypeVersion.Name 都是 nvarchar(250)（本机库 INFORMATION_SCHEMA 实测）。
 # 归档名 = 原名截断 + '~old-' + 8 hex。
 _ARCHIVE_SUFFIX = "~old-"
@@ -403,41 +417,85 @@ class WritePlan:
 
 @dataclass
 class TurbineVersionPlan:
-    """给既有 WTType 追加/替换一条版本元数据（不复制类型级曲线子树）。"""
+    """给既有 WTType 追加一个性能曲线版本（曲线行 + 版本元数据行）。
+
+    REA/dnfile 证据（MUP 1.10.1 `MTDWindTurbineTypeQueryProvider`）：
+    `GetPowerCurves/GetThrustCurves/GetCurves` 都用 `curve.Version == version`
+    过滤曲线，`GetAvailableVersions(wttId)` 从功率曲线的 `WTTypeCurve.Version`
+    去重得到版本；`WTTypeVersion` 只是版本元数据（没有曲线引用列）。
+    因此「一个版本」= **既有 power/thrust 集合里带该 Version 的 2×N 条曲线**
+    + 一条 `WTTypeVersion`（Type=0）行。只插版本行 = MUP 过滤出 0 条曲线。
+    """
     wttype_id: str
+    type_name: str
     version_id: str
     version_name: str
     sql: str
     rollback_sql: str
+    power_coll_id: str = ""
+    thrust_coll_id: str = ""
+    curves: list["PlannedCurve"] = field(default_factory=list)
+    # insert=本次新插版本行；reuse=版本行已存在（无曲线）直接复用
+    version_action: str = "insert"
+    requested_version_name: str = ""
     version_description: str = ""
     mode: str = "add-version"
     existing_version: dict[str, Any] = field(default_factory=dict)
-    archived: dict[str, Any] = field(default_factory=dict)
+    owner_id: str = ""
+    # 写前快照（写后校验「其他版本曲线数未变」的唯一依据）
+    before: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
     not_persisted: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def curve_count(self) -> int:
+        return len(self.curves)
+
     def to_dict(self) -> dict:
+        curve_rows = 2 * self.curve_count
+        version_rows = 1 if self.version_action == "insert" else 0
         return {
             "mode": self.mode,
             "wttype_id": self.wttype_id,
+            "type_name": self.type_name,
             "version_id": self.version_id,
             "version_name": self.version_name,
+            "requested_version_name": self.requested_version_name or self.version_name,
             "version_description": self.version_description,
-            "insert_count": 1,
+            "version_action": self.version_action,
+            "power_coll_id": self.power_coll_id,
+            "thrust_coll_id": self.thrust_coll_id,
+            "curve_count": self.curve_count,
+            "curve_insert_count": curve_rows,
+            "version_insert_count": version_rows,
+            "insert_count": curve_rows + version_rows,
+            "curves": [c.to_dict() for c in self.curves],
+            "owner_id": self.owner_id,
             "existing_version": dict(self.existing_version),
-            "archived": dict(self.archived),
+            "before": json.loads(json.dumps(self.before, ensure_ascii=False,
+                                            default=str)),
+            "warnings": list(self.warnings),
             "not_persisted": dict(self.not_persisted),
         }
 
 
 @dataclass
 class ExistingReferencePlan:
-    """既有类型/版本的只读引用计划：apply 不写行，只验证存在性。"""
+    """既有类型/版本的只读引用计划：apply 不写行，只验证存在性。
+
+    W19：除 `WTTypeVersion` 行之外，还要落在**曲线侧**核对——MUP 按
+    `WTTypeCurve.Version` 过滤曲线（`GetPowerCurves/GetThrustCurves`），
+    只有版本行、没有曲线行的版本在 MUP 里选不出任何曲线。
+    """
     wttype_id: str
     version_id: str
     type_name: str
     version_name: str
     wttype_ref: str
     version_ref: str
+    power_rows: int = 0
+    thrust_rows: int = 0
+    version_row: str = ""      # WTTypeVersion 侧命中的原文（大小写/空白可能与引用不同）
 
     def to_dict(self) -> dict:
         return {
@@ -446,8 +504,12 @@ class ExistingReferencePlan:
             "version_id": self.version_id,
             "type_name": self.type_name,
             "version_name": self.version_name,
+            "version_row": self.version_row,
             "wttype_ref": self.wttype_ref,
             "version_ref": self.version_ref,
+            "power_curve_rows": int(self.power_rows),
+            "thrust_curve_rows": int(self.thrust_rows),
+            "consistent": bool(self.power_rows > 0 and self.thrust_rows > 0),
             "insert_count": 0,
         }
 
@@ -1026,40 +1088,141 @@ def _version_matches(versions: list[dict], name: str,
     return [v for v in versions if str(v.get("name") or "").strip().casefold() == key]
 
 
-def _archive_version_name(db: str, wttype_id: str, name: str) -> str:
-    room = _WTTYPE_NAME_MAX - len(_ARCHIVE_SUFFIX) - 8
-    base = str(name or "")[:max(1, room)]
-    for _ in range(5):
-        candidate = base + _ARCHIVE_SUFFIX + uuid.uuid4().hex[:8]
+# --- 版本级曲线事实（只读）：MUP 按 WTTypeCurve.Version 过滤曲线 ----------------
+# REA/dnfile（MUP 1.10.1 `MTDWindTurbineTypeQueryProvider`）：
+#   GetPowerCurves/GetThrustCurves/GetCurves 都按 `curve.Version == version` 过滤；
+#   GetAvailableVersions(wttId) 从功率曲线 Version 去重；GetAvailableAirDensities 也带版本。
+# 所以「版本是否存在」必须以**曲线侧**为准：只有 WTTypeVersion 行、没有曲线行的版本
+# 在 MUP 里是空版本（0 条曲线），不能当可用版本。
+_CURVE_VERSION_HEX_EXPR = ("CONVERT(varchar(max), CONVERT(varbinary(500), "
+                           "ISNULL({column}, N'')), 2)")
+
+
+def _version_hex_expr(column: str = "Version") -> str:
+    """Version 文本 → UTF-16LE hex（sqlcmd 用 `|` 分列，原文里的 `|` 会把行拆错）。"""
+    return _CURVE_VERSION_HEX_EXPR.format(column=column)
+
+
+def _hex_to_text(value: Any) -> str:
+    """sqlcmd 输出的 UTF-16LE 十六进制列 → 原文；解不开按空串（不静默错位）。"""
+    text = str(value or "").strip()
+    if text[:2].lower() == "0x":
+        text = text[2:]
+    if not text:
+        return ""
+    try:
+        return bytes.fromhex(text).decode("utf-16-le", "replace")
+    except ValueError:
+        return ""
+
+
+def _curve_version_counts(db: str, collection_id: str) -> dict[str, int]:
+    """一个曲线集合的 Version → 行数（只读，供写前快照/写后「其他版本未变」比对）。"""
+    ident = str(collection_id or "").strip()
+    if not ident:
+        return {}
+    expr = _version_hex_expr("Version")
+    rows = _query_rows(
+        db,
+        "SELECT {expr}, COUNT(*) FROM dbo.WTTypeCurve "
+        "WHERE WTTypeCurveCollection_Id={coll} GROUP BY {expr};".format(
+            expr=expr, coll=_sql_literal(ident)))
+    counts: dict[str, int] = {}
+    for row in rows:
+        row = list(row) + [""] * (2 - len(row))
+        key = _hex_to_text(row[0])
         try:
-            rows = _query_rows(
-                db, "SELECT TOP 1 Id FROM dbo.WTTypeVersion WHERE WTType_Id="
-                    + _sql_literal(wttype_id) + " AND Name="
-                    + mw._sql_text(candidate) + ";")
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                "无法检查版本归档名是否已被占用: {}".format(exc))
-        if not rows:
-            return candidate
-    raise RuntimeError("连续 5 次生成的版本归档名都已存在")
+            count = int(row[1])
+        except (TypeError, ValueError):
+            raise RuntimeError("曲线版本计数列形状不符: {}".format(row))
+        counts[key] = counts.get(key, 0) + count
+    return counts
 
 
-def build_version_plan(db: str, type_name: str, version_name: str,
-                       type_id: Optional[str] = None,
-                       owner_id: Optional[str] = None,
-                       version_on_existing: str = "fail",
-                       version_description: Optional[str] = None) -> ImportResult:
-    """给既有 WTType 追加一条 WTTypeVersion 元数据行。
+def _version_curve_rows(db: str, collection_id: str, version_name: str) -> int:
+    """某个集合里 `Version = <name>` 的曲线行数（与 MUP 过滤口径同一 SQL 形状）。"""
+    rows = _query_rows(
+        db,
+        "SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id={coll} "
+        "AND Version={name};".format(coll=_sql_literal(collection_id),
+                                     name=mw._sql_text(version_name)))
+    try:
+        return int(rows[0][0]) if rows else 0
+    except (IndexError, TypeError, ValueError):
+        raise RuntimeError("曲线行数查询列形状不符: {}".format(rows))
 
-    REA（MUP 1.10.1）确认 WTTypeVersion 只承载 Name/Description/WTType_Id 等元数据；
-    曲线集合、Design、Certification、Hub/Document 都挂在类型级。因此这里**只写 1 行**，
-    不复制任何类型级子树。现有 schema 无法表达「同一类型下版本各自一套曲线」，该限制
-    由 dry-run/plan 明确记录，不能静默伪装成已支持。
+
+def _version_densities(db: str, collection_id: str, version_name: str) -> list[float]:
+    """某个集合里 `Version = <name>` 的既有空气密度（升序去重）。"""
+    rows = _query_rows(
+        db,
+        "SELECT DISTINCT CONVERT(varchar(40), CAST(AirDensity AS decimal(18,6))) "
+        "FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id={coll} "
+        "AND Version={name};".format(coll=_sql_literal(collection_id),
+                                     name=mw._sql_text(version_name)))
+    values: list[float] = []
+    for row in rows:
+        try:
+            values.append(float(row[0]))
+        except (IndexError, TypeError, ValueError):
+            continue
+    return sorted(values)
+
+
+def _density_conflicts(incoming: list[float], existing: list[float]) -> list[float]:
+    """同版本内密度冲突（跨版本允许）。库列 real，按 IEEE single 量化后比较。"""
+    known = {_f32(value) for value in existing}
+    hits: list[float] = []
+    for value in incoming:
+        if _f32(value) in known and not any(_f32(v) == _f32(value) for v in hits):
+            hits.append(float(value))
+    return hits
+
+
+def probe_curve_versions(db: str, power_coll_id: str, thrust_coll_id: str) -> dict:
+    """只读：两个曲线集合里实际出现过的 Version（MUP 版本选择的真值侧）。
+
+    与 `probe_existing_type` 的 `versions`（WTTypeVersion 行）分开报告——两侧不一致
+    就是「版本行有、曲线没有」的伪版本（MUP 选出来 0 条曲线）。
+    """
+    power = _curve_version_counts(db, power_coll_id)
+    thrust = _curve_version_counts(db, thrust_coll_id)
+    return {"power": dict(power), "thrust": dict(thrust),
+            "versions": sorted(set(power) | set(thrust))}
+
+
+def _canonical_version_text(name: str, version_row: dict,
+                            curve_versions: list[str]) -> str:
+    """版本名的库内原文：优先 WTTypeVersion.Name，其次曲线侧已有文本，最后用户输入。
+
+    大小写不同的版本名若被当成两个字符串写进 `WTTypeCurve.Version`，
+    `GetAvailableVersions` 会去重出两个版本——必须复用库内既有原文。
+    """
+    for item in (version_row.get("name") if version_row else None,
+                 *curve_versions):
+        text = str(item or "").strip()
+        if text and text.casefold() == name.casefold():
+            return text
+    return name
+
+
+def build_version_precheck(db: str, type_name: str, version_name: str,
+                           type_id: Optional[str] = None,
+                           version_on_existing: str = "fail",
+                           incoming_densities: Optional[list[float]] = None
+                           ) -> ImportResult:
+    """add-version 的只读预检：类型/子树/版本两侧一致/同版本密度冲突。
+
+    `run` 先用它 fail-fast（不启动 PowerShell 重建 blob），`build_version_plan`
+    再用同一份实现收口，避免「预检一套口径、写者另一套」。
+    返回 data：version_action(insert|reuse)、canonical version_name、version_id、
+    集合 Id、写前快照（power/thrust 版本行数）与既有密度。
     """
     if version_on_existing not in VERSION_ON_EXISTING_CHOICES:
         return ImportResult(
             False, ImportCode.INPUT,
-            "version_on_existing 只能是 {}（收到 {!r}）".format(
+            "version_on_existing 只能是 {}（收到 {!r}）；replace-version 已移除"
+            "（旧实现只归档版本行、不搬曲线，MUP 会按版本过滤出 0 条曲线）".format(
                 "/".join(VERSION_ON_EXISTING_CHOICES), version_on_existing))
     name = str(version_name or "").strip()
     if not name:
@@ -1092,91 +1255,284 @@ def build_version_plan(db: str, type_name: str, version_name: str,
             "既有 WTType 不能安全追加版本: {}".format(
                 existing.get("reason") or "类型级子树不完整"),
             data={"existing": existing})
+    wttype_id = str(existing.get("id") or "")
+    power_coll = str(existing.get("power") or "")
+    thrust_coll = str(existing.get("thrust") or "")
+    if not power_coll or not thrust_coll:
+        return ImportResult(
+            False, ImportCode.CONFLICT,
+            "既有 WTType 的功率/推力曲线集合引用为空，无法追加版本曲线",
+            data={"existing": existing})
+
+    try:
+        power_versions = _curve_version_counts(db, power_coll)
+        thrust_versions = _curve_version_counts(db, thrust_coll)
+        power_rows = _version_curve_rows(db, power_coll, name)
+        thrust_rows = _version_curve_rows(db, thrust_coll, name)
+        existing_densities = {
+            "power": _version_densities(db, power_coll, name),
+            "thrust": _version_densities(db, thrust_coll, name),
+        }
+    except Exception as exc:  # noqa: BLE001 —— 读不到曲线事实就 fail-closed
+        return ImportResult(
+            False, ImportCode.DB_GUARD,
+            "无法读取既有曲线版本/密度: {}".format(exc),
+            data={"existing": existing})
 
     matches = _version_matches(existing.get("versions") or [], name)
-    old_version: dict[str, Any] = {}
-    archived: dict[str, Any] = {}
-    if matches:
-        if len(matches) > 1:
-            return ImportResult(
-                False, ImportCode.CONFLICT,
-                "同名版本行不唯一（{} 行），无法确定替换哪一条".format(len(matches)),
-                data={"existing": existing, "versions": matches})
-        old_version = dict(matches[0])
-        if version_on_existing == "fail":
-            return ImportResult(
-                False, ImportCode.CONFLICT,
-                "风机类型 {} 已存在版本 {}".format(existing.get("name") or type_name, name),
-                data={"existing": existing, "version": old_version})
+    if len(matches) > 1:
+        return ImportResult(
+            False, ImportCode.CONFLICT,
+            "同名版本行不唯一（{} 行），无法确定追加到哪一条".format(len(matches)),
+            data={"existing": existing, "versions": matches})
+    version_row = dict(matches[0]) if matches else {}
+    curve_versions = sorted(set(power_versions) | set(thrust_versions))
+    canonical = _canonical_version_text(name, version_row, curve_versions)
+    facts = {
+        "existing": existing,
+        "requested_version_name": name,
+        "version_name": canonical,
+        "wttype_id": wttype_id,
+        "power_coll_id": power_coll,
+        "thrust_coll_id": thrust_coll,
+        "version_row": version_row,
+        "version_id": str(version_row.get("id") or ""),
+        "power_versions": power_versions,
+        "thrust_versions": thrust_versions,
+        "curve_versions": curve_versions,
+        "version_curve_rows": {"power": power_rows, "thrust": thrust_rows},
+        "existing_densities": existing_densities,
+    }
+    if power_rows or thrust_rows:
+        detail = "功率 {} 条 / 推力 {} 条".format(power_rows, thrust_rows)
         if version_on_existing == "skip":
             return ImportResult(
                 True, ImportCode.SKIPPED,
-                "版本已存在，按跳过策略沿用: {} / {}".format(
-                    existing.get("name") or type_name, name),
-                data={"skipped": True, "existing": existing,
-                      "version": old_version, "version_names": [
-                          v.get("name") for v in existing.get("versions") or []]})
-        try:
-            archived_name = _archive_version_name(
-                db, str(existing.get("id") or ""), name)
-        except RuntimeError as exc:
-            return ImportResult(False, ImportCode.DB_GUARD, str(exc))
-        archived = {"id": old_version.get("id"), "old_name": name,
-                    "archived_name": archived_name}
+                "版本已存在曲线行（{}），按跳过策略不写任何行: {} / {}".format(
+                    detail, existing.get("name") or type_name, canonical),
+                data={"skipped": True, "version_action": "blocked",
+                      "version_names": [v.get("name") for v in
+                                        existing.get("versions") or []],
+                      **facts})
+        return ImportResult(
+            False, ImportCode.CONFLICT,
+            "版本 {} 已存在曲线行（{}）：同一版本不能重复写曲线（不同版本可以同密度）；"
+            "如需另一套曲线请换 --version-name，或用 --version-on-existing skip 什么都不写"
+            .format(canonical, detail),
+            data={"version_action": "blocked", **facts})
 
-    resolved_owner, owner_err = _pick_owner(db, owner_id)
-    if not resolved_owner:
-        return ImportResult(False, ImportCode.DB_GUARD,
-                            "无法确定 OwnerId: " + (owner_err or "unknown"))
-    version_id = str(uuid.uuid4())
-    wttype_id = str(existing.get("id") or "")
-    stmts: list[str] = []
-    if archived:
+    version_action = "reuse" if version_row else "insert"
+    conflicts = _density_conflicts(
+        list(incoming_densities or []),
+        list(existing_densities.get("power") or []) + list(existing_densities.get("thrust") or []))
+    if conflicts:
+        return ImportResult(
+            False, ImportCode.CONFLICT,
+            "版本 {} 内空气密度重复：本次 {} 与库内既有密度重叠；同一版本内一个密度只能有"
+            "一套功率+推力曲线（手册 §1.19.6；不同版本可以同密度）".format(
+                canonical, "、".join("{:g}".format(v) for v in conflicts)),
+            data={"version_action": version_action, "density_conflicts": conflicts, **facts})
+    return ImportResult(
+        True, ImportCode.OK, "版本追加预检通过", data={
+            "version_action": version_action,
+            "power_rows_for_version": power_rows,
+            "thrust_rows_for_version": thrust_rows,
+            **facts,
+        })
+
+
+def build_version_plan(db: str, type_name: str, version_name: str,
+                       type_id: Optional[str] = None,
+                       owner_id: Optional[str] = None,
+                       version_on_existing: str = "fail",
+                       version_description: Optional[str] = None,
+                       curves: Optional[list[CurveInput]] = None,
+                       precheck: Optional[dict] = None,
+                       wtg_meta: Optional[dict] = None) -> ImportResult:
+    """给既有 WTType 追加一个性能曲线版本（2×N 条曲线行 + 1 条版本行）。
+
+    曲线写进**既有的** `PowerCurves_Id`/`ThrustCurves_Id` 集合，`Version=<版本名>`；
+    `WTTypeVersion` 只在版本行不存在时插 1 行（Type=0），已存在（且无曲线）时复用。
+    Design/Certification/Hub/Document 是类型级共享，本路径一律不动。
+    单事务；rollback 只删本次新增的曲线行（按新 Id）与本次新增的版本行。
+    """
+    if curves is None or not curves:
+        return ImportResult(
+            False, ImportCode.INPUT,
+            "add-version 需要曲线来源：--wtg 或 --curves-json 至少给一个（解析后曲线不能为空）")
+    inputs = list(curves)
+    for curve in inputs:
+        if float(curve.air_density) <= 0:
+            return ImportResult(False, ImportCode.INPUT,
+                                "空气密度必须为正数（{}）".format(curve.air_density))
+        if not curve.power_blob or not curve.thrust_blob:
+            return ImportResult(False, ImportCode.INPUT,
+                                "曲线 blob 为空，拒绝写库（AirDensity={}）"
+                                .format(curve.air_density))
+    duplicates = dense_duplicates([CurveSet(air_density=c.air_density) for c in inputs])
+    if duplicates:
+        return _density_conflict_result(duplicates, source="本次追加")
+    if precheck is None:
+        checked = build_version_precheck(
+            db, type_name, version_name, type_id=type_id,
+            version_on_existing=version_on_existing,
+            incoming_densities=[c.air_density for c in inputs])
+    else:
+        checked = ImportResult(True, ImportCode.OK, "使用已有预检事实",
+                               data=dict(precheck))
+    if not checked.ok or checked.code == ImportCode.SKIPPED:
+        return checked
+    facts = checked.data
+    version_action = str(facts.get("version_action") or "insert")
+    canonical = str(facts.get("version_name") or version_name).strip()
+    wttype_id = str(facts.get("wttype_id") or "")
+    power_coll = str(facts.get("power_coll_id") or "")
+    thrust_coll = str(facts.get("thrust_coll_id") or "")
+    existing = facts.get("existing") or {}
+    version_row = dict(facts.get("version_row") or {})
+
+    resolved_owner = ""
+    if version_action == "insert":
+        resolved_owner, owner_err = _pick_owner(db, owner_id)
+        if not resolved_owner:
+            return ImportResult(False, ImportCode.DB_GUARD,
+                                "无法确定 OwnerId: " + (owner_err or "unknown"))
+
+    version_id = str(version_row.get("id") or uuid.uuid4())
+    warnings: list[str] = []
+    if version_action == "reuse":
+        warnings.append(
+            "版本行已存在（Id={}）且该版本没有任何曲线行：复用该行，只追加本次 {} 条曲线；"
+            "版本行本身（含 Description）不改写".format(version_id, len(inputs)))
+        if str(version_description or "").strip():
+            warnings.append(
+                "本次给了 --version-description，但复用既有版本行时不改写旧行，"
+                "该 Description 未落库")
+    rows = [{"air_density": float(c.air_density), "version": canonical,
+             "power_curve_id": str(uuid.uuid4()), "thrust_curve_id": str(uuid.uuid4()),
+             "power_blob": c.power_blob, "thrust_blob": c.thrust_blob} for c in inputs]
+
+    stmts: list[str] = [
+        # 防漂移：既有类型行与集合引用必须仍是预检时那一份（计划之后被人改名/改引用，
+        # 往别的集合里塞曲线就会造出「挂在别人机型下」的版本）。
+        # RAISERROR + RETURN：RETURN 立即结束本批，COMMIT 不会执行，事务随连接关闭回滚
+        # （不依赖 XACT_ABORT 对 RAISERROR 的处理细节）。
+        "IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE Id={id} AND Name={name} "
+        "AND PowerCurves_Id={power} AND ThrustCurves_Id={thrust}) "
+        "BEGIN RAISERROR('add-version target changed: WTType row/collections drifted',16,1); "
+        "RETURN; END;".format(
+            id=_sql_literal(wttype_id),
+            name=mw._sql_text(str(existing.get("name") or type_name)),
+            power=_sql_literal(power_coll), thrust=_sql_literal(thrust_coll)),
+    ]
+    for row in rows:
         stmts.append(
-            "UPDATE dbo.WTTypeVersion SET Name=" + mw._sql_text(archived["archived_name"]) +
-            ", ModificationDateTime=SYSDATETIME() WHERE Id=" + _sql_literal(archived["id"]) +
-            " AND Name=" + mw._sql_text(archived["old_name"]) + ";\n"
-            "IF @@ROWCOUNT <> 1 RAISERROR('archive failed: WTTypeVersion row changed',16,1);")
-    stmts.append(
-        "INSERT INTO dbo.WTTypeVersion (Id,Name,Description,CreationDateTime,"
-        "ModificationDateTime,CreationUserId,ModificationUserId,Type,WTType_Id) VALUES ("
-        f"{_sql_literal(version_id)},{mw._sql_text(name)},"
-        f"{mw._sql_text(version_description) if version_description else 'NULL'},"
-        "SYSDATETIME(),SYSDATETIME()," + _sql_literal(resolved_owner) + "," +
-        _sql_literal(resolved_owner) + f",0,{_sql_literal(wttype_id)});")
+            "INSERT INTO dbo.WTTypeCurve (Id,PersistedValues,AirDensity,"
+            "WTTypeCurveCollection_Id,IsRews,Version,Discriminator,TurbulenceIntensity) "
+            "VALUES ({cid},{blob},CAST({rho} AS real),{coll},0,{ver},{disc},{ti});".format(
+                cid=_sql_literal(row["power_curve_id"]),
+                blob=_sql_hex(row["power_blob"]), rho=_sql_float(row["air_density"]),
+                coll=_sql_literal(power_coll), ver=mw._sql_text(canonical),
+                disc=_sql_literal(DISC_POWER_CURVE),
+                ti=_sql_float(TI_UNSET_SENTINEL)))
+        stmts.append(
+            "INSERT INTO dbo.WTTypeCurve (Id,PersistedValues,AirDensity,"
+            "WTTypeCurveCollection_Id,IsRews,Version,Discriminator,TurbulenceIntensity) "
+            "VALUES ({cid},{blob},CAST({rho} AS real),{coll},0,{ver},{disc},NULL);".format(
+                cid=_sql_literal(row["thrust_curve_id"]),
+                blob=_sql_hex(row["thrust_blob"]), rho=_sql_float(row["air_density"]),
+                coll=_sql_literal(thrust_coll), ver=mw._sql_text(canonical),
+                disc=_sql_literal(DISC_THRUST_CURVE)))
+    if version_action == "insert":
+        stmts.append(
+            "IF EXISTS (SELECT 1 FROM dbo.WTTypeVersion WHERE WTType_Id={type} "
+            "AND Name={name}) BEGIN RAISERROR('add-version: version row appeared',16,1); "
+            "RETURN; END;".format(type=_sql_literal(wttype_id),
+                                  name=mw._sql_text(canonical)))
+        stmts.append(
+            "INSERT INTO dbo.WTTypeVersion (Id,Name,Description,CreationDateTime,"
+            "ModificationDateTime,CreationUserId,ModificationUserId,Type,WTType_Id) VALUES ("
+            f"{_sql_literal(version_id)},{mw._sql_text(canonical)},"
+            f"{mw._sql_text(version_description) if version_description else 'NULL'},"
+            "SYSDATETIME(),SYSDATETIME()," + _sql_literal(resolved_owner) + "," +
+            _sql_literal(resolved_owner) + f",0,{_sql_literal(wttype_id)});")
     sql = "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n" + \
         "\n".join(stmts) + "\nCOMMIT;\n"
+
+    curve_ids = [i for row in rows
+                 for i in (row["power_curve_id"], row["thrust_curve_id"])]
     rollback = (
         "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
-        f"DELETE FROM dbo.WTTypeVersion WHERE Id={_sql_literal(version_id)};\n")
-    if archived:
+        "DELETE FROM dbo.WTTypeCurve WHERE Id IN (" +
+        ",".join(_sql_literal(i) for i in curve_ids) + ");\n"
+        "IF @@ROWCOUNT <> {} BEGIN RAISERROR('rollback: new curve rows changed',16,1); "
+        "RETURN; END;\n".format(len(curve_ids)))
+    if version_action == "insert":
         rollback += (
-            "UPDATE dbo.WTTypeVersion SET Name=" + mw._sql_text(archived["old_name"]) +
-            " WHERE Id=" + _sql_literal(archived["id"]) +
-            " AND Name=" + mw._sql_text(archived["archived_name"]) + ";\n"
-            "IF @@ROWCOUNT <> 1 RAISERROR('restore failed: archived version changed',16,1);\n")
+            "DELETE FROM dbo.WTTypeVersion WHERE Id={id} AND WTType_Id={type} AND Name={name};\n"
+            "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('rollback: new version row changed',16,1); "
+            "RETURN; END;\n"
+            .format(id=_sql_literal(version_id), type=_sql_literal(wttype_id),
+                    name=mw._sql_text(canonical)))
     rollback += "COMMIT;\n"
+
+    before = {
+        "power": dict(facts.get("power_versions") or {}),
+        "thrust": dict(facts.get("thrust_versions") or {}),
+        "version_name": canonical,
+        "power_rows_for_version": int(facts.get("power_rows_for_version") or 0),
+        "thrust_rows_for_version": int(facts.get("thrust_rows_for_version") or 0),
+        "type_rows": 1,
+        "version_rows_for_name": 1 if version_row else 0,
+    }
+    not_persisted: dict[str, Any] = {}
+    if wtg_meta:
+        for key in ("hub_height_m", "elevation_m", "manufacturer",
+                    "suggested_heights", "wtg_file"):
+            if wtg_meta.get(key) not in (None, [], ""):
+                not_persisted[key] = wtg_meta[key]
+    not_persisted["schema_scope"] = (
+        "曲线按 WTTypeCurve.Version 过滤（GetPowerCurves/GetThrustCurves），本版本新增 "
+        "2×{} 条曲线行{}；Design/Certification/Hub/Document 仍为类型级共享"
+        "（MUP 1.10.1 schema 没有版本级子表）".format(
+            len(rows), "与 1 条 WTTypeVersion 元数据行" if version_action == "insert"
+            else "（复用既有版本行）"))
     plan = TurbineVersionPlan(
-        wttype_id=wttype_id, version_id=version_id, version_name=name,
+        wttype_id=wttype_id,
+        type_name=str(existing.get("name") or type_name),
+        version_id=version_id,
+        version_name=canonical,
+        requested_version_name=str(version_name or ""),
         version_description=str(version_description or ""),
         sql=sql, rollback_sql=rollback,
-        mode="replace-version" if archived else "add-version",
-        existing_version=old_version, archived=archived,
-        not_persisted={
-            "schema_limitation": (
-                "MUP 1.10.1 schema stores power/thrust curve sets on WTType; "
-                "WTTypeVersion is metadata-only. This version shares the existing "
-                "type-level curves and does not create a distinct curve set."),
-        })
-    return ImportResult(True, ImportCode.OK, "版本写入计划已生成",
+        power_coll_id=power_coll, thrust_coll_id=thrust_coll,
+        curves=[PlannedCurve(air_density=row["air_density"], version=row["version"],
+                             power_curve_id=row["power_curve_id"],
+                             thrust_curve_id=row["thrust_curve_id"],
+                             power_blob=row["power_blob"], thrust_blob=row["thrust_blob"])
+                for row in rows],
+        version_action=version_action,
+        mode="add-version",
+        existing_version=version_row,
+        owner_id=resolved_owner,
+        before=before,
+        warnings=warnings,
+        not_persisted=not_persisted,
+    )
+    return ImportResult(True, ImportCode.OK, "版本追加计划已生成",
                         data={"plan": plan.to_dict(), "plan_obj": plan,
-                              "existing": existing})
+                              "existing": existing, "precheck": facts})
 
 
 def build_existing_reference_plan(db: str, type_ref: str, version_ref: str,
                                   type_id: Optional[str] = None,
                                   version_id: Optional[str] = None) -> ImportResult:
-    """解析「直接选用机型库」引用；apply 时只验证存在，不写任何行。"""
+    """解析「直接选用机型库」引用；apply 时只验证存在，不写任何行。
+
+    W19：两侧一致才算可用——`WTTypeVersion` 有该版本行，**且**功率/推力集合里
+    `Version=<name>` 的曲线行都存在（MUP 按曲线 Version 过滤；只认版本行的旧读法
+    会把 370e290 遗留的「空版本」当可用版本，实际进 MUP 是 0 条曲线）。
+    """
     existing = _resolve_type(db, type_id, type_ref)
     if not existing.get("checked"):
         return ImportResult(False, ImportCode.DB_GUARD,
@@ -1195,6 +1551,25 @@ def build_existing_reference_plan(db: str, type_ref: str, version_ref: str,
             False, ImportCode.DB_GUARD,
             "无法读取既有版本列表: {}".format(existing.get("version_error")),
             data={"existing": existing})
+    power_coll = str(existing.get("power") or "")
+    thrust_coll = str(existing.get("thrust") or "")
+    try:
+        power_versions = _curve_version_counts(db, power_coll) if power_coll else {}
+        thrust_versions = _curve_version_counts(db, thrust_coll) if thrust_coll else {}
+    except Exception as exc:  # noqa: BLE001
+        return ImportResult(
+            False, ImportCode.DB_GUARD,
+            "无法读取既有曲线版本: {}".format(exc),
+            data={"existing": existing})
+    curve_versions = sorted(set(power_versions) | set(thrust_versions))
+
+    def _curve_rows(collection_id: str, name: str) -> int:
+        if not collection_id or not name:
+            return 0
+        counts = power_versions if collection_id == power_coll else thrust_versions
+        return sum(count for text, count in counts.items()
+                   if text.strip().casefold() == name.strip().casefold())
+
     matches = _version_matches(existing.get("versions") or [], version_ref, version_id)
     if len(matches) > 1:
         return ImportResult(
@@ -1204,29 +1579,77 @@ def build_existing_reference_plan(db: str, type_ref: str, version_ref: str,
     if not matches:
         available = "、".join(
             str(v.get("name")) for v in existing.get("versions") or [] if v.get("name"))
+        # 曲线侧有、版本侧没有 = 数据不一致；把两侧事实一起报出来（不静默当不存在）。
+        curve_only = [text for text in curve_versions
+                      if text.strip().casefold() == str(version_ref or "").strip().casefold()]
+        detail = ("；曲线侧存在同名 Version（{}）但 WTTypeVersion 缺行——数据不一致，"
+                  "请先用 add-version 补齐版本元数据".format(", ".join(curve_only))
+                  if curve_only else "")
         return ImportResult(
             False, ImportCode.PRECONDITION,
-            "机型 {} 下不存在版本 {}；可用版本：{}".format(
+            "机型 {} 下不存在版本 {}；可用版本：{}{}".format(
                 existing.get("name") or type_ref, version_ref or version_id,
-                available or "（无）"),
-            data={"existing": existing})
+                available or "（无）", detail),
+            data={"existing": existing, "curve_versions": curve_versions})
     version = matches[0]
+    version_name = str(version.get("name") or version_ref or "")
+    power_rows = _curve_rows(power_coll, version_name)
+    thrust_rows = _curve_rows(thrust_coll, version_name)
     plan = ExistingReferencePlan(
         wttype_id=str(existing.get("id") or ""),
         version_id=str(version.get("id") or ""),
         type_name=str(existing.get("name") or type_ref or ""),
-        version_name=str(version.get("name") or version_ref or ""),
+        version_name=version_name,
         wttype_ref=str(type_ref or existing.get("name") or ""),
-        version_ref=str(version_ref or version.get("name") or ""))
+        version_ref=str(version_ref or version.get("name") or ""),
+        power_rows=power_rows,
+        thrust_rows=thrust_rows,
+        version_row=version_name)
+    if not power_rows or not thrust_rows:
+        missing = [label for label, rows in (("功率", power_rows), ("推力", thrust_rows))
+                   if not rows]
+        return ImportResult(
+            False, ImportCode.PRECONDITION,
+            "版本 {}/{} 在曲线侧缺{}/或为 0 条（功率 {} 条、推力 {} 条）：MUP 按 "
+            "WTTypeCurve.Version 过滤，该版本选不出完整曲线；请先用 "
+            "--on-existing add-version 补写曲线".format(
+                plan.type_name, plan.version_name, "/".join(missing) if missing else "行",
+                power_rows, thrust_rows),
+            data={"existing": existing, "version": version,
+                  "curve_versions": curve_versions, "power_curve_rows": power_rows,
+                  "thrust_curve_rows": thrust_rows})
     return ImportResult(
         True, ImportCode.SKIPPED,
-        "沿用库内机型 {}/{}（只校验存在，不写库）".format(
-            plan.type_name, plan.version_name),
+        "沿用库内机型 {}/{}（曲线侧一致：功率 {} 条 / 推力 {} 条；只校验存在，不写库）"
+        .format(plan.type_name, plan.version_name, power_rows, thrust_rows),
         data={"skipped": True, "verified": True, "plan": plan.to_dict(),
-              "plan_obj": plan, "existing": existing, "version": version})
+              "plan_obj": plan, "existing": existing, "version": version,
+              "curve_versions": curve_versions})
 
 
 def _verify_version(db: str, plan: TurbineVersionPlan) -> ImportResult:
+    """写后校验：类型行未变、版本行恰 1、每集合 Version=<name> 行数 = N、他版本未变。"""
+    n = len(plan.curves)
+    expected_power = dict(plan.before.get("power") or {})
+    expected_thrust = dict(plan.before.get("thrust") or {})
+    version_name = plan.version_name
+    expected_power[version_name] = expected_power.get(version_name, 0) + n
+    expected_thrust[version_name] = expected_thrust.get(version_name, 0) + n
+    try:
+        rows = _query_rows(
+            db,
+            "SELECT (SELECT COUNT(*) FROM dbo.WTType WHERE Id={id}),"
+            "(SELECT COUNT(*) FROM dbo.WTType WHERE Name={name}),"
+            "(SELECT COUNT(*) FROM dbo.WTType WHERE Id={id} AND Name={name});".format(
+                id=_sql_literal(plan.wttype_id),
+                name=mw._sql_text(plan.type_name)))
+    except Exception as exc:  # noqa: BLE001
+        return ImportResult(False, ImportCode.VERIFY, "版本写后校验失败: {}".format(exc))
+    if not rows or [int(v) for v in rows[0][:3]] != [1, 1, 1]:
+        return ImportResult(
+            False, ImportCode.VERIFY,
+            "类型行写后校验不一致（行数/名称变化）: got={} expected=[1, 1, 1]".format(
+                rows[0] if rows else None))
     try:
         rows = _query_rows(
             db,
@@ -1236,34 +1659,59 @@ def _verify_version(db: str, plan: TurbineVersionPlan) -> ImportResult:
             " WHERE WTType_Id={type} AND Name={name});".format(
                 id=_sql_literal(plan.version_id),
                 type=_sql_literal(plan.wttype_id),
-                name=mw._sql_text(plan.version_name)))
+                name=mw._sql_text(version_name)))
+        if not rows or [int(v) for v in rows[0][:2]] != [1, 1]:
+            return ImportResult(
+                False, ImportCode.VERIFY,
+                "版本行写后校验不一致: got={} expected=[1, 1]".format(
+                    rows[0] if rows else None))
+        power_now = _curve_version_counts(db, plan.power_coll_id)
+        thrust_now = _curve_version_counts(db, plan.thrust_coll_id)
     except Exception as exc:  # noqa: BLE001
         return ImportResult(False, ImportCode.VERIFY, "版本写后校验失败: {}".format(exc))
-    if not rows or [int(v) for v in rows[0][:2]] != [1, 1]:
-        return ImportResult(
-            False, ImportCode.VERIFY,
-            "版本写后校验不一致: got={} expected=[1, 1]".format(rows[0] if rows else None))
-    if plan.archived:
-        try:
-            rows = _query_rows(
-                db, "SELECT COUNT(*) FROM dbo.WTTypeVersion WHERE Id={} AND Name={};"
-                .format(_sql_literal(plan.archived.get("id")),
-                        mw._sql_text(plan.archived.get("archived_name"))))
-        except Exception as exc:  # noqa: BLE001
-            return ImportResult(False, ImportCode.VERIFY,
-                                "版本归档校验失败: {}".format(exc))
-        if not rows or int(rows[0][0]) != 1:
-            return ImportResult(False, ImportCode.VERIFY, "版本归档校验不一致")
+    for label, expected, actual in (("功率", expected_power, power_now),
+                                    ("推力", expected_thrust, thrust_now)):
+        if actual != expected:
+            diff = {"missing": {k: v for k, v in expected.items()
+                                if actual.get(k) != v},
+                    "unexpected": {k: v for k, v in actual.items()
+                                   if expected.get(k) != v}}
+            return ImportResult(
+                False, ImportCode.VERIFY,
+                "{}曲线写后校验不一致（版本={} 期望 {} 条）：{}".format(
+                    label, version_name, n, diff))
+    for idx, curve in enumerate(plan.curves, 1):
+        for mode, blob, curve_id in (("功率", curve.power_blob, curve.power_curve_id),
+                                     ("推力", curve.thrust_blob, curve.thrust_curve_id)):
+            try:
+                rows = _query_rows(
+                    db,
+                    "SELECT CASE WHEN PersistedValues=%s THEN 1 ELSE 0 END "
+                    "FROM dbo.WTTypeCurve WHERE Id=%s;"
+                    % (_sql_hex(blob), _sql_literal(curve_id)))
+            except Exception as exc:  # noqa: BLE001
+                return ImportResult(False, ImportCode.VERIFY, f"blob 写入比对失败: {exc}")
+            if not rows:
+                return ImportResult(
+                    False, ImportCode.VERIFY,
+                    f"第 {idx}/{n} 条追加曲线的{mode}行不存在（AirDensity={curve.air_density}）")
+            if int(rows[0][0]) != 1:
+                return ImportResult(
+                    False, ImportCode.VERIFY,
+                    f"追加曲线 blob 不一致: 第 {idx}/{n} 条（AirDensity={curve.air_density}）{mode}")
     return ImportResult(
         True, ImportCode.OK, "版本写后校验通过",
         data={"counts": [1, 1], "wttype_id": plan.wttype_id,
-              "version_id": plan.version_id,
-              "archived": dict(plan.archived)})
+              "version_id": plan.version_id, "version_name": version_name,
+              "version_action": plan.version_action,
+              "curve_counts": {"power": expected_power.get(version_name),
+                               "thrust": expected_thrust.get(version_name)},
+              "curve_count": n})
 
 
 def apply_version_plan(db: str, plan: TurbineVersionPlan,
                        allow_prod: bool = False) -> ImportResult:
-    """单事务写一条版本行；校验失败自动按 rollback.sql 撤销本次新增/归档。"""
+    """单事务写「曲线行 + 版本行」；校验失败自动按 rollback.sql 撤销本次新增。"""
     if mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
@@ -1315,7 +1763,8 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
                owner_id: Optional[str] = None,
                air_density: Optional[float] = None,
                curves: Optional[list[CurveInput]] = None,
-               on_existing: str = "fail") -> ImportResult:
+               on_existing: str = "fail",
+               version_description: Optional[str] = None) -> ImportResult:
     """生成落库计划。
 
     P1-11（2026-11-14）：`curves` 给出时按 N 条曲线写——每条曲线（一个 AirDensity）两根
@@ -1483,7 +1932,8 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
     stmts.append(
         "INSERT INTO dbo.WTTypeVersion (Id,Name,Description,CreationDateTime,ModificationDateTime,"
         "CreationUserId,ModificationUserId,Type,WTType_Id) VALUES ("
-        f"{_sql_literal(ids['version'])},{mw._sql_text(spec.version_name)},NULL,"
+        f"{_sql_literal(ids['version'])},{mw._sql_text(spec.version_name)},"
+        f"{mw._sql_text(version_description) if version_description else 'NULL'},"
         "SYSDATETIME(),SYSDATETIME()," + _sql_literal(resolved_owner) + "," +
         _sql_literal(resolved_owner) + f",0,{_sql_literal(ids['wttype'])});")
 
@@ -1676,6 +2126,99 @@ def _curve_sets_from_parse(parsed: ImportResult) -> list[CurveSet]:
     return out
 
 
+def _collect_curve_sets(sources: list["CurveSource"], default_version: str
+                        ) -> ImportResult:
+    """逐来源解析 .wtg → [(CurveSet, version)]；首份 meta 一并带回。
+
+    `air_density` 覆盖只对「一个文件一套曲线」无歧义：多表文件必须让每张表自带密度。
+    """
+    collected: list[tuple[CurveSet, str]] = []
+    first_meta: Optional[dict] = None
+    for source in sources:
+        parsed = parse_wtg(Path(source.wtg))
+        if not parsed.ok:
+            return parsed
+        if first_meta is None:
+            first_meta = parsed.data["wtg_meta"]
+        sets = _curve_sets_from_parse(parsed)
+        if source.air_density is not None:
+            if len(sets) != 1:
+                return ImportResult(
+                    False, ImportCode.INPUT,
+                    "{} 含 {} 张 PerformanceTable：密度覆盖无从定位到某一张，"
+                    "多表时请把空气密度写进各表 AirDensity".format(source.wtg, len(sets)))
+            if float(source.air_density) <= 0:
+                return ImportResult(False, ImportCode.INPUT, "空气密度必须为正数")
+            sets[0].air_density = float(source.air_density)
+        version = str(source.version_name or default_version)
+        for curve in sets:
+            collected.append((curve, version))
+    if not collected:
+        return ImportResult(False, ImportCode.INPUT, "没有曲线可导入（NoCurvesInFile）")
+    return ImportResult(True, ImportCode.OK, "曲线来源已解析",
+                        data={"collected": collected, "first_meta": first_meta})
+
+
+def _validate_collected(collected: list[tuple[CurveSet, str]],
+                        source_label: str) -> ImportResult:
+    """同一批曲线的落库前自检：同密度重复（厂商口径）+ 风速区间合法性。"""
+    duplicates = dense_duplicates([curve for curve, _ in collected])
+    if duplicates:
+        return _density_conflict_result(duplicates, source=source_label)
+    for curve, _version in collected:
+        derived_curve = derive_design(curve.points)
+        if derived_curve.cut_out_speed <= derived_curve.cut_in_speed:
+            return ImportResult(
+                False, ImportCode.INPUT,
+                f"曲线风速区间非法（AirDensity={curve.effective_density()}）: "
+                f"CutIn={derived_curve.cut_in_speed} >= CutOut={derived_curve.cut_out_speed}")
+    return ImportResult(True, ImportCode.OK, "曲线自检通过")
+
+
+def _rebuild_curve_inputs(collected: list[tuple[CurveSet, str]], work: Path,
+                          lcid: int, golden_power: Optional[Path],
+                          golden_thrust: Optional[Path]
+                          ) -> ImportResult:
+    """逐套重建 blob → data{"inputs": [CurveInput], "self_checks": [kv]}。"""
+    inputs: list[CurveInput] = []
+    self_checks: list[dict] = []
+    for idx, (curve, version) in enumerate(collected, 1):
+        # 单套时落点与改动前一致（work/artifacts）；多套各占一个子目录，避免互相覆盖。
+        blob_dir = work if len(collected) == 1 else work / "curve_{:02d}".format(idx)
+        built = build_blobs(curve.points, blob_dir, lcid=lcid,
+                            golden_power=golden_power, golden_thrust=golden_thrust)
+        if not built.ok:
+            return built
+        inputs.append(CurveInput(air_density=curve.effective_density(), version=version,
+                                 power_blob=built.data["power_blob"],
+                                 thrust_blob=built.data["thrust_blob"]))
+        self_checks.append(dict(built.data.get("kv") or {}))
+    return ImportResult(True, ImportCode.OK, "blob 重建完成",
+                        data={"inputs": inputs, "self_checks": self_checks})
+
+
+def _version_wtg_meta(first_meta: Optional[dict], spec: TurbineSpec,
+                      wtg: Optional[WindTurbineFile]) -> dict:
+    """add-version 的 not_persisted 取数（无库级落点的元参数只进 plan.json）。"""
+    meta: dict[str, Any] = {}
+    if first_meta:
+        for key in ("manufacturer", "suggested_heights"):
+            if first_meta.get(key) not in (None, [], ""):
+                meta[key] = first_meta[key]
+        if first_meta.get("path"):
+            meta["wtg_file"] = first_meta["path"]
+    if spec.hub_height is not None:
+        meta["hub_height_m"] = spec.hub_height
+    if spec.elevation is not None:
+        meta["elevation_m"] = spec.elevation
+    if wtg is not None:
+        if wtg.manufacturer and "manufacturer" not in meta:
+            meta["manufacturer"] = wtg.manufacturer
+        if wtg.suggested_heights and "suggested_heights" not in meta:
+            meta["suggested_heights"] = list(wtg.suggested_heights)
+    return meta
+
+
 def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         allow_prod: bool = False, out_dir: Optional[Path] = None,
         golden_power: Optional[Path] = None, golden_thrust: Optional[Path] = None,
@@ -1715,9 +2258,11 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         return ImportResult(
             True, ImportCode.SKIPPED,
-            ("已校验并沿用库内机型 {}/{}（apply 未写任何行）" if apply else
-             "dry-run 校验通过：可沿用库内机型 {}/{}（未写库）").format(
-                 plan.type_name, plan.version_name),
+            ((("已校验并沿用库内机型 {}/{}（曲线侧 功率 {} / 推力 {} 条；apply 未写任何行）")
+              if apply else
+              ("dry-run 校验通过：可沿用库内机型 {}/{}（曲线侧 功率 {} / 推力 {} 条；未写库）"))
+             .format(plan.type_name, plan.version_name,
+                     plan.power_rows, plan.thrust_rows)),
             data={"skipped": True, "verified": True, "plan": plan.to_dict(),
                   "out_dir": str(work), "existing": planned.data.get("existing"),
                   "version": planned.data.get("version")})
@@ -1732,20 +2277,79 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
             False, ImportCode.INPUT,
             "on_existing 只能是 {}（收到 {!r}）".format(
                 "/".join(TURBINE_ON_EXISTING_CHOICES), on_existing))
+    work = Path(out_dir or (Path.cwd() / "turbine_import_out"))
+
     if on_existing == "add-version":
-        planned = build_version_plan(
-            db, spec.name, spec.version_name,
-            type_id=existing_type_id, owner_id=spec.owner_id,
+        # W19：追加版本 = 既有 power/thrust 集合里追加 Version=<版本名> 的 2×N 条曲线
+        # + 一条 WTTypeVersion（Type=0）元数据行。曲线来源必须给（.wtg / --curves-json）。
+        sources = list(curve_sources) if curve_sources else []
+        wtg_text = str(wtg_path or "").strip()
+        # Path("") 的 str() 是 "."，不能只看真值（否则「没给来源」会被当成给了目录）。
+        if not sources and wtg_text and wtg_text not in (".", ""):
+            sources = [CurveSource(wtg=Path(wtg_path), air_density=air_density)]
+        if not sources:
+            return ImportResult(
+                False, ImportCode.INPUT,
+                "--on-existing add-version 需要曲线来源（--wtg 或 --curves-json）；"
+                "只追加元数据行会让 MUP 按版本过滤出 0 条曲线")
+        collected_res = _collect_curve_sets(sources, spec.version_name)
+        if not collected_res.ok:
+            return collected_res
+        collected = collected_res.data["collected"]
+        first_meta = collected_res.data["first_meta"]
+        version_keys = {str(v or "").strip().casefold() for _, v in collected}
+        if len(version_keys) > 1:
+            return ImportResult(
+                False, ImportCode.INPUT,
+                "add-version 一次只写一个版本，本次来源给出 {} 个版本名（{}）；"
+                "多版本请分多行/多次调用（Excel 同名多行会按行序自动拆成建型 + add-version）"
+                .format(len(version_keys), "、".join(sorted(
+                    str(v) for _, v in collected if str(v or "").strip()))))
+        checked = _validate_collected(collected, "本次追加")
+        if not checked.ok:
+            return checked
+        # 先做只读预检（类型/子树/版本两侧/同版本密度），再做 PowerShell blob 重建。
+        pre = build_version_precheck(
+            db, spec.name, spec.version_name, type_id=existing_type_id,
             version_on_existing=version_on_existing,
-            version_description=version_description)
+            incoming_densities=[curve.effective_density() for curve, _ in collected])
+        work.mkdir(parents=True, exist_ok=True)
+        if pre.ok and pre.code == ImportCode.SKIPPED:
+            (work / "plan.json").write_text(json.dumps({
+                "mode": "add-version", "skipped": True, "precheck": pre.data,
+            }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            return ImportResult(True, ImportCode.SKIPPED, pre.message, data=dict(
+                pre.data, out_dir=str(work)))
+        if not pre.ok:
+            return ImportResult(pre.ok, pre.code, pre.message, data=dict(
+                pre.data or {}, out_dir=str(work)))
+        built = _rebuild_curve_inputs(collected, work, lcid, golden_power, golden_thrust)
+        if not built.ok:
+            return built
+        wtg = WindTurbineFile(
+            path=Path(first_meta["path"]),
+            description=first_meta["description"], manufacturer=first_meta["manufacturer"],
+            rotor_diameter=first_meta["rotor_diameter"],
+            suggested_heights=first_meta["suggested_heights"],
+            air_density=built.data["inputs"][0].air_density,
+            points=collected[0][0].points,
+            curves=[curve for curve, _ in collected])
+        planned = build_version_plan(
+            db, spec.name, spec.version_name, type_id=existing_type_id,
+            owner_id=spec.owner_id, version_on_existing=version_on_existing,
+            version_description=version_description,
+            curves=built.data["inputs"], precheck=pre.data,
+            wtg_meta=_version_wtg_meta(first_meta, spec, wtg))
         if not planned.ok or planned.code == ImportCode.SKIPPED:
             return planned
         plan: TurbineVersionPlan = planned.data["plan_obj"]
-        work = Path(out_dir or (Path.cwd() / "turbine_import_out"))
-        work.mkdir(parents=True, exist_ok=True)
         (work / "plan.json").write_text(json.dumps({
+            "spec": {k: v for k, v in spec.__dict__.items()},
             "mode": plan.mode, "plan": plan.to_dict(),
-            "warning": plan.not_persisted.get("schema_limitation"),
+            "curves": [{"air_density": curve.air_density, "version": curve.version,
+                        "self_check": kv}
+                       for curve, kv in zip(plan.curves, built.data["self_checks"])],
+            "warnings": list(plan.warnings),
         }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         (work / "apply.sql").write_text(plan.sql, encoding="utf-8")
         (work / "rollback.sql").write_text(plan.rollback_sql, encoding="utf-8")
@@ -1753,15 +2357,20 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
             return ImportResult(True, ImportCode.OK, "版本 dry-run 完成（未写库）", data={
                 "plan": plan.to_dict(), "out_dir": str(work),
                 "existing": planned.data.get("existing"),
-                "warning": plan.not_persisted.get("schema_limitation")})
+                "version_action": plan.version_action,
+                "warnings": list(plan.warnings),
+                "not_persisted": dict(plan.not_persisted)})
         applied = apply_version_plan(db, plan, allow_prod=allow_prod)
         if not applied.ok:
             return ImportResult(False, applied.code, applied.message, data={
                 "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
-                "out_dir": str(work), "verify": applied.data})
+                "out_dir": str(work), "verify": applied.data,
+                "warnings": list(plan.warnings)})
         return ImportResult(True, ImportCode.OK, "版本写入并校验通过", data={
             "plan": plan.to_dict(), "verify": applied.data, "out_dir": str(work),
-            "warning": plan.not_persisted.get("schema_limitation")})
+            "version_action": plan.version_action,
+            "warnings": list(plan.warnings),
+            "not_persisted": dict(plan.not_persisted)})
     # skip 的语义是「不导入这个文件」：在解析 .wtg / 重建 blob 之前就用库内事实判完，
     # 源文件缺失或损坏也不影响「沿用既有同名机型」。replace 仍要完整解析后重建。
     if on_existing == "skip":
@@ -1792,61 +2401,23 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         CurveSource(wtg=Path(wtg_path), air_density=air_density)]
     if not sources:
         return ImportResult(False, ImportCode.INPUT, "没有曲线来源（curve_sources 为空）")
-
-    collected: list[tuple[CurveSet, str]] = []
-    first_meta: Optional[dict] = None
-    for source in sources:
-        parsed = parse_wtg(Path(source.wtg))
-        if not parsed.ok:
-            return parsed
-        if first_meta is None:
-            first_meta = parsed.data["wtg_meta"]
-        sets = _curve_sets_from_parse(parsed)
-        if source.air_density is not None:
-            # 密度覆盖只对「一个文件一套曲线」无歧义；多表文件必须让每张表自己带密度。
-            if len(sets) != 1:
-                return ImportResult(
-                    False, ImportCode.INPUT,
-                    "{} 含 {} 张 PerformanceTable：密度覆盖无从定位到某一张，"
-                    "多表时请把空气密度写进各表 AirDensity".format(source.wtg, len(sets)))
-            if float(source.air_density) <= 0:
-                return ImportResult(False, ImportCode.INPUT, "空气密度必须为正数")
-            sets[0].air_density = float(source.air_density)
-        version = str(source.version_name or spec.version_name)
-        for curve in sets:
-            collected.append((curve, version))
-    if not collected:
-        return ImportResult(False, ImportCode.INPUT, "没有曲线可导入（NoCurvesInFile）")
-
-    duplicates = dense_duplicates([curve for curve, _ in collected])
-    if duplicates:
-        return _density_conflict_result(duplicates, source="本次导入")
-
-    for curve, _version in collected:
-        derived_curve = derive_design(curve.points)
-        if derived_curve.cut_out_speed <= derived_curve.cut_in_speed:
-            return ImportResult(
-                False, ImportCode.INPUT,
-                f"曲线风速区间非法（AirDensity={curve.effective_density()}）: "
-                f"CutIn={derived_curve.cut_in_speed} >= CutOut={derived_curve.cut_out_speed}")
+    collected_res = _collect_curve_sets(sources, spec.version_name)
+    if not collected_res.ok:
+        return collected_res
+    collected = collected_res.data["collected"]
+    first_meta = collected_res.data["first_meta"]
+    checked = _validate_collected(collected, "本次导入")
+    if not checked.ok:
+        return checked
     first_curve = collected[0][0]
     derived = derive_design(first_curve.points)
 
-    work = Path(out_dir or (Path.cwd() / "turbine_import_out"))
     work.mkdir(parents=True, exist_ok=True)
-    inputs: list[CurveInput] = []
-    self_checks: list[dict] = []
-    for idx, (curve, version) in enumerate(collected, 1):
-        # 单套时落点与改动前一致（work/artifacts）；多套各占一个子目录，避免互相覆盖。
-        blob_dir = work if len(collected) == 1 else work / "curve_{:02d}".format(idx)
-        built = build_blobs(curve.points, blob_dir, lcid=lcid,
-                            golden_power=golden_power, golden_thrust=golden_thrust)
-        if not built.ok:
-            return built
-        inputs.append(CurveInput(air_density=curve.effective_density(), version=version,
-                                 power_blob=built.data["power_blob"],
-                                 thrust_blob=built.data["thrust_blob"]))
-        self_checks.append(dict(built.data.get("kv") or {}))
+    built = _rebuild_curve_inputs(collected, work, lcid, golden_power, golden_thrust)
+    if not built.ok:
+        return built
+    inputs: list[CurveInput] = built.data["inputs"]
+    self_checks: list[dict] = built.data["self_checks"]
 
     assert first_meta is not None
     wtg = WindTurbineFile(
@@ -1859,7 +2430,8 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
 
     planned = build_plan(spec, wtg, derived, db=db, owner_id=spec.owner_id,
                          air_density=inputs[0].air_density, curves=inputs,
-                         on_existing=on_existing)
+                         on_existing=on_existing,
+                         version_description=version_description)
     if not planned.ok:
         return planned
     if planned.code == ImportCode.SKIPPED:
@@ -2437,7 +3009,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Windographer .wtg 路径（原文不留存）；一张 PerformanceTable = "
                         "一个空气密度的一套功率+推力曲线，根下多张 = 多密度（P1-11）；"
                         "同一密度重复仍拒绝；与 --curves-json 二选一；"
-                        "--on-existing add-version 或 --verify-existing 时可省略")
+                        "--verify-existing 时可省略（只校验引用，不读文件）")
     p.add_argument("--name",
                    help="风机类型名称（如 WT6250D220-Test；--verify-existing 可由 "
                         "--existing-type 兜底）")
@@ -2473,12 +3045,14 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="同名机型已存在时：fail=拒绝（缺省）；skip=跳过导入、沿用库内既有机型"
                         "（要求认证/设计/功率/推力曲线齐全，且不写任何行）；replace=把旧行"
                         "改名归档（<name>~old-<8hex>，保留旧 Id/引用）后用本次 .wtg 重建"
-                        "同名机型；add-version=只给既有 WTType 追加一条版本元数据行"
-                        "（不写类型级 Design/Certification/曲线）；dry-run 下同样生效")
+                        "同名机型；add-version=在既有机型下追加一个性能曲线版本"
+                        "（既有 power/thrust 集合里写 Version=<版本名> 的 2×N 条曲线行 + "
+                        "1 条 WTTypeVersion 元数据行；需要 --wtg/--curves-json）")
     p.add_argument("--version-on-existing", choices=VERSION_ON_EXISTING_CHOICES,
                    default="fail",
-                   help="add-version 时版本名已存在：fail=拒绝；skip=沿用；"
-                        "replace-version=把旧版本名归档后新增一条版本行")
+                   help="add-version 时该版本名已有曲线行：fail=拒绝（缺省）；"
+                        "skip=什么都不写（replace-version 已移除：只归档版本行不搬曲线，"
+                        "MUP 会按版本过滤出 0 条曲线）")
     p.add_argument("--verify-existing", action="store_true",
                    help="直接引用既有类型/版本：只校验存在，apply 也不写任何行")
     p.add_argument("--existing-type", help="既有 WTType 名字（--verify-existing 用）")
@@ -2625,11 +3199,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--wtg 与 --curves-json 只能二选一（多来源走 --curves-json）")
     if args.verify_existing and (args.wtg or args.curves_json):
         parser.error("--verify-existing 只校验既有类型/版本，不接受 --wtg/--curves-json")
-    if args.on_existing == "add-version" and (args.wtg or args.curves_json):
-        parser.error("--on-existing add-version 只追加版本元数据，不接受 --wtg/--curves-json；"
-                     "建型请先用 fail/skip/replace 写首版本")
     sources: Optional[list[CurveSource]] = None
-    needs_source = not args.verify_existing and args.on_existing != "add-version"
+    # add-version 现在要写曲线，和建型一样必须有来源（.wtg 或 --curves-json）。
+    needs_source = not args.verify_existing
     if args.curves_json and needs_source:
         loaded = load_curve_sources(Path(args.curves_json))
         if not loaded.ok:
@@ -2677,8 +3249,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(("[OK] " if result.ok else "[FAIL] ") + result.message)
         if result.data.get("plan"):
             plan = result.data["plan"]
-            print("  wttype_id=" + plan.get("wttype_id", ""))
-            print("  derived=" + json.dumps(plan.get("derived", {}), ensure_ascii=False))
+            print("  wttype_id=" + str(plan.get("wttype_id", "")))
+            if plan.get("mode") == "add-version":
+                print("  version={} action={} curves={} inserts={}".format(
+                    plan.get("version_name"), plan.get("version_action"),
+                    plan.get("curve_count"), plan.get("insert_count")))
+            if plan.get("derived"):
+                print("  derived=" + json.dumps(plan.get("derived", {}), ensure_ascii=False))
+        if result.data.get("version_action"):
+            for warning in result.data.get("warnings") or []:
+                print("  warning: " + str(warning))
         if result.data.get("verify"):
             print("  verify=" + json.dumps(result.data["verify"].get("counts", [])))
         if result.data.get("skipped"):
