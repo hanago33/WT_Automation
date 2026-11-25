@@ -71,7 +71,7 @@ weather,15,tisd-height,float,,,--tisd 挂到哪个高度（缺省第一层；写
 weather,16,mast-txt,path,,,Windographer *-tim.txt；自动调 mup_tim_convert 转内部 .tim（多高度时序的唯一来源，与 tim/tim-from 互斥）
 weather,17,config-xml,path,,,mast-txt 的按塔配置 XML（高度权威口径；仅 mast-txt 行有效）
 weather,18,missing,enum,,fail|skip-record,mast-txt 缺测策略（默认 fail；仅 mast-txt 行有效）
-weather,19,encoding,str,,,mast-txt 源文件编码（如 utf-8 / gb18030；仅 mast-txt 行有效）
+weather,19,encoding,str,,,mast-txt 源文件编码（如 utf-8 / gb18030；留空=BOM/UTF-8/GB18030 自动识别；仅 mast-txt 行有效）
 weather,20,date-format,str,,,mast-txt 日期格式（strptime 句法；缺省自动识别；仅 mast-txt 行有效）
 weather,21,extra-heights,heights,,,额外测量高度（分号/逗号分隔，如 100;120）；主高度仍填 height，多高度时序必须配合 mast-txt
 turbine,1,wtg,path,Y,,
