@@ -286,5 +286,51 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(wwd.prod_db_env_append("", "X"), "X")
 
 
+class TurbineLibrarySelectionTests(unittest.TestCase):
+    """W19：预览⑤「机型库直接选用」的键值与提示（纯函数，无 Tk）。"""
+
+    def test_selection_params_from_names(self):
+        params = wwd.library_selection_params(
+            "WT6250D220-Test", "Cp0.429", db="MUPLocalDb_verify",
+            type_id="type-1", version_id="ver-1")
+        self.assertEqual(params, {
+            "turbineSource": "library",
+            "turbineType": "WT6250D220-Test",
+            "cpVersion": "Cp0.429",
+            "turbineTypeId": "type-1",
+            "turbineVersionId": "ver-1",
+            "turbineSourceDb": "MUPLocalDb_verify",
+        })
+        self.assertTrue(wwd.library_selection_active(params))
+        self.assertIn("库内机型 WT6250D220-Test / Cp0.429",
+                      wwd.library_selection_label(params))
+        self.assertIn("MUPLocalDb_verify", wwd.library_selection_label(params))
+
+    def test_selection_params_take_ids_from_library_objects(self):
+        import mup_turbine_library as mtl
+        entry = mtl.TurbineEntry(id="type-9", name="WT-Lib", source_db="db_verify",
+                                 versions=[mtl.TurbineVersion(name="v9", id="ver-9")])
+        params = wwd.library_selection_params(entry, entry.versions[0])
+        self.assertEqual(params["turbineType"], "WT-Lib")
+        self.assertEqual(params["cpVersion"], "v9")
+        self.assertEqual(params["turbineTypeId"], "type-9")
+        self.assertEqual(params["turbineVersionId"], "ver-9")
+        self.assertEqual(params["turbineSourceDb"], "db_verify")
+
+    def test_wtg_source_is_not_library(self):
+        self.assertFalse(wwd.library_selection_active({"turbineSource": "wtg"}))
+        self.assertFalse(wwd.library_selection_active({}))
+        self.assertFalse(wwd.library_selection_active(None))
+        self.assertEqual(wwd.library_selection_label({}), "")
+
+    def test_preview_hint_marks_library_selection(self):
+        params = wwd.library_selection_params("WT-Lib", "v1", db="db_verify")
+        rows = wwd.preview_param_defaults({}, params)
+        self.assertEqual(rows["turbineType"]["value"], "WT-Lib")
+        self.assertEqual(rows["cpVersion"]["value"], "v1")
+        self.assertIn("库内选择", rows["turbineType"]["hint"])
+        self.assertIn("库内选择", rows["cpVersion"]["hint"])
+
+
 if __name__ == "__main__":
     unittest.main()

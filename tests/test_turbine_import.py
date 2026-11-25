@@ -4,7 +4,9 @@
 PS 序列化宿主与金样逐字节比对走可选集成测试（WT_TURBINE_PS_IT=1），
 数据库写测只在副本库（见 99_synthesis/2026-11-04-turbine-import-api-zcode.md）。
 """
+import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -49,12 +51,56 @@ def _existing_row(row_id="old-id", turbine_model="WT6250D220", complete=True):
     return [row_id, turbine_model] + refs + counts
 
 
+def _existing_id_row(row_id="old-id", name="WT6250D220-Test",
+                     turbine_model="WT6250D220", complete=True):
+    """_type_by_id 的 11 列查询结果（Id/Name/model/四引用/四计数）。"""
+    refs = ["cert-1", "design-1", "power-1", "thrust-1"] if complete else ["", "", "", ""]
+    counts = ["1", "1", "1", "1"] if complete else ["0", "0", "0", "0"]
+    return [row_id, name, turbine_model] + refs + counts
+
+
+def _version_hex(text):
+    """与写者同口径：Version 文本 → UTF-16LE hex（sqlcmd `|` 安全通道）。"""
+    return str(text).encode("utf-16-le").hex().upper()
+
+
+def _curve_versions(db, sql):
+    """曲线版本事实的默认桩：库里只有 Cp0.429 一个版本、单密度 1.225。"""
+    s = sql.strip()
+    if s.startswith("SELECT COUNT(*) FROM dbo.WTTypeCurve") or \
+            s.startswith("SELECT DISTINCT CONVERT"):
+        if "Version=N'Cp0.429'" in s:
+            return [["1"]] if s.startswith("SELECT COUNT(*)") else [["1.225000"]]
+        return [["0"]] if s.startswith("SELECT COUNT(*)") else []
+    if "GROUP BY" in s and "dbo.WTTypeCurve" in s:
+        return [[_version_hex("Cp0.429"), "1"]]
+    raise AssertionError("未知曲线事实 SQL: " + s[:160])
+
+
 def _probe_rows(db, sql):
-    """同名探测 / 版本 / 归档名冲突的 SQL 桩。"""
-    if "WTTypeVersion" in sql:
+    """同名探测 / 版本 / 曲线事实 / 写后校验的 SQL 桩（按 SQL 形状分派）。"""
+    s = sql.strip()
+    # _verify_version：类型行 [1, 1, 1]、版本行 [1, 1]
+    if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WTType WHERE Id="):
+        return [[1, 1, 1]]
+    if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WTTypeVersion"):
+        return [[1, 1]]
+    if s.startswith("SELECT COUNT(*) FROM dbo.WTTypeVersion"):
+        return [[1]]
+    if s.startswith("SELECT Name, Id FROM dbo.WTTypeVersion"):
         return [["Cp0.429", "version-1"]]
-    if sql.lstrip().startswith("SELECT TOP 1 Id FROM dbo.WTType WHERE Name="):
-        return []          # 归档名未被占用
+    if s.startswith("SELECT TOP 1 Id FROM dbo.Identities"):
+        return [["owner-1"]]
+    if s.startswith("SELECT TOP 1 Id FROM dbo.WTType WHERE Name="):
+        return []          # 整型归档名未被占用
+    if s.startswith("SELECT t.Id, ISNULL(t.Name"):
+        return [_existing_id_row()]   # _type_by_id
+    if s.startswith("SELECT TOP 2 t.Id"):
+        return [_existing_row()]      # probe_existing_type（10 列）
+    if s.startswith("SELECT CASE WHEN PersistedValues="):
+        return [["1"]]     # blob 逐字节比对
+    if "dbo.WTTypeCurve" in s:
+        return _curve_versions(db, s)
     return [_existing_row()]
 
 
@@ -448,6 +494,675 @@ class TestTurbineOnExisting(unittest.TestCase):
         self.assertEqual(res.code, t.ImportCode.CONFLICT)
         self.assertIn("不能直接沿用", res.message)
 
+
+class _GuardFailed(Exception):
+    """写者 SQL 里的 RAISERROR 守卫被触发（桩按语句求值）。"""
+
+
+class _FakeVersionDb:
+    """版本追加路径的最小库桩（读按 SQL 形状分派，写按语句形状更新内存状态）。
+
+    刻意只认 mup_turbine_import 真正发出的形状：未知 SQL 直接 AssertionError，
+    免得「桩默默返回空行」把写者的回归掩盖掉。文本列用 ASCII（hex 文本通道另有
+    TestSqlTextTurbineBatchB 覆盖）。
+    """
+
+    def __init__(self, type_name="WT6250D220-Test", type_id="old-id",
+                 power="power-1", thrust="thrust-1", complete=True,
+                 curves=None, versions=None):
+        self.type_id = type_id
+        self.type_name = type_name
+        self.power = power
+        self.thrust = thrust
+        self.complete = complete
+        self.curves = list(curves or [])      # {"id","collection","version","density","blob"}
+        self.versions = list(versions or [])  # {"id","name","type"}
+        self.statements = []
+
+    # ---- 读 ----------------------------------------------------------------
+    def _refs(self):
+        cert, design = ("cert-1", "design-1") if self.complete else ("", "")
+        return [cert, design, self.power, self.thrust]
+
+    def _counts(self):
+        power = sum(1 for row in self.curves if row["collection"] == self.power)
+        thrust = sum(1 for row in self.curves if row["collection"] == self.thrust)
+        cert = 1 if self.complete else 0
+        design = 1 if self.complete else 0
+        return [str(cert), str(design), str(power), str(thrust)]
+
+    def _probe_row(self):
+        """probe_existing_type 的 10 列：Id/model/四引用/四计数。"""
+        return [self.type_id, "WT6250D220"] + self._refs() + self._counts()
+
+    def _id_row(self):
+        """_type_by_id 的 11 列：Id/Name/model/四引用/四计数。"""
+        return [self.type_id, self.type_name, "WT6250D220"] + self._refs() + self._counts()
+
+    def query(self, db, sql):
+        s = " ".join(sql.split())
+        if s.startswith("SELECT TOP 1 Id FROM dbo.Identities"):
+            return [["owner-1"]]
+        if s.startswith("SELECT TOP 2 t.Id"):
+            name = re.search(r"WHERE t\.Name=N'((?:[^']|'')*)'", s).group(1)
+            return [self._probe_row()] if name == self.type_name else []
+        if s.startswith("SELECT t.Id, ISNULL(t.Name"):
+            ident = re.search(r"WHERE t\.Id=N'([^']*)'", s).group(1)
+            return [self._id_row()] if ident == self.type_id else []
+        if s.startswith("SELECT Name, Id FROM dbo.WTTypeVersion"):
+            ident = re.search(r"WTType_Id=N'([^']*)'", s).group(1)
+            return sorted([[row["name"], row["id"]] for row in self.versions
+                           if row["type"] == ident])
+        if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WTType WHERE Id="):
+            found = re.findall(r"(?:Id|Name)=N'([^']*)'", s)
+            ident, name = found[0], found[1]
+            by_id = 1 if ident == self.type_id else 0
+            by_name = 1 if name == self.type_name else 0
+            return [[by_id, by_name, 1 if by_id and by_name else 0]]
+        if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WTTypeVersion"):
+            hit = re.search(r"WHERE Id=N'([^']*)' AND WTType_Id=N'([^']*)' AND "
+                            r"Name=N'((?:[^']|'')*)'", s)
+            named = re.search(r"WHERE WTType_Id=N'([^']*)' AND "
+                              r"Name=N'((?:[^']|'')*)'\);$", s)
+            first = 1 if hit and any(
+                row["id"] == hit.group(1) and row["type"] == hit.group(2)
+                and row["name"] == hit.group(3) for row in self.versions) else 0
+            second = 1 if named and any(
+                row["type"] == named.group(1) and row["name"] == named.group(2)
+                for row in self.versions) else 0
+            return [[first, second]]
+        if s.startswith("SELECT COUNT(*) FROM dbo.WTTypeCurve"):
+            coll = re.search(r"WTTypeCurveCollection_Id=N'([^']*)'", s).group(1)
+            version = re.search(r"AND Version=N'((?:[^']|'')*)'", s).group(1)
+            return [[str(sum(1 for row in self.curves
+                             if row["collection"] == coll and row["version"] == version))]]
+        if s.startswith("SELECT DISTINCT CONVERT"):
+            coll = re.search(r"WTTypeCurveCollection_Id=N'([^']*)'", s).group(1)
+            version = re.search(r"AND Version=N'((?:[^']|'')*)'", s).group(1)
+            values = sorted({float(row["density"]) for row in self.curves
+                             if row["collection"] == coll and row["version"] == version})
+            return [["{:f}".format(value)] for value in values]
+        if s.startswith("SELECT CASE WHEN PersistedValues="):
+            blob = re.search(r"PersistedValues=(0x[0-9A-F]*)", s).group(1)
+            ident = re.search(r"WHERE Id=N'([^']*)'", s).group(1)
+            for row in self.curves:
+                if row["id"] == ident:
+                    return [["1" if row["blob"].hex().upper() == blob[2:] else "0"]]
+            return []
+        if "GROUP BY" in s and "dbo.WTTypeCurve" in s:
+            coll = re.search(r"WTTypeCurveCollection_Id=N'([^']*)'", s).group(1)
+            counts = {}
+            for row in self.curves:
+                if row["collection"] != coll:
+                    continue
+                counts[row["version"]] = counts.get(row["version"], 0) + 1
+            return [[_version_hex(name), str(count)]
+                    for name, count in sorted(counts.items())]
+        raise AssertionError("未知查询 SQL: " + s[:180])
+
+    # ---- 写 ----------------------------------------------------------------
+    def run(self, db, sql):
+        self.statements.append(sql)
+        last = 0
+        for line in [item.strip() for item in sql.splitlines() if item.strip()]:
+            if line.startswith("SET NOCOUNT ON") or line == "COMMIT;":
+                continue
+            if line.startswith("IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE Id="):
+                m = re.search(r"WHERE Id=N'([^']*)' AND Name=N'((?:[^']|'')*)' AND "
+                              r"PowerCurves_Id=N'([^']*)' AND ThrustCurves_Id=N'([^']*)'", line)
+                ok = (m.group(1) == self.type_id and m.group(2) == self.type_name
+                      and m.group(3) == self.power and m.group(4) == self.thrust)
+                if not ok:
+                    raise _GuardFailed(line)
+                continue
+            if line.startswith("IF EXISTS (SELECT 1 FROM dbo.WTTypeVersion"):
+                m = re.search(r"WTType_Id=N'([^']*)' AND Name=N'((?:[^']|'')*)'", line)
+                if any(row["type"] == m.group(1) and row["name"] == m.group(2)
+                       for row in self.versions):
+                    raise _GuardFailed(line)
+                continue
+            if line.startswith("IF @@ROWCOUNT"):
+                expected = int(re.search(r"@@ROWCOUNT <> (\d+)", line).group(1))
+                if last != expected:
+                    raise _GuardFailed(line)
+                continue
+            if line.startswith("INSERT INTO dbo.WTTypeCurve"):
+                m = re.search(
+                    r"VALUES \(N'([^']*)',(0x[0-9A-F]*),CAST\(([-0-9.eE]+) AS real\),"
+                    r"N'([^']*)',(\d+),N'((?:[^']|'')*)',N'([^']*)',(NULL|-?[0-9.]+)\);",
+                    line)
+                self.curves.append({"id": m.group(1),
+                                    "blob": bytes.fromhex(m.group(2)[2:]),
+                                    "density": float(m.group(3)),
+                                    "collection": m.group(4),
+                                    "version": m.group(6).replace("''", "'")})
+                last = 1
+                continue
+            if line.startswith("INSERT INTO dbo.WTTypeVersion"):
+                m = re.search(
+                    r"VALUES \(N'([^']*)',N'((?:[^']|'')*)',(NULL|N'(?:[^']|'')*'),"
+                    r"SYSDATETIME\(\),SYSDATETIME\(\),N'([^']*)',N'([^']*)',(\d+),"
+                    r"N'([^']*)'\);", line)
+                self.versions.append({"id": m.group(1),
+                                      "name": m.group(2).replace("''", "'"),
+                                      "type": m.group(7)})
+                last = 1
+                continue
+            if line.startswith("DELETE FROM dbo.WTTypeCurve"):
+                ids = set(re.findall(r"N'([^']*)'", line))
+                before = len(self.curves)
+                self.curves = [row for row in self.curves if row["id"] not in ids]
+                last = before - len(self.curves)
+                continue
+            if line.startswith("DELETE FROM dbo.WTTypeVersion"):
+                m = re.search(r"Id=N'([^']*)' AND WTType_Id=N'([^']*)' AND "
+                              r"Name=N'((?:[^']|'')*)'", line)
+                before = len(self.versions)
+                self.versions = [row for row in self.versions
+                                 if not (row["id"] == m.group(1)
+                                         and row["type"] == m.group(2)
+                                         and row["name"] == m.group(3))]
+                last = before - len(self.versions)
+                continue
+            raise AssertionError("未知写入语句: " + line[:180])
+        return last
+
+    # ---- 断言辅助 ----------------------------------------------------------
+    def rows_of(self, collection, version):
+        return [row for row in self.curves
+                if row["collection"] == collection and row["version"] == version]
+
+
+def _curve(collection, version, density, ident="c-1", blob=b"\x01"):
+    return {"id": ident, "collection": collection, "version": version,
+            "density": density, "blob": blob}
+
+
+def _spec(version="Cp0.500"):
+    return t.TurbineSpec(name="WT6250D220-Test", version_name=version,
+                         owner_id="owner-1")
+
+
+def _blob_inputs(densities=(1.225,), version="Cp0.500", tag=b"\x01"):
+    return [t.CurveInput(air_density=rho, version=version,
+                         power_blob=tag + b"p", thrust_blob=tag + b"t")
+            for rho in densities]
+
+
+def _run_stub(db):
+    """_run_sql 桩：把脚本喂给内存桩；守卫触发即返回失败（不落地任何行）。"""
+    def run(_db, sql, **kwargs):
+        try:
+            db.run(None, sql)
+        except _GuardFailed:
+            return False, "", "guard"
+        return True, "", ""
+    return run
+
+
+class TestTurbineAddVersion(unittest.TestCase):
+    """W19：同机型多性能曲线版本 = 既有集合里追加曲线行 + 版本元数据行。"""
+
+    DB = "MUPLocalDb_mupx_verify"
+
+    def _db(self, **overrides):
+        base = dict(curves=[_curve("power-1", "Cp0.429", 1.225, "c-old-p", b"\x00p"),
+                            _curve("thrust-1", "Cp0.429", 1.225, "c-old-t", b"\x00t")],
+                    versions=[{"id": "version-1", "name": "Cp0.429", "type": "old-id"}])
+        base.update(overrides)
+        return _FakeVersionDb(**base)
+
+    def _build(self, db=None, curves=None, version="Cp0.500", policy="fail",
+               type_id=None, description=None):
+        db = db or self._db()
+        curves = curves if curves is not None else _blob_inputs(version=version)
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            result = t.build_version_plan(
+                self.DB, "WT6250D220-Test", version, type_id=type_id,
+                owner_id="owner-1", version_on_existing=policy,
+                version_description=description, curves=curves)
+        return result, db
+
+    def test_plan_appends_two_curve_rows_per_density_and_one_version_row(self):
+        res, _db = self._build(curves=_blob_inputs((1.225, 1.1)))
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.version_action, "insert")
+        self.assertEqual(plan.curve_count, 2)
+        self.assertEqual(plan.power_coll_id, "power-1")
+        self.assertEqual(plan.thrust_coll_id, "thrust-1")
+        self.assertEqual(plan.sql.count("INSERT INTO dbo.WTTypeCurve"), 4)
+        self.assertEqual(plan.sql.count("INSERT INTO dbo.WTTypeVersion"), 1)
+        for table in ("WTTypeDesign", "WTTypeCertification", "WTTypeHubCollection",
+                      "WTTypeDocumentCollection", "WTTypeCurveCollection"):
+            self.assertNotIn("INSERT INTO dbo." + table, plan.sql)
+        self.assertNotIn("UPDATE dbo.WTTypeVersion", plan.sql)
+        self.assertIn("BEGIN TRANSACTION", plan.sql)
+        self.assertEqual([c.air_density for c in plan.curves], [1.225, 1.1])
+        self.assertTrue(all(c.version == "Cp0.500" for c in plan.curves))
+        payload = res.data["plan"]
+        self.assertEqual(payload["curve_insert_count"], 4)
+        self.assertEqual(payload["version_insert_count"], 1)
+        self.assertEqual(payload["insert_count"], 5)
+        self.assertEqual(payload["curve_count"], 2)
+        self.assertEqual(payload["mode"], "add-version")
+        self.assertIn("schema_scope", payload["not_persisted"])
+        self.assertEqual(payload["before"]["power"], {"Cp0.429": 1})
+
+    def test_plan_requires_curve_source(self):
+        res, _db = self._build(curves=[])
+        self.assertEqual(res.code, t.ImportCode.INPUT)
+        self.assertIn("add-version 需要曲线来源", res.message)
+
+    def test_rollback_deletes_only_new_rows(self):
+        res, _db = self._build()
+        plan = res.data["plan_obj"]
+        for curve in plan.curves:
+            self.assertIn(curve.power_curve_id, plan.rollback_sql)
+            self.assertIn(curve.thrust_curve_id, plan.rollback_sql)
+        self.assertEqual(plan.rollback_sql.count("DELETE FROM dbo.WTTypeCurve"), 1)
+        self.assertEqual(plan.rollback_sql.count("DELETE FROM dbo."), 2)
+        self.assertNotIn("DELETE FROM dbo.WTType WHERE", plan.rollback_sql)
+        self.assertIn(plan.version_id, plan.rollback_sql)
+        self.assertIn("@@ROWCOUNT <> 2", plan.rollback_sql)
+
+    def test_reuse_version_row_skips_version_insert_and_warns(self):
+        db = self._db()
+        db.versions.append({"id": "version-2", "name": "Cp0.500", "type": "old-id"})
+        res, _db = self._build(db=db)
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.version_action, "reuse")
+        self.assertEqual(plan.version_id, "version-2")
+        self.assertNotIn("INSERT INTO dbo.WTTypeVersion", plan.sql)
+        self.assertNotIn("DELETE FROM dbo.WTTypeVersion", plan.rollback_sql)
+        self.assertTrue(any("复用该行" in warning for warning in plan.warnings))
+        self.assertEqual(res.data["plan"]["version_insert_count"], 0)
+
+    def test_reuse_warns_when_description_not_persisted(self):
+        db = self._db()
+        db.versions.append({"id": "version-2", "name": "Cp0.500", "type": "old-id"})
+        res, _db = self._build(db=db, description="新描述")
+        self.assertTrue(res.ok, res.message)
+        self.assertTrue(any("未落库" in warning for warning in res.data["plan_obj"].warnings))
+
+    def test_same_version_with_curves_fail_is_conflict(self):
+        res, _db = self._build(version="Cp0.429")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("已存在曲线行", res.message)
+
+    def test_same_version_with_curves_skip_writes_nothing(self):
+        res, db = self._build(version="Cp0.429", policy="skip")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.code, t.ImportCode.SKIPPED)
+        self.assertTrue(res.data["skipped"])
+        self.assertNotIn("plan_obj", res.data)
+        self.assertEqual(res.data["version_action"], "blocked")
+        self.assertEqual(len(db.curves), 2)
+
+    def test_version_row_without_curves_is_appendable(self):
+        """版本行有、曲线没有（370e290 遗留的伪版本）→ 允许追加曲线。"""
+        db = self._db()
+        db.versions.append({"id": "version-9", "name": "v2", "type": "old-id"})
+        res, _db = self._build(db=db, version="v2")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan_obj"].version_action, "reuse")
+
+    def test_cross_version_same_density_is_allowed(self):
+        """不同版本可以同密度（IL：GetPowerCurves 按 curve.Version 过滤）。"""
+        res, _db = self._build(curves=_blob_inputs((1.225,)), version="Cp0.500")
+        self.assertTrue(res.ok, res.message)
+
+    def test_same_version_density_conflict_helper(self):
+        db = self._db()
+        self.assertEqual(
+            db.query(None, "SELECT DISTINCT CONVERT(x) FROM dbo.WTTypeCurve "
+                           "WHERE WTTypeCurveCollection_Id=N'power-1' "
+                           "AND Version=N'Cp0.429';"),
+            [["1.225000"]])
+        self.assertEqual(t._density_conflicts([1.225], [1.2250000004]), [1.225])
+        self.assertEqual(t._density_conflicts([1.1], [1.225]), [])
+        self.assertEqual(t._density_conflicts([1.225, 1.1], [1.225]), [1.225])
+
+    def test_curve_rows_for_same_version_block_add(self):
+        """曲线侧已有同 Version 的行（版本行缺失）→ 拒绝，不静默重复写同一版本。"""
+        db = self._db()
+        db.curves.append(_curve("power-1", "Cp0.500", 1.225, "c-x", b"\x00p"))
+        res, _db = self._build(db=db, curves=_blob_inputs((1.225,)))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("已存在曲线行", res.message)
+
+    def test_invalid_version_policy_is_input(self):
+        for policy in ("replace-version", "bogus"):
+            res, _db = self._build(policy=policy)
+            self.assertEqual(res.code, t.ImportCode.INPUT)
+            self.assertIn("version_on_existing", res.message)
+
+    def test_blank_or_too_long_version_name_is_input(self):
+        self.assertEqual(self._build(version="  ")[0].code, t.ImportCode.INPUT)
+        self.assertEqual(self._build(version="x" * 251)[0].code, t.ImportCode.INPUT)
+
+    def test_missing_type_is_precondition(self):
+        db = self._db()
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            res = t.build_version_plan(
+                self.DB, "NoSuchType", "Cp0.500", type_id="missing-id",
+                owner_id="owner-1", curves=_blob_inputs())
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.PRECONDITION)
+        self.assertEqual(res.exit_code(), 7)
+        self.assertIn("add-version 要求 WTType 已存在", res.message)
+
+    def test_incomplete_type_blocks_add_version(self):
+        db = self._db(complete=False)
+        res, _db = self._build(db=db)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("不能安全追加版本", res.message)
+
+    def test_version_list_read_failure_is_db_guard(self):
+        db = self._db()
+        real_query = db.query
+
+        def query(_db, sql):
+            if "SELECT Name, Id FROM dbo.WTTypeVersion" in sql:
+                raise RuntimeError("boom")
+            return real_query(_db, sql)
+
+        with mock.patch.object(t, "_query_rows", side_effect=query):
+            res = t.build_version_plan(
+                self.DB, "WT6250D220-Test", "Cp0.500", owner_id="owner-1",
+                curves=_blob_inputs())
+        self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+        self.assertIn("既有版本列表", res.message)
+
+    def test_curve_facts_read_failure_is_db_guard(self):
+        db = self._db()
+
+        def query(_db, sql):
+            if "GROUP BY" in sql and "dbo.WTTypeCurve" in sql:
+                raise RuntimeError("perm denied")
+            return db.query(_db, sql)
+
+        with mock.patch.object(t, "_query_rows", side_effect=query):
+            res = t.build_version_plan(
+                self.DB, "WT6250D220-Test", "Cp0.500", owner_id="owner-1",
+                curves=_blob_inputs())
+        self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+        self.assertIn("既有曲线版本", res.message)
+
+    def test_type_id_takes_priority_over_name(self):
+        db = self._db()
+        seen = []
+
+        def query(_db, sql):
+            seen.append(sql)
+            return db.query(_db, sql)
+
+        with mock.patch.object(t, "_query_rows", side_effect=query):
+            res = t.build_version_plan(
+                self.DB, "ignored", "Cp0.500", type_id="old-id",
+                owner_id="owner-1", curves=_blob_inputs())
+        self.assertTrue(res.ok, res.message)
+        self.assertTrue(any(sql.strip().startswith("SELECT t.Id, ISNULL(t.Name")
+                            for sql in seen))
+        self.assertFalse(any("FROM dbo.WTType t WHERE t.Name=" in sql for sql in seen))
+
+    def test_version_name_case_variant_reuses_library_text(self):
+        """版本名大小写不同不能写第二条 Version（GetAvailableVersions 会去重成两个）。"""
+        db = self._db()
+        db.versions.append({"id": "version-2", "name": "Cp0.500", "type": "old-id"})
+        res, _db = self._build(db=db, version="cp0.500")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan_obj"].version_name, "Cp0.500")
+        self.assertIn("N'Cp0.500'", res.data["plan_obj"].sql)
+
+    def test_apply_writes_rows_and_verifies_against_fake_db(self):
+        db = self._db()
+        res, _db = self._build(db=db, curves=_blob_inputs((1.225, 1.1)))
+        plan = res.data["plan_obj"]
+        with mock.patch.object(t, "_query_rows", side_effect=db.query), \
+                mock.patch.object(t, "_run_sql", side_effect=_run_stub(db)):
+            applied = t.apply_version_plan(self.DB, plan)
+        self.assertTrue(applied.ok, applied.message)
+        self.assertEqual(len(db.rows_of("power-1", "Cp0.500")), 2)
+        self.assertEqual(len(db.rows_of("thrust-1", "Cp0.500")), 2)
+        self.assertEqual(len(db.rows_of("power-1", "Cp0.429")), 1)
+        self.assertEqual([row["name"] for row in db.versions].count("Cp0.500"), 1)
+
+    def test_apply_verify_failure_executes_rollback(self):
+        db = self._db()
+        res, _db = self._build(db=db)
+        plan = res.data["plan_obj"]
+        calls = []
+        stub = _run_stub(db)
+
+        def run(_db, sql, **kwargs):
+            calls.append(sql)
+            return stub(_db, sql, **kwargs)
+
+        with mock.patch.object(t, "_query_rows", side_effect=db.query), \
+                mock.patch.object(t, "_run_sql", side_effect=run), \
+                mock.patch.object(t, "_verify_version",
+                                  return_value=t.ImportResult(
+                                      False, t.ImportCode.VERIFY, "写后校验不一致")):
+            applied = t.apply_version_plan(self.DB, plan)
+        self.assertFalse(applied.ok)
+        self.assertEqual(applied.code, t.ImportCode.VERIFY)
+        self.assertEqual(calls[-1], plan.rollback_sql)
+        self.assertTrue(applied.data["rollback"]["executed"])
+        self.assertIn("已自动回滚", applied.message)
+        self.assertEqual(db.rows_of("power-1", "Cp0.500"), [])
+        self.assertFalse(any(row["name"] == "Cp0.500" for row in db.versions))
+
+    def test_apply_guard_failure_writes_nothing(self):
+        db = self._db()
+        res, _db = self._build(db=db)
+        plan = res.data["plan_obj"]
+        db.type_name = "renamed-elsewhere"   # 计划之后类型行被人改名 → 守卫必须拦住
+        with mock.patch.object(t, "_query_rows", side_effect=db.query), \
+                mock.patch.object(t, "_run_sql", side_effect=_run_stub(db)):
+            applied = t.apply_version_plan(self.DB, plan)
+        self.assertFalse(applied.ok)
+        self.assertEqual(applied.code, t.ImportCode.DB_WRITE)
+        self.assertEqual(db.rows_of("power-1", "Cp0.500"), [])
+        self.assertFalse(any(row["name"] == "Cp0.500" for row in db.versions))
+
+    def test_apply_version_plan_rejects_prod_db(self):
+        res, _db = self._build()
+        plan = res.data["plan_obj"]
+        applied = t.apply_version_plan("MUPLocalDb", plan)
+        self.assertEqual(applied.code, t.ImportCode.DB_GUARD)
+        self.assertIn("拒绝写生产库", applied.message)
+
+    def test_run_add_version_requires_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(t, "_query_rows", side_effect=self._db().query):
+                res = t.run(_spec(), Path(""), self.DB, apply=False,
+                            on_existing="add-version", out_dir=Path(tmp))
+        self.assertEqual(res.code, t.ImportCode.INPUT)
+        self.assertIn("--wtg 或 --curves-json", res.message)
+
+    def _fake_parse(self, sets=None):
+        sets = sets or [(1.225, [(3.0, 0.0, 0.8), (12.0, 6250.0, 0.2)])]
+        curves = [{"air_density": rho,
+                   "points": [{"wind_speed": s, "power_kw": p, "thrust_ct": c}
+                              for s, p, c in points]} for rho, points in sets]
+        return t.ImportResult(True, t.ImportCode.OK, "ok", data={
+            "curves": curves,
+            "points": curves[0]["points"],
+            "wtg_meta": {"path": "a.wtg", "description": "WT6250D220 (6250 kW)",
+                         "manufacturer": "CRRC", "rotor_diameter": 220.0,
+                         "suggested_heights": [125.0],
+                         "air_density": curves[0]["air_density"],
+                         "points": len(curves[0]["points"]),
+                         "curves": [{"air_density": c["air_density"],
+                                     "points": len(c["points"])} for c in curves]}})
+
+    def _blob_ok(self):
+        return t.ImportResult(True, t.ImportCode.OK, "ok",
+                              data={"power_blob": b"\x01p", "thrust_blob": b"\x01t",
+                                    "kv": {"STATUS": "OK"}})
+
+    def test_run_add_version_dry_run_writes_plan_files(self):
+        db = self._db()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(t, "_query_rows", side_effect=db.query), \
+                    mock.patch.object(t, "parse_wtg", return_value=self._fake_parse()), \
+                    mock.patch.object(t, "build_blobs", return_value=self._blob_ok()), \
+                    mock.patch.object(t, "_run_sql") as run_sql:
+                res = t.run(_spec(), Path("a.wtg"), self.DB, apply=False,
+                            on_existing="add-version", out_dir=Path(tmp))
+                run_sql.assert_not_called()
+            self.assertTrue(res.ok, res.message)
+            self.assertIn("dry-run", res.message)
+            self.assertEqual(res.data["plan"]["curve_count"], 1)
+            self.assertEqual(res.data["version_action"], "insert")
+            for name in ("plan.json", "apply.sql", "rollback.sql"):
+                self.assertTrue((Path(tmp) / name).exists(), name)
+            plan_json = json.loads((Path(tmp) / "plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(plan_json["plan"]["version_name"], "Cp0.500")
+            self.assertTrue(plan_json["plan"]["curves"])
+            self.assertTrue(plan_json["curves"][0]["self_check"])
+
+    def test_run_add_version_apply_uses_single_transaction(self):
+        db = self._db()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(t, "_query_rows", side_effect=db.query), \
+                    mock.patch.object(t, "parse_wtg", return_value=self._fake_parse()), \
+                    mock.patch.object(t, "build_blobs", return_value=self._blob_ok()), \
+                    mock.patch.object(t, "_run_sql",
+                                      side_effect=_run_stub(db)) as run_sql:
+                res = t.run(_spec(), Path("a.wtg"), self.DB, apply=True,
+                            on_existing="add-version", out_dir=Path(tmp))
+            self.assertTrue(res.ok, res.message)
+            self.assertEqual(run_sql.call_count, 1)
+            self.assertIn("BEGIN TRANSACTION", run_sql.call_args[0][1])
+            self.assertEqual(len(db.rows_of("power-1", "Cp0.500")), 1)
+            self.assertEqual(len(db.rows_of("thrust-1", "Cp0.500")), 1)
+
+    def test_run_add_version_skip_policy_writes_no_sql(self):
+        db = self._db()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(t, "_query_rows", side_effect=db.query), \
+                    mock.patch.object(t, "parse_wtg", return_value=self._fake_parse()), \
+                    mock.patch.object(t, "build_blobs") as build_blobs, \
+                    mock.patch.object(t, "_run_sql") as run_sql:
+                res = t.run(_spec(version="Cp0.429"), Path("a.wtg"), self.DB,
+                            apply=True, on_existing="add-version",
+                            version_on_existing="skip", out_dir=Path(tmp))
+                build_blobs.assert_not_called()
+                run_sql.assert_not_called()
+            self.assertTrue(res.ok)
+            self.assertEqual(res.code, t.ImportCode.SKIPPED)
+
+    def test_run_add_version_rejects_mixed_versions(self):
+        sources = [t.CurveSource(Path("a.wtg"), version_name="v1"),
+                   t.CurveSource(Path("b.wtg"), version_name="v2")]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(t, "_query_rows", side_effect=self._db().query), \
+                    mock.patch.object(t, "parse_wtg", return_value=self._fake_parse()):
+                res = t.run(_spec(), Path(""), self.DB, apply=False,
+                            on_existing="add-version", out_dir=Path(tmp),
+                            curve_sources=sources)
+        self.assertEqual(res.code, t.ImportCode.INPUT)
+        self.assertIn("一次只写一个版本", res.message)
+
+
+class TestTurbineExistingReference(unittest.TestCase):
+    """W19：机型库直接选用——两侧（版本行 + 曲线 Version）一致才算可用，不写行。"""
+
+    DB = "MUPLocalDb_mupx_verify"
+
+    def _db(self, **overrides):
+        base = dict(curves=[_curve("power-1", "Cp0.429", 1.225, "c-old-p", b"\x00p"),
+                            _curve("thrust-1", "Cp0.429", 1.225, "c-old-t", b"\x00t")],
+                    versions=[{"id": "version-1", "name": "Cp0.429", "type": "old-id"}])
+        base.update(overrides)
+        return _FakeVersionDb(**base)
+
+    def test_resolves_by_name_and_returns_skipped(self):
+        db = self._db()
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            res = t.build_existing_reference_plan(
+                self.DB, "WT6250D220-Test", "Cp0.429")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, t.ImportCode.SKIPPED)
+        self.assertTrue(res.data["verified"])
+        self.assertEqual(res.data["plan"]["insert_count"], 0)
+        self.assertEqual(res.data["plan"]["mode"], "verify-existing")
+        self.assertEqual(res.data["plan"]["wttype_id"], "old-id")
+        self.assertEqual(res.data["plan"]["version_id"], "version-1")
+        self.assertEqual(res.data["plan"]["power_curve_rows"], 1)
+        self.assertEqual(res.data["plan"]["thrust_curve_rows"], 1)
+        self.assertTrue(res.data["plan"]["consistent"])
+        self.assertIn("曲线侧一致", res.message)
+
+    def test_missing_version_is_precondition_with_available_list(self):
+        db = self._db()
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            res = t.build_existing_reference_plan(self.DB, "WT6250D220-Test", "Cp9.999")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.PRECONDITION)
+        self.assertIn("Cp0.429", res.message)
+
+    def test_version_row_without_curves_is_precondition(self):
+        """版本行有、曲线没有 = 370e290 的伪版本：MUP 选不出曲线，引用必须拒绝。"""
+        db = self._db(curves=[], versions=[{"id": "version-1", "name": "Cp0.429",
+                                           "type": "old-id"}])
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            res = t.build_existing_reference_plan(self.DB, "WT6250D220-Test", "Cp0.429")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.PRECONDITION)
+        self.assertIn("曲线侧", res.message)
+        self.assertIn("add-version", res.message)
+
+    def test_curves_without_version_row_is_precondition(self):
+        db = self._db(versions=[])
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            res = t.build_existing_reference_plan(self.DB, "WT6250D220-Test", "Cp0.429")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.PRECONDITION)
+        self.assertIn("曲线侧存在同名 Version", res.message)
+
+    def test_version_id_takes_priority_over_name(self):
+        db = self._db()
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            res = t.build_existing_reference_plan(
+                self.DB, "WT6250D220-Test", "ignored", version_id="version-1")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["version_name"], "Cp0.429")
+
+    def test_run_verify_existing_dry_run_and_apply_write_zero_rows(self):
+        for apply in (False, True):
+            db = self._db()
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(t, "_query_rows", side_effect=db.query), \
+                    mock.patch.object(t, "_run_sql") as run_sql:
+                res = t.run(t.TurbineSpec(name="WT6250D220-Test",
+                                          version_name="Cp0.429"),
+                            Path(""), self.DB, apply=apply,
+                            verify_existing=True,
+                            existing_type="WT6250D220-Test",
+                            existing_version="Cp0.429",
+                            out_dir=Path(tmp))
+                self.assertTrue(res.ok, res.message)
+                self.assertEqual(res.code, t.ImportCode.SKIPPED)
+                run_sql.assert_not_called()
+                self.assertIn("沿用库内机型", res.message)
+                self.assertTrue((Path(tmp) / "plan.json").exists())
+
+    def test_resolve_type_id_first_ambiguous_name_rejected(self):
+        def rows(_db, sql):
+            if sql.strip().startswith("SELECT TOP 2 t.Id"):
+                return [_existing_row("a"), _existing_row("b")]
+            return _probe_rows(_db, sql)
+
+        with mock.patch.object(t, "_query_rows", side_effect=rows):
+            facts = t._resolve_type(self.DB, None, "Dup")
+        self.assertTrue(facts["duplicate"])
+        self.assertFalse(facts["skip_ok"])
 
 class TestSqlTextTurbineBatchB(unittest.TestCase):
     """批次B：turbine 面中文名 hex 形状钉死（写侧 WTType/WTTypeVersion/曲线 Version

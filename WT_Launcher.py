@@ -5662,6 +5662,11 @@ class LauncherApp:
             ("targetEpsg", "target_epsg"),
             ("turbineType", "turbine_type"),
             ("cpVersion", "cp_version"),
+            # W19：机型库直接选用（预览⑤两级列表）→ 工作簿写 existing-type/version 引用。
+            ("turbineSource", "turbine_source"),
+            ("turbineTypeId", "turbine_type_id"),
+            ("turbineVersionId", "turbine_version_id"),
+            ("turbineSourceDb", "turbine_source_db"),
             # 详细设置（预览⑤ → 子弹窗）：CFD 业务参数。
             ("cfdDirections", "cfd_directions"),
             ("cfdStability", "cfd_stability"),
@@ -7073,6 +7078,180 @@ class LauncherApp:
                      fg=theme["muted"], font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
             entries[key] = var
 
+        # ── 机型库（W19）：目标库 WTType → 版本 两级列表，选中即回填机型/Cp 版本 ──
+        # 与 .wtg 解析互斥：选中后写 turbineSource=library + 机型/版本的**名字与 Id**
+        # （工作簿 turbine 行走 existing-type/version，只校验存在、不写库）；
+        # 「清除选择」整组删除，回到 .wtg 解析。版本列表按曲线侧事实标注可用性
+        # （只有版本行、没有曲线行的伪版本在 MUP 里选不出曲线，不允许选用）。
+        library_db = str(self.wizard_db_var.get() or "").strip()
+        library_state = {"entries": [], "entry": None, "version": None, "scanning": False}
+        saved_library = (
+            {key: str(params.get(key) or "").strip()
+             for key in wwd.TURBINE_LIBRARY_KEYS}
+            if wwd.library_selection_active(params) else None)
+        self._wizard_library_selection = saved_library
+        library_frame = tk.Frame(editable, bg=theme["bg"])
+        library_frame.pack(fill=tk.X, pady=(8, 2))
+        library_head = tk.Frame(library_frame, bg=theme["bg"])
+        library_head.pack(fill=tk.X)
+        tk.Label(library_head, text="机型库（直接选用）", width=22, anchor="w",
+                 bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        library_query_var = tk.StringVar()
+        library_query = tk.Entry(library_head, textvariable=library_query_var, width=18,
+                                 font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
+                                 highlightthickness=1,
+                                 highlightbackground=theme["border"])
+        library_query.pack(side=tk.LEFT, padx=(6, 6), ipady=2)
+        tk.Button(library_head, text="检索", relief=tk.FLAT, padx=10, pady=2,
+                  bg=theme["card"], fg=theme["text"], cursor="hand2",
+                  font=("Microsoft YaHei UI", 9),
+                  activebackground=theme["secondary_active"],
+                  command=lambda: _library_scan()).pack(side=tk.LEFT)
+        library_source_var = tk.StringVar(
+            value=("已保存：" + wwd.library_selection_label(saved_library))
+            if saved_library else
+            ("库 {}：未扫描（点「检索」）".format(library_db) if library_db
+             else "库：未选择（第 2 步先选目标库）"))
+        tk.Label(library_head, textvariable=library_source_var, bg=theme["bg"],
+                 fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                 anchor="w").pack(side=tk.LEFT, padx=(10, 4), fill=tk.X, expand=True)
+
+        library_lists = tk.Frame(library_frame, bg=theme["bg"])
+        library_lists.pack(fill=tk.X, pady=(4, 0))
+        listbox_font = ("Microsoft YaHei UI", 9)
+        tk.Label(library_lists, text="机型", bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8)).grid(row=0, column=0, sticky="w")
+        tk.Label(library_lists, text="版本", bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8)).grid(row=0, column=1, sticky="w",
+                                                      padx=(6, 0))
+        type_list = tk.Listbox(library_lists, height=5, exportselection=False,
+                               font=listbox_font, relief=tk.FLAT,
+                               highlightthickness=1,
+                               highlightbackground=theme["border"],
+                               bg=theme["card"], fg=theme["text"])
+        type_list.grid(row=1, column=0, sticky="nsew")
+        version_list = tk.Listbox(library_lists, height=5, exportselection=False,
+                                  font=listbox_font, relief=tk.FLAT,
+                                  highlightthickness=1,
+                                  highlightbackground=theme["border"],
+                                  bg=theme["card"], fg=theme["text"])
+        version_list.grid(row=1, column=1, sticky="nsew", padx=(6, 0))
+        library_lists.columnconfigure(0, weight=1, minsize=300)
+        library_lists.columnconfigure(1, weight=1, minsize=300)
+        library_actions = tk.Frame(library_frame, bg=theme["bg"])
+        library_actions.pack(fill=tk.X, pady=(4, 0))
+
+        def _library_search(_event=None):
+            _library_scan()
+
+        def _library_scan():
+            db_name = str(self.wizard_db_var.get() or "").strip()
+            if not db_name:
+                library_source_var.set("库：未选择（第 2 步先选目标库）")
+                return
+            if library_state.get("scanning"):
+                return
+            library_state["scanning"] = True
+            library_source_var.set("库 {}：扫描中…".format(db_name))
+            query = str(library_query_var.get() or "").strip()
+
+            def _work():
+                import mup_turbine_library as mtl
+                result = mtl.scan(db_name)
+
+                def _apply():
+                    library_state["scanning"] = False
+                    type_list.delete(0, tk.END)
+                    version_list.delete(0, tk.END)
+                    if not result.ok:
+                        library_state["entries"] = []
+                        library_source_var.set("库 {}：扫描失败（{}）；{}".format(
+                            db_name, result.message, "可手输机型名或改用 .wtg"))
+                        return
+                    library_state["entries"] = mtl.search(
+                        result.data.get("entries") or [], query)
+                    for entry in library_state["entries"]:
+                        type_list.insert(tk.END, entry.label())
+                    library_source_var.set("库 {}：{} 个机型{}；选中机型后再选版本".format(
+                        db_name, len(library_state["entries"]),
+                        "（已按「{}」过滤）".format(query) if query else ""))
+                try:
+                    self.root.after(0, _apply)
+                except Exception:  # noqa: BLE001 —— 窗口已关就放弃回填
+                    pass
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        def _library_pick_type(_event=None):
+            import mup_turbine_library as mtl
+            picked = type_list.curselection()
+            version_list.delete(0, tk.END)
+            library_state["entry"] = None
+            library_state["version"] = None
+            if not picked:
+                return
+            entry = library_state["entries"][picked[0]]
+            library_state["entry"] = entry
+            for version, label in zip(entry.versions, mtl.version_labels(entry)):
+                version_list.insert(tk.END, label)
+            library_source_var.set("库内机型 {}：{} 个版本（{} 个可用）".format(
+                entry.name, len(entry.versions), len(entry.usable_versions())))
+
+        def _library_pick_version(_event=None):
+            picked = version_list.curselection()
+            entry = library_state.get("entry")
+            if not picked or entry is None:
+                return
+            version = entry.versions[picked[0]]
+            if not version.has_curves:
+                library_source_var.set(
+                    "该版本不可选用（{}）：MUP 按 WTTypeCurve.Version 过滤曲线，"
+                    "缺曲线/元数据的版本会选出 0 条".format(version.label()))
+                return
+            selection = wwd.library_selection_params(
+                entry, version, db=str(library_db))
+            library_state["version"] = version
+            self._wizard_library_selection = dict(selection)
+            entries["turbineType"].set(selection["turbineType"])
+            entries["cpVersion"].set(selection["cpVersion"])
+            library_source_var.set("已选：" + wwd.library_selection_label(selection))
+            library_apply_status_var.set(
+                "已选用库内机型/版本：工作簿写 existing-type/existing-version，"
+                "只校验存在、不写库；项目里的 .wtg 本次不导入")
+
+        def _library_clear():
+            self._wizard_library_selection = None
+            library_state["version"] = None
+            version_list.delete(0, tk.END)
+            if type_list.curselection():
+                type_list.selection_clear(0, tk.END)
+            library_state["entry"] = None
+            entries["turbineType"].set(defaults["turbineType"][1])
+            entries["cpVersion"].set(defaults["cpVersion"][1])
+            library_source_var.set("已清除库内选择：回到 .wtg 解析（{}）".format(
+                library_db or "第 2 步先选目标库"))
+            library_apply_status_var.set("")
+
+        library_apply_status_var = tk.StringVar(
+            value=("已保存库内选择：" + wwd.library_selection_label(saved_library)
+                   + "（清除 = 回到 .wtg）") if saved_library else "")
+        tk.Button(library_actions, text="清除选择（回到 .wtg）", relief=tk.FLAT,
+                  padx=10, pady=3, bg=theme["card"], fg=theme["text"],
+                  cursor="hand2", font=("Microsoft YaHei UI", 9),
+                  activebackground=theme["secondary_active"],
+                  command=_library_clear).pack(side=tk.LEFT)
+        tk.Label(library_actions, textvariable=library_apply_status_var,
+                 bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8), anchor="w",
+                 justify="left", wraplength=560).pack(
+            side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+        type_list.bind("<<ListboxSelect>>", _library_pick_type)
+        version_list.bind("<<ListboxSelect>>", _library_pick_version)
+        library_query.bind("<Return>", _library_search)
+        if library_db:
+            _library_scan()
+
         # 详细设置入口：CFD 风向/稳定度/建模区域、综合标准版式与 Wohler、极风参照对象。
         # 独立弹窗（Notebook 三页）而不是继续往本页堆字段：预览页已有四段材料摘要，
         # 再塞 30 个输入框会把「保存」按钮挤出屏幕。
@@ -7121,12 +7300,27 @@ class LauncherApp:
 
         def _save_and_close():
             current = dict(getattr(self, "project_params", {}) or {})
+            # 机型库选择是**互斥来源**：未选中库内机型时整组键清掉（否则上一次的
+            # 库内机型会压住本次 .wtg 解析）；选中时名字/Id 一律落盘（显式决定）。
+            selection = getattr(self, "_wizard_library_selection", None)
+            if not selection:
+                for key in ("turbineSource", "turbineTypeId",
+                            "turbineVersionId", "turbineSourceDb"):
+                    current.pop(key, None)
+                if wwd.library_selection_active(
+                        getattr(self, "project_params", {}) or {}):
+                    # 上一次是库内选择：机型/版本名也一起删（否则旧库内机型压住本次 .wtg）。
+                    # 手工覆盖（非库内来源）不删——那与 .wtg 解析并不互斥。
+                    current.pop("turbineType", None)
+                    current.pop("cpVersion", None)
             initial_values = {key: defaults[key][1] for key in defaults}
             baseline_values = {key: baseline[key]["value"] for key in defaults}
             current = wwd.merge_param_values(
                 current, wwd.preview_override_values(
                     {key: entries[key].get() for key in defaults},
                     initial_values, baseline_values))
+            if selection:
+                current.update(selection)
             for key, label in (("cfdThreads", "CFD 计算核数"),
                                ("synthesisParallelCore", "综合并行核数")):
                 value = str(current.get(key) or "").strip()

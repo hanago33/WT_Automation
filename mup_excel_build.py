@@ -357,7 +357,10 @@ WEATHER_COLUMNS = {
 }
 
 TURBINE_COLUMNS = {
-    "wtg": _col("path", required=True), "name": _col("str", required=True),
+    "wtg": _col("path", note="Windographer .wtg；同一 (name, version-name) 多行 = 同版本"
+                            "多密度（一次 --curves-json 写完）。引用库内机型"
+                            "（existing-type）时留空"),
+    "name": _col("str", required=True),
     "version-name": _col("str", required=True),
     "model": _col("str"), "country": _col("str"), "description": _col("str"),
     "cost-by-kw": _col("float"), "currency": _col("str"),
@@ -370,7 +373,20 @@ TURBINE_COLUMNS = {
     # 2026-11-15：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
     "owner-id": _col("str", note="库内所有权 Id（dbo.Identities.Id）；缺省取 "
                                  "Discriminator='MUPUserObject' 的 TOP 1，不查 Ownership 表"),
-
+    # 2026-11-26（W19）：同机型多性能曲线版本 + 直接选用库内机型。
+    "on-existing": _col("enum", choices=turbine_io.TURBINE_ON_EXISTING_CHOICES,
+                        note="同名机型已存在时本组首版本行的策略（缺省取"
+                             "--turbine-on-existing）：fail=拒绝 / skip=沿用 / "
+                             "replace=旧行改名归档后重建 / add-version=追加版本；"
+                             "同名多行的第 2 个版本起自动 add-version"),
+    "version-on-existing": _col("enum", choices=turbine_io.VERSION_ON_EXISTING_CHOICES,
+                                note="add-version 时该版本名已有曲线行：fail=拒绝（缺省）"
+                                     "/ skip=什么都不写"),
+    "version-description": _col("str", note="版本级 Description（WTTypeVersion.Description）"),
+    "existing-type": _col("str", note="直接选用库内机型名（此时 wtg 留空，只校验存在不写库）"),
+    "existing-version": _col("str", note="直接选用库内版本名（缺省=version-name）"),
+    "existing-type-id": _col("str", note="库内 WTType.Id（优先于名字，避免同名歧义）"),
+    "existing-version-id": _col("str", note="库内 WTTypeVersion.Id（优先于名字）"),
 }
 
 ELEMENT_COLUMNS = {
@@ -1317,33 +1333,52 @@ def core_container_gaps(tables: dict[str, list[dict]],
     return gaps
 
 
-# --- turbine 同名多行（P1-11：一个机型同集合写 N 条不同密度曲线）-------------------
-# 行键 = name；同名多行 = 同一 WTType 的多套曲线（每行一个 .wtg / 一个空气密度）。
-# 这些列属于**机型本体**（会落进同一个 WTType/Design/Cert/Version 行），组内必须一致，
-# 不一致就是配置笔误——静默取第一行会把某一行用户填的值丢掉。
+# --- turbine 同名多行（W19：同机型多性能曲线版本；P1-11：版本内多密度）-------------
+# 行键 = (name, version-name)。同名同版本多行 = 同一版本的 N 套密度曲线（一次调用写完，
+# --curves-json）；同名不同版本 = 同一 WTType 下的多个版本，按行序依次
+# 「首版本建型/归档重建（on-existing 策略）→ 后续版本 add-version」。
+# 下面这些列属于**机型本体**（落进同一个 WTType/Design/Cert/Version 行），组内必须一致。
 TURBINE_GROUP_COLUMNS = (
     "model", "country", "description", "cost-by-kw", "currency",
     "blades", "power-control", "cert-norm", "wohler-exponent",
     "speed-class", "turbulence-class", "access-level", "hub-height", "elevation",
     "golden-power", "golden-thrust",
-    "owner-id",
+    "owner-id", "existing-type", "existing-type-id",
 )
+# 同一版本内必须一致的列（一个版本只有一条 WTTypeVersion 行、一个引用版本名）。
+# `on-existing` 不在此列：它是**首版本**的策略，第 2 个版本起固定 add-version。
+TURBINE_VERSION_GROUP_COLUMNS = ("version-description", "version-on-existing",
+                                  "existing-version", "existing-version-id")
 
 
 def turbine_groups(rows: list[dict]) -> list[tuple[str, list[dict]]]:
-    """turbine 行按 name 分组（序 = 首次出现序）。同名多行 = 同机型多密度曲线。"""
+    """turbine 行按 name 分组（序 = 首次出现序）。同名多行 = 同机型多曲线/多版本。"""
     groups: dict[str, list[dict]] = {}
     for row in rows:
         groups.setdefault(str(row.get("name") or "").strip(), []).append(row)
     return list(groups.items())
 
 
-def _turbine_group_conflicts(name: str, group: list[dict]) -> list[str]:
-    """同名多行的冲突判定（机型本体列不一致 / 同密度重复）。
+def turbine_version_groups(group: list[dict]) -> list[tuple[str, list[dict]]]:
+    """同名机型内按 version-name 再分组（序 = 首次出现序，大小写不敏感）。
 
-    「同密度重复」对齐厂商口径：MUP 手册 en p.71 §1.19.6 明文
-    "It is not possible to import multiple power/thrust curves for the same air density."
-    （DB 无唯一约束，所以必须在编排/写者这层拒绝。）
+    返回 [(version_key, rows)]；version_key 取首行的原文（后续行大小写不一致时以首行为准，
+    真正写库的版本名由写者按库内原文归一）。
+    """
+    subgroups: dict[str, list[dict]] = {}
+    for row in group:
+        key = str(row.get("version-name") or "").strip().casefold()
+        subgroups.setdefault(key, []).append(row)
+    return [(str(rows[0].get("version-name") or "").strip(), rows)
+            for rows in subgroups.values()]
+
+
+def _turbine_group_conflicts(name: str, group: list[dict]) -> list[str]:
+    """同名多行的冲突判定（机型本体列不一致 / 版本内同密度重复 / 引用模式混用）。
+
+    「同密度重复」只在**同一版本内**成立（手册 en p.71 §1.19.6：同一密度不能有多套
+    功率+推力曲线）；不同版本可以同密度（MUP 按 `WTTypeCurve.Version` 过滤曲线，
+    `GetPowerCurves`/`GetThrustCurves` 的 IL 证据见 mup_turbine_import 模块注释）。
     """
     errors: list[str] = []
     rows_desc = "、".join(str(row.get("_row")) for row in group)
@@ -1356,19 +1391,54 @@ def _turbine_group_conflicts(name: str, group: list[dict]) -> list[str]:
                           "机型本体列必须一致".format(
                               where, column,
                               " / ".join(sorted(values))))
-    seen: dict[float, int] = {}
-    for row in group:
-        if row.get("air-density") is None:
+    ref_rows = [row for row in group if row.get("existing-type") or row.get("existing-version")]
+    if ref_rows and len(ref_rows) != len(group):
+        errors.append("{} 混用了「.wtg 建型」与「引用库内机型（existing-type）」两类行；"
+                      "一个机型的行必须二选一（引用模式不写类型/曲线）".format(where))
+    if ref_rows and (first.get("existing-type") or first.get("existing-version")):
+        if len(turbine_version_groups(group)) > 1:
+            errors.append("{} 引用库内机型时同一 name 只能有一行/一个版本"
+                          "（引用不写任何行，多版本没有意义）".format(where))
+    subgroups = turbine_version_groups(group)
+    # 首版本的 on-existing 是整组策略：首版本组内必须一致（多密度行共享同一策略）。
+    first_policies = {str(row.get("on-existing") or "").strip().lower()
+                      for row in (subgroups[0][1] if subgroups else [])}
+    if len(first_policies) > 1:
+        errors.append("{} 首版本组内 on-existing 取值不一致（{}）".format(
+            where, " / ".join(sorted(first_policies))))
+    for index, (version, rows) in enumerate(subgroups):
+        if index == 0:
             continue
-        rho = float(row["air-density"])
-        seen[rho] = seen.get(rho, 0) + 1
-    for rho, count in sorted(seen.items()):
-        if count > 1:
-            errors.append("{} 空气密度 {} 出现 {} 次：同一密度多套曲线厂商口径不支持"
-                          "（手册 §1.19.6），请每个密度只留一行".format(where, rho, count))
-    if any(row.get("air-density") is None for row in group) and len(group) > 1:
-        errors.append("{} 同名多行必须每行填 air-density（留空时密度取自各 .wtg，"
-                      "编排期无法判断是否撞密度）".format(where))
+        for row in rows:
+            policy = str(row.get("on-existing") or "").strip().lower()
+            if policy and policy != "add-version":
+                errors.append(
+                    "{} 第 {} 行属于第 {} 个版本「{}」，其 on-existing 必须留空或 "
+                    "add-version（第 2 个版本起自动 add-version）".format(
+                        where, row.get("_row"), index + 1, version))
+    for version, rows in subgroups:
+        vwhere = "{} 版本「{}」".format(where, version or "（空）")
+        for column in TURBINE_VERSION_GROUP_COLUMNS:
+            values = {json.dumps(row.get(column), ensure_ascii=False, default=str)
+                      for row in rows}
+            if len(values) > 1:
+                errors.append("{} 列「{}」取值不一致（{}）：同一版本只有一条 "
+                              "WTTypeVersion 行".format(
+                                  vwhere, column, " / ".join(sorted(values))))
+        seen: dict[float, int] = {}
+        for row in rows:
+            if row.get("air-density") is None:
+                continue
+            rho = float(row["air-density"])
+            seen[rho] = seen.get(rho, 0) + 1
+        for rho, count in sorted(seen.items()):
+            if count > 1:
+                errors.append("{} 空气密度 {} 出现 {} 次：同一版本内同密度多套曲线厂商口径"
+                              "不支持（手册 §1.19.6），请每个密度只留一行".format(
+                                  vwhere, rho, count))
+        if len(rows) > 1 and any(row.get("air-density") is None for row in rows):
+            errors.append("{} 同版本多行必须每行填 air-density（留空时密度取自各 .wtg，"
+                          "编排期无法判断是否撞密度）".format(vwhere))
     return errors
 
 
@@ -1946,7 +2016,18 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     turbine_names: list[str] = []
     for row in tables.get("turbine", []):
         where = "turbine 第 {} 行".format(row["_row"])
-        _resolve_check_path("wtg", row.get("wtg"), row, base_dirs, errors, where)
+        reference_mode = bool(row.get("existing-type") or row.get("existing-type-id"))
+        if not row.get("wtg") and not reference_mode:
+            errors.append("{} 缺 wtg：建型/追加版本必须给 .wtg；直接选用库内机型请填 "
+                          "existing-type（或 existing-type-id）".format(where))
+        if row.get("wtg") and reference_mode:
+            errors.append("{} wtg 与 existing-type 只能二选一（引用模式只校验库内机型存在，"
+                          "不读 .wtg、不写行）".format(where))
+        if reference_mode and not (row.get("existing-version") or row.get("version-name")):
+            errors.append("{} 引用库内机型必须给版本名（existing-version 或 version-name）"
+                          .format(where))
+        if row.get("wtg"):
+            _resolve_check_path("wtg", row.get("wtg"), row, base_dirs, errors, where)
         if row.get("golden-power"):
             _resolve_check_path("golden-power", row["golden-power"], row, base_dirs, errors, where)
         if row.get("golden-thrust"):
@@ -2496,33 +2577,55 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             calls.append(argv)
 
     elif sheet == "turbine":
-        # P1-11：按 name 分组——同名多行 = 同一 WTType 的多套密度曲线（一次调用写完）；
-        # 单行保留改动前的 argv 形状（--wtg + 各 flag）逐字不变。
+        # W19 版式：name 分组 → version-name 再分组（行序 = 版本建立顺序）。
+        #   · 引用模式（existing-type）：一次 --verify-existing，只校验存在、不写行；
+        #   · 首个版本：单行 = --wtg（argv 与改动前逐字一致）；同版本多行 = --curves-json；
+        #     策略取行 on-existing > 链级 --turbine-on-existing > fail；
+        #   · 第 2 个版本起：--on-existing add-version（每个版本一次调用，自身可多密度）。
         for name, group in turbine_groups(rows):
-            first = group[0]
-            if len(group) == 1:
-                argv = ["--wtg", str(_resolve_path(str(first["wtg"]), base_dirs)),
-                        "--name", str(first["name"]),
-                        "--version-name", str(first["version-name"])]
-                _flag(argv, "air-density", first.get("air-density"))
-            else:
+            subgroups = turbine_version_groups(group)
+            if len(group) > 1 or len(subgroups) > 1:
                 conflicts = _turbine_group_conflicts(name, group)
                 if conflicts:
                     raise BuildError("；".join(conflicts))
-                payload = {"curves": [
-                    {"wtg": str(_resolve_path(str(row["wtg"]), base_dirs)),
-                     "air-density": row.get("air-density"),
-                     "version-name": str(row["version-name"])}
-                    for row in group]}
-                path = _write_payload_json(payload, payload_dir, "turbine-curves-")
-                argv = ["--curves-json", str(path), "--name", str(first["name"]),
-                        "--version-name", str(first["version-name"])]
-            _turbine_spec_flags(argv, first, base_dirs)
-            if turbine_on_existing and turbine_on_existing != "fail":
-                # 链预检已让用户选定「跳过导入」或「覆盖重建」；缺省 fail 不传，
-                # 保持既有 argv 形状逐字不变（写者默认同名即拒）。
-                _flag(argv, "on-existing", turbine_on_existing)
-            calls.append(argv)
+            for index, (version, sub) in enumerate(subgroups):
+                first = sub[0]
+                if first.get("existing-type") or first.get("existing-type-id"):
+                    argv = ["--verify-existing"]
+                    _flag(argv, "name", str(first.get("name") or ""))
+                    _flag(argv, "version-name",
+                          str(first.get("existing-version") or first.get("version-name") or ""))
+                    _flag(argv, "existing-type", first.get("existing-type"))
+                    _flag(argv, "existing-version", first.get("existing-version"))
+                    _flag(argv, "existing-type-id", first.get("existing-type-id"))
+                    _flag(argv, "existing-version-id", first.get("existing-version-id"))
+                    calls.append(argv)
+                    continue
+                if len(sub) == 1:
+                    argv = ["--wtg", str(_resolve_path(str(first["wtg"]), base_dirs)),
+                            "--name", str(first["name"]),
+                            "--version-name", version]
+                    _flag(argv, "air-density", first.get("air-density"))
+                else:
+                    payload = {"curves": [
+                        {"wtg": str(_resolve_path(str(row["wtg"]), base_dirs)),
+                         "air-density": row.get("air-density"),
+                         "version-name": version}
+                        for row in sub]}
+                    path = _write_payload_json(payload, payload_dir, "turbine-curves-")
+                    argv = ["--curves-json", str(path), "--name", str(first["name"]),
+                            "--version-name", version]
+                _turbine_spec_flags(argv, first, base_dirs)
+                _flag(argv, "version-description", first.get("version-description"))
+                _flag(argv, "version-on-existing", first.get("version-on-existing"))
+                policy = str(first.get("on-existing") or "").strip().lower() or (
+                    turbine_on_existing if index == 0 else "add-version")
+                if index > 0:
+                    policy = "add-version"
+                if policy and policy != "fail":
+                    # 缺省 fail 不传，保持既有 argv 形状逐字不变（写者默认同名即拒）。
+                    _flag(argv, "on-existing", policy)
+                calls.append(argv)
 
     elif sheet == "element":
         # 同 (site,case,config,vp-*,referential,allow-*,pcm) 的行合并进一次调用
@@ -4408,10 +4511,27 @@ def _preflight_turbine_targets(tables: dict, db: str) -> dict:
 
     判据 owner 是写者 `mup_turbine_import.probe_existing_type`（同名/可用性/
     skip_ok 同一份），编排器只搬事实，不复制 SQL 或第二套口径。
+    W19 追加两项事实（都是**只读参考**，最终判定仍在写者）：
+      · `planned_versions`：该机型本次要写的版本名（行序 = 版本建立顺序）；
+      · `curve_versions`：库内曲线侧实际存在的 Version（MUP 版本选择的真值侧）。
     """
     targets: list[dict] = []
-    for name, _group in turbine_groups(tables.get("turbine") or []):
-        targets.append(turbine_io.probe_existing_type(db, name))
+    for name, group in turbine_groups(tables.get("turbine") or []):
+        facts = turbine_io.probe_existing_type(db, name)
+        facts["planned_versions"] = [
+            {"version": version, "reference": bool(sub[0].get("existing-type")
+                                                  or sub[0].get("existing-type-id")),
+             "rows": [row.get("_row") for row in sub]}
+            for version, sub in turbine_version_groups(group)]
+        if (facts.get("checked") and facts.get("exists")
+                and not facts.get("duplicate")):
+            try:
+                facts["curve_versions"] = turbine_io.probe_curve_versions(
+                    db, str(facts.get("power") or ""), str(facts.get("thrust") or "")
+                ).get("versions") or []
+            except Exception as exc:  # noqa: BLE001 —— 曲线版本只是参考事实
+                facts["curve_version_error"] = str(exc)
+        targets.append(facts)
     return {"checked": all(t.get("checked") for t in targets) if targets else True,
             "targets": targets}
 
@@ -4423,6 +4543,7 @@ def _evaluate_turbine_preflight(report: dict,
     fail：命中即停链（选跳过/覆盖后带 policy 重跑）；
     skip：仅当库内机型四类子对象齐全且曲线非空时可沿用；
     replace：旧行改名归档后重建（旧 Id/既有引用保留），同名行不唯一时拒绝。
+    add-version：库内机型已存在时允许追加版本（类型级子树必须齐全）。
     """
     blocking: list[str] = []
     warnings_out: list[str] = []
@@ -4433,21 +4554,83 @@ def _evaluate_turbine_preflight(report: dict,
     for target in report.get("targets") or []:
         name = str(target.get("name") or "")
         label = "机型「{}」".format(name)
+        planned = [str(item.get("version") or "")
+                   for item in target.get("planned_versions") or []
+                   if not item.get("reference")]
+        reference_versions = [str(item.get("version") or "")
+                              for item in target.get("planned_versions") or []
+                              if item.get("reference")]
+        known_curves = {str(item).strip().casefold()
+                        for item in target.get("curve_versions") or []}
         if not target.get("checked", True):
             blocking.append("{}：同名预检失败（{}）".format(
                 label, target.get("error") or "unknown"))
             continue
         if not target.get("exists"):
+            if reference_versions:
+                blocking.append(
+                    "{}：引用模式要求库内已有该机型/版本（{}），但目标库没有这个名字"
+                    .format(label, "、".join(reference_versions)))
+            elif planned and len(planned) > 1:
+                warnings_out.append(
+                    "预检：{} 库内不存在，将按行序先建型（版本 {}）再逐版本 "
+                    "add-version（{}）".format(
+                        label, planned[0], "、".join(planned[1:])))
             continue
         ident = str(target.get("id") or "")
         if target.get("duplicate"):
             blocking.append("{}：{}".format(
                 label, target.get("reason") or "同名行不唯一"))
             continue
+        if target.get("curve_version_error"):
+            warnings_out.append(
+                "预检：{} 曲线版本事实读取失败（{}）；版本名是否重复由写者最终判定"
+                .format(label, target.get("curve_version_error")))
+        clash = [version for version in planned
+                 if str(version).strip().casefold() in known_curves]
+        if clash:
+            warnings_out.append(
+                "预检：{} 已存在同名曲线版本（{}）——写者会按 --version-on-existing "
+                "（缺省 fail）拒绝该版本；如需重写请先删除旧版本曲线或换版本名".format(
+                    label, "、".join(clash)))
+        if reference_versions:
+            if not target.get("skip_ok"):
+                blocking.append(
+                    "{}：库内同名机型不能直接引用（{}）".format(
+                        label, target.get("reason") or "类型级子树不完整"))
+            else:
+                missing = [version for version in reference_versions
+                           if str(version).strip().casefold() not in known_curves]
+                if missing:
+                    blocking.append(
+                        "{}：引用版本 {} 在曲线侧不存在（库内曲线版本：{}）——引用模式"
+                        "只校验存在，不会补写曲线".format(
+                            label, "、".join(missing),
+                            "、".join(target.get("curve_versions") or []) or "（无）"))
+                else:
+                    warnings_out.append(
+                        "预检：{} 直接选用库内机型（Id={}，版本 {}；不写任何行）".format(
+                            label, ident, "、".join(reference_versions)))
+            # 引用模式不写行：后面的 on-existing 策略与它无关。
+            continue
         if policy == "fail":
             blocking.append(
                 "{}：库内已有同名机型（Id={}）——请选择「跳过导入（沿用库内机型）」或"
-                "「覆盖重建（旧行改名归档后重建）」，或取消本次写入".format(label, ident))
+                "「覆盖重建（旧行改名归档后重建）」或「追加版本（add-version）」，"
+                "或取消本次写入".format(label, ident))
+        elif policy == "add-version":
+            if not target.get("skip_ok"):
+                blocking.append(
+                    "{}：库内同名机型不能安全追加版本（{}）——请选择「覆盖重建」或取消本次写入"
+                    .format(label, target.get("reason") or "类型级子树不完整"))
+            else:
+                versions_text = "、".join(planned) or "（未给版本名）"
+                warnings_out.append(
+                    "预检：{} 已存在（Id={}），按 add-version 追加版本 {}（既有 power/thrust "
+                    "集合里写 Version=<版本名> 的 2×N 条曲线 + 缺失的版本元数据行）；"
+                    "既有曲线版本：{}".format(
+                        label, ident, versions_text,
+                        "、".join(target.get("curve_versions") or []) or "（无）"))
         elif policy == "skip":
             if not target.get("skip_ok"):
                 blocking.append(

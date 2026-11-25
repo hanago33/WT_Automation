@@ -406,6 +406,28 @@ def _parse_wtg_meta(wtg_path):
     return out
 
 
+def _wtg_curve_entry(wtg_path):
+    """一份 .wtg 的曲线身份（机型/版本/密度/描述）：excel_fill 多行版式的输入。
+
+    机型与版本按文件名约定解析（`_parse_wtg_filename`），解析不出机型时回落
+    XML Description 前缀（`'WT6250D220 (6250 kW)'` → `'WT6250D220'`）；
+    版本名解析不出就留空——写者/预检会要求人工在预览⑤指定。
+    """
+    meta = _parse_wtg_meta(wtg_path)
+    model, version = _parse_wtg_filename(wtg_path)
+    if not model and meta.get("description"):
+        model = str(meta["description"]).split(" ")[0].strip()
+    return {
+        "wtg": wtg_path,
+        "model": model,
+        "version": version,
+        "air_density": meta.get("airDensity", ""),
+        "description": meta.get("description", ""),
+        "rotor_diameter": meta.get("rotorDiameter", ""),
+        "has_thrust": _wtg_has_thrust(wtg_path),
+    }
+
+
 def _wtg_has_thrust(wtg_path):
     """`.wtg` 的 DataPoint 是否带 ThrustCoEfficient。
 
@@ -962,6 +984,10 @@ def _parse_work_dir(work_dir, project_params=None):
         # thrustCurveFilePath 驱动；这里只标记来源，不改那个槽位。
         if _wtg_has_thrust(wtg_path):
             rc["thrustCurveFromWtg"] = True
+        # W19：同一项目文件夹里的**每一份** .wtg 都带自己的机型/版本/密度，
+        # 多份同机型 = 同机型多性能曲线版本（excel_fill 按它生成多行）。
+        rc["turbineCurves"] = [
+            _wtg_curve_entry(path) for path in wtg_files]
     if thrust_curve_files:
         rc["thrustCurveFilePath"] = thrust_curve_files[0]
         rc["thrustCurveCandidates"] = list(thrust_curve_files)
@@ -1235,6 +1261,8 @@ def summarize_project_work_dir(work_dir, project_params=None):
         "mast_ti": rc.get("tiFilePath", ""),
         "mast_tis": rc.get("tisFilePath", ""),
         "turbine_curve": rc.get("turbineImportFilePath", ""),
+        # W19：项目文件夹里的全部 .wtg（同机型多版本/多密度 → Excel 多行）。
+        "turbine_curves": [dict(item) for item in (rc.get("turbineCurves") or [])],
         "thrust_curve": rc.get("thrustCurveFilePath", ""),
         # .wtg 自带 ThrustCoEfficient：数据层写者一份文件即可写两条曲线，
         # 预览/Excel 不应再报「缺推力曲线」。
