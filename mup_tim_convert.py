@@ -269,6 +269,8 @@ class SourceLayout:
     columns: list[tuple[int, int, float]]   # (列号, DataSens, 高度米) —— DataSens ∉ {0,107}
     date_time_format: str
     warnings: list[str] = field(default_factory=list)
+    # 无 XML 自动路径识别为非风通道、按忽略(0)跳过的列：(列号, 表头, 族名)
+    ignored_columns: list[tuple[int, str, str]] = field(default_factory=list)
 
 
 _DATE_FORMAT_CANDIDATES = [
@@ -280,18 +282,49 @@ _DATE_FORMAT_CANDIDATES = [
     "%m/%d/%Y %H:%M",
     "%d.%m.%Y %H:%M",
 ]
-_SPEED_RE = re.compile(r"(?i)(m/s|anem|speed|风速)")
+_SPEED_RE = re.compile(r"(?i)(m/s|anem|speed|风速|\bws(?![a-z]))")
 # 风向只认明确记号（复审 P1-1）：裸 \bdeg / dir 会把 Temp_50m_Avg [Deg C]（温度，
 # 单位写作 "Deg C"）当风向 92 静默写错数据，故去掉；\bwdir 不带尾 \b 是为了匹配
 # "WDir_50m_Avg" 这类下划线后缀（\bwdir\b 会因 _ 是 word 字符而失配）。
-_DIR_RE = re.compile(r"(?i)(vane|wind.?dir|\bwdir|风向)")
+# 2026-11-26 内网补充：C2536 的实测列名是 ``WS_140m_Avg_Revised [m/s]`` /
+# ``WD_138m_Avg_Revised [°]``（见该塔配置 XML 的 Header），旧口径认不出 ``WD_``，
+# 无 XML 直接 fail-closed。``\bwd(?![a-z])`` 只认独立 WD 记号，不认 WDT/WDx；
+# 温度/气压/湿度列仍由 _NON_WIND_RE 先挡住，不会走到这里。
+_DIR_RE = re.compile(r"(?i)(vane|wind.?dir|\bwdir|\bwd(?![a-z])|风向)")
 # 显式排除非气象风速/风向记号（temp/pres/hum/rh、Deg C/°C），双重保险：
 # 命中排除的一律不归类，交给下面的 fail-closed 报错。
 _NON_WIND_RE = re.compile(r"(?i)(temp|pres|hum|deg\s*c|°c|rh)")
 _HEIGHT_TOKEN_RE = re.compile(r"(?i)(?<![\d.])(\d+(?:\.\d+)?)\s*m(?![a-z])")
+# 无 XML 自动路径**可明确识别**的非风通道族（名称或单位明确 → 映射为忽略 0）。
+# 只在这列**既不命中风速也不命中风向**时才生效（见 _auto_columns 顺序）：风速/风向
+# 判定始终优先，`Deg C`/`rh` 这类记号绝不参与方向分类。族名写进逐列 warning。
+# 为什么只能忽略、不能给真实 DataSens：MUP 内部 .tim 里除 107/44/92/0 之外没有任何
+# 通道码的金样证据（104 只在 testMESO 里原样透传），凭空写码等于编造物理含义。
+_IGNORE_FAMILIES: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    ("温度", re.compile(r"(?i)(?<![a-z])(?:temp|temperature)(?![a-z])"
+                        r"|deg\s*[cf]\b|°\s*[cf]\b|℃|温度")),
+    ("气压", re.compile(r"(?i)(?<![a-z])(?:press|pressure|baro|barometric)(?![a-z])"
+                        r"|气压")),
+    ("湿度", re.compile(r"(?i)(?<![a-z])(?:hum|humid|humidity|rh)(?![a-z])|湿度")),
+    ("降水", re.compile(r"(?i)(?<![a-z])(?:precip|precipitation|rain|rainfall)(?![a-z])"
+                        r"|降水|雨量")),
+    ("电池/电压", re.compile(r"(?i)(?<![a-z])(?:batt|battery|volt|voltage)(?![a-z])"
+                             r"|电池|电压")),
+    ("湍流强度", re.compile(r"(?i)(?<![a-z])(?:turbulence|turb|\bti)(?![a-z])|湍流")),
+    ("太阳辐射", re.compile(r"(?i)(?<![a-z])(?:solar|radiation|pyrano\w*|radiometer)"
+                            r"(?![a-z])|辐射")),
+)
 # 值形状白名单（复审 P3-2）：金样值域只有普通十进制文本，科学计数法（1E5/1e-2）
 # 等形状没有金样口径证据 → 显式拒绝，让报告「NaN/Inf/科学计数法拒绝」名实相符。
 _PLAIN_DECIMAL_RE = re.compile(r"^-?\d+(\.\d+)?$")
+
+
+def _ignore_family(header: str) -> Optional[str]:
+    """表头 → 可明确识别的非风通道族名；识别不了返回 None（调用方保持 fail-closed）。"""
+    for family, pattern in _IGNORE_FAMILIES:
+        if pattern.search(header):
+            return family
+    return None
 
 
 def _decode_input(path: Path, encoding: Optional[str]) -> tuple[str, str, Optional[str]]:
@@ -335,19 +368,34 @@ def _find_header(lines: list[str]) -> tuple[int, str]:
     raise ConvertError("找不到表头行（没有任何一列形如 Date/Time）")
 
 
-def _auto_columns(headers: list[str], header_idx: int) -> tuple[int, list[tuple[int, int, float]], list[str]]:
+def _auto_columns(headers: list[str], header_idx: int
+                  ) -> tuple[int, list[tuple[int, int, float]], list[str],
+                             list[tuple[int, str, str]]]:
     """无 XML：识别 Date/Time、风速（44）、风向（92）列；高度从表头 ``…180.00m…`` 推断。
 
-    复审 P1-1 fail-closed：任何非空、非日期时间、非空名尾列，若不能明确归类为
-    风速(44)/风向(92)，一律报错拒绝转换（列出列名与解决方式），不允许静默跳过
-    —— 否则 Temp_50m_Avg [Deg C] 这类列会被错写成 92 产生物理错误的时序。
+    复审 P1-1 fail-closed：任何非空、非日期时间、非空名尾列，若不能明确归类，一律
+    报错拒绝转换（列出列名与解决方式），不允许静默跳过——否则 Temp_50m_Avg [Deg C]
+    这类列会被错写成 92 产生物理错误的时序。
+
+    可明确识别的非风通道（温度/气压/湿度/降水/电池电压/湍流强度/太阳辐射，见
+    ``_IGNORE_FAMILIES``）映射为**忽略 0**并逐列告警：MUP 内部 .tim 里只有
+    107/44/92/0 四码有金样证据，擅自给温度/气压写码是编造物理含义。忽略列不参与
+    高度分组（不会造出 ``Temp_2m`` 这类假层位），也不做取值校验。识别不出的列仍是
+    fail-closed（保持「不能静默写错物理含义」这条线）。
+
     高度记号只从已归类为风速/风向的列上提取，绝不在任意列上提取。
-    多通道文件（多层测风塔的风速列）按表头高度记号分组；任一多通道列缺高度记号
-    则无歧义分组失败 → fail-closed（请提供按塔配置 XML）。
+    单风速单风向时两者必属同一层位（一个层位只能有一组 44+92）：风向列没有高度记号
+    就随风速层（现状）；有记号但与风速层不同（内网 C2536：表头 WD_138m 在 XML 里
+    Height=140）也按风速层归组，并逐列告警——表头高度是传感器物理高度，不等于
+    MUP 层位高度。
+    多通道文件按表头高度记号分组；任一多通道列缺高度记号则无歧义分组失败 →
+    fail-closed（请提供按塔配置 XML）。分组后若某层只有风向没有风速 → fail-closed：
+    无风速的层无法计算风频，属真歧义（多通道下风向该挂哪层只有 XML 的 Height 能定）。
     """
     date_col = None
     speeds: list[int] = []
     dirs: list[int] = []
+    ignored: list[tuple[int, str, str]] = []      # (列号, 表头, 族名)
     unclassified: list[str] = []
     for i, header in enumerate(headers):
         if _DATE_FIELD_RE.match(header.strip()):
@@ -356,13 +404,21 @@ def _auto_columns(headers: list[str], header_idx: int) -> tuple[int, list[tuple[
         if not header:
             # 空名尾列（行尾多余分隔符）：与 XML 路径同口径，跳过并告警
             continue
-        if _NON_WIND_RE.search(header) or not (
-                _SPEED_RE.search(header) or _DIR_RE.search(header)):
-            unclassified.append(header)
-        elif _SPEED_RE.search(header):
+        blocked = bool(_NON_WIND_RE.search(header))
+        if not blocked and _SPEED_RE.search(header):
             speeds.append(i)
-        else:
+            continue
+        if not blocked and _DIR_RE.search(header):
             dirs.append(i)
+            continue
+        # 风速/风向记号命中过（哪怕被 _NON_WIND_RE 挡住）就不进忽略分支：
+        # 「Temp_50m [m/s]」这类自相矛盾的表头宁可 fail-closed，也不静默丢数据。
+        if not (_SPEED_RE.search(header) or _DIR_RE.search(header)):
+            family = _ignore_family(header)
+            if family is not None:
+                ignored.append((i, header, family))
+                continue
+        unclassified.append(header)
     if date_col is None:
         raise ConvertError("表头里识别不到 Date/Time 列", headers=headers[:12])
     if unclassified:
@@ -378,6 +434,12 @@ def _auto_columns(headers: list[str], header_idx: int) -> tuple[int, list[tuple[
     for i, header in enumerate(headers):
         if header == "":
             warnings.append("文件表头第 %d 列是空名（行尾多余分隔符），已跳过" % (i + 1))
+    for i, header, family in ignored:
+        warnings.append(
+            "文件表头第 %d 列 %r 识别为「%s」类非风速/风向通道：无 XML 自动路径没有该类"
+            "通道 DataSens 编码的金样证据，已按忽略(0)处理、不进时序。若该通道需要入库，"
+            "请提供按塔配置 XML（--config-xml）显式指定 DataSens/Height"
+            % (i + 1, header, family))
     columns: list[tuple[int, int, float]] = []
 
     def _token(header: str) -> Optional[float]:
@@ -396,6 +458,7 @@ def _auto_columns(headers: list[str], header_idx: int) -> tuple[int, list[tuple[
             warnings.append("表头 %r 里没有高度记号（如 180.00m），按 0 处理；"
                             "实际高度由写入侧 --height 决定" % headers[col])
         columns.append((col, DATASENS_WIND_SPEED, h))
+    speed_height = columns[0][2] if len(speeds) == 1 else None
     for col in dirs:
         h = _token(headers[col])
         if h is None:
@@ -404,12 +467,54 @@ def _auto_columns(headers: list[str], header_idx: int) -> tuple[int, list[tuple[
                     "存在多通道但风向列没有高度记号，无法无歧义分组（请提供按塔配置 XML）: %r"
                     % headers[col], headers=headers[:12])
             h = columns[0][2]     # 单风速单风向：风向层位随风速层位
+        elif not multi and speed_height is not None:
+            if speed_height == 0.0:
+                # 风速列没有高度记号（层位约定由 --height 定）；风向记号不能把
+                # 这一对拆成两个层，否则会造出一个没有风速的层。
+                warnings.append(
+                    "风向列 %r 有高度记号 %g m、风速列没有：单风速单风向按同一层处理，"
+                    "层位高度由写入侧 --height 决定（表头高度是传感器物理高度，"
+                    "不等于 MUP 层位高度）" % (headers[col], h))
+                h = speed_height
+            elif h != speed_height:
+                # 单风速单风向、但风向列的表头高度记号与风速不同：两者必属同一 MUP
+                # 层位（一个层位只能有一组 44+92；这里只有一个风速通道，没有第二个
+                # 层可挂）。内网 C2536 的配置 XML 实测正是这种形状——表头 138m 的风向
+                # 列 Height=140：Windographer 表头高度是**传感器物理高度**，MUP 层位
+                # 高度是测量层高度。
+                warnings.append(
+                    "风向列 %r 的表头高度记号 %g m 与风速层 %g m 不一致：单风速单风向时两者"
+                    "必属同一 MUP 层位，已按风速层 %g m 归组（内网 C2536 配置 XML 实测：表头"
+                    " 138m 的风向列 Height=140。表头高度是传感器物理高度，不等于层位高度）；"
+                    "多高度塔请提供按塔配置 XML（--config-xml）定层位"
+                    % (headers[col], h, speed_height, speed_height))
+                h = speed_height
         columns.append((col, DATASENS_WIND_DIRECTION, h))
+    # 只有风向没有风速的层：表头高度是传感器物理高度、不等于 MUP 层位高度，无风速
+    # 的层也无法计算风频。这是真歧义（只有 XML 的 Height 能定夺），禁止猜。
+    layers: dict[float, set[int]] = {}
+    for _col, sens, h in columns:
+        layers.setdefault(h, set()).add(sens)
+    speed_heights = sorted({h for _col, sens, h in columns if sens == DATASENS_WIND_SPEED})
+    for h in sorted(layers):
+        if DATASENS_WIND_SPEED in layers[h]:
+            continue
+        dir_headers = [headers[c] for c, sens, hh in columns
+                       if hh == h and sens == DATASENS_WIND_DIRECTION]
+        raise ConvertError(
+            "高度 %g 组只有风向列（%s）没有风速列：无 XML 自动路径按表头高度记号分组，"
+            "会把它单独放成没有风速的层，该层无法计算风频。Windographer 表头高度是"
+            "传感器物理高度、不等于 MUP 层位高度（内网 C2536 实测：表头 138m 的风向列在"
+            "配置 XML 里 Height=140）；本文件风速层现有 %s。解决：提供该塔"
+            "「<塔>配置信息.xml」（--config-xml）用 Height 指定权威层位"
+            % (h, "、".join(repr(x) for x in dir_headers),
+               "、".join("%g" % x for x in speed_heights) or "（无）"),
+            headers=headers[:12])
     if multi:
         warnings.append("多通道文件按表头高度记号分组（INFERRED）；按塔配置 XML 的 Height 才是权威口径")
     else:
         warnings.append("高度取自表头记号（INFERRED）；按塔配置 XML 的 Height 才是权威口径")
-    return date_col, columns, warnings
+    return date_col, columns, warnings, ignored
 
 
 def _header_key(text: str) -> str:
@@ -725,12 +830,12 @@ def _layout(path: Path, config_xml: Optional[Path], encoding: Optional[str],
     header_idx, header_line = _find_header(lines)
     sep = _detect_separator(header_line)
     headers = [f.strip() for f in header_line.split(sep)]
-    date_col, columns, auto_warnings = _auto_columns(headers, header_idx)
+    date_col, columns, auto_warnings, ignored = _auto_columns(headers, header_idx)
     warnings.extend(auto_warnings)
     data_rows = [[f.strip() for f in ln.split(sep)] for ln in lines[header_idx + 1:] if ln.strip()]
     fmt = _choose_date_format(data_rows, date_col, date_format)
     return SourceLayout(enc, text, sep, header_idx, header_idx + 1, headers,
-                        date_col, columns, fmt, warnings)
+                        date_col, columns, fmt, warnings, ignored)
 
 
 def convert(input_path, output_path, config_xml=None, encoding=None,
@@ -886,6 +991,11 @@ def convert(input_path, output_path, config_xml=None, encoding=None,
         "columns": [
             {"header": layout.headers[col], "data_sens": sens, "height": h}
             for col, sens, h in layout.columns
+        ],
+        # 无 XML 时被识别为非风通道而忽略的列（审计用：报告里能看出丢了哪些列）
+        "ignored_columns": [
+            {"position": i + 1, "header": header, "family": family}
+            for i, header, family in layout.ignored_columns
         ],
         "heights": sorted(groups),
         "records_total": records_total,

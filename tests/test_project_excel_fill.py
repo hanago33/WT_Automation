@@ -547,10 +547,28 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(errors, [])
         joined = "\n".join(missing)
         self.assertIn("推力曲线", joined)
-        self.assertIn("配置 XML", joined)
+        # 内网「测风数据」目录常态只有 tim/TI/TISD，没有配置 XML：那不是缺件，
+        # 无 XML 时走自动识别（2026-11-26 用户口径），只告警不记 missing。
+        self.assertNotIn("配置 XML", joined)
         # 内置粗糙度源是受支持的默认路径，不属于“缺失材料”：
         # 项目文件夹不需要额外的粗糙度输入文件夹。
         self.assertNotIn("粗糙度", joined)
+
+    def test_no_config_xml_is_not_missing_and_keeps_auto_inference_warning(self):
+        """无配置 XML 不得报 missing/error；必须留下「按自动推断、建议核对」的 warning。"""
+        summary = _summary(mast_data=[
+            {"mastName": "M1", "tim": _tim_file("m1-tim.txt"), "ti": "", "tis": ""},
+            {"mastName": "M2", "tim": _tim_file("m2-tim.txt"), "ti": "", "tis": ""},
+        ])
+        rows, warnings, missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertFalse(any("配置 XML" in text for text in missing), missing)
+        self.assertFalse(any("配置XML" in text for text in missing), missing)
+        for row in rows["weather"]:
+            self.assertNotIn("config-xml", row)      # 留空 → 写者走自动路径
+        hints = [text for text in warnings
+                 if "配置信息.xml" in text and "默认布局" in text and "核对" in text]
+        self.assertEqual(len(hints), 2, warnings)    # 每塔一条，逐塔可核对
 
     def test_thrust_from_wtg_is_warning_not_missing(self):
         # 数据层「新建风机类型」从同一份 .wtg 解析功率+推力；不该再报缺推力文件。

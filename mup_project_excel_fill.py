@@ -843,17 +843,18 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if config_xml and _text(row.get("mast-txt")):
             row["config-xml"] = config_xml
         elif _text(row.get("mast-txt")):
-            # mast-txt 行缺配置 XML 不是无害的：多高度时序要靠它定 DataSens/Height/
-            # 日期格式/编码，缺了 mup_tim_convert 只能按默认布局猜，猜错就是错列静默入错。
+            # 内网「测风数据」目录常态只有 tim/TI/TISD 三个 txt，没有配置 XML——
+            # 这不是缺件（2026-11-26 用户口径）：无 XML 时 mup_tim_convert 走自动识别
+            # （表头找 Date/Time、分 Tab、风速/风向按名称+单位归类、高度取表头 …140m…
+            # 记号、可识别的温度/气压等非风列按忽略 0 并逐列告警）。XML 只在多高度
+            # 歧义/非标准表头时人工提供，所以要告警「按自动推断，建议核对」，但**不能**
+            # 记进 missing——missing 是「缺必填」的口径，报错会让人以为链走不通。
             warnings.append(
-                "测风塔 {} 有时序文本但没找到「{}配置信息.xml」：weather.config-xml 留空，"
-                "mup_tim_convert 将按默认布局推断列映射（多高度时序可能错列），"
-                "建议补齐该塔配置 XML".format(mast_name, mast_name))
+                "测风塔 {} 有时序文本但没有「{}配置信息.xml」：weather.config-xml 留空，"
+                "mup_tim_convert 按默认布局自动推断列映射与高度（内网常态，可正常写入），"
+                "请在写库前核对推断出的高度/列映射；多高度或表头不规范时建议补齐该塔"
+                "配置 XML".format(mast_name, mast_name))
         rows["weather"].append(row)
-
-    config_file = _text(summary.get("config_file"))
-    if not config_file:
-        missing.append("测风塔配置 XML：未找到「<塔>配置信息.xml」（多高度时序缺少高度权威口径）")
 
     # --- turbine：机型本体 --------------------------------------------------
     turbine_curve = _text(summary.get("turbine_curve"))

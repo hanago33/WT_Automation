@@ -1875,6 +1875,8 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                 "heights": conv["heights"], "provenance": conv["provenance"],
                 "encoding": conv.get("encoding"),
                 "warnings": conv["warnings"], "missing": conv["missing"],
+                # 无 XML 时按名称/单位识别为非风通道、忽略进时序的列（审计面）
+                "ignored_columns": conv.get("ignored_columns") or [],
                 "outputs": [{"height": o["height"], "records": o["records"],
                              "sha256": o["sha256"]} for o in conv["outputs"]],
             }
