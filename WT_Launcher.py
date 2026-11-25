@@ -5417,7 +5417,7 @@ class LauncherApp:
         # 同名与 vault 既有文件；命中时停下让用户选「跳过上传/覆盖」，不静默覆盖。
         self.wizard_vault_preflight_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            row3, text="运行前全面预检（库/vault 同名检查）",
+            row3, text="运行前全面预检（库/vault/机型同名检查）",
             variable=self.wizard_vault_preflight_var,
             bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
             activebackground=theme["card"], activeforeground=theme["text"],
@@ -8224,7 +8224,8 @@ class LauncherApp:
         self._wizard_set_status("副本库已创建，正在开始全链构建…", "info")
         self._wizard_launch_chain(db)
 
-    def _wizard_launch_chain(self, db, allow_prod=False, vault_on_existing=""):
+    def _wizard_launch_chain(self, db, allow_prod=False, vault_on_existing="",
+                             turbine_on_existing=""):
         requested = bool(allow_prod)          # 用户是否勾选「允许写入主库」
         prod_target = self._wizard_db_is_prod(db)
         refusal = self._wizard_prod_grant_refusal(db, requested)
@@ -8303,6 +8304,7 @@ class LauncherApp:
                 getattr(self, "wizard_vault_preflight_var", None)
                 and self.wizard_vault_preflight_var.get()),
             "vault_on_existing": str(vault_on_existing or "fail"),
+            "turbine_on_existing": str(turbine_on_existing or "fail"),
         }
         # 项目参数预览里保存的覆盖值（CFD 核数 / 综合并行核数 / 粗糙度源与索引 / 绘图步长）
         params.update(self._wizard_param_overrides(
@@ -8461,24 +8463,26 @@ class LauncherApp:
         self._wizard_set_busy(False)
         self._wizard_set_progress_indeterminate(False)
         report = getattr(self, "_excel_chain_last_report", None) or {}
-        # 运行前预检命中（且只有 vault 文件冲突、不是库内同名）：先让用户决断，
+        # 运行前预检命中（vault 同名文件 / 库内同名机型）：先让用户决断，
         # 再按同一目标/同一库名重跑；此时链还没写任何库行/文件。
         if isinstance(report, dict) and report.get("failure_stage") == "preflight" \
                 and self._wizard_vault_choice_possible(report):
             db = str(getattr(self, "_wizard_last_db", "") or report.get("db") or "")
             policy = self._wizard_ask_vault_policy(
                 "全链构建", db, report.get("vault_collisions") or {},
+                turbine_collisions=report.get("turbine_collisions") or {},
                 allow_prod=bool(getattr(self, "_wizard_last_allow_prod", False)),
                 dry_run=not bool(getattr(self, "_wizard_last_apply", True)))
             if policy:
                 self._append_log(
                     "预检处置：{}；按同一目标重跑…".format(
-                        "覆盖既有 vault 文件（journal 备份旧字节）"
-                        if policy == "replace" else "跳过上传、沿用既有 vault 文件"),
+                        "覆盖/重建（vault 旧字节 journal 备份；同名机型旧行改名归档）"
+                        if policy == "replace"
+                        else "跳过（沿用既有 vault 文件与库内同名机型）"),
                     tag="warning")
                 self._wizard_launch_chain(
                     db, allow_prod=bool(getattr(self, "_wizard_last_allow_prod", False)),
-                    vault_on_existing=policy)
+                    vault_on_existing=policy, turbine_on_existing=policy)
                 return
             self._wizard_set_status("已取消：没有写任何东西。", "muted")
             try:
@@ -8490,7 +8494,8 @@ class LauncherApp:
                 pass
             self._datalayer_dlg(
                 "showinfo", "全链构建",
-                "已取消：运行前预检发现 vault 已有同名文件，本次没有写入任何库行/文件。\n"
+                "已取消：运行前预检发现 vault 已有同名文件或库内已有同名机型，"
+                "本次没有写入任何库行/文件。\n"
                 "如需继续，可重新点「开始全链构建」并在预检提示里选择跳过或覆盖。")
             return
         steps = report.get("steps") or []
@@ -8575,24 +8580,47 @@ class LauncherApp:
 
     @staticmethod
     def _wizard_vault_choice_possible(report):
-        """预检失败是否属于「可用跳过/覆盖解决」的 vault 文件冲突。
+        """预检失败是否属于「可用跳过/覆盖解决」的同名冲突。
 
-        库内同名（Files.Path/GeoData.Title 已存在）换文件策略也解决不了——
-        那种情况直接照旧展示失败原因，由人清理库内旧记录或换名称。
+        覆盖两类：vault 已有同名文件（可跳过上传/覆盖），库内已有同名机型（可沿用/
+        改名归档后重建）。任何换策略也解决不了的阻断（库内 Files.Path/GeoData.Title
+        同名、探测失败、同名机型行不唯一）都返回 False，照旧直接展示失败原因。
         """
-        collisions = (report or {}).get("vault_collisions") or {}
-        targets = collisions.get("targets") or []
-        if not any(t.get("exists") for t in targets):
+        report = report or {}
+        vault = report.get("vault_collisions") or {}
+        if vault.get("error") and vault.get("requires_vault"):
             return False
-        return not any(t.get("db_conflicts") or t.get("db_check_error")
-                       for t in targets)
+        vault_targets = [t for t in (vault.get("targets") or []) if t.get("exists")]
+        if any(t.get("db_conflicts") or t.get("db_check_error")
+               for t in vault_targets):
+            return False
+        turbine = report.get("turbine_collisions") or {}
+        turbine_targets = [t for t in (turbine.get("targets") or [])
+                           if t.get("exists")]
+        if any(not t.get("checked", True) for t in turbine_targets):
+            return False
+        if any(t.get("duplicate") for t in turbine_targets):
+            # 同名行不唯一：skip 与 replace 都被写者拒绝，换策略解决不了。
+            return False
+        return bool(vault_targets or turbine_targets)
 
-    def _wizard_ask_vault_policy(self, label, db, collisions, allow_prod=False,
+    def _wizard_ask_vault_policy(self, label, db, collisions,
+                                 turbine_collisions=None, allow_prod=False,
                                  dry_run=False):
-        """运行前预检对话框：skip / replace / 取消（缺省取消，绝不静默覆盖）。"""
-        targets = [t for t in (collisions.get("targets") or []) if t.get("exists")]
+        """运行前预检对话框：skip / replace / 取消（缺省取消，绝不静默覆盖）。
+
+        vault 文件与库内同名机型共用一次决断：
+          · 跳过：不重传既有 vault 文件 + 不导入同名机型，沿用库内既有数据；
+          · 覆盖/重建：vault 旧字节 journal 备份后覆盖；同名机型旧行改名归档后重建。
+        任一类不能跳过/不能安全重建时，对应按钮禁用并写明原因。
+        """
+        vault_targets = [t for t in (collisions.get("targets") or [])
+                         if t.get("exists")]
+        turbine_targets = [t for t in
+                           ((turbine_collisions or {}).get("targets") or [])
+                           if t.get("exists")]
         lines = []
-        for target in targets:
+        for target in vault_targets:
             kind = {"terrain": "地形", "roughness": "粗糙度",
                     "weather": "气象"}.get(str(target.get("kind")), str(target.get("kind")))
             state = "大小与本次源文件一致" if target.get("size_matches") \
@@ -8600,40 +8628,60 @@ class LauncherApp:
             lines.append("· {}「{}」：{}\n  （{}）".format(
                 kind, target.get("title") or "", target.get("uri") or "",
                 state))
-        skip_ok = all(t.get("skip_ok") for t in targets)
+        for target in turbine_targets:
+            if target.get("duplicate"):
+                state = "同名行不唯一，不能自动覆盖"
+            elif target.get("skip_ok"):
+                state = "可直接沿用库内既有数据"
+            else:
+                state = "不能直接沿用：{}".format(
+                    target.get("reason") or "无法确认可用性")
+            lines.append(
+                "· 机型「{}」：库内已有同名 WTType（Id={}，版本 {} 个，"
+                "功率/推力曲线 {} / {} 条）\n  （{}）".format(
+                    target.get("name") or "", target.get("id") or "",
+                    int(target.get("version_count") or 0),
+                    int(target.get("power_curve_rows") or 0),
+                    int(target.get("thrust_curve_rows") or 0), state))
+        skip_ok = all(t.get("skip_ok") for t in vault_targets + turbine_targets)
+        replace_ok = not any(t.get("duplicate") for t in turbine_targets)
         target_db = "主库" if allow_prod else "副本库"
         if dry_run:
-            intro = ("本次是试运行（不写库）。检查到 vault 里已有下列同名文件；"
-                     "选择处置方式后会用同一设置再跑一遍试运行：\n\n")
+            intro = ("本次是试运行（不写库）。检查到 vault 里已有同名文件或库内已有"
+                     "同名机型；选择处置方式后会用同一设置再跑一遍试运行：\n\n")
         else:
-            intro = ("本次准备写入{} {}。写任何东西之前检查到 vault 里已有下列同名文件：\n\n"
-                     .format(target_db, db or "（目标库）"))
+            intro = ("本次准备写入{} {}。写任何东西之前检查到 vault 里已有同名文件或"
+                     "库内已有同名机型：\n\n".format(target_db, db or "（目标库）"))
         message = intro + (
             "{}\n\n请选择处置方式：\n"
-            "· 跳过上传：不重传，库记录仍指向既有文件（要求大小/内容一致）；\n"
-            "· 覆盖：用本次文件覆盖，旧字节先备份进 journal，失败可还原；\n"
+            "· 跳过：不重传既有 vault 文件、不导入同名机型，沿用库内既有数据"
+            "（vault 要求大小一致，机型要求认证/设计/曲线齐全）；\n"
+            "· 覆盖/重建：vault 旧字节先备份进 journal；同名机型旧行改名归档"
+            "（旧 Id 与既有引用保留）后用本次 .wtg 重建；\n"
             "· 取消：本次什么都不写。"
         ).format("\n".join(lines))
         if getattr(self, "root", None) is None:
             answer = self._datalayer_dlg("askyesno", label, message)
-            return ("skip" if skip_ok else "replace") if answer else ""
+            if not answer:
+                return ""
+            return "skip" if skip_ok else ("replace" if replace_ok else "")
         theme = self.theme
         dialog = tk.Toplevel(self.root)
         dialog.title(label)
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.configure(bg=theme["bg"])
-        wt_dpi.geometry(dialog, 820, 470)
+        wt_dpi.geometry(dialog, 860, 520)
         body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=16)
         body.pack(fill=tk.BOTH, expand=True)
         tk.Label(
-            body, text="运行前预检：vault 已有同名文件",
+            body, text="运行前预检：发现同名资料/机型",
             font=("Microsoft YaHei UI", 14, "bold"),
             bg=theme["bg"], fg=theme["text"], anchor="w",
         ).pack(fill=tk.X)
         tk.Label(
             body, text=message, font=("Microsoft YaHei UI", 9), bg=theme["bg"],
-            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=760,
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=800,
         ).pack(fill=tk.X, pady=(8, 12))
         result = {"value": ""}
 
@@ -8653,14 +8701,16 @@ class LauncherApp:
             cursor="hand2", font=("Microsoft YaHei UI", 9),
             activebackground=theme["secondary_active"],
         ).pack(side=tk.RIGHT, padx=(6, 0))
-        tk.Button(
-            buttons, text="覆盖（备份旧字节）", command=lambda: _choose("replace"),
+        replace_button = tk.Button(
+            buttons, text="覆盖/重建（旧数据安全保留）",
+            command=lambda: _choose("replace"),
             bg=theme["warning_soft"], fg=theme["warning_text"], relief=tk.FLAT,
             padx=14, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 9),
             activebackground=theme["warning_soft"],
-        ).pack(side=tk.RIGHT, padx=(6, 0))
+        )
+        replace_button.pack(side=tk.RIGHT, padx=(6, 0))
         skip_button = tk.Button(
-            buttons, text="跳过上传（沿用既有文件）", command=lambda: _choose("skip"),
+            buttons, text="跳过（沿用库内已有）", command=lambda: _choose("skip"),
             bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
             cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
             activebackground=theme["success_hover"],
@@ -8669,11 +8719,20 @@ class LauncherApp:
         if not skip_ok:
             skip_button.config(
                 state=tk.DISABLED, bg=theme["text_disabled"], cursor="arrow")
+        if not replace_ok:
+            replace_button.config(
+                state=tk.DISABLED, bg=theme["text_disabled"], cursor="arrow")
+        hints = []
+        if not skip_ok:
+            hints.append("既有 vault 文件与本次源文件大小不一致，或库内同名机型"
+                         "认证/设计/曲线不齐——不能跳过，只能覆盖/重建。")
+        if not replace_ok:
+            hints.append("库内同名机型行不唯一，不能自动改名归档；请先人工清理。")
+        if hints:
             tk.Label(
-                body, text="提示：既有文件与本次源文件大小不一致，不能跳过上传；"
-                           "只能覆盖，或取消后自行核对文件。",
+                body, text="提示：" + " ".join(hints),
                 font=("Microsoft YaHei UI", 8), bg=theme["bg"],
-                fg=theme["warning_text"], anchor="w", justify="left", wraplength=760,
+                fg=theme["warning_text"], anchor="w", justify="left", wraplength=800,
             ).pack(fill=tk.X, pady=(6, 0))
         dialog.protocol("WM_DELETE_WINDOW", lambda: _choose(""))
         dialog.bind("<Escape>", lambda _event: _choose(""))
@@ -14303,7 +14362,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     vault_root=vault_root or None, allow_prod=allow_prod,
                     vault_preflight=bool(params.get("vault_preflight")),
                     vault_on_existing=str(
-                        params.get("vault_on_existing") or "fail"))
+                        params.get("vault_on_existing") or "fail"),
+                    turbine_on_existing=str(
+                        params.get("turbine_on_existing") or "fail"))
             except mup_excel_build.BuildError as exc:
                 log("[FAIL] 输入/校验失败：{}".format(exc), "error")
                 self._excel_chain_last_report = {}

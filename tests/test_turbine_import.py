@@ -42,6 +42,22 @@ GOLDEN_POINTS = "".join(
     for i in range(35))
 
 
+def _existing_row(row_id="old-id", turbine_model="WT6250D220", complete=True):
+    """probe_existing_type 的 10 列查询结果（Id/model/四引用/四计数）。"""
+    refs = ["cert-1", "design-1", "power-1", "thrust-1"] if complete else ["", "", "", ""]
+    counts = ["1", "1", "1", "1"] if complete else ["0", "0", "0", "0"]
+    return [row_id, turbine_model] + refs + counts
+
+
+def _probe_rows(db, sql):
+    """同名探测 / 版本 / 归档名冲突的 SQL 桩。"""
+    if "WTTypeVersion" in sql:
+        return [["Cp0.429", "version-1"]]
+    if sql.lstrip().startswith("SELECT TOP 1 Id FROM dbo.WTType WHERE Name="):
+        return []          # 归档名未被占用
+    return [_existing_row()]
+
+
 class TestTurbineImportUnit(unittest.TestCase):
     def test_apply_ok_whitelist(self):
         self.assertTrue(t.apply_ok("MUPLocalDb_mupx_verify"))
@@ -245,7 +261,7 @@ class TestTurbineImportUnit(unittest.TestCase):
 
     def test_build_plan_rejects_duplicate_name(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(t, "_query_rows", return_value=[["some-id"]]):
+            with mock.patch.object(t, "_query_rows", return_value=[_existing_row()]):
                 spec = t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429",
                                      owner_id="owner-1")
                 parsed = t.parse_wtg(_write_wtg(Path(tmp) / "a.wtg", points=GOLDEN_POINTS))
@@ -313,6 +329,126 @@ class TestTurbineImportUnit(unittest.TestCase):
         self.assertIn("mup_turbine_import", src)
 
 
+class TestTurbineOnExisting(unittest.TestCase):
+    """W18-3：同名机型 skip/replace 的非破坏处置（写者 owner 层）。"""
+
+    def _spec(self):
+        return t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429",
+                             turbine_model="WT6250D220", owner_id="owner-1")
+
+    def _wtg(self, tmp):
+        parsed = t.parse_wtg(_write_wtg(Path(tmp) / "a.wtg", points=GOLDEN_POINTS))
+        self.assertTrue(parsed.ok, parsed.message)
+        meta = parsed.data["wtg_meta"]
+        return t.WindTurbineFile(
+            path=Path(tmp) / "a.wtg", description=meta["description"],
+            manufacturer=meta["manufacturer"], rotor_diameter=meta["rotor_diameter"],
+            suggested_heights=meta["suggested_heights"],
+            air_density=meta["air_density"],
+            points=[t.CurvePoint(**p) for p in parsed.data["points"]])
+
+    def test_probe_reports_skip_ok_and_versions(self):
+        with mock.patch.object(t, "_query_rows", side_effect=_probe_rows):
+            facts = t.probe_existing_type("MUPLocalDb_mupx_verify", "WT6250D220-Test")
+        self.assertTrue(facts["checked"])
+        self.assertTrue(facts["exists"])
+        self.assertTrue(facts["skip_ok"])
+        self.assertEqual(facts["id"], "old-id")
+        self.assertEqual(facts["version_count"], 1)
+        self.assertEqual(facts["versions"][0]["name"], "Cp0.429")
+
+    def test_probe_incomplete_blocks_skip(self):
+        with mock.patch.object(t, "_query_rows",
+                               return_value=[_existing_row(complete=False)]):
+            facts = t.probe_existing_type("MUPLocalDb_mupx_verify", "X")
+        self.assertTrue(facts["exists"])
+        self.assertFalse(facts["skip_ok"])
+        self.assertIn("缺", facts["reason"])
+
+    def test_probe_duplicate_blocks_replace(self):
+        with mock.patch.object(t, "_query_rows",
+                               return_value=[_existing_row("a"), _existing_row("b")]):
+            facts = t.probe_existing_type("MUPLocalDb_mupx_verify", "X")
+        self.assertTrue(facts["duplicate"])
+        self.assertFalse(facts["skip_ok"])
+        self.assertIn("不唯一", facts["reason"])
+
+    def test_build_plan_skip_returns_skipped_without_inserts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wtg = self._wtg(tmp)
+            with mock.patch.object(t, "_query_rows", side_effect=_probe_rows):
+                res = t.build_plan(
+                    self._spec(), wtg, t.derive_design(wtg.points),
+                    b"p", b"t", "MUPLocalDb_mupx_verify",
+                    owner_id="owner-1", on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, t.ImportCode.SKIPPED)
+        self.assertTrue(res.data["skipped"])
+        self.assertNotIn("plan_obj", res.data)
+
+    def test_build_plan_skip_incomplete_is_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wtg = self._wtg(tmp)
+            with mock.patch.object(t, "_query_rows",
+                                   return_value=[_existing_row(complete=False)]):
+                res = t.build_plan(
+                    self._spec(), wtg, t.derive_design(wtg.points),
+                    b"p", b"t", "MUPLocalDb_mupx_verify",
+                    owner_id="owner-1", on_existing="skip")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("不能直接沿用", res.message)
+
+    def test_build_plan_replace_archives_and_restores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wtg = self._wtg(tmp)
+            with mock.patch.object(t, "_query_rows", side_effect=_probe_rows):
+                res = t.build_plan(
+                    self._spec(), wtg, t.derive_design(wtg.points),
+                    b"p", b"t", "MUPLocalDb_mupx_verify",
+                    owner_id="owner-1", on_existing="replace")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        archived = plan.replaced["archived_name"]
+        self.assertTrue(archived.startswith("WT6250D220-Test~old-"))
+        self.assertEqual(plan.sql.count("INSERT INTO dbo."), 12)
+        self.assertIn("UPDATE dbo.WTType SET Name=", plan.sql)
+        self.assertIn(archived, plan.sql)
+        self.assertIn("UPDATE dbo.WTType SET Name=", plan.rollback_sql)
+        self.assertIn(archived, plan.rollback_sql)
+
+    def test_build_plan_rejects_invalid_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wtg = self._wtg(tmp)
+            res = t.build_plan(
+                self._spec(), wtg, t.derive_design(wtg.points),
+                b"p", b"t", "MUPLocalDb_mupx_verify",
+                owner_id="owner-1", on_existing="bogus")
+        self.assertEqual(res.code, t.ImportCode.INPUT)
+        self.assertIn("on_existing", res.message)
+
+    def test_run_skip_does_not_need_source_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(t, "parse_wtg") as parse, \
+                    mock.patch.object(t, "_query_rows", side_effect=_probe_rows):
+                res = t.run(self._spec(), Path(tmp) / "missing.wtg",
+                            "MUPLocalDb_mupx_verify", apply=True,
+                            on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, t.ImportCode.SKIPPED)
+        parse.assert_not_called()
+
+    def test_run_skip_incomplete_is_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(t, "_query_rows",
+                                   return_value=[_existing_row(complete=False)]):
+                res = t.run(self._spec(), Path(tmp) / "missing.wtg",
+                            "MUPLocalDb_mupx_verify", apply=True,
+                            on_existing="skip")
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("不能直接沿用", res.message)
+
+
 class TestSqlTextTurbineBatchB(unittest.TestCase):
     """批次B：turbine 面中文名 hex 形状钉死（写侧 WTType/WTTypeVersion/曲线 Version
     + 读侧同名查重），ASCII 维持 N'...'（计划形状零变化）。"""
@@ -347,7 +483,7 @@ class TestSqlTextTurbineBatchB(unittest.TestCase):
             plan, query = self._plan(tmp, spec)
         # 读侧同名查重 WHERE
         dedupe_sql = query.call_args_list[0].args[1]
-        self.assertIn("WHERE Name=" + self._hex_of("样例机型"), dedupe_sql)
+        self.assertIn("WHERE t.Name=" + self._hex_of("样例机型"), dedupe_sql)
         # 写侧：WTType.Name/TurbineModel/Country/Description/Currency、
         # 两条曲线的 Version、WTTypeVersion.Name 全部 hex
         for text in ("样例机型", "样例型号", "中国", "Excel 样例机型",
@@ -364,7 +500,7 @@ class TestSqlTextTurbineBatchB(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             plan, query = self._plan(tmp, spec)
         dedupe_sql = query.call_args_list[0].args[1]
-        self.assertIn("WHERE Name=N'WT6250D220-Test'", dedupe_sql)
+        self.assertIn("WHERE t.Name=N'WT6250D220-Test'", dedupe_sql)
         self.assertNotIn("CONVERT(nvarchar", plan.sql)
         self.assertIn("N'Cp0.429'", plan.sql)
         self.assertIn("N'EUR'", plan.sql)
@@ -441,19 +577,22 @@ class TestTurbineRunSqlAuthAndGuards(unittest.TestCase):
 
     def test_turbine_guard_mupdb_configured_in_prod_dbs(self):
         """设置 MUP_PROD_DBS=MUPDB 后：
-        1. apply_plan("MUPDB", ..., allow_prod=True) 仍被 apply_ok 拦截返回 DB_GUARD；
-        2. apply_plan("MUPDB", ..., allow_prod=False) 被生产库门禁拦截返回 DB_GUARD；
-        3. MUPDB_intranet_verify 放行门禁（不触发 DB_GUARD）。
+        1. apply_plan("MUPDB", ..., allow_prod=True) 与其余写者同口径——生产库由
+           显式授权放行，不再被副本后缀白名单二次拦截（旧 turbine 独有缺陷）；
+        2. allow_prod=False 被生产库门禁拦截；
+        3. MUPDB_intranet_verify 放行门禁。
         """
         import mup_sql
         with unittest.mock.patch.dict(os.environ, {"MUP_PROD_DBS": "MUPDB"}):
             self.assertTrue(mup_sql.is_prod_db("MUPDB"))
 
-            # 1. allow_prod=True 试图绕过生产库，仍受 apply_ok 白名单约束 → DB_GUARD
-            res_allow = t.apply_plan("MUPDB", None, allow_prod=True)
+            # 1. allow_prod=True：门禁放行，真的走到 _run_sql（这里注入失败以证明到达写入）
+            plan = mock.Mock(sql="SELECT 1")
+            with mock.patch.object(t, "_run_sql", return_value=(False, "", "boom")):
+                res_allow = t.apply_plan("MUPDB", plan, allow_prod=True)
             self.assertFalse(res_allow.ok)
-            self.assertEqual(res_allow.code, t.ImportCode.DB_GUARD)
-            self.assertIn("目标库不在允许列表", res_allow.message)
+            self.assertEqual(res_allow.code, t.ImportCode.DB_WRITE)
+            self.assertIn("写库失败", res_allow.message)
 
             # 2. allow_prod=False → DB_GUARD 生产库拒绝
             res_deny = t.apply_plan("MUPDB", None, allow_prod=False)

@@ -329,7 +329,7 @@ class WizardPanelHarness(unittest.TestCase):
 
                 _walk(dialog)
                 for button in buttons:
-                    if str(button.cget("text")).startswith("跳过上传"):
+                    if str(button.cget("text")).startswith("跳过"):
                         button.invoke()
                         return
             self.root.after(30, _drive)
@@ -337,6 +337,45 @@ class WizardPanelHarness(unittest.TestCase):
         self.root.after(30, _drive)
         policy = self.app._wizard_ask_vault_policy(
             "全链构建", "MUPLocalDb_demo_verify", collisions)
+        self.assertEqual(policy, "skip")
+
+    def test_vault_choice_possible_covers_turbine_collisions(self):
+        app = WT_Launcher.LauncherApp
+        facts = {"name": "WT6250D220-Test", "checked": True, "exists": True,
+                 "skip_ok": True, "duplicate": False, "id": "old-id",
+                 "version_count": 1, "power_curve_rows": 1, "thrust_curve_rows": 1}
+        report = {"turbine_collisions": {"targets": [dict(facts)]}}
+        self.assertTrue(app._wizard_vault_choice_possible(report))
+        report["turbine_collisions"]["targets"][0]["duplicate"] = True
+        self.assertFalse(app._wizard_vault_choice_possible(report))
+
+    def test_turbine_policy_dialog_offers_skip_and_returns_choice(self):
+        facts = {"name": "WT6250D220-Test", "checked": True, "exists": True,
+                 "skip_ok": True, "duplicate": False, "id": "old-id",
+                 "version_count": 1, "power_curve_rows": 1, "thrust_curve_rows": 1}
+
+        def _drive():
+            for dialog in [w for w in self.root.winfo_children()
+                           if isinstance(w, tk.Toplevel) and w.winfo_exists()]:
+                buttons = []
+
+                def _walk(widget):
+                    for child in widget.winfo_children():
+                        if isinstance(child, tk.Button):
+                            buttons.append(child)
+                        _walk(child)
+
+                _walk(dialog)
+                for button in buttons:
+                    if str(button.cget("text")).startswith("跳过"):
+                        button.invoke()
+                        return
+            self.root.after(30, _drive)
+
+        self.root.after(30, _drive)
+        policy = self.app._wizard_ask_vault_policy(
+            "全链构建", "MUPLocalDb_demo_verify", {},
+            turbine_collisions={"targets": [facts]})
         self.assertEqual(policy, "skip")
 
     def test_plain_summary_notes_synthesis_skipped(self):

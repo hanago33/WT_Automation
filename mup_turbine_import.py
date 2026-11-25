@@ -25,7 +25,10 @@
   · 默认 dry-run：只解析、只产出 plan.json / *.bin / *.sql，不写库。
   · 写库必须 --apply，且 --db 必须显式；默认拒绝 MUPLocalDb，除非 --danger-write-prod。
   · 不启动 MUP、不触 HASP/GUI；PowerShell 仅做 .NET 序列化（独立子进程）。
-  · 单事务 + 回滚脚本 + 写后校验（行数 + blob 逐字节比对）；同名类型默认拒绝（fail-closed）。
+  · 单事务 + 回滚脚本 + 写后校验（行数 + blob 逐字节比对）；同名类型默认拒绝（fail-closed），
+    `--on-existing skip` 可跳过导入、沿用库内既有机型（要求认证/设计/功率/推力齐全），
+    `--on-existing replace` 把旧行改名归档（<name>~old-<8hex>，保留旧 Id 与既有引用）
+    后用本次 .wtg 重建同名机型；全链预检命中时由总控台一次性选择跳过/覆盖。
   · .wtg 原文不留存（与 GUI 一致：Vault WTTYPEDOCUMENTS 为空）；轮毂高度/海拔无库级落点，
     仅记录进 plan.json（GUI 建型后 WTTypeHubCollection 也为空）。
 
@@ -116,10 +119,18 @@ CERT_DEFAULTS = {
 DESIGN_DEFAULTS = {"number_of_blades": 3, "power_control": 1,
                    "min_rotational_speed": 0.0, "max_rotational_speed": 0.0}
 
+# 同名机型处置：fail=拒绝（缺省，兼容既有行为）；skip=沿用库内既有机型；
+# replace=把旧行改名归档后用本次 .wtg 重建同名机型（旧行与既有引用都保留）。
+TURBINE_ON_EXISTING_CHOICES = ("fail", "skip", "replace")
+# WTType.Name 是 nvarchar(500)（本机库实测）；归档名 = 原名截断 + '~old-' + 8 hex。
+_ARCHIVE_SUFFIX = "~old-"
+_WTTYPE_NAME_MAX = 500
+
 
 # --- 错误代数（tagged result，不做静默降级）--------------------------------
 class ImportCode:
     OK = "ok"
+    SKIPPED = "skipped"
     INPUT = "input_invalid"
     COMPUTE = "compute_failed"
     DB_GUARD = "db_guard"
@@ -328,6 +339,9 @@ class WritePlan:
     sql: str = ""
     rollback_sql: str = ""
     not_persisted: dict[str, Any] = field(default_factory=dict)
+    # on-existing=replace：旧同名行改名归档后的身份（{id, old_name, archived_name}）。
+    # 空 dict = 本次没有归档旧行（fail/skip/库内不存在）。
+    replaced: dict[str, Any] = field(default_factory=dict)
 
     # --- 单表兼容视图（老调用方读单数属性；多表时 = 第一套）-------------------
     @property
@@ -373,6 +387,7 @@ class WritePlan:
             "curves": [c.to_dict() for c in self.curves],
             "wtg": self.wtg.to_meta(),
             "not_persisted": dict(self.not_persisted),
+            "replaced": dict(self.replaced),
         }
 
 
@@ -775,12 +790,114 @@ def build_blobs(points: list[CurvePoint], work_dir: Path, lcid: int = DEFAULT_LO
                               "artifacts": str(out_dir)})
 
 
+# --- 同名机型探测（写者与链预检共用同一份判据）-----------------------------
+def probe_existing_type(db: str, name: str) -> dict:
+    """只读：库内同名 WTType 的存在性与「能否直接沿用」（--on-existing skip 判据）。
+
+    写者（build_plan/run）与链运行前预检（mup_excel_build）共用本函数，避免两套
+    「同名/可用」口径。`skip_ok` 只覆盖下游真正会用到的东西：四个子对象引用存在、
+    对应行存在、功率/推力曲线集合非空。版本行不阻断 skip（综合写者在无版本时会
+    显式回退），但会列出供人核对。
+
+    异常不外抛：`checked=False` + `error` 让调用方 fail-closed（预检停链/写者拒写）。
+    """
+    out: dict[str, Any] = {
+        "name": str(name or ""), "checked": False, "exists": False,
+        "duplicate": False, "skip_ok": False, "reason": "", "versions": [],
+        "version_count": 0,
+    }
+    try:
+        rows = _query_rows(
+            db,
+            "SELECT TOP 2 t.Id, ISNULL(t.TurbineModel,''), "
+            "ISNULL(t.Certification_Id,''), ISNULL(t.Design_Id,''), "
+            "ISNULL(t.PowerCurves_Id,''), ISNULL(t.ThrustCurves_Id,''), "
+            "(SELECT COUNT(*) FROM dbo.WTTypeCertification c "
+            " WHERE c.Id=t.Certification_Id), "
+            "(SELECT COUNT(*) FROM dbo.WTTypeDesign d WHERE d.Id=t.Design_Id), "
+            "(SELECT COUNT(*) FROM dbo.WTTypeCurve cu "
+            " WHERE cu.WTTypeCurveCollection_Id=t.PowerCurves_Id), "
+            "(SELECT COUNT(*) FROM dbo.WTTypeCurve cu "
+            " WHERE cu.WTTypeCurveCollection_Id=t.ThrustCurves_Id) "
+            "FROM dbo.WTType t WHERE t.Name=" + mw._sql_text(name) +
+            " ORDER BY t.Id;")
+    except Exception as exc:  # noqa: BLE001 —— 读不到就由调用方 fail-closed
+        out["error"] = str(exc)
+        return out
+    out["checked"] = True
+    if not rows:
+        return out
+    out["exists"] = True
+    if len(rows) > 1:
+        out["duplicate"] = True
+        out["reason"] = "同名 WTType 行不唯一（至少 2 行），无法确定沿用哪一条"
+        return out
+    row = rows[0]
+    try:
+        facts = {
+            "id": row[0], "turbine_model": row[1],
+            "cert": row[2], "design": row[3], "power": row[4], "thrust": row[5],
+            "cert_rows": int(row[6] or 0), "design_rows": int(row[7] or 0),
+            "power_curve_rows": int(row[8] or 0),
+            "thrust_curve_rows": int(row[9] or 0),
+        }
+    except (IndexError, TypeError, ValueError) as exc:
+        out["checked"] = False
+        out["error"] = "同名机型查询列形状不符: {}".format(exc)
+        return out
+    out.update(facts)
+    try:
+        versions = _query_rows(
+            db, "SELECT Name, Id FROM dbo.WTTypeVersion WHERE WTType_Id="
+                + _sql_literal(row[0]) + " ORDER BY Name, Id;")
+        out["versions"] = [{"name": v[0], "id": v[1]} for v in versions]
+        out["version_count"] = len(out["versions"])
+    except Exception as exc:  # noqa: BLE001 —— 版本只是说明项，不单独阻断 skip
+        out["version_error"] = str(exc)
+
+    missing: list[str] = []
+    if not row[2] or out["cert_rows"] == 0:
+        missing.append("认证")
+    if not row[3] or out["design_rows"] == 0:
+        missing.append("设计")
+    if not row[4] or out["power_curve_rows"] == 0:
+        missing.append("功率曲线集")
+    if not row[5] or out["thrust_curve_rows"] == 0:
+        missing.append("推力曲线集")
+    if missing:
+        out["reason"] = "缺" + "/".join(missing) + "或引用悬空，不能直接沿用"
+        return out
+    out["skip_ok"] = True
+    return out
+
+
+def _archive_name(db: str, name: str) -> str:
+    """为 on-existing=replace 生成不冲突的旧行归档名（≤500 字符）。
+
+    改名保留旧行 Id 与全部既有引用（其他站点/快照仍指向旧行），新类型再占用原名。
+    """
+    room = _WTTYPE_NAME_MAX - len(_ARCHIVE_SUFFIX) - 8
+    base = str(name or "")[:max(1, room)]
+    for _ in range(5):
+        candidate = base + _ARCHIVE_SUFFIX + uuid.uuid4().hex[:8]
+        try:
+            rows = _query_rows(
+                db, "SELECT TOP 1 Id FROM dbo.WTType WHERE Name="
+                    + mw._sql_text(candidate) + ";")
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError("无法检查归档名是否已被占用: {}".format(exc))
+        if not rows:
+            return candidate
+    raise RuntimeError("连续 5 次生成的归档名都已存在，请人工检查 WTType.Name")
+
+
 # --- 计划与写入 -------------------------------------------------------------
 def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
                power_blob: bytes = b"", thrust_blob: bytes = b"", db: str = "",
                owner_id: Optional[str] = None,
                air_density: Optional[float] = None,
-               curves: Optional[list[CurveInput]] = None) -> ImportResult:
+               curves: Optional[list[CurveInput]] = None,
+               on_existing: str = "fail") -> ImportResult:
     """生成落库计划。
 
     P1-11（2026-11-14）：`curves` 给出时按 N 条曲线写——每条曲线（一个 AirDensity）两根
@@ -812,12 +929,46 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
         return _density_conflict_result(duplicates, source="写入计划")
     rho = float(curves[0].air_density)
 
-    try:
-        exists = _query_rows(db, f"SELECT TOP 1 Id FROM dbo.WTType WHERE Name={mw._sql_text(spec.name)};")
-    except Exception as exc:
-        return ImportResult(False, ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
-    if exists:
-        return ImportResult(False, ImportCode.CONFLICT, f"同名风机类型已存在: {spec.name}")
+    if on_existing not in TURBINE_ON_EXISTING_CHOICES:
+        return ImportResult(
+            False, ImportCode.INPUT,
+            "on_existing 只能是 {}（收到 {!r}）".format(
+                "/".join(TURBINE_ON_EXISTING_CHOICES), on_existing))
+
+    existing = probe_existing_type(db, spec.name)
+    if not existing.get("checked"):
+        return ImportResult(False, ImportCode.DB_GUARD,
+                            "无法读取目标库: {}".format(existing.get("error") or "unknown"))
+    replaced: dict[str, Any] = {}
+    if existing.get("exists"):
+        if on_existing == "fail":
+            return ImportResult(False, ImportCode.CONFLICT,
+                                f"同名风机类型已存在: {spec.name}")
+        if on_existing == "skip":
+            if not existing.get("skip_ok"):
+                return ImportResult(
+                    False, ImportCode.CONFLICT,
+                    "同名风机类型已存在，但不能直接沿用: {}（{}）；"
+                    "请改用 --on-existing replace 覆盖重建，或先修正库内机型".format(
+                        existing.get("reason") or "无法确认可用性", spec.name),
+                    data={"existing": existing})
+            return ImportResult(
+                True, ImportCode.SKIPPED,
+                "同名风机类型已存在，按跳过策略沿用库内既有数据: {}".format(spec.name),
+                data={"skipped": True, "existing": existing})
+        # replace：旧行改名归档（保留 Id 与既有引用），新行再占用原名。
+        if existing.get("duplicate"):
+            return ImportResult(
+                False, ImportCode.CONFLICT,
+                "同名 WTType 行不唯一（{}），无法安全覆盖；请人工清理后重试".format(
+                    spec.name),
+                data={"existing": existing})
+        try:
+            archived = _archive_name(db, spec.name)
+        except RuntimeError as exc:
+            return ImportResult(False, ImportCode.DB_GUARD, str(exc))
+        replaced = {"id": existing.get("id"), "old_name": str(spec.name),
+                    "archived_name": archived}
 
     resolved_owner, owner_err = _pick_owner(db, owner_id or spec.owner_id)
     if not resolved_owner:
@@ -834,6 +985,14 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
     design_kw = derived.theoretical_rated_power_kw
 
     stmts: list[str] = []
+    # on-existing=replace：先归档旧同名行（改名不动 Id，既有引用保持有效），再建新行。
+    # @@ROWCOUNT 守卫防「计划之后旧行被改名/删除」时误造出第二个同名类型。
+    if replaced:
+        stmts.append(
+            "UPDATE dbo.WTType SET Name=" + mw._sql_text(replaced["archived_name"]) +
+            ", ModificationDate=SYSDATETIME() WHERE Id=" + _sql_literal(replaced["id"]) +
+            " AND Name=" + mw._sql_text(replaced["old_name"]) + ";\n"
+            "IF @@ROWCOUNT <> 1 RAISERROR('archive failed: WTType row changed',16,1);")
     # 父表先行（集合 → 认证/设计 → 曲线 → 主表 → 版本），单事务 + XACT_ABORT 兜底。
     stmts.append(
         "INSERT INTO dbo.WTTypeCurveCollection (Id,Discriminator) VALUES ("
@@ -926,8 +1085,15 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
         "DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN ("
         f"{_sql_literal(ids['power_coll'])},{_sql_literal(ids['thrust_coll'])},"
         f"{_sql_literal(ids['noise_freq_coll'])},{_sql_literal(ids['noise_ws_coll'])});\n"
-        "COMMIT;\n"
     )
+    if replaced:
+        # 新行删净后再把旧行名还原；旧行 Id 从未变过，其他引用无需修复。
+        rollback += (
+            "UPDATE dbo.WTType SET Name=" + mw._sql_text(replaced["old_name"]) +
+            " WHERE Id=" + _sql_literal(replaced["id"]) +
+            " AND Name=" + mw._sql_text(replaced["archived_name"]) + ";\n"
+            "IF @@ROWCOUNT <> 1 RAISERROR('restore failed: archived row changed',16,1);\n")
+    rollback += "COMMIT;\n"
 
     not_persisted = {k: v for k, v in {
         "hub_height_m": spec.hub_height,
@@ -949,7 +1115,8 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
                              power_blob=row["power_blob"], thrust_blob=row["thrust_blob"])
                 for row in rows],
         owner_id=resolved_owner,
-        sql=sql, rollback_sql=rollback, not_persisted=not_persisted)
+        sql=sql, rollback_sql=rollback, not_persisted=not_persisted,
+        replaced=dict(replaced))
     return ImportResult(True, ImportCode.OK, "写入计划已生成",
                         data={"plan": plan.to_dict(), "plan_obj": plan})
 
@@ -1012,6 +1179,23 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
                 return ImportResult(
                     False, ImportCode.VERIFY,
                     f"blob 写入比对不一致: 第 {idx}/{n} 条曲线（AirDensity={curve.air_density}）{mode}")
+    if plan.replaced:
+        # on-existing=replace：旧行必须已改名归档，新行必须唯一占用原名；否则回滚。
+        try:
+            rows = _query_rows(
+                db,
+                "SELECT (SELECT COUNT(*) FROM dbo.WTType WHERE Id=%s AND Name=%s),"
+                "(SELECT COUNT(*) FROM dbo.WTType WHERE Name=%s);"
+                % (_sql_literal(plan.replaced.get("id")),
+                   mw._sql_text(plan.replaced.get("archived_name")),
+                   mw._sql_text(plan.spec.name)))
+        except Exception as exc:
+            return ImportResult(False, ImportCode.VERIFY, f"归档改名校验失败: {exc}")
+        if not rows or [int(v) for v in rows[0]] != [1, 1]:
+            return ImportResult(
+                False, ImportCode.VERIFY,
+                "归档改名校验不一致: 旧行未改名或原名不唯一（got={} expected=[1, 1]）"
+                .format(rows[0] if rows else None))
     return ImportResult(True, ImportCode.OK, "写后校验通过",
                         data={"counts": expected, "curve_count": n,
                               "densities": [c.air_density for c in curves]})
@@ -1028,7 +1212,8 @@ def apply_plan(db: str, plan: WritePlan, allow_prod: bool = False) -> ImportResu
     if mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
-    if not apply_ok(db):
+    # 与其余写者同口径：生产库由 allow_prod 显式放行，副本库才看后缀白名单。
+    if not mup_sql.is_prod_db(db) and not apply_ok(db):
         return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     ok, out, err = _run_sql(db, plan.sql)
     if not ok:
@@ -1077,7 +1262,8 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         allow_prod: bool = False, out_dir: Optional[Path] = None,
         golden_power: Optional[Path] = None, golden_thrust: Optional[Path] = None,
         lcid: int = DEFAULT_LOCALE_LCID, air_density: Optional[float] = None,
-        curve_sources: Optional[list[CurveSource]] = None) -> ImportResult:
+        curve_sources: Optional[list[CurveSource]] = None,
+        on_existing: str = "fail") -> ImportResult:
     """编排：解析 -> 逐套重建 blob -> 计划 -> (可选) 写库 + 校验。
 
     `curve_sources` 给出时按来源逐个解析（Excel 同名多行 = 多个来源，每条自带密度/版本，
@@ -1087,7 +1273,7 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
     if apply and mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
-    if apply and not apply_ok(db):
+    if apply and not mup_sql.is_prod_db(db) and not apply_ok(db):
         return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
 
     issues = spec.validate()
@@ -1095,6 +1281,36 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
     if air_density is not None and float(air_density) <= 0:
         return ImportResult(False, ImportCode.INPUT, "空气密度必须为正数")
+    if on_existing not in TURBINE_ON_EXISTING_CHOICES:
+        return ImportResult(
+            False, ImportCode.INPUT,
+            "on_existing 只能是 {}（收到 {!r}）".format(
+                "/".join(TURBINE_ON_EXISTING_CHOICES), on_existing))
+    # skip 的语义是「不导入这个文件」：在解析 .wtg / 重建 blob 之前就用库内事实判完，
+    # 源文件缺失或损坏也不影响「沿用既有同名机型」。replace 仍要完整解析后重建。
+    if on_existing == "skip":
+        existing = probe_existing_type(db, spec.name)
+        if not existing.get("checked"):
+            return ImportResult(False, ImportCode.DB_GUARD,
+                                "无法读取目标库: {}".format(existing.get("error") or "unknown"))
+        if existing.get("exists"):
+            if not existing.get("skip_ok"):
+                return ImportResult(
+                    False, ImportCode.CONFLICT,
+                    "同名风机类型已存在，但不能直接沿用: {}（{}）；"
+                    "请改用 --on-existing replace 覆盖重建，或先修正库内机型".format(
+                        existing.get("reason") or "无法确认可用性", spec.name),
+                    data={"existing": existing})
+            message = "同名风机类型已存在，按跳过策略沿用库内既有数据: {}".format(spec.name)
+            version_names = [v.get("name") for v in existing.get("versions") or []]
+            if not version_names:
+                message += "（库内该机型没有 WTTypeVersion 行）"
+            elif spec.version_name not in version_names:
+                message += "（库内版本名: {}；本次 version-name={!r} 未写入）".format(
+                    "、".join(str(v) for v in version_names), spec.version_name)
+            return ImportResult(True, ImportCode.SKIPPED, message, data={
+                "skipped": True, "existing": existing,
+                "version_names": version_names})
 
     sources = list(curve_sources) if curve_sources else [
         CurveSource(wtg=Path(wtg_path), air_density=air_density)]
@@ -1166,8 +1382,12 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         curves=[curve for curve, _ in collected])
 
     planned = build_plan(spec, wtg, derived, db=db, owner_id=spec.owner_id,
-                         air_density=inputs[0].air_density, curves=inputs)
+                         air_density=inputs[0].air_density, curves=inputs,
+                         on_existing=on_existing)
     if not planned.ok:
+        return planned
+    if planned.code == ImportCode.SKIPPED:
+        # 解析期间另一进程抢先建了同名机型：同样的「沿用既有」策略直接生效。
         return planned
     plan: WritePlan = planned.data["plan_obj"]
 
@@ -1187,6 +1407,7 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         return ImportResult(True, ImportCode.OK, "dry-run 完成（未写库）", data={
             "plan": plan.to_dict(), "derived": derived.to_dict(),
             "self_check": self_checks[0], "out_dir": str(work),
+            "replaced": dict(plan.replaced),
         })
 
     applied = apply_plan(db, plan, allow_prod=allow_prod)
@@ -1194,10 +1415,12 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         return ImportResult(False, applied.code, applied.message, data={
             "plan": plan.to_dict(), "rollback": str(work / "rollback.sql"),
             "out_dir": str(work), "verify": applied.data,
+            "replaced": dict(plan.replaced),
         })
     return ImportResult(True, ImportCode.OK, "写入并校验通过", data={
         "plan": plan.to_dict(), "self_check": self_checks[0],
         "verify": applied.data, "out_dir": str(work),
+        "replaced": dict(plan.replaced),
     })
 
 
@@ -1681,7 +1904,8 @@ def apply_curtailment_plan(db: str, plan: CurtailmentPlan, allow_prod: bool = Fa
     if mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
-    if not apply_ok(db):
+    # 与其余写者同口径：生产库由 allow_prod 显式放行，副本库才看后缀白名单。
+    if not mup_sql.is_prod_db(db) and not apply_ok(db):
         return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     ok, out, err = _run_sql(db, plan.sql)
     if not ok:
@@ -1695,7 +1919,7 @@ def run_curtailment(payload: dict[str, Any], db: str, apply: bool,
     if apply and mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
                             f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
-    if apply and not apply_ok(db):
+    if apply and not mup_sql.is_prod_db(db) and not apply_ok(db):
         return ImportResult(False, ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
     try:
         analysis, bind, rules = parse_curtailment_payload(payload)
@@ -1766,12 +1990,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--owner-id")
     p.add_argument("--golden-power", help="功率 blob 金样（提供则强制逐字节比对）")
     p.add_argument("--golden-thrust", help="推力 blob 金样（提供则强制逐字节比对）")
-    p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
+    p.add_argument("--on-existing", choices=TURBINE_ON_EXISTING_CHOICES, default="fail",
+                   help="同名机型已存在时：fail=拒绝（缺省）；skip=跳过导入、沿用库内既有机型"
+                        "（要求认证/设计/功率/推力曲线齐全，且不写任何行）；replace=把旧行"
+                        "改名归档（<name>~old-<8hex>，保留旧 Id/引用）后用本次 .wtg 重建"
+                        "同名机型；dry-run 下同样生效（只生成计划不写库）")
+    p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb/MUPDB）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true",
-                   help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）。"
-                        "注：该开关只放过「生产库判断」，仍受 apply_ok 副本库白名单约束；"
-                        "对 turbine 子命令当前无实际效果，须同时确保目标库在 apply_ok 白名单中。")
+                   help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）。生产库由该开关"
+                        "显式放行；副本库仍要求 _verify/_test/_sandbox 后缀。")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true", help="输出 JSON")
     return p
@@ -1796,9 +2024,8 @@ def _build_curtailment_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true",
-                   help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）。"
-                        "注：该开关只放过「生产库判断」，仍受 apply_ok 副本库白名单约束；"
-                        "对 curtailment 子命令当前无实际效果，须同时确保目标库在 apply_ok 白名单中。")
+                   help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）。生产库由该开关"
+                        "显式放行；副本库仍要求 _verify/_test/_sandbox 后缀。")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true")
     return p
@@ -1923,7 +2150,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         golden_power=Path(args.golden_power) if args.golden_power else None,
         golden_thrust=Path(args.golden_thrust) if args.golden_thrust else None,
         lcid=args.locale_lcid, air_density=args.air_density,
-        curve_sources=sources,
+        curve_sources=sources, on_existing=args.on_existing,
     )
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
@@ -1935,6 +2162,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("  derived=" + json.dumps(plan.get("derived", {}), ensure_ascii=False))
         if result.data.get("verify"):
             print("  verify=" + json.dumps(result.data["verify"].get("counts", [])))
+        if result.data.get("skipped"):
+            existing = result.data.get("existing") or {}
+            print("  skipped existing_id=" + str(existing.get("id") or "") +
+                  " versions=" + str(existing.get("version_count") or 0))
+        if result.data.get("replaced"):
+            print("  replaced=" + json.dumps(result.data["replaced"], ensure_ascii=False))
         for issue in result.issues:
             print("  issue: " + issue.code + " " + issue.message)
     return result.exit_code()

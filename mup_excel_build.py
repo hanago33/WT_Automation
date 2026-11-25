@@ -118,6 +118,7 @@ import mup_matrix_expander as expander
 import mup_roughness_import as roughness_io  # 运行前预检：vault 落点/同名冲突的 owner
 import mup_section_readiness as sr
 import mup_terrain_import as terrain_io
+import mup_turbine_import as turbine_io  # 机型同名预检/skip/replace 判据的 owner
 import mup_vault_write as mvw  # 预检的只读 vault 探针（probe_file）
 import mup_weather_import as mw  # G3 回滚执行通道：接口自己也用 mw._run_sql 跑 rollback.sql
 from mup_weather_import import apply_ok, is_prod_db  # 生产库/白名单守卫的唯一口径
@@ -2336,7 +2337,8 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                vault_root: Optional[str], mup_dir: Optional[str],
                payload_dir: Optional[Path] = None,
                mup_vault_root: Optional[str] = None,
-               vault_on_existing: Optional[str] = None) -> list[list[str]]:
+               vault_on_existing: Optional[str] = None,
+               turbine_on_existing: Optional[str] = None) -> list[list[str]]:
     """sheet 数据行 → 若干条 CLI argv（element 按调用参数分组，其余每行一条）。
 
     `payload_dir`：只给「接口吃文件而不是 flag」的 sheet（今天= curtailment）用；临时
@@ -2516,6 +2518,10 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 argv = ["--curves-json", str(path), "--name", str(first["name"]),
                         "--version-name", str(first["version-name"])]
             _turbine_spec_flags(argv, first, base_dirs)
+            if turbine_on_existing and turbine_on_existing != "fail":
+                # 链预检已让用户选定「跳过导入」或「覆盖重建」；缺省 fail 不传，
+                # 保持既有 argv 形状逐字不变（写者默认同名即拒）。
+                _flag(argv, "on-existing", turbine_on_existing)
             calls.append(argv)
 
     elif sheet == "element":
@@ -4376,6 +4382,70 @@ def _evaluate_vault_preflight(report: dict, policy: str) -> tuple[list[str], lis
     return blocking, warnings_out
 
 
+def _preflight_turbine_targets(tables: dict, db: str) -> dict:
+    """运行前只读预检：turbine sheet 的机型名是否已在目标库内。
+
+    判据 owner 是写者 `mup_turbine_import.probe_existing_type`（同名/可用性/
+    skip_ok 同一份），编排器只搬事实，不复制 SQL 或第二套口径。
+    """
+    targets: list[dict] = []
+    for name, _group in turbine_groups(tables.get("turbine") or []):
+        targets.append(turbine_io.probe_existing_type(db, name))
+    return {"checked": all(t.get("checked") for t in targets) if targets else True,
+            "targets": targets}
+
+
+def _evaluate_turbine_preflight(report: dict,
+                                policy: str) -> tuple[list[str], list[str]]:
+    """把机型同名事实按 policy 折成 (blocking, warnings)。
+
+    fail：命中即停链（选跳过/覆盖后带 policy 重跑）；
+    skip：仅当库内机型四类子对象齐全且曲线非空时可沿用；
+    replace：旧行改名归档后重建（旧 Id/既有引用保留），同名行不唯一时拒绝。
+    """
+    blocking: list[str] = []
+    warnings_out: list[str] = []
+    if policy not in turbine_io.TURBINE_ON_EXISTING_CHOICES:
+        blocking.append("--turbine-on-existing 只能是 {}（收到 {!r}）".format(
+            "/".join(turbine_io.TURBINE_ON_EXISTING_CHOICES), policy))
+        return blocking, warnings_out
+    for target in report.get("targets") or []:
+        name = str(target.get("name") or "")
+        label = "机型「{}」".format(name)
+        if not target.get("checked", True):
+            blocking.append("{}：同名预检失败（{}）".format(
+                label, target.get("error") or "unknown"))
+            continue
+        if not target.get("exists"):
+            continue
+        ident = str(target.get("id") or "")
+        if target.get("duplicate"):
+            blocking.append("{}：{}".format(
+                label, target.get("reason") or "同名行不唯一"))
+            continue
+        if policy == "fail":
+            blocking.append(
+                "{}：库内已有同名机型（Id={}）——请选择「跳过导入（沿用库内机型）」或"
+                "「覆盖重建（旧行改名归档后重建）」，或取消本次写入".format(label, ident))
+        elif policy == "skip":
+            if not target.get("skip_ok"):
+                blocking.append(
+                    "{}：库内同名机型不能直接沿用（{}）——请选择「覆盖重建」或取消本次写入"
+                    .format(label, target.get("reason") or "无法确认可用性"))
+            else:
+                warnings_out.append(
+                    "预检：{} 跳过导入，沿用库内既有数据（Id={}，版本 {} 个，"
+                    "功率/推力曲线 {} / {} 条）".format(
+                        label, ident, int(target.get("version_count") or 0),
+                        int(target.get("power_curve_rows") or 0),
+                        int(target.get("thrust_curve_rows") or 0)))
+        else:
+            warnings_out.append(
+                "预检：{} 将把旧行改名归档（~old-<8hex>）后用本次 .wtg 重建同名机型；"
+                "旧行 Id={} 与既有引用保留".format(label, ident))
+    return blocking, warnings_out
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -4391,7 +4461,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               recover_stale: bool = False,
               allow_prod: bool = False,
               vault_preflight: bool = False,
-              vault_on_existing: str = "fail") -> dict:
+              vault_on_existing: str = "fail",
+              turbine_on_existing: str = "fail") -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     allow_prod（`--danger-write-prod`）：显式允许目标库是生产库 MUPLocalDb。缺省
@@ -4424,6 +4495,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     skip = 不上传、沿用既有文件（大小须一致，本地/深校验含 MD5）；
     replace = journaled 覆盖（journal 备份旧字节）。库内同名冲突不受 skip/replace
     影响，一律提前停链（写者本来也会 fail-closed）。
+    turbine_on_existing（`--turbine-on-existing`）：同一运行前预检闸检查 turbine sheet
+    的机型名是否已在目标库；fail 停链；skip 跳过导入、沿用库内既有 WTType（要求认证/
+    设计/功率/推力曲线齐全）；replace 把旧行改名归档（~old-<8hex>，保留旧 Id 与既有
+    引用）后用本次 .wtg 重建同名机型。
     mup_vault_root（`--mup-vault-root`）：MUP 用户工作区，只转发给 large-park 步的
     `--vault-root`；None = 不转发（写者自行推断）。与副本 `vault_root` 是两件事。
     assume_curtailment_enabled（`--assume-curtailment-enabled`）：curtailment 指向
@@ -4818,10 +4893,23 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     # 运行前预检（用户第 2 条）：在写任何库行/文件之前，把「vault 已存在同名文件」
     # 与「库内同名」一次报清。处置策略由调用方（总控台对话框）决定后带 policy 重跑。
     vault_preflight_report = None
+    turbine_preflight_report = None
     if vault_preflight:
         if vault_on_existing not in VAULT_ON_EXISTING_CHOICES:
             msg = ("--vault-on-existing 只能是 {}（收到 {!r}）".format(
                 "/".join(VAULT_ON_EXISTING_CHOICES), vault_on_existing))
+            return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
+                    "out_dir": str(out_dir_path), "run_id": run_id,
+                    "status": "failed", "started_at": started_at,
+                    "finished_at": _now_iso(), "in_flight": None,
+                    "errors": [msg], "warnings": warnings, "steps": [],
+                    "stopped": msg, "failure_stage": "input",
+                    "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                    "tile_plan": tile_plan}
+        if turbine_on_existing not in turbine_io.TURBINE_ON_EXISTING_CHOICES:
+            msg = ("--turbine-on-existing 只能是 {}（收到 {!r}）".format(
+                "/".join(turbine_io.TURBINE_ON_EXISTING_CHOICES),
+                turbine_on_existing))
             return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                     "out_dir": str(out_dir_path), "run_id": run_id,
                     "status": "failed", "started_at": started_at,
@@ -4835,18 +4923,27 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         vault_blocking, vault_warnings = _evaluate_vault_preflight(
             vault_preflight_report, vault_on_existing)
         warnings.extend(vault_warnings)
-        if vault_blocking:
+        # 机型同名与 vault 同名在同一预检闸里：先停链、由人一次性决定跳过/覆盖，
+        # 不等到 turbine 步才在链中段失败（前面步骤已经写了库）。
+        turbine_preflight_report = _preflight_turbine_targets(tables, db)
+        turbine_blocking, turbine_warnings = _evaluate_turbine_preflight(
+            turbine_preflight_report, turbine_on_existing)
+        warnings.extend(turbine_warnings)
+        preflight_blocking = list(vault_blocking) + list(turbine_blocking)
+        if preflight_blocking:
             stopped_msg = ("运行前预检发现 {} 个需要先决断的问题（未写任何库行/文件）"
-                           "——见 vault_collisions 与 errors".format(len(vault_blocking)))
+                           "——见 vault_collisions / turbine_collisions 与 errors"
+                           .format(len(preflight_blocking)))
             return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                     "out_dir": str(out_dir_path), "run_id": run_id,
                     "status": "failed", "started_at": started_at,
                     "finished_at": _now_iso(), "in_flight": None,
-                    "errors": vault_blocking, "warnings": warnings, "steps": [],
+                    "errors": preflight_blocking, "warnings": warnings, "steps": [],
                     "stopped": stopped_msg, "failure_stage": "preflight",
                     "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
                     "tile_plan": tile_plan,
-                    "vault_collisions": vault_preflight_report}
+                    "vault_collisions": vault_preflight_report,
+                    "turbine_collisions": turbine_preflight_report}
 
     steps: list[dict] = []
     stopped: Optional[str] = None
@@ -5187,7 +5284,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 argv_sets = build_argv(sheet, rows, db, apply, default_site, base_dirs,
                                        vault_root, mup_dir, payload_dir,
                                        mup_vault_root=mup_vault_root,
-                                       vault_on_existing=vault_on_existing)
+                                       vault_on_existing=vault_on_existing,
+                                       turbine_on_existing=turbine_on_existing)
                 for argv in argv_sets:
                     call_index += 1
                     work_dir = out_dir / mode / "{}-{}".format(sheet, call_index)
@@ -5482,6 +5580,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     if vault_preflight_report is not None:
         # 运行前预检事实原样回给调用方（含每个目标 exists/size/db_conflicts）。
         result["vault_preflight"] = vault_preflight_report
+    if turbine_preflight_report is not None:
+        result["turbine_preflight"] = turbine_preflight_report
 
     if apply:
         _save_manifest(final_status, in_flight_val=None, finished=True,
@@ -5975,12 +6075,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--vault-preflight", action="store_true",
                         help="运行前预检：写任何库行/文件之前，检查本次要复制进 vault 的"
                              "terrain/roughness 文件是否已存在、库内 Files.Path/GeoData.Title "
-                             "是否同名；命中时提前停链并返回 vault_collisions（总控台缺省勾选）")
+                             "是否同名，以及 turbine sheet 的机型名是否已在库内；命中时提前"
+                             "停链并返回 vault_collisions/turbine_collisions（总控台缺省勾选）")
     parser.add_argument("--vault-on-existing", dest="vault_on_existing", default="fail",
                         choices=VAULT_ON_EXISTING_CHOICES,
                         help="预检命中 vault 同名文件后的处置：fail=停链报告（缺省）；"
                              "skip=不上传、沿用既有文件（大小/内容须一致）；"
                              "replace=journaled 覆盖（journal 备份旧字节）")
+    parser.add_argument("--turbine-on-existing", dest="turbine_on_existing", default="fail",
+                        choices=turbine_io.TURBINE_ON_EXISTING_CHOICES,
+                        help="预检命中库内同名机型后的处置：fail=停链报告（缺省）；"
+                             "skip=跳过导入、沿用库内既有 WTType；"
+                             "replace=旧行改名归档后用本次 .wtg 重建同名机型")
     parser.add_argument("--json", action="store_true",
                         help="stdout 只输出完整 JSON 负载（跑链=excel_build_manifest；"
                              "--rollback-manifest=回滚序列/回滚报告）")
@@ -6033,7 +6139,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                            recover_stale=args.recover_stale,
                            allow_prod=args.danger_write_prod,
                            vault_preflight=args.vault_preflight,
-                           vault_on_existing=args.vault_on_existing)
+                           vault_on_existing=args.vault_on_existing,
+                           turbine_on_existing=args.turbine_on_existing)
     except KeyboardInterrupt:
         print("[WARN] 全链执行被用户中断 (KeyboardInterrupt)")
         return EXIT_CHAIN

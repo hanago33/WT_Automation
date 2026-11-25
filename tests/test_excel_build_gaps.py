@@ -1631,5 +1631,86 @@ class TestVaultPreflight(unittest.TestCase):
             self.assertEqual(blocking, [])
 
 
+class TestTurbinePreflight(unittest.TestCase):
+    """W18-3：机型同名纳入运行前预检（与 vault 同名同一个「写前停链」闸）。"""
+
+    @staticmethod
+    def _row(name="WT6250D220-Test"):
+        row = [None] * len(HEADERS["turbine"])
+        row[0] = str(Path(eb.BASE_DIR) / "samples" / "excel_build_sample.wtg")
+        row[1] = name
+        row[2] = "Cp0.429"
+        return row
+
+    def _facts(self, **overrides):
+        facts = {"name": "WT6250D220-Test", "checked": True, "exists": True,
+                 "duplicate": False, "skip_ok": True, "reason": "", "id": "old-id",
+                 "version_count": 1, "power_curve_rows": 1, "thrust_curve_rows": 1,
+                 "versions": [{"name": "Cp0.429", "id": "version-1"}]}
+        facts.update(overrides)
+        return facts
+
+    def test_existing_name_blocks_before_any_call(self):
+        path = _write_book({"turbine": [self._row()]})
+        with patch.object(eb.turbine_io, "probe_existing_type",
+                          return_value=self._facts()):
+            report = eb.run_chain(
+                path, "MUPLocalDb_x_verify", apply=False,
+                out_dir=Path(tempfile.mkdtemp()),
+                runner=lambda *a: self.fail("不得调接口"),
+                vault_preflight=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["failure_stage"], "preflight")
+        self.assertEqual(report["steps"], [])
+        self.assertTrue(any("同名机型" in e for e in report["errors"]), report["errors"])
+        target = report["turbine_collisions"]["targets"][0]
+        self.assertEqual(target["name"], "WT6250D220-Test")
+        self.assertTrue(target["exists"])
+
+    def test_skip_forwarded_to_writer_on_existing(self):
+        row = {"_row": 2, "wtg": str(Path(eb.BASE_DIR) / "samples" / "excel_build_sample.wtg"),
+               "name": "WT6250D220-Test", "version-name": "Cp0.429"}
+        argv = eb.build_argv("turbine", [row], "db", True, None,
+                             [Path(eb.BASE_DIR)], None, None,
+                             turbine_on_existing="skip")[0]
+        idx = argv.index("--on-existing")
+        self.assertEqual(argv[idx + 1], "skip")
+        # 缺省 fail 不传，保持既有 argv 形状逐字不变。
+        base = eb.build_argv("turbine", [row], "db", True, None,
+                             [Path(eb.BASE_DIR)], None, None)[0]
+        self.assertNotIn("--on-existing", base)
+
+    def test_evaluate_matrix(self):
+        report = {"targets": [self._facts()]}
+        blocking, warnings_out = eb._evaluate_turbine_preflight(report, "fail")
+        self.assertTrue(any("同名机型" in e for e in blocking))
+        self.assertEqual(warnings_out, [])
+
+        blocking, warnings_out = eb._evaluate_turbine_preflight(report, "skip")
+        self.assertEqual(blocking, [])
+        self.assertTrue(any("跳过导入" in w for w in warnings_out))
+
+        blocking, _ = eb._evaluate_turbine_preflight(
+            {"targets": [self._facts(skip_ok=False, reason="缺设计")]}, "skip")
+        self.assertTrue(any("不能直接沿用" in e for e in blocking))
+
+        blocking, warnings_out = eb._evaluate_turbine_preflight(report, "replace")
+        self.assertEqual(blocking, [])
+        self.assertTrue(any("改名归档" in w for w in warnings_out))
+
+        blocking, _ = eb._evaluate_turbine_preflight(
+            {"targets": [self._facts(duplicate=True, reason="同名行不唯一")]},
+            "replace")
+        self.assertTrue(any("不唯一" in e for e in blocking))
+
+        blocking, _ = eb._evaluate_turbine_preflight(
+            {"targets": [self._facts(checked=False, exists=False, error="boom")]},
+            "skip")
+        self.assertTrue(any("同名预检失败" in e for e in blocking))
+
+        blocking, _ = eb._evaluate_turbine_preflight(report, "bogus")
+        self.assertTrue(any("turbine-on-existing" in e for e in blocking))
+
+
 if __name__ == "__main__":
     unittest.main()

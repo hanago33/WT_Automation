@@ -672,6 +672,31 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
   的两条 blob 在 SQL 内逐字节比对；回滚按 `WTTypeCurveCollection_Id IN (...)` 删曲线，
   N 条一次覆盖（删序：版本 → 主表 → 曲线 → 认证/设计 → 单行集合 → 曲线集合）。
 
+**机型必填字段与库落点（2026-11-25 复核）**：GUI 新建机型页的必填项在自动化里都有
+落点或显式缺省——
+
+- `WTType`：名称/型号/国家/描述/成本与币种/访问级别/认证·设计·曲线集合引用。
+- `WTTypeDesign`：风轮直径取 `.wtg` 的 `RotorDiameter`；叶片数默认 3、功率调节默认
+  1（变桨）；切入/切出 = 曲线风速最小/最大；额定功率 = 曲线功率最大值（MW），
+  理论额定功率同值换算 kW；额定风速 = 首个达额定功率的点。
+- `WTTypeCertification`：默认 IEC 61400-1 Ed.4 / Class I / Cat A / Vref 50 /
+  Iref 0.16 / 入流 8° / 剪切 0–0.2 / 最大空气密度 1.225 / 平均风速 10 m/s；
+  `cert-norm`、`wohler-exponent`、`speed-class`、`turbulence-class` 列可覆盖。
+- 制造商与默认/可用轮毂高度**没有库级落点**（`WTTypeManufacturer` 与 `WTTypeHub`
+  在当前库为空壳，GUI 从 `.wtg` 建型也不填）；`.wtg` 的 `ManufacturerName` /
+  `SuggestedHeights` 只记入 `plan.json` 的 `not_persisted`。计算轮毂高度取元素 `z`。
+
+**同名机型处置（`--on-existing`，2026-11-25）**：缺省 `fail` = 同名即拒（退出码 6）。
+运行前全面预检（总控台默认勾选）会在写任何库行/文件之前检查 turbine sheet 的每个
+`name`，命中即停链并返回 `turbine_collisions`，由对话框一次性选择：
+
+- `skip`：跳过导入、不写任何行，沿用库内同名机型。要求认证/设计/功率曲线集/推力
+  曲线集的引用与子行齐全、功率/推力曲线非空（与综合快照的前置一致）；库内版本名与
+  本次 `version-name` 不同只提示、不阻断。
+- `replace`：在同一事务里把旧同名行改名归档为 `<name>~old-<8hex>`（保留旧 Id 与
+  其他站点/快照的既有引用），再用本次 `.wtg` 重建同名机型；写后校验同时核「旧行
+  已归档 + 原名唯一」，失败自动回滚会把旧名还原。同名行不唯一时拒绝自动覆盖。
+
 ### 5.7 element
 
 | 列 | 类型 | 必填 | 说明 |
