@@ -4462,7 +4462,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               allow_prod: bool = False,
               vault_preflight: bool = False,
               vault_on_existing: str = "fail",
-              turbine_on_existing: str = "fail") -> dict:
+              turbine_on_existing: str = "fail",
+              on_step_start: Optional[Callable] = None,
+              on_step: Optional[Callable] = None) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     allow_prod（`--danger-write-prod`）：显式允许目标库是生产库 MUPLocalDb。缺省
@@ -4969,6 +4971,39 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     # P0-2：export-result 不走 _run_interface 的 in_flight 赋值路径，用同一个盒子
     # 把「已发起、未拿到结果」的导出调用交给下面的 KeyboardInterrupt 分支。
     in_flight_box: dict[str, Optional[dict]] = {"current": None}
+    # 已回调过的 step（按对象身份）：保证每一步只发一次终态事件。
+    emitted_steps: set[int] = set()
+
+    # 进度回调（2026-11-25）：调用方（Launcher 向导）要在链执行过程中逐事件拿到
+    # 「某步开始」「某步进入终态」，而不是等 run_chain 返回后一次性读 steps——后者
+    # 在长链里等于整段无进度。回调只作观测面：异常一律吞掉（进度显示失败绝不允许
+    # 影响业务链），且传给回调的必须是深拷贝（回调拿到引用后改字段会污染真实 step）。
+    def _emit_step_start(sheet_val: str, order_val: int, total_val: int) -> None:
+        if on_step_start is None:
+            return
+        try:
+            on_step_start(sheet_val, order_val, total_val)
+        except Exception:  # noqa: BLE001 — 观测面异常不得打断业务链
+            pass
+
+    def _emit_step(step_val: dict) -> None:
+        if on_step is None:
+            return
+        # 同一步只回调一次：正常路径与中断/异常收口路径可能都走到同一条 step
+        # （异常落在「已 append 但未回调」窗口之外时），重复回调会让向导多计一步。
+        marker = id(step_val)
+        if marker in emitted_steps:
+            return
+        emitted_steps.add(marker)
+        try:
+            payload = json.loads(json.dumps(step_val, default=str))
+        except Exception:  # noqa: BLE001 — 无法序列化时退回浅层摘要，仍不打断链
+            payload = {key: step_val.get(key) for key in
+                       ("sheet", "section", "rows", "status", "reason")}
+        try:
+            on_step(payload)
+        except Exception:  # noqa: BLE001 — 同上
+            pass
 
     def _save_manifest(status_val: str, *, in_flight_val: Optional[dict] = None,
                        finished: bool = False, rollback_summary_val: Optional[dict] = None,
@@ -5163,17 +5198,27 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             step_ref["reason"] = step_message
             if step_ref not in steps:
                 steps.append(step_ref)
+            # 中断/队列级异常也要让进度面看到这一步的终态（否则向导停在「第 N 步执行中」）。
+            _emit_step(step_ref)
 
     try:
-        for sheet, section, output_probe in CHAIN:
+        for order, (sheet, section, output_probe) in enumerate(CHAIN, 1):
             rows = tables.get(sheet) or []
             if not rows:
-                steps.append({"sheet": sheet, "section": section, "rows": 0, "status": "skipped"})
+                skipped_step = {"sheet": sheet, "section": section, "rows": 0,
+                                "status": "skipped"}
+                steps.append(skipped_step)
+                # skipped 也是终态：进度面同样要收到一次回调，否则向导会在
+                # 「本步无行」的位置停住不动。
+                _emit_step(skipped_step)
                 # P1-9：skipped 也是终态——立即落盘，磁盘最后一步不再是 pending。
                 _save_manifest("running", in_flight_val=None)
                 continue
             step: dict[str, Any] = {"sheet": sheet, "section": section, "rows": len(rows),
                                     "status": "pending", "calls": [], "probes": {}}
+            # 本步真正开始执行（ready 预检/等待/argv 之前）：order 是它在 CHAIN 里的
+            # 1-based 序号，total 是链长——向导据此把「第 N/M 步」显示出来。
+            _emit_step_start(sheet, order, len(CHAIN))
             if apply and section:
                 # 步前实时预检（apply 才有意义：dry-run 库态不变，全链预检已报过）。
                 # 站点作用域探针一问一名（P2-1）：多站点交叉引用时不再把站点坍缩成 None——
@@ -5194,6 +5239,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     step["status"] = "failed"
                     step["reason"] = "readyProbe blocking：" + ready_blocking[0]["message"]
                     steps.append(step)
+                    _emit_step(step)
                     # P1-9：步终态已定（failed）——落盘后再停链。
                     _save_manifest("running", in_flight_val=None)
                     stopped = "步骤 {} 就绪预检未过".format(sheet)
@@ -5225,6 +5271,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                             step["status"] = "failed"
                             step["reason"] = "等待 CFD 计算完成失败：{}".format(exc)
                             steps.append(step)
+                            _emit_step(step)
                             _save_manifest("running", in_flight_val=None)
                             stopped = "步骤 {} 等待 CFD 计算完成失败".format(sheet)
                             wait_failed = True
@@ -5236,6 +5283,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                             step["reason"] = "等待 CFD 计算完成未通过：{}".format(
                                 frame.get("reason") or frame.get("status"))
                             steps.append(step)
+                            _emit_step(step)
                             _save_manifest("running", in_flight_val=None)
                             stopped = "步骤 {} 等待 CFD 计算完成未通过".format(sheet)
                             wait_failed = True
@@ -5261,6 +5309,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     manifest_callback=lambda inf: _save_manifest("running", in_flight_val=inf, current_step=step))
                 call_index += len(rows)
                 steps.append(step)
+                _emit_step(step)
                 # P1-9：导出步终态已定（ok/failed）——补一次 running 落盘，磁盘
                 # 最后一步不再是 pending（此前的最后一次落盘在置 ok 之前）。
                 _save_manifest("running", in_flight_val=None)
@@ -5479,6 +5528,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                         "待内网读库按名解析；清单见报告 tile_plan".format(
                             "、".join(str(item) for item in tile_rows)))
             steps.append(step)
+            _emit_step(step)
             # P1-9：本步终态已定（ok/failed/expected-dry-run）——进入下一步前补一次
             # running 落盘，磁盘 manifest 的最后一步不再是 pending。链成功、仅终态
             # manifest 写失败时，judge 才能凭「最后一步 ok」判 likely_completed。

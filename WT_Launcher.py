@@ -5153,6 +5153,10 @@ class LauncherApp:
     # 底层复用 mup_excel_build.run_chain（与「⚡ 全链构建（高级参数）」同一条链、同一套守卫）。
 
     _WIZARD_STEP_RE = re.compile(r"^\[STEP\]\s+(\S+)\s+rows=(\d+)\s+(.*)$")
+    # 步开始事件（2026-11-25）：run_chain 的 on_step_start 逐事件发出，用来把
+    # 「正在执行 第 N/M 步」和确定态进度条同步到真实执行位置。
+    _WIZARD_STEP_START_RE = re.compile(
+        r"^\[STEP-START\]\s+(\S+)\s+order=(\d+)\s+total=(\d+)$")
 
     @staticmethod
     def _wizard_safe_tag(value):
@@ -5468,6 +5472,16 @@ class LauncherApp:
             step3, theme=theme, maximum=len(self.WIZARD_STAGES), value=0,
         )
         self.wizard_progress.pack(fill=tk.X, pady=(6, 0))
+        # 计算状态卡（2026-11-25）：嵌在进度条下面，复用 Simple 模式那张卡片的
+        # 语义（wt_progress_card.build_compute_view），不另开窗口。CFD/综合计算的
+        # 真实进度由 wt_gate_state 落盘，这里只显示，不做判据。
+        self.wizard_compute_card = None
+        try:
+            from wt_progress_card import ComputeProgressCard
+            self.wizard_compute_card = ComputeProgressCard(step3, theme=theme)
+            self.wizard_compute_card.pack(fill=tk.X, pady=(6, 0))
+        except Exception as exc:  # noqa: BLE001 —— 卡片只是装饰，失败不挡向导
+            self._append_log("计算状态卡未启用：{}".format(exc), tag="warning")
 
         # 进度行：13 个环节，3 列。工作簿没有的页显示“未执行”，不谎报成功。
         stage_wrap = tk.Frame(step3, bg=theme["panel_soft"],
@@ -8318,10 +8332,21 @@ class LauncherApp:
         self._wizard_last_skip_synthesis = bool(params.get("skip_synthesis"))
         self._wizard_last_blocker = ""
         self._wizard_done_steps = 0
+        # 本次链的启动时刻：计算状态卡靠它判断 wt_gate_state 快照是不是本轮写的
+        # （上一轮残留的 gate 不能显示成「本次计算中」）。
+        self._wizard_started_at = time.time()
         self._wizard_reset_stages()
         self.wizard_result_frame.pack_forget()
         self._wizard_set_busy(True)
         self.wizard_progress.config(maximum=len(self.WIZARD_STAGES), value=0)
+        # 计算状态卡回到「等待计算任务…」：上一轮的门状态不该带进新一轮。
+        try:
+            from wt_progress_card import build_compute_view
+            if getattr(self, "wizard_compute_card", None) is not None:
+                self.wizard_compute_card.update_view(
+                    build_compute_view(None, running=True))
+        except Exception:  # noqa: BLE001 —— 展示面不卡启动
+            pass
         # 链在后台跑，报告要等结束才有：先转圈表示“在干活”，结束再按 13 行落定
         self._wizard_set_progress_indeterminate(True)
         if not params["apply"]:
@@ -8363,6 +8388,7 @@ class LauncherApp:
         self.wizard_run_status_label.config(fg=colors.get(tone, self.theme["muted"]))
 
     def _wizard_set_progress_indeterminate(self, on):
+        self._wizard_progress_indeterminate = bool(on)
         try:
             if on:
                 self.wizard_progress.config(mode="indeterminate")
@@ -8396,6 +8422,10 @@ class LauncherApp:
     def _wizard_advance_progress(self):
         self._wizard_done_steps = min(
             len(self.WIZARD_STAGES), getattr(self, "_wizard_done_steps", 0) + 1)
+        # skipped 步没有 [STEP-START]（它一开始就是终态）：这里兜底切回确定态，
+        # 否则整条链只有跳过步时进度条会一直空转。
+        if getattr(self, "_wizard_progress_indeterminate", False):
+            self._wizard_set_progress_indeterminate(False)
         try:
             self.wizard_progress.config(value=self._wizard_done_steps)
         except Exception:
@@ -8437,6 +8467,24 @@ class LauncherApp:
     def _wizard_on_log(self, message, tag):
         """主线程日志回调（_excel_chain_start 已用 after 派发）。"""
         text = str(message or "")
+        start = self._WIZARD_STEP_START_RE.match(text)
+        if start:
+            # 链里真有一步开始跑了：从「构建中…」的不确定态切到确定态，并把
+            # 进度条钉在**已完成**步数上（本步还在跑，不算完成）。
+            sheet = start.group(1)
+            order = int(start.group(2))
+            total = int(start.group(3))
+            self._wizard_set_progress_indeterminate(False)
+            try:
+                self.wizard_progress.config(value=getattr(self, "_wizard_done_steps", 0))
+            except Exception:
+                pass
+            label = self.WIZARD_STAGE_LABELS.get(sheet, sheet)
+            done = getattr(self, "_wizard_done_steps", 0)
+            self._wizard_set_status(
+                "正在执行 第 {}/{} 步：{}（已完成 {} 步）".format(
+                    order, total, label, done), "info")
+            return
         match = self._WIZARD_STEP_RE.match(text)
         if match:
             sheet, rows, status = match.group(1), int(match.group(2)), match.group(3).strip()
@@ -8492,6 +8540,14 @@ class LauncherApp:
                     set_tone("info")
             except Exception:
                 pass
+            # 取消后本次链一步都没跑：计算状态卡不能停在「等待计算任务…」。
+            try:
+                from wt_progress_card import build_compute_view
+                if getattr(self, "wizard_compute_card", None) is not None:
+                    self.wizard_compute_card.update_view(
+                        build_compute_view(None, running=False))
+            except Exception:  # noqa: BLE001 —— 展示面不卡收尾
+                pass
             self._datalayer_dlg(
                 "showinfo", "全链构建",
                 "已取消：运行前预检发现 vault 已有同名文件或库内已有同名机型，"
@@ -8530,6 +8586,12 @@ class LauncherApp:
                 failed_sheet = str(step.get("sheet") or "")
                 break
         self._wizard_last_failed_sheet = failed_sheet
+        # 计算状态卡定格一次：链已结束（_wizard_running=False），但本次运行的门状态
+        # 仍应留在卡上，不能因为轮询切回 Simple 分支就闪成「就绪」。
+        try:
+            self._wizard_update_compute_card(final=True)
+        except Exception:  # noqa: BLE001 —— 展示面不卡收尾
+            pass
         text = self._wizard_plain_summary(code, report)
         self.wizard_result_var.set(text)
         if code == 0:
@@ -14364,7 +14426,17 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     vault_on_existing=str(
                         params.get("vault_on_existing") or "fail"),
                     turbine_on_existing=str(
-                        params.get("turbine_on_existing") or "fail"))
+                        params.get("turbine_on_existing") or "fail"),
+                    # 逐事件进度（2026-11-25）：链执行中就把「第 N/M 步开始」「某步
+                    # 终态」送到主线程。此前只在 run_chain 返回后一次性补打 [STEP]，
+                    # 向导整段停在 0/14，最后一步才跳数——用户实测过。
+                    on_step_start=lambda sheet, order, total: log(
+                        "[STEP-START] {} order={} total={}".format(sheet, order, total),
+                        "info"),
+                    on_step=lambda step: log(
+                        "[STEP] {:<10} rows={:<3} {}".format(
+                            step.get("sheet"), step.get("rows", 0),
+                            step.get("status", "")), "info"))
             except mup_excel_build.BuildError as exc:
                 log("[FAIL] 输入/校验失败：{}".format(exc), "error")
                 self._excel_chain_last_report = {}
@@ -14377,9 +14449,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._excel_chain_last_report = report
         for message in report.get("warnings") or []:
             log("[WARN] {}".format(message), "warning")
+        # [STEP] 行已在链执行中由 on_step 逐事件发出（见上面的 run_chain 调用），
+        # 这里只补每次调用的明细，不再重打步骤行——否则向导会按报告再数一遍。
         for step in report.get("steps") or []:
-            log("[STEP] {:<10} rows={:<3} {}".format(
-                step.get("sheet"), step.get("rows", 0), step.get("status", "")), "info")
             for call in step.get("calls") or []:
                 log("        [{}] {}".format("OK" if call.get("ok") else "FAIL",
                                             call.get("message")), "info")
@@ -16218,9 +16290,14 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         except Exception:  # noqa: BLE001
             pass
 
-    def _gate_matches_current_run(self, gate):
-        """只展示「本次队列」的门状态，避免把上一次运行的 passed/failed 当当前。"""
-        started = getattr(self, "_simple_started_at", None)
+    def _gate_matches_current_run(self, gate, started_at=None):
+        """只展示「本次运行」的门状态，避免把上一次运行的 passed/failed 当当前。
+
+        ``started_at`` 缺省取 Simple 队列的启动时刻；向导运行传自己的
+        ``_wizard_started_at``——两套流程共用同一份 gate_state 文件。
+        """
+        started = started_at if started_at is not None else \
+            getattr(self, "_simple_started_at", None)
         if not started:
             return False
         stamp = str(gate.get("startedAt") or gate.get("updatedAt") or "").strip()
@@ -16232,9 +16309,53 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         except Exception:  # noqa: BLE001
             return False
 
+    def _wizard_update_compute_card(self, final=False):
+        """向导运行中的「计算状态」卡：只读 wt_gate_state / wt_run_status。
+
+        ``final`` = 链刚结束，按本次运行的门状态定格一次（否则收尾后卡会退回「就绪」）。
+        """
+        card = getattr(self, "wizard_compute_card", None)
+        if card is None:
+            return
+        running = bool(getattr(self, "_wizard_running", False))
+        gate = None
+        activity = ""
+        if running or final:
+            try:
+                import wt_gate_state
+                snapshot = wt_gate_state.load()
+                if (isinstance(snapshot, dict) and snapshot.get("available")
+                        and self._gate_matches_current_run(
+                            snapshot, getattr(self, "_wizard_started_at", None))):
+                    gate = snapshot
+            except Exception:  # noqa: BLE001
+                gate = None
+            if gate is None:
+                try:
+                    import wt_run_status
+                    status = wt_run_status.load_status()
+                    if isinstance(status, dict):
+                        activity = str(status.get("activity") or "").strip()
+                except Exception:  # noqa: BLE001
+                    activity = ""
+        from wt_progress_card import build_compute_view
+        view = build_compute_view(gate, running=running, fallback_title="全链构建")
+        if gate is None and running and activity:
+            # 没有门状态时，用运行状态的活动文案补一句「现在在做什么」；
+            # 这只是说明，不参与任何判据。
+            view["detail"] = activity
+        card.update_view(view)
+
     def _update_compute_progress(self):
+        # 向导运行期间：Simple 卡与向导卡各看各的，绝不互相喂队列状态
+        # （向导链不在 _simple_run_queue 里，混用会显示成 0/0）。
+        if getattr(self, "_wizard_running", False):
+            self._wizard_update_compute_card()
         card = getattr(self, "compute_progress_card", None)
         if card is None:
+            return
+        if getattr(self, "_wizard_running", False):
+            # Simple 卡保留上一批结果（不闪回 0）；向导卡已在上方刷新。
             return
         queue = list(getattr(self, "_simple_run_queue", None) or [])
         running = bool(queue)

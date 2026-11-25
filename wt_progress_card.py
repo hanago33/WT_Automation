@@ -24,6 +24,7 @@ __all__ = [
     "format_elapsed",
     "format_gate_detail",
     "build_progress_view",
+    "build_compute_view",
     "ComputeProgressCard",
 ]
 
@@ -118,6 +119,72 @@ def build_progress_view(
         tone = "warning"
     elif state == "passed":
         tone = "success"
+
+    return {"headline": head, "detail": detail, "percent": percent, "tone": tone}
+
+
+def build_compute_view(
+    gate: dict[str, Any] | None = None,
+    *,
+    running: bool = False,
+    fallback_title: str = "",
+) -> dict[str, Any]:
+    """合成「计算状态」卡的 headline / detail / percent / tone（纯函数，不碰 Tk）。
+
+    ``gate`` 是 ``wt_gate_state.load()`` 的快照（可能 available=False 或 None）。
+    这里只负责**把已有事实说清楚**：没有 gate 就不编进度，percent 一律 None。
+
+    与 ``build_progress_view`` 的分工：那个描述「板块队列跑到第几块」，本函数描述
+    「计算（CFD / 综合分析）算到哪一步」——两者复用同一个卡片控件，互不覆盖。
+    """
+    title = str(fallback_title or "").strip()
+    snapshot = gate if isinstance(gate, dict) else None
+    if snapshot is not None and snapshot.get("available") is False:
+        # available=False 只说明「本机没有可解析的状态文件」，不是「门在等」。
+        snapshot = None
+    stage = ""
+    state = ""
+    if snapshot is not None:
+        stage = str(snapshot.get("stage") or snapshot.get("section") or "").strip().lower()
+        state = str(snapshot.get("state") or "").strip().lower()
+        if state in ("", "idle") and not stage:
+            # 门未在等（idle）：与「没有 gate」同义，不编进度。
+            snapshot = None
+
+    stage_label = {"cfd": "CFD", "comprehensive": "综合分析"}.get(stage, "")
+
+    if snapshot is None or not (stage_label or state):
+        head = "计算状态" + (" · " + title if title else "")
+        detail = "等待计算任务…" if running else "就绪"
+        return {"headline": head, "detail": detail, "percent": None, "tone": "idle"}
+
+    head = "计算状态" + (" · " + stage_label if stage_label else
+                        (" · " + title if title else ""))
+    try:
+        detail = format_gate_detail(snapshot)
+    except Exception:  # noqa: BLE001 —— 展示面降级，不卡业务
+        detail = ""
+    if not detail:
+        detail = "等待计算完成" if running else "就绪"
+    elapsed = format_elapsed(snapshot.get("elapsedSeconds"))
+    if running and elapsed:
+        detail += "（已等待 {}）".format(elapsed)
+
+    percent = None
+    progress = snapshot.get("progress")
+    if isinstance(progress, dict):
+        raw = progress.get("percent")
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            percent = max(0, min(100, raw))
+
+    if state == "failed":
+        tone = "danger"
+    elif state == "cancelled":
+        tone = "warning"
+    elif state == "passed":
+        tone = "success"
+    else:
+        tone = "running" if running else "idle"
 
     return {"headline": head, "detail": detail, "percent": percent, "tone": tone}
 
