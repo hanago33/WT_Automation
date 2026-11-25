@@ -8468,6 +8468,13 @@ class LauncherApp:
                     vault_on_existing=policy)
                 return
             self._wizard_set_status("已取消：没有写任何东西。", "muted")
+            try:
+                self.wizard_progress.config(value=0)
+                set_tone = getattr(self.wizard_progress, "set_tone", None)
+                if callable(set_tone):
+                    set_tone("info")
+            except Exception:
+                pass
             self._datalayer_dlg(
                 "showinfo", "全链构建",
                 "已取消：运行前预检发现 vault 已有同名文件，本次没有写入任何库行/文件。\n"
