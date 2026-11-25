@@ -7084,7 +7084,8 @@ class LauncherApp:
         # 「清除选择」整组删除，回到 .wtg 解析。版本列表按曲线侧事实标注可用性
         # （只有版本行、没有曲线行的伪版本在 MUP 里选不出曲线，不允许选用）。
         library_db = str(self.wizard_db_var.get() or "").strip()
-        library_state = {"entries": [], "entry": None, "version": None, "scanning": False}
+        library_state = {"entries": [], "entry": None, "version": None,
+                         "scanning": False, "db": ""}
         saved_library = (
             {key: str(params.get(key) or "").strip()
              for key in wwd.TURBINE_LIBRARY_KEYS}
@@ -7169,6 +7170,8 @@ class LauncherApp:
                         library_source_var.set("库 {}：扫描失败（{}）；{}".format(
                             db_name, result.message, "可手输机型名或改用 .wtg"))
                         return
+                    library_state["db"] = str(
+                        result.data.get("db") or db_name).strip()
                     library_state["entries"] = mtl.search(
                         result.data.get("entries") or [], query)
                     for entry in library_state["entries"]:
@@ -7193,6 +7196,12 @@ class LauncherApp:
                 return
             entry = library_state["entries"][picked[0]]
             library_state["entry"] = entry
+            # 换机型 = 之前的库内选择作废：不选新版本就保存时，不能沿用旧机型/
+            # 版本 Id（否则页面显示 A、库里引用 B）。重新选版本才恢复库内引用。
+            if getattr(self, "_wizard_library_selection", None):
+                self._wizard_library_selection = None
+                library_apply_status_var.set(
+                    "已换机型：选好版本才会重新引用库内机型（保存前不选 = 只用手填名字）")
             for version, label in zip(entry.versions, mtl.version_labels(entry)):
                 version_list.insert(tk.END, label)
             library_source_var.set("库内机型 {}：{} 个版本（{} 个可用）".format(
@@ -7210,7 +7219,7 @@ class LauncherApp:
                     "缺曲线/元数据的版本会选出 0 条".format(version.label()))
                 return
             selection = wwd.library_selection_params(
-                entry, version, db=str(library_db))
+                entry, version, db=str(library_state.get("db") or "").strip())
             library_state["version"] = version
             self._wizard_library_selection = dict(selection)
             entries["turbineType"].set(selection["turbineType"])
@@ -7223,14 +7232,16 @@ class LauncherApp:
         def _library_clear():
             self._wizard_library_selection = None
             library_state["version"] = None
+            library_state["db"] = ""
             version_list.delete(0, tk.END)
             if type_list.curselection():
                 type_list.selection_clear(0, tk.END)
             library_state["entry"] = None
             entries["turbineType"].set(defaults["turbineType"][1])
             entries["cpVersion"].set(defaults["cpVersion"][1])
+            live_db = str(self.wizard_db_var.get() or "").strip()
             library_source_var.set("已清除库内选择：回到 .wtg 解析（{}）".format(
-                library_db or "第 2 步先选目标库"))
+                live_db or "第 2 步先选目标库"))
             library_apply_status_var.set("")
 
         library_apply_status_var = tk.StringVar(
@@ -7303,11 +7314,24 @@ class LauncherApp:
             # 机型库选择是**互斥来源**：未选中库内机型时整组键清掉（否则上一次的
             # 库内机型会压住本次 .wtg 解析）；选中时名字/Id 一律落盘（显式决定）。
             selection = getattr(self, "_wizard_library_selection", None)
+            edited_away = False
+            if selection:
+                typed = {key: str(entries[key].get() or "").strip()
+                         for key in ("turbineType", "cpVersion")}
+                if (typed["turbineType"].casefold()
+                        != str(selection.get("turbineType") or "").strip().casefold()
+                        or typed["cpVersion"].casefold()
+                        != str(selection.get("cpVersion") or "").strip().casefold()):
+                    # 选定库内机型后又手改了名字：以页面文字为准（显式覆盖），
+                    # 库内引用整组失效，避免 Id 仍指向旧机型/版本。
+                    edited_away = True
+                    selection = None
+                    self._wizard_library_selection = None
             if not selection:
                 for key in ("turbineSource", "turbineTypeId",
                             "turbineVersionId", "turbineSourceDb"):
                     current.pop(key, None)
-                if wwd.library_selection_active(
+                if not edited_away and wwd.library_selection_active(
                         getattr(self, "project_params", {}) or {}):
                     # 上一次是库内选择：机型/版本名也一起删（否则旧库内机型压住本次 .wtg）。
                     # 手工覆盖（非库内来源）不删——那与 .wtg 解析并不互斥。

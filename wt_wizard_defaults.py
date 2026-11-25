@@ -305,7 +305,8 @@ def preview_param_defaults(summary=None, params=None, epsg=None,
     value = saved("turbineType")
     rows["turbineType"] = entry(
         value or parsed_turbine,
-        "库内选择（清空 = 回到 .wtg 解析）" if library_selected else
+        "库内选择（点「清除选择」回到 .wtg 解析；直接改名 = 按手填名字）"
+        if library_selected else
         (saved_hint("解析值") if value else
          ("解析值" if parsed_turbine else "未解析到；可手工填写或从机型库选用")))
 
@@ -313,7 +314,8 @@ def preview_param_defaults(summary=None, params=None, epsg=None,
     value = saved("cpVersion")
     rows["cpVersion"] = entry(
         value or parsed_cp,
-        "库内选择（清空 = 回到 .wtg 解析）" if library_selected else
+        "库内选择（点「清除选择」回到 .wtg 解析；直接改名 = 按手填名字）"
+        if library_selected else
         (saved_hint("解析值") if value else
          ("解析值" if parsed_cp else "未解析到；可手工填写或从机型库选用")))
 

@@ -1188,11 +1188,18 @@ class WizardPanelHarness(unittest.TestCase):
             return_value=self._summary_with_turbine(
                 tmp, turbine_type="WT5000D220", cp_version="A.4-Cp0.409"))
         self.app._wizard_open_project_preview()
-        # 真实路径是 Listbox 回调调用 wwd.library_selection_params；这里直接给同一份产物
-        # （回调本身只做「写状态 + 填两个输入框 + 提示」）。
+        # 真实路径是 Listbox 回调「写状态 + 填两个输入框 + 提示」；这里复现同一结果
+        # （只给状态不给输入框 = 页面文字与所选不一致，保存会按手改覆盖处理）。
         self.app._wizard_library_selection = wwd.library_selection_params(
             "WT6250D220-Test", "Cp0.429", db="MUPLocalDb_verify",
             type_id="type-1", version_id="ver-1")
+        for old, new in (("WT5000D220", "WT6250D220-Test"),
+                         ("A.4-Cp0.409", "Cp0.429")):
+            field = [entry for entry in self._dialog_widgets(tk.Entry)
+                     if str(entry.get() or "").strip() == old]
+            self.assertTrue(field, "输入框应预填 {} 供回填".format(old))
+            field[0].delete(0, tk.END)
+            field[0].insert(0, new)
         save = [button for button in self._preview_buttons()
                 if "保存并用于构建" in str(button.cget("text"))]
         save[0].invoke()
@@ -1261,6 +1268,37 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(params.get("turbineType"), "LIB-T")
         self.assertEqual(params.get("cpVersion"), "v1")
         self.assertEqual(params.get("turbineVersionId"), "ver-1")
+        self._close_dialogs()
+
+    def test_preview_library_selection_edited_name_drops_ids_keeps_text(self):
+        """选定库内机型后手改名字：以页面文字为准，库内引用整组失效（不静默回退）。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "turbineSource": "library", "turbineType": "LIB-T",
+            "cpVersion": "v1", "turbineTypeId": "t-1",
+            "turbineVersionId": "ver-1", "turbineSourceDb": "db_verify",
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        self.app._wizard_open_project_preview()
+        fields = [entry for entry in self._dialog_widgets(tk.Entry)
+                  if str(entry.get() or "").strip() == "LIB-T"]
+        self.assertTrue(fields, "机型输入框应预填已保存的库内机型")
+        fields[0].delete(0, tk.END)
+        fields[0].insert(0, "MANUAL-T")
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("turbineType"), "MANUAL-T")
+        self.assertEqual(params.get("cpVersion"), "v1")
+        for key in ("turbineSource", "turbineTypeId", "turbineVersionId",
+                    "turbineSourceDb"):
+            self.assertNotIn(key, params, key)
         self._close_dialogs()
 
     def test_advanced_defaults_prefill_mup_values(self):
