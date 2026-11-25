@@ -1227,5 +1227,29 @@ class TestApplyRollback(unittest.TestCase):
             self.assertFalse(journal.exists())
 
 
+class TestFtpVaultGuard(unittest.TestCase):
+    """large-park 的多边形落点只支持本地 local_* 工作区；FTP 形态 fail-closed。"""
+
+    def test_ftp_uri_refused(self):
+        message = lp._ftp_vault_refusal("ftp://svc@ftp.example:21")
+        self.assertIn("FTP", message)
+        self.assertIn("local_", message)
+
+    def test_profile_declared_ftp_refused(self):
+        env = {"MUP_VAULT_KIND": "ftp"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertIn("FTP", lp._ftp_vault_refusal(None))
+        env = {"MUP_VAULT_URI": "ftp://svc@ftp.example:21"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("MUP_VAULT_KIND", None)
+            self.assertIn("FTP", lp._ftp_vault_refusal(None))
+
+    def test_local_workspace_allowed(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(lp._ftp_vault_refusal(None))
+            self.assertIsNone(
+                lp._ftp_vault_refusal(r"D:\MUP\local_svc_00000000-0000-0000-0000-000000000000"))
+
+
 if __name__ == "__main__":
     unittest.main()

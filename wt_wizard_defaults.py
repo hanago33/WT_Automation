@@ -413,7 +413,7 @@ def vault_candidates(profiles, active_profile=None, prod_root="",
         value = profile_vault_value(profile)
         if not value:
             continue
-        suffix = "，FTP 只读" if is_ftp_vault(value) else ""
+        suffix = "，FTP 可写" if is_ftp_vault(value) else ""
         label = ("当前连接配置（{}{}）".format(name, suffix)
                  if profile is active_profile else "配置 {}（只读{}）".format(name, suffix))
         _add(value, label)

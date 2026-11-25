@@ -467,8 +467,11 @@ class TestGuards(unittest.TestCase):
         """登记通路（--register-file）才允许写文件，且只写进显式给的 vault 根。"""
         src = Path(r.__file__).read_text(encoding="utf-8")
         register = src.split("def apply_register_plan(")[1].split("\ndef ")[0]
-        self.assertIn("shutil.copyfile", register)
+        # 写文件口收口到 mup_vault_write（本地复制 / FTP 上传二选一）：
+        # 本函数只经 journaled_write_file 写，不再直接调 shutil。
+        self.assertIn("journaled_write_file", register)
         self.assertIn("vault_root", register)
+        self.assertNotIn("shutil.copyfile", register)
         # 挂载通路的 run() 不得碰文件
         mount_run = src.split("def run(spec: RoughnessSpec")[1].split("\ndef ")[0]
         self.assertNotIn("shutil", mount_run)

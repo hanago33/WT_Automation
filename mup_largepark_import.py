@@ -67,6 +67,7 @@ from typing import Any, Optional, Sequence
 import mup_paths
 import mup_file_journal
 import mup_weather_import as mw
+import mup_vault_write as mvw
 
 DEFAULT_FILE_JOURNAL_NAME = mup_file_journal.DEFAULT_JOURNAL_NAME
 
@@ -945,6 +946,32 @@ def inspect_analysis_turbine_coordinates(db: str, wra_id: str) -> list[TurbinePo
     return turbines
 
 
+def _ftp_vault_refusal(vault_root) -> Optional[str]:
+    """large-park 多边形落点必须是本地 ``local_<用户>_<GUID>`` 工作区。
+
+    FTP vault 形态（内网路线 C）下没有可用的本地工作区语义；本轮 fail-closed，
+    绝不把字节写进 MUP（FTP）读不到的本地目录。
+    """
+    text = str(vault_root or "").strip()
+    if mvw.is_ftp_uri(text):
+        return ("--vault-root 是 FTP 地址（{}）：large-park 多边形文件需要本地 "
+                "local_<用户>_<GUID> 工作区，本轮不支持 FTP vault 写入；"
+                "请改用本地工作区或移除大风场 GeoJSON 输入".format(text))
+    if text:
+        return None
+    if str(os.environ.get(mvw.KIND_ENV) or "").strip().lower() == mvw.KIND_FTP:
+        return ("连接配置声明的 vault 类型是 FTP（{}={}）；large-park 多边形文件需要显式 "
+                "--mup-vault-root 本地用户工作区，本轮不支持 FTP vault 写入"
+                .format(mvw.KIND_ENV, mvw.KIND_FTP))
+    for name in ("MUP_VAULT_URI", "MUP_SEND_VAULT_URI"):
+        value = str(os.environ.get(name) or "").strip()
+        if mvw.is_ftp_uri(value):
+            return ("连接配置声明的 vault 是 FTP（{}）；large-park 多边形文件需要显式 "
+                    "--mup-vault-root 本地用户工作区，本轮不支持 FTP vault 写入"
+                    .format(name))
+    return None
+
+
 def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
     """生成大风场尾流参数与多边形文件计划（纯规划，不执行任何写操作）。"""
     evaluated = _evaluate_spec(spec)
@@ -1027,6 +1054,9 @@ def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
         else:
             file_id = str(uuid.uuid4())
 
+        refusal = _ftp_vault_refusal(spec.vault_root)
+        if refusal:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, refusal)
         try:
             file_root = resolve_file_root(spec.data_root, spec.vault_root)
         except (ValueError, OSError) as exc:
@@ -1457,9 +1487,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--polygon-geojson", type=Path, help="场区多边形 GeoJSON 文件路径")
     p.add_argument("--data-root", type=Path, default=Path(DEFAULT_DATA_ROOT),
                    help="MUP 数据根目录（用于推导 DATAFILES\\LARGEPARK 绝对路径）")
-    p.add_argument("--vault-root", type=Path, default=None,
+    p.add_argument("--vault-root", default=None,
                    help="MUP 用户工作区根（local_<用户>_<GUID>，MUP 实际读取 Files.Path 的地方）；"
-                        "不给则要求 --data-root 下只有一个 local_* 候选，不做 mtime 猜测")
+                        "不给则要求 --data-root 下只有一个 local_* 候选，不做 mtime 猜测。"
+                        "保持原始字符串：FTP URI 不能被 Path 改写后才报错")
     p.add_argument("--apply", action="store_true", default=False,
                    help="真正提交数据库事务与写盘（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true", default=False,

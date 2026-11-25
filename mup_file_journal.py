@@ -35,6 +35,22 @@ DB 写入有 `rollback.sql`，文件写入过去没有撤销面：写后校验�
   （`record_replace(backup_dir=...)` 可显式指定；weather 即 `vault_root` 下同名目录）。
   它是回滚还原所需的正常产物，成功 `mark_completed()` 后由调用方/运维清理；
   不属于孤儿文件。
+
+FTP 对象条目（schema v3，2026-11-25 路线 C）
+--------------------------------------------
+内网 vault 是远端 FTP 扁平根：文件不在本机，`path`/`root` 是 `ftp://…` 对象而不是
+OS 路径。条目用 `scheme: "ftp"` 标记，并额外带：
+
+* `ftp`: `{host, port, username, rel, flat}`——重建连接所需（**不含口令**；
+  回滚时口令仍只从 `MUP_FTP_PW` / `MUP_FTP_PW_FILE` 取）；
+* `size`: 上传字节数；`path` = `ftp://host:port/<flat>`，`root` = `ftp://host:port/`。
+
+FTP **覆盖写**会先把远端旧字节下载到本地 `backup_dir`，条目记 `replace`；
+没有备份目录时写者会拒绝覆盖。回滚 create 前先 `RETR` 回来对 sha256，只有与
+记录一致才 `DELE`；不一致按 `conflict` 保留（绝不盲删远端文件）。回滚 replace
+同样先对账再上传备份字节。
+
+v2 的旧 journal 仍可载入（条目按 `scheme="file"` 处理）。
 """
 from __future__ import annotations
 
@@ -64,7 +80,8 @@ __all__ = [
     "atomic_write_json",
 ]
 
-SCHEMA = "mup_file_journal/v2"
+SCHEMA = "mup_file_journal/v3"
+_SUPPORTED_SCHEMAS = ("mup_file_journal/v2", SCHEMA)
 DEFAULT_JOURNAL_NAME = "files_journal.json"
 
 # 每条记录必须齐全的字段；缺任何一个都视为损坏（不猜默认值）。
@@ -137,6 +154,14 @@ def _inside(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
     return mup_paths.is_under(path, root)
 
 
+def _ftp_public_root(host: str, port: int) -> str:
+    """FTP 条目的公开根 URI（不含 userinfo/口令）；与 mup_ftp_vault 的显示口径一致。"""
+    text = str(host)
+    if ":" in text and not text.startswith("["):
+        text = "[" + text + "]"
+    return "ftp://{}:{}/".format(text, int(port))
+
+
 def atomic_write_json(path: Path | str, payload: dict[str, Any]) -> None:
     """同目录临时文件 + fsync + os.replace。"""
     path = Path(path)
@@ -206,7 +231,7 @@ class FileJournal:
             raise FileJournalError(f"journal 不是合法 JSON: {self.path}: {exc}") from exc
         if not isinstance(payload, dict):
             raise FileJournalError(f"journal 顶层必须是对象: {self.path}")
-        if payload.get("schema") != SCHEMA:
+        if payload.get("schema") not in _SUPPORTED_SCHEMAS:
             raise FileJournalError(
                 f"journal schema 不符（期望 {SCHEMA}，实际 {payload.get('schema')!r}）: {self.path}"
             )
@@ -227,6 +252,15 @@ class FileJournal:
             raise FileJournalError(
                 f"journal 第 {index} 条记录缺字段 {missing}: {self.path}"
             )
+        scheme = str(entry.get("scheme") or "file").strip().lower()
+        if scheme == "file":
+            return self._validate_file_entry(entry, index)
+        if scheme == "ftp":
+            return self._validate_ftp_entry(entry, index)
+        raise FileJournalError(
+            f"journal 第 {index} 条记录 scheme 非法: {scheme!r}")
+
+    def _validate_file_entry(self, entry: dict[str, Any], index: int) -> dict[str, Any]:
         path = entry["path"]
         root = entry["root"]
         if not isinstance(path, str) or not os.path.isabs(path):
@@ -265,6 +299,10 @@ class FileJournal:
                     f"journal 第 {index} 条记录缺 backup_digest: {path}"
                 )
         clean = dict(entry)
+        clean["scheme"] = "file"
+        clean["ftp"] = None
+        clean["backup_root"] = ""
+        clean["size"] = int(entry.get("size") or 0)
         clean["path"] = os.path.realpath(os.path.abspath(path))
         clean["root"] = os.path.realpath(os.path.abspath(root))
         clean["digest"] = str(digest)
@@ -274,6 +312,102 @@ class FileJournal:
             os.path.realpath(os.path.abspath(backup)) if backup else None
         )
         clean["backup_digest"] = str(backup_digest or "")
+        return clean
+
+    def _validate_ftp_entry(self, entry: dict[str, Any], index: int) -> dict[str, Any]:
+        import mup_ftp_vault as mfv   # 拍平规则的唯一 owner
+
+        action = entry["action"]
+        if action not in _ACTIONS:
+            raise FileJournalError(f"journal 第 {index} 条记录 action 非法: {action!r}")
+        info = entry.get("ftp")
+        if not isinstance(info, dict):
+            raise FileJournalError(
+                f"journal 第 {index} 条记录是 ftp 但缺少 ftp 连接信息")
+        host = str(info.get("host") or "").strip()
+        if not host or any(ch.isspace() or ord(ch) < 32 for ch in host):
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 ftp.host 非法: {host!r}")
+        try:
+            port = int(info.get("port"))
+        except (TypeError, ValueError):
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 ftp.port 非法: {info.get('port')!r}")
+        if not (0 < port < 65536):
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 ftp.port 越界: {port}")
+        username = str(info.get("username") or "")
+        if any(ord(ch) < 32 for ch in username):
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 ftp.username 含控制字符")
+        rel = info.get("rel")
+        if not isinstance(rel, str) or not rel:
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 ftp.rel 非法: {rel!r}")
+        try:
+            flat = mfv.flat_rel(rel)
+        except mfv.FtpVaultConfigError as exc:
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 ftp.rel 非法: {exc}") from exc
+        if str(info.get("flat") or "") != flat:
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 ftp.flat 与拍平规则不符: "
+                f"{info.get('flat')!r} != {flat!r}")
+        root_uri = _ftp_public_root(host, port)
+        if entry["path"] != root_uri + flat:
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 path 与 ftp 信息不符: {entry['path']!r}")
+        if entry["root"] != root_uri:
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 root 与 ftp 信息不符: {entry['root']!r}")
+        digest = entry["digest"]
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 digest 必须是 sha256（64 hex）: {digest!r}")
+        try:
+            size = int(entry.get("size"))
+        except (TypeError, ValueError):
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 ftp size 非法: {entry.get('size')!r}")
+        if size < 0:
+            raise FileJournalError(
+                f"journal 第 {index} 条记录 ftp size 为负: {size}")
+        backup = entry.get("backup")
+        backup_digest = str(entry.get("backup_digest") or "")
+        backup_root = str(entry.get("backup_root") or "")
+        prior_digest = str(entry["prior_digest"] or "")
+        if action == "create":
+            if backup or prior_digest or backup_digest or backup_root:
+                raise FileJournalError(
+                    f"journal 第 {index} 条记录 create 不应带备份字段: {entry['path']}")
+        else:
+            if not isinstance(backup, str) or not os.path.isabs(backup):
+                raise FileJournalError(
+                    f"journal 第 {index} 条记录 backup 不是绝对路径: {backup!r}")
+            if not backup_root or not os.path.isabs(backup_root):
+                raise FileJournalError(
+                    f"journal 第 {index} 条记录缺 backup_root: {entry['path']}")
+            if not _inside(backup, backup_root):
+                raise FileJournalError(
+                    f"journal 第 {index} 条记录 backup 越界（{backup} 不在 {backup_root} 内）")
+            if len(prior_digest) != 64 or backup_digest != prior_digest:
+                raise FileJournalError(
+                    f"journal 第 {index} 条记录 prior_digest/backup_digest 不一致")
+        clean = dict(entry)
+        clean["scheme"] = "ftp"
+        clean["ftp"] = {"host": host, "port": port, "username": username,
+                        "rel": rel, "flat": flat}
+        clean["path"] = root_uri + flat
+        clean["root"] = root_uri
+        clean["digest"] = digest
+        clean["prior_digest"] = prior_digest
+        clean["owner"] = str(entry["owner"] or "")
+        clean["size"] = size
+        clean["backup"] = (
+            os.path.realpath(os.path.abspath(backup)) if backup else None)
+        clean["backup_digest"] = backup_digest
+        clean["backup_root"] = (
+            os.path.realpath(os.path.abspath(backup_root)) if backup_root else "")
         return clean
 
     # --- 写入 --------------------------------------------------------------
@@ -388,6 +522,62 @@ class FileJournal:
             return self.record_replace(target, base, owner=owner, root=root, digest=digest)
         return self.record_create(target, owner=owner, root=root, digest=digest)
 
+    def record_ftp_create(self, *, rel: str, owner: str, ftp: dict[str, Any],
+                          digest: str, size: int) -> dict[str, Any]:
+        """记录「本次在 FTP vault 新建的对象」；digest 是即将上传字节的 sha256。"""
+        return self._add(self._ftp_entry(
+            rel=rel, owner=owner, ftp=ftp, action="create", digest=digest,
+            size=size, prior_digest="", backup=None, backup_digest="",
+            backup_root=""))
+
+    def record_ftp_replace(self, *, rel: str, owner: str, ftp: dict[str, Any],
+                           digest: str, size: int, prior_bytes: bytes,
+                           backup_dir: str | os.PathLike[str]
+                           ) -> dict[str, Any]:
+        """记录「即将覆盖的 FTP 对象」：先把远端旧字节备份到本地 backup_dir。"""
+        if not digest:
+            raise FileJournalError("record_ftp_replace 必须提供 digest")
+        import mup_ftp_vault as mfv
+        flat = mfv.flat_rel(rel)
+        prior_digest = sha256_bytes(prior_bytes)
+        backup_dir = Path(backup_dir)
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup = backup_dir / ("%s.%s.bak" % (flat, prior_digest[:12]))
+            _atomic_write_bytes(backup, prior_bytes)
+        except OSError as exc:
+            raise FileJournalError(f"备份远端旧字节失败: {rel}: {exc}") from exc
+        return self._add(self._ftp_entry(
+            rel=rel, owner=owner, ftp=ftp, action="replace", digest=digest,
+            size=size, prior_digest=prior_digest, backup=str(backup),
+            backup_digest=prior_digest, backup_root=str(backup_dir)))
+
+    def _ftp_entry(self, *, rel: str, owner: str, ftp: dict[str, Any],
+                   action: str, digest: str, size: int, prior_digest: str,
+                   backup: Optional[str], backup_digest: str,
+                   backup_root: str) -> dict[str, Any]:
+        import mup_ftp_vault as mfv
+        flat = mfv.flat_rel(rel)
+        host = str((ftp or {}).get("host") or "").strip()
+        port = int((ftp or {}).get("port"))
+        username = str((ftp or {}).get("username") or "")
+        root_uri = _ftp_public_root(host, port)
+        return {
+            "scheme": "ftp",
+            "path": root_uri + flat,
+            "root": root_uri,
+            "owner": owner,
+            "action": action,
+            "digest": digest,
+            "prior_digest": prior_digest,
+            "backup": backup,
+            "backup_digest": backup_digest,
+            "backup_root": backup_root,
+            "size": int(size),
+            "ftp": {"host": host, "port": port, "username": username,
+                    "rel": rel, "flat": flat},
+        }
+
     def mark_completed(self) -> None:
         """成功完成：保留 journal 作审计面，之后不再参与撤销。"""
         self._completed = True
@@ -457,6 +647,8 @@ class FileJournal:
         return report
 
     def _rollback_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        if str(entry.get("scheme") or "file") == "ftp":
+            return self._rollback_ftp_entry(entry)
         path = os.path.realpath(entry["path"])
         root = os.path.realpath(entry["root"])
         base = {"path": path, "owner": entry["owner"], "action": entry["action"]}
@@ -528,6 +720,78 @@ class FileJournal:
             return dict(base, status="failed", detail=f"还原失败: {exc}")
         return dict(base, status="restored", detail="已还原被覆盖的原字节",
                     backup=backup, prior_digest=prior_digest)
+
+    def _rollback_ftp_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """撤销 FTP 对象：先对账再删/还原；对不上按 conflict 保留。"""
+        info = entry["ftp"]
+        base = {"path": entry["path"], "owner": entry["owner"],
+                "action": entry["action"]}
+        rel = info["rel"]
+        backend = None
+        try:
+            import mup_vault_write as mvw
+            backend = mvw.ftp_backend(info["host"], info["port"],
+                                      info.get("username") or "")
+        except Exception as exc:  # noqa: BLE001 - 回滚失败要变成记录
+            return dict(base, status="failed",
+                        detail="无法重建 FTP 连接（口令只从 MUP_FTP_PW / "
+                               "MUP_FTP_PW_FILE 读取）: %s" % exc)
+        try:
+            exists = backend.exists(rel)
+            if entry["action"] == "create":
+                if not exists:
+                    return dict(base, status="already_absent",
+                                detail="远端文件已不存在（幂等）")
+                current_digest = sha256_bytes(backend.read(rel))
+                if current_digest != entry["digest"]:
+                    return dict(base, status="conflict",
+                                detail="远端文件已被外部修改（digest 不符），保留不删",
+                                recorded_digest=entry["digest"],
+                                current_digest=current_digest)
+                backend.delete(rel)
+                return dict(base, status="removed",
+                            detail="已删除本次上传的远端文件")
+            backup = entry["backup"]
+            backup_root = entry["backup_root"]
+            if not backup or not os.path.isfile(backup):
+                return dict(base, status="failed",
+                            detail="备份缺失、无法还原: %s" % backup)
+            if not backup_root or not _inside(backup, backup_root):
+                return dict(base, status="failed", detail="备份越界，拒绝使用")
+            original = Path(backup).read_bytes()
+            actual = sha256_bytes(original)
+            if (not entry["prior_digest"] or not entry["backup_digest"]
+                    or actual != entry["backup_digest"]
+                    or actual != entry["prior_digest"]):
+                return dict(base, status="failed",
+                            detail="备份字节与记录 digest 不符，拒绝还原")
+            if exists:
+                current_digest = sha256_bytes(backend.read(rel))
+                if current_digest == entry["prior_digest"]:
+                    return dict(base, status="already_restored",
+                                detail="远端已是原始字节（幂等）")
+                if current_digest != entry["digest"]:
+                    return dict(base, status="conflict",
+                                detail="远端文件已被外部修改（digest 不符），保留不还原",
+                                recorded_digest=entry["digest"],
+                                current_digest=current_digest)
+            backend.write(rel, original)
+            size = backend.size(rel)
+            if size != len(original):
+                return dict(base, status="failed",
+                            detail="还原后 SIZE 不符: got=%s want=%s"
+                                   % (size, len(original)))
+            return dict(base, status="restored",
+                        detail="已还原被覆盖的远端字节",
+                        backup=backup, prior_digest=entry["prior_digest"])
+        except Exception as exc:  # noqa: BLE001 - 回滚失败要变成记录
+            return dict(base, status="failed", detail="FTP 回滚失败: %s" % exc)
+        finally:
+            if backend is not None:
+                try:
+                    backend.close()
+                except Exception:  # noqa: BLE001 - 关闭失败不覆盖回滚结论
+                    pass
 
 
 def _atomic_write_bytes(path: Path, payload: bytes) -> None:

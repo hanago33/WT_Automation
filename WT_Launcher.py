@@ -7171,10 +7171,24 @@ class LauncherApp:
             return
         value = str(vault_var.get() or "").strip()
         if wwd.is_ftp_vault(value):
-            hint_var.set("FTP vault（只读展示）；FTP 写入尚未实现，主库/副本库执行都会 "
-                         "fail-closed。请改选本地/共享目录。")
+            hint_var.set("FTP vault（可写）：地形/粗糙度/气象文件会直接上传到该 FTP"
+                         "（写后按 SIZE 校核；MUP_FTP_VERIFY=bytes 时再算 MD5）。"
+                         "口令只经 MUP_FTP_PW / MUP_FTP_PW_FILE。")
             return
         if not value:
+            profile_ftp = ""
+            try:
+                profile = self._wizard_active_profile() or {}
+                candidate = wwd.profile_vault_value(profile)
+                if wwd.is_ftp_vault(candidate):
+                    profile_ftp = candidate
+            except Exception:  # noqa: BLE001 —— 提示失败不阻断
+                profile_ftp = ""
+            if profile_ftp:
+                hint_var.set("留空：副本库会回落到产物目录下的本地 vault；当前连接配置的 "
+                             "vault 是 FTP（{}），本地空壳会被写者拒绝——请在候选里选择"
+                             "该 FTP。".format(profile_ftp))
+                return
             hint_var.set("留空：副本库自动用产物目录下 vault/；主库按生产 vault"
                          "（MUP_PROD_VAULT_ROOT / 内容启发式）解析。")
             return
@@ -7558,21 +7572,10 @@ class LauncherApp:
                     vault_root = str(mup_paths.production_vault_root() or "").strip()
                 except Exception:  # noqa: BLE001
                     vault_root = ""
-            if wwd.is_ftp_vault(vault_root):
-                # FTP vault 写入未实现；不要落到 os.path.isdir("ftp://…") 的含糊错误。
-                self._wizard_set_busy(False)
-                self._wizard_set_progress_indeterminate(False)
-                self._wizard_set_status(
-                    "主库写入的 vault 是 FTP 地址：FTP vault 写入尚未实现。", "danger")
-                self._datalayer_dlg(
-                    "showerror", "全链构建",
-                    "目标库 {} 是主库，但当前 vault 是 FTP 地址：\n{}\n\n"
-                    "FTP vault 写入尚未实现；请在第 2 步「目标 vault」改选 MUP 可访问的"
-                    "本地/共享生产 vault（内网为服务器上的 MUPSQLFTP 共享），或等后续波。\n\n"
-                    "即使是试运行，链也会把 vault 路径传给地形/气象文件步，无法保证完全不碰 "
-                    "vault，因此同样拒绝。本次没有写任何东西。".format(db, vault_root))
-                return
-            if not vault_root or not os.path.isdir(vault_root):
+            # FTP vault 现在可写（线路 C）：各写者直接上传并做 SIZE 校核，跳过
+            # 「本地目录必须存在」的检查；空/非法 URI 由写者 fail-closed。
+            if not wwd.is_ftp_vault(vault_root) and (
+                    not vault_root or not os.path.isdir(vault_root)):
                 self._wizard_set_busy(False)
                 self._wizard_set_progress_indeterminate(False)
                 self._wizard_set_status("主库写入缺少可用的生产 vault 路径。", "danger")
@@ -7585,20 +7588,10 @@ class LauncherApp:
                     + ("\n\n当前路径不可访问：{}".format(vault_root) if vault_root else ""))
                 return
         else:
+            # 副本库同样允许 FTP vault（内网只有一个 FTP，副本库测试也写它）；
+            # 空值仍回落到产物目录下的本地副本 vault。
             vault_root = str(self.wizard_vault_var.get() or "").strip() or \
                 self._excel_chain_default_vault(out_dir)
-            if wwd.is_ftp_vault(vault_root):
-                self._wizard_set_busy(False)
-                self._wizard_set_progress_indeterminate(False)
-                self._wizard_set_status(
-                    "副本库的 vault 是 FTP 地址：FTP vault 写入尚未实现。", "danger")
-                self._datalayer_dlg(
-                    "showerror", "全链构建",
-                    "副本库写入的 vault 必须是本地/共享目录，当前是 FTP 地址：\n{}\n\n"
-                    "FTP vault 写入尚未实现；请在第 2 步「目标 vault」改选本地目录，"
-                    "或留空使用产物目录下的副本 vault。本次没有写任何东西。".format(
-                        vault_root))
-                return
         params = {
             "work_dir": work_dir,
             "mode": "build",
@@ -13441,13 +13434,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         # 主库场景：vault 必须是已存在的生产 vault——不自动 mkdir（打错路径时创建空目录
         # 只会让人误以为配置成功，文件却仍然进不了 MUP 的读取面）。
         vault_root = params.get("vault_root") or ""
-        if wwd.is_ftp_vault(vault_root):
-            # FTP vault 写入未实现：不能把它当 Windows 路径 mkdir/isdir，直接 fail-closed。
-            log("[FAIL] vault 根是 FTP 地址，FTP 写入尚未实现：{}".format(vault_root),
-                "error")
-            self._excel_chain_last_report = {}
-            return 2, str(manifest)
-        if vault_root:
+        ftp_vault = wwd.is_ftp_vault(vault_root)
+        if ftp_vault:
+            # FTP URI 不是 Windows 路径：跳过 isdir/mkdir，由各写者上传并做 SIZE 校核。
+            log("[INFO] vault 为 FTP 地址，文件由写者直接上传（不做本地目录检查）：{}"
+                .format(vault_root), "system")
+        elif vault_root:
             if allow_prod:
                 if not _Path(vault_root).is_dir():
                     log("[FAIL] 主库写入的 vault 根不存在：{}（不会自动创建）".format(

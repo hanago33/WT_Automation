@@ -86,6 +86,7 @@ from typing import Any, Optional
 
 import mup_environment_library as mel
 import mup_file_journal
+import mup_vault_write as mvw
 import mup_weather_import as mw  # 错误代数 / SQL 工具 / vault 白名单（与 mup_site_import 同款复用）
 
 # 错误代数重导出（API 使用方从本模块取，语义与气象/站点接口完全一致）
@@ -811,23 +812,40 @@ def _md5_file_chunked(path: Path) -> bytes:
     return h.digest()
 
 
-def _resolve_vault(explicit: Optional[Path]) -> tuple[Path, Optional[Path]]:
-    """返回 (写入用 vault 根, 生产 vault 根或 None)。显式参数接受 base 根或 local_* 根。
+def _resolve_vault(explicit) -> tuple[Any, Optional[Path]]:
+    """返回 (写入用 vault 后端, 生产 vault 根或 None)。
 
-    写入根**必须**显式给：缺省一律报错，绝不静默回退生产 Vault（与气象写者同口径）。
-    回退会让副本库写入把 .tif 落进生产 Vault，而 rollback.sql 只删库行、不清理文件。
-    生产根只用于「副本库不得配对生产 vault」比对，取自 mup_paths.production_vault_root()
-    （按「有项目产物」识别，不按 mtime，避免换库新建的空 local_* 被当成生产 vault）。
+    显式参数接受本地 base/local_* 根或 ``ftp://`` URI；缺省一律报错，绝不静默
+    回退生产 Vault（与气象写者同口径）。回退会让副本库写入把 .tif 落进生产
+    Vault，而 rollback.sql 只删库行、不清理文件。
+
+    生产根只用于「副本库不得配对生产 vault」比对（仅本地后端有该概念），取自
+    mup_paths.production_vault_root()（按「有项目产物」识别，不按 mtime）。
+    P0-4：连接配置声明 FTP 时，本地空壳由 ``mvw.build`` 拒绝。
     """
     import mup_paths  # 唯一解析器（env -> ini -> 盘符）
     prod = mup_paths.production_vault_root()
     if not explicit:
         raise RuntimeError(
-            "必须显式 --vault-root（沙盒/副本 vault）；缺省不回退生产 Vault")
-    root = mup_paths.vault_root(str(explicit))
-    if not root:
-        raise RuntimeError(f"vault root 不存在: {explicit}")
-    return Path(root), Path(prod) if prod else None
+            "必须显式 --vault-root（沙盒/副本 vault 或 ftp:// URI）；缺省不回退生产 Vault")
+    try:
+        backend = mvw.build(explicit, require_dir=True)
+    except mvw.VaultConfigError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return backend, (Path(prod) if prod else None)
+
+
+def _vault_note(backend, prod_root: Optional[Path]) -> dict:
+    """payload 里的 vault 摘要：本地根照旧，FTP 用公开 URI（不含口令）。"""
+    note = {"kind": backend.kind,
+            "production_root": str(prod_root) if prod_root else None}
+    if backend.kind == mvw.KIND_LOCAL:
+        note["write_root"] = str(backend.root)
+    else:
+        info = backend.describe()
+        note["write_root"] = info.get("uri", "")
+        note["ftp_user"] = info.get("user", "")
+    return note
 
 
 def _same_name_conflicts(db: str, spec: TerrainSpec, display_name: str,
@@ -2047,13 +2065,18 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.VERIFY, f"金样模板校验失败: {exc}")
 
-    # vault 文件字节校验
-    target = vault_root / plan.vault_rel_path
-    if not target.is_file():
-        return mw.ImportResult(False, mw.ImportCode.VERIFY, f"vault 文件缺失: {target}")
-    digest = _md5_file_chunked(target)
-    if digest != plan.meta.md5:
-        return mw.ImportResult(False, mw.ImportCode.VERIFY, "vault 文件 MD5 与源不一致")
+    # vault 文件字节校验（本地 stat/MD5 或 FTP SIZE + 可选字节对账）
+    try:
+        backend = (vault_root if hasattr(vault_root, "kind")
+                   else mvw.build(vault_root, require_dir=False))
+        backend.verify(plan.vault_rel_path, expect_size=plan.meta.size_bytes,
+                       expect_md5=plan.meta.md5,
+                       deep=mvw.verify_bytes_enabled())
+    except mvw.VaultConfigError as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, str(exc))
+    except mvw.VaultError as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               f"vault 文件校验失败: {exc}")
 
     if plan.site is not None:
         m = plan.site
@@ -2142,81 +2165,100 @@ def _apply_adopt_plan(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportRe
                            issues=verified.issues)
 
 
-def apply_plan(db: str, plan: WritePlan, vault_root: Path,
-               allow_prod: bool = False, file_journal=None) -> mw.ImportResult:
+def apply_plan(db: str, plan: WritePlan, vault_root=None,
+               allow_prod: bool = False, file_journal=None,
+               vault_backend=None) -> mw.ImportResult:
     if mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
     if not mw.is_prod_db(db) and not apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
-    if plan.adopt:
-        # 收养模式：源文件已在 vault 内，一个字节都不写 vault（不复制/不删）。
-        return _apply_adopt_plan(db, plan, vault_root)
-    target = vault_root / plan.vault_rel_path
-    if target.exists():
-        return mw.ImportResult(False, mw.ImportCode.CONFLICT, f"vault 目标文件已存在: {target}")
-    try:
-        journal = mup_file_journal.as_journal(file_journal)
-    except mup_file_journal.FileJournalError as exc:
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"文件 journal 不可用: {exc}")
-    if journal is not None:
-        # P0-3：copyfile 之前先落记录。目标按本接口约定必须不存在（上面已判 CONFLICT），
-        # 所以是 record_create；digest 取源 tif 字节，撤销时校验「确实还是我写的这份」。
+    backend = vault_backend
+    own_backend = False
+    if backend is None:
         try:
-            journal.record_create(target, owner="terrain", root=vault_root,
-                                  digest=mup_file_journal.sha256_file(plan.meta.path))
-        except (OSError, mup_file_journal.FileJournalError) as exc:
-            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"文件 journal 记录失败: {exc}")
+            backend = (vault_root if hasattr(vault_root, "kind")
+                       else mvw.build(vault_root, require_dir=True))
+        except mvw.VaultConfigError as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc))
+        own_backend = True
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(plan.meta.path, target)
-    except OSError as exc:
-        cleanup = _rollback_file_journal(journal)
-        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"Vault 复制失败: {exc}",
-                               data={"file_journal": cleanup})
-    ok, out, err = mw._run_sql(db, plan.sql)
-    if not ok:
-        if journal is not None:
+        if plan.adopt:
+            # 收养模式：源文件已在 vault 内，一个字节都不写 vault（不复制/不删）。
+            # FTP vault 没有本机文件可「收养」，fail-closed。
+            if backend.kind != mvw.KIND_LOCAL:
+                return mw.ImportResult(
+                    False, mw.ImportCode.DB_GUARD,
+                    "收养模式需要本地 vault（文件必须在本机 --vault-root 内）；"
+                    "FTP vault 的文件不走收养")
+            return _apply_adopt_plan(db, plan, backend)
+        if backend.exists(plan.vault_rel_path):
+            return mw.ImportResult(
+                False, mw.ImportCode.CONFLICT,
+                f"vault 目标文件已存在: {backend.uri_for(plan.vault_rel_path)}")
+        try:
+            journal = mup_file_journal.as_journal(file_journal)
+        except mup_file_journal.FileJournalError as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   f"文件 journal 不可用: {exc}")
+        try:
+            # P0-3：复制/上传之前先落记录。目标按本接口约定必须不存在（上面已判
+            # CONFLICT），digest 取源 tif 字节，撤销时校验「确实还是我写的这份」。
+            mvw.journaled_write_file(
+                backend, plan.vault_rel_path, plan.meta.path, journal=journal,
+                owner="terrain")
+        except (mvw.VaultError, mup_file_journal.FileJournalError, OSError) as exc:
             cleanup = _rollback_file_journal(journal)
-        else:
-            try:
-                target.unlink(missing_ok=True)
-                cleanup = {"ok": True, "removed": [str(target)]}
-            except OSError as exc:
-                cleanup = {"ok": False, "failed": [{"path": str(target), "detail": str(exc)}]}
-        return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"写库失败: {err or out}",
-                               data={"file_journal": cleanup})
-    verified = _verify(db, plan, vault_root)
-    if not verified.ok:
-        # P0-1：写后校验失败 → 先撤库，再撤文件；两者结果都进 payload。
-        db_rollback = mw._rollback_db(db, plan.rollback_sql)
-        cleanup = _rollback_file_journal(journal)
-        if journal is None:
-            try:
-                target.unlink(missing_ok=True)
-                cleanup = {"ok": True, "removed": [str(target)]}
-            except OSError as exc:
-                cleanup = {"ok": False,
-                           "failed": [{"path": str(target), "detail": str(exc)}]}
-        data = dict(verified.data or {})
-        data["db_rollback"] = db_rollback
-        data["file_journal"] = cleanup
-        data["auto_rollback"] = db_rollback
-        failures = []
-        if not db_rollback["ok"]:
-            failures.append("DB 回滚失败: %s" % (
-                db_rollback.get("stderr") or db_rollback.get("stdout")
-                or db_rollback.get("skipped") or "未知错误"))
-        if not cleanup.get("ok"):
-            failures.append("文件回滚未完成: %s" % (
-                cleanup.get("error") or cleanup.get("conflicts")
-                or cleanup.get("failed") or "未知错误"))
-        message = verified.message
-        if failures:
-            message = "%s；%s" % (message, "；".join(failures))
-        return mw.ImportResult(False, verified.code, message, data=data,
-                               issues=verified.issues)
-    return verified
+            return mw.ImportResult(False, mw.ImportCode.DB_WRITE,
+                                   f"Vault 写入失败: {exc}",
+                                   data={"file_journal": cleanup})
+        ok, out, err = mw._run_sql(db, plan.sql)
+        if not ok:
+            if journal is not None:
+                cleanup = _rollback_file_journal(journal)
+            else:
+                cleanup = _delete_vault_file(backend, plan.vault_rel_path)
+            return mw.ImportResult(False, mw.ImportCode.DB_WRITE, f"写库失败: {err or out}",
+                                   data={"file_journal": cleanup})
+        verified = _verify(db, plan, backend)
+        if not verified.ok:
+            # P0-1：写后校验失败 → 先撤库，再撤文件；两者结果都进 payload。
+            db_rollback = mw._rollback_db(db, plan.rollback_sql)
+            cleanup = _rollback_file_journal(journal)
+            if journal is None:
+                cleanup = _delete_vault_file(backend, plan.vault_rel_path)
+            data = dict(verified.data or {})
+            data["db_rollback"] = db_rollback
+            data["file_journal"] = cleanup
+            data["auto_rollback"] = db_rollback
+            failures = []
+            if not db_rollback["ok"]:
+                failures.append("DB 回滚失败: %s" % (
+                    db_rollback.get("stderr") or db_rollback.get("stdout")
+                    or db_rollback.get("skipped") or "未知错误"))
+            if not cleanup.get("ok"):
+                failures.append("文件回滚未完成: %s" % (
+                    cleanup.get("error") or cleanup.get("conflicts")
+                    or cleanup.get("failed") or "未知错误"))
+            message = verified.message
+            if failures:
+                message = "%s；%s" % (message, "；".join(failures))
+            return mw.ImportResult(False, verified.code, message, data=data,
+                                   issues=verified.issues)
+        return verified
+    finally:
+        if own_backend and backend is not None:
+            backend.close()
+
+
+def _delete_vault_file(backend, rel) -> dict:
+    """没有 journal 时的文件撤销面：按后端删除，失败如实报告。"""
+    try:
+        backend.delete(rel)
+        return {"ok": True, "removed": [backend.uri_for(rel)]}
+    except mvw.VaultError as exc:
+        return {"ok": False,
+                "failed": [{"path": backend.uri_for(rel), "detail": str(exc)}]}
 
 
 def _rollback_file_journal(journal) -> dict:
@@ -2267,7 +2309,7 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         return parsed
     meta: GeoTiffMeta = parsed.data["meta_obj"]
 
-    write_root: Optional[Path] = None
+    write_root = None
     prod_root: Optional[Path] = None
     vault_note: dict = {}
     adopt_rel: Optional[str] = None
@@ -2280,9 +2322,13 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         except Exception as exc:
             return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc),
                                    data={"vault": {"error": str(exc)}})
-        vault_note = {"write_root": str(write_root),
-                      "production_root": str(prod_root) if prod_root else None}
-        adopt_rel, adopt_err = _adopt_vault_rel(Path(tif_path), write_root)
+        vault_note = _vault_note(write_root, prod_root)
+        if write_root.kind != mvw.KIND_LOCAL:
+            return mw.ImportResult(
+                False, mw.ImportCode.DB_GUARD,
+                "收养模式需要本地 vault（文件必须在本机 --vault-root 内）；"
+                "FTP vault 的文件不走收养", data={"vault": vault_note})
+        adopt_rel, adopt_err = _adopt_vault_rel(Path(tif_path), write_root.root)
         if adopt_err is not None:
             err_data = dict(adopt_err.data or {})
             err_data["vault"] = vault_note
@@ -2314,13 +2360,16 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         except Exception as exc:
             return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc),
                                    data={"vault": {"error": str(exc)}})
-        vault_note = {"write_root": str(write_root),
-                      "production_root": str(prod_root) if prod_root else None}
+        vault_note = _vault_note(write_root, prod_root)
 
     # 守卫口径归 mw.copy_vault_guard（weather/terrain/export 共用）：认不出生产参照
     # 也拒（fail-closed），旧写法 `if prod_root and ...` 会把「认不出」当成「没有」。
     # dry-run 同样要过：否则预览报绿、--apply 才拒，链级预检等于没做。
-    refused = mw.copy_vault_guard(db, write_root, prod_root)
+    # FTP vault 不属于「副本库不得配对生产 vault」的本地守卫：内网只有一个 FTP，
+    # 副本库测试也写它（内网 P0 路线 C 的验收口径）。
+    refused = None
+    if write_root.kind == mvw.KIND_LOCAL:
+        refused = mw.copy_vault_guard(db, write_root.root, prod_root)
     if refused is not None:
         if not adopt:
             return mw.ImportResult(False, refused.code, refused.message,
@@ -2366,7 +2415,7 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
     # journal 收口在 dispatch（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
     return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
         "plan": plan.to_dict(), "verify": applied.data, "out_dir": str(work),
-        "vault_file": str(write_root / plan.vault_rel_path), "vault": vault_note,
+        "vault_file": write_root.uri_for(plan.vault_rel_path), "vault": vault_note,
         "file_journal": applied.data.get("file_journal"),
         "journal_path": _journal_path_text(journal_arg),
         "warnings": _merge_warnings(planned.data.get("warnings"), adopt_warnings)})
@@ -2579,7 +2628,7 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         return run(
             adopt_spec, adopt_path, args.db, apply=args.apply,
             allow_prod=args.danger_write_prod, out_dir=out_dir,
-            vault_root=Path(args.vault_root), site=args.site,
+            vault_root=args.vault_root, site=args.site,
             footprint_override=args.footprint_json,
             wkt_file=Path(args.wkt_file) if args.wkt_file else None,
             allow_projection_overwrite=args.allow_projection_overwrite,
@@ -2602,7 +2651,7 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
     result = run(
         spec, tif_path, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
         out_dir=out_dir,
-        vault_root=Path(args.vault_root) if args.vault_root else None,
+        vault_root=args.vault_root or None,  # 不 Path()：FTP URI 交给后端解析
         site=args.site,
         footprint_override=args.footprint_json,
         wkt_file=Path(args.wkt_file) if args.wkt_file else None,

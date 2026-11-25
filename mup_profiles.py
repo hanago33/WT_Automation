@@ -750,6 +750,19 @@ def apply_profile(profile: str | dict[str, Any] | None = None, env: dict[str, st
         env.pop("MUP_SEND_VAULT_URI", None)
         env.pop("MUP_VAULT_URI", None)
     _set(env, "MUP_SEND_VAULT_PASSWORD_FILE", vault.get("passwordFile") or "")
+    # vault 类型声明：写者据此拒绝把内网 local_* 空壳当写目标（mup_vault_write P0-4）。
+    if kind:
+        _set(env, "MUP_VAULT_KIND", kind)
+    else:
+        env.pop("MUP_VAULT_KIND", None)
+    # FTP 写后端的口令变量归 mup_ftp_vault 所有（内联 / _FILE 两种）；配置里的
+    # passwordFile 桥接成 _FILE，切走 FTP 时清掉文件指向。
+    ftp_pw_file = str(vault.get("passwordFile") or "").strip()
+    if kind == "ftp" and ftp_pw_file:
+        _set(env, "MUP_FTP_PW_FILE", ftp_pw_file)
+        env.pop("MUP_FTP_PW", None)
+    else:
+        env.pop("MUP_FTP_PW_FILE", None)
 
     hpc = profile.get("hpc") or {}
     _set(env, "MUP_SEND_HPC_URL", hpc.get("url") or "")
@@ -790,7 +803,8 @@ def apply_profile(profile: str | dict[str, Any] | None = None, env: dict[str, st
                    "数据层写者会按自身白名单拒绝写入".format(database))
     if profile.get("vault", {}).get("kind") == "ftp":
         warning = (warning + "；" if warning else "") + \
-            "Vault 为远端 FTP，本机离线导出需要可访问的本地/UNC 根"
+            ("Vault 为远端 FTP：地形/粗糙度/气象文件会直接上传并做 SIZE 校核；"
+             "本机离线导出仍需可访问的本地/UNC 根")
 
     return {
         "name": profile.get("name") or "",

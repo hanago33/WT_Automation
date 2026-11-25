@@ -579,7 +579,10 @@ class TestTifMode(RegisterTestBase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(register_rb, encoding="utf-8")
             return mw.ImportResult(True, mw.ImportCode.OK, "写入并校验通过", data={
-                "plan": {"geodata_id": "G-NEW"}, "vault_file": str(vault_file)})
+                "plan": {"geodata_id": "G-NEW",
+                         "vault_rel_path": "DATAFILES" + chr(92) + "ROUGHNESS"
+                                         + chr(92) + "rough1.tif"},
+                "vault_file": str(vault_file)})
         return fake
 
     def test_mount_failure_rolls_back_registration_and_removes_file(self):
@@ -724,7 +727,7 @@ class TestTifCli(RegisterTestBase):
         self.assertEqual(captured["mount"].file_order_index, 1)
         self.assertTrue(captured["mount"].stack)
         self.assertEqual(captured["kw"]["file_journal"], str(self.tmp / "j.json"))
-        self.assertEqual(captured["kw"]["vault_root"], self.vault)
+        self.assertEqual(captured["kw"]["vault_root"], str(self.vault))
 
     def test_cli_tif_dry_run_writes_register_artifacts(self):
         out = self.tmp / "tif_cli_out"

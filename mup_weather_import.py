@@ -50,6 +50,7 @@ from typing import Any, Iterable, Optional
 from mup_freq_offline import FreqOfflineError, compute_frequency, serialize_offline_frequency
 import mup_file_journal
 import mup_sql
+import mup_vault_write as mvw
 from mup_tim_convert import (
     ConvertError,
     DATASENS_WIND_SPEED,
@@ -490,16 +491,22 @@ def _data_vault_root() -> Optional[Path]:
         return None
 
 
-def _resolve_vault_root(explicit: Optional[str]) -> Path:
-    # 解析「写入用」vault 根：缺省一律报错，绝不静默回退生产 Vault。
-    # 红线：文件只允许复制到显式指定的沙盒/副本 vault。缺省回退生产 vault 会让
-    # 副本库写入把测试 .tim 落进生产 Vault，而 rollback.sql 只删库行、不清理文件。
+def _resolve_vault_root(explicit: Optional[str]):
+    """解析「写入用」vault（本地目录或 ``ftp://`` URI）：缺省一律报错。
+
+    返回 ``mup_vault_write`` 后端：本地目录 → ``LocalVault``；``ftp://`` →
+    ``FtpVaultBackend``（拍平后上传到 FTP 扁平根）。红线不变：缺省不回退生产
+    Vault——副本库写入把测试 .tim 落进生产 Vault 时，rollback.sql 只删库行、
+    不清理文件。P0-4：连接配置声明 vault 为 FTP 时，本地空壳路径由
+    ``mvw.build`` 拒绝。
+    """
     if not explicit:
-        raise RuntimeError("必须显式 --vault-root（沙盒/副本 vault）；缺省不回退生产 Vault")
-    root = Path(explicit)
-    if not root.is_dir():
-        raise RuntimeError(f"vault root 不存在: {root}")
-    return root
+        raise RuntimeError(
+            "必须显式 --vault-root（沙盒/副本 vault 或 ftp:// URI）；缺省不回退生产 Vault")
+    try:
+        return mvw.build(explicit, require_dir=True)
+    except mvw.VaultConfigError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 # --- 通道提取与离线风频 ---------------------------------------------------
@@ -1364,6 +1371,15 @@ def _height_subtree_statements(cid: str, hp: HeightPlan) -> list[str]:
     return stmts
 
 
+def _as_vault_backend(vault):
+    """把 Path/str/已建后端统一成写后端（只读校验用；不要求本地目录存在）。"""
+    if vault is None:
+        return None
+    if isinstance(vault, (mvw.LocalVault, mvw.FtpVaultBackend)):
+        return vault
+    return mvw.build(vault, require_dir=False)
+
+
 def _verify(db: str, plan: WritePlan, vault_root: Optional[Path] = None) -> ImportResult:
     # 写后校验：不只验计数，还要验「子表行真的插进去了」与 vault 物理文件（存在/大小/MD5）。
     lit = _sql_literal
@@ -1423,21 +1439,19 @@ def _verify(db: str, plan: WritePlan, vault_root: Optional[Path] = None) -> Impo
 
     vault_note: dict[str, Any] = {"checked": False}
     if plan.tim_bytes is not None and vault_root is not None:
-        target = Path(vault_root) / plan.vault_rel_path
-        vault_note = {"checked": True, "path": str(target)}
-        if not target.is_file():
-            return ImportResult(False, ImportCode.VERIFY, f"vault 文件缺失: {target}",
-                                data={"counts": got_map, "vault": vault_note})
-        size = target.stat().st_size
-        digest = hashlib.md5(target.read_bytes()).digest()
-        vault_note.update({"size": size, "md5": digest.hex().upper()})
-        if size != len(plan.tim_bytes):
+        vault_note = {"checked": True, "kind": getattr(vault_root, "kind", None),
+                      "rel": plan.vault_rel_path}
+        try:
+            backend = _as_vault_backend(vault_root)
+            note = backend.verify(
+                plan.vault_rel_path, expect_size=len(plan.tim_bytes),
+                expect_md5=_md5_bytes(plan.tim_bytes),
+                deep=mvw.verify_bytes_enabled())
+        except mvw.VaultError as exc:
             return ImportResult(False, ImportCode.VERIFY,
-                                f"vault 文件大小不一致: got={size} want={len(plan.tim_bytes)}",
+                                f"vault 文件校验失败: {exc}",
                                 data={"counts": got_map, "vault": vault_note})
-        if digest != _md5_bytes(plan.tim_bytes):
-            return ImportResult(False, ImportCode.VERIFY, "vault 文件 MD5 与源 .tim 不一致",
-                                data={"counts": got_map, "vault": vault_note})
+        vault_note.update(note)
 
     # 兼容旧调用方：counts 仍按 [climatology, height, turb_len, tisd_len, freq_len] 返回
     legacy = [got_map["climatology"], got_map["height"], got_lens[0], got_lens[1], got_lens[2]]
@@ -1515,20 +1529,21 @@ def _verify_multi(db: str, plan: MultiWritePlan,
     for hp in plan.height_plans:
         if hp.tim_bytes is None or vault_root is None:
             continue
-        target = Path(vault_root) / hp.vault_rel_path
-        note = {"checked": True, "height": hp.height, "path": str(target)}
+        note = {"checked": True, "height": hp.height,
+                "kind": getattr(vault_root, "kind", None),
+                "rel": hp.vault_rel_path}
         vault_notes.append(note)
-        if not target.is_file():
+        try:
+            backend = _as_vault_backend(vault_root)
+            detail = backend.verify(
+                hp.vault_rel_path, expect_size=len(hp.tim_bytes),
+                expect_md5=_md5_bytes(hp.tim_bytes),
+                deep=mvw.verify_bytes_enabled())
+        except mvw.VaultError as exc:
             return ImportResult(False, ImportCode.VERIFY,
-                                "vault 文件缺失（高度 %g）: %s" % (hp.height, target),
+                                "vault 文件校验失败（高度 %g）: %s" % (hp.height, exc),
                                 data={"counts": got_map, "vault": vault_notes})
-        size = target.stat().st_size
-        digest = hashlib.md5(target.read_bytes()).digest()
-        note.update({"size": size, "md5": digest.hex().upper()})
-        if size != len(hp.tim_bytes) or digest != _md5_bytes(hp.tim_bytes):
-            return ImportResult(False, ImportCode.VERIFY,
-                                "vault 文件与计划不一致（高度 %g）：大小/MD5 不符" % hp.height,
-                                data={"counts": got_map, "vault": vault_notes})
+        note.update(detail)
     return ImportResult(True, ImportCode.OK, "多高度写后校验通过",
                         data={"counts": got_map, "vault": vault_notes})
 
@@ -1559,9 +1574,9 @@ def _finalize_journal(file_journal) -> Optional[dict]:
     return {"ok": True, "journal": str(journal.path), "completed": True}
 
 
-def apply_plan(db: str, plan: WritePlan | MultiWritePlan, vault_root: Optional[Path] = None,
+def apply_plan(db: str, plan: WritePlan | MultiWritePlan, vault_root=None,
                allow_prod: bool = False, prod_vault_root: Optional[Path] = None,
-               file_journal=None) -> ImportResult:
+               file_journal=None, vault_backend=None) -> ImportResult:
     # 门禁：生产库默认拒绝（大小写归一化，防 muplocaldb 旁路）；副本库必须后缀白名单。
     if is_prod_db(db):
         if not allow_prod:
@@ -1578,76 +1593,96 @@ def apply_plan(db: str, plan: WritePlan | MultiWritePlan, vault_root: Optional[P
     elif plan.tim_bytes is not None:
         vault_items = [(plan.vault_rel_path, plan.tim_bytes)]
 
-    written: list[Path] = []
+    backend = vault_backend
+    own_backend = False
+    journal = None
+    written: list[str] = []
     if vault_items:
-        if vault_root is None:
-            return ImportResult(False, ImportCode.DB_GUARD,
-                                "缺少 vault 根：文件只允许写入显式指定的沙盒/副本 vault")
-        if prod_vault_root is None:
-            prod_vault_root = _prod_vault_root()
-        refused = copy_vault_guard(db, vault_root, prod_vault_root)
-        if refused is not None:
-            return refused
+        if backend is None:
+            if vault_root is None:
+                return ImportResult(
+                    False, ImportCode.DB_GUARD,
+                    "缺少 vault 根：文件只允许写入显式指定的 vault（本地目录或 ftp:// URI）")
+            try:
+                backend = mvw.build(vault_root, require_dir=True)
+            except mvw.VaultConfigError as exc:
+                return ImportResult(False, ImportCode.DB_GUARD, str(exc))
+            own_backend = True
+        if backend.kind == mvw.KIND_LOCAL:
+            # 「副本库不得配对生产 vault」只对本地目录有意义；FTP 是内网唯一 vault，
+            # 由生产库门禁与显式授权管（内网 P0 路线 C）。
+            if prod_vault_root is None:
+                prod_vault_root = _prod_vault_root()
+            refused = copy_vault_guard(db, backend.root, prod_vault_root)
+            if refused is not None:
+                if own_backend:
+                    backend.close()
+                return refused
         try:
             journal = mup_file_journal.as_journal(file_journal)
         except mup_file_journal.FileJournalError as exc:
+            if own_backend:
+                backend.close()
             return ImportResult(False, ImportCode.DB_GUARD, f"文件 journal 不可用: {exc}")
-        try:
-            for rel, payload in vault_items:
-                target = Path(vault_root) / rel
-                # P0-3：写盘之前先落 journal（新建/覆盖 + 目标字节 sha256）。校验失败或
-                # 写库失败后 .tim 会成孤儿，被下一次运行当既有产物或冲突。
-                if journal is not None:
-                    journal.record_write(
-                        target, owner="weather", root=vault_root,
-                        digest=mup_file_journal.sha256_bytes(payload),
-                        backup_dir=Path(vault_root) / ".mup_file_journal_backups")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(payload)
-                written.append(target)
-        except (OSError, mup_file_journal.FileJournalError) as exc:
-            cleanup = _rollback_written(written, journal)
-            return ImportResult(False, ImportCode.DB_WRITE, f"Vault 写入失败: {exc}",
+    try:
+        if vault_items:
+            try:
+                for rel, payload in vault_items:
+                    # P0-3：写盘之前先落 journal（新建/覆盖 + 目标字节 sha256）。校验失败或
+                    # 写库失败后 .tim 会成孤儿，被下一次运行当既有产物或冲突。
+                    # 备份目录策略归 mup_vault_write（本地=vault 根内；FTP=journal 同目录）。
+                    mvw.journaled_write(backend, rel, payload, journal=journal,
+                                        owner="weather")
+                    written.append(rel)
+            except (mvw.VaultError, mup_file_journal.FileJournalError, OSError) as exc:
+                cleanup = _rollback_written(written, journal, backend)
+                return ImportResult(False, ImportCode.DB_WRITE, f"Vault 写入失败: {exc}",
+                                    data={"file_journal": cleanup,
+                                          **_file_journal_scope()})
+        ok, out, err = _run_sql(db, plan.sql)
+        if not ok:
+            cleanup = _rollback_written(written, journal if vault_items else None,
+                                        backend)
+            return ImportResult(False, ImportCode.DB_WRITE, f"写库失败: {err or out}",
                                 data={"file_journal": cleanup,
                                       **_file_journal_scope()})
-    ok, out, err = _run_sql(db, plan.sql)
-    if not ok:
-        cleanup = _rollback_written(written, journal if vault_items else None)
-        return ImportResult(False, ImportCode.DB_WRITE, f"写库失败: {err or out}",
-                            data={"file_journal": cleanup,
-                                  **_file_journal_scope()})
-    if isinstance(plan, MultiWritePlan):
-        verified = _verify_multi(db, plan, vault_root)
-    else:
-        verified = _verify(db, plan, vault_root)
-    if not verified.ok:
-        # P0-1：写后校验失败。SQL 已提交，先撤库再撤文件；两者结果都必须进 payload。
-        db_rollback = _rollback_db(db, plan.rollback_sql)
-        cleanup = _rollback_written(written, journal if vault_items else None)
-        data = dict(verified.data or {})
-        data["db_rollback"] = db_rollback
-        data["file_journal"] = cleanup
-        data.update(_file_journal_scope())
-        # 兼容 Excel 既有读取：auto_rollback 仍表示 DB 回滚结果。
-        data["auto_rollback"] = db_rollback
-        failures = []
-        if not db_rollback["ok"]:
-            failures.append("DB 回滚失败: %s" % (
-                db_rollback.get("stderr") or db_rollback.get("stdout")
-                or db_rollback.get("skipped") or "未知错误"))
-        if not cleanup.get("ok"):
-            failures.append("文件回滚未完成: %s" % (
-                cleanup.get("error") or cleanup.get("conflicts")
-                or cleanup.get("failed") or "未知错误"))
-        message = verified.message
-        if failures:
-            message = "%s；%s" % (message, "；".join(failures))
-        return ImportResult(False, verified.code, message, data=data,
-                            issues=verified.issues)
-    # 成功路径也要如实说明 journal 的记录面：预览用 freq/pct 中间产物不在其中。
-    verified.data = dict(verified.data or {})
-    verified.data.update(_file_journal_scope())
-    return verified
+        verify_vault = backend if vault_items else vault_root
+        if isinstance(plan, MultiWritePlan):
+            verified = _verify_multi(db, plan, verify_vault)
+        else:
+            verified = _verify(db, plan, verify_vault)
+        if not verified.ok:
+            # P0-1：写后校验失败。SQL 已提交，先撤库再撤文件；两者结果都必须进 payload。
+            db_rollback = _rollback_db(db, plan.rollback_sql)
+            cleanup = _rollback_written(written, journal if vault_items else None,
+                                        backend)
+            data = dict(verified.data or {})
+            data["db_rollback"] = db_rollback
+            data["file_journal"] = cleanup
+            data.update(_file_journal_scope())
+            # 兼容 Excel 既有读取：auto_rollback 仍表示 DB 回滚结果。
+            data["auto_rollback"] = db_rollback
+            failures = []
+            if not db_rollback["ok"]:
+                failures.append("DB 回滚失败: %s" % (
+                    db_rollback.get("stderr") or db_rollback.get("stdout")
+                    or db_rollback.get("skipped") or "未知错误"))
+            if not cleanup.get("ok"):
+                failures.append("文件回滚未完成: %s" % (
+                    cleanup.get("error") or cleanup.get("conflicts")
+                    or cleanup.get("failed") or "未知错误"))
+            message = verified.message
+            if failures:
+                message = "%s；%s" % (message, "；".join(failures))
+            return ImportResult(False, verified.code, message, data=data,
+                                issues=verified.issues)
+        # 成功路径也要如实说明 journal 的记录面：预览用 freq/pct 中间产物不在其中。
+        verified.data = dict(verified.data or {})
+        verified.data.update(_file_journal_scope())
+        return verified
+    finally:
+        if own_backend and backend is not None:
+            backend.close()
 
 
 def _file_journal_scope() -> dict:
@@ -1685,8 +1720,12 @@ def _rollback_db(db: str, rollback_sql: str) -> dict:
             "stderr": err or "", "skipped": ""}
 
 
-def _rollback_written(written: list[Path], journal) -> dict:
-    """撤销本次已写的 vault 文件。有 journal 时走 journal（digest 校验 + 冲突保留）。"""
+def _rollback_written(written, journal, backend=None) -> dict:
+    """撤销本次已写的 vault 文件。有 journal 时走 journal（digest 校验 + 冲突保留）。
+
+    ``written`` 是相对路径（本地/FTP 一致）；没有 journal 时按后端删除，后端也缺
+    时按旧行为当本地路径删（兼容旧调用）。
+    """
     if journal is not None:
         try:
             return journal.rollback()
@@ -1695,9 +1734,14 @@ def _rollback_written(written: list[Path], journal) -> dict:
     removed, failed = [], []
     for stale in written:
         try:
-            stale.unlink(missing_ok=True)
-            removed.append(str(stale))
-        except OSError as exc:
+            if backend is not None:
+                backend.delete(stale)
+                removed.append(backend.uri_for(stale))
+            else:
+                path = Path(str(stale))
+                path.unlink(missing_ok=True)
+                removed.append(str(path))
+        except (OSError, mvw.VaultError) as exc:
             failed.append({"path": str(stale), "detail": str(exc)})
     return {"ok": not failed, "removed": removed, "failed": failed}
 
@@ -1861,8 +1905,8 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
             return ImportResult(False, ImportCode.INPUT,
                                 "高度 %s 没有任何数据来源（tim/TI/TISD 都为空，fail-closed）" % empty)
 
-        # 写库前定死「写入用 vault 根」（P1-A 红线：缺省不回退生产 Vault）
-        write_root: Optional[Path] = None
+        # 写库前定死「写入用 vault」（P1-A 红线：缺省不回退生产 Vault）
+        write_root = None
         if apply and any(f.tim for f in files_by_height.values()):
             try:
                 write_root = _resolve_vault_root(str(vault_root) if vault_root else None)
@@ -1926,7 +1970,8 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                 "unjournaled_writes": applied.data.get("unjournaled_writes"),
             })
         # journal 收口在 main（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
-        vault_files = [str(write_root / hp.vault_rel_path) for hp in plan.height_plans
+        vault_files = [write_root.uri_for(hp.vault_rel_path)
+                       for hp in plan.height_plans
                        if hp.tim_bytes is not None and write_root]
         return ImportResult(True, ImportCode.OK, "写入并校验通过（%d 个高度）" % len(heights), data={
             "plan": plan.to_dict(), "self_check": check.data, "verify": applied.data,
@@ -2011,9 +2056,10 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                 "或改传 Vault 内 DATAFILES/TIMESERIES/*.tim",
             )
 
-    # 写库前先把「写入用 vault 根」定死：缺省不回退生产 Vault（P1-A 红线），
-    # 并在算矩阵之前 fail-closed，避免白跑 C# 宿主。
-    write_root: Optional[Path] = Path(vault_root) if vault_root else None
+    # 写库前先把「写入用 vault」定死：缺省不回退生产 Vault（P1-A 红线），
+    # 并在算矩阵之前 fail-closed，避免白跑 C# 宿主。注意 FTP URI 不能被
+    # Path() 强制转换（WindowsPath('ftp:/…') 会破坏 URI），只在这里统一解析。
+    write_root = None
     if apply and files.tim is not None:
         try:
             write_root = _resolve_vault_root(str(vault_root) if vault_root else None)
@@ -2075,7 +2121,8 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
             "journal_path": _journal_path_text(file_journal),
         })
     # journal 收口在 main（只有 CLI 自己派生 journal 时才收口）；库函数不越权。
-    vault_file = str(write_root / plan.vault_rel_path) if (write_root and plan.vault_rel_path) else None
+    vault_file = (write_root.uri_for(plan.vault_rel_path)
+                  if (write_root and plan.vault_rel_path) else None)
     return ImportResult(True, ImportCode.OK, "写入并校验通过", data={
         "plan": plan.to_dict(), "self_check": check.data, "verify": applied.data,
         "out_dir": str(work), "vault_file": vault_file,
@@ -2187,7 +2234,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     result = run(
         spec, files, args.db, apply=args.apply, allow_prod=args.danger_write_prod,
         out_dir=out_dir,
-        vault_root=Path(args.vault_root) if args.vault_root else None,
+        # 不在这里 Path()：FTP URI 会被 WindowsPath 改写成 ftp:/…，交给后端解析。
+        vault_root=args.vault_root or None,
         mup_dir=args.mup_dir, require_freq=args.require_freq,
         tim_from=args.tim_from, source_db=args.source_db,
         mast_txt=args.mast_txt, config_xml=config_xml, missing=args.missing,

@@ -79,7 +79,9 @@ class TestWeatherGuards(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             w._resolve_vault_root(None)
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(w._resolve_vault_root(tmp), Path(tmp))
+            backend = w._resolve_vault_root(tmp)
+            self.assertEqual(backend.kind, "local")
+            self.assertEqual(backend.root, Path(tmp).resolve())
 
     def test_apply_plan_rejects_lowercase_prod_db(self):
         res = w.apply_plan("muplocaldb", self._plan())
@@ -493,8 +495,9 @@ class TestMultiHeightWriter(unittest.TestCase):
                 target = Path(vault) / hp.vault_rel_path
                 self.assertTrue(target.is_file())
                 self.assertEqual(target.read_bytes(), hp.tim_bytes)
-            # 独立断言 verify 收到的 vault_root 透传正确
-            self.assertEqual(vm.call_args.args[2], Path(vault))
+            # 独立断言 verify 收到的 vault 后端透传正确（本地后端的根就是 vault）
+            self.assertEqual(vm.call_args.args[2].kind, "local")
+            self.assertEqual(vm.call_args.args[2].root, Path(vault).resolve())
 
     def test_apply_plan_second_vault_write_failure_rolls_back_first(self):
         # 复审 P3-8：多 vault 部分写失败 → 已写文件回滚、一条 SQL 都不发

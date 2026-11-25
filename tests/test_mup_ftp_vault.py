@@ -32,7 +32,8 @@ class FakeFtpFactory:
                  perm_errors=None, retr_error=None, login_error=None,
                  connect_unicode_errors=False, connect_os_error=False,
                  size_unicode_errors=False, list_unicode_errors=False,
-                 retr_unicode_errors=False, type_i_error=None):
+                 retr_unicode_errors=False, type_i_error=None,
+                 stor_error=None, delete_error=None, size_after_store=None):
         self.files = dict(files or {})
         self.payloads = dict(payloads or {})
         self.listing = list(listing or [])
@@ -46,6 +47,10 @@ class FakeFtpFactory:
         self.list_unicode_errors = list_unicode_errors
         self.retr_unicode_errors = retr_unicode_errors
         self.type_i_error = type_i_error
+        self.stor_error = stor_error
+        self.delete_error = delete_error
+        # 模拟服务器端写入后 SIZE 与上传字节数不一致（截断/残留）。
+        self.size_after_store = dict(size_after_store or {})
         self.instances = []
 
     def __call__(self, timeout=None, encoding="utf-8"):
@@ -134,6 +139,25 @@ class FakeFtp:
         payload = self.factory.payloads.get(name, b"")
         for start in range(0, len(payload), blocksize):
             callback(payload[start:start + blocksize])
+
+    def storbinary(self, command, fp, blocksize=8192):
+        self.commands.append(("storbinary", command))
+        if self.factory.stor_error:
+            raise ftplib.error_perm(self.factory.stor_error)
+        name = command.split(" ", 1)[1]
+        data = fp.read() if hasattr(fp, "read") else b""
+        self.factory.payloads[name] = data
+        self.factory.files[name] = self.factory.size_after_store.get(
+            name, len(data))
+
+    def delete(self, name):
+        self.commands.append(("DELE", name))
+        if self.factory.delete_error:
+            raise ftplib.error_perm(self.factory.delete_error)
+        if name not in self.factory.files:
+            raise ftplib.error_perm("550 File not found")
+        self.factory.files.pop(name, None)
+        self.factory.payloads.pop(name, None)
 
     def quit(self):
         self.quit_called = True
@@ -765,6 +789,103 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("ok     : True", out)
         self.assertIn("file   : A_b.wrp", out)
+
+
+class UploadWriteTest(unittest.TestCase):
+    """P0-1 写原语：上传拍平、SIZE 对账、可选 MD5、删除确认。"""
+
+    REL = r"DATAFILES\ROUGHNESS\rough1.tif"
+
+    def test_upload_flattens_and_checks_size(self):
+        factory = FakeFtpFactory()
+        vault = _make_vault(factory)
+        self.assertEqual(vault.upload(self.REL, b"abc"), 3)
+        self.assertEqual(factory.files["DATAFILES_ROUGHNESS_rough1.tif"], 3)
+        self.assertEqual(factory.payloads["DATAFILES_ROUGHNESS_rough1.tif"],
+                         b"abc")
+        self.assertTrue(any(cmd[0] == "storbinary"
+                            for cmd in factory.instances[0].commands))
+
+    def test_upload_size_mismatch_raises(self):
+        factory = FakeFtpFactory(size_after_store={
+            "DATAFILES_ROUGHNESS_rough1.tif": 2})
+        vault = _make_vault(factory)
+        with self.assertRaises(mv.FtpVaultMismatch):
+            vault.upload(self.REL, b"abc")
+
+    def test_upload_file_streams_from_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "x.tif"
+            source.write_bytes(b"0123456789")
+            factory = FakeFtpFactory()
+            vault = _make_vault(factory)
+            self.assertEqual(vault.upload_file(self.REL, source), 10)
+            self.assertEqual(
+                factory.payloads["DATAFILES_ROUGHNESS_rough1.tif"],
+                b"0123456789")
+
+    def test_upload_file_missing_source(self):
+        factory = FakeFtpFactory()
+        vault = _make_vault(factory)
+        with self.assertRaises(mv.FtpVaultConfigError):
+            vault.upload_file(self.REL, "no-such-file.tif")
+
+    def test_verify_remote_size_only_by_default(self):
+        import hashlib
+
+        payload = b"WXYZ"
+        md5 = hashlib.md5(payload).hexdigest()
+        factory = FakeFtpFactory(files={"A_b.tim": 4},
+                                 payloads={"A_b.tim": payload})
+        vault = _make_vault(factory)
+        note = vault.verify_remote(r"A\b.tim", expect_size=4,
+                                   expect_md5_hex=md5)
+        self.assertEqual(note["size"], 4)
+        self.assertEqual(note["md5"], "skipped")
+        self.assertFalse(note["md5_checked"])
+
+    def test_verify_remote_deep_checks_md5(self):
+        import hashlib
+        payload = b"WXYZ"
+        md5 = hashlib.md5(payload).hexdigest()
+        factory = FakeFtpFactory(files={"A_b.tim": 4},
+                                 payloads={"A_b.tim": payload})
+        vault = _make_vault(factory)
+        note = vault.verify_remote(r"A\b.tim", expect_size=4,
+                                   expect_md5_hex=md5, deep=True)
+        self.assertTrue(note["md5_checked"])
+        self.assertEqual(note["md5"], md5.upper())
+
+    def test_verify_remote_mismatches(self):
+        factory = FakeFtpFactory(files={"A_b.tim": 3},
+                                 payloads={"A_b.tim": b"OLD"})
+        vault = _make_vault(factory)
+        with self.assertRaises(mv.FtpVaultMismatch):
+            vault.verify_remote(r"A\b.tim", expect_size=4)
+        with self.assertRaises(mv.FtpVaultMismatch):
+            vault.verify_remote(r"A\b.tim", expect_size=3,
+                                expect_md5_hex="00" * 16, deep=True)
+        with self.assertRaises(mv.FtpVaultNotFound):
+            vault.verify_remote(r"A\missing.tim", expect_size=1)
+
+    def test_delete_removes_and_confirms(self):
+        factory = FakeFtpFactory(files={"A_b.tim": 3},
+                                 payloads={"A_b.tim": b"OLD"})
+        vault = _make_vault(factory)
+        self.assertTrue(vault.delete(r"A\b.tim"))
+        self.assertNotIn("A_b.tim", factory.files)
+
+    def test_delete_missing_returns_false(self):
+        factory = FakeFtpFactory()
+        vault = _make_vault(factory)
+        self.assertFalse(vault.delete(r"A\b.tim"))
+
+    def test_download_bytes_mismatch_is_typed(self):
+        factory = FakeFtpFactory(files={"A_b.tim": 5},
+                                 payloads={"A_b.tim": b"OLD"})
+        vault = _make_vault(factory)
+        with self.assertRaises(mv.FtpVaultMismatch):
+            vault.download_bytes(r"A\b.tim")
 
 
 if __name__ == "__main__":

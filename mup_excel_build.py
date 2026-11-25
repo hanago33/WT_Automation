@@ -3989,6 +3989,30 @@ def _db_guard_error(db: str, apply: bool, allow_prod: bool) -> Optional[str]:
     return None
 
 
+def _ftp_vault_ident(uri) -> tuple:
+    """FTP vault 比较用身份（host/port/user；忽略 scheme 大小写与尾斜杠）。"""
+    from urllib.parse import urlsplit, unquote
+
+    text = str(uri or "").strip()
+    try:
+        parts = urlsplit(text)
+        port = parts.port or 21
+        host = (parts.hostname or "").lower()
+        user = unquote(parts.username or "")
+    except ValueError:
+        return (text.lower().rstrip("/"),)
+    return (host, int(port), user)
+
+
+def _configured_ftp_vault() -> str:
+    """连接配置声明的 FTP vault URI（MUP_SEND_VAULT_URI / MUP_VAULT_URI）。"""
+    for name in ("MUP_SEND_VAULT_URI", "MUP_VAULT_URI"):
+        value = str(os.environ.get(name) or "").strip()
+        if value.lower().startswith("ftp://"):
+            return value
+    return ""
+
+
 def _prod_vault_guard(db: str, vault_root: Optional[str], out_dir: Path) -> Optional[str]:
     """主库写入时的 vault 配对检查：副本 vault 不能配生产库。
 
@@ -3997,10 +4021,23 @@ def _prod_vault_guard(db: str, vault_root: Optional[str], out_dir: Path) -> Opti
       · vault 落在本次 --out-dir 之内（几乎一定是自动派生的副本 vault）；
       · 显式声明了 MUP_PROD_VAULT_ROOT 且与给定路径不同。
     路径不在本机数据根内（如内网 UNC/D: 共享）时放行——那正是生产 vault 的常见形态。
+
+    FTP vault 没有本地路径可比对：与连接配置声明的 FTP 地址（MUP_SEND_VAULT_URI /
+    MUP_VAULT_URI）比较 host/port/user，不一致即拒；没有声明参照时放行
+    （内网只有一个 FTP，写者的 SIZE 校核仍是最终事实）。
     """
     if not is_prod_db(db) or not vault_root:
         return None
     import mup_paths
+
+    text = str(vault_root).strip()
+    if text.lower().startswith("ftp://"):
+        ref = _configured_ftp_vault()
+        if ref and _ftp_vault_ident(ref) != _ftp_vault_ident(text):
+            return ("主库写入时 --vault-root={!r} 与连接配置的 FTP vault {!r} 不一致；"
+                    "MUP 只从它配置的 FTP vault 读文件，请填同一地址或修正连接配置"
+                    .format(text, ref))
+        return None
 
     def _norm(value) -> str:
         try:
@@ -5710,10 +5747,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "逆序执行各步 rollback.sql（默认只列序列，加 --apply 才执行）。"
                              "同样吃生产库默认拒绝 + 白名单守卫；对主库回滚须加 --danger-write-prod")
     parser.add_argument("--vault-root", help="vault 根（weather/terrain-tif 的文件落点与 "
-                                             "export_result 的 .wrp 发现同源）。副本库必须配对副本 "
-                                             "vault（不得指向生产 vault）；--danger-write-prod 的主库"
-                                             "场景必须填 MUP 实际使用的生产 vault（填本次产物目录下的"
-                                             "副本 vault 会被拒绝）。这不是 MUP 用户工作区，"
+                                             "export_result 的 .wrp 发现同源）。本地/共享目录或 "
+                                             "ftp://user@host:21（在线路 C 下直接上传并做 SIZE 校核）；"
+                                             "副本库用本地目录时不得指向生产 vault；--danger-write-prod "
+                                             "的主库场景必须填 MUP 实际使用的生产 vault/FTP（填本次产物"
+                                             "目录下的副本 vault 会被拒绝）。这不是 MUP 用户工作区，"
                                              "后者见 --mup-vault-root")
     parser.add_argument("--mup-vault-root", metavar="LOCAL_DIR",
                         help="MUP 用户工作区 local_<用户>_<GUID>（MUP 运行日志里 "

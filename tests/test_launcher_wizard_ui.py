@@ -1075,35 +1075,52 @@ class WizardPanelHarness(unittest.TestCase):
             self.app._wizard_apply_vault_for_db("PROD_PARK")
         self.assertEqual(self.app.wizard_vault_var.get(), r"D:\prod-fallback")
 
-    def test_launch_chain_prod_rejects_ftp_vault_with_typed_error(self):
+    def test_launch_chain_prod_accepts_ftp_vault(self):
+        """线路 C：主库 + FTP vault 不再被 Launcher 拦；URI 原样传给链。"""
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         self._prep_prod_launch(tmp)
         self.app._wizard_prod_confirmed_for = "MUPLocalDb"
-        self.app.wizard_vault_var.set("ftp://server/MUP")
+        uri = "ftp://svc@ftp.example:21"
+        self.app.wizard_vault_var.set(uri)
         self.app._wizard_launch_chain("MUPLocalDb", allow_prod=True)
-        self.app._excel_chain_start.assert_not_called()
-        messages = [call.args[2] for call in self.app._datalayer_dlg.call_args_list
-                    if call.args and call.args[0] == "showerror"]
-        self.assertTrue(any("FTP vault 写入尚未实现" in text for text in messages),
-                        messages)
+        self.app._excel_chain_start.assert_called_once()
+        params = self.app._excel_chain_start.call_args[0][1]
+        self.assertEqual(params["vault_root"], uri)
+        self.assertTrue(params["allow_prod"])
 
-    def test_chain_worker_rejects_ftp_vault(self):
+    def test_launch_chain_copy_db_accepts_ftp_vault(self):
+        """副本库也允许 FTP vault（内网只有一个 FTP），不再回落成本地目录。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self._prep_prod_launch(tmp)
+        uri = "ftp://svc@ftp.example:21"
+        self.app.wizard_vault_var.set(uri)
+        self.app._wizard_launch_chain("DEMO_verify", allow_prod=False)
+        self.app._excel_chain_start.assert_called_once()
+        params = self.app._excel_chain_start.call_args[0][1]
+        self.assertEqual(params["vault_root"], uri)
+        self.assertFalse(params["allow_prod"])
+
+    def test_chain_worker_accepts_ftp_vault(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         xlsx = os.path.join(tmp, "book.xlsx")
         with open(xlsx, "wb") as stream:
             stream.write(b"x")
         logs = []
+        uri = "ftp://svc@ftp.example:21"
         with patch("mup_excel_build.run_chain") as run:
+            run.return_value = {"ok": True, "steps": [], "warnings": []}
             code, _manifest = self.app._excel_chain_worker(
                 {"xlsx": xlsx, "mode": "run", "db": "MUPLocalDb",
                  "out_dir": os.path.join(tmp, "out"), "apply": True,
-                 "allow_prod": True, "vault_root": "ftp://server/MUP"},
+                 "allow_prod": True, "vault_root": uri},
                 lambda message, tag=None: logs.append((message, tag)))
-        run.assert_not_called()
-        self.assertEqual(code, 2)
-        self.assertTrue(any("FTP" in message for message, _tag in logs), logs)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs.get("vault_root"), uri)
+        self.assertEqual(code, 0)
+        self.assertFalse(any(tag == "error" for _message, tag in logs), logs)
 
     def test_prod_db_env_scope_adds_and_restores(self):
         with patch.dict(os.environ, {"MUP_PROD_DBS": "MUPLocalDb"}, clear=False):

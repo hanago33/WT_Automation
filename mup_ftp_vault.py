@@ -1,23 +1,28 @@
 # encoding: utf-8
-"""MUP FTP Vault 适配层 —— 只读能力与诊断探针（纯 stdlib）。
+"""MUP FTP Vault 适配层 —— 读写原语与只读诊断探针（纯 stdlib）。
 
 定位
 ----
 内网 MUP 是「服务器库 + FTP vault」形态：SQL Server 的 ``Files`` 表只有元数据，
 真实字节在 ``ftp://newftpuser@10.102.96.50:21``（2026-11-23 起，原 ``.59`` 已废弃）。
 结果文件读取已由 ``mup_result_fetch`` 走宿主 ``MTDFileObject.Resolve``/``Save``
-完成，本模块**不替代**它；这里只提供纯 Python FTP 原语，供：
+完成，本模块**不替代**它；这里提供纯 Python FTP 原语，供：
 
 1. 只读诊断：确认某相对路径在 vault 上是否存在、字节数、mtime；
-2. 后续「主数据写 vault」波次的底层连接与拍平规则（**本波未实现任何写操作**）。
+2. 资源写者（weather/terrain/roughness）把主数据字节上传到 FTP vault：
+   ``upload`` / ``upload_file`` / ``verify_remote`` / ``delete``（Python API）。
 
-只读红线
---------
-本模块只发 ``TYPE I``（登录后立即切二进制传输类型；只设传输模式，不是写操作）
-与 ``SIZE`` / ``MDTM`` / ``NLST`` / ``RETR`` 四类只读命令。不提供
-``STOR``/``APPE``/``DELE``/``MKD``/``RMD``/``RNFR`` 等任何写命令，CLI 不暴露
-上传/删除/改名入口。连接只登录、设被动模式、设二进制传输类型，不执行站点级
-管理命令。
+只读 CLI、可写 API
+------------------
+``python mup_ftp_vault.py probe ...`` 仍是**只读探针**：CLI 不暴露上传/删除/改名
+入口，只发 ``TYPE I`` + ``SIZE``/``MDTM``/``NLST``/``RETR``。写命令只经
+``FtpVault.upload`` / ``upload_file`` / ``delete`` 这些 Python 方法暴露给资源写者
+（``mup_vault_write``），并由写者结合文件 journal 做撤销。连接只登录、设被动模式、
+设二进制传输类型，不执行站点级管理命令。
+
+上传后的校验口径：``SIZE`` 必须等于本地字节数；``verify_remote(deep=True)`` 再
+``RETR`` 回来算 MD5 对账（默认由 ``MUP_FTP_VERIFY=bytes`` 开启；默认只做 ``SIZE``，
+与内网 P0-3「SIZE + 可选字节校验」同口径）。删除前同样先对账，绝不盲删。
 
 > FileZilla Server 在 ASCII 传输模式下会拒绝 ``SIZE``（550
 > ``SIZE not allowed in ASCII mode``），而 probe/download 都先发 ``SIZE``；
@@ -79,12 +84,14 @@ URI 优先级（前者优先）：
 - vault 无目录，FTP 根由服务端账号 Home 决定，URI 不接受路径段；
 - 约 65.4 万文件：禁止对根做无界全量列举，``list_prefix`` 必须带显式前缀；
 - ``10.102.96.50`` 的 445/SMB 关闭，不能挂 UNC；``.59`` 的 vault 已废弃，不要参考；
-- 本波不实现 upload/delete；内部未留任何写接口。
+- 写 API 不改变拍平规则，也不做反向反解；删除前必须按记录字节对账。
 """
 from __future__ import annotations
 
 import argparse
 import ftplib
+import hashlib
+import io
 import json
 import os
 import re
@@ -108,6 +115,7 @@ __all__ = [
     "FtpVaultConfigError",
     "FtpVaultError",
     "FtpVaultNotFound",
+    "FtpVaultMismatch",
     "VaultTarget",
     "flat_rel",
     "parse_vault_uri",
@@ -156,6 +164,10 @@ class FtpVaultError(RuntimeError):
 
 class FtpVaultNotFound(FtpVaultError):
     """vault 上不存在该文件（SIZE/MDTM 返回 550）。"""
+
+
+class FtpVaultMismatch(FtpVaultError):
+    """远端字节数与期望不符（上传后 SIZE、下载后字节数、MD5 对账失败）。"""
 
 
 # ---------------------------------------------------------------------------
@@ -613,7 +625,7 @@ class FtpVault:
 
                 ftp.retrbinary("RETR " + flat, _write, blocksize=64 * 1024)
             if written != expected:
-                raise FtpVaultError(
+                raise FtpVaultMismatch(
                     "下载字节数不符：{}（期望 {}，实际 {}）".format(
                         flat, expected, written))
             os.replace(tmp_name, str(dest_path))
@@ -630,6 +642,140 @@ class FtpVault:
         except BaseException:
             _unlink_quiet(tmp_name)
             raise
+
+    # -- 写原语（资源写者专用；CLI 不暴露） ------------------------------
+    def download_bytes(self, rel):
+        """``RETR`` 到内存并校验字节数（只给回滚对账等小对象用）。"""
+        flat = flat_rel(rel)
+        expected = self._size_flat(flat)
+        ftp = self._open()
+        buffer = io.BytesIO()
+        try:
+            ftp.retrbinary("RETR " + flat, buffer.write, blocksize=64 * 1024)
+        except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+            if self._downgrade_encoding():
+                return self.download_bytes(rel)
+            raise FtpVaultError(
+                self._message("RETR 编码不兼容：{}".format(flat), exc))
+        except ftplib.all_errors as exc:
+            raise FtpVaultError(
+                self._message("RETR 失败：{}".format(flat), exc))
+        data = buffer.getvalue()
+        if len(data) != expected:
+            raise FtpVaultMismatch(
+                "下载字节数不符：{}（期望 {}，实际 {}）".format(
+                    flat, expected, len(data)))
+        return data
+
+    def upload(self, rel, payload):
+        """``STOR`` 内存字节；返回远端 SIZE（必须等于字节数，否则抛 mismatch）。"""
+        data = bytes(payload)
+        flat = flat_rel(rel)
+        ftp = self._open()
+        try:
+            ftp.storbinary("STOR " + flat, io.BytesIO(data), blocksize=64 * 1024)
+        except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+            if self._downgrade_encoding():
+                return self.upload(rel, data)
+            raise FtpVaultError(
+                self._message("STOR 编码不兼容：{}".format(flat), exc))
+        except ftplib.all_errors as exc:
+            raise FtpVaultError(
+                self._message("STOR 失败：{}".format(flat), exc))
+        size = self._size_flat(flat)
+        if size != len(data):
+            raise FtpVaultMismatch(
+                "上传后 SIZE 不符：{}（期望 {}，实际 {}）".format(
+                    flat, len(data), size))
+        return size
+
+    def upload_file(self, rel, source_path):
+        """``STOR`` 本地文件（大 tif 不进内存）；返回远端 SIZE。"""
+        source = Path(str(source_path))
+        if not source.is_file():
+            raise FtpVaultConfigError("上传源文件不存在：{}".format(source))
+        expected = source.stat().st_size
+        flat = flat_rel(rel)
+        while True:
+            ftp = self._open()
+            try:
+                with source.open("rb") as handle:
+                    ftp.storbinary("STOR " + flat, handle, blocksize=64 * 1024)
+            except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+                if self._downgrade_encoding():
+                    continue
+                raise FtpVaultError(
+                    self._message("STOR 编码不兼容：{}".format(flat), exc))
+            except ftplib.all_errors as exc:
+                raise FtpVaultError(
+                    self._message("STOR 失败：{}".format(flat), exc))
+            break
+        size = self._size_flat(flat)
+        if size != expected:
+            raise FtpVaultMismatch(
+                "上传后 SIZE 不符：{}（期望 {}，实际 {}）".format(
+                    flat, expected, size))
+        return size
+
+    def verify_remote(self, rel, expect_size=None, expect_md5_hex=None,
+                      deep=False):
+        """对远端做 SIZE（+ 可选字节 MD5）对账；不符抛 ``FtpVaultMismatch``。
+
+        ``deep=False`` 时只做 SIZE；``expect_md5_hex`` 会记 ``md5: skipped``，
+        不伪装成已校验。``deep=True`` 再 ``RETR`` 回内存算 MD5。
+        """
+        flat = flat_rel(rel)
+        actual = self._size_flat(flat)
+        note = {"rel": rel, "flat": flat, "size": actual,
+                "md5": None, "md5_checked": False}
+        if expect_size is not None:
+            expected = _check_expected_size(expect_size)
+            if actual != expected:
+                raise FtpVaultMismatch(
+                    "远端 SIZE 与期望不符：{}（期望 {}，实际 {}）".format(
+                        flat, expected, actual))
+        want_md5 = str(expect_md5_hex or "").strip().upper()
+        if want_md5:
+            if not deep:
+                note["md5"] = "skipped"
+            else:
+                digest = hashlib.md5(self.download_bytes(rel)).hexdigest().upper()
+                note["md5"] = digest
+                note["md5_checked"] = True
+                if digest != want_md5:
+                    raise FtpVaultMismatch(
+                        "远端 MD5 与期望不符：{}（期望 {}，实际 {}）".format(
+                            flat, want_md5, digest))
+        return note
+
+    def delete(self, rel):
+        """``DELE`` 后确认文件确实消失；返回 True=已删除，False=本来就不存在。
+
+        不做盲删：调用方（journal）负责先按记录的字节 digest 对账，再调这里。
+        """
+        flat = flat_rel(rel)
+        ftp = self._open()
+        try:
+            ftp.delete(flat)
+        except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+            if self._downgrade_encoding():
+                return self.delete(rel)
+            raise FtpVaultError(
+                self._message("DELE 编码不兼容：{}".format(flat), exc))
+        except ftplib.error_perm as exc:
+            if _error_code(exc) == "550":
+                return False
+            raise FtpVaultError(
+                self._message("DELE 失败：{}".format(flat), exc))
+        except ftplib.all_errors as exc:
+            raise FtpVaultError(
+                self._message("DELE 失败：{}".format(flat), exc))
+        try:
+            self._size_flat(flat)
+        except FtpVaultNotFound:
+            return True
+        raise FtpVaultError(
+            "DELE 之后 SIZE 仍成功（文件仍存在）：{}".format(flat))
 
     def list_prefix(self, prefix, limit=DEFAULT_LIST_LIMIT):
         """按显式前缀列名字（``NLST <prefix>*``），最多返回 ``limit`` 个。
