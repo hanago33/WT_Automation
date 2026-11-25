@@ -5390,7 +5390,7 @@ class LauncherApp:
         ).pack(fill=tk.X, pady=(4, 0))
         self.wizard_prod_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
-            step2, text="允许写入主库（危险：每次执行前须输入库名确认）",
+            step2, text="允许写入主库（危险：本会话首次须输入库名确认，同库不再重复）",
             variable=self.wizard_prod_var, command=self._wizard_db_text_changed,
             bg=theme["card"], fg=theme["danger"], selectcolor=theme["card"],
             activebackground=theme["card"], activeforeground=theme["danger"],
@@ -7966,6 +7966,9 @@ class LauncherApp:
             return
         # 目标库或主库开关一变，上次的主库确认立即作废（确认只对当次执行有效）。
         self._wizard_prod_confirmed_for = ""
+        # 本会话授权同理作废：换目标库或切换「允许写入主库」都要重新手输库名
+        # （授权只活在进程内存，见 _wizard_prod_session_grant_for）。
+        self._wizard_prod_session_grant = None
         try:
             self.wizard_db_status_var.set("尚未检查。")
             self.wizard_db_status_label.config(fg=self.theme["muted"])
@@ -8083,18 +8086,23 @@ class LauncherApp:
                 label, text, count, "⚠ 本次将写入主库。" if prod else ""),
         }
 
-    def _wizard_confirm_prod_write(self, db, detail=None):
+    def _wizard_confirm_prod_write(self, db, detail=None, note=None):
         """主库写入的逐次确认：必须原样输入库名。返回 True=确认执行。
 
         detail 只替换中间的业务说明（全链构建与资料库登记共用同一道门）。
+        note 是附加说明，只有全链构建传：它声明「本会话同库不再重复询问」；
+        资料库登记不复用会话授权，所以不传 note、仍逐次确认。
         """
         detail = detail or (
             "本次全链构建会直接写主库：新建的站点/元素/绘图/CFD/综合都进主库；"
             "链失败时自动回滚只撤本次运行写入的对象。")
+        head = "⚠ 目标库 {} 是 MUP 主库（生产库）。\n{}".format(db, detail)
+        extra = str(note or "").strip()
+        if extra:
+            head += "\n" + extra
         typed = simpledialog.askstring(
             "确认写入主库",
-            "⚠ 目标库 {} 是 MUP 主库（生产库）。\n{}\n\n"
-            "确认请输入库名 {}（取消=不执行）：".format(db, detail, db),
+            head + "\n\n确认请输入库名 {}（取消=不执行）：".format(db),
             parent=getattr(self, "root", None))
         if typed is None:
             return False
@@ -8104,6 +8112,41 @@ class LauncherApp:
                 "输入的库名与目标库不一致，已取消：没有写任何东西。")
             return False
         return True
+
+    _PROD_CONFIRM_SESSION_NOTE = (
+        "确认后本会话内对同一目标库不再重复询问；"
+        "改变目标库或切换「允许写入主库」会作废该确认。")
+
+    def _wizard_prod_session_grant_for(self, db):
+        """本进程会话内对同一目标库的主库写入授权；None=仍需逐次手输库名。
+
+        授权只活在进程内存（不写配置/注册表/文件），应用重启即失效；目标库或
+        「允许写入主库」开关一变，由 `_wizard_db_text_changed` 置空。
+        库名比较沿用主库判定的口径：去空白 + 小写。
+        """
+        grant = getattr(self, "_wizard_prod_session_grant", None)
+        if not isinstance(grant, dict):
+            return None
+        if str(grant.get("db") or "").strip().lower() != \
+                str(db or "").strip().lower():
+            return None
+        return grant
+
+    def _wizard_grant_prod_session(self, db):
+        """记下本会话对目标库的授权（时间戳只用于状态栏文案，不做过期判断）。"""
+        self._wizard_prod_session_grant = {
+            "db": str(db or "").strip().lower(),
+            "at": time.strftime("%H:%M"),
+        }
+        return self._wizard_prod_session_grant
+
+    def _wizard_prod_session_note(self, db):
+        """命中本会话授权时返回状态栏提示行；未授权返回空串（调用方不显示）。"""
+        grant = self._wizard_prod_session_grant_for(db)
+        if grant is None:
+            return ""
+        return "主库 {}：本会话已确认写入（{}），本次不再询问。".format(
+            db, str(grant.get("at") or "").strip() or "--:--")
 
     @classmethod
     def _register_vault_pairing_problem(cls, db, vault_root, work_dir=""):
@@ -8136,11 +8179,21 @@ class LauncherApp:
             if hasattr(self, "wizard_prod_var") else False
         prod_target = self._wizard_db_is_prod(db)
         # 主库 apply 前先做逐次确认（dry-run 不写库，只勾选开关即可）；确认早于任何
-        # SQL 探测，用户取消时连只读检查都不发生。
+        # SQL 探测，用户取消时连只读检查都不发生。本会话内对同一目标库只在第一次
+        # 要求手输库名：确认后授权留在进程内存，后续「开始全链构建」直接执行
+        # （换库/切换「允许写入主库」由 _wizard_db_text_changed 作废）。
+        skip_note = ""
         if prod_target and allow_prod and not bool(self.wizard_dry_run_var.get()):
-            if not self._wizard_confirm_prod_write(db):
-                self._wizard_set_status("已取消：没有写任何东西。", "muted")
-                return
+            if self._wizard_prod_session_grant_for(db) is None:
+                if not self._wizard_confirm_prod_write(
+                        db, note=self._PROD_CONFIRM_SESSION_NOTE):
+                    self._wizard_set_status("已取消：没有写任何东西。", "muted")
+                    return
+                self._wizard_grant_prod_session(db)
+            else:
+                # 跳过弹窗绝不静默：状态栏必须写明「为什么本次不再询问」。
+                skip_note = self._wizard_prod_session_note(db)
+                self._wizard_set_status(skip_note, "info")
             self._wizard_prod_confirmed_for = db
         if getattr(self, "_excel_chain_running", False):
             self._datalayer_dlg(
@@ -8151,7 +8204,12 @@ class LauncherApp:
         # SQL 检查放到后台：实例停着时一次检查可能等几十秒，不能冻住窗口
         self._wizard_preparing = True
         self._wizard_set_busy(True)
-        self._wizard_set_status("正在检查目标库 {}…".format(db), "info")
+        # 库检查可能持续几十秒：跳过弹窗的提示要跟着检查状态一起留在状态栏，
+        # 否则上面那行会被立刻覆盖，等于静默跳过。
+        check_status = "正在检查目标库 {}…".format(db)
+        if skip_note:
+            check_status += "\n" + skip_note
+        self._wizard_set_status(check_status, "info")
         self._wizard_set_progress_indeterminate(True)
 
         def _worker():
@@ -8355,8 +8413,14 @@ class LauncherApp:
             mode_text = "写入主库（危险）"
         else:
             mode_text = "写入副本库"
-        self._wizard_set_status(
-            "正在生成工作簿并{}：{}\n站点：{}".format(mode_text, db, site_name), "info")
+        launch_status = "正在生成工作簿并{}：{}\n站点：{}".format(
+            mode_text, db, site_name)
+        if params.get("allow_prod"):
+            # 本会话同库免重复确认要在整条链的运行状态里留痕（不是静默放行）。
+            grant_note = self._wizard_prod_session_note(db)
+            if grant_note:
+                launch_status += "\n" + grant_note
+        self._wizard_set_status(launch_status, "info")
         started = self._excel_chain_start(
             "全链构建", params,
             on_log=self._wizard_on_log,
