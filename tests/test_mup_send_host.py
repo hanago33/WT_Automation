@@ -374,6 +374,18 @@ class TestModes(unittest.TestCase):
                           insecure_tls=True)
         self.assertTrue(receipt["events"][0]["envSeen"]["MUP_SEND_INSECURE_TLS"])
 
+    def test_connection_profile_insecure_tls_env_is_effective(self):
+        # 连接配置（mup_profiles.apply_profile）把「跳过 TLS 校验」写成
+        # MUP_SEND_INSECURE_TLS=1；run_send 的显式参数默认 False 时也必须生效，
+        # 否则 GUI 开关在整条发送链上等于没勾（build_host_env 会 pop 掉继承值）。
+        receipt, _ = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_NOSUBMIT,
+                          env_extra={"FAKE_EXIT": "5",
+                                     "MUP_SEND_INSECURE_TLS": "1"})
+        stage = receipt["events"][0]
+        self.assertTrue(stage["envSeen"]["MUP_SEND_INSECURE_TLS"])
+        self.assertTrue(any("MUP_SEND_INSECURE_TLS" in w for w in receipt["warnings"]),
+                        receipt["warnings"])
+
 
 # ---------------------------------------------------------------------------
 # CFD 预检

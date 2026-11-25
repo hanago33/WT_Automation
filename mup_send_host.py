@@ -220,6 +220,12 @@ def _first_env(env, names):
     return ""
 
 
+def _env_flag(env, name):
+    """环境里的布尔开关（1/true/yes/on/是）；未设置/其它值 = False。"""
+    value = str((env or {}).get(name) or "").strip().lower()
+    return value in ("1", "true", "yes", "on", "是")
+
+
 def resolve_db_conn(db, env=None):
     """MUP_SEND_DB_CONN 的来源（固定优先级）：
 
@@ -1028,6 +1034,15 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
     # ---- 装配宿主环境 ----
     base_env = dict(os.environ)
     base_env.update(env_extra or {})
+    if not insecure_tls and _env_flag(base_env, "MUP_SEND_INSECURE_TLS"):
+        # 连接配置（mup_profiles.apply_profile）把「跳过 TLS 校验」写成
+        # MUP_SEND_INSECURE_TLS=1。显式参数 False 时按环境默认生效——否则 GUI
+        # 连接配置里的开关在整条发送链上等于没勾（2026-11-25 自查发现：
+        # build_host_env 在参数为 False 时会 pop 掉继承来的变量）。
+        insecure_tls = True
+        warnings.append(
+            "连接配置 MUP_SEND_INSECURE_TLS=1：本次发送跳过 TLS 证书校验"
+            "（仅限内网自签证书；证书已受信任时请关闭该开关）")
     try:
         db_conn, conn_secrets = resolve_db_conn(db, base_env)
         secrets.extend(conn_secrets)
