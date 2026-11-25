@@ -32,7 +32,8 @@ def _profile(**overrides):
             "connectionStringFile": "",
             "supported": True,
         },
-        "vault": {"kind": "ftp", "root": "", "uri": "ftp://u@10.0.0.59:21"},
+        "vault": {"kind": "ftp", "root": "", "uri": "ftp://u@10.0.0.59:21",
+                  "passwordFile": r"C:\secrets\ftp.txt"},
         "hpc": {"url": "https://10.0.0.64", "login": "Administrator",
                 "passwordFile": r"C:\secrets\hpc.txt", "template": "MTDJobs",
                 "version": "HPC_2019", "apiMode": "MICROSOFT", "insecureTls": False,
@@ -71,6 +72,8 @@ class TestFormValues(unittest.TestCase):
         self.assertEqual(patch["db"]["login"], "sa")
         self.assertEqual(patch["db"]["prodDbNames"], ["MUPLocalDb", "MUPDB"])
         self.assertEqual(patch["vault"]["uri"], "ftp://u@10.0.0.59:21")
+        self.assertEqual(values["vault_password_file"], r"C:\secrets\ftp.txt")
+        self.assertEqual(patch["vault"]["passwordFile"], r"C:\secrets\ftp.txt")
         self.assertEqual(patch["hpc"]["template"], "MTDJobs")
         text = json.dumps(patch, ensure_ascii=False)
         self.assertNotIn("SHOULD-NEVER-BE-READ", text)
@@ -114,6 +117,23 @@ class TestBuildPatchValidation(unittest.TestCase):
     def test_ftp_requires_uri(self):
         with self.assertRaises(ValueError):
             dlg.build_patch(self._values(vault_kind="ftp", vault_uri=""), _profile())
+
+    def test_ftp_with_login_requires_password_file(self):
+        """带登录名的 FTP 必须配口令文件（否则写通道拿空口令去连）。
+
+        回归（2026-11-25 内网）：对话框只收 DB/HPC 口令，FTP 口令无处可填，
+        地形上传时认证失败、写者裸崩。
+        """
+        with self.assertRaises(ValueError) as ctx:
+            dlg.build_patch(self._values(vault_password_file=""), _profile())
+        self.assertIn("口令文件", str(ctx.exception))
+        self.assertIn("FTP", str(ctx.exception))
+
+    def test_anonymous_ftp_does_not_require_password_file(self):
+        patch = dlg.build_patch(
+            self._values(vault_uri="ftp://10.0.0.59:21", vault_password_file=""),
+            _profile())
+        self.assertEqual(patch["vault"]["passwordFile"], "")
 
     def test_shared_requires_root(self):
         with self.assertRaises(ValueError):
@@ -212,6 +232,13 @@ class TestSecretPath(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\x"}):
             path = dlg.default_secret_path("hpc", "  ")
         self.assertTrue(Path(path).name.startswith("hpc_"))
+
+    def test_secret_kind_maps_fields_to_documented_prefixes(self):
+        """使用说明 §1.4 的口令文件名是 {sql|hpc|ftp}_<配置名>.txt。"""
+        self.assertEqual(dlg.secret_kind_for("db_password_file"), "sql")
+        self.assertEqual(dlg.secret_kind_for("hpc_password_file"), "hpc")
+        self.assertEqual(dlg.secret_kind_for("vault_password_file"), "ftp")
+        self.assertEqual(dlg.secret_kind_for("other_secret"), "other")
 
 
 if __name__ == "__main__":

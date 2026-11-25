@@ -308,6 +308,52 @@ class TestRegisterGuards(RegisterTestBase):
                                  vault_root=self.vault)
         self.assertEqual(out.code, r.ImportCode.DB_GUARD)
 
+    def test_run_register_allow_prod_bypasses_copy_whitelist(self):
+        """显式 --danger-write-prod 下，生产库不再被第二道副本白名单误拦。
+
+        回归（2026-11-25 内网）：DEFAULT_PROD_DBS 补 MUPDB 后，run_register 的
+        `if apply and not apply_ok(db)` 没有 is_prod_db 豁免 → 授权后仍被拒。
+        """
+        stub = mw.ImportResult(False, mw.ImportCode.INPUT, "stub-after-guard")
+        with mock.patch.object(r, "build_register_plan", return_value=stub):
+            out = r.run_register(self.spec(), "MUPDB", apply=True,
+                                 allow_prod=True, vault_root=self.vault)
+        self.assertEqual(out.code, mw.ImportCode.INPUT)
+        self.assertEqual(out.message, "stub-after-guard")
+
+    def test_run_adopt_allow_prod_bypasses_copy_whitelist(self):
+        """收养编排的同一道白名单缺口（run_adopt）。"""
+        stub = mw.ImportResult(False, mw.ImportCode.INPUT, "stub-after-guard")
+        with mock.patch.object(r, "build_adopt_plan", return_value=stub):
+            out = r.run_adopt(self.spec(), "MUPDB", apply=True,
+                              allow_prod=True, vault_root=self.vault)
+        self.assertEqual(out.code, mw.ImportCode.INPUT)
+        self.assertEqual(out.message, "stub-after-guard")
+
+    def test_register_plan_vault_check_failure_is_structured(self):
+        """FTP 存在性检查失败 → 结构化 DB_WRITE，不得裸抛 VaultError。
+
+        与 terrain apply_plan 同一处缺陷形状（2026-11-25 内网）。
+        """
+        class _BoomBackend:
+            kind = "ftp"
+
+            def exists(self, rel):
+                raise r.mvw.VaultWriteError("FTP 存在性检查失败：<连接被拒>")
+
+            def uri_for(self, rel):
+                return "ftp://user@host/" + str(rel)
+
+        plan = mock.Mock(copy_file=True, vault_rel_path="DATAFILES\\ROUGHNESS\\a.tif")
+        # backend 由调用方传入（own_backend=False），_BoomBackend 不提供 close，
+        # 若计划外误调关闭会直接报错。
+        res = r.apply_register_plan("MUPDB", plan, vault_backend=_BoomBackend(),
+                                    allow_prod=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, r.ImportCode.DB_WRITE)
+        self.assertIn("Vault 检查失败", res.message)
+        self.assertIn("连接被拒", res.message)
+
     def test_run_requires_explicit_vault_root(self):
         with patched_db():
             out = r.run_register(self.spec(), VERIFY_DB, apply=False, vault_root=None)

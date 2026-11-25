@@ -270,6 +270,9 @@ class TestApplyProfile:
         pw_file = tmp_path / "sql_pw.txt"
         mp.write_password_file(pw_file, "pw")
         sandbox["db"]["sqlPasswordFile"] = str(pw_file)
+        ftp_pw_file = tmp_path / "ftp_pw.txt"
+        mp.write_password_file(ftp_pw_file, "ftppw")
+        sandbox["vault"]["passwordFile"] = str(ftp_pw_file)
         env = {}
         result = mp.apply_profile(sandbox, env)
         assert env["MUP_LOCALDB_SERVER"] == r"WIN-D1CV4QF2COF\MUP"
@@ -279,6 +282,8 @@ class TestApplyProfile:
         assert env["MUP_SQL_USER"] == "sa"
         assert env["MUP_SQL_PASSWORD_FILE"] == str(pw_file)
         assert env["MUP_SEND_VAULT_URI"] == "ftp://ftpuser@10.0.0.59:21"
+        assert env["MUP_FTP_PW_FILE"] == str(ftp_pw_file)
+        assert "MUP_FTP_PW" not in env
         assert env["MUP_SEND_HPC_URL"] == "https://10.0.0.64"
         assert env["MUP_SEND_HPC_TEMPLATE"] == "MTDJobs"
         assert env["MUP_SEND_LOGIN"] == "admin"
@@ -290,10 +295,13 @@ class TestApplyProfile:
         config = _write_mup_config(tmp_path / "user.config")
         local = next(p for p in mp.effective_profiles(config_path=config)
                      if p["name"] == "MUP Local")
-        env = {"MUP_SQL_USER": "old", "MUP_SQL_PASSWORD_FILE": "old.txt"}
+        env = {"MUP_SQL_USER": "old", "MUP_SQL_PASSWORD_FILE": "old.txt",
+               "MUP_FTP_PW_FILE": "old_ftp.txt", "MUP_FTP_PW": "inline"}
         mp.apply_profile(local, env)
         assert "MUP_SQL_USER" not in env
         assert "MUP_SQL_PASSWORD_FILE" not in env
+        assert "MUP_FTP_PW_FILE" not in env
+        assert "MUP_FTP_PW" not in env
 
     def test_auth_pair_is_fail_closed_before_env_mutation(self, tmp_path, monkeypatch):
         _no_install(monkeypatch)

@@ -177,7 +177,12 @@ class FtpVaultBackend:
             kwargs["timeout"] = timeout
         if ftp_factory is not None:
             kwargs["ftp_factory"] = ftp_factory
-        self._client = mfv.FtpVault(self.target, password, **kwargs)
+        try:
+            self._client = mfv.FtpVault(self.target, password, **kwargs)
+        except mfv.FtpVaultConfigError as exc:
+            # FtpVaultConfigError 是 ValueError，不是本地 VaultError；不归一化会
+            # 绕过写者的 VaultConfigError 结构化失败面（2026-11-25 FTP 口令实测）。
+            raise VaultConfigError(str(exc)) from exc
         self._mfv = mfv
 
     # -- 身份与描述 ------------------------------------------------------
@@ -291,7 +296,12 @@ def build(value, *, env=None, require_dir=False, require_local=False,
                 "该操作需要本地 vault（文件已经/必须在本机）：当前给的是 FTP 地址 "
                 + text)
         import mup_ftp_vault as mfv
-        password = mfv.resolve_password(source)
+        try:
+            password = mfv.resolve_password(source)
+        except mfv.FtpVaultConfigError as exc:
+            # 口令文件缺失/为空属于配置错误：归一成 VaultConfigError，写者才能
+            # 按结构化失败返回（移动/删除/etc），而不是裸 ValueError 崩掉 CLI。
+            raise VaultConfigError(str(exc)) from exc
         return FtpVaultBackend(text, password, timeout=timeout,
                                ftp_factory=ftp_factory)
     kind_hint = str(source.get(KIND_ENV) or "").strip().lower()
@@ -384,28 +394,51 @@ def journaled_write_file(backend, rel, source_path, *, journal=None,
     return note
 
 
+def probe_exists(backend, rel) -> dict:
+    """存在性探测的结构化出口：``{"exists": bool|None, "error": str|None, "uri": str|None}``。
+
+    后端故障（FTP 连接/认证失败等）在这里折成 ``error``，不向上抛裸异常：写者
+    CLI 必须把它变成结构化 ImportResult；裸崩会让编排器只拿到空 stdout，manifest
+    里只剩「接口退出码 1：」（2026-11-25 内网 terrain FTP 实测）。
+    """
+    try:
+        uri = backend.uri_for(rel)
+    except (VaultError, OSError):
+        uri = None
+    try:
+        exists = bool(backend.exists(rel))
+    except (VaultError, OSError) as exc:
+        return {"exists": None, "error": str(exc) or type(exc).__name__, "uri": uri}
+    return {"exists": exists, "error": None, "uri": uri}
+
+
 def probe_file(backend, rel, source_path) -> dict:
     """只读探测「目标相对路径是否已有文件」——运行前预检的唯一口径。
 
     不读文件内容（FTP 只发 SIZE），只回报结构化事实，由调用方决定
     fail / skip / replace。``size_matches`` 为 None 表示拿不到目标大小
-    （存在但读不到），此时不能据此接受「跳过上传」。
+    （存在但读不到），此时不能据此接受「跳过上传」。后端故障写进 ``error``，
+    不抛裸异常（预检与写者都要能结构化收口）。
     """
     source = Path(str(source_path))
     try:
         source_size = int(source.stat().st_size)
     except OSError as exc:
         raise VaultWriteError(f"待写入文件不可读: {source}: {exc}") from exc
-    note = {"rel": str(rel), "uri": backend.uri_for(rel), "kind": backend.kind,
-            "exists": bool(backend.exists(rel)), "size": None,
+    probed = probe_exists(backend, rel)
+    note = {"rel": str(rel), "uri": probed["uri"] or str(rel),
+            "kind": backend.kind, "exists": bool(probed["exists"]), "size": None,
             "source_size": source_size, "size_matches": None}
+    if probed["error"] is not None:
+        note["error"] = probed["error"]
+        return note
     if not note["exists"]:
         return note
     try:
         verified = backend.verify(rel, deep=False)
         raw = verified.get("size")
         note["size"] = int(raw) if raw is not None else None
-    except VaultVerifyError as exc:
+    except (VaultError, OSError) as exc:
         note["error"] = str(exc)
     if note["size"] is not None:
         note["size_matches"] = note["size"] == source_size
@@ -429,5 +462,6 @@ __all__ = [
     "build",
     "journaled_write",
     "journaled_write_file",
+    "probe_exists",
     "probe_file",
 ]

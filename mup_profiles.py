@@ -755,13 +755,14 @@ def apply_profile(profile: str | dict[str, Any] | None = None, env: dict[str, st
     else:
         env.pop("MUP_VAULT_KIND", None)
     # FTP 写后端的口令变量归 mup_ftp_vault 所有（内联 / _FILE 两种）；配置里的
-    # passwordFile 桥接成 _FILE，切走 FTP 时清掉文件指向。
+    # passwordFile 桥接成 _FILE，切走 FTP 时清掉文件指向与内联口令（不残留旧口令）。
     ftp_pw_file = str(vault.get("passwordFile") or "").strip()
     if kind == "ftp" and ftp_pw_file:
         _set(env, "MUP_FTP_PW_FILE", ftp_pw_file)
         env.pop("MUP_FTP_PW", None)
     else:
         env.pop("MUP_FTP_PW_FILE", None)
+        env.pop("MUP_FTP_PW", None)
 
     hpc = profile.get("hpc") or {}
     _set(env, "MUP_SEND_HPC_URL", hpc.get("url") or "")
@@ -896,6 +897,7 @@ def redacted_profile(profile: dict[str, Any]) -> dict[str, Any]:
             "kind": (profile.get("vault") or {}).get("kind") or "",
             "root": (profile.get("vault") or {}).get("root") or "",
             "uri": (profile.get("vault") or {}).get("uri") or "",
+            "passwordFile": (profile.get("vault") or {}).get("passwordFile") or "",
         },
         "hpc": {
             "url": (profile.get("hpc") or {}).get("url") or "",
@@ -931,6 +933,10 @@ def _check_vault(vault: dict[str, Any]) -> dict[str, Any]:
         parsed = urlparse(uri)
         if not parsed.hostname:
             return {"name": "vault", "ok": False, "detail": "FTP 地址无法解析：{}".format(uri)}
+        if parsed.username and not str(vault.get("passwordFile") or "").strip():
+            # 口令只从 MUP_FTP_PW / MUP_FTP_PW_FILE 取；缺文件时写通道必然认证失败。
+            return {"name": "vault", "ok": False,
+                    "detail": "FTP 地址带登录名但未配置口令文件（写通道无法认证）"}
         try:
             with socket.create_connection((parsed.hostname, parsed.port or 21), timeout=3.0):
                 pass

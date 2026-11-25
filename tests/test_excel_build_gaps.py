@@ -1630,6 +1630,22 @@ class TestVaultPreflight(unittest.TestCase):
             blocking, _warnings = eb._evaluate_vault_preflight(report, "fail")
             self.assertEqual(blocking, [])
 
+    def test_probe_failure_blocks_even_when_checked_false(self):
+        """探测没得出行论也必须停链：checked=False 不是「无需检查」。
+
+        回归（2026-11-25 内网）：FTP 预检失败被 `target.get("checked", True)` 当
+        不适用放过，链照常走到 terrain 步，写者随后在同一个 FTP 上裸崩。
+        """
+        report = {
+            "checked": True, "requires_vault": True,
+            "targets": [{"kind": "terrain", "title": "dem", "checked": False,
+                         "exists": False,
+                         "error": "FTP 存在性检查失败：<连接被拒>"}],
+        }
+        blocking, warnings_out = eb._evaluate_vault_preflight(report, "fail")
+        self.assertEqual(warnings_out, [])
+        self.assertTrue(any("探测失败" in e and "连接被拒" in e for e in blocking))
+
 
 class TestTurbinePreflight(unittest.TestCase):
     """W18-3：机型同名纳入运行前预检（与 vault 同名同一个「写前停链」闸）。"""

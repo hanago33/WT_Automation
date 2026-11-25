@@ -24,6 +24,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 try:
     import wt_theme
@@ -138,6 +139,7 @@ def form_values(profile: dict[str, Any] | None) -> dict[str, Any]:
         "vault_kind": str(vault.get("kind") or ""),
         "vault_root": str(vault.get("root") or ""),
         "vault_uri": str(vault.get("uri") or ""),
+        "vault_password_file": str(vault.get("passwordFile") or ""),
         "hpc_url": str(hpc.get("url") or ""),
         "hpc_login": str(hpc.get("login") or ""),
         "hpc_password_file": str(hpc.get("passwordFile") or ""),
@@ -210,6 +212,17 @@ def build_patch(values: dict[str, Any], base_profile: dict[str, Any] | None = No
     vault_uri = str(values.get("vault_uri") or "").strip()
     if vault_kind == "ftp" and not vault_uri:
         raise ValueError("Vault 类型为 FTP 时必须填 FTP 地址。")
+    vault_password_file = _clean_path(values.get("vault_password_file"))
+    if vault_kind == "ftp" and vault_uri:
+        # 带登录名的 FTP 必须配口令文件：此前对话框只收 DB/HPC 口令，FTP 写通道
+        # 拿空口令去连，写者直接认证失败（2026-11-25 内网地形步实测）。
+        try:
+            ftp_user = urlsplit(vault_uri).username or ""
+        except ValueError:
+            ftp_user = ""
+        if ftp_user and not vault_password_file:
+            raise ValueError(
+                "FTP 地址带登录名时必须指定口令文件（口令不写进配置）。")
     if vault_kind == "shared" and not vault_root:
         raise ValueError("Vault 类型为共享目录时必须填 UNC 路径。")
 
@@ -235,6 +248,7 @@ def build_patch(values: dict[str, Any], base_profile: dict[str, Any] | None = No
             "kind": vault_kind,
             "root": vault_root,
             "uri": vault_uri,
+            "passwordFile": vault_password_file,
         },
         "hpc": {
             "url": hpc_url,
@@ -290,6 +304,22 @@ def default_secret_path(kind: str, profile_name: str) -> str:
     slug = slug or "profile"
     kind = re.sub(r"[^0-9A-Za-z_-]+", "_", str(kind or "secret")).strip("_") or "secret"
     return str(Path(base) / "WT_Automation" / "secrets" / "{}_{}.txt".format(kind, slug))
+
+
+# 口令字段 → 默认文件名前缀（与使用说明 §1.4 的 {sql|hpc|ftp} 一致）。
+# DB 字段名以 db_ 开头但通道是 SQL；Vault 口令实际就是 FTP 口令。
+_SECRET_KIND = {
+    "db_password_file": "sql",
+    "vault_password_file": "ftp",
+    "hpc_password_file": "hpc",
+}
+
+
+def secret_kind_for(field_key: str) -> str:
+    """把表单口令字段映射成默认口令文件前缀（未知字段退回首段）。"""
+    if field_key in _SECRET_KIND:
+        return _SECRET_KIND[field_key]
+    return str(field_key or "").split("_")[0] or "secret"
 
 
 class MupProfileDialog(tk.Toplevel):
@@ -412,6 +442,13 @@ class MupProfileDialog(tk.Toplevel):
         self._entry(vault_box, "类型", "vault_kind", row=0, width=16)
         self._entry(vault_box, "根目录（local/shared）", "vault_root", row=0, col=2, width=40)
         self._entry(vault_box, "FTP 地址（ftp）", "vault_uri", row=1, width=40)
+        self._entry(vault_box, "FTP 口令文件", "vault_password_file", row=2, width=40)
+        tk.Button(vault_box, text="浏览…",
+                  command=lambda: self._browse_file("vault_password_file")).grid(
+            row=2, column=2, sticky="w")
+        tk.Button(vault_box, text="写入口令…",
+                  command=lambda: self._prompt_password("vault_password_file")).grid(
+            row=2, column=3, sticky="w", padx=(4, 0))
 
         hpc_box = tk.LabelFrame(right, text=" 集群 HPC ", padx=8, pady=6)
         hpc_box.pack(fill=tk.X, pady=(0, 6))
@@ -542,7 +579,7 @@ class MupProfileDialog(tk.Toplevel):
     def _browse_file(self, key: str):
         current = str(self.vars[key].get() or "").strip()
         initial = os.path.dirname(current) if current else os.path.dirname(
-            default_secret_path(key.split("_")[0], self.name_var.get()))
+            default_secret_path(secret_kind_for(key), self.name_var.get()))
         path = filedialog.askopenfilename(parent=self, title="选择口令文件",
                                           initialdir=initial)
         if path:
@@ -551,7 +588,7 @@ class MupProfileDialog(tk.Toplevel):
     def _prompt_password(self, key: str):
         """口令只在内存里传给写文件函数，不落日志、不写配置。"""
         suggested = str(self.vars[key].get() or "").strip() or default_secret_path(
-            key.split("_")[0], self.name_var.get())
+            secret_kind_for(key), self.name_var.get())
         target = filedialog.asksaveasfilename(
             parent=self, title="口令保存到文件", initialfile=os.path.basename(suggested),
             initialdir=os.path.dirname(suggested) or None,

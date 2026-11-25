@@ -26,6 +26,7 @@ from __future__ import annotations
 import inspect
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -75,6 +76,52 @@ class TestChildProcessEncoding(unittest.TestCase):
         mojibake = gbk.decode("utf-8", errors="replace")
         self.assertNotEqual(mojibake, "站点不存在: Night")
         self.assertNotIn("不存在", mojibake)
+
+
+class TestBareCrashDiagnostics(unittest.TestCase):
+    """接口裸崩（没有 JSON 出口）时，manifest 的 message 不能是空的。
+
+    回归（2026-11-25 内网）：terrain 进程因未捕获的 VaultError 带 traceback 退出，
+    stdout 为空、stderr 有 traceback；`_run_interface` 只从 stdout 取 message，
+    manifest 里只剩「接口退出码 1：」，用户无法自诊断。
+    """
+
+    @staticmethod
+    def _completed(returncode, stdout=b"", stderr=b""):
+        return mock.Mock(stdout=stdout, stderr=stderr, returncode=returncode)
+
+    def test_stderr_last_line_becomes_message_when_stdout_empty(self):
+        traceback = (
+            b"Traceback (most recent call last):\n"
+            b'  File "mup_terrain_import.py", line 1, in <module>\n'
+            b"mup_vault_write.VaultWriteError: FTP exists check failed: refused\n")
+        fake = mock.Mock(return_value=self._completed(1, b"", traceback))
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(eb.subprocess, "run", fake):
+            out = eb._run_interface("mup_terrain_import.py", [], Path(tmp))
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["exit_code"], 1)
+        self.assertEqual(out["message"],
+                         "mup_vault_write.VaultWriteError: FTP exists check failed: refused")
+        self.assertIn("VaultWriteError", out["stderr"])
+
+    def test_json_message_wins_over_stderr_noise(self):
+        stdout = '{"ok": false, "message": "写库失败: X"}'.encode("utf-8")
+        fake = mock.Mock(return_value=self._completed(2, stdout, b"warning: noise\n"))
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(eb.subprocess, "run", fake):
+            out = eb._run_interface("mup_site_import.py", [], Path(tmp))
+        self.assertEqual(out["message"], "写库失败: X")
+
+    def test_success_path_never_uses_stderr_as_message(self):
+        """returncode=0 时 stderr 只是告警噪声，不得冒充失败原因。"""
+        stdout = '{"ok": true, "message": "写入并校验通过"}'.encode("utf-8")
+        fake = mock.Mock(return_value=self._completed(0, stdout, b"warning: noise\n"))
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(eb.subprocess, "run", fake):
+            out = eb._run_interface("mup_site_import.py", [], Path(tmp))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["message"], "写入并校验通过")
 
 
 class TestDependencyShapedSurvivesEncoding(unittest.TestCase):

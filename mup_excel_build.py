@@ -2840,9 +2840,21 @@ def _no_window_flag() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def _stderr_summary(stderr_text: str, limit: int = 400) -> str:
+    """子进程裸崩（没有 JSON 出口）时，用 stderr 末尾当失败原因。
+
+    traceback 的最后一行是异常类型与消息，正是排障要的那句；stderr 为空时返回空串。
+    """
+    lines = [line.strip() for line in str(stderr_text or "").splitlines()
+             if line.strip()]
+    if not lines:
+        return ""
+    return lines[-1][-limit:]
+
+
 def _run_interface(script: str, argv: list[str], work_dir: Path,
                    runner: Optional[Callable] = None) -> dict:
-    """调一个接口 CLI（--json 出口），返回 {exit_code, ok, message, issues, raw}。
+    """调一个接口 CLI（--json 出口），返回 {exit_code, ok, message, issues, stderr}。
 
     runner 可注入（测试用）；生产实现 = subprocess + sys.executable，cwd 固定脚本
     目录（接口模块按同目录 import 兄弟模块）。
@@ -2862,6 +2874,7 @@ def _run_interface(script: str, argv: list[str], work_dir: Path,
         command, capture_output=True, cwd=str(BASE_DIR), timeout=1800, check=False,
         env=child_env, creationflags=_no_window_flag())
     stdout = completed.stdout.decode("utf-8", errors="replace")
+    stderr_text = completed.stderr.decode("utf-8", errors="replace")
     parsed: dict[str, Any] = {}
     try:
         parsed = json.loads(stdout)
@@ -2873,12 +2886,17 @@ def _run_interface(script: str, argv: list[str], work_dir: Path,
             except ValueError:
                 parsed = {}
     ok = bool(parsed.get("ok")) and completed.returncode == 0
+    message = parsed.get("message") or stdout.strip()[-400:]
+    if not str(message or "").strip() and completed.returncode != 0:
+        # 裸崩：没有 JSON 出口时至少把 stderr 最后一行带出来，否则 manifest 里
+        # 只剩「接口退出码 1：」，用户无法自诊断（2026-11-25 内网 terrain 实测）。
+        message = _stderr_summary(stderr_text)
     return {"exit_code": completed.returncode, "ok": ok,
-            "message": parsed.get("message") or stdout.strip()[-400:],
+            "message": message,
             "code": parsed.get("code", ""),
             "issues": parsed.get("issues") or [],
             "data": parsed.get("data") or {},
-            "stderr": completed.stderr.decode("utf-8", errors="replace")[-2000:]}
+            "stderr": stderr_text[-2000:]}
 
 
 def _verify_entry_payload(result: dict) -> dict:
@@ -4359,7 +4377,10 @@ def _evaluate_vault_preflight(report: dict, policy: str) -> tuple[list[str], lis
                 "请先清理库内旧记录或改用其它名称".format(label, message))
         for message in target.get("db_check_error") or []:
             blocking.append("{}：库内冲突检查失败（{}）".format(label, message))
-        if target.get("error") and target.get("checked", True):
+        if target.get("error"):
+            # 探测失败必须停链：checked=False 不代表「无需检查」，只代表没得出结论；
+            # 放过它等于让写者拿着没验证过的 FTP/vault 假设去写（2026-11-25 内网
+            # terrain 步裸崩的间接成因之一）。不适用对象用 reason 字段，不会命中这里。
             blocking.append("{}：探测失败（{}）".format(label, target["error"]))
         if target.get("exists"):
             uri = target.get("uri") or target.get("rel") or ""
@@ -5386,6 +5407,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                              "code": result["code"]}
                     if result.get("issues"):
                         entry["issues"] = result["issues"]
+                    if not result["ok"] and str(result.get("stderr") or "").strip():
+                        # 接口裸崩（无 JSON 出口）时 message 只有 stderr 末行；
+                        # 完整尾部留进 manifest，排障不靠回忆控制台。
+                        entry["stderr_tail"] = str(result["stderr"])[-800:]
                     # 写后校验是“写成功但落库形状不对”的唯一证据：成功的 verify 明细
                     # 与失败的 checks 都进 manifest，避免只剩一句“校验未通过”。
                     entry.update(_verify_entry_payload(result))

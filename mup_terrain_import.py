@@ -2401,7 +2401,16 @@ def apply_plan(db: str, plan: WritePlan, vault_root=None,
                     "FTP vault 的文件不走收养")
             return _apply_adopt_plan(db, plan, backend)
         skip_upload = False
-        if backend.exists(plan.vault_rel_path):
+        # 第一处 FTP/vault 交互：连接/认证失败必须结构化收口。裸 VaultError 逃出
+        # 这个 try（只有 finally）会让进程带 traceback 退出，编排器只看到空 stdout。
+        probed = mvw.probe_exists(backend, plan.vault_rel_path)
+        if probed["error"] is not None:
+            return mw.ImportResult(
+                False, mw.ImportCode.DB_WRITE,
+                "Vault 检查失败（{}）：{}".format(
+                    probed["uri"] or plan.vault_rel_path, probed["error"]),
+                data={"vault": {"kind": backend.kind, "error": probed["error"]}})
+        if probed["exists"]:
             if on_existing == "fail":
                 return mw.ImportResult(
                     False, mw.ImportCode.CONFLICT,
@@ -2589,7 +2598,7 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
-    if apply and not apply_ok(db):
+    if apply and not mw.is_prod_db(db) and not apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"目标库不在允许列表: {db}")
 
     issues = spec.validate()

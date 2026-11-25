@@ -156,6 +156,32 @@ class TestStepTerminalEvents(unittest.TestCase):
         self.assertEqual([step["sheet"] for step in rec.steps],
                          [step["sheet"] for step in report["steps"]])
 
+    def test_failed_call_keeps_stderr_tail_in_manifest(self):
+        """接口裸崩时，manifest 的调用条目必须保留 stderr 尾部（可自诊断）。
+
+        回归（2026-11-25 内网）：terrain 子进程 traceback 只进了 stderr，manifest
+        里没有任何痕迹，用户只看到「接口退出码 1：」。
+        """
+        def runner(script, command, work_dir):
+            return {"exit_code": 1, "ok": False,
+                    "message": "VaultWriteError: FTP exists check failed",
+                    "code": "", "issues": [], "data": {},
+                    "stderr": "Traceback (most recent call last):\n"
+                              "VaultWriteError: FTP exists check failed\n"}
+
+        path = _write_book({"project": [SAMPLE_PROJECT]})
+        report = eb.run_chain(
+            path, "MUPLocalDb_x_verify", apply=True,
+            out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
+            runner=runner, sql_runner=_ok_sql)
+        self.assertFalse(report["ok"])
+        step = report["steps"][0]
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("VaultWriteError", step["reason"])
+        entry = step["calls"][0]
+        self.assertIn("VaultWriteError", entry["stderr_tail"])
+        json.dumps(entry)  # manifest 的调用条目必须可 JSON 序列化
+
     def test_callback_payload_is_json_serializable_copy(self):
         seen = []
 

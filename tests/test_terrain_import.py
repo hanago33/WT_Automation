@@ -242,6 +242,68 @@ class TestTerrainImportUnit(unittest.TestCase):
             res2 = t.run(spec, p, "MUPLocalDb_not_whitelisted", apply=True)
             self.assertEqual(res2.code, t.ImportCode.DB_GUARD)
 
+    def test_run_allow_prod_bypasses_copy_whitelist(self):
+        """显式 --danger-write-prod 下，生产库不再被第二道副本白名单误拦。
+
+        回归（2026-11-25 内网）：`DEFAULT_PROD_DBS` 补上 MUPDB 后，`run()` 的第二道
+        `if apply and not apply_ok(db)` 没有 is_prod_db 豁免 → 授权后仍报
+        「目标库不在允许列表」。这里用 stub 解析器证明流程已越过两道守卫。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "a.tif", width=4, height=4)
+            spec = t.TerrainSpec(terrain_name="A")
+            stub = t.mw.ImportResult(False, t.ImportCode.INPUT, "stub-after-guard")
+            with mock.patch.object(t, "parse_geotiff", return_value=stub):
+                res = t.run(spec, p, "MUPDB", apply=True, allow_prod=True)
+            self.assertEqual(res.code, t.ImportCode.INPUT)
+            self.assertEqual(res.message, "stub-after-guard")
+
+    def test_apply_plan_vault_check_failure_is_structured(self):
+        """FTP 连接/认证失败不得以裸 traceback 退出（CLI 裸崩 → 编排器空 message）。
+
+        回归（2026-11-25 内网）：apply_plan 第一处 `backend.exists()` 抛出的 VaultError
+        不被任何 except 捕获，进程退出码 1 且 stdout 为空，manifest 只剩「接口退出码 1：」。
+        """
+        class _BoomBackend:
+            kind = "ftp"
+
+            def exists(self, rel):
+                raise t.mvw.VaultWriteError("FTP 存在性检查失败：<连接/认证被拒>")
+
+            def uri_for(self, rel):
+                return "ftp://user@host/" + str(rel)
+
+            def close(self):
+                raise AssertionError("外部传入的 backend 不由 apply_plan 关闭")
+
+        plan = mock.Mock(adopt=False, vault_rel_path="DATAFILES\\OROGRAPHY\\a.tif")
+        res = t.apply_plan("MUPDB", plan, vault_backend=_BoomBackend(),
+                           allow_prod=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.DB_WRITE)
+        self.assertIn("Vault 检查失败", res.message)
+        self.assertIn("连接/认证被拒", res.message)
+        self.assertEqual(res.data["vault"]["kind"], "ftp")
+
+    def test_apply_plan_missing_ftp_password_file_is_guard(self):
+        """内网真因：连接配置没给 FTP 口令 → 口令文件缺失必须结构化拒绝。
+
+        回归（2026-11-25 内网）：只配了数据库/HPC 口令时，`mvw.build` 里
+        `resolve_password` 抛的是 FtpVaultConfigError（ValueError 子类），
+        apply_plan 只捕 VaultConfigError → 裸崩空 stdout。归一化后这里必须是
+        可读的 DB_GUARD，并且点名 MUP_FTP_PW_FILE。
+        """
+        plan = mock.Mock(adopt=False, vault_rel_path="DATAFILES\\OROGRAPHY\\a.tif")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"MUP_FTP_PW": "", "MUP_VAULT_KIND": "",
+                   "MUP_FTP_PW_FILE": os.path.join(tmp, "missing.txt")}
+            with mock.patch.dict(os.environ, env):
+                res = t.apply_plan("MUPDB", plan, vault_root="ftp://user@host:21",
+                                   allow_prod=True)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+        self.assertIn("MUP_FTP_PW_FILE", res.message)
+
     def test_official_wkt_loader(self):
         """P2 修复：官方 WKT 内嵌为常量（权威回退），本地文件优先且与常量逐字符一致。"""
         self.assertEqual(len(t.OFFICIAL_WKT_4531), 725)

@@ -691,6 +691,30 @@ class TestVaultProbeFile(unittest.TestCase):
             with self.assertRaises(mvw.VaultWriteError):
                 mvw.probe_file(backend, "x.tif", Path(tmp) / "nope.tif")
 
+    def test_backend_failure_is_reported_not_raised(self):
+        """后端连接/认证失败 → note["error"]，预检与写者都能结构化收口。
+
+        回归（2026-11-25 内网）：probe_file 里裸调 backend.exists()，FTP 故障直接
+        抛给调用方；terrain/roughness 编排层没有 except，CLI 带 traceback 退出，
+        编排器只拿到空 message。
+        """
+        class _Boom:
+            kind = "ftp"
+
+            def uri_for(self, rel):
+                return "ftp://user@host/" + str(rel)
+
+            def exists(self, rel):
+                raise mvw.VaultWriteError("FTP 存在性检查失败：<连接被拒>")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "dem.tif"
+            src.write_bytes(b"ABCD")
+            note = mvw.probe_file(_Boom(), "DATAFILES\\OROGRAPHY\\dem.tif", src)
+        self.assertFalse(note["exists"])
+        self.assertIn("连接被拒", note["error"])
+        self.assertIsNone(note["size_matches"])
+
 
 class TestVaultExportJournal(unittest.TestCase):
     """export 五件套：copy2 前记录（新建 → 删除；覆盖 → 还原）。"""

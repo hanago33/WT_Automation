@@ -63,6 +63,26 @@ class BuildTest(unittest.TestCase):
             self.assertEqual(backend.local_path(REL), Path(tmp) / REL)
             self.assertEqual(vw.build(backend, env={}), backend)
 
+    def test_missing_ftp_password_file_is_vault_config_error(self):
+        """口令文件配置了却不存在 → VaultConfigError（结构化失败），不是裸 ValueError。
+
+        回归（2026-11-25 内网）：`resolve_password` 抛的是 FtpVaultConfigError
+        （ValueError 子类），写者只捕 mvw.VaultConfigError → CLI 裸崩空 stdout。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"MUP_FTP_PW_FILE": os.path.join(tmp, "nope.txt")}
+            with self.assertRaises(vw.VaultConfigError) as ctx:
+                vw.build(URI, env=env)
+            self.assertIn("MUP_FTP_PW_FILE", str(ctx.exception))
+
+    def test_empty_ftp_password_file_is_vault_config_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "empty.txt"
+            empty.write_text("\n", encoding="utf-8")
+            with self.assertRaises(vw.VaultConfigError) as ctx:
+                vw.build(URI, env={"MUP_FTP_PW_FILE": str(empty)})
+            self.assertIn("首行为空", str(ctx.exception))
+
 
 class FtpJournaledWriteTest(unittest.TestCase):
     def _setup(self, factory):
