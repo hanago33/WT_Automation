@@ -683,6 +683,9 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         configs = {row["name"]: row["elements"] for row in rows["config"]}
         self.assertEqual(set(configs), {"Nomapping", "Mapping"})
         self.assertEqual(configs["Nomapping"], "M1,M2,JWD1,JWD2")
+        # 两张配置的点元素必须相同：区别只在 Mapping 由 mapping 步追加绘图元素。
+        # 生产库实测（3fda28d9 case）：Nomapping=2 塔+3 机；Mapping=2 塔+3 机+1 绘图。
+        self.assertEqual(configs["Mapping"], configs["Nomapping"])
         self.assertEqual(rows["mapping"][0]["label"], "Mapping(1)")
         self.assertEqual(rows["mapping"][0]["config-name"], "Mapping")
         seed, clone4, clone10, mapping = rows["synthesis"]
