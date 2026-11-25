@@ -23,21 +23,20 @@ TYPE_ROWS = [
     ["type-1", "WT6250D220-Test", "WT6250D220", "样例", "power-1", "thrust-1", "220.0", "6.25"],
     ["type-2", "WT5000D180", "WT5000D180", "", "power-2", "thrust-2", "180", "5"],
 ]
-VERSION_ROWS = {
-    "type-1": [["Cp0.429", "v-1"]],
+VERSION_ROWS = [
+    ["type-1", "Cp0.429", "v-1", "0"],
     # type-2：版本行有两条，但曲线侧只有 v2 有行（Cp0.409 是伪版本）
-    "type-2": [["A.4-Cp0.409", "v-2"], ["A.4-Cp0.500", "v-3"]],
-}
-COUNT_ROWS = [
-    ["power-1", _hex("Cp0.429"), "35"],
-    ["thrust-1", _hex("Cp0.429"), "35"],
-    ["power-2", _hex("A.4-Cp0.500"), "2"],
-    ["thrust-2", _hex("A.4-Cp0.500"), "2"],
+    ["type-2", "A.4-Cp0.409", "v-2", "0"],
+    ["type-2", "A.4-Cp0.500", "v-3", "0"],
 ]
-DENSITY_ROWS = [
-    ["power-1", _hex("Cp0.429"), "1.225000"],
-    ["power-2", _hex("A.4-Cp0.500"), "1.225000"],
-    ["power-2", _hex("A.4-Cp0.500"), "1.100000"],
+# 批量曲线事实：集合 / Version(hex) / 该密度行数 / 密度（一条 GROUP BY 的产物）
+CURVE_ROWS = [
+    ["power-1", _hex("Cp0.429"), "35", "1.225000"],
+    ["thrust-1", _hex("Cp0.429"), "35", "1.225000"],
+    ["power-2", _hex("A.4-Cp0.500"), "1", "1.100000"],
+    ["power-2", _hex("A.4-Cp0.500"), "1", "1.225000"],
+    ["thrust-2", _hex("A.4-Cp0.500"), "1", "1.100000"],
+    ["thrust-2", _hex("A.4-Cp0.500"), "1", "1.225000"],
 ]
 
 
@@ -46,18 +45,11 @@ def _fake_rows(db, sql):
     s = " ".join(sql.split())
     if s.startswith("SELECT t.Id, "):
         return TYPE_ROWS
-    if s.startswith("SELECT Name, Id FROM dbo.WTTypeVersion"):
-        ident = s.split("WTType_Id=N'")[1].split("'")[0]
-        return VERSION_ROWS.get(ident, [])
+    if s.startswith("SELECT WTType_Id, Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion"):
+        return VERSION_ROWS
     if s.startswith("SELECT WTTypeCurveCollection_Id,"):
         wanted = set(re.findall(r"N'([^']*)'", s.split(" IN (")[1].split(") GROUP")[0]))
-        if "COUNT(*)" in s:
-            source = COUNT_ROWS
-        elif "AirDensity" in s:
-            source = DENSITY_ROWS
-        else:
-            raise AssertionError("未知 SQL: " + s[:160])
-        return [row for row in source if row[0] in wanted]
+        return [row for row in CURVE_ROWS if row[0] in wanted]
     raise AssertionError("未知 SQL: " + s[:160])
 
 
@@ -119,7 +111,7 @@ class TestTurbineLibraryScan(unittest.TestCase):
         self.assertIn("无法读取", result.message)
         self.assertEqual(result.exit_code(), 4)
 
-    def test_curve_fact_failure_names_the_type(self):
+    def test_curve_fact_failure_is_db_guard_with_partial_entries(self):
         def rows(db, sql):
             if sql.strip().startswith("SELECT WTTypeCurveCollection_Id,"):
                 raise RuntimeError("boom")
@@ -129,7 +121,46 @@ class TestTurbineLibraryScan(unittest.TestCase):
             result = lib.scan("MUPLocalDb")
         self.assertFalse(result.ok)
         self.assertEqual(result.code, lib.turbine_io.ImportCode.DB_GUARD)
-        self.assertIn("WT6250D220-Test", result.message)
+        self.assertIn("无法读取机型版本/曲线事实", result.message)
+        self.assertEqual([item["name"] for item in result.data["entries"]],
+                         ["WT6250D220-Test", "WT5000D180"])
+
+    def test_scan_uses_three_fixed_queries(self):
+        """机型多时不能退化成 N+1：固定 3 条 SQL（机型/版本/曲线分组）。"""
+        calls = []
+
+        def rows(db, sql):
+            calls.append(sql)
+            return _fake_rows(db, sql)
+
+        with mock.patch.object(mw, "_query_rows", side_effect=rows):
+            result = lib.scan("MUPLocalDb")
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(len(calls), 3)
+
+    def test_noise_version_is_displayed_but_not_usable(self):
+        rows = [list(row) for row in VERSION_ROWS] + [
+            ["type-1", "Noise-A", "v-noise", "1"]]
+
+        def fake(db, sql):
+            if sql.strip().startswith("SELECT WTType_Id, Name, Id, ISNULL(Type,0)"):
+                return rows
+            return _fake_rows(db, sql)
+
+        with mock.patch.object(mw, "_query_rows", side_effect=fake):
+            result = lib.scan("MUPLocalDb")
+        self.assertTrue(result.ok, result.message)
+        first = result.data["entries"][0]
+        by_name = {version.name: version for version in first.versions}
+        noise = by_name["Noise-A"]
+        self.assertTrue(noise.is_noise)
+        self.assertFalse(noise.has_curves)
+        self.assertIn("噪声版本", noise.label())
+        self.assertEqual(len(first.noise_versions()), 1)
+        self.assertEqual(len(first.usable_versions()), 1)
+        self.assertIn("另有 1 个噪声版本", first.label())
+        self.assertIn("不可选用", "".join(lib.version_labels(first)))
+        self.assertEqual(noise.to_dict()["type"], 1)
 
 
 class TestTurbineLibrarySearch(unittest.TestCase):

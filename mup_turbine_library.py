@@ -59,9 +59,14 @@ def _float(value: Any, default: float = 0.0) -> float:
 
 @dataclass
 class TurbineVersion:
-    """一个性能曲线版本（曲线侧事实 + 版本行存在性）。"""
+    """一个性能曲线版本（曲线侧事实 + 版本行存在性）。
+
+    `type` 是 WTTypeVersion.Type（0=性能曲线版本、1=噪声版本）：噪声版本只做展示，
+    不能当性能曲线版本选用（MUP 性能版本选择按功率曲线 Version 过滤）。
+    """
     name: str
     id: str = ""                 # WTTypeVersion.Id（没有版本行时为空）
+    type: int = 0                # WTTypeVersion.Type（0=性能、1=噪声；缺行按 0）
     curve_rows: int = 0          # 功率曲线行数（MUP 版本选择的真值侧）
     thrust_rows: int = 0
     densities: list[float] = field(default_factory=list)
@@ -69,12 +74,22 @@ class TurbineVersion:
     has_version_row: bool = False
 
     @property
+    def is_noise(self) -> bool:
+        return int(self.type or 0) == 1
+
+    @property
     def has_curves(self) -> bool:
-        """两侧齐备（版本行 + 功率/推力曲线）才算 MUP 可用版本。"""
-        return bool(self.has_version_row and self.curve_rows > 0 and self.thrust_rows > 0)
+        """两侧齐备（性能版本行 + 功率/推力曲线）才算 MUP 可用版本。"""
+        return bool(not self.is_noise and self.has_version_row
+                    and self.curve_rows > 0 and self.thrust_rows > 0)
 
     def label(self) -> str:
         parts = [self.name or "（空版本名）"]
+        if self.is_noise:
+            parts.append("噪声版本（不参与性能曲线选择）")
+            if self.has_curve_rows:
+                parts.append("曲线侧同名存在，数据不一致")
+            return " · ".join(parts)
         if self.curve_rows or self.thrust_rows:
             parts.append("功率 {} / 推力 {} 条".format(self.curve_rows, self.thrust_rows))
             if self.densities:
@@ -90,6 +105,8 @@ class TurbineVersion:
         return {
             "name": self.name,
             "id": self.id,
+            "type": int(self.type or 0),
+            "is_noise": self.is_noise,
             "curve_rows": int(self.curve_rows),
             "thrust_rows": int(self.thrust_rows),
             "densities": [float(value) for value in self.densities],
@@ -117,6 +134,9 @@ class TurbineEntry:
     def usable_versions(self) -> list[TurbineVersion]:
         return [version for version in self.versions if version.has_curves]
 
+    def noise_versions(self) -> list[TurbineVersion]:
+        return [version for version in self.versions if version.is_noise]
+
     def label(self) -> str:
         bits = [self.name or self.id]
         if self.turbine_model and self.turbine_model != self.name:
@@ -128,6 +148,9 @@ class TurbineEntry:
         usable = len(self.usable_versions())
         bits.append("{} 个可用版本".format(usable) if usable
                     else "无可选版本（缺曲线/元数据）")
+        noise = len(self.noise_versions())
+        if noise:
+            bits.append("另有 {} 个噪声版本".format(noise))
         return " · ".join(bits)
 
     def to_dict(self) -> dict:
@@ -143,75 +166,84 @@ class TurbineEntry:
             "source_db": self.source_db,
             "version_count": len(self.versions),
             "usable_version_count": len(self.usable_versions()),
+            "noise_version_count": len(self.noise_versions()),
             "versions": [version.to_dict() for version in self.versions],
             "label": self.label(),
         }
 
 
-def _version_rows(db: str, wttype_id: str) -> list[dict]:
-    rows = mw._query_rows(
-        db, "SELECT Name, Id FROM dbo.WTTypeVersion WHERE WTType_Id="
-            + turbine_io._sql_literal(wttype_id) + " ORDER BY Name, Id;")
-    return [{"name": _text(row[0]), "id": _text(row[1])} for row in rows if len(row) >= 2]
+def _version_rows_all(db: str) -> dict[str, list[dict]]:
+    """一次取全部机型的版本行：WTType_Id → [{"name","id","type"}]（含 Type）。
 
-
-def _curve_facts(db: str, power_coll: str, thrust_coll: str
-                 ) -> tuple[dict[str, int], dict[str, int], dict[str, list[float]]]:
-    """(功率集合 Version→行数, 推力集合 Version→行数, 两集合 Version→密度列表)。
-
-    一条 SQL 取行数、一条取密度（都按 `Version` 分组）；Version 走 UTF-16LE hex
-    通道，避免用户文本里的 `|` 把 sqlcmd 的列拆错（同 mup_turbine_import 口径）。
+    噪声版本（Type=1）也读出来但只用于展示；Type 解释复用写者
+    `mup_turbine_import._version_row_type`（单一口径）。
     """
-    collections = [item for item in (power_coll, thrust_coll) if item]
+    rows = mw._query_rows(
+        db, "SELECT WTType_Id, Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion "
+            "ORDER BY WTType_Id, Name, Id;")
+    out: dict[str, list[dict]] = {}
+    for row in rows:
+        row = list(row) + [""] * (4 - len(row))
+        out.setdefault(_text(row[0]), []).append({
+            "name": _text(row[1]), "id": _text(row[2]),
+            "type": turbine_io.version_row_type(row[3])})
+    return out
+
+
+def _curve_facts_batch(db: str, collection_ids: list[str]
+                       ) -> dict[str, dict[str, tuple[int, list[float]]]]:
+    """一次取全部目标集合的曲线事实：collection → Version → (行数, 密度列表)。
+
+    Version 走 UTF-16LE hex 通道（同 mup_turbine_import 口径），避免用户文本里的
+    `|` 把 sqlcmd 的列拆错；按 density 分组后用 COUNT(*) 累加行数并收集密度。
+    """
+    collections = sorted({item for item in collection_ids if item})
     if not collections:
-        return {}, {}, {}
+        return {}
     in_list = ",".join(turbine_io._sql_literal(item) for item in collections)
     expr = turbine_io._version_hex_expr("Version")
-    counts_rows = mw._query_rows(
-        db, "SELECT WTTypeCurveCollection_Id, {expr}, COUNT(*) FROM dbo.WTTypeCurve "
-            "WHERE WTTypeCurveCollection_Id IN ({ids}) "
-            "GROUP BY WTTypeCurveCollection_Id, {expr};".format(expr=expr, ids=in_list))
-    density_rows = mw._query_rows(
-        db, "SELECT WTTypeCurveCollection_Id, {expr}, "
+    rows = mw._query_rows(
+        db, "SELECT WTTypeCurveCollection_Id, {expr}, COUNT(*), "
             "CONVERT(varchar(40), CAST(AirDensity AS decimal(18,6))) "
             "FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN ({ids}) "
             "GROUP BY WTTypeCurveCollection_Id, {expr}, AirDensity;".format(
                 expr=expr, ids=in_list))
-    power: dict[str, int] = {}
-    thrust: dict[str, int] = {}
-    densities: dict[str, list[float]] = {}
-    for row in counts_rows:
-        row = list(row) + [""] * (3 - len(row))
+    facts: dict[str, dict[str, tuple[int, list[float]]]] = {}
+    for row in rows:
+        row = list(row) + [""] * (4 - len(row))
         collection = _text(row[0])
         version = turbine_io._hex_to_text(row[1])
         try:
             count = int(row[2])
         except (TypeError, ValueError):
-            continue
-        target = power if collection == power_coll else thrust
-        target[version] = target.get(version, 0) + count
-    for row in density_rows:
-        row = list(row) + [""] * (3 - len(row))
-        version = turbine_io._hex_to_text(row[1])
+            raise RuntimeError("曲线行数分组列形状不符: {}".format(row))
+        previous = (facts.get(collection) or {}).get(version)
+        total = count + (previous[0] if previous else 0)
+        densities = previous[1] if previous else []
         try:
-            value = float(row[2])
+            value = float(row[3])
         except (TypeError, ValueError):
-            continue
-        bucket = densities.setdefault(version, [])
-        if value not in bucket:
-            bucket.append(value)
-    for values in densities.values():
-        values.sort()
-    return power, thrust, densities
+            value = None
+        if value is not None and value not in densities:
+            densities.append(value)
+        facts.setdefault(collection, {})[version] = (total, densities)
+    for versions in facts.values():
+        for _version, (_count, densities) in versions.items():
+            densities.sort()
+    return facts
 
 
 def scan(db: str) -> turbine_io.ImportResult:
-    """扫描机型库（只读）：`data["entries"]` = [TurbineEntry]（序 = 名称/Id）。"""
+    """扫描机型库（只读）：`data["entries"]` = [TurbineEntry]（序 = 名称/Id）。
+
+    固定 3 条 SQL（机型 / 全部版本行 / 全部功率+推力曲线分组），不按机型 N+1。
+    """
     if not str(db or "").strip():
         return turbine_io.ImportResult(False, turbine_io.ImportCode.INPUT, "目标库不能为空")
+    db_name = str(db)
     try:
         rows = mw._query_rows(
-            db,
+            db_name,
             "SELECT t.Id, {name}, ISNULL(t.TurbineModel,''), {desc}, "
             "ISNULL(t.PowerCurves_Id,''), ISNULL(t.ThrustCurves_Id,''), "
             "d.RotorDiameter, d.RatedPower "
@@ -222,44 +254,61 @@ def scan(db: str) -> turbine_io.ImportResult:
     except Exception as exc:  # noqa: BLE001 —— 统一转错误代数
         return turbine_io.ImportResult(
             False, turbine_io.ImportCode.DB_GUARD,
-            "无法读取 {}.dbo.WTType: {}".format(db, exc))
+            "无法读取 {}.dbo.WTType: {}".format(db_name, exc))
     entries: list[TurbineEntry] = []
     for row in rows:
         row = list(row) + [""] * (8 - len(row))
-        entry = TurbineEntry(
+        entries.append(TurbineEntry(
             id=_text(row[0]), name=_text(row[1]),
             turbine_model=_text(row[2]), description=_text(row[3]),
             power_coll_id=_text(row[4]), thrust_coll_id=_text(row[5]),
             rotor_diameter=_float(row[6]), rated_power_mw=_float(row[7]),
-            source_db=str(db))
-        try:
-            version_rows = _version_rows(db, entry.id)
-            power, thrust, densities = _curve_facts(
-                db, entry.power_coll_id, entry.thrust_coll_id)
-        except Exception as exc:  # noqa: BLE001 —— 单机型读失败如实上报，不静默编造
-            return turbine_io.ImportResult(
-                False, turbine_io.ImportCode.DB_GUARD,
-                "无法读取机型「{}」的版本/曲线事实: {}".format(entry.name, exc),
-                data={"entries": [item.to_dict() for item in entries]})
-        row_by_name = {item["name"]: item for item in version_rows}
+            source_db=db_name))
+    if not entries:
+        return turbine_io.ImportResult(
+            True, turbine_io.ImportCode.OK, "机型库扫描完成：0 个机型",
+            data={"db": db_name, "entries": [], "entry_count": 0, "version_count": 0})
+    try:
+        versions_by_type = _version_rows_all(db_name)
+        curve_facts = _curve_facts_batch(
+            db_name, [item for entry in entries
+                      for item in (entry.power_coll_id, entry.thrust_coll_id)])
+    except Exception as exc:  # noqa: BLE001 —— 版本/曲线事实读失败如实上报，不静默编造
+        return turbine_io.ImportResult(
+            False, turbine_io.ImportCode.DB_GUARD,
+            "无法读取机型版本/曲线事实: {}".format(exc),
+            data={"entries": [item.to_dict() for item in entries]})
+    for entry in entries:
+        power = curve_facts.get(entry.power_coll_id) or {}
+        thrust = curve_facts.get(entry.thrust_coll_id) or {}
+        row_by_name: dict[str, dict] = {}
+        for item in versions_by_type.get(entry.id) or []:
+            key = str(item.get("name") or "")
+            previous = row_by_name.get(key)
+            # 同名 Type=0/Type=1 并存时，性能行代表版本，噪声行只作展示标注。
+            if previous is None or (previous.get("type") == 1 and item.get("type") == 0):
+                row_by_name[key] = item
         names: list[str] = []
         for name in (list(power.keys()) + list(thrust.keys()) + list(row_by_name.keys())):
             if name not in names:
                 names.append(name)
         for name in sorted(names):
+            row = row_by_name.get(name) or {}
+            densities = sorted({value for source in (power, thrust)
+                                for value in ((source.get(name) or (0, []))[1])})
             entry.versions.append(TurbineVersion(
                 name=name,
-                id=(row_by_name.get(name) or {}).get("id", ""),
-                curve_rows=int(power.get(name, 0)),
-                thrust_rows=int(thrust.get(name, 0)),
-                densities=list(densities.get(name) or []),
+                id=str(row.get("id") or ""),
+                type=int(row.get("type") or 0),
+                curve_rows=int((power.get(name) or (0, []))[0]),
+                thrust_rows=int((thrust.get(name) or (0, []))[0]),
+                densities=densities,
                 has_curve_rows=bool(power.get(name) or thrust.get(name)),
                 has_version_row=name in row_by_name))
-        entries.append(entry)
     return turbine_io.ImportResult(
         True, turbine_io.ImportCode.OK,
         "机型库扫描完成：{} 个机型".format(len(entries)),
-        data={"db": str(db), "entries": entries,
+        data={"db": db_name, "entries": entries,
               "entry_count": len(entries),
               "version_count": sum(len(item.versions) for item in entries)})
 
@@ -278,11 +327,15 @@ def search(entries: list[TurbineEntry], query: str) -> list[TurbineEntry]:
 
 
 def version_labels(entry: TurbineEntry) -> list[str]:
-    """二级列表要显示的版本标签（含可用/伪版本标注）。"""
+    """二级列表要显示的版本标签（噪声版本/伪版本各自标注）。"""
     labels = []
     for version in entry.versions:
-        suffix = "" if version.has_curves else "（不可用）"
-        labels.append(version.label() + suffix)
+        if version.is_noise:
+            labels.append(version.label() + "（不可选用）")
+        elif version.has_curves:
+            labels.append(version.label())
+        else:
+            labels.append(version.label() + "（不可用）")
     return labels
 
 
