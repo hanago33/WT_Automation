@@ -4423,6 +4423,7 @@ def _evaluate_turbine_preflight(report: dict,
     fail：命中即停链（选跳过/覆盖后带 policy 重跑）；
     skip：仅当库内机型四类子对象齐全且曲线非空时可沿用；
     replace：旧行改名归档后重建（旧 Id/既有引用保留），同名行不唯一时拒绝。
+    add-version：库内机型已存在时允许追加版本（类型级子树必须齐全）。
     """
     blocking: list[str] = []
     warnings_out: list[str] = []
@@ -4448,6 +4449,15 @@ def _evaluate_turbine_preflight(report: dict,
             blocking.append(
                 "{}：库内已有同名机型（Id={}）——请选择「跳过导入（沿用库内机型）」或"
                 "「覆盖重建（旧行改名归档后重建）」，或取消本次写入".format(label, ident))
+        elif policy == "add-version":
+            if not target.get("skip_ok"):
+                blocking.append(
+                    "{}：库内同名机型不能安全追加版本（{}）——请选择「覆盖重建」或取消本次写入"
+                    .format(label, target.get("reason") or "类型级子树不完整"))
+            else:
+                warnings_out.append(
+                    "预检：{} 已存在（Id={}），按 add-version 只追加版本元数据行；"
+                    "MUP 1.10.1 schema 下新版本沿用类型级既有曲线".format(label, ident))
         elif policy == "skip":
             if not target.get("skip_ok"):
                 blocking.append(

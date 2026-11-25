@@ -49,12 +49,34 @@ def _existing_row(row_id="old-id", turbine_model="WT6250D220", complete=True):
     return [row_id, turbine_model] + refs + counts
 
 
+def _existing_id_row(row_id="old-id", name="WT6250D220-Test",
+                     turbine_model="WT6250D220", complete=True):
+    """_type_by_id 的 11 列查询结果（Id/Name/model/四引用/四计数）。"""
+    refs = ["cert-1", "design-1", "power-1", "thrust-1"] if complete else ["", "", "", ""]
+    counts = ["1", "1", "1", "1"] if complete else ["0", "0", "0", "0"]
+    return [row_id, name, turbine_model] + refs + counts
+
+
 def _probe_rows(db, sql):
-    """同名探测 / 版本 / 归档名冲突的 SQL 桩。"""
-    if "WTTypeVersion" in sql:
+    """同名探测 / 版本 / 归档名冲突 / 写后校验的 SQL 桩（按 SQL 形状分派）。"""
+    s = sql.strip()
+    # _verify_version：两条标量计数，期望 [1, 1]
+    if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WTTypeVersion"):
+        return [[1, 1]]
+    if s.startswith("SELECT COUNT(*) FROM dbo.WTTypeVersion"):
+        return [[1]]
+    if s.startswith("SELECT Name, Id FROM dbo.WTTypeVersion"):
         return [["Cp0.429", "version-1"]]
-    if sql.lstrip().startswith("SELECT TOP 1 Id FROM dbo.WTType WHERE Name="):
-        return []          # 归档名未被占用
+    if s.startswith("SELECT TOP 1 Id FROM dbo.WTTypeVersion"):
+        return []          # 版本归档名未被占用
+    if s.startswith("SELECT TOP 1 Id FROM dbo.Identities"):
+        return [["owner-1"]]
+    if s.startswith("SELECT TOP 1 Id FROM dbo.WTType WHERE Name="):
+        return []          # 整型归档名未被占用
+    if s.startswith("SELECT t.Id, ISNULL(t.Name"):
+        return [_existing_id_row()]   # _type_by_id
+    if s.startswith("SELECT TOP 2 t.Id"):
+        return [_existing_row()]      # probe_existing_type（10 列）
     return [_existing_row()]
 
 
@@ -447,6 +469,270 @@ class TestTurbineOnExisting(unittest.TestCase):
                             on_existing="skip")
         self.assertEqual(res.code, t.ImportCode.CONFLICT)
         self.assertIn("不能直接沿用", res.message)
+
+
+class TestTurbineAddVersion(unittest.TestCase):
+    """W19：同机型多性能曲线版本（只追加 WTTypeVersion 元数据行）。"""
+
+    DB = "MUPLocalDb_mupx_verify"
+
+    def _build(self, version="Cp0.500", policy="fail", type_id=None,
+               rows=None):
+        rows = rows or _probe_rows
+        with mock.patch.object(t, "_query_rows", side_effect=rows):
+            return t.build_version_plan(
+                self.DB, "WT6250D220-Test", version, type_id=type_id,
+                owner_id="owner-1", version_on_existing=policy)
+
+    def test_add_version_inserts_exactly_one_version_row(self):
+        res = self._build()
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, t.ImportCode.OK)
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.mode, "add-version")
+        self.assertEqual(plan.wttype_id, "old-id")
+        self.assertEqual(plan.version_name, "Cp0.500")
+        self.assertEqual(plan.sql.count("INSERT INTO dbo."), 1)
+        self.assertIn("INSERT INTO dbo.WTTypeVersion", plan.sql)
+        for table in ("WTTypeDesign", "WTTypeCertification", "WTTypeCurve",
+                      "WTTypeHubCollection", "WTTypeDocumentCollection"):
+            self.assertNotIn("INSERT INTO dbo." + table, plan.sql)
+        self.assertNotIn("UPDATE dbo.WTTypeVersion", plan.sql)
+        self.assertIn("BEGIN TRANSACTION", plan.sql)
+        self.assertIn("COMMIT", plan.sql)
+        payload = res.data["plan"]
+        self.assertEqual(payload["insert_count"], 1)
+        self.assertIn("schema_limitation", payload["not_persisted"])
+        self.assertIn("metadata-only", payload["not_persisted"]["schema_limitation"])
+
+    def test_add_version_rollback_deletes_only_new_row(self):
+        plan = self._build().data["plan_obj"]
+        self.assertIn("DELETE FROM dbo.WTTypeVersion WHERE Id=", plan.rollback_sql)
+        self.assertEqual(plan.rollback_sql.count("DELETE FROM dbo."), 1)
+        self.assertNotIn("DELETE FROM dbo.WTType ", plan.rollback_sql)
+        self.assertNotIn("DELETE FROM dbo.WTType;", plan.rollback_sql)
+        self.assertIn(plan.version_id, plan.rollback_sql)
+
+    def test_existing_version_fail_is_conflict(self):
+        res = self._build(version="Cp0.429", policy="fail")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("已存在版本", res.message)
+
+    def test_existing_version_skip_returns_skipped(self):
+        res = self._build(version="Cp0.429", policy="skip")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.code, t.ImportCode.SKIPPED)
+        self.assertTrue(res.data["skipped"])
+        self.assertNotIn("plan_obj", res.data)
+        self.assertEqual(res.data["version_names"], ["Cp0.429"])
+
+    def test_existing_version_replace_archives_then_inserts(self):
+        res = self._build(version="Cp0.429", policy="replace-version")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.mode, "replace-version")
+        archived = plan.archived["archived_name"]
+        self.assertTrue(archived.startswith("Cp0.429~old-"))
+        self.assertIn("UPDATE dbo.WTTypeVersion SET Name=", plan.sql)
+        self.assertIn(archived, plan.sql)
+        self.assertEqual(plan.sql.count("INSERT INTO dbo."), 1)
+        # 回滚：先删新行，再把归档名恢复
+        self.assertLess(plan.rollback_sql.index("DELETE FROM dbo.WTTypeVersion"),
+                        plan.rollback_sql.index("UPDATE dbo.WTTypeVersion SET Name="))
+        self.assertIn("Cp0.429", plan.rollback_sql)
+        self.assertIn(archived, plan.rollback_sql)
+
+    def test_version_name_case_insensitive_match(self):
+        res = self._build(version="cp0.429", policy="fail")
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+
+    def test_missing_type_is_precondition(self):
+        def rows(db, sql):
+            if "FROM dbo.WTType t WHERE t.Name=" in sql:
+                return []
+            return _probe_rows(db, sql)
+
+        res = self._build(rows=rows)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.PRECONDITION)
+        self.assertEqual(res.exit_code(), 7)
+        self.assertIn("add-version 要求 WTType 已存在", res.message)
+
+    def test_incomplete_type_blocks_add_version(self):
+        def rows(db, sql):
+            if "FROM dbo.WTType t WHERE t.Name=" in sql:
+                return [_existing_row(complete=False)]
+            return _probe_rows(db, sql)
+
+        res = self._build(rows=rows)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("不能安全追加版本", res.message)
+
+    def test_invalid_version_policy_is_input(self):
+        res = self._build(policy="replace")
+        self.assertEqual(res.code, t.ImportCode.INPUT)
+        self.assertIn("version_on_existing", res.message)
+
+    def test_blank_or_too_long_version_name_is_input(self):
+        self.assertEqual(self._build(version="  ").code, t.ImportCode.INPUT)
+        self.assertEqual(self._build(version="x" * 251).code, t.ImportCode.INPUT)
+
+    def test_version_list_read_failure_is_db_guard(self):
+        def rows(db, sql):
+            if sql.strip().startswith("SELECT Name, Id FROM dbo.WTTypeVersion"):
+                raise RuntimeError("boom")
+            return _probe_rows(db, sql)
+
+        res = self._build(rows=rows)
+        self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+        self.assertIn("既有版本列表", res.message)
+
+    def test_archive_name_probe_failure_is_db_guard(self):
+        def rows(db, sql):
+            if sql.strip().startswith("SELECT TOP 1 Id FROM dbo.WTTypeVersion"):
+                raise RuntimeError("perm denied")
+            return _probe_rows(db, sql)
+
+        res = self._build(version="Cp0.429", policy="replace-version", rows=rows)
+        self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+        self.assertIn("归档名", res.message)
+
+    def test_type_id_takes_priority_over_name(self):
+        seen = []
+
+        def rows(db, sql):
+            seen.append(sql)
+            return _probe_rows(db, sql)
+
+        res = self._build(type_id="old-id", rows=rows)
+        self.assertTrue(res.ok, res.message)
+        self.assertTrue(any(sql.strip().startswith("SELECT t.Id, ISNULL(t.Name")
+                            for sql in seen))
+        self.assertFalse(any("FROM dbo.WTType t WHERE t.Name=" in sql for sql in seen))
+
+    def test_apply_version_plan_writes_once_and_verifies(self):
+        plan = self._build().data["plan_obj"]
+        with mock.patch.object(t, "_run_sql", return_value=(True, "", "")) as run_sql, \
+                mock.patch.object(t, "_verify_version",
+                                  return_value=t.ImportResult(
+                                      True, t.ImportCode.OK, "版本写后校验通过")) as verify:
+            res = t.apply_version_plan(self.DB, plan)
+        self.assertTrue(res.ok, res.message)
+        run_sql.assert_called_once_with(self.DB, plan.sql)
+        verify.assert_called_once_with(self.DB, plan)
+
+    def test_apply_version_plan_verify_failure_rolls_back(self):
+        plan = self._build().data["plan_obj"]
+        with mock.patch.object(t, "_run_sql", side_effect=[
+                (True, "", ""), (True, "", "")]) as run_sql, \
+                mock.patch.object(t, "_verify_version",
+                                  return_value=t.ImportResult(
+                                      False, t.ImportCode.VERIFY, "写后校验不一致")):
+            res = t.apply_version_plan(self.DB, plan)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.VERIFY)
+        self.assertEqual(run_sql.call_args_list[1][0][1], plan.rollback_sql)
+        self.assertTrue(res.data["rollback"]["executed"])
+        self.assertIn("已自动回滚", res.message)
+
+    def test_apply_version_plan_rejects_prod_db(self):
+        plan = self._build().data["plan_obj"]
+        res = t.apply_version_plan("MUPLocalDb", plan)
+        self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+        self.assertIn("拒绝写生产库", res.message)
+
+    def test_run_add_version_dry_run_writes_plan_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(t, "_query_rows", side_effect=_probe_rows):
+                spec = t.TurbineSpec(name="WT6250D220-Test",
+                                     version_name="Cp0.500", owner_id="owner-1")
+                res = t.run(spec, Path(""), self.DB, apply=False,
+                            on_existing="add-version",
+                            out_dir=Path(tmp))
+            self.assertTrue(res.ok, res.message)
+            self.assertIn("dry-run", res.message)
+            self.assertEqual(res.code, t.ImportCode.OK)
+            self.assertIn("metadata-only", res.data["warning"])
+            self.assertTrue((Path(tmp) / "plan.json").exists())
+            self.assertTrue((Path(tmp) / "apply.sql").exists())
+            self.assertTrue((Path(tmp) / "rollback.sql").exists())
+
+    def test_run_add_version_apply_uses_single_transaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(t, "_query_rows", side_effect=_probe_rows), \
+                    mock.patch.object(t, "_run_sql",
+                                      return_value=(True, "", "")) as run_sql:
+                spec = t.TurbineSpec(name="WT6250D220-Test",
+                                     version_name="Cp0.500", owner_id="owner-1")
+                res = t.run(spec, Path(""), self.DB, apply=True,
+                            on_existing="add-version", out_dir=Path(tmp))
+            self.assertTrue(res.ok, res.message)
+            self.assertEqual(run_sql.call_count, 1)
+            self.assertIn("BEGIN TRANSACTION", run_sql.call_args[0][1])
+
+
+class TestTurbineExistingReference(unittest.TestCase):
+    """W19：机型库直接选用——只校验存在，不写任何行。"""
+
+    DB = "MUPLocalDb_mupx_verify"
+
+    def test_resolves_by_name_and_returns_skipped(self):
+        with mock.patch.object(t, "_query_rows", side_effect=_probe_rows):
+            res = t.build_existing_reference_plan(
+                self.DB, "WT6250D220-Test", "Cp0.429")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, t.ImportCode.SKIPPED)
+        self.assertTrue(res.data["verified"])
+        self.assertEqual(res.data["plan"]["insert_count"], 0)
+        self.assertEqual(res.data["plan"]["mode"], "verify-existing")
+        self.assertEqual(res.data["plan"]["wttype_id"], "old-id")
+        self.assertEqual(res.data["plan"]["version_id"], "version-1")
+
+    def test_missing_version_is_precondition_with_available_list(self):
+        with mock.patch.object(t, "_query_rows", side_effect=_probe_rows):
+            res = t.build_existing_reference_plan(
+                self.DB, "WT6250D220-Test", "Cp9.999")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.PRECONDITION)
+        self.assertIn("Cp0.429", res.message)
+
+    def test_version_id_takes_priority_over_name(self):
+        with mock.patch.object(t, "_query_rows", side_effect=_probe_rows):
+            res = t.build_existing_reference_plan(
+                self.DB, "WT6250D220-Test", "ignored",
+                version_id="version-1")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["version_name"], "Cp0.429")
+
+    def test_run_verify_existing_dry_run_and_apply_write_zero_rows(self):
+        for apply in (False, True):
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(t, "_query_rows", side_effect=_probe_rows), \
+                    mock.patch.object(t, "_run_sql") as run_sql:
+                spec = t.TurbineSpec(name="WT6250D220-Test",
+                                     version_name="Cp0.429")
+                res = t.run(spec, Path(""), self.DB, apply=apply,
+                            verify_existing=True,
+                            existing_type="WT6250D220-Test",
+                            existing_version="Cp0.429",
+                            out_dir=Path(tmp))
+                self.assertTrue(res.ok, res.message)
+                self.assertEqual(res.code, t.ImportCode.SKIPPED)
+                run_sql.assert_not_called()
+                self.assertIn("沿用库内机型", res.message)
+                self.assertTrue((Path(tmp) / "plan.json").exists())
+
+    def test_resolve_type_id_first_ambiguous_name_rejected(self):
+        def rows(db, sql):
+            if sql.strip().startswith("SELECT TOP 2 t.Id"):
+                return [_existing_row("a"), _existing_row("b")]
+            return _probe_rows(db, sql)
+
+        with mock.patch.object(t, "_query_rows", side_effect=rows):
+            facts = t._resolve_type(self.DB, None, "Dup")
+        self.assertTrue(facts["duplicate"])
+        self.assertFalse(facts["skip_ok"])
 
 
 class TestSqlTextTurbineBatchB(unittest.TestCase):
