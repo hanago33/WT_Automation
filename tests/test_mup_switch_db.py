@@ -31,6 +31,42 @@ def _config_text(database: str = "MUPLocalDb_gui9_verify") -> bytes:
     ).format(database).encode("utf-8")
 
 
+def _multi_config_text(entries=None) -> bytes:
+    """1.10.1 的多命名连接 user.config（10 个 MUPConfiguration，各有 Database/FTP）。"""
+    if entries is None:
+        entries = [
+            {"name": "MUP Local", "database": "MUPLocalDb",
+             "ftp": {"IsLocal": "False", "Host": "10.102.96.59", "Port": "21",
+                     "Login": "ftpuser", "Password": "ENC==", "ApiUrl": "",
+                     "SharedFolder": "/vault"}},
+            {"name": "MUPDB 副本", "database": "MUPLocalDb_copy_verify",
+             "ftp": {"IsLocal": "False", "Host": "10.102.96.59", "Port": "21",
+                     "Login": "ftpuser", "Password": "ENC==", "ApiUrl": "",
+                     "SharedFolder": "/vault"}},
+        ]
+    lines = ['<?xml version="1.0" encoding="utf-8"?>', "<MUPConfigurationStore>",
+             "  <Configurations>"]
+    for entry in entries:
+        lines += ["    <MUPConfiguration>",
+                  "      <Name>{}</Name>".format(entry["name"]),
+                  "      <MUPConfigurationDatabaseSettings>",
+                  "        <Database>{}</Database>".format(entry["database"]),
+                  "      </MUPConfigurationDatabaseSettings>",
+                  "      <MUPConfigurationFtpSettings>"]
+        for key, value in entry["ftp"].items():
+            lines.append("        <{0}>{1}</{0}>".format(key, value))
+        lines += ["      </MUPConfigurationFtpSettings>", "    </MUPConfiguration>"]
+    lines += ["  </Configurations>", "</MUPConfigurationStore>"]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _block_bytes(raw: bytes, name: str) -> bytes:
+    for block in switch._config_blocks(raw):
+        if block["name"] == name:
+            return block["bytes"]
+    raise AssertionError("找不到连接块: " + name)
+
+
 class TestConfigTransform(unittest.TestCase):
     def test_read_and_replace_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:
@@ -89,6 +125,123 @@ class TestConfigTransform(unittest.TestCase):
             os.utime(older, (1, 1))
             os.utime(newer, (2, 2))
             self.assertEqual(switch.latest_backup(config), newer)
+
+
+class TestMultiConfigAndVault(unittest.TestCase):
+    def test_multi_config_edits_only_selected_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "user.config"
+            config.write_bytes(_multi_config_text())
+            result = switch.write_database(config, "MUPLocalDb_copy_verify2",
+                                           configuration="MUPDB 副本")
+            self.assertTrue(result["changed"])
+            self.assertEqual(result["configuration"], "MUPDB 副本")
+            raw = config.read_bytes()
+            self.assertEqual(switch.read_database(config, "MUPDB 副本"),
+                             "MUPLocalDb_copy_verify2")
+            self.assertEqual(switch.read_database(config, "MUP Local"), "MUPLocalDb")
+            self.assertEqual(_block_bytes(raw, "MUP Local"),
+                             _block_bytes(_multi_config_text(), "MUP Local"))
+
+    def test_multi_config_uses_active_connection_by_default(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "user.config"
+            config.write_bytes(_multi_config_text())
+            with mock.patch.object(switch, "default_configuration_name",
+                                   return_value="MUP Local"):
+                self.assertEqual(switch.read_database(config), "MUPLocalDb")
+            with mock.patch.object(switch, "default_configuration_name", return_value=""):
+                with self.assertRaises(switch.SwitchError) as ctx:
+                    switch.read_database(config)
+            self.assertIn("MUPDB 副本", str(ctx.exception))
+
+    def test_unknown_configuration_fails_with_names(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "user.config"
+            config.write_bytes(_multi_config_text())
+            with self.assertRaises(switch.SwitchError) as ctx:
+                switch.read_database(config, "不存在")
+            self.assertIn("MUP Local", str(ctx.exception))
+
+    def test_list_configurations_reports_all(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "user.config"
+            config.write_bytes(_multi_config_text())
+            with mock.patch.object(switch, "default_configuration_name",
+                                   return_value="MUPDB 副本"):
+                rows = switch.list_configurations(config)
+            self.assertEqual([row["name"] for row in rows], ["MUP Local", "MUPDB 副本"])
+            self.assertEqual([row["database"] for row in rows],
+                             ["MUPLocalDb", "MUPLocalDb_copy_verify"])
+            self.assertEqual([row["active"] for row in rows], [False, True])
+
+    def test_vault_rewrite_preserves_password_and_other_connections(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "user.config"
+            config.write_bytes(_multi_config_text())
+            result = switch.write_database(
+                config, "MUPLocalDb_copy_verify", configuration="MUPDB 副本",
+                vault={"host": "10.102.96.50", "port": 21, "login": "ftpuser",
+                       "shared_folder": "/vault"}, backup=False)
+            self.assertIn("Host", result["vault_changes"])
+            raw = config.read_bytes()
+            block = _block_bytes(raw, "MUPDB 副本")
+            self.assertIn(b"<Host>10.102.96.50</Host>", block)
+            # 口令字段原样保留（值本身是密文；测试夹具用 ENC== 代表）。
+            self.assertIn(b"<Password>ENC==</Password>", block)
+            self.assertEqual(_block_bytes(raw, "MUP Local"),
+                             _block_bytes(_multi_config_text(), "MUP Local"))
+
+    def test_vault_rewrite_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "user.config"
+            config.write_bytes(_multi_config_text())
+            spec = {"host": "10.102.96.50", "port": 21, "login": "ftpuser"}
+            switch.write_database(config, "MUPLocalDb_copy_verify",
+                                  configuration="MUPDB 副本", vault=spec, backup=False)
+            backup_count = len(list(Path(td).glob("user.config.bak_*")))
+            result = switch.write_database(config, "MUPLocalDb_copy_verify",
+                                           configuration="MUPDB 副本", vault=spec)
+            self.assertFalse(result["changed"])
+            self.assertEqual(result["vault_changes"], [])
+            self.assertEqual(len(list(Path(td).glob("user.config.bak_*"))), backup_count)
+
+    def test_vault_on_legacy_config_without_ftp_block_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "user.config"
+            config.write_bytes(_config_text("OLD_DB"))
+            with self.assertRaises(switch.SwitchError) as ctx:
+                switch.write_database(config, "NEW_DB", vault={"host": "10.102.96.50"})
+            self.assertIn("vault", str(ctx.exception))
+            self.assertEqual(switch.read_database(config), "OLD_DB")
+
+    def test_restore_mode_rejects_vault_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "user.config"
+            config.write_bytes(_multi_config_text())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                 mock.patch.object(switch, "default_configuration_name",
+                                   return_value="MUPDB 副本"):
+                rc = switch.main(["--config", str(config), "--restore-latest",
+                                  "--vault-ftp", "10.102.96.50"])
+            self.assertEqual(rc, 2)
+            self.assertIn("还原模式不修改 vault", out.getvalue())
+
+    def test_dry_run_reports_vault_changes(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "user.config"
+            config.write_bytes(_multi_config_text())
+            before = config.read_bytes()
+            with mock.patch.object(switch, "default_configuration_name",
+                                   return_value="MUPDB 副本"), \
+                 mock.patch.object(switch, "mup_pids", return_value=[]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = switch.main(["--config", str(config), "MUPLocalDb_copy_verify",
+                                  "--vault-ftp", "10.102.96.50", "--dry-run", "--json",
+                                  "--no-db-check"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(config.read_bytes(), before)
 
 
 class TestMainFlow(unittest.TestCase):
