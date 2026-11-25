@@ -596,6 +596,58 @@ class WtgThrustDetectionTests(unittest.TestCase):
         self.assertFalse(P._wtg_has_thrust(""))
 
 
+class WtgDensityAndHeightTests(unittest.TestCase):
+    """内网 .wtg 的曲线密度与 SuggestedHeights 必须进入项目摘要。"""
+
+    _WTG = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<WindTurbineGenerator Description="6.2 MW / D220m" '
+        'ManufacturerName="CRRC" RotorDiameter="220.0">\n'
+        '  <SuggestedHeights><Height>125.0</Height></SuggestedHeights>\n'
+        '  <PerformanceTable AirDensity="1.225">\n'
+        '    <DataTable>\n'
+        '      <DataPoint WindSpeed="3.0" PowerOutput="98.0" '
+        'ThrustCoEfficient="0.964"/>\n'
+        '    </DataTable>\n'
+        '  </PerformanceTable>\n'
+        '</WindTurbineGenerator>\n'
+    )
+
+    def _project_with_wtg(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        path = os.path.join(input_dir, "功率曲线",
+                            "WT5000D220CS_A.4-Cp0.429.wtg")
+        _write(path, self._WTG)
+        return tmp, input_dir, path
+
+    def test_parse_wtg_meta_reads_density_and_suggested_height(self):
+        _tmp, _input_dir, path = self._project_with_wtg()
+        meta = P._parse_wtg_meta(path)
+        self.assertEqual(meta.get("airDensity"), "1.225")
+        self.assertEqual(meta.get("hubHeight"), "125.0")
+
+    def test_summary_exposes_wtg_density_and_hub_height(self):
+        tmp, _input_dir, _path = self._project_with_wtg()
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertEqual(summary["turbine_type"], "WT5000D220CS")
+        self.assertEqual(summary["cp_version"], "A.4-Cp0.429")
+        self.assertEqual(summary["turbine_air_density"], "1.225")
+        self.assertEqual(summary["turbine_hub_height"], "125.0")
+
+    def test_mastdata_keyword_accepts_intranet_weather_dir(self):
+        tmp, input_dir, _path = self._project_with_wtg()
+        mast_dir = os.path.join(input_dir, "测风数据", "C1")
+        os.makedirs(mast_dir, exist_ok=True)
+        _write(os.path.join(mast_dir, "C1-tim.txt"), "")
+        self.assertTrue(P._is_mastdata("测风数据"))
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertEqual(summary["mast_ids"], ["C1"])
+        self.assertEqual([item["mastName"] for item in summary["mast_data"]],
+                         ["C1"])
+        self.assertTrue(summary["mast_data"][0]["tim"].endswith("C1-tim.txt"))
+
+
 class LegacyEncodingToleranceTests(unittest.TestCase):
     """项目文本可能是中文 Windows 的 GBK：按实际编码读取，不能静默吞字。
 

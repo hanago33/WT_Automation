@@ -327,6 +327,29 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(row["model"], "WT6250D220_A.4")
         self.assertEqual(row["hub-height"], 125.0)
         self.assertEqual(row["air-density"], fill.DEFAULT_AIR_DENSITY)
+        # 机型对话框必填项必须显式进工作簿，不能靠写者隐式缺省。
+        self.assertEqual(row["blades"], 3)
+        self.assertEqual(row["power-control"], 1)
+        self.assertEqual(row["cert-norm"], 3)
+        self.assertEqual(row["wohler-exponent"], 1)
+        self.assertEqual(row["speed-class"], 1)
+        self.assertEqual(row["turbulence-class"], 1)
+        self.assertEqual(row["access-level"], 2)
+        self.assertEqual(row["currency"], "EUR")
+        self.assertEqual(row["cost-by-kw"], 0.0)
+
+    def test_turbine_row_uses_wtg_density_and_hub_without_masts(self):
+        summary = _summary(
+            masts=[],
+            turbine_hub_height="125.0",
+            turbine_air_density="1.180",
+        )
+        rows, _warnings, missing, _errors = fill.build_rows(summary, SYNTH_POINTS)
+        row = rows["turbine"][0]
+        self.assertEqual(row["hub-height"], 125.0)
+        self.assertEqual(row["air-density"], 1.18)
+        # 无 CFT 条目时轮毂高来自 .wtg，不能再误报「CFT 与 .wtg 都没给」。
+        self.assertFalse(any("机型轮毂高" in text for text in missing), missing)
 
     def test_element_rows_cover_all_points(self):
         rows = self.rows["element"]

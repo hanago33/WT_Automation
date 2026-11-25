@@ -34,7 +34,7 @@ import mup_text_decode as mtd
 # 03-WT输入 下按编号前缀 + 关键字划分的子目录（按关键字分类，不硬编码编号）
 _TERRAIN_KEYWORDS = ("地形", "tif", "terrain")
 _COORDS_KEYWORDS = ("坐标", "机位", "测风塔及", "coord")
-_MASTDATA_KEYWORDS = ("测风塔数据", "气象", "mast")
+_MASTDATA_KEYWORDS = ("测风塔数据", "测风数据", "气象", "mast")
 _TURBINE_KEYWORDS = ("功率", "风机", "curve", "turbine")
 _ROUGHNESS_KEYWORDS = ("粗糙度", "roughness", "rough", "地表粗糙")
 # MUP 安装目录 Assets/CorrespondanceFiles 下的内置粗糙度索引（flow 原写死值）
@@ -376,13 +376,16 @@ def _parse_wtg_filename(wtg_path):
 
 def _parse_wtg_meta(wtg_path):
     """
-    从 wtg XML 解析机型元信息：description / manufacturer / rotorDiameter / hubHeight。
+    从 wtg XML 解析机型元信息：description / manufacturer / rotorDiameter / hubHeight /
+    airDensity（第一张 PerformanceTable 的密度，多密度时取首条作为默认值）。
     返回 dict，失败返回空 dict。
     """
     out = {}
     if not wtg_path or not os.path.isfile(wtg_path):
         return out
-    txt = _read_text_best_effort(wtg_path, max_bytes=8192)
+    # 8000 字节曾够读根属性，但 AirDensity 在 PerformanceTable 上、且注释/多曲线会把它
+    # 推后；放宽到 64 KB，只读文件头仍不会把大曲线表整份读进内存。
+    txt = _read_text_best_effort(wtg_path, max_bytes=65536)
     if txt is None:
         return out
     m = re.search(r'<WindTurbineGenerator[^>]*Description="([^"]*)"', txt)
@@ -397,6 +400,9 @@ def _parse_wtg_meta(wtg_path):
     m = re.search(r"<Height>\s*([0-9]+(?:\.[0-9]+)?)\s*</Height>", txt)
     if m:
         out["hubHeight"] = m.group(1).strip()
+    m = re.search(r'<PerformanceTable[^>]*\bAirDensity="([0-9]+(?:\.[0-9]+)?)"', txt)
+    if m:
+        out["airDensity"] = m.group(1).strip()
     return out
 
 
@@ -942,6 +948,10 @@ def _parse_work_dir(work_dir, project_params=None):
         for k in ("description", "manufacturer", "rotorDiameter"):
             if meta.get(k):
                 rc.setdefault(k, meta[k])
+        # .wtg 自带曲线密度：仅作「空气密度」默认值，不覆盖人工确认值（project_params
+        # 的 airDensity 在上面 calc_keys 透传时已写入 rc）。
+        if not str(rc.get("airDensity", "")).strip() and meta.get("airDensity"):
+            rc["airDensity"] = meta["airDensity"]
         # 机型未从文件名解析出时，回退 XML Description 前缀（如 'WT6250D220 (6250 kW)' → 'WT6250D220'）
         if not model and meta.get("description"):
             rc["turbineType"] = meta["description"].split(" ")[0]
@@ -1244,6 +1254,10 @@ def summarize_project_work_dir(work_dir, project_params=None):
         "rotor_diameter": rc.get("rotorDiameter", ""),
         "turbine_manufacturer": rc.get("manufacturer", ""),
         "turbine_description": rc.get("description", ""),
+        # 机型建链必需值：轮毂高与曲线空气密度。来自 CFT信息.txt / .wtg，缺则留空
+        # （由 build_rows 决定是否回落默认并进 missing）。
+        "turbine_hub_height": rc.get("hubHeight", ""),
+        "turbine_air_density": rc.get("airDensity", ""),
         "output_dir": rc.get("outputDir", ""),
         "output_masts": list(rc.get("outputMasts") or []),
         "mast_ids": list(rc.get("mastIds") or []),
