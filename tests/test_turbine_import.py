@@ -87,8 +87,8 @@ def _probe_rows(db, sql):
         return [[1, 1]]
     if s.startswith("SELECT COUNT(*) FROM dbo.WTTypeVersion"):
         return [[1]]
-    if s.startswith("SELECT Name, Id FROM dbo.WTTypeVersion"):
-        return [["Cp0.429", "version-1"]]
+    if s.startswith("SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion"):
+        return [["Cp0.429", "version-1", "0"]]
     if s.startswith("SELECT TOP 1 Id FROM dbo.Identities"):
         return [["owner-1"]]
     if s.startswith("SELECT TOP 1 Id FROM dbo.WTType WHERE Name="):
@@ -516,7 +516,8 @@ class _FakeVersionDb:
         self.thrust = thrust
         self.complete = complete
         self.curves = list(curves or [])      # {"id","collection","version","density","blob"}
-        self.versions = list(versions or [])  # {"id","name","type"}
+        # {"id","name","type"(=WTType_Id),"vtype"(=WTTypeVersion.Type，缺省 0)}
+        self.versions = list(versions or [])
         self.statements = []
 
     # ---- 读 ----------------------------------------------------------------
@@ -549,9 +550,10 @@ class _FakeVersionDb:
         if s.startswith("SELECT t.Id, ISNULL(t.Name"):
             ident = re.search(r"WHERE t\.Id=N'([^']*)'", s).group(1)
             return [self._id_row()] if ident == self.type_id else []
-        if s.startswith("SELECT Name, Id FROM dbo.WTTypeVersion"):
+        if s.startswith("SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion"):
             ident = re.search(r"WTType_Id=N'([^']*)'", s).group(1)
-            return sorted([[row["name"], row["id"]] for row in self.versions
+            return sorted([[row["name"], row["id"], str(row.get("vtype") or 0)]
+                           for row in self.versions
                            if row["type"] == ident])
         if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WTType WHERE Id="):
             found = re.findall(r"(?:Id|Name)=N'([^']*)'", s)
@@ -561,15 +563,16 @@ class _FakeVersionDb:
             return [[by_id, by_name, 1 if by_id and by_name else 0]]
         if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WTTypeVersion"):
             hit = re.search(r"WHERE Id=N'([^']*)' AND WTType_Id=N'([^']*)' AND "
-                            r"Name=N'((?:[^']|'')*)'", s)
+                            r"Name=N'((?:[^']|'')*)' AND ISNULL\(Type,0\)=0", s)
             named = re.search(r"WHERE WTType_Id=N'([^']*)' AND "
-                              r"Name=N'((?:[^']|'')*)'\);$", s)
+                              r"Name=N'((?:[^']|'')*)' AND ISNULL\(Type,0\)=0\);$", s)
             first = 1 if hit and any(
                 row["id"] == hit.group(1) and row["type"] == hit.group(2)
-                and row["name"] == hit.group(3) for row in self.versions) else 0
+                and row["name"] == hit.group(3)
+                and int(row.get("vtype") or 0) == 0 for row in self.versions) else 0
             second = 1 if named and any(
                 row["type"] == named.group(1) and row["name"] == named.group(2)
-                for row in self.versions) else 0
+                and int(row.get("vtype") or 0) == 0 for row in self.versions) else 0
             return [[first, second]]
         if s.startswith("SELECT COUNT(*) FROM dbo.WTTypeCurve"):
             coll = re.search(r"WTTypeCurveCollection_Id=N'([^']*)'", s).group(1)
@@ -645,6 +648,7 @@ class _FakeVersionDb:
                     r"N'([^']*)'\);", line)
                 self.versions.append({"id": m.group(1),
                                       "name": m.group(2).replace("''", "'"),
+                                      "vtype": int(m.group(6)),
                                       "type": m.group(7)})
                 last = 1
                 continue
@@ -866,7 +870,7 @@ class TestTurbineAddVersion(unittest.TestCase):
         real_query = db.query
 
         def query(_db, sql):
-            if "SELECT Name, Id FROM dbo.WTTypeVersion" in sql:
+            if "SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion" in sql:
                 raise RuntimeError("boom")
             return real_query(_db, sql)
 
@@ -917,6 +921,57 @@ class TestTurbineAddVersion(unittest.TestCase):
         self.assertTrue(res.ok, res.message)
         self.assertEqual(res.data["plan_obj"].version_name, "Cp0.500")
         self.assertIn("N'Cp0.500'", res.data["plan_obj"].sql)
+
+    def test_noise_version_row_is_not_reused_as_performance(self):
+        """Type=1（噪声）同名版本不能复用为性能版本：冲突并提示换版本名。"""
+        db = self._db()
+        db.versions = [{"id": "noise-1", "name": "Cp0.500",
+                        "type": "old-id", "vtype": 1}]
+        res, _db = self._build(db=db)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("噪声版本", res.message)
+        self.assertEqual(res.data["noise_version"]["id"], "noise-1")
+
+    def test_noise_version_row_ignored_when_performance_row_exists(self):
+        """同名 Type=0/Type=1 并存时复用 Type=0 行，不因噪声行误判不唯一。"""
+        db = self._db()
+        db.versions = [{"id": "version-1", "name": "Cp0.500",
+                        "type": "old-id", "vtype": 0},
+                       {"id": "noise-1", "name": "Cp0.500",
+                        "type": "old-id", "vtype": 1}]
+        res, _db = self._build(db=db)
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan_obj"].version_action, "reuse")
+        self.assertEqual(res.data["plan_obj"].version_id, "version-1")
+
+    def test_probe_counts_performance_and_noise_versions(self):
+        db = self._db()
+        db.versions = [{"id": "version-1", "name": "Cp0.429",
+                        "type": "old-id", "vtype": 0},
+                       {"id": "noise-1", "name": "N1",
+                        "type": "old-id", "vtype": 1}]
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            facts = t.probe_existing_type(self.DB, "WT6250D220-Test")
+        self.assertTrue(facts["checked"], facts.get("error"))
+        self.assertEqual(facts["version_count"], 2)
+        self.assertEqual(facts["performance_version_count"], 1)
+        self.assertEqual(facts["noise_version_count"], 1)
+        self.assertEqual(t._performance_version_names(facts["versions"]), ["Cp0.429"])
+        self.assertEqual([row["type"] for row in facts["versions"]], [0, 1])
+
+    def test_verify_rejects_version_row_written_as_noise_type(self):
+        """写后校验只认 Type=0 的版本行：同名行是 Type=1 时按校验失败处理。"""
+        db = self._db()
+        res, _db = self._build(db=db)
+        plan = res.data["plan_obj"]
+        db.versions.append({"id": plan.version_id, "name": plan.version_name,
+                            "type": "old-id", "vtype": 1})
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            checked = t._verify_version(self.DB, plan)
+        self.assertFalse(checked.ok)
+        self.assertEqual(checked.code, t.ImportCode.VERIFY)
+        self.assertIn("版本行写后校验不一致", checked.message)
 
     def test_apply_writes_rows_and_verifies_against_fake_db(self):
         db = self._db()
@@ -1133,6 +1188,16 @@ class TestTurbineExistingReference(unittest.TestCase):
                 self.DB, "WT6250D220-Test", "ignored", version_id="version-1")
         self.assertTrue(res.ok, res.message)
         self.assertEqual(res.data["plan"]["version_name"], "Cp0.429")
+
+    def test_noise_version_reference_is_rejected(self):
+        """Type=1 噪声版本不能当性能曲线版本「直接选用」。"""
+        db = self._db(versions=[{"id": "noise-1", "name": "N1",
+                                 "type": "old-id", "vtype": 1}])
+        with mock.patch.object(t, "_query_rows", side_effect=db.query):
+            res = t.build_existing_reference_plan(self.DB, "WT6250D220-Test", "N1")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.PRECONDITION)
+        self.assertIn("噪声版本", res.message)
 
     def test_run_verify_existing_dry_run_and_apply_write_zero_rows(self):
         for apply in (False, True):

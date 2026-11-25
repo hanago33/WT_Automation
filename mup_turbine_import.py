@@ -914,6 +914,46 @@ def build_blobs(points: list[CurvePoint], work_dir: Path, lcid: int = DEFAULT_LO
 
 
 # --- 同名机型探测（写者与链预检共用同一份判据）-----------------------------
+# WTTypeVersion.Type（VersionType 枚举）：0=性能曲线版本、1=噪声版本。
+# MUP 的版本选择器只列性能版本（IL：GetAvailableVersions 走功率曲线 Version，
+# 噪声版本只喂噪声曲线）；性能曲线追加/引用只认 Type=0。列可空，NULL 按 0 解释
+# （老库没写过 Type，按性能版本处理才是既有行为）。
+def _version_row_type(token: Any) -> int:
+    """WTTypeVersion.Type 文本 → int；空/None → 0（老库 NULL 语义），坏值拒绝。"""
+    text = str(token if token is not None else "").strip()
+    if not text or text.upper() == "NULL":
+        return 0
+    try:
+        return int(text)
+    except ValueError as exc:
+        raise RuntimeError("版本行 Type 列形状不符: {}".format(token)) from exc
+
+
+def version_row_type(token: Any) -> int:
+    """公开别名：WTTypeVersion.Type 的解释只有这一份（0=性能、1=噪声；NULL→0）。"""
+    return _version_row_type(token)
+
+
+def _is_performance_version(version: dict) -> bool:
+    try:
+        return int(version.get("type") or 0) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _load_version_rows(db: str, wttype_id: str) -> list[dict]:
+    """一个机型下的全部 WTTypeVersion 行（含 Type；调用方按性能/噪声各自过滤）。"""
+    rows = _query_rows(
+        db, "SELECT Name, Id, ISNULL(Type,0) FROM dbo.WTTypeVersion WHERE WTType_Id="
+            + _sql_literal(wttype_id) + " ORDER BY Name, Id;")
+    out: list[dict] = []
+    for row in rows:
+        row = list(row) + [""] * (3 - len(row))
+        out.append({"name": str(row[0] or ""), "id": str(row[1] or ""),
+                    "type": _version_row_type(row[2])})
+    return out
+
+
 def probe_existing_type(db: str, name: str) -> dict:
     """只读：库内同名 WTType 的存在性与「能否直接沿用」（--on-existing skip 判据）。
 
@@ -970,11 +1010,13 @@ def probe_existing_type(db: str, name: str) -> dict:
         return out
     out.update(facts)
     try:
-        versions = _query_rows(
-            db, "SELECT Name, Id FROM dbo.WTTypeVersion WHERE WTType_Id="
-                + _sql_literal(row[0]) + " ORDER BY Name, Id;")
-        out["versions"] = [{"name": v[0], "id": v[1]} for v in versions]
-        out["version_count"] = len(out["versions"])
+        versions = _load_version_rows(db, row[0])
+        out["versions"] = versions
+        out["version_count"] = len(versions)
+        out["performance_version_count"] = sum(
+            1 for v in versions if _is_performance_version(v))
+        out["noise_version_count"] = (
+            out["version_count"] - out["performance_version_count"])
     except Exception as exc:  # noqa: BLE001 —— 版本只是说明项，不单独阻断 skip
         out["version_error"] = str(exc)
 
@@ -1059,11 +1101,13 @@ def _type_by_id(db: str, type_id: str) -> dict:
     else:
         out["skip_ok"] = True
     try:
-        versions = _query_rows(
-            db, "SELECT Name, Id FROM dbo.WTTypeVersion WHERE WTType_Id="
-                + _sql_literal(row[0]) + " ORDER BY Name, Id;")
-        out["versions"] = [{"name": v[0], "id": v[1]} for v in versions]
-        out["version_count"] = len(out["versions"])
+        versions = _load_version_rows(db, row[0])
+        out["versions"] = versions
+        out["version_count"] = len(versions)
+        out["performance_version_count"] = sum(
+            1 for v in versions if _is_performance_version(v))
+        out["noise_version_count"] = (
+            out["version_count"] - out["performance_version_count"])
     except Exception as exc:  # noqa: BLE001
         out["version_error"] = str(exc)
     return out
@@ -1080,12 +1124,34 @@ def _resolve_type(db: str, type_id: Optional[str], type_name: Optional[str]) -> 
 
 
 def _version_matches(versions: list[dict], name: str,
-                     version_id: Optional[str] = None) -> list[dict]:
+                     version_id: Optional[str] = None,
+                     performance_only: bool = True) -> list[dict]:
+    """版本行匹配（Id 优先、Name 大小写不敏感）。默认只认性能版本（Type=0）。
+
+    Type=1 是噪声版本：同名噪声行不能当性能曲线版本用，也解释不了曲线侧的
+    `WTTypeCurve.Version`（噪声曲线在噪声集合里）。
+    """
+    pool = [v for v in versions or []
+            if not performance_only or _is_performance_version(v)]
     ident = str(version_id or "").strip()
     if ident:
-        return [v for v in versions if str(v.get("id") or "").lower() == ident.lower()]
+        return [v for v in pool if str(v.get("id") or "").lower() == ident.lower()]
     key = str(name or "").strip().casefold()
-    return [v for v in versions if str(v.get("name") or "").strip().casefold() == key]
+    return [v for v in pool if str(v.get("name") or "").strip().casefold() == key]
+
+
+def _noise_version_hit(versions: list[dict], name: str,
+                       version_id: Optional[str] = None) -> Optional[dict]:
+    """同名/同 Id 只命中噪声版本行（Type=1）时返回该行；否则 None。"""
+    hits = _version_matches(versions, name, version_id, performance_only=False)
+    noise = [v for v in hits if not _is_performance_version(v)]
+    return noise[0] if noise else None
+
+
+def _performance_version_names(versions: list[dict]) -> list[str]:
+    """可当性能曲线版本用的名字（Type=0，保序）。"""
+    return [str(v.get("name")) for v in versions or []
+            if _is_performance_version(v) and str(v.get("name") or "").strip()]
 
 
 # --- 版本级曲线事实（只读）：MUP 按 WTTypeCurve.Version 过滤曲线 ----------------
@@ -1116,13 +1182,17 @@ def _hex_to_text(value: Any) -> str:
         return ""
 
 
-def _curve_version_counts(db: str, collection_id: str) -> dict[str, int]:
-    """一个曲线集合的 Version → 行数（只读，供写前快照/写后「其他版本未变」比对）。"""
+def _curve_version_counts(db: str, collection_id: str, query_rows=None) -> dict[str, int]:
+    """一个曲线集合的 Version → 行数（只读，供写前快照/写后「其他版本未变」比对）。
+
+    `query_rows` 可注入调用方的只读通道（默认本模块 sqlcmd 通道）：综合写者的
+    查询通道是 `mup_synthesis_import._rows`，注入后 SQL/解码仍只有这一份实现。
+    """
     ident = str(collection_id or "").strip()
     if not ident:
         return {}
     expr = _version_hex_expr("Version")
-    rows = _query_rows(
+    rows = (query_rows or _query_rows)(
         db,
         "SELECT {expr}, COUNT(*) FROM dbo.WTTypeCurve "
         "WHERE WTTypeCurveCollection_Id={coll} GROUP BY {expr};".format(
@@ -1137,6 +1207,16 @@ def _curve_version_counts(db: str, collection_id: str) -> dict[str, int]:
             raise RuntimeError("曲线版本计数列形状不符: {}".format(row))
         counts[key] = counts.get(key, 0) + count
     return counts
+
+
+def curve_version_counts(db: str, collection_id: str,
+                         query_rows=None) -> dict[str, int]:
+    """公开别名：曲线集合的 Version → 行数（只读；跨模块共用这一份口径）。
+
+    综合 seed 快照按版本过滤曲线时复用本函数（`mup_synthesis_import`），
+    不另写一套 `WTTypeCurve.Version` 分组 SQL。
+    """
+    return _curve_version_counts(db, collection_id, query_rows=query_rows)
 
 
 def _version_curve_rows(db: str, collection_id: str, version_name: str) -> int:
@@ -1280,6 +1360,14 @@ def build_version_precheck(db: str, type_name: str, version_name: str,
             data={"existing": existing})
 
     matches = _version_matches(existing.get("versions") or [], name)
+    if not matches:
+        noise = _noise_version_hit(existing.get("versions") or [], name)
+        if noise:
+            return ImportResult(
+                False, ImportCode.CONFLICT,
+                "版本名 {} 已被噪声版本行占用（Type=1，Id={}）；噪声版本不能作为性能曲线"
+                "版本，请换 --version-name".format(name, noise.get("id") or "?"),
+                data={"existing": existing, "noise_version": noise})
     if len(matches) > 1:
         return ImportResult(
             False, ImportCode.CONFLICT,
@@ -1311,8 +1399,8 @@ def build_version_precheck(db: str, type_name: str, version_name: str,
                 "版本已存在曲线行（{}），按跳过策略不写任何行: {} / {}".format(
                     detail, existing.get("name") or type_name, canonical),
                 data={"skipped": True, "version_action": "blocked",
-                      "version_names": [v.get("name") for v in
-                                        existing.get("versions") or []],
+                      "version_names": _performance_version_names(
+                          existing.get("versions") or []),
                       **facts})
         return ImportResult(
             False, ImportCode.CONFLICT,
@@ -1577,8 +1665,18 @@ def build_existing_reference_plan(db: str, type_ref: str, version_ref: str,
             "版本引用命中 {} 行，请改用版本 Id".format(len(matches)),
             data={"existing": existing, "versions": matches})
     if not matches:
-        available = "、".join(
-            str(v.get("name")) for v in existing.get("versions") or [] if v.get("name"))
+        noise = _noise_version_hit(existing.get("versions") or [],
+                                   version_ref, version_id)
+        if noise:
+            return ImportResult(
+                False, ImportCode.PRECONDITION,
+                "机型 {} 的版本 {} 是噪声版本行（Type=1，Id={}），不能作为性能曲线"
+                "版本选用".format(existing.get("name") or type_ref,
+                                  version_ref or version_id,
+                                  noise.get("id") or "?"),
+                data={"existing": existing, "noise_version": noise})
+        available = "、".join(_performance_version_names(
+            existing.get("versions") or []))
         # 曲线侧有、版本侧没有 = 数据不一致；把两侧事实一起报出来（不静默当不存在）。
         curve_only = [text for text in curve_versions
                       if text.strip().casefold() == str(version_ref or "").strip().casefold()]
@@ -1654,9 +1752,10 @@ def _verify_version(db: str, plan: TurbineVersionPlan) -> ImportResult:
         rows = _query_rows(
             db,
             "SELECT (SELECT COUNT(*) FROM dbo.WTTypeVersion "
-            " WHERE Id={id} AND WTType_Id={type} AND Name={name}),"
+            " WHERE Id={id} AND WTType_Id={type} AND Name={name} "
+            " AND ISNULL(Type,0)=0),"
             "(SELECT COUNT(*) FROM dbo.WTTypeVersion "
-            " WHERE WTType_Id={type} AND Name={name});".format(
+            " WHERE WTType_Id={type} AND Name={name} AND ISNULL(Type,0)=0);".format(
                 id=_sql_literal(plan.version_id),
                 type=_sql_literal(plan.wttype_id),
                 name=mw._sql_text(version_name)))
@@ -2387,12 +2486,15 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
                         existing.get("reason") or "无法确认可用性", spec.name),
                     data={"existing": existing})
             message = "同名风机类型已存在，按跳过策略沿用库内既有数据: {}".format(spec.name)
-            version_names = [v.get("name") for v in existing.get("versions") or []]
+            version_names = _performance_version_names(existing.get("versions") or [])
             if not version_names:
-                message += "（库内该机型没有 WTTypeVersion 行）"
+                message += "（库内该机型没有性能版本行）"
             elif spec.version_name not in version_names:
                 message += "（库内版本名: {}；本次 version-name={!r} 未写入）".format(
                     "、".join(str(v) for v in version_names), spec.version_name)
+            if existing.get("noise_version_count"):
+                message += "（另有 {} 条噪声版本行，不计入性能版本）".format(
+                    existing["noise_version_count"])
             return ImportResult(True, ImportCode.SKIPPED, message, data={
                 "skipped": True, "existing": existing,
                 "version_names": version_names})
@@ -3264,7 +3366,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         if result.data.get("skipped"):
             existing = result.data.get("existing") or {}
             print("  skipped existing_id=" + str(existing.get("id") or "") +
-                  " versions=" + str(existing.get("version_count") or 0))
+                  " versions=" + str(existing.get("performance_version_count")
+                                       if existing.get("performance_version_count") is not None
+                                       else existing.get("version_count") or 0) +
+                  (" noise_versions=" + str(existing.get("noise_version_count"))
+                   if existing.get("noise_version_count") else ""))
         if result.data.get("replaced"):
             print("  replaced=" + json.dumps(result.data["replaced"], ensure_ascii=False))
         for issue in result.issues:
