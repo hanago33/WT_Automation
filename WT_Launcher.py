@@ -9192,7 +9192,8 @@ class LauncherApp:
                     lines = ["全链构建完成：已写入{} {}。".format(
                         "主库" if prod else "副本库", db or "（目标库）")]
                 else:
-                    lines = ["全链构建完成：本次没有写数据库（工作簿里只有离线导出页或为空）。"]
+                    lines = ["全链构建完成：本次没有写数据库（工作簿里没有任何写库环节的数据行；"
+                             "逐条原因见下方「没有执行的环节」）。"]
                 if site_ok:
                     lines.append(
                         ("站点「{}」已写入主库。MUP 连接的就是这个库，重开后"
@@ -9201,9 +9202,15 @@ class LauncherApp:
                         ("站点「{}」已写入副本库。把 MUP 切到该库并重开后，"
                          "在站点列表/站点编辑器里能看到它。".format(site)))
                 else:
+                    # site 步的真实原因由 run_chain 写进 steps[].reason（skip_kind 分类），
+                    # 这里只转述，不另造「没有站点页或该页为空」这种笼统说法。
+                    site_step = next(
+                        (s for s in steps if str(s.get("sheet") or "") == "site"), None)
+                    site_reason = str((site_step or {}).get("reason") or "").strip()
                     lines.append(
-                        "本次没有执行站点写入（工作簿里没有站点页或该页为空），"
-                        "所以该库里不会出现新站点「{}」。".format(site))
+                        "本次没有写入站点：{}该库里不会出现新站点「{}」。".format(
+                            (site_reason + "；") if site_reason else
+                            "site 步没有执行（报告未给原因）；", site))
                 ok_rows = {str(s.get("sheet") or ""): int(s.get("rows") or 0)
                            for s in ok_steps}
                 details = []
@@ -9230,8 +9237,29 @@ class LauncherApp:
                 "",
                 "本次完成 {} 个环节{}。".format(
                     len(ok_steps),
-                    "，{} 个环节未执行（工作簿里没有该页或页为空）".format(len(skipped))
-                    if skipped else ""),
+                    "，{} 个环节没有执行".format(len(skipped)) if skipped else ""),
+            ])
+            if skipped:
+                # 2026-11-26：逐条渲染 steps[].skip_kind + reason（run_chain 的单一文案口径）。
+                # 旧文案「工作簿里没有该页或页为空」把「本阶段不做 / 没声明 / 页空着 /
+                # 前置预检未过」混成一句，用户无法据此决定下一步，已删除。
+                lines.append("没有执行的环节（逐条原因）：")
+                kind_prefix = {
+                    "precheck_blocked": "【前置预检未通过】",
+                    "not_generated_by_fill": "【本阶段不自动生成】",
+                    "not_declared": "【本工作簿未声明】",
+                    "empty_page": "【页存在但为空】",
+                }
+                for step in skipped:
+                    sheet = str(step.get("sheet") or "")
+                    label = self.WIZARD_STAGE_LABELS.get(sheet, sheet or "某一步")
+                    reason = str(step.get("reason") or "").strip() or "报告未给原因"
+                    kind = str(step.get("skip_kind") or "").strip()
+                    prefix = kind_prefix.get(kind, "")
+                    if len(reason) > 240:
+                        reason = reason[:238] + "…"
+                    lines.append("· {}：{}{}".format(label, prefix, reason))
+            lines.extend([
                 "每个环节的{}行数见上面的进度列表。".format(
                     "校验" if dry_run else "写入"),
             ])

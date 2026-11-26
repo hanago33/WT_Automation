@@ -311,6 +311,39 @@ class WizardPanelHarness(unittest.TestCase):
         # 序号按真实板块次序算（element 是第 7 行），不是“成功数 +1”
         self.assertIn("第 7 步「元素」", text)
 
+    def test_plain_summary_renders_each_skip_reason_and_kind(self):
+        """2026-11-26：跳过不再是一句「没有该页或页为空」，逐条渲染 skip_kind+reason。"""
+        self.app.project_work_dir = r"D:\项目\DEMO"
+        self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")
+        report = {
+            "mode": "dry-run",
+            "steps": [
+                {"sheet": "site", "status": "ok", "rows": 1},
+                {"sheet": "config", "status": "skipped", "rows": 0,
+                 "skip_kind": "not_declared",
+                 "reason": "本工作簿未声明自定义元素配置（未声明该页）：本步无需执行。"},
+                {"sheet": "curtailment", "status": "skipped", "rows": 0,
+                 "skip_kind": "not_generated_by_fill",
+                 "reason": "当前阶段限功率需在 MUP GUI 或数据层单独录入。"},
+                {"sheet": "large-park", "status": "skipped", "rows": 0,
+                 "skip_kind": "not_generated_by_fill",
+                 "reason": "当前阶段大风场需在 MUP GUI 或数据层单独录入。"},
+                {"sheet": "export-result", "status": "skipped", "rows": 0,
+                 "skip_kind": "precheck_blocked",
+                 "reason": "导出前置预检未通过：vault 不可达；本次不导出。"},
+            ],
+            "warnings": [],
+        }
+        text = self.app._wizard_plain_summary(0, report)
+        self.assertIn("没有执行的环节（逐条原因）", text)
+        self.assertIn("【本工作簿未声明】", text)
+        self.assertIn("【本阶段不自动生成】", text)
+        self.assertIn("【前置预检未通过】", text)
+        self.assertIn("MUP GUI 或数据层单独录入", text)
+        self.assertIn("未声明自定义元素配置", text)
+        self.assertIn("vault 不可达", text)
+        self.assertNotIn("工作簿里没有该页或页为空", text)
+
     def test_plain_summary_dry_run_never_claims_write(self):
         self.app.project_work_dir = r"D:\项目\DEMO"
         self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")

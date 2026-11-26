@@ -49,7 +49,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import mup_weather_import as mw
 import mup_pcm
@@ -58,6 +58,9 @@ __all__ = [
     "ElementSpec", "ElementPlan", "parse_element_arg", "build_plan", "apply_plan",
     "run", "main", "parse_ground_elevation",
     "ConfigPlan", "build_config_plan", "apply_config_plan", "create_config",
+    # 只读预检面（Excel 编排器的 config/mapping 预检共用这几个 owner 函数：
+    # 解析与冲突判据只有一份，预检不复制 SQL/字符串判据）。
+    "resolve_config_elements_facts", "precheck_config", "precheck_mapping_config",
 ]
 
 DISC_MAST = "MTDElementMast"
@@ -155,7 +158,17 @@ def _coord_or_null(value: Optional[float]) -> str:
 
 
 # --- 解析站点/案例/配置 -------------------------------------------------------
-def _resolve_site_and_case(db: str, site: Optional[str], case: str
+def _rows(db: str, sql: str, query_rows: Optional[Callable] = None) -> list:
+    """只读查询的唯一入口：预检（Excel 编排器）可注入只读替身，写者缺省走生产通道。
+
+    预检与写者必须读同一批 SQL（同一 owner）；可注入的只是**传输层**，不是判据。
+    """
+    channel = query_rows or mw._query_rows
+    return channel(db, sql)
+
+
+def _resolve_site_and_case(db: str, site: Optional[str], case: str,
+                           query_rows: Optional[Callable] = None
                            ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     """返回 (site_id, site_name, case_id, error)。"""
     lit = mw._sql_literal
@@ -163,27 +176,34 @@ def _resolve_site_and_case(db: str, site: Optional[str], case: str
         try:
             # R2：站点名/案例名是用户可输中文的文本列，比较字面量走 _sql_text（hex）；
             # site_id/case_id 是库内 GUID，维持 lit。
-            rows = mw._query_rows(db, f"SELECT Id, Name FROM dbo.Sites WHERE Name={_sql_text(site)};")
+            rows = _rows(db, f"SELECT Id, Name FROM dbo.Sites WHERE Name={_sql_text(site)};",
+                         query_rows)
         except Exception as exc:
             return None, None, None, f"无法读取目标库: {exc}"
         if not rows:
             return None, None, None, f"站点不存在: {site}"
         if len(rows) > 1:
             return None, None, None, f"站点名不唯一: {site}（{len(rows)} 行）"
+        if len(rows[0]) < 2:
+            # 读通道返回列数不足（sqlcmd 输出被拆坏/替身桩过于宽松）：按「读不了」处理，
+            # 不当成站点存在——否则下面 rows[0][1] 会裸 IndexError 穿透预检。
+            return None, None, None, "无法读取目标库: 站点查询返回列数不足（期望 Id+Name）"
         site_id, site_name = rows[0][0], rows[0][1]
         try:
-            crows = mw._query_rows(db, f"SELECT Id FROM dbo.Cases WHERE Parent_Id={lit(site_id)} "
-                                       f"AND Name={_sql_text(case)};")
+            crows = _rows(db, f"SELECT Id FROM dbo.Cases WHERE Parent_Id={lit(site_id)} "
+                              f"AND Name={_sql_text(case)};", query_rows)
             if not crows:
-                names = mw._query_rows(db, f"SELECT Name FROM dbo.Cases WHERE Parent_Id={lit(site_id)};")
+                names = _rows(db, f"SELECT Name FROM dbo.Cases WHERE Parent_Id={lit(site_id)};",
+                              query_rows)
                 avail = "、".join(str(r[0]) for r in names) or "(无)"
                 return None, None, None, f"站点 {site} 下无计算案例 {case}（可用: {avail}）"
         except Exception as exc:
             return None, None, None, f"无法读取目标库: {exc}"
         return site_id, site_name, crows[0][0], None
     try:
-        rows = mw._query_rows(db, "SELECT c.Id, c.Parent_Id, s.Name FROM dbo.Cases c "
-                                  f"JOIN dbo.Sites s ON c.Parent_Id=s.Id WHERE c.Name={_sql_text(case)};")
+        rows = _rows(db, "SELECT c.Id, c.Parent_Id, s.Name FROM dbo.Cases c "
+                         f"JOIN dbo.Sites s ON c.Parent_Id=s.Id WHERE c.Name={_sql_text(case)};",
+                     query_rows)
     except Exception as exc:
         return None, None, None, f"无法读取目标库: {exc}"
     if not rows:
@@ -194,21 +214,24 @@ def _resolve_site_and_case(db: str, site: Optional[str], case: str
     return rows[0][1], rows[0][2], rows[0][0], None
 
 
-def _config_ids_by_name(db: str, case_id: str, config_name: str) -> list[str]:
+def _config_ids_by_name(db: str, case_id: str, config_name: str,
+                        query_rows: Optional[Callable] = None) -> list[str]:
     """该案例下名为 config_name 的配置 Id 清单（schema 无唯一约束 ⇒ 可能 >1 行）。
 
     配置名是用户可输中文的文本列，比较字面量走 _sql_text；case_id 是 GUID 维持 lit。
     """
     lit = mw._sql_literal
-    rows = mw._query_rows(db, f"SELECT Id FROM dbo.Configurations WHERE Case_Id={lit(case_id)} "
-                              f"AND Name={_sql_text(config_name)};")
+    rows = _rows(db, f"SELECT Id FROM dbo.Configurations WHERE Case_Id={lit(case_id)} "
+                     f"AND Name={_sql_text(config_name)};", query_rows)
     return [str(r[0]) for r in rows]
 
 
-def _available_config_names(db: str, case_id: str) -> str:
+def _available_config_names(db: str, case_id: str,
+                            query_rows: Optional[Callable] = None) -> str:
     """该案例现有配置名（报错用，口径同 _resolve_config 的「可用: …」）。"""
     lit = mw._sql_literal
-    rows = mw._query_rows(db, f"SELECT Name FROM dbo.Configurations WHERE Case_Id={lit(case_id)};")
+    rows = _rows(db, f"SELECT Name FROM dbo.Configurations WHERE Case_Id={lit(case_id)};",
+                 query_rows)
     return "、".join(str(r[0]) for r in rows) or "(无)"
 
 
@@ -663,13 +686,14 @@ def _decode_utf16_hex(token: Optional[str]) -> str:
     return bytes.fromhex(text).decode("utf-16-le")
 
 
-def _site_element_index(db: str, site_id: str) -> list[dict]:
+def _site_element_index(db: str, site_id: str,
+                        query_rows: Optional[Callable] = None) -> list[dict]:
     """站点下全部元素 (Id, Label, Discriminator)；Label 走 hex 通道。"""
     lit = mw._sql_literal
-    rows = mw._query_rows(
+    rows = _rows(
         db,
         "SELECT Id, CONVERT(varchar(max), CONVERT(varbinary(max), ISNULL(Label,N'')), 2), "
-        "Discriminator FROM dbo.Elements WHERE Parent_Id=" + lit(site_id) + ";")
+        "Discriminator FROM dbo.Elements WHERE Parent_Id=" + lit(site_id) + ";", query_rows)
     out: list[dict] = []
     for r in rows:
         out.append({
@@ -680,14 +704,25 @@ def _site_element_index(db: str, site_id: str) -> list[dict]:
     return out
 
 
-def _resolve_config_elements(db: str, site_id: str, site_name: str, keys: list[str]
-                             ) -> tuple[Optional[list[dict]], Optional[mw.ImportResult]]:
-    """元素标识清单 → 元素行。label 优先、元素 Id 兜底；**任何一个解析不到即拒**（不静默跳过）。"""
+def resolve_config_elements_facts(db: str, site_id: str, site_name: str,
+                                  keys: list[str],
+                                  query_rows: Optional[Callable] = None) -> dict:
+    """元素标识清单 → **结构化解析事实**（配置写者与只读预检的唯一解析口径）。
+
+    返回 ``{"resolved", "missing", "ambiguous", "duplicated", "available", "error",
+    "issues"}``：``error`` 非空表示读库失败（DB_GUARD），调用方不得把它当成「元素都在」。
+    label 优先、元素 Id 兜底；同名跨类型算 ambiguous（不猜是哪一个），清单重复算
+    duplicated——两条都与 `build_config_plan` 原先的判据逐字一致，只是把「拒」与
+    「事实」分开：预检需要知道「缺了哪几个」，而写者只需要一句可读的拒绝原因。
+    """
+    facts: dict = {"resolved": [], "missing": [], "ambiguous": [], "duplicated": [],
+                   "available": "", "error": None, "issues": []}
     try:
-        index = _site_element_index(db, site_id)
+        index = _site_element_index(db, site_id, query_rows)
     except Exception as exc:
-        return None, mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
-    available = "、".join(
+        facts["error"] = f"无法读取目标库: {exc}"
+        return facts
+    facts["available"] = "、".join(
         "%s(%s)" % (e["label"], _DISC_LABEL.get(e["discriminator"], e["discriminator"]))
         for e in index) or "(无)"
     by_label: dict[str, list[dict]] = {}
@@ -696,49 +731,62 @@ def _resolve_config_elements(db: str, site_id: str, site_name: str, keys: list[s
         by_label.setdefault(elem["label"], []).append(elem)
         by_id[elem["id"].strip().lower()] = elem
 
-    resolved: list[dict] = []
-    missing: list[str] = []
-    ambiguous: list[str] = []
-    duplicated: list[str] = []
     seen: set[str] = set()
     for key in keys:
         if key in seen:
-            duplicated.append(key)
+            facts["duplicated"].append(key)
             continue
         seen.add(key)
         hits = by_label.get(key) or []
         if len(hits) == 1:
-            resolved.append(hits[0])
+            facts["resolved"].append(hits[0])
             continue
         if len(hits) > 1:
-            ambiguous.append("%s（同名 %d 行，Id: %s）" % (
+            facts["ambiguous"].append("%s（同名 %d 行，Id: %s）" % (
                 key, len(hits), "、".join(str(e["id"]) for e in hits)))
             continue
         hit = by_id.get(key.lower())
         if hit:
-            resolved.append(hit)
+            facts["resolved"].append(hit)
         else:
-            missing.append(key)
+            facts["missing"].append(key)
     problems: list[mw.ImportIssue] = []
-    if missing:
+    if facts["missing"]:
         problems.append(mw.ImportIssue(
             mw.ImportCode.PRECONDITION,
             "站点 %s 下找不到元素: %s（该站点现有元素: %s）"
-            % (site_name, "、".join(missing), available)))
-    if ambiguous:
+            % (site_name, "、".join(facts["missing"]), facts["available"])))
+    if facts["ambiguous"]:
         problems.append(mw.ImportIssue(
             mw.ImportCode.PRECONDITION,
-            "元素在站点下不唯一（同名跨类型），请改用元素 Id: " + "；".join(ambiguous)))
-    if duplicated:
+            "元素在站点下不唯一（同名跨类型），请改用元素 Id: "
+            + "；".join(facts["ambiguous"])))
+    if facts["duplicated"]:
         problems.append(mw.ImportIssue(mw.ImportCode.INPUT,
-                                       "元素清单重复: " + "、".join(duplicated)))
+                                       "元素清单重复: " + "、".join(facts["duplicated"])))
+    facts["issues"] = problems
+    return facts
+
+
+def _resolve_config_elements(db: str, site_id: str, site_name: str, keys: list[str],
+                             query_rows: Optional[Callable] = None
+                             ) -> tuple[Optional[list[dict]], Optional[mw.ImportResult]]:
+    """元素标识清单 → 元素行。label 优先、元素 Id 兜底；**任何一个解析不到即拒**（不静默跳过）。
+
+    薄封装：解析事实归 `resolve_config_elements_facts`（配置写者与只读预检共用），
+    这里只把事实折成写者要的 (resolved, ImportResult|None)。
+    """
+    facts = resolve_config_elements_facts(db, site_id, site_name, keys, query_rows)
+    if facts["error"]:
+        return None, mw.ImportResult(False, mw.ImportCode.DB_GUARD, facts["error"])
+    problems: list[mw.ImportIssue] = facts["issues"]
     if problems:
         code = (mw.ImportCode.PRECONDITION
                 if any(p.code == mw.ImportCode.PRECONDITION for p in problems)
                 else mw.ImportCode.INPUT)
         return None, mw.ImportResult(False, code, "；".join(p.message for p in problems),
                                      issues=problems)
-    return resolved, None
+    return facts["resolved"], None
 
 
 @dataclass
@@ -798,11 +846,13 @@ def _snapshot_config(db: str, config_id: str) -> tuple[Optional[dict], Optional[
 
 def build_config_plan(db: str, config_name: str, element_keys: Optional[list[str]] = None,
                       site: Optional[str] = None, case: str = DEFAULT_CASE_NAME,
-                      replace: bool = False, allow_empty: bool = False) -> mw.ImportResult:
+                      replace: bool = False, allow_empty: bool = False,
+                      query_rows: Optional[Callable] = None) -> mw.ImportResult:
     """按**显式元素清单**建一个配置（写 Configurations + Configuration_Element）。
 
     element_keys：元素 label（站点内唯一时）或元素 Id；顺序即连接行写入顺序。
     replace：同名配置先删（旧连接行 + 旧配置行）再建，回滚脚本按快照还原旧行。
+    query_rows：只读通道（测试/预检可注入；缺省走生产 sqlcmd）。判据不随通道变。
     """
     issues: list[mw.ImportIssue] = []
     name = str(config_name or "").strip()
@@ -817,15 +867,16 @@ def build_config_plan(db: str, config_name: str, element_keys: Optional[list[str
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
 
-    site_id, site_name, case_id, err = _resolve_site_and_case(db, site, case)
+    site_id, site_name, case_id, err = _resolve_site_and_case(
+        db, site, case, query_rows)
     if err:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, err)
-    elements, bad = _resolve_config_elements(db, site_id, site_name, keys)
+    elements, bad = _resolve_config_elements(db, site_id, site_name, keys, query_rows)
     if bad:
         return bad
 
     try:
-        existing = _config_ids_by_name(db, case_id, name)
+        existing = _config_ids_by_name(db, case_id, name, query_rows)
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
     if len(existing) > 1:
@@ -835,7 +886,7 @@ def build_config_plan(db: str, config_name: str, element_keys: Optional[list[str
             "无法安全 --replace，请先人工清理" % (len(existing), name))
     if existing and not replace:
         try:
-            avail = _available_config_names(db, case_id)
+            avail = _available_config_names(db, case_id, query_rows)
         except Exception as exc:
             return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
         return mw.ImportResult(
@@ -889,6 +940,203 @@ def build_config_plan(db: str, config_name: str, element_keys: Optional[list[str
                       sql=sql, rollback_sql=rollback)
     return mw.ImportResult(True, mw.ImportCode.OK, "配置写入计划已生成",
                            data={"plan": plan.to_dict(), "plan_obj": plan})
+
+
+def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]] = None,
+                    site: Optional[str] = None, case: str = DEFAULT_CASE_NAME,
+                    replace: bool = False,
+                    declared_element_keys: Optional[list[str]] = None,
+                    site_will_be_created: bool = False,
+                    allow_empty: bool = False,
+                    query_rows: Optional[Callable] = None) -> dict:
+    """只读预检：一个 config 行能不能在本链里建成（不写库、不落盘）。
+
+    为什么放在本模块：配置写入的唯一 owner 是 `build_config_plan`，它的判据（元素
+    解析 label→Id、同名跨类型歧义、清单重复、同名配置冲突、replace 语义）全部在这里。
+    编排器如果另写一套「检查」，两套口径迟早分叉——所以预检**复用**同一批解析器
+    （`_resolve_site_and_case` / `resolve_config_elements_facts` / `_config_ids_by_name`），
+    只把「拒绝」换成「结构化事实 + 逐条原因」，不新增 SQL、不复制字符串判据。
+
+    `declared_element_keys`：本工作簿 element 页声明的元素 label。dry-run 不写库，
+    element 步产出的元素当刻不在库里——被它声明过的缺元素不是缺口（apply 时 element
+    步在本步之前建好），归入 `pending_elements`；既没声明也查不到的才是真缺口。
+    `site_will_be_created`：本工作簿 site 页声明了该站点（apply 时 site 步先建）。
+    dry-run 里站点/案例还不在库属正常，预检记 `pending` 而不是 `blocked`。
+
+    返回 dict（JSON 可序列化），`blocking` 非空即「apply 会在本步失败」：
+      status = blocked / pending（等本链更早步骤建对象）/ ready / unknown（读库失败）
+    """
+    keys = [str(k).strip() for k in (element_keys or []) if str(k or "").strip()]
+    declared = {str(k).strip() for k in (declared_element_keys or []) if str(k or "").strip()}
+    name = str(config_name or "").strip()
+    report: dict = {
+        "step": "config", "config_name": name,
+        "site": site or "", "case": str(case or DEFAULT_CASE_NAME),
+        "replace": bool(replace),
+        "ok": False, "blocking": [], "notes": [], "status": "unknown",
+        "resolved_elements": [], "pending_elements": [], "missing_elements": [],
+        "ambiguous_elements": [], "duplicated_elements": [],
+        "existing_config_ids": [], "existing_behavior": "unknown",
+        "site_checked": False, "message": "",
+    }
+    if not name:
+        report["blocking"].append("配置名不能为空")
+    if not keys and not allow_empty:
+        report["blocking"].append(
+            "配置不含任何元素（确认要建空配置请显式 allow-empty）")
+    if report["blocking"]:
+        report["status"] = "blocked"
+        report["message"] = "；".join(report["blocking"])
+        return report
+
+    site_id, site_name, case_id, err = _resolve_site_and_case(
+        db, site, case, query_rows)
+    if err:
+        if str(err).startswith("无法读取目标库"):
+            # 读通道故障 = 判不了（不是可断言的缺站点）：与全链预检同口径，
+            # unknown 不硬拦，写者执行到本步时仍会按自己的 DB_GUARD 判。
+            report["status"] = "unknown"
+            report["ok"] = True
+            report["notes"].append(err)
+            report["notes"].append("站点/案例检查未完成，本预检不阻断；写者会在本步再判")
+            report["message"] = err
+            return report
+        if site_will_be_created:
+            report["status"] = "pending"
+            report["ok"] = True
+            report["notes"].append(
+                "站点/案例尚不在目标库（{}）：本工作簿 site 页声明了该站点，apply 时 "
+                "site 步会在本步之前创建".format(err))
+            report["notes"].append(
+                "元素存在性留到 apply：本工作簿 element 页声明的元素同样由更早的 "
+                "element 步创建")
+            report["message"] = "待本链更早步骤创建站点/案例（dry-run 不写库）"
+            return report
+        report["blocking"].append(err)
+        report["status"] = "blocked"
+        report["message"] = err
+        return report
+
+    report["site_checked"] = True
+    report["site_name_resolved"] = site_name
+    facts = resolve_config_elements_facts(db, site_id, site_name, keys, query_rows)
+    if facts["error"]:
+        # 读库失败 = 判不了：不伪装成「元素缺失」（预检 unknown 不硬拦，写者会再判）。
+        report["status"] = "unknown"
+        report["message"] = facts["error"]
+        report["notes"].append("元素/同名配置检查未完成，本预检不阻断；写者会在本步再判")
+        return report
+    report["resolved_elements"] = [
+        {"id": str(e["id"]), "label": e["label"], "discriminator": e["discriminator"]}
+        for e in facts["resolved"]]
+    pending = [key for key in facts["missing"] if key in declared]
+    missing_nowhere = [key for key in facts["missing"] if key not in declared]
+    report["pending_elements"] = pending
+    report["missing_elements"] = missing_nowhere
+    report["ambiguous_elements"] = list(facts["ambiguous"])
+    report["duplicated_elements"] = list(facts["duplicated"])
+    if pending:
+        report["notes"].append(
+            "元素 {} 尚未在库里，但本工作簿 element 页声明了它们：apply 时 element 步"
+            "会在本步之前创建".format("、".join(pending)))
+    if missing_nowhere:
+        report["blocking"].append(
+            "站点 {} 下找不到元素: {}（element 页也没有声明它们；该站点现有元素: {}）"
+            .format(site_name, "、".join(missing_nowhere), facts["available"]))
+    if facts["ambiguous"]:
+        report["blocking"].append(
+            "元素在站点下不唯一（同名跨类型），请改用元素 Id: "
+            + "；".join(facts["ambiguous"]))
+    if facts["duplicated"]:
+        report["blocking"].append("元素清单重复: " + "、".join(facts["duplicated"]))
+
+    try:
+        existing = _config_ids_by_name(db, case_id, name, query_rows)
+    except Exception as exc:
+        report["existing_behavior"] = "unknown"
+        report["notes"].append("同名配置检查未完成（{}）；写者会在本步再判".format(exc))
+        existing = []
+    else:
+        report["existing_config_ids"] = [str(item) for item in existing]
+        if len(existing) > 1:
+            report["existing_behavior"] = "duplicate_ambiguous"
+            report["blocking"].append(
+                "该案例已有 {} 个同名配置「{}」((Case_Id,Name) 无唯一约束，schema 允许"
+                "同名)；写者无法安全 replace，必须先人工清理"
+                .format(len(existing), name))
+        elif len(existing) == 1 and not replace:
+            report["existing_behavior"] = "conflict"
+            try:
+                avail = _available_config_names(db, case_id, query_rows)
+            except Exception:  # noqa: BLE001 — 提示面失败不影响判据
+                avail = "(读取失败)"
+            report["blocking"].append(
+                "配置已存在: {}（该案例现有: {}）；本步会失败——要复用请把本行从 config "
+                "页删掉（或给 mapping 步 --config-name 直接复用），要重建请加 replace=true"
+                .format(name, avail))
+        elif len(existing) == 1:
+            report["existing_behavior"] = "replace"
+            report["notes"].append(
+                "同名配置已存在，replace=true：本步将先删后建（旧配置行与连接行快照进"
+                "回滚脚本，失败可还原）")
+        else:
+            report["existing_behavior"] = "create"
+
+    if report["blocking"]:
+        report["status"] = "blocked"
+    elif pending:
+        report["status"] = "pending"
+    else:
+        report["status"] = "ready"
+    report["ok"] = not report["blocking"]
+    if report["ok"]:
+        report["message"] = (
+            "配置「{}」可建（{} 个元素已解析{}；{}）".format(
+                name, len(report["resolved_elements"]),
+                "，{} 个待 element 步创建".format(len(pending)) if pending else "",
+                report["existing_behavior"]))
+    else:
+        report["message"] = "；".join(report["blocking"])
+    return report
+
+
+def precheck_mapping_config(db: str, config_name: str, site: Optional[str] = None,
+                            case: str = DEFAULT_CASE_NAME,
+                            query_rows: Optional[Callable] = None) -> dict:
+    """只读预检：mapping 行 `config-name` 指向的配置在该案例里是否存在。
+
+    与 `_require_config`（mapping 写者用的 fail-closed 解析）共用 `_resolve_site_and_case`
+    + `_config_ids_by_name`，不另写 SQL。`checked=False` 表示「判不了」（站点/案例不在库
+    或读库失败），调用方不得把判不了升级成「配置不存在」。
+    """
+    name = str(config_name or "").strip() or DEFAULT_CONFIG_NAME
+    report = {"config_name": name, "checked": False, "exists": None,
+              "config_ids": [], "available": "", "error": None, "message": ""}
+    site_id, _site_name, case_id, err = _resolve_site_and_case(
+        db, site, case, query_rows)
+    if err:
+        report["error"] = err
+        report["message"] = "无法定位案例：{}".format(err)
+        return report
+    try:
+        ids = _config_ids_by_name(db, case_id, name, query_rows)
+    except Exception as exc:  # noqa: BLE001 — 读库失败按「判不了」，不伪装成缺配置
+        report["error"] = "无法读取目标库: {}".format(exc)
+        report["message"] = report["error"]
+        return report
+    report["checked"] = True
+    report["config_ids"] = [str(item) for item in ids]
+    report["exists"] = bool(ids)
+    if not ids:
+        try:
+            report["available"] = _available_config_names(db, case_id, query_rows)
+        except Exception:  # noqa: BLE001
+            report["available"] = "(读取失败)"
+        report["message"] = "配置不存在: {}（该案例可用: {}）".format(
+            name, report["available"])
+    else:
+        report["message"] = "配置在库: {}".format(name)
+    return report
 
 
 def _verify_config(db: str, plan: ConfigPlan) -> mw.ImportResult:

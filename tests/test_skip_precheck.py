@@ -1,0 +1,479 @@
+# encoding: utf-8
+"""dry-run / 运行前预检：四项「跳过」的原因与只读前置预检（2026-11-26）。
+
+背景（用户实测）：全链构建向导勾「试运行 + 运行前全面预检」后，进度列表出现四项
+「跳过」——元素配置（config）、限功率（curtailment）、大风场（large-park）、导出结果
+（export-result），而报告只有一句「工作簿里没有该页或页为空」。用户裁决：
+  · 限功率/大风场本阶段不做可以接受，但要说明「需在 MUP GUI 或数据层单独录入」；
+  · config 与 export-result 必须做**真预检**，不能静默跳过。
+
+本文件钉住：
+  1) config 页为空 + mapping 引用 config-name     → 运行前预检阻塞并点名 mapping 行；
+  2) config 页为空 + 无引用                       → skipped，但 reason 说明「未声明，无需执行」；
+  3) config 行 elements 引用不存在的 label        → 预检阻塞（点名缺的元素）；
+  4) export-result 0 行 + vault 不可达            → 可行原因，不崩不静默；
+  5) export-result 0 行 + 输出目录不可用          → 同上；
+  6) export-result 0 行 + 前置齐备                → skipped 但「预检通过 + 本次不导出」；
+  7) curtailment/large-park 的 skip_kind 与业务文案；
+  8) 进度回调仍每步恰好一次（skipped 也是终态，且带回 skip_kind/reason）；
+  +) config 行的元素由 element 页声明（dry-run 库态不变）→ pending 不误拦；
+  +) 库内同名配置已存在且未给 replace → 预检阻塞并说明处置语义；
+  +) 页存在但只有表头 → skip_kind=empty_page；
+  +) 生成器的不产页清单与 fill 的 DROPPED_SHEETS 保持一致（镜像不漂移）。
+
+全程 mock：接口调用走注入 runner，探针/编排器读通道走注入 query_rows，
+不连库、不起子进程、不触 GUI/HASP、不实跑计算。
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import mup_element_import as element_io  # noqa: E402
+import mup_excel_build as eb  # noqa: E402
+import mup_project_excel_fill as fill  # noqa: E402
+
+HEADERS = {sheet: list(cols.keys()) for sheet, cols in eb.SHEET_COLUMNS.items()}
+SITE_NAME = "SITE1"
+CASE_NAME = "WT"
+
+
+def _write_book(sheets: dict, *, header_only=()) -> Path:
+    """sheets: {sheet: [dict, ...]}；header_only 里的页只写表头（→ empty_page）。"""
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    book.remove(book.active)
+    names = list(dict.fromkeys(list(sheets) + list(header_only)))
+    for sheet in names:
+        ws = book.create_sheet(title=sheet)
+        columns = HEADERS[sheet]
+        ws.append(columns)
+        for row in sheets.get(sheet) or []:
+            ws.append([row.get(column) for column in columns])
+    handle = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+    book.save(handle.name)
+    return Path(handle.name)
+
+
+def _literal_name(sql: str) -> str:
+    """从探针 SQL 里取回文本字面量（ASCII 走 N'…'，非 ASCII 走 UTF-16LE hex）。"""
+    match = re.search(r"0x([0-9A-Fa-f]+)", sql)
+    if match:
+        try:
+            return bytes.fromhex(match.group(1)).decode("utf-16-le")
+        except ValueError:
+            return ""
+    match = re.search(r"name=n'((?:[^']|'')*)'", sql, re.IGNORECASE)
+    if match:
+        return match.group(1).replace("''", "'")
+    match = re.search(r"=N'((?:[^']|'')*)'", sql)
+    if match:
+        return match.group(1).replace("''", "'")
+    return ""
+
+
+class FakeDb:
+    """只读通道替身：模拟 element/config/site/case 四类查询，其余计数恒 1。"""
+
+    def __init__(self, *, site_exists=True, elements=("M1",),
+                 configs=None, site=SITE_NAME, case=CASE_NAME):
+        self.site_exists = bool(site_exists)
+        self.elements = list(elements)
+        self.configs = dict(configs or {})       # name -> [config ids]
+        self.site = site
+        self.case = case
+
+    def __call__(self, db, sql):
+        low = sql.lower()
+        if "from dbo.elements where parent_id" in low and "convert(varbinary(max)" in low:
+            rows = []
+            for index, label in enumerate(self.elements, 1):
+                rows.append([
+                    str(index),
+                    label.encode("utf-16-le").hex().upper(),
+                    "MTDElementMast" if label.upper().startswith("M")
+                    else "MTDElementWindTurbine",
+                ])
+            return rows
+        if "select id from dbo.configurations where case_id" in low:
+            name = _literal_name(sql)
+            return [[config_id] for config_id in self.configs.get(name, [])]
+        if "select name from dbo.configurations where case_id" in low:
+            return [[name] for name in self.configs]
+        if "from dbo.sites where name" in low:
+            return [["1", self.site]] if self.site_exists else []
+        if "select id from dbo.cases where parent_id" in low:
+            return [["1"]]
+        if "from dbo.cases c join dbo.sites s" in low:
+            return [["1", "1", self.site]] if self.site_exists else []
+        return [["1"]]
+
+
+def _runner(calls=None):
+    def _run(script, command, work_dir):
+        if calls is not None:
+            calls.append((script, list(command), Path(work_dir)))
+        return {"exit_code": 0, "ok": True, "message": "写入并校验通过（桩）",
+                "code": "ok", "issues": [], "data": {}}
+    return _run
+
+
+def _site_row(**over):
+    row = {"name": SITE_NAME, "case-name": CASE_NAME}
+    row.update(over)
+    return row
+
+
+def _element_row(label, kind="mast", **over):
+    row = {"kind": kind, "label": label, "x": 1.0, "y": 2.0, "z": 80.0,
+           "site": SITE_NAME}
+    row.update(over)
+    return row
+
+
+def _mapping_row(**over):
+    row = {"site": SITE_NAME, "nw-x": 0.0, "nw-y": 1000.0,
+           "se-x": 1000.0, "se-y": 0.0, "height": 100.0, "step": 10.0}
+    row.update(over)
+    return row
+
+
+def _config_row(name="Nomapping", elements="M1", **over):
+    row = {"site": SITE_NAME, "name": name, "elements": elements}
+    row.update(over)
+    return row
+
+
+def _run(path, *, query=FakeDb(), apply=False, vault_root=None, out_dir=None,
+         on_step=None, on_step_start=None):
+    return eb.run_chain(
+        path, "MUPLocalDb_x_verify", apply=apply,
+        out_dir=Path(out_dir or tempfile.mkdtemp(prefix="skip_step_out_")),
+        vault_root=vault_root, query_rows=query, runner=_runner(),
+        export_runner=lambda job: {"ok": True, "message": "导出桩"},
+        case_resolver=lambda token, vault: (token, ""),
+        on_step=on_step, on_step_start=on_step_start)
+
+
+def _step(report, sheet):
+    return next(step for step in report["steps"] if step.get("sheet") == sheet)
+
+
+class TestConfigEmptyWithMappingReference(unittest.TestCase):
+    """1) config 页为空 + mapping 引用 config-name ⇒ 运行前预检阻塞。"""
+
+    def test_dry_run_blocks_and_names_mapping_row(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "mapping": [_mapping_row(**{"config-name": "Mapping"})],
+        })
+        report = _run(path)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report.get("failure_stage"), "chain")
+        joined = "\n".join(report.get("errors") or [])
+        self.assertIn("mapping 第 2 行", joined)
+        self.assertIn("Mapping", joined)
+        self.assertIn("config 页", joined)
+        self.assertIn("fail-closed", joined)
+        self.assertEqual(report["prechecks"]["mapping"]["status"], "blocked")
+        # 预检在写任何库行之前：没有任何步被执行
+        self.assertEqual(report["steps"], [])
+
+    def test_reference_created_by_config_sheet_is_allowed(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Mapping", elements="M1")],
+            "mapping": [_mapping_row(**{"config-name": "Mapping"})],
+        })
+        report = _run(path, query=FakeDb())
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(report["prechecks"]["mapping"]["status"], "ready")
+        decisions = [item["decision"] for item in report["prechecks"]["mapping"]["items"]]
+        self.assertIn("created-by-workbook", decisions)
+
+    def test_reference_to_existing_db_config_is_allowed(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "mapping": [_mapping_row(**{"config-name": "OLD_CFG"})],
+        })
+        report = _run(path, query=FakeDb(configs={"OLD_CFG": ["cfg-1"]}))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertIn("沿用库内既有配置",
+                      "\n".join(report["prechecks"]["mapping"]["warnings"]))
+
+    def test_no_link_row_does_not_require_config(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "mapping": [_mapping_row(**{"config-name": "Missing", "no-link": True})],
+        })
+        report = _run(path)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        decisions = [item["decision"] for item in report["prechecks"]["mapping"]["items"]]
+        self.assertIn("no-link", decisions)
+
+
+class TestConfigEmptyWithoutReference(unittest.TestCase):
+    """2) config 页为空 + 无引用 ⇒ skipped，但 reason 说明「未声明，无需执行」。"""
+
+    def test_skip_reason_explains_not_a_failure(self):
+        path = _write_book({"site": [_site_row()], "element": [_element_row("M1")]})
+        report = _run(path)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        step = _step(report, "config")
+        self.assertEqual(step["status"], "skipped")
+        self.assertEqual(step["skip_kind"], eb.SKIP_KIND_NOT_DECLARED)
+        self.assertIn("未声明自定义元素配置", step["reason"])
+        self.assertIn("不是预检失败", step["reason"])
+        self.assertIn("CaseElementConfiguration", step["reason"])
+        self.assertEqual(step["precheck"]["status"], "no_rows")
+
+    def test_header_only_page_reports_empty_page(self):
+        path = _write_book({"site": [_site_row()], "element": [_element_row("M1")]},
+                           header_only=("config",))
+        report = _run(path)
+        step = _step(report, "config")
+        self.assertEqual(step["status"], "skipped")
+        self.assertEqual(step["skip_kind"], eb.SKIP_KIND_EMPTY_PAGE)
+        self.assertIn("只有表头", step["reason"])
+
+
+class TestConfigRowPrecheck(unittest.TestCase):
+    """3) config 行 elements 引用不存在的 label ⇒ 预检阻塞。"""
+
+    def test_missing_label_blocks_before_any_interface_call(self):
+        calls = []
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Nomapping", elements="M1,NOPE")],
+        })
+        report = eb.run_chain(
+            path, "MUPLocalDb_x_verify", apply=False,
+            out_dir=Path(tempfile.mkdtemp(prefix="skip_step_out_")),
+            query_rows=FakeDb(), runner=_runner(calls))
+        self.assertFalse(report["ok"])
+        joined = "\n".join(report.get("errors") or [])
+        self.assertIn("config 第 2 行", joined)
+        self.assertIn("NOPE", joined)
+        self.assertIn("element 页也没有声明", joined)
+        self.assertEqual(calls, [], "预检阻塞却已经调了接口")
+        self.assertEqual(report["prechecks"]["config"]["status"], "blocked")
+
+    def test_elements_declared_by_element_sheet_are_pending_not_blocking(self):
+        """dry-run 不写库：element 页声明的元素当刻不在库里，是 pending 不是缺口。"""
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1"), _element_row("W1", kind="turbine")],
+            "config": [_config_row(name="Nomapping", elements="M1,W1")],
+        })
+        report = _run(path, query=FakeDb(elements=()))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        config_precheck = report["prechecks"]["config"]
+        self.assertEqual(config_precheck["status"], "pending")
+        self.assertEqual(config_precheck["items"][0]["pending_elements"], ["M1", "W1"])
+        self.assertFalse(config_precheck["blocking"])
+
+    def test_existing_same_name_config_without_replace_blocks(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Nomapping", elements="M1")],
+        })
+        report = _run(path, query=FakeDb(configs={"Nomapping": ["cfg-1"]}))
+        self.assertFalse(report["ok"])
+        joined = "\n".join(report.get("errors") or [])
+        self.assertIn("配置已存在", joined)
+        self.assertIn("replace=true", joined)
+        item = report["prechecks"]["config"]["items"][0]
+        self.assertEqual(item["existing_behavior"], "conflict")
+
+    def test_existing_same_name_config_with_replace_is_ready(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Nomapping", elements="M1", **{"replace": True})],
+        })
+        report = _run(path, query=FakeDb(configs={"Nomapping": ["cfg-1"]}))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        item = report["prechecks"]["config"]["items"][0]
+        self.assertEqual(item["existing_behavior"], "replace")
+        self.assertIn("先删后建", "\n".join(item["notes"]))
+
+    def test_db_read_error_is_unknown_not_blocking(self):
+        """读通道故障 = 判不了：预检不阻断，写者执行到本步仍会按 DB_GUARD 判。"""
+        class Broken(FakeDb):
+            def __call__(self, db, sql):
+                if "from dbo.sites where name" in sql.lower():
+                    raise RuntimeError("db down")
+                return super().__call__(db, sql)
+
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Nomapping", elements="M1")],
+        })
+        report = _run(path, query=Broken())
+        self.assertTrue(report["ok"], report.get("stopped"))
+        config_precheck = report["prechecks"]["config"]
+        self.assertEqual(config_precheck["status"], "unknown")
+        self.assertFalse(config_precheck["blocking"])
+
+    def test_duplicate_config_rows_are_static_errors(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Nomapping", elements="M1"),
+                       _config_row(name="Nomapping", elements="M1")],
+        })
+        report = _run(path)
+        self.assertFalse(report["ok"])
+        joined = "\n".join(report.get("errors") or [])
+        self.assertIn("同名配置", joined)
+        self.assertIn("config 第 3 行", joined)
+
+
+class TestExportPrecheck(unittest.TestCase):
+    """4/5/6) export-result 0 行的只读前置预检。"""
+
+    def _book(self):
+        return _write_book({"site": [_site_row()], "element": [_element_row("M1")]})
+
+    def test_vault_unreachable_is_actionable_and_not_silent(self):
+        vault = Path(tempfile.mkdtemp(prefix="skip_vault_")) / "missing_vault"
+        report = _run(self._book(), vault_root=str(vault))
+        self.assertTrue(report["ok"], "0 行不导出，缺 vault 不该停链")
+        step = _step(report, "export-result")
+        self.assertEqual(step["status"], "skipped")
+        self.assertEqual(step["skip_kind"], eb.SKIP_KIND_PRECHECK_BLOCKED)
+        self.assertIn("vault 不可达", step["reason"])
+        self.assertIn("本次不导出", step["reason"])
+        self.assertFalse(step["precheck"]["ok"])
+        self.assertEqual(step["precheck"]["status"], "precheck_blocked")
+        self.assertTrue([w for w in report["warnings"] if "vault 不可达" in w])
+
+    def test_output_dir_unusable_is_actionable(self):
+        blocked_path = Path(tempfile.mkdtemp(prefix="skip_out_")) / "blocked_file"
+        blocked_path.write_text("x", encoding="utf-8")
+        vault = Path(tempfile.mkdtemp(prefix="skip_vault_"))
+        report = _run(self._book(), vault_root=str(vault), out_dir=blocked_path)
+        step = _step(report, "export-result")
+        self.assertEqual(step["skip_kind"], eb.SKIP_KIND_PRECHECK_BLOCKED)
+        self.assertIn("输出目录", step["reason"])
+        self.assertIn("不是目录", step["reason"])
+        dir_checks = [check for check in step["precheck"]["checks"]
+                      if check["name"] == "output-dir"]
+        self.assertTrue(dir_checks)
+        self.assertFalse(dir_checks[0]["ok"])
+
+    def test_ready_prerequisites_keep_skipped_with_pass_note(self):
+        vault = Path(tempfile.mkdtemp(prefix="skip_vault_"))
+        out_dir = Path(tempfile.mkdtemp(prefix="skip_out_"))
+        report = _run(self._book(), vault_root=str(vault), out_dir=out_dir)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        step = _step(report, "export-result")
+        self.assertEqual(step["status"], "skipped")
+        self.assertEqual(step["skip_kind"], eb.SKIP_KIND_NOT_DECLARED)
+        self.assertIn("导出前置预检通过", step["reason"])
+        self.assertIn("本次不导出", step["reason"])
+        self.assertIn("export-result 行", step["reason"])
+        self.assertTrue(step["precheck"]["ok"])
+        self.assertEqual(step["precheck"]["status"], "ready")
+
+    def test_production_vault_guard_still_reported(self):
+        """生产 vault 只读守卫口径不变：未授权时预检如实报，不当成「已通过」。"""
+        prod_vault = Path(tempfile.mkdtemp(prefix="skip_vault_"))
+        with mock.patch.object(eb, "_production_vault_root",
+                                        return_value=prod_vault):
+            report = _run(self._book(), vault_root=str(prod_vault))
+        step = _step(report, "export-result")
+        self.assertEqual(step["skip_kind"], eb.SKIP_KIND_PRECHECK_BLOCKED)
+        self.assertIn("生产 vault", step["reason"])
+
+
+class TestCurtailmentAndLargeParkSkipKind(unittest.TestCase):
+    """7) 限功率/大风场：保持不执行，但文案/枚举说清「本阶段需单独录入」。"""
+
+    def test_business_reason_and_skip_kind(self):
+        path = _write_book({"site": [_site_row()]})
+        report = _run(path)
+        for sheet, what in (("curtailment", "限功率"), ("large-park", "大风场")):
+            step = _step(report, sheet)
+            self.assertEqual(step["status"], "skipped")
+            self.assertEqual(step["skip_kind"], eb.SKIP_KIND_NOT_GENERATED)
+            self.assertIn(what, step["reason"])
+            self.assertIn("MUP GUI 或数据层单独录入", step["reason"])
+            self.assertIn("全链构建不自动生成", step["reason"])
+
+    def test_fill_dropped_sheets_mirror_is_in_sync(self):
+        self.assertEqual(tuple(fill.DROPPED_SHEETS), eb.FILL_DROPPED_SHEETS)
+
+    def test_skip_kind_enum_is_closed(self):
+        self.assertEqual(set(eb.SKIP_KINDS),
+                         {eb.SKIP_KIND_NOT_GENERATED, eb.SKIP_KIND_NOT_DECLARED,
+                          eb.SKIP_KIND_EMPTY_PAGE, eb.SKIP_KIND_PRECHECK_BLOCKED})
+
+
+class TestProgressCallbackContract(unittest.TestCase):
+    """8) 进度回调契约不变：每步恰好一次终态，skipped 也回调并带回原因。"""
+
+    def test_every_step_terminal_once_with_skip_details(self):
+        starts = []
+        terminals = []
+        path = _write_book({"site": [_site_row()], "element": [_element_row("M1")]})
+        report = _run(path, on_step_start=lambda sheet, order, total:
+                      starts.append((sheet, order, total)),
+                      on_step=terminals.append)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(len(terminals), len(eb.CHAIN))
+        self.assertEqual([step["sheet"] for step in terminals],
+                         [step["sheet"] for step in report["steps"]])
+        self.assertEqual(len({step["sheet"] for step in terminals}), len(eb.CHAIN))
+        chain = [sheet for sheet, _section, _probe in eb.CHAIN]
+        self.assertEqual([item[1] for item in starts],
+                         [chain.index("site") + 1, chain.index("element") + 1])
+        self.assertEqual({item[2] for item in starts}, {len(eb.CHAIN)})
+        skipped = [step for step in terminals if step["status"] == "skipped"]
+        self.assertTrue(skipped)
+        for step in skipped:
+            self.assertTrue(step.get("skip_kind"), step)
+            self.assertTrue(str(step.get("reason") or "").strip(), step)
+
+
+class TestOwnerSingleSource(unittest.TestCase):
+    """预检与写者共用解析判据：同一批元素在预检与 build_config_plan 里结论一致。"""
+
+    def test_precheck_uses_owner_resolver(self):
+        with unittest.mock.patch.object(
+                element_io.mw, "_query_rows", side_effect=FakeDb(elements=("M1",))), \
+                unittest.mock.patch.object(
+                    element_io.mw, "_query_rows", side_effect=FakeDb(elements=("M1",))):
+            report = element_io.precheck_config(
+                "MUPLocalDb_x_verify", "Nomapping", ["M1", "NOPE"],
+                site=SITE_NAME, case=CASE_NAME)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["missing_elements"], ["NOPE"])
+        self.assertEqual(report["status"], "blocked")
+
+    def test_precheck_mapping_config_reads_owner_sql(self):
+        with mock.patch.object(element_io.mw, "_query_rows",
+                               side_effect=FakeDb()):
+            report = element_io.precheck_mapping_config(
+                "MUPLocalDb_x_verify", "Mapping", site=SITE_NAME, case=CASE_NAME)
+        self.assertTrue(report["checked"])
+        self.assertFalse(report["exists"])
+
+
+if __name__ == "__main__":
+    unittest.main()

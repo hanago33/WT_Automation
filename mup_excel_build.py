@@ -112,6 +112,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import mup_element_import as element_io  # 元素配置的只读预检/解析判据 owner
 import mup_file_journal  # P0-3：写盘 journal（编排器按调用派生、链尾统一收口/撤销）
 import mup_largepark_import as lp  # --mup-vault-root 判据的 owner 是写者的 looks_like_workspace
 import mup_matrix_expander as expander
@@ -205,6 +206,32 @@ SHEET_ORDER = [item[0] for item in CHAIN]
 # 与 site 两张 sheet（GUI 一个「新建工程项目」流程），它说的是板块依赖，不是 sheet
 # 之间的消费关系。
 CORE_CONTAINER_SHEETS = ("project", "site")
+
+# --- 零行步骤的跳过分类（2026-11-26） -----------------------------------------
+# 用户在向导里看到「四项跳过」时，旧报告只有一句「工作簿里没有该页或页为空」——
+# 它把四种完全不同的处境混成一句话，用户无法判断哪些是缺页、哪些是本阶段不做、
+# 哪些其实是前置缺失。skip_kind 是这条语义的唯一枚举（报告 steps[].skip_kind +
+# Launcher 摘要都读它）：
+#   · not_generated_by_fill —— 工作簿生成器（mup_project_excel_fill）按设计不产该页
+#     （curtailment / large-park 在 DROPPED_SHEETS 里）：不是用户填错，本阶段这两项
+#     需要在 MUP GUI 或数据层单独录入；
+#   · not_declared —— 该页可手填、但本次工作簿没有声明（config / export-result）：
+#     本步无需执行，不是预检失败；具体原因写进 reason；
+#   · empty_page —— 页在、只有表头（parse_workbook 的 empty_sheets）：声明了却没数据行；
+#   · precheck_blocked —— 零行但**只读前置预检**发现缺口（今天只有 export-result：
+#     vault 不可达/输出目录不可用）。零行 ⇒ 本次不导出，所以不停链，但报告必须写明
+#     「真导出前要先修什么」，不能留到以后才炸。
+SKIP_KIND_NOT_GENERATED = "not_generated_by_fill"
+SKIP_KIND_NOT_DECLARED = "not_declared"
+SKIP_KIND_EMPTY_PAGE = "empty_page"
+SKIP_KIND_PRECHECK_BLOCKED = "precheck_blocked"
+SKIP_KINDS = (SKIP_KIND_NOT_GENERATED, SKIP_KIND_NOT_DECLARED,
+              SKIP_KIND_EMPTY_PAGE, SKIP_KIND_PRECHECK_BLOCKED)
+
+# 工作簿生成器按设计丢弃的页（mup_project_excel_fill.DROPPED_SHEETS 的只读镜像）。
+# 不从 fill 模块 import：run_chain 不该为了「解释跳过」绑死在生成器的实现上；
+# 这里是「跳过的业务语义」清单，生成器改了要同步（tests 里有断言钉住两者一致）。
+FILL_DROPPED_SHEETS = ("curtailment", "large-park", "export-result")
 
 # sheet → 它这一行真需要的站点容器（缺失即报错，不看库）。weather 气候与 turbine
 # 机型都是库内独立对象（不挂站点也不挂工程），site 自己也不依赖工程容器。
@@ -1885,6 +1912,44 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         where = "site 第 {} 行".format(row["_row"])
         if row.get("wkt-file"):
             _resolve_check_path("wkt-file", row["wkt-file"], row, base_dirs, errors, where)
+
+    # --- config（元素配置）静态校验 ------------------------------------------------
+    # 两条判据原来只活在 build_argv 里（BuildError 在链跑到本步才抛，并被队列级异常
+    # 收敛成「队列级异常中止」）：输入问题该在校验期以清晰的 exit 2 报文拦住。
+    # 只做**不看库**的判据（空清单/同作用域重名/与 element config-create 撞名）；
+    # 「元素在不在库、同名配置是否已存在」归 mup_element_import.precheck_config（只读、
+    # 单一 owner），在 run_chain 的运行前预检里跑。
+    config_scope_names: dict[tuple, dict] = {}
+    config_rows = tables.get("config", [])
+    for row in config_rows:
+        where = "config 第 {} 行".format(row["_row"])
+        items = _split_element_list(row.get("elements"))
+        if not items:
+            errors.append("{} elements 为空：配置组成必须显式列出（Excel 面不建空配置）"
+                          .format(where))
+        scope = (str(row.get("site") or default_site or ""),
+                 str(row.get("case") or element_io.DEFAULT_CASE_NAME),
+                 str(row.get("name") or "").strip())
+        other = config_scope_names.get(scope)
+        if other is not None:
+            errors.append("{} 与 config 第 {} 行是同一站点/案例下的同名配置「{}」："
+                          "一个配置只能声明一行（同名配置会被第二个调用以 CONFLICT 拒）"
+                          .format(where, other["_row"], scope[2]))
+        else:
+            config_scope_names[scope] = row
+    # element 页的 config-create 也在建配置：与 config 页同作用域同名 = 第二次调用必 CONFLICT。
+    for row in tables.get("element", []):
+        if not row.get("config-create"):
+            continue
+        scope = (str(row.get("site") or default_site or ""),
+                 str(row.get("case") or element_io.DEFAULT_CASE_NAME),
+                 str(row.get("config") or "").strip())
+        if scope in config_scope_names:
+            errors.append(
+                "element 第 {} 行 config-create=true 要建配置「{}」，与 config 第 {} 行的"
+                "同名配置重复：两者都写 Configurations，第二个调用必 CONFLICT；"
+                "请只在其中一处声明".format(
+                    row["_row"], scope[2], config_scope_names[scope]["_row"]))
 
     terrain_rows = tables.get("terrain", [])
     for row in terrain_rows:
@@ -4650,6 +4715,460 @@ def _evaluate_turbine_preflight(report: dict,
     return blocking, warnings_out
 
 
+def _site_declared_in_workbook(tables: dict, site: str) -> bool:
+    """本工作簿 site 页是否声明了该站点（apply 时 site 步会在下游步之前创建它）。"""
+    name = str(site or "").strip()
+    if not name:
+        return False
+    return any(str(row.get("name") or "").strip() == name
+               for row in tables.get("site") or [])
+
+
+def _declared_element_labels(tables: dict, site: str, case: str,
+                             default_site: Optional[str]) -> dict[str, int]:
+    """element 页声明的 label → 出现次数（同站点/同案例口径，与写者的解析作用域一致）。
+
+    预检用：dry-run 不写库，element 步的产物当刻不在库里；只要本工作簿声明了该
+    label，就把它归入「待 element 步创建」而不是「缺元素」。同 label 出现两次说明
+    工作簿自己就有歧义（写者按同名跨类型拒），预检据此报 blocking。
+    """
+    counts: dict[str, int] = {}
+    wanted_case = str(case or element_io.DEFAULT_CASE_NAME)
+    for row in tables.get("element") or []:
+        row_site = str(row.get("site") or default_site or "")
+        if site and row_site and row_site != site:
+            continue
+        if str(row.get("case") or element_io.DEFAULT_CASE_NAME) != wanted_case:
+            continue
+        label = str(row.get("label") or "").strip()
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
+def _config_step_precheck(tables: dict, db: str,
+                          default_site: Optional[str],
+                          reader: Optional[Callable] = None) -> dict:
+    """config 步的只读运行前预检（0 行也跑：给出「为什么没有行」的业务解释）。
+
+    判据 owner 是 `mup_element_import.precheck_config`（与写者 `build_config_plan`
+    共用解析/冲突判据）；编排器只负责把工作簿侧事实喂进去、把 blocking 汇总成链级
+    预检项。全程只读：不写库、不写盘、不发计算。
+    """
+    rows = tables.get("config") or []
+    report: dict = {
+        "step": "config", "rows": len(rows), "status": "no_rows",
+        "ok": True, "blocking": [], "warnings": [], "items": [],
+        "created_configs": [], "skip_kind": "", "reason": "",
+    }
+    if not rows:
+        return report
+    for row in rows:
+        site = str(row.get("site") or default_site or "")
+        case = str(row.get("case") or element_io.DEFAULT_CASE_NAME)
+        name = str(row.get("name") or "").strip()
+        labels = _declared_element_labels(tables, site, case, default_site)
+        # 同 label 出现多次：工作簿自己就分不清是哪一个元素（写者按同名跨类型拒）。
+        ambiguous_local = {label for label, count in labels.items() if count > 1}
+        try:
+            item = element_io.precheck_config(
+                db, name, _split_element_list(row.get("elements")),
+                site=site or None, case=case, replace=bool(row.get("replace")),
+                declared_element_keys=[label for label in labels if label not in ambiguous_local],
+                site_will_be_created=_site_declared_in_workbook(tables, site),
+                query_rows=reader)
+        except Exception as exc:  # noqa: BLE001 — 预检自身异常不得打断链（写者会再判）
+            item = {"step": "config", "config_name": name, "site": site, "case": case,
+                    "ok": True, "blocking": [], "notes": [], "status": "unknown",
+                    "existing_behavior": "unknown", "resolved_elements": [],
+                    "pending_elements": [], "missing_elements": [],
+                    "ambiguous_elements": [], "duplicated_elements": [],
+                    "existing_config_ids": [],
+                    "message": "预检未完成：{}（写者会在本步再判）".format(exc)}
+        item["row"] = row.get("_row")
+        item["scope"] = {"site": site, "case": case}
+        for label in sorted(ambiguous_local):
+            item["blocking"].append(
+                "元素 label「{}」在 element 页出现 {} 次（同站点/同案例）：同名跨类型"
+                "无法自动定位，请在 elements 列改填元素 Id 或先在 element 页消歧"
+                .format(label, labels[label]))
+            item["ok"] = False
+            if item.get("status") != "blocked":
+                item["status"] = "blocked"
+                item["message"] = "；".join(item["blocking"])
+        report["items"].append(item)
+        if name:
+            report["created_configs"].append(
+                {"site": site, "name": name, "row": row.get("_row")})
+        report["blocking"].extend(
+            "config 第 {} 行：{}".format(row.get("_row"), message)
+            for message in item["blocking"])
+        report["warnings"].extend(item.get("notes") or [])
+        # 未给 case 且 site 页声明了非默认案例：写者按 WT 建，mapping 按站点案例解析，
+        # 两处可能对不上——提前提示（不拦，写者会给出更具体的拒绝）。
+        if not row.get("case"):
+            site_row = next((item for item in tables.get("site") or []
+                             if str(item.get("name") or "").strip() == site), None)
+            declared_case = str((site_row or {}).get("case-name") or "").strip()
+            if declared_case and declared_case != element_io.DEFAULT_CASE_NAME:
+                report["warnings"].append(
+                    "config 第 {} 行未给 case：写者默认案例 {}，而 site 页声明的是 {}"
+                    "——请显式填 case 列".format(
+                        row.get("_row"), element_io.DEFAULT_CASE_NAME, declared_case))
+    report["ok"] = not report["blocking"]
+    any_pending = any(item.get("status") == "pending" for item in report["items"])
+    any_unknown = any(item.get("status") == "unknown" for item in report["items"])
+    report["status"] = ("blocked" if report["blocking"]
+                        else ("pending" if any_pending
+                              else ("unknown" if any_unknown else "ready")))
+    report["message"] = ("全部 {} 行配置通过只读预检".format(len(rows))
+                         if report["ok"] else "；".join(report["blocking"]))
+    if report["ok"] and any_pending:
+        report["message"] += "（部分元素待本链更早的 element 步创建；dry-run 不写库）"
+    elif report["ok"] and any_unknown:
+        report["message"] += "（读通道未完成，预检不阻断；写者会在本步再判）"
+    return report
+
+
+def _mapping_config_ref_prechecks(tables: dict, db: str, default_site: Optional[str],
+                                  created_configs: list[dict],
+                                  reader: Optional[Callable] = None
+                                  ) -> tuple[list[str], list[str], list[dict]]:
+    """mapping 页 `config-name` 的交叉一致性预检 → (blocking, warnings, items)。
+
+    写者 `mup_mapping_import` 在 link_configuration=True 时调
+    `mup_element_import._require_config` **fail-closed**：配置不存在 ⇒ 本步失败。
+    旧编排器只在 mapping 步才暴露这条——apply 时 element/config 步已经写过库，用户
+    看到的是链中段失败。这里提前到运行前预检：
+      · 本工作簿 config 页 / element config-create 会建的配置 ⇒ 通过（更早的步建它）；
+      · site 页声明的新站点 + 默认配置 CaseElementConfiguration ⇒ site 步创建，通过；
+      · 其余 → 只读查库（owner `precheck_mapping_config`）：存在则「沿用库内配置」，
+        不存在即 blocking 并点名 mapping 行；
+      · 判不了（站点/案例不在库、读库失败）⇒ 提示不拦（不把 unknown 升级成缺配置）。
+    """
+    blocking: list[str] = []
+    warnings: list[str] = []
+    items: list[dict] = []
+    created = {(str(item.get("site") or "").casefold(),
+                str(item.get("name") or "").casefold())
+               for item in created_configs or []}
+    for row in tables.get("mapping") or []:
+        name = str(row.get("config-name") or "").strip() or element_io.DEFAULT_CONFIG_NAME
+        if row.get("no-link"):
+            items.append({"row": row.get("_row"), "config_name": name,
+                          "decision": "no-link", "message": "no-link=true：本行不挂配置"})
+            continue
+        site = str(row.get("site") or default_site or "")
+        site_row = next((item for item in tables.get("site") or []
+                         if str(item.get("name") or "").strip() == site), None)
+        case = str((site_row or {}).get("case-name") or "").strip() \
+            or element_io.DEFAULT_CASE_NAME
+        key = (site.casefold(), name.casefold())
+        if key in created:
+            items.append({"row": row.get("_row"), "config_name": name,
+                          "decision": "created-by-workbook",
+                          "message": "本工作簿 config/config-create 会创建该配置"})
+            continue
+        if (name.casefold() == element_io.DEFAULT_CONFIG_NAME.casefold()
+                and _site_declared_in_workbook(tables, site)):
+            items.append({"row": row.get("_row"), "config_name": name,
+                          "decision": "site-default-config",
+                          "message": "site 步会为新建站点创建默认配置"})
+            continue
+        try:
+            facts = element_io.precheck_mapping_config(
+                db, name, site=site or None, case=case, query_rows=reader)
+        except Exception as exc:  # noqa: BLE001 — 预检自身异常不得打断链
+            facts = {"config_name": name, "checked": False, "exists": None,
+                     "config_ids": [], "available": "",
+                     "error": "预检未完成：{}".format(exc),
+                     "message": "预检未完成：{}".format(exc)}
+        item = {"row": row.get("_row"), "config_name": name}
+        item.update(facts)
+        items.append(item)
+        if not facts.get("checked"):
+            warnings.append(
+                "mapping 第 {} 行 config-name「{}」：无法预检（{}）——写者会在本步再判"
+                .format(row.get("_row"), name, facts.get("error") or "unknown"))
+            continue
+        if facts.get("exists"):
+            warnings.append(
+                "mapping 第 {} 行 config-name「{}」：沿用库内既有配置".format(
+                    row.get("_row"), name))
+            continue
+        blocking.append(
+            "mapping 第 {} 行 config-name「{}」在目标案例里不存在（{}）；本工作簿既没有 "
+            "config 页行、也没有 element config-create 声明要建它——绘图步会 fail-closed "
+            "（mup_mapping_import 用 --config-name 挂配置，缺配置即拒）。"
+            "修法：给 config 页补一行「{}」，或在该行加 no-link=true（明确只写绘图元素），"
+            "或改填库内已有配置名".format(
+                row.get("_row"), name, facts.get("message") or "库内查无此配置", name))
+    return blocking, warnings, items
+
+
+def _nearest_existing_dir(path: Path) -> Optional[Path]:
+    current = path
+    while True:
+        try:
+            if current.exists():
+                return current
+        except OSError:
+            return None
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
+def _check_output_dir(path_text: str, apply: bool) -> dict:
+    """只读判「导出输出/下载目录」是否可用。
+
+    dry-run 只判「存在且是目录」或「父链可创建」（不写任何探测文件）；apply 才用
+    临时文件探可写性并立即删除（任务口径允许的写探测；不写 vault、不写库）。
+    """
+    text = str(path_text or "").strip()
+    if not text:
+        return {"ok": False, "detail": "输出目录为空（output-dir 缺失）"}
+    path = Path(text)
+    try:
+        exists = path.exists()
+    except OSError as exc:
+        return {"ok": False, "detail": "输出目录不可访问：{}（{}）".format(text, exc)}
+    if exists:
+        if not path.is_dir():
+            return {"ok": False, "detail": "输出目录路径存在但不是目录：{}".format(text)}
+        if apply:
+            try:
+                import tempfile as _tempfile
+                with _tempfile.NamedTemporaryFile(dir=str(path), prefix=".wt_probe_",
+                                                  delete=True):
+                    pass
+            except OSError as exc:
+                return {"ok": False, "detail": "输出目录不可写：{}（{}）".format(text, exc)}
+            return {"ok": True, "detail": "目录存在且可写：{}".format(text)}
+        return {"ok": True, "detail": "目录存在（dry-run 不写探测文件）：{}".format(text)}
+    anchor = _nearest_existing_dir(path)
+    if anchor is None or not anchor.is_dir():
+        return {"ok": False,
+                "detail": "输出目录及其父链都不可用（写者 apply 时会创建目录，但父链不成立）：{}"
+                          .format(text)}
+    return {"ok": True,
+            "detail": "目录尚不存在，父目录可用（写者 apply 时创建）：{}".format(text)}
+
+
+def _export_step_precheck(rows: list[dict], *, db: str, vault_root,
+                          out_dir: Path, apply: bool, default_site: Optional[str],
+                          base_dirs: list[Path],
+                          allow_production_vault_readonly: bool,
+                          page_empty: bool = False) -> dict:
+    """export-result 步的只读前置预检（0 行也跑）。
+
+    0 行时工作簿没有 output-dir/case/synthesis 可读，预检给「能查的都查了」的结论：
+      · vault：可接通？生产 vault 只读守卫口径不变（copy_vault_verdict，不改判据）；
+      · 输出目录：用本次 `--out-dir`（产物目录）判存在/可创建/（apply 才）可写；
+      · Case：无导出行 ⇒ 无令牌可解析，如实记「不适用」而不是判失败；
+      · server-result：无导出行 ⇒ 不适用。
+    有行时只做静态行解析 + vault/目录事实，身份链仍归本步执行通道（fail-closed）。
+    """
+    rows_state = "导出结果页只有表头、没有数据行" if page_empty         else "本工作簿未声明导出结果行"
+    report: dict = {
+        "step": "export-result", "rows": len(rows), "ok": True, "status": "ready",
+        "checks": [], "blocking": [], "notes": [], "vault": {},
+        "output_dirs": [], "cases": [], "server_result_rows": 0, "reason": "",
+    }
+
+    # --- vault ------------------------------------------------------------------
+    vault_check: dict = {"name": "vault", "ok": None, "detail": ""}
+    if not vault_root:
+        vault_check["detail"] = ("未提供 vault 根（--vault-root）：本次无导出行时不检查；"
+                                 "加了导出行时写者会以「缺少 vault 根」拒绝")
+    else:
+        verdict_name = "ok"
+        if not allow_production_vault_readonly:
+            try:
+                import mup_paths
+                verdict, detail = mup_paths.copy_vault_verdict(
+                    vault_root, _production_vault_root())
+            except Exception as exc:  # noqa: BLE001 — 预检自身的判定失败不得打断链
+                verdict, detail = "unknown-error", str(exc)
+            if verdict != "ok":
+                verdict_name = "prod-guard"
+                vault_check["ok"] = False
+                vault_check["detail"] = (
+                    "vault 指向/无法证明不是生产 vault（{}）；真导出会被 export 通道拒绝"
+                    "（如确需只读导出生产源，显式加 --allow-production-vault-readonly）"
+                    .format(detail or verdict))
+        if vault_check["ok"] is None:
+            if mvw.is_ftp_uri(str(vault_root)):
+                backend = None
+                try:
+                    backend = mvw.build(vault_root, require_dir=False)
+                    probed = mvw.probe_exists(backend, ".wt_export_precheck_probe")
+                    if probed.get("error"):
+                        vault_check["ok"] = False
+                        vault_check["detail"] = "vault 不可达（FTP：{}）".format(
+                            probed["error"])
+                    else:
+                        vault_check["ok"] = True
+                        vault_check["detail"] = "vault 可接通（FTP：{}）".format(
+                            probed.get("uri") or vault_root)
+                except (mvw.VaultError, OSError) as exc:
+                    vault_check["ok"] = False
+                    vault_check["detail"] = "vault 不可达（FTP 配置/连接失败：{}）".format(exc)
+                finally:
+                    if backend is not None:
+                        try:
+                            backend.close()
+                        except Exception:  # noqa: BLE001 — 关闭失败不改变结论
+                            pass
+            else:
+                try:
+                    is_dir = Path(str(vault_root)).is_dir()
+                except OSError:
+                    is_dir = False
+                vault_check["ok"] = bool(is_dir)
+                vault_check["detail"] = (
+                    "vault 目录存在：{}".format(vault_root) if is_dir
+                    else "vault 不可达：本地 vault 目录不存在或不可访问：{}".format(vault_root))
+        report["vault"] = {"root": str(vault_root), "guard": verdict_name,
+                           "ok": vault_check["ok"], "detail": vault_check["detail"]}
+    report["checks"].append(vault_check)
+
+    # --- 输出目录 ---------------------------------------------------------------
+    output_dirs: list[str] = []
+    if rows:
+        for row in rows:
+            job, static_error = _export_job_from_row(row, default_site, base_dirs)
+            if static_error:
+                report["notes"].append(
+                    "export-result 第 {} 行静态解析失败（本步会 fail-closed）：{}".format(
+                        row.get("_row"), static_error))
+                continue
+            output_dirs.append(str(job["output_dir"]))
+            report["cases"].append({"row": row.get("_row"),
+                                    "case_token": job["case_token"]})
+            if job.get("server_result"):
+                report["server_result_rows"] += 1
+    else:
+        output_dirs.append(str(out_dir))
+    seen_dirs: set[str] = set()
+    for dir_text in output_dirs:
+        if dir_text in seen_dirs:
+            continue
+        seen_dirs.add(dir_text)
+        dir_check = {"name": "output-dir", "path": dir_text}
+        dir_check.update(_check_output_dir(dir_text, apply))
+        report["checks"].append(dir_check)
+        report["output_dirs"].append(dir_text)
+
+    # --- Case / server-result 通道 ----------------------------------------------
+    if rows:
+        report["checks"].append({
+            "name": "case", "ok": None,
+            "detail": "已静态解析出 {} 个 Case 令牌；身份链解析（resolve_case_prefix，"
+                      "多 Case 不给兜底）归本步执行通道".format(len(report["cases"]))})
+        report["checks"].append({
+            "name": "server-result", "ok": None,
+            "detail": ("{} 行声明 server-result：dry-run 只读元数据，apply 经宿主 fetch "
+                       "下载到 <output-dir>/_server_fetch".format(
+                           report["server_result_rows"]))
+            if report["server_result_rows"] else "本工作簿没有 server-result 行"})
+    else:
+        report["checks"].append({
+            "name": "case", "ok": None,
+            "detail": "{}：无 Case 令牌可解析（不适用，不是失败）".format(rows_state)})
+        report["checks"].append({
+            "name": "server-result", "ok": None,
+            "detail": "{}：服务器结果通道不适用".format(rows_state)})
+
+    # --- 结论 -------------------------------------------------------------------
+    failing = [check for check in report["checks"] if check.get("ok") is False]
+    if rows:
+        # 有行：本步自己 fail-closed，预检只报事实，不改链语义（既有 dry-run/apply 契约）。
+        report["ok"] = not failing
+        report["status"] = "ready" if report["ok"] else "attention"
+        report["reason"] = (
+            "导出前置预检通过（{} 行）".format(len(rows)) if report["ok"]
+            else "导出前置预检发现问题（本步执行时会 fail-closed）：" + "；".join(
+                str(check.get("detail") or "") for check in failing))
+        return report
+    if failing:
+        report["ok"] = False
+        report["status"] = "precheck_blocked"
+        report["blocking"] = [str(check.get("detail") or "") for check in failing]
+        report["reason"] = (
+            "导出前置预检未通过：{}。{}，本次不导出（不是链失败）；"
+            "但真导出前必须先修好上述前置，否则到导出时才会失败。".format(
+                "；".join(report["blocking"]), rows_state))
+        return report
+    report["ok"] = True
+    report["status"] = "ready"
+    report["reason"] = (
+        "导出前置预检通过（{}；输出目录：{}；无导出行 ⇒ 无 Case 可解析）。"
+        "{}，本次不导出；需要导出请在 Simple 模式的「导出计算结果」"
+        "里执行，或给工作簿补 export-result 行后重跑。".format(
+            report["vault"].get("detail") or "vault 未提供",
+            "；".join(report["output_dirs"]) or "（无）", rows_state))
+    return report
+
+
+def _skip_kind_for(sheet: str, empty_sheets) -> str:
+    """零行步骤的 skip_kind：页在但空 / 生成器按设计不产 / 本工作簿没声明。
+
+    判据只用 parse_workbook 的事实（empty_sheets）与生成器的既定行为清单，
+    不猜库态。export-result 归 `not_declared`：用户要看到的重点是「本工作簿没声明
+    导出行」（reason 里再说明生成器按设计不产该页），与「本阶段不做」的
+    curtailment/large-park 区分开。
+    """
+    if sheet in set(empty_sheets or ()):
+        return SKIP_KIND_EMPTY_PAGE
+    if sheet in FILL_DROPPED_SHEETS and sheet not in ("export-result",):
+        return SKIP_KIND_NOT_GENERATED
+    return SKIP_KIND_NOT_DECLARED
+
+
+def _skip_reason(sheet: str, skip_kind: str, tables: dict,
+                 default_site: Optional[str]) -> str:
+    """零行步骤的业务解释（唯一文案 owner；Launcher/报告都读 steps[].reason）。
+
+    旧文案「工作簿里没有该页或页为空」被删除：它把「本阶段不做」「没声明」
+    「声明了但空着」混为一谈，用户无法据此决定下一步。
+    """
+    page_state = "只有表头、没有数据行" if skip_kind == SKIP_KIND_EMPTY_PAGE \
+        else "未声明该页"
+    if sheet in ("curtailment", "large-park"):
+        what = "限功率" if sheet == "curtailment" else "大风场"
+        sheet_label = "限功率（curtailment）" if sheet == "curtailment" \
+            else "大风场（large-park）"
+        if skip_kind == SKIP_KIND_EMPTY_PAGE:
+            return (
+                "本工作簿的{sheet}页只有表头、没有数据行。当前阶段{what}需在 MUP GUI 或"
+                "数据层单独录入，全链构建不自动生成；不影响本次建站的其他环节。"
+                .format(what=what, sheet=sheet_label))
+        return (
+            "本工作簿未生成{what}配置行（未声明该页）：工作簿生成器按设计不产出"
+            "{sheet}页（DROPPED_SHEETS）。当前阶段{what}需在 MUP GUI 或数据层单独录入，"
+            "全链构建不自动生成；不影响本次建站的其他环节。".format(
+                what=what, sheet=sheet_label))
+    if sheet == "config":
+        return (
+            "本工作簿未声明自定义元素配置（{state}）：默认配置 "
+            "CaseElementConfiguration 由 site 步创建，元素→配置挂载由 element 步完成，"
+            "本步无需执行——不是预检失败。若需要 Nomapping/Mapping 这类自定义配置："
+            "按「标准：3×Nomapping + 1×Mapping」版式重新生成工作簿（会产出 config 两行；"
+            "工作簿生成器在「单张首种子」版式或旧版生成器/旧工作簿里不产这一页），"
+            "或手工补 config 页（列：site/case/name/elements/replace）。"
+            .format(state=page_state))
+    if sheet == "export-result":
+        # 0 行的正式文案由 _export_step_precheck 给（带预检明细）；这里只是兜底。
+        return (
+            "本工作簿未声明导出结果行（{state}）：本次不导出。需要导出请在 Simple 模式"
+            "的「导出计算结果」里执行，或补 export-result 行后重跑。".format(
+                state=page_state))
+    return ("本工作簿未声明该页数据行（{state}）：本步无需执行，不是预检失败。"
+            .format(state=page_state))
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -5073,6 +5592,34 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         default_site)
     blocking, advisories = _downgrade_seed_pcm_blocking(
         tables, blocking, advisories, default_site=default_site, probe_site=default_site)
+
+    # 2026-11-26：元素配置（config）与 mapping 的 config-name 交叉一致性预检。
+    # 为什么在写任何东西之前跑：config 行的元素解析/同名冲突是写者 owner 的判据，
+    # 但旧链把它留到 config 步（apply 时 element/config 已写过库）才报；mapping 的
+    # 悬空 config-name 更晚，到 mapping 步才以 PRECONDITION 失败。这里一次问清：
+    #   · config 有行 → 逐行只读预检（元素/同名/重复），blocking 即停链；
+    #   · config 无行 → 不 blocker（本步无需执行），但报告要给出「为什么没有行」；
+    #   · mapping 引用 config-name → 本工作簿会建的 / 库内已有的都放行，悬空的阻塞。
+    config_precheck = _config_step_precheck(tables, db, default_site, reader)
+    mapping_blocking, mapping_warnings, mapping_items = _mapping_config_ref_prechecks(
+        tables, db, default_site, config_precheck.get("created_configs") or [], reader)
+    mapping_precheck = {"step": "mapping", "rows": len(tables.get("mapping") or []),
+                         "ok": not mapping_blocking, "blocking": mapping_blocking,
+                         "warnings": mapping_warnings, "items": mapping_items,
+                         "status": "blocked" if mapping_blocking else "ready"}
+    for message in config_precheck.get("blocking") or []:
+        blocking.append({"section": "config", "kind": "precheck",
+                         "probe": None, "message": message})
+    for message in mapping_blocking:
+        blocking.append({"section": "mapping", "kind": "precheck",
+                         "probe": None, "message": message})
+    for message in (config_precheck.get("warnings") or []) + mapping_warnings:
+        warnings.append("[预检-提示] " + message)
+    if config_precheck.get("blocking"):
+        config_precheck["status"] = "blocked"
+        config_precheck["ok"] = False
+    if mapping_blocking:
+        mapping_precheck["status"] = "blocked"
     # blocking 是**失败原因**，必须同时进 errors：只看 errors 的调用方（Excel 驱动脚本、
     # 监控、人工排障）此前拿到的是 {ok:false, steps:[], errors:[]} —— 报了失败却没说为什么。
     # warnings 保留同样的逐条文本（既有报告/测试按 warnings 读，不能删）。
@@ -5093,11 +5640,40 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 # 退出码仍按 EXIT_CHAIN（常量注释：预检或某一步失败）。failure_stage 只
                 # 供 main() 区分这两种失败，不是新的错误载体。
                 "failure_stage": "chain",
+                "prechecks": {"config": config_precheck, "mapping": mapping_precheck},
                 "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
                 "tile_plan": tile_plan}
 
     # 运行前预检（用户第 2 条）：在写任何库行/文件之前，把「vault 已存在同名文件」
     # 与「库内同名」一次报清。处置策略由调用方（总控台对话框）决定后带 policy 重跑。
+    #
+    # 2026-11-26：export-result 步的只读前置预检（0 行也跑）先行算出。
+    # 旧链对「0 行」只有 skipped：vault 能不能接通、输出目录是否可用、Case 是否可解析
+    # 一概不查，用户到真导出时才撞墙。结论进 steps[].precheck 与报告 prechecks；
+    # 0 行时不改链语义（本次不导出 ⇒ 不停链），但 reason 必须写明「预检通过/未通过」。
+    try:
+        export_precheck = _export_step_precheck(
+            tables.get("export-result") or [], db=db, vault_root=vault_root,
+            out_dir=out_dir_path, apply=apply, default_site=default_site,
+            base_dirs=base_dirs,
+            allow_production_vault_readonly=(
+                allow_production_vault_readonly
+                or (allow_prod and is_prod_db(db))),
+            page_empty="export-result" in set(tables.empty_sheets or ()))
+    except Exception as exc:  # noqa: BLE001 — 预检自身异常不得打断链（步执行通道会再判）
+        export_precheck = {
+            "step": "export-result", "rows": len(tables.get("export-result") or []),
+            "ok": True, "status": "unknown", "checks": [], "blocking": [],
+            "notes": ["导出前置预检未完成：{}".format(exc)], "vault": {},
+            "output_dirs": [], "cases": [], "server_result_rows": 0,
+            "reason": "导出前置预检未完成：{}（本次结论不可用；真导出时执行通道会再判）"
+                      .format(exc),
+        }
+    prechecks = {"config": config_precheck, "mapping": mapping_precheck,
+                 "export-result": export_precheck}
+    if export_precheck.get("status") == "precheck_blocked":
+        for message in export_precheck.get("blocking") or []:
+            warnings.append("[预检-提示] export-result（0 行前置预检）：" + message)
     vault_preflight_report = None
     turbine_preflight_report = None
     if vault_preflight:
@@ -5137,6 +5713,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         warnings.extend(turbine_warnings)
         preflight_blocking = list(vault_blocking) + list(turbine_blocking)
         if preflight_blocking:
+            # 全面预检的结论里也带同一份 config/mapping/export 预检（同源对象）。
+            vault_preflight_report["prechecks"] = prechecks
             stopped_msg = ("运行前预检发现 {} 个需要先决断的问题（未写任何库行/文件）"
                            "——见 vault_collisions / turbine_collisions 与 errors"
                            .format(len(preflight_blocking)))
@@ -5146,10 +5724,16 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     "finished_at": _now_iso(), "in_flight": None,
                     "errors": preflight_blocking, "warnings": warnings, "steps": [],
                     "stopped": stopped_msg, "failure_stage": "preflight",
+                    "prechecks": prechecks,
                     "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
                     "tile_plan": tile_plan,
                     "vault_collisions": vault_preflight_report,
                     "turbine_collisions": turbine_preflight_report}
+
+    if vault_preflight_report is not None:
+        # 「运行前全面预检」与 dry-run 报告必须同源：把同一份预检结论挂进 vault 预检
+        # 报告，Launcher 不需要第二套判断。
+        vault_preflight_report["prechecks"] = prechecks
 
     steps: list[dict] = []
     stopped: Optional[str] = None
@@ -5409,8 +5993,29 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         for order, (sheet, section, output_probe) in enumerate(CHAIN, 1):
             rows = tables.get(sheet) or []
             if not rows:
+                # 零行步骤的终态（2026-11-26）：不再是「一句 skipped」，必须同时给
+                #   · skip_kind：本阶段不做 / 没声明 / 页空着 / 前置预检未过（唯一枚举）；
+                #   · reason：业务语言说明「为什么跳过、下一步该做什么」；
+                #   · precheck：config/export-result 的只读预检明细（含 0 行结论）。
+                # 旧报告只写 {status:"skipped", rows:0}，UI 只能统一说「没有该页或页为空」。
+                skip_kind = _skip_kind_for(sheet, tables.empty_sheets)
+                step_precheck = None
+                if sheet == "config":
+                    step_precheck = config_precheck
+                    skip_reason = _skip_reason(sheet, skip_kind, tables, default_site)
+                elif sheet == "export-result":
+                    step_precheck = export_precheck
+                    skip_reason = str(export_precheck.get("reason") or "").strip() \
+                        or _skip_reason(sheet, skip_kind, tables, default_site)
+                    if export_precheck.get("status") == "precheck_blocked":
+                        skip_kind = SKIP_KIND_PRECHECK_BLOCKED
+                else:
+                    skip_reason = _skip_reason(sheet, skip_kind, tables, default_site)
                 skipped_step = {"sheet": sheet, "section": section, "rows": 0,
-                                "status": "skipped"}
+                                "status": "skipped", "skip_kind": skip_kind,
+                                "reason": skip_reason}
+                if step_precheck is not None:
+                    skipped_step["precheck"] = step_precheck
                 steps.append(skipped_step)
                 # skipped 也是终态：进度面同样要收到一次回调，否则向导会在
                 # 「本步无行」的位置停住不动。
@@ -5420,6 +6025,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 continue
             step: dict[str, Any] = {"sheet": sheet, "section": section, "rows": len(rows),
                                     "status": "pending", "calls": [], "probes": {}}
+            # 有行时把运行前预检的同一份结论挂到步上（单一来源：Launcher 摘要/报告/
+            # 全面预检读的是同一个 prechecks 对象，不各算一套）。
+            if sheet == "config":
+                step["precheck"] = config_precheck
+            elif sheet == "export-result":
+                step["precheck"] = export_precheck
             # 本步真正开始执行（ready 预检/等待/argv 之前）：order 是它在 CHAIN 里的
             # 1-based 序号，total 是链长——向导据此把「第 N/M 步」显示出来。
             _emit_step_start(sheet, order, len(CHAIN))
@@ -5819,6 +6430,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               # 的原因在下方早退分支进 errors；步级失败的原因在 steps[].reason；只有
               # 「队列本身抛异常」没有步可挂，落到 queue_errors。
               "errors": queue_errors, "warnings": warnings, "steps": steps,
+              # 2026-11-26：运行前只读预检的同一份结论（config/mapping/export-result）。
+              # 与 vault_preflight["prechecks"] 是同一个对象：dry-run 报告、全面预检、
+              # Launcher 摘要都读它，不各算一套。
+              "prechecks": prechecks,
               # 失败阶段（不是新的错误载体，只给退出码用）：队列级异常属运行期失败，
               # 按 EXIT_CHAIN；None=沿用「errors 非空 ⇒ 输入/校验失败」的既有判据。
               "failure_stage": "chain" if queue_errors else None,
