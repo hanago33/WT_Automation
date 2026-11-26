@@ -331,13 +331,15 @@ def _decode_input(path: Path, encoding: Optional[str]) -> tuple[str, str, Option
     """读取输入文本，返回 (text, 实际编码, 提示)；识别口径统一归 mup_text_decode。
 
     显式 encoding 仍是权威口径（失败即报错，不回退）；未指定时 BOM → 严格
-    UTF-8 → 严格 GB18030，按 GB18030 解码会返回提示，调用方写入报告 warnings。
+    UTF-8 →（近 ASCII 且只有 Latin-1 单位符号时按 cp1252/latin-1）→ 严格
+    GB18030，按 GB18030 解码会返回提示，调用方写入报告 warnings。
     """
     try:
         return mtd.read_text_auto(path, encoding)
     except mtd.TextDecodeError as exc:
         raise ConvertError(
-            "%s；可用 --encoding 显式指定（如 utf-8 / gb18030）" % exc.message,
+            "%s；可用 --encoding 显式指定（如 utf-8 / gb18030 / cp1252 / latin-1）"
+            % exc.message,
             path=str(path)) from exc
 
 

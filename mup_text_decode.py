@@ -12,7 +12,8 @@ TI/TISD 表、粗糙度索引等）可能是 UTF-8（常带 BOM），也可能�
 1. UTF-8 BOM → 按 ``utf-8`` 解码（BOM 已剥离，不污染首列）；
    UTF-16/UTF-32 BOM → 按声明解码；
 2. 显式指定编码时**只按显式解码，不回退**（调用方已经做了决定；失败即报错）；
-3. 未显式指定时：严格 UTF-8 → 严格 GB18030；命中 GB18030 时返回提示串，
+3. 未显式指定时：严格 UTF-8 → （近 ASCII 且非 ASCII 字节只有 Latin-1 单位
+   符号时按 cp1252/latin-1）→ 严格 GB18030；命中 GB18030 时返回提示串，
    调用方应把它放进回执/日志，让「按 GBK 读了」可见而不是静默；
 4. 全部失败 → ``TextDecodeError``，消息列出尝试过的编码，绝不 ``errors="replace"``。
 
@@ -32,12 +33,46 @@ __all__ = [
 ]
 
 # 自动识别顺序：先 UTF-8（无 BOM 的现代导出），再 GB18030（GBK 超集）。
+# 两者之间先认「近 ASCII + Latin-1 单位符号」文本（见 _looks_like_latin1_symbols）：
+# Windographer 表头的 ``[°]`` 是单字节 0xB0，GB18030 却会把 ``0xB0 0x5D`` 组成
+# 「癞」——解码"成功"但字符已被改坏，列名对映必然失败（内网 2026-11-26 实测）。
 AUTO_ENCODINGS = ("utf-8", "gb18030")
+
+# 单位/符号括号里常见的 Latin-1 字节：° ± ² ³ µ · ¼ ½ ¾。
+# 只认这一小组，是为了不把真正的中文 GBK 文本误判成 Latin-1：GBK/GB18030 的
+# 汉字字节对会带出集合之外的字节（第一个汉字就有），预检直接否决。
+_LATIN1_SYMBOL_BYTES = frozenset({0xB0, 0xB1, 0xB2, 0xB3, 0xB5, 0xB7,
+                                  0xBC, 0xBD, 0xBE})
+# 符号字节数量上限：表头里的单位符号只有个位数～几十个；超过即视为正常中文文本。
+_LATIN1_SYMBOL_MAX = 64
+_ASCII_BYTES = bytes(range(0x80))
 
 _WARNING_GB18030 = (
     "文件不是 UTF-8，已按 gb18030 解码（中文 Windows 下常见的 GBK 文本）；"
     "如需固定口径请显式指定编码"
 )
+
+_WARNING_LATIN1_SYMBOLS = (
+    "文件是近 ASCII 文本，非 ASCII 字节只有 Latin-1 单位符号（如 °）；已按 %s 解码"
+    "（优先于 GB18030：0xB0 在 GB18030 里会与后一个字节组成汉字，"
+    "如 0xB0 0x5D → 「癞」，解码不报错但字符已被改坏）；如需固定口径请显式指定编码"
+)
+
+
+def _looks_like_latin1_symbols(raw: bytes) -> bool:
+    """近 ASCII 文本、非 ASCII 字节只有 Latin-1 单位符号（如 ``0xB0`` = °）。
+
+    只作**自动识别**的判据（显式编码仍权威）：真正的 GBK/GB18030 中文文本会带出
+    符号集之外的字节，因此不会被误判；而 `[°]` 这类表头在 GB18030 里可能恰好是
+    合法双字节（``B0 5D`` → 「癞」），必须先按 Latin-1 认。
+
+    用 ``bytes.translate`` 在 C 层筛非 ASCII 字节：tim 源文本可达上百 MB，
+    不能用 Python 逐字节循环。
+    """
+    non_ascii = raw.translate(None, _ASCII_BYTES)
+    if not non_ascii or len(non_ascii) > _LATIN1_SYMBOL_MAX:
+        return False
+    return set(non_ascii) <= _LATIN1_SYMBOL_BYTES
 
 
 class TextDecodeError(Exception):
@@ -112,15 +147,32 @@ def decode_bytes_auto(raw: bytes, explicit: Optional[str] = None, *,
                 path=path, tried=(bom,), explicit=None) from exc
 
     first_error: Optional[UnicodeDecodeError] = None
-    for encoding in AUTO_ENCODINGS:
+    try:
+        text = _decode_strict(raw, "utf-8", truncated=truncated)
+    except UnicodeDecodeError as exc:
+        first_error = exc
+    else:
+        return text, "utf-8", None
+
+    # 近 ASCII + Latin-1 单位符号（Windographer 表头 [°] 存成单字节 0xB0）：
+    # 必须先按 cp1252/latin-1 认。GB18030 对 ``0xB0 0x5D`` 也会「成功」解成
+    # 「癞」，所以「能解码」不能证明码页正确（2026-11-26 内网气象步实测）。
+    if _looks_like_latin1_symbols(raw):
+        for encoding in ("cp1252", "latin-1"):
+            try:
+                text = _decode_strict(raw, encoding, truncated=truncated)
+            except UnicodeDecodeError:
+                continue
+            return text, encoding, _WARNING_LATIN1_SYMBOLS % encoding
+
+    for encoding in AUTO_ENCODINGS[1:]:
         try:
             text = _decode_strict(raw, encoding, truncated=truncated)
         except UnicodeDecodeError as exc:
             if first_error is None:
                 first_error = exc
             continue
-        warning = _WARNING_GB18030 if encoding != "utf-8" else None
-        return text, encoding, warning
+        return text, encoding, _WARNING_GB18030
 
     raise TextDecodeError(
         "无法识别文本编码：已尝试 %s 均失败（首个错误: %s）"

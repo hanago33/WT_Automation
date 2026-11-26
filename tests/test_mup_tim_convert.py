@@ -403,6 +403,32 @@ class TestXmlMapping(unittest.TestCase):
                         rep["warnings"])
         self.assertEqual(rep["columns"][0]["data_sens"], 44)
 
+    def test_us_ascii_xml_with_latin1_degree_header_is_decoded(self):
+        # 内网 2026-11-26：tim 表头 `... [°]` 的 ° 是单字节 0xB0；GB18030 会把
+        # 0xB0 0x5D 组成「癞」，列名对映 fail-closed。解码层应先认 Latin-1。
+        xml_text = """<XMLSettings>
+  <Separator>4</Separator> <HeaderLineNumber>3</HeaderLineNumber> <FirstDataLineNumber>4</FirstDataLineNumber>
+  <SelectedEncoding>US-ASCII</SelectedEncoding> <DoesDateAndTimeShareColumn>true</DoesDateAndTimeShareColumn>
+  <DefaultHeight>50</DefaultHeight> <DateTimeFormat>yyyy/MM/dd HH:mm</DateTimeFormat>
+  <Columns>
+    <ColumnsSettings><Header>Date/Time</Header><DataSens>107</DataSens><Height /></ColumnsSettings>
+    <ColumnsSettings><Header>Spd [m/s]</Header><DataSens>44</DataSens><Height>50</Height></ColumnsSettings>
+    <ColumnsSettings><Header>Dir [°]</Header><DataSens>92</DataSens><Height /></ColumnsSettings>
+  </Columns>
+</XMLSettings>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "x.txt"
+            src.write_bytes(
+                "Created\r\n\r\nDate/Time\tSpd [m/s]\tDir [°]\t\r\n"
+                "2023/04/02 00:00\t1.234\t45.6\t\r\n".encode("latin-1"))
+            xml = _write(tmp, "x.xml", xml_text, "utf-8")
+            rep = tc.convert(src, Path(tmp) / "x.tim", config_xml=xml)
+        self.assertEqual([c["data_sens"] for c in rep["columns"]], [44, 92])
+        self.assertIn(rep["encoding"], ("cp1252", "latin-1"))
+        joined = "\n".join(rep["warnings"])
+        self.assertIn("SelectedEncoding", joined)
+        self.assertIn("Latin-1", joined)
+
     def test_unknown_separator_code_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             src, xml = self._case(tmp)

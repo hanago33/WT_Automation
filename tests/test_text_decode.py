@@ -61,6 +61,26 @@ class TestDecodeBytesAuto(unittest.TestCase):
         self.assertEqual(text, "abc")
         self.assertEqual(encoding, "utf-8")
 
+    def test_latin1_degree_sign_is_not_decoded_as_gbk(self):
+        # 内网 2026-11-26：Windographer 表头 [°] 的 ° 是单字节 0xB0；
+        # GB18030 会把 0xB0 0x5D 组成「癞」，解码不报错但字符已被改坏。
+        raw = ("Date/Time\tDir [°]\t\r\n2023/04/02 00:00\t45.6\r\n").encode("latin-1")
+        self.assertIn(b"\xb0", raw)
+        text, encoding, warning = mtd.decode_bytes_auto(raw)
+        self.assertIn("[°]", text)
+        self.assertNotIn("癞", text)
+        self.assertIn(encoding, ("cp1252", "latin-1"))
+        self.assertTrue(warning)
+        self.assertIn("Latin-1", warning)
+        self.assertIn("0xB0", warning)
+
+    def test_gbk_chinese_text_before_degree_still_gb18030(self):
+        # 真正的 GBK 中文文本会带出符号集之外的字节：不能被 Latin-1 规则误判。
+        raw = "风速".encode("gb18030") + b" [\xb0]"
+        text, encoding, _warning = mtd.decode_bytes_auto(raw)
+        self.assertEqual(encoding, "gb18030")
+        self.assertTrue(text.startswith("风速"))
+
 
 class TestReadTextAuto(unittest.TestCase):
     def test_reads_gbk_file(self):
