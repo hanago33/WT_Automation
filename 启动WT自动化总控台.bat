@@ -13,14 +13,17 @@ rem   1) portable Python D:\wt_python (intranet; edit the path if moved)
 rem   2) pyw -3.11 / pythonw (dev machine)
 rem   3) py / python console fallback (visible errors)
 
+rem Portable Python root (intranet). Edit this one line if extracted elsewhere.
+set "PORTABLE=D:\wt_python"
+
 set "PY="
 set "PYW="
 set "PY_ARGS="
 set "PYW_ARGS="
 
-if exist "D:\wt_python\python.exe" (
-    set "PY=D:\wt_python\python.exe"
-    if exist "D:\wt_python\pythonw.exe" set "PYW=D:\wt_python\pythonw.exe"
+if exist "%PORTABLE%\python.exe" (
+    set "PY=%PORTABLE%\python.exe"
+    if exist "%PORTABLE%\pythonw.exe" set "PYW=%PORTABLE%\pythonw.exe"
 ) else (
     for /f "delims=" %%P in ('where pyw.exe 2^>nul') do set "PYW=%%P"
     if defined PYW (
