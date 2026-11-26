@@ -524,7 +524,11 @@ def test_clone_row_skips_cross_sheet_mapping_check():
 
 
 def test_project_excel_fill_default_config_does_not_trigger_warning():
-    """`mup_project_excel_fill` 生成的 mapping/synthesis 行都用默认配置名 → 不触发。"""
+    """`mup_project_excel_fill` 生成的版式（config 页带绘图 label）→ 不触发告警。
+
+    2026-11-26 起生成器把绘图 label 写进 Mapping 布局的 elements（不再给 mapping 行
+    写 config-name），所以这里必须把 config 页一起喂进去——这正是新渠道的契约。
+    """
     import mup_project_excel_fill as fill
 
     summary = {
@@ -547,6 +551,40 @@ def test_project_excel_fill_default_config_does_not_trigger_warning():
 
     errors, warnings = eb.validate_tables(
         {"synthesis": _numbered(rows["synthesis"]),
-         "mapping": _numbered(rows["mapping"])}, [Path(".")])
+         "mapping": _numbered(rows["mapping"]),
+         "config": _numbered(rows["config"])}, [Path(".")])
     assert not any(MAPPING_MISMATCH_MARK in item or MAPPING_ABSENT_MARK in item
                    for item in warnings), warnings
+
+
+# --- 2026-11-26 元素配置顺序波：config 页的绘图 label 也算「承载绘图」 -------------
+
+def test_drawing_label_in_config_elements_counts_as_carrying_the_drawing():
+    """新写法不再靠 mapping.config-name：Mapping 布局的 elements 带绘图 label 即可。
+
+    这是生成器 2026-11-26 起产出的版式（config 步排在 mapping 之后）。
+    """
+    _errors, warnings = eb.validate_tables(
+        {"synthesis": [_seed_row(configuration="Mapping",
+                                 **{"wake-mapping-computation": 1})],
+         "mapping": [{"_row": 3, "site": "DEMO", "label": "Mapping(1)",
+                      "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}],
+         "config": [{"_row": 4, "site": "DEMO", "name": "Mapping",
+                     "elements": "M1,M2,Mapping(1)"}]},
+        [Path(".")])
+    assert not any(MAPPING_MISMATCH_MARK in item or MAPPING_ABSENT_MARK in item
+                   for item in warnings), warnings
+
+
+def test_config_row_without_the_drawing_label_still_warns():
+    """配置清单没带绘图 label ⇒ 老告警照旧（只提示，不拦链）。"""
+    _errors, warnings = eb.validate_tables(
+        {"synthesis": [_seed_row(configuration="Mapping",
+                                 **{"wake-mapping-computation": 1})],
+         "mapping": [{"_row": 3, "site": "DEMO", "label": "Mapping(1)",
+                      "nw-x": 0, "nw-y": 1, "se-x": 1, "se-y": 0}],
+         "config": [{"_row": 4, "site": "DEMO", "name": "Mapping",
+                     "elements": "M1,M2"}]},
+        [Path(".")])
+    hits = [item for item in warnings if MAPPING_MISMATCH_MARK in item]
+    assert len(hits) == 1, warnings

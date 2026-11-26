@@ -4312,10 +4312,10 @@ class LauncherApp:
         ("weather", "气象"),
         ("turbine", "风机"),
         ("element", "元素"),
-        # 2026-11-24（综合细节波）：元素配置独立一步（Nomapping/Mapping 等
-        # 用户自定义配置），排在绘图之前——绘图步把绘图元素挂进 Mapping 配置。
-        ("config", "元素配置"),
         ("mapping", "绘图 / 计算域"),
+        # 2026-11-26（元素配置顺序波）：元素配置独立一步，排在绘图**之后**——
+        # 与 MUP GUI 一致（布局从图上已有元素勾出），清单里可直接写绘图 label。
+        ("config", "元素配置"),
         ("cfd", "CFD 对象"),
         ("synthesis", "综合分析"),
         ("curtailment", "限功率"),

@@ -119,11 +119,6 @@ element,14,pcm,bool,,,为 mast/turbine 写入 Elements.PersistentComputationMode
 element,15,ground-elevation,float,,,地面高程 m（pcm=true 时每个 mast/turbine 必填）
 element,16,config-create,bool,,,该行（或该组）是否顺带创建 config 指定的配置（额外一条「只建配置」调用，排在组内元素调用之后）
 element,17,config-elements,str,,,逗号分隔的元素 label 清单（同名跨类型时填元素 Id）；仅 config-create=true 生效，组内多行取并集、去重保序
-config,1,site,str,,,站点名（多站点工作簿必填）
-config,2,case,str,,,计算案例名（缺省 WT）
-config,3,name,str,Y,,配置名（如 Nomapping / Mapping）
-config,4,elements,str,Y,,元素 label 清单（逗号/分号分隔；同名跨类型时填元素 Id）；每个元素都必须已由 element sheet 建好
-config,5,replace,bool,,,同名配置已存在时先删后建（旧行快照进回滚脚本）
 mapping,1,site,str,,,
 mapping,2,nw-x,float,,,
 mapping,3,nw-y,float,,,
@@ -140,6 +135,11 @@ mapping,13,hz-coord-type,int,,,
 mapping,14,config-name,str,,,
 mapping,15,no-link,bool,,,
 mapping,16,allow-no-reference-element,bool,,,
+config,1,site,str,,,站点名（多站点工作簿必填）
+config,2,case,str,,,计算案例名（缺省 WT）
+config,3,name,str,Y,,配置名（如 Nomapping / Mapping）
+config,4,elements,str,Y,,元素 label 清单（逗号/分号分隔；同名跨类型时填元素 Id）；每个元素都必须已由 element 或 mapping sheet 建好（本步在 mapping 之后）
+config,5,replace,bool,,,同名配置已存在时先删后建（旧行快照进回滚脚本）
 cfd,1,site,str,,,
 cfd,2,case,str,,,
 cfd,3,directions,str,,,"如 0,22,45（整数；写者只收 list[int]，小数会被拒。或留空 + climatology 自动解析）"

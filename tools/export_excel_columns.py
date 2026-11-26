@@ -39,7 +39,7 @@ HEADER = ["sheet", "order", "column", "type", "required", "choices", "note"]
 SHEET_FILE_PREFIX = {
     "project": "01_project", "site": "02_site", "terrain": "03_terrain",
     "roughness": "04_roughness", "weather": "05_weather", "turbine": "06_turbine",
-    "element": "07_element", "config": "08_config", "mapping": "09_mapping",
+    "element": "07_element", "mapping": "08_mapping", "config": "09_config",
     "cfd": "10_cfd", "synthesis": "11_synthesis", "curtailment": "12_curtailment",
     "large-park": "13_large_park", "export-result": "14_export_result",
 }

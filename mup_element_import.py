@@ -963,9 +963,10 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
     （`_resolve_site_and_case` / `resolve_config_elements_facts` / `_config_ids_by_name`），
     只把「拒绝」换成「结构化事实 + 逐条原因」，不新增 SQL、不复制字符串判据。
 
-    `declared_element_keys`：本工作簿 element 页声明的元素 label。dry-run 不写库，
-    element 步产出的元素当刻不在库里——被它声明过的缺元素不是缺口（apply 时 element
-    步在本步之前建好），归入 `pending_elements`；既没声明也查不到的才是真缺口。
+    `declared_element_keys`：本工作簿 element/mapping 页声明的元素 label（2026-11-26
+    起 mapping 排在 config 之前，绘图 label 可以直接写进元素清单）。dry-run 不写库，
+    更早步骤的产物当刻不在库里——被它声明过的缺元素不是缺口（apply 时 element 步与
+    mapping 步都在本步之前建好），归入 `pending_elements`；既没声明也查不到的才是真缺口。
     `site_will_be_created`：本工作簿 site 页声明了该站点（apply 时 site 步先建）。
     dry-run 里站点/案例还不在库属正常，预检记 `pending` 而不是 `blocked`。
 
@@ -1043,8 +1044,8 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
     report["duplicated_elements"] = list(facts["duplicated"])
     if pending:
         report["notes"].append(
-            "元素 {} 尚未在库里，但本工作簿 element 页声明了它们：apply 时 element 步"
-            "会在本步之前创建".format("、".join(pending)))
+            "元素 {} 尚未在库里，但本工作簿 element/mapping 页声明了它们：apply 时更早"
+            "的元素/绘图步会在本步之前创建".format("、".join(pending)))
     if missing_nowhere:
         report["blocking"].append(
             "站点 {} 下找不到元素: {}（element 页也没有声明它们；该站点现有元素: {}）"

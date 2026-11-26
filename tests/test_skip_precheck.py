@@ -188,18 +188,46 @@ class TestConfigEmptyWithMappingReference(unittest.TestCase):
         # 预检在写任何库行之前：没有任何步被执行
         self.assertEqual(report["steps"], [])
 
-    def test_reference_created_by_config_sheet_is_allowed(self):
+    def test_reference_created_by_config_sheet_is_blocked_with_migration_hint(self):
+        """2026-11-26 顺序翻转后的契约：config 排在 mapping 之后。
+
+        旧工作簿（mapping.config-name 指名本工作簿 config 页要建的配置）在绘图步会
+        被写者拒（那时配置还不存在），所以预检提前阻塞，并把迁移办法写清楚：把绘图
+        label 写进该配置的 elements，删掉 config-name。
+        """
         path = _write_book({
             "site": [_site_row()],
             "element": [_element_row("M1")],
             "config": [_config_row(name="Mapping", elements="M1")],
-            "mapping": [_mapping_row(**{"config-name": "Mapping"})],
+            "mapping": [_mapping_row(label="Mapping(1)",
+                                     **{"config-name": "Mapping"})],
+        })
+        report = _run(path, query=FakeDb())
+        self.assertFalse(report["ok"])
+        joined = "\n".join(report.get("errors") or [])
+        self.assertIn("mapping 第 2 行", joined)
+        self.assertIn("config 步", joined)
+        self.assertIn("config 页", joined)
+        self.assertIn("mapping(1)", joined.lower())      # 点名了可用的迁移 label
+        self.assertEqual(report["prechecks"]["mapping"]["status"], "blocked")
+        self.assertEqual(report["steps"], [])
+
+    def test_drawing_label_in_config_elements_is_the_new_form(self):
+        """新写法：Mapping 布局的 elements 直接带绘图 label（config 步跑时绘图已在库）。"""
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Mapping", elements="M1,Mapping(1)")],
+            "mapping": [_mapping_row(label="Mapping(1)")],
         })
         report = _run(path, query=FakeDb())
         self.assertTrue(report["ok"], report.get("stopped"))
         self.assertEqual(report["prechecks"]["mapping"]["status"], "ready")
-        decisions = [item["decision"] for item in report["prechecks"]["mapping"]["items"]]
-        self.assertIn("created-by-workbook", decisions)
+        self.assertEqual(report["prechecks"]["config"]["status"], "pending")
+        # 绘图 label 由 mapping 页声明 ⇒ dry-run 里算 pending，不算缺元素
+        item = report["prechecks"]["config"]["items"][0]
+        self.assertIn("Mapping(1)", item.get("pending_elements") or [])
+        self.assertEqual(item.get("missing_elements") or [], [])
 
     def test_reference_to_existing_db_config_is_allowed(self):
         path = _write_book({

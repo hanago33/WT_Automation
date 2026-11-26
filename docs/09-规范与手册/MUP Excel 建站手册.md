@@ -48,8 +48,8 @@
 | 5 | `weather` | `mup_weather_import` | TIM/TI/TISD |
 | 6 | `turbine` | `mup_turbine_import` | `.wtg` → blob → 12 行 |
 | 7 | `element` | `mup_element_import` | mast / turbine / result 点位 |
-| 8 | `config` | `mup_element_import` | 用户自定义元素配置（`--config-name`/`--element`）：Nomapping / Mapping 等；2026-11-24 起独立一步，排在绘图之前（见 §5.7.2） |
-| 9 | `mapping` | `mup_mapping_import` | `Quad_*` 绘图区域；`config-name` 把绘图元素挂进配置 |
+| 8 | `mapping` | `mup_mapping_import` | `Quad_*` 绘图区域（`config-name` 仅用于把绘图追加进**库内已有**配置） |
+| 9 | `config` | `mup_element_import` | 用户自定义元素配置（`--config-name`/`--element`）：Nomapping / Mapping 等；2026-11-26 起排在绘图**之后**，清单可直接写绘图 label（见 §5.7.2） |
 | 10 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照：**只建对象、不发送计算**（发送/起算与高程都在链外，见 §5.9） |
 | 11 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆；要求库内**已有 9 族 CFD 结果**（链内无产出者，见 §5.10） |
 | 12 | `curtailment` | `mup_turbine_import` | `--curtailment-json` 分支；一行=一条规则 |
@@ -795,36 +795,52 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 
 #### 5.7.2 config sheet（独立一步：Nomapping / Mapping 等用户自定义配置）
 
-2026-11-24 起，元素配置可以（也推荐）用**独立一张 `config` sheet** 声明，链上位于
-`element` 与 `mapping` 之间：
+2026-11-26 起，元素配置可以（也推荐）用**独立一张 `config` sheet** 声明，链上位于
+`mapping` **之后**（次序：`element → mapping → config → cfd`）：
 
 ```text
-element（建点元素） → config（建 Nomapping / Mapping 配置） → mapping（建绘图并挂进 Mapping）
+element（建点元素） → mapping（建绘图，挂默认配置） → config（按清单建 Nomapping / Mapping）
 ```
 
-这样解决了 `config-create` 列解决不了的循环依赖：**绘图元素要先由 mapping 步建出来**，
-而 `config-create` 只能引用已存在的元素。独立步的顺序是：
+为什么是这个次序（MUP 自身语义，IL 取证）：
 
-1. `element` 步按默认配置建好所有 CFT/JWD 点元素；
-2. `config` 步按 label 清单建 `Nomapping` / `Mapping` 两个配置（只含点元素）；
-3. `mapping` 步建绘图元素，并用 `config-name=Mapping` 把它挂进 Mapping 配置
-   （不再需要 `--no-link`）。
+- GUI 的「布局（layout）」就是把图上**已有**元素勾成清单——绘图必须先画出来；
+  `MUPWRAAnalysisExplorerViewModel::CreateLayout` 也按「综合名」从已有 `ElementsId`
+  建布局，若同名布局已存在则跳过。
+- CFD 读的永远是默认布局：`MTDCaseObject::get_Elements` =
+  `ElementsConfigurations.First(Name == "CaseElementConfiguration")`。默认配置由
+  site 步建行，element / mapping 步各自往里挂元素——**CFD 不读自定义布局**。
+- 库表里 `dbo.WRAAnalysis` **没有**指向配置的外键：自定义布局是按**名字**关联的
+  清单，供综合选取（`--configuration`）与 GUI 展示。所以它的成员可以晚于绘图生成。
+
+2026-11-24 首版把 `config` 排在 `mapping` 之前，绘图只能靠 mapping 的
+`--config-name` 事后追加进布局——一份「Mapping 布局」的成员被拆在两个 sheet 上，
+用户按 GUI 习惯把绘图写进 `config.elements` 反而会报「元素不存在」。现在反过来：
+
+1. `element` 步建好 CFT/JWD 点元素（挂默认配置）；
+2. `mapping` 步建绘图元素（`label` 列就是它的名字，挂默认配置）；
+3. `config` 步按清单建 `Nomapping` / `Mapping`，`Mapping` 的清单里直接写绘图 label。
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `site` | str | | 站点名（多站点工作簿必填） |
 | `case` | str | | 计算案例名（缺省 `WT`） |
 | `name` | str | ✔ | 配置名（如 `Nomapping` / `Mapping`） |
-| `elements` | str | ✔ | 元素 label 清单（逗号/分号分隔；同名跨类型时填元素 Id）；每个元素都必须已由 element sheet 建好 |
+| `elements` | str | ✔ | 元素 label 清单（逗号/分号分隔；同名跨类型时填元素 Id）；每个元素都必须已由 element **或 mapping** sheet 建好（本步在 mapping 之后） |
 | `replace` | bool | | 同名配置已存在时先删后建（旧行快照进回滚脚本）；默认 false = 写者 `CONFLICT` |
 
-> `config` 不是 GUI 里的独立板块（配置由元素页的「配置」按钮产出），所以它在
+> `config` 不是 GUI 里的独立板块（配置由元素页的「配置/布局」按钮产出），所以它在
 > `CHAIN` 里的 section 是 `None`：不做板块预检，写后只保留一条「本案例有配置挂元素」
 > 的探针（`configuration_elements_rows`）。逐配置名单由写者校验。
 >
-> `mup_project_excel_fill` 的标准版式会自动生成这一页（两行：`Nomapping` / `Mapping`，
-> 元素清单 = 全部点元素 label）；`synthesis_layout_standard=false` 时不生成，
-> 走旧的 `CaseElementConfiguration` 单综合行为。
+> `mup_project_excel_fill` 的标准版式会自动生成这一页（两行：`Nomapping` / `Mapping`；
+> `Mapping` 的清单 = 全部点元素 label + 绘图 label）；`synthesis_layout_standard=false`
+> 时不生成，走旧的 `CaseElementConfiguration` 单综合行为。
+>
+> **迁移**：2026-11-25 及更早生成器产的旧工作簿会给 mapping 行写 `config-name=<布局名>`
+> 指向本工作簿 `config` 页要建的配置。新顺序下那一步跑时配置还不存在，运行前预检会
+> **阻塞**并点名该行：把绘图 label 写进该配置的 `elements`、删掉 `config-name`
+> （或改填库内已有配置名），或直接用新版生成器重新生成工作簿。
 
 ### 5.8 mapping
 

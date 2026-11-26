@@ -503,12 +503,13 @@ class TestExcelWiring(unittest.TestCase):
 
 
 class TestConfigSheet(unittest.TestCase):
-    """config sheet（2026-11-24 综合细节波）：元素建好之后、绘图之前建用户自定义配置。
+    """config sheet：绘图之后建用户自定义布局（2026-11-26 起 element → mapping → config）。
 
     与 element sheet 的 config-create 列的区别：
-      · config-create 是元素行上的附加调用，元素清单必须已存在（含绘图元素则不可用）；
-      · config sheet 是独立一步，按 label 清单建 Nomapping/Mapping，绘图元素由随后的
-        mapping 步用 --config-name 挂进来。
+      · config-create 是元素行上的附加调用，元素清单必须已存在（element 步内）；
+      · config sheet 是独立一步，按 label 清单建 Nomapping/Mapping；绘图元素由更早的
+        mapping 步建好，所以清单里可以直接写绘图 label（MUP GUI 的次序：先绘图，再从
+        图上已有元素勾出「布局」）。
     """
 
     def _argv(self, rows, site=SITE_NAME):
@@ -521,10 +522,17 @@ class TestConfigSheet(unittest.TestCase):
         row.update(over)
         return row
 
-    def test_chain_places_config_between_element_and_mapping(self):
+    def test_chain_places_config_after_mapping(self):
+        """2026-11-26：config 排在 mapping 之后——字典里绘图已存在，布局清单才能带它。
+
+        依据（MUP 自身次序）：GUI 的「布局」是从图上已有元素勾出；MUPWRAAnalysis
+        ExplorerViewModel::CreateLayout 也按「综合名」从已有 ElementsId 建布局；而
+        CFD 读的 case.Elements 恒是默认配置 CaseElementConfiguration，与自定义布局无关。
+        """
         sheets = [item[0] for item in eb.CHAIN]
-        self.assertLess(sheets.index("element"), sheets.index("config"))
-        self.assertLess(sheets.index("config"), sheets.index("mapping"))
+        self.assertLess(sheets.index("element"), sheets.index("mapping"))
+        self.assertLess(sheets.index("mapping"), sheets.index("config"))
+        self.assertLess(sheets.index("config"), sheets.index("cfd"))
         entry = next(item for item in eb.CHAIN if item[0] == "config")
         self.assertIsNone(entry[1], "config 不是 GUI 独立板块，section=None 是显式契约")
         self.assertEqual(entry[2], "configuration_elements_rows")

@@ -861,13 +861,13 @@ class TestG5SampleCarriesCfdAndSynthesisRows(unittest.TestCase):
                     continue
                 self.assertEqual(o["status"], "ready", o)
         # 十四步都在链上（2026-11-11 roughness 插在 terrain 与 weather 之间；
-        # 2026-11-24 综合细节波把 config 插在 element 与 mapping 之间——样例没有
+        # 2026-11-26 元素配置顺序波把 config 挪到 mapping **之后**——样例没有
         # config/roughness 行、也没有 curtailment/large-park/export-result 行 →
         # skipped 是合法语义，既有九个 sheet 全有行全 ok）
         self.assertEqual([s["status"] for s in report["steps"]],
                          ["ok", "ok", "ok", "skipped",
-                          "ok", "ok", "ok", "skipped",
-                          "ok", "ok", "ok"] + ["skipped"] * 3)
+                          "ok", "ok", "ok", "ok", "skipped",
+                          "ok", "ok"] + ["skipped"] * 3)
         self.assertEqual([s["sheet"] for s in report["steps"]][-3:],
                          ["curtailment", "large-park", "export-result"])
         # G3：九步的 rollback.sql 路径也全记下了（清理入口拿得到完整序列；

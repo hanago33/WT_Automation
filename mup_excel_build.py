@@ -53,11 +53,6 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
   weather   → mup_weather_import    （tim/tim-from/TI/TISD）
   turbine   → mup_turbine_import    （.wtg → blob → 12 行）
   element   → mup_element_import    （mast/turbine/result，按调用参数分组合并）
-  config    → mup_element_import    （--config-name + 逐项 --element：按显式清单建
-                                     用户自定义配置，如 Nomapping/Mapping；2026-11-24
-                                     起独立一步，排在 element 之后、mapping 之前——
-                                     绘图元素由 mapping 步建出后再用 --config-name
-                                     挂进配置，解决「配置要引用尚不存在的绘图元素」）
   mapping   → mup_mapping_import    （Quad_* 绘图。G4 起在 chain_manifest 的
                                      excelOnlySections.mapping 有板块契约：
                                      dependsOn=[project,element] + readyProbe +
@@ -69,6 +64,11 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
                                      板块、GUI 没有对应板块键。编排器装载 manifest 时
                                      把 excelOnlySections 并回 sections 的内存副本再
                                      交给预检 owner，owner 侧的依赖/降级语义零改动。）
+  config    → mup_element_import    （--config-name + 逐项 --element：按显式清单建
+                                     用户自定义布局，如 Nomapping/Mapping。2026-11-26
+                                     起排在 mapping 之后——绘图元素已由 mapping 步建好，
+                                     所以 elements 列可以直接写它的 label；这正是 MUP
+                                     GUI 的次序（布局从图上已有元素勾出来））
   cfd       → mup_cfd_import        （CFD 对象+参数快照；绝不发送计算）
   synthesis → mup_synthesis_import  （--seed 首种子表单直建）
   curtailment → mup_turbine_import  （--curtailment-json 分支，2026-11-10 接入）：
@@ -157,11 +157,17 @@ CHAIN: list[tuple[str, Optional[str], str]] = [
     ("weather", "weather", "weather_climatology_rows"),
     ("turbine", "turbine", "turbine_type_rows"),
     ("element", "element", "element_point_rows"),
-    # 2026-11-24（综合细节波）：元素配置独立一步。section=None：它不是 GUI 队列里的
-    # 独立板块（配置由元素页的「配置」按钮产），只为数据层建 Nomapping/Mapping 这类
-    # 用户自定义配置；写后探针只证明「本案例有配置挂元素」，逐配置名单由写者校验。
-    ("config", None, "configuration_elements_rows"),
+    # 2026-11-26（元素配置顺序波）：mapping 先、config 后——与 MUP 自己的次序一致：
+    # GUI 里「布局/配置」是从图上现有元素勾出来的（绘图已在图上），MUP 的综合布局
+    # 甚至由 MUPWRAAnalysisExplorerViewModel::CreateLayout 按「综合名」自动建，元素
+    # 清单同样取自已有元素。数据层同理：绘图元素由 mapping 步建出后，config 步的
+    # elements 列可以直接写它的 label（此前 config 在 mapping 之前，绘图只能靠
+    # mapping 的 --config-name 事后追加进布局）。
     ("mapping", "mapping", "mapping_element_rows"),
+    # section=None：元素配置不是 GUI 队列里的独立板块（配置由元素页的「配置/布局」
+    # 对话框产），只为数据层建 Nomapping/Mapping 这类用户自定义布局；写后探针只证明
+    # 「本案例有配置挂元素」，逐配置名单由写者校验。
+    ("config", None, "configuration_elements_rows"),
     # 2026-11-19（顺序依赖波 T2/T3）：cfd 步写后探针接成复合 cfd_outputs
     # （cfd_object_rows + cfd_outputs_rows + cfd_computed_objects）——此前
     # cfd_outputs_rows 是「已注册但未接线」的死探针；comprehensive 步接成复合
@@ -447,17 +453,27 @@ MAPPING_COLUMNS = {
     "no-link": _col("bool"), "allow-no-reference-element": _col("bool"),
 }
 
-# 2026-11-24（综合细节波）：元素配置独立成步（element → config → mapping → …）。
-# 为什么不能塞进 element sheet 的 config-create：那条通路要求元素先存在，而一份配置
-# 想包含绘图元素时绘图步还没跑；本步排在 mapping 之前、只建「点元素」配置，绘图由
-# mapping 步的 --config-name 挂进来（Configuration_Element 多对多，不是归属）。
+# 2026-11-26（元素配置顺序波）：元素配置独立成步，排在 mapping **之后**
+# （element → mapping → config → …）。理由两条：
+#   ① 与 MUP 语义一致：GUI 的「布局」是把图上已有元素勾成清单（绘图必须先在图上），
+#      MUP 自己的 MUPWRAAnalysisExplorerViewModel::CreateLayout 也按「综合名」从已有
+#      ElementsId 建布局。库里 dbo.WRAAnalysis **没有**配置外键——布局按名字关联，
+#      是展示/选取用的清单，不是归属。
+#   ② CFD 读的永远是默认布局 `case.Elements`（IL：MTDCaseObject::get_Elements =
+#      ElementsConfigurations.First(Name=="CaseElementConfiguration")），由 site 步建行、
+#      element/mapping 步各自往里挂元素；自定义布局（Nomapping/Mapping）只在综合选取
+#      或 GUI 展示时用到，所以它们的清单可以晚于绘图生成。
+# 此前（2026-11-24）本步排在 mapping 之前，绘图只能靠 mapping 的 --config-name 事后
+# 追加进布局：一份「Mapping 布局」的成员被拆在两个 sheet 上，用户按 GUI 习惯把绘图
+# 写进 config.elements 反而会报「元素不存在」。
 CONFIG_COLUMNS = {
     "site": _col("str", note="站点名（多站点工作簿必填）"),
     "case": _col("str", note="计算案例名（缺省 WT）"),
     "name": _col("str", required=True, note="配置名（如 Nomapping / Mapping）"),
     "elements": _col("str", required=True,
                      note="元素 label 清单（逗号/分号分隔；同名跨类型时填元素 Id）；"
-                          "每个元素都必须已由 element sheet 建好"),
+                          "每个元素都必须已由 element 或 mapping sheet 建好"
+                          "（本步在 mapping 之后）"),
     "replace": _col("bool", note="同名配置已存在时先删后建（旧行快照进回滚脚本）"),
 }
 
@@ -702,8 +718,9 @@ SHEET_COLUMNS: dict[str, dict[str, dict]] = {
     "project": PROJECT_COLUMNS, "site": SITE_COLUMNS, "terrain": TERRAIN_COLUMNS,
     "roughness": ROUGHNESS_COLUMNS,
     "weather": WEATHER_COLUMNS, "turbine": TURBINE_COLUMNS, "element": ELEMENT_COLUMNS,
-    "config": CONFIG_COLUMNS,
-    "mapping": MAPPING_COLUMNS, "cfd": CFD_COLUMNS, "synthesis": SYNTHESIS_COLUMNS,
+    # 2026-11-26：字典键序与 CHAIN 保持一致（列清单导出按本序编号 07/08/09）。
+    "mapping": MAPPING_COLUMNS, "config": CONFIG_COLUMNS,
+    "cfd": CFD_COLUMNS, "synthesis": SYNTHESIS_COLUMNS,
     # sheet 键带连字符：Excel 里叫 large_park / large-park 都归一到 "large-park"
     # （_norm_header 下划线→连字符；curtailment 无分隔符，两种写法本就同一个键）。
     "curtailment": CURTAILMENT_COLUMNS, "large-park": LARGEPARK_COLUMNS,
@@ -1809,13 +1826,18 @@ def _synthesis_mapping_config_warnings(tables: dict[str, list[dict]],
     PRECONDITION / 集合校验）。所以这里只发**告警不拦链**：库内可能早就有同配置的
     绘图，编排器不能替写者下结论。
 
-    归属口径：
+    归属口径（2026-11-26 起两条路都算「承载绘图」）：
       · mapping 行的站点 = site 列或工作簿唯一站点；解析不出站点（多站点且未填 site）
         的行整行跳过——不猜归属，免得把 A 站的绘图行算到 B 站头上。
+      · 路径①（新）：config 页某个布局的 elements 里写了该站点绘图行的 label——
+        这是 config 步排在 mapping 之后的新写法；
+      · 路径②（旧/追加）：mapping 行的 config-name 指名该配置（写者对库内既有配置
+        仍是这个语义）。
       · no-link=true 的行是「这次不把绘图挂进配置元素」的显式声明，不算承载绘图。
       · 配置名 = 单元格原值 trim；空 = 写者默认配置（CaseElementConfiguration）。
     """
     mapping_by_site: dict[str, list[tuple[Any, str]]] = {}
+    mapping_labels_by_site: dict[str, set[str]] = {}
     for row in tables.get("mapping", []) or []:
         if row.get("no-link"):
             continue
@@ -1824,6 +1846,24 @@ def _synthesis_mapping_config_warnings(tables: dict[str, list[dict]],
             continue
         mapping_by_site.setdefault(site, []).append(
             (row.get("_row", "?"), _effective_config_name(row.get("config-name"))))
+        label = str(row.get("label") or "").strip()
+        if label:
+            mapping_labels_by_site.setdefault(site, set()).add(label)
+
+    def _config_rows_carry_drawing(site: str, config: str) -> bool:
+        """config 页的该布局是否把本站在工作簿里声明的绘图 label 收进了清单。"""
+        labels = mapping_labels_by_site.get(site) or set()
+        if not labels:
+            return False
+        for crow in tables.get("config") or []:
+            csite = str(crow.get("site") or default_site or "").strip()
+            if csite and site and csite != site:
+                continue
+            if _effective_config_name(crow.get("name")) != config:
+                continue
+            if any(item in labels for item in _split_element_list(crow.get("elements"))):
+                return True
+        return False
 
     for row in tables.get("synthesis", []) or []:
         if not row.get("seed"):
@@ -1846,7 +1886,8 @@ def _synthesis_mapping_config_warnings(tables: dict[str, list[dict]],
                 "写者会以 PRECONDITION 停链；请补 mapping 行，或确认库内该配置"
                 "已有绘图".format(where, site, config))
             continue
-        if any(mapping_config == config for _row_no, mapping_config in site_mapping):
+        if any(mapping_config == config for _row_no, mapping_config in site_mapping) \
+                or _config_rows_carry_drawing(site, config):
             continue
         warnings.append(
             "{}（站点 {}，配置 {}）与 mapping 行的配置对不上（mapping 行 {}）——"
@@ -4726,11 +4767,14 @@ def _site_declared_in_workbook(tables: dict, site: str) -> bool:
 
 def _declared_element_labels(tables: dict, site: str, case: str,
                              default_site: Optional[str]) -> dict[str, int]:
-    """element 页声明的 label → 出现次数（同站点/同案例口径，与写者的解析作用域一致）。
+    """本工作簿会建的元素 label → 出现次数（同站点/同案例口径，与写者解析作用域一致）。
 
-    预检用：dry-run 不写库，element 步的产物当刻不在库里；只要本工作簿声明了该
-    label，就把它归入「待 element 步创建」而不是「缺元素」。同 label 出现两次说明
-    工作簿自己就有歧义（写者按同名跨类型拒），预检据此报 blocking。
+    预检用：dry-run 不写库，更早步骤的产物当刻不在库里；只要本工作簿声明了该
+    label，就把它归入「待更早步骤创建」而不是「缺元素」。两个来源：
+      · element sheet 的 mast/turbine/result 行；
+      · mapping sheet 的绘图行（2026-11-26 起 mapping 排在 config 之前，绘图 label
+        可以直接写进 config.elements——这正是 MUP GUI 的次序）。
+    同 label 出现两次说明工作簿自己就有歧义（写者按同名跨类型拒），预检据此报 blocking。
     """
     counts: dict[str, int] = {}
     wanted_case = str(case or element_io.DEFAULT_CASE_NAME)
@@ -4739,6 +4783,15 @@ def _declared_element_labels(tables: dict, site: str, case: str,
         if site and row_site and row_site != site:
             continue
         if str(row.get("case") or element_io.DEFAULT_CASE_NAME) != wanted_case:
+            continue
+        label = str(row.get("label") or "").strip()
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+    # mapping 没有 case 列：绘图行按站点作用域归属，落进该站点的默认案例（与
+    # mup_mapping_import 的站点→案例解析同口径）。
+    for row in tables.get("mapping") or []:
+        row_site = str(row.get("site") or default_site or "")
+        if site and row_site and row_site != site:
             continue
         label = str(row.get("label") or "").strip()
         if label:
@@ -4840,7 +4893,10 @@ def _mapping_config_ref_prechecks(tables: dict, db: str, default_site: Optional[
     `mup_element_import._require_config` **fail-closed**：配置不存在 ⇒ 本步失败。
     旧编排器只在 mapping 步才暴露这条——apply 时 element/config 步已经写过库，用户
     看到的是链中段失败。这里提前到运行前预检：
-      · 本工作簿 config 页 / element config-create 会建的配置 ⇒ 通过（更早的步建它）；
+      · 本工作簿 element config-create 会建的配置 ⇒ 通过（element 步仍在 mapping 之前）；
+      · **config 页会建的配置 ⇒ 本行阻塞**（2026-11-26 起 config 排在 mapping 之后，
+        绘图步跑时它还不存在）。旧工作簿要迁移：把绘图 label 写进该配置的 elements
+        列，并删掉 mapping 的 config-name（或者改成库内已有配置名）；
       · site 页声明的新站点 + 默认配置 CaseElementConfiguration ⇒ site 步创建，通过；
       · 其余 → 只读查库（owner `precheck_mapping_config`）：存在则「沿用库内配置」，
         不存在即 blocking 并点名 mapping 行；
@@ -4865,9 +4921,27 @@ def _mapping_config_ref_prechecks(tables: dict, db: str, default_site: Optional[
             or element_io.DEFAULT_CASE_NAME
         key = (site.casefold(), name.casefold())
         if key in created:
+            # 2026-11-26：config 步排在 mapping 之后，所以本工作簿 config 页要建的配置
+            # 在绘图步跑时还不存在 —— 写者的 _require_config 会拒。旧工作簿（生成器
+            # 2026-11-25 及更早版本会写 mapping.config-name=Mapping）必须迁移。
             items.append({"row": row.get("_row"), "config_name": name,
-                          "decision": "created-by-workbook",
-                          "message": "本工作簿 config/config-create 会创建该配置"})
+                          "decision": "created-after-mapping",
+                          "message": "该配置由本工作簿 config 步创建，但 config 现在排在 "
+                                     "mapping 之后"})
+            if not str(row.get("label") or "").strip():
+                blocking.append(
+                    "mapping 第 {} 行 config-name「{}」由本工作簿 config 步创建，但本行"
+                    "没有 label：新顺序下 config 步要用绘图元素的 label 才能把它写进该"
+                    "配置。修法：给本行填 label，并把该 label 加进 config 页「{}」的 "
+                    "elements 列".format(row.get("_row"), name, name))
+            else:
+                blocking.append(
+                    "mapping 第 {} 行 config-name「{}」由本工作簿 config 步创建——2026-11-26 "
+                    "起 config 排在 mapping 之后，绘图步跑时该配置还不存在（写者 "
+                    "--config-name 缺配置即拒）。修法：把绘图 label「{}」加进 config 页"
+                    "「{}」的 elements 列，并删掉本行的 config-name（留空＝挂默认配置）"
+                    "；新版工作簿生成器已自动这样生成".format(
+                        row.get("_row"), name, row.get("label"), name))
             continue
         if (name.casefold() == element_io.DEFAULT_CONFIG_NAME.casefold()
                 and _site_declared_in_workbook(tables, site)):

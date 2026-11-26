@@ -878,11 +878,15 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         configs = {row["name"]: row["elements"] for row in rows["config"]}
         self.assertEqual(set(configs), {"Nomapping", "Mapping"})
         self.assertEqual(configs["Nomapping"], "M1,M2,JWD1,JWD2")
-        # 两张配置的点元素必须相同：区别只在 Mapping 由 mapping 步追加绘图元素。
-        # 生产库实测（3fda28d9 case）：Nomapping=2 塔+3 机；Mapping=2 塔+3 机+1 绘图。
-        self.assertEqual(configs["Mapping"], configs["Nomapping"])
+        # 两张配置的差别只在绘图：Mapping 的清单**直接带绘图 label**（2026-11-26 起
+        # config 排在 mapping 之后）。生产库实测（3fda28d9 case）：Nomapping=2 塔+3 机；
+        # Mapping=2 塔+3 机+1 绘图。
+        self.assertEqual(configs["Mapping"],
+                         configs["Nomapping"] + ",Mapping(1)")
         self.assertEqual(rows["mapping"][0]["label"], "Mapping(1)")
-        self.assertEqual(rows["mapping"][0]["config-name"], "Mapping")
+        # mapping 行不再写 config-name：绘图挂默认配置即可，成员关系归 config 页
+        # （新顺序下 config 步跑时该自定义配置还不存在，写 config-name 会被写者拒）。
+        self.assertIsNone(rows["mapping"][0].get("config-name"))
         seed, clone4, clone10, mapping = rows["synthesis"]
         self.assertTrue(seed["seed"])
         self.assertEqual(seed["configuration"], "Nomapping")
@@ -919,7 +923,10 @@ class TestStandardSynthesisLayout(unittest.TestCase):
             })
         self.assertEqual(errors, [])
         self.assertEqual([row["name"] for row in rows["config"]], ["NoMap", "Map"])
-        self.assertEqual(rows["mapping"][0]["config-name"], "Map")
+        self.assertEqual(
+            {row["name"]: row["elements"] for row in rows["config"]}["Map"],
+            "M1,M2,JWD1,JWD2,WRA-1")
+        self.assertIsNone(rows["mapping"][0].get("config-name"))
         self.assertEqual(rows["mapping"][0]["label"], "WRA-1")
         self.assertEqual(rows["synthesis"][3]["wohler-exponent"], 2)
         self.assertEqual(rows["synthesis"][3]["mapping-types"], "WRA-1=WT5000D220")

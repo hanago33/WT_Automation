@@ -12,8 +12,8 @@
 - `05_weather.csv` — 21 列
 - `06_turbine.csv` — 28 列
 - `07_element.csv` — 17 列
-- `08_config.csv` — 5 列
-- `09_mapping.csv` — 16 列
+- `08_mapping.csv` — 16 列
+- `09_config.csv` — 5 列
 - `10_cfd.csv` — 28 列
 - `11_synthesis.csv` — 63 列
 - `12_curtailment.csv` — 18 列

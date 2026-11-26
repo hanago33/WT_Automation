@@ -1212,15 +1212,15 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     mapping_row = {"site": site_name, "nw-x": nw_x, "nw-y": nw_y,
                    "se-x": se_x, "se-y": se_y}
     if standard_layout:
-        # 绘图元素显式命名（生产金样 Mapping(1)），并挂进 Mapping 配置；配置由前一步
-        # （config sheet）建好，所以这里不需要 --no-link。
+        # 绘图元素显式命名（生产金样 Mapping(1)）。成员关系写在 config 页：
+        # 2026-11-26 起 config 步排在 mapping 之后，Mapping 布局的清单可以直接带上
+        # 绘图 label（此前靠 mapping 的 config-name 事后追加）。
         mapping_row["label"] = mapping_label
-        mapping_row["config-name"] = mapping_config
     rows["mapping"] = [mapping_row]
 
     # --- config：用户自定义元素配置（Nomapping / Mapping） ---------------------
-    # 配置是「元素清单」，不是元素归属：点元素先由 element 步建好，本步再按清单建配置；
-    # 绘图元素由 mapping 步的 --config-name 追加进 Mapping 配置（config 步在 mapping 前）。
+    # 配置是「元素清单」，不是元素归属：点元素由 element 步建好、绘图元素由前一步
+    # mapping 建好，本步按清单建配置。所以 Mapping 清单 = 点元素 + 绘图 label。
     point_labels = [row["label"] for row in rows["element"]]
     if standard_layout and point_labels:
         if len(set(point_labels)) != len(point_labels):
@@ -1230,7 +1230,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             {"site": site_name, "name": nomapping_config,
              "elements": ",".join(point_labels)},
             {"site": site_name, "name": mapping_config,
-             "elements": ",".join(point_labels)},
+             "elements": ",".join(point_labels + [mapping_label])},
         ]
 
     # --- cfd：稳定性 / 风向 / 建模区域参数（可人工覆盖） --------------------
