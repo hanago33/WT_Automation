@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
@@ -1460,6 +1461,88 @@ class TestApplyPlanVerifyRollback(unittest.TestCase):
             run_sql.assert_called_once()
             run_sql.assert_called_with("MUPLocalDb_mupx_verify", plan.sql)
             self.assertNotIn("rollback", res.data)
+
+
+class TestParseWtgCache(unittest.TestCase):
+    def setUp(self):
+        t._clear_wtg_cache()
+
+    def tearDown(self):
+        t._clear_wtg_cache()
+
+    def test_cache_hit_avoids_reparse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_wtg(Path(tmp) / "cached.wtg", points=GOLDEN_POINTS)
+            with mock.patch("xml.etree.ElementTree.parse", wraps=ET.parse) as mocked_parse:
+                res1 = t.parse_wtg(p)
+                self.assertTrue(res1.ok)
+                self.assertEqual(mocked_parse.call_count, 1)
+
+                res2 = t.parse_wtg(p)
+                self.assertTrue(res2.ok)
+                self.assertEqual(mocked_parse.call_count, 1)
+                self.assertEqual(res1.data["wtg_meta"], res2.data["wtg_meta"])
+
+    def test_mtime_change_invalidates_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_wtg(Path(tmp) / "mtime.wtg", points=GOLDEN_POINTS)
+            with mock.patch("xml.etree.ElementTree.parse", wraps=ET.parse) as mocked_parse:
+                res1 = t.parse_wtg(p)
+                self.assertTrue(res1.ok)
+                self.assertEqual(mocked_parse.call_count, 1)
+
+                # 修改 mtime 触发失效
+                st = p.stat()
+                new_mtime = st.st_mtime + 10.0
+                os.utime(p, (new_mtime, new_mtime))
+
+                res2 = t.parse_wtg(p)
+                self.assertTrue(res2.ok)
+                self.assertEqual(mocked_parse.call_count, 2)
+
+    def test_failed_parse_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "invalid.wtg"
+            p.write_text("<invalid>xml", encoding="utf-8")
+            with mock.patch("xml.etree.ElementTree.parse", wraps=ET.parse) as mocked_parse:
+                res1 = t.parse_wtg(p)
+                self.assertFalse(res1.ok)
+                self.assertEqual(mocked_parse.call_count, 1)
+
+                res2 = t.parse_wtg(p)
+                self.assertFalse(res2.ok)
+                self.assertEqual(mocked_parse.call_count, 2)
+
+    def test_mutation_of_returned_object_does_not_pollute_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_wtg(Path(tmp) / "mutate.wtg", points=GOLDEN_POINTS)
+            res1 = t.parse_wtg(p)
+            self.assertTrue(res1.ok)
+            orig_ws = res1.data["points"][0]["wind_speed"]
+
+            # 修改调用方拿到的对象
+            res1.data["points"][0]["wind_speed"] = 999.0
+            res1.data["wtg_meta"]["description"] = "MUTATED"
+
+            res2 = t.parse_wtg(p)
+            self.assertTrue(res2.ok)
+            self.assertEqual(res2.data["points"][0]["wind_speed"], orig_ws)
+            self.assertNotEqual(res2.data["wtg_meta"]["description"], "MUTATED")
+
+    def test_fifo_eviction_when_cache_limit_exceeded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for i in range(18):
+                p = _write_wtg(Path(tmp) / f"wtg_{i}.wtg", points=GOLDEN_POINTS)
+                paths.append(p)
+                t.parse_wtg(p)
+
+            self.assertEqual(len(t._WTG_CACHE), t._WTG_CACHE_MAX_ENTRIES)
+            self.assertEqual(len(t._WTG_CACHE), 16)
+            key0 = (str(paths[0].resolve()), paths[0].stat().st_mtime_ns, paths[0].stat().st_size)
+            self.assertNotIn(key0, t._WTG_CACHE)
+            key17 = (str(paths[17].resolve()), paths[17].stat().st_mtime_ns, paths[17].stat().st_size)
+            self.assertIn(key17, t._WTG_CACHE)
 
 
 if __name__ == "__main__":

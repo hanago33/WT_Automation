@@ -58,6 +58,7 @@ P1（2026-11-06，item6 审查后追加）
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -90,10 +91,14 @@ __all__ = [
     "ExistingReferencePlan",
     "dense_duplicates",
     "load_curve_sources",
+    "_WTG_CACHE",
+    "_WTG_CACHE_MAX_ENTRIES",
+    "_clear_wtg_cache",
     "parse_wtg",
     "derive_design",
     "description_prefix",
     "build_blobs",
+    "build_blobs_batch",
     "build_plan",
     "build_version_precheck",
     "probe_curve_versions",
@@ -612,6 +617,15 @@ def _density_conflict_result(duplicates: list[tuple[float, int]],
         data={"duplicates": [{"air_density": rho, "count": n} for rho, n in duplicates]})
 
 
+_WTG_CACHE_MAX_ENTRIES = 16
+_WTG_CACHE: dict[tuple[str, int, int], ImportResult] = {}
+
+
+def _clear_wtg_cache() -> None:
+    """清空进程内 .wtg 解析缓存（供测试与特定生命周期清理）。"""
+    _WTG_CACHE.clear()
+
+
 def parse_wtg(path: Path) -> ImportResult:
     """解析 Windographer .wtg：根属性 + 每张 PerformanceTable 的 DataPoint。
 
@@ -627,6 +641,16 @@ def parse_wtg(path: Path) -> ImportResult:
     path = Path(path)
     if not path.is_file():
         return ImportResult(False, ImportCode.INPUT, f".wtg 文件不存在: {path}")
+
+    cache_key: Optional[tuple[str, int, int]] = None
+    try:
+        st = path.stat()
+        cache_key = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None and cache_key in _WTG_CACHE:
+        return copy.deepcopy(_WTG_CACHE[cache_key])
     try:
         root = ET.parse(str(path)).getroot()
     except ET.ParseError as exc:
@@ -700,7 +724,7 @@ def parse_wtg(path: Path) -> ImportResult:
     # 单表形状：第一套即全部（老调用方读 points / air_density）。
     first = wtg.curves[0]
     wtg.air_density, wtg.points = first.air_density, first.points
-    return ImportResult(True, ImportCode.OK, ".wtg 解析完成",
+    res = ImportResult(True, ImportCode.OK, ".wtg 解析完成",
                         data={"wtg_meta": wtg.to_meta(),
                               "points": [{"wind_speed": p.wind_speed, "power_kw": p.power_kw,
                                           "thrust_ct": p.thrust_ct} for p in wtg.points],
@@ -710,6 +734,12 @@ def parse_wtg(path: Path) -> ImportResult:
                                                       "thrust_ct": p.thrust_ct}
                                                      for p in c.points]}
                                          for c in wtg.curves]})
+    if cache_key is not None and res.ok and res.code == ImportCode.OK:
+        if cache_key not in _WTG_CACHE and len(_WTG_CACHE) >= _WTG_CACHE_MAX_ENTRIES:
+            oldest = next(iter(_WTG_CACHE))
+            del _WTG_CACHE[oldest]
+        _WTG_CACHE[cache_key] = copy.deepcopy(res)
+    return res
 
 
 def derive_design(points: list[CurvePoint]) -> DerivedDesign:
@@ -728,6 +758,71 @@ def derive_design(points: list[CurvePoint]) -> DerivedDesign:
 
 
 # --- blob 重建（PowerShell + .NET DataSet，双验证 byte-exact 配方）------------
+# 序列化函数体（单套宿主与批量宿主共用同一份文本）：两条路径写出同一曲线时
+# 必须字节相同，函数体绝不能各存一份——否则日后只改一侧就会静默漂移。
+# 修改这里后必须重跑 tests/test_turbine_import.py 的 PS 真机 dry-run，以及
+# tests/test_turbine_multidensity.py 的批量等价用例。
+_PS_BLOB_CORE = r'''
+function Convert-Point([object]$p, [string]$mode) {
+  $bin = [single]$p.bin
+  if ($mode -eq 'power') { $val = [single]([double]$p.power / 1000.0) }
+  else { $val = [single]$p.ct }
+  return ,@($bin, $val)
+}
+
+function Build-Blob([object[]]$points, [string]$mode, [Globalization.CultureInfo]$loc, [string]$outPath) {
+  $ds = New-Object System.Data.DataSet
+  $ds.RemotingFormat = [System.Data.SerializationFormat]::Binary
+  $ds.Locale = $loc
+  $dt = New-Object System.Data.DataTable
+  $dt.TableName = 'curvevalues'
+  $dt.Locale = $loc
+  $null = $dt.Columns.Add('bin', [single])
+  $null = $dt.Columns.Add('value', [single])
+  foreach ($p in $points) {
+    $pair = Convert-Point $p $mode
+    $null = $dt.Rows.Add($pair[0], $pair[1])
+  }
+  $null = $ds.Tables.Add($dt)
+  $ms = New-Object IO.MemoryStream
+  $fmt = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
+  $fmt.Serialize($ms, $ds)
+  $bytes = $ms.ToArray()
+  [IO.File]::WriteAllBytes($outPath, $bytes)
+  return ,$bytes
+}
+
+function Check-Roundtrip([byte[]]$bytes, [object[]]$points, [string]$mode, [Globalization.CultureInfo]$loc) {
+  $fmt = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
+  $ms = New-Object IO.MemoryStream (,$bytes)
+  $ds = $fmt.Deserialize($ms)
+  if ($ds.Tables.Count -ne 1) { return 'FAIL:tables' }
+  $t = $ds.Tables[0]
+  if ($t.TableName -ne 'curvevalues') { return 'FAIL:tablename' }
+  if ($t.Columns[0].ColumnName -ne 'bin' -or $t.Columns[1].ColumnName -ne 'value') { return 'FAIL:columns' }
+  if ($t.Rows.Count -ne $points.Count) { return 'FAIL:rows' }
+  for ($i = 0; $i -lt $t.Rows.Count; $i++) {
+    $pair = Convert-Point $points[$i] $mode
+    if (-not ($t.Rows[$i][0] -eq $pair[0])) { return ('FAIL:bin@' + $i) }
+    if (-not ($t.Rows[$i][1] -eq $pair[1])) { return ('FAIL:value@' + $i) }
+  }
+  if ($ds.Locale.LCID -ne $loc.LCID) { return 'FAIL:locale' }
+  return 'OK'
+}
+
+function Compare-Golden([byte[]]$bytes, [string]$goldenPath) {
+  if ([string]::IsNullOrEmpty($goldenPath) -or -not ([IO.File]::Exists($goldenPath))) { return 'SKIP' }
+  $g = [IO.File]::ReadAllBytes($goldenPath)
+  if ($g.Length -ne $bytes.Length) { return ('FAIL:len ' + $g.Length + '!=' + $bytes.Length) }
+  $d = 0; $first = -1
+  for ($i = 0; $i -lt $g.Length; $i++) {
+    if ($g[$i] -ne $bytes[$i]) { $d++; if ($first -lt 0) { $first = $i } }
+  }
+  if ($d -eq 0) { return 'OK' }
+  return ('FAIL:diff ' + $d + '@offset' + $first)
+}
+'''
+
 PS_SCRIPT = r'''
 $ErrorActionPreference = 'Stop'
 $out = $env:OUT_DIR
@@ -735,71 +830,12 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 Add-Type -AssemblyName System.Data
 $lines = New-Object System.Collections.Generic.List[string]
 function Emit($k, $v) { $lines.Add([string]$k + "=" + [string]$v) }
-
+''' + _PS_BLOB_CORE + r'''
 try {
   $loc = New-Object Globalization.CultureInfo ([int]$env:LCID)
   $json = [IO.File]::ReadAllText($env:POINTS_JSON, [Text.Encoding]::UTF8) | ConvertFrom-Json
   $pts = @($json.points)
   Emit 'POINTS' $pts.Count
-
-  function Convert-Point([object]$p, [string]$mode) {
-    $bin = [single]$p.bin
-    if ($mode -eq 'power') { $val = [single]([double]$p.power / 1000.0) }
-    else { $val = [single]$p.ct }
-    return ,@($bin, $val)
-  }
-
-  function Build-Blob([object[]]$points, [string]$mode, [Globalization.CultureInfo]$loc, [string]$outPath) {
-    $ds = New-Object System.Data.DataSet
-    $ds.RemotingFormat = [System.Data.SerializationFormat]::Binary
-    $ds.Locale = $loc
-    $dt = New-Object System.Data.DataTable
-    $dt.TableName = 'curvevalues'
-    $dt.Locale = $loc
-    $null = $dt.Columns.Add('bin', [single])
-    $null = $dt.Columns.Add('value', [single])
-    foreach ($p in $points) {
-      $pair = Convert-Point $p $mode
-      $null = $dt.Rows.Add($pair[0], $pair[1])
-    }
-    $null = $ds.Tables.Add($dt)
-    $ms = New-Object IO.MemoryStream
-    $fmt = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
-    $fmt.Serialize($ms, $ds)
-    $bytes = $ms.ToArray()
-    [IO.File]::WriteAllBytes($outPath, $bytes)
-    return ,$bytes
-  }
-
-  function Check-Roundtrip([byte[]]$bytes, [object[]]$points, [string]$mode, [Globalization.CultureInfo]$loc) {
-    $fmt = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
-    $ms = New-Object IO.MemoryStream (,$bytes)
-    $ds = $fmt.Deserialize($ms)
-    if ($ds.Tables.Count -ne 1) { return 'FAIL:tables' }
-    $t = $ds.Tables[0]
-    if ($t.TableName -ne 'curvevalues') { return 'FAIL:tablename' }
-    if ($t.Columns[0].ColumnName -ne 'bin' -or $t.Columns[1].ColumnName -ne 'value') { return 'FAIL:columns' }
-    if ($t.Rows.Count -ne $points.Count) { return 'FAIL:rows' }
-    for ($i = 0; $i -lt $t.Rows.Count; $i++) {
-      $pair = Convert-Point $points[$i] $mode
-      if (-not ($t.Rows[$i][0] -eq $pair[0])) { return ('FAIL:bin@' + $i) }
-      if (-not ($t.Rows[$i][1] -eq $pair[1])) { return ('FAIL:value@' + $i) }
-    }
-    if ($ds.Locale.LCID -ne $loc.LCID) { return 'FAIL:locale' }
-    return 'OK'
-  }
-
-  function Compare-Golden([byte[]]$bytes, [string]$goldenPath) {
-    if ([string]::IsNullOrEmpty($goldenPath) -or -not ([IO.File]::Exists($goldenPath))) { return 'SKIP' }
-    $g = [IO.File]::ReadAllBytes($goldenPath)
-    if ($g.Length -ne $bytes.Length) { return ('FAIL:len ' + $g.Length + '!=' + $bytes.Length) }
-    $d = 0; $first = -1
-    for ($i = 0; $i -lt $g.Length; $i++) {
-      if ($g[$i] -ne $bytes[$i]) { $d++; if ($first -lt 0) { $first = $i } }
-    }
-    if ($d -eq 0) { return 'OK' }
-    return ('FAIL:diff ' + $d + '@offset' + $first)
-  }
 
   foreach ($spec in @(@('power', 'GOLDEN_POWER'), @('thrust', 'GOLDEN_THRUST'))) {
     $mode = $spec[0]
@@ -830,6 +866,53 @@ try {
 '''
 
 
+PS_BATCH_SCRIPT = r'''
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Data
+''' + _PS_BLOB_CORE + r'''
+$loc = New-Object Globalization.CultureInfo ([int]$env:LCID)
+$jsonText = [IO.File]::ReadAllText($env:BATCH_MANIFEST, [Text.Encoding]::UTF8)
+$manifest = $jsonText | ConvertFrom-Json
+
+foreach ($item in @($manifest.items)) {
+  $out = $item.out_dir
+  New-Item -ItemType Directory -Force -Path $out | Out-Null
+  $lines = New-Object System.Collections.Generic.List[string]
+
+  try {
+    $pts = @($item.points)
+    $lines.Add('POINTS=' + [string]$pts.Count)
+
+    foreach ($spec in @(@('power', $item.golden_power), @('thrust', $item.golden_thrust))) {
+      $mode = $spec[0]
+      $golden = $spec[1]
+      $outPath = Join-Path $out ($mode + '.bin')
+      $bytes = Build-Blob $pts $mode $loc $outPath
+      $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+      $lines.Add(($mode.ToUpper() + '_LEN=') + [string]$bytes.Length)
+      $lines.Add(($mode.ToUpper() + '_SHA=') + (([BitConverter]::ToString($sha)) -replace '-', ''))
+      $lines.Add(($mode.ToUpper() + '_RT=') + (Check-Roundtrip $bytes $pts $mode $loc))
+      $lines.Add(($mode.ToUpper() + '_GOLDEN=') + (Compare-Golden $bytes $golden))
+
+      $fmt2 = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
+      $ms2 = New-Object IO.MemoryStream (,$bytes)
+      $ds2 = $fmt2.Deserialize($ms2)
+      $sb = New-Object Text.StringBuilder
+      foreach ($r in $ds2.Tables[0].Rows) {
+        [void]$sb.AppendLine($r[0].ToString() + [char]9 + $r[1].ToString())
+      }
+      [IO.File]::WriteAllText((Join-Path $out ($mode + '_rows.tsv')), $sb.ToString(), [Text.Encoding]::UTF8)
+    }
+    $lines.Add('STATUS=OK')
+  } catch {
+    $lines.Add('STATUS=FAIL')
+    $lines.Add('ERROR=' + $_.Exception.Message)
+  }
+  [IO.File]::WriteAllLines((Join-Path $out 'result.txt'), $lines, [Text.Encoding]::UTF8)
+}
+'''
+
+
 def _parse_kv(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path.is_file():
@@ -843,6 +926,51 @@ def _parse_kv(path: Path) -> dict[str, str]:
             k, v = line.split("=", 1)
             out[k.strip()] = v.strip()
     return out
+
+
+def _verify_blob_artifacts(out_dir: Path, proc: Optional[subprocess.CompletedProcess] = None,
+                           prefix: str = "") -> ImportResult:
+    kv = _parse_kv(out_dir / "result.txt")
+    if kv.get("STATUS") != "OK":
+        stdout = proc.stdout.decode("utf-8", "replace")[-2000:] if proc and proc.stdout else ""
+        err_msg = kv.get("ERROR") or "PowerShell 宿主未返回 STATUS=OK"
+        return ImportResult(
+            False, ImportCode.COMPUTE,
+            f"{prefix}{err_msg}".strip(),
+            data={"returncode": proc.returncode if proc else -1, "stdout": stdout, "kv": kv})
+
+    power_path = out_dir / "power.bin"
+    thrust_path = out_dir / "thrust.bin"
+    if not power_path.is_file() or not thrust_path.is_file():
+        return ImportResult(False, ImportCode.COMPUTE, f"{prefix}产物 power.bin 或 thrust.bin 不存在".strip())
+
+    power = power_path.read_bytes()
+    thrust = thrust_path.read_bytes()
+    issues: list[ImportIssue] = []
+    for mode, blob, sha_kv in (("POWER", power, kv.get("POWER_SHA")),
+                               ("THRUST", thrust, kv.get("THRUST_SHA"))):
+        if not blob:
+            issues.append(ImportIssue(ImportCode.COMPUTE, f"{prefix}{mode} blob 为空".strip()))
+            continue
+        if sha_kv and _sha256_bytes(blob) != sha_kv:
+            issues.append(ImportIssue(ImportCode.VERIFY,
+                                      f"{prefix}{mode} blob SHA 不一致（产物文件被改动？）".strip(),
+                                      {"expected": sha_kv, "actual": _sha256_bytes(blob)}))
+        if kv.get(mode + "_RT") != "OK":
+            issues.append(ImportIssue(ImportCode.VERIFY,
+                                      f"{prefix}{mode} blob 反解自检失败: {kv.get(mode + '_RT')}".strip()))
+        golden_state = kv.get(mode + "_GOLDEN") or "SKIP"
+        if golden_state.startswith("FAIL"):
+            issues.append(ImportIssue(ImportCode.VERIFY,
+                                      f"{prefix}{mode} 与金样不一致: {golden_state}"
+                                      "（若仅差 2 字节请核对 --locale-lcid）".strip(),
+                                      {"detail": golden_state}))
+    if issues:
+        return ImportResult(False, ImportCode.VERIFY, f"{prefix}blob 自检未通过，拒绝继续".strip(),
+                            data={"kv": kv}, issues=issues)
+    return ImportResult(True, ImportCode.OK, f"{prefix}blob 重建完成（反解自检通过）".strip(),
+                        data={"power_blob": power, "thrust_blob": thrust, "kv": kv,
+                              "artifacts": str(out_dir)})
 
 
 def build_blobs(points: list[CurvePoint], work_dir: Path, lcid: int = DEFAULT_LOCALE_LCID,
@@ -876,41 +1004,73 @@ def build_blobs(points: list[CurvePoint], work_dir: Path, lcid: int = DEFAULT_LO
     except (OSError, subprocess.TimeoutExpired) as exc:
         return ImportResult(False, ImportCode.COMPUTE, f"PowerShell 序列化宿主执行失败: {exc}")
 
-    kv = _parse_kv(out_dir / "result.txt")
-    if kv.get("STATUS") != "OK":
-        return ImportResult(
-            False, ImportCode.COMPUTE,
-            kv.get("ERROR") or "PowerShell 宿主未返回 STATUS=OK",
-            data={"returncode": proc.returncode,
-                  "stdout": proc.stdout.decode("utf-8", "replace")[-2000:]})
+    return _verify_blob_artifacts(out_dir, proc=proc)
 
-    power = (out_dir / "power.bin").read_bytes()
-    thrust = (out_dir / "thrust.bin").read_bytes()
-    issues: list[ImportIssue] = []
-    for mode, blob, sha_kv in (("POWER", power, kv.get("POWER_SHA")),
-                               ("THRUST", thrust, kv.get("THRUST_SHA"))):
-        if not blob:
-            issues.append(ImportIssue(ImportCode.COMPUTE, f"{mode} blob 为空"))
-            continue
-        if sha_kv and _sha256_bytes(blob) != sha_kv:
-            issues.append(ImportIssue(ImportCode.VERIFY,
-                                      f"{mode} blob SHA 不一致（产物文件被改动？）",
-                                      {"expected": sha_kv, "actual": _sha256_bytes(blob)}))
-        if kv.get(mode + "_RT") != "OK":
-            issues.append(ImportIssue(ImportCode.VERIFY,
-                                      f"{mode} blob 反解自检失败: {kv.get(mode + '_RT')}"))
-        golden_state = kv.get(mode + "_GOLDEN") or "SKIP"
-        if golden_state.startswith("FAIL"):
-            issues.append(ImportIssue(ImportCode.VERIFY,
-                                      f"{mode} 与金样不一致: {golden_state}"
-                                      "（若仅差 2 字节请核对 --locale-lcid）",
-                                      {"detail": golden_state}))
-    if issues:
-        return ImportResult(False, ImportCode.VERIFY, "blob 自检未通过，拒绝继续",
-                            data={"kv": kv}, issues=issues)
-    return ImportResult(True, ImportCode.OK, "blob 重建完成（反解自检通过）",
-                        data={"power_blob": power, "thrust_blob": thrust, "kv": kv,
-                              "artifacts": str(out_dir)})
+
+def build_blobs_batch(items: list[tuple[list[CurvePoint], Path] | dict[str, Any]],
+                      work_dir: Path, lcid: int = DEFAULT_LOCALE_LCID,
+                      golden_power: Optional[Path] = None, golden_thrust: Optional[Path] = None,
+                      timeout: int = 300, labels: Optional[list[str]] = None) -> ImportResult:
+    """批量重建多套 PersistedValues blob，单次 PowerShell 宿主完成全部套。"""
+    if not items:
+        return ImportResult(True, ImportCode.OK, "没有曲线需要重建 blob",
+                            data={"items": [], "artifacts": []})
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    manifest_items: list[dict[str, Any]] = []
+    normalized_items: list[tuple[list[CurvePoint], Path, Optional[Path], Optional[Path], str]] = []
+
+    for idx, item in enumerate(items, 1):
+        if isinstance(item, dict):
+            pts = item["points"]
+            out_d = Path(item["out_dir"])
+            gp = item.get("golden_power") or golden_power
+            gt = item.get("golden_thrust") or golden_thrust
+            lbl = item.get("label") or (labels[idx - 1] if labels and len(labels) >= idx else f"第 {idx} 套")
+        else:
+            pts = item[0]
+            out_d = Path(item[1])
+            gp = item[2] if len(item) > 2 else golden_power
+            gt = item[3] if len(item) > 3 else golden_thrust
+            lbl = labels[idx - 1] if labels and len(labels) >= idx else f"第 {idx} 套"
+
+        out_d.mkdir(parents=True, exist_ok=True)
+        manifest_items.append({
+            "out_dir": str(out_d.resolve()),
+            "points": [{"bin": p.wind_speed, "power": p.power_kw, "ct": p.thrust_ct} for p in pts],
+            "golden_power": str(gp or ""),
+            "golden_thrust": str(gt or ""),
+        })
+        normalized_items.append((pts, out_d, gp, gt, lbl))
+
+    manifest_path = work_dir / "batch_manifest.json"
+    manifest_path.write_text(json.dumps({"items": manifest_items}, ensure_ascii=False), encoding="utf-8")
+
+    ps1 = work_dir / "turbine_blob_build_batch.ps1"
+    ps1.write_text(PS_BATCH_SCRIPT, encoding="utf-8")
+
+    env = os.environ.copy()
+    env.update({
+        "BATCH_MANIFEST": str(manifest_path.resolve()),
+        "LCID": str(int(lcid)),
+    })
+    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
+    try:
+        proc = subprocess.run(
+            command, capture_output=True, timeout=timeout, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ImportResult(False, ImportCode.COMPUTE, f"PowerShell 批量序列化宿主执行失败: {exc}")
+
+    results_data: list[dict[str, Any]] = []
+    for pts, out_d, gp, gt, lbl in normalized_items:
+        check = _verify_blob_artifacts(out_d, proc=proc, prefix=f"{lbl} ")
+        if not check.ok:
+            return check
+        results_data.append(check.data)
+
+    return ImportResult(True, ImportCode.OK, "批量 blob 重建完成（反解自检通过）",
+                        data={"items": results_data, "artifacts": [d["artifacts"] for d in results_data]})
 
 
 # --- 同名机型探测（写者与链预检共用同一份判据）-----------------------------
@@ -2279,19 +2439,52 @@ def _rebuild_curve_inputs(collected: list[tuple[CurveSet, str]], work: Path,
                           golden_thrust: Optional[Path]
                           ) -> ImportResult:
     """逐套重建 blob → data{"inputs": [CurveInput], "self_checks": [kv]}。"""
-    inputs: list[CurveInput] = []
-    self_checks: list[dict] = []
+    if len(collected) <= 1:
+        # 单套仍走现有 build_blobs，落点与行为不变（work/artifacts）
+        inputs: list[CurveInput] = []
+        self_checks: list[dict] = []
+        for idx, (curve, version) in enumerate(collected, 1):
+            blob_dir = work if len(collected) == 1 else work / "curve_{:02d}".format(idx)
+            built = build_blobs(curve.points, blob_dir, lcid=lcid,
+                                golden_power=golden_power, golden_thrust=golden_thrust)
+            if not built.ok:
+                return built
+            inputs.append(CurveInput(air_density=curve.effective_density(), version=version,
+                                     power_blob=built.data["power_blob"],
+                                     thrust_blob=built.data["thrust_blob"]))
+            self_checks.append(dict(built.data.get("kv") or {}))
+        return ImportResult(True, ImportCode.OK, "blob 重建完成",
+                            data={"inputs": inputs, "self_checks": self_checks})
+
+    # 多套走批量入口：单次 PowerShell 宿主完成全部套
+    batch_items = []
+    labels = []
     for idx, (curve, version) in enumerate(collected, 1):
-        # 单套时落点与改动前一致（work/artifacts）；多套各占一个子目录，避免互相覆盖。
-        blob_dir = work if len(collected) == 1 else work / "curve_{:02d}".format(idx)
-        built = build_blobs(curve.points, blob_dir, lcid=lcid,
-                            golden_power=golden_power, golden_thrust=golden_thrust)
-        if not built.ok:
-            return built
+        blob_dir = work / "curve_{:02d}".format(idx)
+        out_dir = blob_dir / "artifacts"
+        batch_items.append({
+            "points": curve.points,
+            "out_dir": out_dir,
+            "golden_power": golden_power,
+            "golden_thrust": golden_thrust,
+        })
+        labels.append(f"第 {idx} 套（AirDensity={curve.effective_density()}）")
+
+    built_batch = build_blobs_batch(batch_items, work, lcid=lcid,
+                                    golden_power=golden_power, golden_thrust=golden_thrust,
+                                    labels=labels)
+    if not built_batch.ok:
+        return built_batch
+
+    inputs = []
+    self_checks = []
+    for idx, (curve, version) in enumerate(collected):
+        item_data = built_batch.data["items"][idx]
         inputs.append(CurveInput(air_density=curve.effective_density(), version=version,
-                                 power_blob=built.data["power_blob"],
-                                 thrust_blob=built.data["thrust_blob"]))
-        self_checks.append(dict(built.data.get("kv") or {}))
+                                 power_blob=item_data["power_blob"],
+                                 thrust_blob=item_data["thrust_blob"]))
+        self_checks.append(dict(item_data.get("kv") or {}))
+
     return ImportResult(True, ImportCode.OK, "blob 重建完成",
                         data={"inputs": inputs, "self_checks": self_checks})
 
