@@ -1088,6 +1088,78 @@ class TestWeatherFreqOfflineIntegration(unittest.TestCase):
             self.assertEqual(blobs.percentages, gold_pct, "C1831 pct.bin 字节内容不一致！")
 
 
+class TestStatMatrixSelfCheck(unittest.TestCase):
+    """矩阵自检按数值比，不按文本（内网 2026-11-26「矩阵自检未通过」）。"""
+
+    @staticmethod
+    def _stat_line(speed, text_value):
+        return "%s %s" % (speed, " ".join([text_value] * 16))
+
+    def test_compare_ignores_text_formatting_and_row_order(self):
+        want = [("1", "0", "0.4500"), ("1", "22.5", "4.6E-1")]
+        got = [("1", "22.5", "0.46"), ("1", "0", "0.45")]
+        match, detail = w._compare_stat_rows(got, want)
+        self.assertTrue(match, detail)
+        self.assertEqual(detail, {"rows": 2, "expected": 2})
+
+    def test_compare_allows_float_noise_but_reports_real_diff(self):
+        want = [("1", "0", "0.45")]
+        match, _detail = w._compare_stat_rows([("1", "0", "0.4500000012")], want)
+        self.assertTrue(match)
+        match, detail = w._compare_stat_rows([("1", "0", "0.46")], want)
+        self.assertFalse(match)
+        self.assertEqual(detail["value_diffs"], 1)
+        self.assertEqual(detail["first_value_diff"]["want"], 0.45)
+
+    def test_direction_360_equals_0_and_reports_missing_extra(self):
+        match, _detail = w._compare_stat_rows([("1", "360", "0.4")], [("1", "0", "0.4")])
+        self.assertTrue(match)
+        match, detail = w._compare_stat_rows(
+            [("1", "0", "0.4"), ("2", "0", "0.4")],
+            [("1", "0", "0.4"), ("1", "22.5", "0.4")])
+        self.assertFalse(match)
+        self.assertEqual(detail["missing_pairs"], [{"speed": 1.0, "direction": 22.5}])
+        self.assertEqual(detail["extra_pairs"], [{"speed": 2.0, "direction": 0.0}])
+
+    def test_self_check_accepts_formatting_differences(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = Path(tmp)
+            got_lines = ["%s\t%g\t0.45" % ("1", k * 22.5) for k in range(16)]
+            (artifacts / "turb_rows.tsv").write_text(
+                "\n".join(got_lines) + "\n", encoding="utf-8-sig")
+            ti = Path(tmp) / "TI.txt"
+            ti.write_text("25\n" + self._stat_line("1", "0.4500") + "\n",
+                          encoding="utf-8")
+            res = w.self_check(artifacts, w.SourceFiles(ti=ti))
+        self.assertTrue(res.ok, res.message)
+
+    def test_parse_stat_table_skips_header_and_count_lines(self):
+        header = "Speed " + " ".join("dir%d" % k for k in range(16))
+        with tempfile.TemporaryDirectory() as tmp:
+            ti = Path(tmp) / "TI.txt"
+            ti.write_text("25\n" + header + "\n" + self._stat_line("1", "0.45") + "\n",
+                          encoding="utf-8")
+            rows = w._parse_stat_table(ti)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual(rows[0], ("1", "0", "0.45"))
+
+    def test_failure_message_names_first_mismatch(self):
+        msg = w._self_check_message([{
+            "height": 50.0, "matrix": "turb", "match": False,
+            "rows": 400, "expected": 400, "value_diffs": 1,
+            "first_value_diff": {"speed": 1.0, "direction": 22.5,
+                                 "got": 0.4600000012, "want": 0.46}}])
+        self.assertIn("TI 矩阵 @50 m", msg)
+        self.assertIn("speed=1", msg)
+        self.assertIn("0.46", msg)
+
+    def test_missing_tsv_message_says_host_produced_nothing(self):
+        msg = w._self_check_message([{"matrix": "tisd", "match": False,
+                                       "error": "rows_tsv_missing"}])
+        self.assertIn("TISD 矩阵", msg)
+        self.assertIn("TSV 缺失", msg)
+
+
 def applied_ok_paths(plan, vault_root):
     return [vault_root / hp.vault_rel_path for hp in plan.height_plans
             if (vault_root / hp.vault_rel_path).is_file()]

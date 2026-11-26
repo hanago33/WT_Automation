@@ -1817,8 +1817,10 @@ def _read_tsv(path: Path) -> list[tuple[str, str, str]]:
 
 
 def _parse_stat_table(path: Path) -> list[tuple[str, str, str]]:
-    """解析 TI/TISD 文本：首行仓数，随后每行 'bin v0..v15'。
+    """解析 TI/TISD 文本：每行 'bin v0..v15'，返回 (风速, 方位, 数值) 行。
 
+    首行仓数、表头、说明等不足 17 列或含非数值的行一律跳过——**不能**只靠
+    「跳过第一行」，否则带表头的导出会把首行真实数据吞掉、把表头当成期望值。
     源表是用户导出的文本，编码不一定是 UTF-8（中文 Windows 下常为 GBK）；
     统一走 mup_text_decode 识别，不静默替换字节（错值会混进自检）。
     """
@@ -1826,36 +1828,149 @@ def _parse_stat_table(path: Path) -> list[tuple[str, str, str]]:
         text = mtd.read_text_auto(path)[0]
     except (OSError, mtd.TextDecodeError):
         return []
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        return []
     rows = []
-    for line in lines[1:]:
+    for line in (ln.strip() for ln in text.splitlines()):
+        if not line:
+            continue
         parts = line.replace(",", " ").split()
         if len(parts) < 17:
             continue
-        speed = parts[0]
-        for k, val in enumerate(parts[1:17]):
+        speed, values = parts[0], parts[1:17]
+        try:
+            float(speed)
+            for value in values:
+                float(value)
+        except ValueError:
+            continue  # 列数够但不是数据行（表头/单位说明）
+        for k, val in enumerate(values):
             rows.append((speed, f"{k * 22.5:g}", val))
     return rows
+
+
+# 自检按数值比较，不按文本：源表 "0.4500"/"4.6E-1" 与宿主 ToString 的
+# "0.45"/"0.46" 是同一个数；float32 持久化的末位噪声也不算差异。
+_STAT_VALUE_ATOL = 1e-9
+_STAT_VALUE_RTOL = 1e-6
+
+
+def _stat_rows_by_key(rows: list[tuple[str, str, str]]):
+    """[(风速,方位,数值)] → {(风速,方位): 数值}；含非数值返回 None。"""
+    table = {}
+    for row in rows:
+        if len(row) != 3:
+            return None
+        try:
+            speed = round(float(str(row[0]).strip()), 6)
+            direction = round(float(str(row[1]).strip()) % 360.0, 6)
+            value = float(str(row[2]).strip())
+        except (TypeError, ValueError):
+            return None
+        table[(speed, direction)] = value
+    return table
+
+
+def _stat_value_close(a: float, b: float) -> bool:
+    return abs(a - b) <= max(_STAT_VALUE_ATOL, _STAT_VALUE_RTOL * max(abs(a), abs(b)))
+
+
+def _compare_stat_rows(got: list[tuple[str, str, str]],
+                       want: list[tuple[str, str, str]]) -> tuple[bool, dict]:
+    """逐格比较矩阵行与源统计表；返回 (match, detail)。
+
+    以 (风速, 方位) 为键、数值带容差比较：宿主行序、文本格式都不影响判定；
+    缺组/多组/数值差异都写进 detail（含首个差异），供回执与链条目直接定位。
+    非数值或重复键时退回文本逐格比较（字典会吞掉重复键，不能用于判定）。
+    """
+    got_by_key = _stat_rows_by_key(got)
+    want_by_key = _stat_rows_by_key(want)
+    detail = {"rows": len(got), "expected": len(want)}
+    if (got_by_key is None or want_by_key is None
+            or len(got_by_key) != len(got) or len(want_by_key) != len(want)):
+        if got == want:
+            return True, detail
+        first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
+        detail.update({"match": False, "first_diff": first,
+                       "reason": "存在非数值或重复的风速/方位行，按文本逐格比较不一致"})
+        return False, detail
+
+    missing = sorted(k for k in want_by_key if k not in got_by_key)
+    extra = sorted(k for k in got_by_key if k not in want_by_key)
+    diffs = [(key, got_by_key[key], want_by_key[key])
+             for key in sorted(set(got_by_key) & set(want_by_key))
+             if not _stat_value_close(got_by_key[key], want_by_key[key])]
+    if not missing and not extra and not diffs:
+        return True, detail
+
+    if missing:
+        detail["missing_count"] = len(missing)
+        detail["missing_pairs"] = [{"speed": s, "direction": d} for s, d in missing[:5]]
+    if extra:
+        detail["extra_count"] = len(extra)
+        detail["extra_pairs"] = [{"speed": s, "direction": d} for s, d in extra[:5]]
+    if diffs:
+        key, got_v, want_v = diffs[0]
+        detail["value_diffs"] = len(diffs)
+        detail["first_value_diff"] = {"speed": key[0], "direction": key[1],
+                                      "got": got_v, "want": want_v}
+    detail["match"] = False
+    return False, detail
+
+
+def _self_check_label(check: dict) -> str:
+    label = {"turb": "TI 矩阵", "tisd": "TISD 矩阵"}.get(
+        check.get("matrix"), str(check.get("matrix") or "矩阵"))
+    if check.get("height") is not None:
+        label += " @%g m" % check["height"]
+    return label
+
+
+def _self_check_message(checks) -> str:
+    """把自检 checks 压成一句可读原因（链/界面只显示 message）。
+
+    以前只有「矩阵自检未通过」，内网拿到后无法判断是格式差异、行序不同、
+    缺组还是宿主没产出比对行；这里把首个差异直接点名。
+    """
+    issues = []
+    for check in checks or []:
+        if check.get("match"):
+            continue
+        label = _self_check_label(check)
+        if check.get("error") == "rows_tsv_missing":
+            issues.append("%s：C# 宿主未产出比对行（TSV 缺失）" % label)
+        elif check.get("missing_count") or check.get("extra_count"):
+            pair = (check.get("missing_pairs") or check.get("extra_pairs") or [{}])[0]
+            where = ""
+            if pair:
+                where = "（首组 speed=%g dir=%g）" % (
+                    pair.get("speed", 0), pair.get("direction", 0))
+            issues.append("%s：风速/方位组合不一致，缺 %s 组、多 %s 组%s" % (
+                label, check.get("missing_count", 0), check.get("extra_count", 0), where))
+        elif check.get("value_diffs"):
+            diff = check.get("first_value_diff") or {}
+            issues.append("%s：%s 格数值不一致（首个 speed=%g dir=%g：得到 %s，源表 %s）" % (
+                label, check["value_diffs"], diff.get("speed", 0),
+                diff.get("direction", 0), diff.get("got"), diff.get("want")))
+        elif check.get("reason"):
+            issues.append("%s：%s" % (label, check["reason"]))
+        else:
+            issues.append("%s：行数 %s，源表 %s" % (
+                label, check.get("rows"), check.get("expected")))
+    return "；".join(issues[:3])
 
 
 def self_check(artifacts: Path, files: SourceFiles) -> ImportResult:
     checks = []
     for name, src in (("turb", files.ti), ("tisd", files.tisd)):
-        tsv = artifacts / f"{name}_rows.tsv"
         if not src:
             continue
+        tsv = artifacts / f"{name}_rows.tsv"
         if not tsv.is_file():
             checks.append({"matrix": name, "match": False, "error": "rows_tsv_missing"})
             continue
         got = _read_tsv(tsv)
         want = _parse_stat_table(Path(src))
-        if got == want:
-            checks.append({"matrix": name, "rows": len(got), "match": True})
-        else:
-            first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
-            checks.append({"matrix": name, "rows": len(got), "expected": len(want), "match": False, "first_diff": first})
+        match, detail = _compare_stat_rows(got, want)
+        checks.append({"matrix": name, "match": match, **detail})
     ok = all(c.get("match") for c in checks)
     return ImportResult(ok, ImportCode.OK if ok else ImportCode.VERIFY,
                         "矩阵自检通过" if ok else "矩阵自检不一致", data={"checks": checks})
@@ -1878,12 +1993,8 @@ def self_check_multi(artifacts: Path, heights: list[float],
                 continue
             got = _read_tsv(tsv)
             want = _parse_stat_table(Path(src))
-            if got == want:
-                checks.append({"height": h, "matrix": name, "rows": len(got), "match": True})
-            else:
-                first = next((j for j, (a, b) in enumerate(zip(got, want)) if a != b), None)
-                checks.append({"height": h, "matrix": name, "rows": len(got),
-                               "expected": len(want), "match": False, "first_diff": first})
+            match, detail = _compare_stat_rows(got, want)
+            checks.append({"height": h, "matrix": name, "match": match, **detail})
     ok = all(c.get("match") for c in checks)
     return ImportResult(ok, ImportCode.OK if ok else ImportCode.VERIFY,
                         "矩阵自检通过" if ok else "矩阵自检不一致", data={"checks": checks})
@@ -2015,7 +2126,9 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                                 "缺少风频矩阵（--require-freq）",
                                 data={"warnings": computed.data.get("warnings") or []})
         if not check.ok:
-            return ImportResult(False, ImportCode.VERIFY, "矩阵自检未通过，拒绝继续",
+            return ImportResult(False, ImportCode.VERIFY,
+                                "矩阵自检未通过，拒绝继续："
+                                + _self_check_message(check.data.get("checks")),
                                 data={"checks": check.data.get("checks")})
 
         if not apply:
@@ -2173,7 +2286,9 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         return ImportResult(False, ImportCode.FREQ_UNAVAILABLE, "缺少风频矩阵（--require-freq）",
                             data={"warnings": blobs.warnings})
     if not check.ok:
-        return ImportResult(False, ImportCode.VERIFY, "矩阵自检未通过，拒绝继续",
+        return ImportResult(False, ImportCode.VERIFY,
+                            "矩阵自检未通过，拒绝继续："
+                            + _self_check_message(check.data.get("checks")),
                             data={"checks": check.data.get("checks")})
 
     if not apply:
