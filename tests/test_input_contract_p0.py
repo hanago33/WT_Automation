@@ -305,6 +305,24 @@ class SummaryTerrainEpsgTests(unittest.TestCase):
         summary = P.summarize_project_work_dir(self._project_with_tif(32767))
         self.assertEqual(summary["terrain_epsg"], "")
 
+    def test_degrees_tif_inferred_4326_reaches_summary(self):
+        """度坐标 tif（无 GeoKeys）→ terrain_epsg 推断 4326（内网回归 2026-11-26）。"""
+        try:
+            from PIL import Image
+            import numpy as np
+        except ImportError:
+            self.skipTest("Pillow/numpy 不可用")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        terrain_dir = os.path.join(tmp, "03-WT输入", "地形图")
+        os.makedirs(terrain_dir, exist_ok=True)
+        tif = os.path.join(terrain_dir, "DEMO_deg.tif")
+        Image.fromarray(np.zeros((4, 4), dtype="float32"), mode="F").save(
+            tif, tiffinfo={33550: (0.01, 0.01, 0.0),
+                           33922: (0.0, 0.0, 0.0, 120.0, 42.0, 0.0)})
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertEqual(summary["terrain_epsg"], "4326")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -781,8 +781,14 @@ def _parse_work_dir(work_dir, project_params=None):
             import mup_input_contract as _mic
             import mup_terrain_import as _mti
             _parsed = _mti.parse_geotiff(terrain_path)
-            _epsg = (_mti.detect_tif_epsg(_parsed.data["meta_obj"])
-                     if _parsed.ok else None)
+            _epsg = None
+            if _parsed.ok:
+                _meta = _parsed.data["meta_obj"]
+                _epsg = _mti.detect_tif_epsg(_meta)
+                if _epsg is None:
+                    # 无投影声明但角点量级像经纬度 → 推断 4326（内网度坐标 tif）。
+                    # 与粗糙度预览同口径：写者按 4531 会报「相对假东差 -43499 km」。
+                    _epsg, _basis = _mti.infer_tif_epsg(_meta)
             if _epsg is None:
                 _crs = _mic.read_geotiff_crs(terrain_path)
                 if _crs.get("ok"):
