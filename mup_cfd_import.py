@@ -90,6 +90,7 @@ from typing import Optional
 import mup_weather_import as mw
 import mup_environment_library as mel
 import mup_context_db
+import mup_nrbf as mnrbf
 import mup_sql
 import mup_vault_names
 
@@ -1032,8 +1033,143 @@ def _readback_blob_pairs(db: str, rows: list[dict], timeout: int = 180) -> mw.Im
     return _parse_readback_kv(kv, rows)
 
 
-def build_blob(pairs_payload: dict, work_dir: Path, timeout: int = 120) -> mw.ImportResult:
-    """PS/.NET 宿主生成 CFD.Parameters_PersistedParameters（与 mup_turbine_import 同范式）。"""
+def _blob_value_text(value: object) -> str:
+    """载荷值 → 快照字符串（宿主侧是 [string]$v）。"""
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _blob_pairs(pairs_payload: dict, name: str) -> list[tuple[str, str]]:
+    raw = pairs_payload.get(name)
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("%s 不是数组" % name)
+    pairs: list[tuple[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict) or "k" not in item:
+            raise ValueError("%s 里有不是 {k,v} 的项: %r" % (name, item))
+        pairs.append((_blob_value_text(item.get("k")), _blob_value_text(item.get("v"))))
+    return pairs
+
+
+def _blob_selfcheck(kv: dict) -> Optional[mw.ImportResult]:
+    """两段流自检（只看宿主/写者自己报的 kv，不依赖产物字节）。"""
+    if str(kv.get("ROUNDTRIP_MISMATCH", "0")) not in ("0", ""):
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               "blob 反解自检有 %s 个键值与期望不符，拒绝继续" % kv.get("ROUNDTRIP_MISMATCH"),
+                               data=dict(kv))
+    for name in ("RT_PART1_TYPE",):
+        if "System.Collections.Generic.List" not in str(kv.get(name, "")):
+            return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                                   "blob 反解类型不是 List（%s=%s），MUP 端会读不出参数"
+                                   % (name, kv.get(name)), data=dict(kv))
+    # 条数也要对得上：第二段流被截断时类型仍是 List，但键会少
+    for part, written, read_back in (("part1", "PART1_COUNT", "RT_PART1_COUNT"),
+                                     ("part2", "PART2_COUNT", "RT_PART2_COUNT")):
+        if str(kv.get(written, "")) != str(kv.get(read_back, "")):
+            return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                                   "blob %s 自读条数 %s 与写入条数 %s 不一致"
+                                   % (part, kv.get(read_back), kv.get(written)),
+                                   data=dict(kv))
+    return None
+
+
+def _finish_blob(kv: dict, blob: bytes) -> mw.ImportResult:
+    """自检 + SHA/长度对账（宿主路径与纯 Python 路径共用）。"""
+    failed = _blob_selfcheck(kv)
+    if failed is not None:
+        return failed
+    digest = hashlib.sha256(blob).hexdigest().upper()
+    if kv.get("BLOB_SHA") != digest:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               "blob SHA 不一致（产物被改动？）",
+                               data={"expected": kv.get("BLOB_SHA"), "actual": digest})
+    if int(kv.get("BLOB_LEN") or -1) != len(blob):
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, "blob 长度不一致", data=dict(kv))
+    return mw.ImportResult(True, mw.ImportCode.OK, "参数快照 blob 已生成",
+                           data={"blob": blob, "sha": digest, "kv": kv})
+
+
+def _build_blob_python(pairs_payload: dict, work_dir: Path) -> mw.ImportResult:
+    """纯 Python 写两段 List<KeyValuePair<string,string>>（mup_nrbf）。
+
+    与 PowerShell/.NET 宿主在同一载荷下逐字节相同（tests/test_nrbf.py 用真宿主
+    产物锁定），因此 MUP 端读到的仍是同一种流。自检同样把产物读回来逐键比对，
+    不信任内存里的对象。
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = work_dir / "artifacts"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        das_base = _blob_pairs(pairs_payload, "das_base")
+        ns_base = _blob_pairs(pairs_payload, "ns_base")
+        das_over = _blob_pairs(pairs_payload, "das_overrides")
+        ns_over = _blob_pairs(pairs_payload, "ns_overrides")
+    except ValueError as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, "blob 载荷不合法: %s" % exc)
+    part1, items1 = mnrbf.serialize_kvp_list(das_base, das_over)
+    part2, items2 = mnrbf.serialize_kvp_list(ns_base, ns_over)
+    blob = part1 + part2
+    (out_dir / "part1.bin").write_bytes(part1)
+    (out_dir / "part2.bin").write_bytes(part2)
+    blob_path = out_dir / "cfd_params.bin"
+    blob_path.write_bytes(blob)
+    try:
+        read1, cut = mnrbf.read_kvp_list(blob)
+        read2, end = mnrbf.read_kvp_list(blob, cut)
+    except mnrbf.NrbfError as exc:
+        return mw.ImportResult(False, mw.ImportCode.VERIFY, "blob 反解失败: %s" % exc)
+    if end != len(blob):
+        return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                               "第二段流没有恰好用完 blob（end=%d len=%d）" % (end, len(blob)))
+    want: dict[str, str] = {}
+    for pairs in (das_base, ns_base, das_over, ns_over):
+        for key, value in pairs:
+            want[key] = value
+    bad = 0
+    orphans = []
+    for key, value in list(read1) + list(read2):
+        if key not in want:
+            orphans.append("" if key is None else key)
+        elif value != want[key]:
+            bad += 1
+    watch = pairs_payload.get("watch_keys") or []
+    carried = []
+    for key, value in list(read1) + list(read2):
+        if key is None or key not in watch:
+            continue
+        shown = "" if value is None else value
+        if len(shown) > 60:
+            shown = shown[:60] + "..."
+        carried.append("%s=%s" % (key, shown))
+    kv = {
+        "STATUS": "OK",
+        "SOURCE": "built-fresh",
+        "PART1_TYPE": "List`1",
+        "PART2_TYPE": "List`1",
+        "PART1_COUNT": str(len(items1)),
+        "PART2_COUNT": str(len(items2)),
+        "PART1_LEN": str(len(part1)),
+        "PART2_LEN": str(len(part2)),
+        "BLOB_LEN": str(len(blob)),
+        "BLOB_SHA": hashlib.sha256(blob).hexdigest().upper(),
+        "RT_PART1_TYPE": mnrbf.LIST_TYPE,
+        "RT_CUT": str(cut),
+        "RT_PART1_COUNT": str(len(read1)),
+        "RT_PART2_COUNT": str(len(read2)),
+        "ROUNDTRIP_MISMATCH": str(bad),
+        "TEMPLATE_ONLY_KEYS": ",".join(orphans),
+        "CARRIED_KEYS": " | ".join(carried),
+    }
+    return _finish_blob(kv, blob)
+
+
+def _build_blob_host(pairs_payload: dict, work_dir: Path, timeout: int = 120) -> mw.ImportResult:
+    """PS/.NET 宿主生成 CFD.Parameters_PersistedParameters（模板路径与对照用）。"""
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir = work_dir / "artifacts"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1055,36 +1191,25 @@ def build_blob(pairs_payload: dict, work_dir: Path, timeout: int = 120) -> mw.Im
                                kv.get("ERROR") or ("blob 宿主未返回 STATUS=OK (rc=%s)" % proc.returncode),
                                data={"kv": kv,
                                      "stderr": proc.stderr.decode("utf-8", "replace")[-800:]})
-    if str(kv.get("ROUNDTRIP_MISMATCH", "0")) not in ("0", ""):
-        return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                               "blob 反解自检有 %s 个键值与期望不符，拒绝继续" % kv.get("ROUNDTRIP_MISMATCH"),
-                               data=dict(kv))
-    for name in ("RT_PART1_TYPE",):
-        if "System.Collections.Generic.List" not in str(kv.get(name, "")):
-            return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                                   "blob 反解类型不是 List（%s=%s），MUP 端会读不出参数"
-                                   % (name, kv.get(name)), data=dict(kv))
-    # 条数也要对得上：第二段流被截断时类型仍是 List，但键会少
-    for part, written, read_back in (("part1", "PART1_COUNT", "RT_PART1_COUNT"),
-                                     ("part2", "PART2_COUNT", "RT_PART2_COUNT")):
-        if str(kv.get(written, "")) != str(kv.get(read_back, "")):
-            return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                                   "blob %s 自读条数 %s 与写入条数 %s 不一致"
-                                   % (part, kv.get(read_back), kv.get(written)),
-                                   data=dict(kv))
+    failed = _blob_selfcheck(kv)
+    if failed is not None:
+        return failed
     blob_path = out_dir / "cfd_params.bin"
     if not blob_path.is_file():
         return mw.ImportResult(False, mw.ImportCode.COMPUTE, "blob 产物缺失")
-    blob = blob_path.read_bytes()
-    digest = hashlib.sha256(blob).hexdigest().upper()
-    if kv.get("BLOB_SHA") != digest:
-        return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                               "blob SHA 不一致（产物被改动？）",
-                               data={"expected": kv.get("BLOB_SHA"), "actual": digest})
-    if int(kv.get("BLOB_LEN") or -1) != len(blob):
-        return mw.ImportResult(False, mw.ImportCode.VERIFY, "blob 长度不一致", data=dict(kv))
-    return mw.ImportResult(True, mw.ImportCode.OK, "参数快照 blob 已生成",
-                           data={"blob": blob, "sha": digest, "kv": kv})
+    return _finish_blob(kv, blob_path.read_bytes())
+
+
+def build_blob(pairs_payload: dict, work_dir: Path, timeout: int = 120) -> mw.ImportResult:
+    """生成 CFD 参数快照（两段 List<KeyValuePair<string,string>>）。
+
+    自建（未点名模板）走纯 Python NRBF 写者，不再启动 PowerShell；点名模板时
+    仍需 .NET 宿主——模板是 MUP 自产的既有 blob，要按原容量/键序继承再覆盖。
+    """
+    template = str(pairs_payload.get("template") or "")
+    if template:
+        return _build_blob_host(pairs_payload, work_dir, timeout)
+    return _build_blob_python(pairs_payload, work_dir)
 
 
 # --- 独占工作目录（P1-B）----------------------------------------------------

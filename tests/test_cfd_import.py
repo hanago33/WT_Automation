@@ -1498,9 +1498,9 @@ class TestBlobHost(unittest.TestCase):
         self.assertTrue(got.ok, got.message)
         self.assertEqual(got.data["params"]["DAS_Odd"], "zzzz")
 
-    @unittest.skipUnless(shutil.which("powershell"), "本机没有 powershell")
     def test_fresh_blob_roundtrips_as_two_keyvalue_lists(self):
-        # 无模板路径：真跑 .NET 宿主，确认产物能反解成 List<KeyValuePair> 且键值与期望一致
+        # 无模板路径：纯 Python 写 NRBF，产物要能反解成 List<KeyValuePair> 且键值与期望一致
+        # （以前这里要求 powershell；2026-11-27 起自建路径不再启动宿主）
         pairs = {"template": "",
                  "das_base": [{"k": "DAS_InitialResolution_Horizontal", "v": "25"},
                               {"k": "DAS_NumberIterations", "v": "25"}],
@@ -1517,6 +1517,38 @@ class TestBlobHost(unittest.TestCase):
         self.assertEqual(int(kv["RT_PART1_COUNT"]), 3)
         self.assertEqual(int(kv["RT_PART2_COUNT"]), 1)
         self.assertEqual(int(kv["PART1_COUNT"]), 3)
+
+    def test_fresh_path_spawns_no_subprocess(self):
+        # 自建路径的价值就是去掉 PowerShell 冷启动：任何子进程都算回归
+        pairs = {"template": "", "das_base": [{"k": "DAS_A", "v": "1"}],
+                 "ns_base": [], "das_overrides": [], "ns_overrides": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.object(
+                    cf.subprocess, "run",
+                    side_effect=AssertionError("自建 blob 不应启动子进程")):
+                got = cf.build_blob(pairs, Path(tmp))
+        self.assertTrue(got.ok, got.message)
+        self.assertEqual(got.data["kv"]["ROUNDTRIP_MISMATCH"], "0")
+
+    @unittest.skipUnless(shutil.which("powershell"), "本机没有 powershell")
+    def test_fresh_blob_matches_host_bytes(self):
+        # 同一载荷：纯 Python 产物必须与 .NET BinaryFormatter 宿主逐字节相同
+        pairs = {"template": "",
+                 "das_base": [{"k": "DAS_A", "v": "1"}, {"k": "DAS_中文", "v": "值 空格"},
+                              {"k": "DAS_C", "v": ""}],
+                 "ns_base": [{"k": "NS_A", "v": "4"}],
+                 "das_overrides": [{"k": "DAS_A", "v": "11"}, {"k": "DAS_New", "v": "x"}],
+                 "ns_overrides": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            mine = cf.build_blob(pairs, work / "py")
+            host = cf._build_blob_host(pairs, work / "ps")
+        self.assertTrue(mine.ok, mine.message)
+        self.assertTrue(host.ok, host.message)
+        self.assertEqual(mine.data["blob"], host.data["blob"])
+        self.assertEqual(mine.data["sha"], host.data["sha"])
+        for key in ("PART1_COUNT", "PART2_COUNT", "BLOB_LEN", "ROUNDTRIP_MISMATCH"):
+            self.assertEqual(mine.data["kv"][key], host.data["kv"][key], key)
 
     @unittest.skipUnless(shutil.which("powershell"), "本机没有 powershell")
     def test_template_path_reuses_the_same_list_instance(self):
@@ -1550,8 +1582,8 @@ class TestBlobHost(unittest.TestCase):
                 "System.Collections.Generic.List`1\n", encoding="utf-8")
             fake = unittest.mock.Mock(returncode=0, stderr=b"", stdout=b"")
             with unittest.mock.patch.object(cf.subprocess, "run", return_value=fake):
-                got = cf.build_blob({"template": "", "das_base": [], "ns_base": [],
-                                     "das_overrides": [], "ns_overrides": []}, work)
+                got = cf._build_blob_host({"template": "", "das_base": [], "ns_base": [],
+                                           "das_overrides": [], "ns_overrides": []}, work)
         self.assertFalse(got.ok)
         self.assertEqual(got.code, mw.ImportCode.VERIFY)
 
@@ -1567,8 +1599,8 @@ class TestBlobHost(unittest.TestCase):
                 "PART2_COUNT=77\nRT_PART2_COUNT=12\n", encoding="utf-8")
             fake = unittest.mock.Mock(returncode=0, stderr=b"", stdout=b"")
             with unittest.mock.patch.object(cf.subprocess, "run", return_value=fake):
-                got = cf.build_blob({"template": "", "das_base": [], "ns_base": [],
-                                     "das_overrides": [], "ns_overrides": []}, work)
+                got = cf._build_blob_host({"template": "", "das_base": [], "ns_base": [],
+                                           "das_overrides": [], "ns_overrides": []}, work)
         self.assertFalse(got.ok)
         self.assertEqual(got.code, mw.ImportCode.VERIFY)
 
@@ -1585,8 +1617,8 @@ class TestBlobHost(unittest.TestCase):
                 encoding="utf-8")
             fake = unittest.mock.Mock(returncode=0, stderr=b"", stdout=b"")
             with unittest.mock.patch.object(cf.subprocess, "run", return_value=fake):
-                got = cf.build_blob({"template": "", "das_base": [], "ns_base": [],
-                                     "das_overrides": [], "ns_overrides": []}, work)
+                got = cf._build_blob_host({"template": "", "das_base": [], "ns_base": [],
+                                           "das_overrides": [], "ns_overrides": []}, work)
         self.assertFalse(got.ok)
         self.assertEqual(got.code, mw.ImportCode.COMPUTE)
 
