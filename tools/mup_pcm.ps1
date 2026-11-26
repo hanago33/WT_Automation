@@ -8,6 +8,9 @@ param(
   [string]$OutDir,
   [string]$InputDir,
   [string]$OutPath,
+  # 锁等待上限（毫秒）：owner 是 mup_sql.LOCK_TIMEOUT_MS，Python 调用方显式传入，
+  # 不在这里另存一份字面量（两处各自维护必然会漂移）。
+  [int]$LockTimeoutMs = 30000,
   [switch]$Full
 )
 
@@ -155,10 +158,10 @@ try {
       $connection = New-PcmConnection $Server $Database
       $connection.Open()
       try {
-        # 读校验路径保持严格读：被其他会话锁住时最多等 30 秒就报错，
+        # 读校验路径保持严格读：被其他会话锁住时最多等 $LockTimeoutMs 就报错，
         # 不再让整个写者卡在 600 秒的子进程超时上（内网 2026-11-26 实测）。
         $lock = $connection.CreateCommand()
-        $lock.CommandText = 'SET LOCK_TIMEOUT 30000;'
+        $lock.CommandText = "SET LOCK_TIMEOUT $LockTimeoutMs;"
         [void]$lock.ExecuteNonQuery()
         $command = $connection.CreateCommand()
         $command.CommandText = 'SELECT Id, Label, Discriminator, PersistentComputationModel FROM dbo.Elements'
@@ -205,8 +208,11 @@ try {
     # 下一个编号。这条路径每次都扫全库 Elements 的 PCM blob，所以：
     #   · 只取 Id + blob 两列，不再逐点回吐行（那是 read 的职责）；
     #   · WITH (NOLOCK)：分配只需要「不撞已有编号」。脏读最多让我们多跳过
-    #     几个号（对方回滚），不会撞号；也不会被 MUPSmartClient 或其他
-    #     会话持有的锁卡住（内网 2026-11-26 实测卡满 600 秒子进程超时）。
+    #     几个号（对方回滚），不会撞号。它也免去读者申请的共享锁，因而在未
+    #     启用 RCSI 的库上不会与并发 DML / 锁升级互等；本机这类库实测
+    #     is_read_committed_snapshot_on=1（读者本来就不取共享锁），此时它是
+    #     中性的。注意 NOLOCK 挡不住 schema 变更锁（Sch-M），那条路靠
+    #     LockTimeoutMs 在 30 秒内失败。
     #   · 扫描进度走 stderr：成功时调用方丢弃；超时时 Python 会把尾部写进
     #     报错，用来区分「被锁住没动」与「库很大但一直在读」。
     if (-not $Server -or -not $Database) { throw 'maxid 必须给 -Server/-Database' }
@@ -214,7 +220,7 @@ try {
     $connection.Open()
     try {
       $lock = $connection.CreateCommand()
-      $lock.CommandText = 'SET LOCK_TIMEOUT 30000;'
+      $lock.CommandText = "SET LOCK_TIMEOUT $LockTimeoutMs;"
       [void]$lock.ExecuteNonQuery()
       $formatter = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
       $command = $connection.CreateCommand()

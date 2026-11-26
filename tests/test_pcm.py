@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mup_element_import as el
 import mup_pcm as pcm
+import mup_sql
 import mup_weather_import as mw
 
 HAS_POWERSHELL = shutil.which("powershell") is not None
@@ -203,6 +204,9 @@ class TestPowerShellIntegration(unittest.TestCase):
         self.assertEqual(args[:1], ["maxid"])
         self.assertIn("-Server", args)
         self.assertIn("x_verify", args)
+        # 锁等待上限的 owner 在 Python（mup_sql.LOCK_TIMEOUT_MS），宿主脚本不许自存字面量。
+        self.assertEqual(args[args.index("-LockTimeoutMs") + 1],
+                         str(mup_sql.LOCK_TIMEOUT_MS))
 
     def test_read_max_computation_id_fails_closed_on_bad_output(self):
         with mock.patch.object(pcm, "_run_powershell", return_value="MAX|abc\n"):
@@ -218,6 +222,14 @@ class TestPowerShellIntegration(unittest.TestCase):
                 pcm.read_max_computation_id("bad;db")
         self.assertEqual(ctx.exception.code, mw.ImportCode.DB_GUARD)
         run.assert_not_called()
+
+    def test_strict_read_forwards_lock_timeout(self):
+        with mock.patch.object(pcm, "_run_powershell", return_value="") as run:
+            self.assertEqual(pcm.read_pcm("x_verify"), [])
+        args = run.call_args[0][0]
+        self.assertEqual(args[:1], ["read"])
+        self.assertEqual(args[args.index("-LockTimeoutMs") + 1],
+                         str(mup_sql.LOCK_TIMEOUT_MS))
 
     def test_timeout_message_names_blocking_cause_and_host_tail(self):
         timed_out = pcm.subprocess.TimeoutExpired(

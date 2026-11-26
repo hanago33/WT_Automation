@@ -235,6 +235,34 @@ Vault 全新、没有项目产物时，只有显式设 `MUP_PROD_VAULT_ROOT` 才
 （`tools/sqlclient_exec.ps1`，2026-11-12 已在服务器上验证可用）。
 `sqlcmd` 路径解析失败时 `mup_sql.run_sql()` 会**明确提示**这个后端，不会静默切换。
 
+### R7（中）锁等待：30 秒上限与「读其实不会被 DML 锁住」
+
+**我们发出去的每一条 SQL 都带会话级锁等待上限**：`mup_sql.run_sql()` 在每个批次前
+先发 `SET LOCK_TIMEOUT 30000`（owner 是 `mup_sql.LOCK_TIMEOUT_MS`，PCM 宿主
+`tools/mup_pcm.ps1` 通过 `-LockTimeoutMs` 接收同一个值，不另存字面量）。
+被别的会话锁住时 30 秒内以 **SQL 1222（Lock request time out）** 失败，
+不会再让全链步骤挂到 120 秒 / 综合部分查询挂到 600 秒的子进程超时才被杀。
+它只改锁等待上限，不改隔离级别，也不影响正常的长查询。
+
+**边界（本机实测，别把读挂死都归给锁）**：本机 MUP 库
+`is_read_committed_snapshot_on = 1`（RCSI），纯 `SELECT` 读者只申请 `Sch-S`，
+与行锁、甚至表级 X 锁都兼容——**读路径挂死通常不是 DML 锁**。
+在 `MUPLocalDb_sandbox` 上做过写-写对抗实测：写者在 30.1 秒（sqlcmd 后端）/
+32.2 秒（dotnet 后端）拿到 1222，而同一时段读者不受影响。
+真正会被这个上限救回来的是**写**（X 锁互斥，任何隔离级别都生效）
+和 **schema 变更锁**（`Sch-M`，`NOLOCK` 也挡不住）。
+
+**诊断顺序**（报错里出现 1222 或「Lock request time out period exceeded」时）：
+
+1. 问库自己：`SELECT blocking_session_id, wait_type, wait_time FROM sys.dm_exec_requests WHERE session_id = <你的会话>`；
+   阻塞方多半是同一台机上开着的 `MUPSmartClient`。
+2. 确认目标库有没有 RCSI：
+   `SELECT name, is_read_committed_snapshot_on FROM sys.databases WHERE name IN ('MUPDB','MUPLocalDb')`。
+   值为 0 时读者会被并发写事务挡住，此时「读被锁 600 秒」才是合理结论；
+   值为 1 时应转而怀疑数据量（大 blob 全表读）或链路/宿主，而不是锁。
+3. 元素步（PCM 全库扫描）另有进度：宿主每 200 个元素往 stderr 写一行，
+   超时消息会把尾部带出来——「进度停在 0」指向锁/链路，「进度一直在涨」指向库大但读得慢。
+
 ---
 
 ## 3. 操作步骤

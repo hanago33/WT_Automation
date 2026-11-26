@@ -421,7 +421,7 @@ class TestRunSqlBackends:
         idx = cmd.index("-s")
         assert cmd[idx + 1] == "|"
         assert "-y" not in cmd
-        assert seen["kwargs"]["input"] == b"SELECT 1"
+        assert seen["kwargs"]["input"] == b"SET LOCK_TIMEOUT 30000;\nSELECT 1"
         assert seen["kwargs"]["env"].get("SQLCMDPASSWORD") in (None, os.environ.get("SQLCMDPASSWORD"))
 
     def test_sqlcmd_backend_var_width_swaps_w_for_y(self, monkeypatch):
@@ -466,7 +466,23 @@ class TestRunSqlBackends:
         assert script.endswith("sqlclient_exec.ps1")
         assert pwd not in cmd
         assert seen["kwargs"]["env"]["SQLCMDPASSWORD"] == pwd
-        assert seen["kwargs"]["input"] == b"SELECT 1"
+        assert seen["kwargs"]["input"] == b"SET LOCK_TIMEOUT 30000;\nSELECT 1"
+        assert seen["kwargs"]["timeout"] == 45
+
+    @pytest.mark.parametrize("backend", ["sqlcmd", "dotnet"])
+    def test_lock_timeout_prefix_reaches_both_backends(self, monkeypatch, backend):
+        """被锁住时 30 秒失败，而不是挂到子进程超时：两个后端都收到会话级前缀。"""
+        monkeypatch.setenv("MUP_SQL_BACKEND", backend)
+        seen = {}
+        with mock.patch.object(mup_sql, "sqlcmd_path", return_value="sqlcmd.exe"), \
+                mock.patch.object(_subprocess, "run",
+                                  side_effect=self._fake_run(seen)):
+            ok, _out, _err = mup_sql.run_sql("MUPLocalDb_verify", "SELECT 2", timeout=600)
+        assert ok
+        payload = seen["kwargs"]["input"].decode("utf-8")
+        assert payload.startswith("SET LOCK_TIMEOUT 30000;\n")
+        assert payload.endswith("SELECT 2")
+        assert seen["kwargs"]["timeout"] == 600, "子进程超时保持调用方给的值"
 
     def test_dotnet_backend_ignores_var_width(self, monkeypatch):
         """dotnet 后端无显示宽裁剪：var_width 不产生任何 -y/-W 参数。"""

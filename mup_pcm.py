@@ -278,7 +278,8 @@ def read_pcm(db: str, element_ids: Optional[Iterable[str]] = None) -> list[dict[
     """Read all PCM rows from the database (or a GUID subset), decoded explicitly as UTF-8."""
     name = _validate_db(db)
     ids = None if element_ids is None else [str(v) for v in element_ids]
-    args = ["read", "-Server", _server(), "-Database", name]
+    args = ["read", "-Server", _server(), "-Database", name,
+            "-LockTimeoutMs", str(mup_sql.LOCK_TIMEOUT_MS)]
     if ids:
         args += ["-ElementIds", ",".join(ids)]
     stdout = _run_powershell(args)
@@ -343,11 +344,15 @@ def read_max_computation_id(db: str) -> int:
     元素写者分配下一个 ComputationId 时要扫全库 ``dbo.Elements`` 的 PCM blob；
     以前借用 ``read_key_map(db)`` 把每个点都回吐成行，白付序列化/转义/解析成本。
     宿主对这条扫描用 ``WITH (NOLOCK)``：分配只需要不撞已有编号，脏读最多让我们
-    多跳过几个号（对方回滚），不会撞号；也不会被 MUPSmartClient 等会话的锁卡住。
-    校验/回读路径仍走严格读的 :func:`read_pcm`。
+    多跳过几个号（对方回滚），不会撞号；在未启用 RCSI 的库上也不会为取共享锁
+    与并发 DML 互等。校验/回读路径仍走严格读的 :func:`read_pcm`，但同样受
+    会话级锁等待上限（:data:`mup_sql.LOCK_TIMEOUT_MS`）约束，30 秒内失败而不是
+    挂满子进程超时。``WITH (NOLOCK)`` 挡不住 schema 变更锁（Sch-M），那条路同样
+    靠这个上限兜底。
     """
     name = _validate_db(db)
-    stdout = _run_powershell(["maxid", "-Server", _server(), "-Database", name])
+    stdout = _run_powershell(["maxid", "-Server", _server(), "-Database", name,
+                              "-LockTimeoutMs", str(mup_sql.LOCK_TIMEOUT_MS)])
     for line in stdout.splitlines():
         text = line.strip()
         if text.startswith("MAX|"):

@@ -44,6 +44,15 @@ DEFAULT_DB_NAME = "MUPLocalDb"
 SQL_BACKEND_SQLCMD = "sqlcmd"
 SQL_BACKEND_DOTNET = "dotnet"
 DEFAULT_POWERSHELL = "powershell.exe"
+# 会话级锁等待上限（毫秒）：被其它会话锁住时 30 秒内返回 SQL 1222，
+# 而不是让查询挂到子进程超时（全链步骤 120s、综合部分查询 600s）才被杀。
+# 只影响锁等待，不改变隔离级别（仍是严格读/写），也不影响正常的长查询。
+# 边界（实测）：本机 MUP 库 is_read_committed_snapshot_on=1（RCSI），纯 SELECT
+# 读者只取 Sch-S，不会被行锁/表级 X 锁挡住——读路径的超时挂死不是 DML 锁；
+# 真正会被这个上限救回来的是**写**（X 互斥，任何隔离级别都生效）和 schema
+# 变更锁（Sch-M）。两条路径都已在 MUPLocalDb_sandbox 上实测：写者在 30.1s
+# （sqlcmd）/32.2s（dotnet）拿到 1222，而不是挂满 600 秒。
+LOCK_TIMEOUT_MS = 30000
 
 
 def sqlcmd_path() -> str:
@@ -283,6 +292,10 @@ def run_sql(db: str, sql: str, timeout: int = 120,
 
     配置类错误（后端非法、sqlcmd 缺失、凭据配置非法、脚本缺失）抛 RuntimeError；
     执行类失败（进程异常/超时/退出码非 0）返回 (False, ...)。
+
+    每个批次先发 ``SET LOCK_TIMEOUT <LOCK_TIMEOUT_MS>``：被其它会话锁住时 30 秒
+    内以 SQL 1222 失败，而不是挂到子进程超时（120s/600s）才被杀。只改锁等待上限，
+    隔离级别与正常长查询不受影响；两个后端都走 stdin，前缀对二者一致生效。
     """
     backend = sql_backend()
     if backend == SQL_BACKEND_DOTNET:
@@ -296,10 +309,11 @@ def run_sql(db: str, sql: str, timeout: int = 120,
                 f"{exc}; 或设置 MUP_SQL_BACKEND=dotnet 改走 .NET SqlClient 后端"
             ) from exc
         command = _sqlcmd_command(db, var_width, exe)
+    payload = ("SET LOCK_TIMEOUT %d;\n" % LOCK_TIMEOUT_MS) + sql
     try:
         proc = subprocess.run(
             command,
-            input=sql.encode("utf-8"),
+            input=payload.encode("utf-8"),
             capture_output=True,
             timeout=timeout,
             env=subprocess_env(),

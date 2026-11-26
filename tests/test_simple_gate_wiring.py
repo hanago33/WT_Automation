@@ -509,8 +509,8 @@ def test_simple_run_db_query_uses_mup_sql_env_overrides(monkeypatch, tmp_path):
     assert cmd[cmd.index("-S") + 1] == "10.1.2.3,1433"
     assert cmd[cmd.index("-d") + 1] == "OtherDb"
     assert "-W" in cmd and "-b" in cmd and cmd[cmd.index("-s") + 1] == "|"
-    assert captured["kwargs"]["input"] == b"SELECT 1;", \
-        "SQL 走 stdin（不再拼 -Q，避免超长命令行）"
+    assert captured["kwargs"]["input"] == b"SET LOCK_TIMEOUT 30000;\nSELECT 1;", \
+        "SQL 走 stdin（不再拼 -Q，避免超长命令行）；批次前统一带会话锁等待上限"
     assert "env" in captured["kwargs"], "子进程必须显式传 env"
 
 
