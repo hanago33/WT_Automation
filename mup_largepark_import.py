@@ -1077,6 +1077,36 @@ def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
             discriminator=DISC_LARGEPARK_FILE,
         )
 
+    # 4b. 有效状态判定（硬前置 fail-closed）：生成写 SQL 之前必须拦截缺项
+    effective_thrust_id = thrust_curve_id
+    if not effective_thrust_id and action == "UPDATE" and existing_lp is not None:
+        effective_thrust_id = existing_lp.get("thrust_curve_id")
+
+    effective_file = file_plan if file_plan is not None else (existing_file if action == "UPDATE" else None)
+
+    missing_preconditions: list[str] = []
+    if not effective_thrust_id:
+        missing_preconditions.append(
+            "缺少推力曲线 (LargeParkThrustCurve_Id)：请传 --thrust-curve，或既有场区已有曲线"
+        )
+    if not effective_file:
+        missing_preconditions.append(
+            "缺少多边形文件 (Files/MTDWRAAnalysisLargeParkFile)：请传 --polygon-geojson，或既有场区已有文件"
+        )
+
+    if missing_preconditions:
+        msg = "大风场尾流硬前置不满足 (fail-closed): " + "；".join(missing_preconditions)
+        issues = [
+            mw.ImportIssue(mw.ImportCode.PRECONDITION, item)
+            for item in missing_preconditions
+        ]
+        return mw.ImportResult(
+            False,
+            mw.ImportCode.PRECONDITION,
+            msg,
+            issues=issues,
+        )
+
     # 5. 组装 SQL 与回滚 SQL
     sql_lines = [
         "BEGIN TRANSACTION;",
@@ -1111,7 +1141,7 @@ def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
             f"LargeParkParameters_HStart = {_num(spec.h_start)}, "
             f"LargeParkParameters_Ibl1 = {_num(spec.ibl1)}, "
             f"LargeParkParameters_Ibl2 = {_num(spec.ibl2)}, "
-            f"LargeParkThrustCurve_Id = {_lit(thrust_curve_id)} "
+            f"LargeParkThrustCurve_Id = {_lit(effective_thrust_id)} "
             f"WHERE Id = {_lit(lp_id)};"
         )
         assert existing_lp is not None
@@ -1182,7 +1212,7 @@ def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
         case_id=case_id,
         action=action,
         lp_id=lp_id,
-        thrust_curve_id=thrust_curve_id,
+        thrust_curve_id=effective_thrust_id,
         thrust_curve_info=thrust_curve_info,
         file_plan=file_plan,
         sql="\n".join(sql_lines),

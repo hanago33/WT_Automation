@@ -243,12 +243,36 @@ class LUSpec:
     def computed_losses(self) -> tuple[float, float]:
         """返回 (wake%, curtailment%)；显式百分比优先，否则由产量差反算。"""
         gross = float(self.gross_production or 0.0)
+        p_wake = float(self.production_with_wake or 0.0)
+        p_curtail = float(self.production_with_curtailment or 0.0)
+        p_wake_curtail = float(self.production_with_wake_and_curtailment or 0.0)
+
+        # 原生公式（A5 逆向，MBALUServices::CreateLUParameters_Reader IL row 0x72 offset 814–869）：
+        #   wake% = (1 - P_wake_and_curtail / P_with_curtail) * 100
+        #   curtail% = (1 - P_with_curtail / gross) * 100
+        # 原生公式需要四项产量；缺合并产量时只能回退，属已知差异。
+        # 合并产量 > 限功率产量、或分母为 0 的边界按回退/0 处理，保持 fail-closed 语义。
+        use_native = (
+            gross > 0.0
+            and p_curtail > 0.0
+            and p_wake_curtail > 0.0
+            and p_wake_curtail <= p_curtail
+        )
+
         wake = self.wake_loss_percent
         if wake is None:
-            wake = ((gross - float(self.production_with_wake)) / gross * 100.0) if gross > 0 else 0.0
+            if use_native:
+                wake = (1.0 - p_wake_curtail / p_curtail) * 100.0
+            else:
+                wake = ((gross - p_wake) / gross * 100.0) if gross > 0.0 else 0.0
+
         curtail = self.curtailment_loss_percent
         if curtail is None:
-            curtail = ((gross - float(self.production_with_curtailment)) / gross * 100.0) if gross > 0 else 0.0
+            if use_native:
+                curtail = (1.0 - p_curtail / gross) * 100.0
+            else:
+                curtail = ((gross - p_curtail) / gross * 100.0) if gross > 0.0 else 0.0
+
         return round(float(wake), 6), round(float(curtail), 6)
 
 

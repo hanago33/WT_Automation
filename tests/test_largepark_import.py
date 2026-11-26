@@ -430,54 +430,132 @@ class TestUpsertDecisionAndParameterMapping(unittest.TestCase):
     @mock.patch.object(lp, "inspect_largepark_config", return_value=None)
     @mock.patch.object(lp, "resolve_thrust_curve", return_value=(FAKE_CURVE_ID, {"turbine_name": "WT"}, []))
     @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
-    def test_upsert_insert_mode(self, mock_a, mock_tc, mock_cfg, mock_param):
+    def test_upsert_insert_mode_missing_polygon_precondition_rejected(self, mock_a, mock_tc, mock_cfg, mock_param):
+        """INSERT + 有 thrust、无 polygon ⇒ PRECONDITION 失败。"""
         spec = lp.LargeParkSpec(
             db=FAKE_DB,
             analysis="1",
             park_name="场区 2",
-            h_mean=120.0,
-            d_mean=140.0,
-            z0=0.03,
-            h_start=5.0,
-            ibl1=0.08,
-            ibl2=0.25,
             thrust_curve=FAKE_CURVE_ID,
         )
         res = lp.build_plan(spec)
-        self.assertTrue(res.ok, res.message)
-        plan: lp.LargeParkPlan = res.data["plan_obj"]
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("Files/MTDWRAAnalysisLargeParkFile", res.message)
+        self.assertIn("--polygon-geojson", res.message)
 
-        # 1. 判定为 INSERT 动作
-        self.assertEqual(plan.action, "INSERT")
-        self.assertTrue(plan.lp_id)
+    @mock.patch.object(lp, "inspect_analysis_turbine_coordinates")
+    @mock.patch.object(lp, "inspect_parameters", return_value=0)
+    @mock.patch.object(lp, "inspect_largepark_config", return_value=None)
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(None, None, []))
+    @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
+    def test_upsert_insert_mode_missing_thrust_precondition_rejected(self, mock_a, mock_tc, mock_cfg, mock_param, mock_coords):
+        """INSERT + 有 polygon、无 thrust ⇒ PRECONDITION 失败。"""
+        mock_coords.return_value = [
+            lp.TurbinePoint("el-1", "WT1", ORIGIN_X + 1000.0, ORIGIN_Y + 1000.0),
+            lp.TurbinePoint("el-2", "WT2", ORIGIN_X + 2000.0, ORIGIN_Y + 2000.0),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            geo_path = Path(td) / "poly.json"
+            geo_path.write_bytes(json.dumps(_feature_collection()).encode("utf-8"))
+            fake_vault = Path(td) / "local_tester_0"
+            (fake_vault / "SYNTHESIS_FILES").mkdir(parents=True)
+            spec = lp.LargeParkSpec(
+                db=FAKE_DB,
+                analysis="1",
+                park_name="场区 2",
+                polygon_geojson=geo_path,
+                data_root=fake_vault.parent,
+                vault_root=fake_vault,
+            )
+            res = lp.build_plan(spec)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+            self.assertIn("LargeParkThrustCurve_Id", res.message)
+            self.assertIn("--thrust-curve", res.message)
 
-        # 2. SQL 必须包含 Wake_LargeParkComputation = 1 激活
-        self.assertIn("Wake_LargeParkComputation = 1", plan.sql)
-        self.assertIn(f"WHERE WRAAnalysis_Id = N'{FAKE_WRA_ID}'", plan.sql)
+    @mock.patch.object(lp, "inspect_parameters", return_value=0)
+    @mock.patch.object(lp, "inspect_largepark_config", return_value=None)
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(None, None, []))
+    @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
+    def test_upsert_insert_mode_missing_both_precondition_rejected(self, mock_a, mock_tc, mock_cfg, mock_param):
+        """INSERT + 无 thrust、无 polygon ⇒ PRECONDITION 失败（两项都缺）。"""
+        spec = lp.LargeParkSpec(
+            db=FAKE_DB,
+            analysis="1",
+            park_name="场区 2",
+        )
+        res = lp.build_plan(spec)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("LargeParkThrustCurve_Id", res.message)
+        self.assertIn("Files/MTDWRAAnalysisLargeParkFile", res.message)
 
-        # 3. SQL 必须包含 INSERT 语句且参数逐列映射
-        self.assertIn("INSERT INTO dbo.WRAAnalysisLargeParkConfiguration", plan.sql)
-        self.assertIn("120", plan.sql)
-        self.assertIn("140", plan.sql)
-        self.assertIn("0.03", plan.sql)
-        self.assertIn("5", plan.sql)
-        self.assertIn("0.08", plan.sql)
-        self.assertIn("0.25", plan.sql)
-        self.assertIn(f"N'{FAKE_CURVE_ID}'", plan.sql)
-        self.assertIn(f"N'{FAKE_WRA_ID}'", plan.sql)
+    @mock.patch.object(lp, "inspect_analysis_turbine_coordinates")
+    @mock.patch.object(lp, "inspect_parameters", return_value=0)
+    @mock.patch.object(lp, "inspect_largepark_config", return_value=None)
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(FAKE_CURVE_ID, {"turbine_name": "WT"}, []))
+    @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
+    def test_upsert_insert_mode(self, mock_a, mock_tc, mock_cfg, mock_param, mock_coords):
+        mock_coords.return_value = [
+            lp.TurbinePoint("el-1", "WT1", ORIGIN_X + 1000.0, ORIGIN_Y + 1000.0),
+            lp.TurbinePoint("el-2", "WT2", ORIGIN_X + 2000.0, ORIGIN_Y + 2000.0),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            geo_path = Path(td) / "poly.json"
+            geo_path.write_bytes(json.dumps(_feature_collection()).encode("utf-8"))
+            fake_vault = Path(td) / "local_tester_0"
+            (fake_vault / "SYNTHESIS_FILES").mkdir(parents=True)
+            spec = lp.LargeParkSpec(
+                db=FAKE_DB,
+                analysis="1",
+                park_name="场区 2",
+                h_mean=120.0,
+                d_mean=140.0,
+                z0=0.03,
+                h_start=5.0,
+                ibl1=0.08,
+                ibl2=0.25,
+                thrust_curve=FAKE_CURVE_ID,
+                polygon_geojson=geo_path,
+                data_root=fake_vault.parent,
+                vault_root=fake_vault,
+            )
+            res = lp.build_plan(spec)
+            self.assertTrue(res.ok, res.message)
+            plan: lp.LargeParkPlan = res.data["plan_obj"]
 
-        # 4. 中文场区名称走 UTF-16LE hex CONVERT（纯 ASCII SQL 不受 GBK 代码页污染）
-        chinese_hex = "CONVERT(nvarchar(max), 0x%s)" % "场区 2".encode("utf-16-le").hex().upper()
-        self.assertIn(chinese_hex, plan.sql)
+            # 1. 判定为 INSERT 动作
+            self.assertEqual(plan.action, "INSERT")
+            self.assertTrue(plan.lp_id)
 
-        # 5. 回滚 SQL 为 DELETE 逆序删除
-        self.assertIn(f"DELETE FROM dbo.WRAAnalysisLargeParkConfiguration WHERE Id = N'{plan.lp_id}'", plan.rollback_sql)
-        self.assertIn(f"UPDATE dbo.WRAAnalysisParameters SET Wake_LargeParkComputation = 0 WHERE WRAAnalysis_Id = N'{FAKE_WRA_ID}'", plan.rollback_sql)
+            # 2. SQL 必须包含 Wake_LargeParkComputation = 1 激活
+            self.assertIn("Wake_LargeParkComputation = 1", plan.sql)
+            self.assertIn(f"WHERE WRAAnalysis_Id = N'{FAKE_WRA_ID}'", plan.sql)
 
-    @mock.patch.object(lp, "inspect_largepark_file", return_value=None)
+            # 3. SQL 必须包含 INSERT 语句且参数逐列映射
+            self.assertIn("INSERT INTO dbo.WRAAnalysisLargeParkConfiguration", plan.sql)
+            self.assertIn("120", plan.sql)
+            self.assertIn("140", plan.sql)
+            self.assertIn("0.03", plan.sql)
+            self.assertIn("5", plan.sql)
+            self.assertIn("0.08", plan.sql)
+            self.assertIn("0.25", plan.sql)
+            self.assertIn(f"N'{FAKE_CURVE_ID}'", plan.sql)
+            self.assertIn(f"N'{FAKE_WRA_ID}'", plan.sql)
+
+            # 4. 中文场区名称走 UTF-16LE hex CONVERT（纯 ASCII SQL 不受 GBK 代码页污染）
+            chinese_hex = "CONVERT(nvarchar(max), 0x%s)" % "场区 2".encode("utf-16-le").hex().upper()
+            self.assertIn(chinese_hex, plan.sql)
+
+            # 5. 回滚 SQL 为 DELETE 逆序删除
+            self.assertIn(f"DELETE FROM dbo.WRAAnalysisLargeParkConfiguration WHERE Id = N'{plan.lp_id}'", plan.rollback_sql)
+            self.assertIn(f"UPDATE dbo.WRAAnalysisParameters SET Wake_LargeParkComputation = 0 WHERE WRAAnalysis_Id = N'{FAKE_WRA_ID}'", plan.rollback_sql)
+
+    @mock.patch.object(lp, "inspect_largepark_file")
     @mock.patch.object(lp, "inspect_parameters", return_value=1)
     @mock.patch.object(lp, "inspect_largepark_config")
-    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(FAKE_CURVE_ID, {"turbine_name": "WT"}, []))
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(None, None, []))
     @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
     def test_upsert_update_mode(self, mock_a, mock_tc, mock_cfg, mock_param, mock_file):
         existing_lp_id = "existing-lp-guid-12345"
@@ -490,8 +568,17 @@ class TestUpsertDecisionAndParameterMapping(unittest.TestCase):
             "h_start": 0.0,
             "ibl1": 0.05,
             "ibl2": 0.3,
-            "thrust_curve_id": None,
+            "thrust_curve_id": FAKE_CURVE_ID,
             "wra_id": FAKE_WRA_ID,
+        }
+        mock_file.return_value = {
+            "id": "existing-file-guid",
+            "path": "DATAFILES\\LARGEPARK\\old.json",
+            "remote_status": 0,
+            "hash": "F6BBB4A343AB0AD274322EDCDB1BC21A",
+            "size": 100,
+            "discriminator": lp.DISC_LARGEPARK_FILE,
+            "large_park_file_id": existing_lp_id,
         }
 
         spec = lp.LargeParkSpec(
@@ -504,28 +591,64 @@ class TestUpsertDecisionAndParameterMapping(unittest.TestCase):
             h_start=2.0,
             ibl1=0.06,
             ibl2=0.28,
-            thrust_curve=FAKE_CURVE_ID,
+            # 本次不传 thrust_curve 和 polygon_geojson，复用既有状态
         )
         res = lp.build_plan(spec)
         self.assertTrue(res.ok, res.message)
         plan: lp.LargeParkPlan = res.data["plan_obj"]
 
-        # 1. 判定为 UPDATE 动作，且重用既有 lp_id
+        # 1. 判定为 UPDATE 动作，且重用既有 lp_id 与推力曲线
         self.assertEqual(plan.action, "UPDATE")
         self.assertEqual(plan.lp_id, existing_lp_id)
+        self.assertEqual(plan.thrust_curve_id, FAKE_CURVE_ID)
+        self.assertIsNone(plan.file_plan)
 
-        # 2. SQL 包含 UPDATE 语句
+        # 2. SQL 包含 UPDATE 语句，保留复用的推力曲线
         self.assertIn("UPDATE dbo.WRAAnalysisLargeParkConfiguration SET", plan.sql)
         self.assertIn("LargeParkParameters_HMean = 110", plan.sql)
         self.assertIn("LargeParkParameters_DMean = 130", plan.sql)
+        self.assertIn(f"LargeParkThrustCurve_Id = N'{FAKE_CURVE_ID}'", plan.sql)
         self.assertIn(f"WHERE Id = N'{existing_lp_id}'", plan.sql)
 
         # 3. 回滚 SQL 为恢复旧值的 UPDATE
         self.assertIn("UPDATE dbo.WRAAnalysisLargeParkConfiguration SET", plan.rollback_sql)
         self.assertIn("LargeParkParameters_HMean = 100", plan.rollback_sql)
         self.assertIn("LargeParkParameters_DMean = 100", plan.rollback_sql)
-        self.assertIn("LargeParkThrustCurve_Id = NULL", plan.rollback_sql)
+        self.assertIn(f"LargeParkThrustCurve_Id = N'{FAKE_CURVE_ID}'", plan.rollback_sql)
         self.assertIn(f"WHERE Id = N'{existing_lp_id}'", plan.rollback_sql)
+
+    @mock.patch.object(lp, "inspect_largepark_file", return_value=None)
+    @mock.patch.object(lp, "inspect_parameters", return_value=1)
+    @mock.patch.object(lp, "inspect_largepark_config")
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(FAKE_CURVE_ID, {"turbine_name": "WT"}, []))
+    @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
+    def test_upsert_update_mode_missing_file_rejected(self, mock_a, mock_tc, mock_cfg, mock_param, mock_file):
+        """UPDATE + 既有缺 file 且本次不传 ⇒ 失败。"""
+        existing_lp_id = "existing-lp-guid-12345"
+        mock_cfg.return_value = {
+            "id": existing_lp_id,
+            "name": "场区 1",
+            "h_mean": 100.0,
+            "d_mean": 100.0,
+            "z0": 0.05,
+            "h_start": 0.0,
+            "ibl1": 0.05,
+            "ibl2": 0.3,
+            "thrust_curve_id": FAKE_CURVE_ID,
+            "wra_id": FAKE_WRA_ID,
+        }
+        spec = lp.LargeParkSpec(
+            db=FAKE_DB,
+            analysis="综合1",
+            park_name="场区 1",
+            thrust_curve=FAKE_CURVE_ID,
+            # 不传 polygon_geojson
+        )
+        res = lp.build_plan(spec)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("Files/MTDWRAAnalysisLargeParkFile", res.message)
+        self.assertIn("--polygon-geojson", res.message)
 
 
 class TestFilePathAndFilesTableGeneration(unittest.TestCase):
@@ -535,7 +658,7 @@ class TestFilePathAndFilesTableGeneration(unittest.TestCase):
     @mock.patch.object(lp, "inspect_largepark_file", return_value=None)
     @mock.patch.object(lp, "inspect_parameters", return_value=0)
     @mock.patch.object(lp, "inspect_largepark_config", return_value=None)
-    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(None, None, []))
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(FAKE_CURVE_ID, {"turbine_name": "WT"}, []))
     @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
     def test_file_plan_generation_with_geojson(self, mock_a, mock_tc, mock_cfg, mock_param,
                                                mock_file, mock_coords):
@@ -614,7 +737,7 @@ class TestFilePathAndFilesTableGeneration(unittest.TestCase):
         mock_cfg.return_value = {
             "id": existing_lp_id, "name": "场区 1", "h_mean": 100.0, "d_mean": 100.0,
             "z0": 0.05, "h_start": 0.0, "ibl1": 0.05, "ibl2": 0.3,
-            "thrust_curve_id": None, "wra_id": FAKE_WRA_ID,
+            "thrust_curve_id": FAKE_CURVE_ID, "wra_id": FAKE_WRA_ID,
         }
         mock_file.return_value = {
             "id": "existing-file-guid", "path": "DATAFILES\\LARGEPARK\\old_largePark.json",
@@ -919,7 +1042,7 @@ class TestFileRootResolution(unittest.TestCase):
     @mock.patch.object(lp, "inspect_largepark_file", return_value=None)
     @mock.patch.object(lp, "inspect_parameters", return_value=0)
     @mock.patch.object(lp, "inspect_largepark_config", return_value=None)
-    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(None, None, []))
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(FAKE_CURVE_ID, {"turbine_name": "WT"}, []))
     @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
     def test_plan_targets_user_workspace_under_data_root(self, mock_a, mock_tc, mock_cfg,
                                                           mock_param, mock_file, mock_coords):
@@ -958,12 +1081,12 @@ class TestFileRootResolution(unittest.TestCase):
             spec = lp.LargeParkSpec(db=FAKE_DB, analysis="综合1",
                                     polygon_geojson=geo_path, data_root=base)
             mock_rows.side_effect = [
-                [[100.0, 100.0, 0.05, 0.0, 0.05, 0.3, None]],   # 场区参数回读
+                [[100.0, 100.0, 0.05, 0.0, 0.05, 0.3, FAKE_CURVE_ID]],   # 场区参数回读
                 [["f-1", lp.DISC_LARGEPARK_FILE, "lp-1", len(geo_bytes)]],  # Files 回读
             ]
             with mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID}), \
                  mock.patch.object(lp, "inspect_largepark_config", return_value=None), \
-                 mock.patch.object(lp, "resolve_thrust_curve", return_value=(None, None, [])), \
+                 mock.patch.object(lp, "resolve_thrust_curve", return_value=(FAKE_CURVE_ID, {"turbine_name": "WT"}, [])), \
                  mock.patch.object(lp, "inspect_analysis_turbine_coordinates",
                                    return_value=[lp.TurbinePoint("e1", "WT1", ORIGIN_X + 1000.0, ORIGIN_Y + 1000.0),
                                                  lp.TurbinePoint("e2", "WT2", ORIGIN_X + 2000.0, ORIGIN_Y + 2000.0)]):
@@ -980,7 +1103,7 @@ class TestFileRootResolution(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(geo_bytes)
             mock_rows.side_effect = [
-                [[100.0, 100.0, 0.05, 0.0, 0.05, 0.3, None]],
+                [[100.0, 100.0, 0.05, 0.0, 0.05, 0.3, FAKE_CURVE_ID]],
                 [["f-1", lp.DISC_LARGEPARK_FILE, plan.lp_id, len(geo_bytes)]],
             ]
             self.assertTrue(lp._verify(FAKE_DB, plan).ok)
@@ -989,7 +1112,7 @@ class TestFileRootResolution(unittest.TestCase):
     @mock.patch.object(lp, "inspect_largepark_file", return_value=None)
     @mock.patch.object(lp, "inspect_parameters", return_value=0)
     @mock.patch.object(lp, "inspect_largepark_config", return_value=None)
-    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(None, None, []))
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(FAKE_CURVE_ID, {"turbine_name": "WT"}, []))
     @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
     def test_build_plan_fails_closed_when_vault_unresolvable(self, mock_a, mock_tc, mock_cfg,
                                                              mock_param, mock_file, mock_coords):
