@@ -5345,6 +5345,15 @@ class LauncherApp:
             activebackground=theme["secondary_active"], state=tk.DISABLED,
         )
         self.btn_wizard_preview.pack(side=tk.LEFT)
+        # 重新扫描已选文件夹：文件夹内容变了（补了 tif/气象/机位文件或改了 project.params.json）
+        # 而用户不想重选目录时用。保留预览里已改的覆盖值（不读回未保存的界面编辑）。
+        self.btn_wizard_reparse = tk.Button(
+            row1b, text="🔄 重新读取解析", command=self._wizard_reparse_project,
+            bg=theme["card"], fg=theme["text"], relief=tk.FLAT,
+            padx=10, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"], state=tk.DISABLED,
+        )
+        self.btn_wizard_reparse.pack(side=tk.LEFT, padx=(8, 0))
         self.btn_wizard_clear = tk.Button(
             row1b, text="🗑 清除项目选择", command=self._wizard_clear_project_selection,
             bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
@@ -5654,6 +5663,43 @@ class LauncherApp:
         # 选择/解析/全部派生状态刷新都在 _simple_select_work_dir → _apply_project_selection
         # 一个 owner 里完成；这里不再补第二次 _wizard_refresh（会重复触发库列表刷新）。
         self._simple_select_work_dir()
+
+    def _wizard_reparse_project(self, reopen_preview=False):
+        """重新读取并解析当前项目文件夹（解析结果刷新到向导摘要与参数预览）。
+
+        只重跑「文件夹 → 解析」这一段：传入的 project_params 是内存里当前生效的覆盖值
+        （预览里保存过的），不会被这次重扫清掉；要连 project.params.json 一起重读，
+        请重新选择一次项目文件夹（选择入口会按文件重读）。
+        reopen_preview=True 供参数预览弹窗里的按钮使用：解析完关掉旧弹窗再开新的，
+        让窗口里显示的就是新解析结果。
+        """
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir or not os.path.isdir(work_dir):
+            self._wizard_set_status("没有可重新读取的项目文件夹：请先在第 1 步选择。", "warning")
+            return
+        params = dict(getattr(self, "project_params", None) or {})
+        self._wizard_set_status("正在重新读取并解析项目文件夹…", "info")
+        self.root.update_idletasks()
+        # 解析/派生状态刷新都归 _apply_project_selection 一个 owner（与选择入口同一条路径）
+        self._apply_project_selection(work_dir, project_params=params)
+        summary = getattr(self, "parsed_project_info", None)
+        if summary is None:
+            diag = getattr(self, "parsed_diag", None) or {}
+            reason = str(diag.get("error") or "").strip() or "未识别到项目输入"
+            self._wizard_set_status(
+                "重新解析没读到项目参数：{}。可检查 03-WT输入 目录与文件命名规则。".format(reason),
+                "danger")
+        else:
+            mast_count = len(getattr(self, "project_mast_ids", None) or [])
+            self._wizard_set_status(
+                "已重新读取解析：测风塔 {} 个，机位 {} 个（预览/构建将使用这份结果）。".format(
+                    mast_count, len(summary.get("turbines") or [])),
+                "info")
+        if reopen_preview:
+            try:
+                self._wizard_open_project_preview()
+            except Exception:  # noqa: BLE001 —— 弹窗重建失败不影响已刷新的解析结果
+                pass
 
     @staticmethod
     def _wizard_param_overrides(project_params):
@@ -7496,6 +7542,11 @@ class LauncherApp:
             self._wizard_set_status("项目参数已保存，本次构建将使用这些值。", "info")
             dialog.destroy()
 
+        def _reparse_from_dialog():
+            # 重新读取解析 = 关掉本窗口 → 重扫项目文件夹 → 再开新窗口，窗口里贴的就是新结果
+            dialog.destroy()
+            self._wizard_reparse_project(reopen_preview=True)
+
         save_button = tk.Button(actions, text="保存并用于构建", command=_save_and_close,
                                 bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
                                 padx=18, pady=5,
@@ -7512,6 +7563,11 @@ class LauncherApp:
                   bg=theme["card"], fg=theme["muted"], relief=tk.FLAT, padx=12, pady=5,
                   cursor="hand2", font=("Microsoft YaHei UI", 9),
                   activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
+        tk.Button(actions, text="🔄 重新读取解析",
+                  command=_reparse_from_dialog,
+                  bg=theme["card"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=5,
+                  cursor="hand2", font=("Microsoft YaHei UI", 9),
+                  activebackground=theme["secondary_active"]).pack(side=tk.LEFT, padx=(8, 0))
 
         try:
             dialog.grab_set()
@@ -8211,6 +8267,7 @@ class LauncherApp:
         self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
         has_project = bool(work_dir) and os.path.isdir(work_dir)
         for button in (getattr(self, "btn_wizard_preview", None),
+                       getattr(self, "btn_wizard_reparse", None),
                        getattr(self, "btn_wizard_clear", None)):
             if button is not None:
                 try:

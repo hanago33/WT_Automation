@@ -541,15 +541,65 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertIn("综合分析：按设置跳过", text)
 
     def test_project_actions_require_a_selected_folder(self):
-        """未选项目时两个按钮禁用；选中真实目录后启用（清除按钮只在有选择时可用）。"""
+        """未选项目时三个按钮禁用；选中真实目录后启用（清除按钮只在有选择时可用）。"""
         self.assertEqual(str(self.app.btn_wizard_preview.cget("state")), "disabled")
+        self.assertEqual(str(self.app.btn_wizard_reparse.cget("state")), "disabled")
         self.assertEqual(str(self.app.btn_wizard_clear.cget("state")), "disabled")
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         self.app.project_work_dir = tmp
         self.app._wizard_refresh()
         self.assertEqual(str(self.app.btn_wizard_preview.cget("state")), "normal")
+        self.assertEqual(str(self.app.btn_wizard_reparse.cget("state")), "normal")
         self.assertEqual(str(self.app.btn_wizard_clear.cget("state")), "normal")
+
+    def test_reparse_rescans_and_keeps_saved_overrides(self):
+        """「重新读取解析」= 用当前项目文件夹重跑解析，内存里的覆盖值不清掉。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {"cfdThreads": "8"}
+        calls = {}
+
+        def fake_apply(work_dir, project_params=None):
+            calls["work_dir"] = work_dir
+            calls["params"] = project_params
+            self.app.parsed_project_info = {"turbines": [{"name": "J1"}, {"name": "J2"}]}
+            self.app.project_mast_ids = ["M1"]
+
+        self.app._apply_project_selection = fake_apply
+        self.app._wizard_set_status = MagicMock()
+        self.app._wizard_reparse_project()
+        self.assertEqual(calls["work_dir"], tmp)
+        self.assertEqual(calls["params"], {"cfdThreads": "8"})
+        text, tone = self.app._wizard_set_status.call_args[0][:2]
+        self.assertIn("重新读取解析", text)
+        self.assertIn("机位 2", text)
+        self.assertEqual(tone, "info")
+
+    def test_reparse_without_folder_is_refused(self):
+        self.app.project_work_dir = ""
+        self.app._apply_project_selection = MagicMock()
+        self.app._wizard_set_status = MagicMock()
+        self.app._wizard_reparse_project()
+        self.app._apply_project_selection.assert_not_called()
+        self.assertEqual(self.app._wizard_set_status.call_args[0][1], "warning")
+
+    def test_preview_has_reparse_button_that_rescans(self):
+        """参数预览弹窗里有「重新读取解析」：点了就重扫并重开窗口显示新结果。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._apply_project_selection = MagicMock()
+        self.app._wizard_open_project_preview()
+        buttons = [b for b in self._preview_buttons()
+                   if "重新读取解析" in str(b.cget("text"))]
+        self.assertTrue(buttons, [b.cget("text") for b in self._preview_buttons()])
+        buttons[0].invoke()
+        self.assertTrue(self.app._apply_project_selection.called,
+                        "按钮必须真的重跑解析，而不是只关窗口")
 
     def test_reset_project_selection_clears_all_derived_state(self):
         self.app.project_work_dir = r"D:\项目\DEMO"
