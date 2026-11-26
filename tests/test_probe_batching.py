@@ -33,7 +33,8 @@ class TestRunSqlMany:
             payload = kwargs["input"].decode("utf-8")
             seen["payload"] = payload
             token = payload.split("N'", 1)[1].split("-0'", 1)[0]
-            lines = ["%s-0" % token, "5", "%s-1" % token, "0"]
+            # 真实 sqlcmd 顺序：本语句的结果行在前，哨兵在后
+            lines = ["5", "%s-0" % token, "0", "%s-1" % token]
             return _FakeProc(stdout="\r\n".join(lines).encode("utf-8"))
 
         with mock.patch.object(_subprocess, "run", side_effect=fake_run):
@@ -49,16 +50,36 @@ class TestRunSqlMany:
         assert "SELECT COUNT(*) FROM A;" in payload
         assert "SELECT COUNT(*) FROM B;" in payload
 
+    def test_rows_before_sentinel_belong_to_that_statement(self, monkeypatch):
+        """钉住真实 sqlcmd 的输出顺序：行在哨兵前；哨兵 i 之后开始第 i+1 条。
+
+        2026-11-27 真机跑出的 off-by-one：把 current 设为 index（而不是 index+1）
+        会把下一条的计数记到上一条名下，探针会拿错计数判 ready/missing。
+        """
+        _sqlcmd_backend(monkeypatch)
+
+        def fake_run(command, **kwargs):
+            payload = kwargs["input"].decode("utf-8")
+            token = payload.split("N'", 1)[1].split("-0'", 1)[0]
+            stdout = "A1\r\nA2\r\n%s-0\r\nB1\r\n%s-1\r\n" % (token, token)
+            return _FakeProc(stdout=stdout.encode("utf-8"))
+
+        with mock.patch.object(_subprocess, "run", side_effect=fake_run):
+            ok, outs, err = mup_sql.run_sql_many(
+                "MUPLocalDb_verify", ["SELECT a;", "SELECT b;"])
+        assert ok and err == ""
+        assert outs == ["A1\nA2", "B1"]
+
     def test_aborted_batch_reports_failure_not_empty_results(self, monkeypatch):
-        # -b 在第二条出错处中止：第一条有结果、第二条没有哨兵 ⇒ 整体 ok=False，
-        # 不能把「没跑到」当成空计数交给探针。
+        # -b 在第二条出错处中止：第一条的结果与它的哨兵已输出、第二条没有哨兵
+        # ⇒ 整体 ok=False，不能把「没跑到」当成空计数交给探针。
         _sqlcmd_backend(monkeypatch)
 
         def fake_run(command, **kwargs):
             payload = kwargs["input"].decode("utf-8")
             token = payload.split("N'", 1)[1].split("-", 1)[0]
-            return _FakeProc(stdout=("MUPBATCH" + token.split("MUPBATCH")[-1]
-                                     + "-0\r\n5\r\n").encode("utf-8"),
+            return _FakeProc(stdout=("5\r\nMUPBATCH" + token.split("MUPBATCH")[-1]
+                                     + "-0\r\n").encode("utf-8"),
                              stderr=b"Msg 208, Level 16, Invalid object name",
                              returncode=1)
 

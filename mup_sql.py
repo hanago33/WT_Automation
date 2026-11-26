@@ -360,9 +360,10 @@ def run_sql_many(db: str, statements: list[str], timeout: int = 120,
     用途：把同一页面的多条只读探针合批，消除每条一次 sqlcmd 冷启动（每次
     0.3–1s，多站点/多综合工作簿的写后探针曾达数十次）。
 
-    · sqlcmd 后端：语句间插入随机哨兵 ``SELECT N'<token>-<i>'``，按哨兵行把
-      合并输出切回逐条 stdout。``-b`` 遇错即停 ⇒ 失败语句及其后的 outs 为空串，
-      且整体 ok=False；
+    · sqlcmd 后端：每条语句后插入随机哨兵 ``SELECT N'<token>-<i>'``，按哨兵行
+      把合并输出切回逐条 stdout（哨兵出现在该语句结果**之后**，真实 sqlcmd 顺序
+      是「第一条的行、哨兵 0、第二条的行、哨兵 1……」）。``-b`` 遇错即停 ⇒ 失败
+      语句及其后的 outs 为空串，且整体 ok=False；
     · dotnet 后端：sqlclient_exec.ps1 只读第一个结果集（无 NextResult）⇒ 退化为
       逐条 run_sql；结果语义一致，只是没有省进程。
     · 本接口只用于只读语句（探针）；哨兵是 SELECT，不改任何会话状态。NOCOUNT
@@ -401,7 +402,11 @@ def run_sql_many(db: str, statements: list[str], timeout: int = 120,
             if suffix.isdigit():
                 index = int(suffix)
                 if 0 <= index < len(statements):
-                    current = index
+                    # 哨兵输出在第 index 条语句的结果**之后**（真实 sqlcmd 顺序：
+                    # 行、哨兵、下一语句的行……）：它标记第 index 条结束，第
+                    # index+1 条开始。这里写成 current=index 会把下一条的结果
+                    # 记到上一条名下（2026-11-27 真机跑出来的 off-by-one）。
+                    current = index + 1
                     found.add(index)
                     continue
         if current < len(statements):
