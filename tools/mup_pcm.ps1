@@ -1,6 +1,6 @@
 ﻿# encoding: utf-8
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('read', 'write', 'format', 'maxid')][string]$Action,
+  [Parameter(Mandatory = $true)][ValidateSet('read', 'write', 'format')][string]$Action,
   [string]$Server,
   [string]$Database,
   [string]$ElementIds,
@@ -202,67 +202,6 @@ try {
       } finally {
         $connection.Dispose()
       }
-    }
-  } elseif ($Action -eq 'maxid') {
-    # 全库 PCM 最大 ComputationId，只回一行 MAX：元素写者在写库前要用它分配
-    # 下一个编号。这条路径每次都扫全库 Elements 的 PCM blob，所以：
-    #   · 只取 Id + blob 两列，不再逐点回吐行（那是 read 的职责）；
-    #   · WITH (NOLOCK)：分配只需要「不撞已有编号」。脏读最多让我们多跳过
-    #     几个号（对方回滚），不会撞号。它也免去读者申请的共享锁，因而在未
-    #     启用 RCSI 的库上不会与并发 DML / 锁升级互等；本机这类库实测
-    #     is_read_committed_snapshot_on=1（读者本来就不取共享锁），此时它是
-    #     中性的。注意 NOLOCK 挡不住 schema 变更锁（Sch-M），那条路靠
-    #     LockTimeoutMs 在 30 秒内失败。
-    #   · 扫描进度走 stderr：成功时调用方丢弃；超时时 Python 会把尾部写进
-    #     报错，用来区分「被锁住没动」与「库很大但一直在读」。
-    if (-not $Server -or -not $Database) { throw 'maxid 必须给 -Server/-Database' }
-    $connection = New-PcmConnection $Server $Database
-    $connection.Open()
-    try {
-      $lock = $connection.CreateCommand()
-      $lock.CommandText = "SET LOCK_TIMEOUT $LockTimeoutMs;"
-      [void]$lock.ExecuteNonQuery()
-      $formatter = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
-      $command = $connection.CreateCommand()
-      $command.CommandText = 'SELECT Id, PersistentComputationModel FROM dbo.Elements WITH (NOLOCK);'
-      $reader = $command.ExecuteReader()
-      try {
-        $maxId = 0
-        $scanned = 0
-        while ($reader.Read()) {
-          if ($reader.IsDBNull(1)) { continue }
-          $blob = $reader.GetValue(1)
-          if ($blob.Length -eq 0) { continue }
-          $elementId = [string]$reader.GetValue(0)
-          $ms = New-Object System.IO.MemoryStream(, [byte[]]$blob)
-          try {
-            $ds = $formatter.Deserialize($ms)
-            Assert-PcmTable $ds "元素 $elementId"
-            foreach ($row in $ds.Tables[0].Rows) {
-              $raw = Get-Cell $row 'idPoint'
-              $id = 0
-              if (-not [int]::TryParse($raw, [ref]$id)) {
-                throw "元素 $elementId idPoint 不是整数: '$raw'"
-              }
-              if ($id -gt $maxId) { $maxId = $id }
-            }
-          } catch {
-            [Console]::Error.WriteLine("PCM 损坏 blob: ${elementId}: $($_.Exception.Message)")
-            throw
-          } finally {
-            $ms.Dispose()
-          }
-          $scanned++
-          if ($scanned % 200 -eq 0) {
-            [Console]::Error.WriteLine("maxid: 已扫描 $scanned 个元素，当前最大 ComputationId=$maxId")
-          }
-        }
-      } finally {
-        $reader.Dispose()
-      }
-      [Console]::Out.WriteLine("MAX|$maxId")
-    } finally {
-      $connection.Dispose()
     }
   } elseif ($Action -eq 'write') {
     if (-not $InputJson -or -not $OutDir) { throw 'write 必须给 -InputJson/-OutDir' }

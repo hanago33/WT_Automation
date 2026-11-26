@@ -187,41 +187,23 @@ class TestPowerShellIntegration(unittest.TestCase):
                 pcm.serialize([pcm.ElementPcm("m", "M", "mast", points)])
         self.assertEqual(ctx.exception.code, mw.ImportCode.UNSUPPORTED)
 
-    def test_next_computation_id_uses_pcm_and_cpm_max(self):
-        with mock.patch.object(pcm, "read_max_computation_id", return_value=9) as reader, \
-                mock.patch.object(mw, "_query_rows", return_value=[["8"]]):
-            self.assertEqual(pcm.next_computation_id("x_verify"), 10)
-        reader.assert_called_once_with("x_verify")
-        with mock.patch.object(pcm, "read_max_computation_id", return_value=0), \
-                mock.patch.object(mw, "_query_rows", side_effect=RuntimeError("db down")):
-            with self.assertRaises(pcm.PcmError):
-                pcm.next_computation_id("x_verify")
+    def test_next_ids_per_element_is_per_element_and_starts_at_one(self):
+        # 编号是元素内语义（CPM 里同一 ComputationId 可挂在多个元素下），
+        # 所以分配只读本次元素、按元素各自 max+1，新元素从 1 起。
+        with mock.patch.object(pcm, "read_key_map",
+                               return_value={"a": [3, 7], "b": []}) as reader:
+            got = pcm.next_ids_per_element("x_verify", ["a", "b", "c"])
+        self.assertEqual(got, {"a": 8, "b": 1, "c": 1})
+        # 精确 -ElementIds：只读我们这几个元素，绝不再全库扫描。
+        self.assertEqual(reader.call_args[0][1], ["a", "b", "c"])
+        self.assertEqual(pcm.next_ids_per_element("x_verify", []), {})
 
-    def test_read_max_computation_id_parses_single_max_line(self):
-        with mock.patch.object(pcm, "_run_powershell", return_value="MAX|1586\n") as run:
-            self.assertEqual(pcm.read_max_computation_id("x_verify"), 1586)
-        args = run.call_args[0][0]
-        self.assertEqual(args[:1], ["maxid"])
-        self.assertIn("-Server", args)
-        self.assertIn("x_verify", args)
-        # 锁等待上限的 owner 在 Python（mup_sql.LOCK_TIMEOUT_MS），宿主脚本不许自存字面量。
-        self.assertEqual(args[args.index("-LockTimeoutMs") + 1],
-                         str(mup_sql.LOCK_TIMEOUT_MS))
-
-    def test_read_max_computation_id_fails_closed_on_bad_output(self):
-        with mock.patch.object(pcm, "_run_powershell", return_value="MAX|abc\n"):
+    def test_next_ids_per_element_fails_closed_when_read_fails(self):
+        with mock.patch.object(pcm, "read_key_map",
+                               side_effect=RuntimeError("db down")):
             with self.assertRaises(pcm.PcmError) as ctx:
-                pcm.read_max_computation_id("x_verify")
-        self.assertEqual(ctx.exception.code, mw.ImportCode.VERIFY)
-        with mock.patch.object(pcm, "_run_powershell", return_value="no output\n"):
-            with self.assertRaises(pcm.PcmError) as ctx:
-                pcm.read_max_computation_id("x_verify")
-        self.assertEqual(ctx.exception.code, mw.ImportCode.VERIFY)
-        with mock.patch.object(pcm, "_run_powershell") as run:
-            with self.assertRaises(pcm.PcmError) as ctx:
-                pcm.read_max_computation_id("bad;db")
+                pcm.next_ids_per_element("x_verify", ["a"])
         self.assertEqual(ctx.exception.code, mw.ImportCode.DB_GUARD)
-        run.assert_not_called()
 
     def test_strict_read_forwards_lock_timeout(self):
         with mock.patch.object(pcm, "_run_powershell", return_value="") as run:
@@ -234,17 +216,17 @@ class TestPowerShellIntegration(unittest.TestCase):
     def test_timeout_message_names_blocking_cause_and_host_tail(self):
         timed_out = pcm.subprocess.TimeoutExpired(
             cmd=["powershell", "mup_pcm.ps1"], timeout=600,
-            output=b"", stderr="maxid: 已扫描 400 个元素，当前最大 ComputationId=1600\n"
+            output=b"", stderr="mup_pcm.ps1 read: 已读 400 个元素\n"
                                .encode("utf-8"))
         with mock.patch.object(pcm, "_powershell", return_value="powershell"), \
                 mock.patch.object(pcm.subprocess, "run", side_effect=timed_out):
             with self.assertRaises(pcm.PcmError) as ctx:
-                pcm.read_max_computation_id("x_verify")
+                pcm.read_pcm("x_verify")
         message = str(ctx.exception)
         self.assertIn("600 秒", message)
         self.assertIn("MUPSmartClient", message)
         self.assertIn("sp_who2", message)
-        self.assertIn("已扫描 400", message)
+        self.assertIn("已读 400", message)
         self.assertEqual(ctx.exception.code, mw.ImportCode.UNSUPPORTED)
 
     def test_lock_timeout_hint_names_mup_client(self):
@@ -253,7 +235,7 @@ class TestPowerShellIntegration(unittest.TestCase):
         with mock.patch.object(pcm, "_powershell", return_value="powershell"), \
                 mock.patch.object(pcm.subprocess, "run", return_value=failed):
             with self.assertRaises(pcm.PcmError) as ctx:
-                pcm.read_max_computation_id("x_verify")
+                pcm.read_pcm("x_verify")
         message = str(ctx.exception)
         self.assertIn("Lock request time out", message)
         self.assertIn("MUPSmartClient", message)
@@ -272,7 +254,7 @@ def _plan_queries():
 
 def _pcm_plan_queries():
     # build_plan resolves the site/case/config and existing labels before
-    # next_computation_id asks PowerShell for the current PCM key map.
+    # build_plan 先解析站点/Case/配置/重名，再按元素查现有编号。
     return iter([
         [["site-1", "test"]],
         [["case-1"]],
@@ -312,27 +294,22 @@ class TestElementImportIntegration(unittest.TestCase):
         self.assertEqual(res.code, mw.ImportCode.INPUT)
         self.assertIn("0/0/0", res.message)
 
-    def test_pcm_id_start_must_exceed_current_global_max(self):
+    def test_pcm_ids_need_no_global_max_scan(self):
+        # 内网回归：14 万+ 元素时「扫全库 PCM blob 求最大编号」跑满 600 秒被杀。
+        # 现在按元素分配：只按元素读现有编号，新元素从 1 起。
         specs = [el.ElementSpec(kind="mast", label="M1", x=1, y=2, z=90)]
         with mock.patch.object(mw, "_query_rows",
-                              side_effect=lambda db, sql: next(_pcm_plan_queries())), \
-                mock.patch.object(el.mup_pcm, "next_computation_id", return_value=1587) as reader:
-            rejected = el.build_plan(specs, "x_verify", site="test", pcm=True,
-                                     ground_elevations={"M1": 100}, pcm_id_start=1586)
-            self.assertFalse(rejected.ok)
-            self.assertEqual(rejected.code, mw.ImportCode.INPUT)
-            self.assertIn("--allow-id-overlap", rejected.message)
-            self.assertEqual(reader.call_count, 1)
-        with mock.patch.object(mw, "_query_rows",
-                              side_effect=lambda db, sql: next(_pcm_plan_queries())), \
-                mock.patch.object(el.mup_pcm, "next_computation_id", return_value=1587), \
+                               side_effect=lambda db, sql: next(_pcm_plan_queries())), \
+                mock.patch.object(el.mup_pcm, "read_key_map", return_value={}) as key_map, \
                 mock.patch.object(el.mup_pcm, "serialize",
                                   side_effect=lambda elems: {e.element_id: b"x" for e in elems}):
-            allowed = el.build_plan(specs, "x_verify", site="test", pcm=True,
-                                    ground_elevations={"M1": 100},
-                                    pcm_id_start=1586, allow_id_overlap=True)
-        self.assertTrue(allowed.ok, allowed.message)
-        self.assertEqual(allowed.data["plan_obj"].elements[0]["pcm_id_range"], [1586, 1586])
+            res = el.build_plan(specs, "x_verify", site="test", pcm=True,
+                                ground_elevations={"M1": 100})
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan_obj"].elements[0]["pcm_id_range"], [1, 1])
+        # 只读本次这一个元素；没有任何全库扫描入口。
+        self.assertEqual(len(key_map.call_args[0][1]), 1)
+        self.assertFalse(hasattr(pcm, "read_max_computation_id"))
 
     def test_ground_elevation_labels_must_be_unique_and_in_batch(self):
         mast = el.ElementSpec(kind="mast", label="M1", x=1, y=2, z=90)
@@ -354,8 +331,7 @@ class TestElementImportIntegration(unittest.TestCase):
             el.ElementSpec(kind="mast", label="中文塔", x=1, y=2, z=90),
             el.ElementSpec(kind="turbine", label="中文风机", x=3, y=4, z=100, wtg="WT"),
         ]
-        with mock.patch.object(mw, "_query_rows", side_effect=lambda db, sql: next(_pcm_plan_queries())), \
-                mock.patch.object(el.mup_pcm, "next_computation_id", return_value=1):
+        with mock.patch.object(mw, "_query_rows", side_effect=lambda db, sql: next(_pcm_plan_queries())):
             result = el.run(
                 specs, "MUPLocalDb_pcm_verify", site="test", pcm=True,
                 ground_elevations={"中文塔": 164.0, "中文风机": 170.0},
@@ -373,8 +349,9 @@ class TestElementImportIntegration(unittest.TestCase):
         self.assertIn("PersistentComputationModel", sql)
         summary = result.data["pcm_summary"]
         self.assertEqual([r["pcm_points"] for r in summary], [1, 11])
+        # 元素内编号：两个元素各自从 --pcm-id-start 起，互不接续。
         self.assertEqual([r["pcm_id_range"] for r in summary],
-                         [[1600, 1600], [1601, 1611]])
+                         [[1600, 1600], [1600, 1610]])
         self.assertTrue(all(r["ground_z_source"] == "--ground-elevation" for r in summary))
         dumped = json.dumps(plan, ensure_ascii=False)
         self.assertNotIn("0x", dumped)  # no full blob in dry-run payload

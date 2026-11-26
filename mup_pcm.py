@@ -25,7 +25,7 @@ import mup_weather_import as mw
 
 __all__ = [
     "PcmPoint", "ElementPcm", "PcmError", "build_element_points", "assign_ids",
-    "next_computation_id", "read_key_map", "read_max_computation_id", "read_pcm",
+    "next_ids_per_element", "read_key_map", "read_pcm",
     "read_rows_by_element", "read_rows_from_bytes", "serialize",
     "import_result_from_error",
 ]
@@ -338,44 +338,39 @@ def read_rows_from_bytes(blobs: dict[str, bytes]) -> dict[str, list[dict[str, st
         return out
 
 
-def read_max_computation_id(db: str) -> int:
-    """全库 PCM 最大 idPoint，只走 maxid 一行输出。
+def next_ids_per_element(db: str, element_ids: Sequence[str]) -> dict[str, int]:
+    """每个元素内下一个可用的 ComputationId：max(该元素现有 idPoint)+1，没有则 1。
 
-    元素写者分配下一个 ComputationId 时要扫全库 ``dbo.Elements`` 的 PCM blob；
-    以前借用 ``read_key_map(db)`` 把每个点都回吐成行，白付序列化/转义/解析成本。
-    宿主对这条扫描用 ``WITH (NOLOCK)``：分配只需要不撞已有编号，脏读最多让我们
-    多跳过几个号（对方回滚），不会撞号；在未启用 RCSI 的库上也不会为取共享锁
-    与并发 DML 互等。校验/回读路径仍走严格读的 :func:`read_pcm`，但同样受
-    会话级锁等待上限（:data:`mup_sql.LOCK_TIMEOUT_MS`）约束，30 秒内失败而不是
-    挂满子进程超时。``WITH (NOLOCK)`` 挡不住 schema 变更锁（Sch-M），那条路同样
-    靠这个上限兜底。
+    MUP 的 ComputationId 是**元素内**编号，不是全库序号，取证（2026-11-26）：
+    · CPM 表 ``WRAAnalysisComputationPointConfidenceMethod`` 上 ComputationId
+      没有唯一约束；生产库实测 ComputationId 89~96 各自挂在 5 个不同元素下。
+    · WRA 取置信度先按元素配置过滤，再用 ComputationId 查字典：
+      ``MTDWRAAnalysisBlockMainCreateWRInputsClimatology::GetConfidenceMethodFromPoint``
+      （IL：elementConfigurations.FirstOrDefault(Element.Id == point.ElementId)
+      → ConfidenceMethodByComputationPointId[point.ComputationId]）。
+    · MUP 自己的导入器也是拿来源文件自带的 IdPoint 逐个 +1，从不查库求最大：
+      ``MTDComputationModelImporter::ImportMastsComputationModels`` →
+      ``MTDElementObject::GenerateComputationModel(ref int idPoint)``。
+
+    所以这里只读**本次要写的这几个元素**（精确 ``-ElementIds``，行数与本次元素
+    成正比），不再扫全库 PCM blob——内网生产库 14 万+ 元素时那次扫描 600 秒才走
+    14 万个元素（每个元素一次 BinaryFormatter 反序列化），是整步超时的真因。
     """
-    name = _validate_db(db)
-    stdout = _run_powershell(["maxid", "-Server", _server(), "-Database", name,
-                              "-LockTimeoutMs", str(mup_sql.LOCK_TIMEOUT_MS)])
-    for line in stdout.splitlines():
-        text = line.strip()
-        if text.startswith("MAX|"):
-            try:
-                return int(text[4:])
-            except ValueError as exc:
-                raise PcmError(f"PCM maxid 输出最大值不是整数: {text!r}",
-                               mw.ImportCode.VERIFY) from exc
-    raise PcmError(f"PCM maxid 输出缺少 MAX 行: {stdout.strip()[:200]!r}",
-                   mw.ImportCode.VERIFY)
-
-
-def next_computation_id(db: str) -> int:
-    """max(全库 PCM idPoint, 全库 CPM ComputationId) + 1；任一读取失败即中止。"""
-    pcm_max = read_max_computation_id(db)
+    ids = [str(v) for v in element_ids]
+    if not ids:
+        return {}
     try:
-        rows = mw._query_rows(_validate_db(db), "SELECT ISNULL(MAX(ComputationId),0) "
-                              "FROM dbo.WRAAnalysisComputationPointConfidenceMethod;")
-        cpm_max = int(rows[0][0]) if rows else 0
-    except Exception as exc:
-        raise PcmError(f"读取 CPM 最大 ComputationId 失败（fail-closed）: {exc}",
+        key_map = read_key_map(db, ids)
+    except PcmError:
+        raise
+    except Exception as exc:  # 配置类错误按既有口径 fail-closed
+        raise PcmError(f"读取元素现有 ComputationId 失败（fail-closed）: {exc}",
                        mw.ImportCode.DB_GUARD) from exc
-    return max([0, cpm_max, pcm_max]) + 1
+    out: dict[str, int] = {}
+    for eid in ids:
+        existing = key_map.get(eid) or []
+        out[eid] = (max(existing) + 1) if existing else 1
+    return out
 
 
 def serialize(elements: Sequence[ElementPcm]) -> dict[str, bytes]:

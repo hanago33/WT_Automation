@@ -260,8 +260,12 @@ Vault 全新、没有项目产物时，只有显式设 `MUP_PROD_VAULT_ROOT` 才
    `SELECT name, is_read_committed_snapshot_on FROM sys.databases WHERE name IN ('MUPDB','MUPLocalDb')`。
    值为 0 时读者会被并发写事务挡住，此时「读被锁 600 秒」才是合理结论；
    值为 1 时应转而怀疑数据量（大 blob 全表读）或链路/宿主，而不是锁。
-3. 元素步（PCM 全库扫描）另有进度：宿主每 200 个元素往 stderr 写一行，
-   超时消息会把尾部带出来——「进度停在 0」指向锁/链路，「进度一直在涨」指向库大但读得慢。
+3. 元素步（PCM 编号）**不再有全库扫描**：ComputationId 是元素内编号（取证见
+   `mup_pcm.next_ids_per_element` 的 docstring——CPM 表上同一 ComputationId 可挂
+   多个元素、且无唯一约束；WRA 取置信度先按元素过滤），写者只按本次元素读它自己
+   的现有编号，成本与本次元素数成正比。历史：2026-11-26 内网生产库 14 万+ 元素时
+   「扫全库 PCM blob 求最大编号」跑满 600 秒才扫到 14 万（每个元素一次
+   BinaryFormatter 反序列化），整步被杀——那条路径已删除。
 
 ---
 

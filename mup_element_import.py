@@ -335,8 +335,7 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                vp_hmin: float = 20.0, vp_hmax: float = 200.0, vp_step: float = 20.0,
                allow_unverified_result: bool = False, pcm: bool = False,
                ground_elevations: Optional[dict[str, float]] = None,
-               pcm_id_start: Optional[int] = None,
-               allow_id_overlap: bool = False) -> mw.ImportResult:
+               pcm_id_start: Optional[int] = None) -> mw.ImportResult:
     issues: list[mw.ImportIssue] = []
     for spec in specs:
         issues.extend(spec.validate())
@@ -443,17 +442,10 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
     id_start: Optional[int] = None
     if pcm:
         try:
-            # Always read the current global maximum: even an explicit test-only
-            # start must not silently overlap an existing ComputationId.
-            current_next = mup_pcm.next_computation_id(db)
-            if pcm_id_start is not None and int(pcm_id_start) < current_next \
-                    and not allow_id_overlap:
-                return mw.ImportResult(False, mw.ImportCode.INPUT,
-                                       f"--pcm-id-start {pcm_id_start} 小于等于全库现有 "
-                                       f"ComputationId 最大值（下一个可用 ID={current_next}）；"
-                                       "如需刻意重叠请显式加 --allow-id-overlap")
-            id_start = (int(pcm_id_start) if pcm_id_start is not None
-                        else current_next)
+            # ComputationId 是元素内编号（见 mup_pcm.next_ids_per_element 的取证），
+            # 这里不再求全库最大：分配推迟到下面生成元素 GUID 之后，按元素查它自己
+            # 现有编号再 +1。--pcm-id-start 只作复现用的「每个元素的起点」覆盖。
+            id_start = int(pcm_id_start) if pcm_id_start is not None else None
             for spec in specs:
                 # Element GUIDs are not allocated yet; blank IDs are replaced below.
                 pcm_elements.append(mup_pcm.ElementPcm(
@@ -465,7 +457,6 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                         hz_coord_type=1)))
         except mup_pcm.PcmError as exc:
             return mup_pcm.import_result_from_error(exc)
-        pcm_elements = mup_pcm.assign_ids(pcm_elements, id_start)
     for spec in specs:
         elem = {
             "id": str(uuid.uuid4()), "kind": spec.kind, "label": spec.label,
@@ -483,11 +474,26 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
             pcm_elem.element_id = elem["id"]
             pcm_elem.points = [mup_pcm.replace(p, element_id=elem["id"])
                                for p in pcm_elem.points]
-            elem["pcm_points"] = len(pcm_elem.points)
-            elem["pcm_id_range"] = [pcm_elem.points[0].id_point,
-                                    pcm_elem.points[-1].id_point]
-            elem["pcm_id_start"] = id_start
         elements.append(elem)
+    if pcm:
+        # 元素 GUID 已定：按每个元素自己的现有编号（新元素没有 ⇒ 从 1 起）分配。
+        pcm_by_id = {p.element_id: p for p in pcm_elements}
+        try:
+            # 显式给 --pcm-id-start 时不查库（复现用，起点由调用方负责）。
+            bases = ({} if id_start is not None
+                     else mup_pcm.next_ids_per_element(db, list(pcm_by_id)))
+            assigned: list[mup_pcm.ElementPcm] = []
+            for elem in elements:
+                base = id_start if id_start is not None else bases.get(elem["id"], 1)
+                pcm_elem = mup_pcm.assign_ids([pcm_by_id[elem["id"]]], base)[0]
+                assigned.append(pcm_elem)
+                elem["pcm_points"] = len(pcm_elem.points)
+                elem["pcm_id_range"] = [pcm_elem.points[0].id_point,
+                                        pcm_elem.points[-1].id_point]
+                elem["pcm_id_start"] = base
+        except mup_pcm.PcmError as exc:
+            return mup_pcm.import_result_from_error(exc)
+        pcm_elements = assigned
     pcm_hex_by_id: dict[str, str] = {}
     if pcm:
         try:
@@ -1275,7 +1281,6 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
         allow_unverified_result: bool = False, pcm: bool = False,
         ground_elevations: Optional[dict[str, float]] = None,
         pcm_id_start: Optional[int] = None,
-        allow_id_overlap: bool = False,
         allow_prod: bool = False) -> mw.ImportResult:
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
@@ -1289,8 +1294,7 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                          referential=referential, vp_hmin=vp_hmin, vp_hmax=vp_hmax,
                          vp_step=vp_step, allow_unverified_result=allow_unverified_result,
                          pcm=pcm, ground_elevations=ground_elevations,
-                         pcm_id_start=pcm_id_start,
-                         allow_id_overlap=allow_id_overlap)
+                         pcm_id_start=pcm_id_start)
     if not planned.ok:
         return planned
     plan: ElementPlan = planned.data["plan_obj"]
@@ -1386,9 +1390,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    metavar="LABEL=VALUE",
                    help="显式地面高程（m，可重复）；--pcm 时每个 mast/turbine 必填")
     p.add_argument("--pcm-id-start", type=int,
-                   help="可选：固定 PCM 起始 ComputationId（仅测试/复现；默认扫全库最大值+1）")
-    p.add_argument("--allow-id-overlap", action="store_true",
-                   help="显式允许 --pcm-id-start 与全库现有 ComputationId 重叠（仅特殊复现）")
+                   help="可选：固定每个元素的起始 ComputationId（仅测试/复现；"
+                        "默认按元素内现有最大值+1，新元素从 1 起）")
     p.add_argument("--db", required=True)
     p.add_argument("--apply", action="store_true", help="显式写库（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true",
@@ -1484,7 +1487,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                  allow_unverified_result=args.allow_unverified_result,
                  pcm=args.pcm, ground_elevations=grounds,
                  pcm_id_start=args.pcm_id_start,
-                 allow_id_overlap=args.allow_id_overlap,
                  allow_prod=args.danger_write_prod)
     _print_result(result, args.json)
     return result.exit_code()
