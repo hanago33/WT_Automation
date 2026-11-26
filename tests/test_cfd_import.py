@@ -84,9 +84,17 @@ for _key in cf.GOLDEN_SNAPSHOT_CONSTANTS:
     DEFAULTS.pop(_key, None)
 
 
+def meso_row(resolution: object, classes_text: object) -> list[str]:
+    """中尺度数据行 = [水平分辨率, DATALENGTH 哨兵, 稳定度类集合 hex]（_query_rows 按 '|' 切列）。"""
+    if classes_text is None:
+        return [str(resolution), "-1", "NULL"]
+    raw = str(classes_text).encode("utf-16-le")
+    return [str(resolution), str(len(raw)), raw.hex().upper()]
+
+
 def db_rows(env_rows=None, mapping_rows=None, element_rows=None, existing_rows=None,
             site_rows=None, case_rows=None, clim_rows=None, params=None,
-            taken_rows=None, config_rows=None):
+            taken_rows=None, config_rows=None, meso_rows=None):
     """按 SQL 语义返回行的 mock；显式传 [] 表示查不到，None 表示用金样默认。
 
     形参收 **_kw：读通道现在带 timeout/var_width（P1-A 定宽通道），mock 不参与那些细节。
@@ -109,6 +117,9 @@ def db_rows(env_rows=None, mapping_rows=None, element_rows=None, existing_rows=N
                       site_import.OFFICIAL_WKT_4531]] if site_rows is None else site_rows)
         if "FROM dbo.Cases" in sql:
             return [[CASE_ID, "testWT Case"]] if case_rows is None else case_rows
+        if "MTDSiteMesoMicroCouplingData" in sql:
+            # 中尺度耦合数据（dbo.EnvironmentData）：只有勾了耦合才查
+            return [] if meso_rows is None else meso_rows
         if "dbo.Case_EnvironmentDatas" in sql:
             if env_rows is not None:
                 return env_rows
@@ -279,7 +290,7 @@ def plan_for(**kwargs) -> mw.ImportResult:
     row_kwargs = {key: kwargs.pop(key) for key in
                   ("env_rows", "mapping_rows", "element_rows", "existing_rows", "site_rows",
                    "case_rows", "clim_rows", "params", "taken_rows",
-                   "config_rows") if key in kwargs}
+                   "config_rows", "meso_rows") if key in kwargs}
     target = cf.CfdSpec(**kwargs)
     with offline(**row_kwargs):
         return cf.build_plan(target, COPY_DB)
@@ -1840,6 +1851,135 @@ class TestBuiltFreshGoldenKeys(unittest.TestCase):
         self.assertEqual(res.data["plan"]["expected_pairs"]["DAS_Stability"], "7")
         self.assertEqual(res.data["plan"]["expected_pairs"]["DAS_InitialResolution_Horizontal"],
                          "33")
+
+
+class TestMesoMicroCoupling(unittest.TestCase):
+    """中微尺度耦合按 MUP 创建路径派生（CreateCfds IL 113–204；默认不写，保持库默认值）。"""
+
+    def test_not_requested_writes_nothing(self):
+        res = plan_for(site="test", directions=[22])
+        self.assertTrue(res.ok, res.message)
+        pairs = res.data["plan"]["expected_pairs"]
+        self.assertEqual(pairs["DAS_MesoMicroCouplingMode"], "None")   # 金样常量
+        self.assertEqual(pairs["DAS_WRFResolution_MMC"], "0")          # dbo.Parameters 默认
+        self.assertFalse(any("中微尺度耦合" in n for n in res.data["plan"]["notes"]))
+
+    def test_default_path_does_not_query_meso_rows(self):
+        seen = []
+        base = db_rows()
+
+        def inner(db, sql, **_kw):
+            seen.append(sql)
+            return base(db, sql, **_kw)
+
+        with offline(), unittest.mock.patch.object(mw, "_query_rows", side_effect=inner):
+            res = cf.build_plan(cf.CfdSpec(site="test", directions=[22]), COPY_DB)
+        self.assertTrue(res.ok, res.message)
+        self.assertFalse([s for s in seen if "MesoMicro" in s],
+                         "没勾耦合不该查中尺度数据（不制造无谓的库读）")
+
+    def test_in_the_domain_derives_mode_and_wrf_resolution(self):
+        res = plan_for(site="test", directions=[22], meso_rows=[meso_row(3000.0, "1|2")],
+                       overrides={"DAS_MesoMicroCouplingMode": "InTheDomain"})
+        self.assertTrue(res.ok, res.message)
+        pairs = res.data["plan"]["expected_pairs"]
+        self.assertEqual(pairs["DAS_MesoMicroCouplingMode"], "InTheDomain")
+        self.assertEqual(pairs["DAS_WRFResolution_MMC"], "3000")
+        self.assertIn("中微尺度耦合已启用", " ".join(res.data["plan"]["notes"]))
+
+    def test_alias_forms_are_normalised(self):
+        res = plan_for(site="test", directions=[22], meso_rows=[meso_row(900, "1|2")],
+                       overrides={"DAS_MesoMicroCouplingMode": "on"})
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["expected_pairs"]["DAS_MesoMicroCouplingMode"],
+                         "InTheDomain")
+
+    def test_stability_the_meso_data_cannot_supply_falls_back_to_none(self):
+        # 稳定度 2 要求类集合含 1（IL b__2）；只有 0|2 时 MUP 写回 None 且不写分辨率
+        res = plan_for(site="test", directions=[22], meso_rows=[meso_row(3000, "0|2")],
+                       overrides={"DAS_MesoMicroCouplingMode": "InTheDomain"})
+        self.assertTrue(res.ok, res.message)
+        pairs = res.data["plan"]["expected_pairs"]
+        self.assertEqual(pairs["DAS_MesoMicroCouplingMode"], "None")
+        self.assertEqual(pairs["DAS_WRFResolution_MMC"], "0")
+        self.assertIn("退回不耦合", " ".join(res.data["plan"]["notes"]))
+
+    def test_in_the_domain_without_site_meso_data_is_refused(self):
+        # MUP 在同样情形会 First() 空集合抛异常：这里 fail-closed，不写半吊子的耦合快照
+        res = plan_for(site="test", directions=[22], meso_rows=[],
+                       overrides={"DAS_MesoMicroCouplingMode": "InTheDomain"})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        self.assertIn("中尺度数据", res.message)
+
+    def test_unknown_mode_text_is_refused(self):
+        res = plan_for(site="test", directions=[22],
+                       overrides={"DAS_MesoMicroCouplingMode": "Banana"})
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        self.assertIn("不认识", res.message)
+
+    def test_inlet_boundary_is_written_verbatim_without_derivation(self):
+        res = plan_for(site="test", directions=[22], meso_rows=[meso_row(3000, "1|2")],
+                       overrides={"DAS_MesoMicroCouplingMode": "InletBoundary"})
+        self.assertTrue(res.ok, res.message)
+        pairs = res.data["plan"]["expected_pairs"]
+        self.assertEqual(pairs["DAS_MesoMicroCouplingMode"], "InletBoundary")
+        self.assertEqual(pairs["DAS_WRFResolution_MMC"], "0")
+        self.assertIn("CFD 编辑器", " ".join(res.data["plan"]["notes"]))
+
+    def test_explicit_wrf_resolution_beats_the_derived_value(self):
+        res = plan_for(site="test", directions=[22], meso_rows=[meso_row(3000, "1|2")],
+                       overrides={"DAS_MesoMicroCouplingMode": "InTheDomain",
+                                  "DAS_WRFResolution_MMC": "500"})
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["expected_pairs"]["DAS_WRFResolution_MMC"], "500")
+
+    def test_site_level_rows_are_used_when_the_case_link_is_absent(self):
+        base = db_rows()
+
+        def inner(db, sql, **_kw):
+            if "MTDSiteMesoMicroCouplingData" in sql:
+                # Case 挂载查不到，退回站点行
+                return [] if "Case_EnvironmentDatas" in sql else [meso_row(2500, "1|2")]
+            return base(db, sql, **_kw)
+
+        with offline(), unittest.mock.patch.object(mw, "_query_rows", side_effect=inner):
+            res = cf.build_plan(cf.CfdSpec(site="test", directions=[22], overrides={
+                "DAS_MesoMicroCouplingMode": "InTheDomain"}), COPY_DB)
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["expected_pairs"]["DAS_WRFResolution_MMC"], "2500")
+
+    def test_mode_aliases(self):
+        for text, want in (("on", "InTheDomain"), ("是", "InTheDomain"), ("1", "InTheDomain"),
+                           ("off", "None"), ("否", "None"), ("0", "None"),
+                           ("None", "None"), ("", "None")):
+            self.assertEqual(cf._normalize_meso_mode(text)[0], want, text)
+        self.assertIsNone(cf._normalize_meso_mode("nope")[0])
+
+    def test_stability_classes_parsing(self):
+        # 格式 = MTD.Data.Model.PersistableIntCollection：'|' 连接整数，空集合是空串
+        self.assertEqual(cf._parse_meso_stability_classes("1|2|3"), [1, 2, 3])
+        self.assertEqual(cf._parse_meso_stability_classes(""), [])
+        self.assertEqual(cf._parse_meso_stability_classes(None), [])
+        self.assertEqual(cf._parse_meso_stability_classes("NULL"), [])
+        self.assertIsNone(cf._parse_meso_stability_classes("1|x"))
+        self.assertIsNone(cf._parse_meso_stability_classes("1||2"))
+
+    def test_stability_coupling_rule_matches_the_mup_predicate(self):
+        # IL：sv<2 看类集合含 2；sv==2 看含 1；sv>2 看含 0（谓词是「无效」）
+        self.assertTrue(cf._meso_stability_is_coupled(2, [1, 2]))
+        self.assertFalse(cf._meso_stability_is_coupled(2, [0, 2]))
+        self.assertTrue(cf._meso_stability_is_coupled(1, [2]))
+        self.assertFalse(cf._meso_stability_is_coupled(0, [1]))
+        self.assertTrue(cf._meso_stability_is_coupled(3, [0]))
+        self.assertFalse(cf._meso_stability_is_coupled(3, [1, 2]))
+        self.assertFalse(cf._meso_stability_is_coupled(2, []))
+
+    def test_single_text_matches_the_mup_nine_digit_format(self):
+        self.assertEqual(cf._single_text(28.592052459716797), "28.5920525")
+        self.assertEqual(cf._single_text(3000.0), "3000")
+        self.assertEqual(cf._single_text(2500.0), "2500")
 
 
 class TestReadbackParsing(unittest.TestCase):

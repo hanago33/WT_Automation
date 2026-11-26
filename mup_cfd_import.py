@@ -40,10 +40,13 @@ H:\\Rea\\rea-main\\99_synthesis\\2026-11-04-mapping-cfd-datalayer-codex.md；金
 键集合 40+77、键序、两条流的类型完全相同；117 个键里只有 3 个值不同，且都可解释——
 初始分辨率 H/V（GUI 表单输入）与 `NSParameters_rlat`（= 站点中心纬度，由站点投影
 WKT 反算并按其 get_Rlat 的写法落文本，见 `_site_rlat_text`）。`--template-cfd` 只保留为
-显式迁移/对照用途。建对象之后 MUP 还按站点中尺度数据写 `MesoMicroCouplingMode`/
-`WRFResolution_MMC`（仅站点启用中尺度耦合时），本模块不复刻——需要时用
-`--set DAS_MesoMicroCouplingMode=… DAS_WRFResolution_MMC=…` 显式给值，
-取证见 docs/04-调研与对标/CFD对象自建_逆向取证与落地_20261127.md §2.3。
+显式迁移/对照用途。
+建对象之后 MUP 还会按站点中尺度数据写 `MesoMicroCouplingMode`/`WRFResolution_MMC`。
+本模块已复刻（`_apply_meso_micro_coupling`）：不勾耦合（默认 / `None`）就什么都不写，
+保持 `dbo.Parameters` 的值；给了 `InTheDomain`（表单「中微尺度耦合模式」或
+`--set DAS_MesoMicroCouplingMode=InTheDomain`）才按站点中尺度数据推导，站点没有数据时
+拒绝（MUP 在同样情形会抛异常），稳定度无效时按 MUP 退回 `None`。见
+docs/04-调研与对标/CFD对象自建_逆向取证与落地_20261127.md §2.3。
 
 风向候选不是独立表：来自气象对象风频矩阵
 `ClimatologyFrequenciesContainers.PersistedPercentagesOfWindFrequencyPerDirection`
@@ -679,8 +682,202 @@ def _mup_rlat_text(latitude_deg: float) -> str:
     """
     value = round(float(latitude_deg), 6)
     value = max(-85.0, min(-10.0, value)) if value < 0 else min(85.0, max(10.0, value))
-    single = struct.unpack("<f", struct.pack("<f", value))[0]
+    return _single_text(value)
+
+
+def _single_text(value: float) -> str:
+    """Single(float32) → 快照文本：MUP 落的是 9 位有效数字（金样 `28.5920525` 口径）。"""
+    single = struct.unpack("<f", struct.pack("<f", float(value)))[0]
     return "%.9g" % single
+
+
+# 中微尺度耦合：快照键 `DAS_MesoMicroCouplingMode` 的枚举文本（枚举类型
+# `DAS.CFD.Model.DASMesoMicroCouplingMode` = None / InTheDomain / InletBoundary）。
+# MUP 的 CFD **创建**路径（`MBACTSCFDCreatorViewModel::CreateCfds`，IL 113–204）只会写两种：
+#   勾选框关 → set_MesoMicroCouplingMode(0) = None（CopyTo 也按 bool 写 0/1，见下）；
+#   勾选框开 + 所选稳定度有效 → 保持 CopyTo 写的 1 = InTheDomain，并把站点中尺度数据第一行
+#   的 HorizontalResolutionInMeter 经 Convert::ToSingle 写进 `DAS_WRFResolution_MMC`；
+#   勾选框开 + 稳定度无效（RefreshMesoMicroStabilityValidity 的规则）→ 显式写回 None(0)，
+#   且不写 WRFResolution。
+# InletBoundary 只出现在 CFD 编辑器里，创建路径不产它。
+MESO_MODE_NONE = "None"
+MESO_MODE_IN_DOMAIN = "InTheDomain"
+MESO_MODE_INLET = "InletBoundary"
+# dbo.EnvironmentData 里中尺度耦合数据行的判别值（类型 MTDSiteMesoMicroCouplingData，IL：
+# MTDSiteEnvironmentDataConfiguration::get_MesoMicroCouplingData = EnvironmentDatas.OfType<>）
+MESO_DISCRIMINATOR = "MTDSiteMesoMicroCouplingData"
+
+_MESO_MODE_ALIASES = {
+    "": MESO_MODE_NONE, "none": MESO_MODE_NONE, "off": MESO_MODE_NONE, "0": MESO_MODE_NONE,
+    "false": MESO_MODE_NONE, "否": MESO_MODE_NONE, "不耦合": MESO_MODE_NONE, "关闭": MESO_MODE_NONE,
+    "inthedomain": MESO_MODE_IN_DOMAIN, "on": MESO_MODE_IN_DOMAIN, "1": MESO_MODE_IN_DOMAIN,
+    "true": MESO_MODE_IN_DOMAIN, "是": MESO_MODE_IN_DOMAIN, "耦合": MESO_MODE_IN_DOMAIN,
+    "开启": MESO_MODE_IN_DOMAIN,
+    "inletboundary": MESO_MODE_INLET, "2": MESO_MODE_INLET,
+}
+
+
+def _normalize_meso_mode(value: object) -> tuple[Optional[str], str]:
+    """耦合模式的表单/--set 写法 → 枚举文本；认不出时返回 (None, 原因)。"""
+    text = str(value if value is not None else "").strip()
+    mode = _MESO_MODE_ALIASES.get(text.lower())
+    if mode is None:
+        return None, ("中微尺度耦合模式 %r 不认识：可写 None（不耦合）或 InTheDomain（按站点"
+                      "中尺度数据耦合），也认 on/off/是/否/1/0；InletBoundary 仅 CFD 编辑器"
+                      "可用，要写请用 --set DAS_MesoMicroCouplingMode=InletBoundary" % text)
+    return mode, ""
+
+
+def _is_null_text(value: object) -> bool:
+    """sqlclient 通道把 NULL 读成字符串 'NULL'（与 _site_and_case 的投影列同一口径）。"""
+    return value is None or str(value).strip().upper() == "NULL"
+
+
+def _parse_meso_stability_classes(value: object) -> Optional[list[int]]:
+    """`StabilityClassesCollection_SerializedValue` → [int]。
+
+    格式来自 `MTD.Data.Model.PersistableIntCollection`：`get_SerializedValue` =
+    `string.Join("|", Data.Select(ToString))`（IL：ValueSeparator = "|"），空集合是空串。
+    解析不了返回 None（调用方 fail-closed），不猜。
+    """
+    if _is_null_text(value):
+        return []
+    raw = str(value).strip()
+    if not raw:
+        return []
+    out: list[int] = []
+    for chunk in raw.split("|"):
+        chunk = chunk.strip()
+        if not chunk:
+            return None
+        try:
+            out.append(int(chunk))
+        except ValueError:
+            return None
+    return out
+
+
+def _meso_stability_is_coupled(stability: int, classes: list[int]) -> bool:
+    """MUP 判定「该稳定度在为中尺度数据下可以耦合」。
+
+    IL（`MBACTSCFDCreatorViewModel+<>c__DisplayClass131_0::<RefreshMesoMicroStabilityValidity>
+    b__2`，谓词语义是**无效**）：
+      sv < 2  → 有效 ⇔ 类集合含 2
+      sv == 2 → 有效 ⇔ 类集合含 1
+      sv > 2  → 有效 ⇔ 类集合含 0
+    类集合为空 ⇒ 全无效（三档都不成立）。写反了会让 MUP 侧的计算设置与同条件 GUI 建出的不一致。
+    """
+    sv = int(stability)
+    have = set(int(c) for c in classes)
+    if sv < 2:
+        return 2 in have
+    if sv == 2:
+        return 1 in have
+    return 0 in have
+
+
+def _site_meso_data(db: str, site: dict, case_id: str) -> tuple[Optional[dict], str]:
+    """站点/案例可用的第一行中尺度耦合数据（MUP 就是 `case.EnvironmentDatas.OfType<…>().First()`）。
+
+    `MTDSiteEnvironmentDataConfiguration::get_MesoMicroCouplingData` = `OfType<
+    MTDSiteMesoMicroCouplingData>`（IL），数据落 `dbo.EnvironmentData`（Discriminator =
+    判别值，MesoMicro_* 列，Parent_Id = Sites.Id，经 Case_EnvironmentDatas 挂到 Case）。
+    先按 Case 挂载查，再退回站点行；MUP 的 `.First()` 没有 ORDER BY，这里同样 TOP 1 不排序
+    （多份中尺度数据时**取哪一份**是 UNKNOWN，靠库里插入顺序，与 MUP 同风险）。
+    """
+    lit = mw._sql_literal
+    # 稳定度类集合本身用 '|' 连接，而 _query_rows 按 '|' 切列（同 dbo.Parameters 的教训）：
+    # 必须走 hex 通道并断言 DATALENGTH，否则 "1|2" 会被读成两列、只解析出 1（2026-11-27 实测）。
+    classes_expr = ("CASE WHEN e.StabilityClassesCollection_SerializedValue IS NULL THEN -1 "
+                    "ELSE DATALENGTH(e.StabilityClassesCollection_SerializedValue) END, "
+                    "CONVERT(varchar(max), CONVERT(varbinary(max), "
+                    "e.StabilityClassesCollection_SerializedValue), 2)")
+    queries = (
+        ("Case 挂载",
+         "SELECT TOP 1 e.MesoMicro_HorizontalResInMeter, " + classes_expr
+         + " FROM dbo.Case_EnvironmentDatas ce "
+         "JOIN dbo.EnvironmentData e ON e.Id=ce.EnvironmentDataId WHERE ce.CaseId="
+         + lit(case_id) + " AND e.Discriminator='" + MESO_DISCRIMINATOR + "';"),
+        ("站点行",
+         "SELECT TOP 1 MesoMicro_HorizontalResInMeter, " + classes_expr
+         + " FROM dbo.EnvironmentData e WHERE e.Parent_Id=" + lit(site["id"])
+         + " AND e.Discriminator='" + MESO_DISCRIMINATOR + "';"),
+    )
+    for source, sql in queries:
+        try:
+            rows = mw._query_rows(db, sql)
+        except Exception as exc:  # 读失败不崩：转成 INPUT 里的可读原因（勾了耦合就必须读）
+            return None, "%s 查询失败: %s" % (source, exc)
+        if not rows:
+            continue
+        row = rows[0]
+        if len(row) < 3:
+            return None, "%s 行的中尺度数据缺列（%d 列）" % (source, len(row))
+        resolution, data_len, classes_hex = row[0], row[1], row[2]
+        if _is_null_text(resolution):
+            return None, "%s 的中尺度数据没有 MesoMicro_HorizontalResInMeter" % source
+        try:
+            resolution_value = float(str(resolution))
+        except (TypeError, ValueError):
+            return None, "%s 的水平分辨率不是数字: %r" % (source, resolution)
+        reason = mw.hex_length_reason(classes_hex, data_len, null_length=-1)
+        if reason:
+            return None, "%s 的稳定度类集合读取不完整: %s" % (source, reason)
+        classes_text: Optional[str] = None
+        if str(data_len).strip() != "-1":
+            try:
+                classes_text = bytes.fromhex(str(classes_hex).strip()).decode("utf-16-le")
+            except ValueError as exc:
+                return None, "%s 的稳定度类集合 hex 解码失败: %s" % (source, exc)
+        classes = _parse_meso_stability_classes(classes_text)
+        if classes is None:
+            return None, ("%s 的稳定度类集合解析不了（StabilityClassesCollection_SerializedValue="
+                          "%r）：MUP 的格式是 '|' 连接的整数" % (source, classes_text))
+        return ({"resolution_text": _single_text(resolution_value), "classes": classes,
+                 "source": source}, "")
+    return None, "Case 与站点都没有 Discriminator='%s' 的 EnvironmentData 行" % MESO_DISCRIMINATOR
+
+
+def _apply_meso_micro_coupling(db: str, site: dict, case_id: str, stability: int,
+                               overrides: dict, notes: list) -> Optional[str]:
+    """按 MUP 创建路径的语义收口中微尺度耦合（默认什么都不做：不勾就不写）。
+
+    入口只有一条：`overrides['DAS_MesoMicroCouplingMode']`（表单 `中微尺度耦合模式` 或
+    `--set`）。勾了耦合（InTheDomain）但站点没有中尺度数据时 MUP 会 `First()` 空集合抛异常，
+    这里同样拒绝写入；稳定度无效时按 MUP 写回 None 并记 note。
+    返回错误文本（None = 成功，overrides/notes 已按需改写）。
+    """
+    if "DAS_MesoMicroCouplingMode" not in overrides:
+        return None
+    mode, why = _normalize_meso_mode(overrides["DAS_MesoMicroCouplingMode"])
+    if mode is None:
+        return why
+    overrides["DAS_MesoMicroCouplingMode"] = mode
+    if mode == MESO_MODE_NONE:
+        return None
+    if mode == MESO_MODE_INLET:
+        notes.append("DAS_MesoMicroCouplingMode=InletBoundary 是 CFD 编辑器的模式，MUP 创建路径"
+                     "只写 None/InTheDomain：按显式给值照写，不按站点中尺度数据推导"
+                     "（分辨率沿用默认值，需要时 --set DAS_WRFResolution_MMC=…）")
+        return None
+    data, why = _site_meso_data(db, site, case_id)
+    if data is None:
+        return ("中微尺度耦合（InTheDomain）要求站点有中尺度数据，但没找到：%s。"
+                "MUP 勾选耦合时会对空集合 First() 直接抛异常，这里同样不写这种快照；"
+                "先导入/生成中尺度数据，或显式 --set DAS_MesoMicroCouplingMode=None"
+                "（或 =InletBoundary，自行负责分辨率）" % why)
+    if not _meso_stability_is_coupled(stability, data["classes"]):
+        overrides["DAS_MesoMicroCouplingMode"] = MESO_MODE_NONE
+        notes.append("稳定度 %s 在该站中尺度数据（稳定度类 %s）下 MUP 会退回不耦合（None）："
+                     "规则见 CreateCfds IL 113–160 / RefreshMesoMicroStabilityValidity"
+                     % (stability, "|".join(str(c) for c in data["classes"]) or "空"))
+        return None
+    if "DAS_WRFResolution_MMC" not in overrides:
+        overrides["DAS_WRFResolution_MMC"] = data["resolution_text"]
+    notes.append("中微尺度耦合已启用（InTheDomain）：DAS_WRFResolution_MMC=%s 取自%s的中尺度数据"
+                 "（水平分辨率，写法同 MUP CreateCfds → Convert::ToSingle）"
+                 % (data["resolution_text"], data["source"]))
+    return None
 
 
 def _site_rlat_text(site: dict) -> tuple[Optional[str], str]:
@@ -1420,6 +1617,11 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
 
     overrides = dict(spec.overrides or {})
     overrides["DAS_Stability"] = _fmt(int(stability))
+    # 中微尺度耦合：MUP 创建路径唯一会按站点数据推导的两个键（默认不写，保持 dbo.Parameters 值）
+    meso_error = _apply_meso_micro_coupling(
+        db, site, str(site.get("case_id") or ""), int(stability), overrides, notes)
+    if meso_error:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, meso_error)
     site_lat, site_lat_why = _site_rlat_text(site)
     if template_path:
         if site_lat is not None and "NSParameters_rlat" not in overrides:
@@ -1911,7 +2113,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force-all-iteration", dest="force_all_iteration", default=None,
                    choices=["true", "false"], help="强制全部迭代")
     p.add_argument("--meso-micro-coupling", dest="meso_micro_coupling", default=None,
-                   help="中微尺度耦合模式（金样默认 None=不勾）")
+                   help="中微尺度耦合：None（默认，不耦合）或 InTheDomain（按站点中尺度数据"
+                        "推导模式与分辨率）；也认 on/off/是/否/1/0")
     p.add_argument("--turbulence-model", dest="turbulence_model", default=None,
                    help="湍流模型（KL / KEPs）")
     p.add_argument("--set", dest="sets", action="append", default=[],

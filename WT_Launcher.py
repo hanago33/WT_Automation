@@ -7848,7 +7848,9 @@ class LauncherApp:
                "MUP 生产库实测只有 KL；留空=模板默认；KEPS 需工作簿 allow-unknown-enum",
                ["", "KL", "KEPS"])
         _field(cfd_tab, "cfdMesoMicroCoupling", "中微尺度耦合模式", "entry", "None",
-               "DAS_MesoMicroCouplingMode；MUP 默认 None=不勾")
+               "DAS_MesoMicroCouplingMode。None=不耦合（默认，保持库默认值）；InTheDomain="
+               "按站点中尺度数据自动定模式与 WRF 分辨率（站点没有中尺度数据会拒绝；"
+               "稳定度不适用时写者按 MUP 退回 None）；也认 是/否/on/off/1/0")
         _field(cfd_tab, "cfdSet", "额外 CFD 参数", "entry", "",
                "键=值，分号分隔（如 NSParameters_nfirst=10;DAS_NumberIterations=30）；"
                "键须在写者金样键集合里")

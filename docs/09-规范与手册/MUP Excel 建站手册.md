@@ -864,7 +864,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `stability` | int | | 0–9，越界只告警 |
 | `convergence-threshold` / `min-h-res` / `min-v-res` / `exp-coef-h` / `iterations` / `threads` / `convergence-monitoring` | str | | |
 | `auto-cvg` / `force-all-iteration` | enum(true/false) | | |
-| `meso-micro-coupling` | str | | |
+| `meso-micro-coupling` | str | | 中微尺度耦合：`None`（默认，不耦合；快照保持 `dbo.Parameters` 的值）或 `InTheDomain`（按站点中尺度数据自动定耦合模式，并把水平分辨率写进 `DAS_WRFResolution_MMC`）；也认 `on/off/是/否/1/0`。站点没有中尺度数据（`dbo.EnvironmentData` 里 `Discriminator='MTDSiteMesoMicroCouplingData'`）= 写者 `INPUT` 拒绝（MUP 在同样情形直接抛异常）；稳定度在该站数据里不可耦合时按 MUP 退回 `None` 并在 plan note 说明。`InletBoundary` 仅 CFD 编辑器可用，要写须用 `set` 显式给值 |
 | `turbulence-model` | str | | `KL` / `KEPS`（大小写不敏感，写库前统一规范化为 `KL`/`KEPS`）；集合外值默认**写者 `INPUT` 拒绝**（Excel 侧静态校验只**告警**，真正拦它的是写者）。要写集合外值须同行 `allow-unknown-enum=true` |
 | `set` | str | | `k=v` 对，分号分隔；键必须以 `DAS_` 或 `NSParameters_` 开头，如 `NSParameters_nfirst=10;DAS_NumberIterations=30`（前缀不合规 = 写者 `INPUT` 拒绝）。**键还必须在金样快照键集合内**（40 个 `DAS_` + 77 个 `NSParameters_`），集合外的键写进 blob 后 MUP 未必读取 → 默认 `INPUT` 拒绝 |
 | `allow-unknown-params` | bool | | 允许 `set` 写集合外的参数键（MUP 未必读取；默认 false = fail-closed）。确认新版本新增键且要试写时才开 |
