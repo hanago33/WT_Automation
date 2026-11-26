@@ -58,6 +58,7 @@ P1（2026-11-06，item6 审查后追加）
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -90,6 +91,9 @@ __all__ = [
     "ExistingReferencePlan",
     "dense_duplicates",
     "load_curve_sources",
+    "_WTG_CACHE",
+    "_WTG_CACHE_MAX_ENTRIES",
+    "_clear_wtg_cache",
     "parse_wtg",
     "derive_design",
     "description_prefix",
@@ -612,6 +616,15 @@ def _density_conflict_result(duplicates: list[tuple[float, int]],
         data={"duplicates": [{"air_density": rho, "count": n} for rho, n in duplicates]})
 
 
+_WTG_CACHE_MAX_ENTRIES = 16
+_WTG_CACHE: dict[tuple[str, int, int], ImportResult] = {}
+
+
+def _clear_wtg_cache() -> None:
+    """清空进程内 .wtg 解析缓存（供测试与特定生命周期清理）。"""
+    _WTG_CACHE.clear()
+
+
 def parse_wtg(path: Path) -> ImportResult:
     """解析 Windographer .wtg：根属性 + 每张 PerformanceTable 的 DataPoint。
 
@@ -627,6 +640,16 @@ def parse_wtg(path: Path) -> ImportResult:
     path = Path(path)
     if not path.is_file():
         return ImportResult(False, ImportCode.INPUT, f".wtg 文件不存在: {path}")
+
+    cache_key: Optional[tuple[str, int, int]] = None
+    try:
+        st = path.stat()
+        cache_key = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None and cache_key in _WTG_CACHE:
+        return copy.deepcopy(_WTG_CACHE[cache_key])
     try:
         root = ET.parse(str(path)).getroot()
     except ET.ParseError as exc:
@@ -700,7 +723,7 @@ def parse_wtg(path: Path) -> ImportResult:
     # 单表形状：第一套即全部（老调用方读 points / air_density）。
     first = wtg.curves[0]
     wtg.air_density, wtg.points = first.air_density, first.points
-    return ImportResult(True, ImportCode.OK, ".wtg 解析完成",
+    res = ImportResult(True, ImportCode.OK, ".wtg 解析完成",
                         data={"wtg_meta": wtg.to_meta(),
                               "points": [{"wind_speed": p.wind_speed, "power_kw": p.power_kw,
                                           "thrust_ct": p.thrust_ct} for p in wtg.points],
@@ -710,6 +733,12 @@ def parse_wtg(path: Path) -> ImportResult:
                                                       "thrust_ct": p.thrust_ct}
                                                      for p in c.points]}
                                          for c in wtg.curves]})
+    if cache_key is not None and res.ok and res.code == ImportCode.OK:
+        if cache_key not in _WTG_CACHE and len(_WTG_CACHE) >= _WTG_CACHE_MAX_ENTRIES:
+            oldest = next(iter(_WTG_CACHE))
+            del _WTG_CACHE[oldest]
+        _WTG_CACHE[cache_key] = copy.deepcopy(res)
+    return res
 
 
 def derive_design(points: list[CurvePoint]) -> DerivedDesign:
