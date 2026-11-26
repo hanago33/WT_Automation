@@ -76,6 +76,16 @@ def _quote(value: str) -> str:
     return str(value).replace("'", "''")
 
 
+def _parse_rows(text: str) -> list[list[str]]:
+    """读通道行切分（sqlcmd 无表头、| 分隔；空行丢弃、单元格去空白）。"""
+    rows: list[list[str]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        rows.append([part.strip() for part in line.split("|")])
+    return rows
+
+
 def _query(sql: str, database: str | None = None) -> list[list[str]]:
     db = database if database is not None else _default_db_name()
     # 底层执行统一走 mup_sql.run_sql（P1-8 唯一 owner）：后端选择/argv/凭据全部
@@ -89,13 +99,29 @@ def _query(sql: str, database: str | None = None) -> list[list[str]]:
     if not ok:
         raise ContextDBError(f"sqlcmd failed: {err or out}")
     # 解码语义已随执行上收 mup_sql（UTF-8 优先、GB18030 回退），此处只做行切分。
-    text = out
-    rows: list[list[str]] = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        rows.append([part.strip() for part in line.split("|")])
-    return rows
+    return _parse_rows(out)
+
+
+def _query_many(statements: list[str], database: str | None = None) -> list[list[list[str]]]:
+    """批量只读查询：一次子进程跑完多条，返回逐条行表（顺序与入参一致）。
+
+    与 `_query` 同一契约（同一解码、同一行切分、同一 20s 超时），只是把多条
+    SELECT 合并到一次 sqlcmd 启动。任一条失败整批抛 ContextDBError——调用方回退
+    逐条执行，绝不把「没跑到」当成空结果（空结果在探针里是「对象不存在」）。
+    """
+    if not statements:
+        return []
+    db = database if database is not None else _default_db_name()
+    try:
+        ok, outs, err = mup_sql.run_sql_many(
+            db, ["SET NOCOUNT ON; " + str(sql) for sql in statements], timeout=20)
+    except RuntimeError as exc:
+        raise ContextDBError(
+            f"SQL 配置/凭据错误（MUP_SQL_PASSWORD_FILE 或 MUP_SQLCMD 配置非法）: {exc}"
+        ) from exc
+    if not ok:
+        raise ContextDBError(f"sqlcmd failed: {err or '批量查询未完成'}")
+    return [_parse_rows(out) for out in outs]
 
 
 def _float(value: str | None) -> float | None:
