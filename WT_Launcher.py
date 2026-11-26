@@ -328,6 +328,18 @@ def load_flow_runtime_config(flow_definition_path=None):
     }
 
 
+def _mup_install_dir_for_tools():
+    """解析 MUP 安装目录，返回 (目录, 来源)；供气象等写者的 C# 宿主转发。
+
+    安装目录是单机事实（生产机 H:、内网机 C: 都实测过），唯一探测口径在
+    mup_assets：项目设置 GM_EXE 先作为 hint，再走 MUP_INSTALL_DIR → 注册表 →
+    盘符候选。各处入口只调这里，不自己拼盘符。
+    """
+    from mup_assets import configure_mup_install_dir, detect_install_dir
+    configure_mup_install_dir(load_flow_runtime_config().get("gmExe", ""))
+    return detect_install_dir()
+
+
 def _normalize_flow_payload(payload):
     payload = payload if isinstance(payload, dict) else {}
     runtime_config = payload.get("runtimeConfig", {})
@@ -13361,12 +13373,14 @@ class LauncherApp:
 
         def _worker():
             results = []
+            # 同一台机器的安装目录解析一次即可：直接录入与全链构建用同一个口径。
+            mup_dir, _mup_dir_source = _mup_install_dir_for_tools()
             for spec, files, tim_from in jobs:
                 out_dir = os.path.join(work_dir, "04-WT输出", "weather_import", spec.name)
                 try:
                     res = mup_weather_import.run(
                         spec, files, db, apply=True, out_dir=out_dir,
-                        vault_root=vault_root,
+                        vault_root=vault_root, mup_dir=mup_dir or None,
                         tim_from=tim_from, source_db=_weather_source_db())
                 except Exception as exc:  # noqa: BLE001
                     results.append((spec.name, False, "异常：{}".format(exc)))
@@ -14800,6 +14814,17 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     log("[FAIL] 副本 vault 目录不可用：{}（{}）".format(vault_root, exc), "error")
                     self._excel_chain_last_report = {}
                     return 2, str(manifest)
+        # 气象 TI/TISD 的 C# 宿主从 MUP 安装目录加载 Climatology 程序集。安装目录是
+        # 单机事实（生产机 H:、内网机 C: 都实测过），不能由写者层硬编码盘符：这里按
+        # 项目设置 GM_EXE + mup_assets 的唯一探测口径解析后显式转发给链。
+        mup_dir, mup_dir_source = _mup_install_dir_for_tools()
+        if mup_dir:
+            log("[INFO] MUP 安装目录：{}（来源 {}）".format(mup_dir, mup_dir_source),
+                "system")
+        else:
+            log("[WARN] 未探测到 MUP 安装目录：气象页含 TI/TISD 时 C# 宿主会缺程序集。"
+                "可在项目设置填 MUP 安装目录/GM_EXE，或设置环境变量 MUP_INSTALL_DIR",
+                "warning")
         with self._prod_db_env_scope(params["db"], allow_prod) as prod_scope:
             if prod_scope:
                 log("[INFO] 目标库 {} 由连接配置声明为主库；本次运行临时并入 "
@@ -14809,6 +14834,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 report = mup_excel_build.run_chain(
                     xlsx, params["db"], bool(params.get("apply")), out_dir,
                     vault_root=vault_root or None, allow_prod=allow_prod,
+                    mup_dir=mup_dir or None,
                     vault_preflight=bool(params.get("vault_preflight")),
                     vault_on_existing=str(
                         params.get("vault_on_existing") or "fail"),

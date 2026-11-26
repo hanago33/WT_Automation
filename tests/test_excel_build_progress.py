@@ -234,5 +234,37 @@ class TestCallbackFailuresAreSwallowed(unittest.TestCase):
         self.assertEqual(report["steps"][0]["status"], "ok")
 
 
+class MupDirAuditEntryTest(unittest.TestCase):
+    """气象步回执里的 mup_dir 必须进 manifest 的调用条目（换机排障用）。"""
+
+    def test_weather_call_records_resolved_mup_dir(self):
+        weather_row = ["气象A", None, "C1831", None, None, None, 50.0, 45.0,
+                       120.0, 0.0, "private", None, None, None, None, None,
+                       None, None, None, None, None]
+
+        def runner(script, command, work_dir):
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (work_dir / "rollback.sql").write_text(
+                "SET NOCOUNT ON;\nDELETE x;\n", encoding="utf-8")
+            data = {}
+            if "weather" in script:
+                data = {"mup_dir": r"C:\Program Files\MUP",
+                        "mup_dir_source": "candidate"}
+            return {"exit_code": 0, "ok": True, "message": "（桩）",
+                    "code": "ok", "issues": [], "data": data}
+
+        path = _write_book({"project": [SAMPLE_PROJECT], "weather": [weather_row]})
+        report = eb.run_chain(
+            path, "MUPLocalDb_x_verify", apply=True,
+            out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
+            runner=runner, sql_runner=_ok_sql)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        weather = next(step for step in report["steps"] if step["sheet"] == "weather")
+        entry = weather["calls"][0]
+        self.assertEqual(entry["mup_dir"], r"C:\Program Files\MUP")
+        self.assertEqual(entry["mup_dir_source"], "candidate")
+        json.dumps(entry)
+
+
 if __name__ == "__main__":
     unittest.main()

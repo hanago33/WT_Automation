@@ -9,7 +9,8 @@
   1. 环境变量 MUP_INSTALL_DIR
   2. configure_mup_install_dir() 传入的 GM_EXE / 安装目录提示
   3. 注册表卸载信息（DisplayName 含 Meteodyn）
-  4. 默认官方安装路径
+  4. 默认官方安装路径及其盘符候选（本地生产机装 H:、内网机装 C:，
+     同一相对路径只换盘符逐一验证存在）
 
 本模块提供：
 - list_correspondance_files()：扫描目录，返回 文件名 → 内容摘要
@@ -29,6 +30,10 @@ import mup_paths
 
 # 默认官方安装位置（探测兜底）
 MUP_DEFAULT_DIR = r"C:\Program Files\Meteodyn\MeteodynUniverse"
+
+# 同机部署可能换盘符：本地生产机装 H:（旧硬编码来源），内网机装 C:。
+# 只换盘符保留相对路径，逐个验证目录真实存在；找不到仍返回空让调用方 fail-closed。
+_MUP_DRIVES = ("C:", "H:", "D:", "E:")
 
 # 探测提示：可由执行器/总控台在运行前传入 GM_EXE 等路径
 _exe_hint = os.environ.get("MUP_INSTALL_DIR") or None
@@ -124,10 +129,24 @@ def _install_dir_from_registry():
     return None
 
 
+def _candidate_install_dirs():
+    """默认安装路径的盘符候选（去重、保序；首个为 MUP_DEFAULT_DIR 本身）。"""
+    _drive, sep, rest = MUP_DEFAULT_DIR.partition(":")
+    if not sep:
+        return [MUP_DEFAULT_DIR]
+    dirs = []
+    for drive in _MUP_DRIVES:
+        cand = drive + rest          # drive 自带冒号（"C:"），rest 以 "\\" 开头
+        if cand not in dirs:
+            dirs.append(cand)
+    return dirs
+
+
 def _detect_install_dir():
     """按优先级探测安装目录，返回 (目录, 来源)。
 
-    顺序：环境变量/configure hint 直达目录 → GM_EXE 推断 → 注册表 → 默认路径。
+    顺序：环境变量/configure hint 直达目录 → GM_EXE 推断 → 注册表 → 默认路径
+    及盘符候选（来源 ``default`` / ``candidate``）。
     """
     d = _install_dir_from_exe_hint()
     if d:
@@ -135,15 +154,25 @@ def _detect_install_dir():
     d = _install_dir_from_registry()
     if d:
         return d, "registry"
-    if _looks_like_mup_install_dir(MUP_DEFAULT_DIR):
-        return MUP_DEFAULT_DIR, "default"
+    for cand in _candidate_install_dirs():
+        if _looks_like_mup_install_dir(cand):
+            return cand, "default" if cand == MUP_DEFAULT_DIR else "candidate"
     return None, None
+
+
+def detect_install_dir():
+    """返回 (安装目录, 探测来源)；不可用返回 ("", "")。
+
+    其它模块（如气象写者的 C# 宿主）需要把「为什么选了这个目录」带进回执时用它，
+    不必再自己拼一套探测顺序。
+    """
+    d, source = _detect_install_dir()
+    return d or "", source or ""
 
 
 def install_dir():
     """返回探测到的 MUP 安装目录；不可用返回空串。"""
-    d, _ = _detect_install_dir()
-    return d or ""
+    return detect_install_dir()[0]
 
 
 def correspondance_dir():

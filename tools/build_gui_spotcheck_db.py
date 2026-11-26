@@ -132,7 +132,7 @@ def build() -> None:
                     height=200.0, extra_heights=[137.0]),
         mw.SourceFiles(ti=ti, tisd=tisd),
         COPY_DB, apply=True, out_dir=temp_dir / "out_ti",
-        vault_root=None, mup_dir=mw.MUP_DIR_DEFAULT,
+        vault_root=None, mup_dir=mw.resolve_mup_dir()[0] or None,
         ti_height=200.0, tisd_height=137.0,
     )
     if not res.ok:

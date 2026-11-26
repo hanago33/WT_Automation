@@ -222,5 +222,50 @@ class ExcelChainWorkerOverrideForwardingTest(unittest.TestCase):
         self.assertNotIn("roughness_selections", captured["overrides"])
 
 
+class ExcelChainWorkerMupDirForwardingTest(unittest.TestCase):
+    """MUP 安装目录必须由 worker 解析后转发给链（内网 2026-11-26）。
+
+    气象 TI/TISD 的 C# 宿主从 MUP 安装目录加载程序集；内网装在 C:、生产机装 H:。
+    worker 的职责：按项目设置 GM_EXE + mup_assets 唯一探测口径解析，日志留痕，
+    再显式传给 run_chain（写者层不再硬编码盘符）。
+    """
+
+    def test_resolved_mup_dir_is_forwarded_and_logged(self):
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app._excel_chain_last_report = {}
+        logs = []
+        captured = {}
+
+        def fake(xlsx, db, apply, out_dir, **kwargs):
+            captured.update(kwargs)
+            return {"ok": True, "steps": [], "warnings": [], "rollback_summary": None}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx = Path(tmp) / "book.xlsx"
+            xlsx.write_bytes(b"")
+            params = {
+                "xlsx": str(xlsx),
+                "db": "MUPLocalDb_demo_verify",
+                "apply": False,
+                "out_dir": str(Path(tmp) / "out"),
+                "vault_root": "",
+                "allow_prod": False,
+                "vault_preflight": False,
+                "vault_on_existing": "fail",
+                "turbine_on_existing": "fail",
+            }
+            with patch.object(mup_excel_build, "run_chain", fake), \
+                 patch("mup_assets.configure_mup_install_dir") as configure, \
+                 patch("mup_assets.detect_install_dir",
+                       return_value=(r"C:\Program Files\MUP", "candidate")):
+                code, _manifest = app._excel_chain_worker(
+                    params, lambda message, tag="info": logs.append(str(message)))
+        self.assertEqual(code, 0)
+        self.assertTrue(configure.called)
+        self.assertEqual(captured.get("mup_dir"), r"C:\Program Files\MUP")
+        self.assertTrue(any("MUP 安装目录" in line and r"C:\Program Files\MUP" in line
+                            for line in logs), logs)
+
+
 if __name__ == "__main__":
     unittest.main()

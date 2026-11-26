@@ -6199,6 +6199,11 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     entry = {"argv": argv_full, "exit_code": result["exit_code"],
                              "ok": result["ok"], "message": result["message"],
                              "code": result["code"]}
+                    if result_data.get("mup_dir"):
+                        # 气象步的 C# 宿主目录是换机排障的关键事实（内网 C:/生产 H:），
+                        # 写者回执里带了就原样留进 manifest，不依赖控制台回忆。
+                        entry["mup_dir"] = result_data["mup_dir"]
+                        entry["mup_dir_source"] = result_data.get("mup_dir_source")
                     if result.get("issues"):
                         entry["issues"] = result["issues"]
                     if not result["ok"] and str(result.get("stderr") or "").strip():
@@ -6931,7 +6936,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--allow-production-vault-readonly", action="store_true",
                         help="export_result 专用：显式允许 --vault-root 指向生产 vault"
                              "（导出只读；缺省 fail-closed 拒跑本步，防副本场景读错源）")
-    parser.add_argument("--mup-dir", help="MUP 安装目录（weather 的 C# 宿主定位）")
+    parser.add_argument("--mup-dir",
+                        help="MUP 安装目录（weather 的 C# 宿主定位）；缺省由总控台"
+                             "自动探测并转发，单独跑 CLI 时写者按 mup_assets 探测"
+                             "（MUP_INSTALL_DIR → 项目设置 GM_EXE → 注册表 → 盘符候选）")
     parser.add_argument("--assume-curtailment-enabled", action="store_true",
                         help="显式声明 curtailment 指向的综合已在库内且 GUI 已勾选"
                              "「计算限功率」（Global_ComputeCurtailment=1）：允许工作簿"

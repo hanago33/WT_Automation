@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from mup_freq_offline import FreqOfflineError, compute_frequency, serialize_offline_frequency
+import mup_assets
 import mup_file_journal
 import mup_sql
 import mup_text_decode as mtd
@@ -74,12 +75,38 @@ __all__ = [
     "compute_matrices_multi",
     "extract_wind_series",
     "heights_from_config_xml",
+    "resolve_mup_dir",
     "run",
     "main",
 ]
 
-MUP_DIR_DEFAULT = r"H:\Program Files\Meteodyn\MeteodynUniverse"
 SQLCMD_DEFAULT = mup_sql.DEFAULT_SQLCMD
+
+
+def resolve_mup_dir(value: Optional[str] = None) -> tuple[str, str]:
+    """解析 C# 宿主加载程序集的 MUP 安装目录，返回 ``(目录, 来源)``。
+
+    顺序：显式值（--mup-dir / 编排器转发）→ mup_assets 的唯一探测口径
+    （MUP_INSTALL_DIR 环境变量 → 项目设置 GM_EXE → 注册表 → C:/H:/D:/E:
+    盘符候选）。显式值只判存在性、不做改写，也不静默换成探测结果：给错了
+    应当报错让用户看见。来源取值 ``explicit`` 或 mup_assets 的探测来源；
+    都找不到时返回 ``("", "")``，调用方 fail-closed。
+    """
+    if value and str(value).strip():
+        return str(value).strip(), "explicit"
+    return mup_assets.detect_install_dir()
+
+
+def _mup_dir_problem(requested: str, resolved: str) -> str:
+    """C# 宿主找不到安装目录时的 fail-closed 说明（点名两条修复路径）。"""
+    if resolved or requested:
+        detail = "指定的 MUP 安装目录不存在: %s" % (resolved or requested)
+    else:
+        detail = "自动探测未找到 MUP 安装目录"
+    return ("TI/TISD 矩阵计算需要 MUP 安装目录（C# 宿主加载其中的 "
+            "MTD.Climatology.Services 程序集）。%s；请用 --mup-dir 指定"
+            "（目录含 MUPSmartClient.exe），或设置环境变量 MUP_INSTALL_DIR / "
+            "总控台项目设置的 MUP 安装目录" % detail)
 
 
 def is_prod_db(db: str) -> bool:
@@ -724,11 +751,23 @@ def _parse_kv(path: Path) -> dict[str, str]:
 
 
 def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
-                     mup_dir: str = MUP_DIR_DEFAULT, timeout: int = 600) -> ImportResult:
+                     mup_dir: Optional[str] = None, timeout: int = 600) -> ImportResult:
     """产出三块矩阵字节（风频走 Python 离线计算 + 序列化，TI/TISD 走 C# 宿主）。单高度旧路径。"""
     issues = spec.validate() + files.validate()
     if issues:
         return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
+
+    # C# 宿主加载 MUP 的 Climatology 程序集：目录必须先定下来（找不到即 fail-closed，
+    # 不把空路径传给 PowerShell —— 那会报「找不到程序集」这种二级现象）。
+    has_csharp_work = bool(files.ti or files.tisd)
+    resolved_mup_dir, mup_dir_source = ("", "")
+    if has_csharp_work:
+        resolved_mup_dir, mup_dir_source = resolve_mup_dir(mup_dir)
+        if not resolved_mup_dir or not os.path.isdir(resolved_mup_dir):
+            return ImportResult(False, ImportCode.COMPUTE,
+                                _mup_dir_problem(mup_dir or "", resolved_mup_dir),
+                                data={"mup_dir": resolved_mup_dir,
+                                      "mup_dir_source": mup_dir_source})
 
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir = work_dir / "artifacts"
@@ -777,14 +816,13 @@ def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
         blobs.warnings.append("freq: unavailable")
 
     # 2. C# 宿主（仅处理 TI / TISD）
-    has_csharp_work = bool(files.ti or files.tisd)
     if has_csharp_work:
         ps1 = work_dir / "mup_weather_compute.ps1"
         ps1.write_text(PS_SCRIPT, encoding="utf-8")
 
         env = os.environ.copy()
         env.update({
-            "MUP_DIR": mup_dir,
+            "MUP_DIR": resolved_mup_dir,
             "WORK_DIR": str(work_dir),
             "OUT_DIR": str(out_dir),
             "MAST_NAME": spec.name,
@@ -833,11 +871,15 @@ def compute_matrices(spec: MastSpec, files: SourceFiles, work_dir: Path,
     data = blobs.to_meta()
     data["artifacts"] = str(out_dir)
     data["kv"] = {k: v for k, v in kv.items() if k.endswith("_STATUS") or k == "TIM_COUNT"}
+    if has_csharp_work:
+        # 留审计面：本次 C# 宿主实际用的安装目录及来源（内网 C:/生产 H: 换机排查用）
+        data["mup_dir"] = resolved_mup_dir
+        data["mup_dir_source"] = mup_dir_source
     return ImportResult(True, ImportCode.OK, "矩阵计算完成", data=data)
 
 
 def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFiles],
-                           work_dir: Path, mup_dir: str = MUP_DIR_DEFAULT,
+                           work_dir: Path, mup_dir: Optional[str] = None,
                            timeout: int = 600) -> ImportResult:
     """多高度宿主：离线风频逐高度计算与序列化，TI/TISD 走 C# 宿主（G2+G3）。"""
     heights = list(files_by_height.keys())
@@ -846,6 +888,17 @@ def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFi
         issues += files_by_height[h].validate()
     if issues:
         return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
+
+    # 同 compute_matrices：C# 宿主目录先定，找不到即 fail-closed。
+    has_csharp_work = any(bool(f.ti or f.tisd) for f in files_by_height.values())
+    resolved_mup_dir, mup_dir_source = ("", "")
+    if has_csharp_work:
+        resolved_mup_dir, mup_dir_source = resolve_mup_dir(mup_dir)
+        if not resolved_mup_dir or not os.path.isdir(resolved_mup_dir):
+            return ImportResult(False, ImportCode.COMPUTE,
+                                _mup_dir_problem(mup_dir or "", resolved_mup_dir),
+                                data={"mup_dir": resolved_mup_dir,
+                                      "mup_dir_source": mup_dir_source})
 
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir = work_dir / "artifacts"
@@ -907,14 +960,13 @@ def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFi
         blobs_by_height[h] = blobs
 
     # 2. C# 宿主（仅处理 TI / TISD）
-    has_csharp_work = any(bool(f.ti or f.tisd) for f in files_by_height.values())
     if has_csharp_work:
         ps1 = work_dir / "mup_weather_compute_multi.ps1"
         ps1.write_text(PS_SCRIPT_MULTI, encoding="utf-8")
 
         env = os.environ.copy()
         env.update({
-            "MUP_DIR": mup_dir,
+            "MUP_DIR": resolved_mup_dir,
             "WORK_DIR": str(work_dir),
             "OUT_DIR": str(out_dir),
             "MAST_NAME": spec.name,
@@ -977,6 +1029,9 @@ def compute_matrices_multi(spec: MastSpec, files_by_height: dict[float, SourceFi
     data["kv"] = {k: v for k, v in kv.items()
                   if "_STATUS" in k or k.startswith("TIM_COUNT")}
     data["warnings"] = warnings
+    if has_csharp_work:
+        data["mup_dir"] = resolved_mup_dir
+        data["mup_dir_source"] = mup_dir_source
     return ImportResult(True, ImportCode.OK, "矩阵计算完成（%d 个高度）" % len(heights), data=data)
 
 
@@ -1849,7 +1904,7 @@ def heights_from_config_xml(config_xml) -> list[float]:
 
 def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                allow_prod: bool, out_dir: Optional[Path], vault_root: Optional[Path],
-               mup_dir: str, require_freq: bool, mast_txt: Optional[str],
+               mup_dir: Optional[str], require_freq: bool, mast_txt: Optional[str],
                config_xml: Optional[str], missing: str,
                ti_height: Optional[float], tisd_height: Optional[float],
                heights: list[float], encoding: Optional[str] = None,
@@ -1968,6 +2023,8 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
                 "plan": plan.to_dict(), "self_check": check.data, "out_dir": str(work),
                 "warnings": computed.data.get("warnings") or [],
                 "mast_txt_conversion": conversion_report,
+                "mup_dir": computed.data.get("mup_dir"),
+                "mup_dir_source": computed.data.get("mup_dir_source"),
             })
 
         prod_root = _prod_vault_root()
@@ -1995,6 +2052,8 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
             "journal_path": _journal_path_text(file_journal),
             "mast_txt_conversion": conversion_report,
             "warnings": computed.data.get("warnings") or [],
+            "mup_dir": computed.data.get("mup_dir"),
+            "mup_dir_source": computed.data.get("mup_dir_source"),
         })
     finally:
         if tmp_root is not None:
@@ -2003,7 +2062,7 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
 
 def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         allow_prod: bool = False, out_dir: Optional[Path] = None,
-        vault_root: Optional[Path] = None, mup_dir: str = MUP_DIR_DEFAULT,
+        vault_root: Optional[Path] = None, mup_dir: Optional[str] = None,
         require_freq: bool = False, tim_from: Optional[str] = None,
         source_db: str = "MUPLocalDb", mast_txt: Optional[str] = None,
         config_xml: Optional[str] = None, missing: str = "fail",
@@ -2121,6 +2180,8 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         return ImportResult(True, ImportCode.OK, "dry-run 完成（未写库）", data={
             "plan": plan.to_dict(), "self_check": check.data, "out_dir": str(work),
             "warnings": blobs.warnings,
+            "mup_dir": computed.data.get("mup_dir"),
+            "mup_dir_source": computed.data.get("mup_dir_source"),
         })
 
     prod_root = _prod_vault_root()
@@ -2143,6 +2204,8 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         "plan": plan.to_dict(), "self_check": check.data, "verify": applied.data,
         "out_dir": str(work), "vault_file": vault_file,
         "journal_path": _journal_path_text(file_journal),
+        "mup_dir": computed.data.get("mup_dir"),
+        "mup_dir_source": computed.data.get("mup_dir_source"),
     })
 
 
@@ -2215,7 +2278,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         "记录本次新建/覆盖的 vault 文件，校验失败时据此撤销"
                         % mup_file_journal.DEFAULT_JOURNAL_NAME)
     p.add_argument("--require-freq", action="store_true", help="缺风频矩阵时 fail-closed")
-    p.add_argument("--mup-dir", default=MUP_DIR_DEFAULT)
+    p.add_argument("--mup-dir",
+                   help="MUP 安装目录（含 MUPSmartClient.exe；C# 宿主从其中加载 "
+                        "MTD.Climatology.Services 程序集）；缺省自动探测：环境变量 "
+                        "MUP_INSTALL_DIR → 项目设置 GM_EXE → 注册表 → C:/H:/D:/E: 盘符候选")
     p.add_argument("--json", action="store_true", help="输出 JSON")
     return p
 
