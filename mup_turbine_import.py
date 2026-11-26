@@ -758,112 +758,11 @@ def derive_design(points: list[CurvePoint]) -> DerivedDesign:
 
 
 # --- blob 重建（PowerShell + .NET DataSet，双验证 byte-exact 配方）------------
-PS_SCRIPT = r'''
-$ErrorActionPreference = 'Stop'
-$out = $env:OUT_DIR
-New-Item -ItemType Directory -Force -Path $out | Out-Null
-Add-Type -AssemblyName System.Data
-$lines = New-Object System.Collections.Generic.List[string]
-function Emit($k, $v) { $lines.Add([string]$k + "=" + [string]$v) }
-
-try {
-  $loc = New-Object Globalization.CultureInfo ([int]$env:LCID)
-  $json = [IO.File]::ReadAllText($env:POINTS_JSON, [Text.Encoding]::UTF8) | ConvertFrom-Json
-  $pts = @($json.points)
-  Emit 'POINTS' $pts.Count
-
-  function Convert-Point([object]$p, [string]$mode) {
-    $bin = [single]$p.bin
-    if ($mode -eq 'power') { $val = [single]([double]$p.power / 1000.0) }
-    else { $val = [single]$p.ct }
-    return ,@($bin, $val)
-  }
-
-  function Build-Blob([object[]]$points, [string]$mode, [Globalization.CultureInfo]$loc, [string]$outPath) {
-    $ds = New-Object System.Data.DataSet
-    $ds.RemotingFormat = [System.Data.SerializationFormat]::Binary
-    $ds.Locale = $loc
-    $dt = New-Object System.Data.DataTable
-    $dt.TableName = 'curvevalues'
-    $dt.Locale = $loc
-    $null = $dt.Columns.Add('bin', [single])
-    $null = $dt.Columns.Add('value', [single])
-    foreach ($p in $points) {
-      $pair = Convert-Point $p $mode
-      $null = $dt.Rows.Add($pair[0], $pair[1])
-    }
-    $null = $ds.Tables.Add($dt)
-    $ms = New-Object IO.MemoryStream
-    $fmt = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
-    $fmt.Serialize($ms, $ds)
-    $bytes = $ms.ToArray()
-    [IO.File]::WriteAllBytes($outPath, $bytes)
-    return ,$bytes
-  }
-
-  function Check-Roundtrip([byte[]]$bytes, [object[]]$points, [string]$mode, [Globalization.CultureInfo]$loc) {
-    $fmt = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
-    $ms = New-Object IO.MemoryStream (,$bytes)
-    $ds = $fmt.Deserialize($ms)
-    if ($ds.Tables.Count -ne 1) { return 'FAIL:tables' }
-    $t = $ds.Tables[0]
-    if ($t.TableName -ne 'curvevalues') { return 'FAIL:tablename' }
-    if ($t.Columns[0].ColumnName -ne 'bin' -or $t.Columns[1].ColumnName -ne 'value') { return 'FAIL:columns' }
-    if ($t.Rows.Count -ne $points.Count) { return 'FAIL:rows' }
-    for ($i = 0; $i -lt $t.Rows.Count; $i++) {
-      $pair = Convert-Point $points[$i] $mode
-      if (-not ($t.Rows[$i][0] -eq $pair[0])) { return ('FAIL:bin@' + $i) }
-      if (-not ($t.Rows[$i][1] -eq $pair[1])) { return ('FAIL:value@' + $i) }
-    }
-    if ($ds.Locale.LCID -ne $loc.LCID) { return 'FAIL:locale' }
-    return 'OK'
-  }
-
-  function Compare-Golden([byte[]]$bytes, [string]$goldenPath) {
-    if ([string]::IsNullOrEmpty($goldenPath) -or -not ([IO.File]::Exists($goldenPath))) { return 'SKIP' }
-    $g = [IO.File]::ReadAllBytes($goldenPath)
-    if ($g.Length -ne $bytes.Length) { return ('FAIL:len ' + $g.Length + '!=' + $bytes.Length) }
-    $d = 0; $first = -1
-    for ($i = 0; $i -lt $g.Length; $i++) {
-      if ($g[$i] -ne $bytes[$i]) { $d++; if ($first -lt 0) { $first = $i } }
-    }
-    if ($d -eq 0) { return 'OK' }
-    return ('FAIL:diff ' + $d + '@offset' + $first)
-  }
-
-  foreach ($spec in @(@('power', 'GOLDEN_POWER'), @('thrust', 'GOLDEN_THRUST'))) {
-    $mode = $spec[0]
-    $golden = [Environment]::GetEnvironmentVariable($spec[1])
-    $outPath = Join-Path $out ($mode + '.bin')
-    $bytes = Build-Blob $pts $mode $loc $outPath
-    $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
-    Emit ($mode.ToUpper() + '_LEN') $bytes.Length
-    Emit ($mode.ToUpper() + '_SHA') (([BitConverter]::ToString($sha)) -replace '-', '')
-    Emit ($mode.ToUpper() + '_RT') (Check-Roundtrip $bytes $pts $mode $loc)
-    Emit ($mode.ToUpper() + '_GOLDEN') (Compare-Golden $bytes $golden)
-    # 反解 TSV 供人工/测试核对（列：bin=value 原样文本）
-    $fmt2 = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
-    $ms2 = New-Object IO.MemoryStream (,$bytes)
-    $ds2 = $fmt2.Deserialize($ms2)
-    $sb = New-Object Text.StringBuilder
-    foreach ($r in $ds2.Tables[0].Rows) {
-      [void]$sb.AppendLine($r[0].ToString() + [char]9 + $r[1].ToString())
-    }
-    [IO.File]::WriteAllText((Join-Path $out ($mode + '_rows.tsv')), $sb.ToString(), [Text.Encoding]::UTF8)
-  }
-  Emit 'STATUS' 'OK'
-} catch {
-  Emit 'STATUS' 'FAIL'
-  Emit 'ERROR' $_.Exception.Message
-}
-[IO.File]::WriteAllLines((Join-Path $out 'result.txt'), $lines, [Text.Encoding]::UTF8)
-'''
-
-
-PS_BATCH_SCRIPT = r'''
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Data
-
+# 序列化函数体（单套宿主与批量宿主共用同一份文本）：两条路径写出同一曲线时
+# 必须字节相同，函数体绝不能各存一份——否则日后只改一侧就会静默漂移。
+# 修改这里后必须重跑 tests/test_turbine_import.py 的 PS 真机 dry-run，以及
+# tests/test_turbine_multidensity.py 的批量等价用例。
+_PS_BLOB_CORE = r'''
 function Convert-Point([object]$p, [string]$mode) {
   $bin = [single]$p.bin
   if ($mode -eq 'power') { $val = [single]([double]$p.power / 1000.0) }
@@ -922,7 +821,55 @@ function Compare-Golden([byte[]]$bytes, [string]$goldenPath) {
   if ($d -eq 0) { return 'OK' }
   return ('FAIL:diff ' + $d + '@offset' + $first)
 }
+'''
 
+PS_SCRIPT = r'''
+$ErrorActionPreference = 'Stop'
+$out = $env:OUT_DIR
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+Add-Type -AssemblyName System.Data
+$lines = New-Object System.Collections.Generic.List[string]
+function Emit($k, $v) { $lines.Add([string]$k + "=" + [string]$v) }
+''' + _PS_BLOB_CORE + r'''
+try {
+  $loc = New-Object Globalization.CultureInfo ([int]$env:LCID)
+  $json = [IO.File]::ReadAllText($env:POINTS_JSON, [Text.Encoding]::UTF8) | ConvertFrom-Json
+  $pts = @($json.points)
+  Emit 'POINTS' $pts.Count
+
+  foreach ($spec in @(@('power', 'GOLDEN_POWER'), @('thrust', 'GOLDEN_THRUST'))) {
+    $mode = $spec[0]
+    $golden = [Environment]::GetEnvironmentVariable($spec[1])
+    $outPath = Join-Path $out ($mode + '.bin')
+    $bytes = Build-Blob $pts $mode $loc $outPath
+    $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+    Emit ($mode.ToUpper() + '_LEN') $bytes.Length
+    Emit ($mode.ToUpper() + '_SHA') (([BitConverter]::ToString($sha)) -replace '-', '')
+    Emit ($mode.ToUpper() + '_RT') (Check-Roundtrip $bytes $pts $mode $loc)
+    Emit ($mode.ToUpper() + '_GOLDEN') (Compare-Golden $bytes $golden)
+    # 反解 TSV 供人工/测试核对（列：bin=value 原样文本）
+    $fmt2 = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
+    $ms2 = New-Object IO.MemoryStream (,$bytes)
+    $ds2 = $fmt2.Deserialize($ms2)
+    $sb = New-Object Text.StringBuilder
+    foreach ($r in $ds2.Tables[0].Rows) {
+      [void]$sb.AppendLine($r[0].ToString() + [char]9 + $r[1].ToString())
+    }
+    [IO.File]::WriteAllText((Join-Path $out ($mode + '_rows.tsv')), $sb.ToString(), [Text.Encoding]::UTF8)
+  }
+  Emit 'STATUS' 'OK'
+} catch {
+  Emit 'STATUS' 'FAIL'
+  Emit 'ERROR' $_.Exception.Message
+}
+[IO.File]::WriteAllLines((Join-Path $out 'result.txt'), $lines, [Text.Encoding]::UTF8)
+'''
+
+
+PS_BATCH_SCRIPT = r'''
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Data
+''' + _PS_BLOB_CORE + r'''
 $loc = New-Object Globalization.CultureInfo ([int]$env:LCID)
 $jsonText = [IO.File]::ReadAllText($env:BATCH_MANIFEST, [Text.Encoding]::UTF8)
 $manifest = $jsonText | ConvertFrom-Json
