@@ -25,8 +25,9 @@ import mup_weather_import as mw
 
 __all__ = [
     "PcmPoint", "ElementPcm", "PcmError", "build_element_points", "assign_ids",
-    "next_computation_id", "read_key_map", "read_pcm", "read_rows_by_element",
-    "read_rows_from_bytes", "serialize", "import_result_from_error",
+    "next_computation_id", "read_key_map", "read_max_computation_id", "read_pcm",
+    "read_rows_by_element", "read_rows_from_bytes", "serialize",
+    "import_result_from_error",
 ]
 
 DEFAULT_SERVER = r"(localdb)\Meteodyn"
@@ -233,7 +234,19 @@ def _run_powershell(args: list[str], timeout: int = 600) -> str:
                               cwd=str(PCM_SCRIPT.parent),
                               # GUI（pythonw）下不弹控制台窗口
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        tail = ""
+        if exc.stderr:
+            lines = exc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+            if lines:
+                tail = "；宿主最后输出：" + " | ".join(lines[-3:])
+        raise PcmError(
+            "PCM PowerShell 宿主超过 %d 秒未返回（数据库读取被阻塞或数据量过大）%s。"
+            "常见原因：同一库上开着的 MUPSmartClient 或其他会话持有锁；"
+            "可在 SQL 服务器用 sp_who2（或 sys.dm_exec_requests 的 blocking_session_id）"
+            "确认后关闭占用方再重试。" % (timeout, tail),
+            mw.ImportCode.UNSUPPORTED) from exc
+    except OSError as exc:
         raise PcmError(f"PCM PowerShell 宿主执行失败: {exc}", mw.ImportCode.UNSUPPORTED) from exc
     try:
         stdout = proc.stdout.decode("utf-8") if proc.stdout else ""
@@ -242,7 +255,13 @@ def _run_powershell(args: list[str], timeout: int = 600) -> str:
                        mw.ImportCode.UNSUPPORTED) from exc
     stderr = proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
     if proc.returncode != 0:
-        raise PcmError(f"PCM PowerShell 宿主返回 {proc.returncode}: {stderr.strip() or stdout.strip()}",
+        hint = ""
+        lock_text = (stderr or stdout)
+        if "Lock request time out" in lock_text or "锁请求" in lock_text:
+            hint = ("；数据库读被其他会话锁住：常见原因是同一库上开着的 "
+                    "MUPSmartClient，可用 sp_who2（或 sys.dm_exec_requests 的 "
+                    "blocking_session_id）确认后关闭占用方再重试")
+        raise PcmError(f"PCM PowerShell 宿主返回 {proc.returncode}: {stderr.strip() or stdout.strip()}{hint}",
                        mw.ImportCode.UNSUPPORTED)
     return stdout.replace("\ufeff", "", 1)
 
@@ -318,9 +337,32 @@ def read_rows_from_bytes(blobs: dict[str, bytes]) -> dict[str, list[dict[str, st
         return out
 
 
+def read_max_computation_id(db: str) -> int:
+    """全库 PCM 最大 idPoint，只走 maxid 一行输出。
+
+    元素写者分配下一个 ComputationId 时要扫全库 ``dbo.Elements`` 的 PCM blob；
+    以前借用 ``read_key_map(db)`` 把每个点都回吐成行，白付序列化/转义/解析成本。
+    宿主对这条扫描用 ``WITH (NOLOCK)``：分配只需要不撞已有编号，脏读最多让我们
+    多跳过几个号（对方回滚），不会撞号；也不会被 MUPSmartClient 等会话的锁卡住。
+    校验/回读路径仍走严格读的 :func:`read_pcm`。
+    """
+    name = _validate_db(db)
+    stdout = _run_powershell(["maxid", "-Server", _server(), "-Database", name])
+    for line in stdout.splitlines():
+        text = line.strip()
+        if text.startswith("MAX|"):
+            try:
+                return int(text[4:])
+            except ValueError as exc:
+                raise PcmError(f"PCM maxid 输出最大值不是整数: {text!r}",
+                               mw.ImportCode.VERIFY) from exc
+    raise PcmError(f"PCM maxid 输出缺少 MAX 行: {stdout.strip()[:200]!r}",
+                   mw.ImportCode.VERIFY)
+
+
 def next_computation_id(db: str) -> int:
-    """max(all PCM idPoint, all CPM ComputationId) + 1; either read failure aborts."""
-    pcm_ids = [cid for values in read_key_map(db).values() for cid in values]
+    """max(全库 PCM idPoint, 全库 CPM ComputationId) + 1；任一读取失败即中止。"""
+    pcm_max = read_max_computation_id(db)
     try:
         rows = mw._query_rows(_validate_db(db), "SELECT ISNULL(MAX(ComputationId),0) "
                               "FROM dbo.WRAAnalysisComputationPointConfidenceMethod;")
@@ -328,7 +370,7 @@ def next_computation_id(db: str) -> int:
     except Exception as exc:
         raise PcmError(f"读取 CPM 最大 ComputationId 失败（fail-closed）: {exc}",
                        mw.ImportCode.DB_GUARD) from exc
-    return max([0, cpm_max] + pcm_ids) + 1
+    return max([0, cpm_max, pcm_max]) + 1
 
 
 def serialize(elements: Sequence[ElementPcm]) -> dict[str, bytes]:

@@ -187,13 +187,65 @@ class TestPowerShellIntegration(unittest.TestCase):
         self.assertEqual(ctx.exception.code, mw.ImportCode.UNSUPPORTED)
 
     def test_next_computation_id_uses_pcm_and_cpm_max(self):
-        with mock.patch.object(pcm, "read_key_map", return_value={"a": [5, 9]}) as reader, \
+        with mock.patch.object(pcm, "read_max_computation_id", return_value=9) as reader, \
                 mock.patch.object(mw, "_query_rows", return_value=[["8"]]):
             self.assertEqual(pcm.next_computation_id("x_verify"), 10)
         reader.assert_called_once_with("x_verify")
-        with mock.patch.object(mw, "_query_rows", side_effect=RuntimeError("db down")):
+        with mock.patch.object(pcm, "read_max_computation_id", return_value=0), \
+                mock.patch.object(mw, "_query_rows", side_effect=RuntimeError("db down")):
             with self.assertRaises(pcm.PcmError):
                 pcm.next_computation_id("x_verify")
+
+    def test_read_max_computation_id_parses_single_max_line(self):
+        with mock.patch.object(pcm, "_run_powershell", return_value="MAX|1586\n") as run:
+            self.assertEqual(pcm.read_max_computation_id("x_verify"), 1586)
+        args = run.call_args[0][0]
+        self.assertEqual(args[:1], ["maxid"])
+        self.assertIn("-Server", args)
+        self.assertIn("x_verify", args)
+
+    def test_read_max_computation_id_fails_closed_on_bad_output(self):
+        with mock.patch.object(pcm, "_run_powershell", return_value="MAX|abc\n"):
+            with self.assertRaises(pcm.PcmError) as ctx:
+                pcm.read_max_computation_id("x_verify")
+        self.assertEqual(ctx.exception.code, mw.ImportCode.VERIFY)
+        with mock.patch.object(pcm, "_run_powershell", return_value="no output\n"):
+            with self.assertRaises(pcm.PcmError) as ctx:
+                pcm.read_max_computation_id("x_verify")
+        self.assertEqual(ctx.exception.code, mw.ImportCode.VERIFY)
+        with mock.patch.object(pcm, "_run_powershell") as run:
+            with self.assertRaises(pcm.PcmError) as ctx:
+                pcm.read_max_computation_id("bad;db")
+        self.assertEqual(ctx.exception.code, mw.ImportCode.DB_GUARD)
+        run.assert_not_called()
+
+    def test_timeout_message_names_blocking_cause_and_host_tail(self):
+        timed_out = pcm.subprocess.TimeoutExpired(
+            cmd=["powershell", "mup_pcm.ps1"], timeout=600,
+            output=b"", stderr="maxid: 已扫描 400 个元素，当前最大 ComputationId=1600\n"
+                               .encode("utf-8"))
+        with mock.patch.object(pcm, "_powershell", return_value="powershell"), \
+                mock.patch.object(pcm.subprocess, "run", side_effect=timed_out):
+            with self.assertRaises(pcm.PcmError) as ctx:
+                pcm.read_max_computation_id("x_verify")
+        message = str(ctx.exception)
+        self.assertIn("600 秒", message)
+        self.assertIn("MUPSmartClient", message)
+        self.assertIn("sp_who2", message)
+        self.assertIn("已扫描 400", message)
+        self.assertEqual(ctx.exception.code, mw.ImportCode.UNSUPPORTED)
+
+    def test_lock_timeout_hint_names_mup_client(self):
+        failed = mock.Mock(returncode=1, stdout=b"",
+                           stderr=b"mup_pcm.ps1 read: Lock request time out period exceeded.\n")
+        with mock.patch.object(pcm, "_powershell", return_value="powershell"), \
+                mock.patch.object(pcm.subprocess, "run", return_value=failed):
+            with self.assertRaises(pcm.PcmError) as ctx:
+                pcm.read_max_computation_id("x_verify")
+        message = str(ctx.exception)
+        self.assertIn("Lock request time out", message)
+        self.assertIn("MUPSmartClient", message)
+        self.assertIn("sp_who2", message)
 
 
 def _plan_queries():

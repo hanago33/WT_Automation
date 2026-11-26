@@ -1,6 +1,6 @@
 ﻿# encoding: utf-8
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('read', 'write', 'format')][string]$Action,
+  [Parameter(Mandatory = $true)][ValidateSet('read', 'write', 'format', 'maxid')][string]$Action,
   [string]$Server,
   [string]$Database,
   [string]$ElementIds,
@@ -114,6 +114,35 @@ function Protect-SqlText([string]$value) {
   return $value.Replace("'", "''")
 }
 
+function New-PcmConnection([string]$Server, [string]$Database) {
+  if (-not $Server -or -not $Database) { throw '必须给 -Server/-Database（或 -InputDir）' }
+  if ($Database -notmatch '^[A-Za-z0-9_]{1,64}$') { throw "库名不合法: $Database" }
+  # 认证与 mup_sql 同口径：设了 MUP_SQL_USER 时用 SQL 认证（口令只在
+  # $env:SQLCMDPASSWORD，绝不进 argv/日志）；未设则保持 Integrated Security。
+  # 连接串经 SqlConnectionStringBuilder 拼装，账号/口令里的 ; 等字符不会破坏语法。
+  $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+  $builder['Data Source'] = $Server
+  $builder['Initial Catalog'] = $Database
+  if ($env:MUP_SQL_USER) {
+    if (-not $env:SQLCMDPASSWORD) {
+      throw 'MUP_SQL_USER 已设置但子进程缺少 SQLCMDPASSWORD（口令文件未生效）'
+    }
+    $builder['User ID'] = $env:MUP_SQL_USER
+    $builder['Password'] = $env:SQLCMDPASSWORD
+  } else {
+    $builder['Integrated Security'] = $true
+  }
+  return New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString)
+}
+
+function Assert-PcmTable([object]$ds, [string]$context) {
+  # 只校验不返回表：DataTable 经 PowerShell 函数输出会被枚举成行数组，
+  # 调用方必须继续用 $ds.Tables[0] 取原表（否则逐列取值为空而报缺列）。
+  if ($ds.Tables.Count -ne 1 -or $ds.Tables[0].TableName -ne 'computation_point') {
+    throw "$context PCM schema 不合法"
+  }
+}
+
 try {
   if ($Action -eq 'read') {
     $formatter = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
@@ -123,26 +152,14 @@ try {
         Read-PcmFile $file.FullName ([System.IO.Path]::GetFileNameWithoutExtension($file.Name)) $formatter
       }
     } else {
-      if (-not $Server -or -not $Database) { throw 'read 必须给 -Server/-Database（或 -InputDir）' }
-      if ($Database -notmatch '^[A-Za-z0-9_]{1,64}$') { throw "库名不合法: $Database" }
-      # 认证与 mup_sql 同口径：设了 MUP_SQL_USER 时用 SQL 认证（口令只在
-      # $env:SQLCMDPASSWORD，绝不进 argv/日志）；未设则保持 Integrated Security。
-      # 连接串经 SqlConnectionStringBuilder 拼装，账号/口令里的 ; 等字符不会破坏语法。
-      $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
-      $builder['Data Source'] = $Server
-      $builder['Initial Catalog'] = $Database
-      if ($env:MUP_SQL_USER) {
-        if (-not $env:SQLCMDPASSWORD) {
-          throw 'MUP_SQL_USER 已设置但子进程缺少 SQLCMDPASSWORD（口令文件未生效）'
-        }
-        $builder['User ID'] = $env:MUP_SQL_USER
-        $builder['Password'] = $env:SQLCMDPASSWORD
-      } else {
-        $builder['Integrated Security'] = $true
-      }
-      $connection = New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString)
+      $connection = New-PcmConnection $Server $Database
       $connection.Open()
       try {
+        # 读校验路径保持严格读：被其他会话锁住时最多等 30 秒就报错，
+        # 不再让整个写者卡在 600 秒的子进程超时上（内网 2026-11-26 实测）。
+        $lock = $connection.CreateCommand()
+        $lock.CommandText = 'SET LOCK_TIMEOUT 30000;'
+        [void]$lock.ExecuteNonQuery()
         $command = $connection.CreateCommand()
         $command.CommandText = 'SELECT Id, Label, Discriminator, PersistentComputationModel FROM dbo.Elements'
         if ($ElementIds) {
@@ -167,9 +184,7 @@ try {
             $ms = New-Object System.IO.MemoryStream(, [byte[]]$blob)
             try {
               $ds = $formatter.Deserialize($ms)
-              if ($ds.Tables.Count -ne 1 -or $ds.Tables[0].TableName -ne 'computation_point') {
-                throw "元素 $label($elementId) PCM schema 不合法"
-              }
+              Assert-PcmTable $ds "元素 $label($elementId)"
               foreach ($row in $ds.Tables[0].Rows) { Emit-DataRow $row $elementId }
             } catch {
               [Console]::Error.WriteLine("PCM 损坏 blob: $label($elementId): $($_.Exception.Message)")
@@ -184,6 +199,64 @@ try {
       } finally {
         $connection.Dispose()
       }
+    }
+  } elseif ($Action -eq 'maxid') {
+    # 全库 PCM 最大 ComputationId，只回一行 MAX：元素写者在写库前要用它分配
+    # 下一个编号。这条路径每次都扫全库 Elements 的 PCM blob，所以：
+    #   · 只取 Id + blob 两列，不再逐点回吐行（那是 read 的职责）；
+    #   · WITH (NOLOCK)：分配只需要「不撞已有编号」。脏读最多让我们多跳过
+    #     几个号（对方回滚），不会撞号；也不会被 MUPSmartClient 或其他
+    #     会话持有的锁卡住（内网 2026-11-26 实测卡满 600 秒子进程超时）。
+    #   · 扫描进度走 stderr：成功时调用方丢弃；超时时 Python 会把尾部写进
+    #     报错，用来区分「被锁住没动」与「库很大但一直在读」。
+    if (-not $Server -or -not $Database) { throw 'maxid 必须给 -Server/-Database' }
+    $connection = New-PcmConnection $Server $Database
+    $connection.Open()
+    try {
+      $lock = $connection.CreateCommand()
+      $lock.CommandText = 'SET LOCK_TIMEOUT 30000;'
+      [void]$lock.ExecuteNonQuery()
+      $formatter = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
+      $command = $connection.CreateCommand()
+      $command.CommandText = 'SELECT Id, PersistentComputationModel FROM dbo.Elements WITH (NOLOCK);'
+      $reader = $command.ExecuteReader()
+      try {
+        $maxId = 0
+        $scanned = 0
+        while ($reader.Read()) {
+          if ($reader.IsDBNull(1)) { continue }
+          $blob = $reader.GetValue(1)
+          if ($blob.Length -eq 0) { continue }
+          $elementId = [string]$reader.GetValue(0)
+          $ms = New-Object System.IO.MemoryStream(, [byte[]]$blob)
+          try {
+            $ds = $formatter.Deserialize($ms)
+            Assert-PcmTable $ds "元素 $elementId"
+            foreach ($row in $ds.Tables[0].Rows) {
+              $raw = Get-Cell $row 'idPoint'
+              $id = 0
+              if (-not [int]::TryParse($raw, [ref]$id)) {
+                throw "元素 $elementId idPoint 不是整数: '$raw'"
+              }
+              if ($id -gt $maxId) { $maxId = $id }
+            }
+          } catch {
+            [Console]::Error.WriteLine("PCM 损坏 blob: ${elementId}: $($_.Exception.Message)")
+            throw
+          } finally {
+            $ms.Dispose()
+          }
+          $scanned++
+          if ($scanned % 200 -eq 0) {
+            [Console]::Error.WriteLine("maxid: 已扫描 $scanned 个元素，当前最大 ComputationId=$maxId")
+          }
+        }
+      } finally {
+        $reader.Dispose()
+      }
+      [Console]::Out.WriteLine("MAX|$maxId")
+    } finally {
+      $connection.Dispose()
     }
   } elseif ($Action -eq 'write') {
     if (-not $InputJson -or -not $OutDir) { throw 'write 必须给 -InputJson/-OutDir' }
