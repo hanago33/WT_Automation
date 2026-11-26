@@ -967,6 +967,62 @@ def default_query_rows(db, sql):
     return mup_context_db._query(sql, database=db or mup_context_db.DEFAULT_DB_NAME)
 
 
+def default_query_many(db, statements):
+    """生产批量读通道：mup_context_db 的 `_query_many`（与 default_query_rows 同 owner）。
+
+    一次 sqlcmd 执行多条只读语句；任一条失败整批抛出，由调用方回退逐条。
+    """
+    import mup_context_db
+
+    return mup_context_db._query_many(
+        statements, database=db or mup_context_db.DEFAULT_DB_NAME)
+
+
+def run_probes_batched(query_rows, query_many, db, targets):
+    """批量跑多条写后探针，返回与 targets 一一对应的结果列表。
+
+    `targets` 是 `[(探针名, 站点, params), ...]`（调用方已按站点/综合展开）。
+
+    实现是**两次遍历**：
+
+    1. 第一遍用一个只登记 SQL、不连库的读通道跑同样的 `run_probe`——成员展开、
+       缺参/缺站点、文件探针、check_counter 全部走原逻辑，得到本次需要执行的
+       SQL 清单（同时自然去重）；
+    2. 用 `query_many` 一次执行全部 SQL，再用「SQL → 行表」的读通道第二次跑同样
+       的 `run_probe`，状态判定与逐条路径逐字相同（不存在第二套探针语义）。
+
+    批量执行失败（`query_many` 抛异常）或某条 SQL 没被登记时，回退到逐条
+    `query_rows`——行为与未加批量前完全一致，只是慢。失败绝不伪装成空结果：
+    探针里空结果等于「对象不存在」。
+    """
+    targets = [(str(name or "none"), site, params) for name, site, params in targets]
+    recorded: list[str] = []
+
+    def record(_db, sql):
+        recorded.append(sql)
+        return [["0"]]
+
+    for name, site, params in targets:
+        run_probe(record, db, name, site, params)
+    if not recorded:
+        return [run_probe(query_rows, db, name, site, params)
+                for name, site, params in targets]
+    unique = list(dict.fromkeys(recorded))
+    try:
+        rows_by_sql = dict(zip(unique, query_many(db, unique)))
+    except Exception:  # noqa: BLE001 — 批量通道失败回退逐条，不改变探针语义
+        return [run_probe(query_rows, db, name, site, params)
+                for name, site, params in targets]
+
+    def lookup(_db, sql):
+        if sql in rows_by_sql:
+            return rows_by_sql[sql]
+        return query_rows(_db, sql)
+
+    return [run_probe(lookup, db, name, site, params)
+            for name, site, params in targets]
+
+
 def run_preflight(manifest, keys, db=None, site_name=None, query_rows=None, titles=None):
     """WT_Launcher 用的薄封装：逐板块预检（站点解析失败自然落到 unknown 分支）。"""
     rows = query_rows or default_query_rows

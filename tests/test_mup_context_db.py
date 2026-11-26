@@ -130,6 +130,50 @@ def test_query_wraps_run_sql_failure(monkeypatch):
     assert "对象名无效" in str(excinfo.value)
 
 
+def _fake_run_sql_many(monkeypatch, result=None, error=None):
+    calls = []
+
+    def fake(db, statements, timeout=120, var_width=None):
+        calls.append({"db": db, "statements": list(statements), "timeout": timeout})
+        if error is not None:
+            raise error
+        return result
+
+    monkeypatch.setattr(mup_sql, "run_sql_many", fake)
+    return calls
+
+
+def test_query_many_parses_each_statement_and_keeps_order(monkeypatch):
+    """批量读与 _query 同一行切分契约：逐条返回，顺序与入参一致。"""
+    calls = _fake_run_sql_many(
+        monkeypatch, result=(True, ["5\r\n", "0\r\n7\r\n"], ""))
+    rows = context_db._query_many(["SELECT A;", "SELECT B;"], database="X_verify")
+    assert rows == [[["5"]], [["0"], ["7"]]]
+    assert calls[0]["db"] == "X_verify"
+    assert calls[0]["statements"] == [
+        "SET NOCOUNT ON; SELECT A;", "SET NOCOUNT ON; SELECT B;"]
+    assert calls[0]["timeout"] == 20
+
+
+def test_query_many_empty_needs_no_sql(monkeypatch):
+    calls = _fake_run_sql_many(monkeypatch, result=(True, [], ""))
+    assert context_db._query_many([]) == []
+    assert calls == []
+
+
+def test_query_many_failure_wrapped(monkeypatch):
+    """批量失败必须抛错让调用方回退逐条：返回空表会被探针当成「对象不存在」。"""
+    _fake_run_sql_many(monkeypatch, result=(False, ["5", ""], "Msg 208"))
+    with pytest.raises(context_db.ContextDBError) as excinfo:
+        context_db._query_many(["SELECT 1;", "SELECT 2;"])
+    assert "Msg 208" in str(excinfo.value)
+
+    _fake_run_sql_many(monkeypatch, error=RuntimeError("backend 配置非法"))
+    with pytest.raises(context_db.ContextDBError) as excinfo2:
+        context_db._query_many(["SELECT 1;"])
+    assert "SQL 配置/凭据" in str(excinfo2.value)
+
+
 def test_query_uses_env_server_and_db_at_call_time(monkeypatch):
     """改 env 后 _query 在调用期解析库名（server 解析由 mup_sql 自身覆盖）。"""
     monkeypatch.setenv("MUP_LOCALDB_SERVER", r"10.0.0.99\INTRANET_MUP")

@@ -6379,11 +6379,23 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 # 2026-11-17 P1 #3：terrain 的目标还带**探针名**——`--mount-stream` 与 `--tif`
                 # 在库里留下的对象不同（挂载三行 vs GeoData+Files），探针名随行上的来源走，
                 # 不再由板块声明的单一 outputProbe 决定。
+                probe_targets = _probe_targets(
+                    output_probe, sheet, rows, default_site)
                 probe_hits: list[tuple[Optional[str], Optional[dict], dict]] = []
-                for probe_name, probe_site, probe_params in _probe_targets(
-                        output_probe, sheet, rows, default_site):
-                    for result_row in sr.run_probe(reader, db, probe_name, probe_site,
-                                                   params=probe_params):
+                # 多目标（多站点 / 多综合 / terrain 分模式）的写后探针合并成一次
+                # sqlcmd（2026-11-27）：只在默认读通道时合批——注入的测试/自定义
+                # 读通道保持逐条，批量通道不会绕过它们（见
+                # mup_section_readiness.run_probes_batched 的两次遍历实现）。
+                if query_rows is None and len(probe_targets) > 1:
+                    probe_groups = sr.run_probes_batched(
+                        reader, sr.default_query_many, db, probe_targets)
+                else:
+                    probe_groups = [
+                        sr.run_probe(reader, db, name, site, params=params)
+                        for name, site, params in probe_targets]
+                for (_probe_name, probe_site, probe_params), group in zip(
+                        probe_targets, probe_groups):
+                    for result_row in group:
                         probe_hits.append((probe_site, probe_params, result_row))
                 step["probes"]["output"] = []
                 for site, params, hit in probe_hits:

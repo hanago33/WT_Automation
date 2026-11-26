@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -30,6 +31,7 @@ __all__ = [
     "decode_console",
     "sql_backend",
     "run_sql",
+    "run_sql_many",
 ]
 
 DEFAULT_SQLCMD = r"C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
@@ -276,6 +278,55 @@ def _dotnet_command(db: str, timeout: int) -> list[str]:
     ]
 
 
+def _execute_payload(db: str, payload: str, timeout: int,
+                     var_width: Optional[int], sql_for_message: str) -> tuple[bool, str, str]:
+    """run_sql / run_sql_many 共用的子进程执行（argv/凭据/env/超时口径唯一 owner）。
+
+    返回原始 stdout（未 strip；行解析归调用方）。
+    """
+    backend = sql_backend()
+    if backend == SQL_BACKEND_DOTNET:
+        command = _dotnet_command(db, timeout)
+    else:
+        try:
+            exe = sqlcmd_path()
+        except RuntimeError as exc:
+            # sqlcmd 路径解析失败（含缺失/配错）：提示 dotnet 后端，不自动切换。
+            raise RuntimeError(
+                f"{exc}; 或设置 MUP_SQL_BACKEND=dotnet 改走 .NET SqlClient 后端"
+            ) from exc
+        command = _sqlcmd_command(db, var_width, exe)
+    try:
+        proc = subprocess.run(
+            command,
+            input=payload.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+            env=subprocess_env(),
+            # 不弹控制台窗口：GUI（pythonw）下每次 SQL 都会闪一个黑框，
+            # 全链十几步每步多次调用，用户看到的就是「一直在闪」。
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        # 超时不能只说「超时」：内网第 10 步（CFD）就是这样——报错只有一行
+        # `Command [...] timed out after 120 seconds`，看不出是读还是写、是哪条
+        # 语句，只能靠猜（2026-11-26）。这里把后端、库和语句头带上。
+        # 首词 `timed out:` 是稳定机器标记：WT_Launcher._simple_run_db_query 按
+        # 「timed out」归 `timeout:` 原因词表，改写时必须同步（有单测钉住）。
+        head = " ".join(str(sql_for_message).split())[:160]
+        return False, "", (
+            "timed out: SQL 超过 %d 秒未返回（后端=%s，库=%s）。语句：%s"
+            "。常见原因：远端链路慢，或语句要扫大表/大 blob。"
+            "锁等待已被 LOCK_TIMEOUT=%dms 兜住（会先报 SQL 1222），所以这里"
+            "通常不是锁；要确认就查 sp_who2 或 sys.dm_exec_requests.blocking_session_id。"
+            % (timeout, backend, db, head, LOCK_TIMEOUT_MS))
+    except OSError as exc:
+        return False, "", str(exc)
+    out = decode_console(proc.stdout)
+    err = decode_console(proc.stderr).strip()
+    return proc.returncode == 0, out, err
+
+
 def run_sql(db: str, sql: str, timeout: int = 120,
             var_width: Optional[int] = None) -> tuple[bool, str, str]:
     """统一 SQL 执行接口（唯一 owner）：(ok, stdout, stderr)。
@@ -297,45 +348,68 @@ def run_sql(db: str, sql: str, timeout: int = 120,
     内以 SQL 1222 失败，而不是挂到子进程超时（120s/600s）才被杀。只改锁等待上限，
     隔离级别与正常长查询不受影响；两个后端都走 stdin，前缀对二者一致生效。
     """
-    backend = sql_backend()
-    if backend == SQL_BACKEND_DOTNET:
-        command = _dotnet_command(db, timeout)
-    else:
-        try:
-            exe = sqlcmd_path()
-        except RuntimeError as exc:
-            # sqlcmd 路径解析失败（含缺失/配错）：提示 dotnet 后端，不自动切换。
-            raise RuntimeError(
-                f"{exc}; 或设置 MUP_SQL_BACKEND=dotnet 改走 .NET SqlClient 后端"
-            ) from exc
-        command = _sqlcmd_command(db, var_width, exe)
     payload = ("SET LOCK_TIMEOUT %d;\n" % LOCK_TIMEOUT_MS) + sql
-    try:
-        proc = subprocess.run(
-            command,
-            input=payload.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-            env=subprocess_env(),
-            # 不弹控制台窗口：GUI（pythonw）下每次 SQL 都会闪一个黑框，
-            # 全链十几步每步多次调用，用户看到的就是「一直在闪」。
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except subprocess.TimeoutExpired:
-        # 超时不能只说「超时」：内网第 10 步（CFD）就是这样——报错只有一行
-        # `Command [...] timed out after 120 seconds`，看不出是读还是写、是哪条
-        # 语句，只能靠猜（2026-11-26）。这里把后端、库和语句头带上。
-        # 首词 `timed out:` 是稳定机器标记：WT_Launcher._simple_run_db_query 按
-        # 「timed out」归 `timeout:` 原因词表，改写时必须同步（有单测钉住）。
-        head = " ".join(str(sql).split())[:160]
-        return False, "", (
-            "timed out: SQL 超过 %d 秒未返回（后端=%s，库=%s）。语句：%s"
-            "。常见原因：远端链路慢，或语句要扫大表/大 blob。"
-            "锁等待已被 LOCK_TIMEOUT=%dms 兜住（会先报 SQL 1222），所以这里"
-            "通常不是锁；要确认就查 sp_who2 或 sys.dm_exec_requests.blocking_session_id。"
-            % (timeout, backend, db, head, LOCK_TIMEOUT_MS))
-    except OSError as exc:
-        return False, "", str(exc)
-    out = decode_console(proc.stdout).strip()
-    err = decode_console(proc.stderr).strip()
-    return proc.returncode == 0, out, err
+    ok, out, err = _execute_payload(db, payload, timeout, var_width, sql)
+    return ok, out.strip(), err
+
+
+def run_sql_many(db: str, statements: list[str], timeout: int = 120,
+                 var_width: Optional[int] = None) -> tuple[bool, list[str], str]:
+    """一次子进程执行多条只读语句，返回 (ok, 逐条 stdout, stderr)。
+
+    用途：把同一页面的多条只读探针合批，消除每条一次 sqlcmd 冷启动（每次
+    0.3–1s，多站点/多综合工作簿的写后探针曾达数十次）。
+
+    · sqlcmd 后端：语句间插入随机哨兵 ``SELECT N'<token>-<i>'``，按哨兵行把
+      合并输出切回逐条 stdout。``-b`` 遇错即停 ⇒ 失败语句及其后的 outs 为空串，
+      且整体 ok=False；
+    · dotnet 后端：sqlclient_exec.ps1 只读第一个结果集（无 NextResult）⇒ 退化为
+      逐条 run_sql；结果语义一致，只是没有省进程。
+    · 本接口只用于只读语句（探针）；哨兵是 SELECT，不改任何会话状态。NOCOUNT
+      在批首设一次，避免 "(N rows affected)" 混进行数据。
+    """
+    statements = [str(s) for s in statements]
+    if not statements:
+        return True, [], ""
+    if sql_backend() == SQL_BACKEND_DOTNET:
+        outs: list[str] = []
+        errors: list[str] = []
+        ok_all = True
+        for statement in statements:
+            ok, out, err = run_sql(db, statement, timeout=timeout, var_width=var_width)
+            ok_all = ok_all and ok
+            outs.append(out)
+            if err and not ok:
+                errors.append(err)
+        return ok_all, outs, "\n".join(errors)
+    token = "MUPBATCH" + uuid.uuid4().hex
+    parts = ["SET LOCK_TIMEOUT %d;" % LOCK_TIMEOUT_MS, "SET NOCOUNT ON;"]
+    for index, statement in enumerate(statements):
+        parts.append(statement)
+        parts.append("SELECT N'%s-%d';" % (token, index))
+    payload = "\n".join(parts)
+    ok, out, err = _execute_payload(
+        db, payload, timeout, var_width,
+        "%s（批量第 1/%d 条）" % (statements[0], len(statements)))
+    outs = [""] * len(statements)
+    found: set[int] = set()
+    current = 0
+    for line in out.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(token + "-"):
+            suffix = stripped[len(token) + 1:]
+            if suffix.isdigit():
+                index = int(suffix)
+                if 0 <= index < len(statements):
+                    current = index
+                    found.add(index)
+                    continue
+        if current < len(statements):
+            outs[current] += ("" if not outs[current] else "\n") + line
+    if len(found) != len(statements):
+        # 哨兵缺 = sqlcmd 在中间某条出错处中止（-b），或输出被截断：
+        # 不能把「后面没跑到」当成空结果交给探针。
+        return False, outs, err or (
+            "批量探针缺少 %d/%d 条哨兵（sqlcmd 在语句出错处中止或输出被截断）"
+            % (len(statements) - len(found), len(statements)))
+    return ok, outs, err
