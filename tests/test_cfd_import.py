@@ -122,7 +122,10 @@ def db_rows(env_rows=None, mapping_rows=None, element_rows=None, existing_rows=N
             if "WHERE Id=" in sql:
                 # 显式模板查询：只有真的问到 TEMPLATE_ID 才算命中
                 return [[TEMPLATE_ID]] if ("'%s'" % TEMPLATE_ID) in sql else []
-            return [[TEMPLATE_ID]] if cfd_rows is None else cfd_rows
+            # 兜底模板查询是「Id + DATALENGTH」两列的有界样本（TOP 200）；
+            # 旧实现是 ORDER BY DATALENGTH(...) DESC 的全表排序：内网生产库
+            # 要把所有 blob 读出来再排序，120 秒都没返回（2026-11-26 第 10 步）。
+            return [[TEMPLATE_ID, "4096"]] if cfd_rows is None else cfd_rows
         return []
     return inner
 
@@ -1547,6 +1550,33 @@ class TestBlobHost(unittest.TestCase):
 
 class TestScratchIsolation(unittest.TestCase):
     """P1-B：blob 工作目录每次独占，并发不能互相污染，模板取不回就停。"""
+
+    def test_template_fallback_is_a_bounded_sample_not_a_full_table_sort(self):
+        # 内网回归（2026-11-26 第 10 步）：兜底选模板以前是
+        #   ORDER BY DATALENGTH(Parameters_PersistedParameters) DESC
+        # 生产库 CFD 行多、blob 大，等于「把所有 blob 读出来再排序」，
+        # 120 秒都没返回。现在只按聚集键顺序取 TOP 200 的 DATALENGTH。
+        seen = {}
+
+        def inner(db, sql, **_kw):
+            if "FROM dbo.CFD" in sql and "WHERE Id=" not in sql:
+                seen["sql"] = sql
+                return [[TEMPLATE_ID, "100"], ["other-id", "5000"]]
+            return db_rows()(db, sql, **_kw)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=inner):
+            picked, source = cf._pick_template(COPY_DB, "")
+        self.assertEqual(picked, "other-id", "样本里最长的那个")
+        self.assertEqual(source, "sample")
+        self.assertIn("TOP 200", seen["sql"])
+        self.assertNotIn("ORDER BY", seen["sql"], "绝不能再对全表 blob 做排序")
+
+    def test_template_explicit_id_wins_and_reports_source(self):
+        with unittest.mock.patch.object(mw, "_query_rows",
+                                        side_effect=db_rows()):
+            self.assertEqual(cf._pick_template(COPY_DB, TEMPLATE_ID),
+                             (TEMPLATE_ID, "explicit"))
+            self.assertEqual(cf._pick_template(COPY_DB, "no-such-id"), ("", ""))
 
     def test_fresh_work_dir_is_unique_per_call(self):
         a = cf._fresh_work_dir(Path("out"))

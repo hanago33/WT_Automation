@@ -321,7 +321,20 @@ def run_sql(db: str, sql: str, timeout: int = 120,
             # 全链十几步每步多次调用，用户看到的就是「一直在闪」。
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        # 超时不能只说「超时」：内网第 10 步（CFD）就是这样——报错只有一行
+        # `Command [...] timed out after 120 seconds`，看不出是读还是写、是哪条
+        # 语句，只能靠猜（2026-11-26）。这里把后端、库和语句头带上。
+        # 首词 `timed out:` 是稳定机器标记：WT_Launcher._simple_run_db_query 按
+        # 「timed out」归 `timeout:` 原因词表，改写时必须同步（有单测钉住）。
+        head = " ".join(str(sql).split())[:160]
+        return False, "", (
+            "timed out: SQL 超过 %d 秒未返回（后端=%s，库=%s）。语句：%s"
+            "。常见原因：远端链路慢，或语句要扫大表/大 blob。"
+            "锁等待已被 LOCK_TIMEOUT=%dms 兜住（会先报 SQL 1222），所以这里"
+            "通常不是锁；要确认就查 sp_who2 或 sys.dm_exec_requests.blocking_session_id。"
+            % (timeout, backend, db, head, LOCK_TIMEOUT_MS))
+    except OSError as exc:
         return False, "", str(exc)
     out = decode_console(proc.stdout).strip()
     err = decode_console(proc.stderr).strip()

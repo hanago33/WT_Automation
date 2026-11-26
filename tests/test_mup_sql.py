@@ -578,3 +578,32 @@ def test_decode_console_handles_utf8_gbk_and_invalid_bytes():
     assert mup_sql.decode_console(text.encode("utf-8")) == text
     assert mup_sql.decode_console(text.encode("gb18030")) == text
     assert "�" in mup_sql.decode_console(b"\xff\xff\xff")
+
+
+def test_timeout_message_keeps_the_machine_marker_and_names_the_statement(monkeypatch):
+    """超时文案的生产者契约（2026-11-26 内网第 10 步）。
+
+    两件事必须同时成立：
+      ① 首词是 `timed out:`——`WT_Launcher._simple_run_db_query` 按这个子串把失败
+         归进 `timeout:` 原因词表；换文案不改这里，用户会看到误标的 exit_code。
+      ② 文案里带「后端/库/语句头」——旧的 `Command [...] timed out after 120 seconds`
+         看不出是读还是写、是哪条 SQL，内网只能靠猜。
+    """
+    import subprocess as _subprocess
+
+    monkeypatch.delenv("MUP_SQL_BACKEND", raising=False)
+    monkeypatch.delenv("MUP_SQL_USER", raising=False)
+
+    def fake_timeout(command, **kwargs):
+        raise _subprocess.TimeoutExpired(cmd=command, timeout=120)
+
+    with mock.patch.object(mup_sql, "sqlcmd_path", return_value="sqlcmd.exe"), \
+            mock.patch.object(_subprocess, "run", fake_timeout):
+        ok, out, err = mup_sql.run_sql(
+            "MUPDB", "SELECT\n  Id FROM dbo.CFD;", timeout=120)
+
+    assert not ok and out == ""
+    assert err.startswith("timed out:"), err
+    assert "120" in err and "sqlcmd" in err and "MUPDB" in err
+    assert "SELECT Id FROM dbo.CFD;" in err          # 语句头（已压成单行）
+    assert str(mup_sql.LOCK_TIMEOUT_MS) in err       # 指向「锁不是这里的主因」

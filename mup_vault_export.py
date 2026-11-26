@@ -91,6 +91,11 @@ def vault_dir(vault_root=None, sub="SYNTHESIS_FILES"):
 
 
 # ── 产物命名模板（MTDPath 静态解出，Observed）────────────────────────────
+# 站点→Case 的只读查询超时（秒）。本机 sqlcmd 实测 0.1s；内网是远端库，
+# sqlcmd 冷启动 + 网络往返 + 锁等待都可能吃掉几秒。以前固定 5 秒，超时会
+# 被诊断成「查不到 Case」，把人引到错误方向（2026-11-26 用户确认抬到 30）。
+CASE_LOOKUP_TIMEOUT = 30
+
 _SYNTHESIS_EXT = ("txt", "xml", "wrp", "wrt", "wri")
 _SRE_EXT = ("xml", "ruw", "vuw")
 _WRTD_KIND = ("speedup", "deviation", "rewsshear", "turbulence", "shear", "veer", "inflow")
@@ -641,9 +646,20 @@ def _default_db_query_cases(site_name, case_name=None, diagnostics=None):
     cmd.extend(auth_args)
     try:
         import subprocess
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env,
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=CASE_LOOKUP_TIMEOUT, env=env,
                            # GUI（pythonw）下不弹控制台窗口
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        # 超时必须与「查无数据」分开：内网是远端库，sqlcmd 冷启动 + 往返可能几秒，
+        # 以前 5 秒会给出一句「查不到 Case」，把人引到错误的方向。
+        diagnostics["db_error"] = ("sqlcmd_timeout: 超过 %d 秒未返回（远端库/网络慢或锁等待）"
+                                  % CASE_LOOKUP_TIMEOUT)
+        return []
+    except Exception as exc:
+        diagnostics["db_error"] = "sqlcmd_exception: %s: %s" % (type(exc).__name__, exc)
+        return []
+    try:
         if p.returncode != 0:
             diagnostics["db_error"] = "sqlcmd_exit_nonzero: code=%d, stderr=%s" % (p.returncode, p.stderr.strip())
             return []

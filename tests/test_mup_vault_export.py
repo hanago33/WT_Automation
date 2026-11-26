@@ -760,6 +760,25 @@ def test_default_db_query_cases_uses_mup_sql_env_overrides(monkeypatch, tmp_path
     assert "kwargs" in captured and "env" in captured["kwargs"], "子进程必须显式传 env"
 
 
+def test_default_db_query_cases_timeout_is_reported_as_timeout(monkeypatch, tmp_path):
+    """内网远端库：超时必须与「查无数据」分开报，且给的等待是 30 秒而不是 5 秒。"""
+    import subprocess as _subprocess
+
+    _clear_mup_sql_env(monkeypatch)
+    monkeypatch.setenv("MUP_SQLCMD", _fake_sqlcmd_file(tmp_path))
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        raise _subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    diag = {}
+    assert mup_vault_export._default_db_query_cases("DEMO", diagnostics=diag) == []
+    assert diag["db_error"].startswith("sqlcmd_timeout:"), diag
+    assert captured["timeout"] == mup_vault_export.CASE_LOOKUP_TIMEOUT == 30
+
+
 def test_default_db_query_cases_bad_mup_sqlcmd_is_config_error(monkeypatch, tmp_path):
     """MUP_SQLCMD 指向不存在文件 → db_error 以 sql_config_error 开头，返回 []。"""
     _clear_mup_sql_env(monkeypatch)

@@ -808,16 +808,36 @@ def _default_parameters(db: str) -> mw.ImportResult:
 
 
 def _pick_template(db: str, explicit: str) -> tuple[str, str]:
-    """选一个已有 CFD 行做 blob 模板：显式 Id 优先，否则任取带快照的行（金样 DEMO）。"""
+    """选一个已有 CFD 行做 blob 模板：显式 Id 优先，否则在**有界样本**里取最长的。
+
+    返回 (Id, 来源)，来源 ∈ {"explicit", "sample", ""}：来源进计划 notes，
+    让操作者一眼看出模板是点名给的还是抽样挑的（抽样挑的值未必是本站点权威值，
+    需要确定性时用 --template-cfd 点名）。
+
+    为什么不再是 `ORDER BY DATALENGTH(...) DESC`：内网生产库 CFD 行多、每个 blob
+    都大，那条语句要把**全表所有 blob 读出来**再排序，实测 120 秒都没返回，
+    第 10 步（CFD 对象）就死在这条前置查询上（2026-11-26）。改成按聚集键顺序
+    读 200 行的 DATALENGTH 即停：代价是常数级，仍然挑「样本里最长的」那个。
+    """
     lit = mw._sql_literal
     if explicit:
         rows = mw._query_rows(db, "SELECT Id FROM dbo.CFD WHERE Id=" + lit(explicit)
                               + " AND Parameters_PersistedParameters IS NOT NULL;")
-        return (rows[0][0] if rows else "", "")
+        return (rows[0][0] if rows else "", "explicit" if rows else "")
     rows = mw._query_rows(
-        db, "SELECT TOP 1 Id FROM dbo.CFD WHERE Parameters_PersistedParameters IS NOT NULL "
-            "ORDER BY DATALENGTH(Parameters_PersistedParameters) DESC, Id;")
-    return (rows[0][0] if rows else "", "")
+        db, "SELECT TOP 200 Id, DATALENGTH(Parameters_PersistedParameters) FROM dbo.CFD "
+            "WHERE Parameters_PersistedParameters IS NOT NULL;")
+    best = None
+    for r in rows:
+        if len(r) < 2:
+            continue
+        try:
+            length = int(r[1])
+        except (TypeError, ValueError):
+            continue
+        if best is None or length > best[1]:
+            best = (r[0], length)
+    return (best[0] if best else "", "sample" if best else "")
 
 
 def _existing_direction_stability(db: str, case_id: str) -> dict[int, set[int]]:
@@ -1324,7 +1344,7 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
     # 后备数组容量）。金样实测只有 7 个键的值真的带 '|'：NSParameters_{kl,keps}_{cmu,
     # coefcd,coefcdk} + kl_nutmin + keps_cmu；而 DAS_ExpansionCoefficient_Vertical 与
     # NSParameters_nbgrid 在快照里是标量 1.2 / 0（旧注释拿它们举例是错的，P3-I）。
-    template_id, _ = _pick_template(db, spec.template_cfd_id)
+    template_id, template_source = _pick_template(db, spec.template_cfd_id)
     if spec.template_cfd_id and not template_id:
         return mw.ImportResult(
             False, mw.ImportCode.INPUT,
@@ -1340,8 +1360,11 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
                 "模板 blob 取回失败 ⇒ 拒绝退化成 built-fresh（少键/不同键序的快照会静默改变"
                 "计算设置，见 P1-B/P3-H）: " + got.message)
         template_path = str(template_file)
-        notes.append("参数快照模板取自 CFD 行 %s（%s 字节，MUP 自产 blob）"
-                     % (template_id, got.data["size"]))
+        notes.append("参数快照模板取自 CFD 行 %s（%s 字节，MUP 自产 blob；来源=%s）"
+                     % (template_id, got.data["size"], template_source or "explicit"))
+        if template_source == "sample":
+            notes.append("模板是自动抽样挑的（按 Id 顺序前 200 行里最长的一个），"
+                         "不保证是本站点的权威快照；要确定性请用 --template-cfd 点名")
     else:
         notes.append("库内没有可参考的 CFD blob 模板 ⇒ 按金样键序自建：键集 = 金样 40+77，"
                      "键值取 dbo.Parameters 表单默认值 + 金样常量表，不是本站点/MUP 实产快照")
