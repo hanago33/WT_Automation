@@ -44,6 +44,48 @@ class TestLUComputation(unittest.TestCase):
                          production_with_curtailment=99000.0)
         self.assertEqual(spec.computed_losses(), (5.0, 1.0))
 
+    def test_computed_losses_native_formula(self):
+        # 原生公式：gross=100000, P_with_wake=95000, P_with_curtailment=99000, P_wake_and_curtailment=94500
+        # wake = (1 - 94500 / 99000) * 100 = 4.5454545... -> 4.545455
+        # curtail = (1 - 99000 / 100000) * 100 = 1.0
+        spec = lu.LUSpec(analysis="综合1", gross_production=100000.0,
+                         production_with_wake=95000.0,
+                         production_with_curtailment=99000.0,
+                         production_with_wake_and_curtailment=94500.0)
+        wake, curtail = spec.computed_losses()
+        self.assertAlmostEqual(wake, 4.545455, places=5)
+        self.assertEqual(curtail, 1.0)
+
+    def test_computed_losses_fallback_when_wake_curtail_zero(self):
+        # 缺合并产量（=0）时回退旧公式 (5.0, 1.0)
+        spec = lu.LUSpec(analysis="综合1", gross_production=100000.0,
+                         production_with_wake=95000.0,
+                         production_with_curtailment=99000.0,
+                         production_with_wake_and_curtailment=0.0)
+        self.assertEqual(spec.computed_losses(), (5.0, 1.0))
+
+    def test_computed_losses_boundaries_fail_closed(self):
+        # 合并产量 > 限功率产量：不得抛异常，回退旧公式 (5.0, 1.0)
+        spec_over = lu.LUSpec(analysis="综合1", gross_production=100000.0,
+                              production_with_wake=95000.0,
+                              production_with_curtailment=99000.0,
+                              production_with_wake_and_curtailment=99500.0)
+        self.assertEqual(spec_over.computed_losses(), (5.0, 1.0))
+
+        # 分母为 0 边界不得抛异常：gross=0 -> (0.0, 0.0)
+        spec_zero_gross = lu.LUSpec(analysis="综合1", gross_production=0.0,
+                                    production_with_wake=95000.0,
+                                    production_with_curtailment=99000.0,
+                                    production_with_wake_and_curtailment=94500.0)
+        self.assertEqual(spec_zero_gross.computed_losses(), (0.0, 0.0))
+
+        # P_with_curtailment=0 边界不得抛异常
+        spec_zero_curtail = lu.LUSpec(analysis="综合1", gross_production=100000.0,
+                                      production_with_wake=95000.0,
+                                      production_with_curtailment=0.0,
+                                      production_with_wake_and_curtailment=94500.0)
+        self.assertEqual(spec_zero_curtail.computed_losses(), (5.0, 100.0))
+
     def test_computed_losses_explicit_override(self):
         spec = lu.LUSpec(analysis="综合1", gross_production=100000.0,
                          production_with_wake=95000.0,
