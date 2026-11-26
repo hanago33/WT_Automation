@@ -33,21 +33,34 @@ GOLD_W, GOLD_H, GOLD_SCALE = 906, 1292, 15.0
 def _write_tif(path: Path, width=GOLD_W, height=GOLD_H, sx=GOLD_SCALE, sy=GOLD_SCALE,
                tie=GOLD_TIEPOINT, projected_epsg=None, user_defined=True,
                nodata="-32767", bigtiff=False, bad_magic=False, with_geo=True,
-               linear_unit=9001, angular_unit=None):
-    """合成最小 GeoTIFF（float32、单条带、GeoKeys 与金样同形态）。"""
+               linear_unit=9001, angular_unit=None, raster_type=None,
+               geographic_epsg=None):
+    """合成最小 GeoTIFF（float32、单条带、GeoKeys 与金样同形态）。
+
+    raster_type: GTRasterTypeGeoKey（1=PixelIsArea、2=PixelIsPoint）；缺省时
+    user-defined 夹具照金样写 2，其余照 GDAL 常态写 1。geographic_epsg 给值时
+    生成「只有地理 GeoKeys（1024=2 + 2048）」的经纬度 tif，不写 3072。
+    """
     geokeys = []
     doubles = []
     if with_geo:
-        if user_defined:
+        if geographic_epsg is not None:
             geokeys = [
-                (1024, 0, 1, 1), (1025, 0, 1, 2), (2048, 0, 1, 4326), (2056, 0, 1, 7030),
+                (1024, 0, 1, 2), (1025, 0, 1, raster_type or 1),
+                (2048, 0, 1, int(geographic_epsg)),
+            ]
+        elif user_defined:
+            geokeys = [
+                (1024, 0, 1, 1), (1025, 0, 1, raster_type or 2),
+                (2048, 0, 1, 4326), (2056, 0, 1, 7030),
                 (3072, 0, 1, 32767), (3075, 0, 1, 1), (3076, 0, 1, linear_unit),
                 (3080, 0, 1, 129), (3082, 34736, 1, 0), (3092, 34736, 1, 1),
             ]
             doubles = [43500000.0, 1.0]
         else:
             geokeys = [
-                (1024, 0, 1, 1), (2048, 0, 1, 4490), (2056, 0, 1, 1024),
+                (1024, 0, 1, 1), (1025, 0, 1, raster_type or 1),
+                (2048, 0, 1, 4490), (2056, 0, 1, 1024),
                 (3072, 0, 1, projected_epsg or 4531), (3075, 0, 1, 1),
                 (3076, 0, 1, linear_unit),
                 (3080, 0, 1, 129), (3082, 34736, 1, 0), (3092, 34736, 1, 1),
@@ -257,8 +270,8 @@ class TestTerrainImportUnit(unittest.TestCase):
             self.assertTrue(fp.ok, fp.message)
             self.assertGreaterEqual(fp.data["refined_corners"], 1)
             clon, clat = fp.data["corners"][0]
-            cx0 = meta.bbox["xmin"] - meta.pixel_scale_x / 2.0
-            cy0 = meta.bbox["ymax"] + meta.pixel_scale_y / 2.0
+            # 无 1025 → GDAL PixelIsArea：tiepoint 即像元左上角，四角不位移。
+            cx0, cy0 = meta.bbox["xmin"], meta.bbox["ymax"]
             self.assertLess(t._closure_error_m(cx0, cy0, clat, clon, params), 1e-3)
             self.assertAlmostEqual(clon, 15.0, delta=4.0)   # UTM 33N 中央经线 15°E 以东
             self.assertAlmostEqual(clat, 50.4, delta=0.5)
@@ -316,6 +329,113 @@ class TestTerrainImportUnit(unittest.TestCase):
         lat, lon = t.tm_inverse(x, y, params)
         self.assertGreater(t._closure_error_m(x, y, lat, lon, params), 1e-3)
         self.assertIsNone(t._tm_inverse_refined(x, y, params))
+
+    # --- 2026-11-26 内网回归：经纬度（度）粗糙度/地形 tif -------------------
+    def test_geographic_target_passes_degrees_through(self):
+        """无投影声明、坐标像经纬度 → 推断 4326，四角即经纬度（不投影、不位移）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "geog.tif", with_geo=False,
+                           tie=(120.0, 42.0), sx=0.01, sy=0.01, width=4, height=3)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            self.assertEqual(t.infer_tif_epsg(meta), (4326, "degrees"))
+            fp = t.footprint_corners(meta, 4326)
+            self.assertTrue(fp.ok, fp.message)
+            self.assertEqual(fp.data["param_source"], "geographic")
+            self.assertEqual(fp.data["corners"][0], (120.0, 42.0))
+            self.assertAlmostEqual(fp.data["corners"][2][0], 120.04)
+            self.assertAlmostEqual(fp.data["corners"][2][1], 41.97)
+
+    def test_geographic_geokeys_detected_and_4490_mapped(self):
+        """只有 2048 的经纬度 tif：4326 原样；4490 折成 MUP 目录内的 4326。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "g4326.tif", geographic_epsg=4326,
+                           tie=(120.0, 42.0), sx=0.01, sy=0.01, width=4, height=4)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            self.assertEqual(t.detect_tif_epsg(meta), 4326)
+            self.assertEqual(t.infer_tif_epsg(meta), (4326, "geokeys"))
+            fp = t.footprint_corners(meta, 4326)
+            self.assertTrue(fp.ok, fp.message)
+            self.assertEqual(fp.data["corners"][0], (120.0, 42.0))
+
+            p2 = _write_tif(Path(tmp) / "g4490.tif", geographic_epsg=4490,
+                            tie=(120.0, 42.0), sx=0.01, sy=0.01, width=4, height=4)
+            meta2 = t.parse_geotiff(p2).data["meta_obj"]
+            self.assertEqual(t.detect_tif_epsg(meta2), 4326)
+            self.assertIn("4490", t.declared_epsg_mismatch(meta2, 4490))
+
+    def test_geographic_target_refuses_projected_tif(self):
+        """投影 tif 配地理 target-epsg（方向错配）→ INPUT，不硬算。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "gold.tif")     # user-defined TM + 金样尺度
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            fp = t.footprint_corners(meta, 4326)
+            self.assertEqual(fp.code, t.ImportCode.INPUT)
+            self.assertIn("投影坐标系", fp.message)
+
+    def test_geographic_target_refuses_metre_coords(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "metre.tif", with_geo=False,
+                           tie=(43544111.0, 5153911.0), width=4, height=4)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            fp = t.footprint_corners(meta, 4326)
+            self.assertEqual(fp.code, t.ImportCode.INPUT)
+            self.assertIn("不像经纬度", fp.message)
+
+    def test_projected_target_with_degrees_coords_suggests_4326(self):
+        """经纬度 tif + 默认 4531 → INPUT 且点名 EPSG:4326（内网真实报错场景）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "deg.tif", geographic_epsg=4326,
+                           tie=(120.0, 42.0), sx=0.01, sy=0.01, width=4, height=4)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            fp = t.footprint_corners(meta, 4531)
+            self.assertEqual(fp.code, t.ImportCode.INPUT)
+            self.assertIn("EPSG:4326", fp.message)
+            self.assertIn("假东", fp.message)
+            # 写者一致性判据同口径：4326 才能过，4531 会被点名
+            self.assertTrue(t.declared_epsg_mismatch(meta, 4531))
+            self.assertEqual(t.declared_epsg_mismatch(meta, 4326), "")
+
+    def test_pixel_area_does_not_shift_corners(self):
+        """GDAL 语义：1025=1（PixelIsArea）tiepoint 即左上角；只有 1025=2 才位移半像元。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tie = (43544111.17029979, 5153911.16993208)
+            area = _write_tif(Path(tmp) / "area.tif", user_defined=False,
+                              projected_epsg=4531, raster_type=1, width=8, height=8,
+                              tie=tie)
+            point = _write_tif(Path(tmp) / "point.tif", user_defined=False,
+                               projected_epsg=4531, raster_type=2, width=8, height=8,
+                               tie=tie)
+            meta_area = t.parse_geotiff(area).data["meta_obj"]
+            meta_point = t.parse_geotiff(point).data["meta_obj"]
+            params = t._params_from_geokeys(meta_area.geokeys)
+            self.assertIsNotNone(params)
+            fp_area = t.footprint_corners(meta_area, 4531)
+            fp_point = t.footprint_corners(meta_point, 4531)
+            self.assertTrue(fp_area.ok, fp_area.message)
+            self.assertTrue(fp_point.ok, fp_point.message)
+            half = meta_area.pixel_scale_x / 2.0
+            lat_a, lon_a = t.tm_inverse(meta_area.bbox["xmin"], meta_area.bbox["ymax"],
+                                        params)
+            lat_p, lon_p = t.tm_inverse(meta_area.bbox["xmin"] - half,
+                                        meta_area.bbox["ymax"] + half, params)
+            for got, want in ((fp_area.data["corners"][0], (lon_a, lat_a)),
+                              (fp_point.data["corners"][0], (lon_p, lat_p))):
+                self.assertAlmostEqual(got[0], want[0], places=10)
+                self.assertAlmostEqual(got[1], want[1], places=10)
+
+    def test_pixel_coords_follow_raster_type(self):
+        from types import SimpleNamespace
+        base = dict(pixel_scale_x=10.0, pixel_scale_y=10.0, width=2, height=2,
+                    bbox={"xmin": 100.0, "xmax": 120.0, "ymin": 180.0, "ymax": 200.0})
+        area = SimpleNamespace(geokeys={"GTRasterTypeGeoKey": 1}, **base)
+        point = SimpleNamespace(geokeys={"GTRasterTypeGeoKey": 2}, **base)
+        # PixelIsArea：像元中心在角点内半格
+        self.assertEqual(t._pixel_coords(area, 105.0, 195.0), (0, 0))
+        self.assertEqual(t._pixel_coords(area, 115.0, 185.0), (1, 1))
+        self.assertEqual(t._pixel_coords(area, 100.0, 200.0), (0, 0))
+        # PixelIsPoint：tiepoint 即像元中心
+        self.assertEqual(t._pixel_coords(point, 100.0, 200.0), (0, 0))
+        self.assertEqual(t._pixel_coords(point, 110.0, 190.0), (1, 1))
 
     def test_run_prod_guard(self):
         """--db MUPLocalDb --apply 无 --danger-write-prod → DB_GUARD（不触库不触 vault）。"""

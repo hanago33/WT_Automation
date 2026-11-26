@@ -282,10 +282,10 @@ def local_raster_bounds(path: str, epsg_default: int = 0) -> Optional[dict]:
     meta = (getattr(parsed, "data", None) or {}).get("meta_obj")
     if meta is None:
         return None
-    file_epsg = int(getattr(meta, "epsg", 0) or 0)
-    # 32767 = user-defined：GeoKeys 不完整时只能靠 epsg_default 的参数表兜底
-    chosen_epsg = file_epsg if file_epsg and file_epsg != 32767 \
-        else int(epsg_default or 0) or None
+    file_epsg, _basis = mti.infer_tif_epsg(meta)
+    # user-defined(32767)/无投影声明时用 epsg_default 的参数表兜底；经纬度 tif 走
+    # infer 的 4326（否则会按默认投影算出假覆盖范围，或直接被假东守卫拒掉）。
+    chosen_epsg = file_epsg if file_epsg else int(epsg_default or 0) or None
     result = mti.footprint_corners(meta, chosen_epsg)
     corners = (getattr(result, "data", None) or {}).get("corners")
     if not getattr(result, "ok", False) or not corners:

@@ -1102,7 +1102,6 @@ DISC_GEODATA_FILE = "MTDGeoDataFile"
 NATURE_ROUGHNESS = 2
 FILE_EXTENSION_TIF = 5
 FILE_EXTENSION_TIFF = 6
-EPSG_USER_DEFINED = 32767
 DEFAULT_TARGET_EPSG = 4531
 # ExtensionType 枚举值（MTD.File.Model.ExtensionType 反射）
 EXTENSION_BY_SUFFIX = {"xyz": 2, "map": 7, "shp": 9, "chm": 10, "tif": 5, "tiff": 6}
@@ -1407,13 +1406,11 @@ def _build_registration_plan(spec: RegisterSpec, db: str, *,
     meta = parsed.data["meta_obj"]
 
     epsg = int(spec.target_epsg)
-    file_epsg = meta.epsg
-    if file_epsg is not None and file_epsg not in (0, EPSG_USER_DEFINED) \
-            and int(file_epsg) != epsg:
-        return mw.ImportResult(
-            False, mw.ImportCode.INPUT,
-            f"--target-epsg({epsg}) 与 tif GeoKeys({file_epsg}) 不一致；"
-            "请传与文件一致的投影（user-defined CRS 32767 可任选目录内 EPSG）")
+    # 判据 owner = mup_terrain_import.detect_tif_epsg（含只有 2048 的地理坐标系；
+    # 经纬度 tif 的声明值会折成 MUP 投影目录内可解析的 4326）。
+    mismatch = mt.declared_epsg_mismatch(meta, epsg)
+    if mismatch:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, mismatch)
 
     fp = mt.footprint_corners(meta, epsg)
     if not fp.ok:

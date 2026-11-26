@@ -772,11 +772,22 @@ def _parse_work_dir(work_dir, project_params=None):
         rc["terrainName"] = terrain_name
         rc["terrainSelection"] = terrain_info.get("selection") or "unique"
         # 目标 EPSG：读 tif GeoKeys（数据层 target-epsg 必须与文件投影一致）。
-        # user-defined(32767) 不是可用的目标投影，留空让调用方按默认 4531。
+        # 判据 owner = mup_terrain_import.detect_tif_epsg：user-defined(32767) 留空
+        # 让调用方按默认 4531；只有 2048 的地理坐标系折成 MUP 投影目录内 EPSG
+        # （目录没有 4490，经纬度数值不变）。
+        # 没有 geotransform 的最小 tif（只有 GeoKeyDirectory）走 CRS-only 读取，
+        # 仍由 catalog_epsg 统一 4490→4326 口径。
         try:
             import mup_input_contract as _mic
-            _epsg = _mic.describe_terrain_crs(terrain_path).get("epsg")
-            if _epsg and int(_epsg) not in (0, 32767):
+            import mup_terrain_import as _mti
+            _parsed = _mti.parse_geotiff(terrain_path)
+            _epsg = (_mti.detect_tif_epsg(_parsed.data["meta_obj"])
+                     if _parsed.ok else None)
+            if _epsg is None:
+                _crs = _mic.read_geotiff_crs(terrain_path)
+                if _crs.get("ok"):
+                    _epsg = _mti.catalog_epsg(_crs.get("epsg"))
+            if _epsg:
                 rc["terrainEpsg"] = str(int(_epsg))
         except Exception:  # noqa: BLE001 —— 读不到投影不是解析失败，交给上层默认
             pass

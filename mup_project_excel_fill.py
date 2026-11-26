@@ -108,6 +108,55 @@ def _epsg_value(value: Any) -> Optional[int]:
     return number if number > 0 else None
 
 
+def _layer_tif_epsg(path: str) -> tuple[Optional[int], Optional[int], str, str]:
+    """本地 tif → (自动 EPSG, 文件声明的 EPSG, 依据码, 依据说明)。
+
+    自动值：GeoKeys 声明优先（依据码 geokeys）；文件**无投影声明**但角点量级像
+    经纬度 → 4326（依据码 degrees，**推断**）。声明值只看 GeoKeys（写者一致性判据
+    同口径），供预览阶段提前报冲突。
+    解析失败/无法判断 → (None, None, "", "")，调用方保留写者默认并给告警。
+    """
+    text = _text(path)
+    if not text:
+        return None, None, "", ""
+    try:
+        parsed = terrain_io.parse_geotiff(Path(text))
+    except Exception as exc:  # noqa: BLE001 —— 预览阶段不因单份 tif 崩掉整张表
+        return None, None, "", "tif 解析失败（{}），target-epsg 留空".format(exc)
+    if not parsed.ok:
+        return None, None, "", "tif 解析失败（{}），target-epsg 留空".format(parsed.message)
+    meta = parsed.data["meta_obj"]
+    declared = terrain_io.detect_tif_epsg(meta)
+    auto, basis = terrain_io.infer_tif_epsg(meta)
+    if auto is None:
+        return None, declared, "", ""
+    declared_geo = int(getattr(meta, "geographic_epsg", 0) or 0)
+    if basis == "degrees":
+        note = ("tif 无投影声明，角点量级像经纬度，按 EPSG:{} 推断（WGS 84）".format(auto))
+    elif declared_geo == 4490 and auto == 4326:
+        note = ("tif 声明 EPSG:4490（CGCS2000 经纬度）；MUP 投影目录没有 4490，"
+                "按 EPSG:4326 登记（经纬度数值不变）")
+    else:
+        note = "按 tif GeoKeys 声明 EPSG:{}".format(auto)
+    return auto, declared, basis, note
+
+
+def _layer_epsg_problem(override: Any, auto: Optional[int], declared: Optional[int],
+                        basis: str, path: str) -> str:
+    """人工 target-epsg 与 tif 声明/推断冲突 → 错误文本；一致或无人工值返回空串。"""
+    if not override:
+        return ""
+    if declared is not None and int(override) != int(declared):
+        return ("粗糙度：人工目标 EPSG({}) 与 tif 声明({}) 不一致（{}）；写者会拒绝，"
+                "请改正".format(override, declared, _basename(path)))
+    if declared is None and basis == "degrees" and auto is not None \
+            and int(override) != int(auto):
+        return ("粗糙度：人工目标 EPSG({}) 与 tif 角点量级推断({}) 不一致（{}）；"
+                "tif 无投影声明但坐标像经纬度，按投影 EPSG 计算会被写者拒绝"
+                .format(override, auto, _basename(path)))
+    return ""
+
+
 _HEIGHT_CHANNEL_RE = re.compile(r"_(\d+(?:\.\d+)?)m_")
 
 
@@ -637,21 +686,28 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if local_total:
             warnings.append("粗糙度：使用挂载计划里的 {} 份项目本地 .tif"
                             "（登记进副本 vault 并挂载）".format(local_total))
-            if not target_epsg_override:
-                warnings.append(
-                    "粗糙度：本地 tif 登记按写者默认 EPSG:{}；若 tif GeoKeys 不同，"
-                    "请在预览⑤填目标 EPSG 或在工作簿 target-epsg 列改正（写者会拒绝"
-                    "不一致的投影）".format(DEFAULT_ROUGHNESS_EPSG))
         rows["roughness"] = []
+        missing_epsg: list[str] = []
         for index, layer in enumerate(roughness_layers):
             if layer["kind"] == "local":
+                auto_epsg, declared_epsg, epsg_basis, note = _layer_tif_epsg(layer["path"])
+                if note:
+                    warnings.append("粗糙度：{}（{}）".format(
+                        note, _basename(layer["path"])))
+                epsg_problem = _layer_epsg_problem(
+                    target_epsg_override, auto_epsg, declared_epsg, epsg_basis,
+                    layer["path"])
+                if epsg_problem:
+                    errors.append(epsg_problem)
+                if not target_epsg_override and auto_epsg is None:
+                    missing_epsg.append(_basename(layer["path"]))
                 rows["roughness"].append({
                     "site": site_name,
                     "source": None,
                     "geodata": None,
                     "tif": layer["path"],
                     "title": layer["title"],
-                    "target-epsg": target_epsg_override,
+                    "target-epsg": target_epsg_override or auto_epsg,
                     "info-type": "roughvalue",
                     "file-order-index": index,
                     "stack": True if index else None,
@@ -672,6 +728,11 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             if rough_override_index:
                 row["index-file"] = rough_override_index
             rows["roughness"].append(row)
+        if missing_epsg and not target_epsg_override:
+            warnings.append(
+                "粗糙度：{} 份本地 tif 识别不出 EPSG，按写者默认 EPSG:{}；若 tif 带投影，"
+                "请在预览⑤填目标 EPSG 或在工作簿 target-epsg 列改正（写者会拒绝不一致的投影）"
+                .format(len(missing_epsg), DEFAULT_ROUGHNESS_EPSG))
     elif roughness_selections:
         rows["roughness"] = []
         for index, selector in enumerate(roughness_selections):
@@ -709,14 +770,24 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         skipped_rasters = [p for p in rough_rasters if p not in tif_rasters]
         if tif_rasters and not rough_override_source:
             rows["roughness"] = []
+            missing_epsg: list[str] = []
             for index, path in enumerate(tif_rasters):
+                auto_epsg, declared_epsg, epsg_basis, note = _layer_tif_epsg(path)
+                if note:
+                    warnings.append("粗糙度：{}（{}）".format(note, _basename(path)))
+                epsg_problem = _layer_epsg_problem(
+                    target_epsg_override, auto_epsg, declared_epsg, epsg_basis, path)
+                if epsg_problem:
+                    errors.append(epsg_problem)
+                if not target_epsg_override and auto_epsg is None:
+                    missing_epsg.append(_basename(path))
                 rows["roughness"].append({
                     "site": site_name,
                     "source": None,
                     "geodata": None,
                     "tif": path,
                     "title": os.path.splitext(_basename(path))[0],
-                    "target-epsg": target_epsg_override,
+                    "target-epsg": target_epsg_override or auto_epsg,
                     "info-type": "roughvalue",
                     "file-order-index": index,
                     "stack": True if index else None,
@@ -726,11 +797,11 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 "粗糙度：使用项目自带的 {} 份 tif（逐份登记进副本 vault 并挂载，"
                 "不依赖库内官方源）；如需叠加坡度更粗的库内补充层，请在预览②选择"
                 .format(len(tif_rasters)))
-            if not target_epsg_override:
+            if missing_epsg and not target_epsg_override:
                 warnings.append(
-                    "粗糙度：本地 tif 登记按写者默认 EPSG:{}；若 tif GeoKeys 不同，"
+                    "粗糙度：{} 份本地 tif 识别不出 EPSG，按写者默认 EPSG:{}；若 tif 带投影，"
                     "请在预览⑤填目标 EPSG 或在工作簿 target-epsg 列改正"
-                    .format(DEFAULT_ROUGHNESS_EPSG))
+                    .format(len(missing_epsg), DEFAULT_ROUGHNESS_EPSG))
             if skipped_rasters:
                 warnings.append(
                     "粗糙度：{} 份非 GeoTIFF 栅格未自动登记（写者只实现 .tif/.tiff）：{}"

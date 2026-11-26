@@ -529,11 +529,21 @@ CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
 - 目标库默认必须是副本库（`MUPLocalDb` 默认拒绝）；只有显式 `--danger-write-prod` 才写主库，且主库场景的 `--vault-root` 必须与 MUP 实际使用的生产 vault 一致（`--db` 必填）；
 - `--vault-root` 必须显式给出；采用文件必须落在该根之下（组件级比较，`..`/软链/
   不同盘越界一律 `INPUT` 拒绝）；
-- `--target-epsg` 必须与 tif GeoKeys 一致（user-defined 32767 可任选）；
+- `--target-epsg` 必须与 tif 声明的投影一致（user-defined 32767 可任选目录内）；
+  经纬度 GeoTIFF（度坐标）用 **EPSG:4326**：MUP 内置投影目录（`MTDGisTools`
+  的 `Resources.ProjectionList`）有 4326/4610/4214 等 318 条地理坐标系，但**没有
+  4490**（CGCS2000 经纬度）——写 4490 MUP 解析不出；4326 下经纬度数值不变（基准差
+  厘米级）。项目文件夹与预览②会自动读 GeoKeys 填 EPSG：只有 2048 没有 3072 的
+  经纬度 tif 按 4326 识别（4490 折成 4326），完全无投影声明但角点量级像经纬度时按
+  4326 推断并在预览警告里说明；
 - footprint 计算有两级守卫：先核对角点东距与假东（内置上限 ±600 km，专抓带号
-  前缀/单位错配），对不上即 `INPUT` 并给出候选 EPSG（如带号前缀 39 ↔ 4527/4548）；
+  前缀/单位错配），对不上即 `INPUT` 并给出候选 EPSG（如带号前缀 39 ↔ 4527/4548；
+  经纬度 tif 直接点名 EPSG:4326）；
   带内靠带边/高纬的级数截断误差（>1 mm）会先做牛顿修正，仍超 1 mm 才报 `VERIFY`。
   报「假东不相容」时先核对工作簿 `target-epsg` 与 tif 坐标的带号前缀/单位；
+  footprint 的四角口径跟随 GDAL：`GTRasterTypeGeoKey=2`（PixelIsPoint，tiepoint 是
+  像元中心）时四角整体西移/北移半像元，`=1`/缺省（PixelIsArea）时 tiepoint 即左上角、
+  不位移——与 MUP 导入时的 GDAL geotransform 逐角一致；
 - 同名 Title 或同 Path 已存在 ⇒ `CONFLICT` 拒绝；默认 dry-run，`--apply` 才写；
 - 写后校验：两行计数、`Hash`=16 字节 MD5、`Size`、`RemoteStatus=0`、扩展名
   （`.tif`→5、`.tiff`→6）、Title/Path、vault 文件 MD5（FTP vault 默认按 `SIZE`

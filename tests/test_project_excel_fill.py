@@ -404,8 +404,10 @@ class TestBuildRowsMapping(unittest.TestCase):
         by_label = {row["label"]: row for row in rows["element"]}
         for label, x, y in (("JWD1", 43557986.525, 5136125.583),
                             ("JWD2", 43547911.351, 5144931.285)):
-            col = int(math.floor((x - origin_x) / scale + 0.5))
-            row_index = int(math.floor((origin_y - y) / scale + 0.5))
+            # 夹具无 GTRasterTypeGeoKey → GDAL PixelIsArea：tiepoint 即左上角，
+            # 最近像元用 floor（旧写法 +0.5 会把整幅 DEM 的采样整体偏一个像元）。
+            col = int(math.floor((x - origin_x) / scale))
+            row_index = int(math.floor((origin_y - y) / scale))
             self.assertAlmostEqual(
                 by_label[label]["ground-elevation"],
                 round(float(values[row_index, col]), 2), places=2)
@@ -1378,6 +1380,57 @@ class TestLayerPlan(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertIsNone(rows["roughness"][0]["target-epsg"])
         self.assertTrue(any("4531" in w for w in warnings), warnings)
+
+    def test_roughness_layers_degrees_tif_auto_epsg_4326(self):
+        """内网回归（2026-11-26）：度坐标粗糙度 tif 不再套默认 4531。
+
+        第 4 步曾因「tif 坐标与 3° 带假东不相容 @(120,42)」失败（exit 2）。
+        预览阶段按 tif 角点量级推断 EPSG:4326，写者收到 4326 即直通经纬度。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "rough_deg.tif")
+            _write_dem_tif(path, origin_x=120.0, origin_y=42.0, sx=0.01, sy=0.01,
+                           width=4, height=4)
+            rows, warnings, _missing, errors = fill.build_rows(
+                _summary(), SYNTH_POINTS,
+                {"roughness_layers": [{"kind": "local", "path": path}]})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["roughness"][0]["target-epsg"], 4326)
+        self.assertTrue(any("像经纬度" in w for w in warnings), warnings)
+
+    def test_roughness_manual_epsg_conflicting_with_declared_tif_is_error(self):
+        """人工 EPSG 与 tif 声明不一致 → 预览阶段报错（写者同口径会拒）。"""
+        try:
+            from PIL import Image
+            import numpy as np
+        except ImportError:
+            self.skipTest("Pillow/numpy 不可用")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "geo.tif")
+            Image.fromarray(np.zeros((4, 4), dtype="float32"), mode="F").save(
+                path, tiffinfo={33550: (0.01, 0.01, 0.0),
+                                33922: (0.0, 0.0, 0.0, 120.0, 42.0, 0.0),
+                                34735: (1, 1, 0, 2, 1024, 0, 1, 2,
+                                        2048, 0, 1, 4326)})
+            rows, _warnings, _missing, errors = fill.build_rows(
+                _summary(), SYNTH_POINTS,
+                {"roughness_layers": [{"kind": "local", "path": path}],
+                 "target_epsg": "4531"})
+        self.assertEqual(rows["roughness"][0]["target-epsg"], 4531)
+        self.assertTrue(any("不一致" in error for error in errors), errors)
+
+    def test_roughness_manual_epsg_conflicting_with_degrees_inference_is_error(self):
+        """无投影声明但坐标像经纬度：人工给投影 EPSG 也在预览阶段拦下。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "rough_deg.tif")
+            _write_dem_tif(path, origin_x=120.0, origin_y=42.0, sx=0.01, sy=0.01,
+                           width=4, height=4)
+            rows, _warnings, _missing, errors = fill.build_rows(
+                _summary(), SYNTH_POINTS,
+                {"roughness_layers": [{"kind": "local", "path": path}],
+                 "target_epsg": "4531"})
+        self.assertEqual(rows["roughness"][0]["target-epsg"], 4531)
+        self.assertTrue(any("角点量级推断" in error for error in errors), errors)
 
     def test_new_layer_keys_win_over_legacy_selections(self):
         """新旧键同时存在时以有序计划为准（Launcher 迁移期会同时带上旧键）。"""

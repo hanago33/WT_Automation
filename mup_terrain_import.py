@@ -51,10 +51,21 @@ GeoTIFF 元数据解析 + WGS84 footprint + GeoData 全局库两行落库（可�
       1) 金样 tif 本身就是 user-defined CRS（ProjectedCSTypeGeoKey=32767）+ 完整 TM GeoKeys
          （CM129/FE43500000/k1/WGS84 椭球）+ PCS citation "PCS Name = <目录名>"；
          GUI 仍记 Epsg=4531 ⇒ GeoData.Epsg 来自 GUI 目录/用户选择，不是 GeoKeys 回显。
-      2) 金样 FootprintJSON = 栅格矩形整体西移 sx/2、北移 sy/2（MUP 把 ModelTiepoint 当
-         (0,0) 像元中心）；四角 xy 已用 MUP 自家投影栈（MTDProjectionConvertion 反射探针）
-         逐角确证与金样逐位一致。本模块纯 Python 反算与之残差：
+      2) 金样 FootprintJSON = 栅格矩形整体西移 sx/2、北移 sy/2。REA 取证（2026-11-26，
+         MTDGisTools：MTDGISRasterReader.GetBoundingBoxInWGS84 用 GDAL geotransform 的
+         四角 + GetTransformedPosition(x=gt0+gt1*px+gt2*py, y=gt3+gt4*px+gt5*py)）表明：
+         这是 **GDAL 的 PixelIsPoint 语义**，不是 MUP 自造的约定——金样 tif 的
+         GTRasterTypeGeoKey=2（tiepoint 指像元中心，GDAL 把 gt 原点移到像元左上角，
+         即 -sx/2、+sy/2）；GTRasterTypeGeoKey=1/缺省（PixelIsArea）时 **不位移**。
+         四角 xy 已用 MUP 自家投影栈（MTDProjectionConvertion 反射探针）逐角确证与金样
+         逐位一致。本模块纯 Python 反算与之残差：
          lon ≤ 2.2e-11°，lat ≤ 4.3e-8°（≈4.8mm，DotSpatial 子午线弧长实现差，footprint 无影响）。
+      3) 导入侧的投影是 **用户选的那个**（MTDGeoDataService.ComputeFootprint →
+         MTDGisFileHelper.getBoundingBoxInWGS84(file, projection.WKT, 1)），tif 自带 WKT
+         不参与；空 WKT（未选投影）则原值直通。GeoData.Epsg 必须能在 MUP 内置投影目录
+         （MTDGisTools.Resources.ProjectionList）解析：目录含 4326/4610/4214 等 318 条
+         地理坐标系，**不含 EPSG:4490（CGCS2000 地理）**。经纬度 tif 按 4326 登记
+         （坐标数值不变；CGCS2000 与 WGS84 差异厘米级，目录内没有 4490）。
   · 消费端：GeoData+Files 两行冷启动即被「地理信息数据」识别（codebuddy PoC 用户复核通过）；
     站点挂载消费端亦被识别（地形面板无点击列出 TIF）；投影双重卡点根因 =
     WKT 硬编码字符串全等比较（必须用官方 725 字符串）+ dbo.Cases 中心坐标漏更。
@@ -107,6 +118,10 @@ __all__ = [
     "ElevationSamplingError",
     "sample_ground_elevations",
     "footprint_corners",
+    "detect_tif_epsg",
+    "catalog_epsg",
+    "infer_tif_epsg",
+    "declared_epsg_mismatch",
     "footprint_json",
     "tm_forward",
     "tm_inverse",
@@ -440,13 +455,122 @@ def _declared_epsg(meta: GeoTiffMeta) -> Optional[int]:
         return None
 
 
+# MUP 内置投影目录（MTDGisTools.Resources.ProjectionList，REA 2026-11-26）已确认存在的
+# 地理坐标系：4326 WGS84、4610 Xian 1980、4214 Beijing 1954。目录里 **没有 4490**
+# （CGCS2000 地理坐标），所以经纬度 tif 按 4326 登记，不能回显 4490。
+MUP_CATALOG_GEOGRAPHIC_EPSGS = frozenset({4326, 4610, 4214})
+# 经纬度数值在 4490（CGCS2000）与 4326（WGS84）下完全相同（差异在基准，厘米级），
+# 登记 MUP 目录能解析的 4326；见 mup_terrain_import 模块头第 3 条证据。
+_GEOGRAPHIC_TO_MUP_CATALOG = {4326: 4326, 4490: 4326, 4610: 4610, 4214: 4214}
+
+
+def detect_tif_epsg(meta: GeoTiffMeta) -> Optional[int]:
+    """tif **自身声明**、且 MUP 投影目录能解析的 EPSG；未声明返回 None。
+
+    取值规则（只读 GeoKeys，不看坐标量级，因此可作写库前的一致性判据）：
+      · ProjectedCSTypeGeoKey(3072) 存在且非 0/32767 → 该投影 EPSG；
+      · 3072=32767 或带 TM 投影键（ProjCoordTrans/ProjFalseEasting/GTModelType=1）
+        → 文件是 user-defined 投影，返回 None（只能人工给目录内 EPSG，金样先例）；
+      · 否则看 GeographicTypeGeoKey(2048)：4490 折成 4326（MUP 目录无 4490，
+        数值不变）；4326/4610/4214 原样；
+      · 都没有 → None。
+    """
+    projected = int(meta.epsg or 0)
+    if projected and projected != EPSG_USER_DEFINED:
+        return projected
+    geokeys = meta.geokeys or {}
+    if (projected == EPSG_USER_DEFINED
+            or geokeys.get("ProjCoordTransGeoKey") is not None
+            or geokeys.get("ProjFalseEastingGeoKey") is not None
+            or geokeys.get("GTModelTypeGeoKey") == 1):
+        return None
+    geographic = int(meta.geographic_epsg or 0)
+    if geographic in _GEOGRAPHIC_TO_MUP_CATALOG:
+        return _GEOGRAPHIC_TO_MUP_CATALOG[geographic]
+    return None
+
+
+def catalog_epsg(epsg: Optional[int]) -> Optional[int]:
+    """任意来源的 EPSG → MUP 内置投影目录可登记的 EPSG；0/32767/None → None。
+
+    供只有 GeoKeyDirectory、没有 geotransform 的最小 tif（CRS-only 读取）统一
+    4490→4326 的口径；有 GeoTiffMeta 时仍以 detect_tif_epsg 为准（判据 owner）。
+    """
+    value = int(epsg or 0)
+    if value in (0, EPSG_USER_DEFINED):
+        return None
+    return _GEOGRAPHIC_TO_MUP_CATALOG.get(value, value)
+
+
+def declared_epsg_mismatch(meta: GeoTiffMeta, target_epsg: int) -> str:
+    """写库前投影一致性提示；一致（或文件未声明投影）返回空串。
+
+    单一口径 owner：地形/粗糙度两个写者都调用这里，避免各自复写 `meta.epsg` 判据
+    而漏掉地理坐标系（3072 不存在、只有 2048）的情形。
+    """
+    declared = detect_tif_epsg(meta)
+    if declared is None or int(target_epsg) == int(declared):
+        return ""
+    text = ("--target-epsg({}) 与 tif 声明的 EPSG:{} 不一致；请传与文件一致的投影"
+            .format(target_epsg, declared))
+    if int(meta.geographic_epsg or 0) == 4490 and declared == 4326:
+        text += ("（tif GeoKeys 是 EPSG:4490 CGCS2000 经纬度；MUP 内置投影目录没有 4490，"
+                 "统一登记 4326，经纬度数值不变）")
+    elif declared in GEOGRAPHIC_EPSGS:
+        text += ("（tif 是经纬度 GeoTIFF：target-epsg 应为 EPSG:{}，坐标即经纬度）"
+                 .format(declared))
+    return text
+
+
+def _bbox_looks_geographic(meta: GeoTiffMeta) -> bool:
+    """角点量级像经纬度（|x|≤180、|y|≤90）。只作无投影声明时的推断依据。"""
+    b = meta.bbox or {}
+    try:
+        values = [float(b[key]) for key in ("xmin", "xmax", "ymin", "ymax")]
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not all(math.isfinite(value) for value in values):
+        return False
+    xmin, xmax, ymin, ymax = values
+    return (-180.0 <= xmin <= 180.0 and -180.0 <= xmax <= 180.0
+            and -90.0 <= ymin <= 90.0 and -90.0 <= ymax <= 90.0)
+
+
+def infer_tif_epsg(meta: GeoTiffMeta) -> tuple[Optional[int], str]:
+    """自动填写 target-epsg 的推断：(EPSG|None, 依据码)。
+
+    依据码：geokeys=文件 GeoKeys 声明（可靠）；degrees=文件无投影声明但坐标量级
+    像经纬度 → 推断 4326（**推断**，调用方必须在提示里说明）；空串=无法判断。
+    写库前的一致性判据请用 detect_tif_epsg（不含 degrees 推断）。
+    """
+    declared = detect_tif_epsg(meta)
+    if declared is not None:
+        return declared, "geokeys"
+    geokeys = meta.geokeys or {}
+    if (int(meta.epsg or 0) == EPSG_USER_DEFINED
+            or geokeys.get("ProjCoordTransGeoKey") is not None
+            or geokeys.get("ProjFalseEastingGeoKey") is not None
+            or geokeys.get("GTModelTypeGeoKey") == 1):
+        return None, ""
+    if _bbox_looks_geographic(meta):
+        return 4326, "degrees"
+    return None, ""
+
+
+def _pixel_is_point(meta: GeoTiffMeta) -> bool:
+    """GTRasterTypeGeoKey=2 ⇒ tiepoint 是像元中心（GDAL 会把 gt 原点平移半个像元）。"""
+    return meta.geokeys.get("GTRasterTypeGeoKey") == 2
+
+
 def _pixel_coords(meta: GeoTiffMeta, x: float, y: float) -> Optional[tuple[int, int]]:
     """(x, y) → 最近邻像元 (row, col)；不在栅格命名范围内返回 None。
 
-    约定跟随 MUP 自身：金样观测（见本模块文件头「本轮新观测」第 2 条）表明 MUP 把
-    ModelTiepoint 当 (0,0) 像元**中心**（footprint 整体西移 sx/2、北移 sy/2），
-    不论 GeoKey 写的是 PixelIsArea 还是 PixelIsPoint。这里用同一约定取最近像元，
-    使采样值尽量等于 MUP 在同一坐标上会用的地形值。
+    像元中心口径跟 GDAL geotransform（REA 2026-11-26 证据）：
+      · PixelIsPoint（1025=2）：tiepoint 是 (0,0) 像元中心 ⇒ 像元中心在
+        bbox_min + i*sx（bbox 为 tiepoint 起算），用 round(v)；
+      · PixelIsArea（1025=1/缺省）：tiepoint 是像元左上角 ⇒ 像元中心在
+        bbox_min + (i+0.5)*sx，用 floor(v)（边界落右侧/下侧像元）。
+    旧写法对两种情况都用 round(v)，PixelIsArea 的 DEM 会整体偏一个像元。
     """
     sx, sy = float(meta.pixel_scale_x), float(meta.pixel_scale_y)
     if sx <= 0 or sy <= 0:
@@ -455,8 +579,9 @@ def _pixel_coords(meta: GeoTiffMeta, x: float, y: float) -> Optional[tuple[int, 
     if not (bbox["xmin"] <= x <= bbox["xmax"] and bbox["ymin"] <= y <= bbox["ymax"]):
         return None
     # floor(v+0.5) 而非 round()：后者是 banker's rounding（0.5→0），边界像元会漂。
-    col = int(math.floor((x - bbox["xmin"]) / sx + 0.5))
-    row = int(math.floor((bbox["ymax"] - y) / sy + 0.5))
+    half = 0.5 if _pixel_is_point(meta) else 0.0
+    col = int(math.floor((x - bbox["xmin"]) / sx + half))
+    row = int(math.floor((bbox["ymax"] - y) / sy + half))
     if not (0 <= row < meta.height and 0 <= col < meta.width):
         return None
     return row, col
@@ -653,7 +778,9 @@ SUPPORTED_TM_PARAMS: dict[int, tuple] = {
     **_utm_series(32601, False),                        # WGS84 UTM north
     **_utm_series(32701, True),                         # WGS84 UTM south
 }
-GEOGRAPHIC_EPSGS = {4326: "WGS84", 4490: "CGCS2000"}  # 地理坐标：四角即经纬度
+# 地理坐标系：四角即经纬度直通（MUP 用用户选的投影 WKT 走 ProjNet，地理 CRS 同样支持）。
+# 4490 只用于数值直通；登记进库时按 MUP 目录折成 4326（目录无 4490），见 detect_tif_epsg。
+GEOGRAPHIC_EPSGS = {4326: "WGS84", 4490: "CGCS2000", 4610: "Xian 1980", 4214: "Beijing 1954"}
 
 
 def resolve_epsg_params(epsg: int) -> Optional[tuple[str, float, float, float, float]]:
@@ -818,11 +945,26 @@ def _zone_offset_limit(epsg: int, param_src: str) -> tuple[float, str]:
     return _EASTING_SANITY_LIMIT_M, "EPSG:{}".format(epsg)
 
 
-def _zone_epsg_hint(epsg: int, x: float, y: float) -> str:
-    """按坐标量级/带号前缀给候选 EPSG（只作提示，不改判定）。"""
+def _zone_epsg_hint(epsg: int, x: float, y: float,
+                    meta: Optional[GeoTiffMeta] = None) -> str:
+    """按坐标量级/带号前缀/tif 声明给候选 EPSG（只作提示，不改判定）。"""
+    declared = detect_tif_epsg(meta) if meta is not None else None
+    inferred, source = (None, "") if meta is None else infer_tif_epsg(meta)
+    suggestion = declared if declared is not None else (
+        inferred if source == "degrees" else None)
+    if suggestion is not None and int(suggestion) != int(epsg):
+        if suggestion in GEOGRAPHIC_EPSGS:
+            basis = ("tif GeoKeys 声明" if declared is not None
+                     else "坐标量级判断（tif 无投影声明）")
+            return ("坐标量级像经纬度（x≈{:g}, y≈{:g}）；按{}，target-epsg 应为 "
+                    "EPSG:{}（MUP 投影目录内的地理坐标系，四角即经纬度）".format(
+                        x, y, basis, suggestion))
+        return ("tif GeoKeys 声明投影 EPSG:{}；请把 target-epsg 改为 EPSG:{}（当前 EPSG:{}）"
+                .format(suggestion, suggestion, epsg))
     if abs(x) < 1_000 and abs(y) < 1_000:
         return ("坐标量级像经纬度（x≈{:g}, y≈{:g}），而 EPSG:{} 是投影坐标系"
-                "（坐标应为米）".format(x, y, epsg))
+                "（坐标应为米）；请把 target-epsg 改为 EPSG:4326（WGS 84，MUP 投影目录内）"
+                .format(x, y, epsg))
     prefix = int(abs(float(x)) // 1_000_000)
     if 13 <= prefix <= 23 and 4491 <= epsg <= 4512:
         return ("按坐标带号前缀 {}，同族候选 EPSG:{}（带号前缀）/ EPSG:{}（中央经线）"
@@ -844,7 +986,8 @@ def _zone_epsg_hint(epsg: int, x: float, y: float) -> str:
 
 
 def _zone_easting_problem(epsg: int, params: tuple, param_src: str,
-                          corners_xy: list[tuple[float, float]]
+                          corners_xy: list[tuple[float, float]],
+                          meta: Optional[GeoTiffMeta] = None
                           ) -> Optional[mw.ImportResult]:
     """角点东距与假东相差超出量级上限 → INPUT（含 EPSG 候选提示）。"""
     limit, family = _zone_offset_limit(epsg, param_src)
@@ -853,7 +996,7 @@ def _zone_easting_problem(epsg: int, params: tuple, param_src: str,
     dx = worst[0] - fe
     if abs(dx) <= limit:
         return None
-    hint = _zone_epsg_hint(epsg, worst[0], worst[1])
+    hint = _zone_epsg_hint(epsg, worst[0], worst[1], meta)
     message = ("tif 坐标与 {} 的假东不相容：@({:g},{:g}) 相对假东 {:g} 差 {:+.1f} km"
                "（内置上限 ±{:.0f} km）。{}。请核对工作簿 target-epsg/--target-epsg；"
                "无法确定投影时可用 --footprint-json 提供四角").format(
@@ -905,27 +1048,109 @@ def _tm_inverse_refined(x: float, y: float, params: tuple,
     return None
 
 
+def _declared_projection_hint(meta: GeoTiffMeta) -> str:
+    """文件声明/像的投影是谁（给冲突/越界消息用）。"""
+    projected = int(meta.epsg or 0)
+    if projected and projected != EPSG_USER_DEFINED:
+        return "EPSG:{}".format(projected)
+    geokeys = meta.geokeys or {}
+    if (projected == EPSG_USER_DEFINED
+            or geokeys.get("ProjCoordTransGeoKey") is not None
+            or geokeys.get("ProjFalseEastingGeoKey") is not None):
+        return "user-defined 投影（32767，GeoKeys 自带 TM 参数）"
+    return ""
+
+
+def _geographic_footprint(meta: GeoTiffMeta, epsg: int,
+                          corners_xy: list[tuple[float, float]]) -> ImportResult:
+    """地理坐标系目标：四角就是经纬度（MUP 用选中投影 WKT 走 ProjNet，地理 CRS 直通）。
+
+    fail-closed：tif 若声明了投影坐标系（TM GeoKeys / 3072 / GTModelType=1），
+    与地理 target-epsg 冲突 → INPUT；角点量级不像经纬度（如米制坐标）→ INPUT。
+    """
+    params = _params_from_geokeys(meta.geokeys)
+    projected = int(meta.epsg or 0)
+    if params is not None or meta.geokeys.get("GTModelTypeGeoKey") == 1 \
+            or (projected and projected != EPSG_USER_DEFINED):
+        declared = _declared_projection_hint(meta) or "投影坐标系"
+        return mw.ImportResult(
+            False, mw.ImportCode.INPUT,
+            "tif 是投影坐标系（{}），与地理目标 EPSG:{} 冲突；请把 target-epsg "
+            "改为文件声明的投影 EPSG（user-defined 32767 时可选目录内同参数 EPSG）"
+            .format(declared, epsg))
+    angular_unit = meta.geokeys.get("GeogAngularUnitsGeoKey")
+    if isinstance(angular_unit, int) and angular_unit != 9102:
+        return mw.ImportResult(
+            False, mw.ImportCode.UNSUPPORTED,
+            "tif 角度单位不是度（GeogAngularUnitsGeoKey={}）；请导出以度为单位的 "
+            "GeoTIFF 或用 --footprint-json 提供四角".format(angular_unit))
+    for x, y in corners_xy:
+        if not (math.isfinite(x) and math.isfinite(y)) \
+                or not (-180.0 <= x <= 360.0) or not (-90.0 <= y <= 90.0):
+            declared = _declared_projection_hint(meta)
+            if declared.startswith("user-defined"):
+                fix = ("文件是 user-defined 投影（32767）；请按实际投影选择 MUP "
+                       "目录内 EPSG")
+            elif declared:
+                fix = "文件声明的投影是 {}，请把 target-epsg 改为该 EPSG".format(declared)
+            else:
+                fix = "tif 没有可用的投影声明；若坐标是米制投影请给对应 target-epsg"
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                "target-epsg=EPSG:{} 是地理坐标系（度），但 tif 角点 @({:g},{:g}) "
+                "不像经纬度（经度限 ±180/360、纬度限 ±90）。{}；无法确定时可用 "
+                "--footprint-json 提供四角".format(epsg, x, y, fix))
+    return mw.ImportResult(
+        True, mw.ImportCode.OK, "footprint 四角计算完成",
+        data={"corners": [(x, y) for x, y in corners_xy],
+              "ring_order": "NW,NE,SE,SW",
+              "param_source": "geographic", "refined_corners": 0})
+
+
 def footprint_corners(meta: GeoTiffMeta, epsg: Optional[int] = None) -> ImportResult:
     """footprint 四角 WGS84 经纬度，角序与金样一致（NW→NE→SE→SW，闭合环由 footprint_json 补）。
 
-    两个金样观测（2026-11-04 对 GUI 金样 tif/行独立复算）：
-    1. MUP 把 ModelTiepoint 当作 (0,0) 像元的**中心** ⇒ footprint = 栅格矩形
-       整体西移 sx/2、北移 sy/2（金样四角逐角复算 dlon≤2e-11 / dlat≤4e-8）。
-    2. 投影参数优先取 tif 自身 GeoKeys（金样 tif 即 user-defined CRS 32767 + 完整 TM
-       GeoKeys + WGS84 椭球）；GeoKeys 不完整时才回退 --target-epsg 的内置参数表。
-    地理坐标系（4326/4490）四角即经纬度直通。
+    算法对齐 MUP 的导入路径（REA 2026-11-26 证据，见模块头第 2/3 条）：
+    `MTDGeoDataService.ComputeFootprint` → `MTDGisFileHelper.getBoundingBoxInWGS84(
+    file, projection.WKT, 1)` → `MTDGISRasterReader.GetBoundingBoxInWGS84`：
+      · 用 GDAL geotransform 在像元**角点** (0,0)/(0,H)/(W,0)/(W,H) 取 bbox
+        （GetTransformedPosition: x=gt0+gt1*px+gt2*py, y=gt3+gt4*px+gt5*py）；
+      · 用**用户选中的**投影 WKT 做 ProjNet 变换到 WGS84；空 WKT 原值直通。
+    GDAL 的 gt 原点永远是像元左上角：tif 写 GTRasterTypeGeoKey=2（PixelIsPoint，
+    tiepoint=像元中心）时 GDAL 把原点平移 -sx/2、+sy/2 ——金样观测的西移/北移即此，
+    PixelIsArea（1025=1/缺省）不平移。本函数按同一口径取四角。
+    投影参数优先取 tif 自身 GeoKeys（金样 tif 即 user-defined CRS 32767 + 完整 TM
+    GeoKeys + WGS84 椭球）；GeoKeys 不完整时才回退 --target-epsg 的内置参数表。
+    地理坐标系（4326/4490/4610/4214）四角即经纬度直通，并拒绝投影 tif 冒充地理。
     """
-    epsg = int(epsg if epsg is not None else (meta.epsg or 0))
+    epsg = int(epsg if epsg is not None
+               else (detect_tif_epsg(meta) or meta.epsg or meta.geographic_epsg or 0))
+    b = meta.bbox
+    half = _pixel_is_point(meta)
+    hx = meta.pixel_scale_x / 2.0 if half else 0.0
+    hy = meta.pixel_scale_y / 2.0 if half else 0.0
+    corners_xy = [(b["xmin"] - hx, b["ymax"] + hy), (b["xmax"] - hx, b["ymax"] + hy),
+                  (b["xmax"] - hx, b["ymin"] + hy), (b["xmin"] - hx, b["ymin"] + hy)]
+    if epsg in GEOGRAPHIC_EPSGS:
+        return _geographic_footprint(meta, epsg, corners_xy)
     params = _params_from_geokeys(meta.geokeys)
     param_src = "geokeys"
     if params is None:
         params = resolve_epsg_params(epsg)
         param_src = "epsg_table"
     if params is None:
+        declared = detect_tif_epsg(meta)
+        hint = ""
+        if declared is not None and declared != epsg:
+            hint = "；tif 自身声明 EPSG:{}，请把 target-epsg 改为该值".format(declared)
+        elif _bbox_looks_geographic(meta):
+            hint = ("；tif 角点量级像经纬度，请把 target-epsg 改为 EPSG:4326"
+                    "（WGS 84，MUP 投影目录内）")
         return mw.ImportResult(
             False, mw.ImportCode.UNSUPPORTED,
             f"EPSG:{epsg} 不在内置投影参数表且 tif GeoKeys 未定义完整 TM 参数，"
-            "无法计算 WGS84 footprint；请用 --footprint-json 提供四角 GeoJSON",
+            "无法计算 WGS84 footprint；请用 --footprint-json 提供四角 GeoJSON"
+            + hint,
             data={"supported": sorted(SUPPORTED_TM_PARAMS) + sorted(GEOGRAPHIC_EPSGS)})
     if param_src == "geokeys":
         # 单位不可解释时宁可拒绝，也不按度/米硬算出一份错 footprint。
@@ -942,37 +1167,30 @@ def footprint_corners(meta: GeoTiffMeta, epsg: Optional[int] = None) -> ImportRe
                 "tif 角度单位不是度（GeogAngularUnitsGeoKey={}）；暂不支持该角度单位，"
                 "请导出以度为单位的 GeoTIFF 或用 --footprint-json 提供四角"
                 .format(angular_unit))
-    b = meta.bbox
-    hx, hy = meta.pixel_scale_x / 2.0, meta.pixel_scale_y / 2.0
-    corners_xy = [(b["xmin"] - hx, b["ymax"] + hy), (b["xmax"] - hx, b["ymax"] + hy),
-                  (b["xmax"] - hx, b["ymin"] + hy), (b["xmin"] - hx, b["ymin"] + hy)]
     refined = 0
-    if epsg in GEOGRAPHIC_EPSGS and param_src == "epsg_table":
-        corners = [(x, y) for x, y in corners_xy]  # 已是 (lon, lat)
-    else:
-        problem = _zone_easting_problem(epsg, params, param_src, corners_xy)
-        if problem is not None:
-            return problem
-        corners = []
-        for x0, y0 in corners_xy:
-            lat, lon = tm_inverse(x0, y0, params)
-            err = _closure_error_m(x0, y0, lat, lon, params)
-            if err > _TM_CLOSURE_TOLERANCE_M:
-                fixed = _tm_inverse_refined(x0, y0, params)
-                if fixed is not None:
-                    lat2, lon2 = fixed
-                    err2 = _closure_error_m(x0, y0, lat2, lon2, params)
-                    if err2 <= _TM_CLOSURE_TOLERANCE_M:
-                        lat, lon, err = lat2, lon2, err2
-                        refined += 1
-            if err > _TM_CLOSURE_TOLERANCE_M:
-                return mw.ImportResult(
-                    False, mw.ImportCode.VERIFY,
-                    "投影往返闭合超差（>1mm）@({:g},{:g})：偏差 {:.3f} mm"
-                    "（EPSG:{}，参数来源：{}）；若坐标带号/单位与 EPSG 不符，"
-                    "请核对 target-epsg 或用 --footprint-json 提供四角".format(
-                        x0, y0, err * 1000.0, epsg, param_src))
-            corners.append((lon, lat))
+    problem = _zone_easting_problem(epsg, params, param_src, corners_xy, meta)
+    if problem is not None:
+        return problem
+    corners = []
+    for x0, y0 in corners_xy:
+        lat, lon = tm_inverse(x0, y0, params)
+        err = _closure_error_m(x0, y0, lat, lon, params)
+        if err > _TM_CLOSURE_TOLERANCE_M:
+            fixed = _tm_inverse_refined(x0, y0, params)
+            if fixed is not None:
+                lat2, lon2 = fixed
+                err2 = _closure_error_m(x0, y0, lat2, lon2, params)
+                if err2 <= _TM_CLOSURE_TOLERANCE_M:
+                    lat, lon, err = lat2, lon2, err2
+                    refined += 1
+        if err > _TM_CLOSURE_TOLERANCE_M:
+            return mw.ImportResult(
+                False, mw.ImportCode.VERIFY,
+                "投影往返闭合超差（>1mm）@({:g},{:g})：偏差 {:.3f} mm"
+                "（EPSG:{}，参数来源：{}）；若坐标带号/单位与 EPSG 不符，"
+                "请核对 target-epsg 或用 --footprint-json 提供四角".format(
+                    x0, y0, err * 1000.0, epsg, param_src))
+        corners.append((lon, lat))
     return mw.ImportResult(True, mw.ImportCode.OK, "footprint 四角计算完成",
                            data={"corners": corners, "ring_order": "NW,NE,SE,SW",
                                  "param_source": param_src,
@@ -1609,14 +1827,13 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
             "不复用/不删既有行）")
 
     # 投影一致性：GeoData.Epsg 以 --target-epsg（调用方权威，GUI 同样从目录/用户选择得出）
-    # 为准；tif GeoKeys 若携带真实 EPSG 且与之不一致则拒（user-defined 32767 允许——金样正是此形态）。
-    file_epsg = meta.epsg
-    if file_epsg is not None and file_epsg not in (0, EPSG_USER_DEFINED) \
-            and int(target_epsg) != int(file_epsg):
+    # 为准；tif 声明的 EPSG（含只有 2048 的地理坐标系）若与之不一致则拒
+    # （user-defined 32767 允许——金样正是此形态）。判据 owner = detect_tif_epsg。
+    mismatch = declared_epsg_mismatch(meta, int(target_epsg))
+    if mismatch:
         return mw.ImportResult(
             False, mw.ImportCode.INPUT,
-            f"--target-epsg({target_epsg}) 与 tif GeoKeys({file_epsg}) 不一致；"
-            "请传与文件一致的投影（user-defined CRS 可任选目录内 EPSG，金样先例 32767+4531）")
+            mismatch + "（user-defined CRS 可任选目录内 EPSG，金样先例 32767+4531）")
     epsg = int(target_epsg)
 
     if footprint_override:
