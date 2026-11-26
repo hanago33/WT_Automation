@@ -530,6 +530,10 @@ CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
 - `--vault-root` 必须显式给出；采用文件必须落在该根之下（组件级比较，`..`/软链/
   不同盘越界一律 `INPUT` 拒绝）；
 - `--target-epsg` 必须与 tif GeoKeys 一致（user-defined 32767 可任选）；
+- footprint 计算有两级守卫：先核对角点东距与假东（内置上限 ±600 km，专抓带号
+  前缀/单位错配），对不上即 `INPUT` 并给出候选 EPSG（如带号前缀 39 ↔ 4527/4548）；
+  带内靠带边/高纬的级数截断误差（>1 mm）会先做牛顿修正，仍超 1 mm 才报 `VERIFY`。
+  报「假东不相容」时先核对工作簿 `target-epsg` 与 tif 坐标的带号前缀/单位；
 - 同名 Title 或同 Path 已存在 ⇒ `CONFLICT` 拒绝；默认 dry-run，`--apply` 才写；
 - 写后校验：两行计数、`Hash`=16 字节 MD5、`Size`、`RemoteStatus=0`、扩展名
   （`.tif`→5、`.tiff`→6）、Title/Path、vault 文件 MD5（FTP vault 默认按 `SIZE`

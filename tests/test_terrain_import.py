@@ -32,7 +32,8 @@ GOLD_W, GOLD_H, GOLD_SCALE = 906, 1292, 15.0
 
 def _write_tif(path: Path, width=GOLD_W, height=GOLD_H, sx=GOLD_SCALE, sy=GOLD_SCALE,
                tie=GOLD_TIEPOINT, projected_epsg=None, user_defined=True,
-               nodata="-32767", bigtiff=False, bad_magic=False, with_geo=True):
+               nodata="-32767", bigtiff=False, bad_magic=False, with_geo=True,
+               linear_unit=9001, angular_unit=None):
     """合成最小 GeoTIFF（float32、单条带、GeoKeys 与金样同形态）。"""
     geokeys = []
     doubles = []
@@ -40,17 +41,20 @@ def _write_tif(path: Path, width=GOLD_W, height=GOLD_H, sx=GOLD_SCALE, sy=GOLD_S
         if user_defined:
             geokeys = [
                 (1024, 0, 1, 1), (1025, 0, 1, 2), (2048, 0, 1, 4326), (2056, 0, 1, 7030),
-                (3072, 0, 1, 32767), (3075, 0, 1, 1), (3076, 0, 1, 9001),
+                (3072, 0, 1, 32767), (3075, 0, 1, 1), (3076, 0, 1, linear_unit),
                 (3080, 0, 1, 129), (3082, 34736, 1, 0), (3092, 34736, 1, 1),
             ]
             doubles = [43500000.0, 1.0]
         else:
             geokeys = [
                 (1024, 0, 1, 1), (2048, 0, 1, 4490), (2056, 0, 1, 1024),
-                (3072, 0, 1, projected_epsg or 4531), (3075, 0, 1, 1), (3076, 0, 1, 9001),
+                (3072, 0, 1, projected_epsg or 4531), (3075, 0, 1, 1),
+                (3076, 0, 1, linear_unit),
                 (3080, 0, 1, 129), (3082, 34736, 1, 0), (3092, 34736, 1, 1),
             ]
             doubles = [43500000.0, 1.0]
+        if angular_unit is not None:
+            geokeys.append((2054, 0, 1, angular_unit))
 
     pixel = b"\x00\x00\x00\x00" * width * height
     entries = []          # (tag, type, count, raw_value_or_None, external_bytes)
@@ -184,6 +188,8 @@ class TestTerrainImportUnit(unittest.TestCase):
             fp = t.footprint_corners(meta, 4531)
             self.assertTrue(fp.ok, fp.message)
             self.assertEqual(fp.data["param_source"], "geokeys")
+            # 金样离 CM 很近：走原级数、不触发牛顿修正（FootprintJSON 字节口径不变）
+            self.assertEqual(fp.data["refined_corners"], 0)
             for (lon, lat), (glon, glat) in zip(fp.data["corners"], GOLD_CORNERS):
                 self.assertLess(abs(lon - glon), 1e-7, "lon 偏差超限")
                 self.assertLess(abs(lat - glat), 1e-7, "lat 偏差超限")
@@ -231,6 +237,85 @@ class TestTerrainImportUnit(unittest.TestCase):
             self.assertIsNone(t._params_from_geokeys({}))
             fp = t.footprint_corners(meta, 25832)
             self.assertEqual(fp.code, t.ImportCode.UNSUPPORTED)
+
+    def test_far_easting_closes_by_refinement(self):
+        """带内靠带边（UTM 33N，离 CM 约 250 km、50°N）：截断误差 >1mm 不得误拒。
+
+        回归（2026-11-26 内网）：合法分幅因 7 阶截断级数闭合超 1mm 被判 VERIFY。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "edge.tif", with_geo=False,
+                           tie=(750000.0, 5600000.0))
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            params = t.resolve_epsg_params(32633)
+            x0, y0 = meta.bbox["xmin"], meta.bbox["ymax"]
+            lat, lon = t.tm_inverse(x0, y0, params)
+            self.assertGreater(
+                t._closure_error_m(x0, y0, lat, lon, params),
+                t._TM_CLOSURE_TOLERANCE_M, "用例前提：原始级数须超 1mm")
+            fp = t.footprint_corners(meta, 32633)
+            self.assertTrue(fp.ok, fp.message)
+            self.assertGreaterEqual(fp.data["refined_corners"], 1)
+            clon, clat = fp.data["corners"][0]
+            cx0 = meta.bbox["xmin"] - meta.pixel_scale_x / 2.0
+            cy0 = meta.bbox["ymax"] + meta.pixel_scale_y / 2.0
+            self.assertLess(t._closure_error_m(cx0, cy0, clat, clon, params), 1e-3)
+            self.assertAlmostEqual(clon, 15.0, delta=4.0)   # UTM 33N 中央经线 15°E 以东
+            self.assertAlmostEqual(clat, 50.4, delta=0.5)
+
+    def test_wide_tile_within_sanity_limit_is_accepted(self):
+        """跨带边的大分幅（离 CM 300 km）不应被一刀切拒绝：守卫只抓量级错配。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "wide.tif", with_geo=False,
+                           tie=(800000.0, 5153911.0), width=4, height=4)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            fp = t.footprint_corners(meta, 4552)   # CM 129°、假东 500 km
+            self.assertTrue(fp.ok, fp.message)
+            self.assertGreaterEqual(fp.data["refined_corners"], 1)
+
+    def test_prefixed_zone_mismatch_is_actionable(self):
+        """坐标带号前缀与 EPSG 不相容（39.5M vs 4531 假东 43.5M）→ INPUT + 候选 EPSG。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "prefix.tif", with_geo=False,
+                           tie=(39500000.0, 5153911.0), width=4, height=4)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            fp = t.footprint_corners(meta, 4531)
+            self.assertEqual(fp.code, t.ImportCode.INPUT)
+            self.assertIn("假东", fp.message)
+            self.assertIn("4527", fp.message)   # 带号前缀 39 → CGCS2000 3°带 zone39
+            self.assertIn("4548", fp.message)   # 或按中央经线 117° 命名
+
+    def test_degrees_like_coordinates_are_refused(self):
+        """把经纬度当投影坐标（EPSG:4531 + x≈129）→ INPUT 且提示量级像经纬度。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "degrees.tif", with_geo=False,
+                           tie=(129.6, 46.5), width=4, height=4)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            fp = t.footprint_corners(meta, 4531)
+            self.assertEqual(fp.code, t.ImportCode.INPUT)
+            self.assertIn("像经纬度", fp.message)
+
+    def test_non_metric_projection_units_are_refused(self):
+        """GeoKeys 声明非米/非度的单位 → UNSUPPORTED（不按米/度硬算出错 footprint）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_tif(Path(tmp) / "feet.tif", linear_unit=9002)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            fp = t.footprint_corners(meta, 4531)
+            self.assertEqual(fp.code, t.ImportCode.UNSUPPORTED)
+            self.assertIn("9002", fp.message)
+            p2 = _write_tif(Path(tmp) / "radian.tif", angular_unit=9101)
+            meta2 = t.parse_geotiff(p2).data["meta_obj"]
+            fp2 = t.footprint_corners(meta2, 4531)
+            self.assertEqual(fp2.code, t.ImportCode.UNSUPPORTED)
+            self.assertIn("9101", fp2.message)
+
+    def test_refined_inverse_refuses_impossible_geometry(self):
+        """前向映射根本够不到目标点（椭球 a=1 m）→ 修正返回 None，不伪造四角。"""
+        params = ((1.0, 298.257222101), 129.0, 500000.0, 0.0, 1.0)
+        x, y = 43_500_000.0, 5_000_000.0
+        lat, lon = t.tm_inverse(x, y, params)
+        self.assertGreater(t._closure_error_m(x, y, lat, lon, params), 1e-3)
+        self.assertIsNone(t._tm_inverse_refined(x, y, params))
 
     def test_run_prod_guard(self):
         """--db MUPLocalDb --apply 无 --danger-write-prod → DB_GUARD（不触库不触 vault）。"""

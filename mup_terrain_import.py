@@ -205,7 +205,7 @@ GEOKEY_NAMES = {
     1024: "GTModelTypeGeoKey", 1025: "GTRasterTypeGeoKey", 1026: "GTCitationGeoKey",
     2048: "GeographicTypeGeoKey", 2049: "GeogCitationGeoKey", 2056: "GeogEllipsoidGeoKey",
     2057: "GeogSemiMajorAxisGeoKey", 2058: "GeogSemiMinorAxisGeoKey",
-    2059: "GeogInvFlatteningGeoKey",
+    2059: "GeogInvFlatteningGeoKey", 2054: "GeogAngularUnitsGeoKey",
     3072: "ProjectedCSTypeGeoKey", 3073: "PCSCitationGeoKey", 3074: "ProjectionGeoKey",
     3075: "ProjCoordTransGeoKey", 3076: "ProjLinearUnitsGeoKey", 3078: "ProjStdParallel1GeoKey",
     3080: "ProjNatOriginLongGeoKey", 3081: "ProjNatOriginLatGeoKey",
@@ -789,6 +789,122 @@ def tm_inverse(x: float, y: float, params: tuple) -> tuple[float, float]:
     return math.degrees(phi), math.degrees(lam)
 
 
+# --- footprint 两级守卫：参数相容（假东）→ 数值闭合（级数截断）---------------
+# 1) 参数相容：横轴墨卡托的假东/假北参数只有在「角点与假东的距离在同一条
+#    坐标系的量级」时才有意义。统一上限 ±600 km：带号前缀错配是整百万米
+#    （≥1000 km）、经纬度当米用是上千万米、英尺/米混用是数千万米，都会先被
+#    拦下并报 INPUT（附候选 EPSG）；而「跨多个带的大分幅」这类合法但不常见的
+#    数据（≤600 km）不会被一刀切拒绝，交给闭环修正。注：只查东距（x-fe）；
+#    北距（y-fn）随纬度可达数千公里，不能按带宽设限。
+# 2) 数值闭合：tm_forward/tm_inverse 是 EPSG 7-2 截断级数，离中央经线越远
+#    截断误差越大（50°N、离 CM 500 km 约 140 mm），1 mm 闭合门限会误拒
+#    「带内但靠带边/高纬」的合法分幅。闭合超限时先做牛顿修正（把初值收敛到
+#    tm_forward 的精确逆），仍超差才判 VERIFY。近中央经线（金样）仍走原公式，
+#    保证 FootprintJSON 与 GUI 金样的字节口径不变。
+_TM_CLOSURE_TOLERANCE_M = 1e-3
+_EASTING_SANITY_LIMIT_M = 600_000.0
+
+
+def _zone_offset_limit(epsg: int, param_src: str) -> tuple[float, str]:
+    """(东距上限 m, 参数来源说明)：角点 x 与假东的允许差。"""
+    if param_src == "geokeys":
+        return _EASTING_SANITY_LIMIT_M, "tif 自带 GeoKeys"
+    if 4491 <= epsg <= 4512:
+        return _EASTING_SANITY_LIMIT_M, "6° 带（EPSG 4491–4512）"
+    if 4513 <= epsg <= 4554 or 2349 <= epsg <= 2369:
+        return _EASTING_SANITY_LIMIT_M, "3° 带（EPSG 4513–4554/2349–2369）"
+    if 32601 <= epsg <= 32660 or 32701 <= epsg <= 32760:
+        return _EASTING_SANITY_LIMIT_M, "UTM（EPSG 326xx/327xx）"
+    return _EASTING_SANITY_LIMIT_M, "EPSG:{}".format(epsg)
+
+
+def _zone_epsg_hint(epsg: int, x: float, y: float) -> str:
+    """按坐标量级/带号前缀给候选 EPSG（只作提示，不改判定）。"""
+    if abs(x) < 1_000 and abs(y) < 1_000:
+        return ("坐标量级像经纬度（x≈{:g}, y≈{:g}），而 EPSG:{} 是投影坐标系"
+                "（坐标应为米）".format(x, y, epsg))
+    prefix = int(abs(float(x)) // 1_000_000)
+    if 13 <= prefix <= 23 and 4491 <= epsg <= 4512:
+        return ("按坐标带号前缀 {}，同族候选 EPSG:{}（带号前缀）/ EPSG:{}（中央经线）"
+                .format(prefix, 4491 + prefix - 13, 4502 + prefix - 13))
+    if 25 <= prefix <= 45:
+        if 4513 <= epsg <= 4554:
+            return ("按坐标带号前缀 {}，同族候选 EPSG:{}（带号前缀）/ EPSG:{}（中央经线）"
+                    .format(prefix, 4513 + prefix - 25, 4534 + prefix - 25))
+        if 2349 <= epsg <= 2369:
+            return ("按坐标带号前缀 {}，同族候选 EPSG:{}"
+                    .format(prefix, 2349 + prefix - 25))
+    if 4513 <= epsg <= 4533 and prefix == 0:
+        return ("EPSG:{} 是带号前缀版（假东含带号）；坐标 x≈{:g} 无带号前缀，"
+                "同族对照 EPSG:{}（中央经线版）".format(epsg, x, 4534 + epsg - 4513))
+    if 4491 <= epsg <= 4501 and prefix == 0:
+        return ("EPSG:{} 是带号前缀版（假东含带号）；坐标 x≈{:g} 无带号前缀，"
+                "同族对照 EPSG:{}（中央经线版）".format(epsg, x, 4502 + epsg - 4491))
+    return ""
+
+
+def _zone_easting_problem(epsg: int, params: tuple, param_src: str,
+                          corners_xy: list[tuple[float, float]]
+                          ) -> Optional[mw.ImportResult]:
+    """角点东距与假东相差超出量级上限 → INPUT（含 EPSG 候选提示）。"""
+    limit, family = _zone_offset_limit(epsg, param_src)
+    fe = params[2]
+    worst = max(corners_xy, key=lambda p: abs(p[0] - fe))
+    dx = worst[0] - fe
+    if abs(dx) <= limit:
+        return None
+    hint = _zone_epsg_hint(epsg, worst[0], worst[1])
+    message = ("tif 坐标与 {} 的假东不相容：@({:g},{:g}) 相对假东 {:g} 差 {:+.1f} km"
+               "（内置上限 ±{:.0f} km）。{}。请核对工作簿 target-epsg/--target-epsg；"
+               "无法确定投影时可用 --footprint-json 提供四角").format(
+                   family, worst[0], worst[1], fe, dx / 1000.0, limit / 1000.0, hint)
+    return mw.ImportResult(False, mw.ImportCode.INPUT, message)
+
+
+def _closure_error_m(x: float, y: float, lat: float, lon: float, params: tuple) -> float:
+    """正算(反算(x,y)) 与 (x,y) 的闭合偏差（米）；非有限值记 inf。"""
+    xb, yb = tm_forward(lat, lon, params)
+    if not (math.isfinite(xb) and math.isfinite(yb)):
+        return math.inf
+    return math.hypot(xb - x, yb - y)
+
+
+def _tm_inverse_refined(x: float, y: float, params: tuple,
+                        max_iter: int = 6) -> Optional[tuple[float, float]]:
+    """牛顿修正 tm_inverse 初值：收敛到 tm_forward 的精确逆。
+
+    截断级数的误差只影响初值，不影响收敛终点；发散/奇异/不收敛返回 None。
+    """
+    lat, lon = tm_inverse(x, y, params)
+    for _ in range(max_iter):
+        err = _closure_error_m(x, y, lat, lon, params)
+        if err <= 1e-7:
+            return lat, lon
+        if not math.isfinite(err):
+            return None
+        h = 1e-8  # ≈1 mm 前向差分步长（度）
+        xp, yp = tm_forward(lat + h, lon, params)
+        xm, ym = tm_forward(lat - h, lon, params)
+        xq, yq = tm_forward(lat, lon + h, params)
+        xr, yr = tm_forward(lat, lon - h, params)
+        j11, j21 = (xp - xm) / (2 * h), (yp - ym) / (2 * h)
+        j12, j22 = (xq - xr) / (2 * h), (yq - yr) / (2 * h)
+        det = j11 * j22 - j12 * j21
+        if not math.isfinite(det) or abs(det) < 1e-12:
+            return None
+        ex, ey = x - (xp + xm) / 2.0, y - (yp + ym) / 2.0
+        dlat = (j22 * ex - j12 * ey) / det
+        dlon = (-j21 * ex + j11 * ey) / det
+        if not (math.isfinite(dlat) and math.isfinite(dlon)) \
+                or abs(dlat) > 5.0 or abs(dlon) > 5.0:
+            return None
+        lat += dlat
+        lon += dlon
+    if _closure_error_m(x, y, lat, lon, params) <= _TM_CLOSURE_TOLERANCE_M:
+        return lat, lon
+    return None
+
+
 def footprint_corners(meta: GeoTiffMeta, epsg: Optional[int] = None) -> ImportResult:
     """footprint 四角 WGS84 经纬度，角序与金样一致（NW→NE→SE→SW，闭合环由 footprint_json 补）。
 
@@ -811,29 +927,56 @@ def footprint_corners(meta: GeoTiffMeta, epsg: Optional[int] = None) -> ImportRe
             f"EPSG:{epsg} 不在内置投影参数表且 tif GeoKeys 未定义完整 TM 参数，"
             "无法计算 WGS84 footprint；请用 --footprint-json 提供四角 GeoJSON",
             data={"supported": sorted(SUPPORTED_TM_PARAMS) + sorted(GEOGRAPHIC_EPSGS)})
+    if param_src == "geokeys":
+        # 单位不可解释时宁可拒绝，也不按度/米硬算出一份错 footprint。
+        linear_unit = meta.geokeys.get("ProjLinearUnitsGeoKey")
+        if isinstance(linear_unit, int) and linear_unit != 9001:
+            return mw.ImportResult(
+                False, mw.ImportCode.UNSUPPORTED,
+                "tif 投影坐标不是米制（ProjLinearUnitsGeoKey={}）；暂不支持该线性单位，"
+                "请导出米制 GeoTIFF 或用 --footprint-json 提供四角".format(linear_unit))
+        angular_unit = meta.geokeys.get("GeogAngularUnitsGeoKey")
+        if isinstance(angular_unit, int) and angular_unit != 9102:
+            return mw.ImportResult(
+                False, mw.ImportCode.UNSUPPORTED,
+                "tif 角度单位不是度（GeogAngularUnitsGeoKey={}）；暂不支持该角度单位，"
+                "请导出以度为单位的 GeoTIFF 或用 --footprint-json 提供四角"
+                .format(angular_unit))
     b = meta.bbox
     hx, hy = meta.pixel_scale_x / 2.0, meta.pixel_scale_y / 2.0
     corners_xy = [(b["xmin"] - hx, b["ymax"] + hy), (b["xmax"] - hx, b["ymax"] + hy),
                   (b["xmax"] - hx, b["ymin"] + hy), (b["xmin"] - hx, b["ymin"] + hy)]
+    refined = 0
     if epsg in GEOGRAPHIC_EPSGS and param_src == "epsg_table":
         corners = [(x, y) for x, y in corners_xy]  # 已是 (lon, lat)
-        tm_params = None
     else:
+        problem = _zone_easting_problem(epsg, params, param_src, corners_xy)
+        if problem is not None:
+            return problem
         corners = []
-        for x, y in corners_xy:
-            lat, lon = tm_inverse(x, y, params)
+        for x0, y0 in corners_xy:
+            lat, lon = tm_inverse(x0, y0, params)
+            err = _closure_error_m(x0, y0, lat, lon, params)
+            if err > _TM_CLOSURE_TOLERANCE_M:
+                fixed = _tm_inverse_refined(x0, y0, params)
+                if fixed is not None:
+                    lat2, lon2 = fixed
+                    err2 = _closure_error_m(x0, y0, lat2, lon2, params)
+                    if err2 <= _TM_CLOSURE_TOLERANCE_M:
+                        lat, lon, err = lat2, lon2, err2
+                        refined += 1
+            if err > _TM_CLOSURE_TOLERANCE_M:
+                return mw.ImportResult(
+                    False, mw.ImportCode.VERIFY,
+                    "投影往返闭合超差（>1mm）@({:g},{:g})：偏差 {:.3f} mm"
+                    "（EPSG:{}，参数来源：{}）；若坐标带号/单位与 EPSG 不符，"
+                    "请核对 target-epsg 或用 --footprint-json 提供四角".format(
+                        x0, y0, err * 1000.0, epsg, param_src))
             corners.append((lon, lat))
-        tm_params = params
-    # 自检：正算闭合（毫米级）
-    if tm_params is not None:
-        for (x0, y0), (lon, lat) in zip(corners_xy, corners):
-            xb, yb = tm_forward(lat, lon, tm_params)
-            if math.hypot(xb - x0, yb - y0) > 1e-3:
-                return mw.ImportResult(False, mw.ImportCode.VERIFY,
-                                       f"投影往返闭合超差（>1mm）@({x0},{y0})")
     return mw.ImportResult(True, mw.ImportCode.OK, "footprint 四角计算完成",
                            data={"corners": corners, "ring_order": "NW,NE,SE,SW",
-                                 "param_source": param_src})
+                                 "param_source": param_src,
+                                 "refined_corners": refined})
 
 
 def _net_double_str(x: float) -> str:
