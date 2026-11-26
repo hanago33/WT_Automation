@@ -23,9 +23,16 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mup_cfd_import as cf
+import mup_context_db
+import mup_site_import as site_import
 import mup_weather_import as mw
 
 SITE_ID = "276b9616-655b-4ec5-a52b-539e01519489"
+SITE_CENTER_X, SITE_CENTER_Y = "43554124.0", "5145316.0"
+# 测试站点中心在 EPSG:4531 下反算 = 46.4407244°N；MUP 的 rlat 写法是
+# round(6) → 夹 ±[10,85] → float32 → 9 位有效数字文本（_mup_rlat_text），
+# 所以快照里应写 "46.4407234"（不是 46.4407244）。
+SITE_LAT = "46.4407234"
 CASE_ID = "3fda28d9-ba92-4aec-b7cf-a099350aed3a"
 CLIM_ID = "e61119b7-6d3c-4a04-9b6a-6d1a5e2c0001"
 TEMPLATE_ID = "31ca750d-cc60-4af1-99f6-53da268c6e80"
@@ -78,7 +85,7 @@ for _key in cf.GOLDEN_SNAPSHOT_CONSTANTS:
 
 
 def db_rows(env_rows=None, mapping_rows=None, element_rows=None, existing_rows=None,
-            site_rows=None, case_rows=None, clim_rows=None, params=None, cfd_rows=None,
+            site_rows=None, case_rows=None, clim_rows=None, params=None,
             taken_rows=None, config_rows=None):
     """按 SQL 语义返回行的 mock；显式传 [] 表示查不到，None 表示用金样默认。
 
@@ -97,8 +104,9 @@ def db_rows(env_rows=None, mapping_rows=None, element_rows=None, existing_rows=N
             # (Direction, Stability) 重复拒闸门的读取（P2-D）：默认库里没有占用
             return [] if taken_rows is None else taken_rows
         if "FROM dbo.Sites" in sql:
-            return ([[SITE_ID, "test", "43554124.0", "5145316.0"]] if site_rows is None
-                    else site_rows)
+            # 站点行带投影 WKT：NSParameters_rlat 由站点中心纬度反算（见 SITE_LAT）
+            return ([[SITE_ID, "test", SITE_CENTER_X, SITE_CENTER_Y,
+                      site_import.OFFICIAL_WKT_4531]] if site_rows is None else site_rows)
         if "FROM dbo.Cases" in sql:
             return [[CASE_ID, "testWT Case"]] if case_rows is None else case_rows
         if "dbo.Case_EnvironmentDatas" in sql:
@@ -119,13 +127,8 @@ def db_rows(env_rows=None, mapping_rows=None, element_rows=None, existing_rows=N
                 return [["1"]] if mapping_rows is None else mapping_rows
             return [["5"]] if element_rows is None else element_rows
         if "FROM dbo.CFD" in sql:
-            if "WHERE Id=" in sql:
-                # 显式模板查询：只有真的问到 TEMPLATE_ID 才算命中
-                return [[TEMPLATE_ID]] if ("'%s'" % TEMPLATE_ID) in sql else []
-            # 兜底模板查询是「Id + DATALENGTH」两列的有界样本（TOP 200）；
-            # 旧实现是 ORDER BY DATALENGTH(...) DESC 的全表排序：内网生产库
-            # 要把所有 blob 读出来再排序，120 秒都没返回（2026-11-26 第 10 步）。
-            return [[TEMPLATE_ID, "4096"]] if cfd_rows is None else cfd_rows
+            # 只有点名的模板才查库（--template-cfd Id 精确一行）；默认路径不读既有快照
+            return [[TEMPLATE_ID]] if ("'%s'" % TEMPLATE_ID) in sql else []
         return []
     return inner
 
@@ -275,7 +278,7 @@ def offline(build=None, **row_kwargs):
 def plan_for(**kwargs) -> mw.ImportResult:
     row_kwargs = {key: kwargs.pop(key) for key in
                   ("env_rows", "mapping_rows", "element_rows", "existing_rows", "site_rows",
-                   "case_rows", "clim_rows", "params", "cfd_rows", "taken_rows",
+                   "case_rows", "clim_rows", "params", "taken_rows",
                    "config_rows") if key in kwargs}
     target = cf.CfdSpec(**kwargs)
     with offline(**row_kwargs):
@@ -470,7 +473,8 @@ class TestPlanShape(unittest.TestCase):
 
         def record(pairs_payload, work_dir, timeout=120):
             captured["pairs"] = pairs_payload
-            return blob_result()
+            captured["work_dir"] = work_dir
+            return blob_default(pairs_payload, work_dir, timeout)
 
         with offline(build=record):
             res = cf.build_plan(cf.CfdSpec(site="test"), COPY_DB)
@@ -479,17 +483,20 @@ class TestPlanShape(unittest.TestCase):
         self.assertEqual(plan["directions"], GOLDEN_DIRECTIONS)
         self.assertEqual(plan["stability"], 2)
         self.assertEqual(plan["row_count"], 16)
-        self.assertEqual(plan["template_source"], "template")
+        # 默认路径是自建：不读库里既有 CFD 对象当模板
+        self.assertEqual(plan["template_source"], "built-fresh")
+        self.assertEqual(plan["template_cfd_id"], "")
         self.assertEqual(plan["blob_sha256"], FAKE_SHA)
         self.assertIn("风频矩阵", " ".join(plan["notes"]))
         joined = " ".join(plan["notes"])
         self.assertIn("表单默认", joined)
         self.assertIn("分桶", joined)          # -1 与 2 的差异要显式说出来
-        template = captured["pairs"]["template"]
-        self.assertEqual(Path(template).name, "template_%s.bin" % TEMPLATE_ID)
+        self.assertEqual(captured["pairs"]["template"], "")
+        self.assertIn({"k": "NSParameters_rlat", "v": SITE_LAT},
+                      captured["pairs"]["ns_overrides"])
         # 目录形状 = <tmp>/mup_cfd_import/<pid>-<uuid>：并发调用不再共用同一个
-        # pairs.json / template / 宿主产物（P1-B）
-        scratch = Path(template).parent
+        # pairs.json / 宿主产物（P1-B）
+        scratch = Path(captured["work_dir"])
         self.assertEqual(scratch.parent.name, "mup_cfd_import")
         self.assertTrue(scratch.name.startswith("%d-" % os.getpid()))
         self.assertGreater(len(scratch.name), len("%d-" % os.getpid()))
@@ -555,7 +562,7 @@ class TestPlanShape(unittest.TestCase):
 
         def record(pairs_payload, work_dir, timeout=120):
             captured["pairs"] = pairs_payload
-            return blob_result()
+            return blob_default(pairs_payload, work_dir, timeout)
 
         with offline(build=record):
             res = cf.build_plan(cf.CfdSpec(
@@ -568,10 +575,33 @@ class TestPlanShape(unittest.TestCase):
                       pairs["das_overrides"])
         self.assertIn({"k": "NSParameters_nfirst", "v": "10"}, pairs["ns_overrides"])
         self.assertIn({"k": "DAS_Stability", "v": "2"}, pairs["das_overrides"])
-        # 有模板时以模板快照为基：dbo.Parameters 默认值不再整表覆盖，
-        # 否则会把 profile 型键（如 DAS_ExpansionCoefficient_Vertical='1.05|1.1|1.1'）压成标量
+        # 自建路径：底稿是 dbo.Parameters 用户默认值（整表 40+77），表单值覆盖在 overrides 里
+        self.assertEqual([item["k"] for item in pairs["das_base"]], list(cf.GOLDEN_DAS_KEYS))
+        self.assertEqual([item["k"] for item in pairs["ns_base"]], list(cf.GOLDEN_NS_KEYS))
+
+    def test_explicit_template_still_supplies_the_base(self):
+        """--template-cfd 保留为迁移/对照用途：点名时底稿就是那份快照，不再铺默认表。"""
+        captured = {}
+
+        def record(pairs_payload, work_dir, timeout=120):
+            captured["pairs"] = pairs_payload
+            return blob_default(pairs_payload, work_dir, timeout)
+
+        with offline(build=record):
+            res = cf.build_plan(cf.CfdSpec(site="test", directions=[22],
+                                           template_cfd_id=TEMPLATE_ID), COPY_DB)
+        self.assertTrue(res.ok, res.message)
+        pairs = captured["pairs"]
+        self.assertEqual(Path(pairs["template"]).name, "template_%s.bin" % TEMPLATE_ID)
+        # 模板为基时不再整表铺 dbo.Parameters：否则会把 profile 型键
+        # （如 DAS_ExpansionCoefficient_Vertical='1.05|1.1|1.1'）压成标量
         self.assertEqual(pairs["das_base"], [])
         self.assertEqual(pairs["ns_base"], [])
+        self.assertEqual(res.data["plan"]["template_source"], "template")
+        self.assertEqual(res.data["plan"]["template_cfd_id"], TEMPLATE_ID)
+        joined = " ".join(res.data["plan"]["notes"])
+        self.assertIn("底稿", joined)
+        self.assertIn("模板站点的纬度", joined)
 
     def test_without_template_the_base_comes_from_db_defaults(self):
         captured = {}
@@ -580,17 +610,7 @@ class TestPlanShape(unittest.TestCase):
             captured["pairs"] = pairs_payload
             return blob_result(SOURCE="built-fresh", TPL_KEY_COUNT="0")
 
-        with unittest.mock.patch.object(mw, "_query_rows",
-                                        side_effect=db_rows(cfd_rows=[])), \
-                unittest.mock.patch.object(cf, "_download_blob",
-                                           return_value=mw.ImportResult(
-                                               True, mw.ImportCode.OK, "ok",
-                                               data={"size": 8682})), \
-                unittest.mock.patch.object(cf, "_dotnet_scalar_to_file",
-                                           return_value=mw.ImportResult(
-                                               True, mw.ImportCode.OK, "ok",
-                                               data={"text": PCT_C1831_125M})), \
-                unittest.mock.patch.object(cf, "build_blob", side_effect=record):
+        with offline(build=record):
             res = cf.build_plan(cf.CfdSpec(site="test", directions=[22]), COPY_DB)
         self.assertTrue(res.ok, res.message)
         pairs = captured["pairs"]
@@ -599,15 +619,38 @@ class TestPlanShape(unittest.TestCase):
         self.assertIn({"k": "NSParameters_nfirst", "v": "10"}, pairs["ns_base"])
 
     def test_template_only_keys_are_surfaced_as_notes(self):
-        res = plan_for(site="test", directions=[22])
+        res = plan_for(site="test", directions=[22], template_cfd_id=TEMPLATE_ID)
         self.assertTrue(any("DAS_ResolutionCoef" in n for n in res.data["plan"]["notes"]),
                         res.data["plan"]["notes"])
 
-    def test_no_template_in_db_falls_back_to_fresh_build(self):
-        res = plan_for(site="test", directions=[22], cfd_rows=[])
+    def test_default_path_never_reads_an_existing_cfd_object(self):
+        """库里有既有 CFD 行也不当模板：默认路径不查 dbo.CFD（内网 120s 超时就是从这来的）。"""
+        seen = []
+        base = db_rows()
+
+        def inner(db, sql, **_kw):
+            seen.append(sql)
+            if "FROM dbo.CFD" in sql and "WHERE Id=" in sql:
+                return [[TEMPLATE_ID]]          # 就算库里有，也不该被问到
+            return base(db, sql, **_kw)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=inner), \
+                unittest.mock.patch.object(cf, "_download_blob",
+                                           return_value=mw.ImportResult(
+                                               True, mw.ImportCode.OK, "ok",
+                                               data={"size": 8682})), \
+                unittest.mock.patch.object(cf, "_dotnet_scalar_to_file",
+                                           return_value=mw.ImportResult(
+                                               True, mw.ImportCode.OK, "ok",
+                                               data={"text": PCT_C1831_125M})), \
+                unittest.mock.patch.object(cf, "_readback_blob_pairs", side_effect=readback_ok), \
+                unittest.mock.patch.object(cf, "build_blob",
+                                           side_effect=blob_default):
+            res = cf.build_plan(cf.CfdSpec(site="test", directions=[22]), COPY_DB)
         self.assertTrue(res.ok, res.message)
-        self.assertTrue(any("模板" in n for n in res.data["plan"]["notes"]),
-                        res.data["plan"]["notes"])
+        self.assertEqual(res.data["plan"]["template_source"], "built-fresh")
+        self.assertFalse([sql for sql in seen if "FROM dbo.CFD" in sql and "WHERE Id=" in sql],
+                         "默认路径不该按 Id 读既有 CFD 行（也不该自动抽样）")
 
     def test_duplicate_and_unsorted_directions_are_normalised(self):
         res = plan_for(site="test", directions=[247, 22, 22, 360])
@@ -1551,32 +1594,24 @@ class TestBlobHost(unittest.TestCase):
 class TestScratchIsolation(unittest.TestCase):
     """P1-B：blob 工作目录每次独占，并发不能互相污染，模板取不回就停。"""
 
-    def test_template_fallback_is_a_bounded_sample_not_a_full_table_sort(self):
-        # 内网回归（2026-11-26 第 10 步）：兜底选模板以前是
-        #   ORDER BY DATALENGTH(Parameters_PersistedParameters) DESC
-        # 生产库 CFD 行多、blob 大，等于「把所有 blob 读出来再排序」，
-        # 120 秒都没返回。现在只按聚集键顺序取 TOP 200 的 DATALENGTH。
-        seen = {}
+    def test_no_automatic_template_sampling_query(self):
+        # 2026-11-26 的内网 120s 超时来自「自动在库里找最长 blob 当模板」；
+        # 2026-11-27 起默认自建，连这条读都不该再发（没有点名就返回空）。
+        seen = []
 
         def inner(db, sql, **_kw):
-            if "FROM dbo.CFD" in sql and "WHERE Id=" not in sql:
-                seen["sql"] = sql
-                return [[TEMPLATE_ID, "100"], ["other-id", "5000"]]
+            seen.append(sql)
             return db_rows()(db, sql, **_kw)
 
         with unittest.mock.patch.object(mw, "_query_rows", side_effect=inner):
-            picked, source = cf._pick_template(COPY_DB, "")
-        self.assertEqual(picked, "other-id", "样本里最长的那个")
-        self.assertEqual(source, "sample")
-        self.assertIn("TOP 200", seen["sql"])
-        self.assertNotIn("ORDER BY", seen["sql"], "绝不能再对全表 blob 做排序")
+            self.assertEqual(cf._explicit_template(COPY_DB, ""), "")
+        self.assertEqual(seen, [], "没有点名模板就不该查库")
 
-    def test_template_explicit_id_wins_and_reports_source(self):
+    def test_template_explicit_id_is_resolved_by_exact_lookup(self):
         with unittest.mock.patch.object(mw, "_query_rows",
                                         side_effect=db_rows()):
-            self.assertEqual(cf._pick_template(COPY_DB, TEMPLATE_ID),
-                             (TEMPLATE_ID, "explicit"))
-            self.assertEqual(cf._pick_template(COPY_DB, "no-such-id"), ("", ""))
+            self.assertEqual(cf._explicit_template(COPY_DB, TEMPLATE_ID), TEMPLATE_ID)
+            self.assertEqual(cf._explicit_template(COPY_DB, "no-such-id"), "")
 
     def test_fresh_work_dir_is_unique_per_call(self):
         a = cf._fresh_work_dir(Path("out"))
@@ -1631,11 +1666,12 @@ class TestScratchIsolation(unittest.TestCase):
             self.assertEqual(leftover, [], "成功路径要清掉本次的独占工作目录")
 
     def test_template_download_failure_is_not_downgraded_to_built_fresh(self):
-        # P1-B/P3-H：模板取不回来就停，不能静默改用少键的自建快照
+        # P1-B/P3-H：点名了模板却取不回来就停，不能静默改用少键的自建快照
         bad = mw.ImportResult(False, mw.ImportCode.COMPUTE, "读取模板 blob 失败: boom")
         with offline():
             with unittest.mock.patch.object(cf, "_download_blob", return_value=bad):
-                res = cf.build_plan(cf.CfdSpec(site="test", directions=[22]), COPY_DB)
+                res = cf.build_plan(cf.CfdSpec(site="test", directions=[22],
+                                               template_cfd_id=TEMPLATE_ID), COPY_DB)
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.COMPUTE)
         self.assertIn("拒绝退化成 built-fresh", res.message)
@@ -1699,15 +1735,15 @@ class TestDuplicateAndCaseGates(unittest.TestCase):
 
 
 class TestBuiltFreshGoldenKeys(unittest.TestCase):
-    """P3-H：built-fresh 键集合与金样同为 40+77，备注不再谎称沿用模板值。"""
+    """P3-H：自建快照键集合与金样同为 40+77（2026-11-27 起这是默认路径）。"""
 
     def test_base_covers_every_golden_key(self):
         captured = {}
 
         def record(pairs_payload, work_dir, timeout=120):
             captured["pairs"] = pairs_payload
-            return blob_result()
-        with offline(build=record, cfd_rows=[]):
+            return blob_default(pairs_payload, work_dir, timeout)
+        with offline(build=record):
             res = cf.build_plan(cf.CfdSpec(site="test", directions=[22]), COPY_DB)
         self.assertTrue(res.ok, res.message)
         self.assertEqual([item["k"] for item in captured["pairs"]["das_base"]],
@@ -1725,22 +1761,78 @@ class TestBuiltFreshGoldenKeys(unittest.TestCase):
                 return [["216"]]
             if "FROM dbo.Parameters" in sql:
                 return [hex_row("DAS_Stability", "2")]
-            return db_rows(cfd_rows=[])(db, sql, **_kw)
-        with offline(cfd_rows=[]):
+            return db_rows()(db, sql, **_kw)
+        with offline():
             with unittest.mock.patch.object(mw, "_query_rows", side_effect=short_rows):
                 res = cf.build_plan(cf.CfdSpec(site="test", directions=[22]), COPY_DB)
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.VERIFY)
         self.assertIn("不同构", res.message)
 
-    def test_built_fresh_note_does_not_claim_template_values(self):
-        with offline(cfd_rows=[]):
+    def test_built_fresh_notes_name_the_native_creation_path(self):
+        with offline():
             res = cf.build_plan(cf.CfdSpec(site="test", directions=[22]), COPY_DB)
         joined = " ".join(res.data["plan"]["notes"])
-        self.assertIn("没有可参考的 CFD blob 模板", joined)
-        self.assertIn("不是本站点/MUP 实产快照", joined)
+        self.assertIn("MUP 原生创建路径自建", joined)
+        self.assertIn("不读库里既有 CFD 对象", joined)
+        self.assertIn("117 个键", joined)      # 逐键对照的结论要摆在 plan 里
         self.assertNotIn("沿用模板快照的值", joined)
-        self.assertIn("金样常量表", joined)
+
+    def test_rlat_is_the_site_center_latitude(self):
+        """NSParameters_rlat 不是照抄默认值 45，而是站点中心纬度（MUP 自产快照也这么写）。"""
+        captured = {}
+
+        def record(pairs_payload, work_dir, timeout=120):
+            captured["pairs"] = pairs_payload
+            return blob_default(pairs_payload, work_dir, timeout)
+
+        with offline(build=record):
+            res = cf.build_plan(cf.CfdSpec(site="test", directions=[22]), COPY_DB)
+        self.assertTrue(res.ok, res.message)
+        ns = {item["k"]: item["v"] for item in captured["pairs"]["ns_overrides"]}
+        self.assertEqual(ns["NSParameters_rlat"], SITE_LAT)
+        joined = " ".join(res.data["plan"]["notes"])
+        self.assertIn("站点中心纬度", joined)
+        # 与实现无关的锚：站点 test 的中心在 EPSG:4531 下反算 ≈ 46.4407244°N，
+        # MUP 的 rlat 文本口径（round(6)→float32→9 位）应得 "46.4407234"
+        geo = mup_context_db.projected_to_geographic(
+            site_import.OFFICIAL_WKT_4531, float(SITE_CENTER_X), float(SITE_CENTER_Y))
+        self.assertAlmostEqual(geo[1], 46.440724, places=6)
+        self.assertEqual(SITE_LAT, "46.4407234")
+
+    def test_rlat_text_reproduces_the_mup_golden_string(self):
+        """钉住 MUP 的 rlat 写法：DEMO 站点中心反算 28.5920533 → 快照里是 28.5920525。
+
+        28.5920525 = float32(round(28.5920532686, 6)) 的 9 位有效数字文本，取自
+        MUPLocalDb 里 16 行 MUP 自产快照（`DASVMCfdParameters::get_Rlat` 的口径）。
+        """
+        self.assertEqual(cf._mup_rlat_text(28.592053268623484), "28.5920525")
+        # 夹上下限也是 MUP 的写法：|纬度| 被夹进 [10, 85]
+        self.assertEqual(cf._mup_rlat_text(5.0), "10")
+        self.assertEqual(cf._mup_rlat_text(-30.1234567), "-30.123457")
+
+    def test_explicit_rlat_override_beats_the_derived_value(self):
+        captured = {}
+
+        def record(pairs_payload, work_dir, timeout=120):
+            captured["pairs"] = pairs_payload
+            return blob_default(pairs_payload, work_dir, timeout)
+
+        with offline(build=record):
+            res = cf.build_plan(cf.CfdSpec(site="test", directions=[22],
+                                           overrides={"NSParameters_rlat": "28.5"}), COPY_DB)
+        self.assertTrue(res.ok, res.message)
+        ns = {item["k"]: item["v"] for item in captured["pairs"]["ns_overrides"]}
+        self.assertEqual(ns["NSParameters_rlat"], "28.5")
+
+    def test_site_without_projection_keeps_the_default_and_says_so(self):
+        rows = [[SITE_ID, "test", SITE_CENTER_X, SITE_CENTER_Y, "NULL"]]
+        res = plan_for(site="test", directions=[22], site_rows=rows)
+        self.assertTrue(res.ok, res.message)
+        joined = " ".join(res.data["plan"]["notes"])
+        self.assertIn("站点纬度反算不出来", joined)
+        self.assertIn("--set NSParameters_rlat", joined)
+        self.assertEqual(res.data["plan"]["expected_pairs"]["NSParameters_rlat"], "45")
 
     def test_plan_records_the_requested_form_pairs(self):
         res = plan_for(site="test", directions=[22], stability=7,

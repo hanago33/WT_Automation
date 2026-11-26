@@ -871,8 +871,16 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `allow-unknown-enum` | bool | | 允许 `turbulence-model`（及 `set` 里的 `DAS_TurbulenceModel_Type`）写 `KL`/`KEPS` 白名单之外的值。默认 false = fail-closed |
 | `atlas` / `allow-unverified-atlas` | bool | | |
 | `atlas-nb-micro-x` / `atlas-nb-micro-y` | int | | |
-| `template-cfd` / `job-priority` | str | | |
+| `template-cfd` / `job-priority` | str | | `template-cfd` 只在迁移/对照时用（点名一条既有 CFD 行当快照底稿）；**默认不读库内既有 CFD 对象**，参数快照按 MUP 原生创建路径自建（`dbo.Parameters` 用户默认值 + 本行表单值 + 站点中心纬度 `NSParameters_rlat`）。`job-priority` 只记录、不落库 |
 | `allow-no-mapping` / `allow-missing-environment` / `allow-no-element` | bool | | |
+
+> **参数快照默认自建（2026-11-27 起）**：MUP 自己建 CFD 对象就是
+> `new DASCFDObject(direction, stability)` + `MTDParameters.CopyTo`（用户默认值）再被表单
+> 覆盖，**从不抄库里已有的快照**，所以写者也不再自动找模板（旧的自动抽样还是一条扫大
+> blob 的前置读，内网 120 s 超时就从这来）。逐键对照本机 16 行 MUP 自产快照：键集合
+> 40+77、键序、两条流完全相同，117 个键里只有初始分辨率（表单输入）与
+> `NSParameters_rlat`（站点中心纬度，按站点投影 WKT 反算）不同。站点投影不是横轴墨卡托
+> 时只会记一条 note 并沿用默认值，不开中尺度的话不影响计算。
 
 > **两个 `allow-unknown-*` 别混用**：`allow-unknown-params` 管 `set` 里的**参数键**
 > （`DAS_` / `NSParameters_` 白名单之外的键）；`allow-unknown-enum` 管**枚举值**

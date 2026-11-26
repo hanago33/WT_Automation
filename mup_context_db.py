@@ -29,6 +29,7 @@ __all__ = [
     "ContextBuild",
     "build_context",
     "inverse_transverse_mercator",
+    "projected_to_geographic",
     "DEFAULT_SQLCMD",
     "DEFAULT_DATABASE",
     "DEFAULT_DB_NAME",
@@ -145,6 +146,26 @@ def inverse_transverse_mercator(
         + (5 - 2 * c1 + 28 * t1 - 3 * c1 ** 2 + 8 * ep2 + 24 * t1 ** 2) * d ** 5 / 120
     ) / math.cos(phi1)
     return math.degrees(lam), math.degrees(phi)
+
+
+def projected_to_geographic(wkt: str, x: float, y: float) -> tuple[float, float] | None:
+    """站点投影坐标 → (经度, 纬度)；WKT 不是可反算的 Transverse_Mercator 时返回 None。
+
+    WKT 的解析（PARAMETER/SPHEROID 抽取）与反算只在这里做一次：元素经纬度、CFD 参数
+    快照的 NSParameters_rlat 都从这一个入口取结果，不再各自解析一份 WKT。
+    """
+    parameters = _projection_parameters(wkt or "")
+    if parameters is None:
+        return None
+    return inverse_transverse_mercator(
+        float(x),
+        float(y),
+        parameters["central_meridian"],
+        parameters["false_easting"],
+        parameters["semi_major"],
+        parameters["inverse_flattening"],
+        parameters["scale_factor"],
+    )
 
 
 def _projection_parameters(wkt: str) -> dict[str, float] | None:
@@ -280,40 +301,22 @@ def build_context(
             mast_label = label
             mast_height = _float(pz)
             longitude = latitude = None
-            if parameters is not None:
-                x, y = _float(px), _float(py)
-                if x is not None and y is not None:
-                    longitude, latitude = inverse_transverse_mercator(
-                        x,
-                        y,
-                        parameters["central_meridian"],
-                        parameters["false_easting"],
-                        parameters["semi_major"],
-                        parameters["inverse_flattening"],
-                        parameters["scale_factor"],
-                    )
-                    longitude = round(longitude, 6)
-                    latitude = round(latitude, 6)
+            x, y = _float(px), _float(py)
+            if x is not None and y is not None:
+                geo = projected_to_geographic(wkt or "", x, y)
+                if geo is not None:
+                    longitude, latitude = round(geo[0], 6), round(geo[1], 6)
             turbines[label] = {"longitude": longitude, "latitude": latitude}
             continue
         if "WindTurbine" not in discriminator:
             continue
         type_row = types.get(label, ["", "", "", "", ""])
         longitude = latitude = None
-        if parameters is not None:
-            x, y = _float(px), _float(py)
-            if x is not None and y is not None:
-                longitude, latitude = inverse_transverse_mercator(
-                    x,
-                    y,
-                    parameters["central_meridian"],
-                    parameters["false_easting"],
-                    parameters["semi_major"],
-                    parameters["inverse_flattening"],
-                    parameters["scale_factor"],
-                )
-                longitude = round(longitude, 6)
-                latitude = round(latitude, 6)
+        x, y = _float(px), _float(py)
+        if x is not None and y is not None:
+            geo = projected_to_geographic(wkt or "", x, y)
+            if geo is not None:
+                longitude, latitude = round(geo[0], 6), round(geo[1], 6)
         if longitude is None:
             missing.append(f"turbines.{label}.longitude")
             missing.append(f"turbines.{label}.latitude")

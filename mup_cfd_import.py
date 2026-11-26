@@ -28,6 +28,23 @@ H:\\Rea\\rea-main\\99_synthesis\\2026-11-04-mapping-cfd-datalayer-codex.md；金
 而 dbo.Parameters 默认是 25/4（即 GUI 新建时的初值），两者不同 ⇒ 快照是逐计算的副本。
 （别把这两个数混称“默认”：100/20 是**金样快照值**，25/4 是 **dbo.Parameters 表单默认值**。）
 
+参数快照**自建**（2026-11-27 起默认，不再读库内既有 CFD 行）：MUP 自己建 CFD 对象时
+走 `MBACTSCFDCreatorViewModel::CreateCfds`（MBACTSCFDViewModel.dll；GUI 入口
+`MUPDASCreatorViewModel::CreateCfds`，MUPModuleDAS.dll，只做转发）——每个风向
+`new DASCFDObject(direction, stability)`（实体构造函数给 schema 默认值），随后
+`DASVMCfdParameters::CopyTo(obj.Parameters, true)` 把运行期参数对象整份拷进去，
+即 `MTDParameters::CopyTo` 从 `dbo.Parameters` 取用户默认值，再被表单输入覆盖；
+`DAS_ExePath` 只在 `DASCFD(Atlas)ComputationSequenceFactory`（发送/预处理阶段）才 set。
+所以 MUP 从不需要「先在库里找一个既有 CFD 对象抄」。
+2026-11-27 逐键对照实测（本机 16 行 MUP 自产 blob 反解 vs 本模块 built-fresh）：
+键集合 40+77、键序、两条流的类型完全相同；117 个键里只有 3 个值不同，且都可解释——
+初始分辨率 H/V（GUI 表单输入）与 `NSParameters_rlat`（= 站点中心纬度，由站点投影
+WKT 反算并按其 get_Rlat 的写法落文本，见 `_site_rlat_text`）。`--template-cfd` 只保留为
+显式迁移/对照用途。建对象之后 MUP 还按站点中尺度数据写 `MesoMicroCouplingMode`/
+`WRFResolution_MMC`（仅站点启用中尺度耦合时），本模块不复刻——需要时用
+`--set DAS_MesoMicroCouplingMode=… DAS_WRFResolution_MMC=…` 显式给值，
+取证见 docs/04-调研与对标/CFD对象自建_逆向取证与落地_20261127.md §2.3。
+
 风向候选不是独立表：来自气象对象风频矩阵
 `ClimatologyFrequenciesContainers.PersistedPercentagesOfWindFrequencyPerDirection`
 （varbinary(max) 里装的 ASCII 文本 "0|1.78;22.5|3.05;…"，16 扇区 ×22.5°），
@@ -62,6 +79,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import uuid
@@ -71,6 +89,7 @@ from typing import Optional
 
 import mup_weather_import as mw
 import mup_environment_library as mel
+import mup_context_db
 import mup_sql
 import mup_vault_names
 
@@ -599,7 +618,7 @@ def _site_and_case(db: str, key: str,
     # 直写 N'中文' 会被 sqlcmd 的 GBK stdin 通道改写：控制台 CP=936 时按名解析必然
     # 查不到（实测 `站点不存在: ExcelP0样例站`）；CP=65001 时才「碰巧」成功——同一
     # 语句的成功与否取决于共享控制台状态，不能作为正确性依据。
-    rows = mw._query_rows(db, "SELECT Id, Name, CenterX, CenterY FROM dbo.Sites WHERE "
+    rows = mw._query_rows(db, "SELECT Id, Name, CenterX, CenterY, Projection FROM dbo.Sites WHERE "
                               + mw._sql_name_or_id("Name", "Id", key) + ";")
     if not rows:
         return None, mw.ImportResult(False, mw.ImportCode.DB_GUARD, "站点不存在: " + str(key))
@@ -608,7 +627,10 @@ def _site_and_case(db: str, key: str,
             False, mw.ImportCode.INPUT,
             "站点选择器 %s 命中 %d 行，请用 Sites.Id（同名站点在库里是合法的）" % (key, len(rows)))
     site = {"id": rows[0][0], "name": rows[0][1], "center_x": float(rows[0][2]),
-            "center_y": float(rows[0][3])}
+            "center_y": float(rows[0][3]),
+            # 投影 WKT 用来反算站点中心纬度（NSParameters_rlat 的来源）；空/NULL 给空串。
+            "projection": (str(rows[0][4]) if len(rows[0]) > 4
+                           and str(rows[0][4] or "").strip().upper() != "NULL" else "")}
     cases = mw._query_rows(db, "SELECT Id, Name FROM dbo.Cases WHERE Parent_Id="
                                + lit(site["id"]) + " ORDER BY Name;")
     if not cases:
@@ -643,6 +665,44 @@ def _site_and_case(db: str, key: str,
         site["case_name"] = cases[0][1]
     site["case_count"] = len(cases)
     return site, mw.ImportResult(True, mw.ImportCode.OK, "站点/案例已定位")
+
+
+def _mup_rlat_text(latitude_deg: float) -> str:
+    r"""站点纬度 → 快照里 `NSParameters_rlat` 的文本，逐字复刻 MUP 的写法。
+
+    IL（DASCFDWpf.dll，`DASVMCfdParameters::get_Rlat`）：把 Case 中心点按
+    `Parent.Projection` 换成 WGS84 纬度后 `MTDFunctionsMath::Round(lat, 6)`，再
+    负值夹进 [-85,-10]、非负夹进 [10,85]（是的，绝对值下限 10°，MUP 自己就是这么写的），
+    然后 `Convert::ToSingle` 存进 `DASNSParameters.Rlat`（Single）。快照里落的是这个
+    Single 的 9 位有效数字文本——金样 DEMO 的 `28.5920525` 正是
+    float32(28.592053) 的 9 位写法，用来钉住本函数。
+    """
+    value = round(float(latitude_deg), 6)
+    value = max(-85.0, min(-10.0, value)) if value < 0 else min(85.0, max(10.0, value))
+    single = struct.unpack("<f", struct.pack("<f", value))[0]
+    return "%.9g" % single
+
+
+def _site_rlat_text(site: dict) -> tuple[Optional[str], str]:
+    """站点中心纬度文本 = 快照里 `NSParameters_rlat` 的取值（MUP 自己也是这么写的）。
+
+    MUP 取的是 Case 中心点按站点投影换出来的纬度（`DASVMCfdParameters::get_Rlat`）；
+    Case 中心在库里与站点中心一致（MUPLocalDb 实测）。DEMO 站点
+    (38560818, 3164215) 在 EPSG:2362 下反算 = 28.59205…→ MUP 快照写的
+    `28.5920525`，与本函数的输出逐字相同。
+    返回 (文本 | None, 取不到的原因)。
+    """
+    wkt = str(site.get("projection") or "")
+    if not wkt.strip():
+        return None, "站点没有投影 WKT"
+    try:
+        geo = mup_context_db.projected_to_geographic(
+            wkt, float(site["center_x"]), float(site["center_y"]))
+    except Exception as exc:  # WKT 解析/反算失败不阻断建对象，只降级并记 note
+        return None, "投影反算失败: %s" % exc
+    if geo is None:
+        return None, "站点投影不是可反算的 Transverse_Mercator WKT"
+    return _mup_rlat_text(geo[1]), ""
 
 
 def _decode_percentages(text: str) -> list[tuple[float, float]]:
@@ -807,37 +867,19 @@ def _default_parameters(db: str) -> mw.ImportResult:
                            data={"params": out, "hex_width": width})
 
 
-def _pick_template(db: str, explicit: str) -> tuple[str, str]:
-    """选一个已有 CFD 行做 blob 模板：显式 Id 优先，否则在**有界样本**里取最长的。
+def _explicit_template(db: str, cfd_id: str) -> str:
+    """点名模板：只按 Id 精确查一行，返回 Id 或空串。
 
-    返回 (Id, 来源)，来源 ∈ {"explicit", "sample", ""}：来源进计划 notes，
-    让操作者一眼看出模板是点名给的还是抽样挑的（抽样挑的值未必是本站点权威值，
-    需要确定性时用 --template-cfd 点名）。
-
-    为什么不再是 `ORDER BY DATALENGTH(...) DESC`：内网生产库 CFD 行多、每个 blob
-    都大，那条语句要把**全表所有 blob 读出来**再排序，实测 120 秒都没返回，
-    第 10 步（CFD 对象）就死在这条前置查询上（2026-11-26）。改成按聚集键顺序
-    读 200 行的 DATALENGTH 即停：代价是常数级，仍然挑「样本里最长的」那个。
+    2026-11-27 起不再「自动在库里找一个既有 CFD 对象当模板」：MUP 自己建 CFD 对象
+    就是 dbo.Parameters 用户默认值 + 表单输入（IL：MBACTSCFDCreatorViewModel::CreateCfds
+    → DASVMCfdParameters::CopyTo），抄既有快照反而会带进**别的站点**的值（rlat 等）。
+    自动抽样原本还是一条扫大 blob 的前置读（内网 120s 超时来源，2026-11-26）。
     """
-    lit = mw._sql_literal
-    if explicit:
-        rows = mw._query_rows(db, "SELECT Id FROM dbo.CFD WHERE Id=" + lit(explicit)
-                              + " AND Parameters_PersistedParameters IS NOT NULL;")
-        return (rows[0][0] if rows else "", "explicit" if rows else "")
-    rows = mw._query_rows(
-        db, "SELECT TOP 200 Id, DATALENGTH(Parameters_PersistedParameters) FROM dbo.CFD "
-            "WHERE Parameters_PersistedParameters IS NOT NULL;")
-    best = None
-    for r in rows:
-        if len(r) < 2:
-            continue
-        try:
-            length = int(r[1])
-        except (TypeError, ValueError):
-            continue
-        if best is None or length > best[1]:
-            best = (r[0], length)
-    return (best[0] if best else "", "sample" if best else "")
+    if not cfd_id:
+        return ""
+    rows = mw._query_rows(db, "SELECT Id FROM dbo.CFD WHERE Id=" + mw._sql_literal(cfd_id)
+                          + " AND Parameters_PersistedParameters IS NOT NULL;")
+    return rows[0][0] if rows else ""
 
 
 def _existing_direction_stability(db: str, case_id: str) -> dict[int, set[int]]:
@@ -1284,8 +1326,12 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
         return got_defaults
     defaults: dict[str, str] = got_defaults.data["params"]
     if not defaults:
-        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
-                               "dbo.Parameters 里没有 DAS_/NSParameters_ 默认值，无法构造参数快照")
+        return mw.ImportResult(
+            False, mw.ImportCode.DB_GUARD,
+            "dbo.Parameters 里没有 DAS_/NSParameters_ 默认值（Discriminator="
+            "'MTDDefaultParameter'），无法按 MUP 原生路径自建参数快照："
+            "先确认连的是装好且跑过 MUP 的库（MUP 首次运行会写入这些默认值）；"
+            "迁移/对照场景可显式 --template-cfd <既有 CFD 行 Id> 以那份快照为底稿")
     work.mkdir(parents=True, exist_ok=True)
     candidates = (_climatology_candidates(db, site["id"], work)
                   if spec.directions is None else [])
@@ -1340,18 +1386,22 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
             "或先按 rollback.sql/GUI 清掉既有对象" % pairs,
             data={"clash": [[d, s] for d, s in clash]})
 
-    # 模板先行：本库已有 MUP 自产的 CFD 快照时，以那份快照为基（保留 MUP 的键序与 List
-    # 后备数组容量）。金样实测只有 7 个键的值真的带 '|'：NSParameters_{kl,keps}_{cmu,
-    # coefcd,coefcdk} + kl_nutmin + keps_cmu；而 DAS_ExpansionCoefficient_Vertical 与
-    # NSParameters_nbgrid 在快照里是标量 1.2 / 0（旧注释拿它们举例是错的，P3-I）。
-    template_id, template_source = _pick_template(db, spec.template_cfd_id)
-    if spec.template_cfd_id and not template_id:
-        return mw.ImportResult(
-            False, mw.ImportCode.INPUT,
-            "--template-cfd %s 在本库没有带参数快照的 CFD 行；不静默换别的模板，"
-            "也不静默改用 built-fresh" % spec.template_cfd_id)
+    # 自建优先（2026-11-27）：MUP 自己建 CFD 对象 = dbo.Parameters 用户默认值 + 表单输入
+    # （IL：MBACTSCFDCreatorViewModel::CreateCfds → DASVMCfdParameters::CopyTo），从不抄既有快照；
+    # 抄模板还会把**别的站点**的值（rlat 等）带进来。金样实测只有 7 个键的值真的带 '|'：
+    # NSParameters_{kl,keps}_{cmu,coefcd,coefcdk} + kl_nutmin + keps_cmu；
+    # DAS_ExpansionCoefficient_Vertical 与 NSParameters_nbgrid 在快照里是标量 1.2 / 0
+    # （旧注释拿它们举例是错的，P3-I）。
     template_path = ""
-    if template_id:
+    template_id = ""
+    if spec.template_cfd_id:
+        template_id = _explicit_template(db, spec.template_cfd_id)
+        if not template_id:
+            return mw.ImportResult(
+                False, mw.ImportCode.INPUT,
+                "--template-cfd %s 在本库没有带参数快照的 CFD 行；不静默换别的模板，"
+                "也不静默改用 built-fresh（去掉这个参数就走默认的自建路径）"
+                % spec.template_cfd_id)
         template_file = work / ("template_%s.bin" % template_id)
         got = _download_blob(db, template_id, template_file)
         if not got.ok:
@@ -1360,17 +1410,29 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
                 "模板 blob 取回失败 ⇒ 拒绝退化成 built-fresh（少键/不同键序的快照会静默改变"
                 "计算设置，见 P1-B/P3-H）: " + got.message)
         template_path = str(template_file)
-        notes.append("参数快照模板取自 CFD 行 %s（%s 字节，MUP 自产 blob；来源=%s）"
-                     % (template_id, got.data["size"], template_source or "explicit"))
-        if template_source == "sample":
-            notes.append("模板是自动抽样挑的（按 Id 顺序前 200 行里最长的一个），"
-                         "不保证是本站点的权威快照；要确定性请用 --template-cfd 点名")
+        notes.append("参数快照以点名的 MUP 自产快照（CFD 行 %s，%s 字节）为底稿；"
+                     "模板现在只用于迁移/对照，默认路径是按 MUP 原生创建路径自建"
+                     % (template_id, got.data["size"]))
     else:
-        notes.append("库内没有可参考的 CFD blob 模板 ⇒ 按金样键序自建：键集 = 金样 40+77，"
-                     "键值取 dbo.Parameters 表单默认值 + 金样常量表，不是本站点/MUP 实产快照")
+        notes.append("参数快照按 MUP 原生创建路径自建（不读库里既有 CFD 对象）："
+                     "键集/键序 = 金样 %d+%d，值 = dbo.Parameters 用户默认值 + 表单输入 + 站点中心纬度"
+                     % (len(GOLDEN_DAS_KEYS), len(GOLDEN_NS_KEYS)))
 
     overrides = dict(spec.overrides or {})
     overrides["DAS_Stability"] = _fmt(int(stability))
+    site_lat, site_lat_why = _site_rlat_text(site)
+    if template_path:
+        if site_lat is not None and "NSParameters_rlat" not in overrides:
+            notes.append("模板里的 NSParameters_rlat 是模板站点的纬度；本站点中心纬度=%s"
+                         "（要按站点写请 --set NSParameters_rlat=%s）" % (site_lat, site_lat))
+    elif "NSParameters_rlat" not in overrides:
+        if site_lat is not None:
+            overrides["NSParameters_rlat"] = site_lat
+            notes.append("NSParameters_rlat=%s：站点中心纬度（按站点投影 WKT 反算，写法同 MUP "
+                         "get_Rlat：round(6) → 夹 ±[10,85] → float32 → 9 位文本）" % site_lat)
+        else:
+            notes.append("站点纬度反算不出来（%s）⇒ NSParameters_rlat 取 dbo.Parameters 默认值；"
+                         "启用中尺度耦合时请 --set NSParameters_rlat=<纬度>" % site_lat_why)
     das_over = [{"k": k, "v": _fmt(v)} for k, v in sorted(overrides.items())
                 if k.startswith("DAS_")]
     ns_over = [{"k": k, "v": _fmt(v)} for k, v in sorted(overrides.items())
@@ -1392,7 +1454,7 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
         if gap:
             return mw.ImportResult(
                 False, mw.ImportCode.VERIFY,
-                "没有模板可用，且这些金样快照键在 dbo.Parameters 里没有默认值、也不在金样常量表里："
+                "这些金样快照键在 dbo.Parameters 里没有默认值、也不在金样常量表里："
                 "自建快照会与金样键集合不同构（拒绝写短快照，请 --set 补齐或提供 --template-cfd）: %s"
                 % ", ".join(gap))
         das_base = [{"k": key, "v": base_values[key]} for key in GOLDEN_DAS_KEYS]
@@ -1425,16 +1487,17 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
             notes.append("这些站点/机器相关的键沿用模板快照的值（派生规则未知，必要时 --set 覆盖）: "
                          + ", ".join(carried))
         else:
-            notes.append("没有模板，这些站点/机器相关的键取的是 dbo.Parameters 默认值/金样常量，"
-                         "不是本站点的值（派生规则未知，必要时 --set 覆盖）: " + ", ".join(carried))
+            notes.append("这些站点/机器相关的键取 dbo.Parameters 默认值/金样常量"
+                         "（rlat 已按站点中心纬度覆盖；其余派生规则未知，必要时 --set 覆盖）: "
+                         + ", ".join(carried))
     orphans = [k for k in str(kv.get("TEMPLATE_ONLY_KEYS", "")).split(",") if k]
     if orphans:
         notes.append("这些键既不在 dbo.Parameters 默认值里也不在模板快照里（异常，请核对）: "
                      + ", ".join(orphans))
     if source == "built-fresh":
-        notes.append("自建 blob 与 MUP 原生产物不是逐字节相同（List 后备数组容量不同），"
-                     "但反序列化后键集合与金样同为 %d+%d；值只保证「等于表单默认值/金样常量」，"
-                     "不保证等于 MUP 实产快照" % (len(GOLDEN_DAS_KEYS), len(GOLDEN_NS_KEYS)))
+        notes.append("自建 blob 与 MUP 实产快照字节不同（List 后备数组容量），但两条流、键集合、"
+                     "键序同为 %d+%d；2026-11-27 逐键对照 117 个键：差异只在表单输入"
+                     "（初始分辨率）与站点纬度（rlat）" % (len(GOLDEN_DAS_KEYS), len(GOLDEN_NS_KEYS)))
 
     rows = []
     for direction in planned_dirs:
@@ -1864,7 +1927,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         "（照写并在 plan note 记「不在已知枚举集合」；默认拒绝）")
     p.add_argument("--atlas-nb-micro-x", type=int, default=0)
     p.add_argument("--atlas-nb-micro-y", type=int, default=0)
-    p.add_argument("--template-cfd", default="", help="指定作为参数快照模板的 CFD 行 Id")
+    p.add_argument("--template-cfd", default="",
+                   help="（可选，迁移/对照用）指定作为参数快照底稿的既有 CFD 行 Id；"
+                        "默认不读库内快照，按 MUP 原生创建路径自建")
     p.add_argument("--job-priority", default=None,
                    help="仅记录：计算作业优先级在数据层未落表，接口拒绝静默丢弃")
     p.add_argument("--allow-no-mapping", action="store_true")
