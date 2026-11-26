@@ -6,41 +6,47 @@ set "LOG_DIR=%~dp0logs"
 if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
 set "BOOT_LOG=%LOG_DIR%\launcher_headless.log"
 
-rem ============================================================
-rem  WT Launcher - headless launcher (always elevated)
-rem  - Always starts as Administrator (external control capture
-rem    and elevated MUP targets need it). UAC prompt appears once.
-rem  - Launches WT_Launcher.py via pyw/pythonw, so no console
-rem    window stays open once the tkinter UI is running.
-rem  - Startup stderr is appended to logs\launcher_headless.log.
-rem ============================================================
+rem WT Launcher - single entry for dev and intranet machines.
+rem Always elevated; starts windowless via pythonw and appends startup
+rem stderr to logs\launcher_headless.log. Interpreter order:
+rem   1) portable Python D:\wt_python (intranet; edit the path if moved)
+rem   2) pyw -3.11 / pythonw (dev machine)
+rem   3) py / python console fallback (visible errors)
 
-set "HEADLESS_EXE="
-set "HEADLESS_ARGS="
+set "PY="
+set "PYW="
+set "PY_ARGS="
+set "PYW_ARGS="
 
-where pyw.exe >nul 2>nul
-if not errorlevel 1 (
-    for /f "delims=" %%P in ('where pyw.exe 2^>nul') do set "HEADLESS_EXE=%%P"
-)
-if defined HEADLESS_EXE (
-    pyw -3.11 --version >nul 2>&1
-    if not errorlevel 1 set "HEADLESS_ARGS=-3.11"
-)
-if not defined HEADLESS_EXE (
-    where pythonw.exe >nul 2>nul
-    if not errorlevel 1 (
-        for /f "delims=" %%P in ('where pythonw.exe 2^>nul') do set "HEADLESS_EXE=%%P"
+if exist "D:\wt_python\python.exe" (
+    set "PY=D:\wt_python\python.exe"
+    if exist "D:\wt_python\pythonw.exe" set "PYW=D:\wt_python\pythonw.exe"
+) else (
+    for /f "delims=" %%P in ('where pyw.exe 2^>nul') do set "PYW=%%P"
+    if defined PYW (
+        pyw -3.11 --version >nul 2>&1
+        if not errorlevel 1 set "PYW_ARGS=-3.11"
+    ) else (
+        for /f "delims=" %%P in ('where pythonw.exe 2^>nul') do set "PYW=%%P"
+    )
+    if not defined PYW (
+        where py.exe >nul 2>nul
+        if not errorlevel 1 (
+            set "PY=py"
+            set "PY_ARGS=-3.11"
+        ) else (
+            where python.exe >nul 2>nul
+            if not errorlevel 1 set "PY=python"
+        )
     )
 )
 
 net session >nul 2>&1
 if errorlevel 1 (
     echo Requesting administrator privileges...
-    if defined HEADLESS_EXE (
-        rem Elevate straight into the windowless interpreter: no cmd flash.
-        powershell -NoProfile -Command "Start-Process -FilePath '%HEADLESS_EXE%' -ArgumentList '%HEADLESS_ARGS% \"%SCRIPT%\"' -Verb RunAs" >nul 2>&1
+    if defined PYW (
+        powershell -NoProfile -Command "Start-Process -FilePath '%PYW%' -ArgumentList '%PYW_ARGS% \"%SCRIPT%\"' -Verb RunAs" >nul 2>&1
     ) else (
-        rem No windowless interpreter found: elevate this script again.
         powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs" >nul 2>&1
     )
     if errorlevel 1 (
@@ -53,27 +59,24 @@ if errorlevel 1 (
     exit /b 0
 )
 
-if defined HEADLESS_EXE (
-    start "" "%HEADLESS_EXE%" %HEADLESS_ARGS% "%SCRIPT%" >> "%BOOT_LOG%" 2>&1
+if defined PYW (
+    start "" "%PYW%" %PYW_ARGS% "%SCRIPT%" >> "%BOOT_LOG%" 2>&1
     exit /b 0
 )
 
-rem No pyw/pythonw found: fall back to a visible elevated console so errors are readable.
-where py >nul 2>nul
-if not errorlevel 1 (
-    py -3.11 "%SCRIPT%"
-    if %errorlevel%==0 exit /b 0
-    py "%SCRIPT%"
+if defined PY (
+    if defined PY_ARGS (
+        %PY% %PY_ARGS% "%SCRIPT%"
+        if errorlevel 1 %PY% "%SCRIPT%"
+    ) else (
+        %PY% "%SCRIPT%"
+    )
     pause
     exit /b %errorlevel%
 )
 
-where python >nul 2>nul
-if not errorlevel 1 (
-    python "%SCRIPT%"
-    pause
-    exit /b %errorlevel%
-)
-
-echo No usable Python interpreter was found.
+echo No usable Python found.
+echo Intranet: extract wt_python_portable.zip to D:\wt_python,
+echo or edit the portable Python path at the top of this file.
 pause
+exit /b 1

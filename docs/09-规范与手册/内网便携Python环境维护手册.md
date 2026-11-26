@@ -82,7 +82,7 @@ certutil -hashfile wt_python311_portable.zip SHA256
    - 先关闭所有 WT 程序与命令行/资源管理器窗口（否则目录改名会因占用失败），建议**以管理员身份运行**；
    - 脚本自动完成：Windows 版本检查（< 8.1 拒绝执行）→ 新环境自检 → `D:\wt_python` 改名备份 →
      `D:\wt_python311` 改名就位 → 切换后复核；任一步失败**自动回滚**，不会留在半途。
-3. **使用**：照常双击 `启动WT自动化总控台_内网.bat`（路径未变，无需改任何脚本）。
+3. **使用**：照常双击 `启动WT自动化总控台.bat`（自动优先 `D:\wt_python`，无需改任何脚本）。
 
 回滚：`D:\wt_python\_内网升级说明\回滚到38.bat`；确认稳定一段时间后可删除 `D:\wt_python_38_backup`（约 640 MB）。
 
@@ -270,7 +270,7 @@ itertools.pairwise | functools.cache | ast.unparse | randbytes | math.lcm
 
 ### 6.5 部署/切换后启动无反应 → 先重启电脑
 
-**现象**：刚完成 3.11 环境切换（或应用发布包）后，双击 `启动WT自动化总控台_内网.bat`
+**现象**：刚完成 3.11 环境切换（或应用发布包）后，双击 `启动WT自动化总控台.bat`
 只闪一下命令行窗口就没了，之后无任何反应；重启电脑后恢复，无需改任何东西。
 
 **已记录实例**：2026-09-10 内网机切换 3.11 后即为此现象，**重启后即正常**。
@@ -385,7 +385,7 @@ D:\wt_python\python.exe -c "import hashlib,sys; d=open(sys.argv[1],'rb').read();
 | 每次推送记录 / 事故说明 | `release_out/发布历史.md` |
 | 环境自检脚本 | 便携包内 `_内网升级说明/_selftest.py` |
 | 启动诊断脚本 | `诊断启动问题.py`、`一键诊断启动问题.bat` |
-| 内网启动与运维脚本（7 个） | `启动WT自动化总控台_内网.bat`、`..._内网_无窗口.bat`、`start_queue_service.bat`、`check_queue_link.bat`、`服务器一键会话修复.bat`、`验证环境_内网.bat`、`调试启动_显示错误.bat` |
+| 内网启动与运维脚本（6 个） | `启动WT自动化总控台.bat`、`start_queue_service.bat`、`check_queue_link.bat`、`服务器一键会话修复.bat`、`验证环境_内网.bat`、`调试启动_显示错误.bat` |
 | 主题降级逻辑 | `wt_theme.py` |
 | 兼容性判定依据（3.11 迁移时实测脚本） | 本手册 §6 |
 
