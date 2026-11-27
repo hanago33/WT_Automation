@@ -31,8 +31,10 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -870,7 +872,7 @@ class TestConfigErrors(unittest.TestCase):
         self.assertEqual(receipt["exitCode"], 2)
         self.assertEqual(receipt["reason"], "config_error")
         self.assertEqual(receipt["events"], [])
-        self.assertTrue(any("缺少必填配置" in w for w in receipt["warnings"]))
+        self.assertTrue(any("宿主可执行" in w for w in receipt["warnings"]))
 
     def test_missing_hpc_and_vault(self):
         receipt, db = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_APPLY,
@@ -1132,6 +1134,84 @@ class TestBatchFlow(unittest.TestCase):
                 ]})})
         self.assertFalse(receipt["ok"])
         self.assertTrue(receipt["warnings"], receipt)
+
+class TestHostBuild(unittest.TestCase):
+    """宿主 exe 与 MupSendHost.cs 同版：旧 exe 会让批量发送在运行期神秘失败。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="msh_build_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _paths(self, exe_old=False, make_exe=True):
+        src = os.path.join(self.tmp, "Host.cs")
+        bat = os.path.join(self.tmp, "build.bat")
+        exe = os.path.join(self.tmp, "Host.exe")
+        self._write(src, "class X { class Y { } }")
+        self._write(bat, "@copy /y \"{}\" \"{}\" >nul".format(src, exe))
+        if make_exe:
+            self._write(exe, "old")
+        if exe_old:
+            past = time.time() - 3600
+            os.utime(exe, (past, past))
+        return exe, src, bat
+
+    @staticmethod
+    def _write(path, text):
+        with io.open(path, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+
+    def test_up_to_date_skips_build(self):
+        exe, src, bat = self._paths(exe_old=True)
+        os.utime(exe, None)  # 比源码新
+        rec = msh._ensure_host_exe(exe, src, bat)
+        self.assertFalse(rec["rebuilt"])
+        self.assertEqual(rec["reason"], "up_to_date")
+
+    def test_missing_exe_is_built(self):
+        exe, src, bat = self._paths(make_exe=False)
+        rec = msh._ensure_host_exe(exe, src, bat)
+        self.assertTrue(rec["rebuilt"], rec)
+        self.assertTrue(os.path.isfile(exe))
+
+    def test_old_exe_is_rebuilt(self):
+        exe, src, bat = self._paths(exe_old=True)
+        rec = msh._ensure_host_exe(exe, src, bat)
+        self.assertTrue(rec["rebuilt"], rec)
+        with io.open(exe, encoding="utf-8") as f:
+            self.assertIn("class X", f.read())
+
+    def test_missing_source_does_not_build(self):
+        rec = msh._ensure_host_exe(os.path.join(self.tmp, "nope.exe"),
+                                   os.path.join(self.tmp, "nope.cs"),
+                                   os.path.join(self.tmp, "nope.bat"))
+        self.assertFalse(rec["rebuilt"])
+        self.assertEqual(rec["reason"], "source_missing")
+
+    def test_custom_host_exe_is_trusted_as_is(self):
+        rec = msh.ensure_host_exe(os.path.join(self.tmp, "custom.exe"))
+        self.assertFalse(rec["rebuilt"])
+        self.assertEqual(rec["reason"], "custom_path")
+
+    def test_build_failure_is_reported_not_swallowed(self):
+        exe, src, bat = self._paths(exe_old=True)
+        self._write(bat, "@echo csc exploded\nexit /b 1")
+        with self.assertRaises(RuntimeError) as ctx:
+            msh._ensure_host_exe(exe, src, bat)
+        self.assertIn("宿主编译失败", str(ctx.exception))
+
+    def test_prepare_host_cmd_reports_build_failure(self):
+        receipt = {"host": {"exe": None}, "warnings": []}
+        warnings = []
+        boom = RuntimeError("宿主编译失败（build.bat）：csc exploded")
+        with mock.patch.object(msh, "ensure_host_exe", side_effect=boom):
+            cmd, error = msh._prepare_host_cmd(None, os.path.join(self.tmp, "x.exe"),
+                                               receipt, warnings)
+        self.assertIsNone(cmd)
+        self.assertIn("csc exploded", error)
+        self.assertEqual(receipt["reason"], "host_build_failed")
+        self.assertIn("csc exploded", warnings[0])
 
 
 if __name__ == "__main__":

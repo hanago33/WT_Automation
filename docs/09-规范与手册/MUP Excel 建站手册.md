@@ -943,6 +943,10 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 
 - 复用内网已验证的宿主通路：`tools/mup_host/MupSendHost.exe` + `mup_send_host.py`
   （集群路径、HPC 认证、vault URI 原样沿用内网验收过的 `MUP_SEND_*` 配置）。
+- **宿主自动同版**：发布包只带 `MupSendHost.cs`，不带 exe。真发前 `mup_send_host`
+  比较 exe 与源码 mtime，exe 缺失或比源码旧就用 `tools/mup_host/build_host.bat`
+  （系统自带 .NET 4.0 `csc`，无需 SDK）重编一次；编译失败记 `host_build_failed`
+  并 fail-closed，绝不拿旧宿主跑新契约。
 - **一个宿主进程、全部对象**：链把本步全部对象 id 放进 `MUP_SEND_SUBJECTS`，宿主对每个
   对象各做一次 `dispatcher.Add`，再统一 `Start` 一次共享的高程父对象。这是 MUP 自己的
   语义（`DASController.PrepareCFDBase` 的 `elevations[caseTopo]` 缓存在一个控制器实例里

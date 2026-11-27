@@ -6,6 +6,8 @@
   · 真正的装配/提交由 C# 宿主 ``tools/mup_host/bin/MupSendHost.exe``（源码在
     ``tools/mup_host/``，随仓库提交、用 ``build_host.bat`` 编译）完成；本模块只做
     三件事：**只读预检 → 组装环境变量 → 拉起宿主并解析事件**。
+  · 发布包只带 ``MupSendHost.cs``：exe 缺失或比源码旧时，发送前自动用
+    ``build_host.bat``（系统自带 .NET 4.0 csc）重编一次，避免拿旧宿主跑新契约。
   · 默认 ``--dry-run`` 只跑预检（全 SELECT、不调宿主）；``--nosubmit`` 调宿主但
     ``MUP_SEND_NOSUBMIT=1``（只装配/注册，不提交）；显式 ``--apply`` 才真发，
     不能由任何配置文件默认打开。
@@ -347,6 +349,74 @@ def build_host_env(base_env, *, kind, db_conn, case_id, subject_id, login, mode,
 def default_host_exe():
     """默认宿主路径（仓库内相对位置，随仓库分发）。"""
     return str(Path(__file__).resolve().parent / DEFAULT_HOST_EXE)
+
+
+_HOST_SRC = Path(__file__).resolve().parent / "tools" / "mup_host" / "MupSendHost.cs"
+_HOST_BUILD_BAT = Path(__file__).resolve().parent / "tools" / "mup_host" / "build_host.bat"
+
+
+def _ensure_host_exe(exe, src, build_bat, runner=None):
+    """exe 缺失或比源码旧时用 ``build_host.bat`` 重编，返回构建记录。
+
+    发布包只带 ``MupSendHost.cs``（不带 exe）；内网应用本包后 .cs 的 mtime
+    比旧 exe 新，这里自动重编，否则会拿旧宿主跑新契约（老宿主不认识
+    ``MUP_SEND_SUBJECTS``，整批发送会以「缺少对象」失败——正是这个缺陷的
+    运行期表现）。编译用系统自带 .NET 4.0 csc，无需 SDK。
+
+    返回 ``{"exe", "rebuilt", "reason"}``；编译失败抛 ``RuntimeError``（带编译器输出）。
+    """
+    exe = Path(exe)
+    src = Path(src)
+    build_bat = Path(build_bat)
+    if not src.is_file() or not build_bat.is_file():
+        return {"exe": str(exe), "rebuilt": False, "reason": "source_missing"}
+    if exe.is_file() and exe.stat().st_mtime >= src.stat().st_mtime:
+        return {"exe": str(exe), "rebuilt": False, "reason": "up_to_date"}
+    if os.name != "nt":
+        return {"exe": str(exe), "rebuilt": False, "reason": "non_windows"}
+    run = runner or (lambda cmd: subprocess.run(
+        cmd, cwd=str(build_bat.parent), text=True, errors="replace",
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+    proc = run(["cmd", "/c", str(build_bat)])
+    output = (getattr(proc, "stdout", "") or "").strip()
+    if getattr(proc, "returncode", 1) != 0 or not exe.is_file():
+        raise RuntimeError("宿主编译失败（{}）：{}".format(
+            build_bat, (output or "无编译器输出")[-800:]))
+    return {"exe": str(exe), "rebuilt": True, "reason": "source_newer"}
+
+
+def ensure_host_exe(host_exe=None):
+    """确保宿主 exe 与 ``MupSendHost.cs`` 同版；显式自定义路径只检查不重编。"""
+    resolved = str(host_exe or default_host_exe())
+    if host_exe and Path(resolved).resolve() != Path(default_host_exe()).resolve():
+        return {"exe": resolved, "rebuilt": False, "reason": "custom_path"}
+    return _ensure_host_exe(resolved, _HOST_SRC, _HOST_BUILD_BAT)
+
+
+def _prepare_host_cmd(host_cmd, host_exe, receipt, warnings):
+    """确定要拉起的宿主命令行；失败时把原因写进 receipt 并返回 ``(None, 原因)``。"""
+    if host_cmd:
+        return list(host_cmd), None
+    try:
+        build = ensure_host_exe(host_exe)
+    except RuntimeError as exc:
+        receipt["exitCode"] = 2
+        receipt["reason"] = "host_build_failed"
+        warnings.append(str(exc))
+        return None, str(exc)
+    receipt["host"]["exe"] = build["exe"]
+    receipt["host"]["build"] = {"rebuilt": bool(build["rebuilt"]), "reason": build["reason"]}
+    if build["rebuilt"]:
+        warnings.append("宿主 exe 比源码旧或缺失，已用 tools/mup_host/build_host.bat 重编：{}"
+                        .format(build["exe"]))
+    if not Path(build["exe"]).is_file():
+        reason = ("宿主可执行: {}（找不到 exe，且无法用 tools/mup_host/build_host.bat 编译；"
+                  "详见 warnings）".format(build["exe"]))
+        receipt["exitCode"] = 2
+        receipt["reason"] = "config_error"
+        warnings.append(reason)
+        return None, reason
+    return [build["exe"]], None
 
 
 # ---------------------------------------------------------------------------
@@ -1076,15 +1146,13 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
         ("MUP_SEND_HPC_LOGIN/MUP_HPC_LOGIN", hpc_login),
         ("MUP_HPC_PW/MUP_HPC_PW_FILE", hpc_password),
     ) if not value]
-    cmd = list(host_cmd) if host_cmd else [host_exe]
-    if not host_cmd and not Path(host_exe).is_file():
-        missing.append(
-            "宿主可执行: {}（先运行 tools/mup_host/build_host.bat 编译，"
-            "或用 --host-exe 指定）".format(host_exe))
     if missing:
         receipt["exitCode"] = 2
         receipt["reason"] = "config_error"
         receipt["warnings"].append("缺少必填配置: {}".format("; ".join(missing)))
+        return redact_value(receipt, secrets)
+    cmd, host_error = _prepare_host_cmd(host_cmd, host_exe, receipt, warnings)
+    if host_error:
         return redact_value(receipt, secrets)
 
     log_path = log_path or os.path.join(
@@ -1384,15 +1452,13 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
         ("MUP_SEND_HPC_LOGIN/MUP_HPC_LOGIN", hpc_login),
         ("MUP_SEND_HPC_PASSWORD(_FILE)", hpc_password),
     ) if not value]
-    cmd = list(host_cmd) if host_cmd else [str(host_exe or default_host_exe())]
-    if not host_cmd and not Path(cmd[0]).is_file():
-        missing.append(
-            "宿主可执行: {}（先运行 tools/mup_host/build_host.bat 编译，"
-            "或用 --host-exe 指定）".format(cmd[0]))
     if missing:
         receipt["exitCode"] = 2
         receipt["reason"] = "config_error"
         receipt["warnings"].append("缺少必填配置: {}".format("; ".join(missing)))
+        return redact_value(receipt, secrets)
+    cmd, host_error = _prepare_host_cmd(host_cmd, host_exe, receipt, warnings)
+    if host_error:
         return redact_value(receipt, secrets)
 
     log_path = log_path or os.path.join(
