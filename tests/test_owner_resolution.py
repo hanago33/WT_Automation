@@ -95,7 +95,13 @@ class TestPickOwner(unittest.TestCase):
                                         return_value=("shared", "")) as pick:
             owner, err = tu._pick_owner(DB, None)
         self.assertEqual(owner, "shared")
-        pick.assert_called_once_with(DB, None)
+        pick.assert_called_once_with(DB, None, None)
+
+        with unittest.mock.patch.object(mw, "_pick_owner",
+                                        return_value=("shared", "")) as pick:
+            owner, err = tu._pick_owner(DB, None, "20251080")
+        self.assertEqual(owner, "shared")
+        pick.assert_called_once_with(DB, None, "20251080")
 
 
 class TestInterfaceEnv(unittest.TestCase):

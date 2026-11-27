@@ -221,6 +221,7 @@ class TurbineSpec:
     turbine_model: str = ""         # WTType.TurbineModel（GUI 为纯用户输入）
     access_level: int = 2           # 0=Public / 1=Group / 2=Private（金样=2）
     owner_id: Optional[str] = None
+    owner_login: Optional[str] = None
     country: Optional[str] = None
     description: Optional[str] = None
     cost_by_kw: float = 0.0
@@ -572,10 +573,11 @@ def _query_rows(db: str, sql: str) -> list[list[str]]:
     return rows
 
 
-def _pick_owner(db: str, explicit: Optional[str]) -> tuple[Optional[str], str]:
+def _pick_owner(db: str, explicit: Optional[str],
+                login: Optional[str] = None) -> tuple[Optional[str], str]:
     """薄委托到 ``mw._pick_owner``：Owner 统一按「显式 Id > 登录名 > 唯一账号」解析，
     不再各自 ``TOP 1``（多账号库里会写成最早那个账号，工程/机型在操作员那边看不见）。"""
-    return mw._pick_owner(db, explicit)
+    return mw._pick_owner(db, explicit, login)
 
 
 def apply_ok(db: str) -> bool:
@@ -1593,7 +1595,8 @@ def build_version_plan(db: str, type_name: str, version_name: str,
                        version_description: Optional[str] = None,
                        curves: Optional[list[CurveInput]] = None,
                        precheck: Optional[dict] = None,
-                       wtg_meta: Optional[dict] = None) -> ImportResult:
+                       wtg_meta: Optional[dict] = None,
+                       login: Optional[str] = None) -> ImportResult:
     """给既有 WTType 追加一个性能曲线版本（2×N 条曲线行 + 1 条版本行）。
 
     曲线写进**既有的** `PowerCurves_Id`/`ThrustCurves_Id` 集合，`Version=<版本名>`；
@@ -1638,7 +1641,7 @@ def build_version_plan(db: str, type_name: str, version_name: str,
 
     resolved_owner = ""
     if version_action == "insert":
-        resolved_owner, owner_err = _pick_owner(db, owner_id)
+        resolved_owner, owner_err = _pick_owner(db, owner_id, login=login)
         if not resolved_owner:
             return ImportResult(False, ImportCode.DB_GUARD,
                                 "无法确定 OwnerId: " + (owner_err or "unknown"))
@@ -2020,7 +2023,8 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
                air_density: Optional[float] = None,
                curves: Optional[list[CurveInput]] = None,
                on_existing: str = "fail",
-               version_description: Optional[str] = None) -> ImportResult:
+               version_description: Optional[str] = None,
+               login: Optional[str] = None) -> ImportResult:
     """生成落库计划。
 
     P1-11（2026-11-14）：`curves` 给出时按 N 条曲线写——每条曲线（一个 AirDensity）两根
@@ -2093,7 +2097,7 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
         replaced = {"id": existing.get("id"), "old_name": str(spec.name),
                     "archived_name": archived}
 
-    resolved_owner, owner_err = _pick_owner(db, owner_id or spec.owner_id)
+    resolved_owner, owner_err = _pick_owner(db, owner_id or spec.owner_id, login=login or spec.owner_login)
     if not resolved_owner:
         return ImportResult(False, ImportCode.DB_GUARD, "无法确定 OwnerId: " + (owner_err or "unknown"))
 
@@ -2628,7 +2632,8 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
             owner_id=spec.owner_id, version_on_existing=version_on_existing,
             version_description=version_description,
             curves=built.data["inputs"], precheck=pre.data,
-            wtg_meta=_version_wtg_meta(first_meta, spec, wtg))
+            wtg_meta=_version_wtg_meta(first_meta, spec, wtg),
+            login=spec.owner_login)
         if not planned.ok or planned.code == ImportCode.SKIPPED:
             return planned
         plan: TurbineVersionPlan = planned.data["plan_obj"]
@@ -2723,7 +2728,8 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
     planned = build_plan(spec, wtg, derived, db=db, owner_id=spec.owner_id,
                          air_density=inputs[0].air_density, curves=inputs,
                          on_existing=on_existing,
-                         version_description=version_description)
+                         version_description=version_description,
+                         login=spec.owner_login)
     if not planned.ok:
         return planned
     if planned.code == ImportCode.SKIPPED:
@@ -2895,6 +2901,7 @@ class CurtailmentPlan:
         # 不重排——uniqueidentifier 的库内排序与字符串排序不同，Python 侧再 sort 会漂移。
         return {
             "analysis_id": self.analysis_id,
+            "owner_id": self.owner_id,
             "element_count": len(self.element_ids),
             "rule_count": len(self.rules),
             "join_count": self.join_count,
@@ -3183,7 +3190,8 @@ def _curtailment_rule_diff(rule: "CurtailmentRule", facts: dict) -> list[str]:
 
 def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
                            bind: str = "all", owner_id: Optional[str] = None,
-                           on_existing: str = "fail") -> ImportResult:
+                           on_existing: str = "fail",
+                           owner_login: Optional[str] = None) -> ImportResult:
     if on_existing not in ("fail", "skip"):
         return ImportResult(False, ImportCode.INPUT,
                             "--on-existing 只能是 fail/skip（收到 %r）" % (on_existing,))
@@ -3254,7 +3262,7 @@ def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
                 data={"skipped": True, "skipped_names": skipped_names})
         rules = kept
 
-    resolved_owner, owner_err = _pick_owner(db, owner_id)
+    resolved_owner, owner_err = _pick_owner(db, owner_id, login=owner_login)
     if not resolved_owner:
         return ImportResult(False, ImportCode.DB_GUARD,
                             "无法确定 OwnerId: " + (owner_err or "unknown"))
@@ -3442,7 +3450,8 @@ def apply_curtailment_plan(db: str, plan: CurtailmentPlan, allow_prod: bool = Fa
 
 def run_curtailment(payload: dict[str, Any], db: str, apply: bool,
                     allow_prod: bool = False, out_dir: Optional[Path] = None,
-                    on_existing: str = "fail"
+                    on_existing: str = "fail",
+                    owner_login: Optional[str] = None
                     ) -> ImportResult:
     if apply and mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
@@ -3454,9 +3463,11 @@ def run_curtailment(payload: dict[str, Any], db: str, apply: bool,
     except ValueError as exc:
         return ImportResult(False, ImportCode.INPUT, str(exc))
 
+    owner_login = owner_login or payload.get("owner_login") or payload.get("owner-login")
     planned = build_curtailment_plan(db, analysis, rules, bind=bind,
                                      owner_id=payload.get("owner_id"),
-                                     on_existing=on_existing)
+                                     on_existing=on_existing,
+                                     owner_login=owner_login)
     if not planned.ok:
         return planned
     if planned.code == ImportCode.SKIPPED:
@@ -3522,6 +3533,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hub-height", type=float, help="轮毂高度（无库级落点，仅记入 plan.json）")
     p.add_argument("--elevation", type=float, help="海拔（无库级落点，仅记入 plan.json）")
     p.add_argument("--owner-id")
+    p.add_argument("--owner-login",
+                   help="多账号库按登录名解析 OwnerId/CreatorId，缺省读 MUP_OWNER_LOGIN；显式 owner_id 优先")
     p.add_argument("--golden-power", help="功率 blob 金样（提供则强制逐字节比对）")
     p.add_argument("--golden-thrust", help="推力 blob 金样（提供则强制逐字节比对）")
     p.add_argument("--on-existing", choices=TURBINE_ON_EXISTING_CHOICES, default="fail",
@@ -3580,6 +3593,8 @@ def _build_curtailment_parser() -> argparse.ArgumentParser:
     p.add_argument("--on-existing", choices=("fail", "skip"), default="fail",
                    help="同名限功率规则已存在时：fail=报错停（默认）/ "
                         "skip=仅当内容完全一致时沿用（阈值/模式/绑定元素任一不同仍报错）")
+    p.add_argument("--owner-login",
+                   help="多账号库按登录名解析 OwnerId/CreatorId，缺省读 MUP_OWNER_LOGIN；显式 owner_id 优先")
     p.add_argument("--json", action="store_true")
     return p
 
@@ -3598,7 +3613,8 @@ def main_curtailment(argv: Optional[list[str]] = None) -> int:
     result = run_curtailment(payload, args.db, apply=args.apply,
                              allow_prod=args.danger_write_prod,
                              out_dir=Path(args.out_dir) if args.out_dir else None,
-                             on_existing=args.on_existing)
+                             on_existing=args.on_existing,
+                             owner_login=args.owner_login)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
     else:
@@ -3706,7 +3722,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         args.model = description_prefix(parsed.data["wtg_meta"]["description"]) if parsed.ok else ""
     spec = TurbineSpec(
         name=args.name, version_name=args.version_name, turbine_model=args.model,
-        access_level=args.access_level, owner_id=args.owner_id, country=args.country,
+        access_level=args.access_level, owner_id=args.owner_id, owner_login=args.owner_login,
+        country=args.country,
         description=args.description, cost_by_kw=args.cost_by_kw, currency=args.currency,
         number_of_blades=args.blades, power_control=args.power_control,
         cert={

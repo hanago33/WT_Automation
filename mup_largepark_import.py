@@ -57,6 +57,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import uuid
@@ -714,6 +715,7 @@ class LargeParkPlan:
     sql: str
     rollback_sql: str
     old_values: dict[str, Any] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -738,6 +740,7 @@ class LargeParkPlan:
             "sql": self.sql,
             "rollback_sql": self.rollback_sql,
             "old_values": self.old_values,
+            "notes": list(self.notes),
         }
 
 
@@ -779,45 +782,85 @@ def resolve_analysis(db: str, selector: str) -> dict[str, Any]:
     return matched[0]
 
 
+_CURVE_SELECT_BASE = (
+    "SELECT "
+    "  c.Id AS Curve_Id, "
+    "  c.Version AS Curve_Version, "
+    "  c.AirDensity, "
+    "  c.Discriminator, "
+    "  col.Id AS Collection_Id, "
+    "  COALESCE(wt.Name, wra_wt.Name, 'UNKNOWN') AS Turbine_Name "
+    "FROM dbo.WTTypeCurve c "
+    "JOIN dbo.WTTypeCurveCollection col ON c.WTTypeCurveCollection_Id = col.Id "
+    "LEFT JOIN dbo.WTType wt ON wt.ThrustCurves_Id = col.Id "
+    "LEFT JOIN dbo.WRAWTType wra_wt ON wra_wt.ThrustCurves_Id = col.Id"
+)
+
+_CURVE_SELECT_BY_ID = (
+    f"{_CURVE_SELECT_BASE} "
+    "WHERE c.Id = {lit};"
+)
+
+_CURVE_SELECT_AIR_DENSITY = (
+    f"{_CURVE_SELECT_BASE} "
+    "WHERE c.Discriminator = 'MUPWindTurbineTypeAirDensityCurve' "
+    "ORDER BY Turbine_Name, c.AirDensity;"
+)
+
+MAX_CURVE_CANDIDATES = 12
+_GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _parse_curve_row(r: list[str]) -> dict[str, Any]:
+    density = float(r[2]) if len(r) > 2 and r[2] and r[2] != "NULL" else None
+    return {
+        "id": r[0],
+        "version": r[1],
+        "air_density": density,
+        "discriminator": r[3],
+        "collection_id": r[4],
+        "turbine_name": r[5],
+    }
+
+
+def _format_curve_candidates(curves: Sequence[dict[str, Any]], max_items: int = MAX_CURVE_CANDIDATES) -> str:
+    lines = [
+        f"  - {c['id']}: 机型={c['turbine_name']}, 密度={c['air_density']}, 版本={c['version']}"
+        for c in curves[:max_items]
+    ]
+    if len(curves) > max_items:
+        remaining = len(curves) - max_items
+        lines.append(f"  …另有 {remaining} 条，未列出；请直接传曲线 GUID（--thrust-curve <GUID>）")
+    return "\n".join(lines)
+
+
 def resolve_thrust_curve(db: str, selector: Optional[str]) -> tuple[Optional[str], Optional[dict[str, Any]], list[dict[str, Any]]]:
     """按库解析推力曲线。找不到时抛出包含候选列表的 LookupError。"""
-    sql = (
-        "SELECT "
-        "  c.Id AS Curve_Id, "
-        "  c.Version AS Curve_Version, "
-        "  c.AirDensity, "
-        "  c.Discriminator, "
-        "  col.Id AS Collection_Id, "
-        "  COALESCE(wt.Name, wra_wt.Name, 'UNKNOWN') AS Turbine_Name "
-        "FROM dbo.WTTypeCurve c "
-        "JOIN dbo.WTTypeCurveCollection col ON c.WTTypeCurveCollection_Id = col.Id "
-        "LEFT JOIN dbo.WTType wt ON wt.ThrustCurves_Id = col.Id "
-        "LEFT JOIN dbo.WRAWTType wra_wt ON wra_wt.ThrustCurves_Id = col.Id "
-        "WHERE c.Discriminator = 'MUPWindTurbineTypeAirDensityCurve' "
-        "ORDER BY Turbine_Name, c.AirDensity;"
-    )
-    rows = _rows(db, sql)
-    curves: list[dict[str, Any]] = []
-    for r in rows:
-        density = float(r[2]) if r[2] and r[2] != "NULL" else None
-        curves.append({
-            "id": r[0],
-            "version": r[1],
-            "air_density": density,
-            "discriminator": r[3],
-            "collection_id": r[4],
-            "turbine_name": r[5],
-        })
-
     if not selector or not selector.strip():
+        rows = _rows(db, _CURVE_SELECT_AIR_DENSITY)
+        curves = [_parse_curve_row(r) for r in rows]
         return None, None, curves
 
     target = selector.strip()
 
-    # 1. 精确 GUID 匹配
-    for c in curves:
-        if c["id"].lower() == target.lower():
-            return c["id"], c, curves
+    # 1. 精确 GUID 匹配：按 Id 查，不带 Discriminator 过滤，只取 1 行，不再拉 47k 行
+    if _GUID_RE.match(target):
+        rows = _rows(db, _CURVE_SELECT_BY_ID.format(lit=_lit(target)))
+        if rows:
+            curve = _parse_curve_row(rows[0])
+            return curve["id"], curve, []
+        # GUID 在库中不存在：拉密度曲线候选并抛 LookupError，点名 GUID 不存在
+        density_rows = _rows(db, _CURVE_SELECT_AIR_DENSITY)
+        curves = [_parse_curve_row(r) for r in density_rows]
+        cands_text = _format_curve_candidates(curves)
+        raise LookupError(
+            f"推力曲线 GUID '{target}' 在 dbo.WTTypeCurve 中不存在；"
+            f"数据库 {db} 中可用候选推力曲线 (共 {len(curves)} 条):\n{cands_text}"
+        )
+
+    # 非 GUID：在空气密度曲线中做匹配
+    rows = _rows(db, _CURVE_SELECT_AIR_DENSITY)
+    curves = [_parse_curve_row(r) for r in rows]
 
     # 2. 组合文本全称匹配，例如 "WT6250D220-Test (1.225)"
     for c in curves:
@@ -832,23 +875,17 @@ def resolve_thrust_curve(db: str, selector: Optional[str]) -> tuple[Optional[str
     if len(by_turbine) == 1:
         return by_turbine[0]["id"], by_turbine[0], curves
     elif len(by_turbine) > 1:
-        cands = "\n".join(
-            f"  - {c['id']}: 机型={c['turbine_name']}, 密度={c['air_density']}, 版本={c['version']}"
-            for c in by_turbine
-        )
-        raise LookupError(f"推力曲线选择器 '{selector}' 匹配到多个机型曲线候选（请指定曲线 GUID 或密度）：\n{cands}")
+        cands = _format_curve_candidates(by_turbine)
+        raise LookupError(f"推力曲线选择器 '{selector}' 匹配到多个机型曲线候选 (共 {len(by_turbine)} 条)（请指定曲线 GUID 或密度）：\n{cands}")
 
     # 4. 按版本号匹配 (Version)
     by_version = [c for c in curves if c["version"].lower() == target.lower()]
     if len(by_version) == 1:
         return by_version[0]["id"], by_version[0], curves
 
-    # 未找到，列出全部候选
-    cands_all = "\n".join(
-        f"  - {c['id']}: 机型={c['turbine_name']}, 密度={c['air_density']}, 版本={c['version']}"
-        for c in curves
-    )
-    raise LookupError(f"未找到推力曲线 '{selector}'；数据库 {db} 中可用候选推力曲线 ({len(curves)} 条):\n{cands_all}")
+    # 未找到，列出全部候选（截断输出）
+    cands_all = _format_curve_candidates(curves)
+    raise LookupError(f"未找到推力曲线 '{selector}'；数据库 {db} 中可用候选推力曲线 (共 {len(curves)} 条):\n{cands_all}")
 
 
 def inspect_largepark_config(db: str, wra_id: str, park_name: str) -> Optional[dict[str, Any]]:
@@ -1107,6 +1144,33 @@ def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
             issues=issues,
         )
 
+    # 4c. 非密度曲线 GUID 提示
+    # MUP 侧语义（已用 1.10.1 DLL IL 取证）：
+    #   · FK：LargeParkThrustCurve_Id -> dbo.WTTypeCurve.Id（任意 Discriminator 都满足 FK）。
+    #   · 计算侧 MTDWRAAnalysisServices.MTDWRAAnalysisBlockMainCreateWRInputs::CreateWRLargeParkModel
+    #     调用 MTDWindTurbineTypeCurve::GetCurveValues()（基类虚方法）⇒ 存的曲线是什么类型就
+    #     用它的曲线值，不会因类型不同而崩。
+    #   · GUI 侧 MTDWRAAnalysisWpf.MTDWRAAnalysisWakeEffectLargeParkViewModel::SetAndFillFrom
+    #     对 get_LargeParkThrustCurve() 做 isinst MTDWindTurbineTypeAirDensityCurve：
+    #     非密度曲线在 GUI 的「代表性曲线」里显示为空（但库值仍在）。
+    notes: list[str] = []
+    if effective_thrust_id and thrust_curve_info is None and action == "UPDATE":
+        try:
+            tc_rows = _rows(spec.db, _CURVE_SELECT_BY_ID.format(lit=_lit(effective_thrust_id)))
+            if tc_rows:
+                thrust_curve_info = _parse_curve_row(tc_rows[0])
+        except Exception:
+            pass
+
+    if thrust_curve_info:
+        disc = thrust_curve_info.get("discriminator")
+        if disc and disc != "MUPWindTurbineTypeAirDensityCurve":
+            notes.append(
+                f"推力曲线 {effective_thrust_id} 的类型是 {disc}，不是 MUPWindTurbineTypeAirDensityCurve；"
+                "MUP 大风场编辑视图不会把它显示为代表性曲线（IL: isinst 失败），但计算侧 "
+                "GetCurveValues 仍会使用库中该行。如无把握请改选密度曲线。"
+            )
+
     # 5. 组装 SQL 与回滚 SQL
     sql_lines = [
         "BEGIN TRANSACTION;",
@@ -1218,13 +1282,14 @@ def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
         sql="\n".join(sql_lines),
         rollback_sql="\n".join(rollback_lines),
         old_values=old_values,
+        notes=notes,
     )
 
     return mw.ImportResult(
         True,
         mw.ImportCode.OK,
         f"已成功生成大风场尾流计划（综合: {wra_name}, 场区: {spec.park_name}, 模式: {action}）",
-        data={"plan": plan.to_dict(), "plan_obj": plan},
+        data={"plan": plan.to_dict(), "plan_obj": plan, "notes": list(notes)},
     )
 
 
@@ -1344,7 +1409,7 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
             True,
             mw.ImportCode.OK,
             "计划已生成（dry-run 模式，未执行写库与文件写入）",
-            data={"plan": plan.to_dict()},
+            data={"plan": plan.to_dict(), "notes": list(plan.notes)},
         )
 
     if mw.is_prod_db(db) and not allow_prod:
@@ -1481,7 +1546,7 @@ def apply_plan(db: str, plan: LargeParkPlan, dry_run: bool = False,
         True,
         mw.ImportCode.OK,
         f"大风场尾流配置导入成功（综合: {plan.wra_name}, 场区: {plan.spec.park_name}）",
-        data={"plan": plan.to_dict(), "file_created": file_created,
+        data={"plan": plan.to_dict(), "notes": list(plan.notes), "file_created": file_created,
               "file_journal": str(journal.path) if journal is not None else ""},
     )
 
@@ -1610,6 +1675,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"  - 推力曲线: Id={plan_data['thrust_curve_id']} (机型={tc.get('turbine_name')}, 密度={tc.get('air_density')}, 版本={tc.get('version')})")
             else:
                 print("  - 推力曲线: 未指定 (NULL)")
+            notes = plan_data.get("notes") or []
+            if notes:
+                print("  - 注意事项 (Notes):")
+                for note in notes:
+                    print(f"    ! {note}")
 
             fp = plan_data.get("file_plan")
             if fp:

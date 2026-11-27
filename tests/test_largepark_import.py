@@ -102,6 +102,20 @@ def _mock_thrust_curves():
     ]
 
 
+def _mock_many_thrust_curves(n=200):
+    return [
+        [
+            f"77777777-0000-0000-0000-{i:012d}",
+            f"版本 ({i})",
+            "1.225",
+            "MUPWindTurbineTypeAirDensityCurve",
+            f"col-{i}",
+            f"WT-Model-{i}",
+        ]
+        for i in range(1, n + 1)
+    ]
+
+
 class TestLargeParkSpecValidation(unittest.TestCase):
     """测试参数规格合法性校验。"""
 
@@ -386,7 +400,33 @@ class TestThrustCurveResolution(unittest.TestCase):
         self.assertEqual(curve_id, FAKE_CURVE_ID)
         self.assertEqual(info["turbine_name"], "WT6250D220-Test")
         self.assertEqual(info["air_density"], 1.225)
-        self.assertEqual(len(candidates), 3)
+        # GUID 只查 1 行，candidates 返回空列表，同时验证走 _CURVE_SELECT_BY_ID
+        self.assertEqual(len(candidates), 0)
+        self.assertIn("c.Id =", mock_rows.call_args[0][1])
+
+    @mock.patch.object(lp, "_rows")
+    def test_resolve_by_guid_non_density_type_success(self, mock_rows):
+        mock_rows.return_value = [[
+            FAKE_CURVE_ID, "Cp0.429", "1.225", "MTDWindTurbineTypeCurve", "col-1", "WT-NonDensity"
+        ]]
+        curve_id, info, candidates = lp.resolve_thrust_curve(FAKE_DB, FAKE_CURVE_ID)
+        self.assertEqual(curve_id, FAKE_CURVE_ID)
+        self.assertEqual(len(candidates), 0)
+        self.assertEqual(info["discriminator"], "MTDWindTurbineTypeCurve")
+
+    @mock.patch.object(lp, "_rows")
+    def test_resolve_by_guid_not_found_truncated_candidates(self, mock_rows):
+        # 第 1 次按 GUID 查返回空，第 2 次查密度曲线候选返回 200 条
+        mock_rows.side_effect = [[], _mock_many_thrust_curves(200)]
+        fake_guid = "99999999-9999-9999-9999-999999999999"
+        with self.assertRaises(LookupError) as ctx:
+            lp.resolve_thrust_curve(FAKE_DB, fake_guid)
+        err = str(ctx.exception)
+        self.assertIn(f"推力曲线 GUID '{fake_guid}' 在 dbo.WTTypeCurve 中不存在", err)
+        self.assertIn("共 200 条", err)
+        cand_lines = [l for l in err.splitlines() if l.strip().startswith("- ")]
+        self.assertEqual(len(cand_lines), 12)
+        self.assertIn("…另有 188 条，未列出；请直接传曲线 GUID（--thrust-curve <GUID>）", err)
 
     @mock.patch.object(lp, "_rows")
     def test_resolve_by_turbine_name_single_success(self, mock_rows):
@@ -412,15 +452,80 @@ class TestThrustCurveResolution(unittest.TestCase):
         self.assertIn("77777777-0000-0000-0000-000000000002", err)
 
     @mock.patch.object(lp, "_rows")
+    def test_resolve_by_turbine_name_ambiguous_truncated(self, mock_rows):
+        rows = [
+            [f"77777777-0000-0000-0000-{i:012d}", f"v{i}", "1.225",
+             "MUPWindTurbineTypeAirDensityCurve", "col-1", "WT-Ambiguous"]
+            for i in range(1, 21)
+        ]
+        mock_rows.return_value = rows
+        with self.assertRaises(LookupError) as ctx:
+            lp.resolve_thrust_curve(FAKE_DB, "WT-Ambiguous")
+        err = str(ctx.exception)
+        self.assertIn("匹配到多个机型曲线候选 (共 20 条)", err)
+        cand_lines = [l for l in err.splitlines() if l.strip().startswith("- ")]
+        self.assertEqual(len(cand_lines), 12)
+        self.assertIn("…另有 8 条，未列出；请直接传曲线 GUID（--thrust-curve <GUID>）", err)
+
+    @mock.patch.object(lp, "_rows")
     def test_resolve_not_found_lists_candidates(self, mock_rows):
         mock_rows.return_value = _mock_thrust_curves()
         with self.assertRaises(LookupError) as ctx:
             lp.resolve_thrust_curve(FAKE_DB, "UNKNOWN_TURBINE_CURVE")
         err = str(ctx.exception)
         self.assertIn("未找到推力曲线 'UNKNOWN_TURBINE_CURVE'", err)
-        self.assertIn("可用候选推力曲线 (3 条)", err)
+        self.assertIn("可用候选推力曲线 (共 3 条)", err)
         self.assertIn(FAKE_CURVE_ID, err)
         self.assertIn("WT6250D220-Test", err)
+
+    @mock.patch.object(lp, "inspect_analysis_turbine_coordinates", return_value=[])
+    @mock.patch.object(lp, "inspect_parameters", return_value=0)
+    @mock.patch.object(lp, "inspect_largepark_config", return_value=None)
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(
+        FAKE_CURVE_ID,
+        {"id": FAKE_CURVE_ID, "turbine_name": "WT", "discriminator": "MTDWindTurbineTypeCurve"},
+        []
+    ))
+    @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
+    def test_build_plan_non_density_curve_notes_populated(self, mock_a, mock_tc, mock_cfg, mock_param, mock_turb):
+        with tempfile.TemporaryDirectory() as tmp:
+            gj_path = Path(tmp) / "poly.json"
+            gj_path.write_text(json.dumps(_feature_collection()), encoding="utf-8")
+            spec = lp.LargeParkSpec(
+                db=FAKE_DB,
+                analysis="1",
+                thrust_curve=FAKE_CURVE_ID,
+                polygon_geojson=gj_path,
+                data_root=Path(tmp),
+                vault_root=Path(tmp) / "local_test_12345678",
+            )
+            (Path(tmp) / "local_test_12345678").mkdir()
+            with mock.patch.object(lp, "validate_turbine_coverage", return_value=mw.ImportResult(True, mw.ImportCode.OK, "")):
+                res = lp.build_plan(spec)
+        self.assertTrue(res.ok, res.message)
+        self.assertTrue(len(res.data["notes"]) > 0)
+        self.assertTrue(len(res.data["plan"]["notes"]) > 0)
+        self.assertIn("MTDWindTurbineTypeCurve", res.data["notes"][0])
+        self.assertIn("GetCurveValues", res.data["notes"][0])
+
+    @mock.patch.object(lp, "_rows")
+    @mock.patch.object(lp, "inspect_largepark_file", return_value={"id": "file-1", "path": "p", "remote_status": 0, "hash": "0x12", "size": 10, "discriminator": lp.DISC_LARGEPARK_FILE})
+    @mock.patch.object(lp, "inspect_parameters", return_value=1)
+    @mock.patch.object(lp, "inspect_largepark_config", return_value={
+        "id": "lp-1", "name": "场区 1", "h_mean": 100.0, "d_mean": 100.0, "z0": 0.05,
+        "h_start": 0.0, "ibl1": 0.05, "ibl2": 0.3, "thrust_curve_id": FAKE_CURVE_ID, "wra_id": FAKE_WRA_ID,
+    })
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(None, None, []))
+    @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
+    def test_build_plan_update_reusing_non_density_curve_notes_populated(self, mock_a, mock_tc, mock_cfg, mock_param, mock_f, mock_rows):
+        mock_rows.return_value = [[
+            FAKE_CURVE_ID, "Cp0.429", "1.225", "MTDWindTurbineTypeCurve", "col-1", "WT-NonDensity"
+        ]]
+        spec = lp.LargeParkSpec(db=FAKE_DB, analysis="1", thrust_curve=None)
+        res = lp.build_plan(spec)
+        self.assertTrue(res.ok, res.message)
+        self.assertTrue(len(res.data["notes"]) > 0)
+        self.assertIn("MTDWindTurbineTypeCurve", res.data["notes"][0])
 
 
 class TestUpsertDecisionAndParameterMapping(unittest.TestCase):
