@@ -3266,7 +3266,13 @@ def _invoke_interface_main(module, argv: list[str],
 
 def _run_interface_inprocess(script: str, argv: list[str], work_dir: Path,
                              extra_env: Optional[dict[str, str]] = None) -> dict:
-    """进程内通道：import 全链映射表里的接口模块并调用 main(argv)。"""
+    """进程内通道：import 全链映射表里的接口模块并调用 main(argv)。
+
+    cwd 不随调用切换（进程级状态，改了会波及 GUI 其它线程）：接口按相对路径的
+    缺省产物会落在调用方 cwd，而不是子进程通道固定的 BASE_DIR。全链的写盘接口
+    都显式收 `--out-dir`（large-park 用 `--file-journal`），本链不受影响；直接
+    调用 `_run_interface` 的调用方仍默认走 subprocess，不会遇到这个差异。
+    """
     module_name = Path(script).stem
     if module_name not in _INPROCESS_INTERFACE_MODULES:
         return {"exit_code": 1, "ok": False,
