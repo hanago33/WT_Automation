@@ -7245,7 +7245,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 for probe_site in (row_sites or [default_site]):
                     blocking_i, advisories_i = sr.preflight_sections(
                         manifest, [section], db, probe_site, reader, titles=titles,
-                        **(preflight_batch if query_rows is None else {}))
+                        **preflight_batch)
                     blocking_i, advisories_i = _downgrade_seed_pcm_blocking(
                         tables, blocking_i, advisories_i, default_site=default_site, probe_site=probe_site)
                     ready_blocking.extend(blocking_i)
