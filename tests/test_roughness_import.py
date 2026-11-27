@@ -673,5 +673,78 @@ class TestSqlTextRoughnessBatchB(unittest.TestCase):
                             for s in captured), captured)
 
 
+class TestExistingRegistrationReuse(unittest.TestCase):
+    """库内既有粗糙度登记：链级沿用前必须证明「同一份字节」。
+
+    链级 skip 不调用写者，apply 阶段没有第二次写后校验；预检若只比大小，同名
+    另一份 tif 会被静默沿用。这里钉住 MD5 比对与挂载确认两条判据。
+    """
+
+    DB = "MUPLocalDb_rough_reuse_verify"
+
+    def test_probe_hashes_source_before_offering_reuse(self):
+        import hashlib
+        import tempfile
+
+        payload = b"rough-bytes"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "rough.tif"
+            src.write_bytes(payload)
+            facts = {"checked": True, "exists": True, "duplicate": False,
+                     "file_id": "f-1", "geodata_id": "g-1", "linked_ok": True,
+                     "skip_ok": True, "reason": "", "owner_id": "o-1",
+                     "owner_login": "old-login", "access_level": 2}
+            issue = mw.ImportIssue(mw.ImportCode.CONFLICT, "GeoData.Title 已存在")
+            with mock.patch.object(r.mvw, "probe_file",
+                                   return_value={"exists": True, "size": len(payload),
+                                                 "source_size": len(payload),
+                                                 "size_matches": True}), \
+                    mock.patch.object(r, "_register_conflicts", return_value=[issue]), \
+                    mock.patch.object(r, "existing_registration",
+                                      return_value=facts) as reg:
+                out = r.probe_copy_target(self.DB, src, "粗粗", backend=None)
+        self.assertTrue(out["reuse_ok"])
+        self.assertEqual(reg.call_args[0][3], len(payload))
+        self.assertEqual(reg.call_args[0][4], hashlib.md5(payload).digest())
+
+    def test_registration_requires_matching_hash(self):
+        import hashlib
+
+        def fake(db, sql, timeout=120, var_width=None):
+            up = " ".join(sql.split()).upper()
+            if "SELECT (SELECT COUNT(*)" in up:
+                return [["1", "1"]]
+            if "FROM DBO.GEODATA G WHERE G.TITLE=" in up:
+                return [["g-1", "f-1", "11", "0", "o-1", "2",
+                         r.DISC_GEODATA_FILE, str(r.NATURE_ROUGHNESS)]]
+            if "FROM DBO.FILES F WHERE F.PATH=" in up:
+                return [["f-1", "11", "16", "00" * 16, r.DISC_FILE_ROUGHNESS]]
+            if "MUPUSEROBJECT" in up:
+                return [["some-login"]]
+            raise AssertionError(sql)
+
+        with mock.patch.object(mw, "_query_rows", side_effect=fake):
+            facts = r.existing_registration(
+                self.DB, "粗粗", r"DATA\TOPOGRAPHY_ROUGHNESS\rough.tif",
+                11, hashlib.md5(b"rough-bytes").digest())
+        self.assertTrue(facts["linked_ok"])
+        self.assertFalse(facts["skip_ok"])
+        self.assertIn("MD5", facts["reason"])
+
+    def test_mount_check_reports_mounted_and_unmounted(self):
+        def mounted(db, sql, timeout=120, var_width=None):
+            return [["env-1", r.DISC_ENV_ROUGHNESS]]
+
+        with mock.patch.object(mw, "_query_rows", side_effect=mounted):
+            out = r.existing_file_mount(self.DB, "f-1", "样例站")
+        self.assertTrue(out["checked"])
+        self.assertTrue(out["mounted"])
+        self.assertEqual(out["env_id"], "env-1")
+        with mock.patch.object(mw, "_query_rows", return_value=[]):
+            out = r.existing_file_mount(self.DB, "f-1", "样例站")
+        self.assertTrue(out["checked"])
+        self.assertFalse(out["mounted"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -262,10 +262,10 @@ def seed_spec(**kw):
     return si.SynthesisSpec(**base)
 
 
-def build(spec=None, rules=None, probe=None):
+def build(spec=None, rules=None, probe=None, on_existing="fail"):
     fake = FakeSeedDb(rules, probe=probe)
     with fake:
-        result = si.build_plan(spec or seed_spec(), DB_OK)
+        result = si.build_plan(spec or seed_spec(), DB_OK, on_existing=on_existing)
     return result, fake
 
 
@@ -603,6 +603,38 @@ class TestSeedPlan(unittest.TestCase):
         self.assertEqual(len(dups), 1, dups)
         self.assertIn(" AND (a.Name=" + hex_name, dups[0])
         self.assertNotIn(" AND (a.Name=N'综合6'", dups[0])
+
+    def test_seed_on_existing_skip_reuses_named_analysis(self):
+        """--on-existing skip：显式同名的综合已存在时沿用，不新建。
+
+        内网重跑会碰到上一轮已经建好的综合；默认 fail-closed 会让整链停在这一步。
+        """
+        result, _ = build(spec=seed_spec(name="综合1"),
+                          rules={"OR a.SynthesisNumber=": [["1"]]},
+                          on_existing="skip")
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.code, mw.ImportCode.SKIPPED)
+        self.assertEqual(result.exit_code(), 0)
+        self.assertEqual(result.data["analysis_id"], SRC_A)
+        self.assertEqual(result.data["synthesis_number"], 1)
+
+    def test_seed_dup_with_fail_policy_still_conflicts(self):
+        result, _ = build(spec=seed_spec(name="综合1"),
+                          rules={"OR a.SynthesisNumber=": [["1"]]})
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.CONFLICT)
+        self.assertIn("fail-closed", result.message)
+
+    def test_on_existing_name_lookup_rejects_missing_and_ambiguous_names(self):
+        """skip 只认「显式名字唯一命中」；空名/重名一律回 None，交给 fail-closed。"""
+        rows = [{"id": "a", "name": "综合1", "number": 1, "co_id": "co", "elements": 1},
+                {"id": "b", "name": "综合1", "number": 2, "co_id": "co", "elements": 1},
+                {"id": "c", "name": "综合9", "number": 9, "co_id": "co", "elements": 1}]
+        with mock.patch.object(si, "_analyses_of_case", return_value=rows):
+            self.assertIsNone(si._existing_analysis_named(DB_OK, CASE_ID, ""))
+            self.assertIsNone(si._existing_analysis_named(DB_OK, CASE_ID, "综合1"))
+            self.assertIsNone(si._existing_analysis_named(DB_OK, CASE_ID, "综合8"))
+            self.assertEqual(si._existing_analysis_named(DB_OK, CASE_ID, "综合9")["id"], "c")
 
     def test_seed_reference_climatology_query_is_codepage_safe(self):
         """气象参考按名解析走 hex：在 GBK 控制台下按 N'中文' 会被破坏导致查不到。"""

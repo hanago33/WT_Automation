@@ -329,7 +329,8 @@ def _next_label(db: str, site_id: str, wanted: str) -> str:
     return "Mapping(%d)" % index
 
 
-def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True) -> mw.ImportResult:
+def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True,
+               on_existing: str = "fail") -> mw.ImportResult:
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
@@ -378,6 +379,11 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True) -> m
             "站点没有高度落在 0-9000 m 的测风塔/风机元素，GUI 同样拒绝新增绘图；"
             "先写元素（mup_turbine_import.py 等）再来")
     if dup:
+        if on_existing == "skip":
+            return mw.ImportResult(
+                True, mw.ImportCode.SKIPPED,
+                "同名绘图元素已存在，按 --on-existing skip 沿用（不改旧几何）: " + spec.label,
+                data={"skipped": True, "label": spec.label})
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                "同名绘图元素已存在: " + spec.label + "（留空 Label 可自动编号）")
     # 2026-11-16：配置不存在**不再静默降级**成「只写 Elements 行」。挂不上配置的绘图在
@@ -549,7 +555,8 @@ def apply_plan(db: str, plan: MappingPlan,
 
 def run(spec: MappingSpec, db: str, apply: bool = False, link_configuration: bool = True,
         out_dir: Optional[Path] = None,
-        allow_prod: bool = False) -> mw.ImportResult:
+        allow_prod: bool = False,
+        on_existing: str = "fail") -> mw.ImportResult:
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                "拒绝写目标库 " + db + "（生产库；需显式 --danger-write-prod）")
@@ -557,8 +564,11 @@ def run(spec: MappingSpec, db: str, apply: bool = False, link_configuration: boo
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "拒绝写目标库: " + db)
     work = Path(out_dir or (Path(tempfile.gettempdir()) / "mup_mapping_import"))
     work.mkdir(parents=True, exist_ok=True)
-    planned = build_plan(spec, db, link_configuration=link_configuration)
+    planned = build_plan(spec, db, link_configuration=link_configuration,
+                         on_existing=on_existing)
     if not planned.ok:
+        return planned
+    if planned.code == mw.ImportCode.SKIPPED:
         return planned
     plan: MappingPlan = planned.data["plan_obj"]
     (work / "plan.json").write_text(json.dumps({"spec": spec.__dict__, "plan": plan.to_dict()},
@@ -609,6 +619,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--danger-write-prod", action="store_true",
                    help="允许写生产库 MUPLocalDb（需人工授权）")
     p.add_argument("--out-dir")
+    p.add_argument("--on-existing", dest="on_existing", default="fail",
+                   choices=("fail", "skip"),
+                   help="同名绘图元素已存在时：fail=拒绝（缺省）/ skip=沿用，不改旧几何")
     p.add_argument("--json", action="store_true")
     return p
 
@@ -646,7 +659,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("[WARN] " + warning)
     result = run(spec, args.db, apply=args.apply, link_configuration=not args.no_link,
                  out_dir=Path(args.out_dir) if args.out_dir else None,
-                 allow_prod=args.danger_write_prod)
+                 allow_prod=args.danger_write_prod, on_existing=args.on_existing)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     else:

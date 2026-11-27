@@ -1458,6 +1458,13 @@ class WritePlan:
     # 收养模式（--adopt-vault-file）：源 GeoTIFF **已在 vault 内**，本次只登记
     # Files + GeoData 两行——不复制、不写文件 journal、失败也不删原文件。
     adopt: bool = False
+    # 库内同名登记沿用（--on-existing skip/replace）：不新建 Files/GeoData，只把
+    # 本次权威值写回既有行（含 OwnerId 接管）；这两项进报告，排障能一眼看出这一步
+    # 「没有新建行」。
+    reused: bool = False
+    replaced_existing: bool = False
+    existing_owner: str = ""
+    existing_owner_login: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -1466,7 +1473,10 @@ class WritePlan:
             "epsg": self.epsg, "footprint_len": len(self.footprint),
             "owner_id": self.owner_id, "tif": self.meta.to_dict(),
             "site_mount": self.site.to_dict() if self.site else None,
-            "adopt": self.adopt,
+            "adopt": self.adopt, "reused": self.reused,
+            "replaced_existing": self.replaced_existing,
+            "existing_owner": self.existing_owner,
+            "existing_owner_login": self.existing_owner_login,
         }
 
 
@@ -1560,6 +1570,166 @@ def _same_name_conflicts(db: str, spec: TerrainSpec, display_name: str,
     except Exception as exc:
         issues.append(mw.ImportIssue(mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}"))
     return issues
+
+
+def existing_registration(db: str, title: str, rel: str,
+                          size_bytes: Optional[int] = None,
+                          md5: Optional[bytes] = None) -> dict:
+    """只读：同名 GeoData + 同路径 Files 的既有登记事实（skip/replace 的唯一判据）。
+
+    预检与写者（build_plan）共用本函数，避免两套「能不能沿用」口径。判据：
+      · 两侧都恰好 1 行且 GeoData.File_Id 指向同路径 Files.Id（同一条登记）；
+      · `skip_ok` 另要求行内 Size 与本次源文件一致、Files.Hash 与本次 MD5 一致
+        ——沿用的必须是同一份字节，不能把同名另一份 tif 当地形。
+    文本列不走 `|` 分列通道（Description/FileName 不读）；回滚只需要数值、GUID、
+    ASCII FootprintJSON 与 Hash 二进制，归这里读都安全。
+    """
+    out: dict[str, Any] = {
+        "checked": False, "exists": False, "duplicate": False,
+        "title": str(title or ""), "rel": str(rel or ""),
+        "file_id": "", "geodata_id": "", "file_size": 0, "geodata_size": 0,
+        "file_hash_hex": "", "epsg": 0, "owner_id": "", "owner_login": "",
+        "access_level": -1, "footprint": "",
+        "linked_ok": False, "skip_ok": False, "reason": "",
+    }
+    try:
+        counts = mw._query_rows(
+            db,
+            "SELECT (SELECT COUNT(*) FROM dbo.GeoData WHERE Title=" +
+            mw._sql_text(out["title"]) + "),"
+            "(SELECT COUNT(*) FROM dbo.Files WHERE Path=" +
+            mw._sql_text(out["rel"]) + ");")
+        n_title = int(counts[0][0]) if counts and counts[0] else 0
+        n_path = int(counts[0][1]) if counts and len(counts[0]) > 1 else 0
+        out["checked"] = True
+        if not n_title and not n_path:
+            return out
+        out["exists"] = True
+        if n_title > 1 or n_path > 1:
+            out["duplicate"] = True
+            out["reason"] = ("同名 GeoData {} 行 / 同路径 Files {} 行，无法确定沿用哪一条"
+                             .format(n_title, n_path))
+            return out
+        grows = mw._query_rows(
+            db,
+            "SELECT g.Id, ISNULL(g.File_Id,''), ISNULL(g.Size,0), ISNULL(g.Epsg,0), "
+            "ISNULL(g.OwnerId,''), ISNULL(g.AccessLevel,-1), ISNULL(g.Discriminator,''), "
+            "ISNULL(g.Nature,-1), ISNULL(g.FileExtension,-1), "
+            "ISNULL(CONVERT(varchar(max), g.FootprintJSON),'') "
+            "FROM dbo.GeoData g WHERE g.Title=" + mw._sql_text(out["title"]) +
+            " ORDER BY g.Id;")
+        frows = mw._query_rows(
+            db,
+            "SELECT f.Id, ISNULL(f.Size,0), ISNULL(DATALENGTH(f.Hash),0), "
+            "ISNULL(CONVERT(varchar(max), f.Hash, 2),''), ISNULL(f.Discriminator,'') "
+            "FROM dbo.Files f WHERE f.Path=" + mw._sql_text(out["rel"]) +
+            " ORDER BY f.Id;")
+        if not grows or not frows:
+            out["reason"] = "同名 GeoData 与同路径 Files 不是成对存在（只有一侧）"
+            return out
+        g, f = grows[0], frows[0]
+        out.update({
+            "geodata_id": g[0], "file_id": f[0],
+            "geodata_size": int(g[2] or 0), "epsg": int(g[3] or 0),
+            "owner_id": g[4], "owner_login": mw.owner_login_for(db, g[4]),
+            "access_level": int(g[5] or -1), "footprint": g[9],
+        })
+        out["file_size"] = int(f[1] or 0)
+        hash_len = int(f[2] or 0)
+        out["file_hash_hex"] = str(f[3] or "").strip().lower()
+        linked = (g[6] == DISC_GEODATA_FILE and int(g[7] or 0) == NATURE_OROGRAPHY
+                  and int(g[8] or 0) == FILE_EXTENSION_TIF
+                  and f[4] == DISC_FILE_OROGRAPHY
+                  and str(g[1] or "").strip() == str(f[0] or "").strip())
+        if not linked:
+            out["reason"] = ("既有 GeoData/File 行的判别值或 File_Id 关联不是「地形文件」形态"
+                             "（GeoData.File_Id={!r}，Files.Id={!r}）".format(g[1], f[0]))
+            return out
+        out["linked_ok"] = True
+        problems: list[str] = []
+        if size_bytes is not None:
+            if out["file_size"] != int(size_bytes) or out["geodata_size"] != int(size_bytes):
+                problems.append("既有登记大小 {} / {} 与本次源文件 {} 不一致".format(
+                    out["file_size"], out["geodata_size"], int(size_bytes)))
+        if md5 is not None:
+            if hash_len != 16:
+                problems.append("既有 Files.Hash 为空或长度不是 16 字节，无法确认内容")
+            elif not out["file_hash_hex"] or out["file_hash_hex"] != md5.hex():
+                problems.append("既有 Files.Hash 读不出或与本次源文件 MD5 不一致")
+        if problems:
+            out["reason"] = "；".join(problems)
+            return out
+        out["skip_ok"] = True
+        return out
+    except Exception as exc:  # noqa: BLE001 —— 读不到就由调用方 fail-closed
+        out["checked"] = False
+        out["reason"] = "读取既有登记失败: {}".format(exc)
+        return out
+
+
+def _existing_file_mount(db: str, selector: str, file_id: str) -> Optional[dict]:
+    """只读：站点是否已经挂着这条地形 File（skip/replace 时不重复插挂载行）。
+
+    判据只看「同站点、地形骨架行、DataSource.File_Id」——这正是本模块挂载写入的
+    三行口径；已挂则沿用原挂载，不再生成新的 DataSource/骨架行。
+    """
+    try:
+        rows = mw._query_rows(
+            db,
+            "SELECT s.Id, ISNULL(s.Name,''), ds.EnvironmentData_Id, "
+            "ISNULL(CONVERT(varchar(max), s.Projection),''), "
+            "ISNULL(CAST(s.CenterX AS varchar(40)),'0'), "
+            "ISNULL(CAST(s.CenterY AS varchar(40)),'0') "
+            "FROM dbo.DataSource ds "
+            "JOIN dbo.EnvironmentData e ON e.Id=ds.EnvironmentData_Id "
+            "JOIN dbo.Sites s ON s.Id=e.Parent_Id "
+            f"WHERE ds.File_Id={_lit(file_id)} AND e.Discriminator={_lit(DISC_ENV_OROGRAPHY)} "
+            f"AND ({mw._sql_name_or_id('s.Name', 's.Id', selector)}) "
+            "ORDER BY ds.Id;")
+    except Exception as exc:  # noqa: BLE001 —— 读不到就按「不确定」返回，调用方照旧挂载
+        return {"error": str(exc)}
+    if not rows:
+        return None
+    r = rows[0]
+    try:
+        return {"site_id": r[0], "site_name": r[1], "env_id": r[2],
+                "projection": r[3], "center_x": float(r[4] or 0),
+                "center_y": float(r[5] or 0)}
+    except (IndexError, ValueError):
+        return {"error": "站点既有挂载查询列形状不符"}
+
+
+def _adopt_registration_statements(existing: dict, spec: TerrainSpec, meta: GeoTiffMeta,
+                                   epsg: int, footprint: str, owner_id: str
+                                   ) -> tuple[list[str], list[str]]:
+    """skip/replace 沿用登记行时，把本次权威信息写回既有行（含归属接管）。
+
+    回滚只涉及数值、GUID、ASCII FootprintJSON 与 Hash 二进制；Description/FileName
+    等用户文本列不动，避免为了回滚再把裸文本塞进 `|` 输出通道。
+    """
+    file_id, geodata_id = existing["file_id"], existing["geodata_id"]
+    old_hash = str(existing.get("file_hash_hex") or "").strip()
+    old_hash_sql = ("0x" + old_hash.upper()) if old_hash else "NULL"
+    stmts = [
+        "UPDATE dbo.Files SET Hash=" + _sql_hex(meta.md5) +
+        ", Size=" + str(int(meta.size_bytes)) + f" WHERE Id={_lit(file_id)};",
+        "UPDATE dbo.GeoData SET Size=" + str(int(meta.size_bytes)) +
+        ", FootprintJSON=" + _lit(footprint) + ", Epsg=" + str(int(epsg)) +
+        ", AccessLevel=" + str(int(spec.access_level)) +
+        f", OwnerId={_lit(owner_id)} WHERE Id={_lit(geodata_id)};",
+    ]
+    rollback = [
+        "UPDATE dbo.GeoData SET Size=" + str(int(existing.get("geodata_size") or 0)) +
+        ", FootprintJSON=" + mw._sql_text(existing.get("footprint") or "") +
+        ", Epsg=" + str(int(existing.get("epsg") or 0)) +
+        ", AccessLevel=" + str(int(existing.get("access_level") if
+                                    int(existing.get("access_level") or -1) >= 0 else 2)) +
+        f", OwnerId={_lit(existing.get('owner_id') or '')} WHERE Id={_lit(geodata_id)};",
+        "UPDATE dbo.Files SET Hash=" + old_hash_sql +
+        ", Size=" + str(int(existing.get("file_size") or 0)) +
+        f" WHERE Id={_lit(file_id)};",
+    ]
+    return stmts, rollback
 
 
 def _adopt_rel_warnings(rel: Optional[str]) -> list[str]:
@@ -1948,7 +2118,8 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
                mount_site: bool = False,
                case_selector: Optional[str] = None,
                vault_rel_path: Optional[str] = None,
-               adopt: bool = False) -> mw.ImportResult:
+               adopt: bool = False,
+               on_existing: str = "fail") -> mw.ImportResult:
     """落库计划（Files + GeoData 两行，可选站点挂载三行）。
 
     vault_rel_path / adopt 是收养模式（--adopt-vault-file）的入口参数：
@@ -1956,7 +2127,21 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
       里的相对位置，含子目录；缺省=复制目标 DATAFILES/OROGRAPHY/<名>）。
     - adopt：标记「源文件已在 vault 内」，落库阶段不复制、不写文件 journal、
       失败也不删原文件。
+
+    on_existing（库内同名 GeoData/Files 已存在时的处置，与 vault 文件同名共用同一
+    策略值）：
+      · fail = 提前拒绝（缺省）；
+      · skip = 沿用既有登记行身份（不新建 Files/GeoData），把本次权威信息写回该行：
+        Size/Hash、Epsg/FootprintJSON、AccessLevel、OwnerId（接管归属，旧值进回滚），
+        站点已挂着同一 File 时不重复挂载；
+      · replace = 同 skip，但 vault 字节按本次源文件 journaled 覆盖后再刷新 Hash/Size。
+    两种沿用都必须先确认既有两行是**同一条地形登记**且大小/MD5 与本次源文件一致
+    （skip）或链接形态正确（replace 可换字节）；无法确认就 fail-closed。
     """
+    try:
+        on_existing = _normalize_on_existing(on_existing)
+    except ValueError as exc:
+        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
@@ -2001,9 +2186,31 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
     # 收养模式：rel = 文件当前在 vault 里的相对路径（含子目录）；复制模式：默认落点。
     rel = vault_rel_path or f"{OROGRAPHY_REL}\\{display_name}"
     conflicts = _same_name_conflicts(db, spec, display_name, rel=rel)
+    existing = None
     if conflicts:
-        return mw.ImportResult(False, conflicts[0].code, "同名/冲突拒绝（fail-closed）",
-                               issues=conflicts)
+        if on_existing == "fail":
+            return mw.ImportResult(False, conflicts[0].code, "同名/冲突拒绝（fail-closed）",
+                                   issues=conflicts)
+        existing = existing_registration(db, spec.terrain_name, rel,
+                                         int(meta.size_bytes), meta.md5)
+        if not existing.get("checked"):
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   "无法确定既有地形登记能否沿用：" +
+                                   str(existing.get("reason") or "unknown"))
+        if not existing.get("exists"):
+            return mw.ImportResult(False, conflicts[0].code,
+                                   "同名/冲突拒绝（fail-closed）", issues=conflicts)
+        if existing.get("duplicate") or not existing.get("linked_ok"):
+            return mw.ImportResult(
+                False, mw.ImportCode.CONFLICT,
+                "既有同名地形登记不能安全沿用：{}。请在 MUP 里清理重复/残缺记录后重跑，"
+                "或换一个地形名称".format(existing.get("reason") or "登记形态不完整"))
+        if on_existing == "skip" and not existing.get("skip_ok"):
+            return mw.ImportResult(
+                False, mw.ImportCode.CONFLICT,
+                "既有同名地形登记不能直接跳过沿用：{}。请选「覆盖」（用本次 tif 刷新"
+                "vault 字节与登记）或清理旧记录后重跑".format(
+                    existing.get("reason") or "无法确认既有文件与本次源文件一致"))
 
     resolved_owner, owner_err = mw._pick_owner(db, owner_id or spec.owner_id)
     if not resolved_owner:
@@ -2011,7 +2218,14 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
                                "无法确定 OwnerId: " + (owner_err or "unknown"))
 
     mount_result = None
-    if site:
+    reuse_mount = None
+    if site and existing is not None:
+        reuse_mount = _existing_file_mount(db, site, existing["file_id"])
+        if reuse_mount is not None and not spec.stack:
+            # 站点已经挂着这条 File：不重复插 DataSource/骨架行；只按需修正投影。
+            mount_result = None
+    if mount_result is None and (site and (existing is None or reuse_mount is None
+                                           or spec.stack)):
         mount_result = _plan_site_mount(db, site, meta, epsg, wkt_file,
                                         allow_projection_overwrite,
                                         mount_skeleton=mount_site,
@@ -2022,27 +2236,68 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
         if not mount_result.ok:
             return mount_result
 
-    file_id, geodata_id = str(uuid.uuid4()), str(uuid.uuid4())
-    # 用户/Excel 可输中文的文本列（Path 内含文件名、DisplayName、Title、Description、
-    # FileName）走 _sql_text；GUID/Discriminator/生成的 ASCII FootprintJSON 维持 _lit。
-    stmts: list[str] = [
-        "INSERT INTO dbo.Files (Id,Path,RemoteStatus,Hash,Size,Discriminator,DisplayName) VALUES ("
-        f"{_lit(file_id)},{mw._sql_text(rel)},0,{_sql_hex(meta.md5)},{int(meta.size_bytes)},"
-        f"{_lit(DISC_FILE_OROGRAPHY)},{mw._sql_text(display_name)});",
-        "INSERT INTO dbo.GeoData (Id,Title,Description,FileName,FileExtension,Size,Nature,"
-        "Longitude,Latitude,FootprintJSON,Epsg,Discriminator,File_Id,OGCStream_Id,"
-        "CreatorId,CreationDate,OwnerId,AccessLevel) VALUES ("
-        f"{_lit(geodata_id)},{mw._sql_text(spec.terrain_name)},{mw._sql_text(spec.description or '')},"
-        f"{mw._sql_text(display_name)},{FILE_EXTENSION_TIF},{int(meta.size_bytes)},{NATURE_OROGRAPHY},"
-        f"0.0,0.0,{_lit(fp_text)},{epsg},{_lit(DISC_GEODATA_FILE)},{_lit(file_id)},NULL,"
-        f"{_lit(resolved_owner)},SYSDATETIME(),{_lit(resolved_owner)},{int(spec.access_level)});",
-    ]
-    rollback: list[str] = [
-        f"DELETE FROM dbo.GeoData WHERE Id={_lit(geodata_id)};",
-        f"DELETE FROM dbo.Files WHERE Id={_lit(file_id)};",
-    ]
     mount_obj: Optional[SiteMount] = None
-    if mount_result is not None:
+    if existing is not None:
+        file_id, geodata_id = existing["file_id"], existing["geodata_id"]
+        stmts, rollback = _adopt_registration_statements(
+            existing, spec, meta, epsg, fp_text, resolved_owner)
+    else:
+        file_id, geodata_id = str(uuid.uuid4()), str(uuid.uuid4())
+        # 用户/Excel 可输中文的文本列（Path 内含文件名、DisplayName、Title、Description、
+        # FileName）走 _sql_text；GUID/Discriminator/生成的 ASCII FootprintJSON 维持 _lit。
+        stmts = [
+            "INSERT INTO dbo.Files (Id,Path,RemoteStatus,Hash,Size,Discriminator,DisplayName) VALUES ("
+            f"{_lit(file_id)},{mw._sql_text(rel)},0,{_sql_hex(meta.md5)},{int(meta.size_bytes)},"
+            f"{_lit(DISC_FILE_OROGRAPHY)},{mw._sql_text(display_name)});",
+            "INSERT INTO dbo.GeoData (Id,Title,Description,FileName,FileExtension,Size,Nature,"
+            "Longitude,Latitude,FootprintJSON,Epsg,Discriminator,File_Id,OGCStream_Id,"
+            "CreatorId,CreationDate,OwnerId,AccessLevel) VALUES ("
+            f"{_lit(geodata_id)},{mw._sql_text(spec.terrain_name)},{mw._sql_text(spec.description or '')},"
+            f"{mw._sql_text(display_name)},{FILE_EXTENSION_TIF},{int(meta.size_bytes)},{NATURE_OROGRAPHY},"
+            f"0.0,0.0,{_lit(fp_text)},{epsg},{_lit(DISC_GEODATA_FILE)},{_lit(file_id)},NULL,"
+            f"{_lit(resolved_owner)},SYSDATETIME(),{_lit(resolved_owner)},{int(spec.access_level)});",
+        ]
+        rollback = [
+            f"DELETE FROM dbo.GeoData WHERE Id={_lit(geodata_id)};",
+            f"DELETE FROM dbo.Files WHERE Id={_lit(file_id)};",
+        ]
+    if reuse_mount is not None and reuse_mount.get("error"):
+        return mw.ImportResult(
+            False, mw.ImportCode.DB_GUARD,
+            "无法确认站点是否已挂着这条地形（{}）；为避免重复挂载，本次拒绝继续。"
+            "请人工检查站点挂载后重跑".format(reuse_mount["error"]))
+    if reuse_mount is not None and reuse_mount.get("error") is None and not spec.stack:
+        # 站点已挂着同一 File：不重复挂载，只把站点投影修到本次目标（旧值进回滚）。
+        wkt = build_prefixed_gk_wkt(epsg) if epsg else None
+        if not wkt:
+            if not wkt_file:
+                return mw.ImportResult(
+                    False, mw.ImportCode.UNSUPPORTED,
+                    f"站点投影修正需要官方投影 WKT：EPSG:{epsg} 不在内置模板族"
+                    f"（CGCS2000 带前缀 3°/6°）；请用 --wkt-file 提供")
+            try:
+                wkt = load_official_wkt(wkt_file)
+            except Exception as exc:
+                return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+        old_proj = str(reuse_mount.get("projection") or "")
+        old_real = bool(old_proj.strip()) and old_proj.strip().upper() != "NULL"
+        rb_mount: list[str] = []
+        if old_proj != wkt:
+            stmts.append("UPDATE dbo.Sites SET Projection=" + mw._sql_text(wkt) +
+                         f" WHERE Id={_lit(reuse_mount['site_id'])};")
+            rb_mount.append(
+                "UPDATE dbo.Sites SET Projection=" +
+                (mw._sql_text(old_proj) if old_real else "NULL") +
+                f" WHERE Id={_lit(reuse_mount['site_id'])};")
+        mount_obj = SiteMount(
+            site_selector=site, site_id=reuse_mount["site_id"],
+            site_name=reuse_mount.get("site_name") or "", env_id=reuse_mount["env_id"],
+            projection_wkt=wkt, projection_old=(old_proj if old_real else None),
+            center_old_x=float(reuse_mount.get("center_x") or 0.0),
+            center_old_y=float(reuse_mount.get("center_y") or 0.0),
+            created_env=False)
+        rollback = rb_mount + rollback
+    elif mount_result is not None:
         mount: SiteMount = mount_result.data["mount"]
         mount.ds_id = str(uuid.uuid4())
         if mount.created_env:
@@ -2101,10 +2356,28 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
         spec=spec, meta=meta, file_id=file_id, geodata_id=geodata_id,
         display_name=display_name, vault_rel_path=rel, footprint=fp_text, epsg=epsg,
         owner_id=resolved_owner, site=mount_obj, sql=sql, rollback_sql=rollback_sql,
-        adopt=adopt)
+        adopt=adopt, reused=existing is not None,
+        replaced_existing=(existing is not None and on_existing == "replace"),
+        existing_owner=(existing.get("owner_id") or "") if existing else "",
+        existing_owner_login=(existing.get("owner_login") or "") if existing else "")
+    plan_warnings: list[dict] = []
+    if existing is not None:
+        mode_text = "覆盖刷新" if on_existing == "replace" else "跳过上传/沿用"
+        plan_warnings.append({"code": mw.ImportCode.OK, "message": (
+            "既有同名地形登记：{}{}（Id={}，原 Owner={}）；本次按「{}」沿用同一行身份，"
+            "已把 Epsg/FootprintJSON/Size/AccessLevel 刷新为本次权威值，"
+            "OwnerId 接管为当前写入账号{}".format(
+                spec.terrain_name,
+                "（站点已挂着这条 File，不重复挂载）" if (reuse_mount and not spec.stack) else "",
+                geodata_id, existing.get("owner_login") or existing.get("owner_id") or "?",
+                mode_text,
+                "（原值进 rollback.sql）" if (existing.get("owner_id") or "") != resolved_owner
+                else ""))})
     result_data = {"plan": plan.to_dict(), "plan_obj": plan, "footprint_corners": corners}
     if mount_result is not None and mount_result.issues:
-        result_data["warnings"] = [i.to_dict() for i in mount_result.issues]
+        result_data["warnings"] = [i.to_dict() for i in mount_result.issues] + plan_warnings
+    elif plan_warnings:
+        result_data["warnings"] = plan_warnings
     return mw.ImportResult(True, mw.ImportCode.OK, "写入计划已生成", data=result_data)
 
 
@@ -2913,6 +3186,14 @@ def apply_plan(db: str, plan: WritePlan, vault_root=None,
                 "Vault 检查失败（{}）：{}".format(
                     probed["uri"] or plan.vault_rel_path, probed["error"]),
                 data={"vault": {"kind": backend.kind, "error": probed["error"]}})
+        if plan.reused and on_existing == "skip" and not probed["exists"]:
+            # 库内已有登记却找不到 vault 文件：skip 的语义是「沿用既有字节」，
+            # 没有字节可沿用就必须停，不能把「跳过」偷换成「帮你上传」。
+            return mw.ImportResult(
+                False, mw.ImportCode.CONFLICT,
+                "库内已有同名地形登记，但 vault 里没有对应文件（{}）："
+                "skip 无从沿用；请改选「覆盖」（用本次 tif 写入）后重跑".format(
+                    backend.uri_for(plan.vault_rel_path)))
         if probed["exists"]:
             if on_existing == "fail":
                 return mw.ImportResult(
@@ -2920,10 +3201,14 @@ def apply_plan(db: str, plan: WritePlan, vault_root=None,
                     f"vault 目标文件已存在: {backend.uri_for(plan.vault_rel_path)}")
             if on_existing == "skip":
                 try:
+                    # 沿用既有登记时**必须**做字节级核对：随后 adopt 语句会把
+                    # Files.Hash 改成本次源文件的 MD5，只比大小可能把「同名另一份
+                    # tif」的哈希写歪。FTP vault 的深校验需要下载一次旧文件，
+                    # 这是沿用语义的代价，不能退回 SIZE-only。
                     backend.verify(plan.vault_rel_path,
                                    expect_size=plan.meta.size_bytes,
                                    expect_md5=plan.meta.md5,
-                                   deep=mvw.verify_bytes_enabled())
+                                   deep=True)
                 except mvw.VaultError as exc:
                     return mw.ImportResult(
                         False, mw.ImportCode.CONFLICT,
@@ -3071,6 +3356,19 @@ def probe_copy_target(db: str, tif_path, terrain_name: Optional[str],
     probe["db_check_error"] = [i.message for i in issues
                                if i.code == mw.ImportCode.DB_GUARD]
     probe["skip_ok"] = bool(probe.get("exists") and probe.get("size_matches"))
+    if probe["db_conflicts"]:
+        # 库内同名登记事实：能不能沿用、原归属是谁——预检/对话框据此给选择，
+        # 不再把「库内有同名行」一律当成只能人工清理的死结。
+        facts = existing_registration(db, name, rel, int(probe.get("source_size") or 0))
+        for key in ("exists", "duplicate", "file_id", "geodata_id", "file_size",
+                    "geodata_size", "epsg", "owner_id", "owner_login",
+                    "access_level", "linked_ok", "skip_ok", "reason"):
+            probe["existing_" + key] = facts.get(key)
+        probe["reuse_ok"] = bool(facts.get("skip_ok"))
+        probe["reuse_reason"] = facts.get("reason") or ""
+        if facts.get("reason") and not facts.get("skip_ok"):
+            probe["db_conflicts"] = list(probe["db_conflicts"]) + [
+                "既有登记不能直接沿用：" + str(facts.get("reason"))]
     return probe
 
 
@@ -3149,7 +3447,7 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         footprint_override=footprint_override, site=site, wkt_file=wkt_file,
         allow_projection_overwrite=allow_projection_overwrite,
         mount_site=mount_site, case_selector=case_selector,
-        vault_rel_path=adopt_rel, adopt=adopt)
+        vault_rel_path=adopt_rel, adopt=adopt, on_existing=on_existing)
     if not planned.ok:
         return planned
     plan: WritePlan = planned.data["plan_obj"]

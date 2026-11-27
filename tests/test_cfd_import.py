@@ -291,9 +291,10 @@ def plan_for(**kwargs) -> mw.ImportResult:
                   ("env_rows", "mapping_rows", "element_rows", "existing_rows", "site_rows",
                    "case_rows", "clim_rows", "params", "taken_rows",
                    "config_rows", "meso_rows") if key in kwargs}
+    on_existing = kwargs.pop("on_existing", "fail")
     target = cf.CfdSpec(**kwargs)
     with offline(**row_kwargs):
-        return cf.build_plan(target, COPY_DB)
+        return cf.build_plan(target, COPY_DB, on_existing=on_existing)
 
 
 class TestWindRoseProvenance(unittest.TestCase):
@@ -1735,6 +1736,26 @@ class TestDuplicateAndCaseGates(unittest.TestCase):
         self.assertEqual(res.code, mw.ImportCode.CONFLICT)
         self.assertIn("Direction, Stability", res.message)
         self.assertEqual(res.data["clash"], [[22, 2]])
+
+    def test_on_existing_skip_all_clashing_reports_skipped(self):
+        """--on-existing skip：唯一风向已占用时沿用，不新建、不报错。"""
+        res = plan_for(site="test", directions=[22], stability=2,
+                       taken_rows=[["22", "2"]], on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, mw.ImportCode.SKIPPED)
+        self.assertEqual(res.exit_code(), 0)
+        self.assertTrue(res.data["skipped"])
+        self.assertNotIn("plan_obj", res.data)
+
+    def test_on_existing_skip_partial_builds_only_missing_directions(self):
+        """部分冲突时只补没算过的那几个风向，已占用的沿用。"""
+        res = plan_for(site="test", directions=[22, 45], stability=2,
+                       taken_rows=[["22", "2"]], on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["directions"], [45])
+        self.assertEqual(res.data["plan"]["row_count"], 1)
+        self.assertTrue(any("沿用已有 CFD 风向" in n for n in res.data["plan"]["notes"]),
+                        res.data["plan"]["notes"])
 
     def test_same_direction_other_stability_is_allowed(self):
         # (22,7) 已占用不等于 (22,2) 已占用：不同稳定度是不同计算对象，不能误拒

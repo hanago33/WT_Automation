@@ -1677,7 +1677,12 @@ class TestVaultPreflight(unittest.TestCase):
             self.assertFalse(report["ok"])
             self.assertTrue(any("大小不一致" in e for e in report["errors"]))
 
-    def test_db_conflict_blocks_even_with_replace(self):
+    def test_db_conflict_replace_blocks_when_facts_unverified(self):
+        """replace 只在既有登记事实可核（linked_ok）时放行；读通道形状异常必须停链。
+
+        2026-11-27：库内同名登记不再一律拦 replace——能确认「同一行、同一文件」时允许
+        就地刷新；但事实无法核验（这里假读通道返回 1 列）必须 fail-closed，不得带病覆盖。
+        """
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             tif = tmp / "dem.tif"
@@ -1691,7 +1696,10 @@ class TestVaultPreflight(unittest.TestCase):
                     runner=lambda *a: self.fail("不得调接口"),
                     vault_preflight=True, vault_on_existing="replace")
             self.assertFalse(report["ok"])
-            self.assertTrue(any("库内已有同名/同路径记录" in e for e in report["errors"]))
+            self.assertEqual(report["failure_stage"], "preflight")
+            self.assertEqual(report["steps"], [])
+            self.assertTrue(any("既有登记不能安全覆盖" in e for e in report["errors"]),
+                            report["errors"])
 
     def test_weather_is_reported_as_non_colliding_note(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1853,6 +1861,113 @@ class TestTurbinePreflight(unittest.TestCase):
             curve_versions=["Cp0.429"])]}
         blocking, _ = eb._evaluate_turbine_preflight(report, "fail")
         self.assertTrue(any("在曲线侧不存在" in e for e in blocking), blocking)
+
+
+class TestObjectPreflightReuse(unittest.TestCase):
+    """容器对象（project/site/weather）同名时的容错语义。
+
+    内网 2026-11-27：重跑第一步就撞上旧运行留下的工程/站点/气象行。预检必须
+    给出「跳过＝沿用并接管归属」的可执行路径，而不是只报冲突；混排（有既有行
+    又有新行）超出写者能力时要在写库之前讲清楚。
+    """
+
+    DB = "MUPLocalDb_object_reuse_verify"
+
+    @staticmethod
+    def _target(kind, name, **kw):
+        base = {"kind": kind, "name": name, "checked": True, "exists": True,
+                "duplicate": False, "id": name + "-id",
+                "owner_id": "old-owner", "owner_login": "old-login",
+                "access_level": 2, "skip_ok": True, "replace_ok": False,
+                "reason": ""}
+        base.update(kw)
+        return base
+
+    def test_skip_builds_owner_and_value_takeover_with_rollback(self):
+        tables = {
+            "project": [{"name": "工程A", "latitude": 40.1, "longitude": 116.2}],
+            "site": [{"name": "站点A", "epsg": 4531}],
+            "weather": [{"name": "气象A"}],
+        }
+        report = {"checked": True, "targets": [
+            self._target("project", "工程A", latitude=39.0, longitude=115.0),
+            self._target("site", "站点A", projection=""),
+            # 气象已归当前账号：不该再发 OwnerId UPDATE
+            self._target("weather", "气象A", owner_id="new-owner",
+                         owner_login="当前登录"),
+        ]}
+        steps = eb._build_reuse_steps(
+            tables, self.DB, "skip", "new-owner", "当前登录",
+            report, {"targets": []}, None)
+        self.assertEqual(set(steps), {"project", "site", "weather"})
+        project_sql = "\n".join(steps["project"]["stmts"])
+        self.assertIn("UPDATE dbo.Projects SET OwnerId=N'new-owner'", project_sql)
+        self.assertIn("UPDATE dbo.Projects SET Latitude=40.1,Longitude=116.2",
+                      project_sql)
+        project_rb = "\n".join(steps["project"]["rollback"])
+        self.assertIn("OwnerId=N'old-owner'", project_rb)
+        self.assertIn("Latitude=39.0,Longitude=115.0", project_rb)
+        site_sql = "\n".join(steps["site"]["stmts"])
+        self.assertIn("UPDATE dbo.Sites SET OwnerId=N'new-owner'", site_sql)
+        self.assertIn("UPDATE dbo.Sites SET Projection=", site_sql)
+        self.assertIn("SET Projection=NULL", "\n".join(steps["site"]["rollback"]))
+        self.assertEqual(steps["weather"]["stmts"], [])
+
+    def test_replace_is_delegated_only_when_rebuild_is_safe(self):
+        tables = {"project": [{"name": "工程A"}]}
+        report = {"checked": True, "targets": [
+            self._target("project", "工程A", replace_ok=True)]}
+        steps = eb._build_reuse_steps(
+            tables, self.DB, "replace", "new-owner", "当前登录",
+            report, {"targets": []}, None)
+        self.assertNotIn("project", steps)
+
+    def test_mixed_rows_block_before_any_write(self):
+        tables = {"project": [{"name": "工程A"}, {"name": "工程B"}]}
+        report = {"checked": True, "targets": [
+            self._target("project", "工程A")]}
+        gaps = eb._object_reuse_gaps(tables, report, "skip", {})
+        self.assertTrue(any("混排" in g for g in gaps), gaps)
+
+    def test_mixed_is_allowed_when_chain_reuse_covers_the_sheet(self):
+        tables = {"project": [{"name": "工程A"}]}
+        report = {"checked": True, "targets": [
+            self._target("project", "工程A")]}
+        gaps = eb._object_reuse_gaps(
+            tables, report, "skip", {"project": {"stmts": [], "rollback": [],
+                                                "reason": "沿用"}})
+        self.assertEqual(gaps, [])
+
+    def test_replace_with_safe_rebuilds_needs_no_reuse_step(self):
+        tables = {"project": [{"name": "工程A"}]}
+        report = {"checked": True, "targets": [
+            self._target("project", "工程A", replace_ok=True)]}
+        self.assertEqual(eb._object_reuse_gaps(tables, report, "replace", {}), [])
+
+    def test_turbine_skip_takeover_updates_owner(self):
+        report = {"targets": [
+            self._target("turbine", "WT5000D220CS", owner_id="old-owner",
+                         owner_login="旧账号", skip_ok=True, id="wt-id")]}
+        takeover = eb._turbine_takeover(report, "new-owner", "当前登录")
+        self.assertIsNotNone(takeover)
+        self.assertEqual(takeover["stmts"],
+                         ["UPDATE dbo.WTType SET OwnerId=N'new-owner' WHERE Id=N'wt-id';"])
+        self.assertEqual(takeover["rollback"],
+                         ["UPDATE dbo.WTType SET OwnerId=N'old-owner' WHERE Id=N'wt-id';"])
+        self.assertTrue(any("接管" in w for w in takeover["warnings"]))
+
+    def test_turbine_takeover_is_noop_when_owner_matches(self):
+        report = {"targets": [
+            self._target("turbine", "WT", owner_id="new-owner",
+                         owner_login="当前登录")]}
+        self.assertIsNone(eb._turbine_takeover(report, "new-owner", "当前登录"))
+
+    def test_skip_requires_skip_ok(self):
+        report = {"checked": True, "targets": [
+            self._target("weather", "气象A", skip_ok=False,
+                         reason="既有气象对象没有 ClimatologyHeights 层")]}
+        blocking, _ = eb._evaluate_object_preflight(report, "skip", "当前登录")
+        self.assertTrue(any("不能直接沿用" in e for e in blocking), blocking)
 
 
 if __name__ == "__main__":

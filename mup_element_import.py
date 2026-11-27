@@ -335,7 +335,11 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                vp_hmin: float = 20.0, vp_hmax: float = 200.0, vp_step: float = 20.0,
                allow_unverified_result: bool = False, pcm: bool = False,
                ground_elevations: Optional[dict[str, float]] = None,
-               pcm_id_start: Optional[int] = None) -> mw.ImportResult:
+               pcm_id_start: Optional[int] = None,
+               on_existing: str = "fail") -> mw.ImportResult:
+    if on_existing not in ("fail", "skip"):
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               "--on-existing 只能是 fail/skip（收到 {!r}）".format(on_existing))
     issues: list[mw.ImportIssue] = []
     for spec in specs:
         issues.extend(spec.validate())
@@ -421,6 +425,20 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取目标库: {exc}")
     existing_keys = {(str(r[0]), str(r[1])) for r in existing}
+    skipped_labels: list[str] = []
+    if on_existing == "skip":
+        # 重跑容错：已存在的元素按「沿用」处理，不重复插入、不改旧点位；只补缺的。
+        kept = [s for s in specs
+                if (DISC_BY_KIND[s.kind], str(s.label)) not in existing_keys]
+        skipped_labels = [str(s.label) for s in specs if s not in kept]
+        specs = kept
+        if not specs:
+            return mw.ImportResult(
+                True, mw.ImportCode.SKIPPED,
+                "全部元素已存在，按 --on-existing skip 沿用既有数据: "
+                + "、".join(skipped_labels),
+                data={"skipped": True, "skipped_labels": skipped_labels,
+                      "existing_keys": sorted(existing_keys)})
     conflicts = [f"{s.label}（{s.kind}）" for s in specs
                  if (DISC_BY_KIND[s.kind], str(s.label)) in existing_keys]
     if conflicts:
@@ -536,9 +554,13 @@ def build_plan(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                 + f"DELETE FROM dbo.Elements WHERE Id IN ({ids});" + chr(10) + "COMMIT;" + chr(10))
 
     plan = ElementPlan(site_id, site_name, case_id, config_id, config_name, elements, sql, rollback)
-    return mw.ImportResult(True, mw.ImportCode.OK, "元素写入计划已生成",
+    message = "元素写入计划已生成"
+    if skipped_labels:
+        message += "（--on-existing skip 沿用已存在: {}）".format("、".join(skipped_labels))
+    return mw.ImportResult(True, mw.ImportCode.OK, message,
                            data={"plan": plan.to_dict(), "plan_obj": plan,
-                                 "wtg_checks": wtg_checks})
+                                 "wtg_checks": wtg_checks,
+                                 "skipped_labels": skipped_labels})
 
 
 # --- 写后校验 ----------------------------------------------------------------
@@ -853,7 +875,8 @@ def _snapshot_config(db: str, config_id: str) -> tuple[Optional[dict], Optional[
 def build_config_plan(db: str, config_name: str, element_keys: Optional[list[str]] = None,
                       site: Optional[str] = None, case: str = DEFAULT_CASE_NAME,
                       replace: bool = False, allow_empty: bool = False,
-                      query_rows: Optional[Callable] = None) -> mw.ImportResult:
+                      query_rows: Optional[Callable] = None,
+                      on_existing: str = "fail") -> mw.ImportResult:
     """按**显式元素清单**建一个配置（写 Configurations + Configuration_Element）。
 
     element_keys：元素 label（站点内唯一时）或元素 Id；顺序即连接行写入顺序。
@@ -891,6 +914,23 @@ def build_config_plan(db: str, config_name: str, element_keys: Optional[list[str
             "该案例已有 %d 个同名配置「%s」((Case_Id,Name) 无唯一约束，schema 允许同名)；"
             "无法安全 --replace，请先人工清理" % (len(existing), name))
     if existing and not replace:
+        if on_existing == "skip":
+            old, serr = _snapshot_config(db, existing[0])
+            if serr:
+                return mw.ImportResult(False, mw.ImportCode.DB_GUARD, serr)
+            want = [str(e["id"]) for e in elements]
+            if set(old["links"]) == set(want):
+                return mw.ImportResult(
+                    True, mw.ImportCode.SKIPPED,
+                    "配置「%s」已存在且组成一致，按 --on-existing skip 沿用（不重建）" % name,
+                    data={"skipped": True, "config_id": old["id"],
+                          "element_count": len(want)})
+            return mw.ImportResult(
+                False, mw.ImportCode.CONFLICT,
+                "配置「%s」已存在但元素组成与本次不同（库内 %d 个 / 本次 %d 个；"
+                "相同 %d 个）——skip 不能篡改旧布局；要按本次清单重建请选「覆盖」"
+                % (name, len(old["links"]), len(want),
+                   len(set(old["links"]) & set(want))))
         try:
             avail = _available_config_names(db, case_id, query_rows)
         except Exception as exc:
@@ -1235,7 +1275,8 @@ def create_config(db: str, config_name: str, element_keys: Optional[list[str]] =
                   site: Optional[str] = None, case: str = DEFAULT_CASE_NAME,
                   replace: bool = False, allow_empty: bool = False,
                   apply: bool = False, allow_prod: bool = False,
-                  out_dir: Optional[Path] = None) -> mw.ImportResult:
+                  out_dir: Optional[Path] = None,
+                  on_existing: str = "fail") -> mw.ImportResult:
     """按显式元素清单建配置（默认 dry-run；--apply 才写库）。"""
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
@@ -1246,8 +1287,11 @@ def create_config(db: str, config_name: str, element_keys: Optional[list[str]] =
     work.mkdir(parents=True, exist_ok=True)
 
     planned = build_config_plan(db, config_name, element_keys, site=site, case=case,
-                               replace=replace, allow_empty=allow_empty)
+                               replace=replace, allow_empty=allow_empty,
+                               on_existing=on_existing)
     if not planned.ok:
+        return planned
+    if planned.code == mw.ImportCode.SKIPPED:
         return planned
     plan: ConfigPlan = planned.data["plan_obj"]
     (work / "plan.json").write_text(json.dumps(
@@ -1282,7 +1326,8 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
         allow_unverified_result: bool = False, pcm: bool = False,
         ground_elevations: Optional[dict[str, float]] = None,
         pcm_id_start: Optional[int] = None,
-        allow_prod: bool = False) -> mw.ImportResult:
+        allow_prod: bool = False,
+        on_existing: str = "fail") -> mw.ImportResult:
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
@@ -1295,7 +1340,7 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                          referential=referential, vp_hmin=vp_hmin, vp_hmax=vp_hmax,
                          vp_step=vp_step, allow_unverified_result=allow_unverified_result,
                          pcm=pcm, ground_elevations=ground_elevations,
-                         pcm_id_start=pcm_id_start)
+                         pcm_id_start=pcm_id_start, on_existing=on_existing)
     if not planned.ok:
         return planned
     plan: ElementPlan = planned.data["plan_obj"]
@@ -1362,6 +1407,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="新配置的元素清单（可重复；元素 label，同名跨类型时用元素 Id）")
     p.add_argument("--replace", action="store_true",
                    help="同名配置已存在时先删后建（旧行快照进回滚脚本）")
+    p.add_argument("--on-existing", dest="on_existing", default="fail",
+                   choices=("fail", "skip"),
+                   help="同名元素已存在时：fail=拒绝（缺省）/ skip=沿用已存在元素，只补缺的")
     p.add_argument("--allow-empty", action="store_true",
                    help="允许建不含任何元素的空配置（默认拒绝）")
     p.add_argument("--mast", action="append", default=[],
@@ -1426,7 +1474,8 @@ def _run_config_cli(args: argparse.Namespace) -> int:
                            site=args.site, case=args.case, replace=args.replace,
                            allow_empty=args.allow_empty, apply=args.apply,
                            allow_prod=args.danger_write_prod,
-                           out_dir=Path(args.out_dir) if args.out_dir else None)
+                           out_dir=Path(args.out_dir) if args.out_dir else None,
+                           on_existing=args.on_existing)
     _print_result(result, args.json)
     return result.exit_code()
 
@@ -1488,7 +1537,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                  allow_unverified_result=args.allow_unverified_result,
                  pcm=args.pcm, ground_elevations=grounds,
                  pcm_id_start=args.pcm_id_start,
-                 allow_prod=args.danger_write_prod)
+                 allow_prod=args.danger_write_prod,
+                 on_existing=args.on_existing)
     _print_result(result, args.json)
     return result.exit_code()
 

@@ -1162,5 +1162,153 @@ class TestGroundElevationSampling(unittest.TestCase):
             self.assertEqual(res_rev["values"]["A"]["value"], 22.0)
 
 
+class TestTerrainOnExistingReuse(unittest.TestCase):
+    """库内既有同名登记：skip=沿用身份+刷新权威列+接管归属；replace=可换字节。
+
+    内网 2026-11-27：旧一次运行已建好地形登记（且 Owner 是别人），重跑预检把
+    「已有同名」一律当死结。这里钉住容错语义——沿用同一 Files/GeoData 行，
+    不新建行、不重复挂载，OwnerId 接管并把旧值写进 rollback。
+    """
+
+    DB = "MUPLocalDb_terrain_reuse_verify"
+
+    def _meta(self, tmp):
+        path = Path(tmp) / "dem.tif"
+        _write_tif(path, width=4, height=4)
+        parsed = t.parse_geotiff(path)
+        self.assertTrue(parsed.ok, parsed.message)
+        return parsed.data["meta_obj"]
+
+    @staticmethod
+    def _fake_db(meta, *, n_title="1", n_path="1", old_size=None,
+                 old_hash=None, old_owner="old-owner"):
+        old_size = str(int(meta.size_bytes if old_size is None else old_size))
+        old_hash = (meta.md5.hex() if old_hash is None else old_hash).upper()
+
+        def fake(db, sql, timeout=120, var_width=None):
+            text = " ".join(sql.split())
+            up = text.upper()
+            if up.startswith("SELECT TOP 1 ID FROM DBO.FILES WHERE PATH="):
+                return [["file-1"]]
+            if up.startswith("SELECT TOP 1 ID FROM DBO.GEODATA WHERE TITLE="):
+                return [["geo-1"]]
+            if "SELECT (SELECT COUNT(*)" in up:
+                return [[n_title, n_path]]
+            if "FROM DBO.GEODATA G WHERE G.TITLE=" in up:
+                return [["geo-1", "file-1", old_size, "4531", old_owner, "2",
+                         t.DISC_GEODATA_FILE, str(t.NATURE_OROGRAPHY),
+                         str(t.FILE_EXTENSION_TIF), '{"old":true}']]
+            if "FROM DBO.FILES F WHERE F.PATH=" in up:
+                return [["file-1", old_size, "16", old_hash,
+                         t.DISC_FILE_OROGRAPHY]]
+            if "MUPUSEROBJECT" in up:
+                return [["old-login"]]
+            raise AssertionError("未预期的查询: " + sql)
+
+        return fake
+
+    def _build(self, meta, fake, on_existing, site=None):
+        with mock.patch.object(t.mw, "_query_rows", side_effect=fake):
+            return t.build_plan(t.TerrainSpec(terrain_name="样例地形"),
+                                meta, self.DB, owner_id="owner-new",
+                                on_existing=on_existing, site=site)
+
+    def test_skip_reuses_same_rows_and_takes_over_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            res = self._build(meta, self._fake_db(meta), "skip")
+            self.assertTrue(res.ok, res.message)
+            plan = res.data["plan_obj"]
+            self.assertTrue(plan.reused)
+            self.assertFalse(plan.replaced_existing)
+            self.assertEqual(plan.existing_owner, "old-owner")
+            self.assertEqual(plan.existing_owner_login, "old-login")
+            self.assertEqual(plan.file_id, "file-1")
+            self.assertEqual(plan.geodata_id, "geo-1")
+            self.assertNotIn("INSERT INTO dbo.Files", plan.sql)
+            self.assertNotIn("INSERT INTO dbo.GeoData", plan.sql)
+            self.assertIn("UPDATE dbo.Files SET Hash=", plan.sql)
+            self.assertIn("UPDATE dbo.GeoData SET Size=", plan.sql)
+            self.assertIn("OwnerId=N'owner-new'", plan.sql)
+            # 回滚还原旧 Owner/Hash/Footprint，不是删行
+            self.assertIn("OwnerId=N'old-owner'", plan.rollback_sql)
+            self.assertIn("0x" + meta.md5.hex().upper(), plan.rollback_sql)
+            self.assertIn('{"old":true}', plan.rollback_sql)
+
+    def test_skip_refuses_when_bytes_differ(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            fake = self._fake_db(meta, old_size=int(meta.size_bytes) + 4)
+            res = self._build(meta, fake, "skip")
+            self.assertFalse(res.ok)
+            self.assertIn("不一致", res.message)
+
+    def test_replace_allows_new_bytes_on_same_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            fake = self._fake_db(meta, old_hash="00" * 16)
+            res = self._build(meta, fake, "replace")
+            self.assertTrue(res.ok, res.message)
+            plan = res.data["plan_obj"]
+            self.assertTrue(plan.reused)
+            self.assertTrue(plan.replaced_existing)
+            self.assertNotIn("INSERT INTO dbo.Files", plan.sql)
+
+    def test_duplicate_registration_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            fake = self._fake_db(meta, n_title="2")
+            res = self._build(meta, fake, "skip")
+            self.assertFalse(res.ok)
+            self.assertIn("无法确定沿用哪一条", res.message)
+
+    def test_mount_already_present_is_not_reinserted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            fake = self._fake_db(meta)
+            mount = {"site_id": "site-1", "site_name": "样例站", "env_id": "env-1",
+                     "projection": "PROJCS[\"旧投影\"]", "center_x": 1.0,
+                     "center_y": 2.0}
+            with mock.patch.object(t, "_existing_file_mount", return_value=mount):
+                res = self._build(meta, fake, "skip", site="样例站")
+            self.assertTrue(res.ok, res.message)
+            plan = res.data["plan_obj"]
+            self.assertNotIn("INSERT INTO dbo.DataSource", plan.sql)
+            self.assertNotIn("INSERT INTO dbo.EnvironmentData", plan.sql)
+            self.assertIn("UPDATE dbo.Sites SET Projection=", plan.sql)
+            self.assertIn("0x" + "PROJCS[\"旧投影\"]".encode("utf-16-le").hex().upper(),
+                          plan.rollback_sql)
+            self.assertFalse(plan.site.created_env)
+
+    def test_missing_vault_file_blocks_skip(self):
+        """库内有登记但 vault 没有字节：skip 不能偷换成上传。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            fake = self._fake_db(meta)
+
+            class _Backend:
+                kind = "local"
+
+                def uri_for(self, rel):
+                    return "file:///" + rel
+
+                def close(self):
+                    pass
+
+            with mock.patch.object(t.mvw, "probe_exists",
+                                   return_value={"exists": False, "error": None,
+                                                 "uri": "file:///x"}), \
+                    mock.patch.object(t.mw, "_query_rows", side_effect=fake):
+                plan_res = t.build_plan(t.TerrainSpec(terrain_name="样例地形"),
+                                        meta, self.DB, owner_id="owner-new",
+                                        on_existing="skip")
+                self.assertTrue(plan_res.ok, plan_res.message)
+                out = t.apply_plan(self.DB, plan_res.data["plan_obj"],
+                                   vault_root="unused", on_existing="skip",
+                                   vault_backend=_Backend())
+            self.assertFalse(out.ok)
+            self.assertIn("vault 里没有对应文件", out.message)
+
+
 if __name__ == "__main__":
     unittest.main()

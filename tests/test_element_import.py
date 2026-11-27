@@ -200,6 +200,53 @@ class TestBuildPlan(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.code, mw.ImportCode.CONFLICT)
 
+    def test_on_existing_skip_filters_existing_labels(self):
+        """重跑容错：已存在的元素按 --on-existing skip 沿用，只补缺的那些。
+
+        整批被同一条既有标签挡住就整链停摆——内网重跑时前面步骤建的元素还在，
+        用户要的是「跳过已有、补新建」，不是一次失败调用。
+        """
+        steps = [
+            [["site-1", "test"]],
+            [["case-1"]],
+            [["cfg-1"]],
+            [["MTDElementMast", "ZM1"]],   # 已有同型同名，skip 沿用
+            [["wtg-1"]],                   # 剩下的风机仍要查机型
+        ]
+        with _patch_queries(steps):
+            result = el.build_plan(self._make_specs(), "MUPLocalDb_element_verify",
+                                   site="test", on_existing="skip")
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.data["skipped_labels"], ["ZM1"])
+        plan = result.data["plan_obj"]
+        self.assertEqual(plan.sql.count("INSERT INTO dbo.Elements"), 1)
+        self.assertIn("N'ZW1'", plan.sql)
+        self.assertNotIn("N'ZM1'", plan.sql)
+        self.assertIn("沿用已存在: ZM1", result.message)
+
+    def test_on_existing_skip_all_existing_reports_skipped(self):
+        steps = [
+            [["site-1", "test"]],
+            [["case-1"]],
+            [["cfg-1"]],
+            [["MTDElementMast", "ZM1"], ["MTDElementWindTurbine", "ZW1"]],
+        ]
+        with _patch_queries(steps):
+            result = el.build_plan(self._make_specs(), "MUPLocalDb_element_verify",
+                                   site="test", on_existing="skip")
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.code, mw.ImportCode.SKIPPED)
+        self.assertEqual(result.exit_code(), 0)
+        self.assertEqual(result.data["skipped_labels"], ["ZM1", "ZW1"])
+        self.assertNotIn("plan_obj", result.data)
+
+    def test_on_existing_rejects_unknown_policy(self):
+        result = el.build_plan(self._make_specs(), "MUPLocalDb_element_verify",
+                               site="test", on_existing="replace-all")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.INPUT)
+        self.assertIn("--on-existing", result.message)
+
     def test_cross_kind_same_label_allowed(self):
         steps = [
             [["site-1", "test"]],

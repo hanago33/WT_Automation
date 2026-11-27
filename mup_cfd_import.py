@@ -1433,10 +1433,11 @@ def _remove_work_dir(work: Path) -> str:
 
 # --- 计划 ------------------------------------------------------------------
 def build_plan(spec: CfdSpec, db: str,
-               out_dir: Optional[Path] = None) -> mw.ImportResult:
+               out_dir: Optional[Path] = None,
+               on_existing: str = "fail") -> mw.ImportResult:
     """生成 CFD 写入计划。blob 构建用独占临时工作目录，成功后删除，失败时保留现场。"""
     work = _fresh_work_dir(out_dir)
-    result = _build_plan_at(spec, db, work)
+    result = _build_plan_at(spec, db, work, on_existing=on_existing)
     # work_dir 一律回报：run() 的产物（plan.json/apply.sql/rollback.sql/cfd_params.bin）
     # 必须落进同一个独占目录，否则不带 --out-dir 的并发 apply 会互相覆盖证据文件（P1-B 同族）。
     result.data["work_dir"] = str(work)
@@ -1566,7 +1567,8 @@ def probe_case_result_families(db: str, case_id: str) -> mw.ImportResult:
                                  "per_cfd": per_cfd, "complete_ids": complete_ids})
 
 
-def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # noqa: C901 - 计划装配为单一线性流程
+def _build_plan_at(spec: CfdSpec, db: str, work: Path,
+                   on_existing: str = "fail") -> mw.ImportResult:  # noqa: C901 - 计划装配为单一线性流程
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
@@ -1698,7 +1700,20 @@ def _build_plan_at(spec: CfdSpec, db: str, work: Path) -> mw.ImportResult:  # no
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                "读取该工况已有 CFD 的 (Direction, Stability) 失败: " + str(exc))
     clash = [(d, int(stability)) for d in planned_dirs if int(stability) in taken.get(d, set())]
-    if clash:
+    if on_existing == "skip" and clash:
+        # 重跑容错：已有同 (Direction, Stability) 的对象直接沿用，只补缺的风向。
+        missing = [d for d in planned_dirs if (d, int(stability)) not in clash]
+        notes.append("--on-existing skip：沿用已有 CFD 风向 %s，本次只补 %s" % (
+            ", ".join(str(d) for d, _s in clash) or "无",
+            ", ".join(str(d) for d in missing) or "（无，全部沿用）"))
+        if not missing:
+            return mw.ImportResult(
+                True, mw.ImportCode.SKIPPED,
+                "该 Case 已有全部计划风向的 CFD（stability=%d），按 skip 沿用" % int(stability),
+                data={"skipped": True, "clash": [[d, s] for d, s in clash],
+                      "plan": {"notes": notes}})
+        planned_dirs = missing
+    elif clash:
         # 库里没有 (Direction,Stability) 唯一约束，本接口又只追加不覆盖 ⇒ 重复只能在计划期拒。
         pairs = ", ".join("direction %d × stability %d" % (d, s) for d, s in clash)
         return mw.ImportResult(
@@ -2164,14 +2179,17 @@ def apply_plan(db: str, plan: CfdPlan,
 
 def run(spec: CfdSpec, db: str, apply: bool = False,
         out_dir: Optional[Path] = None,
-        allow_prod: bool = False) -> mw.ImportResult:
+        allow_prod: bool = False,
+        on_existing: str = "fail") -> mw.ImportResult:
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                "拒绝写目标库 " + db + "（生产库；需显式 --danger-write-prod）")
     if apply and not mw.is_prod_db(db) and not mw.apply_ok(db):
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "拒绝写目标库: " + db)
-    planned = build_plan(spec, db, out_dir=out_dir)
+    planned = build_plan(spec, db, out_dir=out_dir, on_existing=on_existing)
     if not planned.ok:
+        return planned
+    if planned.code == mw.ImportCode.SKIPPED:
         return planned
     plan: CfdPlan = planned.data["plan_obj"]
     # 产物落本次调用的独占工作目录（P1-B）：过去不带 --out-dir 时固定写 %TEMP%\\mup_cfd_import，
@@ -2268,6 +2286,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--danger-write-prod", action="store_true",
                    help="允许写生产库 MUPLocalDb（需人工授权）")
     p.add_argument("--out-dir")
+    p.add_argument("--on-existing", dest="on_existing", default="fail",
+                   choices=("fail", "skip"),
+                   help="同 (Direction, Stability) 的 CFD 已存在时：fail=拒绝（缺省）/ "
+                        "skip=沿用已有，只补缺的风向")
     p.add_argument("--json", action="store_true")
     return p
 
@@ -2340,7 +2362,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         require_element=not args.allow_no_element)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None,
-                 allow_prod=args.danger_write_prod)
+                 allow_prod=args.danger_write_prod, on_existing=args.on_existing)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     else:

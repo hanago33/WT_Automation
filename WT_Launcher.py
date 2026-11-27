@@ -9095,14 +9095,16 @@ class LauncherApp:
             policy = self._wizard_ask_vault_policy(
                 "全链构建", db, report.get("vault_collisions") or {},
                 turbine_collisions=report.get("turbine_collisions") or {},
+                object_collisions=report.get("object_collisions") or {},
                 allow_prod=bool(getattr(self, "_wizard_last_allow_prod", False)),
                 dry_run=not bool(getattr(self, "_wizard_last_apply", True)))
             if policy:
                 self._append_log(
                     "预检处置：{}；按同一目标重跑…".format(
-                        "覆盖/重建（vault 旧字节 journal 备份；同名机型旧行改名归档）"
+                        "覆盖/重建（vault 旧字节 journal 备份；地形/机型沿用或改名归档；"
+                        "工程/站点能重建则重建）"
                         if policy == "replace"
-                        else "跳过（沿用既有 vault 文件与库内同名机型）"),
+                        else "跳过（沿用既有文件/对象，并把归属接管到当前登录）"),
                     tag="warning")
                 self._wizard_launch_chain(
                     db, allow_prod=bool(getattr(self, "_wizard_last_allow_prod", False)),
@@ -9126,7 +9128,7 @@ class LauncherApp:
                 pass
             self._datalayer_dlg(
                 "showinfo", "全链构建",
-                "已取消：运行前预检发现 vault 已有同名文件或库内已有同名机型，"
+                "已取消：运行前预检发现 vault 已有同名文件或库内已有同名登记/对象/机型，"
                 "本次没有写入任何库行/文件。\n"
                 "如需继续，可重新点「开始全链构建」并在预检提示里选择跳过或覆盖。")
             return
@@ -9232,9 +9234,13 @@ class LauncherApp:
         if vault.get("error") and vault.get("requires_vault"):
             return False
         vault_targets = [t for t in (vault.get("targets") or []) if t.get("exists")]
-        if any(t.get("db_conflicts") or t.get("db_check_error")
-               for t in vault_targets):
-            return False
+        for target in vault_targets:
+            if target.get("db_check_error"):
+                return False
+            if target.get("db_conflicts") and not (
+                    target.get("reuse_ok") or target.get("existing_linked_ok")):
+                # 既有库内登记形态不完整（重复行/断链/内容不符），换策略也解决不了。
+                return False
         turbine = report.get("turbine_collisions") or {}
         turbine_targets = [t for t in (turbine.get("targets") or [])
                            if t.get("exists")]
@@ -9243,16 +9249,25 @@ class LauncherApp:
         if any(t.get("duplicate") for t in turbine_targets):
             # 同名行不唯一：skip 与 replace 都被写者拒绝，换策略解决不了。
             return False
-        return bool(vault_targets or turbine_targets)
+        objects = report.get("object_collisions") or {}
+        object_targets = [t for t in (objects.get("targets") or []) if t.get("exists")]
+        for target in object_targets:
+            if not target.get("checked") or target.get("duplicate") \
+                    or not target.get("skip_ok"):
+                return False
+        return bool(vault_targets or turbine_targets or object_targets)
 
     def _wizard_ask_vault_policy(self, label, db, collisions,
                                  turbine_collisions=None, allow_prod=False,
-                                 dry_run=False):
+                                 dry_run=False, object_collisions=None):
         """运行前预检对话框：skip / replace / 取消（缺省取消，绝不静默覆盖）。
 
-        vault 文件与库内同名机型共用一次决断：
-          · 跳过：不重传既有 vault 文件 + 不导入同名机型，沿用库内既有数据；
-          · 覆盖/重建：vault 旧字节 journal 备份后覆盖；同名机型旧行改名归档后重建。
+        vault 文件、库内同名登记、同名容器对象（工程/站点/气象）与同名机型共用一次
+        决断：
+          · 跳过：沿用既有 vault 文件/库内登记/对象；把既有对象 OwnerId 接管为当前
+            写入账号（旧值进 rollback.sql），否则私有对象在当前登录的 GUI 里看不见；
+          · 覆盖/重建：vault 旧字节 journal 备份后覆盖；地形/机型刷新既有行或改名归档；
+            工程/站点能从属为空则删除重建，否则降级为「沿用+刷新」。
         任一类不能跳过/不能安全重建时，对应按钮禁用并写明原因。
         """
         vault_targets = [t for t in (collisions.get("targets") or [])
@@ -9260,7 +9275,19 @@ class LauncherApp:
         turbine_targets = [t for t in
                            ((turbine_collisions or {}).get("targets") or [])
                            if t.get("exists")]
+        object_targets = [t for t in
+                          ((object_collisions or {}).get("targets") or [])
+                          if t.get("exists")]
         lines = []
+        kind_label = {"project": "工程", "site": "站点", "weather": "气象对象"}
+        for target in object_targets:
+            state = ("可直接沿用（Id={}，归属 {}；跳过会把归属接管到当前登录）".format(
+                target.get("id") or "", target.get("owner_login") or "登录名未知")
+                if target.get("skip_ok")
+                else "不能直接沿用：{}".format(target.get("reason") or "可用性未确认"))
+            lines.append("· {}「{}」：库内已有同名对象\n  （{}）".format(
+                kind_label.get(str(target.get("kind")), str(target.get("kind"))),
+                target.get("name") or "", state))
         for target in vault_targets:
             kind = {"terrain": "地形", "roughness": "粗糙度",
                     "weather": "气象"}.get(str(target.get("kind")), str(target.get("kind")))
@@ -9284,21 +9311,35 @@ class LauncherApp:
                     int(target.get("version_count") or 0),
                     int(target.get("power_curve_rows") or 0),
                     int(target.get("thrust_curve_rows") or 0), state))
-        skip_ok = all(t.get("skip_ok") for t in vault_targets + turbine_targets)
-        replace_ok = not any(t.get("duplicate") for t in turbine_targets)
+        def _target_skippable(target):
+            if target.get("db_conflicts"):
+                return bool(target.get("reuse_ok"))
+            return bool(target.get("skip_ok"))
+        skip_ok = all(_target_skippable(t)
+                      for t in vault_targets + turbine_targets + object_targets)
+        replace_ok = (not any(t.get("duplicate") for t in turbine_targets + object_targets)
+                      and all(t.get("reuse_ok") or t.get("existing_linked_ok")
+                              or not t.get("db_conflicts") for t in vault_targets))
         target_db = "主库" if allow_prod else "副本库"
         if dry_run:
-            intro = ("本次是试运行（不写库）。检查到 vault 里已有同名文件或库内已有"
-                     "同名机型；选择处置方式后会用同一设置再跑一遍试运行：\n\n")
+            intro = ("本次是试运行（不写库）。检查到 vault 里已有同名文件、库内已有"
+                     "同名登记/工程/站点/气象/机型；选择处置方式后会用同一设置再跑"
+                     "一遍试运行：\n\n")
         else:
-            intro = ("本次准备写入{} {}。写任何东西之前检查到 vault 里已有同名文件或"
-                     "库内已有同名机型：\n\n".format(target_db, db or "（目标库）"))
+            intro = ("本次准备写入{} {}。写任何东西之前检查到 vault 里已有同名文件、"
+                     "库内已有同名登记/工程/站点/气象/机型：\n\n".format(
+                         target_db, db or "（目标库）"))
         message = intro + (
             "{}\n\n请选择处置方式：\n"
-            "· 跳过：不重传既有 vault 文件、不导入同名机型，沿用库内既有数据"
-            "（vault 要求大小一致，机型要求认证/设计/曲线齐全）；\n"
-            "· 覆盖/重建：vault 旧字节先备份进 journal；同名机型旧行改名归档"
-            "（旧 Id 与既有引用保留）后用本次 .wtg 重建；\n"
+            "· 跳过：不重传既有 vault 文件、不新建同名对象；沿用既有数据，并把"
+            "工程/站点/气象/地形/粗糙度/机型的 OwnerId 接管为当前写入账号"
+            "（否则私有对象在你登录的 MUP 里看不见；旧值全部进回滚脚本）；"
+            "后续元素/绘图/CFD/综合/限功率步骤遇到已存在的同型同名元素、同名绘图、"
+            "已占用的（风向, 稳定度）、同名综合或内容完全一致的同名限功率规则也"
+            "一并沿用，只补新建；\n"
+            "· 覆盖/重建：vault 旧字节先备份进 journal；地形/粗糙度沿用同一行身份、"
+            "刷新 Hash/Size/Epsg 等权威列；机型旧行改名归档后用本次 .wtg 重建；"
+            "工程/站点能从属为空则删除重建，否则也按「沿用+刷新」处理；\n"
             "· 取消：本次什么都不写。"
         ).format("\n".join(lines))
         if getattr(self, "root", None) is None:
@@ -9316,7 +9357,7 @@ class LauncherApp:
         body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=16)
         body.pack(fill=tk.BOTH, expand=True)
         tk.Label(
-            body, text="运行前预检：发现同名资料/机型",
+            body, text="运行前预检：发现同名资料/对象/机型",
             font=("Microsoft YaHei UI", 14, "bold"),
             bg=theme["bg"], fg=theme["text"], anchor="w",
         ).pack(fill=tk.X)
@@ -9365,10 +9406,11 @@ class LauncherApp:
                 state=tk.DISABLED, bg=theme["text_disabled"], cursor="arrow")
         hints = []
         if not skip_ok:
-            hints.append("既有 vault 文件与本次源文件大小不一致，或库内同名机型"
-                         "认证/设计/曲线不齐——不能跳过，只能覆盖/重建。")
+            hints.append("既有登记不能直接沿用（同名行重复/断链/内容不符），"
+                         "或既有 vault 文件与本次源文件大小不一致——不能跳过，"
+                         "只能覆盖/重建。")
         if not replace_ok:
-            hints.append("库内同名机型行不唯一，不能自动改名归档；请先人工清理。")
+            hints.append("库内同名行不唯一，不能安全沿用或自动改名归档；请先人工清理。")
         if hints:
             tk.Label(
                 body, text="提示：" + " ".join(hints),

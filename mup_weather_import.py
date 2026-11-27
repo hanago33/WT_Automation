@@ -122,6 +122,9 @@ DISC_TIMESERIES_FILE = "MTDFileTimeSeriesData"
 # --- 错误代数（tagged result，不做静默降级）--------------------------------
 class ImportCode:
     OK = "ok"
+    # 重跑容错：目标已存在且按 --on-existing skip 沿用时返回；仍属成功（exit_code 0），
+    # 但调用方据此知道本次没有写库，可跳过对应的复核动作。
+    SKIPPED = "skipped"
     INPUT = "input_invalid"
     COMPUTE = "compute_failed"
     FREQ_UNAVAILABLE = "freq_unavailable"
@@ -1133,6 +1136,69 @@ def _pick_owner(db: str, explicit: Optional[str],
     return None, ("库内有 {} 个 MUP 账号（{}…），无法自动确定 OwnerId；请用 "
                   "--owner-login 指定登录名，或设环境变量 {}".format(
                       len(rows), names, OWNER_LOGIN_ENV))
+
+
+def owner_login_for(db: str, owner_id: Optional[str]) -> str:
+    """只读：OwnerId → 登录名（预检展示/归属比对用）；查不到返回空串，不抛异常。
+
+    归属是「谁能在 GUI 里看见私有对象」的唯一判据；预检必须能把既有对象的归属
+    摊给操作员看，不能只报一个 GUID。
+    """
+    text = str(owner_id or "").strip()
+    if not text:
+        return ""
+    try:
+        rows = _query_rows(
+            db, "SELECT TOP 1 Login FROM dbo.Identities "
+                f"WHERE Discriminator='MUPUserObject' AND Id={_sql_literal(text)};")
+    except Exception:  # noqa: BLE001 —— 归属展示是只读参考，读不到只返回空
+        return ""
+    return str(rows[0][0]).strip() if rows and rows[0] else ""
+
+
+def probe_existing_target(db: str, name: str) -> dict:
+    """只读：同名气象对象的存在性/归属/高度层是否齐全（链级 skip 的唯一判据）。
+
+    气象写者没有「删除重建」路径：replace 对气象只能按 skip（沿用+接管归属）处理，
+    `replace_ok` 恒为 False，由调用方明确告知操作员。
+    """
+    out: dict = {"kind": "weather", "name": str(name or ""), "checked": False,
+                 "exists": False, "duplicate": False, "id": "",
+                 "owner_id": "", "owner_login": "", "access_level": -1,
+                 "height_count": 0, "skip_ok": False, "replace_ok": False,
+                 "reason": ""}
+    try:
+        rows = _query_rows(
+            db, "SELECT TOP 2 c.Id, ISNULL(c.OwnerId,''), ISNULL(c.AccessLevel,-1), "
+            "(SELECT COUNT(*) FROM dbo.ClimatologyHeights h "
+            " WHERE h.Climatology_Id=c.Id) "
+            f"FROM dbo.Climatologies c WHERE c.Name={_sql_text(out['name'])} ORDER BY c.Id;")
+    except Exception as exc:  # noqa: BLE001 —— 读不到由调用方 fail-closed
+        out["reason"] = "读取同名气象对象失败: {}".format(exc)
+        return out
+    out["checked"] = True
+    if not rows:
+        return out
+    out["exists"] = True
+    if len(rows) > 1:
+        out["duplicate"] = True
+        out["reason"] = "同名气象对象不唯一（至少 2 行），无法确定沿用哪一条"
+        return out
+    r = rows[0]
+    if len(r) < 4:
+        out["exists"] = False
+        out["checked"] = False
+        out["reason"] = "同名气象对象查询列形状不符（期望 4 列，得到 {}）".format(len(r))
+        return out
+    out.update({"id": r[0], "owner_id": r[1],
+                "owner_login": owner_login_for(db, r[1]),
+                "access_level": int(r[2] or -1),
+                "height_count": int(r[3] or 0)})
+    if out["height_count"] <= 0:
+        out["reason"] = "既有气象对象没有 ClimatologyHeights 层，不能直接沿用"
+        return out
+    out["skip_ok"] = True
+    return out
 
 
 def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,

@@ -117,8 +117,10 @@ import mup_element_import as element_io  # 元素配置的只读预检/解析判
 import mup_file_journal  # P0-3：写盘 journal（编排器按调用派生、链尾统一收口/撤销）
 import mup_largepark_import as lp  # --mup-vault-root 判据的 owner 是写者的 looks_like_workspace
 import mup_matrix_expander as expander
+import mup_project_import as project_io  # 工程容器同名/归属预检判据 owner
 import mup_roughness_import as roughness_io  # 运行前预检：vault 落点/同名冲突的 owner
 import mup_section_readiness as sr
+import mup_site_import as site_io  # 站点同名/归属/从属预检判据 owner
 import mup_terrain_import as terrain_io
 import mup_turbine_import as turbine_io  # 机型同名预检/skip/replace 判据的 owner
 import mup_vault_write as mvw  # 预检的只读 vault 探针（probe_file）
@@ -2549,6 +2551,9 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
     weather/terrain-tif 的 argv 逐字不变（那两步的 owner 是副本 vault）。
     """
     calls: list[list[str]] = []
+    # 下游写者（元素/绘图/配置/CFD/综合）没有删除重建路径：预检选了 skip（或覆盖请求
+    # 降级）时按「沿用已存在对象」放行；缺省 fail 保持逐字不变的旧行为。
+    downstream_skip = "skip" if vault_on_existing in ("skip", "replace") else ""
 
     def _site_of(row: dict) -> Optional[str]:
         return row.get("site") or default_site
@@ -2567,7 +2572,9 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _flag(argv, "latitude", _fmt_num(row["latitude"]))
             if row.get("longitude") is not None:
                 _flag(argv, "longitude", _fmt_num(row["longitude"]))
-            _flag_bool(argv, "replace", row.get("replace"))
+            _flag_bool(argv, "replace",
+                       row["replace"] if "replace" in row
+                       else vault_on_existing == "replace")
             calls.append(argv)
 
     elif sheet == "site":
@@ -2582,7 +2589,9 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "epsg", row.get("epsg"))
             wkt = _path(row, "wkt-file")
             _flag(argv, "wkt-file", wkt)
-            _flag_bool(argv, "replace", row.get("replace"))
+            _flag_bool(argv, "replace",
+                       row["replace"] if "replace" in row
+                       else vault_on_existing == "replace")
             calls.append(argv)
 
     elif sheet == "terrain":
@@ -2793,6 +2802,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                             argv.extend(["--ground-elevation", "{}={}".format(row["label"], _fmt_num(ge))])
                         else:
                             raise BuildError("element 第 {} 行 pcm=true 必须给 ground-elevation".format(row["_row"]))
+            _flag(argv, "on-existing", downstream_skip)
             calls.append(argv)
 
         # 2026-11-16：配置组成是**用户输入**，没有任何推导规则（同库里「Nomapping」
@@ -2833,6 +2843,10 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(config_argv, "config-name", config_key)
             for item in entry["items"]:
                 _flag(config_argv, "element", item)
+            if vault_on_existing == "replace":
+                config_argv.append("--replace")
+            else:
+                _flag(config_argv, "on-existing", downstream_skip)
             calls.append(config_argv)
 
     elif sheet == "config":
@@ -2851,7 +2865,10 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                     .format(row.get("_row", "?")))
             for item in items:
                 _flag(argv, "element", item)
-            _flag_bool(argv, "replace", row.get("replace"))
+            if row.get("replace") or vault_on_existing == "replace":
+                argv.append("--replace")
+            else:
+                _flag(argv, "on-existing", downstream_skip)
             calls.append(argv)
 
     elif sheet == "mapping":
@@ -2867,6 +2884,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "hz-coord-type", row.get("hz-coord-type"))
             _flag(argv, "config-name", row.get("config-name"))
             _flag_bool(argv, "no-link", row.get("no-link"))
+            _flag(argv, "on-existing", downstream_skip)
             _flag_bool(argv, "allow-no-reference-element",
                        row.get("allow-no-reference-element"))
             calls.append(argv)
@@ -2898,6 +2916,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag_bool(argv, "allow-no-mapping", row.get("allow-no-mapping"))
             _flag_bool(argv, "allow-missing-environment", row.get("allow-missing-environment"))
             _flag_bool(argv, "allow-no-element", row.get("allow-no-element"))
+            _flag(argv, "on-existing", downstream_skip)
             calls.append(argv)
 
     elif sheet == "synthesis":
@@ -2971,6 +2990,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                         raise BuildError(
                             f"synthesis 第 {row.get('_row', '?')} 行 params 格式错误（必须为 COL=value）: {token}")
                     _flag(argv, "param", token)
+            _flag(argv, "on-existing", downstream_skip)
             calls.append(argv)
 
     elif sheet == "curtailment":
@@ -2979,7 +2999,9 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
         # owner），这里只负责落盘 + 把路径接进 argv。
         for payload in curtailment_payloads(rows):
             path = _write_curtailment_json(payload, payload_dir)
-            calls.append(["--curtailment-json", str(path)])
+            argv = ["--curtailment-json", str(path)]
+            _flag(argv, "on-existing", downstream_skip)
+            calls.append(argv)
 
     elif sheet == "large-park":
         # 一行=一座综合的大风场配置；列名与接口 flag 逐字同名（下划线→连字符），空单元格
@@ -4554,6 +4576,8 @@ def _preflight_vault_targets(tables: dict, db: str, vault_root, base_dirs) -> di
                                     "reason": error, "exists": False})
                     continue
                 targets.append(_probe(terrain_io, row["tif"], row.get("terrain-name")))
+                targets[-1]["site"] = row.get("site") or ""
+                targets[-1]["row_site"] = row.get("site") or ""
             else:
                 targets.append({"kind": "terrain", "mode": "mount", "checked": False,
                                 "title": row.get("terrain-name")
@@ -4568,6 +4592,8 @@ def _preflight_vault_targets(tables: dict, db: str, vault_root, base_dirs) -> di
                                     "reason": error, "exists": False})
                     continue
                 targets.append(_probe(roughness_io, row["tif"], row.get("title")))
+                targets[-1]["site"] = row.get("site") or ""
+                targets[-1]["row_site"] = row.get("site") or ""
             else:
                 targets.append({"kind": "roughness", "mode": "mount", "checked": False,
                                 "title": row.get("title")
@@ -4588,8 +4614,12 @@ def _preflight_vault_targets(tables: dict, db: str, vault_root, base_dirs) -> di
 def _evaluate_vault_preflight(report: dict, policy: str) -> tuple[list[str], list[str]]:
     """把预检事实按 policy 折成 (blocking, warnings)。
 
-    DB 冲突（Files.Path / GeoData.Title 已存在）与 skip 的大小不符一律 blocking：
-    它们不是「换一种文件处置」能解决的，硬闯只会在写者那里再失败一次。
+    库内同名登记与 vault 同名文件是两件事，分开裁决：
+      · vault 文件：fail=停链；skip=沿用（大小/深校验须一致）；replace=journaled 覆盖；
+      · 库内登记：fail=停链；skip=沿用既有行身份（写者/链级把本次权威值写回该行）；
+        replace=刷新字节后沿用同一行（地形），或由链级沿用（粗糙度）。
+    能沿用的事实由写者 probe 的 same-owner 判据给出（`reuse_ok`/`existing_skip_ok`），
+    这里不重写判据。
     """
     blocking: list[str] = []
     warnings_out: list[str] = []
@@ -4598,10 +4628,44 @@ def _evaluate_vault_preflight(report: dict, policy: str) -> tuple[list[str], lis
         return blocking, warnings_out
     for target in report.get("targets") or []:
         label = "{}「{}」".format(target.get("kind"), target.get("title") or "")
-        for message in target.get("db_conflicts") or []:
-            blocking.append(
-                "{}：库内已有同名/同路径记录（{}）——跳过上传/覆盖都不能解决，"
-                "请先清理库内旧记录或改用其它名称".format(label, message))
+        db_conflicts = list(target.get("db_conflicts") or [])
+        # probe 会把「既有登记不能直接沿用」的合并原因追加在 db_conflicts 末尾；
+        # 它已经不是冲突本身，而是可用性判据，避免在 fail 模式下重复报两遍。
+        reuse_reason = str(target.get("reuse_reason") or "").strip()
+        if reuse_reason and db_conflicts and db_conflicts[-1].endswith(reuse_reason):
+            db_conflicts = db_conflicts[:-1]
+        db_reuse = bool(target.get("reuse_ok", target.get("existing_skip_ok")))
+        db_linked = bool(target.get("existing_linked_ok"))
+        if db_conflicts:
+            owner = str(target.get("existing_owner_login") or "").strip() or "登录名未知"
+            owner_note = "归属 {}".format(owner)
+            if policy == "fail":
+                blocking.append(
+                    "{}：库内已有同名/同路径登记（{}；{}）——请选择「跳过（沿用并接管"
+                    "归属）」或「覆盖」后重跑，或取消本次写入（命令行等价："
+                    "--vault-on-existing skip / replace）".format(
+                        label, "；".join(db_conflicts), owner_note))
+            elif policy == "skip":
+                if not db_reuse:
+                    blocking.append(
+                        "{}：既有登记不能直接沿用（{}）。请选「覆盖」或先清理旧记录".format(
+                            label, reuse_reason or "无法确认是同一份文件/同一条登记"))
+                else:
+                    warnings_out.append(
+                        "预检：{} 沿用库内既有登记（{}，Id={}）——不新建 Files/GeoData；"
+                        "OwnerId 接管为当前写入账号（旧值进回滚）".format(
+                            label, owner_note,
+                            target.get("existing_geodata_id")
+                            or target.get("existing_file_id") or "?"))
+            else:
+                if not (db_linked or db_reuse):
+                    blocking.append(
+                        "{}：既有登记不能安全覆盖（{}）——请先清理旧记录".format(
+                            label, reuse_reason or "登记形态不完整"))
+                else:
+                    warnings_out.append(
+                        "预检：{} 覆盖后沿用同一行身份（{}），刷新 Hash/Size/Epsg 等"
+                        "权威列；不属于本次字节的字段不重写".format(label, owner_note))
         for message in target.get("db_check_error") or []:
             blocking.append("{}：库内冲突检查失败（{}）".format(label, message))
         if target.get("error"):
@@ -4614,7 +4678,8 @@ def _evaluate_vault_preflight(report: dict, policy: str) -> tuple[list[str], lis
             if policy == "fail":
                 blocking.append(
                     "{}：vault 已有同名文件 {}——请选择「跳过上传」或「覆盖」后重跑，"
-                    "或取消本次写入".format(label, uri))
+                    "或取消本次写入（命令行等价：--vault-on-existing skip / replace）"
+                    .format(label, uri))
             elif policy == "skip":
                 if not target.get("skip_ok"):
                     blocking.append(
@@ -4661,13 +4726,15 @@ def _preflight_turbine_targets(tables: dict, db: str) -> dict:
 
 
 def _evaluate_turbine_preflight(report: dict,
-                                policy: str) -> tuple[list[str], list[str]]:
+                                policy: str,
+                                owner_login: str = "") -> tuple[list[str], list[str]]:
     """把机型同名事实按 policy 折成 (blocking, warnings)。
 
     fail：命中即停链（选跳过/覆盖后带 policy 重跑）；
     skip：仅当库内机型四类子对象齐全且曲线非空时可沿用；
-    replace：旧行改名归档后重建（旧 Id/既有引用保留），同名行不唯一时拒绝。
-    add-version：库内机型已存在时允许追加版本（类型级子树必须齐全）。
+    replace：旧行改名归档后重建（旧 Id/既有引用保留），同名行不唯一时拒绝；
+    归属不属于当前登录时，replace 是「换到自己名下」的路径，skip 则保持他人归属
+    （GUI 里仍可能看不见），warning 里必须写明。
     """
     blocking: list[str] = []
     warnings_out: list[str] = []
@@ -4702,6 +4769,10 @@ def _evaluate_turbine_preflight(report: dict,
                         label, planned[0], "、".join(planned[1:])))
             continue
         ident = str(target.get("id") or "")
+        owner_login_existing = str(target.get("owner_login") or "").strip()
+        owner_note = "，归属 {}".format(owner_login_existing or "登录名未知")
+        if owner_login and owner_login_existing and owner_login_existing != owner_login:
+            owner_note += "（skip 不会改变归属，GUI 里可能看不见；要换到当前账号请选覆盖重建）"
         if target.get("duplicate"):
             blocking.append("{}：{}".format(
                 label, target.get("reason") or "同名行不唯一"))
@@ -4741,7 +4812,8 @@ def _evaluate_turbine_preflight(report: dict,
             blocking.append(
                 "{}：库内已有同名机型（Id={}）——请选择「跳过导入（沿用库内机型）」或"
                 "「覆盖重建（旧行改名归档后重建）」或「追加版本（add-version）」，"
-                "或取消本次写入".format(label, ident))
+                "或取消本次写入（命令行等价：--turbine-on-existing skip / replace / "
+                "add-version）".format(label, ident))
         elif policy == "add-version":
             if not target.get("skip_ok"):
                 blocking.append(
@@ -4752,9 +4824,10 @@ def _evaluate_turbine_preflight(report: dict,
                 warnings_out.append(
                     "预检：{} 已存在（Id={}），按 add-version 追加版本 {}（既有 power/thrust "
                     "集合里写 Version=<版本名> 的 2×N 条曲线 + 缺失的版本元数据行）；"
-                    "既有曲线版本：{}".format(
+                    "既有曲线版本：{}{}".format(
                         label, ident, versions_text,
-                        "、".join(target.get("curve_versions") or []) or "（无）"))
+                        "、".join(target.get("curve_versions") or []) or "（无）",
+                        owner_note))
         elif policy == "skip":
             if not target.get("skip_ok"):
                 blocking.append(
@@ -4763,15 +4836,325 @@ def _evaluate_turbine_preflight(report: dict,
             else:
                 warnings_out.append(
                     "预检：{} 跳过导入，沿用库内既有数据（Id={}，版本 {} 个，"
-                    "功率/推力曲线 {} / {} 条）".format(
+                    "功率/推力曲线 {} / {} 条{}）".format(
                         label, ident, int(target.get("version_count") or 0),
                         int(target.get("power_curve_rows") or 0),
-                        int(target.get("thrust_curve_rows") or 0)))
+                        int(target.get("thrust_curve_rows") or 0), owner_note))
         else:
             warnings_out.append(
-                "预检：{} 将把旧行改名归档（~old-<8hex>）后用本次 .wtg 重建同名机型；"
-                "旧行 Id={} 与既有引用保留".format(label, ident))
+                "预检：{} 将把旧行改名归档（~old-<8hex>）后用本次 .wtg 重建同名机型"
+                "（新行归属当前写入账号 {}）；旧行 Id={} 与既有引用保留{}".format(
+                    label, owner_login or "?", ident, owner_note))
     return blocking, warnings_out
+
+
+def _preflight_object_targets(tables: dict, db: str) -> dict:
+    """运行前只读预检：project/site/weather 三类「按名定位」的容器对象是否已存在。
+
+    判据 owner 分别是各自的写者（probe_existing_target）；编排器只搬事实。
+    这三类对象没有「vault 同名文件」维度，却同样会让重跑第一步就 CONFLICT；
+    把它们纳入同一份预检/决策，是「已有对象可跳过」的前提。
+    """
+    targets: list[dict] = []
+    for row in tables.get("project") or []:
+        targets.append(project_io.probe_existing_target(db, row.get("name")))
+    for row in tables.get("site") or []:
+        targets.append(site_io.probe_existing_target(db, row.get("name")))
+    for row in tables.get("weather") or []:
+        targets.append(mw.probe_existing_target(db, row.get("name")))
+    return {"checked": all(t.get("checked") for t in targets) if targets else True,
+            "targets": targets}
+
+
+def _evaluate_object_preflight(report: dict, policy: str,
+                               owner_login: str = "") -> tuple[list[str], list[str]]:
+    """把容器对象同名事实按 policy 折成 (blocking, warnings)。
+
+    与 vault/机型预检同一套三类处置：
+      · fail：命中即停链，让操作员明确选择；
+      · skip：沿用既有对象（链级不调用写者），并把 OwnerId 接管到当前写入账号
+        （否则私有对象在当前登录的 GUI 里仍然看不见）；
+      · replace：能安全删除重建的（project/site 无从属）交给写者 --replace；
+        不能删除重建的（weather/roughness、或有从属的 project/site）按 skip 沿用，
+        并在预检里说明「覆盖请求已降级为沿用」。
+    """
+    blocking: list[str] = []
+    warnings_out: list[str] = []
+    if policy not in VAULT_ON_EXISTING_CHOICES:
+        blocking.append("--vault-on-existing 只能是 {}（收到 {!r}）".format(
+            "/".join(VAULT_ON_EXISTING_CHOICES), policy))
+        return blocking, warnings_out
+    kind_label = {"project": "工程", "site": "站点", "weather": "气象对象"}
+    for target in report.get("targets") or []:
+        kind = str(target.get("kind") or "")
+        label = "{}{}「{}」".format(
+            kind_label.get(kind, kind), "", target.get("name") or "")
+        if not target.get("checked"):
+            blocking.append("{}：同名预检失败（{}）".format(
+                label, target.get("reason") or "unknown"))
+            continue
+        if not target.get("exists"):
+            continue
+        ident = str(target.get("id") or "")
+        owner = str(target.get("owner_login") or "").strip() or "登录名未知"
+        owner_note = "归属 {}（Id={}）".format(owner, target.get("owner_id") or "?")
+        mismatch = bool(owner_login) and str(target.get("owner_login") or "") != owner_login
+        if target.get("duplicate"):
+            blocking.append("{}：{}——请先清理重复行或改用其它名称".format(
+                label, target.get("reason") or "同名行不唯一"))
+            continue
+        if policy == "fail":
+            blocking.append(
+                "{}：库内已有同名对象（Id={}，{}）——请选择「跳过（沿用并接管归属）」"
+                "或「覆盖/重建」后重跑，或取消本次写入（命令行等价："
+                "--vault-on-existing skip / replace）".format(label, ident, owner_note))
+            continue
+        if policy == "replace" and target.get("replace_ok"):
+            warnings_out.append(
+                "预检：{} 将按覆盖重建处理（旧行删除后按本次数据重写，{}）".format(
+                    label, owner_note))
+            continue
+        if not target.get("skip_ok"):
+            blocking.append("{}：既有对象不能直接沿用（{}）".format(
+                label, target.get("reason") or "可用性未确认"))
+            continue
+        takeover = ("；OwnerId 将接管为当前写入账号 {}（旧值进 rollback.sql）".format(
+            owner_login) if mismatch else "")
+        if policy == "replace":
+            warnings_out.append(
+                "预检：{} 不支持/不能删除重建，本次按「沿用」处理（Id={}，{}{}）".format(
+                    label, ident, owner_note, takeover))
+        else:
+            warnings_out.append(
+                "预检：{} 已存在（Id={}，{}），按跳过沿用、不重复创建{}".format(
+                    label, ident, owner_note, takeover))
+    return blocking, warnings_out
+
+
+def _object_reuse_gaps(tables: dict, report: dict, policy: str,
+                       reuse_steps: dict) -> list[str]:
+    """同一个 sheet 里「既有可沿用行」与「新建/不可重建行」混排 → 预检期停链。
+
+    写者面没有「部分沿用」：project/site 的 skip 只会在同名冲突处报错，weather
+    根本没有重建路径。链级沿用只能整表接管；所以混排必须在写任何行之前讲清楚，
+    不能等链跑到中段才失败（那时前面步骤已经写了库）。
+    """
+    gaps: list[str] = []
+    if policy not in ("skip", "replace"):
+        return gaps
+    kind_label = {"project": "工程", "site": "站点", "weather": "气象对象"}
+    by_kind: dict[str, list[dict]] = {}
+    for target in report.get("targets") or []:
+        if target.get("checked") and target.get("exists") and not target.get("duplicate"):
+            by_kind.setdefault(str(target.get("kind") or ""), []).append(target)
+    for sheet, kind in (("project", "project"), ("site", "site"),
+                        ("weather", "weather")):
+        if not tables.get(sheet) or not by_kind.get(kind):
+            continue
+        if sheet in reuse_steps:
+            continue
+        rows_by_name = {str(r.get("name") or "") for r in tables.get(sheet) or []}
+        names = [str(t.get("name") or "") for t in by_kind[kind]]
+        if any(name not in rows_by_name for name in names):
+            continue  # 预检对象与本次表不匹配（理论上不会发生），交给写者二次断言
+        blocking_existing = [t for t in by_kind[kind]
+                             if policy == "skip" or not t.get("replace_ok")]
+        if not blocking_existing:
+            continue  # replace 且全部可安全重建 → 写者逐行 --replace
+        gaps.append(
+            "{}：同名既有对象与新建对象混排（或既有对象不能安全重建），"
+            "写者不支持「部分{}」——请把既有对象行单独成表分批跑，或改用其它名称后重跑"
+            .format(kind_label.get(kind, kind),
+                    "沿用" if policy == "skip" else "覆盖"))
+    return gaps
+
+
+def _turbine_takeover(turbine_report: dict, owner_id: str,
+                      owner_login: str) -> Optional[dict]:
+    """机型按 skip 沿用后，把 OwnerId 接管到当前写入账号（旧值进回滚）。
+
+    机型写者的 skip 在解析 .wtg 之前就返回，链级它是唯一能补归属的地方；不补的话
+    旧运行留下的私有机型在新登录的 GUI 里仍然看不见（与 project/site/weather/
+    地形/粗糙度的 skip 语义对齐）。
+    """
+    if not owner_id:
+        return None
+    stmts: list[str] = []
+    rollback: list[str] = []
+    warnings_out: list[str] = []
+    for target in turbine_report.get("targets") or []:
+        if not (target.get("checked") and target.get("exists")
+                and not target.get("duplicate") and target.get("skip_ok")):
+            continue
+        old_owner = str(target.get("owner_id") or "")
+        if old_owner == owner_id:
+            continue
+        ident = str(target.get("id") or "")
+        if not ident:
+            continue
+        stmts.append("UPDATE dbo.WTType SET OwnerId={} WHERE Id={};".format(
+            mw._sql_literal(owner_id), mw._sql_literal(ident)))
+        rollback.append("UPDATE dbo.WTType SET OwnerId={} WHERE Id={};".format(
+            mw._sql_literal(old_owner), mw._sql_literal(ident)))
+        warnings_out.append(
+            "沿用机型「{}」：OwnerId 由 {} 接管为 {}（原值进 rollback.sql）".format(
+                target.get("name"), target.get("owner_login") or old_owner or "?",
+                owner_login or owner_id))
+    if not stmts:
+        return None
+    return {"stmts": stmts, "rollback": rollback, "warnings": warnings_out}
+
+
+def _build_reuse_steps(tables: dict, db: str, policy: str,
+                       owner_id: str, owner_login: str,
+                       object_report: dict, vault_report: dict,
+                       default_site: Optional[str]) -> dict:
+    """链级 skip 的执行计划：哪些 sheet 直接沿用既有对象、要补哪些归属/投影修正。
+
+    只覆盖「写者没有自己的沿用路径」的三类容器（project/site/weather）与粗糙度；
+    地形由写者自己 adopt（还要刷新 Epsg/Footprint 与挂载），机型写者本来支持 skip。
+    返回 {sheet: {"stmts": [...], "rollback": [...], "reason": str, "warnings": [...]}}。
+    """
+    reuse: dict[str, dict] = {}
+    if policy not in ("skip", "replace"):
+        return reuse
+    by_key = {(str(t.get("kind")), str(t.get("name"))): t
+              for t in object_report.get("targets") or []}
+    specs = (("project", "project"), ("site", "site"), ("weather", "weather"))
+    for sheet, kind in specs:
+        rows = tables.get(sheet) or []
+        if not rows:
+            continue
+        chosen: list[tuple[dict, dict]] = []
+        usable = True
+        for row in rows:
+            target = by_key.get((kind, str(row.get("name") or "")))
+            if not target or not target.get("exists") or target.get("duplicate") \
+                    or not target.get("skip_ok"):
+                usable = False
+                break
+            if policy == "replace" and target.get("replace_ok"):
+                # 能安全删除重建的交给写者，链级不抢（保留写者的依赖二次断言）。
+                usable = False
+                break
+            chosen.append((row, target))
+        if not usable:
+            continue
+        stmts: list[str] = []
+        rollback: list[str] = []
+        warnings_out: list[str] = []
+        table = {"project": "dbo.Projects", "site": "dbo.Sites",
+                 "weather": "dbo.Climatologies"}[sheet]
+        for row, target in chosen:
+            ident = str(target.get("id") or "")
+            if not ident:
+                usable = False
+                break
+            if owner_id and str(target.get("owner_id") or "") != owner_id:
+                stmts.append("UPDATE {} SET OwnerId={} WHERE Id={};".format(
+                    table, mw._sql_literal(owner_id), mw._sql_literal(ident)))
+                rollback.append("UPDATE {} SET OwnerId={} WHERE Id={};".format(
+                    table, mw._sql_literal(target.get("owner_id") or ""),
+                    mw._sql_literal(ident)))
+                warnings_out.append(
+                    "沿用 {}「{}」：OwnerId 由 {} 接管为 {}（原值进 rollback.sql）".format(
+                        kind, target.get("name"), target.get("owner_login")
+                        or target.get("owner_id") or "?", owner_login or owner_id))
+            if sheet == "project":
+                lat, lon = row.get("latitude"), row.get("longitude")
+                if lat is not None and lon is not None:
+                    new_lat, new_lon = float(lat), float(lon)
+                    old_lat = target.get("latitude")
+                    old_lon = target.get("longitude")
+                    if old_lat is None or old_lon is None \
+                            or abs(new_lat - old_lat) > 1e-9 \
+                            or abs(new_lon - old_lon) > 1e-9:
+                        stmts.append(
+                            "UPDATE dbo.Projects SET Latitude={},Longitude={} WHERE Id={};"
+                            .format(new_lat, new_lon, mw._sql_literal(ident)))
+                        if old_lat is not None and old_lon is not None:
+                            rollback.append(
+                                "UPDATE dbo.Projects SET Latitude={},Longitude={} WHERE Id={};"
+                                .format(old_lat, old_lon, mw._sql_literal(ident)))
+                        warnings_out.append(
+                            "沿用工程「{}」：经纬度刷新为本次项目参数 ({}, {})".format(
+                                target.get("name"), new_lat, new_lon))
+            if sheet == "site":
+                epsg = row.get("epsg")
+                wkt = terrain_io.build_prefixed_gk_wkt(int(epsg)) \
+                    if epsg not in (None, "") else None
+                if wkt and str(target.get("projection") or "") != wkt:
+                    stmts.append(
+                        "UPDATE dbo.Sites SET Projection=" + mw._sql_text(wkt) +
+                        " WHERE Id=" + mw._sql_literal(ident) + ";")
+                    old_proj = str(target.get("projection") or "")
+                    old_sql = (mw._sql_text(old_proj)
+                               if old_proj.strip() and old_proj.strip().upper() != "NULL"
+                               else "NULL")
+                    rollback.append("UPDATE dbo.Sites SET Projection=" + old_sql +
+                                    " WHERE Id=" + mw._sql_literal(ident) + ";")
+                    warnings_out.append(
+                        "沿用站点「{}」：投影按本次 EPSG:{} 修正（原 WKT 进 rollback.sql）"
+                        .format(target.get("name"), epsg))
+        if not usable:
+            continue
+        reuse[sheet] = {
+            "stmts": stmts, "rollback": rollback,
+            "reason": "库内已有同名对象，按 {} 沿用（不新建；{}）".format(
+                "跳过" if policy == "skip" else "覆盖请求降级为沿用",
+                "、".join("{}={}".format(r.get("name"), by_key[(
+                    kind, str(r.get("name") or ""))].get("id")) for r, _ in chosen)),
+            "warnings": warnings_out,
+        }
+    # 粗糙度：写者没有库内沿用路径；链级沿用前必须确认站点已挂着同一条 File。
+    rough_rows = tables.get("roughness") or []
+    if rough_rows:
+        vault_targets = [t for t in (vault_report.get("targets") or [])
+                         if t.get("kind") == "roughness" and t.get("tif_ok", True)]
+        by_title = {str(t.get("title") or ""): t for t in vault_targets
+                    if t.get("existing_exists")}
+        chosen = []
+        usable = True
+        for row in rough_rows:
+            if not row.get("tif"):
+                usable = False
+                break
+            title = str(row.get("title") or Path(str(row["tif"])).stem)
+            target = by_title.get(title)
+            if not target or not target.get("existing_skip_ok"):
+                usable = False
+                break
+            site = row.get("site") or default_site
+            mount = roughness_io.existing_file_mount(
+                db, str(target.get("existing_file_id") or ""), str(site or ""))
+            if not mount.get("checked") or not mount.get("mounted"):
+                usable = False
+                break
+            chosen.append((row, target, mount))
+        if usable and chosen:
+            stmts: list[str] = []
+            rollback: list[str] = []
+            warnings_out: list[str] = []
+            for _row, target, mount in chosen:
+                gid = str(target.get("existing_geodata_id") or "")
+                if owner_id and str(target.get("existing_owner_id") or "") != owner_id:
+                    stmts.append("UPDATE dbo.GeoData SET OwnerId={} WHERE Id={};".format(
+                        mw._sql_literal(owner_id), mw._sql_literal(gid)))
+                    rollback.append("UPDATE dbo.GeoData SET OwnerId={} WHERE Id={};".format(
+                        mw._sql_literal(target.get("existing_owner_id") or ""),
+                        mw._sql_literal(gid)))
+                    warnings_out.append(
+                        "沿用粗糙度「{}」：OwnerId 由 {} 接管为 {}".format(
+                            target.get("title"), target.get("existing_owner_login")
+                            or target.get("existing_owner_id") or "?",
+                            owner_login or owner_id))
+            reuse["roughness"] = {
+                "stmts": stmts, "rollback": rollback,
+                "reason": "库内已有同名粗糙度登记且站点已挂载，按{}沿用（不新建）".format(
+                    "跳过" if policy == "skip" else "覆盖请求降级为沿用"),
+                "warnings": warnings_out,
+            }
+    return reuse
 
 
 def _site_declared_in_workbook(tables: dict, site: str) -> bool:
@@ -6000,6 +6383,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             warnings.append("[预检-提示] export-result（0 行前置预检）：" + message)
     vault_preflight_report = None
     turbine_preflight_report = None
+    object_preflight_report = None
+    reuse_steps: dict = {}
+    reuse_owner_id = ""
     if vault_preflight:
         if vault_on_existing not in VAULT_ON_EXISTING_CHOICES:
             msg = ("--vault-on-existing 只能是 {}（收到 {!r}）".format(
@@ -6029,19 +6415,65 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         vault_blocking, vault_warnings = _evaluate_vault_preflight(
             vault_preflight_report, vault_on_existing)
         warnings.extend(vault_warnings)
+        # 容器对象（project/site/weather）同名：与 vault/机型同一道预检闸。
+        object_preflight_report = _preflight_object_targets(tables, db)
+        object_blocking, object_warnings = _evaluate_object_preflight(
+            object_preflight_report, vault_on_existing, owner_login_value)
+        warnings.extend(object_warnings)
+        if vault_on_existing == "replace":
+            # 只有预检确认「无下游从属、可安全重建」的既有行才允许写者 --replace；
+            # 其余既有行显式标注 False，避免写者按全局策略误删有从属数据的站点/工程。
+            for target in object_preflight_report.get("targets") or []:
+                kind = str(target.get("kind") or "")
+                if kind not in ("project", "site") or not target.get("exists"):
+                    continue
+                for row in tables.get(kind) or []:
+                    if str(row.get("name") or "") == str(target.get("name") or ""):
+                        row["replace"] = bool(target.get("replace_ok"))
         # 机型同名与 vault 同名在同一预检闸里：先停链、由人一次性决定跳过/覆盖，
         # 不等到 turbine 步才在链中段失败（前面步骤已经写了库）。
         turbine_preflight_report = _preflight_turbine_targets(tables, db)
         turbine_blocking, turbine_warnings = _evaluate_turbine_preflight(
-            turbine_preflight_report, turbine_on_existing)
+            turbine_preflight_report, turbine_on_existing, owner_login_value)
         warnings.extend(turbine_warnings)
-        preflight_blocking = list(vault_blocking) + list(turbine_blocking)
+        preflight_blocking = (list(vault_blocking) + list(object_blocking)
+                              + list(turbine_blocking))
+        reuse_owner_id = ""
+        if not preflight_blocking and vault_on_existing != "fail":
+            # 只有「沿用对象需要接管归属」时才解析当前账号 Id：既有对象本来就归当前登录
+            # 所有时无需 UPDATE，也不该因为账号解析失败把一条本来可跑的重跑停掉。
+            needs_owner = any(
+                str(t.get("owner_login") or "").strip() != owner_login_value
+                and not (vault_on_existing == "replace" and t.get("replace_ok"))
+                for t in (object_preflight_report.get("targets") or [])
+                if t.get("checked") and t.get("exists")
+                and not t.get("duplicate") and t.get("skip_ok"))
+            # 机型 skip 也在链级补归属（写者 skip 在建 plan 前就返回，自己不写行）。
+            if turbine_on_existing == "skip":
+                needs_owner = needs_owner or any(
+                    str(t.get("owner_login") or "").strip() != owner_login_value
+                    for t in (turbine_preflight_report.get("targets") or [])
+                    if t.get("checked") and t.get("exists")
+                    and not t.get("duplicate") and t.get("skip_ok"))
+            if needs_owner:
+                reuse_owner_id, owner_err = mw._pick_owner(
+                    db, None, owner_login_value)
+                if not reuse_owner_id:
+                    preflight_blocking.append(
+                        "无法确定沿用对象的 OwnerId：{}（可用 --owner-login 指定当前操作员"
+                        "登录名后重跑）".format(owner_err or "unknown"))
+        if not preflight_blocking:
+            reuse_steps = _build_reuse_steps(
+                tables, db, vault_on_existing, reuse_owner_id, owner_login_value,
+                object_preflight_report, vault_preflight_report, default_site)
+            preflight_blocking.extend(_object_reuse_gaps(
+                tables, object_preflight_report, vault_on_existing, reuse_steps))
         if preflight_blocking:
             # 全面预检的结论里也带同一份 config/mapping/export 预检（同源对象）。
             vault_preflight_report["prechecks"] = prechecks
             stopped_msg = ("运行前预检发现 {} 个需要先决断的问题（未写任何库行/文件）"
-                           "——见 vault_collisions / turbine_collisions 与 errors"
-                           .format(len(preflight_blocking)))
+                           "——见 vault_collisions / turbine_collisions / "
+                           "object_collisions 与 errors".format(len(preflight_blocking)))
             return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                     "out_dir": str(out_dir_path), "run_id": run_id,
                     "status": "failed", "started_at": started_at,
@@ -6052,7 +6484,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
                     "tile_plan": tile_plan,
                     "vault_collisions": vault_preflight_report,
-                    "turbine_collisions": turbine_preflight_report}
+                    "turbine_collisions": turbine_preflight_report,
+                    "object_collisions": object_preflight_report}
 
     if vault_preflight_report is not None:
         # 「运行前全面预检」与 dry-run 报告必须同源：把同一份预检结论挂进 vault 预检
@@ -6532,6 +6965,55 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             # 本步真正开始执行（ready 预检/等待/argv 之前）：order 是它在 CHAIN 里的
             # 1-based 序号，total 是链长——向导据此把「第 N/M 步」显示出来。
             _emit_step_start(sheet, order, len(CHAIN))
+            reuse = reuse_steps.get(sheet)
+            if reuse is not None:
+                # 库内已有同名对象、策略为 skip（或覆盖降级为沿用）：不调用写者，
+                # 只把「归属/投影」修正写回既有行（journaled，旧值进 rollback.sql）。
+                if apply and reuse.get("stmts"):
+                    reuse_dir = out_dir / mode / ("reuse-" + sheet)
+                    rb_text = ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                               + "\n".join(reuse["rollback"]) + "\nCOMMIT;\n")
+                    try:
+                        reuse_dir.mkdir(parents=True, exist_ok=True)
+                        rb_path = reuse_dir / "rollback.sql"
+                        _write_text_atomic(rb_path, rb_text)
+                    except OSError as exc:
+                        step["status"] = "failed"
+                        step["reason"] = "沿用对象时无法落盘回滚脚本：{}".format(exc)
+                        steps.append(step)
+                        _emit_step(step)
+                        _save_manifest("running", in_flight_val=None)
+                        stopped = "步骤 {} 沿用对象的回滚面不可写".format(sheet)
+                        break
+                    ok, out, err = mw._run_sql(
+                        db, "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                        + "\n".join(reuse["stmts"]) + "\nCOMMIT;\n")
+                    if not ok:
+                        step["status"] = "failed"
+                        step["reason"] = "沿用对象的归属/投影修正写库失败：{}".format(
+                            err or out)
+                        steps.append(step)
+                        _emit_step(step)
+                        _save_manifest("running", in_flight_val=None)
+                        stopped = "步骤 {} 沿用对象的修正 SQL 失败".format(sheet)
+                        break
+                    rollback_plan.append({
+                        "order": order, "sheet": sheet, "section": section,
+                        "mode": mode, "db": db, "sql_path": str(rb_path),
+                        "exists": True, "interface_ok": True,
+                        "auto_rollback": None, "reused_existing": True,
+                    })
+                step["status"] = "ok"
+                step["reused"] = True
+                step["reason"] = reuse["reason"] + (
+                    "" if apply else "（dry-run：未执行归属/投影修正 SQL）")
+                for message in reuse.get("warnings") or []:
+                    warnings.append("[沿用] " + message)
+                steps.append(step)
+                produced_earlier.add(sheet)
+                _emit_step(step)
+                _save_manifest("running", in_flight_val=None)
+                continue
             if apply and section:
                 # 步前实时预检（apply 才有意义：dry-run 库态不变，全链预检已报过）。
                 # 站点作用域探针一问一名（P2-1）：多站点交叉引用时不再把站点坍缩成 None——
@@ -6902,6 +7384,41 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                                       for site, params, r in unknowns))
             elif step_ok:
                 step["status"] = "ok"
+            if step_ok and sheet == "turbine" and apply and reuse_owner_id:
+                # 机型 skip：写者不写任何行，归属接管由链级补（见 _turbine_takeover）。
+                takeover = _turbine_takeover(
+                    turbine_preflight_report or {}, reuse_owner_id, owner_login_value)
+                if takeover:
+                    tk_dir = out_dir / mode / "reuse-turbine"
+                    rb_path = tk_dir / "rollback.sql"
+                    try:
+                        tk_dir.mkdir(parents=True, exist_ok=True)
+                        _write_text_atomic(
+                            rb_path,
+                            "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                            + "\n".join(takeover["rollback"]) + "\nCOMMIT;\n")
+                    except OSError as exc:
+                        step["status"] = "failed"
+                        step["reason"] = "沿用机型时无法落盘回滚脚本：{}".format(exc)
+                        step_ok = False
+                    else:
+                        ok, out, err = mw._run_sql(
+                            db, "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
+                            + "\n".join(takeover["stmts"]) + "\nCOMMIT;\n")
+                        if not ok:
+                            step["status"] = "failed"
+                            step["reason"] = "沿用机型的归属接管写库失败：{}".format(
+                                err or out)
+                            step_ok = False
+                        else:
+                            rollback_plan.append({
+                                "order": order, "sheet": sheet, "section": section,
+                                "mode": mode, "db": db, "sql_path": str(rb_path),
+                                "exists": True, "interface_ok": True,
+                                "auto_rollback": None, "reused_existing": True,
+                            })
+                            for message in takeover["warnings"]:
+                                warnings.append("[沿用] " + message)
             if sheet == "terrain" and not step["calls"]:
                 tile_rows = [row["_row"] for row in rows if row.get("tiles")]
                 if tile_rows:
@@ -7043,6 +7560,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         result["vault_preflight"] = vault_preflight_report
     if turbine_preflight_report is not None:
         result["turbine_preflight"] = turbine_preflight_report
+    if object_preflight_report is not None:
+        result["object_preflight"] = object_preflight_report
+    if reuse_steps:
+        result["reused_steps"] = sorted(reuse_steps)
 
     if apply:
         _save_manifest(final_status, in_flight_val=None, finished=True,

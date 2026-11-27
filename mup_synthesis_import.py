@@ -2175,6 +2175,15 @@ def _analyses_of_case(db: str, case_id: str) -> list[dict]:
              "elements": int(r[4])} for r in rows]
 
 
+def _existing_analysis_named(db: str, case_id: str, name: str) -> Optional[dict]:
+    """按显式综合名找库内既有行（skip 沿用）；名字为空或同名不唯一时返回 None。"""
+    text = str(name or "").strip()
+    if not text:
+        return None
+    hits = [a for a in _analyses_of_case(db, case_id) if str(a.get("name") or "") == text]
+    return hits[0] if len(hits) == 1 else None
+
+
 def _pick_clone_source(db: str, case_id: str, case_name: str, spec: SynthesisSpec,
                        config_id: str, config_size: int) -> tuple[dict, Optional[mw.ImportIssue]]:
     analyses = _analyses_of_case(db, case_id)
@@ -2489,7 +2498,11 @@ def _judge_cfd_results(probe: mw.ImportResult, cfd_object_count: int,
 
 # --- 计划 ----------------------------------------------------------------------
 
-def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
+def build_plan(spec: SynthesisSpec, db: str,
+               on_existing: str = "fail") -> mw.ImportResult:
+    if on_existing not in ("fail", "skip"):
+        return mw.ImportResult(False, mw.ImportCode.INPUT,
+                               "--on-existing 只能是 fail/skip（收到 {!r}）".format(on_existing))
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
@@ -2553,7 +2566,8 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
     if spec.seed:
         try:
             return _build_seed_plan(spec, db, site_id, site_name, case_id, case_name,
-                                    config_id, config_name, config_size)
+                                    config_id, config_name, config_size,
+                                    on_existing=on_existing)
         except PreconditionError as exc:
             return mw.ImportResult(False, mw.ImportCode.PRECONDITION, str(exc))
         except LookupError as exc:
@@ -2608,6 +2622,15 @@ def build_plan(spec: SynthesisSpec, db: str) -> mw.ImportResult:
         "WHERE c.Parent_Id=" + _lit(case_id) +
         " AND (a.Name=" + _sql_text(new_name) + " OR a.SynthesisNumber=" + _num(new_number) + ");")
     if int(dup[0][0]) > 0:
+        existing_named = _existing_analysis_named(db, case_id, spec.name)
+        if on_existing == "skip" and existing_named:
+            return mw.ImportResult(
+                True, mw.ImportCode.SKIPPED,
+                "同名综合「{}」已存在（#{}），按 --on-existing skip 沿用（不新建）"
+                .format(existing_named["name"], existing_named["number"]),
+                data={"skipped": True, "analysis_id": existing_named["id"],
+                      "computation_object_id": existing_named["co_id"],
+                      "synthesis_number": existing_named["number"]})
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                f"同名/同序号综合已存在: {new_name}#{new_number}（fail-closed）")
 
@@ -3722,7 +3745,8 @@ def _resolve_seed_mapping_types(db: str, mapping_elements: list[dict],
 
 def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                      case_id: str, case_name: str, config_id: str, config_name: str,
-                     config_size: int) -> mw.ImportResult:
+                     config_size: int,
+                     on_existing: str = "fail") -> mw.ImportResult:
     """--seed：不克隆任何源综合，按表单语义现场生成写入计划。
 
     参数 = dbo.Parameters 全局默认键(56 列映射) + pin 常量(15) + 表单旗；
@@ -4126,6 +4150,15 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         "WHERE c.Parent_Id=" + _lit(case_id) +
         " AND (a.Name=" + _sql_text(new_name) + " OR a.SynthesisNumber=" + _num(new_number) + ");")
     if int(dup[0][0]) > 0:
+        existing_named = _existing_analysis_named(db, case_id, spec.name)
+        if on_existing == "skip" and existing_named:
+            return mw.ImportResult(
+                True, mw.ImportCode.SKIPPED,
+                "同名综合「{}」已存在（#{}），按 --on-existing skip 沿用（不新建）"
+                .format(existing_named["name"], existing_named["number"]),
+                data={"skipped": True, "analysis_id": existing_named["id"],
+                      "computation_object_id": existing_named["co_id"],
+                      "synthesis_number": existing_named["number"]})
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                f"同名/同序号综合已存在: {new_name}#{new_number}（fail-closed）")
 
@@ -5385,7 +5418,8 @@ def apply_plan(db: str, plan: WritePlan,
 
 def run(spec: SynthesisSpec, db: str, apply: bool = False,
         out_dir: Optional[Path] = None,
-        allow_prod: bool = False) -> mw.ImportResult:
+        allow_prod: bool = False,
+        on_existing: str = "fail") -> mw.ImportResult:
     # 生产库默认拒绝；主库发送综合计算是业务必需，只有显式 --danger-write-prod 才放行。
     # 公开 API 与 CLI 走同一守卫。
     if apply and mw.is_prod_db(db) and not allow_prod:
@@ -5398,8 +5432,10 @@ def run(spec: SynthesisSpec, db: str, apply: bool = False,
     work = Path(out_dir or (Path(tempfile.gettempdir()) / "mup_synthesis_import"))
     work.mkdir(parents=True, exist_ok=True)
 
-    planned = build_plan(spec, db)
+    planned = build_plan(spec, db, on_existing=on_existing)
     if not planned.ok:
+        return planned
+    if planned.code == mw.ImportCode.SKIPPED:
         return planned
     plan: WritePlan = planned.data["plan_obj"]
 
@@ -5575,6 +5611,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--danger-write-prod", action="store_true",
                    help="允许写生产库 MUPLocalDb（需人工授权；主库发送综合计算时用）")
     p.add_argument("--out-dir")
+    p.add_argument("--on-existing", dest="on_existing", default="fail",
+                   choices=("fail", "skip"),
+                   help="同名综合已存在时：fail=拒绝（缺省）/ skip=沿用已有综合")
     p.add_argument("--json", action="store_true", help="输出 JSON")
     return p
 
@@ -5637,7 +5676,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         wt_type_version=args.wt_type_version)
     result = run(spec, args.db, apply=args.apply,
                  out_dir=Path(args.out_dir) if args.out_dir else None,
-                 allow_prod=args.danger_write_prod)
+                 allow_prod=args.danger_write_prod,
+                 on_existing=args.on_existing)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
     else:

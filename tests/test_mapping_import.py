@@ -61,10 +61,10 @@ def rows_for(sql: str) -> list:
     return []
 
 
-def build(spec=None):
+def build(spec=None, on_existing="fail"):
     spec = spec or make_spec()
     with unittest.mock.patch.object(mw, "_query_rows", side_effect=lambda db, sql: rows_for(sql)):
-        return spec, mp.build_plan(spec, "MUPLocalDb_mapcfd_verify")
+        return spec, mp.build_plan(spec, "MUPLocalDb_mapcfd_verify", on_existing=on_existing)
 
 
 class TestGoldenGeometry(unittest.TestCase):
@@ -272,6 +272,14 @@ class TestGates(unittest.TestCase):
         _, res = build(make_spec(label="Mapping(1)"))
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.CONFLICT)
+
+    def test_on_existing_skip_reuses_duplicate_label(self):
+        """--on-existing skip：同名绘图已存在时沿用（不新建），重跑不整链停摆。"""
+        _, res = build(make_spec(label="Mapping(1)"), on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, mw.ImportCode.SKIPPED)
+        self.assertTrue(res.data["skipped"])
+        self.assertNotIn("plan_obj", res.data)
 
     def test_missing_configuration_fails_closed(self):
         """E-P0（2026-11-16）：配置不存在不再静默降级成「只写 Elements 行」。

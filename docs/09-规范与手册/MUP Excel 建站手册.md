@@ -298,6 +298,44 @@ python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
 - **相对路径**按 Excel 所在目录还原（不随当前工作目录漂移）。
 - 单元格留空 = 不传该 flag，由写者缺省值兜底。**想要「Excel 生效」的证据，就必须填非默认值**。
 
+### 重跑与既有同名对象（skip / replace）
+
+内网重跑同一份工作簿时，上次运行留下的工程/站点/地形/粗糙度/气象/机型会让
+第一步就撞 `CONFLICT`。预检（`--vault-preflight`，Launcher 全链构建默认开启）先只读
+盘点，再把决策交给一次人工选择（`--vault-on-existing` / `--turbine-on-existing`，
+Launcher 的预检对话框）——**默认 `fail` 停链，不会静默复用或覆盖**：
+
+| 对象 | `skip`（跳过/沿用） | `replace`（覆盖/重建） |
+|---|---|---|
+| vault 文件（terrain/roughness） | 不上传；既有文件须与本次源文件**字节一致**（本地直接 MD5，FTP 沿用前 `RETR` 回读 MD5） | journal 备份旧字节后覆盖 |
+| project / site | 不调用写者；沿用既有行，刷新工程经纬度 / 站点投影，`OwnerId` 接管为当前写入账号 | 无 `ProjectDocuments`/`ProjectLinkItem`（工程）或无站点从属数据时删除重建；否则降级为沿用 |
+| terrain | 写者 `--on-existing skip`：沿用同一 `Files`/`GeoData` 行身份，刷新 Hash/Size/Epsg/FootprintJSON/AccessLevel/OwnerId；站点已挂同一 File 时不重复挂载 | 同上但先 journaled 覆盖 vault 字节；不能确认同一登记时拒绝 |
+| roughness | 链级沿用：预检已核对源文件 MD5 与既有 `Files.Hash`，且确认站点已挂着同一条 File；只接管 `OwnerId` | 同 `skip`（写者无删除重建路径） |
+| weather | 沿用既有 `Climatologies`（要求高度层非空），接管 `OwnerId` | 同 `skip`（写者无删除重建路径） |
+| turbine | 写者沿用既有 `WTType`；链级把 `OwnerId` 接管为当前写入账号 | 旧行改名归档（`原名~old-…`）后用本次 `.wtg` 重建；版本策略另行 `--version-on-existing` |
+
+判定与执行的所有权：`probe_existing_target` / `existing_registration`（各写者）只回答
+「是不是同一条登记、能不能沿用」；编排器只搬事实并执行归属/投影修正，修正 SQL 的
+`rollback.sql` 落在 `out_dir/<mode>/reuse-<sheet>/`，进 `rollback_plan`
+（`reused_existing=true`）。**同一 sheet 内「既有可沿用行」与「新建行」混排**超出写者
+能力时，预检直接停链并说明拆表方式，不会写到一半才失败。
+
+链内下游（不在预检对话框里的部分）按同一决策转发 `--on-existing skip`：
+
+| sheet | `skip` 行为 |
+|---|---|
+| element | 同型同名标签沿用，只 INSERT 缺的那些；全部已存在时整步 `SKIPPED`（exit 0） |
+| config（`Configuration_Element` 挂载行） | 既有配置的元素组成与本次一致才沿用；不同则 `CONFLICT`（不偷改别人的配置） |
+| mapping | 同名绘图沿用，不重建几何 |
+| cfd | 已占用的 `(Direction, Stability)` 沿用，只建缺的风向；全部已占用时 `SKIPPED` |
+| synthesis | 显式 `--name` 的唯一同名综合沿用（不给名字或同名不唯一仍 fail-closed） |
+| curtailment | 同名限功率规则**内容完全一致**才沿用（阈值/迟滞/模式/绑定元素任一不同仍 `CONFLICT`，避免把旧规则当本次配置）；全部一致时整步 `SKIPPED` |
+| large-park | 按综合名 upsert（既有配置走 UPDATE），天然幂等 |
+
+> `skip` 会改变归属：私有对象（`AccessLevel=2`）被接管后，原 Owner 在 MUP GUI 里将
+> 看不见；旧 OwnerId 在回滚脚本里，可还原。要让对象留在原 Owner 名下，选 `fail` 并
+> 在 GUI 里手工处理。
+
 ### 5.1 project
 
 | 列 | 类型 | 必填 | 说明 |
@@ -505,7 +543,7 @@ python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
 | `geodata` | str | | 资料库条目（`dbo.GeoData` 的 Id 或 Title，`Nature=2`）→ `--geodata`。与 `source` / `tif` 三选一；文件型条目 + Index/Code/RGB（`info-type` 2/3/4）必须给 `index-file`。多分幅写多行并配 `stack`。条目还没登记进 `dbo.GeoData` 的，先按 §5.4.1 登记 |
 | `stack` | bool | | 在既有粗糙度挂载之外再挂一层（不删既有行）；分幅叠加用 |
 | `tif` | path | | 项目本地粗糙度 GeoTIFF → `--tif`：**一步完成登记进副本 vault + 挂到 `site`**（默认 `info-type=roughvalue`，不强制对照表；写者会拒绝与 tif GeoKeys 不一致的 `target-epsg`）。与 `source` / `geodata` 三选一；tif 行必须能解析出 `site`；需要 `--vault-root`（编排器按连接配置的副本 vault 传入） |
-| `title` | str | | 仅 tif 模式：登记到 `dbo.GeoData` 的 `Title`（默认=文件名去扩展名）；同名已存在 ⇒ `CONFLICT`，不会静默复用 |
+| `title` | str | | 仅 tif 模式：登记到 `dbo.GeoData` 的 `Title`（默认=文件名去扩展名）；同名已存在 ⇒ 默认 `CONFLICT`；预检选 `skip`/`replace` 时按「重跑与既有同名对象」一节沿用同一行（不静默复用） |
 | `target-epsg` | int | | 仅 tif 模式：登记投影；留空=4531。必须与 tif GeoKeys 一致（user-defined 32767 除外） |
 
 判据：`site` 与 `default_site` 至少要有一个（`validate_tables` 里 fail-closed）；
@@ -581,7 +619,9 @@ CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
   footprint 的四角口径跟随 GDAL：`GTRasterTypeGeoKey=2`（PixelIsPoint，tiepoint 是
   像元中心）时四角整体西移/北移半像元，`=1`/缺省（PixelIsArea）时 tiepoint 即左上角、
   不位移——与 MUP 导入时的 GDAL geotransform 逐角一致；
-- 同名 Title 或同 Path 已存在 ⇒ `CONFLICT` 拒绝；默认 dry-run，`--apply` 才写；
+- 同名 Title 或同 Path 已存在 ⇒ 默认 `CONFLICT` 拒绝；预检选 `skip`/`replace` 时按
+  「重跑与既有同名对象」一节沿用同一登记行（`skip` 还会核对 vault 字节 MD5）；默认
+  dry-run，`--apply` 才写；
 - 写后校验：两行计数、`Hash`=16 字节 MD5、`Size`、`RemoteStatus=0`、扩展名
   （`.tif`→5、`.tiff`→6）、Title/Path、vault 文件 MD5（FTP vault 默认按 `SIZE`
   对账；`MUP_FTP_VERIFY=bytes` 才 RETR 回来算 MD5，65 万文件的大 tif 全量回读太贵）。

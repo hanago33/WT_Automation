@@ -1135,7 +1135,8 @@ def probe_existing_type(db: str, name: str) -> dict:
             "(SELECT COUNT(*) FROM dbo.WTTypeCurve cu "
             " WHERE cu.WTTypeCurveCollection_Id=t.PowerCurves_Id), "
             "(SELECT COUNT(*) FROM dbo.WTTypeCurve cu "
-            " WHERE cu.WTTypeCurveCollection_Id=t.ThrustCurves_Id) "
+            " WHERE cu.WTTypeCurveCollection_Id=t.ThrustCurves_Id), "
+            "ISNULL(t.OwnerId,''), ISNULL(t.AccessLevel,-1) "
             "FROM dbo.WTType t WHERE t.Name=" + mw._sql_text(name) +
             " ORDER BY t.Id;")
     except Exception as exc:  # noqa: BLE001 —— 读不到就由调用方 fail-closed
@@ -1157,12 +1158,14 @@ def probe_existing_type(db: str, name: str) -> dict:
             "cert_rows": int(row[6] or 0), "design_rows": int(row[7] or 0),
             "power_curve_rows": int(row[8] or 0),
             "thrust_curve_rows": int(row[9] or 0),
+            "owner_id": row[10], "access_level": int(row[11] or -1),
         }
     except (IndexError, TypeError, ValueError) as exc:
         out["checked"] = False
         out["error"] = "同名机型查询列形状不符: {}".format(exc)
         return out
     out.update(facts)
+    out["owner_login"] = mw.owner_login_for(db, facts["owner_id"])
     try:
         versions = _load_version_rows(db, row[0])
         out["versions"] = versions
@@ -3028,9 +3031,162 @@ def _union_element_ids(rules: list[CurtailmentRule]) -> list[str]:
     return union
 
 
+def _curtailment_real_close(left: float, right: float) -> bool:
+    """real(float4) 列回读与 Python 双精度的判等（与 _verify 的容差同口径）。"""
+    return abs(float(left) - float(right)) <= 0.0001 * (1 + abs(float(right)))
+
+
+def _curtailment_rule_facts(db: str, analysis_id: str, name: str
+                            ) -> tuple[Optional[dict], str]:
+    """只读：取同名既有规则的全部事实（约束/条件/操作模式/绑定元素）。
+
+    返回 ``(facts, "")``；没有同名行返回 ``(None, "")``；读失败/同名不唯一返回
+    ``(None, 原因)``——调用方据此 fail-closed，不猜「沿用哪一条」。
+    """
+    try:
+        rows = _query_rows(
+            db,
+            "SELECT cc.Id, cc.Priority, cc.CurtailmentType, cc.Condition_Id, "
+            "cc.OperationMode_Id FROM dbo.CurtailmentConstraints cc "
+            "WHERE cc.WRAAnalysis_Id=%s AND cc.Name=%s;"
+            % (_sql_literal(analysis_id), mw._sql_text(name)))
+    except Exception as exc:  # noqa: BLE001
+        return None, "读取同名限功率规则失败: %s" % exc
+    if not rows:
+        return None, ""
+    if len(rows) > 1:
+        return None, "同名限功率规则不唯一（%d 条），无法确定沿用哪一条" % len(rows)
+    row = rows[0]
+    if len(row) < 5:
+        return None, ("同名限功率规则查询列形状不符（期望 5 列，得到 %d）"
+                      % len(row))
+    facts: dict[str, Any] = {
+        "id": str(row[0]),
+        "priority": int(float(row[1])),
+        "rule_type": int(float(row[2])),
+        "condition_id": str(row[3]),
+        "operation_mode_id": str(row[4]),
+    }
+
+    # 条件：组合根（ConditionType 1|2）+ 叶子（Condition_Id=根）；单叶子直接就是根。
+    try:
+        conds = _query_rows(
+            db,
+            "SELECT c.Id, ISNULL(c.ConditionType,-1), c.Condition_Id, c.Datasense, "
+            "c.ConditionOperator1, CAST(c.ValueMin1 AS float), "
+            "CAST(c.ValueMax1 AS float), c.Hysteresis, "
+            "CAST(c.HysteresisValueEnter AS float), CAST(c.HysteresisValueExit AS float) "
+            "FROM dbo.Conditions c WHERE c.Id=%s OR c.Condition_Id=%s;"
+            % (_sql_literal(facts["condition_id"]),
+               _sql_literal(facts["condition_id"])))
+    except Exception as exc:  # noqa: BLE001
+        return None, "读取同名限功率规则的条件失败: %s" % exc
+    if not conds:
+        return None, "同名限功率规则的条件行缺失（Condition_Id=%s）" % facts["condition_id"]
+    head = next((r for r in conds if str(r[0]) == facts["condition_id"]), None)
+    if head is None:
+        return None, "同名限功率规则的条件行缺失（Condition_Id=%s）" % facts["condition_id"]
+    child = next((r for r in conds
+                  if str(r[2] or "").strip() == facts["condition_id"]
+                  and str(r[0]) != facts["condition_id"]), None)
+    head_type = int(float(head[1]))
+    if head_type in (1, 2):
+        if child is None:
+            return None, "同名限功率规则的组合条件缺叶子行"
+        facts["logic"] = "and" if head_type == 1 else "or"
+        leaf = child
+    else:
+        facts["logic"] = "none"
+        leaf = head
+    if len(leaf) < 10:
+        return None, "同名限功率规则的条件查询列形状不符（期望 10 列，得到 %d）" % len(leaf)
+    facts.update({
+        "datasense": int(float(leaf[3])),
+        "operator": int(float(leaf[4])),
+        "value_min": float(leaf[5]),
+        "value_max": float(leaf[6]),
+        "hysteresis": int(float(leaf[7])) != 0,
+        "hysteresis_enter": float(leaf[8]),
+        "hysteresis_exit": float(leaf[9]),
+    })
+
+    try:
+        modes = _query_rows(
+            db,
+            "SELECT CurtailmentMode, CAST(PowerFactorOrLimit AS float), NewCurveMode, "
+            "Name FROM dbo.CurtailmentOperationModes WHERE Id=%s;"
+            % _sql_literal(facts["operation_mode_id"]))
+    except Exception as exc:  # noqa: BLE001
+        return None, "读取同名限功率规则的操作模式失败: %s" % exc
+    if not modes or len(modes[0]) < 4:
+        return None, "同名限功率规则的操作模式行缺失"
+    mode_row = modes[0]
+    facts.update({
+        "mode": int(float(mode_row[0])),
+        "power_value": float(mode_row[1]),
+        "new_curve_mode": (None if str(mode_row[2] or "").strip().upper() == "NULL"
+                           else str(mode_row[2])),
+        "mode_name": str(mode_row[3] or ""),
+    })
+
+    try:
+        links = _query_rows(
+            db,
+            "SELECT WRAAnalysisElements_Id FROM "
+            "dbo.WRAAnalysisElementsWT_CurtailmentConstraints "
+            "WHERE CurtailmentConstraints_Id=%s;"
+            % _sql_literal(facts["id"]))
+    except Exception as exc:  # noqa: BLE001
+        return None, "读取同名限功率规则的绑定元素失败: %s" % exc
+    facts["element_ids"] = sorted(str(r[0]) for r in links if r)
+    return facts, ""
+
+
+def _curtailment_rule_diff(rule: "CurtailmentRule", facts: dict) -> list[str]:
+    """payload 规则与库内同名规则的内容差异（空列表 = 完全一致，可以沿用）。"""
+    diffs: list[str] = []
+    c = rule.condition
+    value_max = c.value_max if c.value_max is not None else c.value_min
+    mode_value = rule.power_value if rule.mode in (1, 2) else 0.0
+    curve = str(rule.new_curve_mode or "") if rule.mode == 3 else ""
+    checks = [
+        ("优先级", rule.priority, facts["priority"]),
+        ("限功率类型", rule.rule_type, facts["rule_type"]),
+        ("条件组合", rule.logic, facts["logic"]),
+        ("触发参数", c.datasense, facts["datasense"]),
+        ("比较运算符", c.operator, facts["operator"]),
+        ("操作模式", rule.mode, facts["mode"]),
+        ("模式名称", CURTAILMENT_MODE_NAMES.get(rule.mode, ""), facts["mode_name"]),
+    ]
+    for label, want, got in checks:
+        if want != got:
+            diffs.append("%s（本次 %s / 库内 %s）" % (label, want, got))
+    for label, want, got in (
+            ("阈值下限", float(c.value_min), facts["value_min"]),
+            ("阈值上限", float(value_max), facts["value_max"]),
+            ("模式功率值", float(mode_value), facts["power_value"]),
+            ("迟滞进", float(c.hysteresis_enter), facts["hysteresis_enter"]),
+            ("迟滞出", float(c.hysteresis_exit), facts["hysteresis_exit"])):
+        if not _curtailment_real_close(got, want):
+            diffs.append("%s（本次 %s / 库内 %s）" % (label, want, got))
+    if bool(c.hysteresis) != bool(facts["hysteresis"]):
+        diffs.append("迟滞开关（本次 %s / 库内 %s）"
+                     % (bool(c.hysteresis), bool(facts["hysteresis"])))
+    if curve != str(facts["new_curve_mode"] or ""):
+        diffs.append("新曲线模式（本次 %r / 库内 %r）"
+                     % (curve or None, facts["new_curve_mode"]))
+    if sorted(rule.element_ids) != facts["element_ids"]:
+        diffs.append("绑定元素（本次 %d 个 / 库内 %d 个）"
+                     % (len(rule.element_ids), len(facts["element_ids"])))
+    return diffs
+
+
 def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
-                           bind: str = "all", owner_id: Optional[str] = None
-                           ) -> ImportResult:
+                           bind: str = "all", owner_id: Optional[str] = None,
+                           on_existing: str = "fail") -> ImportResult:
+    if on_existing not in ("fail", "skip"):
+        return ImportResult(False, ImportCode.INPUT,
+                            "--on-existing 只能是 fail/skip（收到 %r）" % (on_existing,))
     if not str(analysis or "").strip():
         return ImportResult(False, ImportCode.INPUT, "缺少 analysis（综合名或 Id）")
     if not rules:
@@ -3065,9 +3221,38 @@ def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
             "AND Name IN (%s);"
         % (_sql_literal(analysis_id),
            ",".join(mw._sql_text(r.name) for r in rules)))
+    skipped_names: list[str] = []
     if existing:
-        return ImportResult(False, ImportCode.CONFLICT,
-                            "同名限功率规则已存在: " + str(existing[0][0]))
+        if on_existing != "skip":
+            return ImportResult(False, ImportCode.CONFLICT,
+                                "同名限功率规则已存在: " + str(existing[0][0]))
+        # skip 只沿用「内容完全一致」的既有规则：限功率规则直接改计算结果，名字相同
+        # 但阈值/模式/绑定元素不同时静默沿用等于把旧配置当成本次配置。
+        kept: list[CurtailmentRule] = []
+        for rule in rules:
+            facts, reason = _curtailment_rule_facts(db, analysis_id, rule.name)
+            if reason:
+                return ImportResult(False, ImportCode.CONFLICT,
+                                    "同名限功率规则「%s」无法安全沿用: %s"
+                                    % (rule.name, reason))
+            if facts is None:
+                kept.append(rule)
+                continue
+            diffs = _curtailment_rule_diff(rule, facts)
+            if diffs:
+                return ImportResult(
+                    False, ImportCode.CONFLICT,
+                    "同名限功率规则「%s」已存在但内容与本次不同（%s）；skip 只沿用完全"
+                    "一致的规则，请确认后手工删除旧规则或改规则名"
+                    % (rule.name, "；".join(diffs)))
+            skipped_names.append(rule.name)
+        if not kept:
+            return ImportResult(
+                True, ImportCode.SKIPPED,
+                "同名限功率规则已存在且内容一致，按 --on-existing skip 沿用: "
+                + "、".join(skipped_names),
+                data={"skipped": True, "skipped_names": skipped_names})
+        rules = kept
 
     resolved_owner, owner_err = _pick_owner(db, owner_id)
     if not resolved_owner:
@@ -3152,8 +3337,13 @@ def build_curtailment_plan(db: str, analysis: str, rules: list[CurtailmentRule],
     plan = CurtailmentPlan(analysis_id=analysis_id,
                            element_ids=_union_element_ids(rules), rules=rules,
                            sql=sql, rollback_sql=rollback, owner_id=resolved_owner)
-    return ImportResult(True, ImportCode.OK, "限功率规则写入计划已生成",
-                        data={"plan": plan.to_dict(), "plan_obj": plan})
+    message = "限功率规则写入计划已生成"
+    if skipped_names:
+        message += "（--on-existing skip 沿用已存在且内容一致: {}）".format(
+            "、".join(skipped_names))
+    return ImportResult(True, ImportCode.OK, message,
+                        data={"plan": plan.to_dict(), "plan_obj": plan,
+                              "skipped_names": skipped_names})
 
 
 def _sql_real_eq(column: str, value: float) -> str:
@@ -3251,7 +3441,8 @@ def apply_curtailment_plan(db: str, plan: CurtailmentPlan, allow_prod: bool = Fa
 
 
 def run_curtailment(payload: dict[str, Any], db: str, apply: bool,
-                    allow_prod: bool = False, out_dir: Optional[Path] = None
+                    allow_prod: bool = False, out_dir: Optional[Path] = None,
+                    on_existing: str = "fail"
                     ) -> ImportResult:
     if apply and mup_sql.is_prod_db(db) and not allow_prod:
         return ImportResult(False, ImportCode.DB_GUARD,
@@ -3264,8 +3455,11 @@ def run_curtailment(payload: dict[str, Any], db: str, apply: bool,
         return ImportResult(False, ImportCode.INPUT, str(exc))
 
     planned = build_curtailment_plan(db, analysis, rules, bind=bind,
-                                     owner_id=payload.get("owner_id"))
+                                     owner_id=payload.get("owner_id"),
+                                     on_existing=on_existing)
     if not planned.ok:
+        return planned
+    if planned.code == ImportCode.SKIPPED:
         return planned
     plan: CurtailmentPlan = planned.data["plan_obj"]
 
@@ -3383,6 +3577,9 @@ def _build_curtailment_parser() -> argparse.ArgumentParser:
                    help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）。生产库由该开关"
                         "显式放行；副本库仍要求 _verify/_test/_sandbox 后缀。")
     p.add_argument("--out-dir")
+    p.add_argument("--on-existing", choices=("fail", "skip"), default="fail",
+                   help="同名限功率规则已存在时：fail=报错停（默认）/ "
+                        "skip=仅当内容完全一致时沿用（阈值/模式/绑定元素任一不同仍报错）")
     p.add_argument("--json", action="store_true")
     return p
 
@@ -3400,7 +3597,8 @@ def main_curtailment(argv: Optional[list[str]] = None) -> int:
         return 2
     result = run_curtailment(payload, args.db, apply=args.apply,
                              allow_prod=args.danger_write_prod,
-                             out_dir=Path(args.out_dir) if args.out_dir else None)
+                             out_dir=Path(args.out_dir) if args.out_dir else None,
+                             on_existing=args.on_existing)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
     else:

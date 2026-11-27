@@ -547,5 +547,164 @@ class TestPerRuleBind(unittest.TestCase):
         self.assertIn("N'e2'", join_lines[3])
 
 
+class TestCurtailmentOnExistingSkip(unittest.TestCase):
+    """--on-existing skip：同名规则只在「内容完全一致」时沿用。
+
+    限功率规则直接改计算结果；名字相同但阈值/模式/绑定元素不同时静默沿用，等于把
+    上一轮的旧配置当成本次配置，必须在预检期就报出来。
+    """
+
+    FACTS = {
+        "constraint": [["cc-1", "1", "0", "cond-1", "mode-1"]],
+        "condition": [["cond-1", "0", "NULL", "44", "4", "25.0", "25.0",
+                       "0", "0.0", "0.0"]],
+        "mode": [["0", "0.0", "NULL", "ShutDown"]],
+        "links": [["e1"], ["e2"]],
+    }
+
+    def _run(self, payload, on_existing, facts=None, exists=True,
+             element_ids=None):
+        analysis, bind, rules = t.parse_curtailment_payload(payload)
+        facts = dict(self.FACTS if facts is None else facts)
+        element_ids = element_ids or [["e1"], ["e2"]]
+
+        def fake_rows(db, sql, timeout=120):
+            s = " ".join(sql.split())
+            if "AND Name IN (" in s:
+                return [["RuleA"]] if exists else []
+            if "FROM dbo.CurtailmentConstraints cc" in s:
+                return facts["constraint"]
+            if "FROM dbo.Conditions c" in s:
+                return facts["condition"]
+            if "FROM dbo.CurtailmentOperationModes" in s:
+                return facts["mode"]
+            if "WRAAnalysisElementsWT_CurtailmentConstraints" in s:
+                return facts["links"]
+            raise AssertionError("未预期的查询: " + s[:200])
+
+        def fake_resolve_elements(db, analysis_id, rules, bind):
+            for rule in rules:
+                rule.effective_bind = "all"
+                rule.element_ids = [str(r[0]) for r in element_ids]
+
+        with mock.patch.object(t, "_resolve_analysis", return_value=("analysis-1", "")), \
+                mock.patch.object(t, "_resolve_rule_elements",
+                                  side_effect=fake_resolve_elements), \
+                mock.patch.object(t, "_pick_owner", return_value=("owner-1", "")), \
+                mock.patch.object(t, "_query_rows", side_effect=fake_rows):
+            return t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules,
+                                            bind=bind, on_existing=on_existing)
+
+    @staticmethod
+    def _payload(name="RuleA", value_min=25.0, mode="shut_down", logic=None):
+        raw = {"name": name, "type": "wind", "mode": mode, "priority": 1,
+               "condition": {"datasense": "wind_speed", "operator": "greater_than",
+                             "value_min": value_min}}
+        if mode == "power_limit":
+            raw["power_value"] = 1500.0
+        if logic:
+            raw["logic"] = logic
+        return {"analysis": "综合1", "bind_elements": "all", "rules": [raw]}
+
+    def test_identical_existing_rule_is_reused(self):
+        res = self._run(self._payload(), "skip")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, t.ImportCode.SKIPPED)
+        self.assertEqual(res.exit_code(), 0)
+        self.assertEqual(res.data["skipped_names"], ["RuleA"])
+        self.assertNotIn("plan_obj", res.data)
+
+    def test_default_policy_still_conflicts(self):
+        res = self._run(self._payload(), "fail")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("同名限功率规则已存在", res.message)
+
+    def test_threshold_mismatch_is_not_silently_reused(self):
+        res = self._run(self._payload(value_min=20.0), "skip")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("内容与本次不同", res.message)
+        self.assertIn("阈值下限", res.message)
+
+    def test_mode_mismatch_is_not_silently_reused(self):
+        res = self._run(self._payload(mode="power_limit"), "skip")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("操作模式", res.message)
+
+    def test_logic_mismatch_is_not_silently_reused(self):
+        res = self._run(self._payload(logic="and"), "skip")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("条件组合", res.message)
+
+    def test_partial_skip_plans_only_the_new_rules(self):
+        payload = {"analysis": "综合1", "bind_elements": "all", "rules": [
+            {"name": "RuleA", "type": "wind", "mode": "shut_down", "priority": 1,
+             "condition": {"datasense": "wind_speed", "operator": "greater_than",
+                           "value_min": 25.0}},
+            {"name": "RuleB", "type": "noise", "mode": "power_limit", "priority": 2,
+             "power_value": 1500.0,
+             "condition": {"datasense": "wind_speed", "operator": "between",
+                           "value_min": 6.0, "value_max": 12.0}}]}
+        analysis, bind, rules = t.parse_curtailment_payload(payload)
+
+        def fake_rows(db, sql, timeout=120):
+            s = " ".join(sql.split())
+            if "AND Name IN (" in s:
+                return [["RuleA"]]
+            if "FROM dbo.CurtailmentConstraints cc" in s:
+                return self.FACTS["constraint"] if "Name=N'RuleA'" in s else []
+            if "FROM dbo.Conditions c" in s:
+                return self.FACTS["condition"]
+            if "FROM dbo.CurtailmentOperationModes" in s:
+                return self.FACTS["mode"]
+            if "WRAAnalysisElementsWT_CurtailmentConstraints" in s:
+                return self.FACTS["links"]
+            raise AssertionError("未预期的查询: " + s[:200])
+
+        def fake_resolve_elements(db, analysis_id, rules, bind):
+            for rule in rules:
+                rule.effective_bind = "all"
+                rule.element_ids = ["e1", "e2"]
+
+        with mock.patch.object(t, "_resolve_analysis", return_value=("analysis-1", "")), \
+                mock.patch.object(t, "_resolve_rule_elements",
+                                  side_effect=fake_resolve_elements), \
+                mock.patch.object(t, "_pick_owner", return_value=("owner-1", "")), \
+                mock.patch.object(t, "_query_rows", side_effect=fake_rows):
+            res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules,
+                                           bind=bind, on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertEqual([r.name for r in plan.rules], ["RuleB"])
+        self.assertEqual(plan.sql.count("INSERT INTO dbo.CurtailmentConstraints"), 1)
+        self.assertIn("沿用已存在且内容一致: RuleA", res.message)
+
+    def test_skipped_facts_read_failure_fails_closed(self):
+        def fake_rows(db, sql, timeout=120):
+            s = " ".join(sql.split())
+            if "AND Name IN (" in s:
+                return [["RuleA"]]
+            raise RuntimeError("连接断了")
+
+        def fake_resolve_elements(db, analysis_id, rules, bind):
+            for rule in rules:
+                rule.effective_bind = "all"
+                rule.element_ids = ["e1"]
+
+        analysis, bind, rules = t.parse_curtailment_payload(self._payload())
+        with mock.patch.object(t, "_resolve_analysis", return_value=("analysis-1", "")), \
+                mock.patch.object(t, "_resolve_rule_elements",
+                                  side_effect=fake_resolve_elements), \
+                mock.patch.object(t, "_query_rows", side_effect=fake_rows):
+            res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules,
+                                           bind=bind, on_existing="skip")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.CONFLICT)
+        self.assertIn("无法安全沿用", res.message)
+
+
 if __name__ == "__main__":
     unittest.main()

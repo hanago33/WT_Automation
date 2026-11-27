@@ -198,6 +198,60 @@ def _dependency_blockers(db: str, site_id: str) -> mw.ImportResult:
     return mw.ImportResult(True, mw.ImportCode.OK, "无从属数据")
 
 
+def probe_existing_target(db: str, name: str) -> dict:
+    """只读：同名站点的存在性/归属/投影/能否跳过或覆盖重建（预检唯一判据）。
+
+    站点是项目树的中枢：skip 只表示「沿用既有站点，不再写 Sites/Cases」；投影是否
+    与本次目标一致由调用方（链级预检）比对 WKT 后决定是否接管修正。replace_ok 复用
+    `_dependency_blockers`，从属数据存在时不可删除重建。
+    """
+    out: dict = {"kind": "site", "name": str(name or ""), "checked": False,
+                 "exists": False, "duplicate": False, "id": "",
+                 "owner_id": "", "owner_login": "", "access_level": -1,
+                 "projection_epsg": None, "projection": "", "center_x": None,
+                 "center_y": None, "skip_ok": False, "replace_ok": False,
+                 "reason": ""}
+    try:
+        rows = mw._query_rows(
+            db, "SELECT TOP 2 Id, ISNULL(OwnerId,''), ISNULL(AccessLevel,-1), "
+            "ISNULL(CONVERT(varchar(max), Projection),''), "
+            "ISNULL(CAST(CenterX AS varchar(40)),''), "
+            "ISNULL(CAST(CenterY AS varchar(40)),'') "
+            f"FROM dbo.Sites WHERE Name={_sql_text(out['name'])} ORDER BY Id;")
+    except Exception as exc:  # noqa: BLE001 —— 读不到由调用方 fail-closed
+        out["reason"] = "读取同名站点失败: {}".format(exc)
+        return out
+    out["checked"] = True
+    if not rows:
+        return out
+    out["exists"] = True
+    if len(rows) > 1:
+        out["duplicate"] = True
+        out["reason"] = "同名站点行不唯一（至少 2 行），无法确定沿用哪一条"
+        return out
+    r = rows[0]
+    if len(r) < 6:
+        out["exists"] = False
+        out["checked"] = False
+        out["reason"] = "同名站点查询列形状不符（期望 6 列，得到 {}）".format(len(r))
+        return out
+    out.update({"id": r[0], "owner_id": r[1],
+                "owner_login": mw.owner_login_for(db, r[1]),
+                "access_level": int(r[2] or -1), "projection": str(r[3] or "")})
+    try:
+        out["projection_epsg"] = terrain_io.wkt_epsg_number(r[3])
+        out["center_x"] = float(r[4]) if str(r[4]).strip() else None
+        out["center_y"] = float(r[5]) if str(r[5]).strip() else None
+    except (ValueError, TypeError):
+        pass
+    out["skip_ok"] = True
+    allowed = _dependency_blockers(db, r[0])
+    out["replace_ok"] = bool(allowed.ok)
+    if not allowed.ok:
+        out["replace_reason"] = allowed.message
+    return out
+
+
 def build_plan(spec: SiteSpec, db: str, owner_id: Optional[str] = None,
                replace: bool = False, login: Optional[str] = None) -> mw.ImportResult:
     issues = spec.validate()

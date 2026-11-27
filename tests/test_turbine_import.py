@@ -46,10 +46,10 @@ GOLDEN_POINTS = "".join(
 
 
 def _existing_row(row_id="old-id", turbine_model="WT6250D220", complete=True):
-    """probe_existing_type 的 10 列查询结果（Id/model/四引用/四计数）。"""
+    """probe_existing_type 的 12 列查询结果（Id/model/四引用/四计数/Owner/权限）。"""
     refs = ["cert-1", "design-1", "power-1", "thrust-1"] if complete else ["", "", "", ""]
     counts = ["1", "1", "1", "1"] if complete else ["0", "0", "0", "0"]
-    return [row_id, turbine_model] + refs + counts
+    return [row_id, turbine_model] + refs + counts + ["owner-1", "2"]
 
 
 def _existing_id_row(row_id="old-id", name="WT6250D220-Test",
@@ -534,8 +534,9 @@ class _FakeVersionDb:
         return [str(cert), str(design), str(power), str(thrust)]
 
     def _probe_row(self):
-        """probe_existing_type 的 10 列：Id/model/四引用/四计数。"""
-        return [self.type_id, "WT6250D220"] + self._refs() + self._counts()
+        """probe_existing_type 的 12 列：Id/model/四引用/四计数/Owner/权限。"""
+        return [self.type_id, "WT6250D220"] + self._refs() + self._counts() + \
+            ["owner-1", "2"]
 
     def _id_row(self):
         """_type_by_id 的 11 列：Id/Name/model/四引用/四计数。"""

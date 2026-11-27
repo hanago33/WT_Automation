@@ -1263,6 +1263,116 @@ def _register_conflicts(db: str, title: str, rel_path: str) -> list[mw.ImportIss
     return issues
 
 
+def existing_registration(db: str, title: str, rel_path: str,
+                          size_bytes: Optional[int] = None,
+                          md5: Optional[bytes] = None) -> dict:
+    """只读：同名粗糙度 GeoData + 同路径 Files 的既有登记事实（skip 判据）。
+
+    与地形 `terrain_io.existing_registration` 同口径：两侧各 1 行、File_Id 互指、
+    类别判别值正确；`skip_ok` 另要求 Size/Hash 与本次源文件一致。粗糙度写者暂无
+    「删除重建」路径，链级 skip 只做沿用（归属接管在编排层完成）。
+    """
+    out: dict = {"checked": False, "exists": False, "duplicate": False,
+                 "title": str(title or ""), "rel": str(rel_path or ""),
+                 "file_id": "", "geodata_id": "", "file_size": 0, "geodata_size": 0,
+                 "file_hash_hex": "", "epsg": 0, "owner_id": "", "owner_login": "",
+                 "access_level": -1, "linked_ok": False, "skip_ok": False,
+                 "reason": ""}
+    try:
+        counts = mw._query_rows(
+            db,
+            "SELECT (SELECT COUNT(*) FROM dbo.GeoData WHERE Title=" +
+            mw._sql_text(out["title"]) + "),"
+            "(SELECT COUNT(*) FROM dbo.Files WHERE Path=" +
+            mw._sql_text(out["rel"]) + ");")
+        n_title = int(counts[0][0]) if counts and counts[0] else 0
+        n_path = int(counts[0][1]) if counts and len(counts[0]) > 1 else 0
+        out["checked"] = True
+        if not n_title and not n_path:
+            return out
+        out["exists"] = True
+        if n_title > 1 or n_path > 1:
+            out["duplicate"] = True
+            out["reason"] = ("同名 GeoData {} 行 / 同路径 Files {} 行，无法确定沿用哪一条"
+                             .format(n_title, n_path))
+            return out
+        grows = mw._query_rows(
+            db,
+            "SELECT g.Id, ISNULL(g.File_Id,''), ISNULL(g.Size,0), ISNULL(g.Epsg,0), "
+            "ISNULL(g.OwnerId,''), ISNULL(g.AccessLevel,-1), ISNULL(g.Discriminator,''), "
+            "ISNULL(g.Nature,-1) "
+            "FROM dbo.GeoData g WHERE g.Title=" + mw._sql_text(out["title"]) +
+            " ORDER BY g.Id;")
+        frows = mw._query_rows(
+            db,
+            "SELECT f.Id, ISNULL(f.Size,0), ISNULL(DATALENGTH(f.Hash),0), "
+            "ISNULL(CONVERT(varchar(max), f.Hash, 2),''), ISNULL(f.Discriminator,'') "
+            "FROM dbo.Files f WHERE f.Path=" + mw._sql_text(out["rel"]) +
+            " ORDER BY f.Id;")
+        if not grows or not frows:
+            out["reason"] = "同名 GeoData 与同路径 Files 不是成对存在（只有一侧）"
+            return out
+        g, f = grows[0], frows[0]
+        out.update({
+            "geodata_id": g[0], "file_id": f[0],
+            "geodata_size": int(g[2] or 0), "epsg": int(g[3] or 0),
+            "owner_id": g[4], "owner_login": mw.owner_login_for(db, g[4]),
+            "access_level": int(g[5] or -1),
+        })
+        out["file_size"] = int(f[1] or 0)
+        hash_len = int(f[2] or 0)
+        out["file_hash_hex"] = str(f[3] or "").strip().lower()
+        linked = (g[6] == DISC_GEODATA_FILE and int(g[7] or 0) == NATURE_ROUGHNESS
+                  and f[4] == DISC_FILE_ROUGHNESS
+                  and str(g[1] or "").strip() == str(f[0] or "").strip())
+        if not linked:
+            out["reason"] = "既有 GeoData/File 行的判别值或 File_Id 关联不是「粗糙度文件」形态"
+            return out
+        out["linked_ok"] = True
+        problems: list[str] = []
+        if size_bytes is not None and (out["file_size"] != int(size_bytes)
+                                       or out["geodata_size"] != int(size_bytes)):
+            problems.append("既有登记大小与本次源文件不一致")
+        if md5 is not None:
+            if hash_len != 16:
+                problems.append("既有 Files.Hash 为空或长度不是 16 字节")
+            elif not out["file_hash_hex"] or out["file_hash_hex"] != md5.hex():
+                problems.append("既有 Files.Hash 读不出或与本次源文件 MD5 不一致")
+        if problems:
+            out["reason"] = "；".join(problems)
+            return out
+        out["skip_ok"] = True
+        return out
+    except Exception as exc:  # noqa: BLE001
+        out["checked"] = False
+        out["reason"] = "读取既有登记失败: {}".format(exc)
+        return out
+
+
+def existing_file_mount(db: str, file_id: str, site: str) -> dict:
+    """只读：站点是否已挂着这条粗糙度 File（链级 skip 前确认挂载没丢）。"""
+    out = {"checked": False, "mounted": False, "env_id": "", "reason": ""}
+    try:
+        rows = mw._query_rows(
+            db,
+            "SELECT ds.EnvironmentData_Id, e.Discriminator "
+            "FROM dbo.DataSource ds "
+            "JOIN dbo.EnvironmentData e ON e.Id=ds.EnvironmentData_Id "
+            "JOIN dbo.Sites s ON s.Id=e.Parent_Id "
+            f"WHERE ds.File_Id={mw._sql_literal(file_id)} "
+            f"AND e.Discriminator IN ({mw._sql_literal(DISC_ENV_ROUGHNESS)},"
+            f"{mw._sql_literal(DISC_ENV_ROUGHNESS_DB)}) "
+            f"AND ({mw._sql_name_or_id('s.Name', 's.Id', site)});")
+    except Exception as exc:  # noqa: BLE001
+        out["reason"] = "读取站点粗糙度挂载失败: {}".format(exc)
+        return out
+    out["checked"] = True
+    if rows:
+        out["mounted"] = True
+        out["env_id"] = rows[0][0]
+    return out
+
+
 ON_EXISTING_CHOICES = ("fail", "skip", "replace")
 
 
@@ -1279,12 +1389,28 @@ def copy_vault_rel(src_path) -> str:
     return f"{ROUGHNESS_REL}\\{Path(src_path).name}"
 
 
+def _file_md5(path: Path) -> Optional[bytes]:
+    """分块 MD5（大文件不进内存）；读不到返回 None，由判据方 fail-closed。"""
+    try:
+        digest = hashlib.md5()
+        with Path(path).open("rb") as handle:
+            while True:
+                block = handle.read(1 << 20)
+                if not block:
+                    break
+                digest.update(block)
+        return digest.digest()
+    except OSError:
+        return None
+
+
 def probe_copy_target(db: str, src_path, title: Optional[str], backend) -> dict:
     """运行前预检：vault 是否已有同名文件 + 库内同名/同路径冲突（只读）。
 
-    不解析 GeoTIFF、不写库、不碰 vault；skip_ok 只代表大小一致，内容核对
-    仍由 apply 时写后校验同口径（本地/深校验含 MD5）执行。
-    """
+    不解析 GeoTIFF、不写库、不碰 vault。`skip_ok` 是 **vault 文件**的判据（大小一致）；
+    库内既有登记的 `reuse_ok` 额外要求内容一致：链级沿用会跳过写者，apply 阶段没有
+    第二次写后校验，所以这里必须把源文件 MD5 与 Files.Hash 比过（只在真有库内冲突
+    时才读一次源文件，预检常态不多付 IO）。"""
     src = Path(src_path)
     rel = copy_vault_rel(src)
     probe = mvw.probe_file(backend, rel, src)
@@ -1298,6 +1424,22 @@ def probe_copy_target(db: str, src_path, title: Optional[str], backend) -> dict:
     probe["db_check_error"] = [i.message for i in issues
                                if i.code == mw.ImportCode.DB_GUARD]
     probe["skip_ok"] = bool(probe.get("exists") and probe.get("size_matches"))
+    if probe["db_conflicts"]:
+        digest = _file_md5(src)
+        facts = existing_registration(db, name, rel,
+                                      int(probe.get("source_size") or 0), digest)
+        if digest is None:
+            facts["skip_ok"] = False
+            facts["reason"] = "源文件不可读，无法确认既有登记内容一致"
+        for key in ("exists", "duplicate", "file_id", "geodata_id", "file_size",
+                    "geodata_size", "epsg", "owner_id", "owner_login",
+                    "access_level", "linked_ok", "skip_ok", "reason"):
+            probe["existing_" + key] = facts.get(key)
+        probe["reuse_ok"] = bool(facts.get("skip_ok"))
+        probe["reuse_reason"] = facts.get("reason") or ""
+        if facts.get("reason") and not facts.get("skip_ok"):
+            probe["db_conflicts"] = list(probe["db_conflicts"]) + [
+                "既有登记不能直接沿用：" + str(facts.get("reason"))]
     return probe
 
 

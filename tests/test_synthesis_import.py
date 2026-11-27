@@ -673,7 +673,7 @@ class TestBuildPlan(unittest.TestCase):
     def _expectations(self, ewr_token=EWR_GUID, wtt_values=None,
                       extra_rules=None, one_wtt=False, cfd_rows=None,
                       cpm_rows=None, source_zone_rows=None, param_row=None,
-                      elements_rows=None):
+                      elements_rows=None, dup_rows=None, reuse_lookup=None):
         exp = [
             ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
             ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
@@ -708,11 +708,13 @@ class TestBuildPlan(unittest.TestCase):
             # _analyses_of_case 被调两次（克隆源选择 + 编号基线）
             ("ORDER BY a.SynthesisNumber", [[SRC_A, "综合1", "1", SRC_CO, "2"]]),
             ("ORDER BY a.SynthesisNumber", [[SRC_A, "综合1", "1", SRC_CO, "2"]]),
+            # skip 沿用时 `_existing_analysis_named` 会再列一次该 Case 的综合
+            ("ORDER BY a.SynthesisNumber", reuse_lookup or []),
             ("AND NOT EXISTS", [["0"]]),
             ("JOIN dbo.CFD cfd ON",
              [["CFO1", "22", "2"], ["CFO2", "45", "2"], ["CFO3", "67", "2"]]
              if cfd_rows is None else cfd_rows),
-            ("OR a.SynthesisNumber=", [["0"]]),
+            ("OR a.SynthesisNumber=", [["0"]] if dup_rows is None else dup_rows),
             ("FROM dbo.WRAAnalysis WHERE Id=",
              [_sized_row(si.T_WRA_ANALYSIS,
                          {"Id": SRC_A, "Description": None, "Name": "综合1",
@@ -771,15 +773,18 @@ class TestBuildPlan(unittest.TestCase):
         return result.data["plan_obj"]
 
     def _try_build_plan(self, cfd_rows=None, extra_rules=None, probe=None,
-                        param_row=None, elements_rows=None, **spec_kwargs):
+                        param_row=None, elements_rows=None, dup_rows=None,
+                        reuse_lookup=None, on_existing="fail", **spec_kwargs):
         """负例用：不预设 result.ok，由调用方断言失败码/消息。"""
         spec = si.SynthesisSpec(site="DEMO", clone_from="综合1", **spec_kwargs)
         with ReadChannels(self._expectations(cfd_rows=cfd_rows,
                                              extra_rules=extra_rules,
                                              param_row=param_row,
-                                             elements_rows=elements_rows),
+                                             elements_rows=elements_rows,
+                                             dup_rows=dup_rows,
+                                             reuse_lookup=reuse_lookup),
                           probe=probe):
-            return si.build_plan(spec, DB_OK)
+            return si.build_plan(spec, DB_OK, on_existing=on_existing)
 
     def _plan_and_channels(self, wtt_values=None, extra_rules=None,
                            one_wtt=False, **spec_kwargs):
@@ -1197,6 +1202,30 @@ class TestBuildPlan(unittest.TestCase):
         self.assertIn(" AND (a.Name=" + _hex_lit("综合场景 6"), joined)
         self.assertNotIn(" AND (a.Name=N'综合场景 6'", joined)
         self.assertIn("OR a.SynthesisNumber=", joined)
+
+    def test_clone_on_existing_skip_reuses_named_analysis(self):
+        """--on-existing skip：显式同名的综合已存在时沿用（不克隆），重跑不停链。"""
+        result = self._try_build_plan(
+            name="综合1", on_existing="skip", dup_rows=[["1"]],
+            reuse_lookup=[[SRC_A, "综合1", "1", SRC_CO, "2"]])
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.code, mw.ImportCode.SKIPPED)
+        self.assertEqual(result.exit_code(), 0)
+        self.assertEqual(result.data["analysis_id"], SRC_A)
+        self.assertEqual(result.data["computation_object_id"], SRC_CO)
+        self.assertNotIn("plan_obj", result.data)
+
+    def test_clone_dup_with_fail_policy_still_conflicts(self):
+        result = self._try_build_plan(name="综合1", dup_rows=[["1"]])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.CONFLICT)
+        self.assertIn("fail-closed", result.message)
+
+    def test_clone_on_existing_skip_needs_an_explicit_unique_name(self):
+        """skip 不替用户猜名字：没给 --name 或同名不唯一时仍 fail-closed。"""
+        result = self._try_build_plan(on_existing="skip", dup_rows=[["1"]])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.CONFLICT)
 
     def test_build_plan_generates_wroutputs_initial_row(self):
         """修复 2026-11-08 UI 载入卡死：WROutputs 初始写入 ExecutionStatus=0 (Ready)。"""

@@ -131,6 +131,56 @@ def _child_row_counts(db: str, project_id: str) -> Optional[dict[str, int]]:
     return counts
 
 
+def probe_existing_target(db: str, name: str) -> dict:
+    """只读：同名工程的存在性/归属/能否跳过（沿用）或覆盖重建（预检唯一判据）。
+
+    预检与链级 skip 共用本函数；`skip_ok` 只要求同名行可定位（工程容器没有下游
+    必填子行）；`replace_ok` 由 `_child_blockers` 的同一份从属计数裁决。
+    """
+    out: dict = {"kind": "project", "name": str(name or ""), "checked": False,
+                 "exists": False, "duplicate": False, "id": "",
+                 "owner_id": "", "owner_login": "", "access_level": -1,
+                 "latitude": None, "longitude": None,
+                 "skip_ok": False, "replace_ok": False, "reason": ""}
+    try:
+        rows = mw._query_rows(
+            db, "SELECT TOP 2 Id, ISNULL(OwnerId,''), ISNULL(Access,-1), "
+            "ISNULL(CAST(Latitude AS varchar(40)),''), "
+            "ISNULL(CAST(Longitude AS varchar(40)),'') "
+            f"FROM dbo.Projects WHERE Name={_sql_text(out['name'])} ORDER BY Id;")
+    except Exception as exc:  # noqa: BLE001 —— 读不到由调用方 fail-closed
+        out["reason"] = "读取同名工程失败: {}".format(exc)
+        return out
+    out["checked"] = True
+    if not rows:
+        return out
+    out["exists"] = True
+    if len(rows) > 1:
+        out["duplicate"] = True
+        out["reason"] = "同名工程行不唯一（至少 2 行），无法确定沿用哪一条"
+        return out
+    r = rows[0]
+    if len(r) < 5:
+        out["exists"] = False
+        out["checked"] = False
+        out["reason"] = "同名工程查询列形状不符（期望 5 列，得到 {}）".format(len(r))
+        return out
+    out.update({"id": r[0], "owner_id": r[1],
+                "owner_login": mw.owner_login_for(db, r[1]),
+                "access_level": int(r[2] or -1)})
+    try:
+        out["latitude"] = float(r[3]) if str(r[3]).strip() else None
+        out["longitude"] = float(r[4]) if str(r[4]).strip() else None
+    except ValueError:
+        pass
+    out["skip_ok"] = True
+    allowed = _child_blockers(db, r[0])
+    out["replace_ok"] = bool(allowed.ok)
+    if not allowed.ok:
+        out["replace_reason"] = allowed.message
+    return out
+
+
 def _child_blockers(db: str, project_id: str) -> mw.ImportResult:
     try:
         counts = _child_row_counts(db, project_id)
