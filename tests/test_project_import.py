@@ -68,7 +68,7 @@ class TestBuildPlan(unittest.TestCase):
         self.assertIn("同名工程已存在", res.message)
 
     def test_same_name_with_replace_rebuilds(self):
-        res = build(responses=[[["old-project-id"]], [["0"], ["0"]]], replace=True)
+        res = build(responses=[[["old-project-id"]], [["0"]], [["0"]]], replace=True)
         self.assertTrue(res.ok, res.message)
         plan = res.data["plan_obj"]
         self.assertIn("DELETE FROM dbo.Projects WHERE Id=N'old-project-id';", plan.sql)
@@ -78,7 +78,7 @@ class TestBuildPlan(unittest.TestCase):
                       plan.sql)
 
     def test_replace_blocked_by_dependent_rows(self):
-        res = build(responses=[[["old-project-id"]], [["3"], ["0"]]], replace=True)
+        res = build(responses=[[["old-project-id"]], [["3"]], [["0"]]], replace=True)
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.CONFLICT)
         self.assertIn("ProjectDocuments=3", res.message)
@@ -87,7 +87,7 @@ class TestBuildPlan(unittest.TestCase):
     def test_replace_refusal_reports_both_child_tables(self):
         """2026-11-16 副本库实测形状（2 ProjectDocuments + 2 ProjectLinkItem）：
         两张表都要点名并带计数，退出码 6，且不产出可执行计划。"""
-        res = build(responses=[[["old-project-id"]], [["2"], ["2"]]], replace=True)
+        res = build(responses=[[["old-project-id"]], [["2"]], [["2"]]], replace=True)
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.CONFLICT)
         self.assertEqual(res.exit_code(), 6)
@@ -97,7 +97,7 @@ class TestBuildPlan(unittest.TestCase):
 
     def test_replace_refused_when_only_link_items_present(self):
         """只有 ProjectLinkItem 有子行（文档 0、链接 2）同样拒绝，且只点名非零的表。"""
-        res = build(responses=[[["old-project-id"]], [["0"], ["2"]]], replace=True)
+        res = build(responses=[[["old-project-id"]], [["0"]], [["2"]]], replace=True)
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.CONFLICT)
         self.assertIn("ProjectLinkItem=2", res.message)
@@ -109,7 +109,7 @@ class TestBuildPlan(unittest.TestCase):
         「replace 浜嬪姟鍐呭鏍稿け璐?…」，真实原因对操作者不可读）。中文工程名走 hex，
         THROW 消息只能是 ASCII。"""
         res = build(spec=make_spec(name="中文工程P3"),
-                    responses=[[["old-project-id"]], [["0"], ["0"]]], replace=True)
+                    responses=[[["old-project-id"]], [["0"]], [["0"]]], replace=True)
         self.assertTrue(res.ok, res.message)
         plan = res.data["plan_obj"]
         self.assertTrue(plan.sql.isascii(),
@@ -118,22 +118,39 @@ class TestBuildPlan(unittest.TestCase):
 
     def test_short_read_child_counts_fail_closed(self):
         """P3-1：从属计数只回了 1 行（短读）→ fail-closed，不得当成「无从属」放行删库。"""
-        res = build(responses=[[["old-project-id"]], [["0"]]], replace=True)
+        res = build(responses=[[["old-project-id"]], [["0"]], []], replace=True)
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
         self.assertIn("短读", res.message)
         self.assertNotIn("plan_obj", res.data)
 
     def test_empty_read_child_counts_fail_closed(self):
-        """P3-1：第二次查询整表置空（桩让 len(rows)<2）→ 同样 fail-closed。"""
+        """P3-1：子表计数查询整表置空（没回计数行）→ 同样 fail-closed。"""
         res = build(responses=[[["old-project-id"]], []], replace=True)
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
         self.assertNotIn("plan_obj", res.data)
 
+    def test_child_counts_use_one_query_per_table(self):
+        """dotnet 读通道只回第一个结果集（2026-11-27 内网 --replace 实测短读）：
+        从属计数必须逐表各查一次，不能把两条 SELECT 合进一批。"""
+        with unittest.mock.patch.object(
+                mw, "_query_rows",
+                side_effect=[[["old-project-id"]], [["0"]], [["0"]]]) as query, \
+                unittest.mock.patch.object(mw, "_pick_owner",
+                                           return_value=("owner-id", "")):
+            res = p.build_plan(make_spec(), "MUPLocalDb_project_verify", replace=True)
+        self.assertTrue(res.ok, res.message)
+        count_calls = [call[0][1] for call in query.call_args_list
+                       if "COUNT(*)" in call[0][1]]
+        self.assertEqual(len(count_calls), len(p._CHILD_TABLES))
+        for sql, table in zip(count_calls, p._CHILD_TABLES):
+            self.assertIn("dbo." + table, sql)
+            self.assertEqual(sql.count("SELECT"), 1)
+
     def test_non_count_child_read_fail_closed(self):
         """P3-1：计数不可解（非计数形状）→ fail-closed（旧行为返 {} 是 fail-open）。"""
-        res = build(responses=[[["old-project-id"]], [["not-a-number"], ["0"]]],
+        res = build(responses=[[["old-project-id"]], [["not-a-number"]], [["0"]]],
                     replace=True)
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
@@ -143,7 +160,7 @@ class TestBuildPlan(unittest.TestCase):
         """P3-2 TOCTOU：build_plan 测得的 0 从属在 apply 的另一条连接里可能已失效——
         子表 DELETE 前必须有一条**同一事务内**的二次断言（IF EXISTS→THROW），命中即
         终止批并随 XACT_ABORT 整体回滚。"""
-        res = build(responses=[[["old-project-id"]], [["0"], ["0"]]], replace=True)
+        res = build(responses=[[["old-project-id"]], [["0"]], [["0"]]], replace=True)
         self.assertTrue(res.ok, res.message)
         plan = res.data["plan_obj"]
         for table in ("ProjectDocuments", "ProjectLinkItem"):
@@ -394,7 +411,7 @@ class TestRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 unittest.mock.patch.object(
                     mw, "_query_rows",
-                    side_effect=[[["old-project-id"]], [["2"], ["2"]]]), \
+                    side_effect=[[["old-project-id"]], [["2"]], [["2"]]]), \
                 unittest.mock.patch.object(mw, "_pick_owner", return_value=("owner-id", "")):
             res = p.run(make_spec(), "MUPLocalDb_project_verify", apply=True,
                         replace=True, out_dir=Path(tmp))

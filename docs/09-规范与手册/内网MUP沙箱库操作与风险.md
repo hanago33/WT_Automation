@@ -457,19 +457,20 @@ ALTER TABLE dbo.<每张表> WITH CHECK CHECK CONSTRAINT ALL;  -- 最后校验
 | 用户数据表 | 归零；混合表无用户行 | ✅ |
 | `Identities` 有 `MUPUserObject` 行 | 存在 | ❌ 需手工查 |
 
-最后一条的理由：写入工具在开工前会
-`SELECT TOP 1 Id FROM dbo.Identities WHERE Discriminator='MUPUserObject'`，
-查不到就直接 `db_guard` 失败（exit 4）——**不是 SQL 报错**，很容易误判成权限问题。
+最后一条的理由：写入工具在开工前按**操作员登录名**解析 OwnerId
+（`SELECT TOP 1 Id FROM dbo.Identities WHERE Discriminator='MUPUserObject' AND Login=…`，
+登录名来自 `--owner-login` / `MUP_OWNER_LOGIN` / 连接配置）；解析不到就直接
+`db_guard` 失败（exit 4）——**不是 SQL 报错**，很容易误判成权限问题。
 内网新库/干净库很容易缺这一行。确认命令：
 
 ```sql
 SELECT COUNT(*) FROM dbo.Identities WHERE Discriminator = N'MUPUserObject';
 ```
 
-为 0 时从源库补这一行，或给写入命令显式指定 owner。**注意 `--owner-id` 目前只在
-`mup_weather_import.py` 和 `mup_terrain_import.py` 上有**；`mup_site_import.py` /
-`mup_project_import.py` 只把 `owner_id` 当数据类字段，没有对应的命令行开关——这两条
-链路遇到缺行只能先补库，绕不过去。
+为 0 时从源库补这一行，或给写入命令显式指定 owner。**2026-11-27 起
+`mup_site_import.py` / `mup_project_import.py` 也有 `--owner-login`**；库里有多个
+MUP 账号又不给登录名时写者会 fail-closed 并列出账号（旧行为是取 `TOP 1 Id`，
+会把工程写成别人的，操作员登录 GUI 后看不到——内网实测）。
 
 `--verify` **不断言绝对行数**：内网生产库天天有人用，机型曲线/参数集/地形目录每天都在长，
 写死行数过几天必然假失败。判定只看与时间无关的事实。

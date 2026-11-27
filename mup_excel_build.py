@@ -405,8 +405,10 @@ TURBINE_COLUMNS = {
     "air-density": _col("float"), "hub-height": _col("float"), "elevation": _col("float"),
     "golden-power": _col("path"), "golden-thrust": _col("path"),
     # 2026-11-15：新列一律**追加在末尾**，保持既有模板/位置型调用方的列序稳定。
-    "owner-id": _col("str", note="库内所有权 Id（dbo.Identities.Id）；缺省取 "
-                                 "Discriminator='MUPUserObject' 的 TOP 1，不查 Ownership 表"),
+    "owner-id": _col("str", note="库内所有权 Id（dbo.Identities.Id）；缺省按登录名"
+                                 "（--owner-login / MUP_OWNER_LOGIN / 连接配置）解析，"
+                                 "库里只有一个账号时用那个账号；多账号又没给登录名会 "
+                                 "fail-closed（2026-11-27 前是取 TOP 1，写成了别人的账号）"),
     # 2026-11-26（W19）：同机型多性能曲线版本 + 直接选用库内机型。
     "on-existing": _col("enum", choices=turbine_io.TURBINE_ON_EXISTING_CHOICES,
                         note="同名机型已存在时本组首版本行的策略（缺省取"
@@ -3063,7 +3065,8 @@ def _stderr_summary(stderr_text: str, limit: int = 400) -> str:
 
 
 def _run_interface(script: str, argv: list[str], work_dir: Path,
-                   runner: Optional[Callable] = None) -> dict:
+                   runner: Optional[Callable] = None,
+                   extra_env: Optional[dict[str, str]] = None) -> dict:
     """调一个接口 CLI（--json 出口），返回 {exit_code, ok, message, issues, stderr}。
 
     runner 可注入（测试用）；生产实现 = subprocess + sys.executable，cwd 固定脚本
@@ -3080,6 +3083,8 @@ def _run_interface(script: str, argv: list[str], work_dir: Path,
     child_env = os.environ.copy()
     child_env["PYTHONIOENCODING"] = "utf-8"
     child_env["PYTHONUTF8"] = "1"
+    for key, value in (extra_env or {}).items():
+        child_env[str(key)] = str(value)
     completed = subprocess.run(
         command, capture_output=True, cwd=str(BASE_DIR), timeout=1800, check=False,
         env=child_env, creationflags=_no_window_flag())
@@ -5468,6 +5473,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               send_synthesis: bool = False,
               send_runner: Optional[Callable] = None,
               send_login: Optional[str] = None,
+              owner_login: Optional[str] = None,
               send_timeout_min: float = 240.0,
               send_poll_seconds: float = 20.0,
               on_step_start: Optional[Callable] = None,
@@ -5547,6 +5553,16 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     started_at = _now_iso()
     out_dir_path = Path(out_dir)
     manifest_path = out_dir_path / "excel_build_manifest.json"
+
+    # Owner 归属（2026-11-27 内网实测）：所有写者的 OwnerId/CreatorId 按**操作员登录名**
+    # 解析，不再取库内第一个账号——多账号库里会写成别人，操作员登录 MUP 后看不到
+    # 自己产出的工程。--owner-login > 发送登录名 > 环境变量 MUP_OWNER_LOGIN > 连接配置的
+    # MUP 登录名；环境变量也算进来，报告/清单里的 ownerLogin 才与写者实际用的值一致。
+    owner_login_value = str(owner_login or send_login
+                            or os.environ.get(mw.OWNER_LOGIN_ENV)
+                            or _default_send_login()).strip()
+    interface_extra_env = ({"MUP_OWNER_LOGIN": owner_login_value}
+                           if owner_login_value else None)
 
     # 目标库守卫先于一切读/写：CLI（main）与 Launcher 都走 run_chain，守卫必须在
     # owner 这一层，不能只靠某个调用方先跑一遍。
@@ -6111,6 +6127,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             "rollback_gaps": list(rollback_gaps),
             "file_journals": fj_list,
             "in_flight": in_flight_val,
+            "owner_login": owner_login_value,
             "compute": {
                 "dispatched": bool(compute_state["dispatched"]),
                 "cfdIds": list(compute_state["cfd_ids"]),
@@ -6662,7 +6679,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     }
                     _save_manifest("running", in_flight_val=in_flight_manifest, current_step=step)
                     result = _run_interface(INTERFACE_SCRIPTS[sheet], argv_full, work_dir,
-                                            runner=runner)
+                                            runner=runner,
+                                            extra_env=interface_extra_env)
                     in_flight_box["current"] = None
                     result_data = result.get("data") or {}
                     entry = {"argv": argv_full, "exit_code": result["exit_code"],
@@ -6988,6 +7006,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
               "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps,
               "file_journals": journal_report,
+              # 写库归属账号（OwnerId/CreatorId 的来源）：私有工程只有该账号登录 MUP
+              # 才看得到，排障/交接都要这个事实。
+              "ownerLogin": owner_login_value,
               # 链内计算发送事实（对象 id / 是否已派发）：失败时「为什么没自动回滚」
               # 与「哪些作业已经发出去了」都从这里读，不靠回忆。
               "compute": {
@@ -7504,6 +7525,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--send-synthesis", action="store_true",
                         help="链内全自动（仅 --apply）：在 export-result 步之前把本链建出的"
                              "全部综合对象批量发送到集群并守到终态。须排在 large-park 之后")
+    parser.add_argument("--owner-login", metavar="USER",
+                        help="写库时 OwnerId/CreatorId 用的 MUP 登录名（缺省取发送登录名/"
+                             "连接配置登录名；多账号库不给会 fail-closed）")
     parser.add_argument("--send-login", metavar="USER",
                         help="发送宿主登录 MUP 的账号（缺省取连接配置的 MUP 登录名）")
     parser.add_argument("--send-timeout-min", type=float, default=240.0,
@@ -7588,6 +7612,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                            send_cfd=args.send_cfd,
                            send_synthesis=args.send_synthesis,
                            send_login=args.send_login,
+                           owner_login=args.owner_login,
                            send_timeout_min=args.send_timeout_min,
                            send_poll_seconds=args.send_poll_seconds)
     except KeyboardInterrupt:

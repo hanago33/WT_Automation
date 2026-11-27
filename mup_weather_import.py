@@ -1094,16 +1094,45 @@ def _parse_tim_span(tim_path: Path) -> tuple[datetime, datetime]:
     return first, last
 
 
-def _pick_owner(db: str, explicit: Optional[str]) -> tuple[Optional[str], str]:
+OWNER_LOGIN_ENV = "MUP_OWNER_LOGIN"
+
+
+def _pick_owner(db: str, explicit: Optional[str],
+                login: Optional[str] = None) -> tuple[Optional[str], str]:
+    """确定 OwnerId/CreatorId：显式 Id > 登录名（参数或 ``MUP_OWNER_LOGIN``）> 唯一账号。
+
+    旧行为是 ``TOP 1 MUPUserObject ORDER BY Id``——多账号库里会落成最早那个账号，
+    操作员登录 MUP 后看不到自己产出的工程（内网 2026-11-27 实测：Owner 不是
+    20251080）。有多个账号又没给登录名时不再猜：fail-closed 并列出账号名。
+    """
     if explicit:
-        return explicit, ""
+        return str(explicit), ""
+    login = str(login if login is not None
+                else os.environ.get(OWNER_LOGIN_ENV) or "").strip()
     try:
-        rows = _query_rows(db, "SELECT TOP 1 Id FROM dbo.Identities WHERE Discriminator='MUPUserObject' ORDER BY Id;")
-        if rows and rows[0]:
-            return rows[0][0], ""
-    except Exception as exc:
+        if login:
+            rows = _query_rows(
+                db, "SELECT TOP 1 Id FROM dbo.Identities "
+                    "WHERE Discriminator='MUPUserObject' "
+                    f"AND Login={_sql_literal(login)};")
+            if rows and rows[0]:
+                return rows[0][0], ""
+            return None, ("库内没有 Login={!r} 的 MUP 账号（来源：--owner-login / "
+                          "{} / 连接配置）".format(login, OWNER_LOGIN_ENV))
+        rows = _query_rows(
+            db, "SELECT Id, Login FROM dbo.Identities "
+                "WHERE Discriminator='MUPUserObject' ORDER BY Id;")
+    except Exception as exc:  # noqa: BLE001 —— 读库失败按「判不了」返回原因
         return None, str(exc)
-    return None, "no MUPUserObject in Identities"
+    if not rows:
+        return None, "no MUPUserObject in Identities"
+    if len(rows) == 1 and rows[0]:
+        return rows[0][0], ""
+    names = "、".join(str(row[1]) for row in rows[:8]
+                      if len(row) > 1 and row[1]) or "?"
+    return None, ("库内有 {} 个 MUP 账号（{}…），无法自动确定 OwnerId；请用 "
+                  "--owner-login 指定登录名，或设环境变量 {}".format(
+                      len(rows), names, OWNER_LOGIN_ENV))
 
 
 def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,

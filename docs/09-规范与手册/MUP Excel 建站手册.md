@@ -261,6 +261,13 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
   （导出之前）。复用 `MupSendHost.exe`；已有结果的对象跳过；作业派发后链失败不再自动
   回滚。`--send-login`（缺省取连接配置的登录名）、`--send-timeout-min`（缺省 240）、
   `--send-poll-seconds`（缺省 20）控制宿主。详见 §5.9.1。
+- `--owner-login`（2026-11-27）：写库时 `OwnerId`/`CreatorId` 用的 MUP 登录名。优先级
+  `--owner-login` > `--send-login` > 环境变量 `MUP_OWNER_LOGIN` > 连接配置的 MUP 登录名；
+  解析出的值通过 `MUP_OWNER_LOGIN` 环境变量交给每个写者子进程，并记进报告
+  `ownerLogin` 与 manifest `owner_login`。**多账号库必须能解析到**：库里恰好一个
+  `MUPUserObject` 时自动用它；多于一个又解析不到登录名 ⇒ 写者 fail-closed 并列出账号
+  （旧行为是取 `TOP 1 Id`，会把工程写成别人的，操作员登录 GUI 后看不到自己建的工程
+  ——内网 2026-11-27 实测）。
 
 ```powershell
 # 6) 内网一键全链（含发送 CFD / 综合并等结果落库）
@@ -300,12 +307,20 @@ python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
 | `latitude` / `longitude` | float | | |
 | `replace` | bool | | 副本库内删同名工程后重建；工程有从属行时拒绝（见下） |
 
+> **Owner 归属**：工程行（以及站点/气象/机型/地形/粗糙度）的 `OwnerId`/`CreatorId` 按
+> 操作员登录名解析（链内自动注入 `MUP_OWNER_LOGIN`，CLI 用 `--owner-login`）。多账号库里
+> 不再取「第一个账号」——那会让操作员在自己的 MUP 里看不到新工程。
+
 > `--replace` 的**前提是该工程没有任何 `ProjectDocuments` / `ProjectLinkItem` 从属行**
 > （两张子表的外键都是 `ON DELETE NO_ACTION`）。实测（2026-11-16，副本库 2 文档 + 2 链接）：
 > 写者直接 `CONFLICT` 拒绝，退出码 6，**不产出任何计划文件**，工程行与子行逐字节不变
 > ——所以不会出现「删了工程、把子行留成孤儿」。要重建就在 MUP/GUI 侧先删这些子行，
 > 或换工程名。另一条边界：`--replace` 的回滚脚本只删本次新插入的工程行，**不恢复**
 > 被替换掉的旧工程行（旧行需重建）。
+>
+> 从属计数改为**每张子表各一次查询**（2026-11-27）：dotnet 读通道只返回第一个结果集，
+> 把两条 `SELECT COUNT` 合进一批会被判成「短读」而拒绝 `--replace`（内网实测）。短读/
+> 非计数形状仍然 fail-closed。
 
 ### 5.2 site
 
@@ -659,7 +674,7 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 | `access-level` | int | | 0/1/2 |
 | `air-density` / `hub-height` / `elevation` | float | | `air-density`：单行可留空（取 .wtg）；**同版本多行每行必填**，同版本内密度重复直接拒绝 |
 | `golden-power` / `golden-thrust` | path | | 金样功率/推力曲线 |
-| `owner-id` | str | | 库内所有权 Id；留空 = 写者自动取 `dbo.Identities` 里 `Discriminator='MUPUserObject'` 的 `TOP 1 Id`（按 `Id` 排序）；填了就原样写入，**不查 `Ownership` 表、不按同名解析、也不校验库内是否存在** |
+| `owner-id` | str | | 库内所有权 Id；填了就原样写入，**不查 `Ownership` 表、不按同名解析、也不校验库内是否存在**。留空 = 按登录名解析（`--owner-login` / `MUP_OWNER_LOGIN` / 连接配置；库里只有一个账号时用它；多账号又解析不到 ⇒ fail-closed） |
 | `on-existing` | enum | | 本组**首版本行**的同名策略（缺省取链级 `--turbine-on-existing`）：`fail`/`skip`/`replace`/`add-version`；第 2 个版本起一律自动 `add-version`（该列只能留空或写 `add-version`） |
 | `version-on-existing` | enum | | `add-version` 时该版本名已有曲线行：`fail`（缺省，拒绝）/`skip`（什么都不写） |
 | `version-description` | str | | 版本级 `WTTypeVersion.Description`（与机型级 `description` 不同；复用既有版本行时不改写） |

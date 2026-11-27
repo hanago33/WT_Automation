@@ -573,15 +573,9 @@ def _query_rows(db: str, sql: str) -> list[list[str]]:
 
 
 def _pick_owner(db: str, explicit: Optional[str]) -> tuple[Optional[str], str]:
-    if explicit:
-        return explicit, ""
-    try:
-        rows = _query_rows(db, "SELECT TOP 1 Id FROM dbo.Identities WHERE Discriminator='MUPUserObject' ORDER BY Id;")
-        if rows and rows[0]:
-            return rows[0][0], ""
-    except Exception as exc:
-        return None, str(exc)
-    return None, "no MUPUserObject in Identities"
+    """薄委托到 ``mw._pick_owner``：Owner 统一按「显式 Id > 登录名 > 唯一账号」解析，
+    不再各自 ``TOP 1``（多账号库里会写成最早那个账号，工程/机型在操作员那边看不见）。"""
+    return mw._pick_owner(db, explicit)
 
 
 def apply_ok(db: str) -> bool:

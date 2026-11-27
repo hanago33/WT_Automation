@@ -35,6 +35,9 @@ Sites/Cases/Configurations **没有任何指向 Projects 的外键**，Sites 也
     孤儿子行；「计划时刻零子行、apply 前才出现子行」由计划内的事务二次断言（Msg 51000）
     整体回滚，实测同样零删除。子行级联删除 + 回滚还原因此**没有实现**：拒绝路径下
     子行永不被删，rollback.sql 只删本批次新插入的工程行。
+  · OwnerId/CreatorId 缺省按**操作员登录名**解析（--owner-login / MUP_OWNER_LOGIN；
+    链内自动注入），不再取库内第一个账号——多账号库里那会写成别人，操作员登录
+    GUI 看不到自己建的工程（内网 2026-11-27 实测）。
   · 访问级别沿用既有 0/1/2 约定（public/group/private；Sites.AccessLevel 生产行
     实测 0/1、Projects.Access 列默认 0）。⛔ 枚举成员语义未经 GUI 验证（蓝图 §5：
     实机只见「私有」），待算验轮确认。
@@ -107,20 +110,25 @@ class ProjectPlan:
 
 def _child_row_counts(db: str, project_id: str) -> Optional[dict[str, int]]:
     # 只统计直接挡在 DELETE 前面的两个子表（NO_ACTION 外键）。
+    # 每条子表**单独一次**查询：dotnet 读通道（sqlclient_exec.ps1）只回第一个结果集，
+    # 把两条 SELECT 塞进一批会「短读」——内网 2026-11-27 实测 --replace 因此被
+    # db_guard 拒绝（select 计数只回了 1 行）。逐条查对两种后端语义一致。
     lit = mw._sql_literal
-    sql = ";".join(
-        f"SELECT CAST(COUNT(*) AS varchar(20)) FROM dbo.{table} WHERE Project_Id={lit(project_id)}"
-        for table in _CHILD_TABLES) + ";"
-    rows = mw._query_rows(db, sql)
-    if len(rows) < len(_CHILD_TABLES):
-        # 短读（P3-1）：读通道少回了行（如某子表查询被中间层吞掉）——判不了从属。
-        # 返 None 走 fail-closed；旧行为返 {} 会被当成「无从属」放行 --replace 删库。
-        return None
-    try:
-        return {table: int(row[0]) for table, row in zip(_CHILD_TABLES, rows)}
-    except (ValueError, IndexError):
-        # 计数不可解（非计数形状/行错位）：同样 fail-closed，不得当成「无从属」。
-        return None
+    counts: dict[str, int] = {}
+    for table in _CHILD_TABLES:
+        rows = mw._query_rows(
+            db, f"SELECT CAST(COUNT(*) AS varchar(20)) FROM dbo.{table} "
+                f"WHERE Project_Id={lit(project_id)};")
+        if len(rows) != 1 or not rows[0]:
+            # 短读/空行（P3-1）：读通道没回计数——判不了从属。返 None 走 fail-closed；
+            # 旧行为返 {} 会被当成「无从属」放行 --replace 删库。
+            return None
+        try:
+            counts[table] = int(rows[0][0])
+        except ValueError:
+            # 计数不可解（非计数形状）：同样 fail-closed。
+            return None
+    return counts
 
 
 def _child_blockers(db: str, project_id: str) -> mw.ImportResult:
@@ -145,7 +153,7 @@ def _child_blockers(db: str, project_id: str) -> mw.ImportResult:
 
 
 def build_plan(spec: ProjectSpec, db: str, owner_id: Optional[str] = None,
-               replace: bool = False) -> mw.ImportResult:
+               replace: bool = False, login: Optional[str] = None) -> mw.ImportResult:
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
@@ -159,7 +167,7 @@ def build_plan(spec: ProjectSpec, db: str, owner_id: Optional[str] = None,
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                f"同名工程已存在: {spec.name}（副本库可用 --replace）")
 
-    resolved_owner, err = mw._pick_owner(db, owner_id or spec.owner_id)
+    resolved_owner, err = mw._pick_owner(db, owner_id or spec.owner_id, login)
     if not resolved_owner:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "无法确定 OwnerId: " + (err or ""))
 
@@ -279,7 +287,7 @@ def apply_plan(db: str, plan: ProjectPlan,
 
 def run(spec: ProjectSpec, db: str, apply: bool = False, replace: bool = False,
         out_dir: Optional[Path] = None,
-        allow_prod: bool = False) -> mw.ImportResult:
+        allow_prod: bool = False, owner_login: Optional[str] = None) -> mw.ImportResult:
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
@@ -288,7 +296,7 @@ def run(spec: ProjectSpec, db: str, apply: bool = False, replace: bool = False,
     work = Path(out_dir or (Path(tempfile.gettempdir()) / "mup_project_import"))
     work.mkdir(parents=True, exist_ok=True)
 
-    planned = build_plan(spec, db, replace=replace)
+    planned = build_plan(spec, db, replace=replace, login=owner_login)
     if not planned.ok:
         return planned
     plan: ProjectPlan = planned.data["plan_obj"]
@@ -329,6 +337,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="副本库内删除同名工程后重建；该工程若有 ProjectDocuments/"
                         "ProjectLinkItem 从属行则拒绝（CONFLICT，退出码 6），"
                         "需先在 GUI 或其它流程清理这些子行，或改用别的工程名")
+    p.add_argument("--owner-login",
+                   help="OwnerId/CreatorId 用的 MUP 登录名（多账号库必须给；缺省读 "
+                        "MUP_OWNER_LOGIN）")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true")
     return p
@@ -342,7 +353,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     result = run(spec, args.db, apply=args.apply, replace=args.replace,
                  out_dir=Path(args.out_dir) if args.out_dir else None,
-                 allow_prod=args.danger_write_prod)
+                 allow_prod=args.danger_write_prod,
+                 owner_login=args.owner_login)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     else:

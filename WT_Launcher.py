@@ -9404,6 +9404,11 @@ class LauncherApp:
                         "本次没有写入站点：{}该库里不会出现新站点「{}」。".format(
                             (site_reason + "；") if site_reason else
                             "site 步没有执行（报告未给原因）；", site))
+                owner_account = str((report or {}).get("ownerLogin") or "").strip()
+                if owner_account:
+                    lines.append(
+                        "工程/站点等对象的归属账号：{}（私有对象只有用这个账号登录 "
+                        "MUP 才看得到）。".format(owner_account))
                 ok_rows = {str(s.get("sheet") or ""): int(s.get("rows") or 0)
                            for s in ok_steps}
                 # 发送步的终态（合成步，不在 14 页网格里）：报告里以 sheet 区分，

@@ -177,7 +177,7 @@ def _dependency_blockers(db: str, site_id: str) -> mw.ImportResult:
 
 
 def build_plan(spec: SiteSpec, db: str, owner_id: Optional[str] = None,
-               replace: bool = False) -> mw.ImportResult:
+               replace: bool = False, login: Optional[str] = None) -> mw.ImportResult:
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
@@ -191,7 +191,7 @@ def build_plan(spec: SiteSpec, db: str, owner_id: Optional[str] = None,
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                f"同名站点已存在: {spec.name}（副本库可用 --replace）")
 
-    resolved_owner, err = mw._pick_owner(db, owner_id or spec.owner_id)
+    resolved_owner, err = mw._pick_owner(db, owner_id or spec.owner_id, login)
     if not resolved_owner:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, "无法确定 OwnerId: " + (err or ""))
 
@@ -341,7 +341,7 @@ def apply_plan(db: str, plan: SitePlan,
 
 def run(spec: SiteSpec, db: str, apply: bool = False, replace: bool = False,
         out_dir: Optional[Path] = None,
-        allow_prod: bool = False) -> mw.ImportResult:
+        allow_prod: bool = False, owner_login: Optional[str] = None) -> mw.ImportResult:
     if apply and mw.is_prod_db(db) and not allow_prod:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                f"拒绝写生产库 {db}；请用副本库，或显式 --danger-write-prod")
@@ -350,7 +350,7 @@ def run(spec: SiteSpec, db: str, apply: bool = False, replace: bool = False,
     work = Path(out_dir or (Path(tempfile.gettempdir()) / "mup_site_import"))
     work.mkdir(parents=True, exist_ok=True)
 
-    planned = build_plan(spec, db, replace=replace)
+    planned = build_plan(spec, db, replace=replace, login=owner_login)
     if not planned.ok:
         return planned
     plan: SitePlan = planned.data["plan_obj"]
@@ -387,6 +387,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--danger-write-prod", action="store_true",
                    help="允许写生产库 MUPLocalDb（需人工授权）")
     p.add_argument("--replace", action="store_true", help="副本库内删除同名站点后重建")
+    p.add_argument("--owner-login",
+                   help="OwnerId/CreatorId 用的 MUP 登录名（多账号库必须给；缺省读 "
+                        "MUP_OWNER_LOGIN）")
     p.add_argument("--out-dir")
     p.add_argument("--json", action="store_true")
     return p
@@ -406,7 +409,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     result = run(spec, args.db, apply=args.apply, replace=args.replace,
                  out_dir=Path(args.out_dir) if args.out_dir else None,
-                 allow_prod=args.danger_write_prod)
+                 allow_prod=args.danger_write_prod,
+                 owner_login=args.owner_login)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     else:
