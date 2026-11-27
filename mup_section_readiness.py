@@ -40,7 +40,8 @@ import mup_vault_names
 __all__ = [
     "STATUS_READY", "STATUS_MISSING", "STATUS_UNKNOWN",
     "PROBES", "COMPOSITE_PROBES", "probe_spec", "resolve_site_id", "run_probe",
-    "preflight_sections", "default_query_rows", "run_preflight",
+    "preflight_sections", "default_query_rows", "default_query_many",
+    "run_probes_batched", "run_preflight",
 ]
 
 STATUS_READY = "ready"
@@ -840,7 +841,82 @@ def _message(res, prefix):
     return text
 
 
-def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None):
+def _iter_preflight_checks(manifest, keys, site_name, titles, order):
+    """按既有预检顺序产出「契约错误」或「需要跑探针」的检查项。
+
+    这里只描述要问什么，不执行探针。顺序路径与批量路径共用同一份计划，避免
+    dependsOn / readyProbe 的先后、未知前置板块的短路规则出现两套。
+    """
+    sections = (manifest or {}).get("sections") or {}
+    outside_queue = len(keys) + 1
+    order_of = dict(order)
+    for index, key in enumerate(keys):
+        spec = _section_spec(manifest, key)
+        title = _title(titles, key)
+
+        for dep in [str(item) for item in (spec.get("dependsOn") or [])]:
+            if dep not in sections:
+                yield {"section": key, "kind": "dependsOn", "probe": None,
+                       "message": "板块「{}」声明未知前置板块「{}」："
+                                  "chain_manifest 需修正".format(title, dep)}
+                continue
+            if order_of.get(dep, outside_queue) < index:
+                continue  # 本队列会更早跑它：既有退出码/报告闸门负责，预检不重复拦
+            dep_output = str(_section_spec(manifest, dep).get("outputProbe") or "none")
+            yield {"section": key, "index": index, "order": order_of,
+                   "outside_queue": outside_queue, "kind": "dependsOn",
+                   "probe_name": dep_output, "site_name": site_name, "params": None,
+                   "prefix": "板块「{}」依赖板块「{}」的库对象".format(
+                       title, _title(titles, dep))}
+
+        yield {"section": key, "index": index, "order": order_of,
+               "outside_queue": outside_queue, "kind": "readyProbe",
+               "probe_name": str(spec.get("readyProbe") or "none"),
+               "site_name": site_name, "params": None,
+               "prefix": "板块「{}」的输入前置".format(title)}
+
+
+def _consume_preflight_result(check, res, titles, blocking, advisories):
+    """把一条探针结果按既有 blocking/advisory/降级规则归桶。"""
+    if res["status"] == STATUS_READY:
+        return
+    if check["kind"] == "dependsOn":
+        hard = res["status"] == STATUS_MISSING and not res["soft"]
+        bucket = blocking if hard else advisories
+        bucket.append({"section": check["section"], "kind": check["kind"],
+                       "probe": res["probe"],
+                       "message": _message(res, check["prefix"])})
+        return
+
+    prefix = check["prefix"]
+    if res["status"] != STATUS_MISSING:
+        advisories.append({"section": check["section"], "kind": check["kind"],
+                           "probe": res["probe"], "message": _message(res, prefix)})
+        return
+    message = _message(res, prefix)
+    if res["soft"]:
+        advisories.append({"section": check["section"], "kind": check["kind"],
+                           "probe": res["probe"],
+                           "message": message + "（软判据：不拦，仅提示）"})
+        return
+    owner = res.get("owner")
+    if owner is not None and not res["gui_only"] \
+            and check["order"].get(owner, check["outside_queue"]) < check["index"]:
+        advisories.append({"section": check["section"], "kind": check["kind"],
+                           "probe": res["probe"],
+                           "message": message
+                           + "（本队列更早的板块「{}」应当产它）".format(_title(titles, owner))})
+        return
+    if res["gui_only"]:
+        message = message + (
+            "" if res.get("boundary") else "。已知边界：该项数据层无写者，只有 GUI 流程会产")
+    blocking.append({"section": check["section"], "kind": check["kind"],
+                     "probe": res["probe"],
+                     "message": message + "（fail-closed：拒绝起跑，不假装可自动化）"})
+
+
+def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None,
+                       query_many=None):
     """按 manifest 逐板块预检，一次性汇总所有缺块（不是首个即停）。
 
     返回 (blocking, advisories)，两项都是 `[{section, kind, probe, message}]`：
@@ -855,6 +931,9 @@ def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None):
     「依赖某板块的产物」更可执行），位置不动。
 
     `db` 可为 None：交由 query_rows 自己决定（生产通道 = mup_context_db.DEFAULT_DB_NAME）。
+    `query_many` 是可选批量读通道：给出时先把本次全部探针目标交给
+    `run_probes_batched` 一次执行，再走同一套分类/去重；缺省时逐条调用
+    `run_probe`，行为与加入批量通道前完全一致。
     降级规则有边界，不能被「更早跑」一条通吃：
       · `soft`（断点 D4 那类同名纽带）缺了不拦——它不是接口自己的硬闸门；
       · `gui_only`（数据层真没有写者的缺口）**永不**按「本队列更早的板块应当产它」降级：
@@ -870,60 +949,30 @@ def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None):
     order = {}
     for index, key in enumerate(keys):
         order.setdefault(key, index)
-    sections = (manifest or {}).get("sections") or {}
     blocking, advisories = [], []
 
-    for index, key in enumerate(keys):
-        spec = _section_spec(manifest, key)
-        title = _title(titles, key)
-
-        for dep in [str(item) for item in (spec.get("dependsOn") or [])]:
-            if dep not in sections:
-                blocking.append({"section": key, "kind": "dependsOn", "probe": None,
-                                 "message": "板块「{}」声明未知前置板块「{}」："
-                                            "chain_manifest 需修正".format(title, dep)})
+    checks = _iter_preflight_checks(manifest, keys, site_name, titles, order)
+    if query_many is None:
+        for check in checks:
+            if "probe_name" not in check:
+                blocking.append(check)
                 continue
-            if order.get(dep, len(keys) + 1) < index:
-                continue  # 本队列会更早跑它：既有退出码/报告闸门负责，预检不重复拦
-            dep_output = str(_section_spec(manifest, dep).get("outputProbe") or "none")
-            prefix = "板块「{}」依赖板块「{}」的库对象".format(title, _title(titles, dep))
-            for res in run_probe(query_rows, db, dep_output, site_name):
-                if res["status"] == STATUS_READY:
-                    continue
-                hard = res["status"] == STATUS_MISSING and not res["soft"]
-                bucket = blocking if hard else advisories
-                bucket.append({"section": key, "kind": "dependsOn",
-                               "probe": res["probe"], "message": _message(res, prefix)})
-
-        own_ready = str(spec.get("readyProbe") or "none")
-        for res in run_probe(query_rows, db, own_ready, site_name):
-            if res["status"] == STATUS_READY:
+            for res in run_probe(query_rows, db, check["probe_name"],
+                                 check["site_name"], check["params"]):
+                _consume_preflight_result(
+                    check, res, titles, blocking, advisories)
+    else:
+        planned = list(checks)
+        targets = [(check["probe_name"], check["site_name"], check["params"])
+                   for check in planned if "probe_name" in check]
+        groups = iter(run_probes_batched(query_rows, query_many, db, targets))
+        for check in planned:
+            if "probe_name" not in check:
+                blocking.append(check)
                 continue
-            prefix = "板块「{}」的输入前置".format(title)
-            if res["status"] != STATUS_MISSING:
-                advisories.append({"section": key, "kind": "readyProbe",
-                                   "probe": res["probe"], "message": _message(res, prefix)})
-                continue
-            message = _message(res, prefix)
-            if res["soft"]:
-                advisories.append({"section": key, "kind": "readyProbe",
-                                   "probe": res["probe"],
-                                   "message": message + "（软判据：不拦，仅提示）"})
-                continue
-            owner = res.get("owner")
-            if owner is not None and not res["gui_only"] \
-                    and order.get(owner, len(keys) + 1) < index:
-                advisories.append({"section": key, "kind": "readyProbe",
-                                   "probe": res["probe"],
-                                   "message": message
-                                   + "（本队列更早的板块「{}」应当产它）".format(_title(titles, owner))})
-                continue
-            if res["gui_only"]:
-                message = message + (
-                    "" if res.get("boundary") else "。已知边界：该项数据层无写者，只有 GUI 流程会产")
-            blocking.append({"section": key, "kind": "readyProbe",
-                             "probe": res["probe"],
-                             "message": message + "（fail-closed：拒绝起跑，不假装可自动化）"})
+            for res in next(groups):
+                _consume_preflight_result(
+                    check, res, titles, blocking, advisories)
     return _dedupe_gaps(blocking), _drop_shadowed(_dedupe_gaps(advisories), blocking)
 
 
@@ -1023,7 +1072,9 @@ def run_probes_batched(query_rows, query_many, db, targets):
             for name, site, params in targets]
 
 
-def run_preflight(manifest, keys, db=None, site_name=None, query_rows=None, titles=None):
+def run_preflight(manifest, keys, db=None, site_name=None, query_rows=None, titles=None,
+                  query_many=None):
     """WT_Launcher 用的薄封装：逐板块预检（站点解析失败自然落到 unknown 分支）。"""
     rows = query_rows or default_query_rows
-    return preflight_sections(manifest, keys, db, site_name, rows, titles=titles)
+    return preflight_sections(manifest, keys, db, site_name, rows, titles=titles,
+                              query_many=query_many)

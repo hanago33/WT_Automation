@@ -3505,7 +3505,9 @@ def _reask_blocking_at_real_sites(manifest: dict, chain_keys: list[str], db: str
                                   tables: dict, blocking: list[dict],
                                   advisories: list[dict], reader: Callable,
                                   titles: dict,
-                                  default_site: Optional[str]) -> tuple[list[dict], list[dict]]:
+                                  default_site: Optional[str],
+                                  query_many: Optional[Callable] = None
+                                  ) -> tuple[list[dict], list[dict]]:
     """把「按 default_site 问错了对象」的 blocking 项按行上的真实站点重问一遍。
 
     只在**该板块每一行的站点都是库内既有站点**（不是本工作簿要造的站点）时才重问：
@@ -3550,7 +3552,8 @@ def _reask_blocking_at_real_sites(manifest: dict, chain_keys: list[str], db: str
         for site in per_section[section]:
             if site not in cache:
                 cache[site] = sr.preflight_sections(manifest, chain_keys, db, site,
-                                                    reader, titles=titles)
+                                                    reader, titles=titles,
+                                                    query_many=query_many)
             asked.append(site)
             if any(str(hit.get("section") or "") == section
                    for hit in cache[site][0]):
@@ -6488,8 +6491,11 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     titles = {key: spec.get("title", key) for key, spec in manifest["sections"].items()}
     chain_keys = list(dict.fromkeys(
         section for sheet, section, _ in CHAIN if section and tables[sheet]))
-    blocking, advisories = sr.preflight_sections(manifest, chain_keys, db,
-                                                 default_site, reader, titles=titles)
+    preflight_batch = ({"query_many": sr.default_query_many}
+                       if query_rows is None else {})
+    blocking, advisories = sr.preflight_sections(
+        manifest, chain_keys, db, default_site, reader, titles=titles,
+        **preflight_batch)
     # 链级预检只按 default_site 问了一次。当同一个工作簿既建「本队列要造的站点」、
     # 又引用「库里已经存在的站点」（样例工作簿：新建站 + 综合行克隆 DEMO 的综合5）时，
     # 后者的判据会被问错对象——按新站查既有综合，必然 missing，于是整条链被拦在起跑线。
@@ -6499,7 +6505,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     # 不在这件事上加新抽象。
     blocking, advisories = _reask_blocking_at_real_sites(
         manifest, chain_keys, db, tables, blocking, advisories, reader, titles,
-        default_site)
+        default_site, **preflight_batch)
     blocking, advisories = _downgrade_seed_pcm_blocking(
         tables, blocking, advisories, default_site=default_site, probe_site=default_site)
 
@@ -7238,7 +7244,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 ready_blocking, ready_advisories = [], []
                 for probe_site in (row_sites or [default_site]):
                     blocking_i, advisories_i = sr.preflight_sections(
-                        manifest, [section], db, probe_site, reader, titles=titles)
+                        manifest, [section], db, probe_site, reader, titles=titles,
+                        **(preflight_batch if query_rows is None else {}))
                     blocking_i, advisories_i = _downgrade_seed_pcm_blocking(
                         tables, blocking_i, advisories_i, default_site=default_site, probe_site=probe_site)
                     ready_blocking.extend(blocking_i)
