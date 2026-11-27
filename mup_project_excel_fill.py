@@ -280,8 +280,12 @@ def _snap_corners(nw_x: float, nw_y: float, se_x: float, se_y: float,
     """把绘图跨度按模板步长取整到整数倍（写者要求跨度是 step 的整数倍）。
 
     Quad_Edge*_NbStep 是整数列，写者对「跨度 / 步长」非整数直接 input_invalid 硬拒。
-    这里只做一件事：NW 角点不动，把 SE 角点沿两轴向内缩不到一个步长。解析出的方域是
-    「点集外扩 2500 m」得到的，内缩 ≤ 1 步（100 m）不会把任何点挤出框。
+    这里只做一件事：**以绘图框中心为基准**把两角对称内缩不到一个步长，跨度落到整数倍。
+
+    不能只动一个角（旧实现的 NW 不动、SE 内缩）：那会把框中心整体挪开「缩掉的半个跨度」
+    ——内网实测缩 27.4 m 时中心偏 (−13.8, +13.7) m，正方形只有 19 m 半径余量，结果一角
+    超出站点内圆 R 0.3 m，MUP 高程作业报 `State=WrongMainPointPosition` 并把全部 CFD
+    作业 Cancel（2026-11-27）。对称内缩保持中心 = 站点中心，四角到中心距离只会变小。
     step 缺失/非法时原样返回（不制造第二套默认）。
     """
     if step is None or step <= 0:
@@ -296,11 +300,13 @@ def _snap_corners(nw_x: float, nw_y: float, se_x: float, se_y: float,
         return nw_x, nw_y, se_x, se_y
     if abs(snapped_x - span_x) < 1e-6 and abs(snapped_y - span_y) < 1e-6:
         return nw_x, nw_y, se_x, se_y
+    center_x, center_y = (nw_x + se_x) / 2.0, (nw_y + se_y) / 2.0
     warnings.append(
         "mapping 跨度按步长 {:g}m 取整：东西 {:.1f}→{:.1f}、南北 {:.1f}→{:.1f} m"
-        "（写者要求跨度是步长整数倍；NW 角不动，SE 角内缩）".format(
+        "（写者要求跨度是步长整数倍；以绘图框中心为基准两角对称内缩，中心不动）".format(
             step, span_x, snapped_x, span_y, snapped_y))
-    return nw_x, nw_y, nw_x + snapped_x, nw_y - snapped_y
+    return (center_x - snapped_x / 2.0, center_y + snapped_y / 2.0,
+            center_x + snapped_x / 2.0, center_y - snapped_y / 2.0)
 
 
 def _basename(path: Any) -> str:
@@ -1275,11 +1281,17 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     se_y = _num(summary.get("domain_se_y"))
     if None in (nw_x, nw_y, se_x, se_y):
         errors.append("无法推导绘图范围角点（spatial_domain.square_domain.nw/se 缺失）")
+        mapping_step = None
     else:
+        mapping_step = _num(overrides.get("mapping_step"))
         nw_x, nw_y, se_x, se_y = _snap_corners(
-            nw_x, nw_y, se_x, se_y, _num(overrides.get("mapping_step")), warnings)
+            nw_x, nw_y, se_x, se_y, mapping_step, warnings)
     mapping_row = {"site": site_name, "nw-x": nw_x, "nw-y": nw_y,
                    "se-x": se_x, "se-y": se_y}
+    # 取整用的步长必须同时写进 mapping 行：写者的 --step 缺省是 100，若模板步长不是 100，
+    # 按模板步长取整的跨度未必是 100 的整数倍 → 写者 input_invalid。两者只用一份来源。
+    if mapping_step is not None and mapping_step > 0:
+        mapping_row["step"] = float(mapping_step)
     # 绘图高度 = 想看的图谱高度（美迪问答第12期：例如风机轮毂高度；同范围步长下，
     # 不同高度对网格加密作用相同）。旧版不填 → 写者落到金样默认 125 m，项目轮毂
     # 140 m 时图谱高度就错了（内网 2026-11-27 实测）。

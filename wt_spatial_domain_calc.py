@@ -114,7 +114,8 @@ def calculate_spatial_domain(
 
     :param points: 包含机位点和测风塔的点位列表
     :param buffer_m: 外扩缓冲距离（默认 2500 米）
-    :param round_radius_int: 是否对半径 R 与 Router 取整为整数米（默认 True）
+    :param round_radius_int: 是否把半径 R 与 Router 取整为整数米（默认 True）；
+                             R 向上取整（保证四角在圆内），Router 四舍五入
     :return: 包含完整几何结果的字典
     """
     if not points:
@@ -150,9 +151,14 @@ def calculate_spatial_domain(
     se_y = center_y - half_side
 
     # 3. 计算双圆半径
-    # 正方形外接圆半径 R（即 WT 内圆）
+    # 正方形外接圆半径 R（即 WT 内圆）。
+    # 必须**向上**取整：MUP 的绘图几何前置校验（MTDElementQuad::IsInsideCircle →
+    # Trigonometry::PointInCircle）要求四角全部满足「到站点中心距离 ≤ Sites.Radius」，
+    # 没有容差；四角距离恰为 raw_r。按四舍五入把 R 舍到 raw_r 以下时，四角会超出零点
+    # 几米 → 绘图元素 State=WrongMainPointPosition，高程作业 Failed、下游 CFD 全部
+    # Cancelled（内网 2026-11-27 实测）。向上取整只加不到 1 m，保证内圆真的包住正方形。
     raw_r = (math.sqrt(2.0) / 2.0) * square_side
-    r = float(round(raw_r)) if round_radius_int else raw_r
+    r = float(math.ceil(raw_r)) if round_radius_int else raw_r
 
     # Meteodyn WT 规范外圆半径：Router = 1.2 * √2 * R + 2000m
     raw_r_outer = 1.2 * math.sqrt(2.0) * r + 2000.0

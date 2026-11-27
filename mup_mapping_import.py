@@ -47,8 +47,15 @@ H:\\Rea\\rea-main\\99_synthesis\\mup-form-modules-uipath-codebuddy.md）
     → precondition_missing(exit 7)，与「同名已存在」name_exists(exit 6) 分开（P4）。
   · 站点合理性闸门：绘图框四个角点必须全部落在 `Sites.Radius` 内 —— R 是 GUI
     标定的「正方形外接圆」半径（R=(√2/2)·L），所以这是 MUP 自己的几何不变式，
-    不是自造启发式；Radius 缺失时退回粗粒度中心偏移检查。另有前置门：
-    站点的测风塔/风机元素高度须落在 0-9000 m（复刻 GUI）。
+    不是自造启发式。判据与 MUP 完全一致：`MTDElementQuad::IsInsideCircle` 要求四角
+    到站点中心的距离 **≤** Radius，**没有容差**；我们过去留 1 m 余量，结果内网
+    2026-11-27 一角超 R 0.3 m 被放行，MUP 高程作业 Failed、16 个 CFD 作业 Cancel。
+    Radius 缺失时退回粗粒度中心偏移检查。另有前置门：站点的测风塔/风机元素高度须
+    落在 0-9000 m（复刻 GUI）。
+  · `--on-existing skip`：同名绘图**沿用同一个 Elements 行**（Id/Label 不变），并把
+    Quad_* 几何/高度对齐到本次工作簿；与工作簿完全一致时整步 SKIPPED（不写库）。
+    旧实现只 `return SKIPPED` 不看几何，重跑时库里的错误框会被原样沿用、高程作业
+    反复失败，所以这里必须比对后修正。
 """
 from __future__ import annotations
 
@@ -73,9 +80,9 @@ DEFAULT_CONFIG_NAME = "CaseElementConfiguration"
 DEFAULT_HZ_COORD_TYPE = 1
 ELEMENT_HEIGHT_MIN = 0.0
 ELEMENT_HEIGHT_MAX = 9000.0
-# 站点中心/半径是用户既有数据，四舍五入到米（site_import 会把 R 取整）时
-# 正方形外接圆与角点可能差零点几米；1 m 容差只吸收取整，不放过真错位。
-CORNER_RADIUS_TOLERANCE_M = 1.0
+# MUP 的判据没有容差（Trigonometry::PointInCircle 用 `<=`），这里只留浮点比较噪声。
+# 旧值 1.0 m 曾把内网 2026-11-27 的 0.3 m 越界放行，是那次高程作业 Failed 的直接原因。
+CORNER_RADIUS_EPSILON_M = 1e-6
 
 
 def _sql_float(value: float) -> str:
@@ -247,13 +254,14 @@ class MappingSpec:
             return issues
 
         far = self.max_corner_distance(center_x, center_y)
-        if far > r + CORNER_RADIUS_TOLERANCE_M:
+        if far > r + CORNER_RADIUS_EPSILON_M:
             issues.append(mw.ImportIssue(
                 mw.ImportCode.INPUT,
                 "绘图框超出站点计算域：最远角点距站点中心 %.1f m，而 Sites.Radius=%.1f m"
-                "（R 是绘图正方形的外接圆，四角都必须在圆内），超出 %.1f m。"
-                "两种成因：绘图框中心 (%.1f, %.1f) 与站点中心 (%s, %s) 不在同一点，"
-                "或该站 Radius 是旧值；请对齐两者后重试" % (
+                "（R 是绘图正方形的外接圆，四角都必须在圆内；MUP 的判据没有容差），"
+                "超出 %.1f m。两种成因：绘图框中心 (%.1f, %.1f) 与站点中心 (%s, %s) "
+                "不在同一点（跨度按步长取整时必须围绕中心对称收缩），或该站 Radius 是旧值；"
+                "请重新生成工作簿/对齐两者后重试" % (
                     far, r, far - r, cx, cy, center_x, center_y),
                 {"max_corner_m": far, "radius_m": r, "over_m": far - r,
                  "grid_center": [cx, cy], "site_center": [float(center_x), float(center_y)],
@@ -274,6 +282,11 @@ class MappingPlan:
     origin_x: float
     origin_y: float
     link_configuration: bool
+    # "insert" = 新建一行；"update" = --on-existing skip 沿用同名行并按工作簿修正几何。
+    mode: str = "insert"
+    # update 模式：沿用行的原 Quad_* 值（回滚用）；insert_link 表示本次补挂配置连接行。
+    old_values: dict = field(default_factory=dict)
+    insert_link: bool = False
     notes: list[str] = field(default_factory=list)
     sql: str = ""
     rollback_sql: str = ""
@@ -282,6 +295,7 @@ class MappingPlan:
         return {
             "element_id": self.element_id,
             "label": self.label,
+            "mode": self.mode,
             "site_id": self.site_id,
             "case_id": self.case_id,
             "configuration_id": self.configuration_id,
@@ -327,6 +341,64 @@ def _next_label(db: str, site_id: str, wanted: str) -> str:
     while "Mapping(%d)" % index in used:
         index += 1
     return "Mapping(%d)" % index
+
+
+# 同名绘图回读：Id + 全部 Quad_* + 配置连接行数（回滚旧值 / 是否需要补挂连接）。
+_EXISTING_QUAD_COLUMNS = (
+    "Id, State, Quad_HZCoordType, Quad_Origin_X, Quad_Origin_Y, Quad_Origin_Z,"
+    " Quad_Edge1_X, Quad_Edge1_Y, Quad_Edge1_Z, Quad_Edge1_NbStep, Quad_Edge1_StepLength,"
+    " Quad_Edge2_X, Quad_Edge2_Y, Quad_Edge2_Z, Quad_Edge2_NbStep, Quad_Edge2_StepLength")
+
+
+def _load_existing_quad(db: str, element_id: str) -> tuple:
+    """按 Id 读回同名绘图的实际几何（Label 判等在查重查询里已用 _sql_text 完成）。"""
+    lit = mw._sql_literal
+    rows = mw._query_rows(
+        db,
+        "SELECT " + _EXISTING_QUAD_COLUMNS
+        + ", (SELECT COUNT(*) FROM dbo.Configuration_Element WHERE ElementId="
+        + lit(element_id) + ") FROM dbo.Elements WHERE Id=" + lit(element_id) + ";")
+    if not rows:
+        return None, mw.ImportResult(
+            False, mw.ImportCode.DB_GUARD,
+            "同名绘图元素在查重与读取之间消失了（可能被并发删除），请重跑")
+    row = rows[0]
+    if len(row) < 17:
+        return None, mw.ImportResult(
+            False, mw.ImportCode.DB_GUARD,
+            "同名绘图回读列数不足：期望 17，实得 %d（%r）" % (len(row), row))
+    return row, None
+
+
+def _same_quad(row: list, spec: MappingSpec, nb_x: float, nb_y: float) -> bool:
+    """库内 Quad_* 是否与本次工作簿完全一致（只有一致才允许真正「跳过不写」）。"""
+    def close(value: object, expected: float) -> bool:
+        return abs(float(value) - float(expected)) < 1e-6
+    try:
+        return (int(row[2]) == int(spec.hz_coord_type)
+                and close(row[3], spec.nw_x) and close(row[4], spec.se_y)
+                and close(row[5], float(spec.height))
+                and close(row[6], 1.0) and close(row[7], 0.0) and close(row[8], 0.0)
+                and int(row[9]) == int(round(nb_x)) and close(row[10], float(spec.step))
+                and close(row[11], 0.0) and close(row[12], 1.0) and close(row[13], 0.0)
+                and int(row[14]) == int(round(nb_y)) and close(row[15], float(spec.step)))
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def _quad_snapshot(row: list) -> dict:
+    """回滚用的旧 Quad_* 值（形状不符由调用方转成 db_guard）。"""
+    names = ("state", "hz_coord_type", "origin_x", "origin_y", "origin_z",
+             "edge1_x", "edge1_y", "edge1_z", "edge1_nbstep", "edge1_step",
+             "edge2_x", "edge2_y", "edge2_z", "edge2_nbstep", "edge2_step")
+    out: dict = {}
+    for index, name in enumerate(names, start=1):
+        value = row[index]
+        if name in ("state", "hz_coord_type", "edge1_nbstep", "edge2_nbstep"):
+            out[name] = int(value)
+        else:
+            out[name] = float(value)
+    return out
 
 
 def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True,
@@ -378,14 +450,32 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True,
             False, mw.ImportCode.PRECONDITION,
             "站点没有高度落在 0-9000 m 的测风塔/风机元素，GUI 同样拒绝新增绘图；"
             "先写元素（mup_turbine_import.py 等）再来")
+    # G-1：非整数跨度已在 spec.validate() 计划期硬拒，这里拿到的必然是整倍数。
+    nb_x, nb_y = spec.nb_steps()
+
+    existing_row = None
     if dup:
-        if on_existing == "skip":
+        if on_existing != "skip":
+            return mw.ImportResult(False, mw.ImportCode.CONFLICT,
+                                   "同名绘图元素已存在: " + spec.label + "（留空 Label 可自动编号）")
+        # skip 不能只看名字：旧实现直接 SKIPPED，于是库里上一次写坏的几何被原样沿用，
+        # 重跑多少次高程作业都一样失败（内网 2026-11-27）。先读回实际 Quad_* 再决定：
+        # 与工作簿完全一致 → 真跳过；不一致 → 沿用同一行、按工作簿修正（旧值进回滚脚本）。
+        if len(dup) > 1:
+            return mw.ImportResult(
+                False, mw.ImportCode.DB_GUARD,
+                "同名绘图行不唯一（{} 行），无法确定沿用哪一条: {}".format(len(dup), spec.label))
+        existing_row, err = _load_existing_quad(db, str(dup[0][0]))
+        if err:
+            return err
+        if _same_quad(existing_row, spec, nb_x, nb_y):
             return mw.ImportResult(
                 True, mw.ImportCode.SKIPPED,
-                "同名绘图元素已存在，按 --on-existing skip 沿用（不改旧几何）: " + spec.label,
+                "同名绘图元素已存在且几何/高度与工作簿一致，按 --on-existing skip 沿用: "
+                + spec.label,
                 data={"skipped": True, "label": spec.label})
-        return mw.ImportResult(False, mw.ImportCode.CONFLICT,
-                               "同名绘图元素已存在: " + spec.label + "（留空 Label 可自动编号）")
+        notes.append("同名绘图几何/高度与工作簿不同：沿用该 Elements 行并按工作簿更新参数"
+                     "（不新建；旧值写入 rollback.sql）")
     # 2026-11-16：配置不存在**不再静默降级**成「只写 Elements 行」。挂不上配置的绘图在
     # GUI 里就是「没有配置的元素」，比一次失败的调用更难发现；而且同一件事在
     # mup_element_import._resolve_config 那边是 fail-closed 的，两条路径口径必须一致。
@@ -400,8 +490,27 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True,
                 conf_err.message + "；如确实只写元素行、不挂配置，请显式加 --no-link",
                 issues=conf_err.issues)
 
-    # G-1：非整数跨度已在 spec.validate() 计划期硬拒，这里拿到的必然是整倍数。
-    nb_x, nb_y = spec.nb_steps()
+    if existing_row is not None:
+        try:
+            old = _quad_snapshot(existing_row)
+            link_count = int(existing_row[16] or 0)
+        except (TypeError, ValueError, IndexError) as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   "同名绘图回读值无法解析: %s" % exc)
+        plan = MappingPlan(
+            spec=spec, element_id=str(existing_row[0]), site_id=site["id"],
+            case_id=case_rows[0][0], configuration_id=configuration_id,
+            label=spec.label, nb_step_x=int(round(nb_x)), nb_step_y=int(round(nb_y)),
+            origin_x=spec.nw_x, origin_y=spec.se_y,
+            link_configuration=bool(link_configuration), mode="update",
+            old_values=old, insert_link=bool(link_configuration and link_count == 0),
+            notes=notes)
+        plan.sql = _update_sql(plan)
+        plan.rollback_sql = _rollback_update_sql(plan)
+        return mw.ImportResult(
+            True, mw.ImportCode.OK,
+            "同名绘图已沿用并按工作簿更新几何/高度（未新建）: " + spec.label,
+            data={"plan": plan.to_dict(), "plan_obj": plan, "updated": True})
 
     plan = MappingPlan(
         spec=spec, element_id=str(uuid.uuid4()), site_id=site["id"], case_id=case_rows[0][0],
@@ -447,6 +556,64 @@ def _rollback_sql(plan: MappingPlan) -> str:
             + chr(10)
             + "DELETE FROM dbo.Elements WHERE Id=" + lit(plan.element_id) + ";" + chr(10)
             + "COMMIT;" + chr(10))
+
+
+def _update_sql(plan: MappingPlan) -> str:
+    """沿用同名 Elements 行、按工作簿改写 Quad_*（不新建）。
+
+    与 INSERT 写同一组列，唯一的区别是 WHERE Id=：Id/Label/Parent_Id/Discriminator 不动，
+    配置连接行只在原来一条都没有时补一条（已有连接（无论挂哪个配置）不去动）。
+    """
+    lit = mw._sql_literal
+    stmts = [
+        "UPDATE dbo.Elements SET State=0,"
+        "Quad_HZCoordType=" + str(int(plan.spec.hz_coord_type)) + ","
+        "Quad_Origin_X=" + _sql_float(plan.origin_x) + ","
+        "Quad_Origin_Y=" + _sql_float(plan.origin_y) + ","
+        "Quad_Origin_Z=" + _sql_float(plan.spec.height) + ","
+        "Quad_Edge1_X=1,Quad_Edge1_Y=0,Quad_Edge1_Z=0,"
+        "Quad_Edge1_NbStep=" + str(plan.nb_step_x) + ","
+        "Quad_Edge1_StepLength=" + _sql_float(plan.spec.step) + ","
+        "Quad_Edge2_X=0,Quad_Edge2_Y=1,Quad_Edge2_Z=0,"
+        "Quad_Edge2_NbStep=" + str(plan.nb_step_y) + ","
+        "Quad_Edge2_StepLength=" + _sql_float(plan.spec.step)
+        + " WHERE Id=" + lit(plan.element_id) + ";"
+    ]
+    if plan.insert_link:
+        stmts.append("INSERT INTO dbo.Configuration_Element (ConfigurationId,ElementId) VALUES ("
+                     + lit(plan.configuration_id) + "," + lit(plan.element_id) + ");")
+    return ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;" + chr(10)
+            + chr(10).join(stmts) + chr(10) + "COMMIT;" + chr(10))
+
+
+def _rollback_update_sql(plan: MappingPlan) -> str:
+    """回滚：把 Quad_* 还原成读回的旧值；本次补挂的连接行只删自己那条。"""
+    lit = mw._sql_literal
+    old = plan.old_values
+    stmts = []
+    if plan.insert_link:
+        stmts.append("DELETE FROM dbo.Configuration_Element WHERE ElementId="
+                     + lit(plan.element_id) + " AND ConfigurationId="
+                     + lit(plan.configuration_id) + ";")
+    stmts.append(
+        "UPDATE dbo.Elements SET State=" + str(int(old["state"])) + ","
+        "Quad_HZCoordType=" + str(int(old["hz_coord_type"])) + ","
+        "Quad_Origin_X=" + _sql_float(old["origin_x"]) + ","
+        "Quad_Origin_Y=" + _sql_float(old["origin_y"]) + ","
+        "Quad_Origin_Z=" + _sql_float(old["origin_z"]) + ","
+        "Quad_Edge1_X=" + _sql_float(old["edge1_x"]) + ","
+        "Quad_Edge1_Y=" + _sql_float(old["edge1_y"]) + ","
+        "Quad_Edge1_Z=" + _sql_float(old["edge1_z"]) + ","
+        "Quad_Edge1_NbStep=" + str(int(old["edge1_nbstep"])) + ","
+        "Quad_Edge1_StepLength=" + _sql_float(old["edge1_step"]) + ","
+        "Quad_Edge2_X=" + _sql_float(old["edge2_x"]) + ","
+        "Quad_Edge2_Y=" + _sql_float(old["edge2_y"]) + ","
+        "Quad_Edge2_Z=" + _sql_float(old["edge2_z"]) + ","
+        "Quad_Edge2_NbStep=" + str(int(old["edge2_nbstep"])) + ","
+        "Quad_Edge2_StepLength=" + _sql_float(old["edge2_step"])
+        + " WHERE Id=" + lit(plan.element_id) + ";")
+    return ("SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;" + chr(10)
+            + chr(10).join(stmts) + chr(10) + "COMMIT;" + chr(10))
 
 
 def _verify(db: str, plan: MappingPlan) -> mw.ImportResult:
@@ -512,7 +679,10 @@ def _check_row(plan: MappingPlan, r: list) -> mw.ImportResult:
         "edge2_axis": abs(num(11)) < 1e-9 and abs(num(12) - 1.0) < 1e-9,
         "edge2_nbstep": integer(13) == plan.nb_step_y,
         "edge2_step": abs(num(14) - float(spec.step)) < 1e-6,
-        "config_link": integer(15) == (1 if plan.link_configuration else 0),
+        # insert 路径恰好 1 条（no-link 必须 0 条）；update 沿用行可能本来就挂着别的
+        # 配置，只要求「挂上了」，不去改变既有连接关系。
+        "config_link": ((integer(15) >= 1) if plan.link_configuration
+                        else (integer(15) == 0 or plan.mode == "update")),
     }
     # 角点反算：Origin + Edge1/Edge2 必须还原用户给定的西北/东南角
     checks["corner_east_edge"] = abs(num(4) + num(10) * integer(9) - spec.se_x) < 1e-6
@@ -621,7 +791,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir")
     p.add_argument("--on-existing", dest="on_existing", default="fail",
                    choices=("fail", "skip"),
-                   help="同名绘图元素已存在时：fail=拒绝（缺省）/ skip=沿用，不改旧几何")
+                   help="同名绘图元素已存在时：fail=拒绝（缺省）/ skip=沿用同一行；"
+                        "几何/高度与工作簿一致则整步跳过，不一致则按工作簿原地修正"
+                        "（旧值进 rollback.sql）")
     p.add_argument("--json", action="store_true")
     return p
 

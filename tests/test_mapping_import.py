@@ -56,6 +56,14 @@ def rows_for(sql: str) -> list:
         return [[CONF_ID]]
     if "Point_HZ BETWEEN" in sql:
         return [["5"]]
+    if "Quad_Origin_X" in sql and "FROM dbo.Elements" in sql:
+        # 同名绘图回读（--on-existing skip 用）：默认返回与 make_spec()/GOLDEN 完全一致的行
+        # → 几何一致，整步 SKIPPED。形状：Id,State,hz,oX,oY,oZ,e1x,e1y,e1z,e1n,e1s,
+        # e2x,e2y,e2z,e2n,e2s,配置连接行数。
+        return [[SITE_ID + "-map", "0", "1",
+                 "43538274.0", "5130516.0", "125.0",
+                 "1", "0", "0", "317", "100.0",
+                 "0", "1", "0", "296", "100.0", "1"]]
     if "FROM dbo.Elements" in sql and "Label" in sql:
         return [["Mapping(1)"]]
     return []
@@ -208,14 +216,41 @@ class TestGates(unittest.TestCase):
                          se_x=38567418.0, se_y=3161959.0, height=80.0)
         self.assertLessEqual(spec.max_corner_distance(38560818.0, 3164215.0), 8000.0)
 
-    def test_radius_rounding_within_one_metre_tolerated(self):
-        """site_import 把 R 取整到米，四角可能差零点几米 —— 1 m 容差不拦。"""
-        # test 站 R 取整 22185（真值 22185.537），角点 21685.5 仍在内
-        issues = make_spec().sanity_issues(43554124.0, 5145316.0, 22185.0)
-        self.assertEqual(issues, [])
-        # 半径正好卡在角点距离上（21685.54）也放行
-        issues = make_spec().sanity_issues(43554124.0, 5145316.0, 21685.5)
-        self.assertEqual(issues, [])
+    def test_corner_radius_gate_matches_mup_without_tolerance(self):
+        """闸门判据与 MUP 同口径：角点距离 ≤ R 通过，超出哪怕 4 cm 也拒绝。
+
+        MUP 的 `MTDElementQuad::IsInsideCircle` → `Trigonometry::PointInCircle` 是无容差的
+        `distance <= Radius`；我们过去留 1 m 余量，内网 2026-11-27 一角超 R 0.3 m 被放行，
+        高程作业 Failed、16 个 CFD 作业 Cancel。这里钉死「不再放行」。
+        """
+        spec = make_spec()
+        far = spec.max_corner_distance(43554124.0, 5145316.0)
+        # 距离正好相等：MUP 判据含边界，放行
+        self.assertEqual(spec.sanity_issues(43554124.0, 5145316.0, far), [])
+        # 只差 4 cm 也必须拒绝（旧 1 m 容差会放过）
+        issues = spec.sanity_issues(43554124.0, 5145316.0, far - 0.04)
+        self.assertTrue(issues, "R 小于角点距离时必须拒绝")
+        self.assertIn("超出站点计算域", issues[0].message)
+        self.assertIn("没有容差", issues[0].message)
+
+    def test_intranet_20261127_asymmetric_snap_rejected_centered_pass(self):
+        """内网实测回归：旧「NW 不动、SE 内缩」制造 −13.8/+13.7 m 中心偏移 → 一角超 R。
+
+        站点中心 (40533190.77, 4971257.925)、R=7373；跨度 5427.5→5400（对称收缩后
+        NW=(40527990.77, 4976457.925)、SE=(40538390.77, 4966057.925)，最远角 7353.9）。
+        """
+        center = (40533190.77, 4971257.925)
+        old = make_spec(nw_x=40527977.0, nw_y=4976471.6,
+                        se_x=40538377.0, se_y=4966071.6, height=125.0)
+        self.assertAlmostEqual(old.max_corner_distance(*center), 7373.32, delta=0.05)
+        issues = old.sanity_issues(center[0], center[1], 7373.0)
+        self.assertTrue(issues, "旧的不对称取整框必须被闸门拦下")
+        self.assertAlmostEqual(issues[0].detail["over_m"], 0.32, delta=0.05)
+
+        new = make_spec(nw_x=40527990.77, nw_y=4976457.925,
+                        se_x=40538390.77, se_y=4966057.925, height=140.0)
+        self.assertLessEqual(new.max_corner_distance(*center), 7373.0 - 15.0)
+        self.assertEqual(new.sanity_issues(center[0], center[1], 7373.0), [])
 
     def test_zero_radius_falls_back_to_coarse_offset_gate(self):
         """Radius 缺失时不能静默放行：粗粒度中心偏移仍然生效。"""
@@ -274,12 +309,72 @@ class TestGates(unittest.TestCase):
         self.assertEqual(res.code, mw.ImportCode.CONFLICT)
 
     def test_on_existing_skip_reuses_duplicate_label(self):
-        """--on-existing skip：同名绘图已存在时沿用（不新建），重跑不整链停摆。"""
+        """--on-existing skip + 几何与工作簿一致：整步 SKIPPED（不新建、不写库）。"""
         _, res = build(make_spec(label="Mapping(1)"), on_existing="skip")
         self.assertTrue(res.ok, res.message)
         self.assertEqual(res.code, mw.ImportCode.SKIPPED)
         self.assertTrue(res.data["skipped"])
         self.assertNotIn("plan_obj", res.data)
+
+    def test_on_existing_skip_updates_stale_geometry_in_place(self):
+        """同名但几何/高度不同（上次写坏的框）：沿用同一 Elements 行、原地改 Quad_*。
+
+        内网 2026-11-27：旧框中心偏 (−13.8,+13.7) m，一角超 R → 高程 Failed；只报 SKIPPED
+        会把坏框原样留下，重跑永远失败。这里断言 UPDATE（不是 INSERT/DELETE）且回滚脚本
+        能还原旧值。
+        """
+        stale = ["SITE-MAP", "2", "1",
+                 "43538274.0", "5130486.0", "125.0",   # origin 偏 30 m，State 带 2（越界）
+                 "1", "0", "0", "317", "100.0",
+                 "0", "1", "0", "296", "100.0", "1"]
+
+        def fake(db, sql):
+            if "Quad_Origin_X" in sql and "FROM dbo.Elements" in sql:
+                return [stale]
+            return rows_for(sql)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = mp.build_plan(make_spec(label="Mapping(1)"), "MUPLocalDb_mapcfd_verify",
+                                on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, mw.ImportCode.OK)
+        self.assertTrue(res.data.get("updated"))
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.mode, "update")
+        self.assertEqual(plan.element_id, "SITE-MAP")
+        self.assertIn("UPDATE dbo.Elements SET", plan.sql)
+        self.assertNotIn("INSERT INTO dbo.Elements", plan.sql)
+        self.assertIn("Quad_Origin_Y=5130516.0", plan.sql)
+        self.assertIn("State=0", plan.sql)
+        # 旧值进回滚脚本（State=2 + 旧 Origin）
+        self.assertIn("State=2", plan.rollback_sql)
+        self.assertIn("Quad_Origin_Y=5130486.0", plan.rollback_sql)
+        self.assertNotIn("DELETE FROM dbo.Elements", plan.rollback_sql)
+        # 既有连接行（count=1）不动：不补挂、也不在回滚里删
+        self.assertFalse(plan.insert_link)
+        self.assertNotIn("dbo.Configuration_Element", plan.sql)
+        self.assertNotIn("dbo.Configuration_Element", plan.rollback_sql)
+
+    def test_on_existing_skip_update_adds_missing_config_link(self):
+        """沿用行的配置连接为 0 时补一条，回滚只删本次补的那条。"""
+        stale = ["SITE-MAP", "0", "1",
+                 "43538275.0", "5130516.0", "125.0",
+                 "1", "0", "0", "317", "100.0",
+                 "0", "1", "0", "296", "100.0", "0"]
+
+        def fake(db, sql):
+            if "Quad_Origin_X" in sql and "FROM dbo.Elements" in sql:
+                return [stale]
+            return rows_for(sql)
+
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            res = mp.build_plan(make_spec(label="Mapping(1)"), "MUPLocalDb_mapcfd_verify",
+                                on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertTrue(plan.insert_link)
+        self.assertIn("INSERT INTO dbo.Configuration_Element", plan.sql)
+        self.assertIn("DELETE FROM dbo.Configuration_Element", plan.rollback_sql)
 
     def test_missing_configuration_fails_closed(self):
         """E-P0（2026-11-16）：配置不存在不再静默降级成「只写 Elements 行」。

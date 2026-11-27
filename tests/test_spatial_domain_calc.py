@@ -62,8 +62,15 @@ def test_spatial_point_and_extremes():
     assert sq["se_corner"]["y"] == 997500.0
 
     cir = res["circles"]
-    expected_r = round((math.sqrt(2.0) / 2.0) * 13000.0)  # ~ 9192.388 -> 9192
+    raw_r = (math.sqrt(2.0) / 2.0) * 13000.0  # ~ 9192.388
+    # R 必须向上取整：MUP 要求四角到站点中心距离 ≤ Sites.Radius（无容差），
+    # 四舍五入会把 R 舍到角点距离以下，绘图元素被判 WrongMainPointPosition。
+    expected_r = math.ceil(raw_r)            # 9193
     assert cir["inner_radius_R"] == expected_r
+    # 几何不变式：正方形四角都在内圆里（含边界）
+    for corner in (sq["nw_corner"], sq["se_corner"]):
+        dist = math.hypot(corner["x"] - sq["center_x"], corner["y"] - sq["center_y"])
+        assert dist <= cir["inner_radius_R"] + 1e-9, (dist, cir["inner_radius_R"])
     expected_outer = round(1.2 * math.sqrt(2.0) * expected_r + 2000.0)
     assert cir["outer_radius_Router"] == expected_outer
 

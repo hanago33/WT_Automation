@@ -493,16 +493,52 @@ class TestBuildRowsMapping(unittest.TestCase):
                         domain_se_x="250", domain_se_y="750")
 
     def test_mapping_snaps_span_to_step(self):
-        """跨度不是步长整数倍时，NW 角不动、SE 角内缩不到一步（写者 input_invalid 的硬约束）。"""
+        """跨度不是步长整数倍时，两角围绕中心对称内缩（写者要求跨度是步长整数倍）。
+
+        旧实现「NW 不动」会把框中心整体挪开，内网 2026-11-27 因此一角超出站点内圆 R，
+        MUP 高程作业 Failed 并 Cancel 全部 CFD。中心必须保持不动。
+        """
         rows, warnings, _missing, errors = fill.build_rows(
             self._square(), SYNTH_POINTS, {"mapping_step": 100})
         self.assertEqual(errors, [])
         row = rows["mapping"][0]
-        self.assertAlmostEqual(row["nw-x"], 0.0)
-        self.assertAlmostEqual(row["nw-y"], 1000.0)
-        self.assertAlmostEqual(row["se-x"], 200.0)
-        self.assertAlmostEqual(row["se-y"], 800.0)
+        # 原框中心 (125, 875)，跨度 250×250 → 200×200，中心不变
+        self.assertAlmostEqual(row["nw-x"], 25.0)
+        self.assertAlmostEqual(row["nw-y"], 975.0)
+        self.assertAlmostEqual(row["se-x"], 225.0)
+        self.assertAlmostEqual(row["se-y"], 775.0)
+        self.assertAlmostEqual((row["nw-x"] + row["se-x"]) / 2.0, 125.0)
+        self.assertAlmostEqual((row["nw-y"] + row["se-y"]) / 2.0, 875.0)
+        self.assertEqual(row["se-x"] - row["nw-x"], 200.0)
+        self.assertEqual(row["nw-y"] - row["se-y"], 200.0)
         self.assertTrue(any("取整" in text for text in warnings))
+
+    def test_mapping_snap_keeps_intranet_box_inside_site_circle(self):
+        """内网 2026-11-27 数字回归：跨度 5427.5→5400 后四角仍在内圆 R=7373 内。
+
+        站点中心 (40533190.77, 4971257.925)，外扩 2500 m 后边长 10427.5；
+        step=100 取整到 10400。对称内缩时最远角 = 7353.9 m（余量 19.1 m）；
+        旧做法把中心挪 (−13.8,+13.7) m → 7373.3 m，超 R 0.3 m（MUP 无容差直接判无效）。
+        """
+        import math
+        center_x, center_y = 40533190.77, 4971257.925
+        half = 10427.5 / 2.0
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(terrain_selection="crs_4528", terrain_epsg="4528",
+                     domain_nw_x=str(center_x - half), domain_nw_y=str(center_y + half),
+                     domain_se_x=str(center_x + half), domain_se_y=str(center_y - half),
+                     domain_center_x=str(center_x), domain_center_y=str(center_y),
+                     domain_radius_r="7373"),
+            SYNTH_POINTS, {"mapping_step": 100})
+        self.assertEqual(errors, [])
+        row = rows["mapping"][0]
+        self.assertAlmostEqual((row["nw-x"] + row["se-x"]) / 2.0, center_x)
+        self.assertAlmostEqual((row["nw-y"] + row["se-y"]) / 2.0, center_y)
+        self.assertEqual(row["se-x"] - row["nw-x"], 10400.0)
+        far = max(math.hypot(x - center_x, y - center_y)
+                  for x in (row["nw-x"], row["se-x"])
+                  for y in (row["nw-y"], row["se-y"]))
+        self.assertLessEqual(far, 7373.0 - 15.0, far)
 
     def test_mapping_untouched_without_step(self):
         rows, _warnings, _missing, errors = fill.build_rows(self._square(), SYNTH_POINTS)
