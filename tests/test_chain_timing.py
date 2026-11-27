@@ -158,13 +158,17 @@ class TestChainTiming(unittest.TestCase):
                 self.assertFalse(k.startswith("_started"))
 
     def test_real_monotonic_timing_with_sleep(self):
-        """假 runner 睡眠 0.02s 时，step 与 call 的 duration_ms >= 15，证明非恒 0。"""
+        """假 runner 睡眠 0.05s 时，step 与 call 的 duration_ms >= 15，证明非恒 0。
+
+        Windows 的 sleep 分辨率为 ~15.6ms：0.02s 实测会落成 14–15ms，距 15ms 阈值
+        太近（本机已复现 14ms 失败）。用 0.05s 留出真实余量，阈值仍按规格取 15。
+        """
         path = _write_book({"project": [SAMPLE_PROJECT]})
         out_dir = Path(tempfile.mkdtemp())
         report = eb.run_chain(
             path, "MUPLocalDb_x_verify", apply=False,
             out_dir=out_dir, query_rows=_fake_rows(1),
-            runner=_runner(sleep_sec=0.02))
+            runner=_runner(sleep_sec=0.05))
 
         self.assertTrue(report["ok"], report.get("stopped"))
         self.assertGreaterEqual(report["duration_ms"], 15)

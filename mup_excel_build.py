@@ -99,6 +99,8 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
 from __future__ import annotations
 
 import argparse
+import importlib
+import io
 import json
 import math
 import os
@@ -107,7 +109,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3098,17 +3102,213 @@ def _stderr_summary(stderr_text: str, limit: int = 400) -> str:
     return lines[-1][-limit:]
 
 
+# 进程内调度（W1-3）：同一 Python 进程按步调用接口模块的 main(argv)，省掉每步一次
+# 解释器启动 + 模块导入。本机实测每个接口脚本冷启动约 0.31–0.34s（13 步 ≈ 4.2s），
+# 且 mup_excel_build 启动时已 import 了 8/11 个接口模块，进程内调用直接复用。
+# 调度方式由环境变量选择：
+#   · "inprocess"（缺省）：进程内执行；CLI/子进程通道保留为兜底（MUP_CHAIN_DISPATCH=subprocess）。
+#   · "subprocess"：旧行为（每步一个 python 子进程，硬超时 1800s），排障/隔离用。
+# 取舍（必须如实记录）：进程内没有 1800s 的硬 kill——接口自身的 SQL 120/600s、
+# PowerShell 300s 等超时仍在，但纯 Python 死循环只能由用户关闭程序。需要这条硬边界
+# 时设 MUP_CHAIN_DISPATCH=subprocess。进程内还失去子进程级的内存/崩溃隔离：terrain
+# 等大文件解析的 OOM 会直接终止调用进程。
+CHAIN_DISPATCH_ENV = "MUP_CHAIN_DISPATCH"
+CHAIN_DISPATCH_INPROCESS = "inprocess"
+CHAIN_DISPATCH_SUBPROCESS = "subprocess"
+CHAIN_DISPATCH_CHOICES = (CHAIN_DISPATCH_INPROCESS, CHAIN_DISPATCH_SUBPROCESS)
+
+# 进程内只允许调用全链映射表里声明过的接口模块（不根据调用参数 import 任意模块）。
+_INPROCESS_INTERFACE_MODULES = frozenset(
+    Path(name).stem for name in INTERFACE_SCRIPTS.values())
+
+# 接口模块 import 后长期驻留（缓存、子进程句柄）。os.environ 与 sys.stdout 都是
+# 进程级状态：同一时刻只允许一个接口在进程内执行，兜住「同一进程并发跑两条链」的误用。
+_INPROCESS_INTERFACE_LOCK = threading.RLock()
+
+
+def _chain_dispatch_mode() -> str:
+    """读取 MUP_CHAIN_DISPATCH：空白视为未设置；其他非法值 fail-closed 报错。"""
+    raw = os.environ.get(CHAIN_DISPATCH_ENV)
+    if raw is None or str(raw).strip() == "":
+        return CHAIN_DISPATCH_INPROCESS
+    value = str(raw).strip().lower()
+    if value not in CHAIN_DISPATCH_CHOICES:
+        raise ValueError("{} 只能是 {}（收到 {!r}）".format(
+            CHAIN_DISPATCH_ENV, " / ".join(CHAIN_DISPATCH_CHOICES), raw))
+    return value
+
+
+class _ThreadCaptureStream(io.TextIOBase):
+    """进程内接口的输出捕获：只收发起调用的线程，其他线程照常写原流。
+
+    contextlib.redirect_stdout 是进程级的。GUI 里还有轮询/UI 线程会 print；把全局
+    sys.stdout 直接换成 StringIO 会把它们的输出一起吞掉，甚至混进接口的 --json 出口
+    导致解析失败。这里按线程 id 分流：执行接口的线程写 sink，其余线程透传。
+    """
+
+    def __init__(self, sink: io.StringIO, passthrough):
+        self._sink = sink
+        self._passthrough = passthrough
+        self._owner_thread = threading.get_ident()
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+    @property
+    def errors(self):
+        return "replace"
+
+    def writable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return False
+
+    def write(self, text):
+        if threading.get_ident() == self._owner_thread:
+            return self._sink.write(text)
+        if self._passthrough is None:
+            return len(text)
+        return self._passthrough.write(text)
+
+    def flush(self):
+        if self._passthrough is not None:
+            try:
+                self._passthrough.flush()
+            except Exception:  # noqa: BLE001 — 透传流已关闭时不得打断接口
+                pass
+
+
+def _interface_payload(exit_code: int, stdout: str, stderr_text: str) -> dict:
+    """把接口的 --json 出口折成调用结果（父子进程两条通道共用同一份解析）。
+
+    stdout 里可能有 JSON 之前的告警行；先整体解析，失败再截取首尾花括号之间的对象。
+    """
+    parsed: dict[str, Any] = {}
+    try:
+        parsed = json.loads(stdout)
+    except ValueError:
+        start, end = stdout.find("{"), stdout.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(stdout[start:end + 1])
+            except ValueError:
+                parsed = {}
+    ok = bool(parsed.get("ok")) and exit_code == 0
+    message = parsed.get("message") or stdout.strip()[-400:]
+    if not str(message or "").strip() and exit_code != 0:
+        # 裸崩：没有 JSON 出口时至少把 stderr 最后一行带出来，否则 manifest 里
+        # 只剩「接口退出码 1：」，用户无法自诊断（2026-11-25 内网 terrain 实测）。
+        message = _stderr_summary(stderr_text)
+    return {"exit_code": exit_code, "ok": ok,
+            "message": message,
+            "code": parsed.get("code", ""),
+            "issues": parsed.get("issues") or [],
+            "data": parsed.get("data") or {},
+            "stderr": stderr_text[-2000:]}
+
+
+def _invoke_interface_main(module, argv: list[str],
+                           extra_env: Optional[dict[str, str]] = None,
+                           prog: str = "") -> tuple[int, str, str]:
+    """同进程调用 module.main(argv)，返回 (exit_code, stdout, stderr)。
+
+    · stdout/stderr 只捕获本线程（_ThreadCaptureStream），并发线程的输出透传；
+    · extra_env 只在本调用期间生效，退出时逐键还原（含原本不存在的键）；
+    · sys.argv[0] 临时指向接口脚本：argparse 的 prog/usage 报文与子进程通道同形
+      （否则会写成启动器的名字），其余 argv 由 main(argv) 显式接收；
+    · SystemExit 按 argparse/CLI 语义折成退出码；普通异常折成 exit_code=1 +
+      traceback 进 stderr（与子进程裸崩同口径，报告才不会只剩一句「退出码 1」）；
+    · KeyboardInterrupt 不吞：还原环境后继续抛，由 run_chain 的中断收口处理。
+    """
+    stdout_buffer = io.StringIO()
+    stderr_buffer = io.StringIO()
+    saved_env = {str(key): os.environ.get(str(key)) for key in (extra_env or {})}
+    saved_stdout, saved_stderr = sys.stdout, sys.stderr
+    saved_argv = sys.argv
+    code: Any = 0
+    try:
+        for key, value in (extra_env or {}).items():
+            os.environ[str(key)] = str(value)
+        sys.argv = [prog or str(BASE_DIR / "mup_excel_build.py"), *argv]
+        sys.stdout = _ThreadCaptureStream(stdout_buffer, saved_stdout)
+        sys.stderr = _ThreadCaptureStream(stderr_buffer, saved_stderr)
+        try:
+            code = module.main(list(argv))
+        except SystemExit as exc:
+            raw = exc.code
+            if raw is None:
+                code = 0
+            elif isinstance(raw, int):
+                code = int(raw)
+            else:
+                code = 1
+                stderr_buffer.write(str(raw) + "\n")
+        except Exception:  # noqa: BLE001 — 接口崩溃折成失败回执，不打断队列收口
+            code = 1
+            stderr_buffer.write(traceback.format_exc())
+    finally:
+        sys.stdout, sys.stderr = saved_stdout, saved_stderr
+        sys.argv = saved_argv
+        for key, old in saved_env.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+    if code is None:
+        code = 0
+    elif not isinstance(code, int):
+        stderr_buffer.write("接口 main 返回了非整数退出码 {!r}\n".format(code))
+        code = 1
+    return int(code), stdout_buffer.getvalue(), stderr_buffer.getvalue()
+
+
+def _run_interface_inprocess(script: str, argv: list[str], work_dir: Path,
+                             extra_env: Optional[dict[str, str]] = None) -> dict:
+    """进程内通道：import 全链映射表里的接口模块并调用 main(argv)。"""
+    module_name = Path(script).stem
+    if module_name not in _INPROCESS_INTERFACE_MODULES:
+        return {"exit_code": 1, "ok": False,
+                "message": "接口 {} 不在进程内调度白名单（INTERFACE_SCRIPTS）".format(
+                    module_name),
+                "code": "", "issues": [], "data": {}, "stderr": ""}
+    work_dir.mkdir(parents=True, exist_ok=True)
+    with _INPROCESS_INTERFACE_LOCK:
+        base_dir = str(BASE_DIR)
+        if base_dir not in sys.path:
+            sys.path.insert(0, base_dir)
+        try:
+            module = importlib.import_module(module_name)
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
+            return {"exit_code": 1, "ok": False,
+                    "message": "接口模块导入失败（进程内调度）: {}: {}".format(
+                        type(exc).__name__, exc),
+                    "code": "", "issues": [], "data": {}, "stderr": ""}
+        exit_code, stdout, stderr_text = _invoke_interface_main(
+            module, argv, extra_env, prog=script)
+    return _interface_payload(exit_code, stdout, stderr_text)
+
+
 def _run_interface(script: str, argv: list[str], work_dir: Path,
                    runner: Optional[Callable] = None,
-                   extra_env: Optional[dict[str, str]] = None) -> dict:
+                   extra_env: Optional[dict[str, str]] = None,
+                   dispatch: str = CHAIN_DISPATCH_SUBPROCESS) -> dict:
     """调一个接口 CLI（--json 出口），返回 {exit_code, ok, message, issues, stderr}。
 
-    runner 可注入（测试用）；生产实现 = subprocess + sys.executable，cwd 固定脚本
-    目录（接口模块按同目录 import 兄弟模块）。
+    runner 可注入（测试用）；dispatch 决定生产通道：
+      · subprocess（缺省，直接调用方的既有契约）：subprocess + sys.executable，
+        cwd 固定脚本目录（接口模块按同目录 import 兄弟模块），硬超时 1800s；
+      · inprocess：同进程调用接口模块的 main(argv)（run_chain 缺省走这条）。
     """
+    if dispatch not in CHAIN_DISPATCH_CHOICES:
+        raise ValueError("未知接口调度方式 {!r}（可选 {}）".format(
+            dispatch, " / ".join(CHAIN_DISPATCH_CHOICES)))
     command = [sys.executable, str(BASE_DIR / script), *argv]
     if runner is not None:
         return runner(script, command, work_dir)
+    if dispatch == CHAIN_DISPATCH_INPROCESS:
+        return _run_interface_inprocess(script, argv, work_dir, extra_env)
     work_dir.mkdir(parents=True, exist_ok=True)
     # 子进程必须按 UTF-8 输出：接口的 --json 出口含中文（失败原因、站点名），而
     # Windows 控制台默认码页是 GBK。下面按 UTF-8 解码，两侧口径必须一致。
@@ -3124,28 +3324,7 @@ def _run_interface(script: str, argv: list[str], work_dir: Path,
         env=child_env, creationflags=_no_window_flag())
     stdout = completed.stdout.decode("utf-8", errors="replace")
     stderr_text = completed.stderr.decode("utf-8", errors="replace")
-    parsed: dict[str, Any] = {}
-    try:
-        parsed = json.loads(stdout)
-    except ValueError:
-        start, end = stdout.find("{"), stdout.rfind("}")
-        if start >= 0 and end > start:
-            try:
-                parsed = json.loads(stdout[start:end + 1])
-            except ValueError:
-                parsed = {}
-    ok = bool(parsed.get("ok")) and completed.returncode == 0
-    message = parsed.get("message") or stdout.strip()[-400:]
-    if not str(message or "").strip() and completed.returncode != 0:
-        # 裸崩：没有 JSON 出口时至少把 stderr 最后一行带出来，否则 manifest 里
-        # 只剩「接口退出码 1：」，用户无法自诊断（2026-11-25 内网 terrain 实测）。
-        message = _stderr_summary(stderr_text)
-    return {"exit_code": completed.returncode, "ok": ok,
-            "message": message,
-            "code": parsed.get("code", ""),
-            "issues": parsed.get("issues") or [],
-            "data": parsed.get("data") or {},
-            "stderr": stderr_text[-2000:]}
+    return _interface_payload(completed.returncode, stdout, stderr_text)
 
 
 def _verify_entry_payload(result: dict) -> dict:
@@ -5969,9 +6148,17 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     interface_extra_env = ({"MUP_OWNER_LOGIN": owner_login_value}
                            if owner_login_value else None)
 
-    # 目标库守卫先于一切读/写：CLI（main）与 Launcher 都走 run_chain，守卫必须在
-    # owner 这一层，不能只靠某个调用方先跑一遍。
-    guard_error = _db_guard_error(db, apply, allow_prod)
+    # 接口调度方式（W1-3）：进程内为缺省；非法值按输入错误提前停链，不静默回退。
+    # 该判定先于一切读/写，与目标库守卫同一层级。
+    dispatch_mode = CHAIN_DISPATCH_SUBPROCESS
+    try:
+        dispatch_mode = _chain_dispatch_mode()
+    except ValueError as exc:
+        guard_error = str(exc)
+    else:
+        # 目标库守卫先于一切读/写：CLI（main）与 Launcher 都走 run_chain，守卫必须在
+        # owner 这一层，不能只靠某个调用方先跑一遍。
+        guard_error = _db_guard_error(db, apply, allow_prod)
     if guard_error:
         return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                 "out_dir": str(out_dir_path), "run_id": run_id,
@@ -6575,6 +6762,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             "started_at": started_at,
             "mode": mode,
             "db": db,
+            "dispatch": dispatch_mode,
             "excel": str(excel_path),
             "out_dir": str(out_dir_path),
             "steps": _serialize_steps_for_manifest(steps, current_step, warnings=warnings),
@@ -7200,7 +7388,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     call_started = time.monotonic()
                     result = _run_interface(INTERFACE_SCRIPTS[sheet], argv_full, work_dir,
                                             runner=runner,
-                                            extra_env=interface_extra_env)
+extra_env=interface_extra_env,
+                                            dispatch=dispatch_mode)
                     call_duration = max(0, int((time.monotonic() - call_started) * 1000))
                     in_flight_box["current"] = None
                     result_data = result.get("data") or {}
@@ -7541,6 +7730,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     chain_duration_ms = _step_duration(chain_started)
     result = {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
               "out_dir": str(out_dir_path),
+              # W1-3：本链接口调度方式（inprocess/subprocess）进报告，实测对比可追溯。
+              "dispatch": dispatch_mode,
               # P0-1：本次运行的一次性 id（export-result journal 的文件名后缀）。
               "run_id": run_id,
               "status": final_status,
