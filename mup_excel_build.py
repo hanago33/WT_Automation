@@ -5940,8 +5940,18 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     一致），先按同一份 rollback_plan 执行既有回滚、置 rolled_back 并归档旧 manifest，
     再开始本次运行。四个条件任一不满足即拒绝恢复，照旧 fail-closed 由人处理；
     dry-run 只预告将撤销什么，不执行回滚。
+
+    观测耗时（2026-11-28 观测波）：
+    主返回值带 duration_ms（墙钟毫秒数）；steps 中每步带 duration_ms；
+    steps[].calls 中每次由 _run_interface 产生的调用条目带 duration_ms。
+    写前配置失败/静态校验失败的早退路径不带 duration_ms。
     """
     mode = "apply" if apply else "dry-run"
+    chain_started = time.monotonic()
+
+    def _step_duration(started: float) -> int:
+        return max(0, int((time.monotonic() - started) * 1000))
+
     # P0-1：一次性 run id。export-result 的 journal 路径必须按运行隔离——同一个
     # --out-dir 会被多次运行复用，固定路径会把上一轮的记录带进本轮的回滚面。
     run_id = uuid.uuid4().hex[:8]
@@ -6585,6 +6595,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         }
         if finished:
             manifest_payload["finished_at"] = now_iso
+            manifest_payload["duration_ms"] = _step_duration(chain_started)
         if rollback_summary_val is not None:
             manifest_payload["rollback_summary"] = rollback_summary_val
         try:
@@ -6655,6 +6666,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     def _send_step(kind_val: str, sheet_val: str, subjects_val, case_val,
                    order_val: int) -> bool:
         """跑一次发送步并把终态挂进 steps；返回 True=继续链。"""
+        send_step_started = time.monotonic()
         stage_val = "cfd" if kind_val == "cfd" else "comprehensive"
         step_val: dict[str, Any] = {
             "sheet": sheet_val, "section": None, "rows": len(subjects_val),
@@ -6726,6 +6738,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         step_val["status"] = "ok" if ok_val else "failed"
         if not ok_val:
             step_val["reason"] = entry.get("message") or "{} 发送未通过".format(sheet_val)
+        step_val["duration_ms"] = _step_duration(send_step_started)
         steps.append(step_val)
         _emit_step(step_val)
         _save_manifest("running", in_flight_val=None)
@@ -6884,12 +6897,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     "argv": in_flight["argv"], "exit_code": None, "ok": False,
                     "message": step_message,
                     "code": call_code, "rollback": sql_path,
-                    "interrupted": True}
+                    "interrupted": True,
+                    "duration_ms": 0}  # aborted call 无可靠起点
                 if journal_path:
                     call_entry["file_journal"] = str(journal_path)
                 step_ref["calls"].append(call_entry)
             step_ref["status"] = "failed"
             step_ref["reason"] = step_message
+            if "duration_ms" not in step_ref:
+                step_ref["duration_ms"] = 0  # aborted call 无可靠起点
             if step_ref not in steps:
                 steps.append(step_ref)
             # 中断/队列级异常也要让进度面看到这一步的终态（否则向导停在「第 N 步执行中」）。
@@ -6922,6 +6938,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 else:
                     warnings.append(
                         "[发送] 本链没有新建综合对象（synthesis 步为空或未执行），跳过发送综合计算")
+            step_started = time.monotonic()
             rows = tables.get(sheet) or []
             if not rows:
                 # 零行步骤的终态（2026-11-26）：不再是「一句 skipped」，必须同时给
@@ -6944,7 +6961,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     skip_reason = _skip_reason(sheet, skip_kind, tables, default_site)
                 skipped_step = {"sheet": sheet, "section": section, "rows": 0,
                                 "status": "skipped", "skip_kind": skip_kind,
-                                "reason": skip_reason}
+                                "reason": skip_reason,
+                                "duration_ms": _step_duration(step_started)}
                 if step_precheck is not None:
                     skipped_step["precheck"] = step_precheck
                 steps.append(skipped_step)
@@ -6980,6 +6998,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     except OSError as exc:
                         step["status"] = "failed"
                         step["reason"] = "沿用对象时无法落盘回滚脚本：{}".format(exc)
+                        step["duration_ms"] = _step_duration(step_started)
                         steps.append(step)
                         _emit_step(step)
                         _save_manifest("running", in_flight_val=None)
@@ -6992,6 +7011,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                         step["status"] = "failed"
                         step["reason"] = "沿用对象的归属/投影修正写库失败：{}".format(
                             err or out)
+                        step["duration_ms"] = _step_duration(step_started)
                         steps.append(step)
                         _emit_step(step)
                         _save_manifest("running", in_flight_val=None)
@@ -7009,6 +7029,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     "" if apply else "（dry-run：未执行归属/投影修正 SQL）")
                 for message in reuse.get("warnings") or []:
                     warnings.append("[沿用] " + message)
+                step["duration_ms"] = _step_duration(step_started)
                 steps.append(step)
                 produced_earlier.add(sheet)
                 _emit_step(step)
@@ -7033,6 +7054,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 if ready_blocking:
                     step["status"] = "failed"
                     step["reason"] = "readyProbe blocking：" + ready_blocking[0]["message"]
+                    step["duration_ms"] = _step_duration(step_started)
                     steps.append(step)
                     _emit_step(step)
                     # P1-9：步终态已定（failed）——落盘后再停链。
@@ -7065,6 +7087,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                         except Exception as exc:  # noqa: BLE001
                             step["status"] = "failed"
                             step["reason"] = "等待 CFD 计算完成失败：{}".format(exc)
+                            step["duration_ms"] = _step_duration(step_started)
                             steps.append(step)
                             _emit_step(step)
                             _save_manifest("running", in_flight_val=None)
@@ -7077,6 +7100,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                             step["status"] = "failed"
                             step["reason"] = "等待 CFD 计算完成未通过：{}".format(
                                 frame.get("reason") or frame.get("status"))
+                            step["duration_ms"] = _step_duration(step_started)
                             steps.append(step)
                             _emit_step(step)
                             _save_manifest("running", in_flight_val=None)
@@ -7103,6 +7127,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     wait_runner=wait_runner, fetch_runner=fetch_runner,
                     manifest_callback=lambda inf: _save_manifest("running", in_flight_val=inf, current_step=step))
                 call_index += len(rows)
+                step["duration_ms"] = _step_duration(step_started)
                 steps.append(step)
                 _emit_step(step)
                 # P1-9：导出步终态已定（ok/failed）——补一次 running 落盘，磁盘
@@ -7172,14 +7197,17 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                         "file_journal": str(call_journal) if call_journal else None,
                     }
                     _save_manifest("running", in_flight_val=in_flight_manifest, current_step=step)
+                    call_started = time.monotonic()
                     result = _run_interface(INTERFACE_SCRIPTS[sheet], argv_full, work_dir,
                                             runner=runner,
                                             extra_env=interface_extra_env)
+                    call_duration = max(0, int((time.monotonic() - call_started) * 1000))
                     in_flight_box["current"] = None
                     result_data = result.get("data") or {}
                     entry = {"argv": argv_full, "exit_code": result["exit_code"],
                              "ok": result["ok"], "message": result["message"],
-                             "code": result["code"]}
+                             "code": result["code"],
+                             "duration_ms": call_duration}
                     if result_data.get("mup_dir"):
                         # 气象步的 C# 宿主目录是换机排障的关键事实（内网 C:/生产 H:），
                         # 写者回执里带了就原样留进 manifest，不依赖控制台回忆。
@@ -7428,6 +7456,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                         "只声明了分幅（第 {} 行），本轮不挂载：分幅名还没有文件路径，"
                         "待内网读库按名解析；清单见报告 tile_plan".format(
                             "、".join(str(item) for item in tile_rows)))
+            step["duration_ms"] = _step_duration(step_started)
             steps.append(step)
             _emit_step(step)
             # P1-9：本步终态已定（ok/failed/expected-dry-run）——进入下一步前补一次
@@ -7509,6 +7538,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             "--rollback-manifest（会删除已交付产物）；先人工核对 file_journals")
     final_status = "interrupted" if interrupted else ("completed" if ok else "failed")
     finished_at = _now_iso()
+    chain_duration_ms = _step_duration(chain_started)
     result = {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
               "out_dir": str(out_dir_path),
               # P0-1：本次运行的一次性 id（export-result journal 的文件名后缀）。
@@ -7516,6 +7546,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               "status": final_status,
               "started_at": started_at,
               "finished_at": finished_at,
+              "duration_ms": chain_duration_ms,
               # P1 #5：errors 是**失败原因**清单。此前这里恒为 []，队列级异常时报告是
               # {ok:false, steps:[], errors:[]}——调用方无从知道为什么失败。预检 blocking
               # 的原因在下方早退分支进 errors；步级失败的原因在 steps[].reason；只有
