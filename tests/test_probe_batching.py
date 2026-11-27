@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import subprocess as _subprocess
+import tempfile
+from pathlib import Path
 from unittest import mock
 
+import openpyxl
 import pytest
 
+import mup_excel_build as eb
 import mup_sql
 import mup_section_readiness as sr
 
@@ -211,3 +215,222 @@ class TestRunProbesBatched:
         targets = [("fake_files", None, {"x": 1}) for _ in range(3)]
         groups = sr.run_probes_batched(lambda *_: [], query_many, "db", targets)
         assert [[r["status"] for r in g] for g in groups] == [["ready"]] * 3
+
+    def test_preflight_uses_one_batch_and_matches_sequential_exactly(self, monkeypatch):
+        """preflight 的全部探针只走一次批量，结果与逐条路径逐字相同。"""
+        monkeypatch.setitem(sr.PROBES, "batch_dep_rows", sr._atomic(
+            "前置对象", "dep", "SELECT COUNT(*) FROM Dep WHERE Name={site};",
+            scope="site", boundary="dep-boundary"))
+        monkeypatch.setitem(sr.PROBES, "batch_ready_rows", sr._atomic(
+            "输入对象", "ready", "SELECT COUNT(*) FROM Ready WHERE Name={site};",
+            scope="site", boundary="ready-boundary"))
+        monkeypatch.setitem(sr.PROBES, "batch_soft_rows", sr._atomic(
+            "软判据", "soft", "SELECT COUNT(*) FROM Soft WHERE Name={site};",
+            scope="site", soft=True, boundary="soft-boundary"))
+        monkeypatch.setitem(sr.PROBES, "batch_global_rows", sr._atomic(
+            "全局对象", "global", "SELECT COUNT(*) FROM GlobalTable;"))
+        monkeypatch.setitem(sr.PROBES, "batch_files_ready", {
+            "label": "文件", "owner": "file", "sql": None, "scope": "none",
+            "boundary": "", "gui_only": False, "soft": False, "kind": "files",
+            "check": lambda _params: ("ready", 1, ""), "params_required": (),
+            "check_counter": None, "count_is_bad": False})
+        monkeypatch.setitem(sr.PROBES, "batch_missing_params", sr._atomic(
+            "缺参", "params", "SELECT COUNT(*) FROM Params WHERE Name={analysis};",
+            scope="params", params_required=("analysis",)))
+        monkeypatch.setitem(sr.COMPOSITE_PROBES, "batch_composite", [
+            "batch_global_rows", "batch_soft_rows"])
+        monkeypatch.setitem(sr.COMPOSITE_PROBES, "batch_repeated", [
+            "batch_ready_rows", "batch_global_rows"])
+
+        manifest = {"sections": {
+            "dep": {"title": "依赖板块", "outputProbe": "batch_dep_rows"},
+            "ready": {"title": "就绪板块", "outputProbe": "batch_ready_rows",
+                      "readyProbe": "batch_ready_rows"},
+            "soft": {"title": "软板块", "readyProbe": "batch_soft_rows"},
+            "global": {"title": "全局板块", "readyProbe": "batch_global_rows"},
+            "unknown": {"title": "未知探针板块", "readyProbe": "not_a_probe"},
+            "files": {"title": "文件板块", "readyProbe": "batch_files_ready"},
+            "params": {"title": "缺参板块", "readyProbe": "batch_missing_params"},
+            "downstream": {
+                "title": "下游板块",
+                "dependsOn": ["dep", "global", "missing_section"],
+                "readyProbe": "batch_composite",
+            },
+            "repeat": {
+                "title": "重复板块",
+                "dependsOn": ["ready"],
+                "readyProbe": "batch_repeated",
+            },
+        }}
+        keys = ["repeat", "downstream", "dep", "ready", "soft", "global",
+                "unknown", "files", "params"]
+        titles = {key: spec["title"] for key, spec in manifest["sections"].items()}
+        values = {
+            "Dep": {"A": 1, "B": 0},
+            "Ready": {"A": 0, "B": 2},
+            "Soft": {"A": 0, "B": 1},
+            "GlobalTable": {"A": 0, "B": 1},
+        }
+
+        def query_rows(_db, sql):
+            table = next(name for name in values if name in sql)
+            site = "B" if "N'B'" in sql else "A"
+            return [[str(values[table][site])]]
+
+        batch_calls = []
+
+        def query_many(_db, statements):
+            batch_calls.append(list(statements))
+            return [query_rows(_db, sql) for sql in statements]
+
+        sequential = sr.preflight_sections(
+            manifest, keys, "db", "A", query_rows, titles=titles)
+        batched = sr.preflight_sections(
+            manifest, keys, "db", "A", query_rows, titles=titles,
+            query_many=query_many)
+        assert batched == sequential
+        assert len(batch_calls) == 1
+        statements = batch_calls[0]
+        assert statements == list(dict.fromkeys(statements)), "批量语句不得重复"
+
+        sequential_sql = []
+
+        def recording_rows(_db, sql):
+            sequential_sql.append(sql)
+            return query_rows(_db, sql)
+
+        sr.preflight_sections(
+            manifest, keys, "db", "A", recording_rows, titles=titles)
+        assert len(sequential_sql) == 9
+        assert len(statements) == 4
+        assert statements == list(dict.fromkeys(sequential_sql))
+
+    def test_preflight_batch_failure_falls_back_in_original_order(self, monkeypatch):
+        monkeypatch.setitem(sr.PROBES, "batch_a_rows", sr._atomic(
+            "A", "a", "SELECT COUNT(*) FROM A WHERE Name={site};", scope="site"))
+        monkeypatch.setitem(sr.PROBES, "batch_b_rows", sr._atomic(
+            "B", "b", "SELECT COUNT(*) FROM B WHERE Name={site};", scope="site"))
+        manifest = {"sections": {
+            "a": {"title": "A", "outputProbe": "batch_a_rows"},
+            "b": {"title": "B", "dependsOn": ["a"], "readyProbe": "batch_b_rows"},
+        }}
+        reads = []
+
+        def query_rows(_db, sql):
+            reads.append(sql)
+            return [["1" if "FROM A" in sql else "0"]]
+
+        def query_many(_db, _statements):
+            raise RuntimeError("批量通道不可用")
+
+        sequential = sr.preflight_sections(
+            manifest, ["b"], "db", "S", query_rows)
+        batched = sr.preflight_sections(
+            manifest, ["b"], "db", "S", query_rows, query_many=query_many)
+        assert batched == sequential
+        assert len(reads) == 4
+        assert reads == [reads[0], reads[1], reads[0], reads[1]], \
+            "回退后应按原目标顺序逐条重跑"
+
+    def test_preflight_without_sql_never_calls_query_many(self, monkeypatch):
+        monkeypatch.setitem(sr.PROBES, "batch_files_ready", {
+            "label": "文件", "owner": "file", "sql": None, "scope": "none",
+            "boundary": "", "gui_only": False, "soft": False, "kind": "files",
+            "check": lambda _params: ("ready", 1, ""), "params_required": (),
+            "check_counter": None, "count_is_bad": False})
+        monkeypatch.setitem(sr.PROBES, "batch_missing_params", sr._atomic(
+            "缺参", "params", "SELECT COUNT(*) FROM T WHERE Name={analysis};",
+            scope="params", params_required=("analysis",)))
+        manifest = {"sections": {
+            "noop": {"title": "空", "readyProbe": "none"},
+            "unknown": {"title": "未知", "readyProbe": "not_a_probe"},
+            "files": {"title": "文件", "readyProbe": "batch_files_ready"},
+            "params": {"title": "缺参", "readyProbe": "batch_missing_params"},
+        }}
+
+        def query_rows(*_args):
+            raise AssertionError("这些检查不应读库")
+
+        def query_many(*_args):
+            raise AssertionError("零 SQL 不应调用批量通道")
+
+        blocking, advisories = sr.preflight_sections(
+            manifest, ["noop", "unknown", "files", "params"], "db", "S",
+            query_rows, query_many=query_many)
+        assert blocking == []
+        assert advisories
+
+
+def _write_minimal_workbook() -> Path:
+    headers = {sheet: list(columns) for sheet, columns in eb.SHEET_COLUMNS.items()}
+    rows = {
+        "project": ["PROJ_BATCH", "private", 39.9042, 116.4074, False],
+        "site": ["批次测试站", "描述", "WT", "private", 1.0, 2.0, 3.0, "", None],
+    }
+    book = openpyxl.Workbook()
+    book.remove(book.active)
+    for sheet, values in rows.items():
+        ws = book.create_sheet(title=sheet)
+        ws.append(headers[sheet])
+        ws.append(values)
+    handle = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+    book.save(handle.name)
+    book.close()
+    return Path(handle.name)
+
+
+def test_run_chain_with_injected_reader_never_uses_default_query_many(monkeypatch):
+    """注入读通道是测试/自定义面：生产批量通道绝不能绕过它。"""
+    path = _write_minimal_workbook()
+    out_dir = Path(tempfile.mkdtemp())
+    calls = []
+
+    def explode(*_args, **_kwargs):
+        raise AssertionError("注入 query_rows 时不应调用 sr.default_query_many")
+
+    def query_rows(_db, _sql):
+        return [["1"]]
+
+    def runner(script, command, work_dir):
+        calls.append((script, list(command), Path(work_dir)))
+        return {"exit_code": 0, "ok": True, "message": "ok", "code": "ok",
+                "issues": [], "data": {}}
+
+    monkeypatch.setattr(sr, "default_query_many", explode)
+    try:
+        report = eb.run_chain(
+            path, "MUPLocalDb_x_verify", apply=False, out_dir=out_dir,
+            query_rows=query_rows, runner=runner,
+            sql_runner=lambda _db, _sql: {"ok": True, "exit_code": 0, "message": ""})
+        assert report["ok"], report.get("stopped")
+        assert [script for script, _command, _work_dir in calls] == [
+            "mup_project_import.py", "mup_site_import.py"]
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def test_run_preflight_forwards_optional_batch_channel(monkeypatch):
+    """WT_Launcher 的薄封装透传 query_many；缺省仍走逐条通道。"""
+    calls = []
+    monkeypatch.setitem(sr.PROBES, "run_preflight_rows", sr._atomic(
+        "薄封装探针", "test", "SELECT COUNT(*) FROM Thin;"))
+    manifest = {"sections": {"thin": {"title": "薄封装",
+                                      "readyProbe": "run_preflight_rows"}}}
+
+    def query_rows(_db, _sql):
+        calls.append(("rows", _sql))
+        return [["0"]]
+
+    def query_many(_db, statements):
+        calls.append(("many", list(statements)))
+        return [[["0"]] for _ in statements]
+
+    blocking, _advisories = sr.run_preflight(
+        manifest, ["thin"], "db", "S", query_rows=query_rows,
+        query_many=query_many)
+    assert calls == [("many", ["SELECT COUNT(*) FROM Thin;"])]
+    assert blocking[0]["probe"] == "run_preflight_rows"
+
+    calls.clear()
+    sr.run_preflight(manifest, ["thin"], "db", "S", query_rows=query_rows)
+    assert calls == [("rows", "SELECT COUNT(*) FROM Thin;")]
