@@ -512,6 +512,15 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     project_epsg = (_epsg_value(overrides.get("target_epsg"))
                     or _epsg_value(summary.get("terrain_epsg"))
                     or _epsg_from_selection(summary.get("terrain_selection")))
+    if project_epsg is None and domain_x is not None:
+        # tif/资料库条目都没声明投影（内网 2026-11-27 首跑即卡在这），但站点中心
+        # 坐标自带带号前缀：按前缀兜底推断，别逼用户先手工填（错带仍由下方判据拦）。
+        inferred = terrain_io.prefixed_epsg_from_easting(domain_x)
+        if inferred is not None:
+            project_epsg = inferred
+            warnings.append(
+                "工程投影：tif/资料库没有 EPSG 声明，已按站点中心 X={:g} 的带号前缀"
+                "推断为 EPSG:{}；如与地形文件不符请在预览⑤改正".format(domain_x, inferred))
     if project_epsg is None:
         errors.append(
             "无法确定工程投影 EPSG：地形 tif 没有可解析的 EPSG 声明，也没有人工指定。"

@@ -198,6 +198,24 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(rows["site"][0]["epsg"], 4528)
         self.assertEqual(rows["terrain"][0]["target-epsg"], 4528)
 
+    def test_missing_terrain_epsg_falls_back_to_center_band_prefix(self):
+        # 内网首跑实测：tif/资料库无 EPSG 声明时旧逻辑直接 error；坐标前缀 40 带
+        # 已足以定投影，按 4528 推断并给出告警，不逼用户先手工填。
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(terrain_epsg="", terrain_selection="unique",
+                     domain_center_x="40533190.0", domain_center_y="5130516.0"),
+            SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["site"][0]["epsg"], 4528)
+        self.assertTrue(any("带号前缀" in w and "4528" in w for w in warnings), warnings)
+
+    def test_missing_terrain_epsg_and_unprefixed_center_stays_error(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(terrain_epsg="", terrain_selection="unique",
+                     domain_center_x="533190.0", domain_center_y="3164215.0"),
+            SYNTH_POINTS)
+        self.assertTrue([e for e in errors if "无法确定工程投影" in e], errors)
+
     def test_mapping_row_height_from_turbine_reference(self):
         # 绘图高度必须来自项目（CFT/.wtg 轮毂高），不能落到金样 125 m
         row = self.rows["mapping"][0]

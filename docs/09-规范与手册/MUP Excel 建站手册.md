@@ -332,7 +332,7 @@ python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
 | `access-level` | enum | | |
 | `center-x` / `center-y` / `radius` | float | | 圆形范围 |
 | `wkt-file` | path | | 官方投影 WKT 文本（`--wkt-file`）；与 `epsg` 二选一 |
-| `epsg` | int | | 站点声明投影 EPSG，**投影的唯一口径**（2026-11-27）：写者按内置 MUP 目录同款模板生成 WKT（CGCS2000 带前缀 3° 带系 4513–4533、6° 带系 4491–4501；4531 的 725 字符官方文本逐字节锚证），并校验 `center-x` 落在该带（40 带 = 4528 / CM 120 / 假东 40500000）。非模板族 EPSG 写者 `INPUT` 拒绝 → 改用 `wkt-file`。`mup_project_excel_fill` 会按工程解析值自动填本列 |
+| `epsg` | int | | 站点声明投影 EPSG，**投影的唯一口径**（2026-11-27）：写者按内置 MUP 目录同款模板生成 WKT（CGCS2000 带前缀 3° 带系 4513–4533、6° 带系 4491–4501；4531 的 725 字符官方文本逐字节锚证），并校验 `center-x` 落在该带（40 带 = 4528 / CM 120 / 假东 40500000）。非模板族 EPSG 写者 `INPUT` 拒绝 → 改用 `wkt-file`。`mup_project_excel_fill` 会按工程解析值自动填本列；tif/资料库没有 EPSG 声明时按站点中心 X 的带号前缀推断（40 带 → 4528），推断不出才要求预览⑤手工指定 |
 | `replace` | bool | | 副本库内删同名站点后重建 |
 
 ### 5.3 terrain
