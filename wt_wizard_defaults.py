@@ -283,6 +283,23 @@ def preview_param_defaults(summary=None, params=None, epsg=None,
         if value else
         "默认 100 m（MUP MappingSpec）；角点跨度不能被步长整除时写者会拒绝")
 
+    # 绘图高度：美迪问答第12期 Q4——绘图高度是绘图相对地表的高度，取决于希望
+    # 得到哪个高度的风资源图谱（通常轮毂高度）。没有跨项目默认值（旧 125 m 是
+    # test 站金样），解析不到轮毂高就必须手工填，写者缺省会拒绝。
+    parsed_hub = next((_text(item.get("hub_height"))
+                       for item in (summary.get("turbine_curves") or [])
+                       if _text(item.get("hub_height"))), "")
+    if not parsed_hub:
+        parsed_hub = _text(summary.get("turbine_hub_height"))
+    value = saved("mappingHeight")
+    rows["mappingHeight"] = entry(
+        value or parsed_hub,
+        saved_hint("解析的轮毂高度 {} m".format(parsed_hub) if parsed_hub else "必填")
+        if value else
+        ("解析：轮毂高度 {} m".format(parsed_hub) if parsed_hub else
+         "必填：绘图高度=想要的资源图谱高度（美迪问答第12期，通常轮毂高）；"
+         "CFT信息.txt/.wtg 未给出时必须手工填"))
+
     parsed_terrain = _text(summary.get("terrain_name"))
     value = saved("terrainName")
     rows["terrainName"] = entry(

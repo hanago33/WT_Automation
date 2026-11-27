@@ -432,7 +432,7 @@ class RegisterBatchTests(unittest.TestCase):
 
 
 class TargetEpsgTests(unittest.TestCase):
-    """EPSG 缺省：项目解析 → 4531。"""
+    """EPSG 缺省：显式值/tif 声明 > 中心坐标带号前缀 > 4531。"""
 
     def test_from_summary(self):
         self.assertEqual(
@@ -453,6 +453,19 @@ class TargetEpsgTests(unittest.TestCase):
     def test_default_when_unknown(self):
         self.assertEqual(WT_Launcher._project_target_epsg({}), 4531)
         self.assertEqual(WT_Launcher._project_target_epsg(None), 4531)
+
+    def test_center_band_prefix_infers_zone(self):
+        # 解析不到投影时按中心 X 的带号前缀兜底：40 带 → 4528（不再无条件 4531）
+        self.assertEqual(
+            WT_Launcher._project_target_epsg({"domain_center_x": "40533190.0"}), 4528)
+        self.assertEqual(
+            WT_Launcher._project_target_epsg({"domain_center_x": 43552948.938}), 4531)
+
+    def test_explicit_epsg_beats_center_inference(self):
+        # 显式声明永远优先（错带由写者的带校验拦，不在这里静默改写）
+        self.assertEqual(
+            WT_Launcher._project_target_epsg(
+                {"target_epsg": 4531, "domain_center_x": "40533190.0"}), 4531)
 
 
 class _SyncThread:

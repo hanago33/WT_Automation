@@ -422,6 +422,9 @@ def _wtg_curve_entry(wtg_path):
         "model": model,
         "version": version,
         "air_density": meta.get("airDensity", ""),
+        # 每份 .wtg 自己的建议轮毂高（SuggestedHeights）：绘图高度要的是「图谱高度」
+        # = 风机轮毂高，不能用 CFT信息.txt 的测风塔测量高度顶替（内网 125 vs 140）。
+        "hub_height": meta.get("hubHeight", ""),
         "description": meta.get("description", ""),
         "rotor_diameter": meta.get("rotorDiameter", ""),
         "has_thrust": _wtg_has_thrust(wtg_path),
@@ -610,7 +613,11 @@ def _select_terrain_file(terrain_files, project_params):
             if verdict.get("ok"):
                 passing.append(path)
     if len(passing) == 1:
-        return passing[0], {"selection": "crs_4531", "candidates": unique, "crs": crs_map}
+        # 选择令牌带**文件自己的 EPSG**（旧版写死 crs_4531）：`_epsg_from_selection` 按
+        # `crs_(\d+)` 解析，项目是 40 带时令牌就是 crs_4528，不再回落 4531。
+        epsg = (crs_map.get(passing[0]) or {}).get("epsg")
+        token = "crs_{}".format(int(epsg)) if isinstance(epsg, int) else "crs_unknown"
+        return passing[0], {"selection": token, "candidates": unique, "crs": crs_map}
     return "", {"selection": "ambiguous", "candidates": unique, "crs": crs_map}
 
 

@@ -298,6 +298,7 @@ SITE_COLUMNS = {
     "center-x": _col("float"), "center-y": _col("float"), "radius": _col("float"),
     "wkt-file": _col("path"),
     "replace": _col("bool", note="副本库内删除同名站点后重建"),
+    "epsg": _col("int", note="站点声明投影 EPSG（工程坐标系；写者按内置 CGCS2000 带前缀模板生成 MUP 目录同款 WKT，并校验中心坐标落在该带）；给了它就不用 wkt-file"),
 }
 
 TERRAIN_COLUMNS = {
@@ -451,7 +452,10 @@ MAPPING_COLUMNS = {
     "se-x": _col("float"), "se-y": _col("float"),
     "x-min": _col("float"), "x-max": _col("float"),
     "y-min": _col("float"), "y-max": _col("float"),
-    "height": _col("float"), "step": _col("float"), "label": _col("str"),
+    "height": _col("float", required=True,
+                   note="绘图相对地表的高度（Quad_Origin_Z）=希望出图谱的高度，通常轮毂高"
+                        "（美迪问答第12期）；没有跨项目默认值，缺了写者拒绝"),
+    "step": _col("float"), "label": _col("str"),
     "hz-coord-type": _col("int"), "config-name": _col("str"),
     "no-link": _col("bool"), "allow-no-reference-element": _col("bool"),
 }
@@ -809,8 +813,8 @@ def _split_element_list(text: Any) -> list[str]:
 #   · 数字取西南角：N24E099 覆盖纬度 [24,27)、经度 [99,102)（3° 粗糙度口径）。
 #   · 这里只做形状推断：不挂载、不读库、不换算坐标系。本机没有 pyproj
 #     （py -3.11 -c "import pyproj" → ModuleNotFoundError），mup_input_contract 的
-#     EXPECTED_TERRAIN_EPSG=4531 只用来读 GeoTIFF 的 GeoKey 3072；站点/绘图坐标是
-#     EPSG:4531 米、分幅名是经纬度，**两者在仓内没有任何换算通路**。
+#     （py -3.11 -c "import pyproj" → ModuleNotFoundError）；站点/绘图坐标是项目
+#     投影（预览⑤ target EPSG）的米、分幅名是经纬度，**两者在仓内没有任何换算通路**。
 #     ⇒「分幅是否覆盖计算区域」只能吃用户填的 area-latlon；没填就是 unknown。
 TILE_NAME_PATTERNS = (
     # N24E099 / S24W099 —— 3° 粗糙度分幅口径
@@ -1498,7 +1502,7 @@ def _validate_tile_columns(row: dict, where: str, default_deg: int,
         留着它只会让内网检索静默落空）；
       · 名字形状不在已知命名族 → 只 warning：内网可能有别的命名族（本轮只见过
         用户口述的两族），硬拒会误杀合法清单；
-      · 覆盖判定**只吃用户填的 area-latlon**：仓内没有 EPSG:4531↔经纬度换算通路
+      · 覆盖判定**只吃用户填的 area-latlon**：仓内没有项目投影↔经纬度换算通路
         （本机无 pyproj，站点坐标是米、分幅名是度），没填 = unknown，绝不默认通过；
         有无法解析的名字时覆盖判定不完整，同样只 warning（那些名字可能正好补上空格）。
     `default_deg` 是该 sheet 的缺省边长（粗糙度 3、地形 5）。
@@ -1956,6 +1960,13 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         where = "site 第 {} 行".format(row["_row"])
         if row.get("wkt-file"):
             _resolve_check_path("wkt-file", row["wkt-file"], row, base_dirs, errors, where)
+        if row.get("epsg") is not None:
+            if row.get("wkt-file"):
+                errors.append("{} epsg 与 wkt-file 只能二选一（epsg 按内置模板生成 WKT）"
+                              .format(where))
+            elif terrain_io.build_prefixed_gk_wkt(row["epsg"]) is None:
+                errors.append("{} EPSG:{} 不在内置模板族（CGCS2000 带前缀 3°/6°）；"
+                              "请核实带号或改用 wkt-file".format(where, row["epsg"]))
 
     # --- config（元素配置）静态校验 ------------------------------------------------
     # 两条判据原来只活在 build_argv 里（BuildError 在链跑到本步才抛，并被队列级异常
@@ -2568,6 +2579,7 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "center-x", row.get("center-x"))
             _flag(argv, "center-y", row.get("center-y"))
             _flag(argv, "radius", row.get("radius"))
+            _flag(argv, "epsg", row.get("epsg"))
             wkt = _path(row, "wkt-file")
             _flag(argv, "wkt-file", wkt)
             _flag_bool(argv, "replace", row.get("replace"))

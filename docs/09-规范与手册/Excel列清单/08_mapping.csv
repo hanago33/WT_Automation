@@ -8,7 +8,7 @@ mapping,6,x-min,float,,,
 mapping,7,x-max,float,,,
 mapping,8,y-min,float,,,
 mapping,9,y-max,float,,,
-mapping,10,height,float,,,
+mapping,10,height,float,Y,,绘图相对地表的高度（Quad_Origin_Z）=希望出图谱的高度，通常轮毂高（美迪问答第12期）；没有跨项目默认值，缺了写者拒绝
 mapping,11,step,float,,,
 mapping,12,label,str,,,
 mapping,13,hz-coord-type,int,,,

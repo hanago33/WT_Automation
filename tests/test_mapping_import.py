@@ -155,6 +155,20 @@ class TestGoldenGeometry(unittest.TestCase):
 
 
 class TestGates(unittest.TestCase):
+    def test_missing_height_is_rejected_with_purpose_message(self):
+        # 2026-11-27：绘图高度没有跨项目默认值（旧 125 只是 test 站金样值）。
+        # 缺省必须 fail-closed，并告诉用户该填「想看的图谱高度」。
+        _, res = build(make_spec(height=None))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        self.assertTrue(any("绘图高度" in i.message and "美迪问答第12期" in i.message
+                            for i in res.issues), [i.message for i in res.issues])
+
+    def test_height_zero_still_allowed(self):
+        # 图纸面 0 m（地表）在 GUI 允许区间内，不能和「未填」混为一谈
+        _, res = build(make_spec(height=0.0))
+        self.assertTrue(res.ok, res.message)
+
     def test_reversed_corners_rejected(self):
         _, res = build(make_spec(se_y=5200000.0))
         self.assertFalse(res.ok)

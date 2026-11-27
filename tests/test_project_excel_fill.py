@@ -157,7 +157,11 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(set(self.rows), set(fill.GENERATED_SHEETS))
 
     def test_project_row(self):
-        self.assertEqual(self.rows["project"], [{"name": "SYNTH"}])
+        # 地图定位由站点中心按工程 EPSG 反算 WGS84（不再是模板占位值）
+        row = self.rows["project"][0]
+        self.assertEqual(row["name"], "SYNTH")
+        self.assertAlmostEqual(row["latitude"], 46.437824, places=5)
+        self.assertAlmostEqual(row["longitude"], 129.688991, places=5)
 
     def test_site_row_center_radius(self):
         row = self.rows["site"][0]
@@ -165,7 +169,40 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertAlmostEqual(row["center-x"], 43552948.938)
         self.assertAlmostEqual(row["center-y"], 5144983.166)
         self.assertEqual(row["radius"], 19237)
+        self.assertEqual(row["epsg"], 4531)
         self.assertIn("SYNTH", row["description"])
+
+    def test_mapping_row_height_prefers_wtg_hub_over_mast_height(self):
+        # 内网实测：观风塔测量高 125、风机轮毂 140 → 绘图高度必须是 140
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(turbine_curves=[
+                {"wtg": "a.wtg", "model": "WT6250D220_A.4", "version": "华润Ⅰ类-0.429",
+                 "air_density": "1.225", "hub_height": "140"}]),
+            SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["mapping"][0]["height"], 140.0)
+
+    def test_mapping_row_height_override_wins(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"mapping_height": "160"})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["mapping"][0]["height"], 160.0)
+
+    def test_zone40_project_stamps_4528_on_site(self):
+        # 工程投影唯一口径 = 数据声明：40 带坐标 + crs_4528 → site.epsg=4528
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(terrain_selection="crs_4528", terrain_epsg="",
+                     domain_center_x="40533190.0", domain_center_y="5130516.0"),
+            SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["site"][0]["epsg"], 4528)
+        self.assertEqual(rows["terrain"][0]["target-epsg"], 4528)
+
+    def test_mapping_row_height_from_turbine_reference(self):
+        # 绘图高度必须来自项目（CFT/.wtg 轮毂高），不能落到金样 125 m
+        row = self.rows["mapping"][0]
+        self.assertIn("height", row)
+        self.assertGreater(row["height"], 0)
 
     def test_terrain_row_is_tif_mode(self):
         row = self.rows["terrain"][0]
@@ -646,20 +683,28 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertNotIn("本地栅格", "\n".join(warnings))
 
     def test_manual_terrain_name_and_epsg_overrides(self):
+        # 夹具坐标是 43 带前缀（43552948…），合法覆盖值只能是同带 EPSG:4531；
+        # 换带会在预览阶段被「工程投影与坐标不一致」拦下（见 test_band_mismatch_*）。
         rows, _warnings, _missing, errors = fill.build_rows(
             _summary(), SYNTH_POINTS,
-            {"terrain_name": "北区地形", "target_epsg": "4547"})
+            {"terrain_name": "北区地形", "target_epsg": "4531"})
         self.assertEqual(errors, [])
         self.assertEqual(rows["terrain"][0]["terrain-name"], "北区地形")
-        self.assertEqual(rows["terrain"][0]["target-epsg"], 4547)
+        self.assertEqual(rows["terrain"][0]["target-epsg"], 4531)
+
+    def test_band_mismatch_between_projection_and_coordinates_is_error(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"target_epsg": "4528"})   # 40 带 EPSG 配 43 带坐标
+        self.assertTrue([e for e in errors if "投影带号与坐标不一致" in e], errors)
 
     def test_parsed_terrain_epsg_used_when_selection_has_no_number(self):
         # 单份 tif 的 selection 是 "unique"：EPSG 必须取 summary["terrain_epsg"]，
         # 不能留空让写者回落默认。
         rows, warnings, _missing, errors = fill.build_rows(
-            _summary(terrain_selection="unique", terrain_epsg="4547"), SYNTH_POINTS)
+            _summary(terrain_selection="unique", terrain_epsg="4531"), SYNTH_POINTS)
         self.assertEqual(errors, [])
-        self.assertEqual(rows["terrain"][0]["target-epsg"], 4547)
+        self.assertEqual(rows["terrain"][0]["target-epsg"], 4531)
         self.assertFalse([w for w in warnings if "target-epsg 留空" in w])
 
     def test_multi_file_ignores_manual_terrain_name(self):
@@ -1328,10 +1373,10 @@ class TestLayerPlan(unittest.TestCase):
         rows, _warnings, _missing, errors = fill.build_rows(
             _summary(), SYNTH_POINTS,
             {"terrain_layers": [{"kind": "local", "path": r"C:\t\a.tif"}],
-             "terrain_name": "北区地形", "target_epsg": "4547"})
+             "terrain_name": "北区地形", "target_epsg": "4531"})
         self.assertEqual(errors, [])
         self.assertEqual(rows["terrain"][0]["terrain-name"], "北区地形")
-        self.assertEqual(rows["terrain"][0]["target-epsg"], 4547)
+        self.assertEqual(rows["terrain"][0]["target-epsg"], 4531)
 
     def test_terrain_layers_multi_local_ignores_manual_name(self):
         rows, warnings, _missing, errors = fill.build_rows(
@@ -1354,7 +1399,7 @@ class TestLayerPlan(unittest.TestCase):
                  "title": "库内粗糙度分幅"},
             ],
              "roughness_index": "CLC2018.txt",
-             "target_epsg": "4547"})
+             "target_epsg": "4531"})
         self.assertEqual(errors, [])
         local, library = rows["roughness"]
         # 本地层：登记+挂载一步（写者 --tif），默认 RoughValue，不强制对照表
@@ -1363,7 +1408,7 @@ class TestLayerPlan(unittest.TestCase):
         self.assertIsNone(local["geodata"])
         self.assertEqual(local["tif"], r"C:\proj\03-WT输入\粗糙度\rough1.tif")
         self.assertEqual(local["title"], "实测粗糙度")
-        self.assertEqual(local["target-epsg"], 4547)
+        self.assertEqual(local["target-epsg"], 4531)
         self.assertEqual(local["info-type"], "roughvalue")
         self.assertEqual(local["file-order-index"], 0)
         self.assertIsNone(local.get("stack"))
@@ -1379,14 +1424,15 @@ class TestLayerPlan(unittest.TestCase):
         # 已人工指定目标 EPSG：不应再提示默认 4531
         self.assertFalse([w for w in warnings if "EPSG:4531" in w], warnings)
 
-    def test_roughness_layers_local_without_target_epsg_warns_default(self):
+    def test_roughness_layers_local_without_target_epsg_uses_project_epsg(self):
+        # tif 自身没投影声明时用工程 EPSG（同带），不再留空让写者回落 4531
         rows, warnings, _missing, errors = fill.build_rows(
             _summary(), SYNTH_POINTS,
             {"roughness_layers": [
                 {"kind": "local", "path": r"C:\proj\rough1.tif"}]})
         self.assertEqual(errors, [])
-        self.assertIsNone(rows["roughness"][0]["target-epsg"])
-        self.assertTrue(any("4531" in w for w in warnings), warnings)
+        self.assertEqual(rows["roughness"][0]["target-epsg"], 4531)
+        self.assertFalse([w for w in warnings if "target-epsg 留空" in w], warnings)
 
     def test_roughness_layers_degrees_tif_auto_epsg_4326(self):
         """内网回归（2026-11-26）：度坐标粗糙度 tif 不再套默认 4531。
@@ -1780,6 +1826,32 @@ class TestTimSectorEncoding(unittest.TestCase):
             sectors = fill.tim_sector_directions(path)
         self.assertIsNotNone(sectors)
         self.assertEqual(len(sectors), 3)
+
+
+class TestChainSiteEpsgArgv(unittest.TestCase):
+    """site 页 epsg → 站点写者 --epsg（全链唯一投影入口，2026-11-27）。"""
+
+    def _argv(self, **row):
+        row = dict({"name": "工程", "center-x": 40533190.0,
+                    "center-y": 5130516.0, "radius": 8000}, **row)
+        calls = eb.build_argv("site", [row], "MUPLocalDb_x_verify", False,
+                              "工程", [Path(".")], None, None)
+        self.assertEqual(len(calls), 1)
+        return calls[0]
+
+    def test_epsg_forwarded(self):
+        argv = self._argv(epsg=4528)
+        index = argv.index("--epsg")
+        self.assertEqual(argv[index + 1], "4528")
+
+    def test_absent_epsg_not_forwarded(self):
+        self.assertNotIn("--epsg", self._argv())
+
+    def test_epsg_and_wkt_file_are_exclusive(self):
+        errors, _warnings = eb.validate_tables(
+            {"site": [dict({"name": "工程", "_row": 1, "epsg": 4528,
+                            "wkt-file": "x.wkt"})]}, [Path(".")], None)
+        self.assertTrue([e for e in errors if "二选一" in e], errors)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,9 @@
 职责（纯函数，无 GUI 依赖，不修改任何链路文件）：
     1. chain_manifest.json 的装载与校验：板块 key → 流程文件 → 期望 flowPackages.id
        → 期望 ${runtime.*} 键集合。绑错文件时启动即 fail-closed，不再靠人手记忆。
-    2. GeoTIFF CRS 闸：读取 GeoKey 3072（ProjectedCSTypeGeoKey），非 4531 拒绝启动，
+    2. GeoTIFF CRS 闸：读取 GeoKey 3072（ProjectedCSTypeGeoKey）；缺省只要求「能在
+       内置投影参数表里解析」（与坐标同带由站点/写者复核，错带报带号冲突），
+       需要锁定某个 EPSG 时由调用方传 expected_epsg。user-defined/缺投影拒绝启动，
        并给出 gdal_translate / 纯字节修复两条路径。
     3. 运行前输入契约检查：地形投影、风机功率/推力曲线、粗糙度索引、配置导入分支。
 
@@ -21,8 +23,8 @@ import struct
 
 MANIFEST_FILENAME = "chain_manifest.json"
 
-# 目标投影：CGCS2000 / 3-degree Gauss-Kruger zone 43（样例项目现场 Observed）
-EXPECTED_TERRAIN_EPSG = 4531
+# 目标投影不再有仓库级默认值：站点/地形投影由项目实际数据（tif GeoKeys + 坐标
+# 带号前缀）决定，见 describe_terrain_crs（expected_epsg=None = 任一受支持 CRS 都收）。
 # GeoTIFF GeoKey 编号
 _GEOKEY_DIRECTORY_TAG = 34735
 _GEOKEY_PROJECTED_CS = 3072
@@ -335,10 +337,28 @@ def read_geotiff_crs(path):
         return info
 
 
-def describe_terrain_crs(path, expected_epsg=EXPECTED_TERRAIN_EPSG):
+def _supported_crs(epsg):
+    """EPSG 是否在项目的内置投影参数表（站点/绘图/覆盖换算用同一张表）。
+
+    None = 判不了（地形模块不可用）——按未知放行，不把「无法验证」当「不通过」。
+    """
+    try:
+        import mup_terrain_import as mti
+    except Exception:  # noqa: BLE001 —— 模块不可用时保持未知
+        return None
+    if mti.resolve_epsg_params(epsg) is not None:
+        return True
+    return epsg in getattr(mti, "GEOGRAPHIC_EPSGS", {})
+
+
+def describe_terrain_crs(path, expected_epsg=None):
     """地形 CRS 闸判定。
 
     返回 {"ok": bool, "epsg": int|None, "message": str}。
+
+    expected_epsg 缺省（None）= 接受任何内置参数表可解析的投影（坐标与投影同带由
+    站点/写者按坐标带号复核）；传具体 EPSG 时要求文件声明与它一致。user-defined /
+    缺投影仍然是硬拒——错投影的坐标在 MUP 里会被反算成错的图形（内网实测绘图框歪斜）。
     """
     path = str(path or "").strip()
     ext = os.path.splitext(path)[1].lower()
@@ -346,34 +366,54 @@ def describe_terrain_crs(path, expected_epsg=EXPECTED_TERRAIN_EPSG):
         return {
             "ok": False,
             "epsg": None,
-            "message": "地形文件不是 GeoTIFF（{}），无法校验投影；请改用带 EPSG:{} 的 .tif。".format(
-                ext or "未知后缀", expected_epsg
+            "message": "地形文件不是 GeoTIFF（{}），无法校验投影；请改用带 EPSG 声明的 .tif。".format(
+                ext or "未知后缀"
             ),
         }
     crs = read_geotiff_crs(path)
     if not crs.get("ok"):
+        hint = (_EPSG_FIX_HINT.format(epsg=expected_epsg) if expected_epsg is not None
+                else "可用 gdal_translate -a_srs EPSG:<项目实际投影> 输入.tif 输出.tif "
+                     "重新声明投影（改前备份原文件）。")
         return {
             "ok": False,
             "epsg": crs.get("epsg"),
             "message": "地形 CRS 闸未通过：{}（{}）。{}".format(
                 crs.get("error") or "无法读取投影",
                 os.path.basename(path),
-                _EPSG_FIX_HINT.format(epsg=expected_epsg),
+                hint,
             ),
         }
     epsg = crs.get("epsg")
-    if epsg == expected_epsg:
-        return {"ok": True, "epsg": epsg, "message": "地形 CRS 通过：EPSG:{}".format(epsg)}
-    return {
-        "ok": False,
-        "epsg": epsg,
-        "message": "地形 CRS 闸未通过：{} 的 Key 3072={}（期望 EPSG:{}）。{}".format(
-            os.path.basename(path),
-            epsg if epsg is not None else "缺失",
-            expected_epsg,
-            _EPSG_FIX_HINT.format(epsg=expected_epsg),
-        ),
-    }
+    if expected_epsg is not None:
+        if epsg == expected_epsg:
+            return {"ok": True, "epsg": epsg,
+                    "message": "地形 CRS 通过：EPSG:{}".format(epsg)}
+        return {
+            "ok": False,
+            "epsg": epsg,
+            "message": "地形 CRS 闸未通过：{} 的 Key 3072={}（期望 EPSG:{}）。{}".format(
+                os.path.basename(path),
+                epsg if epsg is not None else "缺失",
+                expected_epsg,
+                _EPSG_FIX_HINT.format(epsg=expected_epsg),
+            ),
+        }
+    supported = _supported_crs(epsg) if epsg is not None else False
+    if supported is False:
+        return {
+            "ok": False,
+            "epsg": epsg,
+            "message": "地形 CRS 闸未通过：{} 的 Key 3072={} 不在内置投影参数表"
+                       "（无法做覆盖换算/带号校验）；请确认 tif 投影，或改用受支持的 "
+                       "CGCS2000 高斯-克吕格 tif。可用 gdal_translate -a_srs "
+                       "EPSG:<项目实际投影> 输入.tif 输出.tif 重新声明投影（改前备份）。".format(
+                           os.path.basename(path),
+                           epsg if epsg is not None else "缺失"),
+        }
+    return {"ok": True, "epsg": epsg,
+            "message": "地形 CRS 通过：EPSG:{}（与站点坐标的带号一致性由站点/写者复核）"
+                       .format(epsg)}
 
 
 # ── 运行前输入契约 ───────────────────────────────────────────────────────
@@ -455,11 +495,10 @@ def check_run_contract(section_key, spec, runtime_config, work_dir=""):
         candidates = rc.get("terrainCandidates") or []
         problems.append(
             "板块 {} 的地形文件不唯一（{} 份候选：{}），需在项目参数中显式指定 terrainFile，"
-            "或保证只有一份通过 EPSG:{}。".format(
+            "或保证只有一份通过地形 CRS 闸（投影声明可解析、与坐标同带）。".format(
                 section_key,
                 len(candidates),
                 "、".join(os.path.basename(str(p)) for p in candidates[:6]),
-                EXPECTED_TERRAIN_EPSG,
             )
         )
     if spec.get("terrainCrsGate") and rc.get("terrainExplicitMissing"):

@@ -13,6 +13,7 @@ site,6,center-y,float,,,
 site,7,radius,float,,,
 site,8,wkt-file,path,,,
 site,9,replace,bool,,,副本库内删除同名站点后重建
+site,10,epsg,int,,,站点声明投影 EPSG（工程坐标系；写者按内置 CGCS2000 带前缀模板生成 MUP 目录同款 WKT，并校验中心坐标落在该带）；给了它就不用 wkt-file
 terrain,1,site,str,,,挂载目标站点名；--mount-stream 行必填
 terrain,2,mount-stream,str,,,OGC 地形流目录名（NASADEM30m / oro:NASADEM / SRTM30m / SRTM90m_Meteodyn）
 terrain,3,tif,path,,,GeoTIFF 路径（全局库模式；与 mount-stream / tiles 三选一）
@@ -128,7 +129,7 @@ mapping,6,x-min,float,,,
 mapping,7,x-max,float,,,
 mapping,8,y-min,float,,,
 mapping,9,y-max,float,,,
-mapping,10,height,float,,,
+mapping,10,height,float,Y,,绘图相对地表的高度（Quad_Origin_Z）=希望出图谱的高度，通常轮毂高（美迪问答第12期）；没有跨项目默认值，缺了写者拒绝
 mapping,11,step,float,,,
 mapping,12,label,str,,,
 mapping,13,hz-coord-type,int,,,

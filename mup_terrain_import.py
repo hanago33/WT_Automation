@@ -88,6 +88,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -127,6 +128,11 @@ __all__ = [
     "tm_inverse",
     "resolve_epsg_params",
     "load_official_wkt",
+    "build_prefixed_gk_wkt",
+    "wkt_epsg_number",
+    "wkt_false_easting",
+    "coordinate_band_problem",
+    "prefixed_epsg_from_easting",
     "build_plan",
     "apply_plan",
     "apply_ok",
@@ -150,6 +156,138 @@ DEFAULT_TARGET_EPSG = 4531
 # 缺省），无文件时降级用此常量——摆脱对 99_synthesis 临时研究目录的硬编码依赖。
 OFFICIAL_WKT_4531 = 'PROJCS["CGCS2000 / 3-degree Gauss-Kruger zone 43", GEOGCS["China Geodetic Coordinate System 2000", DATUM["China 2000", SPHEROID["CGCS2000", 6378137, 298.257222101, AUTHORITY["EPSG", "1024"]], AUTHORITY["EPSG", "1043"]], PRIMEM["Greenwich", 0, AUTHORITY["EPSG", "8901"]], UNIT["degree", 0.0174532925199433], AXIS["Geodetic longitude", EAST], AXIS["Geodetic latitude", NORTH], AUTHORITY["EPSG", "4490"]], UNIT["m", 1], PROJECTION["Transverse_Mercator", AUTHORITY["EPSG", "9807"]], PARAMETER["central_meridian", 129], PARAMETER["latitude_of_origin", 0], PARAMETER["scale_factor", 1], PARAMETER["false_easting", 43500000], PARAMETER["false_northing", 0], AUTHORITY["EPSG", "4531"], AXIS["Easting", EAST], AXIS["Northing", NORTH]]'
 DEFAULT_WKT_PATH = Path(__file__).with_name("wkt_4531_official.txt")
+
+# MUP 投影目录 WKT 的文本模板（CGCS2000 带前缀高斯-克吕格，3°/6°）。
+# 用 EPSG:4531 的参数生成后与 OFFICIAL_WKT_4531 **逐字节相同**（tests/test_projection_band.py
+# 钉住这个锚），所以其余带号（例：40 带 = EPSG:4528）可生成 MUP 目录同款文本——
+# 不再把 zone 43 写死到 40 带坐标上（内网 2026-11-27 实测：站点声明 4531、坐标与
+# 地形/机位都是 40 带，MUP 按错投影反算，绘图框显示歪斜）。
+_PREFIXED_GK_WKT_TEMPLATE = (
+    'PROJCS["CGCS2000 / {degree}-degree Gauss-Kruger zone {zone}", '
+    'GEOGCS["China Geodetic Coordinate System 2000", '
+    'DATUM["China 2000", SPHEROID["CGCS2000", 6378137, 298.257222101, '
+    'AUTHORITY["EPSG", "1024"]], AUTHORITY["EPSG", "1043"]], '
+    'PRIMEM["Greenwich", 0, AUTHORITY["EPSG", "8901"]], '
+    'UNIT["degree", 0.0174532925199433], AXIS["Geodetic longitude", EAST], '
+    'AXIS["Geodetic latitude", NORTH], AUTHORITY["EPSG", "4490"]], '
+    'UNIT["m", 1], PROJECTION["Transverse_Mercator", AUTHORITY["EPSG", "9807"]], '
+    'PARAMETER["central_meridian", {cm}], PARAMETER["latitude_of_origin", 0], '
+    'PARAMETER["scale_factor", 1], PARAMETER["false_easting", {fe}], '
+    'PARAMETER["false_northing", 0], AUTHORITY["EPSG", "{epsg}"], '
+    'AXIS["Easting", EAST], AXIS["Northing", NORTH]]'
+)
+_AUTHORITY_EPSG_RE = re.compile(r'AUTHORITY\["EPSG",\s*"(\d+)"\]')
+_FALSE_EASTING_RE = re.compile(r'PARAMETER\["false_easting",\s*(-?\d+(?:\.\d+)?)\]')
+
+
+def build_prefixed_gk_wkt(epsg: int) -> Optional[str]:
+    """EPSG → MUP 投影目录同款 WKT 文本；非「CGCS2000 带前缀 3°/6°」系列返回 None。
+
+    只覆盖有 4531 逐字节锚证的模板族（4513..4533 / 4491..4501）。其它 EPSG（CM 命名
+    系列、Xian80、UTM…）目录文本未取证，调用方应 fail-closed 用 --wkt-file。
+    """
+    try:
+        code = int(epsg)
+    except (TypeError, ValueError):
+        return None
+    series = None
+    for first, degree, first_zone, count in ((4513, 3, 25, 21), (4491, 6, 13, 11)):
+        index = code - first
+        if 0 <= index < count:
+            series = (degree, first_zone + index)
+            break
+    if series is None:
+        return None
+    params = resolve_epsg_params(code)
+    if params is None:
+        return None
+    degree, zone = series
+    cm = float(degree * zone) if degree == 3 else float(6.0 * zone - 3.0)
+    fe = float(zone * 1_000_000 + 500_000)
+    if abs(params[1] - cm) > 1e-9 or abs(params[2] - fe) > 1e-9:
+        return None  # 参数表与模板族不一致：不生成（fail-closed）
+    return _PREFIXED_GK_WKT_TEMPLATE.format(
+        degree=degree, zone=zone, cm=_plain_number(cm), fe=_plain_number(fe), epsg=code)
+
+
+def _plain_number(value: float) -> str:
+    """129.0 → "129"、43500000.0 → "43500000"（MUP 目录文本是无小数的整数写法）。"""
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+
+
+def wkt_epsg_number(wkt: str) -> Optional[int]:
+    """WKT 文本 → 顶层投影坐标系 EPSG（最后一条 AUTHORITY；无则 None）。"""
+    matches = _AUTHORITY_EPSG_RE.findall(str(wkt or ""))
+    if not matches:
+        return None
+    try:
+        return int(matches[-1])
+    except ValueError:
+        return None
+
+
+def wkt_false_easting(wkt: str) -> Optional[float]:
+    match = _FALSE_EASTING_RE.search(str(wkt or ""))
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def coordinate_band_problem(x: float, epsg: int) -> Optional[str]:
+    """坐标 X 与投影带号的一致性判据；一致 / 无法判断返回 None，否则给可执行原因。
+
+    带前缀的 GK（假东 = 带号×1e6+500000）要求 X 落在 [带号×1e6, (带号+1)×1e6)；
+    无前缀（假东 50 万）要求 [0, 1e6)。这条判据就是内网「坐标 40 带、投影声明 43 带」
+    的拦截点——错带数据在 MUP 里会按错投影反算，绘图框/图形全部失真。
+    """
+    params = resolve_epsg_params(int(epsg)) if epsg else None
+    if params is None:
+        return None  # 地理坐标系 / 未收录投影：没有带号可判
+    try:
+        value = float(x)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    fe = float(params[2])
+    if fe >= 1_000_000.0:
+        band = int(fe // 1_000_000)
+        lo, hi = float(band * 1_000_000), float((band + 1) * 1_000_000)
+        if lo <= value < hi:
+            return None
+        actual = int(value // 1_000_000) if abs(value) >= 1_000_000 else None
+        return ("坐标 X={:.3f} 不在 EPSG:{}（{} 带，东坐标前缀 {}，量程 [{:.0f}, {:.0f})）内{}"
+                "——投影带号与坐标不一致").format(
+                    value, int(epsg), band, band, lo, hi,
+                    "，该 X 属 {} 带".format(actual) if actual is not None else "")
+    if 0.0 <= value < 1_000_000.0:
+        return None
+    return ("坐标 X={:.3f} 不在 EPSG:{}（无带号前缀，假东 {:.0f}）的常用量程 [0, 1000000) 内"
+            "——投影带号与坐标不一致").format(value, int(epsg), fe)
+def prefixed_epsg_from_easting(x: float) -> Optional[int]:
+    """带号前缀东坐标（如 40533190）→ CGCS2000 带前缀系列 EPSG；判断不了返回 None。
+
+    3° 带系 EPSG 4513–4533 的带号是 25–45，6° 带系 EPSG 4491–4501 的带号是
+    13–23，两个量程不重叠，所以 x 的百万位前缀足以唯一确定系列与 EPSG。
+    只用于「解析不到投影时按坐标兜底」——显式声明的 EPSG 永远优先。
+    """
+    try:
+        value = float(x)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    band = int(abs(value) // 1_000_000)
+    if 25 <= band <= 45:
+        return 4513 + band - 25
+    if 13 <= band <= 23:
+        return 4491 + band - 13
+    return None
+
+
 OROGRAPHY_REL = "DATAFILES\\OROGRAPHY"
 # dbo.Files.Path 的分隔符口径（库内是反斜杠路径，与 OROGRAPHY_REL 一致）。
 # 收养模式要把「文件当前在 vault 里的相对路径」写进 Path，跨平台都得用反斜杠。
@@ -751,7 +889,7 @@ def _gk_series(first_epsg: int, first_zone: int, count: int, ellipsoid: str,
     out = {}
     for i in range(count):
         zone = first_zone + i
-        cm = float(degree * zone if degree == 3 else degree * (zone + 1) - 3)
+        cm = float(degree * zone if degree == 3 else 6.0 * zone - 3.0)
         fe = zone * 1_000_000.0 + 500_000.0 if prefixed else 500_000.0
         out[first_epsg + i] = (ellipsoid, cm, fe, 0.0, 1.0)
     return out
@@ -1747,15 +1885,20 @@ def _plan_site_mount(db: str, selector: str, meta: GeoTiffMeta, epsg: int,
     except Exception as exc:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD, f"无法读取 DataSource: {exc}")
 
-    if epsg != DEFAULT_TARGET_EPSG and not wkt_file:
-        return mw.ImportResult(
-            False, mw.ImportCode.UNSUPPORTED,
-            f"站点挂载需要官方投影 WKT；当前仅内置 EPSG:{DEFAULT_TARGET_EPSG}，"
-            "其余请用 --wkt-file 提供")
-    try:
-        wkt = load_official_wkt(wkt_file)
-    except Exception as exc:
-        return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
+    # 站点挂载要写 Sites.Projection（与地形文件同投影）：按 target EPSG 生成 MUP
+    # 目录同款 WKT（CGCS2000 带前缀 3°/6° 系列，4531 逐字节锚证）；其它投影仍要
+    # --wkt-file 提供官方文本（目录文本未取证 → fail-closed，不猜）。
+    wkt = build_prefixed_gk_wkt(epsg) if epsg else None
+    if not wkt:
+        if not wkt_file:
+            return mw.ImportResult(
+                False, mw.ImportCode.UNSUPPORTED,
+                f"站点挂载需要官方投影 WKT：EPSG:{epsg} 不在内置模板族"
+                f"（CGCS2000 带前缀 3°/6°）；请用 --wkt-file 提供")
+        try:
+            wkt = load_official_wkt(wkt_file)
+        except Exception as exc:
+            return mw.ImportResult(False, mw.ImportCode.INPUT, str(exc))
 
     # sqlcmd 把 SQL NULL 渲染为文本 'NULL'（4 字符）：无投影站点必须视为无投影，
     # 否则误判为已有投影，触发虚假 CONFLICT 强制 --allow-projection-overwrite（P1 修复）。

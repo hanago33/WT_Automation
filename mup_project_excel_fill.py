@@ -122,9 +122,9 @@ def _layer_tif_epsg(path: str) -> tuple[Optional[int], Optional[int], str, str]:
     try:
         parsed = terrain_io.parse_geotiff(Path(text))
     except Exception as exc:  # noqa: BLE001 —— 预览阶段不因单份 tif 崩掉整张表
-        return None, None, "", "tif 解析失败（{}），target-epsg 留空".format(exc)
+        return None, None, "", "tif 解析失败（{}）；target-epsg 用工程 EPSG 兜底（同带，需核对）".format(exc)
     if not parsed.ok:
-        return None, None, "", "tif 解析失败（{}），target-epsg 留空".format(parsed.message)
+        return None, None, "", "tif 解析失败（{}）；target-epsg 用工程 EPSG 兜底（同带，需核对）".format(parsed.message)
     meta = parsed.data["meta_obj"]
     declared = terrain_io.detect_tif_epsg(meta)
     auto, basis = terrain_io.infer_tif_epsg(meta)
@@ -503,11 +503,53 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     def _mast_hub(entry: dict) -> Optional[float]:
         return _num(entry.get("hubHeight")) or reference_hub
 
-    # --- project：只写工程名 -------------------------------------------------
-    rows["project"] = [{"name": project_name}]
-    warnings.append("project 行的 latitude/longitude 是模板占位值（写者的 Projects.Lat/Lon 只是"
-                    "「工程在地图上标在哪」，与站点/测风塔没有派生关系，项目文件夹也给不出），"
-                    "如需请手工改" + _PROJECT_SOURCE_NOTE)
+    # --- 项目投影（唯一口径 = 数据自己声明）----------------------------------
+    # 站点写者旧版硬编码 EPSG:4531：40 带坐标被按 43 带投影反算，MUP 里绘图框歪斜、
+    # 位置全部失真（内网 2026-11-27 实测）。这里先定一个 EPSG，再让站点/覆盖/工程
+    # 坐标都用它；来源：预览⑤人工 target_epsg > tif GeoKeys > terrain_selection 令牌。
+    domain_x = _num(summary.get("domain_center_x"))
+    domain_y = _num(summary.get("domain_center_y"))
+    project_epsg = (_epsg_value(overrides.get("target_epsg"))
+                    or _epsg_value(summary.get("terrain_epsg"))
+                    or _epsg_from_selection(summary.get("terrain_selection")))
+    if project_epsg is None:
+        errors.append(
+            "无法确定工程投影 EPSG：地形 tif 没有可解析的 EPSG 声明，也没有人工指定。"
+            "请在项目参数预览里填目标 EPSG（例如 40 带 = 4528），或换用带 GeoKeys 的 tif")
+    else:
+        problem = terrain_io.coordinate_band_problem(domain_x, project_epsg) \
+            if domain_x is not None else None
+        if problem:
+            errors.append("工程投影与坐标不一致：" + problem +
+                          "。请确认目标 EPSG（预览⑤）与坐标/地形文件是否同一带")
+        if terrain_io.build_prefixed_gk_wkt(project_epsg) is None:
+            warnings.append(
+                "工程投影 EPSG:{} 没有内置的 MUP 目录同款 WKT 模板（仅 CGCS2000 带前缀 "
+                "3°/6° 系列）：站点步会要求 --wkt-file，请在 site 页填官方 WKT 文件".format(
+                    project_epsg))
+
+    # --- project：工程名 + 地图定位（中心点转 WGS84，与站点同源）--------------
+    project_row = {"name": project_name}
+    project_location = None
+    params = terrain_io.resolve_epsg_params(project_epsg) if project_epsg else None
+    if domain_x is not None and domain_y is not None and params is not None:
+        try:
+            lat, lon = terrain_io.tm_inverse(float(domain_x), float(domain_y), params)
+            if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+                project_location = {"lat": round(lat, 6), "lon": round(lon, 6)}
+        except (TypeError, ValueError, ZeroDivisionError):
+            project_location = None
+    if project_location:
+        project_row["latitude"] = project_location["lat"]
+        project_row["longitude"] = project_location["lon"]
+        warnings.append(
+            "project 行的 latitude/longitude 由站点中心按工程投影 {} 反算 WGS84（仅决定工程在"
+            "地图上标在哪，与算例无关）".format(project_epsg))
+    else:
+        warnings.append("project 行的 latitude/longitude 是模板占位值（缺可用投影/中心，"
+                        "无法反算 WGS84；写者的 Projects.Lat/Lon 只是地图标记）"
+                        + _PROJECT_SOURCE_NOTE)
+    rows["project"] = [project_row]
 
     # --- site：工程名 + 空间计算域中心/内圆半径 ------------------------------
     center_x = _num(summary.get("domain_center_x"))
@@ -523,6 +565,10 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         site_row["center-y"] = center_y
     if radius is not None:
         site_row["radius"] = int(round(radius))
+    if project_epsg is not None:
+        # 站点投影 = 项目投影（同一 EPSG）：写者按 MUP 目录同款模板生成 WKT，并复核
+        # 中心 X 的带号；不再无条件写 EPSG:4531。
+        site_row["epsg"] = project_epsg
     rows["site"] = [site_row]
 
     # --- terrain：资料库选择优先；否则 tif 全局库模式 + 挂站点 -------------
@@ -542,7 +588,11 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     parsed_terrain_epsg = _epsg_value(summary.get("terrain_epsg"))
     terrain_epsg = (target_epsg_override
                     or parsed_terrain_epsg
-                    or _epsg_from_selection(summary.get("terrain_selection")))
+                    or _epsg_from_selection(summary.get("terrain_selection"))
+                    # 与工程投影同口径兜底（错带已在上方硬拦）：地形 target-epsg
+                    # 留空会让 terrain 写者回落 4531 —— 和站点声明不是同一个带时，
+                    # 要么被 tif GeoKeys 拒，要么按错投影解释 tif。
+                    or project_epsg)
     # 写者要求 target-epsg 与 tif GeoKeys 一致（user-defined 除外）：提前拦住，
     # 别等写完工作簿到 apply 阶段才被拒。
     terrain_plan_has_local = any(layer["kind"] == "local" for layer in terrain_layers)
@@ -699,7 +749,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                     layer["path"])
                 if epsg_problem:
                     errors.append(epsg_problem)
-                if not target_epsg_override and auto_epsg is None:
+                if not target_epsg_override and auto_epsg is None and project_epsg is None:
                     missing_epsg.append(_basename(layer["path"]))
                 rows["roughness"].append({
                     "site": site_name,
@@ -707,7 +757,8 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                     "geodata": None,
                     "tif": layer["path"],
                     "title": layer["title"],
-                    "target-epsg": target_epsg_override or auto_epsg,
+                    # tif 自身没声明投影时用工程 EPSG（同带），不再让写者回落 4531
+                    "target-epsg": target_epsg_override or auto_epsg or project_epsg,
                     "info-type": "roughvalue",
                     "file-order-index": index,
                     "stack": True if index else None,
@@ -779,7 +830,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                     target_epsg_override, auto_epsg, declared_epsg, epsg_basis, path)
                 if epsg_problem:
                     errors.append(epsg_problem)
-                if not target_epsg_override and auto_epsg is None:
+                if not target_epsg_override and auto_epsg is None and project_epsg is None:
                     missing_epsg.append(_basename(path))
                 rows["roughness"].append({
                     "site": site_name,
@@ -787,7 +838,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                     "geodata": None,
                     "tif": path,
                     "title": os.path.splitext(_basename(path))[0],
-                    "target-epsg": target_epsg_override or auto_epsg,
+                    "target-epsg": target_epsg_override or auto_epsg or project_epsg,
                     "info-type": "roughvalue",
                     "file-order-index": index,
                     "stack": True if index else None,
@@ -1013,6 +1064,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if turbine_hub is None:
             turbine_hub = _num(summary.get("turbine_hub_height"))
         turbine_rows: list[dict] = []
+        default_density_rows: list[str] = []
         for entry in turbine_entries:
             wtg_name = _basename(entry.get("wtg")) or "（未命名 .wtg）"
             model_name = (override_type or _text(entry.get("model"))
@@ -1043,6 +1095,8 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 wtg_density = summary_density
             row["air-density"] = (wtg_density if wtg_density is not None
                                   and wtg_density > 0 else DEFAULT_AIR_DENSITY)
+            if wtg_density is None or wtg_density <= 0:
+                default_density_rows.append("{} / {}".format(model_name, version_name))
             if turbine_hub is not None:
                 row["hub-height"] = turbine_hub
             turbine_rows.append(row)
@@ -1059,6 +1113,12 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 "（同版本多行 = 多密度，一次写完）".format(
                     len(turbine_rows), len({row["name"] for row in turbine_rows}),
                     "、".join(versions)))
+        if default_density_rows:
+            warnings.append(
+                "机型曲线空气密度：{} 的 .wtg/CFT 都没给 AirDensity，按标准空气密度 "
+                "{:g} kg/m³ 填写——这是物理默认值、不是项目值；Cp 曲线随密度标定，"
+                "实际空气密度不同时必须核对".format(
+                    "、".join(default_density_rows), DEFAULT_AIR_DENSITY))
         rows["turbine"] = turbine_rows
         if not _text(summary.get("thrust_curve")):
             if summary.get("thrust_curve_from_wtg") or any(
@@ -1211,6 +1271,34 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             nw_x, nw_y, se_x, se_y, _num(overrides.get("mapping_step")), warnings)
     mapping_row = {"site": site_name, "nw-x": nw_x, "nw-y": nw_y,
                    "se-x": se_x, "se-y": se_y}
+    # 绘图高度 = 想看的图谱高度（美迪问答第12期：例如风机轮毂高度；同范围步长下，
+    # 不同高度对网格加密作用相同）。旧版不填 → 写者落到金样默认 125 m，项目轮毂
+    # 140 m 时图谱高度就错了（内网 2026-11-27 实测）。
+    mapping_height = _num(overrides.get("mapping_height"))
+    height_source = "预览⑤人工指定"
+    if mapping_height is None:
+        # 绘图高度 = 想要的资源图谱高度；业务口径是风机轮毂高（美迪问答第12期）。
+        # .wtg 的 SuggestedHeights 优先于 CFT信息.txt 的测风塔测量高度——两者可能
+        # 不同（内网实测：塔 125 m、风机轮毂 140 m，旧链按 125 出图）。
+        turbine_hub = next((_num(item.get("hub_height")) for item in turbine_entries
+                            if _num(item.get("hub_height")) is not None), None)
+        if turbine_hub is not None:
+            mapping_height, height_source = turbine_hub, ".wtg SuggestedHeights"
+        elif reference_hub is not None:
+            mapping_height, height_source = reference_hub, "CFT信息.txt 测风塔高度（无轮毂高，兜底）"
+        else:
+            mapping_height = _num(summary.get("turbine_hub_height"))
+            height_source = "CFT信息.txt 轮毂高"
+    if mapping_height is not None:
+        mapping_row["height"] = float(mapping_height)
+        warnings.append(
+            "mapping.height={:g} m（{}）：绘图高度取「希望出图谱的高度」，项目口径为"
+            "轮毂高；如需另取高度请在预览⑤或 mapping 页改".format(
+                float(mapping_height), height_source))
+    else:
+        missing.append(
+            "绘图高度：CFT信息.txt 与 .wtg 都没给轮毂高，也没有人工指定——mapping.height "
+            "留空会让写者拒绝（旧默认 125 m 是金样值，不能当项目值用）")
     if standard_layout:
         # 绘图元素显式命名（生产金样 Mapping(1)）。成员关系写在 config 页：
         # 2026-11-26 起 config 步排在 mapping 之后，Mapping 布局的清单可以直接带上

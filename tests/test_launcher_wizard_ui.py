@@ -756,6 +756,10 @@ class WizardPanelHarness(unittest.TestCase):
             "mast_data": [{"mastName": "M1", "tim": "m1-tim.txt"}],
             "turbines": [{"name": "J1"}],
             "turbine_curve": "wtg.wtg",
+            # 绘图高度预填源：.wtg 的 SuggestedHeights（轮毂高），不是测风塔测量高
+            "turbine_curves": [{"wtg": "wtg.wtg", "model": "WT5000D220",
+                                "version": "A.4-Cp0.409", "hub_height": "140",
+                                "air_density": "1.225"}],
             "roughness_source": "builtin",
             "roughness_index": "ESA2020.txt",
             "utm_x": "1", "utm_y": "2", "domain_radius_r": "3",
@@ -785,6 +789,10 @@ class WizardPanelHarness(unittest.TestCase):
             "mast_data": [{"mastName": "M1", "tim": "m1-tim.txt"}],
             "turbines": [{"name": "J1"}],
             "turbine_curve": "wtg.wtg",
+            # 绘图高度预填源：.wtg 的 SuggestedHeights（轮毂高），不是测风塔测量高
+            "turbine_curves": [{"wtg": "wtg.wtg", "model": "WT5000D220",
+                                "version": "A.4-Cp0.409", "hub_height": "140",
+                                "air_density": "1.225"}],
             "roughness_source": "builtin",
             "roughness_index": "ESA2020.txt",
             "utm_x": "1", "utm_y": "2", "domain_radius_r": "3",
@@ -2014,6 +2022,10 @@ class WizardProjectSelectionBoundaryTests(unittest.TestCase):
             "mast_data": [],
             "turbines": [{"name": "J1"}],
             "turbine_curve": "wtg.wtg",
+            # 绘图高度预填源：.wtg 的 SuggestedHeights（轮毂高），不是测风塔测量高
+            "turbine_curves": [{"wtg": "wtg.wtg", "model": "WT5000D220",
+                                "version": "A.4-Cp0.409", "hub_height": "140",
+                                "air_density": "1.225"}],
             "roughness_source": "builtin",
             "roughness_index": "ESA2020.txt",
             "utm_x": "1", "utm_y": "2", "domain_radius_r": "3",

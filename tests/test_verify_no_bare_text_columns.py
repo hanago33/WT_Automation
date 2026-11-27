@@ -203,7 +203,8 @@ class TestRegisteredVerifiesSelectNoBareTextColumns(unittest.TestCase):
 
     def _mapping_plan(self):
         return mp.MappingPlan(
-            spec=mp.MappingSpec(site="站点|甲", nw_x=1.0, nw_y=2.0, se_x=3.0, se_y=4.0),
+            spec=mp.MappingSpec(site="站点|甲", nw_x=1.0, nw_y=2.0, se_x=3.0, se_y=4.0,
+                                height=125.0),
             element_id="el-1", site_id="site-1", case_id="case-1",
             configuration_id="cfg-1", label="绘图|乙", nb_step_x=3, nb_step_y=2,
             origin_x=1.0, origin_y=4.0, link_configuration=True)

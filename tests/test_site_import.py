@@ -74,6 +74,51 @@ class TestSiteSpecValidate(unittest.TestCase):
         self.assertTrue(any("(0, 0)" in i.message for i in issues), [i.message for i in issues])
 
 
+class TestEpsgMode(unittest.TestCase):
+    """2026-11-27（内网投影错带）：站点投影改为数据驱动 EPSG。
+
+    40 带工程必须写 EPSG:4528（CM 120 / 假东 40500000）的 MUP 目录同款 WKT；
+    坐标与带号不一致一律 fail-closed（旧版无条件写 4531，MUP 里绘图框歪斜）。
+    """
+
+    def _spec(self, **kwargs):
+        fields = dict(name="SITE_ZONE40", epsg=4528,
+                      center_x=40533190.0, center_y=5130516.0, radius=8000.0)
+        fields.update(kwargs)
+        return s.SiteSpec(**fields)
+
+    def test_zone40_epsg_passes_validate(self):
+        self.assertEqual(self._spec().validate(), [])
+
+    def test_zone40_plan_writes_zone40_wkt(self):
+        res = build(spec=self._spec())
+        self.assertTrue(res.ok, res.message)
+        sql = res.data["plan_obj"].sql
+        self.assertIn('zone 40', sql)
+        self.assertIn('PARAMETER["central_meridian", 120]', sql)
+        self.assertIn('PARAMETER["false_easting", 40500000]', sql)
+        self.assertIn('AUTHORITY["EPSG", "4528"]', sql)
+        self.assertNotIn('AUTHORITY["EPSG", "4531"]', sql)
+
+    def test_epsg_beats_conflicting_wkt_file_text(self):
+        # epsg 是投影唯一口径：给了 epsg 就按模板生成，覆盖随行带的旧 WKT
+        res = build(spec=self._spec(projection_wkt=WKT))
+        self.assertTrue(res.ok, res.message)
+        sql = res.data["plan_obj"].sql
+        self.assertIn('AUTHORITY["EPSG", "4528"]', sql)
+        self.assertNotIn('AUTHORITY["EPSG", "4531"]', sql)
+
+    def test_zone_mismatch_between_epsg_and_center_fails_closed(self):
+        issues = self._spec(epsg=4531).validate()
+        self.assertTrue(any("投影带号与坐标不一致" in i.message for i in issues),
+                        [i.message for i in issues])
+
+    def test_unsupported_epsg_is_rejected(self):
+        issues = self._spec(epsg=4326).validate()
+        self.assertTrue(any("没有内置" in i.message for i in issues),
+                        [i.message for i in issues])
+
+
 class TestBuildPlan(unittest.TestCase):
     def test_duplicate_name_without_replace_conflicts(self):
         res = build(responses=[[["existing-site-id"]]])

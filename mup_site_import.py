@@ -15,8 +15,10 @@ MUP「主面板 → 新建建模」最终落三张表：
   · 单事务 + 回滚脚本 + 写后校验（投影长度、Cases 中心联动、默认配置存在）。
   · 用户可输中文的文本列（站点名/描述/工况名/投影）一律走 `_sql_text()`：
     非 ASCII ⇒ UTF-16LE hex，与 sqlcmd stdin 的代码页无关（见该函数注释）。
-  · 投影：官方 EPSG:4531 WKT 725 字符（内嵌常量 OFFICIAL_WKT_4531；脚本同目录
-    wkt_4531_official.txt 存在时优先读文件），不依赖任何外部审查目录。
+  · 投影：按 `--epsg` 生成 MUP 目录同款 WKT（CGCS2000 带前缀 3°/6° 系列，模板以
+    EPSG:4531 的 725 字符官方文本逐字节锚证）；其余 EPSG 用 `--wkt-file` 提供官方
+    WKT。未给 epsg 时从 WKT 解析 EPSG，并**一律**跑「中心 X ↔ 投影带号」一致性判据：
+    40 带坐标配 43 带投影会 fail-closed（内网 2026-11-27 实测的错带即此）。
 """
 from __future__ import annotations
 
@@ -25,10 +27,11 @@ import json
 import os
 import tempfile
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_terrain_import as terrain_io
 import mup_weather_import as mw
 
 __all__ = ["SiteSpec", "SitePlan", "build_plan", "apply_plan", "run", "main"]
@@ -77,6 +80,10 @@ class SiteSpec:
     access_level: int = 0
     owner_id: Optional[str] = None
     case_name: str = DEFAULT_CASE_NAME
+    # 2026-11-27（内网投影错带）：站点投影必须与坐标同带。给了 EPSG 就按 MUP 目录同款
+    # 模板生成 WKT（build_prefixed_gk_wkt，4531 逐字节锚证）；不给时从 WKT 文本解析，
+    # 两者都跑「坐标 X ↔ 带号」一致性判据——错带 fail-closed，不再静默写 4531。
+    epsg: Optional[int] = None
 
     def validate(self) -> list[mw.ImportIssue]:
         issues: list[mw.ImportIssue] = []
@@ -86,12 +93,27 @@ class SiteSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "访问级别只能是 0/1/2"))
         if float(self.radius) <= 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "站点半径必须大于 0（当前 %s）" % self.radius))
-        if self.projection_wkt:
-            if "PROJCS[" not in self.projection_wkt or "4531" not in self.projection_wkt:
-                issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "投影 WKT 不是 EPSG:4531"))
-            if abs(float(self.center_x)) < 1e-6 and abs(float(self.center_y)) < 1e-6:
-                issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
-                                             "EPSG:4531 投影下中心坐标不能为 (0, 0)"))
+        if self.epsg is not None and terrain_io.build_prefixed_gk_wkt(self.epsg) is None:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                "EPSG:{} 没有内置的 MUP 目录同款 WKT 模板（仅 CGCS2000 带前缀 3°/6° 系列）；"
+                "请用 --wkt-file 提供该投影的官方 WKT".format(self.epsg)))
+        if self.projection_wkt and "PROJCS[" not in self.projection_wkt:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "投影 WKT 不是 PROJCS[...]"))
+        effective = int(self.epsg) if self.epsg is not None else (
+            terrain_io.wkt_epsg_number(self.projection_wkt)
+            if self.projection_wkt else None)
+        if self.projection_wkt and effective is None:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT, "投影 WKT 没有 EPSG 编号，无法与坐标带号对照"))
+        if effective is not None and abs(float(self.center_x)) < 1e-6 \
+                and abs(float(self.center_y)) < 1e-6:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT,
+                                         "投影坐标系下中心坐标不能为 (0, 0)"))
+        elif effective is not None:
+            problem = terrain_io.coordinate_band_problem(self.center_x, effective)
+            if problem:
+                issues.append(mw.ImportIssue(mw.ImportCode.INPUT, problem))
         return issues
 
 
@@ -181,6 +203,10 @@ def build_plan(spec: SiteSpec, db: str, owner_id: Optional[str] = None,
     issues = spec.validate()
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
+    if spec.epsg is not None:
+        # 显式 EPSG 是投影的唯一口径：按 MUP 目录同款模板生成 WKT（覆盖 --wkt-file 文本，
+        # 避免「EPSG 说 40 带、写的 WKT 还是 43 带」这种自相矛盾的计划）。
+        spec = dc_replace(spec, projection_wkt=terrain_io.build_prefixed_gk_wkt(spec.epsg) or "")
 
     try:
         existing = mw._query_rows(
@@ -387,6 +413,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--danger-write-prod", action="store_true",
                    help="允许写生产库 MUPLocalDb（需人工授权）")
     p.add_argument("--replace", action="store_true", help="副本库内删除同名站点后重建")
+    p.add_argument("--epsg", type=int,
+                   help="站点投影 EPSG。CGCS2000 带前缀 3°/6° 系列（4491..4501 / "
+                        "4513..4533）按 MUP 目录同款 WKT 生成；其它投影用 --wkt-file。"
+                        "给了 EPSG 就以它为准，并校验中心 X 的带号与之一致")
     p.add_argument("--owner-login",
                    help="OwnerId/CreatorId 用的 MUP 登录名（多账号库必须给；缺省读 "
                         "MUP_OWNER_LOGIN）")
@@ -397,15 +427,24 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
-    try:
-        wkt = load_official_wkt(Path(args.wkt_file))
-    except Exception as exc:
-        print(f"[FAIL] {exc}")
-        return 2
+    wkt = ""
+    if args.epsg is not None:
+        wkt = terrain_io.build_prefixed_gk_wkt(args.epsg) or ""
+        if not wkt:
+            print("[FAIL] EPSG:{} 没有内置的 MUP 目录同款 WKT 模板（仅 CGCS2000 带前缀 "
+                  "3°/6° 系列）；请用 --wkt-file 提供该投影的官方 WKT".format(args.epsg))
+            return 2
+    else:
+        try:
+            wkt = load_official_wkt(Path(args.wkt_file))
+        except Exception as exc:
+            print(f"[FAIL] {exc}")
+            return 2
     spec = SiteSpec(
         name=args.name, description=args.description, projection_wkt=wkt,
         center_x=args.center_x, center_y=args.center_y, radius=args.radius,
         access_level=ACCESS_LEVELS[args.access_level], case_name=args.case_name,
+        epsg=args.epsg,
     )
     result = run(spec, args.db, apply=args.apply, replace=args.replace,
                  out_dir=Path(args.out_dir) if args.out_dir else None,

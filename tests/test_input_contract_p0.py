@@ -60,7 +60,8 @@ class GeoTiffCrsTests(unittest.TestCase):
         verdict = C.describe_terrain_crs(path)
         self.assertFalse(verdict["ok"])
         self.assertIn("32767", verdict["message"])
-        self.assertIn("gdal_translate -a_srs EPSG:4531", verdict["message"])
+        # 目标投影由项目数据决定，不再硬点名 4531；提示改成通用模板
+        self.assertIn("gdal_translate -a_srs EPSG:<项目实际投影>", verdict["message"])
         self.assertIn("Key 3072", verdict["message"])
 
     def test_missing_geokeys_rejected(self):
@@ -158,8 +159,10 @@ class TerrainSelectionTests(unittest.TestCase):
         self.assertNotIn("terrainAmbiguous", rc)
 
     def test_two_invalid_tifs_are_ambiguous_not_first(self):
+        # 两个都不可解析（user-defined）才判不唯一；受支持的任意投影（如 UTM 32650）
+        # 现在是合法候选（投影由项目数据决定，不再硬门 4531）。
         self._terrain("a.tif", 32767)
-        self._terrain("b.tif", 32650)
+        self._terrain("b.tif", 32769)
         res = P.parse_project_work_dir(self.tmp)
         rc = res["runtime_config"]
         self.assertNotIn("sourceFilePath", rc)

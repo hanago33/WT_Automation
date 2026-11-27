@@ -304,7 +304,7 @@ python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
 |---|---|---|---|
 | `name` | str | ✔ | 工程名（`dbo.Projects.Name`，无唯一约束） |
 | `access-level` | enum | | `public/group/private`；枚举语义未经 GUI 验证 |
-| `latitude` / `longitude` | float | | |
+| `latitude` / `longitude` | float | | 工程在地图上的标记点（与算例无关）。`mup_project_excel_fill` 由站点中心按工程 EPSG 反算 WGS84 填入；反算不出时才用模板占位值 |
 | `replace` | bool | | 副本库内删同名工程后重建；工程有从属行时拒绝（见下） |
 
 > **Owner 归属**：工程行（以及站点/气象/机型/地形/粗糙度）的 `OwnerId`/`CreatorId` 按
@@ -331,7 +331,8 @@ python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
 | `case-name` | str | | 缺省 `WT` |
 | `access-level` | enum | | |
 | `center-x` / `center-y` / `radius` | float | | 圆形范围 |
-| `wkt-file` | path | | 多边形范围 |
+| `wkt-file` | path | | 官方投影 WKT 文本（`--wkt-file`）；与 `epsg` 二选一 |
+| `epsg` | int | | 站点声明投影 EPSG，**投影的唯一口径**（2026-11-27）：写者按内置 MUP 目录同款模板生成 WKT（CGCS2000 带前缀 3° 带系 4513–4533、6° 带系 4491–4501；4531 的 725 字符官方文本逐字节锚证），并校验 `center-x` 落在该带（40 带 = 4528 / CM 120 / 假东 40500000）。非模板族 EPSG 写者 `INPUT` 拒绝 → 改用 `wkt-file`。`mup_project_excel_fill` 会按工程解析值自动填本列 |
 | `replace` | bool | | 副本库内删同名站点后重建 |
 
 ### 5.3 terrain
@@ -433,7 +434,7 @@ python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
   **`unknown`**（那些名字可能正好补上空格，不能判死），此时 `missing` 仍列出已解析
   分幅留下的空格，但不构成结论；
 - 没填 `area-latlon` 或 `tile-deg` 非法 ⇒ **`unknown`，绝不退化成 `covered`**。
-  原因：本机没有 `pyproj`，站点/绘图坐标是 EPSG:4531 米、分幅名是经纬度，
+  原因：本机没有 `pyproj`，站点/绘图坐标是项目投影（预览⑤ target EPSG）的米、分幅名是经纬度，
   **两者在仓内没有任何换算通路**，覆盖范围只能由用户填。
 
 **校验判据**（纯静态，不读库）：
@@ -885,10 +886,21 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `site` | str | | |
 | `nw-x` / `nw-y` / `se-x` / `se-y` | float | | 矩形角点 |
 | `x-min` / `x-max` / `y-min` / `y-max` | float | | 或直接给范围 |
-| `height` / `step` | float | | |
+| `height` | float | ✔ | 绘图**相对地表的高度**（`Quad_Origin_Z`），= 希望出图谱的高度，通常取轮毂高（美迪问答第 12 期 Q4）。**没有跨项目默认值**（旧默认 125 m 只是 test 站金样值）：缺了写者 `INPUT` 拒绝。`mup_project_excel_fill` 优先取 .wtg 的 SuggestedHeights（风机轮毂高），其次 CFT信息.txt 的轮毂高，取不到进 `missing`（测风塔测量高度只在没有轮毂高时兜底，并在告警里注明来源） |
+| `step` | float | | 网格步长，缺省 100 m；角点跨度不是步长整数倍时写者拒绝 |
 | `label` | str | | |
 | `hz-coord-type` / `config-name` | int/str | | |
 | `no-link` / `allow-no-reference-element` | bool | | |
+
+> **绘图范围怎么来（对齐美迪问答与 MUP 帮助）**：`mup_project_excel_fill` 用
+> CoordKit / `wt_spatial_domain_calc` 同一套算法——全部机位+测风塔的包围盒向外扩
+> 2500 m 缓冲、取长边为正方形边长、固定 NW/SE 角点、角点就近 100 m 取整；站点半径
+> R = √2/2×边长（正方形外接圆）。美迪问答第 1 期 Q4 要求绘图包含场区与风机排布、
+> 未来可能排布区域、以及（在场区外的）测风塔；第 12 期 Q4 明确绘图高度=想要的资源
+> 图谱高度（通常轮毂高）。绘图元素在**项目投影**下是轴对齐矩形（`Quad_Edge1=(1,0,0)`
+> 东、`Quad_Edge2=(0,1,0)` 北）；MUP 用站点声明的投影把矩形反算到地图上——**投影
+> 错带（40 带坐标按 43 带声明）会让轴对齐矩形在地图视图里旋转/拉伸成「歪斜」**，
+> 修法是把 `site.epsg`/工程 EPSG 设成数据实际所在的带，不是改绘图算法。
 
 ### 5.9 cfd
 

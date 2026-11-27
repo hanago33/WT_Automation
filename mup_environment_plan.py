@@ -19,7 +19,6 @@ import os
 import re
 from typing import Any, Iterable, Optional
 
-DEFAULT_EPSG = 4531
 # 覆盖判定的网格采样密度：32×32=1024 点，分幅推荐用它算「新增覆盖比例」。
 COVERAGE_GRID = 32
 # 推荐时忽略巨小的边际收益（避免把擦边的分幅塞满列表）。

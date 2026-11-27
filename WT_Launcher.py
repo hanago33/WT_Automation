@@ -46,6 +46,7 @@ import wt_project_workdir_parser
 import wt_wizard_defaults as wwd
 import mup_environment_plan as mep
 import mup_input_contract
+import mup_terrain_import as terrain_io
 import mup_section_readiness
 import mup_sql
 import wt_simple_options
@@ -1262,9 +1263,11 @@ def _register_vault_files(rows, db, vault_root, epsg, runner=None, name=None,
 
 
 def _project_target_epsg(summary=None, crs_reader=None, default=DEFAULT_REGISTER_EPSG):
-    """项目解析出的目标 EPSG（取不到就用 default=4531）。
+    """项目解析出的目标 EPSG：显式值/tif 声明 > 中心坐标带号前缀 > default。
 
     crs_reader 可注入（测试用假实现）：crs_reader(path) → {"epsg": int|None}。
+    默认值 4531 只在完全没有坐标线索时兜底，不再无条件套用（旧行为会把
+    40 带工程按 43 带显示）。
     """
     data = summary or {}
     for key in ("target_epsg", "terrain_epsg"):
@@ -1288,6 +1291,17 @@ def _project_target_epsg(summary=None, crs_reader=None, default=DEFAULT_REGISTER
         # user-defined（32767）不是可用的目标投影，按「取不到」处理。
         if epsg > 0 and epsg != 32767:
             return epsg
+    # 解析不到投影时按站点中心 X 的带号前缀兜底（40 带 → 4528）。旧默认 4531
+    # 会把 40 带工程当 43 带显示（内网绘图框歪斜/位置错位的成因），
+    # 只有前缀判断不了（无中心坐标 / 非带前缀坐标）才退回 default。
+    try:
+        center_x = float(data.get("domain_center_x"))
+    except (TypeError, ValueError):
+        center_x = None
+    if center_x is not None:
+        inferred = terrain_io.prefixed_epsg_from_easting(center_x)
+        if inferred is not None:
+            return inferred
     return int(default)
 
 
@@ -5748,6 +5762,7 @@ class LauncherApp:
             ("roughnessSource", "roughness_source"),
             ("roughnessIndexFile", "roughness_index"),
             ("mappingStep", "mapping_step"),
+            ("mappingHeight", "mapping_height"),
             # 解析值的人工覆盖（预览⑤）：文件名/tif 投影不符合约定时使用。
             ("terrainName", "terrain_name"),
             ("targetEpsg", "target_epsg"),
@@ -6228,7 +6243,7 @@ class LauncherApp:
                  font=("Microsoft YaHei UI", 8), anchor="w", justify="left").pack(
                      side=tk.LEFT, fill=tk.X, expand=True)
 
-        # 覆盖判定用的目标 EPSG（与③同口径：人工覆盖 > tif GeoKeys > 默认 4531）。
+        # 覆盖判定用的目标 EPSG（与③同口径：人工覆盖 > tif GeoKeys > 中心坐标带号前缀 > 4531）。
         try:
             import mup_input_contract as _mic_epsg
             _crs_reader_for_plan = _mic_epsg.read_geotiff_crs
@@ -7144,6 +7159,7 @@ class LauncherApp:
             "roughnessSource": "粗糙度源（库内显示名）",
             "roughnessIndexFile": "粗糙度索引文件",
             "mappingStep": "绘图步长（米）",
+            "mappingHeight": "绘图高度（米）",
             "terrainName": "地形名称",
             "targetEpsg": "目标 EPSG",
             "turbineType": "机型名称",
@@ -7458,6 +7474,20 @@ class LauncherApp:
                     self._datalayer_dlg("showerror", "项目参数预览",
                                         "绘图步长必须是正数：{}".format(step))
                     return
+            height = str(current.get("mappingHeight") or "").strip()
+            height_value = -1.0
+            if height:
+                try:
+                    height_value = float(height)
+                except ValueError:
+                    height_value = -1.0
+            if height_value < 0:
+                self._datalayer_dlg(
+                    "showerror", "项目参数预览",
+                    "绘图高度必填且不能为负：{}\n"
+                    "它是绘图相对地表的高度，决定要出哪个高度的资源图谱（通常取轮毂高度）；"
+                    "CFT信息.txt/.wtg 没给出轮毂高时必须手工填。".format(height or "（空）"))
+                return
             epsg_text = str(current.get("targetEpsg") or "").strip()
             if epsg_text:
                 try:
@@ -14969,6 +14999,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             # 项目参数预览的可修改值：未保存的键不传，交给生成器/写者的默认口径。
             for key in ("cfd_threads", "synthesis_parallel_core",
                         "roughness_source", "roughness_index", "mapping_step",
+                        "mapping_height",
                         "terrain_name", "target_epsg", "turbine_type", "cp_version",
                         # 详细设置（子弹窗）→ 工作簿生成器；空值不传 = 走默认口径。
                         "cfd_directions", "cfd_stability", "cfd_min_h_res",

@@ -90,7 +90,10 @@ class MappingSpec:
     nw_y: float
     se_x: float
     se_y: float
-    height: float = 125.0
+    # 必填：绘图相对地表的高度（Quad_Origin_Z）。美迪问答第12期 Q4：设置值取决于
+    # 希望得到哪个高度的风资源图谱（通常轮毂高度），没有跨项目通用的默认值。
+    # 旧默认 125.0 是 test 站金样的值，不是模板参数——缺省一律 fail-closed。
+    height: Optional[float] = None
     step: float = 100.0
     label: str = ""
     hz_coord_type: int = DEFAULT_HZ_COORD_TYPE
@@ -146,7 +149,7 @@ class MappingSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "站点名称/Id 不能为空"))
         for name, value in (("西北角X", self.nw_x), ("西北角Y", self.nw_y),
                             ("东南角X", self.se_x), ("东南角Y", self.se_y),
-                            ("高度", self.height), ("步长", self.step)):
+                            ("步长", self.step)):
             try:
                 val = float(value)
                 if not math.isfinite(val):
@@ -173,14 +176,22 @@ class MappingSpec:
         except (ValueError, TypeError):
             pass
 
-        try:
-            h = float(self.height)
-            if not (math.isfinite(h) and ELEMENT_HEIGHT_MIN <= h <= ELEMENT_HEIGHT_MAX):
-                issues.append(mw.ImportIssue(
-                    mw.ImportCode.INPUT,
-                    "高度 %s m 超出 GUI 允许区间 %s-%s" % (self.height, ELEMENT_HEIGHT_MIN, ELEMENT_HEIGHT_MAX)))
-        except (ValueError, TypeError):
-            pass
+        if self.height is None:
+            issues.append(mw.ImportIssue(
+                mw.ImportCode.INPUT,
+                "绘图高度（Quad_Origin_Z）必填：元素中的绘图高度是绘图相对地表的高度，"
+                "取决于希望得到哪个高度的风资源图谱（美迪问答第12期 Q4，通常取轮毂高度）。"
+                "Excel 链从 CFT信息.txt / .wtg 取轮毂高；取不到时须在项目参数预览里手工指定，"
+                "不能沿用金样的 125 m。"))
+        else:
+            try:
+                h = float(self.height)
+                if not (math.isfinite(h) and ELEMENT_HEIGHT_MIN <= h <= ELEMENT_HEIGHT_MAX):
+                    issues.append(mw.ImportIssue(
+                        mw.ImportCode.INPUT,
+                        "高度 %s m 超出 GUI 允许区间 %s-%s" % (self.height, ELEMENT_HEIGHT_MIN, ELEMENT_HEIGHT_MAX)))
+            except (ValueError, TypeError):
+                issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "高度不是数值: %s" % (self.height,)))
 
         try:
             if int(self.hz_coord_type) not in (0, 1, 2):
@@ -583,7 +594,9 @@ def _build_parser() -> argparse.ArgumentParser:
     bounds.add_argument("--x-max", dest="x_max", type=float, default=None, help="XMax")
     bounds.add_argument("--y-min", dest="y_min", type=float, default=None, help="YMin")
     bounds.add_argument("--y-max", dest="y_max", type=float, default=None, help="YMax")
-    p.add_argument("--height", type=float, default=125.0, help="高度 m（Quad_Origin_Z）")
+    p.add_argument("--height", type=float, default=None,
+                   help="绘图相对地表的高度 m（Quad_Origin_Z）**必填**：通常取轮毂高度；"
+                        "没有跨项目默认值（旧默认 125 只是金样值）")
     p.add_argument("--step", type=float, default=100.0, help="步长 m（两条边同值）")
     p.add_argument("--label", default="", help="留空自动 Mapping(n)")
     p.add_argument("--hz-coord-type", type=int, default=DEFAULT_HZ_COORD_TYPE)

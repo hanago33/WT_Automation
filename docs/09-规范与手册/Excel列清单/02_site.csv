@@ -8,3 +8,4 @@ site,6,center-y,float,,,
 site,7,radius,float,,,
 site,8,wkt-file,path,,,
 site,9,replace,bool,,,副本库内删除同名站点后重建
+site,10,epsg,int,,,站点声明投影 EPSG（工程坐标系；写者按内置 CGCS2000 带前缀模板生成 MUP 目录同款 WKT，并校验中心坐标落在该带）；给了它就不用 wkt-file
