@@ -139,9 +139,9 @@ class TestChainOwnerLogin(unittest.TestCase):
         captured = []
         real = eb._run_interface
 
-        def spy(script, argv, work_dir, runner=None, extra_env=None):
+        def spy(script, argv, work_dir, runner=None, extra_env=None, dispatch=None):
             captured.append(dict(extra_env or {}))
-            return real(script, argv, work_dir, runner=runner)
+            return real(script, argv, work_dir, runner=runner, dispatch=dispatch)
 
         out_dir = Path(tempfile.mkdtemp())
         path = helper._write_book({"site": [helper.SAMPLE_SITE]})
