@@ -107,6 +107,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -5243,6 +5244,188 @@ def _skip_reason(sheet: str, skip_kind: str, tables: dict,
             .format(state=page_state))
 
 
+def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
+                           timeout_min, poll_seconds, send_runner=None,
+                           on_progress=None):
+    """链内「发送计算」步：一个宿主进程批量发送并守到终态（CFD / 综合）。
+
+    复用内网已验收的 MupSendHost.exe 通路（``mup_send_host.run_send_batch``）：
+    每个对象恰好一次 ``Add``，同一高程父对象统一提交，客户端进程一直存活到
+    全部对象终态——这是 ``ExecutionStatus=2`` 能写回库的前提。
+
+    返回 ``(ok, entry)``：``entry`` 直接进 ``step["calls"]``（receipt 去掉逐条
+    events，避免 manifest 被几十万字符的事件流撑爆；完整事件仍在宿主日志里）。
+    progress 回调只作观测面，异常不影响判定。
+    """
+    import mup_send_host as send_mod
+
+    runner = send_runner or send_mod.run_send_batch
+    states = {}
+    job_ids = {}
+    total = max(1, len(subjects))
+    started = time.monotonic()
+    last_publish = [0.0]
+    # MTDComputationService.ComputationStatus -> DB 面状态词（format_gate_detail 认）
+    word = {0: "pending", 1: "pending", 2: "running", 3: "running", 4: "running",
+            5: "running", 6: "failed", 7: "cancelled", 8: "cancelled", 9: "done"}
+
+    def _publish(force=False):
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if not force and now - last_publish[0] < 5.0:
+            return
+        last_publish[0] = now
+        done = sum(1 for value in states.values() if value == "done")
+        payload = {
+            "states": dict(states),
+            "percent": int(round(100.0 * done / total)),
+            "jobs": dict(job_ids),
+            "elapsedSeconds": round(now - started, 1),
+        }
+        try:
+            on_progress(payload)
+        except Exception:  # noqa: BLE001 —— 进度面故障不得打断发送
+            pass
+
+    def _on_event(event):
+        if not isinstance(event, dict):
+            return
+        name = event.get("event")
+        subject_id = str(event.get("subjectId") or "")
+        if name == "subject" and subject_id:
+            states.setdefault(subject_id, "pending")
+            _publish()
+        elif name == "start" and event.get("hpcJobId") not in (None, -1):
+            key = subject_id or str(event.get("target") or "elevation")
+            job_ids[key] = event.get("hpcJobId")
+            _publish()
+        elif name == "poll":
+            if subject_id:
+                status = event.get("status")
+                final_status = event.get("finalStatus")
+                if isinstance(final_status, int) and final_status in (6, 7, 8, 9):
+                    states[subject_id] = word.get(final_status, "unknown")
+                elif isinstance(status, int):
+                    states[subject_id] = word.get(status, "pending")
+                if event.get("hpcJobId") not in (None, -1):
+                    job_ids[subject_id] = event.get("hpcJobId")
+            _publish()
+        elif name == "result":
+            rows = event.get("subjects")
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    sid = str(row.get("subjectId") or "")
+                    if not sid:
+                        continue
+                    if bool(row.get("ok")):
+                        states[sid] = "done"
+                    else:
+                        raw = row.get("finalStatus")
+                        if not isinstance(raw, int) or raw in (0, 1, 2, 3, 4, 5):
+                            raw = row.get("status")
+                        states[sid] = word.get(raw, "failed") if isinstance(raw, int) else "failed"
+                    if row.get("hpcJobId") not in (None, -1):
+                        job_ids[sid] = row.get("hpcJobId")
+            _publish(force=True)
+
+    for sid in subjects:
+        states[str(sid)] = "pending"
+
+    receipt = None
+    error = ""
+    try:
+        receipt = runner(kind=kind, db=db, case=case, subjects=list(subjects),
+                         login=login, mode=mode, timeout_min=timeout_min,
+                         poll_seconds=poll_seconds, on_event=_on_event)
+    except Exception as exc:  # noqa: BLE001 —— 发送通道自身异常也要落一条明确原因
+        error = "{}: {}".format(type(exc).__name__, exc)
+        for sid in states:
+            if states[sid] in ("pending", "running"):
+                states[sid] = "failed"
+        _publish(force=True)
+
+    ok = bool(receipt and receipt.get("ok"))
+    slim = dict(receipt or {})
+    slim.pop("events", None)
+    entry = {
+        "kind": kind,
+        "subjects": list(subjects),
+        "ok": ok,
+        "exit_code": slim.get("exitCode"),
+        "code": slim.get("reason") or ("error" if error else None),
+        "message": error or _send_step_message(kind, slim),
+        "sent": list(slim.get("sent") or []),
+        "skipped": list(slim.get("skipped") or []),
+        "counts": {
+            "requested": len(subjects),
+            "sent": len(slim.get("sent") or []),
+            "skipped": len(slim.get("skipped") or []),
+            "done": sum(1 for value in states.values() if value == "done"),
+            "failed": sum(1 for value in states.values() if value == "failed"),
+        },
+        "jobs": dict(job_ids),
+        "receipt": slim,
+    }
+    return ok, entry
+
+
+def _default_send_login():
+    """发送步的 MUP 登录名：环境变量 MUP_SEND_LOGIN > 当前连接配置的登录名。"""
+    env_login = str(os.environ.get("MUP_SEND_LOGIN") or "").strip()
+    if env_login:
+        return env_login
+    try:
+        import mup_send_console
+        return str((mup_send_console.profile_defaults() or {}).get("login") or "").strip()
+    except Exception:  # noqa: BLE001 —— 连接配置不可用时留给宿主报明确的配置错误
+        return ""
+
+
+def _send_step_message(kind, receipt):
+    """发送步的一句话结论（报告/向导直接说人话）。"""
+    label = "CFD" if kind == "cfd" else "综合"
+    if not receipt:
+        return "{}发送没有返回结果".format(label)
+    reason = str(receipt.get("reason") or "")
+    if reason == "nothing_to_send":
+        return "{}对象全部已有结果，本次无需发送".format(label)
+    if receipt.get("ok"):
+        counts = len(receipt.get("sent") or [])
+        skipped = len(receipt.get("skipped") or [])
+        text = "{}发送完成：{} 个对象已算完".format(label, counts)
+        if skipped:
+            text += "（{} 个已有结果，跳过）".format(skipped)
+        return text
+    return "{}发送失败：{}{}".format(
+        label, reason or "未知原因", _first_failed_check(receipt))
+
+
+def _first_failed_check(receipt):
+    """从 receipt 里挑第一条未通过的对象预检，写成「对象 X 的检查项：说明」。
+
+    发送失败时只给 `preflight_failed` 这样一个词，内网现场无法定位是哪个对象、
+    哪一道检查；预检逐项都带 detail，原样转述（截断到 200 字）。
+    """
+    preflight = receipt.get("preflight") or {}
+    for row in preflight.get("checks") or []:
+        if not isinstance(row, dict) or row.get("ok"):
+            continue
+        subject = str(row.get("subject") or "").strip()
+        for check in row.get("checks") or []:
+            if not isinstance(check, dict) or check.get("ok"):
+                continue
+            name = str(check.get("name") or "").strip()
+            detail = str(check.get("detail") or check.get("message") or "").strip()
+            text = "（{} 的 {}：{}）".format(subject[:36] or "对象", name or "预检",
+                                           (detail or "未通过")[:200])
+            return text
+        return "（{} 的预检未通过）".format(subject[:36] or "对象")
+    return ""
+
+
 def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_root: Optional[str] = None, mup_dir: Optional[str] = None,
               query_rows: Optional[Callable] = None,
@@ -5260,8 +5443,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               vault_preflight: bool = False,
               vault_on_existing: str = "fail",
               turbine_on_existing: str = "fail",
+              send_cfd: bool = False,
+              send_synthesis: bool = False,
+              send_runner: Optional[Callable] = None,
+              send_login: Optional[str] = None,
+              send_timeout_min: float = 240.0,
+              send_poll_seconds: float = 20.0,
               on_step_start: Optional[Callable] = None,
-              on_step: Optional[Callable] = None) -> dict:
+              on_step: Optional[Callable] = None,
+              on_compute: Optional[Callable] = None) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     allow_prod（`--danger-write-prod`）：显式允许目标库是生产库 MUPLocalDb。缺省
@@ -5311,6 +5501,17 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     （旧 manifest 残留等）给空清单——空 ≠ 用户没填，是本轮没读到（见 stopped）。
     `missing` 只留前 TILE_MISSING_LIMIT 个格坐标，`missing_count` 是总数（覆盖结论
     在截断前已定）。
+    send_cfd / send_synthesis（用户选项「链内全自动」）：apply 模式下在
+    synthesis 步之前批量发送本链建出的全部 CFD、在 export-result 步之前批量发送
+    全部综合对象，并守到宿主报告终态。发送复用内网已验收的 MupSendHost.exe
+    （mup_send_host.run_send_batch；send_runner 是测试注入缝）：一个进程、每个对象
+    一次 Add、同一高程父对象统一提交。已有结果的对象按红线 10d 跳过。**只要向集群
+    派发过任何作业，链失败时不再自动回滚**——撤掉库对象会让已提交的作业失去归属；
+    manifest 的 rollback_summary 会显式写明这一点，撤销留给人工或
+    --rollback-manifest。send_login 缺省取连接配置的 MUP 登录名。
+    on_compute（2026-11-27）：发送步的进度回调 ``(stage, payload)``；payload 与写入
+    ``logs/gate_state.json`` 的 progress 同源（states/percent/jobs/elapsedSeconds），
+    总控台据此打 ``[COMPUTE]`` 日志行；回调异常不影响发送与判定。
     recover_stale（P1-12 方案 C，`--recover-stale`，只在 apply 模式动手）：同一
     --out-dir 重跑时，若上次 running 残留被旧 manifest 证明是本链自己没跑完的半成品
     （likely_completed=false、无 in_flight、每段写库调用都有 rollback 条目、目标库
@@ -5889,6 +6090,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             "rollback_gaps": list(rollback_gaps),
             "file_journals": fj_list,
             "in_flight": in_flight_val,
+            "compute": {
+                "dispatched": bool(compute_state["dispatched"]),
+                "cfdIds": list(compute_state["cfd_ids"]),
+                "atlasIds": list(compute_state.get("atlas_ids") or []),
+                "synthesisIds": list(compute_state["wra_ids"]),
+                "synthesisNumbers": list(compute_state["wra_numbers"]),
+                "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
+                "jobs": dict(compute_state.get("jobs") or {}),
+            },
         }
         if finished:
             manifest_payload["finished_at"] = now_iso
@@ -5904,6 +6114,137 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             # （JSON 模式的 stdout 是单一负载，stderr 不污染）。
             warnings.append(f"[WARN] manifest 落盘失败: {exc}")
             print(f"[WARN] manifest 落盘失败: {exc}", file=sys.stderr)
+
+    # ---- 链内计算发送（用户选项「链内全自动」）--------------------------------
+    # 已派发过集群作业这一事实要贯穿到链尾：一旦派发，失败时不得自动回滚。
+    compute_state: dict[str, Any] = {
+        "dispatched": False,
+        "cfd_done": False,
+        "cfd_ids": [],
+        "cfd_case": "",
+        "atlas_ids": [],
+        "wra_done": False,
+        "wra_ids": [],
+        "wra_analysis": [],
+        "wra_numbers": [],
+        "wra_case": "",
+        "jobs": {},
+        "last_payload": {},
+    }
+
+    def _publish_compute(stage_val: str, payload: dict) -> None:
+        """把发送/计算进度投影到 logs/gate_state.json（只读控制面，异常吞掉）。"""
+        try:
+            import wt_gate_state
+            compute_state["last_payload"] = dict(payload or {})
+            wt_gate_state.publish(
+                state="waiting", stage=stage_val,
+                progress={
+                    "states": dict(payload.get("states") or {}),
+                    "percent": payload.get("percent"),
+                },
+                elapsed_seconds=payload.get("elapsedSeconds"))
+        except Exception:  # noqa: BLE001 —— 观测面故障不得打断链
+            pass
+        # 报告面回调（总控台用它写 [COMPUTE] 日志行）：与门状态同一份 payload，
+        # 消费方自己决定降频/裁剪；异常同样吞掉。
+        if on_compute is not None:
+            try:
+                on_compute(stage_val, dict(payload or {}))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _publish_compute_final(stage_val: str, ok_val: bool, reason: str = "") -> None:
+        try:
+            import wt_gate_state
+            payload = compute_state.get("last_payload") or {}
+            wt_gate_state.publish(
+                state=("passed" if ok_val else "failed"), stage=stage_val,
+                reason=(None if ok_val else (reason or None)),
+                progress={
+                    "states": dict(payload.get("states") or {}),
+                    "percent": (100 if ok_val else payload.get("percent")),
+                },
+                elapsed_seconds=payload.get("elapsedSeconds"))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _send_step(kind_val: str, sheet_val: str, subjects_val, case_val,
+                   order_val: int) -> bool:
+        """跑一次发送步并把终态挂进 steps；返回 True=继续链。"""
+        stage_val = "cfd" if kind_val == "cfd" else "comprehensive"
+        step_val: dict[str, Any] = {
+            "sheet": sheet_val, "section": None, "rows": len(subjects_val),
+            "status": "pending", "calls": [], "probes": {}, "synthetic": True,
+        }
+        _emit_step_start(sheet_val, order_val, len(CHAIN))
+        ok_val = False
+        entry: dict = {}
+        try:
+            ok_val, entry = _run_compute_send_step(
+                step_val, kind=kind_val, db=db, case=case_val,
+                subjects=subjects_val, login=(_send_login_value()),
+                mode=mode, timeout_min=send_timeout_min,
+                poll_seconds=send_poll_seconds, send_runner=send_runner,
+                on_progress=lambda payload: _publish_compute(stage_val, payload))
+        except Exception as exc:  # noqa: BLE001 —— 失败也要留下明确的步终态
+            ok_val = False
+            entry = {"kind": kind_val, "subjects": list(subjects_val),
+                     "ok": False, "exit_code": None, "code": "error",
+                     "message": "{}发送异常：{}: {}".format(
+                         sheet_val, type(exc).__name__, exc),
+                     "counts": {}, "jobs": {}}
+        receipt_val = entry.get("receipt") or {}
+        host_val = receipt_val.get("host") or {}
+        # 「已派发」只认真正把对象交给宿主的调用：全部对象都已有结果时
+        # （nothing_to_send）宿主根本没起，链失败照旧可以自动回滚。
+        if entry.get("sent") or host_val.get("startedAt"):
+            compute_state["dispatched"] = True
+            # 作业号进报告/清单：内网排障要拿它去 HPC 侧核对（CFD 与综合各一组）。
+            compute_state.setdefault("jobs", {})[kind_val] = dict(entry.get("jobs") or {})
+        # 宿主报告终态后，再用 DB 面独立复核一次（客户端写回 ExecutionStatus 的
+        # 事实来源）：两边都通过才算本步成功。缺省走生产读通道
+        # （_default_wait_runner）；测试/上层注入替身时用替身。
+        if ok_val:
+            try:
+                frame = (wait_runner or _default_wait_runner)(
+                    db=db, kind=kind_val, case_token=case_val,
+                    cfd_ids=(list(subjects_val) if kind_val == "cfd" else None),
+                    synthesis_numbers=(list(compute_state["wra_numbers"])
+                                       if kind_val != "cfd" else None),
+                    once=True, allow_gaps=True)
+                entry["verify"] = {
+                    "ok": bool(frame.get("ok")),
+                    "status": frame.get("status"),
+                    "reason": frame.get("reason"),
+                    "counts": frame.get("counts"),
+                }
+                if not frame.get("ok"):
+                    ok_val = False
+                    entry["message"] = (
+                        (entry.get("message") or "") +
+                        "；DB 复核未通过：{}".format(
+                            frame.get("reason") or frame.get("status")))
+            except Exception as exc:  # noqa: BLE001 —— 复核失败按未通过处理
+                ok_val = False
+                entry["verify"] = {"ok": False,
+                                   "reason": "{}: {}".format(type(exc).__name__, exc)}
+                entry["message"] = ((entry.get("message") or "") +
+                                    "；DB 复核异常：{}".format(exc))
+        step_val["calls"].append(entry)
+        step_val["status"] = "ok" if ok_val else "failed"
+        if not ok_val:
+            step_val["reason"] = entry.get("message") or "{} 发送未通过".format(sheet_val)
+        steps.append(step_val)
+        _emit_step(step_val)
+        _save_manifest("running", in_flight_val=None)
+        _publish_compute_final(stage_val, ok_val, step_val.get("reason") or "")
+        return ok_val
+
+    def _send_login_value() -> str:
+        if send_login and str(send_login).strip():
+            return str(send_login).strip()
+        return _default_send_login()
 
     # P1-9：预检通过后：若存在旧终态 manifest 先改名归档，再写入初始 running manifest。
     # 归档失败（os.replace 报错 / 备份名冲突重试后仍失败）必须 fail-closed：
@@ -6065,6 +6406,31 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
 
     try:
         for order, (sheet, section, output_probe) in enumerate(CHAIN, 1):
+            # 「链内全自动」：CFD 对象建完、进入综合分析之前，先把本链建出的 CFD
+            # 全部发到集群并守到落库；综合对象建完（含限功率/大风场配置）、进入
+            # 导出之前，再把综合对象发出去。发送失败即停链，后续步骤不执行。
+            if apply and send_cfd and not compute_state["cfd_done"] and sheet == "synthesis":
+                compute_state["cfd_done"] = True
+                if compute_state["cfd_ids"]:
+                    if not _send_step("cfd", "send-cfd", compute_state["cfd_ids"],
+                                      compute_state["cfd_case"] or default_site, order):
+                        stopped = ("步骤 send-cfd 发送/计算未通过——停链（CFD 作业可能已派发；"
+                                   "链级自动回滚已停用，撤销请先确认作业状态）")
+                        break
+                else:
+                    warnings.append(
+                        "[发送] 本链没有新建 CFD 对象（cfd 步为空或未执行），跳过发送 CFD 计算")
+            if apply and send_synthesis and not compute_state["wra_done"] and sheet == "export-result":
+                compute_state["wra_done"] = True
+                if compute_state["wra_ids"]:
+                    if not _send_step("wra", "send-synthesis", compute_state["wra_ids"],
+                                      compute_state["wra_case"] or default_site, order):
+                        stopped = ("步骤 send-synthesis 发送/计算未通过——停链（综合作业可能已派发；"
+                                   "链级自动回滚已停用，撤销请先确认作业状态）")
+                        break
+                else:
+                    warnings.append(
+                        "[发送] 本链没有新建综合对象（synthesis 步为空或未执行），跳过发送综合计算")
             rows = tables.get(sheet) or []
             if not rows:
                 # 零行步骤的终态（2026-11-26）：不再是「一句 skipped」，必须同时给
@@ -6287,6 +6653,55 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     # 写后校验是“写成功但落库形状不对”的唯一证据：成功的 verify 明细
                     # 与失败的 checks 都进 manifest，避免只剩一句“校验未通过”。
                     entry.update(_verify_entry_payload(result))
+                    # 「链内全自动」需要本链真正建出的对象 id：CFD 取 cfd 写者计划里的
+                    # computation_ids，综合取 synthesis 计划里的 computation_object_id。
+                    # 只收成功调用——失败调用已回滚，发出去就是发给不存在的对象。
+                    if result["ok"]:
+                        plan_ids = result_data.get("plan") or {}
+                        if sheet == "cfd":
+                            # 只收 DASCFDObject 的计算 id：发送宿主的预检按
+                            # Discriminator=DASCFDObject 解析对象，Atlas 行是
+                            # DASAtlasObject（mup_cfd_import.DISC_ATLAS_OBJECT），
+                            # 混进批量清单会让整批 fail-closed。Atlas id 单独记下
+                            # 并明确告警（发送通路尚未在 Atlas 模式上验收）。
+                            for cid in plan_ids.get("computation_ids") or []:
+                                cid = str(cid or "").strip()
+                                if cid and cid not in compute_state["cfd_ids"]:
+                                    compute_state["cfd_ids"].append(cid)
+                            for cid in plan_ids.get("atlas_computation_ids") or []:
+                                cid = str(cid or "").strip()
+                                if cid and cid not in compute_state["atlas_ids"]:
+                                    compute_state["atlas_ids"].append(cid)
+                            if compute_state["atlas_ids"] and not compute_state.get(
+                                    "atlas_warned"):
+                                compute_state["atlas_warned"] = True
+                                warnings.append(
+                                    "[发送] 本链建了 {} 个 Atlas 计算对象（DASAtlasObject）："
+                                    "发送步只发普通 CFD（DASCFDObject），Atlas 计算本次"
+                                    "没有发送——Atlas 模式的发送通路尚未验收；它们的 id "
+                                    "已记进 manifest.compute.atlasIds".format(
+                                        len(compute_state["atlas_ids"])))
+                            if not compute_state["cfd_case"]:
+                                compute_state["cfd_case"] = str(
+                                    plan_ids.get("case_id") or "")
+                        elif sheet == "synthesis":
+                            # 一个综合只有一个发送主体：优先 ComputationObject_Id，
+                            # 缺了才用 WRAnalysis.Id。两个 id 指向同一个综合，同时进
+                            # 批量清单会让宿主对同一对象 Add 两次（重复提交）。
+                            primary = str(plan_ids.get("computation_object_id")
+                                          or "").strip() \
+                                or str(plan_ids.get("analysis_id") or "").strip()
+                            if primary and primary not in compute_state["wra_ids"]:
+                                compute_state["wra_ids"].append(primary)
+                            analysis = str(plan_ids.get("analysis_id") or "").strip()
+                            if analysis and analysis not in compute_state["wra_analysis"]:
+                                compute_state["wra_analysis"].append(analysis)
+                            number = plan_ids.get("synthesis_number")
+                            if isinstance(number, int) and number not in compute_state["wra_numbers"]:
+                                compute_state["wra_numbers"].append(number)
+                            if not compute_state["wra_case"]:
+                                compute_state["wra_case"] = str(
+                                    plan_ids.get("case_id") or "")
                     call_warnings = _writer_call_warnings(result_data)
                     if call_warnings:
                         entry["warnings"] = call_warnings
@@ -6489,14 +6904,23 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     rollback_summary: Optional[dict] = None
     journal_finalize_failed = False
     if apply and not ok:
-        rollback_summary = _auto_rollback_chain(
-            {"mode": mode, "db": db, "rollback_plan": rollback_plan,
-             "rollback_gaps": rollback_gaps},
-            db=db, sql_runner=sql_runner, allow_prod=allow_prod)
-        if not rollback_summary.get("ok"):
+        if compute_state["dispatched"]:
+            # 已经向集群派发过作业：撤掉库对象会让运行中的作业失去归属对象，
+            # 结果无处写回、状态无法对账。此时**不做**链级自动回滚，把撤销面
+            # （rollback_plan / file_journals）留给人工按作业终态处理。
             warnings.append(
-                "[自动回滚] 未完全成功：{}；未撤销项见 rollback_summary / file_journals".format(
-                    rollback_summary.get("stopped") or "存在失败/缺口"))
+                "[回滚] 已向集群派发计算任务：本次不做链级自动回滚（撤销库对象会让"
+                "已提交/运行中的作业失去归属）。请先确认作业终态，需要时用 "
+                "--rollback-manifest 或人工清理；rollback_plan / file_journals 均保留")
+        else:
+            rollback_summary = _auto_rollback_chain(
+                {"mode": mode, "db": db, "rollback_plan": rollback_plan,
+                 "rollback_gaps": rollback_gaps},
+                db=db, sql_runner=sql_runner, allow_prod=allow_prod)
+            if not rollback_summary.get("ok"):
+                warnings.append(
+                    "[自动回滚] 未完全成功：{}；未撤销项见 rollback_summary / file_journals".format(
+                        rollback_summary.get("stopped") or "存在失败/缺口"))
     journal_report = _finalize_file_journals(file_journals, ok, rollback_summary)
     if ok and any(not item.get("ok", True) for item in journal_report):
         # 成功链但 journal 收口失败：产物已写对，不做破坏性回滚；但顶层必须报
@@ -6535,6 +6959,17 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
               "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps,
               "file_journals": journal_report,
+              # 链内计算发送事实（对象 id / 是否已派发）：失败时「为什么没自动回滚」
+              # 与「哪些作业已经发出去了」都从这里读，不靠回忆。
+              "compute": {
+                  "dispatched": bool(compute_state["dispatched"]),
+                  "cfdIds": list(compute_state["cfd_ids"]),
+                  "atlasIds": list(compute_state.get("atlas_ids") or []),
+                  "synthesisIds": list(compute_state["wra_ids"]),
+                  "synthesisNumbers": list(compute_state["wra_numbers"]),
+                  "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
+                  "jobs": dict(compute_state.get("jobs") or {}),
+              },
               "in_flight": None}
     if rollback_summary is not None:
         result["rollback_summary"] = rollback_summary
@@ -7033,6 +7468,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "工作簿如果带了该综合的 synthesis 行，仍要求 "
                              "compute-curtailment=true")
     parser.add_argument("--out-dir", help="manifest 与各步 plan/rollback 产物目录")
+    parser.add_argument("--send-cfd", action="store_true",
+                        help="链内全自动（仅 --apply）：在 synthesis 步之前把本链建出的"
+                             "全部 CFD 批量发送到集群并守到终态（MupSendHost.exe）。"
+                             "已有结果的对象跳过（红线 10d）；派发过作业后链失败不再自动回滚")
+    parser.add_argument("--send-synthesis", action="store_true",
+                        help="链内全自动（仅 --apply）：在 export-result 步之前把本链建出的"
+                             "全部综合对象批量发送到集群并守到终态。须排在 large-park 之后")
+    parser.add_argument("--send-login", metavar="USER",
+                        help="发送宿主登录 MUP 的账号（缺省取连接配置的 MUP 登录名）")
+    parser.add_argument("--send-timeout-min", type=float, default=240.0,
+                        help="发送步等待集群作业终态的上限分钟数（缺省 240）")
+    parser.add_argument("--send-poll-seconds", type=float, default=20.0,
+                        help="发送宿主轮询作业状态的间隔秒数（缺省 20）")
     parser.add_argument("--recover-stale", action="store_true",
                         help="P1-12 方案 C：--apply 重跑同一 --out-dir 时，若上次 running 残留"
                              "被旧 manifest 证明是本链自己没跑完的半成品（likely_completed=false、"
@@ -7107,7 +7555,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                            allow_prod=args.danger_write_prod,
                            vault_preflight=args.vault_preflight,
                            vault_on_existing=args.vault_on_existing,
-                           turbine_on_existing=args.turbine_on_existing)
+                           turbine_on_existing=args.turbine_on_existing,
+                           send_cfd=args.send_cfd,
+                           send_synthesis=args.send_synthesis,
+                           send_login=args.send_login,
+                           send_timeout_min=args.send_timeout_min,
+                           send_poll_seconds=args.send_poll_seconds)
     except KeyboardInterrupt:
         print("[WARN] 全链执行被用户中断 (KeyboardInterrupt)")
         return EXIT_CHAIN

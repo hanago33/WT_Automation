@@ -61,6 +61,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -97,6 +98,7 @@ __all__ = [
     "cfd_preflight",
     "wra_preflight",
     "run_send",
+    "run_send_batch",
     "main",
 ]
 
@@ -295,17 +297,28 @@ def _num_text(value):
 def build_host_env(base_env, *, kind, db_conn, case_id, subject_id, login, mode,
                    vault_uri, hpc_url, hpc_login, hpc_password,
                    timeout_min, poll_seconds, events_path, log_path,
-                   mup_dir=None, settings=None, insecure_tls=False):
+                   mup_dir=None, settings=None, insecure_tls=False,
+                   subject_ids=None):
     """按 C# 宿主契约注入 MUP_SEND_* 环境变量（os.environ 副本 + 覆盖）。
 
     口令只经本函数写进环境变量副本；调用方必须把 ``Popen`` 的 argv 限制为
     ``[host_exe]``（测试注入的假宿主除外），保证口令不进 argv。
+
+    ``subject_ids`` 非空时写 ``MUP_SEND_SUBJECTS``（';' 分隔）并**不写**
+    ``MUP_SEND_SUBJECT``：批量通路（含单对象）只用复数变量。旧宿主不认识批量变量
+    会直接报"缺少 MUP_SEND_SUBJECT"，从而 fail closed，而不是悄悄只发第一个对象。
     """
     env = dict(base_env)
     env["MUP_SEND_KIND"] = kind
     env["MUP_SEND_DB_CONN"] = db_conn
     env["MUP_SEND_CASE"] = str(case_id)
-    env["MUP_SEND_SUBJECT"] = str(subject_id)
+    ids = [str(item) for item in (subject_ids or []) if str(item or "").strip()]
+    if ids:
+        env["MUP_SEND_SUBJECTS"] = ";".join(ids)
+        env.pop("MUP_SEND_SUBJECT", None)
+    else:
+        env.pop("MUP_SEND_SUBJECTS", None)
+        env["MUP_SEND_SUBJECT"] = str(subject_id)
     env["MUP_SEND_LOGIN"] = str(login or "")
     env["MUP_SEND_MUP_DIR"] = str(mup_dir or "")
     env["MUP_SEND_SETTINGS"] = str(settings or "")
@@ -1143,6 +1156,327 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
             warnings.append("result 事件 ok 与进程退出码判定不一致，以退出码为准")
 
     receipt["ok"] = exit_ok
+    return redact_value(receipt, secrets)
+
+
+# ---------------------------------------------------------------------------
+# 批量发送（一个宿主进程，多对象）
+# ---------------------------------------------------------------------------
+def _read_new_events(path, offset):
+    """读事件文件从 ``offset`` 起的新增行，返回 ``(events, new_offset)``。"""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(offset)
+            text = fh.read()
+            new_offset = fh.tell()
+    except OSError:
+        return [], offset
+    events = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("EVT "):
+            continue
+        try:
+            obj = json.loads(line[4:])
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    return events, new_offset
+
+
+def _spawn_host_with_progress(cmd, env, log_path, timeout_sec, events_path, on_event,
+                              poll_seconds=1.0):
+    """同 ``_spawn_host``，但在宿主运行期间把新事件逐个交给 ``on_event``。
+
+    进度回调只用于展示：回调抛异常不能影响发送结果（进程与事件文件才是
+    事实来源）。
+    """
+    holder = {"exit": None, "timed_out": False}
+
+    def _run():
+        holder["exit"], holder["timed_out"] = _spawn_host(cmd, env, log_path, timeout_sec)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    offset = 0
+    while worker.is_alive():
+        events, offset = _read_new_events(events_path, offset)
+        for event in events:
+            if on_event is None:
+                break
+            try:
+                on_event(event)
+            except Exception:  # noqa: BLE001 - 展示层故障不得影响发送
+                pass
+        worker.join(max(0.1, float(poll_seconds)))
+    events, offset = _read_new_events(events_path, offset)
+    if on_event is not None:
+        for event in events:
+            try:
+                on_event(event)
+            except Exception:  # noqa: BLE001
+                pass
+    return holder["exit"], holder["timed_out"]
+
+
+def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
+                   query=None, waiter=None, host_cmd=None, host_exe=None,
+                   env_extra=None, timeout_min=DEFAULT_TIMEOUT_MIN,
+                   poll_seconds=DEFAULT_POLL_SECONDS, allow_gaps=False,
+                   wait_cfds=None,
+                   process_grace_sec=PROCESS_GRACE_SECONDS, insecure_tls=False,
+                   mup_dir=None, settings=None, log_path=None, events_path=None,
+                   on_event=None):
+    """批量发送：逐个只读预检 → 一个宿主进程 → 每个对象恰好一次 ``Add``。
+
+    与单个 ``run_send`` 的区别只在宿主调用方式：所有对象在同一进程里注册，
+    由 MUP 自己的高程父对象统一提交（``DASController.PrepareCFDBase`` 的
+    ``elevations[caseTopo]`` 语义），因此不能用 N 个独立进程串行发送。
+
+    预检语义：
+      * 已有结果文件的对象按红线 10d **跳过**（记入 ``skipped``，不报错）；
+      * 其它预检失败（找不到对象、缺 CFDOutputs、CFD 没算完等）**整体失败**，
+        一个 ``Add`` 都不做（fail closed）。
+      * 全部对象都被跳过时返回 ``ok=True`` / ``reason="nothing_to_send"``。
+    """
+    if kind not in (KIND_CFD, KIND_WRA):
+        raise ValueError("kind 必须是 {} / {}".format(KIND_CFD, KIND_WRA))
+    if mode not in (MODE_DRY_RUN, MODE_NOSUBMIT, MODE_APPLY):
+        raise ValueError("mode 必须是 dry-run / nosubmit / apply")
+    tokens = []
+    seen = set()
+    for token in subjects or ():
+        token = str(token or "").strip()
+        if not token:
+            continue
+        key = token.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        tokens.append(token)
+    if not tokens:
+        raise ValueError("subjects 不能为空")
+
+    query = query if query is not None else _default_query
+    warnings = []
+    if mup_sql.is_prod_db(db):
+        warnings.append(
+            "目标库 {!r} 命中生产库名单（MUP_PROD_DBS）；发送是真实写操作，请再次确认".format(db))
+
+    apply_mode = mode == MODE_APPLY
+    checks = []
+    skipped = []
+    send_tokens = []
+    case_info = None
+    for token in tokens:
+        if kind == KIND_CFD:
+            pre = cfd_preflight(query, db, case, token, apply=apply_mode)
+        else:
+            wait_once = False if apply_mode else (
+                True if wait_cfds is None else not bool(wait_cfds))
+            pre = wra_preflight(
+                query, db, case, token, apply=apply_mode, waiter=waiter,
+                timeout_seconds=max(0.0, float(timeout_min)) * 60.0,
+                poll_seconds=poll_seconds, allow_gaps=allow_gaps,
+                wait_once=wait_once)
+        warnings.extend(pre["warnings"])
+        if case_info is None:
+            case_info = pre["case"]
+        checks.append({
+            "subject": token,
+            "ok": bool(pre["ok"]),
+            "alreadyHasResults": bool(pre.get("alreadyHasResults")),
+            "checks": pre["checks"],
+            "subjectInfo": pre.get("subject"),
+        })
+        if pre["ok"]:
+            send_tokens.append(token)
+        elif pre.get("alreadyHasResults"):
+            # 红线 10d：已有结果的对象绝不重发。跳过是预期行为，不是错误。
+            skipped.append({"subject": token, "reason": "already_has_results"})
+        else:
+            receipt = {
+                "schema": RECEIPT_SCHEMA,
+                "kind": kind,
+                "ok": False,
+                "exitCode": 2,
+                "reason": REASON_PREFLIGHT_FAILED,
+                "mode": mode,
+                "db": db,
+                "case": case_info,
+                "requested": tokens,
+                "sent": [],
+                "skipped": skipped,
+                "preflight": {"ok": False, "checks": checks},
+                "host": {"exe": str(host_exe or default_host_exe()), "logPath": None,
+                         "eventsPath": None, "startedAt": None, "endedAt": None,
+                         "elapsedSec": None},
+                "subjects": [],
+                "elevation": None,
+                "events": [],
+                "warnings": warnings,
+                "redacted": True,
+            }
+            return redact_value(receipt, [])
+
+    receipt = {
+        "schema": RECEIPT_SCHEMA,
+        "kind": kind,
+        "ok": False,
+        "exitCode": None,
+        "reason": None,
+        "mode": mode,
+        "db": db,
+        "case": case_info,
+        "requested": tokens,
+        "sent": send_tokens,
+        "skipped": skipped,
+        "preflight": {"ok": True, "checks": checks},
+        "host": {"exe": str(host_exe or default_host_exe()), "logPath": None,
+                 "eventsPath": None, "startedAt": None, "endedAt": None,
+                 "elapsedSec": None},
+        "subjects": [],
+        "elevation": None,
+        "events": [],
+        "warnings": warnings,
+        "redacted": True,
+    }
+
+    if not send_tokens:
+        receipt["ok"] = True
+        receipt["exitCode"] = 0
+        receipt["reason"] = "nothing_to_send"
+        return redact_value(receipt, [])
+
+    if mode == MODE_DRY_RUN:
+        receipt["ok"] = True
+        receipt["exitCode"] = 0
+        receipt["reason"] = "success"
+        return redact_value(receipt, [])
+
+    # ---- 装配宿主环境（口令只进环境变量副本）----
+    secrets = []
+    base_env = dict(os.environ)
+    base_env.update(env_extra or {})
+    if not insecure_tls and _env_flag(base_env, "MUP_SEND_INSECURE_TLS"):
+        insecure_tls = True
+        warnings.append(
+            "连接配置 MUP_SEND_INSECURE_TLS=1：本次发送跳过 TLS 证书校验"
+            "（仅限内网自签证书；证书已受信任时请关闭该开关）")
+    try:
+        db_conn, conn_secrets = resolve_db_conn(db, base_env)
+        secrets.extend(conn_secrets)
+    except Exception as exc:  # noqa: BLE001
+        receipt["exitCode"] = 2
+        receipt["reason"] = "config_error"
+        receipt["warnings"].append("连接串组装失败: {}".format(redact_text(str(exc), secrets)))
+        return redact_value(receipt, secrets)
+    vault_uri = resolve_vault_uri(base_env)
+    hpc_url = _first_env(base_env, ("MUP_SEND_HPC_URL", "MUP_HPC_URL"))
+    hpc_login = _first_env(base_env, ("MUP_SEND_HPC_LOGIN", "MUP_HPC_LOGIN"))
+    hpc_password = resolve_hpc_password(base_env)
+    if hpc_password:
+        secrets.append(hpc_password)
+    missing = [name for name, value in (
+        ("MUP_SEND_VAULT_URI/MUP_VAULT_URI", vault_uri),
+        ("MUP_SEND_HPC_URL/MUP_HPC_URL", hpc_url),
+        ("MUP_SEND_HPC_LOGIN/MUP_HPC_LOGIN", hpc_login),
+        ("MUP_SEND_HPC_PASSWORD(_FILE)", hpc_password),
+    ) if not value]
+    cmd = list(host_cmd) if host_cmd else [str(host_exe or default_host_exe())]
+    if not host_cmd and not Path(cmd[0]).is_file():
+        missing.append(
+            "宿主可执行: {}（先运行 tools/mup_host/build_host.bat 编译，"
+            "或用 --host-exe 指定）".format(cmd[0]))
+    if missing:
+        receipt["exitCode"] = 2
+        receipt["reason"] = "config_error"
+        receipt["warnings"].append("缺少必填配置: {}".format("; ".join(missing)))
+        return redact_value(receipt, secrets)
+
+    log_path = log_path or os.path.join(
+        tempfile.gettempdir(), "mup_send_host_{}.log".format(time.strftime("%Y%m%d_%H%M%S")))
+    events_path = events_path or _fresh_temp_path("mup_send_host_", ".jsonl")
+    resolved_mup_dir = (mup_dir or _first_env(base_env, ("MUP_SEND_MUP_DIR", "MUP_INSTALL_DIR"))
+                        or mup_assets.install_dir() or mup_assets.MUP_DEFAULT_DIR)
+    resolved_settings = settings or os.path.join(resolved_mup_dir, HOST_SETTINGS_FILE)
+    host_env = build_host_env(
+        base_env, kind=kind, db_conn=db_conn, case_id=case_info["id"],
+        subject_id=send_tokens[0], subject_ids=send_tokens,
+        login=login, mode=mode, vault_uri=vault_uri, hpc_url=hpc_url,
+        hpc_login=hpc_login, hpc_password=hpc_password,
+        timeout_min=timeout_min, poll_seconds=poll_seconds,
+        events_path=events_path, log_path=log_path,
+        mup_dir=resolved_mup_dir, settings=resolved_settings,
+        insecure_tls=insecure_tls)
+
+    # ---- 拉起宿主（运行中逐事件推进度）----
+    started = time.monotonic()
+    started_at = _utcnow_iso()
+    budget = max(0.1, float(timeout_min) * 60.0 + float(process_grace_sec))
+    receipt["host"].update(logPath=log_path, eventsPath=events_path,
+                           startedAt=started_at)
+    try:
+        exit_code, timed_out = _spawn_host_with_progress(
+            cmd, host_env, log_path, budget, events_path, on_event)
+    except OSError as exc:
+        ended_at = _utcnow_iso()
+        receipt["host"].update(endedAt=ended_at,
+                               elapsedSec=round(time.monotonic() - started, 1))
+        receipt["exitCode"] = 1
+        receipt["reason"] = "host_error"
+        receipt["warnings"].append("宿主启动失败: {}".format(exc))
+        return redact_value(receipt, secrets)
+    ended_at = _utcnow_iso()
+    receipt["host"].update(endedAt=ended_at,
+                           elapsedSec=round(time.monotonic() - started, 1))
+
+    events, ev_warnings = parse_events_file(events_path)
+    warnings.extend(ev_warnings)
+    receipt["events"] = events
+    if timed_out:
+        receipt["exitCode"] = 7
+        receipt["reason"] = "timeout"
+        receipt["warnings"].append(
+            "宿主超进程预算（{:.0f}s = timeout + 宽限 {:.0f}s），已终止".format(
+                receipt["host"]["elapsedSec"], float(process_grace_sec)))
+    else:
+        if exit_code not in REASON_BY_EXIT:
+            warnings.append("宿主退出码 {} 不在契约 0-8 内，按装配/运行异常处理".format(exit_code))
+        receipt["exitCode"] = int(exit_code)
+        receipt["reason"] = REASON_BY_EXIT.get(exit_code, "host_error")
+
+    exit_ok = receipt["exitCode"] in OK_EXITS
+    result = extract_result(events)
+    if result is not None:
+        event_code = result.get("exitCode")
+        try:
+            event_code = int(event_code) if event_code is not None else None
+        except (TypeError, ValueError):
+            event_code = None
+            warnings.append("result 事件 exitCode 不是整数: {!r}".format(result.get("exitCode")))
+        if event_code is not None and event_code != receipt["exitCode"]:
+            warnings.append(
+                "result 事件 exitCode={} 与进程退出码 {} 不一致，以退出码为准".format(
+                    event_code, receipt["exitCode"]))
+        subjects_rows = result.get("subjects")
+        if isinstance(subjects_rows, list):
+            receipt["subjects"] = [row for row in subjects_rows if isinstance(row, dict)]
+        elevation = result.get("elevation")
+        if isinstance(elevation, dict):
+            receipt["elevation"] = elevation
+        rows = receipt["subjects"]
+        if rows and len(rows) != len(send_tokens):
+            warnings.append(
+                "result 事件报告的完成对象数 {} 与发送清单 {} 不一致".format(
+                    len(rows), len(send_tokens)))
+        if rows and not all(bool(row.get("ok")) for row in rows):
+            failed = [row for row in rows if not bool(row.get("ok"))]
+            warnings.append("{} 个对象未以 Ok 终态结束".format(len(failed)))
+
+    receipt["ok"] = bool(exit_ok and all(bool(row.get("ok")) for row in receipt["subjects"])) \
+        if receipt["subjects"] else exit_ok
     return redact_value(receipt, secrets)
 
 

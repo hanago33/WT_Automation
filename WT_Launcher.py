@@ -4247,6 +4247,8 @@ class LauncherApp:
         "weather": "weather", "turbine": "turbine",
         "element": "element", "mapping": "element",
         "cfd": "cfd",
+        # 链内发送步失败时「到分步执行修复」落到对应环节页（该页原本就是发送入口）。
+        "send-cfd": "cfd", "send-synthesis": "comprehensive",
         "synthesis": "comprehensive", "curtailment": "comprehensive",
         "large-park": "comprehensive",
         "export-result": "export_result",
@@ -4323,6 +4325,12 @@ class LauncherApp:
         ("export-result", "导出结果"),
     ]
     WIZARD_STAGE_LABELS = dict(WIZARD_STAGES)
+    # 链内全自动的两个合成步（2026-11-27）：不属于 14 步进度网格（网格按工作簿页
+    # 计数），只用于状态行文案与 [STEP] 解释，绝不计入「已完成步数」。
+    EXTRA_STAGE_LABELS = {
+        "send-cfd": "发送 CFD 计算",
+        "send-synthesis": "发送综合计算",
+    }
 
     # ── 环节绑定契约与输入闸（P0 A1/A2/A4/A5/粗糙度）──────────────────────
 
@@ -5499,6 +5507,27 @@ class LauncherApp:
             cursor="hand2", font=("Microsoft YaHei UI", 9),
             activebackground=theme["secondary_active"],
         ).pack(side=tk.LEFT, padx=(8, 0))
+        # 链内全自动（2026-11-27 用户裁定「链内全自动」）：全链构建不再只建库对象——
+        # CFD 对象建完先发集群并守到落库，综合对象建完（含限功率/大风场）再发综合。
+        # 只对 apply 生效（试运行只读，不发任何作业）。
+        row3b = tk.Frame(step3, bg=theme["card"])
+        row3b.pack(fill=tk.X, pady=(7, 0))
+        self.wizard_send_cfd_var = tk.BooleanVar(value=True)
+        self.wizard_send_synthesis_var = tk.BooleanVar(value=True)
+        for _var, _text in (
+                (self.wizard_send_cfd_var, "发送 CFD 计算并等待结果（写入综合前）"),
+                (self.wizard_send_synthesis_var, "发送综合计算并等待结果（导出前）")):
+            tk.Checkbutton(
+                row3b, text=_text, variable=_var,
+                bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
+                activebackground=theme["card"], activeforeground=theme["text"],
+                font=("Microsoft YaHei UI", 9), cursor="hand2",
+            ).pack(side=tk.LEFT, padx=(0, 14))
+        tk.Label(
+            row3b, text="已有计算结果的对象自动跳过，不会重发",
+            bg=theme["card"], fg=theme["muted"],
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.LEFT)
         tk.Label(
             step3,
             text="说明：新站点从零建综合走「首种子 + PCM 键源」，不需要库里已有综合卡。"
@@ -5506,7 +5535,11 @@ class LauncherApp:
                  "element.pcm；采样不到的元素会在预检里列出，按提示补齐后重试即可。"
                  "「运行前全面预检」会在写任何东西之前检查目标库同名记录与 vault 既有文件，"
                  "发现同名时停下来让你选「跳过上传/覆盖」，不会静默覆盖；不想检查可取消勾选。"
-                 "只有想先算 CFD、稍后单独补建综合时才勾选「跳过综合分析」。",
+                 "只有想先算 CFD、稍后单独补建综合时才勾选「跳过综合分析」。"
+                 "勾选「发送 CFD/综合计算」后，链会在建完对象后自动发集群并等到结果落库"
+                 "（计算状态卡实时显示逐对象进度）；已有结果的对象不会重发。"
+                 "注意：只要有作业已派发到集群，本链失败时就不会自动回滚——撤库对象会让"
+                 "运行中的作业失去归属，需先确认作业终态再人工清理。",
             bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w", justify="left", wraplength=980,
         ).pack(fill=tk.X, pady=(4, 0))
@@ -8674,6 +8707,32 @@ class LauncherApp:
                 "showerror", "全链构建",
                 "主库写入未经过本次库名确认，已拒绝启动；请重新点「开始全链构建」。")
             return
+        # 链内全自动的派发确认（2026-11-27）：发送会在集群上跑真实作业，属于
+        # 对外、不易撤回的动作。明细（跳过已算/失败不回滚）在启动前讲清一次；
+        # 预检处置后的自动重跑不重复问（那一轮还没派发过任何作业）。
+        send_cfd = bool(
+            getattr(self, "wizard_send_cfd_var", None)
+            and self.wizard_send_cfd_var.get())
+        send_synthesis = bool(
+            getattr(self, "wizard_send_synthesis_var", None)
+            and self.wizard_send_synthesis_var.get())
+        if apply and (send_cfd or send_synthesis) and \
+                not (vault_on_existing or turbine_on_existing):
+            jobs = [name for name, on in (("CFD 计算", send_cfd),
+                                          ("综合计算", send_synthesis)) if on]
+            message = (
+                "本次全链构建会向集群派发{}作业：\n"
+                "  · 对象建好后自动发送，并一直等到结果写回库才继续下一步；\n"
+                "  · 已经有计算结果的对象自动跳过，不会重发；\n"
+                "  · 计算状态卡会实时显示每个对象的状态与进度。\n\n"
+                "注意：作业一旦派发出去，本链若中途失败将不再自动回滚"
+                "（撤掉库对象会让运行中的作业失去归属），需要先确认作业终态、"
+                "再人工或用 --rollback-manifest 清理。\n\n"
+                "现在开始？".format("、".join(jobs)))
+            if not self._datalayer_dlg("askyesno", "全链构建", message):
+                self._wizard_set_busy(False)
+                self._wizard_set_status("已取消：本次没有写任何东西。", "muted")
+                return
         work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
         project_name = os.path.basename(work_dir.rstrip("\\/")) or "项目"
         site_name = str(self.wizard_site_var.get() or "").strip() or self._wizard_default_site_name(work_dir)
@@ -8735,6 +8794,13 @@ class LauncherApp:
                 and self.wizard_vault_preflight_var.get()),
             "vault_on_existing": str(vault_on_existing or "fail"),
             "turbine_on_existing": str(turbine_on_existing or "fail"),
+            # 链内全自动（2026-11-27）：发送步只在 apply 生效，由 run_chain 复核。
+            "send_cfd": bool(
+                getattr(self, "wizard_send_cfd_var", None)
+                and self.wizard_send_cfd_var.get()),
+            "send_synthesis": bool(
+                getattr(self, "wizard_send_synthesis_var", None)
+                and self.wizard_send_synthesis_var.get()),
         }
         # 项目参数预览里保存的覆盖值（CFD 核数 / 综合并行核数 / 粗糙度源与索引 / 绘图步长）
         params.update(self._wizard_param_overrides(
@@ -8886,6 +8952,40 @@ class LauncherApp:
             return "试运行", "info"
         return status or "未执行", "muted"
 
+    def _wizard_on_compute_log(self, log):
+        """发送/计算进度 → ``[COMPUTE]`` 日志行（60 秒最多一行）。
+
+        状态卡是主展示面（每秒刷新）；日志只留时间线，供复盘与内网对作业号。
+        终态另有 ``[STEP] send-cfd/send-synthesis`` 一行，不在本回调里重复。
+        """
+        last = {"t": 0.0}
+
+        def _cb(stage, payload):
+            now = time.monotonic()
+            if last["t"] and now - last["t"] < 60.0:
+                return
+            last["t"] = now
+            states = dict(payload.get("states") or {})
+            done = sum(1 for value in states.values() if value == "done")
+            bad = sum(1 for value in states.values()
+                      if value in ("failed", "cancelled"))
+            jobs = dict(payload.get("jobs") or {})
+            label = "CFD 计算" if stage == "cfd" else "综合计算"
+            line = "[COMPUTE] {}：完成 {}/{}".format(
+                label, done, max(len(states), 1))
+            if bad:
+                line += "，失败/取消 {}".format(bad)
+            if payload.get("percent") is not None:
+                line += "，进度 {}%".format(payload.get("percent"))
+            if jobs:
+                line += "，作业号 {}".format(
+                    ",".join(str(value) for value in list(jobs.values())[:6]))
+            if payload.get("elapsedSeconds") is not None:
+                line += "（已等待 {}s）".format(payload.get("elapsedSeconds"))
+            log(line, "info")
+
+        return _cb
+
     def _wizard_on_log(self, message, tag):
         """主线程日志回调（_excel_chain_start 已用 after 派发）。"""
         text = str(message or "")
@@ -8901,7 +9001,8 @@ class LauncherApp:
                 self.wizard_progress.config(value=getattr(self, "_wizard_done_steps", 0))
             except Exception:
                 pass
-            label = self.WIZARD_STAGE_LABELS.get(sheet, sheet)
+            label = self.WIZARD_STAGE_LABELS.get(
+                sheet, self.EXTRA_STAGE_LABELS.get(sheet, sheet))
             done = getattr(self, "_wizard_done_steps", 0)
             self._wizard_set_status(
                 "正在执行 第 {}/{} 步：{}（已完成 {} 步）".format(
@@ -8911,6 +9012,15 @@ class LauncherApp:
         if match:
             sheet, rows, status = match.group(1), int(match.group(2)), match.group(3).strip()
             label, tone = self._wizard_stage_text(status, rows, self._wizard_is_dry_run())
+            if sheet not in self.WIZARD_STAGE_LABELS:
+                # 合成步（send-cfd / send-synthesis）不在 14 步网格里：只写状态行，
+                # 不推进「已完成步数」——否则进度条会把它们算成工作簿页。
+                if sheet in self.EXTRA_STAGE_LABELS:
+                    self._wizard_set_status("{}：{}（{} 个对象）".format(
+                        self.EXTRA_STAGE_LABELS[sheet],
+                        "完成，结果已落库" if status.lower() == "ok" else label,
+                        rows), tone)
+                return
             self._wizard_set_stage(sheet, label, tone)
             self._wizard_advance_progress()
             return
@@ -8992,7 +9102,10 @@ class LauncherApp:
             label, tone = self._wizard_stage_text(
                 step.get("status"), step.get("rows"), dry_run)
             self._wizard_set_stage(sheet, label, tone)
-            self._wizard_done_steps += 1
+            if not step.get("synthetic"):
+                # 发送步是链内的补偿步骤（send-cfd/send-synthesis），不属于 14 个
+                # 工作簿页；计入步数会让进度条超过 14/14 或把真实页挤掉。
+                self._wizard_done_steps += 1
         for key, _label in self.WIZARD_STAGES:
             if key not in seen:
                 self._wizard_set_stage(key, "未执行", "muted")
@@ -9284,6 +9397,18 @@ class LauncherApp:
                             "site 步没有执行（报告未给原因）；", site))
                 ok_rows = {str(s.get("sheet") or ""): int(s.get("rows") or 0)
                            for s in ok_steps}
+                # 发送步的终态（合成步，不在 14 页网格里）：报告里以 sheet 区分，
+                # 有 ok 行才允许说「已算完」，没有发送就仍说「还没有提交计算」。
+                send_state = {str(s.get("sheet") or ""): str(
+                    s.get("status") or "").lower()
+                    for s in steps if s.get("synthetic")}
+                jobs = ((report or {}).get("compute") or {}).get("jobs") or {}
+
+                def _sent_text(sheet, done_word):
+                    ids = [str(v) for v in list((jobs.get(sheet) or {}).values())[:6]]
+                    tail = "（作业号 {}）".format(",".join(ids)) if ids else ""
+                    return done_word + tail
+
                 details = []
                 if "element" in ok_rows:
                     details.append(
@@ -9293,11 +9418,31 @@ class LauncherApp:
                             "重开后可在站点编辑器看到" if prod
                             else "MUP 切到该库后可在站点编辑器看到"))
                 if "cfd" in ok_rows:
-                    details.append("· CFD 对象：{} 个 —— 还没有提交计算".format(
-                        ok_rows["cfd"]))
+                    cfd_send = send_state.get("send-cfd")
+                    if cfd_send == "ok":
+                        details.append("· CFD 对象：{} 个 —— {}".format(
+                            ok_rows["cfd"],
+                            _sent_text("cfd", "已发送计算并算完落库")))
+                    elif cfd_send == "failed":
+                        details.append("· CFD 对象：{} 个 —— 已建，发送计算未通过"
+                                       "（原因见失败步骤；库对象保留）".format(
+                                           ok_rows["cfd"]))
+                    else:
+                        details.append("· CFD 对象：{} 个 —— 还没有提交计算".format(
+                            ok_rows["cfd"]))
                 if "synthesis" in ok_rows:
-                    details.append("· 综合分析：{} 个 —— 还没有提交计算".format(
-                        ok_rows["synthesis"]))
+                    wra_send = send_state.get("send-synthesis")
+                    if wra_send == "ok":
+                        details.append("· 综合分析：{} 个 —— {}".format(
+                            ok_rows["synthesis"],
+                            _sent_text("wra", "已发送计算并算完落库")))
+                    elif wra_send == "failed":
+                        details.append("· 综合分析：{} 个 —— 已建，发送计算未通过"
+                                       "（原因见失败步骤；库对象保留）".format(
+                                           ok_rows["synthesis"]))
+                    else:
+                        details.append("· 综合分析：{} 个 —— 还没有提交计算".format(
+                            ok_rows["synthesis"]))
                 if details:
                     lines.append("主要产物：")
                     lines.extend(details)
@@ -9346,12 +9491,19 @@ class LauncherApp:
         head_prefix = "试运行没有完成（本次没有写库）" if dry_run else "全链构建没有完成"
         if failed is not None:
             sheet = str(failed.get("sheet") or "")
-            label = self.WIZARD_STAGE_LABELS.get(sheet, sheet or "某一步")
+            label = self.WIZARD_STAGE_LABELS.get(
+                sheet, self.EXTRA_STAGE_LABELS.get(sheet, sheet or "某一步"))
             reason = str(failed.get("reason") or "").strip() or "接口没有给出原因"
             stage_keys = [key for key, _label in self.WIZARD_STAGES]
-            ordinal = stage_keys.index(sheet) + 1 if sheet in stage_keys else len(ok_steps) + 1
-            head = "{}：第 {} 步「{}」失败。\n原因：{}".format(
-                head_prefix, ordinal, label, reason)
+            # 发送步是合成步：它不在 14 页网格里，序号按「其后那一页」定位（发送
+            # CFD 在建综合之前、发送综合在导出之前），文案写成「第 N 步之前」。
+            virt = {"send-cfd": "synthesis", "send-synthesis": "export-result"}
+            key_for_pos = virt.get(sheet, sheet)
+            ordinal = stage_keys.index(key_for_pos) + 1 \
+                if key_for_pos in stage_keys else len(ok_steps) + 1
+            where = "第 {} 步之前「{}」".format(ordinal, label) \
+                if sheet in self.EXTRA_STAGE_LABELS else "第 {} 步「{}」".format(ordinal, label)
+            head = "{}：{}失败。\n原因：{}".format(head_prefix, where, reason)
         else:
             head = "{}：{}".format(
                 head_prefix,
@@ -9381,6 +9533,19 @@ class LauncherApp:
                 lines.append("本次已写入的内容已自动回滚，目标库回到开始前的状态。")
             else:
                 lines.append("自动回滚没有完全成功，需要人工检查目标库；详见运行日志。")
+        compute = (report or {}).get("compute") or {}
+        if compute.get("dispatched") and not dry_run:
+            # 派发过作业就不自动回滚（run_chain 的既定红线）：必须说清「库对象还在、
+            # 作业可能还在跑」，否则用户会以为库已清干净。
+            job_ids = []
+            for group in (compute.get("jobs") or {}).values():
+                job_ids.extend(str(value) for value in (group or {}).values())
+            lines.append(
+                "注意：本次已向集群派发计算作业，链失败后没有自动回滚——"
+                "库对象和作业都还在（撤掉库对象会让运行中的作业失去归属）。"
+                "{}请先到 HPC/任务列表确认作业终态，再决定是否用 --rollback-manifest "
+                "或人工清理对象。".format(
+                    "作业号：{}。".format(",".join(job_ids[:8])) if job_ids else ""))
         lines.append("修好上面的问题后，可以直接再点一次「开始全链构建」；"
                      "也可以点「到分步执行修复」只补失败的那个环节。")
         return "\n".join(lines)
@@ -14650,6 +14815,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "site_name": site_var.get().strip(),
                 "synthesis_name": synth_var.get().strip(),
                 "apply": bool(apply_var.get()),
+                # 链内发送只在「🚀 全链构建」向导里可选（那里有派发确认弹窗）；
+                # 这个高级对话框保持旧语义：只建对象，不发计算。
+                "send_cfd": False,
+                "send_synthesis": False,
             }
             dialog.destroy()
 
@@ -14899,6 +15068,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                         params.get("vault_on_existing") or "fail"),
                     turbine_on_existing=str(
                         params.get("turbine_on_existing") or "fail"),
+                    # 链内全自动（2026-11-27）：发送/等待作业的编排在 run_chain 内，
+                    # 这里只传用户勾选；dry-run 由 run_chain 自动不发。
+                    send_cfd=bool(params.get("send_cfd")),
+                    send_synthesis=bool(params.get("send_synthesis")),
                     # 逐事件进度（2026-11-25）：链执行中就把「第 N/M 步开始」「某步
                     # 终态」送到主线程。此前只在 run_chain 返回后一次性补打 [STEP]，
                     # 向导整段停在 0/14，最后一步才跳数——用户实测过。
@@ -14908,7 +15081,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     on_step=lambda step: log(
                         "[STEP] {:<10} rows={:<3} {}".format(
                             step.get("sheet"), step.get("rows", 0),
-                            step.get("status", "")), "info"))
+                            step.get("status", "")), "info"),
+                    # 发送/计算进度（2026-11-27）：门状态卡每秒自己刷新；日志这里
+                    # 降频到 60 秒一行，够做时间线复盘又不刷屏。作业号一并带上，
+                    # 内网排障能直接拿它去 HPC 侧核对。
+                    on_compute=self._wizard_on_compute_log(log))
             except mup_excel_build.BuildError as exc:
                 log("[FAIL] 输入/校验失败：{}".format(exc), "error")
                 self._excel_chain_last_report = {}

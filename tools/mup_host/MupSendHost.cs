@@ -467,6 +467,8 @@ namespace MupSendHost
     {
         public object Controller;
         public string Scope = "";
+        public int Index = -1;
+        public string SubjectId = "";
         public int Status = -1;
         public int FinalStatus = -1;
         public int HpcJobId = -1;
@@ -515,12 +517,30 @@ namespace MupSendHost
         }
     }
 
+    internal sealed class SubjectSpec
+    {
+        public string Token = "";
+        public object Subject;
+        public string Id = "";
+        public string Name = "";
+        public string CompId = "";
+        public int SynthesisNumber = -1;
+        public string Origin = "";
+        public string WraAnalysisId = "";
+    }
+
     internal sealed class HostOptions
     {
         public string Kind = "";
         public string ConnectionString = "";
         public string CaseId = "";
         public string Subject = "";
+        // Batch: MUP_SEND_SUBJECTS is ';' separated. One process, one controller
+        // instance, one Add per subject, one Start of the shared elevation
+        // parent. This mirrors MUP's own model: DASController.PrepareCFDBase
+        // keeps elevations[caseTopo] inside a controller instance, so every CFD
+        // of the case joins the same elevation job and is submitted by it.
+        public List<string> Subjects = new List<string>();
         public string Login = "";
         public string MupDir = "";
         public string SettingsFile = "";
@@ -591,7 +611,8 @@ namespace MupSendHost
                 return ExitCodes.ConfigError;
             }
 
-            _log.Line("kind=" + _o.Kind + " case=" + _o.CaseId + " subject=" + _o.Subject
+            _log.Line("kind=" + _o.Kind + " case=" + _o.CaseId
+                + " subjects=" + _o.Subjects.Count + " [" + String.Join(", ", _o.Subjects.ToArray()) + "]"
                 + " login=" + _o.Login + " mupDir=" + _o.MupDir
                 + " settings=" + _o.SettingsFile
                 + " vault=" + Redact.VaultUri(_o.VaultUri)
@@ -631,6 +652,28 @@ namespace MupSendHost
             _o.ConnectionString = Env.GetAny(new string[] { "MUP_SEND_DB_CONN", "MUP_SB_CONN" });
             _o.CaseId = Env.GetAny(new string[] { "MUP_SEND_CASE", "MUP_SB_CASE" });
             _o.Subject = Env.GetAny(new string[] { "MUP_SEND_SUBJECT", "MUP_SB_COMP" });
+            string subjectsRaw = Env.Get("MUP_SEND_SUBJECTS");
+            if (subjectsRaw != null)
+            {
+                string[] parts = subjectsRaw.Split(
+                    new char[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string sid = parts[i].Trim();
+                    if (sid.Length == 0) continue;
+                    bool seen = false;
+                    for (int j = 0; j < _o.Subjects.Count; j++)
+                    {
+                        if (String.Equals(_o.Subjects[j], sid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) _o.Subjects.Add(sid);
+                }
+            }
+            if (_o.Subjects.Count == 0 && _o.Subject != null) _o.Subjects.Add(_o.Subject);
             _o.Login = Env.GetAny(new string[] { "MUP_SEND_LOGIN", "MUP_SB_LOGIN" });
             _o.VaultUri = Env.GetAny(new string[] { "MUP_SEND_VAULT_URI", "MUP_SB_VAULT" });
             _o.HpcUrl = Env.Get("MUP_SEND_HPC_URL");
@@ -664,7 +707,7 @@ namespace MupSendHost
             else
             {
                 if (_o.CaseId == null) problems.Add("MUP_SEND_CASE (or MUP_SB_CASE) is required");
-                if (_o.Subject == null) problems.Add("MUP_SEND_SUBJECT (or MUP_SB_COMP) is required");
+                if (_o.Subjects.Count == 0) problems.Add("MUP_SEND_SUBJECT (or MUP_SB_COMP) is required (MUP_SEND_SUBJECTS for a batch)");
                 if (_o.Login == null) problems.Add("MUP_SEND_LOGIN (or MUP_SB_LOGIN) is required");
                 if (_o.HpcUrl == null) problems.Add("MUP_SEND_HPC_URL is required");
                 if (_o.HpcLogin == null) problems.Add("MUP_SEND_HPC_LOGIN is required");
@@ -729,9 +772,11 @@ namespace MupSendHost
             _log.Line("stage " + stage + " ok=" + ok + (note == null ? "" : " (" + note + ")"));
         }
 
-        private void EmitSubject(string kind, string id, string name, string compId, int synthesisNumber, string origin, string extra)
+        private void EmitSubject(int index, string subjectId, string kind, string id, string name, string compId, int synthesisNumber, string origin, string extra)
         {
-            string json = "{\"event\":\"subject\",\"kind\":" + Json.Str(kind)
+            string json = "{\"event\":\"subject\",\"index\":" + Json.Num(index)
+                + ",\"subjectId\":" + Json.Str(subjectId)
+                + ",\"kind\":" + Json.Str(kind)
                 + ",\"id\":" + Json.Str(id)
                 + ",\"name\":" + Json.Str(name)
                 + ",\"compId\":" + Json.Str(compId)
@@ -740,14 +785,21 @@ namespace MupSendHost
             if (extra != null) json += "," + extra;
             json += "}";
             _ev.Emit(json);
-            _log.Line("subject kind=" + kind + " id=" + id + " name=" + name + " compId=" + compId
+            _log.Line("subject[" + index + "] kind=" + kind + " id=" + id + " name=" + name + " compId=" + compId
                 + " synthesisNumber=" + synthesisNumber + " origin=" + origin);
         }
 
         private void EmitAdd(string returned, List<string> errors)
         {
+            EmitAdd(-1, "", returned, errors);
+        }
+
+        private void EmitAdd(int index, string subjectId, string returned, List<string> errors)
+        {
             int count = errors == null ? 0 : errors.Count;
-            string json = "{\"event\":\"add\",\"returned\":" + Json.Str(returned)
+            string json = "{\"event\":\"add\",\"index\":" + Json.Num(index)
+                + ",\"subjectId\":" + Json.Str(subjectId)
+                + ",\"returned\":" + Json.Str(returned)
                 + ",\"errorCount\":" + Json.Num(count);
             if (count > 0)
             {
@@ -766,18 +818,27 @@ namespace MupSendHost
 
         private void EmitStart(string target, bool ok, int hpcJobId, string note)
         {
-            string json = "{\"event\":\"start\",\"target\":" + Json.Str(target)
+            EmitStart(-1, "", target, ok, hpcJobId, note);
+        }
+
+        private void EmitStart(int index, string subjectId, string target, bool ok, int hpcJobId, string note)
+        {
+            string json = "{\"event\":\"start\",\"index\":" + Json.Num(index)
+                + ",\"subjectId\":" + Json.Str(subjectId)
+                + ",\"target\":" + Json.Str(target)
                 + ",\"ok\":" + Json.Bool(ok)
                 + ",\"hpcJobId\":" + Json.Num(hpcJobId);
             if (note != null) json += ",\"note\":" + Json.Str(note);
             json += "}";
             _ev.Emit(json);
-            _log.Line("start target=" + target + " ok=" + ok + " hpcJobId=" + hpcJobId + (note == null ? "" : " (" + note + ")"));
+            _log.Line("start[" + index + "] target=" + target + " ok=" + ok + " hpcJobId=" + hpcJobId + (note == null ? "" : " (" + note + ")"));
         }
 
         private void EmitPoll(int elapsedSec, CtlState state)
         {
             string json = "{\"event\":\"poll\",\"elapsedSec\":" + Json.Num(elapsedSec)
+                + ",\"index\":" + Json.Num(state.Index)
+                + ",\"subjectId\":" + Json.Str(state.SubjectId)
                 + ",\"scope\":" + Json.Str(state.Scope)
                 + ",\"status\":" + Json.Num(state.Status)
                 + ",\"finalStatus\":" + Json.Num(state.FinalStatus)
@@ -804,6 +865,62 @@ namespace MupSendHost
             _log.Line("result ok=" + ok + " exitCode=" + exitCode + " reason=" + reason
                 + " status=" + status + " finalStatus=" + finalStatus + " hpcJobId=" + hpcJobId
                 + " elapsedSec=" + elapsed);
+        }
+
+        // Batch result: keeps every legacy field of EmitResult (status /
+        // finalStatus / hpcJobId of the first subject) and adds the full
+        // per-subject table so the caller can attribute each job. A single
+        // subject run produces the same table with one entry, which keeps the
+        // Python receipt parser on one shape.
+        private void EmitResultWithSubjects(bool ok, int exitCode, string reason, List<CtlState> targets, CtlState elevation)
+        {
+            CtlState first = targets.Count > 0 ? targets[0] : null;
+            int status = first == null ? -1 : first.Status;
+            int finalStatus = first == null ? -1 : first.FinalStatus;
+            int hpcJobId = first == null ? -1 : first.HpcJobId;
+            int elapsed = (int)(DateTime.Now - _started).TotalSeconds;
+            string json = "{\"event\":\"result\",\"ok\":" + Json.Bool(ok)
+                + ",\"exitCode\":" + Json.Num(exitCode)
+                + ",\"reason\":" + Json.Str(reason)
+                + ",\"status\":" + Json.Num(status)
+                + ",\"finalStatus\":" + Json.Num(finalStatus)
+                + ",\"hpcJobId\":" + Json.Num(hpcJobId)
+                + ",\"elapsedSec\":" + Json.Num(elapsed)
+                + ",\"count\":" + Json.Num(targets.Count)
+                + ",\"subjects\":[";
+            for (int i = 0; i < targets.Count; i++)
+            {
+                CtlState t = targets[i];
+                if (i > 0) json += ",";
+                json += "{\"index\":" + Json.Num(t.Index)
+                    + ",\"subjectId\":" + Json.Str(t.SubjectId)
+                    + ",\"scope\":" + Json.Str(t.Scope)
+                    + ",\"status\":" + Json.Num(t.Status)
+                    + ",\"finalStatus\":" + Json.Num(t.FinalStatus)
+                    + ",\"hpcJobId\":" + Json.Num(t.HpcJobId)
+                    + ",\"progress\":" + Json.Num(t.Progress)
+                    + ",\"terminal\":" + Json.Bool(t.Terminal)
+                    + ",\"ok\":" + Json.Bool(t.Ok) + "}";
+            }
+            json += "]";
+            if (elevation != null)
+            {
+                json += ",\"elevation\":{\"status\":" + Json.Num(elevation.Status)
+                    + ",\"finalStatus\":" + Json.Num(elevation.FinalStatus)
+                    + ",\"hpcJobId\":" + Json.Num(elevation.HpcJobId)
+                    + ",\"terminal\":" + Json.Bool(elevation.Terminal)
+                    + ",\"ok\":" + Json.Bool(elevation.Ok) + "}";
+            }
+            json += "}";
+            _ev.Emit(json);
+            _log.Line("result ok=" + ok + " exitCode=" + exitCode + " reason=" + reason
+                + " subjects=" + targets.Count + " elapsedSec=" + elapsed);
+            for (int i = 0; i < targets.Count; i++)
+            {
+                CtlState t = targets[i];
+                _log.Line("  subject[" + t.Index + "] status=" + t.Status + " finalStatus=" + t.FinalStatus
+                    + " hpcJobId=" + t.HpcJobId + " ok=" + t.Ok);
+            }
         }
 
         private void EmitGraph(string kind, string id, string extra)
@@ -931,72 +1048,88 @@ namespace MupSendHost
                 return ExitCodes.ConfigError;
             }
 
-            // ---- subject ----------------------------------------------------------
-            object subject = null;
-            string subjectId = "";
-            string subjectName = "";
-            string subjectCompId = "";
-            int synthesisNumber = -1;
-            string origin = "";
-            string extra = null;
-
-            if (isCfd)
+            // ---- subjects ----------------------------------------------------------
+            // Batch semantics: resolve and pre-flight EVERY subject before any
+            // Add. One failure aborts the whole run (fail closed): a partially
+            // submitted batch would leave cluster jobs running that the caller
+            // never asked for and could no longer attribute.
+            List<SubjectSpec> specs = new List<SubjectSpec>();
+            if (isCfd && !PrepareCaseCfdContainers(provider))
             {
-                subject = ResolveCfdSubject(provider, out subjectId, out subjectName, out subjectCompId, out origin);
-                if (subject == null)
-                {
-                    EmitStage("subject", false,
-                        "CFD object not found or its read-only preconditions failed for subject " + _o.Subject);
-                    EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
-                    return ExitCodes.ConfigError;
-                }
-                EmitStage("subject", true, origin);
-                EmitSubject("cfd", subjectId, subjectName, subjectCompId, synthesisNumber, origin, null);
+                EmitStage("subject", false, "case CFD DataContainer preparation failed (see host log)");
+                EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                return ExitCodes.ConfigError;
             }
-            else
+            for (int i = 0; i < _o.Subjects.Count; i++)
             {
-                string wraAnalysisId = "";
-                subject = ResolveWraSubject(provider, out subjectId, out subjectName, out subjectCompId,
-                    out synthesisNumber, out origin, out wraAnalysisId);
-                if (subject == null)
+                string token = _o.Subjects[i];
+                SubjectSpec spec = new SubjectSpec();
+                spec.Token = token;
+                if (isCfd)
                 {
-                    EmitStage("subject", false, "WRA object not found for subject " + _o.Subject + " (case " + _o.CaseId + ")");
-                    EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
-                    return ExitCodes.ConfigError;
-                }
-                extra = "\"wraAnalysisId\":" + Json.Str(wraAnalysisId)
-                    + ",\"allCfds\":" + Json.Num(Reflect.CountOf(Reflect.GetProp(subject, "AllCfds")))
-                    + ",\"parametersOk\":" + Json.Bool(Reflect.GetProp(subject, "Parameters") != null)
-                    + ",\"resultsFiles\":" + Json.Num(Reflect.CountOf(Reflect.GetProp(subject, "ResultsFiles")))
-                    + ",\"outputsOk\":" + Json.Bool(Reflect.GetProp(subject, "Outputs") != null)
-                    + ",\"dataContainerOk\":" + Json.Bool(Reflect.GetProp(subject, "DataContainer") != null)
-                    + ",\"isLoaded\":" + Json.Bool(IsTrue(Reflect.GetProp(subject, "IsLoaded")));
-                EmitStage("subject", true, origin);
-                EmitSubject("wra", subjectId, subjectName, subjectCompId, synthesisNumber, origin, extra);
-            }
-
-            // ---- WRA pre-flight (read only, fail closed) -------------------------
-            if (!isCfd)
-            {
-                string wraId = ResolveWraAnalysisId(subject, subjectCompId, subjectId);
-                int check = CheckWraCfdReady(wraId);
-                if (check != 0)
-                {
-                    bool strict = !_o.NoSubmit && !_o.DiagGraph;
-                    if (strict)
+                    spec.Subject = ResolveCfdSubject(provider, token,
+                        out spec.Id, out spec.Name, out spec.CompId, out spec.Origin);
+                    if (spec.Subject == null)
                     {
-                        EmitStage("subject", false, "WRA CFD pre-flight check failed for WRAAnalysis.Id=" + wraId);
+                        EmitStage("subject", false,
+                            "CFD object not found or its read-only preconditions failed for subject " + token);
                         EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
                         return ExitCodes.ConfigError;
                     }
-                    _log.Line("WARNING WRA CFD pre-flight check failed for WRAAnalysis.Id=" + wraId
-                        + " (dry run mode: not blocking)");
+                    EmitSubject(i, spec.Id, "cfd", spec.Id, spec.Name, spec.CompId, -1, spec.Origin, null);
                 }
                 else
                 {
-                    EmitStage("subject", true, "WRA CFD pre-flight check passed for WRAAnalysis.Id=" + wraId);
+                    string wraAnalysisId = "";
+                    spec.Subject = ResolveWraSubject(provider, token,
+                        out spec.Id, out spec.Name, out spec.CompId,
+                        out spec.SynthesisNumber, out spec.Origin, out wraAnalysisId);
+                    if (spec.Subject == null)
+                    {
+                        EmitStage("subject", false,
+                            "WRA object not found or its read-only preconditions failed for subject "
+                            + token + " (case " + _o.CaseId + ")");
+                        EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                        return ExitCodes.ConfigError;
+                    }
+                    spec.WraAnalysisId = wraAnalysisId;
+                    string extra = "\"wraAnalysisId\":" + Json.Str(wraAnalysisId)
+                        + ",\"allCfds\":" + Json.Num(Reflect.CountOf(Reflect.GetProp(spec.Subject, "AllCfds")))
+                        + ",\"parametersOk\":" + Json.Bool(Reflect.GetProp(spec.Subject, "Parameters") != null)
+                        + ",\"resultsFiles\":" + Json.Num(Reflect.CountOf(Reflect.GetProp(spec.Subject, "ResultsFiles")))
+                        + ",\"outputsOk\":" + Json.Bool(Reflect.GetProp(spec.Subject, "Outputs") != null)
+                        + ",\"dataContainerOk\":" + Json.Bool(Reflect.GetProp(spec.Subject, "DataContainer") != null)
+                        + ",\"isLoaded\":" + Json.Bool(IsTrue(Reflect.GetProp(spec.Subject, "IsLoaded")));
+                    EmitSubject(i, spec.Id, "wra", spec.Id, spec.Name, spec.CompId,
+                        spec.SynthesisNumber, spec.Origin, extra);
                 }
+
+                // ---- WRA pre-flight (read only, fail closed) -----------------
+                if (!isCfd)
+                {
+                    int check = CheckWraCfdReady(spec.WraAnalysisId);
+                    if (check != 0)
+                    {
+                        bool strict = !_o.NoSubmit && !_o.DiagGraph;
+                        if (strict)
+                        {
+                            EmitStage("subject", false,
+                                "WRA CFD pre-flight check failed for WRAAnalysis.Id=" + spec.WraAnalysisId);
+                            EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                            return ExitCodes.ConfigError;
+                        }
+                        _log.Line("WARNING WRA CFD pre-flight check failed for WRAAnalysis.Id="
+                            + spec.WraAnalysisId + " (dry run mode: not blocking)");
+                    }
+                    else
+                    {
+                        EmitStage("subject", true,
+                            "WRA CFD pre-flight check passed for WRAAnalysis.Id=" + spec.WraAnalysisId);
+                    }
+                }
+                specs.Add(spec);
             }
+            EmitStage("subject", true, specs.Count + " subject(s) resolved and pre-flighted");
 
             // ---- controller + dispatcher ------------------------------------------
             object dispatcher = BuildDispatcher();
@@ -1031,7 +1164,10 @@ namespace MupSendHost
             // ---- diagnostic graph ---------------------------------------------------
             if (_o.DiagGraph)
             {
-                EmitGraph(isCfd ? "cfd" : "wra", subjectId, GraphExtra(subject, isCfd));
+                for (int i = 0; i < specs.Count; i++)
+                {
+                    EmitGraph(isCfd ? "cfd" : "wra", specs[i].Id, GraphExtra(specs[i].Subject, isCfd));
+                }
                 _log.Line("diag mode: object graph dumped, no Add performed");
                 EmitResult(true, ExitCodes.Diag, "diag", -1, -1, -1);
                 return ExitCodes.Diag;
@@ -1045,9 +1181,7 @@ namespace MupSendHost
                 return ExitCodes.NoSubmit;
             }
 
-            // ---- single Add -------------------------------------------------------------
-            object controllerResult = null;
-            List<string> addErrors = null;
+            // ---- Add: exactly one call per subject --------------------------------
             MethodInfo addMethod = null;
             try
             {
@@ -1062,47 +1196,108 @@ namespace MupSendHost
                     }
                 }
                 if (addMethod == null) throw new InvalidOperationException("dispatcher.Add(object, bool, bool, out errors) not found");
-
-                object[] addArgs = new object[] { subject, true, false, null };
-                _log.Line("calling dispatcher.Add(subject, hpc=true, ignoreMemory=false, out errors) - single call");
-                controllerResult = addMethod.Invoke(dispatcher, addArgs);
-                addErrors = addArgs[3] as List<string>;
-            }
-            catch (TargetInvocationException tie)
-            {
-                Exception inner = tie.InnerException ?? tie;
-                _log.Line("dispatcher.Add threw: " + Reflect.Flatten(inner));
-                EmitAdd("EXCEPTION", addErrors);
-                EmitResult(false, ExitCodes.AddThrew, "error", -1, -1, -1);
-                return ExitCodes.AddThrew;
             }
             catch (Exception ex)
             {
-                _log.Line("dispatcher.Add failed: " + Reflect.Flatten(ex));
-                EmitAdd("EXCEPTION", addErrors);
+                _log.Line("dispatcher.Add lookup failed: " + Reflect.Flatten(ex));
+                EmitAdd("EXCEPTION", null);
                 EmitResult(false, ExitCodes.AddThrew, "error", -1, -1, -1);
                 return ExitCodes.AddThrew;
             }
 
-            if (controllerResult == null)
+            List<CtlState> targets = new List<CtlState>();
+            for (int i = 0; i < specs.Count; i++)
             {
-                EmitAdd("NULL", addErrors);
-                _log.Line("dispatcher.Add returned null: no controller matched the object");
-                EmitResult(false, ExitCodes.AddReturnedNull, "error", -1, -1, -1);
-                return ExitCodes.AddReturnedNull;
+                SubjectSpec spec = specs[i];
+                object controllerResult = null;
+                List<string> addErrors = null;
+                try
+                {
+                    object[] addArgs = new object[] { spec.Subject, true, false, null };
+                    _log.Line("calling dispatcher.Add(subject[" + i + "] " + spec.Id
+                        + ", hpc=true, ignoreMemory=false, out errors) - one Add per subject");
+                    controllerResult = addMethod.Invoke(dispatcher, addArgs);
+                    addErrors = addArgs[3] as List<string>;
+                }
+                catch (TargetInvocationException tie)
+                {
+                    Exception inner = tie.InnerException ?? tie;
+                    _log.Line("dispatcher.Add threw for subject[" + i + "] " + spec.Id + ": " + Reflect.Flatten(inner));
+                    EmitAdd(i, spec.Id, "EXCEPTION", addErrors);
+                    EmitResult(false, ExitCodes.AddThrew, "error", -1, -1, -1);
+                    return ExitCodes.AddThrew;
+                }
+                catch (Exception ex)
+                {
+                    _log.Line("dispatcher.Add failed for subject[" + i + "] " + spec.Id + ": " + Reflect.Flatten(ex));
+                    EmitAdd(i, spec.Id, "EXCEPTION", addErrors);
+                    EmitResult(false, ExitCodes.AddThrew, "error", -1, -1, -1);
+                    return ExitCodes.AddThrew;
+                }
+
+                if (controllerResult == null)
+                {
+                    EmitAdd(i, spec.Id, "NULL", addErrors);
+                    _log.Line("dispatcher.Add returned null for subject[" + i + "] " + spec.Id
+                        + ": no controller matched the object");
+                    EmitResult(false, ExitCodes.AddReturnedNull, "error", -1, -1, -1);
+                    return ExitCodes.AddReturnedNull;
+                }
+                EmitAdd(i, spec.Id, "MTDComputationControllerObject", addErrors);
+
+                CtlState t = new CtlState();
+                t.Controller = controllerResult;
+                t.Scope = isCfd ? "cfd" : "wra";
+                t.Index = i;
+                t.SubjectId = spec.Id;
+                targets.Add(t);
             }
-            EmitAdd("MTDComputationControllerObject", addErrors);
 
             // ---- start ------------------------------------------------------------------
-            CtlState target = new CtlState();
-            target.Controller = controllerResult;
-            target.Scope = isCfd ? "cfd" : "wra";
-
+            // MUP's own model: one elevation job per case. DASController keeps
+            // elevations[caseTopo] per controller instance, every CFD of the case
+            // joins it (MTDComputationControllerObject.Join) and is submitted by
+            // the elevation's StartChilds when it finishes. Starting the shared
+            // elevation once therefore covers all of its children. A CFD that
+            // PrepareCFDBase decided to run standalone (elevation already
+            // delivered, job id passed as -1) has no parent and is started
+            // directly.
             CtlState elevation = null;
             if (isCfd)
             {
-                int parentCount = 0;
-                object elevationController = FindElevationParent(controllerResult, out parentCount);
+                object elevationController = null;
+                object[] parents = new object[targets.Count];
+                int withParent = 0;
+                int ambiguous = 0;
+                bool multipleElevations = false;
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    int parentCount = 0;
+                    object parent = FindElevationParent(targets[i].Controller, out parentCount);
+                    parents[i] = parent;
+                    if (parent != null)
+                    {
+                        withParent++;
+                        if (elevationController == null) elevationController = parent;
+                        else if (!Object.ReferenceEquals(elevationController, parent)) multipleElevations = true;
+                    }
+                    else if (parentCount > 0)
+                    {
+                        ambiguous++;
+                    }
+                }
+
+                if (ambiguous > 0 || multipleElevations || (withParent > 0 && elevationController == null))
+                {
+                    EmitStart("elevation", false, -1,
+                        "ambiguous or multiple elevation parents across the batch; failing closed");
+                    _log.Line("ERROR batch parents are not one shared elevation: withParent=" + withParent
+                        + " ambiguous=" + ambiguous + " multipleElevations=" + Json.Bool(multipleElevations)
+                        + (elevationController == null ? " (none identifiable)" : ""));
+                    EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                    return ExitCodes.ConfigError;
+                }
+
                 if (elevationController != null)
                 {
                     elevation = new CtlState();
@@ -1110,53 +1305,43 @@ namespace MupSendHost
                     elevation.Scope = "elevation";
                     bool started = StartController(elevationController);
                     EmitStart("elevation", started, Reflect.IntProp(elevationController, "HPCJobId"),
-                        "only the elevation parent is started; the CFD child is submitted by the framework");
+                        "one shared elevation started once; all " + withParent
+                        + " CFD child(ren) are submitted by the framework");
                 }
-                else if (parentCount == 0)
+
+                for (int i = 0; i < targets.Count; i++)
                 {
-                    // PrepareCFDBase condition A: some CFD of the case already has
-                    // results, so MUP passes the elevation job id as -1 and the CFD
-                    // controller submits itself. There is no parent to start; start
-                    // the target controller directly. Start(false) returning false
-                    // can mean "already running" (Status=4), so only fail fast when
-                    // the controller is still NotLaunched (Status=1).
-                    _log.Line("no elevation parent: treating this CFD as standalone"
-                        + " (PrepareCFDBase condition A)");
-                    _log.Line("standalone controller: status=" + Reflect.IntProp(controllerResult, "Status")
-                        + " hpcJobId=" + Reflect.IntProp(controllerResult, "HPCJobId")
-                        + " isHpc=" + Json.Bool(IsTrue(Reflect.GetProp(controllerResult, "IsHPC"))));
-                    bool started = StartController(controllerResult);
-                    EmitStart("cfd", started, Reflect.IntProp(controllerResult, "HPCJobId"),
-                        "standalone CFD: no elevation parent; the CFD controller was started directly");
-                    if (!started && Reflect.IntProp(controllerResult, "Status") == 1)
+                    CtlState t = targets[i];
+                    if (parents[i] != null) continue;   // submitted by the shared elevation
+                    // Standalone: Start(false) returning false may mean "already
+                    // running" (Status=4), so only fail fast on NotLaunched(1).
+                    bool started = StartController(t.Controller);
+                    EmitStart(t.Index, t.SubjectId, "cfd", started, Reflect.IntProp(t.Controller, "HPCJobId"),
+                        elevation == null
+                            ? "standalone CFD: no elevation parent; the CFD controller was started directly"
+                            : "CFD had no elevation parent (elevation already delivered); started directly");
+                    if (!started && Reflect.IntProp(t.Controller, "Status") == 1)
                     {
-                        _log.Line("ERROR standalone Start returned false while Status is still NotLaunched(1)");
+                        _log.Line("ERROR standalone Start returned false for subject[" + t.Index
+                            + "] while Status is still NotLaunched(1)");
                         EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
                         return ExitCodes.ConfigError;
                     }
                 }
-                else
-                {
-                    // Several parents but none identifies itself as elevation.
-                    // Starting the wrong computation would submit the wrong job,
-                    // so fail closed instead of guessing.
-                    EmitStart("elevation", false, -1, "ambiguous parents in SafeParentsToList(); failing closed");
-                    _log.Line("ERROR " + parentCount + " parents but none is identifiable as elevation; "
-                        + "the CFD would be submitted by the wrong parent. "
-                        + "Inspect the object graph (MUP_SEND_DIAG=graph) before retrying.");
-                    EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
-                    return ExitCodes.ConfigError;
-                }
             }
             else
             {
-                // A WRA synthesis has no elevation parent chain: start it directly.
-                bool started = StartController(controllerResult);
-                EmitStart("wra", started, Reflect.IntProp(controllerResult, "HPCJobId"), null);
+                // A WRA synthesis has no elevation parent chain: start each one.
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    CtlState t = targets[i];
+                    bool started = StartController(t.Controller);
+                    EmitStart(t.Index, t.SubjectId, "wra", started, Reflect.IntProp(t.Controller, "HPCJobId"), null);
+                }
             }
 
             // ---- keep alive ----------------------------------------------------------------
-            return KeepAlive(target, elevation);
+            return KeepAlive(targets, elevation);
         }
         // ------------------------------------------------------------------
         // assembly pieces
@@ -2148,7 +2333,8 @@ namespace MupSendHost
         // ------------------------------------------------------------------
         // subject resolution
         // ------------------------------------------------------------------
-        private object ResolveCfdSubject(object provider, out string id, out string name, out string compId, out string origin)
+        private object ResolveCfdSubject(object provider, string subjectToken,
+            out string id, out string name, out string compId, out string origin)
         {
             id = "";
             name = "";
@@ -2162,8 +2348,8 @@ namespace MupSendHost
                 return null;
             }
 
-            object providerKnown = ProviderFirstOrDefault(provider, cfdType, _o.Subject);
-            object fromCase = FindInCaseResults(cfdType, _o.Subject);
+            object providerKnown = ProviderFirstOrDefault(provider, cfdType, subjectToken);
+            object fromCase = FindInCaseResults(cfdType, subjectToken);
 
             object subject = fromCase;
             origin = fromCase != null ? "case.Results" : (providerKnown != null ? "provider" : "none");
@@ -2175,13 +2361,14 @@ namespace MupSendHost
             }
             if (subject == null)
             {
-                _log.Line("CFD object not found. subject=" + _o.Subject + " case=" + _o.CaseId);
+                _log.Line("CFD object not found. subject=" + subjectToken + " case=" + _o.CaseId);
                 return null;
             }
 
             // The DataContainer must be the CFD's own dbo.CFD row. Never share one
             // instance between CFDs: the model declares 1:0..1 and the final EF
             // save fails with a MTDCFDObject_DataContainer multiplicity violation.
+            // The rest of the case is patched once by PrepareCaseCfdContainers.
             bool strict = !_o.NoSubmit && !_o.DiagGraph;
             object container = Reflect.GetProp(subject, "DataContainer");
             if (container == null)
@@ -2200,10 +2387,35 @@ namespace MupSendHost
                 }
             }
 
-            // Safety net: PrepareCFDBase reads DataContainer.ResultsFiles for every
-            // CFD of the case; a null container makes Enumerable.Any throw. Fill each
-            // CFD with its OWN row (never a shared instance), and fail closed in send
-            // mode if any row cannot be resolved.
+            Reflect.SetProp(subject, "IsLoaded", true);
+
+            id = String.Concat(Reflect.GetProp(subject, "Id"));
+            compId = id;
+            object n = Reflect.GetProp(subject, "Name");
+            name = n == null ? "" : n.ToString();
+
+            // Fail closed on the same CFD preconditions the Python layer checks.
+            // The host is also used directly (README section 8), so it must not
+            // rely on the caller for red line 10d.
+            if (!CheckCfdReady(subject, compId)) return null;
+            return subject;
+        }
+
+        // Safety net for the whole case, run once per process: PrepareCFDBase reads
+        // DataContainer.ResultsFiles for every CFD of the case; a null container
+        // makes Enumerable.Any throw. Fill each CFD with its OWN row (never a
+        // shared instance) and fail closed in send mode if any row cannot be
+        // resolved. Preparing this before the batch means one scan, not one per
+        // subject.
+        private bool PrepareCaseCfdContainers(object provider)
+        {
+            Type cfdType = Reflect.FindType(_types, "DASCFDObject");
+            if (cfdType == null)
+            {
+                _log.Line("DASCFDObject not found");
+                return false;
+            }
+            bool strict = !_o.NoSubmit && !_o.DiagGraph;
             int patched = 0;
             int unresolved = 0;
             string firstUnresolved = "";
@@ -2242,7 +2454,7 @@ namespace MupSendHost
                 _log.Line((strict ? "ERROR " : "WARN ") + unresolved
                     + " CFD object(s) still have no DataContainer (first: " + firstUnresolved
                     + "); their dbo.ComputationObject.CFD_Id is missing or points to no dbo.CFD row");
-                if (strict) return null;
+                if (strict) return false;
             }
             for (int i = 0; i < sharedCheck.Count; i++)
             {
@@ -2252,23 +2464,11 @@ namespace MupSendHost
                     {
                         _log.Line("ERROR two CFD objects of the case share one DataContainer instance; "
                             + "refusing to Add (EF 1:0..1 multiplicity violation)");
-                        return null;
+                        return false;
                     }
                 }
             }
-
-            Reflect.SetProp(subject, "IsLoaded", true);
-
-            id = String.Concat(Reflect.GetProp(subject, "Id"));
-            compId = id;
-            object n = Reflect.GetProp(subject, "Name");
-            name = n == null ? "" : n.ToString();
-
-            // Fail closed on the same CFD preconditions the Python layer checks.
-            // The host is also used directly (README section 8), so it must not
-            // rely on the caller for red line 10d.
-            if (!CheckCfdReady(subject, compId)) return null;
-            return subject;
+            return true;
         }
 
         // Resolve the CFD's own container row: dbo.ComputationObject.CFD_Id -> dbo.CFD.
@@ -2372,7 +2572,7 @@ namespace MupSendHost
             return ok;
         }
 
-        private object ResolveWraSubject(object provider, out string id, out string name, out string compId,
+        private object ResolveWraSubject(object provider, string subjectToken, out string id, out string name, out string compId,
             out int synthesisNumber, out string origin, out string wraAnalysisId)
         {
             id = "";
@@ -2389,7 +2589,7 @@ namespace MupSendHost
                 return null;
             }
 
-            string lookupId = _o.Subject;
+            string lookupId = subjectToken;
             object providerKnown = ProviderFirstOrDefault(provider, wraType, lookupId);
             object fromCase = FindInCaseResults(wraType, lookupId);
 
@@ -2409,7 +2609,7 @@ namespace MupSendHost
 
             if (providerKnown == null && fromCase == null)
             {
-                _log.Line("WRA object not found. subject=" + _o.Subject + " case=" + _o.CaseId);
+                _log.Line("WRA object not found. subject=" + subjectToken + " case=" + _o.CaseId);
                 return null;
             }
 
@@ -2772,7 +2972,7 @@ namespace MupSendHost
             }
         }
 
-        private int KeepAlive(CtlState target, CtlState elevation)
+        private int KeepAlive(List<CtlState> targets, CtlState elevation)
         {
             DateTime begin = DateTime.Now;
             int timeoutSeconds = _o.TimeoutMinutes * 60;
@@ -2780,28 +2980,33 @@ namespace MupSendHost
 
             while (true)
             {
-                target.Refresh();
+                int terminal = 0;
+                int active = 0;
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    targets[i].Refresh();
+                    if (targets[i].Terminal) terminal++;
+                    if (targets[i].IsActive()) active++;
+                }
                 if (elevation != null) elevation.Refresh();
 
                 int elapsed = (int)(DateTime.Now - begin).TotalSeconds;
-                EmitPoll(elapsed, target);
+                for (int i = 0; i < targets.Count; i++) EmitPoll(elapsed, targets[i]);
                 if (elevation != null) EmitPoll(elapsed, elevation);
 
-                bool elevationDone = elevation == null || elevation.Terminal;
-                if (target.Terminal && (elevationDone || !target.Ok))
+                if (terminal == targets.Count)
                 {
-                    _log.Line("terminal state reached after " + elapsed + "s: target status=" + target.Status
-                        + " finalStatus=" + target.FinalStatus + (target.Fallback ? " (status fallback)" : ""));
+                    _log.Line("all " + targets.Count + " subject(s) terminal after " + elapsed + "s");
                     break;
                 }
 
                 // Elevation is the CFD's required parent. If it has terminally
-                // failed while the CFD was never submitted, waiting for the full
+                // failed while no CFD was ever submitted, waiting for the full
                 // timeout would just repeat the old "spin until 240 minutes"
-                // failure mode. A CFD that is already active is still awaited.
-                if (elevation != null && elevation.Terminal && !elevation.Ok && !target.IsActive())
+                // failure mode. CFDs that are already active are still awaited.
+                if (elevation != null && elevation.Terminal && !elevation.Ok && active == 0)
                 {
-                    _log.Line("elevation terminally failed before the CFD was submitted; "
+                    _log.Line("elevation terminally failed before any CFD was submitted; "
                         + "elevation status=" + elevation.Status + " finalStatus=" + elevation.FinalStatus
                         + " hpcJobId=" + elevation.HpcJobId);
                     break;
@@ -2810,7 +3015,8 @@ namespace MupSendHost
                 if (elapsed >= timeoutSeconds)
                 {
                     timedOut = true;
-                    _log.Line("keep alive timed out after " + elapsed + "s");
+                    _log.Line("keep alive timed out after " + elapsed + "s with "
+                        + (targets.Count - terminal) + " subject(s) still not terminal");
                     break;
                 }
 
@@ -2818,29 +3024,38 @@ namespace MupSendHost
             }
 
             int elapsedFinal = (int)(DateTime.Now - begin).TotalSeconds;
+            int failed = 0;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (!targets[i].Terminal || !targets[i].Ok) failed++;
+            }
+
             if (timedOut)
             {
-                _log.Line("TIMEOUT: target status=" + target.Status + " finalStatus=" + target.FinalStatus
-                    + " hpcJobId=" + target.HpcJobId + " elapsedSec=" + elapsedFinal);
-                EmitResult(false, ExitCodes.Timeout, "timeout", target.Status, target.FinalStatus, target.HpcJobId);
+                _log.Line("TIMEOUT after " + elapsedFinal + "s; not terminal: " + (targets.Count - CountTerminal(targets)));
+                EmitResultWithSubjects(false, ExitCodes.Timeout, "timeout", targets, elevation);
                 return ExitCodes.Timeout;
             }
 
-            if (target.Ok)
+            if (failed == 0)
             {
-                EmitResult(true, ExitCodes.Success, "success", target.Status, target.FinalStatus, target.HpcJobId);
+                EmitResultWithSubjects(true, ExitCodes.Success, "success", targets, elevation);
                 return ExitCodes.Success;
             }
 
-            _log.Line("TERMINAL FAILURE: target status=" + target.Status + " finalStatus=" + target.FinalStatus
-                + " hpcJobId=" + target.HpcJobId);
-            if (elevation != null)
-            {
-                _log.Line("elevation status=" + elevation.Status + " finalStatus=" + elevation.FinalStatus
-                    + " hpcJobId=" + elevation.HpcJobId);
-            }
-            EmitResult(false, ExitCodes.TerminalFailure, "terminal_failure", target.Status, target.FinalStatus, target.HpcJobId);
+            _log.Line("TERMINAL FAILURE: " + failed + " of " + targets.Count + " subject(s) did not finish Ok");
+            EmitResultWithSubjects(false, ExitCodes.TerminalFailure, "terminal_failure", targets, elevation);
             return ExitCodes.TerminalFailure;
+        }
+
+        private static int CountTerminal(List<CtlState> targets)
+        {
+            int n = 0;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (targets[i].Terminal) n++;
+            }
+            return n;
         }
 
         private string GraphExtra(object subject, bool isCfd)

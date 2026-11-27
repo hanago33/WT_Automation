@@ -5,6 +5,8 @@
 > 2026-11-19 增补：链外前置 / 高程盲区 / 三口径边界（§2、§5.3、§5.5、§5.9、§5.10、§7.1），
 > 依据当日的顺序依赖审计波（`docs/04-调研与对标/业务流顺序依赖审计_20261119.md`）。
 > 2026-11-23 增补：资料库扫描 + 多分幅 `geodata`/`stack`、vault 文件登记（§5.3、§5.4、§5.4.1）。
+> 2026-11-27 增补：链内全自动发送计算（`--send-cfd` / `--send-synthesis`，§5.9.1、
+> §2 链序、§3 红线），依据内网全链在第 11 步被「CFD 没有结果」拦死的实测。
 
 ## 1. 它是什么、不是什么
 
@@ -23,7 +25,10 @@
 
 - 不产生任何业务 SQL。业务 SQL 全部由被调接口自己生成；编排器对库只有只读
   `SELECT COUNT(*)` 探针，唯一写通道是「执行接口自己落盘的 `rollback.sql` 原文」。
-- 不触发计算。argv 面没有「本地/HPC/Post CFD/发送综合」；`synthesis` 只建对象。
+- 默认不触发计算。argv 面没有「本地/HPC/Post CFD/发送综合」；`synthesis` 只建对象。
+  **例外（2026-11-27 起，链内全自动）**：显式 `--send-cfd` / `--send-synthesis`
+  （总控台第 3 步的两个勾选）时，链会在建完 CFD 后（进入 synthesis 之前）与建完综合后
+  （export-result 之前）各发一批到集群，复用内网已验收的 `MupSendHost.exe`，见 §5.9.1。
 - 不是 GUI 等价物的完整替代。已落库字段有清单（见 §5），未覆盖的见 §7。
 
 ## 2. 一次运行的流程
@@ -50,8 +55,8 @@
 | 7 | `element` | `mup_element_import` | mast / turbine / result 点位 |
 | 8 | `mapping` | `mup_mapping_import` | `Quad_*` 绘图区域（`config-name` 仅用于把绘图追加进**库内已有**配置） |
 | 9 | `config` | `mup_element_import` | 用户自定义元素配置（`--config-name`/`--element`）：Nomapping / Mapping 等；2026-11-26 起排在绘图**之后**，清单可直接写绘图 label（见 §5.7.2） |
-| 10 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照：**只建对象、不发送计算**（发送/起算与高程都在链外，见 §5.9） |
-| 11 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆；要求库内**已有 9 族 CFD 结果**（链内无产出者，见 §5.10） |
+| 10 | `cfd` | `mup_cfd_import` | CFD 对象 + 参数快照：**本步只建对象**；发送计算是链内的合成步 `send-cfd`（仅 `--send-cfd`，见 §5.9.1） |
+| 11 | `synthesis` | `mup_synthesis_import` | `--seed` 首种子 或 `--clone-from` 克隆；要求库内 CFD 已有 9 族结果——`--send-cfd` 时由链在进入本步前算完并落库（§5.9.1），否则仍须链外先算 |
 | 12 | `curtailment` | `mup_turbine_import` | `--curtailment-json` 分支；一行=一条规则 |
 | 13 | `large-park` | `mup_largepark_import` | 一行=一座综合的大风场配置 |
 | 14 | `export-result` | `mup_offline_export` | 离线导出（只读 Vault，无库写） |
@@ -67,9 +72,9 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 >
 > | 前置 | 卡在哪一步 | 链内有没有产出者 |
 > |---|---|---|
-> | CFD 结果 9 族齐套 | 第 11 步 `synthesis` | **没有**（第 10 步只建对象，绝不发送计算） |
-> | 高程作业已跑、父作业号已回填 | 第 10 步（运行期发送时才用到） | **没有**（无步骤、无探针、库面无列） |
-> | Vault 的 `{CaseGUID}_synthesis_{n}.wrp` | 第 14 步 `export-result` | **没有**（导出只读，不计算） |
+> | CFD 结果 9 族齐套 | 第 11 步 `synthesis` | **`--send-cfd` 时有**（合成步 `send-cfd` 发送并等落库）；不勾选则没有 |
+> | 高程作业已跑、父作业号已回填 | 第 10 步（运行期发送时才用到） | 由发送宿主在 `Add` 前自建（同一 Case 共享一个高程父对象，见 §5.9.1）；高程终态在库面仍不可观测 |
+> | Vault 的 `{CaseGUID}_synthesis_{n}.wrp` | 第 14 步 `export-result` | **`--send-synthesis` 时有**（合成步 `send-synthesis` 等综合算完再导出）；不勾选则没有 |
 >
 > 完整判据、只读自检 SQL 与「三口径」说明见
 > `docs/04-调研与对标/业务流顺序依赖审计_20261119.md`。
@@ -86,6 +91,7 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 | 生产库 `MUPLocalDb` / `MUPDB` | 默认硬拒，连 dry-run 也拒（提示先复制副本库）；确需对主库执行（CFD/综合发送只依赖主库）时显式 `--danger-write-prod`：同一授权透传给每一步写者，并允许链失败时自动回滚。主库场景的 `--vault-root` 必须指向 MUP 实际使用的生产 vault（本地根或 `ftp://` URI；指向本次产物目录下的副本 vault 会被拒绝，FTP 按 host/port/user 与连接配置比对） |
 | `--apply` 目标库 | 非生产库必须以 `_verify` / `_test` / `_sandbox` 结尾 |
 | `--rollback-manifest` | 同吃上面两道守卫（回滚也是写操作）；对主库回滚须显式 `--danger-write-prod` |
+| 链内发送（`--send-cfd` / `--send-synthesis`，仅 apply） | 复用内网已验收的 `MupSendHost.exe`：**已有计算结果的对象一律跳过**（红线 10d），任一对象预检失败则整批一个 `Add` 都不做（fail-closed，链停在该合成步）。**只要派发过任何作业，链失败时不再自动回滚**——撤库对象会让已提交/运行中的作业失去归属；`compute.dispatched=true` 写进报告与 manifest，撤销留给人工或 `--rollback-manifest` |
 | 运行中旧 manifest 残留（`--apply` 前置） | 目标目录发现 `status=="running"` 时 fail-closed 拦截；先判别「可能已成功、仅终态未落盘」（`likely_completed=true`：steps 全部 ok/skipped、无 in_flight、stopped 为空）——此时指引**不要回滚**，核对 steps 与交付产物、确认成功后手工改名归档再重跑；存在 failed/中断 steps 或 in_flight 非空时仍指引先 `--rollback-manifest` 清理 |
 | 残留 in_flight（`--apply` 前置） | in_flight 的那次调用**不在自动回滚范围**（`run_rollback` 只消费 `rollback_plan`）：`stale_manifest.in_flight_recovery` 给出 work_dir/journal，文本模式补 `[ALERT]` 一行；文件面可手工 `mup_file_journal.rollback_journal(<journal 路径>)` 撤销（不自动执行） |
 | `--recover-stale`（P1-12 方案 C） | 带 `--apply` 重跑同一 `--out-dir` 时，若上次 running 残留被旧 manifest 证明是**本链自己没跑完的半成品**，先按既有回滚机制清理再重跑。四道前置门（任一不满足即照旧 fail-closed，由人处理）：① `likely_completed=false`（疑似已交付的链带开关也**拒绝**，提示先人工核对）；② 无残留 in_flight（该次调用不在自动回滚范围）；③ 旧 manifest 的 `db` 与本次 `--db` 一致；④ `rollback_sequence` 无 gaps——**自动恢复只覆盖有 rollback 条目的步骤**，某段写了库而没有回滚条目时拒绝自动恢复并把 gap 逐条写进日志与报告。四门全过：按同一份 `rollback_plan` 逆序执行既有回滚（`_auto_rollback_chain`）→ 旧 manifest 置 `rolled_back` → 按 run_id 归档 → 本次运行继续；结果在 `stale_manifest_recovery` 与 `[recover-stale]` warning。回滚失败 fail-closed：旧 manifest 保持 running，一个接口都不调。dry-run + 开关只**预告**将撤销什么，不执行任何回滚。所有权只来自旧 manifest 的 `rollback_plan`/`file_journals`/`in_flight`，不按名字猜 |
@@ -109,7 +115,8 @@ sheet 在场且列头合法，就必须有数据行，否则静态校验直接�
 | 写数据库 | 不写 | 写（副本库；主库须显式授权） |
 | 写 manifest | **不写** | 写 `excel_build_manifest.json` |
 | 各步状态 | 前几步可能 `ok`（只读校验通过），写库步骤记 `expected-dry-run` | `ok` / `failed` |
-| 失败后回滚 | 无（本来就没写） | 按 `rollback_plan` 逆序执行 |
+| 失败后回滚 | 无（本来就没写） | 按 `rollback_plan` 逆序执行（**派发过计算作业时不回滚**，见 §3 与 §5.9.1） |
+| 向集群发送计算 | **不发**（`--send-cfd`/`--send-synthesis` 在 dry-run 下静默不生效，也不记合成步） | 勾选时在 `synthesis` 前发 CFD、在 `export-result` 前发综合 |
 
 什么时候用 dry-run（试运行）：
 
@@ -249,6 +256,20 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
   为本地时区 ISO 8601（含 `+HH:MM` 偏移）；归档备份文件名
   （`legacy-YYYYmmddTHHMMSSZ`）里的时间戳为 UTC。
 - `--json`：stdout 只输出 JSON 负载，便于上层消费。
+- `--send-cfd` / `--send-synthesis`（2026-11-27，仅 `--apply`）：链内全自动。建完 CFD 后
+  先发集群算完（进入 synthesis 之前）、建完综合后（含限功率/大风场）再发综合算完
+  （导出之前）。复用 `MupSendHost.exe`；已有结果的对象跳过；作业派发后链失败不再自动
+  回滚。`--send-login`（缺省取连接配置的登录名）、`--send-timeout-min`（缺省 240）、
+  `--send-poll-seconds`（缺省 20）控制宿主。详见 §5.9.1。
+
+```powershell
+# 6) 内网一键全链（含发送 CFD / 综合并等结果落库）
+python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
+    --db MUPDB --apply --danger-write-prod ^
+    --vault-root "ftp://<用户>@<主机>:21" ^
+    --send-cfd --send-synthesis --send-login <MUP登录名> ^
+    --out-dir _verify_out\intranet
+```
 - `--assume-curtailment-enabled`：`curtailment.analysis` 指向**库内既有综合**、
   工作簿故意不给 synthesis 行时使用；表示调用方已在 GUI 勾选该综合的
   「计算限功率」。静态门降级为 warning；apply 模式的写后探针仍复核
@@ -905,6 +926,60 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 >   排查先跑 §6 的 J8（本 Case 已算 CFD 数）。
 > - 高程终态 ≠ 9 会**连带取消**其 CFD 子任务，客户端只看到 `1000#Cancelled`
 >   （该字符串不含原因），见 §7.1。
+
+#### 5.9.1 链内发送计算（`--send-cfd` / `--send-synthesis`，2026-11-27）
+
+链路挂两个**合成步**（`step["synthetic"]=true`，不在 14 页进度网格里，但进报告/manifest）：
+
+| 合成步 | 位置 | 发送对象 | 对应开关 / 宿主 kind |
+|---|---|---|---|
+| `send-cfd` | `cfd` 之后、`synthesis` **之前** | 本链 `cfd` 写者 plan 里的 `computation_ids`（`DASCFDObject`） | `--send-cfd` / `cfd` |
+| `send-synthesis` | `large-park` 之后、`export-result` **之前** | 本链 `synthesis` 写者 plan 里的 `ComputationObject_Id`（每个综合一个主体） | `--send-synthesis` / `wra` |
+
+> **为什么综合必须排在大风场之后**：`wake-large-park-computation` 改的是综合的计算输入，
+> 先发综合等于发掉一份旧输入。
+
+**怎么发（不重新手搓）**
+
+- 复用内网已验证的宿主通路：`tools/mup_host/MupSendHost.exe` + `mup_send_host.py`
+  （集群路径、HPC 认证、vault URI 原样沿用内网验收过的 `MUP_SEND_*` 配置）。
+- **一个宿主进程、全部对象**：链把本步全部对象 id 放进 `MUP_SEND_SUBJECTS`，宿主对每个
+  对象各做一次 `dispatcher.Add`，再统一 `Start` 一次共享的高程父对象。这是 MUP 自己的
+  语义（`DASController.PrepareCFDBase` 的 `elevations[caseTopo]` 缓存在一个控制器实例里
+  按 Case 复用），**不要**改成 N 个进程串行发送：那会各自跑一遍高程并排队浪费时间。
+- 宿主进程一直存活到所有对象终态——`ExecutionStatus` 的写回是客户端轮询做的
+  （`ExecutionStatus=2` 就是「客户端还在等」），提交即退出会让库面永远停在运行中。
+
+**判定**
+
+- 预检逐对象只读检查：对象属于本 Case / 有 `DataContainer` / `CFDOutputs` 恰 1 行；
+  综合还要参数行、链接集合、限功率规则等（见 `tests/test_mup_send_host.py` 的失败族）。
+- **已有结果的对象跳过**（红线 10d：`CFDResultFiles` > 0 不重发），跳过不是失败；
+  全部都被跳过 ⇒ `reason=nothing_to_send`，本步 ok。
+- 任一对象预检失败 ⇒ **整批不发**（一个 `Add` 都不做），链停在本步。
+- 宿主报告终态后，链再用 DB 面 `mup_compute_wait` 复核一次（`once=True`）：两边都过才算
+  本步 ok，复核结论在 `step.calls[0].verify`。
+
+**可视化与日志**
+
+- 计算状态卡（向导第 3 步）实时显示逐对象状态：宿主事件 → `wt_gate_state`
+  （`stage=cfd` / `comprehensive`，`progress.states` 是 `{对象id: pending/running/done/failed/cancelled}`，
+  `progress.percent` 按完成数算）。
+- 运行日志 `[COMPUTE]` 行降频到 60 秒一条（完成数/失败数/百分比/作业号/已等待秒数）；
+  `[STEP] send-cfd … ok` 一行给终态。
+- 作业号写进 `report.compute.jobs` 与 `manifest.compute.jobs`（`{"cfd": {...}, "wra": {...}}`，
+  键是对象 id），内网核对 HPC 侧直接用。
+
+**边界（明确没做的）**
+
+- **Atlas 模式**：`atlas` 行建出来的是 `DASAtlasObject`，发送宿主的预检只认
+  `DASCFDObject`，所以 **`send-cfd` 只发普通 CFD**；Atlas 的 id 记进
+  `manifest.compute.atlasIds` 并给一条 `[发送] … Atlas 计算本次没有发送` 告警。
+  Atlas 的发送通路尚未验收，内网要跑 Atlas 时先单独验证。
+- **dry-run 一律不发**（开关只在 apply 生效，也不产生合成步）。
+- **派发即失去自动回滚**：链失败时 `rollback_summary` 不会执行，warning 与总结里会写明
+  「已向集群派发计算任务，本次不做链级自动回滚」，并列出作业号。这与 `--danger-write-prod`
+  无关——副本库也一样，因为撤销库对象会让集群作业失去归属。
 
 ### 5.10 synthesis
 

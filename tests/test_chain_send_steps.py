@@ -1,0 +1,447 @@
+# encoding: utf-8
+"""链内全自动：run_chain 的发送步（send-cfd / send-synthesis）契约测试。
+
+背景（2026-11-27 内网全链）：14 步全链只建 CFD 对象、从不发送，第 11 步「综合分析」
+被写者的「CFD 没有结果」闸拦死（exit 7）。用户裁定「链内全自动」后，run_chain 在
+建完 CFD 后（进入 synthesis 之前）与建完综合后（export-result 之前）各发一批到集群，
+复用内网已验收的 MupSendHost.exe 通路（mup_send_host.run_send_batch）。
+
+这里钉住的契约：
+  · 发送步是**合成步**（step["synthetic"]=True），带自己的 sheet 名，插在对应
+    真实步骤之前；发送失败即停链，后续步骤不执行；
+  · 一次发送 = 一个宿主进程 + 全部对象（subjects 原样传，batch env 由
+    run_send_batch 负责），mode/login/timeout/poll 原样转发；
+  · 已有结果的对象由 run_send_batch 跳过（红线 10d），这里只验证主体清单来自
+    本链真正建出的对象（cfd 写者 plan 的 computation_ids / 综合 plan 的
+    computation_object_id）；
+  · 只要派发过作业，链失败时**不得**自动回滚（撤库对象会让作业失去归属）；
+  · dry-run 一律不发（试运行只读）；
+  · 发送进度经 on_compute 回调投影（状态卡与 [COMPUTE] 日志同一份 payload）；
+  · 发送完成后按 DB 面复核一次（wait_runner once=True），复核失败按发送失败处理。
+
+全程 mock：接口调用/发送/复核/读库全部注入替身，不连库、不起子进程。
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import mup_excel_build as eb  # noqa: E402
+
+HEADERS = {sheet: list(cols.keys()) for sheet, cols in eb.SHEET_COLUMNS.items()}
+SAMPLE_SITE = ["样例站", "描述", "WT", "private", 1.0, 2.0, 3.0, "", None]
+SITE_NAME = "样例站"
+CASE_ID = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+CFD_1 = "11111111-2222-3333-4444-555555555555"
+CFD_2 = "22222222-3333-4444-5555-666666666666"
+CFD_ATLAS = "33333333-4444-5555-6666-777777777777"
+WRA_COMP = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+WRA_ANALYSIS = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+
+
+def _write_book(sheets):
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    book.remove(book.active)
+    for sheet, rows in sheets.items():
+        ws = book.create_sheet(title=sheet)
+        ws.append(HEADERS[sheet])
+        for row in rows:
+            ws.append(row)
+    handle = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
+    book.save(handle.name)
+    return Path(handle.name)
+
+
+def _row(sheet, **values):
+    row = [None] * len(HEADERS[sheet])
+    for key, value in values.items():
+        row[HEADERS[sheet].index(key.replace("_", "-"))] = value
+    return row
+
+
+def _fake_rows(count=1):
+    def _query_rows(db, sql):
+        return [[str(count)]]
+    return _query_rows
+
+
+def _ok_sql(db, sql):
+    return {"ok": True, "exit_code": 0, "message": ""}
+
+
+def _cfd_row(directions="10", site=SITE_NAME):
+    row = dict(zip(HEADERS["cfd"], [site] + [None] * (len(HEADERS["cfd"]) - 1)))
+    row["directions"] = directions
+    return list(row.values())
+
+
+def _synthesis_row(**kw):
+    values = {"case": "WT", "clone-from": "综合5"}
+    values.update(kw)
+    return _row("synthesis", **values)
+
+
+def _iface_runner(calls, *, fail_sheets=(), plans=None):
+    """假接口：成功（或对 fail_sheets 返回失败），并落一份 rollback.sql。"""
+    plans = plans or {}
+
+    def _run(script, command, work_dir):
+        sheet = next((name for name, base in eb.INTERFACE_SCRIPTS.items()
+                      if base == os.path.basename(script)), "")
+        calls.append(("iface", sheet))
+        if sheet in fail_sheets:
+            return {"exit_code": 3, "ok": False, "message": "接口内部失败（桩）",
+                    "code": "verify", "issues": [], "data": {}}
+        work_dir.mkdir(parents=True, exist_ok=True)
+        (work_dir / "rollback.sql").write_text(
+            "SET NOCOUNT ON;\n-- rollback of {}\nDELETE x;\n".format(sheet),
+            encoding="utf-8")
+        data = {}
+        if sheet in plans:
+            data["plan"] = plans[sheet]
+        return {"exit_code": 0, "ok": True, "message": "写入并校验通过（桩）",
+                "code": "ok", "issues": [], "data": data}
+    return _run
+
+
+def _send_ok(capture, *, sent=None, on_event=None):
+    sent = list(sent or [])
+
+    def _runner(**kwargs):
+        capture.append(kwargs)
+        event = kwargs.get("on_event")
+        if callable(event):
+            for index, subject in enumerate(sent):
+                event({"event": "subject", "index": index, "subjectId": subject})
+                event({"event": "poll", "index": index, "subjectId": subject,
+                       "status": 9, "finalStatus": 9, "hpcJobId": 900 + index})
+            event({"event": "result", "ok": True, "count": len(sent),
+                   "subjects": [{"subjectId": subject, "ok": True,
+                                 "finalStatus": 9, "hpcJobId": 900 + index}
+                                for index, subject in enumerate(sent)]})
+        return {"ok": True, "exitCode": 0, "reason": "success",
+                "sent": sent, "skipped": [], "events": []}
+    return _runner
+
+
+CFD_PLAN = {"case_id": CASE_ID, "computation_ids": [CFD_1, CFD_2],
+            "atlas_computation_ids": [CFD_ATLAS]}
+WRA_PLAN = {"case_id": CASE_ID, "computation_object_id": WRA_COMP,
+            "analysis_id": WRA_ANALYSIS, "synthesis_number": 3}
+
+
+def _verify_ok(**kwargs):
+    """发送后的 DB 面复核替身：默认全部落库（个别用例自己注入失败版）。"""
+    return {"ok": True, "status": "completed", "reason": "全部完成",
+            "counts": {"done": len(kwargs.get("cfd_ids") or []) or 1}}
+
+
+def _run(sheets, *, send_cfd=False, send_synthesis=False, send_runner=None,
+         wait_runner=None, apply=True, on_step=None, on_compute=None,
+         on_step_start=None, runner=None, plans=None, fail_sheets=()):
+    calls = []
+    path = _write_book(sheets)
+    report = eb.run_chain(
+        path, "MUPLocalDb_x_verify", apply=apply,
+        out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
+        runner=runner or _iface_runner(calls, fail_sheets=fail_sheets, plans=plans),
+        sql_runner=_ok_sql, send_cfd=send_cfd, send_synthesis=send_synthesis,
+        send_runner=send_runner, send_login="tester",
+        send_timeout_min=5, send_poll_seconds=1,
+        wait_runner=wait_runner or _verify_ok,
+        on_step=on_step, on_compute=on_compute, on_step_start=on_step_start)
+    return report, calls
+
+
+def _synthetic(report, sheet):
+    return [step for step in report["steps"]
+            if step.get("sheet") == sheet and step.get("synthetic")]
+
+
+class TestSendCfdStep(unittest.TestCase):
+    def test_fires_once_between_cfd_and_synthesis(self):
+        sent_calls = []
+        report, calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN},
+            send_runner=_send_ok(sent_calls, sent=[CFD_1, CFD_2]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(len(sent_calls), 1, sent_calls)
+        call = sent_calls[0]
+        self.assertEqual(call["kind"], "cfd")
+        self.assertEqual(call["subjects"], [CFD_1, CFD_2],
+                         "只发 DASCFDObject 的计算 id（Atlas 是 DASAtlasObject，"
+                         "宿主预检解析不了，混进去会整批 fail-closed）")
+        self.assertEqual(call["case"], CASE_ID)
+        self.assertEqual(call["mode"], "apply")
+        self.assertEqual(call["login"], "tester")
+        self.assertEqual(call["timeout_min"], 5)
+        self.assertEqual(call["poll_seconds"], 1)
+        # 步序：cfd → send-cfd → synthesis（synthesis 本工作簿没有行 → skipped）
+        sheets = [step["sheet"] for step in report["steps"]]
+        self.assertEqual(sheets.index("send-cfd"), sheets.index("synthesis") - 1)
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertEqual(step["status"], "ok")
+        self.assertEqual(step["rows"], 2)
+        self.assertTrue(step["synthetic"])
+        self.assertFalse(_synthetic(report, "send-synthesis"))
+        # 报告面事实：已派发 + 对象 id（Atlas 单独记，不混进发送清单）
+        self.assertTrue(report["compute"]["dispatched"])
+        self.assertEqual(report["compute"]["cfdIds"], [CFD_1, CFD_2])
+        self.assertEqual(report["compute"]["atlasIds"], [CFD_ATLAS])
+        self.assertIn("Atlas 计算本次没有发送",
+                      "\n".join(report["warnings"]))
+        # 综合写者还是要跑（发送不代替写者）
+        self.assertIn(("iface", "cfd"), calls)
+
+    def test_atlas_objects_not_in_send_list(self):
+        """Atlas（DASAtlasObject）不进发送清单：否则整批 preflight 失败停链。"""
+        sent_calls = []
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN},
+            send_runner=_send_ok(sent_calls, sent=[CFD_1, CFD_2]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertNotIn(CFD_ATLAS, sent_calls[0]["subjects"])
+        atlas_warnings = [w for w in report["warnings"] if "Atlas" in w]
+        self.assertEqual(len(atlas_warnings), 1, report["warnings"])
+
+    def test_failure_stops_chain_and_reports(self):
+        def _failing(**kwargs):
+            return {"ok": False, "exitCode": 4, "reason": "add_threw",
+                    "sent": [CFD_1, CFD_2], "skipped": [], "events": []}
+
+        report, calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN}, send_runner=_failing)
+        self.assertFalse(report["ok"])
+        self.assertIn("send-cfd", report["stopped"])
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertEqual(step["status"], "failed")
+        self.assertEqual(report["steps"][-1]["sheet"], "send-cfd",
+                         "发送失败必须停链：后面一步都不执行")
+        self.assertNotIn(("iface", "synthesis"),
+                         [item for item in calls if item[0] == "iface"])
+        self.assertTrue(report["compute"]["dispatched"])
+
+    def test_preflight_failure_names_the_object_and_check(self):
+        """发送失败的人话必须能定位：哪个对象、哪道预检。"""
+
+        def _failing(**kwargs):
+            return {
+                "ok": False, "exitCode": 2, "reason": "preflight_failed",
+                "sent": [], "skipped": [], "events": [],
+                "preflight": {"ok": False, "checks": [
+                    {"subject": CFD_2, "ok": False, "checks": [
+                        {"name": "cfd_outputs_row", "ok": False, "value": "0",
+                         "detail": "CFDOutputs 应恰 1 行"},
+                    ]},
+                ]},
+            }
+
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN}, send_runner=_failing)
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertIn("preflight_failed", step["reason"])
+        self.assertIn(CFD_2, step["reason"])
+        self.assertIn("cfd_outputs_row", step["reason"])
+        self.assertIn("CFDOutputs 应恰 1 行", step["reason"])
+
+    def test_dry_run_never_sends(self):
+        sent_calls = []
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, apply=False, plans={"cfd": CFD_PLAN},
+            send_runner=_send_ok(sent_calls, sent=[CFD_1]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(sent_calls, [])
+        self.assertFalse(_synthetic(report, "send-cfd"))
+        self.assertFalse(report["compute"]["dispatched"])
+
+    def test_no_new_cfd_only_warns(self):
+        report, _calls = _run({"project": [_row("project", name="PROJ_P3",
+                                                 latitude=39.9, longitude=116.4)],
+                               "site": [SAMPLE_SITE]},
+                              send_cfd=True, send_synthesis=True)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertFalse(_synthetic(report, "send-cfd"))
+        joined = "\n".join(report["warnings"])
+        self.assertIn("本链没有新建 CFD 对象", joined)
+        self.assertIn("本链没有新建综合对象", joined)
+
+    def test_on_compute_projects_states(self):
+        seen = []
+        sent_calls = []
+        _run({"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+             send_cfd=True, plans={"cfd": CFD_PLAN},
+             send_runner=_send_ok(sent_calls, sent=[CFD_1, CFD_2]),
+             on_compute=lambda stage, payload: seen.append((stage, payload)))
+        self.assertTrue(seen, "发送进度必须经 on_compute 投影（[COMPUTE] 日志/状态卡同源）")
+        self.assertEqual(seen[0][0], "cfd")
+        final = seen[-1][1]
+        self.assertEqual(final["states"], {CFD_1: "done", CFD_2: "done"})
+        self.assertEqual(final["percent"], 100)
+        self.assertEqual(final["jobs"], {CFD_1: 900, CFD_2: 901})
+
+    def test_db_verify_runs_once_after_send(self):
+        sent_calls = []
+        verified = []
+
+        def _wait_runner(**kwargs):
+            verified.append(kwargs)
+            return {"ok": True, "status": "completed", "reason": "全部完成",
+                    "counts": {"done": 2, "total": 2}}
+
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN},
+            send_runner=_send_ok(sent_calls, sent=[CFD_1, CFD_2]),
+            wait_runner=_wait_runner)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(len(verified), 1, verified)
+        self.assertEqual(verified[0]["kind"], "cfd")
+        self.assertEqual(verified[0]["cfd_ids"], [CFD_1, CFD_2])
+        self.assertEqual(verified[0]["db"], "MUPLocalDb_x_verify")
+        self.assertTrue(verified[0]["once"])
+        self.assertTrue(verified[0]["allow_gaps"])
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertTrue(step["calls"][0]["verify"]["ok"])
+
+    def test_db_verify_failure_fails_step(self):
+        sent_calls = []
+
+        def _wait_runner(**kwargs):
+            return {"ok": False, "status": "gaps",
+                    "reason": "ExecutionStatus 未全部写回（2/3）", "counts": {}}
+
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN},
+            send_runner=_send_ok(sent_calls, sent=[CFD_1, CFD_2]),
+            wait_runner=_wait_runner)
+        self.assertFalse(report["ok"])
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("DB 复核未通过", step["reason"])
+
+    def test_step_start_event_uses_following_step_order(self):
+        starts = []
+        _run({"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+             send_cfd=True, plans={"cfd": CFD_PLAN},
+             send_runner=_send_ok([], sent=[CFD_1]),
+             on_step_start=lambda sheet, order, total: starts.append((sheet, order, total)))
+        entry = next(item for item in starts if item[0] == "send-cfd")
+        self.assertEqual(entry[1], eb.SHEET_ORDER.index("synthesis") + 1)
+        self.assertEqual(entry[2], len(eb.CHAIN))
+
+
+class TestSendSynthesisStep(unittest.TestCase):
+    def test_fires_before_export_result(self):
+        sent_calls = []
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "synthesis": [_synthesis_row()]},
+            send_synthesis=True, plans={"synthesis": WRA_PLAN},
+            send_runner=_send_ok(sent_calls, sent=[WRA_COMP]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(len(sent_calls), 1, sent_calls)
+        call = sent_calls[0]
+        self.assertEqual(call["kind"], "wra")
+        self.assertEqual(call["subjects"], [WRA_COMP],
+                         "一个综合只发一个主体（ComputationObject_Id）：两个 id 指向"
+                         "同一综合，同批进清单会让宿主重复 Add")
+        self.assertEqual(call["case"], CASE_ID)
+        sheets = [step["sheet"] for step in report["steps"]]
+        self.assertLess(sheets.index("large-park"), sheets.index("send-synthesis"))
+        self.assertEqual(sheets.index("send-synthesis"),
+                         sheets.index("export-result") - 1)
+        self.assertEqual(report["compute"]["synthesisNumbers"], [3])
+
+    def test_no_new_synthesis_skips(self):
+        report, _calls = _run({"site": [SAMPLE_SITE]}, send_synthesis=True)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertFalse(_synthetic(report, "send-synthesis"))
+
+
+class TestRollbackSuppression(unittest.TestCase):
+    def test_no_auto_rollback_after_dispatch(self):
+        sent_calls = []
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()],
+             "synthesis": [_synthesis_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN},
+            send_runner=_send_ok(sent_calls, sent=[CFD_1]),
+            fail_sheets=("synthesis",))
+        self.assertFalse(report["ok"])
+        self.assertNotIn("rollback_summary", report,
+                         "派发过作业后不得自动回滚（会让作业失去归属）")
+        joined = "\n".join(report["warnings"])
+        self.assertIn("不做链级自动回滚", joined)
+        self.assertTrue(report["compute"]["dispatched"])
+
+    def test_auto_rollback_still_runs_when_nothing_dispatched(self):
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "synthesis": [_synthesis_row()]},
+            fail_sheets=("synthesis",))
+        self.assertFalse(report["ok"])
+        self.assertIn("rollback_summary", report,
+                      "没有任何作业派发时，链级回滚语义不变")
+        self.assertFalse(report["compute"]["dispatched"])
+
+    def test_all_objects_skipped_keeps_auto_rollback(self):
+        """全部对象已有结果（nothing_to_send）= 宿主没起，不算派发。"""
+
+        def _nothing(**kwargs):
+            return {"ok": True, "exitCode": 0, "reason": "nothing_to_send",
+                    "sent": [], "skipped": list(kwargs.get("subjects") or []),
+                    "events": []}
+
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()],
+             "synthesis": [_synthesis_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN},
+            send_runner=_nothing, fail_sheets=("synthesis",))
+        self.assertFalse(report["ok"])
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertEqual(step["status"], "ok")
+        self.assertFalse(report["compute"]["dispatched"])
+        self.assertIn("rollback_summary", report)
+
+
+class TestManifest(unittest.TestCase):
+    def test_manifest_records_compute_facts(self):
+        sent_calls = []
+        out_dir = Path(tempfile.mkdtemp())
+        path = _write_book({"site": [SAMPLE_SITE], "cfd": [_cfd_row()]})
+        report = eb.run_chain(
+            path, "MUPLocalDb_x_verify", apply=True, out_dir=out_dir,
+            query_rows=_fake_rows(1),
+            runner=_iface_runner([], plans={"cfd": CFD_PLAN}),
+            sql_runner=_ok_sql, send_cfd=True, send_login="tester",
+            send_runner=_send_ok(sent_calls, sent=[CFD_1, CFD_2]),
+            wait_runner=_verify_ok,
+            send_timeout_min=5, send_poll_seconds=1)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        manifest = json.loads(
+            (out_dir / "excel_build_manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["compute"]["dispatched"])
+        self.assertEqual(manifest["compute"]["cfdIds"], [CFD_1, CFD_2])
+        self.assertEqual(manifest["compute"]["jobs"],
+                         {"cfd": {CFD_1: 900, CFD_2: 901}})
+        synthetic = [step for step in manifest["steps"] if step.get("synthetic")]
+        self.assertEqual([step["sheet"] for step in synthetic], ["send-cfd"])
+        # 逐对象事件流不进 manifest（太大），只留概要与作业号
+        entry = synthetic[0]["calls"][0]
+        self.assertNotIn("events", entry)
+        self.assertEqual(entry["jobs"], {CFD_1: 900, CFD_2: 901})
+        self.assertEqual(entry["counts"]["sent"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

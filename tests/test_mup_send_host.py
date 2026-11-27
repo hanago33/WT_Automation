@@ -966,5 +966,173 @@ class TestCli(unittest.TestCase):
         self.assertIn("[OK] cfd_wait", out)
 
 
+# ---------------------------------------------------------------------------
+# 批量发送（链内全自动的唯一通路：一个进程、每对象一次 Add）
+# ---------------------------------------------------------------------------
+CFD2_COMP_ID = "33333333-4444-5555-5555-555555555555"
+CFD2_SUB_ID = "44444444-5555-6666-6666-666666666666"
+
+
+def _two_cfd_query(files_by_cfd):
+    """两个 CFD 的假库：CFDResultFiles 行数按 cfd id 路由。"""
+    base = _cfd_rows()
+
+    def _query(db, sql):
+        if "FROM dbo.CFDOutputs" in sql:
+            for cfd_id, files in files_by_cfd.items():
+                if cfd_id in sql:
+                    return [["1", str(files)]]
+            return [["1", "0"]]
+        if "FROM dbo.ComputationObject co JOIN dbo.CFD cfd" in sql:
+            if CFD2_COMP_ID in sql:
+                return [[CFD2_COMP_ID, "CFD 90度", "90", "2", CFD2_SUB_ID]]
+            return [[COMP_ID, "CFD 45度", "45", "2", CFD_SUB_ID]]
+        for key, rows in base.items():
+            if key in sql:
+                return [list(r) for r in rows]
+        raise AssertionError("未预期的 SQL：{}".format(sql[:200]))
+    return _query
+
+
+def _run_batch(subjects, *, query=None, mode=msh.MODE_APPLY, host_cmd=None,
+               env_extra=None, on_event=None):
+    host_cmd = host_cmd if host_cmd is not None else \
+        [sys.executable, str(FAKE_HOST)]
+    merged_env = dict(HOST_ENV)
+    merged_env.update(env_extra or {})
+    return msh.run_send_batch(
+        msh.KIND_CFD, db=DB_NAME, case=CASE_ID, subjects=subjects,
+        login="admin", mode=mode,
+        query=query or _two_cfd_query({}),
+        host_cmd=host_cmd, env_extra=merged_env,
+        timeout_min=1, poll_seconds=0.1, on_event=on_event)
+
+
+class TestBatchEnv(unittest.TestCase):
+    """MUP_SEND_SUBJECTS 契约：批量只写复数变量，旧宿主必须 fail closed。"""
+
+    def _env(self, **kwargs):
+        base = dict(kind=msh.KIND_CFD, db_conn="Server=x", case_id=CASE_ID,
+                    subject_id=COMP_ID, login="admin", mode=msh.MODE_APPLY,
+                    vault_uri="https://vault", hpc_url="https://hpc",
+                    hpc_login="hpcadmin", hpc_password="pw",
+                    timeout_min=1, poll_seconds=1, events_path="e.jsonl",
+                    log_path="l.log")
+        base.update(kwargs)
+        return msh.build_host_env({}, **base)
+
+    def test_subject_ids_sets_batch_var_and_drops_single(self):
+        env = self._env(subject_ids=[COMP_ID, CFD2_COMP_ID])
+        self.assertEqual(env["MUP_SEND_SUBJECTS"], COMP_ID + ";" + CFD2_COMP_ID)
+        self.assertNotIn("MUP_SEND_SUBJECT", env,
+                         "批量模式不得同时写单数变量：旧宿主会只发第一个对象")
+
+    def test_single_id_also_uses_batch_var(self):
+        """批量通路一律用复数变量（含只有一个对象）：旧宿主缺变量即 fail closed。"""
+        env = self._env(subject_ids=[COMP_ID])
+        self.assertEqual(env["MUP_SEND_SUBJECTS"], COMP_ID)
+        self.assertNotIn("MUP_SEND_SUBJECT", env)
+
+    def test_blank_ids_fall_back_to_legacy(self):
+        env = self._env(subject_ids=["", "   "])
+        self.assertEqual(env["MUP_SEND_SUBJECT"], COMP_ID)
+        self.assertNotIn("MUP_SEND_SUBJECTS", env)
+
+
+class TestBatchFlow(unittest.TestCase):
+    """run_send_batch：逐对象预检、红线 10d 跳过、fail-closed、一个宿主进程。"""
+
+    def test_one_host_process_for_all_subjects(self):
+        events = []
+        receipt = _run_batch([COMP_ID, CFD2_COMP_ID],
+                             on_event=lambda payload: events.append(payload))
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertEqual(receipt["reason"], "success")
+        self.assertEqual(receipt["requested"], [COMP_ID, CFD2_COMP_ID])
+        self.assertEqual(receipt["sent"], [COMP_ID, CFD2_COMP_ID])
+        rows = receipt["subjects"]
+        self.assertEqual([row["subjectId"] for row in rows],
+                         [COMP_ID, CFD2_COMP_ID],
+                         "result 事件必须逐对象回报（状态卡按 subjectId 上色）")
+        self.assertEqual(receipt["elevation"]["ok"], True,
+                         "同一 Case 的 CFD 共享一个高程父对象")
+        # 批量变量真的传给了宿主：subject 事件带 index/subjectId
+        subjects = [ev for ev in events if ev.get("event") == "subject"]
+        self.assertEqual([ev.get("subjectId") for ev in subjects],
+                         [COMP_ID, CFD2_COMP_ID])
+        stage = [ev for ev in events if ev.get("event") == "stage"][0]
+        self.assertTrue(stage["envSeen"]["MUP_SEND_SUBJECTS"])
+        self.assertFalse(stage["envSeen"]["MUP_SEND_SUBJECT"])
+
+    def test_already_has_results_is_skipped_not_error(self):
+        receipt = _run_batch(
+            [COMP_ID, CFD2_COMP_ID],
+            query=_two_cfd_query({CFD2_SUB_ID: 3}))
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["sent"], [COMP_ID])
+        self.assertEqual(receipt["skipped"],
+                         [{"subject": CFD2_COMP_ID,
+                           "reason": "already_has_results"}])
+        self.assertEqual([row["subjectId"] for row in receipt["subjects"]],
+                         [COMP_ID])
+
+    def test_all_already_has_results_nothing_to_send(self):
+        receipt = _run_batch(
+            [COMP_ID, CFD2_COMP_ID],
+            query=_two_cfd_query({CFD_SUB_ID: 1, CFD2_SUB_ID: 1}),
+            host_cmd=[sys.executable, "-c", "raise SystemExit(99)"])
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["reason"], "nothing_to_send")
+        self.assertEqual(receipt["sent"], [])
+        self.assertEqual(len(receipt["skipped"]), 2)
+        self.assertIsNone(receipt["host"]["logPath"],
+                          "全部跳过时不得拉起宿主进程")
+
+    def test_one_preflight_failure_sends_nothing(self):
+        def _query(db, sql):
+            if "FROM dbo.ComputationObject co JOIN dbo.CFD cfd" in sql:
+                if CFD2_COMP_ID in sql:
+                    return []          # 第二个对象不在该 Case 下
+                return [[COMP_ID, "CFD 45度", "45", "2", CFD_SUB_ID]]
+            return _two_cfd_query({})(db, sql)
+
+        receipt = _run_batch([COMP_ID, CFD2_COMP_ID], query=_query,
+                             host_cmd=[sys.executable, "-c", "raise SystemExit(99)"])
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["reason"], "preflight_failed")
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["sent"], [],
+                         "任一对象预检失败必须整体 fail-closed（一个 Add 都不做）")
+        self.assertIsNone(receipt["host"]["logPath"])
+
+    def test_dry_run_reports_without_host(self):
+        receipt = _run_batch([COMP_ID, CFD2_COMP_ID], mode=msh.MODE_DRY_RUN,
+                             host_cmd=[sys.executable, "-c", "raise SystemExit(99)"])
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["reason"], "success")
+        self.assertIsNone(receipt["host"]["logPath"])
+
+    def test_subjects_deduplicated_case_insensitively(self):
+        receipt = _run_batch([COMP_ID, COMP_ID.upper(), CFD2_COMP_ID],
+                             mode=msh.MODE_DRY_RUN)
+        self.assertEqual(receipt["requested"], [COMP_ID, CFD2_COMP_ID])
+
+    def test_empty_subjects_rejected(self):
+        with self.assertRaises(ValueError):
+            _run_batch(["", "  "])
+
+    def test_failed_subject_makes_receipt_not_ok(self):
+        receipt = _run_batch(
+            [COMP_ID, CFD2_COMP_ID],
+            env_extra={"FAKE_RESULT": json.dumps({
+                "subjects": [
+                    {"subjectId": COMP_ID, "ok": True, "finalStatus": 9},
+                    {"subjectId": CFD2_COMP_ID, "ok": False, "finalStatus": 6},
+                ]})})
+        self.assertFalse(receipt["ok"])
+        self.assertTrue(receipt["warnings"], receipt)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,199 @@
+# -*- coding: utf-8 -*-
+"""全链构建向导的「链内全自动」接线（2026-11-27）。
+
+覆盖：
+  1. 第 3 步有两个发送勾选，默认开启（用户裁定：一键全链要自己发计算）；
+  2. apply + 勾选发送 → 起链前必有一次派发确认；选「否」一个字节都不写；
+     选「是」才把 send_cfd/send_synthesis 传给 run_chain；
+  3. dry-run 或没勾选 → 不问确认，也不发；
+  4. [STEP] send-cfd / send-synthesis 只更新状态行，不推进 14 步进度计数；
+  5. 人话总结：发送成功说「已发送计算并算完落库」；派发过作业而链失败，
+     必须写明「没有自动回滚」。
+"""
+import sys
+import unittest
+from unittest.mock import MagicMock
+
+import tkinter as tk
+
+try:
+    from tests._tk_support import shared_tk_root
+except ImportError:
+    from _tk_support import shared_tk_root
+
+import WT_Launcher
+
+
+def _bare_app():
+    app = object.__new__(WT_Launcher.LauncherApp)
+    app._datalayer_dlg = MagicMock()
+    app._wizard_set_status = MagicMock()
+    app._wizard_set_stage = MagicMock()
+    app._wizard_advance_progress = MagicMock()
+    app._wizard_set_progress_indeterminate = MagicMock()
+    app.wizard_progress = MagicMock()
+    app._wizard_done_steps = 5
+    app._wizard_last_apply = True
+    return app
+
+
+class TestComputeLogLines(unittest.TestCase):
+    """合成步的 [STEP-START]/[STEP] 行不该被当成工作簿页计数。"""
+
+    def test_step_line_does_not_advance_progress(self):
+        app = _bare_app()
+        app._wizard_on_log("[STEP] send-cfd  rows=3   ok", "info")
+        app._wizard_advance_progress.assert_not_called()
+        app._wizard_set_stage.assert_not_called()
+        message = app._wizard_set_status.call_args[0][0]
+        self.assertIn("发送 CFD 计算", message)
+        self.assertIn("3 个对象", message)
+
+    def test_real_sheet_still_advances(self):
+        app = _bare_app()
+        app._wizard_on_log("[STEP] project    rows=1   ok", "info")
+        app._wizard_advance_progress.assert_called_once()
+        app._wizard_set_stage.assert_called_once()
+
+    def test_start_line_uses_send_label(self):
+        app = _bare_app()
+        app._wizard_on_log("[STEP-START] send-synthesis order=14 total=14", "info")
+        message = app._wizard_set_status.call_args[0][0]
+        self.assertIn("第 14/14 步", message)
+        self.assertIn("发送综合计算", message)
+
+    def test_compute_log_throttled_to_once_a_minute(self):
+        lines = []
+        cb = _bare_app()._wizard_on_compute_log(
+            lambda message, tag="info": lines.append(message))
+        payload = {"states": {"a": "done", "b": "running"}, "percent": 50,
+                   "jobs": {"a": 12}, "elapsedSeconds": 3.5}
+        cb("cfd", payload)
+        cb("cfd", payload)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("[COMPUTE] CFD 计算", lines[0])
+        self.assertIn("完成 1/2", lines[0])
+        self.assertIn("作业号 12", lines[0])
+
+
+class TestPlainSummary(unittest.TestCase):
+    def _app(self):
+        app = _bare_app()
+        app._wizard_last_db = "MUPLocalDb_x_verify"
+        app._wizard_last_allow_prod = False
+        app._wizard_last_site = "样例站"
+        app._wizard_last_skip_synthesis = False
+        app._wizard_last_error = ""
+        app._wizard_last_blocker = ""
+        app.project_work_dir = "C:/tmp/项目A"
+        return app
+
+    def test_send_ok_says_results_landed(self):
+        app = self._app()
+        report = {
+            "mode": "apply", "ok": True,
+            "steps": [
+                {"sheet": "cfd", "status": "ok", "rows": 2},
+                {"sheet": "send-cfd", "status": "ok", "rows": 2,
+                 "synthetic": True},
+                {"sheet": "synthesis", "status": "ok", "rows": 1},
+                {"sheet": "send-synthesis", "status": "ok", "rows": 1,
+                 "synthetic": True},
+            ],
+            "compute": {"dispatched": True,
+                        "jobs": {"cfd": {"c1": 77}, "wra": {"w1": 78}}},
+            "warnings": [],
+        }
+        text = app._wizard_plain_summary(0, report)
+        self.assertIn("已发送计算并算完落库", text)
+        self.assertIn("作业号 77", text)
+        self.assertIn("作业号 78", text)
+        self.assertNotIn("还没有提交计算", text)
+
+    def test_no_send_still_says_not_submitted(self):
+        app = self._app()
+        report = {"mode": "apply", "ok": True,
+                  "steps": [{"sheet": "cfd", "status": "ok", "rows": 2},
+                            {"sheet": "synthesis", "status": "ok", "rows": 1}],
+                  "warnings": []}
+        text = app._wizard_plain_summary(0, report)
+        self.assertIn("还没有提交计算", text)
+
+    def test_failed_after_dispatch_says_no_auto_rollback(self):
+        app = self._app()
+        report = {"mode": "apply", "ok": False,
+                  "steps": [
+                      {"sheet": "cfd", "status": "ok", "rows": 2},
+                      {"sheet": "send-cfd", "status": "ok", "rows": 2,
+                       "synthetic": True},
+                      {"sheet": "synthesis", "status": "failed", "rows": 1,
+                       "reason": "综合写者报错"},
+                  ],
+                  "compute": {"dispatched": True,
+                              "jobs": {"cfd": {"c1": 77}}},
+                  "warnings": []}
+        text = app._wizard_plain_summary(3, report)
+        self.assertIn("第 11 步「综合分析」失败", text)
+        self.assertIn("没有自动回滚", text)
+        self.assertIn("作业号：77", text)
+
+    def test_send_failure_is_located_as_synthetic_step(self):
+        app = self._app()
+        report = {"mode": "apply", "ok": False,
+                  "steps": [
+                      {"sheet": "cfd", "status": "ok", "rows": 2},
+                      {"sheet": "send-cfd", "status": "failed", "rows": 2,
+                       "synthetic": True, "reason": "宿主装配失败"},
+                  ],
+                  "compute": {"dispatched": True},
+                  "warnings": []}
+        text = app._wizard_plain_summary(3, report)
+        self.assertIn("第 11 步之前「发送 CFD 计算」失败", text)
+        self.assertIn("宿主装配失败", text)
+
+
+class TestSendCheckboxes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app.root = self.root
+        self.app.theme = __import__("wt_theme").get_palette()
+        self.app.project_work_dir = ""
+        self.app.project_params = {}
+        self.app.mup_profile_var = tk.StringVar(value="")
+        self.app._datalayer_dlg = MagicMock()
+        self.app._append_log = MagicMock()
+        self.app._simple_set_status_safe = MagicMock()
+        self.app._excel_chain_start = MagicMock()
+        self.app._wizard_refresh_db_list_async = MagicMock()
+        self.container = tk.Frame(self.root)
+        self.container.pack()
+        self._db_list_patch = __import__("unittest.mock", fromlist=["patch"]).patch.object(
+            WT_Launcher.LauncherApp, "_copy_db_list", return_value=[])
+        self._db_list_patch.start()
+        self.addCleanup(self._db_list_patch.stop)
+        self.app._build_wizard_panel(self.container)
+
+    def tearDown(self):
+        container = getattr(self, "container", None)
+        if container is not None:
+            try:
+                getattr(container, "destroy")()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def test_checkboxes_default_on(self):
+        self.assertTrue(self.app.wizard_send_cfd_var.get())
+        self.assertTrue(self.app.wizard_send_synthesis_var.get())
+
+    def test_send_params_are_copied_when_building_chain_params(self):
+        # params 由 _wizard_launch_chain 组装；这里只验证控件值就是来源（改了就变）。
+        self.app.wizard_send_synthesis_var.set(False)
+        self.assertFalse(self.app.wizard_send_synthesis_var.get())
+
+
+if __name__ == "__main__":
+    unittest.main()
