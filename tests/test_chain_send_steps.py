@@ -126,7 +126,7 @@ def _send_ok(capture, *, sent=None, on_event=None):
                                  "finalStatus": 9, "hpcJobId": 900 + index}
                                 for index, subject in enumerate(sent)]})
         return {"ok": True, "exitCode": 0, "reason": "success",
-                "sent": sent, "skipped": [], "events": []}
+                "dispatched": bool(sent), "sent": sent, "skipped": [], "events": []}
     return _runner
 
 
@@ -441,6 +441,48 @@ class TestManifest(unittest.TestCase):
         self.assertNotIn("events", entry)
         self.assertEqual(entry["jobs"], {CFD_1: 900, CFD_2: 901})
         self.assertEqual(entry["counts"]["sent"], 2)
+
+
+class TestTlsBlockedSend(unittest.TestCase):
+    """HPC 自签证书被拦：一个作业都没派发，链级自动回滚照常执行。"""
+
+    def test_tls_untrusted_rolls_back_and_says_how_to_fix(self):
+        def _tls_fail(**kwargs):
+            return {"ok": False, "exitCode": 2, "reason": "tls_untrusted",
+                    "dispatched": False, "sent": [], "skipped": [],
+                    "host": {"startedAt": None,
+                             "tls": {"applicable": True, "trusted": False,
+                                     "detail": "self-signed certificate"}},
+                    "events": []}
+
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()],
+             "synthesis": [_synthesis_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN}, send_runner=_tls_fail)
+        self.assertFalse(report["ok"])
+        step = _synthetic(report, "send-cfd")[0]
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("跳过 TLS 校验", step["reason"])
+        self.assertIn("self-signed certificate", step["reason"])
+        self.assertFalse(report["compute"]["dispatched"])
+        self.assertIn("rollback_summary", report,
+                      "宿主没起过，链级自动回滚必须照旧执行")
+
+
+class TestSendStepMessage(unittest.TestCase):
+    def test_terminal_failure_quotes_host_error(self):
+        text = eb._send_step_message("cfd", {
+            "ok": False, "reason": "terminal_failure", "sent": [],
+            "host": {"errors": ["Start failed: System.Net.WebException: SSL/TLS 信任关系"]}})
+        self.assertIn("terminal_failure", text)
+        self.assertIn("SSL/TLS 信任关系", text)
+
+    def test_tls_hint_mentions_connection_profile(self):
+        text = eb._send_step_message("wra", {
+            "ok": False, "reason": "tls_untrusted",
+            "host": {"tls": {"detail": "unable to get local issuer certificate"}}})
+        self.assertIn("跳过 TLS 校验", text)
+        self.assertIn("unable to get local issuer certificate", text)
 
 
 if __name__ == "__main__":

@@ -958,11 +958,22 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 
 - 预检逐对象只读检查：对象属于本 Case / 有 `DataContainer` / `CFDOutputs` 恰 1 行；
   综合还要参数行、链接集合、限功率规则等（见 `tests/test_mup_send_host.py` 的失败族）。
+- **TLS 闸门（真发前）**：HPC 地址是 https 且没有跳过证书校验时，先用本机信任库探一次
+  证书；**证书不受信 ⇒ `reason=tls_untrusted`，一个对象都不提交，宿主根本不拉起**
+  （链级自动回滚照旧执行）。内网 2026-11-27 实况就是自签证书没带
+  `MUP_SEND_INSECURE_TLS=1`：高程父作业在向集群 POST Jobs 时被 TLS 拒绝，16 个 CFD
+  全部 `hpcJobId=-1`、`status=1`，宿主 `rc=8 terminal_failure`，对象却已经派发、
+  失去自动回滚。修法：**连接配置里勾选『跳过 TLS 校验（仅内网自签证书）』**（等价于
+  设 `MUP_SEND_INSECURE_TLS=1` 后再启动 Launcher）；向导的派发确认框会直接显示
+  「集群地址 + TLS 证书校验：开启/跳过」。
 - **已有结果的对象跳过**（红线 10d：`CFDResultFiles` > 0 不重发），跳过不是失败；
   全部都被跳过 ⇒ `reason=nothing_to_send`，本步 ok。
 - 任一对象预检失败 ⇒ **整批不发**（一个 `Add` 都不做），链停在本步。
 - 宿主报告终态后，链再用 DB 面 `mup_compute_wait` 复核一次（`once=True`）：两边都过才算
   本步 ok，复核结论在 `step.calls[0].verify`。
+- 失败时向导的一句话结论会带上宿主日志里的错误行（证书/异常的原文），不再只有
+  `terminal_failure` 这种词；`receipt.dispatched` 才是「作业真的派发过」的判据
+  （`sent` 只是本批清单，被 TLS 闸门拦下时它非空但什么都没提交）。
 
 **可视化与日志**
 

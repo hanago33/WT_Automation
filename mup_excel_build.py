@@ -5357,6 +5357,7 @@ def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
         "exit_code": slim.get("exitCode"),
         "code": slim.get("reason") or ("error" if error else None),
         "message": error or _send_step_message(kind, slim),
+        "dispatched": bool(slim.get("dispatched")),
         "sent": list(slim.get("sent") or []),
         "skipped": list(slim.get("skipped") or []),
         "counts": {
@@ -5392,6 +5393,9 @@ def _send_step_message(kind, receipt):
     reason = str(receipt.get("reason") or "")
     if reason == "nothing_to_send":
         return "{}对象全部已有结果，本次无需发送".format(label)
+    if reason == "tls_untrusted":
+        return "{}发送被拦下：HPC 集群 TLS 证书不被本机信任，本次没有提交任何作业。{}".format(
+            label, _tls_hint(receipt))
     if receipt.get("ok"):
         counts = len(receipt.get("sent") or [])
         skipped = len(receipt.get("skipped") or [])
@@ -5399,8 +5403,25 @@ def _send_step_message(kind, receipt):
         if skipped:
             text += "（{} 个已有结果，跳过）".format(skipped)
         return text
-    return "{}发送失败：{}{}".format(
-        label, reason or "未知原因", _first_failed_check(receipt))
+    return "{}发送失败：{}{}{}".format(
+        label, reason or "未知原因", _first_failed_check(receipt), _host_error_tail(receipt))
+
+
+def _tls_hint(receipt):
+    """TLS 被拦时给出「具体证书问题 + 怎么改」两段话。"""
+    tls = (receipt.get("host") or {}).get("tls") or {}
+    detail = str(tls.get("detail") or "").strip()
+    tip = ("内网自签证书请在「连接配置」勾选『跳过 TLS 校验（仅内网自签证书）』"
+           "（等价 MUP_SEND_INSECURE_TLS=1）后重试")
+    return "{}：{}".format(detail[:160], tip) if detail else tip
+
+
+def _host_error_tail(receipt):
+    """宿主日志里的错误行（如证书/异常原文），没有就留空。"""
+    errors = (receipt.get("host") or {}).get("errors") or []
+    if not errors:
+        return ""
+    return "（宿主日志：{}）".format(str(errors[-1])[:240])
 
 
 def _first_failed_check(receipt):
@@ -6196,9 +6217,17 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                      "counts": {}, "jobs": {}}
         receipt_val = entry.get("receipt") or {}
         host_val = receipt_val.get("host") or {}
-        # 「已派发」只认真正把对象交给宿主的调用：全部对象都已有结果时
-        # （nothing_to_send）宿主根本没起，链失败照旧可以自动回滚。
-        if entry.get("sent") or host_val.get("startedAt"):
+        # 发送 receipt 里的告警（跳过 TLS 校验、生产库提醒、连接配置告警等）进报告：
+        # 这些是操作员在向导/日志里唯一能看到的环境事实。
+        for warn_val in receipt_val.get("warnings") or []:
+            text_val = str(warn_val or "").strip()
+            if text_val and text_val not in warnings:
+                warnings.append(text_val)
+        # 「已派发」只认宿主进程真的被拉起（receipt.dispatched）：全部对象都已有
+        # 结果（nothing_to_send）或被 TLS 闸门拦下时宿主根本没起，链失败照旧
+        # 可以自动回滚。旧 receipt 没有 dispatched 字段时退回 sent 判定。
+        legacy_sent = "dispatched" not in receipt_val and bool(entry.get("sent"))
+        if bool(entry.get("dispatched")) or legacy_sent:
             compute_state["dispatched"] = True
             # 作业号进报告/清单：内网排障要拿它去 HPC 侧核对（CFD 与综合各一组）。
             compute_state.setdefault("jobs", {})[kind_val] = dict(entry.get("jobs") or {})

@@ -56,7 +56,7 @@ SECRET = "fake-hpc-pw-9x2vd6pw"
 
 HOST_ENV = {
     "MUP_SEND_VAULT_URI": "https://vault.example.com/air",
-    "MUP_SEND_HPC_URL": "https://hpc.example.com",
+    "MUP_SEND_HPC_URL": "http://hpc.example.com",  # 真发前的 TLS 探测只在 https 时启用
     "MUP_SEND_HPC_LOGIN": "hpcadmin",
     "MUP_HPC_PW": SECRET,
 }
@@ -270,7 +270,7 @@ class TestReceiptAndRedaction(unittest.TestCase):
                   "uri": "https://alice:fake-vault-pw-1vqrs8ky@vault.example.com/air"}
         receipt, _ = _run(msh.KIND_CFD, _cfd_rows(),
                           env_extra={"FAKE_EVENTS": json.dumps([leaked])})
-        expected_keys = {"schema", "kind", "ok", "exitCode", "reason", "db",
+        expected_keys = {"schema", "kind", "ok", "dispatched", "exitCode", "reason", "db",
                          "case", "subject", "preflight", "host", "jobs",
                          "events", "warnings", "redacted"}
         self.assertEqual(set(receipt.keys()), expected_keys)
@@ -1212,6 +1212,112 @@ class TestHostBuild(unittest.TestCase):
         self.assertIn("csc exploded", error)
         self.assertEqual(receipt["reason"], "host_build_failed")
         self.assertIn("csc exploded", warnings[0])
+
+
+class TestHpcTlsGate(unittest.TestCase):
+    """内网自签 HPC 证书：真发前拦下，别让整批对象提交后才全灭。"""
+
+    def _conn(self):
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        return conn
+
+    def test_non_https_is_not_probed(self):
+        result = msh.probe_hpc_tls("http://hpc.example.com")
+        self.assertFalse(result["applicable"])
+        self.assertIsNone(result["trusted"])
+
+    def test_missing_hostname_is_inconclusive(self):
+        result = msh.probe_hpc_tls("https://")
+        self.assertTrue(result["applicable"])
+        self.assertIsNone(result["trusted"])
+
+    def test_self_signed_is_untrusted(self):
+        import ssl
+        ctx = mock.MagicMock()
+        bad = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        bad.verify_message = "self-signed certificate"
+        ctx.wrap_socket.side_effect = bad
+        with mock.patch("ssl.create_default_context", return_value=ctx), \
+                mock.patch("socket.create_connection", return_value=self._conn()):
+            result = msh.probe_hpc_tls("https://10.102.96.64")
+        self.assertTrue(result["applicable"])
+        self.assertFalse(result["trusted"])
+        self.assertIn("self-signed", result["detail"])
+
+    def test_trusted_certificate_passes(self):
+        ctx = mock.MagicMock()
+        with mock.patch("ssl.create_default_context", return_value=ctx), \
+                mock.patch("socket.create_connection", return_value=self._conn()):
+            result = msh.probe_hpc_tls("https://hpc.example.com")
+        self.assertTrue(result["applicable"])
+        self.assertTrue(result["trusted"])
+
+    def test_unreachable_is_inconclusive(self):
+        with mock.patch("socket.create_connection", side_effect=OSError("no route")):
+            result = msh.probe_hpc_tls("https://hpc.example.com")
+        self.assertTrue(result["applicable"])
+        self.assertIsNone(result["trusted"])
+        self.assertIn("探测未完成", result["detail"])
+
+    def test_untrusted_fails_closed_before_host_starts(self):
+        fake = {"applicable": True, "trusted": False,
+                "detail": "self-signed certificate"}
+        with mock.patch.object(msh, "probe_hpc_tls", return_value=fake):
+            receipt = _run_batch([COMP_ID],
+                                 host_cmd=[sys.executable, "-c", "raise SystemExit(99)"])
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["reason"], "tls_untrusted")
+        self.assertFalse(receipt["ok"])
+        self.assertFalse(receipt["dispatched"], "没拉起宿主就不算派发（可自动回滚）")
+        self.assertIsNone(receipt["host"]["startedAt"], "宿主不得被拉起")
+        self.assertFalse(receipt["host"].get("build"), "也不该走到编译宿主")
+        self.assertTrue(any("跳过 TLS 校验" in w for w in receipt["warnings"]))
+
+    def test_trusted_proceeds_to_host(self):
+        fake = {"applicable": True, "trusted": True, "detail": "证书被本机信任"}
+        with mock.patch.object(msh, "probe_hpc_tls", return_value=fake):
+            receipt = _run_batch([COMP_ID])
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertTrue(receipt["host"]["tls"]["trusted"])
+
+    def test_insecure_tls_skips_probe(self):
+        with mock.patch.object(msh, "probe_hpc_tls",
+                               side_effect=AssertionError("不应探测")):
+            receipt = _run_batch([COMP_ID],
+                                 env_extra={"MUP_SEND_INSECURE_TLS": "1"})
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertTrue(receipt["host"]["tls"]["skipped"])
+
+    def test_dry_run_does_not_probe(self):
+        with mock.patch.object(msh, "probe_hpc_tls",
+                               side_effect=AssertionError("只读模式不应探测")):
+            receipt = _run_batch([COMP_ID], mode=msh.MODE_DRY_RUN)
+        self.assertTrue(receipt["ok"])
+
+
+class TestHostErrorExcerpt(unittest.TestCase):
+    def test_picks_tls_lines_from_host_log(self):
+        tmp = tempfile.mkdtemp(prefix="msh_log_")
+        try:
+            path = os.path.join(tmp, "host.log")
+            with io.open(path, "w", encoding="utf-8") as f:
+                f.write("start[0] target=elevation ok=True\n")
+                f.write("poll status=2\n")
+                f.write("Start failed: System.Net.WebException: 未能为 SSL/TLS "
+                        "安全通道建立信任关系\n")
+                f.write("TERMINAL FAILURE: 16 of 16 subject(s) did not finish Ok\n")
+                f.write("unrelated tail line\n")
+            excerpt = msh._host_error_excerpt(path)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertTrue(any("SSL/TLS" in line for line in excerpt))
+        self.assertTrue(any("TERMINAL FAILURE" in line for line in excerpt))
+        self.assertFalse(any("unrelated" in line for line in excerpt))
+
+    def test_missing_log_is_empty(self):
+        self.assertEqual(msh._host_error_excerpt(os.path.join("Z:/nope", "x.log")), [])
+        self.assertEqual(msh._host_error_excerpt(None), [])
 
 
 if __name__ == "__main__":

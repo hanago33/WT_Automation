@@ -393,6 +393,93 @@ def ensure_host_exe(host_exe=None):
     return _ensure_host_exe(resolved, _HOST_SRC, _HOST_BUILD_BAT)
 
 
+def probe_hpc_tls(hpc_url, timeout=10.0):
+    """只读探测 HPC 集群 https 证书是否被本机信任（真发前的闸门）。
+
+    内网 HPC 常用自签证书：宿主的 .NET 客户端默认拒绝，提交会在 HPC 侧
+    抛「远端证书无效/未能为 SSL/TLS 安全通道建立信任关系」，结果是高程父
+    作业直接 Failed、整批 16 个 CFD 一个都没提交（2026-11-27 内网实况）。
+    这里在 ``Add`` 之前用本机信任库探一次，把这种确定会全灭的提交挡下来。
+
+    Python 与 .NET Framework 都读 Windows 证书库，结论一致；探测本身失败
+    （网络/握手问题）返回 ``trusted=None`` 表示**无法判定**，不拦。
+    """
+    from urllib.parse import urlparse
+    url = str(hpc_url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https":
+        return {"applicable": False, "trusted": None, "detail": "非 https 地址"}
+    host = parsed.hostname or ""
+    if not host:
+        return {"applicable": True, "trusted": None, "detail": "URL 里没有主机名"}
+    port = parsed.port or 443
+    import socket
+    import ssl
+    context = ssl.create_default_context()
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            with context.wrap_socket(sock, server_hostname=host):
+                return {"applicable": True, "trusted": True, "detail": "证书被本机信任"}
+    except ssl.SSLCertVerificationError as exc:
+        detail = getattr(exc, "verify_message", "") or str(exc)
+        return {"applicable": True, "trusted": False, "detail": detail}
+    except (OSError, ValueError, ssl.SSLError) as exc:
+        return {"applicable": True, "trusted": None,
+                "detail": "探测未完成：{}: {}".format(type(exc).__name__, exc)}
+
+
+def _tls_gate(receipt, warnings, hpc_url, insecure_tls, probe=None):
+    """真发前的 TLS 闸门：确定证书不受信就 fail closed，一个对象都不提交。"""
+    if insecure_tls:
+        receipt["host"]["tls"] = {"applicable": True, "trusted": None,
+                                  "skipped": True, "detail": "已跳过 TLS 校验"}
+        return None
+    probe = probe or probe_hpc_tls
+    result = probe(hpc_url)
+    receipt["host"]["tls"] = dict(result)
+    if result.get("trusted") is False:
+        detail = str(result.get("detail") or "证书无效")
+        reason = ("HPC 集群证书不被本机信任（{}）：提交作业会被 TLS 拒绝，"
+                  "本次没有向集群提交任何作业。内网自签证书请在「连接配置」勾选"
+                  "『跳过 TLS 校验（仅内网自签证书）』（等价 MUP_SEND_INSECURE_TLS=1）"
+                  "后重试").format(detail)
+        receipt["exitCode"] = 2
+        receipt["reason"] = "tls_untrusted"
+        warnings.append(reason)
+        return reason
+    if result.get("applicable") and result.get("trusted") is None:
+        warnings.append("HPC TLS 证书探测未完成（{}）；继续以宿主结果为准".format(
+            result.get("detail") or "未知原因"))
+    return None
+
+
+_ERROR_HINTS = ("证书", "SSL", "TLS", "异常", "Exception", "Unauthorized", "denied",
+                "拒绝", "fail", "ERROR", "错误", "失败", "超时", "timeout")
+
+
+def _host_error_excerpt(log_path, limit=3):
+    """从宿主日志尾部挑出最能说明失败原因的行（TLS 异常/启动失败等）。"""
+    if not log_path:
+        return []
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f][-400:]
+    except OSError:
+        return []
+    picked = [ln for ln in lines if ln and any(
+        hint.lower() in ln.lower() for hint in _ERROR_HINTS)]
+    return picked[-limit:]
+
+
+def _attach_host_errors(receipt):
+    """失败时把宿主日志里的错误行挂到 receipt（向导/报告直接转述）。"""
+    excerpt = _host_error_excerpt((receipt.get("host") or {}).get("logPath"))
+    if excerpt:
+        receipt["host"]["errors"] = excerpt
+        receipt["warnings"].append("宿主日志错误: {}".format("；".join(excerpt)))
+    return excerpt
+
+
 def _prepare_host_cmd(host_cmd, host_exe, receipt, warnings):
     """确定要拉起的宿主命令行；失败时把原因写进 receipt 并返回 ``(None, 原因)``。"""
     if host_cmd:
@@ -1086,6 +1173,7 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
         "schema": RECEIPT_SCHEMA,
         "kind": kind,
         "ok": False,
+        "dispatched": False,
         "exitCode": None,
         "reason": REASON_PREFLIGHT_FAILED,
         "db": db,
@@ -1151,6 +1239,8 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
         receipt["reason"] = "config_error"
         receipt["warnings"].append("缺少必填配置: {}".format("; ".join(missing)))
         return redact_value(receipt, secrets)
+    if mode == MODE_APPLY and _tls_gate(receipt, warnings, hpc_url, insecure_tls):
+        return redact_value(receipt, secrets)
     cmd, host_error = _prepare_host_cmd(host_cmd, host_exe, receipt, warnings)
     if host_error:
         return redact_value(receipt, secrets)
@@ -1187,6 +1277,7 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
         receipt["reason"] = "host_error"
         receipt["warnings"].append("宿主启动失败: {}".format(exc))
         return redact_value(receipt, secrets)
+    receipt["dispatched"] = True   # 进程确实拉起：可能已 Add，按已派发处理（保守）
     ended_at = _utcnow_iso()
     elapsed = round(time.monotonic() - started, 1)
     receipt["host"].update(endedAt=ended_at, elapsedSec=elapsed)
@@ -1224,6 +1315,8 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
             warnings.append("result 事件 ok 与进程退出码判定不一致，以退出码为准")
 
     receipt["ok"] = exit_ok
+    if not receipt["ok"]:
+        _attach_host_errors(receipt)
     return redact_value(receipt, secrets)
 
 
@@ -1392,6 +1485,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
         "schema": RECEIPT_SCHEMA,
         "kind": kind,
         "ok": False,
+        "dispatched": False,
         "exitCode": None,
         "reason": None,
         "mode": mode,
@@ -1457,6 +1551,8 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
         receipt["reason"] = "config_error"
         receipt["warnings"].append("缺少必填配置: {}".format("; ".join(missing)))
         return redact_value(receipt, secrets)
+    if mode == MODE_APPLY and _tls_gate(receipt, warnings, hpc_url, insecure_tls):
+        return redact_value(receipt, secrets)
     cmd, host_error = _prepare_host_cmd(host_cmd, host_exe, receipt, warnings)
     if host_error:
         return redact_value(receipt, secrets)
@@ -1494,6 +1590,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
         receipt["reason"] = "host_error"
         receipt["warnings"].append("宿主启动失败: {}".format(exc))
         return redact_value(receipt, secrets)
+    receipt["dispatched"] = True   # 进程确实拉起：可能已 Add，按已派发处理（保守）
     ended_at = _utcnow_iso()
     receipt["host"].update(endedAt=ended_at,
                            elapsedSec=round(time.monotonic() - started, 1))
@@ -1543,6 +1640,8 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
 
     receipt["ok"] = bool(exit_ok and all(bool(row.get("ok")) for row in receipt["subjects"])) \
         if receipt["subjects"] else exit_ok
+    if not receipt["ok"]:
+        _attach_host_errors(receipt)
     return redact_value(receipt, secrets)
 
 

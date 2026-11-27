@@ -8720,15 +8720,24 @@ class LauncherApp:
                 not (vault_on_existing or turbine_on_existing):
             jobs = [name for name, on in (("CFD 计算", send_cfd),
                                           ("综合计算", send_synthesis)) if on]
+            hpc_url = str(os.environ.get("MUP_SEND_HPC_URL")
+                          or os.environ.get("MUP_HPC_URL") or "").strip()
+            insecure = str(os.environ.get("MUP_SEND_INSECURE_TLS")
+                           or "").strip().lower() in ("1", "true", "yes", "on", "是")
+            cluster_line = ""
+            if hpc_url:
+                cluster_line = "集群：{}（TLS 证书校验：{}）\n\n".format(
+                    hpc_url, "跳过（自签证书）" if insecure else "开启")
             message = (
                 "本次全链构建会向集群派发{}作业：\n"
                 "  · 对象建好后自动发送，并一直等到结果写回库才继续下一步；\n"
                 "  · 已经有计算结果的对象自动跳过，不会重发；\n"
                 "  · 计算状态卡会实时显示每个对象的状态与进度。\n\n"
+                "{}"
                 "注意：作业一旦派发出去，本链若中途失败将不再自动回滚"
                 "（撤掉库对象会让运行中的作业失去归属），需要先确认作业终态、"
                 "再人工或用 --rollback-manifest 清理。\n\n"
-                "现在开始？".format("、".join(jobs)))
+                "现在开始？".format("、".join(jobs), cluster_line))
             if not self._datalayer_dlg("askyesno", "全链构建", message):
                 self._wizard_set_busy(False)
                 self._wizard_set_status("已取消：本次没有写任何东西。", "muted")
