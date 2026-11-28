@@ -4780,7 +4780,7 @@ class LauncherApp:
             bg=theme["toolbar"], fg=theme["text"],
         ).pack(side=tk.LEFT, padx=(0, 6))
         tk.Label(
-            toolbar_bottom, text="按环节执行 GUI 流程；⚡ 单步写入仅用于修复",
+            toolbar_bottom, text="按卡片顺序执行所勾选环节；⚡ 单步写入仅用于修复",
             font=("Microsoft YaHei UI", 8), bg=theme["toolbar"], fg=theme["muted"],
         ).pack(side=tk.LEFT, padx=(0, 10))
 
@@ -11800,7 +11800,12 @@ class LauncherApp:
                 pass
 
     def _run_simple_mode(self):
-        """运行 Simple 模式中勾选的环节（顺序执行，线程安全）。"""
+        """运行 Simple 模式中勾选的环节（按卡片顺序执行所勾选的环节子集，线程安全）。
+
+        执行序 = SIMPLE_SECTIONS 列表序，勾选只决定哪些环节进入队列，不改变相对
+        顺序（先勾谁不会先跑谁）；调整顺序要调整卡片列表位置（见 SIMPLE_SECTIONS
+        上方注释）。
+        """
         selected = []
         missing = []
         for sec in self.SIMPLE_SECTIONS:
