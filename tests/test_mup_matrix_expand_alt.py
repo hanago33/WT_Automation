@@ -193,5 +193,19 @@ class TestModeWriAnalyticalExpansion(unittest.TestCase):
         self.assertIn("59          ", content)
 
 
+class TestExperimentalBanner(unittest.TestCase):
+    def test_help_and_banner_mark_experimental(self):
+        import contextlib, io
+        from unittest import mock
+        import mup_matrix_expand_alt as matrix
+        self.assertTrue(matrix.EXPERIMENTAL)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SystemExit):
+                with mock.patch.object(sys, "argv",
+                                       ["mup_matrix_expand_alt.py", "--help"]):
+                    matrix.main()
+        self.assertIn("EXPERIMENTAL", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

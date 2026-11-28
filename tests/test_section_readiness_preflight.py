@@ -50,9 +50,13 @@ class TestProbeRegistry(unittest.TestCase):
             if spec["sql"] is None:
                 continue
             sql = sr._render_sql(spec, "'DEMO'")
-            # P0-1 的限功率探针返回 0/1/2 只读指示位，其余探针仍返回计数。
-            scalar_prefix = ("SELECT ISNULL(MAX(STATE), 0)" if name ==
-                             "curtailment_constraint_rows" else "SELECT COUNT(*)")
+            # P0-1 的限功率探针与大风场输入探针返回 0/1/2 只读指示位，其余探针仍返回计数。
+            if name == "curtailment_constraint_rows":
+                scalar_prefix = "SELECT ISNULL(MAX(STATE), 0)"
+            elif name == "largepark_inputs_rows":
+                scalar_prefix = "SELECT CASE"
+            else:
+                scalar_prefix = "SELECT COUNT(*)"
             self.assertTrue(sql.upper().startswith(scalar_prefix),
                             "{} 不是只读标量查询：{}".format(name, sql))
             # 写语句按词边界匹配（2026-11-08）：ExecutionStatus 列名里就含 EXEC 子串，
@@ -311,47 +315,48 @@ class TestAnalysisScopedProbeParams(unittest.TestCase):
         self.assertIn("CONVERT(nvarchar(max), 0x", seen[0])
         self.assertTrue(all(ord(ch) < 128 for ch in seen[0]), seen[0])
 
-    def test_largepark_composite_has_hard_switch_and_soft_file_row(self):
+    def test_largepark_composite_has_hard_switch_and_input_probe(self):
         self.assertEqual(sr.COMPOSITE_PROBES["largepark_wake_rows"],
-                         ["largepark_parameters_rows", "largepark_file_rows"])
+                         ["largepark_parameters_rows", "largepark_inputs_rows"])
         switch = sr.PROBES["largepark_parameters_rows"]
-        files = sr.PROBES["largepark_file_rows"]
+        inputs = sr.PROBES["largepark_inputs_rows"]
         self.assertFalse(switch["soft"], "开关项是写后硬判：Wake_LargeParkComputation 要为 1")
-        self.assertTrue(files["soft"], "多边形可选：没有 --polygon-geojson 时就没有 Files 行")
+        self.assertFalse(inputs["soft"], "大风场输入是硬判：激活后缺推力曲线/多边形即硬缺失")
         self.assertEqual(switch["owner"], "comprehensive")
-        sql = sr._render_sql(files, None, {"analysis": "COMP1"})
+        sql = sr._render_sql(inputs, None, {"analysis": "COMP1"})
         self.assertIn("dbo.Files", sql)
         self.assertIn("MTDWRAAnalysisLargeParkFile", sql)
         self.assertIn("dbo.WRAAnalysisLargeParkConfiguration", sql)
+        self.assertIn("LargeParkThrustCurve_Id", sql)
         self.assertIn("Name=N'COMP1'", sql)
         self.assertNotIn("{analysis", sql, "占位符必须全部展开")
 
     def test_largepark_composite_reports_both_members(self):
-        """开关=1、多边形=0 → 一项 ready、一项 soft-missing（不拦），两项都报出来。"""
+        """开关=1、输入指示位=2 → 一项 ready、一项 missing（硬缺），两项都报出来。"""
         def _rows(db, sql):
-            return [["1" if "dbo.WRAAnalysisParameters" in sql else "0"]]
+            return [["2" if "LargeParkThrustCurve_Id" in sql else "1"]]
 
         results = sr.run_probe(_rows, "MUPLocalDb", "largepark_wake_rows", None,
                                params={"analysis": "COMP1"})
         self.assertEqual([hit["probe"] for hit in results],
-                         ["largepark_parameters_rows", "largepark_file_rows"])
+                         ["largepark_parameters_rows", "largepark_inputs_rows"])
         self.assertEqual([hit["status"] for hit in results],
                          [sr.STATUS_READY, sr.STATUS_MISSING])
-        self.assertTrue(results[1]["soft"])
+        self.assertFalse(results[1]["soft"])
 
     def test_composite_reports_second_member_when_first_is_hard_missing(self):
         """复合探针逐项全跑：第一项硬缺（开关=0）也必须把第二项报出来。
 
         回归：实现若改成「首个即停」（break/return），这条会红——而预检恰恰要在
-        一次报告里看全两项，否则修好开关后还得再跑一遍才发现 Files 行也缺。
+        一次报告里看全两项，否则修好开关后还得再跑一遍才发现大风场输入也缺。
         """
         def _rows(db, sql):
-            return [["0" if "dbo.WRAAnalysisParameters" in sql else "1"]]
+            return [["0"]]
 
         results = sr.run_probe(_rows, "MUPLocalDb", "largepark_wake_rows", None,
                                params={"analysis": "COMP1"})
         self.assertEqual([hit["probe"] for hit in results],
-                         ["largepark_parameters_rows", "largepark_file_rows"])
+                         ["largepark_parameters_rows", "largepark_inputs_rows"])
         self.assertEqual([hit["status"] for hit in results],
                          [sr.STATUS_MISSING, sr.STATUS_READY])
         self.assertFalse(results[0]["soft"], "开关项是硬判")
@@ -359,7 +364,7 @@ class TestAnalysisScopedProbeParams(unittest.TestCase):
     def test_composite_continues_after_first_member_raises(self):
         """第一项查询抛异常 → 该项 unknown，第二项照常报（不是整条探针作废）。"""
         def _rows(db, sql):
-            if "dbo.WRAAnalysisParameters" in sql:
+            if "LargeParkThrustCurve_Id" not in sql and "dbo.WRAAnalysisParameters" in sql:
                 raise RuntimeError("查询失败")
             return [["1"]]
 
@@ -373,6 +378,26 @@ class TestAnalysisScopedProbeParams(unittest.TestCase):
         results = sr.run_probe(_fake_rows(), "MUPLocalDb", "largepark_wake_rows", None)
         self.assertEqual([hit["status"] for hit in results],
                          [sr.STATUS_UNKNOWN, sr.STATUS_UNKNOWN])
+
+
+class TestLargeParkInputsStatus(unittest.TestCase):
+    def test_inputs_status_states(self):
+        spec = {"label": "综合大风场激活输入", "owner": "comprehensive", "boundary": ""}
+        r0 = sr._largepark_inputs_status(0, spec, "SQL")
+        self.assertEqual(r0["status"], sr.STATUS_READY)
+        self.assertEqual(r0["count"], 0)
+
+        r1 = sr._largepark_inputs_status(1, spec, "SQL")
+        self.assertEqual(r1["status"], sr.STATUS_READY)
+        self.assertEqual(r1["count"], 1)
+
+        r2 = sr._largepark_inputs_status(2, spec, "SQL")
+        self.assertEqual(r2["status"], sr.STATUS_MISSING)
+        self.assertEqual(r2["count"], 2)
+
+        r3 = sr._largepark_inputs_status(3, spec, "SQL")
+        self.assertEqual(r3["status"], sr.STATUS_UNKNOWN)
+        self.assertEqual(r3["count"], 3)
 
 
 class TestPreflightQueueSemantics(unittest.TestCase):

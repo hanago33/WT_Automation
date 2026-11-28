@@ -253,6 +253,29 @@ def _curtailment_enabled_status(count, spec, sql):
                             + boundary, sql=sql)
 
 
+def _largepark_inputs_status(count, spec, sql):
+    """大风场激活后的输入硬判：0=未激活、1=激活且输入齐、2=激活但输入不齐。"""
+    boundary = spec.get("boundary") or ""
+    if count == 0:
+        return _result("largepark_inputs_rows", spec, STATUS_READY, count=0,
+                       boundary="大风场未激活（Wake_LargeParkComputation≠1）：无输入要求。"
+                                + boundary, sql=sql)
+    if count == 1:
+        return _result("largepark_inputs_rows", spec, STATUS_READY, count=1,
+                       boundary=boundary, sql=sql)
+    if count == 2:
+        return _result("largepark_inputs_rows", spec, STATUS_MISSING, count=2,
+                       boundary="大风场已激活但输入不齐：需要 "
+                                "WRAAnalysisLargeParkConfiguration 行 + "
+                                "LargeParkThrustCurve_Id + 至少 1 个 "
+                                "MTDWRAAnalysisLargeParkFile Files 行；缺推力曲线时 MUP "
+                                "激活会异常（IL GetCurveValues 无 null 检查）。" + boundary,
+                       sql=sql)
+    return _result("largepark_inputs_rows", spec, STATUS_UNKNOWN, count=count,
+                   boundary="指示位计数 {} 不是 0/1/2（SQL 形状或读通道异常）".format(count),
+                   sql=sql)
+
+
 def _always_ready_counter(probe_name):
     """恒 ready 的**信息性**探针（cfd_computed_objects）。
 
@@ -599,19 +622,27 @@ PROBES = {
                  "调用）：激活综合的 Wake_LargeParkComputation 并 upsert "
                  "WRAAnalysisLargeParkConfiguration 场区参数行。"),
 
-    # 多边形是**可选**输入（不给 --polygon-geojson 就没有 Files 行），所以这一项 soft：
-    # 查到 0 只说明「这次没配多边形文件」，不是缺块。挂在复合探针里与开关项一起报，
-    # 「=1 且 Files 有大风场行」两问各报各的，不用一条 SQL 把两件事糊成 count>0。
-    "largepark_file_rows": _atomic(
-        "综合大风场多边形文件行（Files，Discriminator=MTDWRAAnalysisLargeParkFile）",
-        "comprehensive",
-        "SELECT COUNT(*) FROM dbo.Files f "
-        "JOIN dbo.WRAAnalysisLargeParkConfiguration lp ON lp.Id=f.LargeParkFile_Id "
-        "WHERE f.Discriminator='MTDWRAAnalysisLargeParkFile' "
-        "AND lp.WRAAnalysis_Id IN ({analysis_sub});",
-        scope="params", params_required=("analysis",), soft=True,
-        boundary="多边形是可选输入（--polygon-geojson 缺省则不写 Files 行）；本项为软判据："
-                 "查到 0 只提示「这张综合没有场区多边形文件」，不拦。"),
+    # 开关项硬判 + 激活后输入硬判（0=未激活、1=激活且输入齐、2=激活但输入不齐）：
+    "largepark_inputs_rows": _atomic(
+        "综合大风场激活输入（场区推力曲线 + 多边形文件）", "comprehensive",
+        "SELECT CASE "
+        " WHEN NOT EXISTS (SELECT 1 FROM dbo.WRAAnalysisParameters p "
+        "   WHERE p.Wake_LargeParkComputation=1 "
+        "   AND p.WRAAnalysis_Id IN ({analysis_sub})) THEN 0 "
+        " WHEN EXISTS (SELECT 1 FROM dbo.WRAAnalysisLargeParkConfiguration lp "
+        "   WHERE lp.WRAAnalysis_Id IN ({analysis_sub}) "
+        "   AND lp.LargeParkThrustCurve_Id IS NOT NULL) "
+        "  AND EXISTS (SELECT 1 FROM dbo.Files f "
+        "   JOIN dbo.WRAAnalysisLargeParkConfiguration lp "
+        "   ON lp.Id=f.LargeParkFile_Id "
+        "   WHERE f.Discriminator='MTDWRAAnalysisLargeParkFile' "
+        "   AND lp.WRAAnalysis_Id IN ({analysis_sub})) THEN 1 "
+        " ELSE 2 END;",
+        scope="params", params_required=("analysis",),
+        check_counter=_largepark_inputs_status,
+        boundary="写者= mup_largepark_import：激活综合的 Wake_LargeParkComputation "
+                 "并 upsert WRAAnalysisLargeParkConfiguration（含 LargeParkThrustCurve_Id）"
+                 "与多边形 Files 行（激活后必需：MUP 的 ReadLargeParkFile 对 null 会抛异常）。"),
 
     # 文件面探针（2026-11-08 export_result 接入）：离线导出产物落在输出目录、不落库，
     # DB 计数探不到，所以这是注册表里第一条 kind="files" 的探针。命名与解析唯一口径是
@@ -649,9 +680,8 @@ COMPOSITE_PROBES = {
     "synthesis_outputs": ["synthesis_seed_rows", "synthesis_cfd_links_rows",
                           "synthesis_mapping_input_rows",
                           "synthesis_mapping_type_rows"],
-    # 大风场的「=1 且 Files 有大风场行」是两问，用复合探针逐项报（不是首个即停）：
-    # 开关项硬判（写后应当为 1），Files 项 soft（多边形可选，见该探针 boundary）。
-    "largepark_wake_rows": ["largepark_parameters_rows", "largepark_file_rows"],
+    # 大风场的开关项硬判 + 激活后输入硬判（用复合探针逐项报，不是首个即停）：
+    "largepark_wake_rows": ["largepark_parameters_rows", "largepark_inputs_rows"],
 }
 
 
