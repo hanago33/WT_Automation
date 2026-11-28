@@ -408,6 +408,28 @@ SEED_WT_COPY_TABLES = (("WTTypeCertification", T_WTTYPE_CERT),
 # 深拷贝时逐列写出的列序（表 → 列名元组），与上面的契约同源
 T_WT_COPY_COLS = {table: tuple(schema) for table, schema in SEED_WT_COPY_TABLES}
 
+# 写前 sys.columns fail-closed 的表集合。逐表查在真机上是每次一个 sqlcmd 子进程
+# 冷启动（实测 ~150ms/次），克隆路径 15+ 张表就把综合步的 3.7s 里塞进了大半；
+# 合并成一条 `WHERE t.name IN (...)` 只启动一次。
+CLONE_SCHEMA_TABLES = (
+    ("ComputationObject", T_COMPUTATION_OBJECT),
+    ("WRAAnalysis", T_WRA_ANALYSIS),
+    ("WRAAnalysisClimatologyConfiguration", T_CLIMATO_CONFIG),
+    ("WRAAnalysis_ClimatologyConfiguration", T_LINK_CLIMATO),
+    ("WRAAnalysis_TemporalClimatology", T_LINK_TEMPORAL),
+    ("WRAAnalysis_CFDs", T_LINK_CFD),
+    (IGNORED_DIRECTIONS_TABLE, T_LINK_IGNORED_DIRECTIONS),
+    (WEIGHTING_ZONE_TABLE, T_WEIGHTING_ZONE),
+    (WEIGHTING_WEIGHT_TABLE, T_WEIGHTING_WEIGHT),
+    ("WRAAnalysisElements", T_ELEMENTS),
+    ("WRAAnalysisComputationPointConfidenceMethod", T_CPM),
+    ("WRAAnalysisLargeParkConfiguration", T_LARGE_PARK),
+    ("WRAAnalysisParameters", T_PARAMETERS),
+    ("WROutputs", T_OUTPUTS),
+    ("WRAWTType", T_WRAWTYPE),
+) + SEED_WT_COPY_TABLES
+SEED_SCHEMA_TABLES = (("WRAWTType", T_WRAWTYPE),) + SEED_WT_COPY_TABLES
+
 # 元素判别 → 综合快照判别（实测：MTDElementWindTurbine/Mast/Mapping 三种）。
 ELEMENT_SNAPSHOT_DISCRIMINATORS = {
     "MTDElementWindTurbine": "MTDWRAAnalysisWTConfiguration",
@@ -2146,20 +2168,40 @@ def _resolve_case(db: str, site_id: str, selector: Optional[str]) -> tuple[str, 
     return rows[0][0], rows[0][1], rows
 
 
-def _check_columns(db: str, table: str, expected: dict[str, str]) -> None:
+def _schema_columns(db: str, tables: tuple[tuple[str, dict[str, str]], ...]
+                    ) -> dict[str, dict[str, str]]:
+    """一次读回多张表的列集合（表名 → {列名: 类型名}）。"""
+    names = list(dict.fromkeys(table for table, _ in tables))
+    if not names:
+        return {}
     rows = _rows(
         db,
-        "SELECT c.name, ty.name FROM sys.columns c "
+        "SELECT t.name, c.name, ty.name FROM sys.columns c "
         "JOIN sys.types ty ON ty.user_type_id=c.user_type_id "
         "JOIN sys.tables t ON t.object_id=c.object_id "
-        f"WHERE t.name={_lit(table)} ORDER BY c.column_id;")
-    actual = {r[0]: r[1] for r in rows}
-    missing = sorted(set(expected) - set(actual))
-    extra = sorted(set(actual) - set(expected))
-    if missing or extra:
-        raise LookupError(
-            f"表 {table} 列与期望不一致（MUP 版本变化？fail-closed）: "
-            f"缺少={missing} 多出={extra}")
+        "WHERE t.name IN (" + ",".join(_lit(name) for name in names) + ") "
+        "ORDER BY t.name, c.column_id;")
+    actual: dict[str, dict[str, str]] = {name: {} for name in names}
+    for row in rows:
+        if len(row) < 3:
+            # sqlcmd 截断/异常行：宁可 DB_GUARD 也不静默吞掉（列集合是 fail-closed 依据）
+            raise RuntimeError("sys.columns 返回行宽 %d，少于 3 列: %r" % (len(row), row))
+        actual.setdefault(row[0], {})[row[1]] = row[2]
+    return actual
+
+
+def _check_columns_many(db: str, tables: tuple[tuple[str, dict[str, str]], ...]
+                        ) -> Optional[str]:
+    """目标表列集合与期望严格全等（fail-closed）；返回第一条不一致的原因。"""
+    actual = _schema_columns(db, tables)
+    for table, expected in tables:
+        found = actual.get(table) or {}
+        missing = sorted(set(expected) - set(found))
+        extra = sorted(set(found) - set(expected))
+        if missing or extra:
+            return ("表 %s 列与期望不一致（MUP 版本变化？fail-closed）: "
+                    "缺少=%s 多出=%s" % (table, missing, extra))
+    return None
 
 
 def _analyses_of_case(db: str, case_id: str) -> list[dict]:
@@ -2507,34 +2549,19 @@ def build_plan(spec: SynthesisSpec, db: str,
     if issues:
         return mw.ImportResult(False, mw.ImportCode.INPUT, "输入不合法", issues=issues)
 
-    # 0) 目标表列集合 fail-closed 校验
-    for table, schema in (("ComputationObject", T_COMPUTATION_OBJECT),
-                          ("WRAAnalysis", T_WRA_ANALYSIS),
-                          ("WRAAnalysisClimatologyConfiguration", T_CLIMATO_CONFIG),
-                          ("WRAAnalysis_ClimatologyConfiguration", T_LINK_CLIMATO),
-                          ("WRAAnalysis_TemporalClimatology", T_LINK_TEMPORAL),
-                          ("WRAAnalysis_CFDs", T_LINK_CFD),
-                          (IGNORED_DIRECTIONS_TABLE, T_LINK_IGNORED_DIRECTIONS),
-                          (WEIGHTING_ZONE_TABLE, T_WEIGHTING_ZONE),
-                          (WEIGHTING_WEIGHT_TABLE, T_WEIGHTING_WEIGHT),
-                          ("WRAAnalysisElements", T_ELEMENTS),
-                          ("WRAAnalysisComputationPointConfidenceMethod", T_CPM),
-                          ("WRAAnalysisLargeParkConfiguration", T_LARGE_PARK),
-                          ("WRAAnalysisParameters", T_PARAMETERS),
-                          ("WROutputs", T_OUTPUTS),
-                          ("WRAWTType", T_WRAWTYPE)) + SEED_WT_COPY_TABLES:
-        try:
-            _check_columns(db, table, schema)
-        except LookupError as exc:
-            # 表列与期望不一致 = MUP 版本变化，同样是 DB_GUARD（原口径）。
-            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc))
-        except RuntimeError as exc:
-            # _rows 在「库读不到」（库不存在/登录失败/sqlcmd 故障）时抛 RuntimeError。
-            # 不在这里接住的话异常会一路冒到 main 之外：退出码 1 + 空 message，
-            # manifest 只剩「接口退出码 1：」，人看不出为什么失败。其余写者
-            # （element/weather/cfd）对同一情形统一是 DB_GUARD + 「无法读取目标库」。
-            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
-                                   "无法读取目标库: %s" % exc)
+    # 0) 目标表列集合 fail-closed 校验（一次 IN 查询读回全部表）
+    try:
+        mismatch = _check_columns_many(db, CLONE_SCHEMA_TABLES)
+    except RuntimeError as exc:
+        # _rows 在「库读不到」（库不存在/登录失败/sqlcmd 故障）时抛 RuntimeError。
+        # 不在这里接住的话异常会一路冒到 main 之外：退出码 1 + 空 message，
+        # manifest 只剩「接口退出码 1：」，人看不出为什么失败。其余写者
+        # （element/weather/cfd）对同一情形统一是 DB_GUARD + 「无法读取目标库」。
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "无法读取目标库: %s" % exc)
+    if mismatch is not None:
+        # 表列与期望不一致 = MUP 版本变化，同样是 DB_GUARD（原口径）。
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, mismatch)
 
     try:
         site_id, site_name = _resolve_site(db, spec.site)
@@ -3757,17 +3784,16 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     warnings: list[dict] = []
     notes: list[str] = []
 
-    # 0) --seed 专有表列契约（克隆路径不查这些表）
-    for table, schema in (("WRAWTType", T_WRAWTYPE),) + SEED_WT_COPY_TABLES:
-        try:
-            _check_columns(db, table, schema)
-        except LookupError as exc:
-            return mw.ImportResult(False, mw.ImportCode.DB_GUARD, str(exc))
-        except RuntimeError as exc:
-            # 同 build_plan 的克隆路径：库读不到 → DB_GUARD + 明确原因，
-            # 不让异常冒到 main 之外变成「exit 1 + 空 message」。
-            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
-                                   "无法读取目标库: %s" % exc)
+    # 0) --seed 专有表列契约（克隆路径不查这些表；与克隆路径同一次 IN 查询口径）
+    try:
+        mismatch = _check_columns_many(db, SEED_SCHEMA_TABLES)
+    except RuntimeError as exc:
+        # 同 build_plan 的克隆路径：库读不到 → DB_GUARD + 明确原因，
+        # 不让异常冒到 main 之外变成「exit 1 + 空 message」。
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "无法读取目标库: %s" % exc)
+    if mismatch is not None:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD, mismatch)
 
     # 1) 配置元素 = 元素快照的现场来源
     el_rows = _rows(

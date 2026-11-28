@@ -50,10 +50,6 @@ def _fake_rows(expectations):
     return fake
 
 
-def _schema_rows(schema):
-    return [[col, "nvarchar"] for col in schema]
-
-
 def _sized_row(schema, values):
     """按 `_clone_literals` 的列序造一行：每个 t 列后面紧跟它的 DATALENGTH。"""
     row = []
@@ -202,32 +198,9 @@ class ReadChannels:
 def _expectations(compute_curtailment="0"):
     """clone build_plan 需要的全部 SELECT 期望（最小集）。"""
     exp = [
-        ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
-        ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
-        ("WHERE t.name=N'WRAAnalysisClimatologyConfiguration'",
-         _schema_rows(si.T_CLIMATO_CONFIG)),
-        ("WHERE t.name=N'WRAAnalysis_ClimatologyConfiguration'",
-         _schema_rows(si.T_LINK_CLIMATO)),
-        ("WHERE t.name=N'WRAAnalysis_TemporalClimatology'",
-         _schema_rows(si.T_LINK_TEMPORAL)),
-        ("WHERE t.name=N'WRAAnalysis_CFDs'", _schema_rows(si.T_LINK_CFD)),
-        ("WHERE t.name=N'WRAAnalysis_ExtremeWindIgnoredDirections'",
-         _schema_rows(si.T_LINK_IGNORED_DIRECTIONS)),
-        ("WHERE t.name=N'WRAAnalysisWeightingZone'", _schema_rows(si.T_WEIGHTING_ZONE)),
-        ("WHERE t.name=N'WRAAnalysisWeightingZoneClimatologyWeight'",
-         _schema_rows(si.T_WEIGHTING_WEIGHT)),
-        ("WHERE t.name=N'WRAAnalysisElements'", _schema_rows(si.T_ELEMENTS)),
-        ("WHERE t.name=N'WRAAnalysisComputationPointConfidenceMethod'",
-         _schema_rows(si.T_CPM)),
-        ("WHERE t.name=N'WRAAnalysisLargeParkConfiguration'",
-         _schema_rows(si.T_LARGE_PARK)),
-        ("WHERE t.name=N'WRAAnalysisParameters'", _schema_rows(si.T_PARAMETERS)),
-        ("WHERE t.name=N'WROutputs'", _schema_rows(si.T_OUTPUTS)),
-        ("WHERE t.name=N'WRAWTType'", _schema_rows(si.T_WRAWTYPE)),
-        ("WHERE t.name=N'WTTypeCertification'", _schema_rows(si.T_WTTYPE_CERT)),
-        ("WHERE t.name=N'WTTypeDesign'", _schema_rows(si.T_WTTYPE_DESIGN)),
-        ("WHERE t.name=N'WTTypeCurveCollection'", _schema_rows(si.T_WTTYPE_CURVECOLL)),
-        ("WHERE t.name=N'WTTypeCurve'", _schema_rows(si.T_WTTYPE_CURVE)),
+        ("WHERE t.name IN (",
+             [[table, col, "nvarchar"]
+              for table, schema in si.CLONE_SCHEMA_TABLES for col in schema]),
         ("FROM dbo.Sites WHERE Id=", [[SITE_ID, "DEMO"]]),
         ("FROM dbo.Cases WHERE Parent_Id=", [[CASE_ID, "WT"]]),
         ("FROM dbo.Configurations WHERE Case_Id=",
@@ -393,28 +366,9 @@ class FakeSeedDb:
 
     def _rules(self):
         rules = []
-        for table, schema in (("ComputationObject", si.T_COMPUTATION_OBJECT),
-                              ("WRAAnalysis", si.T_WRA_ANALYSIS),
-                              ("WRAAnalysisClimatologyConfiguration", si.T_CLIMATO_CONFIG),
-                              ("WRAAnalysis_ClimatologyConfiguration", si.T_LINK_CLIMATO),
-                              ("WRAAnalysis_TemporalClimatology", si.T_LINK_TEMPORAL),
-                              ("WRAAnalysis_CFDs", si.T_LINK_CFD),
-                              ("WRAAnalysis_ExtremeWindIgnoredDirections",
-                               si.T_LINK_IGNORED_DIRECTIONS),
-                              ("WRAAnalysisWeightingZone", si.T_WEIGHTING_ZONE),
-                              ("WRAAnalysisWeightingZoneClimatologyWeight",
-                               si.T_WEIGHTING_WEIGHT),
-                              ("WRAAnalysisElements", si.T_ELEMENTS),
-                              ("WRAAnalysisComputationPointConfidenceMethod", si.T_CPM),
-                              ("WRAAnalysisLargeParkConfiguration", si.T_LARGE_PARK),
-                              ("WRAAnalysisParameters", si.T_PARAMETERS),
-                              ("WROutputs", si.T_OUTPUTS),
-                              ("WRAWTType", si.T_WRAWTYPE),
-                              ("WTTypeCertification", si.T_WTTYPE_CERT),
-                              ("WTTypeDesign", si.T_WTTYPE_DESIGN),
-                              ("WTTypeCurveCollection", si.T_WTTYPE_CURVECOLL),
-                              ("WTTypeCurve", si.T_WTTYPE_CURVE)):
-            rules.append(("WHERE t.name=N'%s'" % table, _schema_rows(schema)))
+        rules.append(("WHERE t.name IN (",
+                  [[table, col, "nvarchar"]
+                   for table, schema in si.CLONE_SCHEMA_TABLES for col in schema]))
         rules += [
             ("FROM dbo.Sites WHERE Id=", [[SITE_ID, "DEMO"]]),
             ("FROM dbo.Cases WHERE Parent_Id=", [[CASE_ID, "WT"]]),

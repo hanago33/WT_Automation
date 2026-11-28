@@ -105,10 +105,6 @@ TURBINE2_KEYS = [str(200 + i) for i in range(11)]
 MAST_KEY = "1157"
 
 
-def _schema_rows(schema):
-    return [[col, "nvarchar"] for col in schema]
-
-
 def _config_elements():
     return [
         ["EL-M1", "M1", "MTDElementMast"],
@@ -157,28 +153,9 @@ class FakeSeedDb:
 
     def _rules(self):
         rules = []
-        for table, schema in (("ComputationObject", si.T_COMPUTATION_OBJECT),
-                              ("WRAAnalysis", si.T_WRA_ANALYSIS),
-                              ("WRAAnalysisClimatologyConfiguration", si.T_CLIMATO_CONFIG),
-                              ("WRAAnalysis_ClimatologyConfiguration", si.T_LINK_CLIMATO),
-                              ("WRAAnalysis_TemporalClimatology", si.T_LINK_TEMPORAL),
-                              ("WRAAnalysis_CFDs", si.T_LINK_CFD),
-                              ("WRAAnalysis_ExtremeWindIgnoredDirections",
-                               si.T_LINK_IGNORED_DIRECTIONS),
-                              ("WRAAnalysisWeightingZone", si.T_WEIGHTING_ZONE),
-                              ("WRAAnalysisWeightingZoneClimatologyWeight",
-                               si.T_WEIGHTING_WEIGHT),
-                              ("WRAAnalysisElements", si.T_ELEMENTS),
-                              ("WRAAnalysisComputationPointConfidenceMethod", si.T_CPM),
-                              ("WRAAnalysisLargeParkConfiguration", si.T_LARGE_PARK),
-                              ("WRAAnalysisParameters", si.T_PARAMETERS),
-                              ("WROutputs", si.T_OUTPUTS),
-                              ("WRAWTType", si.T_WRAWTYPE),
-                              ("WTTypeCertification", si.T_WTTYPE_CERT),
-                              ("WTTypeDesign", si.T_WTTYPE_DESIGN),
-                              ("WTTypeCurveCollection", si.T_WTTYPE_CURVECOLL),
-                              ("WTTypeCurve", si.T_WTTYPE_CURVE)):
-            rules.append(("WHERE t.name=N'%s'" % table, _schema_rows(schema)))
+        rules.append(("WHERE t.name IN (",
+                  [[table, col, "nvarchar"]
+                   for table, schema in si.CLONE_SCHEMA_TABLES for col in schema]))
         rules += [
             ("FROM dbo.Sites WHERE Id=", [[SITE_ID, "DEMO"]]),
             ("FROM dbo.Cases WHERE Parent_Id=", [[CASE_ID, "WT"]]),
