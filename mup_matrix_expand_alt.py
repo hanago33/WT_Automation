@@ -1,5 +1,7 @@
 """mup_matrix_expand_alt.py
 
+Standalone analysis tool，不在 run_chain / Excel / Launcher 生产路径上；生产矩阵展开唯一入口是 mup_matrix_expander。
+
 High-Resolution Matrix Expander for Meteodyn Universe / WT_Automation.
 Converts low-resolution .wri (12 sectors x 3 speed bins) and high-resolution .wrp
 synthesis binaries into the 16 directions x 59 wind speed bins delivery matrices
