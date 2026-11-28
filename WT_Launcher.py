@@ -8015,7 +8015,8 @@ class LauncherApp:
                  font=("Microsoft YaHei UI", 9, "bold")).pack(
                      fill=tk.X, pady=(8, 2))
         _field(syn_tab, "synthesisWakeLargePark", "大风场尾流计算", "combo", "",
-               "Wake_LargeParkComputation；=1 需先写场区参数 + 推力曲线（缺曲线激活会失败）",
+               "Wake_LargeParkComputation；=1 需先写场区参数 + 推力曲线 + 多边形文件"
+               "（激活后缺任一项 MUP 会异常）",
                WAKE_LARGE_PARK_CHOICES, readonly=True)
         _field(syn_tab, "synthesisStrongWindThreshold", "强风阈值（m/s）", "entry", "",
                "Global_StrongWindThreshold；非负数值；留空 = 写者默认 10.0")
@@ -8025,7 +8026,7 @@ class LauncherApp:
                "大风场地表粗糙度；正数；留空 = 写者默认 0.05")
         _field(syn_tab, "synthesisIecTurbulenceCurtailmentCoeff",
                "IEC 限功率湍流系数", "entry", "",
-               "限功率条件下的湍流贡献系数；有限数值；留空 = 写者默认 0.0")
+               "限功率条件下的湍流贡献系数；非负有限数值；留空 = 写者默认 0.0")
 
         # ── 极风 ──
         extreme_tab = _tab("极风设置")
@@ -8156,7 +8157,7 @@ class LauncherApp:
 
             _finite("synthesisStrongWindThreshold", "强风阈值", 0)
             _finite("synthesisLargeParkZ0", "大风场 Z0", 0.000001)
-            _finite("synthesisIecTurbulenceCurtailmentCoeff", "IEC 限功率湍流系数")
+            _finite("synthesisIecTurbulenceCurtailmentCoeff", "IEC 限功率湍流系数", 0)
             rews = _finite("synthesisRewsRotorSegments", "REWS 转子分段数", 1)
             if rews is not None and int(rews) != rews:
                 problems.append("REWS 转子分段数必须是正整数：{}".format(rews))

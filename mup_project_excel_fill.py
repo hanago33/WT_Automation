@@ -430,7 +430,7 @@ def _parse_directions(text: str) -> tuple[Optional[list], Optional[str]]:
     for part in parts:
         try:
             number = int(float(part))
-        except ValueError:
+        except (ValueError, OverflowError):
             return None, "CFD 风向必须是整数（度）：{!r}".format(part)
         if not 0 <= number <= 360:
             return None, "CFD 风向超出 [0,360]：{}".format(number)
@@ -1365,7 +1365,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     if stability_text:
         try:
             stability_value = int(float(stability_text))
-        except ValueError:
+        except (ValueError, OverflowError):
             stability_value = None
             errors.append("CFD 热稳定度必须是整数 -1..9：{!r}".format(stability_text))
         if stability_value is not None:
@@ -1466,7 +1466,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if stability_override:
             try:
                 stability_value = int(float(stability_override))
-            except ValueError:
+            except (ValueError, OverflowError):
                 errors.append("综合热稳定度必须是整数：{!r}".format(stability_override))
             else:
                 if stability_value < 0:
@@ -1506,7 +1506,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 continue
             try:
                 value = int(float(raw))
-            except ValueError:
+            except (ValueError, OverflowError):
                 value = -1
             if value not in (0, 1):
                 errors.append("综合 {} 只能是 0 或 1：{!r}".format(column, raw))
@@ -1518,7 +1518,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if wake_large_park:
             try:
                 wake_value = int(float(wake_large_park))
-            except ValueError:
+            except (ValueError, OverflowError):
                 wake_value = -1
             if wake_value not in (0, 1):
                 errors.append("综合 wake-large-park-computation 只能是 0 或 1：{!r}"
@@ -1537,7 +1537,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if rews:
             try:
                 rews_value = int(float(rews))
-            except ValueError:
+            except (ValueError, OverflowError):
                 rews_value = 0
             if rews_value <= 0 or float(rews) != rews_value:
                 errors.append("综合 rews-rotor-segments 必须是正整数：{!r}".format(rews))
@@ -1553,8 +1553,10 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         iec_coeff = _text(overrides.get("synthesis_iec_turbulence_curtailment_coeff"))
         if iec_coeff:
             value = _num(iec_coeff)
-            if value is None or not math.isfinite(value):
-                errors.append("综合 iec-turbulence-curtailment-coeff 必须是有限数值：{!r}"
+            # 写者 validate() 拒负数（--iec-turbulence-curtailment-coeff 必须为非负数）；
+            # 生成期同口径拦下，避免链在综合步才失败。
+            if value is None or not math.isfinite(value) or value < 0:
+                errors.append("综合 iec-turbulence-curtailment-coeff 必须是非负有限数值：{!r}"
                               .format(iec_coeff))
             else:
                 row["iec-turbulence-curtailment-coeff"] = value
@@ -1574,7 +1576,7 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if extreme_type:
             try:
                 type_value = int(float(extreme_type))
-            except ValueError:
+            except (ValueError, OverflowError):
                 type_value = -1
             if type_value not in (0, 1):
                 errors.append("极风类型只能是 0（平均风速 10 分钟）或 1（阵风 3 秒）：{!r}"
@@ -1715,7 +1717,8 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     if seed_row.get("wake-large-park-computation") == 1:
         warnings.append(
             "综合大风场尾流=1，但本入口不生成 large-park 板块：请先用大风场数据层写入"
-            "场区参数与推力曲线（缺推力曲线时 MUP 激活会失败）；多边形文件可选。")
+            "场区参数、推力曲线与多边形文件（激活后三者缺一：推力曲线走 GetCurveValues、"
+            "多边形走 ReadLargeParkFile，MUP 对 null 均无保护）。")
 
     return rows, warnings, missing, errors
 

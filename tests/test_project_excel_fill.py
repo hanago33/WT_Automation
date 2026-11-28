@@ -1073,13 +1073,18 @@ class TestSynthesisDetailedSettingsOverrides(unittest.TestCase):
     def test_invalid_values_are_errors(self):
         cases = [
             ("synthesis_wake_large_park_computation", "2"),
+            # "inf" 会走 int(float(...))：必须按非法值报错，不能抛 OverflowError。
+            ("synthesis_wake_large_park_computation", "inf"),
             ("synthesis_strong_wind_threshold", "-1"),
             ("synthesis_strong_wind_threshold", "nan"),
             ("synthesis_rews_rotor_segments", "0"),
             ("synthesis_rews_rotor_segments", "2.5"),
+            ("synthesis_rews_rotor_segments", "inf"),
             ("synthesis_large_park_z0", "0"),
             ("synthesis_iec_turbulence_curtailment_coeff", "abc"),
             ("synthesis_iec_turbulence_curtailment_coeff", "inf"),
+            # 写者 validate() 拒负数，生成期同口径拦下（避免综合步才失败）。
+            ("synthesis_iec_turbulence_curtailment_coeff", "-0.1"),
         ]
         for key, value in cases:
             with self.subTest(key=key, value=value):
