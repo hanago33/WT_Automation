@@ -800,11 +800,6 @@ namespace MupSendHost
             }
         }
 
-        private string ReadFirstLineOrNull(string path)
-        {
-            return ReadFirstLineOrNull(path, null);
-        }
-
         private string ResolveMupDir()
         {
             string explicitDir = Env.Get("MUP_SEND_MUP_DIR");

@@ -476,43 +476,51 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
     import mup_ftp_vault
     from urllib.parse import urlsplit
 
-    # 判断口令来源（基于 pop 前的 base_env）
-    if base_env.get("MUP_FTP_PW"):
-        auth_source = "MUP_FTP_PW 内联"
-    elif base_env.get("MUP_FTP_PW_FILE"):
-        auth_source = "MUP_FTP_PW_FILE 首行 ({})".format(base_env.get("MUP_FTP_PW_FILE"))
-    else:
-        auth_source = "匿名/空口令"
-
     try:
-        ftp_password = mup_ftp_vault.resolve_password(base_env)
-    except mup_ftp_vault.FtpVaultConfigError as exc:
-        receipt["checks"].append(_chk("ftp_auth", False, str(exc)))
-        warnings.append("FTP 口令配置错误: {}".format(exc))
-        return msh.redact_value(receipt, secrets)
+        vault_parts = urlsplit(resolved_vault)
+        vault_scheme = (vault_parts.scheme or "").lower()
+    except ValueError:
+        vault_parts = None
+        vault_scheme = ""
 
-    if ftp_password:
-        secrets.append(ftp_password)
-
-    vault_username = ""
-    try:
-        vault_username = urlsplit(resolved_vault).username or ""
-    except Exception:
-        pass
-
-    if ftp_password and not vault_username:
+    if vault_scheme == "file":
+        # 本地 vault 不走 FTP：环境里残留的口令文件与本次下载无关，不能拿它拦截
+        # 本地/离线验收。
+        ftp_password = ""
         receipt["checks"].append(_chk(
-            "ftp_user", False,
-            "MUP_FTP_PW/MUP_FTP_PW_FILE 已配置，但 vault URI 没有用户名；"
-            "请把连接配置的 vault URI 写成 ftp://<user>@<host>:21"))
-        warnings.append(
-            "MUP_FTP_PW/MUP_FTP_PW_FILE 已配置，但 vault URI 没有用户名；"
-            "请把连接配置的 vault URI 写成 ftp://<user>@<host>:21")
-        return msh.redact_value(receipt, secrets)
+            "ftp_auth", True, "本地 vault（file://），无需 FTP 口令"))
+    else:
+        # 判断口令来源（基于 pop 前的 base_env）
+        if base_env.get("MUP_FTP_PW"):
+            auth_source = "MUP_FTP_PW 内联"
+        elif base_env.get("MUP_FTP_PW_FILE"):
+            auth_source = "MUP_FTP_PW_FILE 首行 ({})".format(
+                base_env.get("MUP_FTP_PW_FILE"))
+        else:
+            auth_source = "匿名/空口令"
 
-    receipt["checks"].append(_chk("ftp_auth", True, auth_source))
-    if vault_username:
-        receipt["checks"].append(_chk("ftp_user", True, "用户: {}".format(vault_username)))
+        try:
+            ftp_password = mup_ftp_vault.resolve_password(base_env)
+        except mup_ftp_vault.FtpVaultConfigError as exc:
+            receipt["checks"].append(_chk("ftp_auth", False, str(exc)))
+            warnings.append("FTP 口令配置错误: {}".format(exc))
+            return msh.redact_value(receipt, secrets)
+
+        if ftp_password:
+            secrets.append(ftp_password)
+
+        vault_username = (vault_parts.username or "") if vault_parts else ""
+        if ftp_password and not vault_username:
+            detail = ("MUP_FTP_PW/MUP_FTP_PW_FILE 已配置，但 vault URI 没有用户名；"
+                      "请把连接配置的 vault URI 写成 ftp://<user>@<host>:21")
+            receipt["checks"].append(_chk("ftp_user", False, detail))
+            warnings.append(detail)
+            return msh.redact_value(receipt, secrets)
+
+        receipt["checks"].append(_chk("ftp_auth", True, auth_source))
+        if vault_username:
+            receipt["checks"].append(_chk(
+                "ftp_user", True, "用户: {}".format(vault_username)))
 
     # fetch 不需要 HPC 凭据：即使调用方环境里有，也不交给子进程。
     # 也不把 MUP_FTP_PW / MUP_FTP_PW_FILE 交给子进程（宿主只收 MUP_SEND_FTP_PASSWORD）。

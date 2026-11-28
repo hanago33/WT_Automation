@@ -508,6 +508,25 @@ class FetchTestCase(unittest.TestCase):
         child_env = json.loads(Path(dump_file).read_text(encoding="utf-8"))
         self.assertNotIn("MUP_SEND_FTP_PASSWORD", child_env)
 
+    def test_fetch_results_local_vault_ignores_ftp_password_env(self):
+        # 本地/离线验收常见：profile 里残留了口令文件指向，但 vault 是 file://。
+        # FTP 口令与本地读取无关，不能拿它把本地 fetch 拦死。
+        dump_file = str(Path(self.tmp.name) / "child_env_local.json")
+        receipt, _ = self.run_fetch(
+            [_result_row()],
+            {FILE_ID: {"name": WRP_NAME, "content": WRP_BYTES.decode("utf-8")}},
+            env_extra={
+                "MUP_SEND_VAULT_URI": "file:///C:/nonexistent_vault",
+                "MUP_FTP_PW_FILE": str(Path(self.tmp.name) / "no_such_pw.txt"),
+                "FAKE_ENV_DUMP": dump_file,
+            })
+        self.assertTrue(receipt["ok"], receipt.get("warnings"))
+        checks = {c["name"]: c for c in receipt["checks"]}
+        self.assertTrue(checks["ftp_auth"]["ok"])
+        self.assertIn("本地 vault", checks["ftp_auth"]["detail"])
+        child_env = json.loads(Path(dump_file).read_text(encoding="utf-8"))
+        self.assertNotIn("MUP_SEND_FTP_PASSWORD", child_env)
+
 
 if __name__ == "__main__":
     unittest.main()
