@@ -2799,10 +2799,6 @@ class WizardProdSessionGrantTests(unittest.TestCase):
         self.assertIsNone(self.app._wizard_prod_session_grant_for("MUPLocalDb"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SimpleModeChainSyncTests(unittest.TestCase):
     """分步执行 ↔ 全链构建的静态同步口径（2026-11-28 方案 B）。
 

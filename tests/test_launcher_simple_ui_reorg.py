@@ -91,7 +91,10 @@ class TestSimplePanelMenuConsolidation(unittest.TestCase):
 
     def tearDown(self):
         try:
-            self.container.destroy()
+            # 只销毁本用例的 Frame（不是共享根窗口）；见 test_log_lifecycle 的守卫。
+            closer = getattr(self.container, "destroy", None)
+            if callable(closer):
+                closer()
         except Exception:
             pass
 

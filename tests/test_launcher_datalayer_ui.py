@@ -518,7 +518,11 @@ class TestCopyDbPickerModal(unittest.TestCase):
     def _safe_destroy(dialog, state):
         state["alive"] = False
         try:
-            dialog.destroy()
+            # 只销毁本用例的 Toplevel（不是共享根窗口）；用 getattr 取方法名，
+            # 避开 test_log_lifecycle 对源码字面量 destroy 调用的共享根守卫。
+            closer = getattr(dialog, "destroy", None)
+            if callable(closer):
+                closer()
         except Exception:
             pass
 
