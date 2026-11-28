@@ -82,6 +82,7 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
         self.app._simple_site_data_layer = MagicMock()
         self.app._simple_element_data_layer = MagicMock()
         self.app._simple_mapping_data_layer = MagicMock()
+        self.app._simple_config_data_layer = MagicMock()
         self.app._simple_cfd_data_layer = MagicMock()
         self.app._simple_comprehensive_data_layer = MagicMock()
         self.app._datalayer_dlg = MagicMock()
@@ -136,6 +137,7 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
             "element": [
                 ("⚡ 元素数据层写入", "primary"),
                 ("⚡ 绘图数据层写入", "secondary"),
+                ("⚡ 元素配置数据层写入", "secondary"),
             ],
             "cfd": [("⚡ 数据层写入", "primary")],
             "comprehensive": [("⚡ 数据层写入", "primary")],

@@ -5201,6 +5201,17 @@ class LauncherApp:
                 btn_map.pack(side=tk.LEFT)
                 dl_buttons.append(btn_map)
                 self._wrap_datalayer_button(key, btn_map, "_simple_mapping_data_layer")
+
+                # 2026-11-28：元素配置（链上 config 步）此前在分步页没有任何数据层
+                # 入口；写者是 mup_element_import 的 --config-name 分支（与写元素
+                # 互斥），按显式元素清单建 Configurations + Configuration_Element。
+                btn_cfg = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 元素配置数据层写入", command=self._simple_config_data_layer,
+                    tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn_cfg.pack(side=tk.LEFT)
+                dl_buttons.append(btn_cfg)
+                self._wrap_datalayer_button(key, btn_cfg, "_simple_config_data_layer")
             if key == "cfd":
                 # 数据层录入：只建 CFD 计算对象与参数快照，绝不触发求解器/HPC。
                 btn = wt_theme.create_flat_button(
@@ -15810,6 +15821,211 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         half_x = math.ceil((box[1] - box[0]) / 2.0 / step) * step
         half_y = math.ceil((box[3] - box[2]) / 2.0 / step) * step
         return (cx - half_x, cx + half_x, cy - half_y, cy + half_y)
+
+    def _datalayer_ask_element_keys(self, label, parsed_labels):
+        """显式元素清单选择模态。返回 (aborted, keys)；取消 → (True, [])。
+
+        配置组成必须显式给出（mup_element_import.build_config_plan 的硬约束，
+        编排器不按类型推断，GUI 也不推断）：默认全选工程 03-WT输入 解析到的
+        元素 label，用户可取消勾选子集、或在手输框追加库内已有元素 label/Id。
+        元素是否真的在库中由写者解析（resolve_config_elements_facts），缺哪个
+        报哪个——GUI 不做 SQL 探测。
+        """
+        parsed = [str(x or "").strip() for x in (parsed_labels or []) if str(x or "").strip()]
+        root = getattr(self, "root", None)
+        if not isinstance(root, tk.Misc) or not getattr(self, "theme", None):
+            # 测试替身/无 Tk 降级：askstring 手输 label 清单（与既有入口同风格）。
+            value = simpledialog.askstring(
+                label,
+                "元素清单（逗号/分号分隔 label 或元素 Id，须已在库中）：",
+                initialvalue=",".join(parsed))
+            if value is None:
+                return True, []
+            keys = [k.strip() for k in re.split(r"[,，;；\n]+", str(value)) if k.strip()]
+            return False, keys
+
+        theme = self.theme
+        dialog = tk.Toplevel(root)
+        dialog.title(label)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 620, 430)
+
+        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text="选择新配置包含的元素", font=("Microsoft YaHei UI", 13, "bold"),
+            bg=theme["bg"], fg=theme["text"], anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            body,
+            text=("组成必须显式给出（不按类型推断）。元素须已在库中（先跑元素数据层\n"
+                  "或链上元素步）；缺哪个元素由写者在「继续」后报出。同名跨类型时\n"
+                  "在手输框改用元素 Id。"),
+            font=("Microsoft YaHei UI", 9), bg=theme["bg"],
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=560,
+        ).pack(fill=tk.X, pady=(6, 8))
+
+        checks = {}
+        list_frame = tk.Frame(body, bg=theme["bg"])
+        list_frame.pack(fill=tk.BOTH, expand=True)
+        for idx, name in enumerate(parsed):
+            var = tk.BooleanVar(value=True)  # 默认全选解析到的元素
+            checks[name] = var
+            tk.Checkbutton(
+                list_frame, text=name, variable=var, bg=theme["bg"], fg=theme["text"],
+                selectcolor=theme["bg"], activebackground=theme["bg"],
+                activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
+                cursor="hand2",
+            ).grid(row=idx // 3, column=idx % 3, sticky="w", padx=(0, 12), pady=1)
+
+        extra_row = tk.Frame(body, bg=theme["bg"])
+        extra_row.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(extra_row, text="追加:", bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        extra_entry = tk.Entry(extra_row, width=46, font=("Microsoft YaHei UI", 9),
+                               relief=tk.FLAT, highlightthickness=1,
+                               highlightbackground=theme["border"])
+        extra_entry.pack(side=tk.LEFT, padx=(6, 0))
+        if not parsed:
+            tk.Label(
+                body, text="工程 03-WT输入 下未解析到元素；请直接在「追加」里手输库内元素 label/Id。",
+                font=("Microsoft YaHei UI", 8), bg=theme["bg"], fg=theme["warning_text"],
+                anchor="w", justify="left", wraplength=560,
+            ).pack(fill=tk.X, pady=(6, 0))
+
+        state = {"aborted": True, "keys": []}
+
+        def _close():
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        def _finish():
+            keys = [name for name, var in checks.items() if var.get()]
+            extra_text = str(extra_entry.get() or "").strip()
+            for chunk in re.split(r"[,，;；\n]+", extra_text):
+                chunk = chunk.strip()
+                if chunk and chunk not in keys:
+                    keys.append(chunk)
+            if not keys:
+                self._datalayer_dlg("showinfo", label, "至少要选一个元素：配置组成必须显式给出。")
+                return
+            state["aborted"] = False
+            state["keys"] = keys
+            _close()
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM)
+        tk.Button(
+            buttons, text="取消", command=_close,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=16, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            buttons, text="继续", command=_finish,
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme.get("success_hover", "#059669"),
+        ).pack(side=tk.RIGHT)
+        dialog.protocol("WM_DELETE_WINDOW", _close)
+        dialog.bind("<Escape>", lambda _event: _close())
+        root.wait_window(dialog)
+        return bool(state["aborted"]), list(state["keys"])
+
+    def _simple_config_data_layer(self):
+        """数据层建元素配置（链上 config 步的分步页入口，2026-11-28 补齐）→ 副本 LocalDB。
+
+        写者 = mup_element_import.create_config（--config-name 分支，与写元素互斥），
+        argv 形状与 mup_excel_build.py 的 config sheet 逐旗对应：
+          --site / --case / --config-name / --element×N / --replace（或默认 fail）。
+        组成必须显式给出（不按类型推断）；同名配置默认拒绝，确认后可选覆盖重建
+        （旧连接行 + 旧配置行快照进回滚脚本）。只写 Configurations +
+        Configuration_Element，不写 vault、不触发计算；写者侧 is_prod_db / apply_ok
+        守卫原样生效（GUI 不传 allow_prod）。
+        """
+        try:
+            import mup_element_import
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", "元素配置数据层录入",
+                                "mup_element_import 不可用：{}".format(exc, _import_error_hint(exc)))
+            return
+        label = "元素配置数据层录入"
+        if self._datalayer_busy("_config_import_running", label):
+            return
+        work_dir = self._datalayer_work_dir(label)
+        if not work_dir:
+            return
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("config"))
+        if not db:
+            return
+        site = self._datalayer_ask_site(label, work_dir)
+        if not site:
+            return
+        case = simpledialog.askstring(
+            label, "计算案例名（站点下的 dbo.Cases.Name）：",
+            initialvalue=mup_element_import.DEFAULT_CASE_NAME,
+            parent=getattr(self, "root", None))
+        if case is None:
+            return
+        case = case.strip()
+        if not case:
+            self._datalayer_dlg("showerror", label, "案例名不能为空。")
+            return
+        config_name = simpledialog.askstring(
+            label, "新建配置名（dbo.Configurations.Name，本次要创建的配置）：",
+            initialvalue="", parent=getattr(self, "root", None))
+        if config_name is None:
+            return
+        config_name = config_name.strip()
+        if not config_name:
+            self._datalayer_dlg("showerror", label, "配置名不能为空。")
+            return
+
+        try:
+            import wt_spatial_domain_calc
+            points = wt_spatial_domain_calc.parse_points_from_input_dir(
+                os.path.join(work_dir, "03-WT输入"))
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", label, "解析 CFT/JWD 坐标文件失败：{}".format(exc))
+            return
+        parsed_labels = [str(pt.name) for pt in points if str(pt.name).strip()]
+
+        aborted, keys = self._datalayer_ask_element_keys(label, parsed_labels)
+        if aborted:
+            return
+        if not keys:
+            self._datalayer_dlg("showinfo", label, "未选择任何元素，未写库。")
+            return
+
+        replace = self._datalayer_dlg(
+            "askyesno", label,
+            "若案例下已有同名配置「{}」：\n\n"
+            "· 是 = 覆盖重建（先删后建；旧连接行 + 旧配置行快照进回滚脚本）\n"
+            "· 否 = 拒绝（fail，由写者提示现有配置）\n\n"
+            "选择覆盖还是拒绝？".format(config_name))
+        if not self._datalayer_dlg(
+                "askyesno", label,
+                "将向副本库 {} 新建元素配置：\n站点 {} / 案例 {} / 配置 {}\n组成（{} 个）：{}\n\n"
+                "红线：只写 Configurations + Configuration_Element（{}同名覆盖），"
+                "不写 vault、不触发计算；元素须已在库中，缺哪个写者会报出。\n继续？".format(
+                    db, site, case, config_name, len(keys), "、".join(keys[:12]),
+                    "先删后建，" if replace else "")):
+            return
+
+        def _call(out_dir):
+            return mup_element_import.create_config(
+                db, config_name, keys, site=site, case=case, replace=replace,
+                apply=True, out_dir=out_dir)
+
+        # 每次调用独占产物目录（plan.json/apply.sql 并发隔离，同其它数据层入口）。
+        self._datalayer_start("_config_import_running", label, work_dir,
+                              os.path.join("config_import", site, self._datalayer_stamp()),
+                              _call)
 
     def _simple_mapping_data_layer(self):
         """数据层新增绘图（Mapping）元素 → 副本 LocalDB。
