@@ -76,7 +76,7 @@ class WriterProdOptInTests(unittest.TestCase):
         plan = SimpleNamespace(sql="-- largepark", rollback_sql="-- rb",
                                file_plan=None, wra_name="综合1",
                                spec=SimpleNamespace(park_name="PARK"),
-                               to_dict=lambda: {})
+                               notes=[], to_dict=lambda: {})
         self._exercise(largepark, plan)
 
     def test_non_prod_still_requires_whitelist(self):
