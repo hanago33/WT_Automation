@@ -1036,6 +1036,69 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         self.assertTrue(any("Wohler" in error for error in errors), errors)
 
 
+class TestSynthesisDetailedSettingsOverrides(unittest.TestCase):
+    """2026-11-28 综合详细设置波：尾流/大风场/限功率系数 override → synthesis 行。
+
+    契约：留空 = 不写 override = 写者默认；非法值 fail-closed（errors 非空）。
+    """
+
+    OVERRIDES = {
+        "synthesis_wake_large_park_computation": "1",
+        "synthesis_strong_wind_threshold": "12.5",
+        "synthesis_rews_rotor_segments": "12",
+        "synthesis_large_park_z0": "0.08",
+        "synthesis_iec_turbulence_curtailment_coeff": "0.15",
+    }
+
+    def test_override_lands_on_every_synthesis_row(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, self.OVERRIDES)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows["synthesis"]), 4)
+        for row in rows["synthesis"]:
+            self.assertEqual(row["wake-large-park-computation"], 1)
+            self.assertEqual(row["strong-wind-threshold"], 12.5)
+            self.assertEqual(row["rews-rotor-segments"], 12)
+            self.assertEqual(row["large-park-z0"], 0.08)
+            self.assertEqual(row["iec-turbulence-curtailment-coeff"], 0.15)
+
+    def test_absent_overrides_leave_columns_unset(self):
+        rows, _warnings, _missing, errors = fill.build_rows(_summary(), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        for column in ("wake-large-park-computation", "strong-wind-threshold",
+                       "rews-rotor-segments", "large-park-z0",
+                       "iec-turbulence-curtailment-coeff"):
+            self.assertNotIn(column, rows["synthesis"][0])
+
+    def test_invalid_values_are_errors(self):
+        cases = [
+            ("synthesis_wake_large_park_computation", "2"),
+            ("synthesis_strong_wind_threshold", "-1"),
+            ("synthesis_strong_wind_threshold", "nan"),
+            ("synthesis_rews_rotor_segments", "0"),
+            ("synthesis_rews_rotor_segments", "2.5"),
+            ("synthesis_large_park_z0", "0"),
+            ("synthesis_iec_turbulence_curtailment_coeff", "abc"),
+            ("synthesis_iec_turbulence_curtailment_coeff", "inf"),
+        ]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                _rows, _warnings, _missing, errors = fill.build_rows(
+                    _summary(), SYNTH_POINTS, {key: value})
+                self.assertTrue(errors, (key, value))
+
+    def test_switch_warnings_name_the_missing_sheets(self):
+        _rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {
+                "synthesis_compute_curtailment": "true",
+                "synthesis_wake_large_park_computation": "1",
+            })
+        self.assertEqual(errors, [])
+        text = "\n".join(warnings)
+        self.assertIn("curtailment", text)
+        self.assertIn("large-park", text)
+
+
 class TestSynthesisWtTypeVersionOverride(unittest.TestCase):
     """W14：总控台「机型版本」→ 综合 seed 行的 wt-type-version 列。"""
 

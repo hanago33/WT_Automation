@@ -476,7 +476,14 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
       · synthesis_stability / synthesis_density / synthesis_altitude /
         synthesis_sector_step / synthesis_compute_* —— 综合运算参数；
       · synthesis_extreme_wind_reference / _type（0=平均风速10分钟,1=阵风3秒）/
-        _speed（50年）/ _speed_100 —— 极风参照与回归风速。
+        _speed（50年）/ _speed_100 —— 极风参照与回归风速；
+      · synthesis_wake_large_park_computation / synthesis_strong_wind_threshold /
+        synthesis_rews_rotor_segments / synthesis_large_park_z0 /
+        synthesis_iec_turbulence_curtailment_coeff —— 综合详细设置的尾流/大风场/
+        限功率系数，落到 synthesis 行的同名列（wake-large-park-computation /
+        strong-wind-threshold / rews-rotor-segments / large-park-z0 /
+        iec-turbulence-curtailment-coeff）；留空 = 不写该列 = 写者默认，
+        非法值计入 errors（整次生成失败）。
     不读文件、不写盘，纯映射——单测直接喂合成 dict 即可。
     """
     summary = summary or {}
@@ -1505,6 +1512,52 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 errors.append("综合 {} 只能是 0 或 1：{!r}".format(column, raw))
             else:
                 row[column] = value
+        # P1（2026-11-28 综合详细设置波）：尾流/大风场基础参数。留空 = 不写该列 =
+        # 写者默认；非法值 fail-closed（本函数产生的 errors 会让整次生成失败）。
+        wake_large_park = _text(overrides.get("synthesis_wake_large_park_computation"))
+        if wake_large_park:
+            try:
+                wake_value = int(float(wake_large_park))
+            except ValueError:
+                wake_value = -1
+            if wake_value not in (0, 1):
+                errors.append("综合 wake-large-park-computation 只能是 0 或 1：{!r}"
+                              .format(wake_large_park))
+            else:
+                row["wake-large-park-computation"] = wake_value
+        strong_wind = _text(overrides.get("synthesis_strong_wind_threshold"))
+        if strong_wind:
+            value = _num(strong_wind)
+            if value is None or not math.isfinite(value) or value < 0:
+                errors.append("综合 strong-wind-threshold 必须是非负有限数值：{!r}"
+                              .format(strong_wind))
+            else:
+                row["strong-wind-threshold"] = value
+        rews = _text(overrides.get("synthesis_rews_rotor_segments"))
+        if rews:
+            try:
+                rews_value = int(float(rews))
+            except ValueError:
+                rews_value = 0
+            if rews_value <= 0 or float(rews) != rews_value:
+                errors.append("综合 rews-rotor-segments 必须是正整数：{!r}".format(rews))
+            else:
+                row["rews-rotor-segments"] = rews_value
+        z0 = _text(overrides.get("synthesis_large_park_z0"))
+        if z0:
+            value = _num(z0)
+            if value is None or not math.isfinite(value) or value <= 0:
+                errors.append("综合 large-park-z0 必须是正有限数值：{!r}".format(z0))
+            else:
+                row["large-park-z0"] = value
+        iec_coeff = _text(overrides.get("synthesis_iec_turbulence_curtailment_coeff"))
+        if iec_coeff:
+            value = _num(iec_coeff)
+            if value is None or not math.isfinite(value):
+                errors.append("综合 iec-turbulence-curtailment-coeff 必须是有限数值：{!r}"
+                              .format(iec_coeff))
+            else:
+                row["iec-turbulence-curtailment-coeff"] = value
         # 极风：类型/50 年/100 年回归风速对所有行有效（克隆行也接受）。
         for override_key, column in (
                 ("synthesis_extreme_wind_speed", "extreme-wind-speed"),
@@ -1649,6 +1702,20 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if drawing_type:
             mapping_seed["mapping-types"] = "{}={}".format(mapping_label, drawing_type)
         rows["synthesis"].append(mapping_seed)
+
+    # P0（2026-11-28）：本入口不生成 curtailment / large-park 板块（见 DROPPED_SHEETS）。
+    # 开关=1 时提前把“输入不完整”说清楚——预览层只提示、不阻断；写者与写后探针仍
+    # fail-closed（限功率规则由 mup_turbine_import --curtailment-json 写，大风场场区/
+    # 推力曲线由 mup_largepark_import 写）。
+    seed_row = (rows.get("synthesis") or [{}])[0]
+    if seed_row.get("compute-curtailment") is True:
+        warnings.append(
+            "综合「计算限功率」=1，但本入口不生成 curtailment 板块：请用限功率数据层/"
+            "curtailment sheet 写规则；否则写后探针会报缺规则或开关未启用。")
+    if seed_row.get("wake-large-park-computation") == 1:
+        warnings.append(
+            "综合大风场尾流=1，但本入口不生成 large-park 板块：请先用大风场数据层写入"
+            "场区参数与推力曲线（缺推力曲线时 MUP 激活会失败）；多边形文件可选。")
 
     return rows, warnings, missing, errors
 
