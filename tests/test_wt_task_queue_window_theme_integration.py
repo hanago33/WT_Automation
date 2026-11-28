@@ -116,30 +116,28 @@ class TestLauncherSimpleToolbarPhase1(unittest.TestCase):
         )
         app.btn_simple_run.pack(side=tk.LEFT)
 
-        app.btn_simple_submit_remote = tk.Button(
-            toolbar, text="提交所选板块到远程队列"
-        )
-        # 初始未 pack
-
         app.simple_remote_var.trace_add("write", app._on_simple_remote_mode_changed)
         app._on_simple_remote_mode_changed()
+
+        # 2026-11-28：「提交所选环节到远程队列」按钮已整体下线移除，
+        # 远程提交入口收敛为「执行所选环节」在远程模式下的行为（☁ 提交远程队列）。
+        self.assertFalse(hasattr(app, "btn_simple_submit_remote"))
 
         # 本地模式断言
         self.assertEqual(app.btn_simple_run.cget("text"), "▶ 执行所选环节")
         self.assertEqual(app.btn_simple_run.cget("bg"), "#059669")
-        self.assertFalse(bool(app.btn_simple_submit_remote.winfo_ismapped()))
 
         # 切换到远程模式断言
         app.simple_remote_var.set(True)
         self.assertEqual(app.btn_simple_run.cget("text"), "☁ 提交远程队列")
         self.assertEqual(app.btn_simple_run.cget("bg"), "#2563eb")
-        self.assertFalse(bool(app.btn_simple_submit_remote.winfo_ismapped()))
+        self.assertFalse(hasattr(app, "btn_simple_submit_remote"))
 
         # 再次切回本地模式
         app.simple_remote_var.set(False)
         self.assertEqual(app.btn_simple_run.cget("text"), "▶ 执行所选环节")
         self.assertEqual(app.btn_simple_run.cget("bg"), "#059669")
-        self.assertFalse(bool(app.btn_simple_submit_remote.winfo_ismapped()))
+        self.assertFalse(hasattr(app, "btn_simple_submit_remote"))
 
 
 if __name__ == "__main__":

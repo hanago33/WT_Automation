@@ -4831,14 +4831,6 @@ class LauncherApp:
         )
         self.simple_gate_db_check.pack(side=tk.LEFT, padx=(12, 0))
 
-        self.btn_simple_submit_remote = tk.Button(
-            toolbar_bottom, text="提交所选环节到远程队列",
-            command=self._submit_simple_to_remote_queue,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=16, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-            activebackground=theme["secondary_active"],
-        )
-
         self.simple_status_var = tk.StringVar(value="就绪")
         self.simple_status_label = tk.Label(
             toolbar_bottom, textvariable=self.simple_status_var, bg=theme["toolbar"],
@@ -11655,8 +11647,8 @@ class LauncherApp:
                     bg="#059669",
                     activebackground="#047857",
                 )
-        if hasattr(self, "btn_simple_submit_remote"):
-            self.btn_simple_submit_remote.pack_forget()
+        # （2026-11-28：已下线的「提交所选环节到远程队列」死按钮整体移除；
+        # 远程提交入口收敛为「执行所选环节」在远程模式下的行为。）
         # 只有用户真正切换时才改动连接目标：每次启动都强制改写会覆盖用户已配好的地址。
         if prev_mode is None:
             # 启动自愈：Simple 界面 + 上次停在远程模式却仍连本机 → 切回记住的服务器地址。
@@ -12004,7 +11996,6 @@ class LauncherApp:
                 self._simple_remote_submitting = False
             try:
                 self.btn_simple_run.config(state=tk.NORMAL)
-                self.btn_simple_submit_remote.config(state=tk.NORMAL)
                 self.btn_simple_stop.config(state=tk.DISABLED)
             except Exception:
                 pass
@@ -12017,7 +12008,6 @@ class LauncherApp:
             self._simple_remote_outcomes = {}
             self._simple_remote_total = 0
         self.btn_simple_run.config(state=tk.DISABLED)
-        self.btn_simple_submit_remote.config(state=tk.DISABLED)
         self.btn_simple_stop.config(state=tk.NORMAL)
         self._simple_set_status("正在提交 {} 个环节到远程队列".format(len(sections)), "running")
         callback = lambda ids, results: self._simple_remote_submitted(ids, results)
@@ -12387,7 +12377,6 @@ class LauncherApp:
             self._simple_remote_outcomes = {}
         self._simple_remote_stop = False
         self.btn_simple_run.config(state=tk.NORMAL)
-        self.btn_simple_submit_remote.config(state=tk.NORMAL)
         self.btn_simple_stop.config(state=tk.DISABLED)
         # 时间线收尾：远程任务结束也要落到明确状态，不能停在“执行中”
         ok_count = sum(1 for v in outcomes.values() if v.get("status") == "success")
