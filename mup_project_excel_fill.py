@@ -36,8 +36,9 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = ROOT / "samples" / "e2e_fullchain_sample.xlsx"
 
 # 本入口生成的板块（其余板块不生成行，见 DROPPED_SHEETS）。
-# 注：顺序为 Launcher 生成顺序（以链序为准，config 在 mapping 前，与 schema 字典键序不同），
-# 成员与顺序逐字保持不变，不擅自调整。
+# 注：这是历史生成顺序，与 mup_excel_build.SHEET_COLUMNS 的 schema 键序、以及
+# CHAIN 链序（element→mapping→config）都不同；成员与顺序逐字保持不变（改动会改变
+# 既有工作簿的板块顺序），未擅自调整。
 GENERATED_SHEETS = ("project", "site", "terrain", "roughness", "weather", "turbine",
                     "element", "config", "mapping", "cfd", "synthesis")
 # 模板里有、但本入口不生成行的板块：整张 sheet 删掉。
