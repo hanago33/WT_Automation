@@ -346,7 +346,7 @@ Launcher 的预检对话框）——**默认 `fail` 停链，不会静默复用�
 | `replace` | bool | | 副本库内删同名工程后重建；工程有从属行时拒绝（见下） |
 
 > **Owner 归属**：工程行（以及站点/气象/机型/地形/粗糙度）的 `OwnerId`/`CreatorId` 按
-> 操作员登录名解析（链内自动注入 `MUP_OWNER_LOGIN`，CLI 用 `--owner-login`）。多账号库里
+> 操作员登录名解析（所有资源写者 CLI 都支持 `--owner-login`，等价于 `MUP_OWNER_LOGIN`；链内自动注入）。多账号库里
 > 不再取「第一个账号」——那会让操作员在自己的 MUP 里看不到新工程。
 
 > `--replace` 的**前提是该工程没有任何 `ProjectDocuments` / `ProjectLinkItem` 从属行**

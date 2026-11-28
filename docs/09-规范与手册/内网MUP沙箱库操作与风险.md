@@ -467,8 +467,7 @@ ALTER TABLE dbo.<每张表> WITH CHECK CHECK CONSTRAINT ALL;  -- 最后校验
 SELECT COUNT(*) FROM dbo.Identities WHERE Discriminator = N'MUPUserObject';
 ```
 
-为 0 时从源库补这一行，或给写入命令显式指定 owner。**2026-11-27 起
-`mup_site_import.py` / `mup_project_import.py` 也有 `--owner-login`**；库里有多个
+为 0 时从源库补这一行，或给写入命令显式指定 owner。**所有资源写者 CLI 都支持 --owner-login，等价于 MUP_OWNER_LOGIN**；库里有多个
 MUP 账号又不给登录名时写者会 fail-closed 并列出账号（旧行为是取 `TOP 1 Id`，
 会把工程写成别人的，操作员登录 GUI 后看不到——内网实测）。
 

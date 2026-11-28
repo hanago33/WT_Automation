@@ -1310,5 +1310,27 @@ class TestTerrainOnExistingReuse(unittest.TestCase):
             self.assertIn("vault 里没有对应文件", out.message)
 
 
+class TestTerrainOwnerLogin(unittest.TestCase):
+    """测试 terrain parser 与 build_plan 透传 --owner-login 到 _pick_owner。"""
+
+    def test_terrain_parser_accepts_owner_login(self):
+        parser = t._build_parser()
+        args = parser.parse_args(["--db", "MUPLocalDb_x_verify", "--tif", "x.tif",
+                                  "--owner-login", "operator_t"])
+        self.assertEqual(args.owner_login, "operator_t")
+
+    def test_terrain_build_plan_passes_owner_login_to_pick_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "dem.tif"
+            _write_tif(p, width=4, height=4)
+            meta = t.parse_geotiff(p).data["meta_obj"]
+            spec = t.TerrainSpec(terrain_name="样例地形", owner_login="operator_t")
+            with mock.patch.object(t.mw, "_pick_owner", return_value=("owner-1", "")) as mock_pick, \
+                    mock.patch.object(t, "_same_name_conflicts", return_value=[]):
+                res = t.build_plan(spec, meta, "MUPLocalDb_x_verify")
+            self.assertTrue(res.ok, res.message)
+            mock_pick.assert_called_once_with("MUPLocalDb_x_verify", None, login="operator_t")
+
+
 if __name__ == "__main__":
     unittest.main()

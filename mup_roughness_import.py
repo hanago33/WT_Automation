@@ -1127,6 +1127,7 @@ class RegisterSpec:
     description: str = ""           # GeoData.Description（默认空串 N''）
     access_level: int = 2           # 金样=2（Private）
     owner_id: Optional[str] = None
+    owner_login: Optional[str] = None
     target_epsg: int = DEFAULT_TARGET_EPSG
 
     def validate(self) -> list[mw.ImportIssue]:
@@ -1444,7 +1445,8 @@ def probe_copy_target(db: str, src_path, title: Optional[str], backend) -> dict:
 
 
 def build_register_plan(spec: RegisterSpec, db: str,
-                        owner_id: Optional[str] = None) -> mw.ImportResult:
+                        owner_id: Optional[str] = None,
+                        login: Optional[str] = None) -> mw.ImportResult:
     """复制登记计划：逐列按 IL 证据还原 Files + GeoData 两行（不写库）。
 
     源文件在 vault 外 ⇒ apply 时复制进 vault 的 DATAFILES\\ROUGHNESS\\<文件名>。
@@ -1452,11 +1454,12 @@ def build_register_plan(spec: RegisterSpec, db: str,
     src = Path(spec.file_path)
     return _build_registration_plan(
         spec, db, rel_path=f"{ROUGHNESS_REL}\\{src.name}", source_path=src,
-        copy_file=True, owner_id=owner_id)
+        copy_file=True, owner_id=owner_id, login=login)
 
 
 def build_adopt_plan(spec: RegisterSpec, db: str, vault_root: Path,
-                     owner_id: Optional[str] = None) -> mw.ImportResult:
+                     owner_id: Optional[str] = None,
+                     login: Optional[str] = None) -> mw.ImportResult:
     """采用登记计划：文件**已经在** vault 内 → 不复制，rel 路径取当前相对路径。
 
     与 build_register_plan 的两处差异：
@@ -1484,7 +1487,7 @@ def build_adopt_plan(spec: RegisterSpec, db: str, vault_root: Path,
             f"无法确定待采用文件相对 vault 的路径（越界拒绝）: {resolved} / {root}")
     planned = _build_registration_plan(
         spec, db, rel_path=rel, source_path=resolved,
-        copy_file=False, owner_id=owner_id)
+        copy_file=False, owner_id=owner_id, login=login)
     if not planned.ok:
         return planned
     # 采用模式：MUP 自身的粗糙度解析路径只覆盖 DATAFILES\ROUGHNESS
@@ -1528,7 +1531,8 @@ def _vault_rel_path(file_path: Path, vault_root: Path) -> Optional[str]:
 
 def _build_registration_plan(spec: RegisterSpec, db: str, *,
                              rel_path: str, source_path: Path, copy_file: bool,
-                             owner_id: Optional[str] = None) -> mw.ImportResult:
+                             owner_id: Optional[str] = None,
+                             login: Optional[str] = None) -> mw.ImportResult:
     """登记计划内核（复制 / 采用共用）：逐列还原 Files + GeoData 两行。"""
     issues = spec.validate()
     if issues:
@@ -1567,7 +1571,7 @@ def _build_registration_plan(spec: RegisterSpec, db: str, *,
                                "同名/冲突拒绝（fail-closed）: " + conflicts[0].message,
                                issues=conflicts)
 
-    resolved_owner, owner_err = mw._pick_owner(db, owner_id or spec.owner_id)
+    resolved_owner, owner_err = mw._pick_owner(db, owner_id or spec.owner_id, login=login or spec.owner_login)
     if not resolved_owner:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                "无法确定 OwnerId: " + (owner_err or "unknown"))
@@ -2298,6 +2302,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target-epsg", type=int, default=DEFAULT_TARGET_EPSG,
                    help=f"登记条目的投影（默认 {DEFAULT_TARGET_EPSG}；必须与 tif GeoKeys 一致）")
     p.add_argument("--owner-id", help="登记条目的 OwnerId/CreatorId（缺省取库内 MUPUserObject）")
+    p.add_argument("--owner-login",
+                   help="多账号库按登录名解析 OwnerId/CreatorId，缺省读 MUP_OWNER_LOGIN；显式 owner_id 优先")
     p.add_argument("--vault-root",
                    help="vault 根：--register-file/挂载写入用（本地/共享目录或 "
                         "ftp://user@host:21，路线 C 直接上传并做 SIZE 校核；副本库必填且"
@@ -2379,6 +2385,7 @@ def _main_register(args: argparse.Namespace) -> int:
         description=args.description or "",
         access_level=args.access_level,
         owner_id=args.owner_id,
+        owner_login=args.owner_login,
         target_epsg=args.target_epsg,
     )
     result = run_register(
@@ -2420,6 +2427,7 @@ def _main_tif(args: argparse.Namespace) -> int:
         description=args.description or "",
         access_level=args.access_level,
         owner_id=args.owner_id,
+        owner_login=args.owner_login,
         target_epsg=args.target_epsg,
     )
     mount_spec = RoughnessSpec(
@@ -2475,6 +2483,7 @@ def _main_adopt(args: argparse.Namespace) -> int:
         description=args.description or "",
         access_level=args.access_level,
         owner_id=args.owner_id,
+        owner_login=args.owner_login,
         target_epsg=args.target_epsg,
     )
     result = run_adopt(

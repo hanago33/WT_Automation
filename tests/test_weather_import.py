@@ -1269,5 +1269,26 @@ class TestWeatherRunSqlAuthChannel(unittest.TestCase):
             self.assertTrue(w.apply_ok("MUPDB_intranet_verify"))
 
 
+class TestWeatherOwnerLogin(unittest.TestCase):
+    """测试 weather parser 与 build_plan 透传 --owner-login 到 _pick_owner。"""
+
+    def test_weather_parser_accepts_owner_login(self):
+        parser = w._build_parser()
+        args = parser.parse_args(["--db", "MUPLocalDb_x_verify", "--name", "W1", "--lat", "30.0",
+                                  "--lon", "120.0", "--owner-login", "operator_w"])
+        self.assertEqual(args.owner_login, "operator_w")
+
+    def test_weather_build_plan_passes_owner_login_to_pick_owner(self):
+        spec = w.MastSpec(name="M1", latitude=30.0, longitude=120.0, elevation=0.0,
+                          height=100.0, owner_login="operator_w")
+        files = w.SourceFiles(tim=None, ti=None, tisd=None)
+        blobs = w.MatrixBlobs(freq=b"1", percentages=b"1", turb=b"1", tisd=b"1", tim_count=1, warnings=[])
+        with unittest.mock.patch.object(w, "_query_rows", return_value=[]), \
+                unittest.mock.patch.object(w, "_pick_owner", return_value=("owner-w", "")) as mock_pick:
+            res = w.build_plan(spec, files, blobs, "MUPLocalDb_x_verify")
+        self.assertTrue(res.ok, res.message)
+        mock_pick.assert_called_once_with("MUPLocalDb_x_verify", None, login="operator_w")
+
+
 if __name__ == "__main__":
     unittest.main()

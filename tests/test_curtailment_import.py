@@ -706,5 +706,115 @@ class TestCurtailmentOnExistingSkip(unittest.TestCase):
         self.assertIn("无法安全沿用", res.message)
 
 
+class TestCurtailmentOwnerResolution(unittest.TestCase):
+    """测试多账号库下限功率规则写者的 Owner 登录名解析（--owner-login / JSON / 环境变量）。"""
+
+    def setUp(self):
+        self.two_users = [["id-a", "user_a"], ["id-b", "user_b"]]
+
+    def _mock_queries(self, identities_cb_or_rows):
+        def fake_query(db, sql):
+            sql_u = sql.upper()
+            if "WRAANALYSIS " in sql_u or "WRAANALYSIS WHERE" in sql_u or "FROM DBO.WRAANALYSIS" in sql_u:
+                return [["analysis-1"]]
+            if "WRAANALYSISELEMENTS" in sql_u:
+                return [["element-1"]]
+            if "CURTAILMENTCONSTRAINTS" in sql_u:
+                return []
+            if "IDENTITIES" in sql_u:
+                return identities_cb_or_rows(db, sql) if callable(identities_cb_or_rows) else identities_cb_or_rows
+            return []
+        return fake_query
+
+    def test_multi_account_without_login_fails_closed(self):
+        fake_query = self._mock_queries(self.two_users)
+        payload = _payload()
+        analysis, bind, rules = t.parse_curtailment_payload(payload)
+        with mock.patch.object(t, "_query_rows", side_effect=fake_query), \
+                mock.patch.object(t.mw, "_query_rows", side_effect=fake_query), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUP_OWNER_LOGIN", None)
+            res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules, bind=bind)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.DB_GUARD)
+        self.assertIn("--owner-login", res.message)
+
+    def test_explicit_owner_login_parameter_resolves_id(self):
+        def identities_cb(db, sql):
+            if "LOGIN=N'USER_A'" in sql.upper():
+                return [["id-a"]]
+            return self.two_users
+
+        fake_query = self._mock_queries(identities_cb)
+        payload = _payload()
+        analysis, bind, rules = t.parse_curtailment_payload(payload)
+        with mock.patch.object(t, "_query_rows", side_effect=fake_query), \
+                mock.patch.object(t.mw, "_query_rows", side_effect=fake_query), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUP_OWNER_LOGIN", None)
+            res = t.build_curtailment_plan("MUPLocalDb_x_verify", analysis, rules,
+                                           bind=bind, owner_login="user_a")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan_obj"].owner_id, "id-a")
+
+    def test_json_payload_owner_login_resolves_id(self):
+        def identities_cb(db, sql):
+            if "LOGIN=N'USER_B'" in sql.upper():
+                return [["id-b"]]
+            return self.two_users
+
+        fake_query = self._mock_queries(identities_cb)
+        payload = _payload()
+        payload["owner_login"] = "user_b"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(t, "_query_rows", side_effect=fake_query), \
+                mock.patch.object(t.mw, "_query_rows", side_effect=fake_query), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUP_OWNER_LOGIN", None)
+            res = t.run_curtailment(payload, "MUPLocalDb_x_verify", apply=False, out_dir=tmp)
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["owner_id"], "id-b")
+
+    def test_json_payload_hyphen_owner_login_resolves_id(self):
+        def identities_cb(db, sql):
+            if "LOGIN=N'USER_B'" in sql.upper():
+                return [["id-b"]]
+            return self.two_users
+
+        fake_query = self._mock_queries(identities_cb)
+        payload = _payload()
+        payload["owner-login"] = "user_b"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(t, "_query_rows", side_effect=fake_query), \
+                mock.patch.object(t.mw, "_query_rows", side_effect=fake_query), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUP_OWNER_LOGIN", None)
+            res = t.run_curtailment(payload, "MUPLocalDb_x_verify", apply=False, out_dir=tmp)
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["owner_id"], "id-b")
+
+    def test_env_var_owner_login_resolves_id(self):
+        def identities_cb(db, sql):
+            if "LOGIN=N'USER_A'" in sql.upper():
+                return [["id-a"]]
+            return self.two_users
+
+        fake_query = self._mock_queries(identities_cb)
+        payload = _payload()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(t, "_query_rows", side_effect=fake_query), \
+                mock.patch.object(t.mw, "_query_rows", side_effect=fake_query), \
+                mock.patch.dict(os.environ, {"MUP_OWNER_LOGIN": "user_a"}):
+            res = t.run_curtailment(payload, "MUPLocalDb_x_verify", apply=False, out_dir=tmp)
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.data["plan"]["owner_id"], "id-a")
+
+    def test_curtailment_parser_accepts_owner_login(self):
+        parser = t._build_curtailment_parser()
+        args = parser.parse_args(["--curtailment-json", "c.json", "--db", "MUPLocalDb_x_verify",
+                                  "--owner-login", "user_cli"])
+        self.assertEqual(args.owner_login, "user_cli")
+
+
 if __name__ == "__main__":
     unittest.main()

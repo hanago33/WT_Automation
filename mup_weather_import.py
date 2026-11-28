@@ -197,6 +197,7 @@ class MastSpec:
     extra_heights: list[float] = field(default_factory=list)
     access_level: int = 2
     owner_id: Optional[str] = None
+    owner_login: Optional[str] = None
     description: str = ""
 
     @property
@@ -1202,7 +1203,8 @@ def probe_existing_target(db: str, name: str) -> dict:
 
 
 def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,
-               owner_id: Optional[str] = None) -> ImportResult:
+               owner_id: Optional[str] = None,
+               login: Optional[str] = None) -> ImportResult:
     issues = spec.validate()
     if issues:
         return ImportResult(False, ImportCode.INPUT, "输入不合法", issues=issues)
@@ -1216,7 +1218,7 @@ def build_plan(spec: MastSpec, files: SourceFiles, blobs: MatrixBlobs, db: str,
     if exists:
         return ImportResult(False, ImportCode.CONFLICT, f"同名气象对象已存在: {spec.name}")
 
-    resolved_owner, owner_err = _pick_owner(db, owner_id or spec.owner_id)
+    resolved_owner, owner_err = _pick_owner(db, owner_id or spec.owner_id, login=login or spec.owner_login)
     if not resolved_owner:
         return ImportResult(False, ImportCode.DB_GUARD, "无法确定 OwnerId: " + (owner_err or "unknown"))
 
@@ -1376,7 +1378,8 @@ class MultiWritePlan:
 
 def build_plan_multi(spec: MastSpec, files_by_height: dict[float, SourceFiles],
                      blobs_by_height: dict[float, MatrixBlobs], db: str,
-                     owner_id: Optional[str] = None) -> ImportResult:
+                     owner_id: Optional[str] = None,
+                     login: Optional[str] = None) -> ImportResult:
     """多高度写入计划：1 行 Climatologies + 每高度一整套子树（G2）。
 
     单层形状与 build_plan 逐字节一致（相同列序与字面量），便于对账；区别只有
@@ -1403,7 +1406,7 @@ def build_plan_multi(spec: MastSpec, files_by_height: dict[float, SourceFiles],
     if exists:
         return ImportResult(False, ImportCode.CONFLICT, f"同名气象对象已存在: {spec.name}")
 
-    resolved_owner, owner_err = _pick_owner(db, owner_id or spec.owner_id)
+    resolved_owner, owner_err = _pick_owner(db, owner_id or spec.owner_id, login=login or spec.owner_login)
     if not resolved_owner:
         return ImportResult(False, ImportCode.DB_GUARD, "无法确定 OwnerId: " + (owner_err or "unknown"))
 
@@ -2200,7 +2203,7 @@ def _run_multi(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
         check = self_check_multi(work / "artifacts", heights, files_by_height)
 
         planned = build_plan_multi(spec, files_by_height, blobs_by_height, db,
-                                   owner_id=spec.owner_id)
+                                   owner_id=spec.owner_id, login=spec.owner_login)
         if not planned.ok:
             return planned
         plan = planned.data["plan_obj"]
@@ -2365,7 +2368,7 @@ def run(spec: MastSpec, files: SourceFiles, db: str, apply: bool,
     )
     check = self_check(work / "artifacts", files)
 
-    planned = build_plan(spec, files, blobs, db, owner_id=spec.owner_id)
+    planned = build_plan(spec, files, blobs, db, owner_id=spec.owner_id, login=spec.owner_login)
     if not planned.ok:
         return planned
     plan = planned.data["plan_obj"]
@@ -2478,6 +2481,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--elev", type=float, default=0.0)
     p.add_argument("--access-level", default="private", choices=sorted(ACCESS_LEVELS))
     p.add_argument("--owner-id")
+    p.add_argument("--owner-login",
+                   help="多账号库按登录名解析 OwnerId/CreatorId，缺省读 MUP_OWNER_LOGIN；显式 owner_id 优先")
     p.add_argument("--db", required=True, help="目标数据库名（默认拒绝 MUPLocalDb）")
     p.add_argument("--apply", action="store_true", help="真正写库（默认 dry-run）")
     p.add_argument("--danger-write-prod", action="store_true", help="允许写生产库（MUPLocalDb/MUPDB，需人工授权）")
@@ -2513,6 +2518,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         name=args.name, latitude=args.lat, longitude=args.lon, elevation=args.elev,
         height=heights[0], extra_heights=heights[1:],
         access_level=ACCESS_LEVELS[args.access_level], owner_id=args.owner_id,
+        owner_login=args.owner_login,
     )
     files = SourceFiles(
         tim=Path(args.tim) if args.tim else None,

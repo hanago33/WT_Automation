@@ -1378,6 +1378,7 @@ class TerrainSpec:
     terrain_name: str                # GeoData.Title（--terrain-name，默认取 tif 主名）
     access_level: int = 2            # 金样=2（Private）
     owner_id: Optional[str] = None
+    owner_login: Optional[str] = None
     description: Optional[str] = None
     # 2026-11-16 用户第 3 条需求（多层叠加）· 厂商口径（美迪 MUP 公众号问答 05 期问题 2、
     # 07 期第 40 行）：实测地形与在线地形（NASADEM/SRTM）**同时挂载**，实测在上、在线在下，
@@ -2119,7 +2120,8 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
                case_selector: Optional[str] = None,
                vault_rel_path: Optional[str] = None,
                adopt: bool = False,
-               on_existing: str = "fail") -> mw.ImportResult:
+               on_existing: str = "fail",
+               login: Optional[str] = None) -> mw.ImportResult:
     """落库计划（Files + GeoData 两行，可选站点挂载三行）。
 
     vault_rel_path / adopt 是收养模式（--adopt-vault-file）的入口参数：
@@ -2212,7 +2214,7 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
                 "vault 字节与登记）或清理旧记录后重跑".format(
                     existing.get("reason") or "无法确认既有文件与本次源文件一致"))
 
-    resolved_owner, owner_err = mw._pick_owner(db, owner_id or spec.owner_id)
+    resolved_owner, owner_err = mw._pick_owner(db, owner_id or spec.owner_id, login=login or spec.owner_login)
     if not resolved_owner:
         return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
                                "无法确定 OwnerId: " + (owner_err or "unknown"))
@@ -3447,7 +3449,8 @@ def run(spec: TerrainSpec, tif_path: Path, db: str, apply: bool = False,
         footprint_override=footprint_override, site=site, wkt_file=wkt_file,
         allow_projection_overwrite=allow_projection_overwrite,
         mount_site=mount_site, case_selector=case_selector,
-        vault_rel_path=adopt_rel, adopt=adopt, on_existing=on_existing)
+        vault_rel_path=adopt_rel, adopt=adopt, on_existing=on_existing,
+        login=spec.owner_login)
     if not planned.ok:
         return planned
     plan: WritePlan = planned.data["plan_obj"]
@@ -3606,6 +3609,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="0=Public / 1=Group / 2=Private（金样=2）")
     p.add_argument("--description", help="GeoData.Description（未提供时写空串 N''，与 GUI 金样同构）")
     p.add_argument("--owner-id")
+    p.add_argument("--owner-login",
+                   help="多账号库按登录名解析 OwnerId/CreatorId，缺省读 MUP_OWNER_LOGIN；显式 owner_id 优先")
     p.add_argument("--footprint-json",
                    help="四角 GeoJSON 文件或字面量（内置投影表覆盖不到的 EPSG 用）")
     p.add_argument("--site", help="站点挂载扩展：既有站点 Name 或 Id（接口预留）")
@@ -3756,6 +3761,7 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
         adopt_spec = TerrainSpec(
             terrain_name=(args.terrain_name or adopt_path.stem).strip(),
             access_level=args.access_level, owner_id=args.owner_id,
+            owner_login=args.owner_login,
             description=args.description,
             file_order_index=args.file_order_index,
             stack=bool(args.stack),
@@ -3774,6 +3780,7 @@ def dispatch(args: argparse.Namespace) -> mw.ImportResult:
     spec = TerrainSpec(
         terrain_name=(args.terrain_name or tif_path.stem).strip(),
         access_level=args.access_level, owner_id=args.owner_id,
+        owner_login=args.owner_login,
         description=args.description,
         file_order_index=args.file_order_index,
         stack=bool(args.stack),

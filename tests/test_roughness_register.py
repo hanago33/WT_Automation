@@ -789,6 +789,32 @@ class TestTifCli(RegisterTestBase):
         # dry-run 不复制 vault 文件
         self.assertFalse((self.vault / r.ROUGHNESS_REL / self.tif.name).exists())
 
+    def test_all_modes_accept_owner_login(self):
+        """多账号库：每个模式都必须接受 --owner-login（等价 MUP_OWNER_LOGIN）。"""
+        parser = r._build_parser()
+        for mode_args in (["--source", "rough:WC10_2020", "--site", "DEMO"],
+                          ["--geodata", "G1", "--site", "DEMO"],
+                          ["--register-file", str(self.tif)],
+                          ["--adopt-vault-file", str(self.tif)],
+                          ["--tif", str(self.tif), "--site", "DEMO"]):
+            args = parser.parse_args(mode_args + ["--db", VERIFY_DB,
+                                                  "--owner-login", "operator_r"])
+            self.assertEqual(args.owner_login, "operator_r", mode_args)
+
+    def test_cli_tif_owner_login_reaches_pick_owner(self):
+        out = self.tmp / "tif_owner_out"
+        with mock.patch.object(mw, "_query_rows", side_effect=fake_db(EMPTY_ROWS)), \
+                mock.patch.object(mw, "_pick_owner", return_value=(OWNER, "")) as pick:
+            code = r.main(["--tif", str(self.tif), "--site", "DEMO",
+                           "--vault-root", str(self.vault), "--db", VERIFY_DB,
+                           "--owner-login", "operator_r",
+                           "--out-dir", str(out), "--json"])
+        self.assertEqual(code, 0)
+        self.assertTrue(any(
+            call.kwargs.get("login") == "operator_r" for call in pick.call_args_list),
+            pick.call_args_list)
+        self.assertFalse((self.vault / r.ROUGHNESS_REL / self.tif.name).exists())
+
     def test_all_modes_accept_file_journal_flag(self):
         """编排器给 roughness 每一行都追加 --file-journal ⇒ 所有模式都必须接受。"""
         parser = r._build_parser()
