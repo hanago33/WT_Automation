@@ -78,7 +78,10 @@ def _ok_result():
 # 测试自证它真的会变红。element 板块并列挂元素与绘图两个按钮（绘图属元素类别但走独立
 # 接口），所以那一个 key 对应两条 command。
 BUTTON_COMMANDS = (
-    ("element", ["_simple_element_data_layer", "_simple_mapping_data_layer"]),
+    # 2026-11-28：元素卡补第三个入口 _simple_config_data_layer（链上 config 步，
+    # mup_element_import --config-name 分支），接在绘图之后。
+    ("element", ["_simple_element_data_layer", "_simple_mapping_data_layer",
+                 "_simple_config_data_layer"]),
     ("cfd", ["_simple_cfd_data_layer"]),
     ("comprehensive", ["_simple_comprehensive_data_layer"]),
     ("weather", ["_simple_weather_data_layer"]),

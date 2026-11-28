@@ -4293,6 +4293,11 @@ class LauncherApp:
         "terrain": "terrain", "roughness": "terrain",
         "weather": "weather", "turbine": "turbine",
         "element": "element", "mapping": "element",
+        # 2026-11-28：补 config（元素配置）。此前漏映射——链上 config 步失败后
+        # 「到分步执行修复」取不到卡片键，只切页不定位（_simple_focus_section(None)
+        # 直接 return）。元素配置的数据层写者是 mup_element_import 的
+        # --config-name 分支，归属元素环节卡。
+        "config": "element",
         "cfd": "cfd",
         # 链内发送步失败时「到分步执行修复」落到对应环节页（该页原本就是发送入口）。
         "send-cfd": "cfd", "send-synthesis": "comprehensive",
@@ -4300,6 +4305,58 @@ class LauncherApp:
         "large-park": "comprehensive",
         "export-result": "export_result",
     }
+
+    # 分步卡片 ↔ 链步骤（2026-11-28 方案 B）：每张卡静态列出它覆盖的链步骤
+    # （含发送步），chips 展示口径见 _card_chain_step_labels。只做静态对映，
+    # 不做库面探针——环节状态仍由各卡徽标与全链报告承载。
+    CARD_CHAIN_STEPS = {
+        "terrain": ("terrain", "roughness"),
+        "project": ("project", "site"),
+        "weather": ("weather",),
+        "turbine": ("turbine",),
+        "element": ("element", "mapping", "config"),
+        "cfd": ("cfd", "send-cfd"),
+        "comprehensive": ("synthesis", "curtailment", "large-park", "send-synthesis"),
+        "export_result": ("export-result",),
+    }
+
+    @classmethod
+    def _card_chain_step_labels(cls, card_key):
+        """卡片键 → 该卡覆盖的链步骤显示名元组。
+
+        词表与全链进度行同一来源（WIZARD_STAGE_LABELS / EXTRA_STAGE_LABELS），
+        保证「分步页看到的步骤名」和「全链构建报告里的步骤名」逐字一致；
+        未知步骤键跳过（不编造名字）。
+        """
+        names = []
+        for step in cls.CARD_CHAIN_STEPS.get(card_key, ()):
+            label = cls.WIZARD_STAGE_LABELS.get(step) or cls.EXTRA_STAGE_LABELS.get(step)
+            if label:
+                names.append(label)
+        return tuple(names)
+
+    def _build_card_chain_chips(self, parent, card_key):
+        """在卡片标题下方构建「链步骤」chips 行（静态对映，无探针/无 SQL）。
+
+        目的：把「一张分步卡合并了哪些链步骤」（如 ⑦卡 = 综合分析/限功率/大风场/
+        发送综合）亮在卡面上，用户从全链失败跳转时能对上词。返回该行 Frame。
+        """
+        labels = self._card_chain_step_labels(card_key)
+        chip_row = tk.Frame(parent, bg=self.theme["card"])
+        if not labels:
+            return chip_row
+        tk.Label(
+            chip_row, text="链步骤:", font=("Microsoft YaHei UI", 8),
+            bg=self.theme["card"], fg=self.theme["muted"],
+        ).pack(side=tk.LEFT)
+        for name in labels:
+            tk.Label(
+                chip_row, text=name, font=("Microsoft YaHei UI", 8),
+                bg=self.theme.get("primary_soft", "#e0f2fe"),
+                fg=self.theme.get("primary_text", "#0c4a6e"),
+                padx=6, pady=1,
+            ).pack(side=tk.LEFT, padx=(4, 0))
+        return chip_row
 
     def _simple_focus_section(self, section_key):
         """把分步执行页滚动到指定环节并短暂高亮，用于从全链构建失败处继续。"""
@@ -4647,68 +4704,47 @@ class LauncherApp:
         )
         self.btn_simple_clear_workdir.pack(side=tk.LEFT, padx=(0, 4))
 
-        # 全链构建（高级参数）：与顶部「全链构建」同一执行体，这里保留完整参数面，
-        # 供专家核对模板/工作簿/产物目录；常规整站构建走顶部入口即可。
-        self.btn_simple_excel_chain = tk.Button(
-            toolbar_top, text="⚡ 全链构建（高级参数）…", command=self._simple_excel_chain,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_simple_excel_chain.pack(side=tk.LEFT, padx=(0, 4))
         self._simple_update_work_dir_label()
 
 
-        # 远程协同与扩展工具（右对齐）
-        self.btn_simple_flow_graph = tk.Button(
-            toolbar_top, text="🗺 流程图", command=self._open_flow_graph,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+        # 远程协同与扩展工具（右对齐，2026-11-28 收纳）
+        # 低频/管理面入口收进「⚙ 更多 ▾」菜单，第一行只留项目上下文（左）与
+        # 连接状态（右：模式按钮 + 当前配置标签）。安全/状态相关（本机/远程切换、
+        # 当前连接显示）常驻；菜单项命令逐一映射到原 handler（见 _simple_more_menu_specs）。
+        self._simple_more_menu_specs = [
+            ("⚡ 全链构建（高级参数）…", self._simple_excel_chain),
+            ("🔗 提交链路", self._submit_chain_to_remote_queue),
+            None,  # 分隔线：链路类 / 队列与工具类
+            ("📊 任务与监控", self.open_task_queue),
+            ("🧰 独立工具", self.open_independent_tools),
+            None,
+            ("🔌 连接配置（MUP 库/Vault/HPC）", self.open_mup_profile_dialog),
+            ("⚡ 测试连接（远程任务队列）", self._simple_test_connection),
+            None,
+            ("🗺 流程图", self._open_flow_graph),
+        ]
+        self.btn_simple_more = tk.Menubutton(
+            toolbar_top, text="⚙ 更多 ▾", relief=tk.FLAT,
+            bg=theme["secondary"], fg=theme["text"],
             padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
             activebackground=theme["secondary_active"],
         )
-        self.btn_simple_flow_graph.pack(side=tk.RIGHT, padx=(4, 0))
-
-        self.btn_simple_submit_chain = tk.Button(
-            toolbar_top, text="🔗 提交链路", command=self._submit_chain_to_remote_queue,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["secondary_active"],
+        more_menu = tk.Menu(
+            self.btn_simple_more, tearoff=0,
+            bg=theme.get("card", "#ffffff"), fg=theme["text"],
+            activebackground=theme.get("secondary_active", "#e2e8f0"),
+            activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
         )
-        self.btn_simple_submit_chain.pack(side=tk.RIGHT, padx=(4, 0))
+        for item in self._simple_more_menu_specs:
+            if item is None:
+                more_menu.add_separator()
+            else:
+                text, command = item
+                more_menu.add_command(label=text, command=command)
+        self.btn_simple_more.config(menu=more_menu)
+        self._simple_more_menu = more_menu
+        self.btn_simple_more.pack(side=tk.RIGHT, padx=(4, 0))
 
-        self.btn_simple_test_conn = tk.Button(
-            toolbar_top, text="⚡ 测试连接", command=self._simple_test_connection,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_simple_test_conn.pack(side=tk.RIGHT, padx=(4, 0))
-
-        self.btn_task_monitor = tk.Button(
-            toolbar_top, text="📊 任务与监控", command=self.open_task_queue,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_task_monitor.pack(side=tk.RIGHT, padx=(4, 0))
-
-        self.btn_independent_tools = tk.Button(
-            toolbar_top, text="🧰 独立工具", command=self.open_independent_tools,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_independent_tools.pack(side=tk.RIGHT, padx=(4, 0))
-
-        # MUP 连接配置：数据库 / Vault / HPC 一处切换。
-        # 与右边“测试连接”（测远程任务队列）区分开，这里管的是 MUP 自己那套连接。
-        self.btn_mup_profile = tk.Button(
-            toolbar_top, text="🔌 连接配置", command=self.open_mup_profile_dialog,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_mup_profile.pack(side=tk.RIGHT, padx=(4, 0))
         if not hasattr(self, "mup_profile_var"):
             self.mup_profile_var = tk.StringVar(value="")
         self.mup_profile_label = tk.Label(
@@ -4756,7 +4792,7 @@ class LauncherApp:
             bg=theme["toolbar"], fg=theme["text"],
         ).pack(side=tk.LEFT, padx=(0, 6))
         tk.Label(
-            toolbar_bottom, text="按环节执行 GUI 流程；⚡ 单步写入仅用于修复",
+            toolbar_bottom, text="按卡片顺序执行所勾选环节；⚡ 单步写入仅用于修复",
             font=("Microsoft YaHei UI", 8), bg=theme["toolbar"], fg=theme["muted"],
         ).pack(side=tk.LEFT, padx=(0, 10))
 
@@ -4806,14 +4842,6 @@ class LauncherApp:
             cursor="hand2",
         )
         self.simple_gate_db_check.pack(side=tk.LEFT, padx=(12, 0))
-
-        self.btn_simple_submit_remote = tk.Button(
-            toolbar_bottom, text="提交所选环节到远程队列",
-            command=self._submit_simple_to_remote_queue,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=16, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-            activebackground=theme["secondary_active"],
-        )
 
         self.simple_status_var = tk.StringVar(value="就绪")
         self.simple_status_label = tk.Label(
@@ -4897,6 +4925,8 @@ class LauncherApp:
 
         # ── 环节卡片 ──
         self.simple_section_vars = {}
+        # 每卡「流程 ▾」菜单项 → handler 映射（键 = 环节键，值 = [(文案, callable)]）
+        self._simple_flow_menu_specs = {}
         section_widgets = {}
         self._simple_cards = []
 
@@ -4970,6 +5000,9 @@ class LauncherApp:
             title_sep = tk.Frame(card, height=1, bg=theme["border"])
             title_sep.pack(fill=tk.X, pady=(8, 0))
 
+            # 链步骤 chips：本卡覆盖的链步骤名，与全链进度行同词表（方案 B 静态对映）。
+            self._build_card_chain_chips(card, key).pack(fill=tk.X, pady=(4, 0))
+
             # 悬停聚焦反馈：鼠标滑入时边界高亮为科技蓝
             def _bind_card_hover(wgt, c=card):
                 def _on_enter(_e):
@@ -5015,13 +5048,9 @@ class LauncherApp:
             )
             dir_label.pack(fill=tk.X, anchor="w", pady=(2, 0))
 
-            # 操作行 1：核心高频动作
+            # 操作行 1：核心高频动作（流程文件动作见下方「流程 ▾」菜单）
             btn_row = tk.Frame(card, bg=theme["card"])
             btn_row.pack(fill=tk.X, anchor="w", pady=(10, 0))
-
-            # 操作行 2：辅助配置动作
-            btn_row2 = tk.Frame(card, bg=theme["card"])
-            btn_row2.pack(fill=tk.X, anchor="w", pady=(6, 0))
 
             def _make_import_flow(k=key):
                 return lambda: self._simple_import_flow(k)
@@ -5041,31 +5070,45 @@ class LauncherApp:
             def _make_run_one(k=key):
                 return lambda: self._simple_run_one(k)
 
+            # 操作行 2：流程文件动作收进「流程 ▾」菜单（2026-11-28 归纳）。
+            # 卡片常驻按钮只留「▶ 执行此环节」；编辑/导入/导出/清空经菜单映射到
+            # 原 handler（specs 存进 _simple_flow_menu_specs 供测试与复核）。
+            # 「清空」是破坏性动作：菜单内保留 _simple_clear_flow 的二次确认。
+            flow_menu_specs = [
+                ("✎ 编辑流程", _make_edit()),
+                ("导入流程", _make_import_flow()),
+                ("导入Excel", _make_import_excel()),
+                ("导出", _make_export()),
+                None,
+                ("清空", _make_clear()),
+            ]
+
             wt_theme.create_flat_button(
                 btn_row, text="▶ 执行此环节", command=_make_run_one(),
                 tone="success", font=("Microsoft YaHei UI", 9, "bold"), padx=16, pady=4
             ).pack(side=tk.LEFT, padx=(0, 6))
-            wt_theme.create_flat_button(
-                btn_row, text="✎ 编辑流程", command=_make_edit(),
-                tone="secondary", font=("Microsoft YaHei UI", 9), padx=12, pady=4
-            ).pack(side=tk.LEFT, padx=2)
-            wt_theme.create_flat_button(
-                btn_row, text="清空", command=_make_clear(),
-                tone="subtle", font=("Microsoft YaHei UI", 8), padx=8, pady=4
-            ).pack(side=tk.RIGHT)
 
-            wt_theme.create_flat_button(
-                btn_row2, text="导入流程", command=_make_import_flow(),
-                tone="subtle", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-            ).pack(side=tk.LEFT, padx=(0, 4))
-            wt_theme.create_flat_button(
-                btn_row2, text="导入Excel", command=_make_import_excel(),
-                tone="subtle", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-            ).pack(side=tk.LEFT, padx=3)
-            wt_theme.create_flat_button(
-                btn_row2, text="导出", command=_make_export(),
-                tone="subtle", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-            ).pack(side=tk.LEFT, padx=3)
+            flow_btn = tk.Menubutton(
+                btn_row, text="流程 ▾", relief=tk.FLAT,
+                bg=theme["secondary"], fg=theme["text"],
+                padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
+                activebackground=theme["secondary_active"],
+            )
+            flow_menu = tk.Menu(
+                flow_btn, tearoff=0,
+                bg=theme.get("card", "#ffffff"), fg=theme["text"],
+                activebackground=theme.get("secondary_active", "#e2e8f0"),
+                activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
+            )
+            for item in flow_menu_specs:
+                if item is None:
+                    flow_menu.add_separator()
+                else:
+                    text, command = item
+                    flow_menu.add_command(label=text, command=command)
+            flow_btn.config(menu=flow_menu)
+            flow_btn.pack(side=tk.LEFT)
+            self._simple_flow_menu_specs[key] = flow_menu_specs
 
             # ── 操作区 3：单步数据层入口（默认折叠） ──
             # 这一页的主路径是 GUI 流程；⚡ 数据层是“修某一步”的高级工具。
@@ -5182,6 +5225,17 @@ class LauncherApp:
                 btn_map.pack(side=tk.LEFT)
                 dl_buttons.append(btn_map)
                 self._wrap_datalayer_button(key, btn_map, "_simple_mapping_data_layer")
+
+                # 2026-11-28：元素配置（链上 config 步）此前在分步页没有任何数据层
+                # 入口；写者是 mup_element_import 的 --config-name 分支（与写元素
+                # 互斥），按显式元素清单建 Configurations + Configuration_Element。
+                btn_cfg = wt_theme.create_flat_button(
+                    dl_actions, text="⚡ 元素配置数据层写入", command=self._simple_config_data_layer,
+                    tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
+                )
+                btn_cfg.pack(side=tk.LEFT)
+                dl_buttons.append(btn_cfg)
+                self._wrap_datalayer_button(key, btn_cfg, "_simple_config_data_layer")
             if key == "cfd":
                 # 数据层录入：只建 CFD 计算对象与参数快照，绝不触发求解器/HPC。
                 btn = wt_theme.create_flat_button(
@@ -9811,6 +9865,7 @@ class LauncherApp:
                     "_cfd_import_running", "_synthesis_import_running", "_offline_export_running",
                     "_roughness_import_running", "_project_import_running",
                     "_curtailment_import_running", "_largepark_import_running",
+                    "_config_import_running",
                 )
                 if not any(bool(getattr(self, flag, False)) for flag in running_flags):
                     self._set_datalayer_status(section_key, "未运行", "muted")
@@ -11683,8 +11738,8 @@ class LauncherApp:
                     bg="#059669",
                     activebackground="#047857",
                 )
-        if hasattr(self, "btn_simple_submit_remote"):
-            self.btn_simple_submit_remote.pack_forget()
+        # （2026-11-28：已下线的「提交所选环节到远程队列」死按钮整体移除；
+        # 远程提交入口收敛为「执行所选环节」在远程模式下的行为。）
         # 只有用户真正切换时才改动连接目标：每次启动都强制改写会覆盖用户已配好的地址。
         if prev_mode is None:
             # 启动自愈：Simple 界面 + 上次停在远程模式却仍连本机 → 切回记住的服务器地址。
@@ -11836,7 +11891,12 @@ class LauncherApp:
                 pass
 
     def _run_simple_mode(self):
-        """运行 Simple 模式中勾选的环节（顺序执行，线程安全）。"""
+        """运行 Simple 模式中勾选的环节（按卡片顺序执行所勾选的环节子集，线程安全）。
+
+        执行序 = SIMPLE_SECTIONS 列表序，勾选只决定哪些环节进入队列，不改变相对
+        顺序（先勾谁不会先跑谁）；调整顺序要调整卡片列表位置（见 SIMPLE_SECTIONS
+        上方注释）。
+        """
         selected = []
         missing = []
         for sec in self.SIMPLE_SECTIONS:
@@ -12032,7 +12092,6 @@ class LauncherApp:
                 self._simple_remote_submitting = False
             try:
                 self.btn_simple_run.config(state=tk.NORMAL)
-                self.btn_simple_submit_remote.config(state=tk.NORMAL)
                 self.btn_simple_stop.config(state=tk.DISABLED)
             except Exception:
                 pass
@@ -12045,7 +12104,6 @@ class LauncherApp:
             self._simple_remote_outcomes = {}
             self._simple_remote_total = 0
         self.btn_simple_run.config(state=tk.DISABLED)
-        self.btn_simple_submit_remote.config(state=tk.DISABLED)
         self.btn_simple_stop.config(state=tk.NORMAL)
         self._simple_set_status("正在提交 {} 个环节到远程队列".format(len(sections)), "running")
         callback = lambda ids, results: self._simple_remote_submitted(ids, results)
@@ -12415,7 +12473,6 @@ class LauncherApp:
             self._simple_remote_outcomes = {}
         self._simple_remote_stop = False
         self.btn_simple_run.config(state=tk.NORMAL)
-        self.btn_simple_submit_remote.config(state=tk.NORMAL)
         self.btn_simple_stop.config(state=tk.DISABLED)
         # 时间线收尾：远程任务结束也要落到明确状态，不能停在“执行中”
         ok_count = sum(1 for v in outcomes.values() if v.get("status") == "success")
@@ -14079,6 +14136,21 @@ class LauncherApp:
     MAPPING_DEFAULT_HEIGHT = 125.0
     MAPPING_DEFAULT_STEP = 100.0
 
+    # CFD 热稳定度类别号 → 中文标签（保存时映射回写者认识的数值）。
+    # 与专家模式高级参数表单（_wizard_open_advanced_settings）里 cfdStability 的
+    # 标签表保持一致——向导页本轮（2026-11-28）冻结未改，故此处保留一份拷贝；
+    # 两处语义同源（mup_cfd_import 的类别号：-1=全部层，2=中性…），改动需同步。
+    CFD_STABILITY_CHOICES = (
+        ("-1", "全部层（-1）"),
+        ("0", "不稳定（0）"),
+        ("2", "中性（2）"),
+        ("4", "近稳定（4）"),
+        ("6", "稳定（6）"),
+        ("7", "强稳定第 1 层（7）"),
+        ("8", "强稳定第 2 层（8）"),
+        ("9", "强稳定第 3 层（9）"),
+    )
+
     _ELEMENT_KIND_LABEL = {"mast": "测风点", "turbine": "风机", "result": "结果点"}
 
     def _datalayer_dlg(self, kind, label, message, **kwargs):
@@ -14543,11 +14615,18 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             tables[-1].strip() if tables else "?")
 
     def _datalayer_ask_copy_db(self, label, initialvalue):
-        """副本库名输入 + 白名单守卫 + 存在性检查。取消/被拒/建库失败都返回 ""。"""
-        db = simpledialog.askstring(
-            label,
-            "目标数据库（只允许副本库 *_verify/_test/_sandbox；不存在会提示创建）：",
-            initialvalue=initialvalue, parent=getattr(self, "root", None))
+        """副本库名选择（下拉模态）+ 白名单守卫 + 存在性检查。取消/被拒/建库失败都返回 ""。
+
+        2026-11-28 改版：simpledialog.askstring 手输 → 自定义模态（候选来自
+        _target_db_rows 过滤出的副本库）。四个分支的语义：
+          · SQL 枚举失败 / 候选为空 → 降级为手输 Entry（不 fail-closed：枚举失败 ≠
+            写库失败，随后 _copy_db_prepare 仍做存在性/身份行检查与建库引导）；
+          · 取消（关闭/Esc/取消按钮）→ 返回 ""；
+          · 白名单拒绝（非 *_verify/_test/_sandbox）→ 弹错返回 ""（文案与旧版一致）；
+          · 建库失败（_copy_db_prepare / 新建副本库内部）→ 返回 ""。
+        成功 → 返回 strip 后的库名。12 个数据层入口共用本函数，调用方零改动。
+        """
+        db = self._datalayer_copy_db_dialog(label, initialvalue)
         if not db:
             return ""
         db = db.strip()
@@ -14560,6 +14639,303 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if not self._copy_db_prepare(label, db):
             return ""
         return db
+
+    @classmethod
+    def _datalayer_copy_db_candidates(cls, rows):
+        """_target_db_rows → 只含副本库（*_verify/_test/_sandbox）的名字列表。
+
+        主库与其它用户库不进候选值集（readonly Combobox 无法灰显单项，
+        「不列 + 文案说明」比摆一个灰项更诚实）；顺序保持 _target_db_rows 的
+        主库置顶/名称序，只做过滤不重排。
+        """
+        out = []
+        for row in rows or []:
+            try:
+                name = str((row or {}).get("name") or "").strip()
+            except AttributeError:
+                name = str(row or "").strip()
+            if name and name.lower().endswith(cls.COPY_DB_SUFFIXES):
+                out.append(name)
+        return out
+
+    def _datalayer_copy_db_dialog(self, label, initialvalue):
+        """模态阻塞版副本库选择对话框。返回所选库名或 ""（取消）。
+
+        模态只在「真实 Tk root + theme」齐备时启用；方法级测试替身（MagicMock
+        root / 无 theme 的裸 app）与无 Tk 调用一律走旧 askstring 路径——提示语
+        保持逐字一致，守卫与路由不变，生产环境两者恒齐备。
+        """
+        root = getattr(self, "root", None)
+        if not isinstance(root, tk.Misc) or not getattr(self, "theme", None):
+            value = simpledialog.askstring(
+                label,
+                "目标数据库（只允许副本库 *_verify/_test/_sandbox；不存在会提示创建）：",
+                initialvalue=initialvalue)
+            return str(value or "").strip()
+        dialog, state = self._datalayer_build_copy_db_dialog(label, initialvalue)
+        root.wait_window(dialog)
+        return str(state.get("result") or "")
+
+    def _datalayer_build_copy_db_dialog(self, label, initialvalue, rows_provider=None):
+        """构建副本库选择模态，返回 (dialog, state)。候选经后台线程加载（不阻塞弹窗）。
+
+        state 键：result（最终选择）、combo、entry、hint、candidates、generation、alive。
+        测试可直接调 _apply_copy_db_candidates / _finish_copy_db_dialog 驱动，
+        不必跑 wait_window。
+        """
+        theme = self.theme
+        root = self.root
+        dialog = tk.Toplevel(root)
+        dialog.title(label)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 680, 300)
+
+        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text="选择目标副本库", font=("Microsoft YaHei UI", 13, "bold"),
+            bg=theme["bg"], fg=theme["text"], anchor="w",
+        ).pack(fill=tk.X)
+        prod_db = self._prod_db_name()
+        tk.Label(
+            body,
+            text=("只允许副本库（*_verify/_test/_sandbox）；不存在的库名会提示创建。\n"
+                  "生产库 {} 只读，不会出现在候选里，总控台也没有生产放行开关。".format(prod_db)),
+            font=("Microsoft YaHei UI", 9), bg=theme["bg"],
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=620,
+        ).pack(fill=tk.X, pady=(6, 10))
+
+        state = {
+            "result": "", "candidates": [], "generation": 0, "alive": True,
+            "initial": str(initialvalue or "").strip(),
+        }
+
+        def _close():
+            state["alive"] = False
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        def _regrab():
+            # 嵌套对话框（askstring/messagebox）会接管 grab；它们关闭后不会自动还给
+            # 本模态，需显式补回，否则「取消新建」后主界面会变成可点击的假模态。
+            try:
+                dialog.grab_set()
+            except Exception:
+                pass
+
+        state["regrab"] = _regrab
+
+        row = tk.Frame(body, bg=theme["bg"])
+        row.pack(fill=tk.X)
+        tk.Label(row, text="副本库:", bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        combo = ttk.Combobox(row, state="readonly", width=36,
+                             font=("Microsoft YaHei UI", 9))
+        combo.pack(side=tk.LEFT, padx=(6, 6))
+        entry = tk.Entry(row, width=28, font=("Microsoft YaHei UI", 9),
+                         relief=tk.FLAT, highlightthickness=1,
+                         highlightbackground=theme["border"],
+                         highlightcolor=theme.get("primary", "#2563eb"))
+        entry.pack(side=tk.LEFT, padx=(0, 6))
+        state["combo"] = combo
+        state["entry"] = entry
+
+        action_row = tk.Frame(body, bg=theme["bg"])
+        action_row.pack(fill=tk.X, pady=(8, 0))
+
+        hint = tk.Label(
+            body, text="候选加载中…", bg=theme["bg"], fg=theme["muted"],
+            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=620,
+        )
+        hint.pack(fill=tk.X, pady=(6, 0))
+        state["hint"] = hint
+
+        if state["initial"]:
+            entry.insert(0, state["initial"])
+
+        def _use_combo(_event=None):
+            # 用户明确从下拉挑了库：手输框让位（清空+禁用），避免两处值打架。
+            if combo.get().strip():
+                entry.delete(0, tk.END)
+                entry.config(state=tk.DISABLED)
+
+        combo.bind("<<ComboboxSelected>>", _use_combo)
+
+        def _refresh():
+            state["generation"] += 1
+            gen = state["generation"]
+            try:
+                hint.config(text="候选加载中…")
+            except Exception:
+                pass
+            provider = rows_provider or self._target_db_rows
+
+            def _work():
+                try:
+                    rows = list(provider() or [])
+                except Exception:  # noqa: BLE001 —— 枚举失败走空候选降级
+                    rows = []
+                self._post_ui(
+                    lambda: self._apply_copy_db_candidates(state, gen, rows))
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        wt_theme.create_flat_button(
+            action_row, text="↻ 刷新候选", command=_refresh,
+            tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=4,
+        ).pack(side=tk.LEFT)
+
+        def _create_copy_db():
+            try:
+                # 默认名优先沿用调用方的用途库名（如 MUPLocalDb_weather_verify），
+                # 而不是无用途的 MUPLocalDb_verify——否则建出来的库丢了业务归属。
+                default = str(state.get("initial") or "").strip()
+                if not default.lower().endswith(self.COPY_DB_SUFFIXES):
+                    default = self._copy_db_default_name()
+                name = simpledialog.askstring(
+                    label, "新建副本库名（必须以 _verify/_test/_sandbox 结尾）：",
+                    initialvalue=default or "", parent=dialog)
+                if not name:
+                    return
+                name = name.strip()
+                if not name.lower().endswith(self.COPY_DB_SUFFIXES):
+                    self._datalayer_dlg(
+                        "showerror", label,
+                        "拒绝建库：{} 不是副本库名（必须以 _verify/_test/_sandbox 结尾）。".format(name))
+                    return
+                if self._copy_db_create(label, name, "data"):
+                    # 建成即选中（wrapper 随后仍会走 _copy_db_prepare 的存在性/身份行检查）。
+                    state["result"] = name
+                    _close()
+            finally:
+                if state.get("alive"):
+                    _regrab()
+
+        wt_theme.create_flat_button(
+            action_row, text="＋ 新建副本库…", command=_create_copy_db,
+            tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=4,
+        ).pack(side=tk.LEFT)
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM)
+
+        tk.Button(
+            buttons, text="取消", command=_close,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=16, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            buttons, text="继续",
+            command=lambda: self._finish_copy_db_dialog(state, label) and _close(),
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme.get("success_hover", "#059669"),
+        ).pack(side=tk.RIGHT)
+
+        dialog.protocol("WM_DELETE_WINDOW", _close)
+        dialog.bind("<Escape>", lambda _event: _close())
+        _refresh()
+        return dialog, state
+
+    def _apply_copy_db_candidates(self, state, generation, rows):
+        """后台候选加载的回填（主线程）：generation 失配的过期回包直接丢弃。
+
+        三种分支（initial = 调用方给的用途库默认名）：
+        · initial 在候选里：选中它，手输框禁用；
+        · initial 不在候选里（用途库还没建）：**不改选别的副本库**——手输框启用并
+          预填 initial，「继续」时由 _copy_db_prepare 引导创建；下拉仍列已有副本库，
+          用户明确改选时才让位（<<ComboboxSelected>>）；
+        · 空候选/枚举失败：清空下拉，手输框启用并聚焦（降级），提示建库入口。
+        """
+        if not state.get("alive") or generation != state.get("generation"):
+            return
+        combo = state["combo"]
+        entry = state["entry"]
+        hint = state["hint"]
+        names = self._datalayer_copy_db_candidates(rows)
+        state["candidates"] = names
+        try:
+            combo.config(values=names)
+            initial = str(state.get("initial") or "").strip()
+            if names:
+                if initial in names:
+                    combo.set(initial)
+                    entry.delete(0, tk.END)
+                    entry.config(state=tk.DISABLED)
+                    hint.config(
+                        text="发现 {} 个副本库（主库与其它用户库不提供写入）。".format(len(names)))
+                elif initial:
+                    # 静默落到 names[0] 会把「气象数据写进 CFD 副本库」这类脏写
+                    # 变成默认值；保留调用方的用途名，由存在性检查提示创建。
+                    combo.set("")
+                    entry.config(state=tk.NORMAL)
+                    entry.delete(0, tk.END)
+                    entry.insert(0, initial)
+                    entry.focus_set()
+                    hint.config(
+                        text="目标副本库 {} 尚不存在：继续会提示创建；"
+                             "也可从下拉改选已有的 {} 个副本库。".format(initial, len(names)))
+                else:
+                    combo.set(names[0])
+                    entry.delete(0, tk.END)
+                    entry.config(state=tk.DISABLED)
+                    hint.config(
+                        text="发现 {} 个副本库（主库与其它用户库不提供写入）。".format(len(names)))
+            else:
+                combo.set("")
+                entry.config(state=tk.NORMAL)
+                entry.focus_set()
+                hint.config(
+                    text="未发现副本库（SQL 枚举失败或没有 *_verify/_test/_sandbox 库）："
+                         "可手输库名（不存在会提示创建），或点「新建副本库」。")
+        except Exception:  # noqa: BLE001 —— 对话框已销毁等场景静默退出
+            pass
+
+    def _finish_copy_db_dialog(self, state, label):
+        """「继续」的语义（独立成方法供测试与按钮共用）。
+
+        空值/非副本库名都在对话框内提示并保持打开——不先关窗再在外面报错，
+        否则用户要重新打开、重新输入。成功才置结果并标记关闭。
+        """
+        combo = state["combo"]
+        entry = state["entry"]
+
+        def _regrab():
+            fn = state.get("regrab")
+            if callable(fn):
+                fn()
+
+        try:
+            entry_state = str(entry.cget("state"))
+            entry_text = entry.get().strip()
+        except Exception:
+            entry_state, entry_text = tk.DISABLED, ""
+        if entry_state == tk.NORMAL and entry_text:
+            result = entry_text
+        else:
+            result = str(combo.get() or "").strip()
+        if not result:
+            self._datalayer_dlg(
+                "showinfo", label,
+                "请先从下拉选择副本库，或手输一个 *_verify/_test/_sandbox 库名。")
+            _regrab()
+            return False
+        if not result.lower().endswith(self.COPY_DB_SUFFIXES):
+            self._datalayer_dlg(
+                "showerror", label,
+                "拒绝写入 {}：只允许副本库（*_verify/_test/_sandbox）。\n"
+                "总控台与这四个数据层接口都不支持写生产库，CLI 侧也没有生产放行开关。".format(result))
+            _regrab()
+            return False
+        state["result"] = result
+        state["alive"] = False
+        return True
 
     def _datalayer_ask_site(self, label, work_dir, default=""):
         """站点名：默认取工程目录基名（与离线导出同一解析口径），允许用户改。
@@ -14577,6 +14953,128 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._datalayer_dlg("showinfo", label, "无法从工程目录名得到站点名，请重新填写。")
             return ""
         return value
+
+    @classmethod
+    def _cfd_stability_value(cls, text):
+        """标签或数值文本 → 稳定度类别号。空/留空 → None（表单默认）；非法 → ValueError。
+
+        数值兼容：手输旧数值（如 "2"、"-1"）原样接受；标签（"中性（2）"）映射回
+        数值，映射表即 CFD_STABILITY_CHOICES（与专家模式高级参数表单同源）。
+        """
+        raw = str(text or "").strip()
+        if not raw or raw.startswith("（留空"):
+            return None
+        mapping = {lbl: int(val) for val, lbl in cls.CFD_STABILITY_CHOICES}
+        if raw in mapping:
+            return mapping[raw]
+        return int(raw)
+
+    def _datalayer_ask_stability(self, label):
+        """热稳定度选择：readonly 标签下拉 + 数值手输兼容。返回 (aborted, value)。
+
+        value=None 表示「留空 = 表单默认」（沿用 askstring 时代的留空语义）；
+        取消（关闭/Esc/取消）→ (True, None)，调用方原样 return（与旧版一致）。
+        模态仅在真实 Tk root + theme 齐备时启用；测试替身走 askstring 降级，
+        提示语保持「热稳定度类别号」路由可命中。
+        """
+        root = getattr(self, "root", None)
+        if not isinstance(root, tk.Misc) or not getattr(self, "theme", None):
+            text = simpledialog.askstring(
+                label, "热稳定度类别号（留空 = 表单默认，本机 2=“2 - 中性”；-1 = 不分桶）：",
+                initialvalue="")
+            if text is None:
+                return True, None
+            try:
+                return False, self._cfd_stability_value(text)
+            except ValueError:
+                self._datalayer_dlg(
+                    "showerror", label, "热稳定度需要整数类别号：{}".format(text))
+                return True, None
+
+        theme = self.theme
+        dialog = tk.Toplevel(root)
+        dialog.title(label)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 560, 220)
+
+        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text="热稳定度", font=("Microsoft YaHei UI", 13, "bold"),
+            bg=theme["bg"], fg=theme["text"], anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            body,
+            text="从下拉选类别（标签映射回数值）；或在下方手输数值（兼容旧输入）。\n"
+                 "留空/不选 = 表单默认；-1 = 全部层（不分桶）。",
+            font=("Microsoft YaHei UI", 9), bg=theme["bg"],
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=500,
+        ).pack(fill=tk.X, pady=(6, 10))
+
+        combo = ttk.Combobox(
+            body, state="readonly", width=24, font=("Microsoft YaHei UI", 9),
+            values=["（留空 = 表单默认）"] + [lbl for _val, lbl in self.CFD_STABILITY_CHOICES],
+        )
+        combo.current(0)
+        combo.pack(fill=tk.X)
+
+        num_row = tk.Frame(body, bg=theme["bg"])
+        num_row.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(num_row, text="数值手输:", bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        num_entry = tk.Entry(num_row, width=12, font=("Microsoft YaHei UI", 9),
+                             relief=tk.FLAT, highlightthickness=1,
+                             highlightbackground=theme["border"])
+        num_entry.pack(side=tk.LEFT, padx=(6, 0))
+
+        state = {"aborted": True, "value": None}
+
+        def _close():
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        def _finish():
+            raw = str(num_entry.get() or "").strip()
+            if raw:
+                try:
+                    state["value"] = self._cfd_stability_value(raw)
+                except ValueError:
+                    self._datalayer_dlg(
+                        "showerror", label, "热稳定度需要整数类别号：{}".format(raw))
+                    return
+            else:
+                try:
+                    state["value"] = self._cfd_stability_value(combo.get())
+                except ValueError:
+                    self._datalayer_dlg(
+                        "showerror", label, "热稳定度需要整数类别号：{}".format(combo.get()))
+                    return
+            state["aborted"] = False
+            _close()
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM)
+        tk.Button(
+            buttons, text="取消", command=_close,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=16, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            buttons, text="继续", command=_finish,
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme.get("success_hover", "#059669"),
+        ).pack(side=tk.RIGHT)
+        dialog.protocol("WM_DELETE_WINDOW", _close)
+        dialog.bind("<Escape>", lambda _event: _close())
+        root.wait_window(dialog)
+        return bool(state["aborted"]), state["value"]
 
     def _datalayer_result_text(self, res):
         """ImportResult → 可操作摘要：直接展示负载里的 rollback/clash/verify/产物目录。
@@ -14704,6 +15202,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return "已写入限功率配置；MUP 切到该副本库并重开后，在综合设置里能看到。"
         if lock_attr == "_largepark_import_running":
             return "已写入大风场配置；MUP 切到该副本库并重开后，在综合设置里能看到。"
+        if lock_attr == "_config_import_running":
+            name = _first(plan.get("config_name"), data.get("config_name"))
+            site = _first(plan.get("site_name"), verify.get("site_name"))
+            return ("已写入元素配置{}（站点{}）；MUP 切到该副本库并重开后，"
+                    "在站点编辑器的配置/布局里能看到。".format(
+                        "「{}」".format(name) if name else "",
+                        "「{}」".format(site) if site else ""))
         return ""
 
     def _datalayer_finish(self, lock_attr, label, res, crash):
@@ -14718,6 +15223,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             "_project_import_running": "project",
             "_curtailment_import_running": "comprehensive",
             "_largepark_import_running": "comprehensive",
+            "_config_import_running": "element",
         }
         sec = lock_to_sec.get(lock_attr)
         if sec:
@@ -15574,6 +16080,225 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         half_y = math.ceil((box[3] - box[2]) / 2.0 / step) * step
         return (cx - half_x, cx + half_x, cy - half_y, cy + half_y)
 
+    def _datalayer_ask_element_keys(self, label, parsed_labels):
+        """显式元素清单选择模态。返回 (aborted, keys)；取消 → (True, [])。
+
+        配置组成必须显式给出（mup_element_import.build_config_plan 的硬约束，
+        编排器不按类型推断，GUI 也不推断）：默认全选工程 03-WT输入 解析到的
+        元素 label，用户可取消勾选子集、或在手输框追加库内已有元素 label/Id。
+        元素是否真的在库中由写者解析（resolve_config_elements_facts），缺哪个
+        报哪个——GUI 不做 SQL 探测。
+        """
+        parsed = [str(x or "").strip() for x in (parsed_labels or []) if str(x or "").strip()]
+        root = getattr(self, "root", None)
+        if not isinstance(root, tk.Misc) or not getattr(self, "theme", None):
+            # 测试替身/无 Tk 降级：askstring 手输 label 清单（与既有入口同风格）。
+            value = simpledialog.askstring(
+                label,
+                "元素清单（逗号/分号分隔 label 或元素 Id，须已在库中）：",
+                initialvalue=",".join(parsed))
+            if value is None:
+                return True, []
+            keys = [k.strip() for k in re.split(r"[,，;；\n]+", str(value)) if k.strip()]
+            return False, keys
+
+        theme = self.theme
+        dialog = tk.Toplevel(root)
+        dialog.title(label)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 620, 430)
+
+        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text="选择新配置包含的元素", font=("Microsoft YaHei UI", 13, "bold"),
+            bg=theme["bg"], fg=theme["text"], anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            body,
+            text=("组成必须显式给出（不按类型推断）。元素须已在库中（先跑元素数据层\n"
+                  "或链上元素步）；缺哪个元素由写者在「继续」后报出。同名跨类型时\n"
+                  "在手输框改用元素 Id。"),
+            font=("Microsoft YaHei UI", 9), bg=theme["bg"],
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=560,
+        ).pack(fill=tk.X, pady=(6, 8))
+
+        checks = {}
+        list_shell = tk.Frame(body, bg=theme["bg"])
+        list_shell.pack(fill=tk.BOTH, expand=True)
+        list_canvas = tk.Canvas(list_shell, bg=theme["bg"], highlightthickness=0)
+        list_scroll = ttk.Scrollbar(list_shell, orient=tk.VERTICAL,
+                                    command=list_canvas.yview)
+        list_canvas.configure(yscrollcommand=list_scroll.set)
+        list_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        list_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        list_frame = tk.Frame(list_canvas, bg=theme["bg"])
+        list_window = list_canvas.create_window((0, 0), window=list_frame, anchor="nw")
+        list_frame.bind(
+            "<Configure>",
+            lambda _e: list_canvas.configure(scrollregion=list_canvas.bbox("all")))
+        list_canvas.bind(
+            "<Configure>",
+            lambda e: list_canvas.itemconfigure(list_window, width=e.width))
+        for idx, name in enumerate(parsed):
+            var = tk.BooleanVar(value=True)  # 默认全选解析到的元素
+            checks[name] = var
+            tk.Checkbutton(
+                list_frame, text=name, variable=var, bg=theme["bg"], fg=theme["text"],
+                selectcolor=theme["bg"], activebackground=theme["bg"],
+                activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
+                cursor="hand2",
+            ).grid(row=idx // 3, column=idx % 3, sticky="w", padx=(0, 12), pady=1)
+
+        extra_row = tk.Frame(body, bg=theme["bg"])
+        extra_row.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(extra_row, text="追加:", bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        extra_entry = tk.Entry(extra_row, width=46, font=("Microsoft YaHei UI", 9),
+                               relief=tk.FLAT, highlightthickness=1,
+                               highlightbackground=theme["border"])
+        extra_entry.pack(side=tk.LEFT, padx=(6, 0))
+        if not parsed:
+            tk.Label(
+                body, text="工程 03-WT输入 下未解析到元素；请直接在「追加」里手输库内元素 label/Id。",
+                font=("Microsoft YaHei UI", 8), bg=theme["bg"], fg=theme["warning_text"],
+                anchor="w", justify="left", wraplength=560,
+            ).pack(fill=tk.X, pady=(6, 0))
+
+        state = {"aborted": True, "keys": []}
+
+        def _close():
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        def _finish():
+            keys = [name for name, var in checks.items() if var.get()]
+            extra_text = str(extra_entry.get() or "").strip()
+            for chunk in re.split(r"[,，;；\n]+", extra_text):
+                chunk = chunk.strip()
+                if chunk and chunk not in keys:
+                    keys.append(chunk)
+            if not keys:
+                self._datalayer_dlg("showinfo", label, "至少要选一个元素：配置组成必须显式给出。")
+                return
+            state["aborted"] = False
+            state["keys"] = keys
+            _close()
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM)
+        tk.Button(
+            buttons, text="取消", command=_close,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=16, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            buttons, text="继续", command=_finish,
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme.get("success_hover", "#059669"),
+        ).pack(side=tk.RIGHT)
+        dialog.protocol("WM_DELETE_WINDOW", _close)
+        dialog.bind("<Escape>", lambda _event: _close())
+        root.wait_window(dialog)
+        return bool(state["aborted"]), list(state["keys"])
+
+    def _simple_config_data_layer(self):
+        """数据层建元素配置（链上 config 步的分步页入口，2026-11-28 补齐）→ 副本 LocalDB。
+
+        写者 = mup_element_import.create_config（--config-name 分支，与写元素互斥），
+        argv 形状与 mup_excel_build.py 的 config sheet 逐旗对应：
+          --site / --case / --config-name / --element×N / --replace（或默认 fail）。
+        组成必须显式给出（不按类型推断）；同名配置默认拒绝，确认后可选覆盖重建
+        （旧连接行 + 旧配置行快照进回滚脚本）。只写 Configurations +
+        Configuration_Element，不写 vault、不触发计算；写者侧 is_prod_db / apply_ok
+        守卫原样生效（GUI 不传 allow_prod）。
+        """
+        try:
+            import mup_element_import
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", "元素配置数据层录入",
+                                "mup_element_import 不可用：{}".format(exc, _import_error_hint(exc)))
+            return
+        label = "元素配置数据层录入"
+        if self._datalayer_busy("_config_import_running", label):
+            return
+        work_dir = self._datalayer_work_dir(label)
+        if not work_dir:
+            return
+        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("config"))
+        if not db:
+            return
+        site = self._datalayer_ask_site(label, work_dir)
+        if not site:
+            return
+        case = simpledialog.askstring(
+            label, "计算案例名（站点下的 dbo.Cases.Name）：",
+            initialvalue=mup_element_import.DEFAULT_CASE_NAME,
+            parent=getattr(self, "root", None))
+        if case is None:
+            return
+        case = case.strip()
+        if not case:
+            self._datalayer_dlg("showerror", label, "案例名不能为空。")
+            return
+        config_name = simpledialog.askstring(
+            label, "新建配置名（dbo.Configurations.Name，本次要创建的配置）：",
+            initialvalue="", parent=getattr(self, "root", None))
+        if config_name is None:
+            return
+        config_name = config_name.strip()
+        if not config_name:
+            self._datalayer_dlg("showerror", label, "配置名不能为空。")
+            return
+
+        try:
+            import wt_spatial_domain_calc
+            points = wt_spatial_domain_calc.parse_points_from_input_dir(
+                os.path.join(work_dir, "03-WT输入"))
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", label, "解析 CFT/JWD 坐标文件失败：{}".format(exc))
+            return
+        parsed_labels = [str(pt.name) for pt in points if str(pt.name).strip()]
+
+        aborted, keys = self._datalayer_ask_element_keys(label, parsed_labels)
+        if aborted:
+            return
+        if not keys:
+            self._datalayer_dlg("showinfo", label, "未选择任何元素，未写库。")
+            return
+
+        replace = self._datalayer_dlg(
+            "askyesno", label,
+            "若案例下已有同名配置「{}」：\n\n"
+            "· 是 = 覆盖重建（先删后建；旧连接行 + 旧配置行快照进回滚脚本）\n"
+            "· 否 = 拒绝（fail，由写者提示现有配置）\n\n"
+            "选择覆盖还是拒绝？".format(config_name))
+        if not self._datalayer_dlg(
+                "askyesno", label,
+                "将向副本库 {} 新建元素配置：\n站点 {} / 案例 {} / 配置 {}\n组成（{} 个）：{}\n\n"
+                "红线：只写 Configurations + Configuration_Element（{}），"
+                "不写 vault、不触发计算；元素须已在库中，缺哪个写者会报出。\n继续？".format(
+                    db, site, case, config_name, len(keys), "、".join(keys[:12]),
+                    "同名配置先删后建" if replace else "同名配置默认拒绝、不覆盖")):
+            return
+
+        def _call(out_dir):
+            return mup_element_import.create_config(
+                db, config_name, keys, site=site, case=case, replace=replace,
+                apply=True, out_dir=out_dir)
+
+        # 每次调用独占产物目录（plan.json/apply.sql 并发隔离，同其它数据层入口）。
+        self._datalayer_start("_config_import_running", label, work_dir,
+                              os.path.join("config_import", site, self._datalayer_stamp()),
+                              _call)
+
     def _simple_mapping_data_layer(self):
         """数据层新增绘图（Mapping）元素 → 副本 LocalDB。
 
@@ -15815,19 +16540,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             if not directions:
                 self._datalayer_dlg("showerror", label, "风向列表为空不会生成任何计算对象。")
                 return
-        stability_text = simpledialog.askstring(
-            label, "热稳定度类别号（留空 = 表单默认，本机 2=“2 - 中性”；-1 = 不分桶）：",
-            initialvalue="", parent=getattr(self, "root", None))
-        if stability_text is None:
+        # 热稳定度：readonly 下拉（标签与专家模式高级参数表单同源）+ 数值手输兼容。
+        aborted, stability = self._datalayer_ask_stability(label)
+        if aborted:
             return
-        stability = None
-        if str(stability_text).strip():
-            try:
-                stability = int(str(stability_text).strip())
-            except ValueError:
-                self._datalayer_dlg("showerror", label,
-                                    "热稳定度需要整数类别号：{}".format(stability_text))
-                return
         overrides = {}
         # 迭代次数/核数在快照里按整数解释：这两个框走整数收口，非数字在这里就弹回。
         for attr, prompt in (("iterations", "最大迭代次数"),

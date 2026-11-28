@@ -156,13 +156,15 @@ def _run_checks(tk, root):
         return
 
     # ── A. 入口存在性 ──
-    btn = getattr(app, "btn_simple_excel_chain", None)
-    check("A1 Excel 全链按钮存在", btn is not None)
-    if btn is not None:
-        check("A2 按钮文案为「⚡ Excel 全链」", btn.cget("text") == "⚡ Excel 全链",
-              repr(btn.cget("text")))
-        check("A3 按钮已在布局里", btn.winfo_manager() == "pack",
-              repr(btn.winfo_manager()))
+    specs = getattr(app, "_simple_more_menu_specs", None) or []
+    chain_entries = [spec for spec in specs
+                     if spec and str(spec[0]).startswith("⚡ 全链构建")]
+    check("A1 Excel 全链入口收进「更多」菜单", len(chain_entries) == 1)
+    check("A2 不再有重复的常驻按钮",
+          getattr(app, "btn_simple_excel_chain", None) is None)
+    more = getattr(app, "btn_simple_more", None)
+    check("A3 「更多」菜单按钮已在布局里",
+          more is not None and more.winfo_manager() == "pack")
 
     expected_extra = {
         "terrain": ["⚡ 粗糙度数据层"],

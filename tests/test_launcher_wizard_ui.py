@@ -2801,3 +2801,78 @@ class WizardProdSessionGrantTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SimpleModeChainSyncTests(unittest.TestCase):
+    """分步执行 ↔ 全链构建的静态同步口径（2026-11-28 方案 B）。
+
+    覆盖：
+      1. SHEET_TO_SIMPLE_SECTION 覆盖 CHAIN 全部 14 个 sheet 键 + 2 个发送步，
+         且每个落点都是存在的 SIMPLE_SECTIONS 卡片键（config 曾漏映射致修复跳转落空）；
+      2. CARD_CHAIN_STEPS 与 SHEET_TO_SIMPLE_SECTION 互相咬合（chips 不漏不漂）；
+      3. chips 词表与全链进度行同源（WIZARD_STAGE_LABELS / EXTRA_STAGE_LABELS）；
+      4. chips 控件按同词表渲染。
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def _bare_app(self):
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = self.root
+        app.theme = wt_theme.get_palette()
+        return app
+
+    def test_sheet_to_simple_section_covers_full_chain(self):
+        import mup_excel_build
+        simple_keys = {sec["key"] for sec in WT_Launcher.LauncherApp.SIMPLE_SECTIONS}
+        chain_keys = list(mup_excel_build.SHEET_ORDER) + ["send-cfd", "send-synthesis"]
+        for key in chain_keys:
+            target = WT_Launcher.LauncherApp.SHEET_TO_SIMPLE_SECTION.get(key)
+            self.assertIn(
+                target, simple_keys,
+                msg="链步骤 {} 的修复落点 {} 不是存在的分步卡片".format(key, target))
+        self.assertIn("config", WT_Launcher.LauncherApp.SHEET_TO_SIMPLE_SECTION)
+
+    def test_card_chain_steps_bijection_with_sheet_map(self):
+        import mup_excel_build
+        app_cls = WT_Launcher.LauncherApp
+        chain_keys = set(mup_excel_build.SHEET_ORDER) | {"send-cfd", "send-synthesis"}
+        covered = []
+        for card_key, steps in app_cls.CARD_CHAIN_STEPS.items():
+            for step in steps:
+                covered.append(step)
+                self.assertEqual(
+                    app_cls.SHEET_TO_SIMPLE_SECTION.get(step), card_key,
+                    msg="chips 说 {} 属于 {} 卡，修复映射却是 {}".format(
+                        step, card_key, app_cls.SHEET_TO_SIMPLE_SECTION.get(step)))
+        self.assertEqual(
+            set(covered), chain_keys,
+            msg="chips 覆盖与链步骤集合不一致：缺 {} 多 {}".format(
+                chain_keys - set(covered), set(covered) - chain_keys))
+
+    def test_card_chain_step_labels_use_wizard_vocabulary(self):
+        app_cls = WT_Launcher.LauncherApp
+        vocabulary = dict(app_cls.WIZARD_STAGE_LABELS)
+        vocabulary.update(app_cls.EXTRA_STAGE_LABELS)
+        for card_key, steps in app_cls.CARD_CHAIN_STEPS.items():
+            labels = app_cls._card_chain_step_labels(card_key)
+            self.assertEqual(len(labels), len(steps), msg=card_key)
+            for step, label in zip(steps, labels):
+                self.assertEqual(label, vocabulary[step], msg=card_key)
+
+    def test_card_chain_chips_render_labels(self):
+        app = self._bare_app()
+        row = app._build_card_chain_chips(tk.Frame(self.root), "element")
+        texts = [c.cget("text") for c in row.winfo_children()
+                 if isinstance(c, tk.Label)]
+        # 第一个 Label 是「链步骤:」前缀，其余是 chips
+        self.assertEqual(texts[0], "链步骤:")
+        self.assertEqual(
+            tuple(texts[1:]),
+            ("元素", "绘图 / 计算域", "元素配置"),
+            msg="元素卡 chips 应与全链页词表逐字一致")
+
+
+if __name__ == "__main__":
+    unittest.main()

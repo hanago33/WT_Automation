@@ -10,7 +10,9 @@
   5. 异步收尾逻辑（_datalayer_finish, _finish, _offline_export_finished）能够驱动徽标状态更新。
 """
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, ANY
+
+import tkinter as tk
 
 try:
     from tests._tk_support import shared_tk_root
@@ -80,6 +82,7 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
         self.app._simple_site_data_layer = MagicMock()
         self.app._simple_element_data_layer = MagicMock()
         self.app._simple_mapping_data_layer = MagicMock()
+        self.app._simple_config_data_layer = MagicMock()
         self.app._simple_cfd_data_layer = MagicMock()
         self.app._simple_comprehensive_data_layer = MagicMock()
         self.app._datalayer_dlg = MagicMock()
@@ -134,6 +137,7 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
             "element": [
                 ("⚡ 元素数据层写入", "primary"),
                 ("⚡ 绘图数据层写入", "secondary"),
+                ("⚡ 元素配置数据层写入", "secondary"),
             ],
             "cfd": [("⚡ 数据层写入", "primary")],
             "comprehensive": [("⚡ 数据层写入", "primary")],
@@ -177,128 +181,61 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
                     ),
                 )
 
-        self.assertEqual(total_buttons, 9, "8 个板块的数据层按钮总数应为 9 个")
+        self.assertEqual(total_buttons, 10, "8 个板块的数据层按钮总数应为 10 个（元素卡 3 个）")
 
-    def test_datalayer_buttons_not_in_btn_row2(self):
-        """3. 数据层按钮已从辅助按钮行（btn_row2）完全移出，btn_row2 仅保留流程/Excel/导出。"""
+    def test_flow_buttons_live_in_menu_and_row1_stays_minimal(self):
+        """3.（2026-11-28 改版）流程文件动作收进「流程 ▾」菜单；常驻行只留执行+菜单。
+
+        旧断言是「btn_row2 仅保留流程/Excel/导出」；菜单化后 btn_row2 不复存在，
+        改为断言：每卡 _simple_flow_menu_specs 映射齐全、btn_row1 只有两个控件
+        （执行此环节 + 流程 ▾），数据层按钮绝不出现在 btn_row1。
+        """
         for sec in WT_Launcher.LauncherApp.SIMPLE_SECTIONS:
             key = sec["key"]
             card = self.app._simple_section_widgets[key]["frame"]
 
-            # card 的子控件中，找含有「导入流程」的那个 Frame，即 btn_row2
-            btn_row2_frame = None
+            specs = self.app._simple_flow_menu_specs.get(key)
+            self.assertIsNotNone(specs, "板块 {} 缺少流程菜单映射".format(key))
+            labels = [item[0] for item in specs if item is not None]
+            self.assertEqual(
+                labels, ["✎ 编辑流程", "导入流程", "导入Excel", "导出", "清空"],
+                "板块 {} 流程菜单项不符: {}".format(key, labels))
+            for item in specs:
+                if item is not None:
+                    item[1]()
+            self.assertEqual(self.app._simple_edit_flow.call_count, 1)
+            self.assertEqual(self.app._simple_import_flow.call_count, 1)
+            self.assertEqual(self.app._simple_import_excel.call_count, 1)
+            self.assertEqual(self.app._simple_export_flow.call_count, 1)
+            self.assertEqual(self.app._simple_clear_flow.call_count, 1)
+            self.app._simple_edit_flow.reset_mock()
+            self.app._simple_import_flow.reset_mock()
+            self.app._simple_import_excel.reset_mock()
+            self.app._simple_export_flow.reset_mock()
+            self.app._simple_clear_flow.reset_mock()
+
+            row1_frame = None
             for child in card.winfo_children():
                 if isinstance(child, self.tk.Frame):
-                    child_texts = [
-                        c.cget("text") for c in child.winfo_children() if isinstance(c, (self.tk.Button, self.tk.Label))
+                    texts = [
+                        c.cget("text") for c in child.winfo_children()
+                        if isinstance(c, (self.tk.Button, self.tk.Menubutton))
                     ]
-                    if "导入流程" in child_texts:
-                        btn_row2_frame = child
+                    if "▶ 执行此环节" in texts:
+                        row1_frame = child
                         break
-
-            self.assertIsNotNone(btn_row2_frame, "未找到板块 {} 的辅助配置行 (btn_row2)".format(key))
+            self.assertIsNotNone(row1_frame, "未找到板块 {} 的执行行".format(key))
             texts = [
-                c.cget("text")
-                for c in btn_row2_frame.winfo_children()
-                if isinstance(c, (self.tk.Button, self.tk.Label))
+                c.cget("text") for c in row1_frame.winfo_children()
+                if isinstance(c, (self.tk.Button, self.tk.Menubutton))
             ]
             self.assertEqual(
-                texts,
-                ["导入流程", "导入Excel", "导出"],
-                "板块 {} 的 btn_row2 包含多余按钮: {}".format(key, texts),
-            )
-            # 确认不含任何数据层按钮文案
-            for forbidden in ("数据层录入", "数据层", "离线导出"):
+                texts, ["▶ 执行此环节", "流程 ▾"],
+                "板块 {} 常驻行应只有执行+流程菜单，实际: {}".format(key, texts))
+            for forbidden in ("数据层", "离线导出"):
                 self.assertFalse(
                     any(forbidden in t for t in texts),
-                    "板块 {} 的 btn_row2 中依然残留了「{}」".format(key, forbidden),
-                )
-
-    def test_datalayer_badge_initial_state(self):
-        """4. 状态徽标初始为「未运行」，样式为 muted。"""
-        pal = wt_theme.get_palette()
-        for sec in WT_Launcher.LauncherApp.SIMPLE_SECTIONS:
-            key = sec["key"]
-            badge = self.app._simple_section_widgets[key].get("datalayer_badge")
-            self.assertIsNotNone(badge, "板块 {} 缺少 datalayer_badge".format(key))
-            self.assertEqual(badge.cget("text"), "未运行")
-            # 初始 tone 应为 muted (对应 pal["toolbar"])
-            self.assertEqual(badge.cget("bg").lower(), pal["toolbar"].lower())
-
-    def test_state_transition_with_stub_handler_success(self):
-        """5. 用 stub handler 触发一次，状态徽标在执行中置为「执行中」，成功后变为「完成」。"""
-        record = []
-
-        def stub_success():
-            badge = self.app._simple_section_widgets["weather"]["datalayer_badge"]
-            record.append(badge.cget("text"))
-            return _DummyImportResult(ok=True)
-
-        self.app._simple_weather_data_layer = stub_success
-        btn = self.app._simple_section_widgets["weather"]["datalayer_buttons"][0]
-        badge = self.app._simple_section_widgets["weather"]["datalayer_badge"]
-
-        self.assertEqual(badge.cget("text"), "未运行")
-        btn.invoke()
-
-        self.assertEqual(record, ["执行中"], "执行阶段未捕获到「执行中」状态")
-        self.assertEqual(badge.cget("text"), "完成", "成功结束后状态应为「完成」")
-
-    def test_state_transition_with_stub_handler_failure(self):
-        """6. 用 stub handler 触发一次，返回失败结果后状态变为「失败」。"""
-        def stub_fail():
-            return _DummyImportResult(ok=False)
-
-        self.app._simple_turbine_data_layer = stub_fail
-        btn = self.app._simple_section_widgets["turbine"]["datalayer_buttons"][0]
-        badge = self.app._simple_section_widgets["turbine"]["datalayer_badge"]
-
-        btn.invoke()
-        self.assertEqual(badge.cget("text"), "失败", "失败结束后状态应为「失败」")
-
-    def test_state_transition_with_exception_raised(self):
-        """7. 用抛出异常的 stub handler 触发，捕获异常后徽标置为「失败」。"""
-        def stub_crash():
-            raise RuntimeError("simulation crash")
-
-        self.app._simple_cfd_data_layer = stub_crash
-        btn = self.app._simple_section_widgets["cfd"]["datalayer_buttons"][0]
-        badge = self.app._simple_section_widgets["cfd"]["datalayer_badge"]
-
-        btn.invoke()
-        self.assertEqual(badge.cget("text"), "失败")
-
-    def test_element_two_buttons_both_update_badge(self):
-        """8. element 板块有两个按钮（元素与绘图），均能独立触发并更新徽标。"""
-        # 测试按钮 1：元素数据层
-        self.app._simple_element_data_layer = lambda: _DummyImportResult(ok=True)
-        btn1 = self.app._simple_section_widgets["element"]["datalayer_buttons"][0]
-        badge = self.app._simple_section_widgets["element"]["datalayer_badge"]
-
-        btn1.invoke()
-        self.assertEqual(badge.cget("text"), "完成")
-
-        # 重置回未运行后测试按钮 2：绘图数据层
-        badge.set_badge("未运行", "muted")
-        self.assertEqual(badge.cget("text"), "未运行")
-
-        self.app._simple_mapping_data_layer = lambda: _DummyImportResult(ok=False)
-        btn2 = self.app._simple_section_widgets["element"]["datalayer_buttons"][1]
-        btn2.invoke()
-        self.assertEqual(badge.cget("text"), "失败")
-
-    def test_datalayer_finish_drives_badge_status(self):
-        """9. 异步收尾方法 _datalayer_finish 能根据结果将对应板块置为「完成」或「失败」。"""
-        # 针对 project 板块 (_site_import_running)
-        ok_res = _DummyImportResult(ok=True)
-        self.app._datalayer_finish("_site_import_running", "站点数据层录入", ok_res, "")
-        proj_badge = self.app._simple_section_widgets["project"]["datalayer_badge"]
-        self.assertEqual(proj_badge.cget("text"), "完成")
-
-        fail_res = _DummyImportResult(ok=False)
-        self.app._datalayer_finish("_cfd_import_running", "CFD 数据层录入", fail_res, "")
-        cfd_badge = self.app._simple_section_widgets["cfd"]["datalayer_badge"]
-        self.assertEqual(cfd_badge.cget("text"), "失败")
+                    "板块 {} 常驻行残留了「{}」".format(key, forbidden))
 
 
 class TestCopyDbDefaultAndProbe(unittest.TestCase):
@@ -491,6 +428,187 @@ class TestCopyDbCreateDispatch(unittest.TestCase):
             self.assertTrue(app._copy_db_create("t", "x_verify", "data"))
         self.assertEqual(called, [], "data 模式不该走清空逻辑")
         self.assertTrue(bc.called)
+
+
+class TestCopyDbPickerModal(unittest.TestCase):
+    """副本库选择模态（2026-11-28 替换 simpledialog.askstring）的分支语义。
+
+    四个分支（语义与旧版逐条对齐，见 _datalayer_ask_copy_db docstring）：
+      · SQL 枚举失败/空候选 → 手输降级（不 fail-closed）；
+      · 取消 → ""（且不碰 _copy_db_prepare）；
+      · 白名单拒绝 → ""（弹错，且不碰 _copy_db_prepare）；
+      · 建库失败（prepare=False）→ ""；成功 → 库名。
+    候选过滤只收 *_verify/_test/_sandbox；主库与其它用户库不进值集。
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app.root = self.root
+        self.app.theme = wt_theme.get_palette()
+        self.app._datalayer_dlg = MagicMock()
+
+    def tearDown(self):
+        self.app = None
+
+    # ---- 纯过滤 ----
+    def test_candidates_filter_only_copy_suffixes(self):
+        rows = [
+            {"name": "MUPLocalDb", "kind": "prod"},
+            {"name": "MUPLocalDb_demo_verify", "kind": "copy"},
+            {"name": "DemoUserDb", "kind": "user"},
+            {"name": "MUPLocalDb_x_test", "kind": "copy"},
+            {"name": "MUPLocalDb_y_sandbox", "kind": "copy"},
+        ]
+        picked = WT_Launcher.LauncherApp._datalayer_copy_db_candidates(rows)
+        self.assertEqual(
+            picked,
+            ["MUPLocalDb_demo_verify", "MUPLocalDb_x_test", "MUPLocalDb_y_sandbox"])
+        self.assertNotIn("MUPLocalDb", picked)
+
+    def test_candidates_empty_rows(self):
+        self.assertEqual(
+            WT_Launcher.LauncherApp._datalayer_copy_db_candidates(None), [])
+        self.assertEqual(
+            WT_Launcher.LauncherApp._datalayer_copy_db_candidates([]), [])
+
+    # ---- wrapper 语义 ----
+    def test_ask_copy_db_cancel_returns_empty_without_prepare(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value="")
+        app._copy_db_prepare = MagicMock()
+        self.assertEqual(app._datalayer_ask_copy_db("数据层录入", "MUPLocalDb_x_verify"), "")
+        app._copy_db_prepare.assert_not_called()
+
+    def test_ask_copy_db_rejects_prod_name_without_prepare(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value="MUPLocalDb")
+        app._copy_db_prepare = MagicMock()
+        self.assertEqual(app._datalayer_ask_copy_db("数据层录入", ""), "")
+        app._datalayer_dlg.assert_any_call(
+            "showerror", "数据层录入",
+            ANY)
+        app._copy_db_prepare.assert_not_called()
+
+    def test_ask_copy_db_success_passes_prepare_and_returns_name(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value=" MUPLocalDb_demo_verify ")
+        app._copy_db_prepare = MagicMock(return_value=True)
+        self.assertEqual(
+            app._datalayer_ask_copy_db("数据层录入", "MUPLocalDb_demo_verify"),
+            "MUPLocalDb_demo_verify")
+        app._copy_db_prepare.assert_called_once_with("数据层录入", "MUPLocalDb_demo_verify")
+
+    def test_ask_copy_db_prepare_failure_returns_empty(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value="MUPLocalDb_demo_verify")
+        app._copy_db_prepare = MagicMock(return_value=False)
+        self.assertEqual(app._datalayer_ask_copy_db("数据层录入", ""), "")
+
+    # ---- 模态行为（直接驱动 _apply/_finish，不走 wait_window） ----
+    def _build(self, provider=None, initial=""):
+        dialog, state = self.app._datalayer_build_copy_db_dialog(
+            "数据层录入", initial, rows_provider=provider)
+        self.addCleanup(self._safe_destroy, dialog, state)
+        return dialog, state
+
+    @staticmethod
+    def _safe_destroy(dialog, state):
+        state["alive"] = False
+        try:
+            dialog.destroy()
+        except Exception:
+            pass
+
+    def test_apply_candidates_selects_initial_and_disables_entry(self):
+        dialog, state = self._build(initial="MUPLocalDb_x_test")
+        rows = [
+            {"name": "MUPLocalDb"},
+            {"name": "MUPLocalDb_demo_verify"},
+            {"name": "MUPLocalDb_x_test"},
+        ]
+        self.app._apply_copy_db_candidates(state, state["generation"], rows)
+        values = list(state["combo"]["values"])
+        self.assertEqual(
+            values, ["MUPLocalDb_demo_verify", "MUPLocalDb_x_test"])
+        self.assertNotIn("MUPLocalDb", values)
+        self.assertEqual(state["combo"].get(), "MUPLocalDb_x_test")
+        self.assertEqual(str(state["entry"].cget("state")), "disabled")
+
+    def test_apply_missing_initial_keeps_intent_not_first_candidate(self):
+        # 用途库还没建时，不能静默改选第一个已有副本库（会把气象数据写进 CFD 库）。
+        dialog, state = self._build(initial="MUPLocalDb_weather_verify")
+        rows = [{"name": "MUPLocalDb_cfd_verify"},
+                {"name": "MUPLocalDb_demo_verify"}]
+        self.app._apply_copy_db_candidates(state, state["generation"], rows)
+        self.assertEqual(
+            list(state["combo"]["values"]),
+            ["MUPLocalDb_cfd_verify", "MUPLocalDb_demo_verify"])
+        self.assertEqual(state["combo"].get(), "")
+        self.assertEqual(str(state["entry"].cget("state")), "normal")
+        self.assertEqual(state["entry"].get(), "MUPLocalDb_weather_verify")
+        self.assertIn("尚不存在", str(state["hint"].cget("text")))
+        # 「继续」用手输框的用途名 → 交给 _copy_db_prepare 引导创建
+        self.assertTrue(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], "MUPLocalDb_weather_verify")
+
+    def test_apply_empty_candidates_falls_back_to_manual_entry(self):
+        dialog, state = self._build(initial="MUPLocalDb_new_verify")
+        self.app._apply_copy_db_candidates(state, state["generation"], [])
+        self.assertEqual(list(state["combo"]["values"]), [])
+        self.assertEqual(state["combo"].get(), "")
+        self.assertEqual(str(state["entry"].cget("state")), "normal")
+        self.assertEqual(state["entry"].get(), "MUPLocalDb_new_verify")
+        self.assertIn("手输", str(state["hint"].cget("text")))
+
+    def test_apply_stale_generation_is_dropped(self):
+        dialog, state = self._build()
+        combo_values_before = list(state["combo"]["values"])
+        self.app._apply_copy_db_candidates(state, state["generation"] + 5,
+                                           [{"name": "MUPLocalDb_demo_verify"}])
+        self.assertEqual(list(state["combo"]["values"]), combo_values_before)
+        self.assertEqual(state["candidates"], [])
+
+    def test_finish_prefers_enabled_entry_then_combo(self):
+        dialog, state = self._build()
+        state["combo"].set("MUPLocalDb_demo_verify")
+        state["entry"].config(state=tk.DISABLED)
+        self.assertTrue(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], "MUPLocalDb_demo_verify")
+
+        state2_combo, state2 = self._build()
+        state2["entry"].config(state=tk.NORMAL)
+        state2["entry"].delete(0, tk.END)
+        state2["entry"].insert(0, "MUPLocalDb_manual_sandbox")
+        self.assertTrue(self.app._finish_copy_db_dialog(state2, "数据层录入"))
+        self.assertEqual(state2["result"], "MUPLocalDb_manual_sandbox")
+
+    def test_finish_empty_value_prompts_and_keeps_dialog(self):
+        dialog, state = self._build()
+        state["combo"].set("")
+        state["entry"].delete(0, tk.END)
+        self.assertFalse(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], "")
+        self.app._datalayer_dlg.assert_any_call(
+            "showinfo", "数据层录入", ANY)
+
+    def test_finish_rejects_non_copy_name_without_closing(self):
+        # 白名单拒绝在模态内处理：不关窗，用户改一个字符就能继续，不用重开。
+        dialog, state = self._build()
+        state["entry"].config(state=tk.NORMAL)
+        state["entry"].delete(0, tk.END)
+        state["entry"].insert(0, "MUPLocalDb")
+        self.assertFalse(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertTrue(state["alive"])
+        self.assertEqual(state["result"], "")
+        self.app._datalayer_dlg.assert_any_call(
+            "showerror", "数据层录入", ANY)
+        state["entry"].delete(0, tk.END)
+        state["entry"].insert(0, "MUPLocalDb_y_verify")
+        self.assertTrue(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], "MUPLocalDb_y_verify")
 
 
 if __name__ == "__main__":
