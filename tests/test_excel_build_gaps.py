@@ -1557,6 +1557,22 @@ class TestWriterCallWarnings(unittest.TestCase):
         self.assertEqual(eb._writer_call_warnings({}), [])
         self.assertEqual(eb._writer_call_warnings(None), [])
 
+    def test_surfaces_writer_notes_without_duplicating(self):
+        # 大风场把「非密度推力曲线 GUI 显示为空」写进 data.notes 与 plan.notes；
+        # 两处同一句只报一次（链级 warnings 不该被重复刷屏）。
+        note = "推力曲线 X 的类型不是 MUPWindTurbineTypeAirDensityCurve"
+        self.assertEqual(
+            eb._writer_call_warnings({"notes": [note, " "],
+                                      "plan": {"notes": [note]}}),
+            [note])
+        # CFD 的 skip 沿用说明只在 plan.notes 里。
+        self.assertEqual(
+            eb._writer_call_warnings({"plan": {"notes": ["沿用已有 CFD 风向 270"]}}),
+            ["沿用已有 CFD 风向 270"])
+        # 形状不对的 notes 一律忽略，不抛。
+        self.assertEqual(eb._writer_call_warnings({"notes": "x", "plan": {"notes": "y"}}), [])
+        self.assertEqual(eb._writer_call_warnings({"notes": None, "plan": []}), [])
+
     def test_chain_report_surfaces_weather_conversion_warning(self):
         calls = []
         base = _rollback_runner(calls)

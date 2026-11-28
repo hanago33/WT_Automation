@@ -3351,16 +3351,34 @@ def _verify_entry_payload(result: dict) -> dict:
 def _writer_call_warnings(data: dict) -> list:
     """写者 data 里「成功路径上也该让用户看见」的提示。
 
-    目前唯一来源是 weather 的 mast-txt 转换报告：自动按 GB18030 识别、
-    XML SelectedEncoding 与文件实际编码不符等。这些不改变成败，但丢了用户就
-    不知道「这个源文件不是 UTF-8，是按 GBK 读的」。
+    来源：
+      · weather 的 mast-txt 转换报告：自动按 GB18030 识别、XML SelectedEncoding
+        与文件实际编码不符等；
+      · 写者的 notes / plan.notes：大风场「选中的推力曲线不是密度曲线，GUI 会显示
+        为空但计算仍用它」、CFD「--on-existing skip 沿用了哪几个风向」这类不改变
+        成败、丢了用户就不知道的库内事实。
     """
     if not isinstance(data, dict):
         return []
+    out: list = []
+    seen = set()
+
+    def _add(items):
+        for item in items or []:
+            text = str(item).strip()
+            if text and text not in seen:
+                seen.add(text)
+                out.append(text)
+
     conv = data.get("mast_txt_conversion")
-    if not isinstance(conv, dict):
-        return []
-    return [str(w).strip() for w in (conv.get("warnings") or []) if str(w).strip()]
+    if isinstance(conv, dict):
+        _add(conv.get("warnings"))
+    if isinstance(data.get("notes"), list):
+        _add(data["notes"])
+    plan = data.get("plan")
+    if isinstance(plan, dict) and isinstance(plan.get("notes"), list):
+        _add(plan["notes"])
+    return out
 
 
 def _looks_dependency_shaped(result: dict) -> bool:
