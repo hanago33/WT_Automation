@@ -1,13 +1,14 @@
 ﻿# encoding: utf-8
+# PCM 只读宿主：从 SQL Server（或本地 .bin 目录）反解 DataSet blob 并输出单元格。
+# 序列化/本地反解已由 mup_dataset（纯 Python）接管，这里只剩**数据库读取**——
+# sqlcmd 会把大 varbinary 截断（实测 256/16000 字符上限），必须走 .NET SqlClient。
+# 只读：不写库、不启动 MUP、不碰许可。
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('read', 'write', 'format')][string]$Action,
+  [Parameter(Mandatory = $true)][ValidateSet('read')][string]$Action,
   [string]$Server,
   [string]$Database,
   [string]$ElementIds,
-  [string]$InputJson,
-  [string]$OutDir,
   [string]$InputDir,
-  [string]$OutPath,
   # 锁等待上限（毫秒）：owner 是 mup_sql.LOCK_TIMEOUT_MS，Python 调用方显式传入，
   # 不在这里另存一份字面量（两处各自维护必然会漂移）。
   [int]$LockTimeoutMs = 30000,
@@ -22,9 +23,6 @@ $OutputEncoding = $utf8NoBom
 
 $columnNames = @('key', 'subKey', 'elementId', 'idPoint', 'labelPoint',
   'XPoint', 'YPoint', 'ZPoint', 'HPoint', 'posres', 'HZCoordType')
-$numericColumns = @('XPoint', 'YPoint', 'ZPoint', 'HPoint')
-$readFields = @('elementId', 'idPoint', 'labelPoint', 'XPoint', 'YPoint',
-  'ZPoint', 'HPoint', 'key')
 
 function Escape-Cell([object]$value) {
   if ($null -eq $value) { return '' }
@@ -34,25 +32,6 @@ function Escape-Cell([object]$value) {
 function Get-Cell([System.Data.DataRow]$row, [string]$name) {
   if ($null -eq $row -or -not $row.Table.Columns.Contains($name)) { throw "PCM 缺列 $name" }
   return [string]$row[$name]
-}
-
-function ConvertTo-Cells([object]$point) {
-  $cells = @{}
-  foreach ($name in $columnNames) {
-    $value = $point.$name
-    if ($numericColumns -contains $name) {
-      # Production stores .NET [double]->[string] (G15), never Python repr.
-      $cells[$name] = [string][double]$value
-    } else {
-      $cells[$name] = if ($null -eq $value) { '' } else { [string]$value }
-    }
-  }
-  return $cells
-}
-
-function Write-CellsUtf8([string]$path, [object[]]$rows) {
-  # $rows are already fully escaped lines; do not escape delimiters a second time.
-  [System.IO.File]::WriteAllText($path, ($rows -join "`n") + "`n", $utf8NoBom)
 }
 
 function Emit-DataRow([System.Data.DataRow]$row, [string]$elementId) {
@@ -94,25 +73,6 @@ function Read-PcmFile([string]$path, [string]$defaultElementId, [object]$formatt
   }
 }
 
-function New-PcmDataSet {
-  $culture = New-Object System.Globalization.CultureInfo(30724)
-  $ds = New-Object System.Data.DataSet('NewDataSet')
-  $ds.CaseSensitive = $false
-  $ds.Locale = $culture
-  $ds.EnforceConstraints = $true
-  $ds.RemotingFormat = [System.Data.SerializationFormat]::Binary
-  $table = New-Object System.Data.DataTable('computation_point')
-  $table.Locale = $culture
-  $table.RemotingFormat = [System.Data.SerializationFormat]::Binary
-  foreach ($name in $columnNames) {
-    $column = New-Object System.Data.DataColumn($name, [string])
-    $column.AllowDBNull = $true
-    [void]$table.Columns.Add($column)
-  }
-  [void]$ds.Tables.Add($table)
-  return $ds
-}
-
 function Protect-SqlText([string]$value) {
   return $value.Replace("'", "''")
 }
@@ -147,115 +107,60 @@ function Assert-PcmTable([object]$ds, [string]$context) {
 }
 
 try {
-  if ($Action -eq 'read') {
-    $formatter = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
-    if ($InputDir) {
-      $files = Get-ChildItem -LiteralPath $InputDir -Filter '*.bin' -File | Sort-Object Name
-      foreach ($file in $files) {
-        Read-PcmFile $file.FullName ([System.IO.Path]::GetFileNameWithoutExtension($file.Name)) $formatter
-      }
-    } else {
-      $connection = New-PcmConnection $Server $Database
-      $connection.Open()
-      try {
-        # 读校验路径保持严格读：被其他会话锁住时最多等 $LockTimeoutMs 就报错，
-        # 不再让整个写者卡在 600 秒的子进程超时上（内网 2026-11-26 实测）。
-        $lock = $connection.CreateCommand()
-        $lock.CommandText = "SET LOCK_TIMEOUT $LockTimeoutMs;"
-        [void]$lock.ExecuteNonQuery()
-        $command = $connection.CreateCommand()
-        $command.CommandText = 'SELECT Id, Label, Discriminator, PersistentComputationModel FROM dbo.Elements'
-        if ($ElementIds) {
-          $literals = @($ElementIds -split ',' | ForEach-Object {
-            $id = $_.Trim()
-            if ($id -notmatch '^[A-Za-z0-9-]{1,64}$') { throw "元素 Id 不合法: $id" }
-            "N'" + (Protect-SqlText $id) + "'"
-          })
-          if ($literals.Count -gt 0) {
-            $command.CommandText += ' WHERE Id IN (' + ($literals -join ',') + ')'
-          }
+  $formatter = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
+  if ($InputDir) {
+    $files = Get-ChildItem -LiteralPath $InputDir -Filter '*.bin' -File | Sort-Object Name
+    foreach ($file in $files) {
+      Read-PcmFile $file.FullName ([System.IO.Path]::GetFileNameWithoutExtension($file.Name)) $formatter
+    }
+  } else {
+    $connection = New-PcmConnection $Server $Database
+    $connection.Open()
+    try {
+      # 读校验路径保持严格读：被其他会话锁住时最多等 $LockTimeoutMs 就报错，
+      # 不再让整个写者卡在 600 秒的子进程超时上（内网 2026-11-26 实测）。
+      $lock = $connection.CreateCommand()
+      $lock.CommandText = "SET LOCK_TIMEOUT $LockTimeoutMs;"
+      [void]$lock.ExecuteNonQuery()
+      $command = $connection.CreateCommand()
+      $command.CommandText = 'SELECT Id, Label, Discriminator, PersistentComputationModel FROM dbo.Elements'
+      if ($ElementIds) {
+        $literals = @($ElementIds -split ',' | ForEach-Object {
+          $id = $_.Trim()
+          if ($id -notmatch '^[A-Za-z0-9-]{1,64}$') { throw "元素 Id 不合法: $id" }
+          "N'" + (Protect-SqlText $id) + "'"
+        })
+        if ($literals.Count -gt 0) {
+          $command.CommandText += ' WHERE Id IN (' + ($literals -join ',') + ')'
         }
-        $command.CommandText += ';'
-        $reader = $command.ExecuteReader()
-        try {
-          while ($reader.Read()) {
-            if ($reader.IsDBNull(3)) { continue }
-            $blob = $reader.GetValue(3)
-            if ($blob.Length -eq 0) { continue }
-            $elementId = [string]$reader.GetValue(0)
-            $label = [string]$reader.GetValue(1)
-            $ms = New-Object System.IO.MemoryStream(, [byte[]]$blob)
-            try {
-              $ds = $formatter.Deserialize($ms)
-              Assert-PcmTable $ds "元素 $label($elementId)"
-              foreach ($row in $ds.Tables[0].Rows) { Emit-DataRow $row $elementId }
-            } catch {
-              [Console]::Error.WriteLine("PCM 损坏 blob: $label($elementId): $($_.Exception.Message)")
-              throw
-            } finally {
-              $ms.Dispose()
-            }
+      }
+      $command.CommandText += ';'
+      $reader = $command.ExecuteReader()
+      try {
+        while ($reader.Read()) {
+          if ($reader.IsDBNull(3)) { continue }
+          $blob = $reader.GetValue(3)
+          if ($blob.Length -eq 0) { continue }
+          $elementId = [string]$reader.GetValue(0)
+          $label = [string]$reader.GetValue(1)
+          $ms = New-Object System.IO.MemoryStream(, [byte[]]$blob)
+          try {
+            $ds = $formatter.Deserialize($ms)
+            Assert-PcmTable $ds "元素 $label($elementId)"
+            foreach ($row in $ds.Tables[0].Rows) { Emit-DataRow $row $elementId }
+          } catch {
+            [Console]::Error.WriteLine("PCM 损坏 blob: $label($elementId): $($_.Exception.Message)")
+            throw
+          } finally {
+            $ms.Dispose()
           }
-        } finally {
-          $reader.Dispose()
         }
       } finally {
-        $connection.Dispose()
+        $reader.Dispose()
       }
+    } finally {
+      $connection.Dispose()
     }
-  } elseif ($Action -eq 'write') {
-    if (-not $InputJson -or -not $OutDir) { throw 'write 必须给 -InputJson/-OutDir' }
-    $text = [System.IO.File]::ReadAllText($InputJson, [System.Text.Encoding]::UTF8)
-    $spec = $text | ConvertFrom-Json
-    if (-not $spec.elements) { throw 'write 输入缺 elements' }
-    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-    $formatter = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter
-    foreach ($element in @($spec.elements)) {
-      $elementId = [string]$element.elementId
-      if ($elementId -notmatch '^[A-Za-z0-9-]{1,64}$') { throw "元素 Id 不合法: $elementId" }
-      $ds = New-PcmDataSet
-      $table = $ds.Tables[0]
-      $points = @($element.points)
-      # Production serializes one [string] object per distinct 'key' value and
-      # emits MemberReference for later rows. Pool only this column: pooling
-      # other columns makes the blob shorter than production.
-      $keyPool = @{}
-      foreach ($point in $points) {
-        $cells = ConvertTo-Cells $point
-        $row = $table.NewRow()
-        foreach ($name in $columnNames) {
-          if ($name -eq 'key') {
-            $keyValue = [string]$cells[$name]
-            if (-not $keyPool.ContainsKey($keyValue)) { $keyPool[$keyValue] = $keyValue }
-            $cell = $keyPool[$keyValue]
-          } else {
-            $cell = [string]$cells[$name]
-          }
-          $row[$name] = $cell
-        }
-        [void]$table.Rows.Add($row)
-      }
-      $ms = New-Object System.IO.MemoryStream
-      try {
-        $formatter.Serialize($ms, $ds)
-        $bytes = $ms.ToArray()
-      } finally {
-        $ms.Dispose()
-      }
-      $path = Join-Path $OutDir ($elementId + '.bin')
-      [System.IO.File]::WriteAllBytes($path, $bytes)
-      # Metadata is pure ASCII and includes no blob contents.
-      [Console]::Out.WriteLine("$elementId|$($bytes.Length)|$($points.Count)")
-    }
-  } elseif ($Action -eq 'format') {
-    if (-not $InputJson -or -not $OutPath) { throw 'format 必须给 -InputJson/-OutPath' }
-    $text = [System.IO.File]::ReadAllText($InputJson, [System.Text.Encoding]::UTF8)
-    $spec = $text | ConvertFrom-Json
-    $rows = foreach ($point in @($spec.points)) {
-      $cells = ConvertTo-Cells $point
-      @($columnNames | ForEach-Object { Escape-Cell $cells[$_] }) -join '|'
-    }
-    Write-CellsUtf8 $OutPath $rows
   }
   exit 0
 } catch {

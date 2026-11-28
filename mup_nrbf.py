@@ -355,8 +355,13 @@ class _Reader:
         for binary_type in binary_types:
             if binary_type in (_BT_PRIMITIVE, _BT_PRIMITIVE_ARRAY):
                 infos.append(self.cursor.u8())
-            elif binary_type in (_BT_SYSTEM_CLASS, _BT_CLASS):
+            elif binary_type == _BT_SYSTEM_CLASS:
                 infos.append(self.cursor.string())
+            elif binary_type == _BT_CLASS:
+                # ObjectUser 的类型信息 = 类名 + AssemblyId（BinaryTypeConverter.
+                # WriteTypeInfo）；SystemClass(ObjectUrt) 只有类名。漏读 assemId
+                # 会让后续成员类型整体错位（DataSet 流首字节就撞上它）。
+                infos.append((self.cursor.string(), self.cursor.i32()))
             else:
                 infos.append(None)
         return list(zip(binary_types, infos))
@@ -394,10 +399,15 @@ class _Reader:
 
     def _read_class(self, record_type: int) -> _ClassValue:
         object_id, name, names = self._read_class_info()
-        if record_type in (_RT_CLASS_WITH_MEMBERS, _RT_CLASS_WITH_MEMBERS_AND_TYPES):
+        # [MS-NRBF] ClassWithMembers = ClassInfo + LibraryId；
+        # ClassWithMembersAndTypes = ClassInfo + MemberTypeInfo + LibraryId。
+        # 两种记录的 LibraryId 位置不同，混用会让成员类型整体错位。
+        if record_type == _RT_CLASS_WITH_MEMBERS:
             self.cursor.i32()  # LibraryId
         if record_type in (_RT_SYSTEM_CLASS_WITH_MEMBERS_AND_TYPES, _RT_CLASS_WITH_MEMBERS_AND_TYPES):
             types = self._read_member_types(len(names))
+            if record_type == _RT_CLASS_WITH_MEMBERS_AND_TYPES:
+                self.cursor.i32()  # LibraryId
         elif record_type in (_RT_SYSTEM_CLASS_WITH_MEMBERS, _RT_CLASS_WITH_MEMBERS):
             # 无类型信息：成员只能是 System 类型（本模块不会产出），拒绝而不是猜。
             raise NrbfError("暂不支持无 MemberTypeInfo 的类记录（%s）" % name)
@@ -433,9 +443,13 @@ class _Reader:
         binary_type = self.cursor.u8()
         if binary_type in (_BT_PRIMITIVE, _BT_PRIMITIVE_ARRAY):
             primitive_type = self.cursor.u8()
-        elif binary_type in (_BT_SYSTEM_CLASS, _BT_CLASS):
+        elif binary_type == _BT_SYSTEM_CLASS:
             primitive_type = None
             self.cursor.string()  # 元素类名
+        elif binary_type == _BT_CLASS:
+            primitive_type = None
+            self.cursor.string()  # 元素类名
+            self.cursor.i32()     # AssemblyId（见 BinaryTypeConverter.WriteTypeInfo）
         else:
             primitive_type = None
         elements: list = []
@@ -504,7 +518,16 @@ class _Reader:
             length = self.cursor.i32()
             if length < 0 or length > 1_000_000:
                 raise NrbfError("数组长度不合理：%d" % length)
-            values = [self.cursor.string() for _ in range(length)]
+            # ArraySingleString 的元素是**记录**（BinaryObjectString /
+            # MemberReference / ObjectNull*），不是裸字符串：生产端复用同一个
+            # key 字符串实例时会写 MemberReference（PCM 金样逐字节验证）。
+            values: list = []
+            while len(values) < length:
+                value = self._read_value()
+                if isinstance(value, _NullRun):
+                    values.extend([None] * value.count)
+                else:
+                    values.append(value)
             self.objects[object_id] = values
             return values
         raise NrbfError("未知 NRBF 记录类型 %d（偏移 %d）" % (record_type, self.cursor.pos - 1))

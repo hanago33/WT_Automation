@@ -7,7 +7,6 @@ PS 序列化宿主与金样逐字节比对走可选集成测试（WT_TURBINE_PS_
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 import unittest
@@ -349,10 +348,8 @@ class TestTurbineImportUnit(unittest.TestCase):
                 self.assertEqual(res.code, t.ImportCode.DB_GUARD)
                 self.assertIn("目标库不在允许列表", res.message)
 
-    def test_run_dry_run_end_to_end_with_ps(self):
-        """PowerShell 可用时的完整 dry-run（不写库）；CI 无 PS 时跳过。"""
-        if not shutil.which("powershell"):
-            self.skipTest("powershell unavailable")
+    def test_run_dry_run_end_to_end(self):
+        """完整 dry-run（不写库）：blob 由进程内 mup_dataset 生成并反解自检。"""
         with tempfile.TemporaryDirectory() as tmp:
             wtg = _write_wtg(Path(tmp) / "a.wtg", points=GOLDEN_POINTS)
             spec = t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429",

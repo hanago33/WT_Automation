@@ -1,8 +1,8 @@
 # encoding: utf-8
 """P1-11：一个机型同一集合写 N 条不同密度曲线（解析/计划/校验/回滚/Excel 形状）。
 
-边界：纯函数与 argv/payload 形状测试，不写库、不起 PowerShell 宿主（dry-run 端到端
-单独 skip）。活体验证见 _dispatch/cc_report.md（副本库 COPY_ONLY 还原后 --apply）。
+边界：纯函数与 argv/payload 形状测试，不写库、不起子进程（blob 序列化为进程内纯
+Python，反解自检也在进程内）。活体验证见 _dispatch/cc_report.md（副本库 COPY_ONLY 还原后 --apply）。
 """
 import json
 import os
@@ -10,11 +10,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Optional
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import mup_dataset as mds
 import mup_excel_build as eb
 import mup_turbine_import as t
 
@@ -416,107 +416,68 @@ class TestCurvesJsonLoader(unittest.TestCase):
 class TestMultiDensityBlobBatch(unittest.TestCase):
     def _make_curves(self, densities: list[float]):
         curves = []
-        for d in densities:
-            pts = [t.CurvePoint(3.0 + 0.5 * i, 1000.0 * i, 0.8) for i in range(10)]
+        for idx, d in enumerate(densities):
+            # 每套功率按 idx 平移，blob 内容因此互不相同（密度本身不进 blob）。
+            pts = [t.CurvePoint(3.0 + 0.5 * i, 1000.0 * (i + idx), 0.8) for i in range(10)]
             curves.append((t.CurveSet(air_density=d, points=pts), "v1"))
         return curves
 
-    def _mock_subprocess_run(self, fail_index: Optional[int] = None,
-                             fail_error: str = "Host error",
-                             fail_rt_index: Optional[int] = None):
-        def _fake_run(command, capture_output=True, timeout=180, env=None, creationflags=0):
-            env = env or {}
-            if "BATCH_MANIFEST" in env:
-                manifest_path = Path(env["BATCH_MANIFEST"])
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                for idx, item in enumerate(manifest["items"], 1):
-                    out_d = Path(item["out_dir"])
-                    out_d.mkdir(parents=True, exist_ok=True)
-                    if fail_index is not None and idx == fail_index:
-                        (out_d / "result.txt").write_text(
-                            f"STATUS=FAIL\nERROR={fail_error}\n", encoding="utf-8")
-                        continue
-                    p_blob = f"P_{out_d.parent.name}".encode("utf-8")
-                    t_blob = f"T_{out_d.parent.name}".encode("utf-8")
-                    (out_d / "power.bin").write_bytes(p_blob)
-                    (out_d / "thrust.bin").write_bytes(t_blob)
-                    p_rt = "FAIL:locale" if (fail_rt_index is not None and idx == fail_rt_index) else "OK"
-                    res_lines = [
-                        f"POINTS={len(item['points'])}",
-                        f"POWER_LEN={len(p_blob)}",
-                        f"POWER_SHA={t._sha256_bytes(p_blob)}",
-                        f"POWER_RT={p_rt}",
-                        "POWER_GOLDEN=SKIP",
-                        f"THRUST_LEN={len(t_blob)}",
-                        f"THRUST_SHA={t._sha256_bytes(t_blob)}",
-                        "THRUST_RT=OK",
-                        "THRUST_GOLDEN=SKIP",
-                        "STATUS=OK",
-                    ]
-                    (out_d / "result.txt").write_text("\n".join(res_lines) + "\n", encoding="utf-8")
-            elif "OUT_DIR" in env:
-                out_d = Path(env["OUT_DIR"])
-                out_d.mkdir(parents=True, exist_ok=True)
-                p_blob = b"POWER_SINGLE"
-                t_blob = b"THRUST_SINGLE"
-                (out_d / "power.bin").write_bytes(p_blob)
-                (out_d / "thrust.bin").write_bytes(t_blob)
-                res_lines = [
-                    "POINTS=10",
-                    f"POWER_LEN={len(p_blob)}",
-                    f"POWER_SHA={t._sha256_bytes(p_blob)}",
-                    "POWER_RT=OK",
-                    "POWER_GOLDEN=SKIP",
-                    f"THRUST_LEN={len(t_blob)}",
-                    f"THRUST_SHA={t._sha256_bytes(t_blob)}",
-                    "THRUST_RT=OK",
-                    "THRUST_GOLDEN=SKIP",
-                    "STATUS=OK",
-                ]
-                (out_d / "result.txt").write_text("\n".join(res_lines) + "\n", encoding="utf-8")
-            return mock.MagicMock(returncode=0, stdout=b"", stderr=b"")
-        return _fake_run
-
-    def test_multi_density_single_powershell_call(self):
+    def test_multi_density_writes_independent_blobs(self):
         curves = self._make_curves([1.225, 1.1, 1.0])
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            with mock.patch("subprocess.run", side_effect=self._mock_subprocess_run()) as mock_run:
-                res = t._rebuild_curve_inputs(curves, work, lcid=30724, golden_power=None, golden_thrust=None)
+            res = t._rebuild_curve_inputs(curves, work, lcid=30724,
+                                          golden_power=None, golden_thrust=None)
 
             self.assertTrue(res.ok, res.message)
-            self.assertEqual(mock_run.call_count, 1)
             inputs = res.data["inputs"]
             self.assertEqual(len(inputs), 3)
-            # 各套 blob 互不串
-            self.assertEqual(inputs[0].power_blob, b"P_curve_01")
-            self.assertEqual(inputs[0].thrust_blob, b"T_curve_01")
-            self.assertEqual(inputs[1].power_blob, b"P_curve_02")
-            self.assertEqual(inputs[1].thrust_blob, b"T_curve_02")
-            self.assertEqual(inputs[2].power_blob, b"P_curve_03")
-            self.assertEqual(inputs[2].thrust_blob, b"T_curve_03")
             self.assertEqual([inp.air_density for inp in inputs], [1.225, 1.1, 1.0])
+            for idx, inp in enumerate(inputs):
+                data = mds.read_dataset(inp.power_blob)
+                self.assertEqual(data.table_name, "curvevalues")
+                self.assertEqual(len(data.rows), 10)
+                # 第二行：wind=3.5，power=(idx+1)MW，thrust=0.8
+                self.assertEqual(data.rows[1], (t._f32(3.5), t._f32(1.0 + idx)))
+                self.assertEqual(mds.read_dataset(inp.thrust_blob).rows[1],
+                                 (t._f32(3.5), t._f32(0.8)))
+            # 各套 blob 互不串（密度不同 → 内容不同）
+            self.assertNotEqual(inputs[0].power_blob, inputs[1].power_blob)
+            for idx in (1, 2, 3):
+                self.assertTrue((work / ("curve_%02d" % idx) / "artifacts" / "power.bin").is_file())
+            self.assertEqual(res.data["self_checks"][0]["POWER_RT"], "OK")
 
-    def test_single_density_keeps_single_run_and_old_path(self):
+    def test_single_density_keeps_single_path(self):
         curves = self._make_curves([1.225])
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            with mock.patch("subprocess.run", side_effect=self._mock_subprocess_run()) as mock_run:
-                res = t._rebuild_curve_inputs(curves, work, lcid=30724, golden_power=None, golden_thrust=None)
+            res = t._rebuild_curve_inputs(curves, work, lcid=30724,
+                                          golden_power=None, golden_thrust=None)
 
             self.assertTrue(res.ok, res.message)
-            self.assertEqual(mock_run.call_count, 1)
             inputs = res.data["inputs"]
             self.assertEqual(len(inputs), 1)
-            self.assertEqual(inputs[0].power_blob, b"POWER_SINGLE")
-            self.assertTrue((work / "artifacts" / "power.bin").is_file())
+            artifact = work / "artifacts" / "power.bin"
+            self.assertTrue(artifact.is_file())
+            self.assertEqual(inputs[0].power_blob, artifact.read_bytes())
+            self.assertEqual(len(mds.read_dataset(inputs[0].power_blob).rows), 10)
 
     def test_batch_failure_reports_failed_item_and_density(self):
         curves = self._make_curves([1.225, 1.1, 1.0])
+        real = mds.serialize_dataset
+        calls = {"count": 0}
+
+        def flaky(spec):
+            calls["count"] += 1
+            if calls["count"] == 3:  # 第 2 套的 power blob
+                raise RuntimeError("Density calculation crashed")
+            return real(spec)
+
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            with mock.patch("subprocess.run", side_effect=self._mock_subprocess_run(fail_index=2, fail_error="Density calculation crashed")):
-                res = t._rebuild_curve_inputs(curves, work, lcid=30724, golden_power=None, golden_thrust=None)
+            with mock.patch.object(t.mds, "serialize_dataset", side_effect=flaky):
+                res = t._rebuild_curve_inputs(curves, work, lcid=30724,
+                                              golden_power=None, golden_thrust=None)
 
             self.assertFalse(res.ok)
             self.assertEqual(res.code, t.ImportCode.COMPUTE)
@@ -526,10 +487,20 @@ class TestMultiDensityBlobBatch(unittest.TestCase):
 
     def test_batch_self_check_failure_reports_failed_item(self):
         curves = self._make_curves([1.225, 1.1])
+        real = t._check_blob_roundtrip
+        calls = {"count": 0}
+
+        def flaky(blob, points, mode, lcid):
+            calls["count"] += 1
+            if calls["count"] == 3:  # 第 2 套的 power 自检
+                return "FAIL:locale"
+            return real(blob, points, mode, lcid)
+
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            with mock.patch("subprocess.run", side_effect=self._mock_subprocess_run(fail_rt_index=2)):
-                res = t._rebuild_curve_inputs(curves, work, lcid=30724, golden_power=None, golden_thrust=None)
+            with mock.patch.object(t, "_check_blob_roundtrip", side_effect=flaky):
+                res = t._rebuild_curve_inputs(curves, work, lcid=30724,
+                                              golden_power=None, golden_thrust=None)
 
             self.assertFalse(res.ok)
             self.assertEqual(res.code, t.ImportCode.VERIFY)
@@ -552,13 +523,14 @@ class TestMultiDensityBlobBatch(unittest.TestCase):
                 (pts1, work / "curve_01" / "artifacts"),
                 (pts2, work / "curve_02" / "artifacts"),
             ]
-            with mock.patch("subprocess.run", side_effect=self._mock_subprocess_run()) as mock_run:
-                res = t.build_blobs_batch(items, work, lcid=30724)
-            self.assertTrue(res.ok)
-            self.assertEqual(mock_run.call_count, 1)
+            res = t.build_blobs_batch(items, work, lcid=30724)
+            self.assertTrue(res.ok, res.message)
             self.assertEqual(len(res.data["items"]), 2)
-            self.assertEqual(res.data["items"][0]["power_blob"], b"P_curve_01")
-            self.assertEqual(res.data["items"][1]["power_blob"], b"P_curve_02")
+            self.assertEqual(len(mds.read_dataset(res.data["items"][0]["power_blob"]).rows), 5)
+            self.assertEqual(mds.read_dataset(res.data["items"][1]["thrust_blob"]).rows[1],
+                             (t._f32(3.5), t._f32(0.7)))
+            self.assertNotEqual(res.data["items"][0]["power_blob"],
+                                res.data["items"][1]["power_blob"])
 
 
 if __name__ == "__main__":

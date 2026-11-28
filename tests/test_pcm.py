@@ -1,5 +1,5 @@
 # encoding: utf-8
-"""PCM point rules, PowerShell/.NET round-trip, and element importer integration."""
+"""PCM point rules, byte-exact DataSet serialization, read host, importer integration."""
 import base64
 import json
 import math
@@ -84,7 +84,6 @@ class TestPointRules(unittest.TestCase):
             pcm.assign_ids([], 0)
 
 
-@unittest.skipUnless(HAS_POWERSHELL, "Windows PowerShell/.NET DataSet host unavailable")
 class TestPcmSqlAuthEnv(unittest.TestCase):
     """PCM .NET 宿主的 SQL 认证：与 mup_sql 同口径，口令只进子进程环境。"""
 
@@ -118,7 +117,8 @@ class TestPcmSqlAuthEnv(unittest.TestCase):
         self.assertNotIn("sa", str(ctx.exception))
 
 
-class TestPowerShellIntegration(unittest.TestCase):
+class TestBlobFormatAndReadHost(unittest.TestCase):
+    """生产金样逐字节比对 + 读通道宿主行为（DB 读取仍需 PowerShell/.NET）。"""
     def test_mast_gold_blob_is_byte_exact(self):
         if GOLD_M1 is None or not GOLD_M1.is_file():
             self.skipTest("production M1 gold blob unavailable")
@@ -178,14 +178,20 @@ class TestPowerShellIntegration(unittest.TestCase):
         self.assertEqual(rows["mast-1"][0]["XPoint"], "38561055")
         self.assertEqual(rows["turbine-1"][0]["ZPoint"], "1487.38773702327")
 
-    def test_missing_powershell_fails_closed(self):
-        points = pcm.assign_ids([pcm.ElementPcm(
-            "m", "M", "mast",
-            pcm.build_element_points("m", "M", "mast", 1, 2, 90, 0))], 1)[0].points
+    def test_missing_powershell_fails_closed_for_db_read(self):
+        # 序列化已纯 Python；只有数据库 blob 读取仍需 .NET SqlClient 宿主。
         with mock.patch.object(pcm.shutil, "which", return_value=None):
             with self.assertRaises(pcm.PcmError) as ctx:
-                pcm.serialize([pcm.ElementPcm("m", "M", "mast", points)])
+                pcm.read_pcm("x_verify")
         self.assertEqual(ctx.exception.code, mw.ImportCode.UNSUPPORTED)
+
+    def test_serialize_does_not_require_powershell(self):
+        elem = pcm.assign_ids([pcm.ElementPcm(
+            "m", "M", "mast",
+            pcm.build_element_points("m", "M", "mast", 1, 2, 90, 0))], 1)[0]
+        with mock.patch.object(pcm.shutil, "which", return_value=None):
+            blob = pcm.serialize([elem])["m"]
+        self.assertTrue(blob)
 
     def test_next_ids_per_element_is_per_element_and_starts_at_one(self):
         # 编号是元素内语义（CPM 里同一 ComputationId 可挂在多个元素下），
@@ -325,7 +331,6 @@ class TestElementImportIntegration(unittest.TestCase):
         self.assertEqual(ambiguous.code, mw.ImportCode.INPUT)
         self.assertTrue(any("不唯一" in issue.message for issue in ambiguous.issues))
 
-    @unittest.skipUnless(HAS_POWERSHELL, "PowerShell needed to serialize PCM")
     def test_plan_sql_and_dry_run_summary(self):
         specs = [
             el.ElementSpec(kind="mast", label="中文塔", x=1, y=2, z=90),
