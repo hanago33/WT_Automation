@@ -636,6 +636,13 @@ def test_simple_query_synthesis_numbers_success_rows(monkeypatch, tmp_path):
     ]
     cmd = captured["cmd"]
     assert "-s" in cmd and cmd[cmd.index("-s") + 1] == "|", "综合号查询保持 | 分列"
+    sql_text = " ".join(str(x) for x in captured["cmd"])
+    sql_input = captured.get("kwargs", {}).get("input", b"")
+    if isinstance(sql_input, bytes):
+        sql_text += " " + sql_input.decode("utf-8", "ignore")
+    elif isinstance(sql_input, str):
+        sql_text += " " + sql_input
+    assert "ORDER BY o2.Date DESC, o2.Hour_Start DESC, o2.Id DESC" in " ".join(sql_text.split())
     assert _captured_logs(app) == []
 
 

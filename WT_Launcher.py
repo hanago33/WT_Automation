@@ -13067,7 +13067,7 @@ class LauncherApp:
         返回 `[{"n": int, "error": str, "date": str, "hour": str}, ...]`；
         `None` 表示 DB 不可用/查询失败，与“查询成功但没有卡”的 `[]` 严格区分
         （前者不得用于“全量当新增”）。配置类失败经 `_simple_report_db_error`
-        记一次原因。`date`/`hour` 是**执行记录的时间戳**，
+        记一次原因。`date`/`hour` 是**执行记录的时间戳**，同一秒多行时按 Hour_Start、Id 兜底排序，保证 TOP1 归属可复现，
         用来判断一条 ErrorCode 是本次运行写下的、还是上一轮的残留。
         """
         literal = str(case_prefix or "").replace("'", "''")
@@ -13082,7 +13082,7 @@ class LauncherApp:
             "ON w.ComputationObject_Id = co.Id "
             "OUTER APPLY (SELECT TOP 1 o2.ErrorCode, o2.Date, o2.Hour_Start "
             "FROM WROutputs o2 WHERE o2.WRAnalysis_Id = w.Id "
-            "ORDER BY o2.Date DESC) o "
+            "ORDER BY o2.Date DESC, o2.Hour_Start DESC, o2.Id DESC) o "
             "WHERE co.Parent_Id = '%s' ORDER BY w.SynthesisNumber;" % literal
         )
         stdout, error = _simple_run_db_query(sql, column_sep="|")
