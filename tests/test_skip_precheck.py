@@ -84,10 +84,11 @@ class FakeDb:
     """只读通道替身：模拟 element/config/site/case 四类查询，其余计数恒 1。"""
 
     def __init__(self, *, site_exists=True, elements=("M1",),
-                 configs=None, site=SITE_NAME, case=CASE_NAME):
+                 configs=None, config_links=None, site=SITE_NAME, case=CASE_NAME):
         self.site_exists = bool(site_exists)
         self.elements = list(elements)
         self.configs = dict(configs or {})       # name -> [config ids]
+        self.config_links = dict(config_links or {})  # config id -> [element ids]
         self.site = site
         self.case = case
 
@@ -96,13 +97,31 @@ class FakeDb:
         if "from dbo.elements where parent_id" in low and "convert(varbinary(max)" in low:
             rows = []
             for index, label in enumerate(self.elements, 1):
+                lu = label.upper()
+                if lu.startswith("MAP"):
+                    disc = "MTDElementMapping"
+                elif lu.startswith("M"):
+                    disc = "MTDElementMast"
+                else:
+                    disc = "MTDElementWindTurbine"
                 rows.append([
                     str(index),
                     label.encode("utf-16-le").hex().upper(),
-                    "MTDElementMast" if label.upper().startswith("M")
-                    else "MTDElementWindTurbine",
+                    disc,
                 ])
             return rows
+        if "from dbo.configurations where id=" in low:
+            match = re.search(r"where\s+id\s*=\s*N?'([^']*)'", sql, re.IGNORECASE)
+            config_id = match.group(1) if match else _literal_name(sql)
+            if config_id not in self.config_links:
+                return []
+            name = next((n for n, cids in self.configs.items() if config_id in cids), config_id)
+            return [[len(name) * 2, name.encode("utf-16-le").hex().upper()]]
+        if "from dbo.configuration_element where configurationid=" in low:
+            match = re.search(r"where\s+configurationid\s*=\s*N?'([^']*)'", sql, re.IGNORECASE)
+            config_id = match.group(1) if match else _literal_name(sql)
+            links = self.config_links.get(config_id, [])
+            return [[eid] for eid in links]
         if "select id from dbo.configurations where case_id" in low:
             name = _literal_name(sql)
             return [[config_id] for config_id in self.configs.get(name, [])]
@@ -501,6 +520,98 @@ class TestOwnerSingleSource(unittest.TestCase):
                 "MUPLocalDb_x_verify", "Mapping", site=SITE_NAME, case=CASE_NAME)
         self.assertTrue(report["checked"])
         self.assertFalse(report["exists"])
+
+
+class TestConfigPreviewFacts(unittest.TestCase):
+    """配置预检可读预览（结构化事实 + 预览摘要 + 差异报告）。"""
+
+    def test_counts_and_drawing_flag(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [
+                _element_row("M1", kind="mast"),
+                _element_row("W1", kind="turbine"),
+                _element_row("MAP1", kind="mast"),
+            ],
+            "config": [_config_row(name="Nomapping", elements="M1,W1,MAP1")],
+        })
+        report = _run(path, query=FakeDb(elements=("M1", "W1", "MAP1")))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        item = report["prechecks"]["config"]["items"][0]
+        self.assertEqual(item["element_counts"], {
+            "MTDElementMast": 1,
+            "MTDElementWindTurbine": 1,
+            "MTDElementMapping": 1,
+        })
+        self.assertTrue(item["contains_mapping"])
+        self.assertIn("绘图 1", item["element_type_summary"])
+        self.assertIn("3 个元素已解析", item["message"])
+
+    def test_replace_diff_reports_added_and_removed(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1"), _element_row("W1", kind="turbine")],
+            "config": [_config_row(name="Nomapping", elements="M1,W1", replace=True)],
+        })
+        report = _run(path, query=FakeDb(
+            elements=("M1", "W1"),
+            configs={"Nomapping": ["cfg-1"]},
+            config_links={"cfg-1": ["1", "999"]},
+        ))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        item = report["prechecks"]["config"]["items"][0]
+        diff = item["existing_diff"]
+        self.assertIsNotNone(diff)
+        self.assertEqual(diff["old_count"], 2)
+        self.assertEqual(diff["new_count"], 2)
+        self.assertEqual(diff["same_count"], 1)
+        self.assertEqual(diff["added"], [{"id": "2", "label": "W1"}])
+        self.assertEqual(diff["removed"], [{"id": "999", "label": ""}])
+        preview = report["prechecks"]["config"]["preview"][0]
+        self.assertEqual(preview["existing_diff"], diff)
+        warnings = report["prechecks"]["config"]["warnings"]
+        self.assertTrue(any("新增 1、移除 1、保持 1" in w for w in warnings))
+
+    def test_snapshot_read_error_is_note_not_blocking(self):
+        class BrokenSnapshotDb(FakeDb):
+            def __call__(self, db, sql):
+                if "from dbo.configurations where id=" in sql.lower():
+                    raise RuntimeError("snapshot read error")
+                return super().__call__(db, sql)
+
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Nomapping", elements="M1", replace=True)],
+        })
+        report = _run(path, query=BrokenSnapshotDb(
+            elements=("M1",),
+            configs={"Nomapping": ["cfg-1"]},
+        ))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        item = report["prechecks"]["config"]["items"][0]
+        self.assertEqual(item["existing_behavior"], "replace")
+        self.assertIsNone(item["existing_diff"])
+        self.assertTrue(any("同名配置元素差异未完成" in n for n in item["notes"]))
+
+    def test_unknown_precheck_preview_is_null_not_zero(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Nomapping", elements="M1")],
+        })
+        with mock.patch.object(element_io, "precheck_config",
+                               side_effect=RuntimeError("boom")):
+            report = _run(path, query=FakeDb(elements=("M1",)))
+        preview = report["prechecks"]["config"]["preview"][0]
+        self.assertIsNone(preview["element_count"])
+        self.assertIsNone(preview["element_counts"])
+        self.assertIsNone(preview["contains_mapping"])
+
+    def test_mapping_discriminator_label_matches_owner(self):
+        from mup_mapping_import import DISC_MAPPING
+        self.assertIn(DISC_MAPPING, element_io._CONFIG_DISC_LABEL)
+        self.assertEqual(element_io._CONFIG_DISC_LABEL[DISC_MAPPING], "绘图")
 
 
 if __name__ == "__main__":

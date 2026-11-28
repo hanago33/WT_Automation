@@ -701,6 +701,13 @@ def apply_plan(db: str, plan: ElementPlan,
 
 _DISC_LABEL = {disc: _KIND_LABEL[kind] for kind, disc in DISC_BY_KIND.items()}
 
+# 配置预览的显示标签：判别值 → 中文。绘图判别值的 owner 是
+# mup_mapping_import.DISC_MAPPING；本模块被 mapping 模块 import，不能反向 import，
+# 所以这里按同一观测值做显示映射；tests 里锁定它与 mup_mapping_import.DISC_MAPPING
+# 一致，避免两处漂移。
+_CONFIG_DISC_LABEL = dict(_DISC_LABEL)
+_CONFIG_DISC_LABEL["MTDElementMapping"] = "绘图"
+
 
 def _decode_utf16_hex(token: Optional[str]) -> str:
     """sqlcmd hex 通道回读的 nvarchar 原值（mw._sql_text 的逆操作）。
@@ -744,12 +751,13 @@ def resolve_config_elements_facts(db: str, site_id: str, site_name: str,
     「事实」分开：预检需要知道「缺了哪几个」，而写者只需要一句可读的拒绝原因。
     """
     facts: dict = {"resolved": [], "missing": [], "ambiguous": [], "duplicated": [],
-                   "available": "", "error": None, "issues": []}
+                   "available": "", "error": None, "issues": [], "index": []}
     try:
         index = _site_element_index(db, site_id, query_rows)
     except Exception as exc:
         facts["error"] = f"无法读取目标库: {exc}"
         return facts
+    facts["index"] = index
     facts["available"] = "、".join(
         "%s(%s)" % (e["label"], _DISC_LABEL.get(e["discriminator"], e["discriminator"]))
         for e in index) or "(无)"
@@ -846,7 +854,9 @@ class ConfigPlan:
         }
 
 
-def _snapshot_config(db: str, config_id: str) -> tuple[Optional[dict], Optional[str]]:
+def _snapshot_config(db: str, config_id: str,
+                     query_rows: Optional[Callable] = None
+                     ) -> tuple[Optional[dict], Optional[str]]:
     """旧配置行快照（Id + Name 原值 + 旧连接行）。
 
     Name 原值走 hex 回读（DATALENGTH 判 NULL）：还原时必须写回**库内原值**，而不是
@@ -854,11 +864,15 @@ def _snapshot_config(db: str, config_id: str) -> tuple[Optional[dict], Optional[
     用输入值还原会把让位前的行悄悄改名。
     """
     lit = mw._sql_literal
-    rows = mw._query_rows(
-        db,
-        "SELECT CASE WHEN Name IS NULL THEN -1 ELSE DATALENGTH(Name) END, "
-        "ISNULL(CONVERT(varchar(max), CONVERT(varbinary(max), Name), 2), '') "
-        "FROM dbo.Configurations WHERE Id=" + lit(config_id) + ";")
+    query = query_rows or mw._query_rows
+    try:
+        rows = query(
+            db,
+            "SELECT CASE WHEN Name IS NULL THEN -1 ELSE DATALENGTH(Name) END, "
+            "ISNULL(CONVERT(varchar(max), CONVERT(varbinary(max), Name), 2), '') "
+            "FROM dbo.Configurations WHERE Id=" + lit(config_id) + ";")
+    except Exception as exc:
+        return None, "快照旧配置失败（%s）" % exc
     if not rows:
         return None, "快照旧配置失败（查无此行）: " + config_id
     r = rows[0]
@@ -866,9 +880,12 @@ def _snapshot_config(db: str, config_id: str) -> tuple[Optional[dict], Optional[
         name = None if int(r[0]) < 0 else _decode_utf16_hex(r[1] if len(r) > 1 else "")
     except (ValueError, TypeError, IndexError) as exc:
         return None, "快照旧配置失败（回读无法解析: %s）" % exc
-    links = [str(x[0]) for x in mw._query_rows(
-        db, "SELECT ElementId FROM dbo.Configuration_Element WHERE ConfigurationId="
-        + lit(config_id) + ";")]
+    try:
+        links = [str(x[0]) for x in query(
+            db, "SELECT ElementId FROM dbo.Configuration_Element WHERE ConfigurationId="
+            + lit(config_id) + ";")]
+    except Exception as exc:
+        return None, "快照旧配置失败（%s）" % exc
     return {"id": config_id, "name": name, "links": links}, None
 
 
@@ -1024,6 +1041,7 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
         "resolved_elements": [], "pending_elements": [], "missing_elements": [],
         "ambiguous_elements": [], "duplicated_elements": [],
         "existing_config_ids": [], "existing_behavior": "unknown",
+        "existing_diff": None,
         "site_checked": False, "message": "",
     }
     if not name:
@@ -1076,6 +1094,17 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
     report["resolved_elements"] = [
         {"id": str(e["id"]), "label": e["label"], "discriminator": e["discriminator"]}
         for e in facts["resolved"]]
+    counts: dict[str, int] = {}
+    for e in facts["resolved"]:
+        disc = str(e.get("discriminator") or "")
+        counts[disc] = counts.get(disc, 0) + 1
+    report["element_counts"] = counts
+    report["contains_mapping"] = counts.get("MTDElementMapping", 0) > 0
+    report["contains_wind_turbine"] = counts.get(DISC_TURBINE, 0) > 0
+    report["contains_mast"] = counts.get(DISC_MAST, 0) > 0
+    report["element_type_summary"] = "、".join(
+        "{} {}".format(_CONFIG_DISC_LABEL.get(disc, disc), n)
+        for disc, n in counts.items()) or "（无元素）"
     pending = [key for key in facts["missing"] if key in declared]
     missing_nowhere = [key for key in facts["missing"] if key not in declared]
     report["pending_elements"] = pending
@@ -1126,6 +1155,21 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
             report["notes"].append(
                 "同名配置已存在，replace=true：本步将先删后建（旧配置行与连接行快照进"
                 "回滚脚本，失败可还原）")
+            old, serr = _snapshot_config(db, existing[0], query_rows)
+            if serr:
+                report["notes"].append("同名配置元素差异未完成（{}）；不影响本预检判据".format(serr))
+            elif old is not None:
+                new_ids = [str(e["id"]) for e in facts["resolved"]]
+                old_set, new_set = set(old["links"]), set(new_ids)
+                label_of = {str(e["id"]): e["label"] for e in facts["index"]}
+                report["existing_diff"] = {
+                    "old_count": len(old_set), "new_count": len(new_set),
+                    "same_count": len(old_set & new_set),
+                    "added": [{"id": i, "label": label_of.get(i, "")}
+                              for i in new_ids if i not in old_set],
+                    "removed": [{"id": i, "label": label_of.get(i, "")}
+                                for i in old["links"] if i not in new_set],
+                }
         else:
             report["existing_behavior"] = "create"
 
@@ -1138,10 +1182,13 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
     report["ok"] = not report["blocking"]
     if report["ok"]:
         report["message"] = (
-            "配置「{}」可建（{} 个元素已解析{}；{}）".format(
+            "配置「{}」可建（{} 个元素已解析：{}；{}）".format(
                 name, len(report["resolved_elements"]),
-                "，{} 个待 element 步创建".format(len(pending)) if pending else "",
-                report["existing_behavior"]))
+                report["element_type_summary"], report["existing_behavior"]))
+        if report["existing_diff"]:
+            diff = report["existing_diff"]
+            report["message"] += "；与库内同名配置相比：新增 {}、移除 {}、保持 {}".format(
+                len(diff["added"]), len(diff["removed"]), diff["same_count"])
     else:
         report["message"] = "；".join(report["blocking"])
     return report

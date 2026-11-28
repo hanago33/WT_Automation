@@ -5419,6 +5419,7 @@ def _config_step_precheck(tables: dict, db: str,
     report: dict = {
         "step": "config", "rows": len(rows), "status": "no_rows",
         "ok": True, "blocking": [], "warnings": [], "items": [],
+        "preview": [],
         "created_configs": [], "skip_kind": "", "reason": "",
     }
     if not rows:
@@ -5457,6 +5458,24 @@ def _config_step_precheck(tables: dict, db: str,
                 item["status"] = "blocked"
                 item["message"] = "；".join(item["blocking"])
         report["items"].append(item)
+        # 预检没完成（读库失败/自身异常）时预览必须是未知（None），不能把「没算出来」
+        # 显示成 0 个元素、无绘图——下游会误判配置内容。
+        unknown = item.get("status") == "unknown"
+        report["preview"].append({
+            "row": row.get("_row"), "config_name": name, "site": site, "case": case,
+            "element_count": None if unknown else len(item.get("resolved_elements") or []),
+            "element_counts": None if unknown else dict(item.get("element_counts") or {}),
+            "contains_mapping": None if unknown else bool(item.get("contains_mapping")),
+            "existing_behavior": item.get("existing_behavior"),
+            "existing_diff": item.get("existing_diff"),
+        })
+        if item.get("existing_diff") and item.get("existing_behavior") == "replace":
+            d = item["existing_diff"]
+            report["warnings"].append(
+                "config 第 {} 行「{}」replace 将先删后建：库内 {} 个 → 本次 {} 个"
+                "（新增 {}、移除 {}、保持 {}）".format(
+                    row.get("_row"), name, d["old_count"], d["new_count"],
+                    len(d["added"]), len(d["removed"]), d["same_count"]))
         if name:
             report["created_configs"].append(
                 {"site": site, "name": name, "row": row.get("_row")})
