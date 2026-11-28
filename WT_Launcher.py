@@ -4683,56 +4683,44 @@ class LauncherApp:
         self._simple_update_work_dir_label()
 
 
-        # 远程协同与扩展工具（右对齐）
-        self.btn_simple_flow_graph = tk.Button(
-            toolbar_top, text="🗺 流程图", command=self._open_flow_graph,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+        # 远程协同与扩展工具（右对齐，2026-11-28 收纳）
+        # 低频/管理面入口收进「⚙ 更多 ▾」菜单，第一行只留项目上下文（左）与
+        # 连接状态（右：模式按钮 + 当前配置标签）。安全/状态相关（本机/远程切换、
+        # 当前连接显示）常驻；菜单项命令逐一映射到原 handler（见 _simple_more_menu_specs）。
+        self._simple_more_menu_specs = [
+            ("⚡ 全链构建（高级参数）…", self._simple_excel_chain),
+            ("🔗 提交链路", self._submit_chain_to_remote_queue),
+            None,  # 分隔线：链路类 / 队列与工具类
+            ("📊 任务与监控", self.open_task_queue),
+            ("🧰 独立工具", self.open_independent_tools),
+            None,
+            ("🔌 连接配置（MUP 库/Vault/HPC）", self.open_mup_profile_dialog),
+            ("⚡ 测试连接（远程任务队列）", self._simple_test_connection),
+            None,
+            ("🗺 流程图", self._open_flow_graph),
+        ]
+        self.btn_simple_more = tk.Menubutton(
+            toolbar_top, text="⚙ 更多 ▾", relief=tk.FLAT,
+            bg=theme["secondary"], fg=theme["text"],
             padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
             activebackground=theme["secondary_active"],
         )
-        self.btn_simple_flow_graph.pack(side=tk.RIGHT, padx=(4, 0))
-
-        self.btn_simple_submit_chain = tk.Button(
-            toolbar_top, text="🔗 提交链路", command=self._submit_chain_to_remote_queue,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["secondary_active"],
+        more_menu = tk.Menu(
+            self.btn_simple_more, tearoff=0,
+            bg=theme.get("card", "#ffffff"), fg=theme["text"],
+            activebackground=theme.get("secondary_active", "#e2e8f0"),
+            activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
         )
-        self.btn_simple_submit_chain.pack(side=tk.RIGHT, padx=(4, 0))
+        for item in self._simple_more_menu_specs:
+            if item is None:
+                more_menu.add_separator()
+            else:
+                text, command = item
+                more_menu.add_command(label=text, command=command)
+        self.btn_simple_more.config(menu=more_menu)
+        self._simple_more_menu = more_menu
+        self.btn_simple_more.pack(side=tk.RIGHT, padx=(4, 0))
 
-        self.btn_simple_test_conn = tk.Button(
-            toolbar_top, text="⚡ 测试连接", command=self._simple_test_connection,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_simple_test_conn.pack(side=tk.RIGHT, padx=(4, 0))
-
-        self.btn_task_monitor = tk.Button(
-            toolbar_top, text="📊 任务与监控", command=self.open_task_queue,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_task_monitor.pack(side=tk.RIGHT, padx=(4, 0))
-
-        self.btn_independent_tools = tk.Button(
-            toolbar_top, text="🧰 独立工具", command=self.open_independent_tools,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_independent_tools.pack(side=tk.RIGHT, padx=(4, 0))
-
-        # MUP 连接配置：数据库 / Vault / HPC 一处切换。
-        # 与右边“测试连接”（测远程任务队列）区分开，这里管的是 MUP 自己那套连接。
-        self.btn_mup_profile = tk.Button(
-            toolbar_top, text="🔌 连接配置", command=self.open_mup_profile_dialog,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_mup_profile.pack(side=tk.RIGHT, padx=(4, 0))
         if not hasattr(self, "mup_profile_var"):
             self.mup_profile_var = tk.StringVar(value="")
         self.mup_profile_label = tk.Label(
