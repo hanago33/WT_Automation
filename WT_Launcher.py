@@ -14056,6 +14056,21 @@ class LauncherApp:
     MAPPING_DEFAULT_HEIGHT = 125.0
     MAPPING_DEFAULT_STEP = 100.0
 
+    # CFD 热稳定度类别号 → 中文标签（保存时映射回写者认识的数值）。
+    # 与专家模式高级参数表单（_wizard_open_advanced_settings）里 cfdStability 的
+    # 标签表保持一致——向导页本轮（2026-11-28）冻结未改，故此处保留一份拷贝；
+    # 两处语义同源（mup_cfd_import 的类别号：-1=全部层，2=中性…），改动需同步。
+    CFD_STABILITY_CHOICES = (
+        ("-1", "全部层（-1）"),
+        ("0", "不稳定（0）"),
+        ("2", "中性（2）"),
+        ("4", "近稳定（4）"),
+        ("6", "稳定（6）"),
+        ("7", "强稳定第 1 层（7）"),
+        ("8", "强稳定第 2 层（8）"),
+        ("9", "强稳定第 3 层（9）"),
+    )
+
     _ELEMENT_KIND_LABEL = {"mast": "测风点", "turbine": "风机", "result": "结果点"}
 
     def _datalayer_dlg(self, kind, label, message, **kwargs):
@@ -14803,6 +14818,128 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._datalayer_dlg("showinfo", label, "无法从工程目录名得到站点名，请重新填写。")
             return ""
         return value
+
+    @classmethod
+    def _cfd_stability_value(cls, text):
+        """标签或数值文本 → 稳定度类别号。空/留空 → None（表单默认）；非法 → ValueError。
+
+        数值兼容：手输旧数值（如 "2"、"-1"）原样接受；标签（"中性（2）"）映射回
+        数值，映射表即 CFD_STABILITY_CHOICES（与专家模式高级参数表单同源）。
+        """
+        raw = str(text or "").strip()
+        if not raw or raw.startswith("（留空"):
+            return None
+        mapping = {lbl: int(val) for val, lbl in cls.CFD_STABILITY_CHOICES}
+        if raw in mapping:
+            return mapping[raw]
+        return int(raw)
+
+    def _datalayer_ask_stability(self, label):
+        """热稳定度选择：readonly 标签下拉 + 数值手输兼容。返回 (aborted, value)。
+
+        value=None 表示「留空 = 表单默认」（沿用 askstring 时代的留空语义）；
+        取消（关闭/Esc/取消）→ (True, None)，调用方原样 return（与旧版一致）。
+        模态仅在真实 Tk root + theme 齐备时启用；测试替身走 askstring 降级，
+        提示语保持「热稳定度类别号」路由可命中。
+        """
+        root = getattr(self, "root", None)
+        if not isinstance(root, tk.Misc) or not getattr(self, "theme", None):
+            text = simpledialog.askstring(
+                label, "热稳定度类别号（留空 = 表单默认，本机 2=“2 - 中性”；-1 = 不分桶）：",
+                initialvalue="")
+            if text is None:
+                return True, None
+            try:
+                return False, self._cfd_stability_value(text)
+            except ValueError:
+                self._datalayer_dlg(
+                    "showerror", label, "热稳定度需要整数类别号：{}".format(text))
+                return True, None
+
+        theme = self.theme
+        dialog = tk.Toplevel(root)
+        dialog.title(label)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 560, 220)
+
+        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text="热稳定度", font=("Microsoft YaHei UI", 13, "bold"),
+            bg=theme["bg"], fg=theme["text"], anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            body,
+            text="从下拉选类别（标签映射回数值）；或在下方手输数值（兼容旧输入）。\n"
+                 "留空/不选 = 表单默认；-1 = 全部层（不分桶）。",
+            font=("Microsoft YaHei UI", 9), bg=theme["bg"],
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=500,
+        ).pack(fill=tk.X, pady=(6, 10))
+
+        combo = ttk.Combobox(
+            body, state="readonly", width=24, font=("Microsoft YaHei UI", 9),
+            values=["（留空 = 表单默认）"] + [lbl for _val, lbl in self.CFD_STABILITY_CHOICES],
+        )
+        combo.current(0)
+        combo.pack(fill=tk.X)
+
+        num_row = tk.Frame(body, bg=theme["bg"])
+        num_row.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(num_row, text="数值手输:", bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        num_entry = tk.Entry(num_row, width=12, font=("Microsoft YaHei UI", 9),
+                             relief=tk.FLAT, highlightthickness=1,
+                             highlightbackground=theme["border"])
+        num_entry.pack(side=tk.LEFT, padx=(6, 0))
+
+        state = {"aborted": True, "value": None}
+
+        def _close():
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        def _finish():
+            raw = str(num_entry.get() or "").strip()
+            if raw:
+                try:
+                    state["value"] = self._cfd_stability_value(raw)
+                except ValueError:
+                    self._datalayer_dlg(
+                        "showerror", label, "热稳定度需要整数类别号：{}".format(raw))
+                    return
+            else:
+                try:
+                    state["value"] = self._cfd_stability_value(combo.get())
+                except ValueError:
+                    self._datalayer_dlg(
+                        "showerror", label, "热稳定度需要整数类别号：{}".format(combo.get()))
+                    return
+            state["aborted"] = False
+            _close()
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM)
+        tk.Button(
+            buttons, text="取消", command=_close,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=16, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            buttons, text="继续", command=_finish,
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme.get("success_hover", "#059669"),
+        ).pack(side=tk.RIGHT)
+        dialog.protocol("WM_DELETE_WINDOW", _close)
+        dialog.bind("<Escape>", lambda _event: _close())
+        root.wait_window(dialog)
+        return bool(state["aborted"]), state["value"]
 
     def _datalayer_result_text(self, res):
         """ImportResult → 可操作摘要：直接展示负载里的 rollback/clash/verify/产物目录。
@@ -16268,19 +16405,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             if not directions:
                 self._datalayer_dlg("showerror", label, "风向列表为空不会生成任何计算对象。")
                 return
-        stability_text = simpledialog.askstring(
-            label, "热稳定度类别号（留空 = 表单默认，本机 2=“2 - 中性”；-1 = 不分桶）：",
-            initialvalue="", parent=getattr(self, "root", None))
-        if stability_text is None:
+        # 热稳定度：readonly 下拉（标签与专家模式高级参数表单同源）+ 数值手输兼容。
+        aborted, stability = self._datalayer_ask_stability(label)
+        if aborted:
             return
-        stability = None
-        if str(stability_text).strip():
-            try:
-                stability = int(str(stability_text).strip())
-            except ValueError:
-                self._datalayer_dlg("showerror", label,
-                                    "热稳定度需要整数类别号：{}".format(stability_text))
-                return
         overrides = {}
         # 迭代次数/核数在快照里按整数解释：这两个框走整数收口，非数字在这里就弹回。
         for attr, prompt in (("iterations", "最大迭代次数"),
