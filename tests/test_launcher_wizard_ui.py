@@ -2673,8 +2673,10 @@ class WizardProdSessionGrantTests(unittest.TestCase):
 
     def _start(self, ask, typed="MUPLocalDb"):
         """点一次「开始全链构建」：对话桩 + 同步线程（库检查不连 SQL）。"""
-        ask.return_value = typed
-        with patch.object(WT_Launcher.simpledialog, "askstring", ask), \
+        mock_instance = MagicMock()
+        mock_instance.show.return_value = (typed is not None and str(typed).strip().lower() in ("muplocaldb", "mupdb"))
+        ask.return_value = mock_instance
+        with patch("wt_wizard_dialogs.DangerConfirmDialog", ask), \
                 patch.object(WT_Launcher.threading, "Thread", _SyncStartThread):
             self.app._wizard_start()
             self.root.update()
@@ -2689,8 +2691,10 @@ class WizardProdSessionGrantTests(unittest.TestCase):
         self._start(ask)
         self.assertEqual(ask.call_count, 1)
         self.assertEqual(self.app._wizard_launch_chain.call_count, 1)
-        prompt = ask.call_args.args[1]
-        self.assertIn("本会话内对同一目标库不再重复询问", prompt)
+        call_kwargs = ask.call_args.kwargs
+        call_args = ask.call_args.args
+        note = call_kwargs.get("note") or (call_args[3] if len(call_args) > 3 else "")
+        self.assertIn("本会话内对同一目标库不再重复询问", note)
         self._start(ask)
         self.assertEqual(ask.call_count, 1)          # 第二次不再弹窗
         self.assertEqual(self.app._wizard_launch_chain.call_count, 2)
@@ -2788,14 +2792,21 @@ class WizardProdSessionGrantTests(unittest.TestCase):
     def test_register_gate_keeps_its_own_prompt(self):
         """资料库登记复用同一道门，但不享受会话授权、文案也不带免问承诺。"""
         self._select_prod_db()
-        ask = MagicMock(return_value="MUPLocalDb")
-        with patch.object(WT_Launcher.simpledialog, "askstring", ask):
+        mock_dlg_cls = MagicMock()
+        mock_instance = MagicMock()
+        mock_instance.show.return_value = True
+        mock_dlg_cls.return_value = mock_instance
+        with patch("wt_wizard_dialogs.DangerConfirmDialog", mock_dlg_cls):
             ok = self.app._wizard_confirm_prod_write(
                 "MUPLocalDb", detail="本次会把选中的 vault 文件登记行写入主库。")
         self.assertTrue(ok)
-        prompt = ask.call_args.args[1]
-        self.assertIn("登记行写入主库", prompt)
-        self.assertNotIn("本会话内对同一目标库不再重复询问", prompt)
+        self.assertEqual(mock_dlg_cls.call_count, 1)
+        kwargs = mock_dlg_cls.call_args.kwargs
+        args = mock_dlg_cls.call_args.args
+        detail = kwargs.get("detail") or (args[2] if len(args) > 2 else "")
+        note = kwargs.get("note") or (args[3] if len(args) > 3 else "")
+        self.assertIn("登记行写入主库", detail)
+        self.assertNotIn("本会话内对同一目标库不再重复询问", note)
         self.assertIsNone(self.app._wizard_prod_session_grant_for("MUPLocalDb"))
 
 
@@ -2868,6 +2879,150 @@ class SimpleModeChainSyncTests(unittest.TestCase):
             tuple(texts[1:]),
             ("元素", "绘图 / 计算域", "元素配置"),
             msg="元素卡 chips 应与全链页词表逐字一致")
+
+
+class TestWizardP0Enhancements(unittest.TestCase):
+    """P0-A 全链向导增强测试集。
+
+    覆盖：
+      1. 主 CTA 软门禁三态：空目录/空库名 disabled；二者非空 normal，即使未检查库；
+      2. 生产主库视觉分流与会话授权条：警告盒显隐、授权条显隐、撤销授权只清内存且提示；
+      3. 步骤 3 长说明折叠：默认隐藏、展开后原文可见；
+      4. 运行选项完整性：所有 Checkbutton 变量与默认值保持不变；
+      5. 失败卡呈现：失败时展开显示 failed_sheet、根因摘要与建议，点击「到分步修复」仍调用 _wizard_goto_fix。
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app.root = self.root
+        self.app.theme = wt_theme.get_palette()
+        self.app.project_work_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.app.project_work_dir, True)
+        self.app.project_params = {}
+        self.app.mup_profile_var = tk.StringVar(value="")
+        self.app._datalayer_dlg = MagicMock()
+        self.app._append_log = MagicMock()
+        self.app._simple_set_status_safe = MagicMock()
+        self.app.open_mup_profile_dialog = MagicMock()
+        self.app._simple_select_work_dir = MagicMock()
+        self.app._simple_pick_directory = MagicMock(return_value="")
+        self.app._switch_ui_mode = MagicMock()
+        self.app._excel_chain_start = MagicMock()
+        self.app._wizard_refresh_db_list_async = MagicMock()
+        self.app._wizard_launch_chain = MagicMock()
+        self.app._wizard_db_health = MagicMock(return_value={
+            "state": "usable", "exists": True, "identity_count": 1, "prod": False,
+            "message": "副本库可用。",
+        })
+        self._db_list_patch = patch.object(
+            WT_Launcher.LauncherApp, "_copy_db_list", return_value=[])
+        self._db_list_patch.start()
+        self.addCleanup(self._db_list_patch.stop)
+        self.container = tk.Frame(self.root)
+        self.container.pack()
+        self.addCleanup(self.container.destroy)
+        self.app._build_wizard_panel(self.container)
+
+    def test_cta_soft_gate_states(self):
+        # 1. 初始状态：work_dir 有效，db 有默认值 -> NORMAL
+        self.app.wizard_db_var.set("test_db")
+        self.app._wizard_update_cta_state()
+        self.assertEqual(self.app.btn_wizard_start.cget("state"), tk.NORMAL)
+
+        # 2. 库名为空 -> DISABLED
+        self.app.wizard_db_var.set("")
+        self.app._wizard_update_cta_state()
+        self.assertEqual(self.app.btn_wizard_start.cget("state"), tk.DISABLED)
+
+        # 3. 库名非空但项目文件夹为空 -> DISABLED
+        self.app.wizard_db_var.set("test_db")
+        self.app.project_work_dir = ""
+        self.app._wizard_update_cta_state()
+        self.assertEqual(self.app.btn_wizard_start.cget("state"), tk.DISABLED)
+
+        # 4. 目录不存在 -> DISABLED
+        self.app.project_work_dir = r"Z:\non_existent_folder_9999"
+        self.app._wizard_update_cta_state()
+        self.assertEqual(self.app.btn_wizard_start.cget("state"), tk.DISABLED)
+
+    def test_prod_warning_box_and_grant_bar_revoke(self):
+        # 普通副本库：警告盒与授权条隐藏
+        self.app.wizard_db_var.set("MUPLocalDb_verify")
+        self.app._wizard_db_text_changed()
+        self.assertFalse(self.app.wizard_prod_warning_box.winfo_manager())
+        self.assertFalse(self.app.wizard_prod_grant_bar.winfo_manager())
+
+        # 切换为主库：警告盒显示，但尚未授权所以授权条隐藏
+        self.app.wizard_db_var.set("MUPLocalDb")
+        self.app._wizard_db_text_changed()
+        self.assertEqual(self.app.wizard_prod_warning_box.winfo_manager(), "pack")
+        self.assertFalse(self.app.wizard_prod_grant_bar.winfo_manager())
+
+        # 模拟获得授权：授权条显示
+        self.app._wizard_grant_prod_session("MUPLocalDb")
+        self.assertEqual(self.app.wizard_prod_grant_bar.winfo_manager(), "pack")
+        self.assertIn("生产主库", self.app.wizard_prod_grant_label.cget("text"))
+
+        # 点击撤销授权：授权被清空，授权条隐藏，状态栏提示
+        self.app._wizard_revoke_prod_grant()
+        self.assertIsNone(self.app._wizard_prod_session_grant)
+        self.assertEqual(self.app._wizard_prod_confirmed_for, "")
+        self.assertFalse(self.app.wizard_prod_grant_bar.winfo_manager())
+        self.assertIn("已撤销主库写入授权", self.app.wizard_run_status_var.get())
+
+    def test_notes_toggle_and_variables_preserved(self):
+        # 运行选项变量仍在
+        self.assertIsInstance(self.app.wizard_dry_run_var, tk.BooleanVar)
+        self.assertIsInstance(self.app.wizard_vault_preflight_var, tk.BooleanVar)
+        self.assertIsInstance(self.app.wizard_skip_synthesis_var, tk.BooleanVar)
+        self.assertIsInstance(self.app.wizard_send_cfd_var, tk.BooleanVar)
+        self.assertIsInstance(self.app.wizard_send_synthesis_var, tk.BooleanVar)
+
+        # 默认折叠隐藏
+        self.assertFalse(self.app.wizard_notes_collapsible.winfo_manager())
+        self.assertIn("▸", self.app.wizard_notes_toggle.cget("text"))
+
+        # 点击展开
+        self.app._wizard_toggle_notes()
+        self.assertEqual(self.app.wizard_notes_collapsible.winfo_manager(), "pack")
+        self.assertIn("▾", self.app.wizard_notes_toggle.cget("text"))
+        self.assertIn("说明：新站点从零建综合", self.app.wizard_notes_label.cget("text"))
+
+        # 再次点击收起
+        self.app._wizard_toggle_notes()
+        self.assertFalse(self.app.wizard_notes_collapsible.winfo_manager())
+
+    def test_failure_reason_card_displays_and_invokes_goto_fix(self):
+        # 模拟全链失败
+        report = {
+            "steps": [
+                {"sheet": "project", "status": "ok", "rows": 1},
+                {"sheet": "cfd", "status": "failed", "message": "CFD 网格剖分失败"},
+            ],
+            "failure_stage": "cfd",
+        }
+        self.app._excel_chain_last_report = report
+        self.app._wizard_last_error = "CFD 错误"
+        self.app._wizard_on_finish("全链构建", 1, report)
+
+        self.assertEqual(self.app._wizard_last_failed_sheet, "cfd")
+        self.assertEqual(self.app.wizard_fail_reason_card.winfo_manager(), "pack")
+        self.assertIn("CFD 对象", self.app.wizard_fail_stage_label.cget("text"))
+        self.assertIn("CFD 错误", self.app.wizard_fail_reason_label.cget("text"))
+        self.assertIn("分步执行修复", self.app.wizard_fail_next_label.cget("text"))
+
+        # 点击「到分步执行修复」
+        self.app._wizard_goto_fix()
+        self.app._switch_ui_mode.assert_called_once_with("simple", focus_section="cfd")
+
+        # 再次成功运行则隐藏失败卡
+        success_report = {"steps": [{"sheet": "project", "status": "ok", "rows": 1}]}
+        self.app._excel_chain_last_report = success_report
+        self.app._wizard_on_finish("全链构建", 0, success_report)
+        self.assertFalse(self.app.wizard_fail_reason_card.winfo_manager())
 
 
 if __name__ == "__main__":
