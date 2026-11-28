@@ -1286,7 +1286,10 @@ class TestSqlTextTurbineBatchB(unittest.TestCase):
 
 
 class TestTurbineRunSqlAuthAndGuards(unittest.TestCase):
-    """P1-2: turbine _run_sql 认证通道与 MUP_PROD_DBS 门禁测试（fake subprocess，不连库）。"""
+    """P1-2: turbine _run_sql 认证通道与 MUP_PROD_DBS 门禁测试（fake subprocess，不连库）。
+
+    sqlcmd 的唯一执行者是 mup_sql（t._run_sql 只是委托），所以截获点是 mup_sql.subprocess。
+    """
 
     def test_run_sql_argv_contains_user_not_password(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1309,7 +1312,7 @@ class TestTurbineRunSqlAuthAndGuards(unittest.TestCase):
             with unittest.mock.patch.dict(os.environ, {
                 "MUP_SQL_USER": "sa",
                 "MUP_SQL_PASSWORD_FILE": str(pwd_file),
-            }), unittest.mock.patch.object(t.subprocess, "run", side_effect=fake_run):
+            }), unittest.mock.patch.object(t.mup_sql.subprocess, "run", side_effect=fake_run):
                 ok, _out, _err = t._run_sql("MUPLocalDb_mupx_verify", "SELECT 1")
 
             self.assertTrue(ok)
@@ -1338,7 +1341,7 @@ class TestTurbineRunSqlAuthAndGuards(unittest.TestCase):
             with unittest.mock.patch.dict(os.environ, {
                 "MUP_SQL_USER": "sa",
                 "MUP_SQL_PASSWORD_FILE": str(pwd_file),
-            }), unittest.mock.patch.object(t.subprocess, "run", side_effect=fake_run):
+            }), unittest.mock.patch.object(t.mup_sql.subprocess, "run", side_effect=fake_run):
                 t._run_sql("MUPLocalDb_mupx_verify", "SELECT 1")
 
             self.assertIsNotNone(seen.get("env"))
