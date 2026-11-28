@@ -52,6 +52,7 @@ build_host.bat
 | `MUP_SEND_MUP_DIR` | 否 | `H:\Program Files\Meteodyn\MeteodynUniverse` → `C:\Program Files\Meteodyn\MeteodynUniverse` → `MUP_INSTALL_DIR` | MUP 安装目录（宿主从这里加载 DLL） |
 | `MUP_SEND_SETTINGS` | 否 | `<MUP_DIR>\PROD_MUPSmartClient.ini` | 套件配置文件；兼容回退 `MUP_SETTINGS` |
 | `MUP_SEND_VAULT_URI` | 是 | **无默认值** | 远端文件库 URI，例如 `ftp://user@host:21`；兼容回退 `MUP_SB_VAULT` |
+| `MUP_SEND_FTP_PASSWORD` | 否 | — | FTP vault 口令（明文）。由 Python 层从 `MUP_FTP_PW` 或 `MUP_FTP_PW_FILE`（首行）解析后注入；宿主内部反射设置 `MTDRemoteFileVault.Credentials`；**绝不打印、绝不进 argv、绝不落盘**；日志只记 `ftpPassword=<set|none>`；兼容回退 `MUP_FTP_PW` |
 | `MUP_SEND_HPC_URL` | `cfd`/`wra` | — | 集群地址，例如 `https://host` |
 | `MUP_SEND_HPC_LOGIN` | `cfd`/`wra` | — | 集群登录名 |
 | `MUP_SEND_HPC_PASSWORD` | `cfd`/`wra` | — | 集群口令（**明文**）。宿主内部用 `MUPConfigurationHPCSettings.SetPassword` 加密后使用；**绝不打印、绝不落盘**；兼容回退 `MUP_HPC_PW` |
@@ -69,7 +70,7 @@ build_host.bat
 | `MUP_SEND_EVENTS` | 否 | — | JSONL 事件文件路径（同时写 stdout） |
 | `MUP_SEND_LOG` | 否 | — | 人类可读日志路径 |
 
-**脱敏**：连接串中的 `Password=` / `Pwd=`、HPC 口令、以及 vault URI 中的 userinfo
+**脱敏**：连接串中的 `Password=` / `Pwd=`、HPC 口令、FTP 口令（`MUP_SEND_FTP_PASSWORD` / `MUP_FTP_PW`）、以及 vault URI 中的 userinfo
 （`ftp://user:<PASSWORD>@host`）在日志和事件里一律替换为 `<REDACTED>`。
 
 `fetch` 模式**不读** `MUP_SEND_CASE` / `MUP_SEND_SUBJECT` / `MUP_SEND_LOGIN` /

@@ -857,6 +857,22 @@ class TestCredentialResolution(unittest.TestCase):
         self.assertNotIn("MUP_SEND_INSECURE_TLS", apply_env)
         self.assertEqual(apply_env["MUP_SEND_TIMEOUT_MIN"], "240")
 
+    def test_build_host_env_ftp_password(self):
+        env_with_pw = msh.build_host_env(
+            {}, kind="fetch", db_conn="", case_id="", subject_id="", login="",
+            mode=msh.MODE_APPLY, vault_uri="ftp://v", hpc_url="", hpc_login="",
+            hpc_password="", timeout_min=1, poll_seconds=1,
+            events_path="", log_path="", ftp_password="s3cret")
+        self.assertEqual(env_with_pw.get("MUP_SEND_FTP_PASSWORD"), "s3cret")
+
+        env_none_pw = msh.build_host_env(
+            {"MUP_SEND_FTP_PASSWORD": "old"}, kind="fetch", db_conn="",
+            case_id="", subject_id="", login="", mode=msh.MODE_APPLY,
+            vault_uri="ftp://v", hpc_url="", hpc_login="", hpc_password="",
+            timeout_min=1, poll_seconds=1, events_path="", log_path="",
+            ftp_password=None)
+        self.assertNotIn("MUP_SEND_FTP_PASSWORD", env_none_pw)
+
 
 # ---------------------------------------------------------------------------
 # 配置缺失 → config_error，不调宿主

@@ -39,6 +39,13 @@ def main():
     spec = json.loads(os.environ.get("FAKE_FETCH_SPEC") or "{}")
     time.sleep(float(os.environ.get("FAKE_SLEEP") or 0))
 
+    if os.environ.get("FAKE_ENV_DUMP"):
+        try:
+            with open(os.environ["FAKE_ENV_DUMP"], "w", encoding="utf-8") as dump_fh:
+                json.dump(dict(os.environ), dump_fh)
+        except Exception:
+            pass
+
     _emit(events_path, {
         "event": "stage",
         "stage": "fetch",
@@ -48,7 +55,8 @@ def main():
                 "MUP_HPC_PW", "MUP_SEND_HPC_PASSWORD", "MUP_SB_CONN",
                 "MUP_SEND_CONN", "MUP_SQL_USER", "MUP_SQL_PASSWORD_FILE",
                 "SQLCMDPASSWORD", "MUP_SEND_DB_CONN", "MUP_SEND_VAULT_URI",
-                "MUP_SEND_SETTINGS",
+                "MUP_SEND_SETTINGS", "MUP_FTP_PW", "MUP_FTP_PW_FILE",
+                "MUP_SEND_FTP_PASSWORD",
             )
         },
     })
@@ -99,7 +107,8 @@ def main():
                 "MUP_HPC_PW", "MUP_SEND_HPC_PASSWORD", "MUP_SB_CONN",
                 "MUP_SEND_CONN", "MUP_SQL_USER", "MUP_SQL_PASSWORD_FILE",
                 "SQLCMDPASSWORD", "MUP_SEND_DB_CONN", "MUP_SEND_VAULT_URI",
-                "MUP_SEND_SETTINGS",
+                "MUP_SEND_SETTINGS", "MUP_FTP_PW", "MUP_FTP_PW_FILE",
+                "MUP_SEND_FTP_PASSWORD",
             )
         },
     })
