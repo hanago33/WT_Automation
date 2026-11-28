@@ -545,6 +545,7 @@ namespace MupSendHost
         public string MupDir = "";
         public string SettingsFile = "";
         public string VaultUri = "";
+        public string FtpPassword = "";
         public string HpcUrl = "";
         public string HpcLogin = "";
         public string HpcPassword = "";
@@ -616,6 +617,7 @@ namespace MupSendHost
                 + " login=" + _o.Login + " mupDir=" + _o.MupDir
                 + " settings=" + _o.SettingsFile
                 + " vault=" + Redact.VaultUri(_o.VaultUri)
+                + " ftpPassword=" + (String.IsNullOrEmpty(_o.FtpPassword) ? "none" : "set")
                 + " hpc=" + _o.HpcUrl + " hpcLogin=" + _o.HpcLogin
                 + " template=" + _o.HpcTemplate + " version=" + _o.HpcVersion + " apiMode=" + _o.HpcApiMode
                 + " timeoutMin=" + _o.TimeoutMinutes + " pollSec=" + _o.PollSeconds
@@ -676,6 +678,12 @@ namespace MupSendHost
             if (_o.Subjects.Count == 0 && _o.Subject != null) _o.Subjects.Add(_o.Subject);
             _o.Login = Env.GetAny(new string[] { "MUP_SEND_LOGIN", "MUP_SB_LOGIN" });
             _o.VaultUri = Env.GetAny(new string[] { "MUP_SEND_VAULT_URI", "MUP_SB_VAULT" });
+            _o.FtpPassword = Env.GetAny(new string[] { "MUP_SEND_FTP_PASSWORD", "MUP_FTP_PW" });
+            if (String.IsNullOrEmpty(_o.FtpPassword))
+            {
+                string pwFile = Env.Get("MUP_FTP_PW_FILE");
+                if (pwFile != null) _o.FtpPassword = ReadFirstLineOrNull(pwFile, problems);
+            }
             _o.HpcUrl = Env.Get("MUP_SEND_HPC_URL");
             _o.HpcLogin = Env.Get("MUP_SEND_HPC_LOGIN");
             _o.HpcPassword = Env.GetAny(new string[] { "MUP_SEND_HPC_PASSWORD", "MUP_HPC_PW" });
@@ -733,7 +741,22 @@ namespace MupSendHost
             try
             {
                 Uri v = new Uri(_o.VaultUri);
-                if (!String.IsNullOrEmpty(v.UserInfo))
+                if (!v.IsFile)
+                {
+                    if (!String.IsNullOrEmpty(v.UserInfo) && v.UserInfo.IndexOf(':') >= 0)
+                    {
+                        problems.Add("vault URI 内嵌口令不被接受: " + Redact.VaultUri(_o.VaultUri));
+                    }
+                    else if (String.IsNullOrEmpty(v.UserInfo) && !String.IsNullOrEmpty(_o.FtpPassword))
+                    {
+                        problems.Add("FTP password was provided but the vault URI carries no user name");
+                    }
+                    else if (!String.IsNullOrEmpty(v.UserInfo))
+                    {
+                        _log.Line("vault URI carries user info; it will never be printed or stored verbatim");
+                    }
+                }
+                else if (!String.IsNullOrEmpty(v.UserInfo))
                 {
                     _log.Line("vault URI carries user info; it will never be printed or stored verbatim");
                 }
@@ -742,6 +765,44 @@ namespace MupSendHost
             {
                 problems.Add("MUP_SEND_VAULT_URI is not a valid URI: " + ex.Message);
             }
+        }
+
+        private string ReadFirstLineOrNull(string path, List<string> problems)
+        {
+            if (String.IsNullOrEmpty(path))
+            {
+                if (problems != null) problems.Add("MUP_FTP_PW_FILE path is empty");
+                return null;
+            }
+            if (!File.Exists(path))
+            {
+                if (problems != null) problems.Add("MUP_FTP_PW_FILE not found: " + path);
+                return null;
+            }
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (StreamReader reader = new StreamReader(fs, Encoding.UTF8, true))
+                {
+                    string line = reader.ReadLine();
+                    if (line == null || line.Length == 0)
+                    {
+                        if (problems != null) problems.Add("MUP_FTP_PW_FILE is empty: " + path);
+                        return null;
+                    }
+                    return line.TrimEnd(new char[] { '\r', '\n' });
+                }
+            }
+            catch (Exception ex)
+            {
+                if (problems != null) problems.Add("cannot read MUP_FTP_PW_FILE: " + path + " (" + ex.GetType().Name + ")");
+                return null;
+            }
+        }
+
+        private string ReadFirstLineOrNull(string path)
+        {
+            return ReadFirstLineOrNull(path, null);
         }
 
         private string ResolveMupDir()
@@ -1013,7 +1074,12 @@ namespace MupSendHost
 
             // ---- vault ------------------------------------------------------
             object vault = BuildVault();
-            if (vault == null) return ExitCodes.RuntimeError;
+            if (vault == null)
+            {
+                EmitStage("vault", false, "vault initialization failed");
+                EmitResult(false, ExitCodes.ConfigError, "config_error", -1, -1, -1);
+                return ExitCodes.ConfigError;
+            }
             EmitStage("vault", true, Redact.VaultUri(_o.VaultUri));
 
             // ---- fetch mode -------------------------------------------------
@@ -1564,6 +1630,31 @@ namespace MupSendHost
                 _log.Line("vault kind=local root=" + uri.LocalPath);
                 return local;
             }
+            // Remote vault branch (ftps/ftp/http/https)
+            string userInfo = uri.UserInfo;
+            string user = "";
+            if (!String.IsNullOrEmpty(userInfo))
+            {
+                if (userInfo.IndexOf(':') >= 0)
+                {
+                    _log.Line("CONFIG ERROR: vault URI 内嵌口令不被接受: " + Redact.VaultUri(_o.VaultUri));
+                    return null;
+                }
+                user = Uri.UnescapeDataString(userInfo);
+                if (user.IndexOf(':') >= 0)
+                {
+                    _log.Line("CONFIG ERROR: vault URI 内嵌口令不被接受: " + Redact.VaultUri(_o.VaultUri));
+                    return null;
+                }
+            }
+
+            bool hasPassword = !String.IsNullOrEmpty(_o.FtpPassword);
+            if (String.IsNullOrEmpty(user) && hasPassword)
+            {
+                _log.Line("CONFIG ERROR: FTP password was provided but the vault URI carries no user name");
+                return null;
+            }
+
             Type vaultType = Reflect.FindType(_types, "MTDRemoteFileVault");
             if (vaultType == null)
             {
@@ -1576,6 +1667,32 @@ namespace MupSendHost
                 _log.Line("MTDRemoteFileVault failed: " + Reflect.Flatten((Exception)vault));
                 return null;
             }
+
+            if (!String.IsNullOrEmpty(user))
+            {
+                PropertyInfo credProp = vaultType.GetProperty("Credentials", BindingFlags.Public | BindingFlags.Instance);
+                if (credProp == null || credProp.GetSetMethod() == null)
+                {
+                    _log.Line("CONFIG ERROR: MTDRemoteFileVault.Credentials property is missing or not writable");
+                    return null;
+                }
+                try
+                {
+                    NetworkCredential cred = new NetworkCredential(user, _o.FtpPassword ?? "", "");
+                    credProp.SetValue(vault, cred, null);
+                }
+                catch (Exception ex)
+                {
+                    _log.Line("CONFIG ERROR: setting MTDRemoteFileVault.Credentials failed: " + Reflect.Flatten(ex));
+                    return null;
+                }
+                _log.Line("vault credentials: user presented, password=" + (hasPassword ? "set" : "none"));
+            }
+            else
+            {
+                _log.Line("vault credentials: anonymous (no user)");
+            }
+
             return vault;
         }
 

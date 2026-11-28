@@ -34,7 +34,9 @@
   · 口令绝不进 argv / 日志 / receipt 明文：HPC 口令只从 ``MUP_HPC_PW`` 或
     ``MUP_HPC_PW_FILE``（首行）读；SQL 连接串按 ``mup_sql`` 约定组装
     （``MUP_SQL_USER`` + ``MUP_SQL_PASSWORD_FILE`` → ``Integrated Security``
-    或 ``User ID/Password``），全程只经环境变量传给宿主。所有输出统一脱敏
+    或 ``User ID/Password``），全程只经环境变量传给宿主；FTP 口令 ``MUP_FTP_PW`` /
+    ``MUP_FTP_PW_FILE`` 由调用方解析后经 ``MUP_SEND_FTP_PASSWORD`` 交给宿主
+    （不进 argv）。所有输出统一脱敏
     （``Password=``、URI userinfo、已知口令字面量）。
   · ``--apply`` 红线（10d）：CFD 已有结果（``CFDResultFiles`` 行数 > 0）拒绝
     重发；综合已有结果（``WROutputs.ExecutionStatus=2``，**不用**
@@ -300,7 +302,7 @@ def build_host_env(base_env, *, kind, db_conn, case_id, subject_id, login, mode,
                    vault_uri, hpc_url, hpc_login, hpc_password,
                    timeout_min, poll_seconds, events_path, log_path,
                    mup_dir=None, settings=None, insecure_tls=False,
-                   subject_ids=None):
+                   subject_ids=None, ftp_password=None):
     """按 C# 宿主契约注入 MUP_SEND_* 环境变量（os.environ 副本 + 覆盖）。
 
     口令只经本函数写进环境变量副本；调用方必须把 ``Popen`` 的 argv 限制为
@@ -343,6 +345,10 @@ def build_host_env(base_env, *, kind, db_conn, case_id, subject_id, login, mode,
         env["MUP_SEND_INSECURE_TLS"] = "1"
     else:
         env.pop("MUP_SEND_INSECURE_TLS", None)
+    if ftp_password:
+        env["MUP_SEND_FTP_PASSWORD"] = str(ftp_password)
+    else:
+        env.pop("MUP_SEND_FTP_PASSWORD", None)
     return env
 
 

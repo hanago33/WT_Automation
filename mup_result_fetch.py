@@ -473,17 +473,60 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
     _truncate(log_path, warnings)
     _truncate(events_path, warnings)
 
+    import mup_ftp_vault
+    from urllib.parse import urlsplit
+
+    # 判断口令来源（基于 pop 前的 base_env）
+    if base_env.get("MUP_FTP_PW"):
+        auth_source = "MUP_FTP_PW 内联"
+    elif base_env.get("MUP_FTP_PW_FILE"):
+        auth_source = "MUP_FTP_PW_FILE 首行 ({})".format(base_env.get("MUP_FTP_PW_FILE"))
+    else:
+        auth_source = "匿名/空口令"
+
+    try:
+        ftp_password = mup_ftp_vault.resolve_password(base_env)
+    except mup_ftp_vault.FtpVaultConfigError as exc:
+        receipt["checks"].append(_chk("ftp_auth", False, str(exc)))
+        warnings.append("FTP 口令配置错误: {}".format(exc))
+        return msh.redact_value(receipt, secrets)
+
+    if ftp_password:
+        secrets.append(ftp_password)
+
+    vault_username = ""
+    try:
+        vault_username = urlsplit(resolved_vault).username or ""
+    except Exception:
+        pass
+
+    if ftp_password and not vault_username:
+        receipt["checks"].append(_chk(
+            "ftp_user", False,
+            "MUP_FTP_PW/MUP_FTP_PW_FILE 已配置，但 vault URI 没有用户名；"
+            "请把连接配置的 vault URI 写成 ftp://<user>@<host>:21"))
+        warnings.append(
+            "MUP_FTP_PW/MUP_FTP_PW_FILE 已配置，但 vault URI 没有用户名；"
+            "请把连接配置的 vault URI 写成 ftp://<user>@<host>:21")
+        return msh.redact_value(receipt, secrets)
+
+    receipt["checks"].append(_chk("ftp_auth", True, auth_source))
+    if vault_username:
+        receipt["checks"].append(_chk("ftp_user", True, "用户: {}".format(vault_username)))
+
     # fetch 不需要 HPC 凭据：即使调用方环境里有，也不交给子进程。
+    # 也不把 MUP_FTP_PW / MUP_FTP_PW_FILE 交给子进程（宿主只收 MUP_SEND_FTP_PASSWORD）。
     for key in ("MUP_HPC_PW", "MUP_HPC_PW_FILE", "MUP_SB_CONN",
                 "MUP_SEND_CONN", "MUP_SQL_USER", "MUP_SQL_PASSWORD_FILE",
-                "SQLCMDPASSWORD"):
+                "SQLCMDPASSWORD", "MUP_FTP_PW", "MUP_FTP_PW_FILE"):
         base_env.pop(key, None)
     host_env = msh.build_host_env(
         base_env, kind="fetch", db_conn=db_conn, case_id="", subject_id="",
         login="", mode=msh.MODE_APPLY, vault_uri=resolved_vault,
         hpc_url="", hpc_login="", hpc_password="", timeout_min=1.0,
         poll_seconds=1.0, events_path=events_path, log_path=log_path,
-        mup_dir=resolved_mup_dir, settings=resolved_settings)
+        mup_dir=resolved_mup_dir, settings=resolved_settings,
+        ftp_password=ftp_password)
     host_env["MUP_SEND_FETCH_FILES"] = ";".join(item.file_id for item in selected)
     host_env["MUP_SEND_FETCH_OUT"] = str(out.resolve())
     if overwrite:

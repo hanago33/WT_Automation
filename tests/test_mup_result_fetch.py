@@ -411,6 +411,103 @@ class FetchTestCase(unittest.TestCase):
         checks = {c["name"]: c for c in receipt["checks"]}
         self.assertFalse(checks["parse_synthesis"]["ok"])
 
+    # ------------------------------------------------------------------
+    # FTP Vault 认证与凭据通道
+    # ------------------------------------------------------------------
+    def test_fetch_results_passes_ftp_password_and_redacts(self):
+        dump_file = str(Path(self.tmp.name) / "child_env.json")
+        pw_secret = "mup_s3cret_vault_pw_xyz"
+        env_extra = {
+            "MUP_FTP_PW": pw_secret,
+            "MUP_FTP_PW_FILE": str(Path(self.tmp.name) / "ignored_pw_file.txt"),
+            "FAKE_ENV_DUMP": dump_file,
+        }
+        receipt, _ = self.run_fetch(
+            [_result_row()],
+            {FILE_ID: {"name": WRP_NAME, "content": WRP_BYTES.decode("utf-8")}},
+            env_extra=env_extra)
+        self.assertEqual(receipt["exitCode"], 0)
+        self.assertTrue(Path(dump_file).is_file())
+        child_env = json.loads(Path(dump_file).read_text(encoding="utf-8"))
+        # 断言 MUP_SEND_FTP_PASSWORD 等于环境里 MUP_FTP_PW 的值
+        self.assertEqual(child_env.get("MUP_SEND_FTP_PASSWORD"), pw_secret)
+        # 断言 MUP_FTP_PW / MUP_FTP_PW_FILE 没有传给子进程
+        self.assertNotIn("MUP_FTP_PW", child_env)
+        self.assertNotIn("MUP_FTP_PW_FILE", child_env)
+        # 断言 receipt 的 JSON 文本里不含该口令明文
+        receipt_json = json.dumps(receipt, ensure_ascii=False)
+        self.assertNotIn(pw_secret, receipt_json)
+        # 校验 ftp_auth 检查存在且为内联
+        checks = {c["name"]: c for c in receipt["checks"]}
+        self.assertTrue(checks["ftp_auth"]["ok"])
+        self.assertIn("MUP_FTP_PW 内联", checks["ftp_auth"]["detail"])
+
+    def test_fetch_results_password_file_missing_fails_closed(self):
+        missing_file = str(Path(self.tmp.name) / "no_such_pw_file.txt")
+        receipt, _ = self.run_fetch(
+            [_result_row()],
+            env_extra={"MUP_FTP_PW_FILE": missing_file})
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["reason"], "config_error")
+        checks = {c["name"]: c for c in receipt["checks"]}
+        self.assertFalse(checks["ftp_auth"]["ok"])
+        self.assertIn("不存在", checks["ftp_auth"]["detail"])
+        self.assertIsNone(receipt["host"]["startedAt"], "未拉起宿主")
+
+    def test_fetch_results_password_file_empty_fails_closed(self):
+        empty_file = Path(self.tmp.name) / "empty_pw_file.txt"
+        empty_file.write_text("\r\nsecond line\r\n", encoding="utf-8")
+        receipt, _ = self.run_fetch(
+            [_result_row()],
+            env_extra={"MUP_FTP_PW_FILE": str(empty_file)})
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["reason"], "config_error")
+        checks = {c["name"]: c for c in receipt["checks"]}
+        self.assertFalse(checks["ftp_auth"]["ok"])
+        self.assertIn("首行为空", checks["ftp_auth"]["detail"])
+        self.assertIsNone(receipt["host"]["startedAt"], "未拉起宿主")
+
+    def test_fetch_results_password_with_no_username_fails_closed(self):
+        pw_secret = "secret_pass_no_user_123"
+        # URI 没有用户名
+        no_user_uri = "ftp://10.102.96.50:21"
+        receipt, _ = self.run_fetch(
+            [_result_row()],
+            env_extra={
+                "MUP_FTP_PW": pw_secret,
+                "MUP_SEND_VAULT_URI": no_user_uri,
+            })
+        self.assertFalse(receipt["ok"])
+        self.assertEqual(receipt["exitCode"], 2)
+        self.assertEqual(receipt["reason"], "config_error")
+        checks = {c["name"]: c for c in receipt["checks"]}
+        self.assertFalse(checks["ftp_user"]["ok"])
+        self.assertIn("没有用户名", checks["ftp_user"]["detail"])
+        receipt_json = json.dumps(receipt, ensure_ascii=False)
+        self.assertNotIn(pw_secret, receipt_json)
+        self.assertIsNone(receipt["host"]["startedAt"], "未拉起宿主")
+
+    def test_fetch_results_uri_user_without_password_anonymous(self):
+        dump_file = str(Path(self.tmp.name) / "child_env_anon.json")
+        user_uri = "ftp://anonymous_user@10.102.96.50:21"
+        receipt, _ = self.run_fetch(
+            [_result_row()],
+            {FILE_ID: {"name": WRP_NAME, "content": WRP_BYTES.decode("utf-8")}},
+            env_extra={
+                "MUP_SEND_VAULT_URI": user_uri,
+                "FAKE_ENV_DUMP": dump_file,
+            })
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["exitCode"], 0)
+        checks = {c["name"]: c for c in receipt["checks"]}
+        self.assertTrue(checks["ftp_auth"]["ok"])
+        self.assertIn("匿名", checks["ftp_auth"]["detail"])
+        self.assertTrue(Path(dump_file).is_file())
+        child_env = json.loads(Path(dump_file).read_text(encoding="utf-8"))
+        self.assertNotIn("MUP_SEND_FTP_PASSWORD", child_env)
+
 
 if __name__ == "__main__":
     unittest.main()
