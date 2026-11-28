@@ -7,9 +7,9 @@
 
   .wtg（Windographer XML） + 元参数（名称/型号/曲线版本名/认证等级/访问级别）
       -> Python 解析 DataPoint（唯一解析方）
-      -> PowerShell + .NET DataSet 重建两条 PersistedValues blob
-         （BinaryFormatter + RemotingFormat=Binary + CultureInfo(30724)，
-          依据 2026-11-04 zcode/antigravity 双验证：与 GUI 金样 6491/6491 byte-diff=0）
+      -> 纯 Python 重建两条 PersistedValues blob（mup_dataset：.NET DataSet +
+         BinaryFormatter + RemotingFormat=Binary + CultureInfo(30724)；金样与生产
+         blob 逐字节相同，不再拉起 PowerShell/.NET 子进程）
       -> 12 行子树写入 8 张 WTType* 表（WTType / CurveCollection×4 / HubCollection /
          DocumentCollection / Certification / Design / Curve×2 / Version）
 
@@ -24,7 +24,7 @@
 ----
   · 默认 dry-run：只解析、只产出 plan.json / *.bin / *.sql，不写库。
   · 写库必须 --apply，且 --db 必须显式；默认拒绝 MUPLocalDb，除非 --danger-write-prod。
-  · 不启动 MUP、不触 HASP/GUI；PowerShell 仅做 .NET 序列化（独立子进程）。
+  · 不启动 MUP、不触 HASP/GUI；blob 序列化为进程内纯 Python（mup_dataset）。
   · 单事务 + 回滚脚本 + 写后校验（行数 + blob 逐字节比对）；同名类型默认拒绝（fail-closed），
     `--on-existing skip` 可跳过导入、沿用库内既有机型（要求认证/设计/功率/推力齐全），
     `--on-existing replace` 把旧行改名归档（<name>~old-<8hex>，保留旧 Id 与既有引用）
@@ -61,9 +61,7 @@ import argparse
 import copy
 import hashlib
 import json
-import os
 import struct
-import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
@@ -71,6 +69,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import mup_dataset as mds
 import mup_sql
 import mup_text_decode as mtd
 import mup_weather_import as mw  # _sql_text（用户可输中文文本字面量，批次B 公共实现）
@@ -753,160 +752,64 @@ def derive_design(points: list[CurvePoint]) -> DerivedDesign:
     )
 
 
-# --- blob 重建（PowerShell + .NET DataSet，双验证 byte-exact 配方）------------
-# 序列化函数体（单套宿主与批量宿主共用同一份文本）：两条路径写出同一曲线时
-# 必须字节相同，函数体绝不能各存一份——否则日后只改一侧就会静默漂移。
-# 修改这里后必须重跑 tests/test_turbine_import.py 的 PS 真机 dry-run，以及
-# tests/test_turbine_multidensity.py 的批量等价用例。
-_PS_BLOB_CORE = r'''
-function Convert-Point([object]$p, [string]$mode) {
-  $bin = [single]$p.bin
-  if ($mode -eq 'power') { $val = [single]([double]$p.power / 1000.0) }
-  else { $val = [single]$p.ct }
-  return ,@($bin, $val)
-}
-
-function Build-Blob([object[]]$points, [string]$mode, [Globalization.CultureInfo]$loc, [string]$outPath) {
-  $ds = New-Object System.Data.DataSet
-  $ds.RemotingFormat = [System.Data.SerializationFormat]::Binary
-  $ds.Locale = $loc
-  $dt = New-Object System.Data.DataTable
-  $dt.TableName = 'curvevalues'
-  $dt.Locale = $loc
-  $null = $dt.Columns.Add('bin', [single])
-  $null = $dt.Columns.Add('value', [single])
-  foreach ($p in $points) {
-    $pair = Convert-Point $p $mode
-    $null = $dt.Rows.Add($pair[0], $pair[1])
-  }
-  $null = $ds.Tables.Add($dt)
-  $ms = New-Object IO.MemoryStream
-  $fmt = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
-  $fmt.Serialize($ms, $ds)
-  $bytes = $ms.ToArray()
-  [IO.File]::WriteAllBytes($outPath, $bytes)
-  return ,$bytes
-}
-
-function Check-Roundtrip([byte[]]$bytes, [object[]]$points, [string]$mode, [Globalization.CultureInfo]$loc) {
-  $fmt = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
-  $ms = New-Object IO.MemoryStream (,$bytes)
-  $ds = $fmt.Deserialize($ms)
-  if ($ds.Tables.Count -ne 1) { return 'FAIL:tables' }
-  $t = $ds.Tables[0]
-  if ($t.TableName -ne 'curvevalues') { return 'FAIL:tablename' }
-  if ($t.Columns[0].ColumnName -ne 'bin' -or $t.Columns[1].ColumnName -ne 'value') { return 'FAIL:columns' }
-  if ($t.Rows.Count -ne $points.Count) { return 'FAIL:rows' }
-  for ($i = 0; $i -lt $t.Rows.Count; $i++) {
-    $pair = Convert-Point $points[$i] $mode
-    if (-not ($t.Rows[$i][0] -eq $pair[0])) { return ('FAIL:bin@' + $i) }
-    if (-not ($t.Rows[$i][1] -eq $pair[1])) { return ('FAIL:value@' + $i) }
-  }
-  if ($ds.Locale.LCID -ne $loc.LCID) { return 'FAIL:locale' }
-  return 'OK'
-}
-
-function Compare-Golden([byte[]]$bytes, [string]$goldenPath) {
-  if ([string]::IsNullOrEmpty($goldenPath) -or -not ([IO.File]::Exists($goldenPath))) { return 'SKIP' }
-  $g = [IO.File]::ReadAllBytes($goldenPath)
-  if ($g.Length -ne $bytes.Length) { return ('FAIL:len ' + $g.Length + '!=' + $bytes.Length) }
-  $d = 0; $first = -1
-  for ($i = 0; $i -lt $g.Length; $i++) {
-    if ($g[$i] -ne $bytes[$i]) { $d++; if ($first -lt 0) { $first = $i } }
-  }
-  if ($d -eq 0) { return 'OK' }
-  return ('FAIL:diff ' + $d + '@offset' + $first)
-}
-'''
-
-PS_SCRIPT = r'''
-$ErrorActionPreference = 'Stop'
-$out = $env:OUT_DIR
-New-Item -ItemType Directory -Force -Path $out | Out-Null
-Add-Type -AssemblyName System.Data
-$lines = New-Object System.Collections.Generic.List[string]
-function Emit($k, $v) { $lines.Add([string]$k + "=" + [string]$v) }
-''' + _PS_BLOB_CORE + r'''
-try {
-  $loc = New-Object Globalization.CultureInfo ([int]$env:LCID)
-  $json = [IO.File]::ReadAllText($env:POINTS_JSON, [Text.Encoding]::UTF8) | ConvertFrom-Json
-  $pts = @($json.points)
-  Emit 'POINTS' $pts.Count
-
-  foreach ($spec in @(@('power', 'GOLDEN_POWER'), @('thrust', 'GOLDEN_THRUST'))) {
-    $mode = $spec[0]
-    $golden = [Environment]::GetEnvironmentVariable($spec[1])
-    $outPath = Join-Path $out ($mode + '.bin')
-    $bytes = Build-Blob $pts $mode $loc $outPath
-    $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
-    Emit ($mode.ToUpper() + '_LEN') $bytes.Length
-    Emit ($mode.ToUpper() + '_SHA') (([BitConverter]::ToString($sha)) -replace '-', '')
-    Emit ($mode.ToUpper() + '_RT') (Check-Roundtrip $bytes $pts $mode $loc)
-    Emit ($mode.ToUpper() + '_GOLDEN') (Compare-Golden $bytes $golden)
-    # 反解 TSV 供人工/测试核对（列：bin=value 原样文本）
-    $fmt2 = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
-    $ms2 = New-Object IO.MemoryStream (,$bytes)
-    $ds2 = $fmt2.Deserialize($ms2)
-    $sb = New-Object Text.StringBuilder
-    foreach ($r in $ds2.Tables[0].Rows) {
-      [void]$sb.AppendLine($r[0].ToString() + [char]9 + $r[1].ToString())
-    }
-    [IO.File]::WriteAllText((Join-Path $out ($mode + '_rows.tsv')), $sb.ToString(), [Text.Encoding]::UTF8)
-  }
-  Emit 'STATUS' 'OK'
-} catch {
-  Emit 'STATUS' 'FAIL'
-  Emit 'ERROR' $_.Exception.Message
-}
-[IO.File]::WriteAllLines((Join-Path $out 'result.txt'), $lines, [Text.Encoding]::UTF8)
-'''
+# --- blob 重建（纯 Python .NET DataSet 序列化，字节级对齐 BinaryFormatter）----
+# 机型 PersistedValues 是 .NET DataSet（表 curvevalues，两列 Single）的
+# BinaryFormatter 流。历史实现每次拉起 PowerShell/.NET 序列化（真机实测约 1.7s）；
+# 现由 mup_dataset 直接写同一线格式——turbine_0..3 金样、pcm_3 与生产 blob 均
+# 逐字节相同，格式证据与限制见 mup_dataset 模块 docstring。
+# 产物文件（power.bin / thrust.bin / result.txt）保持原路径与键名供人工核对；
+# 反解自检与金样比对仍在写后执行，不通过就 fail-closed。
+_BLOB_TABLE = "curvevalues"
+_BLOB_COLUMNS = (mds.ColumnSpec("bin", "single"), mds.ColumnSpec("value", "single"))
 
 
-PS_BATCH_SCRIPT = r'''
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Data
-''' + _PS_BLOB_CORE + r'''
-$loc = New-Object Globalization.CultureInfo ([int]$env:LCID)
-$jsonText = [IO.File]::ReadAllText($env:BATCH_MANIFEST, [Text.Encoding]::UTF8)
-$manifest = $jsonText | ConvertFrom-Json
+def _blob_cells(points: list[CurvePoint], mode: str) -> tuple[tuple[float, float], ...]:
+    """与历史宿主 Convert-Point 同序：bin=wind_speed，value=power/1000 或 ct。"""
+    rows: list[tuple[float, float]] = []
+    for point in points:
+        value = (float(point.power_kw) / 1000.0) if mode == "power" else float(point.thrust_ct)
+        rows.append((float(point.wind_speed), value))
+    return tuple(rows)
 
-foreach ($item in @($manifest.items)) {
-  $out = $item.out_dir
-  New-Item -ItemType Directory -Force -Path $out | Out-Null
-  $lines = New-Object System.Collections.Generic.List[string]
 
-  try {
-    $pts = @($item.points)
-    $lines.Add('POINTS=' + [string]$pts.Count)
+def _blob_spec(points: list[CurvePoint], mode: str, lcid: int) -> mds.DatasetSpec:
+    return mds.DatasetSpec(_BLOB_TABLE, _BLOB_COLUMNS, _blob_cells(points, mode),
+                           locale_lcid=int(lcid))
 
-    foreach ($spec in @(@('power', $item.golden_power), @('thrust', $item.golden_thrust))) {
-      $mode = $spec[0]
-      $golden = $spec[1]
-      $outPath = Join-Path $out ($mode + '.bin')
-      $bytes = Build-Blob $pts $mode $loc $outPath
-      $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
-      $lines.Add(($mode.ToUpper() + '_LEN=') + [string]$bytes.Length)
-      $lines.Add(($mode.ToUpper() + '_SHA=') + (([BitConverter]::ToString($sha)) -replace '-', ''))
-      $lines.Add(($mode.ToUpper() + '_RT=') + (Check-Roundtrip $bytes $pts $mode $loc))
-      $lines.Add(($mode.ToUpper() + '_GOLDEN=') + (Compare-Golden $bytes $golden))
 
-      $fmt2 = New-Object Runtime.Serialization.Formatters.Binary.BinaryFormatter
-      $ms2 = New-Object IO.MemoryStream (,$bytes)
-      $ds2 = $fmt2.Deserialize($ms2)
-      $sb = New-Object Text.StringBuilder
-      foreach ($r in $ds2.Tables[0].Rows) {
-        [void]$sb.AppendLine($r[0].ToString() + [char]9 + $r[1].ToString())
-      }
-      [IO.File]::WriteAllText((Join-Path $out ($mode + '_rows.tsv')), $sb.ToString(), [Text.Encoding]::UTF8)
-    }
-    $lines.Add('STATUS=OK')
-  } catch {
-    $lines.Add('STATUS=FAIL')
-    $lines.Add('ERROR=' + $_.Exception.Message)
-  }
-  [IO.File]::WriteAllLines((Join-Path $out 'result.txt'), $lines, [Text.Encoding]::UTF8)
-}
-'''
+def _check_blob_roundtrip(blob: bytes, points: list[CurvePoint], mode: str, lcid: int) -> str:
+    """写后反解自检；返回历史宿主的 OK/FAIL:* 标记，报告与既有测试继续消费它。"""
+    try:
+        data = mds.read_dataset(blob)
+    except mds.DatasetError:
+        return "FAIL:parse"
+    if data.table_name != _BLOB_TABLE:
+        return "FAIL:tablename"
+    if tuple(column.name for column in data.columns) != ("bin", "value"):
+        return "FAIL:columns"
+    if len(data.rows) != len(points):
+        return "FAIL:rows"
+    for index, (got, want) in enumerate(zip(data.rows, _blob_cells(points, mode))):
+        if got[0] != _f32(want[0]):
+            return "FAIL:bin@%d" % index
+        if got[1] != _f32(want[1]):
+            return "FAIL:value@%d" % index
+    if data.locale_lcid != int(lcid):
+        return "FAIL:locale"
+    return "OK"
+
+
+def _compare_golden(blob: bytes, golden: Optional[Path]) -> str:
+    if not golden or not Path(golden).is_file():
+        return "SKIP"
+    expected = Path(golden).read_bytes()
+    if len(expected) != len(blob):
+        return "FAIL:len %d!=%d" % (len(expected), len(blob))
+    differences = sum(1 for a, b in zip(expected, blob) if a != b)
+    if differences == 0:
+        return "OK"
+    first = next(index for index, (a, b) in enumerate(zip(expected, blob)) if a != b)
+    return "FAIL:diff %d@offset%d" % (differences, first)
 
 
 def _parse_kv(path: Path) -> dict[str, str]:
@@ -924,16 +827,12 @@ def _parse_kv(path: Path) -> dict[str, str]:
     return out
 
 
-def _verify_blob_artifacts(out_dir: Path, proc: Optional[subprocess.CompletedProcess] = None,
-                           prefix: str = "") -> ImportResult:
+def _verify_blob_artifacts(out_dir: Path, prefix: str = "") -> ImportResult:
     kv = _parse_kv(out_dir / "result.txt")
     if kv.get("STATUS") != "OK":
-        stdout = proc.stdout.decode("utf-8", "replace")[-2000:] if proc and proc.stdout else ""
-        err_msg = kv.get("ERROR") or "PowerShell 宿主未返回 STATUS=OK"
-        return ImportResult(
-            False, ImportCode.COMPUTE,
-            f"{prefix}{err_msg}".strip(),
-            data={"returncode": proc.returncode if proc else -1, "stdout": stdout, "kv": kv})
+        err_msg = kv.get("ERROR") or "blob 序列化未返回 STATUS=OK"
+        return ImportResult(False, ImportCode.COMPUTE, f"{prefix}{err_msg}".strip(),
+                            data={"kv": kv})
 
     power_path = out_dir / "power.bin"
     thrust_path = out_dir / "thrust.bin"
@@ -969,53 +868,49 @@ def _verify_blob_artifacts(out_dir: Path, proc: Optional[subprocess.CompletedPro
                               "artifacts": str(out_dir)})
 
 
+def _write_blob_artifacts(out_dir: Path, points: list[CurvePoint], lcid: int,
+                          golden_power: Optional[Path],
+                          golden_thrust: Optional[Path]) -> None:
+    """写出一套 blob 与 result.txt；异常落 STATUS=FAIL/ERROR，不抛给调用方。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = [f"POINTS={len(points)}"]
+    try:
+        for mode, golden in (("power", golden_power), ("thrust", golden_thrust)):
+            blob = mds.serialize_dataset(_blob_spec(points, mode, lcid))
+            (out_dir / (mode + ".bin")).write_bytes(blob)
+            upper = mode.upper()
+            lines.append(f"{upper}_LEN={len(blob)}")
+            lines.append(f"{upper}_SHA={_sha256_bytes(blob)}")
+            lines.append(f"{upper}_RT={_check_blob_roundtrip(blob, points, mode, lcid)}")
+            lines.append(f"{upper}_GOLDEN={_compare_golden(blob, golden)}")
+        lines.append("STATUS=OK")
+    except Exception as exc:  # 与历史宿主同口径：单套失败只影响这一套
+        lines.append("STATUS=FAIL")
+        lines.append("ERROR=" + str(exc))
+    (out_dir / "result.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def build_blobs(points: list[CurvePoint], work_dir: Path, lcid: int = DEFAULT_LOCALE_LCID,
                 golden_power: Optional[Path] = None, golden_thrust: Optional[Path] = None,
-                timeout: int = 180) -> ImportResult:
+                ) -> ImportResult:
     """重建两条 PersistedValues blob，并做反解自检 + 可选金样逐字节比对。"""
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir = work_dir / "artifacts"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    points_json = work_dir / "points.json"
-    points_json.write_text(json.dumps(
-        {"points": [{"bin": p.wind_speed, "power": p.power_kw, "ct": p.thrust_ct} for p in points]},
-        ensure_ascii=False), encoding="utf-8")
-    ps1 = work_dir / "turbine_blob_build.ps1"
-    ps1.write_text(PS_SCRIPT, encoding="utf-8")
-
-    env = os.environ.copy()
-    env.update({
-        "OUT_DIR": str(out_dir),
-        "POINTS_JSON": str(points_json),
-        "LCID": str(int(lcid)),
-        "GOLDEN_POWER": str(golden_power or ""),
-        "GOLDEN_THRUST": str(golden_thrust or ""),
-    })
-    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
-    try:
-        proc = subprocess.run(
-            command, capture_output=True, timeout=timeout, env=env,
-            # GUI（pythonw）下不弹控制台窗口，否则全链每一步都会闪黑框
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return ImportResult(False, ImportCode.COMPUTE, f"PowerShell 序列化宿主执行失败: {exc}")
-
-    return _verify_blob_artifacts(out_dir, proc=proc)
+    _write_blob_artifacts(out_dir, points, lcid, golden_power, golden_thrust)
+    return _verify_blob_artifacts(out_dir)
 
 
 def build_blobs_batch(items: list[tuple[list[CurvePoint], Path] | dict[str, Any]],
                       work_dir: Path, lcid: int = DEFAULT_LOCALE_LCID,
                       golden_power: Optional[Path] = None, golden_thrust: Optional[Path] = None,
-                      timeout: int = 300, labels: Optional[list[str]] = None) -> ImportResult:
-    """批量重建多套 PersistedValues blob，单次 PowerShell 宿主完成全部套。"""
+                      labels: Optional[list[str]] = None) -> ImportResult:
+    """批量重建多套 PersistedValues blob；每套独立落盘与自检，失败带套标签。"""
     if not items:
         return ImportResult(True, ImportCode.OK, "没有曲线需要重建 blob",
                             data={"items": [], "artifacts": []})
 
     work_dir.mkdir(parents=True, exist_ok=True)
-    manifest_items: list[dict[str, Any]] = []
-    normalized_items: list[tuple[list[CurvePoint], Path, Optional[Path], Optional[Path], str]] = []
-
+    normalized: list[tuple[list[CurvePoint], Path, Optional[Path], Optional[Path], str]] = []
     for idx, item in enumerate(items, 1):
         if isinstance(item, dict):
             pts = item["points"]
@@ -1029,44 +924,19 @@ def build_blobs_batch(items: list[tuple[list[CurvePoint], Path] | dict[str, Any]
             gp = item[2] if len(item) > 2 else golden_power
             gt = item[3] if len(item) > 3 else golden_thrust
             lbl = labels[idx - 1] if labels and len(labels) >= idx else f"第 {idx} 套"
-
-        out_d.mkdir(parents=True, exist_ok=True)
-        manifest_items.append({
-            "out_dir": str(out_d.resolve()),
-            "points": [{"bin": p.wind_speed, "power": p.power_kw, "ct": p.thrust_ct} for p in pts],
-            "golden_power": str(gp or ""),
-            "golden_thrust": str(gt or ""),
-        })
-        normalized_items.append((pts, out_d, gp, gt, lbl))
-
-    manifest_path = work_dir / "batch_manifest.json"
-    manifest_path.write_text(json.dumps({"items": manifest_items}, ensure_ascii=False), encoding="utf-8")
-
-    ps1 = work_dir / "turbine_blob_build_batch.ps1"
-    ps1.write_text(PS_BATCH_SCRIPT, encoding="utf-8")
-
-    env = os.environ.copy()
-    env.update({
-        "BATCH_MANIFEST": str(manifest_path.resolve()),
-        "LCID": str(int(lcid)),
-    })
-    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)]
-    try:
-        proc = subprocess.run(
-            command, capture_output=True, timeout=timeout, env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return ImportResult(False, ImportCode.COMPUTE, f"PowerShell 批量序列化宿主执行失败: {exc}")
+        normalized.append((pts, out_d, gp, gt, lbl))
 
     results_data: list[dict[str, Any]] = []
-    for pts, out_d, gp, gt, lbl in normalized_items:
-        check = _verify_blob_artifacts(out_d, proc=proc, prefix=f"{lbl} ")
+    for pts, out_d, gp, gt, lbl in normalized:
+        _write_blob_artifacts(out_d, pts, lcid, gp, gt)
+        check = _verify_blob_artifacts(out_d, prefix=f"{lbl} ")
         if not check.ok:
             return check
         results_data.append(check.data)
 
     return ImportResult(True, ImportCode.OK, "批量 blob 重建完成（反解自检通过）",
-                        data={"items": results_data, "artifacts": [d["artifacts"] for d in results_data]})
+                        data={"items": results_data,
+                              "artifacts": [d["artifacts"] for d in results_data]})
 
 
 # --- 同名机型探测（写者与链预检共用同一份判据）-----------------------------
@@ -1452,7 +1322,7 @@ def build_version_precheck(db: str, type_name: str, version_name: str,
                            ) -> ImportResult:
     """add-version 的只读预检：类型/子树/版本两侧一致/同版本密度冲突。
 
-    `run` 先用它 fail-fast（不启动 PowerShell 重建 blob），`build_version_plan`
+    `run` 先用它 fail-fast（不重建 blob），`build_version_plan`
     再用同一份实现收口，避免「预检一套口径、写者另一套」。
     返回 data：version_action(insert|reuse)、canonical version_name、version_id、
     集合 Id、写前快照（power/thrust 版本行数）与既有密度。
@@ -2457,7 +2327,7 @@ def _rebuild_curve_inputs(collected: list[tuple[CurveSet, str]], work: Path,
         return ImportResult(True, ImportCode.OK, "blob 重建完成",
                             data={"inputs": inputs, "self_checks": self_checks})
 
-    # 多套走批量入口：单次 PowerShell 宿主完成全部套
+    # 多套走批量入口：一次调用完成全部套，每套独立落盘与自检
     batch_items = []
     labels = []
     for idx, (curve, version) in enumerate(collected, 1):
@@ -2601,7 +2471,7 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
         checked = _validate_collected(collected, "本次追加")
         if not checked.ok:
             return checked
-        # 先做只读预检（类型/子树/版本两侧/同版本密度），再做 PowerShell blob 重建。
+        # 先做只读预检（类型/子树/版本两侧/同版本密度），再重建 blob。
         pre = build_version_precheck(
             db, spec.name, spec.version_name, type_id=existing_type_id,
             version_on_existing=version_on_existing,

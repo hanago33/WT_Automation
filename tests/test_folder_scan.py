@@ -550,3 +550,21 @@ def test_element_pcm_gap_is_the_single_rule():
         == "missing-ground-elevation"
     assert eb.element_pcm_gap({"kind": "mast", "pcm": True, "ground-elevation": 101.0}) is None
     assert eb.element_pcm_gap({"kind": "turbine", "pcm": True, "ground-elevation": 0.0}) is None
+
+
+def test_output_and_override_sheets_relative_order_matches_schema():
+    """OUTPUT_SHEETS 与 OVERRIDE_SHEETS 每个成员都在 SHEET_COLUMNS 中，且相对顺序一致。"""
+    schema_keys = list(eb.SHEET_COLUMNS.keys())
+    for sheet_tuple, name in [
+        (scan.OUTPUT_SHEETS, "OUTPUT_SHEETS"),
+        (scan.OVERRIDE_SHEETS, "OVERRIDE_SHEETS"),
+    ]:
+        # 每个成员都在 SHEET_COLUMNS 中
+        for sheet in sheet_tuple:
+            assert sheet in eb.SHEET_COLUMNS, f"{sheet} in {name} is not in SHEET_COLUMNS"
+        # 相对顺序与 SHEET_COLUMNS 一致
+        indices = [schema_keys.index(s) for s in sheet_tuple]
+        assert indices == sorted(indices), (
+            f"{name} relative order does not match SHEET_COLUMNS: "
+            f"{sheet_tuple} vs {[schema_keys[i] for i in sorted(indices)]}"
+        )

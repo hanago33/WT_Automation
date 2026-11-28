@@ -7,7 +7,6 @@ PS 序列化宿主与金样逐字节比对走可选集成测试（WT_TURBINE_PS_
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 import unittest
@@ -349,10 +348,8 @@ class TestTurbineImportUnit(unittest.TestCase):
                 self.assertEqual(res.code, t.ImportCode.DB_GUARD)
                 self.assertIn("目标库不在允许列表", res.message)
 
-    def test_run_dry_run_end_to_end_with_ps(self):
-        """PowerShell 可用时的完整 dry-run（不写库）；CI 无 PS 时跳过。"""
-        if not shutil.which("powershell"):
-            self.skipTest("powershell unavailable")
+    def test_run_dry_run_end_to_end(self):
+        """完整 dry-run（不写库）：blob 由进程内 mup_dataset 生成并反解自检。"""
         with tempfile.TemporaryDirectory() as tmp:
             wtg = _write_wtg(Path(tmp) / "a.wtg", points=GOLDEN_POINTS)
             spec = t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429",
@@ -1289,7 +1286,10 @@ class TestSqlTextTurbineBatchB(unittest.TestCase):
 
 
 class TestTurbineRunSqlAuthAndGuards(unittest.TestCase):
-    """P1-2: turbine _run_sql 认证通道与 MUP_PROD_DBS 门禁测试（fake subprocess，不连库）。"""
+    """P1-2: turbine _run_sql 认证通道与 MUP_PROD_DBS 门禁测试（fake subprocess，不连库）。
+
+    sqlcmd 的唯一执行者是 mup_sql（t._run_sql 只是委托），所以截获点是 mup_sql.subprocess。
+    """
 
     def test_run_sql_argv_contains_user_not_password(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1312,7 +1312,7 @@ class TestTurbineRunSqlAuthAndGuards(unittest.TestCase):
             with unittest.mock.patch.dict(os.environ, {
                 "MUP_SQL_USER": "sa",
                 "MUP_SQL_PASSWORD_FILE": str(pwd_file),
-            }), unittest.mock.patch.object(t.subprocess, "run", side_effect=fake_run):
+            }), unittest.mock.patch.object(t.mup_sql.subprocess, "run", side_effect=fake_run):
                 ok, _out, _err = t._run_sql("MUPLocalDb_mupx_verify", "SELECT 1")
 
             self.assertTrue(ok)
@@ -1341,7 +1341,7 @@ class TestTurbineRunSqlAuthAndGuards(unittest.TestCase):
             with unittest.mock.patch.dict(os.environ, {
                 "MUP_SQL_USER": "sa",
                 "MUP_SQL_PASSWORD_FILE": str(pwd_file),
-            }), unittest.mock.patch.object(t.subprocess, "run", side_effect=fake_run):
+            }), unittest.mock.patch.object(t.mup_sql.subprocess, "run", side_effect=fake_run):
                 t._run_sql("MUPLocalDb_mupx_verify", "SELECT 1")
 
             self.assertIsNotNone(seen.get("env"))

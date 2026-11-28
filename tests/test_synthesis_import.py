@@ -80,8 +80,10 @@ def _add_source_ignore_dir_rule(exp, ignored_ids=None):
     return exp
 
 
-def _schema_rows(schema):
-    return [[col, "nvarchar"] for col in schema]
+def _schema_batch_rows(pairs=None):
+    """合并的 sys.columns 读：[[表, 列, 类型]]；列类型不参与校验（只比列名）。"""
+    pairs = si.CLONE_SCHEMA_TABLES if pairs is None else pairs
+    return [[table, col, "nvarchar"] for table, schema in pairs for col in schema]
 
 
 def _hex_of(text: str) -> str:
@@ -675,32 +677,7 @@ class TestBuildPlan(unittest.TestCase):
                       cpm_rows=None, source_zone_rows=None, param_row=None,
                       elements_rows=None, dup_rows=None, reuse_lookup=None):
         exp = [
-            ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
-            ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
-            ("WHERE t.name=N'WRAAnalysisClimatologyConfiguration'",
-             _schema_rows(si.T_CLIMATO_CONFIG)),
-            ("WHERE t.name=N'WRAAnalysis_ClimatologyConfiguration'",
-             _schema_rows(si.T_LINK_CLIMATO)),
-            ("WHERE t.name=N'WRAAnalysis_TemporalClimatology'",
-             _schema_rows(si.T_LINK_TEMPORAL)),
-            ("WHERE t.name=N'WRAAnalysis_CFDs'", _schema_rows(si.T_LINK_CFD)),
-            ("WHERE t.name=N'WRAAnalysis_ExtremeWindIgnoredDirections'",
-             _schema_rows(si.T_LINK_IGNORED_DIRECTIONS)),
-            ("WHERE t.name=N'WRAAnalysisWeightingZone'", _schema_rows(si.T_WEIGHTING_ZONE)),
-            ("WHERE t.name=N'WRAAnalysisWeightingZoneClimatologyWeight'",
-             _schema_rows(si.T_WEIGHTING_WEIGHT)),
-            ("WHERE t.name=N'WRAAnalysisElements'", _schema_rows(si.T_ELEMENTS)),
-            ("WHERE t.name=N'WRAAnalysisComputationPointConfidenceMethod'",
-             _schema_rows(si.T_CPM)),
-            ("WHERE t.name=N'WRAAnalysisLargeParkConfiguration'",
-             _schema_rows(si.T_LARGE_PARK)),
-            ("WHERE t.name=N'WRAAnalysisParameters'", _schema_rows(si.T_PARAMETERS)),
-            ("WHERE t.name=N'WROutputs'", _schema_rows(si.T_OUTPUTS)),
-            ("WHERE t.name=N'WRAWTType'", _schema_rows(si.T_WRAWTYPE)),
-            ("WHERE t.name=N'WTTypeCertification'", _schema_rows(si.T_WTTYPE_CERT)),
-            ("WHERE t.name=N'WTTypeDesign'", _schema_rows(si.T_WTTYPE_DESIGN)),
-            ("WHERE t.name=N'WTTypeCurveCollection'", _schema_rows(si.T_WTTYPE_CURVECOLL)),
-            ("WHERE t.name=N'WTTypeCurve'", _schema_rows(si.T_WTTYPE_CURVE)),
+            ("WHERE t.name IN (", _schema_batch_rows()),
             ("FROM dbo.Sites WHERE Id=", [[SITE_ID, "DEMO"]]),
             ("FROM dbo.Cases WHERE Parent_Id=", [[CASE_ID, "WT"]]),
             ("FROM dbo.Configurations WHERE Case_Id=", [[CFG_ID, "CaseElementConfiguration"]]),
@@ -1912,18 +1889,8 @@ class TestSynthesisPreconditions(unittest.TestCase):
 
     @staticmethod
     def _schemas():
-        return [
-            _schema_rows(si.T_COMPUTATION_OBJECT), _schema_rows(si.T_WRA_ANALYSIS),
-            _schema_rows(si.T_CLIMATO_CONFIG), _schema_rows(si.T_LINK_CLIMATO),
-            _schema_rows(si.T_LINK_TEMPORAL), _schema_rows(si.T_LINK_CFD),
-            _schema_rows(si.T_LINK_IGNORED_DIRECTIONS),
-            _schema_rows(si.T_WEIGHTING_ZONE), _schema_rows(si.T_WEIGHTING_WEIGHT),
-            _schema_rows(si.T_ELEMENTS), _schema_rows(si.T_CPM),
-            _schema_rows(si.T_LARGE_PARK), _schema_rows(si.T_PARAMETERS),
-            _schema_rows(si.T_OUTPUTS), _schema_rows(si.T_WRAWTYPE),
-            _schema_rows(si.T_WTTYPE_CERT), _schema_rows(si.T_WTTYPE_DESIGN),
-            _schema_rows(si.T_WTTYPE_CURVECOLL), _schema_rows(si.T_WTTYPE_CURVE),
-        ]
+        """合并后的 sys.columns 读只回一条结果集（表/列/类型 三列）。"""
+        return [_schema_batch_rows()]
 
     def test_missing_case_is_precondition(self):
         with mock.patch.object(si, "_rows", side_effect=self._schemas() + [
@@ -1985,6 +1952,40 @@ class TestSynthesisPreconditions(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertEqual(res.code, mw.ImportCode.INPUT)
         self.assertEqual(res.exit_code(), 2)
+
+
+class TestSchemaBatchGuard(unittest.TestCase):
+    """A2：sys.columns 合批读（一条 IN 查询）后的 fail-closed 分支。
+
+    合批不能削弱原来的列契约：缺列/多列仍 DB_GUARD，行宽异常也不许 IndexError 穿出。
+    """
+
+    def test_missing_column_is_db_guard(self):
+        dropped = next(iter(si.T_PARAMETERS))
+        rows = [r for r in _schema_batch_rows()
+                if not (r[0] == "WRAAnalysisParameters" and r[1] == dropped)]
+        with mock.patch.object(si, "_rows", return_value=rows):
+            res = si.build_plan(si.SynthesisSpec(site="DEMO"), DB_OK)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
+        self.assertIn("表 WRAAnalysisParameters 列与期望不一致", res.message)
+        self.assertIn(dropped, res.message)
+
+    def test_extra_column_is_db_guard(self):
+        rows = _schema_batch_rows() + [["WRAWTType", "__UNEXPECTED__", "nvarchar"]]
+        with mock.patch.object(si, "_rows", return_value=rows):
+            res = si.build_plan(si.SynthesisSpec(site="DEMO"), DB_OK)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
+        self.assertIn("多出=['__UNEXPECTED__']", res.message)
+
+    def test_malformed_row_width_is_db_guard_not_indexerror(self):
+        with mock.patch.object(si, "_rows", return_value=[["WRAAnalysis"]]):
+            res = si.build_plan(si.SynthesisSpec(site="DEMO"), DB_OK)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.DB_GUARD)
+        self.assertIn("无法读取目标库", res.message)
+        self.assertIn("行宽", res.message)
 
 
 class TestSiteNameResolutionHexFamily(unittest.TestCase):

@@ -25,7 +25,8 @@ import mup_weather_import as mw
 from tests.test_synthesis_import import (
     DB_OK, SITE_ID, CASE_ID, CFG_ID, SRC_A, SRC_CO, SRC_CC, SRC_LP, EWR_GUID,
     ReadChannels, _sized_row, _wtt_rows, _default_wtt_values, _wtt_guard_rules,
-    _schema_rows, _split_top, _add_ignore_dir_rule, _add_source_ignore_dir_rule,
+    _split_top, _add_ignore_dir_rule, _add_source_ignore_dir_rule,
+    _schema_batch_rows,
 )
 
 
@@ -57,27 +58,7 @@ def _build_clone_expectations(param_row=None, cc_row=None, ewr_token=EWR_GUID,
     p_row = param_row if param_row is not None else _custom_parameters_row()
     c_row = cc_row if cc_row is not None else [SRC_CC, "5", "0", "80.0", "0.1", "CLIM-1", "EL-1"]
     exp = [
-        ("WHERE t.name=N'ComputationObject'", _schema_rows(si.T_COMPUTATION_OBJECT)),
-        ("WHERE t.name=N'WRAAnalysis'", _schema_rows(si.T_WRA_ANALYSIS)),
-        ("WHERE t.name=N'WRAAnalysisClimatologyConfiguration'", _schema_rows(si.T_CLIMATO_CONFIG)),
-        ("WHERE t.name=N'WRAAnalysis_ClimatologyConfiguration'", _schema_rows(si.T_LINK_CLIMATO)),
-        ("WHERE t.name=N'WRAAnalysis_TemporalClimatology'", _schema_rows(si.T_LINK_TEMPORAL)),
-        ("WHERE t.name=N'WRAAnalysis_CFDs'", _schema_rows(si.T_LINK_CFD)),
-        ("WHERE t.name=N'WRAAnalysis_ExtremeWindIgnoredDirections'",
-         _schema_rows(si.T_LINK_IGNORED_DIRECTIONS)),
-        ("WHERE t.name=N'WRAAnalysisWeightingZone'", _schema_rows(si.T_WEIGHTING_ZONE)),
-        ("WHERE t.name=N'WRAAnalysisWeightingZoneClimatologyWeight'",
-         _schema_rows(si.T_WEIGHTING_WEIGHT)),
-        ("WHERE t.name=N'WRAAnalysisElements'", _schema_rows(si.T_ELEMENTS)),
-        ("WHERE t.name=N'WRAAnalysisComputationPointConfidenceMethod'", _schema_rows(si.T_CPM)),
-        ("WHERE t.name=N'WRAAnalysisLargeParkConfiguration'", _schema_rows(si.T_LARGE_PARK)),
-        ("WHERE t.name=N'WRAAnalysisParameters'", _schema_rows(si.T_PARAMETERS)),
-        ("WHERE t.name=N'WROutputs'", _schema_rows(si.T_OUTPUTS)),
-        ("WHERE t.name=N'WRAWTType'", _schema_rows(si.T_WRAWTYPE)),
-        ("WHERE t.name=N'WTTypeCertification'", _schema_rows(si.T_WTTYPE_CERT)),
-        ("WHERE t.name=N'WTTypeDesign'", _schema_rows(si.T_WTTYPE_DESIGN)),
-        ("WHERE t.name=N'WTTypeCurveCollection'", _schema_rows(si.T_WTTYPE_CURVECOLL)),
-        ("WHERE t.name=N'WTTypeCurve'", _schema_rows(si.T_WTTYPE_CURVE)),
+        ("WHERE t.name IN (", _schema_batch_rows()),
         ("FROM dbo.Sites WHERE Id=", [[SITE_ID, "DEMO"]]),
         ("FROM dbo.Cases WHERE Parent_Id=", [[CASE_ID, "WT"]]),
         ("FROM dbo.Configurations WHERE Case_Id=", [[CFG_ID, "CaseElementConfiguration"]]),

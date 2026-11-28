@@ -32,17 +32,27 @@ from mup_excel_build import (
 EXIT_OK = 0
 EXIT_INPUT = 2
 
+# 扫描器输出板块与 overrides 支持板块：
+# 成员顺序对齐 mup_excel_build.SHEET_COLUMNS 的相对顺序——这两个元组同时决定清单
+# JSON 的键序与工作簿板块顺序，顺序本身就是对外口径，不能各模块各写一套。
+# 注：
+# 1. roughness / config 为什么刻意不在扫描器输出中：
+#    扫描器定位为独立轻量只读原型 CLI（基于文件夹与 project.json 轻量扫描），不具备粗糙度
+#    栅格/源解析能力，也不负责用户自定义布局/机型配置 XML 提取（config）。
+# 2. large-park / curtailment 为什么是扫描器专属板块（相对于 mup_project_excel_fill）：
+#    扫描器支持直接从 project.json 的 overrides / parks 声明中读取大风场与限功率配置；
+#    而 Launcher 生产填充流程（mup_project_excel_fill）暂不从工程工作区生成这两项（属于 DROPPED_SHEETS）。
 OUTPUT_SHEETS = (
-    "project", "site", "weather", "turbine", "terrain", "mapping",
-    "large-park", "element", "synthesis", "cfd", "curtailment",
+    "project", "site", "terrain", "weather", "turbine", "element",
+    "mapping", "cfd", "synthesis", "curtailment", "large-park",
 )
 PROJECT_KEYS = frozenset({
     "project", "site", "terrain", "weather", "turbines", "mapping",
     "parks", "elements", "overrides",
 })
 OVERRIDE_SHEETS = (
-    "weather", "turbine", "terrain", "mapping", "large-park",
-    "element", "synthesis", "cfd", "curtailment",
+    "terrain", "weather", "turbine", "element", "mapping",
+    "cfd", "synthesis", "curtailment", "large-park",
 )
 OVERRIDE_GROUPS = {
     "weather": "weather", "turbine": "turbine", "terrain": "terrain",
