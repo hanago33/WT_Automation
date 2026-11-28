@@ -1908,5 +1908,16 @@ class TestChainSiteEpsgArgv(unittest.TestCase):
         self.assertTrue([e for e in errors if "二选一" in e], errors)
 
 
+class TestGeneratedSheetsSchema(unittest.TestCase):
+    """GENERATED_SHEETS 每个成员都在 SHEET_COLUMNS 中（不要求顺序）。"""
+
+    def test_generated_sheets_subset_of_sheet_columns(self):
+        for sheet in fill.GENERATED_SHEETS:
+            self.assertIn(
+                sheet, eb.SHEET_COLUMNS,
+                f"GENERATED_SHEETS member '{sheet}' is not in eb.SHEET_COLUMNS",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
