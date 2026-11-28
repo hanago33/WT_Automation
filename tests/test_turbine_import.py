@@ -1546,6 +1546,23 @@ class TestParseWtgCache(unittest.TestCase):
             self.assertIn(key17, t._WTG_CACHE)
 
 
+class TestTurbineOwnerLogin(unittest.TestCase):
+    """多账号库：主 turbine 解析器也接受 --owner-login，并落到 spec 上。"""
+
+    def test_parser_accepts_owner_login(self):
+        args = t._build_parser().parse_args([
+            "--db", "MUPLocalDb_x_verify", "--name", "WT1", "--version-name", "V1",
+            "--wtg", "x.wtg", "--owner-login", "operator_t",
+        ])
+        self.assertEqual(args.owner_login, "operator_t")
+
+    def test_pick_owner_delegate_forwards_login(self):
+        with mock.patch.object(t.mw, "_pick_owner", return_value=("id-a", "")) as pick:
+            owner, err = t._pick_owner("MUPLocalDb_x_verify", None, "operator_t")
+        self.assertEqual((owner, err), ("id-a", ""))
+        pick.assert_called_once_with("MUPLocalDb_x_verify", None, "operator_t")
+
+
 if __name__ == "__main__":
     unittest.main()
 
