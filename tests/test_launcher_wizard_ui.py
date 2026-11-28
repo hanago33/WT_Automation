@@ -1574,6 +1574,143 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(len(expected.split(",")), 12)
         self._close_dialogs()
 
+    def test_param_overrides_map_synthesis_detailed_settings(self):
+        """2026-11-28 综合详细设置：5 个新键逐项映射到 snake_case overrides。"""
+        overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
+            "synthesisWakeLargePark": "1",
+            "synthesisStrongWindThreshold": "12.5",
+            "synthesisRewsRotorSegments": "12",
+            "synthesisLargeParkZ0": "0.08",
+            "synthesisIecTurbulenceCurtailmentCoeff": "0.15",
+        })
+        self.assertEqual(overrides, {
+            "synthesis_wake_large_park_computation": "1",
+            "synthesis_strong_wind_threshold": "12.5",
+            "synthesis_rews_rotor_segments": "12",
+            "synthesis_large_park_z0": "0.08",
+            "synthesis_iec_turbulence_curtailment_coeff": "0.15",
+        })
+
+    def test_build_override_whitelist_has_detailed_settings(self):
+        """_excel_chain_worker 的转发白名单必须包含 5 个新键，否则映射了也不生效。"""
+        for key in ("synthesis_wake_large_park_computation",
+                    "synthesis_strong_wind_threshold",
+                    "synthesis_rews_rotor_segments",
+                    "synthesis_large_park_z0",
+                    "synthesis_iec_turbulence_curtailment_coeff"):
+            self.assertIn(key, WT_Launcher.WIZARD_BUILD_OVERRIDE_KEYS)
+
+    def test_advanced_detailed_settings_save_and_reload(self):
+        """综合页 5 个新字段：界面填写 → 保存 → project.params.json 原样落盘。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        self.assertTrue(advanced)
+        advanced[0].invoke()
+
+        def field_widget(label_text):
+            def walk(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Frame):
+                        kids = child.winfo_children()
+                        if (len(kids) >= 2 and isinstance(kids[0], tk.Label)
+                                and str(kids[0].cget("text")) == label_text):
+                            return kids[1]
+                    found = walk(child)
+                    if found is not None:
+                        return found
+                return None
+            for dialog in [w for w in self.root.winfo_children()
+                           if isinstance(w, tk.Toplevel)]:
+                found = walk(dialog)
+                if found is not None:
+                    return found
+            return None
+
+        wake = field_widget("大风场尾流计算")
+        self.assertIsInstance(wake, ttk.Combobox)
+        wake.set("计算（1）")
+        strong = field_widget("强风阈值（m/s）")
+        self.assertIsInstance(strong, tk.Entry)
+        strong.insert(0, "12.5")
+        rews = field_widget("REWS 转子分段数")
+        self.assertIsInstance(rews, tk.Entry)
+        rews.insert(0, "12")
+        z0 = field_widget("大风场 Z0")
+        self.assertIsInstance(z0, tk.Entry)
+        z0.insert(0, "0.08")
+        coeff = field_widget("IEC 限功率湍流系数")
+        self.assertIsInstance(coeff, tk.Entry)
+        coeff.insert(0, "0.15")
+
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        self.assertTrue(save)
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("synthesisWakeLargePark"), "1")
+        self.assertEqual(params.get("synthesisStrongWindThreshold"), "12.5")
+        self.assertEqual(params.get("synthesisRewsRotorSegments"), "12")
+        self.assertEqual(params.get("synthesisLargeParkZ0"), "0.08")
+        self.assertEqual(params.get("synthesisIecTurbulenceCurtailmentCoeff"), "0.15")
+        self._close_dialogs()
+
+    def test_advanced_detailed_settings_invalid_is_rejected(self):
+        """非法值 fail-closed：强风阈值 -1 → 弹 showerror 且不落盘。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        self.assertTrue(advanced)
+        advanced[0].invoke()
+
+        def field_widget(label_text):
+            def walk(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Frame):
+                        kids = child.winfo_children()
+                        if (len(kids) >= 2 and isinstance(kids[0], tk.Label)
+                                and str(kids[0].cget("text")) == label_text):
+                            return kids[1]
+                    found = walk(child)
+                    if found is not None:
+                        return found
+                return None
+            for dialog in [w for w in self.root.winfo_children()
+                           if isinstance(w, tk.Toplevel)]:
+                found = walk(dialog)
+                if found is not None:
+                    return found
+            return None
+
+        strong = field_widget("强风阈值（m/s）")
+        self.assertIsInstance(strong, tk.Entry)
+        strong.insert(0, "-1")
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        self.assertTrue(save)
+        save[0].invoke()
+        kinds = [call.args[0] for call in self.app._datalayer_dlg.call_args_list]
+        self.assertIn("showerror", kinds)
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertNotIn("synthesisStrongWindThreshold", params)
+        self._close_dialogs()
+
     # ── W15-B：目标库 / vault 候选与门禁 ───────────────────────────
     def test_db_candidates_show_main_first_and_hint(self):
         rows = [

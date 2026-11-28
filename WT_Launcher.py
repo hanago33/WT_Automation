@@ -137,6 +137,39 @@ def _weather_source_db() -> str:
     return (os.environ.get("MUP_SOURCE_DB") or "").strip() or mup_sql.default_db_name()
 
 
+# 项目参数预览 → 工作簿生成器的 override 转发白名单（_excel_chain_worker 用）。
+# 只列「可由详细设置/预览覆盖」的键；空值不传 = 走生成器/写者的默认口径。
+# 改 _wizard_param_overrides 时必须同步这里，否则映射了也不会生效。
+WIZARD_BUILD_OVERRIDE_KEYS = (
+    "cfd_threads", "synthesis_parallel_core",
+    "roughness_source", "roughness_index", "mapping_step", "mapping_height",
+    "terrain_name", "target_epsg", "turbine_type", "cp_version",
+    "cfd_directions", "cfd_stability", "cfd_min_h_res",
+    "cfd_min_v_res", "cfd_exp_coef_h", "cfd_exp_coef_v",
+    "cfd_cells_per_axis", "cfd_sky_max",
+    "cfd_convergence_threshold", "cfd_iterations",
+    "cfd_turbulence_model", "cfd_meso_micro_coupling", "cfd_set",
+    "synthesis_layout_standard", "synthesis_nomapping_config",
+    "synthesis_mapping_config", "synthesis_mapping_label",
+    "synthesis_wohler_list", "synthesis_mapping_wohler",
+    "synthesis_drawing_type", "synthesis_wt_type_version",
+    "synthesis_stability",
+    "synthesis_density", "synthesis_altitude",
+    "synthesis_sector_step", "synthesis_compute_profiles",
+    "synthesis_compute_wake", "synthesis_compute_curtailment",
+    "synthesis_compute_temporal", "synthesis_compute_iec",
+    "synthesis_compute_extreme_wind",
+    "synthesis_extreme_wind_reference",
+    "synthesis_extreme_wind_type", "synthesis_extreme_wind_speed",
+    "synthesis_extreme_wind_speed_100",
+    # 2026-11-28 综合详细设置（P1 + P2 系数）
+    "synthesis_wake_large_park_computation",
+    "synthesis_strong_wind_threshold",
+    "synthesis_rews_rotor_segments",
+    "synthesis_large_park_z0",
+    "synthesis_iec_turbulence_curtailment_coeff",
+)
+
 # 综合门 LocalDB 只读探测的统一入口（P1-10）：可执行文件/实例/库名/认证全部走 mup_sql，
 # 不再写死 (localdb)\Meteodyn + MUPLocalDb。失败原因词表：
 #   sqlcmd_missing   —— 未配置 MUP_SQLCMD 且自动发现（PATH / 默认安装路径）也找不到，
@@ -5811,6 +5844,13 @@ class LauncherApp:
             ("synthesisExtremeWindType", "synthesis_extreme_wind_type"),
             ("synthesisExtremeWindSpeed", "synthesis_extreme_wind_speed"),
             ("synthesisExtremeWindSpeed100", "synthesis_extreme_wind_speed_100"),
+            # 2026-11-28 综合详细设置（P1 + P2 系数）：留空不传 = 写者默认。
+            ("synthesisWakeLargePark", "synthesis_wake_large_park_computation"),
+            ("synthesisStrongWindThreshold", "synthesis_strong_wind_threshold"),
+            ("synthesisRewsRotorSegments", "synthesis_rews_rotor_segments"),
+            ("synthesisLargeParkZ0", "synthesis_large_park_z0"),
+            ("synthesisIecTurbulenceCurtailmentCoeff",
+             "synthesis_iec_turbulence_curtailment_coeff"),
         )
         overrides = {}
         for source_key, override_key in mapping:
@@ -7760,6 +7800,11 @@ class LauncherApp:
             ("", "留空（由 50 年风速自动决定）"), ("0", "不计算（0）"), ("1", "计算（1）")])
         EXTREME_TYPE_CHOICES = _labels("synthesisExtremeWindType", [
             ("0", "平均风速（10 分钟）"), ("1", "阵风（3 秒）")])
+        WAKE_LARGE_PARK_CHOICES = _labels("synthesisWakeLargePark", [
+            ("", "留空（写者默认：不计算）"),
+            ("0", "不计算（0）"),
+            ("1", "计算（1）"),
+        ])
         # 已保存的旧值（"2"/"true"）→ 对应标签；认不出的值保持原样（不猜）。
         for _key, _mapping in label_maps.items():
             _raw = str(current.get(_key) or "").strip()
@@ -7963,6 +8008,26 @@ class LauncherApp:
                "发送前置要求非 NULL；MUP seed 默认不计算；留空 = 写者默认",
                IEC_CHOICES, readonly=True)
 
+        # 2026-11-28（综合详细设置 P1/P2）：尾流/大风场基础参数。全部默认留空，
+        # 占位文案写写者默认值；保存时留空键会被 _save() 移除（不伪造默认值）。
+        tk.Label(syn_tab, text="尾流 / 大风场（详细设置；留空 = 写者默认）",
+                 bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(
+                     fill=tk.X, pady=(8, 2))
+        _field(syn_tab, "synthesisWakeLargePark", "大风场尾流计算", "combo", "",
+               "Wake_LargeParkComputation；=1 需先写场区参数 + 推力曲线 + 多边形文件"
+               "（激活后缺任一项 MUP 会异常）",
+               WAKE_LARGE_PARK_CHOICES, readonly=True)
+        _field(syn_tab, "synthesisStrongWindThreshold", "强风阈值（m/s）", "entry", "",
+               "Global_StrongWindThreshold；非负数值；留空 = 写者默认 10.0")
+        _field(syn_tab, "synthesisRewsRotorSegments", "REWS 转子分段数", "entry", "",
+               "Global_RewsRotorSegments；正整数；留空 = 写者默认 10")
+        _field(syn_tab, "synthesisLargeParkZ0", "大风场 Z0", "entry", "",
+               "大风场地表粗糙度；正数；留空 = 写者默认 0.05")
+        _field(syn_tab, "synthesisIecTurbulenceCurtailmentCoeff",
+               "IEC 限功率湍流系数", "entry", "",
+               "限功率条件下的湍流贡献系数；非负有限数值；留空 = 写者默认 0.0")
+
         # ── 极风 ──
         extreme_tab = _tab("极风设置")
         _field(extreme_tab, "synthesisExtremeWindReference", "参照测风对象", "combo",
@@ -8073,6 +8138,29 @@ class LauncherApp:
             _number("synthesisMappingWohler", "Mapping Wohler 指数", 0.000001)
             _number("synthesisExtremeWindSpeed", "50 年回归风速", -1)
             _number("synthesisExtremeWindSpeed100", "100 年回归风速", -1)
+
+            def _finite(key, label, minimum=None):
+                text = values.get(key) or ""
+                if not text:
+                    return None
+                try:
+                    number = float(text)
+                except ValueError:
+                    problems.append("{}必须是数值：{!r}".format(label, text))
+                    return None
+                if not math.isfinite(number):
+                    problems.append("{}必须是有限数值：{!r}".format(label, text))
+                    return None
+                if minimum is not None and number < minimum:
+                    problems.append("{}不能小于 {}：{}".format(label, minimum, text))
+                return number
+
+            _finite("synthesisStrongWindThreshold", "强风阈值", 0)
+            _finite("synthesisLargeParkZ0", "大风场 Z0", 0.000001)
+            _finite("synthesisIecTurbulenceCurtailmentCoeff", "IEC 限功率湍流系数", 0)
+            rews = _finite("synthesisRewsRotorSegments", "REWS 转子分段数", 1)
+            if rews is not None and int(rews) != rews:
+                problems.append("REWS 转子分段数必须是正整数：{}".format(rews))
             for token in re.split(r"[;；]+", values.get("cfdSet") or ""):
                 token = token.strip()
                 if token and "=" not in token:
@@ -15039,29 +15127,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "synthesis_name": params.get("synthesis_name", ""),
             }
             # 项目参数预览的可修改值：未保存的键不传，交给生成器/写者的默认口径。
-            for key in ("cfd_threads", "synthesis_parallel_core",
-                        "roughness_source", "roughness_index", "mapping_step",
-                        "mapping_height",
-                        "terrain_name", "target_epsg", "turbine_type", "cp_version",
-                        # 详细设置（子弹窗）→ 工作簿生成器；空值不传 = 走默认口径。
-                        "cfd_directions", "cfd_stability", "cfd_min_h_res",
-                        "cfd_min_v_res", "cfd_exp_coef_h", "cfd_exp_coef_v",
-                        "cfd_cells_per_axis", "cfd_sky_max",
-                        "cfd_convergence_threshold", "cfd_iterations",
-                        "cfd_turbulence_model", "cfd_meso_micro_coupling", "cfd_set",
-                        "synthesis_layout_standard", "synthesis_nomapping_config",
-                        "synthesis_mapping_config", "synthesis_mapping_label",
-                        "synthesis_wohler_list", "synthesis_mapping_wohler",
-                        "synthesis_drawing_type", "synthesis_wt_type_version",
-                        "synthesis_stability",
-                        "synthesis_density", "synthesis_altitude",
-                        "synthesis_sector_step", "synthesis_compute_profiles",
-                        "synthesis_compute_wake", "synthesis_compute_curtailment",
-                        "synthesis_compute_temporal", "synthesis_compute_iec",
-                        "synthesis_compute_extreme_wind",
-                        "synthesis_extreme_wind_reference",
-                        "synthesis_extreme_wind_type", "synthesis_extreme_wind_speed",
-                        "synthesis_extreme_wind_speed_100"):
+            for key in WIZARD_BUILD_OVERRIDE_KEYS:
                 if str(params.get(key) or "").strip():
                     overrides[key] = params.get(key)
             # 有序挂载计划 / 资料库选择 / 本地分幅清单：**原样转发**（列表不清空、不字符串化）。
