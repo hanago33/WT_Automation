@@ -122,6 +122,7 @@ class TestSimplePanelMenuConsolidation(unittest.TestCase):
         for gone in ("btn_simple_flow_graph", "btn_simple_submit_chain",
                      "btn_simple_test_conn", "btn_task_monitor",
                      "btn_independent_tools", "btn_mup_profile",
+                     "btn_simple_excel_chain",
                      "btn_simple_submit_remote"):
             self.assertFalse(hasattr(self.app, gone), msg=gone)
 
@@ -243,6 +244,14 @@ class TestConfigDataLayerEntry(unittest.TestCase):
             aborted, keys = app._datalayer_ask_element_keys("元素配置", ["CFT_A"])
         self.assertFalse(aborted)
         self.assertEqual(keys, ["CFT_A", "JWD_B", "E3"])
+
+    def test_config_lock_wired_into_badge_and_finish(self):
+        # 新锁必须进三处：点击后徽标不误判「未运行」、收尾更新元素卡状态、成功摘要说人话。
+        import inspect
+        for fn in (WT_Launcher.LauncherApp._wrap_datalayer_button,
+                   WT_Launcher.LauncherApp._datalayer_finish,
+                   WT_Launcher.LauncherApp._datalayer_plain_summary):
+            self.assertIn("_config_import_running", inspect.getsource(fn), fn.__name__)
 
 
 class TestStabilityChoice(unittest.TestCase):

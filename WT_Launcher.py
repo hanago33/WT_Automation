@@ -4671,15 +4671,6 @@ class LauncherApp:
         )
         self.btn_simple_clear_workdir.pack(side=tk.LEFT, padx=(0, 4))
 
-        # 全链构建（高级参数）：与顶部「全链构建」同一执行体，这里保留完整参数面，
-        # 供专家核对模板/工作簿/产物目录；常规整站构建走顶部入口即可。
-        self.btn_simple_excel_chain = tk.Button(
-            toolbar_top, text="⚡ 全链构建（高级参数）…", command=self._simple_excel_chain,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
-            activebackground=theme["secondary_active"],
-        )
-        self.btn_simple_excel_chain.pack(side=tk.LEFT, padx=(0, 4))
         self._simple_update_work_dir_label()
 
 
@@ -9786,6 +9777,7 @@ class LauncherApp:
                     "_cfd_import_running", "_synthesis_import_running", "_offline_export_running",
                     "_roughness_import_running", "_project_import_running",
                     "_curtailment_import_running", "_largepark_import_running",
+                    "_config_import_running",
                 )
                 if not any(bool(getattr(self, flag, False)) for flag in running_flags):
                     self._set_datalayer_status(section_key, "未运行", "muted")
@@ -14640,6 +14632,16 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 pass
             dialog.destroy()
 
+        def _regrab():
+            # 嵌套对话框（askstring/messagebox）会接管 grab；它们关闭后不会自动还给
+            # 本模态，需显式补回，否则「取消新建」后主界面会变成可点击的假模态。
+            try:
+                dialog.grab_set()
+            except Exception:
+                pass
+
+        state["regrab"] = _regrab
+
         row = tk.Frame(body, bg=theme["bg"])
         row.pack(fill=tk.X)
         tk.Label(row, text="副本库:", bg=theme["bg"], fg=theme["text"],
@@ -14701,22 +14703,30 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         ).pack(side=tk.LEFT)
 
         def _create_copy_db():
-            default = self._copy_db_default_name()
-            name = simpledialog.askstring(
-                label, "新建副本库名（必须以 _verify/_test/_sandbox 结尾）：",
-                initialvalue=default or "", parent=dialog)
-            if not name:
-                return
-            name = name.strip()
-            if not name.lower().endswith(self.COPY_DB_SUFFIXES):
-                self._datalayer_dlg(
-                    "showerror", label,
-                    "拒绝建库：{} 不是副本库名（必须以 _verify/_test/_sandbox 结尾）。".format(name))
-                return
-            if self._copy_db_create(label, name, "data"):
-                # 建成即选中（wrapper 随后仍会走 _copy_db_prepare 的存在性/身份行检查）。
-                state["result"] = name
-                _close()
+            try:
+                # 默认名优先沿用调用方的用途库名（如 MUPLocalDb_weather_verify），
+                # 而不是无用途的 MUPLocalDb_verify——否则建出来的库丢了业务归属。
+                default = str(state.get("initial") or "").strip()
+                if not default.lower().endswith(self.COPY_DB_SUFFIXES):
+                    default = self._copy_db_default_name()
+                name = simpledialog.askstring(
+                    label, "新建副本库名（必须以 _verify/_test/_sandbox 结尾）：",
+                    initialvalue=default or "", parent=dialog)
+                if not name:
+                    return
+                name = name.strip()
+                if not name.lower().endswith(self.COPY_DB_SUFFIXES):
+                    self._datalayer_dlg(
+                        "showerror", label,
+                        "拒绝建库：{} 不是副本库名（必须以 _verify/_test/_sandbox 结尾）。".format(name))
+                    return
+                if self._copy_db_create(label, name, "data"):
+                    # 建成即选中（wrapper 随后仍会走 _copy_db_prepare 的存在性/身份行检查）。
+                    state["result"] = name
+                    _close()
+            finally:
+                if state.get("alive"):
+                    _regrab()
 
         wt_theme.create_flat_button(
             action_row, text="＋ 新建副本库…", command=_create_copy_db,
@@ -14748,7 +14758,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
     def _apply_copy_db_candidates(self, state, generation, rows):
         """后台候选加载的回填（主线程）：generation 失配的过期回包直接丢弃。
 
-        · 有候选：下拉选 initial（在列时）或第一个副本库，手输框禁用；
+        三种分支（initial = 调用方给的用途库默认名）：
+        · initial 在候选里：选中它，手输框禁用；
+        · initial 不在候选里（用途库还没建）：**不改选别的副本库**——手输框启用并
+          预填 initial，「继续」时由 _copy_db_prepare 引导创建；下拉仍列已有副本库，
+          用户明确改选时才让位（<<ComboboxSelected>>）；
         · 空候选/枚举失败：清空下拉，手输框启用并聚焦（降级），提示建库入口。
         """
         if not state.get("alive") or generation != state.get("generation"):
@@ -14764,13 +14778,27 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             if names:
                 if initial in names:
                     combo.set(initial)
-                else:
-                    combo.set(names[0])
-                if combo.get().strip():
                     entry.delete(0, tk.END)
                     entry.config(state=tk.DISABLED)
-                hint.config(
-                    text="发现 {} 个副本库（主库与其它用户库不提供写入）。".format(len(names)))
+                    hint.config(
+                        text="发现 {} 个副本库（主库与其它用户库不提供写入）。".format(len(names)))
+                elif initial:
+                    # 静默落到 names[0] 会把「气象数据写进 CFD 副本库」这类脏写
+                    # 变成默认值；保留调用方的用途名，由存在性检查提示创建。
+                    combo.set("")
+                    entry.config(state=tk.NORMAL)
+                    entry.delete(0, tk.END)
+                    entry.insert(0, initial)
+                    entry.focus_set()
+                    hint.config(
+                        text="目标副本库 {} 尚不存在：继续会提示创建；"
+                             "也可从下拉改选已有的 {} 个副本库。".format(initial, len(names)))
+                else:
+                    combo.set(names[0])
+                    entry.delete(0, tk.END)
+                    entry.config(state=tk.DISABLED)
+                    hint.config(
+                        text="发现 {} 个副本库（主库与其它用户库不提供写入）。".format(len(names)))
             else:
                 combo.set("")
                 entry.config(state=tk.NORMAL)
@@ -14782,23 +14810,42 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             pass
 
     def _finish_copy_db_dialog(self, state, label):
-        """「继续」的语义（独立成方法供测试与按钮共用）。空值提示不关窗。"""
+        """「继续」的语义（独立成方法供测试与按钮共用）。
+
+        空值/非副本库名都在对话框内提示并保持打开——不先关窗再在外面报错，
+        否则用户要重新打开、重新输入。成功才置结果并标记关闭。
+        """
         combo = state["combo"]
         entry = state["entry"]
+
+        def _regrab():
+            fn = state.get("regrab")
+            if callable(fn):
+                fn()
+
         try:
             entry_state = str(entry.cget("state"))
             entry_text = entry.get().strip()
         except Exception:
             entry_state, entry_text = tk.DISABLED, ""
         if entry_state == tk.NORMAL and entry_text:
-            state["result"] = entry_text
+            result = entry_text
         else:
-            state["result"] = str(combo.get() or "").strip()
-        if not state["result"]:
+            result = str(combo.get() or "").strip()
+        if not result:
             self._datalayer_dlg(
                 "showinfo", label,
                 "请先从下拉选择副本库，或手输一个 *_verify/_test/_sandbox 库名。")
+            _regrab()
             return False
+        if not result.lower().endswith(self.COPY_DB_SUFFIXES):
+            self._datalayer_dlg(
+                "showerror", label,
+                "拒绝写入 {}：只允许副本库（*_verify/_test/_sandbox）。\n"
+                "总控台与这四个数据层接口都不支持写生产库，CLI 侧也没有生产放行开关。".format(result))
+            _regrab()
+            return False
+        state["result"] = result
         state["alive"] = False
         return True
 
@@ -15067,6 +15114,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return "已写入限功率配置；MUP 切到该副本库并重开后，在综合设置里能看到。"
         if lock_attr == "_largepark_import_running":
             return "已写入大风场配置；MUP 切到该副本库并重开后，在综合设置里能看到。"
+        if lock_attr == "_config_import_running":
+            name = _first(plan.get("config_name"), data.get("config_name"))
+            site = _first(plan.get("site_name"), verify.get("site_name"))
+            return ("已写入元素配置{}（站点{}）；MUP 切到该副本库并重开后，"
+                    "在站点编辑器的配置/布局里能看到。".format(
+                        "「{}」".format(name) if name else "",
+                        "「{}」".format(site) if site else ""))
         return ""
 
     def _datalayer_finish(self, lock_attr, label, res, crash):
@@ -15081,6 +15135,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             "_project_import_running": "project",
             "_curtailment_import_running": "comprehensive",
             "_largepark_import_running": "comprehensive",
+            "_config_import_running": "element",
         }
         sec = lock_to_sec.get(lock_attr)
         if sec:
@@ -16005,8 +16060,22 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         ).pack(fill=tk.X, pady=(6, 8))
 
         checks = {}
-        list_frame = tk.Frame(body, bg=theme["bg"])
-        list_frame.pack(fill=tk.BOTH, expand=True)
+        list_shell = tk.Frame(body, bg=theme["bg"])
+        list_shell.pack(fill=tk.BOTH, expand=True)
+        list_canvas = tk.Canvas(list_shell, bg=theme["bg"], highlightthickness=0)
+        list_scroll = ttk.Scrollbar(list_shell, orient=tk.VERTICAL,
+                                    command=list_canvas.yview)
+        list_canvas.configure(yscrollcommand=list_scroll.set)
+        list_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        list_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        list_frame = tk.Frame(list_canvas, bg=theme["bg"])
+        list_window = list_canvas.create_window((0, 0), window=list_frame, anchor="nw")
+        list_frame.bind(
+            "<Configure>",
+            lambda _e: list_canvas.configure(scrollregion=list_canvas.bbox("all")))
+        list_canvas.bind(
+            "<Configure>",
+            lambda e: list_canvas.itemconfigure(list_window, width=e.width))
         for idx, name in enumerate(parsed):
             var = tk.BooleanVar(value=True)  # 默认全选解析到的元素
             checks[name] = var
@@ -16148,10 +16217,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if not self._datalayer_dlg(
                 "askyesno", label,
                 "将向副本库 {} 新建元素配置：\n站点 {} / 案例 {} / 配置 {}\n组成（{} 个）：{}\n\n"
-                "红线：只写 Configurations + Configuration_Element（{}同名覆盖），"
+                "红线：只写 Configurations + Configuration_Element（{}），"
                 "不写 vault、不触发计算；元素须已在库中，缺哪个写者会报出。\n继续？".format(
                     db, site, case, config_name, len(keys), "、".join(keys[:12]),
-                    "先删后建，" if replace else "")):
+                    "同名配置先删后建" if replace else "同名配置默认拒绝、不覆盖")):
             return
 
         def _call(out_dir):

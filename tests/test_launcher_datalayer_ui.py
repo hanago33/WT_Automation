@@ -430,10 +430,6 @@ class TestCopyDbCreateDispatch(unittest.TestCase):
         self.assertTrue(bc.called)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestCopyDbPickerModal(unittest.TestCase):
     """副本库选择模态（2026-11-28 替换 simpledialog.askstring）的分支语义。
 
@@ -541,6 +537,23 @@ class TestCopyDbPickerModal(unittest.TestCase):
         self.assertEqual(state["combo"].get(), "MUPLocalDb_x_test")
         self.assertEqual(str(state["entry"].cget("state")), "disabled")
 
+    def test_apply_missing_initial_keeps_intent_not_first_candidate(self):
+        # 用途库还没建时，不能静默改选第一个已有副本库（会把气象数据写进 CFD 库）。
+        dialog, state = self._build(initial="MUPLocalDb_weather_verify")
+        rows = [{"name": "MUPLocalDb_cfd_verify"},
+                {"name": "MUPLocalDb_demo_verify"}]
+        self.app._apply_copy_db_candidates(state, state["generation"], rows)
+        self.assertEqual(
+            list(state["combo"]["values"]),
+            ["MUPLocalDb_cfd_verify", "MUPLocalDb_demo_verify"])
+        self.assertEqual(state["combo"].get(), "")
+        self.assertEqual(str(state["entry"].cget("state")), "normal")
+        self.assertEqual(state["entry"].get(), "MUPLocalDb_weather_verify")
+        self.assertIn("尚不存在", str(state["hint"].cget("text")))
+        # 「继续」用手输框的用途名 → 交给 _copy_db_prepare 引导创建
+        self.assertTrue(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], "MUPLocalDb_weather_verify")
+
     def test_apply_empty_candidates_falls_back_to_manual_entry(self):
         dialog, state = self._build(initial="MUPLocalDb_new_verify")
         self.app._apply_copy_db_candidates(state, state["generation"], [])
@@ -580,6 +593,22 @@ class TestCopyDbPickerModal(unittest.TestCase):
         self.assertEqual(state["result"], "")
         self.app._datalayer_dlg.assert_any_call(
             "showinfo", "数据层录入", ANY)
+
+    def test_finish_rejects_non_copy_name_without_closing(self):
+        # 白名单拒绝在模态内处理：不关窗，用户改一个字符就能继续，不用重开。
+        dialog, state = self._build()
+        state["entry"].config(state=tk.NORMAL)
+        state["entry"].delete(0, tk.END)
+        state["entry"].insert(0, "MUPLocalDb")
+        self.assertFalse(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertTrue(state["alive"])
+        self.assertEqual(state["result"], "")
+        self.app._datalayer_dlg.assert_any_call(
+            "showerror", "数据层录入", ANY)
+        state["entry"].delete(0, tk.END)
+        state["entry"].insert(0, "MUPLocalDb_y_verify")
+        self.assertTrue(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], "MUPLocalDb_y_verify")
 
 
 if __name__ == "__main__":
