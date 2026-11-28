@@ -1270,11 +1270,11 @@ class TestLargeParkSection(unittest.TestCase):
         self.assertTrue(entry["sql_path"], entry)
         self.assertEqual(Path(entry["sql_path"]).read_text(encoding="utf-8"), self.ROLLBACK)
         self.assertEqual(report["rollback_gaps"], [])
-        # 写后探针：复合（开关硬判 + Files 软判），按综合作用域问
+        # 写后探针：复合（开关硬判 + 激活后输入硬判），按综合作用域问
         step = next(s for s in report["steps"] if s["sheet"] == "large-park")
         self.assertEqual(step["status"], "ok")
         self.assertEqual([hit["probe"] for hit in step["probes"]["output"]],
-                         ["largepark_parameters_rows", "largepark_file_rows"])
+                         ["largepark_parameters_rows", "largepark_inputs_rows"])
         self.assertEqual({hit["analysis"] for hit in step["probes"]["output"]}, {"综合1"})
 
     def test_blank_thrust_curve_and_polygon_omit_their_flags(self):

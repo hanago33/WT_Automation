@@ -295,6 +295,9 @@ def _aggregate(states, allow_gaps):
     if counts.get("bad_outputs"):
         return "failed", counts
     total = len(states)
+    if total == 0:
+        # 空集合不能判 completed：「0 个对象全部 done」是空真（审计 U6）。
+        return "waiting", counts
     if counts.get("done", 0) == total:
         return "completed", counts
     gaps = counts.get("gaps", 0)
@@ -329,7 +332,7 @@ def _targets_frame(rows, kind, allow_gaps):
                 "errorCode": str(error or "")[:200],
                 "state": state,
             })
-    else:
+    elif kind == KIND_SYNTHESIS:
         for row in rows:
             (wid, name, number, outputs_rows, exec_status, error) = (list(row) + [""] * 6)[:6]
             state = classify_synthesis(outputs_rows, exec_status, error)
@@ -341,6 +344,8 @@ def _targets_frame(rows, kind, allow_gaps):
                 "errorCode": str(error or "")[:200],
                 "state": state,
             })
+    else:
+        raise ValueError("未知 kind: {!r}".format(kind))
     return targets
 
 
@@ -365,9 +370,15 @@ def _reason_text(status, kind, counts, targets, allow_gaps, elapsed):
         return "{}：被取消——{}".format(label, ", ".join(names) or "（无对象明细）")
     if status == "failed":
         bad = [t for t in targets if t["state"] in ("failed", "bad_outputs")]
-        bits = ["{}({}{})".format(
-            t["label"], t["state"],
-            "：" + t["errorCode"] if t.get("errorCode") else "") for t in bad]
+        bits = []
+        for t in bad:
+            if t["state"] == "bad_outputs":
+                detail = "：输出行={}（应恰 1 行）".format(t.get("outputsRows"))
+            elif t.get("errorCode"):
+                detail = "：" + t["errorCode"]
+            else:
+                detail = ""
+            bits.append("{}({}{})".format(t["label"], t["state"], detail))
         return "{}：失败——{}".format(label, "; ".join(bits) or "（无对象明细）")
     if status == "timeout":
         pending = ["{}({})".format(t["label"], t["state"]) for t in targets
@@ -394,22 +405,28 @@ class ComputeWaiter(object):
     def snapshot(self, db, kind, case_token, stability=None, synthesis=None,
                  synthesis_numbers=None, cfd_ids=None, allow_gaps=False):
         """单次只读盘点（不等待）。读库失败返回 status='error' 的 frame，不抛。"""
-        if synthesis and synthesis_numbers is not None:
-            raise WaitInputError("synthesis 与 synthesis_numbers 只能二选一")
-        if synthesis_numbers is not None:
-            # 归一成一次性列表：后续查询与缺失比对都会再迭代，不接受一次性迭代器。
-            synthesis_numbers = [int(n) for n in synthesis_numbers]
         started = self._clock()
         frame = {
             "ok": False, "kind": kind, "status": "waiting", "reason": "",
             "db": db, "caseToken": str(case_token or ""), "caseId": None,
             "stability": stability, "synthesis": synthesis,
-            "synthesisNumbers": (list(synthesis_numbers)
-                                 if synthesis_numbers is not None else None),
+            "synthesisNumbers": None,
             "elapsedSeconds": 0.0, "pollCount": 0,
             "counts": {}, "targets": [], "problems": [],
         }
         try:
+            if synthesis and synthesis_numbers is not None:
+                raise WaitInputError("synthesis 与 synthesis_numbers 只能二选一")
+            if synthesis_numbers is not None:
+                try:
+                    synthesis_numbers = [int(n) for n in synthesis_numbers]
+                except (TypeError, ValueError):
+                    raise WaitInputError(
+                        "--synthesis-number 必须是整数列表: {!r}".format(synthesis_numbers))
+                frame["synthesisNumbers"] = list(synthesis_numbers)
+            if kind not in (KIND_CFD, KIND_SYNTHESIS):
+                raise WaitInputError(
+                    "未知等待类型 {!r}（只支持 cfd / synthesis）".format(kind))
             case_id = resolve_case_id(self.query, db, case_token)
             frame["caseId"] = case_id
             if kind == KIND_CFD:
@@ -441,6 +458,8 @@ class ComputeWaiter(object):
                             "executionStatus": None, "errorCode": "",
                             "state": "pending",
                         })
+            if not targets:
+                raise WaitInputError("目标解析结果为空：没有可等待的对象")
         except WaitInputError as exc:
             frame.update(status="error", reason=str(exc))
             return frame
@@ -591,7 +610,12 @@ def main(argv=None):
     kind = args.kind
     if kind == KIND_SYNTHESIS:
         if bool(args.synthesis) == (args.synthesis_number is not None):
-            parser.error("synthesis 子命令需要 --synthesis 或 --synthesis-number（二选一）")
+            parser.error("synthesis 子命令需要 --synthesis 或 --synthesis-number（二选一；"
+                         "从 --synthesis 切换到 --synthesis-number 时必须显式删掉另一个）")
+    if not mw.apply_ok(args.db):
+        print("[wait-{}] 警告：--db={} 不在副本库白名单（名字应以 _verify/_test/_sandbox "
+              "结尾）；本工具只读 SELECT，但请确认这是计算真正写入的库。".format(
+                  kind, args.db), file=sys.stderr, flush=True)
     on_event = None if args.json else _print_event
     if not args.json:
         print("[wait-{}] db={} case={!r} timeout={}min poll={}s{}".format(
@@ -619,10 +643,10 @@ def main(argv=None):
         bad = [t for t in frame.get("targets") or []
                if t.get("state") in _TERMINAL_BAD]
         for target in bad:
-            print("  - {} state={} status={} families={} error={!r}".format(
+            print("  - {} state={} status={} outputsRows={} families={} error={!r}".format(
                 target.get("label"), target.get("state"),
-                target.get("executionStatus"), target.get("families"),
-                target.get("errorCode")), flush=True)
+                target.get("executionStatus"), target.get("outputsRows"),
+                target.get("families"), target.get("errorCode")), flush=True)
     status = frame.get("status")
     if status in ("completed", "completed_with_gaps"):
         return EXIT_OK

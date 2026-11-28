@@ -1,4 +1,5 @@
-"""mup_matrix_expand_alt.py
+"""EXPERIMENTAL：独立对账/取证工具，不在生产链路上。
+mup_matrix_expand_alt.py
 
 Standalone analysis tool，不在 run_chain / Excel / Launcher 生产路径上；生产矩阵展开唯一入口是 mup_matrix_expander。
 
@@ -46,6 +47,9 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 # ============================================================================
 # Constant Definitions (Reverse-Engineered DataSense Enums)
 # ============================================================================
+EXPERIMENTAL = True
+
+
 class DataSense:
     """MeteodynUtils.Constantes.DataEnums+DataSense mappings."""
     NONE = 0
@@ -1226,7 +1230,7 @@ def expand_matrix(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="MUP Matrix Expander (Alternative)")
+    parser = argparse.ArgumentParser(description="MUP Matrix Expander (Alternative) — EXPERIMENTAL，独立对账工具")
     parser.add_argument("--wri", required=True, help="Path to input .wri file")
     parser.add_argument("--wrp", help="Path to companion .wrp binary file")
     parser.add_argument("--out-dir", help="Output directory for generated matrix txt files")
@@ -1237,6 +1241,9 @@ def main() -> int:
     parser.add_argument("--labels", nargs="+", help="Specific turbine labels to export (e.g. W1 W2 W3)")
 
     args = parser.parse_args()
+    print("[EXPERIMENTAL] mup_matrix_expand_alt 是独立对账工具，不在 run_chain/Excel/"
+          "Launcher 生产路径上；生产矩阵展开唯一入口是 mup_matrix_expander。",
+          file=sys.stderr, flush=True)
     freq_path, turb_path = expand_matrix(
         wri_path=args.wri,
         wrp_path=args.wrp,

@@ -100,8 +100,9 @@ clone 路径与 seed 路径**同构**，19 张一致）：
     `compute_temporal` 未指定时按**克隆源的有效值**决定是否写 TemporalClimatology 链接行，
     不能只看 `spec.compute_temporal`（None 不是 False）。`plan.spec` 与写后校验一律用
     **有效值**（克隆后从实际 params 行回读），不把 None 当 False。
-    残余语义：`mup_excel_build` 目前只在 true 时传 flag，false/空都等于未指定 ——
-    Excel 侧接线待 owner 合并后统一处理，本批只保证 CLI/数据层三态正确。
+    三态接线（2026-11-28 复核）：`mup_excel_build` 的 `TRISTATE_BOOL_COLUMNS` +
+    `_flag_tristate` 已把 True/False/None 分别落成 `--x` / `--no-x` / 不传，
+    Excel 工作簿与 CLI/数据层三态一致；此前「只在 true 时传」的描述已过时。
       CFD结果选取         -> WRAAnalysis_CFDs（WRAAnalysis ↔ ComputationObject.DASCFDObject；
                              dbo.CFD.Direction=扇区度数/Stability=热稳定度）
       计算尾流效应        -> WRAAnalysisParameters.Global_ComputeWake（Wake_* 参数行随行保留）
@@ -136,8 +137,9 @@ clone 路径与 seed 路径**同构**，19 张一致）：
     WindTurbineType_Id。未映射的风机元素即 fail-closed 并列出元素名；与
     `--wind-turbine-type` 同时出现也 fail-closed（两套语义会打架）。
     未提供 `--element-type` 时单机型行为完全不变。
-    残余：Excel `element.wind-turbine-type` 尚未接入本参数（`mup_excel_build` 的
-    `_flag_bool/_flag` 通道只发单机型），接线等 Excel owner 合并后统一做。
+    接线位置：元素级机型属于综合语义，`mup_excel_build` 在 synthesis sheet 用
+    `element-types` → `--element-type`（可重复）转发；element sheet 只建 Elements、
+    不承载机型列，因此这里不再有「等 Excel owner 接入」的待办。
   · 多塔 seed（P1-3 seed 侧）见上；单塔配置且不带任何按塔参数时完全走旧路径
     （只建 1 行气象配置、UseTurbulence 未勾即 0，行为逐字不变）。
   · --seed（综合首种子，2026-11-05 formfill D1 方案）：不克隆任何源综合的参数行/元素

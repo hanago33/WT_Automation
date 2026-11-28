@@ -142,6 +142,8 @@ class TestClassification(unittest.TestCase):
         self.assertEqual(cw.classify_synthesis("1", "-1", ""), "unknown")
 
     def test_aggregate_precedence_and_gaps(self):
+        self.assertEqual(cw._aggregate([], False)[0], "waiting")
+        self.assertEqual(cw._aggregate([], True)[0], "waiting")
         self.assertEqual(cw._aggregate(["done", "done"], False)[0], "completed")
         self.assertEqual(cw._aggregate(["done", "gaps"], False)[0], "waiting")
         self.assertEqual(cw._aggregate(["done", "gaps"], True)[0],
@@ -453,9 +455,44 @@ class TestWaitSynthesis(unittest.TestCase):
     def test_selector_and_numbers_are_mutually_exclusive(self):
         db = FakeDB(synthesis_rows=[_syn_row()])
         waiter, _clock = _waiter(db)
-        with self.assertRaises(cw.WaitInputError):
-            waiter.wait("DB", cw.KIND_SYNTHESIS, CASE_ID,
-                        synthesis="综合1", synthesis_numbers=[1], once=True)
+        frame = waiter.wait("DB", cw.KIND_SYNTHESIS, CASE_ID,
+                            synthesis="综合1", synthesis_numbers=[1], once=True)
+        self.assertEqual(frame["status"], "error")
+        self.assertIn("二选一", frame["reason"])
+
+    def test_invalid_inputs_return_error_frame(self):
+        db = FakeDB(synthesis_rows=[_syn_row()])
+        waiter, _clock = _waiter(db)
+        # 非整数综合号
+        frame = waiter.wait("DB", cw.KIND_SYNTHESIS, CASE_ID,
+                            synthesis_numbers=["abc"], once=True)
+        self.assertEqual(frame["status"], "error")
+        self.assertIn("整数", frame["reason"])
+        # 不可迭代综合号
+        frame = waiter.wait("DB", cw.KIND_SYNTHESIS, CASE_ID,
+                            synthesis_numbers=42, once=True)
+        self.assertEqual(frame["status"], "error")
+        # 未知 kind
+        frame = waiter.snapshot("DB", "bogus", CASE_ID)
+        self.assertEqual(frame["status"], "error")
+        self.assertIn("未知等待类型", frame["reason"])
+
+    def test_empty_targets_returns_error_frame(self):
+        db = FakeDB(cfd_rows=[["c1", 0, 0, 1, 2, "", 9]])
+        waiter, _clock = _waiter(db)
+        with mock.patch.object(cw, "_targets_frame", return_value=[]):
+            frame = waiter.snapshot("DB", cw.KIND_CFD, CASE_ID)
+        self.assertEqual(frame["status"], "error")
+        self.assertIn("为空", frame["reason"])
+
+    def test_reason_text_bad_outputs_includes_rows(self):
+        target = {
+            "label": "D=0", "state": "bad_outputs",
+            "outputsRows": 0, "errorCode": "",
+        }
+        text = cw._reason_text("failed", cw.KIND_CFD, {"total": 1, "done": 0},
+                               [target], False, 1.0)
+        self.assertIn("输出行=0", text)
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +575,26 @@ class TestRunWaitAndCli(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 cw.main(["synthesis", "--db", "DB", "--case", CASE_ID])
+
+    def test_cli_non_copy_db_warns_on_stderr(self):
+        stub = _RecordingWaiter()
+        with mock.patch.object(cw, "ComputeWaiter", lambda: stub):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cw.main(["cfd", "--db", "MUPLocalDb", "--case", CASE_ID, "--once"])
+            self.assertIn("副本库白名单", err.getvalue())
+
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cw.main(["cfd", "--db", "X_verify", "--case", CASE_ID, "--once"])
+            self.assertNotIn("副本库白名单", err.getvalue())
+
+    def test_cli_synthesis_mutually_exclusive_error_message(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                cw.main(["synthesis", "--db", "X_verify", "--case", CASE_ID,
+                         "--synthesis", "综合1", "--synthesis-number", "2"])
+        self.assertIn("显式删掉", err.getvalue())
 
 
 # ---------------------------------------------------------------------------
