@@ -527,6 +527,27 @@ class FetchTestCase(unittest.TestCase):
         child_env = json.loads(Path(dump_file).read_text(encoding="utf-8"))
         self.assertNotIn("MUP_SEND_FTP_PASSWORD", child_env)
 
+    def test_fetch_results_honours_explicit_host_ftp_password(self):
+        # 调用方按宿主契约直接给 MUP_SEND_FTP_PASSWORD；没有 MUP_FTP_PW/_FILE 时
+        # 不能被 build_host_env 清掉。
+        dump_file = str(Path(self.tmp.name) / "child_env_explicit.json")
+        pw_secret = "{{SECRET_q7bn2z4m}}"
+        receipt, _ = self.run_fetch(
+            [_result_row()],
+            {FILE_ID: {"name": WRP_NAME, "content": WRP_BYTES.decode("utf-8")}},
+            env_extra={
+                "MUP_FTP_PW": "",
+                "MUP_FTP_PW_FILE": "",
+                "MUP_SEND_FTP_PASSWORD": pw_secret,
+                "FAKE_ENV_DUMP": dump_file,
+            })
+        self.assertTrue(receipt["ok"], receipt.get("warnings"))
+        checks = {c["name"]: c for c in receipt["checks"]}
+        self.assertIn("显式", checks["ftp_auth"]["detail"])
+        child_env = json.loads(Path(dump_file).read_text(encoding="utf-8"))
+        self.assertEqual(child_env.get("MUP_SEND_FTP_PASSWORD"), pw_secret)
+        self.assertNotIn(pw_secret, json.dumps(receipt, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()

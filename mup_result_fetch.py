@@ -506,6 +506,13 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
             warnings.append("FTP 口令配置错误: {}".format(exc))
             return msh.redact_value(receipt, secrets)
 
+        if not ftp_password:
+            # 调用方也可以直接按宿主契约给 MUP_SEND_FTP_PASSWORD；没有
+            # MUP_FTP_PW/_FILE 时尊重它，别在 build_host_env 里又清掉。
+            ftp_password = str(base_env.get("MUP_SEND_FTP_PASSWORD") or "")
+            if ftp_password:
+                auth_source = "MUP_SEND_FTP_PASSWORD 显式"
+
         if ftp_password:
             secrets.append(ftp_password)
 
