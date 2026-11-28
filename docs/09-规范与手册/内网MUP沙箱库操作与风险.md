@@ -230,10 +230,11 @@ Vault 全新、没有项目产物时，只有显式设 `MUP_PROD_VAULT_ROOT` 才
 
 **结果下载（fetch）的 FTP 凭据**：宿主只在 `MTDRemoteFileVault.Credentials` 上取凭据
 （`MTDFileHandle::DownloadFile` → `MTDNetworkHelper::BuildWebRequest`），不赋就是匿名，
-服务器回 530。所以自动化层要求 vault URI 带用户名（`ftp://<user>@10.102.96.50:21`），
-口令由 `MUP_FTP_PW` 或 `MUP_FTP_PW_FILE`（首行）转成 `MUP_SEND_FTP_PASSWORD` 注入；匿名
-下载（不配口令）不受影响。URI 配了口令却没带用户名、或 URI 内嵌口令时，
-`mup_result_fetch` 直接 `config_error` 并点名来源，不再匿名重试后只剩一句 530。
+服务器回 530。用户名取 vault URI 的 `user@`，没有就取 `MUP_FTP_USER`
+（MUP 原生配置的 URI 只有 `protocol://host[:port]`，用户名单独提供）；口令由 `MUP_FTP_PW`
+或 `MUP_FTP_PW_FILE`（首行）转成 `MUP_SEND_FTP_PASSWORD` 注入；匿名下载（不配口令）不受影响。
+URI 配了口令却没有用户名、或 URI 内嵌口令时，`mup_result_fetch` 直接 `config_error` 并点名来源，
+不再匿名重试后只剩一句 530。
 
 ### R6（中）内网可能没有 `sqlcmd`
 

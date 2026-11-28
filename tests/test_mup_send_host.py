@@ -873,6 +873,22 @@ class TestCredentialResolution(unittest.TestCase):
             ftp_password=None)
         self.assertNotIn("MUP_SEND_FTP_PASSWORD", env_none_pw)
 
+    def test_build_host_env_ftp_user(self):
+        env_with_user = msh.build_host_env(
+            {}, kind="fetch", db_conn="", case_id="", subject_id="", login="",
+            mode=msh.MODE_APPLY, vault_uri="ftp://host:21", hpc_url="",
+            hpc_login="", hpc_password="", timeout_min=1, poll_seconds=1,
+            events_path="", log_path="", ftp_user="sandboxftp")
+        self.assertEqual(env_with_user.get("MUP_SEND_FTP_USER"), "sandboxftp")
+
+        env_none_user = msh.build_host_env(
+            {"MUP_SEND_FTP_USER": "old"}, kind="fetch", db_conn="",
+            case_id="", subject_id="", login="", mode=msh.MODE_APPLY,
+            vault_uri="ftp://v", hpc_url="", hpc_login="", hpc_password="",
+            timeout_min=1, poll_seconds=1, events_path="", log_path="",
+            ftp_user=None)
+        self.assertNotIn("MUP_SEND_FTP_USER", env_none_user)
+
 
 # ---------------------------------------------------------------------------
 # 配置缺失 → config_error，不调宿主
@@ -1150,6 +1166,32 @@ class TestBatchFlow(unittest.TestCase):
                 ]})})
         self.assertFalse(receipt["ok"])
         self.assertTrue(receipt["warnings"], receipt)
+
+class TestHostSourceContracts(unittest.TestCase):
+    """MUP 1.10.1 的反射契约：错了内网就静默退化（这里用源码钉住，跑不了真 DLL）。"""
+
+    def setUp(self):
+        with io.open(msh._HOST_SRC, encoding="utf-8") as f:
+            self.src = f.read()
+
+    def test_credentials_setter_uses_non_public_setter(self):
+        # MTDFileModel.dll: set_Credentials 是 internal（mdAssem=True），
+        # 无参 GetSetMethod() 只找 public setter，会返回 null。
+        self.assertIn("GetSetMethod(true)", self.src)
+        self.assertNotIn("credProp.SetValue", self.src)
+
+    def test_reads_split_ftp_user_variable(self):
+        # MUP 原生 vault URI 只有 protocol://host[:port]，用户名分开给。
+        self.assertIn('"MUP_SEND_FTP_USER"', self.src)
+
+    def test_option_gate_accepts_separate_ftp_user(self):
+        # LoadOptions 的预检必须先认 MUP_SEND_FTP_USER；否则纯 host URI 在
+        # 进 BuildVault 之前就以 ConfigError 退出（真机复现过）。
+        flat = " ".join(self.src.split())
+        self.assertIn(
+            "String.IsNullOrEmpty(v.UserInfo) && String.IsNullOrEmpty(_o.FtpUser)",
+            flat)
+
 
 class TestHostBuild(unittest.TestCase):
     """宿主 exe 与 MupSendHost.cs 同版：旧 exe 会让批量发送在运行期神秘失败。"""

@@ -545,6 +545,7 @@ namespace MupSendHost
         public string MupDir = "";
         public string SettingsFile = "";
         public string VaultUri = "";
+        public string FtpUser = "";
         public string FtpPassword = "";
         public string HpcUrl = "";
         public string HpcLogin = "";
@@ -617,6 +618,7 @@ namespace MupSendHost
                 + " login=" + _o.Login + " mupDir=" + _o.MupDir
                 + " settings=" + _o.SettingsFile
                 + " vault=" + Redact.VaultUri(_o.VaultUri)
+                + " ftpUser=" + (String.IsNullOrEmpty(_o.FtpUser) ? "none" : "set")
                 + " ftpPassword=" + (String.IsNullOrEmpty(_o.FtpPassword) ? "none" : "set")
                 + " hpc=" + _o.HpcUrl + " hpcLogin=" + _o.HpcLogin
                 + " template=" + _o.HpcTemplate + " version=" + _o.HpcVersion + " apiMode=" + _o.HpcApiMode
@@ -678,6 +680,7 @@ namespace MupSendHost
             if (_o.Subjects.Count == 0 && _o.Subject != null) _o.Subjects.Add(_o.Subject);
             _o.Login = Env.GetAny(new string[] { "MUP_SEND_LOGIN", "MUP_SB_LOGIN" });
             _o.VaultUri = Env.GetAny(new string[] { "MUP_SEND_VAULT_URI", "MUP_SB_VAULT" });
+            _o.FtpUser = Env.GetAny(new string[] { "MUP_SEND_FTP_USER", "MUP_FTP_USER" });
             _o.FtpPassword = Env.GetAny(new string[] { "MUP_SEND_FTP_PASSWORD", "MUP_FTP_PW" });
             if (String.IsNullOrEmpty(_o.FtpPassword))
             {
@@ -747,13 +750,20 @@ namespace MupSendHost
                     {
                         problems.Add("vault URI 内嵌口令不被接受: " + Redact.VaultUri(_o.VaultUri));
                     }
-                    else if (String.IsNullOrEmpty(v.UserInfo) && !String.IsNullOrEmpty(_o.FtpPassword))
+                    else if (String.IsNullOrEmpty(v.UserInfo)
+                             && String.IsNullOrEmpty(_o.FtpUser)
+                             && !String.IsNullOrEmpty(_o.FtpPassword))
                     {
-                        problems.Add("FTP password was provided but the vault URI carries no user name");
+                        problems.Add("FTP password was provided but no user name "
+                                     + "(vault URI userinfo and MUP_SEND_FTP_USER are both empty)");
                     }
                     else if (!String.IsNullOrEmpty(v.UserInfo))
                     {
                         _log.Line("vault URI carries user info; it will never be printed or stored verbatim");
+                    }
+                    else if (!String.IsNullOrEmpty(_o.FtpUser))
+                    {
+                        _log.Line("vault user name from MUP_SEND_FTP_USER (URI carries none)");
                     }
                 }
                 else if (!String.IsNullOrEmpty(v.UserInfo))
@@ -1642,11 +1652,26 @@ namespace MupSendHost
                     return null;
                 }
             }
+            if (String.IsNullOrEmpty(user))
+            {
+                // MUP 原生配置的 vault URI 只有 protocol://host[:port]，用户名与口令
+                // 分开提供（IL: MTDRemoteFileVaultConfiguration::BuildVault 先拼
+                // {PROTOCOL}://{HOST}[:PORT]，再单独 new NetworkCredential(USER,
+                // PASSWORD)）。所以 URI 没带用户名不是错误——接受调用方显式给的
+                // MUP_SEND_FTP_USER，别把 MUP 形状的配置判死。
+                user = (_o.FtpUser ?? "").Trim();
+                if (user.IndexOf(':') >= 0)
+                {
+                    _log.Line("CONFIG ERROR: FTP user name must not contain ':'");
+                    return null;
+                }
+            }
 
             bool hasPassword = !String.IsNullOrEmpty(_o.FtpPassword);
             if (String.IsNullOrEmpty(user) && hasPassword)
             {
-                _log.Line("CONFIG ERROR: FTP password was provided but the vault URI carries no user name");
+                _log.Line("CONFIG ERROR: FTP password was provided but no user name "
+                          + "(vault URI userinfo and MUP_SEND_FTP_USER are both empty)");
                 return null;
             }
 
@@ -1665,8 +1690,14 @@ namespace MupSendHost
 
             if (!String.IsNullOrEmpty(user))
             {
-                PropertyInfo credProp = vaultType.GetProperty("Credentials", BindingFlags.Public | BindingFlags.Instance);
-                if (credProp == null || credProp.GetSetMethod() == null)
+                // get_Credentials 是 public、set_Credentials 是 internal（IL 实测
+                // mdAssem=True）。无参 GetSetMethod() 只找 public setter，会返回
+                // null 并把每个带口令的 vault 判成「不可写」——内网必崩。必须
+                // GetSetMethod(true) 取非公开 setter，再显式 Invoke。
+                PropertyInfo credProp = vaultType.GetProperty(
+                    "Credentials", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo credSet = credProp == null ? null : credProp.GetSetMethod(true);
+                if (credSet == null)
                 {
                     _log.Line("CONFIG ERROR: MTDRemoteFileVault.Credentials property is missing or not writable");
                     return null;
@@ -1674,7 +1705,7 @@ namespace MupSendHost
                 try
                 {
                     NetworkCredential cred = new NetworkCredential(user, _o.FtpPassword ?? "", "");
-                    credProp.SetValue(vault, cred, null);
+                    credSet.Invoke(vault, new object[] { cred });
                 }
                 catch (Exception ex)
                 {

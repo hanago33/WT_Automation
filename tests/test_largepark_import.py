@@ -498,6 +498,7 @@ class TestThrustCurveResolution(unittest.TestCase):
                 polygon_geojson=gj_path,
                 data_root=Path(tmp),
                 vault_root=Path(tmp) / "local_test_12345678",
+                allow_non_density_curve=True,
             )
             (Path(tmp) / "local_test_12345678").mkdir()
             with mock.patch.object(lp, "validate_turbine_coverage", return_value=mw.ImportResult(True, mw.ImportCode.OK, "")):
@@ -507,6 +508,45 @@ class TestThrustCurveResolution(unittest.TestCase):
         self.assertTrue(len(res.data["plan"]["notes"]) > 0)
         self.assertIn("MTDWindTurbineTypeCurve", res.data["notes"][0])
         self.assertIn("GetCurveValues", res.data["notes"][0])
+        self.assertIn("ThrustCurveShouldBeDefined", res.data["notes"][0])
+        self.assertIn("--allow-non-density-curve", res.data["notes"][0])
+
+    @mock.patch.object(lp, "inspect_analysis_turbine_coordinates", return_value=[])
+    @mock.patch.object(lp, "inspect_parameters", return_value=0)
+    @mock.patch.object(lp, "inspect_largepark_config", return_value=None)
+    @mock.patch.object(lp, "resolve_thrust_curve", return_value=(
+        FAKE_CURVE_ID,
+        {"id": FAKE_CURVE_ID, "turbine_name": "WT", "discriminator": "MTDWindTurbineTypeCurve"},
+        []
+    ))
+    @mock.patch.object(lp, "resolve_analysis", return_value={"id": FAKE_WRA_ID, "name": "综合1", "number": 1, "case_id": FAKE_CASE_ID})
+    def test_build_plan_explicit_non_density_curve_rejected_by_default(self, mock_a, mock_tc, mock_cfg, mock_param, mock_turb):
+        """显式选了非密度曲线：默认拒绝（GUI 会报 ThrustCurveShouldBeDefined）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            gj_path = Path(tmp) / "poly.json"
+            gj_path.write_text(json.dumps(_feature_collection()), encoding="utf-8")
+            spec = lp.LargeParkSpec(
+                db=FAKE_DB,
+                analysis="1",
+                thrust_curve=FAKE_CURVE_ID,
+                polygon_geojson=gj_path,
+                data_root=Path(tmp),
+                vault_root=Path(tmp) / "local_test_12345678",
+            )
+            (Path(tmp) / "local_test_12345678").mkdir()
+            with mock.patch.object(lp, "validate_turbine_coverage", return_value=mw.ImportResult(True, mw.ImportCode.OK, "")):
+                res = lp.build_plan(spec)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.INPUT)
+        self.assertIn("MUPWindTurbineTypeAirDensityCurve", res.message)
+        self.assertIn("ThrustCurveShouldBeDefined", res.message)
+        self.assertIn("--allow-non-density-curve", res.message)
+        self.assertIsNone(res.data.get("plan"))
+
+    def test_cli_exposes_allow_non_density_flag(self):
+        args = lp._build_arg_parser().parse_args(
+            ["--db", FAKE_DB, "--analysis", "1", "--allow-non-density-curve"])
+        self.assertTrue(args.allow_non_density_curve)
 
     @mock.patch.object(lp, "_rows")
     @mock.patch.object(lp, "inspect_largepark_file", return_value={"id": "file-1", "path": "p", "remote_status": 0, "hash": "0x12", "size": 10, "discriminator": lp.DISC_LARGEPARK_FILE})

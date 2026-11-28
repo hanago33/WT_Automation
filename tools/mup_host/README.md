@@ -51,8 +51,9 @@ build_host.bat
 | `MUP_SEND_LOGIN` | `cfd`/`wra` | — | `dbo.Identities.Login`；兼容回退 `MUP_SB_LOGIN` |
 | `MUP_SEND_MUP_DIR` | 否 | `H:\Program Files\Meteodyn\MeteodynUniverse` → `C:\Program Files\Meteodyn\MeteodynUniverse` → `MUP_INSTALL_DIR` | MUP 安装目录（宿主从这里加载 DLL） |
 | `MUP_SEND_SETTINGS` | 否 | `<MUP_DIR>\PROD_MUPSmartClient.ini` | 套件配置文件；兼容回退 `MUP_SETTINGS` |
-| `MUP_SEND_VAULT_URI` | 是 | **无默认值** | 远端文件库 URI，例如 `ftp://user@host:21`；兼容回退 `MUP_SB_VAULT` |
-| `MUP_SEND_FTP_PASSWORD` | 否 | — | FTP vault 口令（明文）。由 Python 层从 `MUP_FTP_PW` 或 `MUP_FTP_PW_FILE`（首行）解析后注入；宿主内部反射设置 `MTDRemoteFileVault.Credentials`；**绝不打印、绝不进 argv、绝不落盘**；日志只记 `ftpPassword=<set|none>`；兼容回退 `MUP_FTP_PW` |
+| `MUP_SEND_VAULT_URI` | 是 | **无默认值** | 远端文件库 URI，例如 `ftp://user@host:21`；兼容回退 `MUP_SB_VAULT`。URI 内嵌口令（`ftp://user:pw@host`）一律拒绝 |
+| `MUP_SEND_FTP_USER` | 否 | — | FTP vault 用户名。MUP 原生配置的 URI 只有 `protocol://host[:port]`（IL：`MTDRemoteFileVaultConfiguration::BuildVault` 先拼 URI，再单独 `new NetworkCredential(USER, PASSWORD)`），所以 URI 没带 userinfo 时宿主认这个变量；兼容回退 `MUP_FTP_USER`。有口令但没有用户名（两处都空）→ `ConfigError` |
+| `MUP_SEND_FTP_PASSWORD` | 否 | — | FTP vault 口令（明文）。由 Python 层从 `MUP_FTP_PW` 或 `MUP_FTP_PW_FILE`（首行）解析后注入；宿主内部反射设置 `MTDRemoteFileVault.Credentials`（`set_Credentials` 是 internal，必须 `GetSetMethod(true)`）；**绝不打印、绝不进 argv、绝不落盘**；日志只记 `ftpUser=<set\|none>` / `ftpPassword=<set\|none>`；兼容回退 `MUP_FTP_PW` |
 | `MUP_SEND_HPC_URL` | `cfd`/`wra` | — | 集群地址，例如 `https://host` |
 | `MUP_SEND_HPC_LOGIN` | `cfd`/`wra` | — | 集群登录名 |
 | `MUP_SEND_HPC_PASSWORD` | `cfd`/`wra` | — | 集群口令（**明文**）。宿主内部用 `MUPConfigurationHPCSettings.SetPassword` 加密后使用；**绝不打印、绝不落盘**；兼容回退 `MUP_HPC_PW` |

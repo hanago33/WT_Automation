@@ -619,6 +619,10 @@ class LargeParkSpec:
     data_root: Path = Path(DEFAULT_DATA_ROOT)
     # MUP 用户工作区（local_<用户>_<GUID>）。显式给出时优先，不再从 data_root 推断。
     vault_root: Optional[Path] = None
+    # 显式选择非密度推力曲线时的强制开关。MUP 的大风场编辑视图对
+    # LargeParkThrustCurve 做 isinst 后要求非空（见 build_plan 里的 IL 注释），
+    # 非密度曲线会让 GUI 报 ThrustCurveShouldBeDefined，所以默认拒绝。
+    allow_non_density_curve: bool = False
 
     def validate(self) -> list[mw.ImportIssue]:
         """兼容既有调用方：返回全部规格与 GeoJSON payload 校验问题。"""
@@ -1144,7 +1148,7 @@ def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
             issues=issues,
         )
 
-    # 4c. 非密度曲线 GUID 提示
+    # 4c. 非密度曲线闸门
     # MUP 侧语义（已用 1.10.1 DLL IL 取证）：
     #   · FK：LargeParkThrustCurve_Id -> dbo.WTTypeCurve.Id（任意 Discriminator 都满足 FK）。
     #   · 计算侧 MTDWRAAnalysisServices.MTDWRAAnalysisBlockMainCreateWRInputs::CreateWRLargeParkModel
@@ -1152,7 +1156,12 @@ def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
     #     用它的曲线值，不会因类型不同而崩。
     #   · GUI 侧 MTDWRAAnalysisWpf.MTDWRAAnalysisWakeEffectLargeParkViewModel::SetAndFillFrom
     #     对 get_LargeParkThrustCurve() 做 isinst MTDWindTurbineTypeAirDensityCurve：
-    #     非密度曲线在 GUI 的「代表性曲线」里显示为空（但库值仍在）。
+    #     非密度曲线 → RepresentativeCurve = null；构造函数注册的校验规则
+    #     <.ctor>b__9_3 对它 Assert "ThrustCurveShouldBeDefined"，GUI 亮校验错误；
+    #     CreateModelObject 也因 null 跳过 SetThrustCurve（保存不会更新曲线）。
+    #   结论：非密度曲线不是受支持的库内状态。显式选择时默认拒绝，只有调用方明确
+    #   要求（--allow-non-density-curve）才写，并保留告警。沿用既有场区曲线
+    #   （未显式给 --thrust-curve）时不额外拦——那行本来就已是该状态。
     notes: list[str] = []
     if effective_thrust_id and thrust_curve_info is None and action == "UPDATE":
         try:
@@ -1165,10 +1174,28 @@ def build_plan(spec: LargeParkSpec) -> mw.ImportResult:
     if thrust_curve_info:
         disc = thrust_curve_info.get("discriminator")
         if disc and disc != "MUPWindTurbineTypeAirDensityCurve":
+            explicit_selector = bool(str(spec.thrust_curve or "").strip())
+            if explicit_selector and not spec.allow_non_density_curve:
+                msg = (
+                    f"推力曲线 {effective_thrust_id} 存在，但类型是 {disc}，不是 "
+                    "MUPWindTurbineTypeAirDensityCurve。MUP 大风场编辑视图对该曲线做 "
+                    "isinst 后要求非空（IL: MTDWRAAnalysisWpf!MTDWRAAnalysisWakeEffect"
+                    "LargeParkViewModel::<.ctor>b__9_3 → RuleResult.Assert(..., "
+                    "ThrustCurveShouldBeDefined)）：用非密度曲线会在 GUI 报「推力曲线必须"
+                    "定义」，保存时也不会更新该曲线。请改用空气密度曲线；确需强制写入加 "
+                    "--allow-non-density-curve；沿用既有场区曲线时省略 --thrust-curve。"
+                )
+                return mw.ImportResult(
+                    False, mw.ImportCode.INPUT, msg,
+                    issues=[mw.ImportIssue(mw.ImportCode.INPUT, msg)],
+                )
             notes.append(
-                f"推力曲线 {effective_thrust_id} 的类型是 {disc}，不是 MUPWindTurbineTypeAirDensityCurve；"
-                "MUP 大风场编辑视图不会把它显示为代表性曲线（IL: isinst 失败），但计算侧 "
-                "GetCurveValues 仍会使用库中该行。如无把握请改选密度曲线。"
+                f"推力曲线 {effective_thrust_id} 的类型是 {disc}，不是 "
+                "MUPWindTurbineTypeAirDensityCurve；计算侧 GetCurveValues 会用它，但 "
+                "MUP 大风场编辑视图会报 ThrustCurveShouldBeDefined（IL: isinst 失败 → "
+                "RepresentativeCurve=null）且保存时不会更新曲线。"
+                + ("已按 --allow-non-density-curve 强制写入。" if explicit_selector else
+                   "本行是既有场区配置沿用的曲线，未改动该值。")
             )
 
     # 5. 组装 SQL 与回滚 SQL
@@ -1579,6 +1606,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ibl1", type=float, default=0.05, help="内部边界层增长率 1")
     p.add_argument("--ibl2", type=float, default=0.3, help="内部边界层增长率 2")
     p.add_argument("--thrust-curve", help="推力曲线选择器（WTTypeCurve GUID、机型名、版本号或组合名）")
+    p.add_argument("--allow-non-density-curve", action="store_true", default=False,
+                   help="强制接受非 MUPWindTurbineTypeAirDensityCurve 的推力曲线。"
+                        "默认拒绝：MUP 大风场编辑视图会报 ThrustCurveShouldBeDefined，"
+                        "保存时也不会更新曲线（1.10.1 IL 取证）")
     p.add_argument("--polygon-geojson", type=Path, help="场区多边形 GeoJSON 文件路径")
     p.add_argument("--data-root", type=Path, default=Path(DEFAULT_DATA_ROOT),
                    help="MUP 数据根目录（用于推导 DATAFILES\\LARGEPARK 绝对路径）")
@@ -1619,6 +1650,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         polygon_geojson=args.polygon_geojson,
         data_root=args.data_root,
         vault_root=args.vault_root,
+        allow_non_density_curve=args.allow_non_density_curve,
     )
 
     dry_run = not args.apply

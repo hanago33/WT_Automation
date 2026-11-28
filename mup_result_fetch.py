@@ -474,7 +474,7 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
     _truncate(events_path, warnings)
 
     import mup_ftp_vault
-    from urllib.parse import urlsplit
+    from urllib.parse import unquote, urlsplit
 
     try:
         vault_parts = urlsplit(resolved_vault)
@@ -483,10 +483,14 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
         vault_parts = None
         vault_scheme = ""
 
+    # 两个分支都要定义：本地 vault 不走 FTP，宿主同样收不到用户名/口令。
+    ftp_password = ""
+    vault_username = ""
+    user_source = ""
+
     if vault_scheme == "file":
         # 本地 vault 不走 FTP：环境里残留的口令文件与本次下载无关，不能拿它拦截
         # 本地/离线验收。
-        ftp_password = ""
         receipt["checks"].append(_chk(
             "ftp_auth", True, "本地 vault（file://），无需 FTP 口令"))
     else:
@@ -498,6 +502,17 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
                 base_env.get("MUP_FTP_PW_FILE"))
         else:
             auth_source = "匿名/空口令"
+
+        # 早期拒绝内嵌口令的 URI：宿主同样拒绝（避免把口令塞进
+        # MUP_SEND_VAULT_URI 的环境变量再让它死在子进程里）。
+        embedded_pw = (vault_parts.password if vault_parts else "") or ""
+        raw_user = unquote((vault_parts.username if vault_parts else "") or "")
+        if embedded_pw or ":" in raw_user:
+            detail = ("vault URI 内嵌口令不被接受；口令只能经 MUP_FTP_PW / "
+                      "MUP_FTP_PW_FILE 提供，URI 只写用户名")
+            receipt["checks"].append(_chk("ftp_auth", False, detail))
+            warnings.append(detail)
+            return msh.redact_value(receipt, secrets)
 
         try:
             ftp_password = mup_ftp_vault.resolve_password(base_env)
@@ -516,13 +531,22 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
         if ftp_password:
             secrets.append(ftp_password)
 
-        vault_username = (vault_parts.username or "") if vault_parts else ""
+        vault_username = raw_user
+        user_source = "vault URI" if vault_username else ""
+        if not vault_username:
+            # MUP 原生配置的 vault URI 只有 protocol://host[:port]（IL:
+            # MTDRemoteFileVaultConfiguration::BuildVault 先拼 URI，再单独
+            # new NetworkCredential(USER, PASSWORD)）。URI 没带用户名时认
+            # MUP_FTP_USER，别把 MUP 形状的配置判死。
+            vault_username = str(base_env.get("MUP_FTP_USER") or "").strip()
+            if vault_username:
+                user_source = "MUP_FTP_USER"
         if ftp_password and not vault_username:
             # 点名真实来源：可能来自 MUP_FTP_PW / _FILE，也可能是调用方直接给的
             # MUP_SEND_FTP_PASSWORD；只写前者会把排障引到没配置的变量上。
-            detail = ("口令来源 {}，但 vault URI 没有用户名；"
-                      "请把连接配置的 vault URI 写成 ftp://<user>@<host>:21".format(
-                          auth_source))
+            detail = ("口令来源 {}，但没有 FTP 用户名；"
+                      "请在连接配置的 vault URI 里写 ftp://<user>@<host>:21，"
+                      "或设 MUP_FTP_USER。".format(auth_source))
             receipt["checks"].append(_chk("ftp_user", False, detail))
             warnings.append(detail)
             return msh.redact_value(receipt, secrets)
@@ -530,13 +554,14 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
         receipt["checks"].append(_chk("ftp_auth", True, auth_source))
         if vault_username:
             receipt["checks"].append(_chk(
-                "ftp_user", True, "用户: {}".format(vault_username)))
+                "ftp_user", True, "用户: {}（来源: {}）".format(
+                    vault_username, user_source)))
 
     # fetch 不需要 HPC 凭据：即使调用方环境里有，也不交给子进程。
     # 也不把 MUP_FTP_PW / MUP_FTP_PW_FILE 交给子进程（宿主只收 MUP_SEND_FTP_PASSWORD）。
     for key in ("MUP_HPC_PW", "MUP_HPC_PW_FILE", "MUP_SB_CONN",
                 "MUP_SEND_CONN", "MUP_SQL_USER", "MUP_SQL_PASSWORD_FILE",
-                "SQLCMDPASSWORD", "MUP_FTP_PW", "MUP_FTP_PW_FILE"):
+                "SQLCMDPASSWORD", "MUP_FTP_PW", "MUP_FTP_PW_FILE", "MUP_FTP_USER"):
         base_env.pop(key, None)
     host_env = msh.build_host_env(
         base_env, kind="fetch", db_conn=db_conn, case_id="", subject_id="",
@@ -544,7 +569,7 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
         hpc_url="", hpc_login="", hpc_password="", timeout_min=1.0,
         poll_seconds=1.0, events_path=events_path, log_path=log_path,
         mup_dir=resolved_mup_dir, settings=resolved_settings,
-        ftp_password=ftp_password)
+        ftp_password=ftp_password, ftp_user=vault_username)
     host_env["MUP_SEND_FETCH_FILES"] = ";".join(item.file_id for item in selected)
     host_env["MUP_SEND_FETCH_OUT"] = str(out.resolve())
     if overwrite:

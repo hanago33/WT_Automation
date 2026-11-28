@@ -1383,6 +1383,13 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 **注意**：场区 GeoJSON 必须落在 MUP 用户工作区（`local_*`）可解析的位置；写进副本 vault 编辑器读不到。
 挂载大风场时写者会强制 `Wake_LargeParkComputation=1`（见 §7）。
 
+**推力曲线必须是空气密度曲线**（`Discriminator='MUPWindTurbineTypeAirDensityCurve'`）。其他类型在 FK
+与计算侧能跑（`GetCurveValues` 不挑子类），但 MUP 的大风场编辑视图对它做 `isinst` 后要求非空
+（IL：`MTDWRAAnalysisWpf!MTDWRAAnalysisWakeEffectLargeParkViewModel::<.ctor>b__9_3` →
+`RuleResult.Assert(..., ThrustCurveShouldBeDefined)`），GUI 打开即亮校验错误、保存时也不会更新曲线。
+所以写者**默认拒绝**显式选择非密度曲线，报错会点名该 GUID、类型与原因；确知后果时可用 CLI
+`--allow-non-density-curve` 强制写入（Excel 链路不提供该开关）。沿用既有场区自带的曲线不受此闸门影响。
+
 ### 5.13 export-result
 
 | 列 | 类型 | 必填 | 说明 |

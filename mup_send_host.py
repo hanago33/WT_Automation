@@ -302,7 +302,7 @@ def build_host_env(base_env, *, kind, db_conn, case_id, subject_id, login, mode,
                    vault_uri, hpc_url, hpc_login, hpc_password,
                    timeout_min, poll_seconds, events_path, log_path,
                    mup_dir=None, settings=None, insecure_tls=False,
-                   subject_ids=None, ftp_password=None):
+                   subject_ids=None, ftp_password=None, ftp_user=None):
     """按 C# 宿主契约注入 MUP_SEND_* 环境变量（os.environ 副本 + 覆盖）。
 
     口令只经本函数写进环境变量副本；调用方必须把 ``Popen`` 的 argv 限制为
@@ -349,6 +349,13 @@ def build_host_env(base_env, *, kind, db_conn, case_id, subject_id, login, mode,
         env["MUP_SEND_FTP_PASSWORD"] = str(ftp_password)
     else:
         env.pop("MUP_SEND_FTP_PASSWORD", None)
+    if ftp_user:
+        # MUP 原生 vault 配置的 URI 只有 protocol://host[:port]（IL:
+        # MTDRemoteFileVaultConfiguration::BuildVault），用户名与口令分开给；
+        # URI 没带 user@ 时宿主靠这个变量补用户名。
+        env["MUP_SEND_FTP_USER"] = str(ftp_user)
+    else:
+        env.pop("MUP_SEND_FTP_USER", None)
     return env
 
 
