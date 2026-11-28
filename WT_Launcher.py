@@ -4260,6 +4260,11 @@ class LauncherApp:
         "terrain": "terrain", "roughness": "terrain",
         "weather": "weather", "turbine": "turbine",
         "element": "element", "mapping": "element",
+        # 2026-11-28：补 config（元素配置）。此前漏映射——链上 config 步失败后
+        # 「到分步执行修复」取不到卡片键，只切页不定位（_simple_focus_section(None)
+        # 直接 return）。元素配置的数据层写者是 mup_element_import 的
+        # --config-name 分支，归属元素环节卡。
+        "config": "element",
         "cfd": "cfd",
         # 链内发送步失败时「到分步执行修复」落到对应环节页（该页原本就是发送入口）。
         "send-cfd": "cfd", "send-synthesis": "comprehensive",
@@ -4267,6 +4272,58 @@ class LauncherApp:
         "large-park": "comprehensive",
         "export-result": "export_result",
     }
+
+    # 分步卡片 ↔ 链步骤（2026-11-28 方案 B）：每张卡静态列出它覆盖的链步骤
+    # （含发送步），chips 展示口径见 _card_chain_step_labels。只做静态对映，
+    # 不做库面探针——环节状态仍由各卡徽标与全链报告承载。
+    CARD_CHAIN_STEPS = {
+        "terrain": ("terrain", "roughness"),
+        "project": ("project", "site"),
+        "weather": ("weather",),
+        "turbine": ("turbine",),
+        "element": ("element", "mapping", "config"),
+        "cfd": ("cfd", "send-cfd"),
+        "comprehensive": ("synthesis", "curtailment", "large-park", "send-synthesis"),
+        "export_result": ("export-result",),
+    }
+
+    @classmethod
+    def _card_chain_step_labels(cls, card_key):
+        """卡片键 → 该卡覆盖的链步骤显示名元组。
+
+        词表与全链进度行同一来源（WIZARD_STAGE_LABELS / EXTRA_STAGE_LABELS），
+        保证「分步页看到的步骤名」和「全链构建报告里的步骤名」逐字一致；
+        未知步骤键跳过（不编造名字）。
+        """
+        names = []
+        for step in cls.CARD_CHAIN_STEPS.get(card_key, ()):
+            label = cls.WIZARD_STAGE_LABELS.get(step) or cls.EXTRA_STAGE_LABELS.get(step)
+            if label:
+                names.append(label)
+        return tuple(names)
+
+    def _build_card_chain_chips(self, parent, card_key):
+        """在卡片标题下方构建「链步骤」chips 行（静态对映，无探针/无 SQL）。
+
+        目的：把「一张分步卡合并了哪些链步骤」（如 ⑦卡 = 综合分析/限功率/大风场/
+        发送综合）亮在卡面上，用户从全链失败跳转时能对上词。返回该行 Frame。
+        """
+        labels = self._card_chain_step_labels(card_key)
+        chip_row = tk.Frame(parent, bg=self.theme["card"])
+        if not labels:
+            return chip_row
+        tk.Label(
+            chip_row, text="链步骤:", font=("Microsoft YaHei UI", 8),
+            bg=self.theme["card"], fg=self.theme["muted"],
+        ).pack(side=tk.LEFT)
+        for name in labels:
+            tk.Label(
+                chip_row, text=name, font=("Microsoft YaHei UI", 8),
+                bg=self.theme.get("primary_soft", "#e0f2fe"),
+                fg=self.theme.get("primary_text", "#0c4a6e"),
+                padx=6, pady=1,
+            ).pack(side=tk.LEFT, padx=(4, 0))
+        return chip_row
 
     def _simple_focus_section(self, section_key):
         """把分步执行页滚动到指定环节并短暂高亮，用于从全链构建失败处继续。"""
@@ -4936,6 +4993,9 @@ class LauncherApp:
             # 标题与内容区之间的细微分割线
             title_sep = tk.Frame(card, height=1, bg=theme["border"])
             title_sep.pack(fill=tk.X, pady=(8, 0))
+
+            # 链步骤 chips：本卡覆盖的链步骤名，与全链进度行同词表（方案 B 静态对映）。
+            self._build_card_chain_chips(card, key).pack(fill=tk.X, pady=(4, 0))
 
             # 悬停聚焦反馈：鼠标滑入时边界高亮为科技蓝
             def _bind_card_hover(wgt, c=card):
