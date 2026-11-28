@@ -10,7 +10,9 @@
   5. 异步收尾逻辑（_datalayer_finish, _finish, _offline_export_finished）能够驱动徽标状态更新。
 """
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, ANY
+
+import tkinter as tk
 
 try:
     from tests._tk_support import shared_tk_root
@@ -491,6 +493,158 @@ class TestCopyDbCreateDispatch(unittest.TestCase):
             self.assertTrue(app._copy_db_create("t", "x_verify", "data"))
         self.assertEqual(called, [], "data 模式不该走清空逻辑")
         self.assertTrue(bc.called)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestCopyDbPickerModal(unittest.TestCase):
+    """副本库选择模态（2026-11-28 替换 simpledialog.askstring）的分支语义。
+
+    四个分支（语义与旧版逐条对齐，见 _datalayer_ask_copy_db docstring）：
+      · SQL 枚举失败/空候选 → 手输降级（不 fail-closed）；
+      · 取消 → ""（且不碰 _copy_db_prepare）；
+      · 白名单拒绝 → ""（弹错，且不碰 _copy_db_prepare）；
+      · 建库失败（prepare=False）→ ""；成功 → 库名。
+    候选过滤只收 *_verify/_test/_sandbox；主库与其它用户库不进值集。
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app.root = self.root
+        self.app.theme = wt_theme.get_palette()
+        self.app._datalayer_dlg = MagicMock()
+
+    def tearDown(self):
+        self.app = None
+
+    # ---- 纯过滤 ----
+    def test_candidates_filter_only_copy_suffixes(self):
+        rows = [
+            {"name": "MUPLocalDb", "kind": "prod"},
+            {"name": "MUPLocalDb_demo_verify", "kind": "copy"},
+            {"name": "DemoUserDb", "kind": "user"},
+            {"name": "MUPLocalDb_x_test", "kind": "copy"},
+            {"name": "MUPLocalDb_y_sandbox", "kind": "copy"},
+        ]
+        picked = WT_Launcher.LauncherApp._datalayer_copy_db_candidates(rows)
+        self.assertEqual(
+            picked,
+            ["MUPLocalDb_demo_verify", "MUPLocalDb_x_test", "MUPLocalDb_y_sandbox"])
+        self.assertNotIn("MUPLocalDb", picked)
+
+    def test_candidates_empty_rows(self):
+        self.assertEqual(
+            WT_Launcher.LauncherApp._datalayer_copy_db_candidates(None), [])
+        self.assertEqual(
+            WT_Launcher.LauncherApp._datalayer_copy_db_candidates([]), [])
+
+    # ---- wrapper 语义 ----
+    def test_ask_copy_db_cancel_returns_empty_without_prepare(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value="")
+        app._copy_db_prepare = MagicMock()
+        self.assertEqual(app._datalayer_ask_copy_db("数据层录入", "MUPLocalDb_x_verify"), "")
+        app._copy_db_prepare.assert_not_called()
+
+    def test_ask_copy_db_rejects_prod_name_without_prepare(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value="MUPLocalDb")
+        app._copy_db_prepare = MagicMock()
+        self.assertEqual(app._datalayer_ask_copy_db("数据层录入", ""), "")
+        app._datalayer_dlg.assert_any_call(
+            "showerror", "数据层录入",
+            ANY)
+        app._copy_db_prepare.assert_not_called()
+
+    def test_ask_copy_db_success_passes_prepare_and_returns_name(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value=" MUPLocalDb_demo_verify ")
+        app._copy_db_prepare = MagicMock(return_value=True)
+        self.assertEqual(
+            app._datalayer_ask_copy_db("数据层录入", "MUPLocalDb_demo_verify"),
+            "MUPLocalDb_demo_verify")
+        app._copy_db_prepare.assert_called_once_with("数据层录入", "MUPLocalDb_demo_verify")
+
+    def test_ask_copy_db_prepare_failure_returns_empty(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value="MUPLocalDb_demo_verify")
+        app._copy_db_prepare = MagicMock(return_value=False)
+        self.assertEqual(app._datalayer_ask_copy_db("数据层录入", ""), "")
+
+    # ---- 模态行为（直接驱动 _apply/_finish，不走 wait_window） ----
+    def _build(self, provider=None, initial=""):
+        dialog, state = self.app._datalayer_build_copy_db_dialog(
+            "数据层录入", initial, rows_provider=provider)
+        self.addCleanup(self._safe_destroy, dialog, state)
+        return dialog, state
+
+    @staticmethod
+    def _safe_destroy(dialog, state):
+        state["alive"] = False
+        try:
+            dialog.destroy()
+        except Exception:
+            pass
+
+    def test_apply_candidates_selects_initial_and_disables_entry(self):
+        dialog, state = self._build(initial="MUPLocalDb_x_test")
+        rows = [
+            {"name": "MUPLocalDb"},
+            {"name": "MUPLocalDb_demo_verify"},
+            {"name": "MUPLocalDb_x_test"},
+        ]
+        self.app._apply_copy_db_candidates(state, state["generation"], rows)
+        values = list(state["combo"]["values"])
+        self.assertEqual(
+            values, ["MUPLocalDb_demo_verify", "MUPLocalDb_x_test"])
+        self.assertNotIn("MUPLocalDb", values)
+        self.assertEqual(state["combo"].get(), "MUPLocalDb_x_test")
+        self.assertEqual(str(state["entry"].cget("state")), "disabled")
+
+    def test_apply_empty_candidates_falls_back_to_manual_entry(self):
+        dialog, state = self._build(initial="MUPLocalDb_new_verify")
+        self.app._apply_copy_db_candidates(state, state["generation"], [])
+        self.assertEqual(list(state["combo"]["values"]), [])
+        self.assertEqual(state["combo"].get(), "")
+        self.assertEqual(str(state["entry"].cget("state")), "normal")
+        self.assertEqual(state["entry"].get(), "MUPLocalDb_new_verify")
+        self.assertIn("手输", str(state["hint"].cget("text")))
+
+    def test_apply_stale_generation_is_dropped(self):
+        dialog, state = self._build()
+        combo_values_before = list(state["combo"]["values"])
+        self.app._apply_copy_db_candidates(state, state["generation"] + 5,
+                                           [{"name": "MUPLocalDb_demo_verify"}])
+        self.assertEqual(list(state["combo"]["values"]), combo_values_before)
+        self.assertEqual(state["candidates"], [])
+
+    def test_finish_prefers_enabled_entry_then_combo(self):
+        dialog, state = self._build()
+        state["combo"].set("MUPLocalDb_demo_verify")
+        state["entry"].config(state=tk.DISABLED)
+        self.assertTrue(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], "MUPLocalDb_demo_verify")
+
+        state2_combo, state2 = self._build()
+        state2["entry"].config(state=tk.NORMAL)
+        state2["entry"].delete(0, tk.END)
+        state2["entry"].insert(0, "MUPLocalDb_manual_sandbox")
+        self.assertTrue(self.app._finish_copy_db_dialog(state2, "数据层录入"))
+        self.assertEqual(state2["result"], "MUPLocalDb_manual_sandbox")
+
+    def test_finish_empty_value_prompts_and_keeps_dialog(self):
+        dialog, state = self._build()
+        state["combo"].set("")
+        state["entry"].delete(0, tk.END)
+        self.assertFalse(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], "")
+        self.app._datalayer_dlg.assert_any_call(
+            "showinfo", "数据层录入", ANY)
 
 
 if __name__ == "__main__":

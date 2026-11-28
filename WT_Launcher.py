@@ -14509,11 +14509,18 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             tables[-1].strip() if tables else "?")
 
     def _datalayer_ask_copy_db(self, label, initialvalue):
-        """副本库名输入 + 白名单守卫 + 存在性检查。取消/被拒/建库失败都返回 ""。"""
-        db = simpledialog.askstring(
-            label,
-            "目标数据库（只允许副本库 *_verify/_test/_sandbox；不存在会提示创建）：",
-            initialvalue=initialvalue, parent=getattr(self, "root", None))
+        """副本库名选择（下拉模态）+ 白名单守卫 + 存在性检查。取消/被拒/建库失败都返回 ""。
+
+        2026-11-28 改版：simpledialog.askstring 手输 → 自定义模态（候选来自
+        _target_db_rows 过滤出的副本库）。四个分支的语义：
+          · SQL 枚举失败 / 候选为空 → 降级为手输 Entry（不 fail-closed：枚举失败 ≠
+            写库失败，随后 _copy_db_prepare 仍做存在性/身份行检查与建库引导）；
+          · 取消（关闭/Esc/取消按钮）→ 返回 ""；
+          · 白名单拒绝（非 *_verify/_test/_sandbox）→ 弹错返回 ""（文案与旧版一致）；
+          · 建库失败（_copy_db_prepare / 新建副本库内部）→ 返回 ""。
+        成功 → 返回 strip 后的库名。12 个数据层入口共用本函数，调用方零改动。
+        """
+        db = self._datalayer_copy_db_dialog(label, initialvalue)
         if not db:
             return ""
         db = db.strip()
@@ -14526,6 +14533,248 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if not self._copy_db_prepare(label, db):
             return ""
         return db
+
+    @classmethod
+    def _datalayer_copy_db_candidates(cls, rows):
+        """_target_db_rows → 只含副本库（*_verify/_test/_sandbox）的名字列表。
+
+        主库与其它用户库不进候选值集（readonly Combobox 无法灰显单项，
+        「不列 + 文案说明」比摆一个灰项更诚实）；顺序保持 _target_db_rows 的
+        主库置顶/名称序，只做过滤不重排。
+        """
+        out = []
+        for row in rows or []:
+            try:
+                name = str((row or {}).get("name") or "").strip()
+            except AttributeError:
+                name = str(row or "").strip()
+            if name and name.lower().endswith(cls.COPY_DB_SUFFIXES):
+                out.append(name)
+        return out
+
+    def _datalayer_copy_db_dialog(self, label, initialvalue):
+        """模态阻塞版副本库选择对话框。返回所选库名或 ""（取消）。
+
+        模态只在「真实 Tk root + theme」齐备时启用；方法级测试替身（MagicMock
+        root / 无 theme 的裸 app）与无 Tk 调用一律走旧 askstring 路径——提示语
+        保持逐字一致，守卫与路由不变，生产环境两者恒齐备。
+        """
+        root = getattr(self, "root", None)
+        if not isinstance(root, tk.Misc) or not getattr(self, "theme", None):
+            value = simpledialog.askstring(
+                label,
+                "目标数据库（只允许副本库 *_verify/_test/_sandbox；不存在会提示创建）：",
+                initialvalue=initialvalue)
+            return str(value or "").strip()
+        dialog, state = self._datalayer_build_copy_db_dialog(label, initialvalue)
+        root.wait_window(dialog)
+        return str(state.get("result") or "")
+
+    def _datalayer_build_copy_db_dialog(self, label, initialvalue, rows_provider=None):
+        """构建副本库选择模态，返回 (dialog, state)。候选经后台线程加载（不阻塞弹窗）。
+
+        state 键：result（最终选择）、combo、entry、hint、candidates、generation、alive。
+        测试可直接调 _apply_copy_db_candidates / _finish_copy_db_dialog 驱动，
+        不必跑 wait_window。
+        """
+        theme = self.theme
+        root = self.root
+        dialog = tk.Toplevel(root)
+        dialog.title(label)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 680, 300)
+
+        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text="选择目标副本库", font=("Microsoft YaHei UI", 13, "bold"),
+            bg=theme["bg"], fg=theme["text"], anchor="w",
+        ).pack(fill=tk.X)
+        prod_db = self._prod_db_name()
+        tk.Label(
+            body,
+            text=("只允许副本库（*_verify/_test/_sandbox）；不存在的库名会提示创建。\n"
+                  "生产库 {} 只读，不会出现在候选里，总控台也没有生产放行开关。".format(prod_db)),
+            font=("Microsoft YaHei UI", 9), bg=theme["bg"],
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=620,
+        ).pack(fill=tk.X, pady=(6, 10))
+
+        state = {
+            "result": "", "candidates": [], "generation": 0, "alive": True,
+            "initial": str(initialvalue or "").strip(),
+        }
+
+        def _close():
+            state["alive"] = False
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        row = tk.Frame(body, bg=theme["bg"])
+        row.pack(fill=tk.X)
+        tk.Label(row, text="副本库:", bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        combo = ttk.Combobox(row, state="readonly", width=36,
+                             font=("Microsoft YaHei UI", 9))
+        combo.pack(side=tk.LEFT, padx=(6, 6))
+        entry = tk.Entry(row, width=28, font=("Microsoft YaHei UI", 9),
+                         relief=tk.FLAT, highlightthickness=1,
+                         highlightbackground=theme["border"],
+                         highlightcolor=theme.get("primary", "#2563eb"))
+        entry.pack(side=tk.LEFT, padx=(0, 6))
+        state["combo"] = combo
+        state["entry"] = entry
+
+        action_row = tk.Frame(body, bg=theme["bg"])
+        action_row.pack(fill=tk.X, pady=(8, 0))
+
+        hint = tk.Label(
+            body, text="候选加载中…", bg=theme["bg"], fg=theme["muted"],
+            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=620,
+        )
+        hint.pack(fill=tk.X, pady=(6, 0))
+        state["hint"] = hint
+
+        if state["initial"]:
+            entry.insert(0, state["initial"])
+
+        def _use_combo(_event=None):
+            # 用户明确从下拉挑了库：手输框让位（清空+禁用），避免两处值打架。
+            if combo.get().strip():
+                entry.delete(0, tk.END)
+                entry.config(state=tk.DISABLED)
+
+        combo.bind("<<ComboboxSelected>>", _use_combo)
+
+        def _refresh():
+            state["generation"] += 1
+            gen = state["generation"]
+            try:
+                hint.config(text="候选加载中…")
+            except Exception:
+                pass
+            provider = rows_provider or self._target_db_rows
+
+            def _work():
+                try:
+                    rows = list(provider() or [])
+                except Exception:  # noqa: BLE001 —— 枚举失败走空候选降级
+                    rows = []
+                self._post_ui(
+                    lambda: self._apply_copy_db_candidates(state, gen, rows))
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        wt_theme.create_flat_button(
+            action_row, text="↻ 刷新候选", command=_refresh,
+            tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=4,
+        ).pack(side=tk.LEFT)
+
+        def _create_copy_db():
+            default = self._copy_db_default_name()
+            name = simpledialog.askstring(
+                label, "新建副本库名（必须以 _verify/_test/_sandbox 结尾）：",
+                initialvalue=default or "", parent=dialog)
+            if not name:
+                return
+            name = name.strip()
+            if not name.lower().endswith(self.COPY_DB_SUFFIXES):
+                self._datalayer_dlg(
+                    "showerror", label,
+                    "拒绝建库：{} 不是副本库名（必须以 _verify/_test/_sandbox 结尾）。".format(name))
+                return
+            if self._copy_db_create(label, name, "data"):
+                # 建成即选中（wrapper 随后仍会走 _copy_db_prepare 的存在性/身份行检查）。
+                state["result"] = name
+                _close()
+
+        wt_theme.create_flat_button(
+            action_row, text="＋ 新建副本库…", command=_create_copy_db,
+            tone="secondary", font=("Microsoft YaHei UI", 9), padx=10, pady=4,
+        ).pack(side=tk.LEFT)
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM)
+
+        tk.Button(
+            buttons, text="取消", command=_close,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=16, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            buttons, text="继续",
+            command=lambda: self._finish_copy_db_dialog(state, label) and _close(),
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
+            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
+            activebackground=theme.get("success_hover", "#059669"),
+        ).pack(side=tk.RIGHT)
+
+        dialog.protocol("WM_DELETE_WINDOW", _close)
+        dialog.bind("<Escape>", lambda _event: _close())
+        _refresh()
+        return dialog, state
+
+    def _apply_copy_db_candidates(self, state, generation, rows):
+        """后台候选加载的回填（主线程）：generation 失配的过期回包直接丢弃。
+
+        · 有候选：下拉选 initial（在列时）或第一个副本库，手输框禁用；
+        · 空候选/枚举失败：清空下拉，手输框启用并聚焦（降级），提示建库入口。
+        """
+        if not state.get("alive") or generation != state.get("generation"):
+            return
+        combo = state["combo"]
+        entry = state["entry"]
+        hint = state["hint"]
+        names = self._datalayer_copy_db_candidates(rows)
+        state["candidates"] = names
+        try:
+            combo.config(values=names)
+            initial = str(state.get("initial") or "").strip()
+            if names:
+                if initial in names:
+                    combo.set(initial)
+                else:
+                    combo.set(names[0])
+                if combo.get().strip():
+                    entry.delete(0, tk.END)
+                    entry.config(state=tk.DISABLED)
+                hint.config(
+                    text="发现 {} 个副本库（主库与其它用户库不提供写入）。".format(len(names)))
+            else:
+                combo.set("")
+                entry.config(state=tk.NORMAL)
+                entry.focus_set()
+                hint.config(
+                    text="未发现副本库（SQL 枚举失败或没有 *_verify/_test/_sandbox 库）："
+                         "可手输库名（不存在会提示创建），或点「新建副本库」。")
+        except Exception:  # noqa: BLE001 —— 对话框已销毁等场景静默退出
+            pass
+
+    def _finish_copy_db_dialog(self, state, label):
+        """「继续」的语义（独立成方法供测试与按钮共用）。空值提示不关窗。"""
+        combo = state["combo"]
+        entry = state["entry"]
+        try:
+            entry_state = str(entry.cget("state"))
+            entry_text = entry.get().strip()
+        except Exception:
+            entry_state, entry_text = tk.DISABLED, ""
+        if entry_state == tk.NORMAL and entry_text:
+            state["result"] = entry_text
+        else:
+            state["result"] = str(combo.get() or "").strip()
+        if not state["result"]:
+            self._datalayer_dlg(
+                "showinfo", label,
+                "请先从下拉选择副本库，或手输一个 *_verify/_test/_sandbox 库名。")
+            return False
+        state["alive"] = False
+        return True
 
     def _datalayer_ask_site(self, label, work_dir, default=""):
         """站点名：默认取工程目录基名（与离线导出同一解析口径），允许用户改。
