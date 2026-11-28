@@ -4901,6 +4901,8 @@ class LauncherApp:
 
         # ── 环节卡片 ──
         self.simple_section_vars = {}
+        # 每卡「流程 ▾」菜单项 → handler 映射（键 = 环节键，值 = [(文案, callable)]）
+        self._simple_flow_menu_specs = {}
         section_widgets = {}
         self._simple_cards = []
 
@@ -5022,13 +5024,9 @@ class LauncherApp:
             )
             dir_label.pack(fill=tk.X, anchor="w", pady=(2, 0))
 
-            # 操作行 1：核心高频动作
+            # 操作行 1：核心高频动作（流程文件动作见下方「流程 ▾」菜单）
             btn_row = tk.Frame(card, bg=theme["card"])
             btn_row.pack(fill=tk.X, anchor="w", pady=(10, 0))
-
-            # 操作行 2：辅助配置动作
-            btn_row2 = tk.Frame(card, bg=theme["card"])
-            btn_row2.pack(fill=tk.X, anchor="w", pady=(6, 0))
 
             def _make_import_flow(k=key):
                 return lambda: self._simple_import_flow(k)
@@ -5048,31 +5046,45 @@ class LauncherApp:
             def _make_run_one(k=key):
                 return lambda: self._simple_run_one(k)
 
+            # 操作行 2：流程文件动作收进「流程 ▾」菜单（2026-11-28 归纳）。
+            # 卡片常驻按钮只留「▶ 执行此环节」；编辑/导入/导出/清空经菜单映射到
+            # 原 handler（specs 存进 _simple_flow_menu_specs 供测试与复核）。
+            # 「清空」是破坏性动作：菜单内保留 _simple_clear_flow 的二次确认。
+            flow_menu_specs = [
+                ("✎ 编辑流程", _make_edit()),
+                ("导入流程", _make_import_flow()),
+                ("导入Excel", _make_import_excel()),
+                ("导出", _make_export()),
+                None,
+                ("清空", _make_clear()),
+            ]
+
             wt_theme.create_flat_button(
                 btn_row, text="▶ 执行此环节", command=_make_run_one(),
                 tone="success", font=("Microsoft YaHei UI", 9, "bold"), padx=16, pady=4
             ).pack(side=tk.LEFT, padx=(0, 6))
-            wt_theme.create_flat_button(
-                btn_row, text="✎ 编辑流程", command=_make_edit(),
-                tone="secondary", font=("Microsoft YaHei UI", 9), padx=12, pady=4
-            ).pack(side=tk.LEFT, padx=2)
-            wt_theme.create_flat_button(
-                btn_row, text="清空", command=_make_clear(),
-                tone="subtle", font=("Microsoft YaHei UI", 8), padx=8, pady=4
-            ).pack(side=tk.RIGHT)
 
-            wt_theme.create_flat_button(
-                btn_row2, text="导入流程", command=_make_import_flow(),
-                tone="subtle", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-            ).pack(side=tk.LEFT, padx=(0, 4))
-            wt_theme.create_flat_button(
-                btn_row2, text="导入Excel", command=_make_import_excel(),
-                tone="subtle", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-            ).pack(side=tk.LEFT, padx=3)
-            wt_theme.create_flat_button(
-                btn_row2, text="导出", command=_make_export(),
-                tone="subtle", font=("Microsoft YaHei UI", 8), padx=9, pady=3
-            ).pack(side=tk.LEFT, padx=3)
+            flow_btn = tk.Menubutton(
+                btn_row, text="流程 ▾", relief=tk.FLAT,
+                bg=theme["secondary"], fg=theme["text"],
+                padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
+                activebackground=theme["secondary_active"],
+            )
+            flow_menu = tk.Menu(
+                flow_btn, tearoff=0,
+                bg=theme.get("card", "#ffffff"), fg=theme["text"],
+                activebackground=theme.get("secondary_active", "#e2e8f0"),
+                activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
+            )
+            for item in flow_menu_specs:
+                if item is None:
+                    flow_menu.add_separator()
+                else:
+                    text, command = item
+                    flow_menu.add_command(label=text, command=command)
+            flow_btn.config(menu=flow_menu)
+            flow_btn.pack(side=tk.LEFT)
+            self._simple_flow_menu_specs[key] = flow_menu_specs
 
             # ── 操作区 3：单步数据层入口（默认折叠） ──
             # 这一页的主路径是 GUI 流程；⚡ 数据层是“修某一步”的高级工具。
