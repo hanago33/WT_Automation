@@ -485,6 +485,7 @@ class FetchTestCase(unittest.TestCase):
         checks = {c["name"]: c for c in receipt["checks"]}
         self.assertFalse(checks["ftp_user"]["ok"])
         self.assertIn("没有用户名", checks["ftp_user"]["detail"])
+        self.assertIn("MUP_FTP_PW 内联", checks["ftp_user"]["detail"])
         receipt_json = json.dumps(receipt, ensure_ascii=False)
         self.assertNotIn(pw_secret, receipt_json)
         self.assertIsNone(receipt["host"]["startedAt"], "未拉起宿主")

@@ -518,8 +518,11 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
 
         vault_username = (vault_parts.username or "") if vault_parts else ""
         if ftp_password and not vault_username:
-            detail = ("MUP_FTP_PW/MUP_FTP_PW_FILE 已配置，但 vault URI 没有用户名；"
-                      "请把连接配置的 vault URI 写成 ftp://<user>@<host>:21")
+            # 点名真实来源：可能来自 MUP_FTP_PW / _FILE，也可能是调用方直接给的
+            # MUP_SEND_FTP_PASSWORD；只写前者会把排障引到没配置的变量上。
+            detail = ("口令来源 {}，但 vault URI 没有用户名；"
+                      "请把连接配置的 vault URI 写成 ftp://<user>@<host>:21".format(
+                          auth_source))
             receipt["checks"].append(_chk("ftp_user", False, detail))
             warnings.append(detail)
             return msh.redact_value(receipt, secrets)
