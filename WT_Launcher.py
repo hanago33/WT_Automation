@@ -8792,7 +8792,12 @@ class LauncherApp:
         has_terrain = bool(terrain_file) and terrain != "未识别"
 
         if hasattr(self, "wizard_mat_site_var"):
-            self.wizard_mat_site_var.set("✓ 站点: {} ({})".format(site, project))
+            # 站点名默认跟随文件夹名，工程名也取文件夹名：相同就不要写成
+            # 「站点: X（X）」这种自我重复。
+            site_text = "✓ 站点工程: {}".format(site)
+            if project and project != site:
+                site_text += "（{}）".format(project)
+            self.wizard_mat_site_var.set(site_text)
             self.wizard_mat_terrain_var.set("✓ 地形: {}".format(terrain) if has_terrain else "○ 地形 DEM: 未识别")
             self.wizard_mat_turbines_var.set("✓ 机组: {} 台".format(turbine_count) if turbine_count else "○ 机组排布: 0 台")
             self.wizard_mat_masts_var.set("✓ 测风塔: {} 座".format(mast_count) if mast_count else "○ 测风塔: 0 座")
