@@ -737,17 +737,24 @@ class PreviewRegisterPanelTests(unittest.TestCase):
         self.app.wizard_db_var.set("MUPLocalDb")
         self.app.wizard_prod_var.set(True)
         box.selection_set(0)
+        # P0-A 起主库确认走 DangerConfirmDialog 同步模态（不再用 simpledialog）；
+        # 这里替身化对话框类，避免真开模态窗把测试挂死。
+        mock_dlg_cls = MagicMock()
+        mock_dlg_cls.return_value.show.return_value = True
         with mock.patch.object(WT_Launcher, "_register_vault_files",
                                return_value=[]) as register, \
                 mock.patch.object(WT_Launcher.LauncherApp,
                                   "_register_vault_pairing_problem",
                                   return_value=None), \
-                mock.patch.object(WT_Launcher.simpledialog, "askstring",
-                                  return_value="MUPLocalDb") as ask, \
+                mock.patch("wt_wizard_dialogs.DangerConfirmDialog",
+                           mock_dlg_cls), \
                 mock.patch.object(WT_Launcher.threading, "Thread", _SyncThread):
             self._register_button(dialog).invoke()
             self.root.update()
-        self.assertEqual(ask.call_count, 1)
+        self.assertEqual(mock_dlg_cls.call_count, 1)
+        kwargs = mock_dlg_cls.call_args.kwargs
+        args = mock_dlg_cls.call_args.args
+        self.assertEqual(kwargs.get("db_name") or args[1], "MUPLocalDb")
         self.assertEqual(register.call_count, 1)
         self.assertTrue(register.call_args.kwargs.get("allow_prod"))
         self._close(dialog)
