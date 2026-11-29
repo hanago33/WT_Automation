@@ -5451,8 +5451,10 @@ class LauncherApp:
             row1, textvariable=self.wizard_workdir_var, bg=theme["card"],
             fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
         ).pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
-        row1b = tk.Frame(step1, bg=theme["card"])
-        row1b.pack(fill=tk.X, pady=(7, 0))
+        # 次级操作收拢行 (wizard_sub_actions_frame)
+        self.wizard_sub_actions_frame = tk.Frame(step1, bg=theme["card"])
+        self.wizard_sub_actions_frame.pack(fill=tk.X, pady=(7, 0))
+        row1b = self.wizard_sub_actions_frame
         self.btn_wizard_preview = tk.Button(
             row1b, text="🔎 项目参数预览（默认值可改）",
             command=self._wizard_open_project_preview,
@@ -5482,13 +5484,65 @@ class LauncherApp:
             bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w",
         ).pack(side=tk.LEFT, padx=(10, 0))
+
+        # 材料就绪体检卡 (wizard_mat_card: 6 格指标展示)
+        self.wizard_mat_card = tk.Frame(
+            step1, bg=theme["panel_soft"], padx=10, pady=6,
+            highlightthickness=1, highlightbackground=theme["border"],
+        )
+        self.wizard_mat_card.pack(fill=tk.X, pady=(8, 0))
+        for col_idx in range(3):
+            self.wizard_mat_card.columnconfigure(col_idx, weight=1)
+
+        self.wizard_mat_site_var = tk.StringVar(value="○ 站点工程: 未识别")
+        self.wizard_mat_terrain_var = tk.StringVar(value="○ 地形 DEM: 未识别")
+        self.wizard_mat_turbines_var = tk.StringVar(value="○ 机组排布: 未识别")
+        self.wizard_mat_masts_var = tk.StringVar(value="○ 测风塔: 未识别")
+        self.wizard_mat_domain_var = tk.StringVar(value="○ 中心半径: 待解析")
+        self.wizard_mat_coverage_var = tk.StringVar(value="○ 计算域覆盖: 在“项目参数预览”里查看")
+
+        # Row 0 of mat card: 站点工程, 地形 DEM, 机组排布
+        self.wizard_mat_site_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_site_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_site_label.grid(row=0, column=0, sticky="ew", padx=6, pady=3)
+        self.wizard_mat_terrain_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_terrain_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_terrain_label.grid(row=0, column=1, sticky="ew", padx=6, pady=3)
+        self.wizard_mat_turbines_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_turbines_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_turbines_label.grid(row=0, column=2, sticky="ew", padx=6, pady=3)
+
+        # Row 1 of mat card: 测风塔, 中心半径, 计算域覆盖
+        self.wizard_mat_masts_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_masts_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_masts_label.grid(row=1, column=0, sticky="ew", padx=6, pady=3)
+        self.wizard_mat_domain_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_domain_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_domain_label.grid(row=1, column=1, sticky="ew", padx=6, pady=3)
+        self.wizard_mat_coverage_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_coverage_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_coverage_label.grid(row=1, column=2, sticky="ew", padx=6, pady=3)
+
         self.wizard_project_summary_var = tk.StringVar(value="尚未选择项目文件夹。")
-        tk.Label(
+        self.wizard_project_summary_label = tk.Label(
             step1, textvariable=self.wizard_project_summary_var, bg=theme["panel_soft"],
             fg=theme["text_secondary"], font=("Microsoft YaHei UI", 8),
             anchor="w", justify="left", padx=10, pady=6, wraplength=980,
             highlightthickness=1, highlightbackground=theme["border"],
-        ).pack(fill=tk.X, pady=(8, 0))
+        )
+        self.wizard_project_summary_label.pack(fill=tk.X, pady=(6, 0))
 
         # ── 2. 目标库 / 目标 vault ──
         self._wizard_step2_card, step2 = self._wizard_card(
@@ -5563,6 +5617,52 @@ class LauncherApp:
             activebackground=theme["card"], activeforeground=theme["danger"],
             font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
         ).pack(anchor="w", pady=(7, 0))
+
+        # 生产主库高危受控提示盒（A4：_wizard_db_is_prod 为真时显示，无论是否勾选）
+        self.wizard_prod_warning_box = tk.Frame(
+            step2, bg=theme.get("danger_soft", "#fef2f2"),
+            padx=10, pady=6, highlightthickness=1,
+            highlightbackground=theme.get("danger", "#dc2626"),
+        )
+        tk.Label(
+            self.wizard_prod_warning_box,
+            text="⚠ 生产主库 / 默认只读：勾选允许写入后仍需逐字输入库名，构建失败回滚只撤本次写入。",
+            bg=theme.get("danger_soft", "#fef2f2"),
+            fg=theme.get("danger_text", "#991b1b"),
+            font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w", justify="left", wraplength=980,
+        ).pack(fill=tk.X)
+
+        # 生产主库会话级临时授权条（A4：命中会话授权时显示）
+        self.wizard_prod_grant_bar = tk.Frame(
+            step2, bg=theme.get("warning_soft", "#fffbeb"),
+            padx=10, pady=5, highlightthickness=1,
+            highlightbackground=theme.get("warning", "#f59e0b"),
+        )
+        self.wizard_prod_grant_label = tk.Label(
+            self.wizard_prod_grant_bar,
+            text="⚠ 生产主库写入授权：当前会话已获临时授权，本次构建将直接写入生产主库。",
+            bg=theme.get("warning_soft", "#fffbeb"),
+            fg=theme.get("warning_text", "#92400e"),
+            font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w", justify="left",
+        )
+        self.wizard_prod_grant_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.btn_wizard_revoke_grant = tk.Button(
+            self.wizard_prod_grant_bar,
+            text="✕ 撤销授权",
+            command=self._wizard_revoke_prod_grant,
+            bg=theme["card"],
+            fg=theme["text"],
+            relief=tk.FLAT,
+            padx=8,
+            pady=2,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 8),
+            activebackground=theme.get("card_hover", "#f1f5f9"),
+        )
+        self.btn_wizard_revoke_grant.pack(side=tk.RIGHT)
+
         self.wizard_db_status_var = tk.StringVar(value="尚未检查。")
         self.wizard_db_status_label = tk.Label(
             step2, textvariable=self.wizard_db_status_var, bg=theme["card"],
@@ -5575,6 +5675,8 @@ class LauncherApp:
         self._wizard_step3_card, step3 = self._wizard_card(
             outer, "3", "执行全链构建",
             "一次执行完整数据链；仅需校验工作簿时勾选“试运行”。")
+
+        # 运行选项分组：模式行 (row3) 与 计算行 (row3b)
         row3 = tk.Frame(step3, bg=theme["card"])
         row3.pack(fill=tk.X)
         self.wizard_dry_run_var = tk.BooleanVar(value=False)
@@ -5584,8 +5686,6 @@ class LauncherApp:
             activebackground=theme["card"], activeforeground=theme["text"],
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side=tk.LEFT, padx=(0, 12))
-        # 运行前全面预检（用户 2026-11-25 第 2 条）：写任何库行/文件之前，检查目标库
-        # 同名与 vault 既有文件；命中时停下让用户选「跳过上传/覆盖」，不静默覆盖。
         self.wizard_vault_preflight_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             row3, text="运行前全面预检（库/vault/机型同名检查）",
@@ -5602,24 +5702,9 @@ class LauncherApp:
             activebackground=theme["card"], activeforeground=theme["text"],
             font=("Microsoft YaHei UI", 9), cursor="hand2",
         ).pack(side=tk.LEFT, padx=(0, 12))
-        self.btn_wizard_start = tk.Button(
-            row3, text="🚀 开始全链构建", command=self._wizard_start,
-            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=24, pady=6,
-            cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-            activebackground=theme["success_hover"],
-        )
-        self.btn_wizard_start.pack(side=tk.LEFT)
-        tk.Button(
-            row3, text="打开输出目录", command=self._wizard_open_out_dir,
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=5,
-            cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["secondary_active"],
-        ).pack(side=tk.LEFT, padx=(8, 0))
-        # 链内全自动（2026-11-27 用户裁定「链内全自动」）：全链构建不再只建库对象——
-        # CFD 对象建完先发集群并守到落库，综合对象建完（含限功率/大风场）再发综合。
-        # 只对 apply 生效（试运行只读，不发任何作业）。
+
         row3b = tk.Frame(step3, bg=theme["card"])
-        row3b.pack(fill=tk.X, pady=(7, 0))
+        row3b.pack(fill=tk.X, pady=(6, 0))
         self.wizard_send_cfd_var = tk.BooleanVar(value=True)
         self.wizard_send_synthesis_var = tk.BooleanVar(value=True)
         for _var, _text in (
@@ -5636,8 +5721,37 @@ class LauncherApp:
             bg=theme["card"], fg=theme["muted"],
             font=("Microsoft YaHei UI", 8),
         ).pack(side=tk.LEFT)
+
+        # 提示性就绪信息条 (A6: info_soft 风格，短文案)
+        self.wizard_health_bar = tk.Frame(
+            step3, bg=theme.get("info_soft", "#eff6ff"),
+            padx=10, pady=6, highlightthickness=1,
+            highlightbackground=theme.get("info", "#3b82f6"),
+        )
+        self.wizard_health_bar.pack(fill=tk.X, pady=(8, 0))
         tk.Label(
-            step3,
+            self.wizard_health_bar,
+            text="💡 提示：试运行 (dry-run) 仅校验不写库；预检先于任何写入；只要有作业已派发集群，失败时不自动撤库。",
+            bg=theme.get("info_soft", "#eff6ff"),
+            fg=theme.get("info_text", "#1d4ed8"),
+            font=("Microsoft YaHei UI", 8),
+            anchor="w", justify="left", wraplength=980,
+        ).pack(fill=tk.X)
+
+        # 长说明折叠 (A6: 默认收起)
+        self._wizard_notes_visible = False
+        self.wizard_notes_toggle = tk.Button(
+            step3, text="▸ 运行说明（回滚边界/预检/计算等待）",
+            command=self._wizard_toggle_notes,
+            bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+            padx=0, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 8),
+            activebackground=theme["card"], activeforeground=theme["text"],
+        )
+        self.wizard_notes_toggle.pack(anchor="w", pady=(4, 0))
+
+        self.wizard_notes_collapsible = tk.Frame(step3, bg=theme["card"])
+        self.wizard_notes_label = tk.Label(
+            self.wizard_notes_collapsible,
             text="说明：新站点从零建综合走「首种子 + PCM 键源」，不需要库里已有综合卡。"
                  "生成工作簿时会用项目地形 tif 采样每个机位/测风点的地面高程并自动开启 "
                  "element.pcm；采样不到的元素会在预检里列出，按提示补齐后重试即可。"
@@ -5650,7 +5764,26 @@ class LauncherApp:
                  "运行中的作业失去归属，需先确认作业终态再人工清理。",
             bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w", justify="left", wraplength=980,
-        ).pack(fill=tk.X, pady=(4, 0))
+        )
+        self.wizard_notes_label.pack(fill=tk.X, pady=(2, 4))
+
+        # 主操作行：唯一突出主 CTA「🚀 开始全链构建」+ 次级「打开输出目录」
+        cta_row = tk.Frame(step3, bg=theme["card"])
+        cta_row.pack(fill=tk.X, pady=(10, 0))
+        self.btn_wizard_start = tk.Button(
+            cta_row, text="🚀 开始全链构建", command=self._wizard_start,
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=28, pady=8,
+            cursor="hand2", font=("Microsoft YaHei UI", 11, "bold"),
+            activebackground=theme["success_hover"],
+        )
+        self.btn_wizard_start.pack(side=tk.LEFT)
+        tk.Button(
+            cta_row, text="打开输出目录", command=self._wizard_open_out_dir,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=5,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.LEFT, padx=(10, 0))
+
         self.wizard_run_status_var = tk.StringVar(value="等待开始。")
         self.wizard_run_status_label = tk.Label(
             step3, textvariable=self.wizard_run_status_var, bg=theme["card"],
@@ -5658,12 +5791,14 @@ class LauncherApp:
             justify="left", wraplength=980,
         )
         self.wizard_run_status_label.pack(fill=tk.X, pady=(7, 0))
+
         # 自绘进度条（Canvas）：圆角轨道 + 语义色填充 + 「第 n/14 步 · p%」文字。
         # 兼容 ttk.Progressbar 调用面（config/start/stop/pack/cget），见 _WizardProgressBar。
         self.wizard_progress = _WizardProgressBar(
             step3, theme=theme, maximum=len(self.WIZARD_STAGES), value=0,
         )
         self.wizard_progress.pack(fill=tk.X, pady=(6, 0))
+
         # 计算状态卡（2026-11-25）：嵌在进度条下面，复用 Simple 模式那张卡片的
         # 语义（wt_progress_card.build_compute_view），不另开窗口。CFD/综合计算的
         # 真实进度由 wt_gate_state 落盘，这里只显示，不做判据。
@@ -5675,25 +5810,61 @@ class LauncherApp:
         except Exception as exc:  # noqa: BLE001 —— 卡片只是装饰，失败不挡向导
             self._append_log("计算状态卡未启用：{}".format(exc), tag="warning")
 
-        # 进度行：13 个环节，3 列。工作簿没有的页显示“未执行”，不谎报成功。
-        stage_wrap = tk.Frame(step3, bg=theme["panel_soft"],
-                              highlightthickness=1, highlightbackground=theme["border"])
-        stage_wrap.pack(fill=tk.X, pady=(8, 0))
+        # 进度行：14 环节纵向推进时间线容器 (wizard_timeline_frame)
+        self.wizard_timeline_frame = tk.Frame(
+            step3, bg=theme["panel_soft"],
+            highlightthickness=1, highlightbackground=theme["border"],
+            padx=12, pady=6,
+        )
+        self.wizard_timeline_frame.pack(fill=tk.X, pady=(8, 0))
+        stage_wrap = self.wizard_timeline_frame
         self._wizard_stage_widgets = {}
         for idx, (key, label) in enumerate(self.WIZARD_STAGES):
-            row, col = divmod(idx, 3)
-            cell = tk.Frame(stage_wrap, bg=theme["panel_soft"])
-            cell.grid(row=row, column=col, sticky="ew", padx=8, pady=3)
-            stage_wrap.columnconfigure(col, weight=1)
+            cell = tk.Frame(self.wizard_timeline_frame, bg=theme["panel_soft"])
+            cell.pack(fill=tk.X, pady=2)
             dot = tk.Label(cell, text="●", bg=theme["panel_soft"],
                            fg=theme["border_dark"], font=("Microsoft YaHei UI", 8))
             dot.pack(side=tk.LEFT)
-            tk.Label(cell, text=label, bg=theme["panel_soft"], fg=theme["text"],
-                     font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT, padx=(4, 0))
+            stage_title = "{}. {}".format(idx + 1, label)
+            tk.Label(cell, text=stage_title, bg=theme["panel_soft"], fg=theme["text"],
+                     font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT, padx=(6, 0))
             status = tk.Label(cell, text="等待", bg=theme["panel_soft"], fg=theme["muted"],
                               font=("Microsoft YaHei UI", 8))
             status.pack(side=tk.RIGHT)
-            self._wizard_stage_widgets[key] = {"dot": dot, "status": status}
+            self._wizard_stage_widgets[key] = {"dot": dot, "status": status, "cell": cell}
+        self.wizard_timeline_items = self._wizard_stage_widgets
+
+        # 合成步状态条 (wizard_extra_steps_bar: 表达链内插入发送步的启用状态，不计入 14 步分子)
+        self.wizard_extra_steps_bar = tk.Frame(step3, bg=theme["card"])
+        self.wizard_extra_steps_bar.pack(fill=tk.X, pady=(4, 0))
+        self.wizard_chip_send_cfd = tk.Label(
+            self.wizard_extra_steps_bar, text="",
+            bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+        )
+        self.wizard_chip_send_cfd.pack(side=tk.LEFT, padx=(0, 10))
+        self.wizard_chip_send_synthesis = tk.Label(
+            self.wizard_extra_steps_bar, text="",
+            bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+        )
+        self.wizard_chip_send_synthesis.pack(side=tk.LEFT)
+
+        def _update_extra_steps_chips(*_):
+            cfd_on = bool(self.wizard_send_cfd_var.get())
+            syn_on = bool(self.wizard_send_synthesis_var.get())
+            self.wizard_chip_send_cfd.config(
+                text="▣ 发送 CFD 计算 · 已启用（链内插入，不计入 14 步）" if cfd_on
+                else "☐ 发送 CFD 计算 · 未启用（不计入 14 步）",
+                fg=theme["primary"] if cfd_on else theme["muted"],
+            )
+            self.wizard_chip_send_synthesis.config(
+                text="▣ 发送综合计算 · 已启用（链内插入，不计入 14 步）" if syn_on
+                else "☐ 发送综合计算 · 未启用（不计入 14 步）",
+                fg=theme["primary"] if syn_on else theme["muted"],
+            )
+
+        self.wizard_send_cfd_var.trace_add("write", _update_extra_steps_chips)
+        self.wizard_send_synthesis_var.trace_add("write", _update_extra_steps_chips)
+        _update_extra_steps_chips()
 
         # 结果（成功后展开）
         self.wizard_result_var = tk.StringVar(value="")
@@ -5708,6 +5879,32 @@ class LauncherApp:
             wraplength=980,
         )
         self.wizard_result_label.pack(fill=tk.X)
+
+        # 失败卡片 (A7: wizard_fail_reason_card)
+        self.wizard_fail_reason_card = tk.Frame(
+            self.wizard_result_frame, bg=theme.get("danger_soft", "#fef2f2"),
+            padx=10, pady=8, highlightthickness=1,
+            highlightbackground=theme.get("danger", "#dc2626"),
+        )
+        self.wizard_fail_stage_label = tk.Label(
+            self.wizard_fail_reason_card, text="",
+            bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("danger_text", "#991b1b"),
+            font=("Microsoft YaHei UI", 9, "bold"), anchor="w", justify="left",
+        )
+        self.wizard_fail_stage_label.pack(fill=tk.X)
+        self.wizard_fail_reason_label = tk.Label(
+            self.wizard_fail_reason_card, text="",
+            bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("danger_text", "#991b1b"),
+            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=960,
+        )
+        self.wizard_fail_reason_label.pack(fill=tk.X, pady=(2, 0))
+        self.wizard_fail_next_label = tk.Label(
+            self.wizard_fail_reason_card, text="",
+            bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("text", "#1e293b"),
+            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=960,
+        )
+        self.wizard_fail_next_label.pack(fill=tk.X, pady=(3, 0))
+
         # 结果动作行：失败时直接跳到分步执行对应环节，或打开运行日志
         self.wizard_actions_frame = tk.Frame(
             self.wizard_result_frame, bg=theme["success_soft"])
@@ -5768,6 +5965,12 @@ class LauncherApp:
         self._wizard_last_out_dir = ""
         self._wizard_last_error = ""
         self._wizard_done_steps = 0
+        try:
+            self._wizard_update_prod_views()
+            self._wizard_update_cta_state()
+            self._wizard_update_mat_card(getattr(self, "project_work_dir", ""))
+        except Exception:
+            pass
         self.root.after(120, self._wizard_refresh)
 
     def _wizard_adv_entry(self, parent, row, label, variable, browse=False):
@@ -5794,6 +5997,24 @@ class LauncherApp:
         else:
             self.wizard_advanced_frame.pack_forget()
             self.btn_wizard_advanced.config(text="▸ 高级选项（站点名 / 输出目录）")
+
+    def _wizard_toggle_notes(self):
+        """展开/收起步骤 3 运行说明（回滚边界/预检/计算等待）。"""
+        self._wizard_notes_visible = not getattr(self, "_wizard_notes_visible", False)
+        collapsible = getattr(self, "wizard_notes_collapsible", None)
+        toggle = getattr(self, "wizard_notes_toggle", None)
+        if collapsible is not None:
+            if self._wizard_notes_visible:
+                cta_row = getattr(self, "btn_wizard_start", None)
+                before_w = cta_row.master if cta_row is not None else None
+                if before_w is not None:
+                    collapsible.pack(fill=tk.X, pady=(2, 4), before=before_w)
+                else:
+                    collapsible.pack(fill=tk.X, pady=(2, 4))
+            else:
+                collapsible.pack_forget()
+        if toggle is not None:
+            toggle.config(text="▾ 运行说明（回滚边界/预检/计算等待）" if self._wizard_notes_visible else "▸ 运行说明（回滚边界/预检/计算等待）")
 
     def _wizard_pick_dir(self, variable):
         chosen = self._simple_pick_directory()
@@ -7703,6 +7924,7 @@ class LauncherApp:
             # 这里也不重复警告——那是他知情的决定）。
             self._project_layer_notice = ""
             self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
+            self._wizard_update_mat_card(work_dir)
             self._wizard_set_status("项目参数已保存，本次构建将使用这些值。", "info")
             dialog.destroy()
 
@@ -8479,6 +8701,7 @@ class LauncherApp:
         # 站点名自动值：用户没手改时跟随项目文件夹（清除/重选都走这里收敛）
         self._refresh_wizard_site_name()
         self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
+        self._wizard_update_mat_card(work_dir)
         has_project = bool(work_dir) and os.path.isdir(work_dir)
         for button in (getattr(self, "btn_wizard_preview", None),
                        getattr(self, "btn_wizard_reparse", None),
@@ -8499,6 +8722,8 @@ class LauncherApp:
             self.wizard_db_status_label.config(fg=self.theme["muted"])
         self._wizard_refresh_db_list_async()
         self._wizard_refresh_vault_candidates()
+        self._wizard_update_prod_views()
+        self._wizard_update_cta_state()
 
     def _wizard_project_summary_text(self, work_dir):
         if not work_dir or not os.path.isdir(work_dir):
@@ -8529,6 +8754,51 @@ class LauncherApp:
             text += "\n⚠ " + notice
         return text
 
+    def _wizard_update_mat_card(self, work_dir):
+        """刷新步骤 1 材料就绪概览卡片 (wizard_mat_card)。"""
+        if not hasattr(self, "wizard_mat_card"):
+            return
+        if not work_dir or not os.path.isdir(work_dir):
+            if hasattr(self, "wizard_mat_site_var"):
+                self.wizard_mat_site_var.set("○ 站点工程: 未识别")
+                self.wizard_mat_terrain_var.set("○ 地形 DEM: 未识别")
+                self.wizard_mat_turbines_var.set("○ 机组排布: 未识别")
+                self.wizard_mat_masts_var.set("○ 测风塔: 未识别")
+                self.wizard_mat_domain_var.set("○ 中心半径: 待解析")
+                self.wizard_mat_coverage_var.set("○ 计算域覆盖: 在“项目参数预览”里查看")
+            return
+
+        summary = self._wizard_project_summary_or_none(work_dir)
+        if not summary:
+            if hasattr(self, "wizard_mat_site_var"):
+                self.wizard_mat_site_var.set("⚠ 站点工程: 解析失败/缺少输入")
+                self.wizard_mat_terrain_var.set("○ 地形 DEM: 未识别")
+                self.wizard_mat_turbines_var.set("○ 机组排布: 未识别")
+                self.wizard_mat_masts_var.set("○ 测风塔: 未识别")
+                self.wizard_mat_domain_var.set("○ 中心半径: 待解析")
+                self.wizard_mat_coverage_var.set("○ 计算域覆盖: 在“项目参数预览”里查看")
+            return
+
+        project = str(summary.get("project_name") or "").strip() or os.path.basename(work_dir.rstrip("\\/"))
+        site = self._wizard_default_site_name(work_dir)
+        x = str(summary.get("utm_x") or "?").strip()
+        y = str(summary.get("utm_y") or "?").strip()
+        r = str(summary.get("domain_radius_r") or "?").strip()
+        terrain_file = str(summary.get("terrain_file") or "").strip()
+        terrain = os.path.basename(terrain_file) or "未识别"
+        mast_count = len(summary.get("mast_ids") or [])
+        turbine_count = len(summary.get("turbines") or [])
+
+        has_terrain = bool(terrain_file) and terrain != "未识别"
+
+        if hasattr(self, "wizard_mat_site_var"):
+            self.wizard_mat_site_var.set("✓ 站点: {} ({})".format(site, project))
+            self.wizard_mat_terrain_var.set("✓ 地形: {}".format(terrain) if has_terrain else "○ 地形 DEM: 未识别")
+            self.wizard_mat_turbines_var.set("✓ 机组: {} 台".format(turbine_count) if turbine_count else "○ 机组排布: 0 台")
+            self.wizard_mat_masts_var.set("✓ 测风塔: {} 座".format(mast_count) if mast_count else "○ 测风塔: 0 座")
+            self.wizard_mat_domain_var.set("✓ 中心半径: X={} Y={} R={}".format(x, y, r))
+            self.wizard_mat_coverage_var.set("ℹ 计算域覆盖: 在“项目参数预览”里查看")
+
     def _wizard_db_text_changed(self, *_args):
         """库名一改，旧的“可用”结论立刻作废，避免把 A 库的绿字挂在 B 库上。"""
         if not hasattr(self, "wizard_db_status_label"):
@@ -8550,6 +8820,71 @@ class LauncherApp:
                 str(self.wizard_db_var.get() or "").strip())
         except Exception:  # noqa: BLE001 —— 候选联动失败不阻断库名编辑
             pass
+        self._wizard_update_prod_views()
+        self._wizard_update_cta_state()
+
+    def _wizard_update_cta_state(self):
+        """主 CTA 软门禁：仅当项目文件夹为空/不存在或目标库名为空时置灰，非空即激活。
+
+        绝不依赖 _wizard_check_db 的结果，避免卡死未建库直接启动自动初始化的路径。
+        """
+        try:
+            if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
+                return
+            btn = getattr(self, "btn_wizard_start", None)
+            if btn is None:
+                return
+            work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+            db_var = getattr(self, "wizard_db_var", None)
+            db = str(db_var.get() or "").strip() if db_var else ""
+            if not work_dir or not os.path.isdir(work_dir) or not db:
+                btn.config(
+                    state=tk.DISABLED,
+                    bg=self.theme.get("text_disabled", "#94a3b8"),
+                )
+            else:
+                btn.config(
+                    state=tk.NORMAL,
+                    bg=self.theme.get("success", "#059669"),
+                )
+        except Exception:
+            pass
+
+    def _wizard_update_prod_views(self):
+        """刷新生产主库警告盒与会话授权条的显隐及文案。"""
+        try:
+            db_var = getattr(self, "wizard_db_var", None)
+            db = str(db_var.get() or "").strip() if db_var else ""
+            is_prod = self._wizard_db_is_prod(db) if hasattr(self, "_wizard_db_is_prod") else False
+            warn_box = getattr(self, "wizard_prod_warning_box", None)
+            status_lbl = getattr(self, "wizard_db_status_label", None)
+            if warn_box is not None:
+                if is_prod:
+                    warn_box.pack(fill=tk.X, pady=(6, 0), before=status_lbl)
+                else:
+                    warn_box.pack_forget()
+
+            grant_bar = getattr(self, "wizard_prod_grant_bar", None)
+            if grant_bar is not None:
+                grant = self._wizard_prod_session_grant_for(db) if hasattr(self, "_wizard_prod_session_grant_for") else None
+                if grant:
+                    at_str = str(grant.get("at", "") or "").strip()
+                    lbl = getattr(self, "wizard_prod_grant_label", None)
+                    if lbl is not None:
+                        time_part = f"（{at_str}）" if at_str else ""
+                        lbl.config(text=f"⚠ 生产主库写授权：当前会话已获授权{time_part}，本次构建将直接写入生产主库。")
+                    grant_bar.pack(fill=tk.X, pady=(6, 0), before=status_lbl)
+                else:
+                    grant_bar.pack_forget()
+        except Exception:
+            pass
+
+    def _wizard_revoke_prod_grant(self):
+        """撤销当前生产主库的会话授权：只清内存授权与确认标记，状态栏提示。"""
+        self._wizard_prod_session_grant = None
+        self._wizard_prod_confirmed_for = ""
+        self._wizard_set_status("已撤销主库写入授权；下次运行前需重新确认。", "info")
+        self._wizard_update_prod_views()
 
     def _wizard_check_db(self):
         """后台检查目标库（SQL 可能慢/超时），回主线程更新状态。"""
@@ -8666,22 +9001,19 @@ class LauncherApp:
         detail = detail or (
             "本次全链构建会直接写主库：新建的站点/元素/绘图/CFD/综合都进主库；"
             "链失败时自动回滚只撤本次运行写入的对象。")
-        head = "⚠ 目标库 {} 是 MUP 主库（生产库）。\n{}".format(db, detail)
-        extra = str(note or "").strip()
-        if extra:
-            head += "\n" + extra
-        typed = simpledialog.askstring(
-            "确认写入主库",
-            head + "\n\n确认请输入库名 {}（取消=不执行）：".format(db),
-            parent=getattr(self, "root", None))
-        if typed is None:
+        try:
+            from wt_wizard_dialogs import DangerConfirmDialog
+            dlg = DangerConfirmDialog(
+                getattr(self, "root", None),
+                db_name=db,
+                detail=detail,
+                note=str(note or ""),
+                title="确认写入主库",
+            )
+            return bool(dlg.show())
+        except Exception as exc:  # noqa: BLE001
+            self._append_log("主库确认对话框异常：{}".format(exc), tag="error")
             return False
-        if str(typed).strip().lower() != str(db).strip().lower():
-            self._datalayer_dlg(
-                "showwarning", "确认写入主库",
-                "输入的库名与目标库不一致，已取消：没有写任何东西。")
-            return False
-        return True
 
     _PROD_CONFIRM_SESSION_NOTE = (
         "确认后本会话内对同一目标库不再重复询问；"
@@ -8708,6 +9040,7 @@ class LauncherApp:
             "db": str(db or "").strip().lower(),
             "at": time.strftime("%H:%M"),
         }
+        self._wizard_update_prod_views()
         return self._wizard_prod_session_grant
 
     def _wizard_prod_session_note(self, db):
@@ -8737,6 +9070,11 @@ class LauncherApp:
         label = "全链构建"
         if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
             return
+        if hasattr(self, "wizard_fail_reason_card"):
+            try:
+                self.wizard_fail_reason_card.pack_forget()
+            except Exception:
+                pass
         work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
         if not work_dir or not os.path.isdir(work_dir):
             self._datalayer_dlg("showinfo", label, "请先在第 1 步选择项目文件夹。")
@@ -9053,6 +9391,11 @@ class LauncherApp:
             )
         except Exception:
             pass
+        if not busy:
+            try:
+                self._wizard_update_cta_state()
+            except Exception:
+                pass
 
     def _wizard_set_status(self, text, tone="muted"):
         colors = {
@@ -9235,7 +9578,7 @@ class LauncherApp:
         self._wizard_preparing = False
         self._wizard_set_busy(False)
         self._wizard_set_progress_indeterminate(False)
-        report = getattr(self, "_excel_chain_last_report", None) or {}
+        report = getattr(self, "_excel_chain_last_report", None) or (manifest if isinstance(manifest, dict) else {})
         # 运行前预检命中（vault 同名文件 / 库内同名机型）：先让用户决断，
         # 再按同一目标/同一库名重跑；此时链还没写任何库行/文件。
         if isinstance(report, dict) and report.get("failure_stage") == "preflight" \
@@ -9325,6 +9668,11 @@ class LauncherApp:
         text = self._wizard_plain_summary(code, report)
         self.wizard_result_var.set(text)
         if code == 0:
+            if hasattr(self, "wizard_fail_reason_card"):
+                try:
+                    self.wizard_fail_reason_card.pack_forget()
+                except Exception:
+                    pass
             if dry_run:
                 status_text, soft, strong, strong_text, tag = (
                     "试运行完成（本次没有写库）。", self.theme["info_soft"],
@@ -9361,6 +9709,35 @@ class LauncherApp:
                                         fg=self.theme["danger_text"])
                 except Exception:
                     pass
+            # 失败卡展示 (A7)
+            fail_card = getattr(self, "wizard_fail_reason_card", None)
+            if fail_card is not None:
+                stage_cn = self.WIZARD_STAGE_LABELS.get(failed_sheet, failed_sheet or "未知环节")
+                stage_text = "✖ 阻断环节：{}（{}）".format(stage_cn, failed_sheet or "未指定")
+                reason_text = str(getattr(self, "_wizard_last_error", "") or "").strip()
+                if not reason_text:
+                    for s in steps:
+                        if str(s.get("status") or "").lower() == "failed":
+                            reason_text = str(s.get("message") or s.get("status") or "").strip()
+                            break
+                if not reason_text and text:
+                    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                    reason_text = lines[-1] if lines else "环节执行返回异常退出码。"
+                mapped_sec = self.SHEET_TO_SIMPLE_SECTION.get(failed_sheet)
+                if mapped_sec:
+                    next_text = "建议下一步：点击下方「🛠 到分步执行修复」跳转至对应环节调整参数重试。"
+                else:
+                    next_text = "建议下一步：点击下方「📋 打开运行日志」查看完整异常堆栈。"
+                lbl_stage = getattr(self, "wizard_fail_stage_label", None)
+                if lbl_stage is not None:
+                    lbl_stage.config(text=stage_text)
+                lbl_reason = getattr(self, "wizard_fail_reason_label", None)
+                if lbl_reason is not None:
+                    lbl_reason.config(text="根因摘要：{}".format(reason_text))
+                lbl_next = getattr(self, "wizard_fail_next_label", None)
+                if lbl_next is not None:
+                    lbl_next.config(text=next_text)
+                fail_card.pack(fill=tk.X, pady=(4, 6), before=self.wizard_actions_frame)
             try:
                 self.wizard_actions_frame.config(bg=self.theme["danger_soft"])
                 self.btn_wizard_goto_fix.pack(side=tk.LEFT, padx=(0, 6))
