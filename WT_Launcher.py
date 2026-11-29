@@ -543,19 +543,24 @@ SYNTHESIS_ADVANCED_MAPPING_KEYS = {
     # Excel synthesis sheet 同名、写者 flag 名单数（--mapping-type，可重复）；
     # 单机型配置可留空由写者自动挂，多机型未给全由写者 fail-closed。
     "mapping-types": "mapping_type",
+    # 2026-11-29（W29-A4 逐元素机型版本）：与 Excel element-versions / mapping-versions
+    # 列同名，值是可重复的 <元素>=<WTTypeVersion Name|Id>；版本归属由写者 fail-closed。
+    "element-versions": "element_version",
+    "mapping-versions": "mapping_version",
     "ignore-dirs": "extreme_wind_ignore_dirs",
     "zone-name": "weighting_zone_name",
     "zone-weights": "weighting_zone_weights",
     "zone-elements": "weighting_zone_elements",
 }
 
-# 前 6 个键是 seed-only（写者在克隆路径以 INPUT 拒）；克隆分支必须拒绝它们，
+# 前 8 个键是 seed-only（写者在克隆路径以 INPUT 拒）；克隆分支必须拒绝它们，
 # 但后 4 个键不是 seed-only：ignore-dirs 在 clone 与源忽略行取并集，weighting
 # 三列在 clone 源无组时可新建一组（源有组时写者 INPUT）。clone 流程不主动询问
 # 这 4 个键，但显式给出时照常转发，语义由写者处理。
 SYNTHESIS_SEED_ONLY_MAPPING_KWARGS = frozenset({
     "element_type", "element_climatology", "element_height",
     "element_use_turbulence", "temporal_element", "mapping_type",
+    "element_version", "mapping_version",
 })
 # zone-name 是组名（单值字符串），其余键的值是 list[str]；分号只对其余键是分隔符。
 SYNTHESIS_SCALAR_MAPPING_KWARGS = frozenset({"weighting_zone_name"})
@@ -567,6 +572,7 @@ def parse_synthesis_advanced_mapping(text):
     格式（段间 | 分隔，值内多条映射 ; 分隔）：
       element-types=W1=WT_A;W2=WT_B | element-climatology=M1=M1_80m | temporal-elements=W1;W2
       | mapping-types=Mapping(1)=WT_A;Mapping(2)=WT_B
+      | element-versions=W1=Cp0.429;W2=Cp0.500 | mapping-versions=Mapping(1)=Cp0.429
       | ignore-dirs=22.5;45 | zone-name=第一组 | zone-weights=M1=1;M2=0 | zone-elements=WT1;WT2
     整体留空 → {}（全部不传：未填 = 继承写者语义，不为新增参数发明默认值）。
     拆分后按原文本顺序保留；element-use-turbulence 的 true/false 与 P1-5/P1-4 的
@@ -636,8 +642,9 @@ def build_synthesis_spec_kwargs(mode, *, clone_from="", reference_climatology=""
                                 ignore_dirs_text=""):
     """「新建方式 + GUI 输入」→ SynthesisSpec 其余关键字实参（模块级纯函数，2026-11-13 P1-1）。
 
-    mode="clone"（克隆既有综合）：传 clone_from（可空 = 写者自动选源）；6 个
-    每塔/每绘图映射参数在克隆路径会被写者 spec.validate() 以「只在 --seed 下有效」INPUT
+    mode="clone"（克隆既有综合）：传 clone_from（可空 = 写者自动选源）；8 个
+    每塔/每绘图映射参数（含 W29-A4 的 element-versions / mapping-versions）在克隆
+    路径会被写者 spec.validate() 以「只在 --seed 下有效」INPUT
     拒绝，所以克隆分支不询问、也拒绝转发任何 seed-only 映射键（非空即 ValueError）。
     非 seed-only 的映射键（ignore-dirs / zone-name / zone-weights / zone-elements）
     与 compute_temporal 一样接受并转发，但 GUI 克隆路径不主动询问（留空 = 写者按
@@ -16701,9 +16708,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                        "| element-use-turbulence=塔=true 或 false\n"
                        "| temporal-elements=塔1;塔2（需上面「时序合成」回答 y）\n"
                        "| mapping-types=Mapping(1)=WT_A;Mapping(2)=WT_B（多机型时必须给全）\n"
+                       "| element-versions=W1=Cp0.429;W2=Cp0.500（按风机元素选机型版本）\n"
+                       "| mapping-versions=Mapping(1)=Cp0.429（按绘图选默认机型版本）\n"
                        "| ignore-dirs=22.5;45（也可用上面专用提示）\n"
                        "| zone-name=组名 | zone-weights=塔=权重 | zone-elements=元素1;元素2\n"
-                       "（信任系数三键必须同时给；每塔/每绘图映射 6 键只在 seed 下生效；"
+                       "（信任系数三键必须同时给；每塔/每绘图映射 8 键只在 seed 下生效；"
                        "mapping-types 单机型可留空由写者自动挂）",
                 initialvalue="", parent=getattr(self, "root", None))
             if mapping_text is None:

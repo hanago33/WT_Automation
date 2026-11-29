@@ -1532,7 +1532,13 @@ class SynthesisSpec:
                  wohler_exponent: Optional[float] = None,
                  # 2026-11-24（W14）：--wt-type-version 只对 --seed 的 WRAWTType 快照
                  # 生效；Name/Id 精确匹配 dbo.WTTypeVersion。未给时保持 Name TOP1。
-                 wt_type_version: Optional[str] = None) -> None:
+                 wt_type_version: Optional[str] = None,
+                 # 2026-11-29（W29-A4）：逐元素机型版本（仅 --seed，可重复）：
+                 # --element-version <风机元素>=<WTTypeVersion Name|Id>；
+                 # --mapping-version <绘图元素>=<WTTypeVersion Name|Id>。未给出的元素/
+                 # 绘图沿用 --wt-type-version；快照槽位 = (机型库 Id, 版本行 Id)。
+                 element_version: Optional[list[str]] = None,
+                 mapping_version: Optional[list[str]] = None) -> None:
         self.site = (site or "").strip()
         self.case = (case or "").strip() or None
         self.name = (name or "").strip() or None
@@ -1648,10 +1654,18 @@ class SynthesisSpec:
         self.wohler_exponent = (None if wohler_exponent is None
                                 else float(wohler_exponent))
         self.wt_type_version = (wt_type_version or "").strip() or None
+        # --element-version / --mapping-version（W29-A4，仅 seed）：原始串保留，
+        # validate() 解析成选择器映射；元素/绘图是否存在、版本是否属于所选机型
+        # 要等 build 阶段读到配置元素与机型库才知道（那里 fail-closed）。
+        self.element_version: list[str] = [str(x) for x in (element_version or [])]
+        self.element_version_map: dict[str, str] = {}
+        self.mapping_version: list[str] = [str(x) for x in (mapping_version or [])]
+        self.mapping_version_map: dict[str, str] = {}
 
     @staticmethod
     def _parse_seed_pairs(items: list[str], flag: str,
-                          issues: list[mw.ImportIssue]) -> dict[str, str]:
+                          issues: list[mw.ImportIssue],
+                          noun: str = "测风塔") -> dict[str, str]:
         """`<元素>=<值>` 可重复参数 → {元素选择器: 值}（不改写、不猜，重复即拒）。
 
         元素选择器（label 或 Id）在 build 阶段才解析到具体元素；这里只做格式与重复
@@ -1673,7 +1687,7 @@ class SynthesisSpec:
             if sel in out:
                 issues.append(mw.ImportIssue(
                     mw.ImportCode.INPUT,
-                    f"{flag} 重复指定同一测风塔 {sel}（不允许后写覆盖先写）"))
+                    f"{flag} 重复指定同一{noun} {sel}（不允许后写覆盖先写）"))
                 continue
             out[sel] = value
         return out
@@ -1751,6 +1765,19 @@ class SynthesisSpec:
             issues.append(mw.ImportIssue(
                 mw.ImportCode.INPUT,
                 "--wt-type-version 只在 --seed 下有效（克隆路径的版本来自克隆源）"))
+        # W29-A4：逐元素版本同样只作用于 seed 新建的 WRAWTType 快照；克隆路径的
+        # 版本来自克隆源，两个 flag 与 --wt-type-version 同口径（独立错误文案）。
+        for flag, values in (("--element-version", self.element_version),
+                             ("--mapping-version", self.mapping_version)):
+            if values and self.clone_from:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"{flag} 与 --clone-from 不能同时使用：克隆综合的 WRAWTType.Version "
+                    "来自克隆源；换版本请走 --seed"))
+            elif values and not self.seed:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    f"{flag} 只在 --seed 下有效（克隆路径的版本来自克隆源）"))
         seed_only = (("reference_climatology", self.reference_climatology),
                      ("reference_element", self.reference_element),
                      ("computation_id_from", self.computation_id_from),
@@ -1824,6 +1851,14 @@ class SynthesisSpec:
                         f"--mapping-type 重复指定同一绘图元素 {map_sel}（不允许后写覆盖先写）"))
                     continue
                 self.mapping_type_map[map_sel] = wt_sel
+
+        # --element-version / --mapping-version（W29-A4，仅 seed）：格式/重复在这里
+        # 收口；元素/绘图选择器是否存在、版本是否属于该元素最终选中的机型，要等
+        # build 阶段读到配置元素与机型库（那里 fail-closed，不猜默认版本）。
+        self.element_version_map = self._parse_seed_pairs(
+            self.element_version, "--element-version", issues, noun="风机元素")
+        self.mapping_version_map = self._parse_seed_pairs(
+            self.mapping_version, "--mapping-version", issues, noun="绘图元素")
 
         # --element-climatology / --element-height / --element-use-turbulence /
         # --temporal-element（P1-3 seed 侧，仅 --seed）：格式、重复、取值合法性在这里
@@ -2070,6 +2105,10 @@ class WritePlan:
     # seed 多机型（P1-2）：(新 WRAWTType Id, 机型库 Id) 成对，供写后校验逐机型比子树。
     # 2026-11-24 起覆盖全部快照槽位（风机元素每机型一套 + 每个绘图元素一套）。
     wt_type_pairs: list = field(default_factory=list)
+    # W29-A4：新快照 Id → WRAWTType.Version（写后校验的存在性查询据此加 Version 条件）
+    # 与新快照 Id → 曲线过滤版本（snapshot_version；写后校验用 9 列版本过滤口径）。
+    wt_type_expected_versions: dict = field(default_factory=dict)
+    wt_type_curve_versions: dict = field(default_factory=dict)
     # --wohler-exponent 实际改写的认证行 Id（风机元素快照；绘图快照不在内）：
     # 写后逐行回读 WohlerExponent 判等，防止 UPDATE 静默落空。
     wohler_cert_ids: list = field(default_factory=list)
@@ -3630,81 +3669,109 @@ def _seed_wt_type(db: str, selector: Optional[str] = None,
     }
 
 
+def _seed_slot_key(wt: dict) -> tuple:
+    """元素快照槽位键：机型库 Id + WTTypeVersion Id（无版本行时为空串）。
+
+    W29-A4：同一机型选用不同版本的元素各建一套 WRAWTType 子树；库内没有
+    WTTypeVersion 行时 version_id=""，同机型的元素仍共用一套（保持旧行为）。
+    绘图槽位不按此键去重——每个绘图元素仍各建一套（键为 "mapping:" + element_id）。
+    """
+    return (str(wt["id"]), str(wt.get("version_id") or ""))
+
+
 def _resolve_seed_element_types(db: str, turbine_elements: list[dict],
                                 mapping: dict[str, str],
-                                version_selector: Optional[str] = None
-                                ) -> tuple[dict[str, str], list[dict]]:
-    """--element-type：把「风机元素 → 机型」映射解析成库内机型快照来源。
+                                version_selector: Optional[str] = None,
+                                version_mapping: Optional[dict[str, str]] = None,
+                                default_type_selector: Optional[str] = None
+                                ) -> tuple[dict[str, dict], list[dict]]:
+    """--element-type / --element-version：逐风机元素解析「机型 + 版本」快照来源。
 
-    返回 (element_id → 机型库 Id, 去重后的机型描述列表（按首现顺序）)。
+    返回 (element_id → 已解析机型 dict, 按 (机型库 Id, 版本 Id) 去重保序的快照列表)。
     fail-closed：元素选择器不是本配置的风机元素、同一元素被指定两次、
-    有风机元素没被映射（列出元素名）——不猜默认机型。
+    --element-type 有风机元素没被映射（列出元素名）、--element-version 的版本
+    不属于该元素最终选中的机型（列该机型可用版本）——不猜默认机型/版本。
     """
     by_selector: dict[str, dict] = {}
     for e in turbine_elements:
         by_selector.setdefault(e["label"], e)
         by_selector.setdefault(e["element_id"], e)
 
-    wt_cache: dict[str, dict] = {}      # 用户写的机型选择器 -> 已解析机型
-    wts: dict[str, dict] = {}           # 机型库 Id -> 机型（去重、保序）
-    wt_by_element: dict[str, str] = {}
-    unknown: list[str] = []
-    duplicates: list[str] = []
-    for elem_sel, wt_sel in mapping.items():
-        elem = by_selector.get(elem_sel)
-        if elem is None:
-            unknown.append(elem_sel)
-            continue
-        if elem["element_id"] in wt_by_element:
-            duplicates.append(elem_sel)
-            continue
-        resolved = wt_cache.get(wt_sel)
-        if resolved is None:
-            resolved = _seed_wt_type(db, wt_sel, version_selector)
-            wt_cache[wt_sel] = resolved
-        wts.setdefault(resolved["id"], resolved)
-        wt_by_element[elem["element_id"]] = resolved["id"]
+    def _parse_by_element(pairs: dict[str, str], flag: str) -> dict[str, str]:
+        """选择器映射 → element_id 映射；未知/同元素重复选择器 fail-closed。"""
+        out: dict[str, str] = {}
+        unknown: list[str] = []
+        duplicates: list[str] = []
+        for elem_sel, value in pairs.items():
+            elem = by_selector.get(elem_sel)
+            if elem is None:
+                unknown.append(elem_sel)
+                continue
+            if elem["element_id"] in out:
+                duplicates.append(elem_sel)
+                continue
+            out[elem["element_id"]] = value
+        if unknown:
+            names = ", ".join(f"{e['label']}({e['element_id']})" for e in turbine_elements)
+            raise LookupError(
+                f"{flag} 里的 {', '.join(unknown)} 不是本配置的风机元素；可用: {names}")
+        if duplicates:
+            raise LookupError(
+                f"{flag} 里同一风机元素被指定了多次: {', '.join(duplicates)}（fail-closed）")
+        return out
 
-    if unknown:
-        names = ", ".join(f"{e['label']}({e['element_id']})" for e in turbine_elements)
-        raise LookupError(
-            f"--element-type 里的 {', '.join(unknown)} 不是本配置的风机元素；可用: {names}")
-    if duplicates:
-        raise LookupError(
-            f"--element-type 里同一风机元素被指定了多次: {', '.join(duplicates)}（fail-closed）")
-    unmapped = [e["label"] for e in turbine_elements
-                if e["element_id"] not in wt_by_element]
-    if unmapped:
-        raise LookupError(
-            f"--element-type 未覆盖 {len(unmapped)} 个风机元素: "
-            + ", ".join(unmapped[:10]) + (" …" if len(unmapped) > 10 else "")
-            + "（每个风机元素都必须指定机型，fail-closed）")
+    type_by_element = _parse_by_element(mapping, "--element-type")
+    version_by_element = _parse_by_element(
+        version_mapping or {}, "--element-version")
+    if mapping:
+        unmapped = [e["label"] for e in turbine_elements
+                    if e["element_id"] not in type_by_element]
+        if unmapped:
+            raise LookupError(
+                f"--element-type 未覆盖 {len(unmapped)} 个风机元素: "
+                + ", ".join(unmapped[:10]) + (" …" if len(unmapped) > 10 else "")
+                + "（每个风机元素都必须指定机型，fail-closed）")
+
+    cache: dict[tuple, dict] = {}
+    wts: dict[tuple, dict] = {}          # (机型库 Id, 版本 Id) -> 机型（去重、保序）
+    wt_by_element: dict[str, dict] = {}
+    for elem in turbine_elements:
+        eid = elem["element_id"]
+        type_sel = type_by_element.get(eid, default_type_selector)
+        ver_sel = version_by_element.get(eid, version_selector)
+        cache_key = (type_sel or "", ver_sel or "")
+        if cache_key not in cache:
+            cache[cache_key] = _seed_wt_type(db, type_sel, ver_sel)
+        resolved = cache[cache_key]
+        wt_by_element[eid] = resolved
+        wts.setdefault(_seed_slot_key(resolved), resolved)
     return wt_by_element, list(wts.values())
 
 
 def _resolve_seed_mapping_types(db: str, mapping_elements: list[dict],
-                                mapping: dict[str, str],
-                                wts: list[dict],
-                                version_selector: Optional[str] = None
-                                ) -> tuple[dict[str, str], dict[str, dict], list[dict]]:
-    """--mapping-type：把「绘图元素 → 绘图默认机型」解析成库内机型（fail-closed）。
+                                mapping: dict[str, str], wts: list[dict],
+                                version_selector: Optional[str] = None,
+                                version_mapping: Optional[dict[str, str]] = None
+                                ) -> tuple[dict[str, dict], dict[tuple, dict], list[dict]]:
+    """--mapping-type / --mapping-version：绘图元素 → 独立快照（机型 + 版本）。
 
-    返回 (绘图 element_id → 机型库 Id, 机型库 Id → 机型描述, warnings)。
+    返回 (绘图 element_id → 已解析机型 dict, (机型库 Id, 版本 Id) → 机型 dict, warnings)。
     生产金样（综合1/3）：每张综合 2 行 WRAWTType —— 1 行给风机元素、1 行只给绘图；
     两行可指向同一库机型。故绘图机型不复用元素快照，由调用方按槽位各建独立快照。
 
     规则（不猜）：
       · 显式选择器按绘图元素 label/Id 解析；未知/同一绘图被指定两次 → LookupError；
-      · 给了映射但配置没有绘图元素 → LookupError；
+      · 给了机型或版本映射但配置没有绘图元素 → LookupError；
       · 未被显式覆盖的绘图：仅当「风机元素机型集合 ∪ 显式绘图机型集合」恰 1 个时
-        自动挂它（单机型配置常用路径），否则 fail-closed 并列出待指定的绘图元素；
+        自动挂它（版本取该绘图自己的 --mapping-version，未给沿用全局），否则
+        fail-closed 并列出待指定的绘图元素；
       · 显式绘图机型不在风机元素集合内 → 不拒绝，记 warning（可能刻意如此）。
     """
     if not mapping_elements:
-        if mapping:
+        if mapping or version_mapping:
             raise LookupError(
-                "--mapping-type 给了映射，但所选配置没有绘图元素（MTDElementMapping）；"
-                "去掉该参数或换含绘图的配置（fail-closed）")
+                "--mapping-type/--mapping-version 给了映射，但所选配置没有绘图元素"
+                "（MTDElementMapping）；去掉该参数或换含绘图的配置（fail-closed）")
         return {}, {}, []
 
     by_selector: dict[str, dict] = {}
@@ -3712,37 +3779,52 @@ def _resolve_seed_mapping_types(db: str, mapping_elements: list[dict],
         by_selector.setdefault(e["label"], e)
         by_selector.setdefault(e["element_id"], e)
 
-    wt_cache: dict[str, dict] = {}
-    libs: dict[str, dict] = {}
-    chosen: dict[str, str] = {}
-    unknown: list[str] = []
-    duplicates: list[str] = []
-    for elem_sel, wt_sel in mapping.items():
-        elem = by_selector.get(elem_sel)
-        if elem is None:
-            unknown.append(elem_sel)
-            continue
-        if elem["element_id"] in chosen:
-            duplicates.append(elem_sel)
-            continue
-        resolved = wt_cache.get(wt_sel)
-        if resolved is None:
-            resolved = _seed_wt_type(db, wt_sel, version_selector)
-            wt_cache[wt_sel] = resolved
-        libs.setdefault(resolved["id"], resolved)
-        chosen[elem["element_id"]] = resolved["id"]
+    def _parse_by_element(pairs: dict[str, str], flag: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        unknown: list[str] = []
+        duplicates: list[str] = []
+        for elem_sel, value in pairs.items():
+            elem = by_selector.get(elem_sel)
+            if elem is None:
+                unknown.append(elem_sel)
+                continue
+            if elem["element_id"] in out:
+                duplicates.append(elem_sel)
+                continue
+            out[elem["element_id"]] = value
+        if unknown:
+            names = ", ".join(f"{e['label']}({e['element_id']})" for e in mapping_elements)
+            raise LookupError(
+                f"{flag} 里的 {', '.join(unknown)} 不是本配置的绘图元素；可用: {names}")
+        if duplicates:
+            raise LookupError(
+                f"{flag} 里同一绘图元素被指定了多次: {', '.join(duplicates)}（fail-closed）")
+        return out
 
-    if unknown:
-        names = ", ".join(f"{e['label']}({e['element_id']})" for e in mapping_elements)
-        raise LookupError(
-            f"--mapping-type 里的 {', '.join(unknown)} 不是本配置的绘图元素；可用: {names}")
-    if duplicates:
-        raise LookupError(
-            f"--mapping-type 里同一绘图元素被指定了多次: {', '.join(duplicates)}（fail-closed）")
+    type_by_element = _parse_by_element(mapping, "--mapping-type")
+    version_by_element = _parse_by_element(version_mapping or {}, "--mapping-version")
+
+    cache: dict[tuple, dict] = {}
+    libs: dict[tuple, dict] = {}
+    mapping_by_element: dict[str, dict] = {}
+
+    def _resolve(wt_sel: Optional[str], ver_sel: Optional[str]) -> dict:
+        cache_key = (wt_sel or "", ver_sel or "")
+        if cache_key not in cache:
+            cache[cache_key] = _seed_wt_type(db, wt_sel, ver_sel)
+        return cache[cache_key]
+
+    for e in mapping_elements:
+        eid = e["element_id"]
+        if eid in type_by_element:
+            resolved = _resolve(type_by_element[eid],
+                                version_by_element.get(eid, version_selector))
+            mapping_by_element[eid] = resolved
+            libs[_seed_slot_key(resolved)] = resolved
 
     element_libs = {wt["id"] for wt in wts}
-    union = element_libs | set(libs)
-    missing = [e for e in mapping_elements if e["element_id"] not in chosen]
+    union = element_libs | {r["id"] for r in libs.values()}
+    missing = [e for e in mapping_elements if e["element_id"] not in mapping_by_element]
     if missing:
         if len(union) != 1:
             names = ", ".join(f"{e['label']}({e['element_id']})" for e in missing)
@@ -3753,23 +3835,20 @@ def _resolve_seed_mapping_types(db: str, mapping_elements: list[dict],
                 "请用 --mapping-type <绘图>=<机型> 逐个指定"
                 "（Excel mapping-types / Launcher 高级映射；不猜默认机型，fail-closed）")
         only = next(iter(union))
-        if only in libs:
-            auto_wt = libs[only]
-        else:
-            auto_wt = next(w for w in wts if w["id"] == only)
-            libs[only] = auto_wt
         for e in missing:
-            chosen[e["element_id"]] = only
+            resolved = _resolve(only, version_by_element.get(e["element_id"],
+                                                             version_selector))
+            mapping_by_element[e["element_id"]] = resolved
+            libs[_seed_slot_key(resolved)] = resolved
 
     warnings: list[dict] = []
     for e in mapping_elements:
-        lib = chosen[e["element_id"]]
-        if lib not in element_libs:
-            wt = libs[lib]
+        wt = mapping_by_element[e["element_id"]]
+        if wt["id"] not in element_libs:
             warnings.append({"message":
-                             f"绘图 {e['label']} 的默认机型 {wt['name']}({lib}) "
+                             f"绘图 {e['label']} 的默认机型 {wt['name']}({wt['id']}) "
                              "没有被任何风机元素使用，请确认这是有意的"})
-    return chosen, libs, warnings
+    return mapping_by_element, libs, warnings
 
 
 def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
@@ -4137,27 +4216,28 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     ref_row = row_by_element[ref_element["element_id"]]
     height = ref_row["height"]
 
-    # 6) 机型快照：未给 --element-type 时沿用「全库唯一机型/--wind-turbine-type」单机型行为；
-    #    给了 --element-type 则按元素映射到多个机型，各自建一套快照子树（P1-2）。
-    if spec.element_type_map:
-        wt_by_element, wts = _resolve_seed_element_types(db, turbine_elements,
-                                                         spec.element_type_map,
-                                                         spec.wt_type_version)
-    else:
-        wt = _seed_wt_type(db, spec.wind_turbine_type, spec.wt_type_version)
-        wts = [wt]
-        wt_by_element = {e["element_id"]: wt["id"] for e in turbine_elements}
+    # 6) 机型快照：逐风机元素解析「机型 + 版本」。未给 --element-type 时由
+    #    default_type_selector 走「全库唯一机型/--wind-turbine-type」单机型行为；
+    #    给了 --element-type 则按元素映射到多个机型（P1-2）；--element-version 可
+    #    进一步按元素选版本（同一机型不同版本各建一套快照，W29-A4）。
+    wt_by_element, wts = _resolve_seed_element_types(
+        db, turbine_elements, spec.element_type_map, spec.wt_type_version,
+        version_mapping=spec.element_version_map,
+        default_type_selector=spec.wind_turbine_type)
 
     # 6b) 绘图默认机型：生产金样 综合1/3 的每个绘图元素都挂本综合独立的 WRAWTType
     #     快照（即使与风机元素同一库机型，也是两行）。单机型配置未显式给映射时自动
-    #     挂唯一机型；多机型未给全即 fail-closed（不猜）。
+    #     挂唯一机型；多机型未给全即 fail-closed（不猜）。--mapping-version 同理按
+    #     绘图元素选版本。
     mapping_by_element, mapping_libs, mapping_warnings = _resolve_seed_mapping_types(
-        db, mapping_elements, spec.mapping_type_map, wts, spec.wt_type_version)
+        db, mapping_elements, spec.mapping_type_map, wts, spec.wt_type_version,
+        version_mapping=spec.mapping_version_map)
     warnings.extend(mapping_warnings)
-    # 版本审计按机型库 Id 去重；同一机型用于元素/绘图槽位时只告警一次。
-    all_libs: dict[str, dict] = {}
+    # 版本审计按 (机型库 Id, 版本 Id) 去重；同一机型的不同版本各有一条记录，
+    # 同一 (机型,版本) 用于元素/绘图槽位时只告警一次。
+    all_libs: dict[tuple, dict] = {}
     for wt in list(wts) + list(mapping_libs.values()):
-        all_libs.setdefault(wt["id"], wt)
+        all_libs.setdefault(_seed_slot_key(wt), wt)
     for wt in all_libs.values():
         if wt.get("version_warning"):
             warnings.append({"message": wt["version_warning"]})
@@ -4167,6 +4247,19 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
             warnings.append({"message":
                              f"机型 {wt['name']} 没有 WTTypeVersion 行，版本名用兜底 "
                              f"{WRA_WT_VERSION_FALLBACK}"})
+    # 同一机型在本综合出现多个版本：数据层形状已按版本建快照，但 MUP 计算/导出
+    # 是否按元素取对应曲线**未实测**（UNKNOWN）——只告警，不阻断。
+    by_library: dict[str, list[dict]] = {}
+    for wt in all_libs.values():
+        by_library.setdefault(str(wt["id"]), []).append(wt)
+    for variants in by_library.values():
+        if len(variants) > 1:
+            warnings.append({"message":
+                "同一机型 {}（{}）在本综合使用了 {} 个版本（{}）：已按 (机型,版本) 各建一套 "
+                "WRAWTType 快照；MUP 综合/导出的按元素取曲线行为未实测（UNKNOWN），"
+                "请先在副本库用 GUI 与综合结果验证。".format(
+                    variants[0]["name"], variants[0]["id"], len(variants),
+                    "、".join(sorted(v["version"] for v in variants)))})
 
     # 7) 同名/同序号冲突（与克隆路径同口径）
     new_number = max([a["number"] for a in analyses] + [0]) + 1
@@ -4197,13 +4290,13 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     cc_id = ref_row["cc_id"]
     param_id = str(uuid.uuid4())
     lp_id = str(uuid.uuid4())
-    # 快照槽位：每个不同机型库 Id 一个「元素槽位」；每个绘图元素再各一个「绘图槽位」
-    # （即使机型库 Id 相同也独立一套，复刻生产金样 1:1）。
+    # 快照槽位：每个不同 (机型库 Id, 版本 Id) 一个「元素槽位」；每个绘图元素再各一个
+    # 「绘图槽位」（即使机型库 Id 相同也独立一套，复刻生产金样 1:1）。
     snapshot_slots: list[dict] = (
-        [{"key": "element:" + wt["id"], "library": wt, "role": "element"}
+        [{"key": _seed_slot_key(wt), "library": wt, "role": "element"}
          for wt in wts]
         + [{"key": "mapping:" + e["element_id"],
-            "library": mapping_libs[mapping_by_element[e["element_id"]]],
+            "library": mapping_by_element[e["element_id"]],
             "role": "mapping"}
            for e in mapping_elements])
     wt_type_ids = {s["key"]: str(uuid.uuid4()) for s in snapshot_slots}
@@ -4435,7 +4528,7 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
     # 绘图元素挂自己的独立快照（绘图默认机型），测风塔保持 NULL。
     for e in elements:
         if e["discriminator"] == "MTDElementWindTurbine":
-            wt_type_lit = _lit(wt_type_ids["element:" + wt_by_element[e["element_id"]]])
+            wt_type_lit = _lit(wt_type_ids[_seed_slot_key(wt_by_element[e["element_id"]])])
         elif e["discriminator"] == "MTDElementMapping":
             wt_type_lit = _lit(wt_type_ids["mapping:" + e["element_id"]])
         else:
@@ -4666,11 +4759,16 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         mode="seed", key_source_name=key_src["name"], key_source_id=key_src["id"],
         pcm_key_map=pcm_key_map, pcm_fallback_elements=list(pcm_fallback_elements),
         surface_zone_ids=list(surface_ids), surface_count=len(surface_ids),
-        wt_type_id=wt_type_ids["element:" + wts[0]["id"]],
+        wt_type_id=wt_type_ids[_seed_slot_key(wts[0])],
         wt_type_count=len(snapshot_slots),
         wt_type_library_id=wts[0]["id"],
         wt_type_pairs=[(wt_type_ids[s["key"]], s["library"]["id"])
                        for s in snapshot_slots],
+        wt_type_expected_versions={wt_type_ids[s["key"]]: s["library"]["version"]
+                                   for s in snapshot_slots},
+        wt_type_curve_versions={wt_type_ids[s["key"]]: s["library"]["snapshot_version"]
+                                for s in snapshot_slots
+                                if s["library"].get("snapshot_version") is not None},
         wt_type_versions=[
             {"library_id": wt["id"], "library_name": wt["name"],
              "version": wt["version"], "version_id": wt.get("version_id", ""),
@@ -4698,11 +4796,12 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         temporal_config_ids=[r["cc_id"] for r in temporal_rows],
         temporal_element_ids=[r["element_id"] for r in temporal_rows],
         extreme_wind_ignore_cfd_ids=list(ignored_cfd_ids),
-        wt_type_map={eid: wt_type_ids["element:" + lib]
-                     for eid, lib in wt_by_element.items()},
+        wt_type_map={eid: wt_type_ids[_seed_slot_key(wt)]
+                     for eid, wt in wt_by_element.items()},
         mapping_type_map={eid: wt_type_ids["mapping:" + eid]
                           for eid in mapping_by_element},
-        mapping_type_library_map=dict(mapping_by_element),
+        mapping_type_library_map={eid: wt["id"]
+                                  for eid, wt in mapping_by_element.items()},
         weighting_zone_id=(zone or {}).get("zone_id", ""),
         weighting_zone_name=(zone or {}).get("name") or "",
         weighting_zone_name_literal=(zone or {}).get("name_literal", ""),
@@ -5287,30 +5386,75 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
         pairs = list(getattr(plan, "wt_type_pairs", []) or
                      [(plan.wt_type_id, plan.wt_type_library_id)])
         checks["wt_type_snapshot"] = len(pairs) == plan.wt_type_count
+        # W29-A4：版本过滤口径。旧计划（无这两个字典）继续用整集合 7 列查询；
+        # 记录过期望版本时存在性查询加 Version 条件；记录过曲线过滤版本时用 9 列
+        # 查询（额外抓「快照里混进别的版本曲线」）。
+        expected_versions = dict(getattr(plan, "wt_type_expected_versions", {}) or {})
+        curve_versions = dict(getattr(plan, "wt_type_curve_versions", {}) or {})
         for new_wt_id, lib_wt_id in pairs:
-            wt = _rows(db, (
-                "SELECT "
-                f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)}"
-                f" AND WRAAnalysis_Id={a} AND WindTurbineTypeId={_lit(lib_wt_id)}"
-                " AND Certification_Id IS NOT NULL AND Design_Id IS NOT NULL),"
-                "(SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=(SELECT Certification_Id "
-                f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
-                "(SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=(SELECT Design_Id "
-                f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
-                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-                f"SELECT PowerCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
-                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-                f"SELECT PowerCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)})),"
-                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-                f"SELECT ThrustCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
-                "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
-                f"SELECT ThrustCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)}));"))
+            version_clause = ""
+            if new_wt_id in expected_versions:
+                version_clause = " AND Version=" + _sql_text(
+                    expected_versions[new_wt_id])
+            if new_wt_id in curve_versions:
+                filter_lit = _sql_text(curve_versions[new_wt_id])
+                wt = _rows(db, (
+                    "SELECT "
+                    f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)}"
+                    f" AND WRAAnalysis_Id={a} AND WindTurbineTypeId={_lit(lib_wt_id)}"
+                    + version_clause
+                    + " AND Certification_Id IS NOT NULL AND Design_Id IS NOT NULL),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=(SELECT Certification_Id "
+                    f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=(SELECT Design_Id "
+                    f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT PowerCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT PowerCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)})"
+                    f" AND Version={filter_lit}),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT ThrustCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT ThrustCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)})"
+                    f" AND Version={filter_lit}),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT PowerCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})"
+                    f" AND Version<>{filter_lit}),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT ThrustCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})"
+                    f" AND Version<>{filter_lit}));"))
+            else:
+                wt = _rows(db, (
+                    "SELECT "
+                    f"(SELECT COUNT(*) FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)}"
+                    f" AND WRAAnalysis_Id={a} AND WindTurbineTypeId={_lit(lib_wt_id)}"
+                    + version_clause
+                    + " AND Certification_Id IS NOT NULL AND Design_Id IS NOT NULL),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCertification WHERE Id=(SELECT Certification_Id "
+                    f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeDesign WHERE Id=(SELECT Design_Id "
+                    f"FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT PowerCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT PowerCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)})),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT ThrustCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})),"
+                    "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
+                    f"SELECT ThrustCurves_Id FROM dbo.WTType WHERE Id={_lit(lib_wt_id)}));"))
             if not wt:
                 checks["wt_type_snapshot"] = False
                 break
             w = [int(v) for v in wt[0]]
-            if not (w[0] == 1 and w[1] == 1 and w[2] == 1
-                    and w[3] == w[4] and w[5] == w[6]):
+            if new_wt_id in curve_versions:
+                if not (w[0] == 1 and w[1] == 1 and w[2] == 1
+                        and w[3] == w[4] and w[5] == w[6]
+                        and w[7] == 0 and w[8] == 0):
+                    checks["wt_type_snapshot"] = False
+                    break
+            elif not (w[0] == 1 and w[1] == 1 and w[2] == 1
+                      and w[3] == w[4] and w[5] == w[6]):
                 checks["wt_type_snapshot"] = False
                 break
 
@@ -5586,6 +5730,16 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="--seed 可选（可重复）：按风机元素指定机型 "
                         "<风机元素 label|Id>=<机型 名|Id>；与 --wind-turbine-type 互斥。"
                         "每个风机元素都必须映射到机型（未映射即 fail-closed）")
+    p.add_argument("--element-version", action="append", default=None,
+                   metavar="ELEMENT=VERSION",
+                   help="--seed 可选（可重复）：按风机元素指定机型版本 "
+                        "<风机元素 label|Id>=<WTTypeVersion Name|Id>；未给出的元素沿用 "
+                        "--wt-type-version；版本必须属于该元素所选机型（fail-closed）")
+    p.add_argument("--mapping-version", action="append", default=None,
+                   metavar="MAPPING=VERSION",
+                   help="--seed 可选（可重复）：按绘图元素指定默认机型版本 "
+                        "<绘图元素 label|Id>=<WTTypeVersion Name|Id>；未给出的绘图沿用 "
+                        "--wt-type-version；版本必须属于该绘图默认机型（fail-closed）")
     p.add_argument("--mapping-type", action="append", default=None, metavar="MAPPING=WTG",
                    help="--seed 可选（可重复）：按绘图元素指定默认机型 "
                         "<绘图元素 label|Id>=<机型 名|Id>。每个绘图元素建一套独立的 "
@@ -5690,6 +5844,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         weibull_method_points=args.weibull_method_points,
         param=args.param,
         element_type=args.element_type,
+        element_version=args.element_version,
+        mapping_version=args.mapping_version,
         mapping_type=args.mapping_type,
         element_climatology=args.element_climatology,
         element_height=args.element_height,

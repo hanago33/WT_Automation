@@ -617,13 +617,24 @@ SYNTHESIS_COLUMNS = {
     "wt-type-version": _col(
         "str", note="seed 的机型版本（dbo.WTTypeVersion.Name 或 Id）；仅 --seed 有效。"
                     "留空=按 Name TOP1（多版本时告警）；clone 行不可填（版本来自克隆源）"),
+    # 2026-11-29（W29-A4）：逐元素/逐绘图版本。列名复数、写者 flag 名单数
+    # （element-version / mapping-version，可重复）；与 wt-type-version 同一套搬运
+    # 口径：版本是否属于该元素所选机型由写者 fail-closed。
+    "element-versions": _col(
+        "str", note="每风机元素指定机型版本，格式 元素=版本;元素=版本"
+                    "（版本=WTTypeVersion.Name 或 Id）；仅 --seed 生效；"
+                    "未给出的元素沿用 wt-type-version；版本必须属于该元素所选机型"),
+    "mapping-versions": _col(
+        "str", note="每绘图元素指定默认机型版本，格式 绘图=版本;绘图=版本；仅 --seed 生效；"
+                    "未给出的绘图沿用 wt-type-version；版本必须属于该绘图默认机型"),
 }
 
-# 这 7 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
+# 这 9 列只在 --seed 路径被写者消费；克隆通道（如全链样例的 synthesis 行）用不到。
 # P1-5/P1-4 的 4 列不是 seed-only，样例表头照常带齐（值留空）。
 SEED_ONLY_MAPPING_COLUMNS = ("element-types", "element-climatology", "element-height",
                              "element-use-turbulence", "temporal-elements",
-                             "mapping-types", "wt-type-version")
+                             "mapping-types", "wt-type-version",
+                             "element-versions", "mapping-versions")
 
 # curtailment（2026-11-10 接入）：一行=一条限功率规则。列名照抄 --curtailment-json
 # 的 payload 键（analysis/bind_elements/rules[].*），condition 子对象的四个键平铺成
@@ -2962,6 +2973,12 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             # 与 element-types 同一口径：编排器只做空项 fail-closed 与顺序搬运。
             _flag_map(argv, "mapping-type", row.get("mapping-types"),
                       where, "mapping-types")
+            # 2026-11-29（W29-A4 逐元素机型版本）：列名复数 → 写者 flag 单数可重复；
+            # 版本归属（属于该元素所选机型）由写者 fail-closed。
+            _flag_map(argv, "element-version", row.get("element-versions"),
+                      where, "element-versions")
+            _flag_map(argv, "mapping-version", row.get("mapping-versions"),
+                      where, "mapping-versions")
             for column in ("element-climatology", "element-height",
                            "element-use-turbulence"):
                 _flag_map(argv, column, row.get(column), where, column)

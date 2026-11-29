@@ -232,6 +232,8 @@ synthesis,60,wait-cfd-poll-seconds,int,,,等待 CFD 的轮询间隔秒（默认 
 synthesis,61,mapping-types,str,,,每绘图元素挂哪个默认机型，格式 绘图=机型;绘图=机型（如 Mapping(1)=WT_A）；仅 --seed 生效；单机型配置可留空由写者自动挂，多机型未给全写者 fail-closed
 synthesis,62,wohler-exponent,float,,,风机元素机型快照的 Wohler 指数（正数；seed/clone 都有效）。生产口径：综合1=m1 自建，综合2/3 克隆后分别改成 4/10
 synthesis,63,wt-type-version,str,,,seed 的机型版本（dbo.WTTypeVersion.Name 或 Id）；仅 --seed 有效。留空=按 Name TOP1（多版本时告警）；clone 行不可填（版本来自克隆源）
+synthesis,64,element-versions,str,,,每风机元素指定机型版本，格式 元素=版本;元素=版本（版本=WTTypeVersion.Name 或 Id）；仅 --seed 生效；未给出的元素沿用 wt-type-version；版本必须属于该元素所选机型
+synthesis,65,mapping-versions,str,,,每绘图元素指定默认机型版本，格式 绘图=版本;绘图=版本；仅 --seed 生效；未给出的绘图沿用 wt-type-version；版本必须属于该绘图默认机型
 curtailment,1,analysis,str,Y,,目标综合名/序号/Id（写者按 WRAAnalysis.Name 解析）；同名的连续行=同一份规则集
 curtailment,2,bind,str,,,组级默认绑定：机型名或 all；留空=all（同综合多行共享这一份 bind_elements，组内不一致则强拒；逐规则覆盖用 rule-bind）
 curtailment,3,rule-bind,str,,,规则级绑定（P1-1）：机型名或 all，只作用于本行这条规则；留空=继承组级 bind。同组不同规则可以各绑各的机型

@@ -599,7 +599,8 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
             if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WRAWTType WHERE Id="):
                 if subtree:
                     return [subtree.pop(0)]
-                return [["1", "1", "1", "3", "3", "3", "3"]]
+                # W29-A4：曲线过滤版本的快照走 9 列口径（末两列必须 0）。
+                return [["1", "1", "1", "3", "3", "3", "3", "0", "0"]]
             if "SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs r" in s:
                 return [[str(plan.cfd_count)]]
             if "SELECT COUNT(*) FROM dbo.WRAAnalysisElements e WHERE" in s:
@@ -662,8 +663,10 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
     def test_verify_detects_missing_thrust_curves_on_second_type(self):
         """第二套机型的推力曲线行数与库侧不一致（3 -> 2）必须被抓到。"""
         plan = self._plan()
-        good = ["1", "1", "1", "3", "3", "3", "3"]
-        bad = ["1", "1", "1", "3", "3", "2", "3"]
+        # W29-A4：9 列口径 = 存在/认证/设计/快照功率/库侧过滤功率/快照推力/
+        # 库侧过滤推力/快照混入其他版本功率/混入其他版本推力。
+        good = ["1", "1", "1", "3", "3", "3", "3", "0", "0"]
+        bad = ["1", "1", "1", "3", "3", "2", "3", "0", "0"]
         with mock.patch.object(si, "_rows",
                                side_effect=self._fake(plan, subtree=[good, bad])):
             result = si._verify_seed(DB_OK, plan)

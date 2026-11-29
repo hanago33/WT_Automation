@@ -565,7 +565,9 @@ class TestSeedMultiMastVerify(unittest.TestCase):
                                     s.index(" FROM dbo.WRAAnalysisParameters")])
                 return [[self._expected_param_literal(spec, c.strip()) for c in cols]]
             if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WRAWTType WHERE Id="):
-                return [["1", "1", "1", "3", "3", "3", "3"]]
+                # W29-A4：记录过曲线过滤版本的快照走 9 列口径（末尾两列 = 快照里
+                # 混入其他版本曲线的行数，必须 0）；旧 7 列口径读前 7 项。
+                return [["1", "1", "1", "3", "3", "3", "3", "0", "0"]]
             if ("SELECT e.Element_Id, e.WindTurbineType_Id FROM dbo.WRAAnalysisElements e"
                     in s):
                 mapping = (element_wt_map if element_wt_map is not None

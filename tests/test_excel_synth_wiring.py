@@ -336,11 +336,13 @@ def test_mapping_types_declared_seed_only_and_appended_last():
     """列名=复数（写者 flag 单数）、仅 seed 生效、「新列只追加不回退」= 末段。
 
     2026-11-24 综合细节波在其后追加了 wohler-exponent（seed/clone 都生效），
-    W14 又追加了 wt-type-version（seed-only），三列都在表尾、谁也没被插回前面。
+    W14 追加 wt-type-version（seed-only），W29-A4 再追加 element-versions /
+    mapping-versions（seed-only）；四列都在表尾、谁也没被插回前面。
     """
     assert eb.SYNTHESIS_COLUMNS["mapping-types"]["type"] == "str"
     assert "mapping-types" in eb.SEED_ONLY_MAPPING_COLUMNS
-    assert list(eb.SYNTHESIS_COLUMNS)[-2:] == ["wohler-exponent", "wt-type-version"]
+    assert list(eb.SYNTHESIS_COLUMNS)[-4:] == [
+        "wohler-exponent", "wt-type-version", "element-versions", "mapping-versions"]
     assert "wohler-exponent" not in eb.SEED_ONLY_MAPPING_COLUMNS
 
 
@@ -588,3 +590,41 @@ def test_config_row_without_the_drawing_label_still_warns():
         [Path(".")])
     hits = [item for item in warnings if MAPPING_MISMATCH_MARK in item]
     assert len(hits) == 1, warnings
+
+
+# --- 2026-11-29（W29-A4）：element-versions / mapping-versions 列 ---------------
+
+def test_element_versions_columns_forward_repeatable_flags():
+    argv = _synth_argv({
+        "site": "DEMO", "name": "逐元素版本", "seed": True,
+        "element-versions": "W1=Cp0.429;W2=Cp0.500",
+        "mapping-versions": "Mapping(1)=Cp0.429",
+    })
+    first = argv.index("--element-version")
+    assert argv[first + 1] == "W1=Cp0.429"
+    assert argv[first + 2] == "--element-version"
+    assert argv[first + 3] == "W2=Cp0.500"
+    assert argv.count("--element-version") == 2
+    assert argv[argv.index("--mapping-version") + 1] == "Mapping(1)=Cp0.429"
+    assert argv.count("--mapping-version") == 1
+
+
+def test_element_versions_declared_seed_only():
+    for column in ("element-versions", "mapping-versions"):
+        assert column in eb.SYNTHESIS_COLUMNS
+        assert eb.SYNTHESIS_COLUMNS[column]["type"] == "str"
+        assert column in eb.SEED_ONLY_MAPPING_COLUMNS
+
+
+def test_empty_element_versions_send_no_flag():
+    argv = _synth_argv({"site": "DEMO", "name": "空逐元素版本", "seed": True})
+    assert "--element-version" not in argv
+    assert "--mapping-version" not in argv
+
+
+@pytest.mark.parametrize("column", ["element-versions", "mapping-versions"])
+def test_clone_row_with_version_columns_is_static_error(column):
+    row = {"_row": 5, "site": "DEMO", "clone-from": "综合5",
+           column: "W1=Cp0.429"}
+    errors = _validate_synthesis_row(row)
+    assert any(column in e and "只在 seed 行有效" in e for e in errors), errors
