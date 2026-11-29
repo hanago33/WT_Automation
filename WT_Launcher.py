@@ -5528,18 +5528,6 @@ class LauncherApp:
         )
         self.wizard_mat_coverage_label.grid(row=1, column=2, sticky="ew", padx=6, pady=3)
 
-        # 计算域覆盖不足强警示条 (条件显示)
-        self.wizard_mat_coverage_warn = tk.Label(
-            step1,
-            text="⚠ 计算域覆盖不足 100%：当前地形未完全覆盖计算域半径，生成工作簿时可能会提示补幅。",
-            bg=theme.get("warning_soft", "#fffbeb"),
-            fg=theme.get("warning_text", "#92400e"),
-            font=("Microsoft YaHei UI", 8, "bold"),
-            anchor="w", justify="left", padx=10, pady=4,
-            highlightthickness=1, highlightbackground=theme.get("warning", "#d97706"),
-        )
-        # 默认隐藏
-
         self.wizard_project_summary_var = tk.StringVar(value="尚未选择项目文件夹。")
         self.wizard_project_summary_label = tk.Label(
             step1, textvariable=self.wizard_project_summary_var, bg=theme["panel_soft"],
@@ -5838,6 +5826,38 @@ class LauncherApp:
             status.pack(side=tk.RIGHT)
             self._wizard_stage_widgets[key] = {"dot": dot, "status": status, "cell": cell}
         self.wizard_timeline_items = self._wizard_stage_widgets
+
+        # 合成步状态条 (wizard_extra_steps_bar: 表达链内插入发送步的启用状态，不计入 14 步分子)
+        self.wizard_extra_steps_bar = tk.Frame(step3, bg=theme["card"])
+        self.wizard_extra_steps_bar.pack(fill=tk.X, pady=(4, 0))
+        self.wizard_chip_send_cfd = tk.Label(
+            self.wizard_extra_steps_bar, text="",
+            bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+        )
+        self.wizard_chip_send_cfd.pack(side=tk.LEFT, padx=(0, 10))
+        self.wizard_chip_send_synthesis = tk.Label(
+            self.wizard_extra_steps_bar, text="",
+            bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+        )
+        self.wizard_chip_send_synthesis.pack(side=tk.LEFT)
+
+        def _update_extra_steps_chips(*_):
+            cfd_on = bool(self.wizard_send_cfd_var.get())
+            syn_on = bool(self.wizard_send_synthesis_var.get())
+            self.wizard_chip_send_cfd.config(
+                text="▣ 发送 CFD 计算 · 已启用（链内插入，不计入 14 步）" if cfd_on
+                else "☐ 发送 CFD 计算 · 未启用（不计入 14 步）",
+                fg=theme["primary"] if cfd_on else theme["muted"],
+            )
+            self.wizard_chip_send_synthesis.config(
+                text="▣ 发送综合计算 · 已启用（链内插入，不计入 14 步）" if syn_on
+                else "☐ 发送综合计算 · 未启用（不计入 14 步）",
+                fg=theme["primary"] if syn_on else theme["muted"],
+            )
+
+        self.wizard_send_cfd_var.trace_add("write", _update_extra_steps_chips)
+        self.wizard_send_synthesis_var.trace_add("write", _update_extra_steps_chips)
+        _update_extra_steps_chips()
 
         # 结果（成功后展开）
         self.wizard_result_var = tk.StringVar(value="")
@@ -8728,7 +8748,7 @@ class LauncherApp:
         return text
 
     def _wizard_update_mat_card(self, work_dir):
-        """刷新步骤 1 材料就绪概览卡片 (wizard_mat_card) 与覆盖率告警条。"""
+        """刷新步骤 1 材料就绪概览卡片 (wizard_mat_card)。"""
         if not hasattr(self, "wizard_mat_card"):
             return
         if not work_dir or not os.path.isdir(work_dir):
@@ -8738,12 +8758,7 @@ class LauncherApp:
                 self.wizard_mat_turbines_var.set("○ 机组排布: 未识别")
                 self.wizard_mat_masts_var.set("○ 测风塔: 未识别")
                 self.wizard_mat_domain_var.set("○ 中心半径: 待解析")
-                self.wizard_mat_coverage_var.set("○ 计算域覆盖: 未知")
-            if hasattr(self, "wizard_mat_coverage_warn"):
-                try:
-                    self.wizard_mat_coverage_warn.pack_forget()
-                except Exception:
-                    pass
+                self.wizard_mat_coverage_var.set("○ 计算域覆盖: 在“项目参数预览”里查看")
             return
 
         summary = self._wizard_project_summary_or_none(work_dir)
@@ -8755,11 +8770,6 @@ class LauncherApp:
                 self.wizard_mat_masts_var.set("○ 测风塔: 未识别")
                 self.wizard_mat_domain_var.set("○ 中心半径: 待解析")
                 self.wizard_mat_coverage_var.set("○ 计算域覆盖: 在“项目参数预览”里查看")
-            if hasattr(self, "wizard_mat_coverage_warn"):
-                try:
-                    self.wizard_mat_coverage_warn.pack_forget()
-                except Exception:
-                    pass
             return
 
         project = str(summary.get("project_name") or "").strip() or os.path.basename(work_dir.rstrip("\\/"))
@@ -8781,12 +8791,6 @@ class LauncherApp:
             self.wizard_mat_masts_var.set("✓ 测风塔: {} 座".format(mast_count) if mast_count else "○ 测风塔: 0 座")
             self.wizard_mat_domain_var.set("✓ 中心半径: X={} Y={} R={}".format(x, y, r))
             self.wizard_mat_coverage_var.set("ℹ 计算域覆盖: 在“项目参数预览”里查看")
-
-        if hasattr(self, "wizard_mat_coverage_warn"):
-            try:
-                self.wizard_mat_coverage_warn.pack_forget()
-            except Exception:
-                pass
 
     def _wizard_db_text_changed(self, *_args):
         """库名一改，旧的“可用”结论立刻作废，避免把 A 库的绿字挂在 B 库上。"""

@@ -3037,6 +3037,18 @@ class TestWizardP0Enhancements(unittest.TestCase):
         self.assertEqual(len(self.app.wizard_timeline_items), 14)
         self.assertIs(self.app.wizard_timeline_items, self.app._wizard_stage_widgets)
 
+        # 验证合成步状态条存在且响应设置变动（不计入 14 步分子）
+        self.assertIsInstance(self.app.wizard_extra_steps_bar, tk.Frame)
+        self.app.wizard_send_cfd_var.set(True)
+        self.assertIn("已启用", self.app.wizard_chip_send_cfd.cget("text"))
+        self.app.wizard_send_cfd_var.set(False)
+        self.assertIn("未启用", self.app.wizard_chip_send_cfd.cget("text"))
+
+        self.app.wizard_send_synthesis_var.set(True)
+        self.assertIn("已启用", self.app.wizard_chip_send_synthesis.cget("text"))
+        self.app.wizard_send_synthesis_var.set(False)
+        self.assertIn("未启用", self.app.wizard_chip_send_synthesis.cget("text"))
+
     def test_wizard_mat_card_and_sub_actions_structure(self):
         # 验证次级操作行存在并包含三个按钮
         self.assertIsInstance(self.app.wizard_sub_actions_frame, tk.Frame)
@@ -3070,58 +3082,83 @@ class TestWizardP0Enhancements(unittest.TestCase):
         self.assertIn("3 台", self.app.wizard_mat_turbines_var.get())
         self.assertIn("2 座", self.app.wizard_mat_masts_var.get())
         self.assertIn("在“项目参数预览”里查看", self.app.wizard_mat_coverage_var.get())
-        self.assertFalse(self.app.wizard_mat_coverage_warn.winfo_manager())
 
     def test_danger_confirm_dialog_input_validation(self):
         from wt_wizard_dialogs import DangerConfirmDialog
 
-        def _descendants(widget):
-            res = []
-            for child in widget.winfo_children():
-                res.append(child)
-                res.extend(_descendants(child))
-            return res
+        def _descendants(w, out=None):
+            out = [] if out is None else out
+            for c in w.winfo_children():
+                out.append(c)
+                _descendants(c, out)
+            return out
 
         # 1. 错误库名 -> 确认按钮 disabled，点击取消 -> False
         dlg = DangerConfirmDialog(self.root, "MUPLocalDb")
+        killed = [False]
+
+        def _watchdog(top):
+            killed[0] = True
+            destroy_fn = getattr(top, "destroy", None)
+            if callable(destroy_fn):
+                destroy_fn()
 
         def _simulate_wrong():
-            for child in self.root.winfo_children():
-                if isinstance(child, tk.Toplevel) and child.title() == "确认写入主库":
-                    widgets = _descendants(child)
-                    for w in widgets:
-                        if isinstance(w, tk.Entry):
-                            w.delete(0, tk.END)
-                            w.insert(0, "WrongName")
-                    for w in widgets:
-                        if isinstance(w, tk.Button) and "确认写入" in w.cget("text"):
-                            self.assertEqual(w.cget("state"), tk.DISABLED)
-                        if isinstance(w, tk.Button) and "取消" in w.cget("text"):
-                            w.invoke()
-                            return
+            try:
+                top = next(c for c in self.root.winfo_children()
+                           if isinstance(c, tk.Toplevel) and c.title() == "确认写入主库")
+            except StopIteration:
+                return
+            dog_id = self.root.after(3000, lambda: _watchdog(top))
+            widgets = _descendants(top)
+            for w in widgets:
+                if isinstance(w, tk.Entry):
+                    w.delete(0, tk.END)
+                    w.insert(0, "WrongName")
+            for w in widgets:
+                if isinstance(w, tk.Button) and "确认写入" in w.cget("text"):
+                    self.assertEqual(w.cget("state"), tk.DISABLED)
+                if isinstance(w, tk.Button) and "取消" in w.cget("text"):
+                    self.root.after_cancel(dog_id)
+                    w.invoke()
+                    return
 
         self.root.after(40, _simulate_wrong)
         self.assertFalse(dlg.show())
+        self.assertFalse(killed[0], "对话框 3 秒内未被驱动关闭，测试遍历逻辑失效")
 
         # 2. 正确输入 -> 激活并返回 True
         dlg_ok = DangerConfirmDialog(self.root, "MUPLocalDb")
+        killed_ok = [False]
+
+        def _watchdog_ok(top):
+            killed_ok[0] = True
+            destroy_fn = getattr(top, "destroy", None)
+            if callable(destroy_fn):
+                destroy_fn()
 
         def _simulate_correct():
-            for child in self.root.winfo_children():
-                if isinstance(child, tk.Toplevel) and child.title() == "确认写入主库":
-                    widgets = _descendants(child)
-                    for w in widgets:
-                        if isinstance(w, tk.Entry):
-                            w.delete(0, tk.END)
-                            w.insert(0, "MUPLocalDb")
-                    for w in widgets:
-                        if isinstance(w, tk.Button) and "确认写入" in w.cget("text"):
-                            self.assertEqual(w.cget("state"), tk.NORMAL)
-                            w.invoke()
-                            return
+            try:
+                top = next(c for c in self.root.winfo_children()
+                           if isinstance(c, tk.Toplevel) and c.title() == "确认写入主库")
+            except StopIteration:
+                return
+            dog_id = self.root.after(3000, lambda: _watchdog_ok(top))
+            widgets = _descendants(top)
+            for w in widgets:
+                if isinstance(w, tk.Entry):
+                    w.delete(0, tk.END)
+                    w.insert(0, "MUPLocalDb")
+            for w in widgets:
+                if isinstance(w, tk.Button) and "确认写入" in w.cget("text"):
+                    self.assertEqual(w.cget("state"), tk.NORMAL)
+                    self.root.after_cancel(dog_id)
+                    w.invoke()
+                    return
 
         self.root.after(40, _simulate_correct)
         self.assertTrue(dlg_ok.show())
+        self.assertFalse(killed_ok[0], "对话框 3 秒内未被驱动关闭，测试遍历逻辑失效")
 
 
 if __name__ == "__main__":
