@@ -347,3 +347,41 @@ def test_mapping_type_kwarg_matches_writer_signature_contract():
         mapping_text="mapping-types=Mapping(1)=WT_A")
     spec = msi.SynthesisSpec(site="DEMO", case="WT", name="绘图机型", **kwargs)
     assert list(spec.mapping_type) == ["Mapping(1)=WT_A"]
+
+
+# --- 2026-11-29（W29-A4）：element-versions / mapping-versions 高级映射键 ---------
+
+def test_parse_element_and_mapping_versions_into_kwargs():
+    kwargs = WT_Launcher.parse_synthesis_advanced_mapping(
+        "element-versions=W1=Cp0.429;W2=Cp0.500 | "
+        "mapping-versions=Mapping(1)=Cp0.429")
+    assert kwargs == {
+        "element_version": ["W1=Cp0.429", "W2=Cp0.500"],
+        "mapping_version": ["Mapping(1)=Cp0.429"],
+    }
+    spec = msi.SynthesisSpec(site="DEMO", **kwargs)
+    assert spec.element_version == ["W1=Cp0.429", "W2=Cp0.500"]
+    assert spec.mapping_version == ["Mapping(1)=Cp0.429"]
+
+
+def test_version_keys_registered_seed_only():
+    assert WT_Launcher.SYNTHESIS_ADVANCED_MAPPING_KEYS["element-versions"] == "element_version"
+    assert WT_Launcher.SYNTHESIS_ADVANCED_MAPPING_KEYS["mapping-versions"] == "mapping_version"
+    assert "element_version" in WT_Launcher.SYNTHESIS_SEED_ONLY_MAPPING_KWARGS
+    assert "mapping_version" in WT_Launcher.SYNTHESIS_SEED_ONLY_MAPPING_KWARGS
+
+
+def test_clone_mode_rejects_version_keys():
+    with pytest.raises(ValueError, match="克隆通道不支持高级映射键"):
+        WT_Launcher.build_synthesis_spec_kwargs(
+            "clone", mapping_text="element-versions=W1=Cp0.429")
+    with pytest.raises(ValueError, match="克隆通道不支持高级映射键"):
+        WT_Launcher.build_synthesis_spec_kwargs(
+            "clone", mapping_text="mapping-versions=Mapping(1)=Cp0.429")
+
+
+def test_seed_mode_forwards_version_keys():
+    kwargs = WT_Launcher.build_synthesis_spec_kwargs(
+        "seed", reference_climatology="testMESO",
+        mapping_text="element-versions=W1=Cp0.429;W2=Cp0.500")
+    assert kwargs["element_version"] == ["W1=Cp0.429", "W2=Cp0.500"]
