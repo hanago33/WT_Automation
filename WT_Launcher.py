@@ -5444,8 +5444,10 @@ class LauncherApp:
             row1, textvariable=self.wizard_workdir_var, bg=theme["card"],
             fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
         ).pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
-        row1b = tk.Frame(step1, bg=theme["card"])
-        row1b.pack(fill=tk.X, pady=(7, 0))
+        # 次级操作收拢行 (wizard_sub_actions_frame)
+        self.wizard_sub_actions_frame = tk.Frame(step1, bg=theme["card"])
+        self.wizard_sub_actions_frame.pack(fill=tk.X, pady=(7, 0))
+        row1b = self.wizard_sub_actions_frame
         self.btn_wizard_preview = tk.Button(
             row1b, text="🔎 项目参数预览（默认值可改）",
             command=self._wizard_open_project_preview,
@@ -5475,13 +5477,77 @@ class LauncherApp:
             bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w",
         ).pack(side=tk.LEFT, padx=(10, 0))
+
+        # 材料就绪体检卡 (wizard_mat_card: 6 格指标展示)
+        self.wizard_mat_card = tk.Frame(
+            step1, bg=theme["panel_soft"], padx=10, pady=6,
+            highlightthickness=1, highlightbackground=theme["border"],
+        )
+        self.wizard_mat_card.pack(fill=tk.X, pady=(8, 0))
+        for col_idx in range(3):
+            self.wizard_mat_card.columnconfigure(col_idx, weight=1)
+
+        self.wizard_mat_site_var = tk.StringVar(value="○ 站点工程: 未识别")
+        self.wizard_mat_terrain_var = tk.StringVar(value="○ 地形 DEM: 未识别")
+        self.wizard_mat_turbines_var = tk.StringVar(value="○ 机组排布: 未识别")
+        self.wizard_mat_masts_var = tk.StringVar(value="○ 测风塔: 未识别")
+        self.wizard_mat_domain_var = tk.StringVar(value="○ 中心半径: 待解析")
+        self.wizard_mat_coverage_var = tk.StringVar(value="○ 计算域覆盖: 在“项目参数预览”里查看")
+
+        # Row 0 of mat card: 站点工程, 地形 DEM, 机组排布
+        self.wizard_mat_site_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_site_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_site_label.grid(row=0, column=0, sticky="ew", padx=6, pady=3)
+        self.wizard_mat_terrain_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_terrain_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_terrain_label.grid(row=0, column=1, sticky="ew", padx=6, pady=3)
+        self.wizard_mat_turbines_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_turbines_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_turbines_label.grid(row=0, column=2, sticky="ew", padx=6, pady=3)
+
+        # Row 1 of mat card: 测风塔, 中心半径, 计算域覆盖
+        self.wizard_mat_masts_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_masts_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_masts_label.grid(row=1, column=0, sticky="ew", padx=6, pady=3)
+        self.wizard_mat_domain_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_domain_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_domain_label.grid(row=1, column=1, sticky="ew", padx=6, pady=3)
+        self.wizard_mat_coverage_label = tk.Label(
+            self.wizard_mat_card, textvariable=self.wizard_mat_coverage_var,
+            bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+        )
+        self.wizard_mat_coverage_label.grid(row=1, column=2, sticky="ew", padx=6, pady=3)
+
+        # 计算域覆盖不足强警示条 (条件显示)
+        self.wizard_mat_coverage_warn = tk.Label(
+            step1,
+            text="⚠ 计算域覆盖不足 100%：当前地形未完全覆盖计算域半径，生成工作簿时可能会提示补幅。",
+            bg=theme.get("warning_soft", "#fffbeb"),
+            fg=theme.get("warning_text", "#92400e"),
+            font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w", justify="left", padx=10, pady=4,
+            highlightthickness=1, highlightbackground=theme.get("warning", "#d97706"),
+        )
+        # 默认隐藏
+
         self.wizard_project_summary_var = tk.StringVar(value="尚未选择项目文件夹。")
-        tk.Label(
+        self.wizard_project_summary_label = tk.Label(
             step1, textvariable=self.wizard_project_summary_var, bg=theme["panel_soft"],
             fg=theme["text_secondary"], font=("Microsoft YaHei UI", 8),
             anchor="w", justify="left", padx=10, pady=6, wraplength=980,
             highlightthickness=1, highlightbackground=theme["border"],
-        ).pack(fill=tk.X, pady=(8, 0))
+        )
+        self.wizard_project_summary_label.pack(fill=tk.X, pady=(6, 0))
 
         # ── 2. 目标库 / 目标 vault ──
         self._wizard_step2_card, step2 = self._wizard_card(
@@ -5749,25 +5815,29 @@ class LauncherApp:
         except Exception as exc:  # noqa: BLE001 —— 卡片只是装饰，失败不挡向导
             self._append_log("计算状态卡未启用：{}".format(exc), tag="warning")
 
-        # 进度行：13 个环节，3 列。工作簿没有的页显示“未执行”，不谎报成功。
-        stage_wrap = tk.Frame(step3, bg=theme["panel_soft"],
-                              highlightthickness=1, highlightbackground=theme["border"])
-        stage_wrap.pack(fill=tk.X, pady=(8, 0))
+        # 进度行：14 环节纵向推进时间线容器 (wizard_timeline_frame)
+        self.wizard_timeline_frame = tk.Frame(
+            step3, bg=theme["panel_soft"],
+            highlightthickness=1, highlightbackground=theme["border"],
+            padx=12, pady=6,
+        )
+        self.wizard_timeline_frame.pack(fill=tk.X, pady=(8, 0))
+        stage_wrap = self.wizard_timeline_frame
         self._wizard_stage_widgets = {}
         for idx, (key, label) in enumerate(self.WIZARD_STAGES):
-            row, col = divmod(idx, 3)
-            cell = tk.Frame(stage_wrap, bg=theme["panel_soft"])
-            cell.grid(row=row, column=col, sticky="ew", padx=8, pady=3)
-            stage_wrap.columnconfigure(col, weight=1)
+            cell = tk.Frame(self.wizard_timeline_frame, bg=theme["panel_soft"])
+            cell.pack(fill=tk.X, pady=2)
             dot = tk.Label(cell, text="●", bg=theme["panel_soft"],
                            fg=theme["border_dark"], font=("Microsoft YaHei UI", 8))
             dot.pack(side=tk.LEFT)
-            tk.Label(cell, text=label, bg=theme["panel_soft"], fg=theme["text"],
-                     font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT, padx=(4, 0))
+            stage_title = "{}. {}".format(idx + 1, label)
+            tk.Label(cell, text=stage_title, bg=theme["panel_soft"], fg=theme["text"],
+                     font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT, padx=(6, 0))
             status = tk.Label(cell, text="等待", bg=theme["panel_soft"], fg=theme["muted"],
                               font=("Microsoft YaHei UI", 8))
             status.pack(side=tk.RIGHT)
-            self._wizard_stage_widgets[key] = {"dot": dot, "status": status}
+            self._wizard_stage_widgets[key] = {"dot": dot, "status": status, "cell": cell}
+        self.wizard_timeline_items = self._wizard_stage_widgets
 
         # 结果（成功后展开）
         self.wizard_result_var = tk.StringVar(value="")
@@ -5871,6 +5941,7 @@ class LauncherApp:
         try:
             self._wizard_update_prod_views()
             self._wizard_update_cta_state()
+            self._wizard_update_mat_card(getattr(self, "project_work_dir", ""))
         except Exception:
             pass
         self.root.after(120, self._wizard_refresh)
@@ -7826,6 +7897,7 @@ class LauncherApp:
             # 这里也不重复警告——那是他知情的决定）。
             self._project_layer_notice = ""
             self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
+            self._wizard_update_mat_card(work_dir)
             self._wizard_set_status("项目参数已保存，本次构建将使用这些值。", "info")
             dialog.destroy()
 
@@ -8602,6 +8674,7 @@ class LauncherApp:
         # 站点名自动值：用户没手改时跟随项目文件夹（清除/重选都走这里收敛）
         self._refresh_wizard_site_name()
         self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
+        self._wizard_update_mat_card(work_dir)
         has_project = bool(work_dir) and os.path.isdir(work_dir)
         for button in (getattr(self, "btn_wizard_preview", None),
                        getattr(self, "btn_wizard_reparse", None),
@@ -8653,6 +8726,67 @@ class LauncherApp:
         if notice:
             text += "\n⚠ " + notice
         return text
+
+    def _wizard_update_mat_card(self, work_dir):
+        """刷新步骤 1 材料就绪概览卡片 (wizard_mat_card) 与覆盖率告警条。"""
+        if not hasattr(self, "wizard_mat_card"):
+            return
+        if not work_dir or not os.path.isdir(work_dir):
+            if hasattr(self, "wizard_mat_site_var"):
+                self.wizard_mat_site_var.set("○ 站点工程: 未识别")
+                self.wizard_mat_terrain_var.set("○ 地形 DEM: 未识别")
+                self.wizard_mat_turbines_var.set("○ 机组排布: 未识别")
+                self.wizard_mat_masts_var.set("○ 测风塔: 未识别")
+                self.wizard_mat_domain_var.set("○ 中心半径: 待解析")
+                self.wizard_mat_coverage_var.set("○ 计算域覆盖: 未知")
+            if hasattr(self, "wizard_mat_coverage_warn"):
+                try:
+                    self.wizard_mat_coverage_warn.pack_forget()
+                except Exception:
+                    pass
+            return
+
+        summary = self._wizard_project_summary_or_none(work_dir)
+        if not summary:
+            if hasattr(self, "wizard_mat_site_var"):
+                self.wizard_mat_site_var.set("⚠ 站点工程: 解析失败/缺少输入")
+                self.wizard_mat_terrain_var.set("○ 地形 DEM: 未识别")
+                self.wizard_mat_turbines_var.set("○ 机组排布: 未识别")
+                self.wizard_mat_masts_var.set("○ 测风塔: 未识别")
+                self.wizard_mat_domain_var.set("○ 中心半径: 待解析")
+                self.wizard_mat_coverage_var.set("○ 计算域覆盖: 在“项目参数预览”里查看")
+            if hasattr(self, "wizard_mat_coverage_warn"):
+                try:
+                    self.wizard_mat_coverage_warn.pack_forget()
+                except Exception:
+                    pass
+            return
+
+        project = str(summary.get("project_name") or "").strip() or os.path.basename(work_dir.rstrip("\\/"))
+        site = self._wizard_default_site_name(work_dir)
+        x = str(summary.get("utm_x") or "?").strip()
+        y = str(summary.get("utm_y") or "?").strip()
+        r = str(summary.get("domain_radius_r") or "?").strip()
+        terrain_file = str(summary.get("terrain_file") or "").strip()
+        terrain = os.path.basename(terrain_file) or "未识别"
+        mast_count = len(summary.get("mast_ids") or [])
+        turbine_count = len(summary.get("turbines") or [])
+
+        has_terrain = bool(terrain_file) and terrain != "未识别"
+
+        if hasattr(self, "wizard_mat_site_var"):
+            self.wizard_mat_site_var.set("✓ 站点: {} ({})".format(site, project))
+            self.wizard_mat_terrain_var.set("✓ 地形: {}".format(terrain) if has_terrain else "○ 地形 DEM: 未识别")
+            self.wizard_mat_turbines_var.set("✓ 机组: {} 台".format(turbine_count) if turbine_count else "○ 机组排布: 0 台")
+            self.wizard_mat_masts_var.set("✓ 测风塔: {} 座".format(mast_count) if mast_count else "○ 测风塔: 0 座")
+            self.wizard_mat_domain_var.set("✓ 中心半径: X={} Y={} R={}".format(x, y, r))
+            self.wizard_mat_coverage_var.set("ℹ 计算域覆盖: 在“项目参数预览”里查看")
+
+        if hasattr(self, "wizard_mat_coverage_warn"):
+            try:
+                self.wizard_mat_coverage_warn.pack_forget()
+            except Exception:
+                pass
 
     def _wizard_db_text_changed(self, *_args):
         """库名一改，旧的“可用”结论立刻作废，避免把 A 库的绿字挂在 B 库上。"""

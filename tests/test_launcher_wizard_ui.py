@@ -3024,6 +3024,105 @@ class TestWizardP0Enhancements(unittest.TestCase):
         self.app._wizard_on_finish("全链构建", 0, success_report)
         self.assertFalse(self.app.wizard_fail_reason_card.winfo_manager())
 
+    def test_timeline_keys_match_wizard_stages_strictly(self):
+        # 验证时间线容器存在
+        self.assertIsInstance(self.app.wizard_timeline_frame, tk.Frame)
+        # 验证时间线注册的 stage keys 列表严格对齐 [s[0] for s in WT_Launcher.WIZARD_STAGES]
+        expected_keys = [s[0] for s in WT_Launcher.LauncherApp.WIZARD_STAGES]
+        self.assertEqual(list(self.app.wizard_timeline_items.keys()), expected_keys)
+        # 验证不存在 mast，且包含 weather 与 large-park
+        self.assertNotIn("mast", self.app.wizard_timeline_items)
+        self.assertIn("weather", self.app.wizard_timeline_items)
+        self.assertIn("large-park", self.app.wizard_timeline_items)
+        self.assertEqual(len(self.app.wizard_timeline_items), 14)
+        self.assertIs(self.app.wizard_timeline_items, self.app._wizard_stage_widgets)
+
+    def test_wizard_mat_card_and_sub_actions_structure(self):
+        # 验证次级操作行存在并包含三个按钮
+        self.assertIsInstance(self.app.wizard_sub_actions_frame, tk.Frame)
+        self.assertIn(self.app.btn_wizard_preview, self.app.wizard_sub_actions_frame.winfo_children())
+        self.assertIn(self.app.btn_wizard_reparse, self.app.wizard_sub_actions_frame.winfo_children())
+        self.assertIn(self.app.btn_wizard_clear, self.app.wizard_sub_actions_frame.winfo_children())
+
+        # 验证材料就绪卡片及 6 个指标存在
+        self.assertIsInstance(self.app.wizard_mat_card, tk.Frame)
+        self.assertIn("站点工程", self.app.wizard_mat_site_var.get())
+        self.assertIn("地形 DEM", self.app.wizard_mat_terrain_var.get())
+        self.assertIn("机组排布", self.app.wizard_mat_turbines_var.get())
+        self.assertIn("测风塔", self.app.wizard_mat_masts_var.get())
+        self.assertIn("中心半径", self.app.wizard_mat_domain_var.get())
+        self.assertIn("计算域覆盖", self.app.wizard_mat_coverage_var.get())
+
+        # 模拟有效项目解析并刷新卡片
+        mock_summary = {
+            "project_name": "TestWindProject",
+            "utm_x": "500000",
+            "utm_y": "4000000",
+            "domain_radius_r": "15000",
+            "terrain_file": "DEM_test.tif",
+            "mast_ids": ["M01", "M02"],
+            "turbines": [{"name": "WT01"}, {"name": "WT02"}, {"name": "WT03"}],
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(return_value=mock_summary)
+        self.app._wizard_update_mat_card(self.app.project_work_dir)
+        self.assertIn("TestWindProject", self.app.wizard_mat_site_var.get())
+        self.assertIn("DEM_test.tif", self.app.wizard_mat_terrain_var.get())
+        self.assertIn("3 台", self.app.wizard_mat_turbines_var.get())
+        self.assertIn("2 座", self.app.wizard_mat_masts_var.get())
+        self.assertIn("在“项目参数预览”里查看", self.app.wizard_mat_coverage_var.get())
+        self.assertFalse(self.app.wizard_mat_coverage_warn.winfo_manager())
+
+    def test_danger_confirm_dialog_input_validation(self):
+        from wt_wizard_dialogs import DangerConfirmDialog
+
+        def _descendants(widget):
+            res = []
+            for child in widget.winfo_children():
+                res.append(child)
+                res.extend(_descendants(child))
+            return res
+
+        # 1. 错误库名 -> 确认按钮 disabled，点击取消 -> False
+        dlg = DangerConfirmDialog(self.root, "MUPLocalDb")
+
+        def _simulate_wrong():
+            for child in self.root.winfo_children():
+                if isinstance(child, tk.Toplevel) and child.title() == "确认写入主库":
+                    widgets = _descendants(child)
+                    for w in widgets:
+                        if isinstance(w, tk.Entry):
+                            w.delete(0, tk.END)
+                            w.insert(0, "WrongName")
+                    for w in widgets:
+                        if isinstance(w, tk.Button) and "确认写入" in w.cget("text"):
+                            self.assertEqual(w.cget("state"), tk.DISABLED)
+                        if isinstance(w, tk.Button) and "取消" in w.cget("text"):
+                            w.invoke()
+                            return
+
+        self.root.after(40, _simulate_wrong)
+        self.assertFalse(dlg.show())
+
+        # 2. 正确输入 -> 激活并返回 True
+        dlg_ok = DangerConfirmDialog(self.root, "MUPLocalDb")
+
+        def _simulate_correct():
+            for child in self.root.winfo_children():
+                if isinstance(child, tk.Toplevel) and child.title() == "确认写入主库":
+                    widgets = _descendants(child)
+                    for w in widgets:
+                        if isinstance(w, tk.Entry):
+                            w.delete(0, tk.END)
+                            w.insert(0, "MUPLocalDb")
+                    for w in widgets:
+                        if isinstance(w, tk.Button) and "确认写入" in w.cget("text"):
+                            self.assertEqual(w.cget("state"), tk.NORMAL)
+                            w.invoke()
+                            return
+
+        self.root.after(40, _simulate_correct)
+        self.assertTrue(dlg_ok.show())
+
 
 if __name__ == "__main__":
     unittest.main()
