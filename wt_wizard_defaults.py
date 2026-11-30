@@ -101,6 +101,283 @@ def library_selection_label(params) -> str:
         "库 " + db_name if db_name else "目标库")
 
 
+# ---------------------------------------------------------------------------
+# 逐元素机型/版本（综合机型混排，P1-4）
+#
+# 写者契约（mup_synthesis_import._resolve_seed_element_types）：--element-type
+# 必须覆盖该综合的全部风机元素；--element-version 可选，未给的元素回退到
+# --wt-type-version；两者都只作用于首种子，克隆行继承首种子、不接受单独版本。
+# 这里只维护「显式覆盖」：未显式设置的元素由工作簿生成器用全局机型补齐；
+# 界面表格、计数与启动门禁共用同一份 mixed_type_plan，不允许各写一套判据。
+# ---------------------------------------------------------------------------
+MIXED_TYPE_MODE_KEY = "elementTypeMode"
+MIXED_TYPE_MODE_GLOBAL = "global"
+MIXED_TYPE_MODE_MIXED = "mixed"
+MIXED_TYPE_PARAM_TYPES = "elementTypes"
+MIXED_TYPE_PARAM_VERSIONS = "elementVersions"
+
+MIXED_STATUS_READY = "就绪"
+MIXED_STATUS_NO_TYPE = "未覆盖：无机型"
+MIXED_STATUS_VERSION_NOT_IN_TYPE = "版本不属于机型"
+MIXED_STATUS_VERSION_UNUSABLE = "版本不可用（缺曲线）"
+MIXED_STATUS_VERSION_NOT_IN_PROJECT = "项目 .wtg 无此版本"
+MIXED_STATUS_TYPE_NOT_FOUND = "机型不在项目 .wtg / 库内"
+MIXED_STATUS_TYPE_NOT_IN_LIBRARY = "机型不在目标库"
+MIXED_STATUS_VERSION_UNVERIFIED = "版本未校验（机型库未扫描）"
+MIXED_STATUS_TYPE_UNVERIFIED = "机型未校验（机型库未扫描）"
+MIXED_STATUS_GLOBAL_VERSION_NOT_IN_TYPE = "全局固定版本不属于机型"
+MIXED_STATUS_GLOBAL_VERSION_NOT_IN_PROJECT = "全局固定版本不在项目 .wtg"
+
+
+def mixed_mapping(value) -> dict:
+    """逐元素覆盖的两种落盘形态 → 有序 dict：JSON 对象或 "元素=值;..." 文本。
+
+    文本只在第一个 "=" 处切分（机型/版本名里可以再出现 "="）；空键/空值跳过
+    （写者会按非法选择器拒绝，界面不替它猜）；同一元素重复出现时后者生效，
+    与工作簿的 element-types 列同口径。
+    """
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            name = _text(key)
+            text = _text(item)
+            if name and text:
+                out[name] = text
+        return out
+    out = {}
+    for chunk in re.split(r"[;；\n]", _text(value)):
+        name, sep, text = chunk.partition("=")
+        name = name.strip()
+        text = text.strip()
+        if sep and name and text:
+            out[name] = text
+    return out
+
+
+def mixed_type_params(params):
+    """(mode, types_map, versions_map)。
+
+    有任一显式映射就按 mixed 处理（旧项目/手改 JSON 没写 elementTypeMode 时
+    不能因为缺开关就丢掉映射）；没有映射时只认显式 "mixed"，其余一律 global。
+    """
+    params = params if isinstance(params, dict) else {}
+    types_map = mixed_mapping(params.get(MIXED_TYPE_PARAM_TYPES))
+    versions_map = mixed_mapping(params.get(MIXED_TYPE_PARAM_VERSIONS))
+    mode = _text(params.get(MIXED_TYPE_MODE_KEY)).lower()
+    if mode == MIXED_TYPE_MODE_MIXED or types_map or versions_map:
+        mode = MIXED_TYPE_MODE_MIXED
+    else:
+        mode = MIXED_TYPE_MODE_GLOBAL
+    return mode, types_map, versions_map
+
+
+def project_type_versions(summary) -> dict:
+    """解析摘要里的项目机型索引 {机型: {版本}}（与工作簿 turbine 行同源口径）。
+
+    多 .wtg：turbine_curves 每份曲线的 model/version；没有任何 .wtg 曲线时回退
+    turbine_type/cp_version。名字或版本缺失的条目不入索引——未知保持未知，
+    门禁只对确实解析出的项目版本做硬校验。
+    """
+    summary = summary if isinstance(summary, dict) else {}
+    curves = [item for item in (summary.get("turbine_curves") or [])
+              if isinstance(item, dict) and _text(item.get("wtg"))]
+    index = {}
+    for item in curves:
+        model = _text(item.get("model"))
+        version = _text(item.get("version"))
+        if model and version:
+            index.setdefault(model, set()).add(version)
+    if not curves:
+        curve = _text(summary.get("turbine_curve"))
+        model = _text(summary.get("turbine_type"))
+        version = _text(summary.get("cp_version"))
+        if curve and model and version:
+            index[model] = {version}
+    return index
+
+
+def _mixed_row_status(type_name, explicit_version, global_version,
+                      library_mode, project_index, library_index):
+    """单行校验状态与是否冲突。未扫描的库只给「未校验」，不升级成冲突。"""
+    version = explicit_version or global_version
+    pinned = bool(version) and not explicit_version
+
+    def _version_conflict(explicit_text, pinned_text):
+        return (pinned_text if pinned else explicit_text), True
+
+    if library_mode:
+        if library_index is None:
+            return (MIXED_STATUS_VERSION_UNVERIFIED if version
+                    else MIXED_STATUS_TYPE_UNVERIFIED), False
+        info = library_index.get(type_name)
+        if info is None:
+            return MIXED_STATUS_TYPE_NOT_IN_LIBRARY, True
+        if version:
+            if version not in info.get("versions", ()):
+                return _version_conflict(MIXED_STATUS_VERSION_NOT_IN_TYPE,
+                                         MIXED_STATUS_GLOBAL_VERSION_NOT_IN_TYPE)
+            if version not in info.get("usable", ()):
+                return MIXED_STATUS_VERSION_UNUSABLE, True
+        return MIXED_STATUS_READY, False
+    if type_name in project_index:
+        if version and version not in project_index[type_name]:
+            return _version_conflict(MIXED_STATUS_VERSION_NOT_IN_PROJECT,
+                                     MIXED_STATUS_GLOBAL_VERSION_NOT_IN_PROJECT)
+        return MIXED_STATUS_READY, False
+    if library_index is not None:
+        info = library_index.get(type_name)
+        if info is None:
+            return MIXED_STATUS_TYPE_NOT_FOUND, True
+        if version:
+            if version not in info.get("versions", ()):
+                return _version_conflict(MIXED_STATUS_VERSION_NOT_IN_TYPE,
+                                         MIXED_STATUS_GLOBAL_VERSION_NOT_IN_TYPE)
+            if version not in info.get("usable", ()):
+                return MIXED_STATUS_VERSION_UNUSABLE, True
+        return MIXED_STATUS_READY, False
+    if version:
+        return MIXED_STATUS_VERSION_UNVERIFIED, False
+    return MIXED_STATUS_TYPE_UNVERIFIED, False
+
+
+def mixed_type_plan(elements, params, project_index=None, library_index=None,
+                    global_type=None, global_version=None,
+                    library_mode=None) -> dict:
+    """逐元素混排的完整判定（界面表格、状态栏与启动门禁共用）。
+
+    `library_index` 为 None 表示目标库还没扫描（只按项目 .wtg 校验）；传 dict
+    表示已扫描，机型/版本按目标库硬校验。未知一律停在「未校验」，不升级为冲突
+    ——写者仍会 fail-closed，界面不越权替写者裁决。
+    """
+    params = params if isinstance(params, dict) else {}
+    mode, types_map, versions_map = mixed_type_params(params)
+    names = []
+    for name in elements or []:
+        text = _text(name)
+        if text and text not in names:
+            names.append(text)
+    if global_type is None:
+        global_type = _text(params.get("turbineType"))
+    if global_version is None:
+        global_version = _text(params.get("synthesisWtTypeVersion"))
+    if library_mode is None:
+        library_mode = (
+            _text(params.get("turbineSource")).lower() == TURBINE_SOURCE_LIBRARY)
+    project_index = project_index if isinstance(project_index, dict) else {}
+    if library_index is not None and not isinstance(library_index, dict):
+        library_index = None
+    stale = sorted((set(types_map) | set(versions_map)) - set(names))
+    rows = []
+    type_set = set()
+    snapshots = set()
+    covered = 0
+    uncovered = 0
+    conflicts = 0
+    for name in names:
+        explicit_type = types_map.get(name, "")
+        explicit_version = versions_map.get(name, "")
+        eff_type = explicit_type or global_type
+        eff_version = explicit_version or global_version
+        if mode == MIXED_TYPE_MODE_GLOBAL:
+            source = "统一机型"
+            status = MIXED_STATUS_READY if eff_type else "统一机型（未填机型）"
+            problem = False
+            row_uncovered = not bool(eff_type)
+        elif not eff_type:
+            source = ("显式版本（机型继承全局）" if explicit_version
+                      else "继承全局")
+            status = MIXED_STATUS_NO_TYPE
+            problem = True
+            row_uncovered = True
+        else:
+            if explicit_type and explicit_version:
+                source = "显式机型+版本"
+            elif explicit_type:
+                source = "显式机型"
+            elif explicit_version:
+                source = "显式版本（机型继承全局）"
+            else:
+                source = "继承全局"
+            status, problem = _mixed_row_status(
+                eff_type, explicit_version, global_version, library_mode,
+                project_index, library_index)
+            row_uncovered = False
+        if eff_type:
+            covered += 1
+            type_set.add(eff_type)
+            snapshots.add((eff_type, eff_version))
+        if row_uncovered:
+            uncovered += 1
+        elif problem:
+            conflicts += 1
+        rows.append({
+            "element": name,
+            "type": eff_type,
+            "version": eff_version,
+            "explicit_type": explicit_type,
+            "explicit_version": explicit_version,
+            "source": source,
+            "status": status,
+            "problem": problem,
+            "uncovered": row_uncovered,
+        })
+    conflicts += len(stale)
+    return {
+        "mode": mode,
+        "rows": rows,
+        "stale": stale,
+        "type_count": len(type_set),
+        "snapshot_count": len(snapshots),
+        "covered": covered,
+        "total": len(names),
+        "uncovered": uncovered,
+        "conflicts": conflicts,
+        "problems": uncovered + conflicts,
+    }
+
+
+def mixed_type_gate_issues(params, summary) -> list:
+    """全链启动前的硬门禁：逐元素映射必须无未覆盖/无冲突才放行。
+
+    只拦「离线可判定」的问题：旧项目遗留元素键、未覆盖风机元素、项目 .wtg
+    已解析出的版本不属于所选机型。机型名不在项目解析结果里（例如换成库内机型）
+    留作「未校验」——写者仍会按目标库 fail-closed。
+    """
+    mode, _types_map, _versions_map = mixed_type_params(params)
+    if mode != MIXED_TYPE_MODE_MIXED:
+        return []
+    summary = summary if isinstance(summary, dict) else {}
+    elements = []
+    for item in summary.get("turbines") or []:
+        name = _text((item or {}).get("name")) if isinstance(item, dict) else _text(item)
+        if name and name not in elements:
+            elements.append(name)
+    plan = mixed_type_plan(elements, params,
+                           project_index=project_type_versions(summary),
+                           library_index=None)
+    issues = []
+    if plan["stale"]:
+        shown = "、".join(plan["stale"][:10])
+        issues.append(
+            "逐元素机型/版本含本项目不存在的元素（可能来自切换前的旧项目）：{}"
+            "{}".format(shown, "…" if len(plan["stale"]) > 10 else ""))
+    uncovered = [row["element"] for row in plan["rows"] if row["uncovered"]]
+    if uncovered:
+        shown = "、".join(uncovered[:10])
+        issues.append(
+            "逐元素混排未覆盖 {} 个风机元素（需逐元素补机型，或在第 1 步「全局机型」"
+            "填一个默认机型）：{}{}".format(
+                len(uncovered), shown, "…" if len(uncovered) > 10 else ""))
+    conflicts = [row for row in plan["rows"]
+                 if row["problem"] and not row["uncovered"]]
+    if conflicts:
+        detail = "；".join("{}（{}）".format(row["status"], row["element"])
+                          for row in conflicts[:10])
+        issues.append("逐元素机型/版本有 {} 个冲突：{}{}".format(
+            len(conflicts), detail, "…" if len(conflicts) > 10 else ""))
+    return issues
+
+
 def generate_sector_directions(step) -> list[int]:
     """按步长生成整数度风向列表（MUP 口径，floor 到整数）。
 

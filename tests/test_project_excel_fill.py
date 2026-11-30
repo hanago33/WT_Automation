@@ -1197,6 +1197,63 @@ class TestSynthesisWtTypeVersionOverride(unittest.TestCase):
         self.assertEqual(rows["synthesis"][0]["wt-type-version"], "Cp0.429")
 
 
+class TestMixedElementTypeOverrides(unittest.TestCase):
+    """P1-4：预览页签「混排机型/版本」→ synthesis 逐元素列。
+
+    写者要求 element-types 覆盖**全部**风机元素且与 wind-turbine-type 互斥；
+    element-versions 只列显式指定项，其余元素继承 wt-type-version。
+    """
+
+    def test_partial_type_override_inherits_global_for_rest(self):
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"element_types": {"JWD1": "WT7000X"},
+             "element_versions": {"JWD1": "版本甲"}})
+        self.assertEqual(errors, [])
+        seed, clone4, clone10, mapping = rows["synthesis"]
+        self.assertEqual(seed["element-types"],
+                         "JWD1=WT7000X;JWD2=WT6250D220_A.4")
+        self.assertEqual(seed["element-versions"], "JWD1=版本甲")
+        self.assertIsNone(seed["wind-turbine-type"])
+        # 第二个首种子（Mapping）同样带逐元素设置；克隆行只认克隆源。
+        self.assertEqual(mapping["element-types"], seed["element-types"])
+        self.assertEqual(mapping["element-versions"], seed["element-versions"])
+        for row in (clone4, clone10):
+            self.assertNotIn("element-types", row)
+            self.assertNotIn("element-versions", row)
+        self.assertTrue(any("逐元素混排" in text for text in warnings), warnings)
+
+    def test_full_explicit_types_stay_explicit(self):
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"element_types": {"JWD1": "T1", "JWD2": "T2"},
+             "element_versions": {"JWD2": "v2b"}})
+        self.assertEqual(errors, [])
+        seed = rows["synthesis"][0]
+        self.assertEqual(seed["element-types"], "JWD1=T1;JWD2=T2")
+        self.assertEqual(seed["element-versions"], "JWD2=v2b")
+        self.assertIsNone(seed["wind-turbine-type"])
+        self.assertTrue(any("2 种机型" in text for text in warnings), warnings)
+
+    def test_unknown_element_key_is_an_error(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"element_types": {"JWD1": "T1", "OLD9": "T1"}})
+        self.assertTrue(any("不存在的元素" in text and "OLD9" in text
+                            for text in errors), errors)
+        seed = rows["synthesis"][0]
+        # 不拼半个列表给写者；errors 已置位，build_workbook 整次拒绝生成。
+        self.assertNotIn("element-types", seed)
+        self.assertNotIn("wind-turbine-type", seed)
+
+    def test_partial_types_without_global_type_is_an_error(self):
+        summary = _summary(turbine_type="", cp_version="")
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            summary, SYNTH_POINTS, {"element_types": {"JWD1": "T1"}})
+        self.assertTrue(any("逐元素机型未覆盖" in text and "JWD2" in text
+                            for text in errors), errors)
+
+
 class TestCfdDetailOverrides(unittest.TestCase):
     """CFD 业务细节：风向 / 热稳定度 / 建模区域参数。"""
 

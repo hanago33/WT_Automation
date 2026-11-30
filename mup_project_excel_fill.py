@@ -31,6 +31,7 @@ import mup_excel_build as eb
 import mup_terrain_import as terrain_io
 import mup_text_decode as mtd
 import wt_project_workdir_parser as wp
+import wt_wizard_defaults as wwd
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = ROOT / "samples" / "e2e_fullchain_sample.xlsx"
@@ -1541,6 +1542,41 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                       and _text(p.get("name"))]
     drawing_type = _text(overrides.get("synthesis_drawing_type")) or turbine_type
 
+    # 逐元素机型/版本（P1-4）：element_types/element_versions 是 {元素: 值} ，
+    # 只含显式覆盖；未显式设置的元素继承全局机型（写者要求 element-types 覆盖
+    # 全部风机元素，所以这里必须展开成完整的 name=type 列表）。版本只列显式项，
+    # 其余元素由 --wt-type-version 兜底。未知元素/无机型可继承是硬错误：宁可不
+    # 生成工作簿，也不能让字符串拼接出一个写者看不懂的元素名。
+    element_types_override = wwd.mixed_mapping(overrides.get("element_types"))
+    element_versions_override = wwd.mixed_mapping(overrides.get("element_versions"))
+    point_names = [_text(p.get("name")) for p in turbine_points]
+    has_element_override = bool(element_types_override or element_versions_override)
+    unknown_elements = sorted(
+        (set(element_types_override) | set(element_versions_override))
+        - set(point_names))
+    if unknown_elements:
+        errors.append(
+            "逐元素机型/版本含本项目不存在的元素（{} 个）：{}".format(
+                len(unknown_elements),
+                "、".join(unknown_elements[:10])
+                + ("…" if len(unknown_elements) > 10 else "")))
+    missing_types = [name for name in point_names
+                     if not (element_types_override.get(name) or turbine_type)]
+    if has_element_override and missing_types:
+        errors.append(
+            "逐元素机型未覆盖 {} 个风机元素，且没有可继承的全局机型：{}".format(
+                len(missing_types),
+                "、".join(missing_types[:10])
+                + ("…" if len(missing_types) > 10 else "")))
+    element_type_pairs = []
+    if not unknown_elements and not (has_element_override and missing_types):
+        element_type_pairs = [
+            "{}={}".format(name, element_types_override.get(name) or turbine_type)
+            for name in point_names]
+    element_version_pairs = [
+        "{}={}".format(name, element_versions_override[name])
+        for name in point_names if name in element_versions_override]
+
     def _apply_common(row: dict) -> None:
         """所有综合行共用的可修改项（seed/clone 写者都接受）。"""
         parallel_core = _text(overrides.get("synthesis_parallel_core"))
@@ -1698,13 +1734,32 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if wt_type_version:
             row["wt-type-version"] = wt_type_version
         if turbines_in_config:
-            row["element-types"] = ";".join(
-                "{}={}".format(_text(p.get("name")), turbine_type)
-                for p in turbines_in_config)
-            # 模板默认机型名（示例机型）必须清掉：不清就会与 element-types 同时出现。
-            row["wind-turbine-type"] = None
-            warnings.append("synthesis.wind-turbine-type 留空：写者与 element-types 互斥，"
-                            "机型已按元素写入 element-types")
+            config_names = {_text(p.get("name")) for p in turbines_in_config}
+            # 写者要求 element-types/versions 恰好覆盖「本配置」的元素：全局映射按配置过滤。
+            config_type_pairs = [pair for pair in element_type_pairs
+                                 if pair.split("=", 1)[0] in config_names]
+            config_version_pairs = [pair for pair in element_version_pairs
+                                    if pair.split("=", 1)[0] in config_names]
+            if config_type_pairs:
+                row["element-types"] = ";".join(config_type_pairs)
+                # 模板默认机型名（示例机型）必须清掉：不清就会与 element-types 同时出现。
+                row["wind-turbine-type"] = None
+                if element_types_override:
+                    distinct = sorted({pair.split("=", 1)[1]
+                                       for pair in config_type_pairs})
+                    warnings.append(
+                        "synthesis.element-types 已按元素写入 {} 种机型（逐元素混排）；"
+                        "wind-turbine-type 留空".format(len(distinct)))
+                else:
+                    warnings.append(
+                        "synthesis.wind-turbine-type 留空：写者与 element-types 互斥，"
+                        "机型已按元素写入 element-types")
+            if config_version_pairs:
+                row["element-versions"] = ";".join(config_version_pairs)
+                warnings.append(
+                    "synthesis.element-versions 显式指定 {} 个元素；其余元素继承 "
+                    "wt-type-version（留空则自动取 TOP1 曲线）".format(
+                        len(config_version_pairs)))
         else:
             row["wind-turbine-type"] = turbine_type or None
         if masts_in_config:

@@ -35,6 +35,13 @@ class DangerConfirmDialog:
         theme = self.theme
         win.configure(bg=theme["surface"])
 
+        # P1-3：minsize/文字折行长度都按 DPI 系数缩放；窗口高度按实际内容
+        # 需求自适应，避免高缩放（200%）长文本把底部按钮挤出可视区。
+        wrap_width = wt_dpi.scale(440)
+        danger_bg = theme["danger"]
+        disabled_bg = theme.get("secondary", "#f1f5f9")
+        disabled_fg = theme.get("muted", "#94a3b8")
+
         # 头部危险警示栏
         header_frame = tk.Frame(win, bg=theme["danger"], padx=16, pady=12)
         header_frame.pack(fill=tk.X)
@@ -75,7 +82,7 @@ class DangerConfirmDialog:
                 font=("Microsoft YaHei UI", 9),
                 bg=theme["surface"],
                 fg=theme["text"],
-                wraplength=440,
+                wraplength=wrap_width,
                 justify=tk.LEFT,
             ).pack(anchor="w", pady=(0, 8))
 
@@ -87,7 +94,7 @@ class DangerConfirmDialog:
                 font=("Microsoft YaHei UI", 9),
                 bg=theme["surface"],
                 fg=theme["muted"],
-                wraplength=440,
+                wraplength=wrap_width,
                 justify=tk.LEFT,
             ).pack(anchor="w", pady=(0, 10))
 
@@ -120,13 +127,14 @@ class DangerConfirmDialog:
             btn_frame,
             text="确认写入",
             state=tk.DISABLED,
-            bg=theme["danger"],
-            fg="#ffffff",
+            # P2-1：禁用态用弱化底色，不能再显示"危险红"，否则看起来像可点按钮。
+            bg=disabled_bg,
+            fg=disabled_fg,
             activebackground=theme.get("danger_hover", "#b91c1c"),
             relief=tk.FLAT,
             padx=14,
             pady=5,
-            cursor="hand2",
+            cursor="arrow",
             font=("Microsoft YaHei UI", 9, "bold"),
         )
         btn_confirm.pack(side=tk.RIGHT, padx=(8, 0))
@@ -149,11 +157,14 @@ class DangerConfirmDialog:
             typed = entry_var.get().strip().lower()
             expected = self.db_name.strip().lower()
             if typed and typed == expected:
-                btn_confirm.config(state=tk.NORMAL)
+                btn_confirm.config(state=tk.NORMAL, bg=danger_bg, fg="#ffffff",
+                                   cursor="hand2")
             else:
-                btn_confirm.config(state=tk.DISABLED)
+                btn_confirm.config(state=tk.DISABLED, bg=disabled_bg, fg=disabled_fg,
+                                   cursor="arrow")
 
         entry_var.trace_add("write", _on_text_change)
+        _on_text_change()
 
         def _do_confirm():
             self.result = True
@@ -179,8 +190,19 @@ class DangerConfirmDialog:
         btn_cancel.focus_set()
 
         try:
-            wt_dpi.geometry(win, 480, 360)
+            base_w = wt_dpi.scale(480)
+            base_h = wt_dpi.scale(360)
+            win.minsize(wt_dpi.scale(420), wt_dpi.scale(320))
+            # 尺寸已是真实像素（scale 过），用 raw_geometry 绕过全局 geometry
+            # 补丁，避免二次缩放。
+            wt_dpi.raw_geometry(win, "%dx%d" % (base_w, base_h))
             win.update_idletasks()
+            # 长文本/高缩放下按内容需求扩窗，保证底部按钮始终可见。
+            req_w = max(base_w, win.winfo_reqwidth())
+            req_h = max(base_h, win.winfo_reqheight())
+            if req_w != win.winfo_width() or req_h != win.winfo_height():
+                wt_dpi.raw_geometry(win, "%dx%d" % (req_w, req_h))
+                win.update_idletasks()
             pw = self.parent.winfo_width()
             ph = self.parent.winfo_height()
             px = self.parent.winfo_rootx()
