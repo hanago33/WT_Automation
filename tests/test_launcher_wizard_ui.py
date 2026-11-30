@@ -1703,7 +1703,8 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(stability.get(), "近稳定（4）")
         self.assertIn("近稳定（4）", tuple(stability.cget("values")))
         self.assertEqual(field_widget("极风类型").get(), "阵风（3 秒）")
-        self.assertEqual(field_widget("标准版式").get(), "单张首种子")
+        self.assertEqual(field_widget("标准版式").get(),
+                         "单张综合（旧兼容，无元素配置）")
 
         speed = field_widget("50 年回归风速（m/s）")
         self.assertIsInstance(speed, tk.Entry)

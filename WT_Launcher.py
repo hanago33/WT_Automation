@@ -7748,7 +7748,7 @@ class LauncherApp:
                 if directions else "按参考塔实测/默认 16 风向"
             layout = "3 Nomapping + 1 Mapping" \
                 if str(advanced.get("synthesisLayoutStandard") or "true").lower() \
-                not in ("false", "0", "no", "否") else "单张首种子"
+                not in ("false", "0", "no", "否") else "单张综合（旧兼容）"
             extreme_ref = str(advanced.get("synthesisExtremeWindReference") or "").strip()
             # 保存的参照塔可能来自旧项目（文件夹换名/沿用旧 params）：摘要里直接标失效，
             # 别让它看起来像本项目的有效选择（内网 2026-11-30 W2512960）。
@@ -8166,7 +8166,7 @@ class LauncherApp:
         ])
         LAYOUT_CHOICES = _labels("synthesisLayoutStandard", [
             ("true", "标准：3×Nomapping + 1×Mapping"),
-            ("false", "单张首种子"),
+            ("false", "单张综合（旧兼容，无元素配置）"),
         ])
         COMPUTE_CHOICES = {}
         for _key, _prefix in (
@@ -8351,7 +8351,9 @@ class LauncherApp:
         syn_tab = _tab("综合设置")
         _field(syn_tab, "synthesisLayoutStandard", "标准版式", "combo",
                "标准：3×Nomapping + 1×Mapping",
-               "标准版式=3 张 Nomapping（m=1/4/10）+1 张 Mapping；单张首种子=只建一张",
+               "标准版式一次建 3 张 Nomapping（m=1/4/10；首张即首种子，另两张按顺序"
+               "克隆它）+1 张 Mapping——不需要先单独建首种子；单张综合=只建 1 条"
+               "（旧兼容，不建元素配置，第 9 步会跳过）",
                LAYOUT_CHOICES, readonly=True)
         _field(syn_tab, "synthesisNomappingConfig", "Nomapping 配置名", "entry",
                "Nomapping", "元素配置名（由 config sheet 创建；只含点元素）")
@@ -16601,7 +16603,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 layout_off = str(params.get("synthesis_layout_standard") or "").lower() \
                     in ("false", "0", "no", "否")
                 log("[WARN] 本次工作簿没有 config 行：第 9 步元素配置将跳过。原因：{}".format(
-                    "「详细设置 → 综合设置 → 标准版式」被设为单张首种子" if layout_off
+                    "「详细设置 → 综合设置 → 标准版式」被设为单张综合（旧兼容，"
+                    "不建元素配置）" if layout_off
                     else "生成器未产出 config 行（旧模板/旧工作簿）"),
                     "warning")
             if params.get("skip_synthesis"):
