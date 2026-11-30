@@ -5708,19 +5708,21 @@ class LauncherApp:
             font=("Microsoft YaHei UI", 9),
         )
         self.wizard_db_combo.pack(side=tk.LEFT, padx=(4, 6))
-        tk.Button(
+        self.btn_wizard_check_db = tk.Button(
             row2, text="检查", command=self._wizard_check_db,
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=4,
             cursor="hand2", font=("Microsoft YaHei UI", 9),
             activebackground=theme["secondary_active"],
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        tk.Button(
+        )
+        self.btn_wizard_check_db.pack(side=tk.LEFT, padx=(0, 4))
+        self.btn_wizard_refresh_db = tk.Button(
             row2, text="刷新列表",
             command=lambda: self._wizard_refresh_db_list_async(force=True),
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=10, pady=4,
             cursor="hand2", font=("Microsoft YaHei UI", 8),
             activebackground=theme["secondary_active"],
-        ).pack(side=tk.LEFT)
+        )
+        self.btn_wizard_refresh_db.pack(side=tk.LEFT)
         self.wizard_db_hint_var = tk.StringVar(value="候选加载中…")
         tk.Label(
             step2, textvariable=self.wizard_db_hint_var, bg=theme["card"],
@@ -5741,13 +5743,14 @@ class LauncherApp:
             font=("Microsoft YaHei UI", 9),
         )
         self.wizard_vault_combo.pack(side=tk.LEFT, padx=(4, 6))
-        tk.Button(
+        self.btn_wizard_pick_vault = tk.Button(
             row2b, text="浏览…",
             command=lambda: self._wizard_pick_dir(self.wizard_vault_var),
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=10, pady=4,
             cursor="hand2", font=("Microsoft YaHei UI", 8),
             activebackground=theme["secondary_active"],
-        ).pack(side=tk.LEFT)
+        )
+        self.btn_wizard_pick_vault.pack(side=tk.LEFT)
         self.wizard_vault_hint_var = tk.StringVar(value="")
         tk.Label(
             step2, textvariable=self.wizard_vault_hint_var, bg=theme["card"],
@@ -5755,13 +5758,14 @@ class LauncherApp:
             justify="left", wraplength=980,
         ).pack(fill=tk.X, pady=(4, 0))
         self.wizard_prod_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
+        self.wizard_prod_check = tk.Checkbutton(
             step2, text="允许写入主库（危险：本会话首次须输入库名确认，同库不再重复）",
             variable=self.wizard_prod_var, command=self._wizard_db_text_changed,
             bg=theme["card"], fg=theme["danger"], selectcolor=theme["card"],
             activebackground=theme["card"], activeforeground=theme["danger"],
             font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
-        ).pack(anchor="w", pady=(7, 0))
+        )
+        self.wizard_prod_check.pack(anchor="w", pady=(7, 0))
 
         # 生产主库高危受控提示盒（A4：_wizard_db_is_prod 为真时显示，无论是否勾选）
         self.wizard_prod_warning_box = tk.Frame(
@@ -5922,6 +5926,14 @@ class LauncherApp:
             activebackground=theme["success_hover"],
         )
         self.btn_wizard_start.pack(side=tk.LEFT)
+        # P0-3：运行期唯一出口。准备/进链两阶段语义见 _wizard_stop_clicked。
+        self.btn_wizard_stop = tk.Button(
+            cta_row, text="⏹ 停止构建", command=self._wizard_stop_clicked,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=14, pady=5,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"], state=tk.DISABLED,
+        )
+        self.btn_wizard_stop.pack(side=tk.LEFT, padx=(10, 0))
         tk.Button(
             cta_row, text="打开输出目录", command=self._wizard_open_out_dir,
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=5,
@@ -9706,6 +9718,8 @@ class LauncherApp:
                 "已有一条全链构建在运行（入口可能是「全链构建」或「专家模式 → 高级参数」），"
                 "请等它结束再开始。")
             return
+        # P0-3：每次运行都新建取消 Event——上一轮已置位的 Event 绝不能误取消本轮。
+        self._wizard_cancel_event = threading.Event()
         # SQL 检查放到后台：实例停着时一次检查可能等几十秒，不能冻住窗口
         self._wizard_preparing = True
         self._wizard_set_busy(True)
@@ -9729,6 +9743,14 @@ class LauncherApp:
     def _wizard_after_health(self, db, health, allow_prod=False):
         """后台库检查回到主线程后的分流：拒绝 / 建库后起链 / 直接起链。"""
         self._wizard_preparing = False
+        # P0-3：准备阶段被停止——不建库、不起链、不弹任何框。
+        if self._wizard_cancel_requested():
+            self._wizard_set_progress_indeterminate(False)
+            self._wizard_set_busy(False)
+            self._wizard_set_status("已停止：未开始建库/构建。", "muted")
+            self._append_log(
+                "[STOP] 已在库检查后停止：未开始建库/构建。", tag="warning")
+            return
         self._wizard_set_progress_indeterminate(False)
         self._wizard_apply_db_health(health)
         state = health.get("state")
@@ -9780,7 +9802,9 @@ class LauncherApp:
         self._wizard_set_progress_indeterminate(True)
 
         def _worker():
-            ok, message = self._copy_db_build(db)
+            event = getattr(self, "_wizard_cancel_event", None)
+            ok, message = self._copy_db_build(
+                db, cancel_check=(event.is_set if event is not None else None))
             try:
                 self.root.after(0, lambda: self._wizard_after_create(db, ok, message))
             except Exception:  # noqa: BLE001 —— 主窗口已关闭
@@ -9791,6 +9815,15 @@ class LauncherApp:
     def _wizard_after_create(self, db, ok, message):
         self._wizard_preparing = False
         self._wizard_set_progress_indeterminate(False)
+        # P0-3：建库期间被停止——ok 的失败文案（可能是「已取消」）不弹错误框，
+        # 也不起链。副本库可能已建好（RESTORE 不可打断），如实说明。
+        if self._wizard_cancel_requested():
+            self._wizard_set_busy(False)
+            self._wizard_set_status(
+                "已停止：副本库创建已跳过/可能已完成（未开始构建）。", "muted")
+            self._append_log(
+                "[STOP] 已在副本库创建后停止：未开始构建。", tag="warning")
+            return
         if not ok:
             self._wizard_set_busy(False)
             self._wizard_set_status("创建副本库失败：{}".format(message), "danger")
@@ -9980,10 +10013,14 @@ class LauncherApp:
             if grant_note:
                 launch_status += "\n" + grant_note
         self._wizard_set_status(launch_status, "info")
+        # P0-3：进链前重建取消 Event（覆盖准备阶段可能已置位的同一对象），
+        # 保证本轮链的 cancel_check 从「未取消」开始。
+        self._wizard_cancel_event = threading.Event()
         started = self._excel_chain_start(
             "全链构建", params,
             on_log=self._wizard_on_log,
             on_finish=self._wizard_on_finish,
+            cancel_check=self._wizard_cancel_event.is_set,
         )
         if started is False:
             self._wizard_set_busy(False)
@@ -10000,11 +10037,101 @@ class LauncherApp:
             )
         except Exception:
             pass
+        # P0-3：运行期锁定/解锁停止按钮与步骤 1/2 的入口控件。
+        try:
+            self.btn_wizard_stop.config(
+                state=tk.NORMAL if busy else tk.DISABLED,
+                text="⏹ 停止构建",
+            )
+        except Exception:
+            pass
+        try:
+            self._wizard_set_run_lock(bool(busy))
+        except Exception:
+            pass
         if not busy:
             try:
                 self._wizard_update_cta_state()
             except Exception:
                 pass
+
+    def _wizard_set_run_lock(self, locked):
+        """运行期锁：禁用/恢复步骤 1/2 会改变本次运行目标的入口控件。
+
+        只改 state，不动布局与命令。ttk.Combobox 用 state=disabled/normal；
+        tk 控件用 tk.DISABLED/tk.NORMAL。任何控件缺失都跳过（面板可能未构建）。
+        """
+        combos = ("wizard_db_combo", "wizard_vault_combo")
+        buttons = ("btn_wizard_profile", "btn_wizard_preview", "btn_wizard_reparse",
+                   "btn_wizard_clear", "btn_wizard_check_db", "btn_wizard_refresh_db",
+                   "btn_wizard_pick_vault")
+        for name in combos:
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            try:
+                widget.config(state="disabled" if locked else "normal")
+            except Exception:
+                pass
+        for name in buttons:
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            try:
+                widget.config(state=tk.DISABLED if locked else tk.NORMAL)
+            except Exception:
+                pass
+        widget = getattr(self, "wizard_prod_check", None)
+        if widget is not None:
+            try:
+                widget.config(state=tk.DISABLED if locked else tk.NORMAL)
+            except Exception:
+                pass
+
+    def _wizard_cancel_requested(self):
+        """本次向导运行是否已请求停止（Event 由 _wizard_start 每次新建）。"""
+        event = getattr(self, "_wizard_cancel_event", None)
+        return bool(event is not None and event.is_set())
+
+    def _wizard_stop_clicked(self):
+        """停止按钮：准备阶段立即停（无确认），进链后先确认、在下个步边界停。"""
+        if not getattr(self, "_wizard_running", False) and \
+                not getattr(self, "_wizard_preparing", False):
+            return
+        event = getattr(self, "_wizard_cancel_event", None)
+        if event is None:
+            event = threading.Event()
+            self._wizard_cancel_event = event
+        if getattr(self, "_wizard_preparing", False) and \
+                not getattr(self, "_excel_chain_running", False):
+            # 准备阶段：库检查/建库。BACKUP/RESTORE 是单条同步 SQL，不可打断——
+            # 取消在语句结束后生效，UI 必须如实说明，不宣称已终止线程。
+            event.set()
+            self._wizard_set_status(
+                "正在停止…（当前建库语句完成后停止）", "warning")
+            try:
+                self.btn_wizard_stop.config(state=tk.DISABLED, text="正在停止…")
+            except Exception:
+                pass
+            self._append_log(
+                "[STOP] 已请求停止：准备阶段（当前建库语句完成后停止）", tag="warning")
+            return
+        if getattr(self, "_excel_chain_running", False):
+            text = (
+                "当前步骤会跑完，然后在下一步开始前停止；未派发计算作业时，已写入的"
+                "库行/文件会按既有回滚计划自动撤销；只要已派发计算作业，链级自动回滚"
+                "不会执行，作业可能仍在集群运行（结果可能无法写回）。\n\n确定停止吗？")
+            if not self._datalayer_dlg("askyesno", "停止全链构建", text):
+                return
+            event.set()
+            self._wizard_set_status(
+                "正在停止…（当前步骤跑完后在下一步边界停止）", "warning")
+            try:
+                self.btn_wizard_stop.config(state=tk.DISABLED, text="正在停止…")
+            except Exception:
+                pass
+            self._append_log(
+                "[STOP] 已请求停止：当前步骤跑完后在下一步边界停止", tag="warning")
 
     def _wizard_set_status(self, text, tone="muted"):
         colors = {
@@ -10185,6 +10312,8 @@ class LauncherApp:
     def _wizard_on_finish(self, label, code, manifest):
         self._wizard_running = False
         self._wizard_preparing = False
+        # P0-3：本次运行结束，取消 Event 作废（下次 _wizard_start 会新建）。
+        self._wizard_cancel_event = None
         self._wizard_set_busy(False)
         self._wizard_set_progress_indeterminate(False)
         report = getattr(self, "_excel_chain_last_report", None) or (manifest if isinstance(manifest, dict) else {})
@@ -10274,6 +10403,60 @@ class LauncherApp:
             self._wizard_update_compute_card(final=True)
         except Exception:  # noqa: BLE001 —— 展示面不卡收尾
             pass
+        # P0-3：用户停止不是失败——必须走本分支，不能被下方的失败卡/错误弹窗截住。
+        if isinstance(report, dict) and report.get("cancelled"):
+            stopped_text = str(report.get("stopped") or "用户停止").strip()
+            lines = ["已停止：{}".format(stopped_text)]
+            rollback = report.get("rollback_summary")
+            if isinstance(rollback, dict) and rollback:
+                if rollback.get("ok"):
+                    if rollback.get("segments"):
+                        lines.append("已写入的库行/文件已按回滚计划撤销。")
+                    else:
+                        lines.append("停止前没有写库。")
+                else:
+                    lines.append("回滚未完全成功：{}".format(
+                        rollback.get("stopped") or "存在未撤销项，见 file_journals"))
+            elif not steps:
+                lines.append("停止前没有写库。")
+            compute = report.get("compute") or {}
+            dispatched_warning = any(
+                "不做链级自动回滚" in str(item)
+                for item in (report.get("warnings") or []))
+            if compute.get("dispatched") or dispatched_warning:
+                lines.append(
+                    "已派发计算作业，链级自动回滚未执行（作业可能仍在集群运行）。")
+            text = "\n".join(lines)
+            self.wizard_result_var.set(text)
+            self._wizard_set_status("构建已停止。", "warning")
+            self.wizard_result_frame.config(
+                bg=self.theme["warning_soft"],
+                highlightbackground=self.theme["warning"])
+            label_widget = getattr(self, "wizard_result_label", None)
+            if label_widget is not None:
+                try:
+                    label_widget.config(bg=self.theme["warning_soft"],
+                                        fg=self.theme["warning_text"])
+                except Exception:
+                    pass
+            fail_card = getattr(self, "wizard_fail_reason_card", None)
+            if fail_card is not None:
+                try:
+                    fail_card.pack_forget()
+                except Exception:
+                    pass
+            try:
+                self.wizard_actions_frame.config(bg=self.theme["warning_soft"])
+                self.btn_wizard_fix_params.pack_forget()
+                self.btn_wizard_resume.pack(side=tk.LEFT, padx=(0, 6))
+                self.btn_wizard_goto_fix.pack(side=tk.LEFT, padx=(0, 6))
+            except Exception:
+                pass
+            self.wizard_result_frame.pack(
+                fill=tk.X, pady=(8, 0), before=self.btn_wizard_advanced.master)
+            self._append_log("[STOP] 构建已停止：{}".format(text), tag="warning")
+            self._datalayer_dlg("showinfo", "全链构建", text)
+            return
         text = self._wizard_plain_summary(code, report)
         self.wizard_result_var.set(text)
         if code == 0:
@@ -15442,11 +15625,12 @@ class LauncherApp:
             return cls._prod_db_name()
 
     @classmethod
-    def _copy_db_build(cls, db):
+    def _copy_db_build(cls, db, cancel_check=None):
         """仅执行“含数据副本”的复制，不碰 Tk 控件；供向导后台线程使用。
 
         建库工具本身不做库名白名单；这里 fail-closed 再挡一次，防止任何调用方
         把生产库名传进来导致 RESTORE ... REPLACE 覆盖生产库。
+        cancel_check（P0-3）：透传给 build_copy_db，BACKUP 之后、RESTORE 之前生效。
         """
         name = str(db or "").strip()
         if not name or not name.lower().endswith(cls.COPY_DB_SUFFIXES):
@@ -15459,7 +15643,8 @@ class LauncherApp:
         import tempfile
         bak_dir = os.path.join(tempfile.gettempdir(), "mup_copy_db_bak")
         try:
-            return build_copy_db(name, __import__("pathlib").Path(bak_dir))
+            return build_copy_db(name, __import__("pathlib").Path(bak_dir),
+                                 cancel_check=cancel_check)
         except Exception as exc:  # noqa: BLE001
             return False, "建库失败（异常）：{}".format(exc)
 
@@ -16707,11 +16892,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self.root.wait_window(dialog)
         return result["value"]
 
-    def _excel_chain_start(self, label, params, on_log=None, on_finish=None):
+    def _excel_chain_start(self, label, params, on_log=None, on_finish=None,
+                           cancel_check=None):
         """起后台线程（不阻塞 Tk 主线程），日志按行回主线程追加。
 
         on_log/on_finish 供「全链构建」向导复用同一条链（不复制执行体）。
         两者都只在主线程调用；worker 线程里只做 after 派发。
+        cancel_check（P0-3）：用户停止探针，透传给 run_chain；缺省 None 行为不变。
         返回 False = 已有另一条链在跑，本次没有启动。
         """
         if getattr(self, "_excel_chain_running", False):
@@ -16745,7 +16932,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         def _worker():
             code, manifest = 3, ""
             try:
-                code, manifest = self._excel_chain_worker(params, _flush)
+                code, manifest = self._excel_chain_worker(
+                    params, _flush, cancel_check=cancel_check)
             except Exception as exc:  # noqa: BLE001 - 线程里任何异常都要变成可见失败
                 _flush("[FAIL] 异常：{}".format(exc), "error")
                 code = 3
@@ -16809,7 +16997,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 else:
                     os.environ["MUP_PROD_DBS"] = original
 
-    def _excel_chain_worker(self, params, log):
+    def _excel_chain_worker(self, params, log, cancel_check=None):
         """后台执行体：模式 1 先注入工作簿，再 run_chain。返回 (退出码, manifest 路径)。"""
         from pathlib import Path as _Path
 
@@ -16960,7 +17148,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     # 发送/计算进度（2026-11-27）：门状态卡每秒自己刷新；日志这里
                     # 降频到 60 秒一行，够做时间线复盘又不刷屏。作业号一并带上，
                     # 内网排障能直接拿它去 HPC 侧核对。
-                    on_compute=self._wizard_on_compute_log(log))
+                    on_compute=self._wizard_on_compute_log(log),
+                    # P0-3：用户停止探针（步边界 + 发送等待轮询生效）。
+                    cancel_check=cancel_check)
             except mup_excel_build.BuildError as exc:
                 log("[FAIL] 输入/校验失败：{}".format(exc), "error")
                 self._excel_chain_last_report = {}
@@ -16979,7 +17169,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             for call in step.get("calls") or []:
                 log("        [{}] {}".format("OK" if call.get("ok") else "FAIL",
                                             call.get("message")), "info")
-        if report.get("stopped"):
+        if report.get("cancelled"):
+            # P0-3：用户停止不是业务失败——用 [STOP] warning 表达，不落 [FAIL]。
+            log("[STOP] 已按用户请求停止：{}".format(
+                report.get("stopped") or "用户停止"), "warning")
+        elif report.get("stopped"):
             log("[FAIL] {}".format(report["stopped"]), "error")
         summary = report.get("rollback_summary")
         if isinstance(summary, dict) and summary:
@@ -16999,7 +17193,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if not first_failure and report.get("stopped"):
             first_failure = str(report.get("stopped"))
         self._excel_chain_first_failure = first_failure
-        return (0 if report.get("ok") else 3), str(manifest)
+        # P0-3：退出码 4 = 用户停止（既不是成功 0，也不是失败 2/3）。
+        if report.get("ok"):
+            return 0, str(manifest)
+        if report.get("cancelled"):
+            return 4, str(manifest)
+        return 3, str(manifest)
 
     def _excel_chain_finish(self, label, code, manifest):
         """主线程收尾：状态栏 + 弹窗写明退出码、失败步骤与 manifest 路径。"""

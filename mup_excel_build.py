@@ -5888,7 +5888,7 @@ def _skip_reason(sheet: str, skip_kind: str, tables: dict,
 
 def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
                            timeout_min, poll_seconds, send_runner=None,
-                           on_progress=None):
+                           on_progress=None, cancel_check=None):
     """链内「发送计算」步：一个宿主进程批量发送并守到终态（CFD / 综合）。
 
     复用内网已验收的 MupSendHost.exe 通路（``mup_send_host.run_send_batch``）：
@@ -5898,6 +5898,8 @@ def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
     返回 ``(ok, entry)``：``entry`` 直接进 ``step["calls"]``（receipt 去掉逐条
     events，避免 manifest 被几十万字符的事件流撑爆；完整事件仍在宿主日志里）。
     progress 回调只作观测面，异常不影响判定。
+    cancel_check（P0-3）：取消探针，仅在等待宿主轮询时生效；为保护既有测试替身，
+    只有非 None 时才以关键字传给 ``runner``。取消时 receipt 带 ``cancelled=True``。
     """
     import mup_send_host as send_mod
 
@@ -5978,10 +5980,15 @@ def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
 
     receipt = None
     error = ""
+    runner_kwargs = {}
+    if cancel_check is not None:
+        # 既有测试替身的签名没有 cancel_check：只有真实调用方给出探针时才附加。
+        runner_kwargs["cancel_check"] = cancel_check
     try:
         receipt = runner(kind=kind, db=db, case=case, subjects=list(subjects),
                          login=login, mode=mode, timeout_min=timeout_min,
-                         poll_seconds=poll_seconds, on_event=_on_event)
+                         poll_seconds=poll_seconds, on_event=_on_event,
+                         **runner_kwargs)
     except Exception as exc:  # noqa: BLE001 —— 发送通道自身异常也要落一条明确原因
         error = "{}: {}".format(type(exc).__name__, exc)
         for sid in states:
@@ -6115,7 +6122,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               send_poll_seconds: float = 20.0,
               on_step_start: Optional[Callable] = None,
               on_step: Optional[Callable] = None,
-              on_compute: Optional[Callable] = None) -> dict:
+              on_compute: Optional[Callable] = None,
+              cancel_check: Optional[Callable[[], bool]] = None) -> dict:
     """主编排：校验 → 全链预检 → 按序调接口 → 探针闸 → manifest。
 
     allow_prod（`--danger-write-prod`）：显式允许目标库是生产库 MUPLocalDb。缺省
@@ -6176,6 +6184,11 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     on_compute（2026-11-27）：发送步的进度回调 ``(stage, payload)``；payload 与写入
     ``logs/gate_state.json`` 的 progress 同源（states/percent/jobs/elapsedSeconds），
     总控台据此打 ``[COMPUTE]`` 日志行；回调异常不影响发送与判定。
+    cancel_check（P0-3 协作式取消，缺省 None）：只在**步边界**与**发送等待轮询**生效
+    ——正在执行的接口调用（inprocess dispatch）不可抢占，会在该调用返回后才停。
+    取消时 ``cancelled=True``、``ok=False``、``status="cancelled"``：这是用户主动
+    停止而非业务失败，UI 走「已停止」warning 语义。回滚仍沿用既有红线：未派发作业
+    才自动回滚，已派发（receipt.dispatched=True）绝不自动回滚。
     recover_stale（P1-12 方案 C，`--recover-stale`，只在 apply 模式动手）：同一
     --out-dir 重跑时，若上次 running 残留被旧 manifest 证明是本链自己没跑完的半成品
     （likely_completed=false、无 in_flight、每段写库调用都有 rollback 条目、目标库
@@ -6775,6 +6788,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     # Ctrl-C 落在这里时，接口可能已经写库/写盘，但结果 JSON 永远不会回来。没有这条
     # 记录，rollback_plan 里就没有这一段，清理方也就不知道要撤什么。
     interrupted = False
+    # P0-3：用户「停止全链构建」的协作式取消。与 interrupted（Ctrl-C）分开记账：
+    # 取消不是失败，final_status 用 "cancelled" 表达。
+    cancelled = False
     in_flight: Optional[dict] = None
     # P0-2：export-result 不走 _run_interface 的 in_flight 赋值路径，用同一个盒子
     # 把「已发起、未拿到结果」的导出调用交给下面的 KeyboardInterrupt 分支。
@@ -6824,6 +6840,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         fj_list = override_file_journals if override_file_journals is not None else [str(p) for p in file_journals]
         manifest_payload = {
             "status": status_val,
+            # P0-3：用户停止与业务失败在 manifest 里可区分（UI/续跑判定用）。
+            "cancelled": bool(cancelled),
             "run_id": run_id,
             "started_at": started_at,
             "mode": mode,
@@ -6868,6 +6886,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     compute_state: dict[str, Any] = {
         "dispatched": False,
         "cfd_done": False,
+        "cancelled": False,
         "cfd_ids": [],
         "cfd_case": "",
         "atlas_ids": [],
@@ -6935,7 +6954,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 subjects=subjects_val, login=(_send_login_value()),
                 mode=mode, timeout_min=send_timeout_min,
                 poll_seconds=send_poll_seconds, send_runner=send_runner,
-                on_progress=lambda payload: _publish_compute(stage_val, payload))
+                on_progress=lambda payload: _publish_compute(stage_val, payload),
+                cancel_check=cancel_check)
         except Exception as exc:  # noqa: BLE001 —— 失败也要留下明确的步终态
             ok_val = False
             entry = {"kind": kind_val, "subjects": list(subjects_val),
@@ -6951,6 +6971,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             text_val = str(warn_val or "").strip()
             if text_val and text_val not in warnings:
                 warnings.append(text_val)
+        # P0-3：宿主报告「被用户取消」——记进 compute_state，主循环据此把本步的
+        # 失败文案换成「用户停止」，并保留已派发事实（红线：不回滚）。
+        if bool(receipt_val.get("cancelled")):
+            compute_state["cancelled"] = True
         # 「已派发」只认宿主进程真的被拉起（receipt.dispatched）：全部对象都已有
         # 结果（nothing_to_send）或被 TLS 闸门拦下时宿主根本没起，链失败照旧
         # 可以自动回滚。旧 receipt 没有 dispatched 字段时退回 sent 判定。
@@ -7167,6 +7191,13 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
 
     try:
         for order, (sheet, section, output_probe) in enumerate(CHAIN, 1):
+            # P0-3 协作式取消：只在步边界生效。正在跑的那次接口调用（inprocess
+            # dispatch）不可抢占，会先跑完；这里保证后续步骤一个都不再开始。
+            if cancel_check is not None and cancel_check():
+                cancelled = True
+                stopped = "用户停止：在第 {} 步（{}）开始前停止；后续步骤未执行".format(
+                    order, sheet)
+                break
             # 「链内全自动」：CFD 对象建完、进入综合分析之前，先把本链建出的 CFD
             # 全部发到集群并守到落库；综合对象建完（含限功率/大风场配置）、进入
             # 导出之前，再把综合对象发出去。发送失败即停链，后续步骤不执行。
@@ -7175,8 +7206,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 if compute_state["cfd_ids"]:
                     if not _send_step("cfd", "send-cfd", compute_state["cfd_ids"],
                                       compute_state["cfd_case"] or default_site, order):
-                        stopped = ("步骤 send-cfd 发送/计算未通过——停链（CFD 作业可能已派发；"
-                                   "链级自动回滚已停用，撤销请先确认作业状态）")
+                        if compute_state.get("cancelled"):
+                            cancelled = True
+                            stopped = (
+                                "用户停止：发送/等待计算阶段被终止；已派发作业可能仍在集群"
+                                "运行，链级自动回滚不执行（红线）")
+                        else:
+                            stopped = ("步骤 send-cfd 发送/计算未通过——停链（CFD 作业可能已派发；"
+                                       "链级自动回滚已停用，撤销请先确认作业状态）")
                         break
                 else:
                     warnings.append(
@@ -7186,8 +7223,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 if compute_state["wra_ids"]:
                     if not _send_step("wra", "send-synthesis", compute_state["wra_ids"],
                                       compute_state["wra_case"] or default_site, order):
-                        stopped = ("步骤 send-synthesis 发送/计算未通过——停链（综合作业可能已派发；"
-                                   "链级自动回滚已停用，撤销请先确认作业状态）")
+                        if compute_state.get("cancelled"):
+                            cancelled = True
+                            stopped = (
+                                "用户停止：发送/等待计算阶段被终止；已派发作业可能仍在集群"
+                                "运行，链级自动回滚不执行（红线）")
+                        else:
+                            stopped = ("步骤 send-synthesis 发送/计算未通过——停链（综合作业可能已派发；"
+                                       "链级自动回滚已停用，撤销请先确认作业状态）")
                         break
                 else:
                     warnings.append(
@@ -7792,7 +7835,8 @@ extra_env=interface_extra_env,
         warnings.append(
             "[journal] 收口失败：成功产物未封存。不要对本次 manifest 直接执行 "
             "--rollback-manifest（会删除已交付产物）；先人工核对 file_journals")
-    final_status = "interrupted" if interrupted else ("completed" if ok else "failed")
+    final_status = "cancelled" if cancelled else (
+        "interrupted" if interrupted else ("completed" if ok else "failed"))
     finished_at = _now_iso()
     chain_duration_ms = _step_duration(chain_started)
     result = {"ok": ok, "mode": mode, "db": db, "excel": str(excel_path),
@@ -7820,6 +7864,8 @@ extra_env=interface_extra_env,
               # 分幅解析结果（2026-11-16）：只解析+校验+报告，不挂载（见 build_tile_plan）。
               "tile_plan": tile_plan,
               "stopped": stopped, "interrupted": interrupted,
+              # P0-3：用户主动停止（与 interrupted/Ctrl-C、业务失败区分）。
+              "cancelled": bool(cancelled),
               "journal_finalize_failed": journal_finalize_failed,
               # G3：级联回滚的输入。顺序=执行顺序（回滚时逆序跑），只含真跑过的调用。
               "rollback_plan": rollback_plan, "rollback_gaps": rollback_gaps,

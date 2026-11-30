@@ -1110,11 +1110,15 @@ def _utcnow_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _spawn_host(cmd, env, log_path, timeout_sec):
+def _spawn_host(cmd, env, log_path, timeout_sec, cancel_check=None, cancel_box=None):
     """拉起宿主：stdout/stderr 写日志文件（不全部读进内存）。
 
     返回 ``(exit_code, timed_out)``；超时先 terminate、再 kill 兜底，进程退出码
     不可信，调用方按 timed_out 定论。
+
+    cancel_check（可选，用户「停止全链构建」）：等待期间每 0.5 秒轮询一次，命中
+    即置 ``cancel_box["cancelled"] = True`` 并走同一条 terminate → kill 收尾路径，
+    返回 ``(None, False)``——与超时 ``(None, True)`` 区分。缺省 None 时行为不变。
     """
     log_fh = open(log_path, "a", encoding="utf-8", errors="replace")
     try:
@@ -1124,11 +1128,28 @@ def _spawn_host(cmd, env, log_path, timeout_sec):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     finally:
         log_fh.close()
-    try:
-        exit_code = proc.wait(timeout=max(0.1, float(timeout_sec)))
-        return exit_code, False
-    except subprocess.TimeoutExpired:
-        pass
+    deadline = time.monotonic() + max(0.1, float(timeout_sec))
+    cancelled = False
+    timed_out = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        if cancel_check is not None:
+            try:
+                if cancel_check():
+                    cancelled = True
+                    break
+            except Exception:  # noqa: BLE001 —— 取消探针故障不得打断宿主等待
+                pass
+        try:
+            exit_code = proc.wait(timeout=min(0.5, remaining))
+            return exit_code, False
+        except subprocess.TimeoutExpired:
+            continue
+    if cancelled and isinstance(cancel_box, dict):
+        cancel_box["cancelled"] = True
     for sig in ("terminate", "kill"):
         try:
             getattr(proc, sig)()
@@ -1136,7 +1157,7 @@ def _spawn_host(cmd, env, log_path, timeout_sec):
             break
         except (OSError, subprocess.TimeoutExpired):
             continue
-    return None, True
+    return None, (False if cancelled else True)
 
 
 def _fresh_temp_path(prefix, suffix):
@@ -1360,16 +1381,22 @@ def _read_new_events(path, offset):
 
 
 def _spawn_host_with_progress(cmd, env, log_path, timeout_sec, events_path, on_event,
-                              poll_seconds=1.0):
+                              poll_seconds=1.0, cancel_check=None):
     """同 ``_spawn_host``，但在宿主运行期间把新事件逐个交给 ``on_event``。
 
     进度回调只用于展示：回调抛异常不能影响发送结果（进程与事件文件才是
-    事实来源）。
+    事实来源）。cancel_check 透传给 ``_spawn_host``（等待宿主期间可取消）。
+
+    返回 ``(exit_code, timed_out, cancelled)``：cancelled=True 表示用户停止，
+    此时 exit_code=None、timed_out=False（进程已被终止）。
     """
-    holder = {"exit": None, "timed_out": False}
+    holder = {"exit": None, "timed_out": False, "cancelled": False}
+    box = {}
 
     def _run():
-        holder["exit"], holder["timed_out"] = _spawn_host(cmd, env, log_path, timeout_sec)
+        holder["exit"], holder["timed_out"] = _spawn_host(
+            cmd, env, log_path, timeout_sec,
+            cancel_check=cancel_check, cancel_box=box)
 
     worker = threading.Thread(target=_run, daemon=True)
     worker.start()
@@ -1391,7 +1418,8 @@ def _spawn_host_with_progress(cmd, env, log_path, timeout_sec, events_path, on_e
                 on_event(event)
             except Exception:  # noqa: BLE001
                 pass
-    return holder["exit"], holder["timed_out"]
+    holder["cancelled"] = bool(box.get("cancelled"))
+    return holder["exit"], holder["timed_out"], holder["cancelled"]
 
 
 def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
@@ -1401,7 +1429,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
                    wait_cfds=None,
                    process_grace_sec=PROCESS_GRACE_SECONDS, insecure_tls=False,
                    mup_dir=None, settings=None, log_path=None, events_path=None,
-                   on_event=None):
+                   on_event=None, cancel_check=None):
     """批量发送：逐个只读预检 → 一个宿主进程 → 每个对象恰好一次 ``Add``。
 
     与单个 ``run_send`` 的区别只在宿主调用方式：所有对象在同一进程里注册，
@@ -1413,6 +1441,10 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
       * 其它预检失败（找不到对象、缺 CFDOutputs、CFD 没算完等）**整体失败**，
         一个 ``Add`` 都不做（fail closed）。
       * 全部对象都被跳过时返回 ``ok=True`` / ``reason="nothing_to_send"``。
+    cancel_check（用户「停止全链构建」）：等待宿主期间轮询，命中即终止宿主进程；
+    此时 receipt 记 ``cancelled=True`` / ``exitCode=None`` / ``reason="cancelled_by_user"``
+    / ``ok=False``，但 ``dispatched`` 保持 True（进程确实拉起过）——已提交的 HPC
+    作业可能仍在集群运行，调用方不得据此回滚。已产生的事件照常解析。
     """
     if kind not in (KIND_CFD, KIND_WRA):
         raise ValueError("kind 必须是 {} / {}".format(KIND_CFD, KIND_WRA))
@@ -1593,8 +1625,9 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
     receipt["host"].update(logPath=log_path, eventsPath=events_path,
                            startedAt=started_at)
     try:
-        exit_code, timed_out = _spawn_host_with_progress(
-            cmd, host_env, log_path, budget, events_path, on_event)
+        exit_code, timed_out, cancelled = _spawn_host_with_progress(
+            cmd, host_env, log_path, budget, events_path, on_event,
+            cancel_check=cancel_check)
     except OSError as exc:
         ended_at = _utcnow_iso()
         receipt["host"].update(endedAt=ended_at,
@@ -1611,7 +1644,15 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
     events, ev_warnings = parse_events_file(events_path)
     warnings.extend(ev_warnings)
     receipt["events"] = events
-    if timed_out:
+    if cancelled:
+        # 用户停止：宿主已被终止。作业可能已经提交到集群，事实要如实保留。
+        receipt["exitCode"] = None
+        receipt["reason"] = "cancelled_by_user"
+        receipt["cancelled"] = True
+        receipt["warnings"].append(
+            "用户停止：MUP 发送宿主已终止；已提交的 HPC 作业可能仍在集群运行，"
+            "结果可能无法自动写回")
+    elif timed_out:
         receipt["exitCode"] = 7
         receipt["reason"] = "timeout"
         receipt["warnings"].append(
@@ -1632,7 +1673,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
         except (TypeError, ValueError):
             event_code = None
             warnings.append("result 事件 exitCode 不是整数: {!r}".format(result.get("exitCode")))
-        if event_code is not None and event_code != receipt["exitCode"]:
+        if not cancelled and event_code is not None and event_code != receipt["exitCode"]:
             warnings.append(
                 "result 事件 exitCode={} 与进程退出码 {} 不一致，以退出码为准".format(
                     event_code, receipt["exitCode"]))
@@ -1653,7 +1694,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
 
     receipt["ok"] = bool(exit_ok and all(bool(row.get("ok")) for row in receipt["subjects"])) \
         if receipt["subjects"] else exit_ok
-    if not receipt["ok"]:
+    if not receipt["ok"] and not cancelled:
         _attach_host_errors(receipt)
     return redact_value(receipt, secrets)
 

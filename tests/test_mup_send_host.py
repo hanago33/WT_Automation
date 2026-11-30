@@ -34,6 +34,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1029,7 +1030,7 @@ def _two_cfd_query(files_by_cfd):
 
 
 def _run_batch(subjects, *, query=None, mode=msh.MODE_APPLY, host_cmd=None,
-               env_extra=None, on_event=None):
+               env_extra=None, on_event=None, cancel_check=None):
     host_cmd = host_cmd if host_cmd is not None else \
         [sys.executable, str(FAKE_HOST)]
     merged_env = dict(HOST_ENV)
@@ -1039,7 +1040,8 @@ def _run_batch(subjects, *, query=None, mode=msh.MODE_APPLY, host_cmd=None,
         login="admin", mode=mode,
         query=query or _two_cfd_query({}),
         host_cmd=host_cmd, env_extra=merged_env,
-        timeout_min=1, poll_seconds=0.1, on_event=on_event)
+        timeout_min=1, poll_seconds=0.1, on_event=on_event,
+        cancel_check=cancel_check)
 
 
 class TestBatchEnv(unittest.TestCase):
@@ -1376,6 +1378,68 @@ class TestHostErrorExcerpt(unittest.TestCase):
     def test_missing_log_is_empty(self):
         self.assertEqual(msh._host_error_excerpt(os.path.join("Z:/nope", "x.log")), [])
         self.assertEqual(msh._host_error_excerpt(None), [])
+
+
+# ---------------------------------------------------------------------------
+# P0-3：等待宿主期间可取消（「停止全链构建」）
+# ---------------------------------------------------------------------------
+class TestSpawnHostCancel(unittest.TestCase):
+    def test_default_behavior_unchanged(self):
+        tmp = tempfile.mkdtemp(prefix="msh_spawn_")
+        try:
+            code, timed_out = msh._spawn_host(
+                [sys.executable, "-c", "raise SystemExit(5)"],
+                dict(os.environ), os.path.join(tmp, "h.log"), 20)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(code, 5)
+        self.assertFalse(timed_out)
+
+    def test_cancel_terminates_process_and_reports(self):
+        """cancel_check 命中 → 立即 terminate，返回 (None, False) 且 box 标记取消。"""
+        event = threading.Event()
+        box = {}
+        timer = threading.Timer(0.3, event.set)
+        tmp = tempfile.mkdtemp(prefix="msh_cancel_")
+        try:
+            timer.start()
+            started = time.monotonic()
+            code, timed_out = msh._spawn_host(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                dict(os.environ), os.path.join(tmp, "h.log"), 20,
+                cancel_check=event.is_set, cancel_box=box)
+            elapsed = time.monotonic() - started
+        finally:
+            timer.cancel()
+            event.set()
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertIsNone(code)
+        self.assertFalse(timed_out, "用户取消不能被误报成超时")
+        self.assertTrue(box.get("cancelled"))
+        self.assertLess(elapsed, 5.0, "取消后必须在数秒内终止子进程（sleep 30 本会超时）")
+
+
+class TestBatchCancel(unittest.TestCase):
+    def test_cancel_during_host_wait_builds_cancelled_receipt(self):
+        event = threading.Event()
+        timer = threading.Timer(0.3, event.set)
+        try:
+            timer.start()
+            receipt = _run_batch([COMP_ID], env_extra={"FAKE_SLEEP": "30"},
+                                 cancel_check=event.is_set)
+        finally:
+            timer.cancel()
+            event.set()
+        self.assertTrue(receipt.get("cancelled"))
+        self.assertFalse(receipt["ok"])
+        self.assertIsNone(receipt["exitCode"])
+        self.assertEqual(receipt["reason"], "cancelled_by_user")
+        # 进程确实拉起过：已提交作业可能仍在集群运行，不能当成「未派发」去回滚。
+        self.assertTrue(receipt["dispatched"])
+        self.assertTrue(any("用户停止" in w for w in receipt["warnings"]))
+        self.assertTrue(any("可能仍在集群运行" in w for w in receipt["warnings"]))
+        # 已产生的 subject 事件照常保留（事实不因取消而丢）。
+        self.assertTrue(receipt["subjects"])
 
 
 if __name__ == "__main__":
