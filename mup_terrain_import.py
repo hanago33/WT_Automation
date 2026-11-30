@@ -1683,9 +1683,11 @@ def _existing_file_mount(db: str, selector: str, file_id: str) -> Optional[dict]
             # 6 位有效数字（如 40533190.77 → 4.05332e+007），大坐标（带号/40 度带）
             # 会差几十米。这个数进 SiteMount.center_old_*，写后校验按 1e-6 断言
             # 「站点中心未被挂载改动」——内网 2026-11-30 重跑 skip 时正因此误报
-            # 「站点挂载校验不一致」。style 2 = 16 位有效数字科学计数，可精确回读。
-            "ISNULL(CONVERT(varchar(40), s.CenterX, 2),'0'), "
-            "ISNULL(CONVERT(varchar(40), s.CenterY, 2),'0') "
+            # 「站点挂载校验不一致」（快照 40533200.0 vs 校验读 40533190.773，
+            # 差 ≈9.2 m）。style 3 = 17 位有效数字，IEEE double 往返无损；
+            # 写后校验读的是原始 SELECT CenterX（sqlcmd 文本），两边同值。
+            "ISNULL(CONVERT(varchar(41), s.CenterX, 3),'0'), "
+            "ISNULL(CONVERT(varchar(41), s.CenterY, 3),'0') "
             "FROM dbo.DataSource ds "
             "JOIN dbo.EnvironmentData e ON e.Id=ds.EnvironmentData_Id "
             "JOIN dbo.Sites s ON s.Id=e.Parent_Id "
