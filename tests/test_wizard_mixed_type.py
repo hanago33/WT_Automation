@@ -57,6 +57,19 @@ class TestMixedTypeParams(unittest.TestCase):
                                    "elementVersions": {"A": "v"}})[0],
             wwd.MIXED_TYPE_MODE_MIXED)
 
+    def test_drawing_mapping_alone_is_mixed(self):
+        # 「应用于绘图的风机类型」单独存在也是混排设置，不能当统一机型丢掉。
+        self.assertEqual(
+            wwd.mixed_type_params(
+                {"elementTypeMode": "global",
+                 "mappingTypes": {"Mapping(1)": "T2"}})[0],
+            wwd.MIXED_TYPE_MODE_MIXED)
+        self.assertEqual(
+            wwd.mapping_type_params(
+                {"mappingTypes": {"Mapping(1)": "T2"},
+                 "mappingVersions": {"Mapping(1)": "v2a"}}),
+            ({"Mapping(1)": "T2"}, {"Mapping(1)": "v2a"}))
+
 
 class TestProjectTypeVersions(unittest.TestCase):
     def test_curves_merge_versions(self):
@@ -231,6 +244,78 @@ class TestMixedTypePlan(unittest.TestCase):
 SUMMARY = {"turbines": [{"name": "JWD1"}, {"name": "JWD2"}, {"name": "JWD3"}],
            # 门禁用项目 .wtg 索引做版本硬校验；这里给单 .wtg 回退口径。
            "turbine_curve": "x.wtg", "turbine_type": "T1", "cp_version": "v1"}
+
+
+class TestDrawingElementPlan(unittest.TestCase):
+    """绘图元素 = MUP 自定义风场「应用于绘图的风机类型」，与风机元素分开判定。"""
+
+    DRAWING = ["Mapping(1)"]
+
+    def test_auto_when_every_element_shares_one_type(self):
+        params = _mixed_params(
+            elementTypes={"JWD1": "T1", "JWD2": "T1", "JWD3": "T1"},
+            elementVersions={"JWD2": "v1"})
+        plan = wwd.mixed_type_plan(
+            ELEMENTS, params, project_index=PROJECT,
+            drawing_elements=self.DRAWING)
+        rows = {row["element"]: row for row in plan["rows"]}
+        drawing = rows["Mapping(1)"]
+        self.assertEqual(drawing["kind"], wwd.MIXED_KIND_DRAWING)
+        self.assertEqual(drawing["type"], "T1")
+        self.assertEqual(drawing["version"], "v1")
+        self.assertEqual(drawing["source"], "自动：唯一机型")
+        self.assertEqual(drawing["status"], wwd.MIXED_STATUS_DRAWING_AUTO)
+        self.assertFalse(drawing["problem"])
+        self.assertEqual(plan["total"], 4)
+        self.assertEqual(plan["covered"], 4)
+        self.assertEqual(plan["problems"], 0)
+
+    def test_drawing_default_type_used_when_multiple_types(self):
+        plan = wwd.mixed_type_plan(
+            ELEMENTS, _mixed_params(), project_index=PROJECT,
+            drawing_elements=self.DRAWING, drawing_default_type="T2")
+        rows = {row["element"]: row for row in plan["rows"]}
+        drawing = rows["Mapping(1)"]
+        self.assertEqual(drawing["type"], "T2")
+        self.assertEqual(drawing["source"], "绘图默认机型")
+        # 全局版本 v1 不属于 T2 → 按「全局固定版本」口径报冲突（与写者回退一致）
+        self.assertEqual(drawing["status"],
+                         wwd.MIXED_STATUS_GLOBAL_VERSION_NOT_IN_PROJECT)
+        self.assertTrue(drawing["problem"])
+
+    def test_explicit_mapping_type_and_version_win(self):
+        params = _mixed_params(
+            mappingTypes={"Mapping(1)": "T2"},
+            mappingVersions={"Mapping(1)": "v2a"})
+        plan = wwd.mixed_type_plan(
+            ELEMENTS, params, project_index=PROJECT,
+            drawing_elements=self.DRAWING, drawing_default_type="T1")
+        rows = {row["element"]: row for row in plan["rows"]}
+        drawing = rows["Mapping(1)"]
+        self.assertEqual(drawing["type"], "T2")
+        self.assertEqual(drawing["version"], "v2a")
+        self.assertEqual(drawing["source"], "显式机型+版本（绘图）")
+        self.assertEqual(drawing["status"], wwd.MIXED_STATUS_READY)
+        self.assertEqual(plan["type_count"], 2)
+
+    def test_multiple_types_without_drawing_choice_is_a_problem(self):
+        plan = wwd.mixed_type_plan(
+            ELEMENTS, _mixed_params(), project_index=PROJECT,
+            drawing_elements=self.DRAWING)
+        rows = {row["element"]: row for row in plan["rows"]}
+        drawing = rows["Mapping(1)"]
+        self.assertEqual(drawing["status"], wwd.MIXED_STATUS_DRAWING_UNRESOLVED)
+        self.assertTrue(drawing["problem"])
+        self.assertEqual(plan["problems"], 1)
+
+    def test_stale_mapping_keys_only_judged_with_drawing_list(self):
+        params = _mixed_params(mappingTypes={"OLD-MAP": "T1"})
+        without = wwd.mixed_type_plan(ELEMENTS, params, project_index=PROJECT)
+        self.assertEqual(without["stale"], [])
+        with_drawing = wwd.mixed_type_plan(
+            ELEMENTS, params, project_index=PROJECT,
+            drawing_elements=self.DRAWING)
+        self.assertEqual(with_drawing["stale"], ["OLD-MAP"])
 
 
 class TestMixedTypeGate(unittest.TestCase):

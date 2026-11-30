@@ -584,8 +584,11 @@ class TestMultiTypeSeedVerify(unittest.TestCase):
                     str(len(plan.temporal_config_ids)), "1",
                 ]]
             if s.startswith("SELECT Id, UseTurbulence, SelectedHeight, Climatology_Id"):
+                # 组合态与写入同源：≥2 塔每行 1.0，单塔 NULL（GUI 由非空行数反推）
+                alpha_lit = "1.0" if len(plan.climatology_rows) >= 2 else "NULL"
                 return [[r["cc_id"], str(int(bool(r["use_turbulence"]))), si._num(r["height"]),
-                         r["climatology_id"], r["element_id"], str(r["computation_id"])]
+                         r["climatology_id"], r["element_id"], str(r["computation_id"]),
+                         alpha_lit]
                         for r in plan.climatology_rows]
             if ("SELECT e.Element_Id, e.WindTurbineType_Id FROM dbo.WRAAnalysisElements e"
                     in s):

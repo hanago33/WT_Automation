@@ -1,5 +1,5 @@
 # encoding: utf-8
-"""风机类型导入（模式 B，对标 mup_weather_import）：.wtg 解析 + blob 重建 + 12 行落库。
+"""风机类型导入（模式 B，对标 mup_weather_import）：.wtg 解析 + blob 重建 + 子树落库。
 
 职责
 ----
@@ -10,8 +10,12 @@
       -> 纯 Python 重建两条 PersistedValues blob（mup_dataset：.NET DataSet +
          BinaryFormatter + RemotingFormat=Binary + CultureInfo(30724)；金样与生产
          blob 逐字节相同，不再拉起 PowerShell/.NET 子进程）
-      -> 12 行子树写入 8 张 WTType* 表（WTType / CurveCollection×4 / HubCollection /
+      -> 基础子树 12 行写 8 张 WTType* 表（WTType / CurveCollection×4 / HubCollection /
          DocumentCollection / Certification / Design / Curve×2 / Version）
+      -> 2026-11-30 item5：.wtg 的制造商写 WTTypeManufacturer（按 Name 复用既有行）
+         + WTTypeManufacturerProductivity（每机型一行；GUI Reset 默认
+         Productivity=0.0 / IsAutomatic=0）；可用轮毂高度写 WTTypeHub 行（同一
+         WTTypeHubCollection 归组，默认行以 DefaultWTTypeHubCollection_Id=集合Id 标记）。
 
 派生规则（antigravity 从 MTDWindTurbineCurves.dll `RefreshCharacteristics()` IL 确证）
   · CutInSpeed  = 曲线风速 Keys.Min()
@@ -38,8 +42,9 @@
     MUP 过滤出 0 条曲线（370e290 的旧实现就是这种伪成功，已移除 replace-version）。
     Design/Certification/Hub/Document 是类型级共享，本路径不动；同密度只在**同一版本内**
     冲突，跨版本允许同密度（`GetAvailableAirDensities` 也带版本）。
-  · .wtg 原文不留存（与 GUI 一致：Vault WTTYPEDOCUMENTS 为空）；轮毂高度/海拔无库级落点，
-    仅记录进 plan.json（GUI 建型后 WTTypeHubCollection 也为空）。
+  · .wtg 原文不留存（与 GUI 一致：Vault WTTYPEDOCUMENTS 为空）；海拔仍无库级落点，
+    仅记录进 plan.json。轮毂高度落 WTTypeHub（优先 .wtg SuggestedHeights，缺省用
+    --hub-height，两者都没有按 125 m）；制造商落 WTTypeManufacturer（空则跳过）。
 
 P1（2026-11-06，item6 审查后追加）
 ----
@@ -50,7 +55,7 @@ P1（2026-11-06，item6 审查后追加）
                                    ModeId=0，PowerFactorOrLimit 见 IL 证据 §4）
       + CurtailmentConstraints（Discriminator=MTDCurtailmentConstraint，WRAAnalysis_Id）
       + WRAAnalysisElementsWT_CurtailmentConstraints（规则 × 风机元素）
-    既有 --wtg 导入路径与 12 行计划形状零变化。
+    既有 --wtg 导入路径的计划形状不受本分支影响。
     规则形状由 IL 直读裁决（curtailment_shape_il_evidence.md）：
       · 单叶子根合法（Condition_Id=NULL）；组合根只在 logic=and/or 时存在；
       · 单值运算符 ValueMin1/ValueMax1 同值；Value 叶子不得有子节点。
@@ -228,7 +233,8 @@ class TurbineSpec:
     number_of_blades: int = DESIGN_DEFAULTS["number_of_blades"]
     power_control: int = DESIGN_DEFAULTS["power_control"]
     cert: dict[str, Any] = field(default_factory=lambda: dict(CERT_DEFAULTS))
-    # 以下元参数无库级落点（GUI 建型同样不落库），仅进 plan.json 存档：
+    # 元参数：hub_height 自 item5 起落 WTTypeHub（可用高度行 + 默认行标记）；
+    # elevation 仍无库级落点（WTType/WTTypeHub 都没有海拔列），只进 plan.json 存档。
     hub_height: Optional[float] = None
     elevation: Optional[float] = None
 
@@ -371,6 +377,14 @@ class WritePlan:
     # on-existing=replace：旧同名行改名归档后的身份（{id, old_name, archived_name}）。
     # 空 dict = 本次没有归档旧行（fail/skip/库内不存在）。
     replaced: dict[str, Any] = field(default_factory=dict)
+    # item5（2026-11-30）：制造商/产能/轮毂高度的落库身份（都可能为空 = 本次无该类行）。
+    manufacturer_name: str = ""
+    manufacturer_id: str = ""
+    manufacturer_created: bool = False     # True = 本次新建 WTTypeManufacturer 行
+    productivity_id: str = ""
+    hub_row_ids: list[str] = field(default_factory=list)
+    hub_heights: list[float] = field(default_factory=list)
+    default_hub_height: Optional[float] = None
 
     # --- 单表兼容视图（老调用方读单数属性；多表时 = 第一套）-------------------
     @property
@@ -417,6 +431,18 @@ class WritePlan:
             "wtg": self.wtg.to_meta(),
             "not_persisted": dict(self.not_persisted),
             "replaced": dict(self.replaced),
+            "manufacturer": ({
+                "name": self.manufacturer_name,
+                "id": self.manufacturer_id,
+                "created": self.manufacturer_created,
+                "productivity_id": self.productivity_id,
+            } if self.manufacturer_id else None),
+            "hubs": {
+                "row_ids": list(self.hub_row_ids),
+                "heights": list(self.hub_heights),
+                "default_height": self.default_hub_height,
+                "collection_id": self.hub_collection_id,
+            },
         }
 
 
@@ -1971,6 +1997,65 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
     if not resolved_owner:
         return ImportResult(False, ImportCode.DB_GUARD, "无法确定 OwnerId: " + (owner_err or "unknown"))
 
+    # ---- item5：制造商（WTTypeManufacturer + WTTypeManufacturerProductivity）----
+    # GUI（MBAWTTManufacturerWindTurbineTypesCreatorViewModel.Reset）默认
+    # Productivity=0.0 / IsAutomatic=0；WTTypeManufacturer 按 Name 复用（迁移
+    # 20171210 也是 SELECT DISTINCT Manufacturer 建同名行），没有时才新建。
+    manufacturer_name = str(wtg.manufacturer or "").strip()
+    manufacturer_id = ""
+    manufacturer_created = False
+    productivity_id = ""
+    if manufacturer_name:
+        try:
+            manu_rows = _query_rows(
+                db,
+                "SELECT TOP 2 Id FROM dbo.WTTypeManufacturer WHERE Name="
+                + mw._sql_text(manufacturer_name) + ";")
+        except Exception as exc:
+            return ImportResult(False, ImportCode.DB_GUARD,
+                                "无法查询制造商: {}".format(exc))
+        if len(manu_rows) > 1:
+            return ImportResult(
+                False, ImportCode.DB_GUARD,
+                "制造商同名行不唯一（{}），无法确定复用哪一行；请人工清理后重试"
+                .format(manufacturer_name))
+        if manu_rows:
+            manufacturer_id = str(manu_rows[0][0]).strip()
+        else:
+            manufacturer_id = str(uuid.uuid4())
+            manufacturer_created = True
+        productivity_id = str(uuid.uuid4())
+
+    # ---- item5：可用轮毂高度（WTTypeHub 行，同一 WTTypeHubCollection 归组）----
+    # 可用高度 = .wtg SuggestedHeights（去重、正数）；没有就用 --hub-height；
+    # 两者都没有按用户口径 125 m。默认高度 = --hub-height（项目解析值优先），
+    # 否则取可用高度第一个；默认值不在列表里时补进去（MUP 需默认值可选）。
+    hub_heights: list[float] = []
+    for raw in wtg.suggested_heights or []:
+        try:
+            height = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if height > 0 and not any(abs(height - seen) <= 1e-9 for seen in hub_heights):
+            hub_heights.append(height)
+    default_hub: Optional[float] = None
+    if spec.hub_height is not None:
+        try:
+            candidate = float(spec.hub_height)
+        except (TypeError, ValueError):
+            candidate = None
+        if candidate is not None and candidate > 0:
+            default_hub = candidate
+    if not hub_heights:
+        hub_heights = [default_hub if default_hub is not None else 125.0]
+    if default_hub is None:
+        default_hub = hub_heights[0]
+    if not any(abs(default_hub - seen) <= 1e-9 for seen in hub_heights):
+        hub_heights.append(default_hub)
+    hub_rows = [{"id": str(uuid.uuid4()), "height": float(height),
+                 "default": abs(float(height) - default_hub) <= 1e-9}
+                for height in hub_heights]
+
     ids = {k: str(uuid.uuid4()) for k in (
         "wttype", "design", "cert", "version", "hub", "doc",
         "power_coll", "thrust_coll", "noise_freq_coll", "noise_ws_coll")}
@@ -2004,7 +2089,25 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
         "INSERT INTO dbo.WTTypeCurveCollection (Id,Discriminator) VALUES ("
         f"{_sql_literal(ids['noise_ws_coll'])},{_sql_literal(DISC_NOISE_COLL)});")
     stmts.append(f"INSERT INTO dbo.WTTypeHubCollection (Id) VALUES ({_sql_literal(ids['hub'])});")
+    # 轮毂高度行：全部挂在本次集合下；默认行以 DefaultWTTypeHubCollection_Id=集合Id
+    # 标记（FK 实测指向 WTTypeHubCollection.Id；迁移 201910291756065_WTTTropical 同口径）。
+    for hub in hub_rows:
+        stmts.append(
+            "INSERT INTO dbo.WTTypeHub (Id,Height,DefaultWTTypeHubCollection_Id,"
+            "WTTypeHubCollection_Id) VALUES ("
+            f"{_sql_literal(hub['id'])},{_sql_float(hub['height'])},"
+            f"{_sql_literal(ids['hub']) if hub['default'] else 'NULL'},"
+            f"{_sql_literal(ids['hub'])});")
     stmts.append(f"INSERT INTO dbo.WTTypeDocumentCollection (Id) VALUES ({_sql_literal(ids['doc'])});")
+    if manufacturer_created:
+        # 复用既有制造商时不写这一行（名字已是唯一复用键）；Description/文档留空与
+        # GUI 新建一致，Creation/Modification/Owner 与 WTType 同口径。
+        stmts.append(
+            "INSERT INTO dbo.WTTypeManufacturer (Id,Name,Description,Documents_Id,"
+            "CreationDate,ModificationDate,CreatorId,OwnerId) VALUES ("
+            f"{_sql_literal(manufacturer_id)},{mw._sql_text(manufacturer_name)},"
+            "NULL,NULL,SYSDATETIME(),SYSDATETIME(),"
+            f"{_sql_literal(resolved_owner)},{_sql_literal(resolved_owner)});")
     stmts.append(
         "INSERT INTO dbo.WTTypeCertification (Id,CertificationNorm,WohlerExponent,SpeedClass,"
         "TurbulenceClass,Vref,Iref,MaximumInflowAngle,MinimumWindShearExponent,"
@@ -2059,6 +2162,14 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
         f"{_sql_literal(ids['noise_freq_coll'])},{_sql_literal(ids['noise_ws_coll'])},"
         "SYSDATETIME(),SYSDATETIME()," + _sql_literal(resolved_owner) + "," +
         _sql_literal(resolved_owner) + f",{int(spec.access_level)});")
+    if manufacturer_id:
+        # 每机型一行（GUI Reset 默认 Productivity=0.0 / IsAutomatic=0）；WTType_Id
+        # 是 FK，必须排在 WTType 之后。
+        stmts.append(
+            "INSERT INTO dbo.WTTypeManufacturerProductivity (Id,Productivity,IsAutomatic,"
+            "WTTypeManufacturer_Id,WTType_Id) VALUES ("
+            f"{_sql_literal(productivity_id)},0.0,0,{_sql_literal(manufacturer_id)},"
+            f"{_sql_literal(ids['wttype'])});")
     stmts.append(
         "INSERT INTO dbo.WTTypeVersion (Id,Name,Description,CreationDateTime,ModificationDateTime,"
         "CreationUserId,ModificationUserId,Type,WTType_Id) VALUES ("
@@ -2073,12 +2184,19 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
     rollback = (
         "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;\n"
         f"DELETE FROM dbo.WTTypeVersion WHERE Id={_sql_literal(ids['version'])};\n"
-        f"DELETE FROM dbo.WTType WHERE Id={_sql_literal(ids['wttype'])};\n"
+        + (f"DELETE FROM dbo.WTTypeManufacturerProductivity WHERE Id={_sql_literal(productivity_id)};\n"
+           if productivity_id else "")
+        + f"DELETE FROM dbo.WTType WHERE Id={_sql_literal(ids['wttype'])};\n"
         "DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN ("
         f"{_sql_literal(ids['power_coll'])},{_sql_literal(ids['thrust_coll'])});\n"
         f"DELETE FROM dbo.WTTypeDesign WHERE Id={_sql_literal(ids['design'])};\n"
         f"DELETE FROM dbo.WTTypeCertification WHERE Id={_sql_literal(ids['cert'])};\n"
-        f"DELETE FROM dbo.WTTypeHubCollection WHERE Id={_sql_literal(ids['hub'])};\n"
+        f"DELETE FROM dbo.WTTypeHub WHERE WTTypeHubCollection_Id={_sql_literal(ids['hub'])};\n"
+        + (f"DELETE FROM dbo.WTTypeManufacturer WHERE Id={_sql_literal(manufacturer_id)}"
+           " AND NOT EXISTS (SELECT 1 FROM dbo.WTTypeManufacturerProductivity WHERE "
+           f"WTTypeManufacturer_Id={_sql_literal(manufacturer_id)});\n"
+           if manufacturer_created else "")
+        + f"DELETE FROM dbo.WTTypeHubCollection WHERE Id={_sql_literal(ids['hub'])};\n"
         f"DELETE FROM dbo.WTTypeDocumentCollection WHERE Id={_sql_literal(ids['doc'])};\n"
         "DELETE FROM dbo.WTTypeCurveCollection WHERE Id IN ("
         f"{_sql_literal(ids['power_coll'])},{_sql_literal(ids['thrust_coll'])},"
@@ -2094,10 +2212,9 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
     rollback += "COMMIT;\n"
 
     not_persisted = {k: v for k, v in {
-        "hub_height_m": spec.hub_height,
+        # 海拔仍无库级落点（WTType/WTTypeHub 都没有海拔列），只进 plan.json；
+        # 制造商/轮毂高度自 item5 起已落 WTTypeManufacturer/WTTypeHub 行。
         "elevation_m": spec.elevation,
-        "manufacturer": wtg.manufacturer,
-        "suggested_heights": list(wtg.suggested_heights),
         "wtg_file": str(wtg.path),
     }.items() if v not in (None, [], "")}
     plan = WritePlan(
@@ -2114,15 +2231,35 @@ def build_plan(spec: TurbineSpec, wtg: WindTurbineFile, derived: DerivedDesign,
                 for row in rows],
         owner_id=resolved_owner,
         sql=sql, rollback_sql=rollback, not_persisted=not_persisted,
-        replaced=dict(replaced))
+        replaced=dict(replaced),
+        manufacturer_name=manufacturer_name,
+        manufacturer_id=manufacturer_id,
+        manufacturer_created=manufacturer_created,
+        productivity_id=productivity_id,
+        hub_row_ids=[hub["id"] for hub in hub_rows],
+        hub_heights=[hub["height"] for hub in hub_rows],
+        default_hub_height=default_hub)
     return ImportResult(True, ImportCode.OK, "写入计划已生成",
                         data={"plan": plan.to_dict(), "plan_obj": plan})
+
+
+def _verify_count(db: str, label: str, sql: str, expected: int) -> Optional[str]:
+    """写后校验的单值计数检查：返回错误文本，None = 通过。"""
+    try:
+        rows = _query_rows(db, sql)
+    except Exception as exc:
+        return f"写后校验查询失败（{label}）: {exc}"
+    got = str(rows[0][0]).strip() if rows and rows[0] else "无返回"
+    if got != str(expected):
+        return f"写后校验不一致（{label}）: got={got} expected={expected}"
+    return None
 
 
 def _verify(db: str, plan: WritePlan) -> ImportResult:
     """写后校验：各表计数 + **按集合**分别计数 = N + 每条曲线两条 blob 逐字节比对。
 
     P1-11：曲线行数不再写死 2——N 条曲线 = 每个集合 N 行，blob 比对覆盖 N x 2 条。
+    item5：制造商/产能行、轮毂高度行与默认标记另行逐项校验。
     """
     curves = plan.curves
     n = len(curves)
@@ -2177,6 +2314,46 @@ def _verify(db: str, plan: WritePlan) -> ImportResult:
                 return ImportResult(
                     False, ImportCode.VERIFY,
                     f"blob 写入比对不一致: 第 {idx}/{n} 条曲线（AirDensity={curve.air_density}）{mode}")
+    # item5：制造商/产能/轮毂高度的行级校验（单值计数，失败即回滚）。
+    if plan.manufacturer_id:
+        error = _verify_count(
+            db, "制造商行",
+            "SELECT COUNT(*) FROM dbo.WTTypeManufacturer WHERE Id=%s AND Name=%s;"
+            % (_sql_literal(plan.manufacturer_id), mw._sql_text(plan.manufacturer_name)),
+            1)
+        if error:
+            return ImportResult(False, ImportCode.VERIFY, error)
+        error = _verify_count(
+            db, "制造商产能行",
+            "SELECT COUNT(*) FROM dbo.WTTypeManufacturerProductivity WHERE Id=%s "
+            "AND WTTypeManufacturer_Id=%s AND WTType_Id=%s;"
+            % (_sql_literal(plan.productivity_id),
+               _sql_literal(plan.manufacturer_id), _sql_literal(plan.wttype_id)),
+            1)
+        if error:
+            return ImportResult(False, ImportCode.VERIFY, error)
+    if plan.hub_heights:
+        hub_lit = _sql_literal(plan.hub_collection_id)
+        error = _verify_count(
+            db, "轮毂高度行数",
+            "SELECT COUNT(*) FROM dbo.WTTypeHub WHERE WTTypeHubCollection_Id=%s;"
+            % hub_lit, len(plan.hub_heights))
+        if error:
+            return ImportResult(False, ImportCode.VERIFY, error)
+        error = _verify_count(
+            db, "默认轮毂高度行",
+            "SELECT COUNT(*) FROM dbo.WTTypeHub WHERE WTTypeHubCollection_Id=%s "
+            "AND DefaultWTTypeHubCollection_Id=%s;" % (hub_lit, hub_lit), 1)
+        if error:
+            return ImportResult(False, ImportCode.VERIFY, error)
+        for height in plan.hub_heights:
+            error = _verify_count(
+                db, "轮毂高度 {}".format(height),
+                "SELECT COUNT(*) FROM dbo.WTTypeHub WHERE WTTypeHubCollection_Id=%s "
+                "AND Height=%s;" % (hub_lit, _sql_float(height)), 1)
+            if error:
+                return ImportResult(False, ImportCode.VERIFY, error)
+
     if plan.replaced:
         # on-existing=replace：旧行必须已改名归档，新行必须唯一占用原名；否则回滚。
         try:
@@ -2362,7 +2539,8 @@ def _rebuild_curve_inputs(collected: list[tuple[CurveSet, str]], work: Path,
 
 def _version_wtg_meta(first_meta: Optional[dict], spec: TurbineSpec,
                       wtg: Optional[WindTurbineFile]) -> dict:
-    """add-version 的 not_persisted 取数（无库级落点的元参数只进 plan.json）。"""
+    """add-version 的 plan.json 元参数：这些**类型级**字段由首建路径落库
+    （制造商/轮毂高度见 build_plan item5），add-version 不动，仅在此留档。"""
     meta: dict[str, Any] = {}
     if first_meta:
         for key in ("manufacturer", "suggested_heights"):
@@ -2650,7 +2828,7 @@ def run(spec: TurbineSpec, wtg_path: Path, db: str, apply: bool,
 #     表明规则最终挂在综合对象（CurtailmentConstraints.WRAAnalysis_Id）上，并按元素
 #     （WRAAnalysisElementsWT_CurtailmentConstraints）生效；不是风机类型子表。
 #   · 本实现因此写在综合作用域：mup_turbine_import 里追加 --curtailment-json 分支，
-#     既有 --wtg 导入路径与 12 行计划形状零变化。
+#     既有 --wtg 导入路径的计划形状不受本分支影响。
 DISC_WT_ELEMENT = "MTDWRAAnalysisWTConfiguration"
 DISC_CURTAILMENT_CONSTRAINT = "MTDCurtailmentConstraint"
 DISC_CONDITION_FLOAT = "MTDConditionFloat"
@@ -3368,7 +3546,7 @@ def run_curtailment(payload: dict[str, Any], db: str, apply: bool,
 
 # --- CLI --------------------------------------------------------------------
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="风机类型导入（模式 B）：.wtg 解析 + blob 重建 + 12 行落库")
+    p = argparse.ArgumentParser(description="风机类型导入（模式 B）：.wtg 解析 + blob 重建 + 基础子树/制造商/轮毂高度落库")
     p.add_argument("--wtg",
                    help="Windographer .wtg 路径（原文不留存）；一张 PerformanceTable = "
                         "一个空气密度的一套功率+推力曲线，根下多张 = 多密度（P1-11）；"
@@ -3400,7 +3578,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         "wtg / air-density / version-name；每个来源一个 .wtg（可自带多张表）")
     p.add_argument("--locale-lcid", type=int, default=DEFAULT_LOCALE_LCID,
                    help="blob DataSet.Locale LCID（默认 30724=zh，与 GUI SelectedCulture 一致）")
-    p.add_argument("--hub-height", type=float, help="轮毂高度（无库级落点，仅记入 plan.json）")
+    p.add_argument("--hub-height", type=float,
+                    help="默认轮毂高度 m（落 WTTypeHub 默认行；缺省用 .wtg SuggestedHeights，"
+                         "都没有按 125 m）")
     p.add_argument("--elevation", type=float, help="海拔（无库级落点，仅记入 plan.json）")
     p.add_argument("--owner-id")
     p.add_argument("--owner-login",

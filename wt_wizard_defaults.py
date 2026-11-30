@@ -115,6 +115,15 @@ MIXED_TYPE_MODE_GLOBAL = "global"
 MIXED_TYPE_MODE_MIXED = "mixed"
 MIXED_TYPE_PARAM_TYPES = "elementTypes"
 MIXED_TYPE_PARAM_VERSIONS = "elementVersions"
+# 绘图元素（MTDElementMapping）的两套设置与风机元素分开落盘（2026-11-30 用户口径：
+# MUP 自定义风场里「应用于绘图的风机类型」与「风机对应的风机类型」是两个设置）。
+# 工作簿把它们搬到 mapping-types / mapping-versions（写者 --mapping-type /
+# --mapping-version 逐绘图元素选快照）；未显式设置时由绘制器按「绘图默认机型」
+# （synthesisDrawingType → 全局机型）或唯一机型自动挂。
+MIXED_TYPE_PARAM_MAPPING_TYPES = "mappingTypes"
+MIXED_TYPE_PARAM_MAPPING_VERSIONS = "mappingVersions"
+MIXED_KIND_TURBINE = "turbine"
+MIXED_KIND_DRAWING = "drawing"
 
 MIXED_STATUS_READY = "就绪"
 MIXED_STATUS_NO_TYPE = "未覆盖：无机型"
@@ -127,6 +136,8 @@ MIXED_STATUS_VERSION_UNVERIFIED = "版本未校验（机型库未扫描）"
 MIXED_STATUS_TYPE_UNVERIFIED = "机型未校验（机型库未扫描）"
 MIXED_STATUS_GLOBAL_VERSION_NOT_IN_TYPE = "全局固定版本不属于机型"
 MIXED_STATUS_GLOBAL_VERSION_NOT_IN_PROJECT = "全局固定版本不在项目 .wtg"
+MIXED_STATUS_DRAWING_AUTO = "自动：全部风机同一机型"
+MIXED_STATUS_DRAWING_UNRESOLVED = "绘图机型未指定：存在多个机型"
 
 
 def mixed_mapping(value) -> dict:
@@ -159,16 +170,27 @@ def mixed_type_params(params):
 
     有任一显式映射就按 mixed 处理（旧项目/手改 JSON 没写 elementTypeMode 时
     不能因为缺开关就丢掉映射）；没有映射时只认显式 "mixed"，其余一律 global。
+    绘图元素映射（mappingTypes/mappingVersions）也参与模式判定，见
+    mapping_type_params。
     """
     params = params if isinstance(params, dict) else {}
     types_map = mixed_mapping(params.get(MIXED_TYPE_PARAM_TYPES))
     versions_map = mixed_mapping(params.get(MIXED_TYPE_PARAM_VERSIONS))
+    drawing_types_map, drawing_versions_map = mapping_type_params(params)
     mode = _text(params.get(MIXED_TYPE_MODE_KEY)).lower()
-    if mode == MIXED_TYPE_MODE_MIXED or types_map or versions_map:
+    if (mode == MIXED_TYPE_MODE_MIXED or types_map or versions_map
+            or drawing_types_map or drawing_versions_map):
         mode = MIXED_TYPE_MODE_MIXED
     else:
         mode = MIXED_TYPE_MODE_GLOBAL
     return mode, types_map, versions_map
+
+
+def mapping_type_params(params):
+    """(绘图元素机型映射, 绘图元素版本映射)——「应用于绘图的风机类型/版本」。"""
+    params = params if isinstance(params, dict) else {}
+    return (mixed_mapping(params.get(MIXED_TYPE_PARAM_MAPPING_TYPES)),
+            mixed_mapping(params.get(MIXED_TYPE_PARAM_MAPPING_VERSIONS)))
 
 
 def project_type_versions(summary) -> dict:
@@ -242,20 +264,34 @@ def _mixed_row_status(type_name, explicit_version, global_version,
 
 def mixed_type_plan(elements, params, project_index=None, library_index=None,
                     global_type=None, global_version=None,
-                    library_mode=None) -> dict:
+                    library_mode=None, drawing_elements=None,
+                    drawing_default_type=None) -> dict:
     """逐元素混排的完整判定（界面表格、状态栏与启动门禁共用）。
 
     `library_index` 为 None 表示目标库还没扫描（只按项目 .wtg 校验）；传 dict
     表示已扫描，机型/版本按目标库硬校验。未知一律停在「未校验」，不升级为冲突
     ——写者仍会 fail-closed，界面不越权替写者裁决。
+
+    `drawing_elements`（绘图元素 label 清单；None = 不参与计划，门禁用不到）：
+    「应用于绘图的风机类型」与风机元素分开判定。绘图机型解析顺序与工作簿/
+    写者同源：显式 mappingTypes → 绘图默认机型（synthesisDrawingType，工作簿
+    缺省回落全局机型）→ 全部元素机型恰 1 个时自动挂；仍无法确定才 fail-closed。
+    `drawing_default_type` 由调用方按 synthesisDrawingType/全局机型算好传入，
+    本模块不猜界面默认值。
     """
     params = params if isinstance(params, dict) else {}
     mode, types_map, versions_map = mixed_type_params(params)
+    drawing_types_map, drawing_versions_map = mapping_type_params(params)
     names = []
     for name in elements or []:
         text = _text(name)
         if text and text not in names:
             names.append(text)
+    drawing_names = []
+    for name in drawing_elements or []:
+        text = _text(name)
+        if text and text not in drawing_names and text not in names:
+            drawing_names.append(text)
     if global_type is None:
         global_type = _text(params.get("turbineType"))
     if global_version is None:
@@ -266,7 +302,13 @@ def mixed_type_plan(elements, params, project_index=None, library_index=None,
     project_index = project_index if isinstance(project_index, dict) else {}
     if library_index is not None and not isinstance(library_index, dict):
         library_index = None
-    stale = sorted((set(types_map) | set(versions_map)) - set(names))
+    stale_keys = (set(types_map) | set(versions_map)) - set(names)
+    if drawing_elements is not None:
+        # 只有调用方给了绘图元素清单才判绘图键是否遗留；门禁（没有绘图清单）
+        # 不能把已保存的 mappingTypes 错报成「本文件夹不存在」。
+        stale_keys |= ((set(drawing_types_map) | set(drawing_versions_map))
+                       - set(drawing_names))
+    stale = sorted(stale_keys)
     rows = []
     type_set = set()
     snapshots = set()
@@ -312,6 +354,7 @@ def mixed_type_plan(elements, params, project_index=None, library_index=None,
             conflicts += 1
         rows.append({
             "element": name,
+            "kind": MIXED_KIND_TURBINE,
             "type": eff_type,
             "version": eff_version,
             "explicit_type": explicit_type,
@@ -321,6 +364,66 @@ def mixed_type_plan(elements, params, project_index=None, library_index=None,
             "problem": problem,
             "uncovered": row_uncovered,
         })
+    if drawing_names:
+        # 绘图机型解析顺序与工作簿 fill 一致：显式 → 绘图默认机型 → 唯一机型自动。
+        element_types = set(type_set)
+        explicit_drawing = {drawing_types_map[name] for name in drawing_names
+                            if drawing_types_map.get(name)}
+        union = element_types | explicit_drawing
+        drawing_default = _text(drawing_default_type)
+        for name in drawing_names:
+            explicit_type = drawing_types_map.get(name, "")
+            explicit_version = drawing_versions_map.get(name, "")
+            if explicit_type:
+                eff_type = explicit_type
+                source = ("显式机型+版本（绘图）" if explicit_version
+                          else "显式机型（绘图）")
+            elif drawing_default:
+                eff_type = drawing_default
+                source = ("显式版本（绘图默认机型）" if explicit_version
+                          else "绘图默认机型")
+            elif len(union) == 1:
+                eff_type = next(iter(union))
+                source = "自动：唯一机型"
+            else:
+                eff_type = ""
+                source = "未指定"
+            eff_version = explicit_version or global_version
+            if not eff_type:
+                # 全局模式与风机行同口径：还没填机型 = 未覆盖，不算冲突。
+                status = ("统一机型（未填机型）"
+                          if mode == MIXED_TYPE_MODE_GLOBAL
+                          else MIXED_STATUS_DRAWING_UNRESOLVED)
+                problem = mode != MIXED_TYPE_MODE_GLOBAL
+                row_uncovered = True
+            else:
+                status, problem = _mixed_row_status(
+                    eff_type, explicit_version, global_version, library_mode,
+                    project_index, library_index)
+                if (not problem and not explicit_type and not drawing_default
+                        and len(union) == 1):
+                    status = MIXED_STATUS_DRAWING_AUTO
+                row_uncovered = False
+            if eff_type:
+                covered += 1
+                type_set.add(eff_type)
+                snapshots.add((eff_type, eff_version))
+            if row_uncovered:
+                uncovered += 1
+            elif problem:
+                conflicts += 1
+            rows.append({
+                "element": name,
+                "kind": MIXED_KIND_DRAWING,
+                "type": eff_type,
+                "version": eff_version,
+                "explicit_type": explicit_type,
+                "explicit_version": explicit_version,
+                "source": source,
+                "status": status,
+                "problem": problem,
+                "uncovered": row_uncovered,
+            })
     conflicts += len(stale)
     return {
         "mode": mode,
@@ -329,7 +432,7 @@ def mixed_type_plan(elements, params, project_index=None, library_index=None,
         "type_count": len(type_set),
         "snapshot_count": len(snapshots),
         "covered": covered,
-        "total": len(names),
+        "total": len(names) + len(drawing_names),
         "uncovered": uncovered,
         "conflicts": conflicts,
         "problems": uncovered + conflicts,

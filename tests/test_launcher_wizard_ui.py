@@ -1909,8 +1909,21 @@ class WizardPanelHarness(unittest.TestCase):
                     "synthesis_strong_wind_threshold",
                     "synthesis_rews_rotor_segments",
                     "synthesis_large_park_z0",
-                    "synthesis_iec_turbulence_curtailment_coeff"):
+                    "synthesis_iec_turbulence_curtailment_coeff",
+                    # item4：混排页签的「应用于绘图的风机类型/版本」也要贯通到生成器
+                    "mapping_types", "mapping_versions"):
             self.assertIn(key, WT_Launcher.WIZARD_BUILD_OVERRIDE_KEYS)
+
+    def test_param_overrides_map_drawing_mapping(self):
+        """mappingTypes/mappingVersions（绘图元素）与 elementTypes 分开转发。"""
+        overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
+            "elementTypes": {"W1": "WT_A"},
+            "mappingTypes": {"Mapping(1)": "WT_B"},
+            "mappingVersions": {"Mapping(1)": "v2"},
+        })
+        self.assertEqual(overrides["element_types"], {"W1": "WT_A"})
+        self.assertEqual(overrides["mapping_types"], {"Mapping(1)": "WT_B"})
+        self.assertEqual(overrides["mapping_versions"], {"Mapping(1)": "v2"})
 
     def test_advanced_detailed_settings_save_and_reload(self):
         """综合页 5 个新字段：界面填写 → 保存 → project.params.json 原样落盘。"""

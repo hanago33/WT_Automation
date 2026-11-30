@@ -4461,13 +4461,19 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         "Id": _lit(co_id), "Discriminator": _lit(DISC_WRA_OBJECT),
         "Micro_AtlasId": "NULL", "CFD_Id": "NULL", "Parent_Id": _lit(case_id)}))
     # 每座测风塔 1 行气象配置（单塔旧路径时就是参考塔那 1 行）。
-    # AlphaSigmaCoefficient 仍写 NULL：三种取值并存，语义属既有 unknown（文档 §3）。
+    # AlphaSigmaCoefficient 的 GUI 语义（2026-11-30 IL 取证，
+    # MTDWRAAnalysisClimatologyViewModel.SetAndFillFromAsync/ApplyToModel）：勾选态由
+    # 「非空 AlphaSigmaCoefficient 的配置行数」反推——0 行=默认、1 行=某测风塔、
+    # ≥2 行=组合。所以 ≥2 塔必须逐行写 1.0（组合；GUI 组合模式对没有自身 AlphaSigma
+    # 的气象项按 1.0 填充），单塔写 NULL（默认）。IEC_DefaultAlphaSigma（Parameters
+    # 默认键，0.2）与这一列无关，不要拿它填。
+    alpha_sigma = "1.0" if len(climato_rows) >= 2 else "NULL"
     for row in climato_rows:
         stmts.append(_insert("WRAAnalysisClimatologyConfiguration", {
             "Id": _lit(row["cc_id"]), "ComputationId": _num(row["computation_id"]),
             "UseTurbulence": _num(int(row["use_turbulence"])),
             "SelectedHeight": _num(row["height"]),
-            "AlphaSigmaCoefficient": "NULL",
+            "AlphaSigmaCoefficient": alpha_sigma,
             "Climatology_Id": _lit(row["climatology_id"]),
             "Element_Id": _lit(row["element_id"])}))
     stmts.append(_insert("WRAAnalysis", {
@@ -5276,7 +5282,8 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
         # 气象配置：逐行逐列比对计划期冻结的每塔映射（单塔时就是旧的那 1 行）。
         # 参考行 = WRAAnalysis.ReferenceClimatology_Id 指向的那行（plan.climato_config_id）。
         cc = _rows(db, (
-            "SELECT Id, UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, ComputationId "
+            "SELECT Id, UseTurbulence, SelectedHeight, Climatology_Id, Element_Id, "
+            "ComputationId, AlphaSigmaCoefficient "
             "FROM dbo.WRAAnalysisClimatologyConfiguration WHERE Id IN (" + cc_id_lits + ");"))
         expected_cc = ({r["cc_id"]: r for r in climato_rows} if climato_rows else
                        {plan.climato_config_id: {
@@ -5286,6 +5293,9 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
                            "climatology_id": None,
                            "element_id": plan.reference_element_id,
                            "computation_id": None}})
+        # 组合态判据与写入同源：≥2 塔逐行 1.0，单塔/旧路径 NULL（GUI 由非空行数
+        # 反推 默认/某塔/组合；单塔写 1.0 会被 GUI 误判成「某测风塔」）。
+        alpha_expected = 1.0 if len(climato_rows) >= 2 else None
         by_id = {r[0]: r for r in cc}
         checks["climato_config"] = bool(cc) and len(cc) == len(expected_cc)
         for cc_id_value, exp in expected_cc.items():
@@ -5310,6 +5320,13 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
                 break
             if (exp["computation_id"] is not None
                     and not _token_matches(got[5], _num(exp["computation_id"]))):
+                checks["climato_config"] = False
+                break
+            if alpha_expected is None:
+                if str(got[6]).strip().upper() != "NULL":
+                    checks["climato_config"] = False
+                    break
+            elif not _token_matches(got[6], _num(alpha_expected)):
                 checks["climato_config"] = False
                 break
 

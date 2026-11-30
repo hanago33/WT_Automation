@@ -168,7 +168,7 @@ class TestPlanAndVerifyNCurves(unittest.TestCase):
             self.assertEqual(len({c.power_curve_id for c in plan.curves}), 2)
             inserts = [line.split("INSERT INTO dbo.", 1)[1].split(" ", 1)[0]
                        for line in plan.sql.splitlines() if "INSERT INTO dbo." in line]
-            self.assertEqual(len(inserts), 14)          # 12 + 2 条曲线
+            self.assertEqual(len(inserts), 17)          # 12 + 2 条曲线 + item5 三行
             self.assertEqual(inserts.count("WTTypeCurve"), 4)   # 2 密度 x 功率/推力
             self.assertEqual(inserts.count("WTTypeCurveCollection"), 4)  # 集合仍只 4 个
             # 两条曲线都指向同一个集合：集合行自身 1 + 两条曲线 2 + WTType 1 = 4 次
@@ -195,7 +195,7 @@ class TestPlanAndVerifyNCurves(unittest.TestCase):
             self.assertEqual(plan.curve_count, 1)
             inserts = [line.split("INSERT INTO dbo.", 1)[1].split(" ", 1)[0]
                        for line in plan.sql.splitlines() if "INSERT INTO dbo." in line]
-            self.assertEqual(len(inserts), 12)
+            self.assertEqual(len(inserts), 15)   # 12 + item5（制造商/产能/轮毂高度）
             self.assertEqual(plan.air_density, 1.225)
             self.assertIn("'Cp0.429'", plan.sql)
 
@@ -225,8 +225,10 @@ class TestPlanAndVerifyNCurves(unittest.TestCase):
             plan = self._plan(self._inputs(), tmp)
             order = [line.split("DELETE FROM dbo.", 1)[1].split(" ", 1)[0]
                      for line in plan.rollback_sql.splitlines() if "DELETE FROM dbo." in line]
-            self.assertEqual(order, ["WTTypeVersion", "WTType", "WTTypeCurve", "WTTypeDesign",
-                                     "WTTypeCertification", "WTTypeHubCollection",
+            self.assertEqual(order, ["WTTypeVersion", "WTTypeManufacturerProductivity",
+                                     "WTType", "WTTypeCurve", "WTTypeDesign",
+                                     "WTTypeCertification", "WTTypeHub",
+                                     "WTTypeManufacturer", "WTTypeHubCollection",
                                      "WTTypeDocumentCollection", "WTTypeCurveCollection"])
             self.assertIn("DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id IN (",
                           plan.rollback_sql)
@@ -250,8 +252,9 @@ class TestPlanAndVerifyNCurves(unittest.TestCase):
             self.assertEqual(res.data["counts"], [1, 1, 1, 1, 1, 1, 4, 2, 2])
             self.assertEqual(res.data["curve_count"], 2)
             self.assertEqual(res.data["densities"], [1.225, 1.0])
-            # 1 次计数 + N x 2 次 blob 比对
-            self.assertEqual(len(seen), 1 + 4)
+            # 1 次计数 + N x 2 次 blob 比对 + item5 5 次单值计数（制造商/产能/轮毂行数/
+            # 默认行/逐个高度）
+            self.assertEqual(len(seen), 1 + 4 + 5)
 
     def test_verify_reports_which_curve_drifted(self):
         with tempfile.TemporaryDirectory() as tmp:

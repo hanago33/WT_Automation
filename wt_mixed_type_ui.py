@@ -6,11 +6,18 @@
 
     {"elementTypeMode": "mixed",
      "elementTypes": {"JWD1": "WT6250D220_A.4", ...},
-     "elementVersions": {"JWD1": "华润Ⅰ类-0.429", ...}}
+     "elementVersions": {"JWD1": "华润Ⅰ类-0.429", ...},
+     "mappingTypes": {"Mapping(1)": "WT5000D220", ...},
+     "mappingVersions": {"Mapping(1)": "某版本", ...}}
 
-未显式设置的元素由工作簿生成器按全局机型补齐（写者要求 --element-type 覆盖
-该综合全部风机元素）；elementVersions 可只给一部分元素，其余回退到
+未显式设置的风机元素由工作簿生成器按全局机型补齐（写者要求 --element-type
+覆盖该综合全部风机元素）；elementVersions 可只给一部分元素，其余回退到
 synthesisWtTypeVersion。克隆行（Wohler m=4/10）继承首种子，不接受单独版本。
+
+绘图元素（drawing_elements，通常只有 Mapping(1)）对应 MUP 自定义风场里的
+「应用于绘图的风机类型」：未显式设置时按绘图默认机型（synthesisDrawingType，
+缺省回落全局机型）或「全部元素恰 1 个机型」自动挂；显式值优先，独立于
+「风机对应的风机类型」。
 """
 import tkinter as tk
 from tkinter import ttk
@@ -65,7 +72,8 @@ class MixedTypeSelector(tk.Frame):
 
     def __init__(self, parent, elements, params, project_index=None, theme=None,
                  global_type_getter=None, global_version_getter=None,
-                 library_mode_getter=None, library_index_getter=None):
+                 library_mode_getter=None, library_index_getter=None,
+                 drawing_elements=None, drawing_default_type_getter=None):
         theme = theme or wt_theme.get_palette()
         super().__init__(parent, bg=theme["bg"])
         self.theme = theme
@@ -74,16 +82,22 @@ class MixedTypeSelector(tk.Frame):
             text = str(name or "").strip()
             if text and text not in self.elements:
                 self.elements.append(text)
+        self.drawing_elements = drawing_elements
         mode, types_map, versions_map = wwd.mixed_type_params(params)
+        drawing_types_map, drawing_versions_map = wwd.mapping_type_params(params)
         self.mode_var = tk.StringVar(value=mode)
         self.element_types = dict(types_map)
         self.element_versions = dict(versions_map)
+        self.mapping_types = dict(drawing_types_map)
+        self.mapping_versions = dict(drawing_versions_map)
         self.checked = set()
         self.project_index = project_index if isinstance(project_index, dict) else {}
         self._global_type_getter = global_type_getter or (lambda: "")
         self._global_version_getter = global_version_getter or (lambda: "")
         self._library_mode_getter = library_mode_getter or (lambda: False)
         self._library_index_getter = library_index_getter or (lambda: None)
+        self._drawing_default_type_getter = (
+            drawing_default_type_getter or (lambda: ""))
         self.filter_var = tk.StringVar()
         self.status_var = tk.StringVar()
         self.summary_var = tk.StringVar()
@@ -97,6 +111,20 @@ class MixedTypeSelector(tk.Frame):
         self.refresh()
 
     # ── 对外状态 ────────────────────────────────────────────────────────
+    def _drawing_element_names(self):
+        source = self.drawing_elements
+        if callable(source):
+            try:
+                source = source()
+            except Exception:  # noqa: BLE001 —— 取不到就按无绘图元素处理
+                source = ()
+        names = []
+        for name in source or ():
+            text = str(name or "").strip()
+            if text and text not in names and text not in self.elements:
+                names.append(text)
+        return names
+
     def set_mode(self, mode) -> None:
         if mode not in (wwd.MIXED_TYPE_MODE_GLOBAL, wwd.MIXED_TYPE_MODE_MIXED):
             raise ValueError("未知机型来源模式：{!r}".format(mode))
@@ -111,20 +139,30 @@ class MixedTypeSelector(tk.Frame):
             library_index=self._library_index_getter(),
             global_type=str(self._global_type_getter() or ""),
             global_version=str(self._global_version_getter() or ""),
-            library_mode=bool(self._library_mode_getter()))
+            library_mode=bool(self._library_mode_getter()),
+            drawing_elements=self._drawing_element_names(),
+            drawing_default_type=str(self._drawing_default_type_getter() or ""))
 
     def current_plan(self):
         return self._last_plan
 
     def result(self):
-        """保存值：统一机型返回 None（调用方删除三个键）；混排返回显式覆盖。"""
+        """保存值：统一机型返回 None（调用方删除五个键）；混排返回显式覆盖。"""
         if self.mode_var.get() != wwd.MIXED_TYPE_MODE_MIXED:
             return None
-        return {
+        values = {
             wwd.MIXED_TYPE_MODE_KEY: wwd.MIXED_TYPE_MODE_MIXED,
             wwd.MIXED_TYPE_PARAM_TYPES: dict(sorted(self.element_types.items())),
             wwd.MIXED_TYPE_PARAM_VERSIONS: dict(sorted(self.element_versions.items())),
         }
+        # 绘图元素映射只在真有显式值时落盘；空映射由保存逻辑删除旧键。
+        if self.mapping_types:
+            values[wwd.MIXED_TYPE_PARAM_MAPPING_TYPES] = dict(
+                sorted(self.mapping_types.items()))
+        if self.mapping_versions:
+            values[wwd.MIXED_TYPE_PARAM_MAPPING_VERSIONS] = dict(
+                sorted(self.mapping_versions.items()))
+        return values
 
     # ── 布局 ────────────────────────────────────────────────────────────
     def _build(self) -> None:
@@ -135,8 +173,10 @@ class MixedTypeSelector(tk.Frame):
             self,
             text=("写者契约：--element-type 必须覆盖本综合全部风机元素；"
                   "--element-version 可只给部分元素（其余继承「综合机型版本」，"
-                  "留空则自动取 TOP1 曲线）。保存只记录显式覆盖；克隆行"
-                  "（Wohler m=4/10）继承首种子，不能单独指定版本。"),
+                  "留空则自动取 TOP1 曲线）。「绘图（应用于绘图）」行对应 MUP 自定义"
+                  "风场里「应用于绘图的风机类型」，与「风机对应的风机类型」分开设置；"
+                  "未显式选择时按绘图默认机型或唯一机型自动挂。保存只记录显式覆盖；"
+                  "克隆行（Wohler m=4/10）继承首种子，不能单独指定版本。"),
             bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w", justify="left", wraplength=wt_dpi.scale(880),
         ).grid(row=0, column=0, sticky="w", padx=10, pady=(10, 4))
@@ -217,13 +257,14 @@ class MixedTypeSelector(tk.Frame):
         tree_frame.grid(row=4, column=0, sticky="nsew", padx=10, pady=(4, 2))
         tree_frame.columnconfigure(0, weight=1)
         tree_frame.rowconfigure(0, weight=1)
-        columns = ("check", "element", "type", "version", "source", "status")
+        columns = ("check", "element", "kind", "type", "version", "source", "status")
         headings = {
-            "check": "勾选", "element": "元素名", "type": "当前机型",
-            "version": "当前版本", "source": "来源", "status": "校验状态",
+            "check": "勾选", "element": "元素名", "kind": "类别",
+            "type": "当前机型", "version": "当前版本", "source": "来源",
+            "status": "校验状态",
         }
-        widths = {"check": 48, "element": 130, "type": 190, "version": 210,
-                  "source": 190, "status": 220}
+        widths = {"check": 48, "element": 130, "kind": 150, "type": 190,
+                  "version": 210, "source": 190, "status": 220}
         self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings",
                                  height=10, selectmode="browse")
         for column in columns:
@@ -299,9 +340,12 @@ class MixedTypeSelector(tk.Frame):
                 version_text = row["version"] + "（继承）"
             else:
                 version_text = "自动（TOP1）" if row["type"] else "—"
+            kind_text = ("绘图（应用于绘图）"
+                         if row.get("kind") == wwd.MIXED_KIND_DRAWING
+                         else "风机")
             values = (
                 "☑" if row["element"] in self.checked else "☐",
-                row["element"], row["type"] or "—", version_text,
+                row["element"], kind_text, row["type"] or "—", version_text,
                 row["source"], row["status"])
             tags = ("conflict",) if row["problem"] else ()
             self.tree.insert("", tk.END, iid=row["element"], values=values,
@@ -360,10 +404,12 @@ class MixedTypeSelector(tk.Frame):
     # ── 交互 ────────────────────────────────────────────────────────────
     def _on_mode_change(self) -> None:
         if self.mode_var.get() == wwd.MIXED_TYPE_MODE_MIXED:
-            self.status_var.set("逐元素混排：勾选元素后批量设置机型/版本。")
-        elif self.element_types or self.element_versions:
+            self.status_var.set("逐元素混排：勾选元素后批量设置机型/版本"
+                                "（风机元素与绘图元素分开记录）。")
+        elif (self.element_types or self.element_versions
+              or self.mapping_types or self.mapping_versions):
             self.status_var.set(
-                "已切回全场统一机型：保存后逐元素设置会被清除"
+                "已切回全场统一机型：保存后逐元素设置（含绘图机型）会被清除"
                 "（保存前切回混排可恢复）。")
         else:
             self.status_var.set("")
@@ -408,17 +454,27 @@ class MixedTypeSelector(tk.Frame):
         self.refresh()
 
     def drop_stale(self) -> None:
+        drawing = self._drawing_element_names()
         for name in list(self.element_types):
             if name not in self.elements:
                 self.element_types.pop(name, None)
         for name in list(self.element_versions):
             if name not in self.elements:
                 self.element_versions.pop(name, None)
+        for name in list(self.mapping_types):
+            if name not in drawing:
+                self.mapping_types.pop(name, None)
+        for name in list(self.mapping_versions):
+            if name not in drawing:
+                self.mapping_versions.pop(name, None)
         self.refresh()
         self.status_var.set("已清理不在本项目的旧元素键。")
 
+    def _all_elements(self):
+        return list(self.elements) + self._drawing_element_names()
+
     def apply_batch(self, type_name=None, version=None) -> int:
-        """把机型/版本写到已勾选元素。参数省略时取界面批量输入框。"""
+        """把机型/版本写到已勾选元素（风机→elementTypes；绘图→mappingTypes）。"""
         if self.mode_var.get() != wwd.MIXED_TYPE_MODE_MIXED:
             self.status_var.set("先切到「逐元素混排」才能批量设置。")
             return 0
@@ -426,7 +482,7 @@ class MixedTypeSelector(tk.Frame):
                      else str(self.batch_type_var.get() or "").strip())
         version = (str(version).strip() if version is not None
                    else str(self.batch_version_var.get() or "").strip())
-        targets = [name for name in self.elements if name in self.checked]
+        targets = [name for name in self._all_elements() if name in self.checked]
         if not targets:
             self.status_var.set("先勾选元素（可用「全选当前筛选」）。")
             return 0
@@ -434,23 +490,31 @@ class MixedTypeSelector(tk.Frame):
             self.status_var.set("先填机型或版本再应用。")
             return 0
         for name in targets:
+            if name in self._drawing_element_names():
+                types_map, versions_map = self.mapping_types, self.mapping_versions
+            else:
+                types_map, versions_map = self.element_types, self.element_versions
             if type_name:
-                self.element_types[name] = type_name
+                types_map[name] = type_name
             if version:
-                self.element_versions[name] = version
+                versions_map[name] = version
         self.status_var.set("已为 {} 个勾选元素设置{}。".format(
             len(targets), "机型 " + type_name if type_name else "版本 " + version))
         self.refresh()
         return len(targets)
 
     def clear_batch(self) -> int:
-        targets = [name for name in self.elements if name in self.checked]
+        targets = [name for name in self._all_elements() if name in self.checked]
         if not targets:
             self.status_var.set("先勾选元素。")
             return 0
         for name in targets:
-            self.element_types.pop(name, None)
-            self.element_versions.pop(name, None)
+            if name in self._drawing_element_names():
+                self.mapping_types.pop(name, None)
+                self.mapping_versions.pop(name, None)
+            else:
+                self.element_types.pop(name, None)
+                self.element_versions.pop(name, None)
         self.status_var.set("已清除 {} 个勾选元素的逐元素设置。".format(len(targets)))
         self.refresh()
         return len(targets)
@@ -490,6 +554,8 @@ class MixedTypeSelector(tk.Frame):
             wwd.MIXED_TYPE_MODE_KEY: self.mode_var.get(),
             wwd.MIXED_TYPE_PARAM_TYPES: dict(self.element_types),
             wwd.MIXED_TYPE_PARAM_VERSIONS: dict(self.element_versions),
+            wwd.MIXED_TYPE_PARAM_MAPPING_TYPES: dict(self.mapping_types),
+            wwd.MIXED_TYPE_PARAM_MAPPING_VERSIONS: dict(self.mapping_versions),
         }
 
 

@@ -802,13 +802,17 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
   是每塔 `UseTurbulence` 开关、`seed` 是表单直建首种子，均与曲线 TI 无关。
 - **噪声集合是空壳**：导入只建 `NoisesFrequencyCurves`/`NoisesWindSpeedCurves`
   两条空 collection 行（Id+Discriminator），不写任何噪声曲线；GUI 建型同样不填。
-- **`hub-height` / `elevation` 不落库**：仅记入该步 `plan.json` 的
-  `not_persisted` 存档。厂商口径（问答第 12 期问题 3）：计算用的轮毂高度在
+- **`hub-height` / `elevation` 落库口径（2026-11-30 item5 更新）**：`hub-height` 自
+  item5 起落 `WTTypeHub`（默认行 + 可用高度行，见下方「机型必填字段与库落点」）；
+  `elevation` 仍无库级落点，只记入该步 `plan.json` 的 `not_persisted` 存档。
+  厂商口径（问答第 12 期问题 3）：计算用的轮毂高度在
   **风机元素高度**上（element sheet 的 `z` 列），风机类型属性里的默认/可用
   轮毂高度只服务排布优化模块。
 - **写后校验与回滚按集合算**：校验按 collection 分别计数 = N（不写死 2）、每条曲线
-  的两条 blob 在 SQL 内逐字节比对；回滚按 `WTTypeCurveCollection_Id IN (...)` 删曲线，
-  N 条一次覆盖（删序：版本 → 主表 → 曲线 → 认证/设计 → 单行集合 → 曲线集合）。
+  的两条 blob 在 SQL 内逐字节比对；item5 另校验制造商/产能行与轮毂高度行数、默认行、
+  逐个高度；回滚按 `WTTypeCurveCollection_Id IN (...)` 删曲线，
+  N 条一次覆盖（删序：版本 → 产能 → 主表 → 曲线 → 认证/设计 → 轮毂行/制造商 →
+  单行集合 → 曲线集合）。
 
 **机型必填字段与库落点（2026-11-25 复核）**：GUI 新建机型页的必填项在自动化里都有
 落点或显式缺省——
@@ -820,9 +824,15 @@ py -3.11 mup_terrain_import.py --tif "D:\data\n25_e085.tif" --terrain-name "TERR
 - `WTTypeCertification`：默认 IEC 61400-1 Ed.4 / Class I / Cat A / Vref 50 /
   Iref 0.16 / 入流 8° / 剪切 0–0.2 / 最大空气密度 1.225 / 平均风速 10 m/s；
   `cert-norm`、`wohler-exponent`、`speed-class`、`turbulence-class` 列可覆盖。
-- 制造商与默认/可用轮毂高度**没有库级落点**（`WTTypeManufacturer` 与 `WTTypeHub`
-  在当前库为空壳，GUI 从 `.wtg` 建型也不填）；`.wtg` 的 `ManufacturerName` /
-  `SuggestedHeights` 只记入 `plan.json` 的 `not_persisted`。计算轮毂高度取元素 `z`。
+- 制造商与默认/可用轮毂高度（2026-11-30 item5 起有库级落点）：
+  - `.wtg` 的 `ManufacturerName` → `WTTypeManufacturer`（按 `Name` 复用同名行，
+    没有才新建；同名多行 fail-closed）+ `WTTypeManufacturerProductivity`
+    （每机型一行，GUI Reset 默认 `Productivity=0.0` / `IsAutomatic=0`）。
+  - `.wtg` 的 `SuggestedHeights` → `WTTypeHub` 行（同一 `WTTypeHubCollection` 归组，
+    默认行以 `DefaultWTTypeHubCollection_Id=<集合Id>` 标记）；可用高度为空时取
+    `--hub-height`，两者都没有按 **125 m**；`--hub-height` 同时是默认行优先值，
+    不在可用列表里时补一行。计算轮毂高度仍取元素 `z`。
+  - `elevation` 仍只记入 `plan.json` 的 `not_persisted`。
 
 **同名机型处置（`--on-existing`，W19 更新）**：缺省 `fail` = 同名即拒（退出码 6）。
 运行前全面预检（总控台默认勾选）会在写任何库行/文件之前检查 turbine sheet 的每个
@@ -1118,6 +1128,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `weibull-method-mapping` / `weibull-method-points` | int | | 默认 2 / 3 |
 | `params` | str | | 高级参数覆盖，格式 `COL=value;COL=value`（白名单数值/bit 列，见 §5.10.1） |
 | `element-types` | str | | 每风机元素挂哪个机型：`元素=机型;元素=机型`（如 `W1=WT_A;W2=WT_B`）；仅 `--seed` 生效，与 `wind-turbine-type` 互斥（写者判） |
+| `element-versions` | str | | 每风机元素指定机型版本：`元素=版本;元素=版本`（版本=`WTTypeVersion.Name` 或 `Id`）→ 逐项发 `--element-version`；仅 `--seed` 生效；未给出的元素沿用 `wt-type-version`；版本必须属于该元素所选机型（写者 fail-closed）。2026-11-29 W29-A4 |
 | `element-climatology` | str | | 每测风塔用哪份气象：`塔=气象 名\|Id`（参考塔可省略）；配置多塔而未给全时写者 fail-closed |
 | `element-height` | str | | 每测风塔选哪个气象高度（米）：`塔=高度`；该气象恰 1 个高度才可省 |
 | `element-use-turbulence` | str | | 每塔显式覆盖 UseTurbulence：`塔=true\|false`（文本原样转发，写者解释） |
@@ -1130,6 +1141,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `wait-cfd-timeout-min` | float | | apply 时在跑本步前等待该 Case 的 CFD **全部算完**，最长 N 分钟；留空/非正数 = 不等（旧行为）。超时/失败/取消均停链，并在 `step.waits` 给出逐对象状态 |
 | `wait-cfd-poll-seconds` | int | | 等待 CFD 的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
 | `mapping-types` | str | | 每绘图元素挂哪个默认机型：`绘图=机型;绘图=机型`（如 `Mapping(1)=WT_A`）→ 逐项发 `--mapping-type`；仅 `--seed` 生效。单机型配置可留空（写者自动挂唯一机型），多机型未给全写者 fail-closed。2026-11-24 追加 |
+| `mapping-versions` | str | | 每绘图元素指定默认机型版本：`绘图=版本;绘图=版本` → `--mapping-version`；仅 `--seed` 生效；未给出的绘图沿用 `wt-type-version`；版本必须属于该绘图默认机型。与 `mapping-types` 合起来即「应用于绘图的风机类型/版本」。2026-11-29 W29-A4（item4 2026-11-30 补填入口） |
 | `wohler-exponent` | float | | 风机元素机型快照的 Wohler 指数（正数；seed/clone 都有效）→ `--wohler-exponent`。只改**风机元素**挂的 `WTTypeCertification.WohlerExponent`，绘图元素快照保持库原值；写后逐行回读判等。生产口径：综合1 自建 m=1，综合2/3 克隆后分别改成 4/10。见 §5.10.4 |
 | `wt-type-version` | str | | seed 新建的 `WRAWTType.Version` 显式选择（`dbo.WTTypeVersion.Name` 或 `Id`）→ `--wt-type-version`；**仅 `--seed` 有效**，克隆行不可填（版本来自克隆源，填了写者 INPUT 拒）。留空 = 保持按 Name TOP1；某机型有多个版本时写者 warning 列出可用版本与所选版本。生产示例：`华润-0.429`。见 §5.10.5 |
 
@@ -1191,11 +1203,13 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 - 只在显式给出时覆写：clone 路径未给的列保持克隆源值，seed 路径未给的列保持 `dbo.Parameters` 默认值。
 - **高级参数的业务语义由使用者负责**，写者只保证类型/白名单/重复校验；不作为 GUI 等价能力宣传。
 
-#### 5.10.2 seed-only 映射列（`element-types` 等 6 列）
+#### 5.10.2 seed-only 映射列（`element-types` / `mapping-types` 等 9 列）
 
-与写者 seed 侧的 `--element-type` / `--element-climatology` / `--element-height` /
-`--element-use-turbulence` / `--temporal-element` / `--mapping-type` 一一对应（多塔/
-多机型/绘图默认机型的编排层接线，2026-11-13；`mapping-types` 为 2026-11-24 追加）。
+与写者 seed 侧的 `--element-type` / `--element-version` / `--element-climatology` /
+`--element-height` / `--element-use-turbulence` / `--temporal-element` / `--mapping-type` /
+`--mapping-version` / `--wt-type-version` 一一对应（多塔/
+多机型/绘图默认机型的编排层接线，2026-11-13；`mapping-types` 为 2026-11-24 追加，
+`element-versions` / `mapping-versions` 为 2026-11-29 W29-A4 追加）。
 共同规则：
 
 - 多条映射用 `;` 分隔，argv 按单元格从左到右的顺序发重复 flag，不重排
@@ -1204,9 +1218,9 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 - 拆分/trim 后出现空项（如 `W1=WT_A;;W2=WT_B`）→ `BuildError` 拦整条链（不静默跳过）。
 - 选择器两侧接受 label 或 Id；重复指定、元素/气象/机型/绘图元素不存在、高度不在集合里等
   合法性判定归写者 `SynthesisSpec.validate` 与 build 阶段，编排器不复制第二套判定。
-- 六列全部只在 `--seed` 路径生效（写者侧约束）；`element-types` 与 `wind-turbine-type`
+- 这 9 列全部只在 `--seed` 路径生效（写者侧约束）；`element-types` 与 `wind-turbine-type`
   同时给 = 写者 INPUT 拒绝。
-- **克隆行（seed 留空/false）不能填这 6 列**：`validate_tables` 在静态校验阶段即报错
+- **克隆行（seed 留空/false）不能填这 9 列**：`validate_tables` 在静态校验阶段即报错
   （synthesis 第 N 行填了只在 seed 行有效的列：…），不会拖到写者 `parse_args` 才出现。
   要用这些映射必须把该行 `seed` 置 true 并给 `reference-climatology`（2026-11-13 P2-2）。
 
@@ -1225,6 +1239,16 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
   站点分组对账，不交叉。
 - 写后核验：新增软探针 `synthesis_mapping_type_rows`（`synthesis_outputs` 复合末项）
   数「有绘图元素但默认机型为空」的综合卡，只管 NULL 机型这一件事。
+
+`mapping-versions`（绘图默认机型版本，2026-11-29 W29-A4；item4 2026-11-30 补填入口）：
+
+- 与 `mapping-types` 成对使用：`--mapping-version 绘图元素=WTTypeVersion.Name|Id`；
+  未给出的绘图沿用 `wt-type-version`。版本是否属于该绘图默认机型由写者 fail-closed。
+- `mup_project_excel_fill` 的 `mapping_types` / `mapping_versions` 覆盖键
+  （「项目参数预览 → 混排机型/版本」页签）只接受标准版式的绘图元素 label
+  （如 `Mapping(1)`；其他 label 直接报错），显式值优先于 `synthesis_drawing_type`
+  （图纸默认机型），后者缺省再回落全局机型；`element_types` / `element_versions`
+  则对应「风机对应的风机类型/版本」，逐风机元素分开设置。
 
 #### 5.10.3 极风忽略方向与信任系数/权重区列（P1-5 / P1-4）
 
@@ -1693,8 +1717,8 @@ PowerShell 300s 等超时仍在）；需要这条硬边界或用子进程排障�
    既有工作簿错列。代码里 `2026-11-15` / `2026-11-16` 的注释已把这条定为约定。
 5. **样例工作簿表头要跟着补**：`samples/e2e_fullchain_sample.xlsx` 的表头由
    `tests/test_chain_integrity.py` 的 `TestSampleWorkbookHeaders` 与 `SHEET_COLUMNS`
-   对账，漏补必红（`SEED_ONLY_MAPPING_COLUMNS` 里那 6 列是唯一豁免，样例 xlsx 仍保留
-   原形状、不含这 6 列）。
+   对账，漏补必红（`SEED_ONLY_MAPPING_COLUMNS` 里那 9 列是唯一豁免，样例 xlsx 仍保留
+   原形状、不含这 9 列）。
 
 然后补测试：有值转发、空值不传、非法值 fail-closed、样例解析；再在副本库上跑一次
 非默认值全链并用 SELECT 独立复核。参数语义未经 GUI 验证的，不要写成「已验证等价」。

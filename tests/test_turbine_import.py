@@ -91,6 +91,8 @@ def _probe_rows(db, sql):
         return [["Cp0.429", "version-1", "0"]]
     if s.startswith("SELECT TOP 1 Id FROM dbo.Identities"):
         return [["owner-1"]]
+    if s.startswith("SELECT TOP 2 Id FROM dbo.WTTypeManufacturer"):
+        return []          # item5：库里没有同名制造商 → 走新建分支
     if s.startswith("SELECT TOP 1 Id FROM dbo.WTType WHERE Name="):
         return []          # 整型归档名未被占用
     if s.startswith("SELECT t.Id, ISNULL(t.Name"):
@@ -257,7 +259,7 @@ class TestTurbineImportUnit(unittest.TestCase):
         self.assertEqual(t._sql_float(6.25), "6.25")
 
     def _plan_with_stub_db(self, tmp):
-        """打桩 _query_rows（无同名冲突 + 显式 owner），纯离线生成 12 行计划。"""
+        """打桩 _query_rows（无同名冲突 + 显式 owner），纯离线生成 15 行计划。"""
         with mock.patch.object(t, "_query_rows", return_value=[]) as m:
             spec = t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429",
                                  turbine_model="WT6250D220", owner_id="owner-1")
@@ -275,16 +277,21 @@ class TestTurbineImportUnit(unittest.TestCase):
             self.assertTrue(planned.ok, planned.message)
             return planned.data["plan_obj"], m
 
-    def test_build_plan_12_inserts_in_dependency_order(self):
+    def test_build_plan_15_inserts_in_dependency_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             plan, q = self._plan_with_stub_db(tmp)
-            self.assertEqual(q.call_count, 1)  # 仅同名冲突检查；owner 走显式 ID
+            self.assertEqual(q.call_count, 2)  # 同名冲突检查 + item5 制造商同名查询
             order = [ln.split("INSERT INTO dbo.", 1)[1].split(" ", 1)[0]
                      for ln in plan.sql.splitlines() if "INSERT INTO dbo." in ln]
-            self.assertEqual(len(order), 12)
-            self.assertEqual(order[-1], "WTTypeVersion")   # 版本行是 WTType 的子行，最后写
-            self.assertEqual(order[-2], "WTType")
+            self.assertEqual(len(order), 15)
             self.assertEqual(order[:4], ["WTTypeCurveCollection"] * 4)
+            # item5：轮毂高度集合 + 轮毂高度行 + 文档集合 + 新建制造商
+            self.assertEqual(order[4:8], ["WTTypeHubCollection", "WTTypeHub",
+                                          "WTTypeDocumentCollection", "WTTypeManufacturer"])
+            # 产能行是 WTType 的子行（FK WTType_Id），排在主表之后、版本之前
+            self.assertEqual(order[-3], "WTType")
+            self.assertEqual(order[-2], "WTTypeManufacturerProductivity")
+            self.assertEqual(order[-1], "WTTypeVersion")   # 版本行是 WTType 的子行，最后写
             # 推力 TI=NULL、功率 TI=-100 哨兵；blob 以 0x 字面量入库
             self.assertIn(t._sql_hex(b"\x01power"), plan.sql)
             self.assertIn(t._sql_hex(b"\x02thrust"), plan.sql)
@@ -296,14 +303,21 @@ class TestTurbineImportUnit(unittest.TestCase):
             self.assertIn(",3,1,1,1,50.0,0.16,8,0.0,0.2,1.225,10.0,0);", plan.sql)
             # 设计派生（金样 96a1f3b4）：220/3 blades/3.0/20.0/6.25/10.0/6250
             self.assertIn(",220.0,3,1,0.0,0.0,3.0,20.0,6.25,10.0,6250.0);", plan.sql)
-            # 回滚为逆序（版本 → 主表 → 曲线 → … → 集合）
+            # 回滚为逆序（版本 → 产能 → 主表 → 曲线 → … → 制造商 → 集合）
             r_order = [ln.split("DELETE FROM dbo.", 1)[1].split(" ", 1)[0]
                        for ln in plan.rollback_sql.splitlines() if "DELETE FROM dbo." in ln]
             self.assertEqual(r_order[0], "WTTypeVersion")
-            self.assertEqual(r_order[1], "WTType")
+            self.assertEqual(r_order[1], "WTTypeManufacturerProductivity")
+            self.assertEqual(r_order[2], "WTType")
             self.assertEqual(r_order[-1], "WTTypeCurveCollection")
-            # 无库级落点仅入档
-            self.assertEqual(plan.not_persisted.get("manufacturer"), "CRRC")
+            # item5：制造商/轮毂高度已有库级落点（不再是 not_persisted 档案）
+            self.assertEqual(plan.manufacturer_name, "CRRC")
+            self.assertTrue(plan.manufacturer_created)
+            self.assertEqual(plan.hub_heights, [125.0])
+            self.assertEqual(plan.default_hub_height, 125.0)
+            self.assertNotIn("manufacturer", plan.not_persisted)
+            self.assertNotIn("hub_height_m", plan.not_persisted)
+            self.assertIn("wtg_file", plan.not_persisted)
 
     def test_build_plan_rejects_duplicate_name(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -455,7 +469,7 @@ class TestTurbineOnExisting(unittest.TestCase):
         plan = res.data["plan_obj"]
         archived = plan.replaced["archived_name"]
         self.assertTrue(archived.startswith("WT6250D220-Test~old-"))
-        self.assertEqual(plan.sql.count("INSERT INTO dbo."), 12)
+        self.assertEqual(plan.sql.count("INSERT INTO dbo."), 15)
         self.assertIn("UPDATE dbo.WTType SET Name=", plan.sql)
         self.assertIn(archived, plan.sql)
         self.assertIn("UPDATE dbo.WTType SET Name=", plan.rollback_sql)
@@ -491,6 +505,224 @@ class TestTurbineOnExisting(unittest.TestCase):
                             on_existing="skip")
         self.assertEqual(res.code, t.ImportCode.CONFLICT)
         self.assertIn("不能直接沿用", res.message)
+
+
+class TestTurbineItem5ManufacturerAndHub(unittest.TestCase):
+    """item5：制造商落 WTTypeManufacturer(+Productivity)、轮毂高度落 WTTypeHub。
+
+    库面依据：INFORMATION_SCHEMA 实测列 + 迁移 DLL 里 2017 年的制造商/轮毂高度种子
+    + GUI ViewModel Reset 默认（Productivity=0.0 / IsAutomatic=0）。本类只钉计划
+    形状与写后校验分派，不写库。
+    """
+
+    DB = "MUPLocalDb_mupx_verify"
+
+    def _wtg(self, tmp, manufacturer="CRRC", heights=None):
+        heights_xml = ""
+        if heights:
+            heights_xml = "  <SuggestedHeights>\n" + "".join(
+                "    <Height>{}</Height>\n".format(h) for h in heights) + \
+                "  </SuggestedHeights>\n"
+        xml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+               '<WindTurbineGenerator FormatVersion="1.01" Description="WT6250D220 (6250 kW)" '
+               'ManufacturerName="{}" RotorDiameter="220">\n'
+               '  <PerformanceTable AirDensity="1.225">\n'
+               '    <DataTable>\n{points}\n    </DataTable>\n'
+               '  </PerformanceTable>\n'
+               '{heights}</WindTurbineGenerator>\n').format(
+                   manufacturer, points=GOLDEN_POINTS, heights=heights_xml)
+        path = Path(tmp) / "a.wtg"
+        path.write_text(xml, encoding="utf-8")
+        parsed = t.parse_wtg(path)
+        self.assertTrue(parsed.ok, parsed.message)
+        meta = parsed.data["wtg_meta"]
+        return t.WindTurbineFile(
+            path=path, description=meta["description"],
+            manufacturer=meta["manufacturer"], rotor_diameter=meta["rotor_diameter"],
+            suggested_heights=meta["suggested_heights"],
+            air_density=meta["air_density"],
+            points=[t.CurvePoint(**p) for p in parsed.data["points"]])
+
+    def _plan(self, tmp, rows=None, manufacturer="CRRC", heights=None,
+              hub_height=None):
+        wtg = self._wtg(tmp, manufacturer=manufacturer, heights=heights)
+        spec = t.TurbineSpec(name="WT6250D220-Test", version_name="Cp0.429",
+                             turbine_model="WT6250D220", owner_id="owner-1",
+                             hub_height=hub_height)
+        seen = []
+
+        def query(_db, sql):
+            seen.append(sql)
+            if sql.strip().startswith("SELECT TOP 2 Id FROM dbo.WTTypeManufacturer"):
+                return rows if rows is not None else []
+            return []
+
+        with mock.patch.object(t, "_query_rows", side_effect=query):
+            planned = t.build_plan(spec, wtg, t.derive_design(wtg.points),
+                                   b"p", b"t", self.DB, owner_id="owner-1")
+        return planned, seen
+
+    def test_manufacturer_created_and_productivity_row_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, _seen = self._plan(tmp)
+        self.assertTrue(planned.ok, planned.message)
+        plan = planned.data["plan_obj"]
+        self.assertTrue(plan.manufacturer_created)
+        self.assertTrue(plan.manufacturer_id)
+        self.assertTrue(plan.productivity_id)
+        self.assertIn("INSERT INTO dbo.WTTypeManufacturer "
+                      "(Id,Name,Description,Documents_Id,CreationDate,ModificationDate,"
+                      "CreatorId,OwnerId) VALUES (", plan.sql)
+        self.assertIn("N'CRRC'", plan.sql)
+        self.assertIn("INSERT INTO dbo.WTTypeManufacturerProductivity "
+                      "(Id,Productivity,IsAutomatic,WTTypeManufacturer_Id,WTType_Id) "
+                      "VALUES (", plan.sql)
+        self.assertIn(t._sql_literal(plan.manufacturer_id), plan.sql)
+        # 回滚删除新建制造商时带 NOT EXISTS 守卫（产能行可能被别处引用）
+        self.assertIn("DELETE FROM dbo.WTTypeManufacturer WHERE Id=", plan.rollback_sql)
+        self.assertIn("AND NOT EXISTS (SELECT 1 FROM dbo.WTTypeManufacturerProductivity",
+                      plan.rollback_sql)
+        payload = planned.data["plan"]
+        self.assertEqual(payload["manufacturer"],
+                         {"name": "CRRC", "id": plan.manufacturer_id,
+                          "created": True, "productivity_id": plan.productivity_id})
+        self.assertEqual(payload["hubs"]["heights"], [125.0])
+        self.assertEqual(payload["hubs"]["default_height"], 125.0)
+
+    def test_existing_manufacturer_reused_without_insert_or_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, seen = self._plan(tmp, rows=[["manu-1"]])
+        self.assertTrue(planned.ok, planned.message)
+        plan = planned.data["plan_obj"]
+        self.assertFalse(plan.manufacturer_created)
+        self.assertEqual(plan.manufacturer_id, "manu-1")
+        self.assertNotIn("INSERT INTO dbo.WTTypeManufacturer (", plan.sql)
+        self.assertIn("INSERT INTO dbo.WTTypeManufacturerProductivity", plan.sql)
+        self.assertIn(t._sql_literal("manu-1"), plan.sql)
+        self.assertNotIn("DELETE FROM dbo.WTTypeManufacturer WHERE", plan.rollback_sql)
+        # 查重 SQL 走 ASCII N'...'（与 WTType 同名查重同口径）
+        manu_sql = [s for s in seen
+                    if s.startswith("SELECT TOP 2 Id FROM dbo.WTTypeManufacturer")]
+        self.assertEqual(len(manu_sql), 1)
+        self.assertIn("WHERE Name=N'CRRC'", manu_sql[0])
+
+    def test_duplicate_manufacturer_rows_is_db_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, _seen = self._plan(tmp, rows=[["a"], ["b"]])
+        self.assertFalse(planned.ok)
+        self.assertEqual(planned.code, t.ImportCode.DB_GUARD)
+        self.assertIn("不唯一", planned.message)
+
+    def test_hub_rows_from_suggested_heights_mark_first_as_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, _seen = self._plan(tmp, heights=[125.0, 140.0])
+        self.assertTrue(planned.ok, planned.message)
+        plan = planned.data["plan_obj"]
+        self.assertEqual(plan.hub_heights, [125.0, 140.0])
+        self.assertEqual(plan.default_hub_height, 125.0)
+        self.assertEqual(len(plan.hub_row_ids), 2)
+        hub = t._sql_literal(plan.hub_collection_id)
+        self.assertIn("INSERT INTO dbo.WTTypeHub (Id,Height,"
+                      "DefaultWTTypeHubCollection_Id,WTTypeHubCollection_Id) VALUES (",
+                      plan.sql)
+        self.assertEqual(plan.sql.count(",125.0," + hub + ","), 1)   # 默认行
+        self.assertEqual(plan.sql.count(",140.0,NULL,"), 1)          # 非默认行
+        # 回滚按集合删轮毂行（不按 Id 列举）
+        self.assertIn("DELETE FROM dbo.WTTypeHub WHERE WTTypeHubCollection_Id=" + hub,
+                      plan.rollback_sql)
+
+    def test_explicit_hub_height_is_default_and_added_when_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, _seen = self._plan(tmp, heights=[125.0], hub_height=140.0)
+        plan = planned.data["plan_obj"]
+        self.assertEqual(plan.hub_heights, [125.0, 140.0])
+        self.assertEqual(plan.default_hub_height, 140.0)
+
+    def test_default_hub_height_125_when_nothing_parsed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, _seen = self._plan(tmp)
+        plan = planned.data["plan_obj"]
+        self.assertEqual(plan.hub_heights, [125.0])
+        self.assertEqual(plan.default_hub_height, 125.0)
+
+    def test_chinese_manufacturer_uses_hex_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, seen = self._plan(tmp, manufacturer="中车")
+        self.assertTrue(planned.ok, planned.message)
+        plan = planned.data["plan_obj"]
+        hex_text = "CONVERT(nvarchar(max), 0x" + \
+            "中车".encode("utf-16-le").hex().upper() + ")"
+        manu_sql = [s for s in seen
+                    if s.startswith("SELECT TOP 2 Id FROM dbo.WTTypeManufacturer")]
+        self.assertIn(hex_text, manu_sql[0])
+        self.assertIn(hex_text, plan.sql)
+        self.assertNotIn("N'中车'", plan.sql)
+
+    def _fake_rows(self, main, mfr="1", prod="1", hub="1", default="1",
+                   height="1"):
+        def fake_rows(db, sql):
+            s = sql.strip()
+            if s.startswith("SELECT (SELECT COUNT(*) FROM dbo.WTType WHERE Id="):
+                return [main]
+            if s.startswith("SELECT COUNT(*) FROM "
+                            "dbo.WTTypeManufacturerProductivity"):
+                return [[prod]]
+            if s.startswith("SELECT COUNT(*) FROM dbo.WTTypeManufacturer WHERE"):
+                return [[mfr]]
+            if "AND DefaultWTTypeHubCollection_Id=" in s:
+                return [[default]]
+            if "AND Height=" in s:
+                return [[height]]
+            if s.startswith("SELECT COUNT(*) FROM dbo.WTTypeHub WHERE"):
+                return [[hub]]
+            return [["1"]]
+        return fake_rows
+
+    MAIN = ["1", "1", "1", "1", "1", "1", "4", "1", "1"]
+
+    def test_verify_checks_manufacturer_and_hub_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, _seen = self._plan(tmp, heights=[125.0, 140.0])
+        plan = planned.data["plan_obj"]
+        with mock.patch.object(
+                t, "_query_rows",
+                side_effect=self._fake_rows(self.MAIN, hub="2")):
+            res = t._verify(self.DB, plan)
+        self.assertTrue(res.ok, res.message)
+
+    def test_verify_reports_manufacturer_row_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, _seen = self._plan(tmp)
+        plan = planned.data["plan_obj"]
+        with mock.patch.object(
+                t, "_query_rows",
+                side_effect=self._fake_rows(self.MAIN, mfr="0")):
+            res = t._verify(self.DB, plan)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, t.ImportCode.VERIFY)
+        self.assertIn("制造商行", res.message)
+
+    def test_verify_reports_missing_default_hub_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, _seen = self._plan(tmp, heights=[125.0, 140.0])
+        plan = planned.data["plan_obj"]
+        with mock.patch.object(
+                t, "_query_rows",
+                side_effect=self._fake_rows(self.MAIN, hub="2", default="0")):
+            res = t._verify(self.DB, plan)
+        self.assertFalse(res.ok)
+        self.assertIn("默认轮毂高度行", res.message)
+
+    def test_verify_reports_hub_row_count_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planned, _seen = self._plan(tmp, heights=[125.0, 140.0])
+        plan = planned.data["plan_obj"]
+        with mock.patch.object(
+                t, "_query_rows",
+                side_effect=self._fake_rows(self.MAIN, hub="1")):
+            res = t._verify(self.DB, plan)
+        self.assertFalse(res.ok)
+        self.assertIn("轮毂高度行数", res.message)
 
 
 class _GuardFailed(Exception):

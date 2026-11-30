@@ -486,11 +486,17 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         全部点元素。子集清单会同步过滤种子行的 element-types/高度/气象映射；
       · synthesis_wohler_list（默认 "1,4,10"）/ synthesis_mapping_wohler —— Wohler 指数；
       · synthesis_drawing_type —— Mapping 综合「绘图上的默认风机类型」；
+      · mapping_types / mapping_versions —— {绘图元素: 机型/版本}，即「应用于绘图
+        的风机类型/版本」；显式值优先于 synthesis_drawing_type，只允许标准版式的
+        绘图元素 label（工作簿写 mapping-types / mapping-versions，写者
+        --mapping-type / --mapping-version 逐绘图元素选快照）；
       · synthesis_wt_type_version —— seed 的机型版本（WTTypeVersion Name/Id，可空）；
       · synthesis_stability / synthesis_density / synthesis_altitude /
         synthesis_sector_step / synthesis_compute_* —— 综合运算参数；
       · synthesis_extreme_wind_reference / _type（0=平均风速10分钟,1=阵风3秒）/
         _speed（50年）/ _speed_100 —— 极风参照与回归风速；
+      · synthesis_wake_mapping_computation —— 「计算绘图尾流响应」开关（默认不勾 =
+        写 0；只落在单综合或 Mapping 行，Nomapping 种子恒 0、克隆行不写）；
       · synthesis_wake_large_park_computation / synthesis_strong_wind_threshold /
         synthesis_rews_rotor_segments / synthesis_large_park_z0 /
         synthesis_iec_turbulence_curtailment_coeff —— 综合详细设置的尾流/大风场/
@@ -1542,6 +1548,22 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                       and _text(p.get("name"))]
     drawing_type = _text(overrides.get("synthesis_drawing_type")) or turbine_type
 
+    # 综合「计算绘图尾流响应」开关（2026-11-30 用户口径）：默认不勾选 = 写 0；
+    # 用户显式打开才写 1。它不能进 _apply_common：写者要求开关=1 的配置必须有
+    # 绘图元素（Nomapping 配置永远写 0，否则 PRECONDITION），克隆行也不接受该列。
+    wake_mapping_override = None
+    raw_wake_mapping = _text(overrides.get("synthesis_wake_mapping_computation"))
+    if raw_wake_mapping:
+        try:
+            wake_mapping_value = int(float(raw_wake_mapping))
+        except (ValueError, OverflowError):
+            wake_mapping_value = -1
+        if wake_mapping_value not in (0, 1):
+            errors.append("综合 wake-mapping-computation 只能是 0 或 1：{!r}"
+                          .format(raw_wake_mapping))
+        else:
+            wake_mapping_override = wake_mapping_value
+
     # 逐元素机型/版本（P1-4）：element_types/element_versions 是 {元素: 值} ，
     # 只含显式覆盖；未显式设置的元素继承全局机型（写者要求 element-types 覆盖
     # 全部风机元素，所以这里必须展开成完整的 name=type 列表）。版本只列显式项，
@@ -1576,6 +1598,26 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     element_version_pairs = [
         "{}={}".format(name, element_versions_override[name])
         for name in point_names if name in element_versions_override]
+
+    # 绘图元素（2026-11-30 用户口径：「应用于绘图的风机类型/版本」与「风机对应的
+    # 风机类型」分开设置）。只作用于标准版式的绘图元素 label；显式值优先于
+    # synthesisDrawingType（图纸默认机型），后者缺省再回落全局机型。
+    mapping_types_override = wwd.mixed_mapping(overrides.get("mapping_types"))
+    mapping_versions_override = wwd.mixed_mapping(overrides.get("mapping_versions"))
+    if not standard_layout:
+        if mapping_types_override or mapping_versions_override:
+            errors.append(
+                "逐绘图机型/版本（应用于绘图的风机类型）只在标准版式"
+                "（3 Nomapping + 1 Mapping，绘图元素有 label）下可用；"
+                "当前版式已关闭，请先恢复标准版式或清空该设置")
+    else:
+        unknown_drawing = sorted(
+            (set(mapping_types_override) | set(mapping_versions_override))
+            - {mapping_label})
+        if unknown_drawing:
+            errors.append(
+                "逐绘图机型/版本含本项目不存在的绘图元素：{}（本项目绘图元素：{}）"
+                .format("、".join(unknown_drawing), mapping_label))
 
     def _apply_common(row: dict) -> None:
         """所有综合行共用的可修改项（seed/clone 写者都接受）。"""
@@ -1643,9 +1685,10 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 row[column] = value
         # P1（2026-11-28 综合详细设置波）：尾流/大风场基础参数。留空 = 不写该列 =
         # 写者默认；非法值 fail-closed（本函数产生的 errors 会让整次生成失败）。
+        # wake-mapping-computation 不在这里：它逐行语义（Nomapping 必须 0、克隆行
+        # 不写、Mapping 行默认 0 且可被用户开关覆盖），由各行走廊单独处理。
         for override_key, column in (
-                ("synthesis_wake_mapping_computation", "wake-mapping-computation"),
-                ("synthesis_wake_large_park_computation", "wake-large-park-computation")):
+                ("synthesis_wake_large_park_computation", "wake-large-park-computation"),):
             raw_wake = _text(overrides.get(override_key))
             if raw_wake:
                 try:
@@ -1833,6 +1876,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         # 兼容旧行为：单张首种子，不建元素配置、不改 Wohler。
         synthesis_row = _make_seed_row(synthesis_name, "CaseElementConfiguration",
                                        "单综合")
+        # 用户口径默认不勾选；显式打开才写 1（无绘图元素的配置由写者 fail-closed）。
+        synthesis_row["wake-mapping-computation"] = (
+            0 if wake_mapping_override is None else wake_mapping_override)
         rows["synthesis"] = [synthesis_row]
     else:
         wohler_raw = _text(overrides.get("synthesis_wohler_list")) or "1,4,10"
@@ -1879,10 +1925,20 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             mapping_name, mapping_config, "Mapping",
             elements=config_elements.get(mapping_config))
         mapping_seed["wohler-exponent"] = mapping_wohler
-        # 绘图计算开关=1：配置里有绘图元素（mapping 步挂进来的），可算绘图尾流。
-        mapping_seed["wake-mapping-computation"] = 1
-        if drawing_type:
-            mapping_seed["mapping-types"] = "{}={}".format(mapping_label, drawing_type)
+        # 「计算绘图尾流响应」默认 0（2026-11-30 用户口径）；用户在综合详细设置里
+        # 显式勾选才写 1——Mapping 配置必有绘图元素，写者不会 PRECONDITION。
+        mapping_seed["wake-mapping-computation"] = (
+            0 if wake_mapping_override is None else wake_mapping_override)
+        # 绘图元素机型/版本：显式「应用于绘图的风机类型」优先，否则用绘图默认机型
+        # （synthesisDrawingType → 全局机型）。版本只写显式项，其余沿用
+        # --wt-type-version（写者 mapping-version 回退口径）。
+        drawing_choice = mapping_types_override.get(mapping_label) or drawing_type
+        if drawing_choice:
+            mapping_seed["mapping-types"] = "{}={}".format(
+                mapping_label, drawing_choice)
+        if mapping_versions_override.get(mapping_label):
+            mapping_seed["mapping-versions"] = "{}={}".format(
+                mapping_label, mapping_versions_override[mapping_label])
         rows["synthesis"].append(mapping_seed)
 
     # P0（2026-11-28）：本入口不生成 curtailment / large-park 板块（见 DROPPED_SHEETS）。

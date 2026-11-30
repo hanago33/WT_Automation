@@ -79,16 +79,18 @@ class TestMixedTypeSelector(unittest.TestCase):
         values = selector.tree.item("JWD1", "values")
         self.assertEqual(values[0], "☐")
         self.assertEqual(values[1], "JWD1")
-        self.assertEqual(values[2], "T1")
-        self.assertEqual(values[3], "v1（继承）")
-        self.assertEqual(values[5], wwd.MIXED_STATUS_READY)
+        # 2026-11-30 item4：新增「类别」列（风机 / 绘图），机型起从 [3] 开始
+        self.assertEqual(values[2], "风机")
+        self.assertEqual(values[3], "T1")
+        self.assertEqual(values[4], "v1（继承）")
+        self.assertEqual(values[6], wwd.MIXED_STATUS_READY)
 
     def test_conflict_row_is_marked(self):
         params = dict(PARAMS)
         params["elementVersions"] = {"JWD2": "v2b", "JWD1": "v9"}
         selector = self._make(params=params)
         values = selector.tree.item("JWD1", "values")
-        self.assertEqual(values[5], wwd.MIXED_STATUS_VERSION_NOT_IN_PROJECT)
+        self.assertEqual(values[6], wwd.MIXED_STATUS_VERSION_NOT_IN_PROJECT)
         self.assertIn("conflict", selector.tree.item("JWD1", "tags"))
         self.assertIn("未覆盖/冲突: 1", selector.summary_var.get())
 
@@ -137,8 +139,34 @@ class TestMixedTypeSelector(unittest.TestCase):
     def test_unscanned_library_is_unverified_without_conflict(self):
         selector = self._make(library_mode_getter=lambda: True)
         values = selector.tree.item("JWD1", "values")
-        self.assertEqual(values[5], wwd.MIXED_STATUS_VERSION_UNVERIFIED)
+        self.assertEqual(values[6], wwd.MIXED_STATUS_VERSION_UNVERIFIED)
         self.assertNotIn("conflict", selector.tree.item("JWD1", "tags"))
+
+    def test_drawing_element_row_and_save_value(self):
+        """item4：绘图元素单列一行，保存落 mappingTypes/mappingVersions。"""
+        params = dict(PARAMS)
+        params["mappingTypes"] = {"Mapping(1)": "T2"}
+        params["mappingVersions"] = {"Mapping(1)": "v2a"}
+        selector = self._make(params=params,
+                              drawing_elements=["Mapping(1)"],
+                              drawing_default_type_getter=lambda: "T1")
+        values = selector.tree.item("Mapping(1)", "values")
+        self.assertEqual(values[2], "绘图（应用于绘图）")
+        self.assertEqual(values[3], "T2")
+        result = selector.result()
+        self.assertEqual(result["mappingTypes"], {"Mapping(1)": "T2"})
+        self.assertEqual(result["mappingVersions"], {"Mapping(1)": "v2a"})
+
+    def test_drawing_batch_apply_writes_mapping_not_element(self):
+        params = dict(PARAMS)
+        params["mappingTypes"] = {"Mapping(1)": "T2"}
+        selector = self._make(params=params,
+                              drawing_elements=["Mapping(1)"])
+        selector.toggle_checked("Mapping(1)")
+        self.assertEqual(selector.apply_batch("T2", "v2b"), 1)
+        self.assertEqual(selector.mapping_types, {"Mapping(1)": "T2"})
+        self.assertEqual(selector.mapping_versions, {"Mapping(1)": "v2b"})
+        self.assertNotIn("Mapping(1)", selector.element_types)
 
     def test_filter_debounce_coalesces_to_one_refresh(self):
         selector = self._make()

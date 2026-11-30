@@ -145,9 +145,10 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         self.assertEqual(_unlit(cc["EL-M2"]["Climatology_Id"]), CLIM_M2)
         self.assertEqual(float(cc["EL-M2"]["SelectedHeight"]), 125.0)
         self.assertEqual(cc["EL-M2"]["ComputationId"], MAST2_KEY)
-        # AlphaSigmaCoefficient 仍是既有 unknown，写 NULL
+        # 两塔 = GUI「组合」态：每行 AlphaSigmaCoefficient=1.0（GUI 组合模式对没有
+        # 自身 AlphaSigma 的气象项按 1.0 填；非空行数 ≥2 才能反推出「组合」）
         for row in cc.values():
-            self.assertEqual(row["AlphaSigmaCoefficient"], "NULL")
+            self.assertEqual(float(row["AlphaSigmaCoefficient"]), 1.0)
 
     def test_reference_row_is_the_omitted_tower(self):
         result, _ = build_two_mast()
@@ -518,9 +519,10 @@ class TestSeedMultiMastVerify(unittest.TestCase):
 
     def _fake(self, plan, clim_rows=None, temporal_rows=None, element_wt_map=None):
         spec = plan.spec
+        alpha_lit = "1.0" if len(plan.climatology_rows) >= 2 else "NULL"
         default_clim = [
             [r["cc_id"], str(int(bool(r["use_turbulence"]))), si._num(r["height"]),
-             r["climatology_id"], r["element_id"], str(r["computation_id"])]
+             r["climatology_id"], r["element_id"], str(r["computation_id"]), alpha_lit]
             for r in plan.climatology_rows]
         default_temporal = [[i] for i in plan.temporal_config_ids]
 
@@ -600,7 +602,7 @@ class TestSeedMultiMastVerify(unittest.TestCase):
     def test_verify_detects_wrong_height_on_secondary_tower(self):
         plan = self._plan()
         drift = [[r["cc_id"], str(int(bool(r["use_turbulence"]))), si._num(r["height"]),
-                  r["climatology_id"], r["element_id"], str(r["computation_id"])]
+                  r["climatology_id"], r["element_id"], str(r["computation_id"]), "1.0"]
                  for r in plan.climatology_rows]
         drift[1][2] = "100.0"      # M2 计划 125，回读 100
         with mock.patch.object(si, "_rows",
@@ -612,9 +614,22 @@ class TestSeedMultiMastVerify(unittest.TestCase):
     def test_verify_detects_wrong_use_turbulence(self):
         plan = self._plan()
         drift = [[r["cc_id"], str(int(bool(r["use_turbulence"]))), si._num(r["height"]),
-                  r["climatology_id"], r["element_id"], str(r["computation_id"])]
+                  r["climatology_id"], r["element_id"], str(r["computation_id"]), "1.0"]
                  for r in plan.climatology_rows]
         drift[1][1] = "1"          # M2 计划 0（无 TI），回读 1
+        with mock.patch.object(si, "_rows",
+                               side_effect=self._fake(plan, clim_rows=drift)):
+            result = si._verify_seed(DB_OK, plan)
+        self.assertFalse(result.ok)
+        self.assertIn("climato_config", result.data["failed"])
+
+    def test_verify_detects_null_alpha_sigma_on_two_masts(self):
+        # 两塔必须写 1.0（组合态）：回读 NULL 会被 GUI 误判为「默认」
+        plan = self._plan()
+        drift = [[r["cc_id"], str(int(bool(r["use_turbulence"]))), si._num(r["height"]),
+                  r["climatology_id"], r["element_id"], str(r["computation_id"]), "1.0"]
+                 for r in plan.climatology_rows]
+        drift[0][6] = "NULL"
         with mock.patch.object(si, "_rows",
                                side_effect=self._fake(plan, clim_rows=drift)):
             result = si._verify_seed(DB_OK, plan)

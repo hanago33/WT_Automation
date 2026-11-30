@@ -180,7 +180,9 @@ WIZARD_BUILD_OVERRIDE_KEYS = (
     "synthesis_large_park_z0",
     "synthesis_iec_turbulence_curtailment_coeff",
     # 逐元素机型/版本混排（P1-4）：值是 {元素: 值}，不是字符串。
-    "element_types", "element_versions",
+    # 2026-11-30：绘图元素的「应用于绘图的风机类型/版本」单独成键（mappingTypes/
+    # mappingVersions → 工作簿 mapping-types/mapping-versions）。
+    "element_types", "element_versions", "mapping_types", "mapping_versions",
 )
 
 # 综合门 LocalDB 只读探测的统一入口（P1-10）：可执行文件/实例/库名/认证全部走 mup_sql，
@@ -5352,7 +5354,7 @@ class LauncherApp:
                 dl_buttons.append(btn)
                 self._wrap_datalayer_button(key, btn, "_simple_weather_data_layer")
             if key == "turbine":
-                # 数据层录入：.wtg 解析 + blob 重建（byte-exact）+ 12 行落库；默认拒绝生产库。
+                # 数据层录入：.wtg 解析 + blob 重建（byte-exact）+ 基础子树/制造商/轮毂高度落库；默认拒绝生产库。
                 btn = wt_theme.create_flat_button(
                     dl_actions, text="⚡ 数据层写入", command=self._simple_turbine_data_layer,
                     tone="primary", font=("Microsoft YaHei UI", 9), padx=10, pady=4
@@ -6381,8 +6383,12 @@ class LauncherApp:
                     overrides[override_key] = cleaned
         # 逐元素机型/版本混排（P1-4）：{元素: 机型/版本}，不在上面按字符串映射；
         # 元素范围/覆盖完整性由工作簿生成器按项目点位展开并 fail-closed。
+        # mappingTypes/mappingVersions = 绘图元素（应用于绘图的风机类型/版本），
+        # 单独落到 mapping-types/mapping-versions（与风机元素快照分开）。
         for source_key, override_key in (("elementTypes", "element_types"),
-                                         ("elementVersions", "element_versions")):
+                                         ("elementVersions", "element_versions"),
+                                         ("mappingTypes", "mapping_types"),
+                                         ("mappingVersions", "mapping_versions")):
             value = wwd.mixed_mapping(params.get(source_key))
             if value:
                 overrides[override_key] = value
@@ -7957,6 +7963,17 @@ class LauncherApp:
             for item in (summary.get("turbines") or [])
             if isinstance(item, dict) and str(item.get("name") or "").strip()]
 
+        # 绘图元素（MUP 自定义风场里的「应用于绘图的风机类型」）：
+        # 标准版式固定一个绘图元素，label 与工作簿生成器同源（synthesisMappingLabel，
+        # 默认 Mapping(1)）。label 可能刚在详细设置里改过，所以用回调实时取。
+        def _mixed_drawing_elements():
+            live = dict(getattr(self, "project_params", {}) or {})
+            layout = str(live.get("synthesisLayoutStandard") or "true").strip().lower()
+            if layout in ("false", "0", "no", "n", "否"):
+                return []
+            label = str(live.get("synthesisMappingLabel") or "").strip() or "Mapping(1)"
+            return [label]
+
         mixed_editor = wtm.MixedTypeSelector(
             tab_mixed,
             elements=mixed_elements,
@@ -7972,6 +7989,12 @@ class LauncherApp:
             library_mode_getter=lambda: bool(
                 getattr(self, "_wizard_library_selection", None)),
             library_index_getter=_mixed_library_index,
+            drawing_elements=_mixed_drawing_elements,
+            # 与工作簿 fill 的 drawing_type 同源：synthesisDrawingType → 全局机型。
+            drawing_default_type_getter=lambda: (
+                str((getattr(self, "project_params", {}) or {}).get(
+                    "synthesisDrawingType") or "").strip()
+                or str(entries["turbineType"].get() or "")),
         )
         mixed_editor.pack(fill=tk.BOTH, expand=True)
         mixed_refresh_hook["fn"] = mixed_editor.refresh
@@ -8083,13 +8106,16 @@ class LauncherApp:
                     initial_values, baseline_values))
             if selection:
                 current.update(selection)
-            # 逐元素机型/版本混排（P1-4）：统一机型 = 清掉三键（回到全场同一机型）；
+            # 逐元素机型/版本混排（P1-4）：统一机型 = 清掉五个键（含绘图机型，
+            # 回到全场同一机型）；
             # 混排 = 只写模式键 + 非空显式映射（未显式设置的元素由工作簿生成器
             # 按全局机型补齐）。冲突只警告、不拦保存（草稿可先存），起链前由
             # _wizard_start 用同一份 mixed_type_gate_issues 硬拦。
             mixed_values = mixed_editor.result() if mixed_editor is not None else None
             for key in (wwd.MIXED_TYPE_MODE_KEY, wwd.MIXED_TYPE_PARAM_TYPES,
-                        wwd.MIXED_TYPE_PARAM_VERSIONS):
+                        wwd.MIXED_TYPE_PARAM_VERSIONS,
+                        wwd.MIXED_TYPE_PARAM_MAPPING_TYPES,
+                        wwd.MIXED_TYPE_PARAM_MAPPING_VERSIONS):
                 current.pop(key, None)
             if mixed_values:
                 current.update(mixed_values)

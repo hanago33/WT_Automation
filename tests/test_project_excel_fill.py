@@ -996,7 +996,9 @@ class TestStandardSynthesisLayout(unittest.TestCase):
             self.assertEqual(row["clone-from"], "SYNTH")
             self.assertEqual(row["wohler-exponent"], wohler)
         self.assertEqual(mapping["configuration"], "Mapping")
-        self.assertEqual(mapping["wake-mapping-computation"], 1)
+        # 2026-11-30 用户口径：「计算绘图尾流响应」默认不勾选（Mapping 行写 0），
+        # 用户在项目参数解析/详细设置里显式打开才写 1（见下方开关测试）。
+        self.assertEqual(mapping["wake-mapping-computation"], 0)
         self.assertEqual(mapping["mapping-types"], "Mapping(1)=WT6250D220_A.4")
 
     def test_layout_can_be_disabled_for_compat(self):
@@ -1029,6 +1031,50 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         self.assertEqual(rows["mapping"][0]["label"], "WRA-1")
         self.assertEqual(rows["synthesis"][3]["wohler-exponent"], 2)
         self.assertEqual(rows["synthesis"][3]["mapping-types"], "WRA-1=WT5000D220")
+
+    def test_drawing_mapping_override_lands_on_mapping_seed(self):
+        """item 4「应用于绘图的风机类型」：逐绘图映射盖过 synthesisDrawingType。"""
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {
+                "synthesis_drawing_type": "WT5000D220",
+                "mapping_types": {"Mapping(1)": "WT6250D220_A.4"},
+                "mapping_versions": {"Mapping(1)": "华润Ⅰ类-0.429"},
+            })
+        self.assertEqual(errors, [])
+        mapping = rows["synthesis"][3]
+        self.assertEqual(mapping["mapping-types"], "Mapping(1)=WT6250D220_A.4")
+        self.assertEqual(mapping["mapping-versions"], "Mapping(1)=华润Ⅰ类-0.429")
+        # 其余行不受绘图映射影响
+        self.assertEqual(rows["synthesis"][0]["element-types"],
+                         "JWD1=WT6250D220_A.4;JWD2=WT6250D220_A.4")
+
+    def test_drawing_mapping_absent_keeps_global_drawing_type(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"synthesis_drawing_type": "WT5000D220"})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["synthesis"][3]["mapping-types"],
+                         "Mapping(1)=WT5000D220")
+        self.assertNotIn("mapping-versions", rows["synthesis"][3])
+
+    def test_unknown_drawing_label_is_error(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"mapping_types": {"NOPE": "T1"}})
+        self.assertTrue(any("NOPE" in error and "绘图元素" in error
+                            for error in errors), errors)
+
+    def test_drawing_mapping_requires_standard_layout(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {
+                "synthesis_layout_standard": "false",
+                "mapping_versions": {"Mapping(1)": "v1"},
+            })
+        self.assertTrue(any("标准版式" in error for error in errors), errors)
+
+    def test_bad_wake_mapping_override_is_error(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"synthesis_wake_mapping_computation": "2"})
+        self.assertTrue(any("0 或 1" in error for error in errors), errors)
 
     def test_manual_element_lists_narrow_both_configs_and_seed_mappings(self):
         """人工元素清单：两张配置按清单建，种子行的逐元素映射同步过滤。
@@ -1163,12 +1209,31 @@ class TestSynthesisDetailedSettingsOverrides(unittest.TestCase):
         self.assertIn("curtailment", text)
         self.assertIn("large-park", text)
 
-    def test_wake_mapping_computation_override_and_default_omission(self):
-        # 单综合（非标准版式）：不传时不含 wake-mapping-computation；传 1 时写入 1
+    def test_wake_mapping_computation_defaults_off_and_user_can_enable(self):
+        # 用户口径（2026-11-30）：默认不勾选「计算绘图尾流响应」。
+        # 标准版式：Nomapping 种子恒 0、克隆行不写该列、Mapping 行默认 0。
+        rows_default, _w, _m, errors = fill.build_rows(_summary(), SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        seed, clone4, clone10, mapping = rows_default["synthesis"]
+        self.assertEqual(seed["wake-mapping-computation"], 0)
+        self.assertNotIn("wake-mapping-computation", clone4)
+        self.assertNotIn("wake-mapping-computation", clone10)
+        self.assertEqual(mapping["wake-mapping-computation"], 0)
+
+        # 显式勾选 → Mapping 行 1；Nomapping 行仍必须是 0（写者 PRECONDITION：
+        # 开关=1 的配置必须有绘图元素，Nomapping 配置没有）。
+        rows_on, _w, _m, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"synthesis_wake_mapping_computation": "1"})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows_on["synthesis"][0]["wake-mapping-computation"], 0)
+        self.assertEqual(rows_on["synthesis"][3]["wake-mapping-computation"], 1)
+
+        # 单综合（非标准版式）：默认 0；显式 1 时写入 1（配置无绘图元素由写者拦）。
         rows_default, _w, _m, errors = fill.build_rows(
             _summary(), SYNTH_POINTS, {"synthesis_layout_standard": "false"})
         self.assertEqual(errors, [])
-        self.assertNotIn("wake-mapping-computation", rows_default["synthesis"][0])
+        self.assertEqual(rows_default["synthesis"][0]["wake-mapping-computation"], 0)
 
         rows_on, _w, _m, errors = fill.build_rows(
             _summary(), SYNTH_POINTS,

@@ -51,7 +51,7 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
                                        EnvironmentData+DataSource 三行；
                                        契约在 excelOnlySections.roughness）
   weather   → mup_weather_import    （tim/tim-from/TI/TISD）
-  turbine   → mup_turbine_import    （.wtg → blob → 12 行）
+  turbine   → mup_turbine_import    （.wtg → blob → 12 行 + item5 制造商/产能/轮毂高度行）
   element   → mup_element_import    （mast/turbine/result，按调用参数分组合并）
   mapping   → mup_mapping_import    （Quad_* 绘图。G4 起在 chain_manifest 的
                                      excelOnlySections.mapping 有板块契约：
