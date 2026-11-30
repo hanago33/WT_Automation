@@ -5154,6 +5154,116 @@ def _evaluate_object_preflight(report: dict, policy: str,
     return blocking, warnings_out
 
 
+def _preflight_compute_targets(tables: dict, db: str,
+                               default_site: Optional[str] = None) -> dict:
+    """只读：本工作簿将建的 CFD / 综合对象在目标库里建到哪了、算完没有。
+
+    纯提示面（不参与 skip/replace 决策、不阻断）：重跑时让人一眼看到
+    「CFD 16 个已算完 16」「综合 4 个未算」这类事实，避免把已算完的当没算。
+    状态解释归 mup_compute_wait（与计算等待门同一口径，ErrorCode 空串=无错误）；
+    站点/工况解析沿用写者 mup_cfd_import._site_and_case（多工况必须显式 case，
+    fail-closed），编排层不复制第二套解析。
+    """
+    groups: dict[tuple, dict] = {}
+
+    def _group(site, case) -> dict:
+        key = (str(site or ""), str(case or ""))
+        return groups.setdefault(key, {
+            "site": key[0], "case": key[1],
+            "cfdExpected": 0, "cfdAuto": False, "synthesisExpected": 0,
+        })
+
+    for row in tables.get("cfd") or []:
+        g = _group(row.get("site") or default_site, row.get("case"))
+        dirs = str(row.get("directions") or "").strip()
+        count = len([t for t in re.split(r"[,\s，]+", dirs) if t.strip()]) if dirs else 0
+        if count:
+            g["cfdExpected"] += count
+        else:
+            g["cfdAuto"] = True
+    for row in tables.get("synthesis") or []:
+        _group(row.get("site") or default_site,
+               row.get("case"))["synthesisExpected"] += 1
+    report: dict = {"checked": True, "groups": [], "reason": ""}
+    try:
+        import mup_compute_wait as wait_io
+    except Exception as exc:  # noqa: BLE001 —— 状态面不可用不得阻断预检
+        return {"checked": False, "groups": [],
+                "reason": "计算状态模块不可用: {}".format(exc)}
+    for g in groups.values():
+        if not g["site"]:
+            g["status"] = {"ok": False, "reason": "没有站点名，无法定位 Case"}
+        else:
+            try:
+                g["status"] = wait_io.case_status_snapshot(
+                    db, g["site"], g["case"] or None)
+            except Exception as exc:  # noqa: BLE001 —— 预检摘要只作提示
+                g["status"] = {"ok": False, "reason": str(exc)}
+        report["groups"].append(g)
+    report["checked"] = all(bool((g.get("status") or {}).get("ok"))
+                            for g in report["groups"]) if report["groups"] else True
+    return report
+
+
+_COMPUTE_STATE_LABELS = (
+    ("done", "已算完"), ("gaps", "算完但输出块不全"), ("running", "运行中"),
+    ("pending", "未算"), ("unknown", "状态未知"), ("failed", "失败"),
+    ("cancelled", "已取消"), ("bad_outputs", "输出块缺失"),
+)
+
+
+def format_compute_status_lines(report: Optional[dict]) -> list[str]:
+    """把 _preflight_compute_targets 的结论折成人读行（预检告警与对话框共用一套口径）。
+
+    只描述事实（已建/已算完/未算完/计划建几个），不构成阻断；读不到状态时明说
+    「只做提示」，不让操作员误以为预检替他判了能不能跑。
+    """
+    if not report:
+        return []
+    if not report.get("checked") and not report.get("groups"):
+        return ["计算状态读取未完成（{}）——只做提示，不影响本次处置".format(
+            report.get("reason") or "unknown")]
+    lines: list[str] = []
+    for g in report.get("groups") or []:
+        status = g.get("status") or {}
+        who = g.get("site") or "?"
+        if g.get("case"):
+            who += " / 工况 " + str(g["case"])
+        elif status.get("ok") and status.get("caseName"):
+            # 工况列留空时由写者同款解析按站点定位；把解析到的工况标出来，
+            # 免得「站点」与「站点 / 工况 X」两行看着像重复。
+            who += " / 工况 {}（按站点自动解析）".format(status["caseName"])
+        if not status.get("ok"):
+            lines.append("「{}」：计算现状读取失败（{}）——只做提示，不影响处置"
+                         .format(who, status.get("reason") or "unknown"))
+            continue
+        planned = []
+        if g.get("cfdExpected"):
+            planned.append("CFD {} 个".format(g["cfdExpected"]))
+        elif g.get("cfdAuto"):
+            planned.append("CFD 按自动风向（数量待解析）")
+        if g.get("synthesisExpected"):
+            planned.append("综合 {} 个".format(g["synthesisExpected"]))
+        plan_text = "；本工作簿计划建 " + "、".join(planned) if planned else ""
+        parts = []
+        for key, title in (("cfd", "CFD"), ("synthesis", "综合")):
+            info = status.get(key) or {}
+            total = int(info.get("objects") or 0)
+            if not total:
+                parts.append("{} 库内尚未建立".format(title))
+                continue
+            counts = info.get("counts") or {}
+            detail = "、".join("{} {}".format(label, counts.get(state, 0))
+                              for state, label in _COMPUTE_STATE_LABELS
+                              if counts.get(state, 0))
+            parts.append("{} 库内已建 {} 个（{}）".format(title, total, detail or "无明细"))
+            if key == "cfd" and counts.get("done", 0) < total:
+                parts.append("CFD 还有 {} 个未算完（发送综合前必须全部算完）".format(
+                    total - int(counts.get("done", 0))))
+        lines.append("「{}」：{}{}".format(who, "；".join(parts), plan_text))
+    return lines
+
+
 def _object_reuse_gaps(tables: dict, report: dict, policy: str,
                        reuse_steps: dict) -> list[str]:
     """同一个 sheet 里「既有可沿用行」与「新建/不可重建行」混排 → 预检期停链。
@@ -6660,6 +6770,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     vault_preflight_report = None
     turbine_preflight_report = None
     object_preflight_report = None
+    compute_preflight_report = None
     reuse_steps: dict = {}
     reuse_owner_id = ""
     if vault_preflight:
@@ -6712,6 +6823,13 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         turbine_blocking, turbine_warnings = _evaluate_turbine_preflight(
             turbine_preflight_report, turbine_on_existing, owner_login_value)
         warnings.extend(turbine_warnings)
+        # 计算现状（CFD/综合对象建没建、算没算完）：只读提示面，不参与
+        # skip/replace 决策。内网 2026-11-30 案例：CFD 已全部算完，预检却只报
+        # 「同名/同名机型」，操作员无从判断续跑时该不该再发计算。
+        compute_preflight_report = _preflight_compute_targets(
+            tables, db, default_site)
+        for line in format_compute_status_lines(compute_preflight_report):
+            warnings.append("[预检] 计算现状：" + line)
         preflight_blocking = (list(vault_blocking) + list(object_blocking)
                               + list(turbine_blocking))
         reuse_owner_id = ""
@@ -6761,7 +6879,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     "tile_plan": tile_plan,
                     "vault_collisions": vault_preflight_report,
                     "turbine_collisions": turbine_preflight_report,
-                    "object_collisions": object_preflight_report}
+                    "object_collisions": object_preflight_report,
+                    "compute_status": compute_preflight_report}
 
     if vault_preflight_report is not None:
         # 「运行前全面预检」与 dry-run 报告必须同源：把同一份预检结论挂进 vault 预检

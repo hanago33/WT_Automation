@@ -2908,7 +2908,12 @@ namespace MupSendHost
                 "JOIN dbo.ComputationObject co ON co.Id=r.CFD_Id " +
                 "LEFT JOIN dbo.CFDOutputs o ON o.CFD_Id=co.CFD_Id " +
                 "WHERE r.WRAAnalysis_Id=@id " +
-                "AND (o.CFD_Id IS NULL OR o.ExecutionStatus<>2 OR o.ErrorCode IS NOT NULL)";
+                // 实库「算完」形态是 ExecutionStatus=2 + ErrorCode=''（空串，不是 NULL）；
+                // 旧谓词 `ErrorCode IS NOT NULL` 把每个算完的 CFD 都判成未完成（内网
+                // 2026-11-30：16/16 全判未完成 → 发综合被前置硬挡）。空串按无错误；
+                // ExecutionStatus 为 NULL 的行（判等未知）也按未完成处理。
+                "AND (o.CFD_Id IS NULL OR ISNULL(o.ExecutionStatus,-1)<>2 " +
+                "OR NULLIF(LTRIM(RTRIM(o.ErrorCode)),N'') IS NOT NULL)";
 
             try
             {

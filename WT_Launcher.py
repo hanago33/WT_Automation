@@ -5271,7 +5271,10 @@ class LauncherApp:
             # 先给一条明确的折叠开关，默认不展开，避免 8 张卡片各挂一排按钮。
             dl_toggle_row = tk.Frame(card, bg=theme["card"])
             dl_toggle_row.pack(fill=tk.X, anchor="w", pady=(8, 0))
-            toggle_scope = "离线导出" if key == "export_result" else "数据层写入 · 写副本库"
+            # 「单步修复」面板按设计只写副本库（*_verify/_test/_sandbox + 配对副本
+            # vault）；生产库写入走「全链构建」（勾选生产库授权、逐字输入库名）。
+            # 旧文案「写副本库，拒绝生产库」像过期警告，实际是恒定的作用域边界。
+            toggle_scope = "离线导出" if key == "export_result" else "数据层 · 仅副本库"
             dl_toggle = wt_theme.create_flat_button(
                 dl_toggle_row,
                 text="▸ 单步修复（{}）".format(toggle_scope),
@@ -5298,7 +5301,8 @@ class LauncherApp:
                 bg=dl_card["bg"], fg=theme["primary"],
             ).pack(side=tk.LEFT)
 
-            scope_desc = " · 离线导出 · 拒绝生产库" if key == "export_result" else " · 写副本库 · 拒绝生产库"
+            scope_desc = (" · 离线导出 · 不写库" if key == "export_result"
+                          else " · 仅副本库（生产库写入请用「全链构建」）")
             tk.Label(
                 dl_header, text=scope_desc,
                 font=("Microsoft YaHei UI", 8),
@@ -10326,6 +10330,7 @@ class LauncherApp:
                 "全链构建", db, report.get("vault_collisions") or {},
                 turbine_collisions=report.get("turbine_collisions") or {},
                 object_collisions=report.get("object_collisions") or {},
+                compute_status=report.get("compute_status"),
                 allow_prod=bool(getattr(self, "_wizard_last_allow_prod", False)),
                 dry_run=not bool(getattr(self, "_wizard_last_apply", True)))
             if policy:
@@ -10584,7 +10589,8 @@ class LauncherApp:
 
     def _wizard_ask_vault_policy(self, label, db, collisions,
                                  turbine_collisions=None, allow_prod=False,
-                                 dry_run=False, object_collisions=None):
+                                 dry_run=False, object_collisions=None,
+                                 compute_status=None):
         """运行前预检对话框：skip / replace / 取消（缺省取消，绝不静默覆盖）。
 
         vault 文件、库内同名登记、同名容器对象（工程/站点/气象）与同名机型共用一次
@@ -10594,6 +10600,9 @@ class LauncherApp:
           · 覆盖/重建：vault 旧字节 journal 备份后覆盖；地形/机型刷新既有行或改名归档；
             工程/站点能从属为空则删除重建，否则降级为「沿用+刷新」。
         任一类不能跳过/不能安全重建时，对应按钮禁用并写明原因。
+        内容按四类分节列（库内对象 / vault 文件 / 库内机型 / 计算现状），顶上一句
+        汇总；计算现状（CFD/综合建没建、算没算完）取自 mup_excel_build 的同源
+        预检，只作提示，不参与按钮可用性。
         """
         vault_targets = [t for t in (collisions.get("targets") or [])
                          if t.get("exists")]
@@ -10603,24 +10612,26 @@ class LauncherApp:
         object_targets = [t for t in
                           ((object_collisions or {}).get("targets") or [])
                           if t.get("exists")]
-        lines = []
         kind_label = {"project": "工程", "site": "站点", "weather": "气象对象"}
+        object_lines = []
         for target in object_targets:
             state = ("可直接沿用（Id={}，归属 {}；跳过会把归属接管到当前登录）".format(
                 target.get("id") or "", target.get("owner_login") or "登录名未知")
                 if target.get("skip_ok")
                 else "不能直接沿用：{}".format(target.get("reason") or "可用性未确认"))
-            lines.append("· {}「{}」：库内已有同名对象\n  （{}）".format(
+            object_lines.append("· {}「{}」：库内已有同名对象\n  （{}）".format(
                 kind_label.get(str(target.get("kind")), str(target.get("kind"))),
                 target.get("name") or "", state))
+        vault_lines = []
         for target in vault_targets:
             kind = {"terrain": "地形", "roughness": "粗糙度",
                     "weather": "气象"}.get(str(target.get("kind")), str(target.get("kind")))
             state = "大小与本次源文件一致" if target.get("size_matches") \
                 else "大小与本次源文件不一致"
-            lines.append("· {}「{}」：{}\n  （{}）".format(
+            vault_lines.append("· {}「{}」：{}\n  （{}）".format(
                 kind, target.get("title") or "", target.get("uri") or "",
                 state))
+        turbine_lines = []
         for target in turbine_targets:
             if target.get("duplicate"):
                 state = "同名行不唯一，不能自动覆盖"
@@ -10629,13 +10640,41 @@ class LauncherApp:
             else:
                 state = "不能直接沿用：{}".format(
                     target.get("reason") or "无法确认可用性")
-            lines.append(
+            turbine_lines.append(
                 "· 机型「{}」：库内已有同名 WTType（Id={}，版本 {} 个，"
                 "功率/推力曲线 {} / {} 条）\n  （{}）".format(
                     target.get("name") or "", target.get("id") or "",
                     int(target.get("version_count") or 0),
                     int(target.get("power_curve_rows") or 0),
                     int(target.get("thrust_curve_rows") or 0), state))
+        compute_lines = []
+        if compute_status:
+            try:
+                import mup_excel_build as _mb
+                compute_lines = list(_mb.format_compute_status_lines(compute_status))
+            except Exception:  # noqa: BLE001 — 提示面异常不得挡住处置
+                compute_lines = []
+        sections = []
+        if object_lines:
+            sections.append(("一、库内已有同名对象（工程/站点/气象）：",
+                             object_lines))
+        if vault_lines:
+            sections.append(("二、vault 已有同名文件（地形/粗糙度/气象）：",
+                             vault_lines))
+        if turbine_lines:
+            sections.append(("三、库内已有同名机型：", turbine_lines))
+        if compute_lines:
+            sections.append(("四、计算对象现状（CFD/综合 建立与完成）：",
+                             compute_lines))
+        summary = "合计：库内同名对象 {} 个、vault 同名文件 {} 个、库内同名机型 {} 个。".format(
+            len(object_targets), len(vault_targets), len(turbine_targets))
+        if compute_lines:
+            summary += "第四节的 CFD/综合现状只是提示，不改变下面的处置选择。"
+        body_lines = [summary, ""]
+        for header, items in sections:
+            body_lines.append(header)
+            body_lines.extend(items)
+            body_lines.append("")
         def _target_skippable(target):
             if target.get("db_conflicts"):
                 return bool(target.get("reuse_ok"))
@@ -10647,15 +10686,13 @@ class LauncherApp:
                               or not t.get("db_conflicts") for t in vault_targets))
         target_db = "主库" if allow_prod else "副本库"
         if dry_run:
-            intro = ("本次是试运行（不写库）。检查到 vault 里已有同名文件、库内已有"
-                     "同名登记/工程/站点/气象/机型；选择处置方式后会用同一设置再跑"
-                     "一遍试运行：\n\n")
+            intro = ("本次是试运行（不写库）。写任何东西之前检查到的情况如下；"
+                     "选择处置方式后会用同一设置再跑一遍试运行：\n\n")
         else:
-            intro = ("本次准备写入{} {}。写任何东西之前检查到 vault 里已有同名文件、"
-                     "库内已有同名登记/工程/站点/气象/机型：\n\n".format(
-                         target_db, db or "（目标库）"))
-        message = intro + (
-            "{}\n\n请选择处置方式：\n"
+            intro = ("本次准备写入{} {}。写任何东西之前检查到的情况如下：\n\n".format(
+                target_db, db or "（目标库）"))
+        describe = (
+            "请选择处置方式：\n"
             "· 跳过：不重传既有 vault 文件、不新建同名对象；沿用既有数据，并把"
             "工程/站点/气象/地形/粗糙度/机型的 OwnerId 接管为当前写入账号"
             "（否则私有对象在你登录的 MUP 里看不见；旧值全部进回滚脚本）；"
@@ -10666,8 +10703,9 @@ class LauncherApp:
             "刷新 Hash/Size/Epsg 等权威列；机型旧行改名归档后用本次 .wtg 重建；"
             "工程/站点能从属为空则删除重建，否则也按「沿用+刷新」处理；\n"
             "· 取消：本次什么都不写。"
-        ).format("\n".join(lines))
+        )
         if getattr(self, "root", None) is None:
+            message = intro + "\n".join(body_lines) + "\n" + describe
             answer = self._datalayer_dlg("askyesno", label, message)
             if not answer:
                 return ""
@@ -10678,18 +10716,44 @@ class LauncherApp:
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.configure(bg=theme["bg"])
-        wt_dpi.geometry(dialog, 860, 520)
+        wt_dpi.geometry(dialog, 900, 620)
         body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=16)
         body.pack(fill=tk.BOTH, expand=True)
         tk.Label(
-            body, text="运行前预检：发现同名资料/对象/机型",
+            body, text="运行前预检：同名冲突与计算现状",
             font=("Microsoft YaHei UI", 14, "bold"),
             bg=theme["bg"], fg=theme["text"], anchor="w",
         ).pack(fill=tk.X)
         tk.Label(
-            body, text=message, font=("Microsoft YaHei UI", 9), bg=theme["bg"],
-            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=800,
-        ).pack(fill=tk.X, pady=(8, 12))
+            body, text=summary,
+            font=("Microsoft YaHei UI", 9, "bold"), bg=theme["bg"],
+            fg=theme["primary"], anchor="w", justify="left", wraplength=860,
+        ).pack(fill=tk.X, pady=(6, 8))
+        text_frame = tk.Frame(
+            body, bg=theme["card"], highlightthickness=1,
+            highlightbackground=theme["border"],
+        )
+        text_frame.pack(fill=tk.BOTH, expand=True)
+        detail_text = tk.Text(
+            text_frame, wrap=tk.WORD, font=("Microsoft YaHei UI", 9),
+            bg=theme["card"], fg=theme["text"], relief=tk.FLAT, bd=0,
+            padx=12, pady=10, insertbackground=theme["text"],
+        )
+        detail_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        detail_scroll = tk.Scrollbar(
+            text_frame, command=detail_text.yview, relief=tk.FLAT)
+        detail_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        detail_text.config(yscrollcommand=detail_scroll.set)
+        detail_text.tag_configure(
+            "section", font=("Microsoft YaHei UI", 9, "bold"),
+            foreground=theme["primary"], spacing1=6, spacing3=2)
+        detail_text.tag_configure("item", foreground=theme["text"], lmargin1=10)
+        for header, items in sections:
+            detail_text.insert(tk.END, header + "\n", "section")
+            for item in items:
+                detail_text.insert(tk.END, item + "\n", "item")
+        detail_text.insert(tk.END, "\n" + describe + "\n", "item")
+        detail_text.config(state=tk.DISABLED)
         result = {"value": ""}
 
         def _choose(value):

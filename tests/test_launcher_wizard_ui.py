@@ -533,6 +533,73 @@ class WizardPanelHarness(unittest.TestCase):
             turbine_collisions={"targets": [facts]})
         self.assertEqual(policy, "skip")
 
+    def test_policy_dialog_sections_and_compute_status_are_visible(self):
+        """预检对话框按四节分类（用户 2026-11-30：重点不突出），并展示计算现状。
+
+        计算现状只是提示：跳过按钮仍然可用，返回值不变。
+        """
+        collisions = {"targets": [{
+            "kind": "terrain", "title": "地形A", "uri": r"C:\vault\dem.tif",
+            "exists": True, "skip_ok": True, "size_matches": True}]}
+        object_collisions = {"targets": [{
+            "kind": "site", "name": "样例站", "checked": True, "exists": True,
+            "skip_ok": True, "id": "site-1", "owner_login": "op1"}]}
+        turbine_facts = {"name": "WT6250D220", "checked": True, "exists": True,
+                         "skip_ok": True, "duplicate": False, "id": "wt-1",
+                         "version_count": 2, "power_curve_rows": 9,
+                         "thrust_curve_rows": 3}
+        compute_status = {"checked": True, "groups": [{
+            "site": "样例站", "case": "WT", "cfdExpected": 16, "cfdAuto": False,
+            "synthesisExpected": 4,
+            "status": {"ok": True, "caseId": "c", "caseName": "WT",
+                       "cfd": {"objects": 16, "status": "completed",
+                               "counts": {"done": 16, "total": 16}},
+                       "synthesis": {"objects": 0, "status": "none",
+                                     "counts": {"total": 0}}}}]}
+        captured = {}
+
+        def _drive():
+            for dialog in [w for w in self.root.winfo_children()
+                           if isinstance(w, tk.Toplevel) and w.winfo_exists()]:
+                texts, labels, buttons = [], [], []
+
+                def _walk(widget):
+                    for child in widget.winfo_children():
+                        if isinstance(child, tk.Text):
+                            texts.append(child.get("1.0", tk.END))
+                        elif isinstance(child, tk.Label):
+                            labels.append(str(child.cget("text")))
+                        elif isinstance(child, tk.Button):
+                            buttons.append(child)
+                        _walk(child)
+
+                _walk(dialog)
+                captured["body"] = "\n".join(texts + labels)
+                for button in buttons:
+                    if str(button.cget("text")).startswith("跳过"):
+                        captured["skip_state"] = str(button.cget("state"))
+                        button.invoke()
+                        return
+            self.root.after(30, _drive)
+
+        self.root.after(30, _drive)
+        policy = self.app._wizard_ask_vault_policy(
+            "全链构建", "MUPLocalDb_demo_verify", collisions,
+            turbine_collisions={"targets": [dict(turbine_facts)]},
+            object_collisions=object_collisions,
+            compute_status=compute_status)
+        self.assertEqual(policy, "skip")
+        body = captured.get("body") or ""
+        self.assertIn("一、库内已有同名对象", body)
+        self.assertIn("二、vault 已有同名文件", body)
+        self.assertIn("三、库内已有同名机型", body)
+        self.assertIn("四、计算对象现状", body)
+        self.assertIn("合计：库内同名对象 1 个、vault 同名文件 1 个、库内同名机型 1 个",
+                      body)
+        self.assertIn("CFD 库内已建 16 个（已算完 16）", body)
+        self.assertIn("综合 库内尚未建立", body)
+        self.assertEqual(captured.get("skip_state"), "normal")
+
     def test_plain_summary_notes_synthesis_skipped(self):
         self.app.project_work_dir = r"D:\项目\DEMO"
         self.app.wizard_db_var = tk.StringVar(value="MUPLocalDb_demo_verify")

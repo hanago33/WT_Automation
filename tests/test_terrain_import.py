@@ -1280,6 +1280,39 @@ class TestTerrainOnExistingReuse(unittest.TestCase):
                           plan.rollback_sql)
             self.assertFalse(plan.site.created_env)
 
+    def test_existing_mount_probe_reads_center_full_precision(self):
+        """站点中心回读不得落回 6 位有效数字（内网 2026-11-30 重跑 skip 误报根因）。
+
+        `CAST(float AS varchar)` 默认 style 0 只有 6 位有效数字：大坐标（带号/40 度带，
+        如 40533190.77）会被截成 4.05332e+007，差几十米。这个值进
+        SiteMount.center_old_*，写后校验按 1e-6 断言「站点中心未被挂载改动」，于是
+        每次重跑 skip 都在地形步以「站点挂载校验不一致」退出 5。改为 style 2（16 位
+        有效数字科学计数）后可精确回读。
+        """
+        sqls = []
+
+        def fake(db, sql, timeout=120, var_width=None):
+            sqls.append(" ".join(sql.split()))
+            return [["site-1", "样例站", "env-1", "PROJCS[X]",
+                     "4.053319077000000e+007", "4.971257925000000e+006"]]
+
+        with mock.patch.object(t.mw, "_query_rows", side_effect=fake):
+            probe = t._existing_file_mount(self.DB, "样例站", "file-1")
+        self.assertIsNotNone(probe)
+        self.assertNotIn("error", probe)
+        self.assertEqual(probe["center_x"], 40533190.77)
+        self.assertEqual(probe["center_y"], 4971257.925)
+        self.assertIn("CONVERT(varchar(40), s.CenterX, 2)", sqls[0])
+        self.assertNotIn("CAST(s.CenterX AS varchar", sqls[0])
+
+    def test_site_check_failure_names_the_failed_item(self):
+        """写后校验失败必须点名失败项（内网只看到笼统一句无法定位）。"""
+        detail = t._site_check_detail(["site_center_unchanged", "ogc_retired", "新键"])
+        self.assertIn("站点中心被改动（site_center_unchanged）", detail)
+        self.assertIn("旧 OGC 挂载未退役（ogc_retired）", detail)
+        self.assertIn("新键", detail, "未知校验收键不得被吞掉")
+        self.assertIn("；", detail)
+
     def test_missing_vault_file_blocks_skip(self):
         """库内有登记但 vault 没有字节：skip 不能偷换成上传。"""
         with tempfile.TemporaryDirectory() as tmp:

@@ -121,10 +121,13 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
                 any("数据层写入" in t for t in header_texts),
                 "板块 {} 的数据层区未找到「数据层写入」标签，实际内容: {}".format(key, header_texts),
             )
-            # 校验包含作用域说明（例如包含 副本库 或 拒绝生产）
+            # 校验包含作用域说明：写库板块是「仅副本库」，导出板块是「离线导出 · 不写库」
+            # （2026-11-30 改文案：旧「写副本库 · 拒绝生产库」像过期警告，实际是恒定边界）。
+            needle = "离线导出" if key == "export_result" else "副本库"
             self.assertTrue(
-                any(("拒绝生产" in t or "副本库" in t) for t in header_texts),
-                "板块 {} 的数据层区缺少作用域说明，实际内容: {}".format(key, header_texts),
+                any(needle in t for t in header_texts),
+                "板块 {} 的数据层区缺少作用域说明（应含「{}」），实际内容: {}".format(
+                    key, needle, header_texts),
             )
 
     def test_button_counts_and_texts_and_tones(self):

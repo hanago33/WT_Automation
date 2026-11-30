@@ -195,13 +195,18 @@ def _cfd_targets(query, db, case_id, stability=None, cfd_ids=None):
     return query(db, sql)
 
 
-def _synthesis_targets(query, db, case_id, selector=None, numbers=None):
+def _synthesis_targets(query, db, case_id, selector=None, numbers=None,
+                       all_rows=False):
     """Case 下按名称/序号/Id（或一组序号）选中综合。
 
     返回 (Id, Name, Number, outputs 行数, status, error)。`numbers` 非 None 时按集合
     查询；未建卡的号不出现在结果里，由调用方补 `pending` 目标（不是 error）。
+    `all_rows=True`（预检摘要用）列出 Case 下全部综合，不需要选择器。
     """
-    if numbers is not None:
+    if all_rows:
+        condition = "1=1"
+        cond_column = None
+    elif numbers is not None:
         nums = sorted({int(n) for n in numbers})
         if not nums:
             raise WaitInputError("综合等待必须给至少一个综合号")
@@ -235,7 +240,7 @@ def _synthesis_targets(query, db, case_id, selector=None, numbers=None):
         "WHERE co.Parent_Id={} AND {} "
         "ORDER BY a.SynthesisNumber;".format(_lit(case_id), condition))
     rows = query(db, sql)
-    if not rows and numbers is None:
+    if not rows and numbers is None and not all_rows:
         raise WaitInputError(
             "在 Case {} 下按 {}={!r} 找不到综合对象".format(case_id, cond_column, selector))
     return rows
@@ -347,6 +352,51 @@ def _targets_frame(rows, kind, allow_gaps):
     else:
         raise ValueError("未知 kind: {!r}".format(kind))
     return targets
+
+
+def case_status_snapshot(db, site, case=None, query=None):
+    """只读：站点/工况下 CFD 与综合对象的建立/完成现状（运行前预检摘要用）。
+
+    与等待器同一套状态解释（classify_cfd/classify_synthesis）：`done` 才算「算完」，
+    `ErrorCode` 按 strip 判空（实库算完行是空串，不是 NULL）。站点/工况解析沿用
+    `mup_cfd_import._site_and_case` 的口径（多工况必须显式 case，fail-closed），
+    编排层不复制第二套站点/工况解析。
+
+    返回 ``{"ok", "reason", "caseId", "caseName", "cfd", "synthesis"}``，其中
+    cfd/synthesis = ``{"objects": n, "counts": {...}, "status": ...}``；status 取
+    done/running/failed/cancelled/pending/unknown/none（none=库里还没有这类对象）。
+    解析或读库失败只作提示（ok=False + reason），不参与 skip/replace 决策。
+    """
+    q = query if query is not None else _default_query
+    try:
+        import mup_cfd_import as cfd_io  # 站点/工况解析口径的 owner（写者同款）
+        site_info, resolved = cfd_io._site_and_case(db, site, case_selector=case)
+    except Exception as exc:  # noqa: BLE001 —— 预检摘要读不到只作提示
+        return {"ok": False, "reason": "站点/工况解析失败: {}".format(exc)}
+    if not getattr(resolved, "ok", False) or not site_info:
+        return {"ok": False,
+                "reason": getattr(resolved, "message", "") or "站点/工况解析失败"}
+    case_id = str(site_info.get("case_id") or "")
+    report = {"ok": True, "reason": "", "caseId": case_id,
+              "caseName": str(site_info.get("case_name") or "")}
+    for key, kind in (("cfd", KIND_CFD), ("synthesis", KIND_SYNTHESIS)):
+        try:
+            if kind == KIND_CFD:
+                rows = _cfd_targets(q, db, case_id)
+            else:
+                rows = _synthesis_targets(q, db, case_id, all_rows=True)
+        except Exception as exc:  # noqa: BLE001
+            report[key] = {"objects": 0, "counts": _counts_dict(Counter()),
+                           "status": "error", "reason": str(exc)}
+            continue
+        targets = _targets_frame(rows, kind, False) if rows else []
+        states = [t["state"] for t in targets]
+        report[key] = {
+            "objects": len(targets),
+            "counts": _counts_dict(Counter(states)),
+            "status": _aggregate(states, False)[0] if states else "none",
+        }
+    return report
 
 
 def _problems(targets, status, allow_gaps):

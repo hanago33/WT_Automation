@@ -1194,6 +1194,15 @@ class TestHostSourceContracts(unittest.TestCase):
             "String.IsNullOrEmpty(v.UserInfo) && String.IsNullOrEmpty(_o.FtpUser)",
             flat)
 
+    def test_wra_unfinished_check_treats_empty_error_code_as_success(self):
+        # 内网 2026-11-30：实库算完的 CFD 是 ExecutionStatus=2 + ErrorCode=''（空串）。
+        # 旧谓词 `o.ErrorCode IS NOT NULL` 把空串当错误 → 16/16 全判未完成 →
+        # 「发送综合」被宿主前置检查整单挡下。空串必须按无错误处理（与 Python
+        # mup_compute_wait._error_state 的 strip 口径一致）。
+        flat = " ".join(self.src.split())
+        self.assertIn("NULLIF(LTRIM(RTRIM(o.ErrorCode)),N'') IS NOT NULL", flat)
+        self.assertNotIn("o.ExecutionStatus<>2 OR o.ErrorCode IS NOT NULL", flat)
+
 
 class TestHostBuild(unittest.TestCase):
     """宿主 exe 与 MupSendHost.cs 同版：旧 exe 会让批量发送在运行期神秘失败。"""

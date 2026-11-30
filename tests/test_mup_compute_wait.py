@@ -242,6 +242,81 @@ class TestTargetResolution(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# 预检摘要：Case 下 CFD / 综合 的建立与完成现状（只读提示面）
+# ---------------------------------------------------------------------------
+class TestCaseStatusSnapshot(unittest.TestCase):
+    """运行前预检的「计算对象现状」：与等待器同一套分类口径，读不到只作提示。"""
+
+    def _patch_site(self, site_info=None, message="站点有 2 个工况，请用 --case 指定: A(x), B(y)"):
+        import mup_cfd_import as cfd_io
+
+        if site_info is not None:
+            return mock.patch.object(
+                cfd_io, "_site_and_case",
+                return_value=(site_info, cfd_io.mw.ImportResult(True, cfd_io.mw.ImportCode.OK, "ok")))
+        return mock.patch.object(
+            cfd_io, "_site_and_case",
+            return_value=(None, cfd_io.mw.ImportResult(
+                False, cfd_io.mw.ImportCode.PRECONDITION, message)))
+
+    def test_reports_built_and_completed_counts_per_kind(self):
+        db = FakeDB(cfd_rows=[_cfd_row("0"), _cfd_row("90"),
+                              _cfd_row("180", status="0", families="0")],
+                    synthesis_rows=[_syn_row(), _syn_row(wid="x", number="2")])
+        site = {"id": "site-1", "name": "样例站", "case_id": CASE_ID, "case_name": "WT"}
+        with self._patch_site(site):
+            report = cw.case_status_snapshot("DB", "样例站", query=db.query)
+        self.assertTrue(report["ok"], report.get("reason"))
+        self.assertEqual(report["caseId"], CASE_ID)
+        cfd = report["cfd"]
+        self.assertEqual(cfd["objects"], 3)
+        self.assertEqual(cfd["counts"]["done"], 2)
+        self.assertEqual(cfd["counts"]["pending"], 1)
+        self.assertEqual(cfd["status"], "waiting")
+        syn = report["synthesis"]
+        self.assertEqual(syn["objects"], 2)
+        self.assertEqual(syn["counts"]["done"], 2)
+        self.assertEqual(syn["status"], "completed")
+        self.assertTrue(any("WRAAnalysis a" in sql and "1=1" in sql for sql in db.sqls),
+                        "综合现状必须列出 Case 下全部综合（不靠选择器）")
+
+    def test_empty_case_reports_none_not_error(self):
+        db = FakeDB(cfd_rows=[], synthesis_rows=[])
+        site = {"id": "site-1", "name": "样例站", "case_id": CASE_ID, "case_name": "WT"}
+        with self._patch_site(site):
+            report = cw.case_status_snapshot("DB", "样例站", query=db.query)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["cfd"]["objects"], 0)
+        self.assertEqual(report["cfd"]["status"], "none")
+        self.assertEqual(report["synthesis"]["status"], "none")
+
+    def test_site_resolution_failure_is_reported_not_raised(self):
+        with self._patch_site(None):
+            report = cw.case_status_snapshot("DB", "样例站", query=FakeDB().query)
+        self.assertFalse(report["ok"])
+        self.assertIn("2 个工况", report["reason"])
+        self.assertNotIn("cfd", report)
+
+    def test_query_failure_keeps_other_kind(self):
+        """一类读失败不得让另一类也变成「没有对象」。"""
+        import mup_cfd_import as cfd_io
+        site = {"id": "site-1", "name": "样例站", "case_id": CASE_ID, "case_name": "WT"}
+
+        def query(_db, sql):
+            if "JOIN dbo.CFD cfd" in sql:
+                raise RuntimeError("network down")
+            return [[SYN_ID, "综合1", "1", "1", "2", ""]]
+
+        with mock.patch.object(
+                cfd_io, "_site_and_case",
+                return_value=(site, cfd_io.mw.ImportResult(True, cfd_io.mw.ImportCode.OK, "ok"))):
+            report = cw.case_status_snapshot("DB", "样例站", query=query)
+        self.assertEqual(report["cfd"]["status"], "error")
+        self.assertIn("network down", report["cfd"]["reason"])
+        self.assertEqual(report["synthesis"]["counts"]["done"], 1)
+
+
+# ---------------------------------------------------------------------------
 # CFD 等待循环
 # ---------------------------------------------------------------------------
 class TestWaitCfd(unittest.TestCase):

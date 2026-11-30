@@ -305,6 +305,14 @@ python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
 盘点，再把决策交给一次人工选择（`--vault-on-existing` / `--turbine-on-existing`，
 Launcher 的预检对话框）——**默认 `fail` 停链，不会静默复用或覆盖**：
 
+对话框内容按四节分列：一、库内已有同名对象（工程/站点/气象）；二、vault 已有同名
+文件（地形/粗糙度/气象）；三、库内已有同名机型；四、计算对象现状。第四节只读盘点
+本工作簿将建的 CFD / 综合在目标库里**建了几个、算完几个**（口径 =
+`mup_compute_wait.case_status_snapshot`，与计算等待门同源；实库「算完」是
+`ExecutionStatus=2 + ErrorCode=''`，空串按无错误），供重跑续跑时判断「还该不该再发
+计算」。它**只是提示**：不改变跳过/覆盖按钮的可用性，也不阻链——真正的前置门是
+synthesis 行的 `wait-cfd-timeout-min` 与发送宿主发送综合前的完成检查。
+
 | 对象 | `skip`（跳过/沿用） | `replace`（覆盖/重建） |
 |---|---|---|
 | vault 文件（terrain/roughness） | 不上传；既有文件须与本次源文件**字节一致**（本地直接 MD5，FTP 沿用前 `RETR` 回读 MD5） | journal 备份旧字节后覆盖 |

@@ -252,11 +252,14 @@ fetch 命令能在没有 FTP 的机器上用本地库 + 本地 `local_*` vault �
 SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs WHERE WRAAnalysis_Id=@id;
 
 -- ② 未算完的关联 CFD 必须为 0（两跳：CFD_Id -> ComputationObject.Id -> ComputationObject.CFD_Id -> CFDOutputs.CFD_Id）
+--    「算完」= ExecutionStatus=2 且 ErrorCode 为空；实库算完行的 ErrorCode 是空串 ''（不是 NULL），
+--    所以按 NULLIF(TRIM(...), '') 判空，裸 `ErrorCode IS NOT NULL` 会把算完的 CFD 判成未完成。
 SELECT COUNT(*) FROM dbo.WRAAnalysis_CFDs r
 JOIN dbo.ComputationObject co ON co.Id=r.CFD_Id
 LEFT JOIN dbo.CFDOutputs o ON o.CFD_Id=co.CFD_Id
 WHERE r.WRAAnalysis_Id=@id
-  AND (o.CFD_Id IS NULL OR o.ExecutionStatus<>2 OR o.ErrorCode IS NOT NULL);
+  AND (o.CFD_Id IS NULL OR ISNULL(o.ExecutionStatus,-1)<>2
+       OR NULLIF(LTRIM(RTRIM(o.ErrorCode)),N'') IS NOT NULL);
 ```
 
 `@id` 用 **`WRAAnalysis.Id`**（不是 comp id）。任何一条不满足 → `rc=2`，不 Add。

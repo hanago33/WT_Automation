@@ -1679,8 +1679,13 @@ def _existing_file_mount(db: str, selector: str, file_id: str) -> Optional[dict]
             db,
             "SELECT s.Id, ISNULL(s.Name,''), ds.EnvironmentData_Id, "
             "ISNULL(CONVERT(varchar(max), s.Projection),''), "
-            "ISNULL(CAST(s.CenterX AS varchar(40)),'0'), "
-            "ISNULL(CAST(s.CenterY AS varchar(40)),'0') "
+            # 站点中心必须**满精度**回读：CAST(float AS varchar) 默认 style 0 只保留
+            # 6 位有效数字（如 40533190.77 → 4.05332e+007），大坐标（带号/40 度带）
+            # 会差几十米。这个数进 SiteMount.center_old_*，写后校验按 1e-6 断言
+            # 「站点中心未被挂载改动」——内网 2026-11-30 重跑 skip 时正因此误报
+            # 「站点挂载校验不一致」。style 2 = 16 位有效数字科学计数，可精确回读。
+            "ISNULL(CONVERT(varchar(40), s.CenterX, 2),'0'), "
+            "ISNULL(CONVERT(varchar(40), s.CenterY, 2),'0') "
             "FROM dbo.DataSource ds "
             "JOIN dbo.EnvironmentData e ON e.Id=ds.EnvironmentData_Id "
             "JOIN dbo.Sites s ON s.Id=e.Parent_Id "
@@ -2948,6 +2953,25 @@ def run_stream_mount(spec: StreamMountSpec, db: str, apply: bool = False,
 
 
 # --- 写后校验（行数 + Hash 二进制等值 + 金样模板逐字段 + vault 文件 MD5）--------
+_SITE_CHECK_LABELS = {
+    "site_center_unchanged": "站点中心被改动",
+    "site_projection": "站点投影与本次不符",
+    "ds_file_mounted": "DataSource 未挂上该 File",
+    "ogc_retired": "旧 OGC 挂载未退役",
+    "env_skeleton_created": "地形骨架行不符（序号/判别列）",
+    "ced_mount_created": "Case 挂载行缺失",
+}
+
+
+def _site_check_detail(bad: list) -> str:
+    """把写后校验的失败项折成人读文案（内网 2026-11-30：笼统一句话无法定位）。
+
+    保留内部键名（排障/日志对照），前面给中文解释；未知键原样列出，不吞。
+    """
+    return "；".join("{}（{}）".format(_SITE_CHECK_LABELS.get(k, k), k)
+                    for k in bad)
+
+
 def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
     lit, hx = _lit, _sql_hex
     try:
@@ -3096,7 +3120,8 @@ def _verify(db: str, plan: WritePlan, vault_root: Path) -> mw.ImportResult:
             site_checks["ced_mount_created"] = m.mount_case_id in [r[0] for r in crows2]
         bad = [k for k, v in site_checks.items() if not v]
         if bad:
-            return mw.ImportResult(False, mw.ImportCode.VERIFY, "站点挂载校验不一致",
+            return mw.ImportResult(False, mw.ImportCode.VERIFY,
+                                   "站点挂载校验不一致：" + _site_check_detail(bad),
                                    data={"failed": bad, "checks": site_checks})
         return mw.ImportResult(True, mw.ImportCode.OK, "写后校验通过（含站点挂载）",
                                data={"counts": expected, "site": site_checks})
