@@ -4016,6 +4016,8 @@ class LauncherApp:
         self.flow_definition_path_var = tk.StringVar(value=FLOW_DEFINITION_FILE)
         self.template_categories = []
         self._task_server_process = None
+        self._agent_launching = False
+        self._service_stopping = {}
         self._launcher_subprocess_log_handles = []
 
         launcher_state, _state_error = load_json_file(LAUNCHER_STATE_FILE)
@@ -25267,35 +25269,81 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             attr, port, label = "_monitor_server_process", SERVER_MONITOR_PORT, "监控服务"
         else:
             attr, port, label = "_task_server_process", TASK_SERVER_PORT, "任务队列服务"
+        stopping = getattr(self, "_service_stopping", None)
+        if not isinstance(stopping, dict):
+            stopping = {}
+            self._service_stopping = stopping
+        if stopping.get(service):
+            messagebox.showinfo("正在停止…", "{}正在停止中，请稍候…".format(label))
+            return
         proc = getattr(self, attr, None)
-        if proc is None or proc.poll() is not None:
-            killed = wt_queue_selfcheck._kill_by_port(port)
-            setattr(self, attr, None)
+        stopping[service] = True
+        self._append_log("正在停止{}（端口 {}）…".format(label, port), tag="info")
+
+        def _work():
+            if proc is None or proc.poll() is not None:
+                try:
+                    killed = wt_queue_selfcheck._kill_by_port(port)
+                    result = {"kind": "port", "killed": killed}
+                except Exception as exc:
+                    result = {"kind": "error", "error": str(exc)}
+            else:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        result = {"kind": "pid"}
+                    except Exception as exc:
+                        result = {"kind": "error", "error": str(exc)}
+                else:
+                    result = {"kind": "pid"}
+            try:
+                self.root.after(
+                    0,
+                    lambda res=result: self._on_service_stop_done(
+                        service, attr, port, label, res
+                    ),
+                )
+            except Exception:
+                stopping[service] = False
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_service_stop_done(self, service, attr, port, label, result):
+        stopping = getattr(self, "_service_stopping", None)
+        if isinstance(stopping, dict):
+            stopping[service] = False
+        kind = result.get("kind")
+        if kind == "error":
+            err = result.get("error", "")
+            messagebox.showerror("停止失败", "停止{}失败：\n{}".format(label, err))
+            self._append_log("停止{}失败：{}".format(label, err), tag="error")
+            return
+        setattr(self, attr, None)
+        if kind == "port":
+            killed = int(result.get("killed", 0) or 0)
             if killed > 0:
-                self._append_log("已停止{}（按端口 {} 清理了 {} 个外部相关进程）。".format(label, port, killed), tag="warning")
+                self._append_log(
+                    "已停止{}（按端口 {} 清理了 {} 个外部相关进程）。".format(label, port, killed),
+                    tag="warning",
+                )
                 self.status_var.set("状态：{}已停止".format(label))
                 messagebox.showinfo("停止{}".format(label), "{}已停止（已释放端口 {}）。".format(label, port))
             else:
-                messagebox.showinfo("停止{}".format(label), "当前未检测到运行中的{}（端口 {} 未被占用）。".format(label, port))
+                messagebox.showinfo(
+                    "停止{}".format(label),
+                    "当前未检测到运行中的{}（端口 {} 未被占用）。".format(label, port),
+                )
             return
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception:
-            pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except Exception as exc:
-                messagebox.showerror("停止失败", "停止{}失败：\n{}".format(label, exc))
-                self._append_log("停止{}失败：{}".format(label, exc), tag="error")
-                return
-        setattr(self, attr, None)
         self._append_log("已停止{}（端口 {}）。".format(label, port), tag="warning")
         self.status_var.set("状态：{}已停止".format(label))
         messagebox.showinfo("停止{}".format(label), "{}已停止。".format(label))
@@ -25600,7 +25648,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         以独立进程运行 `python -m WT_AUTOMATION_Agent.cli --gui`，
         GUI 服务器自动选择空闲端口并打开浏览器，不影响总控台。
-        启动前会用当前解释器探测 Agent 第三方依赖，缺失时自动 pip 安装，
+        启动前会用当前解释器在后台线程探测 Agent 第三方依赖，缺失时自动 pip 安装，
         避免因 Python 环境缺 requests 等依赖导致"测试连接/调用 LLM 失败"。
         """
         agent_script = os.path.join(BASE_DIR, "WT_AUTOMATION_Agent", "gui.py")
@@ -25611,15 +25659,41 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "请确认 WT_AUTOMATION_Agent 目录完整。",
             )
             return
-        try:
-            ok, dep_msg = self._ensure_agent_dependencies()
-            if not ok:
-                messagebox.showerror(
-                    "依赖检查失败",
-                    f"WT AI Agent 所需依赖未就绪：\n{dep_msg}\n"
-                    "请手动执行：pip install requests",
+        if getattr(self, "_agent_launching", False):
+            messagebox.showinfo("请稍候", "WT AI Agent 正在准备依赖，请稍候…")
+            return
+        self._agent_launching = True
+        self.status_var.set("状态：正在检查 WT AI Agent 依赖…")
+        self._append_log("正在检查 WT AI Agent 依赖…", tag="info")
+
+        def _work():
+            try:
+                ok, dep_msg = self._ensure_agent_dependencies()
+            except Exception as exc:
+                ok, dep_msg = False, str(exc)
+            try:
+                self.root.after(
+                    0,
+                    lambda ok=ok, dep_msg=dep_msg: self._on_agent_deps_ready(
+                        agent_script, ok, dep_msg
+                    ),
                 )
-                return
+            except Exception:
+                self._agent_launching = False
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_agent_deps_ready(self, agent_script, ok, dep_msg):
+        self._agent_launching = False
+        if not ok:
+            self._append_log(f"WT AI Agent 依赖检查失败：{dep_msg}", tag="error")
+            messagebox.showerror(
+                "依赖检查失败",
+                f"WT AI Agent 所需依赖未就绪：\n{dep_msg}\n"
+                "请手动执行：pip install requests",
+            )
+            return
+        try:
             self._append_log(f"WT AI Agent 依赖检查：{dep_msg}", tag="success" if "就绪" in dep_msg else "system")
             subprocess.Popen(
                 [sys.executable, "-m", "WT_AUTOMATION_Agent.cli", "--gui"],
@@ -25641,7 +25715,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         用与启动子进程相同的 sys.executable 探测（总控台可能跑在 py-3.11、
         而其他方式可能用不同 Python，探测必须与最终启动一致），
-        返回 (ok, message)。
+        返回 (ok, message)。本方法可能在后台线程运行，不得直接操作 Tk 控件。
         """
         required = ("requests",)  # Agent 调用 LLM 的核心依赖
         probe = (
@@ -25661,22 +25735,18 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         missing = [m for m in out.replace("MISSING:", "").split(",") if m] if out.startswith("MISSING:") else []
         if not missing:
             return True, "依赖就绪"
-        self._append_log(
-            f"WT AI Agent 依赖缺失：{', '.join(missing)}，正在自动安装…",
-            tag="system",
-        )
+        missing_str = ", ".join(missing)
         try:
             inst = subprocess.run(
                 [sys.executable, "-m", "pip", "install", *missing],
                 capture_output=True, text=True, cwd=BASE_DIR, timeout=300,
             )
         except Exception as exc:
-            return False, f"自动安装依赖失败：{exc}"
+            return False, f"依赖缺失（{missing_str}），自动安装失败：{exc}"
         if inst.returncode != 0:
             tail = (inst.stderr or inst.stdout or "").strip().splitlines()[-3:]
-            return False, "自动安装依赖失败：\n" + "\n".join(tail)
-        self._append_log(f"已自动安装依赖：{', '.join(missing)}", tag="success")
-        return True, f"依赖已自动安装：{', '.join(missing)}"
+            return False, f"依赖缺失（{missing_str}），自动安装失败：\n" + "\n".join(tail)
+        return True, f"依赖缺失（{missing_str}），已自动安装：{missing_str}"
 
     def open_pywinauto_recorder(self):
         recorder_dir = DEFAULT_RECORDER_DIR
