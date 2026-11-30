@@ -16,6 +16,7 @@ tests/test_synthesis_seed_multitype.py 的多机型夹具/写后校验替身。
 """
 from __future__ import annotations
 
+import re
 import unittest
 from unittest import mock
 
@@ -242,6 +243,57 @@ class TestVersionedVerify(unittest.TestCase):
         with mock.patch.object(si, "_rows", side_effect=fake):
             result = si._verify_seed(DB_OK, plan)
         self.assertFalse(result.data["checks"]["wt_type_snapshot"])
+
+
+class TestVersionedVerifySql(unittest.TestCase):
+    """写后校验 SQL 的语法面（2026-11-30 内网实跑暴露）。
+
+    版本过滤的 9 列快照查询曾多出一个右括号（`Version<>N'…'));`），真实库执行时
+    SQL 语法错 → `verify_failed` → 自动回滚，整条综合分析创建失败；假读通道只按
+    子查询顺序返回数字，看不到 SQL 语法，所以模块测试必须单独核括号配平。
+    """
+
+    def _plan(self):
+        result = _build(_spec(element_version=["W1=Cp0.429", "W2=Cp0.500"]))
+        self.assertTrue(result.ok, result.message)
+        return result.data["plan_obj"]
+
+    @staticmethod
+    def _balanced(sql):
+        """去掉字符串字面量后比较括号数（字面量里的括号不参与 SQL 语法）。"""
+        stripped = re.sub(r"N?'(?:[^']|'')*'", "''", " ".join(sql.split()))
+        return stripped.count("(") == stripped.count(")"), stripped
+
+    def _capture_verify_sql(self, plan):
+        good = ["1", "1", "1", "3", "3", "3", "3", "0", "0"]
+        fake = TestMultiTypeSeedVerify._fake(plan, subtree=[good, good, good])
+        sqls = []
+
+        def capture(db, sql, timeout=600):
+            sqls.append(" ".join(sql.split()))
+            return fake(db, sql, timeout=timeout)
+
+        with mock.patch.object(si, "_rows", side_effect=capture):
+            result = si._verify_seed(DB_OK, plan)
+        return result, sqls
+
+    def test_all_verify_seed_sql_is_paren_balanced(self):
+        plan = self._plan()
+        result, sqls = self._capture_verify_sql(plan)
+        self.assertTrue(result.data["checks"]["wt_type_snapshot"], result.message)
+        self.assertTrue(sqls)
+        for sql in sqls:
+            balanced, stripped = self._balanced(sql)
+            self.assertTrue(balanced, stripped)
+
+    def test_versioned_snapshot_query_tail_has_no_extra_paren(self):
+        plan = self._plan()
+        _result, sqls = self._capture_verify_sql(plan)
+        versioned = [sql for sql in sqls if "Version<>" in sql]
+        self.assertEqual(len(versioned), 3)      # 3 个快照槽位各一条
+        for sql in versioned:
+            self.assertRegex(sql, r"AND Version<>N'Cp[0-9.]+'\);$")
+            self.assertNotRegex(sql, r"\)\);\s*$")
 
 
 if __name__ == "__main__":

@@ -5423,7 +5423,7 @@ def _verify_seed(db: str, plan: WritePlan) -> mw.ImportResult:
                     f" AND Version<>{filter_lit}),"
                     "(SELECT COUNT(*) FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id=("
                     f"SELECT ThrustCurves_Id FROM dbo.WRAWTType WHERE Id={_lit(new_wt_id)})"
-                    f" AND Version<>{filter_lit}));"))
+                    f" AND Version<>{filter_lit});"))
             else:
                 wt = _rows(db, (
                     "SELECT "
