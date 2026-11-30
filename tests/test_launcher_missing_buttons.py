@@ -188,14 +188,28 @@ class MissingButtonsHarness(unittest.TestCase):
 # ── 共用红线：库守卫 / 工作目录 / 防重入（四方法逐一） ─────────────────────
 class TestSharedGuards(MissingButtonsHarness):
 
-    def test_production_db_rejected_before_interface(self):
-        for method, lock in NEW_METHODS:
+    def test_production_db_requires_typed_confirmation(self):
+        """主库名不再在选库阶段一票否决（2026-11-30 用户定调：分步执行要在主库
+        就地修），但没通过逐字库名确认就不许进写者。只挑选完库即到确认门的两个
+        入口（限功率/大风场要先给规则/多边形文件，本用例不铺这些输入）。"""
+        prod = str(WT_Launcher.LauncherApp._prod_db_name() or "").strip() or "MUPLocalDb"
+        routes = {
+            "_simple_roughness_data_layer": [
+                ("目标数据库", prod), ("索引文件来源", "builtin"),
+                ("粗糙度源", "rough:WC10_2020"), ("索引文件名", "ESA2020.txt")],
+            "_simple_project_container_data_layer": [("目标数据库", prod)],
+        }
+        for method, lock in (("_simple_roughness_data_layer", "_roughness_import_running"),
+                             ("_simple_project_container_data_layer",
+                              "_project_import_running")):
             with self.subTest(method=method):
-                self.ask_routes = [("目标数据库", "MUPLocalDb")]
-                with self._patched_writers() as mocks:
+                self.ask_routes = routes[method]
+                with patch.object(WT_Launcher.LauncherApp, "_datalayer_prod_prepare",
+                                  return_value=False) as gate, \
+                        self._patched_writers() as mocks:
                     getattr(self.app, method)()
                 self.assert_not_run(mocks)
-                self.assert_error_mentions("只允许副本库")
+                self.assertTrue(gate.called, "主库必须先过逐字确认门")
                 self.assertFalse(getattr(self.app, lock, False), "拒绝后不应留锁")
 
     def test_cancel_at_db_prompt_is_silent(self):

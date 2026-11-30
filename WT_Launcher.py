@@ -880,8 +880,8 @@ def _library_scan_notes(terrain_entries, roughness_entries):
             if str(getattr(entry, "kind", "") or "") != "vault"),
         sum(1 for entry in roughness_entries
             if str(getattr(entry, "kind", "") or "") != "vault"),
-        "；vault 另有 {} 个未入库文件（可在这里登记：只写副本库，"
-        "原文件不复制、不删除）".format(len(vault_entries))
+        "；vault 另有 {} 个未入库文件（可在这里登记：写当前目标库，"
+        "主库需勾选「允许写入主库」；原文件不复制、不删除）".format(len(vault_entries))
         if vault_entries else "")
     # vault 扫描有上限：达到上限时明确说「只显示前 N 个」，别让用户把
     # 「只看到这些」误读成「库里就这些」。
@@ -977,7 +977,8 @@ REGISTER_WARNING_DISPLAY_LIMIT = 3
 REGISTER_GEOTIFF_SUFFIXES = (".tif", ".tiff")
 DEFAULT_REGISTER_EPSG = 4531
 # vault 未入库条目的**本仓口径**提示语：库里的 note 写的是「需先在 MUP 资料库
-# 导入」，在预览②里已经能直接登记，口径要跟着改（只写副本库、不复制不删）。
+# 导入」，在预览②里已经能直接登记，口径要跟着改（写当前目标库、主库需勾选授权、
+# 不复制不删）。
 REGISTER_VAULT_NOTE = (
     "vault 中已存在但 GeoData 目录未登记（可在这里登记：写当前目标库；"
     "主库需勾选「允许写入主库」并输入库名确认；原文件不复制、不删除）")
@@ -4072,6 +4073,9 @@ class LauncherApp:
         # 段间完成门（cfd/comprehensive）的停止信号：背景门线程轮询它提前退出
         self._simple_gate_cancel = False
         self._simple_remote_outcomes = {}
+        # 单步修复最近一次的目标库（进程内记忆）：全链/单步修过主库后，下一个
+        # 单步入口默认仍指向同一个库；不落盘（库名可能含内网机器信息）。
+        self._datalayer_last_db = ""
         self._simple_remote_total = 0
         # 市场项目工作文件夹（自动解析键入值，仅在选择后对 Simple 环节运行生效；未指定不影响现有流程）
         self.project_work_dir = str(launcher_state.get("projectWorkDir") or "").strip()
@@ -4868,6 +4872,13 @@ class LauncherApp:
             activebackground=theme["secondary_active"],
         )
         self.btn_simple_params.pack(side=tk.LEFT, padx=(0, 4))
+        self.btn_simple_advanced = tk.Button(
+            toolbar_top, text="🛠 详细设置", command=self._simple_open_advanced_settings,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        )
+        self.btn_simple_advanced.pack(side=tk.LEFT, padx=(0, 4))
         self.btn_simple_clear_workdir = tk.Button(
             toolbar_top, text="清除", command=self._simple_clear_work_dir,
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
@@ -5271,10 +5282,10 @@ class LauncherApp:
             # 先给一条明确的折叠开关，默认不展开，避免 8 张卡片各挂一排按钮。
             dl_toggle_row = tk.Frame(card, bg=theme["card"])
             dl_toggle_row.pack(fill=tk.X, anchor="w", pady=(8, 0))
-            # 「单步修复」面板按设计只写副本库（*_verify/_test/_sandbox + 配对副本
-            # vault）；生产库写入走「全链构建」（勾选生产库授权、逐字输入库名）。
-            # 旧文案「写副本库，拒绝生产库」像过期警告，实际是恒定的作用域边界。
-            toggle_scope = "离线导出" if key == "export_result" else "数据层 · 仅副本库"
+            # 「单步修复」面板可写副本库，也可在勾选授权后写主库：库选择框里有
+            # 「允许写入主库」开关，选主库还要逐字输入库名确认。全链在主库失败后，
+            # 进这一页改这一步、再回全链继续，是用户 2026-11-30 明确的工作流。
+            toggle_scope = "离线导出" if key == "export_result" else "数据层 · 可写主库"
             dl_toggle = wt_theme.create_flat_button(
                 dl_toggle_row,
                 text="▸ 单步修复（{}）".format(toggle_scope),
@@ -5302,7 +5313,7 @@ class LauncherApp:
             ).pack(side=tk.LEFT)
 
             scope_desc = (" · 离线导出 · 不写库" if key == "export_result"
-                          else " · 仅副本库（生产库写入请用「全链构建」）")
+                          else " · 副本库；勾选后也可写主库（逐次输库名确认）")
             tk.Label(
                 dl_header, text=scope_desc,
                 font=("Microsoft YaHei UI", 8),
@@ -9980,6 +9991,9 @@ class LauncherApp:
         self._wizard_last_out_dir = out_dir
         self._wizard_last_error = ""
         self._wizard_last_db = db
+        # 全链失败后进「分步执行」修某一步：单步入口默认沿用这条链的目标库
+        # （主库失败就默认主库），不必再让操作员找一遍库名。
+        self._datalayer_note_target_db(db)
         self._wizard_last_site = site_name
         self._wizard_last_apply = bool(params["apply"])
         self._wizard_last_allow_prod = bool(params.get("allow_prod"))
@@ -11787,6 +11801,25 @@ class LauncherApp:
         _refresh()
         self.root.wait_window(dialog)
         return result["path"] or ""
+
+    def _simple_open_advanced_settings(self):
+        """分步执行的「详细设置」：与全链预览同一个弹窗（CFD / 综合 / 极风三页）。
+
+        分步执行要在修完参数后接着跑自动化，所以这里必须能改同一份
+        project.params.json——单步入口的预填值（风向/稳定度/步长/粗糙度/机型…）
+        都读它，不另造第二套设置面。
+        """
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir or not os.path.isdir(work_dir):
+            self._datalayer_dlg("showinfo", "详细设置", "请先选择项目工作文件夹。")
+            return
+        summary = getattr(self, "parsed_project_info", None)
+        if not summary:
+            summary = self._wizard_project_summary_or_none(work_dir)
+        self._wizard_open_advanced_settings(
+            work_dir, summary or {},
+            dict(getattr(self, "project_params", {}) or {}),
+            on_saved=self._simple_refresh_summary)
 
     def _simple_edit_project_params(self):
         """编辑项目计算参数（人工确认项：半径 / CFD网格 / Cp版本 / 测风对象 / 50年风速）。"""
@@ -15085,12 +15118,12 @@ class LauncherApp:
         return True, "库面完成门通过：{}（db={}）".format(frame.get("reason"), db)
 
     def _simple_weather_data_layer(self):
-        """数据层录入气象对象（模式 B）：MUP C# 服务算矩阵 → 副本 LocalDB。
+        """数据层录入气象对象（模式 B）：MUP C# 服务算矩阵 → 目标库（默认副本库，授权后可写主库）。
 
         与「新建气象数据」GUI 流程并列，不改动原流程文件：
           · TI/TISD 矩阵：C# 服务导入（已与 GUI 金样逐格一致）；
           · 风频矩阵：FillStatisticsFromTimeSeries（内网正常；本机受限时仅告警）；
-          · 写入：默认只允许 *_verify / *_test / *_sandbox 副本库，生产库需 CLI 显式授权。
+          · 写入：副本库直写；主库须勾选「允许写入主库」并逐字输入库名确认（每次执行都确认）。
         """
         try:
             import mup_weather_import
@@ -15118,14 +15151,13 @@ class LauncherApp:
             messagebox.showinfo("数据层录入", "项目目录下未解析到测风塔（03-测风塔数据）。",
                                 parent=getattr(self, "root", None))
             return
-        db = self._datalayer_ask_copy_db("数据层录入", self._copy_db_default_name("weather"))
+        db = self._datalayer_ask_copy_db("数据层录入", self._datalayer_default_db("weather"), allow_prod=True)
         if not db:
             return
-        vault_root = filedialog.askdirectory(
-            title="选择配对副本 vault 根（不得指向生产 vault）",
-            initialdir="H:/ProgramData/Meteodyn",
-            parent=getattr(self, "root", None))
+        vault_root = self._datalayer_ask_vault("数据层录入", db)
         if not vault_root:
+            return
+        if not self._datalayer_prod_prepare("数据层录入", db):
             return
         plan_names = []
         jobs = []
@@ -15167,8 +15199,8 @@ class LauncherApp:
             plan_names.append(name)
         if not messagebox.askyesno(
                 "数据层录入",
-                "将向副本库 {} 写入 {} 个气象对象：\n{}\n副本 vault：{}\n\n继续？".format(
-                    db, len(jobs), "、".join(plan_names), vault_root),
+                "将向{} {} 写入 {} 个气象对象：\n{}\nvault：{}\n\n继续？".format(
+                    self._datalayer_db_title(db), db, len(jobs), "、".join(plan_names), vault_root),
                 parent=getattr(self, "root", None)):
             return
         self._weather_import_running = True
@@ -15181,10 +15213,13 @@ class LauncherApp:
             for spec, files, tim_from in jobs:
                 out_dir = os.path.join(work_dir, "04-WT输出", "weather_import", spec.name)
                 try:
-                    res = mup_weather_import.run(
-                        spec, files, db, apply=True, out_dir=out_dir,
-                        vault_root=vault_root, mup_dir=mup_dir or None,
-                        tim_from=tim_from, source_db=_weather_source_db())
+                    with self._prod_db_env_scope(
+                            db, not self._datalayer_db_is_copy(db)):
+                        res = mup_weather_import.run(
+                            spec, files, db, apply=True, out_dir=out_dir,
+                            vault_root=vault_root, mup_dir=mup_dir or None,
+                            tim_from=tim_from, source_db=_weather_source_db(),
+                            allow_prod=not self._datalayer_db_is_copy(db))
                 except Exception as exc:  # noqa: BLE001
                     results.append((spec.name, False, "异常：{}".format(exc)))
                     continue
@@ -15222,7 +15257,7 @@ class LauncherApp:
         与「新建风机类型」GUI 向导并列，不改动原流程文件（对标气象数据层录入）：
           · 曲线 blob：BinaryFormatter DataSet（RemotingFormat=Binary + CultureInfo(30724)），
             已与 GUI 金样逐字节一致（6491/6491 diff=0，2026-11-04 双验证）；
-          · 写入：默认只允许 *_verify / *_test / *_sandbox 副本库，生产库需 CLI 显式授权；
+          · 写入：副本库直写；主库须勾选「允许写入主库」并逐字输入库名确认（每次执行都确认）；
           · .wtg 原文不留存（与 GUI 一致）；轮毂高度/海拔无库级落点，仅记入 plan.json。
         """
         try:
@@ -15255,7 +15290,9 @@ class LauncherApp:
             _Path(wtg_path).stem
         name = simpledialog.askstring(
             "数据层录入", "风机类型名称（WTType.Name）：",
-            initialvalue="{}-Test".format(prefix), parent=getattr(self, "root", None))
+            initialvalue=str(self._datalayer_project_param(
+                "turbine_type", "{}-Test".format(prefix))),
+            parent=getattr(self, "root", None))
         if not name or not name.strip():
             return
         model = simpledialog.askstring(
@@ -15265,17 +15302,21 @@ class LauncherApp:
             return
         version_name = simpledialog.askstring(
             "数据层录入", "曲线版本名（如 Cp0.429，必填）：",
+            initialvalue=str(self._datalayer_project_param("cp_version") or ""),
             parent=getattr(self, "root", None))
         if not version_name or not version_name.strip():
             return
-        db = self._datalayer_ask_copy_db("数据层录入", self._copy_db_default_name("turbine"))
+        db = self._datalayer_ask_copy_db("数据层录入", self._datalayer_default_db("turbine"), allow_prod=True)
         if not db:
+            return
+        if not self._datalayer_prod_prepare("数据层录入", db):
             return
         if not messagebox.askyesno(
                 "数据层录入",
-                "将向副本库 {} 写入风机类型：\n  名称：{}\n  型号：{}\n  曲线版本：{}\n"
+                "将向{} {} 写入风机类型：\n  名称：{}\n  型号：{}\n  曲线版本：{}\n"
                 "  点位：{} 个（功率+推力）\n\n继续？".format(
-                    db, name.strip(), model.strip() or "（空）", version_name.strip(),
+                    self._datalayer_db_title(db), db, name.strip(),
+                    model.strip() or "（空）", version_name.strip(),
                     len(parsed.data["points"])),
                 parent=getattr(self, "root", None)):
             return
@@ -15290,7 +15331,10 @@ class LauncherApp:
         def _worker():
             out_dir = os.path.join(work_dir or os.getcwd(), "04-WT输出", "turbine_import", spec.name)
             try:
-                res = mup_turbine_import.run(spec, wtg_path, db, apply=True, out_dir=out_dir)
+                with self._prod_db_env_scope(db, not self._datalayer_db_is_copy(db)):
+                    res = mup_turbine_import.run(
+                        spec, wtg_path, db, apply=True, out_dir=out_dir,
+                        allow_prod=not self._datalayer_db_is_copy(db))
             except Exception as exc:  # noqa: BLE001
                 res = None
                 detail = "异常：{}".format(exc)
@@ -15334,7 +15378,7 @@ class LauncherApp:
         与「新建地形信息数据」GUI 流程并列，不改动原流程文件：
           · 与 GUI 金样逐字段同构（WktProjection=NULL、FileExtension=5、Nature=1、
             Longitude/Latitude=0.0、AccessLevel=2，2026-11-04 生产金样观测）；
-          · 默认只允许副本库 *_verify/_test/_sandbox + 配对副本 vault（生产 vault 拒写）；
+          · 副本库默认配对副本 vault（生产 vault 拒写）；主库须授权并配对主 vault（可为 FTP 地址）；
           · 站点挂载（--site）为 CLI 扩展，此处走 GeoData 全局库路线。
         """
         try:
@@ -15365,23 +15409,25 @@ class LauncherApp:
         from pathlib import Path as _Path
         name = simpledialog.askstring(
             "数据层录入", "地形名称（GeoData.Title）：",
-            initialvalue=_Path(tif_path).stem, parent=getattr(self, "root", None))
+            initialvalue=str(self._datalayer_project_param(
+                "terrain_name", _Path(tif_path).stem)),
+            parent=getattr(self, "root", None))
         if not name or not name.strip():
             return
-        db = self._datalayer_ask_copy_db("数据层录入", self._copy_db_default_name("terrain"))
+        db = self._datalayer_ask_copy_db("数据层录入", self._datalayer_default_db("terrain"), allow_prod=True)
         if not db:
             return
-        vault_root = filedialog.askdirectory(
-            title="选择配对副本 vault 根（不得指向生产 vault）",
-            initialdir="H:/ProgramData/Meteodyn",
-            parent=getattr(self, "root", None))
+        vault_root = self._datalayer_ask_vault("数据层录入", db)
         if not vault_root:
+            return
+        if not self._datalayer_prod_prepare("数据层录入", db):
             return
         if not messagebox.askyesno(
                 "数据层录入",
-                "将向副本库 {} 写入地形资产：\n  名称：{}\n  文件：{}\n  尺寸：{} x {} 像元\n"
-                "  投影：EPSG:{}（tif GeoKeys）\n  MD5：{}\n  副本 vault：{}\n\n继续？".format(
-                    db, name.strip(), _Path(tif_path).name, meta.width, meta.height,
+                "将向{} {} 写入地形资产：\n  名称：{}\n  文件：{}\n  尺寸：{} x {} 像元\n"
+                "  投影：EPSG:{}（tif GeoKeys）\n  MD5：{}\nvault：{}\n\n继续？".format(
+                    self._datalayer_db_title(db), db, name.strip(),
+                    _Path(tif_path).name, meta.width, meta.height,
                     meta.epsg if meta.epsg else "--", meta.md5.hex().upper()[:16] + "…",
                     vault_root),
                 parent=getattr(self, "root", None)):
@@ -15398,8 +15444,10 @@ class LauncherApp:
             out_dir = os.path.join(work_dir or os.getcwd(), "04-WT输出", "terrain_import",
                                    spec.terrain_name)
             try:
-                res = mup_terrain_import.run(spec, tif_path, db, apply=True,
-                                             out_dir=out_dir, vault_root=vault_root)
+                with self._prod_db_env_scope(db, not self._datalayer_db_is_copy(db)):
+                    res = mup_terrain_import.run(spec, tif_path, db, apply=True,
+                                                 out_dir=out_dir, vault_root=vault_root,
+                                                 allow_prod=not self._datalayer_db_is_copy(db))
             except Exception as exc:  # noqa: BLE001
                 res = None
                 detail = "异常：{}".format(exc)
@@ -15439,9 +15487,11 @@ class LauncherApp:
 
     # ── 表单四接口数据层录入（元素/绘图/CFD/综合）：共用骨架 ──────────────────
     #
-    # 与气象/风机/地形三个按钮同一条红线：生产 MUPLocalDb 一律拒写，只允许
-    # *_verify / _test / _sandbox 副本库（与 mup_weather_import.apply_ok 白名单同口径）。
-    # 闸门在 GUI 侧无条件先跑一遍，不靠接口自己的守卫兜底 —— 总控台永远没有写生产库的权限。
+    # 与气象/风机/地形三个按钮同一条红线：副本库直写；主库只有勾选「允许写入主库」
+    # 且逐字输入库名确认后才放行（2026-11-30 用户定调：全链在主库失败后，要能在
+    # 分步执行里就地修那一步再继续，所以单步入口不再恒拒主库）。
+    # 闸门在 GUI 侧无条件先跑一遍，不靠接口自己的守卫兜底；写者仍会再校验一次
+    # （它只认 MUP_PROD_DBS，处理器在主库执行期间临时并入目标库名）。
     #
     # 这四个接口都只写库、不写 vault（mup_*_import 里没有 vault 落点），
     # 所以这里不弹「选副本 vault 根」：拿一个没人用的目录只会让人以为它会写进去。
@@ -15519,6 +15569,141 @@ class LauncherApp:
             self._datalayer_dlg("showinfo", label, "请先选择项目工作目录。")
             return ""
         return work_dir
+
+    # 单步入口预填口径：project.params.json 既有 camelCase 键，也有链上覆盖用的
+    # snake_case 键；两套都认，先 camel 后 snake（与 _wizard_param_overrides 同源）。
+    DATALAYER_PARAM_ALIASES = {
+        "cfd_directions": ("cfdDirections",),
+        "cfd_stability": ("cfdStability",),
+        "cfd_iterations": ("cfdIterations",),
+        "cfd_threads": ("cfdThreads",),
+        "cfd_convergence_threshold": ("cfdConvergenceThreshold",),
+        "mapping_step": ("mappingStep",),
+        "mapping_height": ("mappingHeight",),
+        "roughness_source": ("roughnessSource",),
+        "roughness_index": ("roughnessIndexFile", "roughnessIndex"),
+        "terrain_name": ("terrainName",),
+        "turbine_type": ("turbineType",),
+        "cp_version": ("cpVersion",),
+        "synthesis_compute_temporal": ("synthesisComputeTemporal",),
+        "synthesis_mapping_config": ("synthesisMappingConfig",),
+        "synthesis_nomapping_elements": ("synthesisNomappingElements",),
+        "synthesis_mapping_elements": ("synthesisMappingElements",),
+    }
+
+    def _datalayer_project_param(self, key, default=None):
+        """读项目参数（已解析的 project.params.json）作单步入口默认值。
+
+        用户在「⚙ 项目参数 / 详细设置」里配好的值就是全链用的值；单步修复页再从空
+        默认值问一遍，等于让人把同一份参数重配一次（用户 2026-11-30 反馈）。这里只
+        预填，dialog 里改的是**本次单步**的值，不回写项目参数。
+        """
+        params = getattr(self, "project_params", {}) or {}
+        if not isinstance(params, dict):
+            return default
+        for name in (key,) + tuple(self.DATALAYER_PARAM_ALIASES.get(key, ())):
+            if name not in params:
+                continue
+            value = params.get(name)
+            if isinstance(value, str):
+                value = value.strip()
+            if value not in (None, "", [], {}):
+                return value
+        return default
+
+    def _datalayer_param_number(self, key, default):
+        """项目参数 → 数值默认值；不是数就退回调用方给的默认（不编造数量）。"""
+        try:
+            return float(self._datalayer_project_param(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    @classmethod
+    def _datalayer_db_is_copy(cls, db):
+        """副本库判定（与写者 apply_ok / 复选候选同一后缀口径）。"""
+        return str(db or "").strip().lower().endswith(cls.COPY_DB_SUFFIXES)
+
+    @classmethod
+    def _datalayer_db_title(cls, db):
+        """"主库"/"副本库" 的人读标签（确认框与日志共用，避免写死「副本库」）。"""
+        return "副本库" if cls._datalayer_db_is_copy(db) else "主库"
+
+    def _datalayer_default_db(self, kind):
+        """数据层默认目标库：优先沿用**上次实际使用的库**（含全链构建的主库），
+        否则给该环节的用途副本库名。全链在主库失败后进分步修复，默认就落在同一个库，
+        不再逼操作员从下拉里重新找。"""
+        last = str(getattr(self, "_datalayer_last_db", "") or "").strip()
+        if last:
+            return last
+        return self._copy_db_default_name(kind)
+
+    def _datalayer_note_target_db(self, db):
+        """记下本次目标库，供后续单步入口默认沿用（进程内，不落盘）。"""
+        text = str(db or "").strip()
+        if text:
+            self._datalayer_last_db = text
+
+    def _datalayer_prod_prepare(self, label, db):
+        """单步写主库的前置门：库可用性（只读探测）+ 逐次逐字输入库名确认。
+
+        与全链的 `_simple_chain_prod_prepare` 同一份确认对话框，但**不缓存会话授权**：
+        单步修复是人工的一次性动作，每次执行都要求操作员重新确认目标库名。
+        """
+        if self._datalayer_db_is_copy(db) or not self._wizard_db_is_prod(db):
+            return True
+        health = self._wizard_db_health(db, allow_prod=True)
+        if str(health.get("state") or "") != "usable":
+            self._datalayer_dlg(
+                "showerror", label,
+                health.get("message") or "目标库 {} 不可用。".format(db))
+            return False
+        detail = ("本次「{}」会直接写主库 {}：只改本步涉及的对象；"
+                  "旧值快照在本次产物目录的 rollback.sql，可人工撤销。".format(label, db))
+        return bool(self._wizard_confirm_prod_write(db, detail=detail))
+
+    def _datalayer_vault_for_db(self, db):
+        """目标库 → 配对 vault（与全链「目标库→vault 自动配对」同一个裁决）。
+
+        只给建议值，不替用户决定：主库必须落进它的配对 vault（本地目录或 FTP
+        地址）；副本库拿不到建议值时沿用旧行为（用户自己选本地目录）。
+        """
+        try:
+            prod_root = str(getattr(self, "_wizard_prod_vault_root", "") or "").strip()
+            if not prod_root:
+                import mup_paths
+                prod_root = str(mup_paths.production_vault_root() or "").strip()
+            profiles = list(getattr(self, "_wizard_profiles_cache", []) or [])
+            value = wwd.vault_for_target_db(
+                db, profiles, prod_root=prod_root,
+                is_main=self._wizard_db_is_prod(db),
+                active_profile=self._wizard_active_profile())
+        except Exception:  # noqa: BLE001 —— 建议值只影响输入框预填，解析失败退回手选
+            return ""
+        return str(value or "").strip()
+
+    def _datalayer_ask_vault(self, label, db):
+        """选择写入用 vault 根（气象/地形两处文件落点）。
+
+        · 主库：预填配对 vault；FTP 地址用单行输入框（目录选择器认不了 URI）。
+        · 副本库：预填配对值（若有），否则沿用 H:/ProgramData/Meteodyn 起始目录；
+          写者仍会 fail-closed 拒绝指向生产 vault 的本地目录。
+        """
+        is_prod = not self._datalayer_db_is_copy(db)
+        hint = self._datalayer_vault_for_db(db)
+        title = ("主库 {} 的配对 vault 根（文件必须落进主库认得的 vault）".format(db)
+                 if is_prod else "选择配对副本 vault 根（不得指向生产 vault）")
+        if wwd.is_ftp_vault(hint):
+            value = simpledialog.askstring(
+                label, title + "\n\nFTP vault 地址（来自连接配置；清空则改选本地目录）：",
+                initialvalue=hint, parent=getattr(self, "root", None))
+            if value is None:
+                return ""
+            if value.strip():
+                return value.strip()
+        initial_dir = hint if hint and os.path.isdir(hint) else "H:/ProgramData/Meteodyn"
+        value = filedialog.askdirectory(
+            title=title, initialdir=initial_dir, parent=getattr(self, "root", None))
+        return str(value or "").strip()
 
     @classmethod
     def _copy_db_exists(cls, db):
@@ -15964,8 +16149,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return True, "已清空 {} 张用户表的数据行（结构保留）".format(
             tables[-1].strip() if tables else "?")
 
-    def _datalayer_ask_copy_db(self, label, initialvalue):
-        """副本库名选择（下拉模态）+ 白名单守卫 + 存在性检查。取消/被拒/建库失败都返回 ""。
+    def _datalayer_ask_copy_db(self, label, initialvalue, allow_prod=False):
+        """目标库名选择（下拉模态）+ 白名单守卫 + 存在性检查。取消/被拒/建库失败都返回 ""。
 
         2026-11-28 改版：simpledialog.askstring 手输 → 自定义模态（候选来自
         _target_db_rows 过滤出的副本库）。四个分支的语义：
@@ -15975,41 +16160,65 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
           · 白名单拒绝（非 *_verify/_test/_sandbox）→ 弹错返回 ""（文案与旧版一致）；
           · 建库失败（_copy_db_prepare / 新建副本库内部）→ 返回 ""。
         成功 → 返回 strip 后的库名。12 个数据层入口共用本函数，调用方零改动。
+
+        2026-11-30（用户定调，打破数据层「只写副本库」边界）：`allow_prod=True` 时
+        对话框多一个「允许写入主库」勾选，勾选后候选里出现连接配置声明的主库；选中
+        主库返回其库名，由调用方的 `_datalayer_prod_prepare` 在执行前要求逐字输入库名
+        确认。未知库名（既非副本库也非声明主库）仍一律拒绝。
         """
-        db = self._datalayer_copy_db_dialog(label, initialvalue)
+        db = self._datalayer_copy_db_dialog(label, initialvalue, allow_prod=allow_prod)
         if not db:
             return ""
         db = db.strip()
-        if not db.lower().endswith(self.COPY_DB_SUFFIXES):
+        if self._datalayer_db_is_copy(db):
+            if not self._copy_db_prepare(label, db):
+                return ""
+            self._datalayer_note_target_db(db)
+            return db
+        if not allow_prod:
             self._datalayer_dlg(
                 "showerror", label,
                 "拒绝写入 {}：只允许副本库（*_verify/_test/_sandbox）。\n"
-                "总控台与这四个数据层接口都不支持写生产库，CLI 侧也没有生产放行开关。".format(db))
+                "写主库请在目标库对话框里勾选「允许写入主库」，并在执行前逐字输入库名。".format(db))
             return ""
-        if not self._copy_db_prepare(label, db):
+        prod_name = str(self._prod_db_name() or "").strip()
+        if not (prod_name and db.lower() == prod_name.lower()):
+            self._datalayer_dlg(
+                "showerror", label,
+                "拒绝写入 {}：它不是副本库（*_verify/_test/_sandbox），也不是连接配置"
+                "声明的主库 {}。\n主库名以「连接配置」为准；其它库一律拒绝。".format(
+                    db, prod_name or "（未配置）"))
             return ""
+        self._datalayer_note_target_db(db)
         return db
 
     @classmethod
-    def _datalayer_copy_db_candidates(cls, rows):
-        """_target_db_rows → 只含副本库（*_verify/_test/_sandbox）的名字列表。
+    def _datalayer_copy_db_candidates(cls, rows, include_prod=False, prod_name=""):
+        """_target_db_rows → 可写库候选：副本库（*_verify/_test/_sandbox），
+        `include_prod=True` 时把连接配置声明的主库置顶一并列出（2026-11-30 放开）。
 
-        主库与其它用户库不进候选值集（readonly Combobox 无法灰显单项，
-        「不列 + 文案说明」比摆一个灰项更诚实）；顺序保持 _target_db_rows 的
-        主库置顶/名称序，只做过滤不重排。
+        其它用户库仍不进候选（readonly Combobox 无法灰显单项，「不列 + 文案说明」比
+        摆一个灰项更诚实）；顺序保持 _target_db_rows 的主库置顶/名称序，只做过滤。
         """
         out = []
+        prod = str(prod_name or "").strip()
+        if include_prod and prod:
+            out.append(prod)
         for row in rows or []:
             try:
                 name = str((row or {}).get("name") or "").strip()
             except AttributeError:
                 name = str(row or "").strip()
-            if name and name.lower().endswith(cls.COPY_DB_SUFFIXES):
+            if not name:
+                continue
+            if name.lower() in [item.lower() for item in out]:
+                continue
+            if name.lower().endswith(cls.COPY_DB_SUFFIXES):
                 out.append(name)
         return out
 
-    def _datalayer_copy_db_dialog(self, label, initialvalue):
-        """模态阻塞版副本库选择对话框。返回所选库名或 ""（取消）。
+    def _datalayer_copy_db_dialog(self, label, initialvalue, allow_prod=False):
+        """模态阻塞版目标库选择对话框。返回所选库名或 ""（取消）。
 
         模态只在「真实 Tk root + theme」齐备时启用；方法级测试替身（MagicMock
         root / 无 theme 的裸 app）与无 Tk 调用一律走旧 askstring 路径——提示语
@@ -16017,19 +16226,28 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         """
         root = getattr(self, "root", None)
         if not isinstance(root, tk.Misc) or not getattr(self, "theme", None):
-            value = simpledialog.askstring(
-                label,
-                "目标数据库（只允许副本库 *_verify/_test/_sandbox；不存在会提示创建）：",
-                initialvalue=initialvalue)
+            if allow_prod:
+                prompt = ("目标数据库（副本库 *_verify/_test/_sandbox，或连接配置声明的主库 "
+                          "{}；不存在会提示创建）：".format(
+                              str(self._prod_db_name() or "").strip() or "（未配置）"))
+            else:
+                prompt = ("目标数据库（只允许副本库 *_verify/_test/_sandbox；"
+                          "不存在会提示创建）：")
+            value = simpledialog.askstring(label, prompt, initialvalue=initialvalue)
             return str(value or "").strip()
-        dialog, state = self._datalayer_build_copy_db_dialog(label, initialvalue)
+        dialog, state = self._datalayer_build_copy_db_dialog(
+            label, initialvalue, allow_prod=allow_prod)
         root.wait_window(dialog)
         return str(state.get("result") or "")
 
-    def _datalayer_build_copy_db_dialog(self, label, initialvalue, rows_provider=None):
-        """构建副本库选择模态，返回 (dialog, state)。候选经后台线程加载（不阻塞弹窗）。
+    def _datalayer_build_copy_db_dialog(self, label, initialvalue, rows_provider=None,
+                                        allow_prod=False):
+        """构建目标库选择模态，返回 (dialog, state)。候选经后台线程加载（不阻塞弹窗）。
 
-        state 键：result（最终选择）、combo、entry、hint、candidates、generation、alive。
+        state 键：result（最终选择）、combo、entry、hint、candidates、generation、alive、
+        allow_prod（勾选状态）、prod_name、rows（最近一次枚举结果，勾选切换时重筛）。
+        `allow_prod=True` 时多一行勾选「允许写入主库（生产库）」，勾选后主库进入候选；
+        未勾选时主库既不在候选也不可手输（与旧的副本库守卫一致）。
         测试可直接调 _apply_copy_db_candidates / _finish_copy_db_dialog 驱动，
         不必跑 wait_window。
         """
@@ -16040,26 +16258,32 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         dialog.transient(root)
         dialog.grab_set()
         dialog.configure(bg=theme["bg"])
-        wt_dpi.geometry(dialog, 680, 300)
+        wt_dpi.geometry(dialog, 720, 360)
 
         body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=14)
         body.pack(fill=tk.BOTH, expand=True)
         tk.Label(
-            body, text="选择目标副本库", font=("Microsoft YaHei UI", 13, "bold"),
+            body, text="选择目标库", font=("Microsoft YaHei UI", 13, "bold"),
             bg=theme["bg"], fg=theme["text"], anchor="w",
         ).pack(fill=tk.X)
         prod_db = self._prod_db_name()
         tk.Label(
             body,
-            text=("只允许副本库（*_verify/_test/_sandbox）；不存在的库名会提示创建。\n"
-                  "生产库 {} 只读，不会出现在候选里，总控台也没有生产放行开关。".format(prod_db)),
+            text=("默认只允许副本库（*_verify/_test/_sandbox）；不存在的库名会提示创建。\n"
+                  "全链构建在主库失败后，可在下面勾选「允许写入主库」把这一步直接修在"
+                  "主库上；执行前还会要求逐字输入库名确认。"),
             font=("Microsoft YaHei UI", 9), bg=theme["bg"],
-            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=620,
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=660,
         ).pack(fill=tk.X, pady=(6, 10))
 
         state = {
             "result": "", "candidates": [], "generation": 0, "alive": True,
             "initial": str(initialvalue or "").strip(),
+            "prod_name": str(prod_db or "").strip(),
+            "allow_prod": bool(allow_prod and prod_db
+                               and str(initialvalue or "").strip().lower()
+                               == str(prod_db).strip().lower()),
+            "rows": [],
         }
 
         def _close():
@@ -16082,7 +16306,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         row = tk.Frame(body, bg=theme["bg"])
         row.pack(fill=tk.X)
-        tk.Label(row, text="副本库:", bg=theme["bg"], fg=theme["text"],
+        tk.Label(row, text="目标库:", bg=theme["bg"], fg=theme["text"],
                  font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
         combo = ttk.Combobox(row, state="readonly", width=36,
                              font=("Microsoft YaHei UI", 9))
@@ -16094,6 +16318,24 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         entry.pack(side=tk.LEFT, padx=(0, 6))
         state["combo"] = combo
         state["entry"] = entry
+
+        allow_var = None
+        if allow_prod and state["prod_name"]:
+            prod_row = tk.Frame(body, bg=theme["bg"])
+            prod_row.pack(fill=tk.X, pady=(6, 0))
+            allow_var = tk.BooleanVar(value=bool(state["allow_prod"]))
+            tk.Checkbutton(
+                prod_row,
+                text="允许写入主库（生产库 {}）——执行前还要逐字输入库名确认".format(
+                    state["prod_name"]),
+                variable=allow_var,
+                command=lambda: self._toggle_datalayer_prod_choice(state),
+                bg=theme["bg"], fg=theme["warning_text"],
+                activebackground=theme["bg"], activeforeground=theme["warning_text"],
+                selectcolor=theme["bg"], anchor="w", justify="left",
+                font=("Microsoft YaHei UI", 9),
+            ).pack(side=tk.LEFT, fill=tk.X)
+            state["allow_var"] = allow_var
 
         action_row = tk.Frame(body, bg=theme["bg"])
         action_row.pack(fill=tk.X, pady=(8, 0))
@@ -16202,14 +16444,21 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
           预填 initial，「继续」时由 _copy_db_prepare 引导创建；下拉仍列已有副本库，
           用户明确改选时才让位（<<ComboboxSelected>>）；
         · 空候选/枚举失败：清空下拉，手输框启用并聚焦（降级），提示建库入口。
+        勾选「允许写入主库」后主库并入候选（`state["rows"]` 保留原始枚举结果，
+        切换勾选只重筛、不再查库）。
         """
         if not state.get("alive") or generation != state.get("generation"):
             return
         combo = state["combo"]
         entry = state["entry"]
         hint = state["hint"]
-        names = self._datalayer_copy_db_candidates(rows)
+        state["rows"] = list(rows or [])
+        names = self._datalayer_copy_db_candidates(
+            state["rows"], include_prod=bool(state.get("allow_prod")),
+            prod_name=state.get("prod_name") or "")
         state["candidates"] = names
+        copy_count = len([n for n in names if self._datalayer_db_is_copy(n)])
+        prod_note = "（含主库，勾选后才可写）" if state.get("allow_prod") else ""
         try:
             combo.config(values=names)
             initial = str(state.get("initial") or "").strip()
@@ -16219,7 +16468,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     entry.delete(0, tk.END)
                     entry.config(state=tk.DISABLED)
                     hint.config(
-                        text="发现 {} 个副本库（主库与其它用户库不提供写入）。".format(len(names)))
+                        text="发现 {} 个副本库{}。".format(copy_count, prod_note))
                 elif initial:
                     # 静默落到 names[0] 会把「气象数据写进 CFD 副本库」这类脏写
                     # 变成默认值；保留调用方的用途名，由存在性检查提示创建。
@@ -16229,23 +16478,44 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     entry.insert(0, initial)
                     entry.focus_set()
                     hint.config(
-                        text="目标副本库 {} 尚不存在：继续会提示创建；"
-                             "也可从下拉改选已有的 {} 个副本库。".format(initial, len(names)))
+                        text="目标库 {} 尚不存在或不在候选：继续会提示创建；"
+                             "也可从下拉改选已有的 {} 个副本库{}。".format(
+                                 initial, copy_count, prod_note))
                 else:
                     combo.set(names[0])
                     entry.delete(0, tk.END)
                     entry.config(state=tk.DISABLED)
                     hint.config(
-                        text="发现 {} 个副本库（主库与其它用户库不提供写入）。".format(len(names)))
+                        text="发现 {} 个副本库{}。".format(copy_count, prod_note))
             else:
                 combo.set("")
                 entry.config(state=tk.NORMAL)
                 entry.focus_set()
                 hint.config(
                     text="未发现副本库（SQL 枚举失败或没有 *_verify/_test/_sandbox 库）："
-                         "可手输库名（不存在会提示创建），或点「新建副本库」。")
+                         "可手输库名（不存在会提示创建），或点「新建副本库」"
+                         + ("；勾选「允许写入主库」后也可选主库"
+                            if state.get("allow_prod") else "") + "。")
         except Exception:  # noqa: BLE001 —— 对话框已销毁等场景静默退出
             pass
+
+    def _toggle_datalayer_prod_choice(self, state):
+        """「允许写入主库」勾选切换：只重筛候选，不重新枚举库（避免闪断与竞态）。"""
+        var = state.get("allow_var")
+        try:
+            enabled = bool(var.get()) if var is not None else False
+        except Exception:  # noqa: BLE001
+            enabled = False
+        state["allow_prod"] = enabled
+        prod_name = str(state.get("prod_name") or "").strip()
+        initial = str(state.get("initial") or "").strip()
+        if enabled:
+            if prod_name:
+                state["initial"] = prod_name
+        elif prod_name and initial.lower() == prod_name.lower():
+            state["initial"] = ""
+        self._apply_copy_db_candidates(
+            state, state.get("generation"), state.get("rows") or [])
 
     def _finish_copy_db_dialog(self, state, label):
         """「继续」的语义（独立成方法供测试与按钮共用）。
@@ -16273,14 +16543,19 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if not result:
             self._datalayer_dlg(
                 "showinfo", label,
-                "请先从下拉选择副本库，或手输一个 *_verify/_test/_sandbox 库名。")
+                "请先从下拉选择目标库，或手输一个 *_verify/_test/_sandbox 库名。")
             _regrab()
             return False
-        if not result.lower().endswith(self.COPY_DB_SUFFIXES):
+        prod_name = str(state.get("prod_name") or "").strip()
+        is_prod_choice = bool(
+            state.get("allow_prod") and prod_name
+            and result.lower() == prod_name.lower())
+        if not (result.lower().endswith(self.COPY_DB_SUFFIXES) or is_prod_choice):
             self._datalayer_dlg(
                 "showerror", label,
-                "拒绝写入 {}：只允许副本库（*_verify/_test/_sandbox）。\n"
-                "总控台与这四个数据层接口都不支持写生产库，CLI 侧也没有生产放行开关。".format(result))
+                "拒绝写入 {}：只允许副本库（*_verify/_test/_sandbox）"
+                "{}。".format(result, ("，或勾选「允许写入主库」后选连接配置声明的主库 {}".format(prod_name)
+                                 if prod_name else "")))
             _regrab()
             return False
         state["result"] = result
@@ -16319,19 +16594,24 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return mapping[raw]
         return int(raw)
 
-    def _datalayer_ask_stability(self, label):
+    def _datalayer_ask_stability(self, label, default=None):
         """热稳定度选择：readonly 标签下拉 + 数值手输兼容。返回 (aborted, value)。
 
         value=None 表示「留空 = 表单默认」（沿用 askstring 时代的留空语义）；
         取消（关闭/Esc/取消）→ (True, None)，调用方原样 return（与旧版一致）。
         模态仅在真实 Tk root + theme 齐备时启用；测试替身走 askstring 降级，
         提示语保持「热稳定度类别号」路由可命中。
+        `default`（项目参数 cfdStability）只作预选值：数值或标签都接受，认不出就留空。
         """
+        try:
+            selected = self._cfd_stability_value(str(default or ""))
+        except ValueError:
+            selected = None
         root = getattr(self, "root", None)
         if not isinstance(root, tk.Misc) or not getattr(self, "theme", None):
             text = simpledialog.askstring(
                 label, "热稳定度类别号（留空 = 表单默认，本机 2=“2 - 中性”；-1 = 不分桶）：",
-                initialvalue="")
+                initialvalue="" if selected is None else str(selected))
             if text is None:
                 return True, None
             try:
@@ -16368,6 +16648,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             values=["（留空 = 表单默认）"] + [lbl for _val, lbl in self.CFD_STABILITY_CHOICES],
         )
         combo.current(0)
+        for idx, (val, _lbl) in enumerate(self.CFD_STABILITY_CHOICES):
+            if selected is not None and str(selected) == str(val):
+                combo.current(idx + 1)
+                break
         combo.pack(fill=tk.X)
 
         num_row = tk.Frame(body, bg=theme["bg"])
@@ -16477,11 +16761,15 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 break
         return "\n".join(lines)
 
-    def _datalayer_start(self, lock_attr, label, work_dir, artifact_dir, call):
+    def _datalayer_start(self, lock_attr, label, work_dir, artifact_dir, call,
+                         prod_db=None, target_db=None):
         """后台线程跑 call(out_dir)，回主线程汇报（沿用气象范式）。
 
         call 收到 pathlib.Path 的独占产物目录：接口默认的 %TEMP% 目录在并发下会互相
         覆盖 plan.json/apply.sql（CFD 已修，其余仍是共享），总控台统一显式传 out_dir。
+        `prod_db` 非空（本次写主库）：执行期间把该库并入 MUP_PROD_DBS，让写者的
+        `is_prod_db` 认得连接配置里的自定义主库名；结束后恢复原值。
+        `target_db` 只用于收尾文案（主库 vs 副本库的重开提示），不参与门禁。
         """
         from pathlib import Path as _Path
         setattr(self, lock_attr, True)
@@ -16492,18 +16780,24 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             res = None
             crash = ""
             try:
-                res = call(out_dir)
+                if prod_db:
+                    with self._prod_db_env_scope(prod_db, True):
+                        res = call(out_dir)
+                else:
+                    res = call(out_dir)
             except Exception as exc:  # noqa: BLE001
                 crash = "异常：{}".format(exc)
-            self.root.after(0, lambda: self._datalayer_finish(lock_attr, label, res, crash))
+            self.root.after(0, lambda: self._datalayer_finish(
+                lock_attr, label, res, crash, target_db=target_db))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _datalayer_plain_summary(self, lock_attr, res):
+    def _datalayer_plain_summary(self, lock_attr, res, target_db=None):
         """把接口结果翻译成一句人话（不重复 exit code / 字段名）。
 
         每个写者的 data 形状不同，这里只认几个稳定键（plan / verify / cfd_id /
-        element_count）；认不出就返回空串，绝不编造数量。
+        element_count）；认不出就返回空串，绝不编造数量。`target_db` 决定「重开
+        MUP 后在哪看得到」的措辞：主库直接重开，副本库要切库。
         """
         if not res or not getattr(res, "ok", False):
             return ""
@@ -16512,6 +16806,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return ""
         verify = data.get("verify") if isinstance(data.get("verify"), dict) else {}
         plan = data.get("plan") if isinstance(data.get("plan"), dict) else {}
+        copy_db = self._datalayer_db_is_copy(target_db)
+        hint = ("重新打开 MUP（登录主库）后" if str(target_db or "").strip() and not copy_db
+                else "MUP 切到该副本库并重开后")
 
         def _first(*values):
             for value in values:
@@ -16524,18 +16821,18 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             case_id = _first(plan.get("case_id"), verify.get("case_id"), data.get("case_id"))
             if lock_attr == "_project_import_running":
                 name = _first(plan.get("name"), data.get("project_name"), data.get("name"))
-                return ("已写入工程项目{}；MUP 切到该副本库并重开后，在工程列表里能看到。".format(
-                    "「{}」".format(name) if name else ""))
-            return ("已写入站点{}和 1 个工况{}；MUP 切到该副本库并重开后，在站点列表里能看到它。".format(
+                return ("已写入工程项目{}；{}，在工程列表里能看到。".format(
+                    "「{}」".format(name) if name else "", hint))
+            return ("已写入站点{}和 1 个工况{}；{}，在站点列表里能看到它。".format(
                 "「{}」".format(site) if site else "",
-                "（{}）".format(str(case_id)[:8]) if case_id else ""))
+                "（{}）".format(str(case_id)[:8]) if case_id else "", hint))
         if lock_attr == "_element_import_running":
             count = _first(verify.get("element_count"), plan.get("element_count"),
                            len(plan.get("elements") or []) or None)
-            return "已写入 {} 个元素；MUP 切到该副本库并重开后，在站点编辑器里能看到。".format(
-                count or "?")
+            return "已写入 {} 个元素；{}，在站点编辑器里能看到。".format(
+                count or "?", hint)
         if lock_attr == "_mapping_import_running":
-            return "已写入绘图 / 计算域；MUP 切到该副本库并重开后，在绘图视图里能看到。"
+            return "已写入绘图 / 计算域；{}，在绘图视图里能看到。".format(hint)
         if lock_attr == "_cfd_import_running":
             cfd_id = _first(data.get("cfd_id"), verify.get("cfd_id"), plan.get("cfd_id"))
             return ("已创建 1 个 CFD 计算对象{}；还没有提交计算，"
@@ -16547,21 +16844,21 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return "已创建综合分析{}；还没有提交计算。".format(
                 "「{}」".format(name) if name else "")
         if lock_attr == "_roughness_import_running":
-            return "已写入地表粗糙度；MUP 切到该副本库并重开后，在站点环境数据里能看到。"
+            return "已写入地表粗糙度；{}，在站点环境数据里能看到。".format(hint)
         if lock_attr == "_curtailment_import_running":
-            return "已写入限功率配置；MUP 切到该副本库并重开后，在综合设置里能看到。"
+            return "已写入限功率配置；{}，在综合设置里能看到。".format(hint)
         if lock_attr == "_largepark_import_running":
-            return "已写入大风场配置；MUP 切到该副本库并重开后，在综合设置里能看到。"
+            return "已写入大风场配置；{}，在综合设置里能看到。".format(hint)
         if lock_attr == "_config_import_running":
             name = _first(plan.get("config_name"), data.get("config_name"))
             site = _first(plan.get("site_name"), verify.get("site_name"))
-            return ("已写入元素配置{}（站点{}）；MUP 切到该副本库并重开后，"
+            return ("已写入元素配置{}（站点{}）；{}，"
                     "在站点编辑器的配置/布局里能看到。".format(
                         "「{}」".format(name) if name else "",
-                        "「{}」".format(site) if site else ""))
+                        "「{}」".format(site) if site else "", hint))
         return ""
 
-    def _datalayer_finish(self, lock_attr, label, res, crash):
+    def _datalayer_finish(self, lock_attr, label, res, crash, target_db=None):
         setattr(self, lock_attr, False)
         lock_to_sec = {
             "_site_import_running": "project",
@@ -16590,7 +16887,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                          tag="success" if res.ok else "error")
         text = self._datalayer_result_text(res)
         if res.ok:
-            plain = self._datalayer_plain_summary(lock_attr, res)
+            plain = self._datalayer_plain_summary(lock_attr, res, target_db=target_db)
             if plain:
                 text = plain + "\n\n" + text
             self._datalayer_dlg("showinfo", label, "{}完成\n\n{}".format(label, text))
@@ -16598,8 +16895,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._datalayer_dlg("showerror", label, "{}失败\n\n{}".format(label, text))
 
     # ── ⚡ 全链构建（高级参数）：项目文件夹 → 注入工作簿 → mup_excel_build.run_chain ──
-    # 与「数据层录入」共享同一条红线（只写 *_verify/_test/_sandbox 副本库、默认 dry-run、
-    # 生产库一律拒），但入口放在顶部工具条：它吃的是整个项目的参数，不属于某一个环节。
+    # 与「数据层录入」共享同一条红线（默认 dry-run、副本库直写、主库须授权+逐字
+    # 库名确认），但入口放在顶部工具条：它吃的是整个项目的参数，不属于某一个环节。
     # 退出码 → 用户下一步。注意 dry-run 与 apply 的产物不同：**manifest 只在 apply
     # 模式写**（dry-run 不落 manifest），所以 dry-run 失败时让用户「看 manifest」
     # 是空指向——2026-11-15 用户实测就被这条文案带到空目录。
@@ -17282,7 +17579,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
 
     def _simple_site_data_layer(self):
-        """数据层新建建模站点（模式 B）：mup_site_import → Sites+Cases+Configurations → 副本库。
+        """数据层新建建模站点（模式 B）：mup_site_import → Sites+Cases+Configurations → 目标库（默认副本库，授权后可写主库）。
 
         与「新建工程项目」GUI 流程（创建一个新建模 24 步）并列，不改动原流程文件：
           · 覆盖 GUI 的建站（0-6）/投影（7-10）/域参数（21-23）三段，中心与半径的
@@ -17294,7 +17591,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             terrain 卡片的「更多 ▾」折叠区，本接口不代劳），
             确认框里直说，不承诺接口没有的能力；
           · 只写库、不写 vault（站点三表是纯库操作），所以不弹「副本 vault 根」；
-          · 写入仍只允许 *_verify/_test/_sandbox 副本库，与其余按钮同口径（不加新后缀）。
+          · 写入：副本库直写；主库须勾选「允许写入主库」并逐字输入库名确认（不加新后缀）。
         """
         label = "站点数据层录入"
         try:
@@ -17307,7 +17604,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("site"))
+        db = self._datalayer_ask_copy_db(
+            label, self._datalayer_default_db("site"), allow_prod=True)
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -17359,25 +17657,30 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return
         if not self._datalayer_dlg(
                 "askyesno", label,
-                "目标副本库：{}\n站点名：{}\n项目说明：{}\n投影：EPSG:4531（{} 字符官方 WKT）\n"
+                "目标{}：{}\n站点名：{}\n项目说明：{}\n投影：EPSG:4531（{} 字符官方 WKT）\n"
                 "域中心：{}, {}\n域半径：{}\n访问级别：2（私有分组）\n工况名：{}（默认值，勿改，"
                 "改了会断 element/cfd 的默认链）\n\n"
                 "本接口只写库不写 vault；地形挂载走 mup_terrain_import --mount-site"
                 "（CLI），粗糙度挂载走「地形」卡片的「更多 ▾」→「⚡ 粗糙度数据层」。\n继续？".format(
-                    db, spec.name, spec.description or "（空）",
+                    self._datalayer_db_title(db), db, spec.name, spec.description or "（空）",
                     len(spec.projection_wkt), spec.center_x, spec.center_y,
                     spec.radius, spec.case_name)):
             return
+        if not self._datalayer_prod_prepare(label, db):
+            return
 
         def _call(out_dir):
-            return mup_site_import.run(spec, db, apply=True, out_dir=out_dir)
+            return mup_site_import.run(
+                spec, db, apply=True, out_dir=out_dir,
+                allow_prod=not self._datalayer_db_is_copy(db))
 
         self._datalayer_start("_site_import_running", label, work_dir,
                               os.path.join("site_import", site, self._datalayer_stamp()),
-                              _call)
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _simple_element_data_layer(self):
-        """数据层录入站点元素（测风点/风机/结果点）→ 副本 LocalDB。
+        """数据层录入站点元素（测风点/风机/结果点）→ 目标库（默认副本库，授权后可写主库）。
 
         与「新增及配置元素」GUI 流程并列，不改动原流程文件：
           · 测风点/风机坐标自动取 03-WT输入 的 CFT/JWD 坐标文件（投影米，与站点同带号），
@@ -17398,7 +17701,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("element"))
+        db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("element"), allow_prod=True)
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -17500,21 +17803,26 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._datalayer_dlg("showinfo", label, "剔除结果点后没有可写入的元素。")
             return
 
+        if not self._datalayer_prod_prepare(label, db):
+            return
         if not self._datalayer_dlg(
                 "askyesno", label,
-                "将向副本库 {} 写入元素：\n站点 {} / 案例 {} / 配置 {}\n\n{}\n\n"
-                "本接口只写副本库，不写 vault、不触发计算。\n继续？".format(
-                    db, site, case, config, "\n".join(rows))):
+                "将向{} {} 写入元素：\n站点 {} / 案例 {} / 配置 {}\n\n{}\n\n"
+                "本接口只写目标库，不写 vault、不触发计算。\n继续？".format(
+                    self._datalayer_db_title(db), db, site, case, config,
+                    "\n".join(rows))):
             return
 
         def _call(out_dir):
             return mup_element_import.run(
                 specs, db, site=site, case=case, config_name=config, apply=True,
-                out_dir=out_dir, allow_unverified_result=allow_result)
+                out_dir=out_dir, allow_unverified_result=allow_result,
+                allow_prod=not self._datalayer_db_is_copy(db))
 
         self._datalayer_start("_element_import_running", label, work_dir,
                               os.path.join("element_import", site, self._datalayer_stamp()),
-                              _call)
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _element_row_text(self, spec, suffix):
         """元素行的一行摘要（仅供确认框展示，解释仍归 mup_element_import）。"""
@@ -17552,14 +17860,16 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             except (TypeError, ValueError, KeyError):
                 return None
             box = (cx - 1000.0, cx + 1000.0, cy - 1000.0, cy + 1000.0)
-        step = self.MAPPING_DEFAULT_STEP
+        step = self._datalayer_param_number("mapping_step", self.MAPPING_DEFAULT_STEP)
+        if step <= 0:
+            return None
         cx = (box[0] + box[1]) / 2.0
         cy = (box[2] + box[3]) / 2.0
         half_x = math.ceil((box[1] - box[0]) / 2.0 / step) * step
         half_y = math.ceil((box[3] - box[2]) / 2.0 / step) * step
         return (cx - half_x, cx + half_x, cy - half_y, cy + half_y)
 
-    def _datalayer_ask_element_keys(self, label, parsed_labels):
+    def _datalayer_ask_element_keys(self, label, parsed_labels, preselected=None):
         """显式元素清单选择模态。返回 (aborted, keys)；取消 → (True, [])。
 
         配置组成必须显式给出（mup_element_import.build_config_plan 的硬约束，
@@ -17567,15 +17877,24 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         元素 label，用户可取消勾选子集、或在手输框追加库内已有元素 label/Id。
         元素是否真的在库中由写者解析（resolve_config_elements_facts），缺哪个
         报哪个——GUI 不做 SQL 探测。
+        `preselected`（项目参数 synthesisNomappingElements 的元素配置清单）只作
+        默认勾选：清单里的名字与解析结果有交集时按它勾，一个都对不上就退回全选
+        （映射到绘图 label 等名字可能不在解析清单里，静默少选比多选更危险）。
         """
         parsed = [str(x or "").strip() for x in (parsed_labels or []) if str(x or "").strip()]
+        wanted = [str(x or "").strip() for x in (preselected or []) if str(x or "").strip()]
+        initial = list(parsed)
+        if wanted:
+            matched = [name for name in parsed if name in wanted]
+            if matched:
+                initial = matched
         root = getattr(self, "root", None)
         if not isinstance(root, tk.Misc) or not getattr(self, "theme", None):
             # 测试替身/无 Tk 降级：askstring 手输 label 清单（与既有入口同风格）。
             value = simpledialog.askstring(
                 label,
                 "元素清单（逗号/分号分隔 label 或元素 Id，须已在库中）：",
-                initialvalue=",".join(parsed))
+                initialvalue=",".join(initial))
             if value is None:
                 return True, []
             keys = [k.strip() for k in re.split(r"[,，;；\n]+", str(value)) if k.strip()]
@@ -17622,7 +17941,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             "<Configure>",
             lambda e: list_canvas.itemconfigure(list_window, width=e.width))
         for idx, name in enumerate(parsed):
-            var = tk.BooleanVar(value=True)  # 默认全选解析到的元素
+            var = tk.BooleanVar(value=name in initial)  # 默认全选解析到的元素（或项目清单）
             checks[name] = var
             tk.Checkbutton(
                 list_frame, text=name, variable=var, bg=theme["bg"], fg=theme["text"],
@@ -17689,7 +18008,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return bool(state["aborted"]), list(state["keys"])
 
     def _simple_config_data_layer(self):
-        """数据层建元素配置（链上 config 步的分步页入口，2026-11-28 补齐）→ 副本 LocalDB。
+        """数据层建元素配置（链上 config 步的分步页入口，2026-11-28 补齐）→ 目标库。
 
         写者 = mup_element_import.create_config（--config-name 分支，与写元素互斥），
         argv 形状与 mup_excel_build.py 的 config sheet 逐旗对应：
@@ -17711,7 +18030,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("config"))
+        db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("config"), allow_prod=True)
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -17746,7 +18065,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return
         parsed_labels = [str(pt.name) for pt in points if str(pt.name).strip()]
 
-        aborted, keys = self._datalayer_ask_element_keys(label, parsed_labels)
+        preselected = self._datalayer_project_param("synthesis_nomapping_elements")
+        if isinstance(preselected, str):
+            preselected = [chunk for chunk in re.split(r"[,，;；\n]+", preselected)
+                           if chunk.strip()]
+        aborted, keys = self._datalayer_ask_element_keys(
+            label, parsed_labels, preselected=preselected)
         if aborted:
             return
         if not keys:
@@ -17759,27 +18083,32 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             "· 是 = 覆盖重建（先删后建；旧连接行 + 旧配置行快照进回滚脚本）\n"
             "· 否 = 拒绝（fail，由写者提示现有配置）\n\n"
             "选择覆盖还是拒绝？".format(config_name))
+        if not self._datalayer_prod_prepare(label, db):
+            return
         if not self._datalayer_dlg(
                 "askyesno", label,
-                "将向副本库 {} 新建元素配置：\n站点 {} / 案例 {} / 配置 {}\n组成（{} 个）：{}\n\n"
+                "将向{} {} 新建元素配置：\n站点 {} / 案例 {} / 配置 {}\n组成（{} 个）：{}\n\n"
                 "红线：只写 Configurations + Configuration_Element（{}），"
                 "不写 vault、不触发计算；元素须已在库中，缺哪个写者会报出。\n继续？".format(
-                    db, site, case, config_name, len(keys), "、".join(keys[:12]),
+                    self._datalayer_db_title(db), db, site, case, config_name,
+                    len(keys), "、".join(keys[:12]),
                     "同名配置先删后建" if replace else "同名配置默认拒绝、不覆盖")):
             return
 
         def _call(out_dir):
             return mup_element_import.create_config(
                 db, config_name, keys, site=site, case=case, replace=replace,
-                apply=True, out_dir=out_dir)
+                apply=True, out_dir=out_dir,
+                allow_prod=not self._datalayer_db_is_copy(db))
 
         # 每次调用独占产物目录（plan.json/apply.sql 并发隔离，同其它数据层入口）。
         self._datalayer_start("_config_import_running", label, work_dir,
                               os.path.join("config_import", site, self._datalayer_stamp()),
-                              _call)
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _simple_mapping_data_layer(self):
-        """数据层新增绘图（Mapping）元素 → 副本 LocalDB。
+        """数据层新增绘图（Mapping）元素 → 目标库（默认副本库，授权后可写主库）。
 
         绘图不是独立 tab，是「元素」模块里的 Mapping 类别（见
         99_synthesis/2026-11-04-calibration-for-form-agents.md），所以按钮放在 element
@@ -17801,7 +18130,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("mapping"))
+        db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("mapping"), allow_prod=True)
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -17826,11 +18155,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._datalayer_dlg("showerror", label, "四个角点值必须都是数值：{}".format(text))
             return
         height = self._datalayer_ask_number(
-            label, "高度 m（Quad_Origin_Z，GUI 属性行 _Height）", self.MAPPING_DEFAULT_HEIGHT)
+            label, "高度 m（Quad_Origin_Z，GUI 属性行 _Height）",
+            self._datalayer_param_number("mapping_height", self.MAPPING_DEFAULT_HEIGHT))
         if height is None:
             return
         step = self._datalayer_ask_number(
-            label, "步长 m（两条边同值，须整除跨度）", self.MAPPING_DEFAULT_STEP)
+            label, "步长 m（两条边同值，须整除跨度）",
+            self._datalayer_param_number("mapping_step", self.MAPPING_DEFAULT_STEP))
         if step is None:
             return
         name = simpledialog.askstring(
@@ -17853,24 +18184,29 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             "askyesno", label,
             "同时把绘图挂到风机配置（dbo.Configuration_Element）？\n"
             "选「否」只写 Elements 一行，配置里看不到它。")
+        if not self._datalayer_prod_prepare(label, db):
+            return
         if not self._datalayer_dlg(
                 "askyesno", label,
-                "将向副本库 {} 新增绘图：\n站点 {}\nXMin={} XMax={} YMin={} YMax={}\n"
+                "将向{} {} 新增绘图：\n站点 {}\nXMin={} XMax={} YMin={} YMax={}\n"
                 "高度 {} m / 步长 {} m（{} x {} 步）\n名称 {}\n挂载配置 {}\n\n"
-                "本接口只写副本库，不写 vault、不触发计算。\n"
+                "本接口只写目标库，不写 vault、不触发计算。\n"
                 "前置：站点需已有 0-9000 m 的测风/风机元素，否则 exit 7。\n继续？".format(
-                    db, site, x_min, x_max, y_min, y_max, height, step,
-                    int(round(spec.width / step)), int(round(spec.north_south / step)),
+                    self._datalayer_db_title(db), db, site, x_min, x_max, y_min, y_max,
+                    height, step, int(round(spec.width / step)),
+                    int(round(spec.north_south / step)),
                     name.strip() or "自动 Mapping(n)", "是" if link else "否")):
             return
 
         def _call(out_dir):
             return mup_mapping_import.run(spec, db, apply=True,
-                                          link_configuration=bool(link), out_dir=out_dir)
+                                          link_configuration=bool(link), out_dir=out_dir,
+                                          allow_prod=not self._datalayer_db_is_copy(db))
 
         self._datalayer_start("_mapping_import_running", label, work_dir,
                               os.path.join("mapping_import", site, self._datalayer_stamp()),
-                              _call)
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _datalayer_ask_number(self, label, prompt, default):
         """带默认值的数值输入；取消返回 None，留空返回默认值。"""
@@ -17935,16 +18271,18 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 continue
         return out
 
-    def _datalayer_ask_int(self, label, prompt, minimum=1):
+    def _datalayer_ask_int(self, label, prompt, minimum=1, default=None):
         """整数输入收口（把关 P1-2）：返回 (是否中止, 值)。
 
         留空 = (False, None)：沿用快照默认、不写覆盖键；取消 = (True, None)：调用方直接 return；
         非整数或低于下限 = (True, None)，且已经把错误弹回去。`_form_value` 原样透传非数字，
         所以 GUI 必须自己挡住「abc 进参数快照」；接口侧 CfdSpec.validate() 有同口径的正整数门。
+        `default`（项目参数）只作预填：清空同样表示「沿用表单默认」。
         """
+        initial = "" if default in (None, "") else str(default)
         value = simpledialog.askstring(
             label, prompt + "（留空 = 沿用表单默认，不覆盖快照）：",
-            initialvalue="", parent=getattr(self, "root", None))
+            initialvalue=initial, parent=getattr(self, "root", None))
         if value is None:
             return True, None
         text = str(value).strip()
@@ -17967,7 +18305,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return datetime.now().strftime("%Y%m%d-%H%M%S")
 
     def _simple_cfd_data_layer(self):
-        """数据层新建 CFD 计算对象 → 副本 LocalDB（只建对象与参数快照，绝不触发计算）。
+        """数据层新建 CFD 计算对象 → 目标库（只建对象与参数快照，绝不触发计算）。
 
         与「发送 CFD 计算」GUI 流程并列，不改动原流程文件：
           · 站点取工程目录基名；工况留空时单工况自动取，多工况必须选（否则 exit 7）；
@@ -17990,7 +18328,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("cfd"))
+        db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("cfd"), allow_prod=True)
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -18005,7 +18343,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         direction_text = simpledialog.askstring(
             label, "风向列表（逗号分隔，如 10,30,50；留空 = 按气象风频矩阵自动取"
                    "全部非零扇区）：",
-            initialvalue="", parent=getattr(self, "root", None))
+            initialvalue=str(self._datalayer_project_param("cfd_directions") or ""),
+            parent=getattr(self, "root", None))
         if direction_text is None:
             return
         directions = None
@@ -18020,14 +18359,17 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 self._datalayer_dlg("showerror", label, "风向列表为空不会生成任何计算对象。")
                 return
         # 热稳定度：readonly 下拉（标签与专家模式高级参数表单同源）+ 数值手输兼容。
-        aborted, stability = self._datalayer_ask_stability(label)
+        aborted, stability = self._datalayer_ask_stability(
+            label, default=self._datalayer_project_param("cfd_stability"))
         if aborted:
             return
         overrides = {}
         # 迭代次数/核数在快照里按整数解释：这两个框走整数收口，非数字在这里就弹回。
         for attr, prompt in (("iterations", "最大迭代次数"),
                              ("threads", "每方向核数")):
-            aborted, number = self._datalayer_ask_int(label, prompt, minimum=1)
+            aborted, number = self._datalayer_ask_int(
+                label, prompt, minimum=1,
+                default=self._datalayer_project_param("cfd_" + attr))
             if aborted:
                 return
             if number is not None:
@@ -18035,7 +18377,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         value = simpledialog.askstring(
             label, "收敛阈值（百分数，默认表 95 / 应用下限 90）"
                    "（留空 = 沿用表单默认，不覆盖快照）：",
-            initialvalue="", parent=getattr(self, "root", None))
+            initialvalue=str(self._datalayer_project_param(
+                "cfd_convergence_threshold") or ""),
+            parent=getattr(self, "root", None))
         if value is None:
             return
         if str(value).strip():
@@ -18054,28 +18398,34 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "\n".join("{}：{}".format(i.code, i.message) for i in issues))
             return
         summary = "{} 个风向".format(len(spec.directions) if spec.directions else "自动判定")
+        if not self._datalayer_prod_prepare(label, db):
+            return
         if not self._datalayer_dlg(
                 "askyesno", label,
-                "将向副本库 {} 新建 CFD 计算对象：\n站点 {} / 工况 {}\n风向 {} / 稳定度 {}\n"
+                "将向{} {} 新建 CFD 计算对象：\n站点 {} / 工况 {}\n风向 {} / 稳定度 {}\n"
                 "覆盖的表单键：{}\n\n"
                 "红线：只建 CFD 对象与参数快照，绝不提交 HPC/本地求解、不写计算结果"
                 "（CFDOutputs/PostCFDOutputs 仅创建期占位行，ExecutionStatus=0）、"
                 "不启动 MUP。与既有 (风向, 稳定度) 重复会被拒（exit 6）。\n"
                 "前置：需已有地形/绘图/元素/气象，否则 exit 7。\n继续？".format(
-                    db, site, case.strip() or "（单工况自动取）", summary,
+                    self._datalayer_db_title(db), db, site,
+                    case.strip() or "（单工况自动取）", summary,
                     stability if stability is not None else "表单默认",
                     "、".join(sorted(overrides)) or "（无，全部沿用快照默认）")):
             return
 
         def _call(out_dir):
-            return mup_cfd_import.run(spec, db, apply=True, out_dir=out_dir)
+            return mup_cfd_import.run(spec, db, apply=True, out_dir=out_dir,
+                                      allow_prod=not self._datalayer_db_is_copy(db))
 
         # 每次调用独占产物目录：CFD 的 blob 构建是 build→读回同一文件，并发共用会互相污染。
         self._datalayer_start("_cfd_import_running", label, work_dir,
-                              os.path.join("cfd_import", site, self._datalayer_stamp()), _call)
+                              os.path.join("cfd_import", site, self._datalayer_stamp()),
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _simple_comprehensive_data_layer(self):
-        """数据层新建综合（WRA Analysis）对象 → 副本 LocalDB（只建对象/引用，绝不实跑）。
+        """数据层新建综合（WRA Analysis）对象 → 目标库（只建对象/引用，绝不实跑）。
 
         与「发送综合计算」GUI 流程并列，不改动原流程文件：
           · 综合对象要承接 CFD 结果扇区，本轮只在 DEMO 站验证过该形状，故默认站点 DEMO，
@@ -18100,7 +18450,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("synth"))
+        db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("synth"), allow_prod=True)
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir, default="DEMO")
@@ -18134,6 +18484,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return
         seed_inputs = {}
         clone = ""
+        temporal_param = str(self._datalayer_project_param(
+            "synthesis_compute_temporal") or "").strip().lower()
+        temporal_default = ("y" if temporal_param in ("1", "true", "y", "yes", "是")
+                            else ("n" if temporal_param else ""))
         if mode == "1":
             clone = simpledialog.askstring(
                 label, "克隆源综合（名称/序号/Id；留空 = 自动选元素集与配置一致的那个）：",
@@ -18152,7 +18506,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     ("极风忽略方向（--extreme-wind-ignore-dirs，逗号/分号；留空=不忽略）：",
                      "extreme_wind_ignore_dirs_text", ""),
                     ("是否计算时序合成（--compute-temporal，y/N；默认 N）：",
-                     "compute_temporal_text", "")):
+                     "compute_temporal_text", temporal_default)):
                 value = simpledialog.askstring(
                     label, prompt, initialvalue=initial,
                     parent=getattr(self, "root", None))
@@ -18161,7 +18515,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 seed_inputs[key] = value
         configuration = simpledialog.askstring(
             label, "风机配置名（dbo.Configurations.Name）：",
-            initialvalue=mup_synthesis_import.DEFAULT_CONFIGURATION,
+            initialvalue=str(self._datalayer_project_param(
+                "synthesis_mapping_config", mup_synthesis_import.DEFAULT_CONFIGURATION)),
             parent=getattr(self, "root", None))
         if configuration is None:
             return
@@ -18229,36 +18584,42 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 mapping_echo = "\n\n高级映射（传给写者）：\n" + "\n".join(echo_rows)
         if spec.seed:
             confirm_text = (
-                "将向副本库 {} 新建综合对象（表单首建 seed）：\n"
+                "将向{} {} 新建综合对象（表单首建 seed）：\n"
                 "站点 {} / 工况 {} / 配置 {}\n"
                 "参考气象 {} / 时序合成 {} / 名称 {}{}\n\n"
                 "红线：只建综合对象与 CFD 扇区引用；seed 走表单首建"
                 "（不克隆源综合、不提交计算、不产生/删除 vault 产物、不启动 MUP）；"
                 "不支持 --replace，同名/同序号一律拒。\n"
                 "前置：站点需已有带结果的 CFD，否则 exit 7。\n继续？".format(
-                    db, site, case.strip() or "（单工况自动取）",
+                    self._datalayer_db_title(db), db, site,
+                    case.strip() or "（单工况自动取）",
                     spec.configuration, spec.reference_climatology,
                     {True: "开", False: "关", None: "关（缺省）"}[spec.compute_temporal],
                     name.strip() or "综合{max+1}", mapping_echo))
         else:
             confirm_text = (
-                "将向副本库 {} 新建综合对象：\n站点 {} / 工况 {} / 配置 {}\n"
+                "将向{} {} 新建综合对象：\n站点 {} / 工况 {} / 配置 {}\n"
                 "克隆源 {} / 名称 {}{}\n\n"
                 "红线：只建综合对象与 CFD 扇区引用，绝不提交计算、不产生/删除 vault 产物、"
                 "不启动 MUP；EWR 两列原样克隆源行；不支持 --replace，同名/同序号一律拒。\n"
                 "前置：站点需已有带结果的 CFD，否则 exit 7。\n继续？".format(
-                    db, site, case.strip() or "（单工况自动取）",
+                    self._datalayer_db_title(db), db, site,
+                    case.strip() or "（单工况自动取）",
                     spec.configuration, clone.strip() or "（自动选）",
                     name.strip() or "综合{max+1}", mapping_echo))
+        if not self._datalayer_prod_prepare(label, db):
+            return
         if not self._datalayer_dlg("askyesno", label, confirm_text):
             return
 
         def _call(out_dir):
-            return mup_synthesis_import.run(spec, db, apply=True, out_dir=out_dir)
+            return mup_synthesis_import.run(spec, db, apply=True, out_dir=out_dir,
+                                            allow_prod=not self._datalayer_db_is_copy(db))
 
         self._datalayer_start("_synthesis_import_running", label, work_dir,
                               os.path.join("synthesis_import", site, self._datalayer_stamp()),
-                              _call)
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _datalayer_ask_int_value(self, label, prompt, default):
         """整数输入（带默认值，浮点不收）：取消/非法返回 None，调用方一律 return。
@@ -18279,7 +18640,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
     def _simple_roughness_data_layer(self):
         """数据层挂载站点粗糙度（模式 B）：mup_roughness_import → EnvironmentData +
-        DataSource(OgcStream) + Case_EnvironmentDatas 三行 → 副本库。
+        DataSource(OgcStream) + Case_EnvironmentDatas 三行 → 目标库。
 
         与站点 GUI 的「粗糙度挂载」（新建建模 15-20 步）并列，不改动原流程文件：
           · 粗糙度数据来自 Geoserver OGC 流（零 vault/零数据文件写入）；「来源」下拉
@@ -18289,7 +18650,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             数据文件」这个概念，本地文件只有索引文件一种；
           · 同站点已有粗糙度挂载会被拒（exit 6），本入口不给 --replace（换源走 CLI）；
           · 数值信息与索引文件族不一致默认拒绝，勾选放行才映射 --allow-info-mismatch；
-          · 只写库、不写 vault、不触发计算；只允许 *_verify/_test/_sandbox 副本库。
+          · 只写库、不写 vault、不触发计算；主库须勾选「允许写入主库」并逐字输入库名确认。
         """
         try:
             import mup_roughness_import
@@ -18303,7 +18664,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("roughness"))
+        db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("roughness"), allow_prod=True)
         if not db:
             return
         site = self._datalayer_ask_site(label, work_dir)
@@ -18328,7 +18689,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         source = simpledialog.askstring(
             label, "粗糙度源（dbo.OgcStream 粗糙度流名，rough:WC10_2020 / "
                    "ESA10m_2020 写法均可）：",
-            initialvalue="rough:WC10_2020" if source_mode == "builtin" else "",
+            initialvalue=str(self._datalayer_project_param("roughness_source") or
+                             ("rough:WC10_2020" if source_mode == "builtin" else "")),
             parent=getattr(self, "root", None))
         if source is None:
             return
@@ -18340,7 +18702,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if source_mode == "builtin":
             index_file = simpledialog.askstring(
                 label, "索引文件名（dbo.Files.Display_Name）：",
-                initialvalue="ESA2020.txt", parent=getattr(self, "root", None))
+                initialvalue=str(self._datalayer_project_param(
+                    "roughness_index", "ESA2020.txt")),
+                parent=getattr(self, "root", None))
             if index_file is None:
                 return
             index_file = index_file.strip() or "ESA2020.txt"
@@ -18376,28 +18740,33 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "输入不合法（exit=2，不会写库）：\n" +
                 "\n".join("{}：{}".format(i.code, i.message) for i in issues))
             return
+        if not self._datalayer_prod_prepare(label, db):
+            return
         if not self._datalayer_dlg(
                 "askyesno", label,
-                "将向副本库 {} 挂载站点粗糙度：\n站点 {} / 工况 {}\n"
+                "将向{} {} 挂载站点粗糙度：\n站点 {} / 工况 {}\n"
                 "源 {} / 索引文件 {}\n单位 {} / 森林密度 {} / 数值信息 {}\n"
                 "信息不一致放行 {}\n\n"
                 "红线：粗糙度数据来自 Geoserver OGC 流（零 vault/零文件写入），"
                 "只写库、不触发计算；同站点已有挂载会被拒（exit 6，本入口不提供"
                 " --replace）。\n继续？".format(
-                    db, site, case or "（单工况自动取）", source, index_file,
+                    self._datalayer_db_title(db), db, site,
+                    case or "（单工况自动取）", source, index_file,
                     unit, density, info_type,
                     "是" if allow_info_mismatch else "否")):
             return
 
         def _call(out_dir):
-            return mup_roughness_import.run(spec, db, apply=True, out_dir=out_dir)
+            return mup_roughness_import.run(spec, db, apply=True, out_dir=out_dir,
+                                            allow_prod=not self._datalayer_db_is_copy(db))
 
         self._datalayer_start("_roughness_import_running", label, work_dir,
                               os.path.join("roughness_import", site, self._datalayer_stamp()),
-                              _call)
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _simple_project_container_data_layer(self):
-        """数据层新建工程容器（模式 B）：mup_project_import → dbo.Projects 单行 → 副本库。
+        """数据层新建工程容器（模式 B）：mup_project_import → dbo.Projects 单行 → 目标库。
 
         与「新建工程项目」GUI 的工程对话框（Name/AccessLevel/Latitude/Longitude）并列，
         不改动原流程文件：
@@ -18407,7 +18776,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
           · 访问级别 0/1/2（枚举成员语义未经 GUI 验证，默认 0 与 Projects.Access
             列默认约束一致）；
           · 同名 Projects 行默认拒绝（本入口不给 --replace）；只写库、不写 vault、
-            不触发计算；只允许 *_verify/_test/_sandbox 副本库。
+            不触发计算；主库须勾选「允许写入主库」并逐字输入库名确认。
         """
         try:
             import mup_project_import
@@ -18421,7 +18790,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("project"))
+        db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("project"), allow_prod=True)
         if not db:
             return
         base = os.path.basename(str(work_dir).rstrip("\\/")).strip()
@@ -18435,12 +18804,26 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._datalayer_dlg("showinfo", label,
                                 "无法从工程目录名得到工程名称，请重新填写。")
             return
-        latitude = self._datalayer_ask_number(label, "纬度（dbo.Projects.Latitude，[-90,90]）",
-                                              0.0)
+        # 经纬度默认取项目已解析的坐标（CFT 解析结果），空/解析失败退回 0 由用户填。
+        try:
+            _summary = wt_project_workdir_parser.summarize_project_work_dir(
+                work_dir, getattr(self, "project_params", {}) or {}) or {}
+        except Exception:  # noqa: BLE001 —— 只是默认值，解析失败不阻断
+            _summary = {}
+        try:
+            _lat_default = float(str(_summary.get("latitude") or "").strip() or 0.0)
+        except ValueError:
+            _lat_default = 0.0
+        try:
+            _lon_default = float(str(_summary.get("longitude") or "").strip() or 0.0)
+        except ValueError:
+            _lon_default = 0.0
+        latitude = self._datalayer_ask_number(
+            label, "纬度（dbo.Projects.Latitude，[-90,90]）", _lat_default)
         if latitude is None:
             return
-        longitude = self._datalayer_ask_number(label, "经度（dbo.Projects.Longitude，[-180,180]）",
-                                               0.0)
+        longitude = self._datalayer_ask_number(
+            label, "经度（dbo.Projects.Longitude，[-180,180]）", _lon_default)
         if longitude is None:
             return
         access_level = self._datalayer_ask_int_value(
@@ -18457,25 +18840,30 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "输入不合法（exit=2，不会写库）：\n" +
                 "\n".join("{}：{}".format(i.code, i.message) for i in issues))
             return
+        if not self._datalayer_prod_prepare(label, db):
+            return
         if not self._datalayer_dlg(
                 "askyesno", label,
-                "将向副本库 {} 新建工程容器：\n名称 {}\n访问级别 {}（0=public / "
+                "将向{} {} 新建工程容器：\n名称 {}\n访问级别 {}（0=public / "
                 "1=group / 2=private，成员语义未经 GUI 验证）\n纬度 {} / 经度 {}\n\n"
                 "红线：只写 dbo.Projects 一行，不建站点/案例/配置（用「数据层录入」"
                 "站点按钮），不写 vault、不触发计算；同名工程会被拒。\n继续？".format(
-                    db, spec.name, spec.access_level, spec.latitude, spec.longitude)):
+                    self._datalayer_db_title(db), db, spec.name, spec.access_level,
+                    spec.latitude, spec.longitude)):
             return
 
         def _call(out_dir):
-            return mup_project_import.run(spec, db, apply=True, out_dir=out_dir)
+            return mup_project_import.run(spec, db, apply=True, out_dir=out_dir,
+                                          allow_prod=not self._datalayer_db_is_copy(db))
 
         self._datalayer_start("_project_import_running", label, work_dir,
                               os.path.join("project_import", name, self._datalayer_stamp()),
-                              _call)
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _simple_curtailment_data_layer(self):
         """数据层写限功率规则（模式 B，综合作用域）：mup_turbine_import.run_curtailment
-        → CurtailmentConstraints + Conditions + OperationModes → 副本库。
+        → CurtailmentConstraints + Conditions + OperationModes → 目标库。
 
         与风机 GUI 的限功率配置并列，不改动原流程文件：
           · 规则来自 --curtailment-json 同形状的 JSON 文件（analysis / bind_elements /
@@ -18483,7 +18871,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
           · 两段式：先 apply=False dry-run（只读建计划，不写库），把计划摘要（综合名 /
             规则数 / 绑定）给用户确认后才 apply=True 写库——比其它按钮多一道人工闸；
           · 绑定解析、同名冲突、OwnerId 都由接口负责；本入口不给 --danger-write-prod；
-          · 只写库、不写 vault、不触发计算；只允许 *_verify/_test/_sandbox 副本库。
+          · 只写库、不写 vault、不触发计算；主库须勾选「允许写入主库」并逐字输入库名确认。
         """
         try:
             import mup_turbine_import
@@ -18497,11 +18885,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("curtailment"))
+        db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("curtailment"), allow_prod=True)
         if not db:
             return
         path = filedialog.askopenfilename(
             title=label, parent=getattr(self, "root", None),
+            initialdir=(os.path.join(work_dir, "03-WT输入")
+                        if os.path.isdir(os.path.join(work_dir, "03-WT输入")) else work_dir),
             filetypes=[("限功率规则 JSON", "*.json"), ("所有文件", "*.*")])
         if not path:
             return
@@ -18518,6 +18908,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return
 
         # 两段式的第一段（dry-run）也走后台线程：计划要连库解析综合与元素，不能卡界面。
+        # 主库写入口在执行计划前就完成授权确认（dry-run 不写库，但确认一次即可）。
+        if not self._datalayer_prod_prepare(label, db):
+            return
         # 锁贯穿两段：dry-run 失败/用户不写库时在收口处解锁，apply 段由 _datalayer_finish 解锁。
         setattr(self, "_curtailment_import_running", True)
         self._append_log("{}：dry-run 开始（未写库）".format(label), tag="system")
@@ -18529,8 +18922,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             res = None
             crash = ""
             try:
-                res = mup_turbine_import.run_curtailment(payload, db, apply=False,
-                                                         out_dir=out_dir)
+                with self._prod_db_env_scope(db, not self._datalayer_db_is_copy(db)):
+                    res = mup_turbine_import.run_curtailment(
+                        payload, db, apply=False, out_dir=out_dir,
+                        allow_prod=not self._datalayer_db_is_copy(db))
             except Exception as exc:  # noqa: BLE001
                 crash = "异常：{}".format(exc)
             self.root.after(0, lambda: self._curtailment_dry_done(
@@ -18542,7 +18937,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         """限功率 dry-run 收口（主线程）：失败走 _datalayer_finish；成功给摘要再问是否写库。"""
         if res is None or not getattr(res, "ok", False):
             # 失败（含崩溃）与其它按钮的收口同路径：日志 + 弹窗 + 解锁 + 徽标。
-            self._datalayer_finish("_curtailment_import_running", label, res, crash)
+            self._datalayer_finish("_curtailment_import_running", label, res, crash,
+                                   target_db=db)
             return
         plan = (getattr(res, "data", None) or {}).get("plan") or {}
         rules = plan.get("rules") or []
@@ -18554,10 +18950,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if not self._datalayer_dlg(
                 "askyesno", label,
                 "dry-run 完成（未写库）。计划摘要：\n综合 {}：规则数 {} / 绑定元素 {} / "
-                "join 行数 {}\n绑定：{}\n\n是否把以上规则写入副本库 {}？".format(
+                "join 行数 {}\n绑定：{}\n\n是否把以上规则写入{} {}？".format(
                     payload.get("analysis") or "（payload 未给 analysis）",
                     plan.get("rule_count"), plan.get("element_count"),
-                    plan.get("join_count"), binds or "（无规则）", db)):
+                    plan.get("join_count"), binds or "（无规则）",
+                    self._datalayer_db_title(db), db)):
             setattr(self, "_curtailment_import_running", False)
             self._append_log("{}：用户在 dry-run 后取消，未写库".format(label), tag="warning")
             self._set_datalayer_status("comprehensive", "未运行", "muted")
@@ -18567,24 +18964,26 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         def _call(out_dir):
             import mup_turbine_import
             return mup_turbine_import.run_curtailment(payload, db, apply=True,
-                                                      out_dir=out_dir)
+                                                      out_dir=out_dir,
+                                                      allow_prod=not self._datalayer_db_is_copy(db))
 
         # 第二段走标准后台线程收尾（日志/徽标/结果弹窗与其它按钮同一路径）。
         self._datalayer_start("_curtailment_import_running", label, work_dir,
                               os.path.join("curtailment_import", analysis,
                                            self._datalayer_stamp()),
-                              _call)
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _simple_largepark_data_layer(self):
         """数据层写大风场尾流配置（模式 B）：mup_largepark_import → WRA 大风场对象 +
-        场区多边形文件（DATAFILES\\LARGEPARK）→ 副本库。
+        场区多边形文件（DATAFILES\\LARGEPARK）→ 目标库。
 
         与 MUP GUI 的大风场（LargePark）配置并列，不改动原流程文件：
           · spec.validate() 有错（含 GeoJSON 结构问题）就拒绝，不调 run；
           · 场区多边形 GeoJSON 必选；vault-root 是 MUP 用户工作区 local_<用户>_<GUID>
             （MUP 实际读 Files.Path 的地方），不给时接口从 data_root 候选自行裁决；
           · 写盘面只有场区多边形一个文件（写前留中断恢复 journal，失败自动回滚）；
-            只写库与这一个文件、不触发计算；只允许 *_verify/_test/_sandbox 副本库。
+            只写库与这一个文件、不触发计算；主库须勾选「允许写入主库」并逐字输入库名确认。
         """
         try:
             import mup_largepark_import
@@ -18598,7 +18997,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         work_dir = self._datalayer_work_dir(label)
         if not work_dir:
             return
-        db = self._datalayer_ask_copy_db(label, self._copy_db_default_name("largepark"))
+        db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("largepark"), allow_prod=True)
         if not db:
             return
         analysis = simpledialog.askstring(
@@ -18641,8 +19040,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if not polygon:
             self._datalayer_dlg("showinfo", label, "场区多边形 GeoJSON 是必填项。")
             return
+        vault_hint = self._datalayer_vault_for_db(db)
         vault_root = filedialog.askdirectory(
             title=label + "：MUP 用户工作区（可取消跳过，留空由接口自行裁决）",
+            initialdir=vault_hint if vault_hint and os.path.isdir(vault_hint) else None,
             parent=getattr(self, "root", None))
         from pathlib import Path as _Path
         spec = mup_largepark_import.LargeParkSpec(
@@ -18657,14 +19058,17 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "输入不合法（不会写库）：\n" +
                 "\n".join("{}：{}".format(i.code, i.message) for i in issues))
             return
+        if not self._datalayer_prod_prepare(label, db):
+            return
         if not self._datalayer_dlg(
                 "askyesno", label,
-                "将向副本库 {db} 写大风场尾流配置：\n综合 {analysis} / 场区 {park}\n"
+                "将向{db_title} {db} 写大风场尾流配置：\n综合 {analysis} / 场区 {park}\n"
                 "h_mean={h_mean} d_mean={d_mean} z0={z0} h_start={h_start}\n"
                 "ibl1={ibl1} ibl2={ibl2}\n多边形 {polygon}\nvault 根 {vault}\n\n"
                 "红线：只写库与场区多边形文件（写前留中断恢复 journal，失败自动回滚），"
                 "不触发计算、不启动 MUP。\n继续？".format(
-                    db=db, analysis=analysis, park=park_name, h_mean=h_mean,
+                    db_title=self._datalayer_db_title(db), db=db, analysis=analysis,
+                    park=park_name, h_mean=h_mean,
                     d_mean=d_mean, z0=z0, h_start=h_start, ibl1=ibl1, ibl2=ibl2,
                     polygon=polygon, vault=vault_root or "（不给，接口自行裁决）")):
             return
@@ -18676,12 +19080,14 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             journal = out_dir / "largepark_journal.json"
             file_journal = mup_file_journal.unique_journal_path(out_dir)
             return mup_largepark_import.run(spec, dry_run=False, journal_path=journal,
-                                            file_journal=file_journal)
+                                            file_journal=file_journal,
+                                            allow_prod=not self._datalayer_db_is_copy(db))
 
         self._datalayer_start("_largepark_import_running", label, work_dir,
                               os.path.join("largepark_import", analysis,
                                            self._datalayer_stamp()),
-                              _call)
+                              _call, target_db=db,
+                              prod_db=db if not self._datalayer_db_is_copy(db) else None)
 
     def _simple_offline_export(self):
         """离线导出（不启动 MUP）：先确认项目身份与输出名，再从 .wrp 生成交付文件。

@@ -217,7 +217,9 @@ class TestConfigDataLayerEntry(unittest.TestCase):
         self.assertEqual(kwargs["case"], "CASE_A")
         self.assertTrue(kwargs["replace"], msg="确认框默认同意=覆盖重建")
         self.assertTrue(kwargs["apply"])
-        self.assertNotIn("allow_prod", kwargs, "GUI 不得传生产放行开关")
+        # 2026-11-30：单步入口可写主库，但 allow_prod 只跟随目标库（副本库=False），
+        # 不是用户可在 argv 层另开的逃生开关。
+        self.assertFalse(kwargs["allow_prod"])
 
     def test_cancel_at_db_prompt_is_silent(self):
         app = self._app([])

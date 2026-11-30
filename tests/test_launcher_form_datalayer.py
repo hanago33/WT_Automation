@@ -262,18 +262,44 @@ class LauncherFormHarness(unittest.TestCase):
 class TestDatalayerGuards(LauncherFormHarness):
     """四个入口共用的红线：库名守卫、工作目录、防重入、失败汇报。"""
 
-    def test_production_db_always_rejected(self):
+    def test_prod_db_requires_typed_confirmation_before_run(self):
+        """2026-11-30 用户定调：主库名不再在选库阶段一票否决（分步执行要能在主库
+        就地修那一步）；但逐字确认门拒绝时，任何写者都不许被调用、锁要清掉。"""
+        prod = str(WT_Launcher.LauncherApp._prod_db_name() or "").strip() or "MUPLocalDb"
         for method, lock in FORM_METHODS:
             with self.subTest(method=method):
                 app = self._make_app()
-                recorder = self._dialogs([("目标数据库", "MUPLocalDb")])
-                with self._patch_runs() as mocks:
+                self._dialogs([("目标数据库", prod)])
+                with patch.object(WT_Launcher.LauncherApp, "_datalayer_prod_prepare",
+                                  return_value=False), \
+                        self._patch_runs() as mocks:
                     getattr(app, method)()
                 self.assertFalse(any(m.called for m in mocks.values()),
-                                 "生产库名必须在 run() 之前就被拒")
-                self.assertTrue(recorder["showerror"])
-                self.assertIn("只允许副本库", recorder["showerror"][0][1])
+                                 "未通过逐字确认的主库必须在 run() 之前停下")
                 self.assertFalse(getattr(app, lock, False), "拒绝后不应留锁")
+
+    def test_prod_gate_is_wired_before_every_writer_call(self):
+        """每个单步入口都必须先过 _datalayer_prod_prepare，再构造写者调用。
+
+        行为级用例只能覆盖给全输入的那几条路径；这条按方法源码钉住接线顺序，
+        防止新入口漏掉确认门（此前设计边界是「恒拒主库」，漏了也看不出来）。
+        """
+        import inspect
+        names = [name for name, _lock in FORM_METHODS] + [
+            "_simple_config_data_layer", "_simple_roughness_data_layer",
+            "_simple_project_container_data_layer", "_simple_curtailment_data_layer",
+            "_simple_largepark_data_layer", "_simple_weather_data_layer",
+            "_simple_turbine_data_layer", "_simple_terrain_data_layer",
+        ]
+        for name in names:
+            with self.subTest(method=name):
+                src = inspect.getsource(getattr(WT_Launcher.LauncherApp, name))
+                self.assertIn("_datalayer_prod_prepare", src,
+                              "{} 没有接线主库确认门".format(name))
+                if "_call(" in src:
+                    self.assertLess(src.index("_datalayer_prod_prepare"),
+                                    src.index("def _call("),
+                                    "{} 的确认门必须在写者调用构造之前".format(name))
 
     def test_non_whitelist_db_rejected(self):
         for method, lock in FORM_METHODS:
@@ -283,20 +309,18 @@ class TestDatalayerGuards(LauncherFormHarness):
                 with self._patch_runs() as mocks:
                     getattr(app, method)()
                 self.assertFalse(any(m.called for m in mocks.values()))
-                self.assertIn("只允许副本库", recorder["showerror"][0][1])
+                self.assertIn("不是副本库", recorder["showerror"][0][1])
 
-    def test_rejection_text_promises_no_prod_switch(self):
-        # 把关 P2-1：这段文案是从气象入口搬来的，指向四个接口都没有的 --danger-write-prod；
-        # 照做只会拿到 argparse 报错，且与「无生产逃生门」的叙事自相矛盾。
+    def test_unknown_db_text_has_no_cli_switch(self):
+        # 单步入口不在 argv 层暴露生产放行开关；主库授权只走 GUI 逐字确认 +
+        # 写者 API 的 allow_prod 参数（供 is_prod_db 门禁识别）。
         for method, _lock in FORM_METHODS:
             with self.subTest(method=method):
                 app = self._make_app()
-                recorder = self._dialogs([("目标数据库", "MUPLocalDb")])
+                recorder = self._dialogs([("目标数据库", "MUPLocalDb_site")])
                 with self._patch_runs():
                     getattr(app, method)()
                 text = recorder["showerror"][0][1]
-                self.assertIn("只允许副本库", text)
-                self.assertIn("不支持写生产库", text)
                 for forbidden in ("danger-write-prod", "danger_write_prod"):
                     self.assertNotIn(forbidden, text)
 
@@ -1219,10 +1243,11 @@ class TestCopyDbRealWrite(LauncherFormHarness):
         args, kwargs, res = self.results[0]
         self.assertTrue(kwargs["apply"], "自证必须走真写分支")
         self.assertEqual(args[1], _REAL_WRITE_DB)
-        # 确认框必须点名目标副本库并讲明白红线（写的是副本库，不是生产/vault）
+        # 确认框必须点名目标库与库性质（本类只跑副本库，标题应显示「副本库」；
+        # 主库走「允许写入主库」勾选后同一条动态文案显示「主库」）
         self.assertTrue(any("副本库" in text and _REAL_WRITE_DB in text
                             for text in confirms),
-                        "确认框没有说明只写副本库")
+                        "确认框没有点名副本库目标与写库性质")
         self.assertTrue(res.ok, "exit=%s message=%s" % (res.exit_code(), res.message))
         return res
 

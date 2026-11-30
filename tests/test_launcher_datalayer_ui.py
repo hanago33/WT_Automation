@@ -10,6 +10,7 @@
   5. 异步收尾逻辑（_datalayer_finish, _finish, _offline_export_finished）能够驱动徽标状态更新。
 """
 import unittest
+from unittest import mock
 from unittest.mock import MagicMock, ANY
 
 import tkinter as tk
@@ -121,8 +122,9 @@ class LauncherDataLayerUIHarness(unittest.TestCase):
                 any("数据层写入" in t for t in header_texts),
                 "板块 {} 的数据层区未找到「数据层写入」标签，实际内容: {}".format(key, header_texts),
             )
-            # 校验包含作用域说明：写库板块是「仅副本库」，导出板块是「离线导出 · 不写库」
-            # （2026-11-30 改文案：旧「写副本库 · 拒绝生产库」像过期警告，实际是恒定边界）。
+            # 校验包含作用域说明：写库板块是「副本库；勾选后也可写主库」，导出板块是
+            # 「离线导出 · 不写库」（2026-11-30 用户定调打破「只写副本库」边界：
+            # 全链在主库失败后要能在分步执行里就地修那一步）。
             needle = "离线导出" if key == "export_result" else "副本库"
             self.assertTrue(
                 any(needle in t for t in header_texts),
@@ -511,9 +513,9 @@ class TestCopyDbPickerModal(unittest.TestCase):
         self.assertEqual(app._datalayer_ask_copy_db("数据层录入", ""), "")
 
     # ---- 模态行为（直接驱动 _apply/_finish，不走 wait_window） ----
-    def _build(self, provider=None, initial=""):
+    def _build(self, provider=None, initial="", allow_prod=False):
         dialog, state = self.app._datalayer_build_copy_db_dialog(
-            "数据层录入", initial, rows_provider=provider)
+            "数据层录入", initial, rows_provider=provider, allow_prod=allow_prod)
         self.addCleanup(self._safe_destroy, dialog, state)
         return dialog, state
 
@@ -616,6 +618,170 @@ class TestCopyDbPickerModal(unittest.TestCase):
         state["entry"].insert(0, "MUPLocalDb_y_verify")
         self.assertTrue(self.app._finish_copy_db_dialog(state, "数据层录入"))
         self.assertEqual(state["result"], "MUPLocalDb_y_verify")
+
+    # ---- 2026-11-30：打破「只写副本库」边界，主库须勾选 + 逐字确认 ----
+    def test_prod_candidates_only_after_checkbox(self):
+        rows = [{"name": "MUPLocalDb"}, {"name": "MUPLocalDb_demo_verify"}]
+        self.assertEqual(
+            WT_Launcher.LauncherApp._datalayer_copy_db_candidates(rows),
+            ["MUPLocalDb_demo_verify"])
+        self.assertEqual(
+            WT_Launcher.LauncherApp._datalayer_copy_db_candidates(
+                rows, include_prod=True, prod_name="MUPLocalDb"),
+            ["MUPLocalDb", "MUPLocalDb_demo_verify"])
+
+    def test_prod_choice_toggles_candidates_without_reloading(self):
+        dialog, state = self._build(allow_prod=True)
+        rows = [{"name": "MUPLocalDb"}, {"name": "MUPLocalDb_demo_verify"}]
+        self.app._apply_copy_db_candidates(state, state["generation"], rows)
+        self.assertNotIn("MUPLocalDb", list(state["combo"]["values"]))
+        state["allow_var"].set(True)
+        self.app._toggle_datalayer_prod_choice(state)
+        self.assertTrue(state["allow_prod"])
+        self.assertIn("MUPLocalDb", list(state["combo"]["values"]))
+        state["allow_var"].set(False)
+        self.app._toggle_datalayer_prod_choice(state)
+        self.assertFalse(state["allow_prod"])
+        self.assertNotIn("MUPLocalDb", list(state["combo"]["values"]))
+        # 切换只重筛缓存行，不再发起一次 SQL 枚举（rows_provider 未被再调）。
+        self.assertEqual(len(state["rows"]), 2)
+
+    def test_finish_rejects_prod_name_unless_checkbox_checked(self):
+        dialog, state = self._build(allow_prod=True)
+        state["entry"].config(state=tk.NORMAL)
+        state["entry"].delete(0, tk.END)
+        state["entry"].insert(0, state["prod_name"])
+        self.assertFalse(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], "")
+        self.app._datalayer_dlg.assert_any_call("showerror", "数据层录入", ANY)
+        # 勾选后同一输入被接受（执行前还有逐字库名确认）。
+        state["allow_var"].set(True)
+        self.app._toggle_datalayer_prod_choice(state)
+        state["entry"].delete(0, tk.END)
+        state["entry"].insert(0, state["prod_name"])
+        self.assertTrue(self.app._finish_copy_db_dialog(state, "数据层录入"))
+        self.assertEqual(state["result"], state["prod_name"])
+
+    def test_ask_copy_db_accepts_prod_only_with_allow_prod(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value="MUPLocalDb")
+        app._copy_db_prepare = MagicMock()
+        app._prod_db_name = MagicMock(return_value="MUPLocalDb")
+        self.assertEqual(
+            app._datalayer_ask_copy_db("数据层录入", "", allow_prod=True),
+            "MUPLocalDb")
+        app._copy_db_prepare.assert_not_called()
+        app._datalayer_dlg.reset_mock()
+        self.assertEqual(app._datalayer_ask_copy_db("数据层录入", ""), "")
+        app._datalayer_dlg.assert_any_call("showerror", "数据层录入", ANY)
+
+    def test_ask_copy_db_rejects_other_unlisted_db_even_with_allow_prod(self):
+        app = self.app
+        app._datalayer_copy_db_dialog = MagicMock(return_value="SomeoneElseDb")
+        app._copy_db_prepare = MagicMock()
+        app._prod_db_name = MagicMock(return_value="MUPLocalDb")
+        self.assertEqual(
+            app._datalayer_ask_copy_db("数据层录入", "", allow_prod=True), "")
+        text = app._datalayer_dlg.call_args[0][2]
+        self.assertIn("也不是连接配置", text)
+
+
+class TestDatalayerProdPrepare(unittest.TestCase):
+    """主库单步写入的前置门：只读探测 + 逐次逐字库名确认（不缓存会话授权）。"""
+
+    def setUp(self):
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app._datalayer_dlg = MagicMock()
+
+    def test_copy_db_never_prompts(self):
+        self.app._wizard_db_is_prod = MagicMock()
+        self.assertTrue(self.app._datalayer_prod_prepare("数据层录入", "MUPLocalDb_x_verify"))
+        self.app._wizard_db_is_prod.assert_not_called()
+
+    def test_unknown_non_prod_db_never_prompts(self):
+        self.app._wizard_db_is_prod = MagicMock(return_value=False)
+        self.assertTrue(self.app._datalayer_prod_prepare("数据层录入", "SomeDb"))
+        self.app._wizard_db_is_prod.assert_called_once_with("SomeDb")
+
+    def test_unusable_prod_db_blocks_before_confirmation(self):
+        self.app._wizard_db_is_prod = MagicMock(return_value=True)
+        self.app._wizard_db_health = MagicMock(
+            return_value={"state": "missing", "message": "库不存在"})
+        self.app._wizard_confirm_prod_write = MagicMock()
+        self.assertFalse(self.app._datalayer_prod_prepare("数据层录入", "PROD_PARK"))
+        self.app._wizard_db_health.assert_called_once_with("PROD_PARK", allow_prod=True)
+        self.app._wizard_confirm_prod_write.assert_not_called()
+        self.app._datalayer_dlg.assert_any_call(
+            "showerror", "数据层录入", "库不存在")
+
+    def test_confirmation_result_controls_execution(self):
+        self.app._wizard_db_is_prod = MagicMock(return_value=True)
+        self.app._wizard_db_health = MagicMock(return_value={"state": "usable"})
+        self.app._wizard_confirm_prod_write = MagicMock(return_value=False)
+        self.assertFalse(self.app._datalayer_prod_prepare("数据层录入", "PROD_PARK"))
+        self.app._wizard_confirm_prod_write = MagicMock(return_value=True)
+        self.assertTrue(self.app._datalayer_prod_prepare("数据层录入", "PROD_PARK"))
+        detail = self.app._wizard_confirm_prod_write.call_args.kwargs["detail"]
+        self.assertIn("PROD_PARK", detail)
+        self.assertIn("rollback.sql", detail)
+
+
+class TestDatalayerProjectParamPrefill(unittest.TestCase):
+    """单步入口从 project.params.json 预填（用户 2026-11-30：分步执行的参数
+    解析/设置要与全链同一份，否则进分步改参数再继续自动化没有意义）。"""
+
+    def setUp(self):
+        self.app = object.__new__(WT_Launcher.LauncherApp)
+        self.app.project_params = {
+            "cfdDirections": "0,90,180",
+            "cfd_stability": "4",
+            "roughnessIndexFile": "ESA10m.txt",
+            "synthesisNomappingElements": ["WT1", "WT2"],
+            "mappingHeight": "12.5",
+            "terrainName": "",
+        }
+
+    def test_camel_and_snake_keys_both_recognized(self):
+        self.assertEqual(self.app._datalayer_project_param("cfd_directions"), "0,90,180")
+        # snake_case 键（链上覆盖口径）也要能读到 camelCase 的来源键
+        self.assertEqual(self.app._datalayer_project_param("cfd_stability"), "4")
+        self.assertEqual(self.app._datalayer_project_param("roughness_index"), "ESA10m.txt")
+
+    def test_empty_value_falls_back_to_default(self):
+        # 空字符串 = 用户清空了该覆盖，不应把空串当成有效预填
+        self.assertEqual(
+            self.app._datalayer_project_param("terrain_name", "默认地形"), "默认地形")
+
+    def test_list_value_is_preserved_for_element_preselect(self):
+        self.assertEqual(
+            self.app._datalayer_project_param("synthesis_nomapping_elements"),
+            ["WT1", "WT2"])
+
+    def test_numeric_param_conversion_never_invents_values(self):
+        self.assertEqual(self.app._datalayer_param_number("mapping_height", 10.0), 12.5)
+        self.assertEqual(
+            self.app._datalayer_param_number("mapping_step", 30.0), 30.0)
+        self.app.project_params["cfdThreads"] = "abc"
+        self.assertEqual(self.app._datalayer_param_number("cfd_threads", 4.0), 4.0)
+
+    def test_stability_default_prefills_askstring(self):
+        self.app.root = None  # 无真实 Tk：走 askstring 降级
+        with mock.patch.object(WT_Launcher.simpledialog, "askstring",
+                               return_value=None) as ask:
+            aborted, value = self.app._datalayer_ask_stability(
+                "CFD 数据层录入", default="4")
+        self.assertTrue(aborted)
+        self.assertIsNone(value)
+        self.assertEqual(ask.call_args.kwargs["initialvalue"], "4")
+
+    def test_int_default_prefills_askstring(self):
+        self.app.root = None
+        with mock.patch.object(WT_Launcher.simpledialog, "askstring",
+                               return_value=None) as ask:
+            aborted, value = self.app._datalayer_ask_int(
+                "CFD 数据层录入", "最大迭代次数", minimum=1, default="50")
+        self.assertTrue(aborted)
+        self.assertEqual(ask.call_args.kwargs["initialvalue"], "50")
 
 
 if __name__ == "__main__":
