@@ -21,6 +21,7 @@ import contextlib
 import io
 from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
+import tkinter.font as tkfont
 
 import wt_dpi
 import wt_theme
@@ -1668,7 +1669,7 @@ class RelativeRegionHelperDialog:
             textvariable=self.status_var,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=460,
+            wraplength=wt_dpi.scale(460),
             bg=self.theme.get("card", "#ffffff"),
             fg=self.theme.get("muted", "#5f6f82"),
             font=("Microsoft YaHei UI", 8),
@@ -1708,7 +1709,7 @@ class RelativeRegionHelperDialog:
             textvariable=self.preview_metrics_var,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=430,
+            wraplength=wt_dpi.scale(430),
             bg=self.theme.get("card", "#ffffff"),
             fg=self.theme.get("muted", "#5f6f82"),
             font=("Microsoft YaHei UI", 8),
@@ -3555,6 +3556,37 @@ class StepTimelineBar(tk.Frame):
         else:
             self.summary_var.set(f"就绪待执行: 共 {total} 步")
 
+    def _pill_text_width(self, text, bold=False):
+        """按实际字体测量胶囊文字宽度（P2-2）。
+
+        旧口径 ``len(text) * 7`` 对全角中文偏窄（9pt YaHei 下中文约 12px/字），
+        长步骤名会贴边甚至被裁。改为 ``tkinter.font.Font.measure``；字体对象按
+        (bold) 缓存，避免每次重绘新建。无 Tk 根/测量失败时退回保守的 8px/字。
+        """
+        cache = getattr(self, "_pill_font_cache", None)
+        if cache is None:
+            cache = {}
+            self._pill_font_cache = cache
+        key = bool(bold)
+        font = cache.get(key, None)
+        if font is False:
+            return len(text) * 8
+        if font is None:
+            try:
+                root = self.canvas.winfo_toplevel()
+                font = tkfont.Font(root=root, family="Microsoft YaHei UI", size=8,
+                                   weight="bold" if key else "normal")
+            except Exception:
+                font = False
+            cache[key] = font
+        if font is False:
+            return len(text) * 8
+        try:
+            return int(font.measure(text))
+        except Exception:
+            cache[key] = False
+            return len(text) * 8
+
     def _render(self):
         self.canvas.delete("all")
         if not self.steps:
@@ -3610,8 +3642,9 @@ class StepTimelineBar(tk.Frame):
                 time_str = ""
 
             label_text = f"{dot}{idx + 1}. {name or sid}{time_str}"
-            text_width = len(label_text) * 7 + 20
-            w = max(70, min(240, text_width))
+            text_width = self._pill_text_width(
+                label_text, bold=(status == "running")) + 24
+            w = max(70, text_width)
 
             r = 6
             x1, y1, x2, y2 = x, y, x + w, y + h
@@ -5702,7 +5735,7 @@ class LauncherApp:
         self.wizard_project_summary_label = tk.Label(
             step1, textvariable=self.wizard_project_summary_var, bg=theme["panel_soft"],
             fg=theme["text_secondary"], font=("Microsoft YaHei UI", 8),
-            anchor="w", justify="left", padx=10, pady=6, wraplength=980,
+            anchor="w", justify="left", padx=10, pady=6, wraplength=wt_dpi.scale(980),
             highlightthickness=1, highlightbackground=theme["border"],
         )
         self.wizard_project_summary_label.pack(fill=tk.X, pady=(6, 0))
@@ -5746,7 +5779,7 @@ class LauncherApp:
         tk.Label(
             step2, textvariable=self.wizard_db_hint_var, bg=theme["card"],
             fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
-            justify="left", wraplength=980,
+            justify="left", wraplength=wt_dpi.scale(980),
         ).pack(fill=tk.X, pady=(5, 0))
 
         row2b = tk.Frame(step2, bg=theme["card"])
@@ -5774,7 +5807,7 @@ class LauncherApp:
         tk.Label(
             step2, textvariable=self.wizard_vault_hint_var, bg=theme["card"],
             fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
-            justify="left", wraplength=980,
+            justify="left", wraplength=wt_dpi.scale(980),
         ).pack(fill=tk.X, pady=(4, 0))
         self.wizard_prod_var = tk.BooleanVar(value=False)
         self.wizard_prod_check = tk.Checkbutton(
@@ -5798,7 +5831,7 @@ class LauncherApp:
             bg=theme.get("danger_soft", "#fef2f2"),
             fg=theme.get("danger_text", "#991b1b"),
             font=("Microsoft YaHei UI", 8, "bold"),
-            anchor="w", justify="left", wraplength=980,
+            anchor="w", justify="left", wraplength=wt_dpi.scale(980),
         ).pack(fill=tk.X)
 
         # 生产主库会话级临时授权条（A4：命中会话授权时显示）
@@ -5835,7 +5868,7 @@ class LauncherApp:
         self.wizard_db_status_label = tk.Label(
             step2, textvariable=self.wizard_db_status_var, bg=theme["card"],
             fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
-            justify="left", wraplength=980,
+            justify="left", wraplength=wt_dpi.scale(980),
         )
         self.wizard_db_status_label.pack(fill=tk.X, pady=(7, 0))
 
@@ -5903,7 +5936,7 @@ class LauncherApp:
             bg=theme.get("info_soft", "#eff6ff"),
             fg=theme.get("info_text", "#1d4ed8"),
             font=("Microsoft YaHei UI", 8),
-            anchor="w", justify="left", wraplength=980,
+            anchor="w", justify="left", wraplength=wt_dpi.scale(980),
         ).pack(fill=tk.X)
 
         # 长说明折叠 (A6: 默认收起)
@@ -5931,7 +5964,7 @@ class LauncherApp:
                  "注意：只要有作业已派发到集群，本链失败时就不会自动回滚——撤库对象会让"
                  "运行中的作业失去归属，需先确认作业终态再人工清理。",
             bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
-            anchor="w", justify="left", wraplength=980,
+            anchor="w", justify="left", wraplength=wt_dpi.scale(980),
         )
         self.wizard_notes_label.pack(fill=tk.X, pady=(2, 4))
 
@@ -5964,7 +5997,7 @@ class LauncherApp:
         self.wizard_run_status_label = tk.Label(
             step3, textvariable=self.wizard_run_status_var, bg=theme["card"],
             fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
-            justify="left", wraplength=980,
+            justify="left", wraplength=wt_dpi.scale(980),
         )
         self.wizard_run_status_label.pack(fill=tk.X, pady=(7, 0))
 
@@ -6052,7 +6085,7 @@ class LauncherApp:
             self.wizard_result_frame, textvariable=self.wizard_result_var,
             bg=theme["success_soft"], fg=theme["success_text"],
             font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
-            wraplength=980,
+            wraplength=wt_dpi.scale(980),
         )
         self.wizard_result_label.pack(fill=tk.X)
 
@@ -6071,13 +6104,13 @@ class LauncherApp:
         self.wizard_fail_reason_label = tk.Label(
             self.wizard_fail_reason_card, text="",
             bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("danger_text", "#991b1b"),
-            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=960,
+            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
         )
         self.wizard_fail_reason_label.pack(fill=tk.X, pady=(2, 0))
         self.wizard_fail_next_label = tk.Label(
             self.wizard_fail_reason_card, text="",
             bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("text", "#1e293b"),
-            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=960,
+            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
         )
         self.wizard_fail_next_label.pack(fill=tk.X, pady=(3, 0))
 
@@ -6844,7 +6877,7 @@ class LauncherApp:
             domain_text += "（{}）".format(plan_domain.get("note") or "覆盖结论未知")
         tk.Label(library, text=domain_text, bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8), anchor="w",
-                 justify="left", wraplength=980).pack(fill=tk.X, pady=(2, 4))
+                 justify="left", wraplength=wt_dpi.scale(980)).pack(fill=tk.X, pady=(2, 4))
 
         # 失效本地层提示：有内容才占位（插在第一组之前），不静默吞掉
         layer_notice_var = tk.StringVar(
@@ -6852,7 +6885,7 @@ class LauncherApp:
         layer_notice_label = tk.Label(
             library, textvariable=layer_notice_var, bg=theme["bg"],
             fg=theme["warning"], font=("Microsoft YaHei UI", 8, "bold"),
-            anchor="w", justify="left", wraplength=980)
+            anchor="w", justify="left", wraplength=wt_dpi.scale(980))
         first_group = {"frame": None}
 
         def _set_layer_notice(text):
@@ -7326,7 +7359,7 @@ class LauncherApp:
         vault_note_var = tk.StringVar(value=REGISTER_VAULT_NOTE)
         tk.Label(vault_left, textvariable=vault_note_var, bg=theme["bg"],
                  fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
-                 justify="left", wraplength=520).pack(fill=tk.X, pady=(3, 0))
+                 justify="left", wraplength=wt_dpi.scale(520)).pack(fill=tk.X, pady=(3, 0))
 
         register_ctrl = tk.Frame(vault_row, bg=theme["bg"])
         register_ctrl.pack(side=tk.RIGHT, fill=tk.Y, padx=(10, 0))
@@ -7345,7 +7378,7 @@ class LauncherApp:
         register_status = tk.StringVar(value="")
         tk.Label(register_ctrl, textvariable=register_status, bg=theme["bg"],
                  fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
-                 justify="left", wraplength=220).pack(fill=tk.X, pady=(0, 4))
+                 justify="left", wraplength=wt_dpi.scale(220)).pack(fill=tk.X, pady=(0, 4))
 
         def _refresh_vault_rows(terrain_entries, roughness_entries):
             """扫描结果 → 「vault 未入库文件」列表（与资料库条目列表分开）。"""
@@ -7942,7 +7975,7 @@ class LauncherApp:
         tk.Label(library_actions, textvariable=library_apply_status_var,
                  bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8), anchor="w",
-                 justify="left", wraplength=560).pack(
+                 justify="left", wraplength=wt_dpi.scale(560)).pack(
             side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
         type_list.bind("<<ListboxSelect>>", _library_pick_type)
         version_list.bind("<<ListboxSelect>>", _library_pick_version)
@@ -8557,7 +8590,7 @@ class LauncherApp:
         wind_hint_var = tk.StringVar()
         tk.Label(dir_row, textvariable=wind_hint_var, bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
-                 wraplength=420).pack(side=tk.LEFT, fill=tk.X, expand=True)
+                 wraplength=wt_dpi.scale(420)).pack(side=tk.LEFT, fill=tk.X, expand=True)
         entries["cfdDirections"] = directions_var
         wind_setting = {"busy": False}
 
@@ -8722,7 +8755,7 @@ class LauncherApp:
                         drawing_label))
             tk.Label(picker, text=hint, bg=theme["bg"], fg=theme["muted"],
                      font=("Microsoft YaHei UI", 9), anchor="w",
-                     justify="left", wraplength=720).pack(
+                     justify="left", wraplength=wt_dpi.scale(720)).pack(
                          fill=tk.X, padx=14, pady=(10, 4))
             panes = tk.Frame(picker, bg=theme["bg"])
             panes.pack(fill=tk.BOTH, expand=True, padx=14, pady=(2, 0))
@@ -8826,7 +8859,7 @@ class LauncherApp:
                       side=tk.LEFT, padx=(6, 8))
         tk.Label(element_row, textvariable=element_summary_var, bg=theme["bg"],
                  fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
-                 justify="left", wraplength=560).pack(
+                 justify="left", wraplength=wt_dpi.scale(560)).pack(
                      side=tk.LEFT, fill=tk.X, expand=True)
 
         _field(syn_tab, "synthesisWohlerList", "Nomapping Wohler 指数", "entry",
@@ -8898,7 +8931,7 @@ class LauncherApp:
                           "、".join(mast_names) if mast_names else "无测风塔条目"),
                 bg=theme["bg"], fg=theme["danger_text"],
                 font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
-                wraplength=900).pack(fill=tk.X, pady=(0, 4))
+                wraplength=wt_dpi.scale(900)).pack(fill=tk.X, pady=(0, 4))
         _field(extreme_tab, "synthesisExtremeWindReference", "参照测风对象", "combo",
                reference_mast,
                "默认第一座测风塔；留空 = 写者保持 (NULL,0) 形状",
@@ -10785,7 +10818,7 @@ class LauncherApp:
         tk.Label(
             body, text=summary,
             font=("Microsoft YaHei UI", 9, "bold"), bg=theme["bg"],
-            fg=theme["primary"], anchor="w", justify="left", wraplength=860,
+            fg=theme["primary"], anchor="w", justify="left", wraplength=wt_dpi.scale(860),
         ).pack(fill=tk.X, pady=(6, 8))
         text_frame = tk.Frame(
             body, bg=theme["card"], highlightthickness=1,
@@ -10862,7 +10895,7 @@ class LauncherApp:
             tk.Label(
                 body, text="提示：" + " ".join(hints),
                 font=("Microsoft YaHei UI", 8), bg=theme["bg"],
-                fg=theme["warning_text"], anchor="w", justify="left", wraplength=800,
+                fg=theme["warning_text"], anchor="w", justify="left", wraplength=wt_dpi.scale(800),
             ).pack(fill=tk.X, pady=(6, 0))
         dialog.protocol("WM_DELETE_WINDOW", lambda: _choose(""))
         dialog.bind("<Escape>", lambda _event: _choose(""))
@@ -12410,7 +12443,7 @@ class LauncherApp:
             tk.Label(
                 parent, text="\n".join(lines),
                 bg=theme["bg"], fg=theme["muted"], justify=tk.LEFT,
-                font=("Microsoft YaHei UI", 10), wraplength=640,
+                font=("Microsoft YaHei UI", 10), wraplength=wt_dpi.scale(640),
             ).pack(anchor="w", padx=18, pady=(18, 8))
             return
 
@@ -12457,7 +12490,7 @@ class LauncherApp:
                      bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 9)).pack(side=tk.LEFT)
             tk.Label(row, text=value or "未解析", anchor="w", justify=tk.LEFT,
                      bg=theme["bg"], fg=theme["text"], font=("Microsoft YaHei UI", 9),
-                     wraplength=600).pack(side=tk.LEFT, fill=tk.X, expand=True)
+                     wraplength=wt_dpi.scale(600)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         def _section(title):
             frame = tk.LabelFrame(content, text=title, padx=8, pady=6,
@@ -12862,7 +12895,7 @@ class LauncherApp:
             fg=theme.get("muted", "#64748b"),
             justify=tk.LEFT,
             anchor="w",
-            wraplength=580,
+            wraplength=wt_dpi.scale(580),
         )
         status_label.pack(anchor="w", fill=tk.X, pady=(6, 4))
 
@@ -16048,7 +16081,7 @@ class LauncherApp:
         ).pack(fill=tk.X)
         tk.Label(
             body, text=message, font=("Microsoft YaHei UI", 9), bg=theme["bg"],
-            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=700,
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=wt_dpi.scale(700),
         ).pack(fill=tk.X, pady=(8, 12))
 
         result = {"value": ""}
@@ -16326,7 +16359,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                   "全链构建在主库失败后，可在下面勾选「允许写入主库」把这一步直接修在"
                   "主库上；执行前还会要求逐字输入库名确认。"),
             font=("Microsoft YaHei UI", 9), bg=theme["bg"],
-            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=660,
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=wt_dpi.scale(660),
         ).pack(fill=tk.X, pady=(6, 10))
 
         state = {
@@ -16395,7 +16428,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         hint = tk.Label(
             body, text="候选加载中…", bg=theme["bg"], fg=theme["muted"],
-            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=620,
+            font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=wt_dpi.scale(620),
         )
         hint.pack(fill=tk.X, pady=(6, 0))
         state["hint"] = hint
@@ -16693,7 +16726,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             text="从下拉选类别（标签映射回数值）；或在下方手输数值（兼容旧输入）。\n"
                  "留空/不选 = 表单默认；-1 = 全部层（不分桶）。",
             font=("Microsoft YaHei UI", 9), bg=theme["bg"],
-            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=500,
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=wt_dpi.scale(500),
         ).pack(fill=tk.X, pady=(6, 10))
 
         combo = ttk.Combobox(
@@ -17973,7 +18006,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                   "或链上元素步）；缺哪个元素由写者在「继续」后报出。同名跨类型时\n"
                   "在手输框改用元素 Id。"),
             font=("Microsoft YaHei UI", 9), bg=theme["bg"],
-            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=560,
+            fg=theme["text_secondary"], anchor="w", justify="left", wraplength=wt_dpi.scale(560),
         ).pack(fill=tk.X, pady=(6, 8))
 
         checks = {}
@@ -18015,7 +18048,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             tk.Label(
                 body, text="工程 03-WT输入 下未解析到元素；请直接在「追加」里手输库内元素 label/Id。",
                 font=("Microsoft YaHei UI", 8), bg=theme["bg"], fg=theme["warning_text"],
-                anchor="w", justify="left", wraplength=560,
+                anchor="w", justify="left", wraplength=wt_dpi.scale(560),
             ).pack(fill=tk.X, pady=(6, 0))
 
         state = {"aborted": True, "keys": []}
@@ -20431,7 +20464,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             textvariable=self.flow_definition_path_var,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=340,
+            wraplength=wt_dpi.scale(340),
             bg=self.theme["card"],
             fg=self.theme["muted"],
         ).pack(fill=tk.X, anchor="w")
@@ -20778,7 +20811,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["card"],
             fg=self.theme["text"],
             activebackground=self.theme["card"],
-            wraplength=340,
+            wraplength=wt_dpi.scale(340),
             justify=tk.LEFT,
             anchor="w",
         ).pack(anchor="w", pady=(4, 0))
@@ -20790,7 +20823,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["card"],
             fg=self.theme["text"],
             activebackground=self.theme["card"],
-            wraplength=340,
+            wraplength=wt_dpi.scale(340),
             justify=tk.LEFT,
             anchor="w",
         ).pack(anchor="w", pady=(4, 0))
@@ -21034,9 +21067,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             relief=tk.GROOVE,
         )
         info_frame.pack(fill=tk.X, pady=(8, 0))
-        tk.Label(info_frame, textvariable=self.status_var, justify=tk.LEFT, anchor="w", wraplength=370, fg=self.theme["muted"]).pack(fill=tk.X, anchor="w")
-        tk.Label(info_frame, textvariable=self.current_step_var, justify=tk.LEFT, anchor="w", wraplength=370, pady=6, fg=self.theme["muted"]).pack(fill=tk.X, anchor="w")
-        tk.Label(info_frame, textvariable=self.process_var, justify=tk.LEFT, anchor="w", wraplength=370, fg=self.theme["muted"]).pack(fill=tk.X, anchor="w")
+        tk.Label(info_frame, textvariable=self.status_var, justify=tk.LEFT, anchor="w", wraplength=wt_dpi.scale(370), fg=self.theme["muted"]).pack(fill=tk.X, anchor="w")
+        tk.Label(info_frame, textvariable=self.current_step_var, justify=tk.LEFT, anchor="w", wraplength=wt_dpi.scale(370), pady=6, fg=self.theme["muted"]).pack(fill=tk.X, anchor="w")
+        tk.Label(info_frame, textvariable=self.process_var, justify=tk.LEFT, anchor="w", wraplength=wt_dpi.scale(370), fg=self.theme["muted"]).pack(fill=tk.X, anchor="w")
 
         for child in info_frame.winfo_children():
             child.configure(bg=self.theme["card"], fg=self.theme["text"])
@@ -21059,7 +21092,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             textvariable=self.config_summary_var,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=370,
+            wraplength=wt_dpi.scale(370),
             fg=self.theme["muted"],
             bg=self.theme["card"],
         ).pack(fill=tk.X, anchor="w")
@@ -21082,7 +21115,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             textvariable=self.template_summary_var,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=370,
+            wraplength=wt_dpi.scale(370),
             fg=self.theme["muted"],
             bg=self.theme["card"],
         ).pack(fill=tk.X, anchor="w")
@@ -21120,7 +21153,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             textvariable=self.template_category_var,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=340,
+            wraplength=wt_dpi.scale(340),
             fg=self.theme["muted"],
             bg=self.theme["card"],
         ).pack(fill=tk.X, anchor="w", pady=(8, 0))
@@ -21245,7 +21278,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             textvariable=self.run_report_note_var,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=760,
+            wraplength=wt_dpi.scale(760),
             bg=self.theme["warning_soft"],
             fg=self.theme["warning_text"],
             padx=10,
@@ -21272,7 +21305,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             textvariable=self.run_report_summary_var,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=760,
+            wraplength=wt_dpi.scale(760),
             bg=self.theme["card"],
             fg=self.theme["text"],
             font=("Microsoft YaHei UI", 10, "bold"),
@@ -21282,7 +21315,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             textvariable=self.run_report_meta_var,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=760,
+            wraplength=wt_dpi.scale(760),
             bg=self.theme["card"],
             fg=self.theme["muted"],
         ).pack(fill=tk.X, anchor="w", pady=(6, 0))
@@ -23854,7 +23887,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     bg="#fbfdff",
                     fg=self.theme["text"],
                     activebackground="#fbfdff",
-                    wraplength=340,
+                    wraplength=wt_dpi.scale(340),
                 )
                 pool[step_id] = widget
             else:
@@ -24051,7 +24084,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["bg"],
             fg=self.theme["muted"],
             justify=tk.LEFT,
-            wraplength=700,
+            wraplength=wt_dpi.scale(700),
         ).pack(anchor="w", pady=(4, 10))
 
         mode_frame = tk.Frame(root_frame, bg=self.theme["card"], padx=12, pady=10, highlightthickness=1, highlightbackground=self.theme["border"])
@@ -24085,7 +24118,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["bg"],
             fg=self.theme["muted"],
             justify=tk.LEFT,
-            wraplength=700,
+            wraplength=wt_dpi.scale(700),
         ).pack(anchor="w")
 
         button_row = tk.Frame(bottom_frame, bg=self.theme["bg"])
@@ -24105,7 +24138,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["card"],
             fg=self.theme["muted"],
             justify=tk.LEFT,
-            wraplength=660,
+            wraplength=wt_dpi.scale(660),
         ).pack(anchor="w", pady=(4, 8))
         package_listbox = tk.Listbox(package_frame, selectmode=tk.EXTENDED, exportselection=False, height=8)
         package_listbox.pack(fill=tk.BOTH, expand=False)
@@ -24138,7 +24171,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["card"],
             fg=self.theme["muted"],
             justify=tk.LEFT,
-            wraplength=660,
+            wraplength=wt_dpi.scale(660),
         ).pack(anchor="w", pady=(4, 8))
         manual_listbox = tk.Listbox(manual_frame, selectmode=tk.EXTENDED, exportselection=False, height=14)
         manual_listbox.pack(fill=tk.BOTH, expand=True)
@@ -24301,7 +24334,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["bg"],
             fg=self.theme["muted"],
             justify=tk.LEFT,
-            wraplength=700,
+            wraplength=wt_dpi.scale(700),
         ).pack(anchor="w", pady=(4, 12))
 
         info_frame = tk.Frame(
@@ -24319,7 +24352,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["card"],
             fg=self.theme["text"],
             justify=tk.LEFT,
-            wraplength=680,
+            wraplength=wt_dpi.scale(680),
         ).pack(anchor="w")
         tk.Label(
             info_frame,
@@ -24327,7 +24360,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["card"],
             fg=self.theme["text"],
             justify=tk.LEFT,
-            wraplength=680,
+            wraplength=wt_dpi.scale(680),
         ).pack(anchor="w", pady=(6, 0))
 
         save_as_frame = tk.Frame(
@@ -24352,7 +24385,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["card"],
             fg=self.theme["muted"],
             justify=tk.LEFT,
-            wraplength=680,
+            wraplength=wt_dpi.scale(680),
         ).pack(anchor="w", pady=(4, 8))
 
         path_row = tk.Frame(save_as_frame, bg=self.theme["card"])
@@ -24399,7 +24432,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["card"],
             fg=self.theme["muted"],
             justify=tk.LEFT,
-            wraplength=680,
+            wraplength=wt_dpi.scale(680),
         ).pack(anchor="w", pady=(4, 8))
 
         tk.Label(package_frame, text="流程包 ID", bg=self.theme["card"], fg=self.theme["text"]).pack(anchor="w")
@@ -24415,7 +24448,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=self.theme["bg"],
             fg=self.theme["muted"],
             justify=tk.LEFT,
-            wraplength=700,
+            wraplength=wt_dpi.scale(700),
         ).pack(anchor="w", pady=(12, 0))
 
         button_row = tk.Frame(root_frame, bg=self.theme["bg"])
@@ -24700,7 +24733,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             fg=self.theme["muted"],
             justify=tk.LEFT,
             anchor="w",
-            wraplength=800,
+            wraplength=wt_dpi.scale(800),
         ).pack(fill=tk.X, pady=(6, 12))
 
         text_frame = tk.Frame(

@@ -114,6 +114,13 @@ class TestDangerConfirmDialogDpi(unittest.TestCase):
         self.assertEqual(state["confirm_bg"], palette.get("secondary", "#f1f5f9"))
         self.assertNotEqual(state["confirm_bg"], palette["danger"])
 
+    def test_launcher_wraplength_all_scale_aware(self):
+        """P1-3 收尾：WT_Launcher 里不再有裸数字 wraplength（全部走 wt_dpi.scale）。"""
+        import WT_Launcher
+        source = open(WT_Launcher.__file__, encoding="utf-8").read()
+        raw = re.findall(r"wraplength\s*=\s*\d+", source)
+        self.assertEqual(raw, [], "仍有裸数字 wraplength：%s" % raw[:5])
+
 
 if __name__ == "__main__":
     unittest.main()

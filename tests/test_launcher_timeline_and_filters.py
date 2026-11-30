@@ -8,6 +8,8 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+import tkinter as tk
+
 import wt_log_query
 import wt_theme
 import WT_Launcher
@@ -153,6 +155,54 @@ class TestStopButtonImmediateFeedback(unittest.TestCase):
         app._set_running_state(False)
         app.start_button.config.assert_called_with(state=WT_Launcher.tk.NORMAL)
         app.stop_button.config.assert_called_with(text="⏹ 停止当前", state=WT_Launcher.tk.DISABLED)
+
+
+
+class TestStepTimelinePillMeasure(unittest.TestCase):
+    """P2-2：胶囊宽度按字体实测，不再用 len(text)*7 的字符数估算。"""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from tests._tk_support import shared_tk_root
+        except ImportError:
+            from _tk_support import shared_tk_root
+        cls.tk, cls.root = shared_tk_root()
+
+    def test_chinese_measure_wider_than_char_estimate(self):
+        bar = WT_Launcher.StepTimelineBar(self.root, theme=wt_theme.get_palette())
+        try:
+            text = "十二. 综合计算与结果导出"
+            self.assertGreater(bar._pill_text_width(text), len(text) * 7)
+        finally:
+            bar.destroy()
+
+    def test_render_pill_contains_measured_text(self):
+        bar = WT_Launcher.StepTimelineBar(self.root, theme=wt_theme.get_palette())
+        try:
+            bar.pack(fill=tk.BOTH)
+            self.root.update_idletasks()
+            bar.set_steps([
+                {"id": "s1", "name": "超长的中文步骤名称需要完整显示"},
+                {"id": "s2", "name": "第二步"},
+            ])
+            bar._render()
+            bar.canvas.update_idletasks()
+            polys = [i for i in bar.canvas.find_all() if bar.canvas.type(i) == "polygon"]
+            texts = [i for i in bar.canvas.find_all() if bar.canvas.type(i) == "text"]
+            self.assertTrue(polys and texts)
+            px1, _py1, px2, _py2 = bar.canvas.bbox(polys[0])
+            tx1, _ty1, tx2, _ty2 = bar.canvas.bbox(texts[0])
+            self.assertGreaterEqual(tx1, px1)
+            self.assertLessEqual(tx2, px2)
+        finally:
+            bar.destroy()
+
+    def test_fallback_without_tk_root(self):
+        bar = object.__new__(WT_Launcher.StepTimelineBar)
+        bar.canvas = MagicMock()
+        bar.canvas.winfo_toplevel.side_effect = RuntimeError("no root")
+        self.assertEqual(bar._pill_text_width("abcd"), 32)
 
 
 if __name__ == "__main__":
