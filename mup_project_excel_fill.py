@@ -1643,17 +1643,20 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 row[column] = value
         # P1（2026-11-28 综合详细设置波）：尾流/大风场基础参数。留空 = 不写该列 =
         # 写者默认；非法值 fail-closed（本函数产生的 errors 会让整次生成失败）。
-        wake_large_park = _text(overrides.get("synthesis_wake_large_park_computation"))
-        if wake_large_park:
-            try:
-                wake_value = int(float(wake_large_park))
-            except (ValueError, OverflowError):
-                wake_value = -1
-            if wake_value not in (0, 1):
-                errors.append("综合 wake-large-park-computation 只能是 0 或 1：{!r}"
-                              .format(wake_large_park))
-            else:
-                row["wake-large-park-computation"] = wake_value
+        for override_key, column in (
+                ("synthesis_wake_mapping_computation", "wake-mapping-computation"),
+                ("synthesis_wake_large_park_computation", "wake-large-park-computation")):
+            raw_wake = _text(overrides.get(override_key))
+            if raw_wake:
+                try:
+                    wake_value = int(float(raw_wake))
+                except (ValueError, OverflowError):
+                    wake_value = -1
+                if wake_value not in (0, 1):
+                    errors.append("综合 {} 只能是 0 或 1：{!r}"
+                                  .format(column, raw_wake))
+                else:
+                    row[column] = wake_value
         strong_wind = _text(overrides.get("synthesis_strong_wind_threshold"))
         if strong_wind:
             value = _num(strong_wind)

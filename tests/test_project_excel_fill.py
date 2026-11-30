@@ -1130,6 +1130,8 @@ class TestSynthesisDetailedSettingsOverrides(unittest.TestCase):
 
     def test_invalid_values_are_errors(self):
         cases = [
+            ("synthesis_wake_mapping_computation", "2"),
+            ("synthesis_wake_mapping_computation", "inf"),
             ("synthesis_wake_large_park_computation", "2"),
             # "inf" 会走 int(float(...))：必须按非法值报错，不能抛 OverflowError。
             ("synthesis_wake_large_park_computation", "inf"),
@@ -1160,6 +1162,45 @@ class TestSynthesisDetailedSettingsOverrides(unittest.TestCase):
         text = "\n".join(warnings)
         self.assertIn("curtailment", text)
         self.assertIn("large-park", text)
+
+    def test_wake_mapping_computation_override_and_default_omission(self):
+        # 单综合（非标准版式）：不传时不含 wake-mapping-computation；传 1 时写入 1
+        rows_default, _w, _m, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"synthesis_layout_standard": "false"})
+        self.assertEqual(errors, [])
+        self.assertNotIn("wake-mapping-computation", rows_default["synthesis"][0])
+
+        rows_on, _w, _m, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"synthesis_layout_standard": "false",
+             "synthesis_wake_mapping_computation": "1"})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows_on["synthesis"][0]["wake-mapping-computation"], 1)
+
+    def test_blank_density_altitude_omits_columns_and_writer_defaults_1225(self):
+        import pathlib
+        import mup_excel_build as me
+        import mup_synthesis_import as msi
+
+        rows, _w, _m, errors = fill.build_rows(_summary(), SYNTH_POINTS, {})
+        self.assertEqual(errors, [])
+        seed_row = rows["synthesis"][0]
+        self.assertNotIn("density", seed_row)
+        self.assertNotIn("altitude", seed_row)
+
+        calls = me.build_argv(
+            "synthesis", [seed_row], "MUPLocalDb", False, None,
+            [pathlib.Path(".")], None, None)
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertNotIn("--density", argv)
+        self.assertNotIn("--altitude", argv)
+        parse_argv = argv if "--db" in argv else argv + ["--db", "MUPLocalDb"]
+        args = msi._build_parser().parse_args(parse_argv)
+        self.assertIsNone(args.density)
+        self.assertIsNone(args.altitude)
+        self.assertEqual(msi.DEFAULT_DENSITY, 1.225)
+        self.assertEqual(msi.DEFAULT_ALTITUDE, 0)
 
 
 class TestSynthesisWtTypeVersionOverride(unittest.TestCase):

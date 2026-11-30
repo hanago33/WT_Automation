@@ -173,6 +173,7 @@ WIZARD_BUILD_OVERRIDE_KEYS = (
     "synthesis_extreme_wind_type", "synthesis_extreme_wind_speed",
     "synthesis_extreme_wind_speed_100",
     # 2026-11-28 综合详细设置（P1 + P2 系数）
+    "synthesis_wake_mapping_computation",
     "synthesis_wake_large_park_computation",
     "synthesis_strong_wind_threshold",
     "synthesis_rews_rotor_segments",
@@ -1379,9 +1380,10 @@ DEFAULT_PROJECT_PARAMS = {
     # 把模板写死值替换为 project_params 值。若默认值与模板不一致，用户只改海拔没动极风时
     # 保存会把"预填默认值"静默替换进流程（如 35.0 变 50），造成非预期覆盖。
     "wind50": "35.0",
-    # 综合计算设置：海拔/空气密度依项目而定，人工确认（海拔预留 0，空气密度按需人工填）
+    # 综合计算设置：海拔/空气密度依项目而定，默认对齐 MUP dbo.Parameters
+    # （ReferenceAirDensity=1.225、ReferenceAirDensityAltitude=0）
     "elevation": "0",
-    "airDensity": "1.220",
+    "airDensity": "1.225",
     # 风机类型（环节4 新建风机类型）：人工定义
     "turbineType": "",
     # 空间计算域与绘图范围（若选择项目文件夹，将根据测风塔与机位坐标自动计算并填入，亦支持人工直接编辑）
@@ -6324,6 +6326,8 @@ class LauncherApp:
             ("synthesisExtremeWindSpeed", "synthesis_extreme_wind_speed"),
             ("synthesisExtremeWindSpeed100", "synthesis_extreme_wind_speed_100"),
             # 2026-11-28 综合详细设置（P1 + P2 系数）：留空不传 = 写者默认。
+            ("synthesisWakeMappingComputation",
+             "synthesis_wake_mapping_computation"),
             ("synthesisWakeLargePark", "synthesis_wake_large_park_computation"),
             ("synthesisStrongWindThreshold", "synthesis_strong_wind_threshold"),
             ("synthesisRewsRotorSegments", "synthesis_rews_rotor_segments"),
@@ -8393,11 +8397,21 @@ class LauncherApp:
                 widget = ttk.Combobox(row, textvariable=var, values=list(choices or []),
                                       width=25, font=("Microsoft YaHei UI", 9),
                                       state="readonly" if readonly else "normal")
+                widget.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
+            elif kind == "check":
+                normalized = "1" if value.lower() in ("1", "true", "yes", "on", "是") else ""
+                var.set(normalized)
+                widget = tk.Checkbutton(
+                    row, variable=var, onvalue="1", offvalue="",
+                    bg=theme["bg"], activebackground=theme["bg"],
+                    fg=theme["text"], activeforeground=theme["text"],
+                    selectcolor="#ffffff", cursor="hand2")
+                widget.pack(side=tk.LEFT, padx=(6, 8))
             else:
                 widget = tk.Entry(row, textvariable=var, width=27,
                                   font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
                                   highlightthickness=1, highlightbackground=theme["border"])
-            widget.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
+                widget.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
             tk.Label(row, text=hint, bg=theme["bg"], fg=theme["muted"],
                      font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
                      wraplength=wt_dpi.scale(560)).pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -8828,6 +8842,10 @@ class LauncherApp:
                  bg=theme["bg"], fg=theme["text"],
                  font=("Microsoft YaHei UI", 9, "bold")).pack(
                      fill=tk.X, pady=(8, 2))
+        _field(syn_tab, "synthesisWakeMappingComputation", "计算绘图尾流响应",
+               "check", "",
+               "Wake_MappingComputation；默认不勾选（留空 = 写者默认 0）；"
+               "仅在需要计算绘图尾流效应时勾选")
         _field(syn_tab, "synthesisWakeLargePark", "大风场尾流计算", "combo", "",
                "Wake_LargeParkComputation；=1 需先写场区参数 + 推力曲线 + 多边形文件"
                "（激活后缺任一项 MUP 会异常）",
@@ -12127,6 +12145,15 @@ class LauncherApp:
                     new_params[key] = value
                 else:
                     new_params.pop(key, None)
+            # 空气密度 / 海拔同步给综合工作簿使用（保留 airDensity/elevation 给发送流程；
+            # 详细设置显式修改 synthesisDensity/synthesisAltitude 时以详细设置为准）。
+            for src_key, dst_key in (("airDensity", "synthesisDensity"),
+                                     ("elevation", "synthesisAltitude")):
+                synced = str(new_params.get(src_key) or "").strip()
+                if synced:
+                    new_params[dst_key] = synced
+                else:
+                    new_params.pop(dst_key, None)
             self.project_params = new_params
             self._simple_save_state()
             # 同步落到 <项目>/project.params.json：让"读取项目文件夹 + 保存"成为一份

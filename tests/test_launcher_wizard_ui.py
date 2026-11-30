@@ -1884,8 +1884,9 @@ class WizardPanelHarness(unittest.TestCase):
         self._close_dialogs()
 
     def test_param_overrides_map_synthesis_detailed_settings(self):
-        """2026-11-28 综合详细设置：5 个新键逐项映射到 snake_case overrides。"""
+        """2026-11-28 综合详细设置：6 个键逐项映射到 snake_case overrides。"""
         overrides = WT_Launcher.LauncherApp._wizard_param_overrides({
+            "synthesisWakeMappingComputation": "1",
             "synthesisWakeLargePark": "1",
             "synthesisStrongWindThreshold": "12.5",
             "synthesisRewsRotorSegments": "12",
@@ -1893,6 +1894,7 @@ class WizardPanelHarness(unittest.TestCase):
             "synthesisIecTurbulenceCurtailmentCoeff": "0.15",
         })
         self.assertEqual(overrides, {
+            "synthesis_wake_mapping_computation": "1",
             "synthesis_wake_large_park_computation": "1",
             "synthesis_strong_wind_threshold": "12.5",
             "synthesis_rews_rotor_segments": "12",
@@ -1901,8 +1903,9 @@ class WizardPanelHarness(unittest.TestCase):
         })
 
     def test_build_override_whitelist_has_detailed_settings(self):
-        """_excel_chain_worker 的转发白名单必须包含 5 个新键，否则映射了也不生效。"""
-        for key in ("synthesis_wake_large_park_computation",
+        """_excel_chain_worker 的转发白名单必须包含综合详细设置键，否则映射了也不生效。"""
+        for key in ("synthesis_wake_mapping_computation",
+                    "synthesis_wake_large_park_computation",
                     "synthesis_strong_wind_threshold",
                     "synthesis_rews_rotor_segments",
                     "synthesis_large_park_z0",
@@ -1944,6 +1947,9 @@ class WizardPanelHarness(unittest.TestCase):
                     return found
             return None
 
+        wake_map = field_widget("计算绘图尾流响应")
+        self.assertIsInstance(wake_map, tk.Checkbutton)
+        wake_map.invoke()
         wake = field_widget("大风场尾流计算")
         self.assertIsInstance(wake, ttk.Combobox)
         wake.set("计算（1）")
@@ -1965,11 +1971,139 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertTrue(save)
         save[0].invoke()
         params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("synthesisWakeMappingComputation"), "1")
         self.assertEqual(params.get("synthesisWakeLargePark"), "1")
         self.assertEqual(params.get("synthesisStrongWindThreshold"), "12.5")
         self.assertEqual(params.get("synthesisRewsRotorSegments"), "12")
         self.assertEqual(params.get("synthesisLargeParkZ0"), "0.08")
         self.assertEqual(params.get("synthesisIecTurbulenceCurtailmentCoeff"), "0.15")
+        self._close_dialogs()
+
+    def test_wake_mapping_unchecked_by_default_and_not_saved(self):
+        """「计算绘图尾流响应」默认不勾选，保存时不写入覆盖键。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        self.assertTrue(advanced)
+        advanced[0].invoke()
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        self.assertTrue(save)
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertNotIn("synthesisWakeMappingComputation", params)
+        self._close_dialogs()
+
+    def test_simple_project_params_syncs_density_and_altitude_and_advanced_overrides(self):
+        """项目计算参数保存时同步 synthesisDensity/Altitude；详细设置优先级更高且留空删除。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app.project_mast_ids = ["M1"]
+        self.app._simple_save_state = MagicMock()
+        self.app._simple_set_status = MagicMock()
+        self.app._simple_edit_project_params()
+
+        dialogs = [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)]
+        self.assertTrue(dialogs)
+        dlg = dialogs[-1]
+
+        def find_entry_by_label(root_widget, label_text):
+            for child in root_widget.winfo_children():
+                if isinstance(child, tk.Label) and str(child.cget("text")) == label_text:
+                    grid_info = child.grid_info()
+                    row_idx = grid_info.get("row")
+                    col_idx = int(grid_info.get("column", 0)) + 1
+                    for sibling in root_widget.winfo_children():
+                        s_info = sibling.grid_info()
+                        if s_info.get("row") == row_idx and int(s_info.get("column", -1)) == col_idx:
+                            for kid in sibling.winfo_children():
+                                if isinstance(kid, tk.Entry):
+                                    return kid
+                found = find_entry_by_label(child, label_text)
+                if found is not None:
+                    return found
+            return None
+
+        density_entry = find_entry_by_label(dlg, "空气密度")
+        elev_entry = find_entry_by_label(dlg, "海拔高度")
+        self.assertIsNotNone(density_entry)
+        self.assertIsNotNone(elev_entry)
+        density_entry.delete(0, tk.END)
+        density_entry.insert(0, "1.18")
+        elev_entry.delete(0, tk.END)
+        elev_entry.insert(0, "350")
+
+        save_btn = [w for w in self._dialog_widgets(tk.Button)
+                    if "保存" in str(w.cget("text"))]
+        self.assertTrue(save_btn)
+        save_btn[0].invoke()
+
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("airDensity"), "1.18")
+        self.assertEqual(params.get("elevation"), "350")
+        self.assertEqual(params.get("synthesisDensity"), "1.18")
+        self.assertEqual(params.get("synthesisAltitude"), "350")
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_param_overrides(params).get("synthesis_density"),
+            "1.18")
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_param_overrides(params).get("synthesis_altitude"),
+            "350")
+
+        # 详细设置留空 → 删掉 synthesisDensity/synthesisAltitude，但保留 airDensity/elevation
+        self.app.project_params = dict(params)
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(tmp))
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        advanced[0].invoke()
+
+        def adv_entry(label_text):
+            def walk(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Frame):
+                        kids = child.winfo_children()
+                        if (len(kids) >= 2 and isinstance(kids[0], tk.Label)
+                                and str(kids[0].cget("text")) == label_text):
+                            return kids[1]
+                    found = walk(child)
+                    if found is not None:
+                        return found
+                return None
+            for d in [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)]:
+                found = walk(d)
+                if found is not None:
+                    return found
+            return None
+
+        syn_d = adv_entry("参考空气密度")
+        syn_a = adv_entry("参考密度海拔")
+        self.assertEqual(syn_d.get(), "1.18")
+        self.assertEqual(syn_a.get(), "350")
+        syn_d.delete(0, tk.END)
+        syn_a.delete(0, tk.END)
+        save_adv = [button for button in self._preview_buttons()
+                    if "保存详细设置" in str(button.cget("text"))]
+        save_adv[0].invoke()
+
+        params_after = wp.load_project_params_from_work_dir(tmp)
+        self.assertNotIn("synthesisDensity", params_after)
+        self.assertNotIn("synthesisAltitude", params_after)
+        self.assertEqual(params_after.get("airDensity"), "1.18")
+        self.assertEqual(params_after.get("elevation"), "350")
         self._close_dialogs()
 
     def test_advanced_detailed_settings_invalid_is_rejected(self):

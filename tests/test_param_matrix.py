@@ -558,7 +558,8 @@ class ProjectParamsSyncTests(unittest.TestCase):
         import WT_Launcher
 
         self.assertEqual(str(WT_Launcher.DEFAULT_PROJECT_PARAMS.get("wind50", "")), "35.0")
-        self.assertEqual(str(WT_Launcher.DEFAULT_PROJECT_PARAMS.get("airDensity", "")), "1.220")
+        self.assertEqual(str(WT_Launcher.DEFAULT_PROJECT_PARAMS.get("airDensity", "")), "1.225")
+        self.assertEqual(str(WT_Launcher.DEFAULT_PROJECT_PARAMS.get("elevation", "")), "0")
 
     def test_flow_template_values_unchanged(self):
         flow_path = os.path.join(
