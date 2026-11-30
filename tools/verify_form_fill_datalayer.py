@@ -189,8 +189,14 @@ def cfd_placeholder_checks(cfd_plan: dict, directions: list, count_fn) -> list[t
     return checks
 
 
-def build_copy_db(copy_db: str, bak_dir: Path, replace: bool = False) -> tuple[bool, str]:
-    """COPY_ONLY 备份生产 → RESTORE 成白名单副本库；用完删 .bak，物理文件落在 bak_dir。"""
+def build_copy_db(copy_db: str, bak_dir: Path, replace: bool = False,
+                  cancel_check=None) -> tuple[bool, str]:
+    """COPY_ONLY 备份生产 → RESTORE 成白名单副本库；用完删 .bak，物理文件落在 bak_dir。
+
+    cancel_check（P0-3，可选）：BACKUP 成功后、RESTORE 发出前查一次；命中则删除
+    本次 .bak 并返回 ``(False, "已取消：…")``，不创建副本库。RESTORE 一旦发出就是
+    单条同步语句，无法中途打断，只能等它跑完再按真实结果返回。缺省 None 行为不变。
+    """
     # RESTORE 带 REPLACE，会整库覆盖同名库；*_verify 名字在多个会话间是共享的，
     # 所以默认拒绝动任何已存在的库，要覆盖必须显式 --replace-copy。
     exists = mw._query_rows(
@@ -209,6 +215,18 @@ def build_copy_db(copy_db: str, bak_dir: Path, replace: bool = False) -> tuple[b
         "BACKUP DATABASE [%s] TO DISK = N'%s' WITH COPY_ONLY, INIT;" % (PROD_DB, bak))
     if not ok:
         return False, "COPY_ONLY 备份失败: %s" % (err or out)
+    if cancel_check is not None:
+        try:
+            cancelled = bool(cancel_check())
+        except Exception:  # noqa: BLE001 —— 取消探针故障按未取消处理（不丢已完成的备份）
+            cancelled = False
+        if cancelled:
+            try:
+                if bak.exists():
+                    bak.unlink()  # 还没 RESTORE：本次备份不再需要
+            except OSError:
+                pass
+            return False, "已取消：用户停止建库（未执行 RESTORE，副本库未创建）"
     moves = ", ".join(
         "MOVE N'%s' TO N'%s'" % (name[0],
                                  bak_dir / ("%s.%s" % (copy_db,
