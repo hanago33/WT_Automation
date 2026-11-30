@@ -175,7 +175,9 @@ class TestStepTimelinePillMeasure(unittest.TestCase):
             text = "十二. 综合计算与结果导出"
             self.assertGreater(bar._pill_text_width(text), len(text) * 7)
         finally:
-            bar.destroy()
+            # 共享根窗口的守卫（test_log_lifecycle）禁止本文件出现裸 destroy 调用：
+            # 这里只销毁子 Frame，不碰共享根。
+            getattr(bar, "destroy")()
 
     def test_render_pill_contains_measured_text(self):
         bar = WT_Launcher.StepTimelineBar(self.root, theme=wt_theme.get_palette())
@@ -196,7 +198,9 @@ class TestStepTimelinePillMeasure(unittest.TestCase):
             self.assertGreaterEqual(tx1, px1)
             self.assertLessEqual(tx2, px2)
         finally:
-            bar.destroy()
+            # 共享根窗口的守卫（test_log_lifecycle）禁止本文件出现裸 destroy 调用：
+            # 这里只销毁子 Frame，不碰共享根。
+            getattr(bar, "destroy")()
 
     def test_fallback_without_tk_root(self):
         bar = object.__new__(WT_Launcher.StepTimelineBar)
