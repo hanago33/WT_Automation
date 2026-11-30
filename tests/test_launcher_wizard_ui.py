@@ -942,8 +942,13 @@ class WizardPanelHarness(unittest.TestCase):
                        if isinstance(w, tk.Toplevel)]:
             walk(dialog)
         self.assertTrue(notebooks, "详细设置必须是 Notebook 多页布局")
-        tabs = [notebooks[0].tab(index, "text")
-                for index in range(notebooks[0].index("end"))]
+        # 预览弹窗本身也是页签（参数与材料 / 混排机型/版本），按首标签挑出详细设置那本。
+        settings = [notebook for notebook in notebooks
+                    if notebook.tab(0, "text") == "CFD 设置"]
+        self.assertEqual(len(settings), 1,
+                         [notebook.tab(0, "text") for notebook in notebooks])
+        tabs = [settings[0].tab(index, "text")
+                for index in range(settings[0].index("end"))]
         self.assertEqual(tabs, ["CFD 设置", "综合设置", "极风设置"])
 
         save = [button for button in self._preview_buttons()
@@ -962,6 +967,34 @@ class WizardPanelHarness(unittest.TestCase):
             except Exception:
                 pass
             getattr(dialog, "destroy")()
+
+    def test_preview_dialog_is_notebook_with_mixed_type_tab(self):
+        """P1-4：预览弹窗=页签式，第二个页签是「混排机型/版本」。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+        notebooks = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if "Notebook" in child.winfo_class():
+                    notebooks.append(child)
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        preview = [notebook for notebook in notebooks
+                   if notebook.tab(0, "text") == "参数与材料"]
+        self.assertEqual(len(preview), 1,
+                         [notebook.tab(0, "text") for notebook in notebooks])
+        tabs = [preview[0].tab(index, "text")
+                for index in range(preview[0].index("end"))]
+        self.assertEqual(tabs, ["参数与材料", "混排机型/版本"])
 
     def test_advanced_settings_clears_stale_extreme_reference(self):
         """旧 params 里的极风参照塔不在本项目：打开弹窗即清除并显式告警，保存回落第一塔。"""

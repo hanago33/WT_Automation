@@ -43,6 +43,7 @@ import wt_task_queue_window
 import wt_queue_selfcheck
 import wt_project_workdir_parser
 import wt_wizard_defaults as wwd
+import wt_mixed_type_ui as wtm
 import mup_environment_plan as mep
 import mup_input_contract
 import mup_terrain_import as terrain_io
@@ -72,6 +73,9 @@ LOG_VIEW_MAX_LINES = 2000
 # 单次输出队列轮询最多消费的事件数：日志洪峰时先批量上屏，剩余留给下一 tick，
 # 避免一次 after 回调里无限 while True 卡住事件循环（P0-4）。
 LOG_POLL_MAX_ITEMS = 200
+# 步骤列表搜索/“仅看已选”连续变化时的合并窗口（毫秒）：每次按键都全量重建列表
+# 会在长链路上造成明显输入迟滞（P1-2），去抖后只在停顿后渲染一次。
+FLOW_STEP_FILTER_DEBOUNCE_MS = 150
 # 向导材料卡/摘要共用一次项目目录解析的哨兵：区别于“解析失败返回 None”。
 _WIZARD_SUMMARY_UNSET = object()
 TEMPLATE_ROOT_DIR = os.path.join(BASE_DIR, "image_templates")
@@ -174,6 +178,8 @@ WIZARD_BUILD_OVERRIDE_KEYS = (
     "synthesis_rews_rotor_segments",
     "synthesis_large_park_z0",
     "synthesis_iec_turbulence_curtailment_coeff",
+    # 逐元素机型/版本混排（P1-4）：值是 {元素: 值}，不是字符串。
+    "element_types", "element_versions",
 )
 
 # 综合门 LocalDB 只读探测的统一入口（P1-10）：可执行文件/实例/库名/认证全部走 mup_sql，
@@ -2719,7 +2725,7 @@ class ServerMonitorWindow:
         pal = wt_theme.get_palette()
         self.window.configure(bg=pal["bg"])
         self.window.geometry("880x680")
-        self.window.minsize(760, 520)
+        self.window.minsize(wt_dpi.scale(760), wt_dpi.scale(520))
         self.window.protocol("WM_DELETE_WINDOW", self._on_close)
 
         # ── 顶部控制栏 ──
@@ -3238,6 +3244,35 @@ class ServerMonitorWindow:
 # 的余数累积，修复 |delta|<120 被 int(delta/120) 截断为 0 的零响应问题）
 # 见 wt_wheel_router.py 模块文档。
 _WHEEL_ROUTER = wt_wheel_router.ROUTER
+
+
+def make_scrollregion_scheduler(canvas):
+    """P1-1：把 Canvas 内容滚域更新合并到每次事件队列排空（after_idle）。
+
+    <Configure> 在缩放/布局风暴中每帧触发多次，而 bbox("all") 是整棵内容
+    子树的遍历；after_idle 语义（Tk doc/after.n）是「事件队列排空、无事件可
+    处理时执行一次」，因此风暴期间 N 次触发只会产生 1 次 bbox 重算。
+    返回的 schedule 可直接作为 <Configure> 回调绑定。
+    """
+    state = {"scheduled": False}
+
+    def _apply():
+        state["scheduled"] = False
+        try:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def schedule(_event=None):
+        if state["scheduled"]:
+            return
+        state["scheduled"] = True
+        try:
+            canvas.after_idle(_apply)
+        except Exception:
+            _apply()
+
+    return schedule
 
 
 class StepTimelineBar(tk.Frame):
@@ -3904,6 +3939,12 @@ class LauncherApp:
         self.step_selection_count_var = tk.StringVar(value="已选 0/0 步")
         self.step_filter_var = tk.StringVar(value="")
         self.step_only_selected_var = tk.BooleanVar(value=False)
+        # P1-2：步骤行 Checkbutton 控件池（step_id -> 实例）与当前可见顺序；
+        # 过滤条件变化只做 pack/pack_forget，不再整表 destroy 重建。
+        self._flow_step_widgets = {}
+        self._flow_step_visible_ids = []
+        self._flow_step_empty_label = None
+        self._flow_step_render_after_id = None
         self.flow_packages = []
         self.selected_flow_package_var = tk.StringVar(value="")
         self.step_scroll_hint_var = tk.StringVar(value="步骤列表位置：顶部")
@@ -4072,17 +4113,21 @@ class LauncherApp:
 
         self._configure_styles()
         self._build_ui()
-        self._refresh_api_entry_mode()
-        self._refresh_model_history_options(select_current=True)
+        # 这两个概览只写 StringVar（控件在专家模式里，变量已在 __init__ 建好），
+        # 因此首屏不是专家模式时也可以在启动阶段先算好（P1-1）。
         self._refresh_config_summary()
         self._refresh_template_library_summary()
+        # 历史日志先入缓冲：专家模式面板尚未构建时 _append_log_batch 只进
+        # _log_all_lines，首次构建专家模式时再 _render_log_view 一次上屏。
         self._load_recent_log()
         self.current_run_report = None
         self.run_report_step_items = []
-        self._refresh_run_report_view()
         self._refresh_flow_steps()
         # 启动即校验环节绑定（A1）：绑错文件/流程包/占位符不匹配 → 日志报错并阻止运行。
         self._chain_validate(log=True)
+        # 专家模式专属刷新（日志上屏/运行报告/步骤列表/模型配置）：首屏不是
+        # 专家模式时此项为空操作，推迟到第一次切到专家模式时执行（P1-1）。
+        self._refresh_advanced_startup_views()
         if self.ui_mode_var.get() == "wizard":
             # 进主循环后再刷新，避免启动时同步解析项目/查库拖慢首屏
             self.root.after(150, self._wizard_refresh)
@@ -4172,22 +4217,47 @@ class LauncherApp:
         self.content_box.grid_rowconfigure(0, weight=1)
         self.content_box.grid_columnconfigure(0, weight=1)
 
+        # ── 三个模式内容容器：先建立空 Frame，面板在首次显示时惰性构建（P1-1） ──
+        self._built_ui_modes = set()
+
         # ── 全链构建（默认）内容区：面向现场人员的三步向导 ──
         self.wizard_frame = tk.Frame(self.content_box, bg=self.theme["bg"])
         self.wizard_frame.grid(row=0, column=0, sticky="nsew")
-        self._build_wizard_panel(self.wizard_frame)
 
         # ── Simple/分步执行内容区 ──
         self.simple_frame = tk.Frame(self.content_box, bg=self.theme["bg"])
         self.simple_frame.grid(row=0, column=0, sticky="nsew")
-        self._build_simple_panel(self.simple_frame)
 
         # ── Advanced 模式内容区（原界面） ──
         self.advanced_frame = tk.Frame(self.content_box, bg=self.theme["bg"])
         self.advanced_frame.grid(row=0, column=0, sticky="nsew")
 
+        # 初始模式显示与隐藏设置（使用 grid_remove 保留几何计算与底层资源，不占主窗 resize 计算）。
+        # _show_ui_mode 只构建当前模式的面板；其余模式首次切过去时再构建。
+        self._show_ui_mode(self.ui_mode_var.get())
+
+    def _ensure_ui_mode_built(self, mode):
+        """P1-1：按需构建顶层模式面板（每个模式只构建一次）。"""
+        built = getattr(self, "_built_ui_modes", None)
+        if built is None:
+            built = set()
+            self._built_ui_modes = built
+        if mode in built:
+            return
+        if mode == "wizard":
+            self._build_wizard_panel(self.wizard_frame)
+        elif mode == "simple":
+            self._build_simple_panel(self.simple_frame)
+        elif mode == "advanced":
+            self._build_advanced_panel(self.advanced_frame)
+        else:
+            return
+        built.add(mode)
+
+    def _build_advanced_panel(self, parent):
+        """专家模式左（流程/模型配置）+ 右（日志/报告）分栏。"""
         self.main_paned = tk.PanedWindow(
-            self.advanced_frame,
+            parent,
             orient=tk.HORIZONTAL,
             sashwidth=4,
             sashrelief=tk.FLAT,
@@ -4226,8 +4296,26 @@ class LauncherApp:
         self._build_left_panel(left_frame)
         self._build_right_panel(right_frame)
 
-        # 初始模式显示与隐藏设置（使用 grid_remove 保留几何计算与底层资源，不占主窗 resize 计算）
-        self._show_ui_mode(self.ui_mode_var.get())
+    def _refresh_advanced_startup_views(self):
+        """专家模式面板专属的启动刷新；面板未构建时跳过，首次构建后再补一次。
+
+        P1-1：启动只构建首屏模式面板，专家模式里的模型配置下拉、日志上屏、
+        运行报告树与步骤列表改由此处统一补齐。
+        """
+        if "advanced" not in getattr(self, "_built_ui_modes", set()):
+            return
+        if getattr(self, "_advanced_startup_views_done", False):
+            return
+        self._advanced_startup_views_done = True
+        self._refresh_api_entry_mode()
+        self._refresh_model_history_options(select_current=True)
+        self._refresh_config_summary()
+        self._refresh_template_library_summary()
+        self._render_log_view()
+        self._refresh_run_report_view()
+        self._render_flow_step_list()
+        self._render_flow_package_list()
+        self._update_step_selection_count()
 
     # ── 模式切换 ──────────────────────────────────────────────────────────────
 
@@ -4261,6 +4349,8 @@ class LauncherApp:
             if frame is None:
                 continue
             if key == mode:
+                # P1-1：面板在第一次显示时才构建（三个容器均已建立）。
+                self._ensure_ui_mode_built(key)
                 frame.grid()
             else:
                 frame.grid_remove()
@@ -4279,6 +4369,8 @@ class LauncherApp:
 
         try:
             self._show_ui_mode(mode)
+            if mode == "advanced":
+                self._refresh_advanced_startup_views()
             if mode == "wizard":
                 try:
                     self._wizard_refresh()
@@ -4898,24 +4990,8 @@ class LauncherApp:
                 canvas._last_width = new_w
                 canvas.itemconfigure("inner", width=new_w)
 
-        _scrollregion_scheduled = [False]
-
-        def _schedule_scrollregion_update():
-            # resize 期间 <Configure> 每帧多次触发，bbox("all") 是全量子树遍历；
-            # after_idle 语义（Tk doc/after.n）：回调在事件队列排空、
-            # 无事件可处理时执行一次。Configure 风暴期间不执行，风暴
-            # 结束才跑一次 —— 效果即合帧：风暴 N 次触发只做 1 次
-            # bbox("all") 全量重算（每帧调用会造成 resize 迟滞）
-            if _scrollregion_scheduled[0]:
-                return
-            _scrollregion_scheduled[0] = True
-            def _apply():
-                _scrollregion_scheduled[0] = False
-                try:
-                    canvas.configure(scrollregion=canvas.bbox("all"))
-                except Exception:
-                    pass
-            canvas.after_idle(_apply)
+        # P1-1：与向导/预览/步骤列表共用同一合帧调度器（见 make_scrollregion_scheduler）。
+        _schedule_scrollregion_update = make_scrollregion_scheduler(canvas)
 
         def _on_scrollable_configure(event):
             _schedule_scrollregion_update()
@@ -5382,11 +5458,8 @@ class LauncherApp:
         inner = tk.Frame(canvas, bg=theme["bg"], padx=18, pady=14)
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw", tags="wizard_inner")
 
-        def _on_inner_configure(_event):
-            try:
-                canvas.configure(scrollregion=canvas.bbox("all"))
-            except Exception:
-                pass
+        def _on_inner_configure(_event=None):
+            return None
 
         def _on_canvas_configure(event):
             try:
@@ -6208,6 +6281,13 @@ class LauncherApp:
                            if str(item or "").strip()]
                 if cleaned:
                     overrides[override_key] = cleaned
+        # 逐元素机型/版本混排（P1-4）：{元素: 机型/版本}，不在上面按字符串映射；
+        # 元素范围/覆盖完整性由工作簿生成器按项目点位展开并 fail-closed。
+        for source_key, override_key in (("elementTypes", "element_types"),
+                                         ("elementVersions", "element_versions")):
+            value = wwd.mixed_mapping(params.get(source_key))
+            if value:
+                overrides[override_key] = value
         return overrides
 
     def _reset_project_selection(self):
@@ -6445,7 +6525,7 @@ class LauncherApp:
         dialog.transient(self.root)
         try:
             dialog.geometry("1000x760")
-            dialog.minsize(820, 560)
+            dialog.minsize(wt_dpi.scale(820), wt_dpi.scale(560))
         except Exception:  # noqa: BLE001
             pass
         dialog.configure(bg=theme["bg"])
@@ -6456,24 +6536,34 @@ class LauncherApp:
                  font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w")
         tk.Label(header, text=work_dir, bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8), anchor="w",
-                 wraplength=940, justify="left").pack(anchor="w", pady=(2, 0))
+                 wraplength=wt_dpi.scale(940), justify="left").pack(anchor="w", pady=(2, 0))
         tk.Label(
             header,
             text="上半部分是只读预览；最下方“可修改参数”保存后会写入 "
                  "<项目文件夹>/project.params.json，并用于本次及以后的全链构建。",
             bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
-            anchor="w", justify="left", wraplength=940,
+            anchor="w", justify="left", wraplength=wt_dpi.scale(940),
         ).pack(anchor="w", pady=(4, 0))
 
-        body = tk.Frame(dialog, bg=theme["bg"])
-        body.pack(fill=tk.BOTH, expand=True, padx=10)
+        # 两个页签：①参数与材料（原整页预览 + 可修改参数）；②混排机型/版本
+        # （P1-4 逐元素机型表格）。页签二只负责编辑/校验，保存仍走同一个
+        # _save_and_close，避免两套落盘逻辑。
+        notebook = ttk.Notebook(dialog)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
+        tab_params = tk.Frame(notebook, bg=theme["bg"])
+        tab_mixed = tk.Frame(notebook, bg=theme["bg"])
+        notebook.add(tab_params, text="参数与材料")
+        notebook.add(tab_mixed, text="混排机型/版本")
+
+        body = tk.Frame(tab_params, bg=theme["bg"])
+        body.pack(fill=tk.BOTH, expand=True)
         canvas = tk.Canvas(body, bg=theme["bg"], highlightthickness=0)
         vbar = tk.Scrollbar(body, orient=tk.VERTICAL, command=canvas.yview)
         canvas.configure(yscrollcommand=vbar.set)
         inner = tk.Frame(canvas, bg=theme["bg"], padx=8, pady=4)
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
         inner.bind("<Configure>",
-                   lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+                   make_scrollregion_scheduler(canvas))
         canvas.bind("<Configure>",
                     lambda e: canvas.itemconfigure(window_id, width=max(1, e.width)))
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -6493,7 +6583,7 @@ class LauncherApp:
             if subtitle:
                 tk.Label(box, text=subtitle, bg=theme["bg"], fg=theme["muted"],
                          font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
-                         wraplength=900).pack(fill=tk.X, pady=(0, 5))
+                         wraplength=wt_dpi.scale(900)).pack(fill=tk.X, pady=(0, 5))
             return box
 
         def _kv(parent, key, value):
@@ -6503,7 +6593,7 @@ class LauncherApp:
                      fg=theme["muted"], font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT)
             tk.Label(row, text=str(value if value not in (None, "") else "—"), anchor="w",
                      bg=theme["bg"], fg=theme["text"], font=("Microsoft YaHei UI", 8),
-                     justify="left", wraplength=760).pack(side=tk.LEFT, fill=tk.X, expand=True)
+                     justify="left", wraplength=wt_dpi.scale(760)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # ── ① 输入 ──
         inputs = _section(
@@ -7554,8 +7644,20 @@ class LauncherApp:
         # 「清除选择」整组删除，回到 .wtg 解析。版本列表按曲线侧事实标注可用性
         # （只有版本行、没有曲线行的伪版本在 MUP 里选不出曲线，不允许选用）。
         library_db = str(self.wizard_db_var.get() or "").strip()
-        library_state = {"entries": [], "entry": None, "version": None,
-                         "scanning": False, "db": ""}
+        # 机型库扫描/选择会改变混排页签的校验来源（是否所选机型在库内、版本
+        # 是否属于机型/有曲线）；回填后统一刷新。编辑器创建前为 None。
+        mixed_refresh_hook = {"fn": None}
+
+        def _mixed_refresh():
+            if mixed_refresh_hook["fn"]:
+                try:
+                    mixed_refresh_hook["fn"]()
+                except Exception:  # noqa: BLE001 —— 刷新失败不阻断库选择/扫描
+                    pass
+
+        library_state = {"entries": [], "all_entries": [], "entry": None,
+                         "version": None, "scanning": False, "db": "",
+                         "scanned": False, "error": ""}
         saved_library = (
             {key: str(params.get(key) or "").strip()
              for key in wwd.TURBINE_LIBRARY_KEYS}
@@ -7637,18 +7739,26 @@ class LauncherApp:
                     version_list.delete(0, tk.END)
                     if not result.ok:
                         library_state["entries"] = []
+                        library_state["all_entries"] = []
+                        library_state["scanned"] = False
+                        library_state["error"] = str(result.message or "")
                         library_source_var.set("库 {}：扫描失败（{}）；{}".format(
                             db_name, result.message, "可手输机型名或改用 .wtg"))
-                        return
-                    library_state["db"] = str(
-                        result.data.get("db") or db_name).strip()
-                    library_state["entries"] = mtl.search(
-                        result.data.get("entries") or [], query)
-                    for entry in library_state["entries"]:
-                        type_list.insert(tk.END, entry.label())
-                    library_source_var.set("库 {}：{} 个机型{}；选中机型后再选版本".format(
-                        db_name, len(library_state["entries"]),
-                        "（已按「{}」过滤）".format(query) if query else ""))
+                    else:
+                        library_state["db"] = str(
+                            result.data.get("db") or db_name).strip()
+                        # 完整清单留给混排页签做校验；列表只显示过滤后的结果。
+                        all_entries = list(result.data.get("entries") or [])
+                        library_state["all_entries"] = all_entries
+                        library_state["scanned"] = True
+                        library_state["error"] = ""
+                        library_state["entries"] = mtl.search(all_entries, query)
+                        for entry in library_state["entries"]:
+                            type_list.insert(tk.END, entry.label())
+                        library_source_var.set("库 {}：{} 个机型{}；选中机型后再选版本".format(
+                            db_name, len(library_state["entries"]),
+                            "（已按「{}」过滤）".format(query) if query else ""))
+                    _mixed_refresh()
                 try:
                     self.root.after(0, _apply)
                 except Exception:  # noqa: BLE001 —— 窗口已关就放弃回填
@@ -7676,6 +7786,7 @@ class LauncherApp:
                 version_list.insert(tk.END, label)
             library_source_var.set("库内机型 {}：{} 个版本（{} 个可用）".format(
                 entry.name, len(entry.versions), len(entry.usable_versions())))
+            _mixed_refresh()
 
         def _library_pick_version(_event=None):
             picked = version_list.curselection()
@@ -7698,6 +7809,7 @@ class LauncherApp:
             library_apply_status_var.set(
                 "已选用库内机型/版本：工作簿写 existing-type/existing-version，"
                 "只校验存在、不写库；项目里的 .wtg 本次不导入")
+            _mixed_refresh()
 
         def _library_clear():
             self._wizard_library_selection = None
@@ -7713,6 +7825,7 @@ class LauncherApp:
             library_source_var.set("已清除库内选择：回到 .wtg 解析（{}）".format(
                 live_db or "第 2 步先选目标库"))
             library_apply_status_var.set("")
+            _mixed_refresh()
 
         library_apply_status_var = tk.StringVar(
             value=("已保存库内选择：" + wwd.library_selection_label(saved_library)
@@ -7732,6 +7845,43 @@ class LauncherApp:
         library_query.bind("<Return>", _library_search)
         if library_db:
             _library_scan()
+
+        # ── 混排机型/版本页签（P1-4）──
+        # 元素清单/项目机型索引都来自同一次项目解析（summary），与工作簿生成器
+        # 的 turbine 行同源；未显式设置的元素显示「继承全局」，保存时不展开。
+        def _mixed_library_index():
+            if not library_state.get("scanned"):
+                return None
+            return wtm.library_index(library_state.get("all_entries") or [])
+
+        mixed_elements = [
+            str(item.get("name") or "").strip()
+            for item in (summary.get("turbines") or [])
+            if isinstance(item, dict) and str(item.get("name") or "").strip()]
+
+        mixed_editor = wtm.MixedTypeSelector(
+            tab_mixed,
+            elements=mixed_elements,
+            params=dict(getattr(self, "project_params", {}) or {}),
+            project_index=wwd.project_type_versions(summary),
+            theme=theme,
+            global_type_getter=lambda: str(entries["turbineType"].get() or ""),
+            global_version_getter=lambda: str(
+                (getattr(self, "project_params", {}) or {}).get(
+                    "synthesisWtTypeVersion") or ""),
+            # 库内直接选用与 .wtg 解析互斥；以本弹窗当前的选择为准（清除后
+            # 立即回到 .wtg 校验，不必等保存）。
+            library_mode_getter=lambda: bool(
+                getattr(self, "_wizard_library_selection", None)),
+            library_index_getter=_mixed_library_index,
+        )
+        mixed_editor.pack(fill=tk.BOTH, expand=True)
+        mixed_refresh_hook["fn"] = mixed_editor.refresh
+        for key in ("turbineType", "cpVersion"):
+            entries[key].trace_add(
+                "write", lambda *_args: mixed_editor.schedule_refresh())
+        if str(mixed_editor.mode_var.get()) == wwd.MIXED_TYPE_MODE_MIXED:
+            notebook.select(tab_mixed)
 
         # 详细设置入口：CFD 风向/稳定度/建模区域、综合标准版式与 Wohler、极风参照对象。
         # 独立弹窗（Notebook 三页）而不是继续往本页堆字段：预览页已有四段材料摘要，
@@ -7835,6 +7985,34 @@ class LauncherApp:
                     initial_values, baseline_values))
             if selection:
                 current.update(selection)
+            # 逐元素机型/版本混排（P1-4）：统一机型 = 清掉三键（回到全场同一机型）；
+            # 混排 = 只写模式键 + 非空显式映射（未显式设置的元素由工作簿生成器
+            # 按全局机型补齐）。冲突只警告、不拦保存（草稿可先存），起链前由
+            # _wizard_start 用同一份 mixed_type_gate_issues 硬拦。
+            mixed_values = mixed_editor.result() if mixed_editor is not None else None
+            for key in (wwd.MIXED_TYPE_MODE_KEY, wwd.MIXED_TYPE_PARAM_TYPES,
+                        wwd.MIXED_TYPE_PARAM_VERSIONS):
+                current.pop(key, None)
+            if mixed_values:
+                current.update(mixed_values)
+                mixed_editor.refresh()
+                plan = mixed_editor.current_plan() or {}
+                if plan.get("problems"):
+                    details = [
+                        "{}（{}）".format(row["status"], row["element"])
+                        for row in (plan.get("rows") or []) if row.get("problem")
+                    ][:6]
+                    if plan.get("stale"):
+                        details.append("旧项目遗留元素键 {} 个".format(
+                            len(plan["stale"])))
+                    if not self._datalayer_dlg(
+                            "askyesno", "项目参数预览",
+                            "逐元素机型/版本还有 {} 个未覆盖/冲突：\n{}\n\n"
+                            "可以先保存草稿，但「开始全链构建」会拦下，直到全部就绪。"
+                            "仍要保存吗？".format(
+                                plan["problems"],
+                                "\n".join("· " + item for item in details))):
+                        return
             for key, label in (("cfdThreads", "CFD 计算核数"),
                                ("synthesisParallelCore", "综合并行核数")):
                 value = str(current.get(key) or "").strip()
@@ -8096,7 +8274,7 @@ class LauncherApp:
         dialog.transient(self.root)
         try:
             dialog.geometry("1000x660")
-            dialog.minsize(860, 560)
+            dialog.minsize(wt_dpi.scale(860), wt_dpi.scale(560))
         except Exception:  # noqa: BLE001
             pass
 
@@ -8128,7 +8306,7 @@ class LauncherApp:
             widget.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
             tk.Label(row, text=hint, bg=theme["bg"], fg=theme["muted"],
                      font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
-                     wraplength=560).pack(side=tk.LEFT, fill=tk.X, expand=True)
+                     wraplength=wt_dpi.scale(560)).pack(side=tk.LEFT, fill=tk.X, expand=True)
             entries[key] = var
 
         # ── 数值枚举 → 带中文标签的下拉 ──
@@ -9413,6 +9591,24 @@ class LauncherApp:
         if not work_dir or not os.path.isdir(work_dir):
             self._datalayer_dlg("showinfo", label, "请先在第 1 步选择项目文件夹。")
             return
+        # 逐元素机型/版本混排（P1-4）：离线门禁放在任何库探测/建库之前——未覆盖
+        # 或版本不属于机型时连目标副本库都不创建，避免「先建库再失败」的副作用。
+        params = getattr(self, "project_params", {}) or {}
+        if wwd.mixed_type_params(params)[0] == wwd.MIXED_TYPE_MODE_MIXED:
+            summary = self._wizard_project_summary_or_none(work_dir)
+            if summary is None:
+                issues = ["项目文件夹无法解析，无法核对逐元素机型/版本。"]
+            else:
+                issues = wwd.mixed_type_gate_issues(params, summary)
+            if issues:
+                self._datalayer_dlg(
+                    "showinfo", label,
+                    "逐元素机型/版本还没配好，先不建库、也不写任何东西：\n\n"
+                    + "\n".join("· " + item for item in issues)
+                    + "\n\n可在第 1 步「项目参数预览 → 混排机型/版本」页签补齐后再开始。")
+                self._wizard_set_status(
+                    "已拦截：逐元素机型/版本未覆盖或冲突。", "danger")
+                return
         db = str(self.wizard_db_var.get() or "").strip()
         if not db:
             self._datalayer_dlg("showinfo", label, "请在第 2 步填写目标库名。")
@@ -16565,8 +16761,14 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             }
             # 项目参数预览的可修改值：未保存的键不传，交给生成器/写者的默认口径。
             for key in WIZARD_BUILD_OVERRIDE_KEYS:
-                if str(params.get(key) or "").strip():
-                    overrides[key] = params.get(key)
+                value = params.get(key)
+                # 逐元素机型/版本是 dict；bool 判空，不能靠 str({}) 非空混过去。
+                if isinstance(value, dict):
+                    if value:
+                        overrides[key] = dict(value)
+                    continue
+                if str(value or "").strip():
+                    overrides[key] = value
             # 有序挂载计划 / 资料库选择 / 本地分幅清单：**原样转发**（列表不清空、不字符串化）。
             # terrain_layers/roughness_layers 是预览② 的唯一真相：漏转发时 fill 会退化到
             # 「内置源」分支（本地 tif 与库内分幅都丢），内网 2026-11-25 粗糙度第 4 步
@@ -19610,7 +19812,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             width=16,
         )
         step_filter_entry.pack(side=tk.LEFT, padx=(4, 4))
-        self.step_filter_var.trace_add("write", lambda *_: self._render_flow_step_list())
+        self.step_filter_var.trace_add("write", lambda *_: self._schedule_flow_step_render())
         tk.Button(
             step_filter_bar,
             text="✕",
@@ -19627,7 +19829,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             step_filter_bar,
             text="仅看已选",
             variable=self.step_only_selected_var,
-            command=self._render_flow_step_list,
+            command=self._schedule_flow_step_render,
             bg=self.theme["card"],
             activebackground=self.theme["card"],
             font=("Microsoft YaHei UI", 8),
@@ -19663,23 +19865,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self.steps_inner = tk.Frame(self.steps_canvas, bg="#fbfdff")
         self.steps_canvas_window = self.steps_canvas.create_window((0, 0), window=self.steps_inner, anchor="nw")
 
-        _steps_sr_scheduled = [False]
-
-        def on_steps_inner_configure(_event=None):
-            # after_idle 语义（Tk doc/after.n）：回调在事件队列排空、
-            # 无事件可处理时执行一次。Configure 风暴期间不执行，风暴
-            # 结束才跑一次 —— 效果即合帧：风暴 N 次触发只做 1 次
-            # bbox("all") 全量重算（每帧调用会造成 resize 迟滞）
-            if _steps_sr_scheduled[0]:
-                return
-            _steps_sr_scheduled[0] = True
-            def _apply():
-                _steps_sr_scheduled[0] = False
-                try:
-                    self.steps_canvas.configure(scrollregion=self.steps_canvas.bbox("all"))
-                except Exception:
-                    pass
-            self.steps_canvas.after_idle(_apply)
+        # P1-1：与向导/分步/预览共用同一合帧调度器（见 make_scrollregion_scheduler）。
+        on_steps_inner_configure = make_scrollregion_scheduler(self.steps_canvas)
 
         def on_steps_canvas_configure(_event=None):
             new_w = self.steps_canvas.winfo_width()
@@ -20895,6 +21082,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self.run_report_step_items = []
         if hasattr(self, "run_report_tree"):
             self.run_report_tree.delete(*self.run_report_tree.get_children())
+        else:
+            # P1-1：专家模式面板尚未构建（首屏不是它）——只保留运行报告数据，
+            # 首次构建时由 _refresh_advanced_startup_views 统一上屏。
+            return
         stale = report_is_fresh is False
         if not report:
             if stale:
@@ -22787,11 +22978,140 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self.status_var.set(f"状态：已{direction_text}步骤测试顺序")
         self.current_step_var.set(f"当前步骤：可按新顺序执行所选步骤")
 
+    def _schedule_flow_step_render(self):
+        """P1-2：过滤条件连续变化（逐字输入/反复勾选）时合并为一次渲染。"""
+        after_id = getattr(self, "_flow_step_render_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._flow_step_render_after_id = None
+        try:
+            self._flow_step_render_after_id = self.root.after(
+                FLOW_STEP_FILTER_DEBOUNCE_MS, self._flush_flow_step_render)
+        except Exception:
+            # 根窗口已销毁等场景回退同步渲染（渲染自身有 steps_inner 守卫）。
+            self._render_flow_step_list()
+
+    def _flush_flow_step_render(self):
+        self._flow_step_render_after_id = None
+        self._render_flow_step_list()
+
+    def _sync_flow_step_widgets(self, visible_ids, displays):
+        """按 step_id 维护 Checkbutton 控件池：只增删差集、切换可见性/文本。
+
+        过滤条件切换（搜索词、仅看已选）不销毁已有控件；只有链路重载后确实
+        不存在的步骤才 destroy 对应实例。
+        """
+        pool = getattr(self, "_flow_step_widgets", None)
+        if pool is None:
+            pool = {}
+            self._flow_step_widgets = pool
+        prev_visible = list(getattr(self, "_flow_step_visible_ids", []))
+        known_ids = {item["id"] for item in self.flow_steps}
+
+        # 链路重载后已不存在的步骤：销毁其控件（唯一的 destroy 路径）。
+        for stale_id in [sid for sid in pool if sid not in known_ids]:
+            widget = pool.pop(stale_id)
+            try:
+                widget.destroy()
+            except Exception:
+                pass
+            if stale_id in prev_visible:
+                prev_visible.remove(stale_id)
+
+        visible_set = set(visible_ids)
+        prev_visible_set = set(prev_visible)
+        # 同一可见集合但相对顺序变了（上移/下移步骤）：全部重排一次。
+        kept_prev_order = [sid for sid in prev_visible if sid in visible_set]
+        kept_new_order = [sid for sid in visible_ids if sid in prev_visible_set]
+        order_changed = kept_prev_order != kept_new_order
+        if order_changed:
+            for sid in prev_visible:
+                widget = pool.get(sid)
+                if widget is not None:
+                    try:
+                        widget.pack_forget()
+                    except Exception:
+                        pass
+            prev_visible = []
+
+        for hidden_id in [sid for sid in prev_visible if sid not in visible_set]:
+            widget = pool.get(hidden_id)
+            if widget is not None:
+                try:
+                    widget.pack_forget()
+                except Exception:
+                    pass
+
+        empty_label = getattr(self, "_flow_step_empty_label", None)
+        if visible_ids and empty_label is not None:
+            try:
+                empty_label.pack_forget()
+            except Exception:
+                pass
+
+        for index, step_id in enumerate(visible_ids):
+            display = displays[step_id]
+            widget = pool.get(step_id)
+            if widget is None:
+                widget = tk.Checkbutton(
+                    self.steps_inner,
+                    text=display,
+                    variable=self.step_check_vars[step_id],
+                    anchor="w",
+                    justify=tk.LEFT,
+                    bg="#fbfdff",
+                    fg=self.theme["text"],
+                    activebackground="#fbfdff",
+                    wraplength=340,
+                )
+                pool[step_id] = widget
+            else:
+                try:
+                    if str(widget.cget("text")) != display:
+                        widget.configure(text=display)
+                    if str(widget.cget("variable")) != str(self.step_check_vars[step_id]):
+                        widget.configure(variable=self.step_check_vars[step_id])
+                except Exception:
+                    pass
+            if step_id not in prev_visible:
+                anchor = None
+                for later_id in visible_ids[index + 1:]:
+                    later_widget = pool.get(later_id)
+                    if later_widget is not None and later_widget.winfo_manager():
+                        anchor = later_widget
+                        break
+                try:
+                    if anchor is not None:
+                        widget.pack(fill=tk.X, anchor="w", before=anchor)
+                    else:
+                        widget.pack(fill=tk.X, anchor="w")
+                except Exception:
+                    pass
+
+        self._flow_step_visible_ids = list(visible_ids)
+
+        if not visible_ids and len(self.flow_steps) > 0:
+            if empty_label is None:
+                empty_label = tk.Label(
+                    self.steps_inner,
+                    text="无匹配步骤（请检查搜索或仅看已选）",
+                    bg="#fbfdff",
+                    fg="#9ca3af",
+                    font=("Microsoft YaHei UI", 9),
+                )
+                self._flow_step_empty_label = empty_label
+            if not empty_label.winfo_manager():
+                try:
+                    empty_label.pack(pady=16)
+                except Exception:
+                    pass
+
     def _render_flow_step_list(self):
         if not hasattr(self, "steps_inner"):
             return
-        for child in self.steps_inner.winfo_children():
-            child.destroy()
         preserved = dict(self.step_check_vars)
         self.step_check_vars = {}
         self.flow_step_display_map = {}
@@ -22824,7 +23144,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         query = self.step_filter_var.get().strip().lower() if hasattr(self, "step_filter_var") else ""
         only_selected = bool(self.step_only_selected_var.get()) if hasattr(self, "step_only_selected_var") else False
 
-        rendered_count = 0
+        visible_ids = []
+        displays = {}
         for item in self.flow_steps:
             step_id = item["id"]
             name = item.get("name", "")
@@ -22856,29 +23177,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
             self.flow_step_display_map[display] = step_id
             self.flow_step_display_map[base_display] = step_id
+            visible_ids.append(step_id)
+            displays[step_id] = display
 
-            tk.Checkbutton(
-                self.steps_inner,
-                text=display,
-                variable=var,
-                anchor="w",
-                justify=tk.LEFT,
-                bg="#fbfdff",
-                fg=self.theme["text"],
-                activebackground="#fbfdff",
-                wraplength=340,
-            ).pack(fill=tk.X, anchor="w")
-            rendered_count += 1
-
-        if rendered_count == 0 and len(self.flow_steps) > 0:
-            tk.Label(
-                self.steps_inner,
-                text="无匹配步骤（请检查搜索或仅看已选）",
-                bg="#fbfdff",
-                fg="#9ca3af",
-                font=("Microsoft YaHei UI", 9),
-            ).pack(pady=16)
-
+        self._sync_flow_step_widgets(visible_ids, displays)
         self._update_step_selection_count()
 
     def _render_flow_package_list(self):
