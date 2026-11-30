@@ -2,7 +2,6 @@
 
 import json
 import glob
-import hashlib
 import math
 import importlib.util
 import os
@@ -156,6 +155,8 @@ WIZARD_BUILD_OVERRIDE_KEYS = (
     "cfd_turbulence_model", "cfd_meso_micro_coupling", "cfd_set",
     "synthesis_layout_standard", "synthesis_nomapping_config",
     "synthesis_mapping_config", "synthesis_mapping_label",
+    # 2026-11-30 元素配置人工清单（列表值；空 = 默认全部点元素）。
+    "synthesis_nomapping_elements", "synthesis_mapping_elements",
     "synthesis_wohler_list", "synthesis_mapping_wohler",
     "synthesis_drawing_type", "synthesis_wt_type_version",
     "synthesis_stability",
@@ -5321,24 +5322,22 @@ class LauncherApp:
     _WIZARD_STEP_START_RE = re.compile(
         r"^\[STEP-START\]\s+(\S+)\s+order=(\d+)\s+total=(\d+)$")
 
-    @staticmethod
-    def _wizard_safe_tag(value):
-        """项目文件夹名 → 可放进 SQL 库名的 ASCII 段。
-
-        纯中文名没有可保留的 ASCII 字符；用短哈希区分不同项目，避免所有中文项目
-        静默共用同一个副本库（否则 A 项目的“可用”状态会误导 B 项目）。
-        """
-        raw = str(value or "").strip()
-        text = re.sub(r"[^0-9A-Za-z_]+", "_", raw).strip("_")
-        if text:
-            return text[:32]
-        digest = hashlib.md5(raw.encode("utf-8", "replace")).hexdigest()[:6]
-        return "project_" + digest
-
     @classmethod
-    def _wizard_default_db(cls, work_dir):
-        base = os.path.basename(str(work_dir or "").rstrip("\\/"))
-        return cls._copy_db_default_name(cls._wizard_safe_tag(base))
+    def _wizard_default_db(cls, work_dir=None):
+        """默认目标库 = 当前连接配置的主库（用户 2026-11-30：不再默认副本库）。
+
+        主库只有一个名字，来自连接配置 `db.database`（与 `_target_db_rows` 置顶项
+        同源）；读不到配置时退回 `mup_sql.default_db_name()`（与写者门禁同一权威）。
+        `work_dir` 仅为兼容既有调用点/测试签名，不参与库名派生；需要副本库时用户
+        仍可在下拉里选 `<主库>_*_verify` 或手工输入。主库写入的既有门禁
+        （勾选「允许写入主库」+ 逐字确认库名）保持不变。
+        """
+        profile = cls._wizard_active_profile()
+        if profile:
+            main = str((profile.get("db") or {}).get("database") or "").strip()
+            if main:
+                return main
+        return cls._prod_db_name()
 
     @classmethod
     def _wizard_default_site_name(cls, work_dir):
@@ -5922,6 +5921,23 @@ class LauncherApp:
             font=("Microsoft YaHei UI", 9, "bold"),
             activebackground=theme["secondary_active"],
         )
+        # 失败后的续跑路径（2026-11-30）：先改参数，再沿用已完成对象继续跑。
+        self.btn_wizard_fix_params = tk.Button(
+            self.wizard_actions_frame, text="🛠 修正详细设置…",
+            command=self._wizard_fix_params_after_failure,
+            bg=theme["secondary"], fg=theme["text"],
+            relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        )
+        self.btn_wizard_resume = tk.Button(
+            self.wizard_actions_frame, text="↻ 续跑（沿用已完成对象）",
+            command=self._wizard_resume_after_failure,
+            bg=theme["primary"], fg="#ffffff",
+            relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["primary_hover"],
+        )
         tk.Button(
             self.wizard_actions_frame, text="📋 打开运行日志",
             command=self.open_log_file, bg=theme["secondary"], fg=theme["text"],
@@ -6119,6 +6135,8 @@ class LauncherApp:
             ("synthesisNomappingConfig", "synthesis_nomapping_config"),
             ("synthesisMappingConfig", "synthesis_mapping_config"),
             ("synthesisMappingLabel", "synthesis_mapping_label"),
+            # 2026-11-30 元素配置人工清单：列表顺序 = 配置里的元素顺序（空 = 默认全部点。
+            # 注意下面按字符串搬运的循环会 str() 列表，所以这两个键单独按列表搬运）。
             ("synthesisWohlerList", "synthesis_wohler_list"),
             ("synthesisMappingWohler", "synthesis_mapping_wohler"),
             ("synthesisDrawingType", "synthesis_drawing_type"),
@@ -6179,6 +6197,17 @@ class LauncherApp:
                 cleaned = [item for item in value if item]
                 if cleaned:
                     overrides["roughness_selections"] = cleaned
+        # 元素配置人工清单（2026-11-30）：列表原样转发；空列表 = 未自定义（生成器默认
+        # 全部点元素）。上面按字符串搬运的循环不会碰到这两个键（不在 mapping 里）。
+        for source_key, override_key in (
+                ("synthesisNomappingElements", "synthesis_nomapping_elements"),
+                ("synthesisMappingElements", "synthesis_mapping_elements")):
+            value = params.get(source_key)
+            if isinstance(value, list):
+                cleaned = [str(item).strip() for item in value
+                           if str(item or "").strip()]
+                if cleaned:
+                    overrides[override_key] = cleaned
         return overrides
 
     def _reset_project_selection(self):
@@ -7707,6 +7736,10 @@ class LauncherApp:
         # 详细设置入口：CFD 风向/稳定度/建模区域、综合标准版式与 Wohler、极风参照对象。
         # 独立弹窗（Notebook 三页）而不是继续往本页堆字段：预览页已有四段材料摘要，
         # 再塞 30 个输入框会把「保存」按钮挤出屏幕。
+        _preview_mast_names = [str(item.get("mastName") or "").strip()
+                               for item in (summary.get("masts") or [])
+                               if str(item.get("mastName") or "").strip()]
+
         def _advanced_summary():
             advanced = dict(getattr(self, "project_params", {}) or {})
             directions = str(advanced.get("cfdDirections") or "").strip()
@@ -7717,13 +7750,29 @@ class LauncherApp:
                 if str(advanced.get("synthesisLayoutStandard") or "true").lower() \
                 not in ("false", "0", "no", "否") else "单张首种子"
             extreme_ref = str(advanced.get("synthesisExtremeWindReference") or "").strip()
+            # 保存的参照塔可能来自旧项目（文件夹换名/沿用旧 params）：摘要里直接标失效，
+            # 别让它看起来像本项目的有效选择（内网 2026-11-30 W2512960）。
+            if extreme_ref and extreme_ref not in _preview_mast_names:
+                extreme_ref += "（已失效，请到详细设置重选）"
             extreme_speed = str(advanced.get("synthesisExtremeWindSpeed") or "").strip()
             extreme_text = "{} / {} m/s".format(extreme_ref or "未选参照", extreme_speed or "未填风速") \
                 if (extreme_ref or extreme_speed) else "未设置"
-            return "CFD：{}；稳定度 {}；综合：{}；Wohler {}；极风：{}".format(
+            # 元素配置清单（2026-11-30）：让「可手动设置配置元素」在预览页可见。
+            nom_pick = advanced.get("synthesisNomappingElements")
+            map_pick = advanced.get("synthesisMappingElements")
+            if isinstance(nom_pick, list) or isinstance(map_pick, list):
+                element_text = "元素配置：Nomapping {} / Mapping {}；".format(
+                    "{} 个".format(len(nom_pick)) if isinstance(nom_pick, list) and nom_pick
+                    else "全部",
+                    "{} 个（含绘图）".format(len(map_pick))
+                    if isinstance(map_pick, list) and map_pick else "全部")
+            else:
+                element_text = ""
+            return "CFD：{}；稳定度 {}；综合：{}{}；Wohler {}；极风：{}".format(
                 direction_text,
                 str(advanced.get("cfdStability") or "2（中性）"),
                 layout,
+                "（{}）".format(element_text.rstrip("；")) if element_text else "",
                 str(advanced.get("synthesisWohlerList") or "1,4,10"),
                 extreme_text)
 
@@ -7990,6 +8039,44 @@ class LauncherApp:
         mast_names = [str(item.get("mastName") or "").strip() for item in mast_entries]
         # 写者/workbook 的参考塔是 CFT 表第一座；实测扇区必须与它同源同解析。
         reference_mast = mast_names[0] if mast_names else ""
+        # 极风参照对象必须与项目文件夹解析出的测风塔同名。项目文件夹换名/沿用旧
+        # project.params.json 时会残留旧塔名（内网 2026-11-30：W2512960 不在
+        # CS2512960/CS2536 里），旧版只是原样回填，到综合写者才 LookupError。
+        # 打开弹窗时就剔除失效值并在页内写明原因，保存前再按同一判据兜底。
+        stale_extreme_reference = ""
+        saved_extreme = str(current.get("synthesisExtremeWindReference") or "").strip()
+        if saved_extreme and saved_extreme not in mast_names:
+            stale_extreme_reference = saved_extreme
+            current.pop("synthesisExtremeWindReference", None)
+        # 元素配置人工清单（2026-11-30 用户要求）：可选元素 = 项目文件夹真实解析出的
+        # 机位点/测风点（与 config sheet 的 label 同源）。配置清单里点名道姓的元素必须
+        # 真实存在，所以选择器只列这些点 + 绘图元素，不让人手输未知名字。
+        try:
+            preview_points = wt_project_workdir_parser.collect_points(work_dir) or []
+        except Exception:  # noqa: BLE001 —— 解析失败只影响选择器，不拦其它详细设置
+            preview_points = []
+        point_kinds: dict = {}
+        point_labels: list = []
+        for item in preview_points:
+            label = str(item.get("name") or "").strip()
+            if not label or label in point_kinds:
+                continue
+            category = str(item.get("category") or "").strip().upper() or "CFT"
+            point_kinds[label] = "测风塔" if category == "CFT" else "风机"
+            point_labels.append(label)
+
+        def _picked_points(labels):
+            """保存值 → 只保留本项目真实点元素（绘图元素 label 不是点，另行拼接）。"""
+            return [item for item in (labels or []) if item in point_kinds]
+
+        _saved_nomapping = _picked_points(current.get("synthesisNomappingElements"))
+        _saved_mapping = _picked_points(current.get("synthesisMappingElements"))
+        element_lists = {
+            # 空列表 = 未自定义 = 生成器默认（全部点元素）；全量清单也归零，避免项目
+            # 以后新增机位点时被一份旧的全量清单静默挡在外面。
+            "nomapping": _saved_nomapping if _saved_nomapping != point_labels else [],
+            "mapping": _saved_mapping if _saved_mapping != point_labels else [],
+        }
         mast_data = {str(item.get("mastName") or "").strip(): item
                      for item in (summary.get("mast_data") or [])
                      if str(item.get("mastName") or "").strip()}
@@ -8272,6 +8359,162 @@ class LauncherApp:
                "Mapping", "元素配置名（config sheet 创建后，绘图步把绘图元素挂进来）")
         _field(syn_tab, "synthesisMappingLabel", "绘图元素 label", "entry",
                "Mapping(1)", "生产金样命名；综合的「绘图上的默认机型」按它映射")
+
+        # ── 元素配置清单（2026-11-30） ──
+        # 用户要求：默认只建 Nomapping + Mapping 两条配置（m=1/4/10 共用 Nomapping），
+        # 另给「可手动设置配置元素」。清单是 label 列表，落 project.params.json；
+        # 生成器按清单收紧 config 行并同步过滤种子行的 element-types/高度/气象映射
+        # （写者要求逐元素映射恰好覆盖本配置）。对话框里只允许从真实点元素里挑。
+        def _drawing_label():
+            return str(entries["synthesisMappingLabel"].get() or "").strip() \
+                or "Mapping(1)"
+
+        def _element_summary():
+            if not element_lists["nomapping"] and not element_lists["mapping"]:
+                return "默认：两条配置都含全部 {} 个点元素（Mapping 另加绘图元素）" \
+                    .format(len(point_labels))
+            return "Nomapping {} 个 / Mapping {} 个点元素（自定义）".format(
+                len(element_lists["nomapping"] or point_labels),
+                len(element_lists["mapping"] or point_labels))
+
+        element_summary_var = tk.StringVar(value=_element_summary())
+
+        def _open_element_picker():
+            if not point_labels:
+                self._datalayer_dlg(
+                    "showwarning", "元素配置",
+                    "项目文件夹没有解析出机位点/测风点"
+                    "（03-WT输入/01-测风塔及机位点坐标），无法列出可选元素。\n"
+                    "元素配置清单只能从真实元素里挑；请先修好坐标文件。")
+                return
+            drawing_label = _drawing_label()
+            if drawing_label in point_labels:
+                self._datalayer_dlg(
+                    "showerror", "元素配置",
+                    "绘图元素 label {!r} 与点元素同名，配置清单无法区分。\n"
+                    "请先改「绘图元素 label」再选元素。".format(drawing_label))
+                return
+            extreme_pick = str(current.get("synthesisExtremeWindReference") or "").strip()
+            if extreme_pick not in point_labels:
+                extreme_pick = ""
+            picker = tk.Toplevel(dialog)
+            picker.title("元素配置 — 选择每个配置包含的元素")
+            picker.transient(dialog)
+            hint = ("勾选每个元素配置包含的元素。两条清单都必须包含参考测风塔 {}"
+                    "{}；Mapping 必须包含绘图元素 {!r}。".format(
+                        reference_mast or "（无）",
+                        "与极风参照测风塔 {}".format(extreme_pick)
+                        if extreme_pick and extreme_pick != reference_mast else "",
+                        drawing_label))
+            tk.Label(picker, text=hint, bg=theme["bg"], fg=theme["muted"],
+                     font=("Microsoft YaHei UI", 9), anchor="w",
+                     justify="left", wraplength=720).pack(
+                         fill=tk.X, padx=14, pady=(10, 4))
+            panes = tk.Frame(picker, bg=theme["bg"])
+            panes.pack(fill=tk.BOTH, expand=True, padx=14, pady=(2, 0))
+
+            def _pane(title, items, preselect):
+                frame = tk.Frame(panes, bg=theme["bg"])
+                frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
+                tk.Label(frame, text=title, bg=theme["bg"], fg=theme["text"],
+                         font=("Microsoft YaHei UI", 9, "bold"),
+                         anchor="w").pack(fill=tk.X)
+                box_row = tk.Frame(frame, bg=theme["bg"])
+                box_row.pack(fill=tk.BOTH, expand=True)
+                scroll = tk.Scrollbar(box_row)
+                scroll.pack(side=tk.RIGHT, fill=tk.Y)
+                listbox = tk.Listbox(
+                    box_row, selectmode=tk.MULTIPLE, exportselection=False,
+                    yscrollcommand=scroll.set, activestyle="none", height=16,
+                    font=("Microsoft YaHei UI", 9), width=26)
+                listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+                scroll.config(command=listbox.yview)
+                for index, label in enumerate(items):
+                    listbox.insert(tk.END, "{}（{}）".format(
+                        label,
+                        "绘图元素" if label == drawing_label
+                        else point_kinds.get(label, "点")))
+                    if label in preselect:
+                        listbox.selection_set(index)
+                return listbox
+
+            nom_items = list(point_labels)
+            map_items = list(point_labels) + [drawing_label]
+            nom_list = _pane("Nomapping 元素",
+                             nom_items,
+                             element_lists["nomapping"] or point_labels)
+            map_list = _pane("Mapping 元素",
+                             map_items,
+                             set(element_lists["mapping"] or point_labels)
+                             | {drawing_label})
+
+            actions = tk.Frame(picker, bg=theme["bg"], padx=14, pady=10)
+            actions.pack(fill=tk.X)
+
+            def _accept_picker():
+                nomapping = [nom_items[index] for index in nom_list.curselection()]
+                mapping = [map_items[index] for index in map_list.curselection()]
+                problems = []
+                if not nomapping:
+                    problems.append("Nomapping 元素清单不能为空（至少选一个点元素）")
+                if not mapping:
+                    problems.append("Mapping 元素清单不能为空（至少选一个点元素）")
+                if mapping and drawing_label not in mapping:
+                    problems.append(
+                        "Mapping 元素清单必须包含绘图元素 {!r}".format(drawing_label))
+                required = [reference_mast] if reference_mast else []
+                if extreme_pick and extreme_pick != reference_mast:
+                    required.append(extreme_pick)
+                for label in required:
+                    if nomapping and label not in nomapping:
+                        problems.append(
+                            "Nomapping 元素清单缺测风塔 {!r}（气象/参考元素载体）"
+                            .format(label))
+                    if mapping and label not in mapping:
+                        problems.append("Mapping 元素清单缺测风塔 {!r}".format(label))
+                if problems:
+                    self._datalayer_dlg("showerror", "元素配置",
+                                        "\n".join(problems))
+                    return
+                mapping_points = [item for item in mapping if item != drawing_label]
+                element_lists["nomapping"] = \
+                    [] if nomapping == point_labels else nomapping
+                element_lists["mapping"] = \
+                    [] if mapping_points == point_labels else mapping_points
+                element_summary_var.set(_element_summary())
+                picker.destroy()
+
+            tk.Button(actions, text="确定", command=_accept_picker,
+                      bg=theme["primary"], fg="#ffffff", relief=tk.FLAT,
+                      padx=18, pady=4, cursor="hand2",
+                      font=("Microsoft YaHei UI", 9, "bold"),
+                      activebackground=theme["primary_hover"]).pack(side=tk.RIGHT)
+            tk.Button(actions, text="取消", command=picker.destroy,
+                      bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                      padx=14, pady=4, cursor="hand2",
+                      font=("Microsoft YaHei UI", 9),
+                      activebackground=theme["secondary_active"]).pack(
+                          side=tk.RIGHT, padx=(0, 8))
+            try:
+                picker.grab_set()
+            except Exception:  # noqa: BLE001 —— 非模态也可用
+                pass
+
+        element_row = tk.Frame(syn_tab, bg=theme["bg"])
+        element_row.pack(fill=tk.X, pady=2)
+        tk.Label(element_row, text="元素配置清单", width=26, anchor="w",
+                 bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        tk.Button(element_row, text="选择元素…", command=_open_element_picker,
+                  bg=theme["card"], fg=theme["text"], relief=tk.FLAT, padx=10,
+                  pady=2, cursor="hand2", font=("Microsoft YaHei UI", 9),
+                  activebackground=theme["secondary_active"]).pack(
+                      side=tk.LEFT, padx=(6, 8))
+        tk.Label(element_row, textvariable=element_summary_var, bg=theme["bg"],
+                 fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
+                 justify="left", wraplength=560).pack(
+                     side=tk.LEFT, fill=tk.X, expand=True)
+
         _field(syn_tab, "synthesisWohlerList", "Nomapping Wohler 指数", "entry",
                "1,4,10",
                "3 个，逗号分隔；首个自建（m=1），其余两个克隆首个后只改这一列")
@@ -8327,10 +8570,21 @@ class LauncherApp:
 
         # ── 极风 ──
         extreme_tab = _tab("极风设置")
+        if stale_extreme_reference:
+            tk.Label(
+                extreme_tab,
+                text=("⚠ 已清除失效的参照测风对象「{}」：它不在本项目文件夹的测风塔里"
+                      "（{}）。旧值通常来自沿用其他项目保存的 project.params.json；"
+                      "请重新选择。").format(
+                          stale_extreme_reference,
+                          "、".join(mast_names) if mast_names else "无测风塔条目"),
+                bg=theme["bg"], fg=theme["danger_text"],
+                font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
+                wraplength=900).pack(fill=tk.X, pady=(0, 4))
         _field(extreme_tab, "synthesisExtremeWindReference", "参照测风对象", "combo",
                reference_mast,
                "默认第一座测风塔；留空 = 写者保持 (NULL,0) 形状",
-               [""] + mast_names)
+               [""] + mast_names, readonly=True)
         _field(extreme_tab, "synthesisExtremeWindType", "极风类型", "combo",
                "平均风速（10 分钟）",
                "平均风速=10 分钟平均（常用）；阵风=3 秒阵风",
@@ -8372,6 +8626,12 @@ class LauncherApp:
             if values.get("cfdMesoMicroCoupling", "").lower() == "none":
                 values["cfdMesoMicroCoupling"] = "None"
             problems: list = []
+            _extreme_ref = values.get("synthesisExtremeWindReference") or ""
+            if _extreme_ref and _extreme_ref not in mast_names:
+                problems.append(
+                    "极风参照测风对象必须是本项目文件夹的测风塔之一（{}）：{!r}".format(
+                        "、".join(mast_names) if mast_names else "无测风塔条目",
+                        _extreme_ref))
 
             def _number(key, label, minimum=None, maximum=None):
                 text = values.get(key) or ""
@@ -8432,6 +8692,31 @@ class LauncherApp:
                 problems.append(
                     "标准版式需要 3 个 Nomapping Wohler 指数（当前 {} 个）"
                     .format(len(wohler_values)))
+            # 元素配置清单兜底（选择器已拦截；这里挡旧 params / 手改文件）：
+            # 写者要求极风/参考测风塔在本配置元素里，否则综合写者侧 LookupError。
+            if standard and point_labels:
+                _drawing_label = values.get("synthesisMappingLabel") or "Mapping(1)"
+                if _drawing_label in point_kinds:
+                    problems.append(
+                        "绘图元素 label {!r} 与点元素同名，配置清单无法区分".format(
+                            _drawing_label))
+                _nomapping_pick = element_lists["nomapping"] or list(point_labels)
+                _mapping_pick = element_lists["mapping"] or list(point_labels)
+                _extreme_pick = values.get("synthesisExtremeWindReference") or ""
+                for _tag, _picked in (("Nomapping", _nomapping_pick),
+                                      ("Mapping", _mapping_pick)):
+                    if reference_mast in point_kinds \
+                            and reference_mast not in _picked:
+                        problems.append(
+                            "{} 元素清单缺参考测风塔 {!r}（气象/参考元素载体）；"
+                            "请到「元素配置清单 → 选择元素」补选".format(
+                                _tag, reference_mast))
+                    if _extreme_pick in point_kinds \
+                            and _extreme_pick not in _picked:
+                        problems.append(
+                            "{} 元素清单缺极风参照测风塔 {!r}；请到"
+                            "「元素配置清单 → 选择元素」补选".format(
+                                _tag, _extreme_pick))
             _number("synthesisMappingWohler", "Mapping Wohler 指数", 0.000001)
             _number("synthesisExtremeWindSpeed", "50 年回归风速", -1)
             _number("synthesisExtremeWindSpeed100", "100 年回归风速", -1)
@@ -8470,6 +8755,22 @@ class LauncherApp:
                     current[key] = value
                 else:
                     current.pop(key, None)
+            # 元素配置清单：等于默认全量就删键（空 = 生成器默认，项目以后新增机位点
+            # 会自动跟上）；Mapping 落盘时补上当前绘图元素 label（生成器按 config
+            # 清单建配置，清单必须含绘图元素）。
+            if standard and point_labels:
+                _drawing_label = values.get("synthesisMappingLabel") or "Mapping(1)"
+                _nomapping_pick = element_lists["nomapping"] or list(point_labels)
+                _mapping_pick = element_lists["mapping"] or list(point_labels)
+                if _nomapping_pick != point_labels:
+                    current["synthesisNomappingElements"] = list(_nomapping_pick)
+                else:
+                    current.pop("synthesisNomappingElements", None)
+                if _mapping_pick != point_labels:
+                    current["synthesisMappingElements"] = \
+                        list(_mapping_pick) + [_drawing_label]
+                else:
+                    current.pop("synthesisMappingElements", None)
             ok, message = wt_project_workdir_parser.save_project_params_to_work_dir(
                 work_dir, current)
             if not ok:
@@ -8730,7 +9031,7 @@ class LauncherApp:
                     button.config(state=tk.NORMAL if has_project else tk.DISABLED)
                 except Exception:  # noqa: BLE001 —— 按钮状态不阻断解析
                     pass
-        derived = self._wizard_default_db(work_dir) if work_dir else self._copy_db_default_name()
+        derived = self._wizard_default_db(work_dir)
         current = self.wizard_db_var.get().strip()
         auto_value = getattr(self, "_wizard_db_auto_value", None)
         if not current or current == auto_value:
@@ -9236,7 +9537,8 @@ class LauncherApp:
         self._wizard_launch_chain(db)
 
     def _wizard_launch_chain(self, db, allow_prod=False, vault_on_existing="",
-                             turbine_on_existing=""):
+                             turbine_on_existing="", resume=False,
+                             resume_skip_cfd=False, resume_skip_wra=False):
         requested = bool(allow_prod)          # 用户是否勾选「允许写入主库」
         prod_target = self._wizard_db_is_prod(db)
         refusal = self._wizard_prod_grant_refusal(db, requested)
@@ -9264,8 +9566,20 @@ class LauncherApp:
         send_synthesis = bool(
             getattr(self, "wizard_send_synthesis_var", None)
             and self.wizard_send_synthesis_var.get())
+        # 续跑：上一轮 manifest 已记录派发过的作业不再重发（宿主对已有结果对象本来
+        # 也会跳过；这里避免对「已派发但仍在算」的对象重新 Add 的风险）。
+        if resume:
+            if send_cfd and resume_skip_cfd:
+                send_cfd = False
+                self._append_log(
+                    "续跑：上一轮已派发 CFD 作业，本轮不重发；综合前仍有 DB 结果门禁。",
+                    tag="system")
+            if send_synthesis and resume_skip_wra:
+                send_synthesis = False
+                self._append_log(
+                    "续跑：上一轮已派发综合作业，本轮不重发。", tag="system")
         if apply and (send_cfd or send_synthesis) and \
-                not (vault_on_existing or turbine_on_existing):
+                (resume or not (vault_on_existing or turbine_on_existing)):
             jobs = [name for name, on in (("CFD 计算", send_cfd),
                                           ("综合计算", send_synthesis)) if on]
             hpc_url = str(os.environ.get("MUP_SEND_HPC_URL")
@@ -9346,18 +9660,17 @@ class LauncherApp:
             "skip_synthesis": bool(self.wizard_skip_synthesis_var.get()),
             "apply": apply,
             "allow_prod": allow_prod,
-            "vault_preflight": bool(
+            "vault_preflight": True if resume else bool(
                 getattr(self, "wizard_vault_preflight_var", None)
                 and self.wizard_vault_preflight_var.get()),
             "vault_on_existing": str(vault_on_existing or "fail"),
             "turbine_on_existing": str(turbine_on_existing or "fail"),
+            # 续跑（2026-11-30）：已完成对象/文件按 skip 沿用；作业不重发由上方的
+            # resume_skip_* 决定。
+            "resume": bool(resume),
             # 链内全自动（2026-11-27）：发送步只在 apply 生效，由 run_chain 复核。
-            "send_cfd": bool(
-                getattr(self, "wizard_send_cfd_var", None)
-                and self.wizard_send_cfd_var.get()),
-            "send_synthesis": bool(
-                getattr(self, "wizard_send_synthesis_var", None)
-                and self.wizard_send_synthesis_var.get()),
+            "send_cfd": send_cfd,
+            "send_synthesis": send_synthesis,
         }
         # 项目参数预览里保存的覆盖值（CFD 核数 / 综合并行核数 / 粗糙度源与索引 / 绘图步长）
         params.update(self._wizard_param_overrides(
@@ -9723,6 +10036,8 @@ class LauncherApp:
             try:
                 self.wizard_actions_frame.config(bg=soft)
                 self.btn_wizard_goto_fix.pack_forget()
+                self.btn_wizard_fix_params.pack_forget()
+                self.btn_wizard_resume.pack_forget()
             except Exception:
                 pass
             self.wizard_result_frame.pack(fill=tk.X, pady=(8, 0), before=self.btn_wizard_advanced.master)
@@ -9756,7 +10071,10 @@ class LauncherApp:
                     reason_text = lines[-1] if lines else "环节执行返回异常退出码。"
                 mapped_sec = self.SHEET_TO_SIMPLE_SECTION.get(failed_sheet)
                 if mapped_sec:
-                    next_text = "建议下一步：点击下方「🛠 到分步执行修复」跳转至对应环节调整参数重试。"
+                    next_text = ("建议下一步：先点「🛠 修正详细设置…」改正参数（如极风参照塔），"
+                                 "再点「↻ 续跑」——上一轮已建对象/已传文件按 skip 沿用，"
+                                 "不会重复导入、建库或重发已计算作业；只想补一个环节也可"
+                                 "「🛠 到分步执行修复」。")
                 else:
                     next_text = "建议下一步：点击下方「📋 打开运行日志」查看完整异常堆栈。"
                 lbl_stage = getattr(self, "wizard_fail_stage_label", None)
@@ -9771,6 +10089,8 @@ class LauncherApp:
                 fail_card.pack(fill=tk.X, pady=(4, 6), before=self.wizard_actions_frame)
             try:
                 self.wizard_actions_frame.config(bg=self.theme["danger_soft"])
+                self.btn_wizard_fix_params.pack(side=tk.LEFT, padx=(0, 6))
+                self.btn_wizard_resume.pack(side=tk.LEFT, padx=(0, 6))
                 self.btn_wizard_goto_fix.pack(side=tk.LEFT, padx=(0, 6))
             except Exception:
                 pass
@@ -10198,6 +10518,107 @@ class LauncherApp:
         sheet = str(getattr(self, "_wizard_last_failed_sheet", "") or "")
         section = self.SHEET_TO_SIMPLE_SECTION.get(sheet)
         self._switch_ui_mode("simple", focus_section=section)
+
+    def _wizard_fix_params_after_failure(self):
+        """失败卡上的「修正详细设置」：直接打开 CFD/综合/极风 三页弹窗。"""
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir or not os.path.isdir(work_dir):
+            self._datalayer_dlg("showinfo", "全链构建",
+                                "请先在步骤 1 选择项目文件夹。")
+            return
+        summary = getattr(self, "parsed_project_info", None)
+        if not summary:
+            summary = self._wizard_project_summary_or_none(work_dir)
+        self._wizard_open_advanced_settings(
+            work_dir, summary or {},
+            dict(getattr(self, "project_params", {}) or {}),
+            on_saved=lambda: self._wizard_refresh())
+
+    @staticmethod
+    def _wizard_resume_dispatch_state(out_dir):
+        """上一轮 manifest 里是否已派发过 CFD / 综合作业：返回 (cfd, wra)。
+
+        只认宿主真的被拉起（`compute.jobs.<kind>` 存在）；读不到 manifest/结构不符
+        一律 False（宁可多发一次「宿主自己会跳过已有结果」，也不误判为已派发）。
+        """
+        text = str(out_dir or "").strip()
+        if not text:
+            return False, False
+        path = os.path.join(text, "excel_build_manifest.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:  # noqa: BLE001 —— 没有/读不了 manifest 就按未派发处理
+            return False, False
+        jobs = ((data or {}).get("compute") or {}).get("jobs") or {}
+        if not isinstance(jobs, dict):
+            return False, False
+        return bool(jobs.get("cfd")), bool(jobs.get("wra"))
+
+    def _wizard_resume_after_failure(self):
+        """失败后续跑：沿用上一轮产物目录/库/vault，已完成对象按 skip 不重复建。
+
+        与「开始全链构建」同一条 run_chain、同一套门禁；区别只在于：
+          · vault/turbine 同名项按 skip 沿用（预检强制开启，链级复用才生效）；
+          · 上一轮 manifest 已派发的作业不重发（避免重复 Add）；
+          · 生产库仍按会话授权/逐字确认走，不因续跑放宽。
+        """
+        label = "全链构建续跑"
+        db = str(getattr(self, "_wizard_last_db", "") or "").strip()
+        out_dir = str(getattr(self, "_wizard_last_out_dir", "") or "").strip()
+        if not db:
+            self._datalayer_dlg(
+                "showinfo", label,
+                "没有可续跑的上一轮构建：请先点「🚀 开始全链构建」。")
+            return
+        if getattr(self, "_excel_chain_running", False) \
+                or getattr(self, "_wizard_preparing", False):
+            self._datalayer_dlg("showinfo", label, "还有一条链在运行，请等它结束再续跑。")
+            return
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        if not work_dir or not os.path.isdir(work_dir):
+            self._datalayer_dlg("showinfo", label, "项目文件夹不存在，请重新选择。")
+            return
+        # 参数重新从项目文件读：用户可能刚在「修正详细设置」里保存了新值，续跑必须用
+        # 新参数重新生成工作簿（否则修了也白修）。
+        try:
+            loaded = wt_project_workdir_parser.load_project_params_from_work_dir(work_dir)
+        except Exception:  # noqa: BLE001
+            loaded = None
+        if loaded:
+            self.project_params = dict(loaded)
+        allow_prod = bool(getattr(self, "_wizard_last_allow_prod", False))
+        if allow_prod and self._wizard_db_is_prod(db):
+            if self._wizard_prod_session_grant_for(db) is None:
+                if not self._wizard_confirm_prod_write(
+                        db, note=self._PROD_CONFIRM_SESSION_NOTE):
+                    self._wizard_set_status("已取消续跑：没有写任何东西。", "muted")
+                    return
+                self._wizard_grant_prod_session(db)
+            self._wizard_prod_confirmed_for = db
+        else:
+            allow_prod = False
+        # 同一产物目录：manifest/vault 都在这，副本 vault 里已上传的文件才能被 skip。
+        if out_dir and os.path.isdir(out_dir):
+            self.wizard_out_var.set(out_dir)
+        elif out_dir:
+            self._append_log(
+                "续跑：上一轮产物目录不存在（{}），本轮改用新的默认目录；库内对象与"
+                "已上传文件仍按 skip 沿用（manifest 只影响作业重发判定）。".format(out_dir),
+                tag="warning")
+        skip_cfd, skip_wra = self._wizard_resume_dispatch_state(out_dir)
+        self._append_log(
+            "续跑：db={} out_dir={} 已有作业={}，同名对象/文件按 skip 沿用。".format(
+                db, out_dir or "(默认)", "+".join(
+                    [kind for kind, skip in (("cfd", skip_cfd), ("wra", skip_wra)) if skip])
+                or "无"),
+            tag="system")
+        self._wizard_set_status(
+            "续跑：已完成的对象/文件按 skip 沿用，只补建、补算未完成环节…", "info")
+        self._wizard_launch_chain(
+            db, allow_prod=allow_prod, vault_on_existing="skip",
+            turbine_on_existing="skip", resume=True,
+            resume_skip_cfd=skip_cfd, resume_skip_wra=skip_wra)
 
     def _wizard_open_out_dir(self):
         path = str(getattr(self, "_wizard_last_out_dir", "") or "").strip()
@@ -15740,10 +16161,42 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         params = self._excel_chain_ask(label)
         if not params:
             return
-        # 目标库不存在时在这里建（含数据），存在时也复核身份行；空壳库直接拒绝。
-        if not self._copy_db_prepare(label, params["db"]):
+        if params.get("allow_prod"):
+            # 主库：不建副本；库必须已存在且身份行可读（与向导 _wizard_after_health
+            # 的「主库缺失绝不自动创建」同一口径），写前走逐次库名确认。试运行
+            # （apply 未勾选）不写库，只做可用性检查，不要求逐字确认。
+            if not self._simple_chain_prod_prepare(
+                    label, params["db"], dry_run=not bool(params.get("apply"))):
+                return
+        elif not self._copy_db_prepare(label, params["db"]):
+            # 目标副本库不存在时在这里建（含数据），存在时也复核身份行；空壳库直接拒绝。
             return
         self._excel_chain_start(label, params)
+
+    def _simple_chain_prod_prepare(self, label, db, dry_run=False):
+        """分步/高级参数链写主库的前置：库可用性 + 逐字确认（与向导同一道门）。
+
+        不创建任何库；主库缺失/空壳/身份行读不到一律拒绝。确认结果按会话缓存
+        （与 `_wizard_start` 的 `_wizard_prod_session_grant_for` 同一份授权）。
+        dry_run=True（apply 未勾选）不写库：只检查可用性，不要求逐字确认，也不
+        记「已确认」标记。
+        """
+        health = self._wizard_db_health(db, allow_prod=True)
+        state = str(health.get("state") or "")
+        if state != "usable":
+            self._datalayer_dlg(
+                "showerror", label,
+                health.get("message") or "目标库 {} 不可用。".format(db))
+            return False
+        if not dry_run:
+            if self._wizard_prod_session_grant_for(db) is None:
+                if not self._wizard_confirm_prod_write(
+                        db, note=self._PROD_CONFIRM_SESSION_NOTE):
+                    self._wizard_set_status("已取消：没有写任何东西。", "muted")
+                    return False
+                self._wizard_grant_prod_session(db)
+            self._wizard_prod_confirmed_for = db
+        return True
 
     def _excel_chain_ask(self, label):
         """参数对话框：项目文件夹 / 模式 / 模板 / 生成路径 / 副本库 / 产物目录 / 名字覆盖 / apply。
@@ -15856,10 +16309,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
         template_entry = _field("模板 xlsx（模式 1）", template_var, _pick_template)
         xlsx_entry = _field("工作簿路径（模式 1 生成 / 模式 2 已有）", xlsx_var, _pick_xlsx)
-        _field("目标副本库", db_var)
+        _field("目标库（主库需勾选下方授权）", db_var)
         out_entry = _field("产物目录", out_var, lambda: _pick_dir(out_var))
         vault_var = tk.StringVar(value=self._excel_chain_default_vault(out_var.get()))
-        _field("副本 vault（apply 必填）", vault_var, lambda: _pick_dir(vault_var))
+        _field("vault（apply 必填；主库填生产 vault）", vault_var, lambda: _pick_dir(vault_var))
         _field("站点名覆盖（可空）", site_var)
         _field("综合名覆盖（可空）", synth_var)
 
@@ -15869,6 +16322,23 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             selectcolor=theme["card"], activebackground=theme["bg"],
             activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
             anchor="w").grid(row=row, column=1, columnspan=2, sticky="w", pady=(6, 0))
+        row += 1
+        allow_prod_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            form, text=("允许写入主库（与「全链构建」同一门禁：开始前逐字输入库名确认；"
+                        "副本库不需要勾选）"),
+            variable=allow_prod_var, bg=theme["bg"], fg=theme["text"],
+            selectcolor=theme["card"], activebackground=theme["bg"],
+            activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
+            anchor="w").grid(row=row, column=1, columnspan=2, sticky="w", pady=(2, 0))
+        row += 1
+        resume_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            form, text=("续跑模式（已有同名对象/文件按 skip 沿用，不重复导入/建对象）"),
+            variable=resume_var, bg=theme["bg"], fg=theme["text"],
+            selectcolor=theme["card"], activebackground=theme["bg"],
+            activeforeground=theme["text"], font=("Microsoft YaHei UI", 9),
+            anchor="w").grid(row=row, column=1, columnspan=2, sticky="w", pady=(2, 0))
         row += 1
 
         def _sync_mode():
@@ -15885,12 +16355,22 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             if not os.path.isdir(work_var.get().strip()):
                 self._datalayer_dlg("showerror", label, "项目文件夹不存在，请重新选择。")
                 return
-            if not self._excel_chain_copy_db_ok(db):
+            prod_target = self._wizard_db_is_prod(db)
+            if prod_target and not allow_prod_var.get():
                 self._datalayer_dlg(
                     "showerror", label,
-                    "拒绝写入 {}：本对话框只支持副本库（*_verify/_test/_sandbox）。\n"
-                    "确需写主库请用「🚀 全链构建」向导：勾选「允许写入主库」并逐次"
-                    "输入库名确认。".format(db or "(空)"))
+                    "拒绝写入 {}：它是连接配置里的主库，默认只读。\n\n"
+                    "确需写主库请勾选下方「允许写入主库」；开始前还会要求逐字输入"
+                    "库名确认（与「🚀 全链构建」向导同一道门）。\n"
+                    "只是想试跑，请换 *_verify/_test/_sandbox 结尾的副本库名。"
+                    .format(db or "(空)"))
+                return
+            if not prod_target and not self._excel_chain_copy_db_ok(db):
+                self._datalayer_dlg(
+                    "showerror", label,
+                    "拒绝写入 {}：它既不是主库，也不是副本库名"
+                    "（*_verify/_test/_sandbox）。请检查连接配置或改用副本库名。"
+                    .format(db or "(空)"))
                 return
             if mode_var.get() == "build":
                 if not os.path.isfile(template_var.get().strip()):
@@ -15899,22 +16379,52 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             elif not os.path.isfile(xlsx_var.get().strip()):
                 self._datalayer_dlg("showerror", label, "要运行的工作簿不存在，请重新选择。")
                 return
-            result["value"] = {
+            vault_root = vault_var.get().strip()
+            if prod_target:
+                # 主库场景：vault 必须是 MUP 实际读取的生产 vault（不自动创建/兜底到
+                # 产物目录的副本 vault——那会让文件进不了 MUP 的读取面）。
+                if not vault_root:
+                    try:
+                        import mup_paths
+                        vault_root = str(mup_paths.production_vault_root() or "").strip()
+                    except Exception:  # noqa: BLE001
+                        vault_root = ""
+                if bool(apply_var.get()) and not (
+                        wwd.is_ftp_vault(vault_root) or os.path.isdir(vault_root)):
+                    self._datalayer_dlg(
+                        "showerror", label,
+                        "主库写入缺少可用的生产 vault（地形/气象文件落点，导出也从这里读）。\n"
+                        "请填写生产 vault 路径（内网为 ftp://…）或设置 MUP_PROD_VAULT_ROOT。\n"
+                        "当前：{}".format(vault_root or "(空)"))
+                    return
+            resume = bool(resume_var.get())
+            values = {
                 "work_dir": work_var.get().strip(),
                 "mode": mode_var.get(),
                 "template": template_var.get().strip() if mode_var.get() == "build" else "",
                 "xlsx": xlsx_var.get().strip(),
                 "db": db,
                 "out_dir": out_var.get().strip(),
-                "vault_root": vault_var.get().strip(),
+                "vault_root": vault_root,
                 "site_name": site_var.get().strip(),
                 "synthesis_name": synth_var.get().strip(),
                 "apply": bool(apply_var.get()),
+                "allow_prod": bool(prod_target and allow_prod_var.get()),
+                # 续跑：同名对象/文件按 skip 沿用（链级复用需要预检开启）。
+                "resume": resume,
+                "vault_preflight": bool(resume),
+                "vault_on_existing": "skip" if resume else "fail",
+                "turbine_on_existing": "skip" if resume else "fail",
                 # 链内发送只在「🚀 全链构建」向导里可选（那里有派发确认弹窗）；
                 # 这个高级对话框保持旧语义：只建对象，不发计算。
                 "send_cfd": False,
                 "send_synthesis": False,
             }
+            # 项目参数与向导同源：模式 1 生成的工作簿必须带上详细设置/挂载计划，
+            # 不能只凭 site/synthesis 名字建一本默认参数的工作簿（用户 2026-11-30）。
+            values.update(self._wizard_param_overrides(
+                getattr(self, "project_params", {}) or {}))
+            result["value"] = values
             dialog.destroy()
 
         buttons = tk.Frame(dialog, bg=theme["bg"])
@@ -16041,6 +16551,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         import mup_excel_build
         import mup_project_excel_fill
 
+        if params.get("resume"):
+            log("[INFO] 续跑模式：上一轮已建对象/已传文件按 skip 沿用（不重复导入/建库/重算），"
+                "只补建、补算尚未完成的环节。目标库 {}。".format(params.get("db")),
+                "system")
         xlsx = _Path(params["xlsx"])
         if params.get("mode") == "build":
             overrides = {
@@ -16075,6 +16589,21 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 return 2, ""
             log("[OK] 工作簿已生成：{}（{} 个环节）".format(
                 result.workbook_path, len(result.rows)), "success")
+            # 元素配置是「默认要建」的业务项：把本次真实行数说清楚，缺页时给出
+            # 唯一原因，避免下次又靠猜（内网 2026-11-30：第 9 步被 skip）。
+            config_rows = list((result.rows or {}).get("config") or [])
+            if config_rows:
+                log("[INFO] 元素配置：本次将创建 {} 个（{}）".format(
+                    len(config_rows),
+                    "、".join(str(row.get("name") or "") for row in config_rows)),
+                    "system")
+            else:
+                layout_off = str(params.get("synthesis_layout_standard") or "").lower() \
+                    in ("false", "0", "no", "否")
+                log("[WARN] 本次工作簿没有 config 行：第 9 步元素配置将跳过。原因：{}".format(
+                    "「详细设置 → 综合设置 → 标准版式」被设为单张首种子" if layout_off
+                    else "生成器未产出 config 行（旧模板/旧工作簿）"),
+                    "warning")
             if params.get("skip_synthesis"):
                 dropped, drop_error = self._drop_workbook_sheet(xlsx, "synthesis")
                 if drop_error:

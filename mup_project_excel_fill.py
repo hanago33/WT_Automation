@@ -417,6 +417,16 @@ def _bool_override(value: Any, default: bool) -> bool:
     return text in ("true", "1", "yes", "y", "是")
 
 
+def _element_override_list(value: Any) -> list:
+    """元素清单 override：列表原样，文本按逗号/分号/换行拆分（保持用户顺序）。"""
+    if isinstance(value, (list, tuple)):
+        items = [str(item or "").strip() for item in value]
+    else:
+        text = _text(value)
+        items = [item.strip() for item in re.split(r"[,，;；\n]+", text)] if text else []
+    return [item for item in items if item]
+
+
 def _parse_directions(text: str) -> tuple[Optional[list], Optional[str]]:
     """人工风向文本 → 整数列表；逗号/中文逗号/分号/空白都当分隔符。
 
@@ -470,6 +480,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
       · synthesis_layout_standard —— true=3×Nomapping（m=1/4/10）+1×Mapping；false=单张；
       · synthesis_nomapping_config / synthesis_mapping_config / synthesis_mapping_label
         —— 与 config sheet / mapping sheet 联动的配置名与绘图元素 label；
+      · synthesis_nomapping_elements / synthesis_mapping_elements
+        —— 人工挑的配置元素清单（label 列表或逗号/分号/换行分隔文本）；空=默认
+        全部点元素。子集清单会同步过滤种子行的 element-types/高度/气象映射；
       · synthesis_wohler_list（默认 "1,4,10"）/ synthesis_mapping_wohler —— Wohler 指数；
       · synthesis_drawing_type —— Mapping 综合「绘图上的默认风机类型」；
       · synthesis_wt_type_version —— seed 的机型版本（WTTypeVersion Name/Id，可空）；
@@ -511,6 +524,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
              if _text(item.get("mastName"))]
     if not masts:
         errors.append("项目文件夹没有测风塔条目：缺 03-WT输入/01-测风塔及机位点坐标/CFT信息.txt")
+    # 本文件夹「真实存在」的测风塔名（与 config 的 element 清单同源：两者都取自
+    # CFT信息.txt 的 mast 行）。凡是按名字引用测风塔的参数都必须与它对上。
+    mast_names = [_text(item.get("mastName")) for item in masts]
     reference = masts[0] if masts else {}
     reference_mast = _text(reference.get("mastName"))
     reference_hub = _num(reference.get("hubHeight"))
@@ -1340,17 +1356,94 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     # --- config：用户自定义元素配置（Nomapping / Mapping） ---------------------
     # 配置是「元素清单」，不是元素归属：点元素由 element 步建好、绘图元素由前一步
     # mapping 建好，本步按清单建配置。所以 Mapping 清单 = 点元素 + 绘图 label。
+    # 默认两条：Nomapping=全部点元素（SYNTH m=1/4/10 共用这一条配置，靠 clone-from 变
+    # Wohler），Mapping=全部点元素+绘图 label。override 里给了元素清单就按清单收紧——
+    # 写者的 element-types 等逐元素映射要求「恰好覆盖本配置的元素」，所以子集配置的
+    # 种子行也必须同步过滤（见 _apply_seed_mappings 的 elements 参数）。
     point_labels = [row["label"] for row in rows["element"]]
+    config_elements: dict = {}
     if standard_layout and point_labels:
         if len(set(point_labels)) != len(point_labels):
             errors.append("元素 label 重复，无法生成唯一配置清单: "
                           + "、".join(point_labels))
+        if nomapping_config == mapping_config:
+            errors.append(
+                "Nomapping 与 Mapping 的配置名相同：{!r}（两条元素配置必须能区分）"
+                .format(nomapping_config))
+        if mapping_label in point_labels:
+            errors.append(
+                "绘图元素 label {!r} 与点元素同名（config 清单无法区分）".format(
+                    mapping_label))
+        extreme_reference = _text(overrides.get("synthesis_extreme_wind_reference"))
+
+        def _config_element_list(tag: str, override_key: str,
+                                 default: list, allow_drawing: bool) -> list:
+            """把 override 的元素清单校验成「本配置真实可选」的 label 列表。
+
+            空/未给 = 用默认清单（全部点元素）；显式给清单就必须是点元素的子集，
+            Mapping 额外允许绘图 label。测风塔是气象/参考塔的载体，写者会按配置里的
+            测风塔校验 reference-element / element-climatology / 极风参照，缺了会在
+            综合写者侧 LookupError——这里提前拦在生成工作簿的边界。
+            """
+            raw = overrides.get(override_key)
+            labels = _element_override_list(raw)
+            if not labels:
+                return list(default)
+            allowed = list(point_labels) + ([mapping_label] if allow_drawing else [])
+            # 绘图 label 放进 Nomapping 由下面「不能包含绘图元素」专门报错，不混进
+            # 「本文件夹不存在」的未知元素里（它确实存在，只是进错了配置）。
+            unknown = [item for item in labels if item not in allowed
+                       and not (not allow_drawing and item == mapping_label)]
+            if unknown:
+                errors.append(
+                    "{} 元素清单里有本文件夹不存在的元素：{}（可选：{}）".format(
+                        tag, "、".join(unknown), "、".join(allowed)))
+            duplicates = sorted({item for item in labels if labels.count(item) > 1})
+            if duplicates:
+                errors.append("{} 元素清单重复：{}".format(tag, "、".join(duplicates)))
+            if allow_drawing and mapping_label not in labels:
+                errors.append(
+                    "{} 元素清单必须包含绘图元素 {!r}（否则写者按无绘图元素配置处理，"
+                    "wake-mapping-computation=1 会 PRECONDITION）".format(
+                        tag, mapping_label))
+            if not allow_drawing and mapping_label in labels:
+                errors.append(
+                    "{} 是 Nomapping 配置，不能包含绘图元素 {!r}（绘图元素只能进 "
+                    "Mapping 配置）".format(tag, mapping_label))
+            if reference_mast and reference_mast not in labels:
+                errors.append(
+                    "{} 元素清单缺参考测风塔 {!r}：写者按配置里的测风塔校验气象/参考"
+                    "元素，缺了会在综合写者侧失败".format(tag, reference_mast))
+            if extreme_reference and extreme_reference in mast_names \
+                    and extreme_reference not in labels:
+                errors.append(
+                    "{} 元素清单缺极风参照测风塔 {!r}（详细设置→极风里选的那座）；"
+                    "写者要求极风参照在本配置的测风塔里".format(
+                        tag, extreme_reference))
+            return [item for item in labels if item in allowed]
+
+        nomapping_elements = _config_element_list(
+            "Nomapping（{}）".format(nomapping_config),
+            "synthesis_nomapping_elements", point_labels, allow_drawing=False)
+        mapping_elements = _config_element_list(
+            "Mapping（{}）".format(mapping_config),
+            "synthesis_mapping_elements", point_labels + [mapping_label],
+            allow_drawing=True)
+        config_elements = {nomapping_config: nomapping_elements,
+                           mapping_config: mapping_elements}
         rows["config"] = [
             {"site": site_name, "name": nomapping_config,
-             "elements": ",".join(point_labels)},
+             "elements": ",".join(nomapping_elements)},
             {"site": site_name, "name": mapping_config,
-             "elements": ",".join(point_labels + [mapping_label])},
+             "elements": ",".join(mapping_elements)},
         ]
+        if nomapping_elements != point_labels or \
+                mapping_elements != point_labels + [mapping_label]:
+            warnings.append(
+                "元素配置按人工清单生成：Nomapping {} 个元素、Mapping {} 个元素"
+                "（默认是全项目 {} 个点元素；种子行的 element-types/高度/气象映射"
+                "已按各配置清单过滤）".format(
+                    len(nomapping_elements), len(mapping_elements), len(point_labels)))
 
     # --- cfd：稳定性 / 风向 / 建模区域参数（可人工覆盖） --------------------
     # 风向不能留空：写者的自动风向靠「Climatologies.Name == Elements.Label」同名纽带
@@ -1588,28 +1681,40 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 and "compute-extreme-wind" not in row:
             row["compute-extreme-wind"] = 1
 
-    def _apply_seed_mappings(row: dict, seed: bool) -> None:
-        """首种子行：机型/气象/高度/参考塔 + 极风参照对象（写者 seed-only）。"""
+    def _apply_seed_mappings(row: dict, seed: bool,
+                             elements: Optional[list] = None) -> None:
+        """首种子行：机型/气象/高度/参考塔 + 极风参照对象（写者 seed-only）。
+
+        elements：本配置的元素 label 清单（用户自定义元素配置时传入）。写者对
+        `--element-type` 等逐元素映射要求「恰好覆盖本配置的元素」，所以这里必须按
+        配置清单过滤，不能把全项目的元素映射原样带到子集配置上（写者会 fail-closed）。
+        None = 未自定义（CaseElementConfiguration/全部点元素）。
+        """
+        member = None if elements is None else set(elements)
+        turbines_in_config = [p for p in turbine_points
+                              if member is None or _text(p.get("name")) in member]
+        masts_in_config = [item for item in masts
+                           if member is None or _text(item.get("mastName")) in member]
         if wt_type_version:
             row["wt-type-version"] = wt_type_version
-        if turbine_points:
+        if turbines_in_config:
             row["element-types"] = ";".join(
                 "{}={}".format(_text(p.get("name")), turbine_type)
-                for p in turbine_points)
+                for p in turbines_in_config)
             # 模板默认机型名（示例机型）必须清掉：不清就会与 element-types 同时出现。
             row["wind-turbine-type"] = None
             warnings.append("synthesis.wind-turbine-type 留空：写者与 element-types 互斥，"
                             "机型已按元素写入 element-types")
         else:
             row["wind-turbine-type"] = turbine_type or None
-        if masts:
+        if masts_in_config:
             # 气象按塔：写者只给测风塔建气象行（turbine 元素没有气象映射），
             # 所以这里只列 CFT；参考塔同时用 reference-element 显式钉住，不靠「省略谁」猜。
             # element-height 选的是**气象高度**（写者按 ClimatologyHeights 校验），与
             # weather.height 同源；它不是轮毂高——两者不同时写轮毂高会被写者 LookupError。
             height_pairs = ["{}={:g}".format(_text(item.get("mastName")),
                                              mast_measure_heights[_text(item.get("mastName"))])
-                            for item in masts
+                            for item in masts_in_config
                             if _text(item.get("mastName")) in mast_measure_heights]
             if height_pairs:
                 row["element-height"] = ";".join(height_pairs)
@@ -1623,16 +1728,28 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             row["element-climatology"] = ";".join(
                 "{}={}".format(_text(item.get("mastName")),
                                _text(item.get("meteoName")) or _text(item.get("mastName")))
-                for item in masts)
+                for item in masts_in_config)
             if reference_mast:
                 row["reference-element"] = reference_mast
-            if len(masts) > 1:
+            if len(masts_in_config) > 1:
                 warnings.append(
                     "synthesis.element-climatology 只覆盖测风塔（写者只对测风塔建气象行）；"
                     "映射表里的「JWD→参考塔」没有对应列可写，风机元素按配置继承参考塔气象")
         if seed:
             extreme_reference = _text(overrides.get("synthesis_extreme_wind_reference"))
-            if extreme_reference:
+            # 极风参照对象必须是本文件夹里真实存在的测风塔（与 config 清单同源）。
+            # 该值来自 project.params.json 的人工保存；项目文件夹换名/沿用旧参数时会
+            # 残留旧塔名（内网 2026-11-30：W2512960 不在 CS2512960/CS2536 里），到综合
+            # 写者才 LookupError——那时导入/建库/发 CFD 都已发生。这里在生成工作簿的
+            # 边界就 fail-closed，报错同时列可选塔名，链在第一次写库前停下。
+            if extreme_reference and extreme_reference not in mast_names:
+                errors.append(
+                    "极风参照测风对象 {!r} 不是本文件夹里的测风塔（{}）。该值来自"
+                    "「详细设置 → 极风」保存的 synthesisExtremeWindReference，"
+                    "多为项目文件夹更换/沿用旧参数留下的旧塔名；请改选或清空后重试。"
+                    .format(extreme_reference,
+                            "、".join(mast_names) if mast_names else "无测风塔条目"))
+            elif extreme_reference:
                 row["extreme-wind-reference"] = extreme_reference
                 if not _text(overrides.get("synthesis_extreme_wind_speed")):
                     warnings.append(
@@ -1643,14 +1760,15 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                     "极风参照测风对象留空：写者保持 (NULL, 0) 形状（综合1/3 口径）；"
                     "业务上一般要选一座测风塔 + 平均风速（10 分钟）再填 50 年回归风速")
 
-    def _make_seed_row(name: str, config: str, purpose: str) -> dict:
+    def _make_seed_row(name: str, config: str, purpose: str,
+                       elements: Optional[list] = None) -> dict:
         row: dict = {"site": site_name, "name": name,
                      "description": "{}（项目文件夹自动生成；{}）".format(
                          project_name, purpose),
                      "seed": True, "configuration": config,
                      "reference-climatology": reference_meteo or None}
         _apply_common(row)
-        _apply_seed_mappings(row, seed=True)
+        _apply_seed_mappings(row, seed=True, elements=elements)
         return row
 
     if not standard_layout:
@@ -1685,7 +1803,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         if mapping_wohler is None or mapping_wohler <= 0:
             errors.append("Mapping 综合的 Wohler 指数必须是正数")
             mapping_wohler = 1.0
-        nomapping_seed = _make_seed_row(names[0], nomapping_config, "Nomapping m=1")
+        nomapping_seed = _make_seed_row(
+            names[0], nomapping_config, "Nomapping m=1",
+            elements=config_elements.get(nomapping_config))
         nomapping_seed["wohler-exponent"] = wohler_values[0]
         # Nomapping 配置没有绘图元素：绘图计算开关必须显式 0（否则写者 PRECONDITION）。
         nomapping_seed["wake-mapping-computation"] = 0
@@ -1697,7 +1817,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                                "clone-from": names[0], "wohler-exponent": wohler}
             _apply_common(clone_row)
             rows["synthesis"].append(clone_row)
-        mapping_seed = _make_seed_row(mapping_name, mapping_config, "Mapping")
+        mapping_seed = _make_seed_row(
+            mapping_name, mapping_config, "Mapping",
+            elements=config_elements.get(mapping_config))
         mapping_seed["wohler-exponent"] = mapping_wohler
         # 绘图计算开关=1：配置里有绘图元素（mapping 步挂进来的），可算绘图尾流。
         mapping_seed["wake-mapping-computation"] = 1

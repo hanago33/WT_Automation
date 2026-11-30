@@ -3,7 +3,7 @@
 
 覆盖：
   1. 向导 14 个进度行都存在，进度条上限与行数一致；
-  2. 目标副本库默认名由项目文件夹派生，且天然通过副本库白名单；
+  2. 目标库默认名 = 连接配置的主库（读不到时退回写者默认库名），不再按项目派生副本库；
   3. 库状态判定：非法 / 未知 / 不存在 / 空壳 / 可用；
   4. [STEP] 日志驱动进度行，不依赖主窗口；
   5. 成功/失败的人话总结包含站点名、失败原因、回滚结论；
@@ -108,17 +108,20 @@ class WizardPanelHarness(unittest.TestCase):
             [key for key, _label in WT_Launcher.LauncherApp.WIZARD_STAGES],
             list(mup_excel_build.SHEET_ORDER))
 
-    def test_default_db_is_derived_and_whitelisted(self):
+    def test_default_db_is_connection_profile_main(self):
+        """默认目标库 = 连接配置的主库（用户 2026-11-30：不再默认副本库）。"""
         prod = WT_Launcher.LauncherApp._prod_db_name()
-        name = WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\DEMO")
-        self.assertEqual(name, prod + "_DEMO_verify")
-        self.assertTrue(name.lower().endswith(WT_Launcher.LauncherApp.COPY_DB_SUFFIXES))
-        # 中文项目名不能让库名变成怪字符；用短哈希区分不同项目，不能共用一个库
-        chinese = WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\大风场")
-        other = WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\沙河")
-        self.assertTrue(chinese.startswith(prod + "_project_"), chinese)
-        self.assertTrue(chinese.lower().endswith(WT_Launcher.LauncherApp.COPY_DB_SUFFIXES))
-        self.assertNotEqual(chinese, other)
+        with patch.object(WT_Launcher.LauncherApp, "_wizard_active_profile",
+                          return_value={"db": {"database": "MAIN_DB"}}):
+            self.assertEqual(
+                WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\DEMO"), "MAIN_DB")
+            self.assertEqual(WT_Launcher.LauncherApp._wizard_default_db(), "MAIN_DB")
+        with patch.object(WT_Launcher.LauncherApp, "_wizard_active_profile",
+                          return_value=None):
+            self.assertEqual(
+                WT_Launcher.LauncherApp._wizard_default_db(r"D:\项目\DEMO"), prod)
+        # 默认值不再随项目文件夹派生副本库后缀
+        self.assertFalse(prod.lower().endswith(WT_Launcher.LauncherApp.COPY_DB_SUFFIXES))
 
     def test_db_health_states(self):
         app = self.app
@@ -960,6 +963,131 @@ class WizardPanelHarness(unittest.TestCase):
                 pass
             getattr(dialog, "destroy")()
 
+    def test_advanced_settings_clears_stale_extreme_reference(self):
+        """旧 params 里的极风参照塔不在本项目：打开弹窗即清除并显式告警，保存回落第一塔。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {"synthesisExtremeWindReference": "W2512960"}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        self.app._wizard_open_project_preview()
+        advanced = [button for button in self._preview_buttons()
+                    if "详细设置" in str(button.cget("text"))]
+        self.assertTrue(advanced)
+        advanced[0].invoke()
+        labels = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if "Label" in child.winfo_class():
+                    labels.append(str(child.cget("text")))
+                walk(child)
+
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            walk(dialog)
+        self.assertTrue(any("W2512960" in text and "已清除" in text for text in labels),
+                        labels)
+        save = [button for button in self._preview_buttons()
+                if "保存详细设置" in str(button.cget("text"))]
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("synthesisExtremeWindReference"), "M1")
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            getattr(dialog, "destroy")()
+
+    def test_param_overrides_forward_element_config_lists(self):
+        """元素配置人工清单 → 工作簿 override：列表原样转发，空清单不传（=默认全量）。"""
+        overrides = self.app._wizard_param_overrides({
+            "synthesisNomappingElements": ["M1", "J1"],
+            "synthesisMappingElements": ["M1", "J1", "Mapping(1)"],
+        })
+        self.assertEqual(overrides["synthesis_nomapping_elements"], ["M1", "J1"])
+        self.assertEqual(overrides["synthesis_mapping_elements"],
+                         ["M1", "J1", "Mapping(1)"])
+        empty = self.app._wizard_param_overrides({
+            "synthesisNomappingElements": [], "synthesisMappingElements": [],
+        })
+        self.assertNotIn("synthesis_nomapping_elements", empty)
+        self.assertNotIn("synthesis_mapping_elements", empty)
+
+    def test_advanced_settings_element_picker_writes_config_lists(self):
+        """详细设置 → 综合 → 选择元素：清单落 project.params.json（Mapping 带绘图 label）。"""
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._preview_summary(tmp))
+        points = [{"name": "M1", "category": "CFT"},
+                  {"name": "J1", "category": "JWD"}]
+        with patch.object(wp, "collect_points", return_value=points):
+            self.app._wizard_open_project_preview()
+            advanced = [button for button in self._preview_buttons()
+                        if "详细设置" in str(button.cget("text"))]
+            self.assertTrue(advanced)
+            advanced[0].invoke()
+            pick = [button for button in self._preview_buttons()
+                    if "选择元素" in str(button.cget("text"))]
+            self.assertTrue(pick, "详细设置 → 综合设置应有「选择元素…」")
+            pick[0].invoke()
+            listboxes = []
+
+            def walk(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Listbox):
+                        listboxes.append(child)
+                    walk(child)
+
+            pickers = []
+
+            def find_toplevels(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Toplevel):
+                        pickers.append(child)
+                    find_toplevels(child)
+
+            for widget in self.root.winfo_children():
+                find_toplevels(widget)
+            pickers = [w for w in pickers if "元素配置" in str(w.title())]
+            self.assertEqual(len(pickers), 1)
+            walk(pickers[0])
+            self.assertEqual(len(listboxes), 2)
+            nom_list, map_list = listboxes
+            nom_list.selection_clear(0, tk.END)
+            nom_list.selection_set(0)            # M1
+            map_list.selection_clear(0, tk.END)
+            map_list.selection_set(0)            # M1
+            map_list.selection_set(2)            # Mapping(1)（绘图元素）
+            confirm = [button for button in self._preview_buttons()
+                       if str(button.cget("text")) == "确定"]
+            self.assertTrue(confirm)
+            confirm[0].invoke()
+            save = [button for button in self._preview_buttons()
+                    if "保存详细设置" in str(button.cget("text"))]
+            save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("synthesisNomappingElements"), ["M1"])
+        self.assertEqual(params.get("synthesisMappingElements"),
+                         ["M1", "Mapping(1)"])
+        for dialog in [w for w in self.root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]:
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            getattr(dialog, "destroy")()
+
     def test_preview_scan_without_db_only_prompts(self):
         """没填目标库时点扫描：只提示，不起扫描线程、不碰库。"""
         tmp = tempfile.mkdtemp()
@@ -988,6 +1116,86 @@ class WizardPanelHarness(unittest.TestCase):
         self.app._wizard_goto_fix()
         self.app._switch_ui_mode.assert_called_once_with(
             "simple", focus_section="terrain")
+
+    def test_resume_dispatch_state_reads_previous_manifest(self):
+        """续跑只认 manifest 里真实派发过的作业（cfd/wra 分开）。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "excel_build_manifest.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"compute": {"jobs": {"cfd": {"1": {}}}}}, fh)
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_resume_dispatch_state(tmp), (True, False))
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"compute": {"jobs": {"cfd": {"1": {}}, "wra": {"2": {}}}}}, fh)
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_resume_dispatch_state(tmp), (True, True))
+        # 没有 manifest / 坏 JSON / 空目录 → 按未派发处理，不误跳过发送。
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_resume_dispatch_state(
+                os.path.join(tmp, "nope")), (False, False))
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_resume_dispatch_state(""), (False, False))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_resume_dispatch_state(tmp), (False, False))
+
+    def test_resume_after_failure_reuses_skip_and_dispatch_state(self):
+        """失败后续跑：同库/同产物目录、vault/turbine=skip、已派发作业不重发。"""
+        from pathlib import Path
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (Path(tmp) / "excel_build_manifest.json").write_text(
+            json.dumps({"compute": {"jobs": {"cfd": {"1": {}}}}}), encoding="utf-8")
+        self.app.project_work_dir = tmp
+        self.app._wizard_last_db = "MUPLocalDb_x_verify"
+        self.app._wizard_last_out_dir = tmp
+        self.app._wizard_last_allow_prod = False
+        self.app._excel_chain_running = False
+        self.app._wizard_preparing = False
+        self.app._wizard_launch_chain = MagicMock()
+        self.app._wizard_resume_after_failure()
+        self.app._wizard_launch_chain.assert_called_once_with(
+            "MUPLocalDb_x_verify", allow_prod=False,
+            vault_on_existing="skip", turbine_on_existing="skip",
+            resume=True, resume_skip_cfd=True, resume_skip_wra=False)
+        self.assertEqual(self.app.wizard_out_var.get(), tmp)
+
+    def test_resume_without_previous_run_prompts_and_does_not_start(self):
+        self.app._wizard_last_db = ""
+        self.app._wizard_launch_chain = MagicMock()
+        self.app._wizard_resume_after_failure()
+        self.app._wizard_launch_chain.assert_not_called()
+        self.assertIn("showinfo",
+                      [call.args[0] for call in self.app._datalayer_dlg.call_args_list])
+
+    def test_simple_chain_prod_prepare_requires_usable_and_confirmed(self):
+        """分步/高级参数链写主库：库不可用拒绝且不弹确认；可用则逐字确认一次。"""
+        app = self.app
+        app._wizard_db_health = MagicMock(
+            return_value={"state": "missing", "message": "主库不存在"})
+        app._wizard_confirm_prod_write = MagicMock(return_value=True)
+        app.wizard_dry_run_var.set(False)
+        self.assertFalse(app._simple_chain_prod_prepare("t", "MUPLocalDb"))
+        app._wizard_confirm_prod_write.assert_not_called()
+
+        app._wizard_db_health = MagicMock(return_value={"state": "usable"})
+        app._wizard_prod_session_grant_for = MagicMock(return_value=None)
+        app._wizard_grant_prod_session = MagicMock()
+        self.assertTrue(app._simple_chain_prod_prepare("t", "MUPLocalDb"))
+        app._wizard_confirm_prod_write.assert_called_once()
+        app._wizard_grant_prod_session.assert_called_once_with("MUPLocalDb")
+        self.assertEqual(app._wizard_prod_confirmed_for, "MUPLocalDb")
+
+        # 试运行（apply 未勾选）不写库：可用即放行，不要求逐字确认、不记确认标记。
+        app._wizard_confirm_prod_write.reset_mock()
+        app._wizard_prod_confirmed_for = ""
+        self.assertTrue(app._simple_chain_prod_prepare(
+            "t", "MUPLocalDb", dry_run=True))
+        app._wizard_confirm_prod_write.assert_not_called()
+        self.assertEqual(app._wizard_prod_confirmed_for, "")
 
     def test_after_health_empty_db_never_starts(self):
         self.app._wizard_create_then_start = MagicMock()

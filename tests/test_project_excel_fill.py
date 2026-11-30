@@ -1030,6 +1030,64 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         self.assertEqual(rows["synthesis"][3]["wohler-exponent"], 2)
         self.assertEqual(rows["synthesis"][3]["mapping-types"], "WRA-1=WT5000D220")
 
+    def test_manual_element_lists_narrow_both_configs_and_seed_mappings(self):
+        """人工元素清单：两张配置按清单建，种子行的逐元素映射同步过滤。
+
+        写者要求 element-types / element-height / element-climatology「恰好覆盖本配置
+        的元素」；把全项目的映射原样带到子集配置上会被写者 fail-closed。
+        """
+        rows, warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {
+                "synthesis_nomapping_elements": "M1, JWD1",
+                "synthesis_mapping_elements": ["M1", "JWD2", "Mapping(1)"],
+            })
+        self.assertEqual(errors, [])
+        configs = {row["name"]: row["elements"] for row in rows["config"]}
+        self.assertEqual(configs, {"Nomapping": "M1,JWD1",
+                                   "Mapping": "M1,JWD2,Mapping(1)"})
+        nomapping, _clone4, _clone10, mapping = rows["synthesis"]
+        self.assertEqual(nomapping["element-types"], "JWD1=WT6250D220_A.4")
+        self.assertEqual(mapping["element-types"], "JWD2=WT6250D220_A.4")
+        self.assertEqual(nomapping["element-height"], "M1=180")
+        self.assertEqual(mapping["element-height"], "M1=180")
+        self.assertEqual(nomapping["element-climatology"], "M1=M1_125_Auto")
+        self.assertEqual(mapping["element-climatology"], "M1=M1_125_Auto")
+        self.assertEqual(nomapping["reference-element"], "M1")
+        self.assertEqual(mapping["reference-element"], "M1")
+        self.assertTrue(any("人工清单" in text for text in warnings), warnings)
+
+    def test_manual_element_list_rejections_are_errors(self):
+        cases = (
+            ({"synthesis_nomapping_elements": "JWD1,JWD2"}, "参考测风塔"),
+            ({"synthesis_mapping_elements": "M1,M2,JWD1,JWD2"}, "绘图元素"),
+            ({"synthesis_nomapping_elements": "M1,M2,JWD1,JWD2,Mapping(1)"},
+             "Nomapping"),
+            ({"synthesis_nomapping_elements": "M1,JWD1,NOPE"}, "NOPE"),
+            ({"synthesis_mapping_elements": "M1,M1,JWD1,Mapping(1)"}, "重复"),
+        )
+        for overrides, needle in cases:
+            _rows, _warnings, _missing, errors = fill.build_rows(
+                _summary(), SYNTH_POINTS, overrides)
+            self.assertTrue(
+                any(needle in error for error in errors), (overrides, errors))
+
+    def test_manual_element_list_must_include_extreme_reference(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {
+                "synthesis_extreme_wind_reference": "M2",
+                "synthesis_nomapping_elements": "M1,JWD1",
+            })
+        self.assertTrue(
+            any("极风参照" in error and "M2" in error for error in errors), errors)
+
+    def test_same_config_names_are_error(self):
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {
+                "synthesis_nomapping_config": "Same",
+                "synthesis_mapping_config": "Same",
+            })
+        self.assertTrue(any("配置名相同" in error for error in errors), errors)
+
     def test_bad_wohler_list_is_an_error(self):
         _rows, _warnings, _missing, errors = fill.build_rows(
             _summary(), SYNTH_POINTS, {"synthesis_wohler_list": "1,4"})
@@ -1211,6 +1269,19 @@ class TestExtremeWindOverrides(unittest.TestCase):
         _rows, warnings, _missing, _errors = fill.build_rows(
             _summary(), SYNTH_POINTS, {"synthesis_extreme_wind_reference": "M2"})
         self.assertTrue(any("50 年回归风速留空" in text for text in warnings), warnings)
+
+    def test_reference_not_in_project_masts_is_error(self):
+        """极风参照塔必须与项目文件夹解析出的测风塔同名（内网 W2512960 复发口）。"""
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"synthesis_extreme_wind_reference": "W2512960"})
+        self.assertTrue(any("极风参照测风对象" in text and "W2512960" in text
+                            for text in errors), errors)
+        # 报错要给出可选塔名，用户不用翻文件猜。
+        self.assertTrue(any("M1" in text for text in errors), errors)
+        # fail-closed：坏值绝不写进任何首种子行。
+        for row in rows["synthesis"]:
+            self.assertNotIn("extreme-wind-reference", row)
 
 
 class TestLibrarySelections(unittest.TestCase):
