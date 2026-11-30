@@ -3686,6 +3686,12 @@ class _WizardProgressBar(tk.Canvas):
         self._tone = "progress"
         self._timer_id = None
         self._destroyed = False
+        self._track_id = None
+        self._fill_id = None
+        self._sweep_soft_id = None
+        self._sweep_core_id = None
+        self._pill_id = None
+        self._text_id = None
         self.bind("<Configure>", self._on_configure)
         self.bind("<Destroy>", self._on_destroy, add="+")
 
@@ -3743,6 +3749,15 @@ class _WizardProgressBar(tk.Canvas):
         tone = str(tone or "").strip().lower()
         if tone in ("progress", "success", "danger", "warning", "info"):
             self._tone = tone
+            if not self._destroyed and self._fill_id is not None:
+                try:
+                    fill = self._tone_color()
+                    self.itemconfigure(self._fill_id, fill=fill)
+                    if self._sweep_core_id is not None:
+                        self.itemconfigure(self._sweep_core_id, fill=fill)
+                except tk.TclError:
+                    self._destroyed = True
+                    return
             self._redraw()
 
     # ── 动画 ──────────────────────────────────────────────────────────────
@@ -3826,40 +3841,83 @@ class _WizardProgressBar(tk.Canvas):
         pct = int(round(100.0 * self._value / self._maximum)) if self._maximum else 0
         return "第 {}/{} 步 · {}%".format(steps, total, max(0, min(100, pct)))
 
+    def _ensure_items(self, width, height):
+        """首次有效布局时按 z 序创建全部 Canvas item，后续仅就地更新。"""
+        if self._track_id is not None:
+            return True
+        try:
+            theme = self._theme
+            track = theme.get("border", "#e2e8f0")
+            fill = self._tone_color()
+            soft = theme.get("info_soft", fill)
+            placeholder = (0, 0, 0, 0)
+            self._track_id = self.create_polygon(
+                *placeholder, smooth=True, splinesteps=24,
+                fill=track, outline=theme.get("border_dark", track))
+            self._fill_id = self.create_polygon(
+                *placeholder, smooth=True, splinesteps=24,
+                fill=fill, outline="", state="hidden")
+            self._sweep_soft_id = self.create_polygon(
+                *placeholder, smooth=True, splinesteps=16,
+                fill=soft, outline="", state="hidden")
+            self._sweep_core_id = self.create_polygon(
+                *placeholder, smooth=True, splinesteps=16,
+                fill=fill, outline="", state="hidden")
+            self._pill_id = self.create_polygon(
+                *placeholder, smooth=True, splinesteps=16,
+                fill=theme.get("card", "#ffffff"),
+                outline=track, width=1)
+            self._text_id = self.create_text(
+                width / 2.0, height / 2.0, text=self.display_text(),
+                fill=theme.get("text", "#0f172a"),
+                font=("Microsoft YaHei UI", 8, "bold"))
+            return True
+        except tk.TclError:
+            self._destroyed = True
+            return False
+
     def _redraw(self):
         if self._destroyed:
             return
         try:
-            self.delete("all")
             width = max(1, int(self.winfo_width()))
             height = max(1, int(self.winfo_height()))
             if width <= 4 or height <= 6:
                 return  # 还没完成布局；<Configure> 会再来一次
+            if not self._ensure_items(width, height):
+                return
             theme = self._theme
             track = theme.get("border", "#e2e8f0")
             pad = 1
             x0, y0, x1, y1 = pad, pad, width - pad, height - pad
             radius = (y1 - y0) / 2.0
-            self.create_polygon(
-                self._round_rect_points(x0, y0, x1, y1, radius),
-                smooth=True, splinesteps=24,
-                fill=track, outline=theme.get("border_dark", track))
+            self.coords(self._track_id, *self._round_rect_points(x0, y0, x1, y1, radius))
+            self.itemconfigure(
+                self._track_id, fill=track, outline=theme.get("border_dark", track))
             fill = self._tone_color()
             if self._indeterminate:
-                self._draw_sweep(x0, x1, y0, y1, radius, fill, theme)
+                self.itemconfigure(self._fill_id, state="hidden")
+                self.itemconfigure(self._sweep_soft_id, state="normal")
+                self.itemconfigure(self._sweep_core_id, state="normal")
+                self._update_sweep(x0, x1, y0, y1, radius, fill, theme)
             else:
+                self.itemconfigure(self._sweep_soft_id, state="hidden")
+                self.itemconfigure(self._sweep_core_id, state="hidden")
                 span = (x1 - x0) * max(0.0, min(1.0, self._shown / self._maximum))
                 if span >= 2.0:
-                    self.create_polygon(
-                        self._round_rect_points(x0, y0, x0 + span, y1,
-                                                min(radius, span / 2.0)),
-                        smooth=True, splinesteps=24, fill=fill, outline="")
-            self._draw_caption(width, height, theme)
+                    self.coords(
+                        self._fill_id,
+                        *self._round_rect_points(
+                            x0, y0, x0 + span, y1, min(radius, span / 2.0)))
+                    self.itemconfigure(self._fill_id, fill=fill, state="normal")
+                else:
+                    self.itemconfigure(self._fill_id, state="hidden")
+            self._update_caption(width, height, theme)
         except tk.TclError:  # 窗口正在销毁：本帧丢弃
             self._destroyed = True
 
-    def _draw_sweep(self, x0, x1, y0, y1, radius, fill, theme):
-        """低亮扫光：宽软带 + 窄亮芯，cosine 缓入缓出，不做方块撞墙。"""
+    def _update_sweep(self, x0, x1, y0, y1, radius, fill, theme):
+        """低亮扫光：宽软带 + 窄亮芯，cosine 缓入缓出，就地更新坐标与填充。"""
         total = max(1.0, x1 - x0)
         band = total * (0.18 + 0.05 * math.sin(4 * math.pi * self._phase))
         band = max(total * 0.12, min(total * 0.30, band))
@@ -3868,24 +3926,29 @@ class _WizardProgressBar(tk.Canvas):
         left = x0 + travel * pos
         right = left + band
         soft = theme.get("info_soft", fill)
-        self.create_polygon(
-            self._round_rect_points(left, y0, right, y1, min(radius, band / 2.0)),
-            smooth=True, splinesteps=16, fill=soft, outline="")
+        self.coords(
+            self._sweep_soft_id,
+            *self._round_rect_points(left, y0, right, y1, min(radius, band / 2.0)))
+        self.itemconfigure(self._sweep_soft_id, fill=soft)
         core_w = band * 0.45
         core_left = left + (band - core_w) / 2.0
-        self.create_polygon(
-            self._round_rect_points(core_left, y0 + 1, core_left + core_w, y1 - 1,
-                                    min(radius, core_w / 2.0)),
-            smooth=True, splinesteps=16, fill=fill, outline="")
+        self.coords(
+            self._sweep_core_id,
+            *self._round_rect_points(
+                core_left, y0 + 1, core_left + core_w, y1 - 1,
+                min(radius, core_w / 2.0)))
+        self.itemconfigure(self._sweep_core_id, fill=fill)
 
-    def _draw_caption(self, width, height, theme):
-        """中央药丸：先落文字再按 bbox 垫底，浅/深底都可读。"""
-        text_id = self.create_text(
-            width / 2.0, height / 2.0, text=self.display_text(),
-            fill=theme.get("text", "#0f172a"),
-            font=("Microsoft YaHei UI", 8, "bold"))
-        box = self.bbox(text_id)
+    def _update_caption(self, width, height, theme):
+        """中央药丸：就地更新文字与底垫坐标，浅/深底都可读。"""
+        self.coords(self._text_id, width / 2.0, height / 2.0)
+        self.itemconfigure(
+            self._text_id,
+            text=self.display_text(),
+            fill=theme.get("text", "#0f172a"))
+        box = self.bbox(self._text_id)
         if not box:
+            self.itemconfigure(self._pill_id, state="hidden")
             return
         pad_x, pad_y = 7, 2
         px0 = max(2, box[0] - pad_x)
@@ -3893,12 +3956,14 @@ class _WizardProgressBar(tk.Canvas):
         px1 = min(width - 2, box[2] + pad_x)
         py1 = min(height - 2, box[3] + pad_y)
         pill_h = max(2.0, float(py1 - py0))
-        self.create_polygon(
-            self._round_rect_points(px0, py0, px1, py1, min(pill_h / 2.0, 8.0)),
-            smooth=True, splinesteps=16,
+        self.coords(
+            self._pill_id,
+            *self._round_rect_points(px0, py0, px1, py1, min(pill_h / 2.0, 8.0)))
+        self.itemconfigure(
+            self._pill_id,
             fill=theme.get("card", "#ffffff"),
-            outline=theme.get("border", "#e2e8f0"), width=1)
-        self.tag_raise(text_id)
+            outline=theme.get("border", "#e2e8f0"),
+            state="normal")
 
 
 class LauncherApp:
