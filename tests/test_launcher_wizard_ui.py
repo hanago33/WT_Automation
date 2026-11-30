@@ -1733,6 +1733,50 @@ class WizardPanelHarness(unittest.TestCase):
         self.app._wizard_refresh_db_list_async.assert_called_once_with(force=True)
         self.app._wizard_refresh_vault_candidates.assert_called_once()
 
+    def _find_wizard_button(self, text):
+        stack = [self.container]
+        while stack:
+            widget = stack.pop()
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Button) and text in str(child.cget("text")):
+                    return child
+                stack.append(child)
+        return None
+
+    def test_refresh_button_uses_async_refresh(self):
+        """P0-1：「刷新列表」按钮不得再同步查库。"""
+        button = self._find_wizard_button("刷新列表")
+        self.assertIsNotNone(button)
+        self.app._wizard_refresh_db_list_async = MagicMock()
+        button.invoke()
+        self.app._wizard_refresh_db_list_async.assert_called_once_with(force=True)
+
+    def test_wizard_refresh_parses_project_dir_once(self):
+        """P0-2：摘要文本与材料卡共用一次项目目录解析。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app._wizard_refresh_vault_candidates = MagicMock()
+        summary = {"project_name": "示例项目", "mast_ids": ["M1"], "turbines": [1, 2]}
+        with patch.object(WT_Launcher.wt_project_workdir_parser,
+                          "summarize_project_work_dir",
+                          return_value=summary) as summarize:
+            self.app._wizard_refresh()
+        summarize.assert_called_once()
+
+    def test_mat_card_reuses_preparsed_summary_without_reparse(self):
+        """P0-2：调用方传入 summary（含解析失败 None）时不再重复扫盘。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        with patch.object(WT_Launcher.wt_project_workdir_parser,
+                          "summarize_project_work_dir",
+                          return_value={"mast_ids": [], "turbines": []}) as summarize:
+            self.app._wizard_update_mat_card(
+                tmp, summary={"mast_ids": [], "turbines": [], "terrain_file": ""})
+            self.app._wizard_update_mat_card(tmp, summary=None)
+        summarize.assert_not_called()
+
     def test_db_health_treats_profile_declared_main_as_main(self):
         profile = {"name": "内网", "db": {"database": "PROD_PARK",
                                           "prodDbNames": ["PROD_PARK"]},

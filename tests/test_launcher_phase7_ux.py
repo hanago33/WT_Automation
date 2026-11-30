@@ -234,6 +234,28 @@ class TestLauncherPhase7UX(unittest.TestCase):
         # 验证 root.after(120, ...) 依然被调用
         app.root.after.assert_called_with(120, app._poll_output_queue)
 
+    def test_poll_output_queue_batches_log_and_limits_per_tick(self):
+        """P0-4：单 tick 最多消费 LOG_POLL_MAX_ITEMS 条，且整批只落一次日志。"""
+        import queue
+        app = make_launcher_harness()
+        app.output_queue = queue.Queue()
+        app._log_all_lines = []
+        total = WT_Launcher.LOG_POLL_MAX_ITEMS * 2 + 50
+        for i in range(total):
+            app.output_queue.put(("line", "第 {} 行".format(i)))
+        app._handle_output_line = MagicMock()
+        app._append_log_batch = MagicMock()
+
+        app._poll_output_queue()
+
+        app._append_log_batch.assert_called_once()
+        entries = app._append_log_batch.call_args[0][0]
+        self.assertEqual(len(entries), WT_Launcher.LOG_POLL_MAX_ITEMS)
+        self.assertEqual(app.output_queue.qsize(),
+                         total - WT_Launcher.LOG_POLL_MAX_ITEMS,
+                         "超出单 tick 预算的日志应留给下一 tick")
+        app.root.after.assert_called_with(120, app._poll_output_queue)
+
 
 if __name__ == "__main__":
     unittest.main()

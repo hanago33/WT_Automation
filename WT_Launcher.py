@@ -70,6 +70,11 @@ LOG_FILE = os.path.join(BASE_DIR, "wt_automation.log")
 # 监视器是小号常驻窗（只看最近动态），总控台是主窗口，用户需要一次运行的完整上下文
 # 才能用过滤条筛出某个步骤/某个错误，故取 2000 行（111 步运行约 350 行，含 DEBUG 也够用）。
 LOG_VIEW_MAX_LINES = 2000
+# 单次输出队列轮询最多消费的事件数：日志洪峰时先批量上屏，剩余留给下一 tick，
+# 避免一次 after 回调里无限 while True 卡住事件循环（P0-4）。
+LOG_POLL_MAX_ITEMS = 200
+# 向导材料卡/摘要共用一次项目目录解析的哨兵：区别于“解析失败返回 None”。
+_WIZARD_SUMMARY_UNSET = object()
 TEMPLATE_ROOT_DIR = os.path.join(BASE_DIR, "image_templates")
 CONTROL_MAP_DIR = os.path.join(BASE_DIR, "control_maps")
 TEMPLATE_INDEX_FILE = os.path.join(TEMPLATE_ROOT_DIR, "templates_index.json")
@@ -5571,7 +5576,8 @@ class LauncherApp:
             activebackground=theme["secondary_active"],
         ).pack(side=tk.LEFT, padx=(0, 4))
         tk.Button(
-            row2, text="刷新列表", command=self._wizard_refresh_db_list,
+            row2, text="刷新列表",
+            command=lambda: self._wizard_refresh_db_list_async(force=True),
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=10, pady=4,
             cursor="hand2", font=("Microsoft YaHei UI", 8),
             activebackground=theme["secondary_active"],
@@ -5968,10 +5974,16 @@ class LauncherApp:
         try:
             self._wizard_update_prod_views()
             self._wizard_update_cta_state()
-            self._wizard_update_mat_card(getattr(self, "project_work_dir", ""))
+            # 启动时 __init__ 已解析过项目摘要（parsed_project_info）：这里直接复用，
+            # 不再同步重扫项目目录；真正需要刷新时由 _wizard_refresh 统一解析一次。
+            self._wizard_update_mat_card(
+                getattr(self, "project_work_dir", ""),
+                summary=getattr(self, "parsed_project_info", _WIZARD_SUMMARY_UNSET),
+            )
         except Exception:
             pass
-        self.root.after(120, self._wizard_refresh)
+        # 刷新调度只保留 __init__ 按初始模式安排的那一次；此处不再重复 after，
+        # 否则向导首屏会跑两次 _wizard_refresh（P0-2）。
 
     def _wizard_adv_entry(self, parent, row, label, variable, browse=False):
         theme = self.theme
@@ -7923,8 +7935,10 @@ class LauncherApp:
             # 计划已落盘：失效层提示完成使命（用户若明确选择“仍要保存”缺失文件，
             # 这里也不重复警告——那是他知情的决定）。
             self._project_layer_notice = ""
-            self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
-            self._wizard_update_mat_card(work_dir)
+            summary = self._wizard_project_summary_or_none(work_dir)
+            self.wizard_project_summary_var.set(
+                self._wizard_project_summary_text(work_dir, summary=summary))
+            self._wizard_update_mat_card(work_dir, summary=summary)
             self._wizard_set_status("项目参数已保存，本次构建将使用这些值。", "info")
             dialog.destroy()
 
@@ -8700,8 +8714,13 @@ class LauncherApp:
             self.wizard_workdir_var.set("尚未选择（点左边的按钮）")
         # 站点名自动值：用户没手改时跟随项目文件夹（清除/重选都走这里收敛）
         self._refresh_wizard_site_name()
-        self.wizard_project_summary_var.set(self._wizard_project_summary_text(work_dir))
-        self._wizard_update_mat_card(work_dir)
+        # 摘要文本与材料卡共用同一次项目目录解析：一次刷新只扫一次盘（P0-2）。
+        summary = None
+        if work_dir and os.path.isdir(work_dir):
+            summary = self._wizard_project_summary_or_none(work_dir)
+        self.wizard_project_summary_var.set(
+            self._wizard_project_summary_text(work_dir, summary=summary))
+        self._wizard_update_mat_card(work_dir, summary=summary)
         has_project = bool(work_dir) and os.path.isdir(work_dir)
         for button in (getattr(self, "btn_wizard_preview", None),
                        getattr(self, "btn_wizard_reparse", None),
@@ -8725,15 +8744,17 @@ class LauncherApp:
         self._wizard_update_prod_views()
         self._wizard_update_cta_state()
 
-    def _wizard_project_summary_text(self, work_dir):
+    def _wizard_project_summary_text(self, work_dir, summary=_WIZARD_SUMMARY_UNSET):
         if not work_dir or not os.path.isdir(work_dir):
             return "尚未选择项目文件夹。站点名、中心 X/Y、半径 R 会自动从项目文件夹解析。"
-        summary = None
-        try:
-            summary = wt_project_workdir_parser.summarize_project_work_dir(
-                work_dir, getattr(self, "project_params", {}) or {})
-        except Exception:
+        if summary is _WIZARD_SUMMARY_UNSET:
+            # 未传入时自行解析；显式 None = 调用方已解析失败，不重复扫盘。
             summary = None
+            try:
+                summary = wt_project_workdir_parser.summarize_project_work_dir(
+                    work_dir, getattr(self, "project_params", {}) or {})
+            except Exception:
+                summary = None
         if not summary:
             return ("未识别到项目输入（可能缺少 03-WT输入 或参数文件）。\n"
                     "仍可继续，但生成工作簿时可能因缺少输入文件而停下。")
@@ -8754,8 +8775,12 @@ class LauncherApp:
             text += "\n⚠ " + notice
         return text
 
-    def _wizard_update_mat_card(self, work_dir):
-        """刷新步骤 1 材料就绪概览卡片 (wizard_mat_card)。"""
+    def _wizard_update_mat_card(self, work_dir, summary=_WIZARD_SUMMARY_UNSET):
+        """刷新步骤 1 材料就绪概览卡片 (wizard_mat_card)。
+
+        summary 由调用方传入时复用同一次项目目录解析结果（哨兵 = 未解析，自行解析）；
+        显式传 None 表示解析失败，不再重试，保证一次刷新只扫一次盘。
+        """
         if not hasattr(self, "wizard_mat_card"):
             return
         if not work_dir or not os.path.isdir(work_dir):
@@ -8768,7 +8793,8 @@ class LauncherApp:
                 self.wizard_mat_coverage_var.set("○ 计算域覆盖: 在“项目参数预览”里查看")
             return
 
-        summary = self._wizard_project_summary_or_none(work_dir)
+        if summary is _WIZARD_SUMMARY_UNSET:
+            summary = self._wizard_project_summary_or_none(work_dir)
         if not summary:
             if hasattr(self, "wizard_mat_site_var"):
                 self.wizard_mat_site_var.set("⚠ 站点工程: 解析失败/缺少输入")
@@ -20127,26 +20153,36 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             pass
 
     def _append_log(self, message, tag="info"):
-        """追加一行日志：先入缓冲，再按当前过滤条件决定是否上屏。
+        """追加一行日志（单行入口）：与批量入口共用同一套缓冲/过滤/裁剪逻辑。"""
+        self._append_log_batch([(message, tag)])
 
-        缓冲独立于 Text 控件 —— 切换过滤条件时要能重新筛选**全量**行，
-        而不只是当前可见的那部分。
+    def _append_log_batch(self, entries):
+        """批量追加日志：先全部入缓冲，再一次性上屏。
+
+        输出队列洪峰时（P0-4），一次性切换 Text 只读态、插入、裁剪、see(END)，
+        避免逐行 config/insert/see 把主线程拖慢。
         """
-        text = str(message).rstrip()
-        if not text:
-            return
-
         buffer = self._log_all_lines
-        buffer.append((text, tag))
+        texts = []
+        for message, tag in entries:
+            text = str(message).rstrip()
+            if not text:
+                continue
+            buffer.append((text, tag))
+            texts.append((text, tag))
+        if not texts:
+            return
         if len(buffer) > LOG_VIEW_MAX_LINES:
             del buffer[: len(buffer) - LOG_VIEW_MAX_LINES]
 
         widget = getattr(self, "log_text", None)
         if widget is None:
             return
-        if self._log_filter.matches(text):
+        visible = [(text, tag) for text, tag in texts if self._log_filter.matches(text)]
+        if visible:
             widget.config(state=tk.NORMAL)
-            widget.insert(tk.END, text + "\n", tag)
+            for text, tag in visible:
+                widget.insert(tk.END, text + "\n", tag)
             self._trim_log_view()
             widget.see(tk.END)
             widget.config(state=tk.DISABLED)
@@ -21915,35 +21951,58 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return_code = self.process.wait()
         self.output_queue.put(("exit", return_code))
 
+    def _flush_output_log_entries(self, entries):
+        """把本批日志交给批量入口；未完整构造的替身退回单行入口。"""
+        if not entries:
+            return
+        batch = getattr(self, "_append_log_batch", None)
+        if callable(batch) and hasattr(self, "_log_all_lines"):
+            batch(entries)
+            return
+        for text, tag in entries:
+            self._append_log(text, tag=tag)
+
     def _poll_output_queue(self):
+        entries = []
         try:
-            while True:
+            budget = LOG_POLL_MAX_ITEMS
+            while budget > 0:
+                budget -= 1
                 try:
                     item_type, payload = self.output_queue.get_nowait()
                 except queue.Empty:
                     break
                 if item_type == "line":
-                    self._handle_output_line(payload)
+                    line = payload.strip()
+                    if line:
+                        entries.append((line, self._tag_for_line(line)))
+                        self._handle_output_line(line)
                 elif item_type == "log":
                     message, tag = payload
-                    self._append_log(message, tag=tag)
-                elif item_type == "status":
-                    status_text, step_text = payload
-                    self.status_var.set(status_text)
-                    self.current_step_var.set(step_text)
-                elif item_type == "lan_status":
-                    q_open, m_open = payload
-                    self._apply_lan_service_status_ui(q_open, m_open)
-                elif item_type == "exit":
-                    self._handle_process_exit(payload)
+                    entries.append((message, tag))
+                else:
+                    # 非日志事件前先落日志，保持原始事件顺序。
+                    self._flush_output_log_entries(entries)
+                    entries = []
+                    if item_type == "status":
+                        status_text, step_text = payload
+                        self.status_var.set(status_text)
+                        self.current_step_var.set(step_text)
+                    elif item_type == "lan_status":
+                        q_open, m_open = payload
+                        self._apply_lan_service_status_ui(q_open, m_open)
+                    elif item_type == "exit":
+                        self._handle_process_exit(payload)
         finally:
-            self.root.after(120, self._poll_output_queue)
+            try:
+                self._flush_output_log_entries(entries)
+            finally:
+                self.root.after(120, self._poll_output_queue)
 
     def _handle_output_line(self, line):
         line = line.strip()
         if not line:
             return
-        self._append_log(line, tag=self._tag_for_line(line))
         self.process_var.set("流程进程：运行中")
         if line.startswith("[") and "] " in line:
             self.current_step_var.set(f"当前步骤：{line.split('] ', 1)[1]}")

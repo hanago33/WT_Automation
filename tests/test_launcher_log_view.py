@@ -172,6 +172,38 @@ class AppendAndBufferTests(unittest.TestCase):
         finally:
             WT_Launcher.LOG_VIEW_MAX_LINES = original
 
+    def test_batch_append_switches_state_once_for_many_lines(self):
+        """P0-4：批量入口一次 NORMAL→insert→裁剪→see→DISABLED，不逐行切换。"""
+        app = _make_app()
+        states = []
+        original_config = app.log_text.config
+
+        def counting_config(**kwargs):
+            if "state" in kwargs:
+                states.append(kwargs["state"])
+            return original_config(**kwargs)
+
+        app.log_text.config = counting_config
+        entries = [("第 %d 行" % i, "info") for i in range(500)]
+        app._append_log_batch(entries)
+
+        self.assertEqual(len(app._log_all_lines), 500)
+        self.assertEqual(len(app.log_text.lines), 500)
+        self.assertEqual(states, ["normal", "disabled"],
+                         "整批只应发生一次只读态切换")
+
+    def test_batch_append_caps_buffer_and_trims_once(self):
+        app = _make_app()
+        original = WT_Launcher.LOG_VIEW_MAX_LINES
+        try:
+            WT_Launcher.LOG_VIEW_MAX_LINES = 5
+            app._append_log_batch([("第 %d 行" % i, "info") for i in range(20)])
+            self.assertEqual(len(app._log_all_lines), 5)
+            self.assertEqual(len(app.log_text.trim_deletes), 1,
+                             "整批只应触发一次头部裁剪")
+        finally:
+            WT_Launcher.LOG_VIEW_MAX_LINES = original
+
 
 class FilterBarTests(unittest.TestCase):
     """过滤条的读取 / 清除 / 状态文案。"""
