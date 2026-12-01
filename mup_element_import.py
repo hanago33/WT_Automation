@@ -1429,6 +1429,11 @@ def run(specs: list[ElementSpec], db: str, site: Optional[str] = None,
                          pcm_id_start=pcm_id_start, on_existing=on_existing)
     if not planned.ok:
         return planned
+    if planned.code == mw.ImportCode.SKIPPED:
+        # 全部元素已存在 + --on-existing skip：build_plan 直接返回干净的 SKIPPED
+        # （data 只有 skipped 标记，没有 plan_obj）。与 run_config 同口径，原样
+        # 透传；漏挡会让「站点已含全部工作簿元素」的重跑在写者里 KeyError 崩溃。
+        return planned
     plan: ElementPlan = planned.data["plan_obj"]
     # 判别值证据分级（侧审 E-P1-1：plan.json 必须标注哪些判别值属 inference）。
     evidence = {

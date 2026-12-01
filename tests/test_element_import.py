@@ -437,6 +437,32 @@ class TestGuardsAndVerify(unittest.TestCase):
             self.assertEqual(result.code, mw.ImportCode.DB_GUARD)
             q.assert_not_called()
 
+    def test_run_returns_clean_skipped_when_all_elements_exist(self):
+        """内网 2026-12-01：站点已含全部工作簿元素 + --on-existing skip →
+        run() 必须原样透传 SKIPPED（exit 0），不能读缺失的 plan_obj 崩 KeyError。"""
+        steps = [
+            [["site-1", "test"]],
+            [["case-1"]],
+            [["cfg-1"]],
+            [["MTDElementMast", "ZM1"], ["MTDElementWindTurbine", "ZW1"]],
+        ]
+        specs = [
+            el.ElementSpec(kind="mast", label="ZM1", x=1.0, y=2.0, z=3.0),
+            el.ElementSpec(kind="turbine", label="ZW1", x=4.0, y=5.0, z=6.0,
+                           wtg="WT6250D220"),
+        ]
+        with _patch_queries(steps), \
+                mock.patch.object(mw, "is_prod_db", return_value=False), \
+                mock.patch.object(mw, "apply_ok", return_value=True), \
+                mock.patch.object(mw, "_run_sql") as run_sql:
+            result = el.run(specs, "MUPLocalDb_element_verify", site="test",
+                            apply=True, on_existing="skip")
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.code, mw.ImportCode.SKIPPED)
+        self.assertEqual(result.exit_code(), 0)
+        self.assertEqual(result.data["skipped_labels"], ["ZM1", "ZW1"])
+        run_sql.assert_not_called()
+
     def test_apply_plan_refuses_prod_db_before_write(self):
         """侧审测试缺口：apply_plan 的生产守卫此前无单测。"""
         plan = el.ElementPlan(site_id="s", site_name="t", case_id="c", config_id="cfg",
