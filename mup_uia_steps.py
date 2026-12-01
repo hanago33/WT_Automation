@@ -18,7 +18,7 @@
 条目形状
 --------
 {
-  "id": "mup.wt.open_module",
+  "id": "mup.wt.open_module.single",
   "title": "从模块枢纽进入 WT 主面板",
   "status": "observed|verified|unverified|blocked",
   "window": {"process": "MUPSmartClient.exe"},
@@ -391,6 +391,62 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+_EVIDENCE_PATH_KEYS = ("source", "tree", "report", "screenshot",
+                       "click_log", "before_tree", "after_tree")
+_EVIDENCE_SUFFIXES = (".json", ".md", ".png", ".txt", ".csv")
+
+
+def _evidence_path_value(value: Any) -> Optional[str]:
+    """从 evidence 值里取出可核对的本地路径；散文/占位文案返回 None。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if "needs real run" in text or text.startswith("http"):
+        return None
+    token = text.split()[0]
+    for sep in ("（", "(", "#"):
+        token = token.split(sep, 1)[0]
+    token = token.rstrip("；;，,。")
+    # 允许 ``path.json:123`` 这种行号引用（如 control_maps/standard/x.json:47632）
+    head, sep, tail = token.rpartition(":")
+    if sep and tail.isdigit() and head:
+        token = head
+    if "/" not in token and "\\" not in token:
+        return None
+    if not token.lower().endswith(_EVIDENCE_SUFFIXES):
+        return None
+    return token
+
+
+def evidence_path_problems(registry: dict[str, Any],
+                            root: Path | str | None = None) -> list[dict[str, str]]:
+    """列出 evidence 里指向本地但已不存在的文件；只做体检，不改状态。"""
+    base = Path(root) if root else ROOT
+    problems: list[dict[str, str]] = []
+    for step in registry["steps"]:
+        evidence = step.get("evidence") or {}
+        for key in _EVIDENCE_PATH_KEYS:
+            token = _evidence_path_value(evidence.get(key))
+            if token is None:
+                continue
+            path = Path(token)
+            if not path.is_absolute():
+                path = base / token
+            if not path.exists():
+                problems.append({"id": step["id"], "key": key, "value": token})
+    return problems
+
+
+def _cmd_check_evidence(args: argparse.Namespace) -> int:
+    registry = load_registry(args.registry)
+    problems = evidence_path_problems(registry, args.root)
+    for item in problems:
+        print("missing %-34s %-10s %s" % (item["id"], item["key"], item["value"]))
+    print("[%s] %d steps, %d 条 evidence 路径缺失" %
+          ("WARN" if problems else "OK", len(registry["steps"]), len(problems)))
+    return 1 if problems else 0
+
+
 def _cmd_add(args: argparse.Namespace) -> int:
     step = json.loads(Path(args.file).read_text(encoding="utf-8"))
     upsert_step(step, args.registry, replace=args.replace)
@@ -416,6 +472,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list").set_defaults(func=_cmd_list)
     sub.add_parser("validate").set_defaults(func=_cmd_validate)
+    check = sub.add_parser("check-evidence",
+                           help="只读体检：列出 evidence 指向但已不存在的文件")
+    check.add_argument("--root", default=None,
+                       help="相对路径的解析根（默认本仓库目录）")
+    check.set_defaults(func=_cmd_check_evidence)
     show = sub.add_parser("show")
     show.add_argument("id")
     show.set_defaults(func=_cmd_show)

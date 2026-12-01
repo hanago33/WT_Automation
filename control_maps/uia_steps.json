@@ -40,10 +40,10 @@
       ],
       "evidence": {
         "source": "flow_packages/flow_definition_创建一个新建模.json#step_1",
-        "tree": "_dispatch/synthesis_page_crawl/_wt_verify_tree_a2.json (枢纽) / _wt_verify_tree_a3b.json (点后) / _wt_verify_tree_e0.json (主面板)",
-        "report": "_dispatch/synthesis_page_crawl/cb_wt_live_verify.md",
-        "click_log": "_dispatch/synthesis_page_crawl/_wt_verify_enter_single.json",
-        "captured_at": "2026-11-11"
+        "tree": "_dispatch/verification_round5_20261114/by_probe/state_08_wt_module.json",
+        "report": "_dispatch/verification_round5_20261114/by_report.md",
+        "click_log": "needs real run（原单击回执已清理；flow step_1 记录的是双击）",
+        "captured_at": "2026-11-14"
       },
       "notes": "真机 2026-11-11（pid 14620, 1.10.0）：单击卡片中心 (1191,595)【live rect 1062,505,1321,685，勿用 flow 记录的 1447,743,1867,1034——那是最大化窗口】确实打开了 WT 模块，但 20s 内未出现后置条件 DashboardView_Button_Refresh，故 status=blocked。证据：模块标题栏 MUPMicroscaleInformationViewModel_Button_Wt 只在模块内可见（枢纽态 vis=False、点后 vis=True），而单击后唯一另一次点击命中的正是该栏的「地理信息数据」按钮，说明模块已打开。判据缺陷：卡片打开的是模块，模块恢复上次活动页签（本次=站点编辑页），主面板按钮此时不存在；点「主面板」页签后 DashboardView_Button_Refresh 立即出现（[695,130,725,160] visible/enabled）。另：判失败后绿色弧兜底会盲点像素质心（实测点到 (250,74) 把页面带偏到 GeoData），建议兜底仅在定位器未配置时启用。出厂 clicks=1 成立，无需改 WT_NODE_LOCATOR。 2026-11-11 判据修复：enter_dashboard 不再只等 DashboardView_Button_Refresh，改为模块根 MicroScaleMainView_View_Main / MicroScale_TabControl_Site 可见即算进入；且点击定位器后失败不再做绿色弧盲点。真机单击成立，status 升级为 verified。"
     },
@@ -86,9 +86,9 @@
       ],
       "evidence": {
         "source": "flow_packages/flow_definition_创建一个新建模.json#step_1 (clickKind=double, offset=(88,24))",
-        "tree": "_dispatch/synthesis_page_crawl/_wt_verify_tree_d0.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_wt_live_verify.md",
-        "click_log": "_dispatch/synthesis_page_crawl/_wt_verify_enter_double.json",
+        "tree": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
+        "click_log": "needs real run（原双击回执已清理）",
         "captured_at": "2026-11-11"
       },
       "notes": "真机 2026-11-11：双击 (1279,619)（=live 卡片中心 1191,595 + offset 88,24）同样打开 WT 模块（tree_d0：MicroScaleMainView_View_Main visible=True、模块切换栏 visible=True、MainPage_Button_Microscale visible=False），但仍未出现 DashboardView_Button_Refresh（同样因为落在上次站点页签），故 status=blocked。结论：双击相对单击无额外增益，出厂保持 clicks=1；本条仅作对照留档，不建议切到双击。 2026-11-11 判据修复后：双击同样能打开模块，但相对单击无额外增益；保留作对照，出厂仍用单击。status 从 blocked 降为 observed（不再是待修故障）。"
@@ -120,9 +120,10 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/_cap2_04_final_state.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
-        "captured_at": "2026-11-11"
+        "tree": "_dispatch/verification_round5_20261114/by_probe/state_09_site_editor.json",
+        "report": "_dispatch/verification_round5_20261114/by_report.md",
+        "captured_at": "2026-11-14",
+        "screenshot": "_dispatch/verification_round5_20261114/by_probe/06_site_test_modeling_tab.png"
       },
       "notes": "同一 aid 的页签还有 元素/绘图/CFD/综合；各自单列条目，避免用 name 之外的猜测。"
     },
@@ -153,9 +154,10 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/tree_elements.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
-        "captured_at": "2026-11-11"
+        "tree": "_dispatch/uia_forms_20261114/_04_elements_tab_tree.json",
+        "report": "_dispatch/uia_forms_20261114/cb_docs_uia_report.md",
+        "captured_at": "2026-11-14",
+        "screenshot": "_dispatch/uia_forms_20261114/_04_elements_tab.png"
       },
       "notes": "元素页的真实根是 MUPMSCElementMainView + 元素卡片 ListItem；文档里的 MUPMicroScaleElementsView 不存在。"
     },
@@ -186,9 +188,10 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/tree_cfd.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
-        "captured_at": "2026-11-11"
+        "tree": "_dispatch/verification_round5_20261114/by_probe/state_10_cfd_tab.json",
+        "report": "_dispatch/verification_round5_20261114/by_report.md",
+        "captured_at": "2026-11-14",
+        "screenshot": "_dispatch/verification_round5_20261114/by_probe/07_site_test_cfd_tab.png"
       },
       "notes": "CFD 页内有「新计算 / 结果」子页签；选中结果瓦片用 mup.cfd.select_tile。"
     },
@@ -219,9 +222,10 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/tree_synthesis.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
-        "captured_at": "2026-11-11"
+        "tree": "_dispatch/verification_round5_20261114/by_probe/state_12_synth_tab.json",
+        "report": "_dispatch/verification_round5_20261114/by_report.md",
+        "captured_at": "2026-11-14",
+        "screenshot": "_dispatch/verification_round5_20261114/by_probe/09_site_test_synthesis_tab.png"
       },
       "notes": "点开综合编辑器会生成默认参数的空白草稿（如 综合10）；未保存时生产 WRAAnalysis 不落库。"
     },
@@ -254,8 +258,8 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/_cap2_01_after_exit_synthesis.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "tree": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
         "captured_at": "2026-11-11"
       },
       "notes": "同一 aid 在树里可能出现多个实例（含 0,0,0,0 的隐藏副本）；必须用 present+enabled+visible 三前置，不能按第一个命中就点。 2026-11-11 E2E 副本库实测：CFD/综合 是 navigatable tab，进入后页签行只剩 CFD/新计算/结果；点 `TabControlWithButtons_Button_Left`（back 箭头）可返回站点页签行（建模/元素/CFD/综合）。同一按钮在编辑器全屏时也用于退出，语义是「返回上一层页签」。 2026-11-14 补充（无狗）：该 visible 前置在「元素」页签会失败——按钮在树里存在且 enabled但 vis=False (rect 0,0,0,0)，run 报 precondition_failed:visible；此时关站点页签可改用右上角 MainView_TabControl_CloseSite（X，实测成功返回主面板）。"
@@ -281,8 +285,8 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/tree_cfd_selected.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "tree": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
         "captured_at": "2026-11-11"
       },
       "notes": "用 SelectionItemPattern.Select 只选中、不点开 ResultsView；之前读不到选中态是 dump_tree.py 没记 CurrentIsSelected，不是 UIA 不提供。"
@@ -314,8 +318,8 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/_cap3b_00_before.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md",
+        "tree": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
         "captured_at": "2026-11-11"
       },
       "notes": "绘图不是顶级页签，而是元素页里的 MBAMappingViewModel 卡片/瓦片。"
@@ -346,8 +350,8 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/_cap3b_00_before.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md#11",
+        "tree": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
         "captured_at": "2026-11-11"
       },
       "notes": "实测只画出焦点边框、拿到键盘焦点，UIA 树零差异；8 个 InterestAreas_Button_Edit 仍全灰。卡片不暴露 SelectionItemPattern。codex 只读 IL：Edit 绑定 EditSelectedElementCommand，参数为祖先 MUPMSCElementListView.ElementType；CanExecute 经 MUPMSCInterestAreasViewModel 许可证门进入 MBAInterestAreasViewModel.CanEditElement，要求加载态、Explorer.SelectedData 非空且类型匹配及 PostCFD/结果引用上下文校验。真正写入 IsSelected/SelectedDatas 才会经 Explorer.SelectionChanged 刷新 Edit；空白带双击只证明焦点，未证明 VM 选中态。下一次按 codex_mapping_edit_enablement.md 单击 Mapping(1) 标题 (476,287) 后读 SelectedData 与 8 个 Edit enabled；不要重复双击盲试。无真机验证，status 保持 blocked。"
@@ -383,8 +387,8 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/mapping_title_click_evidence/before_title_click.json + after_title_click.json",
-        "report": "_dispatch/synthesis_page_crawl/specs/spec_codex_mapping_edit_enablement.md",
+        "tree": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
         "captured_at": "2026-11-11"
       },
       "notes": "offset 是 2026-11-11 窗口 [144,57,1776,975] 下卡片中心到标题中心的相对值，窗口尺寸变化后必须重算；只在 codex 给出使能链结论后使用。 2026-11-11 真机受控观测（DEMO 站点/元素页，窗口 [144,57,1776,975]）：进入元素页后 8 个 Edit 全灰；单击 Mapping(1) 标题中心 (476,287) 一次，point 来自实时 rect [225,279,728,295]，未用旧 offset。结果：卡片 RadListBoxItem 获得键盘焦点（focus False→True），但 8 个 InterestAreas_Button_Edit 仍全部 enabled=False，无 MBAMappingEditionView 出现；SelectedData/SelectedDatas 无法经 UIA 只读获得。结论：焦点≠ViewModel 选中态，本手势不能作为打开绘图编辑器的入口。codex 静态建议的下一分支是 hit-test 归属 / Case.IsLoaded / IsReadOnly / PostCFD 门值观测；但 2026-11-11 加密狗再次拔出，GUI 全部暂停，本条保持 blocked，不重复点击。 2026-11-11 加密狗插回后复测（窗口已最大化 [0,0,1920,1032]，标题中心变为 (332,230)）：① 卡片不暴露 SelectionItemPattern（Select() 抛 NoPatternInterfaceError）；② 单击标题仅获得键盘焦点，8 个 Edit 仍全灰；③ 随后发送一次 SPACE 无变化。同时刻 Add 8/8 enabled、Edit 0/8、Delete 0/8，说明许可证/加载态大体正常，缺口在 Explorer.SelectedData 未写入。证据：_dispatch/synthesis_page_crawl/_map_select_probe.json。UIA 常规手势（单击标题/双击空白/SPACE/SelectionItemPattern）均已试过且无效，不再盲试。 2026-11-11 新站对照（MUPLocalDb_e2e_gui_verify 的 E2E站，无 PostCFD 结果）：单击 Mapping1 标题后 Edit 仍 0/8、Add 8/8，卡片甚至没有拿到键盘焦点；说明这不是 DEMO 站状态导致的，而是该元素列表的 UIA 选中通路整体不成立。证据：_dispatch/synthesis_page_crawl/gui_e2e_spotcheck_result.json、gui_e2e_site_*.png。"
@@ -416,8 +420,8 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/_cap3b_00_before.json",
-        "report": "_dispatch/synthesis_page_crawl/cb_readback_element_cfd_report.md#11",
+        "tree": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/synthesis_page_crawl/ 已清理，未随仓库提交）",
         "captured_at": "2026-11-11"
       },
       "notes": "页面上有 8 个同 aid 的 Edit；真机实测全部 enabled=False，Invoke 被 WPF 拒绝。前置 enabled 未满足时台账会拒绝执行，不得盲点。codex 静态 IL：按钮 enabled 由 WPF 按 EditSelectedElementCommand.CanExecute(ElementType) 反算；CanExecute 依赖 CreateSaveDuplicateAuthorized、Case/VM 加载态、非空且类型匹配的 Explorer.SelectedData 及 ContextualValidator 的 PostCFD/映射结果引用校验。样式层可能有 !MUPMSCElementListView.IsReadOnly，但 BAML deferred 节点归属 UNKNOWN；MBAElementEditorViewModel.IsElementReadOnly 是编辑器字段只读，不是按钮门。当前运行时门值与选中态未观测，status 保持 blocked。 2026-11-11 补证：单击 Mapping(1) 标题仅把键盘焦点移到卡片，8 个 Edit 仍全灰（evidence: mapping_title_click_evidence/）。焦点变化不触发 Edit 使能，不得据此推断已选中。 2026-11-11 补证 2：最大化窗口下重测，SelectionItemPattern 不可用，SPACE 也不能把焦点转成选中；Add=8/8、Edit=0/8、Delete=0/8，编辑/删除成对灰，符合「需要 SelectedData」。下一步应在不依赖选中态的场景（新站/无 PostCFD 结果）验证 Edit，或改走非 UIA 的选中路径，需另行授权。"
@@ -459,9 +463,11 @@
         }
       ],
       "evidence": {
-        "tree": "_dispatch/synthesis_page_crawl/gui_test_site_projection/test_site_modeling.json",
-        "screenshot": "_dispatch/synthesis_page_crawl/gui_test_site_projection/test_site_modeling.png",
-        "captured_at": "2026-11-11"
+        "tree": "_dispatch/verification_round5_20261114/by_probe/state_09_site_editor.json",
+        "screenshot": "_dispatch/verification_round5_20261114/by_probe/06_site_test_modeling_tab.png",
+        "captured_at": "2026-11-14",
+        "before_tree": "_dispatch/verification_round5_20261114/by_probe/state_08_wt_module.json",
+        "report": "_dispatch/verification_round5_20261114/by_report.md"
       },
       "notes": "真机 2026-11-11（窗口最大化 [0,0,1920,1032]）：主面板 SitesExplorerView_GridView_SitesList 里单击站点名只更新右侧详情，双击才打开站点编辑器页签（MainView_TabControl_SiteName 出现对应站名）。{{SITE_NAME}} 由调用方替换；同屏站点有 test/DEMO/ExcelP0样例站，按 name 精确匹配。"
     },
@@ -495,8 +501,10 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/gui_demo_synth_flag.png",
-        "report": "_dispatch/d_batch2/coordinator_closure.md"
+        "tree": "needs real run（原记录只有截图，没有 UIA 树）",
+        "report": "_dispatch/d_batch2/coordinator_closure.md",
+        "screenshot": "_dispatch/gui_demo_synth_flag.png",
+        "captured_at": "2026-11-12"
       },
       "notes": "瓦片标题文字随综合号变化；选中后「结果」列表的编辑按钮才可用。多个综合并存时把 name 改成目标综合号。"
     },
@@ -537,8 +545,10 @@
         }
       ],
       "evidence": {
-        "tree": "_dispatch/gui_z1_edit.png",
-        "report": "_dispatch/d_batch2/coordinator_closure.md"
+        "tree": "needs real run（原记录只有截图，没有 UIA 树）",
+        "report": "_dispatch/d_batch2/coordinator_closure.md",
+        "screenshot": "_dispatch/gui_z1_edit.png",
+        "captured_at": "2026-11-12"
       }
     },
     {
@@ -579,8 +589,10 @@
         }
       ],
       "evidence": {
-        "tree": "_dispatch/gui_z1_recheck.png",
-        "report": "_dispatch/d_batch2/coordinator_closure.md"
+        "tree": "needs real run（原记录只有截图，没有 UIA 树）",
+        "report": "_dispatch/d_batch2/coordinator_closure.md",
+        "screenshot": "_dispatch/gui_z1_recheck.png",
+        "captured_at": "2026-11-12"
       },
       "notes": "展开后只显示「计算限功率」与规则表；该开关为 0 时即使库里有 CurtailmentConstraints 也不显示规则。"
     },
@@ -621,8 +633,10 @@
         }
       ],
       "evidence": {
-        "tree": "_dispatch/gui_rule1.png",
-        "report": "_dispatch/d_batch2/coordinator_closure.md"
+        "tree": "needs real run（原记录只有截图，没有 UIA 树）",
+        "report": "_dispatch/d_batch2/coordinator_closure.md",
+        "screenshot": "_dispatch/gui_rule1.png",
+        "captured_at": "2026-11-12"
       },
       "notes": "先单击规则行的名称文字选中行，再点该按钮。"
     },
@@ -655,8 +669,10 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/gui_cond_editor.png",
-        "report": "_dispatch/d_batch2/coordinator_closure.md"
+        "tree": "needs real run（原记录只有截图，没有 UIA 树）",
+        "report": "_dispatch/d_batch2/coordinator_closure.md",
+        "screenshot": "_dispatch/gui_cond_editor.png",
+        "captured_at": "2026-11-12"
       },
       "notes": "对话框内容不在主窗口 UIA 子树里；「取消」按屏幕坐标点(1168,597)关闭，不要点确定。"
     },
@@ -779,7 +795,7 @@
       "evidence": {
         "source": "本次六表单 UIA 采集（_dispatch/uia_forms_20261114/）",
         "tree": "_dispatch/uia_forms_20261114/_05_elements_mast_selected_tree.json",
-        "report": "_dispatch/cb_docs_uia_report.md（未提交）",
+        "report": "_dispatch/uia_forms_20261114/cb_docs_uia_report.md",
         "captured_at": "2026-11-14"
       },
       "notes": "真机 2026-11-14（无狗，test 站）：元素页 8 个类别瓦片 InterestAreasView_Tile_Header：配置/绘图/测风点/风机/结果点/风廓线/Lidar/中尺度单元。点击瓦片头不改变工具栏态：InterestAreas_Button_Add/_Edit/_Delete 在未选中具体元素行时保持 disabled（无狗只读或需行选中，两者未分辨，见 evidence 截图）。元素行控件：测风点/风机 = MTDPointWithHElementViewModel_TextBlock_Label/_X/_Y/_Height（实测 C1831、C1832、JWD1-JWD3）；绘图 = MBAMappingViewModel_TextBlock_Label(Mapping(1)) + _PropertyLine_Height/_Step/_XMin/_XMax；另有 MTDElementLayoutViewModel_PropertyLine_NbElements。打开本页复用 mup.site.tab.elements。绘图卡片的 3 条 blocked 历史条目（mup.mapping.*）仍成立。"
@@ -815,7 +831,7 @@
       "evidence": {
         "source": "本次六表单 UIA 采集（_dispatch/uia_forms_20261114/）",
         "tree": "_dispatch/uia_forms_20261114/_13_more_menu_tree.json",
-        "report": "_dispatch/cb_docs_uia_report.md（未提交）",
+        "report": "_dispatch/uia_forms_20261114/cb_docs_uia_report.md",
         "captured_at": "2026-11-14"
       },
       "notes": "入口手势 2026-11-14 真机 verified：主面板工具栏最右「⋮」按钮无 automation_id（无名 Image [466,73,496,103] @1920x1032，⟳ 右侧），点击其中心 (481,88) 弹出菜单——坐标取证于该窗口尺寸，尺寸变化需重算。菜单 7 项均为无名 Text（509 列，y=120/160/206/246/286/332/372）：标准导入/高级导入/包含结果导出/不包含结果导出/高级导出模式/定位到建模位置/将建模转移给另一个用户，全部 enabled。本条 selector 指向「包含结果导出」（对应 export-result 链路）；导出项本身未点击（写操作红线：会进入导出/文件对话框并可能落盘），菜单已 ESC 关闭。另注：地图右侧红条上的 MapExplorer_ToggleButton_IsExpanded [1860,80] 打开的是底图图层面板（OpenStreetMap 等），与导入导出无关，勿混淆。待有狗/业务授权后点 包含结果导出 并 dump 导出对话框控件树回填本条。"
@@ -845,7 +861,7 @@
       "evidence": {
         "source": "本次六表单 UIA 采集（_dispatch/uia_forms_20261114/）",
         "tree": "_dispatch/uia_forms_20261114/_11_dashboard_tree.json",
-        "report": "_dispatch/cb_docs_uia_report.md（未提交）",
+        "report": "_dispatch/uia_forms_20261114/cb_docs_uia_report.md",
         "captured_at": "2026-11-14"
       },
       "notes": "阻塞点 2026-11-14（无狗）：DashboardView_Button_NewSite [304,73,334,103] @1920x1032 enabled=False，其右侧▾下拉（无名 Image [336,73,366,103] + Text '▾'）同 disabled——新建入口整体不可用，「新建工程项目 vs 新建站点」的表单语义（数据层写 Projects/Sites/Cases）无法验证。已知差异备忘：GUI 按钮名为 NewSite，实际可能只建站点，待有狗会话实测后把结论写进本条 notes。DashboardSiteInfoControl_Button_OpenSite/_DeleteSite 在站点选中态为 enabled（未点，删除属红线）。导航复用 mup.wt.open_module.single（模块恢复上次页签时再点主面板页签 [96,49]）。"
@@ -891,7 +907,7 @@
       "evidence": {
         "source": "本次六表单 UIA 采集（_dispatch/uia_forms_20261114/）",
         "tree": "_dispatch/uia_forms_20261114/_03_terrain_expanded_tree.json",
-        "report": "_dispatch/cb_docs_uia_report.md（未提交）",
+        "report": "_dispatch/uia_forms_20261114/cb_docs_uia_report.md",
         "captured_at": "2026-11-14"
       },
       "notes": "真机 2026-11-14（无狗，test 与 DEMO 两站均试）：导航复用 mup.dashboard.open_site.double → mup.site.tab.modeling。地形分组在建模页「WT模块」节（与 位置/粗糙度/中微尺度耦合数据 并列）；toggle 为开合二态，重复点击会折叠（实测两次来回）。展开后数据项 SiteOrographyDataItem_Label_SourceDisplayName（test/DEMO 均 NASADEM30m）+ SiteOrographyDataItem_Button_DisplayOrography(Visualize, enabled) / _HideOrography(Hide) / SiteOrographyDataItem_PropertyLine_Unit(单位) / _Attribute。注意：present 探针在折叠态也能命中（vis=False 但在树里），判断展开态要另看 visible。"
@@ -920,8 +936,8 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a4_geodata_creator.json",
-        "report": "_dispatch/wave2026-11-16/A1_report.md"
+        "tree": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）"
       },
       "notes": "2026-11-17 有狗态仍未验证：本入口在站点编辑器建模页内，而「打开站点」这一步在后台不可达（见 A1_report 的站点门结论），所以没能到达该页。可用的等价入口已实测为 mup.geodata.open_creator（地理信息数据全局页的 GeoData_Button_Add → 同一套 文件/标题/访问级别/性质/投影系 表单），两者是不同按钮不同页，不要混用。"
     },
@@ -949,8 +965,8 @@
       ],
       "postconditions": [],
       "evidence": {
-        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a3_turbine_types.json",
-        "report": "_dispatch/wave2026-11-16/A1_report.md",
+        "tree": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）",
         "method": "只读枚举 + pattern 探测，未点击"
       },
       "notes": "有狗态 2026-11-17 重测定因（不是许可门）：同一工具栏 New enabled=True、Refresh enabled=True，而 Modify enabled=False、Delete enabled=False。已装载机型行 WT6250D220_A.4 与 WT6250D220-Test 的单元格全部是 Text 且 PATTERNS=(none)——Telerik 网格行不暴露 SelectionItemPattern，既不能 Select 也不能 SetFocus（SetFocus 抛 COMError，因主窗在 -32000 离屏态）。故 Modify 的灰是「Explorer.SelectedData 为空」即需行选中，而非无狗：许可门会把 New 一起置灰。前置 enabled 永不满足，台账执行器会拒绝 invoke，本条保持 blocked。可复用事实：机型列表含 WT6250D220_A.4 / WT6250D220-Test，列=名称|制造商|风机型号|叶轮直径(米)|高度(m)|额定功率(kW)|功率调节方式|创建日期|修改日期|创建者|所有者|访问级别。"
@@ -992,7 +1008,7 @@
       "evidence": {
         "source": "本次六表单 UIA 采集（_dispatch/uia_forms_20261114/）",
         "tree": "_dispatch/uia_forms_20261114/_08_turbine_type_page_tree.json",
-        "report": "_dispatch/cb_docs_uia_report.md（未提交）",
+        "report": "_dispatch/uia_forms_20261114/cb_docs_uia_report.md",
         "captured_at": "2026-11-14"
       },
       "notes": "真机 2026-11-14（无狗）：页内 3 个子页签 WTTMainView_TabControl_WindTurbineTypesManager(风机类型) / _ManufacturersManager(风机制造商) / _CurtailmentRulesManager(限功率规则)。工具栏 WTTypeExplorer_Button_New / _Modify / _Delete 无狗 disabled、_Refresh enabled（未点）。列表列头：名称/制造商/风机型号/叶轮直径(米)/高度(m)/额定功率(kW)/功率调节方式/创建日期/修改日期/创建者/所有者/访问级别；另有 选择列 下拉与 按风机制造商分组 复选框。实测现存行 WT6250D220-Test（型号 WT6250D220、叶轮 220.0、6250kW、变桨）。"
@@ -1034,7 +1050,7 @@
       "evidence": {
         "source": "本次六表单 UIA 采集（_dispatch/uia_forms_20261114/）",
         "tree": "_dispatch/uia_forms_20261114/_06_climatology_module_tree.json",
-        "report": "_dispatch/cb_docs_uia_report.md（未提交）",
+        "report": "_dispatch/uia_forms_20261114/cb_docs_uia_report.md",
         "captured_at": "2026-11-14"
       },
       "notes": "真机 2026-11-14（pid 27092, 1.10.1, 无狗）：点击模块页签后进入「气象数据」页 = 全局气象对象列表（列头 名称/类型/相对地表高度(米)/经度/纬度/创建日期/最后一次修改/创建者/所有者/访问级别；实测两行 C1831/testMESO），顶部工具栏 MeteoData_Button_AddNew / Climatology_Button_Edit / MeteoData_Button_Delete 均无狗 disabled，Climatology_Button_Refresh enabled（未点，避免任何意外写）。站点编辑器建模页（test 与 DEMO）均无「气象数据」分组——建模页只有 信息/位置/地形/粗糙度/中/微尺度耦合数据 五组，故站点级气象表单不存在独立分组，「气象对象窗口」统一从本页打开（见 mup.weather.open_object_editor）。"
@@ -1078,7 +1094,7 @@
       "evidence": {
         "source": "本次六表单 UIA 采集（_dispatch/uia_forms_20261114/）",
         "tree": "_dispatch/uia_forms_20261114/_07_meteo_object_window_tree.json",
-        "report": "_dispatch/cb_docs_uia_report.md（未提交）",
+        "report": "_dispatch/uia_forms_20261114/cb_docs_uia_report.md",
         "captured_at": "2026-11-14"
       },
       "notes": "真机 2026-11-14（无狗）：双击列表行名称文本（TextBlock 无独立 automation_id，行名数据绑定——换库/换对象要按实际行名改 selector）打开气象对象窗口（非独立 HWND，主视图切换）。窗口结构：一般信息（名称/访问级别 下拉/描述=MeteoData_TextBox_Description Edit/创建/最后一次保存）、位置（纬度/经度/地表海拔）、测量区间（开始/结束日期/时间段）、高度表（高度(m)/热稳定度等级/统计/时间序列/湍流/湍流强度相对标准 复选列，实测行 125m）；右侧数据页签 时间序列/频率分布表/湍流强度/湍流强度相对标准偏差（TabItem_Container, MBA.Climatology.ViewModel）。关键按钮：MeteoData_Button_Save(保存) 无狗 disabled；MeteoData_Button_ExportToCSV(导出为 csv) enabled 但红线未点；MUPClimatologyEditView_ToggleButton_ExpandGraph enabled。返回列表用 MeteoEditView_Button_GoBack（左上角箭头，实测点击成功）。"
@@ -1116,8 +1132,8 @@
         }
       ],
       "evidence": {
-        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a4_geodata_creator.json",
-        "report": "_dispatch/wave2026-11-16/A1_report.md",
+        "tree": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）",
         "method": "pywinauto UIA InvokePattern（无鼠标、无合成输入）；orca provider 的 treeText 在 TabItem 处截断，看不到本页"
       },
       "notes": "真机 2026-11-17 有狗（pid 16348）：GeoData_Button_Add enabled=True、PATTERNS=invoke。invoke 后枚举 594→596 行，新增 TabItem name=MUP.Module.GeoData.ViewModels.MUPGeographicalDataCreatorViewModel（creator 表单），GeoData_Button_Add 本身消失。表单控件：FileToAdd(文件)/TitleNewFile(标题)/AccessLevelNewFile(访问级别)/NatureNewFile(性质)/GeoData_Button_Browse(...)/投影系瓦片(无-EPSG 表：EPSG|名称|基准 三列 Text)/GeoData_Button_Apply(应用, enabled=False 直到选定文件)/MainView_TabControl_CloseCreator。注意与站点编辑器地形组的 MicroscaleGeoData_Button_AddNewGeoData 不是同一入口——后者仍需先打开站点，仍未验证。"
@@ -1158,8 +1174,8 @@
         }
       ],
       "evidence": {
-        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a4_creator_closed.json",
-        "report": "_dispatch/wave2026-11-16/A1_report.md",
+        "tree": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）",
         "method": "pywinauto UIA InvokePattern"
       },
       "notes": "真机 2026-11-17 实测：invoke 后 596→594 行，creator TabItem 消失、GeoData_Button_Add 回到列表工具栏。与 mup.geodata.open_creator 成对使用，可反复进出创建表单而不落库（未点 应用）。"
@@ -1197,8 +1213,8 @@
         }
       ],
       "evidence": {
-        "tree": "_dispatch/wave2026-11-16/_trees/a1_uia_a5_newsite_dialog.json",
-        "report": "_dispatch/wave2026-11-16/A1_report.md",
+        "tree": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）",
+        "report": "needs real run（原 _dispatch/wave2026-11-16/ 证据已清理，未随仓库提交）",
         "method": "pywinauto UIA InvokePattern"
       },
       "notes": "有狗态 2026-11-17（pid 16348，MUPLocalDb_verify）实测：DashboardView_Button_NewSite enabled=True（2026-11-14 无狗时 enabled=False，本条即那个门的有狗对照）。invoke 后新增一个 UIA Window name=创建一个新建模 rect=[749,369,1171,663]，但该 Window 的 children()==0 —— 对话框内容完全不在 UIA 树里，无法读字段、无法填值、也没有可 Invoke 的确认按钮，因此「新建工程项目 vs 新建站点」的表单语义仍无法验证。右侧 ▾ 分体下拉同刻仍 enabled=False（无名 Image + Text 标 ▾），即它不随有狗恢复。"

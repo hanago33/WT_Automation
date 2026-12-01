@@ -234,5 +234,54 @@ class UpsertTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), original)
 
 
+class EvidencePathCheckTests(unittest.TestCase):
+    def _registry(self, evidence):
+        return {"schema": 1, "steps": [_step(evidence=evidence)]}
+
+    def test_existing_paths_and_placeholders_are_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "tree.json").write_text("{}", encoding="utf-8")
+            registry = self._registry({
+                "tree": "tree.json",
+                "report": "needs real run（下一次真机采集）",
+                "source": "flow_packages/flow.json#step_1",
+            })
+            (Path(tmp) / "flow_packages").mkdir()
+            (Path(tmp) / "flow_packages" / "flow.json").write_text("{}",
+                                                                   encoding="utf-8")
+            self.assertEqual(uia.evidence_path_problems(registry, tmp), [])
+
+    def test_missing_paths_and_line_suffix_refs_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self._registry({
+                "tree": "control_maps/standard/总控件信息.json:47632",
+                "screenshot": "_dispatch/gone.png",
+            })
+            problems = uia.evidence_path_problems(registry, tmp)
+            self.assertEqual([(p["key"], p["value"]) for p in problems],
+                             [("tree", "control_maps/standard/总控件信息.json"),
+                              ("screenshot", "_dispatch/gone.png")])
+
+    def test_prose_and_bare_tokens_are_not_treated_as_paths(self):
+        registry = self._registry({
+            "source": "mup_login_auto.py:421-451",
+            "report": "现场记录",
+        })
+        self.assertEqual(uia.evidence_path_problems(registry, tempfile.gettempdir()),
+                         [])
+
+    def test_cli_exit_code_reflects_missing_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "uia_steps.json"
+            path.write_text(json.dumps({"schema": 1, "steps": [
+                _step(evidence={"tree": "_dispatch/missing.json"})]}), encoding="utf-8")
+            self.assertEqual(uia.main(["--registry", str(path), "check-evidence",
+                                       "--root", tmp]), 1)
+            (Path(tmp) / "_dispatch").mkdir()
+            (Path(tmp) / "_dispatch" / "missing.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(uia.main(["--registry", str(path), "check-evidence",
+                                       "--root", tmp]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
