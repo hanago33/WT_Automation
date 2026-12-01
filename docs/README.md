@@ -109,6 +109,28 @@
 | `Tk与Tkinter社区调研_Tk版本升级与最佳实践交叉验证_20260909.md` | Tk 版本与滚轮/渲染/增量刷新做法的社区交叉验证 |
 | `本机MUP_CFD求解器与授权门禁_REA取证_20261130.md` | 本机 REA 静态取证：求解器/调度代码存在，当前卡在 HASP/Sentinel 有效 key 与 LaunchCFD/HPC feature，非本地硬件结论 |
 | `MUP_CFD宿主化与求解器CLI调用可行性_REA挖掘_20261201.md` | REA 挖掘宿主化可行路径：薄宿主/编排优先，原生 solver 文件驱动且缺完整 CLI 契约，MTDCLIApplication 仅通用 CLI 框架 |
+| `MUP_CFD授权模块与二次开发边界_REA深挖_20261201.md` | REA 深挖四层授权模型、CFD 能力字段、本机 AccessDenied 解释与合法二次开发边界 |
+| `MUP_CFD输入输出协议_REA深挖_20261201.md` | REA 恢复 CFile XML 字段、computationPoint 写入层级、XML log 字段与求解器工作目录文件族 |
+| `MUP_CFD架构与调度链_REA深挖_20261201.md` | REA 深挖五层架构：任务块调度、计算状态机、HPC REST/WebSocket 路由、DAS 参数键与结果文件模式 |
+| `MUP_CFD命令行入口与模块注册机制_REA深挖_20261201.md` | REA 验证 CLI 框架与模块注册机制存在，但现有 CLI 宿主/命令集合是管理维护类，未发现 CFD 启动命令 |
+| `自主CFD软件宿主设计约束_从MUP逆向成果提炼_20261201.md` | 从 MUP 逆向成果提炼自主 CFD 软件设计：参数快照、工作目录、执行器抽象、结构化进度与完成门、结果资产清单 |
+| `MUP_CFD宿主化总体判断与路线图_REA综合_20261201.md` | 综合结论：本机非缺计算代码/非硬件首要，推荐薄宿主复用 MUP 调度入口，直接调用原生 solver 需完整契约与授权 |
+| `MUP_CFD状态机与HPC_REST_WS补遗_REA_20261201.md` | 补遗：ComputationStatus 七态、HPC REST 资源/查询参数、WS UpdateList state/progress 消息模型与自主执行器启发 |
+| `MUP_CFD薄宿主原型与真实下发链_证据复核_20261201.md` | 证据复核：仓库已有 `tools/mup_host` 反射宿主；`Add` 只建块、`Start(false,0)` 才真下发，历史记录有集群真下发证据 |
+| `MUP_CFD求解器实参与后处理错误码补遗_REA_20261201.md` | 补遗：恢复脱敏实参模板 `"<cfdId>" "0" "<grdFile>" "<procId>" "NO_TRACE"`，确认 `DASCFDExecutionParameters` 预设置对象与 logout `message` 错误码分支 |
+| `MUP_CFD_CFile_XML_Schema方法级还原_REA_20261201.md` | REA 方法级还原三套 CFile XML 写入格式、字段顺序、坐标相对化、Urban label 规则与 logout 7+1 字段模型 |
+| `MUP_CFD参数快照到求解器输入映射_REA深挖_20261201.md` | REA 对照 40+77 参数快照与序列工厂调用边，恢复脱敏实参模板、已证实参数落点、HPC ExePath 边界与未知映射 |
+| `MUP_CFD_HPC_REST端点方法级映射_REA_20261201.md` | REA 方法级恢复 HPC REST 端点片段、作业状态过滤、WS UpdateList 消息模型与不可用的 newobj/throw 能力 |
+| `MUP_CFD状态与错误码字典_REA_20261201.md` | REA 恢复 ComputationStatus 数值与四组状态集合、logout/后处理错误码族、三层终态判定门 |
+| `MUP_CFD宿主反射接口契约_源码复核_20261201.md` | 源码复核宿主环境变量、退出码、反射入口、Add/Start 真下发链、事件 schema 与可复用宿主 API 抽象 |
+| `MUP_CFD本地真实DR_XML与结果文件族实测_20261201.md` | 本机真实结果侧样例：32 个 DR XML、89 个叶子字段、完整结果文件族与 Collect 齐套门价值 |
+| `MUP_CFD参数键到真实DR字段对账_20261201.md` | 117 金样参数键与真实 DR XML 对账：93 直接映射、24 未见、KL/KEPS 条件字段边界 |
+| `MUP_CFD原生求解器入口与模块边界复核_REA_20261201.md` | REA 复核 DASSolver 无导出、HASP/OpenMP 静态导入、托管层无 P/Invoke，确认裸调只是 argv+文件协议 |
+| `MUP_CFD薄宿主产品化设计_接口分层与证据门禁_20261201.md` | 自主 CFD 宿主 MVP 设计：七接口、三类适配器、版本门禁、JSONL 事件、三层终态门与合法边界 |
+| `MUP_CFD_logout状态字符串与错误码语义补强_REA_20261201.md` | REA 方法级补强 logout 七字段顺序、status 的 Enum.Parse 边界、2003/2025 资源键、HPC01/HPC02/HPC99# 规则与 HPC JobState 映射 |
+| `MUP_CFD参数XML写入链方法级还原_REA_20261201.md` | REA 确认 117 键字典来自 DASCFDModel、DR 写入链在托管层，输入参数 XML 文件名只在原生 solver 中出现 |
+| `MUP_CFD输入侧样例补充搜索结论_20261201.md` | 补充搜索确认仍无 CFile/参数 XML/logout/stopjob 样例；默认参数 INI 仅作键集合旁证 |
+| `MUP_CFD套壳可行性与全链自动化指导_评估交接_20261201.md` | 汇总套壳成功率判断、绕 license/裸调边界、当前 WT 全链构建七接口与三层门落地建议 |
 | `UI提案_全链构建重构.md` | 全链构建页及子页面 UI/UX 重构方案 v1.2（P0 已实施；P1/P2 为后续路线） |
 | `UI提案_分步执行同步与数据层交互.md` | 分步执行↔全链步骤对映、数据层写入交互调查稿 |
 
