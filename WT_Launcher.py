@@ -5466,6 +5466,32 @@ class LauncherApp:
             # ── 低频数据层入口：默认折叠，「更多 ▾」在本卡片内展开/收起（不持久化） ──
             extra = self._build_datalayer_extra_controls(key, dl_card, dl_actions)
 
+            # ── 卡内结果区：成功不再弹窗打断，结果留在卡片里可回看/复制 ──
+            # 初始不 pack；首次有结果时才显示（并自动展开本卡片的单步修复区）。
+            dl_result = tk.Frame(dl_card, bg=dl_card["bg"])
+            result_head = tk.Frame(dl_result, bg=dl_card["bg"])
+            result_head.pack(fill=tk.X, anchor="w")
+            tk.Label(
+                result_head, text="最近一次结果",
+                font=("Microsoft YaHei UI", 8, "bold"),
+                bg=dl_card["bg"], fg=theme["muted"],
+            ).pack(side=tk.LEFT)
+            copy_btn = tk.Button(
+                result_head, text="复制", command=lambda k=key: self._copy_datalayer_result(k),
+                bg=dl_card["bg"], fg=theme["primary"], relief=tk.FLAT,
+                padx=6, pady=1, cursor="hand2", font=("Microsoft YaHei UI", 8),
+                activebackground=theme["secondary_active"],
+            )
+            copy_btn.pack(side=tk.RIGHT)
+            result_text = tk.Text(
+                dl_result, height=6, wrap="word", relief=tk.FLAT, borderwidth=0,
+                bg=theme.get("panel", "#ffffff"), fg=theme["text"],
+                font=("Microsoft YaHei UI", 9), padx=8, pady=6,
+                highlightthickness=1, highlightbackground=theme["border"],
+                state=tk.DISABLED,
+            )
+            result_text.pack(fill=tk.X, pady=(4, 0), anchor="w")
+
             section_widgets[key] = {
                 "frame": card,
                 "top_bar": top_bar,
@@ -5479,6 +5505,9 @@ class LauncherApp:
                 "datalayer_extra": extra,
                 "datalayer_toggle": dl_toggle,
                 "datalayer_visible": False,
+                "datalayer_result": dl_result,
+                "datalayer_result_text": result_text,
+                "datalayer_result_shown": False,
             }
             self._simple_cards.append((sec, card))
 
@@ -11270,6 +11299,52 @@ class LauncherApp:
             except Exception:
                 pass
 
+    def _datalayer_show_result(self, section_key, text):
+        """把本次结果写进卡片结果区；返回是否展示成功（False 时调用方沿用弹窗）。
+
+        结果区位于单步修复面板内，面板收起时先自动展开——用户点了按钮，结果
+        必须看得见；展开动作不持久化，不改变任何门禁/写库判定。
+        """
+        widgets = getattr(self, "_simple_section_widgets", {}) or {}
+        w = widgets.get(section_key) if isinstance(widgets, dict) else None
+        if not isinstance(w, dict):
+            return False
+        frame = w.get("datalayer_result")
+        box = w.get("datalayer_result_text")
+        if frame is None or box is None:
+            return False
+        try:
+            box.configure(state=tk.NORMAL)
+            box.delete("1.0", tk.END)
+            box.insert("1.0", str(text or ""))
+            box.configure(state=tk.DISABLED)
+            if not w.get("datalayer_result_shown"):
+                frame.pack(fill=tk.X, anchor="w", pady=(8, 0))
+                w["datalayer_result_shown"] = True
+            if not w.get("datalayer_visible"):
+                self._toggle_datalayer_section(section_key)
+            if not w.get("datalayer_visible"):
+                # 展开失败（控件缺失/异常）：退回弹窗，绝不静默丢结果。
+                return False
+        except tk.TclError:
+            return False
+        return True
+
+    def _copy_datalayer_result(self, section_key):
+        widgets = getattr(self, "_simple_section_widgets", {}) or {}
+        w = widgets.get(section_key) if isinstance(widgets, dict) else None
+        box = w.get("datalayer_result_text") if isinstance(w, dict) else None
+        if box is None:
+            return
+        try:
+            text = box.get("1.0", tk.END).strip()
+            root = getattr(self, "root", None)
+            root.clipboard_clear()
+            root.clipboard_append(text)
+            self._append_log("结果已复制到剪贴板。", tag="system")
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg("showerror", "复制结果", "复制失败：{}".format(exc))
+
     def _wrap_datalayer_button(self, section_key, button, method_name):
         def _on_click():
             self._set_datalayer_status(section_key, "执行中", "info")
@@ -15326,12 +15401,18 @@ class LauncherApp:
                 ok_count = sum(1 for _, ok, _ in results if ok)
                 all_ok = (ok_count == len(results) and len(results) > 0)
                 self._set_datalayer_status("weather", "完成" if all_ok else "失败", "success" if all_ok else "danger")
-                messagebox.showinfo(
-                    "数据层录入",
-                    "完成：{}/{} 成功\n\n{}".format(
-                        ok_count, len(results),
-                        "\n".join("{}: {}".format(n, d) for n, _, d in results)),
-                    parent=getattr(self, "root", None))
+                report = "完成：{}/{} 成功\n\n{}".format(
+                    ok_count, len(results),
+                    "\n".join("{}: {}".format(n, d) for n, _, d in results))
+                if all_ok and self._datalayer_show_result("weather", report):
+                    return
+                if all_ok:
+                    messagebox.showinfo("数据层录入", report,
+                                        parent=getattr(self, "root", None))
+                else:
+                    self._datalayer_show_result("weather", report)
+                    messagebox.showerror("数据层录入", report,
+                                         parent=getattr(self, "root", None))
 
             self.root.after(0, _finish)
 
@@ -15439,19 +15520,21 @@ class LauncherApp:
                 self._append_log("风机类型数据层录入 {}：{}".format(
                     spec.name, detail), tag="success" if ok else "error")
                 if ok:
-                    messagebox.showinfo(
-                        "数据层录入",
+                    report = (
                         "风机类型 {} 已写入 {} 并通过写后校验。\n\nwttype_id={}".format(
-                            spec.name, db, res.data.get("plan", {}).get("wttype_id", "")),
-                        parent=getattr(self, "root", None))
+                            spec.name, db, res.data.get("plan", {}).get("wttype_id", "")))
+                    if self._datalayer_show_result("turbine", report):
+                        return
+                    messagebox.showinfo("数据层录入", report,
+                                        parent=getattr(self, "root", None))
                 else:
                     rollback = res.data.get("rollback", "") if res else ""
-                    messagebox.showerror(
-                        "数据层录入",
-                        "风机类型 {} 写入失败：{}\n{} ".format(
-                            spec.name, detail,
-                            "\n回滚脚本：{}".format(rollback) if rollback else ""),
-                        parent=getattr(self, "root", None))
+                    report = "风机类型 {} 写入失败：{}\n{} ".format(
+                        spec.name, detail,
+                        "\n回滚脚本：{}".format(rollback) if rollback else "")
+                    self._datalayer_show_result("turbine", report)
+                    messagebox.showerror("数据层录入", report,
+                                         parent=getattr(self, "root", None))
 
             self.root.after(0, _finish)
 
@@ -15552,20 +15635,22 @@ class LauncherApp:
                 self._append_log("地形数据层录入 {}：{}".format(
                     spec.terrain_name, detail), tag="success" if ok else "error")
                 if ok:
-                    messagebox.showinfo(
-                        "数据层录入",
+                    report = (
                         "地形 {} 已写入 {} 并通过写后校验（GeoData+Files 两行，与 GUI 金样同构）。\n\n"
                         "geodata_id={}".format(spec.terrain_name, db,
-                                               res.data.get("plan", {}).get("geodata_id", "")),
-                        parent=getattr(self, "root", None))
+                                               res.data.get("plan", {}).get("geodata_id", "")))
+                    if self._datalayer_show_result("terrain", report):
+                        return
+                    messagebox.showinfo("数据层录入", report,
+                                        parent=getattr(self, "root", None))
                 else:
                     rollback = res.data.get("rollback", "") if res else ""
-                    messagebox.showerror(
-                        "数据层录入",
-                        "地形 {} 写入失败：{}\n{} ".format(
-                            spec.terrain_name, detail,
-                            "\n回滚脚本：{}".format(rollback) if rollback else ""),
-                        parent=getattr(self, "root", None))
+                    report = "地形 {} 写入失败：{}\n{} ".format(
+                        spec.terrain_name, detail,
+                        "\n回滚脚本：{}".format(rollback) if rollback else "")
+                    self._datalayer_show_result("terrain", report)
+                    messagebox.showerror("数据层录入", report,
+                                         parent=getattr(self, "root", None))
 
             self.root.after(0, _finish)
 
@@ -16648,15 +16733,206 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         state["alive"] = False
         return True
 
-    def _datalayer_ask_site(self, label, work_dir, default=""):
+    def _datalayer_modal_ready(self):
+        """真实 Tk 根 + 主题齐备时才弹自绘对话框；单测/无头环境退回 simpledialog。"""
+        return (isinstance(getattr(self, "root", None), tk.Misc)
+                and bool(getattr(self, "theme", None)))
+
+    def _datalayer_query_names(self, db, sql, what):
+        """只读候选查询：失败只记 warning 并返回 []（候选为空 = 纯手输，不阻断）。"""
+        db = str(db or "").strip()
+        if not db or not sql:
+            return []
+        try:
+            ok, out, err = mup_sql.run_sql(db, sql, timeout=6)
+        except Exception as exc:  # noqa: BLE001 —— 配置类异常同样降级手输
+            ok, out, err = False, "", str(exc)
+        if not ok:
+            self._append_log(
+                "{}候选读取失败（改为手输，不影响写入）：{}".format(
+                    what, str(err or "").strip()),
+                tag="warning")
+            return []
+        names = []
+        for line in str(out or "").splitlines():
+            name = line.strip()
+            if name and name.upper() != "NULL" and name not in names:
+                names.append(name)
+        return names
+
+    def _datalayer_site_names(self, db):
+        """dbo.Sites.Name 候选（只读）。查询不到一律降级为手输。"""
+        return self._datalayer_query_names(
+            db, "SET NOCOUNT ON; SELECT Name FROM dbo.Sites ORDER BY Name;", "站点")
+
+    def _datalayer_case_names(self, db, site):
+        """指定站点下 dbo.Cases.Name 候选（只读）；站点名走 mw._sql_text 同口径转义。"""
+        site = str(site or "").strip()
+        if not site or not str(db or "").strip():
+            return []
+        import mup_weather_import as mw
+        sql = ("SET NOCOUNT ON; SELECT c.Name FROM dbo.Cases c "
+               "JOIN dbo.Sites s ON s.Id = c.Parent_Id "
+               "WHERE s.Name = {} ORDER BY c.Name;".format(mw._sql_text(site)))
+        return self._datalayer_query_names(db, sql, "工况")
+
+    def _datalayer_ask_editable(self, label, prompt, candidates, initial=""):
+        """可编辑下拉：有候选可直接选，也可手输（空库/查询失败即纯输入框）。
+
+        无头环境（测试用 MagicMock root）退回与原来完全一致的 askstring，
+        保证既有按提示词路由的用例不变。
+        """
+        initial = "" if initial is None else str(initial)
+        root = getattr(self, "root", None)
+        if not self._datalayer_modal_ready():
+            return simpledialog.askstring(label, prompt, initialvalue=initial, parent=root)
+        theme = self.theme
+        try:
+            dialog = tk.Toplevel(root)
+        except tk.TclError:
+            return simpledialog.askstring(label, prompt, initialvalue=initial, parent=root)
+        dialog.title(label)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 520, 190)
+
+        body = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text=prompt, bg=theme["bg"], fg=theme["text"],
+            font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
+            wraplength=wt_dpi.scale(460),
+        ).pack(fill=tk.X)
+        var = tk.StringVar(value=initial)
+        combo = ttk.Combobox(
+            body, textvariable=var, values=list(candidates or []),
+            font=("Microsoft YaHei UI", 9),
+        )
+        combo.pack(fill=tk.X, pady=(10, 0))
+        if initial and candidates and initial not in candidates:
+            combo.set(initial)
+
+        state = {"value": None, "alive": True}
+
+        def _close(_event=None):
+            if not state["alive"]:
+                return
+            state["alive"] = False
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        def _ok(_event=None):
+            state["value"] = var.get().strip()
+            _close()
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM, pady=(10, 0))
+        wt_theme.create_flat_button(
+            buttons, text="取消", command=_close, tone="subtle",
+            font=("Microsoft YaHei UI", 9), padx=14, pady=4,
+        ).pack(side=tk.RIGHT)
+        wt_theme.create_flat_button(
+            buttons, text="确定", command=_ok, tone="primary",
+            font=("Microsoft YaHei UI", 9), padx=16, pady=4,
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+        dialog.bind("<Return>", _ok)
+        dialog.bind("<Escape>", _close)
+        dialog.protocol("WM_DELETE_WINDOW", _close)
+        combo.focus_set()
+        root.wait_window(dialog)
+        return state["value"]
+
+    def _datalayer_ask_select(self, label, prompt, choices, initial=None):
+        """只读单选列表；choices=[(value, text)]。无头环境退回 askstring(初值)。"""
+        choices = [(str(value), str(text)) for value, text in (choices or [])]
+        if not choices:
+            return None
+        values = [value for value, _text in choices]
+        chosen = str(initial) if initial is not None else values[0]
+        index = values.index(chosen) if chosen in values else 0
+        root = getattr(self, "root", None)
+        if not self._datalayer_modal_ready():
+            return simpledialog.askstring(
+                label, prompt, initialvalue=values[index], parent=root)
+        theme = self.theme
+        try:
+            dialog = tk.Toplevel(root)
+        except tk.TclError:
+            return simpledialog.askstring(
+                label, prompt, initialvalue=values[index], parent=root)
+        dialog.title(label)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.configure(bg=theme["bg"])
+        wt_dpi.geometry(dialog, 560, 210)
+
+        body = tk.Frame(dialog, bg=theme["bg"], padx=16, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body, text=prompt, bg=theme["bg"], fg=theme["text"],
+            font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
+            wraplength=wt_dpi.scale(500),
+        ).pack(fill=tk.X)
+        var = tk.StringVar(value=choices[index][1])
+        combo = ttk.Combobox(
+            body, textvariable=var, values=[text for _value, text in choices],
+            state="readonly", font=("Microsoft YaHei UI", 9),
+        )
+        combo.current(index)
+        combo.pack(fill=tk.X, pady=(10, 0))
+
+        state = {"value": None, "alive": True}
+
+        def _close(_event=None):
+            if not state["alive"]:
+                return
+            state["alive"] = False
+            try:
+                dialog.grab_release()
+            except Exception:
+                pass
+            dialog.destroy()
+
+        def _ok(_event=None):
+            idx = combo.current()
+            state["value"] = values[idx] if 0 <= idx < len(values) else None
+            _close()
+
+        buttons = tk.Frame(body, bg=theme["bg"])
+        buttons.pack(fill=tk.X, side=tk.BOTTOM, pady=(10, 0))
+        wt_theme.create_flat_button(
+            buttons, text="取消", command=_close, tone="subtle",
+            font=("Microsoft YaHei UI", 9), padx=14, pady=4,
+        ).pack(side=tk.RIGHT)
+        wt_theme.create_flat_button(
+            buttons, text="确定", command=_ok, tone="primary",
+            font=("Microsoft YaHei UI", 9), padx=16, pady=4,
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+        dialog.bind("<Return>", _ok)
+        dialog.bind("<Escape>", _close)
+        dialog.protocol("WM_DELETE_WINDOW", _close)
+        combo.focus_set()
+        root.wait_window(dialog)
+        return state["value"]
+
+    def _datalayer_ask_site(self, label, work_dir, default="", db=""):
         """站点名：默认取工程目录基名（与离线导出同一解析口径），允许用户改。
 
         `default` 非空时以它为首选值（综合接口用 "DEMO"：只有 DEMO 站有 CFD 结果金样）。
+        `db` 给定时列出 dbo.Sites.Name 候选供点选；查询失败/空库仍是可手输框。
         """
         base = os.path.basename(str(work_dir or "").rstrip("\\/")).strip()
-        value = simpledialog.askstring(
+        candidates = []
+        if db and self._datalayer_modal_ready():
+            # 只有真正弹自绘下拉时才查库：无头/单测环境不得触发 SQL 子进程。
+            candidates = self._datalayer_site_names(db)
+        value = self._datalayer_ask_editable(
             label, "站点名（dbo.Sites.Name，默认取工程目录基名）：",
-            initialvalue=default or base, parent=getattr(self, "root", None))
+            candidates, default or base)
         if value is None:
             return ""
         value = value.strip() or (default or base)
@@ -16664,6 +16940,60 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._datalayer_dlg("showinfo", label, "无法从工程目录名得到站点名，请重新填写。")
             return ""
         return value
+
+    def _datalayer_ask_case(self, label, db, site, default="", prompt=None):
+        """工况名下拉（dbo.Cases.Name 候选）；取消返回 None，空串原样返回交给调用方。"""
+        prompt = prompt or "工况名或 Cases.Id（站点只有一个工况时留空自动取）："
+        candidates = []
+        if site and self._datalayer_modal_ready():
+            candidates = self._datalayer_case_names(db, site)
+        value = self._datalayer_ask_editable(label, prompt, candidates, default)
+        if value is None:
+            return None
+        return value.strip()
+
+    def _datalayer_ask_synthesis_number(self, candidates, rows=None):
+        """离线导出综合号：优先从实际存在的综合卡里单选；无候选时保持原来的手输。"""
+        numbers = []
+        for value in candidates or []:
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if number > 0 and number not in numbers:
+                numbers.append(number)
+        numbers.sort()
+        if not numbers or not self._datalayer_modal_ready():
+            # 无候选或没有真实窗口：保持原来的手输入口（测试/无头语义不变）。
+            return simpledialog.askinteger(
+                "离线导出", "综合号（如 2 / 3 / 4）", initialvalue=2, minvalue=1,
+                parent=getattr(self, "root", None))
+        info = {}
+        for row in rows or []:
+            try:
+                info[int(row.get("n"))] = row
+            except (TypeError, ValueError, AttributeError):
+                continue
+        initial = 2 if 2 in numbers else numbers[0]
+        choices = []
+        for number in numbers:
+            row = info.get(number) or {}
+            detail = "  ".join(part for part in (
+                str(row.get("date") or "").strip(),
+                ("Hour {}".format(row.get("hour")) if str(row.get("hour") or "").strip() else ""),
+                ("ErrorCode {}".format(row.get("error")) if str(row.get("error") or "").strip() else ""),
+            ) if part)
+            choices.append((str(number),
+                            "综合 {}{}".format(number, "（{}）".format(detail) if detail else "")))
+        picked = self._datalayer_ask_select(
+            "离线导出", "综合号（从该项目实际存在的综合卡中选择）：",
+            choices, initial=str(initial))
+        if picked is None:
+            return None
+        try:
+            return int(picked)
+        except (TypeError, ValueError):
+            return None
 
     @classmethod
     def _cfd_stability_value(cls, text):
@@ -16963,8 +17293,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             ok = bool(res and res.ok and not crash)
             self._set_datalayer_status(sec, "完成" if ok else "失败", "success" if ok else "danger")
         if res is None:
-            self._append_log("{}：{}".format(label, crash), tag="error")
-            self._datalayer_dlg("showerror", label, "{}失败\n{}".format(label, crash))
+            crash_text = "{}失败：{}".format(label, crash)
+            self._append_log(crash_text, tag="error")
+            if sec:
+                self._datalayer_show_result(sec, crash_text)
+            self._datalayer_dlg("showerror", label, crash_text)
             return
         for issue in res.issues or []:
             self._append_log("{} issue：{} {}".format(label, issue.code, issue.message),
@@ -16972,13 +17305,25 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._append_log("{}：{}".format(label, res.message),
                          tag="success" if res.ok else "error")
         text = self._datalayer_result_text(res)
+        data = res.data if isinstance(getattr(res, "data", None), dict) else {}
+        rollback = data.get("rollback")
+        rollback_bad = bool(isinstance(rollback, dict)
+                            and rollback.get("executed") and not rollback.get("ok"))
         if res.ok:
             plain = self._datalayer_plain_summary(lock_attr, res, target_db=target_db)
             if plain:
                 text = plain + "\n\n" + text
-            self._datalayer_dlg("showinfo", label, "{}完成\n\n{}".format(label, text))
+            result_text = "{}完成\n\n{}".format(label, text)
+            shown = bool(sec) and self._datalayer_show_result(sec, result_text)
+            # 成功且卡内结果区可用：不再弹窗打断；回滚失败仍需强提示。
+            if shown and not rollback_bad:
+                return
+            self._datalayer_dlg("showinfo", label, result_text)
         else:
-            self._datalayer_dlg("showerror", label, "{}失败\n\n{}".format(label, text))
+            result_text = "{}失败\n\n{}".format(label, text)
+            if sec:
+                self._datalayer_show_result(sec, result_text)
+            self._datalayer_dlg("showerror", label, result_text)
 
     # ── ⚡ 全链构建（高级参数）：项目文件夹 → 注入工作簿 → mup_excel_build.run_chain ──
     # 与「数据层录入」共享同一条红线（默认 dry-run、副本库直写、主库须授权+逐字
@@ -17694,7 +18039,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             label, self._datalayer_default_db("site"), allow_prod=True)
         if not db:
             return
-        site = self._datalayer_ask_site(label, work_dir)
+        site = self._datalayer_ask_site(label, work_dir, db=db)
         if not site:
             return
         description = simpledialog.askstring(
@@ -17790,13 +18135,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("element"), allow_prod=True)
         if not db:
             return
-        site = self._datalayer_ask_site(label, work_dir)
+        site = self._datalayer_ask_site(label, work_dir, db=db)
         if not site:
             return
-        case = simpledialog.askstring(
-            label, "计算案例名（站点下的 dbo.Cases.Name）：",
-            initialvalue=mup_element_import.DEFAULT_CASE_NAME,
-            parent=getattr(self, "root", None))
+        case = self._datalayer_ask_case(
+            label, db, site, default=mup_element_import.DEFAULT_CASE_NAME,
+            prompt="计算案例名（站点下的 dbo.Cases.Name）：")
         if not case or not case.strip():
             return
         config = simpledialog.askstring(
@@ -18119,13 +18463,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("config"), allow_prod=True)
         if not db:
             return
-        site = self._datalayer_ask_site(label, work_dir)
+        site = self._datalayer_ask_site(label, work_dir, db=db)
         if not site:
             return
-        case = simpledialog.askstring(
-            label, "计算案例名（站点下的 dbo.Cases.Name）：",
-            initialvalue=mup_element_import.DEFAULT_CASE_NAME,
-            parent=getattr(self, "root", None))
+        case = self._datalayer_ask_case(
+            label, db, site, default=mup_element_import.DEFAULT_CASE_NAME,
+            prompt="计算案例名（站点下的 dbo.Cases.Name）：")
         if case is None:
             return
         case = case.strip()
@@ -18219,7 +18562,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("mapping"), allow_prod=True)
         if not db:
             return
-        site = self._datalayer_ask_site(label, work_dir)
+        site = self._datalayer_ask_site(label, work_dir, db=db)
         if not site:
             return
         bounds = self._datalayer_mapping_default_bounds(work_dir)
@@ -18417,13 +18760,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("cfd"), allow_prod=True)
         if not db:
             return
-        site = self._datalayer_ask_site(label, work_dir)
+        site = self._datalayer_ask_site(label, work_dir, db=db)
         if not site:
             return
-        case = simpledialog.askstring(
-            label, "工况名或 Cases.Id（站点只有一个工况时留空自动取；"
-                   "多个工况必须选，否则 exit 7）：",
-            initialvalue="", parent=getattr(self, "root", None))
+        case = self._datalayer_ask_case(
+            label, db, site,
+            prompt="工况名或 Cases.Id（站点只有一个工况时留空自动取；"
+                   "多个工况必须选，否则 exit 7）：")
         if case is None:
             return
         direction_text = simpledialog.askstring(
@@ -18539,7 +18882,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("synth"), allow_prod=True)
         if not db:
             return
-        site = self._datalayer_ask_site(label, work_dir, default="DEMO")
+        site = self._datalayer_ask_site(label, work_dir, default="DEMO", db=db)
         if not site:
             return
         if site.upper() != "DEMO":
@@ -18549,9 +18892,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     "验证过「有 CFD 结果」的形状；非 DEMO 站点大概率返回 exit 7"
                     "（缺前置条件）。\n\n仍要继续？".format(site)):
                 return
-        case = simpledialog.askstring(
-            label, "工况名或 Cases.Id（站点只有一个工况时留空自动取）：",
-            initialvalue="", parent=getattr(self, "root", None))
+        case = self._datalayer_ask_case(
+            label, db, site,
+            prompt="工况名或 Cases.Id（站点只有一个工况时留空自动取）：")
         if case is None:
             return
         # 新建方式（2026-11-13 P1-1）：高级映射 6 参数（2026-11-24 加 mapping-types）
@@ -18753,12 +19096,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         db = self._datalayer_ask_copy_db(label, self._datalayer_default_db("roughness"), allow_prod=True)
         if not db:
             return
-        site = self._datalayer_ask_site(label, work_dir)
+        site = self._datalayer_ask_site(label, work_dir, db=db)
         if not site:
             return
-        case = simpledialog.askstring(
-            label, "工况名（站点下有多个 Case 时必填，留空单工况自动取）：",
-            initialvalue="", parent=getattr(self, "root", None))
+        case = self._datalayer_ask_case(
+            label, db, site,
+            prompt="工况名（站点下有多个 Case 时必填，留空单工况自动取）：")
         if case is None:
             return
         case = case.strip() or None
@@ -19208,11 +19551,6 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             return
         site = os.path.basename(work_dir.rstrip("\\/")) or "site"
         out_dir = os.path.join(work_dir, "04-WT输出")
-        synthesis = simpledialog.askinteger(
-            "离线导出", "综合号（如 2 / 3 / 4）", initialvalue=2, minvalue=1,
-            parent=getattr(self, "root", None))
-        if not synthesis:
-            return
 
         try:
             vault_root = mup_vault_export.resolve_vault_root()
@@ -19257,23 +19595,56 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     stamp = datetime.fromtimestamp(item["latest_mtime"]).strftime("%Y-%m-%d %H:%M")
                     rows.append("{}. {}   综合{}   {}".format(
                         index, item["case"], item["syntheses"], stamp))
-                choice = simpledialog.askstring(
-                    "选择要导出的项目",
-                    "按项目名「{}」没有匹配到 Case。Vault 中有 {} 个项目：\n\n{}\n\n"
-                    "请输入序号或粘贴 CaseGUID：".format(site, len(cases), "\n".join(rows)),
-                    parent=getattr(self, "root", None))
-                if not choice:
-                    return
-                token = choice.strip()
-                if token.isdigit() and 1 <= int(token) <= len(cases):
-                    case_prefix = cases[int(token) - 1]["case"]
-                elif mup_offline_export.is_case_guid(token):
-                    case_prefix = token.lower()
+                if self._datalayer_modal_ready():
+                    # 真实窗口：单选列表（不再要求用户记序号/粘 GUID）。
+                    picked = self._datalayer_ask_select(
+                        "选择要导出的项目",
+                        "按项目名「{}」没有匹配到 Case。Vault 中有 {} 个项目，"
+                        "请选择要导出的项目：".format(site, len(cases)),
+                        [(item["case"], rows[idx]) for idx, item in enumerate(cases)],
+                        initial=cases[0]["case"])
+                    if picked is None:
+                        return
+                    if not mup_offline_export.is_case_guid(picked):
+                        messagebox.showerror("离线导出", "无效的选择：{}".format(picked),
+                                             parent=getattr(self, "root", None))
+                        return
+                    case_prefix = picked.lower()
                 else:
-                    messagebox.showerror("离线导出", "无效的选择：{}".format(token),
-                                         parent=getattr(self, "root", None))
-                    return
+                    # 无头/测试环境：保留原「序号或 GUID」输入语义。
+                    choice = simpledialog.askstring(
+                        "选择要导出的项目",
+                        "按项目名「{}」没有匹配到 Case。Vault 中有 {} 个项目：\n\n{}\n\n"
+                        "请输入序号或粘贴 CaseGUID：".format(site, len(cases), "\n".join(rows)),
+                        parent=getattr(self, "root", None))
+                    if not choice:
+                        return
+                    token = choice.strip()
+                    if token.isdigit() and 1 <= int(token) <= len(cases):
+                        case_prefix = cases[int(token) - 1]["case"]
+                    elif mup_offline_export.is_case_guid(token):
+                        case_prefix = token.lower()
+                    else:
+                        messagebox.showerror("离线导出", "无效的选择：{}".format(token),
+                                             parent=getattr(self, "root", None))
+                        return
                 case_note = "用户手动选择"
+
+        # ---- 1.5) 综合号：从该项目实际存在的综合卡里选，避免盲填不存在的卡 ----
+        try:
+            synthesis_rows = self._simple_query_synthesis_numbers(case_prefix)
+        except Exception as exc:  # noqa: BLE001 —— 查询失败回退手输，不阻断导出
+            self._append_log("综合卡候选查询失败（改为手输）：{}".format(exc), tag="warning")
+            synthesis_rows = None
+        synthesis_candidates = []
+        for row in synthesis_rows or []:
+            try:
+                synthesis_candidates.append(int(row.get("n")))
+            except (TypeError, ValueError, AttributeError):
+                continue
+        synthesis = self._datalayer_ask_synthesis_number(synthesis_candidates, synthesis_rows)
+        if not synthesis:
+            return
 
         # ---- 2) 定位源 .wrp，拿到真实的综合卡与机位信息 ----
         try:
@@ -19395,6 +19766,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._set_datalayer_status("export_result", "完成" if ok else "失败", "success" if ok else "danger")
         if error or result is None:
             self._simple_gate_log("离线导出失败：{}".format(error), "error")
+            self._datalayer_show_result("export_result", "离线导出失败\n\n{}".format(error))
             messagebox.showerror("离线导出失败", str(error),
                                  parent=getattr(self, "root", None))
             return
@@ -19415,8 +19787,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             "PASS" if gate.get("format_ok") else "FAIL", freshness, context_note))
         if result.warnings:
             lines.append("提示：" + "；".join(result.warnings[:2]))
-        messagebox.showinfo("离线导出完成", "\n".join(lines),
-                            parent=getattr(self, "root", None))
+        report = "\n".join(lines)
+        if not self._datalayer_show_result(
+                "export_result", "离线导出完成\n\n{}".format(report)):
+            messagebox.showinfo("离线导出完成", report,
+                                parent=getattr(self, "root", None))
 
     def _simple_export_after_gate(self, ctx, frame, root, expected_ns):
         """综合门通过后：Vault 直取 → manifest 双计数 → 生成并挂载残余 GUI 流。
