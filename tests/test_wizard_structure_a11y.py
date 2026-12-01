@@ -165,6 +165,52 @@ class WizardLibraryDrawerTests(_WizardPanelBase):
         self.assertEqual(calls, [1])
 
 
+class WizardPanelModuleTests(_WizardPanelBase):
+    """P2：向导面板抽离成 wt_wizard_panel 后，方法与行为保持一字不变。"""
+
+    def test_build_panel_delegates_to_module(self):
+        import wt_wizard_panel
+
+        captured = {}
+
+        def _fake(app, parent, **kwargs):
+            captured["app"] = app
+            captured["parent"] = parent
+            captured.update(kwargs)
+            return "ok"
+
+        with patch.object(wt_wizard_panel, "build_wizard_panel", _fake):
+            result = self.app._build_wizard_panel(self.container)
+        self.assertEqual(result, "ok")
+        self.assertIs(captured["app"], self.app)
+        self.assertIs(captured["parent"], self.container)
+        for key in ("progress_bar", "wheel_router", "summary_unset",
+                    "scrollregion_scheduler"):
+            self.assertIn(key, captured)
+
+    def test_card_and_adv_entry_helpers_delegate(self):
+        import wt_wizard_panel
+
+        card, body = self.app._wizard_card(
+            self.app._wizard_step1_card, "9", "标题", "副标题")
+        self.assertIsInstance(card, tk.Frame)
+        self.assertIsInstance(body, tk.Frame)
+        self.assertTrue(callable(wt_wizard_panel.wizard_adv_entry))
+
+    def test_panel_attributes_survive_the_move(self):
+        # 移动前就存在的属性名一个都不能少（外部与单测按名取用）
+        for name in ("_wizard_canvas", "_wizard_inner", "wizard_drawer_toggle",
+                     "wizard_library_drawer", "wizard_sub_actions_frame",
+                     "wizard_mat_card", "wizard_db_combo", "wizard_vault_combo",
+                     "wizard_notes_toggle", "wizard_notes_collapsible",
+                     "wizard_timeline_frame", "wizard_extra_steps_bar",
+                     "wizard_prod_warning_box", "wizard_prod_grant_bar",
+                     "wizard_advanced_frame", "btn_wizard_advanced",
+                     "btn_wizard_start", "btn_wizard_stop", "btn_wizard_detailed",
+                     "wizard_result_frame", "wizard_fail_reason_card"):
+            self.assertTrue(hasattr(self.app, name), name)
+
+
 class PreflightDecisionCardTests(_WizardPanelBase):
     """P2：预检同名冲突 → 表格化决策卡（逐行单选 + 全局一键）。"""
 
