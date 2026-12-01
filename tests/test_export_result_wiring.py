@@ -667,8 +667,11 @@ class TestExportResultStep(unittest.TestCase):
         path = self._book()
         real_run_probe = sr.run_probe
 
-        def _force_unknown(query_rows, db, name, site_name=None, params=None):
-            hits = real_run_probe(query_rows, db, name, site_name, params)
+        def _force_unknown(query_rows, db, name, site_name=None, params=None,
+                           skip_soft=False):
+            # 2026-12-01：步前 ready 预检传 skip_soft=True，桩要原样转发。
+            hits = real_run_probe(query_rows, db, name, site_name, params,
+                                  skip_soft=skip_soft)
             for hit in hits:
                 if hit["probe"] == "export_result_outputs":
                     hit["status"] = sr.STATUS_UNKNOWN
