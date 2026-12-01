@@ -636,6 +636,38 @@ SEED_ONLY_MAPPING_COLUMNS = ("element-types", "element-climatology", "element-he
                              "mapping-types", "wt-type-version",
                              "element-versions", "mapping-versions")
 
+# 2026-12-01（内网综合步）：seed=true 与 clone-from 同填时判为克隆，这些列是模板
+# 第 2 行（样例 seed 行）继承来的残留，写者克隆路径一律 INPUT 拒，链内直接不传。
+# height 不在写者 seed_only 里（克隆可用它覆盖源 SelectedHeight），但继承来的 80
+# 是模板示例数值，按克隆语义「只改 Wohler」不保留——冲突裁决时一并忽略并告警。
+SYNTHESIS_CONFLICT_CLONE_IGNORED = (
+    "height", "reference-climatology", "reference-element",
+    "computation-id-from", "extreme-wind-reference", "wind-turbine-type",
+    "clear-extreme-wind-reference",
+) + SEED_ONLY_MAPPING_COLUMNS
+
+
+def synthesis_effective_channel(row: dict) -> tuple:
+    """综合行实际通道 ``("seed" | "clone", conflict)``。
+
+    旧版生成器（2026-12-01 前）经 `_write_workbook` 把模板第 2 行（样例 seed 行）的
+    seed=TRUE / reference-climatology=M1 / height=80 默认值合并进每条克隆行，出现
+    ``seed=true`` 与 ``clone-from`` 同填；编排器原先按 seed 单选，clone-from 被静默
+    丢弃，行实际跑种子通道（多塔配置随后报「必须用 --element-climatology」）。
+
+    裁决按「哪条通道有实质输入」：
+      · 9 个 seed-only 映射列任一非空 → 种子（用户填了种子映射；写者不接受克隆
+        行带这些列）；
+      · 全空 → 克隆（clone-from 是显式意图，seed 与其它 seed-only 标量是模板继承）。
+    冲突由 validate 以告警呈现，不静默。
+    """
+    seed = bool(row.get("seed"))
+    clone = bool(row.get("clone-from"))
+    if seed and clone:
+        filled = any(row.get(column) for column in SEED_ONLY_MAPPING_COLUMNS)
+        return ("seed" if filled else "clone", True)
+    return ("seed" if seed else "clone", False)
+
 # curtailment（2026-11-10 接入）：一行=一条限功率规则。列名照抄 --curtailment-json
 # 的 payload 键（analysis/bind_elements/rules[].*），condition 子对象的四个键平铺成
 # 四列（datasense/operator/value_min/value_max）——Excel 里没有嵌套，接口侧按 group 重建。
@@ -1890,7 +1922,7 @@ def _synthesis_mapping_config_warnings(tables: dict[str, list[dict]],
         return False
 
     for row in tables.get("synthesis", []) or []:
-        if not row.get("seed"):
+        if synthesis_effective_channel(row)[0] != "seed":
             continue
         site = str(row.get("site") or default_site or "").strip()
         if not site:
@@ -1990,7 +2022,7 @@ def _synthesis_seed_climatology_gaps(tables: dict[str, list[dict]],
     if not config_masts:
         return
     for row in tables.get("synthesis", []) or []:
-        if not row.get("seed"):
+        if synthesis_effective_channel(row)[0] != "seed":
             continue
         where = "synthesis 第 {} 行".format(row.get("_row", "?"))
         site = str(row.get("site") or default_site or "").strip()
@@ -2354,22 +2386,31 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
 
     for row in tables.get("synthesis", []):
         where = "synthesis 第 {} 行".format(row["_row"])
-        if row.get("seed"):
-            if row.get("clone-from"):
-                # 2026-12-01（内网 synthesis 第 11 步失败复盘）：编排器按
-                # `seed ? --seed : --clone-from` 单选，seed=true 时 clone-from 被
-                # 静默丢弃——行看起来是克隆行（描述/名字都像），实际跑的是种子
-                # 通道，于是 reference-climatology=占位、element-climatology 空白
-                # 的行会在多塔配置上报「必须用 --element-climatology」。这是两个
-                # 通道的选择冲突，不是值缺失，必须在这里点名。
-                errors.append("{} seed=true 与 clone-from 同时填写：编排器只传 --seed"
-                              "（clone-from 被忽略，不会克隆）。要走克隆就清掉 seed，"
-                              "要种子就清掉 clone-from".format(where))
+        channel, conflict = synthesis_effective_channel(row)
+        if conflict:
+            # 2026-12-01（内网 synthesis 第 11 步失败复盘）：旧版生成器把模板第 2 行
+            # （样例 seed 行）的 seed=TRUE / reference-climatology=M1 / height=80 继承进
+            # 克隆行。按「哪条通道有实质输入」显式裁决并告警（不静默）：seed-only 映射
+            # 已填 → 种子；全空 → 克隆（clone-from 是显式意图，其余是模板残留）。
+            ignored = [column for column in SYNTHESIS_CONFLICT_CLONE_IGNORED
+                       if row.get(column) is not None
+                       and row.get(column) != "" and row.get(column) is not False]
+            if channel == "seed":
+                warnings.append("{} seed=true 与 clone-from 同时填写：seed-only 映射已填，"
+                                "判为种子行，忽略 clone-from".format(where))
+            else:
+                detail = "（{}）".format(
+                    "、".join("{}={!r}".format(column, row.get(column))
+                             for column in ignored)) if ignored else ""
+                warnings.append("{} seed=true 与 clone-from 同时填写（旧版生成器把模板 "
+                                "seed 默认值继承进克隆行）：按 clone-from 判为克隆，"
+                                "忽略 seed 及 seed-only 列{}".format(where, detail))
+        if channel == "seed":
             if not row.get("reference-climatology"):
                 errors.append("{} seed=true 需要 reference-climatology（--seed 必填）".format(where))
         elif not row.get("clone-from"):
             errors.append("{} 非 seed 行必须给 clone-from（克隆通道）".format(where))
-        if not row.get("seed"):
+        if channel != "seed":
             # 结构性判据（2026-11-13 P2-2，owner 是编排器持有的 seed 列）：克隆行填了
             # 7 个 seed-only 映射列之一时写者必 INPUT 拒，这里提前到 validate 阶段报行号。
             # 只判「列归属」，不复制写者的重复/存在性/高度校验。错误语义沿用
@@ -3087,11 +3128,19 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
     elif sheet == "synthesis":
         for row in rows:
             argv: list[str] = []
+            channel, conflict = synthesis_effective_channel(row)
+            if conflict and channel == "clone":
+                # 2026-12-01：旧版生成器继承形态裁决为克隆后，seed-only 列（含模板
+                # height=80）一律不传——写者克隆路径本就拒收 seed-only flag，传了只会把
+                # 「已裁决」变成写者 INPUT。validate 已按行号告警列出被忽略的值。
+                row = dict(row)
+                for column in SYNTHESIS_CONFLICT_CLONE_IGNORED:
+                    row[column] = None
             _flag(argv, "site", _site_of(row))
             _flag(argv, "case", row.get("case"))
             _flag(argv, "name", row.get("name"))
             _flag(argv, "description", row.get("description"))
-            if row.get("seed"):
+            if channel == "seed":
                 argv.append("--seed")
             else:
                 _flag(argv, "clone-from", row.get("clone-from"))
@@ -3777,7 +3826,7 @@ def _downgrade_seed_pcm_blocking(tables: dict, blocking: list[dict],
 
     seed_pcm_sites: set[str] = set()
     for row in tables.get("synthesis") or []:
-        if not row.get("seed"):
+        if synthesis_effective_channel(row)[0] != "seed":
             continue
         site = str(row.get("site") or default_site or "").strip()
         if not site or site not in created_sites:

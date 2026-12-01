@@ -2252,17 +2252,46 @@ class TestSeedMultimastClimatologyPrecheck(unittest.TestCase):
                                 "element-climatology": None})
         self.assertEqual(errors, [])
 
-    def test_seed_and_clone_from_conflict_blocks(self):
+    def test_seed_and_clone_from_conflict_resolves_to_clone(self):
         """2026-12-01 内网 -m4 行的真实形态：seed=true 与 clone-from 同时填。
 
-        编排器按 seed 单选通道，clone-from 被静默丢弃，行看起来是克隆行、实际
-        走种子通道。必须点名这个冲突，否则又落到「多塔必须逐塔指定气象」。
+        旧版生成器把模板第 2 行（样例 seed 行）的 seed=TRUE / reference-climatology=M1 /
+        height=80 继承进克隆行。seed-only 映射全空 ⇒ 按 clone-from 判克隆：validate
+        只告警（列出行号与被忽略的值），argv 发 --clone-from、不发 seed-only 列。
         """
-        errors, _ = eb.validate_tables(
-            self._tables({"clone-from": "WT自动化测试"}), [])
-        conflict = [item for item in errors if "clone-from 被忽略" in item]
-        self.assertEqual(len(conflict), 1, errors)
+        tables = self._tables({"clone-from": "WT自动化测试",
+                               "reference-climatology": "M1",
+                               "wind-turbine-type": "WT6250D220-Sample",
+                               "height": 80})
+        errors, warnings = eb.validate_tables(tables, [])
+        conflict = [item for item in warnings if "判为克隆" in item]
+        self.assertEqual(len(conflict), 1, warnings)
         self.assertIn("synthesis 第 2 行", conflict[0])
+        self.assertIn("reference-climatology='M1'", conflict[0])
+        self.assertIn("height=80", conflict[0])
+        # 该行不再按种子报「多塔必须逐塔指定气象」。
+        self.assertEqual([item for item in errors if "element-climatology" in item], [])
+        argv = eb.build_argv("synthesis", tables["synthesis"], "MUPLocalDb_x_verify",
+                             False, "样例站", [], None, None)[0]
+        self.assertIn("--clone-from", argv)
+        self.assertNotIn("--seed", argv)
+        for flag in ("--reference-climatology", "--wind-turbine-type", "--height"):
+            self.assertNotIn(flag, argv)
+
+    def test_seed_and_clone_from_conflict_with_seed_mapping_keeps_seed(self):
+        """9 个 seed-only 映射列有值时，冲突判种子（用户按种子行填了映射）。"""
+        tables = self._tables({"clone-from": "WT自动化测试",
+                               "element-climatology": "CS2512960=A"})
+        errors, warnings = eb.validate_tables(tables, [])
+        conflict = [item for item in warnings if "判为种子" in item]
+        self.assertEqual(len(conflict), 1, warnings)
+        self.assertIn("synthesis 第 2 行", conflict[0])
+        self.assertEqual([item for item in errors if "element-climatology" in item], [])
+        argv = eb.build_argv("synthesis", tables["synthesis"], "MUPLocalDb_x_verify",
+                             False, "样例站", [], None, None)[0]
+        self.assertIn("--seed", argv)
+        self.assertNotIn("--clone-from", argv)
+        self.assertIn("--element-climatology", argv)
 
 
 if __name__ == "__main__":

@@ -1100,7 +1100,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `site` / `case` / `name` / `description` | str | | |
-| `seed` | bool | | true = 表单直建首种子；留空/false = 必须给 `clone-from`。**两者不能同时填**：链按 `seed ? --seed : --clone-from` 单选，同填时 `clone-from` 被忽略——`validate_tables` 直接报错（2026-12-01） |
+| `seed` | bool | | true = 表单直建首种子；留空/false = 必须给 `clone-from`。正常生成的工作簿二者互斥；旧版生成器继承形态（两者同填）由 `validate_tables` 告警并按「哪条通道有实质输入」裁决：seed-only 映射列有值→种子，全空→克隆（2026-12-01） |
 | `clone-from` | str | | 同 case 既有综合 |
 | `configuration` / `stability` | str/int | | |
 | `density` / `altitude` / `sector-step` | float | | |
@@ -1228,8 +1228,10 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
   `reference-climatology` / `reference-element` / `computation-id-from` /
   `extreme-wind-reference` / `wind-turbine-type` 与上面 9 列，对 seed 行压空
   `clone-from`。**此前生成的工作簿**的 -m4/-m10 行可能带着 `seed=TRUE`（clone-from
-  被编排器忽略、实际跑种子通道）；`validate_tables` 现在会在 validate 阶段以
-  「seed=true 与 clone-from 同时填写」报行号——清掉该行 seed（走克隆）或重新生成工作簿。
+  被编排器忽略、实际跑种子通道）；`validate_tables` 现在以告警列出该行与被忽略的值，
+  并按「9 个 seed 映射列有值→种子，全空→克隆」裁决：判克隆时 argv 只发 `--clone-from`，
+  seed-only 列（含继承的 `height=80`）一律不传——旧工作簿无需手工改也能按克隆意图重跑；
+  重新生成工作簿则从源头不再出现该形态。
 
 `mapping-types`（绘图默认机型，2026-11-24）额外语义：
 
