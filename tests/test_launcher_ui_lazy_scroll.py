@@ -5,10 +5,15 @@
 - 启动仅构造默认模式面板；
 - 连续触发 20 次 <Configure>，bbox("all") 仅执行 1 次。
 """
+import os
+import tempfile
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import WT_Launcher
+import wt_dpi
+import wt_theme
+from _tk_support import shared_tk_root
 
 
 class TestScrollregionScheduler(unittest.TestCase):
@@ -122,6 +127,118 @@ class TestRunReportViewDeferred(unittest.TestCase):
 
         self.assertIs(app.current_run_report, report)
         self.assertEqual(app.run_report_step_items, [])
+
+
+class TestLauncherRealLazyBuildAndStyles(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+        wt_dpi.compute_scale(cls.root, override=1.0)
+        wt_theme.get_theme_manager().init_theme(cls.root)
+
+    def _make_real_app(self, tmpdir):
+        win = self.tk.Toplevel(self.root)
+        win.withdraw()
+        self.addCleanup(win.destroy)
+        state_file = os.path.join(tmpdir, "launcher_state.json")
+        patcher = patch.object(WT_Launcher, "LAUNCHER_STATE_FILE", state_file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        app = WT_Launcher.LauncherApp(win)
+        return app
+
+    def test_init_builds_only_wizard_and_switches_build_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._make_real_app(tmp)
+            self.assertEqual(app._built_ui_modes, {"wizard"})
+            self.assertEqual(app.simple_frame.winfo_children(), [])
+            self.assertEqual(app.advanced_frame.winfo_children(), [])
+            self.assertTrue(app._wizard_inner.bind("<Configure>"))
+
+            with patch.object(
+                app, "_build_simple_panel", wraps=app._build_simple_panel
+            ) as build_simple, patch.object(
+                app, "_build_advanced_panel", wraps=app._build_advanced_panel
+            ) as build_adv:
+                app._switch_ui_mode("simple")
+                self.assertEqual(app._built_ui_modes, {"wizard", "simple"})
+                self.assertTrue(hasattr(app, "simple_section_vars"))
+                build_simple.assert_called_once()
+
+                app._switch_ui_mode("advanced")
+                self.assertEqual(app._built_ui_modes, {"wizard", "simple", "advanced"})
+                self.assertTrue(hasattr(app, "log_text"))
+                self.assertTrue(hasattr(app, "start_button"))
+                build_adv.assert_called_once()
+
+                # 再次切回不再重复构建
+                app._switch_ui_mode("simple")
+                app._switch_ui_mode("advanced")
+                build_simple.assert_called_once()
+                build_adv.assert_called_once()
+
+    def test_lazy_attribute_access_ensures_mode_without_attribute_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._make_real_app(tmp)
+            self.assertEqual(app._built_ui_modes, {"wizard"})
+
+            # 直接访问未构建模式的属性应自动按需构建，不抛 AttributeError
+            log_widget = app.log_text
+            self.assertIsNotNone(log_widget)
+            self.assertIn("advanced", app._built_ui_modes)
+
+            sec_vars = app.simple_section_vars
+            self.assertIsInstance(sec_vars, dict)
+            self.assertIn("simple", app._built_ui_modes)
+
+    def test_build_failure_shows_visible_error_and_does_not_swallow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._make_real_app(tmp)
+            with patch.object(
+                app, "_build_simple_panel", side_effect=RuntimeError("mock build boom")
+            ):
+                with self.assertRaises(RuntimeError):
+                    app._switch_ui_mode("simple")
+            self.assertNotIn("simple", app._built_ui_modes)
+            self.assertEqual(app.ui_mode_var.get(), "wizard")
+            self.assertIn("失败", app.status_var.get())
+            self.assertTrue(
+                any("mock build boom" in line for line, _tag in app._log_all_lines)
+            )
+
+    def test_wizard_and_simple_scrollbars_use_modern_flat_style(self):
+        pal = wt_theme.get_palette()
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self._make_real_app(tmp)
+            app._switch_ui_mode("simple")
+
+            def _collect_scrollbars(widget):
+                out = []
+                for child in widget.winfo_children():
+                    if isinstance(child, self.tk.Scrollbar):
+                        out.append(child)
+                    out.extend(_collect_scrollbars(child))
+                return out
+
+            for container in (app.wizard_frame, app.simple_frame):
+                bars = _collect_scrollbars(container)
+                self.assertTrue(bars, f"{container} 应包含现代滚动条")
+                for sb in bars:
+                    self.assertEqual(str(sb.cget("relief")), self.tk.FLAT)
+                    self.assertEqual(int(sb.cget("bd")), 0)
+                    self.assertEqual(sb.cget("bg"), pal["toolbar"])
+                    self.assertEqual(sb.cget("troughcolor"), pal["bg"])
+
+    def test_modern_scrollbar_width_scales_with_dpi(self):
+        orig_scale = wt_dpi.get_scale()
+        try:
+            for factor, expected in ((1.0, 12), (1.5, 18), (2.0, 24)):
+                wt_dpi.compute_scale(self.root, override=factor)
+                sb = wt_theme.create_modern_scrollbar(self.root)
+                self.addCleanup(sb.destroy)
+                self.assertEqual(int(sb.cget("width")), expected)
+        finally:
+            wt_dpi.compute_scale(self.root, override=orig_scale)
 
 
 if __name__ == "__main__":
