@@ -2182,5 +2182,88 @@ class TestObjectPreflightReuse(unittest.TestCase):
         self.assertEqual(blockers, [])
 
 
+class TestSeedMultimastClimatologyPrecheck(unittest.TestCase):
+    """2026-12-01 内网综合步失败：seed 行配置多塔但 element-climatology 为空。
+
+    写者 fail-closed 的判据（一塔一气象）提前到 validate_tables：工作簿自己声明了
+    配置的测风塔清单（config.elements ∩ element.kind=mast）时才拦；清单用元素 Id、
+    元素页缺塔等离线对不上的情况只告警，由写者按库内配置复核。
+    """
+
+    def _tables(self, synthesis: dict, *, config="Nomapping"):
+        tables = {key: [] for key in eb.SHEET_COLUMNS}
+        tables["site"] = [{"name": "样例站", "case-name": "WT", "_row": 2}]
+        tables["element"] = [
+            {"kind": "mast", "label": "CS2512960", "x": 1.0, "y": 2.0,
+             "z": 80.0, "site": "样例站", "_row": 2},
+            {"kind": "mast", "label": "CS2536", "x": 3.0, "y": 4.0,
+             "z": 80.0, "site": "样例站", "_row": 3},
+            {"kind": "turbine", "label": "WT1", "x": 5.0, "y": 6.0,
+             "z": 90.0, "site": "样例站", "_row": 4},
+        ]
+        tables["config"] = [{"site": "样例站", "name": config,
+                             "elements": "CS2512960,CS2536,WT1", "_row": 2}]
+        row = {"site": "样例站", "name": "WT自动化测试", "seed": True,
+               "configuration": config, "reference-climatology": "M1", "_row": 2}
+        row.update(synthesis)
+        tables["synthesis"] = [row]
+        return tables
+
+    def _gaps(self, synthesis: dict, **kwargs):
+        errors, warnings = eb.validate_tables(self._tables(synthesis, **kwargs), [])
+        return ([item for item in errors if "element-climatology" in item],
+                [item for item in warnings
+                 if "element-climatology" in item or "reference-element" in item])
+
+    def test_empty_mapping_blocks_at_validate(self):
+        errors, _ = self._gaps({})
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("逐塔指定气象", errors[0])
+        self.assertIn("CS2512960、CS2536", errors[0])
+
+    def test_covering_every_tower_without_reference_element_blocks(self):
+        """写者要求未给 reference-element 时恰好省略一座（该座取参考气象）。"""
+        errors, _ = self._gaps({"element-climatology": "CS2512960=A;CS2536=B"})
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("恰好省略一座", errors[0])
+
+    def test_one_omitted_tower_is_the_reference_and_passes(self):
+        errors, _ = self._gaps({"element-climatology": "CS2512960=A"})
+        self.assertEqual(errors, [])
+
+    def test_explicit_reference_element_requires_other_towers(self):
+        errors, _ = self._gaps({"element-climatology": "CS2512960=A",
+                                "reference-element": "CS2536"})
+        self.assertEqual(errors, [])
+        errors, _ = self._gaps({"element-climatology": "",
+                                "reference-element": "CS2536"})
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("CS2512960", errors[0])
+
+    def test_element_id_keys_are_only_warned(self):
+        """键可能是元素 Id（工作簿只有 label）：离线判不了，不能拦。"""
+        errors, warnings = self._gaps({"element-climatology": "id-1=A;id-2=B"})
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("离线无法判定", warnings[0])
+
+    def test_clone_row_is_not_checked(self):
+        errors, _ = self._gaps({"seed": None, "clone-from": "WT自动化测试",
+                                "element-climatology": None})
+        self.assertEqual(errors, [])
+
+    def test_seed_and_clone_from_conflict_blocks(self):
+        """2026-12-01 内网 -m4 行的真实形态：seed=true 与 clone-from 同时填。
+
+        编排器按 seed 单选通道，clone-from 被静默丢弃，行看起来是克隆行、实际
+        走种子通道。必须点名这个冲突，否则又落到「多塔必须逐塔指定气象」。
+        """
+        errors, _ = eb.validate_tables(
+            self._tables({"clone-from": "WT自动化测试"}), [])
+        conflict = [item for item in errors if "clone-from 被忽略" in item]
+        self.assertEqual(len(conflict), 1, errors)
+        self.assertIn("synthesis 第 2 行", conflict[0])
+
+
 if __name__ == "__main__":
     unittest.main()

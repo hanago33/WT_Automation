@@ -1464,6 +1464,9 @@ class WritePlan:
     # 「没有新建行」。
     reused: bool = False
     replaced_existing: bool = False
+    # 既有登记的 Files.Hash+Size 已与本次源文件一致（skip_ok）。apply 的
+    # --on-existing skip 据此把远端核对降为 SIZE（见 apply_plan 的注释）。
+    existing_skip_ok: bool = False
     existing_owner: str = ""
     existing_owner_login: str = ""
 
@@ -1476,6 +1479,7 @@ class WritePlan:
             "site_mount": self.site.to_dict() if self.site else None,
             "adopt": self.adopt, "reused": self.reused,
             "replaced_existing": self.replaced_existing,
+            "existing_skip_ok": self.existing_skip_ok,
             "existing_owner": self.existing_owner,
             "existing_owner_login": self.existing_owner_login,
         }
@@ -2366,6 +2370,8 @@ def build_plan(spec: TerrainSpec, meta: GeoTiffMeta, db: str, owner_id: Optional
         display_name=display_name, vault_rel_path=rel, footprint=fp_text, epsg=epsg,
         owner_id=resolved_owner, site=mount_obj, sql=sql, rollback_sql=rollback_sql,
         adopt=adopt, reused=existing is not None,
+        existing_skip_ok=bool(existing is not None
+                              and existing.get("skip_ok")),
         replaced_existing=(existing is not None and on_existing == "replace"),
         existing_owner=(existing.get("owner_id") or "") if existing else "",
         existing_owner_login=(existing.get("owner_login") or "") if existing else "")
@@ -3206,6 +3212,7 @@ def apply_plan(db: str, plan: WritePlan, vault_root=None,
                     "FTP vault 的文件不走收养")
             return _apply_adopt_plan(db, plan, backend)
         skip_upload = False
+        reuse_same_bytes = False
         # 第一处 FTP/vault 交互：连接/认证失败必须结构化收口。裸 VaultError 逃出
         # 这个 try（只有 finally）会让进程带 traceback 退出，编排器只看到空 stdout。
         probed = mvw.probe_exists(backend, plan.vault_rel_path)
@@ -3230,14 +3237,22 @@ def apply_plan(db: str, plan: WritePlan, vault_root=None,
                     f"vault 目标文件已存在: {backend.uri_for(plan.vault_rel_path)}")
             if on_existing == "skip":
                 try:
-                    # 沿用既有登记时**必须**做字节级核对：随后 adopt 语句会把
-                    # Files.Hash 改成本次源文件的 MD5，只比大小可能把「同名另一份
-                    # tif」的哈希写歪。FTP vault 的深校验需要下载一次旧文件，
-                    # 这是沿用语义的代价，不能退回 SIZE-only。
+                    # 沿用既有**登记**（plan.reused）与「vault 有同名孤儿文件、
+                    # 库内没有登记」是两种语义，核对强度也不同：
+                    #   · plan.reused：build_plan 的 existing_registration 已按
+                    #     Files.Hash == 本次源 MD5 + Size 双重确认过同一条登记
+                    #     （skip_ok），随后 adopt 只是把同一个 Hash/Size 写回既有行。
+                    #     这里再下载整份 vault 文件重算 MD5（内网 531MB 高程图
+                    #     ≈30–50s）只是在查「远端字节有没有被带外改过」；
+                    #     改为只核对远端 SIZE，并在结果里如实记 size-only。
+                    #   · 无库内登记（plan.reused=False）：本次要**新写**
+                    #     Files.Hash，必须字节级核对，否则会把「同名另一份 tif」
+                    #     的哈希写歪；FTP 的深校验要下载一次旧文件，这条代价保留。
+                    reuse_same_bytes = plan.reused and plan.existing_skip_ok
                     backend.verify(plan.vault_rel_path,
                                    expect_size=plan.meta.size_bytes,
                                    expect_md5=plan.meta.md5,
-                                   deep=True)
+                                   deep=not reuse_same_bytes)
                 except mvw.VaultError as exc:
                     return mw.ImportResult(
                         False, mw.ImportCode.CONFLICT,
@@ -3313,10 +3328,14 @@ def apply_plan(db: str, plan: WritePlan, vault_root=None,
             return mw.ImportResult(False, verified.code, message, data=data,
                                    issues=verified.issues)
         if skip_upload:
+            reuse_note = ("；沿用既有登记：库内 Hash 已与本次源文件一致，"
+                          "远端只核对 SIZE（未重算 MD5）") if reuse_same_bytes else ""
             return mw.ImportResult(
-                True, verified.code, "写入并校验通过（vault 文件已存在，按预检选择跳过上传）",
+                True, verified.code,
+                "写入并校验通过（vault 文件已存在，按预检选择跳过上传）" + reuse_note,
                 data={**(verified.data or {}), "file_journal": file_note,
-                      "upload_skipped": True})
+                      "upload_skipped": True,
+                      "vault_recheck": "size" if reuse_same_bytes else "md5"})
         return verified
     finally:
         if own_backend and backend is not None:

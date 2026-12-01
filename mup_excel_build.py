@@ -1922,6 +1922,130 @@ def _synthesis_mapping_config_warnings(tables: dict[str, list[dict]],
                           for row_no, mapping_config in site_mapping)))
 
 
+def _workbook_config_masts(tables: dict[str, list[dict]],
+                           default_site: Optional[str]) -> dict:
+    """工作簿可确认的「配置 → 测风塔标签」事实。
+
+    config 页的 elements 清单 ∩ element 页 kind=mast 的 label。只有两边都由本工作簿
+    声明时才可用：清单里用元素 Id（工作簿只有 label）或元素页缺该塔时对不上——
+    这样的配置不出现在结果里，调用方退回「离线判不了」，不猜。
+
+    返回 ``{(site, name): [(case, [mast, ...]), ...]}``。配置名在库里按 Case 作用，
+    同一站点可能有同名不同 Case 的配置；case 由查找方按「精确匹配 → 无 case 行」
+    取用，不合并两个 Case 的清单。
+    """
+    masts_by_site: dict[str, set[str]] = {}
+    for row in tables.get("element", []) or []:
+        if str(row.get("kind") or "").strip().lower() != "mast":
+            continue
+        label = str(row.get("label") or "").strip()
+        if not label:
+            continue
+        site = str(row.get("site") or default_site or "").strip()
+        masts_by_site.setdefault(site, set()).add(label)
+    out: dict[tuple[str, str], list] = {}
+    for row in tables.get("config", []) or []:
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        site = str(row.get("site") or default_site or "").strip()
+        case = str(row.get("case") or "").strip()
+        known = masts_by_site.get(site) or set()
+        masts = [item for item in _split_element_list(row.get("elements"))
+                 if item in known]
+        out.setdefault((site, name), []).append((case, masts))
+    return out
+
+
+def _pick_config_masts(entries: Optional[list], case: str) -> Optional[list]:
+    """同名配置的多条工作簿声明里，取本 Case 可用的那一条（不合并）。"""
+    entries = entries or []
+    for entry_case, masts in entries:
+        if entry_case and entry_case == case:
+            return masts
+    if case:
+        return None
+    for entry_case, masts in entries:
+        if not entry_case:
+            return masts
+    return None
+
+
+def _synthesis_seed_climatology_gaps(tables: dict[str, list[dict]],
+                                     default_site: Optional[str],
+                                     errors: list, warnings: list) -> None:
+    """seed 行 + 工作簿可确认的多测风塔配置 → 必须逐塔给气象（离线判据）。
+
+    2026-12-01 内网实测：seed 行的配置里有 2 座测风塔、element-climatology 为空，
+    写者在综合步 fail-closed（「必须用 --element-climatology 给每座塔指定气象」）。
+    这条判据只看**工作簿自己声明的事实**（config 页 elements ∩ element 页 mast），
+    与写者口径一致但**不替写者下结论**：
+      · 配置/元素对不上（库内配置可能含工作簿没列的元素）→ 只告警，不拦；
+      · element-climatology 的键不是本配置测风塔 label（可能是元素 Id）→ 只告警；
+      · 其余情况按写者规则拦：reference-element 给出时它以外每座塔都要覆盖；
+        未给出时必须恰好省略一座（该座走 reference-climatology）。
+    提前到 validate 阶段拦，是为了别让链先建库/等 CFD 几十分钟才在综合步报同一件事。
+    """
+    config_masts = _workbook_config_masts(tables, default_site)
+    if not config_masts:
+        return
+    for row in tables.get("synthesis", []) or []:
+        if not row.get("seed"):
+            continue
+        where = "synthesis 第 {} 行".format(row.get("_row", "?"))
+        site = str(row.get("site") or default_site or "").strip()
+        case = str(row.get("case") or "").strip()
+        # 空配置 = 写者默认配置（与写者 DEFAULT_CONFIGURATION 同值）。
+        config = _effective_config_name(row.get("configuration"))
+        masts = _pick_config_masts(config_masts.get((site, config)), case)
+        if not masts or len(masts) < 2:
+            continue
+        keys: list[str] = []
+        for item in str(row.get("element-climatology") or "").split(";"):
+            token = item.strip()
+            if not token or "=" not in token:
+                continue
+            keys.append(token.split("=", 1)[0].strip())
+        known = set(masts)
+        stray = [key for key in keys if key not in known]
+        if stray:
+            warnings.append(
+                "{}：element-climatology 的键 {} 不是本配置的测风塔标签（配置 {} 的"
+                "测风塔：{}）——键可能是元素 Id，离线无法判定，由写者按库内配置复核"
+                .format(where, "、".join(stray), config, "、".join(masts)))
+            continue
+        reference = str(row.get("reference-element") or "").strip()
+        if reference and reference not in known:
+            warnings.append(
+                "{}：reference-element={!r} 不在本配置的测风塔标签（{}）里——可能"
+                "是元素 Id，离线无法判定，由写者按库内配置复核".format(
+                    where, reference, "、".join(masts)))
+            continue
+        covered = set(keys)
+        if reference:
+            missing = [mast for mast in masts
+                       if mast not in covered and mast != reference]
+            if missing:
+                errors.append(
+                    "{}：配置 {}（站点 {}）有 {} 座测风塔（{}），reference-element={}，"
+                    "但 element-climatology 未覆盖：{}——seed 行必须逐塔指定气象"
+                    "（一塔一气象，不靠名字猜）；请补 塔=气象（可照抄同配置的其它 "
+                    "seed 行），或改用 clone-from".format(
+                        where, config, site or "?", len(masts), "、".join(masts),
+                        reference, "、".join(missing)))
+            continue
+        omitted = [mast for mast in masts if mast not in covered]
+        if len(omitted) != 1:
+            errors.append(
+                "{}：配置 {}（站点 {}）有 {} 座测风塔（{}），element-climatology "
+                "只覆盖 {}——seed 行必须逐塔指定气象（一塔一气象，不靠名字猜）；"
+                "未给 reference-element 时必须恰好省略一座作参考塔（其气象取 "
+                "reference-climatology）。请补 塔=气象（可照抄同配置的其它 seed 行），"
+                "或改用 clone-from".format(
+                    where, config, site or "?", len(masts), "、".join(masts),
+                    "、".join(sorted(covered)) or "（空）"))
+
+
 def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                     query_rows: Optional[Callable] = None,
                     db: Optional[str] = None,
@@ -2231,6 +2355,16 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     for row in tables.get("synthesis", []):
         where = "synthesis 第 {} 行".format(row["_row"])
         if row.get("seed"):
+            if row.get("clone-from"):
+                # 2026-12-01（内网 synthesis 第 11 步失败复盘）：编排器按
+                # `seed ? --seed : --clone-from` 单选，seed=true 时 clone-from 被
+                # 静默丢弃——行看起来是克隆行（描述/名字都像），实际跑的是种子
+                # 通道，于是 reference-climatology=占位、element-climatology 空白
+                # 的行会在多塔配置上报「必须用 --element-climatology」。这是两个
+                # 通道的选择冲突，不是值缺失，必须在这里点名。
+                errors.append("{} seed=true 与 clone-from 同时填写：编排器只传 --seed"
+                              "（clone-from 被忽略，不会克隆）。要走克隆就清掉 seed，"
+                              "要种子就清掉 clone-from".format(where))
             if not row.get("reference-climatology"):
                 errors.append("{} seed=true 需要 reference-climatology（--seed 必填）".format(where))
         elif not row.get("clone-from"):
@@ -2276,6 +2410,10 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     # 2026-11-24（W12 综合绘图默认机型）：跨 sheet 静态提示——本工作簿的 mapping
     # 绘图行是否落在本行所选配置名下。只提示（库内可能已有绘图），判据归写者。
     _synthesis_mapping_config_warnings(tables, default_site, warnings)
+    # 2026-12-01（内网综合多塔失败）：seed 行 + 工作簿可确认的多测风塔配置 →
+    # element-climatology 必须逐塔覆盖。提前拦在 validate，避免先建库/等 CFD
+    # 几十分钟才在综合步撞写者 fail-closed。
+    _synthesis_seed_climatology_gaps(tables, default_site, errors, warnings)
 
     # --- 综合作用域的两张 sheet（2026-11-10） -------------------------------------
     # 规则/参数语义（模式与 power_value 的搭配、Between 要 value_max、GeoJSON 的 Polygon
@@ -7534,12 +7672,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 # 站点作用域探针一问一名（P2-1）：多站点交叉引用时不再把站点坍缩成 None——
                 # 那会让全 site 探针 unknown→advisory→cfd 被真放行；改为逐站点各预检一遍，
                 # 每条 argv 自己的 site 必须各自过闸，任一站点 blocking 即拦。
+                # 软判据（spec.soft）只落 advisory、永不改变 blocking：链级全链预检已报过
+                # 一次，步前只跑硬闸门，避免慢库上每次重跑 20s+ 的纯提示 SQL（2026-12-01）。
                 row_sites = sorted({(row.get("site") or default_site) for row in rows} - {None})
                 ready_blocking, ready_advisories = [], []
                 for probe_site in (row_sites or [default_site]):
                     blocking_i, advisories_i = sr.preflight_sections(
                         manifest, [section], db, probe_site, reader, titles=titles,
-                        **preflight_batch)
+                        skip_soft=True, **preflight_batch)
                     blocking_i, advisories_i = _downgrade_seed_pcm_blocking(
                         tables, blocking_i, advisories_i, default_site=default_site, probe_site=probe_site)
                     ready_blocking.extend(blocking_i)

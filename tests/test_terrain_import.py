@@ -1317,6 +1317,88 @@ class TestTerrainOnExistingReuse(unittest.TestCase):
         self.assertIn("新键", detail, "未知校验收键不得被吞掉")
         self.assertIn("；", detail)
 
+    def test_skip_reused_registration_verifies_remote_size_only(self):
+        """沿用既有登记时不再把整份远端文件下载回本机重算 MD5。
+
+        build_plan 的 existing_registration 已按 Files.Hash+Size 确认同一条登记；
+        远端再下载 531MB（内网 terrain 步 45–51s 的主要来源）只是探测带外篡改。
+        改后沿用只核对远端 SIZE，并在结果里如实记 size-only。
+        """
+        calls = {}
+
+        class _Backend:
+            kind = "ftp"
+
+            def uri_for(self, rel):
+                return "ftp://vault/" + rel
+
+            def verify(self, rel, expect_size=None, expect_md5=None, deep=True):
+                calls.update(rel=rel, deep=deep)
+                return {"size": expect_size, "md5_checked": bool(deep)}
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            plan_res = self._build(meta, self._fake_db(meta), "skip")
+            self.assertTrue(plan_res.ok, plan_res.message)
+            plan = plan_res.data["plan_obj"]
+            self.assertTrue(plan.reused)
+            self.assertTrue(plan.existing_skip_ok)
+            with mock.patch.object(
+                    t.mvw, "probe_exists",
+                    return_value={"exists": True, "error": None,
+                                  "uri": "ftp://vault/x"}), \
+                    mock.patch.object(t.mw, "_run_sql",
+                                      return_value=(True, "", "")), \
+                    mock.patch.object(t, "_verify", return_value=t.mw.ImportResult(
+                        True, t.ImportCode.OK, "写后校验通过")):
+                res = t.apply_plan(self.DB, plan, vault_backend=_Backend(),
+                                   on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        self.assertFalse(calls["deep"])
+        self.assertEqual(res.data["vault_recheck"], "size")
+        self.assertIn("未重算 MD5", res.message)
+
+    def test_skip_without_registration_still_verifies_bytes(self):
+        """vault 有同名孤儿文件、库内没有登记时仍做字节级核对（要新写 Hash）。"""
+        calls = {}
+
+        class _Backend:
+            kind = "ftp"
+
+            def uri_for(self, rel):
+                return "ftp://vault/" + rel
+
+            def verify(self, rel, expect_size=None, expect_md5=None, deep=True):
+                calls.update(deep=deep)
+                return {"size": expect_size, "md5_checked": bool(deep)}
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = self._meta(tmp)
+            plan = t.WritePlan(
+                spec=t.TerrainSpec(terrain_name="孤儿地形"), meta=meta,
+                file_id="new-file", geodata_id="new-geo",
+                display_name=meta.path.name,
+                vault_rel_path=t.copy_vault_rel(Path(tmp) / meta.path.name),
+                footprint="{}", epsg=4531, owner_id="owner-new")
+            with mock.patch.object(
+                    t.mvw, "probe_exists",
+                    return_value={"exists": True, "error": None,
+                                  "uri": "ftp://vault/x"}), \
+                    mock.patch.object(t.mw, "_run_sql",
+                                      return_value=(True, "", "")), \
+                    mock.patch.object(t, "_verify", return_value=t.mw.ImportResult(
+                        True, t.ImportCode.OK, "写后校验通过")):
+                res = t.apply_plan(self.DB, plan, vault_backend=_Backend(),
+                                   on_existing="skip")
+        self.assertTrue(res.ok, res.message)
+        self.assertTrue(calls["deep"])
+
     def test_missing_vault_file_blocks_skip(self):
         """库内有登记但 vault 没有字节：skip 不能偷换成上传。"""
         with tempfile.TemporaryDirectory() as tmp:

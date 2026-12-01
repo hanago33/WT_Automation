@@ -319,7 +319,7 @@ synthesis 行的 `wait-cfd-timeout-min` 与发送宿主发送综合前的完成�
 
 | 对象 | `skip`（跳过/沿用） | `replace`（覆盖/重建） |
 |---|---|---|
-| vault 文件（terrain/roughness） | 不上传；既有文件须与本次源文件**字节一致**（本地直接 MD5，FTP 沿用前 `RETR` 回读 MD5） | journal 备份旧字节后覆盖 |
+| vault 文件（terrain/roughness） | 不上传；既有文件须与本次源文件**字节一致**（本地直接 MD5；FTP 下：库内既有登记 `Files.Hash+Size` 已等于本次源文件时只核对远端 `SIZE`，只有 vault 有同名孤儿文件、库内无登记时才 `RETR` 回读 MD5） | journal 备份旧字节后覆盖 |
 | project / site | 不调用写者；沿用既有行，刷新工程经纬度 / 站点投影，`OwnerId` 接管为当前写入账号 | 无 `ProjectDocuments`/`ProjectLinkItem`（工程）或无站点从属数据时删除重建；否则降级为沿用 |
 | terrain | 写者 `--on-existing skip`：沿用同一 `Files`/`GeoData` 行身份，刷新 Hash/Size/Epsg/FootprintJSON/AccessLevel/OwnerId；站点已挂同一 File 时不重复挂载 | 同上但先 journaled 覆盖 vault 字节；不能确认同一登记时拒绝 |
 | roughness | 链级沿用：预检已核对源文件 MD5 与既有 `Files.Hash`，且确认站点已挂着同一条 File；只接管 `OwnerId` | 同 `skip`（写者无删除重建路径） |
@@ -1100,7 +1100,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `site` / `case` / `name` / `description` | str | | |
-| `seed` | bool | | true = 表单直建首种子；留空/false = 必须给 `clone-from` |
+| `seed` | bool | | true = 表单直建首种子；留空/false = 必须给 `clone-from`。**两者不能同时填**：链按 `seed ? --seed : --clone-from` 单选，同填时 `clone-from` 被忽略——`validate_tables` 直接报错（2026-12-01） |
 | `clone-from` | str | | 同 case 既有综合 |
 | `configuration` / `stability` | str/int | | |
 | `density` / `altitude` / `sector-step` | float | | |
@@ -1129,7 +1129,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `params` | str | | 高级参数覆盖，格式 `COL=value;COL=value`（白名单数值/bit 列，见 §5.10.1） |
 | `element-types` | str | | 每风机元素挂哪个机型：`元素=机型;元素=机型`（如 `W1=WT_A;W2=WT_B`）；仅 `--seed` 生效，与 `wind-turbine-type` 互斥（写者判） |
 | `element-versions` | str | | 每风机元素指定机型版本：`元素=版本;元素=版本`（版本=`WTTypeVersion.Name` 或 `Id`）→ 逐项发 `--element-version`；仅 `--seed` 生效；未给出的元素沿用 `wt-type-version`；版本必须属于该元素所选机型（写者 fail-closed）。2026-11-29 W29-A4 |
-| `element-climatology` | str | | 每测风塔用哪份气象：`塔=气象 名\|Id`（参考塔可省略）；配置多塔而未给全时写者 fail-closed |
+| `element-climatology` | str | | 每测风塔用哪份气象：`塔=气象 名\|Id`（参考塔可省略）；配置多塔而未给全时写者 fail-closed。2026-12-01 起 `validate_tables` 按「config 页 elements ∩ element 页 kind=mast」离线预检同一判据（键像元素 Id 时只告警），在链开跑前就报行号 |
 | `element-height` | str | | 每测风塔选哪个气象高度（米）：`塔=高度`；该气象恰 1 个高度才可省 |
 | `element-use-turbulence` | str | | 每塔显式覆盖 UseTurbulence：`塔=true\|false`（文本原样转发，写者解释） |
 | `temporal-elements` | str | | 参与时序合成的塔：`塔1;塔2`；仅 `--compute-temporal` 打开时有意义；选择**必须包含参考塔**，否则写者 fail-closed（问答第03期问题3） |
@@ -1691,6 +1691,11 @@ PowerShell 300s 等超时仍在）；需要这条硬边界或用子进程排障�
 
 **c. 耗时观测**：报告顶层、每个 step、`steps[].calls[]` 每次接口调用都带 `duration_ms`
 （整数毫秒，墙钟）。只记录不改行为；写前配置失败的早退路径不带该字段。
+
+**d. 步前预检跳过软判据（2026-12-01）**：软判据（manifest 里 `soft: true`，如
+`element_pcm_rows`、`weather_sector_linkage_rows`）只落 advisory、从不改变 blocking；
+全链预检已报过一次，链内每步前的 ready 预检改为 `skip_soft=True` 只跑硬闸门。
+慢库上内网实测这些重跑是 20s+ 的纯延迟；硬闸门（如 `terrain_mounted`）照旧拦。
 
 ### 其他坑
 

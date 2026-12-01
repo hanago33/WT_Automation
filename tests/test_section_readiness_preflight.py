@@ -559,6 +559,26 @@ class TestPreflightQueueSemantics(unittest.TestCase):
         self.assertEqual(len(hit), 1)
         self.assertIn("断点 D4", hit[0]["message"])
 
+    def test_skip_soft_runs_only_hard_gates(self):
+        """2026-12-01 内网：步前预检跳过软判据——它们只落 advisory，从不改 blocking。
+
+        慢库上每次重跑这些提示 SQL（如 element_pcm_rows 20s+）纯属延迟；全链预检
+        仍会跑并报一次。硬闸门必须照旧：缺地形挂载仍然 blocking。
+        """
+        rows = _rows_by_marker({"cl.Name IN": 0})
+        blocking, adv = sr.preflight_sections(
+            self.manifest, ["cfd"], "MUPLocalDb", "DEMO", rows,
+            titles=self.titles, skip_soft=True)
+        self.assertEqual([item["probe"] for item in blocking], [])
+        self.assertNotIn("weather_sector_linkage_rows",
+                         {item["probe"] for item in adv})
+
+        rows = _rows_by_marker({"MTDSiteOrographyData": 0})
+        blocking, _adv = sr.preflight_sections(
+            self.manifest, ["cfd"], "MUPLocalDb", "DEMO", rows,
+            titles=self.titles, skip_soft=True)
+        self.assertIn("terrain_mounted", {item["probe"] for item in blocking})
+
     def test_unreachable_db_never_blocks(self):
         """sqlcmd 不在/连不上：一律 unknown 告警，绝不把队列锁死（那是新 regress）。"""
         blocking, adv = self._preflight(ALL_KEYS, _fake_rows(fail=True))

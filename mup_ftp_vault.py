@@ -560,6 +560,33 @@ class FtpVault:
             return False
         return True
 
+    def _md5_flat(self, flat):
+        """``RETR`` 流式计算 MD5，返回 ``(hexdigest, 实际字节数)``。
+
+        大文件（地形 531MB）不进内存：按 64KB 块喂给 hashlib，传输字节数由调用方
+        与 SIZE 对账。编码不兼容时与 ``download_bytes`` 同口径换编码重试。
+        """
+        ftp = self._open()
+        digest = hashlib.md5()
+        written = 0
+
+        def _sink(chunk):
+            nonlocal written
+            digest.update(chunk)
+            written += len(chunk)
+
+        try:
+            ftp.retrbinary("RETR " + flat, _sink, blocksize=64 * 1024)
+        except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+            if self._downgrade_encoding():
+                return self._md5_flat(flat)
+            raise FtpVaultError(
+                self._message("RETR 编码不兼容：{}".format(flat), exc))
+        except ftplib.all_errors as exc:
+            raise FtpVaultError(
+                self._message("RETR 失败：{}".format(flat), exc))
+        return digest.hexdigest().upper(), written
+
     def size(self, rel):
         """``SIZE`` 返回字节数；550 → ``FtpVaultNotFound``。"""
         return self._size_flat(flat_rel(rel))
@@ -722,7 +749,9 @@ class FtpVault:
         """对远端做 SIZE（+ 可选字节 MD5）对账；不符抛 ``FtpVaultMismatch``。
 
         ``deep=False`` 时只做 SIZE；``expect_md5_hex`` 会记 ``md5: skipped``，
-        不伪装成已校验。``deep=True`` 再 ``RETR`` 回内存算 MD5。
+        不伪装成已校验。``deep=True`` 再 ``RETR`` **流式**算 MD5（不把整份文件
+        读进内存：地形 531MB 曾按 BytesIO 整份缓存，峰值近 1GB），并把实际传输
+        字节数与 SIZE 对账。
         """
         flat = flat_rel(rel)
         actual = self._size_flat(flat)
@@ -739,9 +768,13 @@ class FtpVault:
             if not deep:
                 note["md5"] = "skipped"
             else:
-                digest = hashlib.md5(self.download_bytes(rel)).hexdigest().upper()
+                digest, written = self._md5_flat(flat)
                 note["md5"] = digest
                 note["md5_checked"] = True
+                if written != actual:
+                    raise FtpVaultMismatch(
+                        "远端 RETR 字节数与 SIZE 不符：{}（SIZE {}，RETR {}）".format(
+                            flat, actual, written))
                 if digest != want_md5:
                     raise FtpVaultMismatch(
                         "远端 MD5 与期望不符：{}（期望 {}，实际 {}）".format(

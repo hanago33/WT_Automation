@@ -764,7 +764,8 @@ def _result(probe, spec, status, count=None, boundary="", sql=None):
             "status": status, "count": count, "boundary": boundary, "sql": sql}
 
 
-def run_probe(query_rows, db, name, site_name=None, params=None):
+def run_probe(query_rows, db, name, site_name=None, params=None,
+              skip_soft=False):
     """跑一条探针（复合探针则逐项全跑）→ [result dict, ...]。
 
     status 语义：ready=对象在；missing=查到了且计数为 0（可断言的缺块）；
@@ -774,6 +775,10 @@ def run_probe(query_rows, db, name, site_name=None, params=None):
     output_dir/name/synthesis）；2026-11-10 起 DB 探针也能声明 params_required
     （如综合作用域探针的 analysis）。不给或缺参时一律 unknown——预检在无行级上下文的
     场景调它，绝不能因缺参把「判不了」升级成「缺对象」。
+
+    `skip_soft`（2026-12-01）：只跑硬判据成员。软判据（spec.soft）在任何情况下
+    只会落 advisory、从不改变 blocking；链内每次步前预检重跑它们，慢库上纯增延迟
+    （内网实测 element_pcm_rows >20s）。链级全链预检仍会跑并报一次。
     """
     wanted = str(name or "none")
     members = COMPOSITE_PROBES.get(wanted) or [wanted]
@@ -783,6 +788,8 @@ def run_probe(query_rows, db, name, site_name=None, params=None):
         if spec is None:
             out.append(_result(member, None, STATUS_UNKNOWN,
                                boundary="manifest 声明了未知探针名 {}".format(member)))
+            continue
+        if skip_soft and spec.get("soft"):
             continue
         if spec.get("kind") == "files":
             check = spec.get("check")
@@ -946,7 +953,7 @@ def _consume_preflight_result(check, res, titles, blocking, advisories):
 
 
 def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None,
-                       query_many=None):
+                       query_many=None, skip_soft=False):
     """按 manifest 逐板块预检，一次性汇总所有缺块（不是首个即停）。
 
     返回 (blocking, advisories)，两项都是 `[{section, kind, probe, message}]`：
@@ -988,14 +995,16 @@ def preflight_sections(manifest, keys, db, site_name, query_rows, titles=None,
                 blocking.append(check)
                 continue
             for res in run_probe(query_rows, db, check["probe_name"],
-                                 check["site_name"], check["params"]):
+                                 check["site_name"], check["params"],
+                                 skip_soft=skip_soft):
                 _consume_preflight_result(
                     check, res, titles, blocking, advisories)
     else:
         planned = list(checks)
         targets = [(check["probe_name"], check["site_name"], check["params"])
                    for check in planned if "probe_name" in check]
-        groups = iter(run_probes_batched(query_rows, query_many, db, targets))
+        groups = iter(run_probes_batched(query_rows, query_many, db, targets,
+                                         skip_soft=skip_soft))
         for check in planned:
             if "probe_name" not in check:
                 blocking.append(check)
@@ -1057,7 +1066,7 @@ def default_query_many(db, statements):
         statements, database=db or mup_context_db.DEFAULT_DB_NAME)
 
 
-def run_probes_batched(query_rows, query_many, db, targets):
+def run_probes_batched(query_rows, query_many, db, targets, skip_soft=False):
     """批量跑多条写后探针，返回与 targets 一一对应的结果列表。
 
     `targets` 是 `[(探针名, 站点, params), ...]`（调用方已按站点/综合展开）。
@@ -1082,15 +1091,15 @@ def run_probes_batched(query_rows, query_many, db, targets):
         return [["0"]]
 
     for name, site, params in targets:
-        run_probe(record, db, name, site, params)
+        run_probe(record, db, name, site, params, skip_soft=skip_soft)
     if not recorded:
-        return [run_probe(query_rows, db, name, site, params)
+        return [run_probe(query_rows, db, name, site, params, skip_soft=skip_soft)
                 for name, site, params in targets]
     unique = list(dict.fromkeys(recorded))
     try:
         rows_by_sql = dict(zip(unique, query_many(db, unique)))
     except Exception:  # noqa: BLE001 — 批量通道失败回退逐条，不改变探针语义
-        return [run_probe(query_rows, db, name, site, params)
+        return [run_probe(query_rows, db, name, site, params, skip_soft=skip_soft)
                 for name, site, params in targets]
 
     def lookup(_db, sql):
@@ -1098,7 +1107,7 @@ def run_probes_batched(query_rows, query_many, db, targets):
             return rows_by_sql[sql]
         return query_rows(_db, sql)
 
-    return [run_probe(lookup, db, name, site, params)
+    return [run_probe(lookup, db, name, site, params, skip_soft=skip_soft)
             for name, site, params in targets]
 
 

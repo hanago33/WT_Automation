@@ -93,7 +93,7 @@ py -3.11 mup_ftp_vault.py probe --list-prefix SYNTHESIS_FILES_ --limit 20 --json
 |---|---|
 | `upload(rel, payload)` | `STOR` 内存字节；上传前按拍平规则定位，上传后 `SIZE` 必须等于字节数，否则抛 `FtpVaultMismatch` |
 | `upload_file(rel, source_path)` | `STOR` 本地文件（大 tif 不进内存）；同样做 `SIZE` 对账 |
-| `verify_remote(rel, expect_size=None, expect_md5_hex=None, deep=False)` | `SIZE` 恒做；给了 `expect_md5_hex` 但 `deep=False` 时记 `md5: skipped`（不伪装成已校验）；`deep=True` 再 `RETR` 回来算 MD5 |
+| `verify_remote(rel, expect_size=None, expect_md5_hex=None, deep=False)` | `SIZE` 恒做；给了 `expect_md5_hex` 但 `deep=False` 时记 `md5: skipped`（不伪装成已校验）；`deep=True` 再 `RETR` **流式**算 MD5（64KB 块直接喂 hashlib，不把整份文件读进内存），并把 RETR 实际字节数与 `SIZE` 对账 |
 | `delete(rel)` | `DELE` 后 `SIZE` 必须 550 才算删掉；本来就 550 → 返回 `False`；删除前由 journal 负责 digest 对账，绝不盲删 |
 
 写后校验开关：`MUP_FTP_VERIFY=bytes`（或 `1/true/yes/on/md5`）→ 写者把
