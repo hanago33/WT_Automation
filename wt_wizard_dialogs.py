@@ -22,6 +22,12 @@ class DangerConfirmDialog:
         self.title = str(title or "确认写入主库")
         self.result = False
         self.theme = wt_theme.get_palette()
+        # show() 期间填充（键盘路径与单测都从这里取状态）
+        self._win = None
+        self._btn_confirm = None
+        self._btn_cancel = None
+        self._entry_var = None
+        self._done = {"flag": False}
 
     def show(self) -> bool:
         if not self.parent:
@@ -166,11 +172,25 @@ class DangerConfirmDialog:
         entry_var.trace_add("write", _on_text_change)
         _on_text_change()
 
+        _done = {"flag": False}
+        # 供键盘路径与单测复用的状态：窗口/确认按钮/已完成标记
+        self._win = win
+        self._btn_confirm = btn_confirm
+        self._btn_cancel = btn_cancel
+        self._entry_var = entry_var
+        self._done = _done
+
         def _do_confirm():
+            if _done["flag"]:
+                return
+            _done["flag"] = True
             self.result = True
             win.destroy()
 
         def _do_cancel():
+            if _done["flag"]:
+                return
+            _done["flag"] = True
             self.result = False
             win.destroy()
 
@@ -180,11 +200,43 @@ class DangerConfirmDialog:
         win.protocol("WM_DELETE_WINDOW", _do_cancel)
         win.bind("<Escape>", lambda _e: _do_cancel())
 
-        def _on_enter(_event):
-            if btn_confirm.cget("state") == tk.NORMAL:
+        def _on_enter(_event=None):
+            # 只认「确认按钮已点亮」这一种情形：禁用态下 Enter 什么都不做，
+            # 键盘绕不过「逐字输入库名」这道闸门。
+            if _done["flag"]:
+                return "break"
+            try:
+                enabled = btn_confirm.cget("state") == tk.NORMAL
+            except Exception:  # noqa: BLE001 —— 窗口已销毁
+                return "break"
+            if enabled:
                 _do_confirm()
+            return "break"
+
+        self._request_confirm = _on_enter
+        self.confirm_enabled = lambda: btn_confirm.cget("state") == tk.NORMAL
 
         entry.bind("<Return>", _on_enter)
+        win.bind("<Return>", _on_enter)
+        win.bind("<KP_Enter>", _on_enter)
+
+        # P4：焦点可见（浅色主题下不靠系统细边）。
+        idle = theme.get("border", "#e2e8f0")
+        active = theme.get("border_focus", "#3b82f6")
+        for widget in (entry, btn_cancel, btn_confirm):
+            try:
+                widget.config(highlightthickness=2, highlightbackground=idle,
+                              highlightcolor=active)
+                widget.bind(
+                    "<FocusIn>",
+                    lambda _e, w=widget: w.config(highlightbackground=active),
+                    add="+")
+                widget.bind(
+                    "<FocusOut>",
+                    lambda _e, w=widget: w.config(highlightbackground=idle),
+                    add="+")
+            except Exception:  # noqa: BLE001 —— 个别平台不支持高亮参数
+                pass
 
         # 默认焦点停在取消按钮，防止误按 Enter 触发写入
         btn_cancel.focus_set()
