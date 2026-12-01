@@ -825,7 +825,8 @@ EXPORT_COLUMNS = {
     "output-dir": _col("path", required=True, note="所选产物+manifest 落盘目录（相对路径固定按 Excel "
                                                    "所在目录还原，不随目录是否存在漂移）"),
     "name": _col("str", note="输出文件名前缀；缺省=解析令牌（与 GUI「输出名确认」同语义）；"
-                             "不允许路径分隔符/盘符（防写出 output-dir）"),
+                             "不允许路径分隔符/冒号（含盘符）/Windows 非法字符（* ? \" < > |）"
+                             "/控制字符/首尾空白（防写出 output-dir）"),
     "context": _col("path", note="ExportContext JSON（工作簿元数据）；缺省走 LocalDB "
                                  "build_context 降级尝试（只读生产库，失败不阻断）"),
     "overwrite": _col("bool", note="输出已存在时是否覆盖（缺省拒，fail-closed）"),
@@ -2698,11 +2699,17 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("context"):
             _resolve_check_path("context", row["context"], row, base_dirs, errors, where)
         name = str(row.get("name") or "").strip()
-        if name:
-            problem = _offline.output_prefix_error(name)
+        effective_name = name or str(
+            row.get("case") or row.get("site") or default_site or "").strip()
+        if effective_name:
+            problem = _offline.output_prefix_error(effective_name)
             if problem:
-                errors.append("{} name={!r} 不能作为导出文件名前缀：{}".format(
-                    where, row["name"], problem))
+                errors.append(
+                    "{} name={!r}{} 不能作为导出文件名前缀：{}；请在该行 name 列"
+                    "填一个合法前缀".format(
+                        where, row.get("name"),
+                        "（name 留空时用 case/site 令牌）" if not name else "",
+                        problem))
         if row.get("output-dir"):
             resolved = _resolve_output_path(str(row["output-dir"]), base_dirs)
             if resolved.exists() and not resolved.is_dir():
@@ -4587,7 +4594,8 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
     import mup_offline_export as _offline_names
     problem = _offline_names.output_prefix_error(name)
     if problem:
-        errors.append("name={!r} 不能作为导出文件名前缀：{}".format(name, problem))
+        errors.append("name={!r} 不能作为导出文件名前缀：{}；请在该行 name 列"
+                      "填一个合法前缀".format(name, problem))
     raw_kind = row.get("production-kind") if "production-kind" in row else row.get("production_kind")
     if raw_kind is not None and str(raw_kind).strip() != "":
         kind_str = str(raw_kind).strip().lower()
@@ -8516,8 +8524,9 @@ extra_env=interface_extra_env,
                             if isinstance(number, int) and number not in compute_state["wra_numbers"]:
                                 compute_state["wra_numbers"].append(number)
                             # 发送分段需要「这个 id 是哪条综合」：优先用计划里的名称；
-                            # on-existing skip 的回执没有 name，留空并在发送步按名称
-                            # 分流失败时退回整批等待（不拿综合号猜 Mapping）。
+                            # 旧版 skip 回执可能没有 name（2026-12-02 起带 name），
+                            # 留空时在发送步按名称分流失败会退回整批等待
+                            # （不拿综合号猜 Mapping）。
                             if primary:
                                 compute_state["wra_meta"][primary] = {
                                     "name": str(plan_ids.get("name") or "").strip(),

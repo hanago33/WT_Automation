@@ -266,7 +266,7 @@ export-result,1,case,str,,,CaseGUID 或站点名（Vault 身份链解析令牌�
 export-result,2,site,str,,,case 列缺省时的解析令牌；再缺省走 default_site。这是 Vault/生产 LocalDB 侧的身份链，不按 --db 副本库的 Sites 探
 export-result,3,synthesis,int,Y,,综合号（{CaseGUID}_synthesis_{n}.wrp 的 n）
 export-result,4,output-dir,path,Y,,所选产物+manifest 落盘目录（相对路径固定按 Excel 所在目录还原，不随目录是否存在漂移）
-export-result,5,name,str,,,输出文件名前缀；缺省=解析令牌（与 GUI「输出名确认」同语义）；不允许路径分隔符/盘符（防写出 output-dir）
+export-result,5,name,str,,,"输出文件名前缀；缺省=解析令牌（与 GUI「输出名确认」同语义）；不允许路径分隔符/冒号（含盘符）/Windows 非法字符（* ? "" < > |）/控制字符/首尾空白（防写出 output-dir）"
 export-result,6,context,path,,,ExportContext JSON（工作簿元数据）；缺省走 LocalDB build_context 降级尝试（只读生产库，失败不阻断）
 export-result,7,overwrite,bool,,,输出已存在时是否覆盖（缺省拒，fail-closed）
 export-result,8,production-kind,enum,,with_curtailment|with_wake|with_wake_and_curtailment|without_wake_and_curtailment,发电量口径：with_wake / with_curtailment / with_wake_and_curtailment / without_wake_and_curtailment；留空=写者默认 with_wake

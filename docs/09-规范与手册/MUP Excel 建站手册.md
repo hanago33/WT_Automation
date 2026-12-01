@@ -1056,7 +1056,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 - 派发前只读 `WROutputs.ExecutionStatus/ErrorCode`：`2` 且 `ErrorCode` 空=已有结果、
   `1`=正在计算、`2` 且 `ErrorCode` 非空=上次已终止，均不重发；读不到或状态不明
   **不猜、不派发**（只告警）；
-- 无法按名称区分 Mapping（resume 跳过建项、名称不含 `-Mapping`）时，退回原来的整批
+- 无法按名称区分 Mapping（旧版 skip 回执没有 `name`、或名称不含 `-Mapping`）时，退回原来的整批
   发送/等待并告警——不拿综合号猜；
 - 后台拉起失败只告警，不阻断综合1–3 的导出。
 
@@ -1504,9 +1504,9 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 |---|---|---|---|
 | `case` | str | | CaseGUID 或站点名（Vault 身份链令牌，优先于 `site`） |
 | `site` | str | | `case` 缺省时的令牌；再缺省走 `default_site` |
-| `synthesis` | int | ✔ | `{CaseGUID}_synthesis_{n}.wrp` 的 `n` |
+| `synthesis` | int | ✔ | `{CaseGUID}_synthesis_{n}.wrp` 的 `n`；自动行按 `name` 绑定本链实际综合号（见下） |
 | `output-dir` | path | ✔ | 所选产物 + manifest 落盘目录（生成器自动行=<项目>/04-WT输出） |
-| `name` | str | | 输出文件名前缀；不允许路径分隔符/盘符/Windows 非法字符（`* ? " < > |`）。同目录多行必须唯一（manifest 用它命名） |
+| `name` | str | | 输出文件名前缀；不允许路径分隔符、冒号（含盘符）、Windows 非法字符（`* ? " < > |`）、控制字符或首尾空白。同目录多行必须唯一（manifest 用它命名） |
 | `products` | str | | 逗号分隔的产物：`excel,iec,frequency,turbulence,production`；留空=旧语义五件套全导出。自动行按综合号显式写：综合1=`excel,iec,turbulence,frequency`，综合2/3=`excel,iec`。`iec` 依赖 `excel`（IEC 总结与总表同一轮生成） |
 | `context` | path | | ExportContext JSON；缺省尝试从 LocalDB 构建 |
 | `overwrite` | bool | | 输出已存在时是否覆盖（缺省拒） |
@@ -1514,7 +1514,7 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 | `sent-at` | str | | 综合发送时间（ISO-8601 或 epoch 秒）。给了才评估 freshness 门（.wrp 太旧即 failed）；留空=不评估，manifest 记 `freshness gate not evaluated` |
 | `wait-synthesis-timeout-min` | float | | apply 时在**导出前**等待该 Case 下 `synthesis` 号对应的综合算完，最长 N 分钟；留空/非正数 = 不等（旧行为）。超时/失败/取消均停链，并在 `step.waits` 给出状态与 ErrorCode |
 | `wait-synthesis-poll-seconds` | int | | 等待综合的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
-| `server-result` | bool | | `true`=综合结果字节只在服务器库的 FTP vault：导出前先用宿主 fetch 模式把该综合的 `.wrp` 下载到 `<output-dir>/_server_fetch`（只读；大小/MD5 复核）再解析；缺省 `false`=读本地 vault。vault 地址/凭据只走连接配置环境变量，不写进工作簿 |
+| `server-result` | bool | | `true`=综合结果字节只在服务器库的 FTP vault：导出前先用宿主 fetch 模式把该综合的 `.wrp` 下载到 `<output-dir>/_server_fetch/run-<run_id>/order-<n>`（每行独立目录；只读；大小/MD5 复核）再解析；缺省 `false`=读本地 vault。vault 地址/凭据只走连接配置环境变量，不写进工作簿 |
 
 **自动导出行（2026-12-01）**：`mup_project_excel_fill` 在标准版式综合页生成后，自动写
 综合 1–3 的 `export-result` 行（第 4 条 `-Mapping` 不写）：
@@ -1525,8 +1525,13 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 | 综合2（`-m4`） | `excel,iec` | Excel 总表 + IEC 总结 |
 | 综合3（`-m10`） | `excel,iec` | Excel 总表 + IEC 总结 |
 
+**综合号对齐（2026-12-02）**：工作簿 `synthesis` 是生成时的 1/2/3。若 Case 已有综合
+（写者从 `max+1` 编号），导出步按 `report.compute.synthesisByName`（综合名→实际号）把同名
+导出行改写为实际号，并在 `step.notes` 记「已对齐为 #N」；名称匹配不到时保持原号（用于手工
+导出既有综合）。改 `name` 会失去这层绑定。
+
 `name` 取综合名（同目录唯一），`overwrite=true`（重跑覆盖上次同名交付物），输出目录缺省
-`<项目工作目录>/04-WT输出`；连接配置的 vault 是 `ftp://` 时自动置 `server-result=true`，
+`<项目工作目录>/04-WT输出`；本轮目标 vault（第 2 步；生产库未填时按 `MUP_PROD_VAULT_ROOT`）是 `ftp://` 时自动置 `server-result=true`，
 让导出先经 fetch 通道下载 `.wrp`。两枚 TXT 只渲染风电机组（测风塔不导出，MUP 口径）。
 
 行语义：只能指向 Vault 里**已有真实计算产物**的工程。数据层永不实跑综合，
@@ -1560,9 +1565,9 @@ skip 回执里的对象 id/case 也会进入发送名单，不会被静默漏发
 **服务器结果（`server-result=true`，内网）**：结果字节在服务器库的 FTP vault 时，
 导出通道按 `case`（CaseGUID）+ `synthesis` 只读解析 `WRAAnalysis.Id`，再查
 `WRAnalysisResultFiles × Files`；apply 时拉起 `MupSendHost.exe` 的 `MUP_SEND_KIND=fetch`
-把 `.wrp` 落到 `<output-dir>/_server_fetch`（下载目录是缓存，通道内部 `overwrite=True`），
+把 `.wrp` 落到 `<output-dir>/_server_fetch/run-<run_id>/order-<n>`（每行独立目录，避免同目录多条导出行互相覆盖回执/日志；通道内部 `overwrite=True`），
 逐文件复核大小与 `Files.Hash`（16 字节 MD5）后才调用 `export_case(wrp_path=...)`。
-`_server_fetch/fetch_receipt.json` 保留逐文件证据，manifest 的 `calls[].fetch` 记摘要。
+`<output-dir>/_server_fetch/run-<run_id>/order-<n>/fetch_receipt.json` 保留逐文件证据，manifest 的 `calls[].fetch` 记摘要。
 `mup_result_fetch` 的通道可选 `auto|host|ftp`（CLI `--transport`）：`auto`（缺省）先用宿主，
 宿主失败/未回传全部文件时自动改走 Python `ftp` 直连（`mup_ftp_vault`，TYPE I），
 下载后仍按库 `Size`/`Hash` 复核——这是内网宿主 `Resolve` 对真实 `.wrp` 报 550 时的兜底。

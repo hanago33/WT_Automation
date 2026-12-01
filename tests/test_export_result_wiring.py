@@ -872,12 +872,26 @@ class TestExportSchemaAndValidation(unittest.TestCase):
                 direct, None, [Path(tempfile.mkdtemp())])
             self.assertEqual(job, {}, bad)
             self.assertIn("文件名前缀", err or "", bad)
+        # name 列留空时生效名=case/site 令牌：坏令牌同样要在写库前拦住。
+        token_row = _export_row(site="bad|site", synthesis=2,
+                                **{"output-dir": str(Path(tempfile.mkdtemp()) / "out")})
+        errors, _ = self._validate({"export_result": [token_row]})
+        self.assertTrue(
+            [e for e in errors if "文件名前缀" in e and "case/site" in e], errors)
+        job, err = eb._export_job_from_row(
+            {"case": "bad|site", "site": None, "synthesis": 2, "_row": 2,
+             "output-dir": str(Path(tempfile.mkdtemp()) / "out"),
+             "name": None, "context": None, "overwrite": None},
+            None, [Path(tempfile.mkdtemp())])
+        self.assertEqual(job, {})
+        self.assertIn("文件名前缀", err or "")
 
     def test_direct_job_build_rejects_path_like_name(self):
         """P3-R2：name 净化下沉到 _export_job_from_row——直调（不经 validate_tables）
         也 fail-closed，判据同款；正常名与缺省名（=解析令牌）不受影响。"""
         base_dirs = [Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())]
-        # 判据与 validate_tables 同款：路径分隔符/盘符 + Path(name).name != name。
+        # 判据与 validate_tables 同款：命名 owner output_prefix_error（路径分隔符/冒号/
+        # Windows 非法字符/控制字符/首尾空白）。
         # 裸 "." / ".." 是合法文件名前缀（产物如 .._WRA2_….txt，不出目录），不拦。
         for bad in ("..\\..\\escape", "a/b", "C:evil"):
             row = {"case": GUID, "site": None, "synthesis": 2, "_row": 2,
