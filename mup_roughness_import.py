@@ -1350,13 +1350,32 @@ def existing_registration(db: str, title: str, rel_path: str,
         return out
 
 
-def existing_file_mount(db: str, file_id: str, site: str) -> dict:
-    """只读：站点是否已挂着这条粗糙度 File（链级 skip 前确认挂载没丢）。"""
-    out = {"checked": False, "mounted": False, "env_id": "", "reason": ""}
+def _case_env_linked(db: str, case_id: str, env_id: str) -> tuple[bool, str]:
+    """既有挂载是否已关联到本次 Case；读不清一律按「未关联」返回（fail-closed）。"""
+    try:
+        linked = _rows(db, "SELECT COUNT(*) FROM dbo.Case_EnvironmentDatas "
+                       "WHERE CaseId=" + _lit(case_id)
+                       + " AND EnvironmentDataId=" + _lit(env_id) + ";")
+        if linked and str(linked[0][0]).strip() not in ("", "0"):
+            return True, ""
+    except Exception as exc:  # noqa: BLE001 —— 探测不清按未挂载处理
+        return False, "无法确认本 Case 的挂载关联：{}".format(exc)
+    return False, "既有挂载未挂到本 Case（缺 Case_EnvironmentDatas 行）"
+
+
+def existing_file_mount(db: str, file_id: str, site: str,
+                        case=None, verify_case: bool = False) -> dict:
+    """只读：站点是否已挂着这条粗糙度 File（链级 skip 前确认挂载没丢）。
+
+    ``verify_case=True`` 时还要求既有挂载已通过 Case_EnvironmentDatas 挂到本次
+    Case——否则跳过后本 Case 实际看不到粗糙度，属于静默缺数据，不算「已建好」。
+    """
+    out = {"checked": False, "mounted": False, "site_has_mount": False,
+           "env_id": "", "reason": ""}
     try:
         rows = mw._query_rows(
             db,
-            "SELECT ds.EnvironmentData_Id, e.Discriminator "
+            "SELECT ds.EnvironmentData_Id, e.Discriminator, s.Id "
             "FROM dbo.DataSource ds "
             "JOIN dbo.EnvironmentData e ON e.Id=ds.EnvironmentData_Id "
             "JOIN dbo.Sites s ON s.Id=e.Parent_Id "
@@ -1368,9 +1387,207 @@ def existing_file_mount(db: str, file_id: str, site: str) -> dict:
         out["reason"] = "读取站点粗糙度挂载失败: {}".format(exc)
         return out
     out["checked"] = True
+    out["site_has_mount"] = bool(rows)
     if rows:
         out["mounted"] = True
         out["env_id"] = rows[0][0]
+        if verify_case:
+            site_id = str(rows[0][2] if len(rows[0]) > 2 else "")
+            if not site_id:
+                out["mounted"] = False
+                out["reason"] = "无法确定站点 Id，不能确认既有挂载属于本 Case"
+                return out
+            case_row, case_err = _pick_case(db, site_id, case, site_label=str(site))
+            if case_err is not None:
+                out["mounted"] = False
+                out["reason"] = "无法确定本次 Case：{}".format(case_err.message)
+                return out
+            linked, lreason = _case_env_linked(db, str(case_row[0]), out["env_id"])
+            if not linked:
+                out["mounted"] = False
+                out["reason"] = lreason
+    return out
+
+
+def existing_geodata_mount(db: str, geodata: str, index_file: Optional[str],
+                           site: str, info_type=None, unit=None,
+                           density=None, case=None,
+                           allow_info_mismatch=False) -> dict:
+    """只读：站点是否已挂载与「--geodata + --index-file」同源的粗糙度。
+
+    链级沿用（``--vault-on-existing skip/replace``）在跳过写者之前用它确认既有
+    挂载与本次工作簿同源：数据文件（或同名文件）、对照表、单位/密度/数值信息
+    一致，**且既有挂载已通过 Case_EnvironmentDatas 挂到本次 Case**，才算「这一步
+    已经建好」。任何一项**明确不一致**都返回 ``equivalent=False``，调用方继续
+    保持 fail-closed，不把不同配置静默当成已挂载；只有站点级 EnvironmentData
+    而没有本 Case 的关联行时同样不算，否则跳过后本 Case 实际看不到粗糙度。
+
+    返回 ``{checked, mounted, equivalent, site_has_mount, reason, env_id,
+    geodata_id, geodata_title, data_file_id, correspondence_file_id, owner_id,
+    note}``；``mounted`` 指同源挂载，``site_has_mount`` 指站点存在**任何**
+    粗糙度挂载（写者冲突闸门按站点判，链级预检要据此提前停链）。
+    """
+    out = {"checked": False, "mounted": False, "equivalent": False,
+           "site_has_mount": False, "reason": "", "env_id": "",
+           "geodata_id": "", "geodata_title": "", "data_file_id": "",
+           "correspondence_file_id": "", "owner_id": "", "note": ""}
+    if not str(site or "").strip():
+        out["checked"] = True
+        out["reason"] = "未指定站点，无法确认既有挂载"
+        return out
+    if not str(geodata or "").strip():
+        out["checked"] = True
+        out["reason"] = "未提供 --geodata（OGC 源沿用不在链级覆盖内）"
+        return out
+    try:
+        entry = mel.resolve_entry(db, str(geodata), mel.NATURE_ROUGHNESS)
+    except mel.LibraryError as exc:
+        out["checked"] = True
+        out["reason"] = "目录条目无法解析：{}".format(exc.message)
+        return out
+    out["geodata_id"] = entry.id
+    out["geodata_title"] = entry.title
+    if entry.kind != "file":
+        out["checked"] = True
+        out["reason"] = ("目录条目不是已登记文件源（{}），链级沿用只覆盖文件型"
+                         .format(entry.kind))
+        return out
+    out["data_file_id"] = entry.file_id
+
+    try:
+        want_info = int(_alias_int(str(info_type or "index"),
+                                   VALUE_INFORMATION, "数值信息"))
+        want_unit = int(_alias_int(str(unit or "meter"), LENGTH_UNITS, "单位"))
+        want_density = int(_alias_int(str(density or "normal"),
+                                      FOREST_DENSITIES, "森林密度"))
+    except (SystemExit, ValueError):
+        out["checked"] = True
+        out["reason"] = "单位/森林密度/数值信息无法解析"
+        return out
+
+    want_family = INFO_TO_FILE_FAMILY.get(want_info)
+    corr_id = ""
+    if want_family and not str(index_file or "").strip():
+        out["checked"] = True
+        out["reason"] = ("文件型粗糙度使用 Index/Code/RGB 时必须显式给 --index-file，"
+                         "无法确认既有挂载与本次同源")
+        return out
+    if str(index_file or "").strip():
+        file_row, ferr, _notes = _resolve_index_file(db, "", index_file)
+        if ferr is not None:
+            out["checked"] = True
+            out["reason"] = "索引文件无法解析：{}".format(ferr.message)
+            return out
+        if want_family and file_row["discriminator"] != want_family \
+                and not allow_info_mismatch:
+            out["checked"] = True
+            out["reason"] = ("数值信息={} 期望索引文件族 {}，实际 {}"
+                             .format(want_info, want_family,
+                                     file_row["discriminator"]))
+            return out
+        corr_id = str(file_row.get("id") or "")
+    out["correspondence_file_id"] = corr_id
+
+    try:
+        sites = _rows(db, "SELECT Id, Name FROM dbo.Sites WHERE "
+                      + mw._sql_name_or_id("Name", "Id", str(site)) + ";")
+        if not sites:
+            out["checked"] = True
+            out["reason"] = "站点不存在：{}".format(site)
+            return out
+        if len(sites) > 1:
+            out["checked"] = True
+            out["reason"] = ("站点名 {} 命中 {} 行，无法确认既有挂载（请改用站点 Id）"
+                             .format(site, len(sites)))
+            return out
+        site_id = str(sites[0][0])
+        case_row, case_err = _pick_case(db, site_id, case,
+                                        site_label=str(sites[0][1]
+                                                       if len(sites[0]) > 1 else site))
+        if case_err is not None:
+            out["checked"] = True
+            out["reason"] = "无法确定本次 Case：{}".format(case_err.message)
+            return out
+        case_id = str(case_row[0])
+        rows = _rows(db,
+                     "SELECT e.Id, ISNULL(e.CorrespondenceFile_Id,''), "
+                     "CONVERT(varchar(20), e.Unit), "
+                     "CONVERT(varchar(20), e.Density), "
+                     "CONVERT(varchar(20), e.ValueInformation), "
+                     "ISNULL(ds.File_Id,''), ISNULL(f.DisplayName,'') "
+                     "FROM dbo.EnvironmentData e "
+                     "LEFT JOIN dbo.DataSource ds ON ds.EnvironmentData_Id=e.Id "
+                     "LEFT JOIN dbo.Files f ON f.Id=ds.File_Id "
+                     "WHERE e.Parent_Id=" + _lit(site_id) + " AND e.Discriminator IN ("
+                     + _lit(DISC_ENV_ROUGHNESS) + "," + _lit(DISC_ENV_ROUGHNESS_DB) + ");"
+                     )
+        owner = _rows(db, "SELECT ISNULL(OwnerId,'') FROM dbo.GeoData WHERE Id="
+                      + _lit(entry.id) + ";")
+    except Exception as exc:  # noqa: BLE001 —— 探测失败不得当成「未挂载」
+        out["reason"] = "读取站点粗糙度挂载失败：{}".format(exc)
+        return out
+    out["checked"] = True
+    out["site_has_mount"] = bool(rows)
+    if owner and owner[0]:
+        out["owner_id"] = str(owner[0][0] or "")
+
+    def _known(text: str) -> Optional[str]:
+        raw = str(text or "").strip()
+        if not raw or raw.upper() == "NULL":
+            return None
+        try:
+            return _num(raw)
+        except (ValueError, TypeError):
+            return None
+
+    mismatches: list[str] = []
+    for row in rows:
+        if len(row) < 7:
+            continue
+        env_id, corr, unit_txt, density_txt, info_txt, file_id, file_name = row[:7]
+        same_file = str(file_id or "") == str(entry.file_id)
+        name_match = (not same_file and entry.file_name
+                      and str(file_name or "").strip()
+                      and str(file_name).strip() == str(entry.file_name))
+        if not same_file and not name_match:
+            continue
+        out["mounted"] = True
+        corr_mismatch = bool(corr_id) and str(corr or "") != corr_id
+        unit_val = _known(unit_txt)
+        density_val = _known(density_txt)
+        info_val = _known(info_txt)
+        unit_mismatch = unit_val is not None and unit_val != str(want_unit)
+        density_mismatch = density_val is not None and density_val != str(want_density)
+        info_mismatch = info_val is not None and info_val != str(want_info)
+        if not (corr_mismatch or unit_mismatch or density_mismatch or info_mismatch):
+            linked, lreason = _case_env_linked(db, case_id, env_id)
+            if not linked:
+                mismatches.append(lreason)
+                continue
+            out["equivalent"] = True
+            out["env_id"] = env_id
+            out["reason"] = ("站点已挂载同源粗糙度（EnvironmentData={}），"
+                             "无需重复挂载".format(env_id))
+            if name_match and not same_file:
+                out["note"] = ("既有挂载使用同名文件但不同登记行（File_Id={}），"
+                               "按同源沿用".format(file_id or "?"))
+            return out
+        if corr_mismatch:
+            mismatches.append("对照表不一致（既有 {} / 本次 {}）".format(
+                corr or "无", corr_id or "无"))
+        if unit_mismatch:
+            mismatches.append("单位不一致（既有 {} / 本次 {}）".format(unit_txt, want_unit))
+        if density_mismatch:
+            mismatches.append("密度不一致（既有 {} / 本次 {}）".format(density_txt, want_density))
+        if info_mismatch:
+            mismatches.append("数值信息不一致（既有 {} / 本次 {}）".format(info_txt, want_info))
+    if out["mounted"]:
+        out["reason"] = "站点已挂载同源文件，但" + "；".join(dict.fromkeys(mismatches))
+    elif rows:
+        out["reason"] = ("站点已有 {} 条其它粗糙度挂载（EnvironmentData={}），"
+                         "与本次文件无同源匹配".format(len(rows), rows[0][0]))
+    else:
+        out["reason"] = "站点未挂载这条粗糙度文件（File_Id={}）".format(entry.file_id)
     return out
 
 

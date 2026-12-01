@@ -2679,6 +2679,11 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             _flag(argv, "file-order-index", row.get("file-order-index"))
             _flag_bool(argv, "use-rasterization", row.get("use-rasterization"))
             _flag_bool(argv, "replace", row.get("replace"))
+            if (vault_on_existing == "replace" and not row.get("tif")
+                    and not row.get("replace") and not row.get("stack")):
+                # 链级「覆盖（重建）」：geodata/源行没有 --on-existing 通道，写者用
+                # --replace 删旧挂载三行再建；行级 stack 是叠加意图，不抢。
+                argv.append("--replace")
             _flag_bool(argv, "allow-info-mismatch", row.get("allow-info-mismatch"))
             _flag_bool(argv, "stack", row.get("stack"))
             calls.append(argv)
@@ -5341,11 +5346,14 @@ def _turbine_takeover(turbine_report: dict, owner_id: str,
 def _build_reuse_steps(tables: dict, db: str, policy: str,
                        owner_id: str, owner_login: str,
                        object_report: dict, vault_report: dict,
-                       default_site: Optional[str]) -> dict:
+                       default_site: Optional[str],
+                       blockers: Optional[list[str]] = None) -> dict:
     """链级 skip 的执行计划：哪些 sheet 直接沿用既有对象、要补哪些归属/投影修正。
 
     只覆盖「写者没有自己的沿用路径」的三类容器（project/site/weather）与粗糙度；
     地形由写者自己 adopt（还要刷新 Epsg/Footprint 与挂载），机型写者本来支持 skip。
+    ``blockers`` 非空时收「沿用无法确认」的原因：站点已有粗糙度挂载但与工作簿不同源
+    （或探测失败），在预检期就停链，不让链跑到粗糙度步才撞写者冲突闸门。
     返回 {sheet: {"stmts": [...], "rollback": [...], "reason": str, "warnings": [...]}}。
     """
     reuse: dict[str, dict] = {}
@@ -5440,50 +5448,107 @@ def _build_reuse_steps(tables: dict, db: str, policy: str,
             "warnings": warnings_out,
         }
     # 粗糙度：写者没有库内沿用路径；链级沿用前必须确认站点已挂着同一条 File。
+    # 2026-12-01：除 --tif 行外，--geodata 行（库内已登记条目、内网常见形态）
+    # 也走同一条判据；数据文件/对照表/单位/密度/数值信息全部一致才算「同源已挂载」，
+    # 任何一项明确不一致都保持 fail-closed（交给写者的冲突闸门讲清楚）。
     rough_rows = tables.get("roughness") or []
     if rough_rows:
         vault_targets = [t for t in (vault_report.get("targets") or [])
                          if t.get("kind") == "roughness" and t.get("tif_ok", True)]
         by_title = {str(t.get("title") or ""): t for t in vault_targets
                     if t.get("existing_exists")}
-        chosen = []
+        chosen: list[dict] = []
         usable = True
         for row in rough_rows:
-            if not row.get("tif"):
-                usable = False
-                break
-            title = str(row.get("title") or Path(str(row["tif"])).stem)
-            target = by_title.get(title)
-            if not target or not target.get("existing_skip_ok"):
-                usable = False
-                break
             site = row.get("site") or default_site
-            mount = roughness_io.existing_file_mount(
-                db, str(target.get("existing_file_id") or ""), str(site or ""))
-            if not mount.get("checked") or not mount.get("mounted"):
+            if row.get("tif"):
+                title = str(row.get("title") or Path(str(row["tif"])).stem)
+                target = by_title.get(title)
+                if not target or not target.get("existing_skip_ok"):
+                    usable = False
+                    break
+                mount = roughness_io.existing_file_mount(
+                    db, str(target.get("existing_file_id") or ""), str(site or ""),
+                    case=row.get("case"), verify_case=True)
+                if not mount.get("checked") or not mount.get("mounted"):
+                    if blockers is not None and (not mount.get("checked")
+                                                 or mount.get("site_has_mount")):
+                        blockers.append(
+                            "粗糙度沿用无法确认（tif）：站点「{}」{}；请改选"
+                            "「覆盖（重建）」/「失败」或修正后重跑".format(
+                                site or "?",
+                                ("已有粗糙度挂载但未通过本 Case 确认——"
+                                 + (mount.get("reason") or "unknown"))
+                                if mount.get("checked") else
+                                ("挂载探测失败——" + (mount.get("reason") or "unknown"))))
+                    usable = False
+                    break
+                chosen.append({
+                    "title": title,
+                    "geodata_id": str(target.get("existing_geodata_id") or ""),
+                    "owner_id": str(target.get("existing_owner_id") or ""),
+                    "owner_login": str(target.get("existing_owner_login") or ""),
+                    "env_id": str(mount.get("env_id") or ""),
+                    "note": "",
+                })
+            elif row.get("geodata"):
+                probe = roughness_io.existing_geodata_mount(
+                    db, str(row["geodata"]), row.get("index-file"), str(site or ""),
+                    info_type=row.get("info-type"), unit=row.get("unit"),
+                    density=row.get("density"), case=row.get("case"),
+                    allow_info_mismatch=row.get("allow-info-mismatch"))
+                if not probe.get("checked") or not probe.get("equivalent"):
+                    if blockers is not None and (not probe.get("checked")
+                                                 or probe.get("mounted")
+                                                 or probe.get("site_has_mount")):
+                        blockers.append(
+                            "粗糙度沿用无法确认同源：站点「{}」{}；请改选"
+                            "「覆盖（重建）」/「失败」或修正工作簿后重跑".format(
+                                site or "?",
+                                ("已有的粗糙度挂载与本次不一致——"
+                                 + (probe.get("reason") or "unknown"))
+                                if probe.get("checked") else
+                                ("挂载探测失败——" + (probe.get("reason") or "unknown"))))
+                    usable = False
+                    break
+                chosen.append({
+                    "title": str(probe.get("geodata_title") or row["geodata"]),
+                    "geodata_id": str(probe.get("geodata_id") or ""),
+                    "owner_id": str(probe.get("owner_id") or ""),
+                    "owner_login": "",
+                    "env_id": str(probe.get("env_id") or ""),
+                    "note": str(probe.get("note") or ""),
+                })
+            else:
+                # OGC 源（--source）不在链级沿用覆盖内：让写者的冲突闸门把话讲清楚。
                 usable = False
                 break
-            chosen.append((row, target, mount))
         if usable and chosen:
             stmts: list[str] = []
             rollback: list[str] = []
             warnings_out: list[str] = []
-            for _row, target, mount in chosen:
-                gid = str(target.get("existing_geodata_id") or "")
-                if owner_id and str(target.get("existing_owner_id") or "") != owner_id:
+            for item in chosen:
+                if item["note"]:
+                    warnings_out.append(item["note"])
+                gid = item["geodata_id"]
+                if not gid:
+                    continue
+                if owner_id and item["owner_id"] != owner_id:
+                    old_sql = (mw._sql_literal(item["owner_id"])
+                               if item["owner_id"] else "NULL")
                     stmts.append("UPDATE dbo.GeoData SET OwnerId={} WHERE Id={};".format(
                         mw._sql_literal(owner_id), mw._sql_literal(gid)))
                     rollback.append("UPDATE dbo.GeoData SET OwnerId={} WHERE Id={};".format(
-                        mw._sql_literal(target.get("existing_owner_id") or ""),
-                        mw._sql_literal(gid)))
+                        old_sql, mw._sql_literal(gid)))
                     warnings_out.append(
                         "沿用粗糙度「{}」：OwnerId 由 {} 接管为 {}".format(
-                            target.get("title"), target.get("existing_owner_login")
-                            or target.get("existing_owner_id") or "?",
+                            item["title"], item["owner_login"] or item["owner_id"] or "?",
                             owner_login or owner_id))
             reuse["roughness"] = {
                 "stmts": stmts, "rollback": rollback,
-                "reason": "库内已有同名粗糙度登记且站点已挂载，按{}沿用（不新建）".format(
+                "reason": ("库内已有同源粗糙度登记且站点已挂载（EnvironmentData={}），"
+                           "按{}沿用（不新建/不重复挂载）").format(
+                    chosen[0]["env_id"] or "?",
                     "跳过" if policy == "skip" else "覆盖请求降级为沿用"),
                 "warnings": warnings_out,
             }
@@ -6857,9 +6922,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                         "无法确定沿用对象的 OwnerId：{}（可用 --owner-login 指定当前操作员"
                         "登录名后重跑）".format(owner_err or "unknown"))
         if not preflight_blocking:
+            reuse_blockers: list[str] = []
             reuse_steps = _build_reuse_steps(
                 tables, db, vault_on_existing, reuse_owner_id, owner_login_value,
-                object_preflight_report, vault_preflight_report, default_site)
+                object_preflight_report, vault_preflight_report, default_site,
+                blockers=reuse_blockers)
+            preflight_blocking.extend(reuse_blockers)
             preflight_blocking.extend(_object_reuse_gaps(
                 tables, object_preflight_report, vault_on_existing, reuse_steps))
         if preflight_blocking:

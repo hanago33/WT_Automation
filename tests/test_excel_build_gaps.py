@@ -20,6 +20,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1382,6 +1383,30 @@ class TestExcelFlagWiringP2(unittest.TestCase):
                              [Path.cwd()], None, None)[0]
         self.assertNotIn("--allow-info-mismatch", argv)
 
+    def test_roughness_geodata_replace_policy_forwards_replace(self):
+        # 链级「覆盖（重建）」：geodata 行没有 --on-existing 通道，必须转成写者的
+        # --replace，否则既有站点挂载会让写者继续报 CONFLICT。
+        row = {"geodata": "ESA_WorldCover_10m_2020", "_row": 2}
+        argv = eb.build_argv("roughness", [row], "MUPLocalDb_x_verify", False, "s",
+                             [Path.cwd()], None, None,
+                             vault_on_existing="replace")[0]
+        self.assertIn("--replace", argv)
+
+    def test_roughness_geodata_skip_policy_does_not_forward_replace(self):
+        row = {"geodata": "ESA_WorldCover_10m_2020", "_row": 2}
+        argv = eb.build_argv("roughness", [row], "MUPLocalDb_x_verify", False, "s",
+                             [Path.cwd()], None, None,
+                             vault_on_existing="skip")[0]
+        self.assertNotIn("--replace", argv)
+
+    def test_roughness_stack_row_is_not_overridden_by_replace_policy(self):
+        row = {"geodata": "ESA_WorldCover_10m_2020", "stack": True, "_row": 2}
+        argv = eb.build_argv("roughness", [row], "MUPLocalDb_x_verify", False, "s",
+                             [Path.cwd()], None, None,
+                             vault_on_existing="replace")[0]
+        self.assertIn("--stack", argv)
+        self.assertNotIn("--replace", argv)
+
 
 class TestTerrainProbePerSourceMode(unittest.TestCase):
     """P1 #3（2026-11-17）：terrain 写后探针必须按**行上声明的来源**取判据。
@@ -1984,6 +2009,153 @@ class TestObjectPreflightReuse(unittest.TestCase):
                          reason="既有气象对象没有 ClimatologyHeights 层")]}
         blocking, _ = eb._evaluate_object_preflight(report, "skip", "当前登录")
         self.assertTrue(any("不能直接沿用" in e for e in blocking), blocking)
+
+    def test_roughness_geodata_reuse_skips_when_same_mount(self):
+        """内网 2026-12-01：工作簿 --geodata + --index-file 与站点既有挂载同源时，
+        链级沿用必须跳过该步，不能再撞写者的「站点已有粗糙度挂载」冲突闸门。"""
+        tables = {"roughness": [{"geodata": "83db0140",
+                                 "index-file": "ESA2020.txt",
+                                 "site": "站点A", "info-type": "index"}]}
+        probe = {"checked": True, "equivalent": True, "mounted": True,
+                 "env_id": "env-1", "geodata_id": "g-1",
+                 "geodata_title": "ESA_WorldCover_10m_2020",
+                 "owner_id": "old-owner", "owner_login": "", "note": ""}
+        with mock.patch.object(eb.roughness_io, "existing_geodata_mount",
+                               return_value=probe):
+            steps = eb._build_reuse_steps(
+                tables, self.DB, "skip", "new-owner", "当前登录",
+                {"targets": []}, {"targets": []}, "站点A")
+        self.assertIn("roughness", steps)
+        self.assertIn("同源", steps["roughness"]["reason"])
+        self.assertEqual(steps["roughness"]["stmts"],
+                         ["UPDATE dbo.GeoData SET OwnerId=N'new-owner' WHERE Id=N'g-1';"])
+        self.assertEqual(steps["roughness"]["rollback"],
+                         ["UPDATE dbo.GeoData SET OwnerId=N'old-owner' WHERE Id=N'g-1';"])
+
+    def test_roughness_geodata_not_reused_when_probe_says_different(self):
+        tables = {"roughness": [{"geodata": "83db0140",
+                                 "index-file": "ESA2020.txt",
+                                 "site": "站点A"}]}
+        probe = {"checked": True, "equivalent": False, "mounted": True,
+                 "reason": "对照表不一致（既有 corr-old / 本次 corr-1）"}
+        blockers: list[str] = []
+        with mock.patch.object(eb.roughness_io, "existing_geodata_mount",
+                               return_value=probe):
+            steps = eb._build_reuse_steps(
+                tables, self.DB, "skip", "new-owner", "当前登录",
+                {"targets": []}, {"targets": []}, "站点A", blockers=blockers)
+        self.assertNotIn("roughness", steps)
+        # 已有挂载但不同源：预检期停链，不让链跑到粗糙度步才撞写者冲突闸门。
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("无法确认同源", blockers[0])
+        self.assertIn("对照表不一致", blockers[0])
+
+    def test_roughness_geodata_other_mount_blocks_skip(self):
+        # 写者冲突闸门按站点判：站点挂着其它粗糙度文件，skip 也会被拒；
+        # 预检期就要停链（不能等链跑到粗糙度步）。
+        tables = {"roughness": [{"geodata": "83db0140", "site": "站点A"}]}
+        probe = {"checked": True, "equivalent": False, "mounted": False,
+                 "site_has_mount": True,
+                 "reason": "站点已有 1 条其它粗糙度挂载（EnvironmentData=env-9）"}
+        blockers: list[str] = []
+        with mock.patch.object(eb.roughness_io, "existing_geodata_mount",
+                               return_value=probe):
+            steps = eb._build_reuse_steps(
+                tables, self.DB, "skip", "new-owner", "当前登录",
+                {"targets": []}, {"targets": []}, "站点A", blockers=blockers)
+        self.assertNotIn("roughness", steps)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("其它粗糙度挂载", blockers[0])
+
+    def test_roughness_geodata_first_mount_is_not_blocked(self):
+        tables = {"roughness": [{"geodata": "83db0140",
+                                 "index-file": "ESA2020.txt",
+                                 "site": "站点A"}]}
+        probe = {"checked": True, "equivalent": False, "mounted": False,
+                 "reason": "站点未挂载这条粗糙度文件"}
+        blockers: list[str] = []
+        with mock.patch.object(eb.roughness_io, "existing_geodata_mount",
+                               return_value=probe):
+            steps = eb._build_reuse_steps(
+                tables, self.DB, "skip", "new-owner", "当前登录",
+                {"targets": []}, {"targets": []}, "站点A", blockers=blockers)
+        self.assertNotIn("roughness", steps)
+        self.assertEqual(blockers, [])
+
+    def test_roughness_geodata_probe_failure_blocks_skip(self):
+        tables = {"roughness": [{"geodata": "83db0140", "site": "站点A"}]}
+        probe = {"checked": False, "equivalent": False,
+                 "reason": "读取站点粗糙度挂载失败：timeout"}
+        blockers: list[str] = []
+        with mock.patch.object(eb.roughness_io, "existing_geodata_mount",
+                               return_value=probe):
+            steps = eb._build_reuse_steps(
+                tables, self.DB, "skip", "new-owner", "当前登录",
+                {"targets": []}, {"targets": []}, "站点A", blockers=blockers)
+        self.assertNotIn("roughness", steps)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("挂载探测失败", blockers[0])
+
+    def test_roughness_tif_reuse_still_works(self):
+        tables = {"roughness": [{"tif": "C:/p/rough.tif", "title": "rough",
+                                 "site": "站点A"}]}
+        vault_report = {"targets": [{
+            "kind": "roughness", "title": "rough", "existing_exists": True,
+            "existing_skip_ok": True, "existing_file_id": "f-1",
+            "existing_geodata_id": "g-1", "existing_owner_id": "old-owner",
+            "existing_owner_login": "old-login"}]}
+        with mock.patch.object(eb.roughness_io, "existing_file_mount",
+                               return_value={"checked": True, "mounted": True,
+                                             "env_id": "env-1"}), \
+                mock.patch.object(eb.roughness_io,
+                                  "existing_geodata_mount") as geo_probe:
+            steps = eb._build_reuse_steps(
+                tables, self.DB, "skip", "new-owner", "当前登录",
+                {"targets": []}, vault_report, "站点A")
+        self.assertIn("roughness", steps)
+        geo_probe.assert_not_called()
+
+    def test_roughness_tif_unlinked_mount_blocks_skip(self):
+        tables = {"roughness": [{"tif": "C:/p/rough.tif", "title": "rough",
+                                 "site": "站点A"}]}
+        vault_report = {"targets": [{
+            "kind": "roughness", "title": "rough", "existing_exists": True,
+            "existing_skip_ok": True, "existing_file_id": "f-1",
+            "existing_geodata_id": "g-1", "existing_owner_id": "old-owner",
+            "existing_owner_login": "old-login"}]}
+        blockers: list[str] = []
+        with mock.patch.object(eb.roughness_io, "existing_file_mount",
+                               return_value={"checked": True, "mounted": False,
+                                             "site_has_mount": True,
+                                             "reason": "既有挂载未挂到本 Case"}), \
+                mock.patch.object(eb.roughness_io, "existing_geodata_mount"):
+            steps = eb._build_reuse_steps(
+                tables, self.DB, "skip", "new-owner", "当前登录",
+                {"targets": []}, vault_report, "站点A", blockers=blockers)
+        self.assertNotIn("roughness", steps)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("未通过本 Case", blockers[0])
+
+    def test_roughness_tif_unmounted_registered_file_is_not_blocked(self):
+        # 已登记、站点尚无任何挂载：写者 skip 登记后补挂载是合法路径，不预检拦。
+        tables = {"roughness": [{"tif": "C:/p/rough.tif", "title": "rough",
+                                 "site": "站点A"}]}
+        vault_report = {"targets": [{
+            "kind": "roughness", "title": "rough", "existing_exists": True,
+            "existing_skip_ok": True, "existing_file_id": "f-1",
+            "existing_geodata_id": "g-1", "existing_owner_id": "old-owner",
+            "existing_owner_login": "old-login"}]}
+        blockers: list[str] = []
+        with mock.patch.object(eb.roughness_io, "existing_file_mount",
+                               return_value={"checked": True, "mounted": False,
+                                             "site_has_mount": False,
+                                             "reason": ""}), \
+                mock.patch.object(eb.roughness_io, "existing_geodata_mount"):
+            steps = eb._build_reuse_steps(
+                tables, self.DB, "skip", "new-owner", "当前登录",
+                {"targets": []}, vault_report, "站点A", blockers=blockers)
+        self.assertNotIn("roughness", steps)
+        self.assertEqual(blockers, [])
 
 
 if __name__ == "__main__":

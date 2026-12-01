@@ -745,6 +745,175 @@ class TestExistingRegistrationReuse(unittest.TestCase):
         self.assertTrue(out["checked"])
         self.assertFalse(out["mounted"])
 
+    @staticmethod
+    def _case_mount_fake(case_link="1", cases=None):
+        cases = cases if cases is not None else [["case-1", "工况甲"]]
+
+        def fake(db, sql, timeout=120, var_width=None):
+            up = " ".join(sql.split()).upper()
+            if "FROM DBO.CASE_ENVIRONMENTDATAS" in up:
+                return [[case_link]]
+            if "FROM DBO.CASES" in up:
+                return cases
+            if "FROM DBO.DATASOURCE" in up:
+                return [["env-1", r.DISC_ENV_ROUGHNESS, "site-1"]]
+            raise AssertionError(sql)
+
+        return fake
+
+    def test_file_mount_verify_case_accepts_linked_mount(self):
+        with mock.patch.object(mw, "_query_rows",
+                               side_effect=self._case_mount_fake("1")):
+            out = r.existing_file_mount(self.DB, "f-1", "样例站",
+                                        case="工况甲", verify_case=True)
+        self.assertTrue(out["checked"])
+        self.assertTrue(out["mounted"])
+        self.assertEqual(out["env_id"], "env-1")
+
+    def test_file_mount_verify_case_rejects_unlinked_mount(self):
+        with mock.patch.object(mw, "_query_rows",
+                               side_effect=self._case_mount_fake("0")):
+            out = r.existing_file_mount(self.DB, "f-1", "样例站",
+                                        case="工况甲", verify_case=True)
+        self.assertTrue(out["checked"])
+        self.assertFalse(out["mounted"])
+        self.assertIn("未挂到本 Case", out["reason"])
+
+    def test_file_mount_verify_case_requires_unambiguous_case(self):
+        cases = [["case-1", "工况甲"], ["case-2", "工况乙"]]
+        with mock.patch.object(mw, "_query_rows",
+                               side_effect=self._case_mount_fake("1", cases)):
+            out = r.existing_file_mount(self.DB, "f-1", "样例站",
+                                        verify_case=True)
+        self.assertFalse(out["mounted"])
+        self.assertIn("无法确定本次 Case", out["reason"])
+
+
+class ExistingGeodataMountReuseTests(unittest.TestCase):
+    """--geodata 行（库内已登记条目）的链级沿用判据。
+
+    内网 2026-12-01：所选「跳过/沿用既有文件」只对 vault 文件生效，粗糙度
+    在 --geodata 挂载模式仍被写者冲突闸门拒绝；工作簿的 geodata/index-file
+    与站点既有挂载本就同源，链级却只认 --tif 行。这里钉住同源判据：数据文件+
+    对照表+单位/密度/数值信息全部一致才可沿用，任何明确不一致继续 fail-closed。
+    """
+
+    DB = "MUPLocalDb_rough_reuse_verify"
+
+    @staticmethod
+    def _entry(kind="file", file_id="f-rough",
+               file_name="ESA_WorldCover_10m_2020.tif"):
+        return r.mel.LibraryEntry(
+            id="g-1", title="ESA_WorldCover_10m_2020",
+            nature=r.mel.NATURE_ROUGHNESS, kind=kind,
+            file_id=file_id, file_name=file_name)
+
+    def _call(self, mount_rows, entry=None, index_file="ESA2020.txt",
+              index_result=None, requested=None, case_link="1", case_sql_error=False):
+        index_result = index_result or (
+            {"id": "corr-1", "discriminator": r.DISC_FILE_INDEX,
+             "display_name": "ESA2020.txt"}, None, [])
+        entry = entry or self._entry()
+
+        def fake(db, sql, timeout=120, var_width=None):
+            up = " ".join(sql.split()).upper()
+            if "FROM DBO.CASE_ENVIRONMENTDATAS" in up:
+                return [[case_link]]
+            if "FROM DBO.CASES" in up:
+                if case_sql_error:
+                    raise RuntimeError("cases boom")
+                return [["case-1", "工况甲"]]
+            if "FROM DBO.SITES" in up:
+                return [["site-1", "样例站"]]
+            if "FROM DBO.ENVIRONMENTDATA" in up:
+                return mount_rows
+            if "FROM DBO.GEODATA" in up:
+                return [["owner-1"]]
+            raise AssertionError(sql)
+
+        kwargs = requested or {}
+        with mock.patch.object(r.mel, "resolve_entry", return_value=entry), \
+                mock.patch.object(r, "_resolve_index_file", return_value=index_result), \
+                mock.patch.object(mw, "_query_rows", side_effect=fake):
+            return r.existing_geodata_mount(
+                self.DB, "g-1", index_file, "样例站", **kwargs)
+
+    def test_same_source_mount_is_reusable(self):
+        out = self._call([["env-1", "corr-1", "10000", "2", "3",
+                           "f-rough", "ESA_WorldCover_10m_2020.tif"]])
+        self.assertTrue(out["checked"])
+        self.assertTrue(out["mounted"])
+        self.assertTrue(out["equivalent"])
+        self.assertEqual(out["env_id"], "env-1")
+        self.assertEqual(out["owner_id"], "owner-1")
+        self.assertIn("同源", out["reason"])
+
+    def test_mount_without_case_link_is_not_reused(self):
+        # 站点级 EnvironmentData 存在但没挂到本次 Case：跳过后本 Case 仍看不到
+        # 粗糙度，不能算「已建好」。
+        out = self._call([["env-1", "corr-1", "10000", "2", "3",
+                           "f-rough", "ESA_WorldCover_10m_2020.tif"]],
+                         case_link="0")
+        self.assertTrue(out["mounted"])
+        self.assertFalse(out["equivalent"])
+        self.assertIn("未挂到本 Case", out["reason"])
+
+    def test_case_link_query_failure_is_not_reused(self):
+        out = self._call([], case_sql_error=True)
+        self.assertTrue(out["checked"])
+        self.assertFalse(out["equivalent"])
+        self.assertIn("无法确定本次 Case", out["reason"])
+
+    def test_different_correspondence_file_is_not_reused(self):
+        out = self._call([["env-1", "corr-old", "10000", "2", "3",
+                           "f-rough", "ESA_WorldCover_10m_2020.tif"]])
+        self.assertTrue(out["mounted"])
+        self.assertFalse(out["equivalent"])
+        self.assertIn("对照表不一致", out["reason"])
+
+    def test_different_unit_or_density_is_not_reused(self):
+        out = self._call([["env-1", "corr-1", "3048", "3", "3",
+                           "f-rough", "ESA_WorldCover_10m_2020.tif"]])
+        self.assertFalse(out["equivalent"])
+        self.assertIn("单位不一致", out["reason"])
+        self.assertIn("密度不一致", out["reason"])
+
+    def test_unknown_unit_values_do_not_block_reuse(self):
+        # 既有行未填单位/密度（NULL）不构成「明确不一致」。
+        out = self._call([["env-1", "corr-1", "NULL", "NULL", "3",
+                           "f-rough", "ESA_WorldCover_10m_2020.tif"]])
+        self.assertTrue(out["equivalent"])
+
+    def test_other_roughness_mount_on_site_is_reported(self):
+        # 写者冲突闸门按站点判：站点挂着其它粗糙度文件时，skip 也会被拒。
+        # 探测要把这一事实报出来（mounted=False 但 site_has_mount=True）。
+        out = self._call([["env-9", "corr-9", "10000", "2", "3",
+                           "f-other", "other_roughness.tif"]])
+        self.assertTrue(out["checked"])
+        self.assertFalse(out["mounted"])
+        self.assertFalse(out["equivalent"])
+        self.assertTrue(out["site_has_mount"])
+        self.assertIn("其它粗糙度挂载", out["reason"])
+
+    def test_ogc_entry_is_out_of_chain_reuse_scope(self):
+        out = self._call([], entry=self._entry(kind="ogc", file_id="", file_name=""))
+        self.assertTrue(out["checked"])
+        self.assertFalse(out["equivalent"])
+        self.assertIn("只覆盖文件型", out["reason"])
+
+    def test_file_source_with_index_info_requires_index_file(self):
+        out = self._call([], index_file=None)
+        self.assertFalse(out["equivalent"])
+        self.assertIn("--index-file", out["reason"])
+
+    def test_index_family_mismatch_is_not_reused(self):
+        out = self._call(
+            [], index_result=({"id": "corr-1",
+                               "discriminator": r.DISC_FILE_RGB,
+                               "display_name": "RGB2020.txt"}, None, []))
+        self.assertFalse(out["equivalent"])
+        self.assertIn("期望索引文件族", out["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
