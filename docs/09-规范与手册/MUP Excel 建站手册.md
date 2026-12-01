@@ -1239,13 +1239,37 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
   的克隆源行**对齐 `configuration` 与 `wake-mapping-computation`（源不在本工作簿时告警
   「无法核对」）。生成器已为克隆行显式写 `configuration=Nomapping`，并把
   `wake-mapping-computation` 压空（克隆继承源行=0）。
+- **「使用湍流数据」自动勾选（2026-12-01 用户口径）**：生成器按项目文件夹每塔的
+  TI/TISD 文件判定；同一座测风塔**同时有 TI 与 TISD** 时，种子行写
+  `element-use-turbulence <塔>=true`（对应 `--element-use-turbulence`，即综合设置里
+  该气象参考点的「使用湍流数据」勾选）。写者对显式 true 有库内矩阵硬门：该气象该
+  高度没有 TI/TISD 行会在写库前 fail-closed——导入失败会报错，而不是静默保持未勾选。
+  只有单个矩阵、或没找到对应文件的塔不写该列，仍由写者按库内数据自动判定。
+  文件识别与文件夹扫描器同口径（`mup_weather_files`），接受 `-TI-2019.txt`、
+  ` TISD.txt`、`-tis.txt` 等分隔/年份写法；按塔归属依次认
+  `<03-测风塔数据>/<塔>/`、父目录名=塔名、文件名以塔名开头（后接边界）。
+- **标准版式综合命名（2026-12-01 用户口径）**：四个综合名都带 Wohler 后缀，
+  首个也写 `<综合>-m1`（不再用裸综合名）；克隆行 `clone-from=<综合>-m1`。
+  这样库里一眼能看出第一个综合对应 m=1，与 m4/m10 同一命名规则。
 
 `mapping-types`（绘图默认机型，2026-11-24）额外语义：
 
-- **单机型配置可留空**：写者自动把唯一机型挂到绘图元素上（`WindTurbineType_Id` 指向
-  本综合独立的机型快照）；**多机型配置必须给全**每个绘图元素，未给全由写者 fail-closed。
-- 编排层只搬运文本，**不判**「绘图元素是否存在/重复」「机型是否存在」——那是写者的
-  DB 守卫（`PRECONDITION`/集合校验）；链内不做第二套判定。
+- **单机型配置自动与风机元素一致（2026-12-01 用户口径）**：生成器在
+  `mapping_types` 未显式给出时，按本配置**风机元素唯一的机型**写
+  `mapping-types`（版本也取风机元素唯一版本），保证「应用于绘图的风机类型」与
+  「风机对应的风机类型」一致。详细设置里的 `synthesisDrawingType` 在此情形被
+  忽略并告警——内网曾出现「实际导入 `WT5000D220CS`，绘图却挂库内同名的裸
+  `WT5000D220`」。**混排（本配置 >1 种机型）不猜**：没有逐绘图显式选择就
+  生成期报错，要求人工在混排机型页签确定（写者侧同样 fail-closed）。
+- **旧工作簿的链内对齐（2026-12-01）**：种子行 `mapping-types` 与本配置风机元素
+  唯一机型不一致时（旧生成器写入库内同名搜索匹配的裸名），`mup_excel_build`
+  在 validate 告警，并在发 `--mapping-type` 前对齐为元素机型（`mapping-versions`
+  一并对齐到元素唯一版本；元素版本不唯一时该列不传，由写者按对齐后的机型取版本）。
+  混排（元素机型不唯一）原样下传，由人工逐绘图指定——链内**不查库**，只看本工作簿
+  已算出的元素机型。
+- 除上述单机型对齐外，编排层只搬运文本，**不判**「绘图元素是否存在/重复」
+  「机型是否存在」——那是写者的 DB 守卫（`PRECONDITION`/集合校验）；链内不做
+  第二套判定（自动取值只依赖本工作簿已算出的风机元素机型，不查库）。
 - 跨 sheet 静态**告警**（不拦链）：synthesis 行的 `configuration`（空=默认配置
   `CaseElementConfiguration`）与同站点 mapping 行的 `config-name` 对不上时，提示
   「绘图不会进入本综合元素快照；若所选配置在库内另已有绘图可忽略，否则写者会在配置
@@ -1262,9 +1286,10 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
   未给出的绘图沿用 `wt-type-version`。版本是否属于该绘图默认机型由写者 fail-closed。
 - `mup_project_excel_fill` 的 `mapping_types` / `mapping_versions` 覆盖键
   （「项目参数预览 → 混排机型/版本」页签）只接受标准版式的绘图元素 label
-  （如 `Mapping(1)`；其他 label 直接报错），显式值优先于 `synthesis_drawing_type`
-  （图纸默认机型），后者缺省再回落全局机型；`element_types` / `element_versions`
-  则对应「风机对应的风机类型/版本」，逐风机元素分开设置。
+  （如 `Mapping(1)`；其他 label 直接报错），是人工选择、优先级最高；未给出时
+  按风机元素唯一机型/版本自动同源，混排又不给则生成期报错（2026-12-01 起，
+  见上一条）。`element_types` / `element_versions` 则对应「风机对应的风机
+  类型/版本」，逐风机元素分开设置。
 
 #### 5.10.3 极风忽略方向与信任系数/权重区列（P1-5 / P1-4）
 
@@ -1283,9 +1308,9 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 
 | 综合 | 通道 | Wohler 指数（m） | 绘图 |
 |---|---|---|---|
-| 综合1（Nomapping） | `--seed` 自建 | 1 | 无 |
-| 综合2 / 综合3 | `--clone-from 综合1`，只改 Wohler | 4 / 10 | 无 |
-| 综合4（Mapping） | `--seed` 自建 | 1（可省略） | 有，需配「绘图上的默认风机类型」 |
+| 综合1（Nomapping，命名 `<综合>-m1`） | `--seed` 自建 | 1 | 无 |
+| 综合2 / 综合3（`<综合>-m4` / `-m10`） | `--clone-from <综合>-m1`，只改 Wohler | 4 / 10 | 无 |
+| 综合4（Mapping，命名 `<综合>-Mapping`） | `--seed` 自建 | 1（可省略） | 有，需配「绘图上的默认风机类型」 |
 
 写者语义：
 
@@ -1307,11 +1332,11 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 `mup_project_excel_fill` 的标准版式按上表自动生成 4 行综合：
 
 ```text
-SNYTH            seed   configuration=Nomapping  wohler=1   wake-mapping-computation=0
-SNYTH-m4         clone  (from SNYTH)             wohler=4   configuration=Nomapping
-SNYTH-m10        clone  (from SNYTH)             wohler=10  configuration=Nomapping
+SNYTH-m1         seed   configuration=Nomapping  wohler=1   wake-mapping-computation=0
+SNYTH-m4         clone  (from SNYTH-m1)          wohler=4   configuration=Nomapping
+SNYTH-m10        clone  (from SNYTH-m1)          wohler=10  configuration=Nomapping
 SNYTH-Mapping    seed   configuration=Mapping    wohler=1   wake-mapping-computation=0
-                        mapping-types=Mapping(1)=<风机机型或综合绘图默认机型>
+                        mapping-types=Mapping(1)=<风机元素机型>   （单机型自动同源）
 ```
 
 （名称前缀 = 综合名；`synthesis_wohler_list` / `synthesis_mapping_wohler` 可改。

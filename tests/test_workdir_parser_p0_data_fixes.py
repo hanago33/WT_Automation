@@ -21,6 +21,7 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 import wt_project_workdir_parser as P
+import mup_weather_files as WF
 
 
 class TurbineIdsFirstCharTests(unittest.TestCase):
@@ -168,6 +169,62 @@ class MultiHeightTimSelectionTests(unittest.TestCase):
         self.assertEqual(P._path_measure_height(r"C:\x\1831-10m-tim.txt"), 10.0)
         self.assertEqual(P._path_measure_height(r"C:\x\1831-100.5m-tim.txt"), 100.5)
         self.assertIsNone(P._path_measure_height(r"C:\x\1831-tim.txt"))
+
+
+class MastFileDiscoveryTests(unittest.TestCase):
+    """气象文件分类与按塔归属：TI/TISD 不因分隔符/年份写法漏检（2026-12-01）。"""
+
+    def test_weather_file_kind_markers(self):
+        self.assertEqual(WF.weather_file_kind("M1-TI-2019.txt"), "ti")
+        self.assertEqual(WF.weather_file_kind("M1.TI.txt"), "ti")
+        self.assertEqual(WF.weather_file_kind("M1 TISD.txt"), "tisd")
+        self.assertEqual(WF.weather_file_kind("M1-TISD-2019.txt"), "tisd")
+        self.assertEqual(WF.weather_file_kind("M1-tis.txt"), "tisd")  # 历史别名
+        self.assertEqual(WF.weather_file_kind("M1-tim.txt"), "mast-txt")
+        self.assertEqual(WF.weather_file_kind("M1.tim"), "tim")
+        self.assertEqual(WF.weather_file_kind("M1配置信息.xml"), "config-xml")
+        # 词尾/前缀误命中：statistics / timeline 不是气象文件
+        self.assertEqual(WF.weather_file_kind("statistics.txt"), "unknown")
+        self.assertEqual(WF.weather_file_kind("M1-timeline.txt"), "unknown")
+
+    def test_pick_by_name_prefix_when_mast_dir_missing(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        stat_dir = os.path.join(tmp, "03-WT输入", "03-测风塔数据", "统计")
+        os.makedirs(stat_dir, exist_ok=True)
+        ti = os.path.join(stat_dir, "CS2536-TI-2019.txt")
+        tisd = os.path.join(stat_dir, "CS2536 TISD.txt")
+        tim = os.path.join(stat_dir, "CS2536-tim.txt")
+        for path in (ti, tisd, tim):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("")
+        input_root = os.path.join(tmp, "03-WT输入")
+        self.assertEqual(P._pick_mast_file([tim], "CS2536", input_root), tim)
+        self.assertEqual(P._pick_mast_file([ti], "CS2536", input_root), ti)
+        self.assertEqual(P._pick_mast_file([tisd], "CS2536", input_root), tisd)
+        # 编号后必须带边界：CS25361 不属于 CS2536；CS2536-2 是另一个编号段
+        self.assertEqual(P._pick_mast_file(
+            [os.path.join(stat_dir, "CS25361-TI.txt")], "CS2536", input_root), "")
+        self.assertEqual(P._pick_mast_file(
+            [os.path.join(stat_dir, "CS2536-2-TI.txt")], "CS2536", input_root), "")
+
+    def test_collect_mast_data_classifies_all_kinds(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        stat_dir = os.path.join(tmp, "03-WT输入", "03-测风塔数据", "统计")
+        os.makedirs(stat_dir, exist_ok=True)
+        names = ("CS2536-TI-2019.txt", "CS2536 TISD.txt", "CS2536-tim.txt")
+        for name in names:
+            with open(os.path.join(stat_dir, name), "w", encoding="utf-8") as handle:
+                handle.write("")
+        summary = {"masts": [{"mastName": "CS2536"}],
+                   "input_root": os.path.join(tmp, "03-WT输入"),
+                   "work_dir": tmp}
+        data = P._collect_mast_data_files(tmp, summary)
+        self.assertEqual(len(data), 1)
+        self.assertEqual(os.path.basename(data[0]["tim"]), "CS2536-tim.txt")
+        self.assertEqual(os.path.basename(data[0]["ti"]), "CS2536-TI-2019.txt")
+        self.assertEqual(os.path.basename(data[0]["tis"]), "CS2536 TISD.txt")
 
 
 def _write_flow(path, texts):

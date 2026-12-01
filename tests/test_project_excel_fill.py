@@ -581,17 +581,33 @@ class TestBuildRowsMapping(unittest.TestCase):
     def test_synthesis_row(self):
         row = self.rows["synthesis"][0]
         self.assertEqual(row["site"], "SYNTH")
-        self.assertEqual(row["name"], "SYNTH")
+        # 2026-12-01 用户口径：首个综合也带 -m1（与 m4/m10 同名规则一致）。
+        self.assertEqual(row["name"], "SYNTH-m1")
         self.assertTrue(row["seed"])
         self.assertEqual(row["reference-climatology"], "M1_125_Auto")
         self.assertEqual(row["reference-element"], "M1")
         self.assertEqual(row["element-types"],
                          "JWD1=WT6250D220_A.4;JWD2=WT6250D220_A.4")
         self.assertEqual(row["element-climatology"], "M1=M1_125_Auto;M2=M2_120_Auto")
+        # 文件夹里两座塔都有 TI/TISD → 两座塔都显式勾选「使用湍流数据」。
+        self.assertEqual(row["element-use-turbulence"], "M1=true;M2=true")
         # element-height 选的是气象高度（写者按 ClimatologyHeights 校验），与 weather.height 同源
         self.assertEqual(row["element-height"], "M1=180;M2=180")
         # 写者判 --element-type 与 --wind-turbine-type 互斥：后者必须留空
         self.assertIsNone(row.get("wind-turbine-type"))
+
+    def test_turbulence_checkbox_only_for_masts_with_ti_and_tisd(self):
+        """只有文件夹里同时有 TI 与 TISD 的塔才显式勾选；其余留给写者按库内判定。"""
+        summary = _summary(mast_data=[
+            {"mastName": "M1", "tim": _tim_file("m1-tim.txt"),
+             "ti": r"C:\projects\SYNTH\m1-TI.txt", "tis": r"C:\projects\SYNTH\m1-TISD.txt"},
+            {"mastName": "M2", "tim": _tim_file("m2-tim.txt")},
+        ])
+        rows, warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["synthesis"][0]["element-use-turbulence"], "M1=true")
+        self.assertTrue(any("M2" in text and "TI 与 TISD" in text
+                            for text in warnings), warnings)
 
     def test_synthesis_height_overrides_template_default(self):
         """synthesis.height 是「单塔且不给 element-height」才生效的兜底标量。
@@ -623,7 +639,7 @@ class TestBuildRowsMapping(unittest.TestCase):
             {"site_name": "站点X", "synthesis_name": "综合Y"})
         self.assertEqual(errors, [])
         self.assertEqual(rows["site"][0]["name"], "站点X")
-        self.assertEqual(rows["synthesis"][0]["name"], "综合Y")
+        self.assertEqual(rows["synthesis"][0]["name"], "综合Y-m1")
         for sheet in ("terrain", "roughness", "element", "mapping", "cfd"):
             self.assertEqual(rows[sheet][0]["site"], "站点X", sheet)
 
@@ -973,7 +989,7 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         rows, _warnings, _missing, errors = fill.build_rows(_summary(), SYNTH_POINTS)
         self.assertEqual(errors, [])
         self.assertEqual([row["name"] for row in rows["synthesis"]],
-                         ["SYNTH", "SYNTH-m4", "SYNTH-m10", "SYNTH-Mapping"])
+                         ["SYNTH-m1", "SYNTH-m4", "SYNTH-m10", "SYNTH-Mapping"])
         configs = {row["name"]: row["elements"] for row in rows["config"]}
         self.assertEqual(set(configs), {"Nomapping", "Mapping"})
         self.assertEqual(configs["Nomapping"], "M1,M2,JWD1,JWD2")
@@ -993,7 +1009,7 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         self.assertEqual(seed["wake-mapping-computation"], 0)
         for row, wohler in ((clone4, 4), (clone10, 10)):
             self.assertNotIn("seed", row)
-            self.assertEqual(row["clone-from"], "SYNTH")
+            self.assertEqual(row["clone-from"], "SYNTH-m1")
             self.assertEqual(row["wohler-exponent"], wohler)
         self.assertEqual(mapping["configuration"], "Mapping")
         # 2026-11-30 用户口径：「计算绘图尾流响应」默认不勾选（Mapping 行写 0），
@@ -1013,7 +1029,7 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         self.assertNotIn("config-name", rows["mapping"][0])
 
     def test_config_names_label_and_drawing_type_overridable(self):
-        rows, _warnings, _missing, errors = fill.build_rows(
+        rows, warnings, _missing, errors = fill.build_rows(
             _summary(), SYNTH_POINTS, {
                 "synthesis_nomapping_config": "NoMap",
                 "synthesis_mapping_config": "Map",
@@ -1030,7 +1046,12 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         self.assertIsNone(rows["mapping"][0].get("config-name"))
         self.assertEqual(rows["mapping"][0]["label"], "WRA-1")
         self.assertEqual(rows["synthesis"][3]["wohler-exponent"], 2)
-        self.assertEqual(rows["synthesis"][3]["mapping-types"], "WRA-1=WT5000D220")
+        # 单机型项目：绘图机型必须=风机元素机型，详细设置里的不同默认值被忽略
+        # （2026-12-01 用户口径；否则会出现导入 WT5000D220CS、绘图挂裸名的情况）。
+        self.assertEqual(rows["synthesis"][3]["mapping-types"],
+                         "WRA-1=WT6250D220_A.4")
+        self.assertTrue(any("绘图默认机型" in text and "忽略" in text
+                            for text in warnings), warnings)
 
     def test_drawing_mapping_override_lands_on_mapping_seed(self):
         """item 4「应用于绘图的风机类型」：逐绘图映射盖过 synthesisDrawingType。"""
@@ -1048,13 +1069,53 @@ class TestStandardSynthesisLayout(unittest.TestCase):
         self.assertEqual(rows["synthesis"][0]["element-types"],
                          "JWD1=WT6250D220_A.4;JWD2=WT6250D220_A.4")
 
-    def test_drawing_mapping_absent_keeps_global_drawing_type(self):
-        rows, _warnings, _missing, errors = fill.build_rows(
+    def test_drawing_type_follows_element_type(self):
+        """单机型项目：绘图机型必须与「风机对应的风机类型」一致（2026-12-01）。"""
+        rows, warnings, _missing, errors = fill.build_rows(
             _summary(), SYNTH_POINTS, {"synthesis_drawing_type": "WT5000D220"})
         self.assertEqual(errors, [])
         self.assertEqual(rows["synthesis"][3]["mapping-types"],
-                         "Mapping(1)=WT5000D220")
+                         "Mapping(1)=WT6250D220_A.4")
+        self.assertTrue(any("绘图默认机型" in text and "忽略" in text
+                            for text in warnings), warnings)
+        # 版本：所有风机元素共用 --wt-type-version 时绘图同版本。
         self.assertNotIn("mapping-versions", rows["synthesis"][3])
+
+    def test_drawing_version_follows_element_version(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"synthesis_wt_type_version": "Cp0.429"})
+        self.assertEqual(errors, [])
+        mapping = rows["synthesis"][3]
+        self.assertEqual(mapping["mapping-types"], "Mapping(1)=WT6250D220_A.4")
+        self.assertEqual(mapping["mapping-versions"], "Mapping(1)=Cp0.429")
+
+    def test_drawing_version_not_guessed_when_partial(self):
+        """逐元素版本只覆盖一部分：绘图版本不猜，留给写者按全局/Top1 回退。"""
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"element_types": {"JWD1": "T1", "JWD2": "T1"},
+             "element_versions": {"JWD1": "v1"}})
+        self.assertEqual(errors, [])
+        mapping = rows["synthesis"][3]
+        self.assertEqual(mapping["mapping-types"], "Mapping(1)=T1")
+        self.assertNotIn("mapping-versions", mapping)
+
+    def test_mixed_types_require_manual_drawing_type(self):
+        """混排（>1 种机型）：不猜绘图机型，生成期就要求人工指定。"""
+        _rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"element_types": {"JWD1": "T1", "JWD2": "T2"}})
+        self.assertTrue(any("混排" in text and "应用于绘图的风机类型" in text
+                            for text in errors), errors)
+
+    def test_mixed_types_manual_drawing_type_wins(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"element_types": {"JWD1": "T1", "JWD2": "T2"},
+             "mapping_types": {"Mapping(1)": "T2"}})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["synthesis"][3]["mapping-types"],
+                         "Mapping(1)=T2")
 
     def test_unknown_drawing_label_is_error(self):
         _rows, _warnings, _missing, errors = fill.build_rows(
@@ -1314,7 +1375,8 @@ class TestMixedElementTypeOverrides(unittest.TestCase):
         rows, warnings, _missing, errors = fill.build_rows(
             _summary(), SYNTH_POINTS,
             {"element_types": {"JWD1": "WT7000X"},
-             "element_versions": {"JWD1": "版本甲"}})
+             "element_versions": {"JWD1": "版本甲"},
+             "mapping_types": {"Mapping(1)": "WT6250D220_A.4"}})
         self.assertEqual(errors, [])
         seed, clone4, clone10, mapping = rows["synthesis"]
         self.assertEqual(seed["element-types"],
@@ -1333,7 +1395,8 @@ class TestMixedElementTypeOverrides(unittest.TestCase):
         rows, warnings, _missing, errors = fill.build_rows(
             _summary(), SYNTH_POINTS,
             {"element_types": {"JWD1": "T1", "JWD2": "T2"},
-             "element_versions": {"JWD2": "v2b"}})
+             "element_versions": {"JWD2": "v2b"},
+             "mapping_types": {"Mapping(1)": "T1"}})
         self.assertEqual(errors, [])
         seed = rows["synthesis"][0]
         self.assertEqual(seed["element-types"], "JWD1=T1;JWD2=T2")

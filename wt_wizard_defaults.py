@@ -273,11 +273,11 @@ def mixed_type_plan(elements, params, project_index=None, library_index=None,
     ——写者仍会 fail-closed，界面不越权替写者裁决。
 
     `drawing_elements`（绘图元素 label 清单；None = 不参与计划，门禁用不到）：
-    「应用于绘图的风机类型」与风机元素分开判定。绘图机型解析顺序与工作簿/
-    写者同源：显式 mappingTypes → 绘图默认机型（synthesisDrawingType，工作簿
-    缺省回落全局机型）→ 全部元素机型恰 1 个时自动挂；仍无法确定才 fail-closed。
-    `drawing_default_type` 由调用方按 synthesisDrawingType/全局机型算好传入，
-    本模块不猜界面默认值。
+    「应用于绘图的风机类型」必须与「风机对应的风机类型」一致（2026-12-01 用户
+    口径）。解析顺序与工作簿/写者同源：显式 mappingTypes → 全部风机元素恰 1 个
+    机型时自动挂 → 混排时用绘图默认机型（synthesisDrawingType，人工默认）→
+    仍无法确定才 fail-closed。`drawing_default_type` 由调用方只传
+    synthesisDrawingType（未保存时为空）；本模块不猜界面默认值。
     """
     params = params if isinstance(params, dict) else {}
     mode, types_map, versions_map = mixed_type_params(params)
@@ -365,26 +365,31 @@ def mixed_type_plan(elements, params, project_index=None, library_index=None,
             "uncovered": row_uncovered,
         })
     if drawing_names:
-        # 绘图机型解析顺序与工作簿 fill 一致：显式 → 绘图默认机型 → 唯一机型自动。
+        # 绘图机型解析顺序与工作簿 fill 同源（2026-12-01 用户口径）：
+        #   显式逐绘图映射（人工）→ 全部风机元素恰 1 个机型（自动）→
+        #   绘图默认机型（仅混排时的人工默认）→ 无法确定（fail-closed）。
+        # 单机型项目里绘图默认机型若与风机机型不同必须被忽略：MUP 的
+        # 「应用于绘图的风机类型」必须与「风机对应的风机类型」一致。
         element_types = set(type_set)
-        explicit_drawing = {drawing_types_map[name] for name in drawing_names
-                            if drawing_types_map.get(name)}
-        union = element_types | explicit_drawing
         drawing_default = _text(drawing_default_type)
         for name in drawing_names:
             explicit_type = drawing_types_map.get(name, "")
             explicit_version = drawing_versions_map.get(name, "")
+            auto_by_elements = False
             if explicit_type:
                 eff_type = explicit_type
                 source = ("显式机型+版本（绘图）" if explicit_version
                           else "显式机型（绘图）")
+            elif len(element_types) == 1:
+                eff_type = next(iter(element_types))
+                auto_by_elements = True
+                source = "自动：唯一机型"
+                if drawing_default and drawing_default != eff_type:
+                    source = ("自动：全部风机同一机型（忽略绘图默认机型 {}）".format(
+                        drawing_default))
             elif drawing_default:
                 eff_type = drawing_default
-                source = ("显式版本（绘图默认机型）" if explicit_version
-                          else "绘图默认机型")
-            elif len(union) == 1:
-                eff_type = next(iter(union))
-                source = "自动：唯一机型"
+                source = "绘图默认机型（混排人工指定）"
             else:
                 eff_type = ""
                 source = "未指定"
@@ -400,8 +405,7 @@ def mixed_type_plan(elements, params, project_index=None, library_index=None,
                 status, problem = _mixed_row_status(
                     eff_type, explicit_version, global_version, library_mode,
                     project_index, library_index)
-                if (not problem and not explicit_type and not drawing_default
-                        and len(union) == 1):
+                if (not problem and auto_by_elements):
                     status = MIXED_STATUS_DRAWING_AUTO
                 row_uncovered = False
             if eff_type:

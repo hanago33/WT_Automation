@@ -270,6 +270,19 @@ class TestDrawingElementPlan(unittest.TestCase):
         self.assertEqual(plan["covered"], 4)
         self.assertEqual(plan["problems"], 0)
 
+    def test_single_type_wins_over_drawing_default(self):
+        """单机型项目：绘图默认机型与风机机型不同时必须被忽略（2026-12-01）。"""
+        params = _mixed_params(
+            elementTypes={"JWD1": "T1", "JWD2": "T1", "JWD3": "T1"})
+        plan = wwd.mixed_type_plan(
+            ELEMENTS, params, project_index=PROJECT,
+            drawing_elements=self.DRAWING, drawing_default_type="T2")
+        rows = {row["element"]: row for row in plan["rows"]}
+        drawing = rows["Mapping(1)"]
+        self.assertEqual(drawing["type"], "T1")
+        self.assertIn("忽略绘图默认机型 T2", drawing["source"])
+        self.assertEqual(drawing["status"], wwd.MIXED_STATUS_DRAWING_AUTO)
+
     def test_drawing_default_type_used_when_multiple_types(self):
         plan = wwd.mixed_type_plan(
             ELEMENTS, _mixed_params(), project_index=PROJECT,
@@ -277,7 +290,7 @@ class TestDrawingElementPlan(unittest.TestCase):
         rows = {row["element"]: row for row in plan["rows"]}
         drawing = rows["Mapping(1)"]
         self.assertEqual(drawing["type"], "T2")
-        self.assertEqual(drawing["source"], "绘图默认机型")
+        self.assertEqual(drawing["source"], "绘图默认机型（混排人工指定）")
         # 全局版本 v1 不属于 T2 → 按「全局固定版本」口径报冲突（与写者回退一致）
         self.assertEqual(drawing["status"],
                          wwd.MIXED_STATUS_GLOBAL_VERSION_NOT_IN_PROJECT)

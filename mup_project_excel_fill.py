@@ -479,17 +479,20 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
 
     综合细节：
       · synthesis_layout_standard —— true=3×Nomapping（m=1/4/10）+1×Mapping；false=单张；
+        标准版式四个综合名都带 Wohler 后缀（首个也为 <综合>-m1，避免与克隆源同名歧义）；
       · synthesis_nomapping_config / synthesis_mapping_config / synthesis_mapping_label
         —— 与 config sheet / mapping sheet 联动的配置名与绘图元素 label；
       · synthesis_nomapping_elements / synthesis_mapping_elements
         —— 人工挑的配置元素清单（label 列表或逗号/分号/换行分隔文本）；空=默认
         全部点元素。子集清单会同步过滤种子行的 element-types/高度/气象映射；
       · synthesis_wohler_list（默认 "1,4,10"）/ synthesis_mapping_wohler —— Wohler 指数；
-      · synthesis_drawing_type —— Mapping 综合「绘图上的默认风机类型」；
+      · synthesis_drawing_type —— 仅混排时的人工「绘图默认机型」；单机型项目忽略
+        （必须与风机元素的机型一致）；
       · mapping_types / mapping_versions —— {绘图元素: 机型/版本}，即「应用于绘图
-        的风机类型/版本」；显式值优先于 synthesis_drawing_type，只允许标准版式的
-        绘图元素 label（工作簿写 mapping-types / mapping-versions，写者
-        --mapping-type / --mapping-version 逐绘图元素选快照）；
+        的风机类型/版本」；最优先（人工）。未给出时：本配置风机元素恰 1 种机型
+        就自动取它，多机型（混排）则报错要求人工指定——生成期不猜默认机型。
+        只允许标准版式的绘图元素 label（工作簿写 mapping-types / mapping-versions，
+        写者 --mapping-type / --mapping-version 逐绘图元素选快照）；
       · synthesis_wt_type_version —— seed 的机型版本（WTTypeVersion Name/Id，可空）；
       · synthesis_stability / synthesis_density / synthesis_altitude /
         synthesis_sector_step / synthesis_compute_* —— 综合运算参数；
@@ -945,6 +948,17 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     # 本项目就是「180 m 测量 / 125 m 轮毂」的典型。
     mast_data = {_text(item.get("mastName")): item
                  for item in (summary.get("mast_data") or []) if _text(item.get("mastName"))}
+
+    def _mast_has_ti_and_tisd(mast_name) -> bool:
+        """该塔在项目文件夹里是否同时有 TI 与 TISD 数据文件。
+
+        用户口径（2026-12-01）：文件夹里有 TI/TISD，综合对应气象参考点就必须
+        勾选「使用湍流数据」。此前的自动判定只看**库内**是否已有矩阵：导入失败或
+        挂到别的高度时该塔会静默保持未勾选。这里按文件夹事实显式写 true，写者的
+        显式 true 闸门会核对库内矩阵——缺数据时链在写库前报错，而不是悄悄不勾。
+        """
+        entry = mast_data.get(_text(mast_name)) or {}
+        return bool(_text(entry.get("ti")) and _text(entry.get("tis")))
     mast_measure_heights: dict = {}
     for entry in masts:
         mast_name = _text(entry.get("mastName"))
@@ -992,6 +1006,17 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             row["elev"] = elev
         if not (tim or ti or tisd):
             errors.append("测风塔 {} 没有 tim/TI/TISD 数据（weather 行必填）".format(mast_name))
+        elif not (ti and tisd):
+            # 用户口径：文件夹里同时有 TI/TISD，综合才显式勾选「使用湍流数据」。
+            # 只有其中一个/一个都没找到时说清楚，避免「另一座塔勾了、这座没勾」无解释。
+            warnings.append(
+                "测风塔 {} 没有同时找到 TI 与 TISD 文件（已找到：{}）：综合不会为它"
+                "显式勾选「使用湍流数据」（库内已有矩阵时仍由写者自动判定）。文件命名"
+                "按项目约定 *-TI.txt / *-TISD.txt（也接受 -tis / 空格 / 下划线 / 年份后缀）"
+                .format(
+                    mast_name,
+                    "、".join(name for name, path in (("TI", ti), ("TISD", tisd),
+                                                      ("tim", tim)) if path) or "无"))
         if tim:
             # 写者 --tim 只收 MUP 内部 .tim（首行 VERSION2.0）；Windographer 文本必须走
             # --mast-txt（自动调 mup_tim_convert 转内部 .tim）。按文件头判，不看文件名。
@@ -1546,7 +1571,6 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     turbine_points = [p for p in (points or [])
                       if _text(p.get("category")).upper() != "CFT"
                       and _text(p.get("name"))]
-    drawing_type = _text(overrides.get("synthesis_drawing_type")) or turbine_type
 
     # 综合「计算绘图尾流响应」开关（2026-11-30 用户口径）：默认不勾选 = 写 0；
     # 用户显式打开才写 1。它不能进 _apply_common：写者要求开关=1 的配置必须有
@@ -1599,9 +1623,39 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         "{}={}".format(name, element_versions_override[name])
         for name in point_names if name in element_versions_override]
 
-    # 绘图元素（2026-11-30 用户口径：「应用于绘图的风机类型/版本」与「风机对应的
-    # 风机类型」分开设置）。只作用于标准版式的绘图元素 label；显式值优先于
-    # synthesisDrawingType（图纸默认机型），后者缺省再回落全局机型。
+    # 「风机对应的风机类型」在本配置里的实际取值（显式逐元素覆盖优先，否则全局机型）。
+    element_effective_types = {
+        name: element_types_override.get(name) or turbine_type
+        for name in point_names}
+
+    def _config_element_names(elements) -> list:
+        if elements is None:
+            return list(point_names)
+        member = set(elements)
+        return [name for name in point_names if name in member]
+
+    def _single_effective_type(elements) -> Optional[str]:
+        """本配置风机元素的唯一机型；混排（>1 种）返回 None。"""
+        types = {element_effective_types.get(name)
+                 for name in _config_element_names(elements)}
+        types.discard("")
+        return next(iter(types)) if len(types) == 1 else None
+
+    def _single_effective_version(elements) -> Optional[str]:
+        """本配置风机元素的唯一版本（显式逐元素优先、否则 --wt-type-version）；
+        任一元素版本未知、或存在多个版本时返回 None（绘图版本留给写者回退，不猜）。"""
+        versions = {element_versions_override.get(name) or wt_type_version
+                    for name in _config_element_names(elements)}
+        if len(versions) != 1:
+            return None
+        only = next(iter(versions))
+        return only or None
+
+    # 绘图元素（2026-12-01 用户口径修订）：「应用于绘图的风机类型」必须与
+    # 「风机对应的风机类型」一致。同一配置里风机元素只有一种机型时自动取它；
+    # 混排（多种机型）才由人工在机型页签逐绘图元素指定——生成期不猜默认机型，
+    # 否则会出现「实际导入 WT5000D220CS，绘图却挂库内同名 WT5000D220」的错配。
+    # 逐绘图显式映射仍然最优先（人工选择，允许刻意不同）。
     mapping_types_override = wwd.mixed_mapping(overrides.get("mapping_types"))
     mapping_versions_override = wwd.mixed_mapping(overrides.get("mapping_versions"))
     if not standard_layout:
@@ -1836,6 +1890,23 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 warnings.append(
                     "synthesis.element-climatology 只覆盖测风塔（写者只对测风塔建气象行）；"
                     "映射表里的「JWD→参考塔」没有对应列可写，风机元素按配置继承参考塔气象")
+            # 使用湍流数据（2026-12-01 用户口径）：文件夹里有该塔的 TI + TISD，
+            # 综合里对应气象参考点就勾选。逐塔显式写 true（写者显式 true 是硬门：
+            # 库内该气象该高度没有 TI/TISD 行会在写库前 fail-closed，而不是静默 0）。
+            # 只给有 TI+TISD 的塔；其余塔留给写者按库内矩阵自动判定。
+            turbulence_pairs = [
+                "{}={}".format(_text(item.get("mastName")), "true")
+                for item in masts_in_config
+                if _mast_has_ti_and_tisd(item.get("mastName"))]
+            if turbulence_pairs:
+                row["element-use-turbulence"] = ";".join(turbulence_pairs)
+                message = (
+                    "综合使用湍流数据：项目文件夹里 {} 同时有 TI/TISD 文件，已按塔勾选"
+                    "（element-use-turbulence）；写者会核对库内该气象该高度的矩阵，"
+                    "缺数据会在写库前报错".format("、".join(
+                        pair.split("=", 1)[0] for pair in turbulence_pairs)))
+                if message not in warnings:
+                    warnings.append(message)
         if seed:
             extreme_reference = _text(overrides.get("synthesis_extreme_wind_reference"))
             # 极风参照对象必须是本文件夹里真实存在的测风塔（与 config 清单同源）。
@@ -1898,8 +1969,10 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             wohler_values = (wohler_values + [1.0, 4.0, 10.0])[:3]
         else:
             wohler_values = wohler_values[:3]
-        names = [synthesis_name] + [
-            "{}-m{:g}".format(synthesis_name, value) for value in wohler_values[1:]]
+        # 名称口径（2026-12-01 用户口径）：四个综合都带 Wohler 后缀，
+        # 首个也写 -m1，不写裸综合名——否则「第二/第三个带 m4/m10、第一个不带」
+        # 在库里看不出第一个是哪条 Wohler 曲线。
+        names = ["{}-m{:g}".format(synthesis_name, value) for value in wohler_values]
         mapping_name = "{}-Mapping".format(synthesis_name)
         if len(set(names + [mapping_name])) != 4:
             errors.append("综合名称重复（Wohler 指数不能相同）：" + "、".join(names))
@@ -1937,16 +2010,49 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         # 显式勾选才写 1——Mapping 配置必有绘图元素，写者不会 PRECONDITION。
         mapping_seed["wake-mapping-computation"] = (
             0 if wake_mapping_override is None else wake_mapping_override)
-        # 绘图元素机型/版本：显式「应用于绘图的风机类型」优先，否则用绘图默认机型
-        # （synthesisDrawingType → 全局机型）。版本只写显式项，其余沿用
-        # --wt-type-version（写者 mapping-version 回退口径）。
-        drawing_choice = mapping_types_override.get(mapping_label) or drawing_type
+        # 绘图元素机型/版本（2026-12-01 用户口径）：默认必须等于「风机对应的风机类型」。
+        # 解析顺序：逐绘图显式映射（人工）→ 本配置风机元素唯一机型（自动）→
+        # 详细设置里的绘图默认机型（仅混排时作为人工默认）；混排且没有人工选择时
+        # 生成期报错，不交给写者才 fail-closed。
+        auto_drawing_type = _single_effective_type(config_elements.get(mapping_config))
+        auto_drawing_version = _single_effective_version(
+            config_elements.get(mapping_config))
+        explicit_drawing_type = mapping_types_override.get(mapping_label)
+        explicit_drawing_version = mapping_versions_override.get(mapping_label)
+        declared_drawing_type = _text(overrides.get("synthesis_drawing_type"))
+        if explicit_drawing_type:
+            drawing_choice = explicit_drawing_type
+        elif auto_drawing_type:
+            drawing_choice = auto_drawing_type
+            if declared_drawing_type and declared_drawing_type != auto_drawing_type:
+                warnings.append(
+                    "综合「应用于绘图的风机类型」按风机元素的唯一机型 {!r} 生成；"
+                    "详细设置里的绘图默认机型 {!r} 已忽略（单机型项目两者必须一致；"
+                    "需要不同机型时请在混排机型页签逐绘图元素指定）".format(
+                        auto_drawing_type, declared_drawing_type))
+        elif declared_drawing_type:
+            drawing_choice = declared_drawing_type
+            warnings.append(
+                "综合项目存在多种风机机型（混排）：绘图机型按详细设置「绘图上的默认"
+                "风机类型」{!r} 生成——这是人工默认值，请确认它属于本项目的机型".format(
+                    declared_drawing_type))
+        else:
+            drawing_choice = None
+            errors.append(
+                "综合项目存在多种风机机型（混排），无法自动确定绘图元素 {!r} 的"
+                "「应用于绘图的风机类型」：请在混排机型页签为该绘图元素选择机型"
+                "（写者不会猜默认机型；混排方案由人工确定）".format(mapping_label))
         if drawing_choice:
             mapping_seed["mapping-types"] = "{}={}".format(
                 mapping_label, drawing_choice)
-        if mapping_versions_override.get(mapping_label):
+        # 绘图版本：显式优先；自动机型时若本配置风机元素版本唯一，则同版本，
+        # 保证「应用于绘图」与「风机对应」机型+版本同源。
+        drawing_version = explicit_drawing_version
+        if not drawing_version and drawing_choice == auto_drawing_type:
+            drawing_version = auto_drawing_version
+        if drawing_version:
             mapping_seed["mapping-versions"] = "{}={}".format(
-                mapping_label, mapping_versions_override[mapping_label])
+                mapping_label, drawing_version)
         rows["synthesis"].append(mapping_seed)
 
     # P0（2026-11-28）：本入口不生成 curtailment / large-park 板块（见 DROPPED_SHEETS）。

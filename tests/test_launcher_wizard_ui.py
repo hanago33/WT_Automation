@@ -1746,7 +1746,6 @@ class WizardPanelHarness(unittest.TestCase):
             "synthesisComputeExtremeWind": "0",
             "synthesisExtremeWindReference": "M1",
             "synthesisExtremeWindType": "0",
-            "synthesisDrawingType": "WT5000D220",
             "synthesisLayoutStandard": "true",
             "synthesisWohlerList": "1,4,10",
         }

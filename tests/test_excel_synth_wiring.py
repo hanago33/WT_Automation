@@ -396,6 +396,87 @@ def test_mapping_types_forwarded_verbatim_writer_owns_semantics():
     assert "Mapping(1)=NotExist" in argv
 
 
+# --- 2026-12-01（内网综合4）：绘图机型对齐风机元素机型 -------------------------
+
+def _seed_mapping_argv(extra):
+    row = {"_row": 2, "site": "DEMO", "name": "综合1", "seed": True,
+           "reference-climatology": "testMESO"}
+    row.update(extra)
+    return _synth_argv(row)
+
+
+def test_mapping_type_aligned_to_single_element_type():
+    """旧工作簿的 mapping 机型是库内同名搜索匹配的裸名：种子行按元素唯一机型对齐。"""
+    argv = _seed_mapping_argv({
+        "element-types": "W1=WT5000D220CS;W2=WT5000D220CS",
+        "mapping-types": "Mapping(1)=WT5000D220"})
+    idx = [i for i, token in enumerate(argv) if token == "--mapping-type"]
+    assert [argv[i + 1] for i in idx] == ["Mapping(1)=WT5000D220CS"]
+
+
+def test_mapping_type_aligned_repeats_all_drawings():
+    argv = _seed_mapping_argv({
+        "element-types": "W1=WT_A",
+        "mapping-types": "Mapping(1)=WT_B;Mapping(2)=WT_C"})
+    values = [argv[i + 1] for i, token in enumerate(argv)
+              if token == "--mapping-type"]
+    assert values == ["Mapping(1)=WT_A", "Mapping(2)=WT_A"]
+
+
+def test_mapping_type_untouched_when_already_aligned():
+    argv = _seed_mapping_argv({
+        "element-types": "W1=WT_A", "mapping-types": "Mapping(1)=WT_A"})
+    assert "--mapping-type" in argv
+    assert "Mapping(1)=WT_A" in argv
+
+
+def test_mapping_type_manual_choice_kept_for_mixed_elements():
+    """混排（元素机型不唯一）不自动对齐：人工逐绘图指定，编排器原样搬运。"""
+    argv = _seed_mapping_argv({
+        "element-types": "W1=WT_A;W2=WT_B",
+        "mapping-types": "Mapping(1)=WT_A"})
+    values = [argv[i + 1] for i, token in enumerate(argv)
+              if token == "--mapping-type"]
+    assert values == ["Mapping(1)=WT_A"]
+
+
+def test_mapping_version_aligned_to_single_element_version():
+    argv = _seed_mapping_argv({
+        "element-types": "W1=WT_A", "wt-type-version": "V2",
+        "mapping-types": "Mapping(1)=WT_B",
+        "mapping-versions": "Mapping(1)=V1"})
+    assert "Mapping(1)=V2" in argv
+
+
+def test_mapping_version_dropped_when_element_versions_differ():
+    """元素版本不唯一时不能猜绘图版本：不传，写者按对齐后的机型取版本。"""
+    argv = _seed_mapping_argv({
+        "element-types": "W1=WT_A;W2=WT_A",
+        "element-versions": "W1=V1;W2=V2",
+        "mapping-types": "Mapping(1)=WT_B",
+        "mapping-versions": "Mapping(1)=V1"})
+    assert "--mapping-version" not in argv
+    assert "Mapping(1)=V1" not in argv
+
+
+def test_validate_warns_on_mapping_type_mismatch():
+    errors, warnings = eb.validate_tables(
+        {"synthesis": [_seed_row(**{"element-types": "W1=WT_A",
+                                    "mapping-types": "Mapping(1)=WT_B"})]},
+        [Path(".")])
+    assert not any("mapping-types" in e for e in errors), errors
+    assert any("mapping-types" in w and "Mapping(1)=WT_B" in w
+               and "WT_A" in w for w in warnings), warnings
+
+
+def test_validate_silent_when_mapping_type_aligned():
+    _errors, warnings = eb.validate_tables(
+        {"synthesis": [_seed_row(**{"element-types": "W1=WT_A",
+                                    "mapping-types": "Mapping(1)=WT_A"})]},
+        [Path(".")])
+    assert not any("mapping-types" in w for w in warnings), warnings
+
+
 # --- 2026-11-24（W12）：跨 sheet 配置名对账（告警，不拦链） ---------------------
 
 MAPPING_MISMATCH_MARK = "对不上"

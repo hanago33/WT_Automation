@@ -30,6 +30,7 @@ import re
 import glob as _glob
 
 import mup_text_decode as mtd
+from mup_weather_files import mast_name_prefix_matches, weather_file_kind
 
 # 03-WT输入 下按编号前缀 + 关键字划分的子目录（按关键字分类，不硬编码编号）
 _TERRAIN_KEYWORDS = ("地形", "tif", "terrain")
@@ -465,13 +466,16 @@ def _path_measure_height(path):
 def _pick_mast_file(all_files, mast_name, input_root):
     """
     从文件列表中挑出指定测风塔的数据文件。
-    优先 <03-测风塔数据>/<mastName>/ 目录下，回退「父目录名 == mastName」匹配。
+    优先 <03-测风塔数据>/<mastName>/ 目录下，回退「父目录名 == mastName」，
+    再回退「文件名以 mastName 开头」（同一目录里按 <塔>-TI.txt 命名，但没有
+    按塔建子目录——内网常见；要求编号后是边界，避免串塔）。
 
     选中高度：同一塔存在多个高度文件时，优先「最低测量高度」文件（通常 10m，惯例为
     参考风速列），排序稳定（同高度保留原先后序），避免选到哪个高度不确定。
     """
     if not mast_name:
         return ""
+    target = str(mast_name).strip().lower()
     mast_root = ""
     if input_root and os.path.isdir(input_root):
         for name in os.listdir(input_root):
@@ -488,7 +492,11 @@ def _pick_mast_file(all_files, mast_name, input_root):
                 if p.startswith(cand_dir + os.sep) or os.path.dirname(p) == cand_dir
             ]
     if not candidates:
-        candidates = [p for p in all_files if os.path.basename(os.path.dirname(p)) == mast_name]
+        candidates = [p for p in all_files
+                      if os.path.basename(os.path.dirname(p)).lower() == target]
+    if not candidates:
+        candidates = [p for p in all_files
+                      if mast_name_prefix_matches(os.path.basename(p), mast_name)]
     if not candidates:
         return ""
     # 仅当存在 ≥2 个高度候选时做低高度优先；否则维持原第一个（保持稳定）。
@@ -1358,9 +1366,14 @@ def _collect_mast_data_files(work_dir, summary):
     if not os.path.isdir(input_root):
         return []
     all_txt = _scan_files(input_root, (".txt",))
-    tim_files = [p for p in all_txt if "-tim" in p.lower() or "tim." in p.lower()]
-    ti_files = [p for p in all_txt if "-ti." in p.lower() or "ti." in p.lower()]
-    tis_files = [p for p in all_txt if "-tis" in p.lower() or "tis." in p.lower()]
+    # 分类归 mup_weather_files（与文件夹扫描器同一口径）：标记必须带分隔边界，
+    # 接受 -tim / -TI / -TISD（含 -tis 历史别名、年份后缀、空格/下划线分隔）。
+    # 旧实现用 "-ti."/"-tis" 之类的串包含判定，TI-2019.txt 这类带年份的文件会漏检，
+    # 综合设置里对应塔的「使用湍流数据」随之静默不勾选。
+    kinds = {p: weather_file_kind(p) for p in all_txt}
+    tim_files = [p for p in all_txt if kinds[p] in ("tim", "mast-txt")]
+    ti_files = [p for p in all_txt if kinds[p] == "ti"]
+    tis_files = [p for p in all_txt if kinds[p] == "tisd"]
     out = []
     for mast_name in mast_names:
         config_path, _candidates = _find_mast_config_xml(input_root, mast_name)

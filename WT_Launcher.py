@@ -7715,11 +7715,13 @@ class LauncherApp:
                 getattr(self, "_wizard_library_selection", None)),
             library_index_getter=_mixed_library_index,
             drawing_elements=_mixed_drawing_elements,
-            # 与工作簿 fill 的 drawing_type 同源：synthesisDrawingType → 全局机型。
+            # 与工作簿 fill 同源：单机型项目自动取风机元素的机型；这里只传
+            # 详细设置里人工保存的绘图默认机型（synthesisDrawingType），仅混排时
+            # 作为人工默认。不要再回落到全局机型——那会让「绘图机型」与
+            # 「风机对应机型」在单机型项目里悄悄分叉（内网 WT5000D220 vs CS）。
             drawing_default_type_getter=lambda: (
                 str((getattr(self, "project_params", {}) or {}).get(
-                    "synthesisDrawingType") or "").strip()
-                or str(entries["turbineType"].get() or "")),
+                    "synthesisDrawingType") or "").strip()),
         )
         mixed_editor.pack(fill=tk.BOTH, expand=True)
         mixed_refresh_hook["fn"] = mixed_editor.refresh
@@ -8560,8 +8562,8 @@ class LauncherApp:
         _field(syn_tab, "synthesisMappingWohler", "Mapping Wohler 指数", "entry",
                "1", "Mapping 综合自建，默认 m=1")
         _field(syn_tab, "synthesisDrawingType", "绘图上的默认风机类型", "entry",
-               str(summary.get("turbine_type") or "").strip(),
-               "解析出的机型（summary.turbine_type）；留空 = 与风机元素相同")
+               "",
+               "仅混排时的人工默认；留空 = 与风机元素相同（单机型项目强制一致）")
         _field(syn_tab, "synthesisWtTypeVersion", "机型版本", "entry", "",
                "可选：WTTypeVersion Name/Id；仅首种子有效。留空=按 Name TOP1，"
                "多版本时告警；克隆行不可填（版本来自克隆源）")

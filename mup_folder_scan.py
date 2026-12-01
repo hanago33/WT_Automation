@@ -27,6 +27,7 @@ from mup_excel_build import (
     _norm_header,
     element_pcm_gap,
 )
+from mup_weather_files import weather_file_kind
 
 
 EXIT_OK = 0
@@ -75,8 +76,6 @@ PATH_EXTENSIONS = {
 }
 ANGLE_COLUMNS = ("sector-step", "matrix-dir-max", "matrix-dir-step")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-TI_MARKER_RE = re.compile(r"(?:^|[_-])ti(?:[_-]|\d|$)")
-TISD_MARKER_RE = re.compile(r"(?:^|[_-])tisd(?:[_-]|\d|$)")
 MISSING = object()
 
 
@@ -677,26 +676,9 @@ def _collect_elements(ctx: dict, data: dict) -> None:
 
 
 def _classify_weather(relative: str) -> tuple[str, bool]:
-    name = PurePosixPath(relative).name.lower()
-    if name.endswith(".tim"):
-        return "tim", False
-    if name.endswith(".xml"):
-        return "config-xml", False
-    if not name.endswith(".txt"):
-        return "unknown", False
-    stem = name[:-4]
-    has_tim = stem.endswith("-tim")
-    has_tisd = bool(TISD_MARKER_RE.search(stem))
-    has_ti = bool(TI_MARKER_RE.search(stem))
-    if has_tisd and has_ti:
-        return "ambiguous", True
-    if has_tisd:
-        return "tisd", False
-    if has_tim:
-        return "mast-txt", False
-    if has_ti:
-        return "ti", False
-    return "unknown", False
+    """气象文件类型判定：实现与边界规则归 mup_weather_files（与向导发现共用）。"""
+    kind = weather_file_kind(relative)
+    return kind, kind == "ambiguous"
 
 
 def _discover_candidates(ctx: dict) -> list[dict]:

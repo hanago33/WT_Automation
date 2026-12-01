@@ -669,6 +669,58 @@ def synthesis_effective_channel(row: dict) -> tuple:
     return ("seed" if seed else "clone", False)
 
 
+def _parse_pair_text(raw: Any) -> Optional[list]:
+    """``k=v;k=v`` 形单元格 -> ``[(k, v)]``；空、含空项或缺 ``=`` 返回 None。
+
+    只用于链内的对齐判断；格式是否合法仍归写者的 INPUT 校验（本函数看不懂就
+    返回 None，不替写者裁决，也不改写原值）。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    pairs = []
+    for token in text.split(";"):
+        item = token.strip()
+        if not item or "=" not in item:
+            return None
+        label, _, value = item.partition("=")
+        label, value = label.strip(), value.strip()
+        if not label or not value:
+            return None
+        pairs.append((label, value))
+    return pairs or None
+
+
+def synthesis_single_element_type(row: dict) -> Optional[str]:
+    """种子行风机元素的唯一机型；混排或未指定返回 None。
+
+    与写者口径一致：``--element-type`` 逐元素优先，未逐元素时回退
+    ``--wind-turbine-type``。用于把「应用于绘图的风机类型」对齐到风机元素机型
+    （2026-12-01 内网综合4：旧工作簿的 mapping 机型是库内同名搜索匹配的裸名，
+    与 Case 实际导入机型不同，引擎建 WRA 块取不到 source 直接 NRE）。
+    """
+    pairs = _parse_pair_text(row.get("element-types"))
+    if pairs:
+        values = {value for _, value in pairs}
+        return next(iter(values)) if len(values) == 1 else None
+    return str(row.get("wind-turbine-type") or "").strip() or None
+
+
+def synthesis_single_element_version(row: dict) -> Optional[str]:
+    """种子行风机元素的唯一版本；版本不唯一或未指定返回 None。
+
+    未逐元素给版本的沿用 ``wt-type-version``（与写者 ``_seed_wt_type`` 同一套
+    回退）；版本是否属于该机型仍归写者 fail-closed。
+    """
+    default = str(row.get("wt-type-version") or "").strip() or None
+    pairs = _parse_pair_text(row.get("element-types"))
+    if not pairs:
+        return default
+    overrides = dict(_parse_pair_text(row.get("element-versions")) or [])
+    versions = {overrides.get(label) or default for label, _ in pairs}
+    return next(iter(versions)) if len(versions) == 1 else None
+
+
 def _synthesis_source_row(row: dict, rows: Optional[list],
                           default_site: Optional[str] = None) -> Optional[dict]:
     """克隆行在同一工作簿里的克隆源行（按 name，要求站点/Case 兼容）。
@@ -2459,6 +2511,31 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if channel == "seed":
             if not row.get("reference-climatology"):
                 errors.append("{} seed=true 需要 reference-climatology（--seed 必填）".format(where))
+            # 2026-12-01（内网综合4）：单机型项目的「应用于绘图的风机类型」必须与
+            # 风机元素机型一致；旧工作簿的 mapping-types 可能指向库内同名搜索匹配
+            # 的另一个机型。链按元素唯一机型对齐（见 build_argv），这里显式告警。
+            single_element_type = synthesis_single_element_type(row)
+            mapping_pairs = _parse_pair_text(row.get("mapping-types"))
+            if single_element_type and mapping_pairs:
+                differing = ["{}={}".format(label, value)
+                             for label, value in mapping_pairs
+                             if value != single_element_type]
+                if differing:
+                    note = ""
+                    version_pairs = _parse_pair_text(row.get("mapping-versions"))
+                    if version_pairs:
+                        single_version = synthesis_single_element_version(row)
+                        if single_version:
+                            note = "；mapping-versions 一并对齐到风机元素版本 {!r}".format(
+                                single_version)
+                        else:
+                            note = ("；风机元素版本不唯一，mapping-versions 不传，"
+                                    "由写者按对齐后的机型取版本")
+                    warnings.append(
+                        "{} mapping-types 的 {} 与风机元素唯一机型 {!r} 不一致：链会把"
+                        "「应用于绘图的风机类型」对齐为风机机型（单机型项目两者必须一致）"
+                        "{}；混排项目请逐绘图显式选择机型".format(
+                            where, "、".join(differing), single_element_type, note))
         elif not row.get("clone-from"):
             errors.append("{} 非 seed 行必须给 clone-from（克隆通道）".format(where))
         if channel != "seed":
@@ -3274,8 +3351,29 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
             where = "synthesis 第 {} 行".format(row.get("_row", "?"))
             _flag_map(argv, "element-type", row.get("element-types"),
                       where, "element-types")
-            # 2026-11-24（W12 综合绘图默认机型）：列名复数 → 写者 flag 单数可重复。
-            # 与 element-types 同一口径：编排器只做空项 fail-closed 与顺序搬运。
+            # 2026-12-01（内网综合4）：单机型项目的「应用于绘图的风机类型」必须与
+            # 风机元素机型一致（写者只搬运 --mapping-type，不替调用方裁决）。旧工作
+            # 簿的 mapping-types 可能是库内同名搜索匹配的另一个机型——引擎建 WRA 块
+            # 取不到 source 直接 ArgumentNullException。这里按元素唯一机型对齐并让
+            # validate 告警；混排（元素机型不唯一）原样下传，由人工逐绘图指定。
+            single_type = synthesis_single_element_type(row) if channel == "seed" else None
+            type_pairs = _parse_pair_text(row.get("mapping-types"))
+            if single_type and type_pairs \
+                    and any(value != single_type for _, value in type_pairs):
+                row = dict(row)
+                row["mapping-types"] = ";".join(
+                    "{}={}".format(label, single_type) for label, _ in type_pairs)
+                version_pairs = _parse_pair_text(row.get("mapping-versions"))
+                if version_pairs:
+                    single_version = synthesis_single_element_version(row)
+                    if single_version:
+                        row["mapping-versions"] = ";".join(
+                            "{}={}".format(label, single_version)
+                            for label, _ in version_pairs)
+                    else:
+                        # 版本不唯一：不传，写者按对齐后的机型取版本（TOP1），
+                        # 与新版生成器同口径；留旧机型的版本只会让写者 fail-closed。
+                        row["mapping-versions"] = None
             _flag_map(argv, "mapping-type", row.get("mapping-types"),
                       where, "mapping-types")
             # 2026-11-29（W29-A4 逐元素机型版本）：列名复数 → 写者 flag 单数可重复；

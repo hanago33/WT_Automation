@@ -15,9 +15,9 @@
 synthesisWtTypeVersion。克隆行（Wohler m=4/10）继承首种子，不接受单独版本。
 
 绘图元素（drawing_elements，通常只有 Mapping(1)）对应 MUP 自定义风场里的
-「应用于绘图的风机类型」：未显式设置时按绘图默认机型（synthesisDrawingType，
-缺省回落全局机型）或「全部元素恰 1 个机型」自动挂；显式值优先，独立于
-「风机对应的风机类型」。
+「应用于绘图的风机类型」：必须与「风机对应的风机类型」一致（2026-12-01 用户
+口径）。解析顺序：显式 mappingTypes → 全部风机元素恰 1 个机型时自动挂 →
+混排时用绘图默认机型（synthesisDrawingType，人工默认）→ 无法确定即未指定；
 """
 import tkinter as tk
 from tkinter import ttk
