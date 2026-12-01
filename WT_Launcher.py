@@ -4344,6 +4344,92 @@ class LauncherApp:
         # _show_ui_mode 只构建当前模式的面板；其余模式首次切过去时再构建。
         self._show_ui_mode(self.ui_mode_var.get())
 
+    # P1-1：按模式归属的惰性控件/状态属性映射。仅当外部回调或测试在尚未切到该
+    # 模式时直接访问这些属性，__getattr__ 才按需触发对应面板构建，避免 AttributeError。
+    _LAZY_MODE_ATTRS = {
+        # wizard
+        "_wizard_canvas": "wizard",
+        "_wizard_inner": "wizard",
+        "wizard_db_combo": "wizard",
+        "wizard_db_var": "wizard",
+        "wizard_vault_combo": "wizard",
+        "wizard_vault_var": "wizard",
+        "wizard_workdir_var": "wizard",
+        "wizard_prod_var": "wizard",
+        "wizard_dry_run_var": "wizard",
+        "wizard_progress": "wizard",
+        "btn_wizard_start": "wizard",
+        "btn_wizard_stop": "wizard",
+        "btn_wizard_preview": "wizard",
+        # simple
+        "_simple_canvas": "simple",
+        "_simple_scrollable": "simple",
+        "_simple_cards": "simple",
+        "_simple_section_widgets": "simple",
+        "simple_section_vars": "simple",
+        "btn_simple_run": "simple",
+        "btn_simple_stop": "simple",
+        "btn_simple_remote": "simple",
+        "btn_simple_workdir": "simple",
+        "btn_simple_params": "simple",
+        "btn_simple_more": "simple",
+        "simple_status_var": "simple",
+        "simple_summary_var": "simple",
+        "compute_progress_card": "simple",
+        # advanced
+        "main_paned": "advanced",
+        "start_button": "advanced",
+        "stop_button": "advanced",
+        "steps_canvas": "advanced",
+        "steps_inner": "advanced",
+        "steps_scrollbar": "advanced",
+        "flow_package_combo": "advanced",
+        "api_key_entry": "advanced",
+        "model_history_combo": "advanced",
+        "template_category_listbox": "advanced",
+        "log_tab": "advanced",
+        "log_text": "advanced",
+        "report_notebook": "advanced",
+        "run_report_tree": "advanced",
+        "run_report_detail_text": "advanced",
+        "run_report_summary_frame": "advanced",
+        "run_report_steps_frame": "advanced",
+        "step_timeline": "advanced",
+    }
+
+    def __getattr__(self, name):
+        mode = self._LAZY_MODE_ATTRS.get(name)
+        if mode is not None and "_built_ui_modes" in self.__dict__:
+            built = self.__dict__["_built_ui_modes"]
+            building = self.__dict__.get("_building_ui_modes") or ()
+            if mode not in built and mode not in building and f"{mode}_frame" in self.__dict__:
+                self._ensure_ui_mode_built(mode)
+                if mode == "advanced":
+                    self._refresh_advanced_startup_views()
+                if name in self.__dict__:
+                    return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _report_ui_build_error(self, mode, exc):
+        """构建模式面板失败时输出可见错误（日志 + 状态栏 + 可见弹窗），不吞异常。"""
+        msg = f"构建界面模式 {mode} 失败：{exc}"
+        try:
+            self._append_log(f"[ERR] {msg}", tag="error")
+        except Exception:
+            pass
+        try:
+            status_var = self.__dict__.get("status_var")
+            if status_var is not None:
+                status_var.set(f"状态：切换模式 {mode} 失败")
+        except Exception:
+            pass
+        try:
+            root = self.__dict__.get("root")
+            if root is not None and root.winfo_viewable():
+                messagebox.showerror("界面构建失败", f"切换到模式「{mode}」失败：\n{exc}")
+        except Exception:
+            pass
+
     def _ensure_ui_mode_built(self, mode):
         """P1-1：按需构建顶层模式面板（每个模式只构建一次）。"""
         built = getattr(self, "_built_ui_modes", None)
@@ -4352,14 +4438,27 @@ class LauncherApp:
             self._built_ui_modes = built
         if mode in built:
             return
-        if mode == "wizard":
-            self._build_wizard_panel(self.wizard_frame)
-        elif mode == "simple":
-            self._build_simple_panel(self.simple_frame)
-        elif mode == "advanced":
-            self._build_advanced_panel(self.advanced_frame)
-        else:
+        building = self.__dict__.get("_building_ui_modes")
+        if building is None:
+            building = set()
+            self._building_ui_modes = building
+        if mode in building:
             return
+        building.add(mode)
+        try:
+            if mode == "wizard":
+                self._build_wizard_panel(self.wizard_frame)
+            elif mode == "simple":
+                self._build_simple_panel(self.simple_frame)
+            elif mode == "advanced":
+                self._build_advanced_panel(self.advanced_frame)
+            else:
+                return
+        except Exception as exc:
+            self._report_ui_build_error(mode, exc)
+            raise
+        finally:
+            building.discard(mode)
         built.add(mode)
 
     def _build_advanced_panel(self, parent):
@@ -4449,6 +4548,8 @@ class LauncherApp:
         """只显示指定顶层模式；另外两个 grid_remove（保留布局与状态）。"""
         if mode not in ("wizard", "simple", "advanced"):
             mode = "wizard"
+        # 先确保目标模式构建成功，再切换显示/隐藏；构建失败时不隐藏当前页，避免空白帧。
+        self._ensure_ui_mode_built(mode)
         for key, frame in (
             ("wizard", getattr(self, "wizard_frame", None)),
             ("simple", getattr(self, "simple_frame", None)),
@@ -4457,8 +4558,6 @@ class LauncherApp:
             if frame is None:
                 continue
             if key == mode:
-                # P1-1：面板在第一次显示时才构建（三个容器均已建立）。
-                self._ensure_ui_mode_built(key)
                 frame.grid()
             else:
                 frame.grid_remove()
@@ -4466,6 +4565,7 @@ class LauncherApp:
     def _switch_ui_mode(self, mode, focus_section=None):
         if mode not in ("wizard", "simple", "advanced"):
             return
+        prev_mode = self.ui_mode_var.get()
         self.ui_mode_var.set(mode)
         self._update_mode_button_styles()
 
@@ -4489,6 +4589,10 @@ class LauncherApp:
                 self._simple_save_state()
             except Exception:
                 pass
+        except Exception:
+            self.ui_mode_var.set(prev_mode)
+            self._update_mode_button_styles()
+            raise
         finally:
             try:
                 self.root.tk.call("tk", "busy", "forget", self.root)
@@ -4659,9 +4763,10 @@ class LauncherApp:
 
     def _chain_bound_flows(self):
         flows = {}
+        simple_vars = self.__dict__.get("simple_section_vars") or {}
         for sec in self.SIMPLE_SECTIONS:
             key = sec["key"]
-            info = getattr(self, "simple_section_vars", {}).get(key) or {}
+            info = simple_vars.get(key) or {}
             path = str(info.get("path") or "").strip()
             if not path:
                 path = str(getattr(self, "simple_mode_flows", {}).get(key) or "").strip()
@@ -5096,7 +5201,7 @@ class LauncherApp:
         canvas_frame.pack(fill=tk.BOTH, expand=True)
 
         canvas = tk.Canvas(canvas_frame, bg=theme["bg"], highlightthickness=0)
-        h_scroll = tk.Scrollbar(canvas_frame, orient="vertical", command=canvas.yview)
+        h_scroll = wt_theme.create_modern_scrollbar(canvas_frame, orient="vertical", command=canvas.yview)
         scrollable = tk.Frame(canvas, bg=theme["bg"])
 
         def _on_canvas_configure(event):
@@ -5572,13 +5677,10 @@ class LauncherApp:
         """
         theme = self.theme
         canvas = tk.Canvas(parent, bg=theme["bg"], highlightthickness=0)
-        vbar = tk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        vbar = wt_theme.create_modern_scrollbar(parent, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=vbar.set)
         inner = tk.Frame(canvas, bg=theme["bg"], padx=18, pady=14)
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw", tags="wizard_inner")
-
-        def _on_inner_configure(_event=None):
-            return None
 
         def _on_canvas_configure(event):
             try:
@@ -5586,7 +5688,7 @@ class LauncherApp:
             except Exception:
                 pass
 
-        inner.bind("<Configure>", _on_inner_configure)
+        inner.bind("<Configure>", make_scrollregion_scheduler(canvas))
         canvas.bind("<Configure>", _on_canvas_configure)
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         vbar.pack(side=tk.RIGHT, fill=tk.Y)
@@ -6695,7 +6797,7 @@ class LauncherApp:
         body = tk.Frame(tab_params, bg=theme["bg"])
         body.pack(fill=tk.BOTH, expand=True)
         canvas = tk.Canvas(body, bg=theme["bg"], highlightthickness=0)
-        vbar = tk.Scrollbar(body, orient=tk.VERTICAL, command=canvas.yview)
+        vbar = wt_theme.create_modern_scrollbar(body, orient=tk.VERTICAL, command=canvas.yview)
         canvas.configure(yscrollcommand=vbar.set)
         inner = tk.Frame(canvas, bg=theme["bg"], padx=8, pady=4)
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
@@ -6713,8 +6815,9 @@ class LauncherApp:
         def _section(title, subtitle=""):
             box = tk.LabelFrame(
                 inner, text=title, bg=theme["bg"], fg=theme["text"],
-                font=("Microsoft YaHei UI", 10, "bold"), padx=12, pady=8,
-                labelanchor="nw", bd=1, relief=tk.GROOVE,
+                font=("Microsoft YaHei UI", 10, "bold"),
+                padx=wt_dpi.scale(12), pady=wt_dpi.scale(8),
+                labelanchor="nw", bd=1, relief=tk.SOLID, highlightthickness=0,
             )
             box.pack(fill=tk.X, pady=(0, 8))
             if subtitle:
@@ -7124,8 +7227,8 @@ class LauncherApp:
                                  exportselection=False, bg=theme["card"],
                                  fg=theme["text"], highlightthickness=1,
                                  highlightbackground=theme["border"])
-            lib_bar = tk.Scrollbar(left_holder, orient=tk.VERTICAL,
-                                   command=lib_box.yview)
+            lib_bar = wt_theme.create_modern_scrollbar(
+                left_holder, orient=tk.VERTICAL, command=lib_box.yview)
             lib_box.configure(yscrollcommand=lib_bar.set)
             lib_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
             lib_bar.pack(side=tk.RIGHT, fill=tk.Y)
@@ -7172,8 +7275,8 @@ class LauncherApp:
                                   exportselection=False, bg=theme["card"],
                                   fg=theme["text"], highlightthickness=1,
                                   highlightbackground=theme["border"])
-            plan_bar = tk.Scrollbar(right_holder, orient=tk.VERTICAL,
-                                    command=plan_box.yview)
+            plan_bar = wt_theme.create_modern_scrollbar(
+                right_holder, orient=tk.VERTICAL, command=plan_box.yview)
             plan_box.configure(yscrollcommand=plan_bar.set)
             plan_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
             plan_bar.pack(side=tk.RIGHT, fill=tk.Y)
@@ -7349,8 +7452,8 @@ class LauncherApp:
                                exportselection=False, bg=theme["card"],
                                fg=theme["text"], highlightthickness=1,
                                highlightbackground=theme["border"])
-        vault_bar = tk.Scrollbar(vault_holder, orient=tk.VERTICAL,
-                                  command=vault_box.yview)
+        vault_bar = wt_theme.create_modern_scrollbar(
+            vault_holder, orient=tk.VERTICAL, command=vault_box.yview)
         vault_box.configure(yscrollcommand=vault_bar.set)
         vault_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         vault_bar.pack(side=tk.RIGHT, fill=tk.Y)
@@ -8768,7 +8871,7 @@ class LauncherApp:
                          anchor="w").pack(fill=tk.X)
                 box_row = tk.Frame(frame, bg=theme["bg"])
                 box_row.pack(fill=tk.BOTH, expand=True)
-                scroll = tk.Scrollbar(box_row)
+                scroll = wt_theme.create_modern_scrollbar(box_row)
                 scroll.pack(side=tk.RIGHT, fill=tk.Y)
                 listbox = tk.Listbox(
                     box_row, selectmode=tk.MULTIPLE, exportselection=False,
@@ -11966,7 +12069,7 @@ class LauncherApp:
         notebook.add(confirm_tab, text="① 人工确认与空间参数")
 
         tab1_canvas = tk.Canvas(confirm_tab, bg=self.theme["bg"], highlightthickness=0)
-        tab1_scroll = tk.Scrollbar(confirm_tab, orient=tk.VERTICAL, command=tab1_canvas.yview, relief=tk.FLAT)
+        tab1_scroll = wt_theme.create_modern_scrollbar(confirm_tab, orient=tk.VERTICAL, command=tab1_canvas.yview)
         form_wrapper = tk.Frame(tab1_canvas, bg=self.theme["bg"])
         tab1_win = tab1_canvas.create_window((0, 0), window=form_wrapper, anchor="nw")
 
@@ -12049,7 +12152,7 @@ class LauncherApp:
             card = tk.LabelFrame(
                 parent, text="  {}  ".format(title), font=("Microsoft YaHei UI", 10, "bold"),
                 bg=theme["card"], fg=theme["primary"],
-                bd=1, relief=tk.GROOVE
+                bd=1, relief=tk.SOLID, highlightthickness=0,
             )
             card.pack(fill=tk.X, padx=4, pady=6)
             if note:
@@ -12449,7 +12552,7 @@ class LauncherApp:
 
         # 滚动容器，避免内容超出窗口高度
         canvas = tk.Canvas(parent, bg=theme["bg"], highlightthickness=0)
-        scrollbar = tk.Scrollbar(parent, orient=tk.VERTICAL, command=canvas.yview, relief=tk.FLAT)
+        scrollbar = wt_theme.create_modern_scrollbar(parent, orient=tk.VERTICAL, command=canvas.yview)
         content = tk.Frame(canvas, bg=theme["bg"])
         canvas_window = canvas.create_window((0, 0), window=content, anchor="nw")
 
@@ -12493,9 +12596,11 @@ class LauncherApp:
                      wraplength=wt_dpi.scale(600)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         def _section(title):
-            frame = tk.LabelFrame(content, text=title, padx=8, pady=6,
-                                  bg=theme["bg"], fg=theme["text"], bd=1, relief=tk.GROOVE)
-            frame.pack(fill=tk.X, padx=12, pady=6)
+            frame = tk.LabelFrame(
+                content, text=title, padx=wt_dpi.scale(8), pady=wt_dpi.scale(6),
+                bg=theme["bg"], fg=theme["text"], bd=1, relief=tk.SOLID,
+                highlightthickness=0)
+            frame.pack(fill=tk.X, padx=wt_dpi.scale(12), pady=wt_dpi.scale(6))
             return frame
 
         # ── 项目信息 ──
@@ -21646,7 +21751,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
     def _render_log_view(self):
         """按当前过滤条件重渲染整个日志视图（切换筛选条件时调用）。"""
-        widget = getattr(self, "log_text", None)
+        widget = self.__dict__.get("log_text")
         if widget is None:
             return
         visible = [
@@ -21663,7 +21768,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._update_log_filter_status()
 
     def _count_visible_log_lines(self):
-        widget = getattr(self, "log_text", None)
+        widget = self.__dict__.get("log_text")
         if widget is None:
             return 0
         try:
@@ -21682,7 +21787,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
     def _trim_log_view(self):
         """头部裁剪：日志视图行数不超过 LOG_VIEW_MAX_LINES。"""
-        widget = getattr(self, "log_text", None)
+        widget = self.__dict__.get("log_text")
         if widget is None:
             return
         try:
@@ -21716,7 +21821,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if len(buffer) > LOG_VIEW_MAX_LINES:
             del buffer[: len(buffer) - LOG_VIEW_MAX_LINES]
 
-        widget = getattr(self, "log_text", None)
+        widget = self.__dict__.get("log_text")
         if widget is None:
             return
         visible = [(text, tag) for text, tag in texts if self._log_filter.matches(text)]
@@ -22351,7 +22456,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
     def _refresh_model_history_options(self, select_current=False):
         self.model_history_values = [self._build_recent_model_label(item) for item in self.recent_models]
-        self.model_history_combo["values"] = self.model_history_values
+        combo = self.__dict__.get("model_history_combo")
+        if combo is not None:
+            combo["values"] = self.model_history_values
 
         if not self.model_history_values:
             self.model_history_var.set("")
@@ -22433,10 +22540,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         values = self._get_model_config_values()
         self._add_current_config_to_recent_models()
         simple_flows = {}
-        if hasattr(self, "simple_section_vars"):
+        simple_vars = self.__dict__.get("simple_section_vars")
+        if simple_vars:
             for sec in self.SIMPLE_SECTIONS:
                 key = sec["key"]
-                path = self.simple_section_vars.get(key, {}).get("path", "")
+                path = simple_vars.get(key, {}).get("path", "")
                 if path:
                     simple_flows[key] = path
         save_json_file(
@@ -22491,9 +22599,12 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return target_env
 
     def _set_running_state(self, running):
-        self.start_button.config(state=tk.DISABLED if running else tk.NORMAL)
-        if hasattr(self, "stop_button"):
-            self.stop_button.config(
+        start_btn = self.__dict__.get("start_button")
+        if start_btn is not None:
+            start_btn.config(state=tk.DISABLED if running else tk.NORMAL)
+        stop_btn = self.__dict__.get("stop_button")
+        if stop_btn is not None:
+            stop_btn.config(
                 text="⏹ 停止当前",
                 state=tk.NORMAL if running else tk.DISABLED,
             )
@@ -22563,7 +22674,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
 
     def _refresh_template_category_list(self):
         self.template_categories = self._collect_template_category_rows()
-        if not hasattr(self, "template_category_listbox"):
+        if "template_category_listbox" not in self.__dict__:
             return
         listbox = self.template_category_listbox
         listbox.delete(0, tk.END)
@@ -22602,7 +22713,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if not os.path.isdir(TEMPLATE_ROOT_DIR):
             self.template_summary_var.set("模板库概览：模板根目录尚未创建")
             self.template_categories = []
-            if hasattr(self, "template_category_listbox"):
+            if "template_category_listbox" in self.__dict__:
                 self.template_category_listbox.delete(0, tk.END)
             self.template_category_var.set("当前没有可展示的模板分类。")
             return
@@ -22653,7 +22764,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             messagebox.showinfo("提示", "当前没有可打开的模板分类。")
             return
         selected_index = 0
-        if hasattr(self, "template_category_listbox"):
+        if "template_category_listbox" in self.__dict__:
             selected = self.template_category_listbox.curselection()
             if selected:
                 selected_index = selected[-1]
@@ -23225,9 +23336,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         except OSError:
             pass
 
-        self.log_text.config(state=tk.NORMAL)
-        self.log_text.delete("1.0", tk.END)
-        self.log_text.config(state=tk.DISABLED)
+        log_widget = self.__dict__.get("log_text")
+        if log_widget is not None:
+            log_widget.config(state=tk.NORMAL)
+            log_widget.delete("1.0", tk.END)
+            log_widget.config(state=tk.DISABLED)
+        else:
+            self._log_all_lines.clear()
         self._append_log(banner, tag="system")
 
         self.status_var.set("状态：正在启动自动化流程")
@@ -23357,9 +23472,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                             self.chain_manifest, BASE_DIR, self._get_flow_definition_path()
                         )
                     _origin_flow = flow_definition_path
+                    simple_vars = self.__dict__.get("simple_section_vars") or {}
                     if _sec_key:
                         _origin_flow = str(
-                            (self.simple_section_vars.get(_sec_key) or {}).get("path") or ""
+                            (simple_vars.get(_sec_key) or {}).get("path") or ""
                         ).strip() or flow_definition_path
                     _swapped_flow = self._config_import_fallback_flow(
                         _sec_key, _origin_flow, runtime_config
@@ -23932,7 +24048,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     pass
 
     def _render_flow_step_list(self):
-        if not hasattr(self, "steps_inner"):
+        if "steps_inner" not in self.__dict__:
             return
         preserved = dict(self.step_check_vars)
         self.step_check_vars = {}
@@ -24006,7 +24122,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self._update_step_selection_count()
 
     def _render_flow_package_list(self):
-        if not hasattr(self, "flow_package_combo"):
+        if "flow_package_combo" not in self.__dict__:
             return
         values = []
         current_label = self.selected_flow_package_var.get().strip()
