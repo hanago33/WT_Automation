@@ -484,7 +484,7 @@ class WizardPanelHarness(unittest.TestCase):
 
                 _walk(dialog)
                 for button in buttons:
-                    if str(button.cget("text")).startswith("跳过"):
+                    if "跳过" in str(button.cget("text")):
                         button.invoke()
                         return
             self.root.after(30, _drive)
@@ -522,7 +522,7 @@ class WizardPanelHarness(unittest.TestCase):
 
                 _walk(dialog)
                 for button in buttons:
-                    if str(button.cget("text")).startswith("跳过"):
+                    if "跳过" in str(button.cget("text")):
                         button.invoke()
                         return
             self.root.after(30, _drive)
@@ -534,7 +534,7 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(policy, "skip")
 
     def test_policy_dialog_sections_and_compute_status_are_visible(self):
-        """预检对话框按四节分类（用户 2026-11-30：重点不突出），并展示计算现状。
+        """预检对话框升级为表格决策卡，并仍展示计算现状。
 
         计算现状只是提示：跳过按钮仍然可用，返回值不变。
         """
@@ -576,7 +576,7 @@ class WizardPanelHarness(unittest.TestCase):
                 _walk(dialog)
                 captured["body"] = "\n".join(texts + labels)
                 for button in buttons:
-                    if str(button.cget("text")).startswith("跳过"):
+                    if "跳过" in str(button.cget("text")):
                         captured["skip_state"] = str(button.cget("state"))
                         button.invoke()
                         return
@@ -590,12 +590,14 @@ class WizardPanelHarness(unittest.TestCase):
             compute_status=compute_status)
         self.assertEqual(policy, "skip")
         body = captured.get("body") or ""
-        self.assertIn("一、库内已有同名对象", body)
-        self.assertIn("二、vault 已有同名文件", body)
-        self.assertIn("三、库内已有同名机型", body)
-        self.assertIn("四、计算对象现状", body)
+        # 表格列头（决策卡七列）与合计行
+        for header in ("对象", "类型", "来源", "本次文件", "既有文件",
+                       "建议动作", "处置（单选）"):
+            self.assertIn(header, body)
         self.assertIn("合计：库内同名对象 1 个、vault 同名文件 1 个、库内同名机型 1 个",
                       body)
+        # 计算现状仍是只读提示节
+        self.assertIn("四、计算对象现状", body)
         self.assertIn("CFD 库内已建 16 个（已算完 16）", body)
         self.assertIn("综合 库内尚未建立", body)
         self.assertEqual(captured.get("skip_state"), "normal")

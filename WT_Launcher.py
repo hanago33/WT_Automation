@@ -5778,9 +5778,28 @@ class LauncherApp:
             row1, textvariable=self.wizard_workdir_var, bg=theme["card"],
             fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
         ).pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
-        # 次级操作收拢行 (wizard_sub_actions_frame)
-        self.wizard_sub_actions_frame = tk.Frame(step1, bg=theme["card"])
-        self.wizard_sub_actions_frame.pack(fill=tk.X, pady=(7, 0))
+        # ── 资料库与高级配置抽屉（P1） ──────────────────────────────────
+        # 次级操作（资料库分幅/挂载顺序/vault 登记/详细设置/站点名与输出目录）
+        # 全部收进这一条折叠抽屉：收起时不占版面，展开后控件与命令一字不变。
+        # 开合状态只活在内存（_wizard_drawer_visible），不写 project.params.json、
+        # 不参与任何写库/预检/授权判定。
+        self._wizard_drawer_visible = False
+        self.wizard_drawer_toggle = tk.Button(
+            step1, text="▸ 资料库与高级配置（分幅挂载 / 登记 / 详细设置 / 站点名与输出目录）",
+            command=self._wizard_toggle_library_drawer,
+            bg=theme["card"], fg=theme["primary"], relief=tk.FLAT,
+            padx=0, pady=3, cursor="hand2", anchor="w",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["card"], activeforeground=theme["primary_text"],
+        )
+        self.wizard_drawer_toggle.pack(fill=tk.X, pady=(7, 0))
+        self.wizard_library_drawer = tk.Frame(
+            step1, bg=theme["card"], padx=10, pady=8,
+            highlightthickness=1, highlightbackground=theme["border"],
+        )
+        # 次级操作收拢行 (wizard_sub_actions_frame；抽屉内容容器)
+        self.wizard_sub_actions_frame = tk.Frame(self.wizard_library_drawer, bg=theme["card"])
+        self.wizard_sub_actions_frame.pack(fill=tk.X)
         row1b = self.wizard_sub_actions_frame
         self.btn_wizard_preview = tk.Button(
             row1b, text="🔎 项目参数预览（默认值可改）",
@@ -5811,6 +5830,25 @@ class LauncherApp:
             bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w",
         ).pack(side=tk.LEFT, padx=(10, 0))
+
+        # 抽屉第二行：资料库说明 + 详细设置入口（P1：与预览同一处，不再散落）
+        drawer_row2 = tk.Frame(self.wizard_library_drawer, bg=theme["card"])
+        drawer_row2.pack(fill=tk.X, pady=(7, 0))
+        self.btn_wizard_detailed = tk.Button(
+            drawer_row2, text="🛠 详细设置：CFD / 综合 / 极风…",
+            command=self._wizard_open_detailed_settings,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["secondary_active"], state=tk.DISABLED,
+        )
+        self.btn_wizard_detailed.pack(side=tk.LEFT)
+        tk.Label(
+            drawer_row2,
+            text="资料库扫描/勾选分幅/上移下移/移除/清空、vault 未入库登记、本地 tif 添加"
+                 "都在「项目参数预览」里逐项操作。",
+            bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+            anchor="w", justify="left", wraplength=wt_dpi.scale(620),
+        ).pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
 
         # 材料就绪体检卡 (wizard_mat_card: 6 格指标展示)
         self.wizard_mat_card = tk.Frame(
@@ -6281,20 +6319,20 @@ class LauncherApp:
             activebackground=theme["secondary_active"],
         ).pack(side=tk.LEFT, padx=(6, 0))
 
-        # 高级选项：默认折叠，避免主流程被参数淹没
-        adv_toggle_row = tk.Frame(outer, bg=theme["bg"])
-        adv_toggle_row.pack(fill=tk.X, pady=(4, 0))
+        # 高级选项：默认折叠，避免主流程被参数淹没；P1 起挂在资料库抽屉里
+        adv_toggle_row = tk.Frame(self.wizard_library_drawer, bg=theme["card"])
+        adv_toggle_row.pack(fill=tk.X, pady=(6, 0))
         self._wizard_adv_visible = False
         self.btn_wizard_advanced = tk.Button(
             adv_toggle_row, text="▸ 高级选项（站点名 / 输出目录）",
-            command=self._wizard_toggle_advanced, bg=theme["bg"], fg=theme["muted"],
+            command=self._wizard_toggle_advanced, bg=theme["card"], fg=theme["muted"],
             relief=tk.FLAT, padx=0, pady=2, cursor="hand2",
-            font=("Microsoft YaHei UI", 8), activebackground=theme["bg"],
+            font=("Microsoft YaHei UI", 8), activebackground=theme["card"],
             activeforeground=theme["text"], anchor="w",
         )
         self.btn_wizard_advanced.pack(side=tk.LEFT)
         self.wizard_advanced_frame = tk.Frame(
-            outer, bg=theme["card"], padx=14, pady=10,
+            self.wizard_library_drawer, bg=theme["card"], padx=14, pady=10,
             highlightthickness=1, highlightbackground=theme["border"],
         )
         self.wizard_advanced_frame.columnconfigure(1, weight=1)
@@ -6335,6 +6373,15 @@ class LauncherApp:
             pass
         # 刷新调度只保留 __init__ 按初始模式安排的那一次；此处不再重复 after，
         # 否则向导首屏会跑两次 _wizard_refresh（P0-2）。
+        # P4：焦点环 + Enter/Esc 闭环。都只加键盘路径，鼠标行为与回调不变。
+        try:
+            self._wizard_install_focus_ring(inner)
+        except Exception:  # noqa: BLE001 —— 外观增强失败不挡面板
+            pass
+        try:
+            self._wizard_bind_keyboard()
+        except Exception:  # noqa: BLE001 —— 键盘钩子失败不挡面板
+            pass
 
     def _wizard_adv_entry(self, parent, row, label, variable, browse=False):
         theme = self.theme
@@ -6378,6 +6425,216 @@ class LauncherApp:
                 collapsible.pack_forget()
         if toggle is not None:
             toggle.config(text="▾ 运行说明（回滚边界/预检/计算等待）" if self._wizard_notes_visible else "▸ 运行说明（回滚边界/预检/计算等待）")
+
+    def _wizard_toggle_library_drawer(self, force_close=False):
+        """步骤 1 的「资料库与高级配置」抽屉开合（P1）。
+
+        只改 pack/文案，不写配置、不碰 project.params.json，也不参与任何写库/
+        预检/授权判定；收起时整块内容 pack_forget，不占版面。
+        `force_close=True` 供 Esc 使用：已展开则收起，已收起则无动作。
+        """
+        drawer = getattr(self, "wizard_library_drawer", None)
+        toggle = getattr(self, "wizard_drawer_toggle", None)
+        if drawer is None or toggle is None:
+            return
+        visible = bool(getattr(self, "_wizard_drawer_visible", False))
+        if force_close and not visible:
+            return
+        self._wizard_drawer_visible = not visible
+        if self._wizard_drawer_visible:
+            drawer.pack(fill=tk.X, pady=(4, 0))
+            toggle.config(
+                text="▾ 资料库与高级配置（分幅挂载 / 登记 / 详细设置 / 站点名与输出目录）")
+        else:
+            drawer.pack_forget()
+            toggle.config(
+                text="▸ 资料库与高级配置（分幅挂载 / 登记 / 详细设置 / 站点名与输出目录）")
+
+    def _wizard_open_detailed_settings(self):
+        """抽屉里的「详细设置」入口：与失败卡同一弹窗、同一保存语义。"""
+        self._wizard_fix_params_after_failure()
+
+    # ── 键盘无障碍闭环（P4：只加键盘路径，鼠标路径不变） ────────────────────
+
+    #: 这些控件自己消费 Enter（输入确认/下拉选择/列表打开），向导级 Enter 不抢。
+    _WIZARD_ENTER_CONSUMING_CLASSES = (
+        "Entry", "TEntry", "Text", "Listbox", "Spinbox",
+        "Combobox", "TCombobox", "TSpinbox",
+    )
+
+    def _wizard_page_active(self):
+        """向导页当前是否在前台（键盘绑定挂在共享根上，必须先判模式）。"""
+        mode_var = getattr(self, "ui_mode_var", None)
+        if mode_var is not None:
+            try:
+                return str(mode_var.get() or "") == "wizard"
+            except Exception:  # noqa: BLE001 —— 变量已销毁按前台处理
+                return True
+        frame = getattr(self, "wizard_frame", None)
+        if frame is None:
+            # 面板单独构建（无窗口外壳，如单测）：没有别的模式可判，按前台处理。
+            return True
+        try:
+            return bool(frame.winfo_manager())
+        except Exception:  # noqa: BLE001
+            return True
+
+    @staticmethod
+    def _iter_widget_tree(widget):
+        """深度优先遍历 widget 的所有子孙（含自身）。"""
+        yield widget
+        try:
+            children = list(widget.winfo_children())
+        except Exception:  # noqa: BLE001 —— 已销毁控件直接跳过
+            return
+        for child in children:
+            for item in LauncherApp._iter_widget_tree(child):
+                yield item
+
+    def _wizard_apply_focus_ring(self, widget, focused):
+        """切换单个控件的焦点环颜色（浅色主题下 primary 蓝可辨认）。"""
+        theme = self.theme
+        color = theme.get("border_focus", "#3b82f6") if focused \
+            else theme.get("border", "#e2e8f0")
+        try:
+            widget.config(highlightbackground=color)
+        except Exception:  # noqa: BLE001 —— 控件不支持高亮参数
+            pass
+
+    def _wizard_install_focus_ring(self, page_widget):
+        """给向导页内可交互控件装可见焦点环（浅色主题下不靠系统细边）。
+
+        只在 FocusIn/FocusOut 改 highlightbackground 颜色，不动布局；
+        控件缺失/属性不支持时静默跳过（ttk 控件自带主题焦点态）。
+        """
+        theme = self.theme
+        for widget in self._iter_widget_tree(page_widget):
+            if not isinstance(widget, (tk.Button, tk.Checkbutton, tk.Radiobutton, tk.Entry)):
+                continue
+            try:
+                widget.config(highlightthickness=2,
+                              highlightbackground=theme.get("border", "#e2e8f0"),
+                              highlightcolor=theme.get("border_focus", "#3b82f6"))
+                widget.bind(
+                    "<FocusIn>",
+                    lambda _e, w=widget: self._wizard_apply_focus_ring(w, True),
+                    add="+")
+                widget.bind(
+                    "<FocusOut>",
+                    lambda _e, w=widget: self._wizard_apply_focus_ring(w, False),
+                    add="+")
+            except Exception:  # noqa: BLE001 —— 个别控件不支持高亮参数
+                continue
+
+    def _wizard_bind_keyboard(self):
+        """向导页 Enter/Esc 键盘闭环（绑定在共享根上，用模式与前台窗口守卫）。
+
+        · Enter：焦点在按钮上 → 触发该按钮；焦点在输入/下拉/列表上 → 交给控件自己；
+          其余情况触发主操作「开始全链构建」（置灰时 Tk 自己会忽略 invoke）。
+        · Esc：只收起资料库抽屉；对话框的 Esc 由各对话框自己处理，向导不越权关闭。
+        """
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+
+        def _on_return(_event=None):
+            return self._wizard_handle_return()
+
+        def _on_escape(_event=None):
+            return self._wizard_handle_escape()
+
+        try:
+            # 同一根窗口重复建面板（重进向导页/测试）时先解绑旧的，避免处理器叠加。
+            bound = getattr(self, "_wizard_kbd_bound", None)
+            if bound and bound[0] is root:
+                for sequence, funcid in bound[1]:
+                    try:
+                        root.unbind(sequence, funcid)
+                    except Exception:  # noqa: BLE001
+                        pass
+            pairs = []
+            pairs.append(("<Return>", root.bind("<Return>", _on_return, add="+")))
+            pairs.append(("<KP_Enter>", root.bind("<KP_Enter>", _on_return, add="+")))
+            pairs.append(("<Escape>", root.bind("<Escape>", _on_escape, add="+")))
+            self._wizard_kbd_bound = (root, pairs)
+        except Exception:  # noqa: BLE001 —— 键盘钩子失败不阻断面板
+            pass
+
+    def _wizard_focused_widget(self):
+        """当前焦点控件；不在本根窗口内（例如对话框里）时返回 None。"""
+        root = getattr(self, "root", None)
+        if root is None:
+            return None
+        try:
+            focus = root.focus_get()
+        except Exception:  # noqa: BLE001 —— 焦点查询失败按无焦点处理
+            return None
+        if focus is None:
+            return None
+        try:
+            if focus.winfo_toplevel() is not root:
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        return focus
+
+    def _wizard_handle_return(self):
+        """Enter 的语义：按钮 → 点它；输入类控件 → 交给控件；其余 → 主操作。"""
+        if not self._wizard_page_active():
+            return None
+        focus = self._wizard_focused_widget()
+        if focus is None:
+            focus_class = ""
+        else:
+            try:
+                focus_class = str(focus.winfo_class())
+            except Exception:  # noqa: BLE001
+                focus_class = ""
+        if focus_class in self._WIZARD_ENTER_CONSUMING_CLASSES:
+            return None
+        if focus_class == "Button" and focus is not None:
+            # 焦点在次级按钮上：Enter = 点这个按钮（Windows 习惯），不再越级触发主操作。
+            try:
+                if str(focus.cget("state")) != str(tk.DISABLED):
+                    focus.invoke()
+                    return "break"
+            except Exception:  # noqa: BLE001 —— 按钮已销毁
+                pass
+            return None
+        cta = getattr(self, "btn_wizard_start", None)
+        if cta is None:
+            return None
+        try:
+            if str(cta.cget("state")) == str(tk.DISABLED):
+                return None
+            cta.invoke()
+            return "break"
+        except Exception:  # noqa: BLE001 —— 按钮状态查询失败就不抢 Enter
+            return None
+
+    def _wizard_handle_escape(self):
+        """Esc 的语义：只收起资料库抽屉；对话框的 Esc 归各对话框自己。"""
+        if not self._wizard_page_active():
+            return None
+        focus = self._wizard_focused_widget()
+        if focus is None:
+            # 焦点可能在别的顶层窗口（对话框）：不抢它的 Esc。
+            root = getattr(self, "root", None)
+            try:
+                if root is not None and root.focus_get() is not None:
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+        if not getattr(self, "_wizard_drawer_visible", False):
+            return None
+        self._wizard_toggle_library_drawer(force_close=True)
+        toggle = getattr(self, "wizard_drawer_toggle", None)
+        if toggle is not None:
+            try:
+                toggle.focus_set()
+            except Exception:  # noqa: BLE001
+                pass
+        return "break"
 
     def _wizard_pick_dir(self, variable):
         chosen = self._simple_pick_directory()
@@ -9508,7 +9765,8 @@ class LauncherApp:
         has_project = bool(work_dir) and os.path.isdir(work_dir)
         for button in (getattr(self, "btn_wizard_preview", None),
                        getattr(self, "btn_wizard_reparse", None),
-                       getattr(self, "btn_wizard_clear", None)):
+                       getattr(self, "btn_wizard_clear", None),
+                       getattr(self, "btn_wizard_detailed", None)):
             if button is not None:
                 try:
                     button.config(state=tk.NORMAL if has_project else tk.DISABLED)
@@ -10290,8 +10548,8 @@ class LauncherApp:
         """
         combos = ("wizard_db_combo", "wizard_vault_combo")
         buttons = ("btn_wizard_profile", "btn_wizard_preview", "btn_wizard_reparse",
-                   "btn_wizard_clear", "btn_wizard_check_db", "btn_wizard_refresh_db",
-                   "btn_wizard_pick_vault")
+                   "btn_wizard_clear", "btn_wizard_detailed", "btn_wizard_check_db",
+                   "btn_wizard_refresh_db", "btn_wizard_pick_vault")
         for name in combos:
             widget = getattr(self, name, None)
             if widget is None:
@@ -10810,6 +11068,102 @@ class LauncherApp:
                 return False
         return bool(vault_targets or turbine_targets or object_targets)
 
+    @staticmethod
+    def _wizard_preflight_rows(collisions, turbine_collisions=None,
+                               object_collisions=None):
+        """预检命中项 → 决策卡逐行记录（只陈述事实，不改任何门禁判定）。
+
+        「能否跳过 / 能否覆盖」与 `_wizard_vault_choice_possible` 及写者门禁同一口径：
+          · vault：有 db_conflicts 时只有 reuse_ok 才能跳过；覆盖要求既有登记形态完整
+            （reuse_ok / existing_linked_ok / 无 db_conflicts）；
+          · 机型/对象：同名行不唯一（duplicate）时既不能沿用也不能自动覆盖。
+        这里只做映射，不推导新的放行条件；映射不出来的行保持「不能自动处置」。
+        """
+        def _size_text(value):
+            try:
+                return "{} 字节".format(int(value))
+            except (TypeError, ValueError):
+                return "—"
+
+        def _advice(skip_ok, replace_ok):
+            if skip_ok:
+                return "跳过（沿用既有；归属接管到当前登录）"
+            if replace_ok:
+                return "覆盖/重建（旧字节先备份进 journal）"
+            return "不能自动处置：请先人工清理"
+
+        rows = []
+        kind_label = {"project": "工程", "site": "站点", "weather": "气象对象"}
+        for target in ((object_collisions or {}).get("targets") or []):
+            if not target.get("exists"):
+                continue
+            skip_ok = bool(target.get("skip_ok"))
+            replace_ok = not bool(target.get("duplicate"))
+            rows.append({
+                "object": "{}「{}」".format(
+                    kind_label.get(str(target.get("kind")),
+                                   str(target.get("kind") or "对象")),
+                    target.get("name") or ""),
+                "kind": "库内同名（对象）",
+                "source": "目标库既有记录",
+                "incoming": "本次工作簿同名行",
+                "existing": "Id={}；归属 {}".format(
+                    target.get("id") or "?",
+                    target.get("owner_login") or "登录名未知"),
+                "advice": _advice(skip_ok, replace_ok),
+                "skip_ok": skip_ok,
+                "replace_ok": replace_ok,
+                "reason": str(target.get("reason") or ""),
+            })
+        for target in ((collisions or {}).get("targets") or []):
+            if not target.get("exists"):
+                continue
+            skip_ok = bool(target.get("reuse_ok")) if target.get("db_conflicts") \
+                else bool(target.get("skip_ok"))
+            replace_ok = bool(target.get("reuse_ok") or target.get("existing_linked_ok")
+                              or not target.get("db_conflicts"))
+            matches = target.get("size_matches")
+            size_state = ("大小与本次源文件一致" if matches is True
+                          else ("大小与本次源文件不一致" if matches is False
+                                else "目标大小未知"))
+            kind = {"terrain": "地形", "roughness": "粗糙度",
+                    "weather": "气象"}.get(str(target.get("kind")),
+                                           str(target.get("kind") or "文件"))
+            rows.append({
+                "object": "「{}」".format(
+                    target.get("title") or target.get("rel") or kind),
+                "kind": "vault 同名（{}）".format(kind),
+                "source": str(target.get("uri") or target.get("rel") or "vault"),
+                "incoming": "本次 {}".format(_size_text(target.get("source_size"))),
+                "existing": "{}（{}）".format(_size_text(target.get("size")),
+                                              size_state),
+                "advice": _advice(skip_ok, replace_ok),
+                "skip_ok": skip_ok,
+                "replace_ok": replace_ok,
+                "reason": str(target.get("error") or ""),
+            })
+        for target in ((turbine_collisions or {}).get("targets") or []):
+            if not target.get("exists"):
+                continue
+            duplicate = bool(target.get("duplicate"))
+            skip_ok = bool(target.get("skip_ok")) and not duplicate
+            replace_ok = not duplicate
+            rows.append({
+                "object": "机型「{}」".format(target.get("name") or ""),
+                "kind": "库内同名（机型）",
+                "source": "库内 WTType Id={}".format(target.get("id") or "?"),
+                "incoming": "本次 .wtg（功率/推力曲线）",
+                "existing": "版本 {} 个；功率曲线 {} 条 / 推力曲线 {} 条".format(
+                    int(target.get("version_count") or 0),
+                    int(target.get("power_curve_rows") or 0),
+                    int(target.get("thrust_curve_rows") or 0)),
+                "advice": _advice(skip_ok, replace_ok),
+                "skip_ok": skip_ok,
+                "replace_ok": replace_ok,
+                "reason": str(target.get("reason") or ""),
+            })
+        return rows
+
     def _wizard_ask_vault_policy(self, label, db, collisions,
                                  turbine_collisions=None, allow_prod=False,
                                  dry_run=False, object_collisions=None,
@@ -10939,8 +11293,8 @@ class LauncherApp:
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.configure(bg=theme["bg"])
-        wt_dpi.geometry(dialog, 900, 620)
-        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=16)
+        wt_dpi.geometry(dialog, 1040, 660)
+        body = tk.Frame(dialog, bg=theme["bg"], padx=18, pady=14)
         body.pack(fill=tk.BOTH, expand=True)
         tk.Label(
             body, text="运行前预检：同名冲突与计算现状",
@@ -10950,33 +11304,148 @@ class LauncherApp:
         tk.Label(
             body, text=summary,
             font=("Microsoft YaHei UI", 9, "bold"), bg=theme["bg"],
-            fg=theme["primary"], anchor="w", justify="left", wraplength=wt_dpi.scale(860),
-        ).pack(fill=tk.X, pady=(6, 8))
-        text_frame = tk.Frame(
+            fg=theme["primary"], anchor="w", justify="left",
+            wraplength=wt_dpi.scale(980),
+        ).pack(fill=tk.X, pady=(6, 2))
+        tk.Label(
+            body, text=intro.strip(), font=("Microsoft YaHei UI", 9),
+            bg=theme["bg"], fg=theme["text"], anchor="w", justify="left",
+            wraplength=wt_dpi.scale(980),
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        rows = self._wizard_preflight_rows(
+            collisions, turbine_collisions, object_collisions)
+
+        # ── 顶部全局决策：全部跳过 / 全部覆盖 / 取消 ──
+        global_row = tk.Frame(body, bg=theme["bg"])
+        global_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(
+            global_row, text="全局处置：", bg=theme["bg"], fg=theme["text"],
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        skip_button = tk.Button(
+            global_row, text="全部跳过（沿用库内已有）",
+            command=lambda: _apply_all("skip"),
+            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=16, pady=5,
+            cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["success_hover"],
+        )
+        skip_button.pack(side=tk.LEFT)
+        replace_button = tk.Button(
+            global_row, text="全部覆盖/重建（旧数据安全保留）",
+            command=lambda: _apply_all("replace"),
+            bg=theme["warning_soft"], fg=theme["warning_text"], relief=tk.FLAT,
+            padx=14, pady=5, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["warning_soft"],
+        )
+        replace_button.pack(side=tk.LEFT, padx=(8, 0))
+        tk.Button(
+            global_row, text="取消（什么都不写）", command=lambda: _choose(""),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=14, pady=5,
+            cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"],
+        ).pack(side=tk.RIGHT)
+        if not skip_ok:
+            skip_button.config(
+                state=tk.DISABLED, bg=theme["text_disabled"], cursor="arrow")
+        if not replace_ok:
+            replace_button.config(
+                state=tk.DISABLED, bg=theme["text_disabled"], cursor="arrow")
+
+        # ── 决策表（可滚动）：逐行 对象/类型/来源/本次文件/既有文件/建议/处置 ──
+        table_wrap = tk.Frame(
             body, bg=theme["card"], highlightthickness=1,
             highlightbackground=theme["border"],
         )
-        text_frame.pack(fill=tk.BOTH, expand=True)
-        detail_text = tk.Text(
-            text_frame, wrap=tk.WORD, font=("Microsoft YaHei UI", 9),
-            bg=theme["card"], fg=theme["text"], relief=tk.FLAT, bd=0,
-            padx=12, pady=10, insertbackground=theme["text"],
+        table_wrap.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(table_wrap, bg=theme["card"], highlightthickness=0)
+        vbar = tk.Scrollbar(table_wrap, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        inner = tk.Frame(canvas, bg=theme["card"])
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", make_scrollregion_scheduler(canvas))
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfigure(window_id, width=max(1, e.width)))
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        try:
+            _WHEEL_ROUTER.register(canvas)
+        except Exception:  # noqa: BLE001 —— 滚轮不可用不影响表格与决策
+            pass
+
+        columns = (
+            ("对象", 3, 130),
+            ("类型", 3, 130),
+            ("来源", 2, 90),
+            ("本次文件", 2, 90),
+            ("既有文件", 3, 130),
+            ("建议动作", 3, 130),
+            ("处置（单选）", 2, 110),
         )
-        detail_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        detail_scroll = tk.Scrollbar(
-            text_frame, command=detail_text.yview, relief=tk.FLAT)
-        detail_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        detail_text.config(yscrollcommand=detail_scroll.set)
-        detail_text.tag_configure(
-            "section", font=("Microsoft YaHei UI", 9, "bold"),
-            foreground=theme["primary"], spacing1=6, spacing3=2)
-        detail_text.tag_configure("item", foreground=theme["text"], lmargin1=10)
-        for header, items in sections:
-            detail_text.insert(tk.END, header + "\n", "section")
-            for item in items:
-                detail_text.insert(tk.END, item + "\n", "item")
-        detail_text.insert(tk.END, "\n" + describe + "\n", "item")
-        detail_text.config(state=tk.DISABLED)
+        for col, (_title, weight, min_width) in enumerate(columns):
+            inner.grid_columnconfigure(
+                col, weight=weight, minsize=wt_dpi.scale(min_width))
+        for col, (title, _weight, _min_width) in enumerate(columns):
+            tk.Label(
+                inner, text=title, bg=theme["panel_soft"], fg=theme["text"],
+                font=("Microsoft YaHei UI", 9, "bold"), anchor="w",
+                padx=6, pady=4,
+            ).grid(row=0, column=col, sticky="nsew")
+        for index, row in enumerate(rows, start=1):
+            row_bg = theme["card"] if index % 2 else theme["panel_soft"]
+            for col, key in enumerate(("object", "kind", "source",
+                                       "incoming", "existing", "advice")):
+                tk.Label(
+                    inner, text=str(row.get(key) or "—"), bg=row_bg,
+                    fg=theme["text"], font=("Microsoft YaHei UI", 9),
+                    anchor="w", justify="left",
+                    wraplength=wt_dpi.scale(columns[col][2] + 60),
+                    padx=6, pady=5,
+                ).grid(row=index, column=col, sticky="nsew")
+            choice = tk.StringVar(value="")
+            choice_box = tk.Frame(inner, bg=row_bg)
+            choice_box.grid(row=index, column=6, sticky="nsew", padx=4, pady=2)
+            skip_radio = tk.Radiobutton(
+                choice_box, text="跳过", variable=choice, value="skip",
+                command=lambda: _update_confirm(),
+                bg=row_bg, fg=theme["text"], selectcolor=theme["card"],
+                activebackground=row_bg, activeforeground=theme["text"],
+                font=("Microsoft YaHei UI", 9), cursor="hand2", anchor="w",
+                state=tk.NORMAL if row.get("skip_ok") else tk.DISABLED,
+            )
+            skip_radio.pack(anchor="w")
+            replace_radio = tk.Radiobutton(
+                choice_box, text="覆盖", variable=choice, value="replace",
+                command=lambda: _update_confirm(),
+                bg=row_bg, fg=theme["text"], selectcolor=theme["card"],
+                activebackground=row_bg, activeforeground=theme["text"],
+                font=("Microsoft YaHei UI", 9), cursor="hand2", anchor="w",
+                state=tk.NORMAL if row.get("replace_ok") else tk.DISABLED,
+            )
+            replace_radio.pack(anchor="w")
+            row["var"] = choice
+            row["skip_radio"] = skip_radio
+            row["replace_radio"] = replace_radio
+
+        # 第四节：计算现状（与冲突项并列展示，只作提示、不参与处置判定）
+        if compute_lines:
+            compute_box = tk.Frame(body, bg=theme["bg"])
+            compute_box.pack(fill=tk.X, pady=(8, 0))
+            tk.Label(
+                compute_box, text="四、计算对象现状（CFD/综合 建立与完成）：",
+                bg=theme["bg"], fg=theme["primary"],
+                font=("Microsoft YaHei UI", 9, "bold"), anchor="w",
+            ).pack(fill=tk.X)
+            compute_text = tk.Text(
+                compute_box, height=min(6, len(compute_lines) + 1), wrap=tk.WORD,
+                font=("Microsoft YaHei UI", 8), bg=theme["card"],
+                fg=theme["text"], relief=tk.FLAT, bd=0, padx=8, pady=4,
+            )
+            compute_text.pack(fill=tk.X)
+            for line in compute_lines:
+                compute_text.insert(tk.END, str(line) + "\n")
+            compute_text.config(state=tk.DISABLED)
         result = {"value": ""}
 
         def _choose(value):
@@ -10987,35 +11456,76 @@ class LauncherApp:
                 pass
             dialog.destroy()
 
-        buttons = tk.Frame(body, bg=theme["bg"])
-        buttons.pack(fill=tk.X, side=tk.BOTTOM)
-        tk.Button(
-            buttons, text="取消（什么都不写）", command=lambda: _choose(""),
-            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=16, pady=6,
-            cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["secondary_active"],
-        ).pack(side=tk.RIGHT, padx=(6, 0))
-        replace_button = tk.Button(
-            buttons, text="覆盖/重建（旧数据安全保留）",
-            command=lambda: _choose("replace"),
-            bg=theme["warning_soft"], fg=theme["warning_text"], relief=tk.FLAT,
-            padx=14, pady=6, cursor="hand2", font=("Microsoft YaHei UI", 9),
-            activebackground=theme["warning_soft"],
-        )
-        replace_button.pack(side=tk.RIGHT, padx=(6, 0))
-        skip_button = tk.Button(
-            buttons, text="跳过（沿用库内已有）", command=lambda: _choose("skip"),
-            bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=20, pady=6,
+        confirm_value = {"value": ""}
+        hint_var = tk.StringVar(value="")
+        bottom = tk.Frame(body, bg=theme["bg"])
+        bottom.pack(fill=tk.X, side=tk.BOTTOM, pady=(8, 0))
+        tk.Label(
+            bottom, textvariable=hint_var, bg=theme["bg"],
+            fg=theme["warning_text"], font=("Microsoft YaHei UI", 8),
+            anchor="w", justify="left", wraplength=wt_dpi.scale(720),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        confirm_button = tk.Button(
+            bottom, text="按以上处置确认并重跑", command=lambda: _confirm(),
+            bg=theme["primary"], fg="#ffffff", relief=tk.FLAT, padx=18, pady=6,
             cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"),
-            activebackground=theme["success_hover"],
+            activebackground=theme["primary_hover"], state=tk.DISABLED,
         )
-        skip_button.pack(side=tk.RIGHT)
-        if not skip_ok:
-            skip_button.config(
-                state=tk.DISABLED, bg=theme["text_disabled"], cursor="arrow")
-        if not replace_ok:
-            replace_button.config(
-                state=tk.DISABLED, bg=theme["text_disabled"], cursor="arrow")
+        confirm_button.pack(side=tk.RIGHT)
+
+        def _confirm():
+            value = str(confirm_value.get("value") or "")
+            if value in ("skip", "replace") and result.get("value") == "":
+                _choose(value)
+
+        def _update_confirm(*_args):
+            """逐行选择 → 可否确认。只接受「全跳过」或「全覆盖」这一种统一处置。"""
+            choices = [str(row["var"].get() or "") for row in rows]
+            pending = sum(1 for choice in choices if not choice)
+            distinct = {choice for choice in choices if choice}
+            if not rows:
+                confirm_value["value"] = ""
+                hint = "没有可处置的同名项。"
+            elif pending:
+                confirm_value["value"] = ""
+                hint = ("还有 {} 行未选择处置方式：逐行单选，或用顶部「全部跳过 / "
+                        "全部覆盖」统一后再确认。".format(pending))
+            elif len(distinct) > 1:
+                confirm_value["value"] = ""
+                hint = ("逐行选择不一致：写者只接受统一处置（全跳过或全覆盖），"
+                        "请用顶部按钮统一后再确认；本次不会写入任何东西。")
+            else:
+                value = next(iter(distinct))
+                confirm_value["value"] = value if value in ("skip", "replace") else ""
+                if confirm_value["value"]:
+                    hint = "将按「{}」处置全部 {} 项，然后按同一目标重跑；门禁不变。".format(
+                        "跳过（沿用既有）" if value == "skip" else "覆盖/重建",
+                        len(rows))
+                else:
+                    hint = "处置方式无效；请重选。"
+            hint_var.set(hint)
+            enabled = bool(confirm_value["value"])
+            confirm_button.config(
+                state=tk.NORMAL if enabled else tk.DISABLED,
+                bg=theme["primary"] if enabled else theme["text_disabled"],
+                cursor="hand2" if enabled else "arrow",
+            )
+
+        def _apply_all(value):
+            """顶部全局按钮：统一所有行后立即确认（等价旧版一键处置）。"""
+            ok_key = "skip_ok" if value == "skip" else "replace_ok"
+            if any(not row.get(ok_key) for row in rows):
+                _update_confirm()
+                return
+            for row in rows:
+                try:
+                    row["var"].set(value)
+                except Exception:  # noqa: BLE001 —— 变量已销毁
+                    pass
+            _choose(value)
+
+        _update_confirm()
+
         hints = []
         if not skip_ok:
             hints.append("既有登记不能直接沿用（同名行重复/断链/内容不符），"
@@ -11027,10 +11537,19 @@ class LauncherApp:
             tk.Label(
                 body, text="提示：" + " ".join(hints),
                 font=("Microsoft YaHei UI", 8), bg=theme["bg"],
-                fg=theme["warning_text"], anchor="w", justify="left", wraplength=wt_dpi.scale(800),
-            ).pack(fill=tk.X, pady=(6, 0))
+                fg=theme["warning_text"], anchor="w", justify="left",
+                wraplength=wt_dpi.scale(900),
+            ).pack(fill=tk.X, side=tk.BOTTOM, pady=(6, 0))
         dialog.protocol("WM_DELETE_WINDOW", lambda: _choose(""))
         dialog.bind("<Escape>", lambda _event: _choose(""))
+        # P4：Enter = 当前主操作（表格未选齐/混选时按钮置灰，Enter 不生效）。
+        dialog.bind("<Return>", lambda _event: _confirm())
+        dialog.bind("<KP_Enter>", lambda _event: _confirm())
+        # P4：对话框内焦点环（浅色主题下可见），不改变任何判定。
+        try:
+            self._wizard_install_focus_ring(dialog)
+        except Exception:  # noqa: BLE001 —— 外观增强失败不影响决策
+            pass
         self.root.wait_window(dialog)
         return result["value"]
 
