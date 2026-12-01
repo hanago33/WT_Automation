@@ -6456,10 +6456,13 @@ class LauncherApp:
 
     # ── 键盘无障碍闭环（P4：只加键盘路径，鼠标路径不变） ────────────────────
 
-    #: 这些控件自己消费 Enter（输入确认/下拉选择/列表打开），向导级 Enter 不抢。
+    #: 这些控件自己消费 Enter（输入确认/下拉选择/列表打开/勾选切换），向导级 Enter 不抢。
+    #: Checkbutton/Radiobutton 必须在列：焦点停在「允许写入主库」等复选框上按 Enter
+    #: 绝不能落到「开始全链构建」，否则一个回车就可能带着主库授权启动整条链。
     _WIZARD_ENTER_CONSUMING_CLASSES = (
         "Entry", "TEntry", "Text", "Listbox", "Spinbox",
         "Combobox", "TCombobox", "TSpinbox",
+        "Checkbutton", "TCheckbutton", "Radiobutton", "TRadiobutton",
     )
 
     def _wizard_page_active(self):
@@ -11359,7 +11362,8 @@ class LauncherApp:
         )
         table_wrap.pack(fill=tk.BOTH, expand=True)
         canvas = tk.Canvas(table_wrap, bg=theme["card"], highlightthickness=0)
-        vbar = tk.Scrollbar(table_wrap, orient=tk.VERTICAL, command=canvas.yview)
+        vbar = wt_theme.create_modern_scrollbar(
+            table_wrap, orient=tk.VERTICAL, command=canvas.yview)
         canvas.configure(yscrollcommand=vbar.set)
         inner = tk.Frame(canvas, bg=theme["card"])
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw")

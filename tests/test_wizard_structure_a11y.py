@@ -347,6 +347,23 @@ class WizardKeyboardTests(_WizardPanelBase):
         self.assertEqual(calls, ["detailed"])
         self.app._wizard_start.assert_not_called()
 
+    def test_enter_on_checkbutton_does_not_start_chain(self):
+        # 焦点在「允许写入主库」这类复选框上按 Enter，绝不能落到主操作：
+        # 否则一个回车就可能带着主库授权启动整条链。
+        check = tk.Checkbutton(self.root, text="允许写入主库（危险）")
+        check.pack()
+        self.addCleanup(check.pack_forget)
+        original_focus_get = self.root.focus_get
+        self.root.focus_get = lambda: check
+        self.addCleanup(setattr, self.root, "focus_get", original_focus_get)
+        self.app.project_work_dir = self.make_project_dir()
+        self.app.wizard_db_var.set("MUPLocalDb_demo_verify")
+        self.app._wizard_update_cta_state()
+        self.assertEqual(str(self.app.btn_wizard_start.cget("state")), "normal")
+
+        self.assertIsNone(self.app._wizard_handle_return())
+        self.app._wizard_start.assert_not_called()
+
     def test_escape_closes_drawer_only(self):
         self.app._wizard_toggle_library_drawer()
         self.assertEqual(self.app.wizard_library_drawer.winfo_manager(), "pack")
