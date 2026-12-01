@@ -1011,7 +1011,8 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
                     declared_element_keys: Optional[list[str]] = None,
                     site_will_be_created: bool = False,
                     allow_empty: bool = False,
-                    query_rows: Optional[Callable] = None) -> dict:
+                    query_rows: Optional[Callable] = None,
+                    on_existing: str = "fail") -> dict:
     """只读预检：一个 config 行能不能在本链里建成（不写库、不落盘）。
 
     为什么放在本模块：配置写入的唯一 owner 是 `build_config_plan`，它的判据（元素
@@ -1026,6 +1027,9 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
     mapping 步都在本步之前建好），归入 `pending_elements`；既没声明也查不到的才是真缺口。
     `site_will_be_created`：本工作簿 site 页声明了该站点（apply 时 site 步先建）。
     dry-run 里站点/案例还不在库属正常，预检记 `pending` 而不是 `blocked`。
+    `on_existing`：链级沿用策略。skip 时同名配置只在元素组成与本次一致时判可沿用
+    （existing_behavior=skip，写者同样 SKIPPED）；组成不同仍阻塞——写者
+    `--on-existing skip` 本来就拒绝篡改旧布局，提前把处置写法讲清楚。
 
     返回 dict（JSON 可序列化），`blocking` 非空即「apply 会在本步失败」：
       status = blocked / pending（等本链更早步骤建对象）/ ready / unknown（读库失败）
@@ -1141,15 +1145,50 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
                 "同名)；写者无法安全 replace，必须先人工清理"
                 .format(len(existing), name))
         elif len(existing) == 1 and not replace:
-            report["existing_behavior"] = "conflict"
-            try:
-                avail = _available_config_names(db, case_id, query_rows)
-            except Exception:  # noqa: BLE001 — 提示面失败不影响判据
-                avail = "(读取失败)"
-            report["blocking"].append(
-                "配置已存在: {}（该案例现有: {}）；本步会失败——要复用请把本行从 config "
-                "页删掉（或给 mapping 步 --config-name 直接复用），要重建请加 replace=true"
-                .format(name, avail))
+            if on_existing == "skip":
+                old, serr = _snapshot_config(db, existing[0], query_rows)
+                if serr or old is None:
+                    report["existing_behavior"] = "unknown"
+                    report["blocking"].append(
+                        "同名配置「{}」已存在，但既有组成读取失败（{}）：skip 无法确认"
+                        "能否沿用；请改选覆盖（replace=true）或先人工检查该配置"
+                        .format(name, serr or "unknown"))
+                else:
+                    want = [str(e["id"]) for e in facts["resolved"]]
+                    old_set, new_set = set(old["links"]), set(want)
+                    label_of = {str(e["id"]): e["label"] for e in facts["index"]}
+                    report["existing_diff"] = {
+                        "old_count": len(old_set), "new_count": len(new_set),
+                        "same_count": len(old_set & new_set),
+                        "added": [{"id": i, "label": label_of.get(i, "")}
+                                  for i in want if i not in old_set],
+                        "removed": [{"id": i, "label": label_of.get(i, "")}
+                                    for i in old["links"] if i not in new_set],
+                    }
+                    if old_set == new_set:
+                        report["existing_behavior"] = "skip"
+                        report["notes"].append(
+                            "同名配置「{}」已存在且组成一致（{} 个元素），apply 时按 "
+                            "--on-existing skip 沿用、不重建".format(name, len(want)))
+                    else:
+                        diff = report["existing_diff"]
+                        report["existing_behavior"] = "conflict"
+                        report["blocking"].append(
+                            "配置已存在但元素组成与本次不同（库内 {} 个 / 本次 {} 个；"
+                            "相同 {} 个）——skip 不能篡改旧布局；要按本次清单重建请选"
+                            "「覆盖（重建）」（replace=true）或修正 elements 列".format(
+                                diff["old_count"], diff["new_count"],
+                                diff["same_count"]))
+            else:
+                report["existing_behavior"] = "conflict"
+                try:
+                    avail = _available_config_names(db, case_id, query_rows)
+                except Exception:  # noqa: BLE001 — 提示面失败不影响判据
+                    avail = "(读取失败)"
+                report["blocking"].append(
+                    "配置已存在: {}（该案例现有: {}）；本步会失败——要复用请把本行从 config "
+                    "页删掉（或给 mapping 步 --config-name 直接复用），要重建请加 replace=true"
+                    .format(name, avail))
         elif len(existing) == 1:
             report["existing_behavior"] = "replace"
             report["notes"].append(

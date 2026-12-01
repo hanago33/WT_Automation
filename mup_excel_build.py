@@ -2768,6 +2768,13 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
                 _turbine_spec_flags(argv, first, base_dirs)
                 _flag(argv, "version-description", first.get("version-description"))
                 _flag(argv, "version-on-existing", first.get("version-on-existing"))
+                if (index > 0 and turbine_on_existing == "skip"
+                        and not str(first.get("version-on-existing") or "").strip()):
+                    # 链级「沿用」下同名机型首版本被写者 SKIPPED，后续版本强制走
+                    # add-version；既有版本曲线按 skip 保留、只补库内缺失版本，
+                    # 避免「版本已存在曲线行」（--version-on-existing 缺省 fail）
+                    # 把重跑卡在 turbine 步。
+                    _flag(argv, "version-on-existing", "skip")
                 policy = str(first.get("on-existing") or "").strip().lower() or (
                     turbine_on_existing if index == 0 else "add-version")
                 if index > 0:
@@ -5600,7 +5607,8 @@ def _declared_element_labels(tables: dict, site: str, case: str,
 
 def _config_step_precheck(tables: dict, db: str,
                           default_site: Optional[str],
-                          reader: Optional[Callable] = None) -> dict:
+                          reader: Optional[Callable] = None,
+                          on_existing: str = "fail") -> dict:
     """config 步的只读运行前预检（0 行也跑：给出「为什么没有行」的业务解释）。
 
     判据 owner 是 `mup_element_import.precheck_config`（与写者 `build_config_plan`
@@ -5623,13 +5631,14 @@ def _config_step_precheck(tables: dict, db: str,
         labels = _declared_element_labels(tables, site, case, default_site)
         # 同 label 出现多次：工作簿自己就分不清是哪一个元素（写者按同名跨类型拒）。
         ambiguous_local = {label for label, count in labels.items() if count > 1}
+        replace = bool(row.get("replace")) or on_existing == "replace"
         try:
             item = element_io.precheck_config(
                 db, name, _split_element_list(row.get("elements")),
-                site=site or None, case=case, replace=bool(row.get("replace")),
+                site=site or None, case=case, replace=replace,
                 declared_element_keys=[label for label in labels if label not in ambiguous_local],
                 site_will_be_created=_site_declared_in_workbook(tables, site),
-                query_rows=reader)
+                query_rows=reader, on_existing=on_existing)
         except Exception as exc:  # noqa: BLE001 — 预检自身异常不得打断链（写者会再判）
             item = {"step": "config", "config_name": name, "site": site, "case": case,
                     "ok": True, "blocking": [], "notes": [], "status": "unknown",
@@ -6758,7 +6767,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     #   · config 有行 → 逐行只读预检（元素/同名/重复），blocking 即停链；
     #   · config 无行 → 不 blocker（本步无需执行），但报告要给出「为什么没有行」；
     #   · mapping 引用 config-name → 本工作簿会建的 / 库内已有的都放行，悬空的阻塞。
-    config_precheck = _config_step_precheck(tables, db, default_site, reader)
+    config_precheck = _config_step_precheck(
+        tables, db, default_site, reader, on_existing=vault_on_existing)
     mapping_blocking, mapping_warnings, mapping_items = _mapping_config_ref_prechecks(
         tables, db, default_site, config_precheck.get("created_configs") or [], reader)
     mapping_precheck = {"step": "mapping", "rows": len(tables.get("mapping") or []),

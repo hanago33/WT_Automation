@@ -1306,6 +1306,30 @@ class TestExcelFlagWiringP2(unittest.TestCase):
         self.assertEqual(second[second.index("--on-existing") + 1], "add-version")
         self.assertIn("--curves-json", second)   # 同版本两行密度
 
+    def test_turbine_skip_policy_reuses_existing_versions_on_add_version(self):
+        """链级沿用 + 多版本重跑：首版本被 skip，后续 add-version 必须保留既有
+        版本曲线（--version-on-existing skip），不能默认 fail 卡在中段。"""
+        rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1", "_row": 2},
+                {"wtg": "b.wtg", "name": "WT1", "version-name": "v2", "_row": 3}]
+        calls = eb.build_argv("turbine", rows, "db", True, None, [Path.cwd()], None,
+                              None, payload_dir=Path(self.tmpd.name),
+                              turbine_on_existing="skip")
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--version-on-existing", calls[0])
+        second = calls[1]
+        self.assertEqual(second[second.index("--on-existing") + 1], "add-version")
+        self.assertEqual(second[second.index("--version-on-existing") + 1], "skip")
+
+    def test_turbine_skip_policy_keeps_row_version_on_existing(self):
+        rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1", "_row": 2},
+                {"wtg": "b.wtg", "name": "WT1", "version-name": "v2",
+                 "version-on-existing": "fail", "_row": 3}]
+        calls = eb.build_argv("turbine", rows, "db", True, None, [Path.cwd()], None,
+                              None, payload_dir=Path(self.tmpd.name),
+                              turbine_on_existing="skip")
+        second = calls[1]
+        self.assertEqual(second[second.index("--version-on-existing") + 1], "fail")
+
     def test_turbine_row_on_existing_column_wins_over_chain_policy(self):
         rows = [{"wtg": "a.wtg", "name": "WT1", "version-name": "v1",
                  "on-existing": "add-version", "_row": 2}]

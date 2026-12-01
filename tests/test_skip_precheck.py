@@ -358,6 +358,47 @@ class TestConfigRowPrecheck(unittest.TestCase):
         self.assertEqual(item["existing_behavior"], "replace")
         self.assertIn("先删后建", "\n".join(item["notes"]))
 
+    def test_skip_policy_reuses_identical_existing_config(self):
+        """链级沿用：同名配置组成一致时预检判可沿用，不能按 fail 口径误拦。"""
+        tables = {"element": [_element_row("M1")],
+                  "config": [_config_row(name="Nomapping", elements="M1")]}
+        report = eb._config_step_precheck(
+            tables, "MUPLocalDb_x_verify", SITE_NAME,
+            FakeDb(configs={"Nomapping": ["cfg-1"]},
+                   config_links={"cfg-1": ["1"]}),
+            on_existing="skip")
+        self.assertTrue(report["ok"], report.get("blocking"))
+        item = report["items"][0]
+        self.assertEqual(item["existing_behavior"], "skip")
+        self.assertFalse(item["blocking"])
+        self.assertTrue(any("沿用" in note for note in item["notes"]))
+
+    def test_skip_policy_blocks_existing_config_with_different_composition(self):
+        """组成不同仍 fail-closed：写者 --on-existing skip 本来就不篡改旧布局。"""
+        tables = {"element": [_element_row("M1")],
+                  "config": [_config_row(name="Nomapping", elements="M1")]}
+        report = eb._config_step_precheck(
+            tables, "MUPLocalDb_x_verify", SITE_NAME,
+            FakeDb(configs={"Nomapping": ["cfg-1"]},
+                   config_links={"cfg-1": ["9"]}),
+            on_existing="skip")
+        self.assertFalse(report["ok"])
+        joined = "\n".join(report["blocking"])
+        self.assertIn("组成与本次不同", joined)
+        self.assertIn("覆盖（重建）", joined)
+
+    def test_replace_policy_counts_as_replace_for_existing_config(self):
+        """链级「覆盖」：config 行没写 replace=true 也要按重建预检（argv 会带 --replace）。"""
+        tables = {"element": [_element_row("M1")],
+                  "config": [_config_row(name="Nomapping", elements="M1")]}
+        report = eb._config_step_precheck(
+            tables, "MUPLocalDb_x_verify", SITE_NAME,
+            FakeDb(configs={"Nomapping": ["cfg-1"]},
+                   config_links={"cfg-1": ["1"]}),
+            on_existing="replace")
+        self.assertTrue(report["ok"], report.get("blocking"))
+        self.assertEqual(report["items"][0]["existing_behavior"], "replace")
+
     def test_db_read_error_is_unknown_not_blocking(self):
         """读通道故障 = 判不了：预检不阻断，写者执行到本步仍会按 DB_GUARD 判。"""
         class Broken(FakeDb):
