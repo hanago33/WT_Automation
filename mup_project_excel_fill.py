@@ -1894,8 +1894,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                     "synthesis.element-climatology 只覆盖测风塔（写者只对测风塔建气象行）；"
                     "映射表里的「JWD→参考塔」没有对应列可写，风机元素按配置继承参考塔气象")
             # 使用湍流数据（2026-12-01 用户口径）：文件夹里有该塔的 TI + TISD，
-            # 综合里对应气象参考点就勾选。逐塔显式写 true（写者显式 true 是硬门：
-            # 库内该气象该高度没有 TI/TISD 行会在写库前 fail-closed，而不是静默 0）。
+            # 综合里对应气象参考点就勾选。逐塔显式写 true（写者显式 true 但库内
+            # 该气象该高度没有 TI/TISD 行时只提示并把 UseTurbulence 降级为 0，
+            # 不阻断综合计算——2026-12-01 软降级口径，取代旧硬门）。
             # 只给有 TI+TISD 的塔；其余塔留给写者按库内矩阵自动判定。
             turbulence_pairs = [
                 "{}={}".format(_text(item.get("mastName")), "true")
@@ -1905,9 +1906,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 row["element-use-turbulence"] = ";".join(turbulence_pairs)
                 message = (
                     "综合使用湍流数据：项目文件夹里 {} 同时有 TI/TISD 文件，已按塔勾选"
-                    "（element-use-turbulence）；写者会核对库内该气象该高度的矩阵，"
-                    "缺数据会在写库前报错".format("、".join(
-                        pair.split("=", 1)[0] for pair in turbulence_pairs)))
+                    "（element-use-turbulence）；若库内该气象该高度还没有矩阵，写者会"
+                    "逐塔提示并自动取消勾选（UseTurbulence=0），综合计算照常进行".format(
+                        "、".join(pair.split("=", 1)[0] for pair in turbulence_pairs)))
                 if message not in warnings:
                     warnings.append(message)
         if seed:

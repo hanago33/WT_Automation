@@ -632,8 +632,18 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
     missing_events = not all(_host_fetch_ok(item) for item in selected)
     need_fallback = (transport == "ftp"
                      or (transport == "auto" and (exit_code != 0 or missing_events)))
+    fallback_resolved = 0
+    deadline = started + budget
     if need_fallback:
-        if vault_scheme == "file":
+        # 宿主已经用完自己的预算时，兜底不能再拿一份无限预算重来；总 deadline
+        # 从宿主拉起时算起，FTP 每步都按剩余时间收口。
+        remaining = deadline - time.monotonic()
+        receipt["host"]["hostOriginalExitCode"] = exit_code
+        receipt["host"]["hostTimedOut"] = bool(timed_out)
+        if remaining <= 0 and timed_out:
+            warnings.append(
+                "宿主已超出进程预算（{:.0f}s），不再启动 FTP 兜底".format(budget))
+        elif vault_scheme == "file":
             warnings.append("vault 是本地 file://，不支持 FTP 直连兜底")
         elif not ftp_password:
             warnings.append("FTP 口令为空，无法走 FTP 直连兜底")
@@ -642,10 +652,18 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
             fallback_ok = True
             try:
                 target = mfv.parse_vault_uri(resolved_vault)
-                with mfv.FtpVault(target, ftp_password) as vault:
+                remaining = max(1.0, deadline - time.monotonic())
+                with mfv.FtpVault(target, ftp_password,
+                                  timeout=min(30.0, remaining)) as vault:
                     for item in selected:
                         if _host_fetch_ok(item):
                             continue
+                        if time.monotonic() > deadline:
+                            fallback_ok = False
+                            warnings.append(
+                                "FTP 直连兜底超出总预算（{:.0f}s），停止下载剩余文件"
+                                .format(budget))
+                            break
                         rel = item.remote_path
                         name = Path(str(rel).replace("\\", "/")).name or item.file_id
                         dest = out / name
@@ -663,6 +681,7 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
                             warnings.append(
                                 "{} 的 FTP 直连下载失败: {}".format(item.file_id, exc))
                             continue
+                        fallback_resolved += 1
                         fetch_events[item.file_id.lower()] = {
                             "event": "fetch", "id": item.file_id,
                             "path": str(dest), "transport": "ftp"}
@@ -672,15 +691,21 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
                     msh.redact_text(str(exc), secrets)))
             receipt["checks"].append(_chk(
                 "ftp_fallback", fallback_ok,
-                "{} 个文件改走 FTP 直连".format(
+                "{} 个文件改走 FTP 直连（补齐/确认 {} 个）".format(
                     sum(1 for e in fetch_events.values()
-                        if e.get("transport") == "ftp"))))
-            if fallback_ok:
+                        if e.get("transport") == "ftp"),
+                    fallback_resolved)))
+            if fallback_ok and fallback_resolved > 0:
                 if exit_code != 0 or missing_events:
                     warnings.append(
-                        "宿主 fetch 未完整成功，已改用 Python FTP 直连下载"
-                        "（文件仍按库 Size/Hash 复核）")
+                        "宿主 fetch 未完整成功，已改用 Python FTP 直连补齐/确认 "
+                        "{} 个文件（仍按库 Size/Hash 复核）".format(fallback_resolved))
                 exit_code, timed_out = 0, False
+            elif fallback_ok and (exit_code != 0 or missing_events):
+                # 一个文件都没处理：不能把宿主的失败改写成成功。
+                warnings.append(
+                    "FTP 兜底没有补齐任何文件，宿主失败结论保留"
+                    "（exitCode={}，timedOut={}）".format(exit_code, bool(timed_out)))
 
     if timed_out:
         receipt["checks"].append(_chk("host_exit", False, "timeout"))

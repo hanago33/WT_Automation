@@ -2964,6 +2964,11 @@ class LibrarySelectionHelperTests(unittest.TestCase):
 
         def _fake_build_workbook(work_dir, out_xlsx, template=None, overrides=None):
             captured["overrides"] = overrides
+            # worker 会按运行选项删页（导出页/综合页）：路径必须是真工作簿。
+            import openpyxl
+            workbook = openpyxl.Workbook()
+            workbook.active.title = "project"
+            workbook.save(str(out_xlsx))
             return _FakeResult()
 
         app = object.__new__(WT_Launcher.LauncherApp)
@@ -3024,6 +3029,11 @@ class LibrarySelectionHelperTests(unittest.TestCase):
 
         def _fake_build_workbook(work_dir, out_xlsx, template=None, overrides=None):
             captured["overrides"] = overrides
+            # worker 会按运行选项删页（导出页/综合页）：路径必须是真工作簿。
+            import openpyxl
+            workbook = openpyxl.Workbook()
+            workbook.active.title = "project"
+            workbook.save(str(out_xlsx))
             return _FakeResult()
 
         app = object.__new__(WT_Launcher.LauncherApp)
@@ -3554,6 +3564,28 @@ class TestWizardP0Enhancements(unittest.TestCase):
         self.assertIn("已启用", self.app.wizard_chip_send_synthesis.cget("text"))
         self.app.wizard_send_synthesis_var.set(False)
         self.assertIn("未启用", self.app.wizard_chip_send_synthesis.cget("text"))
+
+    def test_skip_synthesis_disables_send_and_mapping_options(self):
+        """跳过综合 = 不建综合、不导出：发送综合/跳过 Mapping 必须联动失效。"""
+        self.app.wizard_send_synthesis_var.set(True)
+        self.app.wizard_skip_mapping_wait_var.set(True)
+        self.app.wizard_skip_synthesis_var.set(True)
+        self.assertFalse(self.app.wizard_send_synthesis_var.get())
+        self.assertFalse(self.app.wizard_skip_mapping_wait_var.get())
+        self.assertEqual(self.app.wizard_cb_send_synthesis.cget("state"),
+                         tk.DISABLED)
+        self.assertEqual(self.app.wizard_cb_skip_mapping_wait.cget("state"),
+                         tk.DISABLED)
+
+        self.app.wizard_skip_synthesis_var.set(False)
+        self.assertEqual(self.app.wizard_cb_send_synthesis.cget("state"),
+                         tk.NORMAL)
+        # 未勾发送综合时，跳过 Mapping 仍无意义，保持禁用。
+        self.assertEqual(self.app.wizard_cb_skip_mapping_wait.cget("state"),
+                         tk.DISABLED)
+        self.app.wizard_send_synthesis_var.set(True)
+        self.assertEqual(self.app.wizard_cb_skip_mapping_wait.cget("state"),
+                         tk.NORMAL)
 
     def test_wizard_mat_card_and_sub_actions_structure(self):
         # 验证次级操作行存在并包含三个按钮

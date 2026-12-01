@@ -160,6 +160,13 @@ class ExcelChainWorkerOverrideForwardingTest(unittest.TestCase):
 
         def fake_build(work_dir, xlsx, template=None, overrides=None):
             captured["overrides"] = dict(overrides or {})
+            # worker 会按选项删页（导出页/综合页），路径必须是真工作簿。
+            import openpyxl
+            workbook = openpyxl.Workbook()
+            workbook.active.title = "project"
+            workbook.create_sheet("synthesis")
+            workbook.create_sheet("export-result")
+            workbook.save(str(xlsx))
             return _Result()
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -265,6 +272,88 @@ class ExcelChainWorkerMupDirForwardingTest(unittest.TestCase):
         self.assertEqual(captured.get("mup_dir"), r"C:\Program Files\MUP")
         self.assertTrue(any("MUP 安装目录" in line and r"C:\Program Files\MUP" in line
                             for line in logs), logs)
+
+
+class ExcelChainWorkerExportDropTest(unittest.TestCase):
+    """未勾选「发送综合计算」时，自动导出行不得把整链拖进「写完再回滚」。
+
+    回归（2026-12-02 审计）：标准版式自动生成综合 1–3 的导出行，但本链不发送综合
+    时这些综合没有 .wrp；导出步必然失败，而本轮没有派发作业会触发整链自动回滚，
+    把刚建好的库对象一并删掉。保留导出行只在「上一轮已派发过综合作业」时成立。
+    """
+
+    def _run(self, *, prior_wra):
+        import json
+        from types import SimpleNamespace
+
+        import openpyxl
+
+        import mup_project_excel_fill
+
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app._excel_chain_last_report = {}
+        logs = []
+        seen = {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx = Path(tmp) / "book.xlsx"
+            wb = openpyxl.Workbook()
+            wb.active.title = "project"
+            wb.create_sheet("synthesis")
+            wb.create_sheet("export-result")
+            wb.save(str(xlsx))
+            out_dir = Path(tmp) / "out"
+            if prior_wra:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "excel_build_manifest.json").write_text(
+                    json.dumps({"compute": {"jobs": {"wra": {"sid-1": 101}}}}),
+                    encoding="utf-8")
+            result = SimpleNamespace(ok=True, warnings=[], missing=[], errors=[],
+                                     rows={}, workbook_path=str(xlsx))
+
+            def fake_build(work_dir, xlsx_path, template=None, overrides=None):
+                return result
+
+            def fake_chain(xlsx_path, db, apply, out_dir_arg, **kwargs):
+                seen["sheets"] = list(openpyxl.load_workbook(str(xlsx_path)).sheetnames)
+                return {"ok": True, "steps": [], "warnings": [],
+                        "rollback_summary": None}
+
+            params = {
+                "mode": "build",
+                "work_dir": tmp,
+                "template": "",
+                "xlsx": str(xlsx),
+                "db": "MUPLocalDb_demo_verify",
+                "apply": False,
+                "out_dir": str(out_dir),
+                "vault_root": "",
+                "allow_prod": False,
+                "vault_preflight": False,
+                "vault_on_existing": "fail",
+                "turbine_on_existing": "fail",
+                "send_synthesis": False,
+            }
+            with patch.object(mup_project_excel_fill, "build_workbook", fake_build), \
+                 patch.object(mup_excel_build, "run_chain", fake_chain):
+                code, _manifest = app._excel_chain_worker(
+                    params, lambda message, tag="info": logs.append(str(message)))
+        return code, seen.get("sheets") or [], logs
+
+    def test_auto_export_rows_are_dropped_when_no_synthesis_dispatch(self):
+        code, sheets, logs = self._run(prior_wra=False)
+        self.assertEqual(code, 0)
+        self.assertIn("synthesis", sheets, "只删导出行，不删综合分析页")
+        self.assertNotIn("export-result", sheets)
+        self.assertTrue(any("已删除自动生成的结果导出行" in line for line in logs),
+                        logs)
+
+    def test_auto_export_rows_survive_after_prior_dispatch(self):
+        code, sheets, logs = self._run(prior_wra=True)
+        self.assertEqual(code, 0)
+        self.assertIn("synthesis", sheets)
+        self.assertIn("export-result", sheets)
+        self.assertTrue(any("保留自动导出行" in line for line in logs), logs)
 
 
 if __name__ == "__main__":

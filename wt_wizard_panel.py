@@ -449,17 +449,24 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_send_cfd_var = tk.BooleanVar(value=True)
     app.wizard_send_synthesis_var = tk.BooleanVar(value=True)
     app.wizard_skip_mapping_wait_var = tk.BooleanVar(value=False)
-    for _var, _text in (
-            (app.wizard_send_cfd_var, "发送 CFD 计算并等待结果（写入综合前）"),
-            (app.wizard_send_synthesis_var, "发送综合计算并等待结果（导出前）"),
-            (app.wizard_skip_mapping_wait_var,
+    _run_option_boxes = {}
+    for _key, _var, _text in (
+            ("cfd", app.wizard_send_cfd_var,
+             "发送 CFD 计算并等待结果（写入综合前）"),
+            ("syn", app.wizard_send_synthesis_var,
+             "发送综合计算并等待结果（导出前）"),
+            ("mapping", app.wizard_skip_mapping_wait_var,
              "跳过等待综合4 Mapping（综合1–3 算完即继续导出）")):
-        tk.Checkbutton(
+        _box = tk.Checkbutton(
             row3b, text=_text, variable=_var,
             bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
             activebackground=theme["card"], activeforeground=theme["text"],
             font=("Microsoft YaHei UI", 9), cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(0, 14))
+        )
+        _box.pack(side=tk.LEFT, padx=(0, 14))
+        _run_option_boxes[_key] = _box
+    app.wizard_cb_send_synthesis = _run_option_boxes["syn"]
+    app.wizard_cb_skip_mapping_wait = _run_option_boxes["mapping"]
     tk.Label(
         row3b, text="已有计算结果的对象自动跳过，不会重发",
         bg=theme["card"], fg=theme["muted"],
@@ -619,6 +626,37 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_send_cfd_var.trace_add("write", _update_extra_steps_chips)
     app.wizard_send_synthesis_var.trace_add("write", _update_extra_steps_chips)
     app.wizard_skip_mapping_wait_var.trace_add("write", _update_extra_steps_chips)
+
+    # 运行选项互斥（2026-12-02）：「跳过综合分析」= 不建综合、不做导出，发送综合与
+    # 跳过等待 Mapping 都失去意义；未勾「发送综合」时也没有等待可跳。UI 直接禁用，
+    # 避免操作员勾出「看起来生效、实际被链忽略」的组合（启动时仍有同口径兜底）。
+    _sync_guard = {"busy": False}
+
+    def _sync_run_option_states(*_):
+        if _sync_guard["busy"]:
+            return
+        _sync_guard["busy"] = True
+        try:
+            skip_syn = bool(app.wizard_skip_synthesis_var.get())
+            syn_on = bool(app.wizard_send_synthesis_var.get())
+            if skip_syn and syn_on:
+                app.wizard_send_synthesis_var.set(False)
+                syn_on = False
+            if not syn_on and app.wizard_skip_mapping_wait_var.get():
+                app.wizard_skip_mapping_wait_var.set(False)
+            app.wizard_cb_send_synthesis.config(
+                state=tk.DISABLED if skip_syn else tk.NORMAL)
+            app.wizard_cb_skip_mapping_wait.config(
+                state=tk.DISABLED if (skip_syn or not syn_on) else tk.NORMAL)
+        finally:
+            _sync_guard["busy"] = False
+        _update_extra_steps_chips()
+
+    app._wizard_sync_run_options = _sync_run_option_states
+    app.wizard_skip_synthesis_var.trace_add("write", _sync_run_option_states)
+    app.wizard_send_synthesis_var.trace_add("write", _sync_run_option_states)
+    app.wizard_skip_mapping_wait_var.trace_add("write", _sync_run_option_states)
+    _sync_run_option_states()
     _update_extra_steps_chips()
 
     # 结果（成功后展开）

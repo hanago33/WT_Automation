@@ -130,12 +130,14 @@ def _check_export_result_outputs(params):
     """export_result_outputs 文件探针的实现（唯一 owner 收口在本模块）。
 
     params（调用方给的行级事实）：``{"output_dir": 路径, "name": 输出名前缀,
-    "synthesis": 综合号}``。判据（任务口径：五件套 + manifest 存在且 sha256 自洽）：
-      ① 6 个文件按 `mup_offline_export.build_output_names(name, synthesis)` 的名字存在
+    "synthesis": 综合号, "products": 行内产物选择}``。判据（所选产物 + manifest
+    存在且 sha256 自洽）：
+      ① 按 products 选出的产物 + manifest 按
+        `mup_offline_export.build_output_names(name, synthesis)` 的名字存在
         （命名不新造第二套——与导出步、GUI 离线导出同一口径）；
       ② manifest JSON 可解析，且其 name/synthesis（以及 params 带 case 时的 case）与
         params 一致（防张冠李戴；case 为可选加固，旧调用不带它不改变语义）；
-      ③ manifest.outputs 里五个产物条目逐个重算 sha256，与记录值逐字节相等（自洽）。
+      ③ manifest.outputs 里所选产物条目逐个重算 sha256，与记录值逐字节相等（自洽）。
     返回 (status, count, boundary)：count=存在的文件数；缺 params/manifest 坏/摘要对不上
     的细分原因都写进 boundary。status 只取 ready/missing/unknown，与 DB 探针同三值。
     """
@@ -662,11 +664,12 @@ PROBES = {
     # 每个产物条目重算摘要后逐字节比对。params 由调用方给（excel 编排层在导出步的
     # 写后核验处有行级 output_dir/name/synthesis；预检等无参场景一律 unknown 不拦）。
     "export_result_outputs": _atomic(
-        "离线导出五件套+manifest（文件面存在且 sha256 自洽）", "export_result",
+        "离线导出所选产物+manifest（文件面存在且 sha256 自洽）", "export_result",
         None, scope="global", kind="files", check=_check_export_result_outputs,
         boundary="写者= mup_offline_export.export_case（经 mup_excel_build export_result 步"
-                 "调用，2026-11-08 接入）：五件套（风频/湍流/发电量矩阵 + 综合总表 + IEC）"
-                 "+ _offline_manifest.json 共 6 文件，命名取 build_output_names 单一口径；"
+                 "调用，2026-11-08 接入）：按 export-result 的 products 选出的产物"
+                 "（综合总表/IEC/风频/湍流/发电量矩阵）+ _offline_manifest.json，"
+                 "命名取 build_output_names 单一口径；"
                  "只读 Vault 与 LocalDB，不写库，故无 rollback.sql、回滚=删输出文件。"),
 }
 

@@ -2198,6 +2198,7 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     """
     errors: list[str] = []
     warnings: list[str] = []
+    import mup_offline_export as _offline
     # 解析期收集的单格错误（类型/必填/枚举）先上抛，再做行级/跨 sheet 校验。
     for sheet_rows in tables.values():
         for row in sheet_rows:
@@ -2668,8 +2669,25 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
             _resolve_check_path("polygon-geojson", row["polygon-geojson"], row, base_dirs,
                                 errors, where)
 
-    for row in tables.get("export-result", []):
+    export_result_rows = tables.get("export-result", [])
+    for row in export_result_rows:
         where = "export_result 第 {} 行".format(row["_row"])
+        # 产物名单必须在写库前判：解析/执行时才发现拼错，站点、地形、综合都已建完，
+        # 白付出整链成本。判据的 owner 仍是 output_roles_for_products（含 iec→excel
+        # 依赖与未知产物），这里只做前置调用，不另维护规则。
+        raw_products = row.get("products")
+        if raw_products is not None and str(raw_products).strip() != "":
+            products = [part.strip().lower()
+                        for part in str(raw_products).split(",") if part.strip()]
+            if not products:
+                errors.append(
+                    "{} products 非法：(空)（允许 {}；留空=按旧语义导出全部）".format(
+                        where, ", ".join(_offline.PRODUCT_ROLES)))
+            else:
+                try:
+                    _offline.output_roles_for_products(products)
+                except _offline.OfflineExportError as exc:
+                    errors.append("{} products 非法：{}".format(where, exc))
         if not (row.get("case") or row.get("site") or default_site):
             errors.append("{} 的 Case 身份无法解析：case/site 列都为空，且 site sheet "
                           "不是恰好一个站点（可在 case 列直接给 CaseGUID）".format(where))
@@ -2679,9 +2697,11 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("context"):
             _resolve_check_path("context", row["context"], row, base_dirs, errors, where)
         name = str(row.get("name") or "").strip()
-        if name and (Path(name).name != name or any(ch in name for ch in ("/", "\\", ":"))):
-            errors.append("{} name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
-                          "防止产物写出 output-dir）".format(where, row["name"]))
+        if name:
+            problem = _offline.output_prefix_error(name)
+            if problem:
+                errors.append("{} name={!r} 不能作为导出文件名前缀：{}".format(
+                    where, row["name"], problem))
         if row.get("output-dir"):
             resolved = _resolve_output_path(str(row["output-dir"]), base_dirs)
             if resolved.exists() and not resolved.is_dir():
@@ -2689,6 +2709,15 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                               .format(where, resolved))
         _validate_wait_columns(row, where, "wait-synthesis-timeout-min",
                                "wait-synthesis-poll-seconds", errors)
+
+    if export_result_rows and not any(
+            str(row.get("products") or "").strip() for row in export_result_rows):
+        # 旧工作簿没有 products 列（或整列留空）：执行时按五件套全导出。语义本身是
+        # 兼容设计，但操作员若以为新列生效/只导 Excel+IEC，会多出一堆矩阵文件。
+        warnings.append(
+            "export-result 没有 products 值（旧工作簿缺列或整列为空）：本次按旧语义"
+            "导出全部五件套（Excel/IEC/风频/湍流/发电量）；要裁剪产物请填 "
+            "excel,iec 等，允许 " + ", ".join(_offline.PRODUCT_ROLES))
 
     # --- 命名唯一性 ---
     # turbine 的行键是 (name, air-density)：同名多行 = 同一机型的多套密度曲线（P1-11），
@@ -4485,6 +4514,26 @@ def _default_export_runner(job: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 — OfflineExportError/MatrixExpandError/ExportError/OSError 一律不明成功
         return {"ok": False, "exit_code": 2, "code": "export", "message": str(exc)}
     warnings = list(result.warnings)
+    # 产物选择收窄时（例如从五件套改成只导 Excel），旧选择写下的文件仍留在输出
+    # 目录里。导出步不删未选产物（删是用户的决定），但必须在报告里说清楚：它们
+    # 不是本次结果，别被当成这一轮的交付物。
+    try:
+        all_names = mup_offline_export.build_output_names(
+            job["name"], int(job["synthesis"]))
+        produced = set(getattr(result, "files", {}) or {})
+        stale = {
+            role: str(Path(job["output_dir"]) / all_names[role])
+            for role in ("frequency", "turbulence", "production", "synthesis", "iec")
+            if role not in produced
+            and (Path(job["output_dir"]) / all_names[role]).is_file()
+        }
+    except Exception:  # noqa: BLE001 —— 提示面不因命名/路径异常阻断导出
+        stale = {}
+    if stale:
+        warnings.append(
+            "输出目录里还有本次未选择的旧产物：{}。它们是上一次导出的文件，不是"
+            "本次结果；导出步不会删除未选产物，保留或清理请人工决定。".format(
+                "、".join(stale.values())))
     message = "导出产物+manifest 已生成（{} 个文件，{}）→ {}{}".format(
         len(result.files),
         ",".join(job.get("products") or mup_offline_export.default_products_for_synthesis(
@@ -4520,8 +4569,9 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
     P3-R2（2026-11-08 复审）：name 净化不能只活在 validate_tables——本函数与
     _run_export_result_step 被直调时（测试/上层编排的合法用法）同样要 fail-closed，
     否则 "..\\..\\escape" 这类前缀会把五件套写出 output-dir（探针按同一拼接核验，
-    发现不了）。判据与 validate_tables 同款（不允许路径分隔符/盘符、Path(name).name
-    必须等于自身），对**生效名**（name 列缺省=解析令牌）再判一次。
+    发现不了）。判据与 validate_tables 同款，两者都调用命名 owner
+    (mup_offline_export.output_prefix_error)，对**生效名**（name 列缺省=解析令牌）
+    再判一次。
     """
     case_token = str(row.get("case") or row.get("site") or default_site or "").strip()
     output_dir = row.get("output-dir")
@@ -4533,9 +4583,10 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
     if row.get("synthesis") in (None, ""):
         errors.append("synthesis 缺失")
     name = str(row.get("name") or "").strip() or case_token
-    if Path(name).name != name or any(ch in name for ch in ("/", "\\", ":")):
-        errors.append("name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
-                      "防止产物写出 output-dir）".format(name))
+    import mup_offline_export as _offline_names
+    problem = _offline_names.output_prefix_error(name)
+    if problem:
+        errors.append("name={!r} 不能作为导出文件名前缀：{}".format(name, problem))
     raw_kind = row.get("production-kind") if "production-kind" in row else row.get("production_kind")
     if raw_kind is not None and str(raw_kind).strip() != "":
         kind_str = str(raw_kind).strip().lower()
@@ -4607,6 +4658,8 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                             in_flight_box: Optional[dict] = None,
                             wait_runner: Optional[Callable] = None,
                             fetch_runner: Optional[Callable] = None,
+                            warnings_sink: Optional[list] = None,
+                            synth_numbers: Optional[dict] = None,
                             manifest_callback: Optional[Callable[[Optional[dict]], None]] = None) -> list[dict]:
     """export_result 步的专用执行分支：填好 step，返回 rollback_plan 追加段。
 
@@ -4662,6 +4715,16 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
             step["status"] = "failed"
             step["reason"] = "{}：{}".format(where, static_error)
             return rollback_entries  # 静态错误：本行没跑，后续行也无从谈起
+        # 工作簿里的 synthesis 号是生成时的 1/2/3；Case 已有综合时写者从 max+1
+        # 编号，照旧号会导出旧综合的 .wrp（文件名只带号，identity gate 不核名称）。
+        # 本链 synthesis 步记录的「名称→实际号」是唯一可信绑定；只在名称精确
+        # 匹配时改写，匹配不到保持原意（导出既有综合的合法用法）。
+        bound = (synth_numbers or {}).get(job.get("name") or "")
+        if isinstance(bound, int) and bound != job["synthesis"]:
+            step.setdefault("notes", []).append(
+                "{} name={!r}：工作簿综合号 {} 已按本链实际结果对齐为 #{}".format(
+                    where, job.get("name"), job["synthesis"], bound))
+            job["synthesis"] = bound
         resolved, note = resolver(job["case_token"], vault_root)
         if not resolved:
             step["status"] = "failed"
@@ -4717,7 +4780,11 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
         fetch_result: Optional[dict] = None
         if job.get("server_result"):
             runner_fetch = fetch_runner or _default_fetch_runner
-            fetch_dir = Path(job["output_dir"]) / "_server_fetch"
+            # 每行独立 fetch 目录：标准版式三条导出行同 output-dir，固定
+            # `_server_fetch` 会让后一行覆盖前一行的 fetch_receipt.json 并截断
+            # fetch_host.log，manifest 里的回执路径就指向了别人的证据。
+            fetch_dir = (Path(job["output_dir"]) / "_server_fetch"
+                         / "run-{}-order-{}".format(run_id or "na", order))
             try:
                 fetch_result = runner_fetch(job, fetch_dir)
             except Exception as exc:  # noqa: BLE001 —— 通道异常=本步失败
@@ -4783,6 +4850,11 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
             entry["file_journal"] = str(call_journal)
         if result.get("warnings"):
             entry["warnings"] = result["warnings"]
+            # 成功路径上的提示（例如输出目录还留着本次未选择的旧产物）也要进报告
+            # 顶层，不能只藏在 manifest 的 calls[].warnings 里。
+            if warnings_sink is not None:
+                warnings_sink.extend(
+                    "{}：{}".format(where, str(item)) for item in result["warnings"])
         step["calls"].append(entry)
         rollback_entry = {
             "order": order, "sheet": "export-result", "section": step["section"],
@@ -7514,6 +7586,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "atlasIds": list(compute_state.get("atlas_ids") or []),
                 "synthesisIds": list(compute_state["wra_ids"]),
                 "synthesisNumbers": list(compute_state["wra_numbers"]),
+                "synthesisByName": dict(compute_state.get("synth_numbers") or {}),
                 "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
                 "jobs": dict(compute_state.get("jobs") or {}),
                 "mappingSend": dict(compute_state.get("mapping_send") or {}),
@@ -7548,6 +7621,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         "wra_ids": [],
         "wra_meta": {},
         "mapping_send": {},
+        # 综合名称 → 本链实际综合号（写者新建=plan.synthesis_number，skip=回执
+        # synthesis_number）。导出步据此把导出行从工作簿里的 1/2/3 绑到真实号：
+        # Case 已有综合时，写者从 max+1 起编号，写死 1–3 会导出旧综合的 .wrp。
+        "synth_numbers": {},
         "wra_analysis": [],
         "wra_numbers": [],
         "wra_case": "",
@@ -7755,8 +7832,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         spawned: list[dict] = []
         for sid, info in to_send:
             label = str(info.get("name") or sid)
-            safe_name = re.sub(r"[^0-9A-Za-z_.-]+", "_", label)[:60] or sid
-            dest = out_dir_path / mode / ("send-mapping-" + safe_name)
+            safe_name = re.sub(r"[^0-9A-Za-z_.-]+", "_", label)[:40] or "mapping"
+            # 回执/日志按「综合 + run」落独立目录：同名综合重跑会覆盖上一轮
+            # receipt.json，旧 manifest 里的路径就会指向新进程的证据；不同综合
+            # 清洗后同骨架也会互相竞争同一批文件。
+            sid_token = re.sub(r"[^0-9A-Za-z]+", "", sid)[:8] or "x"
+            run_token = re.sub(r"[^0-9A-Za-z]+", "", run_id or "")[:8] \
+                or uuid.uuid4().hex[:8]
+            dest = out_dir_path / mode / (
+                "send-mapping-{}-{}-{}".format(safe_name, sid_token, run_token))
             try:
                 record = send_mod.spawn_detached(
                     "wra", db=db,
@@ -7771,8 +7855,20 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     "Mapping「{}」后台发送未拉起（{}: {}）；未派发"
                     .format(label, type(exc).__name__, exc))
                 continue
+            # Popen 成功只说明进程起来了：秒退（口令/连接/宿主配置错误）必须在
+            # 这里识别为非派发，不能记 dispatched（它会抑制链级回滚、让续跑误判）。
+            exit_code = record.get("exit_code")
+            if record.get("status") == "exited" and exit_code not in (0, None):
+                reasons.append(
+                    "Mapping「{}」后台进程启动后立即退出（exit {}），未确认派发；"
+                    "日志 {}，回执 {}".format(
+                        label, exit_code, record.get("stdout") or record.get("log"),
+                        record.get("receipt")))
+                continue
             record.update({"subject": sid, "name": label, "background": True,
-                           "status": "dispatched"})
+                           "status": ("finished_quick"
+                                      if record.get("status") == "exited"
+                                      else "dispatched")})
             compute_state["mapping_send"][sid] = record
             compute_state["dispatched"] = True
             # jobs 各组的 value 一律是「作业号字符串」（失败说明会直接列出来）；
@@ -8228,6 +8324,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     out_dir=out_dir_path, run_id=run_id, file_journals=file_journals,
                     rollback_plan_sink=rollback_plan, in_flight_box=in_flight_box,
                     wait_runner=wait_runner, fetch_runner=fetch_runner,
+                    synth_numbers=compute_state.get("synth_numbers"),
+                    warnings_sink=warnings,
                     manifest_callback=lambda inf: _save_manifest("running", in_flight_val=inf, current_step=step))
                 call_index += len(rows)
                 step["duration_ms"] = _step_duration(step_started)
@@ -8331,6 +8429,12 @@ extra_env=interface_extra_env,
                     # 只收成功调用——失败调用已回滚，发出去就是发给不存在的对象。
                     if result["ok"]:
                         plan_ids = result_data.get("plan") or {}
+                        if sheet == "synthesis" and not plan_ids and result_data.get(
+                                "skipped"):
+                            # on-existing skip 回执没有 plan：沿用对象的 id 直接放在
+                            # data 顶层。不补进发送名单，续跑/重跑时勾选「发送综合
+                            # 计算」会静默漏发已有综合，导出随后找不到 .wrp。
+                            plan_ids = result_data
                         if sheet == "cfd":
                             # 只收 DASCFDObject 的计算 id：发送宿主的预检按
                             # Discriminator=DASCFDObject 解析对象，Atlas 行是
@@ -8384,6 +8488,21 @@ extra_env=interface_extra_env,
                             if not compute_state["wra_case"]:
                                 compute_state["wra_case"] = str(
                                     plan_ids.get("case_id") or "")
+                            # 名称→实际综合号：正常回执的中文名在 plan 里；skip 回执
+                            # 现在也带 name，但旧版回执可能没有——argv 的 --name 是
+                            # 本链自己写下的同一事实，作为兜底来源（不是猜测）。
+                            synth_name = str(plan_ids.get("name") or "").strip()
+                            if not synth_name:
+                                try:
+                                    synth_name = str(
+                                        argv_full[argv_full.index("--name") + 1]).strip()
+                                except (ValueError, IndexError):
+                                    synth_name = ""
+                            synth_number = plan_ids.get("synthesis_number")
+                            if not isinstance(synth_number, int):
+                                synth_number = result_data.get("synthesis_number")
+                            if synth_name and isinstance(synth_number, int):
+                                compute_state["synth_numbers"][synth_name] = synth_number
                     call_warnings = _writer_call_warnings(result_data)
                     if call_warnings:
                         entry["warnings"] = call_warnings
@@ -8695,6 +8814,7 @@ extra_env=interface_extra_env,
                   "atlasIds": list(compute_state.get("atlas_ids") or []),
                   "synthesisIds": list(compute_state["wra_ids"]),
                   "synthesisNumbers": list(compute_state["wra_numbers"]),
+                  "synthesisByName": dict(compute_state.get("synth_numbers") or {}),
                   "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
                   "jobs": dict(compute_state.get("jobs") or {}),
                   "mappingSend": dict(compute_state.get("mapping_send") or {}),

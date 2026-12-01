@@ -151,6 +151,83 @@ class TestPlainSummary(unittest.TestCase):
         self.assertIn("第 11 步之前「发送 CFD 计算」失败", text)
         self.assertIn("宿主装配失败", text)
 
+    def test_mapping_background_is_reported_with_receipt_not_compute_card(self):
+        app = self._app()
+        report = {
+            "mode": "apply", "ok": True,
+            "steps": [
+                {"sheet": "synthesis", "status": "ok", "rows": 3},
+                {"sheet": "send-synthesis", "status": "ok", "rows": 2,
+                 "synthetic": True},
+                {"sheet": "send-mapping", "status": "ok", "rows": 1,
+                 "synthetic": True, "background": True,
+                 "reason": "Mapping 已交后台宿主发送（pid 4242）"},
+            ],
+            "compute": {"dispatched": True,
+                        "jobs": {"synthesis": {"s1": 78}, "mapping": {"m1": 4242}},
+                        "mappingSend": {"m1": {"pid": 4242,
+                                               "receipt": "r.json"}}},
+            "warnings": [],
+        }
+        text = app._wizard_plain_summary(0, report)
+        self.assertIn("综合4 Mapping 已交后台发送（pid 4242）", text)
+        self.assertIn("manifest.compute.mappingSend", text)
+        self.assertNotIn("计算状态/日志", text)
+
+    def test_mapping_not_sent_reason_is_not_hidden(self):
+        app = self._app()
+        report = {
+            "mode": "apply", "ok": True,
+            "steps": [
+                {"sheet": "synthesis", "status": "ok", "rows": 3},
+                {"sheet": "send-synthesis", "status": "ok", "rows": 2,
+                 "synthetic": True},
+                {"sheet": "send-mapping", "status": "skipped", "rows": 1,
+                 "synthetic": True, "background": True,
+                 "reason": "Mapping「综合-Mapping」的 WROutputs 状态读取失败（x）；"
+                           "为防重复派发未发送"},
+            ],
+            "compute": {"dispatched": True,
+                        "jobs": {"synthesis": {"s1": 78}},
+                        "mappingSend": {}},
+            "warnings": ["[发送] Mapping 状态读取失败"],
+        }
+        text = app._wizard_plain_summary(0, report)
+        self.assertIn("综合4 Mapping：未发送", text)
+        self.assertIn("状态读取失败", text)
+
+    def test_turbulence_downgrade_is_a_first_class_line(self):
+        app = self._app()
+        report = {
+            "mode": "apply", "ok": True,
+            "steps": [{"sheet": "synthesis", "status": "ok", "rows": 3}],
+            "compute": {"dispatched": False, "jobs": {}},
+            "warnings": [
+                "测风塔 T1 要求 UseTurbulence=1，但气象 C1 在高度 80m 没有导入湍流"
+                "强度 TI/TISD；已自动按 UseTurbulence=0 写入，综合计算照常进行。",
+                "测风塔 T2 要求 UseTurbulence=1，但气象 C1 在高度 80m 没有导入湍流"
+                "强度 TI/TISD；已自动按 UseTurbulence=0 写入，综合计算照常进行。",
+            ],
+        }
+        text = app._wizard_plain_summary(0, report)
+        self.assertIn("2 座测风塔", text)
+        self.assertIn("UseTurbulence=0", text)
+
+    def test_failed_summary_keeps_mapping_pid_out_of_job_numbers(self):
+        app = self._app()
+        report = {"mode": "apply", "ok": False,
+                  "steps": [{"sheet": "synthesis", "status": "failed",
+                             "reason": "综合写者报错"}],
+                  "compute": {"dispatched": True,
+                              "jobs": {"synthesis": {"s1": 78},
+                                       "mapping": {"m1": 4242}},
+                              "mappingSend": {"m1": {"pid": 4242}}},
+                  "warnings": []}
+        text = app._wizard_plain_summary(3, report)
+        self.assertIn("作业号：78", text)
+        self.assertNotIn("作业号：78,4242", text)
+        self.assertIn("后台 Mapping 进程 pid：4242", text)
+
 
 class TestSendCheckboxes(unittest.TestCase):
     @classmethod

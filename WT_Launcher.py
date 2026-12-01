@@ -7407,12 +7407,27 @@ class LauncherApp:
             dry_run = "否（写入主库）"
         else:
             dry_run = "否（写入副本库）"
-        skip_syn = "是（本次不建综合）" if bool(self.wizard_skip_synthesis_var.get()) else "否"
+        skip_syn = ("是（本次不建综合、也不导出结果）"
+                    if bool(self.wizard_skip_synthesis_var.get()) else "否")
+        if bool(self.wizard_skip_synthesis_var.get()):
+            export_text = "不执行（已勾选跳过综合）"
+        elif bool(getattr(self, "wizard_send_synthesis_var", None)
+                  and self.wizard_send_synthesis_var.get()):
+            export_text = "执行：综合 1–3（Mapping 不自动导出）"
+        else:
+            prior_wra = False
+            try:
+                prior_wra = bool(self._wizard_resume_dispatch_state(out_dir)[1])
+            except Exception:  # noqa: BLE001 —— 预览不因读 manifest 故障中断
+                prior_wra = False
+            export_text = ("执行（上一轮已派发综合；未完时会失败）" if prior_wra
+                           else "不执行（未发送综合，本次没有综合结果；自动导出行会被删除）")
         _kv(outputs, "工作簿", workbook)
         _kv(outputs, "产物目录", out_dir)
         _kv(outputs, "目标 vault", vault_text)
         _kv(outputs, "目标库", target_db or "未填写（第 2 步）")
         _kv(outputs, "试运行 / 跳过综合", "{} / {}".format(dry_run, skip_syn))
+        _kv(outputs, "结果导出", export_text)
 
         # ── ⑤ 可修改参数 ──
         # 输入框直接填「本次有效值」（params > 解析值 > MUP/写者默认），不再用空框 +
@@ -9655,8 +9670,35 @@ class LauncherApp:
         skip_mapping_wait = bool(
             getattr(self, "wizard_skip_mapping_wait_var", None)
             and self.wizard_skip_mapping_wait_var.get())
+        skip_synthesis = bool(
+            getattr(self, "wizard_skip_synthesis_var", None)
+            and self.wizard_skip_synthesis_var.get())
+        # 选项互斥（2026-12-02）：勾了「跳过综合」就不会建综合/导出行，再勾发送
+        # 综合或跳过 Mapping 都是无效意图。确认框与实际行为必须同源——不能先让
+        # 操作员确认「会派发综合」，随后又把综合页删掉。
+        if skip_synthesis:
+            if send_synthesis:
+                self._append_log(
+                    "跳过综合分析已勾选：发送综合计算本次不执行（否则确认框会说"
+                    "要派发综合，实际却不建综合）。", tag="system")
+                send_synthesis = False
+            if skip_mapping_wait:
+                self._append_log(
+                    "跳过综合分析已勾选：跳过等待 Mapping 不适用（本次没有综合4），"
+                    "已忽略。", tag="system")
+                skip_mapping_wait = False
+        if not send_synthesis and skip_mapping_wait:
+            self._append_log(
+                "未勾选「发送综合计算」：跳过等待 Mapping 无效（没有前台等待可跳），"
+                "已忽略。", tag="system")
+            skip_mapping_wait = False
         # 续跑：上一轮 manifest 已记录派发过的作业不再重发（宿主对已有结果对象本来
         # 也会跳过；这里避免对「已派发但仍在算」的对象重新 Add 的风险）。
+        _layout_standard = str(
+            (getattr(self, "project_params", {}) or {}).get(
+                "synthesis_layout_standard", "") or "").lower() \
+            not in ("false", "0", "no", "否")
+        _export_rows_exist = (not skip_synthesis) and _layout_standard
         if resume:
             if send_cfd and resume_skip_cfd:
                 send_cfd = False
@@ -9667,6 +9709,20 @@ class LauncherApp:
                 send_synthesis = False
                 self._append_log(
                     "续跑：上一轮已派发综合作业，本轮不重发。", tag="system")
+                if skip_mapping_wait:
+                    # 续跑不重发综合 ⇒ 没有前台批次可「跳过等待」；Mapping 是否
+                    # 仍在后台要看上一轮 manifest，不能拿本轮勾选冒充。
+                    self._append_log(
+                        "续跑：本轮不重发综合，跳过等待 Mapping 不适用（已忽略）；"
+                        "上一轮的后台 Mapping 进程请按 manifest.compute.mappingSend "
+                        "的 receipt/pid 核对。", tag="system")
+                    skip_mapping_wait = False
+                if _export_rows_exist:
+                    self._append_log(
+                        "续跑：本轮不重发综合也不等待；若上一轮已派发过综合作业"
+                        "且仍在计算，导出会因找不到 .wrp 失败——先确认计算状态再"
+                        "继续；上一轮没有派发过综合作业时，本次会自动删除自动生成"
+                        "的导出行（不导出）。", tag="system")
         if apply and (send_cfd or send_synthesis) and \
                 (resume or not (vault_on_existing or turbine_on_existing)):
             jobs = [name for name, on in (("CFD 计算", send_cfd),
@@ -9688,7 +9744,10 @@ class LauncherApp:
                 "注意：作业一旦派发出去，本链若中途失败将不再自动回滚"
                 "（撤掉库对象会让运行中的作业失去归属），需要先确认作业终态、"
                 "再人工或用 --rollback-manifest 清理。\n\n"
-                "现在开始？".format("、".join(jobs), cluster_line))
+                "现在开始？".format(
+                    "、".join(jobs), cluster_line,
+                    "已勾选「跳过综合分析」：本次只建到 CFD，不建综合、也不执行"
+                    "结果导出。\n\n" if skip_synthesis else ""))
             if not self._datalayer_dlg("askyesno", "全链构建", message):
                 self._wizard_set_busy(False)
                 self._wizard_set_status("已取消：本次没有写任何东西。", "muted")
@@ -9746,7 +9805,7 @@ class LauncherApp:
             "vault_root": vault_root,
             "site_name": site_name if str(self.wizard_site_var.get() or "").strip() else "",
             "synthesis_name": "",
-            "skip_synthesis": bool(self.wizard_skip_synthesis_var.get()),
+            "skip_synthesis": skip_synthesis,
             "apply": apply,
             "allow_prod": allow_prod,
             "vault_preflight": True if resume else bool(
@@ -10966,12 +11025,15 @@ class LauncherApp:
                     wra_send = send_state.get("send-synthesis")
                     mapping_send = ((report or {}).get("compute") or {}).get(
                         "mappingSend") or {}
+                    mapping_step = next(
+                        (s for s in steps if s.get("sheet") == "send-mapping"), None)
                     if wra_send == "ok":
                         if mapping_send:
                             details.append(
                                 "· 综合分析：{} 个 —— 综合1–3 已发送计算并算完落库；"
-                                "综合4 Mapping 已交后台发送（pid {}），本链未等待其结果，"
-                                "稍后可在计算状态/日志里查看".format(
+                                "综合4 Mapping 已交后台发送（pid {}），本链未等待其结果。"
+                                "进度/结果见 manifest.compute.mappingSend 里各条的 "
+                                "receipt 与日志（后台进程不写计算状态卡）".format(
                                     ok_rows["synthesis"],
                                     "、".join(str(item.get("pid") or "")
                                              for item in mapping_send.values())))
@@ -10979,6 +11041,18 @@ class LauncherApp:
                             details.append("· 综合分析：{} 个 —— {}".format(
                                 ok_rows["synthesis"],
                                 _sent_text("wra", "已发送计算并算完落库")))
+                            if mapping_step is not None:
+                                reason = str(mapping_step.get("reason") or "").strip()
+                                details.append(
+                                    "· 综合4 Mapping：未发送（{}）。下一步：按上面原因"
+                                    "确认 WROutputs 状态或日志；已派发的后台进程见 "
+                                    "manifest.compute.mappingSend".format(
+                                        reason or "未给出原因"))
+                            elif any("退回原有的整批" in str(w)
+                                     for w in ((report or {}).get("warnings") or [])):
+                                details.append(
+                                    "· 综合4 Mapping：名称无法区分，已退回整批前台等待"
+                                    "（本轮没有跳过等待）")
                     elif wra_send == "failed":
                         details.append("· 综合分析：{} 个 —— 已建，发送计算未通过"
                                        "（原因见失败步骤；库对象保留）".format(
@@ -11011,7 +11085,8 @@ class LauncherApp:
                 }
                 for step in skipped:
                     sheet = str(step.get("sheet") or "")
-                    label = self.WIZARD_STAGE_LABELS.get(sheet, sheet or "某一步")
+                    label = self.WIZARD_STAGE_LABELS.get(
+                        sheet, self.EXTRA_STAGE_LABELS.get(sheet, sheet or "某一步"))
                     reason = str(step.get("reason") or "").strip() or "报告未给原因"
                     kind = str(step.get("skip_kind") or "").strip()
                     prefix = kind_prefix.get(kind, "")
@@ -11023,6 +11098,18 @@ class LauncherApp:
                     "校验" if dry_run else "写入"),
             ])
             warnings = (report or {}).get("warnings") or []
+            turb = [str(w) for w in warnings
+                    if "已自动按 UseTurbulence=0" in str(w)]
+            if turb:
+                # 降级改变综合语义（有湍流结果→无湍流结果），不能只藏在「N 条提醒」里。
+                lines.append(
+                    "注意：本次 {} 座测风塔要求使用湍流数据，但库里该气象该高度没有 "
+                    "TI/TISD，已自动按 UseTurbulence=0 继续（综合照常计算，只是不含"
+                    "实测湍流）：".format(len(turb)))
+                for item in turb[:6]:
+                    lines.append("· " + (item[:200] + "…" if len(item) > 200 else item))
+                if len(turb) > 6:
+                    lines.append("· …共 {} 座（完整条目见运行日志）".format(len(turb)))
             if warnings:
                 lines.append("有 {} 条提醒，需要时看主窗口「运行日志」。".format(len(warnings)))
             return "\n".join(lines)
@@ -11081,14 +11168,29 @@ class LauncherApp:
             # 派发过作业就不自动回滚（run_chain 的既定红线）：必须说清「库对象还在、
             # 作业可能还在跑」，否则用户会以为库已清干净。
             job_ids = []
-            for group in (compute.get("jobs") or {}).values():
-                job_ids.extend(str(value) for value in (group or {}).values())
+            mapping_ids = []
+            mapping_send = compute.get("mappingSend") or {}
+            for group_name, group in (compute.get("jobs") or {}).items():
+                for value in (group or {}).values():
+                    # jobs.mapping 存的是后台进程 pid（不是 HPC 作业号），混进
+                    # 「作业号」会让操作员拿 pid 去任务列表里查不到东西。
+                    (mapping_ids if group_name == "mapping" else job_ids).append(
+                        str(value))
+            if not mapping_ids:
+                mapping_ids = [str(item.get("pid") or "")
+                               for item in mapping_send.values()]
+            mapping_note = (
+                "后台 Mapping 进程 pid：{}（本链未等待；进度见 manifest.compute."
+                "mappingSend 的 receipt/日志）。".format(",".join(
+                    [pid for pid in mapping_ids if pid][:8]))
+                if mapping_ids else "")
             lines.append(
                 "注意：本次已向集群派发计算作业，链失败后没有自动回滚——"
                 "库对象和作业都还在（撤掉库对象会让运行中的作业失去归属）。"
                 "{}请先到 HPC/任务列表确认作业终态，再决定是否用 --rollback-manifest "
-                "或人工清理对象。".format(
-                    "作业号：{}。".format(",".join(job_ids[:8])) if job_ids else ""))
+                "或人工清理对象。{}".format(
+                    "作业号：{}。".format(",".join(job_ids[:8])) if job_ids else "",
+                    mapping_note))
         lines.append("修好上面的问题后，可以直接再点一次「开始全链构建」；"
                      "也可以点「到分步执行修复」只补失败的那个环节。")
         return "\n".join(lines)
@@ -17826,11 +17928,38 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 if dropped_any:
                     log("[WARN] 已按设置删除综合分析页和结果导出页：本次不创建综合、"
                         "也不导出结果；先算 CFD，之后再单独补建。", "warning")
-            if not params.get("send_synthesis") and not params.get("skip_synthesis"):
-                log("[WARN] 本次未勾选「发送综合计算」：标准版式自动生成的导出行需要"
-                    "已算好的综合结果；若这些综合是本链新建的，导出步会因找不到 .wrp "
-                    "而失败。只想建库不导出时，请勾选「跳过综合」（会同时删除导出页）。",
-                    "warning")
+            elif not params.get("send_synthesis"):
+                # 「发送综合计算」未勾选：标准版式自动生成的导出行需要已算好的综合
+                # 结果。本链新建的综合没有结果，保留导出行只会在写完全部对象后
+                # 导出失败——而本轮没有派发作业时，链失败还会触发整链自动回滚
+                # （删掉刚建好的库对象）。上一轮 manifest 证明已派发过综合作业时
+                # 才保留（综合可能已算完，导出是合法的）。
+                prior_wra = False
+                try:
+                    prior_wra = bool(
+                        self._wizard_resume_dispatch_state(
+                            params.get("out_dir"))[1])
+                except Exception:  # noqa: BLE001 —— 判不出来按未派发处理（安全侧）
+                    prior_wra = False
+                if not prior_wra:
+                    dropped, drop_error = self._drop_workbook_sheet(
+                        xlsx, "export-result")
+                    if drop_error:
+                        log("[FAIL] 无法删除结果导出页：{}".format(drop_error),
+                            "error")
+                        self._excel_chain_last_report = {}
+                        return 2, ""
+                    if dropped:
+                        log("[WARN] 本次未勾选「发送综合计算」，上一轮也没有派发过"
+                            "综合作业：已删除自动生成的结果导出行。这些导出行需要"
+                            "已算好的综合结果；保留只会让本链写完全部对象后导出"
+                            "失败，并把整条链自动回滚。要导出综合结果：勾选「发送"
+                            "综合计算」（已有结果的对象会自动跳过，不会重算），"
+                            "或改用分步导出。", "warning")
+                else:
+                    log("[INFO] 本次未勾选「发送综合计算」，但上一轮已派发过综合"
+                        "作业：保留自动导出行。若综合仍在计算，导出前请先确认 "
+                        "WROutputs 已回到终态。", "system")
         elif not xlsx.is_file():
             log("[FAIL] 工作簿不存在：{}".format(xlsx), "error")
             self._excel_chain_last_report = {}

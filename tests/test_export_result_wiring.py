@@ -855,6 +855,24 @@ class TestExportSchemaAndValidation(unittest.TestCase):
             self.assertTrue([e for e in errors if "name" in e and "文件名前缀" in e],
                             (bad, errors))
 
+    def test_windows_illegal_name_chars_are_static_errors(self):
+        """`* ? " < > |` 旧判据放行，写盘时才炸（写完全部库对象后回滚）。"""
+        bad_names = ('a*b', 'a?b', 'a"b', "a<b", "a>b", "a|b")
+        for bad in bad_names:
+            row = _export_row(case=GUID, synthesis=2, name=bad,
+                              **{"output-dir": str(Path(tempfile.mkdtemp()) / "out")})
+            errors, _ = self._validate({"export_result": [row]})
+            self.assertTrue(
+                [e for e in errors if "name" in e and "非法字符" in e],
+                (bad, errors))
+            direct = {"case": GUID, "site": None, "synthesis": 2, "_row": 2,
+                      "output-dir": str(Path(tempfile.mkdtemp()) / "out"),
+                      "name": bad, "context": None, "overwrite": None}
+            job, err = eb._export_job_from_row(
+                direct, None, [Path(tempfile.mkdtemp())])
+            self.assertEqual(job, {}, bad)
+            self.assertIn("文件名前缀", err or "", bad)
+
     def test_direct_job_build_rejects_path_like_name(self):
         """P3-R2：name 净化下沉到 _export_job_from_row——直调（不经 validate_tables）
         也 fail-closed，判据同款；正常名与缺省名（=解析令牌）不受影响。"""
@@ -1039,6 +1057,83 @@ class TestExportResultProducts(unittest.TestCase):
         _job, err = eb._export_job_from_row(
             dict(base, products="iec"), None, base_dirs)
         self.assertIn("IEC 总结依赖 Excel", err)
+
+    def test_validate_tables_rejects_bad_products_before_chain(self):
+        """拼错的 products 必须在写库前的静态校验就报，而不是导出步才失败。"""
+        root = Path(tempfile.mkdtemp())
+        row = {"case": GUID, "synthesis": 1, "name": "X",
+               "output-dir": str(root / "out"), "_row": 2,
+               "products": "excel,bogus"}
+        errors, _ = eb.validate_tables({"export-result": [row]}, [root],
+                                       query_rows=None, db=None)
+        self.assertTrue(any("products 非法" in item for item in errors), errors)
+
+    def test_validate_tables_rejects_iec_without_excel(self):
+        root = Path(tempfile.mkdtemp())
+        row = {"case": GUID, "synthesis": 1, "name": "X",
+               "output-dir": str(root / "out"), "_row": 2,
+               "products": "iec,frequency"}
+        errors, _ = eb.validate_tables({"export-result": [row]}, [root],
+                                       query_rows=None, db=None)
+        self.assertTrue(any("IEC 总结依赖 Excel" in item for item in errors), errors)
+
+    def test_validate_tables_warns_legacy_blank_products(self):
+        root = Path(tempfile.mkdtemp())
+        row = {"case": GUID, "synthesis": 1, "name": "X",
+               "output-dir": str(root / "out"), "_row": 2}
+        errors, warnings = eb.validate_tables({"export-result": [row]}, [root],
+                                              query_rows=None, db=None)
+        self.assertFalse(errors, errors)
+        self.assertTrue(any("五件套" in item for item in warnings), warnings)
+
+    def test_export_step_binds_synthesis_number_by_name(self):
+        """Case 已有综合时（写者从 max+1 编号），导出行必须绑本链实际综合号。"""
+        step = {"sheet": "export-result", "section": "export_result", "rows": 1,
+                "status": "pending", "calls": [], "probes": {}}
+        row = {"case": GUID, "site": None, "synthesis": 1, "name": "X-m1",
+               "output-dir": str(Path(tempfile.mkdtemp()) / "out"),
+               "context": None, "overwrite": True, "_row": 2}
+        seen: list = []
+
+        def _runner(job):
+            seen.append(dict(job))
+            return {"ok": True}
+
+        eb._run_export_result_step(
+            step, [row], db="MUPLocalDb_x_verify", apply=False, default_site=None,
+            base_dirs=[Path(tempfile.mkdtemp())], vault_root=None,
+            reader=_fake_rows(1), output_probe="export_result_outputs",
+            call_index=0, export_runner=_runner,
+            case_resolver=_fixed_resolver(),
+            synth_numbers={"X-m1": 5})
+        self.assertEqual(step["status"], "ok")
+        self.assertEqual(seen[0]["synthesis"], 5, "工作簿的 1 必须按名称绑到本链 #5")
+        self.assertEqual(step["calls"][0]["job"]["synthesis"], 5)
+        self.assertTrue(any("对齐为 #5" in note for note in step.get("notes", [])),
+                        step.get("notes"))
+
+    def test_export_step_keeps_row_number_when_name_unknown(self):
+        """名称不在本链结果里：保持导出行原号（导出既有综合的合法用法）。"""
+        step = {"sheet": "export-result", "section": "export_result", "rows": 1,
+                "status": "pending", "calls": [], "probes": {}}
+        row = {"case": GUID, "site": None, "synthesis": 2, "name": "旧综合",
+               "output-dir": str(Path(tempfile.mkdtemp()) / "out"),
+               "context": None, "overwrite": True, "_row": 2}
+        seen: list = []
+
+        def _runner(job):
+            seen.append(dict(job))
+            return {"ok": True}
+
+        eb._run_export_result_step(
+            step, [row], db="MUPLocalDb_x_verify", apply=False, default_site=None,
+            base_dirs=[Path(tempfile.mkdtemp())], vault_root=None,
+            reader=_fake_rows(1), output_probe="export_result_outputs",
+            call_index=0, export_runner=_runner,
+            case_resolver=_fixed_resolver(),
+            synth_numbers={"X-m1": 5})
+        self.assertEqual(seen[0]["synthesis"], 2)
+        self.assertNotIn("notes", step)
 
 
 class TestExportResultSentAt(unittest.TestCase):

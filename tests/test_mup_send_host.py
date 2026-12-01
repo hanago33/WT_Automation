@@ -1414,7 +1414,8 @@ class TestSpawnDetached(unittest.TestCase):
                     subject="SUBJECT-GUID", login="tester",
                     log_path=os.path.join(tmp, "host.log"),
                     receipt_path=os.path.join(tmp, "receipt.json"),
-                    timeout_min=5, poll_seconds=2, insecure_tls=True)
+                    timeout_min=5, poll_seconds=2, insecure_tls=True,
+                    grace_seconds=0)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         self.assertEqual(record["pid"], 4321)
@@ -1431,6 +1432,36 @@ class TestSpawnDetached(unittest.TestCase):
         env = captured["kwargs"]["env"]
         self.assertIsInstance(env, dict)
         self.assertIsNotNone(captured["kwargs"]["stdout"])
+
+    def _spawn_with_wait(self, wait_side_effect):
+        class _Proc:
+            pid = 4321
+
+            def wait(self, timeout=None):
+                if isinstance(wait_side_effect, Exception):
+                    raise wait_side_effect
+                return wait_side_effect
+
+        tmp = tempfile.mkdtemp(prefix="msh_detach_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.object(msh.subprocess, "Popen", return_value=_Proc()):
+            return msh.spawn_detached(
+                "wra", db="MUPLocalDb_x_verify", case="CASE-GUID",
+                subject="SUBJECT-GUID", login="tester",
+                log_path=os.path.join(tmp, "host.log"),
+                receipt_path=os.path.join(tmp, "receipt.json"),
+                grace_seconds=2)
+
+    def test_immediate_nonzero_exit_is_reported_as_exited(self):
+        """拉起成功 ≠ 已派发：秒退必须如实交回，调用方不能记 dispatched。"""
+        record = self._spawn_with_wait(2)
+        self.assertEqual(record["status"], "exited")
+        self.assertEqual(record["exit_code"], 2)
+
+    def test_surviving_grace_window_has_no_exit_status(self):
+        record = self._spawn_with_wait(msh.subprocess.TimeoutExpired("x", 2))
+        self.assertNotIn("status", record)
+        self.assertNotIn("exit_code", record)
 
 
 class TestSpawnHostCancel(unittest.TestCase):

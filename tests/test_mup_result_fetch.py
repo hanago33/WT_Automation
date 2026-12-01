@@ -244,6 +244,21 @@ class FetchTestCase(unittest.TestCase):
         self.assertTrue(checks["ftp_fallback"]["ok"])
         self.assertTrue(any("FTP 直连" in w for w in receipt["warnings"]))
 
+    def test_transport_auto_does_not_flip_host_failure_when_nothing_downloaded(self):
+        """宿主写了文件但非 0 退出、兜底又无需重下：不能把失败改写成成功。"""
+        import mup_ftp_vault as mfv
+        fake = self._fake_ftp_vault()
+        spec = {FILE_ID: {"name": WRP_NAME, "content": WRP_BYTES.decode("utf-8")}}
+        with mock.patch.object(mfv, "FtpVault", fake):
+            receipt, _ = self.run_fetch(
+                [_result_row()], spec,
+                env_extra={"MUP_FTP_PW": "pw-secret", "FAKE_EXIT": "1"})
+        self.assertNotEqual(receipt["exitCode"], 0,
+                            "兜底没有下载任何文件，不得清零宿主失败")
+        self.assertTrue(any("没有补齐任何文件" in w for w in receipt["warnings"]),
+                        receipt["warnings"])
+        self.assertEqual(receipt["host"]["hostOriginalExitCode"], 1)
+
     def test_transport_auto_keeps_host_failure_when_fallback_unavailable(self):
         """没有 FTP 口令时不假装成功：宿主失败如实返回。"""
         receipt, _ = self.run_fetch(

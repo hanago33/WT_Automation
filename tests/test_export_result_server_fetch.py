@@ -112,7 +112,9 @@ class TestStepFetchWiring(unittest.TestCase):
         hits = []
 
         def _fetch(job, fetch_dir):
-            hits.append(("fetch", job.get("dry_run"), Path(fetch_dir).name))
+            hits.append(("fetch", job.get("dry_run"),
+                         Path(fetch_dir).parent.name,
+                         Path(fetch_dir).name))
             return {"ok": False, "exitCode": 2, "reason": "config_error",
                     "warnings": ["综合还没算完"], "files": []}
 
@@ -124,8 +126,11 @@ class TestStepFetchWiring(unittest.TestCase):
                                   export_runner=_runner)
         self.assertEqual(step["status"], "failed")
         self.assertIn("综合还没算完", step["reason"])
-        self.assertEqual(hits, [("fetch", False, "_server_fetch")],
+        self.assertEqual(hits[0][:3], ("fetch", False, "_server_fetch"),
                          "fetch 失败不得触导出通道")
+        self.assertEqual(len(hits), 1)
+        self.assertTrue(hits[0][3].startswith("run-"),
+                        "每行独立 fetch 目录，避免三条导出行共用回执")
         self.assertEqual(entries, [])
 
     def test_fetch_success_passes_receipt_to_runner_and_manifest_entry(self):
@@ -318,6 +323,58 @@ class TestDefaultExportRunnerUsesFetchedWrp(unittest.TestCase):
         ]}
         with self.assertRaises(ValueError):
             eb._pick_fetched_wrp(receipt, 2)
+
+
+class TestStaleUnselectedArtifacts(unittest.TestCase):
+    """产物选择收窄后，旧选择留下的文件必须在报告里点名，不能冒充本次结果。"""
+
+    def test_unselected_existing_product_is_reported(self):
+        from types import SimpleNamespace
+
+        out = Path(tempfile.mkdtemp()) / "out"
+        out.mkdir()
+        names = moe.build_output_names("DEMO", 2)
+        (out / names["frequency"]).write_bytes(b"old-frequency")
+        (out / names["production"]).write_bytes(b"old-production")
+        job = {"case": GUID, "synthesis": 2, "name": "DEMO",
+               "output_dir": str(out), "context_path": None,
+               "production_kind": "with_wake", "overwrite": True,
+               "dry_run": False, "server_result": False,
+               "products": ["excel", "iec"]}
+        fake = SimpleNamespace(
+            warnings=[],
+            files={"synthesis": out / names["synthesis"],
+                   "iec": out / names["iec"],
+                   "manifest": out / names["manifest"]})
+        with mock.patch.object(moe, "export_case", return_value=fake), \
+             mock.patch("mup_context_db.build_context",
+                        side_effect=RuntimeError("no db in this test")):
+            receipt = eb._default_export_runner(job)
+        self.assertTrue(receipt["ok"], receipt.get("message"))
+        text = "；".join(receipt["warnings"])
+        self.assertIn("未选择的旧产物", text)
+        self.assertIn(names["frequency"], text)
+        self.assertIn(names["production"], text)
+        self.assertNotIn(names["synthesis"], text)
+
+    def test_step_warnings_are_forwarded_to_report(self):
+        sink = []
+
+        def _runner(job):
+            return {"ok": True, "exit_code": 0, "code": "export",
+                    "message": "导出成功", "warnings": ["旧产物还在"]}
+
+        step = _step()
+        eb._run_export_result_step(
+            step, [_row(**{"server-result": False})], db="MUPDB_verify",
+            apply=False, default_site=None,
+            base_dirs=[Path(tempfile.mkdtemp())], vault_root=None,
+            reader=lambda db, sql: [], output_probe="export_result_outputs",
+            call_index=0, export_runner=_runner,
+            case_resolver=lambda token, vault: (GUID, "stub"),
+            warnings_sink=sink)
+        self.assertEqual(step["status"], "ok")
+        self.assertTrue(any("旧产物还在" in line for line in sink), sink)
 
 
 if __name__ == "__main__":

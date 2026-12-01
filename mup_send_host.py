@@ -1703,7 +1703,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
 def spawn_detached(kind, *, db, case, subject, login, log_path, receipt_path,
                    timeout_min=DEFAULT_TIMEOUT_MIN, poll_seconds=DEFAULT_POLL_SECONDS,
                    insecure_tls=False, host_exe=None, env_extra=None,
-                   python_executable=None, cwd=None):
+                   python_executable=None, cwd=None, grace_seconds=3.0):
     """异步发送单个对象：拉起独立 ``mup_send_host.py`` 进程后立即返回（不等终态）。
 
     用途（2026-12-01「跳过等待综合4 Mapping」）：综合发送宿主必须一直存活到集群
@@ -1713,6 +1713,12 @@ def spawn_detached(kind, *, db, case, subject, login, log_path, receipt_path,
     口令仍只经继承的环境变量传递（``env_extra`` 可补充，绝不进 argv/日志）；
     argv 只有库名、Case/对象身份、登录名与路径。返回 ``{"pid","log","receipt",
     "stdout","started_at"}``；拉起失败抛 ``OSError``，由调用方停链/降级。
+
+    ``grace_seconds``（2026-12-02）：Popen 成功只证明「进程起来了」，不证明「作业
+    发出去了」。口令/连接/宿主配置缺失时子进程会立刻非 0 退出，父进程若不管就
+    会把「秒退」记成已派发（进而抑制回滚、污染续跑判断）。这里在拉起后最多等
+    grace_seconds 观察是否已经退出，把 ``status="exited"`` / ``exit_code`` 如实
+    交回调用方；超时仍存活则不带该字段（= 正常运行中）。
     """
     if kind not in (KIND_CFD, KIND_WRA):
         raise ValueError("kind 必须是 {} / {}".format(KIND_CFD, KIND_WRA))
@@ -1751,13 +1757,22 @@ def spawn_detached(kind, *, db, case, subject, login, log_path, receipt_path,
             cmd, stdin=subprocess.DEVNULL, stdout=out_handle,
             stderr=subprocess.STDOUT, close_fds=True, env=env, cwd=cwd,
             creationflags=flags)
-    return {
+    record = {
         "pid": int(proc.pid),
         "log": log_path,
         "receipt": receipt_path,
         "stdout": stdout_path,
         "started_at": started_at,
     }
+    if grace_seconds and grace_seconds > 0:
+        try:
+            exit_code = proc.wait(timeout=float(grace_seconds))
+        except subprocess.TimeoutExpired:
+            exit_code = None
+        if exit_code is not None:
+            record["status"] = "exited"
+            record["exit_code"] = int(exit_code)
+    return record
 
 
 # ---------------------------------------------------------------------------

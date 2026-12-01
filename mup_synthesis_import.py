@@ -2698,7 +2698,13 @@ def build_plan(spec: SynthesisSpec, db: str,
                 .format(existing_named["name"], existing_named["number"]),
                 data={"skipped": True, "analysis_id": existing_named["id"],
                       "computation_object_id": existing_named["co_id"],
-                      "synthesis_number": existing_named["number"]})
+                      "synthesis_number": existing_named["number"],
+                      # 编排器按名称把导出行绑到本链实际综合号：skip 回执没有 plan，
+                      # 缺 name 会让导出继续用工作簿里的旧号（可能导错综合）。
+                      "name": existing_named["name"],
+                      # 发送步按 case 解析对象：skip 回执没有 plan.case_id，缺了会
+                      # 退回站点名，已有综合就发不出去（续跑/重跑漏发）。
+                      "case_id": case_id})
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                f"同名/同序号综合已存在: {new_name}#{new_number}（fail-closed）")
 
@@ -4272,7 +4278,13 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                 .format(existing_named["name"], existing_named["number"]),
                 data={"skipped": True, "analysis_id": existing_named["id"],
                       "computation_object_id": existing_named["co_id"],
-                      "synthesis_number": existing_named["number"]})
+                      "synthesis_number": existing_named["number"],
+                      # 编排器按名称把导出行绑到本链实际综合号：skip 回执没有 plan，
+                      # 缺 name 会让导出继续用工作簿里的旧号（可能导错综合）。
+                      "name": existing_named["name"],
+                      # 发送步按 case 解析对象：skip 回执没有 plan.case_id，缺了会
+                      # 退回站点名，已有综合就发不出去（续跑/重跑漏发）。
+                      "case_id": case_id})
         return mw.ImportResult(False, mw.ImportCode.CONFLICT,
                                f"同名/同序号综合已存在: {new_name}#{new_number}（fail-closed）")
 

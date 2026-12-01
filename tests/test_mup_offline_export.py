@@ -39,6 +39,10 @@ def _export(tmp_path: Path, **kwargs):
         overwrite=True,
     )
     options.update(kwargs)
+    # 矩阵-only 用例：IEC 依赖 Excel（export_case 的 API 守卫），只关 excel 时
+    # 必须同时关 iec，否则按调用错误拒绝（守卫本身另有专门用例）。
+    if options.get("include_excel") is False and "include_iec" not in options:
+        options["include_iec"] = False
     return offline.export_case(**options)
 
 
@@ -142,6 +146,16 @@ def test_excel_and_iec_only_selection(tmp_path: Path):
     assert payload["product_flags"]["frequency"] is False
 
 
+def test_output_prefix_error_matches_windows_rules():
+    """命名 owner 的唯一判据：工作簿校验与执行通道共用。"""
+    for good in ("DEMO (1)", "X-m1", "..", "a.b", "CON", "a b"):
+        assert offline.output_prefix_error(good) is None, good
+    for bad in ("a*b", 'a"b', "a<b", "a>b", "a|b", "a?b", "a/b", "a\\b",
+                "C:x", "a\tb"):
+        assert offline.output_prefix_error(bad), bad
+    assert "非法字符" in offline.output_prefix_error("a*b")
+
+
 def test_default_products_follow_synthesis_number():
     assert offline.default_products_for_synthesis(1) == [
         "excel", "iec", "turbulence", "frequency"]
@@ -163,6 +177,29 @@ def test_output_roles_for_products_maps_and_dedups():
         offline.output_roles_for_products(["iec"])
     assert offline.output_roles_for_products(["production", "turbulence"]) == [
         "production", "turbulence"]
+
+
+def test_export_case_rejects_iec_without_excel(tmp_path: Path):
+    """API 调用方同样受「IEC 依赖 Excel」守卫，不依赖 CLI 先做检查。"""
+    with pytest.raises(offline.OfflineExportError, match="IEC 总结依赖 Excel 总表"):
+        offline.export_case(tmp_path, wrp_path="missing.wrp",
+                            include_excel=False, include_iec=True)
+
+
+def test_cli_products_iec_without_excel_is_input_error(tmp_path: Path):
+    """--products iec（无 excel）：CLI 与工作簿同一判据，不得静默丢 IEC。"""
+    with pytest.raises(SystemExit) as exc:
+        offline.main(["--out-dir", str(tmp_path), "--wrp", "x.wrp",
+                      "--products", "iec"])
+    assert exc.value.code == 2
+
+
+def test_cli_products_without_excel_drops_iec_only_with_error(tmp_path: Path):
+    """--products iec,frequency：此前 IEC 静默消失；现在必须按依赖关系拒绝。"""
+    with pytest.raises(SystemExit) as exc:
+        offline.main(["--out-dir", str(tmp_path), "--wrp", "x.wrp",
+                      "--products", "iec,frequency"])
+    assert exc.value.code == 2
 
 
 @requires_real

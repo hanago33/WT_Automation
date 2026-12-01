@@ -381,6 +381,72 @@ class TestSendSynthesisStep(unittest.TestCase):
         self.assertTrue(report["ok"], report.get("stopped"))
         self.assertFalse(_synthetic(report, "send-synthesis"))
 
+    def test_skipped_receipt_records_name_and_actual_number(self):
+        """Case 已有综合时写者从 max+1 编号；skip 回执也必须给出名称→实际号。"""
+        calls = []
+        base = _iface_runner(calls)
+
+        def runner(script, command, work_dir):
+            sheet = next((name for name, script_base in eb.INTERFACE_SCRIPTS.items()
+                          if script_base == os.path.basename(script)), "")
+            if sheet == "synthesis":
+                calls.append(("iface", sheet))
+                work_dir.mkdir(parents=True, exist_ok=True)
+                (work_dir / "rollback.sql").write_text(
+                    "SET NOCOUNT ON;\n-- rollback of synthesis\nDELETE x;\n",
+                    encoding="utf-8")
+                return {"exit_code": 0, "ok": True, "message": "同名综合已存在（桩）",
+                        "code": "skipped", "issues": [],
+                        "data": {"skipped": True, "synthesis_number": 5,
+                                 "name": "X-m1", "case_id": CASE_ID,
+                                 "analysis_id": "analysis-5",
+                                 "computation_object_id": "comp-5"}}
+            return base(script, command, work_dir)
+
+        report, _ = _run(
+            {"site": [SAMPLE_SITE], "synthesis": [_synthesis_row(name="X-m1")]},
+            runner=runner)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(report["compute"]["synthesisByName"], {"X-m1": 5})
+        # skip 回执没有 plan：沿用对象的 id 也必须进发送名单，否则续跑勾选
+        # 「发送综合计算」会漏发已有综合（导出随后找不到 .wrp）。
+        self.assertEqual(report["compute"]["synthesisIds"], ["comp-5"])
+        self.assertEqual(report["compute"]["synthesisNumbers"], [5])
+
+    def test_skipped_existing_synthesis_is_sent_when_requested(self):
+        """续跑/重跑沿用已有综合：勾选发送时必须把这批对象交给宿主。"""
+        calls = []
+        base = _iface_runner(calls)
+
+        def runner(script, command, work_dir):
+            sheet = next((name for name, script_base in eb.INTERFACE_SCRIPTS.items()
+                          if script_base == os.path.basename(script)), "")
+            if sheet == "synthesis":
+                calls.append(("iface", sheet))
+                work_dir.mkdir(parents=True, exist_ok=True)
+                (work_dir / "rollback.sql").write_text(
+                    "SET NOCOUNT ON;\n-- rollback of synthesis\nDELETE x;\n",
+                    encoding="utf-8")
+                return {"exit_code": 0, "ok": True, "message": "同名综合已存在（桩）",
+                        "code": "skipped", "issues": [],
+                        "data": {"skipped": True, "synthesis_number": 5,
+                                 "name": "X-m1", "case_id": CASE_ID,
+                                 "analysis_id": "analysis-5",
+                                 "computation_object_id": "comp-5"}}
+            return base(script, command, work_dir)
+
+        sent_calls = []
+        report, _ = _run(
+            {"site": [SAMPLE_SITE], "synthesis": [_synthesis_row(name="X-m1")]},
+            runner=runner, send_synthesis=True,
+            send_runner=_send_ok(sent_calls, sent=["comp-5"]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(len(sent_calls), 1, sent_calls)
+        self.assertEqual(sent_calls[0]["kind"], "wra")
+        self.assertEqual(sent_calls[0]["subjects"], ["comp-5"])
+        self.assertEqual(sent_calls[0]["case"], CASE_ID,
+                         "skip 回执必须带 case_id，否则发送退回站点名")
+
 
 WRA_M1 = "11111111-aaaa-bbbb-cccc-111111111111"
 WRA_M4 = "22222222-aaaa-bbbb-cccc-222222222222"
@@ -490,6 +556,29 @@ class TestSkipMappingWait(unittest.TestCase):
         step = _synthetic(report, "send-mapping")[0]
         self.assertEqual(step["status"], "skipped")
         self.assertIn("已在计算中", step["reason"])
+
+    def test_spawn_immediate_exit_is_not_recorded_as_dispatched(self):
+        """Popen 成功≠作业已发：秒退只记 warning，不写 mappingSend/jobs。"""
+        sent_calls = []
+        record = dict(_spawn_record(), status="exited", exit_code=2)
+        with mock.patch("mup_send_host.spawn_detached", return_value=record):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合-m1"),
+                               _synthesis_row(name="综合-m4"),
+                               _synthesis_row(name="综合-mapping")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4]),
+                query_rows=_status_query("NO_ROW"))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(report["compute"]["mappingSend"], {},
+                         "秒退进程没有回执/作业号，不能冒充已派发")
+        self.assertNotIn("mapping", report["compute"]["jobs"])
+        step = _synthetic(report, "send-mapping")[0]
+        self.assertEqual(step["status"], "skipped")
+        self.assertIn("立即退出", step["reason"])
+        self.assertIn("未确认派发", "\n".join(report["warnings"]))
 
     def test_mapping_finished_with_error_is_not_resent(self):
         """ExecutionStatus=2 + ErrorCode 非空 = 上次计算被终止，不冒充「已有结果」重发。"""

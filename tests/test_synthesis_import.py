@@ -1190,6 +1190,8 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(result.exit_code(), 0)
         self.assertEqual(result.data["analysis_id"], SRC_A)
         self.assertEqual(result.data["computation_object_id"], SRC_CO)
+        # skip 回执必须带名称：编排器按名称把导出行绑到本链实际综合号。
+        self.assertEqual(result.data["name"], "综合1")
         self.assertNotIn("plan_obj", result.data)
 
     def test_clone_dup_with_fail_policy_still_conflicts(self):

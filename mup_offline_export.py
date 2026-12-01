@@ -51,6 +51,7 @@ __all__ = [
     "OfflineExportError",
     "OfflineExportResult",
     "build_output_names",
+    "output_prefix_error",
     "output_roles_for_products",
     "default_products_for_synthesis",
     "is_case_guid",
@@ -89,6 +90,29 @@ def build_output_names(name: str, synthesis: int) -> dict[str, str]:
         "iec": f"{name}_S{synthesis}_IEC.xlsx",
         "manifest": f"{name}{MANIFEST_SUFFIX}",
     }
+
+
+_WINDOWS_INVALID_NAME_CHARS = '<>:"/\\|?*'
+
+
+def output_prefix_error(name: str) -> str | None:
+    """输出文件名前缀的静态校验（Windows 口径）；返回 None = 可用。
+
+    产物名永远是 ``<prefix>_WRA<n>_...`` / ``<prefix>_S<n>.xlsx``：尾部点/空格和
+    保留设备名不会落到文件名末尾，真正会在写盘那一刻炸的是路径分隔符、盘符和
+    Windows 非法字符。校验放在命名 owner 这里，工作簿校验与执行通道共用同一判据。
+    """
+    text = str(name or "")
+    if not text:
+        return "输出文件名前缀为空"
+    bad = sorted({ch for ch in text
+                  if ch in _WINDOWS_INVALID_NAME_CHARS or ord(ch) < 32})
+    if bad:
+        return "含 Windows 文件名非法字符 {}（每个产物名都以它为前缀）".format(
+            "、".join(repr(ch) for ch in bad))
+    if text != text.strip():
+        return "首尾有空白（导出文件名会带不可见空格）"
+    return None
 
 
 PRODUCT_ROLES = ("excel", "iec", "frequency", "turbulence", "production")
@@ -279,6 +303,13 @@ def export_case(
     导出；记录失败即抛错、目标文件一个都不写（fail-closed）。
     ``journal_root``：journal 的越界护栏根（缺省 = 本 case 的导出目录 out_dir）。
     """
+    # IEC 总结与 Excel 总表由同一轮生成（下面的 include_excel 分支）：只开 iec
+    # 不开 excel 会让产物集合静默少一件，或退化成「没有任何产物」的英文错误。
+    # 这是调用边界事实，独立于 CLI 的 products 解析，任何 API 调用方都受同一守卫。
+    if include_iec and not include_excel:
+        raise OfflineExportError(
+            "IEC 总结依赖 Excel 总表：include_iec 必须与 include_excel 同时启用"
+            "（或 products 同时包含 excel 与 iec）")
 
     journal = mup_file_journal.as_journal(file_journal)
 
@@ -752,15 +783,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("one of --wrp or --case is required")
 
     try:
-        products = None
+        roles = None
         if args.products is not None:
-            products = {part.strip().lower() for part in args.products.split(",")
-                        if part.strip()}
-            unknown = products - {"excel", "iec", "frequency", "turbulence", "production"}
-            if unknown:
-                parser.error("--products 不认识的产物: " + ", ".join(sorted(unknown)))
+            products = [part.strip().lower() for part in args.products.split(",")
+                        if part.strip()]
             if not products:
                 parser.error("--products 不能为空")
+            # 与工作簿路径共用同一判据（未知产物 / iec 依赖 excel）；不在 CLI
+            # 另维护一份规则，也不再让 iec 在缺 excel 时被静默丢弃。
+            try:
+                roles = output_roles_for_products(products, args.synthesis)
+            except OfflineExportError as exc:
+                parser.error("--products 非法：" + str(exc))
+            if args.skip_excel and ("synthesis" in roles or "iec" in roles):
+                parser.error("--skip-excel 与 --products 中的 excel/iec 冲突")
+        include_excel = (not args.skip_excel) and (roles is None or "synthesis" in roles)
         result = export_case(
             args.out_dir,
             case=args.case,
@@ -771,11 +808,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             sent_at=args.sent_at,
             labels=args.label,
             production_kind=args.production_kind,
-            include_excel=(not args.skip_excel) and (products is None or "excel" in products),
-            include_iec=(products is None or "iec" in products),
-            include_frequency=(products is None or "frequency" in products),
-            include_turbulence=(products is None or "turbulence" in products),
-            include_production=(products is None or "production" in products),
+            include_excel=include_excel,
+            include_iec=(roles is None or "iec" in roles) and include_excel,
+            include_frequency=roles is None or "frequency" in roles,
+            include_turbulence=roles is None or "turbulence" in roles,
+            include_production=roles is None or "production" in roles,
             overwrite=args.overwrite,
             vault=args.vault,
         )

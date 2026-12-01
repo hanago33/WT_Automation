@@ -1506,7 +1506,7 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 | `site` | str | | `case` 缺省时的令牌；再缺省走 `default_site` |
 | `synthesis` | int | ✔ | `{CaseGUID}_synthesis_{n}.wrp` 的 `n` |
 | `output-dir` | path | ✔ | 所选产物 + manifest 落盘目录（生成器自动行=<项目>/04-WT输出） |
-| `name` | str | | 输出文件名前缀；不允许路径分隔符/盘符。同目录多行必须唯一（manifest 用它命名） |
+| `name` | str | | 输出文件名前缀；不允许路径分隔符/盘符/Windows 非法字符（`* ? " < > |`）。同目录多行必须唯一（manifest 用它命名） |
 | `products` | str | | 逗号分隔的产物：`excel,iec,frequency,turbulence,production`；留空=旧语义五件套全导出。自动行按综合号显式写：综合1=`excel,iec,turbulence,frequency`，综合2/3=`excel,iec`。`iec` 依赖 `excel`（IEC 总结与总表同一轮生成） |
 | `context` | path | | ExportContext JSON；缺省尝试从 LocalDB 构建 |
 | `overwrite` | bool | | 输出已存在时是否覆盖（缺省拒） |
@@ -1531,6 +1531,18 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 
 行语义：只能指向 Vault 里**已有真实计算产物**的工程。数据层永不实跑综合，
 本链新建站点不会有 `.wrp`，给它们配导出行只会得到 failed 停链。
+
+**未勾选「发送综合计算」时（2026-12-02）**：自动导出行需要已算好的综合结果，而本链
+新建的综合没有 `.wrp`；保留它们会在写完全部库对象后导出失败，并且本轮没有派发作业
+会触发整链自动回滚（撤掉刚建好的库对象）。因此全链入口会删除自动生成的
+`export-result` 页并告警。只有上一轮 manifest 证明已派发过综合作业（续跑）时才保留，
+且导出前应确认 `WROutputs` 已到终态。要导出既有综合结果：勾选「发送综合计算」
+（已有结果的对象由宿主自动跳过、不重算），或改用分步导出。续跑沿用既有综合时，
+skip 回执里的对象 id/case 也会进入发送名单，不会被静默漏发。
+
+**旧产物提示（2026-12-02）**：把 `products` 收窄后（例如从五件套改成只导 Excel），
+上一次导出留在 `output-dir` 的同名旧产物不会被删除；导出步会在报告里点名这些文件是
+「上一次导出的、不是本次结果」，保留或清理由人工决定。
 
 **服务器结果（`server-result=true`，内网）**：结果字节在服务器库的 FTP vault 时，
 导出通道按 `case`（CaseGUID）+ `synthesis` 只读解析 `WRAAnalysis.Id`，再查

@@ -594,6 +594,7 @@ class TestSeedPlan(unittest.TestCase):
         self.assertEqual(result.exit_code(), 0)
         self.assertEqual(result.data["analysis_id"], SRC_A)
         self.assertEqual(result.data["synthesis_number"], 1)
+        self.assertEqual(result.data["name"], "综合1")
 
     def test_seed_dup_with_fail_policy_still_conflicts(self):
         result, _ = build(spec=seed_spec(name="综合1"),
