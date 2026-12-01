@@ -1970,6 +1970,23 @@ class TestExampleProjectWorkbook(unittest.TestCase):
         offenders = [text for text in warnings if "未知列" in text or "未知 sheet" in text]
         self.assertEqual(offenders, [])
 
+    def test_clone_rows_do_not_inherit_template_seed_defaults(self):
+        """2026-12-01 内网综合步根因：-m4/-m10 行从模板第 2 行继承了 seed=TRUE、
+        reference-climatology=M1、height=80，编排器按 seed 单选通道 → clone-from
+        被静默丢弃、实际跑种子通道。生成物里克隆行必须显式压空这些列。"""
+        tables, _warnings, _base_dirs = eb.parse_workbook(self.target)
+        seeds = [row for row in tables["synthesis"] if row.get("seed")]
+        clones = [row for row in tables["synthesis"] if row.get("clone-from")]
+        self.assertEqual(len(seeds), 2, seeds)
+        self.assertEqual(len(clones), 2, clones)
+        for row in seeds:
+            self.assertFalse(row.get("clone-from"), row)
+        for row in clones:
+            self.assertFalse(row.get("seed"), row)
+            for column in ("reference-climatology", "reference-element",
+                           "wind-turbine-type", "wt-type-version", "height"):
+                self.assertIn(row.get(column), (None, ""), (column, row))
+
     def test_dropped_sheets_absent(self):
         _tables, _warnings, _base_dirs = eb.parse_workbook(self.target)
         import openpyxl

@@ -1223,6 +1223,13 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 - **克隆行（seed 留空/false）不能填这 9 列**：`validate_tables` 在静态校验阶段即报错
   （synthesis 第 N 行填了只在 seed 行有效的列：…），不会拖到写者 `parse_args` 才出现。
   要用这些映射必须把该行 `seed` 置 true 并给 `reference-climatology`（2026-11-13 P2-2）。
+- **模板默认值继承（2026-12-01）**：`_write_workbook` 会把模板第 2 行（样例 seed 行）的
+  值合并进每一行。生成器现在对综合克隆行显式压空 `seed` / `height` /
+  `reference-climatology` / `reference-element` / `computation-id-from` /
+  `extreme-wind-reference` / `wind-turbine-type` 与上面 9 列，对 seed 行压空
+  `clone-from`。**此前生成的工作簿**的 -m4/-m10 行可能带着 `seed=TRUE`（clone-from
+  被编排器忽略、实际跑种子通道）；`validate_tables` 现在会在 validate 阶段以
+  「seed=true 与 clone-from 同时填写」报行号——清掉该行 seed（走克隆）或重新生成工作簿。
 
 `mapping-types`（绘图默认机型，2026-11-24）额外语义：
 
