@@ -163,7 +163,8 @@ class TestStepFetchWiring(unittest.TestCase):
         step, _ = _run_step(_row(), apply=False, fetch_runner=_fetch)
         self.assertEqual(calls, [True])
         self.assertEqual(step["status"], "ok", step.get("reason"))
-        self.assertIn("服务器结果可下载", step["calls"][0]["message"])
+        self.assertIn("服务器结果元数据可下载", step["calls"][0]["message"])
+        self.assertIn("未真正验证 FTP 通道", step["calls"][0]["message"])
         self.assertIn(WRP_NAME, step["calls"][0]["message"])
         self.assertEqual(step["calls"][0]["fetch"]["dryRun"], True)
 

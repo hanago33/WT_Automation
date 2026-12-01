@@ -41,12 +41,15 @@ DEFAULT_TEMPLATE = ROOT / "samples" / "e2e_fullchain_sample.xlsx"
 # CHAIN 链序（element→mapping→config）都不同；成员与顺序逐字保持不变（改动会改变
 # 既有工作簿的板块顺序），未擅自调整。
 GENERATED_SHEETS = ("project", "site", "terrain", "roughness", "weather", "turbine",
-                    "element", "config", "mapping", "cfd", "synthesis")
+                    "element", "config", "mapping", "cfd", "synthesis", "export-result")
 # 模板里有、但本入口不生成行的板块：整张 sheet 删掉。
 # 留一张「有表头零数据行」的空 sheet 等于声明了这一步却产不出东西（run_chain 会当
 # skipped 的空声明记一笔）；模板里的行又指向 E2E_SYNTHESIS 等本项目不存在的对象，
 # 留着只会让校验和写者一起拦下来。
-DROPPED_SHEETS = ("curtailment", "large-park", "export-result")
+DROPPED_SHEETS = ("curtailment", "large-park")
+# export-result 会按标准版式自动生成综合 1–3 的行；生成前也必须先把模板样例行删掉
+# （模板行指向 E2E_SYNTHESIS），非标准版式没有导出行时保持删除。
+_PURGED_SHEETS = DROPPED_SHEETS + ("export-result",)
 
 DEFAULT_AIR_DENSITY = 1.225
 # 写者 --source 只认库内粗糙度流（dbo.OgcStream 的 IdOgcData「rough:xxx」或 DisplayName），
@@ -2055,6 +2058,45 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 mapping_label, drawing_version)
         rows["synthesis"].append(mapping_seed)
 
+        # 导出结果步（2026-12-01 用户口径）：全链自动导出综合 1–3（三条 Nomapping），
+        # Mapping（第 4 条）不自动导出。产物口径：
+        #   · 综合1（m1）：Excel 总表 + IEC 总结 + 湍流强度 TXT + 风频矩阵 TXT；
+        #   · 综合2/3（m4/m10）：只 Excel 总表 + IEC 总结。
+        # products 列显式写出（用户可在工作簿里直接改）；name 用综合名，保证同一输出
+        # 目录下三个综合的交付物/manifest 不重名。
+        export_output_dir = _text(overrides.get("export_output_dir")) or os.path.join(
+            _text(summary.get("work_dir")) or _text(overrides.get("work_dir")) or "",
+            "04-WT输出")
+        products_by_number = {
+            1: "excel,iec,turbulence,frequency",
+            2: "excel,iec",
+            3: "excel,iec",
+        }
+        # 服务器库/FTP vault：.wrp 不在本机可遍历目录里，导出必须先走 fetch 通道
+        # （server-result=true）。Launcher 按 vault_root 是否 ftp:// 显式给出；
+        # 未给出时留空，保持「本地 vault 直接读」的旧语义。
+        server_result = overrides.get("export_server_result")
+        rows["export-result"] = [
+            {
+                "case": site_name,
+                "synthesis": number,
+                "output-dir": export_output_dir,
+                "name": names[number - 1],
+                "products": products_by_number[number],
+                "server-result": (bool(server_result)
+                                  if server_result is not None else None),
+                # 重跑全链时重新生成同名交付物；导出只读（无库写），覆盖的是上一次
+                # 由同一份综合计算结果导出的产物。
+                "overwrite": True,
+            }
+            for number in (1, 2, 3)
+        ]
+        warnings.append(
+            "导出结果步：已自动生成综合 1–3 的导出行（输出目录 {}；综合1 含 Excel 总表/"
+            "IEC 总结/湍流强度/风频矩阵，综合2–3 只含 Excel 总表/IEC 总结；Mapping 不"
+            "自动导出——其风速云图只能走 MUP GUI 的「导出 Google Earth」）。重跑会"
+            "覆盖同名交付物".format(export_output_dir))
+
     # P0（2026-11-28）：本入口不生成 curtailment / large-park 板块（见 DROPPED_SHEETS）。
     # 开关=1 时提前把“输入不完整”说清楚——预览层只提示、不阻断；写者与写后探针仍
     # fail-closed（限功率规则由 mup_turbine_import --curtailment-json 写，大风场场区/
@@ -2324,7 +2366,7 @@ def _write_workbook(template: Path, target: Path, rows: dict, warnings: list) ->
 
     book = openpyxl.load_workbook(str(template))
     try:
-        for name in DROPPED_SHEETS:
+        for name in _PURGED_SHEETS:
             if name in book.sheetnames:
                 del book[name]
         for sheet in GENERATED_SHEETS:
@@ -2398,6 +2440,8 @@ def build_workbook(work_dir: str, out_xlsx: Path, *, template: Optional[Path] = 
         列表顺序=挂载顺序，local 层在前/库内补充层在后；优先于下面的旧键）；
       · terrain_selections / roughness_selections —— 资料库扫描/选择结果（旧键兼容）；
       · mapping_step —— 绘图步长（缺省从模板 mapping 行读）；角点跨度按它取整；
+      · export_output_dir / export_server_result —— 自动生成的导出结果行：
+        输出目录（缺省 <项目>/04-WT输出）与是否走服务器结果下载通道；
       · 其余键与 `build_rows` 的文档一致（CFD 细节 / 综合标准版式 / 极风），
         空值表示「不覆盖」，由生成器与写者按各自默认口径兜底。
     """

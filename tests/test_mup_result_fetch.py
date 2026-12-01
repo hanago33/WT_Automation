@@ -188,6 +188,70 @@ class FetchTestCase(unittest.TestCase):
         self.assertEqual(receipt["files"][0]["status"], "failed")
         self.assertIn("大小不一致", receipt["files"][0]["error"])
 
+    def _fake_ftp_vault(self, payload=WRP_BYTES):
+        outer = self
+
+        class FakeVault(object):
+            def __init__(self, target, password="", **kwargs):
+                self.target = target
+                self.password = password
+                outer.seen_password = password
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def download(self, rel, dest):
+                outer.seen_rel = rel
+                Path(dest).write_bytes(payload)
+
+        return FakeVault
+
+    def test_transport_ftp_downloads_without_host(self):
+        """B1 兜底：宿主 Resolve 报 550 时，纯 Python FTP 直连仍按 Size/Hash 复核。"""
+        import mup_ftp_vault as mfv
+        fake = self._fake_ftp_vault()
+        with mock.patch.object(mfv, "FtpVault", fake):
+            receipt, _ = self.run_fetch(
+                [_result_row()], {}, transport="ftp",
+                env_extra={"MUP_FTP_PW": "pw-secret"})
+        self.assertEqual(receipt["exitCode"], 0, receipt["warnings"])
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["files"][0]["status"], "ok")
+        self.assertEqual(receipt["files"][0]["hashStatus"], "match")
+        self.assertEqual(Path(receipt["files"][0]["localPath"]).name, WRP_NAME)
+        self.assertEqual(self.seen_rel, "SYNTHESIS_FILES\\" + WRP_NAME)
+        self.assertEqual(self.seen_password, "pw-secret")
+        checks = {c["name"]: c for c in receipt["checks"]}
+        self.assertTrue(checks["host_start"]["detail"].startswith("transport=ftp"))
+        self.assertTrue(checks["ftp_fallback"]["ok"])
+        self.assertNotIn("pw-secret", json.dumps(receipt, ensure_ascii=False))
+        self.assertTrue(receipt["redacted"])
+
+    def test_transport_auto_falls_back_when_host_fails(self):
+        """宿主失败（B1 550）后自动改走 FTP 直连，并保留提示。"""
+        import mup_ftp_vault as mfv
+        fake = self._fake_ftp_vault()
+        with mock.patch.object(mfv, "FtpVault", fake):
+            receipt, _ = self.run_fetch(
+                [_result_row()], {FILE_ID: {"error": "550 file unavailable"}},
+                env_extra={"MUP_FTP_PW": "pw-secret", "FAKE_EXIT": "1"})
+        self.assertEqual(receipt["exitCode"], 0, receipt["warnings"])
+        self.assertEqual(receipt["files"][0]["status"], "ok")
+        checks = {c["name"]: c for c in receipt["checks"]}
+        self.assertTrue(checks["ftp_fallback"]["ok"])
+        self.assertTrue(any("FTP 直连" in w for w in receipt["warnings"]))
+
+    def test_transport_auto_keeps_host_failure_when_fallback_unavailable(self):
+        """没有 FTP 口令时不假装成功：宿主失败如实返回。"""
+        receipt, _ = self.run_fetch(
+            [_result_row()], {}, env_extra={"FAKE_EXIT": "1"})
+        self.assertNotEqual(receipt["exitCode"], 0)
+        self.assertEqual(receipt["reason"], "fetch_failed")
+        self.assertTrue(any("FTP 口令为空" in w for w in receipt["warnings"]))
+
     def test_hash_mismatch_fails_closed_then_can_be_downgraded(self):
         rows = [_result_row(hash_hex=_md5(b"other bytes"))]
         spec = {FILE_ID: {"name": WRP_NAME, "content": WRP_BYTES.decode("utf-8")}}

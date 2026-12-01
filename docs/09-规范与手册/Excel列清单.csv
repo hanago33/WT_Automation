@@ -265,7 +265,7 @@ large-park,10,polygon-geojson,path,,,场区多边形 GeoJSON（站点平面投�
 export-result,1,case,str,,,CaseGUID 或站点名（Vault 身份链解析令牌，优先于 site 列）；解析不到 → 该步 failed，不给唯一 Case 兜底
 export-result,2,site,str,,,case 列缺省时的解析令牌；再缺省走 default_site。这是 Vault/生产 LocalDB 侧的身份链，不按 --db 副本库的 Sites 探
 export-result,3,synthesis,int,Y,,综合号（{CaseGUID}_synthesis_{n}.wrp 的 n）
-export-result,4,output-dir,path,Y,,五件套+manifest 落盘目录（相对路径固定按 Excel 所在目录还原，不随目录是否存在漂移）
+export-result,4,output-dir,path,Y,,所选产物+manifest 落盘目录（相对路径固定按 Excel 所在目录还原，不随目录是否存在漂移）
 export-result,5,name,str,,,输出文件名前缀；缺省=解析令牌（与 GUI「输出名确认」同语义）；不允许路径分隔符/盘符（防写出 output-dir）
 export-result,6,context,path,,,ExportContext JSON（工作簿元数据）；缺省走 LocalDB build_context 降级尝试（只读生产库，失败不阻断）
 export-result,7,overwrite,bool,,,输出已存在时是否覆盖（缺省拒，fail-closed）
@@ -273,4 +273,5 @@ export-result,8,production-kind,enum,,with_curtailment|with_wake|with_wake_and_c
 export-result,9,sent-at,str,,,综合发送时间（ISO-8601 或 epoch 秒）；给了才评估 freshness 门，留空=不评估（manifest 记 freshness gate not evaluated）
 export-result,10,wait-synthesis-timeout-min,float,,,apply 时在导出前等待该 Case 下 synthesis 号对应的综合算完，最长 N 分钟（留空=不等）；判据=WROutputs.ExecutionStatus=2 且 ErrorCode 为空；超时/失败/取消均停链
 export-result,11,wait-synthesis-poll-seconds,int,,,等待综合的轮询间隔秒（默认 30，最小 1；只读 SELECT）
-export-result,12,server-result,bool,,,true=综合结果字节只在服务器库的 FTP vault 里：导出前先用 mup_result_fetch 的宿主 fetch 模式下载该综合的 .wrp 到 <output-dir>/_server_fetch（只读；不发写库 SQL），再按 wrp_path 解析五件套；缺省 false=读本地 vault。vault 地址/凭据走连接配置环境变量，不写进工作簿
+export-result,12,server-result,bool,,,true=综合结果字节只在服务器库的 FTP vault 里：导出前先用 mup_result_fetch 的宿主 fetch 模式下载该综合的 .wrp 到 <output-dir>/_server_fetch（只读；不发写库 SQL），再按 wrp_path 解析所选产物；缺省 false=读本地 vault。vault 地址/凭据走连接配置环境变量，不写进工作簿
+export-result,13,products,str,,,"逗号分隔的产物角色：excel,iec,turbulence,frequency,production（留空=五件套全导出；自动行按综合号显式写）"

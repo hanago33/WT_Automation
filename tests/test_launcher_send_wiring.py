@@ -188,6 +188,13 @@ class TestSendCheckboxes(unittest.TestCase):
     def test_checkboxes_default_on(self):
         self.assertTrue(self.app.wizard_send_cfd_var.get())
         self.assertTrue(self.app.wizard_send_synthesis_var.get())
+        self.assertFalse(self.app.wizard_skip_mapping_wait_var.get())
+
+    def test_skip_mapping_wait_checkbox_is_independent(self):
+        self.app.wizard_skip_mapping_wait_var.set(True)
+        self.assertTrue(self.app.wizard_send_synthesis_var.get(),
+                        "跳过等待 Mapping 不应关掉综合发送")
+        self.assertTrue(self.app.wizard_skip_mapping_wait_var.get())
 
     def test_send_params_are_copied_when_building_chain_params(self):
         # params 由 _wizard_launch_chain 组装；这里只验证控件值就是来源（改了就变）。

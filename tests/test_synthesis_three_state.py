@@ -253,20 +253,23 @@ class TestThreeStateCloneInheritance(unittest.TestCase):
         self.assertEqual(cc_vals["UseTurbulence"], "1")
         self.assertTrue(plan_t.spec.use_turbulence)
 
-    def test_clone_explicit_true_without_ti_fails_closed(self):
-        """克隆显式 --use-turbulence 1 但源气象高度无 TI/TISD -> fail-closed，未写库。"""
+    def test_clone_explicit_true_without_ti_degrades_to_zero(self):
+        """克隆显式 --use-turbulence 1 但源气象高度无 TI/TISD -> 降级 0 + 提示。"""
         exp = _build_clone_expectations(
             cc_row=[SRC_CC, "5", "0", "80.0", "0.1", "CLIM-1", "EL-1"],
             ti_rows=[["0"]])
         with ReadChannels(exp):
             result = si.build_plan(
                 si.SynthesisSpec(site="DEMO", clone_from="综合1", use_turbulence=True), DB_OK)
-        self.assertFalse(result.ok)
-        self.assertEqual(result.code, mw.ImportCode.INPUT)
-        self.assertIn("没有导入湍流强度 TI/TISD", result.message)
-        self.assertIn("80.0", result.message)
-        self.assertIn("问答第10期", result.message)
-        self.assertIn("fail-closed", result.message)
+        self.assertTrue(result.ok, result.message)
+        plan = result.data["plan_obj"]
+        cc_vals = _get_insert_values(plan.sql, "WRAAnalysisClimatologyConfiguration")
+        self.assertEqual(cc_vals["UseTurbulence"], "0")
+        msg = " ".join(w["message"] for w in result.data["warnings"])
+        self.assertIn("已忽略 --use-turbulence 1", msg)
+        self.assertIn("没有导入湍流强度 TI/TISD", msg)
+        self.assertIn("80.0", msg)
+        self.assertNotIn("fail-closed", msg)
 
     def test_clone_pure_inheritance_does_not_query_ti(self):
         """未传 --use-turbulence（纯继承源值）不查 TI 表——源状态权威，不重新解释。"""

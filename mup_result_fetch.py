@@ -305,6 +305,9 @@ def _build_parser():
                    help="允许覆盖已存在的下载文件/解析产物")
     p.add_argument("--no-verify-hash", action="store_true",
                    help="库 Hash 与下载内容不一致时只记 warning（默认 fail-closed）")
+    p.add_argument("--transport", choices=("auto", "host", "ftp"), default="auto",
+                   help="下载通道：auto=先宿主、失败后 FTP 直连（默认）；host=只用宿主；"
+                        "ftp=只用 Python FTP（内网宿主 Resolve 报 550 时用）")
     p.add_argument("--no-excel", action="store_true",
                    help="解析时不生成两份 xlsx")
     p.add_argument("--host-exe", default=None,
@@ -327,7 +330,8 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
                   overwrite=False, verify_hash=True, include_excel=True,
                   query=None, host_cmd=None, host_exe=None, env_extra=None,
                   vault_uri=None, timeout_sec=600.0, mup_dir=None,
-                  settings=None, log_path=None, events_path=None):
+                  settings=None, log_path=None, events_path=None,
+                  transport="auto"):
     """下载（可选解析）一个综合的结果文件；返回脱敏 receipt dict。
 
     ``host_cmd`` 只供测试注入假宿主；生产必须用 ``host_exe``（argv 只有 exe 本身，
@@ -423,16 +427,25 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
             "先确认产物完整性或改选 FileId")
         return msh.redact_value(receipt, secrets)
 
+    transport = str(transport or "auto").strip().lower()
+    if transport not in ("auto", "host", "ftp"):
+        raise ValueError("transport 只能是 auto/host/ftp")
+    host_needed = transport != "ftp"
+
     # ---- 3. 宿主/连接配置预检 ----
     host_exe = str(host_exe) if host_exe else msh.default_host_exe()
     receipt["host"]["exe"] = str(host_cmd[0] if host_cmd else host_exe)
     cmd = list(host_cmd) if host_cmd else [host_exe]
-    host_ready = True if host_cmd else Path(host_exe).is_file()
+    host_ready = True if (host_cmd or not host_needed) else Path(host_exe).is_file()
     receipt["checks"].append(_chk(
         "host_available", host_ready,
-        "" if host_ready else
-        "宿主可执行不存在: {}（先运行 tools/mup_host/build_host.bat，"
-        "或用 --host-exe 指定）".format(host_exe)))
+        "transport=ftp，跳过宿主" if not host_needed else
+        ("" if host_ready else
+         "宿主可执行不存在: {}（先运行 tools/mup_host/build_host.bat，"
+         "或用 --host-exe 指定）".format(host_exe))))
+    if transport == "auto" and not host_ready:
+        warnings.append("宿主可执行不存在，本次改走 Python FTP 直连下载")
+        host_needed = False
 
     try:
         db_conn, conn_secrets = msh.resolve_db_conn(db, base_env)
@@ -447,7 +460,7 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
         "vault_configured", bool(resolved_vault),
         msh.redact_text(resolved_vault, secrets) if resolved_vault
         else "MUP_SEND_VAULT_URI / MUP_VAULT_URI 未设置"))
-    if not (host_ready and db_conn and resolved_vault):
+    if not resolved_vault or (host_needed and not (host_ready and db_conn)):
         return msh.redact_value(receipt, secrets)
 
     try:
@@ -563,19 +576,21 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
                 "MUP_SEND_CONN", "MUP_SQL_USER", "MUP_SQL_PASSWORD_FILE",
                 "SQLCMDPASSWORD", "MUP_FTP_PW", "MUP_FTP_PW_FILE", "MUP_FTP_USER"):
         base_env.pop(key, None)
-    host_env = msh.build_host_env(
-        base_env, kind="fetch", db_conn=db_conn, case_id="", subject_id="",
-        login="", mode=msh.MODE_APPLY, vault_uri=resolved_vault,
-        hpc_url="", hpc_login="", hpc_password="", timeout_min=1.0,
-        poll_seconds=1.0, events_path=events_path, log_path=log_path,
-        mup_dir=resolved_mup_dir, settings=resolved_settings,
-        ftp_password=ftp_password, ftp_user=vault_username)
-    host_env["MUP_SEND_FETCH_FILES"] = ";".join(item.file_id for item in selected)
-    host_env["MUP_SEND_FETCH_OUT"] = str(out.resolve())
-    if overwrite:
-        host_env["MUP_SEND_FETCH_OVERWRITE"] = "1"
-    else:
-        host_env.pop("MUP_SEND_FETCH_OVERWRITE", None)
+    host_env = None
+    if host_needed:
+        host_env = msh.build_host_env(
+            base_env, kind="fetch", db_conn=db_conn, case_id="", subject_id="",
+            login="", mode=msh.MODE_APPLY, vault_uri=resolved_vault,
+            hpc_url="", hpc_login="", hpc_password="", timeout_min=1.0,
+            poll_seconds=1.0, events_path=events_path, log_path=log_path,
+            mup_dir=resolved_mup_dir, settings=resolved_settings,
+            ftp_password=ftp_password, ftp_user=vault_username)
+        host_env["MUP_SEND_FETCH_FILES"] = ";".join(item.file_id for item in selected)
+        host_env["MUP_SEND_FETCH_OUT"] = str(out.resolve())
+        if overwrite:
+            host_env["MUP_SEND_FETCH_OVERWRITE"] = "1"
+        else:
+            host_env.pop("MUP_SEND_FETCH_OVERWRITE", None)
 
     # ---- 4. 拉起宿主（只读 fetch 模式） ----
     receipt["host"].update(logPath=log_path, eventsPath=events_path,
@@ -583,14 +598,18 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
     started = time.monotonic()
     # fetch 没有宿主内部的轮询超时，调用方的 --timeout-sec 就是真实进程预算。
     budget = max(0.1, float(timeout_sec))
-    try:
-        exit_code, timed_out = msh._spawn_host(cmd, host_env, log_path, budget)
-    except OSError as exc:
-        receipt["host"].update(endedAt=_utcnow_iso(),
-                               elapsedSec=round(time.monotonic() - started, 1))
-        receipt["checks"].append(_chk("host_start", False, str(exc)))
-        warnings.append("宿主启动失败: {}".format(exc))
-        return msh.redact_value(receipt, secrets)
+    if host_needed:
+        try:
+            exit_code, timed_out = msh._spawn_host(cmd, host_env, log_path, budget)
+        except OSError as exc:
+            receipt["host"].update(endedAt=_utcnow_iso(),
+                                   elapsedSec=round(time.monotonic() - started, 1))
+            receipt["checks"].append(_chk("host_start", False, str(exc)))
+            warnings.append("宿主启动失败: {}".format(exc))
+            return msh.redact_value(receipt, secrets)
+    else:
+        exit_code, timed_out = 0, False
+        receipt["checks"].append(_chk("host_start", True, "transport=ftp，未拉起宿主"))
     receipt["host"].update(endedAt=_utcnow_iso(),
                            elapsedSec=round(time.monotonic() - started, 1))
 
@@ -604,6 +623,64 @@ def fetch_results(wra, *, db, out_dir, file_ids=None, wrp_only=False,
                 fetch_events[fid.lower()] = event
     result_event = msh.extract_result(events)
     receipt["host"]["resultEvent"] = result_event
+
+    # ---- 4b. FTP 直连兜底（B1：宿主 Resolve 对真实存在的 .wrp 报 550） ----
+    def _host_fetch_ok(item):
+        event = fetch_events.get(item.file_id.lower())
+        return bool(event) and not event.get("error")
+
+    missing_events = not all(_host_fetch_ok(item) for item in selected)
+    need_fallback = (transport == "ftp"
+                     or (transport == "auto" and (exit_code != 0 or missing_events)))
+    if need_fallback:
+        if vault_scheme == "file":
+            warnings.append("vault 是本地 file://，不支持 FTP 直连兜底")
+        elif not ftp_password:
+            warnings.append("FTP 口令为空，无法走 FTP 直连兜底")
+        else:
+            import mup_ftp_vault as mfv
+            fallback_ok = True
+            try:
+                target = mfv.parse_vault_uri(resolved_vault)
+                with mfv.FtpVault(target, ftp_password) as vault:
+                    for item in selected:
+                        if _host_fetch_ok(item):
+                            continue
+                        rel = item.remote_path
+                        name = Path(str(rel).replace("\\", "/")).name or item.file_id
+                        dest = out / name
+                        try:
+                            if dest.is_file() and not overwrite:
+                                same = (item.size < 0
+                                        or dest.stat().st_size == item.size)
+                                if not same:
+                                    raise mfv.FtpVaultMismatch(
+                                        "本地已存在同名文件且大小与库不一致: {}".format(dest))
+                            else:
+                                vault.download(rel, dest)
+                        except (mfv.FtpVaultError, OSError) as exc:
+                            fallback_ok = False
+                            warnings.append(
+                                "{} 的 FTP 直连下载失败: {}".format(item.file_id, exc))
+                            continue
+                        fetch_events[item.file_id.lower()] = {
+                            "event": "fetch", "id": item.file_id,
+                            "path": str(dest), "transport": "ftp"}
+            except Exception as exc:  # noqa: BLE001
+                fallback_ok = False
+                warnings.append("FTP 直连下载不可用: {}".format(
+                    msh.redact_text(str(exc), secrets)))
+            receipt["checks"].append(_chk(
+                "ftp_fallback", fallback_ok,
+                "{} 个文件改走 FTP 直连".format(
+                    sum(1 for e in fetch_events.values()
+                        if e.get("transport") == "ftp"))))
+            if fallback_ok:
+                if exit_code != 0 or missing_events:
+                    warnings.append(
+                        "宿主 fetch 未完整成功，已改用 Python FTP 直连下载"
+                        "（文件仍按库 Size/Hash 复核）")
+                exit_code, timed_out = 0, False
 
     if timed_out:
         receipt["checks"].append(_chk("host_exit", False, "timeout"))
@@ -907,7 +984,7 @@ def main(argv=None):
         verify_hash=not args.no_verify_hash, include_excel=not args.no_excel,
         host_exe=args.host_exe, timeout_sec=args.timeout_sec,
         mup_dir=args.mup_dir, settings=args.settings, log_path=args.log,
-        events_path=args.events)
+        events_path=args.events, transport=args.transport)
     _print_report(receipt, bool(args.json))
     if args.receipt:
         try:

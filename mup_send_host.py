@@ -103,6 +103,7 @@ __all__ = [
     "wra_preflight",
     "run_send",
     "run_send_batch",
+    "spawn_detached",
     "main",
 ]
 
@@ -1697,6 +1698,66 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
     if not receipt["ok"] and not cancelled:
         _attach_host_errors(receipt)
     return redact_value(receipt, secrets)
+
+
+def spawn_detached(kind, *, db, case, subject, login, log_path, receipt_path,
+                   timeout_min=DEFAULT_TIMEOUT_MIN, poll_seconds=DEFAULT_POLL_SECONDS,
+                   insecure_tls=False, host_exe=None, env_extra=None,
+                   python_executable=None, cwd=None):
+    """异步发送单个对象：拉起独立 ``mup_send_host.py`` 进程后立即返回（不等终态）。
+
+    用途（2026-12-01「跳过等待综合4 Mapping」）：综合发送宿主必须一直存活到集群
+    终态，结果才会被写回库；若链要跳过等待 Mapping，就不能在链进程内等它——由本
+    函数把同一套**单对象发送命令**交给独立进程，链继续跑导出。
+
+    口令仍只经继承的环境变量传递（``env_extra`` 可补充，绝不进 argv/日志）；
+    argv 只有库名、Case/对象身份、登录名与路径。返回 ``{"pid","log","receipt",
+    "stdout","started_at"}``；拉起失败抛 ``OSError``，由调用方停链/降级。
+    """
+    if kind not in (KIND_CFD, KIND_WRA):
+        raise ValueError("kind 必须是 {} / {}".format(KIND_CFD, KIND_WRA))
+    subject = str(subject or "").strip()
+    if not subject:
+        raise ValueError("subject 不能为空")
+    log_path = str(log_path)
+    receipt_path = str(receipt_path)
+    Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(receipt_path).parent.mkdir(parents=True, exist_ok=True)
+    stdout_path = receipt_path + ".stdout.log"
+    script = str(Path(__file__).resolve())
+    cmd = [
+        str(python_executable or sys.executable), script, kind,
+        "--db", str(db), "--case", str(case), "--subject", subject,
+        "--login", str(login), "--apply",
+        "--timeout-min", "{:g}".format(float(timeout_min)),
+        "--poll-seconds", "{:g}".format(float(poll_seconds)),
+        "--log", log_path, "--receipt", receipt_path, "--json",
+    ]
+    if insecure_tls:
+        cmd.append("--insecure-tls")
+    if host_exe:
+        cmd += ["--host-exe", str(host_exe)]
+    env = dict(os.environ)
+    env.update(env_extra or {})
+    # DETACHED_PROCESS：父进程（链）退出后子进程继续跑；stdout/stderr 重定向到文件，
+    # 不继承控制台管道。Windows 之外的平台忽略这些 flag（测试/开发用）。
+    flags = 0
+    if os.name == "nt":
+        flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                 | getattr(subprocess, "DETACHED_PROCESS", 0))
+    started_at = _utcnow_iso()
+    with open(stdout_path, "ab") as out_handle:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=out_handle,
+            stderr=subprocess.STDOUT, close_fds=True, env=env, cwd=cwd,
+            creationflags=flags)
+    return {
+        "pid": int(proc.pid),
+        "log": log_path,
+        "receipt": receipt_path,
+        "stdout": stdout_path,
+        "started_at": started_at,
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -476,6 +476,38 @@ def test_self_check_fails_when_weibull_blocks_are_missing(tmp_path: Path):
     assert all(not check.passed for check in checks)
 
 
+def test_self_check_weibull_tolerance_is_4pct_and_reason_names_criterion():
+    """B2 回归：真实数据 2–3% 不再被拦；超差时 reason 带 criterion 与实测值。"""
+    ok = m.SelfCheck(
+        label="W1", directions=16, speeds=59,
+        row_sum_min=999.9996, row_sum_max=1000.0004,
+        all_direction_sum=1.0005, weibull_mean_rel_err=0.0296,
+        missing_blocks=0, weibull_checked=True)
+    assert ok.passed
+    assert m.WEIBULL_MEAN_REL_ERR_TOL == 0.04
+
+    bad = m.SelfCheck(
+        label="W2", directions=16, speeds=59,
+        row_sum_min=999.9996, row_sum_max=1000.0004,
+        all_direction_sum=1.0005, weibull_mean_rel_err=0.045,
+        missing_blocks=0, weibull_checked=True)
+    assert not bad.passed
+    reasons = bad.failure_reasons()
+    assert len(reasons) == 1
+    assert "weibull_mean_rel_err=4.5000%" in reasons[0]
+    assert "要求 ≤4.00%" in reasons[0]
+    assert bad.to_dict()["failure_reasons"] == reasons
+    assert bad.to_dict()["weibull_tol"] == 0.04
+
+    strict = m.SelfCheck(
+        label="W3", directions=16, speeds=59,
+        row_sum_min=1000.0, row_sum_max=1000.0,
+        all_direction_sum=1.0, weibull_mean_rel_err=0.0296,
+        missing_blocks=0, weibull_checked=True, weibull_tol=0.02)
+    assert not strict.passed
+    assert "要求 ≤2.00%" in strict.failure_reasons()[0]
+
+
 @requires_real
 def test_cli_rejects_negative_tolerance(capsys):
     with pytest.raises(SystemExit) as excinfo:

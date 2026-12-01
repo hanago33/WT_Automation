@@ -51,6 +51,8 @@ __all__ = [
     "OfflineExportError",
     "OfflineExportResult",
     "build_output_names",
+    "output_roles_for_products",
+    "default_products_for_synthesis",
     "is_case_guid",
     "resolve_case_prefix",
     "list_vault_cases",
@@ -87,6 +89,54 @@ def build_output_names(name: str, synthesis: int) -> dict[str, str]:
         "iec": f"{name}_S{synthesis}_IEC.xlsx",
         "manifest": f"{name}{MANIFEST_SUFFIX}",
     }
+
+
+PRODUCT_ROLES = ("excel", "iec", "frequency", "turbulence", "production")
+_PRODUCT_TO_OUTPUT = {
+    "excel": "synthesis", "iec": "iec", "frequency": "frequency",
+    "turbulence": "turbulence", "production": "production",
+}
+
+
+def default_products_for_synthesis(synthesis: int | str) -> list[str]:
+    """综合号 → 默认导出产物（用户 2026-12-01 口径）。
+
+    综合1（m1，无绘图）: Excel总表 + IEC总结 + 湍流强度矩阵 + 风频矩阵；
+    综合2/3（m4/m10）: 只要 Excel总表 + IEC总结；综合4 Mapping 不默认导出。
+    """
+    try:
+        number = int(synthesis)
+    except (TypeError, ValueError):
+        number = 0
+    if number == 1:
+        return ["excel", "iec", "turbulence", "frequency"]
+    return ["excel", "iec"]
+
+
+def output_roles_for_products(products: Sequence[str] | None,
+                              synthesis: int | str | None = None) -> list[str]:
+    """产物角色 → build_output_names 的输出 role 列表（manifest 永远最后）。"""
+    chosen = list(products) if products else default_products_for_synthesis(synthesis or 0)
+    keys = []
+    for product in chosen:
+        key = str(product).strip().lower()
+        if key not in _PRODUCT_TO_OUTPUT:
+            raise OfflineExportError(
+                "未知导出产物 {!r}；允许 {}".format(product, ", ".join(PRODUCT_ROLES)))
+        keys.append(key)
+    # IEC 总结由 Excel 总表同一轮生成（export_case 里 include_iec 嵌在 include_excel
+    # 分支下）：只勾 iec 不勾 excel 会让产物集合静默少一件，按调用错误拒绝。
+    if "iec" in keys and "excel" not in keys:
+        raise OfflineExportError(
+            "IEC 总结依赖 Excel 总表：products 必须同时包含 excel")
+    seen = []
+    for key in keys:
+        role = _PRODUCT_TO_OUTPUT[key]
+        if role not in seen:
+            seen.append(role)
+    if not seen:
+        raise OfflineExportError("no output products selected")
+    return seen
 
 
 # --------------------------------------------------------------------------
@@ -213,6 +263,10 @@ def export_case(
     labels: Sequence[str] | None = None,
     production_kind: str = PRODUCTION_KIND,
     include_excel: bool = True,
+    include_iec: bool = True,
+    include_frequency: bool = True,
+    include_turbulence: bool = True,
+    include_production: bool = True,
     overwrite: bool = False,
     vault: str | Path | None = None,
     file_journal: Any = None,
@@ -244,11 +298,28 @@ def export_case(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     names = build_output_names(name, synthesis)
-    targets = {key: out / value for key, value in names.items() if key != "manifest"}
+    # 2026-12-01：按综合角色裁剪产物（用户口径：综合1 = Excel总表 + IEC + 湍流 +
+    # 风频；综合2/3 = Excel总表 + IEC）。默认全开，保持既有五件套调用方不变。
+    wanted = set()
+    if include_frequency:
+        wanted.add("frequency")
+    if include_turbulence:
+        wanted.add("turbulence")
+    if include_production:
+        wanted.add("production")
+    if include_excel:
+        wanted.add("synthesis")
+        if include_iec:
+            wanted.add("iec")
+    if not wanted:
+        raise OfflineExportError("no output products selected")
+    targets = {key: out / names[key] for key in wanted}
     if not overwrite:
         # P3-8（2026-11-08 复审）：冲突集必须含 manifest 本身——此前只查五件套，而
         # manifest 最后写、无任何闸门，仅有旧 manifest 的输出目录会被新导出静默覆盖。
-        existing = [str(out / value) for value in names.values() if (out / value).exists()]
+        existing = [str(out / names[key])
+                    for key in [*sorted(wanted), "manifest"]
+                    if (out / names[key]).exists()]
         if existing:
             raise OfflineExportError(
                 "refusing to overwrite existing outputs (pass overwrite=True): "
@@ -317,37 +388,36 @@ def export_case(
         preexisting = set()
 
     try:
-        frequency = wrp.render_gui_text(render_labels)
-        written["frequency"] = _write_text("frequency", frequency)
+        if "frequency" in wanted:
+            frequency = wrp.render_gui_text(render_labels)
+            written["frequency"] = _write_text("frequency", frequency)
 
-        turbulence = wrp.render_turbulence_gui_text(render_labels)
-        written["turbulence"] = _write_text("turbulence", turbulence)
+        if "turbulence" in wanted:
+            turbulence = wrp.render_turbulence_gui_text(render_labels)
+            written["turbulence"] = _write_text("turbulence", turbulence)
 
-        production = wrp.render_production_gui_text(render_labels, kind=production_kind)
-        written["production"] = _write_text("production", production)
+        if "production" in wanted:
+            production = wrp.render_production_gui_text(render_labels, kind=production_kind)
+            written["production"] = _write_text("production", production)
 
         context_missing: list[str] = []
         if include_excel:
             ctx = _resolve_context(context, synthesis=synthesis, name=name, source=source)
             context_missing = list(getattr(ctx, "missing", []) or [])
-            if journal is None:
-                paths = excel.export_case(wrp, ctx, out, f"{name}_S{synthesis}")
-                written["synthesis"] = paths["synthesis"]
-                written["iec"] = paths["iec"]
-            else:
-                # 两份 xlsx 由 openpyxl 直接落盘、无法预知字节：先落到同目录暂存夹，
-                # 算完 digest 并记录后才 os.replace 到目标——保持「先 record 后写」，
-                # 同时 overwrite=True 时 record_replace 备份的是真正的旧字节。
-                with tempfile.TemporaryDirectory(prefix=".mup_offline_stage_",
-                                                 dir=str(out)) as stage:
-                    paths = excel.export_case(wrp, ctx, stage, f"{name}_S{synthesis}")
-                    for role in ("synthesis", "iec"):
-                        staged = Path(paths[role])
-                        payload = staged.read_bytes()
-                        target = out / staged.name
-                        _record(target, payload)
-                        os.replace(staged, target)
-                        written[role] = target
+            # 先落到同目录暂存夹再按需搬回：既支持只留 Excel 总表（不留 IEC），
+            # 也让 journal 能「先记录 digest 再落盘」。
+            with tempfile.TemporaryDirectory(prefix=".mup_offline_stage_",
+                                             dir=str(out)) as stage:
+                paths = excel.export_case(wrp, ctx, stage, f"{name}_S{synthesis}")
+                for role in ("synthesis", "iec"):
+                    if role not in wanted:
+                        continue
+                    staged = Path(paths[role])
+                    target = out / staged.name
+                    if journal is not None:
+                        _record(target, staged.read_bytes())
+                    os.replace(staged, target)
+                    written[role] = target
 
         manifest = {
             "generator": "mup_offline_export",
@@ -357,6 +427,14 @@ def export_case(
             "synthesis": synthesis,
             "name": name,
             "production_kind": production_kind,
+            "products": sorted(wanted),
+            "product_flags": {
+                "excel": bool(include_excel),
+                "iec": bool(include_iec),
+                "frequency": bool(include_frequency),
+                "turbulence": bool(include_turbulence),
+                "production": bool(include_production),
+            },
             "source": {
                 "path": str(source),
                 "size": source.stat().st_size,
@@ -634,6 +712,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="production matrix data origin",
     )
     parser.add_argument("--skip-excel", action="store_true", help="only write the three .txt files")
+    parser.add_argument(
+        "--products", default=None,
+        help="comma-separated product roles to write: excel,iec,frequency,turbulence,"
+             "production (default: all five)")
     parser.add_argument("--overwrite", action="store_true", help="allow replacing existing outputs")
     parser.add_argument(
         "--list-cases",
@@ -670,6 +752,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("one of --wrp or --case is required")
 
     try:
+        products = None
+        if args.products is not None:
+            products = {part.strip().lower() for part in args.products.split(",")
+                        if part.strip()}
+            unknown = products - {"excel", "iec", "frequency", "turbulence", "production"}
+            if unknown:
+                parser.error("--products 不认识的产物: " + ", ".join(sorted(unknown)))
+            if not products:
+                parser.error("--products 不能为空")
         result = export_case(
             args.out_dir,
             case=args.case,
@@ -680,7 +771,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             sent_at=args.sent_at,
             labels=args.label,
             production_kind=args.production_kind,
-            include_excel=not args.skip_excel,
+            include_excel=(not args.skip_excel) and (products is None or "excel" in products),
+            include_iec=(products is None or "iec" in products),
+            include_frequency=(products is None or "frequency" in products),
+            include_turbulence=(products is None or "turbulence" in products),
+            include_production=(products is None or "production" in products),
             overwrite=args.overwrite,
             vault=args.vault,
         )

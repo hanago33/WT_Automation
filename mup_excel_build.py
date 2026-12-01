@@ -89,12 +89,12 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
                 副本 `--vault-root` 不进来（weather/terrain-tif 的 argv 逐字不受影响）。
   export_result → 专用分支（2026-11-08 数据层接入，CHAIN 第 10 步）：不走 _run_interface
                 ——没有接口脚本，执行通道是 mup_offline_export.export_case 从 Vault 的
-                {CaseGUID}_synthesis_{n}.wrp 离线产五件套+manifest（只读 Vault/LocalDB，
+                {CaseGUID}_synthesis_{n}.wrp 离线产所选产物+manifest（只读 Vault/LocalDB，
                 无库写 ⇒ 无 rollback.sql，回滚=删输出文件）。sheet 有行才跑：每行先
                 resolve_case_prefix（Vault 身份链，生产库只 SELECT）解析 Case，解析不到/
                 discover_wrp 落空/输出已存在且未允许覆盖 → 该步 failed 停链（行=声明意图，
                 不静默）；dry-run 只判可导出性不落盘。写后探针 export_result_outputs
-                （mup_section_readiness 文件面探针）核五件套+manifest 存在且 sha256 自洽。
+                （mup_section_readiness 文件面探针）核所选产物+manifest 存在且 sha256 自洽。
 """
 from __future__ import annotations
 
@@ -244,7 +244,9 @@ SKIP_KINDS = (SKIP_KIND_NOT_GENERATED, SKIP_KIND_NOT_DECLARED,
 # 工作簿生成器按设计丢弃的页（mup_project_excel_fill.DROPPED_SHEETS 的只读镜像）。
 # 不从 fill 模块 import：run_chain 不该为了「解释跳过」绑死在生成器的实现上；
 # 这里是「跳过的业务语义」清单，生成器改了要同步（tests 里有断言钉住两者一致）。
-FILL_DROPPED_SHEETS = ("curtailment", "large-park", "export-result")
+# 2026-12-01：export-result 在标准版式下由生成器自动产出行，不再属于「按设计丢弃」；
+# 单张综合（非标准版式）才整页删除，跳过语义仍按 not_declared 解释。
+FILL_DROPPED_SHEETS = ("curtailment", "large-park")
 
 # sheet → 它这一行真需要的站点容器（缺失即报错，不看库）。weather 气候与 turbine
 # 机型都是库内独立对象（不挂站点也不挂工程），site 自己也不依赖工程容器。
@@ -820,7 +822,7 @@ EXPORT_COLUMNS = {
     "site": _col("str", note="case 列缺省时的解析令牌；再缺省走 default_site。"
                              "这是 Vault/生产 LocalDB 侧的身份链，不按 --db 副本库的 Sites 探"),
     "synthesis": _col("int", required=True, note="综合号（{CaseGUID}_synthesis_{n}.wrp 的 n）"),
-    "output-dir": _col("path", required=True, note="五件套+manifest 落盘目录（相对路径固定按 Excel "
+    "output-dir": _col("path", required=True, note="所选产物+manifest 落盘目录（相对路径固定按 Excel "
                                                    "所在目录还原，不随目录是否存在漂移）"),
     "name": _col("str", note="输出文件名前缀；缺省=解析令牌（与 GUI「输出名确认」同语义）；"
                              "不允许路径分隔符/盘符（防写出 output-dir）"),
@@ -847,8 +849,13 @@ EXPORT_COLUMNS = {
     "server-result": _col("bool", note="true=综合结果字节只在服务器库的 FTP vault 里：导出前先"
                                        "用 mup_result_fetch 的宿主 fetch 模式下载该综合的 .wrp 到 "
                                        "<output-dir>/_server_fetch（只读；不发写库 SQL），再按 "
-                                       "wrp_path 解析五件套；缺省 false=读本地 vault。"
+                                       "wrp_path 解析所选产物；缺省 false=读本地 vault。"
                                        "vault 地址/凭据走连接配置环境变量，不写进工作簿"),
+    # 2026-12-01：按综合角色选产物。留空=旧工作簿语义（五件套全导出，避免既有手工行
+    # 升级后静默少产物）；全链自动生成的行显式写：综合1 → excel,iec,turbulence,
+    # frequency；综合2/3 → excel,iec；综合4(Mapping) 不自动导出。
+    "products": _col("str", note="逗号分隔的产物角色：excel,iec,turbulence,frequency,"
+                                 "production（留空=五件套全导出；自动行按综合号显式写）"),
 }
 
 SHEET_COLUMNS: dict[str, dict[str, dict]] = {
@@ -2674,11 +2681,11 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         name = str(row.get("name") or "").strip()
         if name and (Path(name).name != name or any(ch in name for ch in ("/", "\\", ":"))):
             errors.append("{} name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
-                          "防止五件套写出 output-dir）".format(where, row["name"]))
+                          "防止产物写出 output-dir）".format(where, row["name"]))
         if row.get("output-dir"):
             resolved = _resolve_output_path(str(row["output-dir"]), base_dirs)
             if resolved.exists() and not resolved.is_dir():
-                errors.append("{} output-dir={} 已存在且不是目录（五件套落盘目录被文件占用）"
+                errors.append("{} output-dir={} 已存在且不是目录（产物落盘目录被文件占用）"
                               .format(where, resolved))
         _validate_wait_columns(row, where, "wait-synthesis-timeout-min",
                                "wait-synthesis-poll-seconds", errors)
@@ -3774,6 +3781,8 @@ def _writer_call_warnings(data: dict) -> list:
     来源：
       · weather 的 mast-txt 转换报告：自动按 GB18030 识别、XML SelectedEncoding
         与文件实际编码不符等；
+      · 写者 data.warnings：成功路径上的降级/继承提示（如综合 TI/TISD 缺失时
+        自动取消 UseTurbulence、克隆源 NULL 按默认值写入）；
       · 写者的 notes / plan.notes：大风场「选中的推力曲线不是密度曲线，GUI 会显示
         为空但计算仍用它」、CFD「--on-existing skip 沿用了哪几个风向」这类不改变
         成败、丢了用户就不知道的库内事实。
@@ -3793,6 +3802,13 @@ def _writer_call_warnings(data: dict) -> list:
     conv = data.get("mast_txt_conversion")
     if isinstance(conv, dict):
         _add(conv.get("warnings"))
+    raw_warnings = data.get("warnings")
+    if isinstance(raw_warnings, list):
+        for item in raw_warnings:
+            if isinstance(item, dict):
+                _add([item.get("message") or ""])
+            else:
+                _add([item])
     if isinstance(data.get("notes"), list):
         _add(data["notes"])
     plan = data.get("plan")
@@ -4333,6 +4349,12 @@ def _dry_run_export_check(job: dict, fetch: Optional[dict] = None) -> dict:
     """
     import mup_offline_export
 
+    def _selected_names(synthesis):
+        names = mup_offline_export.build_output_names(job["name"], int(synthesis))
+        roles = mup_offline_export.output_roles_for_products(
+            job.get("products"), synthesis) + ["manifest"]
+        return {role: names[role] for role in roles}
+
     production_kind = job.get("production_kind") or "with_wake"
     if production_kind not in expander.PRODUCTION_KINDS:
         return {"ok": False, "exit_code": 2, "code": "export",
@@ -4340,8 +4362,7 @@ def _dry_run_export_check(job: dict, fetch: Optional[dict] = None) -> dict:
                            .format(production_kind, sorted(expander.PRODUCTION_KINDS))}
 
     if job.get("server_result"):
-        names = mup_offline_export.build_output_names(
-            job["name"], int(job["synthesis"]))
+        names = _selected_names(int(job["synthesis"]))
         out = Path(job["output_dir"])
         try:
             conflicts = [value for value in names.values() if (out / value).exists()]
@@ -4356,9 +4377,10 @@ def _dry_run_export_check(job: dict, fetch: Optional[dict] = None) -> dict:
             (item.get("displayName") or item.get("fileId") or "?")
             for item in (fetch or {}).get("files") or [])
         return {"ok": True, "exit_code": 0, "code": "export",
-                "message": "dry-run：服务器结果可下载（{} 个 .wrp：{}；未下载），"
-                           "命名/覆盖无冲突".format(
-                               len((fetch or {}).get("files") or []), examples),
+                "message": "dry-run：服务器结果元数据可下载（{} 个 .wrp：{}；未下载，"
+                           "也未真正验证 FTP 通道——宿主 550 一类问题只会在 apply "
+                           "暴露，失败时会自动改走 Python FTP 直连）；命名/覆盖无冲突"
+                           .format(len((fetch or {}).get("files") or []), examples),
                 "warnings": list((fetch or {}).get("warnings") or [])}
 
     try:
@@ -4368,7 +4390,7 @@ def _dry_run_export_check(job: dict, fetch: Optional[dict] = None) -> dict:
     except Exception as exc:  # noqa: BLE001 — MatrixExpandError 等统一回不明成功
         return {"ok": False, "exit_code": 2, "code": "export",
                 "message": "可导出性检查失败：{}".format(exc)}
-    names = mup_offline_export.build_output_names(job["name"], int(job["synthesis"]))
+    names = _selected_names(int(job["synthesis"]))
     out = Path(job["output_dir"])
     try:
         conflicts = [value for value in names.values() if (out / value).exists()]
@@ -4443,6 +4465,19 @@ def _default_export_runner(job: dict) -> dict:
             # 2026-11-14：Excel 的 sent-at 列透传到 freshness 门（None=不评估）。
             sent_at=job.get("sent_at"),
             overwrite=bool(job.get("overwrite")), vault=job.get("vault_root"),
+            include_excel="excel" in (job.get("products") or
+                                      mup_offline_export.default_products_for_synthesis(
+                                          job.get("synthesis") or 0)),
+            include_iec="iec" in (job.get("products") or
+                                  mup_offline_export.default_products_for_synthesis(
+                                      job.get("synthesis") or 0)),
+            include_frequency="frequency" in (job.get("products") or
+                                              mup_offline_export.default_products_for_synthesis(
+                                                  job.get("synthesis") or 0)),
+            include_turbulence="turbulence" in (job.get("products") or
+                                                mup_offline_export.default_products_for_synthesis(
+                                                    job.get("synthesis") or 0)),
+            include_production="production" in (job.get("products") or []),
             # P0-4：五件套+manifest 每次写盘前记进 journal（编排器派生的路径）；
             # 失败时由 run_chain 的自动回滚按段撤销，不再只靠局部 sweep。
             file_journal=job.get("file_journal"),
@@ -4450,8 +4485,11 @@ def _default_export_runner(job: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 — OfflineExportError/MatrixExpandError/ExportError/OSError 一律不明成功
         return {"ok": False, "exit_code": 2, "code": "export", "message": str(exc)}
     warnings = list(result.warnings)
-    message = "五件套+manifest 已生成（{} 个文件）→ {}{}".format(
-        len(result.files), job["output_dir"], context_note)
+    message = "导出产物+manifest 已生成（{} 个文件，{}）→ {}{}".format(
+        len(result.files),
+        ",".join(job.get("products") or mup_offline_export.default_products_for_synthesis(
+            job.get("synthesis") or 0)),
+        job["output_dir"], context_note)
     fetch_info = None
     if job.get("server_result") and fetch:
         record = next((item for item in fetch.get("files") or []
@@ -4491,13 +4529,13 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
     if not case_token:
         errors.append("Case 身份无法解析：case/site 列都为空且无 default_site")
     if not output_dir:
-        errors.append("output-dir 缺失（五件套落盘目录）")
+        errors.append("output-dir 缺失（产物落盘目录）")
     if row.get("synthesis") in (None, ""):
         errors.append("synthesis 缺失")
     name = str(row.get("name") or "").strip() or case_token
     if Path(name).name != name or any(ch in name for ch in ("/", "\\", ":")):
         errors.append("name={!r} 只能是文件名前缀（不允许路径分隔符/盘符，"
-                      "防止五件套写出 output-dir）".format(name))
+                      "防止产物写出 output-dir）".format(name))
     raw_kind = row.get("production-kind") if "production-kind" in row else row.get("production_kind")
     if raw_kind is not None and str(raw_kind).strip() != "":
         kind_str = str(raw_kind).strip().lower()
@@ -4510,6 +4548,25 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
         production_kind = "with_wake"
     if errors:
         return {}, "；".join(errors)
+    # 产物选择：行内 products 优先；留空保持旧工作簿语义（五件套全导出），
+    # 避免手工维护的既有 export-result 行在升级后静默少产物。全链自动生成的行
+    # 会显式写 products（综合1 四件套、综合2/3 Excel+IEC），不依赖这里的缺省。
+    # 判据的唯一 owner 是 output_roles_for_products（含未知产物和 iec→excel 依赖），
+    # 这里只把行边界错误翻译成中文，不另维护一份规则。
+    import mup_offline_export as _offline
+    raw_products = row.get("products")
+    if raw_products is None or str(raw_products).strip() == "":
+        products = list(_offline.PRODUCT_ROLES)
+    else:
+        products = [part.strip().lower() for part in str(raw_products).split(",")
+                    if part.strip()]
+        if not products:
+            return {}, "products 非法：(空)（允许 {}）".format(
+                ", ".join(_offline.PRODUCT_ROLES))
+        try:
+            _offline.output_roles_for_products(products)
+        except _offline.OfflineExportError as exc:
+            return {}, "products 非法：{}".format(exc)
     context = row.get("context")
     # sent-at 是 freshness 门的唯一输入：留空 ⇒ 门不评估（写者只告警，不伪造通过）。
     raw_sent_at = row.get("sent-at")
@@ -4523,6 +4580,7 @@ def _export_job_from_row(row: dict, default_site: Optional[str],
         "output_dir": str(_resolve_output_path(str(output_dir), base_dirs)),
         "context_path": str(_resolve_path(str(context), base_dirs)) if context else None,
         "production_kind": production_kind,
+        "products": products,
         "overwrite": bool(row.get("overwrite")),
         # 2026-11-23：服务器库路径。true 时导出通道先下载 .wrp（宿主 fetch），
         # 再以 wrp_path 解析；false 时维持本地 vault 的既有发现逻辑。
@@ -4553,14 +4611,14 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
     """export_result 步的专用执行分支：填好 step，返回 rollback_plan 追加段。
 
     每行=一次导出：身份解析 fail-closed（resolve_case_prefix，不给唯一 Case 兜底）→
-    dry-run 只判可导出性 / apply 真导出（export_case 落五件套+manifest）→ apply 成功后
-    跑写后文件面探针（五件套+manifest 存在且 sha256 自洽）。任一行失败 → 步 failed
+    dry-run 只判可导出性 / apply 真导出（export_case 落所选产物+manifest）→ apply 成功后
+    跑写后文件面探针（所选产物+manifest 存在且 sha256 自洽）。任一行失败 → 步 failed
     停链（行=声明意图，不静默：G2 同哲学）。导出零库写 ⇒ 无 rollback.sql，rollback_plan
     记 no_db_writes 段（rollback_sequence 跳过），undo=删输出目录下的导出文件。
 
     P0-1（2026-11-13 复评）：每次运行生成一次性 run_id，journal 落在
     `export-<order>/files_journal-<run_id>.json`。固定文件名会让同一 out_dir 的
-    第二次运行载入上一轮记录，失败回滚时把上一轮已成功交付的五件套删掉。
+    第二次运行载入上一轮记录，失败回滚时把上一轮已成功交付的产物删掉。
     P0-2：`in_flight_box` 记录「已发起、未拿到结果」的导出调用；Ctrl-C 落在
     导出通道里时 run_chain 仍能拿到本次 journal 并按它撤文件。
     `rollback_plan_sink` / `file_journals`（可选）：边执行边登记，导出中途被中断时
@@ -4679,7 +4737,7 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                     or fetch_result.get("exitCode"))
                 return rollback_entries
         # P0-4：export-result 是零库写的纯文件段。每次导出派生独立 journal，
-        # 五件套+manifest 逐条记录；rollback_sequence 允许「无 SQL 的纯文件段」，
+        # 所选产物+manifest 逐条记录；rollback_sequence 允许「无 SQL 的纯文件段」，
         # 失败时由 run_chain 的自动回滚只跑文件撤销。
         # P0-1：文件名带一次性 run_id——同一 --out-dir 的第二次运行不得复用上一轮
         # 的 journal（completed 的会被跳过，但上一轮失败/未收口的记录仍会误删旧产物）。
@@ -4713,8 +4771,8 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
         # 中断分支看不到这次导出，报告会误称无遗留。
         entry = {"job": {key: job[key] for key in
                          ("case_token", "case", "synthesis", "name", "output_dir",
-                          "context_path", "production_kind", "overwrite", "dry_run",
-                          "vault_root", "sent_at", "server_result")},
+                          "context_path", "production_kind", "products", "overwrite",
+                          "dry_run", "vault_root", "sent_at", "server_result")},
                  "exit_code": result.get("exit_code", 0 if result.get("ok") else 2),
                  "ok": bool(result.get("ok")), "code": "export",
                  "message": str(result.get("message") or ""),
@@ -4731,7 +4789,7 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
             "mode": "apply" if apply else "dry-run", "db": db, "sql_path": None,
             "exists": False, "interface_ok": bool(result.get("ok")),
             "auto_rollback": None, "no_db_writes": True,
-            "undo_hint": "文件面产物（五件套+manifest）在 {}：无 rollback.sql，"
+            "undo_hint": "文件面产物（所选产物+manifest）在 {}：无 rollback.sql，"
                          "清理=删除该目录下的导出文件".format(job["output_dir"])}
         if call_journal is not None:
             # 只在 journal 真落了盘时才记撤销面；同时把「预期路径」留在段里，
@@ -4763,6 +4821,7 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                                       params={"output_dir": job["output_dir"],
                                               "name": job["name"],
                                               "synthesis": job["synthesis"],
+                                              "products": job.get("products"),
                                               "case": job["case"]})
             step["probes"].setdefault("output", []).extend(
                 {"site": job["case_token"], "probe": hit["probe"],
@@ -6414,7 +6473,7 @@ def _skip_kind_for(sheet: str, empty_sheets) -> str:
     """
     if sheet in set(empty_sheets or ()):
         return SKIP_KIND_EMPTY_PAGE
-    if sheet in FILL_DROPPED_SHEETS and sheet not in ("export-result",):
+    if sheet in FILL_DROPPED_SHEETS:
         return SKIP_KIND_NOT_GENERATED
     return SKIP_KIND_NOT_DECLARED
 
@@ -6690,6 +6749,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               turbine_on_existing: str = "fail",
               send_cfd: bool = False,
               send_synthesis: bool = False,
+              skip_mapping_wait: bool = False,
               send_runner: Optional[Callable] = None,
               send_login: Optional[str] = None,
               owner_login: Optional[str] = None,
@@ -6756,6 +6816,11 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     派发过任何作业，链失败时不再自动回滚**——撤掉库对象会让已提交的作业失去归属；
     manifest 的 rollback_summary 会显式写明这一点，撤销留给人工或
     --rollback-manifest。send_login 缺省取连接配置的 MUP 登录名。
+    skip_mapping_wait（2026-12-01「跳过等待综合4 Mapping」）：与 send_synthesis
+    同用。综合 1–3（名称不以 ``-Mapping`` 结尾）仍在前台批量发送并等到落库；
+    Mapping 改由独立后台宿主进程发送/等待，本链不阻塞，导出只处理综合 1–3。
+    后台进程的 pid/日志/receipt 记入 manifest.compute.mappingSend。无法按名称
+    区分 Mapping 时给出告警并退回整批等待（不猜综合号）。
     on_compute（2026-11-27）：发送步的进度回调 ``(stage, payload)``；payload 与写入
     ``logs/gate_state.json`` 的 progress 同源（states/percent/jobs/elapsedSeconds），
     总控台据此打 ``[COMPUTE]`` 日志行；回调异常不影响发送与判定。
@@ -7451,6 +7516,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "synthesisNumbers": list(compute_state["wra_numbers"]),
                 "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
                 "jobs": dict(compute_state.get("jobs") or {}),
+                "mappingSend": dict(compute_state.get("mapping_send") or {}),
             },
         }
         if finished:
@@ -7480,6 +7546,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         "atlas_ids": [],
         "wra_done": False,
         "wra_ids": [],
+        "wra_meta": {},
+        "mapping_send": {},
         "wra_analysis": [],
         "wra_numbers": [],
         "wra_case": "",
@@ -7525,7 +7593,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             pass
 
     def _send_step(kind_val: str, sheet_val: str, subjects_val, case_val,
-                   order_val: int) -> bool:
+                   order_val: int, numbers_val=None) -> bool:
         """跑一次发送步并把终态挂进 steps；返回 True=继续链。"""
         send_step_started = time.monotonic()
         stage_val = "cfd" if kind_val == "cfd" else "comprehensive"
@@ -7579,8 +7647,10 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 frame = (wait_runner or _default_wait_runner)(
                     db=db, kind=kind_val, case_token=case_val,
                     cfd_ids=(list(subjects_val) if kind_val == "cfd" else None),
-                    synthesis_numbers=(list(compute_state["wra_numbers"])
-                                       if kind_val != "cfd" else None),
+                    synthesis_numbers=(
+                        list(numbers_val if numbers_val is not None
+                             else compute_state["wra_numbers"])
+                        if kind_val != "cfd" else None),
                     once=True, allow_gaps=True)
                 entry["verify"] = {
                     "ok": bool(frame.get("ok")),
@@ -7615,6 +7685,118 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         if send_login and str(send_login).strip():
             return str(send_login).strip()
         return _default_send_login()
+
+    def _spawn_mapping_background(mapping_ids, case_val, order_val) -> None:
+        """把「综合4 Mapping」交给独立后台宿主发送/等待，本链不阻塞。
+
+        派发前只读 WROutputs.ExecutionStatus/ErrorCode：已有结果（2 且 ErrorCode 空）/
+        已在计算（1）/上次已终止（2 且 ErrorCode 非空）都不重发；只有明确为空
+        （NO_ROW / NULL / 0）才派发。读失败或状态不明 → 不猜、不派发，记 warning
+        留人工处理。拉起失败同样只记 skipped 终态 + warning：Mapping 不影响综合
+        1–3 的导出，链继续。
+        """
+        import mup_send_host as send_mod
+        import mup_compute_wait as cw
+
+        started = time.monotonic()
+        step_val: dict[str, Any] = {
+            "sheet": "send-mapping", "section": None, "rows": len(mapping_ids),
+            "status": "skipped", "calls": [], "probes": {},
+            "synthetic": True, "background": True,
+        }
+        _emit_step_start("send-mapping", order_val, len(CHAIN))
+        meta = compute_state.get("wra_meta") or {}
+        to_send: list[tuple[str, dict]] = []
+        reasons: list[str] = []
+        for sid in mapping_ids:
+            info = meta.get(sid) or {}
+            label = str(info.get("name") or sid)
+            analysis_id = str(info.get("analysis_id") or "").strip()
+            status = None
+            error_flag = False
+            if analysis_id:
+                try:
+                    rows = reader(db, (
+                        "SELECT ISNULL((SELECT CASE WHEN o.ExecutionStatus IS NULL "
+                        "THEN 'NULL' ELSE CONVERT(nvarchar(4), o.ExecutionStatus) END "
+                        "FROM dbo.WROutputs o WHERE o.WRAnalysis_Id={a}), 'NO_ROW'), "
+                        "ISNULL((SELECT CASE WHEN NULLIF(LTRIM(RTRIM(o.ErrorCode)), '') "
+                        "IS NULL THEN '0' ELSE '1' END "
+                        "FROM dbo.WROutputs o WHERE o.WRAnalysis_Id={a}), '0');"
+                    ).format(a=cw._lit(analysis_id)))
+                    if rows:
+                        status = str(rows[0][0]).strip()
+                        error_flag = len(rows[0]) > 1 and str(rows[0][1]).strip() == "1"
+                except Exception as exc:  # noqa: BLE001 —— 读不到状态不猜
+                    reasons.append(
+                        "Mapping「{}」的 WROutputs 状态读取失败（{}: {}）；为防重复"
+                        "派发未发送".format(label, type(exc).__name__, exc))
+                    continue
+            if status == "2":
+                if error_flag:
+                    reasons.append(
+                        "Mapping「{}」上次计算已终止（ExecutionStatus=2 且 ErrorCode "
+                        "非空），本次不重发；需要重算请先到计算状态确认原因".format(label))
+                else:
+                    reasons.append("Mapping「{}」已有计算结果（ExecutionStatus=2），不重发"
+                                   .format(label))
+                continue
+            if status == "1":
+                reasons.append("Mapping「{}」已在计算中（ExecutionStatus=1），不重复发送"
+                               .format(label))
+                continue
+            if status not in ("NO_ROW", "NULL", "0"):
+                reasons.append(
+                    "Mapping「{}」无法确认可安全派发（WROutputs 状态={!r}）；"
+                    "为防重复未发送".format(label, status))
+                continue
+            to_send.append((sid, info))
+
+        spawned: list[dict] = []
+        for sid, info in to_send:
+            label = str(info.get("name") or sid)
+            safe_name = re.sub(r"[^0-9A-Za-z_.-]+", "_", label)[:60] or sid
+            dest = out_dir_path / mode / ("send-mapping-" + safe_name)
+            try:
+                record = send_mod.spawn_detached(
+                    "wra", db=db,
+                    case=compute_state["wra_case"] or case_val,
+                    subject=sid, login=_send_login_value(),
+                    log_path=str(dest / "host.log"),
+                    receipt_path=str(dest / "receipt.json"),
+                    timeout_min=send_timeout_min,
+                    poll_seconds=send_poll_seconds)
+            except Exception as exc:  # noqa: BLE001 —— 后台派发失败不阻塞导出
+                reasons.append(
+                    "Mapping「{}」后台发送未拉起（{}: {}）；未派发"
+                    .format(label, type(exc).__name__, exc))
+                continue
+            record.update({"subject": sid, "name": label, "background": True,
+                           "status": "dispatched"})
+            compute_state["mapping_send"][sid] = record
+            compute_state["dispatched"] = True
+            # jobs 各组的 value 一律是「作业号字符串」（失败说明会直接列出来）；
+            # pid/日志/receipt 的完整记录另存 mappingSend，不改变既有消费形状。
+            compute_state.setdefault("jobs", {}).setdefault("mapping", {})[sid] = \
+                str(record["pid"])
+            spawned.append(record)
+            step_val["calls"].append(record)
+
+        if spawned:
+            step_val["status"] = "ok"
+            step_val["reason"] = (
+                "Mapping 已交后台宿主发送（pid {}）：本链不等待其结果，继续导出综合 1–3；"
+                "后台进度/结果见 manifest.compute.mappingSend 里的 receipt 与日志".format(
+                    "、".join(str(record["pid"]) for record in spawned)))
+        elif reasons:
+            step_val["reason"] = "；".join(reasons)
+        else:
+            step_val["reason"] = "没有需要发送的 Mapping 综合"
+        warnings.extend("[发送] " + reason for reason in reasons)
+        step_val["duration_ms"] = _step_duration(started)
+        steps.append(step_val)
+        _emit_step(step_val)
+        _save_manifest("running", in_flight_val=None)
 
     # P1-9：预检通过后：若存在旧终态 manifest 先改名归档，再写入初始 running manifest。
     # 归档失败（os.replace 报错 / 备份名冲突重试后仍失败）必须 fail-closed：
@@ -7808,18 +7990,51 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                         "[发送] 本链没有新建 CFD 对象（cfd 步为空或未执行），跳过发送 CFD 计算")
             if apply and send_synthesis and not compute_state["wra_done"] and sheet == "export-result":
                 compute_state["wra_done"] = True
-                if compute_state["wra_ids"]:
-                    if not _send_step("wra", "send-synthesis", compute_state["wra_ids"],
-                                      compute_state["wra_case"] or default_site, order):
-                        if compute_state.get("cancelled"):
-                            cancelled = True
-                            stopped = (
-                                "用户停止：发送/等待计算阶段被终止；已派发作业可能仍在集群"
-                                "运行，链级自动回滚不执行（红线）")
+                all_ids = list(compute_state["wra_ids"])
+                if all_ids:
+                    # 跳过等待 Mapping：按综合名分流（生成器命名口径
+                    # <synthesis_name>-Mapping）。分不清就退回整批等待——不拿
+                    # 综合号猜，也不把 1–3 误当 Mapping。
+                    meta = compute_state.get("wra_meta") or {}
+                    mapping_ids: list[str] = []
+                    wait_ids = all_ids
+                    if skip_mapping_wait:
+                        def _name_of(sid):
+                            return str((meta.get(sid) or {}).get("name") or "").strip()
+                        unnamed = [sid for sid in all_ids if not _name_of(sid)]
+                        mapping_ids = [sid for sid in all_ids
+                                       if _name_of(sid).lower().endswith("-mapping")]
+                        if unnamed or not mapping_ids:
+                            warnings.append(
+                                "[发送] 已勾选「跳过等待综合4 Mapping」，但无法按名称"
+                                "区分 Mapping（未命名 {} 个、Mapping 命中 {} 个）：本次"
+                                "退回原有的整批发送/等待；如需分段，请让工作簿的综合名"
+                                "以 -Mapping 结尾".format(len(unnamed), len(mapping_ids)))
+                            mapping_ids = []
+                            wait_ids = all_ids
                         else:
-                            stopped = ("步骤 send-synthesis 发送/计算未通过——停链（综合作业可能已派发；"
-                                       "链级自动回滚已停用，撤销请先确认作业状态）")
-                        break
+                            wait_ids = [sid for sid in all_ids
+                                        if sid not in mapping_ids]
+                    if wait_ids:
+                        wait_numbers = [
+                            meta[sid]["number"] for sid in wait_ids
+                            if isinstance((meta.get(sid) or {}).get("number"), int)]
+                        if not _send_step("wra", "send-synthesis", wait_ids,
+                                          compute_state["wra_case"] or default_site,
+                                          order, numbers_val=wait_numbers):
+                            if compute_state.get("cancelled"):
+                                cancelled = True
+                                stopped = (
+                                    "用户停止：发送/等待计算阶段被终止；已派发作业可能仍在集群"
+                                    "运行，链级自动回滚不执行（红线）")
+                            else:
+                                stopped = ("步骤 send-synthesis 发送/计算未通过——停链（综合作业可能已派发；"
+                                           "链级自动回滚已停用，撤销请先确认作业状态）")
+                            break
+                    if mapping_ids:
+                        _spawn_mapping_background(
+                            mapping_ids,
+                            compute_state["wra_case"] or default_site, order)
                 else:
                     warnings.append(
                         "[发送] 本链没有新建综合对象（synthesis 步为空或未执行），跳过发送综合计算")
@@ -8157,6 +8372,15 @@ extra_env=interface_extra_env,
                             number = plan_ids.get("synthesis_number")
                             if isinstance(number, int) and number not in compute_state["wra_numbers"]:
                                 compute_state["wra_numbers"].append(number)
+                            # 发送分段需要「这个 id 是哪条综合」：优先用计划里的名称；
+                            # on-existing skip 的回执没有 name，留空并在发送步按名称
+                            # 分流失败时退回整批等待（不拿综合号猜 Mapping）。
+                            if primary:
+                                compute_state["wra_meta"][primary] = {
+                                    "name": str(plan_ids.get("name") or "").strip(),
+                                    "number": number if isinstance(number, int) else None,
+                                    "analysis_id": analysis,
+                                }
                             if not compute_state["wra_case"]:
                                 compute_state["wra_case"] = str(
                                     plan_ids.get("case_id") or "")
@@ -8473,6 +8697,7 @@ extra_env=interface_extra_env,
                   "synthesisNumbers": list(compute_state["wra_numbers"]),
                   "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
                   "jobs": dict(compute_state.get("jobs") or {}),
+                  "mappingSend": dict(compute_state.get("mapping_send") or {}),
               },
               "in_flight": None}
     if rollback_summary is not None:
@@ -8983,6 +9208,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--send-synthesis", action="store_true",
                         help="链内全自动（仅 --apply）：在 export-result 步之前把本链建出的"
                              "全部综合对象批量发送到集群并守到终态。须排在 large-park 之后")
+    parser.add_argument("--skip-mapping-wait", action="store_true",
+                        help="与 --send-synthesis 同用：综合 1–3 在前台发送并等到落库后"
+                             "直接导出；名称以 -Mapping 结尾的综合改由独立后台宿主"
+                             "发送/等待，不阻塞本次链（pid/日志/receipt 记入 manifest）")
     parser.add_argument("--owner-login", metavar="USER",
                         help="写库时 OwnerId/CreatorId 用的 MUP 登录名（缺省取发送登录名/"
                              "连接配置登录名；多账号库不给会 fail-closed）")
@@ -9069,6 +9298,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                            turbine_on_existing=args.turbine_on_existing,
                            send_cfd=args.send_cfd,
                            send_synthesis=args.send_synthesis,
+                           skip_mapping_wait=bool(args.skip_mapping_wait),
                            send_login=args.send_login,
                            owner_login=args.owner_login,
                            send_timeout_min=args.send_timeout_min,

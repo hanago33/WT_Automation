@@ -27,6 +27,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -88,8 +89,12 @@ def _synthesis_row(**kw):
 
 
 def _iface_runner(calls, *, fail_sheets=(), plans=None):
-    """假接口：成功（或对 fail_sheets 返回失败），并落一份 rollback.sql。"""
+    """假接口：成功（或对 fail_sheets 返回失败），并落一份 rollback.sql。
+
+    plans 的值可以是单个 plan dict，也可以是按调用顺序消费的 list（多综合步用）。
+    """
     plans = plans or {}
+    plan_cursor = {}
 
     def _run(script, command, work_dir):
         sheet = next((name for name, base in eb.INTERFACE_SCRIPTS.items()
@@ -103,8 +108,13 @@ def _iface_runner(calls, *, fail_sheets=(), plans=None):
             "SET NOCOUNT ON;\n-- rollback of {}\nDELETE x;\n".format(sheet),
             encoding="utf-8")
         data = {}
-        if sheet in plans:
-            data["plan"] = plans[sheet]
+        plan = plans.get(sheet)
+        if isinstance(plan, list):
+            index = plan_cursor.get(sheet, 0)
+            plan = plan[index] if index < len(plan) else None
+            plan_cursor[sheet] = index + 1
+        if plan is not None:
+            data["plan"] = plan
         return {"exit_code": 0, "ok": True, "message": "写入并校验通过（桩）",
                 "code": "ok", "issues": [], "data": data}
     return _run
@@ -144,14 +154,17 @@ def _verify_ok(**kwargs):
 
 def _run(sheets, *, send_cfd=False, send_synthesis=False, send_runner=None,
          wait_runner=None, apply=True, on_step=None, on_compute=None,
-         on_step_start=None, runner=None, plans=None, fail_sheets=()):
+         on_step_start=None, runner=None, plans=None, fail_sheets=(),
+         skip_mapping_wait=False, query_rows=None):
     calls = []
     path = _write_book(sheets)
     report = eb.run_chain(
         path, "MUPLocalDb_x_verify", apply=apply,
-        out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
+        out_dir=Path(tempfile.mkdtemp()),
+        query_rows=query_rows or _fake_rows(1),
         runner=runner or _iface_runner(calls, fail_sheets=fail_sheets, plans=plans),
         sql_runner=_ok_sql, send_cfd=send_cfd, send_synthesis=send_synthesis,
+        skip_mapping_wait=skip_mapping_wait,
         send_runner=send_runner, send_login="tester",
         send_timeout_min=5, send_poll_seconds=1,
         wait_runner=wait_runner or _verify_ok,
@@ -367,6 +380,156 @@ class TestSendSynthesisStep(unittest.TestCase):
         report, _calls = _run({"site": [SAMPLE_SITE]}, send_synthesis=True)
         self.assertTrue(report["ok"], report.get("stopped"))
         self.assertFalse(_synthetic(report, "send-synthesis"))
+
+
+WRA_M1 = "11111111-aaaa-bbbb-cccc-111111111111"
+WRA_M4 = "22222222-aaaa-bbbb-cccc-222222222222"
+WRA_MAP = "44444444-aaaa-bbbb-cccc-444444444444"
+
+
+def _three_synthesis_plans(names=("综合-m1", "综合-m4", "综合-mapping")):
+    comps = [WRA_M1, WRA_M4, WRA_MAP]
+    return {"synthesis": [
+        {"case_id": CASE_ID, "computation_object_id": comp,
+         "analysis_id": "analysis-" + str(index + 1),
+         "synthesis_number": index + 1, "name": name}
+        for index, (comp, name) in enumerate(zip(comps, names))
+    ]}
+
+
+def _status_query(synthesis_status="NO_ROW", error_flag="0"):
+    """读库替身：WROutputs 状态按参数回答，其余计数一律 1（沿用旧夹具口径）。"""
+    def _query(_db, sql):
+        if "WROutputs" in sql and "ExecutionStatus" in sql:
+            return [[synthesis_status, error_flag]]
+        return [["1"]]
+    return _query
+
+
+def _spawn_record(pid=4242):
+    return {"pid": pid, "log": "mapping-host.log", "receipt": "mapping-receipt.json",
+            "stdout": "mapping-stdout.log", "started_at": "2026-12-01T00:00:00Z"}
+
+
+class TestSkipMappingWait(unittest.TestCase):
+    def test_sends_first_three_and_backgrounds_mapping(self):
+        sent_calls = []
+        verified = []
+        spawned = []
+
+        def _wait_runner(**kwargs):
+            verified.append(kwargs)
+            return _verify_ok(**kwargs)
+
+        def _spawn(kind, **kwargs):
+            spawned.append(dict(kwargs, kind=kind))
+            return _spawn_record()
+
+        with mock.patch("mup_send_host.spawn_detached", side_effect=_spawn):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合-m1"),
+                               _synthesis_row(name="综合-m4"),
+                               _synthesis_row(name="综合-mapping")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4]),
+                wait_runner=_wait_runner, query_rows=_status_query("NO_ROW"))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(len(sent_calls), 1, sent_calls)
+        self.assertEqual(sent_calls[0]["subjects"], [WRA_M1, WRA_M4],
+                         "前台只发综合 1–3；Mapping 不进阻塞批次")
+        self.assertEqual(verified[-1]["synthesis_numbers"], [1, 2],
+                         "DB 复核只等综合 1–3")
+        self.assertEqual(len(spawned), 1, spawned)
+        self.assertEqual(spawned[0]["subject"], WRA_MAP)
+        self.assertEqual(spawned[0]["kind"], "wra")
+        self.assertEqual(spawned[0]["login"], "tester")
+        step = _synthetic(report, "send-mapping")[0]
+        self.assertEqual(step["status"], "ok")
+        self.assertIn("本链不等待", step["reason"])
+        self.assertEqual(report["compute"]["mappingSend"][WRA_MAP]["pid"], 4242)
+        self.assertTrue(report["compute"]["dispatched"])
+
+    def test_unknown_names_fall_back_to_whole_batch(self):
+        sent_calls = []
+        spawned = []
+        with mock.patch("mup_send_host.spawn_detached",
+                        side_effect=lambda kind, **kwargs: spawned.append(dict(kwargs, kind=kind))):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合A"),
+                               _synthesis_row(name="综合B"),
+                               _synthesis_row(name="综合C")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(("综合A", "综合B", "综合C")),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4, WRA_MAP]),
+                query_rows=_status_query("NO_ROW"))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(sent_calls[0]["subjects"], [WRA_M1, WRA_M4, WRA_MAP])
+        self.assertEqual(spawned, [])
+        self.assertIn("退回原有的整批", "\n".join(report["warnings"]))
+        self.assertFalse(_synthetic(report, "send-mapping"))
+
+    def test_mapping_already_running_is_not_resent(self):
+        sent_calls = []
+        spawned = []
+        with mock.patch("mup_send_host.spawn_detached",
+                        side_effect=lambda kind, **kwargs: spawned.append(dict(kwargs, kind=kind))):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合-m1"),
+                               _synthesis_row(name="综合-m4"),
+                               _synthesis_row(name="综合-mapping")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4]),
+                query_rows=_status_query("1"))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(spawned, [], "ExecutionStatus=1 不允许重复 Add")
+        step = _synthetic(report, "send-mapping")[0]
+        self.assertEqual(step["status"], "skipped")
+        self.assertIn("已在计算中", step["reason"])
+
+    def test_mapping_finished_with_error_is_not_resent(self):
+        """ExecutionStatus=2 + ErrorCode 非空 = 上次计算被终止，不冒充「已有结果」重发。"""
+        sent_calls = []
+        spawned = []
+        with mock.patch("mup_send_host.spawn_detached",
+                        side_effect=lambda kind, **kwargs: spawned.append(dict(kwargs, kind=kind))):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合-m1"),
+                               _synthesis_row(name="综合-m4"),
+                               _synthesis_row(name="综合-mapping")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4]),
+                query_rows=_status_query("2", "1"))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(spawned, [], "上次已终止的 Mapping 不在本链自动重发")
+        step = _synthetic(report, "send-mapping")[0]
+        self.assertEqual(step["status"], "skipped")
+        self.assertIn("上次计算已终止", step["reason"])
+
+    def test_spawn_failure_does_not_block_export(self):
+        sent_calls = []
+        with mock.patch("mup_send_host.spawn_detached",
+                        side_effect=OSError("cannot spawn")):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合-m1"),
+                               _synthesis_row(name="综合-m4"),
+                               _synthesis_row(name="综合-mapping")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4]),
+                query_rows=_status_query("NO_ROW"))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        step = _synthetic(report, "send-mapping")[0]
+        self.assertEqual(step["status"], "skipped")
+        self.assertIn("后台发送未拉起", step["reason"])
+        self.assertIn("后台发送未拉起", "\n".join(report["warnings"]))
 
 
 class TestRollbackSuppression(unittest.TestCase):

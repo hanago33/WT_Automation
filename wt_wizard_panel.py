@@ -448,9 +448,12 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     row3b.pack(fill=tk.X, pady=(6, 0))
     app.wizard_send_cfd_var = tk.BooleanVar(value=True)
     app.wizard_send_synthesis_var = tk.BooleanVar(value=True)
+    app.wizard_skip_mapping_wait_var = tk.BooleanVar(value=False)
     for _var, _text in (
             (app.wizard_send_cfd_var, "发送 CFD 计算并等待结果（写入综合前）"),
-            (app.wizard_send_synthesis_var, "发送综合计算并等待结果（导出前）")):
+            (app.wizard_send_synthesis_var, "发送综合计算并等待结果（导出前）"),
+            (app.wizard_skip_mapping_wait_var,
+             "跳过等待综合4 Mapping（综合1–3 算完即继续导出）")):
         tk.Checkbutton(
             row3b, text=_text, variable=_var,
             bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
@@ -600,19 +603,22 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     def _update_extra_steps_chips(*_):
         cfd_on = bool(app.wizard_send_cfd_var.get())
         syn_on = bool(app.wizard_send_synthesis_var.get())
+        skip_mapping = bool(app.wizard_skip_mapping_wait_var.get())
         app.wizard_chip_send_cfd.config(
             text="▣ 发送 CFD 计算 · 已启用（链内插入，不计入 14 步）" if cfd_on
             else "☐ 发送 CFD 计算 · 未启用（不计入 14 步）",
             fg=theme["primary"] if cfd_on else theme["muted"],
         )
         app.wizard_chip_send_synthesis.config(
-            text="▣ 发送综合计算 · 已启用（链内插入，不计入 14 步）" if syn_on
+            text=("▣ 发送综合计算 · 已启用（链内插入，不计入 14 步）"
+                  + ("；跳过等待 Mapping" if skip_mapping else "")) if syn_on
             else "☐ 发送综合计算 · 未启用（不计入 14 步）",
             fg=theme["primary"] if syn_on else theme["muted"],
         )
 
     app.wizard_send_cfd_var.trace_add("write", _update_extra_steps_chips)
     app.wizard_send_synthesis_var.trace_add("write", _update_extra_steps_chips)
+    app.wizard_skip_mapping_wait_var.trace_add("write", _update_extra_steps_chips)
     _update_extra_steps_chips()
 
     # 结果（成功后展开）

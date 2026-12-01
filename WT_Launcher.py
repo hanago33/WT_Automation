@@ -4752,6 +4752,7 @@ class LauncherApp:
     EXTRA_STAGE_LABELS = {
         "send-cfd": "发送 CFD 计算",
         "send-synthesis": "发送综合计算",
+        "send-mapping": "发送综合4 Mapping（后台）",
     }
 
     # ── 环节绑定契约与输入闸（P0 A1/A2/A4/A5/粗糙度）──────────────────────
@@ -9651,6 +9652,9 @@ class LauncherApp:
         send_synthesis = bool(
             getattr(self, "wizard_send_synthesis_var", None)
             and self.wizard_send_synthesis_var.get())
+        skip_mapping_wait = bool(
+            getattr(self, "wizard_skip_mapping_wait_var", None)
+            and self.wizard_skip_mapping_wait_var.get())
         # 续跑：上一轮 manifest 已记录派发过的作业不再重发（宿主对已有结果对象本来
         # 也会跳过；这里避免对「已派发但仍在算」的对象重新 Add 的风险）。
         if resume:
@@ -9756,6 +9760,8 @@ class LauncherApp:
             # 链内全自动（2026-11-27）：发送步只在 apply 生效，由 run_chain 复核。
             "send_cfd": send_cfd,
             "send_synthesis": send_synthesis,
+            # 跳过等待综合4 Mapping：仅与 send_synthesis 同用；Mapping 交后台宿主。
+            "skip_mapping_wait": skip_mapping_wait,
         }
         # 项目参数预览里保存的覆盖值（CFD 核数 / 综合并行核数 / 粗糙度源与索引 / 绘图步长）
         params.update(self._wizard_param_overrides(
@@ -10073,9 +10079,12 @@ class LauncherApp:
                 # 合成步（send-cfd / send-synthesis）不在 14 步网格里：只写状态行，
                 # 不推进「已完成步数」——否则进度条会把它们算成工作簿页。
                 if sheet in self.EXTRA_STAGE_LABELS:
+                    done_text = "完成，结果已落库"
+                    if sheet == "send-mapping":
+                        done_text = "已交后台发送（本链未等待结果）"
                     self._wizard_set_status("{}：{}（{} 个对象）".format(
                         self.EXTRA_STAGE_LABELS[sheet],
-                        "完成，结果已落库" if status.lower() == "ok" else label,
+                        done_text if status.lower() == "ok" else label,
                         rows), tone)
                 return
             self._wizard_set_stage(sheet, label, tone)
@@ -10955,10 +10964,21 @@ class LauncherApp:
                             ok_rows["cfd"]))
                 if "synthesis" in ok_rows:
                     wra_send = send_state.get("send-synthesis")
+                    mapping_send = ((report or {}).get("compute") or {}).get(
+                        "mappingSend") or {}
                     if wra_send == "ok":
-                        details.append("· 综合分析：{} 个 —— {}".format(
-                            ok_rows["synthesis"],
-                            _sent_text("wra", "已发送计算并算完落库")))
+                        if mapping_send:
+                            details.append(
+                                "· 综合分析：{} 个 —— 综合1–3 已发送计算并算完落库；"
+                                "综合4 Mapping 已交后台发送（pid {}），本链未等待其结果，"
+                                "稍后可在计算状态/日志里查看".format(
+                                    ok_rows["synthesis"],
+                                    "、".join(str(item.get("pid") or "")
+                                             for item in mapping_send.values())))
+                        else:
+                            details.append("· 综合分析：{} 个 —— {}".format(
+                                ok_rows["synthesis"],
+                                _sent_text("wra", "已发送计算并算完落库")))
                     elif wra_send == "failed":
                         details.append("· 综合分析：{} 个 —— 已建，发送计算未通过"
                                        "（原因见失败步骤；库对象保留）".format(
@@ -11113,7 +11133,9 @@ class LauncherApp:
         jobs = ((data or {}).get("compute") or {}).get("jobs") or {}
         if not isinstance(jobs, dict):
             return False, False
-        return bool(jobs.get("cfd")), bool(jobs.get("wra"))
+        # mapping = 「跳过等待综合4 Mapping」交给后台宿主的作业；同样算已派发综合，
+        # 续跑时不能当没发生过再整批发一次。
+        return bool(jobs.get("cfd")), bool(jobs.get("wra") or jobs.get("mapping"))
 
     def _wizard_resume_after_failure(self):
         """失败后续跑：沿用上一轮产物目录/库/vault，已完成对象按 skip 不重复建。
@@ -17755,6 +17777,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 value = params.get(key)
                 if isinstance(value, list) and value:
                     overrides[key] = list(value)
+            # FTP vault（服务器结果）：导出 .wrp 只能经 fetch 通道下载，自动导出行
+            # 必须带 server-result=true；本地/UNC vault 留空走直读。
+            if str(params.get("vault_root") or "").strip().lower().startswith("ftp://"):
+                overrides["export_server_result"] = True
             result = mup_project_excel_fill.build_workbook(
                 params["work_dir"], xlsx,
                 template=_Path(params["template"]) if params.get("template") else None,
@@ -17787,14 +17813,24 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     else "生成器未产出 config 行（旧模板/旧工作簿）"),
                     "warning")
             if params.get("skip_synthesis"):
-                dropped, drop_error = self._drop_workbook_sheet(xlsx, "synthesis")
-                if drop_error:
-                    log("[FAIL] 无法跳过综合分析页：{}".format(drop_error), "error")
-                    self._excel_chain_last_report = {}
-                    return 2, ""
-                if dropped:
-                    log("[WARN] 已按设置删除综合分析页：本次不创建综合；"
-                        "先算 CFD，之后再单独补建。", "warning")
+                dropped_any = False
+                for sheet_name in ("synthesis", "export-result"):
+                    dropped, drop_error = self._drop_workbook_sheet(xlsx, sheet_name)
+                    if drop_error:
+                        log("[FAIL] 无法跳过{}页：{}".format(
+                            "综合分析" if sheet_name == "synthesis" else "结果导出",
+                            drop_error), "error")
+                        self._excel_chain_last_report = {}
+                        return 2, ""
+                    dropped_any = dropped_any or dropped
+                if dropped_any:
+                    log("[WARN] 已按设置删除综合分析页和结果导出页：本次不创建综合、"
+                        "也不导出结果；先算 CFD，之后再单独补建。", "warning")
+            if not params.get("send_synthesis") and not params.get("skip_synthesis"):
+                log("[WARN] 本次未勾选「发送综合计算」：标准版式自动生成的导出行需要"
+                    "已算好的综合结果；若这些综合是本链新建的，导出步会因找不到 .wrp "
+                    "而失败。只想建库不导出时，请勾选「跳过综合」（会同时删除导出页）。",
+                    "warning")
         elif not xlsx.is_file():
             log("[FAIL] 工作簿不存在：{}".format(xlsx), "error")
             self._excel_chain_last_report = {}
@@ -17857,6 +17893,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     # 这里只传用户勾选；dry-run 由 run_chain 自动不发。
                     send_cfd=bool(params.get("send_cfd")),
                     send_synthesis=bool(params.get("send_synthesis")),
+                    skip_mapping_wait=bool(params.get("skip_mapping_wait")),
                     # 逐事件进度（2026-11-25）：链执行中就把「第 N/M 步开始」「某步
                     # 终态」送到主线程。此前只在 run_chain 返回后一次性补打 [STEP]，
                     # 向导整段停在 0/14，最后一步才跳数——用户实测过。

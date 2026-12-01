@@ -1,7 +1,7 @@
 # Excel 列清单（按 sheet 拆分）
 
 > 由 `py -3.11 tools/export_excel_columns.py` 从 `mup_excel_build.SHEET_COLUMNS` 生成，**不要手改**。
-> 当前列数合计 275 列；生成时间见 git 历史（本文件刻意不写时间戳，重跑应零 diff）。
+> 当前列数合计 276 列；生成时间见 git 历史（本文件刻意不写时间戳，重跑应零 diff）。
 
 改列定义后重跑上面这条命令；`tests/test_excel_columns_catalog.py` 会拿导出物和 `SHEET_COLUMNS` 对账，漏更新即红。
 
@@ -18,6 +18,6 @@
 - `11_synthesis.csv` — 65 列
 - `12_curtailment.csv` — 18 列
 - `13_large_park.csv` — 10 列
-- `14_export_result.csv` — 12 列
+- `14_export_result.csv` — 13 列
 
-合计 **14 个 sheet / 275 列**。
+合计 **14 个 sheet / 276 列**。

@@ -121,6 +121,51 @@ def test_production_matrix_detail_rows_are_kilowatt_hours(tmp_path: Path):
 
 
 @requires_real
+def test_product_selection_limits_written_artifacts(tmp_path: Path):
+    """用户口径：综合1 四件套；本次调用裁掉 production，只写所选产物+manifest。"""
+    result = _export(tmp_path, include_production=False)
+    assert set(result.files) == {
+        "synthesis", "iec", "frequency", "turbulence", "manifest"}
+    payload = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert payload["products"] == ["frequency", "iec", "synthesis", "turbulence"]
+    assert payload["product_flags"]["production"] is False
+
+
+@requires_real
+def test_excel_and_iec_only_selection(tmp_path: Path):
+    """用户口径：综合2/3（m4/m10）只要 Excel 总表 + IEC 总结。"""
+    result = _export(tmp_path, include_frequency=False, include_turbulence=False,
+                     include_production=False)
+    assert set(result.files) == {"synthesis", "iec", "manifest"}
+    payload = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert payload["products"] == ["iec", "synthesis"]
+    assert payload["product_flags"]["frequency"] is False
+
+
+def test_default_products_follow_synthesis_number():
+    assert offline.default_products_for_synthesis(1) == [
+        "excel", "iec", "turbulence", "frequency"]
+    assert offline.default_products_for_synthesis(2) == ["excel", "iec"]
+    assert offline.default_products_for_synthesis("3") == ["excel", "iec"]
+    assert offline.default_products_for_synthesis(4) == ["excel", "iec"]
+
+
+def test_output_roles_for_products_maps_and_dedups():
+    assert offline.output_roles_for_products(
+        ["excel", "iec"]) == ["synthesis", "iec"]
+    assert offline.output_roles_for_products(
+        ["excel", "iec", "turbulence", "frequency", "excel"]) == [
+            "synthesis", "iec", "turbulence", "frequency"]
+    with pytest.raises(offline.OfflineExportError, match="未知导出产物"):
+        offline.output_roles_for_products(["excel", "bogus"])
+    # IEC 总结嵌在 Excel 导出的同一轮里生成：只勾 iec 会静默少输出，必须拒绝。
+    with pytest.raises(offline.OfflineExportError, match="IEC 总结依赖 Excel 总表"):
+        offline.output_roles_for_products(["iec"])
+    assert offline.output_roles_for_products(["production", "turbulence"]) == [
+        "production", "turbulence"]
+
+
+@requires_real
 def test_manifest_records_every_artifact(tmp_path: Path):
     result = _export(tmp_path, include_excel=False)
     payload = json.loads(result.manifest_path.read_text(encoding="utf-8"))

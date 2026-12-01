@@ -523,7 +523,8 @@ class TestExportResultStep(unittest.TestCase):
         def _drifty_runner(job):
             calls.append(dict(job))
             _write_deliverables(Path(job["output_dir"]), job["name"],
-                                int(job["synthesis"]), corrupt_role="frequency")
+                                int(job["synthesis"]), corrupt_role="frequency",
+                                case=str(job.get("case") or ""))
             return {"ok": True, "exit_code": 0, "code": "export", "message": "已生成"}
 
         path = self._book()
@@ -1005,6 +1006,39 @@ class TestExportRollbackFace(unittest.TestCase):
         self.assertIsNone(export_segments[0]["sql_path"])
         self.assertTrue(export_segments[0]["undo_hint"])
         self.assertEqual(report["rollback_gaps"], [])
+
+
+class TestExportResultProducts(unittest.TestCase):
+    """products 列（2026-12-01）：综合1 = Excel/IEC/湍流/风频；综合2/3 = Excel/IEC。"""
+
+    def test_column_registered_optional(self):
+        self.assertIn("products", eb.EXPORT_COLUMNS)
+        self.assertFalse(eb.EXPORT_COLUMNS["products"]["required"])
+
+    def test_blank_keeps_legacy_all_products(self):
+        base_dirs = [Path(tempfile.mkdtemp())]
+        base = {"case": GUID, "synthesis": 2,
+                "output-dir": str(Path(tempfile.mkdtemp()) / "out"), "_row": 2}
+        job, err = eb._export_job_from_row(base, None, base_dirs)
+        self.assertIsNone(err)
+        self.assertEqual(job["products"],
+                         ["excel", "iec", "frequency", "turbulence", "production"],
+                         "旧工作簿没有 products 列时不得静默少产物")
+
+    def test_explicit_products_parse_and_validate(self):
+        base_dirs = [Path(tempfile.mkdtemp())]
+        base = {"case": GUID, "synthesis": 1,
+                "output-dir": str(Path(tempfile.mkdtemp()) / "out"), "_row": 2}
+        job, err = eb._export_job_from_row(
+            dict(base, products="excel, iec"), None, base_dirs)
+        self.assertIsNone(err)
+        self.assertEqual(job["products"], ["excel", "iec"])
+        _job, err = eb._export_job_from_row(
+            dict(base, products="excel,bogus"), None, base_dirs)
+        self.assertIn("products 非法", err)
+        _job, err = eb._export_job_from_row(
+            dict(base, products="iec"), None, base_dirs)
+        self.assertIn("IEC 总结依赖 Excel", err)
 
 
 class TestExportResultSentAt(unittest.TestCase):

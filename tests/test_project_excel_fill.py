@@ -633,6 +633,39 @@ class TestBuildRowsMapping(unittest.TestCase):
         for sheet in fill.DROPPED_SHEETS:
             self.assertEqual(self.rows.get(sheet, []), [])
 
+    def test_export_rows_cover_only_first_three_syntheses(self):
+        """导出结果步只自动导出综合 1–3；Mapping（第 4 个）不生成导出行。"""
+        rows = self.rows["export-result"]
+        self.assertEqual([row["synthesis"] for row in rows], [1, 2, 3])
+        self.assertEqual([row["name"] for row in rows],
+                         ["SYNTH-m1", "SYNTH-m4", "SYNTH-m10"])
+        self.assertEqual(rows[0]["products"], "excel,iec,turbulence,frequency")
+        self.assertEqual(rows[1]["products"], "excel,iec")
+        self.assertEqual(rows[2]["products"], "excel,iec")
+        for row in rows:
+            self.assertEqual(row["case"], "SYNTH")
+            self.assertEqual(row["output-dir"],
+                             os.path.join("C:\\projects\\SYNTH", "04-WT输出"))
+            self.assertTrue(row["overwrite"])
+            self.assertIsNone(row["server-result"],
+                              "未声明 vault 形态时留空（本地直读语义）")
+
+    def test_export_rows_honor_server_result_and_output_dir_overrides(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS,
+            {"export_server_result": True,
+             "export_output_dir": "D:\\deliver"})
+        self.assertEqual(errors, [])
+        for row in rows["export-result"]:
+            self.assertTrue(row["server-result"])
+            self.assertEqual(row["output-dir"], "D:\\deliver")
+
+    def test_nonstandard_layout_has_no_export_rows(self):
+        rows, _warnings, _missing, errors = fill.build_rows(
+            _summary(), SYNTH_POINTS, {"synthesis_layout_standard": False})
+        self.assertEqual(errors, [])
+        self.assertEqual(rows.get("export-result"), [])
+
     def test_overrides_change_names(self):
         rows, _warnings, _missing, errors = fill.build_rows(
             _summary(), SYNTH_POINTS,

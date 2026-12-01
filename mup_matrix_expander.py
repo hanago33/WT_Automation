@@ -140,6 +140,10 @@ _NBSP = " "
 
 DIRECTION_COUNT = 16
 SPEED_BIN_COUNT = 59
+# 威布尔拟合均值 vs 存储算术均值的相对误差容差。内网真实 wind 数据 12/14 塔在
+# 2.09%–2.96%，旧的 2% 硬编码会把结构健康的结果全部拦下（2026-12-01 B2 取证）。
+# 4% 覆盖真实数据并留余量；如需更严可给 self_check(weibull_tol=...)。
+WEIBULL_MEAN_REL_ERR_TOL = 0.04
 DIRECTIONS: tuple[float, ...] = tuple(round(i * 22.5, 6) for i in range(DIRECTION_COUNT))
 SPEED_BINS: tuple[int, ...] = tuple(range(1, SPEED_BIN_COUNT + 1))
 
@@ -1267,10 +1271,14 @@ def verify_artifact(
     try:
         wrp = open_wrp(path)
         checks = self_check(wrp)
-        failed = [check.label for check in checks if not check.passed]
+        failed = [check for check in checks if not check.passed]
         if failed:
             format_ok = False
-            reasons.append(f"format: self_check failed for {failed[:5]}")
+            details = "; ".join(
+                f"{check.label}: {', '.join(check.failure_reasons())}"
+                for check in failed[:5])
+            more = "" if len(failed) <= 5 else f" (+{len(failed) - 5} more)"
+            reasons.append(f"format: self_check failed — {details}{more}")
         if format_ok:
             for label in wrp.wind_turbine_labels():
                 wrp.turbulence_matrix(label)
@@ -1595,6 +1603,7 @@ class SelfCheck:
     weibull_mean_rel_err: float
     missing_blocks: int
     weibull_checked: bool = False
+    weibull_tol: float = WEIBULL_MEAN_REL_ERR_TOL
 
     @property
     def passed(self) -> bool:
@@ -1604,8 +1613,31 @@ class SelfCheck:
             and abs(self.row_sum_min - 1000.0) <= 1.0
             and abs(self.row_sum_max - 1000.0) <= 1.0
             and abs(self.all_direction_sum - 1.0) <= 0.002
-            and self.weibull_mean_rel_err <= 0.02
+            and self.weibull_mean_rel_err <= self.weibull_tol
         )
+
+    def failure_reasons(self) -> list[str]:
+        """Human-readable criteria that failed, with the measured span.
+
+        2026-12-01 内网取证：真实风数据的威布尔拟合均值与存储算术均值相差
+        2.1%–3.0%，旧 2% 阈值把结构完全健康的 12/14 塔全部拦下。阈值放宽到
+        4%（覆盖真实分布 + 余量）；失败时给出 criterion + 实测值，避免二次跑
+        self_check 才知道原因。
+        """
+        out: list[str] = []
+        if self.missing_blocks:
+            out.append(f"missing_blocks={self.missing_blocks}")
+        if not self.weibull_checked:
+            out.append("weibull a/k 无效，未做均值校验")
+        if abs(self.row_sum_min - 1000.0) > 1.0 or abs(self.row_sum_max - 1000.0) > 1.0:
+            out.append(f"row_sum={self.row_sum_min:.4f}..{self.row_sum_max:.4f}‰ (要求 1000±1)")
+        if abs(self.all_direction_sum - 1.0) > 0.002:
+            out.append(f"all_direction_sum={self.all_direction_sum:.6f} (要求 1±0.002)")
+        if self.weibull_mean_rel_err > self.weibull_tol:
+            out.append(
+                f"weibull_mean_rel_err={self.weibull_mean_rel_err:.4%} "
+                f"(要求 ≤{self.weibull_tol:.2%})")
+        return out
 
     def to_dict(self) -> dict:
         data = {
@@ -1616,18 +1648,24 @@ class SelfCheck:
             "row_sum_max": self.row_sum_max,
             "all_direction_sum": self.all_direction_sum,
             "weibull_mean_rel_err": self.weibull_mean_rel_err,
+            "weibull_tol": self.weibull_tol,
             "missing_blocks": self.missing_blocks,
             "weibull_checked": self.weibull_checked,
             "passed": self.passed,
         }
+        if not self.passed:
+            data["failure_reasons"] = self.failure_reasons()
         return data
 
 
-def self_check(wrp: WrpFile, labels: Sequence[str] | None = None) -> list[SelfCheck]:
+def self_check(wrp: WrpFile, labels: Sequence[str] | None = None,
+               weibull_tol: float = WEIBULL_MEAN_REL_ERR_TOL) -> list[SelfCheck]:
     """Check every point using only internal WRP invariants.
 
     Catches wrong block indexing, unit changes and truncated cases before any
     GUI export is available.  It is not a substitute for a GUI gold sample.
+    ``weibull_tol`` is the allowed relative gap between the fitted Weibull
+    mean and the stored arithmetic mean (default 4%).
     """
 
     selected = list(labels) if labels else wrp.wind_turbine_labels()
@@ -1660,6 +1698,7 @@ def self_check(wrp: WrpFile, labels: Sequence[str] | None = None) -> list[SelfCh
                     weibull_mean_rel_err=1.0,
                     missing_blocks=1,
                     weibull_checked=False,
+                    weibull_tol=weibull_tol,
                 )
             )
             continue
@@ -1675,6 +1714,7 @@ def self_check(wrp: WrpFile, labels: Sequence[str] | None = None) -> list[SelfCh
                 weibull_mean_rel_err=rel_err,
                 missing_blocks=0,
                 weibull_checked=True,
+                weibull_tol=weibull_tol,
             )
         )
     return results

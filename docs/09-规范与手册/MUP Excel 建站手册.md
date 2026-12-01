@@ -7,6 +7,8 @@
 > 2026-11-23 增补：资料库扫描 + 多分幅 `geodata`/`stack`、vault 文件登记（§5.3、§5.4、§5.4.1）。
 > 2026-11-27 增补：链内全自动发送计算（`--send-cfd` / `--send-synthesis`，§5.9.1、
 > §2 链序、§3 红线），依据内网全链在第 11 步被「CFD 没有结果」拦死的实测。
+> 2026-12-01 增补：自动导出综合1–3（`products` 列、§5.13）、跳过等待综合4 Mapping
+> （`--skip-mapping-wait`、§5.9.1）、TI/TISD 缺失降级提示、结果下载 FTP 直连兜底。
 
 ## 1. 它是什么、不是什么
 
@@ -29,6 +31,7 @@
   **例外（2026-11-27 起，链内全自动）**：显式 `--send-cfd` / `--send-synthesis`
   （总控台第 3 步的两个勾选）时，链会在建完 CFD 后（进入 synthesis 之前）与建完综合后
   （export-result 之前）各发一批到集群，复用内网已验收的 `MupSendHost.exe`，见 §5.9.1。
+  另有 `--skip-mapping-wait`：综合1–3 前台等落库，`-Mapping` 交后台宿主，不阻塞导出。
 - 不是 GUI 等价物的完整替代。已落库字段有清单（见 §5），未覆盖的见 §7。
 
 ## 2. 一次运行的流程
@@ -265,6 +268,10 @@ python mup_excel_build.py --rollback-manifest _verify_out\try\excel_build_manife
   （导出之前）。复用 `MupSendHost.exe`；已有结果的对象跳过；作业派发后链失败不再自动
   回滚。`--send-login`（缺省取连接配置的登录名）、`--send-timeout-min`（缺省 240）、
   `--send-poll-seconds`（缺省 20）控制宿主。详见 §5.9.1。
+- `--skip-mapping-wait`（2026-12-01，与 `--send-synthesis` 同用）：综合1–3（名称不以
+  `-Mapping` 结尾）仍在前台批量发送并等落库，`-Mapping` 交独立后台宿主进程发送/等待，
+  本链不阻塞、直接导出 1–3；pid/日志/receipt 记入 `manifest.compute.mappingSend`。
+  名称无法区分时退回整批等待并告警。详见 §5.9.1。
 - `--owner-login`（2026-11-27）：写库时 `OwnerId`/`CreatorId` 用的 MUP 登录名。优先级
   `--owner-login` > `--send-login` > 环境变量 `MUP_OWNER_LOGIN` > 连接配置的 MUP 登录名；
   解析出的值通过 `MUP_OWNER_LOGIN` 环境变量交给每个写者子进程，并记进报告
@@ -1038,6 +1045,25 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 > **为什么综合必须排在大风场之后**：`wake-large-park-computation` 改的是综合的计算输入，
 > 先发综合等于发掉一份旧输入。
 
+**跳过等待综合4 Mapping（`--skip-mapping-wait`，2026-12-01）**
+
+全链标准版式会建 3 条 `-m1/-m4/-m10` 与 1 条 `-Mapping`。Mapping 的绘图计算最慢，但
+综合1–3 的导出不依赖它。勾选「发送综合计算」旁边的「跳过等待综合4 Mapping」后：
+
+- 名称不以 `-Mapping` 结尾的综合仍在前台批量发送并等待落库，随后照常导出；
+- `-Mapping` 交独立后台宿主进程（`mup_send_host.spawn_detached`）发送/等待，本链不阻塞；
+  pid/日志/receipt 记入 `manifest.compute.mappingSend`，向导的一句话结论会提示「已交后台」；
+- 派发前只读 `WROutputs.ExecutionStatus/ErrorCode`：`2` 且 `ErrorCode` 空=已有结果、
+  `1`=正在计算、`2` 且 `ErrorCode` 非空=上次已终止，均不重发；读不到或状态不明
+  **不猜、不派发**（只告警）；
+- 无法按名称区分 Mapping（resume 跳过建项、名称不含 `-Mapping`）时，退回原来的整批
+  发送/等待并告警——不拿综合号猜；
+- 后台拉起失败只告警，不阻断综合1–3 的导出。
+
+> Mapping 的「风速云图」交付物（MUP「可视化 → 综合结果 → 平均风速」）目前只能走 MUP
+> GUI 的「导出 Google Earth」（`MTDWRAAnalysisExportGoogleEarth`，产出 `{name}_S{n}.kmz`）；
+> 离线五件套没有该产物，所以链内不自动导出 Mapping。
+
 **怎么发（不重新手搓）**
 
 - 复用内网已验证的宿主通路：`tools/mup_host/MupSendHost.exe` + `mup_send_host.py`
@@ -1242,8 +1268,10 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 - **「使用湍流数据」自动勾选（2026-12-01 用户口径）**：生成器按项目文件夹每塔的
   TI/TISD 文件判定；同一座测风塔**同时有 TI 与 TISD** 时，种子行写
   `element-use-turbulence <塔>=true`（对应 `--element-use-turbulence`，即综合设置里
-  该气象参考点的「使用湍流数据」勾选）。写者对显式 true 有库内矩阵硬门：该气象该
-  高度没有 TI/TISD 行会在写库前 fail-closed——导入失败会报错，而不是静默保持未勾选。
+  该气象参考点的「使用湍流数据」勾选）。写者对显式 true 但库内没有 TI/TISD 的塔
+  **不阻断**：自动按 `UseTurbulence=0` 写库，并在链日志/报告的 warnings 里提示原因和
+  补数据的方法（2026-12-02 用户口径：有气象数据但没有实测湍流矩阵的项目也要能算）；
+  需要湍流结果时先导入该气象该高度的 TI/TISD，或显式关闭该塔的勾选以消除提示。
   只有单个矩阵、或没找到对应文件的塔不写该列，仍由写者按库内数据自动判定。
   文件识别与文件夹扫描器同口径（`mup_weather_files`），接受 `-TI-2019.txt`、
   ` TISD.txt`、`-tis.txt` 等分隔/年份写法；按塔归属依次认
@@ -1477,8 +1505,9 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 | `case` | str | | CaseGUID 或站点名（Vault 身份链令牌，优先于 `site`） |
 | `site` | str | | `case` 缺省时的令牌；再缺省走 `default_site` |
 | `synthesis` | int | ✔ | `{CaseGUID}_synthesis_{n}.wrp` 的 `n` |
-| `output-dir` | path | ✔ | 五件套 + manifest 落盘目录 |
-| `name` | str | | 输出文件名前缀；不允许路径分隔符/盘符 |
+| `output-dir` | path | ✔ | 所选产物 + manifest 落盘目录（生成器自动行=<项目>/04-WT输出） |
+| `name` | str | | 输出文件名前缀；不允许路径分隔符/盘符。同目录多行必须唯一（manifest 用它命名） |
+| `products` | str | | 逗号分隔的产物：`excel,iec,frequency,turbulence,production`；留空=旧语义五件套全导出。自动行按综合号显式写：综合1=`excel,iec,turbulence,frequency`，综合2/3=`excel,iec`。`iec` 依赖 `excel`（IEC 总结与总表同一轮生成） |
 | `context` | path | | ExportContext JSON；缺省尝试从 LocalDB 构建 |
 | `overwrite` | bool | | 输出已存在时是否覆盖（缺省拒） |
 | `production-kind` | enum | | 发电量口径：`with_wake` / `with_curtailment` / `with_wake_and_curtailment` / `without_wake_and_curtailment`；留空=写者默认 `with_wake`。**写者没有 `without_wake` 别名**，只能用规范词汇 |
@@ -1486,6 +1515,19 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 | `wait-synthesis-timeout-min` | float | | apply 时在**导出前**等待该 Case 下 `synthesis` 号对应的综合算完，最长 N 分钟；留空/非正数 = 不等（旧行为）。超时/失败/取消均停链，并在 `step.waits` 给出状态与 ErrorCode |
 | `wait-synthesis-poll-seconds` | int | | 等待综合的轮询间隔秒（默认 30，最小 1）；只读 SELECT |
 | `server-result` | bool | | `true`=综合结果字节只在服务器库的 FTP vault：导出前先用宿主 fetch 模式把该综合的 `.wrp` 下载到 `<output-dir>/_server_fetch`（只读；大小/MD5 复核）再解析；缺省 `false`=读本地 vault。vault 地址/凭据只走连接配置环境变量，不写进工作簿 |
+
+**自动导出行（2026-12-01）**：`mup_project_excel_fill` 在标准版式综合页生成后，自动写
+综合 1–3 的 `export-result` 行（第 4 条 `-Mapping` 不写）：
+
+| 综合 | `products` | 交付物 |
+|---|---|---|
+| 综合1（`-m1`） | `excel,iec,turbulence,frequency` | Excel 总表 + IEC 总结 + 湍流强度 TXT + 风频矩阵 TXT |
+| 综合2（`-m4`） | `excel,iec` | Excel 总表 + IEC 总结 |
+| 综合3（`-m10`） | `excel,iec` | Excel 总表 + IEC 总结 |
+
+`name` 取综合名（同目录唯一），`overwrite=true`（重跑覆盖上次同名交付物），输出目录缺省
+`<项目工作目录>/04-WT输出`；连接配置的 vault 是 `ftp://` 时自动置 `server-result=true`，
+让导出先经 fetch 通道下载 `.wrp`。两枚 TXT 只渲染风电机组（测风塔不导出，MUP 口径）。
 
 行语义：只能指向 Vault 里**已有真实计算产物**的工程。数据层永不实跑综合，
 本链新建站点不会有 `.wrp`，给它们配导出行只会得到 failed 停链。
@@ -1496,8 +1538,12 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 把 `.wrp` 落到 `<output-dir>/_server_fetch`（下载目录是缓存，通道内部 `overwrite=True`），
 逐文件复核大小与 `Files.Hash`（16 字节 MD5）后才调用 `export_case(wrp_path=...)`。
 `_server_fetch/fetch_receipt.json` 保留逐文件证据，manifest 的 `calls[].fetch` 记摘要。
-dry-run **只读元数据**（有 `.wrp` 且 `RemoteStatus=Alive(0)`；不下载、不建目录），
-所以 dry-run 通过仍不等于字节可拉；harness 覆盖了通道与选择，真实 FTP 首验仍需内网。
+`mup_result_fetch` 的通道可选 `auto|host|ftp`（CLI `--transport`）：`auto`（缺省）先用宿主，
+宿主失败/未回传全部文件时自动改走 Python `ftp` 直连（`mup_ftp_vault`，TYPE I），
+下载后仍按库 `Size`/`Hash` 复核——这是内网宿主 `Resolve` 对真实 `.wrp` 报 550 时的兜底。
+dry-run **只读元数据**（有 `.wrp` 且 `RemoteStatus=Alive(0)`；不下载、不建目录，也不验证
+真实 FTP 通道），所以 dry-run 通过仍不等于字节可拉；harness 覆盖了通道与选择，真实 FTP
+首验仍需内网。
 FTP 地址、认证只在 `MUP_SEND_VAULT_URI` 等环境变量/连接配置里，绝不进工作簿。
 
 **导出前等待（`wait-synthesis-*`，可选，仅 apply）**：填了正数的超时后，本行先只读
@@ -1582,11 +1628,14 @@ GUI 会话在数据层被外部写入后如何感知、何时刷新，没有取�
 （`mup_project_excel_fill.build_rows`）注入模板副本，再交给 `run_chain`。
 这张映射表是「项目文件夹 → Excel」的唯一解释权所在，改它等于改业务口径。
 
-**生成的 11 个板块**：`project` / `site` / `terrain` / `roughness` / `weather` /
-`turbine` / `element` / `config` / `mapping` / `cfd` / `synthesis`。
-模板里的 `curtailment` / `large-park` / `export-result` 三张 sheet 会被**删掉**
-（不是留空表头）：留一张零数据行的空 sheet 等于声明了这一步却产不出东西，
-`run_chain` 会当 skipped 的空声明记一笔，而模板里那些行还指向本项目不存在的对象。
+**生成的 12 个板块**：`project` / `site` / `terrain` / `roughness` / `weather` /
+`turbine` / `element` / `config` / `mapping` / `cfd` / `synthesis` / `export-result`。
+模板里的 `curtailment` / `large-park` 两张 sheet 会被**删掉**（不是留空表头）：留一张零
+数据行的空 sheet 等于声明了这一步却产不出东西，`run_chain` 会当 skipped 的空声明记一笔，
+而模板里那些行还指向本项目不存在的对象。
+
+`export-result`（2026-12-01）先删模板样例行（模板行指向 `E2E_SYNTHESIS`），标准版式
+综合页生成后按综合 1–3 重写导出行；非标准版式（单张综合）不生成，整张 sheet 删除。
 
 **综合按生产版式生成 4 行**（`synthesis_layout_standard=true`，默认）：
 3×Nomapping（`m=1` 自建 + 两个克隆改 Wohler 为 4/10）+ 1×Mapping（自建，带绘图）；
@@ -1749,7 +1798,7 @@ PowerShell 300s 等超时仍在）；需要这条硬边界或用子进程排障�
 | `real` 列读回带 `0001` 尾巴 | SQL Server 单精度表示 | 按数值语义比较 |
 | 综合优先级「不落库」 | 实测 GUI/库均无优先级列 | 不提供该列 |
 | MultiMeso 权重、极风忽略风向 | 库内无对应对象 / 0 行，写者无子表能力 | 未覆盖，能力缺口见 `_dispatch` 审计 |
-| `export-result` 对新建站点必然 failed | 没有 `.wrp` | 只对已有计算产物的工程配导出 |
+| `export-result` 对新建站点 failed | 综合还没算完/没发送，Vault 里没有 `.wrp`（标准版式现在会自动配综合1–3 的导出行） | 勾选「发送综合计算」让综合先算完再导出；只建库不导出时勾「跳过综合」 |
 | `large-park` 找不到工作区 | 多 `local_*` 工作区 | 显式给 `--mup-vault-root` |
 | 站名/描述含非 ASCII | 曾因 `N'...'` 代码页出错 | 已改为 UTF-16LE hex，写后逐字回读校验 |
 | 站名/工程名含 `|` 曾报 verify_failed 但行已提交 | `project`/`site` 写后校验把裸文本列选进了 `|` 分列输出通道，值里的 `|` 把一行拆成多段（P0-5 前实测 9 列读成 10 列） | P0-5 起 verify 不再取裸文本列：文本判等一律库内回 0/1（`_sql_text_eq`）；且 verify 失败会自动执行 rollback（P2-C），无需手工清理 |

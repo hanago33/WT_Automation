@@ -225,19 +225,21 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
         self.assertEqual(cc["EL-M2"]["UseTurbulence"], "1")
 
-    def test_explicit_true_without_ti_fails_closed(self):
-        """M2 无 TI/TISD，显式 true -> fail-closed（问答第10期硬门）。"""
+    def test_explicit_true_without_ti_degrades_to_zero_with_warning(self):
+        """M2 无 TI/TISD，显式 true -> 降级 0 + 提示（2026-12-01 口径：不阻断）。"""
         spec = two_mast_spec(element_use_turbulence=["M2=true"])
         result, _ = build_two_mast(spec)
-        self.assertFalse(result.ok)
-        self.assertIn("显式要求 UseTurbulence=1", result.message)
-        self.assertIn("M2_2020", result.message)
-        self.assertIn("125.0", result.message)
-        self.assertIn("问答第10期", result.message)
-        self.assertIn("TI/TISD", result.message)
-        self.assertIn("mup_weather_import.py", result.message)
-        self.assertIn("--element-use-turbulence M2=false", result.message)
-        self.assertIn("fail-closed", result.message)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M2"]["UseTurbulence"], "0")
+        msg = " ".join(w["message"] for w in result.data["warnings"])
+        self.assertIn("已自动按 UseTurbulence=0 写入", msg)
+        self.assertIn("M2_2020", msg)
+        self.assertIn("125.0", msg)
+        self.assertIn("TI/TISD", msg)
+        self.assertIn("mup_weather_import.py", msg)
+        self.assertIn("--element-use-turbulence M2=false", msg)
+        self.assertNotIn("fail-closed", msg)
 
     def test_explicit_true_with_ti_writes_one(self):
         """M1 有 TI/TISD，显式 true -> 1（硬门放行）。"""
@@ -255,16 +257,18 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         cc = _cc_by_element(result.data["plan_obj"].sql)
         self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
 
-    def test_use_turbulence_flag_true_without_ti_fails_closed(self):
-        """--use-turbulence 1（参考行显式 true）无 TI -> fail-closed。"""
+    def test_use_turbulence_flag_true_without_ti_degrades_to_zero(self):
+        """--use-turbulence 1（参考行显式 true）无 TI -> 降级 0 + 提示。"""
         db = TwoMastSeedDb(ti={"M1": False, "M2": False})
         spec = two_mast_spec(use_turbulence=True)
         result, _ = build_two_mast(spec, db=db)
-        self.assertFalse(result.ok)
-        self.assertIn("显式要求 UseTurbulence=1", result.message)
-        self.assertIn("testMESO", result.message)
-        self.assertIn("80.0", result.message)
-        self.assertIn("问答第10期", result.message)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
+        msg = " ".join(w["message"] for w in result.data["warnings"])
+        self.assertIn("已自动按 UseTurbulence=0 写入", msg)
+        self.assertIn("testMESO", msg)
+        self.assertIn("80.0", msg)
 
     def test_use_turbulence_flag_true_with_ti_writes_one(self):
         db = TwoMastSeedDb(ti={"M1": True, "M2": False})
@@ -290,18 +294,20 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")   # 参考行被显式关闭
         self.assertEqual(cc["EL-M2"]["UseTurbulence"], "0")   # 自动判定（无 TI）
 
-    def test_reference_tower_map_true_without_ti_fails_closed(self):
+    def test_reference_tower_map_true_without_ti_degrades_to_zero(self):
         """回归：--element-use-turbulence M1=true（参考塔、未传 --use-turbulence）
-        也是显式 true——无 TI/TISD 时同样 fail-closed，不因 is_ref 漏门写 1。"""
+        无 TI/TISD 时降级 0 + 提示，不因 is_ref 漏判。"""
         db = TwoMastSeedDb(ti={"M1": False, "M2": False})
         spec = two_mast_spec(element_use_turbulence=["M1=true"])
         result, _ = build_two_mast(spec, db=db)
-        self.assertFalse(result.ok)
-        self.assertIn("显式要求 UseTurbulence=1", result.message)
-        self.assertIn("M1", result.message)
-        self.assertIn("testMESO", result.message)
-        self.assertIn("问答第10期", result.message)
-        self.assertIn("fail-closed", result.message)
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
+        msg = " ".join(w["message"] for w in result.data["warnings"])
+        self.assertIn("已自动按 UseTurbulence=0 写入", msg)
+        self.assertIn("M1", msg)
+        self.assertIn("testMESO", msg)
+        self.assertIn("--element-use-turbulence M1=false", msg)
 
     def test_reference_tower_map_true_with_ti_writes_one(self):
         """同条件 TI 存在 -> 参考行按 map 显式值写 1（硬门放行）。"""
@@ -336,15 +342,17 @@ class TestSeedMultiMastPlan(unittest.TestCase):
         cc = _cc_by_element(result.data["plan_obj"].sql)
         self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
 
-    def test_scalar_true_beats_reference_map_false_without_ti(self):
-        """交叉优先级：scalar=True 胜出参考塔 map=false，无 TI 时仍硬门拒绝。"""
+    def test_scalar_true_beats_reference_map_false_without_ti_degrades(self):
+        """交叉优先级：scalar=True 胜出参考塔 map=false，无 TI 时降级 0 + 提示。"""
         db = TwoMastSeedDb(ti={"M1": False, "M2": False})
         spec = two_mast_spec(use_turbulence=True,
                              element_use_turbulence=["M1=false"])
         result, _ = build_two_mast(spec, db=db)
-        self.assertFalse(result.ok)
-        self.assertIn("显式要求 UseTurbulence=1", result.message)
-        self.assertIn("--use-turbulence 0", result.message)   # scalar 通道的关闭选项
+        self.assertTrue(result.ok, result.message)
+        cc = _cc_by_element(result.data["plan_obj"].sql)
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
+        msg = " ".join(w["message"] for w in result.data["warnings"])
+        self.assertIn("--use-turbulence 0", msg)   # scalar 通道的关闭选项
 
     def test_scalar_true_beats_reference_map_false_with_ti(self):
         """同条件 TI 存在 -> scalar 胜出写 1。"""

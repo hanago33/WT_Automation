@@ -1606,6 +1606,18 @@ class TestWriterCallWarnings(unittest.TestCase):
         self.assertEqual(eb._writer_call_warnings({}), [])
         self.assertEqual(eb._writer_call_warnings(None), [])
 
+    def test_surfaces_structured_writer_warnings(self):
+        """data.warnings（成功路径降级提示）进链级 warnings；无 message 的条目跳过。"""
+        self.assertEqual(
+            eb._writer_call_warnings({"warnings": [
+                {"message": "已自动按 UseTurbulence=0 写入"},
+                {"code": "no_message"},
+                "字符串告警",
+                "字符串告警",
+            ]}),
+            ["已自动按 UseTurbulence=0 写入", "字符串告警"])
+        self.assertEqual(eb._writer_call_warnings({"warnings": "x"}), [])
+
     def test_surfaces_writer_notes_without_duplicating(self):
         # 大风场把「非密度推力曲线 GUI 显示为空」写进 data.notes 与 plan.notes；
         # 两处同一句只报一次（链级 warnings 不该被重复刷屏）。

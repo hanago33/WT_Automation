@@ -3101,37 +3101,30 @@ def build_plan(spec: SynthesisSpec, db: str,
     effective_use_turbulence = _bool_token(ref_cc_lit["UseTurbulence"])
     effective_height = _float_token(ref_cc_lit.get("SelectedHeight"))
 
-    # 显式 --use-turbulence 1 的 TI/TISD 硬门（问答第10期）：克隆路径只校验**显式
-    # 覆盖**，纯继承源对象不动（源状态是权威，不重新解释）。放在 P2-4 NULL 守卫
-    # 之后（两者都先于任何 INSERT，源数据不完整的报错优先出现）；TI 查询复用
-    # 模块级 _has_ti_tisd，与 seed 同一条 SQL。
+    # 显式 --use-turbulence 1 但库内没有 TI/TISD：按用户 2026-12-01 口径**不阻断**
+    # 综合计算，降级为 UseTurbulence=0 并给提示。厂商帮助（问答第10期）只说明
+    # 「没有湍流强度矩阵时该选项不可用」，并没有要求把整个建综合环节判失败。
     if spec.use_turbulence is True:
         raw_clim = _text_from_literal(ref_cc_lit.get("Climatology_Id", ""))
+        downgrade_reason = None
         if raw_clim is None:
-            return mw.ImportResult(
-                False, mw.ImportCode.INPUT,
-                f"克隆源 {source['name']} 的参考气象配置行 {src_ref_cc_id} 的 Climatology_Id "
-                "为 NULL，无法校验 UseTurbulence=1 所需的 TI/TISD（fail-closed，未写库）")
-        if not raw_clim:
-            return mw.ImportResult(
-                False, mw.ImportCode.INPUT,
-                f"克隆源 {source['name']} 的参考气象配置行 {src_ref_cc_id} 的 Climatology_Id "
-                "为空/无法还原，无法校验 UseTurbulence=1 所需的 TI/TISD（fail-closed，未写库）")
-        if effective_height is None:
-            return mw.ImportResult(
-                False, mw.ImportCode.INPUT,
-                f"克隆源 {source['name']} 的参考气象配置行 {src_ref_cc_id} 的 SelectedHeight "
-                "为 NULL，无法校验 UseTurbulence=1 所需的 TI/TISD；可用 --height 显式给值"
-                "（fail-closed，未写库）")
-        if not _has_ti_tisd(db, raw_clim, effective_height):
-            return mw.ImportResult(
-                False, mw.ImportCode.INPUT,
-                f"克隆源 {source['name']} 的参考气象 {raw_clim} 在高度 {effective_height}m "
-                "没有导入湍流强度 TI/TISD（ClimatologyTurbulences / "
-                "ClimatologyTurbulenceStandardDeviations 均无行），显式 --use-turbulence 1 "
-                "不能落库。厂商口径（问答第10期）：综合计算的设置里没有湍流强度矩阵就不能"
-                "勾选使用湍流数据。修复方向：去掉 --use-turbulence 覆盖（继承源值），"
-                "或先给源气象导入 TI/TISD 再克隆。（fail-closed，未写库）")
+            downgrade_reason = "参考气象配置行的 Climatology_Id 为 NULL，无法确认 TI/TISD"
+        elif not raw_clim:
+            downgrade_reason = "参考气象配置行的 Climatology_Id 为空/无法还原，无法确认 TI/TISD"
+        elif effective_height is None:
+            downgrade_reason = ("参考气象配置行的 SelectedHeight 为 NULL，无法确认 TI/TISD"
+                                "；可用 --height 显式给值")
+        elif not _has_ti_tisd(db, raw_clim, effective_height):
+            downgrade_reason = (
+                f"参考气象 {raw_clim} 在高度 {effective_height}m 没有导入湍流强度 TI/TISD"
+                "（ClimatologyTurbulences / ClimatologyTurbulenceStandardDeviations 均无行）")
+        if downgrade_reason:
+            warnings.append({"message":
+                             f"已忽略 --use-turbulence 1：克隆源 {source['name']} 的"
+                             f"{downgrade_reason}。本次克隆按 UseTurbulence=0 写入，"
+                             "综合计算照常进行；如需湍流结果，请先给该气象导入 TI/TISD"})
+            ref_cc_lit["UseTurbulence"] = _num(0)
+            effective_use_turbulence = False
 
     # 时序链接行（P2-1）：**temporal 用哪些塔由源对象的显式选择决定**——用户口径是
     # 「计算时序时人为指定参考塔（代表性最好的塔）」或「选时序完全重合的塔」，克隆时
@@ -4171,9 +4164,8 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
                 f"{len(heights)} 个高度 {heights}（无法判断用哪个，fail-closed）")
         # UseTurbulence 优先级：--use-turbulence（只对参考行，最高）→ 按塔显式覆盖 →
         # TI/TISD 自动判定。单塔旧路径（没有任何按塔参数）保持「未勾即 0」且不查 TI 表。
-        # 显式 true 是 TI/TISD 硬门（问答第10期）：没有湍流强度矩阵的库该选项不可用，
-        # 所以显式 true 必须数据支撑——单独查一次 TI/TISD，查不到就 fail-closed，
-        # 不写 UseTurbulence=1；显式 false 永远允许（有 TI/TISD 也不用，不查表）。
+        # 显式 true 但库内没有 TI/TISD 时**只提示并降级为 0**（2026-12-01 用户口径）：
+        # 没有实测湍流矩阵的项目很常见，不能让综合建项失败；显式 false 永远允许。
         # explicit_true 在每个胜出分支内赋值，与优先级链严格同源：两条显式通道
         # （参考行 --use-turbulence 与按塔 map，对参考塔同样生效）都受门约束。
         explicit_true = False
@@ -4188,19 +4180,20 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         else:
             use_turbulence = False
         if explicit_true and not _has_turbulence(clim_id, height):
-            # 关闭选项按触发通道给：参考行 scalar 胜出时（优先级最高，压过按塔值）
-            # 只提 --use-turbulence 0；按塔 map 胜出时只提该塔的 --element-use-turbulence。
+            # 用户 2026-12-01 口径：库内没有 TI/TISD 时只提示并自动取消勾选，
+            # 不阻断综合计算（真实项目存在「有气象但没有实测湍流矩阵」的情况）。
             if is_ref and spec.use_turbulence is not None:
                 off_hint = "--use-turbulence 0（参考行 scalar 优先于按塔值）"
             else:
                 off_hint = f"--element-use-turbulence {element['label']}=false"
-            raise PreconditionError(
-                f"测风塔 {element['label']} 显式要求 UseTurbulence=1，但气象 {clim_name} "
-                f"在高度 {height}m 没有导入湍流强度 TI/TISD（ClimatologyTurbulences / "
-                "ClimatologyTurbulenceStandardDeviations 均无行）。厂商口径（问答第10期）："
-                "综合计算的设置里没有湍流强度矩阵就不能勾选使用湍流数据。两个修复方向："
-                "① 先用 mup_weather_import.py 导入该气象该高度的 TI/TISD；"
-                f"② 或显式关闭（{off_hint}）。（fail-closed，未写库）")
+            warnings.append({"message":
+                             f"测风塔 {element['label']} 要求 UseTurbulence=1，但气象 {clim_name} "
+                             f"在高度 {height}m 没有导入湍流强度 TI/TISD（ClimatologyTurbulences / "
+                             "ClimatologyTurbulenceStandardDeviations 均无行）。已自动按 "
+                             "UseTurbulence=0 写入，综合计算照常进行。如需湍流结果："
+                             "① 先用 mup_weather_import.py 导入该气象该高度的 TI/TISD；"
+                             f"② 或显式关闭（{off_hint}）消除此提示"})
+            use_turbulence = False
         keys = key_map.get(element["element_id"]) or []
         if len(keys) != 1:
             raise PreconditionError(

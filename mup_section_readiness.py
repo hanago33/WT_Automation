@@ -159,10 +159,22 @@ def _check_export_result_outputs(params):
         return (STATUS_UNKNOWN, None, "synthesis={!r} 不是整数".format(synthesis))
     try:
         names = mup_offline_export.build_output_names(name, synthesis)
-    except Exception as exc:  # noqa: BLE001 — 命名规则异常按 unknown，不伪装成缺文件
-        return (STATUS_UNKNOWN, None, "build_output_names 失败：{}".format(exc))
+        raw_products = params.get("products")
+        if raw_products:
+            if isinstance(raw_products, str):
+                raw_products = [part.strip() for part in raw_products.split(",")
+                                if part.strip()]
+            product_roles = mup_offline_export.output_roles_for_products(
+                raw_products, synthesis)
+        else:
+            # 旧调用（不带 products）保持五件套+manifest 契约；manifest 里记过
+            # products 的新产物也可由调用方显式传入。
+            product_roles = ["frequency", "turbulence", "production",
+                             "synthesis", "iec"]
+    except Exception as exc:  # noqa: BLE001 — 命名/产物规则异常按 unknown，不伪装成缺文件
+        return (STATUS_UNKNOWN, None, "命名/产物规则失败：{}".format(exc))
 
-    roles = ("frequency", "turbulence", "production", "synthesis", "iec", "manifest")
+    roles = tuple(product_roles) + ("manifest",)
     base = Path(output_dir)
     missing_files: list[str] = []
     present = 0
@@ -176,7 +188,7 @@ def _check_export_result_outputs(params):
             # 不按 ready 放行，boundary 写明漂移本身（修探针/导出两侧任一即可消除）。
             return (STATUS_MISSING, present,
                     "命名规则漂移：build_output_names({!r}, {}) 缺 role={}，"
-                    "六件交付物契约不完整（fail-closed，不按 ready 放行）".format(
+                    "所选交付物契约不完整（fail-closed，不按 ready 放行）".format(
                         name, synthesis, role))
         path = base / filename
         paths[role] = path

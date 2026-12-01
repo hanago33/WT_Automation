@@ -1232,6 +1232,11 @@ class WizardPanelHarness(unittest.TestCase):
             json.dump({"compute": {"jobs": {"cfd": {"1": {}}, "wra": {"2": {}}}}}, fh)
         self.assertEqual(
             WT_Launcher.LauncherApp._wizard_resume_dispatch_state(tmp), (True, True))
+        # 跳过等待 Mapping 时后台作业记在 jobs.mapping：也算综合已派发，续跑不重发。
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"compute": {"jobs": {"mapping": {"3": {}}}}}, fh)
+        self.assertEqual(
+            WT_Launcher.LauncherApp._wizard_resume_dispatch_state(tmp), (False, True))
         # 没有 manifest / 坏 JSON / 空目录 → 按未派发处理，不误跳过发送。
         self.assertEqual(
             WT_Launcher.LauncherApp._wizard_resume_dispatch_state(

@@ -1392,6 +1392,47 @@ class TestHostErrorExcerpt(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # P0-3：等待宿主期间可取消（「停止全链构建」）
 # ---------------------------------------------------------------------------
+class TestSpawnDetached(unittest.TestCase):
+    """跳过等待 Mapping 的后台派发：独立进程、口令不进 argv、立即返回。"""
+
+    def test_cli_argv_carries_no_secret_and_returns_pid(self):
+        captured = {}
+
+        class _Proc:
+            pid = 4321
+
+        def _popen(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["kwargs"] = kwargs
+            return _Proc()
+
+        tmp = tempfile.mkdtemp(prefix="msh_detach_")
+        try:
+            with mock.patch.object(msh.subprocess, "Popen", side_effect=_popen):
+                record = msh.spawn_detached(
+                    "wra", db="MUPLocalDb_x_verify", case="CASE-GUID",
+                    subject="SUBJECT-GUID", login="tester",
+                    log_path=os.path.join(tmp, "host.log"),
+                    receipt_path=os.path.join(tmp, "receipt.json"),
+                    timeout_min=5, poll_seconds=2, insecure_tls=True)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(record["pid"], 4321)
+        self.assertEqual(record["receipt"],
+                         os.path.join(tmp, "receipt.json"))
+        cmd = captured["cmd"]
+        self.assertEqual(cmd[2], "wra", "CLI 用子命令，不是 --kind")
+        self.assertIn("--apply", cmd)
+        self.assertIn("--receipt", cmd)
+        self.assertIn("--insecure-tls", cmd)
+        joined = " ".join(cmd).lower()
+        for word in ("password", "pwd", "secret"):
+            self.assertNotIn(word, joined)
+        env = captured["kwargs"]["env"]
+        self.assertIsInstance(env, dict)
+        self.assertIsNotNone(captured["kwargs"]["stdout"])
+
+
 class TestSpawnHostCancel(unittest.TestCase):
     def test_default_behavior_unchanged(self):
         tmp = tempfile.mkdtemp(prefix="msh_spawn_")
