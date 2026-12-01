@@ -2293,6 +2293,78 @@ class TestSeedMultimastClimatologyPrecheck(unittest.TestCase):
         self.assertNotIn("--clone-from", argv)
         self.assertIn("--element-climatology", argv)
 
+    def test_conflict_clone_aligns_configuration_to_workbook_source(self):
+        """2026-12-01 内网第二处失败：克隆行继承模板 configuration=CEC（含绘图），
+        克隆源（Nomapping 种子）快照覆盖不了 → 写者「元素快照未覆盖所选配置」。
+
+        克隆源在同一工作簿时，链按源行把 configuration 与 wake-mapping-computation
+        对齐（第 1–3 个综合都不带绘图）；旧工作簿无需手改。
+        """
+        tables = self._tables({})          # 第一条 Nomapping 种子（m=1）
+        source = tables["synthesis"][0]
+        source["wake-mapping-computation"] = 0
+        clone = {"site": "样例站", "name": "WT自动化测试-m4", "_row": 3,
+                 "seed": True, "clone-from": "WT自动化测试",
+                 "configuration": "CaseElementConfiguration",
+                 "reference-climatology": "M1", "height": 80,
+                 "wake-mapping-computation": 1}
+        tables["synthesis"] = [source, clone]
+        _errors, warnings = eb.validate_tables(tables, [])
+        conflict = [item for item in warnings if "判为克隆" in item]
+        self.assertEqual(len(conflict), 1, warnings)
+        self.assertIn("对齐（Nomapping）", conflict[0])
+        argvs = eb.build_argv("synthesis", tables["synthesis"], "MUPLocalDb_x_verify",
+                              False, "样例站", [], None, None)
+        clone_argv = next(item for item in argvs if "WT自动化测试-m4" in item)
+        self.assertNotIn("--seed", clone_argv)
+        self.assertIn("--clone-from", clone_argv)
+        config = clone_argv[clone_argv.index("--configuration") + 1]
+        self.assertEqual(config, "Nomapping")
+        wake = clone_argv[clone_argv.index("--wake-mapping-computation") + 1]
+        self.assertEqual(wake, "0")
+
+    def test_cleared_seed_clone_row_default_config_aligns_to_source(self):
+        """手清 seed 后仍是默认配置的克隆行：按同工作簿源对齐（告警，不静默）。"""
+        tables = self._tables({})
+        source = tables["synthesis"][0]
+        source["wake-mapping-computation"] = 0
+        clone = {"site": "样例站", "name": "WT自动化测试-m4", "_row": 3,
+                 "seed": None, "clone-from": "WT自动化测试",
+                 "configuration": None, "wake-mapping-computation": 1}
+        tables["synthesis"] = [source, clone]
+        errors, warnings = eb.validate_tables(tables, [])
+        self.assertEqual([item for item in errors if "克隆" in item], [])
+        hit = [item for item in warnings if "已按同工作簿克隆源对齐" in item]
+        self.assertEqual(len(hit), 1, warnings)
+        argvs = eb.build_argv("synthesis", tables["synthesis"], "MUPLocalDb_x_verify",
+                              False, "样例站", [], None, None)
+        clone_argv = next(item for item in argvs if "WT自动化测试-m4" in item)
+        self.assertEqual(clone_argv[clone_argv.index("--configuration") + 1],
+                         "Nomapping")
+        self.assertEqual(
+            clone_argv[clone_argv.index("--wake-mapping-computation") + 1], "0")
+
+    def test_clone_row_explicit_config_mismatch_blocks_before_chain(self):
+        """显式选了克隆源覆盖不了的配置：validate 按 config 页元素清单报缺项。
+
+        默认配置名（CaseElementConfiguration）的行由链按源对齐（见上一条）；这里用
+        自定义配置名，证明「覆盖不了」在 validate 阶段就报，而不是综合步才失败。
+        """
+        tables = self._tables({})
+        source = tables["synthesis"][0]
+        tables["config"].append({"site": "样例站", "name": "WithDrawing",
+                                 "elements": "CS2512960,CS2536,WT1,Mapping1",
+                                 "_row": 3})
+        clone = {"site": "样例站", "name": "WT自动化测试-m4", "_row": 3,
+                 "seed": None, "clone-from": "WT自动化测试",
+                 "configuration": "WithDrawing"}
+        tables["synthesis"] = [source, clone]
+        errors, _warnings = eb.validate_tables(tables, [])
+        hit = [item for item in errors if "超出克隆源" in item]
+        self.assertEqual(len(hit), 1, errors)
+        self.assertIn("缺 1 个元素", hit[0])
+        self.assertIn("Mapping1", hit[0])
+
 
 if __name__ == "__main__":
     unittest.main()

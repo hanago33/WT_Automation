@@ -1915,9 +1915,17 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         nomapping_seed["wake-mapping-computation"] = 0
         rows["synthesis"] = [nomapping_seed]
         for index, wohler in enumerate(wohler_values[1:], start=1):
+            # 2026-12-01（内网克隆配置不一致）：克隆行必须与克隆源同一配置
+            # （Nomapping：14 风机 + 2 塔，不含绘图元素）。不显式给 configuration
+            # 会继承模板第 2 行的 CaseElementConfiguration（本 case 17 个，含
+            # Mapping1）→ 写者「克隆源元素快照未覆盖所选配置」。
+            # 第 1–3 个综合（m=1/4/10）都不带绘图：wake-mapping-computation 由
+            # _shadow_template_defaults 压空 → 克隆继承源行（Nomapping 源=0），
+            # 不会继承模板第 2 行的样例值 1。
             clone_row: dict = {"site": site_name, "name": names[index],
                                "description": "{}（克隆 {}，只改 Wohler 指数）".format(
                                    project_name, names[0]),
+                               "configuration": nomapping_config,
                                "clone-from": names[0], "wohler-exponent": wohler}
             _apply_common(clone_row)
             rows["synthesis"].append(clone_row)
@@ -2159,9 +2167,13 @@ _TEMPLATE_SHADOW_COLUMNS = {
 # 写者对这些列在克隆路径一律 INPUT 拒（mup_synthesis_import 的 seed_only），
 # 所以生成边界就必须压空。height 不在写者 seed_only 里，但克隆路径会用它覆盖
 # 克隆源的 SelectHeight（模板 80 是示例数值），同样不能继承。
+# wake-mapping-computation：第 1–3 个综合都不带绘图（Nomapping），未给即克隆
+# 继承源行（源种子显式 0）；模板第 2 行的 1 是样例值，继承进来会让无绘图配置
+# 在写者处 PRECONDITION。2026-12-01 内网第二处失败。
 _SYNTHESIS_CLONE_SHADOW_COLUMNS = (
-    "seed", "height", "reference-climatology", "reference-element",
-    "computation-id-from", "extreme-wind-reference", "wind-turbine-type",
+    "seed", "height", "wake-mapping-computation", "reference-climatology",
+    "reference-element", "computation-id-from", "extreme-wind-reference",
+    "wind-turbine-type",
 ) + eb.SEED_ONLY_MAPPING_COLUMNS
 
 

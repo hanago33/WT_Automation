@@ -1102,7 +1102,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `site` / `case` / `name` / `description` | str | | |
 | `seed` | bool | | true = 表单直建首种子；留空/false = 必须给 `clone-from`。正常生成的工作簿二者互斥；旧版生成器继承形态（两者同填）由 `validate_tables` 告警并按「哪条通道有实质输入」裁决：seed-only 映射列有值→种子，全空→克隆（2026-12-01） |
 | `clone-from` | str | | 同 case 既有综合 |
-| `configuration` / `stability` | str/int | | |
+| `configuration` / `stability` | str/int | | `configuration` 空 = GUI「默认配置」`CaseElementConfiguration`。**克隆行的配置必须与克隆源一致**：标准版式 m=1/4/10 都用 `Nomapping`（不含绘图元素），克隆源快照才覆盖得了；2026-12-01 起生成器为克隆行显式写源配置，编排器对旧工作簿的冲突克隆行按同工作簿源行对齐 |
 | `density` / `altitude` / `sector-step` | float | | |
 | `height` | float | | 参考塔的**气象高度**兜底标量：只在「单塔且没给 `element-height`」时生效。模板里的 80 是示例数值，实际业务随项目变；`mup_project_excel_fill` 会显式写成参考塔的测量高度，不留 80 |
 | `use-turbulence` / `compute-profiles` / `compute-wake` / `compute-curtailment` / `compute-temporal` | bool | | 三态：`true` → `--x`、`false` → `--no-x`、留空 → 不传（克隆继承源行 / seed 走写者缺省） |
@@ -1225,13 +1225,20 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
   要用这些映射必须把该行 `seed` 置 true 并给 `reference-climatology`（2026-11-13 P2-2）。
 - **模板默认值继承（2026-12-01）**：`_write_workbook` 会把模板第 2 行（样例 seed 行）的
   值合并进每一行。生成器现在对综合克隆行显式压空 `seed` / `height` /
-  `reference-climatology` / `reference-element` / `computation-id-from` /
-  `extreme-wind-reference` / `wind-turbine-type` 与上面 9 列，对 seed 行压空
-  `clone-from`。**此前生成的工作簿**的 -m4/-m10 行可能带着 `seed=TRUE`（clone-from
+  `wake-mapping-computation` / `reference-climatology` / `reference-element` /
+  `computation-id-from` / `extreme-wind-reference` / `wind-turbine-type` 与上面 9 列，
+  对 seed 行压空 `clone-from`。**此前生成的工作簿**的 -m4/-m10 行可能带着 `seed=TRUE`（clone-from
   被编排器忽略、实际跑种子通道）；`validate_tables` 现在以告警列出该行与被忽略的值，
   并按「9 个 seed 映射列有值→种子，全空→克隆」裁决：判克隆时 argv 只发 `--clone-from`，
   seed-only 列（含继承的 `height=80`）一律不传——旧工作簿无需手工改也能按克隆意图重跑；
   重新生成工作簿则从源头不再出现该形态。
+- **克隆行配置必须与克隆源一致（2026-12-01 内网第二处失败）**：标准版式第 1–3 个综合
+  （m=1/4/10）都用 `Nomapping`（不含绘图元素），克隆源是第一条 `Nomapping` 种子。
+  旧工作簿的 -m4/-m10 行从模板继承了 `configuration=CaseElementConfiguration`（多出绘图
+  元素），写者会报「克隆源元素快照未覆盖所选配置」；链在冲突裁决为克隆时按**同一工作簿
+  的克隆源行**对齐 `configuration` 与 `wake-mapping-computation`（源不在本工作簿时告警
+  「无法核对」）。生成器已为克隆行显式写 `configuration=Nomapping`，并把
+  `wake-mapping-computation` 压空（克隆继承源行=0）。
 
 `mapping-types`（绘图默认机型，2026-11-24）额外语义：
 
@@ -1301,13 +1308,16 @@ CFD 已由链外发送并算完。填 `allow-no-cfd-result=true` 只是跳过这
 
 ```text
 SNYTH            seed   configuration=Nomapping  wohler=1   wake-mapping-computation=0
-SNYTH-m4         clone  (from SNYTH)             wohler=4
-SNYTH-m10        clone  (from SNYTH)             wohler=10
-SNYTH-Mapping    seed   configuration=Mapping    wohler=1   wake-mapping-computation=1
+SNYTH-m4         clone  (from SNYTH)             wohler=4   configuration=Nomapping
+SNYTH-m10        clone  (from SNYTH)             wohler=10  configuration=Nomapping
+SNYTH-Mapping    seed   configuration=Mapping    wohler=1   wake-mapping-computation=0
                         mapping-types=Mapping(1)=<风机机型或综合绘图默认机型>
 ```
 
-（名称前缀 = 综合名；`synthesis_wohler_list` / `synthesis_mapping_wohler` 可改。）
+（名称前缀 = 综合名；`synthesis_wohler_list` / `synthesis_mapping_wohler` 可改。
+第 1–3 个综合都不带绘图：克隆行与源同为 `Nomapping`、不写绘图响应开关（克隆继承
+源行 0）；Mapping 行的 `wake-mapping-computation` 也默认 0，用户显式勾选「计算绘图
+尾流响应」才写 1。）
 
 #### 5.10.5 机型版本显式选择（`wt-type-version`，2026-11-24 W14）
 

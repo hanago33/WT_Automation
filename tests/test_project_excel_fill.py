@@ -1986,6 +1986,11 @@ class TestExampleProjectWorkbook(unittest.TestCase):
             for column in ("reference-climatology", "reference-element",
                            "wind-turbine-type", "wt-type-version", "height"):
                 self.assertIn(row.get(column), (None, ""), (column, row))
+            # 2026-12-01 第二处：克隆行必须与克隆源同配置（Nomapping，不含绘图），
+            # 且不写绘图响应开关（克隆继承源行 = 0；模板第 2 行的 1 不能继承）。
+            self.assertEqual(row.get("configuration"),
+                             seeds[0].get("configuration"), row)
+            self.assertIsNone(row.get("wake-mapping-computation"), row)
 
     def test_dropped_sheets_absent(self):
         _tables, _warnings, _base_dirs = eb.parse_workbook(self.target)

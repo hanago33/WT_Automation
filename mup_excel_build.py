@@ -668,6 +668,35 @@ def synthesis_effective_channel(row: dict) -> tuple:
         return ("seed" if filled else "clone", True)
     return ("seed" if seed else "clone", False)
 
+
+def _synthesis_source_row(row: dict, rows: Optional[list],
+                          default_site: Optional[str] = None) -> Optional[dict]:
+    """克隆行在同一工作簿里的克隆源行（按 name，要求站点/Case 兼容）。
+
+    旧版生成器的冲突克隆行会从模板继承 ``configuration``（CaseElementConfiguration）
+    与 ``wake-mapping-computation=1``，而克隆源（第一条 Nomapping 种子）用的是
+    Nomapping。克隆源在本工作簿里时，链可以按源行把这两项对齐，旧工作簿无需手改
+    （2026-12-01 内网「克隆源元素快照未覆盖所选配置」）。
+    """
+    name = str(row.get("clone-from") or "").strip()
+    if not name:
+        return None
+    site = str(row.get("site") or default_site or "").strip()
+    case = str(row.get("case") or "").strip()
+    for other in rows or []:
+        if other is row:
+            continue
+        if str(other.get("name") or "").strip() != name:
+            continue
+        other_site = str(other.get("site") or default_site or "").strip()
+        other_case = str(other.get("case") or "").strip()
+        if site and other_site and other_site != site:
+            continue
+        if case and other_case and other_case != case:
+            continue
+        return other
+    return None
+
 # curtailment（2026-11-10 接入）：一行=一条限功率规则。列名照抄 --curtailment-json
 # 的 payload 键（analysis/bind_elements/rules[].*），condition 子对象的四个键平铺成
 # 四列（datasense/operator/value_min/value_max）——Excel 里没有嵌套，接口侧按 group 重建。
@@ -1871,6 +1900,19 @@ def _effective_config_name(raw: Any) -> str:
     return str(raw or "").strip() or SYNTHESIS_DEFAULT_CONFIGURATION
 
 
+def _config_element_labels(tables: dict[str, list[dict]], site: str,
+                           config: str, default_site: Optional[str]) -> Optional[set]:
+    """config 页某布局的元素 label 集合；本工作簿没声明该配置 → None（判不了）。"""
+    for row in tables.get("config") or []:
+        row_site = str(row.get("site") or default_site or "").strip()
+        if site and row_site and row_site != site:
+            continue
+        if _effective_config_name(row.get("name")) != config:
+            continue
+        return set(_split_element_list(row.get("elements")))
+    return None
+
+
 def _synthesis_mapping_config_warnings(tables: dict[str, list[dict]],
                                        default_site: Optional[str],
                                        warnings: list) -> None:
@@ -2402,9 +2444,18 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                 detail = "（{}）".format(
                     "、".join("{}={!r}".format(column, row.get(column))
                              for column in ignored)) if ignored else ""
+                source = _synthesis_source_row(
+                    row, tables.get("synthesis"), default_site)
+                if source is not None:
+                    aligned = ("；configuration 与 wake-mapping-computation 按同工作簿"
+                               "克隆源对齐（{}）".format(
+                                   _effective_config_name(source.get("configuration"))))
+                else:
+                    aligned = "；克隆源不在本工作簿，无法核对 configuration 是否与源一致"
                 warnings.append("{} seed=true 与 clone-from 同时填写（旧版生成器把模板 "
                                 "seed 默认值继承进克隆行）：按 clone-from 判为克隆，"
-                                "忽略 seed 及 seed-only 列{}".format(where, detail))
+                                "忽略 seed 及 seed-only 列{}{}".format(
+                                    where, detail, aligned))
         if channel == "seed":
             if not row.get("reference-climatology"):
                 errors.append("{} seed=true 需要 reference-climatology（--seed 必填）".format(where))
@@ -2421,6 +2472,44 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
                 errors.append("{} 填了只在 seed 行有效的列：{}"
                               "（这些列仅 --seed 生效，克隆通道会被写者拒绝；"
                               "请留空或改 seed=true）".format(where, "、".join(filled)))
+            elif not conflict:
+                # 2026-12-01（内网第二处失败）：克隆行的配置必须与克隆源一致，否则写者
+                # 以「克隆源元素快照未覆盖所选配置」停链。克隆源在本工作簿时，默认配置
+                # 的行由链按源对齐（告警）；显式选了别的配置则离线比对 config 页元素
+                # 清单，证明覆盖不了就报行号，判不了只告警。
+                source = _synthesis_source_row(
+                    row, tables.get("synthesis"), default_site)
+                if source is not None:
+                    site = str(row.get("site") or default_site or "").strip()
+                    row_config = _effective_config_name(row.get("configuration"))
+                    source_config = _effective_config_name(
+                        source.get("configuration"))
+                    if row_config == SYNTHESIS_DEFAULT_CONFIGURATION \
+                            and source_config != row_config:
+                        warnings.append("{} 克隆行未显式给 configuration（默认 {}），"
+                                        "克隆源 {} 用的是 {}——已按同工作簿克隆源对齐"
+                                        .format(where, row_config,
+                                                source.get("name"), source_config))
+                    elif row_config != source_config:
+                        own = _config_element_labels(
+                            tables, site, row_config, default_site)
+                        src = _config_element_labels(
+                            tables, site, source_config, default_site)
+                        if own is not None and src is not None and not src >= own:
+                            missing = sorted(own - src)
+                            errors.append(
+                                "{} 克隆行配置 {} 超出克隆源 {} 的配置 {}"
+                                "（缺 {} 个元素：{}）——写者会报「克隆源元素快照未覆盖"
+                                "所选配置」；请把 configuration 改成 {}，或换 clone-from"
+                                .format(where, row_config, source.get("name"),
+                                        source_config, len(missing),
+                                        "、".join(missing) or "?", source_config))
+                        else:
+                            warnings.append("{} 克隆行配置 {} 与克隆源 {} 的配置 {} "
+                                            "不同——离线无法判定源快照是否覆盖，"
+                                            "写者按库内快照判定".format(
+                                                where, row_config, source.get("name"),
+                                                source_config))
         if row.get("stability") is not None and not 0 <= row["stability"] <= 9:
             warnings.append("{} stability={} 越出 0-9（不硬拦）".format(where, row["stability"]))
         if row.get("wind-turbine-type") and row["wind-turbine-type"] not in turbine_names:
@@ -3129,13 +3218,30 @@ def build_argv(sheet: str, rows: list[dict], db: str, apply: bool,
         for row in rows:
             argv: list[str] = []
             channel, conflict = synthesis_effective_channel(row)
-            if conflict and channel == "clone":
-                # 2026-12-01：旧版生成器继承形态裁决为克隆后，seed-only 列（含模板
-                # height=80）一律不传——写者克隆路径本就拒收 seed-only flag，传了只会把
-                # 「已裁决」变成写者 INPUT。validate 已按行号告警列出被忽略的值。
-                row = dict(row)
-                for column in SYNTHESIS_CONFLICT_CLONE_IGNORED:
-                    row[column] = None
+            if channel == "clone":
+                source = _synthesis_source_row(row, rows, default_site)
+                # 冲突继承行，或「手清了 seed 但仍留默认配置」的旧行：按同工作簿
+                # 克隆源对齐 configuration / wake-mapping-computation。
+                align = source is not None and (
+                    conflict or _effective_config_name(row.get("configuration"))
+                    == SYNTHESIS_DEFAULT_CONFIGURATION)
+                if conflict or align:
+                    row = dict(row)
+                if conflict:
+                    # 2026-12-01：旧版生成器继承形态裁决为克隆后，seed-only 列（含模板
+                    # height=80）一律不传——写者克隆路径本就拒收 seed-only flag，传了只
+                    # 会把「已裁决」变成写者 INPUT。validate 已按行号告警列出被忽略的值。
+                    for column in SYNTHESIS_CONFLICT_CLONE_IGNORED:
+                        row[column] = None
+                if align:
+                    # 克隆行必须与克隆源同一配置（标准版式 = Nomapping）；模板继承的
+                    # CaseElementConfiguration 会让写者判「克隆源元素快照未覆盖所选
+                    # 配置」。wake-mapping-computation 同理按源行取值（Nomapping 源不
+                    # 算绘图；模板第 2 行的 1 是样例值）。
+                    row["configuration"] = _effective_config_name(
+                        source.get("configuration"))
+                    row["wake-mapping-computation"] = source.get(
+                        "wake-mapping-computation")
             _flag(argv, "site", _site_of(row))
             _flag(argv, "case", row.get("case"))
             _flag(argv, "name", row.get("name"))
