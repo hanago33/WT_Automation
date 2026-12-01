@@ -167,6 +167,32 @@ class SiteCaseCandidateTests(unittest.TestCase):
         self.assertIn("站点名", ask.call_args[0][1])
         self.assertEqual(ask.call_args[1]["initialvalue"], "DEMO")
 
+    def test_site_candidates_feed_modal_only_when_ready(self):
+        app = self._make_app()
+        app._datalayer_modal_ready = lambda: True
+        app._datalayer_site_names = MagicMock(return_value=["DEMO", "A站"])
+        app._datalayer_ask_editable = MagicMock(return_value="A站")
+        value = app._datalayer_ask_site("元素数据层写入", r"E:\proj\DEMO", db="db")
+        self.assertEqual(value, "A站")
+        self.assertEqual(app._datalayer_ask_editable.call_args[0][2], ["DEMO", "A站"])
+
+    def test_site_query_skipped_without_modal(self):
+        app = self._make_app()
+        app._datalayer_modal_ready = lambda: False
+        app._datalayer_site_names = MagicMock()
+        app._datalayer_ask_editable = MagicMock(return_value="DEMO")
+        app._datalayer_ask_site("元素数据层写入", r"E:\proj\DEMO", db="db")
+        app._datalayer_site_names.assert_not_called()
+
+    def test_ask_case_uses_candidates_when_modal(self):
+        app = self._make_app()
+        app._datalayer_modal_ready = lambda: True
+        app._datalayer_case_names = MagicMock(return_value=["CaseA"])
+        app._datalayer_ask_editable = MagicMock(return_value="CaseA")
+        value = app._datalayer_ask_case("CFD数据层写入", "db", "DEMO")
+        self.assertEqual(value, "CaseA")
+        self.assertEqual(app._datalayer_ask_editable.call_args[0][2], ["CaseA"])
+
     def test_ask_case_headless_returns_none_on_cancel(self):
         app = self._make_app()
         app.root = MagicMock()

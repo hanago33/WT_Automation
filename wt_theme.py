@@ -474,14 +474,14 @@ def create_card_frame(parent, padx=12, pady=12, border=True, **kwargs):
 
 
 def create_modern_scrollbar(parent, orient=tk.VERTICAL, command=None):
-    """创建现代扁平浅色滚动条。"""
+    """创建现代扁平浅色滚动条（宽度随 wt_dpi 缩放）。"""
     pal = get_palette()
     sb = tk.Scrollbar(
         parent,
         orient=orient,
         command=command,
         relief=tk.FLAT,
-        width=12,
+        width=max(10, wt_dpi.scale(12)),
         bg=pal["toolbar"],
         activebackground=pal["border_dark"],
         troughcolor=pal["bg"],
