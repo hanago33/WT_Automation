@@ -155,12 +155,12 @@ def _verify_ok(**kwargs):
 def _run(sheets, *, send_cfd=False, send_synthesis=False, send_runner=None,
          wait_runner=None, apply=True, on_step=None, on_compute=None,
          on_step_start=None, runner=None, plans=None, fail_sheets=(),
-         skip_mapping_wait=False, query_rows=None):
+         skip_mapping_wait=False, query_rows=None, out_dir=None):
     calls = []
     path = _write_book(sheets)
     report = eb.run_chain(
         path, "MUPLocalDb_x_verify", apply=apply,
-        out_dir=Path(tempfile.mkdtemp()),
+        out_dir=out_dir or Path(tempfile.mkdtemp()),
         query_rows=query_rows or _fake_rows(1),
         runner=runner or _iface_runner(calls, fail_sheets=fail_sheets, plans=plans),
         sql_runner=_ok_sql, send_cfd=send_cfd, send_synthesis=send_synthesis,
@@ -645,6 +645,41 @@ class TestRollbackSuppression(unittest.TestCase):
         self.assertIn("rollback_summary", report,
                       "没有任何作业派发时，链级回滚语义不变")
         self.assertFalse(report["compute"]["dispatched"])
+
+    def test_prior_manifest_dispatch_suppresses_rollback_on_resume(self):
+        """续跑不重发时，上一轮派发的作业仍在集群上：红线不能只看本轮 compute。"""
+        import json
+        out = Path(tempfile.mkdtemp())
+        (out / "excel_build_manifest.json").write_text(json.dumps({
+            "status": "failed", "db": "MUPLocalDb_x_verify",
+            "compute": {"jobs": {"wra": {"sid-1": 101}}},
+        }), encoding="utf-8")
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "synthesis": [_synthesis_row()]},
+            fail_sheets=("synthesis",), out_dir=out)
+        self.assertFalse(report["ok"])
+        self.assertNotIn("rollback_summary", report,
+                         "上一轮已派发作业 → 本轮失败也不得自动回滚")
+        self.assertFalse(report["compute"]["dispatched"])
+        self.assertTrue(report["compute"]["priorDispatched"]["wra"])
+        joined = "\n".join(report["warnings"])
+        self.assertIn("上一轮 manifest", joined)
+        self.assertIn("不做链级自动回滚", joined)
+
+    def test_prior_manifest_for_other_db_is_ignored(self):
+        """旧 manifest 指向别的库时不当成「本链已派发」：回滚语义不变。"""
+        import json
+        out = Path(tempfile.mkdtemp())
+        (out / "excel_build_manifest.json").write_text(json.dumps({
+            "status": "failed", "db": "OTHER_DB_verify",
+            "compute": {"jobs": {"wra": {"sid-1": 101}}},
+        }), encoding="utf-8")
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "synthesis": [_synthesis_row()]},
+            fail_sheets=("synthesis",), out_dir=out)
+        self.assertFalse(report["ok"])
+        self.assertIn("rollback_summary", report)
+        self.assertFalse(report["compute"]["priorDispatched"]["wra"])
 
     def test_all_objects_skipped_keeps_auto_rollback(self):
         """全部对象已有结果（nothing_to_send）= 宿主没起，不算派发。"""

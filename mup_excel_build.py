@@ -848,8 +848,9 @@ EXPORT_COLUMNS = {
     # 2026-11-23：新列一律追加在末尾（既定约定），保持既有模板/位置型调用方的列序稳定。
     "server-result": _col("bool", note="true=综合结果字节只在服务器库的 FTP vault 里：导出前先"
                                        "用 mup_result_fetch 的宿主 fetch 模式下载该综合的 .wrp 到 "
-                                       "<output-dir>/_server_fetch（只读；不发写库 SQL），再按 "
-                                       "wrp_path 解析所选产物；缺省 false=读本地 vault。"
+                                       "<output-dir>/_server_fetch/run-<id>/order-<n>（只读；不发写库 SQL；"
+                                       "宿主失败/未回传全部文件时自动改走 Python FTP 直连并按 Size/Hash 复核），"
+                                       "再按 wrp_path 解析所选产物；缺省 false=读本地 vault。"
                                        "vault 地址/凭据走连接配置环境变量，不写进工作簿"),
     # 2026-12-01：按综合角色选产物。留空=旧工作簿语义（五件套全导出，避免既有手工行
     # 升级后静默少产物）；全链自动生成的行显式写：综合1 → excel,iec,turbulence,
@@ -5196,6 +5197,32 @@ def _detect_stale_manifest(manifest_path: Path, current_run_id: str) -> Optional
     return None
 
 
+def _prior_dispatch_from_manifest(manifest_path: Path, db: str) -> dict:
+    """上一轮 manifest 记录的派发事实（只认同库）；读不到/不同库按未派发处理。
+
+    「已派发作业绝不自动回滚」是红线。续跑时本轮可能不重发（断点前已发过），只看
+    本轮 compute_state 会误判成「没派发」而撤掉库对象，让上一轮仍在运行的作业
+    失去归属。宁可把回滚留给人工确认，也不拿别的库/坏文件猜。
+    """
+    empty = {"cfd": False, "wra": False, "manifest": ""}
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict) or str(data.get("db") or "") != str(db or ""):
+        return empty
+    compute = data.get("compute")
+    jobs = (compute or {}).get("jobs") if isinstance(compute, dict) else None
+    if not isinstance(jobs, dict):
+        return empty
+    return {
+        "cfd": bool(jobs.get("cfd")),
+        # mapping = 「跳过等待综合4 Mapping」交给后台宿主的作业，同样算派发过综合。
+        "wra": bool(jobs.get("wra") or jobs.get("mapping")),
+        "manifest": str(manifest_path),
+    }
+
+
 def _in_flight_gap_hint(old_in_flight: dict) -> str:
     """P2-3/P2-4：in_flight 调用不在自动回滚范围的提示——apply 的 hint 与 dry-run
     的 warning 共用同一段文案（两端口径一致）。
@@ -6885,7 +6912,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     全部综合对象，并守到宿主报告终态。发送复用内网已验收的 MupSendHost.exe
     （mup_send_host.run_send_batch；send_runner 是测试注入缝）：一个进程、每个对象
     一次 Add、同一高程父对象统一提交。已有结果的对象按红线 10d 跳过。**只要向集群
-    派发过任何作业，链失败时不再自动回滚**——撤掉库对象会让已提交的作业失去归属；
+    派发过任何作业（含上一轮 manifest 记录的续跑），链失败时不再自动回滚**——
+    撤掉库对象会让已提交的作业失去归属；
     manifest 的 rollback_summary 会显式写明这一点，撤销留给人工或
     --rollback-manifest。send_login 缺省取连接配置的 MUP 登录名。
     skip_mapping_wait（2026-12-01「跳过等待综合4 Mapping」）：与 send_synthesis
@@ -7582,6 +7610,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             "owner_login": owner_login_value,
             "compute": {
                 "dispatched": bool(compute_state["dispatched"]),
+                "priorDispatched": dict(compute_state.get("prior_dispatch") or {}),
                 "cfdIds": list(compute_state["cfd_ids"]),
                 "atlasIds": list(compute_state.get("atlas_ids") or []),
                 "synthesisIds": list(compute_state["wra_ids"]),
@@ -7629,8 +7658,18 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         "wra_numbers": [],
         "wra_case": "",
         "jobs": {},
+        # 上一轮 manifest 已派发过作业（同库）：续跑本轮不重发时，回滚红线仍要生效。
+        "prior_dispatch": (
+            _prior_dispatch_from_manifest(manifest_path, db) if apply else {}),
         "last_payload": {},
     }
+    # 续跑不重发时，红线仍要提前讲清：本轮的失败不会自动撤销上一轮派发的作业对象。
+    _prior_fact = compute_state.get("prior_dispatch") or {}
+    if apply and (_prior_fact.get("cfd") or _prior_fact.get("wra")):
+        warnings.append(
+            "[回滚] 上一轮 manifest（{}）记录已派发过集群作业：本轮即使失败也不会"
+            "自动回滚；撤销请先确认作业终态后人工处理".format(
+                _prior_fact.get("manifest") or "未记路径"))
 
     def _publish_compute(stage_val: str, payload: dict) -> None:
         """把发送/计算进度投影到 logs/gate_state.json（只读控制面，异常吞掉）。"""
@@ -8741,14 +8780,20 @@ extra_env=interface_extra_env,
     rollback_summary: Optional[dict] = None
     journal_finalize_failed = False
     if apply and not ok:
-        if compute_state["dispatched"]:
-            # 已经向集群派发过作业：撤掉库对象会让运行中的作业失去归属对象，
-            # 结果无处写回、状态无法对账。此时**不做**链级自动回滚，把撤销面
-            # （rollback_plan / file_journals）留给人工按作业终态处理。
+        prior_dispatch = compute_state.get("prior_dispatch") or {}
+        prior_hit = bool(prior_dispatch.get("cfd") or prior_dispatch.get("wra"))
+        if compute_state["dispatched"] or prior_hit:
+            # 已经向集群派发过作业（本轮或上一轮 manifest 证明的续跑）：撤掉库对象会让
+            # 运行中的作业失去归属对象，结果无处写回、状态无法对账。此时**不做**链级
+            # 自动回滚，把撤销面（rollback_plan / file_journals）留给人工按作业终态处理。
+            when = ("本次运行" if compute_state["dispatched"]
+                    else "上一轮 manifest：{}".format(
+                        prior_dispatch.get("manifest") or "未记路径"))
             warnings.append(
-                "[回滚] 已向集群派发计算任务：本次不做链级自动回滚（撤销库对象会让"
+                "[回滚] 已向集群派发计算任务（{}）：本次不做链级自动回滚（撤销库对象会让"
                 "已提交/运行中的作业失去归属）。请先确认作业终态，需要时用 "
-                "--rollback-manifest 或人工清理；rollback_plan / file_journals 均保留")
+                "--rollback-manifest 或人工清理；rollback_plan / file_journals 均保留"
+                .format(when))
         else:
             rollback_summary = _auto_rollback_chain(
                 {"mode": mode, "db": db, "rollback_plan": rollback_plan,
@@ -8810,6 +8855,7 @@ extra_env=interface_extra_env,
               # 与「哪些作业已经发出去了」都从这里读，不靠回忆。
               "compute": {
                   "dispatched": bool(compute_state["dispatched"]),
+                  "priorDispatched": dict(compute_state.get("prior_dispatch") or {}),
                   "cfdIds": list(compute_state["cfd_ids"]),
                   "atlasIds": list(compute_state.get("atlas_ids") or []),
                   "synthesisIds": list(compute_state["wra_ids"]),
