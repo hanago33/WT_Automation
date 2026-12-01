@@ -1,0 +1,756 @@
+# encoding: utf-8
+"""「全链构建」向导页的界面构建器（P2：从 WT_Launcher.py 纯移动出来）。
+
+为什么单独成文件
+----------------
+`WT_Launcher.py` 已经两万多行，向导页是其中最大的一块自包含 UI 构建逻辑。
+这里只做**纯移动**：`build_wizard_panel` 的函数体逐行照搬，唯一的机械改动是
+`self` → `app`，以及对只存在于 `WT_Launcher` 的四个符号（进度条控件类、
+滚轮路由、摘要哨兵、滚动区调度器）改为由调用方以参数传入。控件顺序、
+属性名、回调、事件绑定与测试可见行为全部保持原样；向导的业务逻辑
+（`_wizard_*` 方法）仍留在 `LauncherApp` 上，本模块只负责搭架子。
+
+调用关系
+--------
+`LauncherApp._build_wizard_panel(parent)` 是一层薄壳，转调本模块并注入上面
+四个符号；外部（含单测与惰性构建 `_ensure_ui_mode_built`）继续按原来的方法名
+调用，签名与返回值不变。
+"""
+
+import tkinter as tk
+from tkinter import ttk
+
+import wt_dpi
+import wt_theme
+
+
+def wizard_card(app, parent, number, title, subtitle):
+    theme = app.theme
+    card = tk.Frame(
+        parent, bg=theme["card"], padx=16, pady=12,
+        highlightthickness=1, highlightbackground=theme.get("border_dark", "#cbd5e1"),
+    )
+    card.pack(fill=tk.X, pady=(0, 10))
+    head = tk.Frame(card, bg=theme["card"])
+    head.pack(fill=tk.X, anchor="w")
+    tk.Label(
+        head, text=str(number), font=("Microsoft YaHei UI", 10, "bold"),
+        bg=theme["primary_soft"], fg=theme["primary_text"], padx=8, pady=2,
+    ).pack(side=tk.LEFT, padx=(0, 8))
+    tk.Label(
+        head, text=title, font=("Microsoft YaHei UI", 12, "bold"),
+        bg=theme["card"], fg=theme["text"],
+    ).pack(side=tk.LEFT)
+    if subtitle:
+        tk.Label(
+            head, text=subtitle, font=("Microsoft YaHei UI", 8),
+            bg=theme["card"], fg=theme["muted"],
+        ).pack(side=tk.LEFT, padx=(10, 0))
+    body = tk.Frame(card, bg=theme["card"])
+    body.pack(fill=tk.X, anchor="w", pady=(8, 0))
+    return card, body
+
+
+def wizard_adv_entry(app, parent, row, label, variable, browse=False):
+    theme = app.theme
+    tk.Label(parent, text=label, bg=theme["card"], fg=theme["text"],
+             font=("Microsoft YaHei UI", 8, "bold"), anchor="w").grid(
+        row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+    entry = tk.Entry(parent, textvariable=variable, font=("Microsoft YaHei UI", 9),
+                     bg=theme["card"], fg=theme["text"], relief=tk.FLAT,
+                     highlightthickness=1, highlightbackground=theme["border"])
+    entry.grid(row=row, column=1, sticky="ew", pady=3, ipady=2)
+    if browse:
+        tk.Button(parent, text="浏览…", command=lambda v=variable: app._wizard_pick_dir(v),
+                  bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                  padx=8, pady=2, cursor="hand2", font=("Microsoft YaHei UI", 8),
+                  activebackground=theme["secondary_active"]).grid(
+            row=row, column=2, padx=(6, 0))
+
+
+def build_wizard_panel(app, parent, progress_bar, wheel_router,
+                       summary_unset, scrollregion_scheduler):
+    """全链构建页：三步向导 + 进度行 + 人话结果。
+
+    内容比窗口高时用 Canvas 纵向滚动（与“分步执行”页同一套滚轮路由），
+    这样 125% DPI / 小窗口下不会把“开始”按钮裁到屏幕外。
+    """
+    theme = app.theme
+    canvas = tk.Canvas(parent, bg=theme["bg"], highlightthickness=0)
+    vbar = wt_theme.create_modern_scrollbar(parent, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=vbar.set)
+    inner = tk.Frame(canvas, bg=theme["bg"], padx=18, pady=14)
+    window_id = canvas.create_window((0, 0), window=inner, anchor="nw", tags="wizard_inner")
+
+    def _on_canvas_configure(event):
+        try:
+            canvas.itemconfigure(window_id, width=max(1, event.width))
+        except Exception:
+            pass
+
+    inner.bind("<Configure>", scrollregion_scheduler(canvas))
+    canvas.bind("<Configure>", _on_canvas_configure)
+    canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    vbar.pack(side=tk.RIGHT, fill=tk.Y)
+    try:
+        wheel_router.register(canvas)
+        wheel_router.bind_root(app.root)
+    except Exception:  # noqa: BLE001 —— 滚轮路由失败不阻断页面
+        pass
+    app._wizard_canvas = canvas
+    app._wizard_inner = inner
+    outer = inner
+
+    # 顶部标题 + 连接配置入口
+    top = tk.Frame(outer, bg=theme["bg"])
+    top.pack(fill=tk.X, pady=(0, 12))
+    left = tk.Frame(top, bg=theme["bg"])
+    left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    tk.Label(
+        left, text="🚀 全链构建", font=("Microsoft YaHei UI", 18, "bold"),
+        bg=theme["bg"], fg=theme["text"],
+    ).pack(anchor="w")
+    tk.Label(
+        left,
+        text="一次执行：项目文件夹 → 校验副本库 → 运行全部环节（直接写数据库，不操作 MUP 界面）。",
+        font=("Microsoft YaHei UI", 9), bg=theme["bg"], fg=theme["muted"],
+    ).pack(anchor="w", pady=(2, 0))
+    right = tk.Frame(top, bg=theme["bg"])
+    right.pack(side=tk.RIGHT)
+    if not hasattr(app, "mup_profile_var"):
+        app.mup_profile_var = tk.StringVar(value="")
+    app.wizard_profile_label = tk.Label(
+        right, textvariable=app.mup_profile_var, bg=theme["bg"],
+        fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="e",
+    )
+    app.wizard_profile_label.pack(side=tk.RIGHT, padx=(8, 0))
+    app.btn_wizard_profile = tk.Button(
+        right, text="🔌 连接配置", command=app.open_mup_profile_dialog,
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+        padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+        activebackground=theme["secondary_active"],
+    )
+    app.btn_wizard_profile.pack(side=tk.RIGHT)
+
+    # ── 1. 项目文件夹 ──
+    app._wizard_step1_card, step1 = wizard_card(app, 
+        outer, "1", "选择项目文件夹",
+        "程序读取 03-WT输入 里的地形 / 气象 / 机位文件；站点名默认取文件夹名。")
+    row1 = tk.Frame(step1, bg=theme["card"])
+    row1.pack(fill=tk.X)
+    tk.Button(
+        row1, text="📁 选择项目文件夹…", command=app._wizard_pick_work_dir,
+        bg=theme["primary"], fg="#ffffff", relief=tk.FLAT, padx=16, pady=5,
+        cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+        activebackground=theme["primary_hover"],
+    ).pack(side=tk.LEFT)
+    app.wizard_workdir_var = tk.StringVar(value="")
+    tk.Label(
+        row1, textvariable=app.wizard_workdir_var, bg=theme["card"],
+        fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
+    ).pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+    # ── 资料库与高级配置抽屉（P1） ──────────────────────────────────
+    # 次级操作（资料库分幅/挂载顺序/vault 登记/详细设置/站点名与输出目录）
+    # 全部收进这一条折叠抽屉：收起时不占版面，展开后控件与命令一字不变。
+    # 开合状态只活在内存（_wizard_drawer_visible），不写 project.params.json、
+    # 不参与任何写库/预检/授权判定。
+    app._wizard_drawer_visible = False
+    app.wizard_drawer_toggle = tk.Button(
+        step1, text="▸ 资料库与高级配置（分幅挂载 / 登记 / 详细设置 / 站点名与输出目录）",
+        command=app._wizard_toggle_library_drawer,
+        bg=theme["card"], fg=theme["primary"], relief=tk.FLAT,
+        padx=0, pady=3, cursor="hand2", anchor="w",
+        font=("Microsoft YaHei UI", 9, "bold"),
+        activebackground=theme["card"], activeforeground=theme["primary_text"],
+    )
+    app.wizard_drawer_toggle.pack(fill=tk.X, pady=(7, 0))
+    app.wizard_library_drawer = tk.Frame(
+        step1, bg=theme["card"], padx=10, pady=8,
+        highlightthickness=1, highlightbackground=theme["border"],
+    )
+    # 次级操作收拢行 (wizard_sub_actions_frame；抽屉内容容器)
+    app.wizard_sub_actions_frame = tk.Frame(app.wizard_library_drawer, bg=theme["card"])
+    app.wizard_sub_actions_frame.pack(fill=tk.X)
+    row1b = app.wizard_sub_actions_frame
+    app.btn_wizard_preview = tk.Button(
+        row1b, text="🔎 项目参数预览（默认值可改）",
+        command=app._wizard_open_project_preview,
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+        padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+        activebackground=theme["secondary_active"], state=tk.DISABLED,
+    )
+    app.btn_wizard_preview.pack(side=tk.LEFT)
+    # 重新扫描已选文件夹：文件夹内容变了（补了 tif/气象/机位文件或改了 project.params.json）
+    # 而用户不想重选目录时用。保留预览里已改的覆盖值（不读回未保存的界面编辑）。
+    app.btn_wizard_reparse = tk.Button(
+        row1b, text="🔄 重新读取解析", command=app._wizard_reparse_project,
+        bg=theme["card"], fg=theme["text"], relief=tk.FLAT,
+        padx=10, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
+        activebackground=theme["secondary_active"], state=tk.DISABLED,
+    )
+    app.btn_wizard_reparse.pack(side=tk.LEFT, padx=(8, 0))
+    app.btn_wizard_clear = tk.Button(
+        row1b, text="🗑 清除项目选择", command=app._wizard_clear_project_selection,
+        bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+        padx=10, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9),
+        activebackground=theme["secondary_active"], state=tk.DISABLED,
+    )
+    app.btn_wizard_clear.pack(side=tk.LEFT, padx=(8, 0))
+    tk.Label(
+        row1b, text="预览会列出输入材料、解析值、产物位置；CFD 计算核数等参数可在此修改。",
+        bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+        anchor="w",
+    ).pack(side=tk.LEFT, padx=(10, 0))
+
+    # 抽屉第二行：资料库说明 + 详细设置入口（P1：与预览同一处，不再散落）
+    drawer_row2 = tk.Frame(app.wizard_library_drawer, bg=theme["card"])
+    drawer_row2.pack(fill=tk.X, pady=(7, 0))
+    app.btn_wizard_detailed = tk.Button(
+        drawer_row2, text="🛠 详细设置：CFD / 综合 / 极风…",
+        command=app._wizard_open_detailed_settings,
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+        padx=12, pady=4, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+        activebackground=theme["secondary_active"], state=tk.DISABLED,
+    )
+    app.btn_wizard_detailed.pack(side=tk.LEFT)
+    tk.Label(
+        drawer_row2,
+        text="资料库扫描/勾选分幅/上移下移/移除/清空、vault 未入库登记、本地 tif 添加"
+             "都在「项目参数预览」里逐项操作。",
+        bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+        anchor="w", justify="left", wraplength=wt_dpi.scale(620),
+    ).pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+
+    # 材料就绪体检卡 (wizard_mat_card: 6 格指标展示)
+    app.wizard_mat_card = tk.Frame(
+        step1, bg=theme["panel_soft"], padx=10, pady=6,
+        highlightthickness=1, highlightbackground=theme["border"],
+    )
+    app.wizard_mat_card.pack(fill=tk.X, pady=(8, 0))
+    for col_idx in range(3):
+        app.wizard_mat_card.columnconfigure(col_idx, weight=1)
+
+    app.wizard_mat_site_var = tk.StringVar(value="○ 站点工程: 未识别")
+    app.wizard_mat_terrain_var = tk.StringVar(value="○ 地形 DEM: 未识别")
+    app.wizard_mat_turbines_var = tk.StringVar(value="○ 机组排布: 未识别")
+    app.wizard_mat_masts_var = tk.StringVar(value="○ 测风塔: 未识别")
+    app.wizard_mat_domain_var = tk.StringVar(value="○ 中心半径: 待解析")
+    app.wizard_mat_coverage_var = tk.StringVar(value="○ 计算域覆盖: 在“项目参数预览”里查看")
+
+    # Row 0 of mat card: 站点工程, 地形 DEM, 机组排布
+    app.wizard_mat_site_label = tk.Label(
+        app.wizard_mat_card, textvariable=app.wizard_mat_site_var,
+        bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+    )
+    app.wizard_mat_site_label.grid(row=0, column=0, sticky="ew", padx=6, pady=3)
+    app.wizard_mat_terrain_label = tk.Label(
+        app.wizard_mat_card, textvariable=app.wizard_mat_terrain_var,
+        bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+    )
+    app.wizard_mat_terrain_label.grid(row=0, column=1, sticky="ew", padx=6, pady=3)
+    app.wizard_mat_turbines_label = tk.Label(
+        app.wizard_mat_card, textvariable=app.wizard_mat_turbines_var,
+        bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+    )
+    app.wizard_mat_turbines_label.grid(row=0, column=2, sticky="ew", padx=6, pady=3)
+
+    # Row 1 of mat card: 测风塔, 中心半径, 计算域覆盖
+    app.wizard_mat_masts_label = tk.Label(
+        app.wizard_mat_card, textvariable=app.wizard_mat_masts_var,
+        bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+    )
+    app.wizard_mat_masts_label.grid(row=1, column=0, sticky="ew", padx=6, pady=3)
+    app.wizard_mat_domain_label = tk.Label(
+        app.wizard_mat_card, textvariable=app.wizard_mat_domain_var,
+        bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+    )
+    app.wizard_mat_domain_label.grid(row=1, column=1, sticky="ew", padx=6, pady=3)
+    app.wizard_mat_coverage_label = tk.Label(
+        app.wizard_mat_card, textvariable=app.wizard_mat_coverage_var,
+        bg=theme["panel_soft"], fg=theme["text"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w",
+    )
+    app.wizard_mat_coverage_label.grid(row=1, column=2, sticky="ew", padx=6, pady=3)
+
+    app.wizard_project_summary_var = tk.StringVar(value="尚未选择项目文件夹。")
+    app.wizard_project_summary_label = tk.Label(
+        step1, textvariable=app.wizard_project_summary_var, bg=theme["panel_soft"],
+        fg=theme["text_secondary"], font=("Microsoft YaHei UI", 8),
+        anchor="w", justify="left", padx=10, pady=6, wraplength=wt_dpi.scale(980),
+        highlightthickness=1, highlightbackground=theme["border"],
+    )
+    app.wizard_project_summary_label.pack(fill=tk.X, pady=(6, 0))
+
+    # ── 2. 目标库 / 目标 vault ──
+    app._wizard_step2_card, step2 = wizard_card(app, 
+        outer, "2", "确认目标库",
+        "副本库（*_verify / *_test / *_sandbox）不存在会自动建“含现有数据”副本；"
+        "主库（当前连接配置的 db.database）在下拉里置顶，默认只读——确需写入"
+        "（CFD/综合发送依赖主库）时勾选下方「允许写入主库」并逐次确认。"
+        "目标 vault 与目标库配对：主库用生产 vault，副本库留空即用产物目录下的 vault。")
+    row2 = tk.Frame(step2, bg=theme["card"])
+    row2.pack(fill=tk.X)
+    tk.Label(
+        row2, text="目标库：", bg=theme["card"], fg=theme["text"],
+        font=("Microsoft YaHei UI", 9, "bold"),
+    ).pack(side=tk.LEFT)
+    app.wizard_db_var = tk.StringVar(value="")
+    app.wizard_db_var.trace_add("write", app._wizard_db_text_changed)
+    app.wizard_db_combo = ttk.Combobox(
+        row2, textvariable=app.wizard_db_var, width=42,
+        font=("Microsoft YaHei UI", 9),
+    )
+    app.wizard_db_combo.pack(side=tk.LEFT, padx=(4, 6))
+    app.btn_wizard_check_db = tk.Button(
+        row2, text="检查", command=app._wizard_check_db,
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=4,
+        cursor="hand2", font=("Microsoft YaHei UI", 9),
+        activebackground=theme["secondary_active"],
+    )
+    app.btn_wizard_check_db.pack(side=tk.LEFT, padx=(0, 4))
+    app.btn_wizard_refresh_db = tk.Button(
+        row2, text="刷新列表",
+        command=lambda: app._wizard_refresh_db_list_async(force=True),
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=10, pady=4,
+        cursor="hand2", font=("Microsoft YaHei UI", 8),
+        activebackground=theme["secondary_active"],
+    )
+    app.btn_wizard_refresh_db.pack(side=tk.LEFT)
+    app.wizard_db_hint_var = tk.StringVar(value="候选加载中…")
+    tk.Label(
+        step2, textvariable=app.wizard_db_hint_var, bg=theme["card"],
+        fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
+        justify="left", wraplength=wt_dpi.scale(980),
+    ).pack(fill=tk.X, pady=(5, 0))
+
+    row2b = tk.Frame(step2, bg=theme["card"])
+    row2b.pack(fill=tk.X, pady=(7, 0))
+    tk.Label(
+        row2b, text="目标 vault：", bg=theme["card"], fg=theme["text"],
+        font=("Microsoft YaHei UI", 9, "bold"),
+    ).pack(side=tk.LEFT)
+    app.wizard_vault_var = tk.StringVar(value="")
+    app.wizard_vault_var.trace_add("write", app._wizard_vault_text_changed)
+    app.wizard_vault_combo = ttk.Combobox(
+        row2b, textvariable=app.wizard_vault_var, width=58,
+        font=("Microsoft YaHei UI", 9),
+    )
+    app.wizard_vault_combo.pack(side=tk.LEFT, padx=(4, 6))
+    app.btn_wizard_pick_vault = tk.Button(
+        row2b, text="浏览…",
+        command=lambda: app._wizard_pick_dir(app.wizard_vault_var),
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=10, pady=4,
+        cursor="hand2", font=("Microsoft YaHei UI", 8),
+        activebackground=theme["secondary_active"],
+    )
+    app.btn_wizard_pick_vault.pack(side=tk.LEFT)
+    app.wizard_vault_hint_var = tk.StringVar(value="")
+    tk.Label(
+        step2, textvariable=app.wizard_vault_hint_var, bg=theme["card"],
+        fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="w",
+        justify="left", wraplength=wt_dpi.scale(980),
+    ).pack(fill=tk.X, pady=(4, 0))
+    app.wizard_prod_var = tk.BooleanVar(value=False)
+    app.wizard_prod_check = tk.Checkbutton(
+        step2, text="允许写入主库（危险：本会话首次须输入库名确认，同库不再重复）",
+        variable=app.wizard_prod_var, command=app._wizard_db_text_changed,
+        bg=theme["card"], fg=theme["danger"], selectcolor=theme["card"],
+        activebackground=theme["card"], activeforeground=theme["danger"],
+        font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
+    )
+    app.wizard_prod_check.pack(anchor="w", pady=(7, 0))
+
+    # 生产主库高危受控提示盒（A4：_wizard_db_is_prod 为真时显示，无论是否勾选）
+    app.wizard_prod_warning_box = tk.Frame(
+        step2, bg=theme.get("danger_soft", "#fef2f2"),
+        padx=10, pady=6, highlightthickness=1,
+        highlightbackground=theme.get("danger", "#dc2626"),
+    )
+    tk.Label(
+        app.wizard_prod_warning_box,
+        text="⚠ 生产主库 / 默认只读：勾选允许写入后仍需逐字输入库名，构建失败回滚只撤本次写入。",
+        bg=theme.get("danger_soft", "#fef2f2"),
+        fg=theme.get("danger_text", "#991b1b"),
+        font=("Microsoft YaHei UI", 8, "bold"),
+        anchor="w", justify="left", wraplength=wt_dpi.scale(980),
+    ).pack(fill=tk.X)
+
+    # 生产主库会话级临时授权条（A4：命中会话授权时显示）
+    app.wizard_prod_grant_bar = tk.Frame(
+        step2, bg=theme.get("warning_soft", "#fffbeb"),
+        padx=10, pady=5, highlightthickness=1,
+        highlightbackground=theme.get("warning", "#f59e0b"),
+    )
+    app.wizard_prod_grant_label = tk.Label(
+        app.wizard_prod_grant_bar,
+        text="⚠ 生产主库写入授权：当前会话已获临时授权，本次构建将直接写入生产主库。",
+        bg=theme.get("warning_soft", "#fffbeb"),
+        fg=theme.get("warning_text", "#92400e"),
+        font=("Microsoft YaHei UI", 8, "bold"),
+        anchor="w", justify="left",
+    )
+    app.wizard_prod_grant_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    app.btn_wizard_revoke_grant = tk.Button(
+        app.wizard_prod_grant_bar,
+        text="✕ 撤销授权",
+        command=app._wizard_revoke_prod_grant,
+        bg=theme["card"],
+        fg=theme["text"],
+        relief=tk.FLAT,
+        padx=8,
+        pady=2,
+        cursor="hand2",
+        font=("Microsoft YaHei UI", 8),
+        activebackground=theme.get("card_hover", "#f1f5f9"),
+    )
+    app.btn_wizard_revoke_grant.pack(side=tk.RIGHT)
+
+    app.wizard_db_status_var = tk.StringVar(value="尚未检查。")
+    app.wizard_db_status_label = tk.Label(
+        step2, textvariable=app.wizard_db_status_var, bg=theme["card"],
+        fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
+        justify="left", wraplength=wt_dpi.scale(980),
+    )
+    app.wizard_db_status_label.pack(fill=tk.X, pady=(7, 0))
+
+    # ── 3. 运行 ──
+    app._wizard_step3_card, step3 = wizard_card(app, 
+        outer, "3", "执行全链构建",
+        "一次执行完整数据链；仅需校验工作簿时勾选“试运行”。")
+
+    # 运行选项分组：模式行 (row3) 与 计算行 (row3b)
+    row3 = tk.Frame(step3, bg=theme["card"])
+    row3.pack(fill=tk.X)
+    app.wizard_dry_run_var = tk.BooleanVar(value=False)
+    tk.Checkbutton(
+        row3, text="试运行（dry-run，不写库）", variable=app.wizard_dry_run_var,
+        bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
+        activebackground=theme["card"], activeforeground=theme["text"],
+        font=("Microsoft YaHei UI", 9), cursor="hand2",
+    ).pack(side=tk.LEFT, padx=(0, 12))
+    app.wizard_vault_preflight_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(
+        row3, text="运行前全面预检（库/vault/机型同名检查）",
+        variable=app.wizard_vault_preflight_var,
+        bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
+        activebackground=theme["card"], activeforeground=theme["text"],
+        font=("Microsoft YaHei UI", 9), cursor="hand2",
+    ).pack(side=tk.LEFT, padx=(0, 12))
+    app.wizard_skip_synthesis_var = tk.BooleanVar(value=False)
+    tk.Checkbutton(
+        row3, text="跳过综合分析（只建 CFD，之后单独补综合）",
+        variable=app.wizard_skip_synthesis_var,
+        bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
+        activebackground=theme["card"], activeforeground=theme["text"],
+        font=("Microsoft YaHei UI", 9), cursor="hand2",
+    ).pack(side=tk.LEFT, padx=(0, 12))
+
+    row3b = tk.Frame(step3, bg=theme["card"])
+    row3b.pack(fill=tk.X, pady=(6, 0))
+    app.wizard_send_cfd_var = tk.BooleanVar(value=True)
+    app.wizard_send_synthesis_var = tk.BooleanVar(value=True)
+    for _var, _text in (
+            (app.wizard_send_cfd_var, "发送 CFD 计算并等待结果（写入综合前）"),
+            (app.wizard_send_synthesis_var, "发送综合计算并等待结果（导出前）")):
+        tk.Checkbutton(
+            row3b, text=_text, variable=_var,
+            bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
+            activebackground=theme["card"], activeforeground=theme["text"],
+            font=("Microsoft YaHei UI", 9), cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 14))
+    tk.Label(
+        row3b, text="已有计算结果的对象自动跳过，不会重发",
+        bg=theme["card"], fg=theme["muted"],
+        font=("Microsoft YaHei UI", 8),
+    ).pack(side=tk.LEFT)
+
+    # 提示性就绪信息条 (A6: info_soft 风格，短文案)
+    app.wizard_health_bar = tk.Frame(
+        step3, bg=theme.get("info_soft", "#eff6ff"),
+        padx=10, pady=6, highlightthickness=1,
+        highlightbackground=theme.get("info", "#3b82f6"),
+    )
+    app.wizard_health_bar.pack(fill=tk.X, pady=(8, 0))
+    tk.Label(
+        app.wizard_health_bar,
+        text="💡 提示：试运行 (dry-run) 仅校验不写库；预检先于任何写入；只要有作业已派发集群，失败时不自动撤库。",
+        bg=theme.get("info_soft", "#eff6ff"),
+        fg=theme.get("info_text", "#1d4ed8"),
+        font=("Microsoft YaHei UI", 8),
+        anchor="w", justify="left", wraplength=wt_dpi.scale(980),
+    ).pack(fill=tk.X)
+
+    # 长说明折叠 (A6: 默认收起)
+    app._wizard_notes_visible = False
+    app.wizard_notes_toggle = tk.Button(
+        step3, text="▸ 运行说明（回滚边界/预检/计算等待）",
+        command=app._wizard_toggle_notes,
+        bg=theme["card"], fg=theme["muted"], relief=tk.FLAT,
+        padx=0, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 8),
+        activebackground=theme["card"], activeforeground=theme["text"],
+    )
+    app.wizard_notes_toggle.pack(anchor="w", pady=(4, 0))
+
+    app.wizard_notes_collapsible = tk.Frame(step3, bg=theme["card"])
+    app.wizard_notes_label = tk.Label(
+        app.wizard_notes_collapsible,
+        text="说明：新站点从零建综合走「首种子 + PCM 键源」，不需要库里已有综合卡。"
+             "生成工作簿时会用项目地形 tif 采样每个机位/测风点的地面高程并自动开启 "
+             "element.pcm；采样不到的元素会在预检里列出，按提示补齐后重试即可。"
+             "「运行前全面预检」会在写任何东西之前检查目标库同名记录与 vault 既有文件，"
+             "发现同名时停下来让你选「跳过上传/覆盖」，不会静默覆盖；不想检查可取消勾选。"
+             "只有想先算 CFD、稍后单独补建综合时才勾选「跳过综合分析」。"
+             "勾选「发送 CFD/综合计算」后，链会在建完对象后自动发集群并等到结果落库"
+             "（计算状态卡实时显示逐对象进度）；已有结果的对象不会重发。"
+             "注意：只要有作业已派发到集群，本链失败时就不会自动回滚——撤库对象会让"
+             "运行中的作业失去归属，需先确认作业终态再人工清理。",
+        bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+        anchor="w", justify="left", wraplength=wt_dpi.scale(980),
+    )
+    app.wizard_notes_label.pack(fill=tk.X, pady=(2, 4))
+
+    # 主操作行：唯一突出主 CTA「🚀 开始全链构建」+ 次级「打开输出目录」
+    cta_row = tk.Frame(step3, bg=theme["card"])
+    cta_row.pack(fill=tk.X, pady=(10, 0))
+    app.btn_wizard_start = tk.Button(
+        cta_row, text="🚀 开始全链构建", command=app._wizard_start,
+        bg=theme["success"], fg="#ffffff", relief=tk.FLAT, padx=28, pady=8,
+        cursor="hand2", font=("Microsoft YaHei UI", 11, "bold"),
+        activebackground=theme["success_hover"],
+    )
+    app.btn_wizard_start.pack(side=tk.LEFT)
+    # P0-3：运行期唯一出口。准备/进链两阶段语义见 _wizard_stop_clicked。
+    app.btn_wizard_stop = tk.Button(
+        cta_row, text="⏹ 停止构建", command=app._wizard_stop_clicked,
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=14, pady=5,
+        cursor="hand2", font=("Microsoft YaHei UI", 9),
+        activebackground=theme["secondary_active"], state=tk.DISABLED,
+    )
+    app.btn_wizard_stop.pack(side=tk.LEFT, padx=(10, 0))
+    tk.Button(
+        cta_row, text="打开输出目录", command=app._wizard_open_out_dir,
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=5,
+        cursor="hand2", font=("Microsoft YaHei UI", 9),
+        activebackground=theme["secondary_active"],
+    ).pack(side=tk.LEFT, padx=(10, 0))
+
+    app.wizard_run_status_var = tk.StringVar(value="等待开始。")
+    app.wizard_run_status_label = tk.Label(
+        step3, textvariable=app.wizard_run_status_var, bg=theme["card"],
+        fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
+        justify="left", wraplength=wt_dpi.scale(980),
+    )
+    app.wizard_run_status_label.pack(fill=tk.X, pady=(7, 0))
+
+    # 自绘进度条（Canvas）：圆角轨道 + 语义色填充 + 「第 n/14 步 · p%」文字。
+    # 兼容 ttk.Progressbar 调用面（config/start/stop/pack/cget），见 progress_bar。
+    app.wizard_progress = progress_bar(
+        step3, theme=theme, maximum=len(app.WIZARD_STAGES), value=0,
+    )
+    app.wizard_progress.pack(fill=tk.X, pady=(6, 0))
+
+    # 计算状态卡（2026-11-25）：嵌在进度条下面，复用 Simple 模式那张卡片的
+    # 语义（wt_progress_card.build_compute_view），不另开窗口。CFD/综合计算的
+    # 真实进度由 wt_gate_state 落盘，这里只显示，不做判据。
+    app.wizard_compute_card = None
+    try:
+        from wt_progress_card import ComputeProgressCard
+        app.wizard_compute_card = ComputeProgressCard(step3, theme=theme)
+        app.wizard_compute_card.pack(fill=tk.X, pady=(6, 0))
+    except Exception as exc:  # noqa: BLE001 —— 卡片只是装饰，失败不挡向导
+        app._append_log("计算状态卡未启用：{}".format(exc), tag="warning")
+
+    # 进度行：14 环节纵向推进时间线容器 (wizard_timeline_frame)
+    app.wizard_timeline_frame = tk.Frame(
+        step3, bg=theme["panel_soft"],
+        highlightthickness=1, highlightbackground=theme["border"],
+        padx=12, pady=6,
+    )
+    app.wizard_timeline_frame.pack(fill=tk.X, pady=(8, 0))
+    stage_wrap = app.wizard_timeline_frame
+    app._wizard_stage_widgets = {}
+    for idx, (key, label) in enumerate(app.WIZARD_STAGES):
+        cell = tk.Frame(app.wizard_timeline_frame, bg=theme["panel_soft"])
+        cell.pack(fill=tk.X, pady=2)
+        dot = tk.Label(cell, text="●", bg=theme["panel_soft"],
+                       fg=theme["border_dark"], font=("Microsoft YaHei UI", 8))
+        dot.pack(side=tk.LEFT)
+        stage_title = "{}. {}".format(idx + 1, label)
+        tk.Label(cell, text=stage_title, bg=theme["panel_soft"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 8, "bold")).pack(side=tk.LEFT, padx=(6, 0))
+        status = tk.Label(cell, text="等待", bg=theme["panel_soft"], fg=theme["muted"],
+                          font=("Microsoft YaHei UI", 8))
+        status.pack(side=tk.RIGHT)
+        app._wizard_stage_widgets[key] = {"dot": dot, "status": status, "cell": cell}
+    app.wizard_timeline_items = app._wizard_stage_widgets
+
+    # 合成步状态条 (wizard_extra_steps_bar: 表达链内插入发送步的启用状态，不计入 14 步分子)
+    app.wizard_extra_steps_bar = tk.Frame(step3, bg=theme["card"])
+    app.wizard_extra_steps_bar.pack(fill=tk.X, pady=(4, 0))
+    app.wizard_chip_send_cfd = tk.Label(
+        app.wizard_extra_steps_bar, text="",
+        bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+    )
+    app.wizard_chip_send_cfd.pack(side=tk.LEFT, padx=(0, 10))
+    app.wizard_chip_send_synthesis = tk.Label(
+        app.wizard_extra_steps_bar, text="",
+        bg=theme["card"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+    )
+    app.wizard_chip_send_synthesis.pack(side=tk.LEFT)
+
+    def _update_extra_steps_chips(*_):
+        cfd_on = bool(app.wizard_send_cfd_var.get())
+        syn_on = bool(app.wizard_send_synthesis_var.get())
+        app.wizard_chip_send_cfd.config(
+            text="▣ 发送 CFD 计算 · 已启用（链内插入，不计入 14 步）" if cfd_on
+            else "☐ 发送 CFD 计算 · 未启用（不计入 14 步）",
+            fg=theme["primary"] if cfd_on else theme["muted"],
+        )
+        app.wizard_chip_send_synthesis.config(
+            text="▣ 发送综合计算 · 已启用（链内插入，不计入 14 步）" if syn_on
+            else "☐ 发送综合计算 · 未启用（不计入 14 步）",
+            fg=theme["primary"] if syn_on else theme["muted"],
+        )
+
+    app.wizard_send_cfd_var.trace_add("write", _update_extra_steps_chips)
+    app.wizard_send_synthesis_var.trace_add("write", _update_extra_steps_chips)
+    _update_extra_steps_chips()
+
+    # 结果（成功后展开）
+    app.wizard_result_var = tk.StringVar(value="")
+    app.wizard_result_frame = tk.Frame(
+        outer, bg=theme["success_soft"], padx=14, pady=10,
+        highlightthickness=1, highlightbackground=theme["success"],
+    )
+    app.wizard_result_label = tk.Label(
+        app.wizard_result_frame, textvariable=app.wizard_result_var,
+        bg=theme["success_soft"], fg=theme["success_text"],
+        font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
+        wraplength=wt_dpi.scale(980),
+    )
+    app.wizard_result_label.pack(fill=tk.X)
+
+    # 失败卡片 (A7: wizard_fail_reason_card)
+    app.wizard_fail_reason_card = tk.Frame(
+        app.wizard_result_frame, bg=theme.get("danger_soft", "#fef2f2"),
+        padx=10, pady=8, highlightthickness=1,
+        highlightbackground=theme.get("danger", "#dc2626"),
+    )
+    app.wizard_fail_stage_label = tk.Label(
+        app.wizard_fail_reason_card, text="",
+        bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("danger_text", "#991b1b"),
+        font=("Microsoft YaHei UI", 9, "bold"), anchor="w", justify="left",
+    )
+    app.wizard_fail_stage_label.pack(fill=tk.X)
+    app.wizard_fail_reason_label = tk.Label(
+        app.wizard_fail_reason_card, text="",
+        bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("danger_text", "#991b1b"),
+        font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
+    )
+    app.wizard_fail_reason_label.pack(fill=tk.X, pady=(2, 0))
+    app.wizard_fail_next_label = tk.Label(
+        app.wizard_fail_reason_card, text="",
+        bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("text", "#1e293b"),
+        font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
+    )
+    app.wizard_fail_next_label.pack(fill=tk.X, pady=(3, 0))
+
+    # 结果动作行：失败时直接跳到分步执行对应环节，或打开运行日志
+    app.wizard_actions_frame = tk.Frame(
+        app.wizard_result_frame, bg=theme["success_soft"])
+    app.wizard_actions_frame.pack(fill=tk.X, pady=(7, 0))
+    app.btn_wizard_goto_fix = tk.Button(
+        app.wizard_actions_frame, text="🛠 到分步执行修复",
+        command=app._wizard_goto_fix, bg=theme["secondary"], fg=theme["text"],
+        relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
+        font=("Microsoft YaHei UI", 9, "bold"),
+        activebackground=theme["secondary_active"],
+    )
+    # 失败后的续跑路径（2026-11-30）：先改参数，再沿用已完成对象继续跑。
+    app.btn_wizard_fix_params = tk.Button(
+        app.wizard_actions_frame, text="🛠 修正详细设置…",
+        command=app._wizard_fix_params_after_failure,
+        bg=theme["secondary"], fg=theme["text"],
+        relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
+        font=("Microsoft YaHei UI", 9),
+        activebackground=theme["secondary_active"],
+    )
+    app.btn_wizard_resume = tk.Button(
+        app.wizard_actions_frame, text="↻ 续跑（沿用已完成对象）",
+        command=app._wizard_resume_after_failure,
+        bg=theme["primary"], fg="#ffffff",
+        relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
+        font=("Microsoft YaHei UI", 9, "bold"),
+        activebackground=theme["primary_hover"],
+    )
+    tk.Button(
+        app.wizard_actions_frame, text="📋 打开运行日志",
+        command=app.open_log_file, bg=theme["secondary"], fg=theme["text"],
+        relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
+        font=("Microsoft YaHei UI", 9),
+        activebackground=theme["secondary_active"],
+    ).pack(side=tk.LEFT, padx=(6, 0))
+
+    # 高级选项：默认折叠，避免主流程被参数淹没；P1 起挂在资料库抽屉里
+    adv_toggle_row = tk.Frame(app.wizard_library_drawer, bg=theme["card"])
+    adv_toggle_row.pack(fill=tk.X, pady=(6, 0))
+    app._wizard_adv_visible = False
+    app.btn_wizard_advanced = tk.Button(
+        adv_toggle_row, text="▸ 高级选项（站点名 / 输出目录）",
+        command=app._wizard_toggle_advanced, bg=theme["card"], fg=theme["muted"],
+        relief=tk.FLAT, padx=0, pady=2, cursor="hand2",
+        font=("Microsoft YaHei UI", 8), activebackground=theme["card"],
+        activeforeground=theme["text"], anchor="w",
+    )
+    app.btn_wizard_advanced.pack(side=tk.LEFT)
+    app.wizard_advanced_frame = tk.Frame(
+        app.wizard_library_drawer, bg=theme["card"], padx=14, pady=10,
+        highlightthickness=1, highlightbackground=theme["border"],
+    )
+    app.wizard_advanced_frame.columnconfigure(1, weight=1)
+    app.wizard_site_var = tk.StringVar(value="")
+    app.wizard_out_var = tk.StringVar(value="")
+    wizard_adv_entry(app, app.wizard_advanced_frame, 0, "站点名覆盖（可空）", app.wizard_site_var)
+    wizard_adv_entry(app, app.wizard_advanced_frame, 1, "输出目录（可空）", app.wizard_out_var, browse=True)
+
+    # 底部导航：让用户知道单步和专家入口在哪
+    footer = tk.Frame(outer, bg=theme["bg"])
+    footer.pack(fill=tk.X, pady=(6, 0))
+    tk.Label(
+        footer, text="需要只补某一环节，去「分步执行」；需要原生流程界面，去「专家模式」。",
+        bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+    ).pack(side=tk.LEFT)
+    tk.Button(
+        footer, text="🧩 分步执行", command=lambda: app._switch_ui_mode("simple"),
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=4,
+        cursor="hand2", font=("Microsoft YaHei UI", 8),
+        activebackground=theme["secondary_active"],
+    ).pack(side=tk.RIGHT)
+
+    app._wizard_running = False
+    app._wizard_preparing = False
+    app._wizard_last_out_dir = ""
+    app._wizard_last_error = ""
+    app._wizard_done_steps = 0
+    try:
+        app._wizard_update_prod_views()
+        app._wizard_update_cta_state()
+        # 启动时 __init__ 已解析过项目摘要（parsed_project_info）：这里直接复用，
+        # 不再同步重扫项目目录；真正需要刷新时由 _wizard_refresh 统一解析一次。
+        app._wizard_update_mat_card(
+            getattr(app, "project_work_dir", ""),
+            summary=getattr(app, "parsed_project_info", summary_unset),
+        )
+    except Exception:
+        pass
+    # 刷新调度只保留 __init__ 按初始模式安排的那一次；此处不再重复 after，
+    # 否则向导首屏会跑两次 _wizard_refresh（P0-2）。
+    # P4：焦点环 + Enter/Esc 闭环。都只加键盘路径，鼠标行为与回调不变。
+    try:
+        app._wizard_install_focus_ring(inner)
+    except Exception:  # noqa: BLE001 —— 外观增强失败不挡面板
+        pass
+    try:
+        app._wizard_bind_keyboard()
+    except Exception:  # noqa: BLE001 —— 键盘钩子失败不挡面板
+        pass
+
