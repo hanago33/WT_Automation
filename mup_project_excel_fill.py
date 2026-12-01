@@ -2151,25 +2151,53 @@ _TEMPLATE_SHADOW_COLUMNS = {
 }
 
 
+# 综合克隆行必须压空的 seed-only 列（2026-12-01）：模板第 2 行是样例 seed 行
+# （seed=TRUE / reference-climatology=M1 / height=80 …），_write_workbook 的
+# merged=dict(defaults) 会把这些值继承进每条克隆行；编排器按 `seed ? --seed :
+# --clone-from` 单选，继承来的 seed=TRUE 会让 -m4/-m10「克隆行」实际跑种子通道
+# （clone-from 被静默丢弃）——内网综合步「多塔必须逐塔指定气象」即由此而来。
+# 写者对这些列在克隆路径一律 INPUT 拒（mup_synthesis_import 的 seed_only），
+# 所以生成边界就必须压空。height 不在写者 seed_only 里，但克隆路径会用它覆盖
+# 克隆源的 SelectHeight（模板 80 是示例数值），同样不能继承。
+_SYNTHESIS_CLONE_SHADOW_COLUMNS = (
+    "seed", "height", "reference-climatology", "reference-element",
+    "computation-id-from", "extreme-wind-reference", "wind-turbine-type",
+) + eb.SEED_ONLY_MAPPING_COLUMNS
+
+
 def _shadow_template_defaults(sheet: str, row: dict) -> dict:
-    """库内条目/引用模式：把「不该继承模板默认值」的列显式压空。
+    """把「不该继承模板默认值」的列显式压空。
 
     模板第 2 行的默认值会经 merged=dict(defaults) 合并进每一行；模板可能是
     「上一轮生成的工作簿」，上一轮的 tif / index-file / wtg 就在那一行里 →
     继承进选择行 → validate 判「四选一」失败，或写者拿到错的对照表按错表解码
-    （W6 复审 P1-1 / P2-6）。行里显式给的值（含 None）优先，这里不覆盖。
+    （W6 复审 P1-1 / P2-6）。综合克隆行同理：模板该行是样例 seed 行，seed 与
+    seed-only 列继承进来会把克隆行变成种子行（2026-12-01 内网实测）。
+    行里显式给的值（含 None）优先，这里不覆盖。
 
     返回新 dict：调用方的行字典不被改写（build_rows 的输出保持干净）。
     """
     library_row = bool(row.get("geodata")) or bool(
         row.get("existing-type") or row.get("existing-type-id"))
-    if not library_row:
-        return row
     shadowed = dict(row)
-    for key in _TEMPLATE_SHADOW_COLUMNS.get(sheet, ()):
-        if key not in row:
-            shadowed[key] = None
-    return shadowed
+    changed = False
+    if library_row:
+        for key in _TEMPLATE_SHADOW_COLUMNS.get(sheet, ()):
+            if key not in row:
+                shadowed[key] = None
+                changed = True
+    if sheet == "synthesis":
+        if row.get("seed"):
+            # 种子行不得继承模板里可能残留的 clone-from（两通道互斥，seed 优先）。
+            if "clone-from" not in row:
+                shadowed["clone-from"] = None
+                changed = True
+        elif row.get("clone-from"):
+            for key in _SYNTHESIS_CLONE_SHADOW_COLUMNS:
+                if key not in row:
+                    shadowed[key] = None
+                    changed = True
+    return shadowed if changed else row
 
 
 def _write_workbook(template: Path, target: Path, rows: dict, warnings: list) -> None:
