@@ -1161,7 +1161,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `density` / `altitude` / `sector-step` | float | | |
 | `height` | float | | 参考塔的**气象高度**兜底标量：只在「单塔且没给 `element-height`」时生效。模板里的 80 是示例数值，实际业务随项目变；`mup_project_excel_fill` 会显式写成参考塔的测量高度，不留 80 |
 | `use-turbulence` / `compute-profiles` / `compute-wake` / `compute-curtailment` / `compute-temporal` | bool | | 三态：`true` → `--x`、`false` → `--no-x`、留空 → 不传（克隆继承源行 / seed 走写者缺省） |
-| `compute-iec` / `compute-extreme-wind` | int | | 0/1 |
+| `compute-iec` / `compute-extreme-wind` | int | | 0/1。`compute-iec` 留空 = 写者默认（`dbo.Parameters` 的 `WRAAnalysisGlobalParameters_ComputeIec`，实测 1=计算）；**向导自 2026-12-02 起预填「计算（1）」**——IEC 结果是导出 IEC 总结的前提，此前误预填 0 导致综合没算 IEC、导出才报 `DataSense 10 (0)` 冲突。只有明确不需要 IEC 时才选「不计算（0）」 |
 | `reference-climatology` | str | | `--seed` 必填 |
 | `reference-element` / `computation-id-from` | str | | |
 | `large-park-z0` | float | | |

@@ -1862,7 +1862,7 @@ class WizardPanelHarness(unittest.TestCase):
             "synthesisComputeWake": "false",
             "synthesisComputeCurtailment": "false",
             "synthesisComputeTemporal": "false",
-            "synthesisComputeIec": "0",
+            "synthesisComputeIec": "1",
             "synthesisComputeExtremeWind": "0",
             "synthesisExtremeWindReference": "M1",
             "synthesisExtremeWindType": "0",

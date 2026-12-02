@@ -8601,8 +8601,9 @@ class LauncherApp:
                    "{}：不计算".format(label),
                    "MUP seed 默认不计算；留空 = 写者默认",
                    COMPUTE_CHOICES[key], readonly=True)
-        _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "不计算（0）",
-               "发送前置要求非 NULL；MUP seed 默认不计算；留空 = 写者默认",
+        _field(syn_tab, "synthesisComputeIec", "计算 IEC", "combo", "计算（1）",
+               "IEC 结果必须计算（导出 IEC 总结的前提）；留空 = 写者默认 1；"
+               "只有明确不需要 IEC 时才选「不计算（0）」",
                IEC_CHOICES, readonly=True)
 
         # 2026-11-28（综合详细设置 P1/P2）：尾流/大风场基础参数。全部默认留空，
