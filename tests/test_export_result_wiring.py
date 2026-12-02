@@ -104,16 +104,19 @@ def _fixed_resolver(guid=GUID, note="resolved（桩）"):
 
 def _write_deliverables(out_dir: Path, name: str, synthesis: int,
                         corrupt_role: str = "", bad_manifest: str = "",
-                        case: str = "") -> Path:
+                        case: str = "", skip_roles: tuple = ()) -> Path:
     """按 mup_offline_export.build_output_names 的同一命名口径写六件交付物（自洽 manifest）。
 
     corrupt_role：给指定产物追加 tampered 字节（sha256 漂移场景）；
-    bad_manifest：非空时 manifest 落成坏 JSON（不可读场景）。
+    bad_manifest：非空时 manifest 落成坏 JSON（不可读场景）；
+    skip_roles：不写这些角色（模拟导出通道按数据面事实跳过某件产物）。
     """
     names = moe.build_output_names(name, synthesis)
     out_dir.mkdir(parents=True, exist_ok=True)
     outputs = []
     for role in ("frequency", "turbulence", "production", "synthesis", "iec"):
+        if role in skip_roles:
+            continue
         payload = ("{} bytes for {} #{}".format(role, name, synthesis)).encode("utf-8")
         digest = hashlib.sha256(payload).hexdigest()
         if role == corrupt_role:
@@ -148,6 +151,20 @@ def _deliverable_runner(calls, mode="write"):
                             int(job["synthesis"]), case=str(job.get("case") or ""))
         return {"ok": True, "exit_code": 0, "code": "export",
                 "message": "五件套+manifest 已生成（6 个文件）", "files": {}}
+    return _runner
+
+
+def _skip_iec_runner(calls):
+    """假导出通道：综合没算 IEC，实际只交付 excel（回执按实际产物报）。"""
+    def _runner(job):
+        calls.append(dict(job))
+        out = Path(job["output_dir"])
+        _write_deliverables(out, job["name"], int(job["synthesis"]),
+                            case=str(job.get("case") or ""),
+                            skip_roles=("iec", "frequency", "turbulence", "production"))
+        return {"ok": True, "exit_code": 0, "code": "export",
+                "message": "导出总表成功；IEC 未计算，已跳过（桩）", "files": {},
+                "products": ["excel"], "skipped_products": ["iec"]}
     return _runner
 
 
@@ -399,6 +416,26 @@ class TestExportResultStep(unittest.TestCase):
         # 交付物真的在磁盘上（相对路径按 Excel 目录还原）
         self.assertTrue((Path(calls[0]["output_dir"]) /
                          moe.build_output_names(GUID, 2)["manifest"]).is_file())
+
+    def test_iec_skip_is_graded_by_actual_products_not_requested(self):
+        """请求 excel,iec 但综合没算 IEC：回执/探针按实际产物（excel）核，不误报缺 IEC。"""
+        calls: list = []
+        path = self._book(products="excel,iec")
+        report = eb.run_chain(path, "MUPLocalDb_x_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()), query_rows=_fake_rows(1),
+                              runner=_interface_runner([]),
+                              export_runner=_skip_iec_runner(calls),
+                              case_resolver=_fixed_resolver())
+        self.assertTrue(report["ok"], report["stopped"])
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "ok", step.get("reason"))
+        entry = step["calls"][0]
+        self.assertEqual(entry["job"]["products"], ["excel", "iec"])  # 请求清单不变
+        self.assertEqual(entry["products_produced"], ["excel"])       # 实际交付
+        self.assertEqual(entry["products_skipped"], ["iec"])
+        outputs = step["probes"]["output"]
+        self.assertTrue(all(o["status"] == "ready" and o["count"] == 2
+                            for o in outputs), outputs)  # excel 总表 + manifest
 
     def test_without_wrp_fails_closed_not_ok(self):
         """无 .wrp（runner 回失败）→ 步 failed 停链，报告不 ok，且不产生回滚缺口。"""
@@ -964,7 +1001,7 @@ class TestExportCaseFailClosed(unittest.TestCase):
         输出目录不残留半套；错误消息如实带上原始异常与回删清单。"""
         out = Path(tempfile.mkdtemp()) / "out"
 
-        def _boom(wrp, ctx, out_dir, prefix):
+        def _boom(wrp, ctx, out_dir, prefix, **kwargs):
             (Path(out_dir) / (prefix + ".xlsx")).write_bytes(b"PARTIAL")
             raise RuntimeError("构表阶段爆炸（注入）")
 
@@ -988,7 +1025,7 @@ class TestExportCaseFailClosed(unittest.TestCase):
         old_freq = out / names["frequency"]
         old_freq.write_text("OLD FREQ", encoding="utf-8")
 
-        def _boom(wrp, ctx, out_dir, prefix):
+        def _boom(wrp, ctx, out_dir, prefix, **kwargs):
             raise RuntimeError("构表阶段爆炸（注入）")
 
         with self._stub_core(excel_side_effect=_boom):

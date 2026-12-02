@@ -182,3 +182,22 @@ def test_iec_norm_conflict_is_rejected(tmp_path: Path):
     context = p1.ExportContext.from_dict({"synthesis": 2, "iec": {"norm": 3}})
     with pytest.raises(p1.ExportError, match="conflicts with WRP DataSense 10"):
         p1.build_iec_workbook(wrp, context)
+
+
+@requires_real
+def test_iec_norm_zero_is_actionable_not_an_empty_workbook(tmp_path: Path):
+    """DataSense10=0 = 综合没算 IEC：结论必须是「重算或别要 iec」，不是空表。"""
+    wrp = expander.open_wrp(_wrp_with_iec_norm(tmp_path, 0))
+    assert p1.wrp_iec_norm(wrp) == 0
+    context = p1.ExportContext.from_dict({"synthesis": 2, "iec": {"norm": 3}})
+    with pytest.raises(p1.ExportError, match="没有计算 IEC"):
+        p1.build_iec_workbook(wrp, context)
+
+
+@requires_real
+def test_export_case_can_skip_iec(tmp_path: Path):
+    wrp = expander.open_wrp(_wrp_with_iec_norm(tmp_path, 0))
+    context = p1.ExportContext.from_dict({"synthesis": 2})
+    outputs = p1.export_case(wrp, context, tmp_path, "DEMO (1)_S2", include_iec=False)
+    assert sorted(outputs) == ["synthesis"]
+    assert outputs["synthesis"].is_file()

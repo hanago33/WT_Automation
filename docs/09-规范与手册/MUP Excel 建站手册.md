@@ -1593,6 +1593,15 @@ skip 回执里的对象 id/case 也会进入发送名单，不会被静默漏发
 上一次导出留在 `output-dir` 的同名旧产物不会被删除；导出步会在报告里点名这些文件是
 「上一次导出的、不是本次结果」，保留或清理由人工决定。
 
+**IEC 未计算时跳过 IEC 产物（2026-12-02）**：综合按 `--compute-iec 0`（没有算 IEC）
+建成时，`.wrp` 里风机的 `DataSense 10`（IEC 版本）=0。此时即使 `products` 写了 `iec`，
+导出通道也**只跳过 IEC 总结**并告警（「综合是按 --compute-iec 0 建的，IEC 没有计算
+结果」），Excel 总表与矩阵照常交付，不再让这一件产物把整步拖垮并回删已生成文件。
+manifest 分开记 `products`（本次实际交付）、`requested_products`（原始请求）与
+`skipped_products`；步回执记 `products_produced` / `products_skipped`，写后探针按
+实际产物清点，不误报「缺 IEC」。要 IEC 总结：把这些综合改成 `--compute-iec 1`
+重算后再导。
+
 **导出产物的证据边界（2026-12-02）**：
 
 | 产物 | 与 MUP GUI 导出的对标程度 |

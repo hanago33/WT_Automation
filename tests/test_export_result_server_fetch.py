@@ -276,7 +276,7 @@ class TestDefaultExportRunnerUsesFetchedWrp(unittest.TestCase):
             "dry_run": False, "server_result": True, "fetch": receipt,
         }
 
-        def _excel_stub(wrp_obj, ctx, out, prefix):
+        def _excel_stub(wrp_obj, ctx, out, prefix, include_iec=True):
             out = Path(out)
             synthesis = out / (prefix + "_synthesis.xlsx")
             iec = out / (prefix + "_iec.xlsx")

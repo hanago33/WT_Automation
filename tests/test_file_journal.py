@@ -1042,11 +1042,13 @@ class _StubGateReport:
         return {"stub": True}
 
 
-def _write_fake_workbooks(wrp, ctx, out_dir, prefix):
-    """构表桩：按真实命名写两份 xlsx，返回 role→path。"""
+def _write_fake_workbooks(wrp, ctx, out_dir, prefix, include_iec=True):
+    """构表桩：按真实命名写两份 xlsx，返回 role→path（include_iec=False 只写总表）。"""
     paths = {}
     for suffix, role, payload in (("", "synthesis", b"XLSX-SYN"),
                                   ("_IEC", "iec", b"XLSX-IEC")):
+        if role == "iec" and not include_iec:
+            continue
         path = Path(out_dir) / (prefix + suffix + ".xlsx")
         path.write_bytes(payload)
         paths[role] = path

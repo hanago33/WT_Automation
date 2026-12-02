@@ -38,7 +38,7 @@ import json
 import os
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -53,6 +53,7 @@ __all__ = [
     "build_output_names",
     "output_prefix_error",
     "output_roles_for_products",
+    "products_for_output_roles",
     "default_products_for_synthesis",
     "is_case_guid",
     "db_reader_case_query",
@@ -121,6 +122,7 @@ _PRODUCT_TO_OUTPUT = {
     "excel": "synthesis", "iec": "iec", "frequency": "frequency",
     "turbulence": "turbulence", "production": "production",
 }
+_OUTPUT_TO_PRODUCT = {output: product for product, output in _PRODUCT_TO_OUTPUT.items()}
 
 
 def default_products_for_synthesis(synthesis: int | str) -> list[str]:
@@ -162,6 +164,21 @@ def output_roles_for_products(products: Sequence[str] | None,
     if not seen:
         raise OfflineExportError("no output products selected")
     return seen
+
+
+def products_for_output_roles(roles: Sequence[str]) -> list[str]:
+    """输出角色（``result.files``/manifest 的键）→ 产物角色（``products`` 列口径）。
+
+    导出时某件产物可能按数据面事实被跳过（例如综合没算 IEC 时的 ``iec``），回执与
+    写后探针必须按**实际落盘**的产物核对，不能仍按请求清单要求那件文件。输出角色
+    ``manifest`` 不是产物，忽略；顺序固定为 ``PRODUCT_ROLES``，便于对账。
+    """
+    seen = set()
+    for role in roles:
+        product = _OUTPUT_TO_PRODUCT.get(str(role).strip().lower())
+        if product is not None:
+            seen.add(product)
+    return [product for product in PRODUCT_ROLES if product in seen]
 
 
 # --------------------------------------------------------------------------
@@ -255,6 +272,7 @@ class OfflineExportResult:
     gate: dict[str, Any]
     labels: list[str]
     warnings: list[str]
+    skipped_products: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -268,6 +286,7 @@ class OfflineExportResult:
             "gate": self.gate,
             "labels": self.labels,
             "warnings": self.warnings,
+            "skipped_products": list(self.skipped_products),
         }
 
 
@@ -345,13 +364,13 @@ def export_case(
             wanted.add("iec")
     if not wanted:
         raise OfflineExportError("no output products selected")
-    targets = {key: out / names[key] for key in wanted}
     if not overwrite:
         # P3-8（2026-11-08 复审）：冲突集必须含 manifest 本身——此前只查五件套，而
         # manifest 最后写、无任何闸门，仅有旧 manifest 的输出目录会被新导出静默覆盖。
+        # iec 推迟到读到 WRP 的 IEC 版本后再查（可能整件跳过，旧 IEC 文件就不算冲突）。
         existing = [str(out / names[key])
                     for key in [*sorted(wanted), "manifest"]
-                    if (out / names[key]).exists()]
+                    if key != "iec" and (out / names[key]).exists()]
         if existing:
             raise OfflineExportError(
                 "refusing to overwrite existing outputs (pass overwrite=True): "
@@ -359,6 +378,33 @@ def export_case(
             )
 
     wrp = expander.open_wrp(source)
+    warnings: list[str] = []
+    requested = sorted(wanted)
+    skipped: list[str] = []
+    if "iec" in wanted:
+        # 2026-12-02：综合按 --compute-iec 0 建时 WRP 的 DataSense 10=0，IEC 没有
+        # 计算结果；请求 iec 时构表闸门会抛冲突并把整步（含已生成的其他产物）回删。
+        # 只跳过这一件、在 warnings 里说清楚，其余产物照常交付。
+        # 读不到版本（无风机/无该字段）不当 0：留给构表与既有闸门按原语义判定。
+        try:
+            iec_norm = excel.wrp_iec_norm(wrp)
+        except Exception:  # noqa: BLE001 — 「读不到版本」不得当成 0：留给构表/闸门按原语义判定
+            iec_norm = None
+        if iec_norm == 0:
+            wanted.discard("iec")
+            skipped.append("iec")
+            warnings.append(
+                "请求了 IEC 总结，但该 .wrp 的 DataSense 10（IEC 版本）=0：综合是按 "
+                "--compute-iec 0 建的，IEC 没有计算结果。本次已跳过 IEC 工作簿，其余"
+                "产物照常导出；要 IEC 总结请把综合改成 --compute-iec 1 重算后再导。")
+
+    targets = {key: out / names[key] for key in wanted}
+    if not overwrite and "iec" in wanted and targets["iec"].exists():
+        raise OfflineExportError(
+            "refusing to overwrite existing outputs (pass overwrite=True): "
+            + str(targets["iec"])
+        )
+
     report = expander.verify_artifact(
         source,
         case=case if case and _looks_like_guid(case) else None,
@@ -391,7 +437,6 @@ def export_case(
     # MUP writes blocks in natural label order (W1, W2, ...), not WRP storage order.
     render_labels = list(labels) if labels else None
 
-    warnings: list[str] = []
     if not report.freshness_checked:
         warnings.append("freshness gate not evaluated (no sent_at supplied)")
 
@@ -440,7 +485,8 @@ def export_case(
             # 也让 journal 能「先记录 digest 再落盘」。
             with tempfile.TemporaryDirectory(prefix=".mup_offline_stage_",
                                              dir=str(out)) as stage:
-                paths = excel.export_case(wrp, ctx, stage, f"{name}_S{synthesis}")
+                paths = excel.export_case(wrp, ctx, stage, f"{name}_S{synthesis}",
+                                          include_iec=("iec" in wanted))
                 for role in ("synthesis", "iec"):
                     if role not in wanted:
                         continue
@@ -460,9 +506,14 @@ def export_case(
             "name": name,
             "production_kind": production_kind,
             "products": sorted(wanted),
+            # requested/as-shipped 两套清单分开记：products 永远是本次实际交付的
+            # 输出角色（既有消费方口径不变）；requested 保留调用方原始请求，
+            # skipped 用 products 列口径命名被数据面事实跳过的产物（当前只有 iec）。
+            "requested_products": products_for_output_roles(requested),
+            "skipped_products": products_for_output_roles(skipped),
             "product_flags": {
                 "excel": bool(include_excel),
-                "iec": bool(include_iec),
+                "iec": "iec" in wanted,
                 "frequency": bool(include_frequency),
                 "turbulence": bool(include_turbulence),
                 "production": bool(include_production),
@@ -515,6 +566,7 @@ def export_case(
         gate=gate_dict,
         labels=turbine_labels,
         warnings=warnings,
+        skipped_products=products_for_output_roles(skipped),
     )
 
 

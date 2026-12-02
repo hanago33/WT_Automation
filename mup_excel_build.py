@@ -4563,10 +4563,13 @@ def _default_export_runner(job: dict) -> dict:
             "输出目录里还有本次未选择的旧产物：{}。它们是上一次导出的文件，不是"
             "本次结果；导出步不会删除未选产物，保留或清理请人工决定。".format(
                 "、".join(stale.values())))
+    # 实际交付的产物清单：导出通道可能按数据面事实跳过某件（例如综合没算 IEC 时的
+    # iec）。回执、消息与写后探针都按实际落盘核，不按请求清单核，避免「跳过了却报缺」。
+    actual_products = mup_offline_export.products_for_output_roles(
+        [role for role in result.files if role != "manifest"])
     message = "导出产物+manifest 已生成（{} 个文件，{}）→ {}{}".format(
         len(result.files),
-        ",".join(job.get("products") or mup_offline_export.default_products_for_synthesis(
-            job.get("synthesis") or 0)),
+        ",".join(actual_products),
         job["output_dir"], context_note)
     fetch_info = None
     if job.get("server_result") and fetch:
@@ -4582,9 +4585,12 @@ def _default_export_runner(job: dict) -> dict:
             fetch_info["wra"] or "?",
             record.get("displayName") or (Path(wrp_path).name if wrp_path else "?"),
             record.get("localSize"), record.get("hashStatus"))
+    skipped = getattr(result, "skipped_products", None)
     payload = {"ok": True, "exit_code": 0, "code": "export",
                "message": message,
                "files": {key: str(path) for key, path in result.files.items()},
+               "products": actual_products,
+               "skipped_products": list(skipped) if isinstance(skipped, (list, tuple)) else [],
                "warnings": warnings}
     if fetch_info is not None:
         payload["fetch"] = fetch_info
@@ -4874,6 +4880,11 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                  "ok": bool(result.get("ok")), "code": "export",
                  "message": str(result.get("message") or ""),
                  "rollback": None}  # 导出无库写：没有 rollback.sql，undo=删输出文件
+        if result.get("products"):
+            # 实际交付的产物（可能少于 job.products：例如 IEC 未计算时按事实跳过）
+            entry["products_produced"] = list(result["products"])
+        if result.get("skipped_products"):
+            entry["products_skipped"] = list(result["skipped_products"])
         if job.get("server_result") and fetch_result:
             entry["fetch"] = result.get("fetch") or _fetch_entry_summary(fetch_result)
         if call_journal is not None:
@@ -4923,7 +4934,9 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
                                       params={"output_dir": job["output_dir"],
                                               "name": job["name"],
                                               "synthesis": job["synthesis"],
-                                              "products": job.get("products"),
+                                              # 按实际交付的产物核（导出通道可能按数据面
+                                              # 事实跳过 iec）；旧通道不回该字段时退回请求清单。
+                                              "products": result.get("products") or job.get("products"),
                                               "case": job["case"]})
             step["probes"].setdefault("output", []).extend(
                 {"site": job["case_token"], "probe": hit["probe"],

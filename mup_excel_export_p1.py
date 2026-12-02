@@ -49,6 +49,7 @@ __all__ = [
     "SynthesisLayout",
     "build_synthesis_workbook",
     "build_iec_workbook",
+    "wrp_iec_norm",
     "export_case",
     "reconcile_workbooks",
 ]
@@ -865,6 +866,17 @@ def _wrp_iec_norm(wrp: expander.WrpFile) -> int:
     raise ExportError(f"{wrp.path}: no turbine DataSense 10 (IECEdition) value")
 
 
+def wrp_iec_norm(wrp: expander.WrpFile) -> int:
+    """公开面：``.wrp`` 里首个风机的 DataSense 10（IEC 版本枚举，0=未计算）。
+
+    导出编排层用它决定「是否请求 IEC 总结」：0 表示综合是按 ``--compute-iec 0``
+    建的，没有 IEC 结果，硬导只会得到一张空表或闸门冲突。读不到该字段/没有风机时
+    抛 ``ExportError``（调用方不得把「不知道」当成 0）。
+    """
+
+    return _wrp_iec_norm(wrp)
+
+
 def _build_iec31(wrp: expander.WrpFile, ctx: ExportContext) -> Workbook:
     """IEC Ed.3.1: 2 load sheets + one flat 28-column turbine table."""
 
@@ -962,6 +974,14 @@ def build_iec_workbook(wrp: expander.WrpFile, ctx: ExportContext) -> Workbook:
         if ctx.iec.norm is None:
             raise
         norm = int(ctx.iec.norm)
+    if norm == 0:
+        # 0 不是「2.0/3.1/4.0 之外的版本」，而是「IEC 没有计算」（综合按 --compute-iec 0
+        # 建的）。此时 Ed3.1 布局只会产出一张空表；先给可执行的结论，而不是让
+        # 「context norm 3 vs 0」的冲突消息把真正原因藏起来。
+        raise ExportError(
+            f"{wrp.path}: WRP DataSense 10 (IECEdition)=0 表示该综合没有计算 IEC"
+            "（发送时用了 --compute-iec 0），不能生成 IEC 总结工作簿；"
+            "要 IEC 总结请把综合改成 --compute-iec 1 重算，或本次不请求 iec 产物")
     if ctx.iec.norm is not None and int(ctx.iec.norm) != norm:
         raise ExportError(
             f"{wrp.path}: context IEC norm {ctx.iec.norm} conflicts with WRP DataSense 10 ({norm})"
@@ -1008,15 +1028,20 @@ def export_case(
     ctx: ExportContext,
     out_dir: str | Path,
     name: str,
+    *,
+    include_iec: bool = True,
 ) -> dict[str, Path]:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     synthesis_path = out / f"{name}.xlsx"
     iec_path = out / f"{name}_IEC.xlsx"
 
+    paths = {"synthesis": synthesis_path}
     build_synthesis_workbook(wrp, ctx).save(synthesis_path)
-    build_iec_workbook(wrp, ctx).save(iec_path)
-    return {"synthesis": synthesis_path, "iec": iec_path}
+    if include_iec:
+        paths["iec"] = iec_path
+        build_iec_workbook(wrp, ctx).save(iec_path)
+    return paths
 
 
 # --------------------------------------------------------------------------

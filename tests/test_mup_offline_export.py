@@ -146,6 +146,36 @@ def test_excel_and_iec_only_selection(tmp_path: Path):
     assert payload["product_flags"]["frequency"] is False
 
 
+def test_products_for_output_roles_is_the_inverse_of_output_roles():
+    assert offline.products_for_output_roles(
+        ["synthesis", "frequency", "manifest"]) == ["excel", "frequency"]
+    assert offline.products_for_output_roles([]) == []
+    assert offline.products_for_output_roles(["bogus"]) == []
+
+
+@requires_real
+def test_iec_is_skipped_with_a_warning_when_synthesis_did_not_compute_iec(
+        tmp_path: Path, monkeypatch):
+    """内网 export_result 事故回归：WRP DataSense10=0 时跳过 iec 而非硬失败回删整步。"""
+    import mup_excel_export_p1 as p1
+
+    monkeypatch.setattr(p1, "wrp_iec_norm", lambda wrp: 0)
+    result = _export(tmp_path)
+
+    assert "iec" not in result.files
+    assert not (tmp_path / "DEMO (1)_S2_IEC.xlsx").exists()
+    assert result.files["synthesis"].is_file()  # 其余产物照常交付
+    assert result.skipped_products == ["iec"]
+    assert any("跳过 IEC" in item for item in result.warnings), result.warnings
+
+    payload = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert "iec" not in payload["products"]
+    assert payload["skipped_products"] == ["iec"]
+    assert payload["requested_products"] == [
+        "excel", "iec", "frequency", "turbulence", "production"]
+    assert payload["product_flags"]["iec"] is False
+
+
 def test_output_prefix_error_matches_windows_rules():
     """命名 owner 的唯一判据：工作簿校验与执行通道共用。"""
     for good in ("DEMO (1)", "X-m1", "..", "a.b", "CON", "a b"):
