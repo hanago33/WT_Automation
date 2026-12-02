@@ -440,6 +440,54 @@ def test_identity_resolution_queries_db_once(monkeypatch):
             assert line.count("_default_db_query_cases(") <= 1, (lineno, line)
 
 
+def test_injected_db_query_receives_diagnostics_for_failclosed_guard():
+    """带 diagnostics 的注入查询必须收到调用方同一个字典。
+
+    全链导出的 ``db_reader_case_query`` 靠它把 ``db_cases_found=0`` / ``db_error``
+    写回；身份解析的「单 GUID 启发式」守卫依赖这两个字段，否则库里查不到的站点
+    会被别的项目唯一的 Case GUID 悄悄套用（fail-open，导错对象）。
+    """
+    single = "11111111-1111-1111-1111-111111111111"
+    seen = {}
+
+    def zero_match(site, case_name=None, diagnostics=None):
+        seen["diag"] = diagnostics
+        if diagnostics is not None:
+            diagnostics["db_cases_found"] = 0
+        return []
+
+    with tempfile.TemporaryDirectory() as td:
+        syn = os.path.join(td, "SYNTHESIS_FILES")
+        os.makedirs(syn)
+        open(os.path.join(syn, f"{single}_synthesis_1.wri"), "w").close()
+        diag = {}
+        resolved = mup_vault_export.resolve_site_case_id(
+            "NoSuchSite", vault_root=td, db_query_fn=zero_match,
+            diagnostics=diag)
+    assert seen["diag"] is diag, "注入查询必须收到调用方的 diagnostics 字典"
+    assert resolved == "", "库里确认没有的站点不得被单 GUID 启发误套"
+    assert diag.get("heuristic_bypassed")
+
+
+def test_db_read_failure_also_rejects_single_guid_heuristic():
+    """读库失败=无法确认身份：不得用「Vault 只有一个 Case」的启发式冒充命中。"""
+    single = "22222222-2222-2222-2222-222222222222"
+
+    def broken(site, case_name=None, diagnostics=None):
+        diagnostics["db_error"] = "RuntimeError: network unreachable"
+        return []
+
+    with tempfile.TemporaryDirectory() as td:
+        syn = os.path.join(td, "SYNTHESIS_FILES")
+        os.makedirs(syn)
+        open(os.path.join(syn, f"{single}_synthesis_2.wri"), "w").close()
+        diag = {}
+        resolved = mup_vault_export.resolve_site_case_id(
+            "AnySite", vault_root=td, db_query_fn=broken, diagnostics=diag)
+    assert resolved == "", "读不到库就不得猜（fail-closed）"
+    assert diag.get("heuristic_bypassed")
+
+
 def test_wrong_site_zero_match_and_explicit_reason(tmp_path):
     """验证故意输入错误 site 时：零匹配 + 明确失败原因，绝不得生成空 manifest 当作成功！"""
     out_dir = tmp_path / "04-WT输出_错site"

@@ -41,7 +41,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import mup_excel_export_p1 as excel
 import mup_file_journal
@@ -55,6 +55,7 @@ __all__ = [
     "output_roles_for_products",
     "default_products_for_synthesis",
     "is_case_guid",
+    "db_reader_case_query",
     "resolve_case_prefix",
     "list_vault_cases",
     "run_flow",
@@ -639,15 +640,86 @@ def list_vault_cases(vault_root: str | Path | None = None) -> list[dict[str, Any
     return result
 
 
+def db_reader_case_query(db: str, reader: Callable[[str, str], list],
+                         diagnostics: dict | None = None):
+    """用**目标库**的只读通道构造「站点名 → Case 行」查询（与建站同库）。
+
+    为什么需要它（内网 2026-12-02）：全链把站点/Case 写进 ``--db`` 指定的库
+    （内网是生产 ``MUPDB``），导出步却用 ``mup_sql`` 的 LocalDB 环境变量解析身份，
+    于是「库里明明有、导出说查无此 Case」。身份解析必须与本链的写库同源。
+
+    ``reader(db, sql) -> rows`` 就是编排器已注入的只读查询（``mup_context_db``），
+    这里只负责拼 SQL 与把行翻成 ``{"id", "name"}``。返回的查询函数签名与
+    ``mup_vault_export.resolve_site_case_id(db_query_fn=...)`` 一致。
+
+    SQL 里的名称字面量走 ``mup_weather_import._sql_text``（非 ASCII 用 UTF-16LE
+    hex）：sqlcmd stdin 按控制台代码页解释，直写 ``N'中文'`` 会被改写而永远查不到
+    （与站点点位解析同一根因）。查询失败只写 diagnostics 并返回空列表，让身份链
+    继续走 Vault 启发式回退——这与 ``_default_db_query_cases`` 的失败语义一致。
+
+    ``diagnostics``（可选，调用方持有）：身份链在 mup_case_identity 分支里不会把
+    diagnostics 传进来，失败原因若不落到调用方的字典就会丢；传入后 ``db_error``
+    始终写进这个共享字典，调用方能把「连不上库」与「库里确实没有」分开报给用户。
+    """
+    import mup_weather_import as mw
+
+    label = str(db or "").strip()
+    sink = diagnostics if diagnostics is not None else {}
+
+    def _remember(diag, key, value):
+        diag[key] = value
+        sink[key] = value
+
+    def _query(site_name, case_name=None, diagnostics=None):
+        diag = diagnostics if diagnostics is not None else {}
+        text = str(site_name or "").strip()
+        if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            _remember(diag, "db_error",
+                      "INVALID_SITE_NAME: name contains control characters")
+            return []
+        sql = ("SELECT c.Id, c.Name FROM dbo.Cases c "
+               "JOIN dbo.Sites s ON c.Parent_Id = s.Id "
+               "WHERE s.Name = " + mw._sql_text(text))
+        if case_name not in (None, ""):
+            sql += " AND c.Name = " + mw._sql_text(str(case_name))
+        sql += " ORDER BY c.Name ASC, c.Id ASC;"
+        try:
+            rows = reader(db, sql)
+        except Exception as exc:  # noqa: BLE001 — 失败原因进 diagnostics，不静默零匹配
+            _remember(diag, "db_error", "%s: %s" % (type(exc).__name__, exc))
+            return []
+        cases = []
+        for row in rows or []:
+            if len(row) < 2:
+                continue
+            cid = str(row[0] or "").strip()
+            if _looks_like_guid(cid):
+                cases.append({"id": cid, "name": str(row[1] or "").strip()})
+        _remember(diag, "db_cases_found", len(cases))
+        if label:
+            _remember(diag, "db_target", label)
+        return cases
+
+    return _query
+
+
 def resolve_case_prefix(
     site: str,
     vault_root: str | Path | None = None,
     allow_unique_fallback: bool = False,
+    db_query_fn=None,
+    case_name: str | None = None,
 ) -> tuple[str, str]:
     """站点名 → Vault Case GUID，返回 ``(guid, 说明)``；解析不到时 guid 为空。
 
-    工程目录名常带 MUP 复制后缀（``DEMO (1)``），LocalDB 里只有 ``DEMO``，
+    工程目录名常带 MUP 复制后缀（``DEMO (1)``），库里只有 ``DEMO``，
     因此按二级回退：原名 → 去掉 ``(n)`` 后缀。
+
+    ``db_query_fn`` 是身份查询通道：不给时沿用 ``mup_vault_export`` 的 LocalDB
+    默认实现（离线/单独使用）；全链导出传 ``db_reader_case_query(db, reader)``，
+    让身份解析与本链的写库同源（内网 2026-12-02 修复：生产库里有的 Case 被
+    LocalDB 查询判成「查无」）。查询失败的诊断由调用方经 ``db_reader_case_query``
+    的共享 diagnostics 字典取回并自行补进说明。
 
     ``allow_unique_fallback=True`` 时才接受"Vault 里只有一个 Case"的兜底；
     默认关闭，避免在只开了一个项目时把别的项目当成目标悄悄导出。
@@ -669,7 +741,8 @@ def resolve_case_prefix(
         diagnostics: dict[str, Any] = {}
         try:
             prefix = mup_vault_export.resolve_site_case_id(
-                candidate, vault_root, diagnostics=diagnostics
+                candidate, vault_root, diagnostics=diagnostics,
+                db_query_fn=db_query_fn, case_name=case_name,
             )
         except Exception as exc:  # noqa: BLE001 — 解析失败按未命中处理
             prefix = ""
@@ -678,6 +751,8 @@ def resolve_case_prefix(
             return prefix, f"resolved from {candidate!r}"
 
     if not allow_unique_fallback:
+        if db_query_fn is not None:
+            return "", f"no case matched {text!r} in the target database"
         return "", f"no LocalDB case matched {text!r}"
 
     cases = list_vault_cases(vault_root)

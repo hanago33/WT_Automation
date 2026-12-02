@@ -376,6 +376,26 @@ class TestSendSynthesisStep(unittest.TestCase):
                          sheets.index("export-result") - 1)
         self.assertEqual(report["compute"]["synthesisNumbers"], [3])
 
+    def test_preflight_problem_is_warning_not_block_in_foreground_batch(self):
+        """前台批量语义=操作员一次发完：预检问题只告警并说明后果，不撤名单。"""
+        sent_calls = []
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "synthesis": [_synthesis_row(name="综合-mapping")]},
+            send_synthesis=True, plans={"synthesis": WRA_PLAN},
+            send_runner=_send_ok(sent_calls, sent=[WRA_COMP]),
+            query_rows=_readiness_query(
+                mapping_rows=[_mapping_element_row()],
+                cfd_rows=[_first_cfd_row()],
+                surf_names=[_engine_surf("some-other-element")]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(sent_calls[0]["subjects"], [WRA_COMP],
+                         "预检不改变前台派发名单")
+        joined = "\n".join(report["warnings"])
+        self.assertIn("参数名: source", joined)
+        self.assertIn("前台批量仍按名单发送", joined)
+        step = _synthetic(report, "send-synthesis")[0]
+        self.assertTrue(step["probes"]["mapping_readiness"]["checked"])
+
     def test_no_new_synthesis_skips(self):
         report, _calls = _run({"site": [SAMPLE_SITE]}, send_synthesis=True)
         self.assertTrue(report["ok"], report.get("stopped"))
@@ -484,12 +504,63 @@ def _three_synthesis_plans(names=("综合-m1", "综合-m4", "综合-mapping")):
 
 
 def _status_query(synthesis_status="NO_ROW", error_flag="0"):
-    """读库替身：WROutputs 状态按参数回答，其余计数一律 1（沿用旧夹具口径）。"""
+    """读库替身：WROutputs 状态按参数回答，其余计数一律 1（沿用旧夹具口径）。
+
+    绘图数据面预检（mup_mapping_readiness）的「综合里有哪些绘图元素」查询回空：
+    这些用例考的是发送/状态闸门，不打算顺带考 Surf 对齐。
+    """
     def _query(_db, sql):
         if "WROutputs" in sql and "ExecutionStatus" in sql:
             return [[synthesis_status, error_flag]]
+        if "FROM dbo.WRAAnalysisElements e" in sql:
+            return []
         return [["1"]]
     return _query
+
+
+MAP_ELEMENT = "2d459fd9-c918-418a-8e7f-52d9e7b4db8f"
+
+
+def _readiness_query(mapping_rows=None, cfd_rows=None, surf_names=None,
+                     dirmap="0", synthesis_status="NO_ROW", error_flag="0",
+                     raise_on=None):
+    """读库替身：按 SQL 特征回答绘图数据面预检的四类问题 + WROutputs 状态。"""
+    def _query(_db, sql):
+        if raise_on and raise_on in sql:
+            raise RuntimeError("network unreachable")
+        if "WROutputs" in sql and "ExecutionStatus" in sql:
+            return [[synthesis_status, error_flag]]
+        if "FROM dbo.WRAAnalysisElements e" in sql:
+            return mapping_rows if mapping_rows is not None else []
+        if "FROM dbo.WRAAnalysis_CFDs r" in sql:
+            return cfd_rows if cfd_rows is not None else []
+        if "MTDFileCFDResultSurf" in sql:
+            return [[name] for name in (surf_names or [])]
+        if "MTDFileCFDResultDirmap" in sql:
+            return [[dirmap]]
+        return [["1"]]
+    return _query
+
+
+def _mapping_element_row(element=MAP_ELEMENT, disc="MTDElementMapping"):
+    """WRAAnalysisElements × Elements 左连接的一行（6 列，与预检 SQL 对齐）。"""
+    return [element, disc, "site-1", "surface-zone-1", "wtt-1", "Mapping(1)"]
+
+
+def _first_cfd_row(cfd="7d915a5a-da9d-461d-9015-eecab3be9b8a"):
+    return [cfd, "22", "2", "f3acb5bc-0689-45c5-b550-924bed45710d"]
+
+
+def _engine_surf(element=MAP_ELEMENT, case=CASE_ID, code="0222"):
+    return "{}_{}_{}.surf".format(case, element, code)
+
+
+def _spawn_recorder(spawned):
+    """记录派发参数并返回「已拉起」记录：spawn_detached 真身必须返回 dict。"""
+    def _spawn(kind, **kwargs):
+        spawned.append(dict(kwargs, kind=kind))
+        return _spawn_record()
+    return _spawn
 
 
 def _spawn_record(pid=4242):
@@ -620,6 +691,89 @@ class TestSkipMappingWait(unittest.TestCase):
         step = _synthetic(report, "send-mapping")[0]
         self.assertEqual(step["status"], "skipped")
         self.assertIn("上次计算已终止", step["reason"])
+
+    def test_preflight_problem_blocks_dispatch_with_evidence(self):
+        """Surf 里没有当前绘图元素 Id 且无 Dirmap → 引擎必崩，本链不派发但继续导出。"""
+        sent_calls = []
+        spawned = []
+        with mock.patch("mup_send_host.spawn_detached",
+                        side_effect=_spawn_recorder(spawned)):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合-m1"),
+                               _synthesis_row(name="综合-m4"),
+                               _synthesis_row(name="综合-mapping")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4]),
+                query_rows=_readiness_query(
+                    mapping_rows=[_mapping_element_row()],
+                    cfd_rows=[_first_cfd_row()],
+                    surf_names=[_engine_surf("some-other-element")], dirmap="0"))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(spawned, [], "预检判必崩的综合不得派发")
+        step = _synthetic(report, "send-mapping")[0]
+        self.assertEqual(step["status"], "skipped")
+        self.assertIn("参数名: source", step["reason"])
+        self.assertIn("本次不派发", step["reason"])
+        self.assertIn("参数名: source", "\n".join(report["warnings"]))
+        facts = step["probes"]["mapping_readiness"]
+        self.assertFalse(facts["ok"])
+        self.assertEqual(facts["checked"], 1)
+        self.assertEqual(facts["syntheses"][WRA_MAP]["surf_element_ids"],
+                         ["some-other-element"])
+        self.assertEqual(facts["syntheses"][WRA_MAP]["first_cfd"]["id"],
+                         "7d915a5a-da9d-461d-9015-eecab3be9b8a")
+
+    def test_preflight_pass_keeps_background_dispatch(self):
+        """Surf 文件名带当前绘图元素 Id → 预检通过，后台派发语义不变。"""
+        sent_calls = []
+        spawned = []
+        with mock.patch("mup_send_host.spawn_detached",
+                        side_effect=_spawn_recorder(spawned)):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合-m1"),
+                               _synthesis_row(name="综合-m4"),
+                               _synthesis_row(name="综合-mapping")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4]),
+                query_rows=_readiness_query(
+                    mapping_rows=[_mapping_element_row()],
+                    cfd_rows=[_first_cfd_row()],
+                    surf_names=[_engine_surf()]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(len(spawned), 1, spawned)
+        self.assertEqual(spawned[0]["subject"], WRA_MAP)
+        step = _synthetic(report, "send-mapping")[0]
+        self.assertEqual(step["status"], "ok")
+        facts = step["probes"]["mapping_readiness"]
+        self.assertTrue(facts["ok"])
+        self.assertEqual(facts["syntheses"][WRA_MAP]["surf_element_ids"], [MAP_ELEMENT])
+
+    def test_preflight_read_failure_blocks_dispatch(self):
+        """预检读库失败 → 不猜：本次不派发，理由进步终态与 warning。"""
+        sent_calls = []
+        spawned = []
+        with mock.patch("mup_send_host.spawn_detached",
+                        side_effect=_spawn_recorder(spawned)):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合-m1"),
+                               _synthesis_row(name="综合-m4"),
+                               _synthesis_row(name="综合-mapping")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4]),
+                query_rows=_readiness_query(
+                    raise_on="FROM dbo.WRAAnalysisElements e"))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(spawned, [], "读不到绘图数据面时不得盲派")
+        step = _synthetic(report, "send-mapping")[0]
+        self.assertEqual(step["status"], "skipped")
+        self.assertIn("预检读库失败", step["reason"])
+        self.assertIn("network unreachable", step["reason"])
 
     def test_spawn_failure_does_not_block_export(self):
         sent_calls = []

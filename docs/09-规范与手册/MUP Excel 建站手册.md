@@ -1062,6 +1062,14 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 - 名称不以 `-Mapping` 结尾的综合仍在前台批量发送并等待落库，随后照常导出；
 - `-Mapping` 交独立后台宿主进程（`mup_send_host.spawn_detached`）发送/等待，本链不阻塞；
   pid/日志/receipt 记入 `manifest.compute.mappingSend`，向导的一句话结论会提示「已交后台」；
+- 派发前先做一次**数据面预检**（`mup_mapping_readiness`，只读）：含绘图元素的综合，首 CFD
+  （先 `Direction` 后 `Stability`）的 `MTDFileCFDResultSurf` 结果文件名 `Split('_')[1]` 必须
+  等于综合引用的绘图元素 Id；不等且没有 `MTDFileCFDResultDirmap` 结果件时，引擎必然抛
+  「值不能为 null，参数名: source」（`CreateWRPointMapping` 对空 dirmap 做 `Enumerable.Count`），
+  并把 `WROutputs` 写成 2+ErrorCode（之后状态闸门不会再发）。命中这种情形该综合**不派发**，
+  reason 点名元素 Id、已登记 Surf 元素 Id 与两种修法（重算 CFD/后处理，或把绘图元素改回
+  Surf 里已有的那个）；证据在 `steps[send-mapping].probes.mapping_readiness`。
+  预检读库失败同样不派发（无法确认就不猜）。
 - 派发前只读 `WROutputs.ExecutionStatus/ErrorCode`：`2` 且 `ErrorCode` 空=已有结果、
   `1`=正在计算、`2` 且 `ErrorCode` 非空=上次已终止，均不重发；读不到或状态不明
   **不猜、不派发**（只告警）；
@@ -1516,7 +1524,7 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 
 | 列 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `case` | str | | CaseGUID 或站点名（Vault 身份链令牌，优先于 `site`） |
+| `case` | str | | CaseGUID 或站点名（身份链令牌，优先于 `site`）；站点名在本链 `--db` 的只读通道里解析（2026-12-02 起与建站同库，不再只看 LocalDB） |
 | `site` | str | | `case` 缺省时的令牌；再缺省走 `default_site` |
 | `synthesis` | int | ✔ | `{CaseGUID}_synthesis_{n}.wrp` 的 `n`；自动行按 `name` 绑定本链实际综合号（见下） |
 | `output-dir` | path | ✔ | 所选产物 + manifest 落盘目录（生成器自动行=<项目>/04-WT输出） |
@@ -1550,6 +1558,14 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 
 行语义：只能指向 Vault 里**已有真实计算产物**的工程。数据层永不实跑综合，
 本链新建站点不会有 `.wrp`，给它们配导出行只会得到 failed 停链。
+
+**身份同库（2026-12-02）**：`case` 给站点名时，导出步经本链 `--db` 的只读通道查
+`dbo.Cases × dbo.Sites`（中文名走 hex 字面量），解析出的 CaseGUID 再进 Vault 导出；
+不再按 `mup_sql` 的 LocalDB 环境变量解析，因此「库里明明有、导出却说查无」的问题消失。
+查不到时的 reason 写「no case matched ... in the target database」；读库失败会把
+「查询失败：…」原文带出来，不与零命中混同。传 CaseGUID 仍然直通、不查库。
+「Vault 里只有一个 Case」的启发式兜底在「库里确认没有」或「读库失败」时都被拒绝
+（fail-closed，避免把别的项目当成目标悄悄导出）。
 
 **未勾选「发送综合计算」时（2026-12-02）**：自动导出行需要已算好的综合结果，而本链
 新建的综合没有 `.wrp`；保留它们会在写完全部库对象后导出失败，并且本轮没有派发作业

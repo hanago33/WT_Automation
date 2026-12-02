@@ -317,6 +317,68 @@ def test_resolve_case_prefix_unique_fallback_is_opt_in():
     assert "unique CaseGUID" in note
 
 
+def test_resolve_case_prefix_accepts_injected_target_db_query(tmp_path):
+    """内网 2026-12-02：站点只在建站的目标库里（LocalDB 没有）也能解析。"""
+    guid = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+
+    def _query(site_name, case_name=None, diagnostics=None):
+        if site_name == "内网样例站":
+            return [{"id": guid, "name": "内网样例站"}]
+        return []
+
+    empty_vault = tmp_path / "vault"
+    (empty_vault / "SYNTHESIS_FILES").mkdir(parents=True)
+    resolved, note = offline.resolve_case_prefix(
+        "内网样例站", str(empty_vault), db_query_fn=_query)
+    assert resolved == guid
+    assert "resolved from" in note
+
+
+def test_resolve_case_prefix_target_db_miss_names_the_db(tmp_path):
+    def _query(site_name, case_name=None, diagnostics=None):
+        return []
+
+    empty_vault = tmp_path / "vault"
+    (empty_vault / "SYNTHESIS_FILES").mkdir(parents=True)
+    resolved, note = offline.resolve_case_prefix(
+        "库里没有的站", str(empty_vault), db_query_fn=_query)
+    assert resolved == ""
+    assert "target database" in note
+    assert "LocalDB" not in note, note
+
+
+def test_db_reader_case_query_uses_target_db_and_hex_literal():
+    """名称字面量走 hex（sqlcmd stdin 代码页无关），GUID 行才计入命中。"""
+    guid = "ea368c7f-9810-487d-be4c-bbcc9339c83e"
+    seen = []
+
+    def _reader(db, sql):
+        seen.append((db, sql))
+        return [[guid, "内网样例站"], ["not-a-guid", "脏行"]]
+
+    diag = {}
+    query = offline.db_reader_case_query("WIN-SRV\\MUP/MUPDB", _reader,
+                                         diagnostics=diag)
+    cases = query("内网样例站")
+    assert cases == [{"id": guid, "name": "内网样例站"}]
+    assert seen[0][0] == "WIN-SRV\\MUP/MUPDB"
+    assert "CONVERT(nvarchar(max), 0x" in seen[0][1]
+    assert "FROM dbo.Cases c" in seen[0][1] and "JOIN dbo.Sites s" in seen[0][1]
+    assert diag["db_cases_found"] == 1
+    assert diag["db_target"] == "WIN-SRV\\MUP/MUPDB"
+
+
+def test_db_reader_case_query_records_failure_for_caller():
+    """失败必须落到调用方字典（身份链分支不会把 diagnostics 往下传）。"""
+    def _reader(db, sql):
+        raise RuntimeError("network unreachable")
+
+    diag = {}
+    query = offline.db_reader_case_query("MUPDB", _reader, diagnostics=diag)
+    assert query("任意站") == []
+    assert "network unreachable" in diag["db_error"]
+
+
 def test_cli_list_cases(capsys):
     code = offline.main(["--list-cases"])
     assert code == 0

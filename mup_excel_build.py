@@ -89,9 +89,10 @@ sheet→接口 1:1 映射（列名 = 各接口 argparse 名，减少转译层）
                 副本 `--vault-root` 不进来（weather/terrain-tif 的 argv 逐字不受影响）。
   export_result → 专用分支（2026-11-08 数据层接入，CHAIN 第 10 步）：不走 _run_interface
                 ——没有接口脚本，执行通道是 mup_offline_export.export_case 从 Vault 的
-                {CaseGUID}_synthesis_{n}.wrp 离线产所选产物+manifest（只读 Vault/LocalDB，
+                {CaseGUID}_synthesis_{n}.wrp 离线产所选产物+manifest（只读 Vault 与库，
                 无库写 ⇒ 无 rollback.sql，回滚=删输出文件）。sheet 有行才跑：每行先
-                resolve_case_prefix（Vault 身份链，生产库只 SELECT）解析 Case，解析不到/
+                resolve_case_prefix（Vault 身份链；身份查询走本链 `--db` 的只读通道，
+                2026-12-02 起与本链写库同源）解析 Case，解析不到/
                 discover_wrp 落空/输出已存在且未允许覆盖 → 该步 failed 停链（行=声明意图，
                 不静默）；dry-run 只判可导出性不落盘。写后探针 export_result_outputs
                 （mup_section_readiness 文件面探针）核所选产物+manifest 存在且 sha256 自洽。
@@ -4241,15 +4242,34 @@ def _rollback_artifact(result: dict, work_dir: Path,
 # 不改，故在编排层开专用分支，执行通道经 case_resolver / export_runner 注入（测试替身
 # 同款接口，与 runner/query_rows 的注入习惯一致）。
 
-def _default_case_resolver(case_token: str,
-                           vault_root: Optional[str]) -> tuple[str, str]:
-    """生产解析通道：mup_offline_export.resolve_case_prefix（站点名/GUID → Vault CaseGUID）。
+def _target_db_case_resolver(db: str, reader: Callable):
+    """生产解析通道：站点名/GUID → Vault CaseGUID，身份查询走**本链的目标库**。
+
+    2026-12-02（内网）：全链把站点/Case 写进 ``--db`` 指定的库（内网是生产
+    ``MUPDB``），导出步却按 ``mup_sql`` 的 LocalDB 环境变量解析身份，于是报
+    「no LocalDB case matched <站点名>」——库里明明有。身份解析必须与本链写库同源：
+    这里复用编排器已注入的只读 ``reader(db, sql)``。
 
     默认不启用「Vault 唯一 Case」兜底（fail-closed：多项目时绝不悄悄导错对象）；
-    解析不到时把 note 带回给用户，并提示在 case 列直接给 CaseGUID。生产 LocalDB 只 SELECT。
+    解析不到时把 note 带回给用户，并提示在 case 列直接给 CaseGUID。查询只 SELECT。
     """
     import mup_offline_export
-    return mup_offline_export.resolve_case_prefix(case_token, vault_root)
+
+    def _resolve(case_token: str,
+                 vault_root: Optional[str]) -> tuple[str, str]:
+        # 共享 diagnostics：身份链（mup_case_identity）分支不会把 diagnostics 往下传，
+        # 查询失败原因只有落在这个字典里才拿得回来；否则「连不上库」会被报成
+        # 「库里没有这个 Case」，把排查方向带偏。
+        diagnostics: dict = {}
+        query = mup_offline_export.db_reader_case_query(
+            db, reader, diagnostics=diagnostics)
+        resolved, note = mup_offline_export.resolve_case_prefix(
+            case_token, vault_root, db_query_fn=query)
+        if not resolved and diagnostics.get("db_error"):
+            note = "{}（查询失败：{}）".format(note, diagnostics["db_error"])
+        return resolved, note
+
+    return _resolve
 
 
 def _production_vault_root() -> Optional[Path]:
@@ -4687,7 +4707,7 @@ def _run_export_result_step(step: dict, rows: list[dict], *, db: str, apply: boo
     已完成的行不会从撤销面消失。
     """
     runner = export_runner or _default_export_runner
-    resolver = case_resolver or _default_case_resolver
+    resolver = case_resolver or _target_db_case_resolver(db, reader)
     rollback_entries: list[dict] = []
     # P3-9（2026-11-08 复审）：--vault-root 的帮助文案写着「不得指向生产 vault」，但
     # 此前只有 weather 的写通道有同款守卫（mup_weather_import 内），export 只读通道
@@ -6897,7 +6917,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     `rollback_summary`；未撤销项在 `file_journals` 里 ok=false。
     sql_runner：回滚 SQL 执行通道（测试注入；缺省 default_sql_runner）。
     export_runner / case_resolver（2026-11-08）：export_result 步的执行与解析通道，
-    生产实现见 _default_export_runner / _default_case_resolver，测试可注入替身。
+    生产实现见 _default_export_runner / _target_db_case_resolver（身份解析走本链
+    `--db` 同一个只读通道），测试可注入替身。
     wait_runner（2026-11-19）：计算完成等待通道（只读 SELECT，DB 状态面）。synthesis 行
     设了 wait-cfd-timeout-min 时在本步前等 CFD 全部算完；export-result 行设了
     wait-synthesis-timeout-min 时在导出前等综合算完。生产实现 =
@@ -7780,6 +7801,25 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             "status": "pending", "calls": [], "probes": {}, "synthetic": True,
         }
         _emit_step_start(sheet_val, order_val, len(CHAIN))
+        # 前台批量里的绘图综合同样先做只读数据面预检：这里只把「派发后引擎必崩」的
+        # 具体理由写进报告（不改派发名单——前台批量的语义是操作员一次发完）。
+        if kind_val != "cfd" and subjects_val:
+            try:
+                import mup_mapping_readiness as mapping_ready
+                ready = mapping_ready.mapping_preflight(reader, db, list(subjects_val))
+                if ready.get("checked"):
+                    step_val.setdefault("probes", {})["mapping_readiness"] = ready
+                for problem in ready.get("problems") or []:
+                    text_val = str(problem.get("message") or "").strip()
+                    if not text_val:
+                        continue
+                    # 前台批量语义是操作员一次发完：这里只告警，不撤名单，文案要说明后果。
+                    warn_val = "[发送] {}；前台批量仍按名单发送，该综合可能计算失败。".format(
+                        text_val.rstrip("。").rstrip())
+                    if warn_val not in warnings:
+                        warnings.append(warn_val)
+            except Exception:  # noqa: BLE001 —— 预检只是证据面，不拦前台批量
+                pass
         ok_val = False
         entry: dict = {}
         try:
@@ -7872,7 +7912,12 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     def _spawn_mapping_background(mapping_ids, case_val, order_val) -> None:
         """把「综合4 Mapping」交给独立后台宿主发送/等待，本链不阻塞。
 
-        派发前只读 WROutputs.ExecutionStatus/ErrorCode：已有结果（2 且 ErrorCode 空）/
+        派发前先跑一次**只读数据面预检**（mup_mapping_readiness，2026-12-02 内网
+        「值不能为 null，参数名: source」）：含绘图元素的综合，首 CFD 的 Surf 结果
+        文件名里必须带当前绘图元素 Id，否则引擎退回 dirmap；库里没有 Dirmap 结果件
+        时对 null 做 Enumerable.Count 直接崩。预检不通过 → 不派发，理由写进报告。
+
+        再只读 WROutputs.ExecutionStatus/ErrorCode：已有结果（2 且 ErrorCode 空）/
         已在计算（1）/上次已终止（2 且 ErrorCode 非空）都不重发；只有明确为空
         （NO_ROW / NULL / 0）才派发。读失败或状态不明 → 不猜、不派发，记 warning
         留人工处理。拉起失败同样只记 skipped 终态 + warning：Mapping 不影响综合
@@ -7891,6 +7936,40 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         meta = compute_state.get("wra_meta") or {}
         to_send: list[tuple[str, dict]] = []
         reasons: list[str] = []
+        # 派发前只读数据面预检（引擎 IL 取证见 mup_mapping_readiness 模块 docstring）：
+        # 含绘图元素的综合若「首 CFD 的 Surf 里没有当前绘图元素 Id」且「没有 Dirmap
+        # 结果件」，派发后引擎必抛「值不能为 null，参数名: source」，并把 WROutputs
+        # 写成 2+ErrorCode（之后状态闸门不会再发）。宁可在这里不派发。
+        import mup_mapping_readiness as mapping_ready
+        names_for_preflight = {
+            sid: str((meta.get(sid) or {}).get("name") or sid)
+            for sid in mapping_ids}
+        try:
+            readiness = mapping_ready.mapping_preflight(
+                reader, db, mapping_ids, names=names_for_preflight)
+        except Exception as exc:  # noqa: BLE001 —— 读失败按 fail-closed（不猜）
+            readiness = {"ok": False, "checked": 0, "not_mapping": 0,
+                         "problems": [], "syntheses": {},
+                         "error": "{}: {}".format(type(exc).__name__, exc)}
+        blocked: dict[str, list[str]] = {}
+        if readiness.get("error"):
+            reasons.append(
+                "Mapping 派发前预检读库失败（{}）；为防引擎侧崩溃，本次全部不派发"
+                .format(readiness["error"]))
+            blocked = {sid: [] for sid in mapping_ids}
+        else:
+            for problem in readiness.get("problems") or []:
+                sid = str(problem.get("synthesis") or "")
+                message = str(problem.get("message") or "").strip()
+                if message:
+                    # 模块只陈述事实；这里才是「后台通道不派发」的策略与兜底文案。
+                    text_val = "{}；本次不派发。".format(message.rstrip("。").rstrip())
+                    if text_val not in reasons:
+                        reasons.append(text_val)
+                    blocked.setdefault(sid, []).append(text_val)
+        if readiness.get("syntheses"):
+            # 报告面证据：绘图元素、首 CFD、Surf 元素 Id、Dirmap 件数、notes。
+            step_val.setdefault("probes", {})["mapping_readiness"] = readiness
         for sid in mapping_ids:
             info = meta.get(sid) or {}
             label = str(info.get("name") or sid)
@@ -7932,6 +8011,9 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 reasons.append(
                     "Mapping「{}」无法确认可安全派发（WROutputs 状态={!r}）；"
                     "为防重复未发送".format(label, status))
+                continue
+            if sid in blocked:
+                # 预检已给出「派发后引擎必崩」的具体理由（含 Surf/Dirmap 证据），不派发。
                 continue
             to_send.append((sid, info))
 

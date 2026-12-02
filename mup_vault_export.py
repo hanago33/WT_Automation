@@ -40,6 +40,7 @@ Vault 缺失时降级为空、不崩（与 mup_data_files/mup_prod_config 同风
 import os
 import re
 import io
+import inspect
 import csv
 import json
 import hashlib
@@ -678,6 +679,27 @@ def _default_db_query_cases(site_name, case_name=None, diagnostics=None):
         return []
 
 
+def _call_db_query(query_fn, site_name, case_name, diagnostics):
+    """调用注入/默认的「站点→Case 行」查询，并把 diagnostics 传给支持它的实现。
+
+    注入契约历史上是 ``fn(site, case_name=None)``；带诊断的实现（如
+    全链导出用的 ``mup_offline_export.db_reader_case_query``）需要把
+    ``db_cases_found=0`` / ``db_error`` 写回**同一个** diagnostics 字典，
+    否则「库里确认没有 / 读不到」时单 GUID 启发式守卫失效，会把别的项目
+    的 Case 悄悄套给本站点。按签名转发，既有两参实现的行为不变。
+    """
+    wants = False
+    try:
+        params = inspect.signature(query_fn).parameters
+        wants = ("diagnostics" in params
+                 or any(p.kind is p.VAR_KEYWORD for p in params.values()))
+    except (TypeError, ValueError):
+        wants = False
+    if wants:
+        return query_fn(site_name, case_name=case_name, diagnostics=diagnostics)
+    return query_fn(site_name, case_name=case_name)
+
+
 def resolve_site_case_id(site, vault_root=None, case_name=None, db_query_fn=None,
                          diagnostics=None, fallback_to_site=False,
                          query_case_id=None, listdir=None):
@@ -713,10 +735,9 @@ def resolve_site_case_id(site, vault_root=None, case_name=None, db_query_fn=None
                 adapter = query_case_id
             else:
                 def _query_adapter(label):
-                    if db_query_fn:
-                        cases = db_query_fn(label, case_name=case_name)
-                    else:
-                        cases = _default_db_query_cases(label, case_name=case_name, diagnostics=diagnostics)
+                    cases = _call_db_query(
+                        db_query_fn or _default_db_query_cases,
+                        label, case_name, diagnostics)
                     if cases:
                         if len(cases) > 1:
                             diagnostics["multi_case_detected"] = cases
@@ -736,11 +757,18 @@ def resolve_site_case_id(site, vault_root=None, case_name=None, db_query_fn=None
             diagnostics["identity_source"] = ident.source
             diagnostics["candidates"] = ident.candidates
 
-            # 若 DB 明确查询且为 0 命中，不得由单 GUID 启发将其它站点 GUID 误套给本站点
-            if diagnostics.get("db_cases_found") == 0 and ident.source == mup_case_identity.SOURCE_VAULT_SINGLE_GUID:
-                diagnostics["heuristic_bypassed"] = "DB confirmed site does not exist; single-guid heuristic rejected."
-                diagnostics["reason"] = "Site '%s' not found in LocalDB" % s
-                return s if fallback_to_site else ""
+            # 若 DB 明确查询且为 0 命中，不得由单 GUID 启发将其它站点 GUID 误套给本站点。
+            # 读库失败（db_error）同样是「无法确认」，不得用启发式冒充命中。
+            if ident.source == mup_case_identity.SOURCE_VAULT_SINGLE_GUID:
+                if diagnostics.get("db_cases_found") == 0:
+                    diagnostics["heuristic_bypassed"] = "DB confirmed site does not exist; single-guid heuristic rejected."
+                    diagnostics["reason"] = "Site '%s' not found in the queried database" % s
+                    return s if fallback_to_site else ""
+                if diagnostics.get("db_error"):
+                    diagnostics["heuristic_bypassed"] = "DB query failed; single-guid heuristic rejected (fail-closed)."
+                    diagnostics["reason"] = "DB query failed for site '%s': %s" % (
+                        s, diagnostics["db_error"])
+                    return s if fallback_to_site else ""
 
             if ident.source == mup_case_identity.SOURCE_UNRESOLVED:
                 diagnostics["reason"] = "Site '%s' unresolved by mup_case_identity" % s
@@ -771,7 +799,7 @@ def resolve_site_case_id(site, vault_root=None, case_name=None, db_query_fn=None
 
     # 4. LocalDB 参数化查询
     query_fn = db_query_fn or _default_db_query_cases
-    db_cases = query_fn(s, case_name=case_name, diagnostics=diagnostics)
+    db_cases = _call_db_query(query_fn, s, case_name, diagnostics)
     if db_cases:
         if len(db_cases) == 1:
             diagnostics["resolved_by"] = "localdb_single"
@@ -790,7 +818,7 @@ def resolve_site_case_id(site, vault_root=None, case_name=None, db_query_fn=None
         return db_cases[0]["id"]
     elif "db_cases_found" in diagnostics and diagnostics["db_cases_found"] == 0:
         diagnostics["db_zero_match"] = True
-        diagnostics["reason"] = "Site '%s' not found in LocalDB" % s
+        diagnostics["reason"] = "Site '%s' not found in the queried database" % s
         if not fallback_to_site:
             return ""
 

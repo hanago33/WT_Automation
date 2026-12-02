@@ -1378,5 +1378,95 @@ class TestExportSynthesisWaitGate(unittest.TestCase):
         self.assertEqual(eb._wait_timeout_seconds(1.5), 90.0)
 
 
+class TestExportIdentityUsesChainDatabase(unittest.TestCase):
+    """内网 2026-12-02 回归：导出身份解析必须与建站同库（--db），不能只问 LocalDB。
+
+    现场：全链把站点/Case 写进生产 MUPDB，导出步的默认解析却按 mup_sql 的
+    LocalDB 环境变量查询，于是「库里明明有」仍报 nore LocalDB case matched，
+    重跑卡在结果导出。这里锁住两条：① 站点名经本链 reader 解析成 CaseGUID；
+    ② 查不到时的 note 如实指向目标库（不再误说是 LocalDB），且区分查询失败。
+    """
+
+    def _book(self, site_name):
+        row = _export_row(**{
+            "case": site_name, "synthesis": 2,
+            # name 留空 ⇒ 生效名=解析令牌；导出产物文件名用站点名，探针按同口径核
+            "name": site_name,
+            "output-dir": str(Path(tempfile.mkdtemp()) / "04-WT输出"),
+        })
+        return _write_book({"site": [SAMPLE_SITE], "export_result": [row]})
+
+    def _rows(self, case_rows):
+        seen = []
+
+        def _query_rows(db, sql):
+            seen.append((db, sql))
+            if "FROM dbo.Cases" in sql and "JOIN dbo.Sites" in sql:
+                return [list(r) for r in case_rows]
+            return [["1"]]
+
+        return _query_rows, seen
+
+    def test_site_name_is_resolved_through_chain_db(self):
+        calls: list = []
+        query_rows, seen = self._rows([(GUID, "内网样例站")])
+        db_name = "MUPDB_verify"
+        report = eb.run_chain(self._book("内网样例站"), db_name, apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              vault_root=str(Path(tempfile.mkdtemp())),
+                              query_rows=query_rows,
+                              runner=_interface_runner([]),
+                              export_runner=_deliverable_runner(calls),
+                              sql_runner=_ok_sql)
+        self.assertTrue(report["ok"], report["stopped"])
+        self.assertEqual(calls[0]["case"], GUID,
+                         "身份必须由本链目标库中的站点名解析成 CaseGUID")
+        identity = [(db, sql) for db, sql in seen
+                    if "FROM dbo.Cases" in sql and "JOIN dbo.Sites" in sql]
+        self.assertTrue(identity, "导出步没有向本链的库发起身份查询")
+        self.assertEqual(identity[0][0], db_name,
+                         "身份查询必须走 run_chain 的 db，而不是环境变量里的 LocalDB")
+        # 中文站点名走 hex 字面量（sqlcmd stdin 代码页无关），不能直写 N'中文'
+        self.assertIn("CONVERT(nvarchar(max), 0x", identity[0][1])
+
+    def test_missing_case_note_names_target_db_not_localdb(self):
+        calls: list = []
+        query_rows, _seen = self._rows([])
+        report = eb.run_chain(self._book("库里没有的站"), "MUPDB_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              vault_root=str(Path(tempfile.mkdtemp())),
+                              query_rows=query_rows,
+                              runner=_interface_runner([]),
+                              export_runner=_deliverable_runner(calls),
+                              sql_runner=_ok_sql)
+        self.assertFalse(report["ok"])
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("Case 身份解析失败", step["reason"])
+        self.assertIn("target database", step["reason"])
+        self.assertNotIn("no LocalDB case matched", step["reason"])
+        self.assertEqual(calls, [], "解析不到 Case 就不该碰导出通道")
+
+    def test_db_query_failure_is_reported_in_note(self):
+        calls: list = []
+
+        def _query_rows(db, sql):
+            if "FROM dbo.Cases" in sql and "JOIN dbo.Sites" in sql:
+                raise RuntimeError("network unreachable")
+            return [["1"]]
+
+        report = eb.run_chain(self._book("任意站"), "MUPDB_verify", apply=True,
+                              out_dir=Path(tempfile.mkdtemp()),
+                              vault_root=str(Path(tempfile.mkdtemp())),
+                              query_rows=_query_rows,
+                              runner=_interface_runner([]),
+                              export_runner=_deliverable_runner(calls),
+                              sql_runner=_ok_sql)
+        self.assertFalse(report["ok"])
+        step = next(s for s in report["steps"] if s["sheet"] == "export-result")
+        self.assertIn("查询失败", step["reason"])
+        self.assertIn("network unreachable", step["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

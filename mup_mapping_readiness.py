@@ -1,0 +1,259 @@
+# encoding: utf-8
+"""绘图（Mapping）综合派发前的**只读**数据面预检。
+
+为什么需要这一层（2026-12-02 内网：综合4-Mapping 发出去后引擎抛
+「值不能为 null，参数名: source」，综合 1–3 正常）：
+
+引擎侧取证（`H:/Program Files/Meteodyn/MeteodynUniverse/MTDWRAAnalysisServices.dll`，
+IL 逐条读过）：
+  · `MTDWRAAnalysisBlockMainCreateWRInputs::CreateWRInputsFrom` 把「Element 是
+    `MTDElementSurfaceBase`」的元素 Id 收成 surfaceList，只从**首个 CFD**
+    （先 `Min(Direction)` 再 `Min(Stability)`）的 `MTDFileCFDResultSurf` 结果里挑文件；
+    `ReadFirstCFDSurfResult` 用 `文件名.Split('_')[1]` 与该清单比对，字典键也是这段。
+  · `CreateWRPointSurfaceFrom` 用「字典键 == 绘图元素 Id」判定：命中走表面点
+    （`CreateWRPointSurface`）；未命中退回 `CreateWRPointMapping` 用 dirmap 网格点。
+  · dirmap 只认 `MTDFileCFDResultDirmap` 型结果件（`ReadFirstCFDDirmapResult` 的谓词
+    同时要求 `FileExtension==13`）。库里登记的是 `MTDFileCFDResultDR`（金样就是 DR）
+    时不命中 → `mappingPointsReadFromDirmap = null` →
+    `CreateWRPointMapping` 对它做 `Enumerable.Count(null)` → .NET Framework 抛
+    `ArgumentNullException`，消息正是「值不能为 null。参数名: source」。
+
+结论：**Surf 结果必须带着当前绘图元素 Id**（首 CFD 的那一件），否则该综合派发后必崩
+且把 WROutputs 写成 `ExecutionStatus=2 + ErrorCode`，之后按现有状态闸门又不会重发。
+
+本模块因此只做一件事：派发前把「首 CFD 的 Surf 元素 Id ↔ 综合引用的绘图元素 Id」
+对齐检查出来，给调用方一个可执行的理由（不写库、不改对象、不猜）。
+
+对外只暴露 `mapping_preflight(query_rows, db, synthesis_ids, names=None)`；
+`query_rows(db, sql) -> list[list[str]]` 由调用方注入（链内就是本链的只读通道），
+读失败抛异常由调用方按 fail-closed 处理——本模块不吞异常。
+"""
+from __future__ import annotations
+
+from typing import Any, Callable, Iterable, Optional
+
+__all__ = [
+    "mapping_preflight",
+    "surf_element_ids",
+    "DISC_MAPPING_ELEMENT",
+    "DISC_SURF",
+    "DISC_DIRMAP",
+]
+
+# 综合快照判别（WRAAnalysisElements.Discriminator）
+DISC_MAPPING_ELEMENT = "MTDWRAAnalysisMappingConfiguration"
+# 站点元素判别（Elements.Discriminator）
+DISC_SITE_MAPPING = "MTDElementMapping"
+# 结果件判别（Files.Discriminator）
+DISC_SURF = "MTDFileCFDResultSurf"
+DISC_DIRMAP = "MTDFileCFDResultDirmap"
+
+# 绘图元素 + 站点元素的形状（左连接：元素被删/换 Id 时 Discriminator 为空）。
+_MAPPING_ELEMENTS_SQL = (
+    "SELECT e.Element_Id, "
+    "ISNULL(el.Discriminator, ''), ISNULL(el.Parent_Id, ''), "
+    "ISNULL(e.SurfaceZone_Id, ''), ISNULL(e.WindTurbineType_Id, ''), "
+    "ISNULL(el.Label, '') "
+    "FROM dbo.WRAAnalysisElements e "
+    "LEFT JOIN dbo.Elements el ON el.Id = e.Element_Id "
+    "WHERE e.WRAAnalysis_Id = {a} "
+    "AND e.Discriminator = '{d}' ORDER BY e.Id;"
+).format(a="{a}", d=DISC_MAPPING_ELEMENT)
+
+# 首个 CFD：AllCfds 按 (Direction, Stability) 最小取一。
+# 注意 WRAAnalysis_CFDs.CFD_Id 存的是 **ComputationObject.Id**（DASCFDObject），
+# 不是 dbo.CFD.Id；必须经 ComputationObject.CFD_Id 落到真正的 CFD 行。
+_FIRST_CFD_SQL = (
+    "SELECT TOP 1 c.Id, c.Direction, c.Stability, co.Id "
+    "FROM dbo.WRAAnalysis_CFDs r "
+    "JOIN dbo.ComputationObject co ON co.Id = r.CFD_Id "
+    "JOIN dbo.CFD c ON c.Id = co.CFD_Id "
+    "WHERE r.WRAAnalysis_Id = {a} "
+    "ORDER BY c.Direction ASC, c.Stability ASC;"
+).format(a="{a}")
+
+_SURF_FILES_SQL = (
+    "SELECT f.DisplayName FROM dbo.CFDResultFiles crf "
+    "JOIN dbo.Files f ON f.Id = crf.FileId "
+    "WHERE crf.CFDId = {c} AND f.Discriminator = '{d}' "
+    "ORDER BY f.DisplayName;"
+).format(c="{c}", d=DISC_SURF)
+
+_DIRMAP_FILES_SQL = (
+    "SELECT COUNT(*) FROM dbo.CFDResultFiles crf "
+    "JOIN dbo.Files f ON f.Id = crf.FileId "
+    "WHERE crf.CFDId = {c} AND f.Discriminator = '{d}';"
+).format(c="{c}", d=DISC_DIRMAP)
+
+
+def _lit(value: Any) -> str:
+    """SQL 字面量（只承载 GUID/判别词，调用方已校验来源；仍转义单引号）。"""
+    return "N'" + str(value or "").replace("'", "''") + "'"
+
+
+def _cell(row: list, index: int) -> str:
+    try:
+        value = row[index]
+    except (IndexError, TypeError):
+        return ""
+    return "" if value is None else str(value).strip()
+
+
+def surf_element_ids(names: Iterable[str]) -> list[str]:
+    """按引擎口径从 Surf 文件名取元素 Id：`文件名.Split('_')[1]`。
+
+    保持**原样大小写**（引擎用 List.Contains，序数比较，大小写不同也算不命中）；
+    比较留给调用方，这里只做与引擎一致的分段。
+    """
+    out: list[str] = []
+    for raw in names or ():
+        name = str(raw or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+        parts = name.split("_")
+        if len(parts) >= 2 and parts[1].strip():
+            out.append(parts[1].strip())
+    return out
+
+
+def _inspect(query_rows: Callable[[str, str], list], db: str, synthesis_id: str,
+             mapping_rows: list, label: str) -> dict:
+    facts: dict = {
+        "name": label,
+        "mapping_elements": [],
+        "first_cfd": None,
+        "surf_files": [],
+        "surf_element_ids": [],
+        "dirmap_files": 0,
+        "problems": [],
+        "notes": [],
+    }
+    problems: list[str] = facts["problems"]
+
+    for row in mapping_rows or []:
+        element_id = _cell(row, 0)
+        facts["mapping_elements"].append({
+            "element_id": element_id,
+            "element_discriminator": _cell(row, 1),
+            "element_parent_id": _cell(row, 2),
+            "surface_zone_id": _cell(row, 3),
+            "wind_turbine_type_id": _cell(row, 4),
+            "label": _cell(row, 5),
+        })
+
+    for item in facts["mapping_elements"]:
+        label_text = item["label"] or item["element_id"] or "(未命名)"
+        if not item["element_id"]:
+            problems.append(
+                "综合「{}」的绘图元素行没有 Element_Id（{}）；引擎取表面点时会抛 "
+                "ArgumentNullException(element)。".format(label, label_text))
+        elif not item["element_discriminator"]:
+            problems.append(
+                "综合「{}」的绘图元素 {}({}) 在站点 Elements 表里不存在（被删或换了 Id）；"
+                "引擎取不到表面元素。".format(
+                    label, label_text, item["element_id"]))
+        elif item["element_discriminator"] != DISC_SITE_MAPPING:
+            problems.append(
+                "综合「{}」的绘图元素 {}({}) 在站点里的判别是 {}（不是 {}）："
+                "引擎不会把它当表面元素。".format(
+                    label, label_text, item["element_id"],
+                    item["element_discriminator"], DISC_SITE_MAPPING))
+
+    cfd_rows = query_rows(db, _FIRST_CFD_SQL.format(a=_lit(synthesis_id))) or []
+    if not cfd_rows:
+        problems.append(
+            "综合「{}」没有关联 CFD（dbo.WRAAnalysis_CFDs 为空或链接指向的计算对象已不存在）；"
+            "引擎建 WR 输入前就要用首 CFD 的结果。".format(label))
+        return facts
+
+    first = cfd_rows[0]
+    cfd_id = _cell(first, 0)
+    facts["first_cfd"] = {"id": cfd_id, "direction": _cell(first, 1),
+                          "stability": _cell(first, 2),
+                          "computation_object_id": _cell(first, 3)}
+
+    surf_names = [r[0] for r in (query_rows(
+        db, _SURF_FILES_SQL.format(c=_lit(cfd_id))) or []) if r]
+    facts["surf_files"] = [str(n or "") for n in surf_names]
+    ids = surf_element_ids(facts["surf_files"])
+    facts["surf_element_ids"] = ids
+
+    dirmap_rows = query_rows(db, _DIRMAP_FILES_SQL.format(c=_lit(cfd_id))) or []
+    try:
+        facts["dirmap_files"] = int((dirmap_rows[0] or ["0"])[0] or 0)
+    except (IndexError, TypeError, ValueError):
+        facts["dirmap_files"] = 0
+
+    for item in facts["mapping_elements"]:
+        element_id = item["element_id"]
+        if not element_id or item["element_discriminator"] != DISC_SITE_MAPPING:
+            continue  # 已有更具体的「元素缺失/判别不对」问题
+        label_text = item["label"] or element_id
+        if element_id in ids:
+            continue
+        # 大小写不同也算不命中（引擎是序数比较）：单独说出来，避免被当成「文件没有」。
+        folded = [x for x in ids if x.lower() == element_id.lower()]
+        if folded:
+            problems.append(
+                "综合「{}」的绘图元素 {}({}) 与首 CFD 的 Surf 文件名里的 Id 只有大小写差别"
+                "（{}）：引擎按序数比较，会当成没命中并退回 dirmap 网格。".format(
+                    label, label_text, element_id, folded[0]))
+            continue
+        if facts["dirmap_files"]:
+            facts["notes"].append(
+                "绘图元素 {}({}) 没有 Surf 结果件，引擎会退回首 CFD 的 dirmap 网格"
+                "（Dirmap 结果件 {} 件）。".format(label_text, element_id,
+                                              facts["dirmap_files"]))
+            continue
+        seen = "、".join(ids) if ids else "无"
+        problems.append(
+            "综合「{}」的绘图元素 {}({}) 在首 CFD（Direction={}, Stability={}）的 Surf "
+            "结果里没有对应文件，也没有可用的 Dirmap 结果件：派发后引擎会抛"
+            "「值不能为 null，参数名: source」（CreateWRPointMapping 对空 dirmap 做 "
+            "Enumerable.Count）。已登记 Surf 文件里的绘图元素 Id：{}。"
+            "修法：① 用当前绘图元素重算 CFD/后处理，让结果件里出现 "
+            "{}_{{风向码}}.surf；② 或把综合的绘图元素改回 Surf 结果里已有的那个元素"
+            "。".format(
+                label, label_text, element_id, facts["first_cfd"]["direction"],
+                facts["first_cfd"]["stability"], seen, element_id))
+    return facts
+
+
+def mapping_preflight(query_rows: Callable[[str, str], list], db: str,
+                      synthesis_ids: Iterable[str],
+                      names: Optional[dict] = None) -> dict:
+    """对每个综合判定「含绘图元素时引擎需要的 Surf/dirmap 前提」。
+
+    返回::
+
+        {"ok": bool,          # 全部含绘图元素的综合都通过
+         "checked": int,      # 含绘图元素的综合数
+         "not_mapping": int,  # 没有绘图元素、无需检查的综合数
+         "problems": [{"synthesis": sid, "message": "..."}],
+         "syntheses": {sid: {name, mapping_elements, first_cfd, surf_files,
+                             surf_element_ids, dirmap_files, problems, notes}}}
+
+    `ok=False` 表示「派发后引擎必崩」。**消息只陈述事实**（哪个元素、哪件 Surf、
+    怎么修），是否派发由调用方决定：后台 Mapping 通道据此不派发，前台批量只告警。
+    """
+    names = names or {}
+    result: dict = {"ok": True, "checked": 0, "not_mapping": 0,
+                    "problems": [], "syntheses": {}}
+    seen: set[str] = set()
+    for raw_sid in synthesis_ids or ():
+        synthesis_id = str(raw_sid or "").strip()
+        if not synthesis_id or synthesis_id in seen:
+            continue
+        seen.add(synthesis_id)
+        label = str(names.get(synthesis_id) or "").strip() or synthesis_id
+        rows = query_rows(
+            db, _MAPPING_ELEMENTS_SQL.format(a=_lit(synthesis_id))) or []
+        if not rows:
+            result["not_mapping"] += 1
+            continue
+        result["checked"] += 1
+        facts = _inspect(query_rows, db, synthesis_id, rows, label)
+        result["syntheses"][synthesis_id] = facts
+        for message in facts["problems"]:
+            result["problems"].append(
+                {"synthesis": synthesis_id, "message": message})
+            result["ok"] = False
+    return result
