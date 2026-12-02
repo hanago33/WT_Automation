@@ -67,10 +67,12 @@ def _cfd_row():
 
 
 def _quad_row(element=ELEMENT, origin_x=0.0, origin_y=0.0, origin_z=100.0,
-              nb_x=104, step_x=100.0, nb_y=104, step_y=100.0):
+              nb_x=104, step_x=100.0, nb_y=104, step_y=100.0,
+              edge1=(1.0, 0.0), edge2=(0.0, 1.0)):
     """与 mup_mapping_import._EXISTING_QUAD_COLUMNS 同形（16 列 + 配置连接数）。"""
     return [element, "1", "1", origin_x, origin_y, origin_z,
-            1.0, 0.0, 0.0, nb_x, step_x, 0.0, 1.0, 0.0, nb_y, step_y, 0]
+            edge1[0], edge1[1], 0.0, nb_x, step_x,
+            edge2[0], edge2[1], 0.0, nb_y, step_y, 0]
 
 
 def _site_row(site="site-1", cx=0.0, cy=0.0, radius=100000.0):
@@ -252,6 +254,25 @@ class GeometryAndEvidenceTest(unittest.TestCase):
         joined = "\n".join(facts["warnings"])
         assert "四角已超出" in joined
         assert "不改变 skipped/ok" in joined
+
+    def test_geometry_uses_stored_edge_vectors_not_axis_assumption(self):
+        """四角按库里的实际边向量还原：旋转网格不能被当成轴对齐矩形。"""
+        # 菱形：两条 45° 边各 10 步 × 100 m，原点 (0,0)，中心 (0, 707.107)。
+        # 若按“边必然朝 +X/+Y”假设，会得到 1000×1000 的外接框（误判越界）。
+        root2 = 2 ** 0.5
+        query, _ = self._golden(
+            quad_row=_quad_row(
+                origin_x=0.0, origin_y=0.0, nb_x=10, step_x=100,
+                nb_y=10, step_y=100,
+                edge1=(1 / root2, 1 / root2), edge2=(-1 / root2, 1 / root2)),
+            site_row=_site_row(cx=0.0, cy=707.1067811865476, radius=1000.0))
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        assert result["ok"] is True
+        geom = result["syntheses"][SYN]["mapping_elements"][0]["geometry"]
+        # 四个角到中心都是 707.107 m，余量 292.893 m；轴对齐假设会算成 1224.7 m。
+        assert geom["max_corner_m"] == 707.107
+        assert geom["margin_m"] == 292.893
+        assert [0.0, 1414.214] in geom["corners"], geom["corners"]
 
     def test_geometry_read_failure_only_warns(self):
         query, _ = self._golden(raise_on="Quad_HZCoordType")

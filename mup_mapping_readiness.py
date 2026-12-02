@@ -42,6 +42,7 @@ IL 逐条读过）：
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, Iterable, Optional
 
 __all__ = [
@@ -156,8 +157,11 @@ def _geometry_evidence(query_rows: Callable[[str, str], list], db: str,
                        element_id: str, site_id: str) -> Optional[dict]:
     """按写者的同一套 Quad_* 回读与 ``MappingSpec`` 角点判据生成只读证据。
 
-    复用 ``mup_mapping_import._load_existing_quad``（不是第二套 _same_quad）与
-    ``MappingSpec.max_corner_distance``；四角 <= Radius 与写者/高程判据一致。
+    复用 ``mup_mapping_import._load_existing_quad``（不是第二套 _same_quad），
+    四角 <= Radius 与写者/高程判据一致。四角直接由库里的 Quad_Origin 与两条
+    边向量（``Edge_NbStep × Edge_StepLength``）还原，不假设边一定朝 +X/+Y：
+    引擎判的是该元素的实际四边形，朝向不同的旧行若被当成轴对齐矩形就会给出
+    错误的余量证据。
     返回 ``None`` 表示元素行/站点行/列不足；异常由调用方降级为 warning。
     """
     if not element_id or not site_id:
@@ -171,7 +175,10 @@ def _geometry_evidence(query_rows: Callable[[str, str], list], db: str,
     try:
         origin_x = float(row[3])
         origin_y = float(row[4])
-        origin_z = float(row[5])
+        edge1_x = float(row[6])
+        edge1_y = float(row[7])
+        edge2_x = float(row[11])
+        edge2_y = float(row[12])
         nb_x = float(row[9])
         step_x = float(row[10])
         nb_y = float(row[14])
@@ -180,24 +187,28 @@ def _geometry_evidence(query_rows: Callable[[str, str], list], db: str,
         return None
 
     # 写者用单一 StepLength 建 Quad；两条边步长不一致/非正或步数为 0 时，
-    # MappingSpec 无法无损表达，按“几何未核实”降级，不猜。
+    # 无法把余量折算成步数，按“几何未核实”降级，不猜。
     if (step_x <= 0 or step_y <= 0 or abs(step_x - step_y) > 1e-6
             or nb_x <= 0 or nb_y <= 0):
         return None
     step = step_x
-    spec = mapping_io.MappingSpec(
-        site=str(site_id),
-        nw_x=origin_x,
-        nw_y=origin_y + nb_y * step_y,
-        se_x=origin_x + nb_x * step_x,
-        se_y=origin_y,
-        height=origin_z,
-        step=step)
+    v1_x = edge1_x * nb_x * step_x
+    v1_y = edge1_y * nb_x * step_x
+    v2_x = edge2_x * nb_y * step_y
+    v2_y = edge2_y * nb_y * step_y
+    corners = [
+        (origin_x, origin_y),
+        (origin_x + v1_x, origin_y + v1_y),
+        (origin_x + v2_x, origin_y + v2_y),
+        (origin_x + v1_x + v2_x, origin_y + v1_y + v2_y),
+    ]
     site_row, _ = mapping_io._resolve_site(
         db, str(site_id), query_rows=query_rows)
     if not site_row:
         return None
-    far = spec.max_corner_distance(site_row["center_x"], site_row["center_y"])
+    center_x = site_row["center_x"]
+    center_y = site_row["center_y"]
+    far = max(math.hypot(x - center_x, y - center_y) for x, y in corners)
     radius = float(site_row["radius"])
     margin = radius - far
     return {
@@ -206,7 +217,7 @@ def _geometry_evidence(query_rows: Callable[[str, str], list], db: str,
         "margin_m": round(margin, 3),
         "step_m": round(step, 3),
         "margin_steps": (round(margin / step, 6) if step > 0 else None),
-        "corners": [[round(x, 3), round(y, 3)] for x, y in spec.corners()],
+        "corners": [[round(x, 3), round(y, 3)] for x, y in corners],
     }
 
 
