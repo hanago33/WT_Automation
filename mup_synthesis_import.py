@@ -1995,6 +1995,16 @@ class SynthesisSpec:
                 issues.append(mw.ImportIssue(
                     mw.ImportCode.INPUT, f"--param 未知或不允许覆盖的列: {col}"))
                 continue
+            if col == "SpeedReductionModelPark_KForced":
+                # 大风场的 KForced 由模型内部推导；列在 PARAM_PINS 固定为 NULL，
+                # 白名单从未暴露。即便内部调用方把列塞进白名单，也必须 fail-closed：
+                # 显式 0/False 不能冒充「留空=写者默认」。
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT,
+                    "--param SpeedReductionModelPark_KForced 不允许覆盖："
+                    "大风场 KForced 由模型推导（PARAM_PINS=NULL），"
+                    "留空≠显式 0，请删除该 token"))
+                continue
 
             expected_type = PARAM_WHITELIST[col]
             if expected_type == "int":

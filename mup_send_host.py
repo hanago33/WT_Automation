@@ -150,6 +150,7 @@ OK_EXITS = (0, 5, 6)
 REDACTED = "***"
 DISC_CFD_OBJECT = mup_compute_wait.DISC_CFD_OBJECT
 DISC_CURTAILMENT = "MTDCurtailmentConstraint"
+DISC_LARGEPARK_FILE = "MTDWRAAnalysisLargeParkFile"
 
 _RE_PASSWORD = re.compile(r"(?i)\b(password|pwd)\s*=\s*[^;\n]+")
 # 任意 userinfo（带不带内嵌口令都算）：与 C# 宿主 Redact.UserInfoRx 同口径。
@@ -696,6 +697,8 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
     already = None
     cfd_ids = []
     case_id = None
+    p_curt = "UNKNOWN"
+    p_large = "UNKNOWN"
 
     def _fail(name, value="", detail=""):
         checks.append(_chk(name, False, value, detail))
@@ -754,10 +757,14 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                 "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), 'NO_ROW'), "
                 "COALESCE((SELECT CASE WHEN Global_ComputeCurtailment IS NULL THEN 'NULL' "
                 "ELSE CONVERT(nvarchar(4), Global_ComputeCurtailment) END "
+                "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), 'NO_ROW'), "
+                "COALESCE((SELECT CASE WHEN Wake_LargeParkComputation IS NULL THEN 'NULL' "
+                "ELSE CONVERT(nvarchar(4), Wake_LargeParkComputation) END "
                 "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), 'NO_ROW');"
             ).format(a=lit_a))
-            p = params[0] if params else ["0", "NO_ROW", "NO_ROW", "NO_ROW"]
-            p_count, p_core, p_iec, p_curt = (str(p[i]).strip() for i in range(4))
+            p = params[0] if params else ["0", "NO_ROW", "NO_ROW", "NO_ROW", "NO_ROW"]
+            p_count, p_core, p_iec, p_curt, p_large = (
+                str(p[i]).strip() for i in range(5))
             checks.append(_chk("params_row", p_count == "1", p_count,
                                "" if p_count == "1" else
                                "WRAAnalysisParameters 应恰 1 行"))
@@ -769,8 +776,13 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
             checks.append(_chk("compute_iec", p_iec in ("0", "1"), p_iec,
                                "" if p_iec in ("0", "1") else
                                "Global_ComputeIec 必须是 0/1 且非 NULL"))
+            checks.append(_chk("compute_large_park", p_large in ("0", "1"), p_large,
+                               "" if p_large in ("0", "1") else
+                               "Wake_LargeParkComputation 必须是 0/1 且非 NULL"
+                               "（本次发送是否启用大风场的唯一证据）"))
         except Exception as exc:  # noqa: BLE001
             p_curt = "UNKNOWN"
+            p_large = "UNKNOWN"
             _fail("params_row", "", "读库失败: {}".format(exc))
         # 2. CFD 链接数 > 0；每个 CFD_Id 命中本 Case 的 DASCFDObject 且 CFD_Id 非空（两跳）
         links_ok = False
@@ -825,6 +837,53 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                                    "开关值异常（{}），无法评估限功率前置".format(p_curt)))
         except Exception as exc:  # noqa: BLE001
             _fail("curtailment_rules", "", "读库失败: {}".format(exc))
+        # 3b. 大风场：开关=1 时每个场区配置必须有 LargeParkThrustCurve_Id + Files
+        # 多边形行（IL: ReadLargeParkFile 对 null 抛 ArgumentNullException，
+        # CreateWRLargeParkModel 对 null 曲线直接 callvirt GetCurveValues）。
+        # 不猜参数值：库面只能确证「有配置行 + 有曲线 + 有文件」，DMean/HMean/
+        # IBL 的数值合法性仍归写者与 GUI（无数值上下限证据）。
+        try:
+            if p_large == "1":
+                large = query(db, (
+                    "SELECT "
+                    "(SELECT COUNT(*) FROM dbo.WRAAnalysisLargeParkConfiguration "
+                    " WHERE WRAAnalysis_Id={a}), "
+                    "(SELECT COUNT(*) FROM dbo.WRAAnalysisLargeParkConfiguration "
+                    " WHERE WRAAnalysis_Id={a} "
+                    " AND LargeParkThrustCurve_Id IS NOT NULL "
+                    " AND LTRIM(RTRIM(LargeParkThrustCurve_Id))<>''), "
+                    "(SELECT COUNT(*) FROM dbo.Files f "
+                    " JOIN dbo.WRAAnalysisLargeParkConfiguration lp "
+                    " ON lp.Id=f.LargeParkFile_Id "
+                    " WHERE lp.WRAAnalysis_Id={a} "
+                    " AND f.Discriminator={disc});"
+                ).format(a=lit_a, disc=mup_compute_wait._lit(DISC_LARGEPARK_FILE)))
+                lp_count, lp_curve, lp_file = (
+                    int(large[0][i] or 0) if large else 0 for i in range(3))
+                checks.append(_chk(
+                    "large_park_config", lp_count > 0, lp_count,
+                    "" if lp_count > 0 else
+                    "Wake_LargeParkComputation=1 但无 WRAAnalysisLargeParkConfiguration 行"))
+                checks.append(_chk(
+                    "large_park_thrust_curve", lp_count > 0 and lp_curve == lp_count,
+                    lp_curve,
+                    "" if lp_count > 0 and lp_curve == lp_count else
+                    "有 {} / {} 个场区缺 LargeParkThrustCurve_Id；激活的场区必须全部有"
+                    "代表性推力曲线".format(lp_count - lp_curve, lp_count)))
+                checks.append(_chk(
+                    "large_park_files", lp_count > 0 and lp_file > 0, lp_file,
+                    "" if lp_count > 0 and lp_file > 0 else
+                    "无 MTDWRAAnalysisLargeParkFile 多边形 Files 行（ReadLargeParkFile "
+                    "对 null 抛 ArgumentNullException）"))
+            elif p_large == "0":
+                for name in ("large_park_config", "large_park_thrust_curve", "large_park_files"):
+                    checks.append(_chk(name, True, "0", "开关=0，无要求"))
+            else:
+                for name in ("large_park_config", "large_park_thrust_curve", "large_park_files"):
+                    checks.append(_chk(name, False, p_large,
+                                       "开关值异常（{}），无法评估大风场前置".format(p_large)))
+        except Exception as exc:  # noqa: BLE001
+            _fail("large_park_config", "", "读库失败: {}".format(exc))
         # 4. 同 Case 内 SynthesisNumber 不重复（排除自身）
         if subject_info["synthesisNumber"] is None:
             _fail("synthesis_number_unique", "", "综合号缺失，无法查重")
@@ -1055,7 +1114,9 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
     ok = bool(checks) and all(c["ok"] for c in checks)
     return {"ok": ok, "checks": checks, "warnings": warnings,
             "case": case_info, "subject": subject_info,
-            "alreadyHasResults": already, "cfdIds": cfd_ids}
+            "alreadyHasResults": already, "cfdIds": cfd_ids,
+            "enabled": {"curtailment": p_curt == "1",
+                        "largePark": p_large == "1"}}
 
 
 # ---------------------------------------------------------------------------
@@ -1215,7 +1276,8 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
         "case": pre["case"],
         "subject": pre["subject"],
         "preflight": {"ok": pre["ok"], "checks": pre["checks"],
-                      "alreadyHasResults": pre.get("alreadyHasResults")},
+                      "alreadyHasResults": pre.get("alreadyHasResults"),
+                      "enabled": dict(pre.get("enabled") or {})},
         "host": {"exe": host_exe, "logPath": None, "eventsPath": None,
                  "startedAt": None, "endedAt": None, "elapsedSec": None},
         "jobs": {"elevation": None, "target": None},
@@ -1494,6 +1556,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
             "subject": token,
             "ok": bool(pre["ok"]),
             "alreadyHasResults": bool(pre.get("alreadyHasResults")),
+            "enabled": dict(pre.get("enabled") or {}),
             "checks": pre["checks"],
             "subjectInfo": pre.get("subject"),
         })

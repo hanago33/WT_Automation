@@ -96,7 +96,9 @@ def _wra_rows(over=None):
         "SELECT Id FROM dbo.Cases": [[CASE_ID]],
         "FROM dbo.WRAAnalysis a JOIN dbo.ComputationObject": [
             [ANALYSIS_ID, "综合1", "1", ANALYSIS_COMP_ID]],
-        "dbo.WRAAnalysisParameters": [["1", "8", "0", "0"]],
+        # 2026-12-02：参数预检多读一列 Wake_LargeParkComputation（证据面 +
+        # 大风场激活前置），行形状为 count/core/iec/curtailment/largePark。
+        "dbo.WRAAnalysisParameters": [["1", "8", "0", "0", "0"]],
         "dbo.WRAAnalysis_CFDs": [[COMP_ID, "1", "DASCFDObject", "1"]],
         # 参考气象配置形状：存在 / Element_Id 非空 / 在链接集合
         "c.Id=a.ReferenceClimatology_Id": [["1", "1", "1"]],
@@ -484,21 +486,21 @@ class TestWraPreflightFailures(unittest.TestCase):
 
     def test_params_row_missing(self):
         receipt, _ = _run(msh.KIND_WRA, _wra_rows(
-            {"dbo.WRAAnalysisParameters": [["0", "NO_ROW", "NO_ROW", "NO_ROW"]]}),
+            {"dbo.WRAAnalysisParameters": [["0", "NO_ROW", "NO_ROW", "NO_ROW", "NO_ROW"]]}),
             mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
         self._assert_no_host(receipt)
         self.assertFalse(_check(receipt, "params_row")["ok"])
 
     def test_parallel_core_zero(self):
         receipt, _ = _run(msh.KIND_WRA, _wra_rows(
-            {"dbo.WRAAnalysisParameters": [["1", "0", "0", "0"]]}),
+            {"dbo.WRAAnalysisParameters": [["1", "0", "0", "0", "0"]]}),
             mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
         self._assert_no_host(receipt)
         self.assertFalse(_check(receipt, "parallel_core")["ok"])
 
     def test_compute_iec_null(self):
         receipt, _ = _run(msh.KIND_WRA, _wra_rows(
-            {"dbo.WRAAnalysisParameters": [["1", "8", "NULL", "0"]]}),
+            {"dbo.WRAAnalysisParameters": [["1", "8", "NULL", "0", "0"]]}),
             mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
         self._assert_no_host(receipt)
         self.assertFalse(_check(receipt, "compute_iec")["ok"])
@@ -528,7 +530,7 @@ class TestWraPreflightFailures(unittest.TestCase):
 
     def test_curtailment_on_without_rules(self):
         receipt, _ = _run(msh.KIND_WRA, _wra_rows(
-            {"dbo.WRAAnalysisParameters": [["1", "8", "0", "1"]],
+            {"dbo.WRAAnalysisParameters": [["1", "8", "0", "1", "0"]],
              "dbo.CurtailmentConstraints": [["0"]]}),
             mode=msh.MODE_APPLY, host_cmd=self.SENTINEL, waiter=_fake_waiter())
         self._assert_no_host(receipt)
