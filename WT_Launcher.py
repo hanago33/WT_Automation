@@ -10186,7 +10186,8 @@ class LauncherApp:
                 object_collisions=report.get("object_collisions") or {},
                 compute_status=report.get("compute_status"),
                 allow_prod=bool(getattr(self, "_wizard_last_allow_prod", False)),
-                dry_run=not bool(getattr(self, "_wizard_last_apply", True)))
+                dry_run=not bool(getattr(self, "_wizard_last_apply", True)),
+                config_collisions=report.get("config_collisions") or {})
             if policy:
                 self._append_log(
                     "预检处置：{}；按同一目标重跑…".format(
@@ -10217,7 +10218,7 @@ class LauncherApp:
                 pass
             self._datalayer_dlg(
                 "showinfo", "全链构建",
-                "已取消：运行前预检发现 vault 已有同名文件或库内已有同名登记/对象/机型，"
+                "已取消：运行前预检发现 vault 已有同名文件或库内已有同名登记/对象/机型/元素配置，"
                 "本次没有写入任何库行/文件。\n"
                 "如需继续，可重新点「开始全链构建」并在预检提示里选择跳过或覆盖。")
             return
@@ -10409,9 +10410,11 @@ class LauncherApp:
     def _wizard_vault_choice_possible(report):
         """预检失败是否属于「可用跳过/覆盖解决」的同名冲突。
 
-        覆盖两类：vault 已有同名文件（可跳过上传/覆盖），库内已有同名机型（可沿用/
-        改名归档后重建）。任何换策略也解决不了的阻断（库内 Files.Path/GeoData.Title
-        同名、探测失败、同名机型行不唯一）都返回 False，照旧直接展示失败原因。
+        覆盖三类：vault 已有同名文件（可跳过上传/覆盖），库内已有同名机型（可沿用/
+        改名归档后重建），以及库内已有同名元素配置（组成一致可沿用，否则只能覆盖
+        重建）。任何换策略也解决不了的阻断（库内 Files.Path/GeoData.Title
+        同名、探测失败、同名机型行不唯一、配置缺元素）都返回 False，照旧直接展示
+        失败原因。
         """
         report = report or {}
         vault = report.get("vault_collisions") or {}
@@ -10439,11 +10442,19 @@ class LauncherApp:
             if not target.get("checked") or target.get("duplicate") \
                     or not target.get("skip_ok"):
                 return False
-        return bool(vault_targets or turbine_targets or object_targets)
+        config = report.get("config_collisions") or {}
+        config_targets = [t for t in (config.get("targets") or [])
+                          if t.get("existing_ids")]
+        for target in config_targets:
+            if not (target.get("skip_ok") or target.get("replace_ok")):
+                return False
+        return bool(vault_targets or turbine_targets or object_targets
+                    or config_targets)
 
     @staticmethod
     def _wizard_preflight_rows(collisions, turbine_collisions=None,
-                               object_collisions=None):
+                               object_collisions=None,
+                               config_collisions=None):
         """预检命中项 → 决策卡逐行记录（只陈述事实，不改任何门禁判定）。
 
         「能否跳过 / 能否覆盖」与 `_wizard_vault_choice_possible` 及写者门禁同一口径：
@@ -10535,16 +10546,39 @@ class LauncherApp:
                 "replace_ok": replace_ok,
                 "reason": str(target.get("reason") or ""),
             })
+        for target in ((config_collisions or {}).get("targets") or []):
+            if not target.get("existing_ids"):
+                continue
+            diff = target.get("existing_diff") or {}
+            skip_ok = bool(target.get("skip_ok"))
+            replace_ok = bool(target.get("replace_ok"))
+            rows.append({
+                "object": "配置「{}」".format(target.get("config_name") or ""),
+                "kind": "库内同名（元素配置）",
+                "source": "配置 第 {} 行；{} / {}".format(
+                    target.get("row") or "?",
+                    target.get("site") or "", target.get("case") or ""),
+                "incoming": "本次 elements 列",
+                "existing": "Id={}；{} 个元素{}".format(
+                    "、".join(target.get("existing_ids") or []),
+                    int(diff.get("old_count") or 0),
+                    ("（组成一致，可沿用）" if skip_ok
+                     else "（组成不同，只能覆盖重建）")),
+                "advice": _advice(skip_ok, replace_ok),
+                "skip_ok": skip_ok,
+                "replace_ok": replace_ok,
+                "reason": str(target.get("message") or ""),
+            })
         return rows
 
     def _wizard_ask_vault_policy(self, label, db, collisions,
                                  turbine_collisions=None, allow_prod=False,
                                  dry_run=False, object_collisions=None,
-                                 compute_status=None):
+                                 compute_status=None, config_collisions=None):
         """运行前预检对话框：skip / replace / 取消（缺省取消，绝不静默覆盖）。
 
-        vault 文件、库内同名登记、同名容器对象（工程/站点/气象）与同名机型共用一次
-        决断：
+        vault 文件、库内同名登记、同名容器对象（工程/站点/气象）、同名机型与同名
+        元素配置共用一次决断：
           · 跳过：沿用既有 vault 文件/库内登记/对象；把既有对象 OwnerId 接管为当前
             写入账号（旧值进 rollback.sql），否则私有对象在当前登录的 GUI 里看不见；
           · 覆盖/重建：vault 旧字节 journal 备份后覆盖；地形/机型刷新既有行或改名归档；
@@ -10562,6 +10596,9 @@ class LauncherApp:
         object_targets = [t for t in
                           ((object_collisions or {}).get("targets") or [])
                           if t.get("exists")]
+        config_targets = [t for t in
+                          ((config_collisions or {}).get("targets") or [])
+                          if t.get("existing_ids")]
         kind_label = {"project": "工程", "site": "站点", "weather": "气象对象"}
         object_lines = []
         for target in object_targets:
@@ -10597,6 +10634,21 @@ class LauncherApp:
                     int(target.get("version_count") or 0),
                     int(target.get("power_curve_rows") or 0),
                     int(target.get("thrust_curve_rows") or 0), state))
+        config_lines = []
+        for target in config_targets:
+            diff = target.get("existing_diff") or {}
+            skip_ok = bool(target.get("skip_ok"))
+            state = ("组成与本次一致，可沿用（{0} 个元素）".format(
+                int(diff.get("old_count") or 0)) if skip_ok
+                else "组成与本次不同（库内 {0} 个 / 本次 {1} 个），跳过会拒绝；"
+                     "只能覆盖重建".format(
+                         int(diff.get("old_count") or 0),
+                         int(diff.get("new_count") or 0)))
+            config_lines.append(
+                "· 配置「{}」（第 {} 行，{} / {}）：库内已有同案例配置 Id={}\n  （{}）".format(
+                    target.get("config_name") or "", target.get("row") or "?",
+                    target.get("site") or "", target.get("case") or "",
+                    "、".join(target.get("existing_ids") or []), state))
         compute_lines = []
         if compute_status:
             try:
@@ -10616,8 +10668,11 @@ class LauncherApp:
         if compute_lines:
             sections.append(("四、计算对象现状（CFD/综合 建立与完成）：",
                              compute_lines))
-        summary = "合计：库内同名对象 {} 个、vault 同名文件 {} 个、库内同名机型 {} 个。".format(
-            len(object_targets), len(vault_targets), len(turbine_targets))
+        if config_lines:
+            sections.append(("五、库内已有同名元素配置：", config_lines))
+        summary = "合计：库内同名对象 {} 个、vault 同名文件 {} 个、库内同名机型 {} 个、同名配置 {} 个。".format(
+            len(object_targets), len(vault_targets), len(turbine_targets),
+            len(config_targets))
         if compute_lines:
             summary += "第四节的 CFD/综合现状只是提示，不改变下面的处置选择。"
         body_lines = [summary, ""]
@@ -10630,10 +10685,12 @@ class LauncherApp:
                 return bool(target.get("reuse_ok"))
             return bool(target.get("skip_ok"))
         skip_ok = all(_target_skippable(t)
-                      for t in vault_targets + turbine_targets + object_targets)
+                      for t in vault_targets + turbine_targets + object_targets) \
+            and all(bool(t.get("skip_ok")) for t in config_targets)
         replace_ok = (not any(t.get("duplicate") for t in turbine_targets + object_targets)
                       and all(t.get("reuse_ok") or t.get("existing_linked_ok")
-                              or not t.get("db_conflicts") for t in vault_targets))
+                              or not t.get("db_conflicts") for t in vault_targets)
+                      and all(bool(t.get("replace_ok")) for t in config_targets))
         target_db = "主库" if allow_prod else "副本库"
         if dry_run:
             intro = ("本次是试运行（不写库）。写任何东西之前检查到的情况如下；"
@@ -10647,8 +10704,8 @@ class LauncherApp:
             "工程/站点/气象/地形/粗糙度/机型的 OwnerId 接管为当前写入账号"
             "（否则私有对象在你登录的 MUP 里看不见；旧值全部进回滚脚本）；"
             "后续元素/绘图/CFD/综合/限功率步骤遇到已存在的同型同名元素、同名绘图、"
-            "已占用的（风向, 稳定度）、同名综合或内容完全一致的同名限功率规则也"
-            "一并沿用，只补新建；\n"
+            "组成一致的同名元素配置、已占用的（风向, 稳定度）、同名综合或内容完全"
+            "一致的限功率规则也一并沿用，只补新建；\n"
             "· 覆盖/重建：vault 旧字节先备份进 journal；地形/粗糙度沿用同一行身份、"
             "刷新 Hash/Size/Epsg 等权威列；机型旧行改名归档后用本次 .wtg 重建；"
             "工程/站点能从属为空则删除重建，否则也按「沿用+刷新」处理；\n"
@@ -10687,7 +10744,8 @@ class LauncherApp:
         ).pack(fill=tk.X, pady=(0, 8))
 
         rows = self._wizard_preflight_rows(
-            collisions, turbine_collisions, object_collisions)
+            collisions, turbine_collisions, object_collisions,
+            config_collisions=config_collisions)
 
         # ── 顶部全局决策：全部跳过 / 全部覆盖 / 取消 ──
         global_row = tk.Frame(body, bg=theme["bg"])

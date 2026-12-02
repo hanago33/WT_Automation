@@ -466,6 +466,59 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertFalse(app._wizard_vault_choice_possible(
             {"vault_collisions": {"targets": []}}))
 
+    def test_vault_choice_possible_covers_config_collisions(self):
+        app = WT_Launcher.LauncherApp
+        report = {"config_collisions": {"targets": [{
+            "config_name": "Mapping", "row": 3, "existing_ids": ["cfg-1"],
+            "skip_ok": True, "replace_ok": True,
+            "existing_diff": {"old_count": 2, "new_count": 2}}]}}
+        self.assertTrue(app._wizard_vault_choice_possible(report))
+        report["config_collisions"]["targets"][0]["skip_ok"] = False
+        self.assertTrue(app._wizard_vault_choice_possible(report))
+        report["config_collisions"]["targets"][0]["replace_ok"] = False
+        self.assertFalse(app._wizard_vault_choice_possible(report))
+
+    def test_preflight_rows_include_config_collision(self):
+        rows = WT_Launcher.LauncherApp._wizard_preflight_rows(
+            {"targets": []}, config_collisions={"targets": [{
+                "config_name": "Mapping", "row": 3, "site": "S1",
+                "case": "WT", "existing_ids": ["cfg-1"],
+                "skip_ok": True, "replace_ok": True,
+                "existing_diff": {"old_count": 2, "new_count": 2}}]})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "库内同名（元素配置）")
+        self.assertIn("可沿用", rows[0]["existing"])
+        self.assertTrue(rows[0]["skip_ok"])
+
+    def test_config_policy_dialog_offers_skip_and_returns_choice(self):
+        def _drive():
+            for dialog in [w for w in self.root.winfo_children()
+                           if isinstance(w, tk.Toplevel) and w.winfo_exists()]:
+                buttons = []
+
+                def _walk(widget):
+                    for child in widget.winfo_children():
+                        if isinstance(child, tk.Button):
+                            buttons.append(child)
+                        _walk(child)
+
+                _walk(dialog)
+                for button in buttons:
+                    if "跳过" in str(button.cget("text")):
+                        button.invoke()
+                        return
+            self.root.after(30, _drive)
+
+        self.root.after(30, _drive)
+        policy = self.app._wizard_ask_vault_policy(
+            "全链构建", "MUPLocalDb_demo_verify", {"targets": []},
+            config_collisions={"targets": [{
+                "config_name": "Mapping", "row": 3, "site": "S1",
+                "case": "WT", "existing_ids": ["cfg-1"],
+                "skip_ok": True, "replace_ok": True,
+                "existing_diff": {"old_count": 2, "new_count": 2}}]})
+        self.assertEqual(policy, "skip")
+
     def test_vault_policy_dialog_offers_skip_and_returns_choice(self):
         collisions = {"targets": [{
             "kind": "terrain", "title": "地形A", "uri": r"C:\vault\dem.tif",

@@ -1045,7 +1045,7 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
         "resolved_elements": [], "pending_elements": [], "missing_elements": [],
         "ambiguous_elements": [], "duplicated_elements": [],
         "existing_config_ids": [], "existing_behavior": "unknown",
-        "existing_diff": None,
+        "existing_diff": None, "skip_ok": False, "replace_ok": False,
         "site_checked": False, "message": "",
     }
     if not name:
@@ -1167,6 +1167,8 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
                     }
                     if old_set == new_set:
                         report["existing_behavior"] = "skip"
+                        report["skip_ok"] = True
+                        report["replace_ok"] = True
                         report["notes"].append(
                             "同名配置「{}」已存在且组成一致（{} 个元素），apply 时按 "
                             "--on-existing skip 沿用、不重建".format(name, len(want)))
@@ -1181,16 +1183,38 @@ def precheck_config(db: str, config_name: str, element_keys: Optional[list[str]]
                                 diff["same_count"]))
             else:
                 report["existing_behavior"] = "conflict"
+                report["replace_ok"] = True
+                # fail 策略下也读一次既有组成：预检报告要能回答「选跳过能不能沿用」，
+                # 否则操作员只能把 config 行删掉或改 replace，重跑全链屡屡撞同一堵墙。
+                old, serr = _snapshot_config(db, existing[0], query_rows)
+                if not serr and old is not None:
+                    want = [str(e["id"]) for e in facts["resolved"]]
+                    old_set, new_set = set(old["links"]), set(want)
+                    label_of = {str(e["id"]): e["label"] for e in facts["index"]}
+                    report["existing_diff"] = {
+                        "old_count": len(old_set), "new_count": len(new_set),
+                        "same_count": len(old_set & new_set),
+                        "added": [{"id": i, "label": label_of.get(i, "")}
+                                  for i in want if i not in old_set],
+                        "removed": [{"id": i, "label": label_of.get(i, "")}
+                                    for i in old["links"] if i not in new_set],
+                    }
+                    report["skip_ok"] = old_set == new_set
                 try:
                     avail = _available_config_names(db, case_id, query_rows)
                 except Exception:  # noqa: BLE001 — 提示面失败不影响判据
                     avail = "(读取失败)"
+                reuse_hint = ("库内组成与本次一致：重跑时选「跳过（沿用）」可直接复用，"
+                              "不必删行" if report["skip_ok"] else
+                              "库内组成与本次不同：跳过会拒绝篡改旧布局，只能覆盖重建")
                 report["blocking"].append(
-                    "配置已存在: {}（该案例现有: {}）；本步会失败——要复用请把本行从 config "
-                    "页删掉（或给 mapping 步 --config-name 直接复用），要重建请加 replace=true"
-                    .format(name, avail))
+                    "配置已存在: {}（该案例现有: {}）；本步会失败——{}；要复用也可把本行"
+                    "从 config 页删掉（或给 mapping 步 --config-name 直接复用），要重建请"
+                    "选「覆盖（重建）」（replace=true）"
+                    .format(name, avail, reuse_hint))
         elif len(existing) == 1:
             report["existing_behavior"] = "replace"
+            report["replace_ok"] = True
             report["notes"].append(
                 "同名配置已存在，replace=true：本步将先删后建（旧配置行与连接行快照进"
                 "回滚脚本，失败可还原）")

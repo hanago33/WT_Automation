@@ -6252,6 +6252,24 @@ def _config_step_precheck(tables: dict, db: str,
                     "config 第 {} 行未给 case：写者默认案例 {}，而 site 页声明的是 {}"
                     "——请显式填 case 列".format(
                         row.get("_row"), element_io.DEFAULT_CASE_NAME, declared_case))
+    # 同名配置冲突单独结一张表：总控台据此把「跳过/覆盖」选择摆到本次失败之前，
+    # 而不是让操作员删 config 行或带 replace 盲重跑。判据仍来自 precheck_config。
+    report["collisions"] = []
+    for item in report["items"]:
+        if not item.get("blocking") or not item.get("existing_config_ids"):
+            continue
+        scope = item.get("scope") or {}
+        report["collisions"].append({
+            "row": item.get("row"),
+            "config_name": item.get("config_name") or "",
+            "site": scope.get("site") or "",
+            "case": scope.get("case") or "",
+            "existing_ids": [str(i) for i in item.get("existing_config_ids") or []],
+            "existing_diff": item.get("existing_diff"),
+            "skip_ok": bool(item.get("skip_ok")),
+            "replace_ok": bool(item.get("replace_ok")),
+            "message": "；".join(item.get("blocking") or []),
+        })
     report["ok"] = not report["blocking"]
     any_pending = any(item.get("status") == "pending" for item in report["items"])
     any_unknown = any(item.get("status") == "unknown" for item in report["items"])
@@ -7361,6 +7379,19 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
     for item in advisories:
         warnings.append("[预检-提示] " + item["message"])
     if blocking:
+        # 同名配置冲突属于「选跳过/覆盖就能继续」的预检决断：把它标成 preflight 并
+        # 带一张 collisions 表，总控台才能像 vault/机型冲突那样先问处置再重跑。
+        # 其余阻断（缺元素、mapping 悬空 config-name、板块前置缺失）换策略也解决不了，
+        # 仍按 chain 失败直报。
+        config_targets = list(config_precheck.get("collisions") or [])
+        non_config_blocking = [item for item in blocking
+                               if item.get("section") != "config"]
+        config_items_blocked = [item for item in config_precheck.get("items") or []
+                                if item.get("blocking")]
+        config_choosable = bool(config_targets) and not non_config_blocking \
+            and all(item.get("existing_config_ids") for item in config_items_blocked) \
+            and all(item.get("skip_ok") or item.get("replace_ok")
+                    for item in config_items_blocked)
         return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                 "out_dir": str(out_dir_path), "run_id": run_id,
                 "status": "failed", "started_at": started_at,
@@ -7371,7 +7402,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 # errors 非空不再等于「Excel 输入有问题」：预检拦的是库内前置缺失，
                 # 退出码仍按 EXIT_CHAIN（常量注释：预检或某一步失败）。failure_stage 只
                 # 供 main() 区分这两种失败，不是新的错误载体。
-                "failure_stage": "chain",
+                "failure_stage": "preflight" if config_choosable else "chain",
+                "config_collisions": {"targets": config_targets},
                 "prechecks": {"config": config_precheck, "mapping": mapping_precheck},
                 "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
                 "tile_plan": tile_plan}

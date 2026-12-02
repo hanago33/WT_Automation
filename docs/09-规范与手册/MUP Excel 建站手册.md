@@ -316,8 +316,14 @@ python mup_excel_build.py --excel samples\e2e_fullchain_sample.xlsx ^
 盘点，再把决策交给一次人工选择（`--vault-on-existing` / `--turbine-on-existing`，
 Launcher 的预检对话框）——**默认 `fail` 停链，不会静默复用或覆盖**：
 
-对话框内容按四节分列：一、库内已有同名对象（工程/站点/气象）；二、vault 已有同名
-文件（地形/粗糙度/气象）；三、库内已有同名机型；四、计算对象现状。第四节只读盘点
+对话框内容按五节分列：一、库内已有同名对象（工程/站点/气象）；二、vault 已有同名
+文件（地形/粗糙度/气象）；三、库内已有同名机型；四、计算对象现状；五、库内已有
+同名元素配置（`CaseElementConfiguration`，如 `Mapping`/`Nomapping`）。第五节给出
+每行配置的既有 Id、元素个数与「组成是否一致」——一致才允许跳过沿用，不一致时跳过
+按钮不可用，只能覆盖重建（先删后建，旧行进回滚脚本）。**若链在写任何库行之前就
+撞上同名配置，也走同一张对话框**（报告字段 `config_collisions`、
+`failure_stage=preflight`），不需要先手工删 config 行或加 `replace` 盲重跑。
+第四节只读盘点
 本工作簿将建的 CFD / 综合在目标库里**建了几个、算完几个**（口径 =
 `mup_compute_wait.case_status_snapshot`，与计算等待门同源；实库「算完」是
 `ExecutionStatus=2 + ErrorCode=''`，空串按无错误），供重跑续跑时判断「还该不该再发
@@ -344,7 +350,7 @@ synthesis 行的 `wait-cfd-timeout-min` 与发送宿主发送综合前的完成�
 | sheet | `skip` 行为 |
 |---|---|
 | element | 同型同名标签沿用，只 INSERT 缺的那些；全部已存在时整步 `SKIPPED`（exit 0） |
-| config（`Configuration_Element` 挂载行） | 既有配置的元素组成与本次一致才沿用；不同则 `CONFLICT`（不偷改别人的配置） |
+| config（`Configuration_Element` 挂载行） | 既有配置的元素组成与本次一致才沿用；不同则 `CONFLICT`（不偷改别人的配置）；预检对话框选「覆盖/重建」则先删后建 |
 | mapping | 同名绘图沿用**同一个 Elements 行**：几何/高度与工作簿一致则整步 `SKIPPED`；不一致（典型：上次按旧算法写歪的框）则原地 `UPDATE Quad_*` 对齐工作簿，旧值进 `rollback.sql`；不新建 |
 | cfd | 已占用的 `(Direction, Stability)` 沿用，只建缺的风向；全部已占用时 `SKIPPED` |
 | synthesis | 显式 `--name` 的唯一同名综合沿用（不给名字或同名不唯一仍 fail-closed） |

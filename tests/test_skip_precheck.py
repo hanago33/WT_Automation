@@ -345,6 +345,31 @@ class TestConfigRowPrecheck(unittest.TestCase):
         self.assertIn("replace=true", joined)
         item = report["prechecks"]["config"]["items"][0]
         self.assertEqual(item["existing_behavior"], "conflict")
+        # 同案例已有同名配置 = 选跳过/覆盖就能继续的预检决断：总控台要先问处置，
+        # 而不是把操作员逼去删 config 行。
+        self.assertEqual(report["failure_stage"], "preflight")
+        targets = report["config_collisions"]["targets"]
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["config_name"], "Nomapping")
+        self.assertEqual(targets[0]["existing_ids"], ["cfg-1"])
+        self.assertTrue(targets[0]["replace_ok"])
+        self.assertFalse(targets[0]["skip_ok"])
+
+    def test_existing_identical_config_reports_skip_viable(self):
+        """组成一致时，fail 口径的预检也要给出「选跳过可沿用」的判据。"""
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Nomapping", elements="M1")],
+        })
+        report = _run(path, query=FakeDb(configs={"Nomapping": ["cfg-1"]},
+                                         config_links={"cfg-1": ["1"]}))
+        self.assertFalse(report["ok"])
+        target = report["config_collisions"]["targets"][0]
+        self.assertTrue(target["skip_ok"])
+        self.assertTrue(target["replace_ok"])
+        self.assertIn("跳过", "\n".join(report.get("errors") or []))
+        self.assertEqual(report["failure_stage"], "preflight")
 
     def test_existing_same_name_config_with_replace_is_ready(self):
         path = _write_book({
