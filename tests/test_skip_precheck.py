@@ -172,14 +172,15 @@ def _config_row(name="Nomapping", elements="M1", **over):
 
 
 def _run(path, *, query=FakeDb(), apply=False, vault_root=None, out_dir=None,
-         on_step=None, on_step_start=None):
+         on_step=None, on_step_start=None, vault_preflight=False):
     return eb.run_chain(
         path, "MUPLocalDb_x_verify", apply=apply,
         out_dir=Path(out_dir or tempfile.mkdtemp(prefix="skip_step_out_")),
         vault_root=vault_root, query_rows=query, runner=_runner(),
         export_runner=lambda job: {"ok": True, "message": "导出桩"},
         case_resolver=lambda token, vault: (token, ""),
-        on_step=on_step, on_step_start=on_step_start)
+        on_step=on_step, on_step_start=on_step_start,
+        vault_preflight=vault_preflight)
 
 
 def _step(report, sheet):
@@ -294,6 +295,64 @@ class TestConfigEmptyWithoutReference(unittest.TestCase):
         self.assertEqual(step["status"], "skipped")
         self.assertEqual(step["skip_kind"], eb.SKIP_KIND_EMPTY_PAGE)
         self.assertIn("只有表头", step["reason"])
+
+
+class TestConfigPreflightKeepsFullChecks(unittest.TestCase):
+    """2026-12-02 内网：配置冲突走处置对话框时，其余检查项不能丢。
+
+    旧顺序在 config/mapping 预检 blocking 处直接返回，vault/对象/机型/计算现状
+    预检根本没跑——对话框只剩「同名配置 2 个」，站点、地形/粗糙度、CFD 现状全缺。
+    """
+
+    def test_config_collision_report_keeps_object_and_compute_status(self):
+        path = _write_book({
+            "site": [_site_row()],
+            "element": [_element_row("M1")],
+            "config": [_config_row(name="Nomapping", elements="M1")],
+        })
+        site_facts = {"kind": "site", "name": SITE_NAME, "checked": True,
+                      "exists": True, "duplicate": False, "id": "site-1",
+                      "owner_id": "owner-1", "owner_login": "operator",
+                      "skip_ok": True, "replace_ok": False, "reason": ""}
+        compute_report = {
+            "checked": True, "reason": "",
+            "groups": [{"site": SITE_NAME, "case": CASE_NAME,
+                        "cfdExpected": 2, "cfdAuto": False,
+                        "synthesisExpected": 1,
+                        "status": {"ok": True, "caseId": "case-1",
+                                   "caseName": CASE_NAME,
+                                   "cfd": {"objects": 2,
+                                           "counts": {"done": 2}, "status": "done"},
+                                   "synthesis": {"objects": 0,
+                                                 "counts": {}, "status": "none"}}}],
+        }
+        with mock.patch.object(eb.site_io, "probe_existing_target",
+                               return_value=dict(site_facts)), \
+                mock.patch.object(eb, "_preflight_compute_targets",
+                                  return_value=compute_report):
+            report = _run(
+                path,
+                query=FakeDb(configs={"Nomapping": ["cfg-1"]},
+                             config_links={"cfg-1": ["1"]}),
+                vault_preflight=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["failure_stage"], "preflight")
+        # 配置冲突仍在（对话框要能选跳过）
+        self.assertEqual(len(report["config_collisions"]["targets"]), 1)
+        # 站点同名检查也在同一份报告里，不再被 config 早退吞掉
+        site_target = report["object_collisions"]["targets"][0]
+        self.assertEqual(site_target["kind"], "site")
+        self.assertTrue(site_target["exists"])
+        # 计算现状（CFD/综合）也在：对话框第四节有内容可列
+        self.assertTrue(report["compute_status"]["groups"])
+        self.assertTrue(report["compute_status"]["groups"][0]["status"]["ok"])
+        self.assertTrue(any("计算现状" in w for w in report["warnings"]))
+        # errors 同时说明两类冲突
+        joined = "\n".join(report["errors"])
+        self.assertIn("配置已存在", joined)
+        self.assertIn("站点", joined)
+        # 预检仍在写任何东西之前
+        self.assertEqual(report["steps"], [])
 
 
 class TestConfigRowPrecheck(unittest.TestCase):

@@ -10571,6 +10571,26 @@ class LauncherApp:
             })
         return rows
 
+    def _wizard_center_dialog(self, dialog):
+        """把模态对话框放到主窗口中心（Toplevel 缺省落在左上角）。
+
+        按主窗口而不是屏幕居中：多显示器时不会跑到另一块屏上。主窗口尚未布局
+        （宽高还是 1）时退回屏幕中心；定位失败不挡住处置流程。
+        """
+        try:
+            dialog.update_idletasks()
+            w, h = dialog.winfo_width(), dialog.winfo_height()
+            root_w, root_h = self.root.winfo_width(), self.root.winfo_height()
+            if root_w > 1 and root_h > 1:
+                x = self.root.winfo_x() + max(0, (root_w - w) // 2)
+                y = self.root.winfo_y() + max(0, (root_h - h) // 2)
+            else:
+                x = max(0, (dialog.winfo_screenwidth() - w) // 2)
+                y = max(0, (dialog.winfo_screenheight() - h) // 2)
+            dialog.geometry("+{}+{}".format(x, y))
+        except Exception:  # noqa: BLE001 —— 定位失败不挡住处置
+            pass
+
     def _wizard_ask_vault_policy(self, label, db, collisions,
                                  turbine_collisions=None, allow_prod=False,
                                  dry_run=False, object_collisions=None,
@@ -10982,6 +11002,7 @@ class LauncherApp:
             self._wizard_install_focus_ring(dialog)
         except Exception:  # noqa: BLE001 —— 外观增强失败不影响决策
             pass
+        self._wizard_center_dialog(dialog)
         self.root.wait_window(dialog)
         return result["value"]
 

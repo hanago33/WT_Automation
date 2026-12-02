@@ -478,6 +478,22 @@ class WizardPanelHarness(unittest.TestCase):
         report["config_collisions"]["targets"][0]["replace_ok"] = False
         self.assertFalse(app._wizard_vault_choice_possible(report))
 
+    def test_vault_choice_possible_covers_config_plus_object_collisions(self):
+        """配置冲突与库内同名站点同在一份报告时，仍可从对话框选处置。"""
+        app = WT_Launcher.LauncherApp
+        report = {
+            "config_collisions": {"targets": [{
+                "config_name": "Mapping", "row": 3, "existing_ids": ["cfg-1"],
+                "skip_ok": True, "replace_ok": True,
+                "existing_diff": {"old_count": 2, "new_count": 2}}]},
+            "object_collisions": {"targets": [{
+                "kind": "site", "name": "S1", "checked": True, "exists": True,
+                "duplicate": False, "id": "site-1", "skip_ok": True}]},
+        }
+        self.assertTrue(app._wizard_vault_choice_possible(report))
+        report["object_collisions"]["targets"][0]["skip_ok"] = False
+        self.assertFalse(app._wizard_vault_choice_possible(report))
+
     def test_preflight_rows_include_config_collision(self):
         rows = WT_Launcher.LauncherApp._wizard_preflight_rows(
             {"targets": []}, config_collisions={"targets": [{
@@ -518,6 +534,52 @@ class WizardPanelHarness(unittest.TestCase):
                 "skip_ok": True, "replace_ok": True,
                 "existing_diff": {"old_count": 2, "new_count": 2}}]})
         self.assertEqual(policy, "skip")
+
+    def test_policy_dialog_is_centered_on_main_window(self):
+        """2026-12-02 用户反馈：Toplevel 缺省落在左上角，应按主窗口居中。"""
+
+        class _Root:
+            def winfo_width(self): return 1200
+            def winfo_height(self): return 800
+            def winfo_x(self): return 100
+            def winfo_y(self): return 50
+
+        class _Dialog:
+            def __init__(self):
+                self.positions = []
+            def update_idletasks(self): pass
+            def winfo_width(self): return 600
+            def winfo_height(self): return 400
+            def winfo_screenwidth(self): return 1920
+            def winfo_screenheight(self): return 1080
+            def geometry(self, value): self.positions.append(value)
+
+        app = type("App", (), {"root": _Root()})()
+        dialog = _Dialog()
+        WT_Launcher.LauncherApp._wizard_center_dialog(app, dialog)
+        self.assertEqual(dialog.positions, ["+400+250"])
+
+    def test_policy_dialog_falls_back_to_screen_center(self):
+        class _Root:
+            def winfo_width(self): return 1
+            def winfo_height(self): return 1
+            def winfo_x(self): return 0
+            def winfo_y(self): return 0
+
+        class _Dialog:
+            def __init__(self):
+                self.positions = []
+            def update_idletasks(self): pass
+            def winfo_width(self): return 600
+            def winfo_height(self): return 400
+            def winfo_screenwidth(self): return 1920
+            def winfo_screenheight(self): return 1080
+            def geometry(self, value): self.positions.append(value)
+
+        app = type("App", (), {"root": _Root()})()
+        dialog = _Dialog()
+        WT_Launcher.LauncherApp._wizard_center_dialog(app, dialog)
+        self.assertEqual(dialog.positions, ["+660+340"])
 
     def test_vault_policy_dialog_offers_skip_and_returns_choice(self):
         collisions = {"targets": [{

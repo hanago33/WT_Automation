@@ -7378,20 +7378,20 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         warnings.append("[预检-blocking] " + item["message"])
     for item in advisories:
         warnings.append("[预检-提示] " + item["message"])
-    if blocking:
-        # 同名配置冲突属于「选跳过/覆盖就能继续」的预检决断：把它标成 preflight 并
-        # 带一张 collisions 表，总控台才能像 vault/机型冲突那样先问处置再重跑。
-        # 其余阻断（缺元素、mapping 悬空 config-name、板块前置缺失）换策略也解决不了，
-        # 仍按 chain 失败直报。
-        config_targets = list(config_precheck.get("collisions") or [])
-        non_config_blocking = [item for item in blocking
-                               if item.get("section") != "config"]
-        config_items_blocked = [item for item in config_precheck.get("items") or []
-                                if item.get("blocking")]
-        config_choosable = bool(config_targets) and not non_config_blocking \
-            and all(item.get("existing_config_ids") for item in config_items_blocked) \
-            and all(item.get("skip_ok") or item.get("replace_ok")
-                    for item in config_items_blocked)
+    # 同名配置冲突属于「选跳过/覆盖就能继续」的预检决断：把它标成 preflight 并
+    # 带一张 collisions 表，总控台才能像 vault/机型冲突那样先问处置再重跑。
+    # 其余阻断（缺元素、mapping 悬空 config-name、板块前置缺失）换策略也解决不了，
+    # 仍按 chain 失败直报。
+    config_targets = list(config_precheck.get("collisions") or [])
+    non_config_blocking = [item for item in blocking
+                           if item.get("section") != "config"]
+    config_items_blocked = [item for item in config_precheck.get("items") or []
+                            if item.get("blocking")]
+    config_choosable = bool(config_targets) and not non_config_blocking \
+        and all(item.get("existing_config_ids") for item in config_items_blocked) \
+        and all(item.get("skip_ok") or item.get("replace_ok")
+                for item in config_items_blocked)
+    if blocking and not config_choosable:
         return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                 "out_dir": str(out_dir_path), "run_id": run_id,
                 "status": "failed", "started_at": started_at,
@@ -7402,11 +7402,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 # errors 非空不再等于「Excel 输入有问题」：预检拦的是库内前置缺失，
                 # 退出码仍按 EXIT_CHAIN（常量注释：预检或某一步失败）。failure_stage 只
                 # 供 main() 区分这两种失败，不是新的错误载体。
-                "failure_stage": "preflight" if config_choosable else "chain",
+                "failure_stage": "chain",
                 "config_collisions": {"targets": config_targets},
                 "prechecks": {"config": config_precheck, "mapping": mapping_precheck},
                 "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
                 "tile_plan": tile_plan}
+    # 配置冲突若只差「沿用还是覆盖」的决断，不能在这里早退：下面的 vault/对象/机型/
+    # 计算现状预检必须照跑，处置对话框才能一次列全站点、地形、粗糙度、CFD 等检查项
+    # （2026-12-02 内网：只看到「同名配置 2 个」，其余检查项全缺）。
 
     # 运行前预检（用户第 2 条）：在写任何库行/文件之前，把「vault 已存在同名文件」
     # 与「库内同名」一次报清。处置策略由调用方（总控台对话框）决定后带 policy 重跑。
@@ -7504,7 +7507,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         preflight_blocking = (list(vault_blocking) + list(object_blocking)
                               + list(turbine_blocking))
         reuse_owner_id = ""
-        if not preflight_blocking and vault_on_existing != "fail":
+        if not blocking and not preflight_blocking and vault_on_existing != "fail":
             # 只有「沿用对象需要接管归属」时才解析当前账号 Id：既有对象本来就归当前登录
             # 所有时无需 UPDATE，也不该因为账号解析失败把一条本来可跑的重跑停掉。
             needs_owner = any(
@@ -7527,7 +7530,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     preflight_blocking.append(
                         "无法确定沿用对象的 OwnerId：{}（可用 --owner-login 指定当前操作员"
                         "登录名后重跑）".format(owner_err or "unknown"))
-        if not preflight_blocking:
+        if not blocking and not preflight_blocking:
             reuse_blockers: list[str] = []
             reuse_steps = _build_reuse_steps(
                 tables, db, vault_on_existing, reuse_owner_id, owner_login_value,
@@ -7536,18 +7539,21 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             preflight_blocking.extend(reuse_blockers)
             preflight_blocking.extend(_object_reuse_gaps(
                 tables, object_preflight_report, vault_on_existing, reuse_steps))
-        if preflight_blocking:
+        if blocking or preflight_blocking:
             # 全面预检的结论里也带同一份 config/mapping/export 预检（同源对象）。
             vault_preflight_report["prechecks"] = prechecks
+            combined_blocking = list(blocking_errors) + list(preflight_blocking)
             stopped_msg = ("运行前预检发现 {} 个需要先决断的问题（未写任何库行/文件）"
                            "——见 vault_collisions / turbine_collisions / "
-                           "object_collisions 与 errors".format(len(preflight_blocking)))
+                           "object_collisions / config_collisions 与 errors".format(
+                               len(combined_blocking)))
             return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
                     "out_dir": str(out_dir_path), "run_id": run_id,
                     "status": "failed", "started_at": started_at,
                     "finished_at": _now_iso(), "in_flight": None,
-                    "errors": preflight_blocking, "warnings": warnings, "steps": [],
+                    "errors": combined_blocking, "warnings": warnings, "steps": [],
                     "stopped": stopped_msg, "failure_stage": "preflight",
+                    "config_collisions": {"targets": config_targets},
                     "prechecks": prechecks,
                     "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
                     "tile_plan": tile_plan,
@@ -7555,6 +7561,22 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                     "turbine_collisions": turbine_preflight_report,
                     "object_collisions": object_preflight_report,
                     "compute_status": compute_preflight_report}
+
+    if blocking:
+        # vault_preflight 关闭（CLI 缺省）时，同名配置仍要走处置对话框：没有
+        # vault/对象/计算现状可列，但配置冲突本身已经足够让总控台问跳过/覆盖。
+        return {"ok": False, "mode": mode, "db": db, "excel": str(excel_path),
+                "out_dir": str(out_dir_path), "run_id": run_id,
+                "status": "failed", "started_at": started_at,
+                "finished_at": _now_iso(), "in_flight": None,
+                "errors": blocking_errors, "warnings": warnings, "steps": [],
+                "stopped": ("运行前预检发现 {} 个需要先决断的问题（未写任何库行/文件）"
+                            "——见 config_collisions 与 errors".format(len(blocking))),
+                "failure_stage": "preflight",
+                "config_collisions": {"targets": config_targets},
+                "prechecks": {"config": config_precheck, "mapping": mapping_precheck},
+                "rollback_plan": [], "rollback_gaps": [], "file_journals": [],
+                "tile_plan": tile_plan}
 
     if vault_preflight_report is not None:
         # 「运行前全面预检」与 dry-run 报告必须同源：把同一份预检结论挂进 vault 预检
