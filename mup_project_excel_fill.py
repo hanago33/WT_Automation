@@ -2348,6 +2348,13 @@ def _shadow_template_defaults(sheet: str, row: dict) -> dict:
                 shadowed[key] = None
                 changed = True
     if sheet == "synthesis":
+        # 模板第 2 行的 use-turbulence 是样例值（False），不是本项目口径；合并进
+        # 每行会让参考塔的标量覆盖按塔显式 true（2026-12-02 内网：两塔只一座用了
+        # 湍流）。本入口从不设置标量（只写 element-use-turbulence），所以统一压空，
+        # 交给写者按「按塔 → 参考行兜底 → TI/TISD 自动」判定。
+        if "use-turbulence" not in row:
+            shadowed["use-turbulence"] = None
+            changed = True
         if row.get("seed"):
             # 种子行不得继承模板里可能残留的 clone-from（两通道互斥，seed 优先）。
             if "clone-from" not in row:

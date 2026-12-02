@@ -381,6 +381,26 @@ class TestSendSynthesisStep(unittest.TestCase):
         self.assertTrue(report["ok"], report.get("stopped"))
         self.assertFalse(_synthetic(report, "send-synthesis"))
 
+    def test_db_verify_uses_wait_kind_synthesis(self):
+        """发送侧 kind=wra，复核等待侧必须是 synthesis（2026-12-02 内网回归）。"""
+        verified = []
+
+        def _wait_runner(**kwargs):
+            verified.append(kwargs)
+            return {"ok": True, "status": "completed", "reason": "全部完成",
+                    "counts": {"done": 1, "total": 1}}
+
+        sent_calls = []
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "synthesis": [_synthesis_row()]},
+            send_synthesis=True, plans={"synthesis": WRA_PLAN},
+            send_runner=_send_ok(sent_calls, sent=[WRA_COMP]),
+            wait_runner=_wait_runner)
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(len(verified), 1, verified)
+        self.assertEqual(verified[0]["kind"], "synthesis")
+        self.assertEqual(verified[0]["synthesis_numbers"], [3])
+
     def test_skipped_receipt_records_name_and_actual_number(self):
         """Case 已有综合时写者从 max+1 编号；skip 回执也必须给出名称→实际号。"""
         calls = []

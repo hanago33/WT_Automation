@@ -332,37 +332,46 @@ class TestSeedMultiMastPlan(unittest.TestCase):
                        and CLIM_M1 in c]
         self.assertEqual(m1_ti_calls, [])
 
-    def test_scalar_false_beats_reference_map_true(self):
-        """交叉优先级：scalar=False 胜出参考塔 map=true，写 0 且硬门不拦（无 TI）。"""
-        db = TwoMastSeedDb(ti={"M1": False, "M2": False})
+    def test_reference_map_true_beats_scalar_false_with_ti(self):
+        """按塔 true 压过参考行标量 false（2026-12-02 内网回归）。
+
+        生成工作簿第 2 行残留 scalar=False，参考塔按塔列写了 true；旧顺序让
+        标量胜出，参考塔静默变 0。按塔值更具体，优先级：按塔 → 参考行兜底 → 自动。
+        """
+        db = TwoMastSeedDb(ti={"M1": True, "M2": True})
         spec = two_mast_spec(use_turbulence=False,
                              element_use_turbulence=["M1=true"])
         result, _ = build_two_mast(spec, db=db)
         self.assertTrue(result.ok, result.message)
         cc = _cc_by_element(result.data["plan_obj"].sql)
-        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "1")
 
-    def test_scalar_true_beats_reference_map_false_without_ti_degrades(self):
-        """交叉优先级：scalar=True 胜出参考塔 map=false，无 TI 时降级 0 + 提示。"""
-        db = TwoMastSeedDb(ti={"M1": False, "M2": False})
+    def test_reference_map_false_beats_scalar_true_without_ti(self):
+        """按塔 false 压过参考行标量 true：不偷开湍流，也不触发降级提示。"""
+        db = TwoMastSeedDb(ti={"M1": True, "M2": False})
         spec = two_mast_spec(use_turbulence=True,
                              element_use_turbulence=["M1=false"])
-        result, _ = build_two_mast(spec, db=db)
+        result, fake = build_two_mast(spec, db=db)
         self.assertTrue(result.ok, result.message)
         cc = _cc_by_element(result.data["plan_obj"].sql)
         self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
         msg = " ".join(w["message"] for w in result.data["warnings"])
-        self.assertIn("--use-turbulence 0", msg)   # scalar 通道的关闭选项
+        self.assertNotIn("已自动按 UseTurbulence=0", msg)
+        # 显式 false 短路：参考塔气象不查 TI 表
+        m1_ti_calls = [c for c in fake.calls
+                       if "FROM dbo.ClimatologyHeights h" in c
+                       and CLIM_M1 in c]
+        self.assertEqual(m1_ti_calls, [])
 
-    def test_scalar_true_beats_reference_map_false_with_ti(self):
-        """同条件 TI 存在 -> scalar 胜出写 1。"""
-        db = TwoMastSeedDb(ti={"M1": True, "M2": False})
+    def test_reference_map_false_beats_scalar_true_with_ti(self):
+        """同条件 TI 存在 -> 仍按塔 false 写 0。"""
+        db = TwoMastSeedDb(ti={"M1": True, "M2": True})
         spec = two_mast_spec(use_turbulence=True,
                              element_use_turbulence=["M1=false"])
         result, _ = build_two_mast(spec, db=db)
         self.assertTrue(result.ok, result.message)
         cc = _cc_by_element(result.data["plan_obj"].sql)
-        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "1")
+        self.assertEqual(cc["EL-M1"]["UseTurbulence"], "0")
 
     def test_multi_height_without_element_height_fails_closed(self):
         db = TwoMastSeedDb(heights={"M1": ["80.0"], "M2": ["100.0", "125.0"]})

@@ -78,7 +78,8 @@ clone 路径与 seed 路径**同构**，19 张一致）：
     所以「temporal ≠ 参考塔」的多塔语义仍未验证（§2.2.1）。
   · 多塔 seed（P1-3 seed 侧，2026-11-12）：`--element-climatology` 指定每塔气象
     （参考塔可省略、沿用 --reference-climatology）、`--element-height` 指定高度
-    （气象恰 1 个高度才可省）、`--element-use-turbulence` 显式覆盖（未给时按该气象
+    （气象恰 1 个高度才可省）、`--element-use-turbulence` 按塔显式覆盖（对参考塔
+    同样生效，优先于只作参考行兜底的 --use-turbulence；未给时按该气象
     该高度是否导入 TI/TISD 判定 —— 这是**启发式默认**，真库有 16/193 条
     「=0 且有 TI/TISD」的反例，不复刻 GUI 语义）、`--temporal-element` 指定参与
     时序合成的塔（单塔缺省=参考塔，多塔必填）。配置多塔却没有
@@ -4168,18 +4169,21 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
             raise LookupError(
                 f"--element-height 必填：测风塔 {element['label']} 的气象 {clim_name} 有 "
                 f"{len(heights)} 个高度 {heights}（无法判断用哪个，fail-closed）")
-        # UseTurbulence 优先级：--use-turbulence（只对参考行，最高）→ 按塔显式覆盖 →
-        # TI/TISD 自动判定。单塔旧路径（没有任何按塔参数）保持「未勾即 0」且不查 TI 表。
+        # UseTurbulence 优先级：按塔显式覆盖（最具体，参考塔同样生效）→
+        # --use-turbulence（只对参考行，且该塔未出现在按塔映射时兜底）→
+        # TI/TISD 自动判定。单塔旧路径（没有任何按塔参数）保持「未勾即 0」且不查
+        # TI 表。2026-12-02 内网：生成器同时写了标量 false（模板残留）和参考塔
+        # 按塔 true，旧顺序让标量压掉按塔值，参考塔静默变 0——按塔值更具体，优先。
         # 显式 true 但库内没有 TI/TISD 时**只提示并降级为 0**（2026-12-01 用户口径）：
         # 没有实测湍流矩阵的项目很常见，不能让综合建项失败；显式 false 永远允许。
         # explicit_true 在每个胜出分支内赋值，与优先级链严格同源：两条显式通道
-        # （参考行 --use-turbulence 与按塔 map，对参考塔同样生效）都受门约束。
+        # （按塔 map 与参考行 --use-turbulence）都受门约束。
         explicit_true = False
-        if is_ref and spec.use_turbulence is not None:
-            use_turbulence = bool(spec.use_turbulence)
-            explicit_true = use_turbulence
-        elif element["element_id"] in use_turbulence_map:
+        if element["element_id"] in use_turbulence_map:
             use_turbulence = use_turbulence_map[element["element_id"]]
+            explicit_true = use_turbulence
+        elif is_ref and spec.use_turbulence is not None:
+            use_turbulence = bool(spec.use_turbulence)
             explicit_true = use_turbulence
         elif per_tower:
             use_turbulence = _has_turbulence(clim_id, height)
@@ -4188,10 +4192,10 @@ def _build_seed_plan(spec: SynthesisSpec, db: str, site_id: str, site_name: str,
         if explicit_true and not _has_turbulence(clim_id, height):
             # 用户 2026-12-01 口径：库内没有 TI/TISD 时只提示并自动取消勾选，
             # 不阻断综合计算（真实项目存在「有气象但没有实测湍流矩阵」的情况）。
-            if is_ref and spec.use_turbulence is not None:
-                off_hint = "--use-turbulence 0（参考行 scalar 优先于按塔值）"
-            else:
+            if element["element_id"] in use_turbulence_map:
                 off_hint = f"--element-use-turbulence {element['label']}=false"
+            else:
+                off_hint = "--use-turbulence 0（参考行兜底值）"
             warnings.append({"message":
                              f"测风塔 {element['label']} 要求 UseTurbulence=1，但气象 {clim_name} "
                              f"在高度 {height}m 没有导入湍流强度 TI/TISD（ClimatologyTurbulences / "

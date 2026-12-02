@@ -7798,10 +7798,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         # 宿主报告终态后，再用 DB 面独立复核一次（客户端写回 ExecutionStatus 的
         # 事实来源）：两边都通过才算本步成功。缺省走生产读通道
         # （_default_wait_runner）；测试/上层注入替身时用替身。
+        # 发送侧的作业类型是 cfd/wra（mup_send_host 的词汇），等待侧只认
+        # cfd/synthesis（mup_compute_wait 的词汇）——在跨域调用这一层映射一次，
+        # 不把 wra 喂进等待器（2026-12-02 内网：send-synthesis 复核报
+        # 「未知等待类型 'wra'」，发送其实已成功）。
         if ok_val:
+            wait_kind = "cfd" if kind_val == "cfd" else "synthesis"
             try:
                 frame = (wait_runner or _default_wait_runner)(
-                    db=db, kind=kind_val, case_token=case_val,
+                    db=db, kind=wait_kind, case_token=case_val,
                     cfd_ids=(list(subjects_val) if kind_val == "cfd" else None),
                     synthesis_numbers=(
                         list(numbers_val if numbers_val is not None

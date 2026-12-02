@@ -2032,6 +2032,37 @@ class TestBuildWorkbookNoFiles(unittest.TestCase):
         self.assertFalse(target.exists())
 
 
+class TestSynthesisTemplateShadows(unittest.TestCase):
+    """2026-12-02 内网：模板第 2 行残留 use-turbulence=False 会灌进每一行。"""
+
+    def test_template_use_turbulence_residue_is_cleared(self):
+        """生成器从不写标量 use-turbulence：落盘后每行必须是空，交给写者判定。"""
+        import openpyxl
+        out_dir = Path(tempfile.mkdtemp(prefix="synth_shadow_"))
+        self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
+        target = out_dir / "out.xlsx"
+        rows = {"synthesis": [{"site": "DEMO", "name": "综合1", "seed": True,
+                               "element-use-turbulence": "M1=true;M2=true"}]}
+        fill._write_workbook(fill.DEFAULT_TEMPLATE, target, rows, [])
+        book = openpyxl.load_workbook(target, read_only=True)
+        self.addCleanup(book.close)
+        ws = book["synthesis"]
+        header = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
+        values = list(next(ws.iter_rows(min_row=2, max_row=2, values_only=True)))
+        row = dict(zip(header, values))
+        self.assertIsNone(row.get("use-turbulence"), row)
+        self.assertEqual(row.get("element-use-turbulence"), "M1=true;M2=true")
+
+    def test_explicit_scalar_survives_shadowing(self):
+        """行里显式给的标量优先（含 None），压空只补缺键。"""
+        row = fill._shadow_template_defaults(
+            "synthesis", {"name": "综合1", "use-turbulence": True})
+        self.assertIs(row.get("use-turbulence"), True)
+        cleared = fill._shadow_template_defaults("synthesis", {"name": "综合1"})
+        self.assertIn("use-turbulence", cleared)
+        self.assertIsNone(cleared["use-turbulence"])
+
+
 @unittest.skipUnless(os.path.isdir(EXAMPLE_PATH),
                      "示例项目文件夹不存在（可用 WT_EXCEL_CHAIN_EXAMPLE 覆盖）")
 class TestExampleProjectWorkbook(unittest.TestCase):
