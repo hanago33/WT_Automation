@@ -8002,6 +8002,16 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                         text_val.rstrip("。").rstrip())
                     if warn_val not in warnings:
                         warnings.append(warn_val)
+                # 几何余量 / Surf 元数据 / PostCFD 终态：只读证据面，只进 warning，
+                # 不改变 blocking 与派发名单。
+                for warning in ready.get("warnings") or []:
+                    text_val = str(warning.get("message") or "").strip()
+                    if not text_val:
+                        continue
+                    step_val.setdefault("warnings", []).append(text_val)
+                    warn_val = "[发送] {}".format(text_val)
+                    if warn_val not in warnings:
+                        warnings.append(warn_val)
             except Exception:  # noqa: BLE001 —— 预检只是证据面，不拦前台批量
                 pass
         ok_val = False
@@ -8154,6 +8164,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         if readiness.get("syntheses"):
             # 报告面证据：绘图元素、首 CFD、Surf 元素 Id、Dirmap 件数、notes。
             step_val.setdefault("probes", {})["mapping_readiness"] = readiness
+        # 几何余量 / Surf 元数据 / PostCFD 终态：只进 warning，不改变 blocked/skipped/ok。
+        for warning in readiness.get("warnings") or []:
+            text_val = str(warning.get("message") or "").strip()
+            if not text_val:
+                continue
+            step_val.setdefault("warnings", []).append(text_val)
+            warn_val = "[发送] {}".format(text_val)
+            if warn_val not in warnings:
+                warnings.append(warn_val)
         for sid in mapping_ids:
             info = meta.get(sid) or {}
             label = str(info.get("name") or sid)

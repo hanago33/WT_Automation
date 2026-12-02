@@ -24,9 +24,21 @@ IL 逐条读过）：
 本模块因此只做一件事：派发前把「首 CFD 的 Surf 元素 Id ↔ 综合引用的绘图元素 Id」
 对齐检查出来，给调用方一个可执行的理由（不写库、不改对象、不猜）。
 
+2026-12-03 追加**只读证据面**（都不改变上面的 B4 blocking 判据）：
+  · 几何余量：复用 `mup_mapping_import._load_existing_quad` 与 `MappingSpec`，
+    输出 `max_corner_m / radius_m / margin_m / step_m / margin_steps / corners`。
+    四角 <= `Sites.Radius` 与写者/高程的 `IsInsideCircle` 同口径、无容差；
+    `0 <= margin < step` 只 warning，`margin < 0` 仍由写者/高程硬拒。
+  · Surf 元数据：`Files.Path` / `Files.RemoteStatus`；列缺失/读失败降级为仅文件名
+    + warning。
+  · PostCFD 终态：首 CFD 的 `PostCFDOutputs.ExecutionStatus/ErrorCode/Date`；
+    缺失/未完成只 warning（DB 行存在 ≠ 计算节点 `LocalFile` 存在）。
+所有 warning 只进 `result["warnings"]` 与每综合 facts 的 `warnings`，不参与 `ok`。
+
 对外只暴露 `mapping_preflight(query_rows, db, synthesis_ids, names=None)`；
 `query_rows(db, sql) -> list[list[str]]` 由调用方注入（链内就是本链的只读通道），
-读失败抛异常由调用方按 fail-closed 处理——本模块不吞异常。
+读失败抛异常由调用方按 fail-closed 处理——本模块不吞异常（Surf Path/RemoteStatus
+与 PostCFD 的**证据面**读取除外，它们降级为 warning）。
 """
 from __future__ import annotations
 
@@ -72,7 +84,17 @@ _FIRST_CFD_SQL = (
     "ORDER BY c.Direction ASC, c.Stability ASC;"
 ).format(a="{a}")
 
+# 结果文件元数据：Path/RemoteStatus 是 MTDFileObject 的字段（不是本地绝对路径）。
+# 内网/旧库可能没有这两列或读取失败；此时退回 BASIC 查询并只记 warning，不改 B4 判据。
 _SURF_FILES_SQL = (
+    "SELECT f.DisplayName, ISNULL(f.Path, ''), ISNULL(f.RemoteStatus, '') "
+    "FROM dbo.CFDResultFiles crf "
+    "JOIN dbo.Files f ON f.Id = crf.FileId "
+    "WHERE crf.CFDId = {c} AND f.Discriminator = '{d}' "
+    "ORDER BY f.DisplayName;"
+).format(c="{c}", d=DISC_SURF)
+
+_SURF_FILES_SQL_BASIC = (
     "SELECT f.DisplayName FROM dbo.CFDResultFiles crf "
     "JOIN dbo.Files f ON f.Id = crf.FileId "
     "WHERE crf.CFDId = {c} AND f.Discriminator = '{d}' "
@@ -84,6 +106,15 @@ _DIRMAP_FILES_SQL = (
     "JOIN dbo.Files f ON f.Id = crf.FileId "
     "WHERE crf.CFDId = {c} AND f.Discriminator = '{d}';"
 ).format(c="{c}", d=DISC_DIRMAP)
+
+# 首 CFD 的 PostCFD 终态（只读证据；缺失/未知只 warning，不改变 blocking）。
+_POST_CFD_SQL = (
+    "SELECT TOP 1 "
+    "ISNULL(CONVERT(nvarchar(4), o.ExecutionStatus), 'NULL'), "
+    "ISNULL(NULLIF(LTRIM(RTRIM(o.ErrorCode)), ''), '0'), "
+    "ISNULL(CONVERT(nvarchar(23), o.[Date], 126), '') "
+    "FROM dbo.PostCFDOutputs o WHERE o.CFD_Id = {c};"
+).format(c="{c}")
 
 
 def _lit(value: Any) -> str:
@@ -114,6 +145,112 @@ def surf_element_ids(names: Iterable[str]) -> list[str]:
     return out
 
 
+def _add_warning(facts: dict, message: str) -> None:
+    """warning 去重；warning 不参与 ``ok`` 判定。"""
+    text = str(message or "").strip()
+    if text and text not in facts["warnings"]:
+        facts["warnings"].append(text)
+
+
+def _geometry_evidence(query_rows: Callable[[str, str], list], db: str,
+                       element_id: str, site_id: str) -> Optional[dict]:
+    """按写者的同一套 Quad_* 回读与 ``MappingSpec`` 角点判据生成只读证据。
+
+    复用 ``mup_mapping_import._load_existing_quad``（不是第二套 _same_quad）与
+    ``MappingSpec.max_corner_distance``；四角 <= Radius 与写者/高程判据一致。
+    返回 ``None`` 表示元素行/站点行/列不足；异常由调用方降级为 warning。
+    """
+    if not element_id or not site_id:
+        return None
+    import mup_mapping_import as mapping_io
+
+    row, _res = mapping_io._load_existing_quad(
+        db, element_id, query_rows=query_rows)
+    if row is None:
+        return None
+    try:
+        origin_x = float(row[3])
+        origin_y = float(row[4])
+        origin_z = float(row[5])
+        nb_x = float(row[9])
+        step_x = float(row[10])
+        nb_y = float(row[14])
+        step_y = float(row[15])
+    except (IndexError, TypeError, ValueError):
+        return None
+
+    # 写者用单一 StepLength 建 Quad；两条边步长不一致/非正或步数为 0 时，
+    # MappingSpec 无法无损表达，按“几何未核实”降级，不猜。
+    if (step_x <= 0 or step_y <= 0 or abs(step_x - step_y) > 1e-6
+            or nb_x <= 0 or nb_y <= 0):
+        return None
+    step = step_x
+    spec = mapping_io.MappingSpec(
+        site=str(site_id),
+        nw_x=origin_x,
+        nw_y=origin_y + nb_y * step_y,
+        se_x=origin_x + nb_x * step_x,
+        se_y=origin_y,
+        height=origin_z,
+        step=step)
+    site_row, _ = mapping_io._resolve_site(
+        db, str(site_id), query_rows=query_rows)
+    if not site_row:
+        return None
+    far = spec.max_corner_distance(site_row["center_x"], site_row["center_y"])
+    radius = float(site_row["radius"])
+    margin = radius - far
+    return {
+        "max_corner_m": round(far, 3),
+        "radius_m": round(radius, 3),
+        "margin_m": round(margin, 3),
+        "step_m": round(step, 3),
+        "margin_steps": (round(margin / step, 6) if step > 0 else None),
+        "corners": [[round(x, 3), round(y, 3)] for x, y in spec.corners()],
+    }
+
+
+def _surf_files_detail(query_rows: Callable[[str, str], list], db: str,
+                       cfd_id: str, facts: dict) -> list[dict]:
+    """Surf 文件元数据；Path/RemoteStatus 列不可用时降级为仅文件名 + warning。"""
+    try:
+        rows = query_rows(db, _SURF_FILES_SQL.format(c=_lit(cfd_id))) or []
+    except Exception as exc:  # noqa: BLE001 —— 列缺失/读失败只降级，不阻断
+        _add_warning(
+            facts,
+            "Surf 元数据读取降级：Files.Path/RemoteStatus 列不可用或读取失败（{}）；"
+            "已退回仅文件名，不影响 B4 的 Surf 元素 Id 判据。".format(exc))
+        rows = query_rows(db, _SURF_FILES_SQL_BASIC.format(c=_lit(cfd_id))) or []
+        return [{"display_name": _cell(r, 0), "path": "",
+                 "remote_status": "", "degraded": True} for r in rows]
+
+    detail = [{"display_name": _cell(r, 0), "path": _cell(r, 1),
+               "remote_status": _cell(r, 2)} for r in rows]
+    if detail and all(not d["path"] and not d["remote_status"] for d in detail):
+        facts["notes"].append(
+            "Surf 元数据 Path/RemoteStatus 均为空：只能证明 DB 登记，"
+            "不能证明计算节点 LocalFile 存在。")
+    return detail
+
+
+def _post_cfd_facts(query_rows: Callable[[str, str], list], db: str,
+                    cfd_id: str) -> dict:
+    """首 CFD 的 PostCFD 终态；表/列缺失或读失败返回 checked=False（由调用方警告）。"""
+    try:
+        rows = query_rows(db, _POST_CFD_SQL.format(c=_lit(cfd_id))) or []
+    except Exception as exc:  # noqa: BLE001 —— 只读证据，失败不阻断
+        return {"checked": False,
+                "error": "{}: {}".format(type(exc).__name__, exc)}
+    if not rows:
+        return {"checked": True, "row": False, "execution_status": None,
+                "error_code": None, "date": ""}
+    row = rows[0]
+    return {"checked": True, "row": True,
+            "execution_status": _cell(row, 0) or None,
+            "error_code": _cell(row, 1) or None,
+            "date": _cell(row, 2)}
+
+
 def _inspect(query_rows: Callable[[str, str], list], db: str, synthesis_id: str,
              mapping_rows: list, label: str) -> dict:
     facts: dict = {
@@ -121,10 +258,13 @@ def _inspect(query_rows: Callable[[str, str], list], db: str, synthesis_id: str,
         "mapping_elements": [],
         "first_cfd": None,
         "surf_files": [],
+        "surf_files_detail": [],
         "surf_element_ids": [],
         "dirmap_files": 0,
+        "post_cfd": None,
         "problems": [],
         "notes": [],
+        "warnings": [],
     }
     problems: list[str] = facts["problems"]
 
@@ -157,6 +297,54 @@ def _inspect(query_rows: Callable[[str, str], list], db: str, synthesis_id: str,
                     label, label_text, item["element_id"],
                     item["element_discriminator"], DISC_SITE_MAPPING))
 
+    # 几何余量证据（只提示，不阻断）：与写者/高程同一套 Quad_* + MappingSpec
+    # 四角判据。margin<0 仍由写者 sanity / 高程硬拒，本预检不新增第二道拦截。
+    for item in facts["mapping_elements"]:
+        element_id = item["element_id"]
+        if not element_id:
+            continue
+        label_text = item["label"] or element_id
+        try:
+            geometry = _geometry_evidence(
+                query_rows, db, element_id, item["element_parent_id"])
+        except Exception as exc:  # noqa: BLE001 —— 证据面失败只 warning
+            _add_warning(
+                facts,
+                "绘图元素 {}({}) 几何余量未核实（{}）；不影响 B4 的 "
+                "Surf/Dirmap 判据。".format(
+                    label_text, element_id,
+                    "{}: {}".format(type(exc).__name__, exc)))
+            continue
+        if geometry is None:
+            _add_warning(
+                facts,
+                "绘图元素 {}({}) 几何余量未核实（Elements 行或 Sites.Radius "
+                "缺失/列不足）；不影响 B4 的 Surf/Dirmap 判据。".format(
+                    label_text, element_id))
+            continue
+        item["geometry"] = geometry
+        margin = float(geometry["margin_m"])
+        step = float(geometry["step_m"])
+        steps = geometry["margin_steps"]
+        if margin < 0:
+            _add_warning(
+                facts,
+                "绘图元素 {}({}) 四角已超出 Sites.Radius：最大角点 {:.1f} m > "
+                "R {:.1f} m（margin {:.1f} m）。写者/高程的 IsInsideCircle 会硬拒；"
+                "本预检只报证据，不新增拦截、不改变 skipped/ok 结论。".format(
+                    label_text, element_id, geometry["max_corner_m"],
+                    geometry["radius_m"], margin))
+        elif margin < step:
+            _add_warning(
+                facts,
+                "绘图元素 {}({}) 几何余量仅 {:.1f} m（{:.2f} 步）：四角到站点中心"
+                "最大 {:.1f} m，Sites.Radius={:.1f} m，步长 {:.1f} m。引擎只在"
+                "元素创建/高程阶段按四角判 IsInsideCircle（<= Radius，无容差）；"
+                "未发现“单元完整落入圆内/至少 N 单元”的约束，边界步长不会改变"
+                "半径判定。此提示不代表引擎会因此失败。".format(
+                    label_text, element_id, margin, float(steps),
+                    geometry["max_corner_m"], geometry["radius_m"], step))
+
     cfd_rows = query_rows(db, _FIRST_CFD_SQL.format(a=_lit(synthesis_id))) or []
     if not cfd_rows:
         problems.append(
@@ -170,9 +358,9 @@ def _inspect(query_rows: Callable[[str, str], list], db: str, synthesis_id: str,
                           "stability": _cell(first, 2),
                           "computation_object_id": _cell(first, 3)}
 
-    surf_names = [r[0] for r in (query_rows(
-        db, _SURF_FILES_SQL.format(c=_lit(cfd_id))) or []) if r]
-    facts["surf_files"] = [str(n or "") for n in surf_names]
+    facts["surf_files_detail"] = _surf_files_detail(
+        query_rows, db, cfd_id, facts)
+    facts["surf_files"] = [d["display_name"] for d in facts["surf_files_detail"]]
     ids = surf_element_ids(facts["surf_files"])
     facts["surf_element_ids"] = ids
 
@@ -181,6 +369,47 @@ def _inspect(query_rows: Callable[[str, str], list], db: str, synthesis_id: str,
         facts["dirmap_files"] = int((dirmap_rows[0] or ["0"])[0] or 0)
     except (IndexError, TypeError, ValueError):
         facts["dirmap_files"] = 0
+
+    facts["post_cfd"] = _post_cfd_facts(query_rows, db, cfd_id)
+    post = facts["post_cfd"]
+    if post.get("checked") is False:
+        _add_warning(
+            facts,
+            "综合「{}」含绘图元素，但首 CFD 的 PostCFD 终态未核实（{}）。"
+            "DB 行存在 ≠ 计算节点 LocalFile 存在；引擎的 surf not available "
+            "locally 条件是本地文件存在 + 文件名含绘图元素 Id。请确认 PostCFD "
+            "已完成且 Surf 已落到计算节点。".format(label, post.get("error")))
+    elif not post.get("row"):
+        _add_warning(
+            facts,
+            "综合「{}」含绘图元素，但首 CFD 没有 dbo.PostCFDOutputs 行："
+            "PostCFD 终态未知。DB 行存在 ≠ 计算节点 LocalFile 存在；引擎的 "
+            "surf not available locally 条件是本地文件存在 + 文件名含绘图元素 "
+            "Id。请确认 PostCFD 已完成且 Surf 已落到计算节点。".format(label))
+    else:
+        status = str(post.get("execution_status") or "")
+        error_code = str(post.get("error_code") or "")
+        if status != "2":
+            _add_warning(
+                facts,
+                "综合「{}」含绘图元素，但首 CFD 的 PostCFD 未完成"
+                "（ExecutionStatus={}，ErrorCode={}）。DB 行存在 ≠ 计算节点 "
+                "LocalFile 存在；引擎的 surf not available locally 条件是本地"
+                "文件存在 + 文件名含绘图元素 Id。请确认 PostCFD 已完成且 Surf "
+                "已落到计算节点。".format(label, status or "NULL",
+                                          error_code or "NULL"))
+        elif error_code not in ("", "0"):
+            _add_warning(
+                facts,
+                "综合「{}」含绘图元素，但首 CFD 的 PostCFD 已终止/带错误码"
+                "（ExecutionStatus=2，ErrorCode={}）。DB 行存在 ≠ 计算节点 "
+                "LocalFile 存在；引擎的 surf not available locally 条件是本地"
+                "文件存在 + 文件名含绘图元素 Id。请先确认 PostCFD 结果可用。".format(
+                    label, error_code))
+        else:
+            facts["notes"].append(
+                "首 CFD 的 PostCFD 终态=2 且 ErrorCode 空；仍不能证明计算节点 "
+                "LocalFile 存在（引擎按本地文件 + 文件名含绘图元素 Id 取 Surf）。")
 
     for item in facts["mapping_elements"]:
         element_id = item["element_id"]
@@ -228,15 +457,19 @@ def mapping_preflight(query_rows: Callable[[str, str], list], db: str,
          "checked": int,      # 含绘图元素的综合数
          "not_mapping": int,  # 没有绘图元素、无需检查的综合数
          "problems": [{"synthesis": sid, "message": "..."}],
+         "warnings": [{"synthesis": sid, "message": "..."}],
          "syntheses": {sid: {name, mapping_elements, first_cfd, surf_files,
-                             surf_element_ids, dirmap_files, problems, notes}}}
+                             surf_files_detail, surf_element_ids, dirmap_files,
+                             post_cfd, problems, notes, warnings}}}
 
-    `ok=False` 表示「派发后引擎必崩」。**消息只陈述事实**（哪个元素、哪件 Surf、
-    怎么修），是否派发由调用方决定：后台 Mapping 通道据此不派发，前台批量只告警。
+    `ok=False` 只表示「派发后引擎必崩」（B4 的 Surf/Dirmap 判据）；几何余量、
+    Surf 元数据缺失、PostCFD 终态未知等只进 ``warnings``，不改变 ``ok``。
+    **消息只陈述事实**（哪个元素、哪件 Surf、怎么修），是否派发由调用方决定：
+    后台 Mapping 通道据此不派发，前台批量只告警。
     """
     names = names or {}
     result: dict = {"ok": True, "checked": 0, "not_mapping": 0,
-                    "problems": [], "syntheses": {}}
+                    "problems": [], "warnings": [], "syntheses": {}}
     seen: set[str] = set()
     for raw_sid in synthesis_ids or ():
         synthesis_id = str(raw_sid or "").strip()
@@ -256,4 +489,7 @@ def mapping_preflight(query_rows: Callable[[str, str], list], db: str,
             result["problems"].append(
                 {"synthesis": synthesis_id, "message": message})
             result["ok"] = False
+        for message in facts["warnings"]:
+            result["warnings"].append(
+                {"synthesis": synthesis_id, "message": message})
     return result

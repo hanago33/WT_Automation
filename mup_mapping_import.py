@@ -406,10 +406,14 @@ _EXISTING_QUAD_COLUMNS = (
     " Quad_Edge2_X, Quad_Edge2_Y, Quad_Edge2_Z, Quad_Edge2_NbStep, Quad_Edge2_StepLength")
 
 
-def _load_existing_quad(db: str, element_id: str) -> tuple:
-    """按 Id 读回同名绘图的实际几何（Label 判等在查重查询里已用 _sql_text 完成）。"""
+def _load_existing_quad(db: str, element_id: str,
+                        query_rows: Optional[Callable] = None) -> tuple:
+    """按 Id 读回同名绘图的实际几何（Label 判等在查重查询里已用 _sql_text 完成）。
+
+    ``query_rows`` 是编排层只读预检的注入通道；缺省仍是 sqlcmd 通道。
+    """
     lit = mw._sql_literal
-    rows = mw._query_rows(
+    rows = (query_rows or mw._query_rows)(
         db,
         "SELECT " + _EXISTING_QUAD_COLUMNS
         + ", (SELECT COUNT(*) FROM dbo.Configuration_Element WHERE ElementId="

@@ -7,6 +7,7 @@
 Enumerable.Count，抛「值不能为 null，参数名: source」。
 """
 import os
+import re
 import sys
 import unittest
 
@@ -26,6 +27,7 @@ def _engine_surf(name_element, case=CASE, code="0222"):
 
 
 def _reader(*, mapping_rows=None, cfd_rows=None, surf_names=None, dirmap=0,
+            quad_row=None, site_row=None, post_cfd_row=None, surf_meta=None,
             raise_on=None):
     calls = []
 
@@ -33,11 +35,21 @@ def _reader(*, mapping_rows=None, cfd_rows=None, surf_names=None, dirmap=0,
         calls.append((db, sql))
         if raise_on and raise_on in sql:
             raise RuntimeError("network unreachable")
+        if "Quad_HZCoordType" in sql:
+            return [quad_row] if quad_row is not None else []
+        if "FROM dbo.Sites" in sql:
+            return [site_row] if site_row is not None else []
         if "FROM dbo.WRAAnalysisElements e" in sql:
             return mapping_rows if mapping_rows is not None else []
         if "FROM dbo.WRAAnalysis_CFDs r" in sql:
             return cfd_rows if cfd_rows is not None else []
+        if "PostCFDOutputs" in sql:
+            return [post_cfd_row] if post_cfd_row is not None else []
         if mr.DISC_SURF in sql:
+            if "f.Path" in sql:
+                if surf_meta is not None:
+                    return surf_meta
+                return [[name, "", ""] for name in (surf_names or [])]
             return [[name] for name in (surf_names or [])]
         if mr.DISC_DIRMAP in sql:
             return [[str(dirmap)]]
@@ -52,6 +64,22 @@ def _mapping_row(element=ELEMENT, disc=mr.DISC_SITE_MAPPING, label="Mapping(1)")
 
 def _cfd_row():
     return [CFD, "22", "2", CO]
+
+
+def _quad_row(element=ELEMENT, origin_x=0.0, origin_y=0.0, origin_z=100.0,
+              nb_x=104, step_x=100.0, nb_y=104, step_y=100.0):
+    """与 mup_mapping_import._EXISTING_QUAD_COLUMNS 同形（16 列 + 配置连接数）。"""
+    return [element, "1", "1", origin_x, origin_y, origin_z,
+            1.0, 0.0, 0.0, nb_x, step_x, 0.0, 1.0, 0.0, nb_y, step_y, 0]
+
+
+def _site_row(site="site-1", cx=0.0, cy=0.0, radius=100000.0):
+    """与 mup_mapping_import._resolve_site 的 SELECT 同形（6 列）。"""
+    return [site, "SITE", cx, cy, radius, 0]
+
+
+def _post_cfd_row(status="2", error="0", date=""):
+    return [status, error, date]
 
 
 class SurfElementIdTest(unittest.TestCase):
@@ -173,7 +201,112 @@ class MappingPreflightTest(unittest.TestCase):
             head = sql.lstrip().upper()
             assert head.startswith("SELECT"), sql
             for word in ("INSERT", "UPDATE", "DELETE", "MERGE", "EXEC"):
-                assert word not in head, sql
+                assert not re.search(r"\b" + word + r"\b", head), sql
+
+
+class GeometryAndEvidenceTest(unittest.TestCase):
+    """R1/R2：几何余量、Surf 元数据、PostCFD 终态都只 warning，不改 B4 blocking。"""
+
+    def _golden(self, **overrides):
+        kwargs = dict(
+            mapping_rows=[_mapping_row()], cfd_rows=[_cfd_row()],
+            surf_names=[_engine_surf(ELEMENT)],
+            quad_row=_quad_row(), site_row=_site_row(),
+            post_cfd_row=_post_cfd_row())
+        kwargs.update(overrides)
+        return _reader(**kwargs)
+
+    def test_margin_fields_and_below_step_warning(self):
+        # 现场 2026-12-02 的 104×104 / 100 m 网格：四角距中心 7353.91 m，
+        # R 比它大 19 m；margin=19 m=0.19 步 → 只 warning，不阻断。
+        query, _ = self._golden(
+            quad_row=_quad_row(origin_x=40528000, origin_y=4966060,
+                               nb_x=104, step_x=100, nb_y=104, step_y=100),
+            site_row=_site_row(cx=40533200, cy=4971260,
+                               radius=7372.9105243400945))
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        assert result["ok"] is True, result["problems"]
+        facts = result["syntheses"][SYN]
+        geom = facts["mapping_elements"][0]["geometry"]
+        assert geom["max_corner_m"] == 7353.911
+        assert geom["radius_m"] == 7372.911
+        assert geom["margin_m"] == 19.0
+        assert geom["step_m"] == 100.0
+        assert geom["margin_steps"] == 0.19
+        assert len(geom["corners"]) == 4
+        joined = "\n".join(facts["warnings"])
+        assert "几何余量仅" in joined
+        assert "IsInsideCircle" in joined
+        assert "不代表引擎会因此失败" in joined
+        assert "建议缩小绘图" not in joined
+        assert result["warnings"], "warning 必须同时出现在顶层结果里"
+
+    def test_negative_margin_is_warning_not_second_gate(self):
+        query, _ = self._golden(
+            quad_row=_quad_row(nb_x=104, step_x=100, nb_y=104, step_y=100),
+            site_row=_site_row(cx=0, cy=0, radius=7000.0))
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        assert result["ok"] is True, "margin<0 仍由写者/高程硬拒，预检不得新增 blocking"
+        facts = result["syntheses"][SYN]
+        assert facts["problems"] == []
+        joined = "\n".join(facts["warnings"])
+        assert "四角已超出" in joined
+        assert "不改变 skipped/ok" in joined
+
+    def test_geometry_read_failure_only_warns(self):
+        query, _ = self._golden(raise_on="Quad_HZCoordType")
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        assert result["ok"] is True
+        facts = result["syntheses"][SYN]
+        assert facts["problems"] == []
+        assert "几何余量未核实" in "\n".join(facts["warnings"])
+
+    def test_surf_metadata_path_and_remote_status_are_exposed(self):
+        query, _ = self._golden(surf_meta=[
+            [_engine_surf(ELEMENT), "SYNTHESIS_FILES/x.surf", "1"]])
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        detail = result["syntheses"][SYN]["surf_files_detail"][0]
+        assert detail["path"] == "SYNTHESIS_FILES/x.surf"
+        assert detail["remote_status"] == "1"
+
+    def test_surf_metadata_missing_columns_degrades_to_warning(self):
+        query, _ = self._golden(raise_on="f.Path")
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        assert result["ok"] is True
+        facts = result["syntheses"][SYN]
+        assert facts["surf_files"] == [_engine_surf(ELEMENT)]
+        assert facts["surf_files_detail"][0]["degraded"] is True
+        assert "Path/RemoteStatus" in "\n".join(facts["warnings"])
+
+    def test_post_cfd_incomplete_warns_but_does_not_block(self):
+        query, _ = self._golden(post_cfd_row=_post_cfd_row(status="0"))
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        assert result["ok"] is True
+        facts = result["syntheses"][SYN]
+        joined = "\n".join(facts["warnings"])
+        assert "PostCFD 未完成" in joined
+        assert "LocalFile" in joined
+        assert "surf not available locally" in joined
+
+    def test_post_cfd_completed_does_not_add_postcfd_warning(self):
+        query, _ = self._golden(post_cfd_row=_post_cfd_row(status="2", error="0"))
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        warnings = "\n".join(result["syntheses"][SYN]["warnings"])
+        assert "PostCFD" not in warnings
+
+    def test_post_cfd_read_failure_warns(self):
+        query, _ = self._golden(raise_on="PostCFDOutputs")
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        assert result["ok"] is True
+        joined = "\n".join(result["syntheses"][SYN]["warnings"])
+        assert "PostCFD 终态未核实" in joined
+
+    def test_post_cfd_error_code_warns(self):
+        query, _ = self._golden(post_cfd_row=_post_cfd_row(status="2", error="HPC02"))
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        joined = "\n".join(result["syntheses"][SYN]["warnings"])
+        assert "已终止/带错误码" in joined
+        assert "HPC02" in joined
 
 
 if __name__ == "__main__":

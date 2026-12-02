@@ -521,20 +521,49 @@ def _status_query(synthesis_status="NO_ROW", error_flag="0"):
 MAP_ELEMENT = "2d459fd9-c918-418a-8e7f-52d9e7b4db8f"
 
 
+def _mapping_quad_row(element=MAP_ELEMENT, origin_x=0.0, origin_y=0.0,
+                      nb_x=104, step_x=100.0, nb_y=104, step_y=100.0):
+    """与 mup_mapping_import._EXISTING_QUAD_COLUMNS 同形（16 列 + 配置连接数）。"""
+    return [element, "1", "1", origin_x, origin_y, 100.0,
+            1.0, 0.0, 0.0, nb_x, step_x, 0.0, 1.0, 0.0, nb_y, step_y, 0]
+
+
+def _mapping_site_row(site="site-1", cx=0.0, cy=0.0, radius=100000.0):
+    return [site, "SITE", cx, cy, radius, 0]
+
+
 def _readiness_query(mapping_rows=None, cfd_rows=None, surf_names=None,
                      dirmap="0", synthesis_status="NO_ROW", error_flag="0",
+                     quad_row=None, site_row=None, post_cfd_row=None,
                      raise_on=None):
-    """读库替身：按 SQL 特征回答绘图数据面预检的四类问题 + WROutputs 状态。"""
+    """读库替身：按 SQL 特征回答绘图数据面预检 + WROutputs 状态。
+
+    几何/Surf 元数据/PostCFD 默认给「通过」形状，避免无关用例被 warning 干扰；
+    需要验证 warning 的用例显式传 margin<step 的 quad/site 或 PostCFD 未完成行。
+    """
+    quad_row = _mapping_quad_row() if quad_row is None else quad_row
+    site_row = _mapping_site_row() if site_row is None else site_row
+    post_cfd_row = ["2", "0", ""] if post_cfd_row is None else post_cfd_row
+
     def _query(_db, sql):
         if raise_on and raise_on in sql:
             raise RuntimeError("network unreachable")
         if "WROutputs" in sql and "ExecutionStatus" in sql:
             return [[synthesis_status, error_flag]]
+        if "Quad_HZCoordType" in sql:
+            return [quad_row]
+        if "FROM dbo.Sites" in sql:
+            return [site_row]
+        if "PostCFDOutputs" in sql:
+            return [post_cfd_row]
         if "FROM dbo.WRAAnalysisElements e" in sql:
             return mapping_rows if mapping_rows is not None else []
         if "FROM dbo.WRAAnalysis_CFDs r" in sql:
             return cfd_rows if cfd_rows is not None else []
         if "MTDFileCFDResultSurf" in sql:
+            if "f.Path" in sql:
+                return [[name, "SYNTHESIS_FILES/" + name, "1"]
+                        for name in (surf_names or [])]
             return [[name] for name in (surf_names or [])]
         if "MTDFileCFDResultDirmap" in sql:
             return [[dirmap]]
@@ -751,6 +780,48 @@ class TestSkipMappingWait(unittest.TestCase):
         facts = step["probes"]["mapping_readiness"]
         self.assertTrue(facts["ok"])
         self.assertEqual(facts["syntheses"][WRA_MAP]["surf_element_ids"], [MAP_ELEMENT])
+
+    def test_margin_and_postcfd_warnings_do_not_block_dispatch(self):
+        """R1/R2 证据面只进 warning：margin<step、PostCFD 未完成仍照常派发。"""
+        sent_calls = []
+        spawned = []
+        with mock.patch("mup_send_host.spawn_detached",
+                        side_effect=_spawn_recorder(spawned)):
+            report, _calls = _run(
+                {"site": [SAMPLE_SITE],
+                 "synthesis": [_synthesis_row(name="综合-m1"),
+                               _synthesis_row(name="综合-m4"),
+                               _synthesis_row(name="综合-mapping")]},
+                send_synthesis=True, skip_mapping_wait=True,
+                plans=_three_synthesis_plans(),
+                send_runner=_send_ok(sent_calls, sent=[WRA_M1, WRA_M4]),
+                query_rows=_readiness_query(
+                    mapping_rows=[_mapping_element_row()],
+                    cfd_rows=[_first_cfd_row()],
+                    surf_names=[_engine_surf()],
+                    quad_row=_mapping_quad_row(
+                        origin_x=40528000, origin_y=4966060,
+                        nb_x=104, step_x=100, nb_y=104, step_y=100),
+                    site_row=_mapping_site_row(
+                        cx=40533200, cy=4971260, radius=7372.9105243400945),
+                    post_cfd_row=["0", "0", ""]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(len(spawned), 1, "warning 不得改变派发名单")
+        step = _synthetic(report, "send-mapping")[0]
+        self.assertEqual(step["status"], "ok")
+        self.assertTrue(step["probes"]["mapping_readiness"]["ok"],
+                        "B4 blocking 判据保持原样")
+        geom = step["probes"]["mapping_readiness"]["syntheses"][WRA_MAP][
+            "mapping_elements"][0]["geometry"]
+        self.assertEqual(geom["margin_m"], 19.0)
+        self.assertEqual(geom["margin_steps"], 0.19)
+        step_warnings = "\n".join(step.get("warnings") or [])
+        self.assertIn("几何余量仅", step_warnings)
+        self.assertIn("PostCFD 未完成", step_warnings)
+        joined = "\n".join(report["warnings"])
+        self.assertIn("几何余量仅", joined)
+        self.assertIn("PostCFD 未完成", joined)
+        self.assertIn("LocalFile", joined)
 
     def test_preflight_read_failure_blocks_dispatch(self):
         """预检读库失败 → 不猜：本次不派发，理由进步终态与 warning。"""

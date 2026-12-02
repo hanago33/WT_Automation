@@ -1082,6 +1082,15 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
   reason 点名元素 Id、已登记 Surf 元素 Id 与两种修法（重算 CFD/后处理，或把绘图元素改回
   Surf 里已有的那个）；证据在 `steps[send-mapping].probes.mapping_readiness`。
   预检读库失败同样不派发（无法确认就不猜）。
+- 预检同时输出**只读证据**（全部只进 warning，不改变 `skipped/ok`）：每个绘图元素的
+  `geometry`（`max_corner_m / radius_m / margin_m / step_m / margin_steps / corners`）、
+  Surf 的 `Files.Path / RemoteStatus`、首 CFD 的 `PostCFDOutputs.ExecutionStatus /
+  ErrorCode / Date`。`0 <= margin < step` 时 warning 点名余量（例：19 m = 0.19 步），
+  并说明引擎只在元素创建/高程按四角判 `IsInsideCircle`，未发现“单元完整落入圆内/
+  至少 N 单元”的约束，**此提示不代表引擎会因此失败**；`margin < 0` 仍由写者/高程
+  硬拒，预检不新增第二道拦截。Surf 元数据列缺失/读失败、PostCFD 未完成或未知也只
+  warning：DB 行存在 ≠ 计算节点 `LocalFile` 存在，引擎的
+  `surf not available locally` 条件是本地文件存在 + 文件名含绘图元素 Id。
 - 派发前只读 `WROutputs.ExecutionStatus/ErrorCode`：`2` 且 `ErrorCode` 空=已有结果、
   `1`=正在计算、`2` 且 `ErrorCode` 非空=上次已终止，均不重发；读不到或状态不明
   **不猜、不派发**（只告警）；
