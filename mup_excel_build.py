@@ -1244,6 +1244,44 @@ def curtailment_switch_gaps(tables: dict[str, list[dict]],
     return errors, warnings
 
 
+def _large_park_switch_gaps(tables: dict[str, list[dict]]) -> tuple[list[str], list[str]]:
+    """大场开关与 large-park 写者步骤的静态对齐（W24，按既有裁决只 warning）。
+
+    旧裁决（`docs/04-调研与对标/综合发送前置条件台账_20261118.md` 与
+    《综合详细设置…20261126》P0）明确：UI/链前只提示，不因为「开了开关但没有
+    large-park 行」阻断保存；硬阻断归 `mup_largepark_import.build_plan` 的
+    PRECONDITION 与 apply 后的 `largepark_inputs_rows` 探针。这里不做第二次裁决。
+
+    `params` 里的 `SpeedReductionModelPark_KForced` 是 `PARAM_PINS` 固定为 NULL 的
+    Pin 列，写者拒绝 `--param` 覆盖；旧工作簿若仍带该 token，会在综合步 INPUT 失败。
+    这是可静态判定的输入错误，直接拦在链开始前，而不是写一半才炸。
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    park_rows = tables.get("large-park") or []
+    setters = {str(row.get("analysis") or "").strip() for row in park_rows
+               if str(row.get("analysis") or "").strip()}
+
+    for row in tables.get("synthesis") or []:
+        where = "synthesis 第 {} 行".format(row.get("_row", "?"))
+        if row.get("wake-large-park-computation") == 1:
+            name = str(row.get("name") or "").strip()
+            if name not in setters:
+                warnings.append(
+                    "{} wake-large-park-computation=1 但本工作簿没有 analysis={!r} 的 "
+                    "large-park 行；按 W24 既有裁决这是 warning 而非静态阻断——"
+                    "large-park 写者会在写库前检查多边形 Files 与推力曲线，"
+                    "apply 后 largepark_inputs_rows 探针复核；若场区已在库内，"
+                    "确认后可用 data-layer 写入".format(where, name))
+        for token in str(row.get("params") or "").split(";"):
+            if token.strip().split("=", 1)[0].strip() == "SpeedReductionModelPark_KForced":
+                errors.append(
+                    "{} params 含 SpeedReductionModelPark_KForced（写者 PARAM_PINS "
+                    "固定 NULL，禁止 --param 覆盖）；大风场不需要手工填 KForced，"
+                    "请从 params 列删除该 token".format(where))
+    return errors, warnings
+
+
 # --- 解析 --------------------------------------------------------------------
 
 def _norm_header(text: Any) -> str:
@@ -2217,6 +2255,9 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         tables, assume_existing_analysis=assume_curtailment_enabled)
     errors.extend(switch_errors)
     warnings.extend(switch_warnings)
+    park_errors, park_warnings = _large_park_switch_gaps(tables)
+    errors.extend(park_errors)
+    warnings.extend(park_warnings)
     site_names = [row.get("name") for row in tables.get("site", []) if row.get("name")]
     default_site = site_names[0] if len(site_names) == 1 else None
 
@@ -7834,6 +7875,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
                 "jobs": dict(compute_state.get("jobs") or {}),
                 "mappingSend": dict(compute_state.get("mapping_send") or {}),
+                "enabled": dict(compute_state.get("features") or {}),
             },
         }
         if finished:
@@ -7873,6 +7915,16 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         "wra_numbers": [],
         "wra_case": "",
         "jobs": {},
+        # 本次工作簿显式开启的功能（证据面）：只记「工作簿里填了什么」，不替
+        # 库内既有对象猜是否需要重发；发送 receipt 再按库面开关复核。
+        "features": {
+            "curtailment": sorted({str(row.get("analysis") or "").strip()
+                                   for row in (tables.get("curtailment") or [])
+                                   if str(row.get("analysis") or "").strip()}),
+            "largePark": sorted({str(row.get("analysis") or "").strip()
+                                 for row in (tables.get("large-park") or [])
+                                 if str(row.get("analysis") or "").strip()}),
+        },
         # 上一轮 manifest 已派发过作业（同库）：续跑本轮不重发时，回滚红线仍要生效。
         "prior_dispatch": (
             _prior_dispatch_from_manifest(manifest_path, db) if apply else {}),
@@ -9146,6 +9198,7 @@ extra_env=interface_extra_env,
                   "synthesisAnalysisIds": list(compute_state.get("wra_analysis") or []),
                   "jobs": dict(compute_state.get("jobs") or {}),
                   "mappingSend": dict(compute_state.get("mapping_send") or {}),
+                  "enabled": dict(compute_state.get("features") or {}),
               },
               "in_flight": None}
     if rollback_summary is not None:

@@ -1112,6 +1112,11 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 
 - 预检逐对象只读检查：对象属于本 Case / 有 `DataContainer` / `CFDOutputs` 恰 1 行；
   综合还要参数行、链接集合、限功率规则等（见 `tests/test_mup_send_host.py` 的失败族）。
+  2026-12-02 起综合预检还读 `Wake_LargeParkComputation` 并记进
+  `preflight.enabled`（`curtailment` / `largePark` 布尔）；开关=1 时逐场区要求
+  `LargeParkThrustCurve_Id` 非空且有 `MTDWRAAnalysisLargeParkFile` 多边形 `Files` 行，
+  任一对象不过就整批不发。receipt 的同一字段进 `manifest.compute.enabled`，
+  回执/job 可反查本次送的是哪种综合。
 - **TLS 闸门（真发前）**：HPC 地址是 https 且没有跳过证书校验时，先用本机信任库探一次
   证书；**证书不受信 ⇒ `reason=tls_untrusted`，一个对象都不提交，宿主根本不拉起**
   （链级自动回滚照旧执行）。内网 2026-11-27 实况就是自签证书没带
@@ -1510,6 +1515,13 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 写法 1 是新建综合/新建站点的正常路径；写法 2 用于只给既有综合补规则。规则是否
 真的生效由写后探针按 `analysis` 复核，不只看行数。
 
+**发送面（2026-12-02）**：`mup_send_host.wra_preflight` 在 `Global_ComputeCurtailment=1`
+时仍要求本综合有 `MTDCurtailmentConstraint` 规则行，否则整批不发。TI/TISD 缺失的
+W32 软降级是另一条判据，不能拿它豁免限功率缺规则。receipt/manifest 的
+`preflight.enabled.curtailment` 记录本次发送实读到的库内开关；Excel 侧
+`compute-curtailment` 留空 = 不传 `--compute-curtailment` = 写者默认/克隆继承，
+不是 `false`。
+
 ### 5.12 large-park
 
 | 列 | 类型 | 必填 | 说明 |
@@ -1524,6 +1536,15 @@ seed 综合行（Nomapping 首种子 + Mapping 种子），克隆行不写。
 
 **注意**：场区 GeoJSON 必须落在 MUP 用户工作区（`local_*`）可解析的位置；写进副本 vault 编辑器读不到。
 挂载大风场时写者会强制 `Wake_LargeParkComputation=1`（见 §7）。
+
+**开关与前置（2026-12-02）**：`synthesis.wake-large-park-computation=1` 而本工作簿
+没有对应 `analysis` 的 `large-park` 行时，链前预检给 **warning**（W24 的既有裁决：
+场区可能已在库内，硬阻断归写者 `mup_largepark_import.build_plan` 的 PRECONDITION
+和写后 `largepark_inputs_rows` 探针），不是把开关静默改成 0。
+`params` 列里写 `SpeedReductionModelPark_KForced=...` 则在链开始前硬拒：该列在
+写者 `PARAM_PINS` 固定为 NULL（由模型推导），留空 ≠ 显式 0。
+`z0` 留空不转发 `--large-park-z0`，写者默认 0.05；`thrust-curve` / `polygon-geojson`
+留空表示沿用库内既有场区的行，激活时二者缺一仍会被写者/发送预检拦下。
 
 **推力曲线必须是空气密度曲线**（`Discriminator='MUPWindTurbineTypeAirDensityCurve'`）。其他类型在 FK
 与计算侧能跑（`GetCurveValues` 不挑子类），但 MUP 的大风场编辑视图对它做 `isinst` 后要求非空
