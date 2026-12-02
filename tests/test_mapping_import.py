@@ -56,6 +56,10 @@ def rows_for(sql: str) -> list:
         return [[CONF_ID]]
     if "Point_HZ BETWEEN" in sql:
         return [["5"]]
+    if "Quad_Origin_X" in sql and "FROM dbo.Elements WHERE Parent_Id=" in sql:
+        # 站内全部绘图行（同图/重叠预检，_SITE_QUADS_SQL）：默认站内没有既有绘图。
+        # 需要既有图的用例自己覆盖这条查询。
+        return []
     if "Quad_Origin_X" in sql and "FROM dbo.Elements" in sql:
         # 同名绘图回读（--on-existing skip 用）：默认返回与 make_spec()/GOLDEN 完全一致的行
         # → 几何一致，整步 SKIPPED。形状：Id,State,hz,oX,oY,oZ,e1x,e1y,e1z,e1n,e1s,
@@ -868,6 +872,188 @@ class TestSqlTextMappingBatchB(unittest.TestCase):
             got = mp._verify("MUPLocalDb_zh_verify", plan)
         self.assertFalse(got.ok)
         self.assertFalse(got.data["checks"]["label"])
+
+
+def _label_token(label):
+    """站内绘图行末列的 Label 通道形状（NULL / UTF-16LE hex，与 _SITE_QUADS_SQL 一致）。"""
+    if label is None:
+        return "NULL"
+    return label.encode("utf-16-le").hex().upper()
+
+
+def _quad_row(element_id, label, **override):
+    """站内全部绘图行的回读形状：Id,State,Quad_* 16 列 + Label token（共 18 列）。"""
+    vals = dict(state="0", hz="1", ox=GOLDEN["nw_x"], oy=GOLDEN["se_y"],
+                oz=GOLDEN["height"], e1n="317", e1s="100.0",
+                e2n="296", e2s="100.0")
+    vals.update(override)
+    return [element_id, vals["state"], vals["hz"], str(vals["ox"]), str(vals["oy"]),
+            str(vals["oz"]), "1", "0", "0", vals["e1n"], vals["e1s"],
+            "0", "1", "0", vals["e2n"], vals["e2s"], _label_token(label)]
+
+
+def _existing_row(element_id):
+    """同名绘图回读形状：Id,State,Quad_* 16 列 + 配置连接行数（共 17 列，无 Label）。"""
+    return [element_id, "0", "1", str(GOLDEN["nw_x"]), str(GOLDEN["se_y"]),
+            str(GOLDEN["height"]), "1", "0", "0", "317", "100.0",
+            "0", "1", "0", "296", "100.0", "1"]
+
+
+def _same_location_db(same_rows, dup_rows=None, existing_rows=None):
+    """按 SQL 语义回答计划期查询；同图预检/同名回读分开路由。"""
+    def fake(db, sql):
+        if "FROM dbo.Sites" in sql:
+            return [[SITE_ID, "test", "43554124.0", "5145316.0", "22185.537", "725"]]
+        if "Quad_Origin_X" in sql and "FROM dbo.Elements WHERE Parent_Id=" in sql:
+            return same_rows
+        if "AND Label=" in sql:
+            return dup_rows or []
+        if "FROM dbo.Cases" in sql:
+            return [[CASE_ID]]
+        if "dbo.Configurations" in sql:
+            return [[CONF_ID]]
+        if "Point_HZ BETWEEN" in sql:
+            return [["5"]]
+        if "FROM dbo.Elements WHERE Id=" in sql:
+            return existing_rows or []
+        raise AssertionError("unexpected SQL: " + sql)
+    return fake
+
+
+class TestSameLocationAdoption(unittest.TestCase):
+    """2026-12-02 内网重叠网格：旧查重只按 Label 相等，``Mapping1`` 与 ``Mapping(1)``
+    被当成两张图 → 重跑再建一张同坐标同高度的网格。写者必须按几何识别「同图」，
+    在 --on-existing skip 下沿用同一行并改名（配置按 Label 找元素，改名才找得到）。"""
+
+    def _build(self, spec, fake, on_existing="skip"):
+        with unittest.mock.patch.object(mw, "_query_rows", side_effect=fake):
+            return mp.build_plan(spec, "MUPLocalDb_mapcfd_verify",
+                                 on_existing=on_existing)
+
+    def test_skip_adopts_identical_grid_under_different_label(self):
+        fake = _same_location_db([_quad_row("MAP-OLD", "Mapping1")],
+                                 existing_rows=[_existing_row("MAP-OLD")])
+        res = self._build(make_spec(label="Mapping(1)"), fake)
+        self.assertTrue(res.ok, res.message)
+        self.assertTrue(res.data.get("adopted"))
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.mode, "adopt")
+        self.assertEqual(plan.element_id, "MAP-OLD")
+        self.assertEqual(plan.label, "Mapping(1)")
+        self.assertIn("Label=N'Mapping(1)'", plan.sql)
+        self.assertIn("Label=N'Mapping1'", plan.rollback_sql)
+        self.assertNotIn("INSERT INTO dbo.Elements", plan.sql)
+        # 既有连接行（count=1）不动
+        self.assertFalse(plan.insert_link)
+        self.assertNotIn("Configuration_Element", plan.sql)
+
+    def test_skip_empty_label_keeps_existing_name(self):
+        """工作簿 label 留空 ⇒ 沿用行**保留原名**（不要为了自动编号把综合正在引用的
+        那张图改名；配置按 Label 找元素）。"""
+        fake = _same_location_db([_quad_row("MAP-OLD", "Mapping1")],
+                                 existing_rows=[_existing_row("MAP-OLD")])
+        res = self._build(make_spec(label=""), fake)
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.mode, "adopt")
+        self.assertEqual(plan.label, "Mapping1")
+        self.assertNotIn("改名为", res.message)
+
+    def test_adopt_restores_null_label_on_rollback(self):
+        fake = _same_location_db([_quad_row("MAP-OLD", None)],
+                                 existing_rows=[_existing_row("MAP-OLD")])
+        res = self._build(make_spec(label="Mapping(1)"), fake)
+        self.assertTrue(res.ok, res.message)
+        self.assertIn("Label=NULL", res.data["plan_obj"].rollback_sql)
+
+    def test_fail_conflicts_on_identical_grid_with_other_label(self):
+        fake = _same_location_db([_quad_row("MAP-OLD", "Mapping1")])
+        res = self._build(make_spec(label="Mapping(1)"), fake, on_existing="fail")
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.CONFLICT)
+        self.assertIn("Mapping1", res.message)
+        self.assertIn("MAP-OLD", res.message)
+        self.assertIn("重叠", res.message)
+
+    def test_multiple_identical_grids_block_even_under_skip(self):
+        fake = _same_location_db(
+            [_quad_row("MAP-A", "Mapping1"), _quad_row("MAP-B", "Mapping(1)")],
+            existing_rows=[_existing_row("MAP-A")])
+        res = self._build(make_spec(label="Mapping(1)"), fake)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.CONFLICT)
+        self.assertIn("MAP-A", res.message)
+        self.assertIn("MAP-B", res.message)
+        self.assertIn("surf_element_ids", res.message)
+
+    def test_same_label_and_geometry_is_still_skipped(self):
+        fake = _same_location_db([_quad_row("MAP-1", "Mapping1")],
+                                 dup_rows=[["MAP-1"]],
+                                 existing_rows=[_existing_row("MAP-1")])
+        res = self._build(make_spec(label="Mapping1"), fake)
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual(res.code, mw.ImportCode.SKIPPED)
+        self.assertTrue(res.data["skipped"])
+
+    def test_same_name_stale_plus_other_identical_conflicts(self):
+        stale = _quad_row("MAP-1", "Mapping1", oy=GOLDEN["se_y"] + 30.0)
+        fake = _same_location_db([stale, _quad_row("MAP-OTHER", "Mapping2")],
+                                 dup_rows=[["MAP-1"]],
+                                 existing_rows=[_existing_row("MAP-1")])
+        res = self._build(make_spec(label="Mapping1"), fake)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, mw.ImportCode.CONFLICT)
+        self.assertIn("MAP-OTHER", res.message)
+
+    def test_no_existing_drawing_keeps_insert_path(self):
+        fake = _same_location_db([])
+        res = self._build(make_spec(label="Mapping(1)"), fake)
+        self.assertTrue(res.ok, res.message)
+        plan = res.data["plan_obj"]
+        self.assertEqual(plan.mode, "insert")
+        self.assertIn("INSERT INTO dbo.Elements", plan.sql)
+        self.assertFalse(res.data.get("adopted"))
+
+
+class TestSpecFromRow(unittest.TestCase):
+    """Excel 行的几何口径必须与 CLI `_spec_from_args` 同源（范围式优先）。"""
+
+    def _spec_from_args(self, argv):
+        args = mp._build_parser().parse_args(argv + ["--db", "MUPLocalDb_zh_verify"])
+        spec, _warning = mp._spec_from_args(args)
+        return spec
+
+    def test_bounds_are_authoritative_over_corners(self):
+        row = {"x-min": "43538274", "x-max": "43569974",
+               "y-min": "5130516", "y-max": "5160116",
+               "nw-x": "1", "nw-y": "2", "se-x": "3", "se-y": "4",
+               "height": "125", "step": "100", "label": "Mapping(1)"}
+        spec = mp.MappingSpec.from_row(row, site="test")
+        expected = self._spec_from_args(["--site", "test",
+                                         "--x-min", "43538274", "--x-max", "43569974",
+                                         "--y-min", "5130516", "--y-max", "5160116",
+                                         "--nw-x", "1", "--nw-y", "2",
+                                         "--se-x", "3", "--se-y", "4",
+                                         "--height", "125", "--step", "100",
+                                         "--label", "Mapping(1)"])
+        self.assertEqual((spec.nw_x, spec.nw_y, spec.se_x, spec.se_y),
+                         (expected.nw_x, expected.nw_y, expected.se_x, expected.se_y))
+        self.assertEqual(spec.step, expected.step)
+        self.assertEqual(spec.label, expected.label)
+
+    def test_missing_geometry_or_height_returns_none(self):
+        self.assertIsNone(mp.MappingSpec.from_row({}, site="test"))
+        self.assertIsNone(mp.MappingSpec.from_row(
+            {"nw-x": "1", "nw-y": "2", "se-x": "3", "se-y": "4"}, site="test"))
+        self.assertIsNone(mp.MappingSpec.from_row(
+            {"nw-x": "1", "nw-y": "2", "se-x": "3", "se-y": "4", "height": "125",
+             "step": "0"}, site="test"))
+
+    def test_step_defaults_to_100_like_cli(self):
+        row = {"nw-x": "43538274", "nw-y": "5160116",
+               "se-x": "43569974", "se-y": "5130516", "height": "125"}
+        spec = mp.MappingSpec.from_row(row, site="test")
+        self.assertEqual(spec.step, 100.0)
 
 
 if __name__ == "__main__":

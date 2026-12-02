@@ -121,6 +121,7 @@ from typing import Any, Callable, Optional
 import mup_element_import as element_io  # 元素配置的只读预检/解析判据 owner
 import mup_file_journal  # P0-3：写盘 journal（编排器按调用派生、链尾统一收口/撤销）
 import mup_largepark_import as lp  # --mup-vault-root 判据的 owner 是写者的 looks_like_workspace
+import mup_mapping_import as mapping_io  # 站内重叠网格（同图不同 Label）判据的 owner
 import mup_matrix_expander as expander
 import mup_project_import as project_io  # 工程容器同名/归属预检判据 owner
 import mup_roughness_import as roughness_io  # 运行前预检：vault 落点/同名冲突的 owner
@@ -6402,6 +6403,115 @@ def _mapping_config_ref_prechecks(tables: dict, db: str, default_site: Optional[
     return blocking, warnings, items
 
 
+def _mapping_same_location_prechecks(tables: dict, db: str, default_site: Optional[str],
+                                     reader: Optional[Callable] = None,
+                                     on_existing: str = "fail"
+                                     ) -> tuple[list[str], list[str], list[dict]]:
+    """mapping 行「站内已有同图（坐标+高度完全相同）但 Label 不同」的只读预检。
+
+    2026-12-02 内网：重跑时 GUI/早期命名的 ``Mapping1`` 与工作簿的 ``Mapping(1)``
+    被写者当成两张图（旧查重只比 Label），于是又建出一个重叠网格；MUP 判「两个
+    坐标相同的绘图必须有不同的绘图高度」，综合按元素 Id 找 CFD 结果也只命中一张
+    （另一张的 Surf 不存在 → source=null）。判据 owner 是写者
+    ``mup_mapping_import.same_location_drawings``（复用其 _same_quad：HZ 类型、
+    原点、两条边、步数、步长、高度全等），编排器不重新解释几何。
+
+    · 站内已有多张同图 → 总是 blocking（写者 skip 也只会 CONFLICT：无法确定沿用谁）；
+    · 恰好一张、Label 与工作簿不同 → ``skip`` 时只提示「将沿用该行」（label 留空保留
+      原名，给了不同 label 才改名），``fail`` 时 blocking（写者会 CONFLICT，且此时
+      前置步骤已写过库）；
+    · 判不了（站点不在库、读库失败、行缺几何）⇒ 只提示，不把 unknown 升级成冲突。
+    """
+    blocking: list[str] = []
+    warnings: list[str] = []
+    items: list[dict] = []
+    for row in tables.get("mapping") or []:
+        site = str(row.get("site") or default_site or "").strip()
+        label = str(row.get("label") or "").strip()
+        item = {"kind": "same-location", "row": row.get("_row"),
+                "site": site, "label": label}
+        items.append(item)
+        if not site:
+            item.update({"decision": "no-site", "checked": False})
+            continue
+        try:
+            spec = mapping_io.MappingSpec.from_row(row, site=site)
+        except (TypeError, ValueError) as exc:
+            item.update({"decision": "incomplete", "checked": False,
+                         "error": "坐标不可解析：{}".format(exc)})
+            continue
+        if spec is None:
+            item.update({"decision": "incomplete", "checked": False,
+                         "error": "行缺绘图几何或高度，写者会在 mapping 步报输入不合法"})
+            continue
+        try:
+            site_row, _res = mapping_io._resolve_site(db, site, query_rows=reader)
+        except Exception as exc:  # noqa: BLE001 — 预检自身异常不得打断链
+            item.update({"decision": "unknown", "checked": False,
+                         "error": "站点解析失败：{}".format(exc)})
+            warnings.append(
+                "mapping 第 {} 行：站内重叠网格预检未完成（站点解析失败：{}）——"
+                "写者会在 mapping 步再判".format(row.get("_row"), exc))
+            continue
+        if site_row is None:
+            item.update({"decision": "site-not-in-db", "checked": False})
+            if _site_declared_in_workbook(tables, site):
+                continue      # site 步会新建本站：库里没有旧绘图可言
+            warnings.append(
+                "mapping 第 {} 行：站内重叠网格预检未完成（目标库里找不到站点「{}」）"
+                .format(row.get("_row"), site))
+            continue
+        try:
+            same = mapping_io.same_location_drawings(
+                db, site_row["id"], spec, query_rows=reader)
+        except Exception as exc:  # noqa: BLE001
+            item.update({"decision": "unknown", "checked": False,
+                         "error": "读站内绘图失败：{}".format(exc)})
+            warnings.append(
+                "mapping 第 {} 行：站内重叠网格预检未完成（读绘图几何失败：{}）——"
+                "写者会在 mapping 步再判".format(row.get("_row"), exc))
+            continue
+        item.update({"checked": True, "same_location": same,
+                     "on_existing": on_existing})
+        if not same:
+            item["decision"] = "ok"
+            continue
+        listing = "、".join("「{}」({})".format(entry["label"] or "(未命名)", entry["id"])
+                           for entry in same)
+        if len(same) > 1:
+            item["decision"] = "multiple-overlapping"
+            blocking.append(
+                "mapping 第 {} 行：站内已有 {} 张坐标与高度完全相同的绘图：{}。MUP 判"
+                "它们重叠冲突（坐标相同的绘图必须有不同的绘图高度），综合按元素 Id 找 "
+                "CFD 结果也只命中其中一张（另一张的 Surf 不存在 → source=null）。"
+                "先删掉多余的、只留 CFD 结果里那张（见 send-mapping 的 "
+                "surf_element_ids），再重跑".format(row.get("_row"), len(same), listing))
+            continue
+        adopt = same[0]
+        if label and adopt["label"] == label:
+            item["decision"] = "same-label"   # 同名同图：写者 skip/update 自己处理
+            continue
+        wanted = label or "(留空=保留原名)"
+        if on_existing == "skip":
+            item["decision"] = "will-adopt"
+            warnings.append(
+                "mapping 第 {} 行：站内已有坐标与高度完全相同的绘图「{}」({})，Label 与"
+                "工作簿要建的「{}」不同——绘图步会沿用它（本行 label 留空则保留原名，"
+                "给了不同 label 才改名；不新建重叠网格，旧值/原名进 rollback.sql）。"
+                "若那张图正是 CFD 结果里的绘图，这就是期望行为".format(
+                    row.get("_row"), adopt["label"] or "(未命名)", adopt["id"], wanted))
+            continue
+        item["decision"] = "conflict"
+        blocking.append(
+            "mapping 第 {} 行：站内已有坐标与高度完全相同的绘图「{}」({})，只是 Label 与"
+            "工作簿要建的「{}」不同——绘图步会 CONFLICT（新建就是第二张重叠网格）。"
+            "修法：① 把本行 label 改成「{}」沿用同一张图，或用 --vault-on-existing skip "
+            "让写者沿用它；② 确实要第二张图就把高度或范围改开".format(
+                row.get("_row"), adopt["label"] or "(未命名)", adopt["id"], wanted,
+                adopt["label"] or "(留空)"))
+    return blocking, warnings, items
+
+
 def _nearest_existing_dir(path: Path) -> Optional[Path]:
     current = path
     while True:
@@ -7374,6 +7484,15 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
         tables, db, default_site, reader, on_existing=vault_on_existing)
     mapping_blocking, mapping_warnings, mapping_items = _mapping_config_ref_prechecks(
         tables, db, default_site, config_precheck.get("created_configs") or [], reader)
+    # 2026-12-02：站内重叠网格（同图不同 Label）。写者按 ``--on-existing skip``
+    # （= vault_on_existing skip/replace）会沿用同一行（label 留空保留原名），否则会
+    # CONFLICT；这里提前到写库之前把两件事分开报（见函数 docstring）。
+    same_blocking, same_warnings, same_items = _mapping_same_location_prechecks(
+        tables, db, default_site, reader,
+        on_existing=("skip" if vault_on_existing in ("skip", "replace") else "fail"))
+    mapping_blocking = mapping_blocking + same_blocking
+    mapping_warnings = mapping_warnings + same_warnings
+    mapping_items = mapping_items + same_items
     mapping_precheck = {"step": "mapping", "rows": len(tables.get("mapping") or []),
                          "ok": not mapping_blocking, "blocking": mapping_blocking,
                          "warnings": mapping_warnings, "items": mapping_items,

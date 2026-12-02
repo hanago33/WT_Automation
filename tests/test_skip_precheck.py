@@ -172,7 +172,8 @@ def _config_row(name="Nomapping", elements="M1", **over):
 
 
 def _run(path, *, query=FakeDb(), apply=False, vault_root=None, out_dir=None,
-         on_step=None, on_step_start=None, vault_preflight=False):
+         on_step=None, on_step_start=None, vault_preflight=False,
+         vault_on_existing="fail"):
     return eb.run_chain(
         path, "MUPLocalDb_x_verify", apply=apply,
         out_dir=Path(out_dir or tempfile.mkdtemp(prefix="skip_step_out_")),
@@ -180,7 +181,7 @@ def _run(path, *, query=FakeDb(), apply=False, vault_root=None, out_dir=None,
         export_runner=lambda job: {"ok": True, "message": "导出桩"},
         case_resolver=lambda token, vault: (token, ""),
         on_step=on_step, on_step_start=on_step_start,
-        vault_preflight=vault_preflight)
+        vault_preflight=vault_preflight, vault_on_existing=vault_on_existing)
 
 
 def _step(report, sheet):
@@ -737,6 +738,116 @@ class TestConfigPreviewFacts(unittest.TestCase):
         from mup_mapping_import import DISC_MAPPING
         self.assertIn(DISC_MAPPING, element_io._CONFIG_DISC_LABEL)
         self.assertEqual(element_io._CONFIG_DISC_LABEL[DISC_MAPPING], "绘图")
+
+
+class OverlapDb(FakeDb):
+    """补充「站内全部绘图行」与站点几何两问；其余沿用 FakeDb。"""
+
+    def __init__(self, quads, **kwargs):
+        super().__init__(**kwargs)
+        self.quads = list(quads)
+
+    def __call__(self, db, sql):
+        low = sql.lower()
+        if "isnull(radius,0)" in low and "from dbo.sites where" in low:
+            return [["site-1", self.site, "500.0", "500.0", "5000.0", "0"]]
+        if "from dbo.elements where parent_id" in low and "quad_origin_x" in low:
+            return self.quads
+        return super().__call__(db, sql)
+
+
+def _overlap_quad(element_id, label, *, ox=0.0, oy=0.0, oz=100.0,
+                  nb="100", step="10.0"):
+    """站内绘图行：与 _mapping_row() 的框（0..1000 / 0..1000，步长 10）同图。"""
+    token = "NULL" if label is None else label.encode("utf-16-le").hex().upper()
+    return [element_id, "0", "1", str(ox), str(oy), str(oz),
+            "1", "0", "0", nb, step, "0", "1", "0", nb, step, token]
+
+
+def _mapping_book(label="Mapping(1)"):
+    return _write_book({
+        "site": [_site_row()],
+        "element": [_element_row("M1")],
+        "mapping": [_mapping_row(label=label)],
+    })
+
+
+class TestMappingSameLocationPrecheck(unittest.TestCase):
+    """2026-12-02 内网重叠网格：GUI/早期命名的 Mapping1 与工作簿 Mapping(1) 是同一张图。
+
+    旧查重只比 Label ⇒ 重跑又建一张同坐标同高度的网格 ⇒ MUP 判重叠、综合按元素 Id
+    找 CFD 结果只命中一张（另一张 Surf 不存在 → source=null）。预检必须在写任何
+    库行之前把这件事报出来，并与写者的 --on-existing 策略同口径。
+    """
+
+    def test_conflict_blocks_before_any_step_under_fail(self):
+        report = _run(_mapping_book(),
+                      query=OverlapDb([_overlap_quad("MAP-OLD", "Mapping1")]))
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["failure_stage"], "chain")
+        joined = "\n".join(report.get("errors") or [])
+        self.assertIn("mapping 第 2 行", joined)
+        self.assertIn("Mapping1", joined)
+        self.assertIn("MAP-OLD", joined)
+        self.assertIn("重叠", joined)
+        self.assertEqual(report["prechecks"]["mapping"]["status"], "blocked")
+        self.assertEqual(report["steps"], [])
+
+    def test_skip_policy_warns_about_adoption_instead_of_blocking(self):
+        report = _run(_mapping_book(),
+                      query=OverlapDb([_overlap_quad("MAP-OLD", "Mapping1")]),
+                      vault_on_existing="skip")
+        self.assertTrue(report["ok"], report.get("stopped"))
+        mapping = report["prechecks"]["mapping"]
+        decisions = [item.get("decision") for item in mapping["items"]]
+        self.assertIn("will-adopt", decisions)
+        self.assertTrue(any("沿用" in w and "Mapping1" in w for w in mapping["warnings"]),
+                        mapping["warnings"])
+
+    def test_multiple_identical_grids_block_even_under_skip(self):
+        report = _run(
+            _mapping_book(),
+            query=OverlapDb([_overlap_quad("MAP-A", "Mapping1"),
+                             _overlap_quad("MAP-B", "Mapping(1)")]),
+            vault_on_existing="skip")
+        self.assertFalse(report["ok"])
+        joined = "\n".join(report.get("errors") or [])
+        self.assertIn("MAP-A", joined)
+        self.assertIn("MAP-B", joined)
+        self.assertIn("surf_element_ids", joined)
+        self.assertEqual(report["steps"], [])
+
+    def test_same_label_geometry_is_not_reported_as_conflict(self):
+        report = _run(
+            _mapping_book(label="Mapping1"),
+            query=OverlapDb([_overlap_quad("MAP-1", "Mapping1")]),
+            vault_on_existing="skip")
+        self.assertTrue(report["ok"], report.get("stopped"))
+        decisions = [item.get("decision")
+                     for item in report["prechecks"]["mapping"]["items"]]
+        self.assertIn("same-label", decisions)
+        self.assertNotIn("will-adopt", decisions)
+
+    def test_station_read_failure_is_unknown_not_conflict(self):
+        class Broken(OverlapDb):
+            def __call__(self, db, sql):
+                if "isnull(radius,0)" in sql.lower():
+                    raise RuntimeError("db down")
+                return super().__call__(db, sql)
+
+        report = _run(_mapping_book(), query=Broken([]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        mapping = report["prechecks"]["mapping"]
+        self.assertFalse(mapping["blocking"])
+        self.assertTrue(any("预检未完成" in w for w in mapping["warnings"]),
+                        mapping["warnings"])
+
+    def test_no_existing_grid_keeps_ready(self):
+        report = _run(_mapping_book(), query=OverlapDb([]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        mapping = report["prechecks"]["mapping"]
+        self.assertFalse(mapping["blocking"])
+        self.assertIn("ok", [item.get("decision") for item in mapping["items"]])
 
 
 if __name__ == "__main__":

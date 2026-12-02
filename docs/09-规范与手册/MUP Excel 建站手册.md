@@ -989,6 +989,18 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 > 1. 跨度按步长取整必须**以框中心为基准两角对称内缩**（旧「NW 不动」会把中心挪开半个
 >    取整量，19 m 余量抵不过 13.8 m 偏移，四角其一直接出圆）；
 > 2. R 向上取整，避免「R 恰好比角点距离小零点几米」这一半概率的隐性越界。
+>
+> **站内同图识别（2026-12-02 内网重叠网格）**：同名查重（`label` 相等）之外，写者还按
+> **坐标+高度完全相同**判「同一张图」（`Quad_HZCoordType`、原点、两条边、步数、步长、
+> 高度全等；判据 owner `mup_mapping_import.same_location_drawings`）。GUI/早期命名的
+> `Mapping1` 与工作簿的 `Mapping(1)` 是同一张图，旧逻辑会把后者当「不存在」再建一行，
+> 于是站里出现两张重叠网格：MUP 报「两个坐标相同的绘图必须有不同的绘图高度」，综合
+> 按元素 Id 找 CFD 结果时也只命中一张（另一张的 Surf 不存在 → `参数名: source`）。
+> `--on-existing skip`（链内 `vault_on_existing=skip/replace` 自动带上）下写者**沿用**
+> 既有行：`label` 留空保留原名，给了不同 `label` 才改名（配置按 Label 找元素）；`fail`
+> 下 `CONFLICT`。站内同图多于一张则不论策略一律 `CONFLICT`（无法确定沿用谁），要人工
+> 先删掉多余的、只留 CFD 结果里那张。全链预检（`mapping_precheck.items[].same_location`）
+> 在写任何库行之前把这两种情形分开报（skip=提示将沿用，fail=blocking）。
 
 ### 5.9 cfd
 

@@ -56,6 +56,10 @@ H:\\Rea\\rea-main\\99_synthesis\\mup-form-modules-uipath-codebuddy.md）
     Quad_* 几何/高度对齐到本次工作簿；与工作簿完全一致时整步 SKIPPED（不写库）。
     旧实现只 `return SKIPPED` 不看几何，重跑时库里的错误框会被原样沿用、高程作业
     反复失败，所以这里必须比对后修正。
+  · 同名查重之外，站内已有**坐标与高度完全相同**但 Label 不同的绘图（内网 2026-12-02：
+    GUI/早期命名的 ``Mapping1`` 与工作簿的 ``Mapping(1)``）也视为同一张图：skip 下沿用
+    该行（label 留空则保留原名，给了不同 label 才改名），fail 下 CONFLICT；同图多于
+    一张则不论策略一律 CONFLICT（MUP 判重叠，引擎按元素 Id 找 CFD 结果只命中一张）。
 """
 from __future__ import annotations
 
@@ -66,14 +70,15 @@ import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import mup_weather_import as mw
 # 配置解析只在元素侧有一份实现（_require_config：不存在 ⇒ PRECONDITION、读库异常 ⇒ DB_GUARD）。
 # 2026-11-16 起本模块不再自己写「配置存在性」SQL，避免两处口径分叉。
 import mup_element_import as el
 
-__all__ = ["MappingSpec", "MappingPlan", "build_plan", "apply_plan", "run", "main"]
+__all__ = ["MappingSpec", "MappingPlan", "build_plan", "apply_plan", "run", "main",
+           "same_location_drawings"]
 
 DISC_MAPPING = "MTDElementMapping"
 DEFAULT_CONFIG_NAME = "CaseElementConfiguration"
@@ -123,6 +128,49 @@ class MappingSpec:
         库里存的是西南角原点 + 两条边，所以西北角=(XMin,YMax)、东南角=(XMax,YMin)。"""
         return cls(site=site, nw_x=float(x_min), nw_y=float(y_max),
                    se_x=float(x_max), se_y=float(y_min), **kwargs)
+
+    @classmethod
+    def from_row(cls, row: dict, site: str = "") -> Optional["MappingSpec"]:
+        """Excel mapping 行 → spec（坐标口径与 CLI `_spec_from_args` 同源：范围式优先）。
+
+        只读预检（站内重叠网格）用；写者本体仍从 CLI 参数构造。缺全几何时返回 None，
+        让预检沉默而不是猜一个框；真正缺列由 validate_tables / 写者校验负责。
+        """
+        def num(name: str) -> Optional[float]:
+            value = row.get(name)
+            if value is None or str(value).strip() == "":
+                return None
+            return float(value)
+
+        hz = row.get("hz-coord-type")
+        step = num("step")
+        if step is not None and not (math.isfinite(step) and step > 0):
+            return None       # 非法步长由写者 validate() 报 INPUT；预检不猜
+        common = dict(
+            height=num("height"),
+            step=100.0 if step is None else step,
+            label=str(row.get("label") or "").strip(),
+            hz_coord_type=(int(hz) if hz not in (None, "") else DEFAULT_HZ_COORD_TYPE),
+            config_name=(str(row.get("config-name") or "").strip()
+                         or DEFAULT_CONFIG_NAME),
+        )
+        if common["height"] is None or not math.isfinite(common["height"]):
+            return None       # 缺高度由写者报 INPUT；没有高度就无法判「同图」
+        site = str(site or row.get("site") or "").strip()
+        bounds = [num("x-min"), num("x-max"), num("y-min"), num("y-max")]
+        if all(value is not None for value in bounds):
+            if not all(math.isfinite(value) for value in bounds):
+                return None
+            # 与 _spec_from_args 同一条权威口径：范围式（属性行）优先。
+            return cls.from_bounds(site, bounds[0], bounds[1], bounds[2], bounds[3],
+                                   **common)
+        corners = [num("nw-x"), num("nw-y"), num("se-x"), num("se-y")]
+        if all(value is not None for value in corners):
+            if not all(math.isfinite(value) for value in corners):
+                return None
+            return cls(site=site, nw_x=corners[0], nw_y=corners[1],
+                       se_x=corners[2], se_y=corners[3], **common)
+        return None
 
     def nb_steps(self) -> tuple[float, float]:
         """(东西向, 南北向) 的「跨度 / 步长」，未取整。
@@ -286,6 +334,11 @@ class MappingPlan:
     mode: str = "insert"
     # update 模式：沿用行的原 Quad_* 值（回滚用）；insert_link 表示本次补挂配置连接行。
     old_values: dict = field(default_factory=dict)
+    # adopt 模式：同名查重没命中、但站内已有坐标/高度完全相同的行（不同 Label）。
+    # 沿用同一行；工作簿显式给了不同 Label 才改写（配置按 Label 找元素），留空保留原名。
+    # 改名前的原文进旧值，回滚脚本还原。
+    old_label: Optional[str] = None
+    old_label_null: bool = False
     insert_link: bool = False
     notes: list[str] = field(default_factory=list)
     sql: str = ""
@@ -312,12 +365,15 @@ class MappingPlan:
         }
 
 
-def _resolve_site(db: str, key: str) -> tuple[Optional[dict], mw.ImportResult]:
+def _resolve_site(db: str, key: str,
+                  query_rows: Optional[Callable] = None
+                  ) -> tuple[Optional[dict], mw.ImportResult]:
     lit = mw._sql_literal
     # 站点名是用户可输中文文本 → Name 分支走 _sql_text；Id 分支只对 ASCII 选择器
     # 保留（GUID/ASCII 形状零变化；非 ASCII 的 N'...' 会被 GBK stdin 通道改写甚至
-    # 吞引号炸批次，见 mw._sql_name_or_id）。
-    rows = mw._query_rows(
+    # 吞引号炸批次，见 mw._sql_name_or_id）。``query_rows`` 是编排层只读预检的注入
+    # 通道（复用调用方已验证的 reader），缺省仍是 sqlcmd 通道。
+    rows = (query_rows or mw._query_rows)(
         db,
         "SELECT Id, Name, CenterX, CenterY, ISNULL(Radius,0), LEN(ISNULL(Projection,'')) "
         "FROM dbo.Sites WHERE " + mw._sql_name_or_id("Name", "Id", key) + ";")
@@ -384,6 +440,45 @@ def _same_quad(row: list, spec: MappingSpec, nb_x: float, nb_y: float) -> bool:
                 and int(row[14]) == int(round(nb_y)) and close(row[15], float(spec.step)))
     except (TypeError, ValueError, IndexError):
         return False
+
+
+# 站内全部绘图行：与 _EXISTING_QUAD_COLUMNS 同形（Id,State,Quad_*）+ Label 走 hex 通道。
+_SITE_QUADS_SQL = (
+    "SELECT " + _EXISTING_QUAD_COLUMNS + ", "
+    "CASE WHEN Label IS NULL THEN 'NULL' "
+    "ELSE CONVERT(varchar(max), CONVERT(varbinary(max), Label), 2) END "
+    "FROM dbo.Elements WHERE Parent_Id={s} AND Discriminator={d} ORDER BY Id;")
+
+
+def same_location_drawings(db: str, site_id: str, spec: MappingSpec,
+                           query_rows=None) -> list[dict]:
+    """站内与 spec **坐标与高度完全相同**的绘图行（不管 Label 叫什么）。
+
+    2026-12-02 内网：旧查重只按 Label 相等，于是 GUI/早期命名的 ``Mapping1`` 与
+    工作簿的 ``Mapping(1)`` 被当成两张图，重跑又建出一个重叠网格；MUP 判「两个
+    坐标相同的绘图必须有不同的绘图高度」，引擎按元素 Id 找 CFD 结果时也只命中
+    其中一张（另一张的 Surf 不存在 → source=null）。
+
+    本函数是「同一张图」的唯一判据 owner：`_same_quad`（HZ 类型、原点、两条边、
+    步数、步长、高度全部相等）。返回 ``[{id,label,label_is_null}]``；读失败照常
+    抛出，由调用方按 fail-closed 处理。
+    """
+    q = query_rows or mw._query_rows
+    rows = q(db, _SITE_QUADS_SQL.format(s=mw._sql_literal(site_id),
+                                        d=mw._sql_literal(DISC_MAPPING)))
+    nb_x, nb_y = spec.nb_steps()
+    found: list[dict] = []
+    for row in rows or []:
+        if len(row) < 17 or not _same_quad(row, spec, nb_x, nb_y):
+            continue
+        token = str(row[16] or "").strip()
+        is_null = token.upper() == "NULL"
+        try:
+            label = "" if is_null else el._decode_utf16_hex(token)
+        except ValueError:
+            label = ""
+        found.append({"id": str(row[0]), "label": label, "label_is_null": is_null})
+    return found
 
 
 def _quad_snapshot(row: list) -> dict:
@@ -453,6 +548,24 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True,
     # G-1：非整数跨度已在 spec.validate() 计划期硬拒，这里拿到的必然是整倍数。
     nb_x, nb_y = spec.nb_steps()
 
+    # 2026-12-02（内网重叠网格）：同名查重不够——GUI/早期命名的 Mapping1 与工作簿的
+    # Mapping(1) 是同一张图，却会被当成「不存在」而再建一行。这里按几何+高度判「同图」。
+    try:
+        same_rows = same_location_drawings(db, site["id"], spec)
+    except Exception as exc:
+        return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                               "读取站内绘图几何失败: " + str(exc))
+    if len(same_rows) > 1:
+        listing = "、".join("「{}」({})".format(row["label"] or "(未命名)", row["id"])
+                           for row in same_rows)
+        return mw.ImportResult(
+            False, mw.ImportCode.CONFLICT,
+            "站内已有 {} 张坐标与高度完全相同的绘图：{}。MUP 判它们重叠冲突"
+            "（坐标相同的绘图必须有不同的绘图高度），引擎按元素 Id 找 CFD 结果时也只"
+            "命中其中一张（另一张的 Surf 不存在 → source=null）。先删掉多余的，只留"
+            "CFD 结果里那张（见 send-mapping 预检的 surf_element_ids），再重跑".format(
+                len(same_rows), listing))
+
     existing_row = None
     if dup:
         if on_existing != "skip":
@@ -468,6 +581,15 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True,
         existing_row, err = _load_existing_quad(db, str(dup[0][0]))
         if err:
             return err
+        other_same = next((row for row in same_rows
+                           if row["id"] != str(existing_row[0])), None)
+        if other_same is not None:
+            return mw.ImportResult(
+                False, mw.ImportCode.CONFLICT,
+                "同名绘图「{}」的几何与工作簿不同，而站内另有坐标/高度完全相同的绘图"
+                "「{}」({})：沿用同名行并改写几何会造出两张重叠网格。先处理这两张图"
+                "（保留要用的一张）再重跑".format(
+                    spec.label, other_same["label"] or "(未命名)", other_same["id"]))
         if _same_quad(existing_row, spec, nb_x, nb_y):
             return mw.ImportResult(
                 True, mw.ImportCode.SKIPPED,
@@ -511,6 +633,54 @@ def build_plan(spec: MappingSpec, db: str, link_configuration: bool = True,
             True, mw.ImportCode.OK,
             "同名绘图已沿用并按工作簿更新几何/高度（未新建）: " + spec.label,
             data={"plan": plan.to_dict(), "plan_obj": plan, "updated": True})
+
+    if same_rows:
+        # 同名没命中，但站内已有坐标/高度完全相同的行（2026-12-02 内网重叠网格）。
+        adopt = same_rows[0]
+        # 工作簿没给 label ⇒ 保留采用行原名（不要为了自动编号把综合/配置正在引用的
+        # 那张图改名）；只有工作簿显式给了不同 label 才改名（配置按 Label 找元素）。
+        wanted = spec.label or adopt["label"] or _next_label(db, site["id"], "")
+        renamed = wanted != (adopt["label"] or "")
+        if on_existing != "skip":
+            return mw.ImportResult(
+                False, mw.ImportCode.CONFLICT,
+                "站内已有坐标与高度完全相同的绘图「{}」({})，只是 Label 与工作簿要建的"
+                "「{}」不同；MUP 判两张重叠。改法：① 把 mapping 页 label 改成「{}」沿用"
+                "（或加 --on-existing skip 让写者沿用它）；② 或改绘图高度/范围另建"
+                .format(adopt["label"] or "(未命名)", adopt["id"],
+                        spec.label or "(留空=自动编号)", adopt["label"] or "(保持原名)"))
+        existing_row, err = _load_existing_quad(db, adopt["id"])
+        if err:
+            return err
+        try:
+            old = _quad_snapshot(existing_row)
+            link_count = int(existing_row[16] or 0)
+        except (TypeError, ValueError, IndexError) as exc:
+            return mw.ImportResult(False, mw.ImportCode.DB_GUARD,
+                                   "同图绘图回读值无法解析: %s" % exc)
+        notes.append(
+            "站内已有坐标/高度完全相同的绘图「{}」({})：按 --on-existing skip 沿用同一行{}"
+            "（未新建；旧值/原名进回滚脚本），避免再建一张重叠网格"
+            .format(adopt["label"] or "(未命名)", adopt["id"],
+                    "并改名为「{}」".format(wanted) if renamed else "（保留原名）"))
+        plan = MappingPlan(
+            spec=spec, element_id=str(existing_row[0]), site_id=site["id"],
+            case_id=case_rows[0][0], configuration_id=configuration_id,
+            label=wanted, nb_step_x=int(round(nb_x)), nb_step_y=int(round(nb_y)),
+            origin_x=spec.nw_x, origin_y=spec.se_y,
+            link_configuration=bool(link_configuration), mode="adopt",
+            old_values=old, old_label=adopt["label"],
+            old_label_null=bool(adopt["label_is_null"]),
+            insert_link=bool(link_configuration and link_count == 0),
+            notes=notes)
+        plan.sql = _update_sql(plan)
+        plan.rollback_sql = _rollback_update_sql(plan)
+        return mw.ImportResult(
+            True, mw.ImportCode.OK,
+            "站内已有同图（{}，原名「{}」）：按 --on-existing skip 沿用它{}（未新建）"
+            .format(adopt["id"], adopt["label"] or "(未命名)",
+                    "并改名为「{}」".format(wanted) if renamed else "并保留原名"),
+            data={"plan": plan.to_dict(), "plan_obj": plan, "adopted": True})
 
     plan = MappingPlan(
         spec=spec, element_id=str(uuid.uuid4()), site_id=site["id"], case_id=case_rows[0][0],
@@ -561,13 +731,16 @@ def _rollback_sql(plan: MappingPlan) -> str:
 def _update_sql(plan: MappingPlan) -> str:
     """沿用同名 Elements 行、按工作簿改写 Quad_*（不新建）。
 
-    与 INSERT 写同一组列，唯一的区别是 WHERE Id=：Id/Label/Parent_Id/Discriminator 不动，
+    与 INSERT 写同一组列，唯一的区别是 WHERE Id=：Id/Parent_Id/Discriminator 不动，
     配置连接行只在原来一条都没有时补一条（已有连接（无论挂哪个配置）不去动）。
+    ``mode="adopt"`` 额外改写 Label：同名查重没命中、但站内已有同图行时，配置按
+    Label 找元素，不改名后面 config 步骤就找不到这张图（2026-12-02 内网）。
     """
     lit = mw._sql_literal
     stmts = [
         "UPDATE dbo.Elements SET State=0,"
-        "Quad_HZCoordType=" + str(int(plan.spec.hz_coord_type)) + ","
+        + ("Label=" + mw._sql_text(plan.label) + "," if plan.mode == "adopt" else "")
+        + "Quad_HZCoordType=" + str(int(plan.spec.hz_coord_type)) + ","
         "Quad_Origin_X=" + _sql_float(plan.origin_x) + ","
         "Quad_Origin_Y=" + _sql_float(plan.origin_y) + ","
         "Quad_Origin_Z=" + _sql_float(plan.spec.height) + ","
@@ -587,7 +760,10 @@ def _update_sql(plan: MappingPlan) -> str:
 
 
 def _rollback_update_sql(plan: MappingPlan) -> str:
-    """回滚：把 Quad_* 还原成读回的旧值；本次补挂的连接行只删自己那条。"""
+    """回滚：把 Quad_* 还原成读回的旧值；本次补挂的连接行只删自己那条。
+
+    ``mode="adopt"`` 还要把 Label 还原成采用前的原文（原来是 NULL 就写回 NULL）。
+    """
     lit = mw._sql_literal
     old = plan.old_values
     stmts = []
@@ -597,7 +773,9 @@ def _rollback_update_sql(plan: MappingPlan) -> str:
                      + lit(plan.configuration_id) + ";")
     stmts.append(
         "UPDATE dbo.Elements SET State=" + str(int(old["state"])) + ","
-        "Quad_HZCoordType=" + str(int(old["hz_coord_type"])) + ","
+        + ("Label=" + ("NULL" if plan.old_label_null
+                       else mw._sql_text(plan.old_label or "")) + "," if plan.mode == "adopt" else "")
+        + "Quad_HZCoordType=" + str(int(old["hz_coord_type"])) + ","
         "Quad_Origin_X=" + _sql_float(old["origin_x"]) + ","
         "Quad_Origin_Y=" + _sql_float(old["origin_y"]) + ","
         "Quad_Origin_Z=" + _sql_float(old["origin_z"]) + ","
@@ -679,10 +857,10 @@ def _check_row(plan: MappingPlan, r: list) -> mw.ImportResult:
         "edge2_axis": abs(num(11)) < 1e-9 and abs(num(12) - 1.0) < 1e-9,
         "edge2_nbstep": integer(13) == plan.nb_step_y,
         "edge2_step": abs(num(14) - float(spec.step)) < 1e-6,
-        # insert 路径恰好 1 条（no-link 必须 0 条）；update 沿用行可能本来就挂着别的
-        # 配置，只要求「挂上了」，不去改变既有连接关系。
+        # insert 路径恰好 1 条（no-link 必须 0 条）；update/adopt 沿用行可能本来就挂着
+        # 别的配置，只要求「挂上了」，不去改变既有连接关系。
         "config_link": ((integer(15) >= 1) if plan.link_configuration
-                        else (integer(15) == 0 or plan.mode == "update")),
+                        else (integer(15) == 0 or plan.mode in ("update", "adopt"))),
     }
     # 角点反算：Origin + Edge1/Edge2 必须还原用户给定的西北/东南角
     checks["corner_east_edge"] = abs(num(4) + num(10) * integer(9) - spec.se_x) < 1e-6
