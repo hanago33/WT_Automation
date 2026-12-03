@@ -118,6 +118,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import mup_direction_grid as direction_grid  # 综合方向步长判据 owner（引擎只对 1° 自洽）
 import mup_element_import as element_io  # 元素配置的只读预检/解析判据 owner
 import mup_file_journal  # P0-3：写盘 journal（编排器按调用派生、链尾统一收口/撤销）
 import mup_largepark_import as lp  # --mup-vault-root 判据的 owner 是写者的 looks_like_workspace
@@ -553,7 +554,7 @@ SYNTHESIS_COLUMNS = {
     "turbulence-min-coeff": _col("float", note="最小湍流阈值系数（默认 0.2）"),
     "turbulence-power-density-threshold": _col("float", note="功率密度湍流阈值（默认 1.5）"),
     "matrix-dir-max": _col("float", note="矩阵风向最大值（默认 360.0）"),
-    "matrix-dir-step": _col("float", note="矩阵风向步长（默认 1.0）"),
+    "matrix-dir-step": _col("float", note="矩阵风向步长（只能填 1；引擎方向网格只对 1° 自洽）"),
     "matrix-speed-max": _col("float", note="矩阵风速最大值（默认 60.0）"),
     "matrix-speed-min": _col("float", note="矩阵风速最小值（默认 0.1）"),
     "matrix-speed-step": _col("float", note="矩阵风速步长（默认 0.1）"),
@@ -3041,6 +3042,14 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("wind-turbine-type") and row["wind-turbine-type"] not in turbine_names:
             warnings.append("{} wind-turbine-type={!r} 不在 turbine sheet（库内已有该机型可忽略）"
                             .format(where, row["wind-turbine-type"]))
+        # 2026-12-03（内网第 14 步综合计算失败取证）：引擎方向网格只对 1° 自洽，非 1 的
+        # DirectionStep 会在集群算综合时抛 AddValuesAtY（y is not contained in the list）。
+        # 留空是合法继承（克隆源/DB 默认键，写者与发送预检会再核）；显式值在这里就拦，
+        # 避免把库建完、CFD 等完才在写者/发送步失败。判据 owner：mup_direction_grid。
+        if row.get("matrix-dir-step") is not None:
+            step_problem = direction_grid.direction_step_problem(row.get("matrix-dir-step"))
+            if step_problem:
+                errors.append("{} matrix-dir-step {}".format(where, step_problem))
         # 2026-11-19（顺序依赖波 T4 / DECISIONS §二·1·§五）：Excel 链只到数据层——
         # cfd 步只建对象、不发送计算，所以本步需要的「9 族齐套 CFD 结果」在链内**产不出来**，
         # 只能来自库内已算完的 CFD（或链外运行期发送）。这里把两种形态都点名：

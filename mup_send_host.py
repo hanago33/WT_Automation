@@ -72,6 +72,7 @@ from pathlib import Path
 
 import mup_assets
 import mup_compute_wait
+import mup_direction_grid
 import mup_sql
 import mup_vault_names
 import mup_weather_import as mw
@@ -760,11 +761,15 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                 "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), 'NO_ROW'), "
                 "COALESCE((SELECT CASE WHEN Wake_LargeParkComputation IS NULL THEN 'NULL' "
                 "ELSE CONVERT(nvarchar(4), Wake_LargeParkComputation) END "
+                "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), 'NO_ROW'), "
+                "COALESCE((SELECT CASE WHEN MatrixDimensions_DirectionStep IS NULL THEN 'NULL' "
+                "ELSE CONVERT(nvarchar(40), MatrixDimensions_DirectionStep) END "
                 "FROM dbo.WRAAnalysisParameters WHERE WRAAnalysis_Id={a}), 'NO_ROW');"
             ).format(a=lit_a))
-            p = params[0] if params else ["0", "NO_ROW", "NO_ROW", "NO_ROW", "NO_ROW"]
-            p_count, p_core, p_iec, p_curt, p_large = (
-                str(p[i]).strip() for i in range(5))
+            p = params[0] if params else ["0", "NO_ROW", "NO_ROW", "NO_ROW", "NO_ROW",
+                                          "NO_ROW"]
+            p_count, p_core, p_iec, p_curt, p_large, p_step = (
+                str(p[i]).strip() for i in range(6))
             checks.append(_chk("params_row", p_count == "1", p_count,
                                "" if p_count == "1" else
                                "WRAAnalysisParameters 应恰 1 行"))
@@ -780,6 +785,12 @@ def wra_preflight(query, db, case_token, subject_token, apply, waiter=None,
                                "" if p_large in ("0", "1") else
                                "Wake_LargeParkComputation 必须是 0/1 且非 NULL"
                                "（本次发送是否启用大风场的唯一证据）"))
+            # 方向步长（2026-12-03）：引擎方向轴只对 1° 自洽；非 1 值会在集群计算时
+            # 抛 AddValuesAtY（y is not contained in the list），发送在这里先拦下。
+            step_problem = mup_direction_grid.direction_step_problem(
+                None if p_step == "NO_ROW" else p_step)
+            checks.append(_chk("direction_step", step_problem is None, p_step,
+                               step_problem or ""))
         except Exception as exc:  # noqa: BLE001
             p_curt = "UNKNOWN"
             p_large = "UNKNOWN"

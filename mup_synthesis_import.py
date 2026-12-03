@@ -213,6 +213,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import mup_cfd_import  # 只读复用结果登记探针（mup_cfd_import 不 import 本模块，反向导入不成环）
+import mup_direction_grid  # 方向步长的唯一判定 owner（引擎只对 1° 自洽）
 import mup_weather_import as mw  # 错误代数 / SQL 工具 / 白名单（与站点/地形接口同款复用）
 import mup_pcm
 import mup_turbine_import as turbine_io  # 机型版本事实的 owner（曲线 Version→行数只有一份口径）
@@ -872,6 +873,15 @@ def _guard_parameter_semantics(literals: dict[str, str],
             "（getMemoryEstimation→Parameters.Global.ComputeIec），NULL 的装载语义未定性。"
             "拒绝写库；请显式 --compute-iec 0 或 1（fail-closed，未写库）"
             % (source_label, iec_raw or "NULL"))
+    # 方向步长（2026-12-03，内网第 14 步综合计算失败取证）：引擎方向轴只对 1° 自洽，
+    # 详见 mup_direction_grid。显式值与继承值（克隆源/默认键）都在这里拦。
+    step_problem = mup_direction_grid.direction_step_problem(
+        literals.get("MatrixDimensions_DirectionStep"))
+    if step_problem:
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            "%s 的 MatrixDimensions_DirectionStep：%s（fail-closed，未写库）"
+            % (source_label, step_problem))
     return None
 
 
@@ -1738,8 +1748,11 @@ class SynthesisSpec:
                 issues.append(mw.ImportIssue(mw.ImportCode.INPUT, f"--{k} 必须为非负数"))
         if self.matrix_dir_max is not None and not (0 < self.matrix_dir_max <= 360):
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-dir-max 必须在 (0, 360] 范围"))
-        if self.matrix_dir_step is not None and self.matrix_dir_step <= 0:
-            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-dir-step 必须为正数"))
+        if self.matrix_dir_step is not None:
+            problem = mup_direction_grid.direction_step_problem(self.matrix_dir_step)
+            if problem:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, "--matrix-dir-step " + problem))
         if self.matrix_speed_max is not None and self.matrix_speed_max <= 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-speed-max 必须为正数"))
         if self.matrix_speed_min is not None and self.matrix_speed_min < 0:

@@ -569,6 +569,8 @@ def _mock_parameters_row():
     # 分别为 ≥1 与 0/1；全 0 夹具会先撞 build_plan 的语义守卫。
     vals["Global_ParallelCore"] = "4"
     vals["Global_ComputeIec"] = "1"
+    # 2026-12-03：引擎方向网格只对 1° 自洽（mup_direction_grid），源行按库内合法形态给 1。
+    vals["MatrixDimensions_DirectionStep"] = "1"
     return [vals[c] for c in si.T_PARAMETERS]
 
 
@@ -1007,7 +1009,7 @@ class TestBuildPlan(unittest.TestCase):
             turbulence_min_coeff=0.15,
             turbulence_power_density_threshold=1.8,
             matrix_dir_max=360.0,
-            matrix_dir_step=2.0,
+            matrix_dir_step=1.0,
             matrix_speed_max=70.0,
             matrix_speed_min=0.2,
             matrix_speed_step=0.2,
@@ -1034,7 +1036,7 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(m["Turbulence_MinTurbulenceThresholdCoefficient"], "0.15")
         self.assertEqual(m["Turbulence_TurbulenceThresholdForPowerDensity"], "1.8")
         self.assertEqual(m["MatrixDimensions_DirectionMaxValue"], "360.0")
-        self.assertEqual(m["MatrixDimensions_DirectionStep"], "2.0")
+        self.assertEqual(m["MatrixDimensions_DirectionStep"], "1.0")
         self.assertEqual(m["MatrixDimensions_SpeedMaxValue"], "70.0")
         self.assertEqual(m["MatrixDimensions_SpeedMinValue"], "0.2")
         self.assertEqual(m["MatrixDimensions_SpeedStep"], "0.2")
@@ -1463,13 +1465,14 @@ class TestParameterSemanticsGuard(unittest.TestCase):
         self.assertIn("--compute-iec", res.message)
 
     def test_legal_values_pass(self):
+        good = {"MatrixDimensions_DirectionStep": "1"}
         self.assertIsNone(si._guard_parameter_semantics(
-            {"Global_ParallelCore": "4", "Global_ComputeIec": "1"}, "克隆源"))
+            dict(good, Global_ParallelCore="4", Global_ComputeIec="1"), "克隆源"))
         self.assertIsNone(si._guard_parameter_semantics(
-            {"Global_ParallelCore": "1", "Global_ComputeIec": "0"}, "克隆源"))
+            dict(good, Global_ParallelCore="1", Global_ComputeIec="0"), "克隆源"))
         # '4.0' 形态（sqlcmd 数值渲染）按 4 解析，不能误伤
         self.assertIsNone(si._guard_parameter_semantics(
-            {"Global_ParallelCore": "4.0", "Global_ComputeIec": "1.0"}, "克隆源"))
+            dict(good, Global_ParallelCore="4.0", Global_ComputeIec="1.0"), "克隆源"))
 
     # ---- clone 计划级（真实经过守卫，不 mock 掉） ----
 

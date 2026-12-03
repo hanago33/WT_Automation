@@ -92,14 +92,14 @@ class TestSynthesisWriterPin(unittest.TestCase):
 
 
 class TestWraPreflightLargeParkEvidence(unittest.TestCase):
-    def _query(self, *, curt="0", large="0", large_rows=None):
+    def _query(self, *, curt="0", large="0", large_rows=None, dir_step="1"):
         large_rows = large_rows or [[1, 1, 1]]
 
         def query(db, sql):
             if "SELECT c.Id FROM dbo.Cases" in sql:
                 return [["case-1"]]
             if "Global_ParallelCore" in sql and "GROUP BY" not in sql:
-                return [["1", "8", "0", curt, large]]
+                return [["1", "8", "0", curt, large, dir_step]]
             if "dbo.WRAAnalysisLargeParkConfiguration" in sql:
                 return large_rows
             if "dbo.Files f " in sql and "LargeParkFile_Id" in sql:
@@ -160,6 +160,19 @@ class TestWraPreflightLargeParkEvidence(unittest.TestCase):
         checks = {check["name"]: check for check in frame["checks"]}
         for name in ("large_park_config", "large_park_thrust_curve", "large_park_files"):
             self.assertTrue(checks[name]["ok"], checks[name])
+
+    def test_direction_step_one_passes(self):
+        frame = self._run(self._query())
+        checks = {check["name"]: check for check in frame["checks"]}
+        self.assertTrue(checks["direction_step"]["ok"], checks["direction_step"])
+
+    def test_direction_step_other_than_one_blocks_send(self):
+        # 2026-12-03：非 1° 的方向步长会在集群计算时抛 AddValuesAtY，发送前拦下。
+        frame = self._run(self._query(dir_step="10"))
+        self.assertFalse(frame["ok"])
+        failed = {check["name"]: check for check in frame["checks"] if not check["ok"]}
+        self.assertIn("direction_step", failed)
+        self.assertIn("只能取 1°", failed["direction_step"]["detail"])
 
 
 if __name__ == "__main__":

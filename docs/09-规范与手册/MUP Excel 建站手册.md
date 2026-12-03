@@ -1222,7 +1222,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `iec-alpha-sigma` | float | | 默认 0.2 |
 | `iec-turbulence-curtailment-coeff` | float | | 默认 0.0 |
 | `turbulence-max-coeff` / `turbulence-min-coeff` / `turbulence-power-density-threshold` | float | | 默认 5.0 / 0.2 / 1.5 |
-| `matrix-dir-max` / `matrix-dir-step` | float | | 默认 360.0 / 1.0 |
+| `matrix-dir-max` / `matrix-dir-step` | float | | 默认 360.0 / 1.0。**`matrix-dir-step` 只能填 1**（引擎方向网格只对 1° 自洽；留空会继承克隆源或 `dbo.Parameters` 默认键，写库前与发送前都会拦，见 §7.5） |
 | `matrix-speed-max` / `matrix-speed-min` / `matrix-speed-step` | float | | 默认 60.0 / 0.1 / 0.1 |
 | `weibull-method-mapping` / `weibull-method-points` | int | | 默认 2 / 3 |
 | `params` | str | | 高级参数覆盖，格式 `COL=value;COL=value`（白名单数值/bit 列，见 §5.10.1） |
@@ -1955,6 +1955,55 @@ PowerShell 300s 等超时仍在）；需要这条硬边界或用子进程排障�
 错误仍在前，末尾附「已自动尝试 N 次仍未成功」；连续出现请查 sa 账号/远端链路
 与 `sp_who2`，而不是先怀疑工作簿。想把重试关掉或调大：
 `set MUP_SQL_RETRY_ATTEMPTS=1`（关闭）/ `=5`（1–10 之间，非法值直接报错）。
+
+### 7.5 综合矩阵风向步长只能填 1（2026-12-03 增补）
+
+内网第 14 步「发送综合计算」在集群侧失败（`exitCode=8`、`subjects=3`），
+引擎栈是 `AddValuesAtY ← TransferTurbulence ← GetTransferedClimatologyData`，
+异常文本 `GetTableOfValuesAtSpeed: y is not contained in the list`。
+**这不是风速轴的问题**：IL 证实 X 轴才是风速（写入前会钳位），Y 轴是方向。
+
+按与内网同 SHA-256 的本地程序集逐方法核对（`MTDWRServices.dll`、
+`MTDTemplate.dll`）：
+
+1. `GetTransferedClimatologyData` 用**源综合**的 `RegularFrequencyMatrix`
+   建输出湍流矩阵，方向网格是 `0, step, …, 360-step`，`step` 来自
+   `WRAAnalysisParameters.MatrixDimensions_DirectionStep`；
+2. 查找的 y 是目标综合经插值后的方向点（`InterpolateDirections` 用
+   `closestTo` 取整：步长 ≠ 1° 时直接 `Math.Round` 成整数度）；
+3. `AddValuesAtY` 在 `YIndexes` 里以 0.1° 容差严格查找，找不到就抛上面的异常；
+4. `BoundValuesInContainer` 按 `(int)step` 跳格：< 1° 会死循环，> 1° 会漏格/错位。
+
+因此只有 `DirectionStep == 1.0` 是引擎自洽的。风速步长/上限（内网建议改
+`matrix-speed-step` 0.2→0.5、降 `matrix-speed-max`）无法修好这个 Y 轴查找，
+反而会缩小风速覆盖。
+
+自动化链的两道闸：
+
+- **写库前**：`matrix-dir-step` 显式值在 `SynthesisSpec.validate` 拒绝；
+  克隆源/`dbo.Parameters` 默认键继承来的有效值在 `_guard_parameter_semantics`
+  拒绝（fail-closed，不写库）。判定唯一 owner 是 `mup_direction_grid.py`。
+- **发送前**：`wra_preflight` 读目标综合的 `MatrixDimensions_DirectionStep`，
+  非 1 时 `direction_step` 检查失败、不派发。
+
+工作簿 `matrix-dir-step` **留空不等于 1**：克隆行继承克隆源，seed 行走
+`dbo.Parameters` 的 `WRAAnalysisMatrixDimensionsParameters_DirectionStep`。
+建议始终显式填 `1`。排查存量对象（只读）：
+
+```sql
+-- (a) 库默认键
+SELECT [Value] FROM dbo.Parameters
+ WHERE Discriminator='MTDDefaultParameter' AND MTDUserObject_Id IS NULL
+   AND [Key]='WRAAnalysisMatrixDimensionsParameters_DirectionStep';
+-- (b) 目标综合的实际值
+SELECT a.Name, p.MatrixDimensions_DirectionStep
+  FROM dbo.WRAAnalysis a
+  JOIN dbo.WRAAnalysisParameters p ON p.WRAAnalysis_Id=a.Id
+ WHERE a.Name IN (N'综合1', N'综合2', N'综合3', N'综合4');
+```
+
+期望都是 1。综合4（`-Mapping` 后台发送）走同一条引擎路径、同样受该参数约束；
+它的失败不会中断发送链（后台不等待），但同样算不出来，需一并修正参数后重发。
 
 ### 其他坑
 

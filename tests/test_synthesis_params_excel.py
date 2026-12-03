@@ -62,7 +62,7 @@ class TestSynthesisSpecValidation:
             turbulence_min_coeff=0.15,
             turbulence_power_density_threshold=1.8,
             matrix_dir_max=360.0,
-            matrix_dir_step=1.5,
+            matrix_dir_step=1.0,
             matrix_speed_max=70.0,
             matrix_speed_min=0.2,
             matrix_speed_step=0.2,
@@ -93,7 +93,7 @@ class TestSynthesisSpecValidation:
         ({"turbulence_power_density_threshold": -0.5}, "--turbulence-power-density-threshold 必须为非负数"),
         ({"matrix_dir_max": 0.0}, "--matrix-dir-max 必须在 (0, 360] 范围"),
         ({"matrix_dir_max": 361.0}, "--matrix-dir-max 必须在 (0, 360] 范围"),
-        ({"matrix_dir_step": 0.0}, "--matrix-dir-step 必须为正数"),
+        ({"matrix_dir_step": 0.0}, "--matrix-dir-step 必须为正数（引擎方向网格只支持 1°）"),
         ({"matrix_speed_max": 0.0}, "--matrix-speed-max 必须为正数"),
         ({"matrix_speed_min": -0.1}, "--matrix-speed-min 必须为非负数"),
         ({"matrix_speed_min": 60.0, "matrix_speed_max": 50.0}, "--matrix-speed-min 必须小于 --matrix-speed-max"),
@@ -285,8 +285,9 @@ class TestExcelOrchestratorSynthesisParams:
         assert "synthesis" in tables
         assert len(tables["synthesis"]) == 1
         synth = tables["synthesis"][0]
-        # 样例刻意全部用非默认值：这些断言同时证明 Excel→parse→argv 的值没有被
+        # 样例刻意用非默认值：这些断言同时证明 Excel→parse→argv 的值没有被
         # 默认值掩盖（只填默认值时，副本库 SELECT 无法区分通路是否真的生效）。
+        # 例外：matrix-dir-step 引擎只接受 1，样例保留 1.0（见下方断言）。
         assert synth["parallel-core"] == 3
         assert synth["wake-mapping-computation"] == 1
         assert synth["wake-large-park-computation"] == 0
@@ -302,7 +303,8 @@ class TestExcelOrchestratorSynthesisParams:
         assert synth["turbulence-min-coeff"] == 0.3
         assert synth["turbulence-power-density-threshold"] == 2.0
         assert synth["matrix-dir-max"] == 350.0
-        assert synth["matrix-dir-step"] == 1.5
+        # 方向步长不能取非默认值：引擎方向网格只对 1° 自洽（2026-12-03）。
+        assert synth["matrix-dir-step"] == 1.0
         assert synth["matrix-speed-max"] == 55.0
         assert synth["matrix-speed-min"] == 0.5
         assert synth["matrix-speed-step"] == 0.2
