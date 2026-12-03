@@ -16030,7 +16030,7 @@ class LauncherApp:
                 "master",
                 "SET NOCOUNT ON; SELECT CASE WHEN DB_ID(N'{}') IS NULL "
                 "THEN '0' ELSE '1' END;".format(escaped),
-                timeout=30)
+                timeout=30, read_only=True)
         except Exception:  # noqa: BLE001
             return None
         if not ok:
@@ -16057,7 +16057,7 @@ class LauncherApp:
                 name,
                 "SET NOCOUNT ON; SELECT CAST(COUNT(*) AS VARCHAR(20)) "
                 "FROM dbo.Identities WHERE Discriminator = N'MUPUserObject';",
-                timeout=30)
+                timeout=30, read_only=True)
         except Exception:  # noqa: BLE001
             return None
         if not ok:
@@ -16096,7 +16096,7 @@ class LauncherApp:
                 "WHERE state_desc = N'ONLINE' AND database_id > 4 "
                 "AND name NOT IN (N'master', N'model', N'msdb', N'tempdb', "
                 "N'distribution') ORDER BY name;",
-                timeout=30)
+                timeout=30, read_only=True)
             if ok:
                 names = [line.strip() for line in (out or "").splitlines()
                          if line.strip()]
@@ -16882,7 +16882,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         if not db or not sql:
             return []
         try:
-            ok, out, err = mup_sql.run_sql(db, sql, timeout=6)
+            ok, out, err = mup_sql.run_sql(db, sql, timeout=6, read_only=True)
         except Exception as exc:  # noqa: BLE001 —— 配置类异常同样降级手输
             ok, out, err = False, "", str(exc)
         if not ok:

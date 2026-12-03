@@ -426,8 +426,9 @@ class TestTestConnection:
         local["mup"] = {"installDir": str(mup_dir),
                         "settings": str(mup_dir / "PROD_MUPSmartClient.ini")}
         import mup_sql
-        monkeypatch.setattr(mup_sql, "run_sql",
-                            lambda db, sql, timeout=120: (True, "MUPLocalDb", ""))
+        monkeypatch.setattr(
+            mup_sql, "run_sql",
+            lambda db, sql, timeout=120, read_only=False: (True, "MUPLocalDb", ""))
         result = mp.test_connection(local)
         assert result["ok"] is True
         names = [c["name"] for c in result["checks"]]
@@ -441,8 +442,9 @@ class TestTestConnection:
         local["mup"] = {"installDir": str(tmp_path), "settings": ""}
         local["hpc"] = {"url": ""}
         import mup_sql
-        monkeypatch.setattr(mup_sql, "run_sql",
-                            lambda db, sql, timeout=120: (False, "", "login failed"))
+        monkeypatch.setattr(
+            mup_sql, "run_sql",
+            lambda db, sql, timeout=120, read_only=False: (False, "", "login failed"))
         result = mp.test_connection(local)
         assert result["ok"] is False
         assert any(c["name"] == "db" and not c["ok"] for c in result["checks"])

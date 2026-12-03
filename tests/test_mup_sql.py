@@ -607,3 +607,153 @@ def test_timeout_message_keeps_the_machine_marker_and_names_the_statement(monkey
     assert "120" in err and "sqlcmd" in err and "MUPDB" in err
     assert "SELECT Id FROM dbo.CFD;" in err          # 语句头（已压成单行）
     assert str(mup_sql.LOCK_TIMEOUT_MS) in err       # 指向「锁不是这里的主因」
+
+
+class TestTransientSqlRetry:
+    """连接级瞬时失败的有界重试（2026-12-03 内网两次 `sqlcmd failed` 事故）。
+
+    事故形状：只读探针的子进程 `returncode != 0` 且 stderr/stdout 全空，
+    上层把它折成 `RuntimeError: sqlcmd failed`，整步/整链失败；手工原样重跑
+    立即成功。这里锁住重试边界：只读可重试；写批次只在登录前失败重试。
+    """
+
+    @staticmethod
+    def _sqlcmd(monkeypatch, attempts="3"):
+        monkeypatch.delenv("MUP_SQL_BACKEND", raising=False)
+        monkeypatch.delenv("MUP_SQL_USER", raising=False)
+        monkeypatch.setenv("MUP_SQL_RETRY_ATTEMPTS", attempts)
+        monkeypatch.setattr(mup_sql, "sqlcmd_path", lambda: "sqlcmd.exe")
+
+    @staticmethod
+    def _proc(returncode=0, stdout=b"", stderr=b""):
+        proc = _FakeProc()
+        proc.returncode = returncode
+        proc.stdout = stdout
+        proc.stderr = stderr
+        return proc
+
+    def _run_sequence(self, monkeypatch, procs, sql="SELECT 1;", read_only=True):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(kwargs["input"])
+            return procs[min(len(calls) - 1, len(procs) - 1)]
+
+        with mock.patch.object(_subprocess, "run", side_effect=fake_run):
+            result = mup_sql.run_sql("MUPDB", sql, read_only=read_only)
+        return result, calls
+
+    def test_read_only_retries_silent_failure_then_succeeds(self, monkeypatch):
+        """内网事故原形：只读语句静默失败一次，第二次成功——链不该失败。"""
+        self._sqlcmd(monkeypatch)
+        sleeps = []
+        monkeypatch.setattr(mup_sql.time, "sleep", sleeps.append)
+        (ok, out, err), calls = self._run_sequence(
+            monkeypatch, [self._proc(returncode=1), self._proc(stdout=b"1\r\n")])
+        assert ok and out == "1" and err == ""
+        assert len(calls) == 2, "只读语句应自动重试一次"
+        assert sleeps == [1.0]
+
+    def test_read_only_gives_up_after_budget_and_reports_attempts(self, monkeypatch):
+        """预算耗尽即停：不无限重试，原始错误保留在前并附尝试次数。"""
+        self._sqlcmd(monkeypatch, attempts="3")
+        sleeps = []
+        monkeypatch.setattr(mup_sql.time, "sleep", sleeps.append)
+        failure = self._proc(returncode=1, stderr=b"Communication link failure")
+        (ok, out, err), calls = self._run_sequence(monkeypatch, [failure])
+        assert not ok and out == ""
+        assert len(calls) == 3
+        assert sleeps == [1.0, 3.0]
+        assert "Communication link failure" in err
+        assert "已自动尝试 3 次" in err
+
+    def test_read_only_does_not_retry_deterministic_sql_error(self, monkeypatch):
+        """语句本身的错误（Msg 208）重试也没用：不消耗重试预算。"""
+        self._sqlcmd(monkeypatch)
+        sleeps = []
+        monkeypatch.setattr(mup_sql.time, "sleep", sleeps.append)
+        (ok, out, err), calls = self._run_sequence(
+            monkeypatch, [self._proc(returncode=1, stderr=b"Msg 208, Invalid object name")])
+        assert not ok and "Invalid object name" in err
+        assert len(calls) == 1 and sleeps == []
+
+    def test_read_only_does_not_retry_query_timeout(self, monkeypatch):
+        """查询超时不是瞬断：重试只会把 120/600 秒再等一遍，不重试。"""
+        self._sqlcmd(monkeypatch)
+        (ok, _out, err), calls = self._run_sequence(
+            monkeypatch,
+            [self._proc(returncode=1,
+                        stderr=b"Timeout expired. The timeout period elapsed")])
+        assert not ok and "Timeout expired" in err
+        assert len(calls) == 1
+
+    def test_write_retries_pre_login_failure(self, monkeypatch):
+        """登录/握手前失败语句尚未执行：写批次也可以安全重试。"""
+        self._sqlcmd(monkeypatch)
+        sleeps = []
+        monkeypatch.setattr(mup_sql.time, "sleep", sleeps.append)
+        (ok, out, err), calls = self._run_sequence(
+            monkeypatch,
+            [self._proc(returncode=1, stderr=b"Login timeout expired"),
+             self._proc(stdout=b"done\r\n")],
+            sql="SET XACT_ABORT ON; BEGIN TRANSACTION; UPDATE dbo.X SET a=1; COMMIT;",
+            read_only=False)
+        assert ok and out == "done"
+        assert len(calls) == 2
+
+    def test_write_does_not_retry_silent_failure(self, monkeypatch):
+        """写批次静默失败分不清 COMMIT 是否已送达：不盲目重放。"""
+        self._sqlcmd(monkeypatch)
+        (ok, out, err), calls = self._run_sequence(
+            monkeypatch, [self._proc(returncode=1)],
+            sql="INSERT INTO dbo.X DEFAULT VALUES;", read_only=False)
+        assert not ok and out == "" and err == ""
+        assert len(calls) == 1
+
+    def test_write_does_not_retry_post_connect_transport_failure(self, monkeypatch):
+        """连接建立后的链路断开可能发生在部分语句之后：写批次不重试。"""
+        self._sqlcmd(monkeypatch)
+        (ok, _out, err), calls = self._run_sequence(
+            monkeypatch,
+            [self._proc(returncode=1, stderr=b"Communication link failure")],
+            sql="INSERT INTO dbo.X DEFAULT VALUES;", read_only=False)
+        assert not ok and "Communication link failure" in err
+        assert len(calls) == 1
+
+    def test_attempts_one_disables_retry(self, monkeypatch):
+        self._sqlcmd(monkeypatch, attempts="1")
+        (ok, _out, _err), calls = self._run_sequence(
+            monkeypatch, [self._proc(returncode=1)])
+        assert not ok and len(calls) == 1
+
+    def test_attempts_env_parsing(self, monkeypatch):
+        monkeypatch.delenv("MUP_SQL_RETRY_ATTEMPTS", raising=False)
+        assert mup_sql.sql_retry_attempts() == mup_sql.DEFAULT_SQL_RETRY_ATTEMPTS
+        monkeypatch.setenv("MUP_SQL_RETRY_ATTEMPTS", " 1 ")
+        assert mup_sql.sql_retry_attempts() == 1
+        monkeypatch.setenv("MUP_SQL_RETRY_ATTEMPTS", "10")
+        assert mup_sql.sql_retry_attempts() == 10
+        for bad in ("0", "11", "-1", "abc", "1.5"):
+            monkeypatch.setenv("MUP_SQL_RETRY_ATTEMPTS", bad)
+            with pytest.raises(RuntimeError):
+                mup_sql.sql_retry_attempts()
+
+    def test_run_sql_many_retries_silent_read_failure(self, monkeypatch):
+        """批量只读探针同样享有重试（链内大量探针走这条通道）。"""
+        self._sqlcmd(monkeypatch)
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(kwargs["input"].decode("utf-8"))
+            if len(calls) == 1:
+                return self._proc(returncode=1)
+            token = calls[0].split("N'", 1)[1].split("-0'", 1)[0]
+            stdout = "A\r\n%s-0\r\nB\r\n%s-1\r\n" % (token, token)
+            return self._proc(stdout=stdout.encode("utf-8"))
+
+        with mock.patch.object(_subprocess, "run", side_effect=fake_run):
+            ok, outs, err = mup_sql.run_sql_many(
+                "MUPDB", ["SELECT a;", "SELECT b;"])
+        assert ok and err == ""
+        assert outs == ["A", "B"]
+        assert len(calls) == 2

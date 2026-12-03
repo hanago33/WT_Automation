@@ -406,14 +406,17 @@ def var_column_width(db: str, probe_sql: str, timeout: int = 120) -> int:
 
 
 def _run_sql(db: str, sql: str, timeout: int = 120,
-             var_width: Optional[int] = None) -> tuple[bool, str, str]:
+             var_width: Optional[int] = None,
+             read_only: bool = False) -> tuple[bool, str, str]:
     """执行 SQL（委托 mup_sql.run_sql，唯一执行 owner；P1-8）。
 
     var_width 非空 ⇒ sqlcmd 后端用 -y <width> 且不带 -W（读变长列，见上面注释）；
     dotnet 后端无显示宽裁剪，run_sql 会忽略该参数。
+    read_only=True 表示只读探针/查询：连接级瞬时失败可安全重试（见 run_sql）。
     """
     try:
-        return mup_sql.run_sql(db, sql, timeout=timeout, var_width=var_width)
+        return mup_sql.run_sql(db, sql, timeout=timeout, var_width=var_width,
+                               read_only=read_only)
     except RuntimeError as exc:
         # 配置类错误保持既有契约：返回 (False, "", 原因)，不抛异常。
         return False, "", str(exc)
@@ -427,7 +430,7 @@ def _decode_console(data: bytes) -> str:
 def _query_rows(db: str, sql: str, timeout: int = 120,
                 var_width: Optional[int] = None) -> list[list[str]]:
     ok, out, err = _run_sql(db, "SET NOCOUNT ON;\n" + sql, timeout=timeout,
-                            var_width=var_width)
+                            var_width=var_width, read_only=True)
     if not ok:
         raise RuntimeError(err or out or "sqlcmd failed")
     rows = []

@@ -970,7 +970,8 @@ def test_connection(profile: str | dict[str, Any] | None = None) -> dict[str, An
         try:
             import mup_sql
             with temporary_env(profile):
-                ok, out, err = mup_sql.run_sql(database, "SELECT DB_NAME() AS db;", timeout=20)
+                ok, out, err = mup_sql.run_sql(database, "SELECT DB_NAME() AS db;",
+                                               timeout=20, read_only=True)
             detail = out.replace("\n", " ") if ok else (err or "查询失败")[:300]
             checks.append({"name": "db", "ok": bool(ok), "detail": detail})
         except Exception as exc:  # noqa: BLE001 —— 自检失败要给人看原因，不吞

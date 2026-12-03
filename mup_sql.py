@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -20,6 +21,8 @@ __all__ = [
     "DEFAULT_DB_NAME",
     "SQL_BACKEND_SQLCMD",
     "SQL_BACKEND_DOTNET",
+    "DEFAULT_SQL_RETRY_ATTEMPTS",
+    "SQL_RETRY_BACKOFF_S",
     "sqlcmd_path",
     "sql_server",
     "default_db_name",
@@ -30,6 +33,7 @@ __all__ = [
     "PS_CONNECTION_AUTH_SNIPPET",
     "decode_console",
     "sql_backend",
+    "sql_retry_attempts",
     "run_sql",
     "run_sql_many",
 ]
@@ -55,6 +59,61 @@ DEFAULT_POWERSHELL = "powershell.exe"
 # 变更锁（Sch-M）。两条路径都已在 MUPLocalDb_sandbox 上实测：写者在 30.1s
 # （sqlcmd）/32.2s（dotnet）拿到 1222，而不是挂满 600 秒。
 LOCK_TIMEOUT_MS = 30000
+
+# 连接级瞬时失败的重试预算（2026-12-03 内网两次事故定的口径）：
+#   事故 1：综合第 11 步 `_guard_wtt_subtree` 的一条 `SELECT COUNT(*)` 报
+#           `RuntimeError: sqlcmd failed`（stderr/stdout 都是空），整步失败；
+#           手工原样重跑 m10 立即成功。
+#   事故 2：绘图第 8 步读站点行时同样报 `无法读取目标库: sqlcmd failed`
+#           （code=db_guard, exit_code=4），手工重跑即成功（按既有对象 skip）。
+# 两次都是**只读探针**在一条本来确定能通的语句上瞬时失败——内网 sa/远端链路
+# 的间歇抖动，不是数据/配置缺陷。这里在唯一 SQL 执行 owner 上做有界重试。
+#
+# 次数含首次尝试：3 = 首次 + 2 次重试；`MUP_SQL_RETRY_ATTEMPTS=1` 关闭重试。
+DEFAULT_SQL_RETRY_ATTEMPTS = 3
+# 退避（秒）：只覆盖子进程启动/连接建立级别的小抖动；不做长等待，避免
+# 一条真失败的语句把全链步骤拖超时。第 3 次起沿用最后一档。
+SQL_RETRY_BACKOFF_S = (1.0, 3.0)
+
+# 明确发生在「登录/握手之前」的连接失败文本（大小写不敏感）：此时语句尚未
+# 执行，读/写批次都可以安全重试。只放**能证明未进语句执行阶段**的特征。
+_PRE_LOGIN_FAILURE_MARKERS = (
+    "login timeout expired",
+    "error locating",           # Error Locating Server/Instance Specified
+    "pre-login handshake",
+    "during the login process",
+    "while establishing a connection to sql server",
+    "server was not found or was not accessible",
+    "could not open a connection to sql server",
+    "cannot generate sspi context",
+    "ssl provider",
+)
+
+# 读语句额外的传输层瞬断特征：可能发生在执行途中，但只读语句重试无副作用。
+# 写批次**不**用这一组——连接可能在 COMMIT 已送达后才断开，盲目重放有重复
+# 写入风险，这一层无法分辨。
+_TRANSPORT_FAILURE_MARKERS = (
+    "network-related or instance-specific error",
+    "tcp provider",
+    "named pipes provider",
+    "sql server network interfaces",
+    "communication link failure",
+    "connection reset",
+    "forcibly closed by the remote host",
+    "the connection is broken",
+    "connection is no longer usable",
+    "transport-level error",
+)
+
+# 超时类文本不作为重试理由：读语句虽无副作用，但重试只会把 120/600 秒再等
+# 一遍。注意判定顺序——"Login timeout expired" 属于连接建立失败，必须先于
+# 本组判定（见 _failure_is_transient）。
+_TIMEOUT_FAILURE_MARKERS = (
+    "timed out:",
+    "timeout expired",
+    "timed out",
+    "execution timeout expired",
+)
 
 
 def sqlcmd_path() -> str:
@@ -230,6 +289,31 @@ def sql_backend() -> str:
     return backend
 
 
+def sql_retry_attempts() -> int:
+    """调用期读取 MUP_SQL_RETRY_ATTEMPTS：连接级瞬时失败的总尝试次数（含首次）。
+
+    未设置/空白 ⇒ DEFAULT_SQL_RETRY_ATTEMPTS(3)。非法值（非整数、<1、>10）
+    直接报错，与 MUP_SQL_BACKEND 的 fail-closed 口径一致——重试预算写错是
+    配置问题，不静默回退。
+    """
+    raw = os.environ.get("MUP_SQL_RETRY_ATTEMPTS")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_SQL_RETRY_ATTEMPTS
+    text = raw.strip()
+    try:
+        attempts = int(text, 10)
+    except ValueError:
+        raise RuntimeError(
+            f"MUP_SQL_RETRY_ATTEMPTS has invalid value {raw!r}; "
+            f"expected an integer between 1 and 10"
+        )
+    if attempts < 1 or attempts > 10:
+        raise RuntimeError(
+            f"MUP_SQL_RETRY_ATTEMPTS must be between 1 and 10 (got {attempts})"
+        )
+    return attempts
+
+
 def sqlclient_exec_script() -> str:
     """dotnet 后端执行脚本（tools/sqlclient_exec.ps1）路径；缺失即报错。"""
     script = Path(__file__).resolve().parent / "tools" / "sqlclient_exec.ps1"
@@ -327,8 +411,70 @@ def _execute_payload(db: str, payload: str, timeout: int,
     return proc.returncode == 0, out, err
 
 
+def _retry_backoff_seconds(attempt: int) -> float:
+    """第 attempt 次尝试失败后的等待秒数（attempt 从 1 起）。"""
+    index = min(max(attempt - 1, 0), len(SQL_RETRY_BACKOFF_S) - 1)
+    return SQL_RETRY_BACKOFF_S[index]
+
+
+def _failure_is_transient(err: str, read_only: bool) -> bool:
+    """这次执行类失败是否值得重试（不抛异常，纯文本判定）。
+
+    · 登录/握手前失败：语句尚未执行，读写都安全重试；
+    · 无任何错误文本：进程静默退出（链路被掐断/被杀的典型形状，2026-12-03
+      内网两次事故都是它），只读语句重试；写批次分不清 COMMIT 是否已送达；
+    · 只读语句额外的传输层瞬断特征；
+    · 超时类文本不重试（判定顺序见下）。
+    """
+    text = (err or "").strip().lower()
+    if not text:
+        return read_only
+    # 顺序重要：Login timeout expired 是连接建立失败，必须先于超时判定。
+    if any(marker in text for marker in _PRE_LOGIN_FAILURE_MARKERS):
+        return True
+    if not read_only:
+        # 写批次只认「登录前失败」。连接可能在 COMMIT 已送达后才断开，
+        # 盲目重放有重复写入风险，这一层无法分辨。
+        return False
+    if any(marker in text for marker in _TIMEOUT_FAILURE_MARKERS):
+        return False
+    return any(marker in text for marker in _TRANSPORT_FAILURE_MARKERS)
+
+
+def _append_retry_note(err: str, attempts: int) -> str:
+    """重试预算耗尽时的补充说明：保留原始 SQL 错误在前，便于继续排障。"""
+    note = ("SQL 连接瞬时失败：已自动尝试 %d 次仍未成功。若这是内网链路短暂抖动，"
+            "可原样重跑本步；连续出现请查 sa 账号/远端链路与 sp_who2。" % attempts)
+    return (err.rstrip() + "\n" + note) if err.strip() else note
+
+
+def _execute_with_retry(db: str, payload: str, timeout: int,
+                        var_width: Optional[int], sql_for_message: str,
+                        *, read_only: bool) -> tuple[bool, str, str]:
+    """在连接级瞬时失败上做有界重试（策略见 _failure_is_transient）。
+
+    每次重试都是完整的一次新子进程（新连接），不重放半截会话。
+    """
+    attempts = sql_retry_attempts()
+    attempt = 0
+    while True:
+        attempt += 1
+        ok, out, err = _execute_payload(db, payload, timeout, var_width,
+                                        sql_for_message)
+        if ok:
+            return ok, out, err
+        if not _failure_is_transient(err, read_only):
+            return ok, out, err
+        if attempt >= attempts:
+            if attempt > 1:
+                err = _append_retry_note(err, attempt)
+            return ok, out, err
+        time.sleep(_retry_backoff_seconds(attempt))
+
+
 def run_sql(db: str, sql: str, timeout: int = 120,
-            var_width: Optional[int] = None) -> tuple[bool, str, str]:
+            var_width: Optional[int] = None,
+            read_only: bool = False) -> tuple[bool, str, str]:
     """统一 SQL 执行接口（唯一 owner）：(ok, stdout, stderr)。
 
     输出契约与 sqlcmd 参数对齐：无表头、去尾随空白、| 分隔；NULL 渲染为字面量
@@ -344,12 +490,19 @@ def run_sql(db: str, sql: str, timeout: int = 120,
     配置类错误（后端非法、sqlcmd 缺失、凭据配置非法、脚本缺失）抛 RuntimeError；
     执行类失败（进程异常/超时/退出码非 0）返回 (False, ...)。
 
+    连接级瞬时失败（2026-12-03 内网两次 `sqlcmd failed` 事故）会按
+    MUP_SQL_RETRY_ATTEMPTS（默认 3 次尝试）重试：read_only=True 表示这批语句
+    只读（SELECT/探针），任何可判定的瞬时失败都可安全重试；read_only=False 是
+    写批次，只在可证明的登录/握手前失败时重试，避免 COMMIT 已送达后重放。
+    重试耗尽时 stderr 末尾附一句尝试次数说明。
+
     每个批次先发 ``SET LOCK_TIMEOUT <LOCK_TIMEOUT_MS>``：被其它会话锁住时 30 秒
     内以 SQL 1222 失败，而不是挂到子进程超时（120s/600s）才被杀。只改锁等待上限，
     隔离级别与正常长查询不受影响；两个后端都走 stdin，前缀对二者一致生效。
     """
     payload = ("SET LOCK_TIMEOUT %d;\n" % LOCK_TIMEOUT_MS) + sql
-    ok, out, err = _execute_payload(db, payload, timeout, var_width, sql)
+    ok, out, err = _execute_with_retry(db, payload, timeout, var_width, sql,
+                                       read_only=read_only)
     return ok, out.strip(), err
 
 
@@ -377,7 +530,8 @@ def run_sql_many(db: str, statements: list[str], timeout: int = 120,
         errors: list[str] = []
         ok_all = True
         for statement in statements:
-            ok, out, err = run_sql(db, statement, timeout=timeout, var_width=var_width)
+            ok, out, err = run_sql(db, statement, timeout=timeout,
+                                   var_width=var_width, read_only=True)
             ok_all = ok_all and ok
             outs.append(out)
             if err and not ok:
@@ -389,9 +543,10 @@ def run_sql_many(db: str, statements: list[str], timeout: int = 120,
         parts.append(statement)
         parts.append("SELECT N'%s-%d';" % (token, index))
     payload = "\n".join(parts)
-    ok, out, err = _execute_payload(
+    ok, out, err = _execute_with_retry(
         db, payload, timeout, var_width,
-        "%s（批量第 1/%d 条）" % (statements[0], len(statements)))
+        "%s（批量第 1/%d 条）" % (statements[0], len(statements)),
+        read_only=True)
     outs = [""] * len(statements)
     found: set[int] = set()
     current = 0

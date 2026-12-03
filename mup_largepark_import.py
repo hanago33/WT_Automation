@@ -225,8 +225,9 @@ def _sql_binary(value: Optional[str]) -> str:
 
 
 def _rows(db: str, sql: str, timeout: int = 120) -> list[list[str]]:
-    """查询多行多列结果，以管道符分割列表返回。"""
-    ok, out, err = mw._run_sql(db, "SET NOCOUNT ON;\n" + sql, timeout=timeout)
+    """查询多行多列结果，以管道符分割列表返回（只读：连接瞬断可安全重试）。"""
+    ok, out, err = mw._run_sql(db, "SET NOCOUNT ON;\n" + sql, timeout=timeout,
+                               read_only=True)
     if not ok:
         raise RuntimeError(err or out or f"sqlcmd 查询失败: {sql[:200]}")
     rows: list[list[str]] = []

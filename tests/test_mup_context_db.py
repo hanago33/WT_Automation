@@ -109,8 +109,9 @@ def _fake_run_sql(monkeypatch, ok=True, out="", err=""):
     """P1-8：执行与解码已上收 mup_sql.run_sql；本层只验证包装契约与库名解析。"""
     calls = []
 
-    def fake(db, sql, timeout=120, var_width=None):
-        calls.append({"db": db, "sql": sql, "timeout": timeout})
+    def fake(db, sql, timeout=120, var_width=None, read_only=False):
+        calls.append({"db": db, "sql": sql, "timeout": timeout,
+                      "read_only": read_only})
         return ok, out, err
 
     monkeypatch.setattr(mup_sql, "run_sql", fake)
@@ -119,8 +120,10 @@ def _fake_run_sql(monkeypatch, ok=True, out="", err=""):
 
 def test_query_parses_rows_from_run_sql(monkeypatch):
     """run_sql 已解码的文本按行/| 切分（解码本身的覆盖在 tests/test_mup_sql.py）。"""
-    _fake_run_sql(monkeypatch, out="版本 (1)\r\n")
+    calls = _fake_run_sql(monkeypatch, out="版本 (1)\r\n")
     assert context_db._query("SELECT 1") == [["版本 (1)"]]
+    # 只读探针标记：连接级瞬时失败可安全重试（2026-12-03 内网事故）。
+    assert calls[0]["read_only"] is True
 
 
 def test_query_wraps_run_sql_failure(monkeypatch):

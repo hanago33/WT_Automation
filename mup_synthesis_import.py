@@ -2158,7 +2158,9 @@ class WritePlan:
 # --- 库内解析 ------------------------------------------------------------------
 
 def _rows(db: str, sql: str, timeout: int = 600) -> list[list[str]]:
-    ok, out, err = mw._run_sql(db, "SET NOCOUNT ON;\n" + sql, timeout=timeout)
+    # 只读解析：连接级瞬时失败可安全重试（2026-12-03 内网综合第 11 步事故）。
+    ok, out, err = mw._run_sql(db, "SET NOCOUNT ON;\n" + sql, timeout=timeout,
+                               read_only=True)
     if not ok:
         raise RuntimeError(err or out or "sqlcmd failed")
     rows = []

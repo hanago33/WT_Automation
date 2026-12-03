@@ -91,7 +91,9 @@ def _query(sql: str, database: str | None = None) -> list[list[str]]:
     # 底层执行统一走 mup_sql.run_sql（P1-8 唯一 owner）：后端选择/argv/凭据全部
     # 由 mup_sql 决定，本模块只保留 SQL 拼装与 ContextDBError 包装契约。
     try:
-        ok, out, err = mup_sql.run_sql(db, "SET NOCOUNT ON; " + sql, timeout=20)
+        # 只读探针：连接级瞬时失败可安全重试（2026-12-03 内网 sqlcmd failed 事故）。
+        ok, out, err = mup_sql.run_sql(db, "SET NOCOUNT ON; " + sql, timeout=20,
+                                       read_only=True)
     except RuntimeError as exc:
         raise ContextDBError(
             f"SQL 配置/凭据错误（MUP_SQL_PASSWORD_FILE 或 MUP_SQLCMD 配置非法）: {exc}"

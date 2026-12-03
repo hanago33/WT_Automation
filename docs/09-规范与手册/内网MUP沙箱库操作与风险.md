@@ -525,6 +525,7 @@ py -3.11 mup_switch_db.py MUPDB_intranet_verify        # 备份 -> 关 MUP -> �
 | `MUP_SQL_USER` | SQL 登录用户名 | 未设 = 集成认证 | 与下一项**必须成对**，只给一个直接报错 |
 | `MUP_SQL_PASSWORD_FILE` | 密码文件（首行即密码，UTF-8） | 未设 | ACL 仅服务账号可读；**不进 argv、不进日志** |
 | `MUP_SQL_BACKEND` | `sqlcmd`（默认）/ `dotnet` | `sqlcmd` | 非法值直接报错，不静默回退；空白值视为未设 |
+| `MUP_SQL_RETRY_ATTEMPTS` | 连接级瞬时失败的总尝试次数（含首次） | `3` | 1–10；`1` 关闭重试；非法值直接报错。只读语句可重试瞬时断开，写批次只在登录/握手前失败时重试 |
 | `MUP_SQLCMD` | sqlcmd 可执行文件路径 | 自动发现 | 显式设置但文件不存在 ⇒ 报错（fail-closed） |
 | `MUP_VAULT_ROOT` / `MUP_DATA_DIR` | Vault 根（**读写**落点） | ini `[data] path` → 盘符探测 → 默认目录 | 可给 base 根或 `local_*` 目录；内网**必设**为沙盒 |
 | `MUP_PROD_VAULT_ROOT` | 生产 Vault 根，**仅用于比对** | 未设 ⇒ 走「有项目产物」启发式，认不出即拒 | 内网**必设**为生产 Vault。**不要填沙盒**——填成沙盒守卫永远判通过 |
@@ -547,6 +548,7 @@ py -3.11 mup_switch_db.py MUPDB_intranet_verify        # 备份 -> 关 MUP -> �
 | `Msg 18456` 登录失败 | 服务账号没有该实例的登录，或认证方式不对 | 见 R4 / 申请单 |
 | `MUP_SQL_USER is set but MUP_SQL_PASSWORD_FILE is not set` | 凭据只给了一半 | 两项成对设置 |
 | `sqlcmd not found` | 内网没有 sqlcmd | 设 `MUP_SQL_BACKEND=dotnet` |
+| 偶发 `RuntimeError: sqlcmd failed`（stderr 为空）/ `无法读取目标库: sqlcmd failed` | sa/远端链路的间歇抖动；2026-12-03 两次内网事故都属此类 | 已在 `mup_sql.run_sql` 做有界重试（`MUP_SQL_RETRY_ATTEMPTS`，默认 3 次）；仍失败时原样重跑本步即可，连续出现再查链路与 `sp_who2` |
 | 写计划直接 `db_guard` 失败（exit 4） | `Identities` 里没有 `MUPUserObject` 行 | 从源库补齐；`--owner-id` 只有气象/地形两条链路支持 |
 | `[FAIL] 无法规划清库集合: ... 没有 MUP schema` | 目标库是空库（或结构不对），本工具不建表 | 让 DBA 用 `RESTORE` 建带 schema 的副本库（见阶段 1a 路线 1） |
 | 清库第一条 `ALTER TABLE ... NOCHECK` 报权限错 | 账号缺副本库内的 `ALTER` 权限 | 见阶段 1b「权限要求」 |
