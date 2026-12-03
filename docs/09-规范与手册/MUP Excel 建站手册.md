@@ -1218,10 +1218,10 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `rews-rotor-segments` | int | | 默认 10 |
 | `extreme-wind-type` | int | | 0=平均风速(10min)，1=阵风(3s) |
 | `extreme-wind-speed` / `extreme-wind-speed-100-years` | float | | 50/100 年回归风速 |
-| `iec-turbulence-method` | int | | |
-| `iec-alpha-sigma` | float | | 默认 0.2 |
-| `iec-turbulence-curtailment-coeff` | float | | 默认 0.0 |
-| `turbulence-max-coeff` / `turbulence-min-coeff` / `turbulence-power-density-threshold` | float | | 默认 5.0 / 0.2 / 1.5 |
+| `iec-turbulence-method` | int | | 留空继承（seed 钉软件默认 0）；显式值会覆盖，见 §7.6 |
+| `iec-alpha-sigma` | float | | 留空继承克隆源/`dbo.Parameters` 默认键（内网生产 0.25）；见 §7.6 |
+| `iec-turbulence-curtailment-coeff` | float | | 留空继承（软件默认 0）；见 §7.6 |
+| `turbulence-max-coeff` / `turbulence-min-coeff` / `turbulence-power-density-threshold` | float | | 留空继承（软件默认 5 / 0.2 / 1.5）；生成工作簿时清空，见 §7.6 |
 | `matrix-dir-max` / `matrix-dir-step` | float | | **必须 360 / 1**（方向轴是完整 360° 圆盘；引擎只认 360°/1°，留空会继承克隆源或 `dbo.Parameters` 默认键，写库前与发送前都会拦，见 §7.5） |
 | `matrix-speed-max` / `matrix-speed-min` / `matrix-speed-step` | float | | 默认 60.0 / 0.1 / 0.1 |
 | `weibull-method-mapping` / `weibull-method-points` | int | | 默认 2 / 3 |
@@ -1962,9 +1962,12 @@ PowerShell 300s 等超时仍在）；需要这条硬边界或用子进程排障�
 
 - 第一层：模板/工作簿 `matrix-dir-step=1.5`，引擎栈
   `AddValuesAtY ← TransferTurbulence ← GetTransferedClimatologyData`，报
-  `GetTableOfValuesAtSpeed: y is not contained in the list`；
-- 第二层（把 step 改成 1 后暴露）：模板/工作簿 `matrix-dir-max=350`，引擎报
-  `Synthesis : 发生一个或多个错误`（AggregateException 只透出外层消息）。
+  `GetTableOfValuesAtSpeed: y is not contained in the list`；改成 1 后该异常消失。
+- 第二层（把 step 改成 1 后暴露）：模板/工作簿 `matrix-dir-max=350`，错误变成
+  `Synthesis : 发生一个或多个错误`（AggregateException 只透出外层消息）。**注意**：
+  当时「综合5（360）成功 / 自动（350）失败」的对照还同时差着 IEC/湍流参数
+  （§7.6），所以 350 缺口只是第二层的嫌疑之一，不是这次泛化错误的已证根因；
+  方向轴必须 360° 是由下面的引擎语义决定的独立约束。
 
 **这不是风速轴的问题**：IL 证实 X 轴才是风速（写入前会钳位），Y 轴是方向。
 
@@ -1976,9 +1979,9 @@ PowerShell 300s 等超时仍在）；需要这条硬边界或用子进程排障�
    构造器也默认 `DirectionMaxValue=360`。
 2. DB 的 `MatrixDimensions_DirectionMaxValue` 由 `MTDWRInputXMLWriter` 原样写进
    提交给引擎的输入 XML。库/工作簿给 350，引擎拿到的方向轴就只有 0..350，
-   **缺 351–360° 段**；气候/湍流跨方向传递一采样到该段就失败，外层泛化成
-   `发生一个或多个错误`。内网对照实验：同一 case 手工 GUI 建的综合（默认 360）
-   一次算通，全自动 4 张（350）全部失败。
+   **缺 351–360° 段**；气候/湍流跨方向传递一旦采样到该段就没有值（可能表现为
+   `发生一个或多个错误`，但该文案是 AggregateException 的外层通用消息，不能单凭
+   它把失败归到这一列）。
 3. `GetTransferedClimatologyData` 用**源综合**的 `RegularFrequencyMatrix`
    建输出湍流矩阵；查找的 y 是目标综合经插值后的方向点
    （`InterpolateDirections` 用 `closestTo`：步长 ≠ 1° 时直接 `Math.Round` 成
@@ -2021,6 +2024,57 @@ SELECT a.Name, p.MatrixDimensions_DirectionMaxValue,
 需要显式把这两列改成 360/1（带备份、可回滚），或完整删除后按修好的工作簿重建。
 综合4（`-Mapping` 后台发送）走同一条引擎路径、同样受这两个参数约束；它的失败
 不会中断发送链（后台不等待），但同样算不出来，需一并修正后重发。
+
+### 7.6 综合 IEC/湍流参数必须继承软件默认（2026-12-03 增补）
+
+内网 2026-12-03 的同一对象对照实验（m1，结构、气候、CFD、元素、机型全部一致）：
+
+| 状态 | IEC 方法 / AlphaSigma / 限功率系数 / 湍流 Max/Min/功率密度 | 结果 |
+|---|---|---|
+| 模板/工作簿写入值 | 1 / 0.25 / 0.15 / 6 / 0.3 / 2 | 集群综合计算失败（`发生一个或多个错误`） |
+| 对齐到 GUI 综合5（软件默认） | 0 / 0.25 / 0 / 5 / 0.2 / 1.5 | 一次算通 |
+
+随后 m1/m4/m10 的 67 列参数整体对齐综合5，m1 重发成功。**结论**：这六列里除
+`IEC_DefaultAlphaSigma`（两边都是 0.25）外的五个值，是这次泛化失败的已证差异源。
+
+这组值不是写者编的，是**模板第 2 行（样例综合行）的样例值**：生成器
+`mup_project_excel_fill._write_workbook` 用 `merged=dict(defaults)` 把模板第 2 行
+合并进每个项目的种子行和克隆行，链再把它们写进 `WRAAnalysisParameters`，覆盖了
+引擎软件默认。与 `matrix-dir-step=1.5`、`matrix-dir-max=350` 是**同一类同源问题**：
+模板样例值成了生产综合的参数。
+
+已落地的结构修复（2026-12-03）：
+
+- `mup_project_excel_fill` 新增 `_SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS`（上述六列），
+  生成工作簿时对种子/克隆行一律压空；用户在「详细设置」里显式给的值仍在行里，
+  不会被压掉。
+- 压空后由写者继承：克隆行继承克隆源；种子行取 `dbo.Parameters` 默认键
+  （IEC 方法另有 `PARAM_PINS` 钉 0）。**不要**把这六列写死成某个项目的值。
+- 样例工作簿 `samples/e2e_fullchain_sample.xlsx` **刻意保留**这组非默认值：它同时
+  被当作 E2E 直跑样例，用来证明 Excel→parse→argv 通路真的生效；生成器压空只
+  影响项目文件夹生成的工作簿，不影响样例直跑。
+
+不把它做成硬闸：这六列在 GUI 里是合法可调项，显式覆盖属于用户口径（会改变物理
+结果），不能因为一次失败就拒绝所有非默认值。排查存量综合（只读）：
+
+```sql
+SELECT a.Name, p.IEC_IECTurbulenceMethod, p.IEC_DefaultAlphaSigma,
+       p.IEC_TurbulenceCoefficientUnderCurtailment,
+       p.Turbulence_MaxTurbulenceThresholdCoefficient,
+       p.Turbulence_MinTurbulenceThresholdCoefficient,
+       p.Turbulence_TurbulenceThresholdForPowerDensity
+  FROM dbo.WRAAnalysis a
+  JOIN dbo.WRAAnalysisParameters p ON p.WRAAnalysis_Id=a.Id
+ WHERE a.Name IN (N'综合1-m1', N'综合4-Mapping');
+SELECT [Key], [Value] FROM dbo.Parameters
+ WHERE Discriminator='MTDDefaultParameter' AND MTDUserObject_Id IS NULL
+   AND [Key] LIKE 'WRAAnalysisIECParameters_%'
+    OR [Key] LIKE 'WRAAnalysisTurbulenceParameters_%';
+```
+
+修复存量对象有两条路：把工作簿这六列清空后**重新生成工作簿并重建综合**，或
+（已有对象、不想重建时）带备份把 `WRAAnalysisParameters` 这六列改回默认键值——
+重跑走 skip/沿用不会更新参数，改工作簿也不影响已落库行。
 
 ### 其他坑
 

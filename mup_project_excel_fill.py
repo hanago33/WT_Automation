@@ -2325,6 +2325,22 @@ _SYNTHESIS_CLONE_SHADOW_COLUMNS = (
     "wind-turbine-type",
 ) + eb.SEED_ONLY_MAPPING_COLUMNS
 
+# 模板第 2 行的样例综合刻意带非默认 IEC/湍流参数（样例工作簿直跑时用来证明
+# Excel→parse→argv 通路真的生效，见 test_synthesis_params_excel）。但生成器把它
+# 当默认行合并进每个项目的种子/克隆行 → 全自动综合写出 1/0.25/0.15/6/0.3/2，
+# 覆盖了引擎软件默认（0/0.25/0/5/0.2/1.5）→ 集群计算失败。2026-12-03 内网对照：
+# 同一综合把参数对齐引擎默认后立即算通。与 dir-step=1.5 / dir-max=350 同源：
+# 样例值不得成为生产综合的参数。生成物统一压空，交给写者继承（clone=源行，
+# seed=dbo.Parameters 默认键；IEC 方法另由 PARAM_PINS 钉 0）。
+_SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS = (
+    "iec-turbulence-method",
+    "iec-alpha-sigma",
+    "iec-turbulence-curtailment-coeff",
+    "turbulence-max-coeff",
+    "turbulence-min-coeff",
+    "turbulence-power-density-threshold",
+)
+
 
 def _shadow_template_defaults(sheet: str, row: dict) -> dict:
     """把「不该继承模板默认值」的列显式压空。
@@ -2355,6 +2371,12 @@ def _shadow_template_defaults(sheet: str, row: dict) -> dict:
         if "use-turbulence" not in row:
             shadowed["use-turbulence"] = None
             changed = True
+        # 样例 IEC/湍流参数不得成为生产综合的参数（2026-12-03 内网综合体失败）：
+        # 种子/克隆行统一压空；用户在详细设置里显式给的 override 在 row 里，保留。
+        for key in _SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS:
+            if key not in row:
+                shadowed[key] = None
+                changed = True
         if row.get("seed"):
             # 种子行不得继承模板里可能残留的 clone-from（两通道互斥，seed 优先）。
             if "clone-from" not in row:

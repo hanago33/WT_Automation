@@ -5753,14 +5753,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--extreme-wind-speed", type=float, default=None, help="极风速 50年回归风速 m/s")
     p.add_argument("--extreme-wind-speed-100-years", type=float, default=None,
                    help="极风速 100年回归风速 m/s")
-    p.add_argument("--iec-turbulence-method", type=int, default=None, help="IEC 湍流方法（整数）")
-    p.add_argument("--iec-alpha-sigma", type=float, default=None, help="IEC 默认 AlphaSigma（默认 0.2）")
+    p.add_argument("--iec-turbulence-method", type=int, default=None,
+                   help="IEC 湍流方法（整数；默认继承克隆源，seed 钉引擎默认 0）")
+    p.add_argument("--iec-alpha-sigma", type=float, default=None,
+                   help="IEC 默认 AlphaSigma（默认继承克隆源/dbo.Parameters 默认键；内网生产 0.25）")
     p.add_argument("--iec-turbulence-curtailment-coeff", type=float, default=None,
-                   help="限功率条件下的湍流贡献系数（默认 0.0）")
-    p.add_argument("--turbulence-max-coeff", type=float, default=None, help="最大湍流阈值系数（默认 5.0）")
-    p.add_argument("--turbulence-min-coeff", type=float, default=None, help="最小湍流阈值系数（默认 0.2）")
+                   help="限功率条件下的湍流贡献系数（默认继承；软件默认 0）")
+    p.add_argument("--turbulence-max-coeff", type=float, default=None,
+                   help="最大湍流阈值系数（默认继承；软件默认 5）")
+    p.add_argument("--turbulence-min-coeff", type=float, default=None,
+                   help="最小湍流阈值系数（默认继承；软件默认 0.2）")
     p.add_argument("--turbulence-power-density-threshold", type=float, default=None,
-                   help="功率密度湍流阈值（默认 1.5）")
+                   help="功率密度湍流阈值（默认继承；软件默认 1.5）")
     p.add_argument("--matrix-dir-max", type=float, default=None, help="矩阵风向最大值（必须 360；方向轴是完整圆盘）")
     p.add_argument("--matrix-dir-step", type=float, default=None, help="矩阵风向步长（默认 1.0）")
     p.add_argument("--matrix-speed-max", type=float, default=None, help="矩阵风速最大值（默认 60.0）")

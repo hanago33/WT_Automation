@@ -2062,6 +2062,47 @@ class TestSynthesisTemplateShadows(unittest.TestCase):
         self.assertIn("use-turbulence", cleared)
         self.assertIsNone(cleared["use-turbulence"])
 
+    def test_template_iec_turbulence_sample_values_do_not_leak(self):
+        """2026-12-03 内网综合体失败的第三类同源根因。
+
+        模板第 2 行（样例工作簿直跑用）刻意带 1/0.25/0.15/6/0.3/2；生成器把它
+        当默认行合并进每个项目的种子/克隆行，链就把这组非默认值写进
+        WRAAnalysisParameters，覆盖引擎软件默认（0/0.25/0/5/0.2/1.5）→ 集群
+        综合计算失败。落盘后这六列必须是空（写者按克隆源/默认键继承）。
+        """
+        import openpyxl
+        out_dir = Path(tempfile.mkdtemp(prefix="synth_iec_shadow_"))
+        self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
+        target = out_dir / "out.xlsx"
+        rows = {"synthesis": [
+            {"site": "DEMO", "name": "综合1", "seed": True},
+            {"site": "DEMO", "name": "综合2", "clone-from": "综合1"},
+        ]}
+        fill._write_workbook(fill.DEFAULT_TEMPLATE, target, rows, [])
+        book = openpyxl.load_workbook(target, read_only=True)
+        self.addCleanup(book.close)
+        ws = book["synthesis"]
+        header = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
+        seen = 0
+        for values in ws.iter_rows(min_row=2, values_only=True):
+            seen += 1
+            row = dict(zip(header, values))
+            for column in fill._SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS:
+                self.assertIn(row.get(column), (None, ""), (column, row))
+        self.assertEqual(seen, 2)
+
+    def test_explicit_iec_override_survives_shadowing(self):
+        """详细设置里显式给的 IEC/湍流参数属于用户口径，不能被压空。"""
+        row = fill._shadow_template_defaults(
+            "synthesis", {"name": "综合1", "seed": True,
+                          "turbulence-max-coeff": 7.0})
+        self.assertEqual(row.get("turbulence-max-coeff"), 7.0)
+        cleared = fill._shadow_template_defaults(
+            "synthesis", {"name": "综合1", "seed": True})
+        for column in fill._SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS:
+            self.assertIn(column, cleared)
+            self.assertIsNone(cleared[column])
+
 
 @unittest.skipUnless(os.path.isdir(EXAMPLE_PATH),
                      "示例项目文件夹不存在（可用 WT_EXCEL_CHAIN_EXAMPLE 覆盖）")
