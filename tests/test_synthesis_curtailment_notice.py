@@ -145,6 +145,7 @@ def _mock_parameters_row(compute_curtailment="0"):
     vals["Global_ParallelCore"] = "4"
     vals["Global_ComputeIec"] = "1"
     # 2026-12-03：引擎方向网格只对 1° 自洽（mup_direction_grid）。
+    vals["MatrixDimensions_DirectionMaxValue"] = "360"
     vals["MatrixDimensions_DirectionStep"] = "1"
     vals["Global_ComputeCurtailment"] = compute_curtailment
     return [vals[c] for c in si.T_PARAMETERS]

@@ -367,7 +367,7 @@ class TestSeedParameterDefaults(unittest.TestCase):
             turbulence_max_coeff=6.5,
             turbulence_min_coeff=0.15,
             turbulence_power_density_threshold=2.2,
-            matrix_dir_max=180.0,
+            matrix_dir_max=360.0,
             matrix_dir_step=1.0,
             matrix_speed_max=45.0,
             matrix_speed_min=0.5,
@@ -392,7 +392,7 @@ class TestSeedParameterDefaults(unittest.TestCase):
         self.assertEqual(row["Turbulence_MaxTurbulenceThresholdCoefficient"], "6.5")
         self.assertEqual(row["Turbulence_MinTurbulenceThresholdCoefficient"], "0.15")
         self.assertEqual(row["Turbulence_TurbulenceThresholdForPowerDensity"], "2.2")
-        self.assertEqual(row["MatrixDimensions_DirectionMaxValue"], "180.0")
+        self.assertEqual(row["MatrixDimensions_DirectionMaxValue"], "360.0")
         self.assertEqual(row["MatrixDimensions_DirectionStep"], "1.0")
         self.assertEqual(row["MatrixDimensions_SpeedMaxValue"], "45.0")
         self.assertEqual(row["MatrixDimensions_SpeedMinValue"], "0.5")

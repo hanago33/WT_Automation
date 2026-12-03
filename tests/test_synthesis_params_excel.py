@@ -91,8 +91,8 @@ class TestSynthesisSpecValidation:
         ({"turbulence_max_coeff": -1.0}, "--turbulence-max-coeff 必须为非负数"),
         ({"turbulence_min_coeff": -0.1}, "--turbulence-min-coeff 必须为非负数"),
         ({"turbulence_power_density_threshold": -0.5}, "--turbulence-power-density-threshold 必须为非负数"),
-        ({"matrix_dir_max": 0.0}, "--matrix-dir-max 必须在 (0, 360] 范围"),
-        ({"matrix_dir_max": 361.0}, "--matrix-dir-max 必须在 (0, 360] 范围"),
+        ({"matrix_dir_max": 0.0}, "--matrix-dir-max 必须为正数（引擎方向轴必须是完整 360° 圆盘）"),
+        ({"matrix_dir_max": 359.0}, "--matrix-dir-max 必须为 360°（当前 359°）：引擎的方向轴是完整 360° 圆盘（0..360-步长）；上限小于 360° 时 351–360° 段没有值，气候/湍流跨方向传递一采样到该段就会失败（综合计算报“发生一个或多个错误”；同 case 手工 GUI 建的综合默认 360° 能算通，全自动 350° 全部失败）。工作簿留空会继承克隆源或 dbo.Parameters 默认键，请显式把 matrix-dir-max 填 360。"),
         ({"matrix_dir_step": 0.0}, "--matrix-dir-step 必须为正数（引擎方向网格只支持 1°）"),
         ({"matrix_speed_max": 0.0}, "--matrix-speed-max 必须为正数"),
         ({"matrix_speed_min": -0.1}, "--matrix-speed-min 必须为非负数"),
@@ -302,7 +302,8 @@ class TestExcelOrchestratorSynthesisParams:
         assert synth["turbulence-max-coeff"] == 6.0
         assert synth["turbulence-min-coeff"] == 0.3
         assert synth["turbulence-power-density-threshold"] == 2.0
-        assert synth["matrix-dir-max"] == 350.0
+        # 方向轴必须是完整 360° 圆盘（2026-12-03 内网 350/360 对照实验）。
+        assert synth["matrix-dir-max"] == 360.0
         # 方向步长不能取非默认值：引擎方向网格只对 1° 自洽（2026-12-03）。
         assert synth["matrix-dir-step"] == 1.0
         assert synth["matrix-speed-max"] == 55.0

@@ -553,7 +553,7 @@ SYNTHESIS_COLUMNS = {
     "turbulence-max-coeff": _col("float", note="最大湍流阈值系数（默认 5.0）"),
     "turbulence-min-coeff": _col("float", note="最小湍流阈值系数（默认 0.2）"),
     "turbulence-power-density-threshold": _col("float", note="功率密度湍流阈值（默认 1.5）"),
-    "matrix-dir-max": _col("float", note="矩阵风向最大值（默认 360.0）"),
+    "matrix-dir-max": _col("float", note="矩阵风向最大值（必须 360；方向轴是完整圆盘）"),
     "matrix-dir-step": _col("float", note="矩阵风向步长（只能填 1；引擎方向网格只对 1° 自洽）"),
     "matrix-speed-max": _col("float", note="矩阵风速最大值（默认 60.0）"),
     "matrix-speed-min": _col("float", note="矩阵风速最小值（默认 0.1）"),
@@ -3042,10 +3042,14 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         if row.get("wind-turbine-type") and row["wind-turbine-type"] not in turbine_names:
             warnings.append("{} wind-turbine-type={!r} 不在 turbine sheet（库内已有该机型可忽略）"
                             .format(where, row["wind-turbine-type"]))
-        # 2026-12-03（内网第 14 步综合计算失败取证）：引擎方向网格只对 1° 自洽，非 1 的
-        # DirectionStep 会在集群算综合时抛 AddValuesAtY（y is not contained in the list）。
+        # 2026-12-03（内网第 14 步综合计算失败取证）：方向轴必须是完整 360° 圆盘、
+        # 步长 1°，非 360/非 1 会在集群算综合时失败（missing 351–360° 段 / AddValuesAtY）。
         # 留空是合法继承（克隆源/DB 默认键，写者与发送预检会再核）；显式值在这里就拦，
         # 避免把库建完、CFD 等完才在写者/发送步失败。判据 owner：mup_direction_grid。
+        if row.get("matrix-dir-max") is not None:
+            max_problem = direction_grid.direction_max_problem(row.get("matrix-dir-max"))
+            if max_problem:
+                errors.append("{} matrix-dir-max {}".format(where, max_problem))
         if row.get("matrix-dir-step") is not None:
             step_problem = direction_grid.direction_step_problem(row.get("matrix-dir-step"))
             if step_problem:

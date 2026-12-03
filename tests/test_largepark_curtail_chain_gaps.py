@@ -92,14 +92,15 @@ class TestSynthesisWriterPin(unittest.TestCase):
 
 
 class TestWraPreflightLargeParkEvidence(unittest.TestCase):
-    def _query(self, *, curt="0", large="0", large_rows=None, dir_step="1"):
+    def _query(self, *, curt="0", large="0", large_rows=None, dir_step="1",
+               dir_max="360"):
         large_rows = large_rows or [[1, 1, 1]]
 
         def query(db, sql):
             if "SELECT c.Id FROM dbo.Cases" in sql:
                 return [["case-1"]]
             if "Global_ParallelCore" in sql and "GROUP BY" not in sql:
-                return [["1", "8", "0", curt, large, dir_step]]
+                return [["1", "8", "0", curt, large, dir_step, dir_max]]
             if "dbo.WRAAnalysisLargeParkConfiguration" in sql:
                 return large_rows
             if "dbo.Files f " in sql and "LargeParkFile_Id" in sql:
@@ -165,6 +166,7 @@ class TestWraPreflightLargeParkEvidence(unittest.TestCase):
         frame = self._run(self._query())
         checks = {check["name"]: check for check in frame["checks"]}
         self.assertTrue(checks["direction_step"]["ok"], checks["direction_step"])
+        self.assertTrue(checks["direction_max"]["ok"], checks["direction_max"])
 
     def test_direction_step_other_than_one_blocks_send(self):
         # 2026-12-03：非 1° 的方向步长会在集群计算时抛 AddValuesAtY，发送前拦下。
@@ -173,6 +175,14 @@ class TestWraPreflightLargeParkEvidence(unittest.TestCase):
         failed = {check["name"]: check for check in frame["checks"] if not check["ok"]}
         self.assertIn("direction_step", failed)
         self.assertIn("只能取 1°", failed["direction_step"]["detail"])
+
+    def test_direction_max_other_than_360_blocks_send(self):
+        # 2026-12-03 内网对照实验：350° 的方向轴上限定 351–360° 段缺值，综合算不出来。
+        frame = self._run(self._query(dir_max="350"))
+        self.assertFalse(frame["ok"])
+        failed = {check["name"]: check for check in frame["checks"] if not check["ok"]}
+        self.assertIn("direction_max", failed)
+        self.assertIn("必须为 360°", failed["direction_max"]["detail"])
 
 
 if __name__ == "__main__":

@@ -570,6 +570,7 @@ def _mock_parameters_row():
     vals["Global_ParallelCore"] = "4"
     vals["Global_ComputeIec"] = "1"
     # 2026-12-03：引擎方向网格只对 1° 自洽（mup_direction_grid），源行按库内合法形态给 1。
+    vals["MatrixDimensions_DirectionMaxValue"] = "360"
     vals["MatrixDimensions_DirectionStep"] = "1"
     return [vals[c] for c in si.T_PARAMETERS]
 
@@ -1465,7 +1466,8 @@ class TestParameterSemanticsGuard(unittest.TestCase):
         self.assertIn("--compute-iec", res.message)
 
     def test_legal_values_pass(self):
-        good = {"MatrixDimensions_DirectionStep": "1"}
+        good = {"MatrixDimensions_DirectionMaxValue": "360",
+                "MatrixDimensions_DirectionStep": "1"}
         self.assertIsNone(si._guard_parameter_semantics(
             dict(good, Global_ParallelCore="4", Global_ComputeIec="1"), "克隆源"))
         self.assertIsNone(si._guard_parameter_semantics(

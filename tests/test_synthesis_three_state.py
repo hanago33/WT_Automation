@@ -42,6 +42,7 @@ def _custom_parameters_row(**custom):
     vals["Global_ParallelCore"] = "4"
     vals["Global_ComputeIec"] = "1"
     # 2026-12-03：引擎方向网格只对 1° 自洽（mup_direction_grid）。
+    vals["MatrixDimensions_DirectionMaxValue"] = "360"
     vals["MatrixDimensions_DirectionStep"] = "1"
     for k, v in custom.items():
         vals[k] = str(v)

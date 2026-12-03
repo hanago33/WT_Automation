@@ -873,8 +873,16 @@ def _guard_parameter_semantics(literals: dict[str, str],
             "（getMemoryEstimation→Parameters.Global.ComputeIec），NULL 的装载语义未定性。"
             "拒绝写库；请显式 --compute-iec 0 或 1（fail-closed，未写库）"
             % (source_label, iec_raw or "NULL"))
-    # 方向步长（2026-12-03，内网第 14 步综合计算失败取证）：引擎方向轴只对 1° 自洽，
-    # 详见 mup_direction_grid。显式值与继承值（克隆源/默认键）都在这里拦。
+    # 方向网格（2026-12-03，内网第 14 步综合计算失败取证）：方向轴必须是完整
+    # 360° 圆盘、步长 1°，详见 mup_direction_grid。显式值与继承值（克隆源/默认键）
+    # 都在这里拦；max 与 step 缺一不可（内网 350°/360° 对照实验）。
+    max_problem = mup_direction_grid.direction_max_problem(
+        literals.get("MatrixDimensions_DirectionMaxValue"))
+    if max_problem:
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            "%s 的 MatrixDimensions_DirectionMaxValue：%s（fail-closed，未写库）"
+            % (source_label, max_problem))
     step_problem = mup_direction_grid.direction_step_problem(
         literals.get("MatrixDimensions_DirectionStep"))
     if step_problem:
@@ -1746,8 +1754,11 @@ class SynthesisSpec:
                     ("turbulence-power-density-threshold", self.turbulence_power_density_threshold)):
             if v is not None and v < 0:
                 issues.append(mw.ImportIssue(mw.ImportCode.INPUT, f"--{k} 必须为非负数"))
-        if self.matrix_dir_max is not None and not (0 < self.matrix_dir_max <= 360):
-            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-dir-max 必须在 (0, 360] 范围"))
+        if self.matrix_dir_max is not None:
+            problem = mup_direction_grid.direction_max_problem(self.matrix_dir_max)
+            if problem:
+                issues.append(mw.ImportIssue(
+                    mw.ImportCode.INPUT, "--matrix-dir-max " + problem))
         if self.matrix_dir_step is not None:
             problem = mup_direction_grid.direction_step_problem(self.matrix_dir_step)
             if problem:
@@ -5750,7 +5761,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--turbulence-min-coeff", type=float, default=None, help="最小湍流阈值系数（默认 0.2）")
     p.add_argument("--turbulence-power-density-threshold", type=float, default=None,
                    help="功率密度湍流阈值（默认 1.5）")
-    p.add_argument("--matrix-dir-max", type=float, default=None, help="矩阵风向最大值（默认 360.0）")
+    p.add_argument("--matrix-dir-max", type=float, default=None, help="矩阵风向最大值（必须 360；方向轴是完整圆盘）")
     p.add_argument("--matrix-dir-step", type=float, default=None, help="矩阵风向步长（默认 1.0）")
     p.add_argument("--matrix-speed-max", type=float, default=None, help="矩阵风速最大值（默认 60.0）")
     p.add_argument("--matrix-speed-min", type=float, default=None, help="矩阵风速最小值（默认 0.1）")

@@ -209,7 +209,7 @@ synthesis,37,iec-turbulence-curtailment-coeff,float,,,限功率条件下的湍�
 synthesis,38,turbulence-max-coeff,float,,,最大湍流阈值系数（默认 5.0）
 synthesis,39,turbulence-min-coeff,float,,,最小湍流阈值系数（默认 0.2）
 synthesis,40,turbulence-power-density-threshold,float,,,功率密度湍流阈值（默认 1.5）
-synthesis,41,matrix-dir-max,float,,,矩阵风向最大值（默认 360.0）
+synthesis,41,matrix-dir-max,float,,,矩阵风向最大值（必须 360；方向轴是完整圆盘）
 synthesis,42,matrix-dir-step,float,,,矩阵风向步长（只能填 1；引擎方向网格只对 1° 自洽）
 synthesis,43,matrix-speed-max,float,,,矩阵风速最大值（默认 60.0）
 synthesis,44,matrix-speed-min,float,,,矩阵风速最小值（默认 0.1）
