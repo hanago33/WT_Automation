@@ -1835,11 +1835,13 @@ GEODATA_NATURE_LABEL = {GEODATA_NATURE_TERRAIN: "地形",
 
 
 def _geodata_catalog_sql(nature: int) -> str:
-    """一次性拉某个类别的 GeoData 目录（Id / Title / 两个来源列）。
+    """一次性拉某个类别的 GeoData 目录（Id / Title / 两个来源列 / FootprintJSON）。
 
     Title 是用户可输文本，必须走 sqlcmd 的文本净化口径（`|` → `¦`、去 CR/LF）：
     否则标题里的 `|` 会被 sqlcmd 当成分列符 → 整行错列 → 目录条目解析成错值
     （W6 已复现）。净化 helper 与 mup_environment_library.sql_text_expr 同源。
+    FootprintJSON 也走同一净化通道：覆盖判定只认这份 WGS84 外框
+    （`mup_environment_library.scan_db` 的口径；本机实测整段 242 B 级）。
 
     惰性导入：mup_environment_library 在导入链上位于 mup_section_readiness 之后，
     本模块顶层再导入它会把「Excel 构建 → 资料库扫描」的依赖方向拉成环，
@@ -1848,9 +1850,11 @@ def _geodata_catalog_sql(nature: int) -> str:
     from mup_environment_library import sql_text_expr
     return ("SELECT ISNULL(CAST(g.Id AS varchar(80)),''), {title}, "
             "ISNULL(CAST(g.OGCStream_Id AS varchar(80)),''), "
-            "ISNULL(CAST(g.File_Id AS varchar(80)),'') "
+            "ISNULL(CAST(g.File_Id AS varchar(80)),''), {footprint} "
             "FROM dbo.GeoData g WHERE g.Nature = {nature} ORDER BY g.Title, g.Id;".format(
-                title=sql_text_expr("g.Title"), nature=int(nature)))
+                title=sql_text_expr("g.Title"),
+                footprint=sql_text_expr("g.FootprintJSON"),
+                nature=int(nature)))
 
 
 def _geodata_text(value: Any) -> str:
@@ -1867,14 +1871,20 @@ def _geodata_selector_key(value: Any) -> str:
 
 
 def geodata_catalog(query_rows: Callable, db: str, nature: int) -> list[dict]:
-    """一次查询 → 该类别的 GeoData 目录条目列表（纯逻辑，可注入假 query_rows 测）。"""
+    """一次查询 → 该类别的 GeoData 目录条目列表（纯逻辑，可注入假 query_rows 测）。
+
+    `footprint_json` 是入库的 WGS84 外包框原文（`dbo.GeoData.FootprintJSON`）；
+    没有/解析不了时为空串——覆盖判定必须把它当 unknown，不能当「已覆盖」。
+    旧假读通道只吐 4 列时补空列，保持既有测试与老列形状可用。
+    """
     rows = query_rows(db, _geodata_catalog_sql(nature))
     catalog: list[dict] = []
     for row in rows or []:
         cells = [_geodata_text(cell) for cell in list(row)]
-        cells += [""] * (4 - len(cells))
+        cells += [""] * (5 - len(cells))
         catalog.append({"id": cells[0], "title": cells[1],
-                        "ogc_stream_id": cells[2], "file_id": cells[3]})
+                        "ogc_stream_id": cells[2], "file_id": cells[3],
+                        "footprint_json": cells[4]})
     return catalog
 
 
@@ -1919,21 +1929,25 @@ def _safe_error_text(exc: Any, limit: int = 300) -> str:
 
 def validate_geodata_selectors(rows: list[dict], sheet: str, nature: int,
                                query_rows: Optional[Callable], db: Optional[str],
-                               errors: list, warnings: list) -> None:
-    """校验某 sheet 的 geodata 列（硬错误写进 errors，库不可达写进 warnings）。"""
+                               errors: list, warnings: list) -> Optional[list[dict]]:
+    """校验某 sheet 的 geodata 列（硬错误写进 errors，库不可达写进 warnings）。
+
+    返回本次拉到的目录（同一 sheet 只查一次库）；离线/库不可达返回 None。
+    调用方（roughness 覆盖判定）复用这份目录，避免第二次查库。
+    """
     if query_rows is None or not db:
-        return
+        return None
     wanted = [(row, str(row.get("geodata") or "").strip()) for row in rows or []]
     wanted = [(row, text) for row, text in wanted if text]
     if not wanted:
-        return
+        return None
     label = GEODATA_NATURE_LABEL.get(int(nature), "资料")
     try:
         catalog = geodata_catalog(query_rows, db, nature)
     except Exception as exc:  # noqa: BLE001 —— 读不到库不等于条目不存在，不硬拦
         warnings.append("{} 资料库校验跳过：读不到 {} 的 GeoData 目录（{}）".format(
             sheet, label, _safe_error_text(exc)))
-        return
+        return None
     for row, selector in wanted:
         where = "{} 第 {} 行".format(sheet, row.get("_row"))
         status, _entry, count = resolve_geodata_selector(catalog, selector)
@@ -1949,6 +1963,332 @@ def validate_geodata_selectors(rows: list[dict], sheet: str, nature: int,
             errors.append("{} geodata={!r}：命中的资料库行既无 OGCStream_Id 也无 "
                           "File_Id，没有可挂载的来源，请改选已登记的条目"
                           .format(where, selector))
+    return catalog
+
+
+# 计算域口径与建站/预览②一致（Router = 1.2·√2·R + 2000 m；R = 站点内圈半径）。
+_DOMAIN_ROUTER_FACTOR = 1.2 * math.sqrt(2.0)
+_DOMAIN_MARGIN_M = 2000.0
+_ROUGHNESS_COVERAGE_UNKNOWN_BASIS = (
+    "unknown 不等于已覆盖：MUP Mapping 需要计算区域内每一处都有 surf")
+
+
+def _num_cell(value: Any) -> Optional[float]:
+    """单元格 → float；空/布尔/解析不了返回 None（不把脏值当 0）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _mapping_rect_projected(tables: dict, site: str,
+                            default_site: Optional[str]) -> Optional[tuple]:
+    """该站点所有绘图行的投影外包框 (min_x, min_y, max_x, max_y)。
+
+    多站点且绘图行没填 site 时跳过（不猜归属）；没有绘图行返回 None，
+    调用方退回「中心 ± Router」。
+    """
+    xs: list[float] = []
+    ys: list[float] = []
+    for row in tables.get("mapping") or []:
+        row_site = str(row.get("site") or "").strip()
+        if not row_site:
+            if default_site is None:
+                continue
+            row_site = default_site
+        if row_site != site:
+            continue
+        nw_x, nw_y = _num_cell(row.get("nw-x")), _num_cell(row.get("nw-y"))
+        se_x, se_y = _num_cell(row.get("se-x")), _num_cell(row.get("se-y"))
+        if None in (nw_x, nw_y, se_x, se_y):
+            continue
+        xs.extend([nw_x, se_x])
+        ys.extend([nw_y, se_y])
+    if not xs:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _db_site_geometry(query_rows: Callable, db: str, site: str) -> Optional[dict]:
+    """库里既有站点的中心/半径/投影 WKT（只读；站点行缺几何时的兜底）。
+
+    Projection 是库内文本、可能带换行：走 sql_text_expr 净化（折行变空格），
+    否则 sqlcmd 的一行结果会被折行拆开、整行错列。
+    """
+    from mup_environment_library import sql_text_expr
+    rows = query_rows(
+        db,
+        "SELECT CenterX, CenterY, ISNULL(Radius,0), " + sql_text_expr("Projection") +
+        " FROM dbo.Sites WHERE " + mw._sql_name_or_id("Name", "Id", site) + ";")
+    if not rows:
+        return None
+    cells = list(rows[0]) + [None] * (4 - len(list(rows[0])))
+    return {"center_x": _num_cell(cells[0]), "center_y": _num_cell(cells[1]),
+            "radius": _num_cell(cells[2]), "projection": str(cells[3] or "")}
+
+
+def _wkt_domain_bbox(wkt: str, center_x: float, center_y: float, radius: float,
+                     rect: Optional[tuple]) -> Optional[dict]:
+    """站点 WKT（Transverse_Mercator）→ 计算域 WGS84 外框。
+
+    与 `mup_environment_plan.domain_bbox` 同一矩形口径（绘图框优先，否则
+    中心 ± Router）；反算复用 `mup_context_db.projected_to_geographic`（唯一入口）。
+    """
+    try:
+        from mup_context_db import projected_to_geographic
+    except Exception:  # noqa: BLE001 —— 纯校验环境里缺依赖时按 unknown
+        return None
+    if rect is not None:
+        min_x, min_y, max_x, max_y = rect
+    else:
+        outer = _DOMAIN_ROUTER_FACTOR * float(radius) + _DOMAIN_MARGIN_M
+        min_x, min_y = float(center_x) - outer, float(center_y) - outer
+        max_x, max_y = float(center_x) + outer, float(center_y) + outer
+    lons: list[float] = []
+    lats: list[float] = []
+    for x in (min_x, max_x):
+        for y in (min_y, max_y):
+            point = projected_to_geographic(wkt, x, y)
+            if point is None:
+                return None
+            lons.append(float(point[0]))
+            lats.append(float(point[1]))
+    return {"west": min(lons), "south": min(lats),
+            "east": max(lons), "north": max(lats)}
+
+
+def _site_domain_bbox(tables: dict, site: str, default_site: Optional[str],
+                      query_rows: Callable, db: str) -> tuple[Optional[dict], str]:
+    """站点计算域 → (WGS84 外框, 无法核实的原因)。
+
+    数据优先级：site 页（工作簿声明的中心/半径/epsg）> 库内 Sites 行
+    （中心/半径/Projection WKT）。epsg 有内置模板族：换算与预览②同一套；
+    只有 WKT 时走 `mup_context_db` 反算。两者都没有 = unknown（绝不默认通过）。
+    """
+    site_row = next((row for row in tables.get("site") or []
+                     if str(row.get("name") or "").strip() == site), None)
+    center_x = _num_cell(site_row.get("center-x")) if site_row else None
+    center_y = _num_cell(site_row.get("center-y")) if site_row else None
+    radius = _num_cell(site_row.get("radius")) if site_row else None
+    epsg = None
+    if site_row is not None and site_row.get("epsg") not in (None, ""):
+        try:
+            epsg = int(site_row.get("epsg"))
+        except (TypeError, ValueError):
+            epsg = None
+    rect = _mapping_rect_projected(tables, site, default_site)
+    projection = ""
+    read_reason = ""
+    if center_x is None or center_y is None or radius is None or epsg is None:
+        try:
+            db_geom = _db_site_geometry(query_rows, db, site)
+        except Exception as exc:  # noqa: BLE001 —— 读不到库不等于覆盖失败
+            db_geom = None
+            read_reason = "库内站点投影读取失败（{}）".format(
+                _safe_error_text(exc))
+        if db_geom is not None:
+            center_x = center_x if center_x is not None else db_geom["center_x"]
+            center_y = center_y if center_y is not None else db_geom["center_y"]
+            radius = radius if radius is not None else db_geom["radius"]
+            projection = db_geom["projection"]
+    if center_x is None or center_y is None or radius is None or radius <= 0:
+        return None, (read_reason or
+                      "站点「{}」缺计算域中心/内圈半径（site 页与库内都没有）"
+                      .format(site))
+    import mup_environment_plan as mep
+    if epsg is not None:
+        summary = {
+            "domain_center_x": center_x, "domain_center_y": center_y,
+            "domain_outer_radius": _DOMAIN_ROUTER_FACTOR * radius + _DOMAIN_MARGIN_M,
+        }
+        if rect is not None:
+            summary.update({
+                "domain_nw_x": rect[0], "domain_nw_y": rect[1],
+                "domain_se_x": rect[2], "domain_se_y": rect[3],
+            })
+        plan = mep.domain_bbox(summary, epsg)
+        if plan.get("bbox_wgs84") is None:
+            return None, plan.get("note") or "EPSG:{} 无法换算 WGS84".format(epsg)
+        return plan["bbox_wgs84"], ""
+    if projection.strip():
+        bbox = _wkt_domain_bbox(projection, center_x, center_y, radius, rect)
+        if bbox is not None:
+            return bbox, ""
+        return None, "站点投影 WKT 不是可反算的 Transverse_Mercator"
+    return None, (read_reason or
+                  "站点「{}」缺 epsg/投影（site 页与库内都没有）".format(site))
+
+
+def _roughness_layer_reading(row: dict, catalog: Optional[list[dict]],
+                             base_dirs: list[Path]) -> dict:
+    """一条粗糙度挂载行 → {"title", "bounds", "unknown", "skip"}（只读）。
+
+    · geodata：复用同一次目录查询的 FootprintJSON（WGS84 外框）；
+      条目本身解析失败（missing/ambiguous/no-source）由 selector 校验报硬错，
+      这里 skip，不重复报、也不冒充 unknown。
+    · tif：本项目/本地 tif 的 GeoKeys 范围（`mup_environment_plan.local_raster_bounds`
+      与预览②同源）；读不出投影/范围 = unknown。
+    · source：内置 OGC 源没有可查询 footprint = unknown（不阻断，但绝不当已覆盖）。
+    """
+    selector = str(row.get("geodata") or "").strip()
+    if selector:
+        if catalog is None:
+            return {"title": selector, "bounds": None, "skip": False,
+                    "unknown": "资料库目录不可读，无法核对条目范围"}
+        status, entry, _count = resolve_geodata_selector(catalog, selector)
+        if status != "ok":
+            return {"title": selector, "bounds": None, "skip": True, "unknown": ""}
+        title = str(entry.get("title") or entry.get("id") or selector)
+        raw = str(entry.get("footprint_json") or "").strip()
+        if not raw:
+            return {"title": title, "bounds": None, "skip": False,
+                    "unknown": "条目没有登记 FootprintJSON"}
+        from mup_environment_library import parse_wgs84_bounds
+        bounds = parse_wgs84_bounds(raw)
+        if bounds is None:
+            return {"title": title, "bounds": None, "skip": False,
+                    "unknown": "FootprintJSON 解析不出 WGS84 外框"}
+        return {"title": title, "bounds": bounds, "skip": False, "unknown": ""}
+    tif = str(row.get("tif") or "").strip()
+    if tif:
+        import mup_environment_plan as mep
+        epsg_default = 0
+        if row.get("target-epsg") not in (None, ""):
+            try:
+                epsg_default = int(row.get("target-epsg"))
+            except (TypeError, ValueError):
+                epsg_default = 0
+        resolved = _resolve_path(tif, base_dirs or [])
+        bounds = mep.local_raster_bounds(str(resolved), epsg_default)
+        if bounds is None:
+            return {"title": os.path.basename(tif), "bounds": None, "skip": False,
+                    "unknown": "本地 tif 读不出投影/范围（文件或 GeoKeys）"}
+        return {"title": os.path.basename(tif), "bounds": bounds,
+                "skip": False, "unknown": ""}
+    return {"title": str(row.get("source") or ""), "bounds": None, "skip": False,
+            "unknown": "内置 OGC 源没有可查询的 footprint"}
+
+
+def _bbox_text(bounds: Optional[dict]) -> str:
+    if not bounds:
+        return "?"
+    return "W{} E{} S{} N{}".format(
+        _fmt_num(round(float(bounds["west"]), 4)),
+        _fmt_num(round(float(bounds["east"]), 4)),
+        _fmt_num(round(float(bounds["south"]), 4)),
+        _fmt_num(round(float(bounds["north"]), 4)))
+
+
+def validate_roughness_coverage(tables: dict, query_rows: Optional[Callable],
+                                db: Optional[str], catalog: Optional[list[dict]],
+                                base_dirs: list[Path],
+                                errors: list, warnings: list) -> None:
+    """粗糙度挂载层是否覆盖站点计算域（只读；覆盖判定的 owner 仍是
+    `mup_environment_plan`，这里只做接线，不第二套几何）。
+
+    为什么现在要拦：内网 2026-12-02 综合4 的失败不是 Python 配置问题，而是挂载的
+    粗糙度层不覆盖计算区域（MUP GUI 也显示该区域没有粗糙度）→ 引擎
+    `surf not available locally`，随后 `TransferTurbulence` 找不到 Y 值。这种失败要
+    等到 Mapping 综合跑完才暴露，成本是数小时计算；输入期先按与预览②相同的
+    计算域/FootprintJSON 口径核一遍。
+
+    判定（**unknown 绝不当成已覆盖**）：
+      · geodata 行：用资料库登记的外框；source 为空是设计口径（挂载来源在
+        dbo.DataSource），不是缺配置；
+      · tif 行：读 tif 自身 GeoKeys；
+      · source 行：内置 OGC 源查不到 footprint → 不参与判定（与预览②一致；
+        只有内置源的站点不刷警告，避免把「查不到」冒充「不覆盖」）；
+      · 所有已知层并集完全覆盖计算域 → 通过；
+      · 并集与计算域完全不相交（0%）→ **error**（这一刀下去必然是白算）；
+      · 部分覆盖 → warning（缺口可能在未覆盖区让 Mapping 失败）；
+      · 缺计算域/投影、或所有层都核实不了 → warning（不默认通过）。
+    """
+    if query_rows is None or not db:
+        return
+    site_names = [row.get("name") for row in tables.get("site") or []
+                  if row.get("name")]
+    default_site = site_names[0] if len(site_names) == 1 else None
+    by_site: dict[str, list[dict]] = {}
+    for row in tables.get("roughness") or []:
+        kinds = (bool(row.get("source")), bool(row.get("geodata")),
+                 bool(row.get("tif")))
+        if sum(kinds) != 1:
+            continue  # 三选一冲突已有硬错；不拿脏行做覆盖结论
+        site = str(row.get("site") or default_site or "").strip()
+        if not site:
+            continue  # 缺 site 已有硬错
+        by_site.setdefault(site, []).append(row)
+    for site, rows in by_site.items():
+        domain, reason = _site_domain_bbox(tables, site, default_site,
+                                           query_rows, db)
+        if domain is None:
+            warnings.append(
+                "粗糙度覆盖未核实（站点「{}」）：{}；{}（不会默认通过，"
+                "请在预览②复核计算域与挂载层）".format(
+                    site, reason, _ROUGHNESS_COVERAGE_UNKNOWN_BASIS))
+            continue
+        boxes: list[dict] = []
+        labels: list[str] = []
+        unknown: list[str] = []
+        unknown_reasons: list[str] = []
+        has_registered_layer = False
+        for row in rows:
+            if row.get("geodata") or row.get("tif"):
+                has_registered_layer = True
+            reading = _roughness_layer_reading(row, catalog, base_dirs)
+            if reading["skip"]:
+                continue
+            labels.append(reading["title"])
+            if reading["bounds"] is None:
+                unknown.append(reading["title"])
+                if reading["unknown"]:
+                    unknown_reasons.append(reading["unknown"])
+            else:
+                boxes.append(reading["bounds"])
+        if not labels:
+            continue  # 所有挂载行都没能解析（selector 已报硬错）
+        if not boxes:
+            if not has_registered_layer:
+                # 只有内置 OGC 源：预览②同样不声称覆盖（目录里没有它的
+                # footprint），这里不把「查不到」冒充「不覆盖」，也不刷警告——
+                # MUP 默认源是 GUI 的默认项，逐次 warning 只会淹没真问题。
+                continue
+            warnings.append(
+                "粗糙度覆盖无法核实（站点「{}」）：{} 层挂载都没有可用的范围（{}）；"
+                "{}".format(site, len(labels),
+                            "；".join(unknown_reasons[:3]) or "unknown",
+                            _ROUGHNESS_COVERAGE_UNKNOWN_BASIS))
+            continue
+        import mup_environment_plan as mep
+        state = mep.coverage_state(domain, boxes)
+        unknown_note = (
+            "；另有 {} 层无法核实（{}），可能补上缺口".format(
+                len(unknown), "、".join(unknown[:3]))
+            if unknown else "")
+        layers_text = "、".join(labels[:5])
+        if state["state"] == "covers":
+            continue
+        domain_note = "计算域 {}；挂载层 {}".format(_bbox_text(domain), layers_text)
+        if state["state"] == "outside":
+            errors.append(
+                "粗糙度挂载层不覆盖站点「{}」的计算范围（并集覆盖 0%）：{}。"
+                "MUP Mapping 综合需要计算区域内每处都有 surf；该区域没有粗糙度时"
+                "计算会报 surf not available locally，随后 TransferTurbulence "
+                "找不到 Y 值。请换覆盖该区域的资料库条目/本地 tif（预览②的"
+                "粗糙度覆盖条会显示同一结论）{}".format(
+                    site, domain_note, unknown_note))
+        else:
+            warnings.append(
+                "粗糙度挂载层只覆盖站点「{}」的计算范围约 {:.0f}%：{}。"
+                "未覆盖区的 Mapping 综合可能报 surf not available locally；"
+                "请补充覆盖缺口的分幅或换更大的条目{}".format(
+                    site, (state.get("ratio") or 0.0) * 100.0,
+                    domain_note, unknown_note))
 
 
 def _is_true(value: Any) -> bool:
@@ -2407,8 +2747,13 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         _validate_tile_columns(row, where, ROUGHNESS_TILE_DEG, errors, warnings)
 
     # 资料库条目校验（2026-11-23）：roughness 用 Nature=2，同样只查一次库。
-    validate_geodata_selectors(roughness_rows, "roughness", GEODATA_NATURE_ROUGHNESS,
-                               query_rows, db, errors, warnings)
+    # 同一份目录同时用来核「挂载层是否覆盖站点计算域」（2026-12-03）：
+    # 综合4 的 surf not available locally 就是挂载层没覆盖计算区域，输入期拦下。
+    roughness_catalog = validate_geodata_selectors(
+        roughness_rows, "roughness", GEODATA_NATURE_ROUGHNESS,
+        query_rows, db, errors, warnings)
+    validate_roughness_coverage(
+        tables, query_rows, db, roughness_catalog, base_dirs, errors, warnings)
 
     # 同一站点的第 2+ 行挂载必须 stack=true（否则写库阶段才以 name_exists 失败）。
     _validate_stack_rows(

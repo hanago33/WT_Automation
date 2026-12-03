@@ -590,6 +590,27 @@ CLC100m_2018` 需同时给 `--index-file CLC2018.txt`）。
 都不产生，分幅清单只进报告 `tile_plan.roughness`。真正挂载用 `geodata` + `stack`
 （文件型条目现由 `mup_roughness_import` 的 `MTDSiteEnvironmentFileDataSource` 通路支持）。
 
+**挂载层覆盖计算域（2026-12-03 输入期预检）**：`validate_tables` 在有读通道时，用与
+总控台预览②**同一套**口径核对本次声明的粗糙度挂载层是否覆盖站点计算域。计算域 =
+site 页 `center-x/center-y/radius`（`Router=1.2·√2·R+2000 m`；有 `mapping` 行时优先用
+其 `nw/se` 绘图框）按 `site.epsg` 转 WGS84（site 页缺投影时退回库内
+`Sites.Projection` 的 WKT 反算）；层范围 = `geodata` 条目的 `dbo.GeoData.FootprintJSON`
+或 `tif` 的 GeoKeys 范围，多行取并集。
+
+- 并集 **0% 覆盖** → 硬错误，链停在任何接口调用之前。内网 2026-12-02 综合4 即此形态：
+  MUP Mapping 先报 `surf not available locally`，随后 `TransferTurbulence` 找不到 Y 值；
+  这类失败要等综合跑完才暴露，成本是数小时计算。
+- **部分覆盖** → warning，报文列出覆盖百分比、计算域经纬度范围与挂载层；
+  未覆盖区的 Mapping 仍可能失败。
+- 条目没有 `FootprintJSON`、本地 tif 读不出范围、站点缺坐标/投影 → warning
+  （`unknown` 不默认通过；先在资料库侧补齐范围或用预览②复核）。
+- **只有内置 `source` 行** → 不做覆盖判定（与预览②一致：内置 OGC 源没有可查询的
+  footprint）。这不是「已覆盖」的证明，只是没有可判定的范围。
+
+> `geodata` 行的 `source` 为空是**设计口径**：`source` 与 `geodata` 互斥，实际挂载
+> 来源在 `dbo.DataSource`（`TopographyStream_Id` / `File_Id`）。它不代表缺少配置，
+> 排查覆盖问题时不要改 `source` 列。
+
 **项目本地 tif 一步登记+挂载（2026-11-25）**：`tif` 行由写者 `--tif` 处理——先按
 §5.4.1 的复制登记写 `Files` + `GeoData` 两行（文件复制进副本 vault 的
 `DATAFILES\ROUGHNESS`），再用新条目 Id 走 `--geodata` 挂载。任一步失败会撤掉本次写入：
