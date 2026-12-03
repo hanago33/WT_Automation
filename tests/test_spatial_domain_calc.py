@@ -63,14 +63,18 @@ def test_spatial_point_and_extremes():
 
     cir = res["circles"]
     raw_r = (math.sqrt(2.0) / 2.0) * 13000.0  # ~ 9192.388
-    # R 必须向上取整：MUP 要求四角到站点中心距离 ≤ Sites.Radius（无容差），
-    # 四舍五入会把 R 舍到角点距离以下，绘图元素被判 WrongMainPointPosition。
-    expected_r = math.ceil(raw_r)            # 9193
+    # R 必须向上取整，并额外留 200 m 余量（用户 2026-12-03 口径）：
+    # MUP 要求四角到站点中心距离 ≤ Sites.Radius（无容差），四舍五入会把 R
+    # 舍到角点距离以下；余量太小又会让后续排障反复怀疑几何设置。
+    expected_r = math.ceil(raw_r + 200.0)    # 9393
     assert cir["inner_radius_R"] == expected_r
-    # 几何不变式：正方形四角都在内圆里（含边界）
+    assert cir["corner_margin_m"] == 200.0
+    assert cir["actual_corner_margin_m"] >= 200.0
+    # 几何不变式：正方形四角都在内圆里，且余量不少于 200 m
     for corner in (sq["nw_corner"], sq["se_corner"]):
         dist = math.hypot(corner["x"] - sq["center_x"], corner["y"] - sq["center_y"])
-        assert dist <= cir["inner_radius_R"] + 1e-9, (dist, cir["inner_radius_R"])
+        assert dist <= cir["inner_radius_R"] - 200.0 + 1e-9, (
+            dist, cir["inner_radius_R"])
     expected_outer = round(1.2 * math.sqrt(2.0) * expected_r + 2000.0)
     assert cir["outer_radius_Router"] == expected_outer
 
@@ -193,7 +197,8 @@ def test_injection_into_flow_definitions():
 
         assert s22["actionConfig"]["text"] == "43552948.938"
         assert s23["actionConfig"]["text"] == "5144983.166"
-        assert s24["actionConfig"]["text"] == "19237"
+        # 19437 = 原 19237 + 200 m 余量（推导默认值，2026-12-03）
+        assert s24["actionConfig"]["text"] == "19437"
 
     finally:
         for p in (p1, p2):
@@ -265,7 +270,8 @@ def test_workdir_parser_spatial_integration():
         rc = res["runtime_config"]
         assert rc["domainCenterX"] == "43552948.938"
         assert rc["domainCenterY"] == "5144983.166"
-        assert rc["domainRadiusR"] == "19237"
+        # 19437 = 原 19237 + 200 m 余量（推导默认值，2026-12-03）
+        assert rc["domainRadiusR"] == "19437"
         assert rc["domainNwX"] == "43539346.7"
         assert rc["domainNwY"] == "5158585.4"
         assert rc["domainSeX"] == "43566551.2"

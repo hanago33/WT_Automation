@@ -994,7 +994,9 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 > **绘图范围怎么来（对齐美迪问答与 MUP 帮助）**：`mup_project_excel_fill` 用
 > CoordKit / `wt_spatial_domain_calc` 同一套算法——全部机位+测风塔的包围盒向外扩
 > 2500 m 缓冲、取长边为正方形边长、固定 NW/SE 角点、角点跨度就近 100 m 取整；站点半径
-> R = √2/2×边长（正方形外接圆），**R 向上取整到米**。美迪问答第 1 期 Q4 要求绘图包含
+> **R = ⌈√2/2×边长 + 200 m⌉**（正方形外接圆 + 四角余量；2026-12-03 用户口径，余量只加在
+> R 上、绘图框不缩，`Router` 随 R 同步变大）。旧工作簿/既有站点不会被改写：输入校验与
+> 派发前预检对「四角余量 <200 m」只发 warning（几何仍合法，见下）。美迪问答第 1 期 Q4 要求绘图包含
 > 场区与风机排布、未来可能排布区域、以及（在场区外的）测风塔；第 12 期 Q4 明确绘图高度=
 > 想要的资源图谱高度（通常轮毂高）。绘图元素在**项目投影**下是轴对齐矩形
 > （`Quad_Edge1=(1,0,0)` 东、`Quad_Edge2=(0,1,0)` 北）；MUP 用站点声明的投影把矩形反算
@@ -1006,10 +1008,15 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 > `Trigonometry::PointInCircle` 一致，**没有容差**（旧版留 1 m，放过了超 0.3 m 的框）。
 > MUP 高程作业会逐个元素做这个检查；不通过的元素报
 > `State=WrongMainPointPosition`，高程作业 `Failed(6)`，其下全部 CFD 作业被
-> `Cancel(7)`。两处配套约定：
+> `Cancel(7)`。配套约定：
 > 1. 跨度按步长取整必须**以框中心为基准两角对称内缩**（旧「NW 不动」会把中心挪开半个
->    取整量，19 m 余量抵不过 13.8 m 偏移，四角其一直接出圆）；
-> 2. R 向上取整，避免「R 恰好比角点距离小零点几米」这一半概率的隐性越界。
+>    取整量；当时 19 m 余量抵不过 13.8 m 偏移，四角其一直接出圆。现在推导默认再留
+>    200 m，但对称内缩的规则不变）；
+> 2. R 向上取整，避免「R 恰好比角点距离小零点几米」这一半概率的隐性越界；
+> 3. **R 再留 200 m 余量**（2026-12-03）：内网综合4 现场余量只有 19 m（计算域正方形按
+>    100 m 步长内缩取整产生），虽按四角判据合法，但排障时反复被怀疑。`wt_spatial_domain_calc`
+>    默认余量 `MIN_CORNER_MARGIN_M=200`；旧/手改工作簿由 `validate_tables`（输入期）与
+>    `mup_mapping_readiness`（派发前）提示「余量低于建议 200 m」，只 warning、不阻断。
 >
 > **站内同图识别（2026-12-02 内网重叠网格）**：同名查重（`label` 相等）之外，写者还按
 > **坐标+高度完全相同**判「同一张图」（`Quad_HZCoordType`、原点、两条边、步数、步长、
@@ -1106,10 +1113,12 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 - 预检同时输出**只读证据**（全部只进 warning，不改变 `skipped/ok`）：每个绘图元素的
   `geometry`（`max_corner_m / radius_m / margin_m / step_m / margin_steps / corners`）、
   Surf 的 `Files.Path / RemoteStatus`、首 CFD 的 `PostCFDOutputs.ExecutionStatus /
-  ErrorCode / Date`。`0 <= margin < step` 时 warning 点名余量（例：19 m = 0.19 步），
-  并说明引擎只在元素创建/高程按四角判 `IsInsideCircle`，未发现“单元完整落入圆内/
-  至少 N 单元”的约束，**此提示不代表引擎会因此失败**；`margin < 0` 仍由写者/高程
-  硬拒，预检不新增第二道拦截。Surf 元数据列缺失/读失败、PostCFD 未完成或未知也只
+  ErrorCode / Date`。`0 <= margin < 200 m`（用户 2026-12-03 建议下限）时 warning
+  点名余量（例：19 m = 0.19 步），并说明引擎只在元素创建/高程按四角判
+  `IsInsideCircle`，未发现“单元完整落入圆内/至少 N 单元”的约束，**此提示不代表
+  引擎会因此失败**；`margin < 0` 仍由写者/高程硬拒，预检不新增第二道拦截。
+  输入期的 `validate_tables` 对同一余量给同口径 warning，旧/手改工作簿不必等到
+  派发前才看见。Surf 元数据列缺失/读失败、PostCFD 未完成或未知也只
   warning：DB 行存在 ≠ 计算节点 `LocalFile` 存在，引擎的
   `surf not available locally` 条件是本地文件存在 + 文件名含绘图元素 Id。
 - 派发前只读 `WROutputs.ExecutionStatus/ErrorCode`：`2` 且 `ErrorCode` 空=已有结果、

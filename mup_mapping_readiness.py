@@ -28,7 +28,8 @@ IL 逐条读过）：
   · 几何余量：复用 `mup_mapping_import._load_existing_quad` 与 `MappingSpec`，
     输出 `max_corner_m / radius_m / margin_m / step_m / margin_steps / corners`。
     四角 <= `Sites.Radius` 与写者/高程的 `IsInsideCircle` 同口径、无容差；
-    `0 <= margin < step` 只 warning，`margin < 0` 仍由写者/高程硬拒。
+    `0 <= margin < MIN_CORNER_MARGIN_M`（200 m，用户 2026-12-03 口径）只 warning，
+    `margin < 0` 仍由写者/高程硬拒。
   · Surf 元数据：`Files.Path` / `Files.RemoteStatus`；列缺失/读失败降级为仅文件名
     + warning。
   · PostCFD 终态：首 CFD 的 `PostCFDOutputs.ExecutionStatus/ErrorCode/Date`；
@@ -44,6 +45,9 @@ from __future__ import annotations
 
 import math
 from typing import Any, Callable, Iterable, Optional
+
+# 余量下限与站点推导默认值同源（wt_spatial_domain_calc 是计算域的 owner）。
+from wt_spatial_domain_calc import MIN_CORNER_MARGIN_M
 
 __all__ = [
     "mapping_preflight",
@@ -345,16 +349,18 @@ def _inspect(query_rows: Callable[[str, str], list], db: str, synthesis_id: str,
                 "本预检只报证据，不新增拦截、不改变 skipped/ok 结论。".format(
                     label_text, element_id, geometry["max_corner_m"],
                     geometry["radius_m"], margin))
-        elif margin < step:
+        elif margin + 1e-6 < MIN_CORNER_MARGIN_M:
             _add_warning(
                 facts,
-                "绘图元素 {}({}) 几何余量仅 {:.1f} m（{:.2f} 步）：四角到站点中心"
-                "最大 {:.1f} m，Sites.Radius={:.1f} m，步长 {:.1f} m。引擎只在"
-                "元素创建/高程阶段按四角判 IsInsideCircle（<= Radius，无容差）；"
-                "未发现“单元完整落入圆内/至少 N 单元”的约束，边界步长不会改变"
-                "半径判定。此提示不代表引擎会因此失败。".format(
-                    label_text, element_id, margin, float(steps),
-                    geometry["max_corner_m"], geometry["radius_m"], step))
+                "绘图元素 {}({}) 几何余量仅 {:.1f} m（{:.2f} 步），低于建议下限 "
+                "{:.0f} m：四角到站点中心最大 {:.1f} m，Sites.Radius={:.1f} m，"
+                "步长 {:.1f} m。引擎只在元素创建/高程阶段按四角判 IsInsideCircle"
+                "（<= Radius，无容差），未发现“单元完整落入圆内/至少 N 单元”的"
+                "约束——几何仍合法，此提示不代表引擎会因此失败；但余量过小会让"
+                "后续排障反复怀疑几何设置，建议重新推导计算域或加大 Sites.Radius。"
+                .format(label_text, element_id, margin, float(steps),
+                        MIN_CORNER_MARGIN_M, geometry["max_corner_m"],
+                        geometry["radius_m"], step))
 
     cfd_rows = query_rows(db, _FIRST_CFD_SQL.format(a=_lit(synthesis_id))) or []
     if not cfd_rows:

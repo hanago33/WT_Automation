@@ -132,6 +132,7 @@ import mup_turbine_import as turbine_io  # 机型同名预检/skip/replace 判�
 import mup_vault_write as mvw  # 预检的只读 vault 探针（probe_file）
 import mup_weather_import as mw  # G3 回滚执行通道：接口自己也用 mw._run_sql 跑 rollback.sql
 from mup_weather_import import apply_ok, is_prod_db  # 生产库/白名单守卫的唯一口径
+from wt_spatial_domain_calc import MIN_CORNER_MARGIN_M  # 计算域余量下限的 owner
 
 BASE_DIR = Path(__file__).resolve().parent
 MANIFEST_PATH = BASE_DIR / "chain_manifest.json"
@@ -2291,6 +2292,53 @@ def validate_roughness_coverage(tables: dict, query_rows: Optional[Callable],
                     domain_note, unknown_note))
 
 
+def validate_drawing_margin(tables: dict, warnings: list[str]) -> None:
+    """绘图框四角到站点内圆的余量低于建议值时提前提示（只读、不拦链）。
+
+    余量 = site 页 Radius − max(四角到站点中心的距离，取该站所有 mapping 行并集)。
+    MUP 的判据只有「四角 ≤ Radius、无容差」；余量为正的绘图框按引擎规则合法。
+    但内网综合4 现场只有 19 m（计算域正方形按步长内缩取整产生），排障时反复被
+    怀疑；用户 2026-12-03 口径：默认推导与提示都按 ≥200 m 留富余。
+
+    unknown 处理：site 页缺中心/半径（既有站点重跑只写名字）→ 跳过，不猜；
+    `mup_mapping_readiness` 在派发前还会用库里 Sites.Radius 再核一次。
+    """
+    site_names = [row.get("name") for row in tables.get("site") or []
+                  if row.get("name")]
+    default_site = site_names[0] if len(site_names) == 1 else None
+    for site_row in tables.get("site") or []:
+        site = str(site_row.get("name") or "").strip()
+        if not site:
+            continue
+        center_x = _num_cell(site_row.get("center-x"))
+        center_y = _num_cell(site_row.get("center-y"))
+        radius = _num_cell(site_row.get("radius"))
+        if None in (center_x, center_y, radius):
+            continue  # 几何不全：不拿不完整数据下余量结论
+        rect = _mapping_rect_projected(tables, site, default_site)
+        if rect is None:
+            continue  # 没有可归属的绘图行（或坐标不全）；写者会另行处理
+        far = max(math.hypot(x - center_x, y - center_y)
+                  for x in (rect[0], rect[2]) for y in (rect[1], rect[3]))
+        margin = float(radius) - far
+        if margin >= MIN_CORNER_MARGIN_M - 1e-6:
+            continue
+        if margin < 0:
+            warnings.append(
+                "站点「{}」的绘图框四角已超出内圆：最大角点 {:.1f} m > "
+                "site 页 Radius {:.1f} m。MUP 会在绘图元素创建/高程阶段硬拒"
+                "（IsInsideCircle 无容差）；本预检只提示，不改链序。".format(
+                    site, far, float(radius)))
+        else:
+            warnings.append(
+                "站点「{}」的绘图框四角离内圆仅 {:.1f} m（最大角点 {:.1f} m，"
+                "Radius {:.1f} m），低于建议余量 {:.0f} m。几何仍合法（MUP 只按"
+                "四角 ≤ Radius 判，无容差），但余量过小会让后续排障反复怀疑几何；"
+                "建议重新推导计算域（默认已留 {:.0f} m）或加大 site 页 Radius。"
+                .format(site, margin, far, float(radius), MIN_CORNER_MARGIN_M,
+                        MIN_CORNER_MARGIN_M))
+
+
 def _is_true(value: Any) -> bool:
     """布尔列的真值判定（解析层给 True/False/None，字符串也兼容）。"""
     if value is True:
@@ -2754,6 +2802,9 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
         query_rows, db, errors, warnings)
     validate_roughness_coverage(
         tables, query_rows, db, roughness_catalog, base_dirs, errors, warnings)
+
+    # 绘图框四角到内圆的余量低于 200 m 时提前提示（只 warning；几何合法性归写者）。
+    validate_drawing_margin(tables, warnings)
 
     # 同一站点的第 2+ 行挂载必须 stack=true（否则写库阶段才以 name_exists 失败）。
     _validate_stack_rows(

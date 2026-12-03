@@ -12810,7 +12810,11 @@ class LauncherApp:
             _info_row(sp_frame, "中心坐标 (Xc, Yc)", f"({sq_d.get('center_x', '')}, {sq_d.get('center_y', '')})")
             _info_row(sp_frame, "绘图西北角 (NW)", f"X={nw_pt.get('x', '')}, Y={nw_pt.get('y', '')}")
             _info_row(sp_frame, "绘图东南角 (SE)", f"X={se_pt.get('x', '')}, Y={se_pt.get('y', '')}")
-            _info_row(sp_frame, "WT 内圆半径 (R)", f"{cir_d.get('inner_radius_R', '')} m (正方形外接圆)")
+            _margin_note = ("（正方形外接圆 + 余量 {:.0f} m）".format(
+                float(cir_d["corner_margin_m"]))
+                if cir_d.get("corner_margin_m") is not None else "")
+            _info_row(sp_frame, "WT 内圆半径 (R)", f"{cir_d.get('inner_radius_R', '')} m"
+                                                   f"{_margin_note}")
             _info_row(sp_frame, "WT 规范外圆半径", f"{cir_d.get('outer_radius_Router', '')} m (风程标准 Router=1.2*√2*R+2000m)")
         elif info.get("domain_center_x"):
             _info_row(sp_frame, "中心坐标 (Xc, Yc)", f"({info.get('domain_center_x', '')}, {info.get('domain_center_y', '')})")

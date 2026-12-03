@@ -243,6 +243,22 @@ class GeometryAndEvidenceTest(unittest.TestCase):
         assert "建议缩小绘图" not in joined
         assert result["warnings"], "warning 必须同时出现在顶层结果里"
 
+    def test_margin_above_step_but_below_200m_still_warns(self):
+        """150 m 余量大于 1 个步长，旧口径不提示；用户 2026-12-03 口径仍提示。"""
+        query, _ = self._golden(
+            quad_row=_quad_row(origin_x=40528000, origin_y=4966060,
+                               nb_x=104, step_x=100, nb_y=104, step_y=100),
+            site_row=_site_row(cx=40533200, cy=4971260,
+                               radius=7353.9105243400945 + 150.0))
+        result = mr.mapping_preflight(query, "MUPDB_verify", [SYN])
+        assert result["ok"] is True, result["problems"]
+        facts = result["syntheses"][SYN]
+        geom = facts["mapping_elements"][0]["geometry"]
+        assert geom["margin_m"] == 150.0
+        joined = "\n".join(facts["warnings"])
+        assert "低于建议下限" in joined
+        assert "200" in joined
+
     def test_negative_margin_is_warning_not_second_gate(self):
         query, _ = self._golden(
             quad_row=_quad_row(nb_x=104, step_x=100, nb_y=104, step_y=100),

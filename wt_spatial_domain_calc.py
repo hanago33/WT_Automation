@@ -21,6 +21,14 @@ import argparse
 from typing import List, Dict, Tuple, Optional, Any
 
 
+# 绘图框四角到站点内圆的最小建议余量（2026-12-03 用户口径：至少 200 m）。
+# 内网综合4 现场余量只有 19 m（计算域正方形按步长内缩取整产生），虽然按 MUP 的
+# IsInsideCircle（四角 ≤ Sites.Radius，无容差）仍然合法，但余量太小会让后续
+# 排障反复怀疑几何设置。推导时把内圆半径抬到「正方形外接圆 + 本余量」，绘图框
+# 本身不缩小（缩小只会丢数据）。
+MIN_CORNER_MARGIN_M = 200.0
+
+
 class SpatialPoint:
     """空间点位（机位点或测风塔）"""
     def __init__(self, name: str, x: float, y: float, z: float = 0.0, category: str = "WT"):
@@ -102,22 +110,31 @@ def parse_points_from_input_dir(dir_path: str) -> List[SpatialPoint]:
 def calculate_spatial_domain(
     points: List[SpatialPoint],
     buffer_m: float = 2500.0,
-    round_radius_int: bool = True
+    round_radius_int: bool = True,
+    corner_margin_m: float = MIN_CORNER_MARGIN_M
 ) -> Dict[str, Any]:
     """
     核心空间几何推导计算：
       1. 找出四极边界点与原始包络矩形；
       2. 基础外扩 buffer_m 并取长边构造完全正方形包络（保持中心对称）；
       3. 计算正方形西北角 (NW) 与东南角 (SE)；
-      4. 计算正方形外接圆（WT 内圆计算域）半径 R = (√2 / 2) * L；
+      4. 计算正方形外接圆（WT 内圆计算域）半径
+         R = ceil((√2 / 2) * L + corner_margin_m)，即四角到圆边界至少留
+         corner_margin_m（默认 200 m；用户 2026-12-03 口径，避免余量过小被
+         反复误疑）。绘图框仍用正方形，不因余量缩小；
       5. 计算 Meteodyn WT 规范外圆半径 Router = 1.2 * √2 * R + 2000m。
 
     :param points: 包含机位点和测风塔的点位列表
     :param buffer_m: 外扩缓冲距离（默认 2500 米）
     :param round_radius_int: 是否把半径 R 与 Router 取整为整数米（默认 True）；
-                             R 向上取整（保证四角在圆内），Router 四舍五入
+                             R 向上取整（保证四角在圆内且余量不少于参数值），
+                             Router 四舍五入
+    :param corner_margin_m: 四角到内圆边界的最小余量（默认 200 m，不得为负）
     :return: 包含完整几何结果的字典
     """
+    margin = float(corner_margin_m)
+    if not math.isfinite(margin) or margin < 0.0:
+        raise ValueError("corner_margin_m 必须是非负有限数：{!r}".format(corner_margin_m))
     if not points:
         raise ValueError("输入点位列表为空，无法进行空间计算域推导！")
 
@@ -156,9 +173,12 @@ def calculate_spatial_domain(
     # Trigonometry::PointInCircle）要求四角全部满足「到站点中心距离 ≤ Sites.Radius」，
     # 没有容差；四角距离恰为 raw_r。按四舍五入把 R 舍到 raw_r 以下时，四角会超出零点
     # 几米 → 绘图元素 State=WrongMainPointPosition，高程作业 Failed、下游 CFD 全部
-    # Cancelled（内网 2026-11-27 实测）。向上取整只加不到 1 m，保证内圆真的包住正方形。
+    # Cancelled（内网 2026-11-27 实测）。
+    # 2026-12-03 起再额外抬 corner_margin_m（默认 200 m）：现场 19 m 余量虽合法，
+    # 但太小会让后续排障反复怀疑几何；余量只加在 R 上，绘图框不缩。
     raw_r = (math.sqrt(2.0) / 2.0) * square_side
-    r = float(math.ceil(raw_r)) if round_radius_int else raw_r
+    r = (float(math.ceil(raw_r + margin)) if round_radius_int
+         else raw_r + margin)
 
     # Meteodyn WT 规范外圆半径：Router = 1.2 * √2 * R + 2000m
     raw_r_outer = 1.2 * math.sqrt(2.0) * r + 2000.0
@@ -193,6 +213,9 @@ def calculate_spatial_domain(
             "raw_inner_radius_R": raw_r,
             "outer_radius_Router": r_outer,
             "raw_outer_radius_Router": raw_r_outer,
+            # 请求余量与最终实际余量（取整后只会更大，不会更小）
+            "corner_margin_m": margin,
+            "actual_corner_margin_m": round(r - raw_r, 6),
         }
     }
 
@@ -383,7 +406,9 @@ def format_calculation_report(calc_result: Dict[str, Any]) -> str:
         f"  - 东南角坐标 (SE): X={sq['se_corner']['x']:.1f}, Y={sq['se_corner']['y']:.1f}",
         "-" * 68,
         "【3. WT 双圆半径】",
-        f"  - 内圆半径 (R, 正方形外接圆): {cir['inner_radius_R']:.1f} m (整数米: {int(round(cir['inner_radius_R']))} m)",
+        f"  - 内圆半径 (R = 正方形外接圆 + 余量 {cir.get('corner_margin_m', 0.0):.0f} m): "
+        f"{cir['inner_radius_R']:.1f} m (整数米: {int(round(cir['inner_radius_R']))} m)",
+        f"  - 绘图四角实际余量: {cir.get('actual_corner_margin_m', 0.0):.1f} m",
         f"  - 外圆半径 (Router = 1.2*√2*R + 2000m): {cir['outer_radius_Router']:.1f} m",
         "-" * 68,
         "【4. 自动化流程注入靶点与数值对应表】",
