@@ -1996,8 +1996,8 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             # （Nomapping：14 风机 + 2 塔，不含绘图元素）。不显式给 configuration
             # 会继承模板第 2 行的 CaseElementConfiguration（本 case 17 个，含
             # Mapping1）→ 写者「克隆源元素快照未覆盖所选配置」。
-            # 第 1–3 个综合（m=1/4/10）都不带绘图：wake-mapping-computation 由
-            # _shadow_template_defaults 压空 → 克隆继承源行（Nomapping 源=0），
+            # 第 1–3 个综合（m=1/4/10）都不带绘图：wake-mapping-computation 不在
+            # 克隆行里 → 综合页不合并模板默认 → 克隆继承源行（Nomapping 源=0），
             # 不会继承模板第 2 行的样例值 1。
             clone_row: dict = {"site": site_name, "name": names[index],
                                "description": "{}（克隆 {}，只改 Wohler 指数）".format(
@@ -2308,48 +2308,22 @@ _TEMPLATE_SHADOW_COLUMNS = {
 }
 
 
-# 综合克隆行必须压空的 seed-only 列（2026-12-01）：模板第 2 行是样例 seed 行
-# （seed=TRUE / reference-climatology=M1 / height=80 …），_write_workbook 的
-# merged=dict(defaults) 会把这些值继承进每条克隆行；编排器按 `seed ? --seed :
-# --clone-from` 单选，继承来的 seed=TRUE 会让 -m4/-m10「克隆行」实际跑种子通道
-# （clone-from 被静默丢弃）——内网综合步「多塔必须逐塔指定气象」即由此而来。
-# 写者对这些列在克隆路径一律 INPUT 拒（mup_synthesis_import 的 seed_only），
-# 所以生成边界就必须压空。height 不在写者 seed_only 里，但克隆路径会用它覆盖
-# 克隆源的 SelectHeight（模板 80 是示例数值），同样不能继承。
-# wake-mapping-computation：第 1–3 个综合都不带绘图（Nomapping），未给即克隆
-# 继承源行（源种子显式 0）；模板第 2 行的 1 是样例值，继承进来会让无绘图配置
-# 在写者处 PRECONDITION。2026-12-01 内网第二处失败。
-_SYNTHESIS_CLONE_SHADOW_COLUMNS = (
-    "seed", "height", "wake-mapping-computation", "reference-climatology",
-    "reference-element", "computation-id-from", "extreme-wind-reference",
-    "wind-turbine-type",
-) + eb.SEED_ONLY_MAPPING_COLUMNS
-
-# 模板第 2 行的样例综合刻意带非默认 IEC/湍流参数（样例工作簿直跑时用来证明
-# Excel→parse→argv 通路真的生效，见 test_synthesis_params_excel）。但生成器把它
-# 当默认行合并进每个项目的种子/克隆行 → 全自动综合写出 1/0.25/0.15/6/0.3/2，
-# 覆盖了引擎软件默认（0/0.25/0/5/0.2/1.5）→ 集群计算失败。2026-12-03 内网对照：
-# 同一综合把参数对齐引擎默认后立即算通。与 dir-step=1.5 / dir-max=350 同源：
-# 样例值不得成为生产综合的参数。生成物统一压空，交给写者继承（clone=源行，
-# seed=dbo.Parameters 默认键；IEC 方法另由 PARAM_PINS 钉 0）。
-_SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS = (
-    "iec-turbulence-method",
-    "iec-alpha-sigma",
-    "iec-turbulence-curtailment-coeff",
-    "turbulence-max-coeff",
-    "turbulence-min-coeff",
-    "turbulence-power-density-threshold",
-)
+# 综合页不走「压空清单」：模板第 2 行是样例综合行，它的每个参数都可能是样例
+# （速度网格 55/0.5/0.2、Weibull 3/4、compute-iec 0、compute-curtailment TRUE、
+# 极风 42.5/50.5、altitude 50、parallel-core 3 …）。只压空 IEC 六列不足以挡住
+# 泄漏——2026-12-04 内网重建 m1 后速度/Weibull 被写回样例值，综合再次失败。
+# 唯一可靠的口径是综合页**整页不合并**模板第 2 行（见 `_write_workbook`）：
+# 行里没出现的列一律留空，由写者继承（clone=克隆源行，seed=dbo.Parameters 默认键；
+# IEC 方法另由 PARAM_PINS 钉 0）。
 
 
 def _shadow_template_defaults(sheet: str, row: dict) -> dict:
-    """把「不该继承模板默认值」的列显式压空。
+    """库内条目行（geodata/existing-type）把「文件导入专属列」显式压空。
 
-    模板第 2 行的默认值会经 merged=dict(defaults) 合并进每一行；模板可能是
-    「上一轮生成的工作簿」，上一轮的 tif / index-file / wtg 就在那一行里 →
-    继承进选择行 → validate 判「四选一」失败，或写者拿到错的对照表按错表解码
-    （W6 复审 P1-1 / P2-6）。综合克隆行同理：模板该行是样例 seed 行，seed 与
-    seed-only 列继承进来会把克隆行变成种子行（2026-12-01 内网实测）。
+    这些 sheet 仍会合并模板第 2 行的默认值；模板可能是「上一轮生成的工作簿」，
+    上一轮的 tif / index-file / wtg 就在那一行里 → 继承进选择行 → validate 判
+    「四选一」失败，或写者拿到错的对照表按错表解码（W6 复审 P1-1 / P2-6）。
+    综合页不经过本函数：样例综合行的每个参数都不可信，整页不合并模板默认值。
     行里显式给的值（含 None）优先，这里不覆盖。
 
     返回新 dict：调用方的行字典不被改写（build_rows 的输出保持干净）。
@@ -2363,30 +2337,6 @@ def _shadow_template_defaults(sheet: str, row: dict) -> dict:
             if key not in row:
                 shadowed[key] = None
                 changed = True
-    if sheet == "synthesis":
-        # 模板第 2 行的 use-turbulence 是样例值（False），不是本项目口径；合并进
-        # 每行会让参考塔的标量覆盖按塔显式 true（2026-12-02 内网：两塔只一座用了
-        # 湍流）。本入口从不设置标量（只写 element-use-turbulence），所以统一压空，
-        # 交给写者按「按塔 → 参考行兜底 → TI/TISD 自动」判定。
-        if "use-turbulence" not in row:
-            shadowed["use-turbulence"] = None
-            changed = True
-        # 样例 IEC/湍流参数不得成为生产综合的参数（2026-12-03 内网综合体失败）：
-        # 种子/克隆行统一压空；用户在详细设置里显式给的 override 在 row 里，保留。
-        for key in _SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS:
-            if key not in row:
-                shadowed[key] = None
-                changed = True
-        if row.get("seed"):
-            # 种子行不得继承模板里可能残留的 clone-from（两通道互斥，seed 优先）。
-            if "clone-from" not in row:
-                shadowed["clone-from"] = None
-                changed = True
-        elif row.get("clone-from"):
-            for key in _SYNTHESIS_CLONE_SHADOW_COLUMNS:
-                if key not in row:
-                    shadowed[key] = None
-                    changed = True
     return shadowed if changed else row
 
 
@@ -2416,7 +2366,13 @@ def _write_workbook(template: Path, target: Path, rows: dict, warnings: list) ->
             originals = [cell.value for cell in ws[1]]
             header = [_norm(value) for value in originals]
             defaults: dict = {}
-            if ws.max_row >= 2:
+            # 综合页的模板第 2 行是**样例综合行**，不是本项目默认值：它带着速度网格
+            # 55/0.5/0.2、Weibull 3/4、compute-iec 0、compute-curtailment TRUE、
+            # 极风 42.5/50.5、altitude 50、parallel-core 3 等样例值。合并进生成行
+            # 就是「样例值成为生产综合参数」——2026-12-04 内网重建 m1 后参数被写回
+            # 速度 0.5/0.2/55、Weibull 3/0，综合再次失败。综合行的默认值 owner 是
+            # 写者（clone=源行，seed=dbo.Parameters 默认键），不是模板样例行。
+            if ws.max_row >= 2 and sheet != "synthesis":
                 for key, value in zip(header, [cell.value for cell in ws[2]]):
                     if key:
                         defaults[key] = value

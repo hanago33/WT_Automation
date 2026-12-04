@@ -99,7 +99,9 @@ class TestSynthesisSpecValidation:
         ({"matrix_speed_min": 60.0, "matrix_speed_max": 50.0}, "--matrix-speed-min 必须小于 --matrix-speed-max"),
         ({"matrix_speed_step": 0.0}, "--matrix-speed-step 必须为正数"),
         ({"weibull_method_mapping": -1}, "--weibull-method-mapping 必须为非负整数"),
-        ({"weibull_method_points": -1}, "--weibull-method-points 必须为非负整数"),
+        ({"weibull_method_points": -1}, "--weibull-method-points 必须为正整数（≥1；默认 3）"),
+        # 2026-12-04 内网：0 个拟合点单独即可让综合失败
+        ({"weibull_method_points": 0}, "--weibull-method-points 必须为正整数（≥1；默认 3）"),
     ])
     def test_invalid_params_rejected_fail_closed(self, kwargs, err_text):
         spec = msi.SynthesisSpec(site="DEMO", **kwargs)

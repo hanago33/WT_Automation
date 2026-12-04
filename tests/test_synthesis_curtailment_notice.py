@@ -144,6 +144,8 @@ def _mock_parameters_row(compute_curtailment="0"):
     # 合法形态，否则 build_plan 会先 fail-closed，接线测试到不了限功率提示。
     vals["Global_ParallelCore"] = "4"
     vals["Global_ComputeIec"] = "1"
+    # 2026-12-04：Weibull 拟合点数 0 是非法值（内网实测单独即可让综合失败）。
+    vals["Weibull_MethodPoints"] = "3"
     # 2026-12-03：引擎方向网格只对 1° 自洽（mup_direction_grid）。
     vals["MatrixDimensions_DirectionMaxValue"] = "360"
     vals["MatrixDimensions_DirectionStep"] = "1"

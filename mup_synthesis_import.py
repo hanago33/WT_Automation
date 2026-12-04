@@ -891,6 +891,17 @@ def _guard_parameter_semantics(literals: dict[str, str],
             "与软件默认 0 的对照即此）。拒绝写库；请改回 0（IEC 参照），或同时打开时序"
             "综合（--compute-temporal；克隆路径要求源对象已带时序链接行，--seed 路径用 "
             "--temporal-element 指定参与时序的塔）（fail-closed，未写库）" % source_label)
+    # Weibull 拟合点数（2026-12-04 内网观测）：模板/工作簿把该列写成 0 后重建 m1，
+    # 综合计算失败；0 个拟合点没有可用样本，不是「关闭拟合」的合法表达（None 才是
+    # 未指定）。克隆源/默认键继承来的 0 同样要拦，所以在有效值上判。
+    points = _int_token(literals.get("Weibull_MethodPoints"))
+    if points is not None and points < 1:
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            "%s 的 Weibull_MethodPoints=%s：Weibull 拟合点数为 0（或负），引擎在"
+            "拟合阶段没有可用样本点（2026-12-04 内网观测：该值单独即可让综合失败）。"
+            "拒绝写库；请留空继承软件默认 3，或显式 --weibull-method-points <正整数>"
+            "（fail-closed，未写库）" % (source_label, points))
     # 方向网格（2026-12-03，内网第 14 步综合计算失败取证）：方向轴必须是完整
     # 360° 圆盘、步长 1°，详见 mup_direction_grid。显式值与继承值（克隆源/默认键）
     # 都在这里拦；max 与 step 缺一不可（内网 350°/360° 对照实验）。
@@ -1792,8 +1803,10 @@ class SynthesisSpec:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--matrix-speed-step 必须为正数"))
         if self.weibull_method_mapping is not None and self.weibull_method_mapping < 0:
             issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--weibull-method-mapping 必须为非负整数"))
-        if self.weibull_method_points is not None and self.weibull_method_points < 0:
-            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--weibull-method-points 必须为非负整数"))
+        # 2026-12-04 内网：Weibull_MethodPoints=0（0 个拟合点）单独即可让综合失败；
+        # 拟合点数没有「0 个点」的业务含义，None 才表示继承。
+        if self.weibull_method_points is not None and self.weibull_method_points < 1:
+            issues.append(mw.ImportIssue(mw.ImportCode.INPUT, "--weibull-method-points 必须为正整数（≥1；默认 3）"))
         if self.wohler_exponent is not None and self.wohler_exponent <= 0:
             issues.append(mw.ImportIssue(
                 mw.ImportCode.INPUT, "--wohler-exponent 必须为正数（S-N 曲线斜率参数）"))

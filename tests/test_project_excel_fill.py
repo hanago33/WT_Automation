@@ -2032,76 +2032,97 @@ class TestBuildWorkbookNoFiles(unittest.TestCase):
         self.assertFalse(target.exists())
 
 
-class TestSynthesisTemplateShadows(unittest.TestCase):
-    """2026-12-02 内网：模板第 2 行残留 use-turbulence=False 会灌进每一行。"""
+class TestSynthesisTemplateDefaults(unittest.TestCase):
+    """综合页不得把模板第 2 行（样例综合行）当成默认值。
 
-    def test_template_use_turbulence_residue_is_cleared(self):
-        """生成器从不写标量 use-turbulence：落盘后每行必须是空，交给写者判定。"""
+    历史上这里只压空个别列：use-turbulence（2026-12-02）、IEC/湍流六列
+    （2026-12-03）。2026-12-04 内网又一次证明「列清单」拦不住泄漏——重建 m1 后
+    速度网格被写回 0.5/0.2/55、Weibull 被写成 3/0，综合再次失败。现在综合页
+    整页不合并模板第 2 行；本类锁定这条不变量。
+    """
+
+    def _write(self, rows):
         import openpyxl
         out_dir = Path(tempfile.mkdtemp(prefix="synth_shadow_"))
         self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
         target = out_dir / "out.xlsx"
-        rows = {"synthesis": [{"site": "DEMO", "name": "综合1", "seed": True,
-                               "element-use-turbulence": "M1=true;M2=true"}]}
         fill._write_workbook(fill.DEFAULT_TEMPLATE, target, rows, [])
         book = openpyxl.load_workbook(target, read_only=True)
         self.addCleanup(book.close)
         ws = book["synthesis"]
         header = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
-        values = list(next(ws.iter_rows(min_row=2, max_row=2, values_only=True)))
-        row = dict(zip(header, values))
-        self.assertIsNone(row.get("use-turbulence"), row)
-        self.assertEqual(row.get("element-use-turbulence"), "M1=true;M2=true")
+        out_rows = [dict(zip(header, values))
+                    for values in ws.iter_rows(min_row=2, values_only=True)]
+        return header, out_rows
 
-    def test_explicit_scalar_survives_shadowing(self):
-        """行里显式给的标量优先（含 None），压空只补缺键。"""
-        row = fill._shadow_template_defaults(
-            "synthesis", {"name": "综合1", "use-turbulence": True})
-        self.assertIs(row.get("use-turbulence"), True)
-        cleared = fill._shadow_template_defaults("synthesis", {"name": "综合1"})
-        self.assertIn("use-turbulence", cleared)
-        self.assertIsNone(cleared["use-turbulence"])
-
-    def test_template_iec_turbulence_sample_values_do_not_leak(self):
-        """2026-12-03 内网综合体失败的第三类同源根因。
-
-        模板第 2 行（样例工作簿直跑用）刻意带 1/0.25/0.15/6/0.3/2；生成器把它
-        当默认行合并进每个项目的种子/克隆行，链就把这组非默认值写进
-        WRAAnalysisParameters，覆盖引擎软件默认（0/0.25/0/5/0.2/1.5）→ 集群
-        综合计算失败。落盘后这六列必须是空（写者按克隆源/默认键继承）。
-        """
+    @staticmethod
+    def _template_row():
         import openpyxl
-        out_dir = Path(tempfile.mkdtemp(prefix="synth_iec_shadow_"))
-        self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
-        target = out_dir / "out.xlsx"
-        rows = {"synthesis": [
-            {"site": "DEMO", "name": "综合1", "seed": True},
-            {"site": "DEMO", "name": "综合2", "clone-from": "综合1"},
-        ]}
-        fill._write_workbook(fill.DEFAULT_TEMPLATE, target, rows, [])
-        book = openpyxl.load_workbook(target, read_only=True)
-        self.addCleanup(book.close)
-        ws = book["synthesis"]
-        header = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
-        seen = 0
-        for values in ws.iter_rows(min_row=2, values_only=True):
-            seen += 1
-            row = dict(zip(header, values))
-            for column in fill._SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS:
-                self.assertIn(row.get(column), (None, ""), (column, row))
-        self.assertEqual(seen, 2)
+        book = openpyxl.load_workbook(fill.DEFAULT_TEMPLATE, read_only=True,
+                                      data_only=True)
+        try:
+            ws = book["synthesis"]
+            header = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
+            values = list(next(ws.iter_rows(min_row=2, max_row=2, values_only=True)))
+            return dict(zip(header, values))
+        finally:
+            book.close()
 
-    def test_explicit_iec_override_survives_shadowing(self):
-        """详细设置里显式给的 IEC/湍流参数属于用户口径，不能被压空。"""
-        row = fill._shadow_template_defaults(
-            "synthesis", {"name": "综合1", "seed": True,
-                          "turbulence-max-coeff": 7.0})
-        self.assertEqual(row.get("turbulence-max-coeff"), 7.0)
-        cleared = fill._shadow_template_defaults(
-            "synthesis", {"name": "综合1", "seed": True})
-        for column in fill._SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS:
-            self.assertIn(column, cleared)
-            self.assertIsNone(cleared[column])
+    def test_whole_sample_row_is_not_inherited(self):
+        """行里没出现的列一律留空——不管样例行里写的是什么。"""
+        rows = [{"site": "DEMO", "name": "综合1"},
+                {"site": "DEMO", "name": "综合2"}]
+        header, got = self._write({"synthesis": rows})
+        self.assertEqual(len(got), 2)
+        template = self._template_row()
+        for row_in, row_out in zip(rows, got):
+            for key, template_value in template.items():
+                if template_value in (None, "") or key in row_in:
+                    continue
+                self.assertIn(row_out.get(key), (None, ""),
+                              (key, template_value, row_out.get(key)))
+
+    def test_speed_and_weibull_sample_values_do_not_leak(self):
+        """2026-12-04 内网：这几列是重建 m1 后被写回的样例值。"""
+        _, got = self._write({"synthesis": [{"site": "DEMO", "name": "综合1"}]})
+        row = got[0]
+        for column in ("matrix-speed-min", "matrix-speed-step", "matrix-speed-max",
+                       "weibull-method-mapping", "weibull-method-points"):
+            self.assertIn(row.get(column), (None, ""), (column, row.get(column)))
+
+    def test_engine_flags_and_extreme_wind_sample_values_do_not_leak(self):
+        """样例行的 compute-iec 0 / compute-curtailment TRUE / 极风数值同样不可继承。"""
+        _, got = self._write({"synthesis": [{"site": "DEMO", "name": "综合1"}]})
+        row = got[0]
+        for column in ("compute-iec", "compute-curtailment", "compute-extreme-wind",
+                       "extreme-wind-type", "extreme-wind-speed",
+                       "extreme-wind-speed-100-years", "strong-wind-threshold",
+                       "rews-rotor-segments", "parallel-core", "altitude",
+                       "stability", "use-turbulence"):
+            self.assertIn(row.get(column), (None, ""), (column, row.get(column)))
+
+    def test_explicit_values_survive(self):
+        """行里显式给的值（含 None）优先，压空只影响缺键的列。"""
+        explicit = {"site": "DEMO", "name": "综合1",
+                    "matrix-speed-min": 0.1, "matrix-speed-step": 0.1,
+                    "matrix-speed-max": 60.0,
+                    "weibull-method-mapping": 2, "weibull-method-points": 3,
+                    "iec-turbulence-method": 0, "compute-iec": 1,
+                    "use-turbulence": True}
+        _, got = self._write({"synthesis": [explicit]})
+        row = got[0]
+        for key, value in explicit.items():
+            self.assertEqual(row.get(key), value, key)
+
+    def test_minimal_row_keeps_seed_layout_explicit(self):
+        """综合行自己带的布局字段照常落盘（不是模板默认，是 build_rows 的显式输出）。"""
+        explicit = {"site": "DEMO", "name": "综合1", "seed": True,
+                    "configuration": "Nomapping", "wake-mapping-computation": 1,
+                    "wohler-exponent": 4, "element-height": "M1=80"}
+        _, got = self._write({"synthesis": [explicit]})
+        row = got[0]
+        for key, value in explicit.items():
+            self.assertEqual(row.get(key), value, key)
 
 
 @unittest.skipUnless(os.path.isdir(EXAMPLE_PATH),

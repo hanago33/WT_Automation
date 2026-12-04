@@ -569,6 +569,9 @@ def _mock_parameters_row():
     # 分别为 ≥1 与 0/1；全 0 夹具会先撞 build_plan 的语义守卫。
     vals["Global_ParallelCore"] = "4"
     vals["Global_ComputeIec"] = "1"
+    # 2026-12-04：Weibull 拟合点数 0 是非法值（内网实测单独即可让综合失败）；
+    # 全 0 夹具必须先给库内合法形态，否则会先撞 build_plan 的语义守卫。
+    vals["Weibull_MethodPoints"] = "3"
     # 2026-12-03：引擎方向网格只对 1° 自洽（mup_direction_grid），源行按库内合法形态给 1。
     vals["MatrixDimensions_DirectionMaxValue"] = "360"
     vals["MatrixDimensions_DirectionStep"] = "1"
@@ -1531,6 +1534,34 @@ class TestParameterSemanticsGuard(unittest.TestCase):
                      IEC_IECTurbulenceMethod=raw,
                      Global_ComputeTemporalSynthesis="0"), "克隆源"), raw)
 
+    # ---- Weibull 拟合点数（2026-12-04 内网：0 个拟合点单独即可让综合失败）----
+
+    def test_weibull_points_zero_or_negative_is_rejected(self):
+        for raw in ("0", "0.0", "-1"):
+            res = si._guard_parameter_semantics(
+                {"Global_ParallelCore": "4", "Global_ComputeIec": "1",
+                 "Weibull_MethodPoints": raw}, "克隆源")
+            self.assertIsNotNone(res, raw)
+            self.assertEqual(res.code, mw.ImportCode.PRECONDITION, raw)
+            self.assertIn("Weibull_MethodPoints", res.message)
+            self.assertIn("--weibull-method-points", res.message)
+
+    def test_weibull_points_null_or_missing_is_inherited(self):
+        """NULL/缺列 = 未指定，交给写者继承；不能把「未知」当 0 拦。"""
+        grid = {"MatrixDimensions_DirectionMaxValue": "360",
+                "MatrixDimensions_DirectionStep": "1"}
+        self.assertIsNone(si._guard_parameter_semantics(
+            dict(grid, Global_ParallelCore="4", Global_ComputeIec="1",
+                 Weibull_MethodPoints="NULL"), "克隆源"))
+        self.assertIsNone(si._guard_parameter_semantics(
+            dict(grid, Global_ParallelCore="4", Global_ComputeIec="1"), "克隆源"))
+        self.assertIsNone(si._guard_parameter_semantics(
+            dict(grid, Global_ParallelCore="4", Global_ComputeIec="1",
+                 Weibull_MethodPoints="3"), "克隆源"))
+        self.assertIsNone(si._guard_parameter_semantics(
+            dict(grid, Global_ParallelCore="4", Global_ComputeIec="1",
+                 Weibull_MethodPoints="3.0"), "克隆源"))
+
     # ---- clone 计划级（真实经过守卫，不 mock 掉） ----
 
     def test_clone_source_zero_parallel_core_fails_closed_without_sql(self):
@@ -1571,6 +1602,17 @@ class TestParameterSemanticsGuard(unittest.TestCase):
         m = dict(zip(names, vals))
         self.assertEqual(m["IEC_IECTurbulenceMethod"], "1")
         self.assertEqual(m["Global_ComputeIec"], "0")
+
+    def test_clone_source_weibull_points_zero_fails_closed(self):
+        """2026-12-04 内网：克隆源 Weibull_MethodPoints=0（0 个拟合点）不得静默继承。"""
+        row = _mock_parameters_row()
+        row[list(si.T_PARAMETERS).index("Weibull_MethodPoints")] = "0"
+        result = TestBuildPlan()._try_build_plan(param_row=row)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("Weibull_MethodPoints=0", result.message)
+        self.assertIn("--weibull-method-points", result.message)
+        self.assertNotIn("plan_obj", result.data or {})
 
     def test_clone_explicit_parallel_core_rescues_zero_source(self):
         row = _mock_parameters_row()

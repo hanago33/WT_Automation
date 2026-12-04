@@ -2042,24 +2042,51 @@ SELECT a.Name, p.MatrixDimensions_DirectionMaxValue,
 `AlphaSigma=0.25` 与默认 0.2 都合法（早前“内网默认 0.25”是读数偏差，默认键实查为
 0.2），其余四个阈值/系数只改变物理结果。写者已在写库前拦截方法/时序组合（J3）。
 
+**2026-12-04 内网第二次回收（同一根因的第二批泄漏）**：重建 m1 后，工作簿又把
+`matrix-speed-min/step/max` 写回样例值 `0.5/0.2/55`、`weibull-method-mapping/points`
+写回 `3/0`（其中 `Weibull_MethodPoints=0` = 0 个拟合点，单独即可让综合失败），
+综合再次报错。反查确认：只列了 IEC 六列的压空清单挡不住「样例综合行」里其余每一列。
+现在改为**综合页整页不合并模板第 2 行**：行里没出现的列一律留空，由写者继承
+（clone=克隆源行，seed=`dbo.Parameters` 默认键）。这同时覆盖速度网格、Weibull、
+`compute-iec`/`compute-curtailment`/`compute-extreme-wind`、极风/大风场数值、
+`parallel-core`、`altitude`、`stability` 等所有样例值。写者另对
+`Weibull_MethodPoints<1`（含克隆源继承的 0）在写库前 fail-closed。
+
 这组值不是写者编的，是**模板第 2 行（样例综合行）的样例值**：生成器
-`mup_project_excel_fill._write_workbook` 用 `merged=dict(defaults)` 把模板第 2 行
+`mup_project_excel_fill._write_workbook` 曾用 `merged=dict(defaults)` 把模板第 2 行
 合并进每个项目的种子行和克隆行，链再把它们写进 `WRAAnalysisParameters`，覆盖了
 引擎软件默认。与 `matrix-dir-step=1.5`、`matrix-dir-max=350` 是**同一类同源问题**：
 模板样例值成了生产综合的参数。
 
-已落地的结构修复（2026-12-03）：
+**默认值与样例值的对照（2026-12-04 实查安装包 INI + 本机 GUI 库默认行）**：
 
-- `mup_project_excel_fill` 新增 `_SYNTHESIS_TEMPLATE_SAMPLE_COLUMNS`（上述六列），
-  生成工作簿时对种子/克隆行一律压空；用户在「详细设置」里显式给的值仍在行里，
-  不会被压掉。
-- 压空后由写者继承：克隆行继承克隆源；种子行取 `dbo.Parameters` 默认键
-  （IEC 方法另有 `PARAM_PINS` 钉 0）。**不要**把这六列写死成某个项目的值。
+| 列 | 软件默认键（`dbo.Parameters` / PROD INI） | 模板样例行 | GUI 综合5（内网） |
+|---|---|---|---|
+| 速度网格 min/step/max | 0.1 / 0.1 / 60 | 0.5 / 0.2 / 55 | 0.1 / 0.1 / 60 |
+| Weibull method-mapping / points | 2 / 3 | 3 / 4 | 2 / 3 |
+| strong-wind-threshold / rews-rotor-segments | 10 / 10 | 12.5 / 12 | — |
+| extreme-wind type/speed/100y（默认关） | 0 / −1 / 无 | 1 / 42.5 / 50.5 | — |
+| altitude / parallel-core / compute-iec | 0 / 1 / True | 50 / 3 / 0 | — |
+
+内网决定性对照（2026-12-04）：m4/m10/Mapping 参数对齐成综合5（0.1/0.1/60、2/3）后
+重发全部成功（`ExecutionStatus=2`）；m1 被链再次写回 `0.5/0.2/55`、`Weibull_MethodPoints=0`
+后复现失败。留空继承默认 = 与综合5 同值，这条链由此闭合。
+
+已落地的结构修复：
+
+- `_write_workbook` 对 `synthesis` 页**不读取模板第 2 行默认值**（其他 sheet 不受
+  影响）；`_shadow_template_defaults` 只再服务地形/粗糙度/机型库条目行。
+- 生成物留空后由写者继承：克隆行继承克隆源；种子行取 `dbo.Parameters` 默认键
+  （IEC 方法另有 `PARAM_PINS` 钉 0）。**不要**把这些参数写死成某个项目的值。
+- `Weibull_MethodPoints` 的合法值是正整数（软件默认 3）；写者 `validate` 拒绝
+  显式 <1，`_guard_parameter_semantics` 也拒绝从克隆源/默认键继承来的 0。
 - 样例工作簿 `samples/e2e_fullchain_sample.xlsx` **刻意保留**这组非默认值：它同时
-  被当作 E2E 直跑样例，用来证明 Excel→parse→argv 通路真的生效；生成器压空只
+  被当作 E2E 直跑样例，用来证明 Excel→parse→argv 通路真的生效；生成器不合并只
   影响项目文件夹生成的工作簿，不影响样例直跑。
+- **旧工作簿不会被自动修复**：`apply_release` 后再从项目文件夹重新生成一次工作簿
+  （旧文件里已写死的样例值仍在）。
 
-不把它做成硬闸：这六列在 GUI 里是合法可调项，显式覆盖属于用户口径（会改变物理
+不把它做成硬闸：这些列在 GUI 里是合法可调项，显式覆盖属于用户口径（会改变物理
 结果），不能因为一次失败就拒绝所有非默认值。排查存量综合（只读）：
 
 ```sql
@@ -2077,9 +2104,11 @@ SELECT [Key], [Value] FROM dbo.Parameters
     OR [Key] LIKE 'WRAAnalysisTurbulenceParameters_%';
 ```
 
-修复存量对象有两条路：把工作簿这六列清空后**重新生成工作簿并重建综合**，或
-（已有对象、不想重建时）带备份把 `WRAAnalysisParameters` 这六列改回默认键值——
-重跑走 skip/沿用不会更新参数，改工作簿也不影响已落库行。
+修复存量对象有两条路：**重新生成工作簿并重建综合**（新生成器已自动留空这些列），或
+（已有对象、不想重建时）带备份把 `WRAAnalysisParameters` 相关列（六列 IEC/湍流 +
+`Matrix_Speed*`、`Weibull_*`、极风/大风场/开关/`parallel-core`/`altitude`/`stability`）
+改回默认键值——重跑走 skip/沿用不会更新参数，改工作簿也不影响已落库行。
+`Weibull_MethodPoints` 必须 ≥1（软件默认 3）。
 
 ### 7.7 这六列的来源、含义与 Mapping 口径（2026-12-04 取证）
 
@@ -2157,7 +2186,7 @@ method=0 不要求时序综合；而模板样例值（方法 1 + 时序关 + 三
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 集群综合计算报 `Synthesis : 发生一个或多个错误` | 这是 AggregateException 外层通用文案，先查 IEC 方法/时序：`IEC_IECTurbulenceMethod=1`（每台风机算 σ）而 `Global_ComputeTemporalSynthesis=0`，或方向网格非 360°/1° | 只读核对 `WRAAnalysisParameters` 与 `WRAAnalysis_TemporalClimatology`（§7.7 SQL）；方法改回 0（默认）或同时开时序综合；方向按 §7.6 修正。写者已在写库前拦截方法/时序组合（J3） |
+| 集群综合计算报 `Synthesis : 发生一个或多个错误` | 这是 AggregateException 外层通用文案，按顺序查：① IEC 方法/时序：`IEC_IECTurbulenceMethod=1`（每台风机算 σ）而 `Global_ComputeTemporalSynthesis=0`；② `Weibull_MethodPoints=0`（0 个拟合点，非法）；③ 库内速度网格/Weibull 是否被写回模板样例值（`0.5/0.2/55`、`3/4`，对照本库默认键）；④ 方向网格非 360°/1° | 只读核对 `WRAAnalysisParameters` 与本库 `dbo.Parameters` 默认键（§7.6/§7.7 SQL）；按序改回默认/合法值再发送。写者已在写库前拦截方法/时序（J3）与 Weibull 点数 <1 |
 | 最终库里 `Wake_LargeParkComputation` 与 synthesis 值不同 | `large-park` 步挂载时强制置 1 | 看 synthesis 步自己的 `apply.sql`/写后校验，不看最终库值 |
 | `real` 列读回带 `0001` 尾巴 | SQL Server 单精度表示 | 按数值语义比较 |
 | 综合优先级「不落库」 | 实测 GUI/库均无优先级列 | 不提供该列 |

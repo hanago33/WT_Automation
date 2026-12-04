@@ -41,6 +41,8 @@ def _custom_parameters_row(**custom):
     # E1/E2（2026-11-18）：源行按库内合法形态给默认值，避免先撞参数语义守卫。
     vals["Global_ParallelCore"] = "4"
     vals["Global_ComputeIec"] = "1"
+    # 2026-12-04：Weibull 拟合点数 0 是非法值（内网实测单独即可让综合失败）。
+    vals["Weibull_MethodPoints"] = "3"
     # 2026-12-03：引擎方向网格只对 1° 自洽（mup_direction_grid）。
     vals["MatrixDimensions_DirectionMaxValue"] = "360"
     vals["MatrixDimensions_DirectionStep"] = "1"
