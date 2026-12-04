@@ -361,6 +361,9 @@ class TestSeedParameterDefaults(unittest.TestCase):
             extreme_wind_type=1,
             extreme_wind_speed=42.5,
             extreme_wind_speed_100_years=48.0,
+            # 2026-12-04（内网第 14 步取证）：IEC 湍流方法=1（每台风机算 σ）必须同时
+            # 打开时序综合（本用例单测风塔 M1，seed 取参考塔即可，无需 --temporal-element）。
+            compute_temporal=True,
             iec_turbulence_method=1,
             iec_alpha_sigma=0.35,
             iec_turbulence_curtailment_coeff=0.5,
@@ -387,6 +390,9 @@ class TestSeedParameterDefaults(unittest.TestCase):
         self.assertEqual(row["ExtremeWind_ReferenceSpeed"], "42.5")
         self.assertEqual(row["ExtremeWind_ReferenceSpeed100Years"], "48.0")
         self.assertEqual(row["IEC_IECTurbulenceMethod"], "1")
+        self.assertEqual(row["Global_ComputeTemporalSynthesis"], "1")
+        self.assertIn("INSERT INTO dbo.WRAAnalysis_TemporalClimatology",
+                      result.data["plan_obj"].sql)
         self.assertEqual(row["IEC_DefaultAlphaSigma"], "0.35")
         self.assertEqual(row["IEC_TurbulenceCoefficientUnderCurtailment"], "0.5")
         self.assertEqual(row["Turbulence_MaxTurbulenceThresholdCoefficient"], "6.5")
@@ -519,6 +525,16 @@ class TestSeedPlan(unittest.TestCase):
         self.assertIn("INSERT INTO dbo.WRAAnalysis_TemporalClimatology", plan.sql)
         self.assertEqual(insert_of(plan.sql, "WRAAnalysisParameters")[0]
                          ["Global_ComputeTemporalSynthesis"], "1")
+
+    def test_iec_method_point_without_temporal_fails_closed(self):
+        """2026-12-04（内网第 14 步取证）：method=1 = 每台风机算 σ，必须有时序综合。"""
+        result, _ = build(seed_spec(iec_turbulence_method=1))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("IEC_IECTurbulenceMethod=1", result.message)
+        self.assertIn("时间序列综合", result.message)
+        self.assertIn("--compute-temporal", result.message)
+        self.assertNotIn("plan_obj", result.data or {})
 
     def test_seed_never_reads_source_analysis_content(self):
         """只借键：不读源参数行、不读源元素快照内容、不读源气象配置行。"""

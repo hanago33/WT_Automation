@@ -873,6 +873,24 @@ def _guard_parameter_semantics(literals: dict[str, str],
             "（getMemoryEstimation→Parameters.Global.ComputeIec），NULL 的装载语义未定性。"
             "拒绝写库；请显式 --compute-iec 0 或 1（fail-closed，未写库）"
             % (source_label, iec_raw or "NULL"))
+    # IEC 湍流方法（2026-12-04，内网第 14 步取证）：`IEC_IECTurbulenceMethod=1` 的
+    # GUI 语义是「在每一台风机上计算湍流强度的标准偏差」（zh 资源
+    # MUPMSCWRAAnalysisEditorView_Label_ComputeStandardDeviationOfTurbulenceIntensity），
+    # GUI 对该开关自带两条提示：「必须计算时间序列综合」「IEC 参照将被忽略」。
+    # 时序综合关闭时引擎拿不到每台风机的 σ——内网模板样例值 1 + 默认时序关正是该组合
+    # （对齐 method=0 后 m1 一次算通）。method=0（IEC 参照）不需要时序综合，照常放行。
+    # 只在 IEC 计算开启时约束：Global_ComputeIec=0 时方法不参与。
+    iec_method = _int_token(literals.get("IEC_IECTurbulenceMethod"))
+    if iec == 1 and iec_method == 1 and not _bool_token(
+            literals.get("Global_ComputeTemporalSynthesis")):
+        return mw.ImportResult(
+            False, mw.ImportCode.PRECONDITION,
+            "%s 的 IEC_IECTurbulenceMethod=1（在每一台风机上计算湍流强度的标准偏差），"
+            "但 Global_ComputeTemporalSynthesis 未开启：MUP 客户端对该开关的提示是"
+            "「必须计算时间序列综合」，否则引擎拿不到每台风机的 σ（内网模板样例值 1 "
+            "与软件默认 0 的对照即此）。拒绝写库；请改回 0（IEC 参照），或同时打开时序"
+            "综合（--compute-temporal；克隆路径要求源对象已带时序链接行，--seed 路径用 "
+            "--temporal-element 指定参与时序的塔）（fail-closed，未写库）" % source_label)
     # 方向网格（2026-12-03，内网第 14 步综合计算失败取证）：方向轴必须是完整
     # 360° 圆盘、步长 1°，详见 mup_direction_grid。显式值与继承值（克隆源/默认键）
     # 都在这里拦；max 与 step 缺一不可（内网 350°/360° 对照实验）。

@@ -1003,6 +1003,10 @@ class TestBuildPlan(unittest.TestCase):
             extreme_wind_type=1,
             extreme_wind_speed=45.0,
             extreme_wind_speed_100_years=55.0,
+            # 2026-12-04（内网第 14 步取证）：IEC 湍流方法=1（每台风机算 σ）必须同时
+            # 打开时序综合，否则 build_plan 的新守卫会拒；源对象按库内合法形态带一条
+            # 时序链接行（生产带 temporal=1 的综合都有链接行）。
+            compute_temporal=1,
             iec_turbulence_method=1,
             iec_alpha_sigma=0.25,
             iec_turbulence_curtailment_coeff=0.08,
@@ -1016,6 +1020,8 @@ class TestBuildPlan(unittest.TestCase):
             matrix_speed_step=0.2,
             weibull_method_mapping=1,
             weibull_method_points=2,
+            extra_rules=[("FROM dbo.WRAAnalysis_TemporalClimatology WHERE WRAAnalysis_Id=",
+                          [[SRC_CC]])],
         )
         p_stmt = [ln for ln in plan.sql.splitlines()
                   if ln.startswith("INSERT INTO dbo.WRAAnalysisParameters ")][0]
@@ -1031,6 +1037,7 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(m["ExtremeWind_ReferenceSpeed"], "45.0")
         self.assertEqual(m["ExtremeWind_ReferenceSpeed100Years"], "55.0")
         self.assertEqual(m["IEC_IECTurbulenceMethod"], "1")
+        self.assertEqual(m["Global_ComputeTemporalSynthesis"], "1")
         self.assertEqual(m["IEC_DefaultAlphaSigma"], "0.25")
         self.assertEqual(m["IEC_TurbulenceCoefficientUnderCurtailment"], "0.08")
         self.assertEqual(m["Turbulence_MaxTurbulenceThresholdCoefficient"], "6.0")
@@ -1476,6 +1483,54 @@ class TestParameterSemanticsGuard(unittest.TestCase):
         self.assertIsNone(si._guard_parameter_semantics(
             dict(good, Global_ParallelCore="4.0", Global_ComputeIec="1.0"), "克隆源"))
 
+    # ---- IEC 湍流方法 × 时序综合（2026-12-04，内网第 14 步取证）----
+    # 方法=1 的 GUI 语义是「在每一台风机上计算湍流强度的标准偏差」，GUI 自带提示
+    # 「必须计算时间序列综合」；内网模板样例值 1 + 默认时序列 0 即失败组合。
+
+    def test_iec_method_point_without_temporal_is_rejected_with_flag_hint(self):
+        res = si._guard_parameter_semantics(
+            {"Global_ParallelCore": "4", "Global_ComputeIec": "1",
+             "IEC_IECTurbulenceMethod": "1",
+             "Global_ComputeTemporalSynthesis": "0"}, "克隆源")
+        self.assertIsNotNone(res)
+        self.assertEqual(res.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("IEC_IECTurbulenceMethod=1", res.message)
+        self.assertIn("时间序列综合", res.message)
+        self.assertIn("--compute-temporal", res.message)
+        self.assertIn("未写库", res.message)
+
+    def test_iec_method_point_with_null_or_false_temporal_is_rejected(self):
+        for raw in ("NULL", "", "0", "False", "0.0"):
+            res = si._guard_parameter_semantics(
+                {"Global_ParallelCore": "4", "Global_ComputeIec": "1",
+                 "IEC_IECTurbulenceMethod": "1",
+                 "Global_ComputeTemporalSynthesis": raw}, "克隆源")
+            self.assertIsNotNone(res, raw)
+            self.assertEqual(res.code, mw.ImportCode.PRECONDITION, raw)
+
+    def test_iec_method_point_passes_with_temporal_on_or_iec_off(self):
+        grid = {"MatrixDimensions_DirectionMaxValue": "360",
+                "MatrixDimensions_DirectionStep": "1"}
+        # 时序综合打开：每台风机 σ 有来源
+        self.assertIsNone(si._guard_parameter_semantics(
+            dict(grid, Global_ParallelCore="4", Global_ComputeIec="1",
+                 IEC_IECTurbulenceMethod="1",
+                 Global_ComputeTemporalSynthesis="1"), "克隆源"))
+        # IEC 计算关闭时方法不参与（引擎忽略 IEC 参照），不拦
+        self.assertIsNone(si._guard_parameter_semantics(
+            dict(grid, Global_ParallelCore="4", Global_ComputeIec="0",
+                 IEC_IECTurbulenceMethod="1",
+                 Global_ComputeTemporalSynthesis="0"), "克隆源"))
+
+    def test_iec_method_mast_or_null_is_not_gated(self):
+        grid = {"MatrixDimensions_DirectionMaxValue": "360",
+                "MatrixDimensions_DirectionStep": "1"}
+        for raw in ("0", "NULL", ""):
+            self.assertIsNone(si._guard_parameter_semantics(
+                dict(grid, Global_ParallelCore="4", Global_ComputeIec="1",
+                     IEC_IECTurbulenceMethod=raw,
+                     Global_ComputeTemporalSynthesis="0"), "克隆源"), raw)
+
     # ---- clone 计划级（真实经过守卫，不 mock 掉） ----
 
     def test_clone_source_zero_parallel_core_fails_closed_without_sql(self):
@@ -1495,6 +1550,27 @@ class TestParameterSemanticsGuard(unittest.TestCase):
         self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
         self.assertIn("--compute-iec", result.message)
         self.assertNotIn("plan_obj", result.data or {})
+
+    def test_clone_iec_method_point_without_temporal_fails_closed(self):
+        """2026-12-04（内网第 14 步取证）：显式 --iec-turbulence-method 1 而克隆源
+        时序综合=0（夹具默认全 0.0）⇒ 每台风机 σ 没有来源，写库前拒。"""
+        result = TestBuildPlan()._try_build_plan(iec_turbulence_method=1)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, mw.ImportCode.PRECONDITION)
+        self.assertIn("IEC_IECTurbulenceMethod=1", result.message)
+        self.assertIn("--compute-temporal", result.message)
+        self.assertNotIn("plan_obj", result.data or {})
+
+    def test_clone_iec_method_point_with_iec_off_passes(self):
+        """IEC 计算关闭时方法不参与（引擎忽略 IEC 参照），不拦。"""
+        plan = TestBuildPlan()._build_plan(iec_turbulence_method=1, compute_iec=0)
+        p_stmt = [ln for ln in plan.sql.splitlines()
+                  if ln.startswith("INSERT INTO dbo.WRAAnalysisParameters ")][0]
+        names = _split_top(p_stmt[p_stmt.index("(") + 1:p_stmt.index(") VALUES")])
+        vals = _split_top(p_stmt[p_stmt.index("VALUES (") + len("VALUES ("):p_stmt.rindex(");")])
+        m = dict(zip(names, vals))
+        self.assertEqual(m["IEC_IECTurbulenceMethod"], "1")
+        self.assertEqual(m["Global_ComputeIec"], "0")
 
     def test_clone_explicit_parallel_core_rescues_zero_source(self):
         row = _mock_parameters_row()

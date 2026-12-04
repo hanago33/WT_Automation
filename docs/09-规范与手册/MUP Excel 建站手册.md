@@ -1219,7 +1219,7 @@ element（建点元素） → mapping（建绘图，挂默认配置） → confi
 | `extreme-wind-type` | int | | 0=平均风速(10min)，1=阵风(3s) |
 | `extreme-wind-speed` / `extreme-wind-speed-100-years` | float | | 50/100 年回归风速 |
 | `iec-turbulence-method` | int | | 留空继承（seed 钉软件默认 0）；显式值会覆盖，见 §7.6 |
-| `iec-alpha-sigma` | float | | 留空继承克隆源/`dbo.Parameters` 默认键（内网生产 0.25）；见 §7.6 |
+| `iec-alpha-sigma` | float | | 留空继承克隆源/`dbo.Parameters` 默认键（内网生产 0.2，2026-12-04 实查）；见 §7.6 |
 | `iec-turbulence-curtailment-coeff` | float | | 留空继承（软件默认 0）；见 §7.6 |
 | `turbulence-max-coeff` / `turbulence-min-coeff` / `turbulence-power-density-threshold` | float | | 留空继承（软件默认 5 / 0.2 / 1.5）；生成工作簿时清空，见 §7.6 |
 | `matrix-dir-max` / `matrix-dir-step` | float | | **必须 360 / 1**（方向轴是完整 360° 圆盘；引擎只认 360°/1°，留空会继承克隆源或 `dbo.Parameters` 默认键，写库前与发送前都会拦，见 §7.5） |
@@ -1967,7 +1967,10 @@ PowerShell 300s 等超时仍在）；需要这条硬边界或用子进程排障�
   `Synthesis : 发生一个或多个错误`（AggregateException 只透出外层消息）。**注意**：
   当时「综合5（360）成功 / 自动（350）失败」的对照还同时差着 IEC/湍流参数
   （§7.6），所以 350 缺口只是第二层的嫌疑之一，不是这次泛化错误的已证根因；
-  方向轴必须 360° 是由下面的引擎语义决定的独立约束。
+  方向轴必须 360° 是由下面的引擎语义决定的独立约束。**2026-12-04 内网回收**：
+  该泛化错误（`Synthesis : 发生一个或多个错误`）在 m1/m4/m10 对齐六列为本库
+  默认键（method=0、时序关）后**一次算通**，确认根因是模板样例值
+  `IEC_IECTurbulenceMethod=1` 而无时序综合，不是方向 350（见 §7.7 与 J3）。
 
 **这不是风速轴的问题**：IL 证实 X 轴才是风速（写入前会钳位），Y 轴是方向。
 
@@ -2032,10 +2035,12 @@ SELECT a.Name, p.MatrixDimensions_DirectionMaxValue,
 | 状态 | IEC 方法 / AlphaSigma / 限功率系数 / 湍流 Max/Min/功率密度 | 结果 |
 |---|---|---|
 | 模板/工作簿写入值 | 1 / 0.25 / 0.15 / 6 / 0.3 / 2 | 集群综合计算失败（`发生一个或多个错误`） |
-| 对齐到 GUI 综合5（软件默认） | 0 / 0.25 / 0 / 5 / 0.2 / 1.5 | 一次算通 |
+| 对齐到本库默认键（2026-12-04 实查） | 0 / 0.2 / 0 / 5 / 0.2 / 1.5 | 一次算通 |
 
-随后 m1/m4/m10 的 67 列参数整体对齐综合5，m1 重发成功。**结论**：这六列里除
-`IEC_DefaultAlphaSigma`（两边都是 0.25）外的五个值，是这次泛化失败的已证差异源。
+随后 m1/m4/m10 的 67 列参数整体对齐本库默认键，m1 重发成功。**结论（2026-12-04 内网
+回收）**：触发泛化错误的已证根因是 `IEC_IECTurbulenceMethod=1` 而无时序综合；
+`AlphaSigma=0.25` 与默认 0.2 都合法（早前“内网默认 0.25”是读数偏差，默认键实查为
+0.2），其余四个阈值/系数只改变物理结果。写者已在写库前拦截方法/时序组合（J3）。
 
 这组值不是写者编的，是**模板第 2 行（样例综合行）的样例值**：生成器
 `mup_project_excel_fill._write_workbook` 用 `merged=dict(defaults)` 把模板第 2 行
@@ -2076,10 +2081,83 @@ SELECT [Key], [Value] FROM dbo.Parameters
 （已有对象、不想重建时）带备份把 `WRAAnalysisParameters` 这六列改回默认键值——
 重跑走 skip/沿用不会更新参数，改工作簿也不影响已落库行。
 
+### 7.7 这六列的来源、含义与 Mapping 口径（2026-12-04 取证）
+
+取证全文：`docs/04-调研与对标/MUP综合IEC湍流六参数来源与含义_取证_20261204.md`。
+
+**来源**：六列不是软件按 CFD/气象算出来的，是**客户端用户参数默认值的整份复制**：
+建库时 `PROD_default_parameters.ini`（+ 可选客户 INI）→ `dbo.Parameters`
+（`Discriminator='MTDDefaultParameter' AND MTDUserObject_Id IS NULL`）→ 新建综合
+`MTDUserObject.GetSingleParameters` → `MTDWRAAnalysisParameters.CopyFrom`。所以“正确值”
+= 该库自己的默认参数行，永远不要写死某个项目的数（alpha 在不同库可以是 0.2 或 0.25）。
+
+**含义（按引擎输入顺序）**：
+
+| 列 | 含义 | 依据 | 改动风险 |
+|---|---|---|---|
+| `IEC_IECTurbulenceMethod` | 0=按 IEC 参照（默认 alpha/某测风塔/组合）取 σ；1=**在每台风机上算 σ**，要求时序综合，IEC 参照被忽略 | `MTDWRIECTurbulenceMethod` 枚举 + 引擎 XML `turbulenceiecmethod`；GUI 开关“在每一台风机上计算湍流强度的标准偏差”，提示“必须计算时间序列综合” | 方法 1 而 `Global_ComputeTemporalSynthesis=0` 时 GUI 自己都不允许；这是六列里**唯一额外依赖数据**的一列 |
+| `IEC_DefaultAlphaSigma` | 湍流强度**相对标准偏差** σ/I，仅在参照气象没有实测 σ 矩阵时兜底 | `AlphaSigmaMatrixComputation`；手册 §1.18.4.6/§1.18.3.3；问答第10期 | 改变 IEC/有效湍流（`1.28σ` 项），直接影响载荷结论 |
+| `IEC_TurbulenceCoefficientUnderCurtailment` | 限功率风机下游附加湍流的折减系数（0=不计） | `GetContributionCoefficient`；问答第14期 | 有限功率规则时才有效 |
+| 三个 `Turbulence_*Threshold*` | 隐藏用户参数，引擎内部阈值；GUI 不可见、无文档公式 | `GetUserHiddenKeys` + 引擎 XML `<turbulence>` | 公式未知，**没有依据不要改** |
+
+**引擎输入 / 落点**：`<iec defaultalphasigma=… turbulenceiecmethod=…>` +
+`<coefficientbyalphasigmareferences>` + 每条气象的 `<alphasigmamatrix>`；
+三个阈值进 `<userparameters><turbulence …>`。聚合湍流公式
+`I_IEC=sqrt([I_amb+1.28·σσ/V_hub]²+I_add²)`（手册 §1.18.3.3/§1.18.4.10）。
+
+**Mapping（绘图）专项**：参数键没有变多（同一套 71 个），变化的是这些列成为有效输入：
+
+- `Wake_MappingComputation` **必须显式给**（GUI 默认 0、加绘图元素也不会自动打开）；
+  要绘图尾流结果就 `1`，不要就 `0`。
+- `Weibull_MethodMapping=2`（绘图区默认能量拟合）、`Weibull_MethodPoints=3`。
+- 绘图网格/扇区：`Wake_DirectionalResolution=5`、`Wake_SpeedResolution=0.5`、
+  `AlphaMax=45`、`DiameterDistanceMax=20`、`SdMax/ScMax=15`——默认即可。
+- GUI 在绘图/多塔上会“自动填”的三类值（写者已按 IL 对齐，不要另造）：
+  1. 绘图元素标签 `绘图 - {Z} m`（元素无标签时的兜底）；
+  2. 每个绘图元素的机型快照：GUI 允许为空（本机 5 个绘图元素里 2 行为 NULL），
+     为空时该绘图 TI/版本=NotSpecified；写者口径更严（要绘图结果就显式给机型并建快照）；
+  3. 每条气象的 `AlphaSigmaCoefficient`：单塔=NULL（默认口径）、≥2 塔=1.0（组合口径）；
+     “某测风塔”口径 = 命中塔 1.0、其余 NULL。它是引擎输入，不是展示字段。
+- `SurfaceZone_Id`：GUI 的每个绘图元素都指向表面区（本机 5/5 非空），写者沿用共享
+  表面区 CPM 行。
+- `UseTurbulence` 按“该塔该高度是否导入 TI/TISD”给；有实测 σ 矩阵时它优先于默认 alpha。
+
+**前置检查（2026-12-04 已落地）**：`_guard_parameter_semantics` 在克隆与 `--seed`
+两条写库路径上都拦 `Global_ComputeIec=1` 且 `IEC_IECTurbulenceMethod=1` 且
+`Global_ComputeTemporalSynthesis≠1` 的组合，返回 `PRECONDITION`（消息带
+`--compute-temporal` 与克隆/seed 各自的时序指定方式）；`ComputeIec=0` 时方法不参与，
+放行。理由是 GUI 自带不变量（开关提示“必须计算时间序列综合”），不是防御性编程。
+反方向（method=0 + 任意 temporal）不拦。写成方法 1 时的完整口径：克隆源要带
+`WRAAnalysis_TemporalClimatology` 链接行，`--seed` 用 `--temporal-element`（单塔可省）。
+
+**内网核对 SQL（只读）**：
+
+```sql
+SELECT a.Name, p.IEC_IECTurbulenceMethod, p.IEC_DefaultAlphaSigma,
+       p.IEC_TurbulenceCoefficientUnderCurtailment,
+       p.Turbulence_MaxTurbulenceThresholdCoefficient,
+       p.Turbulence_MinTurbulenceThresholdCoefficient,
+       p.Turbulence_TurbulenceThresholdForPowerDensity,
+       p.Global_ComputeTemporalSynthesis
+  FROM dbo.WRAAnalysis a
+  JOIN dbo.WRAAnalysisParameters p ON p.WRAAnalysis_Id=a.Id
+ WHERE a.Name IN (N'综合5', N'综合1-m1');
+SELECT a.Name, COUNT(t.WRAAnalysis_Id) AS TemporalLinks
+  FROM dbo.WRAAnalysis a
+  LEFT JOIN dbo.WRAAnalysis_TemporalClimatology t ON t.WRAAnalysis_Id=a.Id
+ WHERE a.Name IN (N'综合5', N'综合1-m1') GROUP BY a.Name;
+```
+
+内网 2026-12-04 实测：m1/m4/m10 对齐本库默认键（`0|0.2|0|5|0.2|1.5`）后重算成功，
+method=0 不要求时序综合；而模板样例值（方法 1 + 时序关 + 三个非默认阈值）是失败组合。
+存量对象若仍留有 `method=1` 且 `TemporalLinks=0`，用上面只读 SQL 即可识别；改回 0
+（其余不动）重发是单变量验证。
+
 ### 其他坑
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
+| 集群综合计算报 `Synthesis : 发生一个或多个错误` | 这是 AggregateException 外层通用文案，先查 IEC 方法/时序：`IEC_IECTurbulenceMethod=1`（每台风机算 σ）而 `Global_ComputeTemporalSynthesis=0`，或方向网格非 360°/1° | 只读核对 `WRAAnalysisParameters` 与 `WRAAnalysis_TemporalClimatology`（§7.7 SQL）；方法改回 0（默认）或同时开时序综合；方向按 §7.6 修正。写者已在写库前拦截方法/时序组合（J3） |
 | 最终库里 `Wake_LargeParkComputation` 与 synthesis 值不同 | `large-park` 步挂载时强制置 1 | 看 synthesis 步自己的 `apply.sql`/写后校验，不看最终库值 |
 | `real` 列读回带 `0001` 尾巴 | SQL Server 单精度表示 | 按数值语义比较 |
 | 综合优先级「不落库」 | 实测 GUI/库均无优先级列 | 不提供该列 |
