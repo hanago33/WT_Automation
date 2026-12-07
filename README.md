@@ -32,6 +32,10 @@ Install Python dependencies:
 pip install -r requirements-template-builder.txt
 ```
 
+Optional: the coverage visualization opens a PySide6 window when available
+(`pip install PySide6`). Without PySide6 it falls back to the existing Tk view
+and lists the reason under "未知项".
+
 Run tests:
 
 ```powershell
