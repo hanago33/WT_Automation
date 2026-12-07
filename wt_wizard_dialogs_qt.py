@@ -18,6 +18,7 @@ try:
     from PySide6.QtWidgets import (
         QApplication,
         QCheckBox,
+        QComboBox,
         QDialog,
         QFileDialog,
         QFrame,
@@ -422,4 +423,95 @@ def open_excel_chain_ask_qt(parent, defaults: dict,
     dlg = ExcelChainAskDialogQt(parent, defaults, validator=validator, theme=theme)
     if dlg.exec() == QDialog.DialogCode.Accepted:
         return dlg.result_values
+    return None
+
+
+# ── 4. 步骤范围选择器弹窗 ─────────────────────────────────────────────────────
+class StepRangeSelectorDialogQt(QDialog):
+    """步骤范围选择器对话框（PySide6）。"""
+
+    def __init__(self, parent, step_options: list[str],
+                 theme: Optional[dict] = None) -> None:
+        _qt_theme.ensure_qapplication()
+        super().__init__(_qt_theme.qt_parent_or_none(parent))
+        self.result_selection: Optional[tuple[int, int, str]] = None
+        self.setWindowTitle("步骤范围选择器")
+        self.setMinimumWidth(480)
+        self.setStyleSheet(_qt_theme.build_light_dialog_stylesheet(theme))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        lbl_head = QLabel("选择起始与结束步骤（闭区间），将批量设置勾选状态：", self)
+        lbl_head.setProperty("role", "fieldLabel")
+        root.addWidget(lbl_head)
+
+        card = QFrame(self)
+        card.setProperty("role", "card")
+        grid = QGridLayout(card)
+        grid.setContentsMargins(14, 12, 14, 12)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(1, 1)
+
+        grid.addWidget(QLabel("起始步骤:", card), 0, 0)
+        self._start_combo = QComboBox(card)
+        self._start_combo.addItems(list(step_options))
+        if step_options:
+            self._start_combo.setCurrentIndex(0)
+        grid.addWidget(self._start_combo, 0, 1)
+
+        grid.addWidget(QLabel("结束步骤:", card), 1, 0)
+        self._end_combo = QComboBox(card)
+        self._end_combo.addItems(list(step_options))
+        if step_options:
+            self._end_combo.setCurrentIndex(len(step_options) - 1)
+        grid.addWidget(self._end_combo, 1, 1)
+
+        grid.addWidget(QLabel("勾选模式:", card), 2, 0)
+        mode_box = QWidget(card)
+        mode_layout = QHBoxLayout(mode_box)
+        mode_layout.setContentsMargins(0, 0, 0, 0)
+        mode_layout.setSpacing(14)
+        self._radio_replace = QRadioButton("替换当前勾选", mode_box)
+        self._radio_append = QRadioButton("追加到当前勾选", mode_box)
+        self._radio_replace.setChecked(True)
+        mode_layout.addWidget(self._radio_replace)
+        mode_layout.addWidget(self._radio_append)
+        mode_layout.addStretch(1)
+        grid.addWidget(mode_box, 2, 1)
+
+        root.addWidget(card)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_cancel = QPushButton("取消", self)
+        btn_cancel.clicked.connect(self.reject)
+        btn_row.addWidget(btn_cancel)
+
+        btn_ok = QPushButton("✔ 确定勾选", self)
+        btn_ok.setProperty("role", "primary")
+        btn_ok.clicked.connect(self._on_confirm)
+        btn_row.addWidget(btn_ok)
+        root.addLayout(btn_row)
+
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.reject)
+
+    def _on_confirm(self) -> None:
+        s_idx = self._start_combo.currentIndex()
+        e_idx = self._end_combo.currentIndex()
+        if s_idx < 0 or e_idx < 0:
+            QMessageBox.warning(self, "提示", "请选择有效的起始与结束步骤。")
+            return
+        mode = "replace" if self._radio_replace.isChecked() else "append"
+        self.result_selection = (s_idx, e_idx, mode)
+        self.accept()
+
+
+def open_step_range_selector_qt(parent, step_options: list[str],
+                                theme: Optional[dict] = None) -> Optional[tuple[int, int, str]]:
+    dlg = StepRangeSelectorDialogQt(parent, step_options, theme=theme)
+    if dlg.exec() == QDialog.DialogCode.Accepted:
+        return dlg.result_selection
     return None

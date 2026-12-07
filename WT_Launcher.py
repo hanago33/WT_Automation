@@ -12063,8 +12063,10 @@ class LauncherApp:
 
     def _open_flow_graph(self):
         """打开流程链路可视化窗口（只读），默认示范「发送综合计算」环节。"""
-        FlowGraphWindow(self.root, BASE_DIR, default_section="comprehensive",
-                        theme=self.theme)
+        import wt_flow_graph as _wfg
+        _wfg.open_flow_graph(
+            self.root, BASE_DIR, default_section="comprehensive",
+            theme=self.theme)
 
     def _simple_select_work_dir(self):
         """选择市场项目工作文件夹（含 03-WT输入 / 04-WT输出）。"""
@@ -26244,6 +26246,29 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             messagebox.showinfo("提示", "当前链路暂无可用步骤。", parent=self.root)
             return
 
+        step_options = []
+        for idx, s in enumerate(self.flow_steps):
+            sid = s.get("id", "")
+            sname = s.get("name", "")
+            step_options.append(f"{idx + 1}. {sid}" + (f" | {sname}" if sname else ""))
+
+        try:
+            import wt_wizard_dialogs_qt as _wdqt
+            if _wdqt.is_qt_available():
+                picked = _wdqt.open_step_range_selector_qt(
+                    self.root, step_options, theme=self.theme)
+                if picked is not None:
+                    s_idx, e_idx, mode = picked
+                    count = self.select_step_range(s_idx, e_idx, mode=mode)
+                    low = min(s_idx, e_idx) + 1
+                    high = max(s_idx, e_idx) + 1
+                    self._append_log(
+                        f"已按范围勾选第 {low} 至 {high} 步（共 {count} 步）。",
+                        tag="system")
+                return
+        except Exception:  # noqa: BLE001 —— Qt 不可用/初始化失败时回退 Tk
+            pass
+
         dialog = tk.Toplevel(self.root)
         dialog.title("步骤范围选择器")
         dialog.geometry("480x280")
@@ -26270,12 +26295,6 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             font=("Microsoft YaHei UI", 9, "bold"),
             fg=self.theme.get("primary", "#1e40af"),
         ).pack(anchor="w", pady=(0, 12))
-
-        step_options = []
-        for idx, s in enumerate(self.flow_steps):
-            sid = s.get("id", "")
-            sname = s.get("name", "")
-            step_options.append(f"{idx + 1}. {sid}" + (f" | {sname}" if sname else ""))
 
         # 起始步骤
         row_start = tk.Frame(content)

@@ -108,6 +108,19 @@ class WizardDialogsQtTests(unittest.TestCase):
         finally:
             dlg.close()
 
+    def test_step_range_selector_qt_defaults_and_confirm(self):
+        options = ["1. s1 | 登录", "2. s2 | 导入", "3. s3 | 计算"]
+        dlg = wdqt.StepRangeSelectorDialogQt(None, options)
+        try:
+            self.assertEqual(dlg._start_combo.currentIndex(), 0)
+            self.assertEqual(dlg._end_combo.currentIndex(), 2)
+            dlg._start_combo.setCurrentIndex(1)
+            dlg._radio_append.setChecked(True)
+            dlg._on_confirm()
+            self.assertEqual(dlg.result_selection, (1, 2, "append"))
+        finally:
+            dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()
