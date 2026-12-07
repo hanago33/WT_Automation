@@ -590,6 +590,48 @@ class WtgFilenameConventionTests(unittest.TestCase):
         self.assertEqual(summary["missing_turbine_files"], ["thrust"])
 
 
+class PowerCurveSlotAcceptsOnlyWtgTests(unittest.TestCase):
+    """功率曲线槽只认 .wtg；同名 txt 源表不得变出第二行。
+
+    2026-12-07 内网：项目里同时放 `WT10000D230CS_A.5-Cp0.429.wtg` 与同名 `.txt`
+    （TXT→WTG 的源表）。旧 `_is_power_curve` 按名字含 功率/power/cp 把 txt 也收进
+    功率曲线槽，工作簿于是生成两行同机型/同版本；txt 行没有 XML AirDensity，
+    回落默认 1.225，validate 报「空气密度 1.225 出现 2 次」。界面提示「同名机型」
+    让人以为是库内已有同名机型，实际与数据库无关。
+    """
+
+    _WTG = ('<WindTurbineGenerator Description="WT10000D230CS (10000 kW)">\n'
+            '<PerformanceTable AirDensity="1.225">\n'
+            '  <DataPoint WindSpeed="3" PowerOutput="100" ThrustCoEfficient="0.9"/>\n'
+            '</PerformanceTable>\n</WindTurbineGenerator>\n')
+
+    def test_same_named_txt_source_is_not_a_second_curve(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        curve_dir = os.path.join(input_dir, "功率曲线")
+        _write(os.path.join(curve_dir, "WT10000D230CS_A.5-Cp0.429.wtg"), self._WTG)
+        _write(os.path.join(curve_dir, "WT10000D230CS_A.5-Cp0.429.txt"),
+               "3 100 0.9\n")
+        summary = P.summarize_project_work_dir(tmp)
+        self.assertEqual(
+            [os.path.basename(item["wtg"]) for item in summary["turbine_curves"]],
+            ["WT10000D230CS_A.5-Cp0.429.wtg"])
+        self.assertTrue(summary["turbine_curve"].lower().endswith(".wtg"))
+        self.assertNotIn("power", summary["missing_turbine_files"])
+
+    def test_txt_curve_source_still_excluded_from_coordinate_scan(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        _write(os.path.join(input_dir, "功率曲线", "WT10000D230CS_A.5-Cp0.429.txt"),
+               "3 100 0.9\n")
+        coord_dir = os.path.join(input_dir, "01-测风塔及机位点坐标")
+        _write(os.path.join(coord_dir, "JWD_Project 43.txt"),
+               "JWD1 43555697.968 5133880.894 125\n")
+        res = P.parse_project_work_dir(tmp)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["runtime_config"].get("turbineIds"), ["JWD1"])
+
+
 class WtgThrustDetectionTests(unittest.TestCase):
     """.wtg 内含 ThrustCoEfficient 时不应再报「缺推力曲线」。
 

@@ -1173,12 +1173,16 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             for row in turbine_rows:
                 if row["version-name"] not in versions:
                     versions.append(row["version-name"])
+            sources = "、".join(
+                "第 {} 行 {}".format(
+                    index + 2, _basename(row.get("wtg")) or "（未命名 .wtg）")
+                for index, row in enumerate(turbine_rows))
             warnings.append(
-                "turbine 行 {} 行 / {} 个机型 / 版本 {}（行序 = 版本建立顺序）：链侧首个"
-                "版本按 on-existing 策略建型或归档重建，第 2 个版本起自动 add-version"
-                "（同版本多行 = 多密度，一次写完）".format(
+                "turbine 行 {} 行 / {} 个机型 / 版本 {}（行序 = 版本建立顺序；源文件："
+                "{}）：链侧首个版本按 on-existing 策略建型或归档重建，第 2 个版本起"
+                "自动 add-version（同版本多行 = 多密度，一次写完）".format(
                     len(turbine_rows), len({row["name"] for row in turbine_rows}),
-                    "、".join(versions)))
+                    "、".join(versions), sources))
         if default_density_rows:
             warnings.append(
                 "机型曲线空气密度：{} 的 .wtg/CFT 都没给 AirDensity，按标准空气密度 "

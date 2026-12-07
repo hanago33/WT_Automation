@@ -333,6 +333,11 @@ class TestExcelTurbineSameNameRows(unittest.TestCase):
         joined = "\n".join(errors)
         self.assertIn("空气密度 1.225 出现 2 次", joined)
         self.assertIn("1.19.6", joined)
+        # 报错必须点名两行的源文件：只有「同名机型」字样会让操作员误以为是库内
+        # 已有同名机型（2026-12-07 内网）。
+        self.assertIn("a.wtg", joined)
+        self.assertIn("b.wtg", joined)
+        self.assertIn("工作簿 turbine 表机型", joined)
 
     def test_validate_rejects_conflicting_machine_columns(self):
         rows = [self._rows(**{"_row": 2, "currency": "EUR"}),

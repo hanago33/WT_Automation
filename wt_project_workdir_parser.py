@@ -111,7 +111,12 @@ def resolve_input_root(work_dir):
 # ── 风机曲线槽位（A4：功率曲线 ≠ 推力曲线，禁止互相顶替）──
 # 推力曲线：文件名含「推力」/thrust，或独立的 ct 词元（避免 project 里误命中 ct）。
 _THRUST_CURVE_RE = re.compile(r"(^|[_\-\s.])ct([_\-\s.]|$)", re.IGNORECASE)
-_POWER_CURVE_KEYWORDS = ("功率", "power", "cp")
+# 曲线数据表（txt/csv 源表）的命名记号：只用于**排除坐标扫描**，不属于功率曲线槽。
+# 2026-12-07 内网事故：项目里同时放 `机型_版本.wtg` 与同名 `机型_版本.txt`
+# （TXT→WTG 工具的源表）时，旧口径把 txt 也当功率曲线 → 工作簿生成两行
+# 同机型/同版本/同密度（txt 走默认 1.225），在 validate 报「同密度出现 2 次」，
+# 看起来像库内撞名，实际与数据库无关。功率曲线槽只收 .wtg（MUP 唯一可导入格式）。
+_CURVE_TABLE_KEYWORDS = ("功率", "power", "cp")
 
 
 def _is_thrust_curve(path):
@@ -120,12 +125,21 @@ def _is_thrust_curve(path):
 
 
 def _is_power_curve(path):
+    """功率曲线槽只认 .wtg：MUP 数据层 `--wtg` 解析的是 XML，txt/csv 无法导入。"""
     base = os.path.basename(str(path or "")).lower()
     if _is_thrust_curve(path):
         return False
+    return base.endswith(".wtg")
+
+
+def _is_curve_data_file(path):
+    """曲线源表（txt/csv）——不是可导入曲线，但要从坐标扫描里排除。"""
+    base = os.path.basename(str(path or "")).lower()
+    if _is_thrust_curve(path):
+        return True
     if base.endswith(".wtg"):
         return True
-    return any(k in base for k in _POWER_CURVE_KEYWORDS)
+    return any(key in base for key in _CURVE_TABLE_KEYWORDS)
 
 
 def _scan_curve_files(input_root):
@@ -985,8 +999,7 @@ def _parse_work_dir(work_dir, project_params=None):
     coord_txts = [
         p for p in _scan_files(input_root, (".txt",))
         if p not in tim_files + ti_files + tis_files
-        and not _is_power_curve(p)
-        and not _is_thrust_curve(p)
+        and not _is_curve_data_file(p)
         and not _is_roughness(p)
     ]
     # 测风塔坐标文件（CFT*）与机位点坐标文件（JWD*）区分。

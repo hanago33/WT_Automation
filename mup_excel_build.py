@@ -1605,6 +1605,26 @@ def turbine_version_groups(group: list[dict]) -> list[tuple[str, list[dict]]]:
             for rows in subgroups.values()]
 
 
+def _turbine_row_origin(row: dict) -> str:
+    """冲突报错里的源文件（`wtg` 列，解析后为绝对路径；没有时返回空串）。
+
+    2026-12-07 内网：报错只给行号时，操作员看到「同名机型/同密度出现 2 次」会以为
+    是库里已有同名机型；实际是工作簿两行（常见于项目里同时放了 `机型_版本.wtg`
+    与同名 `.txt` 源表）。带上源文件路径，才能直接指出该删/移走哪一份。
+    """
+    wtg = str(row.get("wtg") or "").strip()
+    return wtg
+
+
+def _turbine_row_labels(group: list[dict]) -> str:
+    labels = []
+    for row in group:
+        origin = _turbine_row_origin(row)
+        labels.append("第 {} 行{}".format(
+            row.get("_row"), "（{}）".format(origin) if origin else ""))
+    return "、".join(labels)
+
+
 def _turbine_group_conflicts(name: str, group: list[dict]) -> list[str]:
     """同名多行的冲突判定（机型本体列不一致 / 版本内同密度重复 / 引用模式混用）。
 
@@ -1613,8 +1633,8 @@ def _turbine_group_conflicts(name: str, group: list[dict]) -> list[str]:
     `GetPowerCurves`/`GetThrustCurves` 的 IL 证据见 mup_turbine_import 模块注释）。
     """
     errors: list[str] = []
-    rows_desc = "、".join(str(row.get("_row")) for row in group)
-    where = "turbine 同名机型「{}」（第 {} 行）".format(name, rows_desc)
+    where = "工作簿 turbine 表机型「{}」（{}）".format(
+        name, _turbine_row_labels(group))
     first = group[0]
     for column in TURBINE_GROUP_COLUMNS:
         values = {json.dumps(row.get(column), ensure_ascii=False, default=str) for row in group}
@@ -1665,9 +1685,16 @@ def _turbine_group_conflicts(name: str, group: list[dict]) -> list[str]:
             seen[rho] = seen.get(rho, 0) + 1
         for rho, count in sorted(seen.items()):
             if count > 1:
-                errors.append("{} 空气密度 {} 出现 {} 次：同一版本内同密度多套曲线厂商口径"
-                              "不支持（手册 §1.19.6），请每个密度只留一行".format(
-                                  vwhere, rho, count))
+                sources = "；".join(
+                    "第 {} 行 {}".format(
+                        row.get("_row"),
+                        _turbine_row_origin(row) or "（无源文件）")
+                    for row in rows
+                    if row.get("air-density") is not None
+                    and float(row["air-density"]) == rho)
+                errors.append("{} 空气密度 {} 出现 {} 次（{}）：同一版本内同密度多套曲线"
+                              "厂商口径不支持（手册 §1.19.6），请每个密度只留一行".format(
+                                  vwhere, rho, count, sources))
         if len(rows) > 1 and any(row.get("air-density") is None for row in rows):
             errors.append("{} 同版本多行必须每行填 air-density（留空时密度取自各 .wtg，"
                           "编排期无法判断是否撞密度）".format(vwhere))
