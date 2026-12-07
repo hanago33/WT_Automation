@@ -154,6 +154,11 @@ WIZARD_BUILD_OVERRIDE_KEYS = (
     "cfd_threads", "synthesis_parallel_core",
     "roughness_source", "roughness_index", "mapping_step", "mapping_height",
     "terrain_name", "target_epsg", "turbine_type", "cp_version",
+    # W19 机型库直接选用：turbineSource=library + 名称/Id/库名。漏转发时工作簿
+    # 会退回 .wtg 建型，库里已有同名机型就直接失败（内网 2026-12-07）。四个键
+    # 必须与 _wizard_param_overrides 的 turbine_source / turbine_type_id /
+    # turbine_version_id / turbine_source_db 同步。
+    "turbine_source", "turbine_type_id", "turbine_version_id", "turbine_source_db",
     "cfd_directions", "cfd_stability", "cfd_min_h_res",
     "cfd_min_v_res", "cfd_exp_coef_h", "cfd_exp_coef_v",
     "cfd_cells_per_axis", "cfd_sky_max",
@@ -6202,8 +6207,32 @@ class LauncherApp:
         self._log_input_preflight(self.parsed_project_info)
         self._refresh_project_selection_views()
 
+    def _wizard_sync_out_dir_default(self):
+        """「高级选项 → 输出目录」跟随项目文件夹自动落到 `<项目>/04-WT输出`。
+
+        只接管「空值或上一次自动值」：用户手填/浏览过的路径保持不动，避免选项目时
+        覆盖人工选择。清除项目时把自动值一起归零。
+        """
+        var = getattr(self, "wizard_out_var", None)
+        if var is None:
+            return
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        derived = os.path.join(work_dir, "04-WT输出") if work_dir else ""
+        try:
+            current = str(var.get() or "").strip()
+        except Exception:  # noqa: BLE001 —— 控件已销毁
+            return
+        auto = str(getattr(self, "_wizard_out_auto_value", "") or "")
+        owned = not current or (bool(auto) and os.path.normcase(current) ==
+                                os.path.normcase(auto))
+        if owned:
+            if current != derived:
+                var.set(derived)
+            self._wizard_out_auto_value = derived
+
     def _refresh_project_selection_views(self):
         """项目选择变化后的统一刷新面（owner 专用；各入口不要再自己补一半）。"""
+        self._wizard_sync_out_dir_default()
         self._simple_update_work_dir_label()
         self._wizard_refresh()
         self._update_project_folder_buttons()
@@ -7808,8 +7837,57 @@ class LauncherApp:
             entries["cpVersion"].set(selection["cpVersion"])
             library_source_var.set("已选：" + wwd.library_selection_label(selection))
             library_apply_status_var.set(
-                "已选用库内机型/版本：工作簿写 existing-type/existing-version，"
-                "只校验存在、不写库；项目里的 .wtg 本次不导入")
+                "已选中库内机型/版本：点「应用选择」立即写入 project.params.json，"
+                "或点「保存并用于构建」一起保存；工作簿写 existing-type/existing-version，"
+                "只校验存在、不写库，项目里的 .wtg 本次不导入")
+            _mixed_refresh()
+
+        def _persist_library_selection(selection):
+            """只改 project.params.json 的机型库键并立即落盘（不关窗口）。
+
+            「应用选择 / 清除选择」必须马上生效：用户选完库内机型后往往直接点
+            「开始全链构建」，若只改界面状态、等保存按钮才落盘，链仍按旧 .wtg 建型，
+            库里已有同名机型就会失败（内网 2026-12-07）。这里只动库选择这一组键，
+            不覆盖窗口里其它尚未保存的编辑。
+            """
+            current = dict(getattr(self, "project_params", {}) or {})
+            for key in wwd.TURBINE_LIBRARY_KEYS:
+                current.pop(key, None)
+            if selection:
+                current.update(selection)
+            ok, message = wt_project_workdir_parser.save_project_params_to_work_dir(
+                work_dir, current)
+            if not ok:
+                library_apply_status_var.set(
+                    "⚠ 写入 project.params.json 失败：{}".format(message))
+                return False
+            self.project_params = current
+            return True
+
+        def _library_apply():
+            entry = library_state.get("entry")
+            version = library_state.get("version")
+            if entry is None or version is None:
+                library_apply_status_var.set(
+                    "先在列表里选中「机型」和「版本」，再点应用。")
+                return
+            if not version.has_curves:
+                library_apply_status_var.set(
+                    "该版本不可选用：{}".format(version.label()))
+                return
+            selection = wwd.library_selection_params(
+                entry, version, db=str(library_state.get("db") or "").strip())
+            self._wizard_library_selection = dict(selection)
+            entries["turbineType"].set(selection["turbineType"])
+            entries["cpVersion"].set(selection["cpVersion"])
+            library_source_var.set("已应用：" + wwd.library_selection_label(selection))
+            if _persist_library_selection(selection):
+                library_apply_status_var.set(
+                    "✓ 已应用到 project.params.json：现在点「开始全链构建」会直接挂载"
+                    "库内机型/版本，不再按 .wtg 重新建型。")
+                self._wizard_set_status(
+                    "已应用机型库选择：{}。".format(
+                        wwd.library_selection_label(selection)), "info")
             _mixed_refresh()
 
         def _library_clear():
@@ -7820,22 +7898,38 @@ class LauncherApp:
             if type_list.curselection():
                 type_list.selection_clear(0, tk.END)
             library_state["entry"] = None
-            entries["turbineType"].set(defaults["turbineType"][1])
-            entries["cpVersion"].set(defaults["cpVersion"][1])
+            # 回到**本次解析值**，不能回到 defaults：defaults 里可能已经带上了
+            # 上次保存的库内机型名（params 优先），点清除后看起来“没退回去”。
+            base_type = baseline["turbineType"]["value"]
+            base_cp = baseline["cpVersion"]["value"]
+            entries["turbineType"].set(base_type)
+            entries["cpVersion"].set(base_cp)
             live_db = str(self.wizard_db_var.get() or "").strip()
             library_source_var.set("已清除库内选择：回到 .wtg 解析（{}）".format(
                 live_db or "第 2 步先选目标库"))
-            library_apply_status_var.set("")
+            if _persist_library_selection(None):
+                library_apply_status_var.set(
+                    "✓ 已从 project.params.json 清除库内选择：机型「{}」/ Cp 版本「{}」"
+                    "恢复为 .wtg 解析值；下次构建按 .wtg 建型/校验。".format(
+                        base_type or "（未解析）", base_cp or "（未解析）"))
+                self._wizard_set_status(
+                    "已清除机型库选择：回到 .wtg 解析。", "info")
             _mixed_refresh()
 
         library_apply_status_var = tk.StringVar(
             value=("已保存库内选择：" + wwd.library_selection_label(saved_library)
                    + "（清除 = 回到 .wtg）") if saved_library else "")
+        tk.Button(library_actions, text="✓ 应用选择（直接挂载库内机型）",
+                  relief=tk.FLAT, padx=10, pady=3,
+                  bg=theme.get("success", "#059669"), fg="#ffffff",
+                  cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+                  activebackground=theme.get("success", "#059669"),
+                  command=_library_apply).pack(side=tk.LEFT)
         tk.Button(library_actions, text="清除选择（回到 .wtg）", relief=tk.FLAT,
                   padx=10, pady=3, bg=theme["card"], fg=theme["text"],
                   cursor="hand2", font=("Microsoft YaHei UI", 9),
                   activebackground=theme["secondary_active"],
-                  command=_library_clear).pack(side=tk.LEFT)
+                  command=_library_clear).pack(side=tk.LEFT, padx=(6, 0))
         tk.Label(library_actions, textvariable=library_apply_status_var,
                  bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8), anchor="w",
@@ -21210,7 +21304,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         # ── 固定底部操作栏（始终可见，不随内容滚走）──
         footer = tk.Frame(dialog, bg=theme["bg"], padx=14, pady=8)
         footer.pack(side=tk.BOTTOM, fill=tk.X)
-        status_var = tk.StringVar(value="请选择功率曲线 TXT 文件。")
+        # 显式 master=dialog：变量必须和对话框同属一个 Tk 解释器。无 master
+        # 时 StringVar 会绑定 tkinter 的默认根，进程里若先建过别的 Tk 根，
+        # 变量和控件就分居两个解释器（Entry 写入读不到、预览空白）。
+        status_var = tk.StringVar(master=dialog, value="请选择功率曲线 TXT 文件。")
         status_label = tk.Label(footer, textvariable=status_var, bg=theme["bg"],
                                 fg=theme["muted"], font=("Microsoft YaHei UI", 9),
                                 anchor="w", justify="left")
@@ -21269,8 +21366,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             font=("Microsoft YaHei UI", 9, "bold"))
         files.pack(fill=tk.X, pady=(2, 6))
         files.columnconfigure(1, weight=1)
-        input_var = tk.StringVar()
-        output_var = tk.StringVar()
+        input_var = tk.StringVar(master=dialog)
+        output_var = tk.StringVar(master=dialog)
 
         def _path_row(row, label, variable, command, button_text):
             tk.Label(files, text=label, bg=theme["card"], fg=theme["text"],
@@ -21300,13 +21397,13 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=theme["card"], fg=theme["primary"], bd=1, relief=tk.GROOVE,
             font=("Microsoft YaHei UI", 9, "bold"))
         params_frame.pack(fill=tk.X, pady=(0, 6))
-        rotor_var = tk.StringVar()
-        rated_var = tk.StringVar()
-        cut_in_var = tk.StringVar(value="3.0")
-        cut_out_var = tk.StringVar(value="25.0")
-        density_var = tk.StringVar(value="1.225")
-        hub_var = tk.StringVar(value="120.0")
-        maker_var = tk.StringVar(value="User")
+        rotor_var = tk.StringVar(master=dialog)
+        rated_var = tk.StringVar(master=dialog)
+        cut_in_var = tk.StringVar(master=dialog, value="3.0")
+        cut_out_var = tk.StringVar(master=dialog, value="25.0")
+        density_var = tk.StringVar(master=dialog, value="1.225")
+        hub_var = tk.StringVar(master=dialog, value="120.0")
+        maker_var = tk.StringVar(master=dialog, value="User")
         params = [
             ("风轮直径", rotor_var, "m"),
             ("额定功率", rated_var, "kW"),
@@ -21351,13 +21448,52 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             bg=theme["card"], fg=theme["primary"], bd=1, relief=tk.GROOVE,
             font=("Microsoft YaHei UI", 9, "bold"))
         preview_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
-        summary_var = tk.StringVar(value="尚未解析。")
+        summary_var = tk.StringVar(master=dialog, value="尚未解析。")
         tk.Label(preview_frame, textvariable=summary_var, bg=theme["card"],
                  fg=theme["text"], font=("Microsoft YaHei UI", 9),
                  anchor="w", justify="left").pack(fill=tk.X)
 
-        tree_wrap = tk.Frame(preview_frame, bg=theme["card"])
-        tree_wrap.pack(fill=tk.BOTH, expand=True, pady=(4, 4))
+        view_bar = tk.Frame(preview_frame, bg=theme["card"])
+        view_bar.pack(fill=tk.X, pady=(4, 2))
+        tk.Label(view_bar, text="预览形式：", bg=theme["card"],
+                 fg=theme["muted"], font=("Microsoft YaHei UI", 8)).pack(
+            side=tk.LEFT)
+        view_buttons = {}
+
+        def _show_view(kind):
+            state["view"] = kind
+            for name, button in view_buttons.items():
+                active = name == kind
+                button.config(
+                    bg=theme["primary"] if active else theme["card"],
+                    fg="#ffffff" if active else theme["text"],
+                    activebackground=theme["primary"] if active
+                    else theme["secondary_active"])
+            tree_wrap.pack_forget()
+            chart_wrap.pack_forget()
+            if kind == "chart":
+                chart_wrap.pack(fill=tk.BOTH, expand=True, pady=(2, 4))
+                _schedule_chart()
+            else:
+                tree_wrap.pack(fill=tk.BOTH, expand=True, pady=(2, 4))
+
+        for key, text in (("table", "📋 数据表"), ("chart", "📈 曲线图")):
+            button = tk.Button(
+                view_bar, text=text, relief=tk.FLAT, padx=10, pady=2,
+                bg=theme["card"], fg=theme["text"], cursor="hand2",
+                activebackground=theme["secondary_active"],
+                font=("Microsoft YaHei UI", 8),
+                command=lambda k=key: _show_view(k))
+            button.pack(side=tk.LEFT, padx=(0, 4))
+            view_buttons[key] = button
+        tk.Label(view_bar, text="曲线图：左轴功率，右轴推力系数；滚轮/缩放随窗口自适应。",
+                 bg=theme["card"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT, padx=(8, 0))
+
+        view_host = tk.Frame(preview_frame, bg=theme["card"])
+        view_host.pack(fill=tk.BOTH, expand=True)
+        tree_wrap = tk.Frame(view_host, bg=theme["card"])
+        tree_wrap.pack(fill=tk.BOTH, expand=True, pady=(2, 4))
         tree = ttk.Treeview(tree_wrap, columns=("idx", "ws", "power", "ct"),
                             show="headings", height=8)
         for col, title, width, anchor in (
@@ -21373,12 +21509,121 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         tree_vbar.pack(side=tk.RIGHT, fill=tk.Y)
 
+        chart_wrap = tk.Frame(view_host, bg=theme["card"])
+        chart_canvas = tk.Canvas(chart_wrap, bg=theme["bg"],
+                                 highlightthickness=0, bd=0, height=250)
+        chart_canvas.pack(fill=tk.BOTH, expand=True)
+        chart_job = {"id": None}
+
+        def _schedule_chart():
+            if chart_job["id"] is not None:
+                try:
+                    chart_canvas.after_cancel(chart_job["id"])
+                except Exception:  # noqa: BLE001
+                    pass
+            chart_job["id"] = chart_canvas.after_idle(_draw_chart)
+
+        def _draw_chart():
+            chart_job["id"] = None
+            c = chart_canvas
+            c.delete("all")
+            width = max(int(c.winfo_width()), 240)
+            height = max(int(c.winfo_height()), 180)
+            points = state["points"]
+            if not points:
+                c.create_text(width / 2, height / 2, text="尚无数据：先解析 TXT",
+                              fill=theme["muted"],
+                              font=("Microsoft YaHei UI", 10))
+                return
+            left, right, top, bottom = 64, 62, 28, 42
+            plot_w = max(width - left - right, 40)
+            plot_h = max(height - top - bottom, 40)
+            xs = [p[0] for p in points]
+            x_lo, x_hi = min(xs), max(xs)
+            if abs(x_hi - x_lo) < 1e-9:
+                x_lo -= 0.5
+                x_hi += 0.5
+            power_hi = max((p[1] for p in points), default=0.0) or 1.0
+            power_hi *= 1.08
+            ct_hi = max((p[2] for p in points), default=0.0) or 1.0
+            ct_hi *= 1.12
+
+            def sx(ws):
+                return left + (ws - x_lo) / (x_hi - x_lo) * plot_w
+
+            def sy_power(power):
+                return top + (1.0 - max(min(power / power_hi, 1.0), 0.0)) * plot_h
+
+            def sy_ct(ct):
+                return top + (1.0 - max(min(ct / ct_hi, 1.0), 0.0)) * plot_h
+
+            grid = theme.get("border", "#334155")
+            muted = theme["muted"]
+            primary = theme.get("primary", "#2563eb")
+            warn = theme.get("warning", "#d97706")
+            # 网格 + 左轴刻度（功率）
+            for index in range(5):
+                frac = index / 4.0
+                y = top + frac * plot_h
+                c.create_line(left, y, left + plot_w, y, fill=grid)
+                power_value = power_hi * (1.0 - frac)
+                c.create_text(left - 6, y, text="{:g}".format(round(power_value, 1)),
+                              anchor="e", fill=muted,
+                              font=("Microsoft YaHei UI", 8))
+                ct_value = ct_hi * (1.0 - frac)
+                c.create_text(left + plot_w + 6, y,
+                              text="{:.2f}".format(ct_value), anchor="w",
+                              fill=warn, font=("Microsoft YaHei UI", 8))
+            # 横轴刻度（风速）
+            for index in range(5):
+                frac = index / 4.0
+                x = left + frac * plot_w
+                ws_value = x_lo + frac * (x_hi - x_lo)
+                c.create_line(x, top, x, top + plot_h, fill=grid)
+                c.create_text(x, top + plot_h + 8,
+                              text="{:.1f}".format(ws_value), anchor="n",
+                              fill=muted, font=("Microsoft YaHei UI", 8))
+            # 轴标题
+            c.create_text(left + plot_w / 2, height - 10, text="风速 (m/s)",
+                          fill=muted, font=("Microsoft YaHei UI", 9))
+            c.create_text(14, top + plot_h / 2, text="功率 (kW)", angle=90,
+                          fill=primary, font=("Microsoft YaHei UI", 9))
+            c.create_text(width - 12, top + plot_h / 2, text="推力系数 Ct",
+                          angle=90, fill=warn, font=("Microsoft YaHei UI", 9))
+            # 曲线 + 数据点
+            power_line = []
+            ct_line = []
+            for ws, power, ct in points:
+                power_line.extend((sx(ws), sy_power(power)))
+                ct_line.extend((sx(ws), sy_ct(ct)))
+            if len(points) > 1:
+                c.create_line(*power_line, fill=primary, width=2, smooth=False)
+                c.create_line(*ct_line, fill=warn, width=2, smooth=False)
+            for ws, power, ct in points:
+                x, y = sx(ws), sy_power(power)
+                c.create_oval(x - 2.5, y - 2.5, x + 2.5, y + 2.5,
+                              fill=primary, outline="")
+                x, y = sx(ws), sy_ct(ct)
+                c.create_oval(x - 2.5, y - 2.5, x + 2.5, y + 2.5,
+                              fill=warn, outline="")
+            # 图例
+            c.create_line(left, 12, left + 22, 12, fill=primary, width=2)
+            c.create_text(left + 28, 12, text="功率", anchor="w", fill=primary,
+                          font=("Microsoft YaHei UI", 8))
+            c.create_line(left + 78, 12, left + 100, 12, fill=warn, width=2)
+            c.create_text(left + 106, 12, text="推力系数 Ct", anchor="w",
+                          fill=warn, font=("Microsoft YaHei UI", 8))
+
+        chart_canvas.bind("<Configure>", lambda _e: _schedule_chart())
+
+        state = {"points": [], "encoding": "", "auto_output": "",
+                 "view": "table"}
+
         notes = tk.Text(preview_frame, height=4, wrap="word", bg=theme["bg"],
                         fg=theme["muted"], relief=tk.SOLID, bd=1,
                         font=("Microsoft YaHei UI", 9), state=tk.DISABLED)
         notes.pack(fill=tk.X, pady=(2, 0))
-
-        state = {"points": [], "encoding": "", "auto_output": ""}
+        _show_view("table")
 
         def _set_status(text, tone="muted"):
             colors = {"muted": theme["muted"],
@@ -21407,6 +21652,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     "{:.3f}".format(ct)))
             if tree.get_children():
                 tree.yview_moveto(0)
+            if state.get("view") == "chart":
+                _schedule_chart()
 
         def _apply_filename_guess(path):
             guess = t2w.guess_params_from_name(path)
@@ -21513,6 +21760,20 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             if not result.get("warnings"):
                 lines.append("数据校验无告警。")
             _set_notes(lines, "warn" if result.get("warnings") else "muted")
+            # 明确的完成提示：状态栏容易被后续操作覆盖，生成成功后必须弹一次，
+            # 让操作员确认文件已落盘、通过 MUP 自检，并知道备份位置。
+            detail = [
+                "已生成 .wtg 文件并通过 MUP 数据层解析自检。",
+                "",
+                "路径：{}".format(result.get("path")),
+                "数据点：{} 个".format(result.get("points")),
+            ]
+            if result.get("backup"):
+                detail.append("原文件备份：{}".format(result.get("backup")))
+            warnings = result.get("warnings") or []
+            if warnings:
+                detail.append("数据告警：{} 条（详见预览下方）".format(len(warnings)))
+            messagebox.showinfo("✓ 生成成功", "\n".join(detail), parent=dialog)
             return True
 
         def _open_output_dir():

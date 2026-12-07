@@ -1410,6 +1410,38 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(
             WT_Launcher.LauncherApp._wizard_resume_dispatch_state(tmp), (False, False))
 
+    def test_out_dir_defaults_to_project_04wt_and_keeps_manual(self):
+        """高级选项输出目录：自动落到 <项目>/04-WT输出；手填路径不被覆盖。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app._wizard_out_auto_value = ""
+        self.app.wizard_out_var.set("")
+        self.app._wizard_sync_out_dir_default()
+        self.assertEqual(self.app.wizard_out_var.get(),
+                         os.path.join(tmp, "04-WT输出"))
+        # 自动值跟随项目切换
+        tmp2 = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp2, True)
+        self.app.project_work_dir = tmp2
+        self.app._wizard_sync_out_dir_default()
+        self.assertEqual(self.app.wizard_out_var.get(),
+                         os.path.join(tmp2, "04-WT输出"))
+        # 人工路径保持不变
+        manual = os.path.join(tmp, "my-output")
+        self.app.wizard_out_var.set(manual)
+        self.app._wizard_sync_out_dir_default()
+        self.assertEqual(self.app.wizard_out_var.get(), manual)
+        # 清除项目：自动值归零，人工值保留
+        self.app.project_work_dir = ""
+        self.app._wizard_out_auto_value = os.path.join(tmp2, "04-WT输出")
+        self.app.wizard_out_var.set(os.path.join(tmp2, "04-WT输出"))
+        self.app._wizard_sync_out_dir_default()
+        self.assertEqual(self.app.wizard_out_var.get(), "")
+        self.app.wizard_out_var.set(manual)
+        self.app._wizard_sync_out_dir_default()
+        self.assertEqual(self.app.wizard_out_var.get(), manual)
+
     def test_resume_after_failure_reuses_skip_and_dispatch_state(self):
         """失败后续跑：同库/同产物目录、vault/turbine=skip、已派发作业不重发。"""
         from pathlib import Path
@@ -1808,6 +1840,114 @@ class WizardPanelHarness(unittest.TestCase):
         save = [button for button in self._preview_buttons()
                 if "保存并用于构建" in str(button.cget("text"))]
         save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        for key in wwd.TURBINE_LIBRARY_KEYS:
+            self.assertNotIn(key, params, key)
+        self._close_dialogs()
+
+    def test_preview_apply_button_persists_library_selection_immediately(self):
+        """「应用选择」立即写 project.params.json，不必再点保存/关窗口。"""
+        import mup_turbine_library as mtl
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {}
+        self.app.wizard_db_var.set("MUPLocalDb_demo_verify")
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(
+                tmp, turbine_type="WT5000D220", cp_version="A.4-Cp0.409"))
+        entry = mtl.TurbineEntry(
+            id="type-9", name="WT10000D230C5",
+            versions=[mtl.TurbineVersion(
+                name="A.5-Cp0.429", id="ver-9", curve_rows=1,
+                thrust_rows=1, has_version_row=True)])
+        result = MagicMock()
+        result.ok = True
+        result.message = "OK"
+        result.data = {"db": "MUPLocalDb_demo_verify", "entries": [entry]}
+
+        class _InlineThread:
+            def __init__(self, *args, target=None, **kwargs):
+                self._target = target
+
+            def start(self):
+                if self._target is not None:
+                    self._target()
+
+        with patch.object(mtl, "scan", return_value=result), \
+                patch("WT_Launcher.threading.Thread", _InlineThread):
+            self.app._wizard_open_project_preview()
+            self.root.update()
+            listboxes = self._dialog_widgets(tk.Listbox)
+            library_lists = [
+                lb for lb in listboxes
+                if {"机型", "版本"} <= {
+                    str(child.cget("text"))
+                    for child in lb.master.winfo_children()
+                    if isinstance(child, tk.Label)}]
+            self.assertEqual(len(library_lists), 2, "机型/版本两级列表应成对")
+            type_list, version_list = library_lists
+            self.assertEqual(type_list.size(), 1)
+            type_list.selection_set(0)
+            type_list.event_generate("<<ListboxSelect>>", when="now")
+            self.root.update()
+            self.assertEqual(version_list.size(), 1)
+            version_list.selection_set(0)
+            version_list.event_generate("<<ListboxSelect>>", when="now")
+            self.root.update()
+            self.assertEqual(version_list.curselection(), (0,))
+            apply_btn = [button for button in self._preview_buttons()
+                         if "应用选择" in str(button.cget("text"))]
+            self.assertTrue(apply_btn)
+            apply_btn[0].invoke()
+            self.root.update()
+            texts = [str(widget.cget("text")) for widget in
+                     self._dialog_widgets(tk.Label)]
+            self.assertFalse([text for text in texts if text.startswith("先在列表")],
+                             [text for text in texts if text][-12:])
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params.get("turbineSource"), "library")
+        self.assertEqual(params.get("turbineType"), "WT10000D230C5")
+        self.assertEqual(params.get("cpVersion"), "A.5-Cp0.429")
+        self.assertEqual(params.get("turbineTypeId"), "type-9")
+        self.assertEqual(params.get("turbineVersionId"), "ver-9")
+        # 内存也同步：用户马上点「开始全链构建」时走同一份参数。
+        self.assertEqual(self.app.project_params.get("turbineType"),
+                         "WT10000D230C5")
+        self._close_dialogs()
+
+    def test_preview_clear_button_restores_parsed_values_immediately(self):
+        """「清除选择」必须立刻把机型/Cp 版本退到 .wtg 解析值并落盘。
+
+        旧实现用 defaults 复位：defaults 会优先取已保存的库内机型名，点清除后
+        名字看起来没变。这里直接点真实按钮，核对输入框与 project.params.json。
+        """
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "turbineSource": "library", "turbineType": "LIB-T",
+            "cpVersion": "LIB-V1", "turbineTypeId": "t-1",
+            "turbineVersionId": "ver-1", "turbineSourceDb": "db_verify",
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(
+            return_value=self._summary_with_turbine(
+                tmp, turbine_type="WT5000D220", cp_version="A.4-Cp0.409"))
+        self.app._wizard_open_project_preview()
+        buttons = [button for button in self._preview_buttons()
+                   if "清除选择（回到 .wtg）" in str(button.cget("text"))]
+        self.assertTrue(buttons)
+        buttons[0].invoke()
+        values = [str(entry.get() or "") for entry in
+                  self._dialog_widgets(tk.Entry)]
+        self.assertIn("WT5000D220", values)
+        self.assertIn("A.4-Cp0.409", values)
+        self.assertNotIn("LIB-T", values)
+        self.assertNotIn("LIB-V1", values)
         params = wp.load_project_params_from_work_dir(tmp)
         for key in wwd.TURBINE_LIBRARY_KEYS:
             self.assertNotIn(key, params, key)
@@ -3168,6 +3308,72 @@ class LibrarySelectionHelperTests(unittest.TestCase):
         # 原样转发：不能被字符串化、不能被清空
         self.assertIsInstance(overrides["terrain_selections"], list)
         self.assertIsInstance(overrides["terrain_files"], list)
+
+    def test_excel_chain_worker_forwards_turbine_library_selection(self):
+        """机型库直接选用必须原样进 build_workbook overrides。
+
+        漏转发这四个键时，工作簿仍按 .wtg 建型；库里已有同名机型就会在 validate
+        阶段失败（内网 2026-12-07「同名机型/同密度出现 2 次」）。单独回归，
+        防止 _wizard_param_overrides 映射了却在白名单处被丢掉。
+        """
+        import mup_excel_build
+        import mup_project_excel_fill
+
+        captured = {}
+
+        class _FakeResult:
+            ok = True
+            warnings = []
+            missing = []
+            errors = []
+            workbook_path = "fake.xlsx"
+            rows = {}
+
+        def _fake_build_workbook(work_dir, out_xlsx, template=None, overrides=None):
+            captured["overrides"] = overrides
+            import openpyxl
+            workbook = openpyxl.Workbook()
+            workbook.active.title = "project"
+            workbook.save(str(out_xlsx))
+            return _FakeResult()
+
+        app = object.__new__(WT_Launcher.LauncherApp)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        params = {
+            "work_dir": tmp,
+            "mode": "build",
+            "template": "",
+            "xlsx": os.path.join(tmp, "out.xlsx"),
+            "db": "MUPLocalDb_demo_verify",
+            "out_dir": os.path.join(tmp, "out"),
+            "vault_root": "",
+            "site_name": "S",
+            "synthesis_name": "",
+            "skip_synthesis": False,
+            "apply": False,
+            "turbine_source": "library",
+            "turbine_type": "WT10000D230C5",
+            "cp_version": "A.5-Cp0.429",
+            "turbine_type_id": "type-9",
+            "turbine_version_id": "ver-9",
+            "turbine_source_db": "MUPLocalDb_demo_verify",
+        }
+        with patch.object(mup_project_excel_fill, "build_workbook",
+                          _fake_build_workbook), \
+                patch.object(mup_excel_build, "run_chain", return_value={
+                    "ok": True, "warnings": [], "steps": [], "errors": [],
+                    "stopped": None, "rollback_summary": None}):
+            code, _manifest = app._excel_chain_worker(
+                params, lambda *args, **kwargs: None)
+        self.assertEqual(code, 0)
+        overrides = captured["overrides"]
+        self.assertEqual(overrides["turbine_source"], "library")
+        self.assertEqual(overrides["turbine_type"], "WT10000D230C5")
+        self.assertEqual(overrides["cp_version"], "A.5-Cp0.429")
+        self.assertEqual(overrides["turbine_type_id"], "type-9")
+        self.assertEqual(overrides["turbine_version_id"], "ver-9")
+        self.assertEqual(overrides["turbine_source_db"], "MUPLocalDb_demo_verify")
 
     def test_merge_local_paths_dedupes_and_keeps_order(self):
         merged = WT_Launcher._merge_local_paths(
