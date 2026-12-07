@@ -714,17 +714,19 @@ def _pixel_coords(meta: GeoTiffMeta, x: float, y: float) -> Optional[tuple[int, 
     return row, col
 
 
-def _load_elevation_band(meta: GeoTiffMeta):
-    """读单波段像元（懒加载；Pillow 解码压缩 TIFF，保留原始 dtype）。
+def _sample_band_values(meta: GeoTiffMeta, coords) -> list:
+    """在图像仍打开时读取指定 (row, col) 的像元值（float），随后关闭图像。
 
-    大分幅说明：Pillow 默认以 MAX_IMAGE_PIXELS（约 8900 万像元，2× 即 1.79 亿
-    才报错）拒绝「解压炸弹」。资料库分幅在 vault 取回时已按 Files.Size+MD5
-    校验（见 prepare_elevation_refs），1° NASADEM（18001×18001≈3.24 亿像元）
-    是正常地形。Pillow 10 只在 open 时查、Pillow 12 在真正 load/解码时还会再查
+    不在 close 后再返回 numpy 数组：np.asarray(image) 是像元缓冲的零拷贝视图，
+    图像 close 后该缓冲可能被释放（越界/读到脏值）。只把读出的 float 带出去。
+
+    大分幅说明：Pillow 默认以 MAX_IMAGE_PIXELS 拒绝「解压炸弹」（超过约 1.79
+    亿像元即报错）。资料库分幅在 vault 取回时已按 Files.Size+MD5 校验（见
+    prepare_elevation_refs），1° NASADEM（18001×18001≈3.24 亿像元）是正常
+    地形。Pillow 10 只在 open 时查、Pillow 12 在真正 load/解码时还会再查
     （内网 12.2 实测：仅在 open 期间放开，读像元时仍报同一句），所以上限必须
     覆盖 open + 解码全程，结束后恢复原值；文件校验失败的分幅在取回阶段已被
-    拒绝，不依赖这道兜底。不再整幅转 float64：调用方逐点取 float()，内存只需
-    一份像元缓冲。
+    拒绝，不依赖这道兜底。
     """
     try:
         from PIL import Image
@@ -764,14 +766,16 @@ def _load_elevation_band(meta: GeoTiffMeta):
                 raise ElevationSamplingError(
                     "tif 像元解码失败: {}（{}x{}，压缩方式 {}）: {}".format(
                         meta.path, meta.width, meta.height, meta.compression, exc))
+            if getattr(array, "ndim", None) != 2:
+                raise ElevationSamplingError(
+                    "tif 不是单波段栅格: {}".format(meta.path))
+            # 必须在 image.close() 之前取值（视图指向图像缓冲）。
+            return [float(array[row, col]) for row, col in coords]
         finally:
             image.close()
     finally:
         if relaxed:
             Image.MAX_IMAGE_PIXELS = previous_limit
-    if getattr(array, "ndim", None) != 2:
-        raise ElevationSamplingError("tif 不是单波段栅格: {}".format(meta.path))
-    return array
 
 
 def _is_nodata(value: float, nodata: Optional[float]) -> bool:
@@ -989,12 +993,10 @@ def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
     for meta, transform in tiles:
         if not pending:
             break
-        try:
-            band = _load_elevation_band(meta)
-        except ElevationSamplingError as exc:
-            problems.append(str(exc))
-            continue
-        still_pending = []
+        # 先只算本分幅的像元坐标（换算失败的点留给下一张分幅/最终汇总），
+        # 再把命中的坐标一次性送入 _sample_band_values（打开-解码-取值-关闭）。
+        hits: list[tuple[str, float, float, int, int]] = []
+        deferred: set[str] = set()
         for label, x, y in pending:
             sample_x, sample_y = x, y
             if transform is not None:
@@ -1003,21 +1005,31 @@ def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
                     problems.append(
                         "点 {} 的坐标无法换算到分幅 {} 的投影".format(
                             label, meta.path.name))
-                    still_pending.append((label, x, y))
+                    deferred.add(label)
                     continue
                 sample_x, sample_y = moved
             coords = _pixel_coords(meta, sample_x, sample_y)
             if coords is None:
-                still_pending.append((label, x, y))
+                deferred.add(label)
                 continue
             row, col = coords
-            value = float(band[row, col])
-            if _is_nodata(value, meta.nodata):
-                still_pending.append((label, x, y))
-                continue
-            values[label] = {"value": value, "tif": meta.path.name}
-            used_tifs.add(meta.path.name)
-        pending = still_pending
+            hits.append((label, x, y, row, col))
+        if hits:
+            try:
+                decoded = _sample_band_values(
+                    meta, [(row, col) for _label, _x, _y, row, col in hits])
+            except ElevationSamplingError as exc:
+                problems.append(str(exc))
+                deferred.update(label for label, _x, _y, _row, _col in hits)
+            else:
+                for (label, _x, _y, _row, _col), value in zip(hits, decoded):
+                    if _is_nodata(value, meta.nodata):
+                        deferred.add(label)
+                        continue
+                    values[label] = {"value": value, "tif": meta.path.name}
+                    used_tifs.add(meta.path.name)
+        # 保持原始 pending 顺序（逐点问题是按此顺序汇总的）。
+        pending = [item for item in pending if item[0] in deferred]
 
     for label, x, y in pending:
         problems.append(
