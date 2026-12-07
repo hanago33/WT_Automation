@@ -93,6 +93,8 @@ import shutil
 import struct
 import tempfile
 import uuid
+import zlib
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -348,6 +350,7 @@ TAG_NAMES = {
     256: "ImageWidth", 257: "ImageLength", 258: "BitsPerSample", 259: "Compression",
     262: "PhotometricInterpretation", 273: "StripOffsets", 277: "SamplesPerPixel",
     278: "RowsPerStrip", 279: "StripByteCounts", 284: "PlanarConfiguration",
+    317: "Predictor",
     322: "TileWidth", 323: "TileLength", 324: "TileOffsets", 325: "TileByteCounts",
     330: "SubIFDs", 339: "SampleFormat", 33550: "ModelPixelScale", 33922: "ModelTiepoint",
     34264: "ModelTransformation", 34735: "GeoKeyDirectory", 34736: "GeoDoubleParams",
@@ -377,6 +380,98 @@ class GeoTiffError(ValueError):
 
 
 @dataclass
+class _TiffLayout:
+    """TIFF 像元块布局（strip/tile），供 _TiffWindowReader 按需解码。
+
+    只描述「怎么定位一块像元字节」，不含任何像元值：未压缩按行 seek 读，
+    压缩格式只解压覆盖采样点的条带/瓦片。
+    """
+
+    endian: str                       # struct 字节序前缀：'<'（II）/ '>'（MM）
+    compression: int
+    bits_per_sample: int
+    sample_format: int                # 1=uint 2=int 3=float
+    samples_per_pixel: int
+    planar_configuration: int
+    predictor: int
+    is_tiled: bool
+    rows_per_strip: int = 0
+    strip_offsets: tuple = ()
+    strip_byte_counts: tuple = ()
+    tile_width: int = 0
+    tile_length: int = 0
+    tile_offsets: tuple = ()
+    tile_byte_counts: tuple = ()
+
+
+def _tiff_scalar_int(value: Any, default: Any = None) -> Any:
+    """标签值归一化：标量 / 单元素列表 → int；其它形态返回 default。"""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        item = value[0]
+        if isinstance(item, int) and not isinstance(item, bool):
+            return item
+    return default
+
+
+def _tiff_int_tuple(value: Any) -> Optional[tuple]:
+    """SHORT/LONG 的 offsets/bytecounts → tuple[int, ...]；形态不认识返回 None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return (value,)
+    if isinstance(value, (list, tuple)) and all(
+            isinstance(item, int) and not isinstance(item, bool) for item in value):
+        return tuple(value)
+    return None
+
+
+def _tiff_layout_from_entries(entries: dict[str, dict], endian: str,
+                              width: int, height: int) -> Optional[_TiffLayout]:
+    """从已解析的 IFD 标签构造布局；缺字段/形态不认识时返回 None（回退 Pillow）。"""
+    def raw(name: str) -> Any:
+        return entries.get(name, {}).get("value")
+
+    compression = _tiff_scalar_int(raw("Compression"), 1)
+    bits = _tiff_scalar_int(raw("BitsPerSample"))
+    sample_format = _tiff_scalar_int(raw("SampleFormat"), 1)
+    samples = _tiff_scalar_int(raw("SamplesPerPixel"), 1)
+    planar = _tiff_scalar_int(raw("PlanarConfiguration"), 1)
+    predictor = _tiff_scalar_int(raw("Predictor"), 1)
+    if None in (compression, bits, sample_format, samples, planar, predictor):
+        return None
+
+    layout = _TiffLayout(
+        endian=endian, compression=int(compression), bits_per_sample=int(bits),
+        sample_format=int(sample_format), samples_per_pixel=int(samples),
+        planar_configuration=int(planar), predictor=int(predictor),
+        is_tiled="TileWidth" in entries,
+    )
+    if layout.is_tiled:
+        layout.tile_width = _tiff_scalar_int(raw("TileWidth"), 0)
+        layout.tile_length = _tiff_scalar_int(raw("TileLength"), 0)
+        offsets = _tiff_int_tuple(raw("TileOffsets"))
+        counts = _tiff_int_tuple(raw("TileByteCounts"))
+        if not layout.tile_width or not layout.tile_length or not offsets or counts is None:
+            return None
+        layout.tile_offsets, layout.tile_byte_counts = offsets, counts
+    else:
+        rows_per_strip = _tiff_scalar_int(raw("RowsPerStrip"))
+        offsets = _tiff_int_tuple(raw("StripOffsets"))
+        counts = _tiff_int_tuple(raw("StripByteCounts"))
+        if offsets is None or counts is None or not offsets:
+            return None
+        if not rows_per_strip or rows_per_strip <= 0:   # 缺省 = 整幅一条带
+            rows_per_strip = height
+        layout.rows_per_strip = int(rows_per_strip)
+        layout.strip_offsets, layout.strip_byte_counts = offsets, counts
+    return layout
+
+
+@dataclass
 class GeoTiffMeta:
     path: Path
     size_bytes: int
@@ -398,6 +493,8 @@ class GeoTiffMeta:
     epsg: Optional[int] = None          # ProjectedCSTypeGeoKey（无则为 None）
     geographic_epsg: Optional[int] = None
     citation: str = ""
+    endian: str = ""                    # '<'（II）/ '>'（MM）；空 = 未知
+    layout: Optional[_TiffLayout] = None  # 像元块布局（窗口读取用；不进 to_dict）
 
     def to_dict(self) -> dict:
         return {
@@ -572,6 +669,8 @@ def parse_geotiff(path: Path) -> mw.ImportResult:
         pixel_scale_x=sx, pixel_scale_y=sy, bbox=bbox, nodata=nodata,
         nodata_raw=nodata_raw if isinstance(nodata_raw, str) else None,
         geokeys=geokeys, epsg=epsg, geographic_epsg=geographic_epsg, citation=citation,
+        endian=endian,
+        layout=_tiff_layout_from_entries(entries, endian, width, height),
     )
     return mw.ImportResult(True, mw.ImportCode.OK, "GeoTIFF 元数据解析完成",
                            data={"meta_obj": meta, "meta": meta.to_dict()})
@@ -740,10 +839,279 @@ def _pixel_coords(meta: GeoTiffMeta, x: float, y: float) -> Optional[tuple[int, 
     return row, col
 
 
-def _sample_band_values(meta: GeoTiffMeta, coords) -> list:
-    """在图像仍打开时读取指定 (row, col) 的像元值（float），随后关闭图像。
+class _TiffWindowUnsupported(Exception):
+    """内部信号：当前 TIFF 布局/编码不支持窗口读取，调用方静默回退 Pillow。"""
 
-    不在 close 后再返回 numpy 数组：np.asarray(image) 是像元缓冲的零拷贝视图，
+
+# (SampleFormat, BitsPerSample) → numpy dtype 代码；未列出的组合一律不支持。
+_TIFF_DTYPE_CODES = {
+    (1, 8): "u1", (1, 16): "u2", (1, 32): "u4",
+    (2, 8): "i1", (2, 16): "i2", (2, 32): "i4",
+    (3, 32): "f4", (3, 64): "f8",
+}
+_TIFF_UNCOMPRESSED = 1
+_TIFF_DEFLATE = frozenset({8, 32946})
+
+
+def _apply_predictor(block, bits: int):
+    """Predictor=2（水平差分）还原：按行累加，回绕在无符号域完成。
+
+    block 是 2D numpy 数组（已按文件字节序解码）；差分是逐行的，故整块切片
+    累加等价于 MUP/GDAL 的解码结果。有符号样本先 view 成同宽无符号再累加，
+    最后 view 回原 dtype（2 的补码回绕与 TIFF 编码一致）。
+    """
+    import numpy as np
+
+    dtype = block.dtype
+    order = dtype.str[0] if dtype.str[:1] in ("<", ">") else "<"
+    unsigned = np.dtype("{}{}u{}".format(order, "", dtype.itemsize))
+    work = block.view(unsigned)
+    acc = np.cumsum(work.astype(np.uint64), axis=1, dtype=np.uint64)
+    if bits < 64:
+        acc &= np.uint64((1 << bits) - 1)
+    return acc.astype(unsigned).view(dtype)
+
+
+class _TiffWindowReader:
+    """按 TIFF strip/tile 窗口读取单个像元值（绝不整幅解码）。
+
+    支持矩阵：
+      · 压缩：未压缩(1)、Deflate(8/32946，zlib)；
+      · 布局：strip、tile；
+      · 样本：单样本(SamplesPerPixel=1 且 PlanarConfiguration=1)，
+        uint8/16/32、int8/16/32、float32/64；
+      · Predictor=1/2（2 仅整数，逐行水平差分）。
+    其它形态（LZW/PackBits/JPEG、多样本、BigTIFF、缺标签…）在构造或读取时
+    抛 _TiffWindowUnsupported，由 _sample_band_values 静默回退整幅解码。
+
+    只解码覆盖 (row, col) 的块：未压缩 strip 按行 seek 读，压缩 strip/tile
+    只解压该块；解压后的小块进 LRU（上限 CACHE_LIMIT 块）。
+    """
+
+    CACHE_LIMIT = 8
+
+    def __init__(self, meta: GeoTiffMeta):
+        layout = meta.layout
+        if layout is None:
+            raise _TiffWindowUnsupported("缺少 TIFF 块布局")
+        if int(layout.compression) != _TIFF_UNCOMPRESSED and \
+                int(layout.compression) not in _TIFF_DEFLATE:
+            raise _TiffWindowUnsupported(
+                "压缩方式 {} 不支持窗口读取".format(layout.compression))
+        if int(layout.samples_per_pixel) != 1 or int(layout.planar_configuration) != 1:
+            raise _TiffWindowUnsupported("仅支持单样本平面（SamplesPerPixel=1）")
+        if not (0 <= int(layout.predictor) <= 2):
+            raise _TiffWindowUnsupported(
+                "Predictor={} 不支持".format(layout.predictor))
+        if int(layout.predictor) == 2 and int(layout.sample_format) == 3:
+            raise _TiffWindowUnsupported("浮点样本不支持 Predictor=2")
+        code = _TIFF_DTYPE_CODES.get(
+            (int(layout.sample_format), int(layout.bits_per_sample)))
+        if code is None:
+            raise _TiffWindowUnsupported(
+                "SampleFormat={} BitsPerSample={} 不支持".format(
+                    layout.sample_format, layout.bits_per_sample))
+        try:
+            import numpy as np  # 只在窗口路径需要
+        except ImportError:
+            raise _TiffWindowUnsupported("numpy 不可用")
+
+        self._layout = layout
+        self._width = int(meta.width)
+        self._height = int(meta.height)
+        self._endian = layout.endian if layout.endian in ("<", ">") else "<"
+        self._dtype = np.dtype(self._endian + code)
+        self._itemsize = self._dtype.itemsize
+        self._compression = int(layout.compression)
+        self._predictor = int(layout.predictor)
+        self._bits = int(layout.bits_per_sample)
+        if self._width <= 0 or self._height <= 0:
+            raise _TiffWindowUnsupported("图像尺寸非法")
+        if layout.is_tiled:
+            if layout.tile_width <= 0 or layout.tile_length <= 0:
+                raise _TiffWindowUnsupported("tile 尺寸非法")
+            self._tiles_across = (self._width + layout.tile_width - 1) // layout.tile_width
+        else:
+            if layout.rows_per_strip <= 0:
+                raise _TiffWindowUnsupported("RowsPerStrip 非法")
+        self._cache: "OrderedDict[tuple, object]" = OrderedDict()
+        try:
+            self._fh = open(str(meta.path), "rb")
+        except OSError as exc:
+            raise _TiffWindowUnsupported("tif 打开失败: {}".format(exc))
+
+    # --- 句柄 / 缓存 ------------------------------------------------------
+    def close(self) -> None:
+        handle, self._fh = getattr(self, "_fh", None), None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:      # pragma: no cover —— 关闭失败不影响采样
+                pass
+        self._cache.clear()
+
+    def _cache_get(self, key: tuple):
+        block = self._cache.get(key)
+        if block is not None:
+            self._cache.move_to_end(key)
+        return block
+
+    def _cache_put(self, key: tuple, block) -> None:
+        self._cache[key] = block
+        self._cache.move_to_end(key)
+        while len(self._cache) > self.CACHE_LIMIT:
+            self._cache.popitem(last=False)
+
+    # --- 块读取 / 解码 ----------------------------------------------------
+    def _read(self, offset: int, bytecount: int) -> bytes:
+        if offset < 0 or bytecount <= 0:
+            raise _TiffWindowUnsupported("块偏移/长度非法")
+        self._fh.seek(int(offset))
+        payload = self._fh.read(int(bytecount))
+        if len(payload) != int(bytecount):     # 文件截断
+            raise _TiffWindowUnsupported("块越界（文件截断）")
+        return payload
+
+    def _decompress(self, payload: bytes) -> bytes:
+        if self._compression == _TIFF_UNCOMPRESSED:
+            return payload
+        try:
+            return zlib.decompress(payload)
+        except zlib.error as exc:
+            raise _TiffWindowUnsupported("Deflate 解压失败: {}".format(exc))
+
+    def _decode(self, payload: bytes, rows: int, width: int):
+        """块字节 → 2D 数组 (rows, width)；长度不足按完整行截断，多出的忽略。"""
+        import numpy as np
+
+        per_row = width * self._itemsize
+        if per_row <= 0 or rows <= 0:
+            raise _TiffWindowUnsupported("块尺寸非法")
+        usable = (len(payload) // self._itemsize) * self._itemsize
+        if usable <= 0:
+            raise _TiffWindowUnsupported("块内没有完整样本")
+        if usable != len(payload):
+            payload = payload[:usable]
+        available_rows = usable // per_row
+        if available_rows < rows:
+            rows = available_rows
+        if rows <= 0:
+            raise _TiffWindowUnsupported("块内没有完整行")
+        # np.asarray(memoryview) 走缓冲协议（零拷贝），不复制整块字节。
+        buffer = np.asarray(memoryview(payload), dtype=np.uint8)
+        block = buffer.view(self._dtype)[:rows * width].reshape(rows, width)
+        if self._predictor == 2:
+            block = _apply_predictor(block, self._bits)
+        return block
+
+    # --- strip / tile 定位 ------------------------------------------------
+    def _strip_rows(self, index: int) -> int:
+        start = index * self._layout.rows_per_strip
+        return min(self._layout.rows_per_strip, self._height - start)
+
+    def _strip(self, index: int):
+        key = ("strip", index)
+        cached = self._cache_get(key)
+        if cached is not None:
+            return cached
+        offsets, counts = self._layout.strip_offsets, self._layout.strip_byte_counts
+        if index < 0 or index >= len(offsets) or index >= len(counts):
+            raise _TiffWindowUnsupported("strip 索引越界")
+        rows = self._strip_rows(index)
+        if rows <= 0:
+            raise _TiffWindowUnsupported("strip 行范围非法")
+        block = self._decode(self._decompress(self._read(offsets[index], counts[index])),
+                             rows, self._width)
+        self._cache_put(key, block)
+        return block
+
+    def _strip_row(self, index: int, row_in_strip: int):
+        """未压缩 strip：直接 seek 到该行，只读 width*itemsize 字节。"""
+        key = ("row", index, row_in_strip)
+        cached = self._cache_get(key)
+        if cached is not None:
+            return cached
+        offsets, counts = self._layout.strip_offsets, self._layout.strip_byte_counts
+        if index < 0 or index >= len(offsets) or index >= len(counts):
+            raise _TiffWindowUnsupported("strip 索引越界")
+        need = self._width * self._itemsize
+        start = offsets[index] + row_in_strip * need
+        if start + need > offsets[index] + counts[index]:
+            raise _TiffWindowUnsupported("strip 字节数不足（写者未填 StripByteCounts）")
+        row = self._decode(self._read(start, need), 1, self._width)[0]
+        self._cache_put(key, row)
+        return row
+
+    def _tile(self, index: int):
+        key = ("tile", index)
+        cached = self._cache_get(key)
+        if cached is not None:
+            return cached
+        offsets, counts = self._layout.tile_offsets, self._layout.tile_byte_counts
+        if index < 0 or index >= len(offsets) or index >= len(counts):
+            raise _TiffWindowUnsupported("tile 索引越界")
+        block = self._decode(self._decompress(self._read(offsets[index], counts[index])),
+                             self._layout.tile_length, self._layout.tile_width)
+        self._cache_put(key, block)
+        return block
+
+    # --- 对外取值 ---------------------------------------------------------
+    def value(self, row: int, col: int) -> float:
+        row, col = int(row), int(col)
+        if not (0 <= row < self._height and 0 <= col < self._width):
+            raise _TiffWindowUnsupported("像元坐标越界: ({}, {})".format(row, col))
+        if self._layout.is_tiled:
+            index = (row // self._layout.tile_length) * self._tiles_across + \
+                    col // self._layout.tile_width
+            block = self._tile(index)
+            return float(block[row % self._layout.tile_length,
+                               col % self._layout.tile_width])
+        index = row // self._layout.rows_per_strip
+        row_in_strip = row % self._layout.rows_per_strip
+        if self._compression == _TIFF_UNCOMPRESSED:
+            return float(self._strip_row(index, row_in_strip)[col])
+        return float(self._strip(index)[row_in_strip, col])
+
+
+def _window_sample_values(meta: GeoTiffMeta, coords) -> Optional[list]:
+    """按 TIFF 块窗口取值；布局/编码不受支持或块级异常时返回 None（调用方回退）。
+
+    构造失败（缺标签、LZW/PackBits、多样本…）与读取失败（截断、解压错误、
+    索引越界）都算「不支持」，绝不把内部异常泄漏给调用方。内存不足例外：
+    此时整幅解码只会更糟，直接按既有诊断语义报错。
+    """
+    reader = None
+    try:
+        reader = _TiffWindowReader(meta)
+    except _TiffWindowUnsupported:
+        return None
+    except ImportError:                 # numpy 不可用 → 交给 Pillow 路径报错
+        return None
+    except Exception:                   # noqa: BLE001 —— 布局形态异常一律回退
+        return None
+    try:
+        return [reader.value(row, col) for row, col in coords]
+    except _TiffWindowUnsupported:
+        return None
+    except MemoryError:
+        raise ElevationSamplingError(
+            "tif 像元解码内存不足: {}（{}x{}）；"
+            "请提供覆盖采样点的小范围分幅".format(
+                meta.path, meta.width, meta.height))
+    except Exception:                   # noqa: BLE001 —— 解码异常随格式变化 → 回退
+        return None
+    finally:
+        reader.close()
+
+
+def _sample_band_values(meta: GeoTiffMeta, coords) -> list:
+    """读取指定 (row, col) 的像元值（float）。
+
+    优先走 _TiffWindowReader：按 strip/tile 窗口读取，只解码覆盖采样点的块
+    （未压缩按行 seek），不整幅解码——1° NASADEM 这类 3.24 亿像元分幅不再
+    分配 GB 级数组。布局/压缩/样本形态不受支持时**静默回退**整幅解码。
+
+    回退路径在图像仍打开时取值：np.asarray(image) 是像元缓冲的零拷贝视图，
     图像 close 后该缓冲可能被释放（越界/读到脏值）。只把读出的 float 带出去。
 
     大分幅说明：Pillow 默认以 MAX_IMAGE_PIXELS 拒绝「解压炸弹」（超过约 1.79
@@ -767,6 +1135,10 @@ def _sample_band_values(meta: GeoTiffMeta, coords) -> list:
     if relaxed:
         Image.MAX_IMAGE_PIXELS = None
     try:
+        values = _window_sample_values(meta, coords)
+        if values is not None:
+            return values
+        # ---- 回退：现有 Pillow 整幅解码路径（行为与改造前一致）----
         try:
             image = Image.open(str(meta.path))
         except Exception as exc:  # noqa: BLE001 —— PIL 的异常类型随格式变化

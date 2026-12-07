@@ -144,6 +144,120 @@ def _write_tif(path: Path, width=GOLD_W, height=GOLD_H, sx=GOLD_SCALE, sy=GOLD_S
     return path
 
 
+_TIFF_TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 12: 8}
+_TIFF_TYPE_CODE = {1: "B", 3: "H", 4: "I", 12: "d"}
+
+
+def _tiff_block_bytes(block, predictor, dtype):
+    """块数组 → 未压缩字节；predictor=2 时按行写水平差分（TIFF 编码侧）。"""
+    import numpy as np
+
+    block = np.ascontiguousarray(block)
+    if predictor != 2:
+        return block.tobytes()
+    unsigned = np.dtype("{}{}u{}".format(dtype.byteorder, "", dtype.itemsize))
+    work = block.view(unsigned).astype(unsigned)
+    diff = work.copy()
+    diff[:, 1:] = work[:, 1:] - work[:, :-1]
+    return diff.tobytes()
+
+
+def _pack_tiff_file(entries, blocks, endian="<"):
+    """把 (tag, type, values) 列表和像元块打包成最小 TIFF（II/MM 均可）。"""
+    count = len(entries)
+    extra_size = 0
+    for _tag, typ, values in entries:
+        size = len(values) * _TIFF_TYPE_SIZE[typ]
+        if size > 4:
+            extra_size += size + (size % 2)
+    ifd_size = 2 + 12 * count + 4
+    data_start = 8 + ifd_size + extra_size
+    offsets, cursor = [], data_start
+    for blob in blocks:
+        offsets.append(cursor)
+        cursor += len(blob)
+    filled = [(tag, typ, offsets if tag in (273, 324) else values)
+              for tag, typ, values in entries]
+
+    out = bytearray(b"II" if endian == "<" else b"MM")
+    out += struct.pack(endian + "HI", 42, 8)
+    ifd = bytearray(struct.pack(endian + "H", count))
+    extra = bytearray()
+    base = 8 + ifd_size
+    for tag, typ, values in sorted(filled):
+        packed = struct.pack(endian + str(len(values)) + _TIFF_TYPE_CODE[typ], *values)
+        size = len(values) * _TIFF_TYPE_SIZE[typ]
+        ifd += struct.pack(endian + "HHI", tag, typ, len(values))
+        if size <= 4:
+            ifd += packed + b"\x00" * (4 - size)
+        else:
+            ifd += struct.pack(endian + "I", base + len(extra))
+            extra += packed + b"\x00" * (len(packed) % 2)
+    ifd += struct.pack(endian + "I", 0)
+    out += ifd + extra
+    for blob in blocks:
+        out += blob
+    return bytes(out)
+
+
+def _write_window_tiff(path: Path, array, *, compression=1, rows_per_strip=None,
+                       tile=None, predictor=1, nodata=None, endian="<",
+                       origin=(100.0, 200.0), scale=10.0):
+    """合成 strip/tile 布局的 GeoTIFF（Pillow 写不出多 strip，故手工打包）。
+
+    compression: 1=未压缩、8/32946=Deflate；tile=(宽, 高) 时写 tile 布局；
+    predictor=2 时整数样本按行做水平差分。Pillow 可直接读回作对照。
+    """
+    import numpy as np
+    import zlib
+
+    arr = np.asarray(array)
+    height, width = arr.shape
+    kind = arr.dtype.kind
+    sample_format = {"u": 1, "i": 2, "f": 3}[kind]
+    bits = arr.dtype.itemsize * 8
+    dtype = np.dtype("{}{}{}".format(endian, kind, arr.dtype.itemsize))
+    work = np.ascontiguousarray(arr.astype(dtype))
+
+    if tile:
+        tw, th = tile
+        blocks = []
+        for top in range(0, height, th):
+            for left in range(0, width, tw):
+                block = np.zeros((th, tw), dtype=dtype)
+                sub = work[top:top + th, left:left + tw]
+                block[:sub.shape[0], :sub.shape[1]] = sub
+                blocks.append(_tiff_block_bytes(block, predictor, dtype))
+    else:
+        rps = rows_per_strip or height
+        blocks = [_tiff_block_bytes(work[top:top + rps], predictor, dtype)
+                  for top in range(0, height, rps)]
+    if compression in (8, 32946):
+        blocks = [zlib.compress(blob) for blob in blocks]
+
+    entries = [
+        (256, 4, [width]), (257, 4, [height]), (258, 3, [bits]),
+        (259, 3, [compression]), (262, 3, [1]), (277, 3, [1]),
+        (284, 3, [1]), (339, 3, [sample_format]),
+        (33550, 12, [float(scale), float(scale), 0.0]),
+        (33922, 12, [0.0, 0.0, 0.0, float(origin[0]), float(origin[1]), 0.0]),
+    ]
+    if predictor == 2:
+        entries.append((317, 3, [2]))
+    if tile:
+        entries += [(322, 4, [tile[0]]), (323, 4, [tile[1]]),
+                    (324, 4, [0] * len(blocks)),
+                    (325, 4, [len(blob) for blob in blocks])]
+    else:
+        entries += [(278, 4, [rows_per_strip or height]),
+                    (273, 4, [0] * len(blocks)),
+                    (279, 4, [len(blob) for blob in blocks])]
+    if nodata is not None:
+        entries.append((42113, 2, list(str(nodata).encode("ascii")) + [0]))
+    path.write_bytes(_pack_tiff_file(entries, blocks, endian))
+    return path
+
+
 class TestTerrainImportUnit(unittest.TestCase):
     def test_apply_ok_whitelist(self):
         self.assertTrue(t.apply_ok("MUPLocalDb_terrain_verify"))
@@ -1303,6 +1417,220 @@ class TestGroundElevationSampling(unittest.TestCase):
         self.assertEqual(res["values"], {})
         self.assertTrue(any("内存不足" in text for text in res["problems"]),
                         res["problems"])
+
+
+class TestTerrainWindowSampling(unittest.TestCase):
+    """TIFF strip/tile 窗口读取：支持矩阵、不整幅解码、回退与 Predictor=2。
+
+    背景：1° NASADEM 为 18001×18001≈3.24 亿像元，整幅解码约 1.3 GB；采样只需
+    覆盖机位的少数行/瓦片。这里用**手工打包**的 TIFF（Pillow 写不出多 strip）
+    覆盖 Pillow 写不出的布局，再用 Pillow 整幅解码做逐个像元对照。
+    """
+
+    @staticmethod
+    def _window_values(path, coords):
+        parsed = t.parse_geotiff(Path(path))
+        assert parsed.ok, parsed.message
+        reader = t._TiffWindowReader(parsed.data["meta_obj"])
+        try:
+            return [reader.value(row, col) for row, col in coords]
+        finally:
+            reader.close()
+
+    @staticmethod
+    def _full_values(path, coords):
+        import numpy as np
+        from PIL import Image
+
+        array = np.asarray(Image.open(str(path)))
+        return [float(array[row, col]) for row, col in coords]
+
+    def test_uncompressed_strip_window_matches_full_decode(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "strip_raw.tif"
+            array = np.arange(1, 65, dtype="uint16").reshape(8, 8)
+            _write_window_tiff(path, array, rows_per_strip=2)
+            coords = [(0, 0), (1, 3), (4, 5), (7, 7), (7, 0)]
+            self.assertEqual(self._window_values(path, coords),
+                             self._full_values(path, coords))
+            # 双线性口径不变：(130, 170) 落在像元 (2.5, 2.5)
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 130.0, "y": 170.0}])
+            self.assertAlmostEqual(res["values"]["A"]["value"],
+                                   float(array[2:4, 2:4].mean()), places=6)
+
+    def test_deflate_strip_only_decompresses_sampled_bands(self):
+        import numpy as np
+        import zlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "strip_deflate.tif"
+            array = np.arange(1, 65, dtype="uint16").reshape(8, 8)
+            _write_window_tiff(path, array, rows_per_strip=2, compression=8)
+            self.assertEqual(self._window_values(path, [(7, 0), (7, 7)]),
+                             self._full_values(path, [(7, 0), (7, 7)]))
+            calls = []
+            real = zlib.decompress
+
+            def counting(payload, *args, **kwargs):
+                calls.append(len(payload))
+                return real(payload, *args, **kwargs)
+
+            # 采样第 7 行（y=125）→ 只碰第 4 条带（共 4 条带）
+            with mock.patch.object(zlib, "decompress", counting):
+                res = t.sample_ground_elevations(
+                    [path], [{"label": "A", "x": 100.0, "y": 125.0}])
+            self.assertIn("A", res["values"])
+            self.assertLess(len(calls), 4)
+
+    def test_supported_format_never_decodes_whole_image(self):
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "strip_deflate.tif"
+            array = np.arange(1, 65, dtype="uint16").reshape(8, 8)
+            _write_window_tiff(path, array, rows_per_strip=2, compression=8)
+            with mock.patch.object(Image.Image, "load",
+                                   side_effect=AssertionError("不应整幅解码")):
+                res = t.sample_ground_elevations(
+                    [path], [{"label": "A", "x": 130.0, "y": 170.0}])
+            self.assertAlmostEqual(res["values"]["A"]["value"],
+                                   float(array[2:4, 2:4].mean()), places=6)
+
+    def test_unsupported_compression_falls_back_to_pillow(self):
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lzw.tif"
+            info = {33550: (10.0, 10.0, 0.0),
+                    33922: (0.0, 0.0, 0.0, 100.0, 200.0, 0.0)}
+            array = np.arange(1, 65, dtype="uint16").reshape(8, 8)
+            Image.fromarray(array).save(str(path), tiffinfo=info,
+                                        compression="tiff_lzw")
+            meta = t.parse_geotiff(path).data["meta_obj"]
+            self.assertEqual(meta.compression, 5)
+            with self.assertRaises(t._TiffWindowUnsupported):
+                t._TiffWindowReader(meta)
+            loads = []
+            real_load = Image.Image.load
+
+            def spy(image, *args, **kwargs):
+                loads.append(1)
+                return real_load(image, *args, **kwargs)
+
+            with mock.patch.object(Image.Image, "load", spy):
+                res = t.sample_ground_elevations(
+                    [path], [{"label": "A", "x": 130.0, "y": 170.0}])
+            self.assertTrue(loads)     # 确实走了 Pillow 整幅解码
+            self.assertAlmostEqual(res["values"]["A"]["value"],
+                                   float(array[2:4, 2:4].mean()), places=6)
+
+    def test_minus_32767_in_window_read_keeps_nodata_semantics(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "strip_nodata.tif"
+            array = np.asarray([[10, -32767], [30, 40]], dtype="int16")
+            _write_window_tiff(path, array, rows_per_strip=1, compression=8)
+            self.assertEqual(self._window_values(path, [(0, 1)]), [-32767.0])
+            # 四角含 -32767 → 回退中心像元（(1,1)=40），与整幅路径一致
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 110.0, "y": 190.0}])
+            self.assertEqual(res["values"]["A"]["value"], 40.0)
+            # 中心像元本身是 -32767 → 该分幅无值
+            center_nodata = Path(tmp) / "strip_nodata_center.tif"
+            _write_window_tiff(center_nodata,
+                               np.asarray([[10, 20], [30, -32767]], dtype="int16"),
+                               rows_per_strip=1)
+            res2 = t.sample_ground_elevations(
+                [center_nodata], [{"label": "B", "x": 110.0, "y": 190.0}])
+            self.assertEqual(res2["values"], {})
+
+    def test_deflate_predictor2_uint16_matches_pillow(self):
+        import numpy as np
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pred_pillow.tif"
+            info = {33550: (10.0, 10.0, 0.0),
+                    33922: (0.0, 0.0, 0.0, 100.0, 200.0, 0.0),
+                    278: 4, 317: 2}
+            array = np.arange(16, dtype="uint16").reshape(4, 4) * 3 + 7
+            Image.fromarray(array).save(str(path), tiffinfo=info,
+                                        compression="tiff_deflate")
+            meta = t.parse_geotiff(path).data["meta_obj"]
+            self.assertEqual(meta.layout.predictor, 2)
+            coords = [(0, 0), (0, 3), (3, 3)]
+            self.assertEqual(self._window_values(path, coords),
+                             [float(array[row, col]) for row, col in coords])
+
+    def test_predictor2_multi_strip_matches_full_decode(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pred_strip.tif"
+            array = (np.arange(1, 49, dtype="uint16").reshape(6, 8) * 5 + 11)
+            _write_window_tiff(path, array, rows_per_strip=2,
+                               compression=8, predictor=2)
+            coords = [(0, 0), (1, 4), (5, 7), (3, 2)]
+            self.assertEqual(self._window_values(path, coords),
+                             self._full_values(path, coords))
+
+    def test_apply_predictor_reconstructs_manual_diff_bytes(self):
+        import numpy as np
+
+        unsigned = np.asarray([5, 1, 2], dtype="<u2").reshape(1, 3)
+        self.assertEqual([int(v) for v in t._apply_predictor(unsigned, 16)[0]],
+                         [5, 6, 8])
+        signed = np.asarray([-5, 1, 2], dtype="<i2").reshape(1, 3)
+        self.assertEqual([int(v) for v in t._apply_predictor(signed, 16)[0]],
+                         [-5, -4, -2])
+
+    def test_deflate_tile_window_covers_edge_tiles(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tiles.tif"
+            array = np.arange(1, 57, dtype="uint16").reshape(7, 8)
+            _write_window_tiff(path, array, tile=(4, 4), compression=8)
+            coords = [(0, 0), (0, 7), (6, 7), (5, 3), (3, 4)]
+            self.assertEqual(self._window_values(path, coords),
+                             self._full_values(path, coords))
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 130.0, "y": 170.0}])
+            self.assertAlmostEqual(res["values"]["A"]["value"],
+                                   float(array[2:4, 2:4].mean()), places=6)
+
+    def test_big_endian_strip_window_matches_full_decode(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mm_strip.tif"
+            array = np.arange(1, 65, dtype="uint16").reshape(8, 8)
+            _write_window_tiff(path, array, rows_per_strip=2, endian=">")
+            coords = [(0, 0), (2, 5), (7, 7)]
+            self.assertEqual(self._window_values(path, coords),
+                             self._full_values(path, coords))
+
+    def test_block_cache_is_bounded(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "many_strips.tif"
+            array = np.arange(1, 241, dtype="uint16").reshape(30, 8)
+            _write_window_tiff(path, array, rows_per_strip=1, compression=8)
+            parsed = t.parse_geotiff(path)
+            reader = t._TiffWindowReader(parsed.data["meta_obj"])
+            try:
+                for row in range(30):
+                    self.assertEqual(reader.value(row, 0), float(array[row, 0]))
+                self.assertLessEqual(len(reader._cache), 8)
+            finally:
+                reader.close()
 
 
 class TestTerrainOnExistingReuse(unittest.TestCase):
