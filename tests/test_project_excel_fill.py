@@ -209,6 +209,46 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertEqual(rows["site"][0]["epsg"], 4528)
         self.assertTrue(any("带号前缀" in w and "4528" in w for w in warnings), warnings)
 
+    def test_geographic_terrain_epsg_does_not_become_project_projection(self):
+        """内网 2026-12-07：经纬度 tif（4326）不能当工程投影。
+
+        用户把 NASADEM（EPSG:4326）放进项目文件夹后，site 第 2 行被判
+        「EPSG:4326 不在内置模板族」；采样目标也被错误地传成 4326，导致元素
+        坐标不换算、全部判越界。工程投影必须按站点坐标带号取 4528；tif 的
+        4326 只用于它自身的登记/采样换算。
+        """
+        try:
+            import PIL  # noqa: F401
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow/numpy 不可用")
+        tmp = tempfile.mkdtemp(prefix="excel_chain_geographic_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tif = os.path.join(tmp, "n35_e115_nasadem.tif")
+        _write_dem_tif(tif, origin_x=129.65, origin_y=46.45, sx=0.001, sy=0.001,
+                       width=4, height=4)
+        summary = _summary(
+            terrain_file=tif, terrain_candidates=[tif],
+            terrain_epsg="4326", terrain_selection="unique",
+            domain_center_x="40390100.0", domain_center_y="5130516.0")
+        captured = {}
+
+        def _fake_sample(paths, points, target_epsg=None):
+            captured["target_epsg"] = target_epsg
+            return {"values": {}, "notes": [], "problems": [], "used_tifs": []}
+
+        with mock.patch.object(fill.terrain_io, "sample_ground_elevations",
+                               side_effect=_fake_sample):
+            rows, warnings, _missing, errors = fill.build_rows(summary, SYNTH_POINTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows["site"][0]["epsg"], 4528)
+        # tif 自身的登记投影保持与 GeoKeys 一致（写者要求），不被工程投影顶替。
+        self.assertEqual(rows["terrain"][0]["target-epsg"], 4326)
+        # 采样目标必须是元素坐标的投影（工程 4528），不是 tif 的 4326。
+        self.assertEqual(captured.get("target_epsg"), 4528)
+        self.assertTrue(any("经纬度 EPSG:4326" in text and "4528" in text
+                            for text in warnings), warnings)
+
     def test_missing_terrain_epsg_and_unprefixed_center_stays_error(self):
         rows, _warnings, _missing, errors = fill.build_rows(
             _summary(terrain_epsg="", terrain_selection="unique",

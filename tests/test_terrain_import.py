@@ -1208,23 +1208,35 @@ class TestGroundElevationSampling(unittest.TestCase):
     def test_decompression_bomb_limit_does_not_reject_trusted_tile(self):
         """Pillow 的防解压炸弹上限会误拒可信大分幅（18001² NASADEM）。
 
-        内网 2026-12-07：打开即报 324036001 像元超过 178956970。资料库分幅
-        在 vault 取回时已按 Size+MD5 校验，打开瞬间应临时放开上限，结束后
-        恢复调用前的值，不影响同进程其他图像。
+        内网 2026-12-07：Pillow 12.2 在 open 和真正解码时都会查这个上限；
+        只在 open 期间放开仍会在 np.asarray 解码时报同一句。资料库分幅在
+        vault 取回时已按 Size+MD5 校验：上限必须覆盖 open + 解码全程，
+        结束后恢复调用前的值，不影响同进程其他图像。
         """
         try:
+            import numpy as np
             from PIL import Image
         except ImportError:
-            self.skipTest("Pillow 不可用")
+            self.skipTest("Pillow/numpy 不可用")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "dem.tif"
             self._dem(path, values=[[10.0, 20.0], [30.0, 40.0]])
             original = Image.MAX_IMAGE_PIXELS
-            Image.MAX_IMAGE_PIXELS = 1      # 任何图像都超过 2×上限
+            Image.MAX_IMAGE_PIXELS = 1      # 任何图像都超过上限
+            seen = {}
+            real_asarray = np.asarray
+
+            def _spy(*args, **kwargs):
+                seen["limit"] = Image.MAX_IMAGE_PIXELS
+                return real_asarray(*args, **kwargs)
+
             try:
-                res = t.sample_ground_elevations(
-                    [path], [{"label": "A", "x": 100.0, "y": 200.0}])
+                with mock.patch.object(np, "asarray", side_effect=_spy):
+                    res = t.sample_ground_elevations(
+                        [path], [{"label": "A", "x": 100.0, "y": 200.0}])
                 self.assertEqual(res["values"]["A"]["value"], 10.0)
+                # 解码发生时上限仍是放开的（覆盖 Pillow 12 的 load 复核）。
+                self.assertIsNone(seen.get("limit"))
                 # 采样结束必须恢复调用前（被压低的）值，而不是 None。
                 self.assertEqual(Image.MAX_IMAGE_PIXELS, 1)
             finally:

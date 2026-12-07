@@ -717,12 +717,14 @@ def _pixel_coords(meta: GeoTiffMeta, x: float, y: float) -> Optional[tuple[int, 
 def _load_elevation_band(meta: GeoTiffMeta):
     """读单波段像元（懒加载；Pillow 解码压缩 TIFF，保留原始 dtype）。
 
-    大分幅说明：Pillow 默认以 MAX_IMAGE_PIXELS=1.79 亿像元拒绝「解压炸弹」，
-    但资料库分幅在 vault 取回时已按 Files.Size+MD5 校验（见
-    prepare_elevation_refs），1° NASADEM（18001×18001≈3.24 亿像元）是正常
-    地形。因此只在 Image.open 这一瞬间放开上限、随后立即恢复，避免影响同进程
-    其他图像解码；文件校验失败的分幅在取回阶段已被拒绝，不依赖这道兜底。
-    不再整幅转 float64：调用方逐点取 float()，内存只需一份像元缓冲。
+    大分幅说明：Pillow 默认以 MAX_IMAGE_PIXELS（约 8900 万像元，2× 即 1.79 亿
+    才报错）拒绝「解压炸弹」。资料库分幅在 vault 取回时已按 Files.Size+MD5
+    校验（见 prepare_elevation_refs），1° NASADEM（18001×18001≈3.24 亿像元）
+    是正常地形。Pillow 10 只在 open 时查、Pillow 12 在真正 load/解码时还会再查
+    （内网 12.2 实测：仅在 open 期间放开，读像元时仍报同一句），所以上限必须
+    覆盖 open + 解码全程，结束后恢复原值；文件校验失败的分幅在取回阶段已被
+    拒绝，不依赖这道兜底。不再整幅转 float64：调用方逐点取 float()，内存只需
+    一份像元缓冲。
     """
     try:
         from PIL import Image
@@ -731,36 +733,42 @@ def _load_elevation_band(meta: GeoTiffMeta):
         raise ElevationSamplingError(
             "采样地面高程需要 Pillow + numpy（当前不可用：{}）".format(exc))
     previous_limit = getattr(Image, "MAX_IMAGE_PIXELS", None)
-    try:
+    pixels = int(meta.width) * int(meta.height)
+    # 只对超过上限的可信分幅临时放开；小图仍走 Pillow 原生防线。
+    relaxed = previous_limit is not None and pixels > previous_limit
+    if relaxed:
         Image.MAX_IMAGE_PIXELS = None
-        image = Image.open(str(meta.path))
-    except Exception as exc:  # noqa: BLE001 —— PIL 的异常类型随格式变化
-        raise ElevationSamplingError("tif 像元打开失败: {}: {}".format(meta.path, exc))
-    finally:
-        Image.MAX_IMAGE_PIXELS = previous_limit
     try:
-        if tuple(image.size) != (int(meta.width), int(meta.height)):
-            raise ElevationSamplingError(
-                "tif 像元尺寸与元数据不一致: {}={} vs 元数据 {}x{}".format(
-                    meta.path, image.size, meta.width, meta.height))
-        if image.mode not in ("F", "I", "I;16", "I;16S", "L"):
-            raise ElevationSamplingError(
-                "tif 像元类型 {} 不受支持（DEM 应为单波段数值栅格）: {}".format(
-                    image.mode, meta.path))
         try:
-            array = np.asarray(image)
-        except MemoryError:
+            image = Image.open(str(meta.path))
+        except Exception as exc:  # noqa: BLE001 —— PIL 的异常类型随格式变化
             raise ElevationSamplingError(
-                "tif 像元解码内存不足: {}（{}x{}，{} 像元）；"
-                "请提供覆盖采样点的小范围分幅".format(
-                    meta.path, meta.width, meta.height,
-                    int(meta.width) * int(meta.height)))
-        except Exception as exc:  # noqa: BLE001 —— 解码器异常随压缩格式变化
-            raise ElevationSamplingError(
-                "tif 像元解码失败: {}（{}x{}，压缩方式 {}）: {}".format(
-                    meta.path, meta.width, meta.height, meta.compression, exc))
+                "tif 像元打开失败: {}: {}".format(meta.path, exc))
+        try:
+            if tuple(image.size) != (int(meta.width), int(meta.height)):
+                raise ElevationSamplingError(
+                    "tif 像元尺寸与元数据不一致: {}={} vs 元数据 {}x{}".format(
+                        meta.path, image.size, meta.width, meta.height))
+            if image.mode not in ("F", "I", "I;16", "I;16S", "L"):
+                raise ElevationSamplingError(
+                    "tif 像元类型 {} 不受支持（DEM 应为单波段数值栅格）: {}".format(
+                        image.mode, meta.path))
+            try:
+                array = np.asarray(image)
+            except MemoryError:
+                raise ElevationSamplingError(
+                    "tif 像元解码内存不足: {}（{}x{}，{} 像元）；"
+                    "请提供覆盖采样点的小范围分幅".format(
+                        meta.path, meta.width, meta.height, pixels))
+            except Exception as exc:  # noqa: BLE001 —— 解码器异常随压缩格式变化
+                raise ElevationSamplingError(
+                    "tif 像元解码失败: {}（{}x{}，压缩方式 {}）: {}".format(
+                        meta.path, meta.width, meta.height, meta.compression, exc))
+        finally:
+            image.close()
     finally:
-        image.close()
+        if relaxed:
+            Image.MAX_IMAGE_PIXELS = previous_limit
     if getattr(array, "ndim", None) != 2:
         raise ElevationSamplingError("tif 不是单波段栅格: {}".format(meta.path))
     return array
