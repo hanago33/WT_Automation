@@ -24,9 +24,12 @@
         m1/ m4/ m10/  ...
 """
 
+import datetime as _dt
 import json
 import os
 import re
+import shutil
+import tempfile
 import glob as _glob
 import xml.etree.ElementTree as ET
 
@@ -301,6 +304,109 @@ def _parse_cft_info_file(info_path):
     return entries
 
 
+def _cft_coord_dir(input_root):
+    """CFT信息.txt 的规范目录：01-测风塔及机位点坐标（存在别名时沿用别名）。"""
+    input_root = str(input_root or "").strip()
+    canonical = os.path.join(input_root, "01-测风塔及机位点坐标")
+    if os.path.isdir(canonical):
+        return canonical
+    if input_root and os.path.isdir(input_root):
+        for name in os.listdir(input_root):
+            full = os.path.join(input_root, name)
+            if os.path.isdir(full) and "测风塔" in name and "坐标" in name:
+                return full
+    return canonical
+
+
+def _cft_cell(value):
+    text = str(value if value is not None else "").strip()
+    return text
+
+
+def write_cft_info_file(work_dir, entries=None, overwrite=False,
+                        project_params=None):
+    """把 mastEntries 写成 CFT信息.txt（mastName lon lat elev hubHeight utmX utmY）。
+
+    这是**显式写盘动作**，解析函数本身仍保持只读：
+      · entries 为空时，从 summarize_project_work_dir 的 masts 取（可能已由 TIM 合成）；
+      · 默认拒绝覆盖已有文件；overwrite=True 先备份为 ``<原名>.bak.<时间戳>``；
+      · 原子写（同目录临时文件 + os.replace），失败不留下半截文件。
+    返回 {"ok", "path", "entries", "backup", "reason"}。
+    """
+    work_dir = str(work_dir or "").strip().rstrip("\\/")
+    if not work_dir or not os.path.isdir(work_dir):
+        return {"ok": False, "path": "", "entries": 0, "backup": "",
+                "reason": "work_dir_missing"}
+    if entries is None:
+        summary = summarize_project_work_dir(work_dir, project_params)
+        entries = list((summary or {}).get("masts") or [])
+    entries = [e for e in (entries or [])
+               if isinstance(e, dict) and _cft_cell(e.get("mastName"))]
+    if not entries:
+        return {"ok": False, "path": "", "entries": 0, "backup": "",
+                "reason": "no_entries"}
+
+    input_root, _alias = resolve_input_root(work_dir)
+    existing = _find_cft_info_file(input_root)
+    target = existing or os.path.join(
+        _cft_coord_dir(input_root), "CFT信息.txt")
+    if os.path.isfile(target) and not overwrite:
+        return {"ok": False, "path": target, "entries": 0, "backup": "",
+                "reason": "exists"}
+
+    target_dir = os.path.dirname(target)
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "path": target, "entries": 0, "backup": "",
+                "reason": "mkdir_failed: {}".format(exc)}
+
+    backup = ""
+    if os.path.isfile(target) and overwrite:
+        stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup = "{}.bak.{}".format(target, stamp)
+        try:
+            shutil.copy2(target, backup)
+        except OSError as exc:
+            return {"ok": False, "path": target, "entries": 0, "backup": "",
+                    "reason": "backup_failed: {}".format(exc)}
+
+    lines = ["# mastName lon lat elev hubHeight utmX utmY"]
+    wrote = 0
+    for entry in entries:
+        name = _cft_cell(entry.get("mastName"))
+        if not name:
+            continue
+        cells = [name] + [_cft_cell(entry.get(k)) for k in
+                          ("longitude", "latitude", "elevation",
+                           "hubHeight", "utmX", "utmY")]
+        lines.append(" ".join(cells).rstrip())
+        wrote += 1
+    if not wrote:
+        return {"ok": False, "path": target, "entries": 0, "backup": backup,
+                "reason": "no_entries"}
+
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".CFT信息_", suffix=".tmp", dir=target_dir)
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="\n") as handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError as exc:
+        return {"ok": False, "path": target, "entries": 0, "backup": backup,
+                "reason": "write_failed: {}".format(exc)}
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return {"ok": True, "path": target, "entries": wrote,
+            "backup": backup, "reason": ""}
+
+
 def _parse_tim_header(tim_path):
     """从 tim 文件头解析 Latitude/Longitude/Elevation，返回 dict。"""
     out = {}
@@ -319,6 +425,24 @@ def _parse_tim_header(tim_path):
     if m:
         out["elevation"] = m.group(1)
     return out
+
+
+def _tim_measurement_height(tim_path):
+    """TIM 表头 → 测量高度（m）；识别归 ``mup_tim_convert.parse_measure_height`` 一个 owner。
+
+    认 Windographer 无分隔通道名与可读表头两种导出；取不到返回 None（由合成方
+    明确报缺，不拿海拔或轮毂高顶替）。
+    """
+    if not tim_path or not os.path.isfile(tim_path):
+        return None
+    text = _read_text_best_effort(tim_path, max_bytes=65536)
+    if not text:
+        return None
+    try:
+        import mup_tim_convert as timc
+    except Exception:  # noqa: BLE001 —— 独立引用本模块时保持只读可用
+        return None
+    return timc.parse_measure_height(text)
 
 
 def _parse_wtg_height(wtg_path):
@@ -503,18 +627,14 @@ def _path_measure_height(path):
     return min(found)
 
 
-def _pick_mast_file(all_files, mast_name, input_root):
-    """
-    从文件列表中挑出指定测风塔的数据文件。
-    优先 <03-测风塔数据>/<mastName>/ 目录下，回退「父目录名 == mastName」，
-    再回退「文件名以 mastName 开头」（同一目录里按 <塔>-TI.txt 命名，但没有
-    按塔建子目录——内网常见；要求编号后是边界，避免串塔）。
+def _mast_file_candidates(all_files, mast_name, input_root):
+    """指定测风塔的全部候选数据文件（``_pick_mast_file`` 的匹配口径，顺序保持）。
 
-    选中高度：同一塔存在多个高度文件时，优先「最低测量高度」文件（通常 10m，惯例为
-    参考风速列），排序稳定（同高度保留原先后序），避免选到哪个高度不确定。
+    匹配顺序：<03-测风塔数据>/<mastName>/ 目录 → 父目录名 == mastName →
+    文件名以 mastName 开头（编号后须是边界，避免串塔）。
     """
     if not mast_name:
-        return ""
+        return []
     target = str(mast_name).strip().lower()
     mast_root = ""
     if input_root and os.path.isdir(input_root):
@@ -537,11 +657,30 @@ def _pick_mast_file(all_files, mast_name, input_root):
     if not candidates:
         candidates = [p for p in all_files
                       if mast_name_prefix_matches(os.path.basename(p), mast_name)]
+    return candidates
+
+
+def _pick_mast_file(all_files, mast_name, input_root):
+    """
+    从文件列表中挑出指定测风塔的数据文件。
+    优先 <03-测风塔数据>/<mastName>/ 目录下，回退「父目录名 == mastName」，
+    再回退「文件名以 mastName 开头」（同一目录里按 <塔>-TI.txt 命名，但没有
+    按塔建子目录——内网常见；要求编号后是边界，避免串塔）。
+
+    选中高度：同一塔存在多个高度文件时，优先「最低测量高度」文件（通常 10m，惯例为
+    参考风速列），排序稳定（同高度保留原先后序），避免选到哪个高度不确定。
+    注意这只是**气象数据文件**口径；CFT 塔高由 `_synthesize_cft_entries` 另取
+    全部候选里的最高测量高度（见该函数注释）。
+    """
+    candidates = _mast_file_candidates(all_files, mast_name, input_root)
     if not candidates:
         return ""
     # 仅当存在 ≥2 个高度候选时做低高度优先；否则维持原第一个（保持稳定）。
     if len(candidates) > 1:
-        candidates.sort(key=lambda p: (_path_measure_height(p) is None, _path_measure_height(p) or 0.0, p))
+        candidates = sorted(
+            candidates,
+            key=lambda p: (_path_measure_height(p) is None,
+                           _path_measure_height(p) or 0.0, p))
     return candidates[0]
 
 
@@ -609,6 +748,71 @@ def _collect_mast_ids(input_root, coord_txts, tim_files):
         for token in _collect_name_tokens(path):
             ids.add(token)
     return sorted(ids)
+
+
+def _synthesize_cft_entries(input_root, coord_txts, tim_files):
+    """无 CFT信息.txt 时，用每座塔的 TIM 表头合成 mastEntries。
+
+    来源与语义必须显式：
+      · longitude/latitude/elevation 取 TIM 表头 ``Latitude/Longitude/Elevation``；
+      · hubHeight 填 TIM 表头的**测量高度**（`parse_measure_height` 的唯一口径），
+        多高度文件取**最高**测量高度（塔顶）；并写 ``sourceKind="tim"``。测量高度
+        不等于用户项目轮毂高；两者本应一致，不一致由下游综合配置告警（不是在这里
+        静默改数）；
+      · utmX/utmY 留空（CFT 第 6/7 列可缺），避免在未确定工程投影前猜坐标。
+    只合成「能按塔名找到 TIM」的塔：没有 TIM 的塔不凭坐标文件硬造条目。
+    缺经纬度/测量高度的塔仍保留条目（字段留空），由下游 fail-closed 报错。
+    返回 (entries, notes)。纯只读，不写盘。
+    """
+    entries: list = []
+    notes: list = []
+    for mast_name in _collect_mast_ids(input_root, coord_txts, tim_files):
+        candidates = _mast_file_candidates(tim_files, mast_name, input_root)
+        if not candidates:
+            continue
+        # 气象数据文件仍按 A4 口径取最低测量高度（10m 参考风）；CFT 的塔高
+        # 是「测风塔/层位高度」，多高度导出时取**最高**测量高度（塔顶），
+        # 不能拿 10m 参考文件当塔高。
+        tim_path = _pick_mast_file(candidates, mast_name, input_root)
+        header = _parse_tim_header(tim_path)
+        lat = str(header.get("latitude", "") or "").strip()
+        lon = str(header.get("longitude", "") or "").strip()
+        elev = str(header.get("elevation", "") or "").strip()
+        measured = []
+        for path in candidates:
+            height = _tim_measurement_height(path)
+            if height is not None:
+                measured.append((float(height), path))
+        if measured:
+            height, height_path = max(measured, key=lambda item: item[0])
+        else:
+            height, height_path = None, tim_path
+        if height is not None:
+            hub = "{:.3f}".format(float(height)).rstrip("0").rstrip(".")
+        else:
+            hub = ""
+        missing = []
+        if not (lat and lon):
+            missing.append("经纬度")
+        if not hub:
+            missing.append("测量高度")
+        if missing:
+            notes.append(
+                "测风塔 {} 的 TIM 缺{}（{}）；CFT 条目字段留空，交由下游报错".format(
+                    mast_name, "、".join(missing),
+                    os.path.basename(height_path) or "无 tim 文件"))
+        entries.append({
+            "mastName": mast_name,
+            "longitude": lon,
+            "latitude": lat,
+            "elevation": elev,
+            "hubHeight": hub,
+            "utmX": "",
+            "utmY": "",
+            "source": height_path or tim_path,
+            "sourceKind": "tim",
+        })
+    return entries, notes
 
 
 def _select_terrain_file(terrain_files, project_params):
@@ -902,10 +1106,22 @@ def _parse_work_dir(work_dir, project_params=None):
         pass
 
     # ── CFT信息.txt 单源（01-测风塔及机位点坐标/CFT信息.txt）──
+    # 文件缺失时不再只给选中塔补三个标量：用每座塔的 TIM 表头合成完整 mastEntries，
+    # 让下游「综合/工作簿」的 masts/mast_data 与有 CFT 文件时同构。合成只读；
+    # 需要落盘由 write_cft_info_file 的显式动作负责（默认不覆盖）。
     cft_info_path = _find_cft_info_file(input_root)
     cft_entries = _parse_cft_info_file(cft_info_path)
+    cft_info_source = "file" if cft_entries else ""
+    if not cft_entries:
+        cft_entries, cft_notes = _synthesize_cft_entries(
+            input_root, coord_txts, tim_files)
+        if cft_entries:
+            cft_info_source = "tim"
+            rc["cftInfoNotes"] = list(cft_notes)
     if cft_entries:
-        rc["cftInfoPath"] = cft_info_path
+        if cft_info_source == "file" and cft_info_path:
+            rc["cftInfoPath"] = cft_info_path
+        rc["cftInfoSource"] = cft_info_source
         rc["mastEntries"] = cft_entries
         # 每塔气象对象名（塔名_轮毂高度_Auto，用户指定规则）：供新建气象数据命名与
         # 综合计算气象参考匹配，与测风塔元素名/其它气象数据变体区分。
@@ -1304,7 +1520,8 @@ def summarize_project_work_dir(work_dir, project_params=None):
             "mast_tim", "mast_ti", "mast_tis",
             "turbine_curve",
             "output_dir", "output_masts",
-            "mast_ids", "masts"(CFT信息.txt 条目列表), "cft_info_file",
+            "mast_ids", "masts"(CFT信息.txt 或 TIM 表头合成的条目), "cft_info_file",
+            "cft_info_source"(file|tim|""), "cft_info_notes",
         }
     目录无效 / 未解析到任何内容时返回 None。
     """
@@ -1363,6 +1580,10 @@ def summarize_project_work_dir(work_dir, project_params=None):
         "mast_ids": list(rc.get("mastIds") or []),
         "masts": list(rc.get("mastEntries") or []),
         "cft_info_file": rc.get("cftInfoPath", ""),
+        # CFT 来源：file=项目里的 CFT信息.txt；tim=TIM 表头自动合成（未写盘）；
+        # 空=两处都没有。UI 必须显示来源，不能把合成值冒充成用户清单。
+        "cft_info_source": rc.get("cftInfoSource", ""),
+        "cft_info_notes": list(rc.get("cftInfoNotes") or []),
         # 空间计算域与双圆
         "spatial_domain": rc.get("spatialDomain"),
         "domain_center_x": rc.get("domainCenterX", ""),
