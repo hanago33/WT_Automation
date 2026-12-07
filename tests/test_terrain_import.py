@@ -1205,6 +1205,66 @@ class TestGroundElevationSampling(unittest.TestCase):
                 [second, first], [{"label": "A", "x": 100.0, "y": 200.0}])
             self.assertEqual(res_rev["values"]["A"]["value"], 22.0)
 
+    def test_decompression_bomb_limit_does_not_reject_trusted_tile(self):
+        """Pillow 的防解压炸弹上限会误拒可信大分幅（18001² NASADEM）。
+
+        内网 2026-12-07：打开即报 324036001 像元超过 178956970。资料库分幅
+        在 vault 取回时已按 Size+MD5 校验，打开瞬间应临时放开上限，结束后
+        恢复调用前的值，不影响同进程其他图像。
+        """
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow 不可用")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.tif"
+            self._dem(path, values=[[10.0, 20.0], [30.0, 40.0]])
+            original = Image.MAX_IMAGE_PIXELS
+            Image.MAX_IMAGE_PIXELS = 1      # 任何图像都超过 2×上限
+            try:
+                res = t.sample_ground_elevations(
+                    [path], [{"label": "A", "x": 100.0, "y": 200.0}])
+                self.assertEqual(res["values"]["A"]["value"], 10.0)
+                # 采样结束必须恢复调用前（被压低的）值，而不是 None。
+                self.assertEqual(Image.MAX_IMAGE_PIXELS, 1)
+            finally:
+                Image.MAX_IMAGE_PIXELS = original
+
+    def test_uint16_dem_values_are_preserved(self):
+        """真实 DEM 多为 uint16（I;16）：去掉 float64 整幅拷贝后数值仍原样。"""
+        try:
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow/numpy 不可用")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem_u16.tif"
+            info = {
+                33550: (10.0, 10.0, 0.0),
+                33922: (0.0, 0.0, 0.0, 100.0, 200.0, 0.0),
+            }
+            array = np.asarray([[65535, 1234]], dtype="uint16")
+            Image.fromarray(array).save(str(path), tiffinfo=info)
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 100.0, "y": 200.0}])
+            self.assertEqual(res["values"]["A"]["value"], 65535.0)
+
+    def test_decode_memory_error_is_reported_not_raised(self):
+        """整幅解码内存不足 → 显式 problem（保留其余点继续），不中断全链。"""
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy 不可用")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.tif"
+            self._dem(path, values=[[10.0]])
+            with mock.patch.object(np, "asarray", side_effect=MemoryError("boom")):
+                res = t.sample_ground_elevations(
+                    [path], [{"label": "A", "x": 100.0, "y": 200.0}])
+        self.assertEqual(res["values"], {})
+        self.assertTrue(any("内存不足" in text for text in res["problems"]),
+                        res["problems"])
+
 
 class TestTerrainOnExistingReuse(unittest.TestCase):
     """库内既有同名登记：skip=沿用身份+刷新权威列+接管归属；replace=可换字节。
