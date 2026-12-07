@@ -91,6 +91,71 @@ class TestWizardPanelImprovements(unittest.TestCase):
             # 尚未到 400ms 时不会同步阻塞调用
             mocked_check.assert_not_called()
 
+    def test_mat_card_marks_missing_bounds_as_unknown_not_outside(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary = {
+                "project_name": "ProjU",
+                "utm_x": "500000",
+                "utm_y": "3000000",
+                "domain_center_x": "500000",
+                "domain_center_y": "3000000",
+                "domain_radius_r": "1000",
+                "domain_outer_radius": "3000",
+                "terrain_file": os.path.join(tmpdir, "dem.tif"),
+                "terrain_epsg": 32650,
+                "mast_ids": ["M1"],
+                "turbines": [{"name": "T1"}],
+            }
+            self.app.environment_plan = {
+                "terrain": [{"kind": "library", "selector": "G1"}],  # 无 bounds_wgs84
+                "roughness": [],
+            }
+            self.app._wizard_update_mat_card(tmpdir, summary=summary)
+            cov = self.app.wizard_mat_coverage_var.get()
+            self.assertIn("未知", cov)
+            self.assertNotIn("未覆盖", cov)
+
+    def test_launcher_qt_entrypoints_wire_end_to_end(self):
+        import wt_wizard_dialogs_qt as wdqt
+        with mock.patch.object(wdqt, "open_text_report_qt") as m_rep:
+            self.app._show_text_report_dialog("T", "S", "D")
+            m_rep.assert_called_once()
+
+        self.app.flow_steps = [
+            {"id": "s1", "name": "步1"},
+            {"id": "s2", "name": "步2"},
+        ]
+        self.app.step_check_vars = {
+            "s1": self.tk.BooleanVar(value=False),
+            "s2": self.tk.BooleanVar(value=False),
+        }
+        with mock.patch.object(wdqt, "open_step_range_selector_qt", return_value=(0, 1, "replace")):
+            self.app.open_step_range_selector_dialog()
+        self.assertTrue(self.app.step_check_vars["s1"].get())
+        self.assertTrue(self.app.step_check_vars["s2"].get())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tpl = os.path.join(tmpdir, "tpl.xlsx")
+            with open(tpl, "wb") as f:
+                f.write(b"x")
+            self.app.project_work_dir = tmpdir
+            self.app.project_params = {}
+
+            def _fake_ask(_root, defaults, validator=None, theme=None):
+                raw = dict(defaults)
+                raw["template"] = tpl
+                raw["db"] = "MUPLocalDb_verify"
+                raw["site_name"] = "S_OK"
+                err = validator(raw)
+                self.assertIsNone(err)
+                return raw
+
+            with mock.patch.object(wdqt, "open_excel_chain_ask_qt", side_effect=_fake_ask):
+                res = self.app._excel_chain_ask("全链构建")
+            self.assertIsNotNone(res)
+            self.assertEqual(res["site_name"], "S_OK")
+            self.assertEqual(res["db"], "MUPLocalDb_verify")
+
 
 if __name__ == "__main__":
     unittest.main()

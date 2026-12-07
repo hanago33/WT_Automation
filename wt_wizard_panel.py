@@ -62,6 +62,7 @@ def _attach_tooltip(widget, text: str) -> None:
 
     widget.bind("<Enter>", _show, add="+")
     widget.bind("<Leave>", _hide, add="+")
+    widget.bind("<ButtonPress>", _hide, add="+")
     widget.bind("<Destroy>", _hide, add="+")
 
 
@@ -724,13 +725,13 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_fail_reason_label = tk.Label(
         app.wizard_fail_reason_card, text="",
         bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("danger_text", "#991b1b"),
-        font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
+        font=("Microsoft YaHei UI", 9), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
     )
     app.wizard_fail_reason_label.pack(fill=tk.X, pady=(2, 0))
     app.wizard_fail_next_label = tk.Label(
         app.wizard_fail_reason_card, text="",
         bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("text", "#1e293b"),
-        font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
+        font=("Microsoft YaHei UI", 9), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
     )
     app.wizard_fail_next_label.pack(fill=tk.X, pady=(3, 0))
 

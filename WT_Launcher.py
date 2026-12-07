@@ -9423,10 +9423,16 @@ class LauncherApp:
                 dom = _mep.domain_bbox(summary, epsg_val)
                 bbox = dom.get("bbox_wgs84")
                 if bbox:
-                    t_boxes = [l.get("bounds_wgs84") for l in (plan.get("terrain") or []) if isinstance(l, dict)]
-                    r_boxes = [l.get("bounds_wgs84") for l in (plan.get("roughness") or []) if isinstance(l, dict)]
-                    t_st = _mep.coverage_state(bbox, t_boxes).get("state") if t_boxes else "missing"
-                    r_st = _mep.coverage_state(bbox, r_boxes).get("state") if r_boxes else "missing"
+                    def _nature_cov(items):
+                        if not items:
+                            return "missing"
+                        boxes = [l.get("bounds_wgs84") for l in items if isinstance(l, dict)]
+                        if not boxes or any(not isinstance(b, dict) for b in boxes):
+                            return "unknown"
+                        return _mep.coverage_state(bbox, boxes).get("state")
+
+                    t_st = _nature_cov(plan.get("terrain") or [])
+                    r_st = _nature_cov(plan.get("roughness") or [])
                     _st_cn = {
                         "covers": "已覆盖", "partial": "部分覆盖",
                         "outside": "未覆盖", "uncovered": "未覆盖",
@@ -9615,6 +9621,13 @@ class LauncherApp:
 
     def _wizard_check_db(self):
         """后台检查目标库（SQL 可能慢/超时），回主线程更新状态。"""
+        prev = getattr(self, "_wizard_db_check_after_id", None)
+        if prev is not None and getattr(self, "root", None) is not None:
+            try:
+                self.root.after_cancel(prev)
+            except Exception:  # noqa: BLE001
+                pass
+            self._wizard_db_check_after_id = None
         db = str(self.wizard_db_var.get() or "").strip()
         allow_prod = bool(self.wizard_prod_var.get()) \
             if hasattr(self, "wizard_prod_var") else False
