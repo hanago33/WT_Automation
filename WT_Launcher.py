@@ -17875,6 +17875,108 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         theme = self.theme
         project_name = os.path.basename(work_dir.rstrip("\\/"))
         stamp = self._excel_chain_stamp()
+        wizard_db_var = getattr(self, "wizard_db_var", None)
+        default_db = str(wizard_db_var.get() or "").strip() if wizard_db_var is not None else ""
+        default_out = self._excel_chain_default_out_dir(work_dir, stamp)
+        defaults = {
+            "work_dir": work_dir,
+            "mode": "build",
+            "template": str(_Path(__file__).resolve().parent / "samples" / "e2e_fullchain_sample.xlsx"),
+            "xlsx": self._excel_chain_default_xlsx(work_dir, project_name, stamp),
+            "db": default_db or "MUPLocalDb_verify",
+            "out_dir": default_out,
+            "vault_root": self._excel_chain_default_vault(default_out),
+            "site_name": "",
+            "synthesis_name": "",
+            "apply": True,
+            "allow_prod": False,
+            "resume": False,
+        }
+
+        def _validate_and_build(raw):
+            wdir = str(raw.get("work_dir") or "").strip()
+            db = str(raw.get("db") or "").strip()
+            mode = str(raw.get("mode") or "build")
+            tpl = str(raw.get("template") or "").strip()
+            xlsx_path = str(raw.get("xlsx") or "").strip()
+            allow_prod = bool(raw.get("allow_prod"))
+            apply_flag = bool(raw.get("apply"))
+            if not os.path.isdir(wdir):
+                return "项目文件夹不存在，请重新选择。", None
+            prod_target = self._wizard_db_is_prod(db)
+            if prod_target and not allow_prod:
+                return (
+                    "拒绝写入 {}：它是连接配置里的主库，默认只读。\n\n"
+                    "确需写主库请勾选下方「允许写入主库」；开始前还会要求逐字输入"
+                    "库名确认（与「🚀 全链构建」向导同一道门）。\n"
+                    "只是想试跑，请换 *_verify/_test/_sandbox 结尾的副本库名。"
+                    .format(db or "(空)")), None
+            if not prod_target and not self._excel_chain_copy_db_ok(db):
+                return (
+                    "拒绝写入 {}：它既不是主库，也不是副本库名"
+                    "（*_verify/_test/_sandbox）。请检查连接配置或改用副本库名。"
+                    .format(db or "(空)")), None
+            if mode == "build":
+                if not os.path.isfile(tpl):
+                    return "模板工作簿不存在，请重新选择。", None
+            elif not os.path.isfile(xlsx_path):
+                return "要运行的工作簿不存在，请重新选择。", None
+            vault_root = str(raw.get("vault_root") or "").strip()
+            if prod_target:
+                if not vault_root:
+                    try:
+                        import mup_paths
+                        vault_root = str(mup_paths.production_vault_root() or "").strip()
+                    except Exception:  # noqa: BLE001
+                        vault_root = ""
+                if apply_flag and not (
+                        wwd.is_ftp_vault(vault_root) or os.path.isdir(vault_root)):
+                    return (
+                        "主库写入缺少可用的生产 vault（地形/气象文件落点，导出也从这里读）。\n"
+                        "请填写生产 vault 路径（内网为 ftp://…）或设置 MUP_PROD_VAULT_ROOT。\n"
+                        "当前：{}".format(vault_root or "(空)")), None
+            resume = bool(raw.get("resume"))
+            values = {
+                "work_dir": wdir,
+                "mode": mode,
+                "template": tpl if mode == "build" else "",
+                "xlsx": xlsx_path,
+                "db": db,
+                "out_dir": str(raw.get("out_dir") or "").strip(),
+                "vault_root": vault_root,
+                "site_name": str(raw.get("site_name") or "").strip(),
+                "synthesis_name": str(raw.get("synthesis_name") or "").strip(),
+                "apply": apply_flag,
+                "allow_prod": bool(prod_target and allow_prod),
+                "resume": resume,
+                "vault_preflight": bool(resume),
+                "vault_on_existing": "skip" if resume else "fail",
+                "turbine_on_existing": "skip" if resume else "fail",
+                "send_cfd": False,
+                "send_synthesis": False,
+            }
+            values.update(self._wizard_param_overrides(
+                getattr(self, "project_params", {}) or {}))
+            return None, values
+
+        try:
+            import wt_wizard_dialogs_qt as _wdqt
+            if _wdqt.is_qt_available():
+                qt_holder = {"values": None}
+
+                def _qt_validate(raw):
+                    err, built = _validate_and_build(raw)
+                    if err:
+                        return err
+                    qt_holder["values"] = built
+                    return None
+
+                chosen = _wdqt.open_excel_chain_ask_qt(
+                    self.root, defaults, validator=_qt_validate, theme=theme)
+                return qt_holder["values"] if chosen is not None else None
+        except Exception:  # noqa: BLE001 —— Qt 不可用/初始化失败时回退 Tk
+            pass
+
         dialog = tk.Toplevel(self.root)
         dialog.title("⚡ 全链构建（高级参数：项目文件夹 → 工作簿 → 全链）")
         dialog.transient(self.root)
@@ -18013,79 +18115,23 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         result = {"value": None}
 
         def _confirm():
-            db = db_var.get().strip()
-            if not os.path.isdir(work_var.get().strip()):
-                self._datalayer_dlg("showerror", label, "项目文件夹不存在，请重新选择。")
-                return
-            prod_target = self._wizard_db_is_prod(db)
-            if prod_target and not allow_prod_var.get():
-                self._datalayer_dlg(
-                    "showerror", label,
-                    "拒绝写入 {}：它是连接配置里的主库，默认只读。\n\n"
-                    "确需写主库请勾选下方「允许写入主库」；开始前还会要求逐字输入"
-                    "库名确认（与「🚀 全链构建」向导同一道门）。\n"
-                    "只是想试跑，请换 *_verify/_test/_sandbox 结尾的副本库名。"
-                    .format(db or "(空)"))
-                return
-            if not prod_target and not self._excel_chain_copy_db_ok(db):
-                self._datalayer_dlg(
-                    "showerror", label,
-                    "拒绝写入 {}：它既不是主库，也不是副本库名"
-                    "（*_verify/_test/_sandbox）。请检查连接配置或改用副本库名。"
-                    .format(db or "(空)"))
-                return
-            if mode_var.get() == "build":
-                if not os.path.isfile(template_var.get().strip()):
-                    self._datalayer_dlg("showerror", label, "模板工作簿不存在，请重新选择。")
-                    return
-            elif not os.path.isfile(xlsx_var.get().strip()):
-                self._datalayer_dlg("showerror", label, "要运行的工作簿不存在，请重新选择。")
-                return
-            vault_root = vault_var.get().strip()
-            if prod_target:
-                # 主库场景：vault 必须是 MUP 实际读取的生产 vault（不自动创建/兜底到
-                # 产物目录的副本 vault——那会让文件进不了 MUP 的读取面）。
-                if not vault_root:
-                    try:
-                        import mup_paths
-                        vault_root = str(mup_paths.production_vault_root() or "").strip()
-                    except Exception:  # noqa: BLE001
-                        vault_root = ""
-                if bool(apply_var.get()) and not (
-                        wwd.is_ftp_vault(vault_root) or os.path.isdir(vault_root)):
-                    self._datalayer_dlg(
-                        "showerror", label,
-                        "主库写入缺少可用的生产 vault（地形/气象文件落点，导出也从这里读）。\n"
-                        "请填写生产 vault 路径（内网为 ftp://…）或设置 MUP_PROD_VAULT_ROOT。\n"
-                        "当前：{}".format(vault_root or "(空)"))
-                    return
-            resume = bool(resume_var.get())
-            values = {
-                "work_dir": work_var.get().strip(),
+            err, values = _validate_and_build({
+                "work_dir": work_var.get(),
                 "mode": mode_var.get(),
-                "template": template_var.get().strip() if mode_var.get() == "build" else "",
-                "xlsx": xlsx_var.get().strip(),
-                "db": db,
-                "out_dir": out_var.get().strip(),
-                "vault_root": vault_root,
-                "site_name": site_var.get().strip(),
-                "synthesis_name": synth_var.get().strip(),
-                "apply": bool(apply_var.get()),
-                "allow_prod": bool(prod_target and allow_prod_var.get()),
-                # 续跑：同名对象/文件按 skip 沿用（链级复用需要预检开启）。
-                "resume": resume,
-                "vault_preflight": bool(resume),
-                "vault_on_existing": "skip" if resume else "fail",
-                "turbine_on_existing": "skip" if resume else "fail",
-                # 链内发送只在「🚀 全链构建」向导里可选（那里有派发确认弹窗）；
-                # 这个高级对话框保持旧语义：只建对象，不发计算。
-                "send_cfd": False,
-                "send_synthesis": False,
-            }
-            # 项目参数与向导同源：模式 1 生成的工作簿必须带上详细设置/挂载计划，
-            # 不能只凭 site/synthesis 名字建一本默认参数的工作簿（用户 2026-11-30）。
-            values.update(self._wizard_param_overrides(
-                getattr(self, "project_params", {}) or {}))
+                "template": template_var.get(),
+                "xlsx": xlsx_var.get(),
+                "db": db_var.get(),
+                "out_dir": out_var.get(),
+                "vault_root": vault_var.get(),
+                "site_name": site_var.get(),
+                "synthesis_name": synth_var.get(),
+                "apply": apply_var.get(),
+                "allow_prod": allow_prod_var.get(),
+                "resume": resume_var.get(),
+            })
+            if err:
+                self._datalayer_dlg("showerror", label, err)
+                return
             result["value"] = values
             dialog.destroy()
 
@@ -25937,6 +25983,15 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return prepared_payload
 
     def _show_text_report_dialog(self, title, summary_text, detail_text):
+        try:
+            import wt_wizard_dialogs_qt as _wdqt
+            if _wdqt.is_qt_available():
+                _wdqt.open_text_report_qt(
+                    self.root, title, summary_text, detail_text, theme=self.theme)
+                return
+        except Exception:  # noqa: BLE001 —— Qt 不可用/初始化失败时回退 Tk
+            pass
+
         dialog = tk.Toplevel(self.root)
         dialog.title(title)
         wt_dpi.geometry(dialog, 860, 640)
