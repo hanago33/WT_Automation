@@ -4594,9 +4594,10 @@ def _terrain_sampling_hint(tables: dict) -> str:
     if not rows:
         return "本次工作簿没有地形行，生成器没有地面高程采样来源"
     if all(not str(row.get("tif") or "").strip() for row in rows):
-        return ("本次地形全部来自资料库条目（geodata，生成器离线读不到像元），"
-                "无法自动采样地面高程；请把一份覆盖全部机位的本地地形 tif 加入"
-                "挂载计划（kind=local）")
+        return ("本次地形全部来自资料库条目（geodata）；[文件] 条目构建时会经确认后"
+                "只读取回 tif 采样（请查看运行日志的「高程参考」是否报错），[在线] "
+                "OGC 流没有可下载文件。仍缺高程时，请提供一份覆盖全部机位的本地 DEM "
+                "仅用于采样（不改变挂载计划）")
     return ""
 
 
@@ -4616,9 +4617,10 @@ def _annotate_seed_blocking(blocking: list[dict], detail: str) -> list[dict]:
                 and str(item.get("section") or "") == "comprehensive"):
             clone = dict(item)
             clone["message"] = (
-                "{}。零综合首种子无法从零建卡：{}。请提供覆盖全部机位的本地地形 "
-                "tif（或补齐 CFT信息.txt 的测风塔高程）后重新生成工作簿；也可以勾选"
-                "「跳过综合分析」先完成其余环节".format(
+                "{}。零综合首种子无法从零建卡：{}。请确认资料库 [文件] 地形已允许"
+                "只读取回（见运行日志「高程参考」），或提供覆盖全部机位的本地 DEM "
+                "仅用于采样（不改变挂载计划），或补齐 CFT信息.txt 的测风塔高程后"
+                "重新生成工作簿；也可以勾选「跳过综合分析」先完成其余环节".format(
                     str(item.get("message") or "").rstrip("。"), detail))
             annotated.append(clone)
         else:

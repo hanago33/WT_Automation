@@ -262,7 +262,8 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
         b_neg4, _ = meb._downgrade_seed_pcm_blocking(tables_neg4, blocking_input, [], "NEW_SITE")
         self.assertEqual(len(b_neg4), 1)
         self.assertIn("资料库条目", b_neg4[0]["message"])
-        self.assertIn("本地地形 tif", b_neg4[0]["message"])
+        self.assertIn("只读取回", b_neg4[0]["message"])
+        self.assertIn("本地 DEM", b_neg4[0]["message"])
 
         # 负向 5：完全没有地形行 -> 说明没有采样来源。
         tables_neg5 = dict(tables_neg3)

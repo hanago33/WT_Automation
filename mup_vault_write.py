@@ -109,6 +109,25 @@ class LocalVault:
     def read(self, rel) -> bytes:
         return self.local_path(rel).read_bytes()
 
+    def read_to_file(self, rel, dest) -> int:
+        """复制到本地目标（同目录临时文件 + 原子替换；失败不留半截）。"""
+        source = self.local_path(rel)
+        target = Path(str(dest))
+        if not source.is_file():
+            raise VaultWriteError(f"vault 文件缺失: {source}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".part")
+        try:
+            shutil.copyfile(str(source), str(tmp))
+            os.replace(str(tmp), str(target))
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        return target.stat().st_size
+
     def write(self, rel, payload: bytes) -> int:
         target = self.local_path(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -224,6 +243,16 @@ class FtpVaultBackend:
             return self._client.download_bytes(str(rel))
         except self._mfv.FtpVaultError as exc:
             raise self._wrap(exc, "FTP 读取失败") from exc
+
+    def read_to_file(self, rel, dest) -> int:
+        """流式下载到本地目标（不吃内存；FtpVault.download 自带 SIZE 对账）。"""
+        target = Path(str(dest))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._client.download(str(rel), str(target))
+        except self._mfv.FtpVaultError as exc:
+            raise self._wrap(exc, "FTP 下载失败") from exc
+        return target.stat().st_size
 
     def write(self, rel, payload: bytes) -> int:
         try:

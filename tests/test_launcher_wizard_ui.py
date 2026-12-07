@@ -4110,5 +4110,28 @@ class TestWizardP0Enhancements(unittest.TestCase):
         self.assertFalse(killed_ok[0], "对话框 3 秒内未被驱动关闭，测试遍历逻辑失效")
 
 
+class ElevationRefSelectorTests(unittest.TestCase):
+    """资料库地形只读参考：只挑 library 层，旧项目回落到 terrain_selections。"""
+
+    def test_only_library_layers_deduped_in_order(self):
+        params = {"terrain_layers": [
+            {"kind": "local", "path": "a.tif"},
+            {"kind": "library", "selector": "geo-1"},
+            {"kind": "library", "selector": "geo-2"},
+            {"kind": "library", "selector": "geo-1"},
+        ]}
+        self.assertEqual(
+            WT_Launcher._elevation_ref_selectors(params), ["geo-1", "geo-2"])
+
+    def test_falls_back_to_legacy_selections(self):
+        params = {"terrain_layers": [], "terrain_selections": ["geo-3", "geo-3"]}
+        self.assertEqual(WT_Launcher._elevation_ref_selectors(params), ["geo-3"])
+
+    def test_no_library_terrain_returns_empty(self):
+        self.assertEqual(WT_Launcher._elevation_ref_selectors({}), [])
+        self.assertEqual(WT_Launcher._elevation_ref_selectors(
+            {"terrain_layers": [{"kind": "local", "path": "a.tif"}]}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

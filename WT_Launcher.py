@@ -905,6 +905,34 @@ def _library_scan_notes(terrain_entries, roughness_entries):
     return text
 
 
+def _elevation_ref_selectors(params):
+    """本次挂载计划里的**资料库地形**选择器（去重、保序）。
+
+    只取 library 层；旧项目没有 terrain_layers 时回落到 terrain_selections。
+    结果用于「从 vault 只读取回 tif 采样高程」，不改变挂载计划。
+    """
+    selectors = []
+    seen = set()
+
+    def _add(value):
+        text = str(value or "").strip()
+        if not text:
+            return
+        key = text.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        selectors.append(text)
+
+    for layer in (params or {}).get("terrain_layers") or []:
+        if isinstance(layer, dict) and str(layer.get("kind") or "") == "library":
+            _add(layer.get("selector") or layer.get("id"))
+    if not selectors:
+        for item in (params or {}).get("terrain_selections") or []:
+            _add(item)
+    return selectors
+
+
 def _merge_local_paths(existing, added):
     """本地地形路径合并：按规范化绝对路径去重，保持原顺序，新加的排在后面。"""
     merged = []
@@ -11529,9 +11557,10 @@ class LauncherApp:
             if "综合" in text_body:
                 lines.append(
                     "零综合首种子需要 PCM 键源：element 行必须全部有地面高程且 pcm=true。"
-                    "生成工作簿时会用地形 tif 自动采样；如果仍有元素缺高程，按运行日志里的"
-                    "「地面高程采样」提示补齐后重试。也可以勾选「跳过综合分析」先完成其余"
-                    "环节，算完 CFD 后再补建。")
+                    "生成工作簿时会用地形 tif 采样；地形来自资料库 [文件] 条目时，开始前"
+                    "确认后会自动从 vault 只读取回（仅采样，不改挂载）。如果仍有元素缺"
+                    "高程，按运行日志里的「地面高程采样 / 高程参考」提示补齐后重试。"
+                    "也可以勾选「跳过综合分析」先完成其余环节，算完 CFD 后再补建。")
         summary = (report or {}).get("rollback_summary")
         if not dry_run and isinstance(summary, dict) and summary:
             if summary.get("ok"):
@@ -18263,6 +18292,30 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         self.root.wait_window(dialog)
         return result["value"]
 
+    def _confirm_elevation_refs(self, params):
+        """开始前确认「从 vault 只读取回资料库地形 tif 仅用于高程采样」。
+
+        返回 False = 用户拒绝（不中断构建；缺高程时预检仍会 fail-closed）。
+        """
+        selectors = _elevation_ref_selectors(params)
+        vault_root = str(params.get("vault_root") or "").strip()
+        cache_dir = os.path.join(
+            str(params.get("work_dir") or "").strip(), ".elevation_refs")
+        message = (
+            "本次地形来自资料库（{n} 条 [文件] 条目），生成工作簿时没有本地 tif "
+            "可采样地面高程。零综合首种子需要 PCM 键源，必须给每个测风塔/机位"
+            "地面高程。\n\n"
+            "允许本次从 vault 只读取回对应 tif 吗？\n"
+            "· 只读：不写数据库、不写 vault、不改挂载计划（站点仍挂资料库条目）\n"
+            "· 校验：按 dbo.Files 的 Size/MD5 对账，失败即拒绝使用\n"
+            "· 缓存：{cache}（可重复使用）\n"
+            "· vault：{vault}\n\n"
+            "选「否」不会中断构建；若最终仍缺高程，零综合预检会保持 blocking "
+            "并点名缺高程的元素。").format(
+                n=len(selectors), cache=cache_dir or "(未设置项目文件夹)",
+                vault=vault_root or "(未配置 vault 根)")
+        return bool(self._datalayer_dlg("askyesno", "全链构建", message))
+
     def _excel_chain_start(self, label, params, on_log=None, on_finish=None,
                            cancel_check=None):
         """起后台线程（不阻塞 Tk 主线程），日志按行回主线程追加。
@@ -18277,6 +18330,14 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             self._append_log("{}：{}".format(label, message), tag="warning")
             self._datalayer_dlg("showinfo", label, message)
             return False
+        # 资料库地形（[文件] 条目）只读参考：零综合首种子要地面高程，但离线生成器
+        # 读不到 GeoData 像元。开始前一次性说明并取得显式同意，worker 再把对应
+        # vault tif 取回本地缓存（只读；不改挂载计划）。
+        if (str(params.get("mode") or "") == "build"
+                and not params.get("skip_synthesis")
+                and _elevation_ref_selectors(params)):
+            params["elevation_refs_allowed"] = bool(
+                self._confirm_elevation_refs(params))
         setattr(self, "_excel_chain_running", True)
         self._excel_chain_last_report = None
         self._excel_chain_first_failure = ""
@@ -18368,6 +18429,41 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 else:
                     os.environ["MUP_PROD_DBS"] = original
 
+    def _elevation_refs_for_build(self, params, log):
+        """资料库地形 [文件] 条目 → 已校验的本地参考 tif（worker 线程内执行）。
+
+        只读：不改挂载计划；失败只记 [WARN]，由零综合预检在缺高程时 fail-closed。
+        """
+        selectors = _elevation_ref_selectors(params)
+        if not selectors:
+            return []
+        try:
+            import mup_terrain_elevation_ref as mter
+        except Exception as exc:  # noqa: BLE001
+            log("[WARN] 资料库地形只读取回模块不可用：{}".format(exc), "warning")
+            return []
+        work_dir = str(params.get("work_dir") or "").strip()
+        cache_dir = os.path.join(work_dir, ".elevation_refs") if work_dir else ""
+        if not cache_dir:
+            log("[WARN] 高程参考：没有项目文件夹，无法确定缓存目录", "warning")
+            return []
+        try:
+            result = mter.prepare_elevation_refs(
+                str(params.get("db") or ""), selectors,
+                str(params.get("vault_root") or ""), cache_dir)
+        except Exception as exc:  # noqa: BLE001 —— 只读辅助失败不阻断生成
+            log("[WARN] 高程参考：资料库地形取回失败：{}".format(exc), "warning")
+            return []
+        for error in result.get("errors") or []:
+            log("[WARN] 高程参考：{}".format(error), "warning")
+        paths = [str(path) for path in (result.get("paths") or []) if path]
+        if paths:
+            log("[INFO] 高程参考：资料库地形只读取回 {} 份 tif（新下载 {}、复用 {}；"
+                "仅用于采样，不参与挂载；缓存 {}）".format(
+                    len(paths), len(result.get("downloaded") or []),
+                    len(result.get("reused") or []), cache_dir), "system")
+        return paths
+
     def _excel_chain_worker(self, params, log, cancel_check=None):
         """后台执行体：模式 1 先注入工作簿，再 run_chain。返回 (退出码, manifest 路径)。"""
         from pathlib import Path as _Path
@@ -18404,6 +18500,11 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 value = params.get(key)
                 if isinstance(value, list) and value:
                     overrides[key] = list(value)
+            # 资料库 [文件] 地形：用户已确认 → 只读取回 vault tif，仅用于高程采样。
+            if params.get("elevation_refs_allowed"):
+                refs = self._elevation_refs_for_build(params, log)
+                if refs:
+                    overrides["elevation_tifs"] = refs
             # FTP vault（服务器结果）：导出 .wrp 只能经 fetch 通道下载，自动导出行
             # 必须带 server-result=true；本地/UNC vault 留空走直读。
             if str(params.get("vault_root") or "").strip().lower().startswith("ftp://"):

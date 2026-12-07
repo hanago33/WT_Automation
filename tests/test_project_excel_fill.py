@@ -482,6 +482,43 @@ class TestBuildRowsMapping(unittest.TestCase):
         self.assertTrue(any(item.get("kind") == "seed_pcm_downgrade"
                             for item in advisories), advisories)
 
+    def test_elevation_ref_tif_samples_without_changing_mount_plan(self):
+        """资料库 [文件] 条目只读取回的参考 tif：只采样，不生成/不改 terrain 行。"""
+        try:
+            import PIL  # noqa: F401
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow/numpy 不可用")
+        tmp = tempfile.mkdtemp(prefix="excel_chain_ref_dem_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tif = os.path.join(tmp, "ref_dem.tif")
+        origin_x, origin_y, scale = 43547000.0, 5145000.0, 100.0
+        values = _write_dem_tif(tif, origin_x=origin_x, origin_y=origin_y,
+                                sx=scale, sy=scale)
+        summary = _summary(terrain_file=None, terrain_candidates=[])
+        layers = [{"kind": "library", "selector": "geo-1", "title": "分幅A"}]
+        rows, warnings, missing, errors = fill.build_rows(
+            summary, SYNTH_POINTS,
+            {"terrain_layers": layers, "elevation_tifs": [tif]})
+        self.assertEqual(errors, [])
+        # 挂载计划原样：仍只有 1 条 geodata 行，参考 tif 不得变成 tif 挂载行。
+        self.assertEqual(len(rows["terrain"]), 1)
+        self.assertEqual(rows["terrain"][0]["geodata"], "geo-1")
+        self.assertIsNone(rows["terrain"][0]["tif"])
+        by_label = {row["label"]: row for row in rows["element"]}
+        for label, x, y in (("JWD1", 43557986.525, 5136125.583),
+                            ("JWD2", 43547911.351, 5144931.285)):
+            col = int(math.floor((x - origin_x) / scale))
+            row_index = int(math.floor((origin_y - y) / scale))
+            self.assertAlmostEqual(
+                by_label[label]["ground-elevation"],
+                round(float(values[row_index, col]), 2), places=2)
+        for row in rows["element"]:
+            self.assertIs(row["pcm"], True, row)
+        self.assertTrue(any("仅采样，不参与挂载" in text for text in warnings),
+                        warnings)
+        self.assertFalse(any("没有高程来源" in text for text in missing), missing)
+
     def test_mapping_row_corners(self):
         row = self.rows["mapping"][0]
         self.assertEqual(row["site"], "SYNTH")
