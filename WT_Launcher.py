@@ -5744,12 +5744,10 @@ class LauncherApp:
         self._wizard_drawer_visible = not visible
         if self._wizard_drawer_visible:
             drawer.pack(fill=tk.X, pady=(4, 0))
-            toggle.config(
-                text="▾ 资料库与高级配置（分幅挂载 / 登记 / 详细设置 / 站点名与输出目录）")
+            toggle.config(text="▾ 资料库与高级配置")
         else:
             drawer.pack_forget()
-            toggle.config(
-                text="▸ 资料库与高级配置（分幅挂载 / 登记 / 详细设置 / 站点名与输出目录）")
+            toggle.config(text="▸ 资料库与高级配置")
 
     def _wizard_open_detailed_settings(self):
         """抽屉里的「详细设置」入口：与失败卡同一弹窗、同一保存语义。"""
@@ -9291,6 +9289,43 @@ class LauncherApp:
         self._wizard_refresh_vault_candidates()
         self._wizard_update_prod_views()
         self._wizard_update_cta_state()
+        self._wizard_schedule_auto_db_check()
+
+    def _wizard_schedule_auto_db_check(self, delay_ms=400):
+        """目标库输入/切换防抖后自动发起一次轻量健康检查。"""
+        root = getattr(self, "root", None)
+        if root is None or not hasattr(root, "after"):
+            return
+        prev = getattr(self, "_wizard_db_check_after_id", None)
+        if prev is not None:
+            try:
+                root.after_cancel(prev)
+            except Exception:  # noqa: BLE001
+                pass
+            self._wizard_db_check_after_id = None
+        db = str(self.wizard_db_var.get() or "").strip() if hasattr(self, "wizard_db_var") else ""
+        if not db:
+            return
+        if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
+            return
+
+        def _fire():
+            self._wizard_db_check_after_id = None
+            try:
+                if not self._wizard_page_active():
+                    return
+                if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
+                    return
+                cur_db = str(self.wizard_db_var.get() or "").strip()
+                if cur_db:
+                    self._wizard_check_db()
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            self._wizard_db_check_after_id = root.after(delay_ms, _fire)
+        except Exception:  # noqa: BLE001
+            self._wizard_db_check_after_id = None
 
     def _wizard_project_summary_text(self, work_dir, summary=_WIZARD_SUMMARY_UNSET):
         if not work_dir or not os.path.isdir(work_dir):
@@ -9339,6 +9374,9 @@ class LauncherApp:
                 self.wizard_mat_masts_var.set("○ 测风塔: 未识别")
                 self.wizard_mat_domain_var.set("○ 中心半径: 待解析")
                 self.wizard_mat_coverage_var.set("○ 计算域覆盖: 在“项目参数预览”里查看")
+            self._wizard_color_mat_labels(
+                site="muted", terrain="muted", turbines="muted",
+                masts="muted", domain="muted", coverage="muted")
             return
 
         if summary is _WIZARD_SUMMARY_UNSET:
@@ -9351,6 +9389,9 @@ class LauncherApp:
                 self.wizard_mat_masts_var.set("○ 测风塔: 未识别")
                 self.wizard_mat_domain_var.set("○ 中心半径: 待解析")
                 self.wizard_mat_coverage_var.set("○ 计算域覆盖: 在“项目参数预览”里查看")
+            self._wizard_color_mat_labels(
+                site="danger", terrain="muted", turbines="muted",
+                masts="muted", domain="muted", coverage="muted")
             return
 
         project = str(summary.get("project_name") or "").strip() or os.path.basename(work_dir.rstrip("\\/"))
@@ -9364,6 +9405,42 @@ class LauncherApp:
         turbine_count = len(summary.get("turbines") or [])
 
         has_terrain = bool(terrain_file) and terrain != "未识别"
+        has_domain = x != "?" and y != "?" and r != "?"
+
+        cov_text = "ℹ 计算域覆盖: 在“项目参数预览”里查看"
+        cov_tone = "muted"
+        try:
+            params_dict = getattr(self, "project_params", None) or {}
+            plan = getattr(self, "environment_plan", None)
+            if not isinstance(plan, dict):
+                plan = {
+                    "terrain": params_dict.get("terrainLayers") or [],
+                    "roughness": params_dict.get("roughnessLayers") or [],
+                }
+            if isinstance(plan, dict) and (plan.get("terrain") or plan.get("roughness")):
+                import mup_environment_plan as _mep
+                epsg_val = int(summary.get("terrain_epsg") or params_dict.get("targetEpsg") or 0)
+                dom = _mep.domain_bbox(summary, epsg_val)
+                bbox = dom.get("bbox_wgs84")
+                if bbox:
+                    t_boxes = [l.get("bounds_wgs84") for l in (plan.get("terrain") or []) if isinstance(l, dict)]
+                    r_boxes = [l.get("bounds_wgs84") for l in (plan.get("roughness") or []) if isinstance(l, dict)]
+                    t_st = _mep.coverage_state(bbox, t_boxes).get("state") if t_boxes else "missing"
+                    r_st = _mep.coverage_state(bbox, r_boxes).get("state") if r_boxes else "missing"
+                    _st_cn = {
+                        "covers": "已覆盖", "partial": "部分覆盖",
+                        "outside": "未覆盖", "uncovered": "未覆盖",
+                        "unknown": "未知", "missing": "未配置",
+                    }
+                    if t_st == "covers" and r_st == "covers":
+                        cov_text = "✓ 计算域覆盖: 地形/粗糙度已覆盖"
+                        cov_tone = "ok"
+                    elif t_st != "missing" or r_st != "missing":
+                        cov_text = "⚠ 计算域覆盖: 地形({})/粗糙度({})".format(
+                            _st_cn.get(t_st, t_st), _st_cn.get(r_st, r_st))
+                        cov_tone = "warn"
+        except Exception:  # noqa: BLE001 —— 覆盖摘要只作展示，不阻断刷新
+            pass
 
         if hasattr(self, "wizard_mat_site_var"):
             # 站点名默认跟随文件夹名，工程名也取文件夹名：相同就不要写成
@@ -9376,7 +9453,41 @@ class LauncherApp:
             self.wizard_mat_turbines_var.set("✓ 机组: {} 台".format(turbine_count) if turbine_count else "○ 机组排布: 0 台")
             self.wizard_mat_masts_var.set("✓ 测风塔: {} 座".format(mast_count) if mast_count else "○ 测风塔: 0 座")
             self.wizard_mat_domain_var.set("✓ 中心半径: X={} Y={} R={}".format(x, y, r))
-            self.wizard_mat_coverage_var.set("ℹ 计算域覆盖: 在“项目参数预览”里查看")
+            self.wizard_mat_coverage_var.set(cov_text)
+        self._wizard_color_mat_labels(
+            site="ok",
+            terrain="ok" if has_terrain else "warn",
+            turbines="ok" if turbine_count else "warn",
+            masts="ok" if mast_count else "warn",
+            domain="ok" if has_domain else "muted",
+            coverage=cov_tone,
+        )
+
+    def _wizard_color_mat_labels(self, **tones):
+        """按就绪状态为体检卡各指标标签着色。"""
+        theme = getattr(self, "theme", {}) or {}
+        palette = {
+            "ok": theme.get("success_text", "#065f46"),
+            "warn": theme.get("warning_text", "#92400e"),
+            "danger": theme.get("danger_text", "#991b1b"),
+            "muted": theme.get("muted", "#64748b"),
+        }
+        mapping = {
+            "site": "wizard_mat_site_label",
+            "terrain": "wizard_mat_terrain_label",
+            "turbines": "wizard_mat_turbines_label",
+            "masts": "wizard_mat_masts_label",
+            "domain": "wizard_mat_domain_label",
+            "coverage": "wizard_mat_coverage_label",
+        }
+        for key, attr in mapping.items():
+            lbl = getattr(self, attr, None)
+            if lbl is None:
+                continue
+            try:
+                lbl.config(fg=palette.get(tones.get(key, "muted"), theme.get("text", "#0f172a")))
+            except Exception:  # noqa: BLE001
+                pass
 
     def _wizard_db_text_changed(self, *_args):
         """库名一改，旧的“可用”结论立刻作废，避免把 A 库的绿字挂在 B 库上。"""
@@ -9401,6 +9512,43 @@ class LauncherApp:
             pass
         self._wizard_update_prod_views()
         self._wizard_update_cta_state()
+        self._wizard_schedule_auto_db_check()
+
+    def _wizard_schedule_auto_db_check(self, delay_ms=400):
+        """目标库输入/切换防抖后自动发起一次轻量健康检查。"""
+        root = getattr(self, "root", None)
+        if root is None or not hasattr(root, "after"):
+            return
+        prev = getattr(self, "_wizard_db_check_after_id", None)
+        if prev is not None:
+            try:
+                root.after_cancel(prev)
+            except Exception:  # noqa: BLE001
+                pass
+            self._wizard_db_check_after_id = None
+        db = str(self.wizard_db_var.get() or "").strip() if hasattr(self, "wizard_db_var") else ""
+        if not db:
+            return
+        if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
+            return
+
+        def _fire():
+            self._wizard_db_check_after_id = None
+            try:
+                if not self._wizard_page_active():
+                    return
+                if getattr(self, "_wizard_running", False) or getattr(self, "_wizard_preparing", False):
+                    return
+                cur_db = str(self.wizard_db_var.get() or "").strip()
+                if cur_db:
+                    self._wizard_check_db()
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            self._wizard_db_check_after_id = root.after(delay_ms, _fire)
+        except Exception:  # noqa: BLE001
+            self._wizard_db_check_after_id = None
 
     def _wizard_update_cta_state(self):
         """主 CTA 软门禁：仅当项目文件夹为空/不存在或目标库名为空时置灰，非空即激活。
@@ -10102,9 +10250,9 @@ class LauncherApp:
         tk 控件用 tk.DISABLED/tk.NORMAL。任何控件缺失都跳过（面板可能未构建）。
         """
         combos = ("wizard_db_combo", "wizard_vault_combo")
-        buttons = ("btn_wizard_profile", "btn_wizard_preview", "btn_wizard_reparse",
-                   "btn_wizard_clear", "btn_wizard_detailed", "btn_wizard_check_db",
-                   "btn_wizard_refresh_db", "btn_wizard_pick_vault")
+        buttons = ("btn_wizard_workdir", "btn_wizard_profile", "btn_wizard_preview",
+                   "btn_wizard_reparse", "btn_wizard_clear", "btn_wizard_detailed",
+                   "btn_wizard_check_db", "btn_wizard_refresh_db", "btn_wizard_pick_vault")
         for name in combos:
             widget = getattr(self, name, None)
             if widget is None:
