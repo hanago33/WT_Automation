@@ -496,6 +496,8 @@ class WizardPanelHarness(unittest.TestCase):
                   "warnings": [], "errors": ["x"]}
         text = self.app._wizard_plain_summary(3, report)
         self.assertIn("卡住的预检项", text)
+        # 2026-12-07：blocking 全文展示（只截第一句会丢掉「哪个元素缺高程」等修复点）。
+        self.assertIn("已知边界：断点 D1", text)
         # 2026-11-25：零综合从零建已是支持路径（首种子 + PCM 键源），总结不再说
         # 「这是已知边界/无法从零创建」，而是给出补齐高程/键源与替代路径。
         self.assertIn("零综合首种子需要 PCM 键源", text)

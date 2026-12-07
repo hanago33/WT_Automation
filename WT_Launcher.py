@@ -11520,10 +11520,12 @@ class LauncherApp:
                 lines.extend("· " + item for item in preflight_errors[:8])
         blocker = str(getattr(self, "_wizard_last_blocker", "") or "").strip()
         if blocker:
-            text_body = blocker.replace("[WARN] [预检-blocking]", "").strip()
-            first_sentence = text_body.split("。")[0].strip()
-            if first_sentence:
-                lines.append("卡住的预检项：{}。".format(first_sentence))
+            # 全文展示，不截成第一句：零综合 seed 的 blocking 会带上「哪些元素缺
+            # 地面高程/未开 pcm」的边界，只显示前半句等于把可执行的修复点丢掉。
+            text_body = " ".join(
+                blocker.replace("[WARN] [预检-blocking]", "").split())
+            if text_body:
+                lines.append("卡住的预检项：{}".format(text_body))
             if "综合" in text_body:
                 lines.append(
                     "零综合首种子需要 PCM 键源：element 行必须全部有地面高程且 pcm=true。"

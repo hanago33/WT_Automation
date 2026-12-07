@@ -4539,6 +4539,93 @@ def _reask_blocking_at_real_sites(manifest: dict, chain_keys: list[str], db: str
     return kept, extra
 
 
+def _seed_pcm_gaps(tables: dict,
+                   default_site: Optional[str]) -> list[tuple[str, str]]:
+    """零综合 seed 行为什么凑不齐 PCM 键源：[(站点, 可读原因)]。
+
+    编排器只搬事实：把 element 行缺什么直接写进 blocking 文案，操作员才能按
+    元素名补高程/换地形，而不是只看到「同 Case 既有综合卡查不到」。
+    """
+    created_sites = {str(row.get("name") or "").strip()
+                     for row in tables.get("site") or [] if row.get("name")}
+    element_rows = tables.get("element") or []
+    gaps: list[tuple[str, str]] = []
+    for row in tables.get("synthesis") or []:
+        if synthesis_effective_channel(row)[0] != "seed":
+            continue
+        site = str(row.get("site") or default_site or "").strip()
+        if not site:
+            gaps.append(("（未声明站点）",
+                         "综合行没有 site，工作簿也没有唯一站点可兜底"))
+            continue
+        if site not in created_sites:
+            gaps.append((site, "不在本次工作簿的 site 行（无法确认是新建站）"))
+            continue
+        site_elements = [r for r in element_rows
+                         if str(r.get("site") or default_site or "").strip() == site]
+        mast_turbines = [r for r in site_elements
+                         if r.get("kind") in ("mast", "turbine")]
+        if not mast_turbines:
+            gaps.append((site, "没有 mast/turbine element 行"))
+            continue
+        bad: list[str] = []
+        for element in mast_turbines:
+            reasons = []
+            if not bool(element.get("pcm")):
+                reasons.append("pcm 未开")
+            if element.get("ground-elevation") is None:
+                reasons.append("缺地面高程")
+            if reasons:
+                bad.append("{}（{}）".format(
+                    element.get("label") or "未命名", "、".join(reasons)))
+        if bad:
+            gaps.append((site, "element 未全部具备地面高程+pcm："
+                         + "、".join(bad)))
+    return gaps
+
+
+def _terrain_sampling_hint(tables: dict) -> str:
+    """零综合 seed 缺高程时，说明为什么生成器没采样到地面高程。
+
+    地形行只有 geodata（资料库条目）时，生成器离线读不到像元——这不是用户漏填
+    CFT 高程，而是选定的地形源没有本地文件；必须说清楚，否则会一直被引去改 CFT。
+    """
+    rows = tables.get("terrain") or []
+    if not rows:
+        return "本次工作簿没有地形行，生成器没有地面高程采样来源"
+    if all(not str(row.get("tif") or "").strip() for row in rows):
+        return ("本次地形全部来自资料库条目（geodata，生成器离线读不到像元），"
+                "无法自动采样地面高程；请把一份覆盖全部机位的本地地形 tif 加入"
+                "挂载计划（kind=local）")
+    return ""
+
+
+def _seed_gap_detail(tables: dict, gaps: list[tuple[str, str]],
+                     fallback: str = "") -> str:
+    detail = "；".join("站点「{}」{}".format(site, reason)
+                      for site, reason in gaps) or fallback
+    hint = _terrain_sampling_hint(tables)
+    return "{}。{}".format(detail, hint) if hint else detail
+
+
+def _annotate_seed_blocking(blocking: list[dict], detail: str) -> list[dict]:
+    """给 synthesis_seed_rows blocking 补上「为什么不能走 PCM 首种子」的边界。"""
+    annotated: list[dict] = []
+    for item in blocking:
+        if (str(item.get("probe") or "") == "synthesis_seed_rows"
+                and str(item.get("section") or "") == "comprehensive"):
+            clone = dict(item)
+            clone["message"] = (
+                "{}。零综合首种子无法从零建卡：{}。请提供覆盖全部机位的本地地形 "
+                "tif（或补齐 CFT信息.txt 的测风塔高程）后重新生成工作簿；也可以勾选"
+                "「跳过综合分析」先完成其余环节".format(
+                    str(item.get("message") or "").rstrip("。"), detail))
+            annotated.append(clone)
+        else:
+            annotated.append(item)
+    return annotated
+
+
 def _downgrade_seed_pcm_blocking(tables: dict, blocking: list[dict],
                                  advisories: list[dict],
                                  default_site: Optional[str] = None,
@@ -4552,6 +4639,7 @@ def _downgrade_seed_pcm_blocking(tables: dict, blocking: list[dict],
       3. 该站全部 mast/turbine 元素行都声明 pcm=true 且有 ground-elevation（且至少有 1 个元素）。
     站点边界约束（P1-4）：
       若提供了 probe_site（或回退 default_site），非本链 seed+PCM 站点直接返回原 blocking。
+    降不了级时把「缺什么」写进 blocking 文案（元素名 + 缺高程/未开 pcm）。
     """
     if not blocking:
         return blocking, advisories
@@ -4578,11 +4666,22 @@ def _downgrade_seed_pcm_blocking(tables: dict, blocking: list[dict],
             seed_pcm_sites.add(site)
 
     if not seed_pcm_sites:
+        gaps = _seed_pcm_gaps(tables, default_site)
+        if gaps:
+            return _annotate_seed_blocking(
+                blocking, _seed_gap_detail(tables, gaps)), advisories
         return blocking, advisories
 
     target_site = str(probe_site or default_site or "").strip()
-    if not target_site or target_site not in seed_pcm_sites:
-        return blocking, advisories
+    if not target_site:
+        return _annotate_seed_blocking(
+            blocking,
+            "工作簿有多个站点，无法确定零综合目标站点；请在综合行显式填写 site"), advisories
+    if target_site not in seed_pcm_sites:
+        detail = _seed_gap_detail(
+            tables, _seed_pcm_gaps(tables, default_site),
+            fallback="站点「{}」未满足 PCM 键源".format(target_site))
+        return _annotate_seed_blocking(blocking, detail), advisories
 
     kept: list[dict] = []
     extra: list[dict] = list(advisories)

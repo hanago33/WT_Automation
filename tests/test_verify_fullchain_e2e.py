@@ -237,6 +237,10 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
         }
         b_neg2, _ = meb._downgrade_seed_pcm_blocking(tables_neg2, blocking_input, [], "NEW_SITE")
         self.assertEqual(len(b_neg2), 1, "element 缺 PCM 必须保持 blocking")
+        # 保持 blocking 时必须说清缺什么：元素名 + pcm 未开，不能只留探针原话。
+        self.assertIn("零综合首种子无法从零建卡", b_neg2[0]["message"])
+        self.assertIn("M1", b_neg2[0]["message"])
+        self.assertIn("pcm 未开", b_neg2[0]["message"])
 
         # 负向 3：element 有 pcm 但缺 ground-elevation -> 保持 blocking
         tables_neg3 = {
@@ -248,6 +252,23 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
         }
         b_neg3, _ = meb._downgrade_seed_pcm_blocking(tables_neg3, blocking_input, [], "NEW_SITE")
         self.assertEqual(len(b_neg3), 1, "element 缺地面高程必须保持 blocking")
+        self.assertIn("缺地面高程", b_neg3[0]["message"])
+        self.assertIn("M1", b_neg3[0]["message"])
+
+        # 负向 4：地形只有资料库条目（geodata）-> 必须点明生成器离线读不到像元，
+        # 否则操作员会被一直引去改 CFT 高程，却始终采不到。
+        tables_neg4 = dict(tables_neg3)
+        tables_neg4["terrain"] = [{"_row": 2, "geodata": "地形分幅A"}]
+        b_neg4, _ = meb._downgrade_seed_pcm_blocking(tables_neg4, blocking_input, [], "NEW_SITE")
+        self.assertEqual(len(b_neg4), 1)
+        self.assertIn("资料库条目", b_neg4[0]["message"])
+        self.assertIn("本地地形 tif", b_neg4[0]["message"])
+
+        # 负向 5：完全没有地形行 -> 说明没有采样来源。
+        tables_neg5 = dict(tables_neg3)
+        tables_neg5["terrain"] = []
+        b_neg5, _ = meb._downgrade_seed_pcm_blocking(tables_neg5, blocking_input, [], "NEW_SITE")
+        self.assertIn("没有地形行", b_neg5[0]["message"])
 
     @patch("tools.verify_fullchain_e2e.build_copy_db")
     @patch("tools.verify_fullchain_e2e.fingerprint")
