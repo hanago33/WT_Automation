@@ -68,6 +68,18 @@ FLOW_PACKAGE_REGISTRY_FILE = os.path.join(FLOW_PACKAGE_STORE_DIR, "flow_package_
 FLOW_EDITOR_STARTUP_SIGNAL = os.path.join(BASE_DIR, "flow_editor_startup.signal")
 PROJECT_CONFIG_RESOURCE = os.path.join(BASE_DIR, "resources", "project_config.resource")
 LOG_FILE = os.path.join(BASE_DIR, "wt_automation.log")
+# 界面日志 tag → 落盘级别：总控台的「运行日志」与 LOG_FILE 共用同一批行，
+# 否则「打开运行日志」只能看到旧 RPA 流程留下的过期文件（内网 2026-12-07）。
+_LOG_FILE_LEVELS = {
+    "debug": wt_logging.DEBUG,
+    "info": wt_logging.INFO,
+    "success": wt_logging.INFO,
+    "system": wt_logging.INFO,
+    "warn": wt_logging.WARN,
+    "warning": wt_logging.WARN,
+    "error": wt_logging.ERROR,
+    "crit": wt_logging.CRIT,
+}
 # 「运行日志」页保留的行数上限。比监视器窗口（400 行）大得多 ——
 # 监视器是小号常驻窗（只看最近动态），总控台是主窗口，用户需要一次运行的完整上下文
 # 才能用过滤条筛出某个步骤/某个错误，故取 2000 行（111 步运行约 350 行，含 DEBUG 也够用）。
@@ -18370,6 +18382,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         # 用户去日志里找）；ref_errors 记录 vault 取回阶段为什么没拿到 tif。
         self._excel_chain_sampling_warnings = []
         self._excel_chain_ref_errors = []
+        # 新一次运行从空文件开始：打开运行日志时看到的就是本次，不是历史遗留。
+        self._reset_run_log_file()
+        # 本链在本进程内执行，没有子进程写日志 → 由界面日志负责落盘。
+        self._persist_ui_log = True
         self._append_log(
             "{}开始：mode={} db={} apply={} allow_prod={} 工作簿={}".format(
                 label, params.get("mode"), params.get("db"),
@@ -23403,6 +23419,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             texts.append((text, tag))
         if not texts:
             return
+        # 先落盘再上屏：即使日志页尚未构建（widget 为空），「打开运行日志」
+        # 也能看到本次内容。历史载入期间由 _log_reloading 跳过，避免重复追加。
+        self._persist_log_texts(texts)
         if len(buffer) > LOG_VIEW_MAX_LINES:
             del buffer[: len(buffer) - LOG_VIEW_MAX_LINES]
 
@@ -23419,6 +23438,42 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             widget.config(state=tk.DISABLED)
         self._update_log_filter_status()
 
+    def _persist_log_texts(self, texts):
+        """把本批界面日志按统一格式追加到 LOG_FILE（最新运行在文件末尾）。
+
+        只读失败不递归写日志：日志文件不可写时关闭本次会话的落盘，界面照常。
+        """
+        if getattr(self, "_log_reloading", False):
+            return
+        # 旧 RPA 流程由子进程自己写同一个 LOG_FILE；界面再写一次会重复。
+        if not getattr(self, "_persist_ui_log", False):
+            return
+        if getattr(self, "_log_file_disabled", False):
+            return
+        try:
+            wt_logging.rotate_log(LOG_FILE)
+            with open(LOG_FILE, "a", encoding="utf-8") as handle:
+                for text, tag in texts:
+                    level = _LOG_FILE_LEVELS.get(str(tag or "").lower(),
+                                                 wt_logging.INFO)
+                    handle.write(wt_logging.format_line(level, text) + "\n")
+        except OSError:
+            self._log_file_disabled = True
+
+    def _reset_run_log_file(self):
+        """开始新一次运行前清空共享日志文件（与旧 RPA 流程同口径）。
+
+        打开运行日志时编辑器的默认视图是文件开头，若不清空会先看到历史运行，
+        容易误认为「最新日志没被读取」。删除失败（被其它程序占用）不阻断运行。
+        """
+        try:
+            if os.path.exists(LOG_FILE):
+                os.remove(LOG_FILE)
+        except OSError:
+            pass
+        # 新一次运行重新尝试落盘（上一轮可能因短暂占用而关闭）。
+        self._log_file_disabled = False
+
     def _log_block(self, title, lines):
         self._append_log(f"========== {title} ==========", tag="system")
         for line, tag in lines:
@@ -23429,30 +23484,37 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         return wt_logging.tag_for_line(line)
 
     def _load_recent_log(self, max_lines=300):
-        # 重新载入前清空缓冲，避免重复调用时旧行累积。
-        self._log_all_lines = []
-        if not os.path.exists(LOG_FILE):
-            self._append_log("尚未检测到历史运行日志。", tag="system")
-            return
+        # 历史行只上屏、不再落盘，否则每次启动都会把旧行重复追加进日志文件。
+        previous_reloading = getattr(self, "_log_reloading", False)
+        self._log_reloading = True
+        try:
+            # 重新载入前清空缓冲，避免重复调用时旧行累积。
+            self._log_all_lines = []
+            if not os.path.exists(LOG_FILE):
+                self._append_log("尚未检测到历史运行日志。", tag="system")
+                return
 
-        # 载入行数由 15 提到 300：过滤条要能筛「一次运行的完整上下文」才有意义，
-        # 15 行连一个步骤都装不下。日志文件是追加写的，300 行可能跨多天/多次运行；
-        # 头部必须给出真实时间范围，否则用户会把历史记录当成"刚才那次运行"。
-        lines = wt_log_query.read_log_lines(LOG_FILE, tail=max_lines)
-        stamps = []
-        for line in lines:
-            match = re.match(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
-            if match:
-                stamps.append(match.group(1))
-        if stamps:
-            header = ("已载入历史日志最后 {} 行（{} → {}；可能跨多次运行，"
-                      "随后才是本次会话输出）：".format(len(lines), stamps[0], stamps[-1]))
-        else:
-            header = ("已载入历史日志最后 {} 行（无时间戳；随后才是本次会话输出）："
-                      .format(len(lines)))
-        self._append_log(header, tag="system")
-        for line in lines:
-            self._append_log(line, tag=self._tag_for_line(line))
+            # 载入行数由 15 提到 300：过滤条要能筛「一次运行的完整上下文」才有意义，
+            # 15 行连一个步骤都装不下。日志文件是追加写的，300 行可能跨多天/多次运行；
+            # 头部必须给出真实时间范围，否则用户会把历史记录当成"刚才那次运行"。
+            lines = wt_log_query.read_log_lines(LOG_FILE, tail=max_lines)
+            stamps = []
+            for line in lines:
+                match = re.match(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+                if match:
+                    stamps.append(match.group(1))
+            if stamps:
+                header = ("已载入历史日志最后 {} 行（{} → {}；可能跨多次运行，"
+                          "随后才是本次会话输出）：".format(
+                              len(lines), stamps[0], stamps[-1]))
+            else:
+                header = ("已载入历史日志最后 {} 行（无时间戳；随后才是本次会话输出）："
+                          .format(len(lines)))
+            self._append_log(header, tag="system")
+            for line in lines:
+                self._append_log(line, tag=self._tag_for_line(line))
+        finally:
+            self._log_reloading = previous_reloading
 
     def _set_run_report_detail_text(self, text):
         if not hasattr(self, "run_report_detail_text"):
@@ -24915,11 +24977,9 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         # 从这里开始才算“本次运行”：记录报告基准 mtime，供退出时判断是否真的产生了新报告
         self._begin_run_session()
 
-        try:
-            if os.path.exists(LOG_FILE):
-                os.remove(LOG_FILE)
-        except OSError:
-            pass
+        self._reset_run_log_file()
+        # 旧 RPA 子进程会自己写 LOG_FILE；界面不再重复落盘。
+        self._persist_ui_log = False
 
         log_widget = self.__dict__.get("log_text")
         if log_widget is not None:

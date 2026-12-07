@@ -3150,6 +3150,63 @@ class RecentLogHeaderTests(unittest.TestCase):
         self.assertIn("newer-line", captured[2])
 
 
+class LogFilePersistenceTests(unittest.TestCase):
+    """界面运行日志必须落盘：打开日志看到本次运行，而不是旧 RPA 遗留文件。"""
+
+    def _app(self):
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app._log_all_lines = []
+        app._persist_ui_log = True
+        return app
+
+    def _temp_log(self):
+        fd, path = tempfile.mkstemp(suffix=".log", text=True)
+        os.close(fd)
+        os.remove(path)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def test_append_log_writes_timestamped_lines_with_level(self):
+        path = self._temp_log()
+        app = self._app()
+        with patch.object(WT_Launcher, "LOG_FILE", path):
+            app._append_log("第 1 步开始", tag="system")
+            app._append_log("示例告警", tag="warning")
+        with open(path, encoding="utf-8") as fobj:
+            content = fobj.read()
+        self.assertRegex(
+            content,
+            r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\] \[INFO \] 第 1 步开始")
+        self.assertIn("[WARN ] 示例告警", content)
+
+    def test_history_reload_is_not_written_back(self):
+        fd, path = tempfile.mkstemp(suffix=".log", text=True)
+        os.close(fd)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        with open(path, "w", encoding="utf-8") as fobj:
+            fobj.write("[2026-10-30 10:00:00.000] [INFO ] old-line\n")
+        app = self._app()
+        with patch.object(WT_Launcher, "LOG_FILE", path):
+            app._load_recent_log()
+            app._append_log("本次新行", tag="info")
+        with open(path, encoding="utf-8") as fobj:
+            content = fobj.read()
+        self.assertEqual(content.count("old-line"), 1, "历史行不得重复落盘")
+        self.assertIn("本次新行", content)
+        self.assertFalse(app._log_reloading)
+
+    def test_reset_run_log_file_clears_previous_run(self):
+        fd, path = tempfile.mkstemp(suffix=".log", text=True)
+        os.close(fd)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        with open(path, "w", encoding="utf-8") as fobj:
+            fobj.write("[2026-10-30 10:00:00.000] [INFO ] stale\n")
+        app = self._app()
+        with patch.object(WT_Launcher, "LOG_FILE", path):
+            app._reset_run_log_file()
+        self.assertFalse(os.path.exists(path))
+
+
 class LibrarySelectionHelperTests(unittest.TestCase):
     """项目参数预览②的资料库选择 helper（纯逻辑，不开真窗口）。
 
