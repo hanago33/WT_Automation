@@ -739,6 +739,7 @@ class PreviewRegisterPanelTests(unittest.TestCase):
         box.selection_set(0)
         # P0-A 起主库确认走 DangerConfirmDialog 同步模态（不再用 simpledialog）；
         # 这里替身化对话框类，避免真开模态窗把测试挂死。
+        # 主库确认 PySide6 优先；本用例替身的是 Tk 对话框，显式关掉 Qt 分支。
         mock_dlg_cls = MagicMock()
         mock_dlg_cls.return_value.show.return_value = True
         with mock.patch.object(WT_Launcher, "_register_vault_files",
@@ -748,6 +749,8 @@ class PreviewRegisterPanelTests(unittest.TestCase):
                                   return_value=None), \
                 mock.patch("wt_wizard_dialogs.DangerConfirmDialog",
                            mock_dlg_cls), \
+                mock.patch("wt_wizard_dialogs_qt.is_qt_available",
+                           return_value=False), \
                 mock.patch.object(WT_Launcher.threading, "Thread", _SyncThread):
             self._register_button(dialog).invoke()
             self.root.update()

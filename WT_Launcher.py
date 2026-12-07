@@ -9674,13 +9674,28 @@ class LauncherApp:
         detail = detail or (
             "本次全链构建会直接写主库：新建的站点/元素/绘图/CFD/综合都进主库；"
             "链失败时自动回滚只撤本次运行写入的对象。")
+        root = getattr(self, "root", None)
+        note_text = str(note or "")
+        # 新界面统一 PySide6（2026-12-07）；语义与 Tk 版同一道门：必须逐字输入库名。
+        # 只有「Qt 不可用/初始化异常」才回退 Tk；用户在 Qt 里点取消（返回 False）
+        # 就是取消，不能再弹一次 Tk 对话框。
+        try:
+            import wt_wizard_dialogs_qt as _wdqt
+            if _wdqt.is_qt_available():
+                return bool(_wdqt.open_danger_confirm_qt(
+                    root, db, detail=detail, note=note_text,
+                    title="确认写入主库", theme=getattr(self, "theme", None)))
+        except Exception as exc:  # noqa: BLE001 —— 回退同一道 Tk 门，不放开授权
+            self._append_log(
+                "主库确认对话框（PySide6）不可用，回退 Tk：{}".format(exc),
+                tag="warning")
         try:
             from wt_wizard_dialogs import DangerConfirmDialog
             dlg = DangerConfirmDialog(
-                getattr(self, "root", None),
+                root,
                 db_name=db,
                 detail=detail,
-                note=str(note or ""),
+                note=note_text,
                 title="确认写入主库",
             )
             return bool(dlg.show())

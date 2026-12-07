@@ -17,6 +17,8 @@ echo.
 
 echo === Step 2: Dependencies import test ===
 "%PYTHON%" -c "import pywinauto, cv2, numpy, PIL, openpyxl, requests, pynput, pyautogui; print('DEPS OK')"
+"%PYTHON%" -c "import PySide6; from PySide6.QtWidgets import QApplication; print('PYSIDE6 OK', PySide6.__version__)" 2>nul
+if errorlevel 1 echo [INFO] PySide6 not found: new dialogs fall back to Tk (optional).
 echo.
 
 echo === Step 3: Project files ===

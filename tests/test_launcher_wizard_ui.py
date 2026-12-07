@@ -3560,7 +3560,9 @@ class WizardProdSessionGrantTests(unittest.TestCase):
         mock_instance = MagicMock()
         mock_instance.show.return_value = (typed is not None and str(typed).strip().lower() in ("muplocaldb", "mupdb"))
         ask.return_value = mock_instance
+        # 主库确认按 PySide6 优先；本用例替身的是 Tk 对话框，必须显式关掉 Qt 分支。
         with patch("wt_wizard_dialogs.DangerConfirmDialog", ask), \
+                patch("wt_wizard_dialogs_qt.is_qt_available", return_value=False), \
                 patch.object(WT_Launcher.threading, "Thread", _SyncStartThread):
             self.app._wizard_start()
             self.root.update()
@@ -3680,7 +3682,8 @@ class WizardProdSessionGrantTests(unittest.TestCase):
         mock_instance = MagicMock()
         mock_instance.show.return_value = True
         mock_dlg_cls.return_value = mock_instance
-        with patch("wt_wizard_dialogs.DangerConfirmDialog", mock_dlg_cls):
+        with patch("wt_wizard_dialogs.DangerConfirmDialog", mock_dlg_cls), \
+                patch("wt_wizard_dialogs_qt.is_qt_available", return_value=False):
             ok = self.app._wizard_confirm_prod_write(
                 "MUPLocalDb", detail="本次会把选中的 vault 文件登记行写入主库。")
         self.assertTrue(ok)
@@ -3692,6 +3695,44 @@ class WizardProdSessionGrantTests(unittest.TestCase):
         self.assertIn("登记行写入主库", detail)
         self.assertNotIn("本会话内对同一目标库不再重复询问", note)
         self.assertIsNone(self.app._wizard_prod_session_grant_for("MUPLocalDb"))
+
+    def test_prod_confirm_prefers_qt_dialog(self):
+        """有 PySide6 时主库确认走 Qt；Tk 对话框不得再弹（双弹=重复确认）。"""
+        with patch("wt_wizard_dialogs_qt.is_qt_available", return_value=True), \
+                patch("wt_wizard_dialogs_qt.open_danger_confirm_qt",
+                      return_value=True) as qt, \
+                patch("wt_wizard_dialogs.DangerConfirmDialog") as tk:
+            ok = self.app._wizard_confirm_prod_write(
+                "MUPLocalDb", detail="本次链写主库。", note="会话免问")
+        self.assertTrue(ok)
+        self.assertEqual(qt.call_count, 1)
+        tk.assert_not_called()
+        args, kwargs = qt.call_args
+        self.assertEqual(args[1], "MUPLocalDb")
+        self.assertEqual(kwargs.get("detail"), "本次链写主库。")
+        self.assertEqual(kwargs.get("note"), "会话免问")
+
+    def test_prod_confirm_qt_cancel_does_not_reopen_tk(self):
+        """Qt 里点取消就是取消，不能回退 Tk 再问一次。"""
+        with patch("wt_wizard_dialogs_qt.is_qt_available", return_value=True), \
+                patch("wt_wizard_dialogs_qt.open_danger_confirm_qt",
+                      return_value=False), \
+                patch("wt_wizard_dialogs.DangerConfirmDialog") as tk:
+            ok = self.app._wizard_confirm_prod_write("MUPLocalDb")
+        self.assertFalse(ok)
+        tk.assert_not_called()
+
+    def test_prod_confirm_falls_back_to_tk_when_qt_raises(self):
+        """Qt 初始化/执行异常时回退同一道 Tk 门（仍须逐字输入库名）。"""
+        tk_cls = MagicMock()
+        tk_cls.return_value.show.return_value = True
+        with patch("wt_wizard_dialogs_qt.is_qt_available", return_value=True), \
+                patch("wt_wizard_dialogs_qt.open_danger_confirm_qt",
+                      side_effect=RuntimeError("qt boom")), \
+                patch("wt_wizard_dialogs.DangerConfirmDialog", tk_cls):
+            ok = self.app._wizard_confirm_prod_write("MUPLocalDb")
+        self.assertTrue(ok)
+        self.assertEqual(tk_cls.call_count, 1)
 
 
 class SimpleModeChainSyncTests(unittest.TestCase):
