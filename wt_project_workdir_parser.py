@@ -28,6 +28,7 @@ import json
 import os
 import re
 import glob as _glob
+import xml.etree.ElementTree as ET
 
 import mup_text_decode as mtd
 from mup_weather_files import mast_name_prefix_matches, weather_file_kind
@@ -432,21 +433,60 @@ def _wtg_curve_entry(wtg_path):
     }
 
 
+_WTG_NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def _wtg_name_matches_thrust(name):
+    """属性/标签名是否表达推力系数（大小写、驼峰、命名空间都归一）。"""
+    low = str(name or "").split("}")[-1].split(":")[-1].strip().lower()
+    if not low:
+        return False
+    # ThrustCoEfficient / ThrustCoefficient / StationaryThrustCoEfficient / Ct
+    return ("thrust" in low and ("coefficient" in low or "coef" in low)) or low in ("ct", "thrust")
+
+
+def _wtg_numeric_value(value):
+    text = str(value or "").strip()
+    return float(text) if _WTG_NUMBER_RE.match(text) else None
+
+
 def _wtg_has_thrust(wtg_path):
-    """`.wtg` 的 DataPoint 是否带 ThrustCoEfficient。
+    """`.wtg` 是否带可用的推力系数数据。
 
     MUP 的 .wtg 同一份文件同时含功率与推力系数；数据层「新建风机类型」写者
     （mup_turbine_import）也从这一份文件解析两条曲线。因此有 Ct 的 .wtg 无需
-    再单独给推力曲线文件。注意属性名的真实拼写是 `ThrustCoEfficient`（大写 E），
-    这里大小写不敏感匹配，属性值必须带数字，避免只命中空标签。
+    再单独给推力曲线文件。
+
+    2026-12-07 内网第二套项目：只按属性正则找 `ThrustCoEfficient=` 会漏掉另一类
+    导出——推力系数可能是 DataPoint 的**子元素**、属性名大小写/分隔不同，或数值
+    以 ``.964`` 这种省略前导 0 的写法出现。这里先按 XML 解析（属性与子元素都认），
+    解析失败再退回宽容正则；空标签/非数值仍判 False。
     """
     if not wtg_path or not os.path.isfile(wtg_path):
         return False
     txt = _read_text_best_effort(wtg_path)
     if not txt:
         return False
-    return re.search(r"thrustcoefficient\s*=\s*[\"']?[+-]?\d", txt,
-                     re.IGNORECASE) is not None
+    try:
+        root = ET.fromstring(txt)
+    except ET.ParseError:
+        root = None
+    if root is not None:
+        for elem in root.iter():
+            for key, value in elem.attrib.items():
+                if _wtg_name_matches_thrust(key) and _wtg_numeric_value(value) is not None:
+                    return True
+            if _wtg_name_matches_thrust(elem.tag) and \
+                    _wtg_numeric_value(elem.text) is not None:
+                return True
+        return False
+    # XML 不完整/含注释外杂讯时退回正则：属性形式与元素形式都认，允许 .964。
+    number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+    name = r"[a-z_][\w.-]*thrust[a-z_]*co\s*efficient\w*"
+    attr = r"\b%s\s*=\s*[\"']?\s*%s" % (name, number)
+    elem = r"<(?:\w+:)?[a-z_][\w.-]*thrust[a-z_]*co\s*efficient\b[^>]*>\s*%s" % number
+    return re.search(attr, txt, re.IGNORECASE) is not None or \
+        re.search(elem, txt, re.IGNORECASE) is not None
 
 
 _PATH_HEIGHT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:m|米|mtr|meter)", re.IGNORECASE)

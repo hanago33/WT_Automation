@@ -95,6 +95,53 @@ class WizardPanelHarness(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_project_folder_button_reflects_selection_and_parse(self):
+        """2026-12-07：选中后按钮文字/颜色要变；解析失败给橙色警示。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        self.app.project_work_dir = tmp
+        self.app.parsed_project_info = {"turbines": [{"name": "T1"}, {"name": "T2"}]}
+        self.app.project_mast_ids = ["M1"]
+        self.app._update_project_folder_buttons()
+        text = str(self.app.btn_wizard_workdir.cget("text"))
+        self.assertIn("已选择", text)
+        self.assertEqual(str(self.app.btn_wizard_workdir.cget("bg")),
+                         self.app.theme.get("success", "#059669"))
+        # 选中但解析失败 → 警示色，不能冒充“已选择”
+        self.app.parsed_project_info = None
+        self.app.parsed_diag = {"error": "没有可解析的材料"}
+        self.app._update_project_folder_buttons()
+        self.assertIn("解析失败", str(self.app.btn_wizard_workdir.cget("text")))
+        self.assertEqual(str(self.app.btn_wizard_workdir.cget("bg")),
+                         self.app.theme.get("warning", "#d97706"))
+        # 清除后恢复原按钮
+        self.app.project_work_dir = ""
+        self.app.parsed_diag = None
+        self.app._update_project_folder_buttons()
+        self.assertIn("选择项目文件夹", str(self.app.btn_wizard_workdir.cget("text")))
+
+    def test_reparse_button_shows_success_feedback(self):
+        """重新解析成功后按钮给短暂绿字反馈（5 秒后复位）。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        self.app.project_work_dir = tmp
+        self.app.parsed_project_info = {"turbines": [{"name": "T1"}]}
+        self.app.project_mast_ids = ["M1", "M2"]
+        self.app._flash_reparse_feedback(True)
+        text = str(self.app.btn_wizard_reparse.cget("text"))
+        self.assertIn("解析完成", text)
+        self.assertIn("2 塔", text)
+        self.assertIn("1 机位", text)
+        self.assertEqual(str(self.app.btn_wizard_reparse.cget("bg")),
+                         self.app.theme.get("success", "#059669"))
+        after_id = getattr(self.app, "_reparse_feedback_after_id", None)
+        if after_id:
+            try:
+                self.app.root.after_cancel(after_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self.app._reparse_feedback_after_id = None
+
     def test_all_stages_present(self):
         self.assertEqual(len(self.app._wizard_stage_widgets),
                          len(WT_Launcher.LauncherApp.WIZARD_STAGES))

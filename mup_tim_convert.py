@@ -290,11 +290,19 @@ _SPEED_RE = re.compile(r"(?i)(m/s|anem|speed|风速|\bws(?![a-z]))")
 # ``WD_138m_Avg_Revised [°]``（见该塔配置 XML 的 Header），旧口径认不出 ``WD_``，
 # 无 XML 直接 fail-closed。``\bwd(?![a-z])`` 只认独立 WD 记号，不认 WDT/WDx；
 # 温度/气压/湿度列仍由 _NON_WIND_RE 先挡住，不会走到这里。
-_DIR_RE = re.compile(r"(?i)(vane|wind.?dir|\bwdir|\bwd(?![a-z])|风向)")
+_DIR_RE = re.compile(
+    r"(?i)(vane|wind.?dir|direction|\bwdir|\bwd(?![a-z])|风向)")
 # 显式排除非气象风速/风向记号（temp/pres/hum/rh、Deg C/°C），双重保险：
 # 命中排除的一律不归类，交给下面的 fail-closed 报错。
 _NON_WIND_RE = re.compile(r"(?i)(temp|pres|hum|deg\s*c|°c|rh)")
 _HEIGHT_TOKEN_RE = re.compile(r"(?i)(?<![\d.])(\d+(?:\.\d+)?)\s*m(?![a-z])")
+# Windographer 无分隔导出的通道名：``Ch2_Anem_180.00m_SE_Avg_m/s``。
+# 另一类导出（内网 CS1802/2026-12-07）把表头写成可读列名
+# ``Speed 180 m Synthesized Revised [m/s]`` / ``Direction 180 m ... [°]``，
+# 只有本 token 正则认这种「数字+空格+m」。两种写法都由 parse_measure_height
+# 统一处理，项目表生成器不再自备一套更严的正则。
+_HEIGHT_CHANNEL_RE = re.compile(r"_(\d+(?:\.\d+)?)m_")
+_SPEED_MARKERS = ("anem", "wspeed", "wind speed", "speed", "m/s", "风速")
 # 无 XML 自动路径**可明确识别**的非风通道族（名称或单位明确 → 映射为忽略 0）。
 # 只在这列**既不命中风速也不命中风向**时才生效（见 _auto_columns 顺序）：风速/风向
 # 判定始终优先，`Deg C`/`rh` 这类记号绝不参与方向分类。族名写进逐列 warning。
@@ -368,6 +376,81 @@ def _find_header(lines: list[str]) -> tuple[int, str]:
             raise ConvertError("日期与时间分列（Date/Time 两列）无金样证据，fail-closed；"
                                "请在 Windographer 里用共享列导出", line_no=idx + 1)
     raise ConvertError("找不到表头行（没有任何一列形如 Date/Time）")
+
+
+def split_tim_row(line: str, separator: Optional[str]) -> list[str]:
+    """按表头分隔符拆一行；无显式分隔符时按 2+ 空白拆（对齐列导出）。
+
+    项目表生成器（mup_project_excel_fill）的扇区统计与高度解析共用本函数，
+    不再各自写 ``split("\\t")``：内网第二套项目里有 Tab/分号/逗号以及空格对齐
+    三种 tim 导出，固定 Tab 会静默取不到列。
+    """
+    if separator:
+        return [cell.strip() for cell in line.split(separator)]
+    return [cell.strip() for cell in re.split(r"\s{2,}|\t", line.strip())]
+
+
+def tim_header_layout(lines: list[str]) -> Optional[tuple[int, Optional[str], list[str]]]:
+    """tim 文本行 → ``(表头行下标0, 分隔符或None, 表头列名)``；找不到表头返回 None。
+
+    表头识别（Date/Time 列）归 ``_find_header``；分隔符按 Tab/分号/逗号顺序探测，
+    都没有时返回 None 交 caller 走空白对齐口径。
+    """
+    try:
+        index, line = _find_header(lines)
+    except ConvertError:
+        return None
+    separator = next((sep for sep in ("\t", ";", ",") if sep in line), None)
+    return index, separator, split_tim_row(line, separator)
+
+
+def parse_measure_height(text: str) -> Optional[float]:
+    """从 tim 文本头解析**测风塔测量高度**（m）；解析不到返回 None。
+
+    两种真实导出都要认（2026-12-07 内网 CS1802）：
+    1. 无分隔通道名：``Ch2_Anem_180.00m_SE_Avg_m/s``（下划线 + 数值 + m + 下划线）；
+    2. 可读表头：``Speed 180 m Synthesized Revised [m/s]``（数值与 m 之间有空格）。
+
+    只看被归类为风速的列/通道（Anem / WSpeed / Speed / m/s / 风速），避免把
+    温度列（``Temp 2 m``）的安装高度当测风高度。优先返回第一个风速通道的高度；
+    没有任何高度记号时返回 None（调用方 fail-closed，不拿轮毂高顶替）。
+    """
+    if not text:
+        return None
+    # ① 无分隔通道名
+    fallback: Optional[float] = None
+    for chunk in re.split(r"(?=Ch\d+[_-])", text):
+        match = _HEIGHT_CHANNEL_RE.search(chunk)
+        if not match:
+            continue
+        probe = chunk[:120].lower()
+        if any(marker in probe for marker in _SPEED_MARKERS):
+            return float(match.group(1))
+        if fallback is None:
+            fallback = float(match.group(1))
+    # ② 可读表头：先找 Date/Time 表头行，再在速度列上取高度记号
+    lines = text.splitlines()
+    layout = tim_header_layout(lines)
+    if layout is not None:
+        _, separator, fields = layout
+        for field in fields:
+            if not _SPEED_RE.search(field):
+                continue
+            match = _HEIGHT_TOKEN_RE.search(field)
+            if match:
+                return float(match.group(1))
+    else:
+        # 表头不是 Date/Time 起头（少见导出）时，退化为扫描前 60 行里的速度列。
+        for line in lines[:60]:
+            if not _SPEED_RE.search(line):
+                continue
+            for field in split_tim_row(line, None):
+                if not _SPEED_RE.search(field):
+                    continue
+                match = _HEIGHT_TOKEN_RE.search(field)
+                if match:
+                    return float(match.group(1))
+    return fallback
 
 
 def _auto_columns(headers: list[str], header_idx: int

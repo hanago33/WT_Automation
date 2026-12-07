@@ -5975,12 +5975,14 @@ class LauncherApp:
             self._wizard_set_status(
                 "重新解析没读到项目参数：{}。可检查 03-WT输入 目录与文件命名规则。".format(reason),
                 "danger")
+            self._flash_reparse_feedback(False)
         else:
             mast_count = len(getattr(self, "project_mast_ids", None) or [])
             self._wizard_set_status(
                 "已重新读取解析：测风塔 {} 个，机位 {} 个（预览/构建将使用这份结果）。".format(
                     mast_count, len(summary.get("turbines") or [])),
                 "info")
+            self._flash_reparse_feedback(True)
         if reopen_preview:
             try:
                 self._wizard_open_project_preview()
@@ -6204,6 +6206,7 @@ class LauncherApp:
         """项目选择变化后的统一刷新面（owner 专用；各入口不要再自己补一半）。"""
         self._simple_update_work_dir_label()
         self._wizard_refresh()
+        self._update_project_folder_buttons()
         self._simple_save_state()
 
     @staticmethod
@@ -6316,6 +6319,61 @@ class LauncherApp:
         except Exception:  # noqa: BLE001 —— 解析失败在预览里给出人话原因
             return None
 
+    def _attach_dialog_window_controls(self, dialog, header, theme):
+        """给自建对话框标题行加「最小化 / 最大化（还原）」按钮。
+
+        用户反馈（2026-12-07）：预览与详细设置内容较长，窗口显示不全又不好拖大。
+        这里用 Toplevel.state('zoomed') 做最大化（Windows/Tk 8.6 原生支持），
+        还原时回到最大化前的 geometry；平台不支持时退化为屏幕大小。
+        只影响窗口尺寸，不写配置、不改任何业务状态。
+        """
+        bar = tk.Frame(header, bg=theme["bg"])
+        bar.pack(side=tk.RIGHT, anchor="ne", padx=(8, 0))
+        state = {"geom": "", "zoomed": False}
+
+        def _toggle_max():
+            try:
+                if not state["zoomed"]:
+                    state["geom"] = dialog.geometry()
+                    dialog.state("zoomed")
+                    state["zoomed"] = True
+                    max_btn.config(text="🗗 还原")
+                else:
+                    dialog.state("normal")
+                    if state["geom"]:
+                        dialog.geometry(state["geom"])
+                    state["zoomed"] = False
+                    max_btn.config(text="🗖 最大化")
+            except Exception:  # noqa: BLE001 —— 平台不支持 state('zoomed') 时退化为屏幕大小
+                try:
+                    if not state["zoomed"]:
+                        state["geom"] = dialog.geometry()
+                        dialog.geometry("{}x{}+0+0".format(
+                            dialog.winfo_screenwidth(),
+                            max(400, dialog.winfo_screenheight() - 80)))
+                        state["zoomed"] = True
+                        max_btn.config(text="🗗 还原")
+                    else:
+                        if state["geom"]:
+                            dialog.geometry(state["geom"])
+                        state["zoomed"] = False
+                        max_btn.config(text="🗖 最大化")
+                except Exception:
+                    pass
+
+        max_btn = tk.Button(
+            bar, text="🗖 最大化", command=_toggle_max,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"])
+        max_btn.pack(side=tk.RIGHT)
+        tk.Button(
+            bar, text="🗕 最小化", command=lambda: dialog.iconify(),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9),
+            activebackground=theme["secondary_active"]).pack(side=tk.RIGHT, padx=(0, 6))
+        return max_btn
+
     def _wizard_open_project_preview(self):
         """项目参数预览：输入材料 / 解析结果 / 输出去向 + 可修改的运行参数。
 
@@ -6373,6 +6431,11 @@ class LauncherApp:
             bg=theme["bg"], fg=theme["muted"], font=("Microsoft YaHei UI", 8),
             anchor="w", justify="left", wraplength=wt_dpi.scale(940),
         ).pack(anchor="w", pady=(4, 0))
+        self._attach_dialog_window_controls(dialog, header, theme)
+        try:
+            _WHEEL_ROUTER.bind_root(dialog)
+        except Exception:  # noqa: BLE001 —— 滚轮绑定失败不影响窗口
+            pass
 
         # 两个页签：①参数与材料（原整页预览 + 可修改参数）；②混排机型/版本
         # （P1-4 逐元素机型表格）。页签二只负责编辑/校验，保存仍走同一个
@@ -6466,8 +6529,13 @@ class LauncherApp:
         _kv(inputs, "功率曲线", os.path.basename(str(summary.get("turbine_curve") or "")) or "未识别")
         thrust_line = os.path.basename(str(summary.get("thrust_curve") or "")).strip()
         if not thrust_line:
-            thrust_line = ("随功率曲线 .wtg（文件内含 ThrustCoEfficient，数据层直接使用）"
-                           if summary.get("thrust_curve_from_wtg") else "—")
+            if summary.get("thrust_curve_from_wtg"):
+                thrust_line = "随功率曲线 .wtg（文件内含 ThrustCoEfficient，数据层直接使用）"
+            elif str(summary.get("turbine_curve") or "").strip():
+                thrust_line = ("未识别到独立推力文件，且 .wtg 里没找到 ThrustCoEfficient"
+                               "（属性或子元素）；请确认功率曲线文件是否含推力系数")
+            else:
+                thrust_line = "—"
         _kv(inputs, "推力曲线", thrust_line)
         rough_source_kind = str(summary.get("roughness_source") or "").lower()
         rough_file = str(summary.get("roughness_file") or "").strip()
@@ -8145,14 +8213,42 @@ class LauncherApp:
         except Exception:  # noqa: BLE001
             pass
 
+        # 标题行 + 最小化/最大化：内容较长时窗口可放大（用户 2026-12-07 反馈）。
+        dlg_header = tk.Frame(dialog, bg=theme["bg"], padx=12, pady=4)
+        dlg_header.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(dlg_header, text="🛠 详细设置 — CFD / 综合 / 极风",
+                 bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(side=tk.LEFT)
+        self._attach_dialog_window_controls(dialog, dlg_header, theme)
+        try:
+            _WHEEL_ROUTER.bind_root(dialog)
+        except Exception:  # noqa: BLE001 —— 滚轮绑定失败不影响窗口
+            pass
+
         notebook = ttk.Notebook(dialog)
-        notebook.pack(fill=tk.BOTH, expand=True, padx=12, pady=(10, 0))
+        notebook.pack(fill=tk.BOTH, expand=True, padx=12, pady=(8, 0))
         entries: dict = {}
 
         def _tab(title):
+            """每个页签内部可滚动：字段多时不再被窗口高度裁掉（2026-12-07）。"""
             frame = tk.Frame(notebook, bg=theme["bg"])
             notebook.add(frame, text=title)
-            return frame
+            canvas = tk.Canvas(frame, bg=theme["bg"], highlightthickness=0)
+            vbar = wt_theme.create_modern_scrollbar(
+                frame, orient=tk.VERTICAL, command=canvas.yview)
+            canvas.configure(yscrollcommand=vbar.set)
+            inner = tk.Frame(canvas, bg=theme["bg"], padx=8, pady=6)
+            window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", make_scrollregion_scheduler(canvas))
+            canvas.bind("<Configure>",
+                        lambda e: canvas.itemconfigure(window_id, width=max(1, e.width)))
+            canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            vbar.pack(side=tk.RIGHT, fill=tk.Y)
+            try:
+                _WHEEL_ROUTER.register(canvas)
+            except Exception:  # noqa: BLE001
+                pass
+            return inner
 
         def _field(parent, key, label, kind, default, hint, choices=None,
                    readonly=False):
@@ -11749,6 +11845,104 @@ class LauncherApp:
             self._save_launcher_state()
         except Exception:
             pass
+
+    def _project_parse_feedback(self):
+        """当前项目选择的视觉反馈事实：``(selected, ok, 塔数, 机位数)``。
+
+        只读内存里的解析结果（parsed_project_info / project_mast_ids），不重扫盘。
+        ``ok`` 与「已选中但解析失败」分开：选中本身成功、但项目参数没解析出来时，
+        按钮必须显示警示而不是绿色的“已选择”。
+        """
+        work_dir = str(getattr(self, "project_work_dir", "") or "").strip()
+        selected = bool(work_dir) and os.path.isdir(work_dir)
+        summary = getattr(self, "parsed_project_info", None)
+        ok = bool(selected and isinstance(summary, dict))
+        masts = len(getattr(self, "project_mast_ids", None) or [])
+        turbines = len(summary.get("turbines") or []) if ok else 0
+        return selected, ok, masts, turbines
+
+    def _update_project_folder_buttons(self):
+        """选择项目文件夹后切换按钮文字/颜色（2026-12-07 用户反馈）。
+
+        以前只有右侧路径标签变绿，按钮本身没变化，用户不确定是否真的选中。
+        现在：已解析 = 绿色“✓ 已选择”；选中但解析失败 = 橙色警示；未选 = 原样。
+        """
+        theme = self.theme
+        success = theme.get("success", "#059669")
+        warning = theme.get("warning", "#d97706")
+        wizard = getattr(self, "btn_wizard_workdir", None)
+        simple = getattr(self, "btn_simple_workdir", None)
+        selected, ok, _masts, _turbines = self._project_parse_feedback()
+        try:
+            if not selected:
+                if wizard is not None:
+                    wizard.config(text="📁 选择项目文件夹…", bg=theme["primary"],
+                                  fg="#ffffff", activebackground=theme["primary_hover"])
+                if simple is not None:
+                    simple.config(text="选择项目文件夹", bg=theme["secondary"],
+                                  fg=theme["text"],
+                                  activebackground=theme["secondary_active"])
+            elif ok:
+                if wizard is not None:
+                    wizard.config(text="✓ 已选择项目文件夹（点击更换）", bg=success,
+                                  fg="#ffffff", activebackground=success)
+                if simple is not None:
+                    simple.config(text="✓ 已选择（点击更换）", bg=success,
+                                  fg="#ffffff", activebackground=success)
+            else:
+                if wizard is not None:
+                    wizard.config(text="⚠ 项目文件夹（解析失败，点击更换）", bg=warning,
+                                  fg="#ffffff", activebackground=warning)
+                if simple is not None:
+                    simple.config(text="⚠ 已选择（解析失败）", bg=warning,
+                                  fg="#ffffff", activebackground=warning)
+            # 新的选择/清除使上一轮的“解析完成”提示失效，恢复默认文案。
+            reparse = getattr(self, "btn_wizard_reparse", None)
+            if reparse is not None:
+                reparse.config(text="🔄 重新读取解析", bg=theme["card"],
+                               fg=theme["text"])
+        except Exception:  # noqa: BLE001 —— 纯视觉反馈不得阻断选择/解析
+            pass
+
+    def _flash_reparse_feedback(self, ok):
+        """「重新读取解析」按钮的短暂结果反馈（成功绿 / 失败橙，5 秒后复位）。"""
+        btn = getattr(self, "btn_wizard_reparse", None)
+        if btn is None:
+            return
+        previous = getattr(self, "_reparse_feedback_after_id", None)
+        if previous:
+            try:
+                self.root.after_cancel(previous)
+            except Exception:
+                pass
+            self._reparse_feedback_after_id = None
+        selected, parsed, masts, turbines = self._project_parse_feedback()
+        ok = bool(ok and selected and parsed)
+        theme = self.theme
+        try:
+            if ok:
+                btn.config(text="✓ 解析完成：{} 塔 / {} 机位".format(masts, turbines),
+                           bg=theme.get("success", "#059669"), fg="#ffffff")
+            else:
+                btn.config(text="⚠ 解析失败，见状态行",
+                           bg=theme.get("warning", "#d97706"), fg="#ffffff")
+        except Exception:  # noqa: BLE001
+            return
+
+        def _restore():
+            current = getattr(self, "btn_wizard_reparse", None)
+            if current is not None:
+                try:
+                    current.config(text="🔄 重新读取解析", bg=self.theme["card"],
+                                   fg=self.theme["text"])
+                except Exception:
+                    pass
+            self._reparse_feedback_after_id = None
+
+        try:
+            self._reparse_feedback_after_id = self.root.after(5000, _restore)
+        except Exception:  # noqa: BLE001
+            self._reparse_feedback_after_id = None
 
     def _simple_update_work_dir_label(self):
         """更新工具栏上的项目工作文件夹路径回显。"""

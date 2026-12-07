@@ -138,12 +138,13 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         "程序读取 03-WT输入 里的地形 / 气象 / 机位文件；站点名默认取文件夹名。")
     row1 = tk.Frame(step1, bg=theme["card"])
     row1.pack(fill=tk.X)
-    tk.Button(
+    app.btn_wizard_workdir = tk.Button(
         row1, text="📁 选择项目文件夹…", command=app._wizard_pick_work_dir,
         bg=theme["primary"], fg="#ffffff", relief=tk.FLAT, padx=16, pady=5,
         cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
         activebackground=theme["primary_hover"],
-    ).pack(side=tk.LEFT)
+    )
+    app.btn_wizard_workdir.pack(side=tk.LEFT)
     app.wizard_workdir_var = tk.StringVar(value="")
     tk.Label(
         row1, textvariable=app.wizard_workdir_var, bg=theme["card"],

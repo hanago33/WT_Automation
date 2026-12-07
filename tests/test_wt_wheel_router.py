@@ -31,13 +31,21 @@ def pointer_at(widget):
 
 
 class FakeWidget:
-    def __init__(self, master=None):
+    def __init__(self, master=None, class_name="Frame", scroll_range=(0.0, 1.0)):
         self.master = master
         self.scrolled = []          # [("units", n), ...]
         self.children = []
+        self._class_name = class_name
+        self._scroll_range = scroll_range
 
     def winfo_containing(self, x, y):
         return _POINTER_HOLDER["hit"]
+
+    def winfo_class(self):
+        return self._class_name
+
+    def yview(self):
+        return self._scroll_range
 
     def yview_scroll(self, amount, unit):
         self.scrolled.append((unit, amount))
@@ -45,6 +53,11 @@ class FakeWidget:
 
 class FakeCanvas(FakeWidget):
     pass
+
+
+class FakeListbox(FakeWidget):
+    def __init__(self, master=None, scroll_range=(0.0, 0.5)):
+        super().__init__(master, class_name="Listbox", scroll_range=scroll_range)
 
 
 class FakeRoot(FakeWidget):
@@ -184,3 +197,39 @@ def test_pointer_hit_wins_over_event_widget():
     router._handle(FakeEvent(delta=-120, widget=leaf))
     assert canvas.scrolled == []
     assert other.scrolled == [("units", 1)]
+
+
+def test_pointer_over_scrollable_listbox_scrolls_list_not_page():
+    """2026-12-07：预览里滚「资料库」列表时不得带动整页。"""
+    router, root, canvas = make_router_with_canvas()
+    listbox = FakeListbox(canvas)
+    pointer_at(listbox)
+    result = router._handle(FakeEvent(delta=-120, widget=listbox))
+    assert listbox.scrolled == [("units", 1)]
+    assert canvas.scrolled == []
+    assert result == "break"
+
+
+def test_pointer_over_short_listbox_falls_back_to_page():
+    """列表内容不足一屏时不吞滚轮，外层页面照常滚。"""
+    router, root, canvas = make_router_with_canvas()
+    listbox = FakeListbox(canvas, scroll_range=(0.0, 1.0))
+    pointer_at(listbox)
+    router._handle(FakeEvent(delta=-120, widget=listbox))
+    assert listbox.scrolled == []
+    assert canvas.scrolled == [("units", 1)]
+
+
+def test_precision_wheel_over_listbox_is_consumed():
+    """精细滚动量未满一格也必须消费，避免一半事件漏到外层页面。"""
+    router, root, canvas = make_router_with_canvas()
+    listbox = FakeListbox(canvas)
+    pointer_at(listbox)
+    for _ in range(3):
+        result = router._handle(FakeEvent(delta=-30, widget=listbox))
+        assert result == "break"
+    assert listbox.scrolled == []
+    assert canvas.scrolled == []
+    router._handle(FakeEvent(delta=-30, widget=listbox))
+    assert listbox.scrolled == [("units", 1)]
+    assert canvas.scrolled == []

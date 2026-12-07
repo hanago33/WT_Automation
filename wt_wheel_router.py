@@ -50,6 +50,10 @@ class WheelRouter:
     绑定挂在进程根窗口上，一次安装全局生效。
     """
 
+    # 自身能滚动的非 canvas 控件：滚轮停在它们上面时先滚它们，而不是外层页面。
+    # （2026-12-07 用户反馈：项目参数预览里想滚「资料库」列表，实际整页在滚。）
+    _INNER_SCROLL_CLASSES = ("Listbox", "Text", "Treeview")
+
     def __init__(self):
         self._canvases = []
         self._bound = False
@@ -126,11 +130,47 @@ class WheelRouter:
                         if amount:
                             canvas.yview_scroll(amount, "units")
                         return "break"
+                # Listbox / Text / Treeview 自己可滚动：指针在它们上面时先滚它们，
+                # 不继续上溯到外层 canvas（否则列表跟页面一起动/只动页面）。
+                if self._scroll_inner(node, raw_delta):
+                    return "break"
                 try:
                     node = node.master
                 except Exception:
                     node = None
         return None
+
+    @staticmethod
+    def _widget_class(widget):
+        try:
+            return str(widget.winfo_class())
+        except Exception:
+            return ""
+
+    def _scroll_inner(self, widget, raw_delta):
+        """命中 Listbox/Text/Treeview 且其内容可滚动时滚它，返回是否已消费事件。
+
+        内容不足一屏（``yview() == (0.0, 1.0)``）时不消费：让外层页面正常滚动，
+        避免指针停在空列表上滚轮“卡死”。
+        """
+        if self._widget_class(widget) not in self._INNER_SCROLL_CLASSES:
+            return False
+        try:
+            first, last = widget.yview()
+        except Exception:
+            return False
+        if first <= 0.0 and last >= 1.0:
+            return False
+        amount = self._scroll_amount(widget, raw_delta)
+        if not amount:
+            # 触控板精细值还没凑满一格：余量已存进该控件的池子，事件也要消费掉，
+            # 否则同一串精细事件会有一部分落到外层页面（列表和页面一起动）。
+            return True
+        try:
+            widget.yview_scroll(amount, "units")
+        except Exception:
+            return False
+        return True
 
 
 # 进程级共享单例（多窗口共用一张路由表与一套余数池）

@@ -652,6 +652,39 @@ class WtgThrustDetectionTests(unittest.TestCase):
         self.assertFalse(P._wtg_has_thrust(path))
         self.assertFalse(P._wtg_has_thrust(""))
 
+    def test_wtg_thrust_leading_dot_value(self):
+        """另一类导出的数值写作 .964（省略前导 0），此前正则判为“没有推力”。"""
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        path = os.path.join(input_dir, "功率曲线", "a.wtg")
+        _write(path, '<?xml version="1.0"?>\n'
+                     '<WindTurbineGenerator><DataTable>'
+                     '<DataPoint WindSpeed="3.0" PowerOutput="98" '
+                     'ThrustCoEfficient=".964" />'
+                     '</DataTable></WindTurbineGenerator>\n')
+        self.assertTrue(P._wtg_has_thrust(path))
+
+    def test_wtg_thrust_as_child_element(self):
+        """推力系数也可能是 DataPoint 的子元素，而不是属性。"""
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        path = os.path.join(input_dir, "功率曲线", "a.wtg")
+        _write(path, '<?xml version="1.0"?>\n'
+                     '<WindTurbineGenerator><DataPoint WindSpeed="3.0" '
+                     'PowerOutput="98"><ThrustCoefficient>0.964'
+                     '</ThrustCoefficient></DataPoint></WindTurbineGenerator>\n')
+        self.assertTrue(P._wtg_has_thrust(path))
+
+    def test_wtg_thrust_non_numeric_still_false(self):
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        path = os.path.join(input_dir, "功率曲线", "a.wtg")
+        _write(path, '<?xml version="1.0"?>\n'
+                     '<WindTurbineGenerator><DataPoint WindSpeed="3.0" '
+                     'PowerOutput="98"><ThrustCoefficient>N/A'
+                     '</ThrustCoefficient></DataPoint></WindTurbineGenerator>\n')
+        self.assertFalse(P._wtg_has_thrust(path))
+
 
 class WtgDensityAndHeightTests(unittest.TestCase):
     """内网 .wtg 的曲线密度与 SuggestedHeights 必须进入项目摘要。"""

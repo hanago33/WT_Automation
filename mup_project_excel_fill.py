@@ -30,6 +30,7 @@ from typing import Any, Optional
 import mup_excel_build as eb
 import mup_terrain_import as terrain_io
 import mup_text_decode as mtd
+import mup_tim_convert as timc
 import wt_project_workdir_parser as wp
 import wt_wizard_defaults as wwd
 
@@ -164,19 +165,14 @@ def _layer_epsg_problem(override: Any, auto: Optional[int], declared: Optional[i
     return ""
 
 
-_HEIGHT_CHANNEL_RE = re.compile(r"_(\d+(?:\.\d+)?)m_")
-
-
 def _tim_measure_height(path: Any) -> Optional[float]:
     """从 tim 文件头解析**测量数据高度**（m）；解析不到返回 None。
 
-    Windographer 导出把通道名首尾相连（无分隔符），例如：
-
-        Date/TimeCh2_Anem_180.00m_SE_Avg_m/s [m/s]Ch13_Vane_180.00m_N_Avg_Deg []
-
-    通道名形如 Ch<n>_<种类>_<高度>m_<方向>_<统计>_<单位>。优先取风速通道
-    （Anem / WSpeed / m/s），其次取任意「_<高度>m_」；取不到返回 None（由调用方报错，
-    不拿轮毂高顶替——那是另一个概念，见 build_rows 的 weather 段注释）。
+    表头识别归 `mup_tim_convert.parse_measure_height` 一个 owner，同时认：
+    · Windographer 无分隔通道名 ``Ch2_Anem_180.00m_SE_Avg_m/s``；
+    · 可读表头 ``Speed 180 m Synthesized Revised [m/s]``（2026-12-07 内网 CS1802）。
+    取不到返回 None（由调用方报错，不拿轮毂高顶替——那是另一个概念，见 build_rows
+    的 weather 段注释）。
     """
     text = _text(path)
     if not text or not os.path.isfile(text):
@@ -185,24 +181,13 @@ def _tim_measure_height(path: Any) -> Optional[float]:
         head = mtd.read_text_auto(text, max_bytes=65536)[0]
     except (OSError, mtd.TextDecodeError):
         return None
-    if not head:
-        return None
-    fallback: Optional[float] = None
-    for chunk in re.split(r"(?=Ch\d+[_-])", head):
-        match = _HEIGHT_CHANNEL_RE.search(chunk)
-        if not match:
-            continue
-        probe = chunk[:80].lower()
-        if "anem" in probe or "wspeed" in probe or "wind speed" in probe or "m/s" in probe:
-            return float(match.group(1))
-        if fallback is None:
-            fallback = float(match.group(1))
-    return fallback
+    return timc.parse_measure_height(head or "")
 
 
-_DIR_CHANNEL_HINTS = ("vane", "dir", "deg", "风向")
+# 风向列记号：不用裸 "deg"（温度列 "Deg C" 会先被当成风向，2026-11-26 复审已记）；
+# "°" 兜住只在单位里写方向的导出，如 `WD_140m_Avg_Revised [°]`。
+_DIR_CHANNEL_HINTS = ("vane", "wind dir", "direction", "wdir", "wd", "风向", "°")
 _SECTOR_COUNT = 16          # MUP 固定 16 扇区（22.5°）；库内风频矩阵实测同为 16
-_HEADER_LINE = 13           # Windographer 文本导出：第 13 行是列头（与 C1832配置信息.xml 一致）
 
 
 def _tim_sector_directions(path: Any) -> Optional[list]:
@@ -229,12 +214,19 @@ def _tim_sector_directions(path: Any) -> Optional[list]:
         lines = mtd.read_text_auto(text)[0].splitlines()
     except (OSError, mtd.TextDecodeError):
         return None
-    if len(lines) < _HEADER_LINE:
+    # 表头行与分隔符归 mup_tim_convert（与高度/自动识别同一口径）：Windographer
+    # 第 13 行只是最常见布局，第二套项目的 .tim 可以是别的行数或空格对齐。
+    layout = timc.tim_header_layout(lines)
+    if layout is None:
         return None
-    headers = [cell.strip() for cell in lines[_HEADER_LINE - 1].split("\t")]
+    header_index, separator, headers = layout
+    # 非风向记号先排除：`Temp 50 m [Deg C]` 含 "deg"/"°"，不能当风向列。
+    _non_wind = ("temp", "pres", "hum", "deg c", "°c", "rh")
     dir_index = None
     for index, header in enumerate(headers):
         low = header.lower()
+        if any(token in low for token in _non_wind):
+            continue
         if any(hint in low for hint in _DIR_CHANNEL_HINTS):
             dir_index = index
             break
@@ -242,10 +234,8 @@ def _tim_sector_directions(path: Any) -> Optional[list]:
         return None
 
     counts = [0] * _SECTOR_COUNT
-    for index, line in enumerate(lines):
-        if index < _HEADER_LINE:
-            continue
-        parts = line.split("\t")
+    for line in lines[header_index + 1:]:
+        parts = timc.split_tim_row(line, separator)
         if len(parts) <= dir_index:
             continue
         try:
@@ -1204,7 +1194,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
                 warnings.append("推力曲线：无独立文件，随功率曲线 .wtg 内置 "
                                 "ThrustCoEfficient（数据层直接使用；旧 GUI 分步流程仍需独立文件）")
             elif turbine_entries:
-                missing.append("推力曲线：项目无独立推力曲线文件（.wtg 内含推力曲线时无影响）")
+                missing.append(
+                    "推力曲线：项目无独立推力曲线文件，且 .wtg 里没识别到 ThrustCoEfficient"
+                    "（DataPoint 属性或子元素）；请确认功率曲线 .wtg 是否含推力系数")
     # 下游（mapping 的默认绘图风机类型 / synthesis 绘图默认）统一取 turbine 首行的机型名：
     # 多机型项目里「默认绘图类型」只能有一个，取行序第一个与链侧建型顺序一致。
     turbine_type = _text((rows["turbine"] or [{}])[0].get("name"))
