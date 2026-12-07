@@ -1267,15 +1267,19 @@ def _parse_work_dir(work_dir, project_params=None):
             rc["turbineType"] = meta["description"].split(" ")[0]
         if not str(rc.get("hubHeight", "")).strip() and meta.get("hubHeight"):
             rc["hubHeight"] = meta["hubHeight"]
-        # 同一份 .wtg 含 ThrustCoEfficient 时，数据层写者已能从它解析推力曲线。
-        # 注意：旧 GUI 流程（新建风机类型）的推力导入步骤仍由
-        # thrustCurveFilePath 驱动；这里只标记来源，不改那个槽位。
-        if _wtg_has_thrust(wtg_path):
-            rc["thrustCurveFromWtg"] = True
         # W19：同一项目文件夹里的**每一份** .wtg 都带自己的机型/版本/密度，
         # 多份同机型 = 同机型多性能曲线版本（excel_fill 按它生成多行）。
-        rc["turbineCurves"] = [
-            _wtg_curve_entry(path) for path in wtg_files]
+        turbine_curves = [_wtg_curve_entry(path) for path in wtg_files]
+        rc["turbineCurves"] = turbine_curves
+        # 任一 .wtg 含 ThrustCoEfficient 时，数据层写者就能从它解析推力曲线。
+        # 必须按**全部** .wtg 聚合，不能只看排第一的那份：项目里同时放旧功率
+        # 曲线（无 Ct）和新曲线（有 Ct）时，首份无 Ct 会把整个项目误报「缺推力」。
+        # 生成器 build_rows 也是 any(...has_thrust)；这里与它同口径，避免预览、
+        # missingTurbineFiles 与工作簿生成互相打架（2026-12-07 用户新项目）。
+        # 注意：旧 GUI 流程（新建风机类型）的推力导入步骤仍由
+        # thrustCurveFilePath 驱动；这里只标记来源，不改那个槽位。
+        if any(item.get("has_thrust") for item in turbine_curves):
+            rc["thrustCurveFromWtg"] = True
     if thrust_curve_files:
         rc["thrustCurveFilePath"] = thrust_curve_files[0]
         rc["thrustCurveCandidates"] = list(thrust_curve_files)

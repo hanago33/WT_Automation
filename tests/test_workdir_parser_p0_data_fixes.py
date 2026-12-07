@@ -630,6 +630,29 @@ class WtgThrustDetectionTests(unittest.TestCase):
         self.assertFalse(summary["thrust_curve_from_wtg"])
         self.assertEqual(summary["missing_turbine_files"], ["thrust"])
 
+    def test_any_wtg_with_thrust_clears_missing_across_multiple_files(self):
+        """多份 .wtg：首份无推力、后一份有推力时不得误报缺推力（2026-12-07）。
+
+        项目常同时保留旧功率曲线和新建的功率+推力曲线。首份是否含 Ct 不能代表
+        整个项目；预览/missingTurbineFiles 必须与生成器一样按全部 .wtg 聚合。
+        """
+        tmp, input_dir = _make_project()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        _write(os.path.join(input_dir, "功率曲线", "A_old_power.wtg"),
+               self._WTG_POWER_ONLY)
+        _write(os.path.join(input_dir, "功率曲线", "B_new_full.wtg"),
+               self._WTG_WITH_THRUST)
+        summary = P.summarize_project_work_dir(tmp)
+        # 首份（排序第一）确实无推力，说明用例真的覆盖了聚合口
+        self.assertEqual(os.path.basename(summary["turbine_curve"]),
+                         "A_old_power.wtg")
+        self.assertTrue(summary["thrust_curve_from_wtg"])
+        self.assertEqual(summary["missing_turbine_files"], [])
+        self.assertEqual(
+            [(os.path.basename(c["wtg"]), c["has_thrust"])
+             for c in summary["turbine_curves"]],
+            [("A_old_power.wtg", False), ("B_new_full.wtg", True)])
+
     def test_separate_thrust_file_kept_as_slot(self):
         tmp = self._project_with_wtg(self._WTG_WITH_THRUST)
         input_dir = os.path.join(tmp, "03-WT输入")
