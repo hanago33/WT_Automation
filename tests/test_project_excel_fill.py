@@ -1082,6 +1082,10 @@ class TestStandardSynthesisLayout(unittest.TestCase):
             self.assertEqual(row["clone-from"], "SYNTH-m1")
             self.assertEqual(row["wohler-exponent"], wohler)
         self.assertEqual(mapping["configuration"], "Mapping")
+        # Mapping 与 -m1 配置不同（含绘图元素），不能克隆 Nomapping 行：它也是
+        # seed 行，由写者从 PCM 直建。运行说明文案必须与此一致（不是「其余 3 张克隆」）。
+        self.assertTrue(mapping["seed"])
+        self.assertNotIn("clone-from", mapping)
         # 2026-11-30 用户口径：「计算绘图尾流响应」默认不勾选（Mapping 行写 0），
         # 用户在项目参数解析/详细设置里显式打开才写 1（见下方开关测试）。
         self.assertEqual(mapping["wake-mapping-computation"], 0)

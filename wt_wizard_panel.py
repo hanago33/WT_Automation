@@ -537,8 +537,8 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_notes_label = tk.Label(
         app.wizard_notes_collapsible,
         text="说明：新站点从零建综合默认按「标准：3×Nomapping + 1×Mapping」一次建 4 张综合"
-             "（-m1/-m4/-m10 + -Mapping，无需库里先有综合卡；底层由首张 -m1 走 seed+element.pcm"
-             " 起步，其余 3 张按顺序克隆；单张综合版式仅建 1 条）。"
+             "（-m1/-m4/-m10 + -Mapping，无需库里先有综合卡；-m1 与 -Mapping 配置不同，"
+             "各自走一次 seed+element.pcm 直建，-m4/-m10 克隆 -m1；单张综合版式仅建 1 条）。"
              "生成工作簿时会用项目地形 tif 采样地面高程并开启 element.pcm；采样不到的元素会在预检里列出。"
              "「运行前全面预检」会在写入前检查目标库同名记录与 vault 既有文件，发现同名时提示选择「跳过/覆盖」。"
              "勾选「发送 CFD/综合计算」后会自动派发集群并等待结果落库（已有结果的对象自动跳过，不重发）。"

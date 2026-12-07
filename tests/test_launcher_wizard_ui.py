@@ -3916,7 +3916,11 @@ class TestWizardP0Enhancements(unittest.TestCase):
         self.app._wizard_toggle_notes()
         self.assertEqual(self.app.wizard_notes_collapsible.winfo_manager(), "pack")
         self.assertIn("▾", self.app.wizard_notes_toggle.cget("text"))
-        self.assertIn("说明：新站点从零建综合", self.app.wizard_notes_label.cget("text"))
+        note = self.app.wizard_notes_label.cget("text")
+        self.assertIn("说明：新站点从零建综合", note)
+        # 现行版式：-m1 与 -Mapping 各走一次 seed，-m4/-m10 克隆 -m1。
+        self.assertIn("-m4/-m10 克隆 -m1", note)
+        self.assertNotIn("其余 3 张", note)
 
         # 再次点击收起
         self.app._wizard_toggle_notes()
