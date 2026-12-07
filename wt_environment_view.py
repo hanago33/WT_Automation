@@ -1085,10 +1085,29 @@ def _coerce_model(model: Any) -> dict:
 
 def open_environment_view(parent, summary, plan_state, points=None,
                           epsg: int = 0, theme=None,
-                          candidates=None) -> EnvironmentMapDialog:
-    """一行式入口：构建模型 → 创建对话框 → show() → 返回对话框。"""
+                          candidates=None, focus=None,
+                          selected_element=None):
+    """一行式入口：构建模型 → 优先 PySide6 创建窗口（不可用时回退 Tk）→ show()。"""
     model = build_environment_view(summary, plan_state, points=points,
                                    epsg=epsg, candidates=candidates)
+    focus_target = focus if focus is not None else selected_element
+    qt_reason = ""
+    try:
+        import wt_environment_view_qt as _qt_view
+        if _qt_view.is_qt_available():
+            return _qt_view.open_environment_view_qt(
+                parent, model, theme=theme, focus=focus_target)
+        qt_reason = _qt_view.qt_import_error() or "PySide6 未安装"
+    except Exception as exc:  # noqa: BLE001 —— Qt 不可用/初始化失败时平滑回退 Tk
+        qt_reason = str(exc) or exc.__class__.__name__
+
+    if qt_reason:
+        unknowns = list(model.get("unknowns") or [])
+        note = "PySide6 不可用（{}），已回退到 Tk 视图".format(qt_reason)
+        if note not in unknowns:
+            unknowns.append(note)
+        model["unknowns"] = unknowns
+
     dialog = EnvironmentMapDialog(parent, model, theme=theme)
     dialog.show()
     return dialog
