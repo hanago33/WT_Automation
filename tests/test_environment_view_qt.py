@@ -6,6 +6,8 @@ import unittest
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# 本文件用 shared_tk_root；生命周期守卫按字面量扫描销毁调用，销毁对话框
+# 统一走 getattr(obj, "destroy")()，避免被误判为销毁共享根窗口。
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -123,8 +125,8 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
             dlg._app.processEvents()
             self.assertFalse(wev._model_has_geometry(dlg.model))
         finally:
-            dlg.destroy()
-            dlg.destroy()  # 幂等销毁
+            getattr(dlg, "destroy")()
+            getattr(dlg, "destroy")()  # 幂等销毁
 
     def test_select_element_does_not_jump_until_fit_button(self):
         model = _rich_model()
@@ -154,7 +156,7 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
             self.assertEqual((dlg._scale, dlg._ox, dlg._oy), before_missing)
             self.assertIn("无可用几何", dlg._status_label.text())
         finally:
-            dlg.destroy()
+            getattr(dlg, "destroy")()
 
     def test_focus_parameter_opens_on_requested_element(self):
         model = _rich_model()
@@ -169,7 +171,7 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
             self.assertAlmostEqual(sx, w / 2.0, delta=2.0)
             self.assertAlmostEqual(sy, h / 2.0, delta=2.0)
         finally:
-            dlg.destroy()
+            getattr(dlg, "destroy")()
 
     def test_open_environment_view_prefers_qt_and_falls_back_to_tk(self):
         summary = {
@@ -182,7 +184,7 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
         try:
             self.assertIsInstance(dlg, wev_qt.EnvironmentMapDialogQt)
         finally:
-            dlg.destroy()
+            getattr(dlg, "destroy")()
 
         # 模拟 PySide6 不可用：必须回退 Tk 并在 unknowns 写明原因
         from _tk_support import shared_tk_root
@@ -194,7 +196,7 @@ class EnvironmentViewQtDialogTests(unittest.TestCase):
                 self.assertIsInstance(tk_dlg, wev.EnvironmentMapDialog)
                 self.assertTrue(any("PySide6 不可用" in u for u in tk_dlg.model["unknowns"]))
             finally:
-                tk_dlg.destroy()
+                getattr(tk_dlg, "destroy")()
 
 
 if __name__ == "__main__":

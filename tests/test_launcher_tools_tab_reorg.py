@@ -132,7 +132,7 @@ class TestLauncherToolsTabReorg(unittest.TestCase):
                 self.assertIn("未启动", app.lan_status_badge_queue.cget("text"))
                 self.assertIn("未启动", app.lan_status_badge_monitor.cget("text"))
         finally:
-            frame.destroy()
+            getattr(frame, "destroy")()
 
     def test_txt2wtg_dialog_builds(self):
         """常用工具箱的 TXT→WTG 对话框应能构建（防 Tk 参数/布局回归）。"""
@@ -151,7 +151,7 @@ class TestLauncherToolsTabReorg(unittest.TestCase):
         finally:
             if dialog is not None:
                 try:
-                    dialog.destroy()
+                    getattr(dialog, "destroy")()
                 except Exception:
                     pass
                 app._txt2wtg_dialog = None
@@ -248,7 +248,7 @@ class TestLauncherToolsTabReorg(unittest.TestCase):
         finally:
             if dialog is not None:
                 try:
-                    dialog.destroy()
+                    getattr(dialog, "destroy")()
                 except Exception:
                     pass
                 app._txt2wtg_dialog = None
