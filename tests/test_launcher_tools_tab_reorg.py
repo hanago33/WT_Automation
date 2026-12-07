@@ -39,6 +39,7 @@ class TestLauncherToolsTabReorg(unittest.TestCase):
         """Verify launcher has the new consolidated methods."""
         app_cls = WT_Launcher.LauncherApp
         self.assertTrue(callable(getattr(app_cls, "open_text_data_tools", None)))
+        self.assertTrue(callable(getattr(app_cls, "open_txt2wtg_tool", None)))
         self.assertTrue(callable(getattr(app_cls, "_build_lan_service_control_card", None)))
         self.assertTrue(callable(getattr(app_cls, "_refresh_lan_service_status", None)))
         self.assertTrue(callable(getattr(app_cls, "_invert_step_checks", None)))
@@ -130,6 +131,28 @@ class TestLauncherToolsTabReorg(unittest.TestCase):
                 self.assertIn("未启动", app.lan_status_badge_monitor.cget("text"))
         finally:
             frame.destroy()
+
+    def test_txt2wtg_dialog_builds(self):
+        """常用工具箱的 TXT→WTG 对话框应能构建（防 Tk 参数/布局回归）。"""
+        if self.root is None:
+            self.skipTest("No Tk display available")
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = self.root
+        app.theme = wt_theme.get_palette()
+        dialog = None
+        try:
+            app.open_txt2wtg_tool()
+            dialog = app._txt2wtg_dialog
+            self.assertIsNotNone(dialog)
+            dialog.update_idletasks()
+            self.assertTrue(dialog.winfo_exists())
+        finally:
+            if dialog is not None:
+                try:
+                    dialog.destroy()
+                except Exception:
+                    pass
+                app._txt2wtg_dialog = None
 
     def test_batch_mast_queue_entry_accessible(self):
         """Verify batch mast queue helper is accessible via method on LauncherApp."""

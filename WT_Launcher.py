@@ -21155,6 +21155,390 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
             messagebox.showerror("启动失败", f"启动文本处理工具失败：\n{exc}", parent=self.root)
             self._append_log(f"启动文本处理工具失败：{exc}", tag="error")
 
+    def open_txt2wtg_tool(self):
+        """专家模式 → 常用工具箱：功率曲线 TXT → `.wtg`。
+
+        解析/生成/自检逻辑在 ``wt_txt2wtg_tool``（界面无关、可单测）；这里只做
+        文件选择、参数表单、预览与结果反馈。生成后用 MUP 数据层同款解析器复核，
+        自检不过不覆盖原文件。
+        """
+        existing = getattr(self, "_txt2wtg_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            import wt_txt2wtg_tool as t2w
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("无法启动", "加载 TXT→WTG 工具失败：\n{}".format(exc),
+                                 parent=self.root)
+            return
+
+        theme = self.theme
+        dialog = tk.Toplevel(self.root)
+        self._txt2wtg_dialog = dialog
+        dialog.title("🔧 功率曲线 TXT → WTG 生成")
+        dialog.configure(bg=theme["bg"])
+        dialog.minsize(780, 600)
+        try:
+            wt_dpi.geometry(dialog, 1040, 840)
+        except Exception:  # noqa: BLE001
+            dialog.geometry("1040x840")
+
+        header = tk.Frame(dialog, bg=theme["bg"], padx=14, pady=4)
+        header.pack(fill=tk.X, padx=0, pady=(10, 0))
+        tk.Label(header, text="🔧 功率曲线 TXT → .wtg",
+                 bg=theme["bg"], fg=theme["text"],
+                 font=("Microsoft YaHei UI", 13, "bold")).pack(side=tk.LEFT)
+        tk.Label(dialog,
+                 text="三列文本：风速(m/s)  功率(kW)  推力系数(Ct)；表头/空行/注释自动跳过。"
+                      "生成后用 MUP 数据层同一解析器自检，自检不过不会覆盖原文件。",
+                 bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 9), anchor="w", justify="left",
+                 wraplength=wt_dpi.scale(980)).pack(fill=tk.X, padx=14, pady=(2, 4))
+        self._attach_dialog_window_controls(dialog, header, theme)
+        try:
+            _WHEEL_ROUTER.bind_root(dialog)
+        except Exception:  # noqa: BLE001
+            pass
+
+        # ── 固定底部操作栏（始终可见，不随内容滚走）──
+        footer = tk.Frame(dialog, bg=theme["bg"], padx=14, pady=8)
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        status_var = tk.StringVar(value="请选择功率曲线 TXT 文件。")
+        status_label = tk.Label(footer, textvariable=status_var, bg=theme["bg"],
+                                fg=theme["muted"], font=("Microsoft YaHei UI", 9),
+                                anchor="w", justify="left")
+        status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        open_dir_btn = tk.Button(
+            footer, text="📂 打开所在目录", state=tk.DISABLED,
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=10, pady=5, cursor="hand2",
+            activebackground=theme["secondary_active"],
+            font=("Microsoft YaHei UI", 9),
+            command=lambda: _open_output_dir())
+        open_dir_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        generate_btn = tk.Button(
+            footer, text="💾 生成 .wtg", bg=theme.get("success", "#059669"),
+            fg="#ffffff", relief=tk.FLAT, padx=14, pady=5, cursor="hand2",
+            activebackground=theme.get("success", "#059669"),
+            font=("Microsoft YaHei UI", 9, "bold"),
+            command=lambda: _generate(False))
+        generate_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            footer, text="🔍 解析并预览", bg=theme["primary"], fg="#ffffff",
+            relief=tk.FLAT, padx=14, pady=5, cursor="hand2",
+            activebackground=theme["primary_hover"],
+            font=("Microsoft YaHei UI", 9, "bold"),
+            command=lambda: _refresh_preview()).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            footer, text="关闭", bg=theme["secondary"], fg=theme["text"],
+            relief=tk.FLAT, padx=10, pady=5, cursor="hand2",
+            activebackground=theme["secondary_active"],
+            font=("Microsoft YaHei UI", 9),
+            command=dialog.destroy).pack(side=tk.RIGHT)
+
+        # ── 可滚动主体 ──
+        body_wrap = tk.Frame(dialog, bg=theme["bg"])
+        body_wrap.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 4))
+        canvas = tk.Canvas(body_wrap, bg=theme["bg"], highlightthickness=0)
+        vbar = wt_theme.create_modern_scrollbar(
+            body_wrap, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        inner = tk.Frame(canvas, bg=theme["bg"])
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", make_scrollregion_scheduler(canvas))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(window_id, width=max(1, e.width)))
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        try:
+            _WHEEL_ROUTER.register(canvas)
+        except Exception:  # noqa: BLE001
+            pass
+
+        # ── 文件路径 ──
+        files = tk.LabelFrame(
+            inner, text="  文件  ", padx=10, pady=8, bg=theme["card"],
+            fg=theme["primary"], bd=1, relief=tk.GROOVE,
+            font=("Microsoft YaHei UI", 9, "bold"))
+        files.pack(fill=tk.X, pady=(2, 6))
+        files.columnconfigure(1, weight=1)
+        input_var = tk.StringVar()
+        output_var = tk.StringVar()
+
+        def _path_row(row, label, variable, command, button_text):
+            tk.Label(files, text=label, bg=theme["card"], fg=theme["text"],
+                     font=("Microsoft YaHei UI", 9), anchor="w").grid(
+                row=row, column=0, sticky="w", pady=3)
+            entry = tk.Entry(files, textvariable=variable, bg=theme["bg"],
+                             fg=theme["text"], relief=tk.SOLID, bd=1,
+                             insertbackground=theme["text"],
+                             font=("Microsoft YaHei UI", 9))
+            entry.grid(row=row, column=1, sticky="ew", padx=(8, 8), pady=3)
+            tk.Button(files, text=button_text, command=command,
+                      bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                      padx=10, pady=3, cursor="hand2",
+                      activebackground=theme["secondary_active"],
+                      font=("Microsoft YaHei UI", 9)).grid(
+                row=row, column=2, sticky="e", pady=3)
+            return entry
+
+        input_entry = _path_row(0, "功率曲线 TXT", input_var,
+                                lambda: _browse_input(), "选择…")
+        output_entry = _path_row(1, "输出 .wtg", output_var,
+                                 lambda: _browse_output(), "另存为…")
+
+        # ── 参数 ──
+        params_frame = tk.LabelFrame(
+            inner, text="  机型与曲线参数  ", padx=10, pady=8,
+            bg=theme["card"], fg=theme["primary"], bd=1, relief=tk.GROOVE,
+            font=("Microsoft YaHei UI", 9, "bold"))
+        params_frame.pack(fill=tk.X, pady=(0, 6))
+        rotor_var = tk.StringVar()
+        rated_var = tk.StringVar()
+        cut_in_var = tk.StringVar(value="3.0")
+        cut_out_var = tk.StringVar(value="25.0")
+        density_var = tk.StringVar(value="1.225")
+        hub_var = tk.StringVar(value="120.0")
+        maker_var = tk.StringVar(value="User")
+        params = [
+            ("风轮直径", rotor_var, "m"),
+            ("额定功率", rated_var, "kW"),
+            ("切入风速", cut_in_var, "m/s"),
+            ("切出风速", cut_out_var, "m/s"),
+            ("空气密度", density_var, "kg/m³"),
+            ("轮毂高度", hub_var, "m"),
+            ("制造商", maker_var, ""),
+        ]
+        for idx, (label, variable, unit) in enumerate(params):
+            r = idx // 2
+            c = (idx % 2) * 3
+            tk.Label(params_frame, text=label, bg=theme["card"],
+                     fg=theme["text"], font=("Microsoft YaHei UI", 9),
+                     anchor="w").grid(row=r, column=c, sticky="w",
+                                      padx=(0, 6), pady=3)
+            entry = tk.Entry(params_frame, textvariable=variable,
+                             bg=theme["bg"], fg=theme["text"],
+                             relief=tk.SOLID, bd=1,
+                             insertbackground=theme["text"],
+                             font=("Microsoft YaHei UI", 9))
+            entry.grid(row=r, column=c + 1, sticky="ew", pady=3,
+                       padx=(0, 4))
+            tk.Label(params_frame, text=unit, bg=theme["card"],
+                     fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                     anchor="w").grid(row=r, column=c + 2, sticky="w",
+                                      padx=(0, 16), pady=3)
+        params_frame.columnconfigure(1, weight=1)
+        params_frame.columnconfigure(4, weight=1)
+        tk.Label(params_frame,
+                 text="额定功率填 kW（如 10000）；文件名里的 10MW/D230 会自动预填，可改。"
+                      "切入/切出写入 .wtg 的启停策略。",
+                 bg=theme["card"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
+                 wraplength=wt_dpi.scale(940)).grid(
+            row=(len(params) + 1) // 2, column=0, columnspan=6,
+            sticky="w", pady=(6, 0))
+
+        # ── 预览与校验 ──
+        preview_frame = tk.LabelFrame(
+            inner, text="  数据预览与校验  ", padx=10, pady=8,
+            bg=theme["card"], fg=theme["primary"], bd=1, relief=tk.GROOVE,
+            font=("Microsoft YaHei UI", 9, "bold"))
+        preview_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        summary_var = tk.StringVar(value="尚未解析。")
+        tk.Label(preview_frame, textvariable=summary_var, bg=theme["card"],
+                 fg=theme["text"], font=("Microsoft YaHei UI", 9),
+                 anchor="w", justify="left").pack(fill=tk.X)
+
+        tree_wrap = tk.Frame(preview_frame, bg=theme["card"])
+        tree_wrap.pack(fill=tk.BOTH, expand=True, pady=(4, 4))
+        tree = ttk.Treeview(tree_wrap, columns=("idx", "ws", "power", "ct"),
+                            show="headings", height=8)
+        for col, title, width, anchor in (
+                ("idx", "#", 50, "center"),
+                ("ws", "风速 (m/s)", 140, "center"),
+                ("power", "功率 (kW)", 160, "center"),
+                ("ct", "推力系数 Ct", 140, "center")):
+            tree.heading(col, text=title)
+            tree.column(col, width=width, minwidth=60, anchor=anchor)
+        tree_vbar = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL,
+                                  command=tree.yview)
+        tree.configure(yscrollcommand=tree_vbar.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tree_vbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        notes = tk.Text(preview_frame, height=4, wrap="word", bg=theme["bg"],
+                        fg=theme["muted"], relief=tk.SOLID, bd=1,
+                        font=("Microsoft YaHei UI", 9), state=tk.DISABLED)
+        notes.pack(fill=tk.X, pady=(2, 0))
+
+        state = {"points": [], "encoding": "", "auto_output": ""}
+
+        def _set_status(text, tone="muted"):
+            colors = {"muted": theme["muted"],
+                      "ok": theme.get("success", "#059669"),
+                      "warn": theme.get("warning", "#d97706"),
+                      "error": theme.get("danger", "#dc2626")}
+            status_label.config(fg=colors.get(tone, theme["muted"]))
+            status_var.set(text)
+
+        def _set_notes(lines, tone="muted"):
+            notes.config(state="normal")
+            notes.delete("1.0", tk.END)
+            if lines:
+                notes.insert("1.0", "\n".join(lines))
+            notes.config(state="disabled")
+            colors = {"muted": theme["muted"],
+                      "warn": theme.get("warning", "#d97706"),
+                      "error": theme.get("danger", "#dc2626")}
+            notes.config(fg=colors.get(tone, theme["muted"]))
+
+        def _fill_points(points):
+            tree.delete(*tree.get_children())
+            for idx, (ws, power, ct) in enumerate(points, 1):
+                tree.insert("", tk.END, values=(
+                    idx, "{:.2f}".format(ws), "{:.1f}".format(power),
+                    "{:.3f}".format(ct)))
+            if tree.get_children():
+                tree.yview_moveto(0)
+
+        def _apply_filename_guess(path):
+            guess = t2w.guess_params_from_name(path)
+            if "rotor_diameter" in guess and not rotor_var.get().strip():
+                rotor_var.set("{:g}".format(guess["rotor_diameter"]))
+            if "rated_power" in guess and not rated_var.get().strip():
+                rated_var.set("{:g}".format(guess["rated_power"]))
+
+        def _browse_input():
+            path = filedialog.askopenfilename(
+                parent=dialog, title="选择功率曲线 TXT",
+                filetypes=[("文本曲线", "*.txt *.csv"), ("所有文件", "*.*")])
+            if not path:
+                return
+            input_var.set(path)
+            _apply_filename_guess(path)
+            default_out = t2w.default_output_path(path)
+            current = output_var.get().strip()
+            if not current or current == state["auto_output"]:
+                output_var.set(default_out)
+                state["auto_output"] = default_out
+            _refresh_preview()
+
+        def _browse_output():
+            initial = os.path.basename(output_var.get().strip()) or \
+                os.path.basename(t2w.default_output_path(input_var.get()))
+            path = filedialog.asksaveasfilename(
+                parent=dialog, title="选择输出 .wtg", defaultextension=".wtg",
+                initialfile=initial,
+                filetypes=[("WTG 风机曲线", "*.wtg"), ("所有文件", "*.*")])
+            if path:
+                output_var.set(path)
+                state["auto_output"] = ""
+
+        def _refresh_preview():
+            path = input_var.get().strip().strip('"')
+            if not path:
+                _set_status("请先选择功率曲线 TXT 文件。", "warn")
+                _set_notes([])
+                return False
+            result = t2w.load_curve(path)
+            if not result.get("ok"):
+                state["points"] = []
+                tree.delete(*tree.get_children())
+                summary_var.set("未解析出数据点。")
+                _set_status("⚠ {}".format(result.get("error") or "解析失败"), "error")
+                _set_notes([result.get("error") or "解析失败"], "error")
+                return False
+            points = result.get("points") or []
+            state["points"] = points
+            state["encoding"] = result.get("encoding", "")
+            _fill_points(points)
+            summary_var.set("共 {} 个数据点；编码 {}。表格内可滚动查看。".format(
+                len(points), result.get("encoding") or "自动识别"))
+            _set_status("✓ 解析成功：{} 个数据点。输入参数后点「生成 .wtg」。".format(
+                len(points)), "ok")
+            # 用当前参数做一次只读校验提示（参数不全时只提示数据层面）
+            warnings = []
+            try:
+                if not t2w.validate_params(
+                        rotor_var.get(), rated_var.get(), cut_in_var.get(),
+                        cut_out_var.get(), density_var.get(), hub_var.get()):
+                    core = t2w._core()
+                    warnings = core.validate_data(
+                        points, float(rated_var.get()), float(cut_in_var.get()),
+                        float(cut_out_var.get()))
+            except (TypeError, ValueError):
+                pass
+            _set_notes(["[提示] " + w for w in warnings] if warnings else
+                       ["数据层无告警；仍请核对曲线是否单调、Ct 是否合理。"],
+                       "warn" if warnings else "muted")
+            return True
+
+        def _generate(overwrite):
+            result = t2w.generate_file(
+                input_var.get(), output_var.get(), rotor_var.get(),
+                rated_var.get(), cut_in_var.get(), cut_out_var.get(),
+                density_var.get(), hub_var.get(), maker_var.get(),
+                overwrite=overwrite)
+            if not result.get("ok"):
+                if result.get("reason") == "exists":
+                    if messagebox.askyesno(
+                            "输出文件已存在",
+                            "{}\n\n覆盖前会先备份原文件。是否继续？".format(
+                                result.get("path")), parent=dialog):
+                        return _generate(True)
+                    _set_status("已取消：未覆盖已有文件。", "warn")
+                    return False
+                _set_status("⚠ 生成失败：{}".format(result.get("error")),
+                            "error")
+                _set_notes([result.get("error") or "生成失败"], "error")
+                return False
+            output_var.set(result.get("path") or output_var.get())
+            state["auto_output"] = ""
+            open_dir_btn.config(state=tk.NORMAL)
+            summary_var.set("已生成 {} 个数据点 → {}".format(
+                result.get("points"), result.get("path")))
+            _set_status("✓ 已生成并通过 MUP 解析自检：{}".format(
+                result.get("path")), "ok")
+            lines = ["✓ 写后自检：MUP 数据层解析器可读取，点数一致。"]
+            if result.get("backup"):
+                lines.append("原文件已备份：{}".format(result.get("backup")))
+            lines.extend("[警告] " + w for w in (result.get("warnings") or []))
+            if not result.get("warnings"):
+                lines.append("数据校验无告警。")
+            _set_notes(lines, "warn" if result.get("warnings") else "muted")
+            return True
+
+        def _open_output_dir():
+            path = output_var.get().strip().strip('"')
+            folder = os.path.dirname(os.path.abspath(path)) if path else ""
+            if not folder or not os.path.isdir(folder):
+                _set_status("输出目录还不存在：先生成一次 .wtg。", "warn")
+                return
+            try:
+                os.startfile(folder)
+            except Exception as exc:  # noqa: BLE001
+                _set_status("打开目录失败：{}".format(exc), "error")
+
+        def _on_close():
+            self._txt2wtg_dialog = None
+            try:
+                dialog.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+
+        dialog.protocol("WM_DELETE_WINDOW", _on_close)
+        dialog.bind("<Escape>", lambda _e: _on_close())
+        # 路径框回车直接解析（输出框回车则聚焦到生成）
+        input_entry.bind("<Return>", lambda _e: _refresh_preview())
+        output_entry.bind("<Return>", lambda _e: _refresh_preview())
+
     def _build_left_panel(self, parent):
         outer = tk.Frame(parent, bg=self.theme["card"])
         outer.pack(fill=tk.BOTH, expand=True)
@@ -21721,6 +22105,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 ("打开流程链路编辑", self.open_flow_editor, True),
                 ("发送 CFD/综合计算（数据层宿主）", self.open_mup_send_console, True),
                 ("📑 文本与数据处理工作台", self.open_text_data_tools, True),
+                ("🔧 功率曲线 TXT → WTG 生成", self.open_txt2wtg_tool, True),
                 ("相对区域取点", self.open_relative_region_helper),
                 ("📐 测风塔按需排队向导 (高级)", self.open_batch_mast_queue),
                 ("转换 Recorder 脚本", self.convert_recorder_script),
