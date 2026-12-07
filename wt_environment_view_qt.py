@@ -544,7 +544,10 @@ class EnvironmentMapDialogQt(QDialog):
         bottom_layout.addWidget(self._unknown_text, 1)
         root_layout.addWidget(bottom_widget)
 
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.destroy)
+        # 两步式连接：PySide6 6.4 之前不接受构造参数里直接给 activated=，
+        # 内网 Qt 版本未知；两步写法在所有 6.x 上都可用。
+        _esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        _esc_shortcut.activated.connect(self.destroy)
 
     # ── 公开 API（与 Tk 版保持一致） ───────────────────────────────────
     def show(self):
