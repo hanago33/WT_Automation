@@ -135,7 +135,10 @@ class FlowNodeDetailDialogQt(QDialog):
         body_layout.addLayout(btn_row)
 
         root.addWidget(body, 1)
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.reject)
+        # 两步式连接：旧版 PySide6 不支持构造参数 activated=，
+        # 两步写法在所有 6.x 上都可用。
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.activated.connect(self.reject)
 
 
 class _FlowGraphCanvasWidget(QWidget):
@@ -448,7 +451,10 @@ class FlowGraphWindowQt(QDialog):
         scroll.setWidget(self._canvas)
         root.addWidget(scroll, 1)
 
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.destroy)
+        # 两步式连接：旧版 PySide6 不支持构造参数 activated=，
+        # 两步写法在所有 6.x 上都可用。
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.activated.connect(self.destroy)
         self.reload()
 
     def reload(self) -> None:

@@ -101,7 +101,10 @@ class TextReportDialogQt(QDialog):
         btn_row.addWidget(btn_close)
         root.addLayout(btn_row)
 
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.reject)
+        # 两步式连接：旧版 PySide6 不支持构造参数 activated=，
+        # 两步写法在所有 6.x 上都可用。
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.activated.connect(self.reject)
 
     def _copy_all(self) -> None:
         cb = QApplication.clipboard()
@@ -204,7 +207,10 @@ class DangerConfirmDialogQt(QDialog):
         root.addWidget(body)
 
         self._btn_cancel.setFocus()
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._do_cancel)
+        # 两步式连接：旧版 PySide6 不支持构造参数 activated=，
+        # 两步写法在所有 6.x 上都可用。
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.activated.connect(self._do_cancel)
 
     def _on_text_changed(self, text: str) -> None:
         matched = bool(text.strip()) and text.strip().lower() == self.db_name.lower()
@@ -361,7 +367,10 @@ class ExcelChainAskDialogQt(QDialog):
 
         self._sync_mode()
         self._work_edit.setFocus()
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.reject)
+        # 两步式连接：旧版 PySide6 不支持构造参数 activated=，
+        # 两步写法在所有 6.x 上都可用。
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.activated.connect(self.reject)
 
     def _mode(self) -> str:
         return "build" if self._radio_build.isChecked() else "run"
@@ -496,7 +505,10 @@ class StepRangeSelectorDialogQt(QDialog):
         btn_row.addWidget(btn_ok)
         root.addLayout(btn_row)
 
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.reject)
+        # 两步式连接：旧版 PySide6 不支持构造参数 activated=，
+        # 两步写法在所有 6.x 上都可用。
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.activated.connect(self.reject)
 
     def _on_confirm(self) -> None:
         s_idx = self._start_combo.currentIndex()

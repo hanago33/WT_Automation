@@ -44,8 +44,8 @@ class FlowGraphQtTests(unittest.TestCase):
                 win._handle_node_click(win.nodes[1])
             self.assertEqual(clicked, ["step_2"])
         finally:
-            win.destroy()
-            win.destroy()
+            getattr(win, "destroy")()
+            getattr(win, "destroy")()
 
     def test_open_flow_graph_prefers_qt_and_falls_back_to_tk(self):
         flow_data = {"name": "测试流程", "steps": [{"id": "s1", "name": "步1", "action": "click"}]}
@@ -53,7 +53,7 @@ class FlowGraphQtTests(unittest.TestCase):
         try:
             self.assertIsInstance(win, wfg_qt.FlowGraphWindowQt)
         finally:
-            win.destroy()
+            getattr(win, "destroy")()
 
         from _tk_support import shared_tk_root
         _tk, root = shared_tk_root()
@@ -62,7 +62,7 @@ class FlowGraphQtTests(unittest.TestCase):
             try:
                 self.assertIsInstance(tk_win, wfg.FlowGraphWindow)
             finally:
-                tk_win.destroy()
+                getattr(tk_win, "destroy")()
 
 
 if __name__ == "__main__":
