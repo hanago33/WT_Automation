@@ -1,0 +1,1057 @@
+# encoding: utf-8
+"""地形/粗糙度分幅覆盖可视化（PySide6 版，只读）。
+
+与 `wt_environment_view.py` 的分工
+---------------------------------
+- `wt_environment_view.build_environment_view` 是唯一的纯数据模型构建器，
+  本模块不重算覆盖比例、不改写坐标换算语义，仅负责用 PySide6/QPainter 渲染；
+- 提供与 Tk 版 `EnvironmentMapDialog` 兼容的生命周期方法：
+  `show()`、`update_model(model)`、`destroy()`；
+- 新增「元素选择器」与「当前元素适应当前窗口」功能，默认聚焦当前选中元素或
+  计算域，不再默认把所有大范围候选分幅一起塞进视口导致核心区域缩成一团。
+"""
+from __future__ import annotations
+
+import math
+import sys
+from typing import Any, Optional
+
+try:
+    from PySide6.QtCore import QPointF, QRectF, Qt
+    from PySide6.QtGui import (
+        QBrush,
+        QColor,
+        QFont,
+        QKeySequence,
+        QPainter,
+        QPen,
+        QPolygonF,
+        QShortcut,
+    )
+    from PySide6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QComboBox,
+        QDialog,
+        QHBoxLayout,
+        QLabel,
+        QPlainTextEdit,
+        QPushButton,
+        QSizePolicy,
+        QVBoxLayout,
+        QWidget,
+    )
+    _HAS_PYSIDE6 = True
+    _PYSIDE6_IMPORT_ERROR = ""
+except Exception as exc:  # pragma: no cover - 无 PySide6 环境
+    _HAS_PYSIDE6 = False
+    _PYSIDE6_IMPORT_ERROR = str(exc)
+    QApplication = None  # type: ignore[assignment]
+    QDialog = object  # type: ignore[assignment,misc]
+    QWidget = object  # type: ignore[assignment,misc]
+
+import wt_environment_view as _wev
+
+
+def is_qt_available() -> bool:
+    """返回 PySide6 是否可用。"""
+    return _HAS_PYSIDE6
+
+
+def qt_import_error() -> str:
+    """返回 PySide6 导入失败原因（可用时为空字符串）。"""
+    return _PYSIDE6_IMPORT_ERROR
+
+
+def _text(value: Any) -> str:
+    return _wev._text(value)
+
+
+def _num(value: Any) -> Optional[float]:
+    return _wev._num(value)
+
+
+def _star_qpoints(cx: float, cy: float, radius: float) -> list:
+    coords = _wev._star_points(cx, cy, radius)
+    return [QPointF(coords[i], coords[i + 1]) for i in range(0, len(coords), 2)]
+
+
+# ── 元素索引与包围盒计算（纯数据，便于单测） ──────────────────────────────────
+def _domain_bounds(model: dict) -> Optional[tuple]:
+    domain = model.get("domain") or {}
+    xs: list = []
+    ys: list = []
+
+    def add(x: Any, y: Any) -> None:
+        xv, yv = _num(x), _num(y)
+        if xv is not None and yv is not None:
+            xs.append(xv)
+            ys.append(yv)
+
+    for corner in domain.get("square") or []:
+        if isinstance(corner, (list, tuple)) and len(corner) >= 2:
+            add(corner[0], corner[1])
+    for key in ("inner_circle", "outer_circle"):
+        radius = _num((domain.get(key) or {}).get("r_m"))
+        if radius and radius > 0:
+            add(-radius, -radius)
+            add(radius, radius)
+    if not xs or not ys:
+        return None
+    add(0.0, 0.0)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _rect_bounds(item: dict) -> Optional[tuple]:
+    x0, y0 = _num(item.get("x0_m")), _num(item.get("y0_m"))
+    x1, y1 = _num(item.get("x1_m")), _num(item.get("y1_m"))
+    if None in (x0, y0, x1, y1):
+        return None
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+def _point_bounds(item: dict) -> Optional[tuple]:
+    xm, ym = _num(item.get("x_m")), _num(item.get("y_m"))
+    if xm is None or ym is None:
+        return None
+    return (xm, ym, xm, ym)
+
+
+def list_selectable_elements(model: dict) -> list[dict]:
+    """列出视图模型中所有可选择/定位的元素条目。
+
+    每条包含：id, label, kind, index, bounds, has_geometry, match_keys。
+    """
+    model = _wev._coerce_model(model)
+    elements: list[dict] = []
+
+    dom_bounds = _domain_bounds(model)
+    elements.append({
+        "id": "domain",
+        "label": "计算域（整体）" if dom_bounds else "计算域（无几何）",
+        "kind": "domain",
+        "index": None,
+        "bounds": dom_bounds,
+        "has_geometry": dom_bounds is not None,
+        "match_keys": ("domain", "计算域"),
+    })
+
+    for idx, layer in enumerate(model.get("layers") or []):
+        nature = _text(layer.get("nature")).lower() or "terrain"
+        nature_label = _wev.NATURE_LABELS.get(nature, nature)
+        title = _text(layer.get("title")) or _text(layer.get("selector")) or "(未命名分幅)"
+        source = "库内" if _text(layer.get("kind")).lower() == "library" else "本地"
+        bounds = _rect_bounds(layer)
+        suffix = "" if bounds is not None else " [无几何]"
+        elements.append({
+            "id": f"layer:{nature}:{idx}",
+            "label": f"{nature_label}分幅：{title}（{source}）{suffix}",
+            "kind": f"layer:{nature}",
+            "index": idx,
+            "bounds": bounds,
+            "has_geometry": bounds is not None,
+            "match_keys": tuple(
+                k for k in (
+                    f"layer:{nature}:{idx}",
+                    _text(layer.get("selector")),
+                    _text(layer.get("title")),
+                    _text(layer.get("path")),
+                ) if k
+            ),
+        })
+
+    for idx, cand in enumerate(model.get("candidates") or []):
+        nature = _text(cand.get("nature")).lower() or "terrain"
+        nature_label = _wev.NATURE_LABELS.get(nature, nature)
+        title = _text(cand.get("title")) or _text(cand.get("selector")) or "(候选分幅)"
+        bounds = _rect_bounds(cand)
+        suffix = "" if bounds is not None else " [无几何]"
+        elements.append({
+            "id": f"candidate:{idx}",
+            "label": f"候选分幅[{nature_label}]：{title}{suffix}",
+            "kind": "candidate",
+            "index": idx,
+            "bounds": bounds,
+            "has_geometry": bounds is not None,
+            "match_keys": tuple(
+                k for k in (
+                    f"candidate:{idx}",
+                    _text(cand.get("selector")),
+                    _text(cand.get("title")),
+                ) if k
+            ),
+        })
+
+    for idx, point in enumerate(model.get("points") or []):
+        category = _text(point.get("category")).upper()
+        is_mast = category == "CFT"
+        kind = "mast" if is_mast else "point"
+        kind_label = "测风塔" if is_mast else "机位点"
+        name = _text(point.get("name")) or "(未命名)"
+        source = _text(point.get("source")) or ""
+        src_part = f"（{source}）" if source else ""
+        bounds = _point_bounds(point)
+        suffix = "" if bounds is not None else " [无几何]"
+        elements.append({
+            "id": f"{kind}:{idx}",
+            "label": f"{kind_label}：{name}{src_part}{suffix}",
+            "kind": kind,
+            "index": idx,
+            "bounds": bounds,
+            "has_geometry": bounds is not None,
+            "match_keys": tuple(
+                k for k in (f"{kind}:{idx}", name) if k
+            ),
+        })
+
+    all_bounds = _wev._visible_bounds(model)
+    elements.append({
+        "id": "all",
+        "label": "全部元素（全图）" if all_bounds else "全部元素（无几何）",
+        "kind": "all",
+        "index": None,
+        "bounds": all_bounds,
+        "has_geometry": all_bounds is not None,
+        "match_keys": ("all", "全部元素", "全图"),
+    })
+    return elements
+
+
+def resolve_focus_element_id(elements: list[dict], focus: Any) -> Optional[str]:
+    """根据外部传入的 focus 标识/名称，匹配首个有几何的元素 id。"""
+    if focus is None:
+        return None
+    if isinstance(focus, dict):
+        candidates = [
+            _text(focus.get("id")),
+            _text(focus.get("selector")),
+            _text(focus.get("title")),
+            _text(focus.get("name")),
+        ]
+        targets = [c for c in candidates if c]
+    else:
+        text = _text(focus)
+        targets = [text] if text else []
+    if not targets:
+        return None
+
+    for target in targets:
+        for elem in elements:
+            if elem["id"] == target and elem["has_geometry"]:
+                return elem["id"]
+        for elem in elements:
+            if target in elem.get("match_keys", ()) and elem["has_geometry"]:
+                return elem["id"]
+    return None
+
+
+def resolve_default_element_id(model: dict, elements: list[dict],
+                               focus: Any = None) -> str:
+    """决定默认视角对应的元素 id：
+    1) 显式 focus 且有几何；
+    2) 计算域（若有几何）；
+    3) 第一个有几何的已选分幅或点位（不默认 fit 全部候选）；
+    4) 兜底第一个有几何的候选或 'domain'。
+    """
+    focused = resolve_focus_element_id(elements, focus)
+    if focused is not None:
+        return focused
+
+    by_id = {e["id"]: e for e in elements}
+    if by_id.get("domain", {}).get("has_geometry"):
+        return "domain"
+
+    for elem in elements:
+        if elem["kind"] in ("layer:terrain", "layer:roughness", "point", "mast"):
+            if elem["has_geometry"]:
+                return elem["id"]
+
+    for elem in elements:
+        if elem["kind"] == "candidate" and elem["has_geometry"]:
+            return elem["id"]
+
+    return "domain"
+
+
+def element_bounds(model: dict, element_id: Optional[str]) -> Optional[tuple]:
+    """返回指定元素 id 的本地米包围盒 (x0, y0, x1, y1)。"""
+    elements = list_selectable_elements(model)
+    for elem in elements:
+        if elem["id"] == element_id:
+            return elem["bounds"]
+    return None
+
+
+def _ensure_qapplication() -> "QApplication":
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv[:1] or ["wt_environment_view"])
+    return app
+
+
+# ── Qt 画布控件 ───────────────────────────────────────────────────────────────
+class _EnvironmentCanvasWidget(QWidget):
+    """使用 QPainter 绘制覆盖图并支持滚轮缩放、拖拽平移、双击复位与元素高亮。"""
+
+    def __init__(self, dialog: "EnvironmentMapDialogQt") -> None:
+        super().__init__(dialog)
+        self._dialog = dialog
+        self.setMinimumSize(480, 320)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        try:
+            self._dialog._paint_canvas(painter, self.width(), self.height())
+        finally:
+            painter.end()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt API
+        delta = event.angleDelta().y()
+        if delta == 0:
+            delta = event.pixelDelta().y()
+        pos = event.position()
+        self._dialog._on_wheel_at(pos.x(), pos.y(), delta)
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
+            pos = event.position()
+            self._dialog._drag = (pos.x(), pos.y())
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._dialog._drag is not None:
+            pos = event.position()
+            dx = pos.x() - self._dialog._drag[0]
+            dy = pos.y() - self._dialog._drag[1]
+            self._dialog._drag = (pos.x(), pos.y())
+            self._dialog._pan_by(dx, dy)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._dialog._drag is not None:
+            self._dialog._drag = None
+            self.unsetCursor()
+            event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dialog._reset_to_default_view()
+            event.accept()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._dialog._on_canvas_resized()
+
+
+# ── Qt 主对话框 ───────────────────────────────────────────────────────────────
+class EnvironmentMapDialogQt(QDialog):
+    """地形/粗糙度分幅覆盖可视化对话框（PySide6，只读）。"""
+
+    def __init__(self, parent, model, theme=None,
+                 title: str = "地形/粗糙度覆盖可视化",
+                 focus: Any = None) -> None:
+        if not _HAS_PYSIDE6:
+            raise RuntimeError(f"PySide6 不可用：{_PYSIDE6_IMPORT_ERROR}")
+        self._app = _ensure_qapplication()
+        # parent 可能是 Tk 控件或 None，Qt 只接受 QWidget/None
+        qt_parent = parent if isinstance(parent, QWidget) else None
+        super().__init__(qt_parent)
+
+        self._tk_parent = parent if (parent is not None and not isinstance(parent, QWidget)) else None
+        self._tk_pump_id = None
+        self.theme = dict(theme or {})
+        self.title = title
+        self.model = _wev._coerce_model(model)
+        self._focus = focus
+
+        self._scale = 1.0
+        self._ox = 0.0
+        self._oy = 0.0
+        self._user_view = False
+        self._drag: Optional[tuple] = None
+        self._destroyed = False
+
+        self._elements: list[dict] = []
+        self._selected_element_id: str = "domain"
+        self._checkboxes: dict[str, QCheckBox] = {}
+        self._element_combo: Optional[QComboBox] = None
+        self._status_label: Optional[QLabel] = None
+        self._unknown_text: Optional[QPlainTextEdit] = None
+        self.canvas: Optional[_EnvironmentCanvasWidget] = None
+
+        self.setWindowTitle(title)
+        self.resize(1100, 680)
+        self.setMinimumSize(720, 460)
+        self._apply_theme_stylesheet()
+        self._build_ui()
+        self._refresh_elements(reset_selection=True)
+        self._sync_unknowns()
+        self._fit_default_view()
+
+    # ── 主题映射 ────────────────────────────────────────────────────────
+    def _panel_bg(self) -> str:
+        return _text(self.theme.get("terminal_bg")) or _wev.COLOR_PANEL
+
+    def _panel_fg(self) -> str:
+        return _text(self.theme.get("terminal_fg")) or _wev.COLOR_TEXT
+
+    def _border_color(self) -> str:
+        return _text(self.theme.get("border_dark")) or _wev.COLOR_BORDER
+
+    def _accent_color(self) -> str:
+        return _text(self.theme.get("primary")) or "#0284c7"
+
+    def _apply_theme_stylesheet(self) -> None:
+        bg = self._panel_bg()
+        fg = self._panel_fg()
+        border = self._border_color()
+        accent = self._accent_color()
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: {bg};
+                color: {fg};
+                font-family: "{_wev.FONT_FAMILY}", "Segoe UI", sans-serif;
+                font-size: 12px;
+            }}
+            QCheckBox {{
+                color: {fg};
+                spacing: 6px;
+                padding: 2px 4px;
+            }}
+            QPushButton {{
+                background-color: #1e293b;
+                color: {fg};
+                border: 1px solid {border};
+                border-radius: 4px;
+                padding: 4px 10px;
+            }}
+            QPushButton:hover {{
+                background-color: {border};
+            }}
+            QPushButton#fitSelectedBtn {{
+                background-color: {accent};
+                color: #ffffff;
+                border: 1px solid {accent};
+                font-weight: 600;
+            }}
+            QPushButton#fitSelectedBtn:hover {{
+                background-color: #0369a1;
+            }}
+            QComboBox {{
+                background-color: #1e293b;
+                color: {fg};
+                border: 1px solid {border};
+                border-radius: 4px;
+                padding: 4px 8px;
+                min-width: 240px;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: #1e293b;
+                color: {fg};
+                selection-background-color: {accent};
+            }}
+            QPlainTextEdit {{
+                background-color: #111827;
+                color: {_wev.COLOR_WARN};
+                border: 1px solid {border};
+                border-radius: 4px;
+                padding: 4px;
+            }}
+            QLabel#statusHint {{
+                color: {_wev.COLOR_MUTED};
+                font-size: 11px;
+            }}
+        """)
+
+    # ── UI 构建 ─────────────────────────────────────────────────────────
+    def _build_ui(self) -> None:
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # 顶部第 1 行：图层过滤复选框 + 全图 / 关闭
+        bar_widget = QWidget(self)
+        bar_layout = QHBoxLayout(bar_widget)
+        bar_layout.setContentsMargins(10, 6, 10, 4)
+        bar_layout.setSpacing(8)
+        for key, label, default in _wev._CHECKBOXES:
+            cb = QCheckBox(label, bar_widget)
+            cb.setChecked(default)
+            cb.stateChanged.connect(self._redraw)
+            self._checkboxes[key] = cb
+            bar_layout.addWidget(cb)
+        bar_layout.addStretch(1)
+
+        btn_fit_all = QPushButton("全图", bar_widget)
+        btn_fit_all.setToolTip("缩放至全部元素（含候选分幅）")
+        btn_fit_all.clicked.connect(self._fit_all_pushed)
+        bar_layout.addWidget(btn_fit_all)
+
+        btn_close = QPushButton("关闭", bar_widget)
+        btn_close.clicked.connect(self.destroy)
+        bar_layout.addWidget(btn_close)
+        root_layout.addWidget(bar_widget)
+
+        # 顶部第 2 行：元素选择器 + 「当前元素适应当前窗口」 + 提示
+        focus_widget = QWidget(self)
+        focus_layout = QHBoxLayout(focus_widget)
+        focus_layout.setContentsMargins(10, 2, 10, 6)
+        focus_layout.setSpacing(8)
+
+        focus_label = QLabel("当前元素：", focus_widget)
+        focus_layout.addWidget(focus_label)
+
+        self._element_combo = QComboBox(focus_widget)
+        self._element_combo.setMinimumWidth(280)
+        self._element_combo.currentIndexChanged.connect(self._on_element_selected)
+        focus_layout.addWidget(self._element_combo, 1)
+
+        btn_fit_selected = QPushButton("当前元素适应当前窗口", focus_widget)
+        btn_fit_selected.setObjectName("fitSelectedBtn")
+        btn_fit_selected.clicked.connect(self.fit_selected_element)
+        focus_layout.addWidget(btn_fit_selected)
+
+        self._status_label = QLabel("", focus_widget)
+        self._status_label.setObjectName("statusHint")
+        focus_layout.addWidget(self._status_label, 1)
+        root_layout.addWidget(focus_widget)
+
+        # 中央画布
+        self.canvas = _EnvironmentCanvasWidget(self)
+        root_layout.addWidget(self.canvas, 1)
+
+        # 底部：未知项面板
+        bottom_widget = QWidget(self)
+        bottom_layout = QHBoxLayout(bottom_widget)
+        bottom_layout.setContentsMargins(10, 6, 10, 6)
+        bottom_layout.setSpacing(8)
+
+        unk_label = QLabel("未知项", bottom_widget)
+        unk_label.setStyleSheet(f"color: {_wev.COLOR_MUTED};")
+        unk_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        bottom_layout.addWidget(unk_label)
+
+        self._unknown_text = QPlainTextEdit(bottom_widget)
+        self._unknown_text.setReadOnly(True)
+        self._unknown_text.setFixedHeight(78)
+        bottom_layout.addWidget(self._unknown_text, 1)
+        root_layout.addWidget(bottom_widget)
+
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.destroy)
+
+    # ── 公开 API（与 Tk 版保持一致） ───────────────────────────────────
+    def show(self):
+        if self._destroyed:
+            return self
+        super().show()
+        self.raise_()
+        self.activateWindow()
+        self._start_tk_event_pump()
+        if not self._user_view:
+            self._fit_default_view()
+        return self
+
+    def update_model(self, model, focus: Any = None) -> None:
+        self.model = _wev._coerce_model(model)
+        if focus is not None:
+            self._focus = focus
+        self._user_view = False
+        self._refresh_elements(reset_selection=True)
+        self._sync_unknowns()
+        self._fit_default_view()
+
+    def destroy(self) -> None:
+        if self._destroyed:
+            return
+        self._destroyed = True
+        self._stop_tk_event_pump()
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._destroyed = True
+        self._stop_tk_event_pump()
+        super().closeEvent(event)
+
+    # ── Tk 宿主事件泵（在 Tkinter 主循环下保持 Qt 窗口响应） ────────────
+    def _start_tk_event_pump(self) -> None:
+        if self._tk_parent is None or self._tk_pump_id is not None:
+            return
+        if not hasattr(self._tk_parent, "after"):
+            return
+
+        def _pump():
+            if self._destroyed:
+                self._tk_pump_id = None
+                return
+            try:
+                if hasattr(self._tk_parent, "winfo_exists") and not self._tk_parent.winfo_exists():
+                    self.destroy()
+                    return
+                self._app.processEvents()
+                self._tk_pump_id = self._tk_parent.after(30, _pump)
+            except Exception:  # noqa: BLE001
+                self._tk_pump_id = None
+
+        try:
+            self._tk_pump_id = self._tk_parent.after(30, _pump)
+        except Exception:  # noqa: BLE001
+            self._tk_pump_id = None
+
+    def _stop_tk_event_pump(self) -> None:
+        if self._tk_parent is not None and self._tk_pump_id is not None:
+            try:
+                self._tk_parent.after_cancel(self._tk_pump_id)
+            except Exception:  # noqa: BLE001
+                pass
+        self._tk_pump_id = None
+
+    # ── 元素选择与视角适配 ──────────────────────────────────────────────
+    def _refresh_elements(self, reset_selection: bool = False) -> None:
+        self._elements = list_selectable_elements(self.model)
+        if reset_selection:
+            self._selected_element_id = resolve_default_element_id(
+                self.model, self._elements, focus=self._focus)
+        combo = self._element_combo
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            selected_idx = 0
+            for idx, elem in enumerate(self._elements):
+                combo.addItem(elem["label"], elem["id"])
+                if elem["id"] == self._selected_element_id:
+                    selected_idx = idx
+            combo.setCurrentIndex(selected_idx)
+        finally:
+            combo.blockSignals(False)
+
+    def selected_element_id(self) -> str:
+        return self._selected_element_id
+
+    def select_element(self, element_id: str) -> bool:
+        """程序化切换选中元素（仅高亮，不强制跳视角）。"""
+        for idx, elem in enumerate(self._elements):
+            if elem["id"] == element_id:
+                self._selected_element_id = element_id
+                if self._element_combo is not None:
+                    self._element_combo.blockSignals(True)
+                    self._element_combo.setCurrentIndex(idx)
+                    self._element_combo.blockSignals(False)
+                self._set_status(f"已选中：{elem['label']}（点击「当前元素适应当前窗口」缩放）")
+                self._redraw()
+                return True
+        return False
+
+    def _on_element_selected(self, index: int) -> None:
+        if 0 <= index < len(self._elements):
+            elem = self._elements[index]
+            self._selected_element_id = elem["id"]
+            if elem["has_geometry"]:
+                self._set_status(f"已选中：{elem['label']}（未自动缩放）")
+            else:
+                self._set_status(f"已选中：{elem['label']}（该元素无几何范围）")
+            self._redraw()
+
+    def _set_status(self, text: str) -> None:
+        if self._status_label is not None:
+            self._status_label.setText(text)
+
+    def _find_element(self, element_id: str) -> Optional[dict]:
+        for elem in self._elements:
+            if elem["id"] == element_id:
+                return elem
+        return None
+
+    def fit_selected_element(self) -> bool:
+        """只将当前选中元素的 bounds 适配到当前画布。"""
+        elem = self._find_element(self._selected_element_id)
+        if elem is None or elem["bounds"] is None:
+            label = elem["label"] if elem is not None else self._selected_element_id
+            self._set_status(f"「{label}」无可用几何范围（未知），未调整视角")
+            return False
+        self._user_view = False
+        self._fit_bounds(elem["bounds"], is_point=(elem["kind"] in ("point", "mast")))
+        self._set_status(f"已适应：{elem['label']}")
+        return True
+
+    def _fit_default_view(self) -> None:
+        target_id = resolve_default_element_id(
+            self.model, self._elements, focus=self._focus)
+        elem = self._find_element(target_id)
+        if elem is not None and elem["bounds"] is not None:
+            self._fit_bounds(elem["bounds"], is_point=(elem["kind"] in ("point", "mast")))
+            self._set_status(f"默认视角：{elem['label']}")
+        else:
+            self._fit_bounds(None)
+            self._set_status("没有可绘制的几何；见下方未知项")
+
+    def _reset_to_default_view(self) -> None:
+        self._user_view = False
+        self._fit_default_view()
+
+    def _fit_all_pushed(self) -> None:
+        self._user_view = False
+        bounds = _wev._visible_bounds(self.model)
+        if bounds is None:
+            self._set_status("没有可绘制的几何；见下方未知项")
+            self._fit_bounds(None)
+            return
+        self._fit_bounds(bounds)
+        self._set_status("已显示：全部元素（全图）")
+
+    # ── 视图变换 ────────────────────────────────────────────────────────
+    def _canvas_size(self) -> tuple[int, int]:
+        if self.canvas is None:
+            return (1000, 560)
+        w = int(self.canvas.width())
+        h = int(self.canvas.height())
+        if w <= 2 or h <= 2:
+            return (1000, 560)
+        return (w, h)
+
+    def _to_screen(self, x_m: float, y_m: float) -> tuple[float, float]:
+        return (x_m * self._scale + self._ox, -y_m * self._scale + self._oy)
+
+    def _to_model(self, screen_x: float, screen_y: float) -> tuple[float, float]:
+        if self._scale == 0:
+            return (0.0, 0.0)
+        return ((screen_x - self._ox) / self._scale,
+                -(screen_y - self._oy) / self._scale)
+
+    def _fit_bounds(self, bounds: Optional[tuple], is_point: bool = False) -> None:
+        width, height = self._canvas_size()
+        if bounds is None:
+            self._scale = 1.0
+            self._ox = width / 2.0
+            self._oy = height / 2.0
+            self._redraw()
+            return
+        x0, y0, x1, y1 = bounds
+        min_span = 500.0 if is_point else 1.0
+        span_x = max(x1 - x0, min_span)
+        span_y = max(y1 - y0, min_span)
+        pad = 56.0
+        avail_w = max(width - 2.0 * pad, 40.0)
+        avail_h = max(height - 2.0 * pad, 40.0)
+        scale = min(avail_w / span_x, avail_h / span_y)
+        if not math.isfinite(scale) or scale <= 0:
+            scale = 1.0
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        self._scale = scale
+        self._ox = width / 2.0 - cx * scale
+        self._oy = height / 2.0 + cy * scale
+        self._redraw()
+
+    def _on_wheel_at(self, sx: float, sy: float, delta: float) -> None:
+        if delta == 0:
+            return
+        factor = 1.25 if delta > 0 else 0.8
+        mx, my = self._to_model(sx, sy)
+        self._scale = max(self._scale * factor, 1e-9)
+        self._ox = sx - mx * self._scale
+        self._oy = sy + my * self._scale
+        self._user_view = True
+        self._redraw()
+
+    def _pan_by(self, dx: float, dy: float) -> None:
+        self._ox += dx
+        self._oy += dy
+        self._user_view = True
+        self._redraw()
+
+    def _on_canvas_resized(self) -> None:
+        if not self._user_view:
+            self._fit_default_view()
+        else:
+            self._redraw()
+
+    # ── 未知项与复选状态 ────────────────────────────────────────────────
+    def _sync_unknowns(self) -> None:
+        if self._unknown_text is None:
+            return
+        lines = [str(item) for item in (self.model.get("unknowns") or [])]
+        if not lines:
+            self._unknown_text.setPlainText("无（所有几何均已定位）")
+        else:
+            self._unknown_text.setPlainText(
+                f"共 {len(lines)} 条：\n" + "\n".join("· " + line for line in lines))
+
+    def _on(self, key: str) -> bool:
+        cb = self._checkboxes.get(key)
+        return bool(cb.isChecked()) if cb is not None else True
+
+    def _redraw(self) -> None:
+        if self.canvas is not None:
+            self.canvas.update()
+
+    # ── QPainter 绘制 ───────────────────────────────────────────────────
+    def _paint_canvas(self, p: QPainter, width: int, height: int) -> None:
+        p.fillRect(0, 0, width, height, QColor(_wev.COLOR_BG))
+
+        if not _wev._model_has_geometry(self.model):
+            self._draw_legend(p, width, height)
+            self._draw_coverage_panel(p, width, height)
+            p.setPen(QColor(_wev.COLOR_MUTED))
+            p.setFont(QFont(_wev.FONT_FAMILY, 10))
+            p.drawText(QRectF(0, 0, width, height),
+                       Qt.AlignmentFlag.AlignCenter,
+                       "没有可绘制的几何；见下方未知项")
+            return
+
+        if self._on("candidates"):
+            self._draw_layers(p, self.model.get("candidates") or [],
+                              _wev.COLOR_CANDIDATE, fill_alpha=0,
+                              dashed=True, kind_prefix="candidate")
+        if self._on("terrain"):
+            self._draw_indexed_layers(p, "terrain", _wev.COLOR_TERRAIN)
+        if self._on("roughness"):
+            self._draw_indexed_layers(p, "roughness", _wev.COLOR_ROUGHNESS)
+        if self._on("domain"):
+            self._draw_domain(p)
+        if self._on("points") or self._on("masts"):
+            self._draw_points(p)
+
+        self._draw_selected_highlight(p)
+        self._draw_legend(p, width, height)
+        self._draw_coverage_panel(p, width, height)
+
+    def _draw_indexed_layers(self, p: QPainter, nature: str, color_hex: str) -> None:
+        layers = self.model.get("layers") or []
+        for idx, layer in enumerate(layers):
+            if _text(layer.get("nature")).lower() != nature:
+                continue
+            self._draw_single_rect(
+                p, layer, color_hex, fill_alpha=45, dashed=False)
+
+    def _draw_layers(self, p: QPainter, layers: list, color_hex: str,
+                     fill_alpha: int = 0, dashed: bool = False,
+                     kind_prefix: str = "") -> None:
+        for layer in layers or []:
+            self._draw_single_rect(p, layer, color_hex,
+                                   fill_alpha=fill_alpha, dashed=dashed)
+
+    def _draw_single_rect(self, p: QPainter, layer: dict, color_hex: str,
+                          fill_alpha: int = 0, dashed: bool = False,
+                          pen_width: float = 2.0) -> None:
+        bounds = _rect_bounds(layer)
+        if bounds is None:
+            return
+        x0, y0, x1, y1 = bounds
+        sx0, sy0 = self._to_screen(x0, y1)
+        sx1, sy1 = self._to_screen(x1, y0)
+        rect = QRectF(min(sx0, sx1), min(sy0, sy1),
+                      abs(sx1 - sx0), abs(sy1 - sy0))
+        color = QColor(color_hex)
+        pen = QPen(color, pen_width)
+        if dashed:
+            pen.setStyle(Qt.PenStyle.DashLine)
+        p.setPen(pen)
+        if fill_alpha > 0:
+            fill = QColor(color)
+            fill.setAlpha(fill_alpha)
+            p.setBrush(QBrush(fill))
+        else:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(rect)
+
+    def _draw_domain(self, p: QPainter, highlight: bool = False) -> None:
+        domain = self.model.get("domain") or {}
+        square = domain.get("square") or []
+        if len(square) >= 3:
+            pts = []
+            for pt in square:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    sx, sy = self._to_screen(float(pt[0]), float(pt[1]))
+                    pts.append(QPointF(sx, sy))
+            if len(pts) >= 3:
+                pen = QPen(QColor("#ffffff" if highlight else _wev.COLOR_DOMAIN_SQUARE),
+                           3.5 if highlight else 2.0)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPolygon(QPolygonF(pts))
+
+        ox, oy = self._to_screen(0.0, 0.0)
+        inner = _num((domain.get("inner_circle") or {}).get("r_m"))
+        outer = _num((domain.get("outer_circle") or {}).get("r_m"))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if outer and outer > 0:
+            r = outer * self._scale
+            pen = QPen(QColor("#ffffff" if highlight else _wev.COLOR_DOMAIN_OUTER),
+                       3.0 if highlight else 2.0)
+            pen.setStyle(Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.drawEllipse(QPointF(ox, oy), r, r)
+        if inner and inner > 0:
+            r = inner * self._scale
+            p.setPen(QPen(QColor(_wev.COLOR_DOMAIN_INNER), 2.0))
+            p.drawEllipse(QPointF(ox, oy), r, r)
+
+        p.setPen(QPen(QColor(_wev.COLOR_MUTED), 1.0))
+        p.drawLine(QPointF(ox - 8, oy), QPointF(ox + 8, oy))
+        p.drawLine(QPointF(ox, oy - 8), QPointF(ox, oy + 8))
+
+    def _draw_points(self, p: QPainter) -> None:
+        show_labels = self._on("labels")
+        p.setFont(QFont(_wev.FONT_FAMILY, 8))
+        for point in self.model.get("points") or []:
+            xm, ym = _num(point.get("x_m")), _num(point.get("y_m"))
+            if xm is None or ym is None:
+                continue
+            category = _text(point.get("category")).upper()
+            if category == "CFT":
+                if not self._on("masts"):
+                    continue
+            elif not self._on("points"):
+                continue
+            sx, sy = self._to_screen(xm, ym)
+            if category == "CFT":
+                p.setPen(QPen(QColor("#7f1d1d"), 1.0))
+                p.setBrush(QBrush(QColor(_wev.COLOR_MAST)))
+                p.drawPolygon(QPolygonF(_star_qpoints(sx, sy, 9.0)))
+            else:
+                p.setPen(QPen(QColor(_wev.COLOR_POINT), 2.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(sx, sy), 7.0, 7.0)
+                p.setBrush(QBrush(QColor(_wev.COLOR_POINT)))
+                p.drawEllipse(QPointF(sx, sy), 2.2, 2.2)
+
+            name = _text(point.get("name"))
+            if show_labels and name:
+                p.setPen(QColor("#cbd5e1"))
+                p.drawText(QPointF(sx + 11, sy + 4), name)
+
+    def _draw_selected_highlight(self, p: QPainter) -> None:
+        sel = self._selected_element_id
+        if not sel or sel == "all":
+            return
+        if sel == "domain":
+            if self._on("domain"):
+                self._draw_domain(p, highlight=True)
+            return
+        elem = self._find_element(sel)
+        if elem is None or not elem["has_geometry"]:
+            return
+        kind = elem["kind"]
+        idx = elem["index"]
+        if kind.startswith("layer:") and idx is not None:
+            layers = self.model.get("layers") or []
+            if 0 <= idx < len(layers):
+                self._draw_single_rect(
+                    p, layers[idx], "#fde047", fill_alpha=0, dashed=False, pen_width=3.5)
+        elif kind == "candidate" and idx is not None:
+            cands = self.model.get("candidates") or []
+            if 0 <= idx < len(cands):
+                self._draw_single_rect(
+                    p, cands[idx], "#fde047", fill_alpha=18, dashed=True, pen_width=3.5)
+        elif kind in ("point", "mast") and idx is not None:
+            pts = self.model.get("points") or []
+            if 0 <= idx < len(pts):
+                xm, ym = _num(pts[idx].get("x_m")), _num(pts[idx].get("y_m"))
+                if xm is not None and ym is not None:
+                    sx, sy = self._to_screen(xm, ym)
+                    p.setPen(QPen(QColor("#fde047"), 2.5))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawEllipse(QPointF(sx, sy), 13.0, 13.0)
+
+    def _draw_legend(self, p: QPainter, width: int, height: int) -> None:
+        rows = [
+            ("计算域", _wev.COLOR_DOMAIN_SQUARE, "square"),
+            ("地形分幅", _wev.COLOR_TERRAIN, "fill"),
+            ("粗糙度分幅", _wev.COLOR_ROUGHNESS, "fill"),
+            ("机位点", _wev.COLOR_POINT, "ring"),
+            ("测风塔", _wev.COLOR_MAST, "star"),
+            ("候选分幅", _wev.COLOR_CANDIDATE, "dash"),
+        ]
+        top, left = 12, 12
+        row_h = 20
+        box_w = 148
+        box_h = row_h * len(rows) + 10
+        if height < box_h + 20:
+            return
+        p.setPen(QPen(QColor(_wev.COLOR_BORDER), 1.0))
+        p.setBrush(QBrush(QColor(_wev.COLOR_PANEL)))
+        p.drawRect(QRectF(left, top, box_w, box_h))
+
+        p.setFont(QFont(_wev.FONT_FAMILY, 8))
+        for index, (label, color_hex, style) in enumerate(rows):
+            cy = top + 10 + row_h * index + row_h / 2.0
+            cx = left + 20
+            color = QColor(color_hex)
+            if style == "square":
+                p.setPen(QPen(color, 2.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(cx - 7, cy - 7, 14, 14))
+            elif style == "fill":
+                p.setPen(QPen(color, 1.0))
+                p.setBrush(QBrush(color))
+                p.drawRect(QRectF(cx - 7, cy - 7, 14, 14))
+            elif style == "ring":
+                p.setPen(QPen(color, 2.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(cx, cy), 7.0, 7.0)
+            elif style == "star":
+                p.setPen(QPen(color, 1.0))
+                p.setBrush(QBrush(color))
+                p.drawPolygon(QPolygonF(_star_qpoints(cx, cy, 8.0)))
+            else:
+                pen = QPen(color, 1.5)
+                pen.setStyle(Qt.PenStyle.DashLine)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(cx - 7, cy - 7, 14, 14))
+
+            p.setPen(QColor(_wev.COLOR_TEXT))
+            p.drawText(QPointF(cx + 16, cy + 4), label)
+
+    def _draw_coverage_panel(self, p: QPainter, width: int, height: int) -> None:
+        coverage = self.model.get("coverage") or {}
+        font = QFont(_wev.FONT_FAMILY, 9)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        entries = []
+        for nature in _wev.NATURES:
+            item = coverage.get(nature) or {}
+            text = _text(item.get("text")) or "{}覆盖：未知".format(
+                _wev.NATURE_LABELS[nature])
+            entries.append((text, item.get("state")))
+
+        panel_w = max(fm.horizontalAdvance(text) for text, _ in entries) + 28
+        panel_w = min(max(panel_w, 220), max(width - 200, 220))
+        panel_h = 22 * len(entries) + 16
+        left = max(width - 12 - panel_w, 172)
+        top = 12
+        if width < 400 or height < panel_h + 40:
+            return
+
+        p.setPen(QPen(QColor(_wev.COLOR_BORDER), 1.0))
+        p.setBrush(QBrush(QColor(_wev.COLOR_PANEL)))
+        p.drawRect(QRectF(left, top, panel_w, panel_h))
+
+        for index, (text, state) in enumerate(entries):
+            color = _wev.COLOR_WARN if state == "unknown" else _wev.COLOR_WHITE
+            p.setPen(QColor(color))
+            p.drawText(QPointF(left + 12, top + 22 + 22 * index), text)
+
+
+def open_environment_view_qt(parent, model, theme=None,
+                             focus: Any = None) -> EnvironmentMapDialogQt:
+    """用 PySide6 打开覆盖可视化窗口并 show()。"""
+    dialog = EnvironmentMapDialogQt(parent, model, theme=theme, focus=focus)
+    dialog.show()
+    return dialog
