@@ -1116,17 +1116,44 @@ class TestGroundElevationSampling(unittest.TestCase):
         Image.fromarray(array, mode="F").save(str(path), tiffinfo=info)
         return array
 
-    def test_nearest_pixel_uses_mup_center_convention(self):
-        """MUP 把 tiepoint 当 (0,0) 像元中心：坐标=中心时取第 0 像元。"""
+    def test_pixel_center_uses_mup_convention(self):
+        """MUP/GDAL 像元中心口径：坐标=像元中心时取该像元原值。"""
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "dem.tif"
             self._dem(path, values=[[10.0, 20.0], [30.0, 40.0]])
             res = t.sample_ground_elevations(
-                [path], [{"label": "A", "x": 100.0, "y": 200.0}])
+                [path], [{"label": "A", "x": 105.0, "y": 195.0}])
             self.assertEqual(res["values"]["A"]["value"], 10.0)
             res2 = t.sample_ground_elevations(
-                [path], [{"label": "B", "x": 110.0, "y": 190.0}])
+                [path], [{"label": "B", "x": 115.0, "y": 185.0}])
             self.assertEqual(res2["values"]["B"]["value"], 40.0)
+
+    def test_bilinear_interpolates_between_pixel_centers(self):
+        """MUP 栅格采样口径是四邻双线性，不是最近邻（与 PCM 写入口径对齐）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.tif"
+            self._dem(path, values=[[10.0, 20.0], [30.0, 40.0]])
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 110.0, "y": 190.0}])
+            self.assertAlmostEqual(res["values"]["A"]["value"], 25.0, places=6)
+
+    def test_nodata_corner_falls_back_to_center_pixel(self):
+        """MUP 规则：四角任一 NoData → 不插值，直接返回中心像元值。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.tif"
+            self._dem(path, values=[[10.0, -9999.0], [30.0, 40.0]], nodata=-9999)
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 110.0, "y": 190.0}])
+            self.assertEqual(res["values"]["A"]["value"], 40.0)
+
+    def test_minus_32767_is_treated_as_nodata(self):
+        """MUP 硬编码 -32767 为 NoData 哨兵（即使 GeoTIFF 没声明 NoData）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.tif"
+            self._dem(path, values=[[10.0, -32767.0], [30.0, 40.0]])
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 110.0, "y": 190.0}])
+            self.assertEqual(res["values"]["A"]["value"], 40.0)
 
     def test_geographic_tile_is_converted_to_target_projection(self):
         """资料库经纬度 tif + 投影机位：只换算采样点，不改变坐标/挂载。"""

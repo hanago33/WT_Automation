@@ -689,6 +689,33 @@ def _pixel_is_point(meta: GeoTiffMeta) -> bool:
     return meta.geokeys.get("GTRasterTypeGeoKey") == 2
 
 
+def _bilinear_coords(meta: GeoTiffMeta, x: float, y: float):
+    """(x, y) → 双线性插值的四个角点与权重 (r0, c0, r1, c1, dr, dc)。
+
+    连续像素坐标 col_f = (x - xmin)/sx - 0.5（像元中心在 i+0.5）；
+    floor 后的小数部分就是与相邻像元中心的权重。坐标不在栅格内返回 None。
+    """
+    sx, sy = float(meta.pixel_scale_x), float(meta.pixel_scale_y)
+    if sx <= 0 or sy <= 0:
+        return None
+    bbox = meta.bbox
+    if not (bbox["xmin"] <= x <= bbox["xmax"] and bbox["ymin"] <= y <= bbox["ymax"]):
+        return None
+    col_f = (x - bbox["xmin"]) / sx - 0.5
+    row_f = (bbox["ymax"] - y) / sy - 0.5
+    c0 = int(math.floor(col_f))
+    r0 = int(math.floor(row_f))
+    dc = col_f - c0
+    dr = row_f - r0
+    c1, r1 = c0 + 1, r0 + 1
+    width, height = int(meta.width), int(meta.height)
+    c0 = min(max(c0, 0), width - 1)
+    c1 = min(max(c1, 0), width - 1)
+    r0 = min(max(r0, 0), height - 1)
+    r1 = min(max(r1, 0), height - 1)
+    return r0, c0, r1, c1, dr, dc
+
+
 def _pixel_coords(meta: GeoTiffMeta, x: float, y: float) -> Optional[tuple[int, int]]:
     """(x, y) → 最近邻像元 (row, col)；不在栅格命名范围内返回 None。
 
@@ -697,7 +724,6 @@ def _pixel_coords(meta: GeoTiffMeta, x: float, y: float) -> Optional[tuple[int, 
         bbox_min + i*sx（bbox 为 tiepoint 起算），用 round(v)；
       · PixelIsArea（1025=1/缺省）：tiepoint 是像元左上角 ⇒ 像元中心在
         bbox_min + (i+0.5)*sx，用 floor(v)（边界落右侧/下侧像元）。
-    旧写法对两种情况都用 round(v)，PixelIsArea 的 DEM 会整体偏一个像元。
     """
     sx, sy = float(meta.pixel_scale_x), float(meta.pixel_scale_y)
     if sx <= 0 or sy <= 0:
@@ -779,12 +805,22 @@ def _sample_band_values(meta: GeoTiffMeta, coords) -> list:
 
 
 def _is_nodata(value: float, nodata: Optional[float]) -> bool:
-    if not math.isfinite(value):
+    """NoData 判定：NaN/inf、数据集自带 NoData、以及 MUP 硬编码哨兵 -32767。"""
+    if value is None:
+        return True
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return True
+    if not math.isfinite(number):
+        return True
+    # MUP 硬编码 -32767 为 NoData 哨兵（与数据集自带 NoData 并行识别）。
+    if number == -32767:
         return True
     if nodata is None:
         return False
     try:
-        return abs(float(value) - float(nodata)) <= max(1e-6, abs(float(nodata)) * 1e-9)
+        return abs(number - float(nodata)) <= max(1e-6, abs(float(nodata)) * 1e-9)
     except (TypeError, ValueError):
         return False
 
@@ -995,7 +1031,9 @@ def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
             break
         # 先只算本分幅的像元坐标（换算失败的点留给下一张分幅/最终汇总），
         # 再把命中的坐标一次性送入 _sample_band_values（打开-解码-取值-关闭）。
-        hits: list[tuple[str, float, float, int, int]] = []
+        # 口径与 MUP 栅格采样一致：四邻像元双线性；任一角 NoData → 回退中心
+        # 像元值；中心像元 NoData → 视为该层无值（交给下一层/最终汇总）。
+        hits: list[tuple[str, float, float, tuple]] = []
         deferred: set[str] = set()
         for label, x, y in pending:
             sample_x, sample_y = x, y
@@ -1008,24 +1046,40 @@ def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
                     deferred.add(label)
                     continue
                 sample_x, sample_y = moved
-            coords = _pixel_coords(meta, sample_x, sample_y)
-            if coords is None:
+            center = _pixel_coords(meta, sample_x, sample_y)
+            corners = _bilinear_coords(meta, sample_x, sample_y)
+            if center is None or corners is None:
                 deferred.add(label)
                 continue
-            row, col = coords
-            hits.append((label, x, y, row, col))
+            cr, cc = center
+            r0, c0, r1, c1, dr, dc = corners
+            hits.append((label, x, y, (r0, c0, r1, c1, dr, dc, cr, cc)))
         if hits:
+            flat_coords: list[tuple[int, int]] = []
+            for _label, _x, _y, spec in hits:
+                r0, c0, r1, c1, _dr, _dc, cr, cc = spec
+                flat_coords.extend([
+                    (r0, c0), (r0, c1), (r1, c0), (r1, c1), (cr, cc),
+                ])
             try:
-                decoded = _sample_band_values(
-                    meta, [(row, col) for _label, _x, _y, row, col in hits])
+                decoded = _sample_band_values(meta, flat_coords)
             except ElevationSamplingError as exc:
                 problems.append(str(exc))
-                deferred.update(label for label, _x, _y, _row, _col in hits)
+                deferred.update(label for label, _x, _y, _spec in hits)
             else:
-                for (label, _x, _y, _row, _col), value in zip(hits, decoded):
-                    if _is_nodata(value, meta.nodata):
+                for idx, (label, _x, _y, spec) in enumerate(hits):
+                    v00, v01, v10, v11, center_value = decoded[idx * 5:idx * 5 + 5]
+                    if _is_nodata(center_value, meta.nodata):
                         deferred.add(label)
                         continue
+                    if any(_is_nodata(v, meta.nodata) for v in (v00, v01, v10, v11)):
+                        value = center_value
+                    else:
+                        dr, dc = spec[4], spec[5]
+                        value = ((1.0 - dr) * (1.0 - dc) * v00
+                                 + (1.0 - dr) * dc * v01
+                                 + dr * (1.0 - dc) * v10
+                                 + dr * dc * v11)
                     values[label] = {"value": value, "tif": meta.path.name}
                     used_tifs.add(meta.path.name)
         # 保持原始 pending 顺序（逐点问题是按此顺序汇总的）。
@@ -1037,7 +1091,8 @@ def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
                 label, x, y))
     if used_tifs:
         notes.append(
-            "使用地形分幅：{}（最近邻像元；假定 DEM 垂直基准与 MUP 地面高程一致）"
+            "使用地形分幅：{}（四邻双线性插值，NoData 回退中心像元；"
+            "-32767 视为 NoData；假定 DEM 垂直基准与 MUP 地面高程一致）"
             .format("、".join(sorted(used_tifs))))
     return {"values": values, "notes": notes, "problems": problems,
             "used_tifs": sorted(used_tifs)}

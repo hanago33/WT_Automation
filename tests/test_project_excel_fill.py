@@ -87,6 +87,23 @@ def _write_dem_tif(path, *, origin_x, origin_y, sx=100.0, sy=100.0,
     return values
 
 
+def _bilinear_expected(values, *, origin_x, origin_y, sx, sy, x, y):
+    """按 MUP 口径（像元中心 + 四邻双线性）复算期望地面高程。"""
+    col_f = (x - origin_x) / sx - 0.5
+    row_f = (origin_y - y) / sy - 0.5
+    c0 = int(math.floor(col_f))
+    r0 = int(math.floor(row_f))
+    dc, dr = col_f - c0, row_f - r0
+    height, width = values.shape
+    c0, c1 = min(max(c0, 0), width - 1), min(max(c0 + 1, 0), width - 1)
+    r0, r1 = min(max(r0, 0), height - 1), min(max(r0 + 1, 0), height - 1)
+    value = ((1 - dr) * (1 - dc) * values[r0, c0]
+             + (1 - dr) * dc * values[r0, c1]
+             + dr * (1 - dc) * values[r1, c0]
+             + dr * dc * values[r1, c1])
+    return round(float(value), 2)
+
+
 def _summary(**overrides):
     """合成 summary（形状照 summarize_project_work_dir）。"""
     data = {
@@ -499,13 +516,13 @@ class TestBuildRowsMapping(unittest.TestCase):
         by_label = {row["label"]: row for row in rows["element"]}
         for label, x, y in (("JWD1", 43557986.525, 5136125.583),
                             ("JWD2", 43547911.351, 5144931.285)):
-            # 夹具无 GTRasterTypeGeoKey → GDAL PixelIsArea：tiepoint 即左上角，
-            # 最近像元用 floor（旧写法 +0.5 会把整幅 DEM 的采样整体偏一个像元）。
-            col = int(math.floor((x - origin_x) / scale))
-            row_index = int(math.floor((origin_y - y) / scale))
+            # 夹具无 GTRasterTypeGeoKey → PixelIsArea：tiepoint 即左上角；
+            # MUP 口径是像元中心 + 四邻双线性（NoData 回退中心像元）。
+            expected = _bilinear_expected(
+                values, origin_x=origin_x, origin_y=origin_y,
+                sx=scale, sy=scale, x=x, y=y)
             self.assertAlmostEqual(
-                by_label[label]["ground-elevation"],
-                round(float(values[row_index, col]), 2), places=2)
+                by_label[label]["ground-elevation"], expected, places=2)
         # CFT 自带 elev 优先，不被地形采样覆盖；但全组仍可开启 pcm。
         self.assertEqual(by_label["M1"]["ground-elevation"], 101.0)
         for row in rows["element"]:
@@ -548,11 +565,11 @@ class TestBuildRowsMapping(unittest.TestCase):
         by_label = {row["label"]: row for row in rows["element"]}
         for label, x, y in (("JWD1", 43557986.525, 5136125.583),
                             ("JWD2", 43547911.351, 5144931.285)):
-            col = int(math.floor((x - origin_x) / scale))
-            row_index = int(math.floor((origin_y - y) / scale))
+            expected = _bilinear_expected(
+                values, origin_x=origin_x, origin_y=origin_y,
+                sx=scale, sy=scale, x=x, y=y)
             self.assertAlmostEqual(
-                by_label[label]["ground-elevation"],
-                round(float(values[row_index, col]), 2), places=2)
+                by_label[label]["ground-elevation"], expected, places=2)
         for row in rows["element"]:
             self.assertIs(row["pcm"], True, row)
         self.assertTrue(any("仅采样，不参与挂载" in text for text in warnings),
