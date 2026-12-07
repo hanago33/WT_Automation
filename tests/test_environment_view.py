@@ -1,0 +1,193 @@
+# encoding: utf-8
+"""wt_environment_view 测试：纯模型（本地米换算/覆盖结论/点）+ Tk 冒烟。"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import mup_environment_plan as mep  # noqa: E402
+import wt_environment_view as wev  # noqa: E402
+
+
+def _summary(**overrides):
+    summary = {
+        "domain_center_x": "500000",
+        "domain_center_y": "3000000",
+        "domain_radius_r": "1000",
+        "domain_outer_radius": "3000",
+    }
+    summary.update(overrides)
+    return summary
+
+
+def _big_bounds():
+    """明显包住计算域的 WGS84 包围盒（中心点由模块自己换算，这里直接用近域大框）。"""
+    return {"west": 116.9, "south": 26.9, "east": 117.1, "north": 27.3}
+
+
+class EnvironmentViewModelTests(unittest.TestCase):
+
+    def test_domain_geometry_uses_center_as_origin(self):
+        model = wev.build_environment_view(_summary(), {}, points=[], epsg=32650)
+        self.assertEqual(model["epsg"], 32650)
+        self.assertEqual(model["domain"]["inner_circle"]["r_m"], 1000.0)
+        square = model["domain"]["square"]
+        self.assertIsNotNone(square)
+        self.assertEqual(len(square), 4)
+        # NW, NE, SE, SW：相对中心 ±3000（外圆半径）
+        self.assertAlmostEqual(square[0][0], -3000.0, places=3)
+        self.assertAlmostEqual(square[0][1], 3000.0, places=3)
+        self.assertAlmostEqual(square[2][0], 3000.0, places=3)
+        self.assertAlmostEqual(square[2][1], -3000.0, places=3)
+        self.assertGreater(model["frame"]["width_m"], 0)
+        self.assertGreater(model["frame"]["height_m"], 0)
+        self.assertEqual(model["points"], [])
+        self.assertIn("terrain", model["coverage"])
+        self.assertIn("roughness", model["coverage"])
+
+    def test_layer_states_follow_environment_plan(self):
+        bounds = _big_bounds()
+        plan_state = {
+            "terrain": [{"kind": "local", "path": "C:/no/such/terrain.tif",
+                         "title": "本地地形", "bounds_wgs84": dict(bounds)}],
+            "roughness": [{"kind": "library", "selector": "G1", "title": "库内分幅"}],
+        }
+        model = wev.build_environment_view(_summary(), plan_state, points=[], epsg=32650)
+        domain_bbox = mep.domain_bbox(_summary(), 32650)["bbox_wgs84"]
+        expected = mep.coverage_state(domain_bbox, [bounds])["state"]
+        terrain = [item for item in model["layers"] if item["nature"] == "terrain"][0]
+        roughness = [item for item in model["layers"] if item["nature"] == "roughness"][0]
+        self.assertEqual(terrain["state"], expected)
+        self.assertIsNotNone(terrain["x0_m"])
+        self.assertEqual(roughness["state"], "unknown")
+        self.assertIsNone(roughness["x0_m"])
+        self.assertTrue(model["unknowns"])
+        # 有分幅缺包围盒时整体结论必须是未知，不能画成「已覆盖」
+        self.assertEqual(model["coverage"]["roughness"]["state"], "unknown")
+        self.assertIn("未知", model["coverage"]["roughness"]["text"])
+
+    def test_unsupported_epsg_does_not_raise_and_stays_unknown(self):
+        summary = _summary()
+        plan_state = {
+            "terrain": [{"kind": "local", "path": "C:/no/such/terrain.tif",
+                         "title": "本地地形", "bounds_wgs84": _big_bounds()}],
+            "roughness": [],
+        }
+        model = wev.build_environment_view(summary, plan_state, points=[], epsg=999999)
+        self.assertEqual(model["coverage"]["terrain"]["state"], "unknown")
+        self.assertEqual(model["coverage"]["roughness"]["state"], "unknown")
+        self.assertTrue(model["unknowns"])
+        self.assertIsNone(model["layers"][0]["x0_m"])
+
+    def test_points_use_local_meters_and_frame_covers_them(self):
+        points = [{"name": "WT01", "category": "JWD",
+                   "x": 500100, "y": 3000200, "z": 120}]
+        model = wev.build_environment_view(
+            _summary(), {"terrain": [], "roughness": []},
+            points=points, epsg=32650)
+        self.assertEqual(len(model["points"]), 1)
+        point = model["points"][0]
+        self.assertAlmostEqual(point["x_m"], 100.0, places=3)
+        self.assertAlmostEqual(point["y_m"], 200.0, places=3)
+        self.assertEqual(point["z"], 120.0)
+        # frame 是几何外包（含域中心原点），必须能容纳该点
+        self.assertGreaterEqual(model["frame"]["width_m"], abs(point["x_m"]))
+        self.assertGreaterEqual(model["frame"]["height_m"], abs(point["y_m"]))
+
+    def test_masts_are_merged_without_duplicating_same_name(self):
+        center = mep.projected_point_to_wgs84(500050, 3000100, 32650)
+        other = mep.projected_point_to_wgs84(500400, 3000500, 32650)
+        self.assertIsNotNone(center)
+        self.assertIsNotNone(other)
+        summary = _summary()
+        summary["masts"] = [
+            {"mastName": "CFT01", "longitude": str(center["lon"]),
+             "latitude": str(center["lat"]), "elevation": "1500",
+             "hubHeight": "80"},
+            {"mastName": "CFT02", "longitude": str(other["lon"]),
+             "latitude": str(other["lat"]), "elevation": "", "hubHeight": ""},
+        ]
+        points = [{"name": "CFT01", "category": "CFT",
+                   "x": 500050, "y": 3000100, "z": 80}]
+        model = wev.build_environment_view(
+            summary, {"terrain": [], "roughness": []}, points=points, epsg=32650)
+        names = [(item["name"], item["category"]) for item in model["points"]]
+        self.assertEqual(names.count(("CFT01", "CFT")), 1)
+        self.assertIn(("CFT02", "CFT"), names)
+        cft01 = [item for item in model["points"]
+                 if item["name"] == "CFT01"][0]
+        self.assertEqual(cft01["source"], "传入")
+        self.assertAlmostEqual(cft01["x_m"], 50.0, places=3)
+        cft02 = [item for item in model["points"] if item["name"] == "CFT02"][0]
+        self.assertEqual(cft02["source"], "CFT信息")
+        self.assertAlmostEqual(cft02["x_m"], 400.0, delta=5.0)
+        self.assertAlmostEqual(cft02["y_m"], 500.0, delta=5.0)
+
+    def test_point_without_coordinates_is_reported_not_drawn(self):
+        points = [{"name": "NOPOS", "category": "JWD"}]
+        model = wev.build_environment_view(
+            _summary(), {"terrain": [], "roughness": []},
+            points=points, epsg=32650)
+        self.assertEqual(model["points"], [])
+        self.assertTrue(any("NOPOS" in line for line in model["unknowns"]))
+
+    def test_geographic_epsg_uses_equirectangular_approximation(self):
+        summary = {"domain_center_x": "110", "domain_center_y": "30"}
+        points = [{"name": "P1", "category": "JWD", "x": 110.01, "y": 30.01}]
+        model = wev.build_environment_view(summary, {}, points=points, epsg=4326)
+        point = model["points"][0]
+        # 0.01° 经度 × cos(30°) × 111320 ≈ 964 m；0.01° 纬度 × 110540 ≈ 1105.4 m
+        self.assertAlmostEqual(point["x_m"], 964.0, delta=964.0 * 0.02)
+        self.assertAlmostEqual(point["y_m"], 1105.4, delta=1105.4 * 0.02)
+        self.assertTrue(any("近似" in line for line in model["unknowns"]))
+
+
+    def test_geographic_without_domain_center_uses_point_mean_as_origin(self):
+        # 没有计算域中心时，退用点位均值作原点；经纬度点必须相对该原点，
+        # 不能因为 origin_lonlat 丢失而整体退回 (0,0)。
+        points = [{"name": "P1", "category": "JWD", "x": 110.0, "y": 30.0},
+                  {"name": "P2", "category": "JWD", "x": 110.02, "y": 30.02}]
+        model = wev.build_environment_view({}, {}, points=points, epsg=4326)
+        by_name = {item["name"]: item for item in model["points"]}
+        self.assertAlmostEqual(by_name["P1"]["x_m"], -964.0, delta=964.0 * 0.02)
+        self.assertAlmostEqual(by_name["P1"]["y_m"], -1105.4, delta=1105.4 * 0.02)
+        self.assertAlmostEqual(by_name["P2"]["x_m"], 964.0, delta=964.0 * 0.02)
+        self.assertAlmostEqual(by_name["P2"]["y_m"], 1105.4, delta=1105.4 * 0.02)
+
+
+class EnvironmentViewDialogTests(unittest.TestCase):
+
+    def test_dialog_builds_updates_and_destroys(self):
+        from _tk_support import shared_tk_root
+        tk, root = shared_tk_root()
+        model = wev.build_environment_view(_summary(), {}, points=[], epsg=32650)
+        dialog = wev.EnvironmentMapDialog(root, model)
+        try:
+            root.update_idletasks()
+            self.assertIsNotNone(dialog.canvas)
+            self.assertTrue(dialog.canvas.winfo_exists())
+            dialog.update_model(model)
+            root.update_idletasks()
+            self.assertTrue(dialog.canvas.winfo_exists())
+        finally:
+            getattr(dialog, "destroy")()
+        self.assertIsNone(dialog.window)
+
+    def test_empty_model_draws_placeholder_without_error(self):
+        from _tk_support import shared_tk_root
+        tk, root = shared_tk_root()
+        model = wev.build_environment_view({}, {}, points=[], epsg=0)
+        dialog = wev.EnvironmentMapDialog(root, model)
+        try:
+            root.update_idletasks()
+            dialog._redraw()
+            root.update_idletasks()
+            self.assertFalse(wev._model_has_geometry(model))
+        finally:
+            getattr(dialog, "destroy")()
+
+
+if __name__ == "__main__":
+    unittest.main()

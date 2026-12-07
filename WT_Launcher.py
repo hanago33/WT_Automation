@@ -6509,11 +6509,67 @@ class LauncherApp:
             terrain_line += "；发现 {} 个候选，需人工确认".format(
                 len(summary.get("terrain_candidates") or []))
         _kv(inputs, "地形图", terrain_line)
-        cft = str(summary.get("cft_info_file") or "").strip()
-        _kv(inputs, "测风塔清单", os.path.basename(cft) if cft else "未识别（CFT信息.txt）")
         masts = list(summary.get("masts") or [])
         mast_names = [str(m.get("mastName") or "").strip() for m in masts]
         mast_names = [m for m in mast_names if m]
+        cft = str(summary.get("cft_info_file") or "").strip()
+        cft_source = str(summary.get("cft_info_source") or "").strip()
+        if cft:
+            cft_line = os.path.basename(cft)
+        elif cft_source == "tim":
+            cft_line = "未写盘；已由 TIM 表头合成（经纬度 + 测量高度）"
+        else:
+            cft_line = "未识别（CFT信息.txt）"
+        _kv(inputs, "测风塔清单", cft_line)
+        for note in (summary.get("cft_info_notes") or []):
+            _kv(inputs, "· CFT 合成", note)
+        if cft_source == "tim" and mast_names:
+            cft_row = tk.Frame(inputs, bg=theme["bg"])
+            cft_row.pack(fill=tk.X, pady=(0, 2))
+            tk.Label(cft_row, text="", width=16, bg=theme["bg"]).pack(side=tk.LEFT)
+            cft_status_var = tk.StringVar(
+                value="仅内存合成；需要文件留档时点右侧生成")
+
+            def _generate_cft_info():
+                target_entries = list(summary.get("masts") or [])
+                result = wt_project_workdir_parser.write_cft_info_file(
+                    work_dir, entries=target_entries, overwrite=False)
+                if not result.get("ok") and result.get("reason") == "exists":
+                    if messagebox.askyesno(
+                            "CFT信息.txt 已存在",
+                            "{} 已存在。是否覆盖（先备份原文件）？".format(
+                                result.get("path") or ""), parent=dialog):
+                        result = wt_project_workdir_parser.write_cft_info_file(
+                            work_dir, entries=target_entries, overwrite=True)
+                if result.get("ok"):
+                    # 让当前预览立即按文件来源显示；正式构建会重新解析项目文件夹。
+                    summary["cft_info_file"] = result.get("path")
+                    summary["cft_info_source"] = "file"
+                    cft_status_var.set("已生成：{}（{} 行）".format(
+                        os.path.basename(str(result.get("path") or "")),
+                        result.get("entries")))
+                    messagebox.showinfo(
+                        "已生成 CFT信息.txt",
+                        "已写：{}\n{} 行；原文件备份：{}".format(
+                            result.get("path"), result.get("entries"),
+                            result.get("backup") or "无"), parent=dialog)
+                else:
+                    cft_status_var.set("未生成：{}".format(
+                        result.get("reason") or "未知原因"))
+                    messagebox.showwarning(
+                        "未能生成 CFT信息.txt",
+                        "原因：{}\n路径：{}".format(
+                            result.get("reason"), result.get("path") or "—"),
+                        parent=dialog)
+
+            tk.Button(cft_row, text="💾 生成 CFT信息.txt",
+                      command=_generate_cft_info, bg=theme["secondary"],
+                      fg=theme["text"], relief=tk.FLAT, padx=8, pady=2,
+                      cursor="hand2", font=("Microsoft YaHei UI", 8),
+                      activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
+            tk.Label(cft_row, textvariable=cft_status_var, bg=theme["bg"],
+                     fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                     anchor="w").pack(side=tk.LEFT, padx=(8, 0))
         _kv(inputs, "测风塔", "{} 个：{}".format(len(mast_names), "、".join(mast_names) or "—"))
         for entry in (summary.get("mast_data") or []):
             _kv(inputs, "· {}".format(entry.get("mastName") or "?"),
@@ -6639,6 +6695,38 @@ class LauncherApp:
         tk.Label(library, text=domain_text, bg=theme["bg"], fg=theme["muted"],
                  font=("Microsoft YaHei UI", 8), anchor="w",
                  justify="left", wraplength=wt_dpi.scale(980)).pack(fill=tk.X, pady=(2, 4))
+
+        # 覆盖可视化：把计算域 / 已选分幅 / 候选分幅 / 机位点 / 测风塔画在同一张
+        # 相对位置图上。只读快照；扫描前后都可打开，点击时按当前 plan_state 重算模型。
+        viz_row = tk.Frame(library, bg=theme["bg"])
+        viz_row.pack(fill=tk.X, pady=(0, 4))
+
+        def _open_environment_map():
+            candidates = []
+            for _nature in ("terrain", "roughness"):
+                for _row in lib_visible.get(_nature) or []:
+                    _item = dict(_row)
+                    _item["nature"] = _nature
+                    candidates.append(_item)
+            try:
+                import wt_environment_view as _wev
+                _wev.open_environment_view(
+                    dialog, summary, plan_state, points=None,
+                    epsg=plan_epsg, theme=theme, candidates=candidates)
+            except Exception as _exc:  # noqa: BLE001 —— 可视化失败不阻断参数预览
+                messagebox.showerror(
+                    "打开覆盖可视化失败", _redact_credentials(_exc), parent=dialog)
+
+        tk.Button(viz_row, text="🗺️ 覆盖可视化", command=_open_environment_map,
+                  bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+                  padx=8, pady=2, cursor="hand2",
+                  font=("Microsoft YaHei UI", 8),
+                  activebackground=theme["secondary_active"]).pack(side=tk.LEFT)
+        tk.Label(viz_row,
+                 text="相对位置图：域/地形/粗糙度/机位点/测风塔；覆盖未知会显式标出",
+                 bg=theme["bg"], fg=theme["muted"],
+                 font=("Microsoft YaHei UI", 8), anchor="w").pack(
+                     side=tk.LEFT, padx=(8, 0))
 
         # 失效本地层提示：有内容才占位（插在第一组之前），不静默吞掉
         layer_notice_var = tk.StringVar(
