@@ -255,6 +255,19 @@ class TestVerifyFullchainE2ELogic(unittest.TestCase):
         self.assertIn("缺地面高程", b_neg3[0]["message"])
         self.assertIn("M1", b_neg3[0]["message"])
 
+        # 负向 3b：标准版式有 -m1 与 -Mapping 两个 seed 行，同一站点的缺口清单
+        # 只能出现一次（否则阻断文案整段重复，用户更难读）。
+        tables_neg3_two = dict(tables_neg3)
+        tables_neg3_two["synthesis"] = [
+            {"_row": 2, "site": "NEW_SITE", "seed": True},
+            {"_row": 5, "site": "NEW_SITE", "seed": True},
+        ]
+        b_two, _ = meb._downgrade_seed_pcm_blocking(
+            tables_neg3_two, blocking_input, [], "NEW_SITE")
+        self.assertEqual(len(b_two), 1)
+        self.assertEqual(b_two[0]["message"].count("站点「NEW_SITE」"), 1,
+                         b_two[0]["message"])
+
         # 负向 4：地形只有资料库条目（geodata）-> 必须点明生成器离线读不到像元，
         # 否则操作员会被一直引去改 CFT 高程，却始终采不到。
         tables_neg4 = dict(tables_neg3)

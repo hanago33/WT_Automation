@@ -11559,8 +11559,33 @@ class LauncherApp:
                     "零综合首种子需要 PCM 键源：element 行必须全部有地面高程且 pcm=true。"
                     "生成工作簿时会用地形 tif 采样；地形来自资料库 [文件] 条目时，开始前"
                     "确认后会自动从 vault 只读取回（仅采样，不改挂载）。如果仍有元素缺"
-                    "高程，按运行日志里的「地面高程采样 / 高程参考」提示补齐后重试。"
+                    "高程，按下方「地面高程采样诊断」补齐后重试。"
                     "也可以勾选「跳过综合分析」先完成其余环节，算完 CFD 后再补建。")
+        # 资料库地形取回诊断：下载/校验阶段失败与「下载成功但采样没命中」是两类
+        # 问题，分开列，用户才知道该改 vault/口令还是改投影/范围。
+        ref_errors = [
+            str(item) for item in
+            (getattr(self, "_excel_chain_ref_errors", None) or [])]
+        if ref_errors:
+            lines.append("资料库地形取回诊断：")
+            for item in ref_errors[:4]:
+                lines.append("· " + (item[:220] + "…" if len(item) > 220 else item))
+            if len(ref_errors) > 4:
+                lines.append("· …共 {} 条（完整见运行日志）".format(len(ref_errors)))
+        # 本次工作簿生成时的高程采样诊断：把「为什么没采到」直接放进失败摘要，
+        # 用户不必再去主窗口日志里翻（分幅级原因优先，越界已按元素汇总）。
+        sampling_warnings = [
+            str(item) for item in
+            (getattr(self, "_excel_chain_sampling_warnings", None) or [])]
+        if sampling_warnings:
+            lines.append("地面高程采样诊断（本次生成工作簿时）：")
+            for item in sampling_warnings[:6]:
+                detail = item
+                if detail.startswith("地面高程采样："):
+                    detail = detail[len("地面高程采样："):]
+                lines.append("· " + (detail[:220] + "…" if len(detail) > 220 else detail))
+            if len(sampling_warnings) > 6:
+                lines.append("· …共 {} 条（完整见运行日志）".format(len(sampling_warnings)))
         summary = (report or {}).get("rollback_summary")
         if not dry_run and isinstance(summary, dict) and summary:
             if summary.get("ok"):
@@ -18341,6 +18366,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         setattr(self, "_excel_chain_running", True)
         self._excel_chain_last_report = None
         self._excel_chain_first_failure = ""
+        # 本轮工作簿生成时的「地面高程采样」诊断（失败摘要直接展示，不再只让
+        # 用户去日志里找）；ref_errors 记录 vault 取回阶段为什么没拿到 tif。
+        self._excel_chain_sampling_warnings = []
+        self._excel_chain_ref_errors = []
         self._append_log(
             "{}开始：mode={} db={} apply={} allow_prod={} 工作簿={}".format(
                 label, params.get("mode"), params.get("db"),
@@ -18440,21 +18469,29 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
         try:
             import mup_terrain_elevation_ref as mter
         except Exception as exc:  # noqa: BLE001
-            log("[WARN] 资料库地形只读取回模块不可用：{}".format(exc), "warning")
+            message = "资料库地形只读取回模块不可用：{}".format(exc)
+            self._excel_chain_ref_errors = [message]
+            log("[WARN] {}".format(message), "warning")
             return []
         work_dir = str(params.get("work_dir") or "").strip()
         cache_dir = os.path.join(work_dir, ".elevation_refs") if work_dir else ""
         if not cache_dir:
-            log("[WARN] 高程参考：没有项目文件夹，无法确定缓存目录", "warning")
+            message = "没有项目文件夹，无法确定高程参考缓存目录"
+            self._excel_chain_ref_errors = [message]
+            log("[WARN] 高程参考：{}".format(message), "warning")
             return []
         try:
             result = mter.prepare_elevation_refs(
                 str(params.get("db") or ""), selectors,
                 str(params.get("vault_root") or ""), cache_dir)
         except Exception as exc:  # noqa: BLE001 —— 只读辅助失败不阻断生成
-            log("[WARN] 高程参考：资料库地形取回失败：{}".format(exc), "warning")
+            message = "资料库地形取回失败：{}".format(exc)
+            self._excel_chain_ref_errors = [message]
+            log("[WARN] 高程参考：{}".format(message), "warning")
             return []
-        for error in result.get("errors") or []:
+        self._excel_chain_ref_errors = [
+            str(error) for error in (result.get("errors") or [])]
+        for error in self._excel_chain_ref_errors:
             log("[WARN] 高程参考：{}".format(error), "warning")
         paths = [str(path) for path in (result.get("paths") or []) if path]
         if paths:
@@ -18515,6 +18552,10 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 overrides=overrides)
             for message in result.warnings:
                 log("[WARN] {}".format(message), "warning")
+            # 失败摘要用：地面高程采样为什么没填上（分幅级原因/越界汇总）。
+            self._excel_chain_sampling_warnings = [
+                str(message) for message in result.warnings
+                if str(message).startswith("地面高程采样：")]
             for message in result.missing:
                 log("[MISS] {}".format(message), "system")
             if not result.ok:

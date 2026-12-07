@@ -1092,10 +1092,10 @@ class TestTerrainAdoptVaultFile(unittest.TestCase):
 
 
 class TestGroundElevationSampling(unittest.TestCase):
-    """sample_ground_elevations：最近邻像元、EPSG 闸、NoData、多分幅顺序。"""
+    """sample_ground_elevations：最近邻像元、CRS 换算/闸门、NoData、多分幅顺序。"""
 
     def _dem(self, path, *, values, origin=(100.0, 200.0), scale=10.0,
-             epsg=None, nodata=None):
+             epsg=None, nodata=None, geographic_epsg=None):
         try:
             from PIL import Image
             import numpy as np
@@ -1105,7 +1105,10 @@ class TestGroundElevationSampling(unittest.TestCase):
             33550: (float(scale), float(scale), 0.0),
             33922: (0.0, 0.0, 0.0, float(origin[0]), float(origin[1]), 0.0),
         }
-        if epsg is not None:
+        if geographic_epsg is not None:
+            # 只有地理 GeoKeys（2048），不写 3072：模拟经纬度 GeoTIFF。
+            info[34735] = (1, 1, 0, 1, 2048, 0, 1, int(geographic_epsg))
+        elif epsg is not None:
             info[34735] = (1, 1, 0, 1, 3072, 0, 1, int(epsg))
         if nodata is not None:
             info[42113] = str(nodata)
@@ -1125,15 +1128,56 @@ class TestGroundElevationSampling(unittest.TestCase):
                 [path], [{"label": "B", "x": 110.0, "y": 190.0}])
             self.assertEqual(res2["values"]["B"]["value"], 40.0)
 
-    def test_epsg_mismatch_is_skipped_with_reason(self):
+    def test_geographic_tile_is_converted_to_target_projection(self):
+        """资料库经纬度 tif + 投影机位：只换算采样点，不改变坐标/挂载。"""
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "dem.tif"
-            self._dem(path, values=[[1.0]], epsg=4531)
+            path = Path(tmp) / "dem_deg.tif"
+            lat, lon = 46.43, 129.66
+            self._dem(path, values=[[123.4]], origin=(129.655, 46.435),
+                      scale=0.01, geographic_epsg=4490)
+            x, y = t.tm_forward(lat, lon, t.resolve_epsg_params(4531))
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": x, "y": y}], target_epsg=4531)
+            self.assertAlmostEqual(res["values"]["A"]["value"], 123.4, places=3)
+            self.assertTrue(any("换算到分幅坐标" in note
+                                for note in res["notes"]), res["notes"])
+
+    def test_projected_zone_mismatch_is_converted(self):
+        """同一 CGCS2000 基准、不同 3° 带：按同名椭球换算后仍可采样。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem_zone42.tif"
+            lat, lon = 46.43, 129.66
+            x42, y42 = t.tm_forward(lat, lon, t.resolve_epsg_params(4530))
+            self._dem(path, values=[[66.6]], origin=(x42 - 5.0, y42 + 5.0),
+                      scale=10.0, epsg=4530)
+            x43, y43 = t.tm_forward(lat, lon, t.resolve_epsg_params(4531))
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": x43, "y": y43}], target_epsg=4531)
+            self.assertAlmostEqual(res["values"]["A"]["value"], 66.6, places=3)
+
+    def test_datum_mismatch_is_skipped_with_reason(self):
+        """西安 1980 分幅 vs CGCS2000 目标：不做基准换算（fail-closed）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem_xian.tif"
+            self._dem(path, values=[[1.0]], epsg=2362)
             res = t.sample_ground_elevations(
                 [path], [{"label": "A", "x": 100.0, "y": 200.0}],
-                target_epsg=4528)
+                target_epsg=4531)
             self.assertEqual(res["values"], {})
-            self.assertTrue(any("EPSG:4531" in text and "4528" in text
+            self.assertTrue(any("基准" in text and "Xian1980" in text
+                                for text in res["problems"]), res["problems"])
+
+    def test_unsupported_projection_is_skipped_with_reason(self):
+        """EPSG:2154 不在内置参数表：无法换算，跳过并点名两侧投影。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem_l93.tif"
+            self._dem(path, values=[[1.0]], epsg=2154)
+            res = t.sample_ground_elevations(
+                [path], [{"label": "A", "x": 100.0, "y": 200.0}],
+                target_epsg=4531)
+            self.assertEqual(res["values"], {})
+            self.assertTrue(any("EPSG:2154" in text and "EPSG:4531" in text
+                                and "无法换算" in text
                                 for text in res["problems"]), res["problems"])
 
     def test_nodata_and_out_of_range_are_reported(self):

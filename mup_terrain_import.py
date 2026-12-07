@@ -582,17 +582,6 @@ class ElevationSamplingError(RuntimeError):
     """地形像元采样失败（格式/依赖/定位不支持）；调用方保留显式缺值，不猜。"""
 
 
-def _declared_epsg(meta: GeoTiffMeta) -> Optional[int]:
-    """tif 的投影 EPSG；32767=user-defined 与空值都按「未声明」处理。"""
-    epsg = meta.epsg
-    if epsg in (None, 32767):
-        return None
-    try:
-        return int(epsg)
-    except (TypeError, ValueError):
-        return None
-
-
 # MUP 内置投影目录（MTDGisTools.Resources.ProjectionList，REA 2026-11-26）已确认存在的
 # 地理坐标系：4326 WGS84、4610 Xian 1980、4214 Beijing 1954。目录里 **没有 4490**
 # （CGCS2000 地理坐标），所以经纬度 tif 按 4326 登记，不能回显 4490。
@@ -765,12 +754,110 @@ def _is_nodata(value: float, nodata: Optional[float]) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class _SamplingCrs:
+    """采样用的坐标参考（仅做最近邻像元换算，不写库、不改挂载）。
+
+    params 是内置横轴墨卡托参数（projected 时）；geographic=True 表示经纬度
+    （x=经度、y=纬度）。supported=False 表示 EPSG 不在内置参数表，无法与其它
+    投影换算（仍可按原坐标采样，若目标恰好同一投影）。
+    """
+
+    label: str
+    datum: str = ""
+    params: Optional[tuple] = None
+    geographic: bool = False
+    supported: bool = True
+
+
+def _sampling_crs_for_epsg(epsg: int) -> _SamplingCrs:
+    value = int(epsg)
+    params = SUPPORTED_TM_PARAMS.get(value)
+    if params is not None:
+        return _SamplingCrs("EPSG:{}".format(value), str(params[0]), params)
+    if value in GEOGRAPHIC_EPSGS:
+        return _SamplingCrs("EPSG:{}".format(value), GEOGRAPHIC_EPSGS[value],
+                            geographic=True)
+    return _SamplingCrs("EPSG:{}".format(value), supported=False)
+
+
+def _tile_sampling_crs(meta: GeoTiffMeta) -> tuple[Optional[_SamplingCrs], str]:
+    """分幅自身能声明的 CRS；第二项是「推断/假定」说明（空=无）。
+
+    顺序：GeoKeys 声明（projected/geographic）→ user-defined 完整 TM 参数 →
+    未声明但角点量级像经纬度（**推断**，显式返回说明）。都没有 → None，调用方
+    按「与元素同一投影」假定（沿用旧口径，不静默）。
+    """
+    declared = detect_tif_epsg(meta)
+    if declared is not None:
+        return _sampling_crs_for_epsg(declared), ""
+    params = _params_from_geokeys(meta.geokeys)
+    if params is not None:
+        return _SamplingCrs("tif 自定义 TM 参数", str(params[0]), params), ""
+    if _bbox_looks_geographic(meta):
+        return (_SamplingCrs("经纬度（角点推断）", geographic=True),
+                "未声明投影但角点是经纬度量级，按经纬度换算采样")
+    return None, ""
+
+
+def _datum_key(spec) -> str:
+    """椭球/基准的实践分组：WGS84 与 CGCS2000 视为同一组（差异厘米级）。"""
+    if isinstance(spec, str):
+        name = spec.replace(" ", "")
+        if name in ("WGS84", "CGCS2000"):
+            return "modern"
+        if name.startswith("Xian"):
+            return "xian"
+        if name.startswith("Beijing"):
+            return "beijing"
+        pair = _ELLIPSOIDS.get(spec)
+        if pair is None:
+            return ""
+        spec = pair
+    try:
+        a, rf = float(spec[0]), float(spec[1])
+    except (TypeError, ValueError, IndexError):
+        return ""
+    if abs(a - 6378137.0) < 1.0 and abs(rf - 298.2572) < 0.01:
+        return "modern"
+    if abs(a - 6378140.0) < 1.0:
+        return "xian"
+    if abs(a - 6378245.0) < 5.0:
+        return "beijing"
+    return "custom:{:.3f}".format(a)
+
+
+def _crs_datum_key(crs: _SamplingCrs) -> str:
+    return _datum_key(crs.params[0]) if crs.params is not None else _datum_key(crs.datum)
+
+
+def _transform_xy(x: float, y: float, src: _SamplingCrs,
+                  dst: _SamplingCrs) -> Optional[tuple[float, float]]:
+    """目标坐标 → 分幅坐标（只做同名基准的 TM/经纬度换算）。"""
+    if src.geographic and dst.geographic:
+        return x, y
+    if src.geographic:
+        lat, lon = y, x
+    else:
+        fixed = _tm_inverse_refined(x, y, src.params)
+        lat, lon = fixed if fixed is not None else tm_inverse(x, y, src.params)
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
+    if dst.geographic:
+        return lon, lat
+    tx, ty = tm_forward(lat, lon, dst.params)
+    if not (math.isfinite(tx) and math.isfinite(ty)):
+        return None
+    return tx, ty
+
+
 def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
     """从项目地形 tif 采样每个 (label, x, y) 的地面高程（只读，不写任何文件）。
 
     多分幅时按 tif_paths 顺序取第一个覆盖该点的分幅（调用方把项目实测层放前）。
-    EPSG 闸：tif 声明了 EPSG 且与 target_epsg 不同 → 该分幅被拒绝并记录原因；
-    tif 未声明 EPSG → 按「与元素同一投影」假定并记录提示（不静默）。
+    CRS 闸：tif 与 target_epsg 的投影不同且同属内置参数表、基准相同 → 仅把
+    **采样点**换算到分幅坐标（不写回任何坐标）；基准不同或投影不在参数表 →
+    跳过该分幅并记录原因；tif 未声明 EPSG → 按「与元素同一投影」假定并提示。
     返回 {"values": {label: {"value": float, "tif": basename}},
           "notes": [...], "problems": [...], "used_tifs": [...]}；
     调用方负责把 problems 变成可见告警，并只在 values 命中时填高程。
@@ -807,9 +894,10 @@ def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
             target = int(target_epsg)
         except (TypeError, ValueError):
             problems.append("目标 EPSG 不是整数: {!r}".format(target_epsg))
+    target_crs = _sampling_crs_for_epsg(target) if target is not None else None
 
     seen_paths: set[str] = set()
-    tiles: list[GeoTiffMeta] = []
+    tiles: list[tuple[GeoTiffMeta, Optional[_SamplingCrs]]] = []
     for path in tif_paths or []:
         text = str(path or "").strip()
         if not text:
@@ -827,20 +915,47 @@ def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
             problems.append("地形元数据无法解析（{}）: {}".format(parsed.message, candidate.name))
             continue
         meta = parsed.data["meta_obj"]
-        tif_epsg = _declared_epsg(meta)
-        if target is not None and tif_epsg is not None and tif_epsg != target:
-            problems.append(
-                "地形 {} 的 EPSG:{} 与目标 EPSG:{} 不一致（不做无投影换算），已跳过该分幅"
-                .format(candidate.name, tif_epsg, target))
-            continue
-        if tif_epsg is None:
+        tile_crs, inferred = _tile_sampling_crs(meta)
+        if inferred:
+            notes.append("地形 {}：{}".format(candidate.name, inferred))
+        transform = None
+        if tile_crs is None:
             notes.append(
                 "地形 {} 未声明 EPSG：按与元素坐标同一投影假定采样（请人工确认）"
                 .format(candidate.name))
-        tiles.append(meta)
+        elif target_crs is not None and tile_crs.label != target_crs.label:
+            if not (tile_crs.supported and target_crs.supported):
+                problems.append(
+                    "地形 {} 的 {} 与目标 {} 无法换算（不在同一内置投影参数表），"
+                    "已跳过该分幅".format(candidate.name, tile_crs.label,
+                                          target_crs.label))
+                continue
+            src_key, tile_key = _crs_datum_key(target_crs), _crs_datum_key(tile_crs)
+            if src_key and tile_key and src_key != tile_key:
+                problems.append(
+                    "地形 {} 的基准（{}）与目标 EPSG:{} 的基准不同，不做基准换算，"
+                    "已跳过该分幅".format(
+                        candidate.name, tile_crs.datum or tile_crs.label, target))
+                continue
+            transform = tile_crs
+            notes.append(
+                "地形 {}：文件投影 {} 与目标 EPSG:{} 不同，已按同名基准把采样点"
+                "换算到分幅坐标（仅采样用）".format(
+                    candidate.name, tile_crs.label, target))
+        elif tile_crs is not None and target_crs is None:
+            if tile_crs.geographic:
+                # 目标投影未知时不能断言坐标口径；按原坐标直通尝试（若元素本来
+                # 就是经纬度仍能命中），越界会由逐点 problem 说明。
+                notes.append(
+                    "地形 {} 是经纬度 tif，但目标 EPSG 未知：按原坐标直通尝试采样"
+                    "（未做投影换算）".format(candidate.name))
+            else:
+                notes.append(
+                    "地形 {}：目标 EPSG 未知，未核对投影差异".format(candidate.name))
+        tiles.append((meta, transform))
 
     pending = list(normalized)
-    for meta in tiles:
+    for meta, transform in tiles:
         if not pending:
             break
         try:
@@ -850,7 +965,17 @@ def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
             continue
         still_pending = []
         for label, x, y in pending:
-            coords = _pixel_coords(meta, x, y)
+            sample_x, sample_y = x, y
+            if transform is not None:
+                moved = _transform_xy(x, y, target_crs, transform)
+                if moved is None:
+                    problems.append(
+                        "点 {} 的坐标无法换算到分幅 {} 的投影".format(
+                            label, meta.path.name))
+                    still_pending.append((label, x, y))
+                    continue
+                sample_x, sample_y = moved
+            coords = _pixel_coords(meta, sample_x, sample_y)
             if coords is None:
                 still_pending.append((label, x, y))
                 continue

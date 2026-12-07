@@ -519,6 +519,18 @@ class TestBuildRowsMapping(unittest.TestCase):
                         warnings)
         self.assertFalse(any("没有高程来源" in text for text in missing), missing)
 
+    def test_elevation_ref_candidates_not_accepted_are_reported(self):
+        """取回路径没进采样池（后缀/存在性不符）要显式告警，不静默当作没给。"""
+        summary = _summary(terrain_file=None, terrain_candidates=[])
+        layers = [{"kind": "library", "selector": "geo-1", "title": "分幅A"}]
+        rows, warnings, missing, errors = fill.build_rows(
+            summary, SYNTH_POINTS,
+            {"terrain_layers": layers,
+             "elevation_tifs": [os.path.join(tempfile.gettempdir(),
+                                             "missing_ref.tif")]})
+        self.assertEqual(errors, [])
+        self.assertTrue(any("全部未被接受" in text for text in warnings), warnings)
+
     def test_mapping_row_corners(self):
         row = self.rows["mapping"][0]
         self.assertEqual(row["site"], "SYNTH")

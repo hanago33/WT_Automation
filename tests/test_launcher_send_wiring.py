@@ -228,6 +228,26 @@ class TestPlainSummary(unittest.TestCase):
         self.assertNotIn("作业号：78,4242", text)
         self.assertIn("后台 Mapping 进程 pid：4242", text)
 
+    def test_failed_summary_shows_ground_elevation_sampling_reasons(self):
+        """高程采样失败原因进失败摘要，不再只让用户去主窗口日志里找。"""
+        app = self._app()
+        app._excel_chain_sampling_warnings = [
+            "地面高程采样：地形 a.tif 的 EPSG:2154 与目标 EPSG:4531 无法换算"
+            "（不在同一内置投影参数表），已跳过该分幅",
+            "地面高程采样：22 个元素不在任何候选地形 tif 的覆盖范围或落在 NoData"
+            "（CS1801、18CS_F1）",
+        ]
+        app._wizard_last_blocker = "[WARN] [预检-blocking] 综合 seed 缺地面高程"
+        report = {"mode": "apply", "ok": False,
+                  "steps": [{"sheet": "synthesis", "status": "failed",
+                             "reason": "综合预检 blocking"}],
+                  "warnings": []}
+        text = app._wizard_plain_summary(3, report)
+        self.assertIn("地面高程采样诊断（本次生成工作簿时）", text)
+        self.assertIn("EPSG:2154", text)
+        self.assertIn("22 个元素", text)
+        self.assertNotIn("地面高程采样：地形", text)   # 摘要里去掉重复前缀
+
 
 class TestSendCheckboxes(unittest.TestCase):
     @classmethod

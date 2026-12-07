@@ -4595,16 +4595,26 @@ def _terrain_sampling_hint(tables: dict) -> str:
         return "本次工作簿没有地形行，生成器没有地面高程采样来源"
     if all(not str(row.get("tif") or "").strip() for row in rows):
         return ("本次地形全部来自资料库条目（geodata）；[文件] 条目构建时会经确认后"
-                "只读取回 tif 采样（请查看运行日志的「高程参考」是否报错），[在线] "
-                "OGC 流没有可下载文件。仍缺高程时，请提供一份覆盖全部机位的本地 DEM "
-                "仅用于采样（不改变挂载计划）")
+                "只读取回 tif 采样（失败摘要会列出「资料库地形取回诊断 / 地面高程"
+                "采样诊断」），[在线] OGC 流没有可下载文件。仍缺高程时，请提供一份"
+                "覆盖全部机位的本地 DEM 仅用于采样（不改变挂载计划）")
     return ""
 
 
 def _seed_gap_detail(tables: dict, gaps: list[tuple[str, str]],
                      fallback: str = "") -> str:
+    # 标准版式有 -m1 与 -Mapping 两个 seed 行，元素缺口按站点算出来完全一样；
+    # 逐进去重，避免同一个站点的长清单在阻断文案里重复两遍。
+    seen: set[tuple[str, str]] = set()
+    unique: list[tuple[str, str]] = []
+    for site, reason in gaps:
+        key = (site, reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append((site, reason))
     detail = "；".join("站点「{}」{}".format(site, reason)
-                      for site, reason in gaps) or fallback
+                      for site, reason in unique) or fallback
     hint = _terrain_sampling_hint(tables)
     return "{}。{}".format(detail, hint) if hint else detail
 
@@ -4618,7 +4628,7 @@ def _annotate_seed_blocking(blocking: list[dict], detail: str) -> list[dict]:
             clone = dict(item)
             clone["message"] = (
                 "{}。零综合首种子无法从零建卡：{}。请确认资料库 [文件] 地形已允许"
-                "只读取回（见运行日志「高程参考」），或提供覆盖全部机位的本地 DEM "
+                "只读取回（见失败摘要「地形取回 / 高程采样诊断」），或提供覆盖全部机位的本地 DEM "
                 "仅用于采样（不改变挂载计划），或补齐 CFT信息.txt 的测风塔高程后"
                 "重新生成工作簿；也可以勾选「跳过综合分析」先完成其余环节".format(
                     str(item.get("message") or "").rstrip("。"), detail))

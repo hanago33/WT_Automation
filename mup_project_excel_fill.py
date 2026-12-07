@@ -1281,8 +1281,9 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     # 资料库地形文件条目的只读参考 tif：仅追加到采样池，**不写 terrain 行、不改
     # 挂载计划**。调用方（Launcher）在用户确认后从 vault 取回并校验，路径经
     # overrides["elevation_tifs"] 传入。
+    ref_candidates = _file_list(overrides, "elevation_tifs")
     ref_added = 0
-    for candidate in _file_list(overrides, "elevation_tifs"):
+    for candidate in ref_candidates:
         before = len(terrain_tifs)
         _add_terrain_tif(candidate)
         if len(terrain_tifs) > before:
@@ -1291,6 +1292,14 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
         warnings.append(
             "地面高程采样：使用资料库只读取回的 {} 份地形 tif（仅采样，不参与挂载）"
             .format(ref_added))
+    elif ref_candidates:
+        # 取回阶段说成功、这里却一份都没进采样池：只可能是路径后缀/存在性不符。
+        warnings.append(
+            "地面高程采样：资料库只读参考 tif 全部未被接受（需 .tif/.tiff 且文件存在），"
+            "候选 {} 份：{}".format(
+                len(ref_candidates),
+                "、".join(str(item) for item in ref_candidates[:4])
+                + ("…" if len(ref_candidates) > 4 else "")))
 
     missing_ground = [row for row in element_mast_turbine
                       if row.get("ground-elevation") is None]
@@ -1313,8 +1322,27 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
             filled += 1
         for note in sampled.get("notes") or []:
             warnings.append("地面高程采样：" + note)
-        for problem in sampled.get("problems") or []:
-            warnings.append("地面高程采样：" + problem)
+        # 逐点「越界/NoData」在分幅多、机位多时会刷满日志；压成一条带元素名的
+        # 汇总，分幅级原因（EPSG/基准/解析/像元类型）仍逐条保留。
+        problems = [str(item) for item in (sampled.get("problems") or [])]
+        uncovered = [item for item in problems if "不在任何候选地形 tif" in item]
+        for problem in problems:
+            if problem not in uncovered:
+                warnings.append("地面高程采样：" + problem)
+        if uncovered:
+            uncovered_labels = []
+            for text in uncovered:
+                match = re.match(r"点 (\S+) ", text)
+                if match:
+                    uncovered_labels.append(match.group(1))
+            names = ""
+            if uncovered_labels:
+                names = "（{}）".format(
+                    "、".join(uncovered_labels[:8])
+                    + ("…" if len(uncovered_labels) > 8 else ""))
+            warnings.append(
+                "地面高程采样：{} 个元素不在任何候选地形 tif 的覆盖范围或落在 NoData{}"
+                .format(len(uncovered), names))
         if filled:
             warnings.append(
                 "地面高程采样：{} 个元素的地面高程由地形 tif 采样并写入 element 表"
