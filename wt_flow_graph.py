@@ -520,3 +520,19 @@ class FlowGraphWindow(tk.Toplevel):
                     field("候选项",
                           ", ".join([str(o) for o in c["optionValues"]]),
                           color=self.theme["muted"], indent=1)
+
+
+def open_flow_graph(parent, base_dir, default_section="comprehensive",
+                    theme=None, flow_data=None, on_node_click=None):
+    """优先使用 PySide6 打开流程链路可视化窗口，不可用时回退 Tk 版。"""
+    try:
+        import wt_flow_graph_qt as _fg_qt
+        if _fg_qt.is_qt_available():
+            return _fg_qt.open_flow_graph_qt(
+                parent, base_dir, default_section=default_section,
+                theme=theme, flow_data=flow_data, on_node_click=on_node_click)
+    except Exception:  # noqa: BLE001 —— Qt 不可用/初始化失败时回退 Tk
+        pass
+    return FlowGraphWindow(
+        parent, base_dir, default_section=default_section,
+        theme=theme, flow_data=flow_data, on_node_click=on_node_click)

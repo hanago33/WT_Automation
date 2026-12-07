@@ -12414,7 +12414,7 @@ class FlowEditorApp:
         """打开当前流程的可视化拓扑图，支持点击节点双向定位。"""
         try:
             import wt_flow_graph
-            win = wt_flow_graph.FlowGraphWindow(
+            win = wt_flow_graph.open_flow_graph(
                 self.root,
                 base_dir=BASE_DIR,
                 flow_data=self.flow_definition,
