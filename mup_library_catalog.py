@@ -268,6 +268,31 @@ def _decode_text_token(tok: Any) -> Optional[str]:
         return text          # 非 hex 形状：保留原值，不猜
 
 
+def _hex_text_expr(col: str) -> str:
+    """代码页无关的 UTF-16LE hex 读回表达式，配合 `_decode_text_token` 使用。"""
+    return (
+        f"CASE WHEN {col} IS NULL THEN 'NULL' "
+        f"ELSE CONVERT(varchar(max), CONVERT(varbinary(max), {col}), 2) END"
+    )
+
+
+# 指向 dbo.Files.Id 的全部外键（表, 列）。引用检查与删除守卫都从这里生成。
+_FILES_REF_TABLES: tuple[tuple[str, str], ...] = (
+    ("CFDInputFiles", "FileId"),
+    ("CFDResultFiles", "FileId"),
+    ("DataSource", "File_Id"),
+    ("DocumentCollection_Files", "FileId"),
+    ("EnvironmentData", "CorrespondenceFile_Id"),
+    ("Files", "ParentFile_Id"),
+    ("GeoData", "File_Id"),
+    ("OPTWTLInputFiles", "File_Id"),
+    ("OPTWTLResultFiles", "File_Id"),
+    ("WRAnalysisInputFiles", "FileId"),
+    ("WRAnalysisResultFiles", "FileId"),
+    ("WTType", "Image_Id"),
+)
+
+
 def _owner_login_map(db: str) -> dict[str, str]:
     """一次查询 `Identities` 建立 OwnerId → Login 映射，避免 N+1。"""
     try:
@@ -1014,6 +1039,8 @@ def check_geodata_references(db: str, geodata_id: str) -> list[ReferenceItem]:
             ("WRAnalysisResultFiles", "FileId", "wra_file", "WRA 结果文件"),
             ("OPTWTLInputFiles", "File_Id", "opt_file", "OPT 输入文件"),
             ("OPTWTLResultFiles", "File_Id", "opt_file", "OPT 结果文件"),
+            ("DocumentCollection_Files", "FileId", "doc_file", "文档集合链接"),
+            ("Files", "ParentFile_Id", "parent_file", "其它 Files 行的父文件"),
         ):
             rlist = mw._query_rows(db, f"SELECT COUNT(*) FROM dbo.{tbl} WHERE {col} = {flit};") or []
             cnt = _int_or(rlist[0][0], 0) if rlist and rlist[0] else 0
@@ -1028,6 +1055,25 @@ def check_geodata_references(db: str, geodata_id: str) -> list[ReferenceItem]:
                         note=desc,
                     )
                 )
+
+        wt_img_rows = mw._query_rows(
+            db,
+            f"SELECT Id, {_hex_text_expr('Name')} FROM dbo.WTType WHERE Image_Id = {flit};",
+        ) or []
+        for row in wt_img_rows:
+            row = list(row) + [""] * (2 - len(row))
+            wt_id = _text(row[0])
+            wt_name = _decode_text_token(row[1]) or ""
+            refs.append(
+                ReferenceItem(
+                    source_type="turbine_image",
+                    table="WTType",
+                    record_id=wt_id,
+                    label=wt_name or wt_id,
+                    hard=True,
+                    note="风机机型图片",
+                )
+            )
 
         other_g = mw._query_rows(
             db,
@@ -1069,11 +1115,30 @@ def check_geodata_references(db: str, geodata_id: str) -> list[ReferenceItem]:
                 )
             )
 
+        other_s = mw._query_rows(
+            db,
+            f"SELECT Id, {_hex_text_expr('Title')} FROM dbo.GeoData WHERE OGCStream_Id = {slit} AND Id <> {mw._sql_literal(gid)};",
+        ) or []
+        for row in other_s:
+            row = list(row) + [""] * (2 - len(row))
+            og_id = _text(row[0])
+            og_title = _decode_text_token(row[1]) or ""
+            refs.append(
+                ReferenceItem(
+                    source_type="shared_stream",
+                    table="GeoData",
+                    record_id=og_id,
+                    label=og_title or og_id,
+                    hard=True,
+                    note="其它地理条目共用同一在线流",
+                )
+            )
+
     return refs
 
 
 def check_turbine_references(db: str, wt_type_id: str) -> list[ReferenceItem]:
-    """检查风机机型是否被 `WRAWTType`（综合计算快照）或 `OPTWTLWTType` 引用。"""
+    """检查风机机型是否被 `WRAWTType`（综合计算快照）或 `OPTWTLWTType` 引用（含共享集合软引用）。"""
     tid = _text(wt_type_id)
     if not tid:
         return []
@@ -1115,6 +1180,52 @@ def check_turbine_references(db: str, wt_type_id: str) -> list[ReferenceItem]:
                 note="微观选址优化机型快照引用",
             )
         )
+
+    coll_rows = mw._query_rows(
+        db,
+        "SELECT TOP 1 "
+        "ISNULL(PowerCurves_Id,''), ISNULL(ThrustCurves_Id,''), ISNULL(Design_Id,''), "
+        "ISNULL(WTTypeHubCollection_Id,''), ISNULL(Certification_Id,''), "
+        "ISNULL(NoisesFrequencyCurves_Id,''), ISNULL(NoisesWindSpeedCurves_Id,'') "
+        f"FROM dbo.WTType WHERE Id = {lit};",
+    ) or []
+    if coll_rows:
+        c = list(coll_rows[0]) + [""] * (7 - len(coll_rows[0]))
+        pcoll, tcoll, design_id, hcoll, cert_id, nfreq_id, nws_id = [_text(x) for x in c[:7]]
+        shared_checks: list[tuple[str, str, str, str, str]] = []
+        for cid in dict.fromkeys(x for x in (pcoll, tcoll, nfreq_id, nws_id) if x):
+            clit = mw._sql_literal(cid)
+            shared_checks.append(("WRAWTType", f"(PowerCurves_Id = {clit} OR ThrustCurves_Id = {clit})", "wra_shared_curves", cid, "曲线集合"))
+            shared_checks.append(("OPTWTLWTType", f"(PowerCurves_Id = {clit} OR ThrustCurves_Id = {clit})", "opt_shared_curves", cid, "曲线集合"))
+        if design_id:
+            dlit = mw._sql_literal(design_id)
+            shared_checks.append(("WRAWTType", f"Design_Id = {dlit}", "wra_shared_design", design_id, "设计集合"))
+            shared_checks.append(("OPTWTLWTType", f"Design_Id = {dlit}", "opt_shared_design", design_id, "设计集合"))
+        if hcoll:
+            hlit = mw._sql_literal(hcoll)
+            shared_checks.append(("OPTWTLWTType", f"WTTypeHubCollection_Id = {hlit}", "opt_shared_hub", hcoll, "轮毂集合"))
+        if cert_id:
+            clit = mw._sql_literal(cert_id)
+            shared_checks.append(("WRAWTType", f"Certification_Id = {clit}", "wra_shared_cert", cert_id, "认证集合"))
+
+        for tbl, pred, stype, cid, kind_label in shared_checks:
+            cnt_rows = mw._query_rows(
+                db,
+                f"SELECT COUNT(*) FROM dbo.{tbl} WHERE {pred} AND ISNULL(WindTurbineTypeId, '') <> {lit};",
+            ) or []
+            cnt = _int_or(cnt_rows[0][0], 0) if cnt_rows and cnt_rows[0] else 0
+            if cnt > 0:
+                refs.append(
+                    ReferenceItem(
+                        source_type=stype,
+                        table=tbl,
+                        record_id=cid,
+                        label=f"{kind_label} {cid} ({cnt} 条)",
+                        hard=False,
+                        note=f"共享集合仍被 {cnt} 个其它快照使用，删除时保留不删",
+                    )
+                )
+
     return refs
 
 
@@ -1395,54 +1506,94 @@ def _build_weather_delete_sql(db: str, cid: str) -> str:
     )
 
 
+def _build_files_delete_sql(
+    file_id: str,
+    *,
+    exclude_table: str = "",
+    exclude_id: str = "",
+) -> str:
+    """生成带全外键 NOT EXISTS 守卫的 `dbo.Files` 删除语句。"""
+    flit = mw._sql_literal(file_id)
+    xlit = mw._sql_literal(exclude_id) if exclude_id else ""
+    ordered = sorted(_FILES_REF_TABLES, key=lambda item: (0 if item[0] == exclude_table else 1))
+    clauses: list[str] = []
+    for tbl, col in ordered:
+        if tbl == exclude_table and xlit:
+            clauses.append(f"NOT EXISTS (SELECT 1 FROM dbo.{tbl} WHERE {col} = {flit} AND Id <> {xlit})")
+        else:
+            clauses.append(f"NOT EXISTS (SELECT 1 FROM dbo.{tbl} WHERE {col} = {flit})")
+    return "IF " + " AND ".join(clauses) + f" DELETE FROM dbo.Files WHERE Id = {flit};"
+
+
 def _build_geodata_delete_sql(db: str, gid: str, file_id: str) -> str:
     glit = mw._sql_literal(gid)
     lines = [_TX_PREFIX.rstrip("\n"), f"DELETE FROM dbo.GeoData WHERE Id = {glit};"]
     if file_id:
-        flit = mw._sql_literal(file_id)
-        # 仅在没有任何 GeoData / 其他业务表引用该 Files 行时清理孤立 Files 记录
-        lines.append(
-            f"IF NOT EXISTS (SELECT 1 FROM dbo.GeoData WHERE File_Id = {flit}) "
-            f"AND NOT EXISTS (SELECT 1 FROM dbo.DataSource WHERE File_Id = {flit}) "
-            f"AND NOT EXISTS (SELECT 1 FROM dbo.Files WHERE ParentFile_Id = {flit}) "
-            f"DELETE FROM dbo.Files WHERE Id = {flit};"
-        )
+        # 仅在没有任何其它 GeoData / 业务表引用该 Files 行时清理孤立 Files 记录
+        lines.append(_build_files_delete_sql(file_id, exclude_table="GeoData", exclude_id=gid))
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 
 
-def _build_turbine_delete_sql(tid: str, design_id: str, pcoll: str, tcoll: str, hcoll: str) -> str:
+def _build_turbine_delete_sql(
+    tid: str, design_id: str, pcoll: str, tcoll: str, hcoll: str,
+    cert_id: str = "", doc_id: str = "", image_id: str = "",
+    nfreq_id: str = "", nws_id: str = "",
+) -> str:
+    # 删序与 mup_turbine_import.py 写者回滚同口径（版本→产能→主表→曲线→设计→认证→轮毂→文档集合→图片）；改动需同步该回滚
     lit = mw._sql_literal(tid)
     lines = [
         _TX_PREFIX.rstrip("\n"),
         f"DELETE FROM dbo.WTTypeVersion WHERE WTType_Id = {lit};",
+        f"DELETE FROM dbo.WTTypeManufacturerProductivity WHERE WTType_Id = {lit};",
+        f"DELETE FROM dbo.WTTypeFactoryProductivity WHERE WTType_Id = {lit};",
         f"DELETE FROM dbo.WTType WHERE Id = {lit};",
     ]
-    for cid in {c for c in (pcoll, tcoll) if c}:
+    for cid in dict.fromkeys(c for c in (pcoll, tcoll, nfreq_id, nws_id) if c):
         clit = mw._sql_literal(cid)
         lines.append(
-            f"IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE PowerCurves_Id={clit} OR ThrustCurves_Id={clit}) "
-            f"AND NOT EXISTS (SELECT 1 FROM dbo.WRAWTType WHERE PowerCurves_Id={clit} OR ThrustCurves_Id={clit}) "
-            f"AND NOT EXISTS (SELECT 1 FROM dbo.OPTWTLWTType WHERE PowerCurves_Id={clit} OR ThrustCurves_Id={clit}) "
-            f"BEGIN DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id={clit}; "
-            f"DELETE FROM dbo.WTTypeCurveCollection WHERE Id={clit}; END;"
-        )
-    if hcoll:
-        hlit = mw._sql_literal(hcoll)
-        lines.append(
-            f"IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE WTTypeHubCollection_Id={hlit}) "
-            f"AND NOT EXISTS (SELECT 1 FROM dbo.OPTWTLWTType WHERE WTTypeHubCollection_Id={hlit}) "
-            f"BEGIN DELETE FROM dbo.WTTypeHub WHERE WTTypeHubCollection_Id={hlit} OR DefaultWTTypeHubCollection_Id={hlit}; "
-            f"DELETE FROM dbo.WTTypeHubCollection WHERE Id={hlit}; END;"
+            f"IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE PowerCurves_Id = {clit} "
+            f"OR ThrustCurves_Id = {clit} OR NoisesFrequencyCurves_Id = {clit} "
+            f"OR NoisesWindSpeedCurves_Id = {clit}) "
+            f"AND NOT EXISTS (SELECT 1 FROM dbo.WRAWTType WHERE PowerCurves_Id = {clit} OR ThrustCurves_Id = {clit}) "
+            f"AND NOT EXISTS (SELECT 1 FROM dbo.OPTWTLWTType WHERE PowerCurves_Id = {clit} OR ThrustCurves_Id = {clit}) "
+            f"BEGIN DELETE FROM dbo.WTTypeCurve WHERE WTTypeCurveCollection_Id = {clit}; "
+            f"DELETE FROM dbo.WTTypeCurveCollection WHERE Id = {clit}; END;"
         )
     if design_id:
         dlit = mw._sql_literal(design_id)
         lines.append(
-            f"IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE Design_Id={dlit}) "
-            f"AND NOT EXISTS (SELECT 1 FROM dbo.WRAWTType WHERE Design_Id={dlit}) "
-            f"AND NOT EXISTS (SELECT 1 FROM dbo.OPTWTLWTType WHERE Design_Id={dlit}) "
-            f"DELETE FROM dbo.WTTypeDesign WHERE Id={dlit};"
+            f"IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE Id <> {lit} AND Design_Id = {dlit}) "
+            f"AND NOT EXISTS (SELECT 1 FROM dbo.WRAWTType WHERE Design_Id = {dlit}) "
+            f"AND NOT EXISTS (SELECT 1 FROM dbo.OPTWTLWTType WHERE Design_Id = {dlit}) "
+            f"DELETE FROM dbo.WTTypeDesign WHERE Id = {dlit};"
         )
+    if cert_id:
+        clit = mw._sql_literal(cert_id)
+        lines.append(
+            f"IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE Id <> {lit} AND Certification_Id = {clit}) "
+            f"AND NOT EXISTS (SELECT 1 FROM dbo.WRAWTType WHERE Certification_Id = {clit}) "
+            f"DELETE FROM dbo.WTTypeCertification WHERE Id = {clit};"
+        )
+    if hcoll:
+        hlit = mw._sql_literal(hcoll)
+        lines.append(
+            f"IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE Id <> {lit} AND WTTypeHubCollection_Id = {hlit}) "
+            f"AND NOT EXISTS (SELECT 1 FROM dbo.OPTWTLWTType WHERE WTTypeHubCollection_Id = {hlit}) "
+            f"BEGIN DELETE FROM dbo.WTTypeHub WHERE WTTypeHubCollection_Id = {hlit} OR DefaultWTTypeHubCollection_Id = {hlit}; "
+            f"DELETE FROM dbo.WTTypeHubCollection WHERE Id = {hlit}; END;"
+        )
+    if doc_id:
+        dlit = mw._sql_literal(doc_id)
+        lines.append(
+            f"IF NOT EXISTS (SELECT 1 FROM dbo.WTType WHERE Id <> {lit} AND Documents_Id = {dlit}) "
+            f"AND NOT EXISTS (SELECT 1 FROM dbo.WTTypeFactories WHERE WTTypeDocumentCollection_Id = {dlit}) "
+            f"AND NOT EXISTS (SELECT 1 FROM dbo.WTTypeManufacturer WHERE Documents_Id = {dlit}) "
+            f"BEGIN DELETE FROM dbo.DocumentCollection_Files WHERE DocumentCollectionId = {dlit}; "
+            f"DELETE FROM dbo.WTTypeDocumentCollection WHERE Id = {dlit}; END;"
+        )
+    if image_id:
+        lines.append(_build_files_delete_sql(image_id, exclude_table="WTType", exclude_id=tid))
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 
@@ -1483,43 +1634,50 @@ def safe_delete_item(
     if k == "weather":
         rows = mw._query_rows(
             db_name,
-            f"SELECT TOP 1 {mel.sql_text_expr('Name')}, ISNULL(CAST(AccessLevel AS varchar(10)),'-1') "
+            f"SELECT TOP 1 {_hex_text_expr('Name')}, ISNULL(CAST(AccessLevel AS varchar(10)),'-1') "
             f"FROM dbo.Climatologies WHERE Id = {mw._sql_literal(iid)};",
         ) or []
         if not rows:
             return MutationResult(False, "NOT_FOUND", f"未找到气象条目 Id={iid}", k, iid, apply=apply)
-        item_name = _text(rows[0][0])
+        item_name = _decode_text_token(rows[0][0]) or ""
         acc = _int_or(rows[0][1] if len(rows[0]) > 1 else -1, -1)
     elif k == "geodata":
         rows = mw._query_rows(
             db_name,
-            f"SELECT TOP 1 {mel.sql_text_expr('Title')}, ISNULL(CAST(AccessLevel AS varchar(10)),'-1'), "
+            f"SELECT TOP 1 {_hex_text_expr('Title')}, ISNULL(CAST(AccessLevel AS varchar(10)),'-1'), "
             "ISNULL(File_Id,''), ISNULL(OGCStream_Id,'') "
             f"FROM dbo.GeoData WHERE Id = {mw._sql_literal(iid)};",
         ) or []
         if not rows:
             return MutationResult(False, "NOT_FOUND", f"未找到地理信息条目 Id={iid}", k, iid, apply=apply)
         r = list(rows[0]) + [""] * (4 - len(rows[0]))
-        item_name = _text(r[0])
+        item_name = _decode_text_token(r[0]) or ""
         acc = _int_or(r[1], -1)
         extra = {"file_id": _text(r[2]), "ogc_stream_id": _text(r[3])}
     else:
         rows = mw._query_rows(
             db_name,
-            f"SELECT TOP 1 {mel.sql_text_expr('Name')}, ISNULL(CAST(AccessLevel AS varchar(10)),'-1'), "
-            "ISNULL(Design_Id,''), ISNULL(PowerCurves_Id,''), ISNULL(ThrustCurves_Id,''), ISNULL(WTTypeHubCollection_Id,'') "
+            f"SELECT TOP 1 {_hex_text_expr('Name')}, ISNULL(CAST(AccessLevel AS varchar(10)),'-1'), "
+            "ISNULL(Design_Id,''), ISNULL(PowerCurves_Id,''), ISNULL(ThrustCurves_Id,''), "
+            "ISNULL(WTTypeHubCollection_Id,''), ISNULL(Certification_Id,''), ISNULL(Documents_Id,''), "
+            "ISNULL(Image_Id,''), ISNULL(NoisesFrequencyCurves_Id,''), ISNULL(NoisesWindSpeedCurves_Id,'') "
             f"FROM dbo.WTType WHERE Id = {mw._sql_literal(iid)};",
         ) or []
         if not rows:
             return MutationResult(False, "NOT_FOUND", f"未找到风机机型条目 Id={iid}", k, iid, apply=apply)
-        r = list(rows[0]) + [""] * (6 - len(rows[0]))
-        item_name = _text(r[0])
+        r = list(rows[0]) + [""] * (11 - len(rows[0]))
+        item_name = _decode_text_token(r[0]) or ""
         acc = _int_or(r[1], -1)
         extra = {
             "design_id": _text(r[2]),
             "power_coll_id": _text(r[3]),
             "thrust_coll_id": _text(r[4]),
             "hub_coll_id": _text(r[5]),
+            "cert_id": _text(r[6]),
+            "doc_id": _text(r[7]),
+            "image_id": _text(r[8]),
+            "noise_freq_coll_id": _text(r[9]),
+            "noise_ws_coll_id": _text(r[10]),
         }
 
     if acc == 0:
@@ -1550,6 +1708,11 @@ def safe_delete_item(
             extra.get("power_coll_id", ""),
             extra.get("thrust_coll_id", ""),
             extra.get("hub_coll_id", ""),
+            extra.get("cert_id", ""),
+            extra.get("doc_id", ""),
+            extra.get("image_id", ""),
+            extra.get("noise_freq_coll_id", ""),
+            extra.get("noise_ws_coll_id", ""),
         )
 
     rollback_sql = (

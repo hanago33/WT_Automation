@@ -401,8 +401,12 @@ class TestMupLibraryCatalog(unittest.TestCase):
 
         # 1. 有 WRAWTType 引用时 fail-closed 拦截删除
         def fake_ref_queries(db, sql, timeout=120, var_width=None):
+            if "Certification_Id" in sql and "AccessLevel" in sql:
+                return [["WT_Used", "2", "d1", "pc1", "tc1", "hc1", "cert1", "doc1", "img1", "nfc1", "nwc1"]]
             if "FROM dbo.WTType WHERE Id" in sql:
-                return [["WT_Used", "2", "d1", "pc1", "tc1", "hc1"]]
+                return [["pc1", "tc1", "d1", "hc1", "cert1", "nfc1", "nwc1"]]
+            if "SELECT COUNT(*)" in sql:
+                return [["0"]]
             if "FROM dbo.WRAWTType" in sql:
                 return [["rw1", "V1", "综合1"]]
             if "FROM dbo.OPTWTLWTType" in sql:
@@ -427,6 +431,8 @@ class TestMupLibraryCatalog(unittest.TestCase):
                 return []
             if "SELECT COUNT(*) FROM dbo." in sql:
                 return [["0"]]
+            if "FROM dbo.WTType WHERE Image_Id" in sql:
+                return []
             if "AND Id <>" in sql:
                 return []
             return []
@@ -439,6 +445,172 @@ class TestMupLibraryCatalog(unittest.TestCase):
             sql_sent = mock_run.call_args[0][1]
             self.assertIn("DELETE FROM dbo.GeoData WHERE Id = N'g99';", sql_sent)
             self.assertIn("DELETE FROM dbo.Files WHERE Id = N'f99';", sql_sent)
+
+    def test_turbine_delete_sql_covers_writer_rollback_tables(self) -> None:
+        sql = mlc._build_turbine_delete_sql(
+            "t1", "d1", "pc1", "tc1", "hc1",
+            cert_id="c1", doc_id="doc1", image_id="img1",
+            nfreq_id="nfc1", nws_id="nwc1",
+        )
+        for token in (
+            "WTTypeManufacturerProductivity",
+            "WTTypeFactoryProductivity",
+            "WTTypeCertification",
+            "WTTypeDocumentCollection",
+            "DocumentCollection_Files",
+            "NoisesFrequencyCurves_Id",
+            "NoisesWindSpeedCurves_Id",
+            "DELETE FROM dbo.Files WHERE Id = N'img1';",
+        ):
+            self.assertIn(token, sql)
+        idx_ver = sql.index("DELETE FROM dbo.WTTypeVersion")
+        idx_mfg = sql.index("DELETE FROM dbo.WTTypeManufacturerProductivity")
+        idx_fac = sql.index("DELETE FROM dbo.WTTypeFactoryProductivity")
+        idx_wt = sql.index("DELETE FROM dbo.WTType WHERE")
+        self.assertLess(idx_ver, idx_wt)
+        self.assertLess(idx_mfg, idx_wt)
+        self.assertLess(idx_fac, idx_wt)
+        self.assertLess(
+            sql.index("DELETE FROM dbo.DocumentCollection_Files"),
+            sql.index("DELETE FROM dbo.WTTypeDocumentCollection"),
+        )
+
+    def test_turbine_delete_sql_guards_shared_collections(self) -> None:
+        sql = mlc._build_turbine_delete_sql(
+            "t1", "d1", "pc1", "tc1", "hc1",
+            cert_id="c1", doc_id="doc1", image_id="img1",
+            nfreq_id="nfc1", nws_id="nwc1",
+        )
+        guarded_lines = [
+            ln for ln in sql.splitlines()
+            if any(
+                tbl in ln
+                for tbl in (
+                    "WTTypeCurveCollection",
+                    "WTTypeDesign",
+                    "WTTypeCertification",
+                    "WTTypeHubCollection",
+                    "WTTypeDocumentCollection",
+                    "dbo.Files",
+                )
+            )
+        ]
+        self.assertEqual(len(guarded_lines), 9)  # 4 curve + design + cert + hub + doc + image
+        for ln in guarded_lines:
+            self.assertTrue(ln.startswith("IF NOT EXISTS (SELECT 1 FROM dbo.WTType "), ln)
+        curve_lines = [ln for ln in guarded_lines if "WTTypeCurveCollection" in ln]
+        self.assertEqual(len(curve_lines), 4)
+        for ln in curve_lines:
+            for col in (
+                "PowerCurves_Id",
+                "ThrustCurves_Id",
+                "NoisesFrequencyCurves_Id",
+                "NoisesWindSpeedCurves_Id",
+            ):
+                self.assertIn(col, ln)
+
+    def test_geodata_references_cover_document_image_parent_and_shared_stream(self) -> None:
+        wt_name_hex = "WT_含中文".encode("utf-16-le").hex().upper()
+        stream_title_hex = "共流DEM".encode("utf-16-le").hex().upper()
+
+        def fake_query(db, sql, timeout=120, var_width=None):
+            if "SELECT TOP 1 ISNULL(File_Id" in sql:
+                return [["f1", "s1"]]
+            if "FROM dbo.DocumentCollection_Files" in sql:
+                return [["2"]]
+            if "FROM dbo.WTType WHERE Image_Id" in sql:
+                return [["wt_img_1", wt_name_hex]]
+            if "FROM dbo.Files WHERE ParentFile_Id" in sql:
+                return [["3"]]
+            if "FROM dbo.GeoData WHERE OGCStream_Id" in sql:
+                return [["g_other", stream_title_hex]]
+            if "SELECT COUNT(*) FROM dbo." in sql:
+                return [["0"]]
+            return []
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_query):
+            refs = mlc.check_geodata_references("MUPLocalDb_verify", "g1")
+
+        by_table_note = {(r.table, r.note): r for r in refs}
+        self.assertIn(("DocumentCollection_Files", "文档集合链接"), by_table_note)
+        self.assertIn(("WTType", "风机机型图片"), by_table_note)
+        self.assertIn(("Files", "其它 Files 行的父文件"), by_table_note)
+        self.assertIn(("GeoData", "其它地理条目共用同一在线流"), by_table_note)
+        self.assertEqual(by_table_note[("WTType", "风机机型图片")].label, "WT_含中文")
+        self.assertEqual(by_table_note[("GeoData", "其它地理条目共用同一在线流")].label, "共流DEM")
+        for ref in by_table_note.values():
+            self.assertTrue(ref.hard)
+
+    def test_files_delete_guard_covers_all_fk_tables(self) -> None:
+        sql = mlc._build_geodata_delete_sql("MUPLocalDb_verify", "g1", "f1")
+        for tbl, col in mlc._FILES_REF_TABLES:
+            if tbl == "GeoData":
+                self.assertIn(
+                    f"NOT EXISTS (SELECT 1 FROM dbo.GeoData WHERE {col} = N'f1' AND Id <> N'g1')",
+                    sql,
+                )
+            else:
+                self.assertIn(
+                    f"NOT EXISTS (SELECT 1 FROM dbo.{tbl} WHERE {col} = N'f1')",
+                    sql,
+                )
+
+    def test_safe_delete_item_name_readback_via_hex(self) -> None:
+        out_dir = Path(self.tmp.name) / "del_hex"
+        hex_name = "旧|名".encode("utf-16-le").hex().upper()
+
+        for kind in ("weather", "geodata", "turbine"):
+            with self.subTest(kind=kind):
+                def fake_query(db, sql, timeout=120, var_width=None, _kind=kind):
+                    if _kind == "weather" and "FROM dbo.Climatologies WHERE Id" in sql:
+                        return [[hex_name, "2"]]
+                    if _kind == "geodata" and "SELECT TOP 1" in sql and "FROM dbo.GeoData WHERE Id" in sql:
+                        return [[hex_name, "2", "", ""]]
+                    if _kind == "turbine" and "AccessLevel" in sql and "FROM dbo.WTType WHERE Id" in sql:
+                        return [[hex_name, "2", "", "", "", "", "", "", "", "", ""]]
+                    if "SELECT TOP 1 ISNULL(File_Id" in sql:
+                        return [["", ""]]
+                    if "SELECT COUNT(*) FROM dbo." in sql:
+                        return [["0"]]
+                    return []
+
+                with patch("mup_weather_import._query_rows", side_effect=fake_query):
+                    res = mlc.safe_delete_item("MUPLocalDb_verify", kind, "id1", apply=False, out_dir=out_dir)
+                self.assertTrue(res.ok, res.message)
+                plan = json.loads(Path(res.plan_json).read_text(encoding="utf-8"))
+                self.assertEqual(plan["item_name"], "旧|名")
+
+    def test_turbine_references_report_shared_collections_as_soft(self) -> None:
+        def fake_query(db, sql, timeout=120, var_width=None):
+            if "WHERE r.WindTurbineTypeId =" in sql:
+                return [["rw1", "V1", "综合1"]]
+            if "FROM dbo.OPTWTLWTType WHERE WindTurbineTypeId =" in sql:
+                return []
+            if "FROM dbo.WTType WHERE Id =" in sql:
+                return [["pc1", "tc1", "d1", "hc1", "cert1", "nfc1", "nwc1"]]
+            if "FROM dbo.WRAWTType" in sql and "PowerCurves_Id" in sql and "N'pc1'" in sql:
+                return [["2"]]
+            if "FROM dbo.WRAWTType" in sql and "Design_Id" in sql:
+                return [["1"]]
+            if "FROM dbo.OPTWTLWTType" in sql and "WTTypeHubCollection_Id" in sql:
+                return [["3"]]
+            if "SELECT COUNT(*)" in sql:
+                return [["0"]]
+            return []
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_query):
+            refs = mlc.check_turbine_references("MUPLocalDb_verify", "t1")
+
+        hard = [r for r in refs if r.hard]
+        soft = [r for r in refs if not r.hard]
+        self.assertEqual(len(hard), 1)
+        self.assertEqual(hard[0].source_type, "wra_turbine")
+        soft_types = {r.source_type for r in soft}
+        self.assertEqual(soft_types, {"wra_shared_curves", "wra_shared_design", "opt_shared_hub"})
+        for r in soft:
+            self.assertFalse(r.hard)
+            self.assertIn("共享集合仍被", r.note)
+            self.assertIn("其它快照使用，删除时保留不删", r.note)
 
     def test_export_catalog_csv(self) -> None:
         csv_path = Path(self.tmp.name) / "report.csv"
