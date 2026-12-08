@@ -658,11 +658,20 @@ if QT_AVAILABLE:
             w_lay.addWidget(self._weather_height_table, 1)
             self._viz_stack.addWidget(w_page)
 
-            # Page 1: 地理信息 Footprint 对比示意
+            # Page 1: 地理信息 Footprint 对比示意 + 交互地图跳转
             g_page = QWidget(self._viz_stack)
             g_lay = QVBoxLayout(g_page)
             g_lay.setContentsMargins(0, 0, 0, 0)
-            g_lay.setSpacing(4)
+            g_lay.setSpacing(6)
+            g_bar = QHBoxLayout()
+            g_lbl = QLabel("🗺️ 范围核查与二维覆盖对比：", g_page)
+            g_lbl.setProperty("role", "fieldLabel")
+            g_bar.addWidget(g_lbl, 1)
+            self._btn_geo_2d = QPushButton("🌐 在二维交互地图中预览…", g_page)
+            self._btn_geo_2d.setEnabled(False)
+            self._btn_geo_2d.clicked.connect(self._on_open_geo_2d_view)
+            g_bar.addWidget(self._btn_geo_2d)
+            g_lay.addLayout(g_bar)
             self._geo_preview = GeoFootprintPreviewWidget(self.theme, g_page)
             g_lay.addWidget(self._geo_preview, 1)
             self._viz_stack.addWidget(g_page)
@@ -938,6 +947,8 @@ if QT_AVAILABLE:
             self._ref_list.clear()
             self._weather_height_table.setRowCount(0)
             self._geo_preview.set_data(None, self._project_params)
+            if hasattr(self, "_btn_geo_2d"):
+                self._btn_geo_2d.setEnabled(False)
             self._curve_chart.set_series([])
 
         def _populate_refs(self, refs: list[mlc.ReferenceItem]) -> None:
@@ -1002,6 +1013,7 @@ if QT_AVAILABLE:
                     f"<b>归属:</b> {entry.owner_login or '—'} &nbsp;|&nbsp; <b>备注:</b> {entry.description or '（无）'}"
                 )
                 self._geo_preview.set_data(entry, self._project_params)
+                self._btn_geo_2d.setEnabled(entry.bounds_wgs84 is not None)
                 if db:
                     try:
                         self._populate_refs(self._backend.check_geodata_references(db, entry.id))
@@ -1062,6 +1074,37 @@ if QT_AVAILABLE:
                 if self._prod_confirmer is not None and not self._prod_confirmer(db):
                     return False
             return True
+
+        def _on_open_geo_2d_view(self) -> None:
+            entry = self._selected_entry()
+            if entry is None or self._active_domain != DOMAIN_GEODATA:
+                return
+            try:
+                import wt_environment_view as _wev
+                import wt_environment_view_qt as _wev_qt
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "无法打开地图视图", f"二维覆盖视图不可用：{exc}")
+                return
+            nature_key = "terrain" if entry.nature == 1 else "roughness"
+            layer = {
+                "id": entry.id,
+                "title": entry.title,
+                "kind": entry.kind,
+                "epsg": entry.epsg,
+                "bounds_wgs84": entry.bounds_wgs84,
+                "footprint_wgs84": entry.footprint_wgs84,
+                "registered": True,
+                "source": "db",
+            }
+            summary = dict(self._project_params or {})
+            if "domain" not in summary and entry.bounds_wgs84 and not summary.get("center_lon"):
+                b = entry.bounds_wgs84
+                summary["center_lon"] = (b[0] + b[2]) / 2.0
+                summary["center_lat"] = (b[1] + b[3]) / 2.0
+                summary["radius_km"] = summary.get("radius_km") or 10.0
+            epsg = int(summary.get("epsg") or entry.epsg or 4326)
+            model = _wev.build_environment_view(summary, {nature_key: [layer]}, epsg=epsg)
+            _wev_qt.open_environment_view_qt(self, model, theme=self.theme, focus=entry.title)
 
         def _on_check_ref_clicked(self) -> None:
             entry = self._selected_entry()

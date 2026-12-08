@@ -444,6 +444,7 @@ class BatchToolsWorkbenchQt(QDialog):
     TAB_WEATHER = 2
     TAB_EXPORT = 3
     TAB_CATALOG = 4
+    TAB_PROJECT = 5
 
     def __init__(self, parent, *,
                  initial_tab: int = 0,
@@ -493,7 +494,7 @@ class BatchToolsWorkbenchQt(QDialog):
         # 顶部标题与共享目标上下文卡
         root.addWidget(self._build_context_card(default_db, db_candidates or [], default_vault))
 
-        # 5 页签主体（前 4 批处理入库/导出 + 第 5 页签三大资料库管理统计）
+        # 6 页签主体（前 4 批处理入库/导出 + 第 5 资料库管理统计 + 第 6 工程与计算体检）
         self._tabs = QTabWidget(self)
         self._tabs.addTab(self._build_gis_tab(), "🗺️ 地理信息批量入库")
         self._tabs.addTab(self._build_turbine_tab(), "🌬️ 风机机型批量入库")
@@ -501,16 +502,21 @@ class BatchToolsWorkbenchQt(QDialog):
         self._tabs.addTab(self._build_export_tab(), "📤 离线批量导出")
         self._catalog_widget = self._build_catalog_tab()
         self._tabs.addTab(self._catalog_widget, "📚 资料库管理与统计")
+        self._project_widget = self._build_project_tab()
+        self._tabs.addTab(self._project_widget, "🏗️ 工程与计算体检")
         self._tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self._tabs, 1)
 
         # 底部执行状态条
         root.addLayout(self._build_footer())
 
-        self._tabs.setCurrentIndex(max(0, min(4, int(initial_tab))))
+        self._tabs.setCurrentIndex(max(0, min(5, int(initial_tab))))
         self._on_tab_changed(self._tabs.currentIndex())
         if auto_refresh_catalog and str(default_db or "").strip():
-            self._catalog_widget.refresh_catalog()
+            if self._tabs.currentIndex() == self.TAB_CATALOG:
+                self._catalog_widget.refresh_catalog()
+            elif self._tabs.currentIndex() == self.TAB_PROJECT:
+                self._project_widget.refresh_tree()
 
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._on_close_clicked)
 
@@ -990,10 +996,33 @@ class BatchToolsWorkbenchQt(QDialog):
             theme=self.theme,
         )
 
+    def _build_project_tab(self) -> QWidget:
+        import wt_project_tree_qt as _pqt
+
+        def _open_send(kind: str, case_token: str) -> None:
+            open_send_compute_qt(
+                self,
+                kind=kind,
+                default_db=self._db_combo.currentText().strip(),
+                db_candidates=[self._db_combo.itemText(i) for i in range(self._db_combo.count())],
+                default_site=case_token,
+                prod_checker=self._prod_checker,
+                prod_confirmer=self._prod_confirmer,
+                theme=self.theme,
+            )
+
+        return _pqt.ProjectTreeWidget(
+            self,
+            db_getter=lambda: self._db_combo.currentText().strip(),
+            on_open_send=_open_send,
+            on_switch_export=lambda: self._tabs.setCurrentIndex(self.TAB_EXPORT),
+            theme=self.theme,
+        )
+
     def _on_tab_changed(self, tab_idx: int) -> None:
-        is_cat = tab_idx == self.TAB_CATALOG
+        hide_footer = tab_idx in (self.TAB_CATALOG, self.TAB_PROJECT)
         for w in (self._progress, self._summary_lbl, self._btn_stop, self._btn_run):
-            w.setVisible(not is_cat)
+            w.setVisible(not hide_footer)
 
     # ── 底部执行区与后台调度 ──
     def _build_footer(self) -> QHBoxLayout:
@@ -1251,10 +1280,18 @@ class SendComputeDialogQt(QDialog):
             self._db_combo.setCurrentText(default_db)
         r1.addWidget(self._db_combo)
 
-        r1.addWidget(QLabel("站点/案例：", top))
-        self._case_edit = QLineEdit(default_site, top)
-        self._case_edit.setPlaceholderText("站点名或案例名（留空时仅探测）")
-        r1.addWidget(self._case_edit, 1)
+        r1.addWidget(QLabel("站点/工况：", top))
+        self._case_combo = QComboBox(top)
+        self._case_combo.setEditable(True)
+        self._case_combo.setMinimumWidth(210)
+        self._case_edit = self._case_combo.lineEdit()
+        self._case_edit.setText(default_site)
+        self._case_edit.setPlaceholderText("站点名或工况名（或点右侧列出）")
+        r1.addWidget(self._case_combo, 1)
+
+        btn_list_cases = QPushButton("↻ 列出工况", top)
+        btn_list_cases.clicked.connect(self._on_load_cases)
+        r1.addWidget(btn_list_cases)
 
         btn_probe = QPushButton("🔍 预检待算对象", top)
         btn_probe.setProperty("role", "primary")
@@ -1300,30 +1337,131 @@ class SendComputeDialogQt(QDialog):
         foot.addWidget(btn_close)
         root.addLayout(foot)
 
-    def _query_case_subjects(self, db: str, case_name: str) -> list[dict[str, str]]:
+    def _on_load_cases(self) -> None:
+        db = self._db_combo.currentText().strip()
+        if not db:
+            QMessageBox.information(self, "提示", "请先填写目标库。")
+            return
+        try:
+            import mup_project_readback as mpr
+            res = mpr.read_project_tree(db)
+            names: list[str] = []
+            for site in (res.data or {}).get("sites") or []:
+                sname = str(site.get("name") or "").strip()
+                cases = site.get("cases") or []
+                for c in cases:
+                    cname = str(c.get("name") or "").strip()
+                    if cname and cname not in names:
+                        names.append(cname)
+                if not cases and sname and sname not in names:
+                    names.append(sname)
+            cur = self._case_edit.text().strip()
+            self._case_combo.clear()
+            self._case_combo.addItems(names)
+            if cur:
+                self._case_edit.setText(cur)
+            elif names:
+                self._case_combo.setCurrentIndex(0)
+            self._status_lbl.setText(f"已从 {db} 列出 {len(names)} 个可选工况/站点。")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "列出工况失败", str(exc))
+
+    def _query_case_subjects(self, db: str, case_name: str) -> list[dict[str, Any]]:
         import mup_send_host as msh
+        import mup_environment_library as mel
+
+        lit = msh.mw._sql_text(case_name)
+        id_lit = msh.mw._sql_literal(case_name)
         if self.kind == "cfd":
             sql = (
-                "SELECT c.Id, c.Name FROM dbo.CFDComputations c "
-                "INNER JOIN dbo.Cases cs ON c.Case_Id = cs.Id "
-                "INNER JOIN dbo.Sites s ON cs.Site_Id = s.Id "
-                "WHERE (s.Name = {0} OR cs.Name = {0}) ORDER BY c.Name"
-            ).format(msh.mw._sql_literal(case_name))
-        else:
-            sql = (
-                "SELECT w.Id, w.Name FROM dbo.WRAAnalyses w "
-                "INNER JOIN dbo.Cases cs ON w.Case_Id = cs.Id "
-                "INNER JOIN dbo.Sites s ON cs.Site_Id = s.Id "
-                "WHERE (s.Name = {0} OR cs.Name = {0}) ORDER BY w.Name"
-            ).format(msh.mw._sql_literal(case_name))
+                "SELECT CAST(co.Id AS nvarchar(36)), {desc}, CAST(cs.Id AS nvarchar(36)), "
+                "{cname}, {sname}, ISNULL(CAST(cfd.Direction AS varchar(16)),''), "
+                "ISNULL(CAST(cfd.Stability AS varchar(16)),'') "
+                "FROM dbo.ComputationObject co "
+                "INNER JOIN dbo.CFD cfd ON cfd.Id = co.CFD_Id "
+                "INNER JOIN dbo.Cases cs ON cs.Id = co.Parent_Id "
+                "INNER JOIN dbo.Sites s ON s.Id = cs.Parent_Id "
+                "WHERE co.Discriminator = 'DASCFDObject' "
+                "AND (s.Name = {lit} OR cs.Name = {lit} OR cs.Id = {id_lit}) "
+                "ORDER BY cs.Name, cfd.Direction, co.Id;"
+            ).format(
+                desc=mel.sql_text_expr("cfd.Description"),
+                cname=mel.sql_text_expr("cs.Name"),
+                sname=mel.sql_text_expr("s.Name"),
+                lit=lit,
+                id_lit=id_lit,
+            )
+            rows = msh.mw._query_rows(db, sql) or []
+            out = []
+            for r in rows:
+                r = list(r) + [""] * (7 - len(r))
+                if str(r[0]).strip():
+                    label = str(r[1]).strip() or f"CFD Dir={r[5]}° Stab={r[6]}"
+                    out.append({
+                        "id": str(r[0]).strip(),
+                        "name": label,
+                        "case_id": str(r[2]).strip(),
+                        "case_name": str(r[3]).strip(),
+                        "site_name": str(r[4]).strip(),
+                    })
+            return out
+
+        sql = (
+            "SELECT CAST(w.Id AS nvarchar(36)), {wname}, CAST(cs.Id AS nvarchar(36)), "
+            "{cname}, {sname}, ISNULL(CAST(w.SynthesisNumber AS varchar(16)),'') "
+            "FROM dbo.WRAAnalysis w "
+            "INNER JOIN dbo.ComputationObject co ON co.Id = w.ComputationObject_Id "
+            "INNER JOIN dbo.Cases cs ON cs.Id = co.Parent_Id "
+            "INNER JOIN dbo.Sites s ON s.Id = cs.Parent_Id "
+            "WHERE (s.Name = {lit} OR cs.Name = {lit} OR cs.Id = {id_lit}) "
+            "ORDER BY cs.Name, w.SynthesisNumber, w.Name;"
+        ).format(
+            wname=mel.sql_text_expr("w.Name"),
+            cname=mel.sql_text_expr("cs.Name"),
+            sname=mel.sql_text_expr("s.Name"),
+            lit=lit,
+            id_lit=id_lit,
+        )
         rows = msh.mw._query_rows(db, sql) or []
-        return [{"id": str(r[0]), "name": str(r[1])} for r in rows if len(r) >= 2]
+        out = []
+        for r in rows:
+            r = list(r) + [""] * (6 - len(r))
+            if str(r[0]).strip():
+                label = str(r[1]).strip() or f"综合#{r[5]}"
+                out.append({
+                    "id": str(r[0]).strip(),
+                    "name": label,
+                    "case_id": str(r[2]).strip(),
+                    "case_name": str(r[3]).strip(),
+                    "site_name": str(r[4]).strip(),
+                })
+        return out
+
+    def _format_preflight_summary(self, pre: dict[str, Any]) -> tuple[bool, bool, str]:
+        ok = bool(pre.get("ok"))
+        skip = bool(pre.get("alreadyHasResults"))
+        failed = [c for c in (pre.get("checks") or []) if not c.get("ok")]
+        warnings = [str(w) for w in (pre.get("warnings") or []) if str(w).strip()]
+        if skip:
+            msg = "已有计算结果，按红线自动跳过"
+        elif ok:
+            msg = "所有预检通过（可发送）"
+        elif failed:
+            msg = "；".join(
+                f"{c.get('name')}: {c.get('detail') or c.get('value') or '未通过'}"
+                for c in failed[:3]
+            )
+        else:
+            msg = "；".join(warnings[:2]) or "预检未通过"
+        if ok and warnings:
+            msg += f"（提示: {warnings[0]}）"
+        return ok, skip, msg
 
     def _on_probe(self) -> None:
         db = self._db_combo.currentText().strip()
         case_name = self._case_edit.text().strip()
         if not db or not case_name:
-            QMessageBox.information(self, "提示", "请先填写目标库与站点/案例名。")
+            QMessageBox.information(self, "提示", "请先填写目标库与站点/工况名。")
             return
         try:
             import mup_send_host as msh
@@ -1333,25 +1471,28 @@ class SendComputeDialogQt(QDialog):
             for r, obj in enumerate(objs):
                 sid = obj["id"]
                 name = obj["name"]
+                case_token = obj.get("case_id") or obj.get("case_name") or case_name
                 if self.kind == "cfd":
-                    ok, msg, detail = msh.cfd_preflight(db, case_name, sid, mode=msh.MODE_DRY_RUN)
+                    pre = msh.cfd_preflight(msh.mw._query_rows, db, case_token, sid, apply=False)
                 else:
-                    ok, msg, detail = msh.wra_preflight(db, case_name, sid, mode=msh.MODE_DRY_RUN)
-                can_send = bool(ok) and not bool(detail.get("skip"))
+                    pre = msh.wra_preflight(msh.mw._query_rows, db, case_token, sid, apply=False, wait_once=True)
+                ok, skip, msg = self._format_preflight_summary(pre)
+                can_send = bool(ok) and not skip
                 self._table.setItem(r, 0, _make_check_item(can_send))
-                it_name = QTableWidgetItem(f"{name} ({sid[:8]})")
+                case_prefix = f"[{obj.get('case_name')}] " if obj.get("case_name") else ""
+                it_name = QTableWidgetItem(f"{case_prefix}{name} ({sid[:8]})")
                 it_name.setFlags(it_name.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self._table.setItem(r, 1, it_name)
-                if detail.get("skip"):
+                if skip:
                     _set_status_cell(self._table, r, 2, "已有结果(跳过)", "muted")
                 elif ok:
                     _set_status_cell(self._table, r, 2, "可发送", "ok")
                 else:
                     _set_status_cell(self._table, r, 2, "阻塞", "error")
-                it_msg = QTableWidgetItem(str(msg or ""))
+                it_msg = QTableWidgetItem(msg)
                 it_msg.setFlags(it_msg.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self._table.setItem(r, 3, it_msg)
-                self._subjects.append(sid)
+                self._subjects.append({"id": sid, "case_id": case_token, "case_name": obj.get("case_name") or case_name})
             self._status_lbl.setText(f"共找到 {len(objs)} 个对象。")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "预检失败", str(exc))
@@ -1361,14 +1502,25 @@ class SendComputeDialogQt(QDialog):
             return
         db = self._db_combo.currentText().strip()
         case_name = self._case_edit.text().strip()
-        chosen = []
+        chosen_rows: list[dict[str, str]] = []
         for r in range(self._table.rowCount()):
             c0 = self._table.item(r, 0)
             if c0 is not None and c0.checkState() == Qt.CheckState.Checked and r < len(self._subjects):
-                chosen.append(self._subjects[r])
-        if not chosen:
+                item = self._subjects[r]
+                if isinstance(item, dict):
+                    chosen_rows.append(item)
+                else:
+                    chosen_rows.append({"id": str(item), "case_id": case_name, "case_name": case_name})
+        if not chosen_rows:
             QMessageBox.information(self, "提示", "请先预检并勾选至少一个可发送对象。")
             return
+        case_tokens = {row["case_id"] for row in chosen_rows if row.get("case_id")}
+        if len(case_tokens) > 1:
+            QMessageBox.warning(self, "跨工况限制", "每次批量发送只能选择同一工况（Case）下的对象，请分开勾发。")
+            return
+        resolved_case = next(iter(case_tokens), case_name)
+        chosen = [row["id"] for row in chosen_rows]
+
         apply_flag = bool(self._apply_cb.isChecked())
         if apply_flag and self._prod_checker and self._prod_checker(db):
             if self._prod_confirmer and not self._prod_confirmer(db):
@@ -1383,7 +1535,7 @@ class SendComputeDialogQt(QDialog):
                 import mup_send_host as msh
                 mode = msh.MODE_APPLY if apply_flag else msh.MODE_DRY_RUN
                 res = msh.run_send_batch(
-                    self.kind, db=db, case=case_name, subjects=chosen,
+                    self.kind, db=db, case=resolved_case, subjects=chosen,
                     login=self._login_name, mode=mode,
                     on_event=lambda ev: self._event_q.put(("ev", ev)),
                     cancel_check=self._cancel_event.is_set,
@@ -1402,7 +1554,12 @@ class SendComputeDialogQt(QDialog):
             except queue.Empty:
                 break
             if ev[0] == "ev":
-                self._log_box.appendPlainText(str(ev[1]))
+                payload = ev[1]
+                if isinstance(payload, dict):
+                    line = " | ".join(f"{k}={v}" for k, v in payload.items() if v not in (None, ""))
+                else:
+                    line = str(payload)
+                self._log_box.appendPlainText(line)
             elif ev[0] == "err":
                 self._timer.stop()
                 self._running = False

@@ -118,12 +118,17 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertEqual(widget._table.rowCount(), 1)
         widget._hide_builtin_cb.setChecked(False)
 
-        # 切换地理库 + 预览绘制
+        # 切换地理库 + 预览绘制 + 交互二维地图入口可用
         widget.set_domain(_cqt.DOMAIN_GEODATA)
         self.assertEqual(widget._viz_stack.currentIndex(), 1)
         self.assertIn("完全覆盖", widget._geo_preview._status_text)
+        self.assertTrue(widget._btn_geo_2d.isEnabled())
         pix_geo = widget._geo_preview.grab()
         self.assertFalse(pix_geo.isNull())
+        from unittest.mock import patch
+        with patch("wt_environment_view_qt.open_environment_view_qt") as m_open_2d:
+            widget._on_open_geo_2d_view()
+            m_open_2d.assert_called_once()
 
         # 切换风机库 + QPainter Power/Ct 曲线渲染 + 鼠标悬浮读数
         widget.set_domain(_cqt.DOMAIN_TURBINE)
@@ -150,13 +155,16 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertEqual(updates["name"], "WT_A_Renamed")
         self.assertEqual(updates["country"], "DE")
 
-    def test_workbench_embeds_catalog_as_tab5_and_hides_batch_footer(self) -> None:
+    def test_workbench_embeds_catalog_and_project_tabs_and_hides_batch_footer(self) -> None:
         wb = _bqt.BatchToolsWorkbenchQt(None, initial_tab=4, default_db="MUPLocalDb_verify")
         self.addCleanup(wb.close)
-        self.assertEqual(wb._tabs.count(), 5)
+        self.assertEqual(wb._tabs.count(), 6)
         self.assertEqual(wb._tabs.currentIndex(), 4)
         self.assertFalse(wb._btn_run.isVisibleTo(wb))
         self.assertFalse(wb._progress.isVisibleTo(wb))
+
+        wb._tabs.setCurrentIndex(5)
+        self.assertFalse(wb._btn_run.isVisibleTo(wb))
 
         wb._tabs.setCurrentIndex(0)
         self.assertTrue(wb._btn_run.isVisibleTo(wb))

@@ -128,22 +128,52 @@ class BatchWorkbenchQtTests(unittest.TestCase):
         finally:
             dlg.close()
 
-    def test_send_compute_dialog_probes_subjects(self):
+    def test_send_compute_dialog_probes_subjects_and_queries_real_schema(self):
         dlg = bqt.SendComputeDialogQt(None, kind="cfd", default_db="MUPLocalDb_verify", default_site="SiteA")
         try:
+            # 1) 验证 _query_case_subjects 使用真实 dbo.ComputationObject / dbo.CFD / dbo.Cases (Parent_Id) 表结构
+            with mock.patch("mup_weather_import._query_rows", return_value=[
+                ["cfd-1111", "Dir22", "case-1", "CaseA", "SiteA", "22", "2"]
+            ]) as m_q:
+                subjects = dlg._query_case_subjects("MUPLocalDb_verify", "SiteA")
+                self.assertEqual(len(subjects), 1)
+                self.assertEqual(subjects[0]["case_id"], "case-1")
+                sql_used = m_q.call_args[0][1]
+                self.assertIn("dbo.ComputationObject", sql_used)
+                self.assertIn("dbo.CFD", sql_used)
+                self.assertIn("cs.Parent_Id", sql_used)
+
+            # 2) 验证 _on_probe 消费 mup_send_host.cfd_preflight 真实字典返回值（含 alreadyHasResults / checks）
             with mock.patch.object(dlg, "_query_case_subjects", return_value=[
-                {"id": "cfd-1111", "name": "CFD_1"},
-                {"id": "cfd-2222", "name": "CFD_2"},
+                {"id": "cfd-1111", "name": "CFD_1", "case_id": "case-1", "case_name": "CaseA"},
+                {"id": "cfd-2222", "name": "CFD_2", "case_id": "case-1", "case_name": "CaseA"},
+                {"id": "cfd-3333", "name": "CFD_3", "case_id": "case-1", "case_name": "CaseA"},
             ]), mock.patch("mup_send_host.cfd_preflight", side_effect=[
-                (True, "ready", {"skip": False}),
-                (True, "already done", {"skip": True}),
+                {"ok": True, "alreadyHasResults": False, "checks": [{"name": "cfd_outputs", "ok": True}], "warnings": []},
+                {"ok": True, "alreadyHasResults": True, "checks": [], "warnings": []},
+                {"ok": False, "alreadyHasResults": False, "checks": [{"name": "cfd_datacontainer", "ok": False, "detail": "missing"}], "warnings": []},
             ]):
                 dlg._on_probe()
-            self.assertEqual(dlg._table.rowCount(), 2)
+            self.assertEqual(dlg._table.rowCount(), 3)
             self.assertEqual(dlg._table.item(0, 2).text(), "可发送")
             self.assertEqual(dlg._table.item(1, 2).text(), "已有结果(跳过)")
+            self.assertEqual(dlg._table.item(2, 2).text(), "阻塞")
+            self.assertIn("cfd_datacontainer: missing", dlg._table.item(2, 3).text())
         finally:
             dlg.close()
+
+    def test_simple_panel_adds_catalog_and_project_tree_buttons(self):
+        from _tk_support import shared_tk_root
+        _tk, root = shared_tk_root()
+        app = LauncherApp(root)
+        app._switch_ui_mode("simple")
+        self.assertTrue(hasattr(app, "btn_simple_library_catalog"))
+        self.assertTrue(hasattr(app, "btn_simple_project_tree"))
+        with mock.patch.object(app, "open_batch_tools_workbench") as m_open:
+            app.btn_simple_library_catalog.invoke()
+            m_open.assert_called_with(tab=4)
+            app.btn_simple_project_tree.invoke()
+            m_open.assert_called_with(tab=5)
 
 
 class SimpleContextBarIntegrationTests(unittest.TestCase):

@@ -5076,7 +5076,7 @@ class LauncherApp:
             self.mup_profile_var = tk.StringVar(value="")
         self.mup_profile_label = tk.Label(
             toolbar_top, textvariable=self.mup_profile_var, bg=theme["toolbar"],
-            fg=theme["muted"], font=("Microsoft YaHei UI", 8), anchor="e",
+            fg=theme["muted"], font=("Microsoft YaHei UI", 9), anchor="e",
         )
         self.mup_profile_label.pack(side=tk.RIGHT, padx=(4, 8))
 
@@ -5161,14 +5161,24 @@ class LauncherApp:
         self.btn_simple_batch_workbench.pack(side=tk.RIGHT)
 
         self.btn_simple_library_catalog = tk.Button(
-            toolbar_ctx, text="📚 资料库管理与统计…",
+            toolbar_ctx, text="📚 资料库管理…",
             command=lambda: getattr(self, "open_batch_tools_workbench", lambda **_kw: None)(tab=4),
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=12, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
             activebackground=theme["secondary_active"],
             highlightthickness=1, highlightbackground=theme.get("border_dark", "#cbd5e1"),
         )
         self.btn_simple_library_catalog.pack(side=tk.RIGHT, padx=(0, 6))
+
+        self.btn_simple_project_tree = tk.Button(
+            toolbar_ctx, text="🏗️ 工程体检…",
+            command=lambda: getattr(self, "open_batch_tools_workbench", lambda **_kw: None)(tab=5),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["secondary_active"],
+            highlightthickness=1, highlightbackground=theme.get("border_dark", "#cbd5e1"),
+        )
+        self.btn_simple_project_tree.pack(side=tk.RIGHT, padx=(0, 6))
 
         toolbar_sep_ctx = tk.Frame(toolbar, height=1, bg=theme["border"])
         toolbar_sep_ctx.pack(fill=tk.X, pady=(2, 4))
@@ -5182,8 +5192,8 @@ class LauncherApp:
             bg=theme["toolbar"], fg=theme["text"],
         ).pack(side=tk.LEFT, padx=(0, 6))
         tk.Label(
-            toolbar_bottom, text="按卡片顺序执行所勾选环节；⚡ 单步写入仅用于修复",
-            font=("Microsoft YaHei UI", 8), bg=theme["toolbar"], fg=theme["muted"],
+            toolbar_bottom, text="按卡片顺序执行所勾选环节；⚡ 单步修复可直接在库内调整/发算",
+            font=("Microsoft YaHei UI", 9), bg=theme["toolbar"], fg=theme["muted"],
         ).pack(side=tk.LEFT, padx=(0, 10))
 
         tk.Button(
@@ -5336,13 +5346,24 @@ class LauncherApp:
             title_row = tk.Frame(card, bg=theme["card"])
             title_row.pack(fill=tk.X, anchor="w")
 
+            _stage_map = {
+                "terrain": ("资料准备", "#eff6ff", "#1d4ed8"),
+                "project": ("资料准备", "#eff6ff", "#1d4ed8"),
+                "weather": ("资料准备", "#eff6ff", "#1d4ed8"),
+                "turbine": ("资料准备", "#eff6ff", "#1d4ed8"),
+                "element": ("站点配置", "#f0fdfa", "#0f766e"),
+                "cfd": ("发算导出", "#f5f3ff", "#6d28d9"),
+                "comprehensive": ("发算导出", "#f5f3ff", "#6d28d9"),
+                "export_result": ("发算导出", "#ecfdf5", "#047857"),
+            }
+            st_lbl, st_bg, st_fg = _stage_map.get(key, ("步骤", theme["primary_soft"], theme["primary_text"]))
             seq_badge = tk.Label(
                 title_row,
-                text="{:02d}".format(i + 1),
+                text="{:02d} · {}".format(i + 1, st_lbl),
                 font=("Microsoft YaHei UI", 9, "bold"),
-                bg=theme["primary_soft"],
-                fg=theme["primary_text"],
-                padx=7,
+                bg=st_bg,
+                fg=st_fg,
+                padx=8,
                 pady=2,
             )
             seq_badge.pack(side=tk.LEFT, padx=(0, 6))
@@ -5417,7 +5438,7 @@ class LauncherApp:
             path_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
 
             dir_label = tk.Label(
-                path_card, text="", font=("Consolas", 8), bg=path_card["bg"],
+                path_card, text="", font=("Consolas", 9), bg=path_card["bg"],
                 fg=theme["muted"], anchor="w", justify="left",
             )
             dir_label.pack(fill=tk.X, anchor="w", pady=(2, 0))
@@ -5497,7 +5518,7 @@ class LauncherApp:
                 dl_toggle_row,
                 text="▸ 单步修复（{}）".format(toggle_scope),
                 command=lambda k=key: self._toggle_datalayer_section(k),
-                tone="subtle", font=("Microsoft YaHei UI", 8), padx=8, pady=3,
+                tone="subtle", font=("Microsoft YaHei UI", 9), padx=8, pady=3,
             )
             dl_toggle.pack(side=tk.LEFT)
 
@@ -5523,7 +5544,7 @@ class LauncherApp:
                           else " · 副本库；勾选后也可写主库（逐次输库名确认）")
             tk.Label(
                 dl_header, text=scope_desc,
-                font=("Microsoft YaHei UI", 8),
+                font=("Microsoft YaHei UI", 9),
                 bg=dl_card["bg"], fg=theme["muted"],
             ).pack(side=tk.LEFT, padx=(2, 0))
 
@@ -5667,13 +5688,13 @@ class LauncherApp:
             result_head.pack(fill=tk.X, anchor="w")
             tk.Label(
                 result_head, text="最近一次结果",
-                font=("Microsoft YaHei UI", 8, "bold"),
+                font=("Microsoft YaHei UI", 9, "bold"),
                 bg=dl_card["bg"], fg=theme["muted"],
             ).pack(side=tk.LEFT)
             copy_btn = tk.Button(
                 result_head, text="复制", command=lambda k=key: self._copy_datalayer_result(k),
                 bg=dl_card["bg"], fg=theme["primary"], relief=tk.FLAT,
-                padx=6, pady=1, cursor="hand2", font=("Microsoft YaHei UI", 8),
+                padx=6, pady=1, cursor="hand2", font=("Microsoft YaHei UI", 9),
                 activebackground=theme["secondary_active"],
             )
             copy_btn.pack(side=tk.RIGHT)
@@ -16030,7 +16051,7 @@ class LauncherApp:
             prod_checker=lambda db: self._wizard_db_is_prod(db),
             prod_confirmer=lambda db: self._datalayer_prod_prepare("批量操作", db),
             vault_suggester=lambda db: self._datalayer_vault_for_db(db),
-            auto_refresh_catalog=(int(tab) == 4),
+            auto_refresh_catalog=(int(tab) in (4, 5)),
             theme=getattr(self, "theme", None),
         )
 
