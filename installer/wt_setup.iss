@@ -1,0 +1,225 @@
+; ============================================================================
+; WT Automation - Inno Setup 安装脚本 (L1)
+;
+; 编译前：把以下内容放到本文件同级 payload\ 目录（见 README-安装包编译说明.md）
+;   payload\app\            项目源码快照（由 准备payload.py 生成）
+;   payload\python311\      便携 Python（内网 D:\wt_python311 整目录复制）
+;   payload\sqlcmd\         sqlcmd 安装包（msodbcsql*.msi + MsSqlCmdLnUtils*.msi）
+;
+; 编译：Inno Setup 6 Compiler -> 打开本文件 -> Build -> Compile
+; 输出：dist\WT_Automation_Setup_<版本>.exe
+;
+; 本文件全部使用 ASCII，避免无 BOM 的 UTF-8 在 Inno 编译器中乱码。
+; 中文说明统一放在 README-安装包编译说明.md。
+; ============================================================================
+
+; ---------------------------- 内网校准区 ----------------------------
+; 只改这一段；其余逻辑不要动，便于内网 AI 校准后回流（diff 最小）。
+#define MyAppVersion "5.10.0"
+#define MyAppName "WT Automation"
+#define DefaultInstallDir "D:\WT_Automation"
+#define PayloadRoot "payload"
+#define MupUniverseSubdir "Meteodyn\MeteodynUniverse"
+; --------------------------------------------------------------------
+
+[Setup]
+AppId={{A7E4C9B2-5D31-4F86-9C02-6B8E1D4A73F5}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppName}
+DefaultDirName={#DefaultInstallDir}
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+OutputDir=dist
+OutputBaseFilename=WT_Automation_Setup_{#MyAppVersion}
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+PrivilegesRequired=admin
+ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64compatible
+UninstallDisplayName={#MyAppName} {#MyAppVersion}
+SetupLogging=yes
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Files]
+; 项目源码：目标 {app}\app，保持仓库根结构（WT_Launcher 靠 __file__ 定位同目录资源）
+Source: "{#PayloadRoot}\app\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 便携 Python：目标 {app}\python（sys.prefix 随 exe 位置自适应）
+Source: "{#PayloadRoot}\python311\*"; DestDir: "{app}\python"; Flags: ignoreversion recursesubdirs createallsubdirs
+; sqlcmd 安装包：先释放到 tmp，安装后删除
+Source: "{#PayloadRoot}\sqlcmd\*.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
+; 自检脚本
+Source: "post_install_selftest.bat"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\Start WT Console"; Filename: "{app}\WT Console.bat"; WorkingDir: "{app}"
+Name: "{group}\Environment Self-Check"; Filename: "{app}\post_install_selftest.bat"; WorkingDir: "{app}"
+Name: "{commondesktop}\WT Console"; Filename: "{app}\WT Console.bat"; WorkingDir: "{app}"
+
+[Run]
+Filename: "{app}\post_install_selftest.bat"; Description: "Run environment self-check now"; Flags: postinstall shellexec waituntilterminated
+
+[Registry]
+; 系统级环境变量：sqlcmd 路径（值由代码段动态解析，见 GetSqlcmdPath）
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: string; ValueName: "MUP_SQLCMD"; ValueData: "{code:GetSqlcmdPath}"; Flags: uninsdeletevalue
+
+[UninstallDelete]
+; 运行时产物（日志/状态）随卸载清理；用户业务数据不在安装目录，不受影响
+Type: filesandordirs; Name: "{app}\app\logs"
+
+[Code]
+var
+  MupDir: String;
+  SqlcmdFound: String;
+
+{ --- MUP 安装探测：与 mup_profiles.py 的候选盘符保持一致 --- }
+function DetectMupDir(): String;
+var
+  Drives: array of String;
+  I: Integer;
+  Candidate: String;
+begin
+  Result := '';
+  Drives := ['C', 'D', 'E', 'H'];
+  for I := 0 to GetArrayLength(Drives) - 1 do
+  begin
+    Candidate := Drives[I] + ':\Program Files\{#MupUniverseSubdir}';
+    if DirExists(Candidate) then
+    begin
+      Result := Candidate;
+      Exit;
+    end;
+  end;
+end;
+
+{ --- sqlcmd 探测：遍历 Client SDK\ODBC\<版本>\Tools\Binn\SQLCMD.EXE --- }
+function DetectSqlcmd(): String;
+var
+  FindRec: TFindRec;
+  Base, Sub: String;
+begin
+  Result := '';
+  Base := ExpandConstant('{commonpf}\Microsoft SQL Server\Client SDK\ODBC');
+  if not DirExists(Base) then
+    Exit;
+  if FindFirst(Base + '\*', FindRec) then
+  try
+    repeat
+      Sub := Base + '\' + FindRec.Name;
+      if DirExists(Sub) then
+      begin
+        if FileExists(Sub + '\Tools\Binn\SQLCMD.EXE') then
+        begin
+          Result := Sub + '\Tools\Binn\SQLCMD.EXE';
+          Exit;
+        end;
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+{ --- 按文件名前缀安装 sqlcmd 相关 MSI（先 ODBC 驱动，再命令行工具） --- }
+procedure InstallMsiByPrefix(const Prefix, ExtraParams: String);
+var
+  FindRec: TFindRec;
+  TmpDir, Msi: String;
+  Code: Integer;
+begin
+  TmpDir := ExpandConstant('{tmp}');
+  if not FindFirst(TmpDir + '\*.msi', FindRec) then
+    Exit;
+  try
+    repeat
+      if Pos(Prefix, Lowercase(FindRec.Name)) = 1 then
+      begin
+        Msi := TmpDir + '\' + FindRec.Name;
+        Exec('msiexec.exe', '/i "' + Msi + '" /qn /norestart ' + ExtraParams,
+             '', SW_HIDE, ewWaitUntilTerminated, Code);
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+{ --- 生成安装目录内的启动脚本（全 ASCII 内容，避免 cmd 编码问题） --- }
+procedure CreateLauncher();
+var
+  Bat: String;
+begin
+  Bat := '@echo off' + #13#10 +
+         'setlocal' + #13#10 +
+         'cd /d "%~dp0"' + #13#10 +
+         'set "APP=%~dp0app"' + #13#10 +
+         'set "PYW=%~dp0python\pythonw.exe"' + #13#10 +
+         'set "PY=%~dp0python\python.exe"' + #13#10 +
+         'set "SCRIPT=%APP%\WT_Launcher.py"' + #13#10 +
+         'if not exist "%PYW%" set "PYW=%PY%"' + #13#10 +
+         'if not exist "%PYW%" goto nopython' + #13#10 +
+         'net session >nul 2>&1' + #13#10 +
+         'if errorlevel 1 (' + #13#10 +
+         '    powershell -NoProfile -Command "Start-Process -FilePath ''%~f0'' -Verb RunAs" >nul 2>&1' + #13#10 +
+         '    exit /b 0' + #13#10 +
+         ')' + #13#10 +
+         'start "" "%PYW%" "%SCRIPT%"' + #13#10 +
+         'exit /b 0' + #13#10 +
+         ':nopython' + #13#10 +
+         'echo [ERROR] Portable Python not found under %~dp0python' + #13#10 +
+         'pause' + #13#10 +
+         'exit /b 1' + #13#10;
+  SaveStringToFile(ExpandConstant('{app}\WT Console.bat'), Bat, False);
+end;
+
+function GetSqlcmdPath(Param: String): String;
+begin
+  Result := SqlcmdFound;
+end;
+
+{ --- 安装前：探测 MUP；缺失只警告不中止（允许先装工具后装 MUP） --- }
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  MupDir := DetectMupDir();
+  if MupDir = '' then
+  begin
+    if MsgBox('MUP (Meteodyn Universe) was not detected on this machine.' + #13#10 +
+              'The tool can be installed, but business operations will fail until MUP is installed.' + #13#10#13#10 +
+              'Continue?', mbConfirmation, MB_YESNO) = IDNO then
+      Result := False;
+  end;
+end;
+
+{ --- 文件释放完成后：装 sqlcmd -> 探测路径 -> 生成启动脚本 --- }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+
+  { 1) ODBC Driver 18 必须先于命令行工具安装 }
+  InstallMsiByPrefix('msodbcsql', 'IACCEPTMSODBCSQLLICENSETERMS=YES');
+  { 2) 经典 ODBC sqlcmd + bcp }
+  InstallMsiByPrefix('mssqlcmdlnutils', 'IACCEPTSQLNCLILICENSETERMS=YES');
+
+  { 3) 探测实际安装路径；写 HKLM 由 [Registry] 的 {code:GetSqlcmdPath} 完成 }
+  SqlcmdFound := DetectSqlcmd();
+  if SqlcmdFound = '' then
+  begin
+    MsgBox('sqlcmd was not detected after installing the MSI packages.' + #13#10 +
+           'Set MUP_SQLCMD manually, or install MsSqlCmdLnUtils and ODBC Driver 18 by hand.',
+           mbInformation, MB_OK);
+  end;
+
+  { 4) 生成启动脚本 }
+  CreateLauncher();
+
+  { 5) 用 setx 补一份当前用户变量（setx 只影响新进程） }
+  if SqlcmdFound <> '' then
+    Exec('setx.exe', 'MUP_SQLCMD "' + SqlcmdFound + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;

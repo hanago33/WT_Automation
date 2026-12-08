@@ -1,0 +1,215 @@
+# 安装包编译说明（L1）
+
+给测试者用的单文件安装包：`WT_Automation_Setup_5.10.0.exe`。
+双击 → UAC → 选目录 → 自动装 sqlcmd → 桌面快捷方式 → 自检。
+
+---
+
+## 一、你需要准备什么
+
+### 必须（都在内网机器上）
+
+| # | 东西 | 怎么来 | 放哪里 |
+|---|---|---|---|
+| 1 | **Inno Setup 6** | 官网免费下载 `innosetup-6.x.x.exe`，装到内网机 | 随便，用来编译 |
+| 2 | **payload\app** | 在内网仓库根执行 `python installer\准备payload.py` 自动生成 | `installer\payload\app\` |
+| 3 | **payload\python311** | 把 `D:\wt_python311` **整个目录**复制过来 | `installer\payload\python311\` |
+| 4 | **payload\sqlcmd** | 从 `sqlcmd-v1.10.0.zip` 里取两个 MSI | `installer\payload\sqlcmd\` |
+| 5 | **管理员账号** | 编译不需要；安装时需要 | — |
+
+第 4 项具体取这两个文件（**不要取 `portable\sqlcmd.exe`**，原因见文末）：
+
+```
+sqlcmd-v1.10.0\msodbcsql18-18.7.1.1-amd64.msi
+sqlcmd-v1.10.0\MsSqlCmdLnUtils-17.0.4055.5-amd64.msi
+```
+
+### 可选
+
+- **安装包图标**：一个 `.ico` 文件，在 `wt_setup.iss` 的 `[Setup]` 里加 `SetupIconFile=your.ico`
+- **中文安装界面**：Inno Setup 官方不内置简体中文。下载 `ChineseSimplified.isl` 放到 Inno 的 `Languages\` 目录，然后在 `[Languages]` 加一行 `Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"`
+
+### 不需要
+
+- **不要在外网机上安装 sqlcmd**（原包 README 第 4 行明确写了）
+- 不需要预装 Python（便携环境自带）
+- 不需要 `.NET 10`（`uia_tree_dumper` 缺失会静默降级，不影响启动）
+
+---
+
+## 二、编译步骤
+
+```powershell
+# 在内网仓库根执行
+cd D:\WT_Automation          # 内网仓库路径按实际改
+python installer\准备payload.py
+```
+
+输出类似：
+
+```
+tracked: 1804  selected: 605  excluded: 1200
+  (control_maps/recordings excluded; add --with-recordings to include)
+  [required] added untracked: tools/mup_host/bin/MupSendHost.exe
+payload/app ready: 605 files, 226.5 MB
+```
+
+然后确认 payload 结构：
+
+```
+installer\
+├── wt_setup.iss
+├── post_install_selftest.bat
+├── 准备payload.py
+├── README-安装包编译说明.md
+├── payload\
+│   ├── app\             <- 脚本生成
+│   ├── python311\       <- 你手动复制
+│   └── sqlcmd\          <- 你手动放两个 MSI
+```
+
+打开 `wt_setup.iss` → **Build → Compile**。
+
+产物：`installer\dist\WT_Automation_Setup_5.10.0.exe`（预计 550~650 MB，编译 20~40 分钟）。
+
+体积构成：
+
+| 部分 | 大小 |
+|---|---|
+| payload\app（源码 + 资产） | 226.5 MB |
+| payload\python311（便携 Python） | 880 MB |
+| payload\sqlcmd（两个 MSI） | 12 MB |
+
+---
+
+## 三、脚本自动做的两个取舍
+
+### 1. 排除 `control_maps\recordings\`（省 417 MB）
+
+该目录是 60 份历史录制快照（417.2 MB），测试者从零使用用不到。
+安装包只带 `standard\`（71.1 MB 标准控件库）和 `library\`（0.4 MB）。
+
+需要一并分发时：
+
+```powershell
+python installer\准备payload.py --with-recordings
+```
+
+### 2. 自动补入 `tools\mup_host\bin\MupSendHost.exe`
+
+这个文件**未纳入版本控制**（被 `tools/mup_host/.gitignore` 的 `bin/` 忽略），但提交 MUP 任务是必需的。
+脚本会主动把它加进 payload；如果内网仓库里不存在，会打印：
+
+```
+[WARN] required file missing: tools/mup_host/bin/MupSendHost.exe
+       run tools/mup_host/build_host.bat (needs .NET Framework 4.x)
+```
+
+那就先执行 `tools\mup_host\build_host.bat` 编译出 exe，再重跑脚本。
+
+`uia_tree_dumper.exe` 同理但**可选**：缺失时控件全树采集会退回 pywinauto 遍历，不影响启动。
+
+---
+
+## 四、安装后的目录结构
+
+```
+D:\WT_Automation\
+├── app\                        项目源码（WT_Launcher.py 在这里）
+│   ├── control_maps\
+│   ├── image_templates\
+│   ├── tools\ORC\              Tesseract
+│   └── logs\                   运行时日志（卸载时清理）
+├── python\                     便携 Python 3.11 + PySide6
+├── WT Console.bat              启动（自动 UAC 提权）
+├── post_install_selftest.bat   环境自检
+└── unins000.exe                卸载
+```
+
+**故意不装到 Program Files**：项目把 `logs/`、`launcher_state.json` 写在源码根，装到只读目录会直接报错。`D:\WT_Automation` 可写，规避这个问题。
+
+---
+
+## 五、内网 AI 需要校准的 3 项
+
+这三项我这边只能按常见值写，必须内网实测确认后回填。
+
+### 1. MSI 静默许可参数
+
+当前脚本写的是：
+
+| MSI | 参数 |
+|---|---|
+| `msodbcsql18-*.msi` | `IACCEPTMSODBCSQLLICENSETERMS=YES` |
+| `MsSqlCmdLnUtils-*.msi` | `IACCEPTSQLNCLILICENSETERMS=YES` |
+
+**验证方法**：
+
+```powershell
+msiexec /i msodbcsql18-18.7.1.1-amd64.msi /qn /norestart IACCEPTMSODBCSQLLICENSETERMS=YES
+echo $LASTEXITCODE        # 0 = 成功
+```
+
+返回 1603/1625 说明参数名不对。用 Orca 打开 MSI 看 `Property` 表里的许可属性名，改 `wt_setup.iss` 里 `InstallMsiByPrefix` 的两处调用即可。
+
+### 2. sqlcmd 实际安装路径
+
+脚本用 `DetectSqlcmd()` 遍历 `Client SDK\ODBC\<版本>\Tools\Binn\SQLCMD.EXE` 自动发现，正常情况下不用改。
+
+装完确认一次：
+
+```powershell
+where sqlcmd
+# 期望 C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\SQLCMD.EXE
+```
+
+如果路径不同（比如装在非 C 盘），在 `DetectSqlcmd()` 的 `Base` 变量里加候选路径。
+
+### 3. LocalDB 连通性与 `-C`
+
+装完先手动测一次：
+
+```bat
+"%MUP_SQLCMD%" -S "(localdb)\Meteodyn" -d MUPLocalDb -E -b -h -1 -W -s "|" -Q "SELECT DB_NAME()"
+```
+
+- **返回 `MUPLocalDb`** → 不用改代码
+- **报证书错误**（ODBC 18 默认强制加密）→ 需要在 `mup_sql.py:347` 的 argv 里加 `-C`，这是 1 行改动，属于批次 2
+
+自检脚本第 8 项已经覆盖这个检查（WARN 级，不阻断安装）。
+
+---
+
+## 六、故障排查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 编译报 "payload\app does not exist" | 没跑 `准备payload.py` | 先跑脚本 |
+| 编译极慢 / 内存不足 | 便携 Python 2 万+ 文件，LZMA2 压缩重 | 属正常，预留 30 分钟 |
+| 安装时 MSI 静默失败 | 许可参数名不对 | 见第五节第 1 项 |
+| 安装完成但 `where sqlcmd` 找不到 | MSI 失败但脚本没中断 | 看安装日志 `%TEMP%\Setup Log*.txt` |
+| 启动报 "No usable Python" | python311 目录没放对 | 确认 `{app}\python\python.exe` 存在 |
+| 自检第 9 项 FAIL | 装到了只读目录 | 重装到 `D:\WT_Automation` |
+| 中文界面乱码 | `.iss` 是 UTF-8 无 BOM 且含中文 | 本文件刻意保持全 ASCII；要加中文请用 UTF-8 **with BOM** 保存 |
+
+安装日志位置：`%TEMP%\Setup Log YYYY-MM-DD #NNN.txt`，排查 MSI 问题时先看这个。
+
+---
+
+## 七、为什么不用便携 go-sqlcmd
+
+`sqlcmd-v1.10.0.zip` 里的 `portable\sqlcmd.exe` 是微软 Go 重写版，看起来更省事（解压即用、不需要管理员）。**但不能用**：
+
+原包 README 第 55 行实测结论——go-sqlcmd 1.10.0 **不支持 `-f 65001`**，报 `'f': Unknown Option`。而 `mup_sql.py:347` 每条 SQL 都带 `-f 65001`，换上去会全链路失败。
+
+另外 go-sqlcmd 用 Go 驱动，对 LocalDB 的 `(localdb)\实例名` 语法支持存疑；经典 ODBC sqlcmd 是原生支持的。
+
+所以安装包固定走 `msodbcsql18 + MsSqlCmdLnUtils` 两个 MSI。
+
+---
+
+## 八、安全注意
+
+- `准备payload.py` 已排除 `WT_AUTOMATION_Agent\_gui_config.json`、`model_profiles.json`（含 API Key）和 `history\`
+- 安装包里不含 `.git`、`.qoder`、`docs\`、`tests\`、`release_out\`、`graphify-out\`
+- 需要 Agent/LLM 功能时，让测试者用 `_gui_config.example.json` 自行填 Key，不要随包分发真实密钥
