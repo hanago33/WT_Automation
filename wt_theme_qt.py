@@ -158,6 +158,83 @@ def build_light_dialog_stylesheet(theme: Optional[dict] = None) -> str:
             border: 1px solid {p["border"]};
             font-weight: 500;
         }}
+        QPushButton:disabled {{
+            background-color: {p["toolbar"]};
+            color: {p["text_disabled"]};
+            border: 1px solid {p["border"]};
+        }}
+        QTabWidget::pane {{
+            background-color: {p["card"]};
+            border: 1px solid {p["border"]};
+            border-radius: 6px;
+            top: -1px;
+        }}
+        QTabBar::tab {{
+            background-color: {p["toolbar"]};
+            color: {p["text_secondary"]};
+            border: 1px solid {p["border"]};
+            border-bottom: none;
+            border-top-left-radius: 6px;
+            border-top-right-radius: 6px;
+            padding: 8px 16px;
+            margin-right: 4px;
+            font-weight: 600;
+        }}
+        QTabBar::tab:selected {{
+            background-color: {p["card"]};
+            color: {p["primary"]};
+            border-bottom: 2px solid {p["primary"]};
+        }}
+        QTabBar::tab:hover:!selected {{
+            background-color: {p["secondary_hover"]};
+        }}
+        QTableWidget {{
+            background-color: {p["surface"]};
+            alternate-background-color: {p["panel_soft"]};
+            color: {p["text"]};
+            gridline-color: {p["border"]};
+            border: 1px solid {p["border"]};
+            border-radius: 4px;
+            selection-background-color: {p["primary_soft"]};
+            selection-color: {p["text"]};
+        }}
+        QHeaderView::section {{
+            background-color: {p["toolbar"]};
+            color: {p["text_secondary"]};
+            border: none;
+            border-right: 1px solid {p["border"]};
+            border-bottom: 1px solid {p["border_dark"]};
+            padding: 6px 8px;
+            font-weight: 700;
+        }}
+        QProgressBar {{
+            background-color: {p["toolbar"]};
+            border: 1px solid {p["border"]};
+            border-radius: 4px;
+            text-align: center;
+            color: {p["text"]};
+            font-weight: 600;
+            min-height: 18px;
+        }}
+        QProgressBar::chunk {{
+            background-color: {p["primary"]};
+            border-radius: 3px;
+        }}
+        QGroupBox {{
+            background-color: {p["card"]};
+            border: 1px solid {p["border"]};
+            border-radius: 6px;
+            margin-top: 10px;
+            padding-top: 10px;
+            font-weight: 700;
+            color: {p["text"]};
+        }}
+        QGroupBox::title {{
+            subcontrol-origin: margin;
+            left: 12px;
+            padding: 0 6px;
+            color: {p["primary_text"]};
+        }}
     """
 
 

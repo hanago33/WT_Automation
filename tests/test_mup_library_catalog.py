@@ -1,0 +1,288 @@
+# -*- coding: utf-8 -*-
+"""mup_library_catalog 单元测试：目录扫描、曲线 NRBF 解码、引用检查与写前安全护栏。"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import mup_dataset as mds
+import mup_environment_library as mel
+import mup_library_catalog as mlc
+import mup_turbine_library as mtl
+
+
+class TestMupLibraryCatalog(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="wt_cat_test_")
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_weather_catalog_and_detail(self) -> None:
+        def fake_query(db, sql, timeout=120, var_width=None):
+            if "JOIN dbo.Elements e ON e.Label = c.Name" in sql:
+                return [["c1", "1"]]
+            if "FROM dbo.Identities" in sql:
+                return [["u1", "20251080"]]
+            if "FROM dbo.Climatologies c ORDER BY" in sql:
+                return [
+                    ["c1", "Mast_A", "MTDClimatologyMast", "测风塔A", "31.2", "121.4", "150.0",
+                     "2024-01-01 00:00:00", "2024-12-31 00:00:00", "2025-01-01 10:00:00", "u1", "2", "1"],
+                    ["c0", "Builtin_W", "MTDClimatologyMast", "", "0", "0", "", "", "", "", "", "0", "0"],
+                ]
+            if "FROM dbo.ClimatologyHeights h ORDER BY" in sql:
+                return [
+                    ["c1", "100.0", "1", "1", "1", "1"],
+                    ["c1", "125.0", "1", "1", "0", "0"],
+                    ["c0", "80.0", "1", "1", "0", "0"],
+                ]
+            if "FROM dbo.WRAAnalysisClimatologyConfiguration" in sql and "UNION ALL" in sql:
+                return [["c1", "2"]]
+            if "WHERE h.Climatology_Id =" in sql:
+                return [["h1", "100.0", "MTDClimatologyHeight", "1", "1", "1", "1", "1", "0"]]
+            if "SELECT TOP 1" in sql and "FROM dbo.Climatologies" in sql:
+                return [["Mast_A"]]
+            if "LEFT JOIN dbo.WRAAnalysis_ClimatologyConfiguration" in sql:
+                return [["wra1", "综合1", "SiteA"]]
+            if "ReferenceClimatology_Id" in sql:
+                return []
+            if "FROM dbo.Elements e LEFT JOIN dbo.Sites" in sql:
+                return [["e1", "Mast_A", "SiteA"]]
+            return []
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_query):
+            items = mlc.list_weather_catalog("MUPLocalDb_verify")
+            self.assertEqual(len(items), 2)
+            c1 = items[0]
+            self.assertEqual(c1.name, "Mast_A")
+            self.assertEqual(c1.heights, [100.0, 125.0])
+            self.assertTrue(c1.is_complete)
+            self.assertEqual(c1.ref_count, 2)
+            self.assertEqual(c1.soft_ref_count, 1)
+            self.assertEqual(c1.owner_login, "20251080")
+            self.assertTrue(items[1].is_builtin)
+
+            detail = mlc.get_weather_detail("MUPLocalDb_verify", "c1")
+            self.assertEqual(len(detail["heights"]), 1)
+            self.assertEqual(len(detail["references"]), 2)
+            self.assertTrue(detail["references"][0].hard)
+            self.assertFalse(detail["references"][1].hard)
+
+    def test_geodata_catalog_and_statistics(self) -> None:
+        lib_terrain = mel.LibraryEntry(
+            id="g1", title="DEM_1", nature=1, kind="file", source="db",
+            file_id="f1", file_path="DATAFILES\\OROGRAPHY\\a.tif", epsg=4527,
+            bounds_wgs84=(110.0, 30.0, 111.0, 31.0), size=2048 * 1024, registered=True,
+        )
+        lib_rough = mel.LibraryEntry(
+            id="g2", title="Rough_Builtin", nature=2, kind="ogc", source="db",
+            ogc_stream_id="s1", idogc="GlobCover", epsg=4326, size=0, registered=True,
+        )
+
+        def fake_scan_db(db, nature):
+            return [lib_terrain] if nature == 1 else [lib_rough]
+
+        def fake_query(db, sql, timeout=120, var_width=None):
+            if "FROM dbo.GeoData g;" in sql:
+                return [["g1", "u1", "2", "2026-01-01 00:00:00", "地形A"], ["g2", "", "0", "", "全球粗糙度"]]
+            if "FROM dbo.Identities" in sql:
+                return [["u1", "20251080"]]
+            if "FROM dbo.DataSource WHERE File_Id" in sql:
+                return []
+            if "FROM dbo.DataSource" in sql and "TopographyStream_Id" in sql:
+                return [["s1", "1"]]
+            if "FROM dbo.Files f" in sql:
+                return [["4"]]
+            return []
+
+        with patch("mup_environment_library.scan_db", side_effect=fake_scan_db), \
+             patch("mup_weather_import._query_rows", side_effect=fake_query):
+            geo = mlc.list_geodata_catalog("MUPLocalDb_verify")
+            self.assertEqual(len(geo), 2)
+            self.assertEqual(geo[0].ref_count, 0)
+            self.assertEqual(geo[1].ref_count, 1)
+            self.assertTrue(geo[1].is_builtin)
+
+            stats = mlc.compute_catalog_statistics(
+                "MUPLocalDb_verify", weather=[], geodata=geo, turbines=[],
+            )
+            self.assertEqual(stats.terrain_count, 1)
+            self.assertEqual(stats.roughness_count, 1)
+            self.assertEqual(stats.geo_with_footprint_count, 1)
+            self.assertEqual(stats.geo_unreferenced_count, 1)
+            self.assertEqual(stats.orphan_file_count, 4)
+
+    def test_turbine_curve_nrbf_decode_roundtrip(self) -> None:
+        # 构造真实 NRBF 二进制（功率单位库内 MW，Ct 无量纲），验证解码与 MW->kW 换算
+        p_blob = mds.serialize_dataset(
+            mds.DatasetSpec(
+                "curvevalues",
+                (mds.ColumnSpec("bin", "single"), mds.ColumnSpec("value", "single")),
+                ((3.0, 0.1), (10.0, 6.25)),
+            )
+        )
+        c_blob = mds.serialize_dataset(
+            mds.DatasetSpec(
+                "curvevalues",
+                (mds.ColumnSpec("bin", "single"), mds.ColumnSpec("value", "single")),
+                ((3.0, 0.82), (10.0, 0.41)),
+            )
+        )
+        p_hex = p_blob.hex().upper()
+        c_hex = c_blob.hex().upper()
+
+        def fake_query(db, sql, timeout=120, var_width=None):
+            import re
+            if "SELECT ISNULL(PowerCurves_Id" in sql:
+                return [["pc1", "tc1"]]
+            if "CASE WHEN PersistedValues IS NULL" in sql:
+                return [
+                    ["cv1", "pc1", "V1", "1.225000", "0.100000", "MUPWindTurbineTypeAirDensityCurve", str(len(p_blob))],
+                    ["cv2", "tc1", "V1", "1.225000", "0.100000", "MUPWindTurbineTypeAirDensityCurve", str(len(c_blob))],
+                ]
+            if "SUBSTRING(PersistedValues" in sql:
+                m = re.search(r"SUBSTRING\(PersistedValues,\s*(\d+),\s*(\d+)\)", sql)
+                off = int(m.group(1)) - 1
+                ln = int(m.group(2))
+                return [
+                    ["cv1", p_blob[off:off + ln].hex().upper()],
+                    ["cv2", c_blob[off:off + ln].hex().upper()],
+                ]
+            if "ISNULL(MAX(DATALENGTH(PersistedValues))" in sql:
+                return [[str(max(len(p_blob), len(c_blob)))]]
+            if "ISNULL(CONVERT(varchar(max), PersistedValues, 2)" in sql:
+                return [["cv1", p_hex], ["cv2", c_hex]]
+            return []
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_query):
+            series = mlc.get_turbine_curve_series("MUPLocalDb_verify", "wt1")
+            self.assertEqual(len(series), 2)
+            p_item = next(s for s in series if s["mode"] == "power")
+            t_item = next(s for s in series if s["mode"] == "thrust")
+            self.assertAlmostEqual(p_item["points"][0][1], 100.0, places=2)  # 0.1 MW -> 100 kW
+            self.assertAlmostEqual(p_item["points"][1][1], 6250.0, places=2)
+            self.assertAlmostEqual(t_item["points"][1][1], 0.41, places=3)
+
+    def test_rename_metadata_guards_and_rollback(self) -> None:
+        out_dir = Path(self.tmp.name) / "audit"
+
+        # 1. 内置 AccessLevel=0 禁止修改
+        with patch("mup_weather_import._query_rows", return_value=[["c0", "0", "Builtin"]]):
+            r_ro = mlc.rename_or_update_metadata(
+                "MUPLocalDb_verify", "weather", "c0", {"name": "NewName"}, out_dir=out_dir,
+            )
+            self.assertFalse(r_ro.ok)
+            self.assertEqual(r_ro.code, "READONLY")
+
+        # 2. 主库 MUPLocalDb apply=True allow_prod=False 拒绝
+        r_prod = mlc.rename_or_update_metadata(
+            "MUPLocalDb", "weather", "c1", {"name": "X"}, apply=True, allow_prod=False, out_dir=out_dir,
+        )
+        self.assertFalse(r_prod.ok)
+        self.assertEqual(r_prod.code, "DB_GUARD")
+
+        # 3. 重名检测
+        def fake_dup(db, sql, timeout=120, var_width=None):
+            if "Id <>" in sql:
+                return [["c2"]]
+            return [["c1", "2", "OldName", "OldDesc"]]
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_dup):
+            r_dup = mlc.rename_or_update_metadata(
+                "MUPLocalDb_verify", "weather", "c1", {"name": "TakenName"}, out_dir=out_dir,
+            )
+            self.assertFalse(r_dup.ok)
+            self.assertEqual(r_dup.code, "DUPLICATE")
+
+        # 4. dry-run 与 apply 成功生成回滚 SQL
+        def fake_ok(db, sql, timeout=120, var_width=None):
+            if "Id <>" in sql:
+                return []
+            return [["c1", "2", "OldName", "OldDesc"]]
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_ok), \
+             patch("mup_weather_import._run_sql", return_value=(True, "", "")) as mock_run:
+            r_dry = mlc.rename_or_update_metadata(
+                "MUPLocalDb_verify", "weather", "c1",
+                {"name": "Mast_New", "description": "新备注"},
+                apply=False, out_dir=out_dir,
+            )
+            self.assertTrue(r_dry.ok)
+            self.assertEqual(r_dry.code, "DRY_RUN")
+            mock_run.assert_not_called()
+            self.assertTrue(Path(r_dry.rollback_sql).is_file())
+            rb_txt = Path(r_dry.rollback_sql).read_text(encoding="utf-8")
+            self.assertIn("N'OldName'", rb_txt)
+            self.assertIn("N'OldDesc'", rb_txt)
+
+            r_app = mlc.rename_or_update_metadata(
+                "MUPLocalDb_verify", "weather", "c1",
+                {"name": "Mast_New"},
+                apply=True, out_dir=out_dir,
+            )
+            self.assertTrue(r_app.ok)
+            self.assertEqual(r_app.code, "OK")
+            mock_run.assert_called_once()
+
+    def test_safe_delete_blocks_referenced_and_allows_unreferenced(self) -> None:
+        out_dir = Path(self.tmp.name) / "del_audit"
+
+        # 1. 有 WRAWTType 引用时 fail-closed 拦截删除
+        def fake_ref_queries(db, sql, timeout=120, var_width=None):
+            if "FROM dbo.WTType WHERE Id" in sql:
+                return [["WT_Used", "2", "d1", "pc1", "tc1", "hc1"]]
+            if "FROM dbo.WRAWTType" in sql:
+                return [["rw1", "V1", "综合1"]]
+            if "FROM dbo.OPTWTLWTType" in sql:
+                return []
+            return []
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_ref_queries), \
+             patch("mup_weather_import._run_sql") as mock_run:
+            res = mlc.safe_delete_item("MUPLocalDb_verify", "turbine", "WT_Used", apply=True, out_dir=out_dir)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.code, "REFERENCED")
+            self.assertEqual(len(res.references), 1)
+            mock_run.assert_not_called()
+
+        # 2. 无硬引用的地理条目允许 dry-run / apply 删除，且生成只删库不删磁盘的 SQL
+        def fake_geo_free(db, sql, timeout=120, var_width=None):
+            if "SELECT TOP 1" in sql and "FROM dbo.GeoData" in sql:
+                return [["FreeDEM", "2", "f99", ""]]
+            if "SELECT TOP 1 ISNULL(File_Id" in sql:
+                return [["f99", ""]]
+            if "FROM dbo.DataSource ds" in sql:
+                return []
+            if "SELECT COUNT(*) FROM dbo." in sql:
+                return [["0"]]
+            if "AND Id <>" in sql:
+                return []
+            return []
+
+        with patch("mup_weather_import._query_rows", side_effect=fake_geo_free), \
+             patch("mup_weather_import._run_sql", return_value=(True, "", "")) as mock_run:
+            res_app = mlc.safe_delete_item("MUPLocalDb_verify", "geodata", "g99", apply=True, out_dir=out_dir)
+            self.assertTrue(res_app.ok)
+            self.assertEqual(res_app.code, "OK")
+            sql_sent = mock_run.call_args[0][1]
+            self.assertIn("DELETE FROM dbo.GeoData WHERE Id = N'g99';", sql_sent)
+            self.assertIn("DELETE FROM dbo.Files WHERE Id = N'f99';", sql_sent)
+
+    def test_export_catalog_csv(self) -> None:
+        csv_path = Path(self.tmp.name) / "report.csv"
+        stats = mlc.CatalogStatistics(db="MUPLocalDb_verify", weather_count=1, terrain_count=1, turbine_count=1)
+        weather = [mlc.WeatherCatalogEntry(id="w1", name="Mast1", heights=[100.0], has_freq=True, has_ti=True)]
+        geo = [mlc.GeoCatalogEntry(id="g1", title="DEM1", nature=1, kind="file", epsg=4527, bounds_wgs84=(110.0, 30.0, 111.0, 31.0))]
+        turb = [mlc.TurbineCatalogEntry(id="t1", name="WT1", rotor_diameter=200.0, rated_power_mw=5.0, hub_heights=[120.0])]
+        saved = mlc.export_catalog_csv(csv_path, statistics=stats, weather=weather, geodata=geo, turbines=turb)
+        self.assertTrue(os.path.isfile(saved))
+        text = Path(saved).read_text(encoding="utf-8-sig")
+        self.assertIn("Mast1", text)
+        self.assertIn("DEM1", text)
+        self.assertIn("WT1", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

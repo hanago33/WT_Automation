@@ -1,0 +1,486 @@
+# -*- coding: utf-8 -*-
+"""PySide6 商业级「工程 → 站点 → 工况」层级树与算例计算体检面板（只读）。
+
+设计目的：
+- 复用 `mup_project_readback.read_project_tree(db)`（工程/站点/工况与孤立工况）
+  与 `mup_compute_wait.case_status_snapshot(db, site, case)`（CFD/综合实时完成状态）；
+- 展示当前选定工况下挂载的地形/粗糙度/中尺度列表及元素分类统计（风机/测风塔/雷达/网格）；
+- 提供一键联动跳转：`单步发送 CFD`、`单步发送综合`、`跳转离线批量导出`。
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+from typing import Any, Callable, Optional
+
+import mup_compute_wait as mcw
+import mup_project_readback as mpr
+import mup_weather_import as mw
+import wt_theme_qt as _qt_theme
+
+try:
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QColor, QFont
+    from PySide6.QtWidgets import (
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QListWidget,
+        QListWidgetItem,
+        QPushButton,
+        QSplitter,
+        QTreeWidget,
+        QTreeWidgetItem,
+        QVBoxLayout,
+        QWidget,
+    )
+    QT_AVAILABLE = True
+except Exception:  # noqa: BLE001
+    QT_AVAILABLE = False
+
+
+def fetch_case_health_detail(db: str, site_name: str, case_id: str, case_name: str) -> dict[str, Any]:
+    """只读聚合单个工况的：1) CFD/综合计算快照；2) 挂载环境资料；3) 站点元素构成。"""
+    cid = str(case_id or "").strip()
+    cname = str(case_name or "").strip()
+    sname = str(site_name or "").strip()
+
+    compute = {"ok": False, "reason": "未指定站点"}
+    if sname:
+        try:
+            compute = mcw.case_status_snapshot(db, sname, case=(cid or cname or None), query=mw._query_rows)
+        except Exception as exc:  # noqa: BLE001
+            compute = {"ok": False, "reason": str(exc)}
+
+    env_items: list[dict[str, str]] = []
+    elem_counts: dict[str, int] = {}
+    if cid:
+        try:
+            erows = mw._query_rows(
+                db,
+                "SELECT ISNULL(e.Discriminator,''), ISNULL(ds.Discriminator,''), "
+                "ISNULL(f.DisplayName, ISNULL(o.IdOgcData, '')) "
+                "FROM dbo.Case_EnvironmentDatas ce "
+                "JOIN dbo.EnvironmentData e ON e.Id = ce.EnvironmentDataId "
+                "LEFT JOIN dbo.DataSource ds ON ds.EnvironmentData_Id = e.Id "
+                "LEFT JOIN dbo.Files f ON f.Id = ds.File_Id "
+                "LEFT JOIN dbo.OgcStream o ON o.Id = ds.TopographyStream_Id "
+                f"WHERE ce.CaseId = {mw._sql_literal(cid)};",
+            ) or []
+            for r in erows:
+                r = list(r) + [""] * (3 - len(r))
+                env_items.append({
+                    "env_type": str(r[0]).strip(),
+                    "source_type": str(r[1]).strip(),
+                    "label": str(r[2]).strip() or "(无文件名)",
+                })
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            el_rows = mw._query_rows(
+                db,
+                "SELECT ISNULL(e.Discriminator,''), COUNT(*) "
+                "FROM dbo.Elements e "
+                "JOIN dbo.Sites s ON s.Id = e.Parent_Id "
+                "JOIN dbo.Cases cs ON cs.Parent_Id = s.Id "
+                f"WHERE cs.Id = {mw._sql_literal(cid)} "
+                "GROUP BY e.Discriminator;",
+            ) or []
+            for r in el_rows:
+                if len(r) >= 2 and str(r[0]).strip():
+                    elem_counts[str(r[0]).strip()] = int(float(r[1]))
+        except Exception:  # noqa: BLE001
+            pass
+
+    return {
+        "case_id": cid,
+        "case_name": cname,
+        "site_name": sname,
+        "compute": compute,
+        "environments": env_items,
+        "elements": elem_counts,
+    }
+
+
+def _status_badge_text(section: dict[str, Any], label: str) -> tuple[str, str]:
+    st = str((section or {}).get("status") or "none")
+    n = int((section or {}).get("objects") or 0)
+    cnts = (section or {}).get("counts") or {}
+    done = int(cnts.get("done") or 0)
+    if n == 0 or st == "none":
+        return f"{label}: 未创建 (0)", "#64748b"
+    if st == "done":
+        return f"{label}: 全部完成 ({done}/{n})", "#15803d"
+    if st in ("running", "pending"):
+        return f"{label}: 计算中/排队 ({done}/{n})", "#1d4ed8"
+    if st == "failed":
+        return f"{label}: 存在失败 ({done}/{n})", "#b91c1c"
+    return f"{label}: {st} ({done}/{n})", "#b45309"
+
+
+if QT_AVAILABLE:
+
+    class ProjectTreeWidget(QWidget):
+        """工程 → 站点 → 工况 三级树览与计算体检工作台。"""
+
+        def __init__(
+            self,
+            parent: Optional[QWidget] = None,
+            *,
+            db_getter: Optional[Callable[[], str]] = None,
+            on_open_send: Optional[Callable[[str, str], None]] = None,
+            on_switch_export: Optional[Callable[[], None]] = None,
+            theme: Optional[dict] = None,
+        ) -> None:
+            super().__init__(parent)
+            self.theme = dict(theme or {})
+            self._db_getter = db_getter or (lambda: "MUPLocalDb")
+            self._on_open_send = on_open_send
+            self._on_switch_export = on_switch_export
+            self._tree_data: dict[str, Any] = {}
+            self._selected_case: Optional[dict[str, str]] = None
+            self._loading = False
+            self._q: queue.Queue = queue.Queue()
+            self._timer = QTimer(self)
+            self._timer.timeout.connect(self._drain_queue)
+
+            self._build_ui()
+
+        def _build_ui(self) -> None:
+            root = QVBoxLayout(self)
+            root.setContentsMargins(10, 10, 10, 10)
+            root.setSpacing(10)
+
+            # 顶部 4 枚工程健康 KPI 卡
+            kpi_row = QHBoxLayout()
+            kpi_row.setSpacing(10)
+            self._kpi_projects = self._make_kpi("📁 工程项目", "0 个", "Projects", "#2563eb")
+            self._kpi_sites = self._make_kpi("📍 风场站点", "0 个", "Sites", "#0d9488")
+            self._kpi_cases = self._make_kpi("🧭 模拟工况", "0 个", "Cases", "#7c3aed")
+            self._kpi_orphans = self._make_kpi("⚠ 孤立工况", "0 个", "无归属站点", "#d97706")
+            for k in (self._kpi_projects, self._kpi_sites, self._kpi_cases, self._kpi_orphans):
+                kpi_row.addWidget(k["frame"], 1)
+            root.addLayout(kpi_row)
+
+            # 检索 + 刷新工具条
+            bar = QHBoxLayout()
+            bar.setSpacing(8)
+            self._search_edit = QLineEdit(self)
+            self._search_edit.setPlaceholderText("🔍 按工程名、站点名、工况名或坐标过滤…")
+            self._search_edit.textChanged.connect(self._rebuild_tree)
+            bar.addWidget(self._search_edit, 1)
+
+            self._btn_refresh = QPushButton("🔄 读取工程站点树", self)
+            self._btn_refresh.setProperty("role", "primary")
+            self._btn_refresh.clicked.connect(self.refresh_tree)
+            bar.addWidget(self._btn_refresh)
+            root.addLayout(bar)
+
+            # 左右分栏：左树 / 右侧工况健康与快捷发算卡
+            split = QSplitter(Qt.Orientation.Horizontal, self)
+
+            self._tree = QTreeWidget(split)
+            self._tree.setHeaderLabels(["工程 / 站点 / 工况", "对象范围与说明"])
+            self._tree.setColumnWidth(0, 290)
+            self._tree.itemSelectionChanged.connect(self._on_selection_changed)
+            split.addWidget(self._tree)
+
+            card = QFrame(split)
+            card.setProperty("role", "card")
+            clay = QVBoxLayout(card)
+            clay.setContentsMargins(14, 12, 14, 12)
+            clay.setSpacing(10)
+
+            self._detail_title = QLabel("请点击「读取工程站点树」扫描数据库结构", card)
+            self._detail_title.setFont(QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold))
+            clay.addWidget(self._detail_title)
+
+            self._detail_meta = QLabel("在左侧展开站点并点击任一工况，即可查看环境挂载、元素清单与 CFD/综合完成度。", card)
+            self._detail_meta.setWordWrap(True)
+            self._detail_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            clay.addWidget(self._detail_meta)
+
+            # 计算进度状态胶囊行
+            stat_row = QHBoxLayout()
+            stat_row.setSpacing(10)
+            self._cfd_badge = QLabel("CFD: 未检查", card)
+            self._cfd_badge.setStyleSheet("padding: 6px 10px; border-radius: 6px; background: #f1f5f9; font-weight: 600;")
+            self._wra_badge = QLabel("综合: 未检查", card)
+            self._wra_badge.setStyleSheet("padding: 6px 10px; border-radius: 6px; background: #f1f5f9; font-weight: 600;")
+            stat_row.addWidget(self._cfd_badge, 1)
+            stat_row.addWidget(self._wra_badge, 1)
+            clay.addLayout(stat_row)
+
+            # 环境资料与元素配置列表
+            lbl_env = QLabel("🗺️ 挂载地理环境与站点元素摘要：", card)
+            lbl_env.setProperty("role", "fieldLabel")
+            clay.addWidget(lbl_env)
+            self._detail_list = QListWidget(card)
+            clay.addWidget(self._detail_list, 1)
+
+            # 快捷后续操作栏
+            act_row = QHBoxLayout()
+            act_row.setSpacing(8)
+            self._btn_send_cfd = QPushButton("🚀 单步发送 CFD…", card)
+            self._btn_send_cfd.setEnabled(False)
+            self._btn_send_cfd.clicked.connect(lambda: self._trigger_send("cfd"))
+            act_row.addWidget(self._btn_send_cfd)
+
+            self._btn_send_wra = QPushButton("🚀 单步发送综合…", card)
+            self._btn_send_wra.setEnabled(False)
+            self._btn_send_wra.clicked.connect(lambda: self._trigger_send("wra"))
+            act_row.addWidget(self._btn_send_wra)
+
+            self._btn_go_export = QPushButton("📤 离线批量导出", card)
+            self._btn_go_export.clicked.connect(self._trigger_export)
+            act_row.addWidget(self._btn_go_export)
+            clay.addLayout(act_row)
+
+            split.addWidget(card)
+            split.setStretchFactor(0, 5)
+            split.setStretchFactor(1, 5)
+            root.addWidget(split, 1)
+
+            self._status_lbl = QLabel("就绪：等待读取工程站点树。", self)
+            self._status_lbl.setProperty("role", "muted")
+            root.addWidget(self._status_lbl)
+
+        def _make_kpi(self, title: str, val: str, sub: str, accent: str) -> dict[str, Any]:
+            card = QFrame(self)
+            card.setProperty("role", "card")
+            card.setStyleSheet(f"QFrame[role='card'] {{ border-left: 4px solid {accent}; }}")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 8, 12, 8)
+            lay.setSpacing(2)
+            t = QLabel(title, card)
+            t.setProperty("role", "muted")
+            v = QLabel(val, card)
+            v.setFont(QFont("Microsoft YaHei UI", 13, QFont.Weight.Bold))
+            s = QLabel(sub, card)
+            s.setProperty("role", "muted")
+            lay.addWidget(t)
+            lay.addWidget(v)
+            lay.addWidget(s)
+            return {"frame": card, "value": v, "sub": s}
+
+        def apply_loaded_tree(self, data: dict[str, Any], db_name: str = "") -> None:
+            self._tree_data = dict(data or {})
+            projects = self._tree_data.get("projects") or []
+            sites = self._tree_data.get("sites") or []
+            orphans = self._tree_data.get("orphan_cases") or []
+            n_cases = sum(len(s.get("cases") or []) for s in sites) + len(orphans)
+
+            self._kpi_projects["value"].setText(f"{len(projects)} 个")
+            self._kpi_sites["value"].setText(f"{len(sites)} 个")
+            self._kpi_cases["value"].setText(f"{n_cases} 个")
+            self._kpi_orphans["value"].setText(f"{len(orphans)} 个")
+            self._status_lbl.setText(
+                f"已加载 {db_name or '目标库'}：{len(projects)} 工程 · {len(sites)} 站点 · {n_cases} 工况"
+            )
+            self._rebuild_tree()
+
+        def refresh_tree(self) -> None:
+            db = str(self._db_getter() or "").strip()
+            if not db or self._loading:
+                return
+            self._loading = True
+            self._btn_refresh.setEnabled(False)
+            self._status_lbl.setText(f"正在回读 {db} 工程站点结构…")
+
+            def _worker() -> None:
+                try:
+                    res = mpr.read_project_tree(db)
+                    if res.ok or (res.data or {}).get("sites"):
+                        self._q.put(("tree", (res.data or {}, db)))
+                    else:
+                        self._q.put(("error", res.message))
+                except Exception as exc:  # noqa: BLE001
+                    self._q.put(("error", str(exc)))
+
+            threading.Thread(target=_worker, daemon=True).start()
+            if not self._timer.isActive():
+                self._timer.start(50)
+
+        def _drain_queue(self) -> None:
+            while True:
+                try:
+                    kind, payload = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "tree":
+                    self._loading = False
+                    self._btn_refresh.setEnabled(True)
+                    data, db = payload
+                    self.apply_loaded_tree(data, db)
+                elif kind == "detail":
+                    self._apply_case_health(payload)
+                elif kind == "error":
+                    self._loading = False
+                    self._btn_refresh.setEnabled(True)
+                    self._status_lbl.setText(f"读取工程树失败: {payload}")
+            if not self._loading and self._timer.isActive():
+                self._timer.stop()
+
+        def _rebuild_tree(self) -> None:
+            self._tree.clear()
+            needle = self._search_edit.text().strip().casefold()
+            projects = self._tree_data.get("projects") or []
+            sites = self._tree_data.get("sites") or []
+            orphans = self._tree_data.get("orphan_cases") or []
+
+            if projects:
+                p_root = QTreeWidgetItem(["📁 工程项目清单", f"{len(projects)} 项"])
+                for p in projects:
+                    pname = str(p.get("name") or p.get("id") or "")
+                    if needle and needle not in pname.casefold():
+                        continue
+                    it = QTreeWidgetItem([f"📋 {pname}", str(p.get("description") or "")])
+                    it.setData(0, Qt.ItemDataRole.UserRole, {"kind": "project", "obj": p})
+                    p_root.addChild(it)
+                if p_root.childCount() > 0 or not needle:
+                    self._tree.addTopLevelItem(p_root)
+                    p_root.setExpanded(True)
+
+            s_root = QTreeWidgetItem(["📍 站点与模拟工况树", f"{len(sites)} 站点"])
+            for s in sites:
+                sname = str(s.get("name") or s.get("id") or "")
+                cases = s.get("cases") or []
+                rad = s.get("radius")
+                rad_txt = f"R={rad:g}m" if isinstance(rad, (int, float)) else ""
+                s_hit = not needle or needle in sname.casefold()
+                child_items = []
+                for c in cases:
+                    cname = str(c.get("name") or c.get("id") or "")
+                    if s_hit or (needle in cname.casefold()):
+                        crad = c.get("radius")
+                        crad_txt = f"R={crad:g}m" if isinstance(crad, (int, float)) else ""
+                        ci = QTreeWidgetItem([f"🧭 {cname}", f"EPSG/中心 {c.get('center_x')},{c.get('center_y')} {crad_txt}"])
+                        ci.setData(0, Qt.ItemDataRole.UserRole, {"kind": "case", "site": s, "obj": c})
+                        child_items.append(ci)
+                if s_hit or child_items:
+                    si = QTreeWidgetItem([f"🏔 {sname}", f"{len(cases)} 工况 {rad_txt}"])
+                    si.setData(0, Qt.ItemDataRole.UserRole, {"kind": "site", "obj": s})
+                    for ci in child_items:
+                        si.addChild(ci)
+                    si.setExpanded(True)
+                    s_root.addChild(si)
+            if s_root.childCount() > 0 or not needle:
+                self._tree.addTopLevelItem(s_root)
+                s_root.setExpanded(True)
+
+            if orphans and not needle:
+                o_root = QTreeWidgetItem(["⚠ 孤立工况 (无有效 Site)", f"{len(orphans)} 个"])
+                for c in orphans:
+                    ci = QTreeWidgetItem([f"🧭 {c.get('name') or c.get('id')}", str(c.get("id") or "")])
+                    ci.setData(0, Qt.ItemDataRole.UserRole, {"kind": "case", "site": {}, "obj": c})
+                    o_root.addChild(ci)
+                self._tree.addTopLevelItem(o_root)
+
+        def _on_selection_changed(self) -> None:
+            items = self._tree.selectedItems()
+            if not items:
+                return
+            meta = items[0].data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(meta, dict):
+                return
+            kind = meta.get("kind")
+            obj = meta.get("obj") or {}
+            self._detail_list.clear()
+
+            if kind == "project":
+                self._selected_case = None
+                self._btn_send_cfd.setEnabled(False)
+                self._btn_send_wra.setEnabled(False)
+                self._detail_title.setText(f"📋 工程：{obj.get('name')}")
+                self._detail_meta.setText(
+                    f"<b>ID:</b> {obj.get('id')}<br>"
+                    f"<b>经纬度:</b> {obj.get('latitude') or '—'}, {obj.get('longitude') or '—'}<br>"
+                    f"<b>说明:</b> {obj.get('description') or '（无）'}"
+                )
+                return
+
+            if kind == "site":
+                self._selected_case = None
+                self._btn_send_cfd.setEnabled(False)
+                self._btn_send_wra.setEnabled(False)
+                self._detail_title.setText(f"🏔 站点：{obj.get('name')}")
+                self._detail_meta.setText(
+                    f"<b>ID:</b> {obj.get('id')}<br>"
+                    f"<b>中心/半径:</b> ({obj.get('center_x')}, {obj.get('center_y')}) / R={obj.get('radius')} m<br>"
+                    f"<b>投影:</b> {obj.get('projection') or '—'} &nbsp;|&nbsp; <b>归属:</b> {obj.get('owner_id') or '—'}"
+                )
+                return
+
+            if kind == "case":
+                site = meta.get("site") or {}
+                sname = str(site.get("name") or "")
+                cname = str(obj.get("name") or "")
+                cid = str(obj.get("id") or "")
+                self._selected_case = {"site_name": sname, "case_id": cid, "case_name": cname}
+                self._btn_send_cfd.setEnabled(True)
+                self._btn_send_wra.setEnabled(True)
+                self._detail_title.setText(f"🧭 工况：{sname} / {cname}")
+                self._detail_meta.setText(
+                    f"<b>Case Id:</b> {cid}<br>"
+                    f"<b>中心/半径:</b> ({obj.get('center_x')}, {obj.get('center_y')}) / R={obj.get('radius')} m<br>"
+                    "正在体检计算完成状态与挂载资料…"
+                )
+                db = str(self._db_getter() or "").strip()
+                if db and cid:
+                    try:
+                        detail = fetch_case_health_detail(db, sname, cid, cname)
+                        self._apply_case_health(detail)
+                    except Exception as exc:  # noqa: BLE001
+                        self._detail_list.addItem(f"体检失败: {exc}")
+
+        def _apply_case_health(self, detail: dict[str, Any]) -> None:
+            comp = detail.get("compute") or {}
+            if comp.get("ok"):
+                cfd_txt, cfd_c = _status_badge_text(comp.get("cfd") or {}, "CFD")
+                wra_txt, wra_c = _status_badge_text(comp.get("synthesis") or {}, "综合")
+                self._cfd_badge.setText(cfd_txt)
+                self._cfd_badge.setStyleSheet(
+                    f"padding: 6px 10px; border-radius: 6px; background: #f1f5f9; color: {cfd_c}; font-weight: 700;"
+                )
+                self._wra_badge.setText(wra_txt)
+                self._wra_badge.setStyleSheet(
+                    f"padding: 6px 10px; border-radius: 6px; background: #f1f5f9; color: {wra_c}; font-weight: 700;"
+                )
+            else:
+                reason = comp.get("reason") or "不可用"
+                self._cfd_badge.setText(f"CFD: {reason}")
+                self._wra_badge.setText("综合: —")
+
+            self._detail_list.clear()
+            envs = detail.get("environments") or []
+            if envs:
+                for e in envs:
+                    li = QListWidgetItem(f"🗺️ [环境] {e['env_type']} · {e['label']}")
+                    li.setForeground(QColor("#1d4ed8"))
+                    self._detail_list.addItem(li)
+            else:
+                self._detail_list.addItem("⚠ 该工况尚未挂载地形/粗糙度等环境数据")
+
+            elems = detail.get("elements") or {}
+            if elems:
+                for disc, cnt in sorted(elems.items()):
+                    self._detail_list.addItem(f"🧩 [元素] {disc}: {cnt} 个")
+            else:
+                self._detail_list.addItem("🧩 站点下暂无元素记录")
+
+            self._detail_meta.setText(
+                f"<b>Case Id:</b> {detail.get('case_id')}<br>"
+                f"<b>站点 / 工况:</b> {detail.get('site_name')} / {detail.get('case_name')}"
+            )
+
+        def _trigger_send(self, kind: str) -> None:
+            if self._on_open_send and self._selected_case:
+                target = self._selected_case.get("case_name") or self._selected_case.get("site_name") or ""
+                self._on_open_send(kind, target)
+
+        def _trigger_export(self) -> None:
+            if self._on_switch_export:
+                self._on_switch_export()

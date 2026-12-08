@@ -1,0 +1,174 @@
+# -*- coding: utf-8 -*-
+"""PySide6 资料库管理与统计界面（wt_library_catalog_qt + BatchToolsWorkbenchQt 第 5 页签）测试。"""
+
+from __future__ import annotations
+
+import os
+import unittest
+from types import SimpleNamespace
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import mup_library_catalog as mlc
+import mup_turbine_library as mtl
+import wt_theme_qt as _qt_theme
+
+try:
+    import wt_library_catalog_qt as _cqt
+    import wt_batch_import_qt as _bqt
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    _QT_OK = _cqt.QT_AVAILABLE and _bqt.is_qt_available()
+except Exception:  # noqa: BLE001
+    _QT_OK = False
+
+
+@unittest.skipUnless(_QT_OK, "PySide6 不可用")
+class TestLibraryCatalogQt(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = _qt_theme.ensure_qapplication()
+
+    def _sample_backend(self):
+        return SimpleNamespace(
+            list_weather_catalog=lambda db: [],
+            get_weather_detail=lambda db, cid: {
+                "id": cid,
+                "name": "Mast_Test",
+                "heights": [
+                    {
+                        "id": "h1", "meter": 100.0, "discriminator": "MTDClimatologyHeight",
+                        "stability_count": 1, "freq_count": 1, "ti_count": 1,
+                        "tisd_count": 1, "ts_count": 1, "corrected_ts_count": 0,
+                    }
+                ],
+                "references": [
+                    mlc.ReferenceItem(
+                        source_type="wra_config", table="WRAAnalysisClimatologyConfiguration",
+                        record_id="r1", label="综合3", site_name="DemoSite", hard=True, note="测试引用",
+                    )
+                ],
+            },
+            check_geodata_references=lambda db, gid: [],
+            check_turbine_references=lambda db, tid: [],
+            get_turbine_curve_series=lambda db, tid, version_name="": [
+                {"curve_id": "p1", "mode": "power", "version": "V1", "air_density": 1.225,
+                 "points": [(3.0, 120.0), (10.0, 5000.0), (20.0, 5000.0)]},
+                {"curve_id": "t1", "mode": "thrust", "version": "V1", "air_density": 1.225,
+                 "points": [(3.0, 0.85), (10.0, 0.65), (20.0, 0.20)]},
+            ],
+            check_references=lambda db, k, i, item_name="": [],
+        )
+
+    def _sample_snapshot(self):
+        weather = [
+            mlc.WeatherCatalogEntry(
+                id="w1", name="Mast_Test", heights=[100.0, 125.0],
+                has_freq=True, has_ti=True, ref_count=1, owner_login="user1", access_level=2,
+            ),
+            mlc.WeatherCatalogEntry(
+                id="w0", name="Mast_Builtin", heights=[80.0],
+                has_freq=True, has_ti=True, ref_count=0, access_level=0,
+            ),
+        ]
+        geodata = [
+            mlc.GeoCatalogEntry(
+                id="g1", title="DEM_Area", nature=1, kind="file", epsg=4527,
+                bounds_wgs84=(114.0, 30.0, 115.0, 31.0), size=1024 * 512, ref_count=0, access_level=2,
+            ),
+        ]
+        turbines = [
+            mlc.TurbineCatalogEntry(
+                id="t1", name="WT5000", turbine_model="GWH200", rotor_diameter=200.0,
+                rated_power_mw=5.0, hub_heights=[120.0, 140.0],
+                versions=[mtl.TurbineVersion(name="V1", id="v1", type=0, curve_rows=30, thrust_rows=30, has_curve_rows=True, has_version_row=True)],
+                ref_count=0, access_level=2,
+            ),
+        ]
+        stats = mlc.CatalogStatistics(
+            db="MUPLocalDb_verify",
+            weather_count=2, weather_complete_count=2, weather_unreferenced_count=0,
+            terrain_count=1, roughness_count=0, geo_with_footprint_count=1, geo_unreferenced_count=1,
+            geo_total_bytes=1024 * 512,
+            turbine_count=1, turbine_version_count=1, turbine_with_curves_count=1, turbine_unreferenced_count=1,
+            orphan_file_count=3,
+        )
+        return weather, geodata, turbines, stats
+
+    def test_kpi_cards_filters_and_visualizers(self) -> None:
+        w, g, t, s = self._sample_snapshot()
+        widget = _cqt.LibraryCatalogWidget(
+            db_getter=lambda: "MUPLocalDb_verify",
+            project_params={"center_lon": 114.5, "center_lat": 30.5, "radius_km": 12.0},
+            catalog_backend=self._sample_backend(),
+        )
+        self.addCleanup(widget.close)
+        widget.resize(1040, 660)
+        widget.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+
+        self.assertEqual(widget._kpi_weather["value"].text(), "2 站")
+        self.assertEqual(widget._kpi_geo["value"].text(), "1 条")
+        self.assertEqual(widget._kpi_turbine["value"].text(), "1 型")
+        self.assertEqual(widget._table.rowCount(), 2)
+        self.assertEqual(widget._weather_height_table.rowCount(), 1)
+        self.assertEqual(widget._ref_list.count(), 1)
+
+        # 隐藏内置样本筛选
+        widget._hide_builtin_cb.setChecked(True)
+        self.assertEqual(widget._table.rowCount(), 1)
+        widget._hide_builtin_cb.setChecked(False)
+
+        # 切换地理库 + 预览绘制 + 交互二维地图入口可用
+        widget.set_domain(_cqt.DOMAIN_GEODATA)
+        self.assertEqual(widget._viz_stack.currentIndex(), 1)
+        self.assertIn("完全覆盖", widget._geo_preview._status_text)
+        self.assertTrue(widget._btn_geo_2d.isEnabled())
+        pix_geo = widget._geo_preview.grab()
+        self.assertFalse(pix_geo.isNull())
+        from unittest.mock import patch
+        with patch("wt_environment_view_qt.open_environment_view_qt") as m_open_2d:
+            widget._on_open_geo_2d_view()
+            m_open_2d.assert_called_once()
+
+        # 切换风机库 + QPainter Power/Ct 曲线渲染 + 鼠标悬浮读数
+        widget.set_domain(_cqt.DOMAIN_TURBINE)
+        self.assertEqual(widget._viz_stack.currentIndex(), 2)
+        self.assertEqual(widget._curve_chart.series_count(), 2)
+        pix_curve = widget._curve_chart.grab()
+        self.assertFalse(pix_curve.isNull())
+        pt = QPointF(widget._curve_chart.width() / 2.0, widget._curve_chart.height() / 2.0)
+        ev = QMouseEvent(
+            QMouseEvent.Type.MouseMove,
+            pt, pt,
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+        widget._curve_chart.mouseMoveEvent(ev)
+        self.assertIsNotNone(widget._curve_chart._hover_ws)
+
+    def test_metadata_dialog_collects_updates(self) -> None:
+        entry = mlc.TurbineCatalogEntry(id="t1", name="WT_A", turbine_model="M1", country="CN", description="desc")
+        dlg = _cqt.CatalogMetadataDialogQt(_cqt.DOMAIN_TURBINE, entry, apply_mode=False)
+        self.addCleanup(dlg.close)
+        dlg._widgets["name"].setText("WT_A_Renamed")
+        dlg._widgets["country"].setText("DE")
+        updates = dlg.collect_updates()
+        self.assertEqual(updates["name"], "WT_A_Renamed")
+        self.assertEqual(updates["country"], "DE")
+
+    def test_workbench_embeds_catalog_and_project_tabs_and_hides_batch_footer(self) -> None:
+        wb = _bqt.BatchToolsWorkbenchQt(None, initial_tab=4, default_db="MUPLocalDb_verify")
+        self.addCleanup(wb.close)
+        self.assertEqual(wb._tabs.count(), 6)
+        self.assertEqual(wb._tabs.currentIndex(), 4)
+        self.assertFalse(wb._btn_run.isVisibleTo(wb))
+        self.assertFalse(wb._progress.isVisibleTo(wb))
+
+        wb._tabs.setCurrentIndex(5)
+        self.assertFalse(wb._btn_run.isVisibleTo(wb))
+
+        wb._tabs.setCurrentIndex(0)
+        self.assertTrue(wb._btn_run.isVisibleTo(wb))
+
+
+if __name__ == "__main__":
+    unittest.main()
