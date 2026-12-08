@@ -156,6 +156,58 @@ class TestWizardPanelImprovements(unittest.TestCase):
             self.assertEqual(res["site_name"], "S_OK")
             self.assertEqual(res["db"], "MUPLocalDb_verify")
 
+    def test_mat_card_and_preview_domain_text_resolve_4528_for_4326_terrain_and_zone40_x(self):
+        """内网 2026-12-08 实测：4326 地形 + 40 带 X=40390100，体检卡显示已覆盖，预览域含 4528 与 4326 说明。"""
+        covering_tile = {"west": 118.0, "south": 35.0, "east": 119.5, "north": 36.5}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary = {
+                "project_name": "大清河项目自动化测试",
+                "utm_x": "40390100",
+                "utm_y": "3960000",
+                "domain_center_x": "40390100",
+                "domain_center_y": "3960000",
+                "domain_radius_r": "5000",
+                "domain_outer_radius": "10500",
+                "terrain_file": os.path.join(tmpdir, "n35_e115_nasadem.tif"),
+                "terrain_epsg": 4326,
+                "mast_ids": ["M1"],
+                "turbines": [{"name": "T1"}],
+            }
+            self.app.project_work_dir = tmpdir
+            self.app.environment_plan = None
+            self.app.project_params = {
+                "targetEpsg": "",
+                "terrainLayers": [{"kind": "library", "bounds_wgs84": covering_tile}],
+                "roughnessLayers": [{"kind": "library", "bounds_wgs84": covering_tile}],
+            }
+            self.app._wizard_update_mat_card(tmpdir, summary=summary)
+            cov = self.app.wizard_mat_coverage_var.get()
+            self.assertIn("已覆盖", cov)
+            self.assertNotIn("未知", cov)
+
+            with mock.patch.object(self.app, "_wizard_project_summary_or_none", return_value=summary):
+                self.app._wizard_open_project_preview()
+            dialogs = [w for w in self.app.root.winfo_children()
+                       if isinstance(w, self.tk.Toplevel)]
+            self.assertTrue(dialogs)
+            dlg = dialogs[-1]
+            self.addCleanup(lambda: dlg.destroy() if dlg.winfo_exists() else None)
+
+            labels = []
+            stack = [dlg]
+            while stack:
+                w = stack.pop()
+                if isinstance(w, self.tk.Label):
+                    labels.append(str(w.cget("text")))
+                stack.extend(w.winfo_children())
+            domain_labels = [t for t in labels if "计算域：中心" in t]
+            self.assertTrue(domain_labels, labels)
+            domain_text = domain_labels[0]
+            self.assertIn("4528", domain_text)
+            self.assertIn("4326", domain_text)
+            self.assertIn("仅用于地形/采样", domain_text)
+            self.assertNotIn("覆盖结论按未知处理", domain_text)
+
 
 if __name__ == "__main__":
     unittest.main()

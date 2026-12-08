@@ -468,6 +468,29 @@ class TargetEpsgTests(unittest.TestCase):
                 {"target_epsg": 4531, "domain_center_x": "40533190.0"}), 4531)
 
 
+class RegisterTargetEpsgTests(unittest.TestCase):
+    """登记 EPSG 是「文件自身投影」，不能拿工程投影顶替（NASADEM 4326）。"""
+
+    def test_geographic_terrain_keeps_file_epsg(self):
+        summary = {"terrain_epsg": 4326, "domain_center_x": 40390100}
+        self.assertEqual(
+            WT_Launcher._register_target_epsg(summary), 4326)
+        # 同一份 summary，工程预览口径按 40 带推断为 4528 —— 两者刻意分开
+        self.assertEqual(
+            WT_Launcher._project_target_epsg(summary), 4528)
+
+    def test_explicit_target_still_wins_for_registration(self):
+        self.assertEqual(
+            WT_Launcher._register_target_epsg(
+                {"target_epsg": 4490, "terrain_epsg": 4326}), 4490)
+
+    def test_tif_crs_used_when_summary_has_no_epsg(self):
+        self.assertEqual(
+            WT_Launcher._register_target_epsg(
+                {"terrain_file": "x.tif"},
+                crs_reader=lambda path: {"epsg": 4326}), 4326)
+
+
 class _SyncThread:
     """把 threading.Thread(...).start() 变成同步执行（测试里不启真线程）。"""
 

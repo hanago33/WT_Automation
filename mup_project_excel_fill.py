@@ -116,6 +116,67 @@ def _epsg_value(value: Any) -> Optional[int]:
     return number if number > 0 else None
 
 
+def resolve_project_epsg(
+    summary: Optional[dict], target_epsg: Any = None
+) -> tuple[Optional[int], str, list[str]]:
+    """统一解析工程投影 EPSG → (epsg: int|None, basis: str, warnings: list[str])。
+
+    优先级：
+      1. 显式 target_epsg（仅当它是平面投影；若为经纬度如 4326/4490 则不能当工程投影，
+         有中心 X 带号时推断并告警，否则返回 None）
+      2. summary.terrain_epsg / terrain_selection（仅当它是平面投影）
+      3. 经纬度 tif 时按站点中心 X 带号前缀推断（例如 40 带 → 4528）
+      4. 无投影声明时按站点中心 X 带号前缀推断
+      5. 以上均无法确定 → (None, "unresolved", warnings)
+    """
+    data = summary if isinstance(summary, dict) else {}
+    domain_x = _num(data.get("domain_center_x"))
+    override_epsg = _epsg_value(target_epsg)
+    declared_epsg = (_epsg_value(data.get("terrain_epsg"))
+                     or _epsg_from_selection(data.get("terrain_selection")))
+    warnings: list[str] = []
+
+    if override_epsg is not None:
+        if int(override_epsg) in terrain_io.GEOGRAPHIC_EPSGS:
+            inferred = (terrain_io.prefixed_epsg_from_easting(domain_x)
+                        if domain_x is not None else None)
+            if inferred is not None:
+                warnings.append(
+                    "工程投影：显式指定的 target_epsg 是经纬度 EPSG:{}，不能当工程投影；"
+                    "已按站点坐标 X={:g} 的带号前缀推断为 EPSG:{}".format(
+                        override_epsg, domain_x, inferred))
+                return inferred, "inferred_from_center_x", warnings
+            return None, "geographic_target_unresolved", warnings
+        return override_epsg, "explicit", warnings
+
+    if declared_epsg is not None:
+        if int(declared_epsg) in terrain_io.GEOGRAPHIC_EPSGS:
+            # 经纬度 tif（如 NASADEM EPSG:4326）只描述地形文件自身，不能当工程
+            # 投影：站点写者只收 CGCS2000 带前缀平面 GK。站点坐标带号前缀才是
+            # 工程投影的权威来源（内网 2026-12-07/08 实测）。
+            inferred = (terrain_io.prefixed_epsg_from_easting(domain_x)
+                        if domain_x is not None else None)
+            if inferred is not None:
+                warnings.append(
+                    "工程投影：地形 tif 声明的是经纬度 EPSG:{}，而站点坐标 X={:g} "
+                    "是带前缀平面坐标；工程投影按带号推断为 EPSG:{}（该 tif 只用"
+                    "于地形/采样，不决定工程投影）".format(
+                        declared_epsg, domain_x, inferred))
+                return inferred, "inferred_from_center_x", warnings
+            return None, "geographic_terrain_unresolved", warnings
+        return declared_epsg, "terrain_declared", warnings
+
+    if domain_x is not None:
+        inferred = terrain_io.prefixed_epsg_from_easting(domain_x)
+        if inferred is not None:
+            warnings.append(
+                "工程投影：tif/资料库没有 EPSG 声明，已按站点中心 X={:g} 的带号前缀"
+                "推断为 EPSG:{}；如与地形文件不符请在预览⑤改正".format(domain_x, inferred))
+            return inferred, "inferred_from_center_x", warnings
+
+    return None, "unresolved", warnings
+
+
 def _layer_tif_epsg(path: str) -> tuple[Optional[int], Optional[int], str, str]:
     """本地 tif → (自动 EPSG, 文件声明的 EPSG, 依据码, 依据说明)。
 
@@ -540,49 +601,26 @@ def build_rows(summary: dict, points: list, overrides: Optional[dict] = None
     def _mast_hub(entry: dict) -> Optional[float]:
         return _num(entry.get("hubHeight")) or reference_hub
 
-    # --- 项目投影（唯一口径 = 数据自己声明）----------------------------------
-    # 站点写者旧版硬编码 EPSG:4531：40 带坐标被按 43 带投影反算，MUP 里绘图框歪斜、
-    # 位置全部失真（内网 2026-11-27 实测）。这里先定一个 EPSG，再让站点/覆盖/工程
-    # 坐标都用它；来源：预览⑤人工 target_epsg > tif GeoKeys > terrain_selection 令牌。
+    # --- 项目投影（统一由 resolve_project_epsg 解析）--------------------------
     domain_x = _num(summary.get("domain_center_x"))
     domain_y = _num(summary.get("domain_center_y"))
     override_epsg = _epsg_value(overrides.get("target_epsg"))
     declared_epsg = (_epsg_value(summary.get("terrain_epsg"))
                      or _epsg_from_selection(summary.get("terrain_selection")))
-    project_epsg = override_epsg
-    if project_epsg is None and declared_epsg is not None:
-        if int(declared_epsg) in terrain_io.GEOGRAPHIC_EPSGS:
-            # 经纬度 tif（如 NASADEM EPSG:4326）只描述地形文件自身，不能当工程
-            # 投影：站点写者只收 CGCS2000 带前缀平面 GK。站点坐标带号前缀才是
-            # 工程投影的权威来源（内网 2026-12-07：把 4326 当工程投影后 site
-            # 第 2 行直接判「不在内置模板族」）。
-            inferred = (terrain_io.prefixed_epsg_from_easting(domain_x)
-                        if domain_x is not None else None)
-            if inferred is not None:
-                project_epsg = inferred
-                warnings.append(
-                    "工程投影：地形 tif 声明的是经纬度 EPSG:{}，而站点坐标 X={:g} "
-                    "是带前缀平面坐标；工程投影按带号推断为 EPSG:{}（该 tif 只用"
-                    "于地形/采样，不决定工程投影）".format(
-                        declared_epsg, domain_x, inferred))
-        else:
-            project_epsg = declared_epsg
-    if project_epsg is None and domain_x is not None:
-        # tif/资料库条目都没声明可用的投影（内网 2026-11-27 首跑即卡在这），但
-        # 站点中心坐标自带带号前缀：按前缀兜底推断，别逼用户先手工填（错带仍由
-        # 下方判据拦）。
-        inferred = terrain_io.prefixed_epsg_from_easting(domain_x)
-        if inferred is not None:
-            project_epsg = inferred
-            warnings.append(
-                "工程投影：tif/资料库没有 EPSG 声明，已按站点中心 X={:g} 的带号前缀"
-                "推断为 EPSG:{}；如与地形文件不符请在预览⑤改正".format(domain_x, inferred))
+    project_epsg, _epsg_basis, _epsg_warnings = resolve_project_epsg(
+        summary, overrides.get("target_epsg"))
+    warnings.extend(_epsg_warnings)
     if project_epsg is None:
-        if declared_epsg is not None and int(declared_epsg) in terrain_io.GEOGRAPHIC_EPSGS:
+        geo_epsg = None
+        if override_epsg is not None and int(override_epsg) in terrain_io.GEOGRAPHIC_EPSGS:
+            geo_epsg = override_epsg
+        elif declared_epsg is not None and int(declared_epsg) in terrain_io.GEOGRAPHIC_EPSGS:
+            geo_epsg = declared_epsg
+        if geo_epsg is not None:
             errors.append(
                 "工程投影不能是经纬度 EPSG:{}：站点写者要求 CGCS2000 带前缀平面 GK。"
                 "请在项目参数预览里填目标 EPSG（按站点坐标带号，例如 40 带 = 4528）"
-                .format(declared_epsg))
+                .format(geo_epsg))
         else:
             errors.append(
                 "无法确定工程投影 EPSG：地形 tif 没有可解析的 EPSG 声明，也没有人工指定。"

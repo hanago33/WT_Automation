@@ -155,6 +155,33 @@ class DomainTests(unittest.TestCase):
         self.assertTrue(125 <= bounds["west"] <= 135, bounds)
         self.assertTrue(40 <= bounds["south"] <= 50, bounds)
 
+    def test_nasadem_4326_terrain_with_zone40_center_resolves_to_4528_and_covers(self):
+        """内网 2026-12-08 实测：4326 分幅 + 40 带 X=40390100 必须按 4528 判覆盖。"""
+        import mup_project_excel_fill as mpef
+
+        summary = {
+            "domain_center_x": 40390100,
+            "domain_center_y": 3960000,
+            "domain_outer_radius": 10500,
+            "terrain_epsg": 4326,
+        }
+        epsg, basis, warnings = mpef.resolve_project_epsg(summary)
+        self.assertEqual(epsg, 4528)
+        self.assertEqual(basis, "inferred_from_center_x")
+        self.assertTrue(any("4326" in w and "4528" in w for w in warnings), warnings)
+
+        domain = mep.domain_bbox(summary, epsg)
+        bounds = domain["bbox_wgs84"]
+        self.assertIsNotNone(bounds)
+        # 40 带中心 40390100, 3960000 在北纬 35°、东经 118.7° 左右，被 n35_e118 分幅覆盖
+        tile = {"west": 118.0, "south": 35.0, "east": 119.5, "north": 36.5}
+        self.assertEqual(mep.coverage_state(bounds, [tile])["state"], "covers")
+
+        # 对照：直接把 4326 当工程投影传给 domain_bbox 会越界返回 None（旧 bug 根因）
+        old_domain = mep.domain_bbox(summary, 4326)
+        self.assertIsNone(old_domain["bbox_wgs84"])
+        self.assertIn("未知", old_domain["note"])
+
     def test_local_raster_bounds_from_synthetic_tiff(self):
         from test_terrain_import import _write_tif
         tmp = tempfile.mkdtemp()
