@@ -650,6 +650,10 @@ class BatchToolsWorkbenchQt(QDialog):
         self._event_q: queue.Queue = queue.Queue()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._drain_events)
+        self._db_check_q: queue.Queue = queue.Queue()
+        self._db_check_timer = QTimer(self)
+        self._db_check_timer.setInterval(100)
+        self._db_check_timer.timeout.connect(self._drain_db_check)
 
         self._gis_rows: list[dict[str, Any]] = []
         self._wtg_rows: list[dict[str, Any]] = []
@@ -712,6 +716,7 @@ class BatchToolsWorkbenchQt(QDialog):
 
         btn_chk = QPushButton("检查库", card)
         btn_chk.clicked.connect(self._check_db)
+        self._btn_chk = btn_chk
         row1.addWidget(btn_chk)
 
         self._db_status_lbl = QLabel("未检查", card)
@@ -780,8 +785,34 @@ class BatchToolsWorkbenchQt(QDialog):
         if self._db_checker is None:
             self._db_status_lbl.setText("当前环境未注入库检查器")
             return
-        health = self._db_checker(db, bool(self._allow_prod_cb.isChecked()))
-        msg = str(health.get("message") or health.get("state") or "未知")
+        allow = bool(self._allow_prod_cb.isChecked())
+        self._btn_chk.setEnabled(False)
+        self._db_status_lbl.setText("检查中…")
+
+        def _worker():
+            try:
+                health = self._db_checker(db, allow)
+                self._db_check_q.put((db, health, ""))
+            except Exception as exc:  # noqa: BLE001
+                self._db_check_q.put((db, None, str(exc)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._db_check_timer.start()
+
+    def _drain_db_check(self) -> None:
+        try:
+            db, health, err = self._db_check_q.get_nowait()
+        except queue.Empty:
+            return
+        self._db_check_timer.stop()
+        self._btn_chk.setEnabled(True)
+        if db != self._db_combo.currentText().strip():
+            # 过期结果（用户已改库名）：丢弃，不写状态
+            return
+        if err:
+            self._db_status_lbl.setText("检查失败：{}".format(err))
+            return
+        msg = str((health or {}).get("message") or (health or {}).get("state") or "未知")
         self._db_status_lbl.setText(msg)
 
     def _pick_vault(self) -> None:
@@ -1360,6 +1391,15 @@ class BatchToolsWorkbenchQt(QDialog):
             return
         self.accept()
 
+    def closeEvent(self, event) -> None:
+        """运行中不许直接销毁：后台线程仍在往控件写状态。"""
+        if self._running:
+            QMessageBox.information(
+                self, "正在运行", "批量任务正在运行，请先点「停止」或等待完成。")
+            event.ignore()
+            return
+        event.accept()
+
 
 # ── 单步 CFD / 综合发送弹窗（PySide6） ────────────────────────────────────────
 class SendComputeDialogQt(QDialog):
@@ -1380,6 +1420,7 @@ class SendComputeDialogQt(QDialog):
         self._prod_checker = prod_checker
         self._prod_confirmer = prod_confirmer
         self._running = False
+        self._closing = False
         self._cancel_event = threading.Event()
         self._event_q: queue.Queue = queue.Queue()
         self._timer = QTimer(self)
@@ -1428,11 +1469,13 @@ class SendComputeDialogQt(QDialog):
 
         btn_list_cases = QPushButton("↻ 列出工况", top)
         btn_list_cases.clicked.connect(self._on_load_cases)
+        self._btn_list_cases = btn_list_cases
         r1.addWidget(btn_list_cases)
 
         btn_probe = QPushButton("🔍 预检待算对象", top)
         btn_probe.setProperty("role", "primary")
         btn_probe.clicked.connect(self._on_probe)
+        self._btn_probe = btn_probe
         r1.addWidget(btn_probe)
         top_lay.addLayout(r1)
 
@@ -1479,29 +1522,29 @@ class SendComputeDialogQt(QDialog):
         if not db:
             QMessageBox.information(self, "提示", "请先填写目标库。")
             return
-        try:
-            import mup_project_readback as mpr
-            res = mpr.read_project_tree(db)
-            names: list[str] = []
-            for site in (res.data or {}).get("sites") or []:
-                sname = str(site.get("name") or "").strip()
-                cases = site.get("cases") or []
-                for c in cases:
-                    cname = str(c.get("name") or "").strip()
-                    if cname and cname not in names:
-                        names.append(cname)
-                if not cases and sname and sname not in names:
-                    names.append(sname)
-            cur = self._case_edit.text().strip()
-            self._case_combo.clear()
-            self._case_combo.addItems(names)
-            if cur:
-                self._case_edit.setText(cur)
-            elif names:
-                self._case_combo.setCurrentIndex(0)
-            self._status_lbl.setText(f"已从 {db} 列出 {len(names)} 个可选工况/站点。")
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "列出工况失败", str(exc))
+        self._btn_list_cases.setEnabled(False)
+        self._status_lbl.setText("正在列出工况…")
+
+        def _worker():
+            try:
+                import mup_project_readback as mpr
+                res = mpr.read_project_tree(db)
+                names: list[str] = []
+                for site in (res.data or {}).get("sites") or []:
+                    sname = str(site.get("name") or "").strip()
+                    cases = site.get("cases") or []
+                    for c in cases:
+                        cname = str(c.get("name") or "").strip()
+                        if cname and cname not in names:
+                            names.append(cname)
+                    if not cases and sname and sname not in names:
+                        names.append(sname)
+                self._event_q.put(("cases", names, db))
+            except Exception as exc:  # noqa: BLE001
+                self._event_q.put(("cases_err", str(exc)))
+
+        self._timer.start(100)
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _query_case_subjects(self, db: str, case_name: str) -> list[dict[str, Any]]:
         import mup_send_host as msh
@@ -1600,39 +1643,53 @@ class SendComputeDialogQt(QDialog):
         if not db or not case_name:
             QMessageBox.information(self, "提示", "请先填写目标库与站点/工况名。")
             return
-        try:
-            import mup_send_host as msh
-            objs = self._query_case_subjects(db, case_name)
-            self._table.setRowCount(len(objs))
-            self._subjects = []
-            for r, obj in enumerate(objs):
-                sid = obj["id"]
-                name = obj["name"]
-                case_token = obj.get("case_id") or obj.get("case_name") or case_name
-                if self.kind == "cfd":
-                    pre = msh.cfd_preflight(msh.mw._query_rows, db, case_token, sid, apply=False)
-                else:
-                    pre = msh.wra_preflight(msh.mw._query_rows, db, case_token, sid, apply=False, wait_once=True)
-                ok, skip, msg = self._format_preflight_summary(pre)
-                can_send = bool(ok) and not skip
-                self._table.setItem(r, 0, _make_check_item(can_send))
-                case_prefix = f"[{obj.get('case_name')}] " if obj.get("case_name") else ""
-                it_name = QTableWidgetItem(f"{case_prefix}{name} ({sid[:8]})")
-                it_name.setFlags(it_name.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self._table.setItem(r, 1, it_name)
-                if skip:
-                    _set_status_cell(self._table, r, 2, "已有结果(跳过)", "muted")
-                elif ok:
-                    _set_status_cell(self._table, r, 2, "可发送", "ok")
-                else:
-                    _set_status_cell(self._table, r, 2, "阻塞", "error")
-                it_msg = QTableWidgetItem(msg)
-                it_msg.setFlags(it_msg.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self._table.setItem(r, 3, it_msg)
-                self._subjects.append({"id": sid, "case_id": case_token, "case_name": obj.get("case_name") or case_name})
-            self._status_lbl.setText(f"共找到 {len(objs)} 个对象。")
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "预检失败", str(exc))
+        self._btn_probe.setEnabled(False)
+        self._status_lbl.setText("预检中…")
+
+        def _worker():
+            try:
+                import mup_send_host as msh
+                objs = self._query_case_subjects(db, case_name)
+                subjects: list[tuple[str, str, str, bool, bool, str]] = []
+                for obj in objs:
+                    sid = obj["id"]
+                    name = obj["name"]
+                    case_token = obj.get("case_id") or obj.get("case_name") or case_name
+                    if self.kind == "cfd":
+                        pre = msh.cfd_preflight(msh.mw._query_rows, db, case_token, sid, apply=False)
+                    else:
+                        pre = msh.wra_preflight(msh.mw._query_rows, db, case_token, sid, apply=False, wait_once=True)
+                    ok, skip, msg = self._format_preflight_summary(pre)
+                    subjects.append((sid, name, case_token, ok, skip, msg))
+                self._event_q.put(("probe", subjects, objs, db))
+            except Exception as exc:  # noqa: BLE001
+                self._event_q.put(("probe_err", str(exc)))
+
+        self._timer.start(100)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_probe_rows(self, subjects: list[tuple], objs: list[dict[str, Any]]) -> None:
+        self._table.setRowCount(len(subjects))
+        self._subjects = []
+        for r, (sid, name, case_token, ok, skip, msg) in enumerate(subjects):
+            obj = objs[r] if r < len(objs) else {}
+            obj_case_name = str(obj.get("case_name") or "").strip()
+            can_send = bool(ok) and not skip
+            self._table.setItem(r, 0, _make_check_item(can_send))
+            case_prefix = f"[{obj_case_name}] " if obj_case_name else ""
+            it_name = QTableWidgetItem(f"{case_prefix}{name} ({sid[:8]})")
+            it_name.setFlags(it_name.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._table.setItem(r, 1, it_name)
+            if skip:
+                _set_status_cell(self._table, r, 2, "已有结果(跳过)", "muted")
+            elif ok:
+                _set_status_cell(self._table, r, 2, "可发送", "ok")
+            else:
+                _set_status_cell(self._table, r, 2, "阻塞", "error")
+            it_msg = QTableWidgetItem(msg)
+            it_msg.setFlags(it_msg.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._table.setItem(r, 3, it_msg)
+            self._subjects.append({"id": sid, "case_id": case_token, "case_name": obj_case_name or case_token})
 
     def _on_send(self) -> None:
         if self._running:
@@ -1684,6 +1741,12 @@ class SendComputeDialogQt(QDialog):
         self._timer.start(100)
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _stop_timer_if_idle(self) -> None:
+        if (not self._running
+                and self._btn_list_cases.isEnabled()
+                and self._btn_probe.isEnabled()):
+            self._timer.stop()
+
     def _drain_events(self) -> None:
         while True:
             try:
@@ -1697,24 +1760,76 @@ class SendComputeDialogQt(QDialog):
                 else:
                     line = str(payload)
                 self._log_box.appendPlainText(line)
+            elif ev[0] == "cases":
+                _, names, db = ev
+                self._btn_list_cases.setEnabled(True)
+                self._stop_timer_if_idle()
+                cur = self._case_edit.text().strip()
+                self._case_combo.clear()
+                self._case_combo.addItems(names)
+                if cur:
+                    self._case_edit.setText(cur)
+                elif names:
+                    self._case_combo.setCurrentIndex(0)
+                self._status_lbl.setText(f"已从 {db} 列出 {len(names)} 个可选工况/站点。")
+            elif ev[0] == "cases_err":
+                self._btn_list_cases.setEnabled(True)
+                self._stop_timer_if_idle()
+                self._status_lbl.setText(f"列出工况失败：{ev[1]}")
+                QMessageBox.warning(self, "列出工况失败", str(ev[1]))
+            elif ev[0] == "probe":
+                _, subjects, objs, _db = ev
+                self._btn_probe.setEnabled(True)
+                self._stop_timer_if_idle()
+                self._apply_probe_rows(subjects, objs)
+                self._status_lbl.setText(f"共找到 {len(subjects)} 个对象。")
+            elif ev[0] == "probe_err":
+                self._btn_probe.setEnabled(True)
+                self._stop_timer_if_idle()
+                self._status_lbl.setText(f"预检失败：{ev[1]}")
+                QMessageBox.critical(self, "预检失败", str(ev[1]))
             elif ev[0] == "err":
-                self._timer.stop()
                 self._running = False
                 self._btn_send.setEnabled(True)
+                self._stop_timer_if_idle()
                 self._status_lbl.setText(f"发送失败：{ev[1]}")
             elif ev[0] == "done":
-                self._timer.stop()
                 self._running = False
                 self._btn_send.setEnabled(True)
+                self._stop_timer_if_idle()
                 res = ev[1]
                 ok = bool(res.get("ok")) if isinstance(res, dict) else False
                 msg = str(res.get("reason") or res.get("message") or ("完成" if ok else "失败")) if isinstance(res, dict) else str(res)
                 self._status_lbl.setText(f"发送结束：{msg}")
 
-    def _on_close(self) -> None:
+    def _request_close(self) -> None:
+        """运行中关窗的统一门：先问，再置 cancel，最后 accept。"""
+        if getattr(self, "_closing", False):
+            return
         if self._running:
+            answer = QMessageBox.question(
+                self, "发送进行中",
+                "发送仍在进行。关闭窗口会请求停止宿主；已提交的 HPC 作业可能仍在集群运行。\n继续关闭？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
             self._cancel_event.set()
+        self._closing = True
         self.accept()
+
+    def reject(self) -> None:
+        self._request_close()
+
+    def closeEvent(self, event) -> None:
+        if getattr(self, "_closing", False):
+            event.accept()
+            return
+        self._request_close()
+        event.ignore()
+
+    def _on_close(self) -> None:
+        self._request_close()
 
 
 def open_batch_tools_workbench_qt(parent, **kwargs) -> BatchToolsWorkbenchQt:
