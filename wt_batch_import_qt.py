@@ -174,7 +174,7 @@ def probe_weather_tim_item(file_path: str | Path) -> dict[str, Any]:
         "lon": "",
         "lat": "",
         "elev": "0",
-        "height": "100",
+        "height": "",
         "tim_path": str(p),
         "ti_path": "",
         "tisd_path": "",
@@ -189,16 +189,16 @@ def probe_weather_tim_item(file_path: str | Path) -> dict[str, Any]:
         internal = timc.is_internal_tim(p)
         row["tim_kind"] = "internal" if internal else "text"
         hdr = wp.parse_tim_header(str(p))
-        h = wp.tim_measurement_height(str(p))
+        cfg, _cands = wp.find_mast_config_xml(str(p.parent), row["name"])
+        h_val, h_note = weather_measure_height(p, cfg)
         row["lon"] = str(hdr.get("longitude") or "").strip()
         row["lat"] = str(hdr.get("latitude") or "").strip()
         row["elev"] = str(hdr.get("elevation") or "0").strip()
-        if h is not None:
-            row["height"] = f"{float(h):g}"
+        row["height"] = f"{float(h_val):g}" if h_val is not None else ""
         missing = []
         if not row["lon"] or not row["lat"]:
             missing.append("经纬度")
-        if h is None:
+        if h_val is None:
             missing.append("测量高度")
         if missing:
             row["status"] = f"缺{'/'.join(missing)}（请补填）"
@@ -206,7 +206,10 @@ def probe_weather_tim_item(file_path: str | Path) -> dict[str, Any]:
             row["status"] = ("就绪（内部 tim）" if internal
                              else "就绪（Windographer 文本，执行时自动转换）")
         row["ok"] = True
-        row["source_text"] = p.name + (" · 内部 tim" if internal else " · 文本待转换")
+        source_text = p.name + (" · 内部 tim" if internal else " · 文本待转换")
+        if h_val is not None and h_note:
+            source_text = f"{source_text} · {h_note}"
+        row["source_text"] = source_text
     except Exception as exc:  # noqa: BLE001
         row["status"] = f"解析异常：{exc}"
     return row
@@ -230,16 +233,20 @@ def weather_measure_height(tim_path: str | Path, config_xml: str = "") -> tuple[
 
     if timc.is_internal_tim(tim_path):
         heights: list[float] = []
+        xml_err = ""
         if config_xml:
             try:
                 heights = sorted(float(h) for h in (mw.heights_from_config_xml(config_xml) or []))
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 heights = []
+                xml_err = str(getattr(exc, "message", "") or exc).strip()
         if heights:
             if len(heights) > 1:
                 all_h = "、".join(f"{h:g}" for h in heights)
                 return (heights[0], f"多高度配置，取最低 {heights[0]:g} m（全部：{all_h}）")
             return (heights[0], "")
+        if xml_err:
+            return (None, f"缺测量高度：按塔配置 XML 解析失败（{xml_err}）")
         return (None, "缺测量高度：内部 tim 无文本表头，且没有可用的按塔配置 XML")
 
     h = wp.tim_measurement_height(str(tim_path))
@@ -441,10 +448,31 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
                 if progress_cb is not None:
                     progress_cb(idx, results[-1])
                 continue
-            lon = float(str(item.get("lon") or "").strip())
-            lat = float(str(item.get("lat") or "").strip())
+            lon_text = str(item.get("lon") or "").strip()
+            lat_text = str(item.get("lat") or "").strip()
+            try:
+                if not lon_text or not lat_text:
+                    raise ValueError("empty")
+                lon = float(lon_text)
+                lat = float(lat_text)
+            except ValueError:
+                res_dict = {"index": idx, "ok": False, "code": mw.ImportCode.INPUT,
+                            "message": "缺经纬度（请在表格里补填）"}
+                results.append(res_dict)
+                if progress_cb is not None:
+                    progress_cb(idx, res_dict)
+                continue
             elev = float(str(item.get("elev") or "0").strip() or 0)
-            height = float(str(item.get("height") or "100").strip() or 100)
+            height_text = str(item.get("height") or "").strip()
+            try:
+                height: Optional[float] = float(height_text) if height_text else None
+            except ValueError:
+                res_dict = {"index": idx, "ok": False, "code": mw.ImportCode.INPUT,
+                            "message": "测量高度不是有效数值（请在表格里补填）"}
+                results.append(res_dict)
+                if progress_cb is not None:
+                    progress_cb(idx, res_dict)
+                continue
             path = Path(item["tim_path"]) if item.get("tim_path") else None
             ti = Path(item["ti_path"]) if item.get("ti_path") else None
             tisd = Path(item["tisd_path"]) if item.get("tisd_path") else None
@@ -468,7 +496,7 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
                     if progress_cb is not None:
                         progress_cb(idx, res_dict)
                     continue
-                if height not in heights:
+                if height is not None and height not in heights:
                     note = "；按表头高度组 {} 写入（表格里的 {} 已被表头覆盖）".format(
                         "、".join("%g" % h for h in heights), "%g" % height)
                 spec = mw.MastSpec(name=name, latitude=lat, longitude=lon,
@@ -479,6 +507,14 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
                              out_dir=item_out, vault_root=vault_root or None,
                              mast_txt=str(path), config_xml=cfg or None)
             else:
+                if height is None:
+                    res_dict = {"index": idx, "ok": False, "code": mw.ImportCode.INPUT,
+                                "message": "缺测量高度：内部 .tim 没有文本表头，请在表格里补填高度"
+                                           "或提供按塔配置 XML"}
+                    results.append(res_dict)
+                    if progress_cb is not None:
+                        progress_cb(idx, res_dict)
+                    continue
                 spec = mw.MastSpec(name=name, latitude=lat, longitude=lon,
                                    elevation=elev, height=height)
                 files = mw.SourceFiles(tim=path, ti=ti, tisd=tisd)
