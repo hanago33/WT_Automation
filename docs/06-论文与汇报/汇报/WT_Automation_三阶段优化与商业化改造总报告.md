@@ -74,6 +74,29 @@
 
 ---
 
+## 三之二、审计与修复（2026-12-08）
+
+对 Stage 1 ~ Stage 3 终态做了一轮专项审计（含只读真库取证），发现并修复：
+
+| 级别 | 数量 | 代表性问题 |
+|---|---|---|
+| P0 | 6 | 气象批量页整页不可用、中文 SQL 字面量 CP936 乱码、写事务缺 `SET XACT_ABORT ON`、风机删除漏子表 |
+| P1 | 8 | 引用检查漏 `DocumentCollection_Files` / `WTType.Image_Id` / 共享曲线集合、工程目录解析读错层、批量导出硬编码覆盖、运行中关窗竞态、UI 线程跑 SQL、本机硬编码目录、无 PySide6 时导入即 `NameError` |
+| P2 | 3 | PySide6 未在依赖清单声明、`rollback.sql` 用展示净化值回写、本报告口径与实测不符 |
+
+修复后重新验收：全量测试集 `6635 passed, 14 skipped, 1010 subtests passed`
+（本机 Python 3.11 + `QT_QPA_PLATFORM=offscreen` + `-p no:cacheprovider --tb=line`；数字随修复波次推进而变，
+以各分支最终回报为准）。
+
+**关于本文档早前表述的更正**：
+- 原文「全仓测试集 `6536 passed`」是 `87c4ba2` 时点数字，后续修复波已增至 6600+；
+- 原文把「安全红线复核」列为建议项；实际复核发现 3 处护栏缺口（中文字面量、
+  副本库允许列表、事务原子性），已在修复波中补齐；
+- 「已验证」的范围仅限本机无头测试与只读真库探针，不含真机 GUI 点击、
+  真库写入、内网远端库大并发响应。
+
+---
+
 ## 四、给验收评审 AI 的核查建议点
 
 1. **安全红线复核**：核对 `mup_library_catalog.py` 中 `is_prod_db` 默认拦截、`AccessLevel == 0` 保护、`safe_delete_item` 强制先查硬引用再生成 SQL、`apply=False` 不触发 `_run_sql`，以及物理 Vault 磁盘文件零删除策略；
