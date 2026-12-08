@@ -4263,10 +4263,11 @@ class LauncherApp:
         ).pack(anchor="w")
         tk.Label(
             title_frame,
-            text="集成流程运行监测、模板制作、运行检测、模型配置编辑与日志打包",
+            text="风资源 CFD 与综合自动化工作台 · 全链构建 · 单步与批量数据操作 · 资料库管理 · 工程体检",
+            font=("Microsoft YaHei UI", 10),
             fg="#dbeafe",
             bg=self.theme["primary"],
-        ).pack(anchor="w", pady=(2, 0))
+        ).pack(anchor="w", pady=(3, 0))
 
         # 模式切换胶囊（顶部右侧）
         mode_frame = tk.Frame(
@@ -4295,7 +4296,7 @@ class LauncherApp:
 
         self.btn_simple_mode = tk.Button(
             mode_frame,
-            text="🧩 分步执行",
+            text="🧩 单步与批处理",
             font=("Microsoft YaHei UI", 10, "bold"),
             command=lambda: self._switch_ui_mode("simple"),
             relief=tk.FLAT,
@@ -4308,7 +4309,7 @@ class LauncherApp:
 
         self.btn_advanced_mode = tk.Button(
             mode_frame,
-            text="⚙ 专家模式",
+            text="🛠 流程与调试",
             font=("Microsoft YaHei UI", 10, "bold"),
             command=lambda: self._switch_ui_mode("advanced"),
             relief=tk.FLAT,
@@ -5162,7 +5163,7 @@ class LauncherApp:
 
         self.btn_simple_library_catalog = tk.Button(
             toolbar_ctx, text="📚 资料库管理…",
-            command=lambda: getattr(self, "open_batch_tools_workbench", lambda **_kw: None)(tab=4),
+            command=lambda: getattr(self, "open_library_catalog", lambda: None)(),
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
             padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
             activebackground=theme["secondary_active"],
@@ -5172,7 +5173,7 @@ class LauncherApp:
 
         self.btn_simple_project_tree = tk.Button(
             toolbar_ctx, text="🏗️ 工程体检…",
-            command=lambda: getattr(self, "open_batch_tools_workbench", lambda **_kw: None)(tab=5),
+            command=lambda: getattr(self, "open_project_tree_inspector", lambda: None)(),
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
             padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
             activebackground=theme["secondary_active"],
@@ -5739,12 +5740,12 @@ class LauncherApp:
         tk.Button(
             footer, text="整站构建 →", command=lambda: self._switch_ui_mode("wizard"),
             bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
-            padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 8, "bold"),
+            padx=10, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
             activebackground=theme["secondary_active"],
         ).pack(side=tk.RIGHT, padx=(8, 0))
-        tk.Label(footer, text="本页只执行所选环节；整站请用顶部「全链构建」",
+        tk.Label(footer, text="本页支持单步修复、批量导入/导出与库管理；整站构建请用顶部「全链构建」",
                  bg=theme["bg"], fg=theme["muted"],
-                 font=("Microsoft YaHei UI", 8)).pack(side=tk.RIGHT)
+                 font=("Microsoft YaHei UI", 9)).pack(side=tk.RIGHT)
 
         self._simple_grid_columns = 0
         self._simple_refresh_summary()
@@ -10843,7 +10844,7 @@ class LauncherApp:
                     next_text = ("建议下一步：先点「🛠 修正详细设置…」改正参数（如极风参照塔），"
                                  "再点「↻ 续跑」——上一轮已建对象/已传文件按 skip 沿用，"
                                  "不会重复导入、建库或重发已计算作业；只想补一个环节也可"
-                                 "「🛠 到分步执行修复」。")
+                                 "「🛠 到单步与批处理修复」。")
                 else:
                     next_text = "建议下一步：点击下方「📋 打开运行日志」查看完整异常堆栈。"
                 lbl_stage = getattr(self, "wizard_fail_stage_label", None)
@@ -11732,7 +11733,7 @@ class LauncherApp:
                     "作业号：{}。".format(",".join(job_ids[:8])) if job_ids else "",
                     mapping_note))
         lines.append("修好上面的问题后，可以直接再点一次「开始全链构建」；"
-                     "也可以点「到分步执行修复」只补失败的那个环节。")
+                     "也可以点「到单步与批处理修复」只补失败的那个环节。")
         return "\n".join(lines)
 
     def _wizard_goto_fix(self):
@@ -16051,7 +16052,58 @@ class LauncherApp:
             prod_checker=lambda db: self._wizard_db_is_prod(db),
             prod_confirmer=lambda db: self._datalayer_prod_prepare("批量操作", db),
             vault_suggester=lambda db: self._datalayer_vault_for_db(db),
-            auto_refresh_catalog=(int(tab) in (4, 5)),
+            theme=getattr(self, "theme", None),
+        )
+
+    def open_library_catalog(self):
+        """打开独立的 PySide6 三大资料库管理与统计专用弹窗。"""
+        try:
+            import wt_library_catalog_qt as _cqt
+            if not _cqt.QT_AVAILABLE:
+                raise RuntimeError("PySide6 不可用")
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg(
+                "showinfo", "资料库管理",
+                "资料库管理界面需要 PySide6 支持（{}）。".format(exc))
+            return
+        default_db = self._datalayer_default_db("terrain")
+        _cqt.open_library_catalog_qt(
+            getattr(self, "root", None),
+            default_db=default_db,
+            db_candidates=self._simple_db_candidates(),
+            work_dir=str(getattr(self, "project_work_dir", "") or "").strip(),
+            project_params=dict(getattr(self, "project_params", {}) or {}),
+            prod_checker=lambda db: self._wizard_db_is_prod(db),
+            prod_confirmer=lambda db: self._datalayer_prod_prepare("资料库维护", db),
+            auto_refresh=True,
+            theme=getattr(self, "theme", None),
+        )
+
+    def open_project_tree_inspector(self):
+        """打开独立的 PySide6 工程站点树与算例计算体检专用弹窗。"""
+        try:
+            import wt_project_tree_qt as _pqt
+            if not _pqt.QT_AVAILABLE:
+                raise RuntimeError("PySide6 不可用")
+        except Exception as exc:  # noqa: BLE001
+            self._datalayer_dlg(
+                "showinfo", "工程体检",
+                "工程体检窗口需要 PySide6 支持（{}）。".format(exc))
+            return
+        default_db = self._datalayer_default_db("terrain")
+        v_var = getattr(self, "simple_vault_var", None)
+        default_vault = (str(v_var.get() or "").strip() if v_var is not None else "") \
+            or self._datalayer_vault_for_db(default_db)
+        _pqt.open_project_tree_qt(
+            getattr(self, "root", None),
+            default_db=default_db,
+            db_candidates=self._simple_db_candidates(),
+            default_vault=default_vault,
+            work_dir=str(getattr(self, "project_work_dir", "") or "").strip(),
+            project_params=dict(getattr(self, "project_params", {}) or {}),
+            prod_checker=lambda db: self._wizard_db_is_prod(db),
+            prod_confirmer=lambda db: self._datalayer_prod_prepare("单步发算", db),
+            auto_refresh=True,
             theme=getattr(self, "theme", None),
         )
 

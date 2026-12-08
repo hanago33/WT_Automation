@@ -162,18 +162,28 @@ class BatchWorkbenchQtTests(unittest.TestCase):
         finally:
             dlg.close()
 
-    def test_simple_panel_adds_catalog_and_project_tree_buttons(self):
+    def test_simple_panel_independent_window_buttons_and_mode_names(self):
         from _tk_support import shared_tk_root
         _tk, root = shared_tk_root()
         app = LauncherApp(root)
         app._switch_ui_mode("simple")
+        self.assertIn("单步与批处理", app.btn_simple_mode.cget("text"))
+        self.assertIn("流程与调试", app.btn_advanced_mode.cget("text"))
         self.assertTrue(hasattr(app, "btn_simple_library_catalog"))
         self.assertTrue(hasattr(app, "btn_simple_project_tree"))
-        with mock.patch.object(app, "open_batch_tools_workbench") as m_open:
+        with mock.patch.object(app, "open_library_catalog") as m_cat, \
+             mock.patch.object(app, "open_project_tree_inspector") as m_proj:
             app.btn_simple_library_catalog.invoke()
-            m_open.assert_called_with(tab=4)
+            m_cat.assert_called_once_with()
             app.btn_simple_project_tree.invoke()
-            m_open.assert_called_with(tab=5)
+            m_proj.assert_called_once_with()
+
+        with mock.patch("wt_library_catalog_qt.open_library_catalog_qt") as m_qt_cat:
+            app.open_library_catalog()
+            m_qt_cat.assert_called_once()
+        with mock.patch("wt_project_tree_qt.open_project_tree_qt") as m_qt_proj:
+            app.open_project_tree_inspector()
+            m_qt_proj.assert_called_once()
 
 
 class SimpleContextBarIntegrationTests(unittest.TestCase):

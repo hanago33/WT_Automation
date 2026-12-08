@@ -3690,7 +3690,7 @@ class TestWizardP0Enhancements(unittest.TestCase):
         self.assertEqual(self.app.wizard_fail_reason_card.winfo_manager(), "pack")
         self.assertIn("CFD 对象", self.app.wizard_fail_stage_label.cget("text"))
         self.assertIn("CFD 错误", self.app.wizard_fail_reason_label.cget("text"))
-        self.assertIn("分步执行修复", self.app.wizard_fail_next_label.cget("text"))
+        self.assertIn("单步与批处理修复", self.app.wizard_fail_next_label.cget("text"))
 
         # 点击「到分步执行修复」
         self.app._wizard_goto_fix()

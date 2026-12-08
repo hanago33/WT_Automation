@@ -155,19 +155,16 @@ class TestLibraryCatalogQt(unittest.TestCase):
         self.assertEqual(updates["name"], "WT_A_Renamed")
         self.assertEqual(updates["country"], "DE")
 
-    def test_workbench_embeds_catalog_and_project_tabs_and_hides_batch_footer(self) -> None:
-        wb = _bqt.BatchToolsWorkbenchQt(None, initial_tab=4, default_db="MUPLocalDb_verify")
+    def test_batch_workbench_is_focused_four_tabs_and_catalog_is_standalone(self) -> None:
+        wb = _bqt.BatchToolsWorkbenchQt(None, initial_tab=0, default_db="MUPLocalDb_verify")
         self.addCleanup(wb.close)
-        self.assertEqual(wb._tabs.count(), 6)
-        self.assertEqual(wb._tabs.currentIndex(), 4)
-        self.assertFalse(wb._btn_run.isVisibleTo(wb))
-        self.assertFalse(wb._progress.isVisibleTo(wb))
-
-        wb._tabs.setCurrentIndex(5)
-        self.assertFalse(wb._btn_run.isVisibleTo(wb))
-
-        wb._tabs.setCurrentIndex(0)
+        self.assertEqual(wb._tabs.count(), 4)
         self.assertTrue(wb._btn_run.isVisibleTo(wb))
+
+        cat_dlg = _cqt.LibraryCatalogDialogQt(None, default_db="MUPLocalDb_verify", auto_refresh=False)
+        self.addCleanup(cat_dlg.close)
+        self.assertEqual(cat_dlg._db_combo.currentText(), "MUPLocalDb_verify")
+        self.assertFalse(cat_dlg._apply_cb.isChecked())
 
 
 if __name__ == "__main__":

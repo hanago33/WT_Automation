@@ -23,6 +23,8 @@ try:
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtGui import QColor, QFont
     from PySide6.QtWidgets import (
+        QComboBox,
+        QDialog,
         QFrame,
         QHBoxLayout,
         QLabel,
@@ -484,3 +486,124 @@ if QT_AVAILABLE:
         def _trigger_export(self) -> None:
             if self._on_switch_export:
                 self._on_switch_export()
+
+    class ProjectTreeDialogQt(QDialog):
+        """独立的工程站点树与算例计算体检专用窗口。"""
+
+        def __init__(
+            self,
+            parent: Any = None,
+            *,
+            default_db: str = "",
+            db_candidates: Optional[list[str]] = None,
+            default_vault: str = "",
+            work_dir: str = "",
+            project_params: Optional[dict[str, Any]] = None,
+            prod_checker: Optional[Callable[[str], bool]] = None,
+            prod_confirmer: Optional[Callable[[str], bool]] = None,
+            auto_refresh: bool = False,
+            theme: Optional[dict] = None,
+        ) -> None:
+            _qt_theme.ensure_qapplication()
+            super().__init__(_qt_theme.qt_parent_or_none(parent))
+            self._default_vault = str(default_vault or "").strip()
+            self._work_dir = str(work_dir or "").strip()
+            self._project_params = dict(project_params or {})
+            self._prod_checker = prod_checker
+            self._prod_confirmer = prod_confirmer
+            self.theme = dict(theme or {})
+
+            self.setWindowTitle("🏗️ MUP 工程站点树与计算状态体检")
+            self.resize(1080, 700)
+            self.setMinimumSize(900, 560)
+            self.setStyleSheet(_qt_theme.build_light_dialog_stylesheet(self.theme))
+
+            root = QVBoxLayout(self)
+            root.setContentsMargins(16, 14, 16, 14)
+            root.setSpacing(10)
+
+            card = QFrame(self)
+            card.setProperty("role", "card")
+            clay = QHBoxLayout(card)
+            clay.setContentsMargins(14, 10, 14, 10)
+            clay.setSpacing(10)
+
+            lbl_db = QLabel("目标库：", card)
+            lbl_db.setProperty("role", "fieldLabel")
+            clay.addWidget(lbl_db)
+
+            self._db_combo = QComboBox(card)
+            self._db_combo.setEditable(True)
+            self._db_combo.setMinimumWidth(260)
+            seen = []
+            for item in [default_db, *(db_candidates or [])]:
+                t = str(item or "").strip()
+                if t and t not in seen:
+                    seen.append(t)
+            self._db_combo.addItems(seen)
+            if default_db:
+                self._db_combo.setCurrentText(default_db)
+            clay.addWidget(self._db_combo)
+
+            hint = QLabel("只读结构体检：查看工程/站点/工况、环境挂载与 CFD/综合完成度，可直达单步发算或离线导出。", card)
+            hint.setProperty("role", "muted")
+            clay.addWidget(hint, 1)
+            root.addWidget(card)
+
+            self.project_tree = ProjectTreeWidget(
+                self,
+                db_getter=lambda: self._db_combo.currentText().strip(),
+                on_open_send=self._on_open_send,
+                on_switch_export=self._on_open_export,
+                theme=self.theme,
+            )
+            root.addWidget(self.project_tree, 1)
+
+            foot = QHBoxLayout()
+            foot.addStretch(1)
+            btn_close = QPushButton("关闭", self)
+            btn_close.clicked.connect(self.accept)
+            foot.addWidget(btn_close)
+            root.addLayout(foot)
+
+            if auto_refresh and str(default_db or "").strip():
+                self.project_tree.refresh_tree()
+
+        def _on_open_send(self, kind: str, case_token: str) -> None:
+            import wt_batch_import_qt as _bqt
+            cands = [self._db_combo.itemText(i) for i in range(self._db_combo.count())]
+            _bqt.open_send_compute_qt(
+                self,
+                kind=kind,
+                default_db=self._db_combo.currentText().strip(),
+                db_candidates=cands,
+                default_site=case_token,
+                prod_checker=self._prod_checker,
+                prod_confirmer=self._prod_confirmer,
+                theme=self.theme,
+            )
+
+        def _on_open_export(self) -> None:
+            import wt_batch_import_qt as _bqt
+            cands = [self._db_combo.itemText(i) for i in range(self._db_combo.count())]
+            _bqt.open_batch_tools_workbench_qt(
+                self,
+                initial_tab=_bqt.BatchToolsWorkbenchQt.TAB_EXPORT,
+                default_db=self._db_combo.currentText().strip(),
+                db_candidates=cands,
+                default_vault=self._default_vault,
+                work_dir=self._work_dir,
+                project_params=self._project_params,
+                prod_checker=self._prod_checker,
+                prod_confirmer=self._prod_confirmer,
+                theme=self.theme,
+            )
+
+
+def open_project_tree_qt(parent: Any = None, **kwargs: Any) -> Optional[bool]:
+    """独立打开工程站点树与计算体检窗口（模态）。"""
+    if not QT_AVAILABLE:
+        raise RuntimeError("PySide6 不可用")
+    kwargs.setdefault("auto_refresh", True)
+    dlg = ProjectTreeDialogQt(parent, **kwargs)
+    return dlg.exec() == QDialog.DialogCode.Accepted
