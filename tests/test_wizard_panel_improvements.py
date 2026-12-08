@@ -1,0 +1,161 @@
+# encoding: utf-8
+"""全链构建界面优化与查漏补缺专项验证测试。"""
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from _tk_support import shared_tk_root  # noqa: E402
+from WT_Launcher import LauncherApp  # noqa: E402
+
+
+class TestWizardPanelImprovements(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tk, cls.root = shared_tk_root()
+
+    def setUp(self):
+        self.app = LauncherApp(self.root)
+        self.app._switch_ui_mode("wizard")
+
+    def tearDown(self):
+        try:
+            self.app._wizard_cancel_timers_if_any = getattr(
+                self.app, "_wizard_db_check_after_id", None)
+            if self.app._wizard_cancel_timers_if_any is not None:
+                self.root.after_cancel(self.app._wizard_cancel_timers_if_any)
+        except Exception:
+            pass
+
+    def test_run_lock_disables_and_restores_workdir_button(self):
+        self.app._wizard_set_run_lock(True)
+        self.assertEqual(str(self.app.btn_wizard_workdir.cget("state")), "disabled")
+        self.app._wizard_set_run_lock(False)
+        self.assertEqual(str(self.app.btn_wizard_workdir.cget("state")), "normal")
+
+    def test_drawer_toggle_uses_simplified_label(self):
+        self.assertEqual(self.app.wizard_drawer_toggle.cget("text"), "▸ 资料库与高级配置")
+        self.app._wizard_toggle_library_drawer()
+        self.assertEqual(self.app.wizard_drawer_toggle.cget("text"), "▾ 资料库与高级配置")
+        self.app._wizard_toggle_library_drawer()
+        self.assertEqual(self.app.wizard_drawer_toggle.cget("text"), "▸ 资料库与高级配置")
+
+    def test_timeline_uses_two_column_grid_and_duplicate_summary_hidden(self):
+        cols = {
+            item["cell"].grid_info().get("column")
+            for item in self.app._wizard_stage_widgets.values()
+        }
+        self.assertEqual(cols, {0, 1})
+        self.assertEqual(self.app.wizard_project_summary_label.winfo_manager(), "")
+
+    def test_mat_card_colors_status_and_updates_coverage_when_plan_present(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary = {
+                "project_name": "ProjX",
+                "utm_x": "500000",
+                "utm_y": "3000000",
+                "domain_center_x": "500000",
+                "domain_center_y": "3000000",
+                "domain_radius_r": "1000",
+                "domain_outer_radius": "3000",
+                "terrain_file": os.path.join(tmpdir, "dem.tif"),
+                "terrain_epsg": 32650,
+                "mast_ids": ["M1"],
+                "turbines": [{"name": "T1"}],
+            }
+            self.app.environment_plan = {
+                "terrain": [{"bounds_wgs84": {"west": 116.8, "south": 26.8, "east": 117.2, "north": 27.4}}],
+                "roughness": [{"bounds_wgs84": {"west": 116.8, "south": 26.8, "east": 117.2, "north": 27.4}}],
+            }
+            self.app._wizard_update_mat_card(tmpdir, summary=summary)
+            self.assertEqual(
+                str(self.app.wizard_mat_site_label.cget("fg")),
+                self.app.theme.get("success_text", "#065f46"),
+            )
+            self.assertIn("已覆盖", self.app.wizard_mat_coverage_var.get())
+
+    def test_auto_db_check_debounces_repeated_changes(self):
+        with mock.patch.object(self.app, "_wizard_check_db") as mocked_check:
+            self.app.wizard_db_var.set("MUPLocalDb_a_verify")
+            first_id = self.app._wizard_db_check_after_id
+            self.assertIsNotNone(first_id)
+            self.app.wizard_db_var.set("MUPLocalDb_b_verify")
+            second_id = self.app._wizard_db_check_after_id
+            self.assertIsNotNone(second_id)
+            self.assertNotEqual(first_id, second_id)
+            # 尚未到 400ms 时不会同步阻塞调用
+            mocked_check.assert_not_called()
+
+    def test_mat_card_marks_missing_bounds_as_unknown_not_outside(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary = {
+                "project_name": "ProjU",
+                "utm_x": "500000",
+                "utm_y": "3000000",
+                "domain_center_x": "500000",
+                "domain_center_y": "3000000",
+                "domain_radius_r": "1000",
+                "domain_outer_radius": "3000",
+                "terrain_file": os.path.join(tmpdir, "dem.tif"),
+                "terrain_epsg": 32650,
+                "mast_ids": ["M1"],
+                "turbines": [{"name": "T1"}],
+            }
+            self.app.environment_plan = {
+                "terrain": [{"kind": "library", "selector": "G1"}],  # 无 bounds_wgs84
+                "roughness": [],
+            }
+            self.app._wizard_update_mat_card(tmpdir, summary=summary)
+            cov = self.app.wizard_mat_coverage_var.get()
+            self.assertIn("未知", cov)
+            self.assertNotIn("未覆盖", cov)
+
+    def test_launcher_qt_entrypoints_wire_end_to_end(self):
+        import wt_wizard_dialogs_qt as wdqt
+        with mock.patch.object(wdqt, "open_text_report_qt") as m_rep:
+            self.app._show_text_report_dialog("T", "S", "D")
+            m_rep.assert_called_once()
+
+        self.app.flow_steps = [
+            {"id": "s1", "name": "步1"},
+            {"id": "s2", "name": "步2"},
+        ]
+        self.app.step_check_vars = {
+            "s1": self.tk.BooleanVar(value=False),
+            "s2": self.tk.BooleanVar(value=False),
+        }
+        with mock.patch.object(wdqt, "open_step_range_selector_qt", return_value=(0, 1, "replace")):
+            self.app.open_step_range_selector_dialog()
+        self.assertTrue(self.app.step_check_vars["s1"].get())
+        self.assertTrue(self.app.step_check_vars["s2"].get())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tpl = os.path.join(tmpdir, "tpl.xlsx")
+            with open(tpl, "wb") as f:
+                f.write(b"x")
+            self.app.project_work_dir = tmpdir
+            self.app.project_params = {}
+
+            def _fake_ask(_root, defaults, validator=None, theme=None):
+                raw = dict(defaults)
+                raw["template"] = tpl
+                raw["db"] = "MUPLocalDb_verify"
+                raw["site_name"] = "S_OK"
+                err = validator(raw)
+                self.assertIsNone(err)
+                return raw
+
+            with mock.patch.object(wdqt, "open_excel_chain_ask_qt", side_effect=_fake_ask):
+                res = self.app._excel_chain_ask("全链构建")
+            self.assertIsNotNone(res)
+            self.assertEqual(res["site_name"], "S_OK")
+            self.assertEqual(res["db"], "MUPLocalDb_verify")
+
+
+if __name__ == "__main__":
+    unittest.main()

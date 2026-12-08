@@ -62,6 +62,7 @@ def _attach_tooltip(widget, text: str) -> None:
 
     widget.bind("<Enter>", _show, add="+")
     widget.bind("<Leave>", _hide, add="+")
+    widget.bind("<ButtonPress>", _hide, add="+")
     widget.bind("<Destroy>", _hide, add="+")
 
 
@@ -455,53 +456,47 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app._wizard_step3_card, step3 = wizard_card(
         app, outer, "3", "执行全链构建", "")
 
-    # 运行选项分组：模式行 (row3) 与 计算行 (row3b)
-    row3 = tk.Frame(step3, bg=theme["card"])
-    row3.pack(fill=tk.X)
+    # 运行选项分组：2 列整齐网格，窄屏/高 DPI 不再横向裁切
+    options_grid = tk.Frame(step3, bg=theme["card"])
+    options_grid.pack(fill=tk.X)
+    options_grid.columnconfigure(0, weight=1)
+    options_grid.columnconfigure(1, weight=1)
     app.wizard_dry_run_var = tk.BooleanVar(value=False)
-    tk.Checkbutton(
-        row3, text="试运行（dry-run，不写库）", variable=app.wizard_dry_run_var,
-        bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
-        activebackground=theme["card"], activeforeground=theme["text"],
-        font=("Microsoft YaHei UI", 10), cursor="hand2",
-    ).pack(side=tk.LEFT, padx=(0, 12))
     app.wizard_vault_preflight_var = tk.BooleanVar(value=True)
-    tk.Checkbutton(
-        row3, text="运行前全面预检（库/vault/机型同名检查）",
-        variable=app.wizard_vault_preflight_var,
-        bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
-        activebackground=theme["card"], activeforeground=theme["text"],
-        font=("Microsoft YaHei UI", 10), cursor="hand2",
-    ).pack(side=tk.LEFT, padx=(0, 12))
     app.wizard_skip_synthesis_var = tk.BooleanVar(value=False)
-    tk.Checkbutton(
-        row3, text="跳过综合分析（只建 CFD，之后单独补综合）",
-        variable=app.wizard_skip_synthesis_var,
-        bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
-        activebackground=theme["card"], activeforeground=theme["text"],
-        font=("Microsoft YaHei UI", 10), cursor="hand2",
-    ).pack(side=tk.LEFT, padx=(0, 12))
-
-    row3b = tk.Frame(step3, bg=theme["card"])
-    row3b.pack(fill=tk.X, pady=(6, 0))
     app.wizard_send_cfd_var = tk.BooleanVar(value=True)
     app.wizard_send_synthesis_var = tk.BooleanVar(value=True)
     app.wizard_skip_mapping_wait_var = tk.BooleanVar(value=False)
     _run_option_boxes = {}
-    for _key, _var, _text in (
-            ("cfd", app.wizard_send_cfd_var,
-             "发送 CFD 计算并等待结果（写入综合前）"),
-            ("syn", app.wizard_send_synthesis_var,
-             "发送综合计算并等待结果（导出前）"),
-            ("mapping", app.wizard_skip_mapping_wait_var,
-             "跳过等待综合4 Mapping（综合1–3 算完即继续导出）")):
+    _grid_opts = (
+        ("dry", 0, 0, app.wizard_dry_run_var,
+         "试运行（dry-run，不写库）",
+         "仅校验工作簿与参数，不写入数据库和 vault。"),
+        ("cfd", 0, 1, app.wizard_send_cfd_var,
+         "发送 CFD 计算并等待结果",
+         "建完 CFD 对象后自动派发集群并等待结果落库（写入综合前）；已有结果自动跳过。"),
+        ("pre", 1, 0, app.wizard_vault_preflight_var,
+         "运行前全面预检（同名检查）",
+         "写入前检查目标库同名记录、机型、元素配置与 vault 既有文件。"),
+        ("syn", 1, 1, app.wizard_send_synthesis_var,
+         "发送综合计算并等待结果",
+         "建完综合对象后自动派发集群并等待结果落库（导出前）；已有结果自动跳过。"),
+        ("skip_syn", 2, 0, app.wizard_skip_synthesis_var,
+         "跳过综合分析（只建 CFD）",
+         "仅创建站点与 CFD，之后再单独补建综合。"),
+        ("mapping", 2, 1, app.wizard_skip_mapping_wait_var,
+         "跳过等待综合4 Mapping",
+         "综合 1–3（Nomapping）算完即继续导出，综合 4 在后台继续计算。"),
+    )
+    for _key, _r, _c, _var, _text, _tip in _grid_opts:
         _box = tk.Checkbutton(
-            row3b, text=_text, variable=_var,
+            options_grid, text=_text, variable=_var,
             bg=theme["card"], fg=theme["text"], selectcolor=theme["card"],
             activebackground=theme["card"], activeforeground=theme["text"],
-            font=("Microsoft YaHei UI", 10), cursor="hand2",
+            font=("Microsoft YaHei UI", 10), cursor="hand2", anchor="w",
         )
-        _box.pack(side=tk.LEFT, padx=(0, 14))
+        _box.grid(row=_r, column=_c, sticky="w", padx=(0, 14), pady=2)
+        _attach_tooltip(_box, _tip)
         _run_option_boxes[_key] = _box
     app.wizard_cb_send_synthesis = _run_option_boxes["syn"]
     app.wizard_cb_skip_mapping_wait = _run_option_boxes["mapping"]
@@ -572,6 +567,12 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
         cursor="hand2", font=("Microsoft YaHei UI", 10),
         activebackground=theme["secondary_active"],
     ).pack(side=tk.LEFT, padx=(10, 0))
+    tk.Button(
+        cta_row, text="📋 查看日志", command=app.open_log_file,
+        bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT, padx=12, pady=5,
+        cursor="hand2", font=("Microsoft YaHei UI", 10),
+        activebackground=theme["secondary_active"],
+    ).pack(side=tk.LEFT, padx=(8, 0))
 
     app.wizard_run_status_var = tk.StringVar(value="等待开始。")
     app.wizard_run_status_label = tk.Label(
@@ -599,18 +600,24 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     except Exception as exc:  # noqa: BLE001 —— 卡片只是装饰，失败不挡向导
         app._append_log("计算状态卡未启用：{}".format(exc), tag="warning")
 
-    # 进度行：14 环节纵向推进时间线容器 (wizard_timeline_frame)
+    # 进度行：14 环节 2 列紧凑时间线 (左 1–7 步，右 8–14 步，高度减半)
     app.wizard_timeline_frame = tk.Frame(
         step3, bg=theme["panel_soft"],
         highlightthickness=1, highlightbackground=theme["border"],
-        padx=12, pady=6,
+        padx=12, pady=8,
     )
     app.wizard_timeline_frame.pack(fill=tk.X, pady=(8, 0))
+    app.wizard_timeline_frame.columnconfigure(0, weight=1)
+    app.wizard_timeline_frame.columnconfigure(1, weight=1)
     stage_wrap = app.wizard_timeline_frame
     app._wizard_stage_widgets = {}
+    half = (len(app.WIZARD_STAGES) + 1) // 2
     for idx, (key, label) in enumerate(app.WIZARD_STAGES):
+        col = 0 if idx < half else 1
+        row_idx = idx if idx < half else idx - half
         cell = tk.Frame(app.wizard_timeline_frame, bg=theme["panel_soft"])
-        cell.pack(fill=tk.X, pady=2)
+        cell.grid(row=row_idx, column=col, sticky="ew",
+                  padx=(0, 14) if col == 0 else (14, 0), pady=2)
         dot = tk.Label(cell, text="●", bg=theme["panel_soft"],
                        fg=theme["border_dark"], font=("Microsoft YaHei UI", 9))
         dot.pack(side=tk.LEFT)
@@ -718,13 +725,13 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_fail_reason_label = tk.Label(
         app.wizard_fail_reason_card, text="",
         bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("danger_text", "#991b1b"),
-        font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
+        font=("Microsoft YaHei UI", 9), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
     )
     app.wizard_fail_reason_label.pack(fill=tk.X, pady=(2, 0))
     app.wizard_fail_next_label = tk.Label(
         app.wizard_fail_reason_card, text="",
         bg=theme.get("danger_soft", "#fef2f2"), fg=theme.get("text", "#1e293b"),
-        font=("Microsoft YaHei UI", 8), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
+        font=("Microsoft YaHei UI", 9), anchor="w", justify="left", wraplength=wt_dpi.scale(960),
     )
     app.wizard_fail_next_label.pack(fill=tk.X, pady=(3, 0))
 
