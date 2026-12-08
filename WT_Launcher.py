@@ -16710,36 +16710,36 @@ class LauncherApp:
             return
         if not self._datalayer_prod_prepare("数据层录入", db):
             return
+        import mup_tim_convert as timc
+        import wt_batch_import_qt as bqt
         plan_names = []
         jobs = []
+        failures = []
         for ent in entries:
-            mast = str(ent.get("mastName") or "").strip() or "mast"
+            rc = (ent or {}).get("runtime_config") or {}
+            mast = str(rc.get("mastName") or rc.get("selectedMast") or "").strip() or "mast"
             name = "{}_副本".format(mast)
             try:
-                height = float(str(ent.get("hubHeight") or "125").strip() or 125)
+                lat = float(str(rc.get("latitude") or "0").strip() or 0)
+                lon = float(str(rc.get("longitude") or "0").strip() or 0)
+                elev = float(str(rc.get("elevation") or "0").strip() or 0)
             except ValueError:
-                height = 125.0
-            try:
-                lat = float(str(ent.get("latitude") or "0").strip() or 0)
-                lon = float(str(ent.get("longitude") or "0").strip() or 0)
-                elev = float(str(ent.get("elevation") or "0").strip() or 0)
-            except ValueError:
-                messagebox.showerror("数据层录入", "塔 {} 的经纬度/海拔不是数值。".format(mast),
-                                     parent=getattr(self, "root", None))
-                return
+                failures.append((mast, "经纬度/海拔不是数值"))
+                continue
             from pathlib import Path as _Path
-            tim_path = str(ent.get("mastImportFilePath") or "").strip()
-            tim_is_internal = False
-            if tim_path and os.path.isfile(tim_path):
-                try:
-                    with open(tim_path, "rb") as _fh:
-                        tim_is_internal = b"VERSION2.0" in _fh.read(32)
-                except OSError:
-                    tim_is_internal = False
+            tim_path = str(rc.get("mastImportFilePath") or "").strip()
+            cfg = "" if rc.get("configSource") == "none" else str(rc.get("configFilePath") or "").strip()
+            ti_path = str(rc.get("tiFilePath") or "").strip()
+            tisd_path = str(rc.get("tisFilePath") or "").strip()
+            height, h_note = bqt.weather_measure_height(tim_path, cfg)
+            if height is None:
+                failures.append((mast, h_note))
+                continue
+            tim_is_internal = timc.is_internal_tim(tim_path)
             files = mup_weather_import.SourceFiles(
                 tim=_Path(tim_path) if tim_is_internal else None,
-                ti=_Path(ent["tiFilePath"]) if ent.get("tiFilePath") else None,
-                tisd=_Path(ent["tisFilePath"]) if ent.get("tisFilePath") else None,
+                ti=_Path(ti_path) if ti_path else None,
+                tisd=_Path(tisd_path) if tisd_path else None,
             )
             tim_from = None if tim_is_internal else mast
             spec = mup_weather_import.MastSpec(
@@ -16748,10 +16748,29 @@ class LauncherApp:
             )
             jobs.append((spec, files, tim_from))
             plan_names.append(name)
+        if not jobs:
+            messagebox.showerror(
+                "数据层录入",
+                "没有可写入的测风塔：\n{}".format(
+                    "\n".join("塔 {} 未写入：{}".format(m, r) for m, r in failures)),
+                parent=getattr(self, "root", None))
+            return
+        skip_note = ""
+        if failures:
+            missing_h_cnt = sum(1 for _, r in failures if "缺测量高度" in r or "缺源文件" in r)
+            if missing_h_cnt == len(failures):
+                skip_note = "\n其中 {} 座因缺测量高度将跳过：\n{}".format(
+                    len(failures),
+                    "\n".join("  · 塔 {}：{}".format(m, r) for m, r in failures))
+            else:
+                skip_note = "\n其中 {} 座将跳过：\n{}".format(
+                    len(failures),
+                    "\n".join("  · 塔 {}：{}".format(m, r) for m, r in failures))
         if not messagebox.askyesno(
                 "数据层录入",
-                "将向{} {} 写入 {} 个气象对象：\n{}\nvault：{}\n\n继续？".format(
-                    self._datalayer_db_title(db), db, len(jobs), "、".join(plan_names), vault_root),
+                "将向{} {} 写入 {} 个气象对象：\n{}{}\nvault：{}\n\n继续？".format(
+                    self._datalayer_db_title(db), db, len(jobs), "、".join(plan_names),
+                    skip_note, vault_root),
                 parent=getattr(self, "root", None)):
             return
         self._weather_import_running = True
@@ -16784,16 +16803,22 @@ class LauncherApp:
 
             def _finish():
                 self._weather_import_running = False
+                for m, reason in failures:
+                    self._append_log(
+                        "数据层录入 {}：塔 {} 未写入：{}".format(m, m, reason),
+                        tag="error")
                 for name, ok, detail in results:
                     self._append_log(
                         "数据层录入 {}：{}".format(name, detail),
                         tag="success" if ok else "error")
                 ok_count = sum(1 for _, ok, _ in results if ok)
-                all_ok = (ok_count == len(results) and len(results) > 0)
+                total_count = len(results) + len(failures)
+                all_ok = (ok_count == total_count and total_count > 0)
                 self._set_datalayer_status("weather", "完成" if all_ok else "失败", "success" if all_ok else "danger")
+                report_lines = ["{}: {}".format(n, d) for n, _, d in results]
+                report_lines.extend("塔 {} 未写入：{}".format(m, r) for m, r in failures)
                 report = "完成：{}/{} 成功\n\n{}".format(
-                    ok_count, len(results),
-                    "\n".join("{}: {}".format(n, d) for n, _, d in results))
+                    ok_count, total_count, "\n".join(report_lines))
                 if all_ok and self._datalayer_show_result("weather", report):
                     return
                 if all_ok:

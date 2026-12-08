@@ -784,5 +784,117 @@ class TestDatalayerProjectParamPrefill(unittest.TestCase):
         self.assertEqual(ask.call_args.kwargs["initialvalue"], "50")
 
 
+class TestSimpleWeatherDataLayerRuntimeConfig(unittest.TestCase):
+    """_simple_weather_data_layer 从 runtime_config 读测风塔字段并按实测高度口径裁决。"""
+
+    def test_simple_weather_data_layer_reads_runtime_config(self):
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        class _SyncThread:
+            def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+                self._target = target
+                self._args = args
+                self._kwargs = kwargs or {}
+
+            def start(self):
+                if self._target:
+                    self._target(*self._args, **self._kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            tim_file = work_dir / "M1-tim.txt"
+            tim_file.write_text(
+                "Latitude = N 31.2\n"
+                "Longitude = E 121.4\n"
+                "Elevation = 50\n"
+                "Date\tCh2_Anem_180.00m_SE_Avg_m/s\n"
+                "2024-01-01 00:00\t6.5\n",
+                encoding="utf-8",
+            )
+            bad_tim = work_dir / "M2-tim.txt"
+            bad_tim.write_text("Date\tTemp 2 m\n2024-01-01 00:00\t10\n", encoding="utf-8")
+
+            app = object.__new__(WT_Launcher.LauncherApp)
+            app.root = MagicMock()
+            app.root.after = lambda delay, fn, *args: fn(*args)
+            app.project_work_dir = str(work_dir)
+            app.project_params = {}
+            app._weather_import_running = False
+            app._append_log = MagicMock()
+            app._set_datalayer_status = MagicMock()
+            app._datalayer_default_db = MagicMock(return_value="MUPLocalDb_verify")
+            app._datalayer_ask_copy_db = MagicMock(return_value="MUPLocalDb_verify")
+            app._datalayer_ask_vault = MagicMock(return_value=str(work_dir / "vault"))
+            app._datalayer_prod_prepare = MagicMock(return_value=True)
+            app._datalayer_db_title = MagicMock(return_value="副本库")
+            app._datalayer_db_is_copy = MagicMock(return_value=True)
+            app._datalayer_show_result = MagicMock(return_value=True)
+            app._prod_db_env_scope = lambda db, is_prod: mock.MagicMock(
+                __enter__=lambda s: None, __exit__=lambda s, *a: False
+            )
+
+            parsed_entries = [
+                {
+                    "runtime_config": {
+                        "mastName": "M1",
+                        "latitude": "31.2",
+                        "longitude": "121.4",
+                        "elevation": "50",
+                        "hubHeight": "125",
+                        "mastImportFilePath": str(tim_file),
+                        "tiFilePath": "",
+                        "tisFilePath": "",
+                        "configFilePath": "",
+                        "configSource": "none",
+                    },
+                    "text_overrides": {},
+                    "path_prefix_overrides": {},
+                },
+                {
+                    "runtime_config": {
+                        "mastName": "M2",
+                        "latitude": "31.5",
+                        "longitude": "121.6",
+                        "elevation": "60",
+                        "hubHeight": "125",
+                        "mastImportFilePath": str(bad_tim),
+                        "tiFilePath": "",
+                        "tisFilePath": "",
+                        "configFilePath": "",
+                        "configSource": "none",
+                    },
+                    "text_overrides": {},
+                    "path_prefix_overrides": {},
+                },
+            ]
+
+            with mock.patch("wt_project_workdir_parser.parse_all_masts", return_value=parsed_entries), \
+                 mock.patch("mup_weather_import.run", return_value=_DummyImportResult(True, "OK")) as m_run, \
+                 mock.patch.object(WT_Launcher.messagebox, "askyesno", return_value=True) as m_yesno, \
+                 mock.patch.object(WT_Launcher.messagebox, "showerror") as m_err, \
+                 mock.patch.object(WT_Launcher.messagebox, "showinfo"), \
+                 mock.patch.object(threading, "Thread", _SyncThread):
+                app._simple_weather_data_layer()
+
+            # 确认框说明了 M2 因缺测量高度将跳过
+            self.assertIn("其中 1 座因缺测量高度将跳过", m_yesno.call_args[0][1])
+            # 只对 M1 写库，M2 fail-closed 不写库
+            m_run.assert_called_once()
+            spec = m_run.call_args.args[0]
+            self.assertEqual(spec.name, "M1_副本")
+            self.assertEqual(spec.latitude, 31.2)
+            self.assertEqual(spec.longitude, 121.4)
+            self.assertEqual(spec.elevation, 50.0)
+            self.assertEqual(spec.height, 180.0)
+            self.assertNotEqual(spec.height, 125.0)
+            # 部分失败时汇总汇报与错误弹窗均列出 M2 未写入
+            m_err.assert_called_once()
+            self.assertIn("塔 M2 未写入", m_err.call_args[0][1])
+            report_text = app._datalayer_show_result.call_args[0][1]
+            self.assertIn("塔 M2 未写入", report_text)
+
+
 if __name__ == "__main__":
     unittest.main()

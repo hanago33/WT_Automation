@@ -241,6 +241,198 @@ class BatchHelpersTests(unittest.TestCase):
                      if bqt.is_weather_tim_candidate(f)]
             self.assertEqual([f.name for f in found], accepted)
 
+    def test_probe_weather_from_workdir_reads_runtime_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            coord = root / "03-WT输入" / "01-测风塔及机位点坐标"
+            mast_dir = root / "03-WT输入" / "03-测风塔数据" / "M1"
+            coord.mkdir(parents=True)
+            mast_dir.mkdir(parents=True)
+            (coord / "CFT信息.txt").write_text("M1 121.4 31.2 50 125\n", encoding="utf-8")
+            tim_file = mast_dir / "M1-tim.txt"
+            tim_file.write_text(
+                "Latitude = N 31.2\n"
+                "Longitude = E 121.4\n"
+                "Elevation = 50\n"
+                "Date\tCh2_Anem_180.00m_SE_Avg_m/s\n"
+                "2024-01-01 00:00\t6.5\n",
+                encoding="utf-8",
+            )
+            rows = bqt.probe_weather_from_workdir(root)
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["name"], "M1")
+            self.assertEqual(row["lon"], "121.4")
+            self.assertEqual(row["lat"], "31.2")
+            self.assertEqual(row["elev"], "50")
+            self.assertEqual(row["height"], "180")
+            self.assertEqual(Path(row["tim_path"]), tim_file)
+            self.assertTrue(row["status"].startswith("就绪"))
+            self.assertTrue(row["ok"])
+
+    def test_probe_weather_from_workdir_flags_missing_measure_height(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            coord = root / "03-WT输入" / "01-测风塔及机位点坐标"
+            mast_dir = root / "03-WT输入" / "03-测风塔数据" / "M1"
+            coord.mkdir(parents=True)
+            mast_dir.mkdir(parents=True)
+            (coord / "CFT信息.txt").write_text("M1 121.4 31.2 50 125\n", encoding="utf-8")
+            tim_file = mast_dir / "M1-tim.txt"
+            tim_file.write_text(
+                "Latitude = N 31.2\n"
+                "Longitude = E 121.4\n"
+                "Elevation = 50\n"
+                "Date\tTemp 2 m\n"
+                "2024-01-01 00:00\t12.0\n",
+                encoding="utf-8",
+            )
+            rows = bqt.probe_weather_from_workdir(root)
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertNotEqual(row["height"], "125")
+            self.assertEqual(row["height"], "")
+            self.assertIn("缺测量高度", row["status"])
+
+    def test_weather_measure_height_prefers_config_xml_for_internal_tim(self):
+        xml_text = (
+            '<?xml version="1.0"?>\n'
+            '<XMLSettings>\n'
+            '  <Separator>4</Separator> <HeaderLineNumber>3</HeaderLineNumber> '
+            '<FirstDataLineNumber>4</FirstDataLineNumber>\n'
+            '  <SelectedEncoding>US-ASCII</SelectedEncoding> '
+            '<DoesDateAndTimeShareColumn>true</DoesDateAndTimeShareColumn>\n'
+            '  <DefaultHeight>140</DefaultHeight> '
+            '<DateTimeFormat>yyyy/MM/dd HH:mm</DateTimeFormat>\n'
+            '  <Columns>\n'
+            '    <ColumnsSettings><Header>Ch1_Anem_140m_Avg_Rivesed [m/s]</Header>'
+            '<DataSens>44</DataSens><Height /></ColumnsSettings>\n'
+            '    <ColumnsSettings><Header>Ch13_Vane_138m_N_Avg_Rivesed [°]</Header>'
+            '<DataSens>92</DataSens><Height /></ColumnsSettings>\n'
+            '  </Columns>\n'
+            '</XMLSettings>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            tim_file = p / "M1.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            xml_file = p / "M1配置信息.xml"
+            xml_file.write_text(xml_text, encoding="utf-8")
+            h, note = bqt.weather_measure_height(tim_file, str(xml_file))
+            self.assertEqual(h, 140.0)
+            self.assertIsInstance(note, str)
+
+    def test_probe_weather_tim_item_uses_config_xml_height(self):
+        xml_text = (
+            '<?xml version="1.0"?>\n'
+            '<XMLSettings>\n'
+            '  <Separator>4</Separator> <HeaderLineNumber>3</HeaderLineNumber> '
+            '<FirstDataLineNumber>4</FirstDataLineNumber>\n'
+            '  <SelectedEncoding>US-ASCII</SelectedEncoding> '
+            '<DoesDateAndTimeShareColumn>true</DoesDateAndTimeShareColumn>\n'
+            '  <DefaultHeight>140</DefaultHeight> '
+            '<DateTimeFormat>yyyy/MM/dd HH:mm</DateTimeFormat>\n'
+            '  <Columns>\n'
+            '    <ColumnsSettings><Header>Ch1_Anem_140m_Avg_Rivesed [m/s]</Header>'
+            '<DataSens>44</DataSens><Height /></ColumnsSettings>\n'
+            '  </Columns>\n'
+            '</XMLSettings>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            tim_file = p / "M1.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            (p / "M1配置信息.xml").write_text(xml_text, encoding="utf-8")
+            row = bqt.probe_weather_tim_item(tim_file)
+            self.assertEqual(row["height"], "140")
+            self.assertNotIn("测量高度", row["status"])
+
+    def test_probe_weather_tim_item_missing_height_is_empty_not_100(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim_file = Path(tmp) / "M1.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            row = bqt.probe_weather_tim_item(tim_file)
+            self.assertEqual(row["height"], "")
+            self.assertTrue(row["status"].startswith("缺"))
+            self.assertIn("测量高度", row["status"])
+
+    def test_weather_batch_rejects_internal_tim_without_height(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim_file = Path(tmp) / "M1.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            with mock.patch("mup_weather_import.run", autospec=True) as m_wx:
+                res = bqt.execute_weather_batch(
+                    [{"name": "M1", "lon": "121.4", "lat": "31.2", "elev": "50",
+                      "height": "", "tim_path": str(tim_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            m_wx.assert_not_called()
+            self.assertFalse(res[0]["ok"])
+            self.assertEqual(res[0]["code"], ImportCode.INPUT)
+            self.assertIn("缺测量高度", res[0]["message"])
+
+    def test_weather_batch_text_tim_allows_empty_height_and_uses_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt_file = Path(tmp) / "M1-tim.txt"
+            txt_file.write_text(
+                "Date/Time\tCh2_Anem_180.00m_SE_Avg_m/s\n"
+                "2024/01/01 00:00\t6.5\n",
+                encoding="utf-8",
+            )
+            with mock.patch("mup_weather_import.run", autospec=True,
+                            return_value=_FakeRes(True, "wx ok")) as m_wx:
+                res = bqt.execute_weather_batch(
+                    [{"name": "M1", "lon": "121.4", "lat": "31.2", "elev": "50",
+                      "height": "", "tim_path": str(txt_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            self.assertTrue(res[0]["ok"])
+            m_wx.assert_called_once()
+            spec = m_wx.call_args.args[0]
+            self.assertEqual(spec.heights, [180.0])
+            self.assertNotIn("已被表头覆盖", res[0]["message"])
+
+    def test_weather_batch_rejects_missing_lat_lon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim_file = Path(tmp) / "M1.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            with mock.patch("mup_weather_import.run", autospec=True) as m_wx:
+                res = bqt.execute_weather_batch(
+                    [{"name": "M1", "lon": "", "lat": "", "elev": "50",
+                      "height": "140", "tim_path": str(tim_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            m_wx.assert_not_called()
+            self.assertFalse(res[0]["ok"])
+            self.assertEqual(res[0]["code"], ImportCode.INPUT)
+            self.assertIn("经纬度", res[0]["message"])
+
+    def test_weather_batch_rejects_invalid_elevation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim_file = Path(tmp) / "M1.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            with mock.patch("mup_weather_import.run", autospec=True) as m_wx:
+                res_bad = bqt.execute_weather_batch(
+                    [{"name": "M1", "lon": "121.4", "lat": "31.2", "elev": "abc",
+                      "height": "140", "tim_path": str(tim_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            m_wx.assert_not_called()
+            self.assertFalse(res_bad[0]["ok"])
+            self.assertEqual(res_bad[0]["code"], ImportCode.INPUT)
+            self.assertIn("海拔", res_bad[0]["message"])
+
+            with mock.patch("mup_weather_import.run", autospec=True,
+                            return_value=_FakeRes(True, "wx ok")) as m_wx_ok:
+                res_empty = bqt.execute_weather_batch(
+                    [{"name": "M1", "lon": "121.4", "lat": "31.2", "elev": "",
+                      "height": "140", "tim_path": str(tim_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            self.assertTrue(res_empty[0]["ok"])
+            m_wx_ok.assert_called_once()
+            self.assertEqual(m_wx_ok.call_args.args[0].elevation, 0.0)
+
 
 @unittest.skipUnless(_HAS_QT, "PySide6 不可用，跳过批量工作台 Qt 测试")
 class BatchWorkbenchQtTests(unittest.TestCase):
