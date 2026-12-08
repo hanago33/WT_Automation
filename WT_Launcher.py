@@ -5160,6 +5160,16 @@ class LauncherApp:
         )
         self.btn_simple_batch_workbench.pack(side=tk.RIGHT)
 
+        self.btn_simple_library_catalog = tk.Button(
+            toolbar_ctx, text="📚 资料库管理与统计…",
+            command=lambda: getattr(self, "open_batch_tools_workbench", lambda **_kw: None)(tab=4),
+            bg=theme["secondary"], fg=theme["text"], relief=tk.FLAT,
+            padx=12, pady=3, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"),
+            activebackground=theme["secondary_active"],
+            highlightthickness=1, highlightbackground=theme.get("border_dark", "#cbd5e1"),
+        )
+        self.btn_simple_library_catalog.pack(side=tk.RIGHT, padx=(0, 6))
+
         toolbar_sep_ctx = tk.Frame(toolbar, height=1, bg=theme["border"])
         toolbar_sep_ctx.pack(fill=tk.X, pady=(2, 4))
 
@@ -16020,6 +16030,7 @@ class LauncherApp:
             prod_checker=lambda db: self._wizard_db_is_prod(db),
             prod_confirmer=lambda db: self._datalayer_prod_prepare("批量操作", db),
             vault_suggester=lambda db: self._datalayer_vault_for_db(db),
+            auto_refresh_catalog=(int(tab) == 4),
             theme=getattr(self, "theme", None),
         )
 

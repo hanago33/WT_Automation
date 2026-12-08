@@ -1,0 +1,1246 @@
+# -*- coding: utf-8 -*-
+"""PySide6 商业级 MUP 三大资料库（气象 / 地理信息 / 风机机型）管理与统计视图。
+
+可作为独立标签页嵌入 `BatchToolsWorkbenchQt`，也可通过 `open_library_catalog_qt`
+独立打开。设计特点：
+- 顶部 4 枚 KPI 统计卡片（支持点击切换大类）；
+- 左侧可排序/搜索/筛选（仅看未引用 / 隐藏内置样本）的主台账表；
+- 右侧主从联动详情区：属性概览 + 引用链列表 + 领域可视化面板
+  （气象分高度完备度矩阵 / 地理 WGS84 范围对比图 / 风机功率与 Ct 交互曲线图）；
+- 编辑与删除严格走安全护栏：默认拒绝主库、强制 `check_references`、内置只读
+  （`AccessLevel==0`）拦截、`apply=False` 生成 `plan.json` + `rollback.sql`。
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import queue
+import threading
+from typing import Any, Callable, Optional
+
+import mup_library_catalog as mlc
+import wt_theme_qt as _qt_theme
+
+try:
+    from PySide6.QtCore import QPointF, QRectF, QTimer, Qt
+    from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+    from PySide6.QtWidgets import (
+        QAbstractItemView,
+        QCheckBox,
+        QComboBox,
+        QDialog,
+        QDialogButtonBox,
+        QDoubleSpinBox,
+        QFileDialog,
+        QFormLayout,
+        QFrame,
+        QHBoxLayout,
+        QHeaderView,
+        QLabel,
+        QLineEdit,
+        QListWidget,
+        QListWidgetItem,
+        QMessageBox,
+        QPlainTextEdit,
+        QPushButton,
+        QSplitter,
+        QStackedWidget,
+        QTableWidget,
+        QTableWidgetItem,
+        QVBoxLayout,
+        QWidget,
+    )
+    QT_AVAILABLE = True
+except Exception:  # noqa: BLE001
+    QT_AVAILABLE = False
+
+
+DOMAIN_WEATHER = "weather"
+DOMAIN_GEODATA = "geodata"
+DOMAIN_TURBINE = "turbine"
+
+
+def _make_item(text: str, user_id: str = "", align: int = Qt.AlignmentFlag.AlignLeft) -> "QTableWidgetItem":
+    item = QTableWidgetItem(str(text))
+    item.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+    item.setTextAlignment(int(align) | Qt.AlignmentFlag.AlignVCenter)
+    if user_id:
+        item.setData(Qt.ItemDataRole.UserRole, str(user_id))
+    return item
+
+
+def _setup_table(table: "QTableWidget", headers: list[str], stretch_col: int = 0) -> None:
+    table.setColumnCount(len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.setAlternatingRowColors(True)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.verticalHeader().setVisible(False)
+    table.setSortingEnabled(True)
+    hh = table.horizontalHeader()
+    hh.setStretchLastSection(False)
+    for i in range(len(headers)):
+        mode = QHeaderView.ResizeMode.Stretch if i == stretch_col else QHeaderView.ResizeMode.ResizeToContents
+        hh.setSectionResizeMode(i, mode)
+
+
+# ── 可视化子控件 1：风机功率 (kW) & 推力系数 (Ct) 交互曲线图 ────────────────
+
+
+if QT_AVAILABLE:
+
+    class TurbineCurveChartWidget(QWidget):
+        """使用 QPainter 绘制风机功率曲线（实线/左轴 kW）与推力系数 Ct 曲线（虚线/右轴）。"""
+
+        def __init__(self, theme: Optional[dict] = None, parent: Optional[QWidget] = None) -> None:
+            super().__init__(parent)
+            self._p = _qt_theme.resolve_palette(theme)
+            self._series: list[dict[str, Any]] = []
+            self._hover_ws: Optional[float] = None
+            self.setMinimumHeight(230)
+            self.setMouseTracking(True)
+
+        def set_series(self, series: list[dict[str, Any]]) -> None:
+            self._series = list(series or [])
+            self._hover_ws = None
+            self.update()
+
+        def series_count(self) -> int:
+            return len(self._series)
+
+        def _bounds(self) -> tuple[float, float, float, float]:
+            all_ws = [pt[0] for s in self._series for pt in (s.get("points") or [])]
+            p_vals = [pt[1] for s in self._series if s.get("mode") == "power" for pt in (s.get("points") or [])]
+            c_vals = [pt[1] for s in self._series if s.get("mode") == "thrust" for pt in (s.get("points") or [])]
+            min_x = 0.0
+            max_x = max(25.0, max(all_ws) * 1.05) if all_ws else 25.0
+            max_p = max(1000.0, max(p_vals) * 1.12) if p_vals else 5000.0
+            max_c = max(1.0, max(c_vals) * 1.15) if c_vals else 1.2
+            return min_x, max_x, max_p, max_c
+
+        def mouseMoveEvent(self, event) -> None:  # noqa: N802
+            if not self._series:
+                return
+            plot = self._plot_rect()
+            x = event.position().x()
+            if plot.left() <= x <= plot.right():
+                min_x, max_x, _, _ = self._bounds()
+                ratio = (x - plot.left()) / max(1.0, plot.width())
+                self._hover_ws = min_x + ratio * (max_x - min_x)
+                self.update()
+
+        def leaveEvent(self, event) -> None:  # noqa: N802
+            if self._hover_ws is not None:
+                self._hover_ws = None
+                self.update()
+
+        def _plot_rect(self) -> QRectF:
+            return QRectF(56, 26, max(40, self.width() - 108), max(40, self.height() - 56))
+
+        @staticmethod
+        def _interp(points: list[tuple[float, float]], ws: float) -> Optional[float]:
+            if not points:
+                return None
+            if ws <= points[0][0]:
+                return points[0][1]
+            if ws >= points[-1][0]:
+                return points[-1][1]
+            for i in range(1, len(points)):
+                x0, y0 = points[i - 1]
+                x1, y1 = points[i]
+                if x0 <= ws <= x1 and x1 > x0:
+                    t = (ws - x0) / (x1 - x0)
+                    return y0 + t * (y1 - y0)
+            return None
+
+        def paintEvent(self, event) -> None:  # noqa: N802
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            bg = QColor(self._p.get("card", "#ffffff"))
+            border = QColor(self._p.get("border", "#e2e8f0"))
+            text_c = QColor(self._p.get("text", "#0f172a"))
+            muted_c = QColor(self._p.get("muted", "#64748b"))
+
+            painter.fillRect(self.rect(), bg)
+            painter.setPen(QPen(border, 1))
+            painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 6, 6)
+
+            plot = self._plot_rect()
+            if not self._series:
+                painter.setPen(muted_c)
+                painter.setFont(QFont("Microsoft YaHei UI", 9))
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "暂无可解码的功率 / Ct 曲线")
+                return
+
+            min_x, max_x, max_p, max_c = self._bounds()
+
+            # 网格线与刻度
+            grid_pen = QPen(QColor("#e2e8f0"), 1, Qt.PenStyle.DotLine)
+            painter.setFont(QFont("Microsoft YaHei UI", 8))
+            for i in range(5):
+                frac = i / 4.0
+                gy = plot.bottom() - frac * plot.height()
+                painter.setPen(grid_pen)
+                painter.drawLine(QPointF(plot.left(), gy), QPointF(plot.right(), gy))
+                painter.setPen(muted_c)
+                painter.drawText(
+                    QRectF(4, gy - 8, 48, 16),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    f"{frac * max_p:.0f}",
+                )
+                painter.drawText(
+                    QRectF(plot.right() + 4, gy - 8, 44, 16),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    f"{frac * max_c:.2f}",
+                )
+
+            for i in range(6):
+                frac = i / 5.0
+                gx = plot.left() + frac * plot.width()
+                painter.setPen(grid_pen)
+                painter.drawLine(QPointF(gx, plot.top()), QPointF(gx, plot.bottom()))
+                painter.setPen(muted_c)
+                ws_val = min_x + frac * (max_x - min_x)
+                painter.drawText(
+                    QRectF(gx - 22, plot.bottom() + 4, 44, 16),
+                    Qt.AlignmentFlag.AlignCenter,
+                    f"{ws_val:.0f}",
+                )
+
+            # 坐标轴标签
+            painter.setPen(text_c)
+            painter.drawText(QRectF(8, 4, 140, 18), Qt.AlignmentFlag.AlignLeft, "功率 P (kW)")
+            painter.drawText(QRectF(self.width() - 120, 4, 110, 18), Qt.AlignmentFlag.AlignRight, "推力系数 Ct")
+            painter.drawText(
+                QRectF(plot.left(), plot.bottom() + 14, plot.width(), 16),
+                Qt.AlignmentFlag.AlignCenter,
+                "风速 V (m/s)",
+            )
+
+            power_series = [s for s in self._series if s.get("mode") == "power"]
+            thrust_series = [s for s in self._series if s.get("mode") == "thrust"]
+
+            def _to_xy(ws: float, val: float, max_y: float) -> QPointF:
+                px = plot.left() + ((ws - min_x) / max(1e-6, max_x - min_x)) * plot.width()
+                py = plot.bottom() - (max(0.0, val) / max(1e-6, max_y)) * plot.height()
+                return QPointF(px, py)
+
+            # 先画主功率曲线浅面积底色
+            for idx, s in enumerate(power_series):
+                pts = s.get("points") or []
+                if len(pts) < 2:
+                    continue
+                path = QPainterPath()
+                first = _to_xy(pts[0][0], pts[0][1], max_p)
+                path.moveTo(first)
+                for ws, val in pts[1:]:
+                    path.lineTo(_to_xy(ws, val, max_p))
+                if idx == 0:
+                    fill_path = QPainterPath(path)
+                    fill_path.lineTo(QPointF(_to_xy(pts[-1][0], 0.0, max_p).x(), plot.bottom()))
+                    fill_path.lineTo(QPointF(first.x(), plot.bottom()))
+                    fill_path.closeSubpath()
+                    painter.fillPath(fill_path, QColor(37, 99, 235, 24))
+                color = QColor("#2563eb") if idx == 0 else QColor("#60a5fa")
+                painter.setPen(QPen(color, 2.2 if idx == 0 else 1.5))
+                painter.drawPath(path)
+
+            # 再画推力 Ct 虚线
+            for idx, s in enumerate(thrust_series):
+                pts = s.get("points") or []
+                if len(pts) < 2:
+                    continue
+                path = QPainterPath()
+                path.moveTo(_to_xy(pts[0][0], pts[0][1], max_c))
+                for ws, val in pts[1:]:
+                    path.lineTo(_to_xy(ws, val, max_c))
+                color = QColor("#0d9488") if idx == 0 else QColor("#5eead4")
+                pen = QPen(color, 2.0 if idx == 0 else 1.3, Qt.PenStyle.DashLine)
+                painter.setPen(pen)
+                painter.drawPath(path)
+
+            # 鼠标悬停十字线与数值提示
+            if self._hover_ws is not None:
+                hx = plot.left() + ((self._hover_ws - min_x) / max(1e-6, max_x - min_x)) * plot.width()
+                painter.setPen(QPen(QColor("#94a3b8"), 1, Qt.PenStyle.DashLine))
+                painter.drawLine(QPointF(hx, plot.top()), QPointF(hx, plot.bottom()))
+                parts = [f"V={self._hover_ws:.1f}m/s"]
+                if power_series:
+                    pv = self._interp(power_series[0].get("points") or [], self._hover_ws)
+                    if pv is not None:
+                        parts.append(f"P={pv:.0f}kW")
+                if thrust_series:
+                    cv = self._interp(thrust_series[0].get("points") or [], self._hover_ws)
+                    if cv is not None:
+                        parts.append(f"Ct={cv:.3f}")
+                tip = "  ".join(parts)
+                painter.setFont(QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold))
+                painter.fillRect(QRectF(plot.left() + 6, plot.top() + 4, 215, 20), QColor(15, 23, 42, 210))
+                painter.setPen(QColor("#ffffff"))
+                painter.drawText(QRectF(plot.left() + 12, plot.top() + 4, 205, 20), Qt.AlignmentFlag.AlignVCenter, tip)
+
+    # ── 可视化子控件 2：地理数据 WGS84 Footprint 与项目范围示意对比 ────────────
+
+    class GeoFootprintPreviewWidget(QWidget):
+        """轻量 WGS84 包络框对比图：无需瓦片联网即可核查资料是否覆盖当前工程圆域。"""
+
+        def __init__(self, theme: Optional[dict] = None, parent: Optional[QWidget] = None) -> None:
+            super().__init__(parent)
+            self._p = _qt_theme.resolve_palette(theme)
+            self._geo_bounds: Optional[tuple[float, float, float, float]] = None
+            self._geo_title: str = ""
+            self._project_bounds: Optional[tuple[float, float, float, float]] = None
+            self._status_text: str = "选择一条地理信息查看范围对比"
+            self.setMinimumHeight(190)
+
+        def set_data(
+            self,
+            geo_entry: Optional[mlc.GeoCatalogEntry],
+            project_params: Optional[dict[str, Any]] = None,
+        ) -> None:
+            if geo_entry is None:
+                self._geo_bounds = None
+                self._geo_title = ""
+                self._status_text = "未选择地理信息条目"
+            else:
+                self._geo_bounds = geo_entry.bounds_wgs84
+                self._geo_title = geo_entry.title
+                self._project_bounds = self._calc_project_bounds(project_params or {})
+                if self._geo_bounds is None:
+                    self._status_text = "该条目未记录 WGS84 Footprint 范围"
+                elif self._project_bounds is not None:
+                    gx0, gy0, gx1, gy1 = self._geo_bounds
+                    px0, py0, px1, py1 = self._project_bounds
+                    if gx0 <= px0 and gy0 <= py0 and gx1 >= px1 and gy1 >= py1:
+                        self._status_text = "✓ 完全覆盖当前工程模拟域"
+                    elif gx1 < px0 or px1 < gx0 or gy1 < py0 or py1 < gy0:
+                        self._status_text = "✕ 与当前工程模拟域完全不相交"
+                    else:
+                        self._status_text = "⚠ 与当前工程仅部分重叠"
+                else:
+                    gx0, gy0, gx1, gy1 = self._geo_bounds
+                    self._status_text = f"经度 {gx0:.4f}~{gx1:.4f} · 纬度 {gy0:.4f}~{gy1:.4f}"
+            self.update()
+
+        @staticmethod
+        def _calc_project_bounds(params: dict[str, Any]) -> Optional[tuple[float, float, float, float]]:
+            try:
+                lon = float(params.get("center_lon"))
+                lat = float(params.get("center_lat"))
+                rad_km = float(params.get("radius_km") or 20.0)
+            except (TypeError, ValueError):
+                return None
+            if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0) or rad_km <= 0:
+                return None
+            dlat = rad_km / 111.32
+            cos_lat = max(0.15, abs(math.cos(math.radians(lat))))
+            dlon = rad_km / (111.32 * cos_lat)
+            return (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
+
+        def paintEvent(self, event) -> None:  # noqa: N802
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            bg = QColor(self._p.get("card", "#ffffff"))
+            border = QColor(self._p.get("border", "#e2e8f0"))
+            muted = QColor(self._p.get("muted", "#64748b"))
+            text_c = QColor(self._p.get("text", "#0f172a"))
+
+            painter.fillRect(self.rect(), bg)
+            painter.setPen(QPen(border, 1))
+            painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 6, 6)
+
+            painter.setPen(text_c)
+            painter.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.Bold))
+            painter.drawText(QRectF(12, 8, self.width() - 24, 20), Qt.AlignmentFlag.AlignLeft, self._status_text)
+
+            if self._geo_bounds is None and self._project_bounds is None:
+                painter.setPen(muted)
+                painter.setFont(QFont("Microsoft YaHei UI", 9))
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "无可用坐标包络数据")
+                return
+
+            boxes = [b for b in (self._geo_bounds, self._project_bounds) if b is not None]
+            min_x = min(b[0] for b in boxes)
+            min_y = min(b[1] for b in boxes)
+            max_x = max(b[2] for b in boxes)
+            max_y = max(b[3] for b in boxes)
+            span_x = max(0.01, max_x - min_x)
+            span_y = max(0.01, max_y - min_y)
+            pad_x, pad_y = span_x * 0.15, span_y * 0.15
+            min_x -= pad_x
+            max_x += pad_x
+            min_y -= pad_y
+            max_y += pad_y
+
+            plot = QRectF(18, 34, max(40, self.width() - 36), max(40, self.height() - 48))
+
+            def _map_rect(b: tuple[float, float, float, float]) -> QRectF:
+                x0 = plot.left() + (b[0] - min_x) / (max_x - min_x) * plot.width()
+                x1 = plot.left() + (b[2] - min_x) / (max_x - min_x) * plot.width()
+                y0 = plot.bottom() - (b[3] - min_y) / (max_y - min_y) * plot.height()
+                y1 = plot.bottom() - (b[1] - min_y) / (max_y - min_y) * plot.height()
+                return QRectF(x0, y0, max(6.0, x1 - x0), max(6.0, y1 - y0))
+
+            if self._geo_bounds is not None:
+                gr = _map_rect(self._geo_bounds)
+                painter.fillRect(gr, QColor(37, 99, 235, 36))
+                painter.setPen(QPen(QColor("#2563eb"), 2))
+                painter.drawRect(gr)
+                painter.setFont(QFont("Microsoft YaHei UI", 8))
+                painter.drawText(gr.adjusted(4, 2, -4, -2), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft, "资料覆盖")
+
+            if self._project_bounds is not None:
+                pr = _map_rect(self._project_bounds)
+                painter.setPen(QPen(QColor("#d97706"), 2, Qt.PenStyle.DashLine))
+                painter.drawEllipse(pr)
+                painter.setFont(QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold))
+                painter.drawText(pr, Qt.AlignmentFlag.AlignCenter, "工程域")
+
+    # ── 元信息编辑弹窗 ─────────────────────────────────────────────────────────
+
+    class CatalogMetadataDialogQt(QDialog):
+        """安全元信息编辑对话框（随大类展示合法可编辑字段）。"""
+
+        def __init__(
+            self,
+            kind: str,
+            entry: Any,
+            *,
+            apply_mode: bool,
+            theme: Optional[dict] = None,
+            parent: Optional[QWidget] = None,
+        ) -> None:
+            super().__init__(parent)
+            self.kind = kind
+            self.setWindowTitle("✏ 编辑资料元信息")
+            self.resize(480, 320)
+            self.setStyleSheet(_qt_theme.build_light_dialog_stylesheet(theme))
+
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(16, 14, 16, 14)
+            lay.setSpacing(10)
+
+            mode_lbl = QLabel(
+                "当前模式：真正写库 (Apply；自动生成 rollback.sql)"
+                if apply_mode
+                else "当前模式：试运行 (Dry-Run；仅生成 plan.json 与 apply/rollback SQL)",
+                self,
+            )
+            mode_lbl.setProperty("role", "muted")
+            lay.addWidget(mode_lbl)
+
+            form = QFormLayout()
+            form.setSpacing(8)
+            self._widgets: dict[str, QWidget] = {}
+
+            if kind == DOMAIN_WEATHER:
+                w_name = QLineEdit(entry.name, self)
+                self._widgets["name"] = w_name
+                form.addRow("气象名称 *：", w_name)
+
+                w_elev = QLineEdit("" if entry.ground_elevation is None else str(entry.ground_elevation), self)
+                w_elev.setPlaceholderText("海拔高度 (m)，留空保持 NULL")
+                self._widgets["ground_elevation"] = w_elev
+                form.addRow("海拔 (m)：", w_elev)
+
+                w_desc = QPlainTextEdit(entry.description or "", self)
+                w_desc.setFixedHeight(90)
+                self._widgets["description"] = w_desc
+                form.addRow("备注说明：", w_desc)
+            elif kind == DOMAIN_GEODATA:
+                w_title = QLineEdit(entry.title, self)
+                self._widgets["title"] = w_title
+                form.addRow("资料标题 *：", w_title)
+
+                w_desc = QPlainTextEdit(entry.description or "", self)
+                w_desc.setFixedHeight(100)
+                self._widgets["description"] = w_desc
+                form.addRow("备注说明：", w_desc)
+            else:
+                w_name = QLineEdit(entry.name, self)
+                self._widgets["name"] = w_name
+                form.addRow("机型名称 *：", w_name)
+
+                w_model = QLineEdit(entry.turbine_model or "", self)
+                self._widgets["turbine_model"] = w_model
+                form.addRow("机型型号：", w_model)
+
+                w_country = QLineEdit(entry.country or "", self)
+                self._widgets["country"] = w_country
+                form.addRow("国家/地区：", w_country)
+
+                w_desc = QPlainTextEdit(entry.description or "", self)
+                w_desc.setFixedHeight(80)
+                self._widgets["description"] = w_desc
+                form.addRow("备注说明：", w_desc)
+
+            lay.addLayout(form)
+            btns = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+                self,
+            )
+            btns.button(QDialogButtonBox.StandardButton.Ok).setText("保存修改")
+            btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+            btns.accepted.connect(self.accept)
+            btns.rejected.connect(self.reject)
+            lay.addWidget(btns)
+
+        def collect_updates(self) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for key, w in self._widgets.items():
+                if isinstance(w, QLineEdit):
+                    out[key] = w.text().strip()
+                elif isinstance(w, QPlainTextEdit):
+                    out[key] = w.toPlainText().strip()
+            return out
+
+    # ── 主控台面板（可嵌入 BatchToolsWorkbenchQt Tab 5） ──────────────────────
+
+    class LibraryCatalogWidget(QWidget):
+        """三大资料库统计、检视、引用追踪与安全维护商业级工作区。"""
+
+        def __init__(
+            self,
+            parent: Optional[QWidget] = None,
+            *,
+            db_getter: Optional[Callable[[], str]] = None,
+            allow_prod_getter: Optional[Callable[[], bool]] = None,
+            apply_getter: Optional[Callable[[], bool]] = None,
+            out_dir_getter: Optional[Callable[[], str]] = None,
+            prod_checker: Optional[Callable[[str], bool]] = None,
+            prod_confirmer: Optional[Callable[[str], bool]] = None,
+            project_params: Optional[dict[str, Any]] = None,
+            theme: Optional[dict] = None,
+            catalog_backend: Any = mlc,
+        ) -> None:
+            super().__init__(parent)
+            self.theme = dict(theme or {})
+            self._p = _qt_theme.resolve_palette(self.theme)
+            self._backend = catalog_backend
+            self._db_getter = db_getter or (lambda: "MUPLocalDb")
+            self._allow_prod_getter = allow_prod_getter or (lambda: False)
+            self._apply_getter = apply_getter or (lambda: False)
+            self._out_dir_getter = out_dir_getter or (lambda: os.path.abspath("batch_tools_out"))
+            self._prod_checker = prod_checker or mlc.mw.is_prod_db
+            self._prod_confirmer = prod_confirmer
+            self._project_params = dict(project_params or {})
+
+            self._active_domain = DOMAIN_WEATHER
+            self._weather: list[mlc.WeatherCatalogEntry] = []
+            self._geodata: list[mlc.GeoCatalogEntry] = []
+            self._turbines: list[mlc.TurbineCatalogEntry] = []
+            self._stats: Optional[mlc.CatalogStatistics] = None
+            self._curve_cache: dict[str, list[dict[str, Any]]] = {}
+            self._weather_detail_cache: dict[str, dict[str, Any]] = {}
+            self._loading = False
+            self._q: queue.Queue = queue.Queue()
+            self._timer = QTimer(self)
+            self._timer.timeout.connect(self._drain_queue)
+
+            self._build_ui()
+
+        def _build_ui(self) -> None:
+            root = QVBoxLayout(self)
+            root.setContentsMargins(10, 10, 10, 10)
+            root.setSpacing(10)
+
+            # 1) 顶部 4 枚商业级 KPI 统计卡片
+            kpi_row = QHBoxLayout()
+            kpi_row.setSpacing(10)
+            self._kpi_weather = self._make_kpi_card("🌤️ 气象数据", "0 站", "未加载", "#2563eb", DOMAIN_WEATHER)
+            self._kpi_geo = self._make_kpi_card("🗺️ 地理信息", "0 条", "未加载", "#0d9488", DOMAIN_GEODATA)
+            self._kpi_turbine = self._make_kpi_card("🌬️ 风机机型", "0 型", "未加载", "#7c3aed", DOMAIN_TURBINE)
+            self._kpi_health = self._make_kpi_card("💾 库容量与健康度", "—", "未加载", "#d97706", "")
+            for c in (self._kpi_weather["frame"], self._kpi_geo["frame"], self._kpi_turbine["frame"], self._kpi_health["frame"]):
+                kpi_row.addWidget(c, 1)
+            root.addLayout(kpi_row)
+
+            # 2) 分段大类切换 + 筛选 + 操作工具栏
+            bar = QHBoxLayout()
+            bar.setSpacing(6)
+            self._seg_btns: dict[str, QPushButton] = {}
+            for dom, lbl in (
+                (DOMAIN_WEATHER, "🌤️ 气象库"),
+                (DOMAIN_GEODATA, "🗺️ 地理信息库"),
+                (DOMAIN_TURBINE, "🌬️ 风机机型库"),
+            ):
+                b = QPushButton(lbl, self)
+                b.setCheckable(True)
+                b.clicked.connect(lambda _=False, d=dom: self.set_domain(d))
+                self._seg_btns[dom] = b
+                bar.addWidget(b)
+            self._seg_btns[DOMAIN_WEATHER].setChecked(True)
+
+            self._search_edit = QLineEdit(self)
+            self._search_edit.setPlaceholderText("🔍 按名称、型号、归属、路径过滤…")
+            self._search_edit.textChanged.connect(self._rebuild_table)
+            bar.addWidget(self._search_edit, 1)
+
+            self._only_unref_cb = QCheckBox("仅看未引用", self)
+            self._only_unref_cb.stateChanged.connect(self._rebuild_table)
+            bar.addWidget(self._only_unref_cb)
+
+            self._hide_builtin_cb = QCheckBox("隐藏内置", self)
+            self._hide_builtin_cb.stateChanged.connect(self._rebuild_table)
+            bar.addWidget(self._hide_builtin_cb)
+
+            self._btn_refresh = QPushButton("🔄 刷新库目录", self)
+            self._btn_refresh.setProperty("role", "primary")
+            self._btn_refresh.clicked.connect(self.refresh_catalog)
+            bar.addWidget(self._btn_refresh)
+
+            self._btn_check_ref = QPushButton("🔍 查引用", self)
+            self._btn_check_ref.clicked.connect(self._on_check_ref_clicked)
+            bar.addWidget(self._btn_check_ref)
+
+            self._btn_edit = QPushButton("✏ 编辑", self)
+            self._btn_edit.clicked.connect(self._on_edit_clicked)
+            bar.addWidget(self._btn_edit)
+
+            self._btn_delete = QPushButton("🗑 安全删除", self)
+            self._btn_delete.setStyleSheet("color: #dc2626; font-weight: 600;")
+            self._btn_delete.clicked.connect(self._on_delete_clicked)
+            bar.addWidget(self._btn_delete)
+
+            self._btn_export = QPushButton("📊 导出CSV", self)
+            self._btn_export.clicked.connect(self._on_export_csv)
+            bar.addWidget(self._btn_export)
+            root.addLayout(bar)
+
+            # 3) 左右主从 Split 面板（60% 台账表 / 40% 详情+图表）
+            splitter = QSplitter(Qt.Orientation.Horizontal, self)
+
+            self._table = QTableWidget(splitter)
+            self._table.itemSelectionChanged.connect(self._on_selection_changed)
+            splitter.addWidget(self._table)
+
+            detail_card = QFrame(splitter)
+            detail_card.setProperty("role", "card")
+            dlay = QVBoxLayout(detail_card)
+            dlay.setContentsMargins(12, 10, 12, 10)
+            dlay.setSpacing(8)
+
+            head_row = QHBoxLayout()
+            self._detail_title = QLabel("请点击「刷新库目录」加载数据", detail_card)
+            self._detail_title.setFont(QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold))
+            head_row.addWidget(self._detail_title, 1)
+            self._detail_badge = QLabel("", detail_card)
+            self._detail_badge.setProperty("role", "muted")
+            head_row.addWidget(self._detail_badge)
+            dlay.addLayout(head_row)
+
+            self._detail_meta = QLabel("选中左侧任意一条资料，查看属性、引用关系与曲线/覆盖预览。", detail_card)
+            self._detail_meta.setWordWrap(True)
+            self._detail_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            dlay.addWidget(self._detail_meta)
+
+            ref_lbl = QLabel("📌 库内引用追踪（Hard 引用存在时禁止删除）：", detail_card)
+            ref_lbl.setProperty("role", "fieldLabel")
+            dlay.addWidget(ref_lbl)
+            self._ref_list = QListWidget(detail_card)
+            self._ref_list.setMaximumHeight(92)
+            dlay.addWidget(self._ref_list)
+
+            self._viz_stack = QStackedWidget(detail_card)
+
+            # Page 0: 气象逐高度完备度矩阵
+            w_page = QWidget(self._viz_stack)
+            w_lay = QVBoxLayout(w_page)
+            w_lay.setContentsMargins(0, 0, 0, 0)
+            w_lay.setSpacing(4)
+            w_lbl = QLabel("📏 高度层数据完备性矩阵：", w_page)
+            w_lbl.setProperty("role", "fieldLabel")
+            w_lay.addWidget(w_lbl)
+            self._weather_height_table = QTableWidget(w_page)
+            _setup_table(self._weather_height_table, ["高度(m)", "稳定度", "频谱", "TI", "TISD", "时序", "修正"], 0)
+            w_lay.addWidget(self._weather_height_table, 1)
+            self._viz_stack.addWidget(w_page)
+
+            # Page 1: 地理信息 Footprint 对比示意
+            g_page = QWidget(self._viz_stack)
+            g_lay = QVBoxLayout(g_page)
+            g_lay.setContentsMargins(0, 0, 0, 0)
+            g_lay.setSpacing(4)
+            self._geo_preview = GeoFootprintPreviewWidget(self.theme, g_page)
+            g_lay.addWidget(self._geo_preview, 1)
+            self._viz_stack.addWidget(g_page)
+
+            # Page 2: 风机功率 & Ct 曲线图 + 版本筛选
+            t_page = QWidget(self._viz_stack)
+            t_lay = QVBoxLayout(t_page)
+            t_lay.setContentsMargins(0, 0, 0, 0)
+            t_lay.setSpacing(4)
+            ver_row = QHBoxLayout()
+            ver_row.addWidget(QLabel("曲线版本：", t_page))
+            self._turbine_ver_combo = QComboBox(t_page)
+            self._turbine_ver_combo.currentTextChanged.connect(self._on_turbine_version_changed)
+            ver_row.addWidget(self._turbine_ver_combo, 1)
+            t_lay.addLayout(ver_row)
+            self._curve_chart = TurbineCurveChartWidget(self.theme, t_page)
+            t_lay.addWidget(self._curve_chart, 1)
+            self._viz_stack.addWidget(t_page)
+
+            dlay.addWidget(self._viz_stack, 1)
+            splitter.addWidget(detail_card)
+            splitter.setStretchFactor(0, 3)
+            splitter.setStretchFactor(1, 2)
+            root.addWidget(splitter, 1)
+
+            self._status_lbl = QLabel("就绪：等待读取数据库。", self)
+            self._status_lbl.setProperty("role", "muted")
+            root.addWidget(self._status_lbl)
+
+            self._sync_seg_styles()
+
+        def _make_kpi_card(self, title: str, value: str, sub: str, accent: str, domain: str) -> dict[str, Any]:
+            card = QFrame(self)
+            card.setProperty("role", "card")
+            card.setStyleSheet(
+                f"QFrame[role='card'] {{ border-left: 4px solid {accent}; }}"
+            )
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 8, 12, 8)
+            lay.setSpacing(2)
+            t_lbl = QLabel(title, card)
+            t_lbl.setProperty("role", "muted")
+            v_lbl = QLabel(value, card)
+            v_lbl.setFont(QFont("Microsoft YaHei UI", 13, QFont.Weight.Bold))
+            s_lbl = QLabel(sub, card)
+            s_lbl.setProperty("role", "muted")
+            lay.addWidget(t_lbl)
+            lay.addWidget(v_lbl)
+            lay.addWidget(s_lbl)
+            if domain:
+                card.setCursor(Qt.CursorShape.PointingHandCursor)
+                card.mousePressEvent = lambda _ev, d=domain: self.set_domain(d)
+            return {"frame": card, "value": v_lbl, "sub": s_lbl}
+
+        def _sync_seg_styles(self) -> None:
+            for dom, btn in self._seg_btns.items():
+                checked = dom == self._active_domain
+                btn.blockSignals(True)
+                btn.setChecked(checked)
+                btn.blockSignals(False)
+                btn.setProperty("role", "primary" if checked else "")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+        def set_domain(self, domain: str) -> None:
+            if domain not in (DOMAIN_WEATHER, DOMAIN_GEODATA, DOMAIN_TURBINE):
+                return
+            self._active_domain = domain
+            self._sync_seg_styles()
+            stack_idx = {DOMAIN_WEATHER: 0, DOMAIN_GEODATA: 1, DOMAIN_TURBINE: 2}[domain]
+            self._viz_stack.setCurrentIndex(stack_idx)
+            self._rebuild_table()
+
+        def apply_loaded_snapshot(
+            self,
+            *,
+            weather: list[mlc.WeatherCatalogEntry],
+            geodata: list[mlc.GeoCatalogEntry],
+            turbines: list[mlc.TurbineCatalogEntry],
+            stats: mlc.CatalogStatistics,
+        ) -> None:
+            """直接注入已查询的目录与统计快照（供异步加载完成回调或无头测试调用）。"""
+            self._weather = list(weather or [])
+            self._geodata = list(geodata or [])
+            self._turbines = list(turbines or [])
+            self._stats = stats
+            self._curve_cache.clear()
+            self._weather_detail_cache.clear()
+
+            self._kpi_weather["value"].setText(f"{stats.weather_count} 站")
+            self._kpi_weather["sub"].setText(
+                f"完整 {stats.weather_complete_count} · 未引用 {stats.weather_unreferenced_count}"
+            )
+            self._kpi_geo["value"].setText(f"{stats.terrain_count + stats.roughness_count} 条")
+            self._kpi_geo["sub"].setText(
+                f"地形 {stats.terrain_count} · 粗糙度 {stats.roughness_count} · Footprint {stats.geo_with_footprint_count}"
+            )
+            self._kpi_turbine["value"].setText(f"{stats.turbine_count} 型")
+            self._kpi_turbine["sub"].setText(
+                f"可用版本 {stats.turbine_with_curves_count}/{stats.turbine_version_count} · 未引用 {stats.turbine_unreferenced_count}"
+            )
+            mb = stats.geo_total_bytes / (1024.0 * 1024.0)
+            orph = "未知" if stats.orphan_file_count is None else str(stats.orphan_file_count)
+            unref_total = stats.weather_unreferenced_count + stats.geo_unreferenced_count + stats.turbine_unreferenced_count
+            self._kpi_health["value"].setText(f"{mb:.1f} MB")
+            self._kpi_health["sub"].setText(f"可清理未引用 {unref_total} · 孤立Files {orph}")
+
+            self._status_lbl.setText(
+                f"已加载库 {stats.db}：气象 {stats.weather_count} · 地理 {len(self._geodata)} · 机型 {stats.turbine_count}"
+            )
+            self._rebuild_table()
+
+        def refresh_catalog(self) -> None:
+            db = str(self._db_getter() or "").strip()
+            if not db:
+                self._status_lbl.setText("请先在顶部输入或选择目标库。")
+                return
+            if self._loading:
+                return
+            self._loading = True
+            self._btn_refresh.setEnabled(False)
+            self._status_lbl.setText(f"正在读取 {db} 三大资料库目录与引用统计…")
+
+            def _worker() -> None:
+                try:
+                    w = self._backend.list_weather_catalog(db)
+                    g = self._backend.list_geodata_catalog(db)
+                    t = self._backend.list_turbine_catalog(db)
+                    s = self._backend.compute_catalog_statistics(db, weather=w, geodata=g, turbines=t)
+                    self._q.put(("loaded", (w, g, t, s)))
+                except Exception as exc:  # noqa: BLE001
+                    self._q.put(("error", str(exc)))
+
+            threading.Thread(target=_worker, daemon=True).start()
+            if not self._timer.isActive():
+                self._timer.start(50)
+
+        def _drain_queue(self) -> None:
+            while True:
+                try:
+                    kind, payload = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "loaded":
+                    self._loading = False
+                    self._btn_refresh.setEnabled(True)
+                    w, g, t, s = payload
+                    self.apply_loaded_snapshot(weather=w, geodata=g, turbines=t, stats=s)
+                elif kind == "error":
+                    self._loading = False
+                    self._btn_refresh.setEnabled(True)
+                    self._status_lbl.setText(f"读取失败: {payload}")
+            if not self._loading and self._timer.isActive():
+                self._timer.stop()
+
+        def _filtered_rows(self) -> list[Any]:
+            needle = self._search_edit.text().strip().casefold()
+            only_unref = self._only_unref_cb.isChecked()
+            hide_builtin = self._hide_builtin_cb.isChecked()
+
+            if self._active_domain == DOMAIN_WEATHER:
+                source = self._weather
+                def _match(x: mlc.WeatherCatalogEntry) -> bool:
+                    if only_unref and x.ref_count > 0:
+                        return False
+                    if hide_builtin and x.is_builtin:
+                        return False
+                    if needle:
+                        hay = f"{x.name} {x.id} {x.owner_login} {x.description}".casefold()
+                        return needle in hay
+                    return True
+                return [x for x in source if _match(x)]
+
+            if self._active_domain == DOMAIN_GEODATA:
+                source_g = self._geodata
+                def _match_g(x: mlc.GeoCatalogEntry) -> bool:
+                    if only_unref and x.ref_count > 0:
+                        return False
+                    if hide_builtin and x.is_builtin:
+                        return False
+                    if needle:
+                        hay = f"{x.title} {x.id} {x.nature_label} {x.file_path} {x.idogc} {x.owner_login}".casefold()
+                        return needle in hay
+                    return True
+                return [x for x in source_g if _match_g(x)]
+
+            source_t = self._turbines
+            def _match_t(x: mlc.TurbineCatalogEntry) -> bool:
+                if only_unref and x.ref_count > 0:
+                    return False
+                if hide_builtin and x.is_builtin:
+                    return False
+                if needle:
+                    hay = f"{x.name} {x.id} {x.turbine_model} {x.country} {x.owner_login}".casefold()
+                    return needle in hay
+                return True
+            return [x for x in source_t if _match_t(x)]
+
+        def _rebuild_table(self) -> None:
+            self._table.setSortingEnabled(False)
+            self._table.clearSelection()
+            rows = self._filtered_rows()
+
+            if self._active_domain == DOMAIN_WEATHER:
+                _setup_table(self._table, ["名称", "高度(m)", "完整度", "观测区间", "引用(硬/软)", "归属", "级别"], 0)
+                self._table.setRowCount(len(rows))
+                for i, w in enumerate(rows):
+                    h_txt = ",".join(f"{h:g}" for h in w.heights) or "—"
+                    comp = "✓ 完整" if w.is_complete else "⚠ 缺项"
+                    span = f"{w.start_date[:10]}~{w.end_date[:10]}" if w.start_date else "—"
+                    lvl = "内置" if w.is_builtin else "自定义"
+                    self._table.setItem(i, 0, _make_item(w.name, w.id))
+                    self._table.setItem(i, 1, _make_item(h_txt))
+                    self._table.setItem(i, 2, _make_item(comp))
+                    self._table.setItem(i, 3, _make_item(span))
+                    self._table.setItem(i, 4, _make_item(f"{w.ref_count} / {w.soft_ref_count}", align=Qt.AlignmentFlag.AlignCenter))
+                    self._table.setItem(i, 5, _make_item(w.owner_login or "—"))
+                    self._table.setItem(i, 6, _make_item(lvl, align=Qt.AlignmentFlag.AlignCenter))
+            elif self._active_domain == DOMAIN_GEODATA:
+                _setup_table(self._table, ["标题", "类别", "来源", "EPSG", "体积(KB)", "覆盖", "引用", "归属"], 0)
+                self._table.setRowCount(len(rows))
+                for i, g in enumerate(rows):
+                    kb = f"{g.size / 1024.0:.1f}" if g.size else "0"
+                    cov = "有范围" if g.bounds_wgs84 else "无"
+                    self._table.setItem(i, 0, _make_item(g.title, g.id))
+                    self._table.setItem(i, 1, _make_item(g.nature_label))
+                    self._table.setItem(i, 2, _make_item(g.kind.upper()))
+                    self._table.setItem(i, 3, _make_item(str(g.epsg or "—")))
+                    self._table.setItem(i, 4, _make_item(kb, align=Qt.AlignmentFlag.AlignRight))
+                    self._table.setItem(i, 5, _make_item(cov))
+                    self._table.setItem(i, 6, _make_item(str(g.ref_count), align=Qt.AlignmentFlag.AlignCenter))
+                    self._table.setItem(i, 7, _make_item(g.owner_login or "—"))
+            else:
+                _setup_table(self._table, ["机型名称", "型号", "直径 / 额定", "轮毂(m)", "可用版本", "引用", "归属"], 0)
+                self._table.setRowCount(len(rows))
+                for i, t in enumerate(rows):
+                    d_txt = f"D{t.rotor_diameter:g}m" if t.rotor_diameter else "—"
+                    p_txt = f"{t.rated_power_mw:g}MW" if t.rated_power_mw else "—"
+                    hubs = ",".join(f"{h:g}" for h in t.hub_heights) or "—"
+                    self._table.setItem(i, 0, _make_item(t.name, t.id))
+                    self._table.setItem(i, 1, _make_item(t.turbine_model or "—"))
+                    self._table.setItem(i, 2, _make_item(f"{d_txt} / {p_txt}"))
+                    self._table.setItem(i, 3, _make_item(hubs))
+                    self._table.setItem(i, 4, _make_item(f"{t.usable_version_count}/{len(t.versions)}", align=Qt.AlignmentFlag.AlignCenter))
+                    self._table.setItem(i, 5, _make_item(str(t.ref_count), align=Qt.AlignmentFlag.AlignCenter))
+                    self._table.setItem(i, 6, _make_item(t.owner_login or "—"))
+
+            self._table.setSortingEnabled(True)
+            if rows:
+                self._table.selectRow(0)
+            else:
+                self._clear_detail()
+
+        def _selected_entry(self) -> Optional[Any]:
+            sel = self._table.selectedItems()
+            if not sel:
+                return None
+            row = sel[0].row()
+            item = self._table.item(row, 0)
+            if item is None:
+                return None
+            eid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+            if self._active_domain == DOMAIN_WEATHER:
+                return next((x for x in self._weather if x.id == eid), None)
+            if self._active_domain == DOMAIN_GEODATA:
+                return next((x for x in self._geodata if x.id == eid), None)
+            return next((x for x in self._turbines if x.id == eid), None)
+
+        def _clear_detail(self) -> None:
+            self._detail_title.setText("未选择条目")
+            self._detail_badge.setText("")
+            self._detail_meta.setText("左侧暂无匹配条目。")
+            self._ref_list.clear()
+            self._weather_height_table.setRowCount(0)
+            self._geo_preview.set_data(None, self._project_params)
+            self._curve_chart.set_series([])
+
+        def _populate_refs(self, refs: list[mlc.ReferenceItem]) -> None:
+            self._ref_list.clear()
+            if not refs:
+                li = QListWidgetItem("✓ 库内无任何引用（自定义条目可安全删除）")
+                li.setForeground(QColor("#15803d"))
+                self._ref_list.addItem(li)
+                return
+            for r in refs:
+                tag = "🔒 [硬引用]" if r.hard else "ℹ [软匹配]"
+                site = f" (站点:{r.site_name})" if r.site_name else ""
+                li = QListWidgetItem(f"{tag} {r.table}: {r.label}{site} — {r.note}")
+                li.setForeground(QColor("#b91c1c" if r.hard else "#b45309"))
+                self._ref_list.addItem(li)
+
+        def _on_selection_changed(self) -> None:
+            entry = self._selected_entry()
+            if entry is None:
+                return
+            db = str(self._db_getter() or "").strip()
+            self._ref_list.clear()
+            if self._active_domain == DOMAIN_WEATHER:
+                self._viz_stack.setCurrentIndex(0)
+                self._detail_title.setText(f"🌤️ {entry.name}")
+                self._detail_badge.setText("内置样本" if entry.is_builtin else f"引用 {entry.ref_count}")
+                self._detail_meta.setText(
+                    f"<b>ID:</b> {entry.id}<br>"
+                    f"<b>经纬度/海拔:</b> {entry.latitude or '—'}, {entry.longitude or '—'} / {entry.ground_elevation or '—'} m<br>"
+                    f"<b>归属:</b> {entry.owner_login or '—'} &nbsp;|&nbsp; <b>创建:</b> {entry.creation_date or '—'}<br>"
+                    f"<b>说明:</b> {entry.description or '（无）'}"
+                )
+                detail = self._weather_detail_cache.get(entry.id)
+                if detail is None and db:
+                    try:
+                        detail = self._backend.get_weather_detail(db, entry.id)
+                        self._weather_detail_cache[entry.id] = detail
+                    except Exception:  # noqa: BLE001
+                        detail = None
+                if detail is not None:
+                    hs = detail.get("heights") or []
+                    self._weather_height_table.setSortingEnabled(False)
+                    self._weather_height_table.setRowCount(len(hs))
+                    for i, h in enumerate(hs):
+                        self._weather_height_table.setItem(i, 0, _make_item(f"{h['meter']:g}" if h["meter"] is not None else "—"))
+                        self._weather_height_table.setItem(i, 1, _make_item(str(h["stability_count"]), align=Qt.AlignmentFlag.AlignCenter))
+                        self._weather_height_table.setItem(i, 2, _make_item("✓" if h["freq_count"] else "—", align=Qt.AlignmentFlag.AlignCenter))
+                        self._weather_height_table.setItem(i, 3, _make_item("✓" if h["ti_count"] else "—", align=Qt.AlignmentFlag.AlignCenter))
+                        self._weather_height_table.setItem(i, 4, _make_item("✓" if h["tisd_count"] else "—", align=Qt.AlignmentFlag.AlignCenter))
+                        self._weather_height_table.setItem(i, 5, _make_item("✓" if h["ts_count"] else "—", align=Qt.AlignmentFlag.AlignCenter))
+                        self._weather_height_table.setItem(i, 6, _make_item("✓" if h["corrected_ts_count"] else "—", align=Qt.AlignmentFlag.AlignCenter))
+                    self._populate_refs(detail.get("references") or [])
+
+            elif self._active_domain == DOMAIN_GEODATA:
+                self._viz_stack.setCurrentIndex(1)
+                self._detail_title.setText(f"🗺️ {entry.title}")
+                self._detail_badge.setText(f"{entry.nature_label} · {entry.kind.upper()}")
+                self._detail_meta.setText(
+                    f"<b>ID:</b> {entry.id}<br>"
+                    f"<b>坐标系 EPSG:</b> {entry.epsg or '—'} &nbsp;|&nbsp; <b>体积:</b> {entry.size / 1024.0:.1f} KB<br>"
+                    f"<b>文件路径/Stream:</b> {entry.file_path or entry.idogc or '—'}<br>"
+                    f"<b>归属:</b> {entry.owner_login or '—'} &nbsp;|&nbsp; <b>备注:</b> {entry.description or '（无）'}"
+                )
+                self._geo_preview.set_data(entry, self._project_params)
+                if db:
+                    try:
+                        self._populate_refs(self._backend.check_geodata_references(db, entry.id))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            else:
+                self._viz_stack.setCurrentIndex(2)
+                self._detail_title.setText(f"🌬️ {entry.name}")
+                self._detail_badge.setText(f"版本 {entry.usable_version_count}/{len(entry.versions)}")
+                self._detail_meta.setText(
+                    f"<b>ID:</b> {entry.id} &nbsp;|&nbsp; <b>型号:</b> {entry.turbine_model or '—'}<br>"
+                    f"<b>直径/功率:</b> {entry.rotor_diameter or '—'} m / {entry.rated_power_mw or '—'} MW &nbsp;|&nbsp; "
+                    f"<b>切入/额定/切出:</b> {entry.cut_in_speed or '—'}/{entry.rated_wind_speed or '—'}/{entry.cut_out_speed or '—'} m/s<br>"
+                    f"<b>轮毂高度:</b> {', '.join(f'{h:g}m' for h in entry.hub_heights) or '—'} &nbsp;|&nbsp; <b>归属:</b> {entry.owner_login or '—'}"
+                )
+                self._turbine_ver_combo.blockSignals(True)
+                self._turbine_ver_combo.clear()
+                self._turbine_ver_combo.addItem("全部性能版本", "")
+                for v in entry.versions:
+                    if not v.is_noise:
+                        self._turbine_ver_combo.addItem(v.name or "(默认)", v.name)
+                self._turbine_ver_combo.blockSignals(False)
+                self._load_turbine_curves(entry.id, "")
+                if db:
+                    try:
+                        self._populate_refs(self._backend.check_turbine_references(db, entry.id))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        def _load_turbine_curves(self, wt_id: str, version: str) -> None:
+            db = str(self._db_getter() or "").strip()
+            key = f"{wt_id}::{version}"
+            series = self._curve_cache.get(key)
+            if series is None and db:
+                try:
+                    series = self._backend.get_turbine_curve_series(db, wt_id, version_name=version)
+                    self._curve_cache[key] = series
+                except Exception:  # noqa: BLE001
+                    series = []
+            self._curve_chart.set_series(series or [])
+
+        def _on_turbine_version_changed(self, _text: str) -> None:
+            entry = self._selected_entry()
+            if entry is None or self._active_domain != DOMAIN_TURBINE:
+                return
+            ver = str(self._turbine_ver_combo.currentData() or "")
+            self._load_turbine_curves(entry.id, ver)
+
+        def _confirm_write_gate(self, db: str) -> bool:
+            if not self._apply_getter():
+                return True
+            allow_prod = bool(self._allow_prod_getter())
+            if self._prod_checker(db):
+                if not allow_prod:
+                    QMessageBox.warning(self, "主库保护", f"主库 {db!r} 默认只读；如需操作请先勾选允许写入主库。")
+                    return False
+                if self._prod_confirmer is not None and not self._prod_confirmer(db):
+                    return False
+            return True
+
+        def _on_check_ref_clicked(self) -> None:
+            entry = self._selected_entry()
+            if entry is None:
+                QMessageBox.information(self, "提示", "请先在左侧选择一条记录。")
+                return
+            db = str(self._db_getter() or "").strip()
+            name = getattr(entry, "name", None) or getattr(entry, "title", "")
+            refs = self._backend.check_references(db, self._active_domain, entry.id, item_name=name)
+            self._populate_refs(refs)
+            hard = [r for r in refs if r.hard]
+            soft = [r for r in refs if not r.hard]
+            msg = f"对象「{name}」共发现 {len(hard)} 条硬引用、{len(soft)} 条软匹配。"
+            self._status_lbl.setText(msg)
+
+        def _on_edit_clicked(self) -> None:
+            entry = self._selected_entry()
+            if entry is None:
+                QMessageBox.information(self, "提示", "请先在左侧选择一条要编辑的记录。")
+                return
+            if entry.is_builtin:
+                QMessageBox.warning(self, "内置只读", "系统内置样本（AccessLevel=0）禁止修改。")
+                return
+            db = str(self._db_getter() or "").strip()
+            apply_mode = bool(self._apply_getter())
+            dlg = CatalogMetadataDialogQt(
+                self._active_domain, entry, apply_mode=apply_mode, theme=self.theme, parent=self,
+            )
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            if not self._confirm_write_gate(db):
+                return
+            updates = dlg.collect_updates()
+            res = self._backend.rename_or_update_metadata(
+                db, self._active_domain, entry.id, updates,
+                apply=apply_mode,
+                allow_prod=bool(self._allow_prod_getter()),
+                out_dir=self._out_dir_getter(),
+            )
+            if res.ok:
+                QMessageBox.information(self, "编辑完成", f"{res.message}\n审计目录：{res.plan_dir}")
+                if apply_mode:
+                    self.refresh_catalog()
+            else:
+                QMessageBox.warning(self, "编辑未执行", res.message)
+
+        def _on_delete_clicked(self) -> None:
+            entry = self._selected_entry()
+            if entry is None:
+                QMessageBox.information(self, "提示", "请先选择要删除的记录。")
+                return
+            name = getattr(entry, "name", None) or getattr(entry, "title", entry.id)
+            if entry.is_builtin:
+                QMessageBox.warning(self, "禁止删除", f"「{name}」是系统内置公共样本（AccessLevel=0），禁止删除。")
+                return
+            db = str(self._db_getter() or "").strip()
+            refs = self._backend.check_references(db, self._active_domain, entry.id, item_name=name)
+            self._populate_refs(refs)
+            hard = [r for r in refs if r.hard]
+            if hard:
+                lines = "\n".join(f"- {r.table}: {r.label}" for r in hard[:8])
+                QMessageBox.warning(
+                    self, "存在引用 · 拒绝删除",
+                    f"「{name}」仍被以下 {len(hard)} 处计算/站点硬引用，为防止破坏工程已强制拦截：\n\n{lines}",
+                )
+                return
+
+            apply_mode = bool(self._apply_getter())
+            mode_note = "真正执行数据库 DELETE（保留 Vault 磁盘文件）" if apply_mode else "试运行 Dry-Run（仅生成删除计划与 SQL）"
+            ans = QMessageBox.question(
+                self, "确认安全删除",
+                f"确认对「{name}」执行 {mode_note}？\n提示：软引用/同名塔将一并列出，磁盘 Vault 文件不会被删除。",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            if not self._confirm_write_gate(db):
+                return
+
+            res = self._backend.safe_delete_item(
+                db, self._active_domain, entry.id,
+                apply=apply_mode,
+                allow_prod=bool(self._allow_prod_getter()),
+                out_dir=self._out_dir_getter(),
+            )
+            if res.ok:
+                QMessageBox.information(self, "删除处理完成", f"{res.message}\n审计目录：{res.plan_dir}")
+                if apply_mode:
+                    self.refresh_catalog()
+            else:
+                QMessageBox.warning(self, "删除被拦截", res.message)
+
+        def _on_export_csv(self) -> None:
+            if self._stats is None:
+                QMessageBox.information(self, "提示", "请先点击「刷新库目录」获取统计后再导出。")
+                return
+            default_path = os.path.join(str(self._out_dir_getter() or "."), f"mup_catalog_{self._stats.db}.csv")
+            chosen, _ = QFileDialog.getSaveFileName(self, "导出资料库统计与台账 CSV", default_path, "CSV 文件 (*.csv)")
+            if not chosen:
+                return
+            saved = self._backend.export_catalog_csv(
+                chosen,
+                statistics=self._stats,
+                weather=self._weather,
+                geodata=self._geodata,
+                turbines=self._turbines,
+            )
+            QMessageBox.information(self, "导出成功", f"统计报表已保存至：\n{saved}")
+
+    class LibraryCatalogDialogQt(QDialog):
+        """独立打开的三库管理统计弹窗（如单独唤起时使用）。"""
+
+        def __init__(
+            self,
+            parent: Any = None,
+            *,
+            default_db: str = "",
+            db_candidates: Optional[list[str]] = None,
+            project_params: Optional[dict[str, Any]] = None,
+            prod_checker: Optional[Callable[[str], bool]] = None,
+            prod_confirmer: Optional[Callable[[str], bool]] = None,
+            theme: Optional[dict] = None,
+        ) -> None:
+            _qt_theme.ensure_qapplication()
+            super().__init__(_qt_theme.qt_parent_or_none(parent))
+            self.setWindowTitle("📚 MUP 三大资料库管理与统计台账")
+            self.resize(1120, 740)
+            self.setStyleSheet(_qt_theme.build_light_dialog_stylesheet(theme))
+
+            root = QVBoxLayout(self)
+            root.setContentsMargins(14, 12, 14, 12)
+            root.setSpacing(8)
+
+            top = QHBoxLayout()
+            top.addWidget(QLabel("目标库：", self))
+            self._db_combo = QComboBox(self)
+            self._db_combo.setEditable(True)
+            self._db_combo.setMinimumWidth(240)
+            seen = []
+            for item in [default_db, *(db_candidates or [])]:
+                t = str(item or "").strip()
+                if t and t not in seen:
+                    seen.append(t)
+            self._db_combo.addItems(seen)
+            if default_db:
+                self._db_combo.setCurrentText(default_db)
+            top.addWidget(self._db_combo)
+            self._allow_prod_cb = QCheckBox("允许写入主库", self)
+            self._apply_cb = QCheckBox("真正写库 (Apply)", self)
+            self._apply_cb.setChecked(False)
+            top.addStretch(1)
+            top.addWidget(self._allow_prod_cb)
+            top.addWidget(self._apply_cb)
+            root.addLayout(top)
+
+            self.catalog = LibraryCatalogWidget(
+                self,
+                db_getter=lambda: self._db_combo.currentText().strip(),
+                allow_prod_getter=self._allow_prod_cb.isChecked,
+                apply_getter=self._apply_cb.isChecked,
+                prod_checker=prod_checker,
+                prod_confirmer=prod_confirmer,
+                project_params=project_params,
+                theme=theme,
+            )
+            root.addWidget(self.catalog, 1)
+
+            foot = QHBoxLayout()
+            foot.addStretch(1)
+            btn_close = QPushButton("关闭", self)
+            btn_close.clicked.connect(self.accept)
+            foot.addWidget(btn_close)
+            root.addLayout(foot)
+
+
+def open_library_catalog_qt(parent: Any = None, **kwargs: Any) -> Optional[bool]:
+    """独立打开资料库管理统计窗口（模态）。"""
+    if not QT_AVAILABLE:
+        raise RuntimeError("PySide6 不可用")
+    dlg = LibraryCatalogDialogQt(parent, **kwargs)
+    if kwargs.get("default_db"):
+        dlg.catalog.refresh_catalog()
+    return dlg.exec() == QDialog.DialogCode.Accepted
