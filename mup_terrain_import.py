@@ -1383,7 +1383,8 @@ def sample_ground_elevations(tif_paths, points, target_epsg=None) -> dict:
             transform = tile_crs
             notes.append(
                 "地形 {}：文件投影 {} 与目标 EPSG:{} 不同，已按同名基准把采样点"
-                "换算到分幅坐标（仅采样用）".format(
+                "换算到分幅坐标（仅用于本次高程采样；栅格本身不重投影，挂载保留"
+                "自身 EPSG）".format(
                     candidate.name, tile_crs.label, target))
         elif tile_crs is not None and target_crs is None:
             if tile_crs.geographic:

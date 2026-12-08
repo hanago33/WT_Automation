@@ -8890,7 +8890,14 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
             compute_state.setdefault("jobs", {}).setdefault("mapping", {})[sid] = \
                 str(record["pid"])
             spawned.append(record)
-            step_val["calls"].append(record)
+            # spawn_detached 的回执是「进程已拉起」记录（pid/log/receipt），不是
+            # 发送调用回执；它没有 ok/message，直接进 calls 会被报告按调用渲染成
+            # 「[FAIL] None」。在生成边界补齐调用形状，完整派发事实仍保留。
+            step_val["calls"].append(dict(
+                record,
+                ok=True,
+                message="Mapping「{}」已交后台宿主发送（pid {}），本链不等待其结果"
+                        .format(label, record.get("pid"))))
 
         if spawned:
             step_val["status"] = "ok"

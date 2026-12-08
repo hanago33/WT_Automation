@@ -9894,6 +9894,44 @@ class LauncherApp:
         except Exception:  # noqa: BLE001
             self._wizard_db_check_after_id = None
 
+    def _wizard_plan_layers(self, nature) -> list[dict]:
+        """当前挂载计划里的层（环境计划优先，其次项目参数里已保存的层）。"""
+        plan = getattr(self, "environment_plan", None)
+        if isinstance(plan, dict):
+            items = plan.get(nature)
+            if isinstance(items, list) and items:
+                return [item for item in items if isinstance(item, dict)]
+        params = getattr(self, "project_params", {}) or {}
+        key = "terrainLayers" if nature == "terrain" else "roughnessLayers"
+        items = params.get(key)
+        return [item for item in items if isinstance(item, dict)] \
+            if isinstance(items, list) else []
+
+    def _wizard_terrain_status(self, summary) -> tuple[str, bool]:
+        """地形就绪状态：项目本地 tif 优先；仅挂载资料库/本地层时也算已识别。
+
+        此前只看 ``summary['terrain_file']``，挂载服务器库地形后仍显示
+        「地形 DEM: 未识别」，与实际挂载计划矛盾（内网 2026-12-08 第三项目）。
+        """
+        terrain_file = str((summary or {}).get("terrain_file") or "").strip()
+        layers = self._wizard_plan_layers("terrain")
+        if terrain_file:
+            text = os.path.basename(terrain_file)
+            if layers:
+                text += "（另挂载 {} 层）".format(len(layers))
+            return text, True
+        if layers:
+            library = sum(1 for layer in layers
+                          if str(layer.get("kind") or "") == "library")
+            local = len(layers) - library
+            parts = []
+            if library:
+                parts.append("资料库 {} 层".format(library))
+            if local:
+                parts.append("项目本地 {} 层".format(local))
+            return "、".join(parts) or "{} 层".format(len(layers)), True
+        return "未识别", False
+
     def _wizard_project_summary_text(self, work_dir, summary=_WIZARD_SUMMARY_UNSET):
         if not work_dir or not os.path.isdir(work_dir):
             return "尚未选择项目文件夹。站点名、中心 X/Y、半径 R 会自动从项目文件夹解析。"
@@ -9913,7 +9951,7 @@ class LauncherApp:
         x = str(summary.get("utm_x") or "?").strip()
         y = str(summary.get("utm_y") or "?").strip()
         r = str(summary.get("domain_radius_r") or "?").strip()
-        terrain = os.path.basename(str(summary.get("terrain_file") or "").strip()) or "未识别"
+        terrain, _has_terrain = self._wizard_terrain_status(summary)
         mast_count = len(summary.get("mast_ids") or [])
         turbine_count = len(summary.get("turbines") or [])
         text = ("项目：{}    站点：{}\n中心：X={}  Y={}    半径 R={}\n"
@@ -9949,16 +9987,19 @@ class LauncherApp:
         if summary is _WIZARD_SUMMARY_UNSET:
             summary = self._wizard_project_summary_or_none(work_dir)
         if not summary:
+            terrain_text, has_terrain = self._wizard_terrain_status(None)
             if hasattr(self, "wizard_mat_site_var"):
                 self.wizard_mat_site_var.set("⚠ 站点工程: 解析失败/缺少输入")
-                self.wizard_mat_terrain_var.set("○ 地形 DEM: 未识别")
+                self.wizard_mat_terrain_var.set(
+                    "✓ 地形: {}".format(terrain_text) if has_terrain
+                    else "○ 地形 DEM: 未识别")
                 self.wizard_mat_turbines_var.set("○ 机组排布: 未识别")
                 self.wizard_mat_masts_var.set("○ 测风塔: 未识别")
                 self.wizard_mat_domain_var.set("○ 中心半径: 待解析")
                 self.wizard_mat_coverage_var.set("○ 计算域覆盖: 在“项目参数预览”里查看")
             self._wizard_color_mat_labels(
-                site="danger", terrain="muted", turbines="muted",
-                masts="muted", domain="muted", coverage="muted")
+                site="danger", terrain="ok" if has_terrain else "muted",
+                turbines="muted", masts="muted", domain="muted", coverage="muted")
             return
 
         project = str(summary.get("project_name") or "").strip() or os.path.basename(work_dir.rstrip("\\/"))
@@ -9966,12 +10007,10 @@ class LauncherApp:
         x = str(summary.get("utm_x") or "?").strip()
         y = str(summary.get("utm_y") or "?").strip()
         r = str(summary.get("domain_radius_r") or "?").strip()
-        terrain_file = str(summary.get("terrain_file") or "").strip()
-        terrain = os.path.basename(terrain_file) or "未识别"
+        terrain, has_terrain = self._wizard_terrain_status(summary)
         mast_count = len(summary.get("mast_ids") or [])
         turbine_count = len(summary.get("turbines") or [])
 
-        has_terrain = bool(terrain_file) and terrain != "未识别"
         has_domain = x != "?" and y != "?" and r != "?"
 
         cov_text = "ℹ 计算域覆盖: 在“项目参数预览”里查看"

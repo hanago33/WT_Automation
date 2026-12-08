@@ -1036,6 +1036,43 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertTrue(any("文件型" in text for text in labels), labels)
         self._close_dialogs()
 
+    def test_mat_card_marks_library_terrain_as_ready(self):
+        """挂载服务器库地形后，材料卡不能还显示「地形 DEM: 未识别」。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summary = self._preview_summary(tmp)
+        summary.pop("terrain_file", None)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "terrainLayers": [{"kind": "library", "selector": "G1",
+                               "title": "分幅1"}],
+            "roughnessLayers": [{"kind": "library", "selector": "G2",
+                                 "title": "分幅2"}],
+        }
+        self.app.environment_plan = None
+        self.app._wizard_update_mat_card(tmp, summary=summary)
+        terrain_text = self.app.wizard_mat_terrain_var.get()
+        self.assertIn("资料库 1 层", terrain_text)
+        self.assertNotIn("未识别", terrain_text)
+        self.assertEqual(
+            str(self.app.wizard_mat_terrain_label.cget("fg")),
+            self.app.theme.get("success_text", "#065f46"))
+        # 顶部摘要文本用同一口径，不再一处已就绪、一处未识别
+        text = self.app._wizard_project_summary_text(tmp, summary=summary)
+        self.assertIn("地形：资料库 1 层", text)
+
+    def test_mat_card_keeps_unknown_without_terrain_or_layers(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summary = self._preview_summary(tmp)
+        summary.pop("terrain_file", None)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {"roughnessLayers": [{"kind": "library",
+                                                        "selector": "G2"}]}
+        self.app.environment_plan = None
+        self.app._wizard_update_mat_card(tmp, summary=summary)
+        self.assertIn("未识别", self.app.wizard_mat_terrain_var.get())
+
     def test_preview_file_type_library_shows_one_click_default_index(self):
         """文件型库内层：显示「一键填入项目默认」，点了把默认/已存值写进格子。"""
         tmp = tempfile.mkdtemp()

@@ -654,6 +654,12 @@ class TestSkipMappingWait(unittest.TestCase):
         step = _synthetic(report, "send-mapping")[0]
         self.assertEqual(step["status"], "ok")
         self.assertIn("本链不等待", step["reason"])
+        # 后台派发记录不是发送调用回执；进 calls 时必须补齐 ok/message，
+        # 否则 GUI/CLI 会把它渲染成「[FAIL] None」（内网 2026-12-08 实测）。
+        call = step["calls"][0]
+        self.assertTrue(call["ok"])
+        self.assertIn("后台宿主发送", call["message"])
+        self.assertEqual(call["pid"], 4242)
         self.assertEqual(report["compute"]["mappingSend"][WRA_MAP]["pid"], 4242)
         self.assertTrue(report["compute"]["dispatched"])
 
