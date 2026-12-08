@@ -61,6 +61,18 @@ class LayerOrderTests(unittest.TestCase):
             self.assertNotIn("bounds_wgs84", mep.normalize_layer(
                 {"kind": "library", "selector": "G2", "bounds_wgs84": bad}))
 
+    def test_normalize_keeps_library_file_kind_and_drops_unknown(self):
+        """文件型/OGC 分类随计划存活：预览⑤靠它决定是否显示「一键填入索引」。"""
+        for kind in ("file", "ogc", "FILE"):
+            layer = mep.normalize_layer({"kind": "library", "selector": "G1",
+                                         "file_kind": kind})
+            self.assertEqual(layer["file_kind"], kind.lower())
+        # 未知/脏值不得当成 OGC 放行（否则文件型层会漏掉必需的索引提示）
+        for bad in ("", "unknown", None, "ogc-stream"):
+            layer = mep.normalize_layer({"kind": "library", "selector": "G1",
+                                         "file_kind": bad})
+            self.assertNotIn("file_kind", layer)
+
     def test_build_plan_local_first_and_dedupe(self):
         local = [{"kind": "local", "path": r"D:\t\a.tif"},
                  {"kind": "local", "path": r"D:\t\A.TIF"}]   # 同路径大小写不同

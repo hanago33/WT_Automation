@@ -113,7 +113,8 @@ def default_store_path() -> Path:
 
 
 def _empty_store() -> dict[str, Any]:
-    return {"version": STORE_VERSION, "active": "", "profiles": {}, "customProfiles": []}
+    return {"version": STORE_VERSION, "active": "", "profiles": {}, "customProfiles": [],
+            "mupLogins": []}
 
 
 def load_store(path: str | Path | None = None) -> dict[str, Any]:
@@ -136,6 +137,17 @@ def load_store(path: str | Path | None = None) -> dict[str, Any]:
     custom = payload.get("customProfiles")
     if isinstance(custom, list):
         store["customProfiles"] = [item for item in custom if isinstance(item, dict)]
+    logins = payload.get("mupLogins")
+    if isinstance(logins, list):
+        seen = set()
+        clean = []
+        for item in logins:
+            text = str(item or "").strip()
+            if not text or text.casefold() in seen:
+                continue
+            seen.add(text.casefold())
+            clean.append(text)
+        store["mupLogins"] = clean
     return store
 
 
@@ -536,6 +548,51 @@ def set_active(name: str, store: dict[str, Any] | None = None, *,
         raise ProfileError("配置不存在：{}".format(name))
     store["active"] = str(name)
     return save_store(store)
+
+
+# MUP 登录名记忆：它同时是写者的 OwnerId 解析口径，操作员常在同一台机上
+# 用不同账号建不同项目。只记登录名（不记口令），下拉列表的来源固定为
+# 「store 里的历史账号 + 所有已保存配置的 mup.login」，不做全文搜索/猜账号。
+MAX_REMEMBERED_MUP_LOGINS = 20
+
+
+def known_mup_logins(store: dict[str, Any] | None = None, *,
+                     config_path: str | Path | None = None) -> list[str]:
+    """按「最近使用 → 保存顺序」返回可选 MUP 登录名（去重，不读口令）。"""
+    store = store if store is not None else load_store()
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: Any) -> None:
+        text = str(value or "").strip()
+        if not text or text.casefold() in seen:
+            return
+        seen.add(text.casefold())
+        out.append(text)
+
+    for item in store.get("mupLogins") or []:
+        _add(item)
+    try:
+        profiles = effective_profiles(store, config_path=config_path)
+    except Exception:  # noqa: BLE001 —— 下拉是便利功能，配置解析失败不阻断对话框
+        profiles = []
+    for profile in profiles:
+        _add((profile.get("mup") or {}).get("login"))
+    return out
+
+
+def remember_mup_login(login: str, store: dict[str, Any] | None = None, *,
+                       config_path: str | Path | None = None) -> list[str]:
+    """把登录名放到记忆列表最前（大小写不敏感去重）并落盘；返回新列表。"""
+    text = str(login or "").strip()
+    if not text:
+        return known_mup_logins(store, config_path=config_path)
+    store = store if store is not None else load_store()
+    current = known_mup_logins(store, config_path=config_path)
+    ordered = [text] + [item for item in current if item.casefold() != text.casefold()]
+    store["mupLogins"] = ordered[:MAX_REMEMBERED_MUP_LOGINS]
+    save_store(store)
+    return list(store["mupLogins"])
 
 
 def _strip_meta(profile: dict[str, Any]) -> dict[str, Any]:

@@ -19,7 +19,7 @@ import WT_Launcher
 
 class ExcelChainWorkerProgressTest(unittest.TestCase):
 
-    def _run_worker(self, fake_run_chain, report_steps=None):
+    def _run_worker(self, fake_run_chain, report_steps=None, params_extra=None):
         """不建窗口跑一次 worker；返回 (退出码, 日志行列表, app)。"""
         app = object.__new__(WT_Launcher.LauncherApp)
         app._excel_chain_last_report = {}
@@ -41,6 +41,7 @@ class ExcelChainWorkerProgressTest(unittest.TestCase):
                 "vault_preflight": False,
                 "vault_on_existing": "fail",
             }
+            params.update(params_extra or {})
             with patch.object(mup_excel_build, "run_chain", fake_run_chain):
                 code, _manifest = app._excel_chain_worker(params, log)
         return code, logs, app
@@ -78,6 +79,17 @@ class ExcelChainWorkerProgressTest(unittest.TestCase):
         # 开始行必须排在终态行之前，否则进度条会先跳数再回到"正在执行"。
         self.assertLess(logs.index("[STEP-START] project order=1 total=14"),
                         logs.index("[STEP] project    rows=1   ok"))
+
+    def test_send_priority_is_forwarded_to_chain(self):
+        """向导下拉选的优先级必须原样进 run_chain（缺省 MEDIUM）。"""
+        seen = {}
+
+        def fake(xlsx, db, apply, out_dir, **kwargs):
+            seen.update(kwargs)
+            return self._ok_report()
+
+        self._run_worker(fake, params_extra={"send_priority": "HIGH"})
+        self.assertEqual(seen.get("send_priority"), "HIGH")
 
     def test_chain_result_is_not_replayed_as_step_lines(self):
         def fake(xlsx, db, apply, out_dir, **kwargs):

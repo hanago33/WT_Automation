@@ -260,6 +260,44 @@ class TestStoreAndOverrides:
         monkeypatch.setattr(mp, "load_store", lambda *a, **k: store)
         assert mp.active_profile(config_path=config)["name"] == "MUP Local"
 
+    def test_remember_mup_login_dedupes_and_persists(self, tmp_path, monkeypatch):
+        _no_install(monkeypatch)
+        _store_file(tmp_path, monkeypatch)
+        config = _write_mup_config(tmp_path / "user.config")
+        monkeypatch.setattr(mp, "_mup_login_default", lambda: "")
+
+        assert mp.known_mup_logins(config_path=config) == []
+        mp.remember_mup_login("20251080", config_path=config)
+        # 大小写不同视为同一账号，不重复记
+        logins = mp.remember_mup_login("20251080", config_path=config)
+        assert logins == ["20251080"]
+        logins = mp.remember_mup_login("ZhangSan", config_path=config)
+        assert logins == ["ZhangSan", "20251080"]
+        # 最新在前，落盘可重读（下拉下次启动直接可用）
+        assert mp.load_store()["mupLogins"] == ["ZhangSan", "20251080"]
+        assert mp.known_mup_logins(config_path=config)[:2] == ["ZhangSan", "20251080"]
+
+    def test_remember_mup_login_caps_history(self, tmp_path, monkeypatch):
+        _no_install(monkeypatch)
+        _store_file(tmp_path, monkeypatch)
+        config = _write_mup_config(tmp_path / "user.config")
+        monkeypatch.setattr(mp, "_mup_login_default", lambda: "")
+        for index in range(mp.MAX_REMEMBERED_MUP_LOGINS + 5):
+            mp.remember_mup_login("user{:03d}".format(index), config_path=config)
+        logins = mp.known_mup_logins(config_path=config)
+        assert len(logins) == mp.MAX_REMEMBERED_MUP_LOGINS
+        assert logins[0] == "user{:03d}".format(mp.MAX_REMEMBERED_MUP_LOGINS + 4)
+
+    def test_load_store_normalizes_login_memory(self, tmp_path, monkeypatch):
+        _no_install(monkeypatch)
+        store_path = _store_file(tmp_path, monkeypatch)
+        store_path.write_text(json.dumps({
+            "version": mp.STORE_VERSION, "active": "", "profiles": {},
+            "customProfiles": [],
+            "mupLogins": [" 20251080 ", "20251080", "", "ZhangSan"],
+        }, ensure_ascii=False), encoding="utf-8")
+        assert mp.load_store()["mupLogins"] == ["20251080", "ZhangSan"]
+
 
 class TestApplyProfile:
     def test_applies_sql_vault_hpc_env(self, tmp_path, monkeypatch):

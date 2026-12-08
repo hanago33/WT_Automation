@@ -17,6 +17,11 @@
   CLI 退出码 = receipt 的 ``exitCode``：预检/配置失败恒为 2；调宿主时透传宿主
   退出码（超时被杀记 7）。
 
+  作业优先级：``priority``（CLI ``--priority`` / 环境 ``MUP_SEND_PRIORITY``）取
+  MUP ``TaskPriority`` 的五个枚举名 ``VERYLOW/LOW/MEDIUM/HIGH/CRITICAL``，
+  缺省 ``MEDIUM``。宿主以前把枚举值写死成 0（=``VERYLOW``），所以自动化发的
+  CFD 一直是最低档；现在按选择传进 ``Start(bool, TaskPriority)``。
+
   宿主契约退出码（固定）：0 成功；1 装配/运行异常；2 配置/输入校验失败；
   3 Add 返回 null；4 Add 抛异常；5 NOSUBMIT 完成；6 DIAG 完成；7 超时；
   8 终态失败/取消。``reason`` 映射见 ``REASON_BY_EXIT``；本地预检失败用
@@ -87,6 +92,9 @@ __all__ = [
     "DEFAULT_HOST_EXE",
     "DEFAULT_TIMEOUT_MIN",
     "DEFAULT_POLL_SECONDS",
+    "DEFAULT_SEND_PRIORITY",
+    "PRIORITY_LEVELS",
+    "normalize_priority",
     "PROCESS_GRACE_SECONDS",
     "REASON_BY_EXIT",
     "REASON_PREFLIGHT_FAILED",
@@ -125,6 +133,34 @@ HOST_SETTINGS_FILE = "PROD_MUPSmartClient.ini"
 
 DEFAULT_TIMEOUT_MIN = 240.0
 DEFAULT_POLL_SECONDS = 20.0
+
+# 计算作业优先级：MUP 1.10.1 的 MeteodynTasks.Schedulers.TaskPriority 枚举，
+# 数值经 .NET 反射只读确认（VERYLOW=0/LOW=1/MEDIUM=2/HIGH=3/CRITICAL=4）。
+# C# 宿主此前固定 Enum.ToObject(...,0)，所以自动化发出的作业一直是最低优先级；
+# 现在由这里显式选择，缺省用 MUP 的中档（MEDIUM），与「最低」区分开。
+PRIORITY_LEVELS = ("VERYLOW", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+DEFAULT_SEND_PRIORITY = "MEDIUM"
+
+
+def normalize_priority(value) -> str:
+    """优先级名 → 枚举名；空值回缺省。非法值 fail-closed（不静默降到最低）。"""
+    text = str(value or "").strip().upper().replace(" ", "").replace("-", "")
+    if not text:
+        return DEFAULT_SEND_PRIORITY
+    aliases = {
+        "VERYLOW": "VERYLOW", "最低": "VERYLOW", "很低": "VERYLOW",
+        "LOW": "LOW", "低": "LOW",
+        "MEDIUM": "MEDIUM", "NORMAL": "MEDIUM", "中": "MEDIUM", "中等": "MEDIUM",
+        "HIGH": "HIGH", "高": "HIGH",
+        "CRITICAL": "CRITICAL", "紧急": "CRITICAL", "最高": "CRITICAL",
+    }
+    resolved = aliases.get(text)
+    if resolved is None:
+        raise ValueError("计算作业优先级只能是 {}（收到 {!r}）".format(
+            "/".join(PRIORITY_LEVELS), value))
+    return resolved
+
+
 # 进程级兜底 = 宿主 timeout + 10 分钟：宿主自己有 MUP_SEND_TIMEOUT_MIN 闸门，
 # Python 只防宿主卡死不退出。
 PROCESS_GRACE_SECONDS = 600.0
@@ -305,7 +341,8 @@ def build_host_env(base_env, *, kind, db_conn, case_id, subject_id, login, mode,
                    vault_uri, hpc_url, hpc_login, hpc_password,
                    timeout_min, poll_seconds, events_path, log_path,
                    mup_dir=None, settings=None, insecure_tls=False,
-                   subject_ids=None, ftp_password=None, ftp_user=None):
+                   subject_ids=None, ftp_password=None, ftp_user=None,
+                   priority=DEFAULT_SEND_PRIORITY):
     """按 C# 宿主契约注入 MUP_SEND_* 环境变量（os.environ 副本 + 覆盖）。
 
     口令只经本函数写进环境变量副本；调用方必须把 ``Popen`` 的 argv 限制为
@@ -338,6 +375,7 @@ def build_host_env(base_env, *, kind, db_conn, case_id, subject_id, login, mode,
     env.setdefault("MUP_SEND_HPC_API_MODE", DEFAULT_HPC_API_MODE)
     env["MUP_SEND_TIMEOUT_MIN"] = _num_text(timeout_min)
     env["MUP_SEND_POLL_SEC"] = _num_text(poll_seconds)
+    env["MUP_SEND_PRIORITY"] = normalize_priority(priority)
     env["MUP_SEND_EVENTS"] = str(events_path or "")
     env["MUP_SEND_LOG"] = str(log_path or "")
     if mode == MODE_NOSUBMIT:
@@ -1253,7 +1291,8 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
              poll_seconds=DEFAULT_POLL_SECONDS, allow_gaps=False,
              wait_cfds=None,
              process_grace_sec=PROCESS_GRACE_SECONDS, insecure_tls=False,
-             mup_dir=None, settings=None, log_path=None, events_path=None):
+             mup_dir=None, settings=None, log_path=None, events_path=None,
+             priority=DEFAULT_SEND_PRIORITY):
     """完整发送流程：预检 →（模式允许且预检过）装配环境 → 拉起宿主 → receipt。
 
     返回脱敏后的 receipt dict（键名固定，见模块 docstring）。本函数不写库、
@@ -1263,6 +1302,7 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
         raise ValueError("kind 必须是 {} / {}".format(KIND_CFD, KIND_WRA))
     if mode not in (MODE_DRY_RUN, MODE_NOSUBMIT, MODE_APPLY):
         raise ValueError("mode 必须是 dry-run / nosubmit / apply")
+    priority_value = normalize_priority(priority)
     query = query if query is not None else _default_query
     warnings = []
     if mup_sql.is_prod_db(db):
@@ -1302,6 +1342,7 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
         "jobs": {"elevation": None, "target": None},
         "events": [],
         "warnings": warnings,
+        "priority": priority_value,
         "redacted": True,
     }
     secrets = []
@@ -1375,7 +1416,7 @@ def run_send(kind, *, db, case, subject, login, mode=MODE_DRY_RUN,
         timeout_min=timeout_min, poll_seconds=poll_seconds,
         events_path=events_path, log_path=log_path,
         mup_dir=resolved_mup_dir, settings=resolved_settings,
-        insecure_tls=insecure_tls)
+        insecure_tls=insecure_tls, priority=priority_value)
 
     # ---- 拉起宿主 ----
     started = time.monotonic()
@@ -1511,7 +1552,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
                    wait_cfds=None,
                    process_grace_sec=PROCESS_GRACE_SECONDS, insecure_tls=False,
                    mup_dir=None, settings=None, log_path=None, events_path=None,
-                   on_event=None, cancel_check=None):
+                   on_event=None, cancel_check=None, priority=DEFAULT_SEND_PRIORITY):
     """批量发送：逐个只读预检 → 一个宿主进程 → 每个对象恰好一次 ``Add``。
 
     与单个 ``run_send`` 的区别只在宿主调用方式：所有对象在同一进程里注册，
@@ -1532,6 +1573,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
         raise ValueError("kind 必须是 {} / {}".format(KIND_CFD, KIND_WRA))
     if mode not in (MODE_DRY_RUN, MODE_NOSUBMIT, MODE_APPLY):
         raise ValueError("mode 必须是 dry-run / nosubmit / apply")
+    priority_value = normalize_priority(priority)
     tokens = []
     seen = set()
     for token in subjects or ():
@@ -1606,6 +1648,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
                 "events": [],
                 "warnings": warnings,
                 "redacted": True,
+                "priority": priority_value,
             }
             return redact_value(receipt, [])
 
@@ -1631,6 +1674,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
         "events": [],
         "warnings": warnings,
         "redacted": True,
+        "priority": priority_value,
     }
 
     if not send_tokens:
@@ -1699,7 +1743,7 @@ def run_send_batch(kind, *, db, case, subjects, login, mode=MODE_APPLY,
         timeout_min=timeout_min, poll_seconds=poll_seconds,
         events_path=events_path, log_path=log_path,
         mup_dir=resolved_mup_dir, settings=resolved_settings,
-        insecure_tls=insecure_tls)
+        insecure_tls=insecure_tls, priority=priority_value)
 
     # ---- 拉起宿主（运行中逐事件推进度）----
     started = time.monotonic()
@@ -1894,6 +1938,10 @@ def _build_parser():
                        help="宿主可执行路径（默认 {}）".format(DEFAULT_HOST_EXE))
         p.add_argument("--insecure-tls", action="store_true",
                        help="接受自签证书（透传 MUP_SEND_INSECURE_TLS=1，仅显式使用）")
+        p.add_argument("--priority", default=DEFAULT_SEND_PRIORITY,
+                       help="计算作业优先级：{}（默认 {}；也可写中文别名"
+                            "如「中/高」）".format("/".join(PRIORITY_LEVELS),
+                                                  DEFAULT_SEND_PRIORITY))
 
     cfd = sub.add_parser("cfd", help="CFD 重算发送")
     _common(cfd)
@@ -1944,6 +1992,7 @@ def main(argv=None):
         poll_seconds=args.poll_seconds, allow_gaps=bool(getattr(args, "allow_gaps", False)),
         wait_cfds=True if getattr(args, "wait_cfds", False) else None,
         insecure_tls=bool(args.insecure_tls),
+        priority=args.priority,
         host_exe=args.host_exe, log_path=args.log)
     _print_report(receipt, bool(args.json))
     receipt_path = getattr(args, "receipt", None)

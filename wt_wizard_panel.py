@@ -501,6 +501,46 @@ def build_wizard_panel(app, parent, progress_bar, wheel_router,
     app.wizard_cb_send_synthesis = _run_option_boxes["syn"]
     app.wizard_cb_skip_mapping_wait = _run_option_boxes["mapping"]
 
+    # 计算作业优先级（2026-12-08）：发送 CFD/综合时交给 MUP 的 TaskPriority。
+    # 以前宿主把枚举写死成 0（VERYLOW），自动化派发的作业永远排最低；现在可选，
+    # 选择随 launcher_state.json 的 sendPriority 记到下次启动。
+    _priority_choices = getattr(app, "wizard_send_priority_choices", ()) or (
+        ("最低（VERYLOW）", "VERYLOW"),
+        ("低（LOW）", "LOW"),
+        ("中（MEDIUM，默认）", "MEDIUM"),
+        ("高（HIGH）", "HIGH"),
+        ("最高（CRITICAL）", "CRITICAL"),
+    )
+    if not hasattr(app, "wizard_send_priority_var"):
+        app.wizard_send_priority_var = tk.StringVar(value=_priority_choices[2][0])
+    _priority_row = tk.Frame(options_grid, bg=theme["card"])
+    _priority_row.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 2))
+    tk.Label(
+        _priority_row, text="计算作业优先级：",
+        bg=theme["card"], fg=theme["text"],
+        font=("Microsoft YaHei UI", 10), anchor="w",
+    ).pack(side=tk.LEFT)
+    app.wizard_send_priority_combo = ttk.Combobox(
+        _priority_row, textvariable=app.wizard_send_priority_var,
+        values=[label for label, _value in _priority_choices],
+        state="readonly", width=22, font=("Microsoft YaHei UI", 9),
+    )
+    app.wizard_send_priority_combo.pack(side=tk.LEFT, padx=(4, 10))
+    tk.Label(
+        _priority_row,
+        text="决定集群排队档：VERYLOW 最低 → CRITICAL 最高；缺省 MEDIUM"
+             "（MUP 常规级）。",
+        bg=theme["card"], fg=theme["muted"],
+        font=("Microsoft YaHei UI", 9), anchor="w",
+    ).pack(side=tk.LEFT)
+
+    def _priority_changed(*_args):
+        save = getattr(app, "_schedule_launcher_state_save", None)
+        if callable(save):
+            save()
+
+    app.wizard_send_priority_var.trace_add("write", _priority_changed)
+
     # 提示性就绪信息条 (A6: info_soft 风格，短文案)
     app.wizard_health_bar = tk.Frame(
         step3, bg=theme.get("info_soft", "#eff6ff"),

@@ -115,6 +115,13 @@ def normalize_layer(layer: Any) -> Optional[dict]:
         mount_stream = _text(layer.get("mountStream") or layer.get("mount_stream"))
         if mount_stream:
             out["mountStream"] = mount_stream
+        # 库内条目是「文件型」还是「OGC 流」决定粗糙度索引文件是不是必需：
+        # 只有 MTDFileRoughness（File_Id 有、OGCStream_Id 空）才必须显式给对照表。
+        # 这是扫描时得到的分类，随计划落盘，预览/体检卡才能在重开后仍只对文件型
+        # 层显示「一键填入索引」。未知/非法值一律丢弃（别把脏值当 OGC 放行）。
+        file_kind = _text(layer.get("file_kind")).lower()
+        if file_kind in ("file", "ogc"):
+            out["file_kind"] = file_kind
         bounds = _coverage_bounds(layer.get("bounds_wgs84"))
         if bounds is not None:
             out["bounds_wgs84"] = bounds

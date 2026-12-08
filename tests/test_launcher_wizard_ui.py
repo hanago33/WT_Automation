@@ -1036,6 +1036,48 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertTrue(any("文件型" in text for text in labels), labels)
         self._close_dialogs()
 
+    def test_preview_file_type_library_shows_one_click_default_index(self):
+        """文件型库内层：显示「一键填入项目默认」，点了把默认/已存值写进格子。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summary = self._preview_summary(tmp)
+        summary["roughness_index"] = "ESA2020.txt"
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "roughnessLayers": [{"kind": "library", "selector": "G2",
+                                 "title": "文件型分幅", "file_kind": "file"}],
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(return_value=summary)
+        self.app._wizard_open_project_preview()
+        fills = [button for button in self._preview_buttons()
+                 if "一键填入" in str(button.cget("text"))]
+        self.assertTrue(fills, [b.cget("text") for b in self._preview_buttons()])
+        self.assertNotEqual(fills[0].winfo_manager(), "",
+                            "文件型库内层必须显示一键填入按钮")
+        fills[0].invoke()
+        shown = [str(entry.get() or "") for entry in self._dialog_widgets(tk.Entry)]
+        self.assertIn("ESA2020.txt", shown)
+        self._close_dialogs()
+
+    def test_preview_ogc_library_hides_one_click_default_index(self):
+        """OGC 源由官方 ini 自动配对：不显示一键填入（避免误导必须填索引）。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summary = self._preview_summary(tmp)
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "roughnessLayers": [{"kind": "library", "selector": "G3",
+                                 "title": "OGC 分幅", "file_kind": "ogc"}],
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(return_value=summary)
+        self.app._wizard_open_project_preview()
+        fills = [button for button in self._preview_buttons()
+                 if "一键填入" in str(button.cget("text"))]
+        self.assertTrue(fills, [b.cget("text") for b in self._preview_buttons()])
+        self.assertEqual(fills[0].winfo_manager(), "",
+                         "OGC 层不得显示一键填入按钮")
+        self._close_dialogs()
+
     def test_preview_dialog_builds_from_summary(self):
         """预览窗口能真实建起来（Tk 选项/布局错误在这一层就暴露）。"""
         tmp = tempfile.mkdtemp()

@@ -155,7 +155,8 @@ def _verify_ok(**kwargs):
 def _run(sheets, *, send_cfd=False, send_synthesis=False, send_runner=None,
          wait_runner=None, apply=True, on_step=None, on_compute=None,
          on_step_start=None, runner=None, plans=None, fail_sheets=(),
-         skip_mapping_wait=False, query_rows=None, out_dir=None):
+         skip_mapping_wait=False, query_rows=None, out_dir=None,
+         send_priority=None):
     calls = []
     path = _write_book(sheets)
     report = eb.run_chain(
@@ -167,6 +168,7 @@ def _run(sheets, *, send_cfd=False, send_synthesis=False, send_runner=None,
         skip_mapping_wait=skip_mapping_wait,
         send_runner=send_runner, send_login="tester",
         send_timeout_min=5, send_poll_seconds=1,
+        send_priority=send_priority,
         wait_runner=wait_runner or _verify_ok,
         on_step=on_step, on_compute=on_compute, on_step_start=on_step_start)
     return report, calls
@@ -212,6 +214,24 @@ class TestSendCfdStep(unittest.TestCase):
                       "\n".join(report["warnings"]))
         # 综合写者还是要跑（发送不代替写者）
         self.assertIn(("iface", "cfd"), calls)
+
+    def test_selected_priority_reaches_send_runner(self):
+        """优先级下拉选择必须透传到宿主 kwargs；未选时不能注入（老测试替身无此参数）。"""
+        sent_calls = []
+        report, _calls = _run(
+            {"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+            send_cfd=True, plans={"cfd": CFD_PLAN}, send_priority="HIGH",
+            send_runner=_send_ok(sent_calls, sent=[CFD_1, CFD_2]))
+        self.assertTrue(report["ok"], report.get("stopped"))
+        self.assertEqual(sent_calls[0]["priority"], "HIGH")
+
+    def test_default_priority_is_not_forced_into_runner(self):
+        sent_calls = []
+        _run({"site": [SAMPLE_SITE], "cfd": [_cfd_row()]},
+             send_cfd=True, plans={"cfd": CFD_PLAN},
+             send_runner=_send_ok(sent_calls, sent=[CFD_1, CFD_2]))
+        self.assertNotIn("priority", sent_calls[0],
+                         "未选择时应沿用 mup_send_host 的默认 MEDIUM，而不是替身参数")
 
     def test_atlas_objects_not_in_send_list(self):
         """Atlas（DASAtlasObject）不进发送清单：否则整批 preflight 失败停链。"""

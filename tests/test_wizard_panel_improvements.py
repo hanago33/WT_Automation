@@ -32,6 +32,17 @@ class TestWizardPanelImprovements(unittest.TestCase):
         except Exception:
             pass
 
+    def test_send_priority_combo_defaults_to_medium_and_maps_values(self):
+        """发送优先级下拉：默认 MEDIUM，显示中文、转发枚举名，认不出回落 MEDIUM。"""
+        self.assertEqual(self.app.wizard_send_priority_var.get(), "中（MEDIUM，默认）")
+        values = list(self.app.wizard_send_priority_combo.cget("values"))
+        self.assertEqual(len(values), 5)
+        self.assertEqual(self.app._send_priority_value("高（HIGH）"), "HIGH")
+        self.assertEqual(self.app._send_priority_value("CRITICAL"), "CRITICAL")
+        self.assertEqual(self.app._send_priority_value("乱填"), "MEDIUM")
+        self.assertEqual(self.app._send_priority_label("CRITICAL"), "最高（CRITICAL）")
+        self.assertEqual(self.app._send_priority_label(None), "中（MEDIUM，默认）")
+
     def test_run_lock_disables_and_restores_workdir_button(self):
         self.app._wizard_set_run_lock(True)
         self.assertEqual(str(self.app.btn_wizard_workdir.cget("state")), "disabled")

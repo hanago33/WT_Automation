@@ -114,6 +114,8 @@ __all__ = [
     "RegisterSpec",
     "RegisterPlan",
     "official_pairs",
+    "list_index_files",
+    "IndexFileListError",
     "resolve_source",
     "build_plan",
     "apply_plan",
@@ -171,6 +173,80 @@ def _lit(value: Optional[str]) -> str:
 def _rows(db: str, sql: str) -> list[list[str]]:
     # mw._query_rows 自带 SET NOCOUNT ON；这里不再重复前缀，保持一次调用一条语句
     return mw._query_rows(db, sql)
+
+
+# 索引文件清单的 dropdown 组：Index 是主对照表；Code/RGB 是同一族的数值信息族，
+# 默认只列 Index（文件型源的缺省 info-type=index），需要时调用方可显式传 families。
+INDEX_FILE_FAMILY_LABELS = {
+    DISC_FILE_INDEX: "Index（索引/对照表）",
+    DISC_FILE_CODE: "Code（代码值）",
+    DISC_FILE_RGB: "RGB（色值/高度）",
+}
+
+
+class IndexFileListError(RuntimeError):
+    """候选索引文件清单读取失败（带 ImportCode，供 UI/CLI 说人话）。"""
+
+    def __init__(self, code, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def list_index_files(db: str, families: Optional[tuple[str, ...]] = None
+                     ) -> list[dict[str, str]]:
+    """库内可选的粗糙度对照表文件（只读，给预览⑤的下拉用）。
+
+    `dbo.Files` 里同一 Discriminator 家族可能有多份文件（不同分幅/不同年份的
+    对照表）。这里只返回**选择所需的最小事实**：显示名、判别值、路径、大小。
+    不替用户猜哪一份匹配当前源——那是 `_resolve_index_file`/写者的职责；
+    本函数只把库内候选摊开，选择由操作员做。
+
+    DisplayName 重复时保留第一行（与 `_resolve_index_file` 取第一行的事实一致），
+    并在 `duplicate_names` 里显式标出，避免下拉里两个一模一样却指向不同文件的项
+    让人误选。
+    """
+    fam = tuple(families or (DISC_FILE_INDEX,))
+    bad = [item for item in fam if item not in CORR_FAMILIES]
+    if bad:
+        raise ValueError("未知粗糙度对照表家族：{}（允许 {}）".format(
+            bad, list(CORR_FAMILIES)))
+    sql = ("SELECT Id, Discriminator, ISNULL(DisplayName,''), ISNULL(Path,''), "
+           "CAST(Size AS varchar(30)) FROM dbo.Files WHERE Discriminator IN ("
+           + ",".join(_lit(item) for item in fam) + ") ORDER BY DisplayName, Id;")
+    try:
+        rows = _rows(db, sql)
+    except Exception as exc:  # noqa: BLE001 —— 统一转错误代数
+        raise IndexFileListError(
+            ImportCode.DB_GUARD,
+            "无法读取 dbo.Files 的粗糙度对照表清单: {}".format(exc)) from exc
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for row in rows or []:
+        row = list(row) + [""] * (5 - len(row))
+        name = str(row[2] or "").strip()
+        if not name:
+            continue  # 无显示名无法用 --index-file 选择；不制造空下拉项
+        low = name.lower()
+        if low in seen:
+            if name not in duplicates:
+                duplicates.append(name)
+            continue
+        seen.add(low)
+        out.append({
+            "id": str(row[0] or ""),
+            "discriminator": str(row[1] or ""),
+            "family": INDEX_FILE_FAMILY_LABELS.get(str(row[1] or ""), str(row[1] or "")),
+            "display_name": name,
+            "path": str(row[3] or ""),
+            "size": str(row[4] or ""),
+        })
+    if duplicates:
+        for item in out:
+            if item["display_name"] in duplicates:
+                item["duplicate_names"] = "1"
+    return out
 
 
 # --- 输入模型 ---------------------------------------------------------------

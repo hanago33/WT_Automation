@@ -4083,6 +4083,15 @@ class _WizardProgressBar(tk.Canvas):
             state="normal")
 
 
+SEND_PRIORITY_CHOICES = (
+    ("最低（VERYLOW）", "VERYLOW"),
+    ("低（LOW）", "LOW"),
+    ("中（MEDIUM，默认）", "MEDIUM"),
+    ("高（HIGH）", "HIGH"),
+    ("最高（CRITICAL）", "CRITICAL"),
+)
+
+
 class LauncherApp:
     def __init__(self, root):
         self.root = root
@@ -4255,6 +4264,12 @@ class LauncherApp:
         # 执行中自动更新控件模板开关：勾选后每次运行截图并与上次模板对比、不一致才替换，
         # 自动关联步骤兜底；不勾选则完全不采集/不更新模板（默认关闭，防止假成功污染模板库）
         self.template_auto_update_var = tk.BooleanVar(value=bool(launcher_state.get("templateAutoUpdate", False)))
+        # 计算作业优先级：决定发送 CFD/综合时 MUP 把作业排进哪个队列档。
+        # 以前宿主把枚举值写死成 0（VERYLOW），所以自动化发的作业永远最低；现在
+        # 下拉可选，并随 launcher_state 记到下次启动。
+        self.wizard_send_priority_var = tk.StringVar(
+            value=self._send_priority_label(launcher_state.get("sendPriority")))
+        self.wizard_send_priority_choices = SEND_PRIORITY_CHOICES
         self.ui_scale_var = tk.StringVar(value=wt_dpi.scale_to_label(wt_dpi.load_scale_config()))
         self.flow_definition_path_var.set(launcher_state.get("flowDefinitionPath") or FLOW_DEFINITION_FILE)
         state_step_order = launcher_state.get("stepOrderByFlowPath", {})
@@ -7046,6 +7061,7 @@ class LauncherApp:
             rows = []
             planned = _plan_keys(nature)
             scanned_bounds = {}
+            scanned_kinds = {}
             center = plan_domain.get("center_wgs84")
             for entry in entries or []:
                 if getattr(entry, "kind", "") == "vault":
@@ -7053,7 +7069,9 @@ class LauncherApp:
                 bounds = getattr(entry, "bounds_wgs84", None)
                 footprint = getattr(entry, "footprint_wgs84", None)
                 hit = mep.library_row_hit(center, footprint)
+                entry_kind = str(getattr(entry, "kind", "") or "").strip().lower()
                 scanned_bounds["library:" + str(entry.id).lower()] = bounds
+                scanned_kinds["library:" + str(entry.id).lower()] = entry_kind
                 state = ("unknown" if not bounds else
                          mep.coverage_state(plan_domain.get("bbox_wgs84"),
                                             [bounds])["state"])
@@ -7062,16 +7080,22 @@ class LauncherApp:
                     label += "（已加入）"
                 rows.append({"selector": str(entry.id), "title": str(entry.title),
                              "label": label, "state": state,
+                             "file_kind": entry_kind,
                              "bounds": bounds, "footprint": footprint,
                              "hit": hit, "entry": entry})
             # 已保存的计划层不带边界（params 只存 kind/path/selector/title）；
             # 扫描后按 selector 回填，覆盖结论才能从「未知」变成真实判定。
+            # 同一次扫描也回填 file_kind（file/ogc），预览⑤的重开才能知道
+            # 某个库内层是不是文件型、要不要「一键填入索引」。
             for layer in plan_state[nature]:
-                if layer.get("kind") != "library" or layer.get("bounds_wgs84"):
+                if layer.get("kind") != "library":
                     continue
                 key = mep.layer_key(layer)
-                if key in scanned_bounds:
+                if key in scanned_bounds and not layer.get("bounds_wgs84"):
                     layer["bounds_wgs84"] = scanned_bounds[key]
+                kind = scanned_kinds.get(key) or ""
+                if kind in ("file", "ogc"):
+                    layer["file_kind"] = kind
             scanned = {row["selector"].lower() for row in rows}
             for layer in plan_state[nature]:
                 if layer.get("kind") != "library":
@@ -7084,6 +7108,7 @@ class LauncherApp:
                              "label": "[已保存] {}（本次扫描未找到）".format(
                                  layer.get("title") or selector),
                              "state": "unknown", "bounds": None, "footprint": None,
+                             "file_kind": str(layer.get("file_kind") or ""),
                              "hit": None, "entry": None})
             lib_rows_state[nature] = rows
             _render_plan(nature)
@@ -7103,11 +7128,14 @@ class LauncherApp:
                 key = "library:" + row["selector"].lower()
                 if key in keys:
                     continue
-                plan_state[nature].append({
+                layer = {
                     "kind": "library", "selector": row["selector"],
                     "title": row["title"], "origin": "library",
                     "bounds_wgs84": row.get("bounds"),
-                })
+                }
+                if str(row.get("file_kind") or "").lower() in ("file", "ogc"):
+                    layer["file_kind"] = str(row["file_kind"]).lower()
+                plan_state[nature].append(layer)
                 keys.add(key)
                 added += 1
             _render_plan(nature)
@@ -7296,10 +7324,15 @@ class LauncherApp:
                 for index in indices:
                     plan_state[nature][:] = mep.remove_layer(plan_state[nature], index)
                 _render_plan(nature)
+                if nature == "roughness":
+                    # 移除库内层后，「一键填入」的显示条件随之变化；别留旧按钮。
+                    _sync_roughness_index_requirement()
 
             def _clear():
                 plan_state[nature][:] = []
                 _render_plan(nature)
+                if nature == "roughness":
+                    _sync_roughness_index_requirement()
 
             for text, command in (("↑ 上移", lambda: _move(-1)),
                                   ("↓ 下移", lambda: _move(1)),
@@ -7552,6 +7585,9 @@ class LauncherApp:
                                 if str(row.get("title") or "").lower() in wanted:
                                     box.selection_set(index)
                         _refresh_vault_rows(terrain_entries, roughness_entries)
+                        # 扫描后才知道旧计划里的库内层是文件型还是 OGC：
+                        # 文件型这时应出现「一键填入项目默认索引」。
+                        _sync_roughness_index_requirement()
                         notes_var.set(_library_scan_notes(
                             terrain_entries, roughness_entries) + ftp_note)
                     except Exception as exc:  # noqa: BLE001
@@ -7877,6 +7913,138 @@ class LauncherApp:
         # 库内粗糙度层的索引文件是**人工决定**：默认/解析值不会自动套用。
         # 记录用户是否改过该格，动态加入库内层时只清掉“纯预填”的值。
         index_edit_state = {"ready": False, "edited": False}
+        index_tools = {"picker": None, "fill": None, "menu": None}
+
+        def _library_file_type_roughness() -> bool:
+            """当前粗糙度计划里是否有已确认的文件型库内层。
+
+            文件型（MTDFileRoughness）才需要对照表索引；OGC 源由官方 ini 自动
+            配对。未扫描/未落盘的旧层是未知，不显示「一键填入」（不能仅凭
+            “库内层”三个字把 OGC 也当成需要索引）。
+            """
+            for layer in plan_state.get("roughness") or []:
+                if str(layer.get("kind") or "") != "library":
+                    continue
+                kind = str(layer.get("file_kind") or "").lower()
+                if kind == "file":
+                    return True
+                if kind == "ogc":
+                    continue
+                key = mep.layer_key(layer)
+                for row in lib_rows_state.get("roughness") or []:
+                    if str(row.get("selector") or "").lower() == \
+                            str(layer.get("selector") or "").lower() \
+                            and str(row.get("file_kind") or "").lower() == "file":
+                        return True
+            return False
+
+        def _sync_index_tools():
+            """只对文件型库内层显示「一键填入项目默认索引」。"""
+            if not index_tools.get("fill") or not entries:
+                return
+            fill = index_tools["fill"]
+            try:
+                shown = bool(fill.winfo_manager())
+            except Exception:  # noqa: BLE001 —— 已销毁的预览窗口
+                return
+            want = _library_file_type_roughness()
+            if want and not shown:
+                fill.pack(side=tk.LEFT, padx=(0, 6))
+            elif not want and shown:
+                fill.pack_forget()
+
+        def _fill_default_index():
+            """一键填入项目级默认索引（已保存值优先，否则文档默认）。"""
+            if not entries.get("roughnessIndexFile"):
+                return
+            default = str(params.get("roughnessIndexFile") or "").strip() \
+                or wwd.PREVIEW_DEFAULT_ROUGHNESS_INDEX
+            entries["roughnessIndexFile"].set(default)
+            try:
+                hint_labels["roughnessIndexFile"].config(
+                    text="已填入项目默认索引：{}；保存后写入 project.params.json，"
+                         "下次构建沿用".format(default),
+                    fg=theme.get("success", "#15803d"))
+            except Exception:  # noqa: BLE001 —— 展示标签异常不阻断保存
+                pass
+
+        def _pick_index_file():
+            """读取库内 Index 对照表，下拉选择一份写进索引文件格。"""
+            if not entries.get("roughnessIndexFile"):
+                return
+            db_name = str(self.wizard_db_var.get() or "").strip()
+            if not db_name:
+                hint_labels["roughnessIndexFile"].config(
+                    text="请先在第 2 步选择目标库，再读取库内索引文件。",
+                    fg=theme.get("warning", "#92400e"))
+                return
+            picker = index_tools.get("picker")
+            if picker is not None:
+                try:
+                    picker.config(text="读取中…", state=tk.DISABLED)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            def _work():
+                try:
+                    import mup_roughness_import as mri
+                    files = mri.list_index_files(db_name)
+                    payload = {"ok": True, "files": files}
+                except Exception as exc:  # noqa: BLE001
+                    payload = {"ok": False, "error": exc}
+
+                def _apply():
+                    if picker is not None:
+                        try:
+                            picker.config(text="库内索引…", state=tk.NORMAL)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if not payload.get("ok"):
+                        hint_labels["roughnessIndexFile"].config(
+                            text="读取库内索引文件失败：{}".format(payload.get("error")),
+                            fg=theme.get("danger", "#b91c1c"))
+                        return
+                    files = payload.get("files") or []
+                    if not files:
+                        hint_labels["roughnessIndexFile"].config(
+                            text="库内没有 DisplayName 非空的 Index 对照表文件；"
+                                 "仍可手工输入文件名。",
+                            fg=theme.get("warning", "#92400e"))
+                        return
+                    menu = tk.Menu(self.root, tearoff=0)
+                    for item in files:
+                        name = str(item.get("display_name") or "").strip()
+                        if not name:
+                            continue
+                        tail = str(item.get("family") or "")
+                        size = str(item.get("size") or "").strip()
+                        if size:
+                            tail += " · {} B".format(size)
+                        if str(item.get("duplicate_names") or ""):
+                            tail += " · 重名，取第一份"
+                        menu.add_command(
+                            label="{}（{}）".format(name, tail),
+                            command=lambda n=name: _choose_index_file(n))
+                    index_tools["menu"] = menu  # 防止 Tk 菜单被垃圾回收
+                    menu.tk_popup(picker.winfo_rootx() if picker is not None else 0,
+                                  (picker.winfo_rooty() + picker.winfo_height())
+                                  if picker is not None else 0)
+
+                try:
+                    self.root.after(0, _apply)
+                except Exception:  # noqa: BLE001 —— 预览已关
+                    pass
+
+            threading.Thread(target=_work, daemon=True).start()
+
+        def _choose_index_file(name: str):
+            if not entries.get("roughnessIndexFile"):
+                return
+            entries["roughnessIndexFile"].set(name)
+            hint_labels["roughnessIndexFile"].config(
+                text="已选库内索引文件：{}；保存后写入 project.params.json".format(name),
+                fg=theme.get("success", "#15803d"))
+
         for key, spec in defaults.items():
             label, default, hint = spec
             row = tk.Frame(editable, bg=theme["bg"])
@@ -7888,6 +8056,26 @@ class LauncherApp:
                              font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
                              highlightthickness=1, highlightbackground=theme["border"])
             entry.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
+            if key == "roughnessIndexFile":
+                # 库内多份索引的可见候选：点一次列一份菜单，选择即回填。
+                picker = tk.Button(
+                    row, text="库内索引…", command=_pick_index_file,
+                    bg=theme["card"], fg=theme["text"], relief=tk.FLAT,
+                    padx=8, pady=1, cursor="hand2",
+                    font=("Microsoft YaHei UI", 8))
+                picker.pack(side=tk.LEFT, padx=(0, 6))
+                index_tools["picker"] = picker
+                fill = tk.Button(
+                    row, text="一键填入项目默认", command=_fill_default_index,
+                    bg=theme.get("success_soft", "#ecfdf5"),
+                    fg=theme.get("success_text", "#047857"), relief=tk.FLAT,
+                    padx=8, pady=1, cursor="hand2",
+                    font=("Microsoft YaHei UI", 8, "bold"))
+                index_tools["fill"] = fill   # 仅文件型库内层才 pack
+                var.trace_add(
+                    "write",
+                    lambda *_a: index_edit_state.__setitem__("edited", True)
+                    if index_edit_state["ready"] else None)
             hint_label = tk.Label(row, text=hint, bg=theme["bg"],
                                   fg=theme["muted"], font=("Microsoft YaHei UI", 8),
                                   justify="left",
@@ -7895,11 +8083,6 @@ class LauncherApp:
             hint_label.pack(side=tk.LEFT)
             entries[key] = var
             hint_labels[key] = hint_label
-            if key == "roughnessIndexFile":
-                var.trace_add(
-                    "write",
-                    lambda *_a: index_edit_state.__setitem__("edited", True)
-                    if index_edit_state["ready"] else None)
         index_edit_state["ready"] = True
 
         def _sync_roughness_index_requirement():
@@ -7910,6 +8093,7 @@ class LauncherApp:
             已经保存/已经手改的值不动，只清掉纯预填值，并把初始值改成空，让
             “用户重新输入 ESA2020.txt”也能作为显式覆盖落盘。
             """
+            _sync_index_tools()
             if not entries or not defaults:
                 return
             if not any(str(layer.get("kind") or "") == "library"
@@ -8522,6 +8706,11 @@ class LauncherApp:
                         item = {"kind": "library",
                                 "selector": layer.get("selector") or "",
                                 "title": layer.get("title") or ""}
+                        # 文件型/OGC 分类随计划落盘：重开预览时只有文件型层
+                        # 才需要索引文件，也才显示「一键填入项目默认」。
+                        file_kind = str(layer.get("file_kind") or "").lower()
+                        if file_kind in ("file", "ogc"):
+                            item["file_kind"] = file_kind
                     # 覆盖判定输入：扫描/读头得到的 WGS84 外框随计划落盘，
                     # 否则重开预览或重启后步骤 1 体检卡只能显示“未知”。
                     # 只在 normalize 校验过的四边数字时保留（坏框不落盘）。
@@ -10344,6 +10533,24 @@ class LauncherApp:
         self._wizard_set_status("副本库已创建，正在开始全链构建…", "info")
         self._wizard_launch_chain(db)
 
+    @staticmethod
+    def _send_priority_value(display) -> str:
+        """下拉显示 → MUP TaskPriority 枚举名（认不出时回落到 MEDIUM）。"""
+        text = str(display or "").strip()
+        for label, value in SEND_PRIORITY_CHOICES:
+            if text == label or text.upper() == value:
+                return value
+        return "MEDIUM"
+
+    @staticmethod
+    def _send_priority_label(value) -> str:
+        """launcher_state 里存的枚举名 → 下拉显示文案。"""
+        text = str(value or "").strip().upper()
+        for label, name in SEND_PRIORITY_CHOICES:
+            if text == name:
+                return label
+        return "中（MEDIUM，默认）"
+
     def _wizard_launch_chain(self, db, allow_prod=False, vault_on_existing="",
                              turbine_on_existing="", resume=False,
                              resume_skip_cfd=False, resume_skip_wra=False):
@@ -10380,6 +10587,12 @@ class LauncherApp:
         skip_synthesis = bool(
             getattr(self, "wizard_skip_synthesis_var", None)
             and self.wizard_skip_synthesis_var.get())
+        # 计算作业优先级（2026-12-08）：发送 CFD/综合时交给 MUP 的队列档；以前宿主
+        # 写死 0=VERYLOW，自动化作业永远最低。缺省 MEDIUM（MUP 常规级）。
+        _sp_var = getattr(self, "wizard_send_priority_var", None)
+        send_priority = self._send_priority_value(
+            _sp_var.get() if _sp_var is not None else "MEDIUM")
+        send_priority_label = self._send_priority_label(send_priority)
         # 选项互斥（2026-12-02）：勾了「跳过综合」就不会建综合/导出行，再勾发送
         # 综合或跳过 Mapping 都是无效意图。确认框与实际行为必须同源——不能先让
         # 操作员确认「会派发综合」，随后又把综合页删掉。
@@ -10442,17 +10655,20 @@ class LauncherApp:
             if hpc_url:
                 cluster_line = "集群：{}（TLS 证书校验：{}）\n\n".format(
                     hpc_url, "跳过（自签证书）" if insecure else "开启")
+            priority_line = "计算作业优先级：{}（VERYLOW 最低 → CRITICAL 最高）\n\n".format(
+                send_priority_label)
             message = (
                 "本次全链构建会向集群派发{}作业：\n"
                 "  · 对象建好后自动发送，并一直等到结果写回库才继续下一步；\n"
                 "  · 已经有计算结果的对象自动跳过，不会重发；\n"
                 "  · 计算状态卡会实时显示每个对象的状态与进度。\n\n"
+                "{}{}"
                 "{}"
                 "注意：作业一旦派发出去，本链若中途失败将不再自动回滚"
                 "（撤掉库对象会让运行中的作业失去归属），需要先确认作业终态、"
                 "再人工或用 --rollback-manifest 清理。\n\n"
                 "现在开始？".format(
-                    "、".join(jobs), cluster_line,
+                    "、".join(jobs), cluster_line, priority_line,
                     "已勾选「跳过综合分析」：本次只建到 CFD，不建综合、也不执行"
                     "结果导出。\n\n" if skip_synthesis else ""))
             if not self._datalayer_dlg("askyesno", "全链构建", message):
@@ -10528,6 +10744,7 @@ class LauncherApp:
             "send_synthesis": send_synthesis,
             # 跳过等待综合4 Mapping：仅与 send_synthesis 同用；Mapping 交后台宿主。
             "skip_mapping_wait": skip_mapping_wait,
+            "send_priority": send_priority,
         }
         # 项目参数预览里保存的覆盖值（CFD 核数 / 综合并行核数 / 粗糙度源与索引 / 绘图步长）
         params.update(self._wizard_param_overrides(
@@ -19201,6 +19418,7 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                     send_cfd=bool(params.get("send_cfd")),
                     send_synthesis=bool(params.get("send_synthesis")),
                     skip_mapping_wait=bool(params.get("skip_mapping_wait")),
+                    send_priority=str(params.get("send_priority") or "MEDIUM"),
                     # 逐事件进度（2026-11-25）：链执行中就把「第 N/M 步开始」「某步
                     # 终态」送到主线程。此前只在 run_chain 返回后一次性补打 [STEP]，
                     # 向导整段停在 0/14，最后一步才跳数——用户实测过。
@@ -24719,6 +24937,8 @@ SELECT CAST((SELECT COUNT(*) FROM sys.tables WHERE is_ms_shipped = 0) AS VARCHAR
                 "simpleRemoteTaskUrl": getattr(self, "simple_remote_task_url", ""),
                 "uiMode": self.ui_mode_var.get() if hasattr(self, "ui_mode_var") else "wizard",
                 "uiModeV2": True,
+                "sendPriority": self._send_priority_value(
+                    getattr(self, "wizard_send_priority_var", tk.StringVar(value="")).get()),
                 "updatedAt": datetime.now().isoformat(timespec="seconds"),
             },
         )

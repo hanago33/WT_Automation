@@ -132,6 +132,59 @@ class TestPureFunctions(unittest.TestCase):
         self.assertTrue(notes)
 
 
+class TestListIndexFiles(unittest.TestCase):
+    """预览⑤下拉：库内粗糙度对照表候选清单（只读、去重、显式未知）。"""
+
+    def test_lists_index_family_rows_with_minimal_facts(self):
+        rows = [
+            [FILE_ESA2021, r.DISC_FILE_INDEX, "ESA2021.txt",
+             r"DATA\TOPOGRAPHY_CORRESPONDENCE\ESA2021.txt", "98"],
+            ["f2", r.DISC_FILE_INDEX, "ESA2020.txt",
+             r"DATA\TOPOGRAPHY_CORRESPONDENCE\ESA2020.txt", "90"],
+        ]
+        with mock.patch.object(r, "_rows", return_value=rows) as patched:
+            items = r.list_index_files("MUPDB_sandbox")
+        sql = patched.call_args[0][1]
+        self.assertIn(r.DISC_FILE_INDEX, sql)
+        self.assertNotIn(r.DISC_FILE_RGB, sql)   # 缺省只列 Index 家族
+        self.assertEqual([item["display_name"] for item in items],
+                         ["ESA2021.txt", "ESA2020.txt"])
+        self.assertEqual(items[0]["family"], r.INDEX_FILE_FAMILY_LABELS[r.DISC_FILE_INDEX])
+        self.assertEqual(items[0]["path"],
+                         r"DATA\TOPOGRAPHY_CORRESPONDENCE\ESA2021.txt")
+        self.assertEqual(items[0]["size"], "98")
+        self.assertNotIn("duplicate_names", items[0])
+
+    def test_duplicate_display_name_marks_first_row_explicitly(self):
+        rows = [
+            ["id1", r.DISC_FILE_INDEX, "ESA2021.txt", "A", "1"],
+            ["id2", r.DISC_FILE_INDEX, "ESA2021.txt", "B", "2"],
+        ]
+        with mock.patch.object(r, "_rows", return_value=rows):
+            items = r.list_index_files("MUPDB_sandbox")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "id1")
+        self.assertEqual(items[0]["duplicate_names"], "1")
+
+    def test_blank_display_name_is_not_offered(self):
+        rows = [["id1", r.DISC_FILE_INDEX, "  ", "A", "1"],
+                ["id2", r.DISC_FILE_INDEX, "ESA2021.txt", "B", "2"]]
+        with mock.patch.object(r, "_rows", return_value=rows):
+            items = r.list_index_files("MUPDB_sandbox")
+        self.assertEqual([item["display_name"] for item in items], ["ESA2021.txt"])
+
+    def test_unknown_family_is_rejected_before_sql(self):
+        with self.assertRaises(ValueError):
+            r.list_index_files("MUPDB_sandbox", families=("NotAFamily",))
+
+    def test_db_failure_is_typed_error_not_empty_list(self):
+        with mock.patch.object(r, "_rows", side_effect=RuntimeError("boom")):
+            with self.assertRaises(r.IndexFileListError) as caught:
+                r.list_index_files("MUPDB_sandbox")
+        self.assertEqual(caught.exception.code, r.ImportCode.DB_GUARD)
+        self.assertIn("dbo.Files", caught.exception.message)
+
+
 class TestBuildPlan(unittest.TestCase):
     def test_three_row_plan_matches_golden_shape(self):
         with mock.patch.object(mw, "_query_rows", side_effect=fake_db(BASE_ROWS)):

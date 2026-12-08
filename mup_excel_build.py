@@ -7447,7 +7447,8 @@ def _skip_reason(sheet: str, skip_kind: str, tables: dict,
 
 
 def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
-                           timeout_min, poll_seconds, send_runner=None,
+                           timeout_min, poll_seconds, priority=None,
+                           send_runner=None,
                            on_progress=None, cancel_check=None):
     """链内「发送计算」步：一个宿主进程批量发送并守到终态（CFD / 综合）。
 
@@ -7544,6 +7545,9 @@ def _run_compute_send_step(step, *, kind, db, case, subjects, login, mode,
     if cancel_check is not None:
         # 既有测试替身的签名没有 cancel_check：只有真实调用方给出探针时才附加。
         runner_kwargs["cancel_check"] = cancel_check
+    if priority:
+        # 计算作业优先级：只有显式选择时才透传，缺省沿用 send_mod 的默认级别。
+        runner_kwargs["priority"] = priority
     try:
         receipt = runner(kind=kind, db=db, case=case, subjects=list(subjects),
                          login=login, mode=mode, timeout_min=timeout_min,
@@ -7681,6 +7685,7 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
               owner_login: Optional[str] = None,
               send_timeout_min: float = 240.0,
               send_poll_seconds: float = 20.0,
+              send_priority: Optional[str] = None,
               on_step_start: Optional[Callable] = None,
               on_step: Optional[Callable] = None,
               on_compute: Optional[Callable] = None,
@@ -8638,7 +8643,8 @@ def run_chain(excel_path: Path, db: str, apply: bool, out_dir: Path,
                 step_val, kind=kind_val, db=db, case=case_val,
                 subjects=subjects_val, login=(_send_login_value()),
                 mode=mode, timeout_min=send_timeout_min,
-                poll_seconds=send_poll_seconds, send_runner=send_runner,
+                poll_seconds=send_poll_seconds, priority=send_priority,
+                send_runner=send_runner,
                 on_progress=lambda payload: _publish_compute(stage_val, payload),
                 cancel_check=cancel_check)
         except Exception as exc:  # noqa: BLE001 —— 失败也要留下明确的步终态
@@ -10366,6 +10372,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="发送步等待集群作业终态的上限分钟数（缺省 240）")
     parser.add_argument("--send-poll-seconds", type=float, default=20.0,
                         help="发送宿主轮询作业状态的间隔秒数（缺省 20）")
+    parser.add_argument("--send-priority", default=None,
+                        help="计算作业优先级 VERYLOW/LOW/MEDIUM/HIGH/CRITICAL"
+                             "（缺省 MEDIUM；决定 MUP 把作业排进哪个队列档）")
     parser.add_argument("--recover-stale", action="store_true",
                         help="P1-12 方案 C：--apply 重跑同一 --out-dir 时，若上次 running 残留"
                              "被旧 manifest 证明是本链自己没跑完的半成品（likely_completed=false、"
@@ -10447,7 +10456,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                            send_login=args.send_login,
                            owner_login=args.owner_login,
                            send_timeout_min=args.send_timeout_min,
-                           send_poll_seconds=args.send_poll_seconds)
+                           send_poll_seconds=args.send_poll_seconds,
+                           send_priority=args.send_priority)
     except KeyboardInterrupt:
         print("[WARN] 全链执行被用户中断 (KeyboardInterrupt)")
         return EXIT_CHAIN

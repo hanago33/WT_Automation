@@ -276,9 +276,10 @@ class TestReceiptAndRedaction(unittest.TestCase):
                           env_extra={"FAKE_EVENTS": json.dumps([leaked])})
         expected_keys = {"schema", "kind", "ok", "dispatched", "exitCode", "reason", "db",
                          "case", "subject", "preflight", "host", "jobs",
-                         "events", "warnings", "redacted"}
+                         "events", "warnings", "redacted", "priority"}
         self.assertEqual(set(receipt.keys()), expected_keys)
         self.assertEqual(receipt["schema"], "mup-send-receipt/1")
+        self.assertEqual(receipt["priority"], "MEDIUM")
         self.assertTrue(receipt["redacted"])
         self.assertEqual(receipt["case"]["id"], CASE_ID)
         self.assertEqual(receipt["case"]["name"], "测试站")
@@ -391,6 +392,27 @@ class TestModes(unittest.TestCase):
         self.assertTrue(stage["envSeen"]["MUP_SEND_INSECURE_TLS"])
         self.assertTrue(any("MUP_SEND_INSECURE_TLS" in w for w in receipt["warnings"]),
                         receipt["warnings"])
+
+    def test_priority_defaults_to_medium_in_env_and_receipt(self):
+        receipt, _ = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_NOSUBMIT,
+                          env_extra={"FAKE_EXIT": "5"})
+        self.assertEqual(receipt["priority"], "MEDIUM")
+        self.assertTrue(receipt["events"][0]["envSeen"]["MUP_SEND_PRIORITY"])
+
+    def test_priority_selection_reaches_host_env(self):
+        for value, expected in (("high", "HIGH"), ("中", "MEDIUM"),
+                                ("VERYLOW", "VERYLOW"), ("CRITICAL", "CRITICAL")):
+            receipt, _ = _run(msh.KIND_CFD, _cfd_rows(), mode=msh.MODE_NOSUBMIT,
+                              priority=value,
+                              env_extra={"FAKE_EXIT": "5"})
+            self.assertEqual(receipt["priority"], expected)
+            self.assertTrue(receipt["events"][0]["envSeen"]["MUP_SEND_PRIORITY"])
+
+    def test_priority_rejects_unknown_value(self):
+        with self.assertRaises(ValueError):
+            msh.normalize_priority("SUPERHIGH")
+        self.assertEqual(msh.normalize_priority(None), "MEDIUM")
+        self.assertEqual(msh.normalize_priority("very-low"), "VERYLOW")
 
 
 # ---------------------------------------------------------------------------
@@ -1077,6 +1099,10 @@ class TestBatchEnv(unittest.TestCase):
         env = self._env(subject_ids=["", "   "])
         self.assertEqual(env["MUP_SEND_SUBJECT"], COMP_ID)
         self.assertNotIn("MUP_SEND_SUBJECTS", env)
+
+    def test_priority_written_to_batch_env(self):
+        self.assertEqual(self._env(priority="high")["MUP_SEND_PRIORITY"], "HIGH")
+        self.assertEqual(self._env()["MUP_SEND_PRIORITY"], "MEDIUM")
 
 
 class TestBatchFlow(unittest.TestCase):

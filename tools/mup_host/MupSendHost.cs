@@ -554,6 +554,10 @@ namespace MupSendHost
         public string HpcVersion = "";
         public string HpcApiMode = "";
         public bool InsecureTls;
+        // MUP 计算作业优先级（MeteodynTasks.Schedulers.TaskPriority 枚举名）。
+        // 以前宿主把枚举值写死成 0（=VERYLOW），因此自动化发出去的 CFD 永远是最
+        // 低优先级；现在由 MUP_SEND_PRIORITY 显式决定，默认 MEDIUM（MUP 常规级）。
+        public string Priority = "MEDIUM";
         public int TimeoutMinutes = 240;
         public int PollSeconds = 20;
         public bool NoSubmit;
@@ -566,6 +570,21 @@ namespace MupSendHost
         public string FetchFiles = "";
         public string FetchOutDir = "";
         public bool FetchOverwrite;
+
+        // 枚举名归一化：空值 → MEDIUM；只接受 MUP 的五个 TaskPriority 名字
+        // （大小写/空格/连字符不敏感）。非法值返回 null，由 LoadOptions 记问题。
+        public static string NormalizePriority(string value)
+        {
+            if (String.IsNullOrEmpty(value)) return "MEDIUM";
+            string text = value.Trim().ToUpperInvariant()
+                .Replace(" ", "").Replace("-", "").Replace("_", "");
+            if (text == "VERYLOW" || text == "很低" || text == "最低") return "VERYLOW";
+            if (text == "LOW" || text == "低") return "LOW";
+            if (text == "MEDIUM" || text == "NORMAL" || text == "中" || text == "中等") return "MEDIUM";
+            if (text == "HIGH" || text == "高") return "HIGH";
+            if (text == "CRITICAL" || text == "紧急" || text == "最高") return "CRITICAL";
+            return null;
+        }
     }
     internal sealed class HostRunner
     {
@@ -696,6 +715,7 @@ namespace MupSendHost
             _o.EventsPath = Env.Get("MUP_SEND_EVENTS");
             _o.LogPath = Env.Get("MUP_SEND_LOG");
             _o.InsecureTls = Env.Flag("MUP_SEND_INSECURE_TLS");
+            _o.Priority = HostOptions.NormalizePriority(Env.Get("MUP_SEND_PRIORITY"));
             _o.NoSubmit = Env.Flag("MUP_SEND_NOSUBMIT");
             _o.TimeoutMinutes = Env.Int("MUP_SEND_TIMEOUT_MIN", 240, 1);
             _o.PollSeconds = Env.Int("MUP_SEND_POLL_SEC", 20, 1);
@@ -725,6 +745,7 @@ namespace MupSendHost
                 if (_o.HpcPassword == null) problems.Add("MUP_SEND_HPC_PASSWORD (or MUP_HPC_PW) is required");
             }
             if (_o.VaultUri == null) problems.Add("MUP_SEND_VAULT_URI (or MUP_SB_VAULT) is required and has no default");
+            if (_o.Priority == null) problems.Add("MUP_SEND_PRIORITY must be one of VERYLOW/LOW/MEDIUM/HIGH/CRITICAL");
 
             if (_o.HpcTemplate == null) _o.HpcTemplate = "MTDJobs";
             if (_o.HpcVersion == null) _o.HpcVersion = "HPC_2019";
@@ -3104,7 +3125,19 @@ namespace MupSendHost
                     _log.Line("unexpected Start signature with " + ps.Length + " parameter(s)");
                     return false;
                 }
-                object priority = Enum.ToObject(ps[1].ParameterType, 0);
+                object priority;
+                try
+                {
+                    priority = Enum.Parse(ps[1].ParameterType, _o.Priority, true);
+                }
+                catch (ArgumentException)
+                {
+                    _log.Line("cannot map MUP_SEND_PRIORITY=" + _o.Priority
+                        + " to " + ps[1].ParameterType.FullName + "; refusing to start");
+                    return false;
+                }
+                _log.Line("Start(bool, " + ps[1].ParameterType.Name + ") with priority="
+                    + priority.ToString());
                 object result = start.Invoke(controller, new object[] { false, priority });
                 return result is bool && (bool)result;
             }

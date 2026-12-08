@@ -352,6 +352,7 @@ class MupProfileDialog(tk.Toplevel):
         self._test_running = False
         self._test_result: dict[str, Any] | None = None
         self._test_error = ""
+        self.mup_login_combo: ttk.Combobox | None = None
         self.vars: dict[str, tk.Variable] = {}
         self._build_ui()
         self.refresh_profiles()
@@ -470,6 +471,14 @@ class MupProfileDialog(tk.Toplevel):
         self._entry(mup_box, "安装目录", "mup_install_dir", row=0, width=46)
         self._entry(mup_box, "设置文件", "mup_settings", row=1, width=46)
         self._entry(mup_box, "登录名", "mup_login", row=0, col=2, width=20)
+        tk.Label(
+            mup_box,
+            text="MUP 登录名决定**新写入对象**的 OwnerId（已有对象归属不变）；"
+                 "必须是库内 dbo.Identities 里已有的 MUPUserObject，否则写者会"
+                 "fail-closed。下拉为这台机器记录/保存过的账号，也可以直接输入新账号。",
+            anchor="w", justify="left", fg="#64748b",
+            font=("Microsoft YaHei UI", 8), wraplength=620,
+        ).grid(row=2, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
         actions = tk.Frame(outer)
         actions.pack(fill=tk.X, pady=(10, 0))
@@ -495,7 +504,18 @@ class MupProfileDialog(tk.Toplevel):
         tk.Label(parent, text=label + "：", anchor="e").grid(row=row, column=col, sticky="e", padx=(0, 4), pady=2)
         var = tk.StringVar(value="")
         self.vars[key] = var
-        entry = tk.Entry(parent, textvariable=var, width=width, state=state)
+        if key == "mup_login" and mp is not None:
+            # 账号记忆：可下拉选择之前用过/保存过的 MUP 登录名，也可直接输入。
+            # 账号是 OwnerId 的解析值，不是口令，落 mup_profiles.json 无敏感风险。
+            try:
+                values = mp.known_mup_logins()
+            except Exception:  # noqa: BLE001
+                values = []
+            entry = ttk.Combobox(parent, textvariable=var, values=values,
+                                 width=max(8, int(width) - 2))
+            self.mup_login_combo = entry
+        else:
+            entry = tk.Entry(parent, textvariable=var, width=width, state=state)
         if state == "readonly":
             entry.configure(disabledforeground="#0f172a")
         entry.grid(row=row, column=col + 1, sticky="w", padx=(0, 12), pady=2)
@@ -622,6 +642,16 @@ class MupProfileDialog(tk.Toplevel):
             messagebox.showerror("保存失败", str(exc), parent=self)
             return False
         name = self.current_profile["name"]
+        login = str(self.vars.get("mup_login").get() if self.vars.get("mup_login")
+                    else "").strip()
+        if login:
+            try:
+                values = mp.remember_mup_login(login)
+                if self.mup_login_combo is not None:
+                    self.mup_login_combo.configure(values=values)
+            except Exception as exc:  # noqa: BLE001 —— 记忆失败不影响配置本身
+                self.status_var.set("配置已保存；账号记忆写入失败：{}".format(exc))
+                return True
         self.refresh_profiles(select=name)
         self.status_var.set("已保存（写入 WT 覆盖层，不改 MUP 原配置）。")
         return True

@@ -241,5 +241,45 @@ class TestSecretPath(unittest.TestCase):
         self.assertEqual(dlg.secret_kind_for("other_secret"), "other")
 
 
+class TestMupLoginMemoryCombo(unittest.TestCase):
+    """登录名格子必须是可编辑下拉：列出记录过的账号，也允许直接输新账号。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import sys
+        import tkinter as tk
+        from tkinter import ttk
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from _tk_support import shared_tk_root
+        cls.tk = tk
+        cls.ttk = ttk
+        cls.tk_root, cls.root = shared_tk_root()
+
+    def test_mup_login_field_is_editable_combo_with_memory_values(self):
+        dialog = object.__new__(dlg.MupProfileDialog)
+        dialog.vars = {}
+        dialog.mup_login_combo = None
+        frame = self.tk.Frame(self.root)
+        self.addCleanup(frame.destroy)
+        with mock.patch.object(dlg.mp, "known_mup_logins",
+                               return_value=["20251080", "ZhangSan"]):
+            entry = dialog._entry(frame, "登录名", "mup_login", row=0, col=2)
+        self.assertIs(dialog.mup_login_combo, entry)
+        self.assertEqual(list(entry.cget("values")), ["20251080", "ZhangSan"])
+        # 不是 readonly：操作员可以直接敲一个库里已有的新账号（写者会失败即闭）
+        self.assertEqual(str(entry.cget("state")), "normal")
+        self.assertEqual(dialog.vars["mup_login"].get(), "")
+
+    def test_other_fields_stay_plain_entries(self):
+        dialog = object.__new__(dlg.MupProfileDialog)
+        dialog.vars = {}
+        dialog.mup_login_combo = None
+        frame = self.tk.Frame(self.root)
+        self.addCleanup(frame.destroy)
+        entry = dialog._entry(frame, "数据库", "db_database", row=0, col=0)
+        self.assertNotIsInstance(entry, self.ttk.Combobox)
+        self.assertIsNone(dialog.mup_login_combo)
+
+
 if __name__ == "__main__":
     unittest.main()

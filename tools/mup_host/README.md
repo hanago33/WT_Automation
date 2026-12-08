@@ -64,6 +64,7 @@ build_host.bat
 | `MUP_SEND_HPC_VERSION` | 否 | `HPC_2019` | 枚举名必须存在（本机 MUP 1.10.1 有 `HPC_2012` / `HPC_2016` / `HPC_2019`） |
 | `MUP_SEND_HPC_API_MODE` | 否 | `MICROSOFT` | 枚举名必须存在（`MICROSOFT` / `METEODYN`） |
 | `MUP_SEND_INSECURE_TLS` | 否 | `0` | `1` 才接受自签证书，并打印警告；默认 `0` |
+| `MUP_SEND_PRIORITY` | 否 | `MEDIUM` | 计算作业优先级：`VERYLOW` / `LOW` / `MEDIUM` / `HIGH` / `CRITICAL`（MUP `TaskPriority` 枚举名；以前写死 `0`＝`VERYLOW`，自动化发的作业永远最低） |
 | `MUP_SEND_TIMEOUT_MIN` | 否 | `240` | 保活超时（分钟） |
 | `MUP_SEND_POLL_SEC` | 否 | `20` | 保活轮询间隔（秒），最小 1 |
 | `MUP_SEND_NOSUBMIT` | 否 | `0` | `1`：装配并注册 controller，但**不 Add**；退出码 5 |
@@ -176,10 +177,10 @@ build_host.bat
    （用 `Expression.TypeIs` 构造 `Func<MTDComputationObject,bool>`，**不用 `o => true`**）；
 6. `dispatcher.Add(cfd, true, false, out errors)` **只调用一次**；
 7. 从返回的 controller 用 `SafeParentsToList()` 取高程父：
-   * 有高程父：**只** `Start(false, 0)` 高程父；CFD 子由框架的
+   * 有高程父：**只** `Start(false, <TaskPriority>)` 高程父；CFD 子由框架的
      `OnElevationHPCIdReceived` 自动提交（宿主不手动 Start CFD、不二次 Add）；
    * 0 个父：按 `PrepareCFDBase` 条件 A 的 standalone 分支，直接
-     `Start(false, 0)` CFD 控制器（`start` 事件 `target=cfd`）；
+     `Start(false, <TaskPriority>)` CFD 控制器（`start` 事件 `target=cfd`）；
    * 多个父但没有一个类型名含 `Elevation`：仍 fail-closed（不猜）；
 8. 保活轮询，直到高程 + CFD 都终态。
 
@@ -199,7 +200,7 @@ build_host.bat
 5. **Add 之前**做只读 SQL 前置检查（见 §7），不通过 → `rc=2`，不 Add；
 6. 注册 `WRAAnalysis.Controller.WRAAnalysisController`，条件 `o is MTDWRAAnalysisObject`；
 7. `dispatcher.Add(wra, true, false, out errors)` 只调用一次；
-8. **没有高程父链**：对返回的 `MTDComputationControllerObject` 直接 `Start(false, 0)`；
+8. **没有高程父链**：对返回的 `MTDComputationControllerObject` 直接 `Start(false, <TaskPriority>)`；
 9. 保活轮询直到综合到终态。
 
 ### 6.3 `fetch`（服务器库结果文件 → 本地）
@@ -288,6 +289,7 @@ set MUP_SEND_HPC_LOGIN=<集群账号>
 set MUP_SEND_HPC_PASSWORD=<集群口令>
 rem 可选：
 rem set MUP_SEND_INSECURE_TLS=1     （集群用自签证书时才加）
+rem set MUP_SEND_PRIORITY=MEDIUM    （VERYLOW/LOW/MEDIUM/HIGH/CRITICAL；缺省 MEDIUM）
 rem set MUP_SEND_TIMEOUT_MIN=240
 rem set MUP_SEND_EVENTS=%TEMP%\mup_send_events.jsonl
 rem set MUP_SEND_LOG=%TEMP%\mup_send.log
@@ -357,7 +359,7 @@ bin\MupSendHost.exe
   宿主提前退出 → CFD 永远不会被提交。所以保活轮询是必须的。
 * **没有高程父的 CFD 走 standalone 分支**。MUP 的 `PrepareCFDBase` 在
   Case 里已有任一 CFD 带结果文件（条件 A）时会跳过高程、把父作业号传 `-1`，
-  此时由 CFD 控制器自己提交。宿主对 0 个父调用 `Start(false, 0)`（`start` 事件
+  此时由 CFD 控制器自己提交。宿主对 0 个父调用 `Start(false, <TaskPriority>)`（`start` 事件
   `target=cfd`）；多父但没有一个类型名含 `Elevation` 时仍 `rc=2`，不在多父里猜。
   该分支需内网真机验证：HPC 是否接受无父作业、`Start` 返回 false 但 Status=4
   （已在运行）按成功处理、Status=1（未启动）则快速失败。
