@@ -16489,7 +16489,7 @@ class LauncherApp:
         if v_var is None:
             return
         cur = str(v_var.get() or "").strip()
-        initial_dir = cur if cur and os.path.isdir(cur) else "H:/ProgramData/Meteodyn"
+        initial_dir = self._vault_picker_initial_dir(cur)
         chosen = filedialog.askdirectory(
             title="选择分步执行共用 Vault 目录", initialdir=initial_dir,
             parent=getattr(self, "root", None))
@@ -17213,11 +17213,27 @@ class LauncherApp:
             return ""
         return str(value or "").strip()
 
+    @staticmethod
+    def _vault_picker_initial_dir(current=""):
+        """Vault 目录选择器的起始目录：优先当前值，其次 MUP 数据根（mup_paths 唯一 owner）。
+
+        探测失败或目录不存在时返回空串，让对话框用系统默认，绝不写死本机盘符。
+        """
+        cur = str(current or "").strip()
+        if cur and os.path.isdir(cur):
+            return cur
+        try:
+            import mup_paths
+            root = str(mup_paths.data_root() or "")
+        except Exception:  # noqa: BLE001 —— 解析失败不影响功能，退回系统默认
+            return ""
+        return root if root and os.path.isdir(root) else ""
+
     def _datalayer_ask_vault(self, label, db):
         """选择写入用 vault 根（气象/地形两处文件落点）。
 
         · 主库：预填配对 vault；FTP 地址用单行输入框（目录选择器认不了 URI）。
-        · 副本库：预填配对值（若有），否则沿用 H:/ProgramData/Meteodyn 起始目录；
+        · 副本库：预填配对值（若有），否则沿用 MUP 数据根（`mup_paths.data_root()`）起始目录；
           写者仍会 fail-closed 拒绝指向生产 vault 的本地目录。
         """
         is_prod = not self._datalayer_db_is_copy(db)
@@ -17234,7 +17250,7 @@ class LauncherApp:
                 return ""
             if value.strip():
                 return value.strip()
-        initial_dir = hint if hint and os.path.isdir(hint) else "H:/ProgramData/Meteodyn"
+        initial_dir = self._vault_picker_initial_dir(hint)
         value = filedialog.askdirectory(
             title=title, initialdir=initial_dir, parent=getattr(self, "root", None))
         return str(value or "").strip()

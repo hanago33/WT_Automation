@@ -102,7 +102,10 @@ __all__ = [
 DISC_LARGEPARK_FILE = "MTDWRAAnalysisLargeParkFile"
 DISC_TURBINE_ELEMENT = "MTDElementWindTurbine"
 DEFAULT_PARK_NAME = "场区 1"
-DEFAULT_DATA_ROOT = r"H:\ProgramData\Meteodyn\MUP"
+# MUP 数据根缺省：解析顺序（env → ini → 盘符探测 → 平台默认）归 mup_paths，
+# 这里不写死本机盘符。mup_paths.data_root() 即使目录不存在也返回字符串，
+# 由使用方按需 isdir 判断。
+DEFAULT_DATA_ROOT = mup_paths.data_root()
 
 # MUP 的 GeoJSON 外环是站点投影米制坐标；闭合容差与坐标量级来自场区读侧契约。
 CLOSURE_TOLERANCE_M = 1e-6

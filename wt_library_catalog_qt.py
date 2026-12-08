@@ -61,7 +61,8 @@ DOMAIN_GEODATA = "geodata"
 DOMAIN_TURBINE = "turbine"
 
 
-def _make_item(text: str, user_id: str = "", align: int = Qt.AlignmentFlag.AlignLeft) -> "QTableWidgetItem":
+def _make_item(text: str, user_id: str = "", align: Optional[int] = None) -> "QTableWidgetItem":
+    align = Qt.AlignmentFlag.AlignLeft if align is None else align
     item = QTableWidgetItem(str(text))
     item.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
     item.setTextAlignment(int(align) | Qt.AlignmentFlag.AlignVCenter)
