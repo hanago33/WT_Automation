@@ -35,6 +35,19 @@
 
   // Initialize
   document.addEventListener("DOMContentLoaded", () => {
+    if (!window.DOCS_WORKSPACES && !window.DOCS_DATA) {
+      const body = document.getElementById("markdownBody");
+      if (body) {
+        body.innerHTML = `<div style="padding:48px;max-width:760px;line-height:1.8;font-family:var(--font-sans)">
+          <h2>未找到文档索引</h2>
+          <p>缺少 <code>docs/viewer/docs-data.js</code>。请先运行仓库根目录的
+          <code>启动文档阅读器.bat</code>，或手动执行：</p>
+          <pre style="background:#f5f5f5;padding:12px;border-radius:6px">py -3.11 docs/viewer/build_data.py</pre>
+          <p>生成索引后刷新本页即可。</p>
+        </div>`;
+      }
+      return;
+    }
     initTheme();
     initFontSize();
     initMermaid();
