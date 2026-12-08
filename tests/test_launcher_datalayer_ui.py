@@ -784,5 +784,46 @@ class TestDatalayerProjectParamPrefill(unittest.TestCase):
         self.assertEqual(ask.call_args.kwargs["initialvalue"], "50")
 
 
+class TestDatalayerDlgQtRouting(unittest.TestCase):
+    """_datalayer_dlg 在 Qt 模态内部改走 QMessageBox，无 Qt 模态时回退 Tk。"""
+
+    def test_datalayer_dlg_routes_to_qt_modal_when_modal_exists(self):
+        import wt_theme_qt
+        if not wt_theme_qt.is_qt_available():
+            self.skipTest("PySide6 不可用")
+        from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+
+        wt_theme_qt.ensure_qapplication()
+        modal = QWidget()
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = None
+        try:
+            with mock.patch.object(wt_theme_qt, "is_qt_available", return_value=True), \
+                 mock.patch.object(QApplication, "activeModalWidget", return_value=modal), \
+                 mock.patch.object(QMessageBox, "critical", return_value=QMessageBox.StandardButton.Ok) as m_crit, \
+                 mock.patch.object(WT_Launcher.messagebox, "showerror") as m_tk_err:
+                app._datalayer_dlg("showerror", "测试标题", "测试消息")
+            m_crit.assert_called_once_with(modal, "测试标题", "测试消息")
+            m_tk_err.assert_not_called()
+        finally:
+            modal.close()
+
+    def test_datalayer_dlg_falls_back_to_tk_without_modal(self):
+        import wt_theme_qt
+        if not wt_theme_qt.is_qt_available():
+            self.skipTest("PySide6 不可用")
+        from PySide6.QtWidgets import QApplication
+
+        wt_theme_qt.ensure_qapplication()
+        app = object.__new__(WT_Launcher.LauncherApp)
+        app.root = None
+        with mock.patch.object(wt_theme_qt, "is_qt_available", return_value=True), \
+             mock.patch.object(QApplication, "activeModalWidget", return_value=None), \
+             mock.patch.object(WT_Launcher.messagebox, "showerror", return_value="ok") as m_tk_err:
+            res = app._datalayer_dlg("showerror", "测试标题", "测试消息")
+        self.assertEqual(res, "ok")
+        m_tk_err.assert_called_once_with("测试标题", "测试消息", parent=None)
+
+
 if __name__ == "__main__":
     unittest.main()

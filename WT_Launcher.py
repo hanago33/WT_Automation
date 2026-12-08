@@ -17074,7 +17074,20 @@ class LauncherApp:
     _ELEMENT_KIND_LABEL = {"mast": "测风点", "turbine": "风机", "result": "结果点"}
 
     def _datalayer_dlg(self, kind, label, message, **kwargs):
-        """统一弹窗出口（parent 用 root，与气象/风机/地形范式一致）。"""
+        """统一弹窗出口：Qt 模态里走 Qt（否则 Tk 弹窗会被 Qt 抢焦点/重入）。"""
+        try:
+            import wt_theme_qt as _qt
+            if _qt.is_qt_available():
+                from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+                modal = QApplication.activeModalWidget()
+                if isinstance(modal, QWidget):
+                    fn = {"showerror": QMessageBox.critical,
+                          "showwarning": QMessageBox.warning,
+                          "showinfo": QMessageBox.information}.get(kind)
+                    if fn is not None:
+                        return fn(modal, label, message)
+        except Exception:  # noqa: BLE001 —— 任何异常都退回 Tk，不改变既有语义
+            pass
         return getattr(messagebox, kind)(label, message,
                                          parent=getattr(self, "root", None), **kwargs)
 
