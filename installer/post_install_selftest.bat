@@ -105,7 +105,7 @@ if exist "%APP%\WT_Launcher.py" (
 rem ---------- 8. LocalDB connectivity ----------
 echo [8/9] LocalDB connectivity (warn only)
 pushd "%APP%" >nul 2>&1
-"%PY%" -c "import mup_sql;print('      OK -',mup_sql.run_sql('SELECT DB_NAME()'))" 2>nul
+"%PY%" -c "import mup_sql;print('      OK -',mup_sql.run_sql('MUPLocalDb','SELECT DB_NAME()'))" 2>nul
 if errorlevel 1 (
     echo       WARN - cannot query LocalDB. Start MUP once and re-run.
     echo       note: this is expected on a fresh machine before MUP first launch.

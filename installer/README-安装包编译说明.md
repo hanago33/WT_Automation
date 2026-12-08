@@ -13,7 +13,7 @@
 |---|---|---|---|
 | 1 | **Inno Setup 6** | 官网免费下载 `innosetup-6.x.x.exe`，装到内网机 | 随便，用来编译 |
 | 2 | **payload\app** | 在内网仓库根执行 `python installer\准备payload.py` 自动生成 | `installer\payload\app\` |
-| 3 | **payload\python311** | 把 `D:\wt_python311` **整个目录**复制过来 | `installer\payload\python311\` |
+| 3 | **payload\python311** | 把内网当前使用的便携 Python 目录**整个复制**过来（实测为 `D:\wt_python`；若 `D:\wt_python311` 不存在就用它） | `installer\payload\python311\` |
 | 4 | **payload\sqlcmd** | 从 `sqlcmd-v1.10.0.zip` 里取两个 MSI | `installer\payload\sqlcmd\` |
 | 5 | **管理员账号** | 编译不需要；安装时需要 | — |
 
@@ -45,14 +45,17 @@ cd D:\WT_Automation          # 内网仓库路径按实际改
 python installer\准备payload.py
 ```
 
-输出类似：
+输出类似（文件数随仓库跟踪总数变化，**以体积 226.5 MB 为准**）：
 
 ```
-tracked: 1804  selected: 605  excluded: 1200
+tracked: 1363  selected: 612  excluded: 1197
   (control_maps/recordings excluded; add --with-recordings to include)
   [required] added untracked: tools/mup_host/bin/MupSendHost.exe
-payload/app ready: 605 files, 226.5 MB
+payload/app ready: 612 files, 226.5 MB
 ```
+
+外网仓库跟踪 1804 个文件、内网 1363 个，所以 `tracked/selected` 数字会不同；
+只要最终体积接近 226.5 MB、且日志里出现 `[required] added untracked: ...MupSendHost.exe`，就说明打包完整。
 
 然后确认 payload 结构：
 
@@ -167,7 +170,12 @@ python apply_release.py D:\WT_Automation
 | MSI | 参数 |
 |---|---|
 | `msodbcsql18-*.msi` | `IACCEPTMSODBCSQLLICENSETERMS=YES` |
-| `MsSqlCmdLnUtils-*.msi` | `IACCEPTSQLNCLILICENSETERMS=YES` |
+| `MsSqlCmdLnUtils-*.msi` | `IACCEPTMSSQLCMDLNUTILSLICENSETERMS=YES` |
+
+> 2026-12-08 内网已校准（WindowsInstaller COM 读 Property 表 + 全文扫描确认）：
+> - `msodbcsql18` 的许可属性确实是 `IACCEPTMSODBCSQLLICENSETERMS`，原脚本正确；
+> - `MsSqlCmdLnUtils` 的正确属性名是 **`IACCEPTMSSQLCMDLNUTILSLICENSETERMS`**，
+>   原脚本写的 `IACCEPTSQLNCLILICENSETERMS` **是错的**，已同步修正 `wt_setup.iss` 第 213 行。
 
 **验证方法**：
 
@@ -186,10 +194,12 @@ echo $LASTEXITCODE        # 0 = 成功
 
 ```powershell
 where sqlcmd
-# 期望 C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\SQLCMD.EXE
+# 内网实测：C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\180\Tools\Binn\SQLCMD.EXE
+# 版本目录是 180，不是示例里的 170
 ```
 
-如果路径不同（比如装在非 C 盘），在 `DetectSqlcmd()` 的 `Base` 变量里加候选路径。
+`DetectSqlcmd()` 遍历 `ODBC\<版本>\Tools\Binn`（`FindFirst('*')`），能自动发现 180，**无需改动**。
+如果装在非 C 盘，在该函数的 `Base` 变量里加候选路径。
 
 ### 3. LocalDB 连通性与 `-C`
 
@@ -200,7 +210,11 @@ where sqlcmd
 ```
 
 - **返回 `MUPLocalDb`** → 不用改代码
-- **报证书错误**（ODBC 18 默认强制加密）→ 需要在 `mup_sql.py:347` 的 argv 里加 `-C`，这是 1 行改动，属于批次 2
+- **报证书错误**（ODBC 18 默认强制加密）→ 需要在 `mup_sql.py:347` 的 argv 里加 `-C`，这是 1 行改动
+
+> 2026-12-08 内网实测：
+> `"%MUP_SQLCMD%" -S "(localdb)\Meteodyn" -d MUPLocalDb -E -b -h -1 -W -s "|" -Q "SELECT DB_NAME()"`
+> 返回 `MUPLocalDb`，退出码 0，**无证书错误** → **不需要在 `mup_sql.py` 加 `-C`**，无需代码改动。
 
 自检脚本第 8 项已经覆盖这个检查（WARN 级，不阻断安装）。
 

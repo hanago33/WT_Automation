@@ -84,10 +84,15 @@ def skipped_file(name: str) -> bool:
 
 
 def tracked_files(repo: str) -> list[str]:
-    """返回 git 跟踪的相对路径；非 git 仓库时返回空列表。"""
+    """返回 git 跟踪的相对路径；非 git 仓库时返回空列表。
+
+    必须带 ``-c core.quotepath=false``：Git 默认会把非 ASCII 路径转义成
+    八进制（如 \\346\\234\\254），这里不做转换就会被当成不存在的文件，
+    导致中文名源码（启动脚本、中文命名的 .py）静默漏包。
+    """
     try:
         out = subprocess.run(
-            ["git", "-C", repo, "ls-files"],
+            ["git", "-c", "core.quotepath=false", "-C", repo, "ls-files"],
             capture_output=True, text=True, encoding="utf-8", timeout=180,
         )
         if out.returncode == 0:

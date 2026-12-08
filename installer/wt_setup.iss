@@ -163,11 +163,14 @@ begin
          'set "SCRIPT=%~dp0WT_Launcher.py"' + #13#10 +
          'if not exist "%PYW%" set "PYW=%PY%"' + #13#10 +
          'if not exist "%PYW%" goto nopython' + #13#10 +
+         'rem anti-loop: elevated relaunch carries --elevated, so never re-elevate' + #13#10 +
+         'if "%~1"=="--elevated" goto run' + #13#10 +
          'net session >nul 2>&1' + #13#10 +
          'if errorlevel 1 (' + #13#10 +
-         '    powershell -NoProfile -Command "Start-Process -FilePath ''%~f0'' -Verb RunAs" >nul 2>&1' + #13#10 +
+         '    powershell -NoProfile -Command "Start-Process -FilePath ''%~f0'' -ArgumentList ''--elevated'' -Verb RunAs" >nul 2>&1' + #13#10 +
          '    exit /b 0' + #13#10 +
          ')' + #13#10 +
+         ':run' + #13#10 +
          'start "" "%PYW%" "%SCRIPT%"' + #13#10 +
          'exit /b 0' + #13#10 +
          ':nopython' + #13#10 +
@@ -207,9 +210,9 @@ begin
   { 1) ODBC Driver 18 必须先于命令行工具安装 }
   InstallMsiByPrefix('msodbcsql', 'IACCEPTMSODBCSQLLICENSETERMS=YES');
   { 2) 经典 ODBC sqlcmd + bcp }
-  InstallMsiByPrefix('mssqlcmdlnutils', 'IACCEPTSQLNCLILICENSETERMS=YES');
+  InstallMsiByPrefix('mssqlcmdlnutils', 'IACCEPTMSSQLCMDLNUTILSLICENSETERMS=YES');
 
-  { 3) 探测实际安装路径；写 HKLM 由 [Registry] 的 {code:GetSqlcmdPath} 完成 }
+  { 3) Detect sqlcmd install path; HKLM value written by GetSqlcmdPath from [Registry] }
   SqlcmdFound := DetectSqlcmd();
   if SqlcmdFound = '' then
   begin

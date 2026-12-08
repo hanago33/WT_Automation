@@ -44,13 +44,18 @@ if exist "%PORTABLE%\python.exe" (
     )
 )
 
+rem 防提权死循环：提权重启时带 --elevated，被拉起的高权限实例直接进入运行段。
+rem 原因：net session 依赖 Server/LanmanServer 服务，桌面机常未启动，
+rem 即使进程已提权也会判失败，导致反复 RunAs。带标记后最多只多一次 UAC。
+if /i "%~1"=="--elevated" goto :run
+
 net session >nul 2>&1
 if errorlevel 1 (
     echo Requesting administrator privileges...
     if defined PYW (
         powershell -NoProfile -Command "Start-Process -FilePath '%PYW%' -ArgumentList '%PYW_ARGS% \"%SCRIPT%\"' -Verb RunAs" >nul 2>&1
     ) else (
-        powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs" >nul 2>&1
+        powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '--elevated' -Verb RunAs" >nul 2>&1
     )
     if errorlevel 1 (
         echo.
@@ -62,6 +67,7 @@ if errorlevel 1 (
     exit /b 0
 )
 
+:run
 if defined PYW (
     start "" "%PYW%" %PYW_ARGS% "%SCRIPT%" >> "%BOOT_LOG%" 2>&1
     exit /b 0
