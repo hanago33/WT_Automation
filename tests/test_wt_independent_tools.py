@@ -340,3 +340,49 @@ def test_parse_float_text():
     assert it.parse_float_text("") is None
     assert it.parse_float_text("abc") is None
     assert it.parse_float_text(None) is None
+
+
+def test_apply_parsed_mast_reads_runtime_config(tmp_path):
+    try:
+        from tests._tk_support import shared_tk_root
+    except ImportError:
+        from _tk_support import shared_tk_root
+
+    tk, root = shared_tk_root()
+    tim_path = str(tmp_path / "M1-tim.txt")
+    ti_path = str(tmp_path / "M1-TI.txt")
+    tis_path = str(tmp_path / "M1-TISD.txt")
+
+    app = object.__new__(it.IndependentToolsApp)
+    app.var_mast_name = tk.StringVar(master=root)
+    app.var_mast_lat = tk.StringVar(master=root)
+    app.var_mast_lon = tk.StringVar(master=root)
+    app.var_mast_elev = tk.StringVar(master=root)
+    app.var_mast_height = tk.StringVar(master=root)
+    app.var_mast_tim = tk.StringVar(master=root)
+    app.var_mast_ti = tk.StringVar(master=root)
+    app.var_mast_tisd = tk.StringVar(master=root)
+    app._parsed_masts = [{
+        "runtime_config": {
+            "mastName": "M1",
+            "latitude": "31.2",
+            "longitude": "121.4",
+            "elevation": "50",
+            "hubHeight": "125",
+            "mastImportFilePath": tim_path,
+            "tiFilePath": ti_path,
+            "tisFilePath": tis_path,
+        },
+        "text_overrides": {},
+        "path_prefix_overrides": {},
+    }]
+    app._apply_parsed_mast(0)
+
+    assert app.var_mast_name.get() == "M1"
+    assert app.var_mast_lat.get() == "31.2"
+    assert app.var_mast_lon.get() == "121.4"
+    assert app.var_mast_elev.get() == "50"
+    assert app.var_mast_height.get() == "125"
+    assert app.var_mast_tim.get() == tim_path
+    assert app.var_mast_ti.get() == ti_path
+    assert app.var_mast_tisd.get() == tis_path

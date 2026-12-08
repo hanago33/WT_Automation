@@ -920,7 +920,10 @@ class IndependentToolsApp:
                 "从项目文件夹解析", "该目录下未解析到测风塔（03-测风塔数据）。", parent=self.root)
             return
         self._parsed_masts = entries
-        names = [str(e.get("mastName") or "(未命名)") for e in entries]
+        names = [
+            str(((e or {}).get("runtime_config") or {}).get("mastName") or "(未命名)")
+            for e in entries
+        ]
         self.cmb_masts.config(values=names, state="readonly")
         self.cmb_masts.current(0)
         self._apply_parsed_mast(0)
@@ -933,15 +936,16 @@ class IndependentToolsApp:
         if not (0 <= index < len(self._parsed_masts)):
             return
         ent = self._parsed_masts[index]
-        self.var_mast_name.set(str(ent.get("mastName") or ""))
+        rc = (ent or {}).get("runtime_config") or {}
+        self.var_mast_name.set(str(rc.get("mastName") or ""))
         for var, key in ((self.var_mast_lat, "latitude"),
                          (self.var_mast_lon, "longitude"),
                          (self.var_mast_elev, "elevation"),
                          (self.var_mast_height, "hubHeight")):
-            var.set(str(ent.get(key) or ""))
-        self.var_mast_tim.set(str(ent.get("mastImportFilePath") or ""))
-        self.var_mast_ti.set(str(ent.get("tiFilePath") or ""))
-        self.var_mast_tisd.set(str(ent.get("tisFilePath") or ""))
+            var.set(str(rc.get(key) or ""))
+        self.var_mast_tim.set(str(rc.get("mastImportFilePath") or ""))
+        self.var_mast_ti.set(str(rc.get("tiFilePath") or ""))
+        self.var_mast_tisd.set(str(rc.get("tisFilePath") or ""))
 
     def run_weather_import(self):
         import mup_weather_import

@@ -241,6 +241,87 @@ class BatchHelpersTests(unittest.TestCase):
                      if bqt.is_weather_tim_candidate(f)]
             self.assertEqual([f.name for f in found], accepted)
 
+    def test_probe_weather_from_workdir_reads_runtime_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            coord = root / "03-WT输入" / "01-测风塔及机位点坐标"
+            mast_dir = root / "03-WT输入" / "03-测风塔数据" / "M1"
+            coord.mkdir(parents=True)
+            mast_dir.mkdir(parents=True)
+            (coord / "CFT信息.txt").write_text("M1 121.4 31.2 50 125\n", encoding="utf-8")
+            tim_file = mast_dir / "M1-tim.txt"
+            tim_file.write_text(
+                "Latitude = N 31.2\n"
+                "Longitude = E 121.4\n"
+                "Elevation = 50\n"
+                "Date\tCh2_Anem_180.00m_SE_Avg_m/s\n"
+                "2024-01-01 00:00\t6.5\n",
+                encoding="utf-8",
+            )
+            rows = bqt.probe_weather_from_workdir(root)
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["name"], "M1")
+            self.assertEqual(row["lon"], "121.4")
+            self.assertEqual(row["lat"], "31.2")
+            self.assertEqual(row["elev"], "50")
+            self.assertEqual(row["height"], "180")
+            self.assertEqual(Path(row["tim_path"]), tim_file)
+            self.assertTrue(row["status"].startswith("就绪"))
+            self.assertTrue(row["ok"])
+
+    def test_probe_weather_from_workdir_flags_missing_measure_height(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            coord = root / "03-WT输入" / "01-测风塔及机位点坐标"
+            mast_dir = root / "03-WT输入" / "03-测风塔数据" / "M1"
+            coord.mkdir(parents=True)
+            mast_dir.mkdir(parents=True)
+            (coord / "CFT信息.txt").write_text("M1 121.4 31.2 50 125\n", encoding="utf-8")
+            tim_file = mast_dir / "M1-tim.txt"
+            tim_file.write_text(
+                "Latitude = N 31.2\n"
+                "Longitude = E 121.4\n"
+                "Elevation = 50\n"
+                "Date\tTemp 2 m\n"
+                "2024-01-01 00:00\t12.0\n",
+                encoding="utf-8",
+            )
+            rows = bqt.probe_weather_from_workdir(root)
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertNotEqual(row["height"], "125")
+            self.assertEqual(row["height"], "")
+            self.assertIn("缺测量高度", row["status"])
+
+    def test_weather_measure_height_prefers_config_xml_for_internal_tim(self):
+        xml_text = (
+            '<?xml version="1.0"?>\n'
+            '<XMLSettings>\n'
+            '  <Separator>4</Separator> <HeaderLineNumber>3</HeaderLineNumber> '
+            '<FirstDataLineNumber>4</FirstDataLineNumber>\n'
+            '  <SelectedEncoding>US-ASCII</SelectedEncoding> '
+            '<DoesDateAndTimeShareColumn>true</DoesDateAndTimeShareColumn>\n'
+            '  <DefaultHeight>140</DefaultHeight> '
+            '<DateTimeFormat>yyyy/MM/dd HH:mm</DateTimeFormat>\n'
+            '  <Columns>\n'
+            '    <ColumnsSettings><Header>Ch1_Anem_140m_Avg_Rivesed [m/s]</Header>'
+            '<DataSens>44</DataSens><Height /></ColumnsSettings>\n'
+            '    <ColumnsSettings><Header>Ch13_Vane_138m_N_Avg_Rivesed [°]</Header>'
+            '<DataSens>92</DataSens><Height /></ColumnsSettings>\n'
+            '  </Columns>\n'
+            '</XMLSettings>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            tim_file = p / "M1.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            xml_file = p / "M1配置信息.xml"
+            xml_file.write_text(xml_text, encoding="utf-8")
+            h, note = bqt.weather_measure_height(tim_file, str(xml_file))
+            self.assertEqual(h, 140.0)
+            self.assertIsInstance(note, str)
+
 
 @unittest.skipUnless(_HAS_QT, "PySide6 不可用，跳过批量工作台 Qt 测试")
 class BatchWorkbenchQtTests(unittest.TestCase):

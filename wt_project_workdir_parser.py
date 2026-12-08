@@ -1722,7 +1722,11 @@ def diagnose_project_work_dir(work_dir):
 def parse_all_masts(work_dir, project_params=None, flow_path=None):
     """
     多塔展开：对 CFT信息.txt 每一行产出一套覆盖映射。
-    返回 list[dict]，每项同 parse_project_work_dir 返回结构，额外含 mastName。
+    返回 list[dict]，每项同 parse_project_work_dir 返回结构
+    （`runtime_config` / `text_overrides` / `path_prefix_overrides`）；
+    塔名、经纬度、海拔、轮毂高与 tim/TI/TISD 文件路径都在 `runtime_config` 内
+    （`mastName` / `latitude` / `longitude` / `elevation` / `hubHeight` /
+    `mastImportFilePath` / `tiFilePath` / `tisFilePath`），顶层没有这些键。
     若无 CFT信息.txt，则返回单元素列表（原单塔逻辑）。
     """
     work_dir = (work_dir or "").strip().rstrip("\\/")

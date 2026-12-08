@@ -212,31 +212,97 @@ def probe_weather_tim_item(file_path: str | Path) -> dict[str, Any]:
     return row
 
 
+def weather_measure_height(tim_path: str | Path, config_xml: str = "") -> tuple[Optional[float], str]:
+    """测风塔气象测量高度裁决（唯一口径）。
+
+    返回 (height, note)：
+      · 可读文本 tim → 取表头风速通道高度（owner: wt_project_workdir_parser.tim_measurement_height）；
+      · 内部 .tim（无文本表头）→ 取按塔配置 XML 的激活列高度（owner:
+        mup_weather_import.heights_from_config_xml）；多高度时取最低并写明；
+      · 都没有 → (None, 原因)，调用方必须 fail-closed，**不得拿轮毂高顶替**。
+    note 为空串表示无需提示；非空串是给用户看的说明（多高度/来源）。
+    """
+    if not str(tim_path or "").strip():
+        return (None, "缺源文件")
+    import mup_tim_convert as timc
+    import mup_weather_import as mw
+    import wt_project_workdir_parser as wp
+
+    if timc.is_internal_tim(tim_path):
+        heights: list[float] = []
+        if config_xml:
+            try:
+                heights = sorted(float(h) for h in (mw.heights_from_config_xml(config_xml) or []))
+            except Exception:  # noqa: BLE001
+                heights = []
+        if heights:
+            if len(heights) > 1:
+                all_h = "、".join(f"{h:g}" for h in heights)
+                return (heights[0], f"多高度配置，取最低 {heights[0]:g} m（全部：{all_h}）")
+            return (heights[0], "")
+        return (None, "缺测量高度：内部 tim 无文本表头，且没有可用的按塔配置 XML")
+
+    h = wp.tim_measurement_height(str(tim_path))
+    if h is not None:
+        return (float(h), "")
+    return (None, "缺测量高度：tim 表头没有可识别的风速通道高度")
+
+
 def probe_weather_from_workdir(work_dir: str | Path,
                                project_params: Optional[dict] = None) -> list[dict[str, Any]]:
     """从标准项目目录解析所有测风塔条目。"""
+    import mup_tim_convert as timc
     import wt_project_workdir_parser as wp
     entries = wp.parse_all_masts(str(work_dir), project_params=project_params or {}) or []
     rows: list[dict[str, Any]] = []
     for ent in entries:
-        mast = str(ent.get("mastName") or "").strip() or "mast"
-        tim = str(ent.get("tim") or "").strip()
-        ti = str(ent.get("ti") or "").strip()
-        tisd = str(ent.get("tisd") or "").strip()
+        rc = (ent or {}).get("runtime_config") or {}
+        mast = str(rc.get("mastName") or rc.get("selectedMast") or "").strip() or "mast"
+        tim = str(rc.get("mastImportFilePath") or "").strip()
+        ti = str(rc.get("tiFilePath") or "").strip()
+        tisd = str(rc.get("tisFilePath") or "").strip()
+        cfg = "" if rc.get("configSource") == "none" else str(rc.get("configFilePath") or "").strip()
+
+        has_src = bool(tim or ti or tisd)
+        if tim:
+            h_val, h_note = weather_measure_height(tim, cfg)
+        else:
+            h_val, h_note = (None, "缺源文件")
+
         src_parts = [os.path.basename(x) for x in (tim, ti, tisd) if x]
+        source_text = " + ".join(src_parts) or "无文件"
+        if h_val is not None and h_note:
+            source_text = f"{source_text} · {h_note}"
+
+        if not has_src:
+            status = "缺源文件"
+            ok = False
+        elif h_val is None:
+            status = "缺测量高度（请补填）"
+            ok = True
+        elif tim and timc.is_internal_tim(tim):
+            status = "就绪（内部 tim）"
+            ok = True
+        elif tim:
+            status = "就绪（Windographer 文本，执行时自动转换）"
+            ok = True
+        else:
+            status = "就绪"
+            ok = True
+
         rows.append({
             "checked": True,
             "name": mast,
-            "lon": str(ent.get("longitude") or "").strip(),
-            "lat": str(ent.get("latitude") or "").strip(),
-            "elev": str(ent.get("elevation") or "0").strip(),
-            "height": str(ent.get("hubHeight") or "125").strip(),
+            "lon": str(rc.get("longitude") or "").strip(),
+            "lat": str(rc.get("latitude") or "").strip(),
+            "elev": str(rc.get("elevation") or "0").strip(),
+            "height": f"{float(h_val):g}" if h_val is not None else "",
             "tim_path": tim,
             "ti_path": ti,
             "tisd_path": tisd,
-            "source_text": " + ".join(src_parts) or "无文件",
-            "status": "就绪" if (tim or ti or tisd) else "缺源文件",
-            "ok": bool(tim or ti or tisd),
+            "source_text": source_text,
+            "status": status,
+            "ok": ok,
         })
     return rows
 
