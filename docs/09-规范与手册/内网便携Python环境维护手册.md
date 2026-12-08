@@ -533,4 +533,26 @@ zipp==4.1.0
 
 ---
 
+## 可选依赖：PySide6（新三窗 UI）
+
+- **是否必需**：否。缺失时以下入口会提示「当前环境未安装 PySide6」并降级，
+  其余功能（全链构建、Tk 单步界面、独立工具）不受影响：
+  - 批量工作台（`wt_batch_import_qt.BatchToolsWorkbenchQt`）
+  - 资料库管理界面（`wt_library_catalog_qt.LibraryCatalogDialogQt`）
+  - 工程体检界面（`wt_project_tree_qt.ProjectTreeDialogQt`） / 单步发算对话框（`wt_batch_import_qt.SendComputeDialogQt`）
+- **版本**：`PySide6>=6.6`（`QMessageBox.StandardButton` 等枚举按 6.x 写）。
+- **离线安装**（内网无外网时）：
+  1. 在有网机器上按目标 Python 版本与位数下载 wheel：
+     `py -3.11 -m pip download PySide6>=6.6 -d wheels --only-binary=:all:`
+     （`shiboken6`、`PySide6-Essentials`、`PySide6-Addons` 会被一并下载）
+  2. 把 `wheels/` 目录拷入内网机，执行：
+     `py -3.11 -m pip install --no-index --find-links wheels PySide6`
+  3. 校验：`py -3.11 -c "import PySide6, sys; print(PySide6.__version__)"`
+- **不要在 `requirements.txt` 里取消注释**：主清单是「桌面自动化核心」，
+  PySide6 属于可选 UI 增强，装了 `ttkbootstrap` 的机器不需要它也能跑 Tk 界面。
+- **降级判据**：`wt_theme_qt.is_qt_available()`（`wt_theme_qt.py`）是唯一可用性判据；
+  新代码不要自己 `try: import PySide6`。
+
+---
+
 *本手册由 2026-09-10 环境升级会话建立。后续环境变更请追加到 §8 存档并更新 §4 基线。*

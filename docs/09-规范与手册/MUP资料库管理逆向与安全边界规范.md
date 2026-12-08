@@ -46,14 +46,15 @@
 
 - **主表与关联表**：`dbo.GeoData` (`File_Id` → `dbo.Files`, `OGCStream_Id` → `dbo.OgcStream`, `Epsg`, `FootprintJSON`, `Size`, `Nature`, `OwnerId`, `AccessLevel`)。
 - **引用拦截口径（`check_geodata_references`，对应 REA `MTDGeoDataService.IsUsedGeoData`）**：
-  - `File_Id` 被以下任意表引用即判定 `is_used = True`（禁止删除）：
+  - `File_Id` 被以下全部 12 处 `dbo.Files.Id` 外键之一引用（`mup_library_catalog._FILES_REF_TABLES`，11 张外部表 + `GeoData` 自引用）即判定 `is_used = True`（禁止删除）：
     - `dbo.DataSource.File_Id`（经 `EnvironmentData` → `Sites` / `Case_EnvironmentDatas` → `Cases`）
     - `dbo.EnvironmentData.CorrespondenceFile_Id`
-    - `dbo.CFDInputFiles.FileId`、`dbo.CFDResultFiles.FileId`、`dbo.WRAnalysisInputFiles.FileId`、`dbo.WRAnalysisResultFiles.FileId`、`dbo.OPTWTLInputFiles.File_Id`、`dbo.OPTWTLResultFiles.File_Id`、`dbo.DocumentCollection_Files.FileId`、`dbo.WTType.Image_Id`、`dbo.Files.ParentFile_Id`
-    - 其他 `dbo.GeoData.Id != target_id` 共用同一 `File_Id`
+    - `dbo.CFDInputFiles.FileId`、`dbo.CFDResultFiles.FileId`、`dbo.WRAnalysisInputFiles.FileId`、`dbo.WRAnalysisResultFiles.FileId`、`dbo.OPTWTLInputFiles.File_Id`、`dbo.OPTWTLResultFiles.File_Id`
+    - `dbo.DocumentCollection_Files.FileId`、`dbo.WTType.Image_Id`、`dbo.Files.ParentFile_Id`
+    - `dbo.GeoData.Id != target_id` 且共用同一 `File_Id`（同文件多条目）
   - `OGCStream_Id` 被以下任意表引用即判定 `is_used = True`：
     - `dbo.DataSource.TopographyStream_Id`
-    - 其他 `dbo.GeoData.Id != target_id` 共用同一 `OGCStream_Id`
+    - `dbo.GeoData.Id != target_id` 且共用同一 `OGCStream_Id`（同在线流多条目）
 - **只读与可编辑字段**：
   - `AccessLevel = 0` 或在线 `OGCStream` 内置只读条目禁止删除；
   - 安全可编辑字段：`Title`（同 `Nature` 下唯一校验）、`Description`。
@@ -67,11 +68,30 @@
   - `dbo.WTTypeCurve` (`WTTypeCurveCollection_Id`, `Version`, `AirDensity`, `TurbulenceIntensity`, `Discriminator`, `PersistedValues` varbinary NRBF 数据集，由 `mup_dataset.read_dataset` 解码为 `(wind_speed, power_mw_or_ct)`)
   - `dbo.WTTypeHubCollection` ↔ `dbo.WTTypeHub` (`Height`)
 - **引用拦截口径（`check_turbine_references`）**：
-  1. `dbo.WRAWTType`：`WindTurbineTypeId = wt_id` 或共享 `PowerCurves_Id` / `ThrustCurves_Id` / `Design_Id`（关联 `dbo.WRAAnalysis`）
-  2. `dbo.OPTWTLWTType`：`WindTurbineTypeId = wt_id` 或共享 `PowerCurves_Id` / `ThrustCurves_Id` / `Design_Id` / `WTTypeHubCollection_Id`
+  1. `dbo.WRAWTType`：`WindTurbineTypeId = wt_id`（硬引用 `hard=True`）或共享 `PowerCurves_Id` / `ThrustCurves_Id` / `Design_Id` / `Certification_Id`（关联 `dbo.WRAAnalysis`）
+  2. `dbo.OPTWTLWTType`：`WindTurbineTypeId = wt_id`（硬引用 `hard=True`）或共享 `PowerCurves_Id` / `ThrustCurves_Id` / `Design_Id` / `WTTypeHubCollection_Id`
+- **共享集合是软引用**：`PowerCurves_Id` / `ThrustCurves_Id` / `NoisesFrequencyCurves_Id` / `NoisesWindSpeedCurves_Id` / `Design_Id` / `WTTypeHubCollection_Id` / `Certification_Id` 可能被多个机型或计算快照共用。删除机型时：
+  - **引用检查**（`check_turbine_references`）会把这些共享列标为软引用（`hard=False`）一并列出，避免操作员误以为完全无关联，但不会阻断本机型主表的安全删除；
+  - **实际删除**（`_build_turbine_delete_sql`）对各集合行均加 `IF NOT EXISTS` 守卫（仍被其它 `WTType` / `WRAWTType` / `OPTWTLWTType` / 厂家或工厂等引用时整条不删），因此共享集合不会因删一个机型而消失。
 - **只读与可编辑字段**：
   - `AccessLevel = 0`（对应 REA `IMTDWindTurbineTypeAvailabilityService.IsReadOnly`）禁止改名/删除；
   - 安全可编辑字段：`Name`（唯一性校验）、`TurbineModel`、`Country`、`Description`。
+
+### 2.4 删除顺序（与写者回滚同口径）
+
+机型删除（`_build_turbine_delete_sql`）按 `mup_turbine_import` 写者回滚的顺序进行，否则会撞外键：
+
+1. `WTTypeVersion` → 2. `WTTypeManufacturerProductivity` → 3. `WTTypeFactoryProductivity` → 4. `WTType` → 5. 曲线与曲线集合（`IF NOT EXISTS` 守卫确认 `PowerCurves_Id` / `ThrustCurves_Id` / `NoisesFrequencyCurves_Id` / `NoisesWindSpeedCurves_Id` 均不被其它 `WTType` / `WRAWTType` / `OPTWTLWTType` 引用后，先删 `WTTypeCurve` 再删 `WTTypeCurveCollection`）→ 6. `WTTypeDesign`（`IF NOT EXISTS` 守卫）→ 7. `WTTypeCertification`（`IF NOT EXISTS` 守卫）→ 8. `WTTypeHub` → 9. `WTTypeHubCollection`（`IF NOT EXISTS` 守卫）→ 10. `DocumentCollection_Files` → `WTTypeDocumentCollection`（`IF NOT EXISTS` 守卫确认不被其它 `WTType` / `WTTypeFactories` / `WTTypeManufacturer` 引用）。
+
+`Files` 行只在**全部 12 处外键都不再引用**（`_build_files_delete_sql`：`IF NOT EXISTS ... DELETE`）时才删，`Image_Id` / 地理文件均同此口径。
+
+### 2.5 文本读写口径（中文与特殊字符）
+
+- **写**：一律用 `mup_weather_import._sql_text`。ASCII → `N'...'`；非 ASCII → `CONVERT(nvarchar(max), 0x<UTF-16LE hex>)`。**不要**手写 `_sql_nvarchar` 或直接拼 `N'...'`（CP936 连接下会乱码或断引号）。
+- **读回真值**（回滚 / 改名前的旧值 / `plan.json`）：使用 `mup_library_catalog._hex_text_expr` 生成
+  `CASE WHEN col IS NULL THEN 'NULL' ELSE CONVERT(varchar(max), CONVERT(varbinary(max), col), 2) END`
+  → hex → `bytes.fromhex(...).decode("utf-16-le")`（`mup_library_catalog._decode_text_token`）。
+- **不要用** `mup_environment_library.sql_text_expr` 读回：它是**展示净化**（`|`→`¦`、CR/LF→空格），用来回写会破坏原值。
 
 ---
 
