@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 from typing import Any, Iterable, Optional
@@ -47,6 +48,26 @@ def natural_key(text: Any) -> list:
 
 
 # ── 层规范化 ────────────────────────────────────────────────────────────────
+def _coverage_bounds(value: Any) -> Optional[dict]:
+    """保留可用的 WGS84 外包框（四个有限数字，且西南<东北）。
+
+    预览扫描/本地 tif 读头得到的 `bounds_wgs84` 是覆盖结论的输入；保存计划时
+    不丢它，步骤 1 的体检卡才能在重启后继续给出“已覆盖/未知”，而不是一律
+    退回未知。坏框（缺键/非数字/反向）一律丢弃，别让展示层拿到脏几何。
+    """
+    if not isinstance(value, dict):
+        return None
+    try:
+        box = {key: float(value[key]) for key in ("west", "south", "east", "north")}
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(box[key]) for key in box):
+        return None
+    if box["east"] <= box["west"] or box["north"] <= box["south"]:
+        return None
+    return box
+
+
 def normalize_layer(layer: Any) -> Optional[dict]:
     """接受新层 dict（kind=local/library）或旧式 `{"id"/"title"}` 选择 → 稳定 dict。
 
@@ -76,9 +97,13 @@ def normalize_layer(layer: Any) -> Optional[dict]:
         path = _text(layer.get("path") or layer.get("tif"))
         if not path:
             return None
-        return {"kind": "local", "path": path,
-                "title": _text(layer.get("title")) or os.path.basename(path),
-                "origin": "project"}
+        out = {"kind": "local", "path": path,
+               "title": _text(layer.get("title")) or os.path.basename(path),
+               "origin": "project"}
+        bounds = _coverage_bounds(layer.get("bounds_wgs84"))
+        if bounds is not None:
+            out["bounds_wgs84"] = bounds
+        return out
     if kind in ("library", "geodata", "selector"):
         selector = _text(layer.get("selector") or layer.get("id")
                          or layer.get("geodata"))
@@ -90,6 +115,9 @@ def normalize_layer(layer: Any) -> Optional[dict]:
         mount_stream = _text(layer.get("mountStream") or layer.get("mount_stream"))
         if mount_stream:
             out["mountStream"] = mount_stream
+        bounds = _coverage_bounds(layer.get("bounds_wgs84"))
+        if bounds is not None:
+            out["bounds_wgs84"] = bounds
         return out
     return None
 

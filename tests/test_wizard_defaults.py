@@ -119,6 +119,24 @@ class PreviewDefaultTests(unittest.TestCase):
         self.assertIn("②的挂载计划", values["roughnessSource"]["hint"])
         self.assertNotIn("项目无文件", values["roughnessSource"]["hint"])
 
+    def test_library_roughness_does_not_show_unapplied_default_index(self):
+        """库内粗糙度层：默认/解析索引不会自动套用，输入框不能显示成有效值。
+
+        内网 2026-12-08：预览⑤显示 ESA2020.txt，但填充器的库内分支只认人工
+        显式覆盖；用户没改 → 没落盘 → dry-run 放行、apply 才因缺 index-file
+        失败。界面必须显示“空 + 人工确认”提示，手填后才作为覆盖落盘。
+        """
+        values = wwd.preview_param_defaults(
+            self._summary(), {}, library_roughness=True)
+        self.assertEqual(values["roughnessIndexFile"]["value"], "")
+        self.assertIn("文件型", values["roughnessIndexFile"]["hint"])
+        self.assertIn("不会自动套用", values["roughnessIndexFile"]["hint"])
+        # 已保存的人工覆盖仍然优先（那是显式决定）
+        saved = wwd.preview_param_defaults(
+            self._summary(), {"roughnessIndexFile": "CLC2018.txt"},
+            library_roughness=True)
+        self.assertEqual(saved["roughnessIndexFile"]["value"], "CLC2018.txt")
+
     def test_merge_param_values_pops_blank(self):
         merged = wwd.merge_param_values(
             {"cfdThreads": "8", "turbineType": "X", "keep": "1"},

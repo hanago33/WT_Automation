@@ -711,8 +711,10 @@ class TestGeodataSelectorValidation(unittest.TestCase):
         query = _geodata_query(catalog)
         terrain = [{"_row": 2, "site": "E2E站", "geodata": "实测地形"},
                    {"_row": 3, "site": "E2E站", "geodata": "G1"}]
-        roughness = [{"_row": 2, "site": "E2E站", "geodata": "实测粗糙度"},
-                     {"_row": 3, "site": "E2E站", "geodata": "R1"}]
+        roughness = [{"_row": 2, "site": "E2E站", "geodata": "实测粗糙度",
+                      "index-file": "ESA2020.txt"},
+                     {"_row": 3, "site": "E2E站", "geodata": "R1",
+                      "index-file": "ESA2020.txt"}]
         errors, _warnings = self._validate(
             self._tables(terrain=terrain, roughness=roughness), query)
         self.assertEqual(self._geodata_errors(errors), [])
@@ -721,7 +723,8 @@ class TestGeodataSelectorValidation(unittest.TestCase):
 
     def test_roughness_uses_nature_two(self):
         catalog = {2: [("R1", "实测粗糙度", "", "F2")]}
-        rows = [{"_row": 2, "site": "E2E站", "geodata": "实测粗糙度"}]
+        rows = [{"_row": 2, "site": "E2E站", "geodata": "实测粗糙度",
+                 "index-file": "ESA2020.txt"}]
         query = _geodata_query(catalog)
         errors, _warnings = self._validate(self._tables(roughness=rows), query)
         self.assertEqual(self._geodata_errors(errors), [])

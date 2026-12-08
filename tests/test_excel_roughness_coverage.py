@@ -271,6 +271,48 @@ class RoughnessCoverageTest(unittest.TestCase):
         self.assertIn("无法核实", messages[0])
 
 
+class GeodataRoughnessIndexPreflightTest(unittest.TestCase):
+    """文件型 geodata + 默认 Index 必须有对照表：dry-run 就要拦下。
+
+    写者对 geodata=文件型 没有官方 ini 自动配对；此前工作簿校验只查 tif 模式，
+    内网 2026-12-08 出现 dry-run 通过、apply 才 EXIT_INPUT。
+    """
+
+    def _catalog_index_error(self, row, catalog):
+        reader = _reader(catalog=catalog)
+        errors, _warnings = _validate(_tables(roughness=[row]), reader)
+        return [e for e in errors if "文件型粗糙度" in e]
+
+    def test_file_entry_without_index_is_error(self):
+        row = _geodata_row(2, "G1")
+        messages = self._catalog_index_error(row, [
+            _catalog_row("G1", "ESA_WorldCover_N36E117", None,
+                         ogc="", file_id="f-1")])
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("index-file", messages[0])
+        self.assertIn("ESA2020.txt", messages[0])
+
+    def test_ogc_entry_without_index_uses_official_pairing(self):
+        row = _geodata_row(2, "G1")
+        messages = self._catalog_index_error(row, [
+            _catalog_row("G1", "ESA10m_2020", None, ogc="s-1", file_id="")])
+        self.assertEqual(messages, [])
+
+    def test_file_entry_with_explicit_index_or_direct_values_passes(self):
+        catalog = [_catalog_row("G1", "ESA_WorldCover", None,
+                                ogc="", file_id="f-1")]
+        with_index = _geodata_row(2, "G1", **{"index-file": "ESA2020.txt"})
+        self.assertEqual(self._catalog_index_error(with_index, catalog), [])
+        direct = _geodata_row(2, "G1", **{"info-type": "roughvalue"})
+        self.assertEqual(self._catalog_index_error(direct, catalog), [])
+
+    def test_offline_catalog_does_not_guess(self):
+        """库不可达（catalog=None）时不凭猜测拦；写者 apply 仍 fail-closed。"""
+        errors, _warnings = _validate(
+            _tables(roughness=[_geodata_row(2, "G1")]), _reader(catalog=[]))
+        self.assertEqual([e for e in errors if "文件型粗糙度" in e], [])
+
+
 class GeodataCatalogFootprintTest(unittest.TestCase):
     def test_catalog_carries_sanitized_footprint_column(self):
         sql = eb._geodata_catalog_sql(eb.GEODATA_NATURE_ROUGHNESS)

@@ -977,6 +977,65 @@ class WizardPanelHarness(unittest.TestCase):
         self.assertEqual(params["cfd_threads"], "8")
         self.assertEqual(params["synthesis_parallel_core"], "4")
 
+    def test_preview_plan_save_keeps_bounds_and_refreshes_mat_card(self):
+        """扫描得到的覆盖边界必须随计划落盘；步骤 1 体检卡保存后直接给出已覆盖。
+
+        内网 2026-12-08：预览②扫描后能判覆盖，但保存只写 kind/path/selector/
+        title，步骤 1 仍显示“未知”。这里锁住“落盘保留 + 保存后立即刷新”。
+        """
+        import wt_project_workdir_parser as wp
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tile = {"west": 118.0, "south": 35.0, "east": 119.5, "north": 36.5}
+        summary = self._preview_summary(tmp)
+        summary.update({
+            "utm_x": "40390100", "utm_y": "3960000",
+            "domain_center_x": "40390100", "domain_center_y": "3960000",
+            "domain_radius_r": "5000", "domain_outer_radius": "10500",
+            "terrain_epsg": 4326, "terrain_selection": None,
+        })
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "terrainLayers": [{"kind": "library", "selector": "G1",
+                               "title": "NASADEM N35E117",
+                               "bounds_wgs84": dict(tile)}],
+            "roughnessLayers": [{"kind": "library", "selector": "G2",
+                                 "title": "ESA N36E117",
+                                 "bounds_wgs84": dict(tile)}],
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(return_value=summary)
+        self.app._wizard_open_project_preview()
+        save = [button for button in self._preview_buttons()
+                if "保存并用于构建" in str(button.cget("text"))]
+        self.assertTrue(save)
+        save[0].invoke()
+        params = wp.load_project_params_from_work_dir(tmp)
+        self.assertEqual(params["terrainLayers"][0]["bounds_wgs84"], tile)
+        self.assertEqual(params["roughnessLayers"][0]["bounds_wgs84"], tile)
+        self.assertIn("已覆盖", self.app.wizard_mat_coverage_var.get())
+        self._close_dialogs()
+
+    def test_preview_library_roughness_does_not_prefill_default_index(self):
+        """库内粗糙度层：预览⑤不能把未落盘的 ESA2020 默认值显示成有效值。"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        summary = self._preview_summary(tmp)
+        summary["roughness_index"] = "ESA2020.txt"
+        self.app.project_work_dir = tmp
+        self.app.project_params = {
+            "roughnessLayers": [{"kind": "library", "selector": "G2",
+                                 "title": "ESA N36E117"}],
+        }
+        self.app._wizard_project_summary_or_none = MagicMock(return_value=summary)
+        self.app._wizard_open_project_preview()
+        shown = [str(entry.get() or "") for entry in self._dialog_widgets(tk.Entry)]
+        self.assertNotIn("ESA2020.txt", shown)
+        labels = [str(label.cget("text"))
+                  for label in self._dialog_widgets(tk.Label)]
+        self.assertTrue(any("文件型" in text for text in labels), labels)
+        self._close_dialogs()
+
     def test_preview_dialog_builds_from_summary(self):
         """预览窗口能真实建起来（Tk 选项/布局错误在这一层就暴露）。"""
         tmp = tempfile.mkdtemp()

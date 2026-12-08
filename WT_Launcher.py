@@ -6979,6 +6979,8 @@ class LauncherApp:
                              "hit": None, "entry": None})
             lib_rows_state[nature] = rows
             _render_plan(nature)
+            if nature == "roughness":
+                _sync_roughness_index_requirement()
 
         def _add_library_selected(nature):
             visible = lib_visible.get(nature) or []
@@ -7001,6 +7003,8 @@ class LauncherApp:
                 keys.add(key)
                 added += 1
             _render_plan(nature)
+            if nature == "roughness":
+                _sync_roughness_index_requirement()
             notes_var.set("已加入 {} 层；右侧顺序即挂载顺序（第 1 层不叠加）。".format(added))
 
         def _auto_recommend(nature):
@@ -7028,6 +7032,8 @@ class LauncherApp:
                     "bounds_wgs84": item.get("bounds_wgs84"),
                 })
             _render_plan(nature)
+            if nature == "roughness":
+                _sync_roughness_index_requirement()
             notes_var.set("已自动加入 {} 个分幅（按新增覆盖比例排序）。".format(len(picked)))
 
         def _add_local_files(nature):
@@ -7730,12 +7736,18 @@ class LauncherApp:
             if str(summary.get("terrain_epsg") or "").strip().isdigit()
             else "默认 {}".format(DEFAULT_REGISTER_EPSG))
         resolved = wwd.preview_param_defaults(
-            summary, params, epsg=parsed_epsg, epsg_source=parsed_epsg_source)
+            summary, params, epsg=parsed_epsg, epsg_source=parsed_epsg_source,
+            library_roughness=any(
+                str(layer.get("kind") or "") == "library"
+                for layer in (plan_state.get("roughness") or [])))
         # 未编辑时与「本次解析值/默认值」对比用：预填值不落 project.params.json，
         # 否则会把解析结果冻结成人工覆盖（换 tif 后 EPSG/机型不跟随；粗糙度 source
         # 被冻结还会压住本地的粗糙度栅格层）。
         baseline = wwd.preview_param_defaults(
-            summary, {}, epsg=parsed_epsg, epsg_source=parsed_epsg_source)
+            summary, {}, epsg=parsed_epsg, epsg_source=parsed_epsg_source,
+            library_roughness=any(
+                str(layer.get("kind") or "") == "library"
+                for layer in (plan_state.get("roughness") or [])))
         labels = {
             "cfdThreads": "CFD 计算核数",
             "synthesisParallelCore": "综合并行核数",
@@ -7753,6 +7765,10 @@ class LauncherApp:
             for key, label in labels.items()
         }
         entries = {}
+        hint_labels = {}
+        # 库内粗糙度层的索引文件是**人工决定**：默认/解析值不会自动套用。
+        # 记录用户是否改过该格，动态加入库内层时只清掉“纯预填”的值。
+        index_edit_state = {"ready": False, "edited": False}
         for key, spec in defaults.items():
             label, default, hint = spec
             row = tk.Frame(editable, bg=theme["bg"])
@@ -7764,9 +7780,52 @@ class LauncherApp:
                              font=("Microsoft YaHei UI", 9), relief=tk.FLAT,
                              highlightthickness=1, highlightbackground=theme["border"])
             entry.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
-            tk.Label(row, text=hint, bg=theme["bg"],
-                     fg=theme["muted"], font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+            hint_label = tk.Label(row, text=hint, bg=theme["bg"],
+                                  fg=theme["muted"], font=("Microsoft YaHei UI", 8),
+                                  justify="left",
+                                  wraplength=wt_dpi.scale(520))
+            hint_label.pack(side=tk.LEFT)
             entries[key] = var
+            hint_labels[key] = hint_label
+            if key == "roughnessIndexFile":
+                var.trace_add(
+                    "write",
+                    lambda *_a: index_edit_state.__setitem__("edited", True)
+                    if index_edit_state["ready"] else None)
+        index_edit_state["ready"] = True
+
+        def _sync_roughness_index_requirement():
+            """选中库内粗糙度层后，把索引文件从“默认值”改为“必须人工确认”。
+
+            填充器对库内条目只认人工显式覆盖；如果这里继续显示 ESA2020.txt 却
+            不落盘，用户会以为已经带上了对照表（内网 2026-12-08 的 apply 失败）。
+            已经保存/已经手改的值不动，只清掉纯预填值，并把初始值改成空，让
+            “用户重新输入 ESA2020.txt”也能作为显式覆盖落盘。
+            """
+            if not entries or not defaults:
+                return
+            if not any(str(layer.get("kind") or "") == "library"
+                       for layer in (plan_state.get("roughness") or [])):
+                return
+            if str(params.get("roughnessIndexFile") or "").strip():
+                return
+            label, initial, _hint = defaults["roughnessIndexFile"]
+            new_hint = ("库内粗糙度层：OGC 源按官方 ini 自动配对，可留空；"
+                        "文件型条目（MTDFileRoughness）必须显式填与源匹配的"
+                        "对照表（例如 ESA2020.txt），默认值不会自动套用")
+            defaults["roughnessIndexFile"] = (label, "", new_hint)
+            try:
+                hint_labels["roughnessIndexFile"].config(
+                    text=new_hint, fg=theme.get("warning", "#92400e"))
+            except Exception:  # noqa: BLE001 —— 展示标签异常不阻断保存
+                pass
+            if not index_edit_state["edited"] \
+                    and entries["roughnessIndexFile"].get() == initial:
+                index_edit_state["ready"] = False
+                entries["roughnessIndexFile"].set("")
+                index_edit_state["ready"] = True
+
+        _sync_roughness_index_requirement()
 
         # ── 机型库（W19）：目标库 WTType → 版本 两级列表，选中即回填机型/Cp 版本 ──
         # 与 .wtg 解析互斥：选中后写 turbineSource=library + 机型/版本的**名字与 Id**
@@ -8348,13 +8407,20 @@ class LauncherApp:
                 cleaned = []
                 for layer in mep.dedupe_layers(plan_layers.get(nature) or []):
                     if layer.get("kind") == "local":
-                        cleaned.append({"kind": "local",
-                                        "path": layer.get("path") or "",
-                                        "title": layer.get("title") or ""})
+                        item = {"kind": "local",
+                                "path": layer.get("path") or "",
+                                "title": layer.get("title") or ""}
                     else:
-                        cleaned.append({"kind": "library",
-                                        "selector": layer.get("selector") or "",
-                                        "title": layer.get("title") or ""})
+                        item = {"kind": "library",
+                                "selector": layer.get("selector") or "",
+                                "title": layer.get("title") or ""}
+                    # 覆盖判定输入：扫描/读头得到的 WGS84 外框随计划落盘，
+                    # 否则重开预览或重启后步骤 1 体检卡只能显示“未知”。
+                    # 只在 normalize 校验过的四边数字时保留（坏框不落盘）。
+                    bounds = layer.get("bounds_wgs84")
+                    if isinstance(bounds, dict):
+                        item["bounds_wgs84"] = dict(bounds)
+                    cleaned.append(item)
                 if cleaned:
                     current[key] = cleaned
                 else:

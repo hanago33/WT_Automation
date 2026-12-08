@@ -1995,6 +1995,51 @@ def validate_geodata_selectors(rows: list[dict], sheet: str, nature: int,
     return catalog
 
 
+def _validate_geodata_roughness_index(rows: list[dict],
+                                      catalog: Optional[list[dict]],
+                                      errors: list) -> None:
+    """文件型粗糙度 + Index/Code/RGB 数值信息必须有对照表。
+
+    写者 ``mup_roughness_import.build_plan`` 对「geodata 指向已登记文件」的
+    条目不按官方 ini 自动配对，缺 ``--index-file`` 会直接 EXIT_INPUT。此前
+    工作簿校验只检查 tif 模式，dry-run 放行、apply 才失败（内网 2026-12-08）。
+    这里用同一份目录（``file_id`` 有、``ogc_stream_id`` 空 = 文件型）与写者
+    同款的 info-type 语义提前拦下，错误文案指向可操作的修复位置。
+
+    目录不可用（离线/库不可达）时 ``catalog`` 为 None：不凭猜测拦截，仍由
+    写者在 apply 时 fail-closed。
+    """
+    if not catalog:
+        return
+    for row in rows or []:
+        selector = str(row.get("geodata") or "").strip()
+        if not selector or str(row.get("index-file") or "").strip():
+            continue
+        raw_info = str(row.get("info-type") or "index").strip()
+        try:
+            info = roughness_io._alias_int(
+                raw_info, roughness_io.VALUE_INFORMATION, "数值信息")
+        except (SystemExit, ValueError):
+            # 未知 info-type 由写者的枚举校验报错；这里不重复造一套别名表。
+            continue
+        if roughness_io.INFO_TO_FILE_FAMILY.get(info) is None:
+            # RoughValue / CanopyHeight 文件本身存直接值，不需要对照表。
+            continue
+        status, entry, _count = resolve_geodata_selector(catalog, selector)
+        if status != "ok":
+            continue   # 条目缺失/多义已由 validate_geodata_selectors 报错
+        if not entry.get("file_id") or entry.get("ogc_stream_id"):
+            continue   # OGC 源由写者按官方 ini 配对，不需要显式 index-file
+        where = "roughness 第 {} 行".format(row.get("_row"))
+        errors.append(
+            "{} geodata={!r} 是文件型粗糙度（MTDFileRoughness），"
+            "info-type={} 需要索引文件，但未给 index-file。请在「项目参数预览」"
+            "⑤“粗糙度索引文件”填与源匹配的对照表（例如 ESA2020.txt），"
+            "保存后会写进工作簿 index-file 列；若该文件本身存的是直接粗糙度值，"
+            "请把 info-type 改为 roughvalue/canopyheightvalue。".format(
+                where, selector, raw_info))
+
+
 # 计算域口径与建站/预览②一致（Router = 1.2·√2·R + 2000 m；R = 站点内圈半径）。
 _DOMAIN_ROUTER_FACTOR = 1.2 * math.sqrt(2.0)
 _DOMAIN_MARGIN_M = 2000.0
@@ -2828,6 +2873,7 @@ def validate_tables(tables: dict[str, list[dict]], base_dirs: list[Path],
     roughness_catalog = validate_geodata_selectors(
         roughness_rows, "roughness", GEODATA_NATURE_ROUGHNESS,
         query_rows, db, errors, warnings)
+    _validate_geodata_roughness_index(roughness_rows, roughness_catalog, errors)
     validate_roughness_coverage(
         tables, query_rows, db, roughness_catalog, base_dirs, errors, warnings)
 

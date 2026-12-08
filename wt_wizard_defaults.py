@@ -583,7 +583,7 @@ def _text(value) -> str:
 
 
 def preview_param_defaults(summary=None, params=None, epsg=None,
-                           epsg_source="") -> dict:
+                           epsg_source="", library_roughness=False) -> dict:
     """预览⑤ 每个字段的本次有效值 + 来源提示。
 
     `params`（project.params.json 已保存覆盖）优先；否则用解析值；再否则用 MUP/
@@ -646,12 +646,23 @@ def preview_param_defaults(summary=None, params=None, epsg=None,
 
     parsed_index = _text(summary.get("roughness_index"))
     value = saved("roughnessIndexFile")
-    rows["roughnessIndexFile"] = entry(
-        value or parsed_index or PREVIEW_DEFAULT_ROUGHNESS_INDEX,
-        saved_hint("解析值" if parsed_index else PREVIEW_DEFAULT_ROUGHNESS_INDEX)
-        if value else
-        ("解析：{}".format(parsed_index) if parsed_index else
-         "默认 {}".format(PREVIEW_DEFAULT_ROUGHNESS_INDEX)))
+    if library_roughness and not value:
+        # 库内粗糙度层不吃“默认/解析出来的 ESA2020.txt”：填充器的库内分支只认
+        # 人工显式覆盖（W6 P1-1），把默认值显示成有效值会让用户以为它已生效，
+        # dry-run 放行、apply 才因缺 index-file 失败（内网 2026-12-08）。
+        # OGC 源由写者按官方 ini 自动配对，可以留空；文件型层必须在这里填。
+        rows["roughnessIndexFile"] = entry(
+            "",
+            "库内粗糙度层：OGC 源按官方 ini 自动配对，可留空；"
+            "文件型条目（MTDFileRoughness）必须显式填与源匹配的对照表"
+            "（例如 ESA2020.txt），默认值不会自动套用于库内条目")
+    else:
+        rows["roughnessIndexFile"] = entry(
+            value or parsed_index or PREVIEW_DEFAULT_ROUGHNESS_INDEX,
+            saved_hint("解析值" if parsed_index else PREVIEW_DEFAULT_ROUGHNESS_INDEX)
+            if value else
+            ("解析：{}".format(parsed_index) if parsed_index else
+             "默认 {}".format(PREVIEW_DEFAULT_ROUGHNESS_INDEX)))
 
     if summary.get("roughness_raster_files"):
         # 项目自带栅格由②的挂载计划管理；这里不要把「项目无文件」写进 hint，

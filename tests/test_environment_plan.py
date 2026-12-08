@@ -37,6 +37,30 @@ class LayerOrderTests(unittest.TestCase):
         self.assertIsNone(mep.normalize_layer({"kind": "local", "path": ""}))
         self.assertIsNone(mep.normalize_layer(None))
 
+    def test_normalize_keeps_valid_coverage_bounds_and_drops_bad_ones(self):
+        """扫描/读头得到的覆盖边界随计划存活（步骤 1 体检卡不再一律“未知”）。"""
+        bounds = {"west": 116.8, "south": 26.8, "east": 117.2, "north": 27.4}
+        library = mep.normalize_layer({"kind": "library", "selector": "G1",
+                                       "bounds_wgs84": bounds})
+        self.assertEqual(library["bounds_wgs84"], bounds)
+        local = mep.normalize_layer({"kind": "local", "path": r"D:\t\a.tif",
+                                     "bounds_wgs84": dict(bounds)})
+        self.assertEqual(local["bounds_wgs84"], bounds)
+        # 去重保留边界（预览加载已保存计划走这条）
+        deduped = mep.dedupe_layers([
+            {"kind": "library", "selector": "G1", "bounds_wgs84": bounds},
+            {"kind": "library", "selector": "g1", "bounds_wgs84": {}},
+        ])
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0]["bounds_wgs84"], bounds)
+        # 坏框（缺键/反向/非数字）一律丢弃，展示层不拿脏几何下结论
+        for bad in ({"west": 1, "south": 2, "east": 3},
+                    {"west": 4, "south": 2, "east": 3, "north": 5},
+                    {"west": "x", "south": 2, "east": 3, "north": 5},
+                    None, "not-a-box"):
+            self.assertNotIn("bounds_wgs84", mep.normalize_layer(
+                {"kind": "library", "selector": "G2", "bounds_wgs84": bad}))
+
     def test_build_plan_local_first_and_dedupe(self):
         local = [{"kind": "local", "path": r"D:\t\a.tif"},
                  {"kind": "local", "path": r"D:\t\A.TIF"}]   # 同路径大小写不同
