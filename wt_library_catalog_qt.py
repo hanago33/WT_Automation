@@ -1214,7 +1214,7 @@ if QT_AVAILABLE:
             QMessageBox.information(self, "导出成功", f"统计报表已保存至：\n{saved}")
 
     class LibraryCatalogDialogQt(QDialog):
-        """独立打开的三库管理统计弹窗（如单独唤起时使用）。"""
+        """独立的 MUP 三大资料库管理与统计专用窗口。"""
 
         def __init__(
             self,
@@ -1222,24 +1222,34 @@ if QT_AVAILABLE:
             *,
             default_db: str = "",
             db_candidates: Optional[list[str]] = None,
+            work_dir: str = "",
             project_params: Optional[dict[str, Any]] = None,
             prod_checker: Optional[Callable[[str], bool]] = None,
             prod_confirmer: Optional[Callable[[str], bool]] = None,
+            auto_refresh: bool = False,
             theme: Optional[dict] = None,
         ) -> None:
             _qt_theme.ensure_qapplication()
             super().__init__(_qt_theme.qt_parent_or_none(parent))
-            self.setWindowTitle("📚 MUP 三大资料库管理与统计台账")
-            self.resize(1120, 740)
+            self.setWindowTitle("📚 MUP 三大资料库管理与统计")
+            self.resize(1160, 760)
+            self.setMinimumSize(940, 600)
             self.setStyleSheet(_qt_theme.build_light_dialog_stylesheet(theme))
 
             root = QVBoxLayout(self)
-            root.setContentsMargins(14, 12, 14, 12)
-            root.setSpacing(8)
+            root.setContentsMargins(16, 14, 16, 14)
+            root.setSpacing(10)
 
-            top = QHBoxLayout()
-            top.addWidget(QLabel("目标库：", self))
-            self._db_combo = QComboBox(self)
+            card = QFrame(self)
+            card.setProperty("role", "card")
+            clay = QHBoxLayout(card)
+            clay.setContentsMargins(14, 10, 14, 10)
+            clay.setSpacing(10)
+
+            lbl_db = QLabel("目标库：", card)
+            lbl_db.setProperty("role", "fieldLabel")
+            clay.addWidget(lbl_db)
+            self._db_combo = QComboBox(card)
             self._db_combo.setEditable(True)
             self._db_combo.setMinimumWidth(240)
             seen = []
@@ -1250,20 +1260,34 @@ if QT_AVAILABLE:
             self._db_combo.addItems(seen)
             if default_db:
                 self._db_combo.setCurrentText(default_db)
-            top.addWidget(self._db_combo)
-            self._allow_prod_cb = QCheckBox("允许写入主库", self)
-            self._apply_cb = QCheckBox("真正写库 (Apply)", self)
+            clay.addWidget(self._db_combo)
+
+            lbl_out = QLabel("审计/导出目录：", card)
+            lbl_out.setProperty("role", "fieldLabel")
+            clay.addWidget(lbl_out)
+            default_out = os.path.join(str(work_dir).strip(), "04-WT输出", "catalog_audit") if str(work_dir).strip() else os.path.abspath("catalog_audit")
+            self._out_edit = QLineEdit(default_out, card)
+            clay.addWidget(self._out_edit, 1)
+            btn_out = QPushButton("浏览…", card)
+            btn_out.clicked.connect(self._pick_out_dir)
+            clay.addWidget(btn_out)
+
+            self._allow_prod_cb = QCheckBox("允许写入主库", card)
+            self._allow_prod_cb.setStyleSheet("color: #dc2626; font-weight: 700;")
+            clay.addWidget(self._allow_prod_cb)
+
+            self._apply_cb = QCheckBox("真正写库 (Apply)", card)
             self._apply_cb.setChecked(False)
-            top.addStretch(1)
-            top.addWidget(self._allow_prod_cb)
-            top.addWidget(self._apply_cb)
-            root.addLayout(top)
+            self._apply_cb.setToolTip("默认只读/试运行：编辑或删除仅生成 plan.json 与 rollback.sql，不直接写库。")
+            clay.addWidget(self._apply_cb)
+            root.addWidget(card)
 
             self.catalog = LibraryCatalogWidget(
                 self,
                 db_getter=lambda: self._db_combo.currentText().strip(),
                 allow_prod_getter=self._allow_prod_cb.isChecked,
                 apply_getter=self._apply_cb.isChecked,
+                out_dir_getter=lambda: self._out_edit.text().strip(),
                 prod_checker=prod_checker,
                 prod_confirmer=prod_confirmer,
                 project_params=project_params,
@@ -1278,12 +1302,19 @@ if QT_AVAILABLE:
             foot.addWidget(btn_close)
             root.addLayout(foot)
 
+            if auto_refresh and str(default_db or "").strip():
+                self.catalog.refresh_catalog()
+
+        def _pick_out_dir(self) -> None:
+            chosen = QFileDialog.getExistingDirectory(self, "选择审计与导出目录", self._out_edit.text().strip())
+            if chosen:
+                self._out_edit.setText(chosen)
+
 
 def open_library_catalog_qt(parent: Any = None, **kwargs: Any) -> Optional[bool]:
     """独立打开资料库管理统计窗口（模态）。"""
     if not QT_AVAILABLE:
         raise RuntimeError("PySide6 不可用")
+    kwargs.setdefault("auto_refresh", True)
     dlg = LibraryCatalogDialogQt(parent, **kwargs)
-    if kwargs.get("default_db"):
-        dlg.catalog.refresh_catalog()
     return dlg.exec() == QDialog.DialogCode.Accepted

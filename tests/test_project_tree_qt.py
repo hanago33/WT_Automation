@@ -103,6 +103,17 @@ class TestProjectTreeQt(unittest.TestCase):
         self.assertEqual(s_root.childCount(), 1)
         self.assertIn("SouthWind", s_root.child(0).text(0))
 
+    def test_standalone_project_tree_dialog_launches_send_and_export(self) -> None:
+        dlg = _pqt.ProjectTreeDialogQt(None, default_db="MUPLocalDb_verify", auto_refresh=False)
+        self.addCleanup(dlg.close)
+        self.assertEqual(dlg._db_combo.currentText(), "MUPLocalDb_verify")
+        with patch("wt_batch_import_qt.open_send_compute_qt") as m_send:
+            dlg._on_open_send("wra", "CaseAlpha")
+            m_send.assert_called_once()
+        with patch("wt_batch_import_qt.open_batch_tools_workbench_qt") as m_exp:
+            dlg._on_open_export()
+            m_exp.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

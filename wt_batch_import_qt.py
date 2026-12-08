@@ -437,14 +437,12 @@ def _configure_table(table: QTableWidget, headers: list[str], stretch_col: int) 
 
 # ── 商业级 4 页签批量工具工作台 ──────────────────────────────────────────────
 class BatchToolsWorkbenchQt(QDialog):
-    """商业级批量资料管理、统计维护与离线导出工作台（PySide6，5 页签统一上下文）。"""
+    """商业级批量资料入库与离线导出工作台（PySide6，4 批处理页签统一上下文）。"""
 
     TAB_GIS = 0
     TAB_TURBINE = 1
     TAB_WEATHER = 2
     TAB_EXPORT = 3
-    TAB_CATALOG = 4
-    TAB_PROJECT = 5
 
     def __init__(self, parent, *,
                  initial_tab: int = 0,
@@ -458,7 +456,6 @@ class BatchToolsWorkbenchQt(QDialog):
                  prod_checker: Optional[Callable[[str], bool]] = None,
                  prod_confirmer: Optional[Callable[[str], bool]] = None,
                  vault_suggester: Optional[Callable[[str], str]] = None,
-                 auto_refresh_catalog: bool = False,
                  theme: Optional[dict] = None) -> None:
         _qt_theme.ensure_qapplication()
         super().__init__(_qt_theme.qt_parent_or_none(parent))
@@ -482,9 +479,9 @@ class BatchToolsWorkbenchQt(QDialog):
         self._weather_rows: list[dict[str, Any]] = []
         self._export_rows: list[dict[str, Any]] = []
 
-        self.setWindowTitle("📦 MUP 批量资料管理、统计与离线导出工作台")
-        self.resize(1160, 760)
-        self.setMinimumSize(940, 600)
+        self.setWindowTitle("📦 MUP 批量资料入库与离线导出工作台")
+        self.resize(1120, 740)
+        self.setMinimumSize(900, 580)
         self.setStyleSheet(_qt_theme.build_light_dialog_stylesheet(self.theme))
 
         root = QVBoxLayout(self)
@@ -494,29 +491,17 @@ class BatchToolsWorkbenchQt(QDialog):
         # 顶部标题与共享目标上下文卡
         root.addWidget(self._build_context_card(default_db, db_candidates or [], default_vault))
 
-        # 6 页签主体（前 4 批处理入库/导出 + 第 5 资料库管理统计 + 第 6 工程与计算体检）
+        # 4 个专注批处理页签
         self._tabs = QTabWidget(self)
         self._tabs.addTab(self._build_gis_tab(), "🗺️ 地理信息批量入库")
         self._tabs.addTab(self._build_turbine_tab(), "🌬️ 风机机型批量入库")
         self._tabs.addTab(self._build_weather_tab(), "🌤️ 气象数据批量入库")
         self._tabs.addTab(self._build_export_tab(), "📤 离线批量导出")
-        self._catalog_widget = self._build_catalog_tab()
-        self._tabs.addTab(self._catalog_widget, "📚 资料库管理与统计")
-        self._project_widget = self._build_project_tab()
-        self._tabs.addTab(self._project_widget, "🏗️ 工程与计算体检")
-        self._tabs.currentChanged.connect(self._on_tab_changed)
+        self._tabs.setCurrentIndex(max(0, min(3, int(initial_tab))))
         root.addWidget(self._tabs, 1)
 
         # 底部执行状态条
         root.addLayout(self._build_footer())
-
-        self._tabs.setCurrentIndex(max(0, min(5, int(initial_tab))))
-        self._on_tab_changed(self._tabs.currentIndex())
-        if auto_refresh_catalog and str(default_db or "").strip():
-            if self._tabs.currentIndex() == self.TAB_CATALOG:
-                self._catalog_widget.refresh_catalog()
-            elif self._tabs.currentIndex() == self.TAB_PROJECT:
-                self._project_widget.refresh_tree()
 
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._on_close_clicked)
 
@@ -980,49 +965,6 @@ class BatchToolsWorkbenchQt(QDialog):
             item = self._export_table.item(r, 0)
             if item is not None:
                 item.setCheckState(Qt.CheckState.Checked if val else Qt.CheckState.Unchecked)
-
-    def _build_catalog_tab(self) -> QWidget:
-        import wt_library_catalog_qt as _cqt
-
-        return _cqt.LibraryCatalogWidget(
-            self,
-            db_getter=lambda: self._db_combo.currentText().strip(),
-            allow_prod_getter=self._allow_prod_cb.isChecked,
-            apply_getter=self._apply_cb.isChecked,
-            out_dir_getter=lambda: self._out_edit.text().strip(),
-            prod_checker=self._prod_checker,
-            prod_confirmer=self._prod_confirmer,
-            project_params=self.project_params,
-            theme=self.theme,
-        )
-
-    def _build_project_tab(self) -> QWidget:
-        import wt_project_tree_qt as _pqt
-
-        def _open_send(kind: str, case_token: str) -> None:
-            open_send_compute_qt(
-                self,
-                kind=kind,
-                default_db=self._db_combo.currentText().strip(),
-                db_candidates=[self._db_combo.itemText(i) for i in range(self._db_combo.count())],
-                default_site=case_token,
-                prod_checker=self._prod_checker,
-                prod_confirmer=self._prod_confirmer,
-                theme=self.theme,
-            )
-
-        return _pqt.ProjectTreeWidget(
-            self,
-            db_getter=lambda: self._db_combo.currentText().strip(),
-            on_open_send=_open_send,
-            on_switch_export=lambda: self._tabs.setCurrentIndex(self.TAB_EXPORT),
-            theme=self.theme,
-        )
-
-    def _on_tab_changed(self, tab_idx: int) -> None:
-        hide_footer = tab_idx in (self.TAB_CATALOG, self.TAB_PROJECT)
-        for w in (self._progress, self._summary_lbl, self._btn_stop, self._btn_run):
-            w.setVisible(not hide_footer)
 
     # ── 底部执行区与后台调度 ──
     def _build_footer(self) -> QHBoxLayout:
