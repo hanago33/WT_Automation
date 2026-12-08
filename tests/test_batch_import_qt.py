@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import wt_batch_import_qt as bqt  # noqa: E402
+from mup_weather_files import weather_file_kind  # noqa: E402
+from mup_weather_import import ImportCode  # noqa: E402
 from WT_Launcher import LauncherApp  # noqa: E402
 
 _HAS_QT = bqt.is_qt_available()
@@ -55,6 +57,7 @@ class BatchHelpersTests(unittest.TestCase):
             self.assertEqual(row["lon"], "117.5678")
             self.assertEqual(row["elev"], "850")
             self.assertTrue(row["ok"])
+            self.assertTrue(row["status"].startswith("就绪"))
 
     def test_execute_gis_batch_routes_terrain_and_roughness(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,10 +85,17 @@ class BatchHelpersTests(unittest.TestCase):
             self.assertTrue(wtg_res[0]["ok"])
             m_wtg.assert_called_once()
 
-            with mock.patch("mup_weather_import.run", return_value=_FakeRes(True, "wx ok")) as m_wx:
+            tim_file = Path(tmp) / "M01.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            with mock.patch("mup_weather_import.probe_existing_target",
+                            return_value={"checked": True, "exists": False, "duplicate": False,
+                                          "skip_ok": False, "id": "", "owner_login": "",
+                                          "owner_id": "", "reason": ""}), \
+                 mock.patch("mup_weather_import.run", autospec=True,
+                            return_value=_FakeRes(True, "wx ok")) as m_wx:
                 wx_res = bqt.execute_weather_batch(
                     [{"name": "M01", "lon": "117.5", "lat": "27.1", "elev": "800",
-                      "height": "100", "tim_path": os.path.join(tmp, "M01.tim")}],
+                      "height": "100", "tim_path": str(tim_file)}],
                     db="MUPLocalDb_verify", vault_root=tmp, apply=False,
                     allow_prod=False, on_existing="skip", out_root=tmp)
             self.assertTrue(wx_res[0]["ok"])
@@ -97,6 +107,139 @@ class BatchHelpersTests(unittest.TestCase):
                     out_root=tmp, vault_root=tmp)
             self.assertTrue(exp_res[0]["ok"])
             self.assertEqual(m_exp.call_count, 2)
+
+    def test_weather_batch_skip_uses_probe_without_calling_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_ret = {
+                "checked": True, "exists": True, "duplicate": False,
+                "skip_ok": True, "id": "c1", "owner_login": "u1",
+                "owner_id": "o1", "reason": "",
+            }
+            with mock.patch("mup_weather_import.probe_existing_target", return_value=probe_ret), \
+                 mock.patch("mup_weather_import.run", autospec=True) as m_wx:
+                res = bqt.execute_weather_batch(
+                    [{"name": "M01", "lon": "117.5", "lat": "27.1", "elev": "800",
+                      "height": "100", "tim_path": os.path.join(tmp, "M01.tim")}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="skip", out_root=tmp)
+            self.assertEqual(len(res), 1)
+            self.assertTrue(res[0]["ok"])
+            self.assertEqual(res[0]["code"], ImportCode.SKIPPED)
+            self.assertIn("c1", res[0]["message"])
+            m_wx.assert_not_called()
+
+    def test_weather_batch_skip_fail_closed_on_unusable_target(self):
+        cases = [
+            ({"checked": True, "exists": True, "duplicate": False, "skip_ok": False,
+              "id": "c1", "owner_login": "u1", "owner_id": "o1", "reason": "缺高度层"},
+             ImportCode.CONFLICT),
+            ({"checked": False, "exists": False, "duplicate": False, "skip_ok": False,
+              "id": "", "owner_login": "", "owner_id": "", "reason": "连库失败"},
+             ImportCode.DB_GUARD),
+            ({"checked": True, "exists": True, "duplicate": True, "skip_ok": False,
+              "id": "", "owner_login": "", "owner_id": "", "reason": "至少 2 行"},
+             ImportCode.CONFLICT),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for probe_ret, expected_code in cases:
+                with mock.patch("mup_weather_import.probe_existing_target", return_value=probe_ret), \
+                     mock.patch("mup_weather_import.run", autospec=True) as m_wx:
+                    res = bqt.execute_weather_batch(
+                        [{"name": "M01", "lon": "117.5", "lat": "27.1", "elev": "800",
+                          "height": "100", "tim_path": os.path.join(tmp, "M01.tim")}],
+                        db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                        allow_prod=False, on_existing="skip", out_root=tmp)
+                self.assertFalse(res[0]["ok"])
+                self.assertEqual(res[0]["code"], expected_code)
+                self.assertTrue(res[0]["message"])
+                m_wx.assert_not_called()
+
+    def test_weather_batch_fail_policy_still_calls_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim_file = Path(tmp) / "M01.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            with mock.patch("mup_weather_import.run", autospec=True,
+                            return_value=_FakeRes(True, "wx ok")) as m_wx:
+                res = bqt.execute_weather_batch(
+                    [{"name": "M01", "lon": "117.5", "lat": "27.1", "elev": "800",
+                      "height": "100", "tim_path": str(tim_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            self.assertTrue(res[0]["ok"])
+            m_wx.assert_called_once()
+
+    def test_weather_batch_routes_internal_tim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tim_file = Path(tmp) / "M01.tim"
+            tim_file.write_bytes(b"\x0bVERSION2.0\n")
+            with mock.patch("mup_weather_import.run", autospec=True,
+                            return_value=_FakeRes(True, "wx ok")) as m_wx:
+                res = bqt.execute_weather_batch(
+                    [{"name": "M01", "lon": "117.5", "lat": "27.1", "elev": "800",
+                      "height": "100", "tim_path": str(tim_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            self.assertTrue(res[0]["ok"])
+            m_wx.assert_called_once()
+            _spec, files, _db = m_wx.call_args.args[:3]
+            self.assertIsNotNone(files.tim)
+            self.assertIsNone(m_wx.call_args.kwargs.get("mast_txt"))
+
+    def test_weather_batch_routes_windographer_text_to_mast_txt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt_file = Path(tmp) / "M01-tim.txt"
+            txt_file.write_text("Date\tMean 10m\tMean 180m\n", encoding="utf-8")
+            with mock.patch("mup_tim_convert.convert",
+                            return_value={"heights": [10.0, 180.0], "outputs": []}) as m_conv, \
+                 mock.patch("mup_weather_import.run", autospec=True,
+                            return_value=_FakeRes(True, "wx ok")) as m_wx:
+                res = bqt.execute_weather_batch(
+                    [{"name": "M01", "lon": "117.5", "lat": "27.1", "elev": "800",
+                      "height": "100", "tim_path": str(txt_file)}],
+                    db="MUPLocalDb_verify", vault_root=tmp, apply=False,
+                    allow_prod=False, on_existing="fail", out_root=tmp)
+            self.assertTrue(res[0]["ok"])
+            m_conv.assert_called_once()
+            m_wx.assert_called_once()
+            spec, files, _db = m_wx.call_args.args[:3]
+            self.assertEqual(m_wx.call_args.kwargs.get("mast_txt"), str(txt_file))
+            self.assertIsNone(files.tim)
+            self.assertEqual(spec.heights, [10.0, 180.0])
+
+    def test_probe_weather_tim_item_marks_text_as_needs_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt_file = Path(tmp) / "M01-tim.txt"
+            txt_file.write_text(
+                "Latitude = N 27.1234\n"
+                "Longitude = E 117.5678\n"
+                "Elevation = 850\n"
+                "Date\tMean 100m (m/s)\n"
+                "2024-01-01 00:00\t6.5\n",
+                encoding="utf-8",
+            )
+            txt_row = bqt.probe_weather_tim_item(txt_file)
+            self.assertEqual(txt_row["tim_kind"], "text")
+            self.assertIn("自动转换", txt_row["status"])
+
+            int_file = Path(tmp) / "M01.tim"
+            int_file.write_bytes(b"\x0bVERSION2.0\n")
+            int_row = bqt.probe_weather_tim_item(int_file)
+            self.assertEqual(int_row["tim_kind"], "internal")
+
+    def test_weather_scan_dir_ignores_ti_tisd_cft(self):
+        accepted = ["1831 Tim.txt", "M1-tim.txt", "M1_tim.txt"]
+        rejected = ["M1-TI.txt", "M1-TISD.txt", "CFT信息.txt", "C1831-tim-2019.txt"]
+        for name in accepted:
+            self.assertEqual(weather_file_kind(name), "mast-txt")
+        for name in rejected:
+            self.assertNotIn(weather_file_kind(name), ("tim", "mast-txt"))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            for name in accepted + rejected:
+                (p / name).write_text("x", encoding="utf-8")
+            found = [f for f in bqt.scan_directory_files(tmp, (".tim", ".txt"))
+                     if bqt.is_weather_tim_candidate(f)]
+            self.assertEqual([f.name for f in found], accepted)
 
 
 @unittest.skipUnless(_HAS_QT, "PySide6 不可用，跳过批量工作台 Qt 测试")
@@ -125,6 +268,26 @@ class BatchWorkbenchQtTests(unittest.TestCase):
             with mock.patch.object(bqt.QMessageBox, "critical") as m_crit:
                 dlg._on_run()
                 m_crit.assert_called_once()
+        finally:
+            dlg.close()
+
+    def test_add_weather_files_reports_skipped(self):
+        dlg = bqt.BatchToolsWorkbenchQt(
+            None,
+            initial_tab=bqt.BatchToolsWorkbenchQt.TAB_WEATHER,
+            default_db="MUPLocalDb_verify",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tim_file = Path(tmp) / "M1.tim"
+                tim_file.write_bytes(b"\x0bVERSION2.0\n")
+                ti_file = Path(tmp) / "M1-TI.txt"
+                ti_file.write_text("ti", encoding="utf-8")
+                with mock.patch.object(bqt.QMessageBox, "information") as m_info:
+                    dlg.add_weather_files([tim_file, ti_file])
+            self.assertEqual(dlg._weather_table.rowCount(), 1)
+            m_info.assert_called_once()
+            self.assertIn("M1-TI.txt", m_info.call_args.args[2])
         finally:
             dlg.close()
 

@@ -321,16 +321,11 @@ def tim_sector_directions(path: Any) -> Optional[list]:
 
 
 def _is_internal_tim(path: Any) -> bool:
-    """内部 .tim 首行是 VERSION2.0；Windographer *-tim.txt 是文本导出。"""
+    """内部 .tim 首行是 VERSION2.0；Windographer *-tim.txt 是文本导出（判据归 mup_tim_convert）。"""
     text = _text(path)
     if not text or not os.path.isfile(text):
         return False
-    try:
-        with open(text, "rb") as handle:
-            head = handle.read(64)
-    except OSError:
-        return False
-    return b"VERSION2.0" in head
+    return timc.is_internal_tim(text)
 
 
 def _snap_corners(nw_x: float, nw_y: float, se_x: float, se_y: float,
