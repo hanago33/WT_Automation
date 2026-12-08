@@ -923,6 +923,17 @@ def _layout(path: Path, config_xml: Optional[Path], encoding: Optional[str],
                         date_col, columns, fmt, warnings, ignored)
 
 
+def is_internal_tim(path) -> bool:
+    """MUP 内部 .tim：首 64 字节含 b"VERSION2.0"。读不到按非内部处理（fail-closed 到文本路径）。"""
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as fh:
+            return b"VERSION2.0" in fh.read(64)
+    except OSError:
+        return False
+
+
 def convert(input_path, output_path, config_xml=None, encoding=None,
             date_format=None, timezone=None, *, height=None, out_dir=None,
             missing="fail", dry_run=False) -> dict:

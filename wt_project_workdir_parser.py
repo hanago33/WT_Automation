@@ -421,7 +421,7 @@ def write_cft_info_file(work_dir, entries=None, overwrite=False,
             "backup": backup, "reason": ""}
 
 
-def _parse_tim_header(tim_path):
+def parse_tim_header(tim_path):
     """从 tim 文件头解析 Latitude/Longitude/Elevation，返回 dict。"""
     out = {}
     if not tim_path or not os.path.isfile(tim_path):
@@ -441,7 +441,7 @@ def _parse_tim_header(tim_path):
     return out
 
 
-def _tim_measurement_height(tim_path):
+def tim_measurement_height(tim_path):
     """TIM 表头 → 测量高度（m）；识别归 ``mup_tim_convert.parse_measure_height`` 一个 owner。
 
     认 Windographer 无分隔通道名与可读表头两种导出；取不到返回 None（由合成方
@@ -788,13 +788,13 @@ def _synthesize_cft_entries(input_root, coord_txts, tim_files):
         # 是「测风塔/层位高度」，多高度导出时取**最高**测量高度（塔顶），
         # 不能拿 10m 参考文件当塔高。
         tim_path = _pick_mast_file(candidates, mast_name, input_root)
-        header = _parse_tim_header(tim_path)
+        header = parse_tim_header(tim_path)
         lat = str(header.get("latitude", "") or "").strip()
         lon = str(header.get("longitude", "") or "").strip()
         elev = str(header.get("elevation", "") or "").strip()
         measured = []
         for path in candidates:
-            height = _tim_measurement_height(path)
+            height = tim_measurement_height(path)
             if height is not None:
                 measured.append((float(height), path))
         if measured:
@@ -887,7 +887,7 @@ def _select_terrain_file(terrain_files, project_params):
     return "", {"selection": "ambiguous", "candidates": unique, "crs": crs_map}
 
 
-def _find_mast_config_xml(input_root, mast_name):
+def find_mast_config_xml(input_root, mast_name):
     """定位 <塔名>配置信息.xml（A5：per-mast，禁止串用其它塔的配置）。
 
     优先父目录名 == 塔名；否则接受文件名以塔名开头的唯一匹配。
@@ -1197,7 +1197,7 @@ def _parse_work_dir(work_dir, project_params=None):
         _need_lon = not str(rc.get("longitude", "")).strip()
         _need_elev = not str(rc.get("elevation", "")).strip()
         if _need_lat or _need_lon or _need_elev:
-            hdr = _parse_tim_header(rc.get("mastImportFilePath", ""))
+            hdr = parse_tim_header(rc.get("mastImportFilePath", ""))
             for k in ("latitude", "longitude", "elevation"):
                 if not str(rc.get(k, "")).strip() and hdr.get(k):
                     rc[k] = hdr[k]
@@ -1238,7 +1238,7 @@ def _parse_work_dir(work_dir, project_params=None):
         if tis_files:
             rc["tisFilePath"] = tis_files[0]
         # 回退：无 CFT信息时也尝试从 tim头补 lat/lon/elev
-        hdr = _parse_tim_header(rc.get("mastImportFilePath", ""))
+        hdr = parse_tim_header(rc.get("mastImportFilePath", ""))
         for k in ("latitude", "longitude", "elevation"):
             if not str(rc.get(k, "")).strip() and hdr.get(k):
                 rc[k] = hdr[k]
@@ -1350,7 +1350,7 @@ def _parse_work_dir(work_dir, project_params=None):
     # 找不到时显式标记 configSource=none，由调用方改走「不导入配置」的基础气象流程；
     # 绝不回退到流程里写死的其它塔配置（C1831）路径。
     if str(rc.get("mastName", "")).strip():
-        config_path, config_candidates = _find_mast_config_xml(input_root, rc.get("mastName", ""))
+        config_path, config_candidates = find_mast_config_xml(input_root, rc.get("mastName", ""))
         if config_candidates:
             rc["configCandidates"] = config_candidates
         if config_path:
@@ -1654,7 +1654,7 @@ def _collect_mast_data_files(work_dir, summary):
     tis_files = [p for p in all_txt if kinds[p] == "tisd"]
     out = []
     for mast_name in mast_names:
-        config_path, _candidates = _find_mast_config_xml(input_root, mast_name)
+        config_path, _candidates = find_mast_config_xml(input_root, mast_name)
         out.append({
             "mastName": mast_name,
             "tim": _pick_mast_file(tim_files, mast_name, input_root),

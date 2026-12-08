@@ -81,6 +81,12 @@ def scan_directory_files(folder: str | Path, extensions: tuple[str, ...]) -> lis
     return found
 
 
+def is_weather_tim_candidate(path: str | Path) -> bool:
+    """气象时序候选：.tim 一律收；.txt 只收 Windographer 的 -tim 导出（不误收 TI/TISD/CFT）。"""
+    low = Path(path).name.lower()
+    return low.endswith(".tim") or "-tim" in low
+
+
 def probe_gis_item(file_path: str | Path, nature: str = "terrain") -> dict[str, Any]:
     """解析单个地形/粗糙度 GeoTIFF，生成工作台表格行数据。"""
     p = Path(file_path)
@@ -172,14 +178,18 @@ def probe_weather_tim_item(file_path: str | Path) -> dict[str, Any]:
         "tim_path": str(p),
         "ti_path": "",
         "tisd_path": "",
+        "tim_kind": "text",
         "source_text": p.name,
         "status": "待检查",
         "ok": False,
     }
     try:
+        import mup_tim_convert as timc
         import wt_project_workdir_parser as wp
-        hdr = wp._parse_tim_header(str(p))
-        h = wp._tim_measurement_height(str(p))
+        internal = timc.is_internal_tim(p)
+        row["tim_kind"] = "internal" if internal else "text"
+        hdr = wp.parse_tim_header(str(p))
+        h = wp.tim_measurement_height(str(p))
         row["lon"] = str(hdr.get("longitude") or "").strip()
         row["lat"] = str(hdr.get("latitude") or "").strip()
         row["elev"] = str(hdr.get("elevation") or "0").strip()
@@ -193,8 +203,10 @@ def probe_weather_tim_item(file_path: str | Path) -> dict[str, Any]:
         if missing:
             row["status"] = f"缺{'/'.join(missing)}（请补填）"
         else:
-            row["status"] = "就绪"
+            row["status"] = ("就绪（内部 tim）" if internal
+                             else "就绪（Windographer 文本，执行时自动转换）")
         row["ok"] = True
+        row["source_text"] = p.name + (" · 内部 tim" if internal else " · 文本待转换")
     except Exception as exc:  # noqa: BLE001
         row["status"] = f"解析异常：{exc}"
     return row
@@ -308,13 +320,46 @@ def execute_turbine_batch(items: list[dict[str, Any]], *, db: str, apply: bool,
     return results
 
 
+def _current_login() -> str:
+    return os.environ.get("MUP_OWNER_LOGIN", "").strip()
+
+
+def _weather_skip_decision(db: str, name: str, on_existing: str):
+    """返回 (skip_result | None, note_text)。skip_result 非空则不调写者。"""
+    if on_existing not in ("skip", "replace"):
+        return None, ""
+    import mup_weather_import as mw
+    probe = mw.probe_existing_target(db, name)
+    if not probe.get("checked"):
+        return {"ok": False, "code": "db_guard",
+                "message": "同名预检失败：" + (probe.get("reason") or "unknown")}, ""
+    if not probe.get("exists"):
+        return None, ""
+    if probe.get("duplicate"):
+        return {"ok": False, "code": "conflict",
+                "message": "同名气象对象不唯一，无法沿用：" + (probe.get("reason") or "")}, ""
+    if not probe.get("skip_ok"):
+        return {"ok": False, "code": "conflict",
+                "message": "既有气象对象不能直接沿用：" + (probe.get("reason") or "")}, ""
+    note = "沿用既有气象对象（Id={}，归属 {}）；OwnerId 未变更".format(
+        probe.get("id"), probe.get("owner_login") or probe.get("owner_id") or "?")
+    if on_existing == "replace":
+        note += "；气象对象不支持删除重建，覆盖请求按「沿用」处理"
+    owner_login = str(probe.get("owner_login") or "")
+    if owner_login and owner_login != _current_login():
+        note += "；当前登录账号与归属不同，GUI 里可能看不到该对象（可在 MUP 改归属，或改用全链构建的「跳过并接管」）"
+    return {"ok": True, "code": "skipped", "message": note}, note
+
+
 def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: str,
                           apply: bool, allow_prod: bool, on_existing: str,
                           out_root: str | Path,
                           progress_cb: Optional[Callable[[int, dict], None]] = None,
                           cancel_flag: Optional[threading.Event] = None) -> list[dict[str, Any]]:
     """逐条执行气象数据批量入库。"""
+    import mup_tim_convert as timc
     import mup_weather_import as mw
+    import wt_project_workdir_parser as wp
 
     results: list[dict[str, Any]] = []
     out_base = Path(out_root)
@@ -324,23 +369,57 @@ def execute_weather_batch(items: list[dict[str, Any]], *, db: str, vault_root: s
         name = str(item.get("name") or "").strip()
         item_out = out_base / f"{idx + 1:02d}_weather_{name or 'mast'}"
         try:
+            skip_res, _note = _weather_skip_decision(db, name, on_existing)
+            if skip_res is not None:
+                results.append({"index": idx, **skip_res})
+                if progress_cb is not None:
+                    progress_cb(idx, results[-1])
+                continue
             lon = float(str(item.get("lon") or "").strip())
             lat = float(str(item.get("lat") or "").strip())
             elev = float(str(item.get("elev") or "0").strip() or 0)
             height = float(str(item.get("height") or "100").strip() or 100)
-            spec = mw.MastSpec(
-                name=name, latitude=lat, longitude=lon,
-                elevation=elev, height=height)
-            files = mw.SourceFiles(
-                tim=Path(item["tim_path"]) if item.get("tim_path") else None,
-                ti=Path(item["ti_path"]) if item.get("ti_path") else None,
-                tisd=Path(item["tisd_path"]) if item.get("tisd_path") else None,
-            )
-            res = mw.run(
-                spec, files, db, apply=apply, allow_prod=allow_prod,
-                out_dir=item_out, vault_root=vault_root or None,
-                on_existing=on_existing)
-            res_dict = {"index": idx, "ok": bool(res.ok), "message": res.message, "code": res.code}
+            path = Path(item["tim_path"]) if item.get("tim_path") else None
+            ti = Path(item["ti_path"]) if item.get("ti_path") else None
+            tisd = Path(item["tisd_path"]) if item.get("tisd_path") else None
+            note = ""
+            if path is not None and not timc.is_internal_tim(path):
+                cfg, _cands = wp.find_mast_config_xml(str(path.parent), name)
+                try:
+                    conv = timc.convert(str(path), None, config_xml=cfg or None, dry_run=True)
+                except timc.ConvertError as exc:
+                    res_dict = {"index": idx, "ok": False, "code": "input",
+                                "message": "文本转换预检失败: " + exc.message}
+                    results.append(res_dict)
+                    if progress_cb is not None:
+                        progress_cb(idx, res_dict)
+                    continue
+                heights = sorted(float(h) for h in (conv.get("heights") or []))
+                if not heights:
+                    res_dict = {"index": idx, "ok": False, "code": "input",
+                                "message": "文本里没有识别到任何测量高度组"}
+                    results.append(res_dict)
+                    if progress_cb is not None:
+                        progress_cb(idx, res_dict)
+                    continue
+                if height not in heights:
+                    note = "；按表头高度组 {} 写入（表格里的 {} 已被表头覆盖）".format(
+                        "、".join("%g" % h for h in heights), "%g" % height)
+                spec = mw.MastSpec(name=name, latitude=lat, longitude=lon,
+                                   elevation=elev, height=heights[0],
+                                   extra_heights=heights[1:])
+                files = mw.SourceFiles(ti=ti, tisd=tisd)          # 不给 tim
+                res = mw.run(spec, files, db, apply=apply, allow_prod=allow_prod,
+                             out_dir=item_out, vault_root=vault_root or None,
+                             mast_txt=str(path), config_xml=cfg or None)
+            else:
+                spec = mw.MastSpec(name=name, latitude=lat, longitude=lon,
+                                   elevation=elev, height=height)
+                files = mw.SourceFiles(tim=path, ti=ti, tisd=tisd)
+                res = mw.run(spec, files, db, apply=apply, allow_prod=allow_prod,
+                             out_dir=item_out, vault_root=vault_root or None)
+            res_dict = {"index": idx, "ok": bool(res.ok),
+                        "message": (res.message or "") + note, "code": res.code}
         except Exception as exc:  # noqa: BLE001
             res_dict = {"index": idx, "ok": False, "message": str(exc)}
         results.append(res_dict)
@@ -816,6 +895,10 @@ class BatchToolsWorkbenchQt(QDialog):
         bar.addStretch(1)
         lay.addLayout(bar)
 
+        hint_lbl = QLabel("同名处置：跳过 = 沿用既有对象（不写库）；覆盖对气象不支持，按沿用处理。", tab)
+        hint_lbl.setProperty("role", "muted")
+        lay.addWidget(hint_lbl)
+
         self._weather_table = QTableWidget(tab)
         _configure_table(self._weather_table, ["选", "气象名称 (可编辑)", "经度", "纬度", "海拔(m)", "高度(m)", "源文件", "状态"], 7)
         self._weather_table.setColumnWidth(1, 160)
@@ -830,6 +913,8 @@ class BatchToolsWorkbenchQt(QDialog):
     def add_weather_files(self, paths: list[str | Path]) -> None:
         existing = {r["tim_path"].lower() for r in self._weather_rows if r.get("tim_path")}
         for p in paths:
+            if not is_weather_tim_candidate(p):
+                continue
             sp = str(p)
             if sp.lower() in existing:
                 continue
@@ -861,7 +946,7 @@ class BatchToolsWorkbenchQt(QDialog):
             src = QTableWidgetItem(row["source_text"])
             src.setFlags(src.flags() & ~Qt.ItemFlag.ItemIsEditable)
             t.setItem(r, 6, src)
-            tone = "ok" if row["status"] == "就绪" else ("warn" if row["ok"] else "error")
+            tone = "ok" if row["status"].startswith("就绪") else ("warn" if row["ok"] else "error")
             _set_status_cell(t, r, 7, row["status"], tone)
 
     def _weather_add_files(self) -> None:
@@ -873,7 +958,9 @@ class BatchToolsWorkbenchQt(QDialog):
     def _weather_scan_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "扫描目录中的 .tim", self.work_dir)
         if folder:
-            self.add_weather_files(scan_directory_files(folder, (".tim",)))
+            self.add_weather_files(
+                [p for p in scan_directory_files(folder, (".tim", ".txt"))
+                 if is_weather_tim_candidate(p)])
 
     def _weather_clear(self) -> None:
         self._weather_rows.clear()
@@ -1140,8 +1227,10 @@ class BatchToolsWorkbenchQt(QDialog):
                 _, tab_idx, status_col, orig_idx, done_n, total_n, res_dict = ev
                 tbl = tables[tab_idx]
                 ok = bool(res_dict.get("ok"))
+                code = str(res_dict.get("code") or "")
+                tone = "muted" if code == "skipped" else ("ok" if ok else "error")
                 msg = str(res_dict.get("message") or ("完成" if ok else "失败"))
-                _set_status_cell(tbl, orig_idx, status_col, msg, "ok" if ok else "error")
+                _set_status_cell(tbl, orig_idx, status_col, msg, tone)
                 self._progress.setValue(done_n)
                 self._summary_lbl.setText(f"已完成 {done_n} / {total_n} 项")
             elif kind == "fatal":
